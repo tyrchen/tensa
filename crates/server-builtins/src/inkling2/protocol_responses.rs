@@ -24,8 +24,8 @@ use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tensa_inkling2::{
-    ChatMessage, ChatRole, MAX_CHAT_MESSAGES, MAX_TOOLS, StreamDelta, ToolDefinition,
-    is_valid_tool_name,
+    ChatMessage, ChatRole, FinishReason, MAX_CHAT_MESSAGES, MAX_TOOLS, StreamDelta, ToolCallRecord,
+    ToolDefinition, is_valid_tool_name,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -180,6 +180,30 @@ fn parse_responses_input(
                         ));
                     }
                     messages.push(ChatMessage::with_images(role, content, images));
+                } else if obj.get("type").and_then(Value::as_str) == Some("function_call") {
+                    let name = obj.get("name").and_then(Value::as_str).ok_or_else(|| {
+                        Inkling2ApiError::bad_request("function_call item missing `name`")
+                    })?;
+                    if !is_valid_tool_name(name) {
+                        return Err(Inkling2ApiError::bad_request(format!(
+                            "invalid function_call name {name:?}"
+                        )));
+                    }
+                    let args = obj
+                        .get("arguments")
+                        .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+                        .unwrap_or_else(|| "{}".to_owned());
+                    let mut rec = ToolCallRecord::new(name.to_owned(), args);
+                    if let Some(call_id) = obj
+                        .get("call_id")
+                        .or_else(|| obj.get("id"))
+                        .and_then(Value::as_str)
+                    {
+                        rec.id = call_id.to_owned();
+                    }
+                    let mut msg = ChatMessage::text(ChatRole::Assistant, String::new());
+                    msg.tool_calls.push(rec);
+                    messages.push(msg);
                 } else if obj.get("type").and_then(Value::as_str) == Some("function_call_output") {
                     let call_id = obj
                         .get("call_id")
@@ -300,11 +324,17 @@ pub async fn handle_responses(
             "arguments": tc.arguments,
         }));
     }
-    Ok(Json(json!({
+    let is_incomplete = res.finish_reason == FinishReason::Length;
+    let status_str = if is_incomplete {
+        "incomplete"
+    } else {
+        "completed"
+    };
+    let mut body = json!({
         "id": new_id("resp"),
         "object": "response",
         "created_at": unix_timestamp(),
-        "status": "completed",
+        "status": status_str,
         "model": model_name,
         "output": output,
         "output_text": res.text,
@@ -312,9 +342,18 @@ pub async fn handle_responses(
             "input_tokens": res.prompt_tokens,
             "output_tokens": res.completion_tokens,
             "total_tokens": res.prompt_tokens + res.completion_tokens,
+            "input_tokens_details": {
+                "cached_tokens": res.cached_prefix_tokens,
+            },
         }
-    }))
-    .into_response())
+    });
+    if is_incomplete && let Some(obj) = body.as_object_mut() {
+        obj.insert(
+            "incomplete_details".into(),
+            json!({ "reason": "max_output_tokens" }),
+        );
+    }
+    Ok(Json(body).into_response())
 }
 
 fn build_openai_responses_sse(
@@ -448,39 +487,64 @@ fn build_openai_responses_sse(
                         "arguments": tc.arguments,
                     }));
                 }
-                let payload = json!({
-                    "type": "response.completed",
-                    "response": {
-                        "id": st.resp_id,
-                        "object": "response",
-                        "created_at": st.created,
-                        "status": "completed",
-                        "model": st.model_name,
-                        "output": output,
-                        "output_text": res.text,
-                        "usage": {
-                            "input_tokens": res.prompt_tokens,
-                            "output_tokens": res.completion_tokens,
-                            "total_tokens": res.prompt_tokens + res.completion_tokens,
-                        }
+                let is_incomplete = res.finish_reason == FinishReason::Length;
+                let (ev_name, status_str) = if is_incomplete {
+                    ("response.incomplete", "incomplete")
+                } else {
+                    ("response.completed", "completed")
+                };
+                let mut resp_obj = json!({
+                    "id": st.resp_id,
+                    "object": "response",
+                    "created_at": st.created,
+                    "status": status_str,
+                    "model": st.model_name,
+                    "output": output,
+                    "output_text": res.text,
+                    "usage": {
+                        "input_tokens": res.prompt_tokens,
+                        "output_tokens": res.completion_tokens,
+                        "total_tokens": res.prompt_tokens + res.completion_tokens,
+                        "input_tokens_details": {
+                            "cached_tokens": res.cached_prefix_tokens,
+                        },
                     }
                 });
+                if is_incomplete && let Some(obj) = resp_obj.as_object_mut() {
+                    obj.insert(
+                        "incomplete_details".into(),
+                        json!({ "reason": "max_output_tokens" }),
+                    );
+                }
+                let payload = json!({
+                    "type": ev_name,
+                    "response": resp_obj,
+                });
                 Some((
-                    Ok(Event::default()
-                        .event("response.completed")
-                        .data(payload.to_string())),
+                    Ok(Event::default().event(ev_name).data(payload.to_string())),
                     st,
                 ))
             }
             Some(Inkling2StreamEvent::Error(err)) => {
                 st.guard.mark_failed();
                 st.done = true;
+                let err_obj = json!({ "type": err.kind, "message": err.message });
                 let payload = json!({
-                    "type": "error",
-                    "error": { "type": err.kind, "message": err.message },
+                    "type": "response.failed",
+                    "response": {
+                        "id": st.resp_id,
+                        "object": "response",
+                        "created_at": st.created,
+                        "status": "failed",
+                        "model": st.model_name,
+                        "error": err_obj,
+                    },
+                    "error": err_obj,
                 });
                 Some((
-                    Ok(Event::default().event("error").data(payload.to_string())),
+                    Ok(Event::default()
+                        .event("response.failed")
+                        .data(payload.to_string())),
                     st,
                 ))
             }

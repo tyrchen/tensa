@@ -18,17 +18,19 @@ use crate::{
     cache::{KvPrecision, LoopedStateCache},
     chat_helpers::{IncrementalDecoder, emit_filtered_deltas, record_delta, sample_next_token},
     chat_multimodal::{assemble_multimodal_prompt, slice_chunk_image_spans},
+    config::Inkling2VisionConfig,
     error::{Inkling2Error, Result},
     kernels::Inkling2Backend,
     model::Inkling2Model,
     mtp::{Inkling2MtpHead, MAX_SAFE_DRAFT_TOKENS, verify_and_commit_speculative_step},
     protocol::{
-        CTRL_IM_END, CTRL_TEXT, ChannelParser, ChatMessage, FinishReason, GenerationOptions,
-        GenerationResult, NgramLoopBreaker, ParserChannel, ReasoningEffort, StopSequenceFilter,
-        StreamDelta, ToolCallRecord, ToolDefinition, render_chat_prompt,
+        CTRL_IM_END, CTRL_IMAGE, CTRL_TEXT, ChannelParser, ChatMessage, FinishReason,
+        GenerationOptions, GenerationResult, NgramLoopBreaker, ParserChannel, ReasoningEffort,
+        StopSequenceFilter, StreamDelta, ToolCallRecord, ToolDefinition, render_chat_prompt,
     },
     requant::RequantConfig,
-    vision::Inkling2VisionTower,
+    vision::{Inkling2VisionTower, repo_has_vision_weights},
+    vision_decode::inspect_inline_image_vision_tokens,
 };
 
 /// Chunk size for long prefills so cancellation and SWA ring bounds stay responsive.
@@ -158,22 +160,28 @@ impl<B: Inkling2Backend> Inkling2ChatModel<B> {
         } else {
             None
         };
-        let vision = if enable_vision
-            && let Some(ref vcfg) = model.config().vision_config
-            && let Ok(repo) = tensa_core::SafetensorsRepo::open(dir)
-            && (repo
-                .meta("model.visual.backbone.embeddings.patch_embedding.weight")
-                .is_some()
-                || repo
-                    .meta("visual.backbone.embeddings.patch_embedding.weight")
-                    .is_some())
-        {
-            Some(Inkling2VisionTower::load_from_dir(
-                Arc::clone(&dev),
-                dir,
-                &model.config().text_config,
-                vcfg,
-            )?)
+        let vision = if enable_vision && let Some(ref vcfg) = model.config().vision_config {
+            let sidecar = dir.join("vision.safetensors");
+            if sidecar.is_file() {
+                Some(Inkling2VisionTower::load_from_file(
+                    Arc::clone(&dev),
+                    &sidecar,
+                    &model.config().text_config,
+                    vcfg,
+                )?)
+            } else {
+                let repo = tensa_core::SafetensorsRepo::open(dir)?;
+                if repo_has_vision_weights(&repo) {
+                    Some(Inkling2VisionTower::load_from_repo(
+                        Arc::clone(&dev),
+                        &repo,
+                        &model.config().text_config,
+                        vcfg,
+                    )?)
+                } else {
+                    None
+                }
+            }
         } else {
             None
         };
@@ -258,6 +266,13 @@ impl<B: Backend> Inkling2ChatModel<B> {
         self.vision.is_some()
     }
 
+    /// Returns the loaded vision tower configuration when multimodal vision is active.
+    #[inline]
+    #[must_use]
+    pub fn vision_config(&self) -> Option<&Inkling2VisionConfig> {
+        self.vision.as_ref().map(Inkling2VisionTower::config)
+    }
+
     /// Reference to the underlying GPU model.
     #[inline]
     #[must_use]
@@ -297,7 +312,13 @@ impl<B: Backend> Inkling2ChatModel<B> {
         tools: &[ToolDefinition],
         effort: ReasoningEffort,
     ) -> Result<usize> {
-        count_chat_tokens_with_tokenizer(&self.tokenizer, messages, tools, effort)
+        count_chat_tokens_with_vision(
+            &self.tokenizer,
+            self.vision_config(),
+            messages,
+            tools,
+            effort,
+        )
     }
 
     /// Generates a chat reply with streaming [`StreamDelta`] callbacks, `thinking_budget`,
@@ -519,6 +540,7 @@ impl<B: Backend> Inkling2ChatModel<B> {
                 Ok(out) => out,
                 Err(err) => {
                     self.prefix_cache = None;
+                    let _ = self.cache.reset(self.model.device().as_ref());
                     return Err(err);
                 }
             };
@@ -774,6 +796,7 @@ impl<B: Backend> Inkling2ChatModel<B> {
             for _step in 0..max_gen {
                 if cancel.load(Ordering::Acquire) {
                     self.prefix_cache = None;
+                    let _ = self.cache.reset(self.model.device().as_ref());
                     return Err(Inkling2Error::Cancelled);
                 }
 
@@ -929,6 +952,7 @@ impl<B: Backend> Inkling2ChatModel<B> {
             thinking: full_thinking,
             tool_calls,
             prompt_tokens: prompt_len,
+            cached_prefix_tokens: prefill_start,
             completion_tokens: generated_ids.len(),
             prefix_cache_hit,
             finish_reason,
@@ -950,9 +974,54 @@ pub fn count_chat_tokens_with_tokenizer(
     tools: &[ToolDefinition],
     effort: ReasoningEffort,
 ) -> Result<usize> {
+    count_chat_tokens_with_vision(tokenizer, None, messages, tools, effort)
+}
+
+/// Counts tokens for a rendered chat conversation, expanding any attached inline images using
+/// header-only dimension inspection when `vision_cfg` is provided (no GPU or full pixel decode).
+///
+/// # Errors
+///
+/// Propagates template validation, image header inspection, or tokenizer errors.
+pub fn count_chat_tokens_with_vision(
+    tokenizer: &Tokenizer,
+    vision_cfg: Option<&Inkling2VisionConfig>,
+    messages: &[ChatMessage],
+    tools: &[ToolDefinition],
+    effort: ReasoningEffort,
+) -> Result<usize> {
     let (prompt, _) = render_chat_prompt(messages, tools, effort)?;
-    let enc = tokenizer
-        .encode(prompt, false)
-        .map_err(|e| Inkling2Error::Tokenizer(e.to_string()))?;
-    Ok(enc.get_ids().len())
+    let raw_images: Vec<&str> = messages
+        .iter()
+        .flat_map(|m| m.images.iter().map(String::as_str))
+        .collect();
+    if raw_images.is_empty() {
+        let enc = tokenizer
+            .encode(prompt, false)
+            .map_err(|e| Inkling2Error::Tokenizer(e.to_string()))?;
+        return Ok(enc.get_ids().len());
+    }
+    let Some(vcfg) = vision_cfg else {
+        return Err(Inkling2Error::InvalidArgs(
+            "multimodal image inputs require a loaded Inkling-2 vision tower".to_owned(),
+        ));
+    };
+    let mut total = 0usize;
+    for seg in prompt.split(CTRL_IMAGE) {
+        if !seg.is_empty() {
+            let enc = tokenizer
+                .encode(seg, false)
+                .map_err(|e| Inkling2Error::Tokenizer(e.to_string()))?;
+            total = total
+                .checked_add(enc.get_ids().len())
+                .ok_or_else(|| Inkling2Error::InvalidArgs("token count overflow".to_owned()))?;
+        }
+    }
+    for img in raw_images {
+        let img_toks = inspect_inline_image_vision_tokens(img, vcfg)?;
+        total = total
+            .checked_add(img_toks)
+            .ok_or_else(|| Inkling2Error::InvalidArgs("token count overflow".to_owned()))?;
+    }
+    Ok(total)
 }

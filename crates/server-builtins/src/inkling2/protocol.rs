@@ -44,6 +44,7 @@ pub use super::{
 };
 
 const MAX_COMPLETION_PROMPT_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_CONTENT_PARTS: usize = 128;
 pub(super) const DEFAULT_CHAT_MAX_TOKENS: usize = 2048;
 const DEFAULT_COMPLETION_MAX_TOKENS: usize = 512;
 
@@ -173,6 +174,11 @@ pub(super) fn extract_content_and_images(
     let Some(parts) = val.as_array() else {
         return Ok((extract_text_content(val), Vec::new()));
     };
+    if parts.len() > MAX_CONTENT_PARTS {
+        return Err(Inkling2ApiError::bad_request(format!(
+            "at most {MAX_CONTENT_PARTS} content parts are accepted per message"
+        )));
+    }
     let mut text = String::new();
     let mut images = Vec::new();
     for p in parts {
@@ -554,6 +560,9 @@ pub async fn handle_chat_completions(
             "prompt_tokens": res.prompt_tokens,
             "completion_tokens": res.completion_tokens,
             "total_tokens": res.prompt_tokens + res.completion_tokens,
+            "prompt_tokens_details": {
+                "cached_tokens": res.cached_prefix_tokens,
+            },
         }
     }))
     .into_response())
@@ -674,6 +683,9 @@ fn build_openai_chat_sse(
                         "prompt_tokens": res.prompt_tokens,
                         "completion_tokens": res.completion_tokens,
                         "total_tokens": res.prompt_tokens + res.completion_tokens,
+                        "prompt_tokens_details": {
+                            "cached_tokens": res.cached_prefix_tokens,
+                        },
                     }
                 });
                 st.pending.push_back(Event::default().data("[DONE]"));
@@ -817,6 +829,9 @@ pub async fn handle_completions(
             "prompt_tokens": res.prompt_tokens,
             "completion_tokens": res.completion_tokens,
             "total_tokens": res.prompt_tokens + res.completion_tokens,
+            "prompt_tokens_details": {
+                "cached_tokens": res.cached_prefix_tokens,
+            },
         }
     }))
     .into_response())
@@ -895,6 +910,9 @@ fn build_openai_completion_sse(
                         "prompt_tokens": res.prompt_tokens,
                         "completion_tokens": res.completion_tokens,
                         "total_tokens": res.prompt_tokens + res.completion_tokens,
+                        "prompt_tokens_details": {
+                            "cached_tokens": res.cached_prefix_tokens,
+                        },
                     }
                 });
                 st.pending.push_back(Event::default().data("[DONE]"));

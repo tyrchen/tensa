@@ -86,12 +86,24 @@ impl Reducer {
                 .active
                 .remove(&block_index(&frame))
                 .map_or_else(Vec::new, |tool| vec![StreamEvent::ToolCall(tool.done())]),
-            "message_delta" => vec![StreamEvent::Finished {
-                output_tokens: number(&frame, &["usage", "output_tokens"]),
-                stop_reason: text(&frame, &["delta", "stop_reason"]).map(str::to_owned),
-                state_id: text(&frame, &["state_id"]).map(str::to_owned),
-                response_id: None,
-            }],
+            "message_delta" => {
+                let mut events = Vec::new();
+                let input_tokens = number(&frame, &["usage", "input_tokens"]);
+                let cached_tokens = number(&frame, &["usage", "cache_read_input_tokens"]);
+                if input_tokens > 0 || cached_tokens > 0 {
+                    events.push(StreamEvent::Started {
+                        input_tokens,
+                        cached_tokens,
+                    });
+                }
+                events.push(StreamEvent::Finished {
+                    output_tokens: number(&frame, &["usage", "output_tokens"]),
+                    stop_reason: text(&frame, &["delta", "stop_reason"]).map(str::to_owned),
+                    state_id: text(&frame, &["state_id"]).map(str::to_owned),
+                    response_id: None,
+                });
+                events
+            }
             "message_stop" => {
                 // A block that never said stop still made its call: it goes
                 // out as it stands, before the reply ends.
@@ -461,5 +473,31 @@ mod tests {
         assert_eq!(budget(Effort::Off), json!({ "type": "disabled" }));
         assert_eq!(budget(Effort::High)["budget_tokens"], 8192);
         assert_eq!(budget(Effort::Xhigh)["budget_tokens"], 16384);
+    }
+
+    #[test]
+    fn test_should_capture_input_and_cached_tokens_from_message_delta() {
+        let mut reducer = Reducer::default();
+        let ev = SseEvent {
+            event: Some("message_delta".to_owned()),
+            data: r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":42,"cache_read_input_tokens":18,"output_tokens":9}}"#.to_owned(),
+            id: None,
+        };
+        let events = reducer.push(&ev);
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::Started {
+                    input_tokens: 42,
+                    cached_tokens: 18,
+                },
+                StreamEvent::Finished {
+                    output_tokens: 9,
+                    stop_reason: Some("end_turn".to_owned()),
+                    state_id: None,
+                    response_id: None,
+                },
+            ]
+        );
     }
 }

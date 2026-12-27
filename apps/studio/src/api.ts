@@ -813,7 +813,7 @@ export async function streamInference(args: {
       promptTokens = r?.usage?.input_tokens ?? promptTokens;
       completionTokens = r?.usage?.output_tokens ?? completionTokens;
       cachedTokens = r?.usage?.input_tokens_details?.cached_tokens ?? cachedTokens;
-    } else if (type === "response.failed") {
+    } else if (type === "response.failed" || type === "error") {
       const r = body.response as
         | { error?: { message?: string } }
         | undefined;

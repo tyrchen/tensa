@@ -180,6 +180,8 @@ impl Inkling2 {
         };
         let vision_bytes = if self.vision
             && let Some(ref vcfg) = cfg.vision_config
+            && tensa_inkling2::vision::checkpoint_has_vision_weights(&self.source.dir)
+                .map_err(|err| self.source.invalid(err))?
         {
             estimate_vision_weight_bytes(vcfg)
         } else {

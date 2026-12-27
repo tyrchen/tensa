@@ -121,6 +121,7 @@ impl MockInkling2Executor {
                 res.text = "Hello Inkling-2!".to_owned();
                 res.finish_reason = FinishReason::Stop;
                 res.prompt_tokens = 30;
+                res.cached_prefix_tokens = 18;
                 res.completion_tokens = 9;
                 res.prefix_cache_hit = true;
             }
@@ -982,5 +983,41 @@ async fn test_should_accept_studio_efforts_and_multimodal_images_across_all_thre
     )
     .await?;
     assert_eq!(st_role, StatusCode::BAD_REQUEST);
+
+    // 6. Responses multi-turn function_call + function_call_output + cached_tokens propagation
+    let (st_fc, body_fc) = send_json(
+        &router,
+        "/v1/responses",
+        json!({
+            "model": "inkling2",
+            "input": [
+                {"type": "message", "role": "user", "content": "Weather?"},
+                {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{\"city\":\"Tokyo\"}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "Sunny 22C"}
+            ]
+        }),
+    )
+    .await?;
+    assert_eq!(st_fc, StatusCode::OK);
+    let fc_json: Value = serde_json::from_slice(&body_fc)?;
+    assert_eq!(
+        fc_json["usage"]["input_tokens_details"]["cached_tokens"],
+        18
+    );
+
+    // 7. Excessive content parts (> 128) rejected with 400
+    let too_many_parts: Vec<Value> = (0..130)
+        .map(|_| json!({"type": "text", "text": "x"}))
+        .collect();
+    let (st_parts, _) = send_json(
+        &router,
+        "/v1/chat/completions",
+        json!({
+            "model": "inkling2",
+            "messages": [{"role": "user", "content": too_many_parts}]
+        }),
+    )
+    .await?;
+    assert_eq!(st_parts, StatusCode::BAD_REQUEST);
     Ok(())
 }

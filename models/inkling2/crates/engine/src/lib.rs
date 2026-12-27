@@ -38,6 +38,7 @@ pub use cache::{
 };
 pub use chat::{
     Inkling2ChatModel, PREFILL_CHUNK_SIZE, SessionId, count_chat_tokens_with_tokenizer,
+    count_chat_tokens_with_vision,
 };
 pub use config::{
     Inkling2Config, Inkling2MtpConfig, Inkling2TextConfig, Inkling2VisionConfig, LoopConfig,
@@ -84,7 +85,7 @@ pub use vision::{
 };
 pub use vision_decode::{
     MAX_IMAGE_BYTES, MAX_IMAGE_CHARS, MAX_IMAGES, decode_inline_rgb_image,
-    validate_inline_image_uri,
+    inspect_inline_image_vision_tokens, validate_inline_image_uri,
 };
 pub use vision_kernels::Inkling2VisionKernels;
 pub use weights::{

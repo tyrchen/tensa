@@ -33,7 +33,7 @@ use super::{
     Inkling2ApiError, Inkling2AppState, Inkling2ChatInput, Inkling2RequestGuard,
     Inkling2StreamEvent,
     protocol::{
-        DEFAULT_CHAT_MAX_TOKENS, StopSpec, build_options, extract_text_content,
+        DEFAULT_CHAT_MAX_TOKENS, MAX_CONTENT_PARTS, StopSpec, build_options, extract_text_content,
         keep_alive_from_headers, new_id, parse_stop_spec, session_from_headers,
         validate_and_count_image,
     },
@@ -184,6 +184,11 @@ fn push_anthropic_user_message(
         ));
         return Ok(());
     };
+    if blocks.len() > MAX_CONTENT_PARTS {
+        return Err(Inkling2ApiError::bad_request(format!(
+            "at most {MAX_CONTENT_PARTS} content blocks are accepted per message"
+        )));
+    }
     let mut text_buf = String::new();
     let mut images_buf = Vec::new();
     for block in blocks {
@@ -267,6 +272,11 @@ fn push_anthropic_assistant_message(
         ));
         return Ok(());
     };
+    if blocks.len() > MAX_CONTENT_PARTS {
+        return Err(Inkling2ApiError::bad_request(format!(
+            "at most {MAX_CONTENT_PARTS} content blocks are accepted per message"
+        )));
+    }
     let mut text_buf = String::new();
     let mut thinking_buf = String::new();
     let mut tool_calls = Vec::new();
@@ -460,6 +470,7 @@ fn build_anthropic_json_response(
         "stop_sequence": Value::Null,
         "usage": {
             "input_tokens": res.prompt_tokens,
+            "cache_read_input_tokens": res.cached_prefix_tokens,
             "output_tokens": res.completion_tokens,
         }
     })
@@ -677,6 +688,7 @@ fn build_anthropic_sse(
                             },
                             "usage": {
                                 "input_tokens": res.prompt_tokens,
+                                "cache_read_input_tokens": res.cached_prefix_tokens,
                                 "output_tokens": res.completion_tokens,
                             },
                         })

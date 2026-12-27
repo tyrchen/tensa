@@ -851,11 +851,15 @@ export function App({
               m.id === assistantId ? { ...m, stats: mergedStats } : m,
             );
             const selectedModelInfo = models.find((m) => m.id === conv.model);
-            const isGemma4Model =
-              selectedModelInfo?.owned_by === "gemma4" ||
-              selectedModelInfo?.tensa?.descriptor?.family === "gemma4";
+            const selectedFamily =
+              selectedModelInfo?.tensa?.descriptor?.family ??
+              selectedModelInfo?.owned_by;
+            const supportsResponseIdState =
+              selectedFamily === "qwen4" ||
+              selectedFamily === "qwen4-rs" ||
+              !selectedFamily;
             const newHandle =
-              conv.apiMode === "responses" && !isGemma4Model
+              conv.apiMode === "responses" && supportsResponseIdState
                 ? (doneStats.stateId ?? doneStats.responseId)
                 : doneStats.stateId;
             return {

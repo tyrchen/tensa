@@ -350,6 +350,8 @@ pub struct GenerationResult {
     pub tool_calls: Vec<ToolCallRecord>,
     /// Number of prompt tokens evaluated.
     pub prompt_tokens: usize,
+    /// Number of prompt tokens served from the prefix KV + SConv snapshot cache (`0` on miss).
+    pub cached_prefix_tokens: usize,
     /// Number of newly generated completion tokens.
     pub completion_tokens: usize,
     /// Whether the prefix KV + SConv snapshot cache hit.
@@ -369,6 +371,7 @@ impl Default for GenerationResult {
             thinking: String::new(),
             tool_calls: Vec::new(),
             prompt_tokens: 0,
+            cached_prefix_tokens: 0,
             completion_tokens: 0,
             prefix_cache_hit: false,
             finish_reason: FinishReason::Stop,
@@ -425,6 +428,14 @@ pub fn render_chat_prompt(
         }
     }
 
+    for msg in messages {
+        if !msg.images.is_empty() && msg.role != ChatRole::User {
+            return Err(Inkling2Error::InvalidArgs(format!(
+                "attached images are only supported on user messages (got {:?})",
+                msg.role
+            )));
+        }
+    }
     let total_images: usize = messages.iter().map(|m| m.images.len()).sum();
     if total_images > crate::vision_decode::MAX_IMAGES {
         return Err(Inkling2Error::InvalidArgs(format!(

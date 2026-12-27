@@ -27,6 +27,27 @@ use crate::{
     vision_kernels::Inkling2VisionKernels,
 };
 
+/// Returns `true` when `repo` contains any `model.visual.*` or `visual.*` tensor.
+#[must_use]
+pub fn repo_has_vision_weights(repo: &SafetensorsRepo) -> bool {
+    repo.tensor_names()
+        .any(|name| name.starts_with("model.visual.") || name.starts_with("visual."))
+}
+
+/// Checks whether a checkpoint directory contains multimodal vision weights either as a sidecar
+/// `vision.safetensors` file or embedded inside `model*.safetensors`.
+///
+/// # Errors
+///
+/// Propagates safetensors open/header errors.
+pub fn checkpoint_has_vision_weights(dir: &Path) -> Result<bool> {
+    if dir.join("vision.safetensors").is_file() {
+        return Ok(true);
+    }
+    let repo = SafetensorsRepo::open(dir)?;
+    Ok(repo_has_vision_weights(&repo))
+}
+
 /// Maximum padded image dimension accepted at the preprocessing boundary (`8192` pixels).
 pub const MAX_VISION_IMAGE_DIM: usize = 8192;
 
@@ -370,7 +391,7 @@ impl<B: Inkling2Backend> Inkling2VisionTower<B> {
         Self::load_from_repo(dev, &repo, tc, vcfg)
     }
 
-    fn load_from_repo(
+    pub(crate) fn load_from_repo(
         dev: Arc<B>,
         repo: &SafetensorsRepo,
         tc: &Inkling2TextConfig,

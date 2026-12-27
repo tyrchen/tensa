@@ -33,8 +33,8 @@ use serde_json::json;
 use tensa_core::Backend;
 use tensa_inkling2::{
     ChatMessage, GenerationOptions, GenerationResult, Inkling2ChatModel, Inkling2Error,
-    Inkling2Tokenizer, KvPrecision, ReasoningEffort, RequantConfig, SessionId, StreamDelta,
-    ToolDefinition, count_chat_tokens_with_tokenizer,
+    Inkling2Tokenizer, Inkling2VisionConfig, KvPrecision, ReasoningEffort, RequantConfig,
+    SessionId, StreamDelta, ToolDefinition, count_chat_tokens_with_vision,
 };
 use tensa_runtime::{
     AcquireOptions, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, ModelManager,
@@ -214,11 +214,7 @@ impl Inkling2Metrics {
     /// Records telemetry from a completed generation run.
     pub fn record_generation(&self, res: &GenerationResult, elapsed: Duration) {
         let secs = elapsed.as_secs_f64();
-        let cached_prefix = if res.prefix_cache_hit {
-            res.prompt_tokens
-        } else {
-            0
-        };
+        let cached_prefix = res.cached_prefix_tokens.min(res.prompt_tokens);
         self.counters.record_generation(
             res.prompt_tokens,
             cached_prefix,
@@ -261,6 +257,8 @@ pub struct LoadedInkling2Model {
     model: Option<Arc<Mutex<Inkling2ChatModel<tensa::DefaultBackend>>>>,
     /// Immutable shared tokenizer enabling lock-free `/v1/messages/count_tokens`.
     tokenizer: Arc<Inkling2Tokenizer>,
+    /// Loaded vision config (if any) for header-only multimodal token counting.
+    vision_config: Option<Inkling2VisionConfig>,
     backend: Arc<tensa::DefaultBackend>,
     metrics: Arc<Inkling2Metrics>,
     model_id: String,
@@ -286,6 +284,11 @@ impl LoadedInkling2Model {
     #[must_use]
     fn tokenizer(&self) -> Arc<Inkling2Tokenizer> {
         Arc::clone(&self.tokenizer)
+    }
+
+    #[must_use]
+    fn vision_config(&self) -> Option<Inkling2VisionConfig> {
+        self.vision_config.clone()
     }
 }
 
@@ -390,10 +393,12 @@ impl ModelLoader for Inkling2ModelLoader {
             })?;
         let memory_bytes = chat_model.resident_bytes();
         let tokenizer = chat_model.tokenizer();
+        let vision_config = chat_model.vision_config().cloned();
         self.metrics.set_active_gpu_bytes(memory_bytes);
         Ok(Box::new(LoadedInkling2Model {
             model: Some(Arc::new(Mutex::new(chat_model))),
             tokenizer,
+            vision_config,
             backend: Arc::clone(&self.backend),
             metrics: Arc::clone(&self.metrics),
             model_id,
@@ -538,7 +543,14 @@ impl OnDemandInkling2Executor {
     async fn acquire_tokenizer(
         &self,
         keep_alive: Option<Duration>,
-    ) -> Result<(tensa_runtime::ModelLease, Arc<Inkling2Tokenizer>), Inkling2ApiError> {
+    ) -> Result<
+        (
+            tensa_runtime::ModelLease,
+            Arc<Inkling2Tokenizer>,
+            Option<Inkling2VisionConfig>,
+        ),
+        Inkling2ApiError,
+    > {
         let opts = AcquireOptions {
             keep_alive,
             pin: false,
@@ -552,7 +564,8 @@ impl OnDemandInkling2Executor {
             .downcast_ref::<LoadedInkling2Model>()
             .ok_or_else(|| Inkling2ApiError::internal("unexpected loaded model type"))?;
         let tok = loaded.tokenizer();
-        Ok((lease, tok))
+        let vcfg = loaded.vision_config();
+        Ok((lease, tok, vcfg))
     }
 }
 
@@ -747,10 +760,16 @@ impl Inkling2Executor for OnDemandInkling2Executor {
                 .count_sem
                 .try_acquire()
                 .map_err(|_| Inkling2ApiError::overloaded("token counter busy; retry shortly"))?;
-            let (_lease, tokenizer) = self.acquire_tokenizer(keep_alive).await?;
+            let (_lease, tokenizer, vision_config) = self.acquire_tokenizer(keep_alive).await?;
             tokio::task::spawn_blocking(move || {
-                count_chat_tokens_with_tokenizer(&tokenizer, &messages, &tools, effort)
-                    .map_err(map_inkling2_err)
+                count_chat_tokens_with_vision(
+                    &tokenizer,
+                    vision_config.as_ref(),
+                    &messages,
+                    &tools,
+                    effort,
+                )
+                .map_err(map_inkling2_err)
             })
             .await
             .map_err(|e| Inkling2ApiError::internal(format!("worker join error: {e}")))?

@@ -435,8 +435,8 @@ pub struct ModelAliasInfo {
 }
 
 impl ModelAliasInfo {
-    /// Whether this `/v1/models` entry can serve Chat endpoints (`qwen4`, `gemma4`, or `chat`
-    /// capability; entries without metadata are treated as legacy Qwen4 aliases).
+    /// Whether this `/v1/models` entry can serve Chat endpoints (`qwen4`, `gemma4`, `inkling2`,
+    /// or `chat` capability; entries without metadata are treated as legacy Qwen4 aliases).
     #[must_use]
     pub fn is_chat_model(&self) -> bool {
         let family = self
