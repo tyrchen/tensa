@@ -1414,7 +1414,6 @@ __device__ __forceinline__ void mlx_moe_grouped_tc_4b_impl(
     const uint g_shift = moe_ctz_u32(p.group_size);
     const uint n_grps = k_dim >> g_shift;
     const ulong packed_cols = static_cast<ulong>(k_dim >> 1);
-    const ulong base_w_row = static_cast<ulong>(exp_id) * out_dim + out_base;
 
     __shared__ uint tg_pairs[32];
     __shared__ float tg_rw[32];
@@ -1456,7 +1455,7 @@ __device__ __forceinline__ void mlx_moe_grouped_tc_4b_impl(
         ? (IS_DOWN ? static_cast<ulong>(tg_pairs[ar]) : static_cast<ulong>(tg_pairs[ar] / p.top_k))
         : 0ull;
     const bool valid_b = (out_base + br < out_dim);
-    const ulong w_row_idx = base_w_row + br;
+    const ulong w_row_idx = static_cast<ulong>(exp_id) * out_dim + out_base + br;
 
     for (uint k0 = 0u; k0 < k_dim; k0 += BK) {
         // Load A tile [32, 32] BF16 (8 bf16/thread).

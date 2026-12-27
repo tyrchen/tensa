@@ -1618,7 +1618,7 @@ fn test_route_a_add3_rmsnorm_and_gpu_topk_metal_parity() {
         );
         let nw = bf16_bytes_to_f32(&nw_bytes);
 
-        let h_buf = ctx.device_buffer_from_slice(&h_bytes).expect("h");
+        let h_buf = ctx.buffer_from_slice(&h_bytes).expect("h");
         let r_buf = ctx
             .device_buffer_from_slice(&f32_bytes(&routed))
             .expect("r");
@@ -1772,13 +1772,11 @@ fn test_route_b_mamba2_verify_and_rollback_metal_parity() {
     let d_skip = rng.vec(h, 0.4);
 
     // Reference: step token-by-token (T=1) saving every intermediate conv + ssm state.
-    let mut ref_conv_cur = ctx.device_buffer_from_slice(&init_conv_bytes).expect("rc");
+    let mut ref_conv_cur = ctx.buffer_from_slice(&init_conv_bytes).expect("rc");
     let mut ref_conv_nxt = ctx
         .alloc_zeroed_buffer(keep * conv_dim * 2, Placement::Host)
         .expect("rcn");
-    let ref_ssm = ctx
-        .device_buffer_from_slice(&f32_bytes(&init_ssm))
-        .expect("rs");
+    let ref_ssm = ctx.buffer_from_slice(&f32_bytes(&init_ssm)).expect("rs");
     let conv_w_b = ctx.device_buffer_from_slice(&conv_w_bytes).expect("cw");
     let conv_b_b = ctx.device_buffer_from_slice(&conv_b_bytes).expect("cb");
     let a_b = ctx.device_buffer_from_slice(&f32_bytes(&a_log)).expect("a");
@@ -1863,9 +1861,7 @@ fn test_route_b_mamba2_verify_and_rollback_metal_parity() {
     let v_conv_stage = ctx
         .alloc_zeroed_buffer((m - 1) * keep * conv_dim * 2, Placement::Host)
         .expect("vcs");
-    let v_ssm = ctx
-        .device_buffer_from_slice(&f32_bytes(&init_ssm))
-        .expect("vs");
+    let v_ssm = ctx.buffer_from_slice(&f32_bytes(&init_ssm)).expect("vs");
     let v_ssm_stage = ctx
         .alloc_zeroed_buffer((m - 1) * h * dh * ns * 4, Placement::Host)
         .expect("vss");
