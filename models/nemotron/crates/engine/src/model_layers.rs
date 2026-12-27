@@ -693,7 +693,14 @@ impl<B: Backend> NemotronEngine<B> {
         let scale = 1.0 / (hd as f32).sqrt();
 
         let num_splits = if t == 1 && kv_len >= SPLIT_KV_MIN_LEN {
-            kv_len.div_ceil(128).clamp(2, MAX_KV_SPLITS) as u32
+            if self.ops.is_cuda() {
+                // Fixed Split-KV partition count on CUDA keeps the `GraphCache` grid signature
+                // 100% invariant from `kv_len = 256` to `32,768` (empty splits early-exit in O(1)),
+                // avoiding `cuGraphInstantiate` stalls every 128 tokens.
+                16u32.min(MAX_KV_SPLITS as u32)
+            } else {
+                kv_len.div_ceil(128).clamp(2, MAX_KV_SPLITS) as u32
+            }
         } else {
             1
         };

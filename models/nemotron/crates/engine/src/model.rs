@@ -9,7 +9,7 @@
 
 use std::{path::Path, sync::Arc};
 
-use tensa_core::{Backend, CommandList, DeviceBuffer};
+use tensa_core::{Backend, BatchOptions, CommandList, DeviceBuffer};
 
 use crate::{
     cache::{NemotronCache, NemotronKvPrecision},
@@ -176,6 +176,17 @@ impl<B: Backend> NemotronEngine<B> {
         Ok(())
     }
 
+    /// Opens a concurrent unretained command batch so both Apple Metal
+    /// (`MTLDispatchTypeConcurrent`) and NVIDIA CUDA (`GraphCache` concurrent DAG replay) overlap
+    /// independent dispatches between explicit [`CommandList::barrier`] calls (3-stage MoE DAG,
+    /// Attention Q/K/V, rollback copies).
+    pub(crate) fn begin_exec_batch(&self) -> Result<B::Batch> {
+        Ok(self.dev.begin(BatchOptions {
+            concurrent: true,
+            caller_keeps_alive: true,
+        })?)
+    }
+
     /// Single-token (`T == 1`) greedy decode fast path.
     ///
     /// Encodes all 52 layers + fused GPU `lm_head_argmax` into a SINGLE command batch and reads
@@ -191,7 +202,7 @@ impl<B: Backend> NemotronEngine<B> {
         self.dev
             .write_device_slice(&mut self.scratch.token_ids_host, &tokens)?;
 
-        let mut enc = self.dev.begin_unretained_batch()?;
+        let mut enc = self.begin_exec_batch()?;
         self.encode_backbone(&mut enc, 1, cache)?;
 
         let d = self.cfg.hidden_size;
@@ -281,7 +292,7 @@ impl<B: Backend> NemotronEngine<B> {
     fn run_chunk_no_logits(&mut self, chunk: &[u32], cache: &mut NemotronCache<B>) -> Result<()> {
         self.dev
             .write_device_slice(&mut self.scratch.token_ids_host, chunk)?;
-        let mut enc = self.dev.begin_unretained_batch()?;
+        let mut enc = self.begin_exec_batch()?;
         self.encode_backbone(&mut enc, chunk.len(), cache)?;
         enc.commit_and_wait()?;
         Self::commit_cache_after_batch(chunk, cache);
@@ -295,7 +306,7 @@ impl<B: Backend> NemotronEngine<B> {
     ) -> Result<Vec<f32>> {
         self.dev
             .write_device_slice(&mut self.scratch.token_ids_host, chunk)?;
-        let mut enc = self.dev.begin_unretained_batch()?;
+        let mut enc = self.begin_exec_batch()?;
         self.encode_backbone(&mut enc, chunk.len(), cache)?;
 
         let d = self.cfg.hidden_size;

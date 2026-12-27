@@ -350,7 +350,7 @@ impl<B: Backend> NemotronEngine<B> {
 
         self.dev
             .write_device_slice(&mut self.scratch.token_ids_host, &tokens)?;
-        let mut enc = self.dev.begin_unretained_batch()?;
+        let mut enc = self.begin_exec_batch()?;
         self.encode_backbone_with_stage(&mut enc, 1, cache, None)?;
 
         let last_norm = self.scratch.norm_bf16.slice(0, d * 2)?;
@@ -426,7 +426,7 @@ impl<B: Backend> NemotronEngine<B> {
 
         self.dev
             .write_device_slice(&mut self.scratch.token_ids_host, &verify_tokens)?;
-        let mut enc = self.dev.begin_unretained_batch()?;
+        let mut enc = self.begin_exec_batch()?;
         self.encode_backbone_with_stage(&mut enc, m, cache, Some(stage))?;
 
         let norms_v = self.scratch.norm_bf16.slice(0, m * d * 2)?;
@@ -467,7 +467,7 @@ impl<B: Backend> NemotronEngine<B> {
 
         // O(1) zero-replay rollback when `accepted < drafts.len()`; 0-byte no-op when all accepted!
         if accepted < drafts.len() && !cache.mamba_slots().is_empty() {
-            let mut rb = self.dev.begin_unretained_batch()?;
+            let mut rb = self.begin_exec_batch()?;
             let conv_off = accepted * stage.conv_slot_bytes;
             let ssm_off = accepted * stage.ssm_slot_bytes;
             for (idx, ms) in cache.mamba_slots().iter().enumerate() {

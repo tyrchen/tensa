@@ -93,6 +93,7 @@ fn checked_bytes(kernel: &'static str, dims: &[usize], elem_bytes: usize) -> Res
 pub struct SharedNopeAttnOps<B: Backend> {
     kv_append_bf16: B::Kernel,
     gqa_attn_bf16: B::Kernel,
+    gqa_attn_fa2_tc_bf16: Option<B::Kernel>,
     splitkv_pass1_bf16: B::Kernel,
     splitkv_pass2_bf16: B::Kernel,
     gqa_attn_rotq4_bf16: B::Kernel,
@@ -115,6 +116,7 @@ impl<B: Backend> SharedNopeAttnOps<B> {
         Ok(Self {
             kv_append_bf16: lib.kernel("nope_kv_append_bf16")?,
             gqa_attn_bf16: lib.kernel("nope_gqa_attn_bf16")?,
+            gqa_attn_fa2_tc_bf16: lib.kernel("nope_gqa_attn_fa2_tc_bf16").ok(),
             splitkv_pass1_bf16: lib.kernel("nope_gqa_decode_splitkv_pass1_bf16")?,
             splitkv_pass2_bf16: lib.kernel("nope_gqa_decode_splitkv_pass2_bf16")?,
             gqa_attn_rotq4_bf16: lib.kernel("nope_gqa_attn_rotq4_bf16")?,
@@ -209,6 +211,19 @@ impl<B: Backend> SharedNopeAttnOps<B> {
             out_bf16.len_bytes(),
             checked_bytes(K, &[ql, hq, hd], 2)?,
         )?;
+
+        if ql >= 16
+            && hd <= 128
+            && let Some(ref fa2_tc) = self.gqa_attn_fa2_tc_bf16
+        {
+            enc.set_kernel(fa2_tc)?;
+            enc.set_buffer(0, q_bf16)?;
+            enc.set_buffer(1, k_cache_bf16)?;
+            enc.set_buffer(2, v_cache_bf16)?;
+            enc.set_buffer(3, out_bf16)?;
+            enc.set_bytes(4, &p)?;
+            return enc.dispatch_threadgroups((1, ql.div_ceil(64), hq), (128, 1, 1));
+        }
 
         let gqa = hq / hkv;
         let g_blocks = gqa.div_ceil(16);

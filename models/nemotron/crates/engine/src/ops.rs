@@ -8,8 +8,8 @@
 use std::{fmt, sync::Arc};
 
 use tensa_core::{
-    Backend, BackendError, DeviceBuffer, DeviceKind, KernelEncoder, KernelLibrary, Placement,
-    Result as CoreResult,
+    Backend, BackendError, DType, DeviceBuffer, DeviceKind, GemmDescriptor, GemmLayout,
+    KernelEncoder, KernelLibrary, Placement, Result as CoreResult,
 };
 use tensa_ops::{
     SharedKvRotOps, SharedMamba2Ops, SharedMoeRouterOps, SharedNopeAttnOps, SharedNvfpOps,
@@ -116,6 +116,12 @@ impl<B: Backend> NemotronOps<B> {
         })
     }
 
+    /// Returns `true` when this kernel bundle targets NVIDIA CUDA.
+    #[must_use]
+    pub const fn is_cuda(&self) -> bool {
+        self.is_cuda
+    }
+
     /// Encodes BF16 embedding lookup `out[T, D] = embed[ids[t], :]`.
     ///
     /// # Errors
@@ -196,6 +202,30 @@ impl<B: Backend> NemotronOps<B> {
             enc.set_bytes(7, &has_bias)?;
             enc.dispatch_threadgroups((n.div_ceil(8), 1, 1), (128, 1, 1))
         } else if self.is_cuda {
+            // Prefill (m >= 16): route through cached `cuBLASLt` BF16 Tensor Core plans (`PR
+            // #225`). Decode / speculative verify (`m <= 4`) stay on pure NVRTC kernels so
+            // `GraphCache` captures the entire 52-layer step into a single CUDA Graph without
+            // cuBLASLt breaks.
+            if m >= 16
+                && enc.try_encode_gemm(
+                    B::reborrow(x_bf16),
+                    B::reborrow(w_bf16),
+                    None,
+                    B::reborrow(y_bf16),
+                    GemmDescriptor {
+                        layout: GemmLayout::Nt,
+                        in_dtype: DType::BF16,
+                        out_dtype: DType::BF16,
+                        m,
+                        n,
+                        k,
+                        alpha: 1.0,
+                        beta: 0.0,
+                    },
+                )?
+            {
+                return Ok(());
+            }
             if let Some(ref nax) = self.bf16_gemm_nax
                 && m >= 64
                 && n >= 64

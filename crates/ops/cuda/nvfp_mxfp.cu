@@ -242,6 +242,202 @@ TENSA_KERNEL nvfp4_simt_qmv_bf16(
     }
 }
 
+// SM80+ Tensor Core 64x64x32 NVFP4 [1,16] GEMM (exact ABI parity with Metal 4 NAX
+// `nvfp4_nax_64x64_{f32,bf16}` so `SharedNvfpOps::linear_nvfp4` dispatches it automatically).
+// Each thread dequantizes 1 complete NVFP4 [1,16] block per K-step (zero wasted lanes!).
+// Grid: (ceil(N / 64), ceil(M / 64), 1), Block: (128, 1, 1).
+template <bool OUT_F32>
+__device__ __forceinline__ void nvfp4_tc_64x64_impl(
+    const bf16_t* A,
+    const uchar* W,
+    const uchar* WS,
+    float* OutF32,
+    bf16_t* OutBf16,
+    Nvfp4MatParams p,
+    uint3 tgid
+) {
+    const uint row0 = tgid.y * 64u;
+    const uint col0 = tgid.x * 64u;
+    if (row0 >= p.M || col0 >= p.N) return;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr uint BK = 32u;
+    constexpr uint K_PAD = BK + 4u;
+    __shared__ ushort sA[64u * K_PAD];
+    __shared__ ushort sB[64u * K_PAD];
+
+    const uint tid = thread_index_in_threadgroup();
+    const uint warp_id = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint gid = lane >> 2;
+    const uint tid4 = lane & 3u;
+    const uint wm = warp_id >> 1;
+    const uint wn = warp_id & 1u;
+
+    float acc[2][4][4];
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            acc[mi][ni][0] = 0.0f;
+            acc[mi][ni][1] = 0.0f;
+            acc[mi][ni][2] = 0.0f;
+            acc[mi][ni][3] = 0.0f;
+        }
+    }
+
+    const uint lr = tid >> 1;
+    const uint lc = (tid & 1u) << 4;
+    const uint gr = row0 + lr;
+    const uint gc = col0 + lr;
+    const bool valid_a = (gr < p.M);
+    const bool valid_b = (gc < p.N);
+    const ulong packed_cols = static_cast<ulong>(p.K >> 1);
+    const ulong scale_cols = static_cast<ulong>(p.K >> 4);
+
+    for (uint k0 = 0u; k0 < p.K; k0 += BK) {
+        // Load A [64, 32] BF16 (16 bf16 = two uint4 / thread).
+        ushort* a_dst = sA + lr * K_PAD + lc;
+        if (valid_a && k0 + lc + 16u <= p.K) {
+            const uint4 v0 = __ldg(reinterpret_cast<const uint4*>(A + static_cast<ulong>(gr) * p.K + k0 + lc));
+            const uint4 v1 = __ldg(reinterpret_cast<const uint4*>(A + static_cast<ulong>(gr) * p.K + k0 + lc + 8u));
+            a_dst[0]  = static_cast<ushort>(v0.x & 0xffffu); a_dst[1]  = static_cast<ushort>(v0.x >> 16);
+            a_dst[2]  = static_cast<ushort>(v0.y & 0xffffu); a_dst[3]  = static_cast<ushort>(v0.y >> 16);
+            a_dst[4]  = static_cast<ushort>(v0.z & 0xffffu); a_dst[5]  = static_cast<ushort>(v0.z >> 16);
+            a_dst[6]  = static_cast<ushort>(v0.w & 0xffffu); a_dst[7]  = static_cast<ushort>(v0.w >> 16);
+            a_dst[8]  = static_cast<ushort>(v1.x & 0xffffu); a_dst[9]  = static_cast<ushort>(v1.x >> 16);
+            a_dst[10] = static_cast<ushort>(v1.y & 0xffffu); a_dst[11] = static_cast<ushort>(v1.y >> 16);
+            a_dst[12] = static_cast<ushort>(v1.z & 0xffffu); a_dst[13] = static_cast<ushort>(v1.z >> 16);
+            a_dst[14] = static_cast<ushort>(v1.w & 0xffffu); a_dst[15] = static_cast<ushort>(v1.w >> 16);
+        } else {
+#pragma unroll
+            for (uint i = 0u; i < 16u; ++i) a_dst[i] = 0u;
+        }
+
+        // Dequantize 1 exact NVFP4 [1, 16] block per thread into sB [64, 32] BF16.
+        ushort* b_dst = sB + lr * K_PAD + lc;
+        if (valid_b && k0 + lc + 16u <= p.K) {
+            const uint blk = (k0 + lc) >> 4;
+            const float sc = nvfp_decode_f8e4m3(__ldg(WS + static_cast<ulong>(gc) * scale_cols + blk));
+            const uint2 pk = __ldg(reinterpret_cast<const uint2*>(
+                W + static_cast<ulong>(gc) * packed_cols + (blk << 3)));
+            b_dst[0]  = f32_to_bf16(nvfp_decode_fp4_nibble( pk.x        & 0xFu) * sc);
+            b_dst[1]  = f32_to_bf16(nvfp_decode_fp4_nibble((pk.x >>  4) & 0xFu) * sc);
+            b_dst[2]  = f32_to_bf16(nvfp_decode_fp4_nibble((pk.x >>  8) & 0xFu) * sc);
+            b_dst[3]  = f32_to_bf16(nvfp_decode_fp4_nibble((pk.x >> 12) & 0xFu) * sc);
+            b_dst[4]  = f32_to_bf16(nvfp_decode_fp4_nibble((pk.x >> 16) & 0xFu) * sc);
+            b_dst[5]  = f32_to_bf16(nvfp_decode_fp4_nibble((pk.x >> 20) & 0xFu) * sc);
+            b_dst[6]  = f32_to_bf16(nvfp_decode_fp4_nibble((pk.x >> 24) & 0xFu) * sc);
+            b_dst[7]  = f32_to_bf16(nvfp_decode_fp4_nibble((pk.x >> 28) & 0xFu) * sc);
+            b_dst[8]  = f32_to_bf16(nvfp_decode_fp4_nibble( pk.y        & 0xFu) * sc);
+            b_dst[9]  = f32_to_bf16(nvfp_decode_fp4_nibble((pk.y >>  4) & 0xFu) * sc);
+            b_dst[10] = f32_to_bf16(nvfp_decode_fp4_nibble((pk.y >>  8) & 0xFu) * sc);
+            b_dst[11] = f32_to_bf16(nvfp_decode_fp4_nibble((pk.y >> 12) & 0xFu) * sc);
+            b_dst[12] = f32_to_bf16(nvfp_decode_fp4_nibble((pk.y >> 16) & 0xFu) * sc);
+            b_dst[13] = f32_to_bf16(nvfp_decode_fp4_nibble((pk.y >> 20) & 0xFu) * sc);
+            b_dst[14] = f32_to_bf16(nvfp_decode_fp4_nibble((pk.y >> 24) & 0xFu) * sc);
+            b_dst[15] = f32_to_bf16(nvfp_decode_fp4_nibble((pk.y >> 28) & 0xFu) * sc);
+        } else {
+#pragma unroll
+            for (uint i = 0u; i < 16u; ++i) b_dst[i] = 0u;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (uint ks = 0u; ks < 2u; ++ks) {
+            const uint kc0 = ks * 16u + tid4 * 2u;
+            const uint kc1 = kc0 + 8u;
+            uint a_frag[2][4];
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const ushort* ap0 = sA + (wm * 32u + static_cast<uint>(mi) * 16u + gid) * K_PAD;
+                const ushort* ap1 = ap0 + 8u * K_PAD;
+                a_frag[mi][0] = tensa_pack_bf16x2(ap0[kc0], ap0[kc0 + 1u]);
+                a_frag[mi][1] = tensa_pack_bf16x2(ap1[kc0], ap1[kc0 + 1u]);
+                a_frag[mi][2] = tensa_pack_bf16x2(ap0[kc1], ap0[kc1 + 1u]);
+                a_frag[mi][3] = tensa_pack_bf16x2(ap1[kc1], ap1[kc1 + 1u]);
+            }
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const ushort* bp = sB + (wn * 32u + static_cast<uint>(ni) * 8u + gid) * K_PAD;
+                const uint b_frag[2] = {
+                    tensa_pack_bf16x2(bp[kc0], bp[kc0 + 1u]),
+                    tensa_pack_bf16x2(bp[kc1], bp[kc1 + 1u]),
+                };
+                tensa_mma_m16n8k16_tc(acc[0][ni], a_frag[0], b_frag, acc[0][ni]);
+                tensa_mma_m16n8k16_tc(acc[1][ni], a_frag[1], b_frag, acc[1][ni]);
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const uint or0 = row0 + wm * 32u + static_cast<uint>(mi) * 16u + gid;
+        const uint or1 = or0 + 8u;
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const uint oc0 = col0 + wn * 32u + static_cast<uint>(ni) * 8u + tid4 * 2u;
+            const uint oc1 = oc0 + 1u;
+            if (or0 < p.M) {
+                if (OUT_F32) {
+                    if (oc0 < p.N) OutF32[static_cast<ulong>(or0) * p.N + oc0] = acc[mi][ni][0] * p.outer_scale;
+                    if (oc1 < p.N) OutF32[static_cast<ulong>(or0) * p.N + oc1] = acc[mi][ni][1] * p.outer_scale;
+                } else {
+                    if (oc0 < p.N) OutBf16[static_cast<ulong>(or0) * p.N + oc0] = f32_to_bf16(acc[mi][ni][0] * p.outer_scale);
+                    if (oc1 < p.N) OutBf16[static_cast<ulong>(or0) * p.N + oc1] = f32_to_bf16(acc[mi][ni][1] * p.outer_scale);
+                }
+            }
+            if (or1 < p.M) {
+                if (OUT_F32) {
+                    if (oc0 < p.N) OutF32[static_cast<ulong>(or1) * p.N + oc0] = acc[mi][ni][2] * p.outer_scale;
+                    if (oc1 < p.N) OutF32[static_cast<ulong>(or1) * p.N + oc1] = acc[mi][ni][3] * p.outer_scale;
+                } else {
+                    if (oc0 < p.N) OutBf16[static_cast<ulong>(or1) * p.N + oc0] = f32_to_bf16(acc[mi][ni][2] * p.outer_scale);
+                    if (oc1 < p.N) OutBf16[static_cast<ulong>(or1) * p.N + oc1] = f32_to_bf16(acc[mi][ni][3] * p.outer_scale);
+                }
+            }
+        }
+    }
+#else
+    const uint sgitg = threadIdx.x >> 5;
+    const uint lane = threadIdx.x & 31u;
+    for (uint n = col0 + sgitg; n < col0 + 64u && n < p.N; n += 4u) {
+        const ushort* w_row = reinterpret_cast<const ushort*>(W + static_cast<ulong>(n) * (p.K >> 1));
+        const uchar* s_row = WS + static_cast<ulong>(n) * (p.K >> 4);
+        for (uint m = row0; m < row0 + 64u && m < p.M; ++m) {
+            float total = nvfp4_simt_dot_row(A + static_cast<ulong>(m) * p.K, w_row, s_row, p.K, lane) * p.outer_scale;
+            if (lane == 0u) {
+                if (OUT_F32) OutF32[static_cast<ulong>(m) * p.N + n] = total;
+                else OutBf16[static_cast<ulong>(m) * p.N + n] = f32_to_bf16(total);
+            }
+        }
+    }
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 2) nvfp4_nax_64x64_f32(
+    TENSA_GRID_PARAM,
+    const bf16_t* A,
+    const uchar* W,
+    const uchar* WS,
+    float* C,
+    Nvfp4MatParams p
+) {
+    nvfp4_tc_64x64_impl<true>(A, W, WS, C, nullptr, p, threadgroup_position_in_grid());
+}
+
+TENSA_KERNEL_BOUNDS(128, 2) nvfp4_nax_64x64_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* A,
+    const uchar* W,
+    const uchar* WS,
+    bf16_t* C,
+    Nvfp4MatParams p
+) {
+    nvfp4_tc_64x64_impl<false>(A, W, WS, nullptr, C, p, threadgroup_position_in_grid());
+}
+
 TENSA_KERNEL mxfp8_simt_qmv_f32(
     TENSA_GRID_PARAM,
     const bf16_t* A,

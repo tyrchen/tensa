@@ -363,6 +363,52 @@ TENSA_KERNEL mamba2_ssd_chunk_dstate_f32(
     uint b_off = d_inner + g * p.n_state;
     float a_end = AcsIn[static_cast<ulong>(t0 + len - 1u) * p.num_heads + h];
 
+    // Vectorized 4-p_idx register-shared B-load fast path: reads B once for all 4 d_head rows
+    // (4x less HBM traffic on Stage 2) with 128-bit float4 stores when n_state is multiple of 4.
+    if ((p.n_state & 3u) == 0u && p.n_state <= 128u && (b_off & 3u) == 0u) {
+        const uint n4 = p.n_state >> 2;
+        if (lane < n4) {
+            const uint n0 = lane << 2;
+            float4 s0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 s1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 s2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 s3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (uint j = 0u; j < len; ++j) {
+                const uint t = t0 + j;
+                const ulong th = static_cast<ulong>(t) * p.num_heads + h;
+                const float decay_dt = expf(a_end - AcsIn[th]) * DtIn[th];
+                const bf16_t* xbc_t = Xbc + static_cast<ulong>(t) * p.conv_dim;
+                const float4 bv = bf16x4_to_f32x4(xbc_t + b_off + n0);
+                const uint xb = h * p.d_head + p0;
+                const float c0 = decay_dt * bf16_to_f32(xbc_t[xb]);
+                s0.x = fmaf(c0, bv.x, s0.x); s0.y = fmaf(c0, bv.y, s0.y);
+                s0.z = fmaf(c0, bv.z, s0.z); s0.w = fmaf(c0, bv.w, s0.w);
+                if (p_cnt > 1u) {
+                    const float c1 = decay_dt * bf16_to_f32(xbc_t[xb + 1u]);
+                    s1.x = fmaf(c1, bv.x, s1.x); s1.y = fmaf(c1, bv.y, s1.y);
+                    s1.z = fmaf(c1, bv.z, s1.z); s1.w = fmaf(c1, bv.w, s1.w);
+                }
+                if (p_cnt > 2u) {
+                    const float c2 = decay_dt * bf16_to_f32(xbc_t[xb + 2u]);
+                    s2.x = fmaf(c2, bv.x, s2.x); s2.y = fmaf(c2, bv.y, s2.y);
+                    s2.z = fmaf(c2, bv.z, s2.z); s2.w = fmaf(c2, bv.w, s2.w);
+                }
+                if (p_cnt > 3u) {
+                    const float c3 = decay_dt * bf16_to_f32(xbc_t[xb + 3u]);
+                    s3.x = fmaf(c3, bv.x, s3.x); s3.y = fmaf(c3, bv.y, s3.y);
+                    s3.z = fmaf(c3, bv.z, s3.z); s3.w = fmaf(c3, bv.w, s3.w);
+                }
+            }
+            float* dst0 = ChunkStates
+                + ((static_cast<ulong>(c) * p.num_heads + h) * p.d_head + p0) * p.n_state;
+            reinterpret_cast<float4*>(dst0)[lane] = s0;
+            if (p_cnt > 1u) reinterpret_cast<float4*>(dst0 + p.n_state)[lane] = s1;
+            if (p_cnt > 2u) reinterpret_cast<float4*>(dst0 + 2ull * p.n_state)[lane] = s2;
+            if (p_cnt > 3u) reinterpret_cast<float4*>(dst0 + 3ull * p.n_state)[lane] = s3;
+        }
+        return;
+    }
+
     for (uint dp = 0u; dp < p_cnt; ++dp) {
         uint p_idx = p0 + dp;
         float* dst = ChunkStates

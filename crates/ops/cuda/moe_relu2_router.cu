@@ -1374,6 +1374,275 @@ TENSA_KERNEL mlx_moe_down_grouped_4b_f32(
     }
 }
 
+// ============================================================================
+// 5b. SM80+ Tensor Core 32x64x32 Grouped MLX-Affine Q4 ReLU^2 MoE
+//     Exact kernel names & ABI as Metal 4 NAX (`mlx_moe_{up_relu2,down}_grouped_nax_4b_*`)
+//     so `SharedRelu2MoeOps` automatically dispatches SM80+ MMA over CSR 32-token tiles!
+//     Grid: (ceil(out_dim / 64), nax_tile_bound, 1), Block: (128, 1, 1) (4 warps).
+// ============================================================================
+template <bool IS_DOWN>
+__device__ __forceinline__ void mlx_moe_grouped_tc_4b_impl(
+    const bf16_t* Act,
+    const uchar* WQ,
+    const bf16_t* Scales,
+    const bf16_t* Zeros,
+    const MlxMoeTile* Tiles,
+    const uint* SortedPairs,
+    const uint* TileCount,
+    const float* TopKW,
+    bf16_t* OutBf16,
+    float* OutF32,
+    Relu2MoeParams p,
+    uint3 tgid
+) {
+    const uint simt_cnt = TileCount[0];
+    const uint nax_cnt = TileCount[1];
+    if (tgid.y >= nax_cnt) return;
+
+    const uint out_dim = IS_DOWN ? p.hidden_dim : p.inter_dim;
+    const uint k_dim = IS_DOWN ? p.inter_dim : p.hidden_dim;
+    const uint out_base = tgid.x * 64u;
+    if (out_base >= out_dim) return;
+
+    const MlxMoeTile tile = Tiles[simt_cnt + tgid.y];
+    const uint exp_id = tile.exp_id;
+    const uint cnt = (tile.cnt < 32u) ? tile.cnt : 32u;
+
+    const uint tid = thread_index_in_threadgroup();
+    const uint warp_id = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint g_shift = moe_ctz_u32(p.group_size);
+    const uint n_grps = k_dim >> g_shift;
+    const ulong packed_cols = static_cast<ulong>(k_dim >> 1);
+    const ulong base_w_row = static_cast<ulong>(exp_id) * out_dim + out_base;
+
+    __shared__ uint tg_pairs[32];
+    __shared__ float tg_rw[32];
+    if (tid < cnt) {
+        const uint pr = SortedPairs[tile.start + tid];
+        tg_pairs[tid] = pr;
+        if (IS_DOWN) tg_rw[tid] = TopKW[pr];
+    }
+    __syncthreads();
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr uint BK = 32u;
+    constexpr uint K_PAD = BK + 4u;
+    __shared__ ushort sA[32u * K_PAD];
+    __shared__ ushort sB[64u * K_PAD];
+
+    const uint gid = lane >> 2;
+    const uint tid4 = lane & 3u;
+    const uint warp_n_base = warp_id * 16u;
+
+    float acc[2][2][4];
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            acc[mi][ni][0] = 0.0f;
+            acc[mi][ni][1] = 0.0f;
+            acc[mi][ni][2] = 0.0f;
+            acc[mi][ni][3] = 0.0f;
+        }
+    }
+
+    const uint ar = tid >> 2;
+    const uint ac = (tid & 3u) << 3;
+    const uint br = tid >> 1;
+    const uint bc = (tid & 1u) << 4;
+    const bool valid_a = (ar < cnt);
+    const ulong act_row = valid_a
+        ? (IS_DOWN ? static_cast<ulong>(tg_pairs[ar]) : static_cast<ulong>(tg_pairs[ar] / p.top_k))
+        : 0ull;
+    const bool valid_b = (out_base + br < out_dim);
+    const ulong w_row_idx = base_w_row + br;
+
+    for (uint k0 = 0u; k0 < k_dim; k0 += BK) {
+        // Load A tile [32, 32] BF16 (8 bf16/thread).
+        ushort* a_dst = sA + ar * K_PAD + ac;
+        if (valid_a && k0 + ac + 8u <= k_dim) {
+            const uint4 v = __ldg(reinterpret_cast<const uint4*>(
+                Act + act_row * k_dim + k0 + ac));
+            a_dst[0] = static_cast<ushort>(v.x & 0xffffu);
+            a_dst[1] = static_cast<ushort>(v.x >> 16);
+            a_dst[2] = static_cast<ushort>(v.y & 0xffffu);
+            a_dst[3] = static_cast<ushort>(v.y >> 16);
+            a_dst[4] = static_cast<ushort>(v.z & 0xffffu);
+            a_dst[5] = static_cast<ushort>(v.z >> 16);
+            a_dst[6] = static_cast<ushort>(v.w & 0xffffu);
+            a_dst[7] = static_cast<ushort>(v.w >> 16);
+        } else {
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                a_dst[i] = (valid_a && k0 + ac + i < k_dim)
+                    ? __ldg(Act + act_row * k_dim + k0 + ac + i) : 0u;
+            }
+        }
+
+        // Dequantize B tile [64, 32] 4-bit -> BF16 (16 nibbles = uint2 / thread).
+        ushort* b_dst = sB + br * K_PAD + bc;
+        if (valid_b && k0 + bc + 16u <= k_dim) {
+            const uint g = (k0 + bc) >> g_shift;
+            const float sc = bf16_to_f32(__ldg(Scales + w_row_idx * n_grps + g));
+            const float zr = bf16_to_f32(__ldg(Zeros + w_row_idx * n_grps + g));
+            const uint2 pk = __ldg(reinterpret_cast<const uint2*>(
+                WQ + w_row_idx * packed_cols + ((k0 + bc) >> 1)));
+            b_dst[0]  = f32_to_bf16(fmaf(static_cast<float>( pk.x        & 0xFu), sc, zr));
+            b_dst[1]  = f32_to_bf16(fmaf(static_cast<float>((pk.x >>  4) & 0xFu), sc, zr));
+            b_dst[2]  = f32_to_bf16(fmaf(static_cast<float>((pk.x >>  8) & 0xFu), sc, zr));
+            b_dst[3]  = f32_to_bf16(fmaf(static_cast<float>((pk.x >> 12) & 0xFu), sc, zr));
+            b_dst[4]  = f32_to_bf16(fmaf(static_cast<float>((pk.x >> 16) & 0xFu), sc, zr));
+            b_dst[5]  = f32_to_bf16(fmaf(static_cast<float>((pk.x >> 20) & 0xFu), sc, zr));
+            b_dst[6]  = f32_to_bf16(fmaf(static_cast<float>((pk.x >> 24) & 0xFu), sc, zr));
+            b_dst[7]  = f32_to_bf16(fmaf(static_cast<float>((pk.x >> 28) & 0xFu), sc, zr));
+            b_dst[8]  = f32_to_bf16(fmaf(static_cast<float>( pk.y        & 0xFu), sc, zr));
+            b_dst[9]  = f32_to_bf16(fmaf(static_cast<float>((pk.y >>  4) & 0xFu), sc, zr));
+            b_dst[10] = f32_to_bf16(fmaf(static_cast<float>((pk.y >>  8) & 0xFu), sc, zr));
+            b_dst[11] = f32_to_bf16(fmaf(static_cast<float>((pk.y >> 12) & 0xFu), sc, zr));
+            b_dst[12] = f32_to_bf16(fmaf(static_cast<float>((pk.y >> 16) & 0xFu), sc, zr));
+            b_dst[13] = f32_to_bf16(fmaf(static_cast<float>((pk.y >> 20) & 0xFu), sc, zr));
+            b_dst[14] = f32_to_bf16(fmaf(static_cast<float>((pk.y >> 24) & 0xFu), sc, zr));
+            b_dst[15] = f32_to_bf16(fmaf(static_cast<float>((pk.y >> 28) & 0xFu), sc, zr));
+        } else {
+#pragma unroll
+            for (uint i = 0u; i < 16u; ++i) b_dst[i] = 0u;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (uint ks = 0u; ks < 2u; ++ks) {
+            const uint kc0 = ks * 16u + tid4 * 2u;
+            const uint kc1 = kc0 + 8u;
+            uint a_frag[2][4];
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const ushort* ap0 = sA + (static_cast<uint>(mi) * 16u + gid) * K_PAD;
+                const ushort* ap1 = ap0 + 8u * K_PAD;
+                a_frag[mi][0] = tensa_pack_bf16x2(ap0[kc0], ap0[kc0 + 1u]);
+                a_frag[mi][1] = tensa_pack_bf16x2(ap1[kc0], ap1[kc0 + 1u]);
+                a_frag[mi][2] = tensa_pack_bf16x2(ap0[kc1], ap0[kc1 + 1u]);
+                a_frag[mi][3] = tensa_pack_bf16x2(ap1[kc1], ap1[kc1 + 1u]);
+            }
+#pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                const ushort* bp = sB + (warp_n_base + static_cast<uint>(ni) * 8u + gid) * K_PAD;
+                const uint b_frag[2] = {
+                    tensa_pack_bf16x2(bp[kc0], bp[kc0 + 1u]),
+                    tensa_pack_bf16x2(bp[kc1], bp[kc1 + 1u]),
+                };
+                tensa_mma_m16n8k16_tc(acc[0][ni], a_frag[0], b_frag, acc[0][ni]);
+                tensa_mma_m16n8k16_tc(acc[1][ni], a_frag[1], b_frag, acc[1][ni]);
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const uint r0 = static_cast<uint>(mi) * 16u + gid;
+        const uint r1 = r0 + 8u;
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            const uint c0 = out_base + warp_n_base + static_cast<uint>(ni) * 8u + tid4 * 2u;
+            const uint c1 = c0 + 1u;
+            if (r0 < cnt) {
+                const uint pr = tg_pairs[r0];
+                if (IS_DOWN) {
+                    const float rw = tg_rw[r0];
+                    if (c0 < out_dim) OutF32[static_cast<ulong>(pr) * out_dim + c0] = acc[mi][ni][0] * rw;
+                    if (c1 < out_dim) OutF32[static_cast<ulong>(pr) * out_dim + c1] = acc[mi][ni][1] * rw;
+                } else {
+                    if (c0 < out_dim) OutBf16[static_cast<ulong>(pr) * out_dim + c0] = f32_to_bf16(relu2_f32_scalar(acc[mi][ni][0]));
+                    if (c1 < out_dim) OutBf16[static_cast<ulong>(pr) * out_dim + c1] = f32_to_bf16(relu2_f32_scalar(acc[mi][ni][1]));
+                }
+            }
+            if (r1 < cnt) {
+                const uint pr = tg_pairs[r1];
+                if (IS_DOWN) {
+                    const float rw = tg_rw[r1];
+                    if (c0 < out_dim) OutF32[static_cast<ulong>(pr) * out_dim + c0] = acc[mi][ni][2] * rw;
+                    if (c1 < out_dim) OutF32[static_cast<ulong>(pr) * out_dim + c1] = acc[mi][ni][3] * rw;
+                } else {
+                    if (c0 < out_dim) OutBf16[static_cast<ulong>(pr) * out_dim + c0] = f32_to_bf16(relu2_f32_scalar(acc[mi][ni][2]));
+                    if (c1 < out_dim) OutBf16[static_cast<ulong>(pr) * out_dim + c1] = f32_to_bf16(relu2_f32_scalar(acc[mi][ni][3]));
+                }
+            }
+        }
+    }
+#else
+    // Portable fallback for SM < 80
+    for (uint col = out_base + warp_id; col < out_base + 64u && col < out_dim; col += 4u) {
+        const ulong row_idx = static_cast<ulong>(exp_id) * out_dim + col;
+        const uchar* wq_row = WQ + row_idx * packed_cols;
+        const bf16_t* sc_row = Scales + row_idx * n_grps;
+        const bf16_t* zr_row = Zeros + row_idx * n_grps;
+        for (uint ti = 0u; ti < cnt; ++ti) {
+            const uint pr = tg_pairs[ti];
+            const ulong a_row = IS_DOWN ? static_cast<ulong>(pr) : static_cast<ulong>(pr / p.top_k);
+            const bf16_t* a_ptr = Act + a_row * k_dim;
+            float sum = 0.0f;
+            for (uint pb = lane; pb < packed_cols; pb += 32u) {
+                const uint k = pb << 1;
+                const uint g = k >> g_shift;
+                const float sc = bf16_to_f32(sc_row[g]);
+                const float zr = bf16_to_f32(zr_row[g]);
+                const uchar b = wq_row[pb];
+                const float x0 = bf16_to_f32(a_ptr[k]);
+                const float x1 = bf16_to_f32(a_ptr[k + 1u]);
+                sum = fmaf(fmaf(x0, static_cast<float>(b & 0xFu), x1 * static_cast<float>(b >> 4)),
+                           sc, fmaf(x0 + x1, zr, sum));
+            }
+            const float tot = simd_sum(sum);
+            if (lane == 0u) {
+                if (IS_DOWN) {
+                    OutF32[static_cast<ulong>(pr) * out_dim + col] = tot * tg_rw[ti];
+                } else {
+                    OutBf16[static_cast<ulong>(pr) * out_dim + col] = f32_to_bf16(relu2_f32_scalar(tot));
+                }
+            }
+        }
+    }
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 2) mlx_moe_up_relu2_grouped_nax_4b_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* X,
+    const uchar* W1Q,
+    const bf16_t* S1,
+    const bf16_t* Z1,
+    const MlxMoeTile* Tiles,
+    const uint* SortedPairs,
+    const uint* TileCount,
+    bf16_t* Inter,
+    Relu2MoeParams p
+) {
+    mlx_moe_grouped_tc_4b_impl<false>(
+        X, W1Q, S1, Z1, Tiles, SortedPairs, TileCount, nullptr, Inter, nullptr, p,
+        threadgroup_position_in_grid()
+    );
+}
+
+TENSA_KERNEL_BOUNDS(128, 2) mlx_moe_down_grouped_nax_4b_f32(
+    TENSA_GRID_PARAM,
+    const bf16_t* Inter,
+    const uchar* W2Q,
+    const bf16_t* S2,
+    const bf16_t* Z2,
+    const MlxMoeTile* Tiles,
+    const uint* SortedPairs,
+    const uint* TileCount,
+    const float* TopKW,
+    float* PartialOut,
+    Relu2MoeParams p
+) {
+    mlx_moe_grouped_tc_4b_impl<true>(
+        Inter, W2Q, S2, Z2, Tiles, SortedPairs, TileCount, TopKW, nullptr, PartialOut, p,
+        threadgroup_position_in_grid()
+    );
+}
+
 TENSA_KERNEL mlx_moe_up_relu2_8b_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* X,
