@@ -8312,6 +8312,7 @@ dependencies = [
  "tensa-core",
  "tensa-cuda",
  "tensa-gemma4-backbone",
+ "tensa-guidance",
  "tensa-metal",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",

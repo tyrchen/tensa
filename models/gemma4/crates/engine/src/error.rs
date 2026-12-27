@@ -8,6 +8,15 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Errors produced by Gemma 4 chat/multimodal loading, prompt rendering, and generation.
 #[derive(Debug, Error)]
 pub enum Error {
+    /// Failure to compile, execute or validate a response constraint.
+    #[error(transparent)]
+    Guidance(#[from] tensa_guidance::GuidanceError),
+    /// The token budget ended before a valid response could be delivered.
+    #[error("structured output truncated after {generated_tokens} tokens")]
+    Length {
+        /// Number of sampled content tokens.
+        generated_tokens: usize,
+    },
     /// Underlying Gemma 4 GPU backbone failure.
     #[error("Gemma 4 backbone error: {0}")]
     Backbone(#[from] tensa_gemma4_backbone::Gemma4Error),

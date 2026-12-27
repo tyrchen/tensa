@@ -14,7 +14,9 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use serde_json::{Value, json};
-use tensa_gemma4::{ChatMessage, GenerationResult, StreamDelta, ToolCallRecord, ToolDefinition};
+use tensa_gemma4::{
+    ChatMessage, GenerationResult, ResponseFormat, StreamDelta, ToolCallRecord, ToolDefinition,
+};
 use tensa_runtime::{ArtifactStore, JobManager, MemoryDriver, ModelManager, RuntimeConfig};
 use tensa_server::TensaServerState;
 use tensa_server_builtins::{
@@ -53,6 +55,7 @@ impl MemoryDriver for DummyDriver {
 
 #[derive(Debug)]
 struct RecordedCall {
+    response_format: ResponseFormat,
     model_id: String,
     enable_thinking: bool,
     tool_count: usize,
@@ -108,6 +111,7 @@ impl Gemma4Executor for MockGemma4Executor {
         let metrics = Arc::clone(&self.metrics);
         if let Ok(mut guard) = self.calls.lock() {
             guard.push(RecordedCall {
+                response_format: input.response_format,
                 model_id: input.model_id.clone(),
                 enable_thinking: input.enable_thinking,
                 tool_count: input.tools.len(),
@@ -671,5 +675,32 @@ async fn test_should_coexist_with_qwen4_and_enforce_auth_and_metrics() -> Result
     let metrics_text = String::from_utf8(to_bytes(resp.into_body(), 1024 * 1024).await?.to_vec())?;
     assert!(metrics_text.contains("qwen4_requests_total "));
     assert!(metrics_text.contains("gemma4_requests_total 1\n"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_forward_json_schema_without_reasoning_and_reject_json_stops() -> Result<()> {
+    let (router, exec, _dir) = build_gemma_only_router(false)?;
+    let mut request = json!({
+        "model":"gemma4","messages":[{"role":"user","content":"hello"}],
+        "response_format":{"type":"json_schema","json_schema":{"name":"example","schema":{"type":"object"},"strict":true}}
+    });
+    let (status, _) = send_json(&router, "/v1/chat/completions", request.clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    request["stop"] = json!("}");
+    let (status, _) = send_json(&router, "/v1/chat/completions", request).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let calls = exec.calls.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+    assert_eq!(calls.len(), 1);
+    assert!(!calls[0].enable_thinking);
+    assert_eq!(
+        calls[0].response_format,
+        ResponseFormat::JsonSchema {
+            name: "example".into(),
+            description: None,
+            schema: json!({"type":"object"}),
+            strict: true
+        }
+    );
     Ok(())
 }

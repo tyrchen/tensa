@@ -2192,6 +2192,68 @@ mod metal_e2e {
     }
 
     #[test]
+    fn test_should_constrain_first_readout_and_reject_incompatible_channels()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        write_tiny_gemma4_checkpoint(dir.path(), &TinyGemma4Spec::default());
+        let dev = Arc::new(MetalContext::new()?);
+        // This fixture normally pads the output head by two rows. Require a
+        // byte-exact binding, then fill those rows for the positive case.
+        let mut tokenizer: serde_json::Value =
+            serde_json::from_slice(&build_gemma4_tokenizer_bytes())?;
+        let opts = GenerationOptions {
+            temperature: 0.0,
+            max_tokens: 48,
+            ..GenerationOptions::default()
+        }
+        .with_response_format(tensa_gemma4::ResponseFormat::JsonSchema {
+            name: "literal".into(),
+            description: None,
+            strict: true,
+            schema: json!({"const":"<|tool_call>"}),
+        });
+        {
+            let model = Gemma4ChatModel::load(dev.clone(), dir.path(), LoadOptions::default())?;
+            let prompt = model.prepare_completion("Write Markdown")?;
+            assert!(matches!(
+                model.prepare_format(&prompt, &opts),
+                Err(Error::Guidance(tensa_gemma4::GuidanceError::Tokenizer(_)))
+            ));
+        }
+        tokenizer["model"]["vocab"]["unusedA"] = json!(270);
+        tokenizer["model"]["vocab"]["unusedB"] = json!(271);
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            serde_json::to_vec(&tokenizer)?,
+        )?;
+        let model = Gemma4ChatModel::load(dev, dir.path(), LoadOptions::default())?;
+        let messages = [ChatMessage {
+            role: "user".into(),
+            content: ChatContent::Text("Write Markdown".into()),
+        }];
+        let reasoning = model.prepare_chat(&messages, &[], true)?;
+        assert!(matches!(
+            model.prepare_format(&reasoning, &opts),
+            Err(Error::InvalidInput(_))
+        ));
+        for cached in [false, true] {
+            let result = model.generate_formatted(
+                model.prepare_chat(&messages, &[], false)?,
+                &opts,
+                |_| Ok(()),
+                |_| {},
+            )?;
+            assert_eq!(result.cached_prefix_tokens > 0, cached);
+            assert_eq!(
+                serde_json::from_str::<String>(&result.text)?,
+                "<|tool_call>"
+            );
+            assert!(result.tool_calls.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_metal_gemma4_chat_model_multi_turn_prefix_reuse_and_clear_kv() {
         let dir = tempfile::tempdir().expect("tempdir chat prefix");
         write_tiny_gemma4_checkpoint(dir.path(), &TinyGemma4Spec::default());

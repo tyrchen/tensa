@@ -15,6 +15,7 @@ default = []
 cuda = ["dep:tensa-cuda", "tensa-gemma4-backbone/cuda"]
 
 [dependencies]
+tensa-guidance = { workspace = true, features = ["hf"] }
 blake3.workspace = true
 tensa-gemma4-backbone.workspace = true
 rand.workspace = true
