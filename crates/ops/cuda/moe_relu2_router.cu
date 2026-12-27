@@ -41,6 +41,13 @@ struct Relu2MoeTile {
     uint p[8];
 };
 
+struct MlxMoeTile {
+    uint exp_id;
+    uint start;
+    uint cnt;
+    uint pad;
+};
+
 __device__ __forceinline__ float relu2_f32_scalar(float x) {
     float r = fmaxf(x, 0.0f);
     return r * r;
@@ -288,6 +295,20 @@ TENSA_KERNEL relu2_f32(
     uint3 gid = thread_position_in_grid();
     if (gid.x >= p.count) return;
     Y[gid.x] = relu2_f32_scalar(X[gid.x]);
+}
+
+TENSA_KERNEL add_f32_bf16_to_bf16(
+    TENSA_GRID_PARAM,
+    const float* A,
+    const bf16_t* B,
+    bf16_t* Out,
+    Relu2ElemParams p
+) {
+    uint3 gid = thread_position_in_grid();
+    uint i0 = gid.x << 2;
+    for (uint i = i0; i < p.count && i < i0 + 4u; ++i) {
+        Out[i] = f32_to_bf16(A[i] + bf16_to_f32(B[i]));
+    }
 }
 
 TENSA_KERNEL bf16_moe_up_relu2_bf16(
@@ -564,6 +585,13 @@ __device__ __forceinline__ float mlx_q8_dot_row(
     return simd_sum(acc);
 }
 
+__device__ __forceinline__ float moe_sub8_sum(float v) {
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+    return v;
+}
+
 TENSA_KERNEL mlx_moe_up_relu2_4b_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* X,
@@ -577,31 +605,59 @@ TENSA_KERNEL mlx_moe_up_relu2_4b_bf16(
     uint3 tgid = threadgroup_position_in_grid();
     uint sgitg = threadIdx.x >> 5;
     uint lane = threadIdx.x & 31u;
-    uint inter_row = tgid.x * 4u + sgitg;
+    uint row0 = (tgid.x * 4u + sgitg) * 2u;
     uint pair_idx = tgid.y;
-    if (inter_row >= p.inter_dim || pair_idx >= p.num_tokens * p.top_k) return;
+    if (row0 >= p.inter_dim || pair_idx >= p.num_tokens * p.top_k) return;
 
     uint tok = pair_idx / p.top_k;
     uint exp_id = TopKIdx[pair_idx];
     if (exp_id >= p.num_experts) {
-        if (lane == 0u) Inter[static_cast<ulong>(pair_idx) * p.inter_dim + inter_row] = f32_to_bf16(0.0f);
+        if (lane == 0u) {
+            Inter[static_cast<ulong>(pair_idx) * p.inter_dim + row0] = f32_to_bf16(0.0f);
+            if (row0 + 1u < p.inter_dim) {
+                Inter[static_cast<ulong>(pair_idx) * p.inter_dim + row0 + 1u] = f32_to_bf16(0.0f);
+            }
+        }
         return;
     }
 
+    uint r0 = row0;
+    uint r1 = (row0 + 1u < p.inter_dim) ? (row0 + 1u) : (p.inter_dim - 1u);
     uint g_shift = moe_ctz_u32(p.group_size);
     uint n_grps = p.hidden_dim >> g_shift;
-    ulong row_idx = static_cast<ulong>(exp_id) * p.inter_dim + inter_row;
-    float total = mlx_q4_dot_row(
-        X + static_cast<ulong>(tok) * p.hidden_dim,
-        W1Q + row_idx * (p.hidden_dim >> 1),
-        S1 + row_idx * n_grps,
-        Z1 + row_idx * n_grps,
-        p.hidden_dim,
-        g_shift,
-        lane
-    );
+    ulong packed_cols = static_cast<ulong>(p.hidden_dim >> 1);
+    ulong base0 = static_cast<ulong>(exp_id) * p.inter_dim + r0;
+    ulong base1 = static_cast<ulong>(exp_id) * p.inter_dim + r1;
+
+    const bf16_t* xr = X + static_cast<ulong>(tok) * p.hidden_dim;
+    const uchar* w0 = W1Q + base0 * packed_cols;
+    const uchar* w1 = W1Q + base1 * packed_cols;
+    const bf16_t* s0 = S1 + base0 * n_grps;
+    const bf16_t* s1 = S1 + base1 * n_grps;
+    const bf16_t* z0 = Z1 + base0 * n_grps;
+    const bf16_t* z1 = Z1 + base1 * n_grps;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    uint num_octs = p.hidden_dim >> 3;
+    for (uint oct = lane; oct < num_octs; oct += 32u) {
+        uint k0 = oct << 3;
+        uint g = k0 >> g_shift;
+        float4 a0 = bf16x4_to_f32x4(xr + k0);
+        float4 a1 = bf16x4_to_f32x4(xr + k0 + 4u);
+        float xsum = ((a0.x + a0.y) + (a0.z + a0.w)) + ((a1.x + a1.y) + (a1.z + a1.w));
+        uint pk0 = *reinterpret_cast<const uint*>(w0 + (oct << 2));
+        uint pk1 = *reinterpret_cast<const uint*>(w1 + (oct << 2));
+        acc0 = fmaf(moe_q4_dot8(pk0, a0, a1), bf16_to_f32(s0[g]), fmaf(xsum, bf16_to_f32(z0[g]), acc0));
+        acc1 = fmaf(moe_q4_dot8(pk1, a0, a1), bf16_to_f32(s1[g]), fmaf(xsum, bf16_to_f32(z1[g]), acc1));
+    }
+    float t0 = simd_sum(acc0);
+    float t1 = simd_sum(acc1);
     if (lane == 0u) {
-        Inter[static_cast<ulong>(pair_idx) * p.inter_dim + inter_row] = f32_to_bf16(relu2_f32_scalar(total));
+        Inter[static_cast<ulong>(pair_idx) * p.inter_dim + row0] = f32_to_bf16(relu2_f32_scalar(t0));
+        if (row0 + 1u < p.inter_dim) {
+            Inter[static_cast<ulong>(pair_idx) * p.inter_dim + row0 + 1u] = f32_to_bf16(relu2_f32_scalar(t1));
+        }
     }
 }
 
@@ -619,32 +675,154 @@ TENSA_KERNEL mlx_moe_down_combine_4b_f32(
     uint3 tgid = threadgroup_position_in_grid();
     uint sgitg = threadIdx.x >> 5;
     uint lane = threadIdx.x & 31u;
-    uint out_row = tgid.x * 4u + sgitg;
+    uint row0 = (tgid.x * 4u + sgitg) * 2u;
     uint tok = tgid.y;
-    if (out_row >= p.hidden_dim || tok >= p.num_tokens) return;
+    if (row0 >= p.hidden_dim || tok >= p.num_tokens) return;
 
+    uint r0 = row0;
+    uint r1 = (row0 + 1u < p.hidden_dim) ? (row0 + 1u) : (p.hidden_dim - 1u);
+    uint sub = lane >> 3;
+    uint sub_lane = lane & 7u;
     uint g_shift = moe_ctz_u32(p.group_size);
     uint n_grps = p.inter_dim >> g_shift;
-    float sum = 0.0f;
-    for (uint k = 0u; k < p.top_k; ++k) {
+    ulong packed_cols = static_cast<ulong>(p.inter_dim >> 1);
+
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    for (uint k = sub; k < p.top_k; k += 4u) {
         uint pair_idx = tok * p.top_k + k;
         uint exp_id = TopKIdx[pair_idx];
         if (exp_id >= p.num_experts) continue;
         float rw = TopKW[pair_idx];
-        ulong row_idx = static_cast<ulong>(exp_id) * p.hidden_dim + out_row;
-        float d = mlx_q4_dot_row(
-            Inter + static_cast<ulong>(pair_idx) * p.inter_dim,
-            W2Q + row_idx * (p.inter_dim >> 1),
-            S2 + row_idx * n_grps,
-            Z2 + row_idx * n_grps,
-            p.inter_dim,
-            g_shift,
-            lane
-        );
-        sum = fmaf(d, rw, sum);
+        ulong base0 = static_cast<ulong>(exp_id) * p.hidden_dim + r0;
+        ulong base1 = static_cast<ulong>(exp_id) * p.hidden_dim + r1;
+        const bf16_t* ir = Inter + static_cast<ulong>(pair_idx) * p.inter_dim;
+        const uchar* w0 = W2Q + base0 * packed_cols;
+        const uchar* w1 = W2Q + base1 * packed_cols;
+        const bf16_t* s0 = S2 + base0 * n_grps;
+        const bf16_t* s1 = S2 + base1 * n_grps;
+        const bf16_t* z0 = Z2 + base0 * n_grps;
+        const bf16_t* z1 = Z2 + base1 * n_grps;
+
+        float k0_acc = 0.0f;
+        float k1_acc = 0.0f;
+        uint num_octs = p.inter_dim >> 3;
+        for (uint oct = sub_lane; oct < num_octs; oct += 8u) {
+            uint c0 = oct << 3;
+            uint g = c0 >> g_shift;
+            float4 a0 = bf16x4_to_f32x4(ir + c0);
+            float4 a1 = bf16x4_to_f32x4(ir + c0 + 4u);
+            float xsum = ((a0.x + a0.y) + (a0.z + a0.w)) + ((a1.x + a1.y) + (a1.z + a1.w));
+            uint pk0 = *reinterpret_cast<const uint*>(w0 + (oct << 2));
+            uint pk1 = *reinterpret_cast<const uint*>(w1 + (oct << 2));
+            k0_acc = fmaf(moe_q4_dot8(pk0, a0, a1), bf16_to_f32(s0[g]), fmaf(xsum, bf16_to_f32(z0[g]), k0_acc));
+            k1_acc = fmaf(moe_q4_dot8(pk1, a0, a1), bf16_to_f32(s1[g]), fmaf(xsum, bf16_to_f32(z1[g]), k1_acc));
+        }
+        sum0 = fmaf(k0_acc, rw, sum0);
+        sum1 = fmaf(k1_acc, rw, sum1);
     }
+    float tot0 = simd_sum(sum0);
+    float tot1 = simd_sum(sum1);
     if (lane == 0u) {
-        Out[static_cast<ulong>(tok) * p.hidden_dim + out_row] = sum;
+        Out[static_cast<ulong>(tok) * p.hidden_dim + row0] = tot0;
+        if (row0 + 1u < p.hidden_dim) {
+            Out[static_cast<ulong>(tok) * p.hidden_dim + row0 + 1u] = tot1;
+        }
+    }
+}
+
+TENSA_KERNEL mlx_moe_build_tiles_u32(
+    TENSA_GRID_PARAM,
+    const uint* TopKIdx,
+    MlxMoeTile* Tiles,
+    uint* SortedPairs,
+    uint* TileCount,
+    Relu2MoeParams p
+) {
+    uint tid = threadIdx.x;
+    __shared__ uint tg_cnt[256];
+    __shared__ uint tg_exp_start[256];
+    __shared__ uint tg_simt_off[256];
+    __shared__ uint tg_nax_off[256];
+    __shared__ uint tg_cursor[256];
+    __shared__ uint tg_simt_total;
+
+    tg_cnt[tid] = 0u;
+    tg_cnt[tid + 128u] = 0u;
+    tg_cursor[tid] = 0u;
+    tg_cursor[tid + 128u] = 0u;
+    __syncthreads();
+
+    uint pairs = p.num_tokens * p.top_k;
+    for (uint pair = tid; pair < pairs; pair += 128u) {
+        uint e = TopKIdx[pair];
+        if (e < p.num_experts) {
+            atomicAdd(&tg_cnt[e], 1u);
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint pair_running = 0u;
+        uint simt_running = 0u;
+        uint nax_running = 0u;
+        for (uint e = 0u; e < p.num_experts; ++e) {
+            uint c = tg_cnt[e];
+            tg_exp_start[e] = pair_running;
+            tg_simt_off[e] = simt_running;
+            tg_nax_off[e] = nax_running;
+            pair_running += c;
+            if (p.pad0 != 0u) {
+                uint full32 = c >> 5u;
+                uint rem = c & 31u;
+                nax_running += full32 + ((rem >= 3u) ? 1u : 0u);
+                simt_running += (rem == 1u || rem == 2u) ? 1u : 0u;
+            } else {
+                simt_running += (c + 7u) >> 3u;
+            }
+        }
+        tg_simt_total = simt_running;
+        TileCount[0] = simt_running;
+        TileCount[1] = nax_running;
+        TileCount[2] = simt_running + nax_running;
+    }
+    __syncthreads();
+
+    uint simt_total = tg_simt_total;
+    for (uint e = tid; e < p.num_experts; e += 128u) {
+        uint c = tg_cnt[e];
+        if (c == 0u) continue;
+        uint base = tg_exp_start[e];
+        if (p.pad0 != 0u) {
+            uint full32 = c >> 5u;
+            uint rem = c & 31u;
+            uint nax_base = simt_total + tg_nax_off[e];
+            for (uint k = 0u; k < full32; ++k) {
+                Tiles[nax_base + k] = { e, base + (k << 5u), 32u, 0u };
+            }
+            uint tail_start = base + (full32 << 5u);
+            if (rem >= 3u) {
+                Tiles[nax_base + full32] = { e, tail_start, rem, 0u };
+            } else if (rem > 0u) {
+                Tiles[tg_simt_off[e]] = { e, tail_start, rem, 0u };
+            }
+        } else {
+            uint n_tiles = (c + 7u) >> 3u;
+            uint t_base = tg_simt_off[e];
+            for (uint k = 0u; k < n_tiles; ++k) {
+                uint off = k << 3u;
+                uint len = (c - off < 8u) ? (c - off) : 8u;
+                Tiles[t_base + k] = { e, base + off, len, 0u };
+            }
+        }
+    }
+
+    for (uint pair = tid; pair < pairs; pair += 128u) {
+        uint e = TopKIdx[pair];
+        if (e < p.num_experts) {
+            uint pos = atomicAdd(&tg_cursor[e], 1u);
+            SortedPairs[tg_exp_start[e] + pos] = pair;
+        }
     }
 }
 
@@ -654,7 +832,8 @@ TENSA_KERNEL mlx_moe_up_relu2_grouped_4b_bf16(
     const uchar* W1Q,
     const bf16_t* S1,
     const bf16_t* Z1,
-    const Relu2MoeTile* Tiles,
+    const MlxMoeTile* Tiles,
+    const uint* SortedPairs,
     const uint* TileCount,
     bf16_t* Inter,
     Relu2MoeParams p
@@ -662,12 +841,16 @@ TENSA_KERNEL mlx_moe_up_relu2_grouped_4b_bf16(
     uint3 tgid = threadgroup_position_in_grid();
     uint sgitg = threadIdx.x >> 5;
     uint lane = threadIdx.x & 31u;
+    uint tile_limit = (p.pad0 != 0u) ? TileCount[0] : TileCount[2];
     uint tile_idx = tgid.y;
-    if (tile_idx >= TileCount[2]) return;
-    uint inter_row = tgid.x * 4u + sgitg;
+    if (tile_idx >= tile_limit) return;
+
+    uint sub_id = (sgitg << 2) + (lane >> 3);
+    uint sub_lane = lane & 7u;
+    uint inter_row = tgid.x * 16u + sub_id;
     if (inter_row >= p.inter_dim) return;
 
-    Relu2MoeTile tile = Tiles[tile_idx];
+    MlxMoeTile tile = Tiles[tile_idx];
     uint exp_id = tile.exp_id;
     uint cnt = (tile.cnt < 8u) ? tile.cnt : 8u;
     uint g_shift = moe_ctz_u32(p.group_size);
@@ -677,27 +860,43 @@ TENSA_KERNEL mlx_moe_up_relu2_grouped_4b_bf16(
     const bf16_t* sc_row = S1 + row_idx * n_grps;
     const bf16_t* zr_row = Z1 + row_idx * n_grps;
 
+    uint pairs_local[8];
+    uint toks_local[8];
+    for (uint ti = 0u; ti < cnt; ++ti) {
+        uint pr = SortedPairs[tile.start + ti];
+        pairs_local[ti] = pr;
+        toks_local[ti] = pr / p.top_k;
+    }
+
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     uint num_octs = p.hidden_dim >> 3;
-    for (uint oct = lane; oct < num_octs; oct += 32u) {
+    for (uint oct = sub_lane; oct < num_octs; oct += 8u) {
         uint k0 = oct << 3;
         uint g = k0 >> g_shift;
         float sc = bf16_to_f32(sc_row[g]);
         float zr = bf16_to_f32(zr_row[g]);
         uint pk = *reinterpret_cast<const uint*>(wq_row + (oct << 2));
+        float4 w0 = make_float4(
+            fmaf(static_cast<float>(pk & 15u), sc, zr),
+            fmaf(static_cast<float>((pk >> 4u) & 15u), sc, zr),
+            fmaf(static_cast<float>((pk >> 8u) & 15u), sc, zr),
+            fmaf(static_cast<float>((pk >> 12u) & 15u), sc, zr)
+        );
+        float4 w1 = make_float4(
+            fmaf(static_cast<float>((pk >> 16u) & 15u), sc, zr),
+            fmaf(static_cast<float>((pk >> 20u) & 15u), sc, zr),
+            fmaf(static_cast<float>((pk >> 24u) & 15u), sc, zr),
+            fmaf(static_cast<float>((pk >> 28u) & 15u), sc, zr)
+        );
         for (uint ti = 0u; ti < cnt; ++ti) {
-            uint tok = tile.p[ti] / p.top_k;
-            const bf16_t* xr = X + static_cast<ulong>(tok) * p.hidden_dim + k0;
-            float4 a0 = bf16x4_to_f32x4(xr);
-            float4 a1 = bf16x4_to_f32x4(xr + 4u);
-            float xsum = ((a0.x + a0.y) + (a0.z + a0.w)) + ((a1.x + a1.y) + (a1.z + a1.w));
-            acc[ti] = fmaf(moe_q4_dot8(pk, a0, a1), sc, fmaf(xsum, zr, acc[ti]));
+            const bf16_t* xr = X + static_cast<ulong>(toks_local[ti]) * p.hidden_dim + k0;
+            acc[ti] += tensa_dot4(bf16x4_to_f32x4(xr), w0) + tensa_dot4(bf16x4_to_f32x4(xr + 4u), w1);
         }
     }
     for (uint ti = 0u; ti < cnt; ++ti) {
-        float total = simd_sum(acc[ti]);
-        if (lane == 0u) {
-            Inter[static_cast<ulong>(tile.p[ti]) * p.inter_dim + inter_row] =
+        float total = moe_sub8_sum(acc[ti]);
+        if (sub_lane == 0u) {
+            Inter[static_cast<ulong>(pairs_local[ti]) * p.inter_dim + inter_row] =
                 f32_to_bf16(relu2_f32_scalar(total));
         }
     }
@@ -709,7 +908,8 @@ TENSA_KERNEL mlx_moe_down_grouped_4b_f32(
     const uchar* W2Q,
     const bf16_t* S2,
     const bf16_t* Z2,
-    const Relu2MoeTile* Tiles,
+    const MlxMoeTile* Tiles,
+    const uint* SortedPairs,
     const uint* TileCount,
     const float* TopKW,
     float* PartialOut,
@@ -718,12 +918,16 @@ TENSA_KERNEL mlx_moe_down_grouped_4b_f32(
     uint3 tgid = threadgroup_position_in_grid();
     uint sgitg = threadIdx.x >> 5;
     uint lane = threadIdx.x & 31u;
+    uint tile_limit = (p.pad0 != 0u) ? TileCount[0] : TileCount[2];
     uint tile_idx = tgid.y;
-    if (tile_idx >= TileCount[2]) return;
-    uint out_row = tgid.x * 4u + sgitg;
+    if (tile_idx >= tile_limit) return;
+
+    uint sub_id = (sgitg << 2) + (lane >> 3);
+    uint sub_lane = lane & 7u;
+    uint out_row = tgid.x * 16u + sub_id;
     if (out_row >= p.hidden_dim) return;
 
-    Relu2MoeTile tile = Tiles[tile_idx];
+    MlxMoeTile tile = Tiles[tile_idx];
     uint exp_id = tile.exp_id;
     uint cnt = (tile.cnt < 8u) ? tile.cnt : 8u;
     uint g_shift = moe_ctz_u32(p.group_size);
@@ -733,26 +937,40 @@ TENSA_KERNEL mlx_moe_down_grouped_4b_f32(
     const bf16_t* sc_row = S2 + row_idx * n_grps;
     const bf16_t* zr_row = Z2 + row_idx * n_grps;
 
+    uint pairs_local[8];
+    for (uint ti = 0u; ti < cnt; ++ti) {
+        pairs_local[ti] = SortedPairs[tile.start + ti];
+    }
+
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     uint num_octs = p.inter_dim >> 3;
-    for (uint oct = lane; oct < num_octs; oct += 32u) {
+    for (uint oct = sub_lane; oct < num_octs; oct += 8u) {
         uint k0 = oct << 3;
         uint g = k0 >> g_shift;
         float sc = bf16_to_f32(sc_row[g]);
         float zr = bf16_to_f32(zr_row[g]);
         uint pk = *reinterpret_cast<const uint*>(wq_row + (oct << 2));
+        float4 w0 = make_float4(
+            fmaf(static_cast<float>(pk & 15u), sc, zr),
+            fmaf(static_cast<float>((pk >> 4u) & 15u), sc, zr),
+            fmaf(static_cast<float>((pk >> 8u) & 15u), sc, zr),
+            fmaf(static_cast<float>((pk >> 12u) & 15u), sc, zr)
+        );
+        float4 w1 = make_float4(
+            fmaf(static_cast<float>((pk >> 16u) & 15u), sc, zr),
+            fmaf(static_cast<float>((pk >> 20u) & 15u), sc, zr),
+            fmaf(static_cast<float>((pk >> 24u) & 15u), sc, zr),
+            fmaf(static_cast<float>((pk >> 28u) & 15u), sc, zr)
+        );
         for (uint ti = 0u; ti < cnt; ++ti) {
-            const bf16_t* ir = Inter + static_cast<ulong>(tile.p[ti]) * p.inter_dim + k0;
-            float4 a0 = bf16x4_to_f32x4(ir);
-            float4 a1 = bf16x4_to_f32x4(ir + 4u);
-            float xsum = ((a0.x + a0.y) + (a0.z + a0.w)) + ((a1.x + a1.y) + (a1.z + a1.w));
-            acc[ti] = fmaf(moe_q4_dot8(pk, a0, a1), sc, fmaf(xsum, zr, acc[ti]));
+            const bf16_t* ir = Inter + static_cast<ulong>(pairs_local[ti]) * p.inter_dim + k0;
+            acc[ti] += tensa_dot4(bf16x4_to_f32x4(ir), w0) + tensa_dot4(bf16x4_to_f32x4(ir + 4u), w1);
         }
     }
     for (uint ti = 0u; ti < cnt; ++ti) {
-        uint pair_idx = tile.p[ti];
-        float total = simd_sum(acc[ti]) * TopKW[pair_idx];
-        if (lane == 0u) {
+        uint pair_idx = pairs_local[ti];
+        float total = moe_sub8_sum(acc[ti]) * TopKW[pair_idx];
+        if (sub_lane == 0u) {
             PartialOut[static_cast<ulong>(pair_idx) * p.hidden_dim + out_row] = total;
         }
     }

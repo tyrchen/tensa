@@ -502,6 +502,16 @@ impl<B: Backend> NemotronChatModel<B> {
         self.session_state = SessionState::Prefilling;
 
         let to_prefill = &prompt_tokens[cached_len..];
+        // Identify the last `<|im_end|>` turn boundary strictly before the assistant generation
+        // header so we capture an invariant multi-turn prefix snapshot immune to `enable_thinking`
+        // and BPE boundary merges at `<think></think>Answer`.
+        let im_end_id = self.tokenizer.token_to_id("<|im_end|>").unwrap_or(11);
+        let turn_boundary_abs = prompt_tokens
+            .iter()
+            .rposition(|&tok| tok == im_end_id)
+            .map(|idx| idx + 1)
+            .filter(|&b| b >= 16 && b > cached_len && b < prompt_tokens.len());
+
         let mut first_logits: Option<Vec<f32>> = None;
         let mut offset = 0usize;
         while offset < to_prefill.len() {
@@ -523,7 +533,15 @@ impl<B: Backend> NemotronChatModel<B> {
                     decode_tok_s: 0.0,
                 });
             }
-            let end = (offset + PREFILL_CHUNK_SIZE).min(to_prefill.len());
+            let mut end = (offset + PREFILL_CHUNK_SIZE).min(to_prefill.len());
+            let mut hit_turn_boundary = false;
+            if let Some(b_abs) = turn_boundary_abs {
+                let b_rel = b_abs - cached_len;
+                if offset < b_rel && end >= b_rel {
+                    end = b_rel;
+                    hit_turn_boundary = true;
+                }
+            }
             let slice = &to_prefill[offset..end];
             let step_res = if end == to_prefill.len() {
                 self.engine
@@ -541,11 +559,15 @@ impl<B: Backend> NemotronChatModel<B> {
                 self.session_state = SessionState::Poisoned(err.to_string());
                 return Err(err);
             }
+            if hit_turn_boundary {
+                let dev = Arc::clone(self.engine.device());
+                let _ = self.prefix_cache.capture(dev.as_ref(), &self.cache);
+            }
             offset = end;
         }
 
         // Atomically publish complete prompt prefix snapshot into LRU pool (zero ghost state).
-        if prompt_tokens.len() >= 16 {
+        if prompt_tokens.len() >= 16 && turn_boundary_abs.is_none() {
             let dev = Arc::clone(self.engine.device());
             let _ = self.prefix_cache.capture(dev.as_ref(), &self.cache);
         }

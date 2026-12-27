@@ -9,6 +9,7 @@ pub mod chat;
 pub mod config;
 pub mod error;
 pub mod model;
+mod model_profile;
 mod model_scratch;
 pub mod ops;
 pub mod prefix_cache;
@@ -32,6 +33,7 @@ pub use config::{
 };
 pub use error::{NemotronError, Result};
 pub use model::{NemotronEngine, PREFILL_CHUNK_SIZE};
+pub use model_profile::NemotronProfileBreakdown;
 pub use ops::{NemotronBackend, NemotronOps};
 pub use prefix_cache::{
     DEFAULT_PREFIX_CACHE_SLOTS, NemotronPrefixCache, PrefixCacheStats, hash_tokens,

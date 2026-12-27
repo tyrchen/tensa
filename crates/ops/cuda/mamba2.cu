@@ -186,9 +186,10 @@ TENSA_KERNEL mamba2_ssd_chunk_dstate_f32(
     uint lane = threadIdx.x & 31u;
     uint c = tgid.x;
     uint h = tgid.y;
-    uint p_idx = tgid.z;
-    if (c >= p.num_chunks || h >= p.num_heads || p_idx >= p.d_head) return;
+    uint p0 = tgid.z * 4u;
+    if (c >= p.num_chunks || h >= p.num_heads || p0 >= p.d_head) return;
 
+    uint p_cnt = (p.d_head - p0 < 4u) ? (p.d_head - p0) : 4u;
     uint t0 = c * p.chunk_size;
     uint len = (p.num_tokens - t0 < p.chunk_size) ? (p.num_tokens - t0) : p.chunk_size;
     uint d_inner = p.num_heads * p.d_head;
@@ -196,32 +197,10 @@ TENSA_KERNEL mamba2_ssd_chunk_dstate_f32(
     uint b_off = d_inner + g * p.n_state;
     float a_end = AcsIn[static_cast<ulong>(t0 + len - 1u) * p.num_heads + h];
 
-    float* dst = ChunkStates
-        + ((static_cast<ulong>(c) * p.num_heads + h) * p.d_head + p_idx) * p.n_state;
-
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    uint n_iters = (p.n_state + 31u) >> 5;
-    if (n_iters <= 8u) {
-        for (uint j = 0u; j < len; ++j) {
-            uint t = t0 + j;
-            ulong th = static_cast<ulong>(t) * p.num_heads + h;
-            float coeff = expf(a_end - AcsIn[th]) * DtIn[th]
-                * bf16_to_f32(Xbc[static_cast<ulong>(t) * p.conv_dim + h * p.d_head + p_idx]);
-            const bf16_t* b_row = Xbc + static_cast<ulong>(t) * p.conv_dim + b_off;
-            for (uint it = 0u; it < n_iters; ++it) {
-                uint n = lane + (it << 5);
-                if (n < p.n_state) {
-                    acc[it] = fmaf(coeff, bf16_to_f32(b_row[n]), acc[it]);
-                }
-            }
-        }
-        for (uint it = 0u; it < n_iters; ++it) {
-            uint n = lane + (it << 5);
-            if (n < p.n_state) {
-                dst[n] = acc[it];
-            }
-        }
-    } else {
+    for (uint dp = 0u; dp < p_cnt; ++dp) {
+        uint p_idx = p0 + dp;
+        float* dst = ChunkStates
+            + ((static_cast<ulong>(c) * p.num_heads + h) * p.d_head + p_idx) * p.n_state;
         for (uint n = lane; n < p.n_state; n += 32u) {
             float s = 0.0f;
             for (uint j = 0u; j < len; ++j) {
@@ -285,11 +264,13 @@ TENSA_KERNEL mamba2_ssd_chunk_output_f32(
 
     uint c = tgid.x;
     uint h = tgid.y;
-    uint i = tgid.z;
+    uint i0 = tgid.z * 4u;
     if (c >= p.num_chunks || h >= p.num_heads) return;
     uint t0 = c * p.chunk_size;
-    uint t_i = t0 + i;
-    if (t_i >= p.num_tokens || i >= p.chunk_size) return;
+    if (t0 >= p.num_tokens) return;
+    uint chunk_len = (p.num_tokens - t0 < p.chunk_size) ? (p.num_tokens - t0) : p.chunk_size;
+    if (i0 >= chunk_len) return;
+    uint bi = (chunk_len - i0 < 4u) ? (chunk_len - i0) : 4u;
 
     uint d_inner = p.num_heads * p.d_head;
     uint g = h / (p.num_heads / p.n_groups);
@@ -299,54 +280,59 @@ TENSA_KERNEL mamba2_ssd_chunk_output_f32(
     __shared__ float c_shared[256];
     __shared__ float m_shared[128];
 
-    const bf16_t* c_row = Xbc + static_cast<ulong>(t_i) * p.conv_dim + c_off;
-    for (uint n = tid; n < p.n_state; n += 128u) {
-        c_shared[n] = bf16_to_f32(c_row[n]);
-    }
-    __syncthreads();
-
-    float acs_i = AcsIn[static_cast<ulong>(t_i) * p.num_heads + h];
-    float out_decay = expf(acs_i);
-
-    for (uint j = sgitg; j <= i; j += 4u) {
-        uint t_j = t0 + j;
-        const bf16_t* b_row = Xbc + static_cast<ulong>(t_j) * p.conv_dim + b_off;
-        float dot_cb = 0.0f;
-        for (uint n = lane; n < p.n_state; n += 32u) {
-            dot_cb = fmaf(c_shared[n], bf16_to_f32(b_row[n]), dot_cb);
-        }
-        float sum_cb = simd_sum(dot_cb);
-        if (lane == 0u) {
-            ulong th_j = static_cast<ulong>(t_j) * p.num_heads + h;
-            m_shared[j] = sum_cb * expf(acs_i - AcsIn[th_j]) * DtIn[th_j];
-        }
-    }
-    __syncthreads();
-
     float d_val = DSkip[h];
     const float* pre_head = ChunkStates
         + (static_cast<ulong>(c) * p.num_heads + h) * static_cast<ulong>(p.d_head) * p.n_state;
 
-    for (uint p_idx = sgitg; p_idx < p.d_head; p_idx += 4u) {
-        float y_diag = 0.0f;
-        uint x_ch = h * p.d_head + p_idx;
-        for (uint j = lane; j <= i; j += 32u) {
-            float x_jp = bf16_to_f32(Xbc[static_cast<ulong>(t0 + j) * p.conv_dim + x_ch]);
-            y_diag = fmaf(m_shared[j], x_jp, y_diag);
+    for (uint b = 0u; b < bi; ++b) {
+        uint i = i0 + b;
+        uint t_i = t0 + i;
+        const bf16_t* c_row = Xbc + static_cast<ulong>(t_i) * p.conv_dim + c_off;
+        for (uint n = tid; n < p.n_state; n += 128u) {
+            c_shared[n] = bf16_to_f32(c_row[n]);
         }
-        float diag_sum = simd_sum(y_diag);
+        __syncthreads();
 
-        const float* pre_hp = pre_head + static_cast<ulong>(p_idx) * p.n_state;
-        float y_off = 0.0f;
-        for (uint n = lane; n < p.n_state; n += 32u) {
-            y_off = fmaf(c_shared[n], pre_hp[n], y_off);
-        }
-        float off_sum = simd_sum(y_off) * out_decay;
+        float acs_i = AcsIn[static_cast<ulong>(t_i) * p.num_heads + h];
+        float out_decay = expf(acs_i);
 
-        if (lane == 0u) {
-            float x_ip = bf16_to_f32(Xbc[static_cast<ulong>(t_i) * p.conv_dim + x_ch]);
-            YOut[static_cast<ulong>(t_i) * d_inner + x_ch] = fmaf(d_val, x_ip, diag_sum + off_sum);
+        for (uint j = sgitg; j <= i; j += 4u) {
+            uint t_j = t0 + j;
+            const bf16_t* b_row = Xbc + static_cast<ulong>(t_j) * p.conv_dim + b_off;
+            float dot_cb = 0.0f;
+            for (uint n = lane; n < p.n_state; n += 32u) {
+                dot_cb = fmaf(c_shared[n], bf16_to_f32(b_row[n]), dot_cb);
+            }
+            float sum_cb = simd_sum(dot_cb);
+            if (lane == 0u) {
+                ulong th_j = static_cast<ulong>(t_j) * p.num_heads + h;
+                m_shared[j] = sum_cb * expf(acs_i - AcsIn[th_j]) * DtIn[th_j];
+            }
         }
+        __syncthreads();
+
+        for (uint p_idx = sgitg; p_idx < p.d_head; p_idx += 4u) {
+            float y_diag = 0.0f;
+            uint x_ch = h * p.d_head + p_idx;
+            for (uint j = lane; j <= i; j += 32u) {
+                float x_jp = bf16_to_f32(Xbc[static_cast<ulong>(t0 + j) * p.conv_dim + x_ch]);
+                y_diag = fmaf(m_shared[j], x_jp, y_diag);
+            }
+            float diag_sum = simd_sum(y_diag);
+
+            const float* pre_hp = pre_head + static_cast<ulong>(p_idx) * p.n_state;
+            float y_off = 0.0f;
+            for (uint n = lane; n < p.n_state; n += 32u) {
+                y_off = fmaf(c_shared[n], pre_hp[n], y_off);
+            }
+            float off_sum = simd_sum(y_off) * out_decay;
+
+            if (lane == 0u) {
+                float x_ip = bf16_to_f32(Xbc[static_cast<ulong>(t_i) * p.conv_dim + x_ch]);
+                YOut[static_cast<ulong>(t_i) * d_inner + x_ch] = fmaf(d_val, x_ip, diag_sum + off_sum);
+            }
+        }
+        __syncthreads();
     }
 }
 

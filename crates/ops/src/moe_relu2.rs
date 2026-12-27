@@ -81,15 +81,19 @@ fn checked_bytes(kernel: &'static str, dims: &[usize], elem_bytes: usize) -> Res
 pub struct SharedRelu2MoeOps<B: Backend> {
     relu2_bf16: B::Kernel,
     relu2_f32: B::Kernel,
+    add_f32_bf16_to_bf16: B::Kernel,
     bf16_up_relu2: B::Kernel,
     bf16_down_combine: B::Kernel,
     nvfp4_up_relu2: B::Kernel,
     nvfp4_up_relu2_grouped: B::Kernel,
     mxfp8_up_relu2: B::Kernel,
+    mlx_build_tiles: B::Kernel,
     mlx_up_relu2_4b: B::Kernel,
     mlx_down_combine_4b: B::Kernel,
     mlx_up_relu2_grouped_4b: B::Kernel,
     mlx_down_grouped_4b: B::Kernel,
+    mlx_up_relu2_grouped_nax_4b: Option<B::Kernel>,
+    mlx_down_grouped_nax_4b: Option<B::Kernel>,
     mlx_up_relu2_8b: B::Kernel,
     mlx_down_combine_8b: B::Kernel,
     build_tiles: B::Kernel,
@@ -113,21 +117,84 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
         Ok(Self {
             relu2_bf16: lib.kernel("relu2_bf16")?,
             relu2_f32: lib.kernel("relu2_f32")?,
+            add_f32_bf16_to_bf16: lib.kernel("add_f32_bf16_to_bf16")?,
             bf16_up_relu2: lib.kernel("bf16_moe_up_relu2_bf16")?,
             bf16_down_combine: lib.kernel("bf16_moe_down_combine_f32")?,
             nvfp4_up_relu2: lib.kernel("nvfp4_moe_up_relu2_bf16")?,
             nvfp4_up_relu2_grouped: lib.kernel("nvfp4_moe_up_relu2_grouped_bf16")?,
             mxfp8_up_relu2: lib.kernel("mxfp8_moe_up_relu2_bf16")?,
+            mlx_build_tiles: lib.kernel("mlx_moe_build_tiles_u32")?,
             mlx_up_relu2_4b: lib.kernel("mlx_moe_up_relu2_4b_bf16")?,
             mlx_down_combine_4b: lib.kernel("mlx_moe_down_combine_4b_f32")?,
             mlx_up_relu2_grouped_4b: lib.kernel("mlx_moe_up_relu2_grouped_4b_bf16")?,
             mlx_down_grouped_4b: lib.kernel("mlx_moe_down_grouped_4b_f32")?,
+            mlx_up_relu2_grouped_nax_4b: lib.kernel("mlx_moe_up_relu2_grouped_nax_4b_bf16").ok(),
+            mlx_down_grouped_nax_4b: lib.kernel("mlx_moe_down_grouped_nax_4b_f32").ok(),
             mlx_up_relu2_8b: lib.kernel("mlx_moe_up_relu2_8b_bf16")?,
             mlx_down_combine_8b: lib.kernel("mlx_moe_down_combine_8b_f32")?,
             build_tiles: lib.kernel("nvfp_moe_build_tiles_u32")?,
             nvfp4_down_grouped: lib.kernel("nvfp4_moe_down_grouped_f32")?,
             reduce_pairs: lib.kernel("nvfp_moe_reduce_pairs_f32")?,
         })
+    }
+
+    /// Encodes fused `out_bf16[i] = bf16(a_f32[i] + f32(b_bf16[i]))`.
+    ///
+    /// Eliminates an intermediate `f32_to_bf16` conversion and barrier when merging routed MoE
+    /// FP32 output with shared-expert BF16 output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on zero/overflow count or undersized buffers.
+    pub fn add_f32_bf16_to_bf16(
+        &self,
+        enc: &mut B::Batch,
+        a_f32: B::View<'_>,
+        b_bf16: B::View<'_>,
+        out_bf16: B::View<'_>,
+        count: usize,
+    ) -> Result<()> {
+        const K: &str = "SharedRelu2MoeOps::add_f32_bf16_to_bf16";
+        if count == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "count must be non-zero".to_owned(),
+            });
+        }
+        check_len(
+            K,
+            "a_f32",
+            a_f32.len_bytes(),
+            checked_bytes(K, &[count], 4)?,
+        )?;
+        check_len(
+            K,
+            "b_bf16",
+            b_bf16.len_bytes(),
+            checked_bytes(K, &[count], 2)?,
+        )?;
+        check_len(
+            K,
+            "out_bf16",
+            out_bf16.len_bytes(),
+            checked_bytes(K, &[count], 2)?,
+        )?;
+        let p = Relu2ElemParams {
+            count: u32::try_from(count).map_err(|_| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "count overflow".to_owned(),
+            })?,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        let quads = count.div_ceil(4);
+        enc.set_kernel(&self.add_f32_bf16_to_bf16)?;
+        enc.set_buffer(0, a_f32)?;
+        enc.set_buffer(1, b_bf16)?;
+        enc.set_buffer(2, out_bf16)?;
+        enc.set_bytes(3, &p)?;
+        enc.dispatch_threadgroups((quads.div_ceil(256), 1, 1), (256, 1, 1))
     }
 
     /// Encodes elementwise `y = max(0, x)^2` on BF16 (supports in-place `x == y`).
@@ -726,37 +793,102 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                 num_experts: p.num_experts,
             };
 
-            enc.set_kernel(&self.build_tiles)?;
+            let use_nax = self.mlx_up_relu2_grouped_nax_4b.is_some()
+                && self.mlx_down_grouped_nax_4b.is_some()
+                && d.is_multiple_of(32)
+                && inter.is_multiple_of(32);
+            let mut p_grouped = p;
+            p_grouped.pad0 = u32::from(use_nax);
+
+            // Partition `tiles_buf` (`>= pairs * 40` bytes) into 16-byte-aligned CSR slices:
+            //   - `tiles_v`:  `pairs * 16` bytes (`MlxMoeTile[pairs]`)
+            //   - `sorted_v`: `pairs * 4`  bytes (`u32[pairs]`)
+            let tiles_bytes = pairs * 16;
+            let sorted_bytes = pairs * 4;
+            let tiles_v = tiles_buf.subslice(0, tiles_bytes)?;
+            let sorted_v = tiles_buf.subslice(tiles_bytes, sorted_bytes)?;
+
+            enc.set_kernel(&self.mlx_build_tiles)?;
             enc.set_buffer(0, B::reborrow(topk_idx_u32))?;
-            enc.set_buffer(1, B::reborrow(tiles_buf))?;
-            enc.set_buffer(2, B::reborrow(tile_count_buf))?;
-            enc.set_bytes(3, &tile_p)?;
+            enc.set_buffer(1, B::reborrow(tiles_v))?;
+            enc.set_buffer(2, B::reborrow(sorted_v))?;
+            enc.set_buffer(3, B::reborrow(tile_count_buf))?;
+            enc.set_bytes(4, &p_grouped)?;
             enc.dispatch_threadgroups((1, 1, 1), (128, 1, 1))?;
             enc.barrier()?;
 
+            // Tight guaranteed Y-grid bounds:
+            //   - NAX mode (`BM = 32`): at most 1 SIMT tile (`cnt <= 2`) per expert -> `min(E,
+            //     pairs)`, and at most `min(pairs / 3, pairs / 32 + E)` NAX tiles (`cnt in
+            //     3..=32`).
+            //   - SIMT fallback (`BM = 8`): at most `min(pairs, pairs / 8 + E)` tiles total.
+            let simt_tile_bound = if use_nax {
+                e.min(pairs).max(1)
+            } else {
+                pairs.min(pairs / 8 + e).max(1)
+            };
+            let nax_tile_bound = (pairs / 3).min(pairs / 32 + e);
+
             enc.set_kernel(&self.mlx_up_relu2_grouped_4b)?;
-            enc.set_buffer(0, x_bf16)?;
-            enc.set_buffer(1, w1_q)?;
-            enc.set_buffer(2, s1_bf16)?;
-            enc.set_buffer(3, z1_bf16)?;
-            enc.set_buffer(4, B::reborrow(tiles_buf))?;
-            enc.set_buffer(5, B::reborrow(tile_count_buf))?;
-            enc.set_buffer(6, B::reborrow(inter_bf16))?;
-            enc.set_bytes(7, &p)?;
-            enc.dispatch_threadgroups((inter.div_ceil(4), pairs, 1), (128, 1, 1))?;
+            enc.set_buffer(0, B::reborrow(x_bf16))?;
+            enc.set_buffer(1, B::reborrow(w1_q))?;
+            enc.set_buffer(2, B::reborrow(s1_bf16))?;
+            enc.set_buffer(3, B::reborrow(z1_bf16))?;
+            enc.set_buffer(4, B::reborrow(tiles_v))?;
+            enc.set_buffer(5, B::reborrow(sorted_v))?;
+            enc.set_buffer(6, B::reborrow(tile_count_buf))?;
+            enc.set_buffer(7, B::reborrow(inter_bf16))?;
+            enc.set_bytes(8, &p_grouped)?;
+            enc.dispatch_threadgroups((inter.div_ceil(16), simt_tile_bound, 1), (128, 1, 1))?;
+
+            if let Some(ref nax_up) = self.mlx_up_relu2_grouped_nax_4b
+                && use_nax
+                && nax_tile_bound > 0
+            {
+                enc.set_kernel(nax_up)?;
+                enc.set_buffer(0, x_bf16)?;
+                enc.set_buffer(1, w1_q)?;
+                enc.set_buffer(2, s1_bf16)?;
+                enc.set_buffer(3, z1_bf16)?;
+                enc.set_buffer(4, B::reborrow(tiles_v))?;
+                enc.set_buffer(5, B::reborrow(sorted_v))?;
+                enc.set_buffer(6, B::reborrow(tile_count_buf))?;
+                enc.set_buffer(7, B::reborrow(inter_bf16))?;
+                enc.set_bytes(8, &p_grouped)?;
+                enc.dispatch_threadgroups((inter.div_ceil(64), nax_tile_bound, 1), (128, 1, 1))?;
+            }
             enc.barrier()?;
 
             enc.set_kernel(&self.mlx_down_grouped_4b)?;
-            enc.set_buffer(0, inter_bf16)?;
-            enc.set_buffer(1, w2_q)?;
-            enc.set_buffer(2, s2_bf16)?;
-            enc.set_buffer(3, z2_bf16)?;
-            enc.set_buffer(4, tiles_buf)?;
-            enc.set_buffer(5, tile_count_buf)?;
-            enc.set_buffer(6, topk_w_f32)?;
-            enc.set_buffer(7, B::reborrow(partial_out_f32))?;
-            enc.set_bytes(8, &p)?;
-            enc.dispatch_threadgroups((d.div_ceil(4), pairs, 1), (128, 1, 1))?;
+            enc.set_buffer(0, B::reborrow(inter_bf16))?;
+            enc.set_buffer(1, B::reborrow(w2_q))?;
+            enc.set_buffer(2, B::reborrow(s2_bf16))?;
+            enc.set_buffer(3, B::reborrow(z2_bf16))?;
+            enc.set_buffer(4, B::reborrow(tiles_v))?;
+            enc.set_buffer(5, B::reborrow(sorted_v))?;
+            enc.set_buffer(6, B::reborrow(tile_count_buf))?;
+            enc.set_buffer(7, B::reborrow(topk_w_f32))?;
+            enc.set_buffer(8, B::reborrow(partial_out_f32))?;
+            enc.set_bytes(9, &p_grouped)?;
+            enc.dispatch_threadgroups((d.div_ceil(16), simt_tile_bound, 1), (128, 1, 1))?;
+
+            if let Some(ref nax_dn) = self.mlx_down_grouped_nax_4b
+                && use_nax
+                && nax_tile_bound > 0
+            {
+                enc.set_kernel(nax_dn)?;
+                enc.set_buffer(0, inter_bf16)?;
+                enc.set_buffer(1, w2_q)?;
+                enc.set_buffer(2, s2_bf16)?;
+                enc.set_buffer(3, z2_bf16)?;
+                enc.set_buffer(4, tiles_v)?;
+                enc.set_buffer(5, sorted_v)?;
+                enc.set_buffer(6, tile_count_buf)?;
+                enc.set_buffer(7, topk_w_f32)?;
+                enc.set_buffer(8, B::reborrow(partial_out_f32))?;
+                enc.set_bytes(9, &p_grouped)?;
+                enc.dispatch_threadgroups((d.div_ceil(64), nax_tile_bound, 1), (128, 1, 1))?;
+            }
             enc.barrier()?;
 
             enc.set_kernel(&self.reduce_pairs)?;
@@ -767,10 +899,10 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
             return enc.dispatch_threadgroups((d.div_ceil(256), t, 1), (256, 1, 1));
         }
 
-        let (up_k, down_k) = if bits == 4 {
-            (&self.mlx_up_relu2_4b, &self.mlx_down_combine_4b)
+        let (up_k, down_k, rows_per_tg) = if bits == 4 {
+            (&self.mlx_up_relu2_4b, &self.mlx_down_combine_4b, 8usize)
         } else {
-            (&self.mlx_up_relu2_8b, &self.mlx_down_combine_8b)
+            (&self.mlx_up_relu2_8b, &self.mlx_down_combine_8b, 4usize)
         };
 
         enc.set_kernel(up_k)?;
@@ -781,7 +913,7 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
         enc.set_buffer(4, B::reborrow(topk_idx_u32))?;
         enc.set_buffer(5, B::reborrow(inter_bf16))?;
         enc.set_bytes(6, &p)?;
-        enc.dispatch_threadgroups((inter.div_ceil(4), pairs, 1), (128, 1, 1))?;
+        enc.dispatch_threadgroups((inter.div_ceil(rows_per_tg), pairs, 1), (128, 1, 1))?;
         enc.barrier()?;
 
         enc.set_kernel(down_k)?;
@@ -793,7 +925,7 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
         enc.set_buffer(5, topk_w_f32)?;
         enc.set_buffer(6, out_f32)?;
         enc.set_bytes(7, &p)?;
-        enc.dispatch_threadgroups((d.div_ceil(4), t, 1), (128, 1, 1))
+        enc.dispatch_threadgroups((d.div_ceil(rows_per_tg), t, 1), (128, 1, 1))
     }
 }
 

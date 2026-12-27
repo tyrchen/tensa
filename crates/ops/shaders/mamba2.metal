@@ -206,8 +206,9 @@ kernel void mamba2_ssd_prep_dt_acs_f32(
     }
 }
 
-// Stage 3b: Compute intra-chunk state contributions `ChunkStates[c, h, p, n]`.
-// Grid: (num_chunks, num_heads, d_head), TG: (32, 1, 1)
+// Stage 3b: Compute intra-chunk state contributions `ChunkStates[c, h, p, n]` (4 p_idx per TG,
+// sharing B[t_j] & exp(a_end - acs) * dt loads 4x across contiguous head dims!).
+// Grid: (num_chunks, num_heads, ceil(d_head / 4)), TG: (32, 1, 1)
 kernel void mamba2_ssd_chunk_dstate_f32(
     const device bf16_t* Xbc [[buffer(0)]],      // [T_win, conv_dim]
     const device float* DtIn [[buffer(1)]],      // [T_win, num_heads]
@@ -219,43 +220,69 @@ kernel void mamba2_ssd_chunk_dstate_f32(
 ) {
     uint c = tgid.x;
     uint h = tgid.y;
-    uint p_idx = tgid.z;
-    if (c >= p.num_chunks || h >= p.num_heads || p_idx >= p.d_head) return;
+    uint p0 = tgid.z * 4u;
+    if (c >= p.num_chunks || h >= p.num_heads || p0 >= p.d_head) return;
 
+    uint p_cnt = min(4u, p.d_head - p0);
     uint t0 = c * p.chunk_size;
     uint len = min(p.chunk_size, p.num_tokens - t0);
     uint d_inner = p.num_heads * p.d_head;
     uint g = h / (p.num_heads / p.n_groups);
     uint b_off = d_inner + g * p.n_state;
     float a_end = AcsIn[ulong(t0 + len - 1u) * p.num_heads + h];
+    ulong dst_base = ((ulong(c) * p.num_heads + h) * p.d_head + p0) * p.n_state;
 
-    device float* dst = ChunkStates
-        + ((ulong(c) * p.num_heads + h) * p.d_head + p_idx) * p.n_state;
-
-    // Fast path for n_state <= 256 (up to 8 registers/lane -> 1 pass over j in 0..len).
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    uint n_iters = (p.n_state + 31u) >> 5;
-    if (n_iters <= 8u) {
+    // Fast path for n_state <= 128 multiple of 4 (Cascade-3: n_state == 128, d_head == 64):
+    // 1 float4 per lane, 4 p_idx sharing 1 B[t_j] load & 1 exp2!
+    if ((p.n_state & 3u) == 0u && p.n_state <= 128u && (((ulong)(ChunkStates + dst_base) & 15ul) == 0ul)) {
+        uint n4 = p.n_state >> 2;
+        float4 acc0 = float4(0.0f);
+        float4 acc1 = float4(0.0f);
+        float4 acc2 = float4(0.0f);
+        float4 acc3 = float4(0.0f);
+        uint x_ch0 = h * p.d_head + p0;
+        const float kLog2E = 1.4426950408889634f;
         for (uint j = 0u; j < len; ++j) {
             uint t = t0 + j;
             ulong th = ulong(t) * p.num_heads + h;
-            float coeff = precise::exp(a_end - AcsIn[th]) * DtIn[th]
-                * bf16_to_f32(Xbc[ulong(t) * p.conv_dim + h * p.d_head + p_idx]);
-            const device bf16_t* b_row = Xbc + ulong(t) * p.conv_dim + b_off;
-            for (uint it = 0u; it < n_iters; ++it) {
-                uint n = lane + (it << 5);
-                if (n < p.n_state) {
-                    acc[it] = fma(coeff, bf16_to_f32(b_row[n]), acc[it]);
-                }
+            float decay_dt = exp2((a_end - AcsIn[th]) * kLog2E) * DtIn[th];
+            const device bf16_t* x_ptr = Xbc + ulong(t) * p.conv_dim + x_ch0;
+            float4 xv = (p_cnt == 4u)
+                ? bf16x4_to_f32x4(x_ptr)
+                : float4(
+                    bf16_to_f32(x_ptr[0]),
+                    (p_cnt > 1u) ? bf16_to_f32(x_ptr[1]) : 0.0f,
+                    (p_cnt > 2u) ? bf16_to_f32(x_ptr[2]) : 0.0f,
+                    0.0f
+                );
+            xv *= decay_dt;
+            if (lane < n4) {
+                float4 bv = bf16x4_to_f32x4(Xbc + ulong(t) * p.conv_dim + b_off + (lane << 2));
+                acc0 = fma(float4(xv.x), bv, acc0);
+                acc1 = fma(float4(xv.y), bv, acc1);
+                acc2 = fma(float4(xv.z), bv, acc2);
+                acc3 = fma(float4(xv.w), bv, acc3);
             }
         }
-        for (uint it = 0u; it < n_iters; ++it) {
-            uint n = lane + (it << 5);
-            if (n < p.n_state) {
-                dst[n] = acc[it];
+        if (lane < n4) {
+            reinterpret_cast<device float4*>(ChunkStates + dst_base)[lane] = acc0;
+            if (p_cnt > 1u) {
+                reinterpret_cast<device float4*>(ChunkStates + dst_base + p.n_state)[lane] = acc1;
+            }
+            if (p_cnt > 2u) {
+                reinterpret_cast<device float4*>(ChunkStates + dst_base + 2ul * p.n_state)[lane] = acc2;
+            }
+            if (p_cnt > 3u) {
+                reinterpret_cast<device float4*>(ChunkStates + dst_base + 3ul * p.n_state)[lane] = acc3;
             }
         }
-    } else {
+        return;
+    }
+
+    for (uint dp = 0u; dp < p_cnt; ++dp) {
+        uint p_idx = p0 + dp;
+        device float* dst = ChunkStates
+            + ((ulong(c) * p.num_heads + h) * p.d_head + p_idx) * p.n_state;
         for (uint n = lane; n < p.n_state; n += 32u) {
             float s = 0.0f;
             for (uint j = 0u; j < len; ++j) {
@@ -303,8 +330,10 @@ kernel void mamba2_ssd_inter_chunk_scan_f32(
     }
 }
 
-// Stage 3d: Fused intra-chunk Y_diag + inter-chunk Y_off + D*x with ZERO global M_mat buffer!
-// Grid: (num_chunks, num_heads, chunk_size), TG: (128, 1, 1) (4 simdgroups per (c, h, i))
+// Stage 3d: 4-token-tiled coalesced vectorized intra-chunk Y_diag + inter-chunk Y_off + D*x!
+// Shares `ChunkStates` (4x less DRAM!), `B[t_j]` (4x less DRAM!), and `Xbc` across 4 tokens
+// `i0..i0+3`, with 100% active threads even when `d_head == 64`.
+// Grid: (num_chunks, num_heads, ceil(chunk_size / 4)), TG: (128, 1, 1)
 kernel void mamba2_ssd_chunk_output_f32(
     const device bf16_t* Xbc [[buffer(0)]],       // [T_win, conv_dim]
     const device float* DtIn [[buffer(1)]],       // [T_win, num_heads]
@@ -319,11 +348,14 @@ kernel void mamba2_ssd_chunk_output_f32(
 ) {
     uint c = tgid.x;
     uint h = tgid.y;
-    uint i = tgid.z;
+    uint i0 = tgid.z * 4u;
     if (c >= p.num_chunks || h >= p.num_heads) return;
     uint t0 = c * p.chunk_size;
-    uint t_i = t0 + i;
-    if (t_i >= p.num_tokens || i >= p.chunk_size) return;
+    if (t0 >= p.num_tokens) return;
+    uint chunk_len = min(p.chunk_size, p.num_tokens - t0);
+    if (i0 >= chunk_len) return;
+    uint bi = min(4u, chunk_len - i0);
+    uint i_last = i0 + bi - 1u;
 
     uint tid = sgitg * 32u + lane;
     uint d_inner = p.num_heads * p.d_head;
@@ -331,63 +363,176 @@ kernel void mamba2_ssd_chunk_output_f32(
     uint b_off = d_inner + g * p.n_state;
     uint c_off = d_inner + (p.n_groups + g) * p.n_state;
 
-    threadgroup float c_shared[256];
-    threadgroup float m_shared[128];
+    threadgroup float c_shared[4][256];
+    threadgroup float m_shared[4][128];
+    threadgroup float y_off_s[4][256];
 
-    const device bf16_t* c_row = Xbc + ulong(t_i) * p.conv_dim + c_off;
-    for (uint n = tid; n < p.n_state; n += 128u) {
-        c_shared[n] = bf16_to_f32(c_row[n]);
+    float acs_b[4];
+    float out_decay_b[4];
+    const float kLog2E = 1.4426950408889634f;
+    for (uint b = 0u; b < bi; ++b) {
+        uint t_i = t0 + i0 + b;
+        const device bf16_t* c_row = Xbc + ulong(t_i) * p.conv_dim + c_off;
+        for (uint n = tid; n < p.n_state; n += 128u) {
+            c_shared[b][n] = bf16_to_f32(c_row[n]);
+        }
+        float a = AcsIn[ulong(t_i) * p.num_heads + h];
+        acs_b[b] = a;
+        out_decay_b[b] = exp2(a * kLog2E);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float acs_i = AcsIn[ulong(t_i) * p.num_heads + h];
-    float out_decay = precise::exp(acs_i);
+    bool vec4_n = (p.n_state & 3u) == 0u;
+    uint n4 = p.n_state >> 2;
 
-    // Cooperatively compute m_shared[j] = dot(C[t_i], B[t0+j]) * exp(acs_i - acs_j) * dt_j
-    for (uint j = sgitg; j <= i; j += 4u) {
+    // 1. Vectorized m_shared[b][j] = dot(C[t0+i0+b], B[t0+j]) * exp(acs_b - acs_j) * dt_j
+    //    Reads B[t0+j] ONCE for all 4 tokens!
+    for (uint j = sgitg; j <= i_last; j += 4u) {
         uint t_j = t0 + j;
         const device bf16_t* b_row = Xbc + ulong(t_j) * p.conv_dim + b_off;
-        float dot_cb = 0.0f;
-        for (uint n = lane; n < p.n_state; n += 32u) {
-            dot_cb = fma(c_shared[n], bf16_to_f32(b_row[n]), dot_cb);
+        float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
+        if (vec4_n) {
+            for (uint q = lane; q < n4; q += 32u) {
+                uint n0 = q << 2;
+                float4 bv = bf16x4_to_f32x4(b_row + n0);
+                dot0 += dot(*reinterpret_cast<const threadgroup float4*>(&c_shared[0][n0]), bv);
+                if (bi > 1u) dot1 += dot(*reinterpret_cast<const threadgroup float4*>(&c_shared[1][n0]), bv);
+                if (bi > 2u) dot2 += dot(*reinterpret_cast<const threadgroup float4*>(&c_shared[2][n0]), bv);
+                if (bi > 3u) dot3 += dot(*reinterpret_cast<const threadgroup float4*>(&c_shared[3][n0]), bv);
+            }
+        } else {
+            for (uint n = lane; n < p.n_state; n += 32u) {
+                float bv = bf16_to_f32(b_row[n]);
+                dot0 = fma(c_shared[0][n], bv, dot0);
+                if (bi > 1u) dot1 = fma(c_shared[1][n], bv, dot1);
+                if (bi > 2u) dot2 = fma(c_shared[2][n], bv, dot2);
+                if (bi > 3u) dot3 = fma(c_shared[3][n], bv, dot3);
+            }
         }
-        float sum_cb = simd_sum(dot_cb);
+        float s0 = simd_sum(dot0);
+        float s1 = (bi > 1u) ? simd_sum(dot1) : 0.0f;
+        float s2 = (bi > 2u) ? simd_sum(dot2) : 0.0f;
+        float s3 = (bi > 3u) ? simd_sum(dot3) : 0.0f;
         if (lane == 0u) {
             ulong th_j = ulong(t_j) * p.num_heads + h;
-            m_shared[j] = sum_cb * precise::exp(acs_i - AcsIn[th_j]) * DtIn[th_j];
+            float acs_j = AcsIn[th_j];
+            float dt_j = DtIn[th_j];
+            m_shared[0][j] = (j <= i0) ? (s0 * exp2((acs_b[0] - acs_j) * kLog2E) * dt_j) : 0.0f;
+            if (bi > 1u) {
+                m_shared[1][j] = (j <= i0 + 1u) ? (s1 * exp2((acs_b[1] - acs_j) * kLog2E) * dt_j) : 0.0f;
+            }
+            if (bi > 2u) {
+                m_shared[2][j] = (j <= i0 + 2u) ? (s2 * exp2((acs_b[2] - acs_j) * kLog2E) * dt_j) : 0.0f;
+            }
+            if (bi > 3u) {
+                m_shared[3][j] = (j <= i0 + 3u) ? (s3 * exp2((acs_b[3] - acs_j) * kLog2E) * dt_j) : 0.0f;
+            }
+        }
+    }
+
+    // 2. Vectorized y_off[b][p_idx] = dot(C[t0+i0+b], pre_state[p_idx]) * exp(acs_b)
+    //    Reads ChunkStates ONCE for all 4 tokens (4x DRAM reduction!).
+    const device float* pre_head = ChunkStates
+        + (ulong(c) * p.num_heads + h) * ulong(p.d_head) * p.n_state;
+    for (uint p_idx = sgitg; p_idx < p.d_head; p_idx += 4u) {
+        const device float* pre_hp = pre_head + ulong(p_idx) * p.n_state;
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        if (vec4_n && (((ulong)pre_hp & 15ul) == 0ul)) {
+            const device float4* pre4 = reinterpret_cast<const device float4*>(pre_hp);
+            for (uint q = lane; q < n4; q += 32u) {
+                uint n0 = q << 2;
+                float4 sv = pre4[q];
+                o0 += dot(*reinterpret_cast<const threadgroup float4*>(&c_shared[0][n0]), sv);
+                if (bi > 1u) o1 += dot(*reinterpret_cast<const threadgroup float4*>(&c_shared[1][n0]), sv);
+                if (bi > 2u) o2 += dot(*reinterpret_cast<const threadgroup float4*>(&c_shared[2][n0]), sv);
+                if (bi > 3u) o3 += dot(*reinterpret_cast<const threadgroup float4*>(&c_shared[3][n0]), sv);
+            }
+        } else {
+            for (uint n = lane; n < p.n_state; n += 32u) {
+                float sv = pre_hp[n];
+                o0 = fma(c_shared[0][n], sv, o0);
+                if (bi > 1u) o1 = fma(c_shared[1][n], sv, o1);
+                if (bi > 2u) o2 = fma(c_shared[2][n], sv, o2);
+                if (bi > 3u) o3 = fma(c_shared[3][n], sv, o3);
+            }
+        }
+        float r0 = simd_sum(o0) * out_decay_b[0];
+        float r1 = (bi > 1u) ? (simd_sum(o1) * out_decay_b[1]) : 0.0f;
+        float r2 = (bi > 2u) ? (simd_sum(o2) * out_decay_b[2]) : 0.0f;
+        float r3 = (bi > 3u) ? (simd_sum(o3) * out_decay_b[3]) : 0.0f;
+        if (lane == 0u && p_idx < 256u) {
+            y_off_s[0][p_idx] = r0;
+            if (bi > 1u) y_off_s[1][p_idx] = r1;
+            if (bi > 2u) y_off_s[2][p_idx] = r2;
+            if (bi > 3u) y_off_s[3][p_idx] = r3;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    // 3. Coalesced Y_diag across p_idx with 100% active threads for d_head <= 64!
     float d_val = DSkip[h];
-    const device float* pre_head = ChunkStates
-        + (ulong(c) * p.num_heads + h) * ulong(p.d_head) * p.n_state;
+    uint head_base = h * p.d_head;
+    if (p.d_head <= 64u) {
+        uint grp = tid >> 6u;      // 0 -> tokens (0, 1); 1 -> tokens (2, 3)
+        uint p_idx = tid & 63u;
+        uint b0 = grp << 1u;
+        if (p_idx < p.d_head && b0 < bi) {
+            bool has_b1 = (b0 + 1u) < bi;
+            uint x_ch = head_base + p_idx;
+            uint j_end = has_b1 ? (i0 + b0 + 1u) : (i0 + b0);
+            float yd0 = 0.0f;
+            float yd1 = 0.0f;
+            for (uint j = 0u; j <= j_end; ++j) {
+                float x_jp = bf16_to_f32(Xbc[ulong(t0 + j) * p.conv_dim + x_ch]);
+                yd0 = fma(m_shared[b0][j], x_jp, yd0);
+                if (has_b1) yd1 = fma(m_shared[b0 + 1u][j], x_jp, yd1);
+            }
+            uint t_a = t0 + i0 + b0;
+            float x_a = bf16_to_f32(Xbc[ulong(t_a) * p.conv_dim + x_ch]);
+            YOut[ulong(t_a) * d_inner + x_ch] = fma(d_val, x_a, yd0 + y_off_s[b0][p_idx]);
+            if (has_b1) {
+                uint t_b = t_a + 1u;
+                float x_b = bf16_to_f32(Xbc[ulong(t_b) * p.conv_dim + x_ch]);
+                YOut[ulong(t_b) * d_inner + x_ch] = fma(d_val, x_b, yd1 + y_off_s[b0 + 1u][p_idx]);
+            }
+        }
+        return;
+    }
 
-    for (uint p_idx = sgitg; p_idx < p.d_head; p_idx += 4u) {
-        float y_diag = 0.0f;
-        uint x_ch = h * p.d_head + p_idx;
-        for (uint j = lane; j <= i; j += 32u) {
+    for (uint p_idx = tid; p_idx < p.d_head; p_idx += 128u) {
+        uint x_ch = head_base + p_idx;
+        float yd0 = 0.0f, yd1 = 0.0f, yd2 = 0.0f, yd3 = 0.0f;
+        for (uint j = 0u; j <= i_last; ++j) {
             float x_jp = bf16_to_f32(Xbc[ulong(t0 + j) * p.conv_dim + x_ch]);
-            y_diag = fma(m_shared[j], x_jp, y_diag);
+            yd0 = fma(m_shared[0][j], x_jp, yd0);
+            if (bi > 1u) yd1 = fma(m_shared[1][j], x_jp, yd1);
+            if (bi > 2u) yd2 = fma(m_shared[2][j], x_jp, yd2);
+            if (bi > 3u) yd3 = fma(m_shared[3][j], x_jp, yd3);
         }
-        float diag_sum = simd_sum(y_diag);
-
-        const device float* pre_hp = pre_head + ulong(p_idx) * p.n_state;
-        float y_off = 0.0f;
-        for (uint n = lane; n < p.n_state; n += 32u) {
-            y_off = fma(c_shared[n], pre_hp[n], y_off);
+        float off0 = (p_idx < 256u) ? y_off_s[0][p_idx] : 0.0f;
+        uint t_0 = t0 + i0;
+        YOut[ulong(t_0) * d_inner + x_ch] =
+            fma(d_val, bf16_to_f32(Xbc[ulong(t_0) * p.conv_dim + x_ch]), yd0 + off0);
+        if (bi > 1u) {
+            float off1 = (p_idx < 256u) ? y_off_s[1][p_idx] : 0.0f;
+            YOut[ulong(t_0 + 1u) * d_inner + x_ch] =
+                fma(d_val, bf16_to_f32(Xbc[ulong(t_0 + 1u) * p.conv_dim + x_ch]), yd1 + off1);
         }
-        float off_sum = simd_sum(y_off) * out_decay;
-
-        if (lane == 0u) {
-            float x_ip = bf16_to_f32(Xbc[ulong(t_i) * p.conv_dim + x_ch]);
-            YOut[ulong(t_i) * d_inner + x_ch] = fma(d_val, x_ip, diag_sum + off_sum);
+        if (bi > 2u) {
+            float off2 = (p_idx < 256u) ? y_off_s[2][p_idx] : 0.0f;
+            YOut[ulong(t_0 + 2u) * d_inner + x_ch] =
+                fma(d_val, bf16_to_f32(Xbc[ulong(t_0 + 2u) * p.conv_dim + x_ch]), yd2 + off2);
+        }
+        if (bi > 3u) {
+            float off3 = (p_idx < 256u) ? y_off_s[3][p_idx] : 0.0f;
+            YOut[ulong(t_0 + 3u) * d_inner + x_ch] =
+                fma(d_val, bf16_to_f32(Xbc[ulong(t_0 + 3u) * p.conv_dim + x_ch]), yd3 + off3);
         }
     }
 }
 
 // ============================================================================
-// 4. MambaRMSNormGated (`norm_before_gate = false`, per-group RMSNorm)
+// 4. MambaRMSNormGated (`norm_before_gate = false`, vectorized per-group RMSNorm)
 //    u = y_f32 * silu(z_bf16), then per-group RMSNorm(u) * weight_f32 -> BF16
 //    Grid: (n_groups, num_tokens, 1), TG: (32, 1, 1)
 // ============================================================================
@@ -408,6 +553,36 @@ kernel void mamba2_grouped_rmsnorm_gated_bf16(
     uint g0 = g * g_size;
     ulong y_base = ulong(t) * p.d_inner + g0;
     ulong z_base = ulong(t) * p.in_stride + g0;
+
+    if ((g_size & 3u) == 0u && (((ulong)(YIn + y_base) | (ulong)(Weight + g0)) & 15ul) == 0ul) {
+        uint g4 = g_size >> 2;
+        const device float4* y4 = reinterpret_cast<const device float4*>(YIn + y_base);
+        const device float4* w4 = reinterpret_cast<const device float4*>(Weight + g0);
+        float sum_sq = 0.0f;
+        for (uint q = lane; q < g4; q += 32u) {
+            float4 yv = y4[q];
+            float4 zv = bf16x4_to_f32x4(ProjIn + z_base + (q << 2));
+            float4 uv = float4(
+                yv.x * mamba2_silu_f32(zv.x),
+                yv.y * mamba2_silu_f32(zv.y),
+                yv.z * mamba2_silu_f32(zv.z),
+                yv.w * mamba2_silu_f32(zv.w)
+            );
+            sum_sq += dot(uv, uv);
+        }
+        float rstd = rsqrt(simd_sum(sum_sq) / float(g_size) + p.eps);
+        for (uint q = lane; q < g4; q += 32u) {
+            float4 yv = y4[q];
+            float4 zv = bf16x4_to_f32x4(ProjIn + z_base + (q << 2));
+            float4 wv = w4[q] * rstd;
+            uint o0 = q << 2;
+            Out[y_base + o0]      = f32_to_bf16(yv.x * mamba2_silu_f32(zv.x) * wv.x);
+            Out[y_base + o0 + 1u] = f32_to_bf16(yv.y * mamba2_silu_f32(zv.y) * wv.y);
+            Out[y_base + o0 + 2u] = f32_to_bf16(yv.z * mamba2_silu_f32(zv.z) * wv.z);
+            Out[y_base + o0 + 3u] = f32_to_bf16(yv.w * mamba2_silu_f32(zv.w) * wv.w);
+        }
+        return;
+    }
 
     float sum_sq = 0.0f;
     for (uint i = lane; i < g_size; i += 32u) {

@@ -59,56 +59,69 @@ TENSA_KERNEL nope_gqa_attn_bf16(
     NopeAttnParams p
 ) {
     uint3 tgid = threadgroup_position_in_grid();
+    uint sgitg = threadIdx.x >> 5;
     uint lane = threadIdx.x & 31u;
-    uint h = tgid.x;
+    uint gqa = p.n_heads / p.n_kv_heads;
+    uint g_blocks = (gqa + 15u) >> 4u;
+    uint kvh = tgid.x / g_blocks;
+    uint g_blk = tgid.x - kvh * g_blocks;
     uint qi = tgid.y;
-    if (h >= p.n_heads || qi >= p.q_len || p.head_dim > 256u) return;
+    if (kvh >= p.n_kv_heads || qi >= p.q_len || p.head_dim > 256u) return;
 
-    uint kvh = h / (p.n_heads / p.n_kv_heads);
     uint lim = p.start_pos + qi + 1u;
     uint max_k = (lim < p.kv_len) ? lim : p.kv_len;
     uint hd = p.head_dim;
     uint kv_stride = p.n_kv_heads * hd;
 
-    const bf16_t* q_row = Q + (static_cast<ulong>(qi) * p.n_heads + h) * hd;
-    float q_reg[8];
-    float o_reg[8];
+    uint h_group_start = kvh * gqa + g_blk * 16u;
+    uint h_group_end = (kvh * gqa + gqa < h_group_start + 16u)
+        ? (kvh * gqa + gqa) : (h_group_start + 16u);
+    uint h_base = h_group_start + sgitg * 4u;
+    uint h_cnt = (h_base < h_group_end)
+        ? ((h_group_end - h_base < 4u) ? (h_group_end - h_base) : 4u) : 0u;
+
     uint n_iters = (hd + 31u) >> 5;
-    for (uint it = 0u; it < 8u; ++it) {
-        uint d = lane + (it << 5);
-        q_reg[it] = (d < hd) ? bf16_to_f32(q_row[d]) : 0.0f;
-        o_reg[it] = 0.0f;
-    }
+    for (uint r = 0u; r < h_cnt; ++r) {
+        uint h = h_base + r;
+        const bf16_t* q_row = Q + (static_cast<ulong>(qi) * p.n_heads + h) * hd;
+        float q_reg[8];
+        float o_reg[8];
+        for (uint it = 0u; it < 8u; ++it) {
+            uint d = lane + (it << 5);
+            q_reg[it] = (d < hd) ? bf16_to_f32(q_row[d]) : 0.0f;
+            o_reg[it] = 0.0f;
+        }
 
-    float m_run = -INFINITY;
-    float l_run = 0.0f;
-    for (uint ki = 0u; ki < max_k; ++ki) {
-        ulong kv_base = static_cast<ulong>(ki) * kv_stride + static_cast<ulong>(kvh) * hd;
-        const bf16_t* k_row = KCache + kv_base;
-        const bf16_t* v_row = VCache + kv_base;
+        float m_run = -INFINITY;
+        float l_run = 0.0f;
+        for (uint ki = 0u; ki < max_k; ++ki) {
+            ulong kv_base = static_cast<ulong>(ki) * kv_stride + static_cast<ulong>(kvh) * hd;
+            const bf16_t* k_row = KCache + kv_base;
+            const bf16_t* v_row = VCache + kv_base;
 
-        float dot_qk = 0.0f;
+            float dot_qk = 0.0f;
+            for (uint it = 0u; it < n_iters; ++it) {
+                uint d = lane + (it << 5);
+                if (d < hd) dot_qk = fmaf(q_reg[it], bf16_to_f32(k_row[d]), dot_qk);
+            }
+            float score = simd_sum(dot_qk) * p.scale;
+            float m_new = fmaxf(m_run, score);
+            float alpha = (m_run == -INFINITY) ? 0.0f : expf(m_run - m_new);
+            float beta = expf(score - m_new);
+            l_run = l_run * alpha + beta;
+            m_run = m_new;
+            for (uint it = 0u; it < n_iters; ++it) {
+                uint d = lane + (it << 5);
+                if (d < hd) o_reg[it] = fmaf(o_reg[it], alpha, beta * bf16_to_f32(v_row[d]));
+            }
+        }
+
+        float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+        bf16_t* out_row = Out + (static_cast<ulong>(qi) * p.n_heads + h) * hd;
         for (uint it = 0u; it < n_iters; ++it) {
             uint d = lane + (it << 5);
-            if (d < hd) dot_qk = fmaf(q_reg[it], bf16_to_f32(k_row[d]), dot_qk);
+            if (d < hd) out_row[d] = f32_to_bf16(o_reg[it] * inv_l);
         }
-        float score = simd_sum(dot_qk) * p.scale;
-        float m_new = fmaxf(m_run, score);
-        float alpha = (m_run == -INFINITY) ? 0.0f : expf(m_run - m_new);
-        float beta = expf(score - m_new);
-        l_run = l_run * alpha + beta;
-        m_run = m_new;
-        for (uint it = 0u; it < n_iters; ++it) {
-            uint d = lane + (it << 5);
-            if (d < hd) o_reg[it] = fmaf(o_reg[it], alpha, beta * bf16_to_f32(v_row[d]));
-        }
-    }
-
-    float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
-    bf16_t* out_row = Out + (static_cast<ulong>(qi) * p.n_heads + h) * hd;
-    for (uint it = 0u; it < n_iters; ++it) {
-        uint d = lane + (it << 5);
-        if (d < hd) out_row[d] = f32_to_bf16(o_reg[it] * inv_l);
     }
 }
 
@@ -258,59 +271,72 @@ TENSA_KERNEL nope_gqa_attn_rotq4_bf16(
     NopeAttnParams p
 ) {
     uint3 tgid = threadgroup_position_in_grid();
+    uint sgitg = threadIdx.x >> 5;
     uint lane = threadIdx.x & 31u;
-    uint h = tgid.x;
+    uint gqa = p.n_heads / p.n_kv_heads;
+    uint g_blocks = (gqa + 15u) >> 4u;
+    uint kvh = tgid.x / g_blocks;
+    uint g_blk = tgid.x - kvh * g_blocks;
     uint qi = tgid.y;
-    if (h >= p.n_heads || qi >= p.q_len || p.head_dim > 256u) return;
+    if (kvh >= p.n_kv_heads || qi >= p.q_len || p.head_dim > 256u) return;
 
     uint hd = p.head_dim;
     uint gs = p.group_size;
     uint num_groups = hd / gs;
-    uint kvh = h / (p.n_heads / p.n_kv_heads);
     uint lim = p.start_pos + qi + 1u;
     uint max_k = (lim < p.kv_len) ? lim : p.kv_len;
 
-    const bf16_t* q_row = QRot + (static_cast<ulong>(qi) * p.n_heads + h) * hd;
-    float q_reg[8];
-    float o_reg[8];
+    uint h_group_start = kvh * gqa + g_blk * 16u;
+    uint h_group_end = (kvh * gqa + gqa < h_group_start + 16u)
+        ? (kvh * gqa + gqa) : (h_group_start + 16u);
+    uint h_base = h_group_start + sgitg * 4u;
+    uint h_cnt = (h_base < h_group_end)
+        ? ((h_group_end - h_base < 4u) ? (h_group_end - h_base) : 4u) : 0u;
+
     uint n_iters = (hd + 31u) >> 5;
-    for (uint it = 0u; it < 8u; ++it) {
-        uint d = lane + (it << 5);
-        q_reg[it] = (d < hd) ? bf16_to_f32(q_row[d]) : 0.0f;
-        o_reg[it] = 0.0f;
-    }
+    for (uint r = 0u; r < h_cnt; ++r) {
+        uint h = h_base + r;
+        const bf16_t* q_row = QRot + (static_cast<ulong>(qi) * p.n_heads + h) * hd;
+        float q_reg[8];
+        float o_reg[8];
+        for (uint it = 0u; it < 8u; ++it) {
+            uint d = lane + (it << 5);
+            q_reg[it] = (d < hd) ? bf16_to_f32(q_row[d]) : 0.0f;
+            o_reg[it] = 0.0f;
+        }
 
-    float m_run = -INFINITY;
-    float l_run = 0.0f;
-    for (uint ki = 0u; ki < max_k; ++ki) {
-        ulong slot_h = static_cast<ulong>(ki) * p.n_kv_heads + kvh;
-        const uchar* k_pk = KPacked + slot_h * (hd >> 1u);
-        const ushort* k_mt = KMeta + slot_h * (num_groups * 2u);
-        const uchar* v_pk = VPacked + slot_h * (hd >> 1u);
-        const ushort* v_mt = VMeta + slot_h * (num_groups * 2u);
+        float m_run = -INFINITY;
+        float l_run = 0.0f;
+        for (uint ki = 0u; ki < max_k; ++ki) {
+            ulong slot_h = static_cast<ulong>(ki) * p.n_kv_heads + kvh;
+            const uchar* k_pk = KPacked + slot_h * (hd >> 1u);
+            const ushort* k_mt = KMeta + slot_h * (num_groups * 2u);
+            const uchar* v_pk = VPacked + slot_h * (hd >> 1u);
+            const ushort* v_mt = VMeta + slot_h * (num_groups * 2u);
 
-        float dot_qk = 0.0f;
+            float dot_qk = 0.0f;
+            for (uint it = 0u; it < n_iters; ++it) {
+                uint d = lane + (it << 5);
+                if (d < hd) dot_qk = fmaf(q_reg[it], rotq4_dequant_elem(k_pk, k_mt, d, gs), dot_qk);
+            }
+            float score = simd_sum(dot_qk) * p.scale;
+            float m_new = fmaxf(m_run, score);
+            float alpha = (m_run == -INFINITY) ? 0.0f : expf(m_run - m_new);
+            float beta = expf(score - m_new);
+            l_run = l_run * alpha + beta;
+            m_run = m_new;
+            for (uint it = 0u; it < n_iters; ++it) {
+                uint d = lane + (it << 5);
+                if (d < hd) o_reg[it] = fmaf(o_reg[it], alpha, beta * rotq4_dequant_elem(v_pk, v_mt, d, gs));
+            }
+        }
+
+        float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+        bf16_t* out_row = OutRot + (static_cast<ulong>(qi) * p.n_heads + h) * hd;
         for (uint it = 0u; it < n_iters; ++it) {
             uint d = lane + (it << 5);
-            if (d < hd) dot_qk = fmaf(q_reg[it], rotq4_dequant_elem(k_pk, k_mt, d, gs), dot_qk);
+            if (d < hd) out_row[d] = f32_to_bf16(o_reg[it] * inv_l);
         }
-        float score = simd_sum(dot_qk) * p.scale;
-        float m_new = fmaxf(m_run, score);
-        float alpha = (m_run == -INFINITY) ? 0.0f : expf(m_run - m_new);
-        float beta = expf(score - m_new);
-        l_run = l_run * alpha + beta;
-        m_run = m_new;
-        for (uint it = 0u; it < n_iters; ++it) {
-            uint d = lane + (it << 5);
-            if (d < hd) o_reg[it] = fmaf(o_reg[it], alpha, beta * rotq4_dequant_elem(v_pk, v_mt, d, gs));
-        }
-    }
-
-    float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
-    bf16_t* out_row = OutRot + (static_cast<ulong>(qi) * p.n_heads + h) * hd;
-    for (uint it = 0u; it < n_iters; ++it) {
-        uint d = lane + (it << 5);
-        if (d < hd) out_row[d] = f32_to_bf16(o_reg[it] * inv_l);
     }
 }
 

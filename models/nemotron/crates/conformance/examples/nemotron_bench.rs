@@ -161,9 +161,9 @@ fn run_suite(model_dir: &Path, kv_prec: NemotronKvPrecision, max_ctx: usize) {
         "What is the weather in Tokyo right now?",
     )];
     let tool_opts = GenerationOptions {
-        max_tokens: 160,
+        max_tokens: 256,
         sampling: SamplingParams::greedy(),
-        enable_thinking: false,
+        enable_thinking: true,
         ..GenerationOptions::default()
     };
     let sid_tool = NemotronSessionId::new("smoke-tool");
@@ -255,6 +255,37 @@ fn main() {
     match mode.as_str() {
         "bf16" => run_suite(&model_dir, NemotronKvPrecision::Bf16, max_ctx),
         "rotq4" => run_suite(&model_dir, NemotronKvPrecision::RotQ4, max_ctx),
+        "profile" => {
+            let dev = Arc::new(MetalContext::new().expect("MetalContext"));
+            let mut chat = NemotronChatModel::load_from_dir(
+                Arc::clone(&dev),
+                &model_dir,
+                max_ctx,
+                NemotronKvPrecision::Bf16,
+            )
+            .expect("load");
+            let p512: Vec<u32> = (0..512).map(|i| 100 + (i % 4000) as u32).collect();
+            let b512 = {
+                let (e, c) = chat.engine_and_cache_mut();
+                e.profile_chunk(&p512, c).expect("prof 512")
+            };
+            println!("[Profile T=512 ] {b512:#?}");
+            let b1 = {
+                let (e, c) = chat.engine_and_cache_mut();
+                e.profile_chunk(&[42], c).expect("prof 1")
+            };
+            println!("[Profile T=1   ] {b1:#?}");
+            // Also profile chunk #8 (kv_len=4096) to see attention scaling
+            for _ in 0..6 {
+                let (e, c) = chat.engine_and_cache_mut();
+                e.prefill_chunk_no_logits(&p512, c).expect("fill");
+            }
+            let b4096 = {
+                let (e, c) = chat.engine_and_cache_mut();
+                e.profile_chunk(&p512, c).expect("prof 4096")
+            };
+            println!("[Profile T=512@4K] {b4096:#?}");
+        }
         _ => {
             run_suite(&model_dir, NemotronKvPrecision::Bf16, max_ctx);
             run_suite(&model_dir, NemotronKvPrecision::RotQ4, max_ctx);

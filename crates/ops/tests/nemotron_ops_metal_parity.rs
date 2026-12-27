@@ -1083,3 +1083,420 @@ fn test_nope_gqa_bf16_splitkv_and_rotq4_metal_parity() {
     let rot_diff = max_abs_diff(&gpu_o2, &gpu_o2_rot);
     assert!(rot_diff < 0.04, "RotQ4 split-KV diff too large: {rot_diff}");
 }
+
+#[test]
+fn test_cascade3_fast_paths_metal_parity() {
+    let ctx = Arc::new(MetalContext::new().expect("MetalContext"));
+    let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
+    let attn = SharedNopeAttnOps::<MetalContext>::from_library(lib.library()).expect("attn");
+    let kv_rot = SharedKvRotOps::from_library(ctx.as_ref(), lib.library()).expect("kv_rot");
+    let mamba = SharedMamba2Ops::from_library(ctx.as_ref(), lib.library()).expect("mamba");
+    let moe = SharedRelu2MoeOps::<MetalContext>::from_library(lib.library()).expect("moe");
+
+    let mut rng = Rng::new(0x5005);
+
+    // 1. Exact Cascade-3 NoPE GQA fast path: head_dim = 128, n_heads = 32, n_kv_heads = 2 (gqa =
+    //    16)
+    let h_q = 32usize;
+    let h_kv = 2usize;
+    let hd = 128usize;
+    let ql = 12usize;
+    let kvl = 40usize;
+    let start_pos = kvl - ql;
+    let q_bytes = f32_to_bf16_bytes(&rng.vec(ql * h_q * hd, 0.3));
+    let k_bytes = f32_to_bf16_bytes(&rng.vec(kvl * h_kv * hd, 0.3));
+    let v_bytes = f32_to_bf16_bytes(&rng.vec(kvl * h_kv * hd, 0.3));
+    let q_h = bf16_bytes_to_f32(&q_bytes);
+    let k_h = bf16_bytes_to_f32(&k_bytes);
+    let v_h = bf16_bytes_to_f32(&v_bytes);
+    let q_b = ctx.device_buffer_from_slice(&q_bytes).expect("q");
+    let k_b = ctx.device_buffer_from_slice(&k_bytes).expect("k");
+    let v_b = ctx.device_buffer_from_slice(&v_bytes).expect("v");
+    let out_b = ctx
+        .alloc_zeroed_buffer(ql * h_q * hd * 2, Placement::Host)
+        .expect("out");
+    let scale = 1.0_f32 / (hd as f32).sqrt();
+    let attn_p = NopeAttnParams {
+        q_len: ql as u32,
+        kv_len: kvl as u32,
+        start_pos: start_pos as u32,
+        n_heads: h_q as u32,
+        n_kv_heads: h_kv as u32,
+        head_dim: hd as u32,
+        num_splits: 1,
+        group_size: 32,
+        scale,
+        pad0: 0,
+        pad1: 0,
+        pad2: 0,
+    };
+    let mut b = ctx.begin_batch().expect("b");
+    attn.gqa_attn_bf16(
+        &mut b,
+        q_b.view(),
+        k_b.view(),
+        v_b.view(),
+        out_b.view(),
+        attn_p,
+    )
+    .expect("attn128");
+    b.commit_and_wait().expect("wait");
+    let gpu_o = read_bf16::<MetalContext>(&out_b);
+
+    let mut cpu_o = vec![0.0_f32; ql * h_q * hd];
+    let gqa = h_q / h_kv;
+    for qi in 0..ql {
+        let max_k = (start_pos + qi + 1).min(kvl);
+        for h in 0..h_q {
+            let kvh = h / gqa;
+            let q_off = (qi * h_q + h) * hd;
+            let mut scores = vec![0.0_f32; max_k];
+            let mut m = f32::NEG_INFINITY;
+            for (ki, sc) in scores.iter_mut().enumerate() {
+                let k_off = (ki * h_kv + kvh) * hd;
+                let mut dot = 0.0_f32;
+                for d in 0..hd {
+                    dot += q_h[q_off + d] * k_h[k_off + d];
+                }
+                *sc = dot * scale;
+                m = m.max(*sc);
+            }
+            let mut l = 0.0_f32;
+            for sc in &mut scores {
+                *sc = (*sc - m).exp();
+                l += *sc;
+            }
+            for d in 0..hd {
+                let mut acc = 0.0_f32;
+                for (ki, &w) in scores.iter().enumerate() {
+                    acc += w * v_h[(ki * h_kv + kvh) * hd + d];
+                }
+                cpu_o[q_off + d] = acc / l;
+            }
+        }
+    }
+    let attn_diff = max_abs_diff(&cpu_o, &gpu_o);
+    assert!(
+        attn_diff < 5e-3,
+        "head_dim=128 gqa=16 BF16 FlashAttn diff: {attn_diff}"
+    );
+
+    // RotQ4 prefill at head_dim=128 gqa=16
+    let gs = kv_rot_4b_group_size(hd);
+    let n_grps = hd / gs;
+    let k_pk = ctx
+        .alloc_zeroed_buffer(kvl * h_kv * (hd / 2), Placement::Host)
+        .expect("kpk");
+    let k_mt = ctx
+        .alloc_zeroed_buffer(kvl * h_kv * n_grps * 4, Placement::Host)
+        .expect("kmt");
+    let v_pk = ctx
+        .alloc_zeroed_buffer(kvl * h_kv * (hd / 2), Placement::Host)
+        .expect("vpk");
+    let v_mt = ctx
+        .alloc_zeroed_buffer(kvl * h_kv * n_grps * 4, Placement::Host)
+        .expect("vmt");
+    let q_rot = ctx
+        .alloc_zeroed_buffer(ql * h_q * hd * 2, Placement::Host)
+        .expect("qrot");
+    let o_rot = ctx
+        .alloc_zeroed_buffer(ql * h_q * hd * 2, Placement::Host)
+        .expect("orot");
+    let mut b = ctx.begin_batch().expect("b");
+    let qp = KvRotQuant4bParams {
+        num_tokens: kvl as u32,
+        n_kv_heads: h_kv as u32,
+        head_dim: hd as u32,
+        group_size: gs as u32,
+        start_pos: 0,
+        capacity: kvl as u32,
+        page_size: 0,
+        num_pages: 0,
+    };
+    kv_rot
+        .rot_quant_4b_bf16(&mut b, k_b.view(), None, k_pk.view(), k_mt.view(), qp)
+        .expect("rk");
+    kv_rot
+        .rot_quant_4b_bf16(&mut b, v_b.view(), None, v_pk.view(), v_mt.view(), qp)
+        .expect("rv");
+    let hp = KvHadamardParams {
+        num_rows: (ql * h_q) as u32,
+        head_dim: hd as u32,
+        pad0: 0,
+        pad1: 0,
+    };
+    kv_rot
+        .hadamard_rot_bf16(&mut b, q_b.view(), q_rot.view(), hp)
+        .expect("hq");
+    b.barrier().expect("bar");
+    attn.gqa_attn_rotq4_bf16(
+        &mut b,
+        q_rot.view(),
+        k_pk.view(),
+        k_mt.view(),
+        v_pk.view(),
+        v_mt.view(),
+        o_rot.view(),
+        attn_p,
+    )
+    .expect("rot128");
+    b.barrier().expect("bar");
+    kv_rot
+        .hadamard_rot_bf16(&mut b, o_rot.view(), o_rot.view(), hp)
+        .expect("ho");
+    b.commit_and_wait().expect("wait");
+    let rot_o = read_bf16::<MetalContext>(&o_rot);
+    let rot_diff = max_abs_diff(&cpu_o, &rot_o);
+    assert!(
+        rot_diff < 0.05,
+        "head_dim=128 gqa=16 RotQ4 FlashAttn diff: {rot_diff}"
+    );
+
+    // 2. Exact Cascade-3 Mamba-2 fast path: d_head = 64, n_state = 128, 4-token BI=4 SSD vs step
+    let t = 27usize;
+    let mh = 8usize;
+    let dh = 64usize;
+    let ns = 128usize;
+    let ng = 2usize;
+    let q_sz = 16usize;
+    let d_in = mh * dh;
+    let c_dim = d_in + 2 * ng * ns;
+    let in_st = d_in + c_dim + mh;
+    let xbc_b = ctx
+        .device_buffer_from_slice(&f32_to_bf16_bytes(&rng.vec(t * c_dim, 0.2)))
+        .expect("xbc");
+    let proj_b = ctx
+        .device_buffer_from_slice(&f32_to_bf16_bytes(&rng.vec(t * in_st, 0.2)))
+        .expect("proj");
+    let a_b = ctx
+        .device_buffer_from_slice(&f32_bytes(&rng.vec(mh, 0.4)))
+        .expect("a");
+    let dtb_b = ctx
+        .device_buffer_from_slice(&f32_bytes(&rng.vec(mh, 0.2)))
+        .expect("dtb");
+    let dsk_b = ctx
+        .device_buffer_from_slice(&f32_bytes(&rng.vec(mh, 0.5)))
+        .expect("dsk");
+    let ssm_chunk = ctx
+        .alloc_zeroed_buffer(mh * dh * ns * 4, Placement::Host)
+        .expect("st");
+    let dt_s = ctx
+        .alloc_zeroed_buffer(t * mh * 4, Placement::Host)
+        .expect("dts");
+    let acs_s = ctx
+        .alloc_zeroed_buffer(t * mh * 4, Placement::Host)
+        .expect("acss");
+    let cs_s = ctx
+        .alloc_zeroed_buffer(t.div_ceil(q_sz) * mh * dh * ns * 4, Placement::Host)
+        .expect("css");
+    let y_chunk = ctx
+        .alloc_zeroed_buffer(t * d_in * 4, Placement::Host)
+        .expect("ych");
+    let mut b = ctx.begin_batch().expect("b");
+    mamba
+        .chunked_ssd_window_f32(
+            &mut b,
+            xbc_b.view(),
+            proj_b.view(),
+            a_b.view(),
+            dtb_b.view(),
+            dsk_b.view(),
+            ssm_chunk.view(),
+            dt_s.view(),
+            acs_s.view(),
+            cs_s.view(),
+            y_chunk.view(),
+            Mamba2SsmParams {
+                num_tokens: t as u32,
+                in_stride: in_st as u32,
+                dt_off: (d_in + c_dim) as u32,
+                conv_dim: c_dim as u32,
+                num_heads: mh as u32,
+                d_head: dh as u32,
+                n_state: ns as u32,
+                n_groups: ng as u32,
+                chunk_size: q_sz as u32,
+                num_chunks: t.div_ceil(q_sz) as u32,
+                dt_min: 0.0,
+                dt_max: f32::INFINITY,
+            },
+        )
+        .expect("ssd128");
+    b.commit_and_wait().expect("wait");
+
+    let ssm_step = ctx
+        .alloc_zeroed_buffer(mh * dh * ns * 4, Placement::Host)
+        .expect("sts");
+    let y_one = ctx
+        .alloc_zeroed_buffer(d_in * 4, Placement::Host)
+        .expect("yo");
+    let mut y_step_all = Vec::with_capacity(t * d_in);
+    for step in 0..t {
+        let mut sb = ctx.begin_batch().expect("sb");
+        mamba
+            .ssm_step_f32(
+                &mut sb,
+                xbc_b.slice(step * c_dim * 2, c_dim * 2).expect("s"),
+                proj_b.slice(step * in_st * 2, in_st * 2).expect("s"),
+                a_b.view(),
+                dtb_b.view(),
+                dsk_b.view(),
+                ssm_step.view(),
+                y_one.view(),
+                Mamba2SsmParams {
+                    num_tokens: 1,
+                    in_stride: in_st as u32,
+                    dt_off: (d_in + c_dim) as u32,
+                    conv_dim: c_dim as u32,
+                    num_heads: mh as u32,
+                    d_head: dh as u32,
+                    n_state: ns as u32,
+                    n_groups: ng as u32,
+                    chunk_size: q_sz as u32,
+                    num_chunks: 1,
+                    dt_min: 0.0,
+                    dt_max: f32::INFINITY,
+                },
+            )
+            .expect("step");
+        sb.commit_and_wait().expect("w");
+        y_step_all.extend_from_slice(&read_f32::<MetalContext>(&y_one));
+    }
+    let y_ch_h = read_f32::<MetalContext>(&y_chunk);
+    let ssd_diff = max_abs_diff(&y_ch_h, &y_step_all);
+    assert!(
+        ssd_diff < 5e-4,
+        "d_head=64 n_state=128 SSD diff: {ssd_diff}"
+    );
+
+    // 3. BK=64 32-token NAX + top_k=6 full-warp decode + add_f32_bf16_to_bf16 parity
+    let mt = 14usize;
+    let d = 128usize;
+    let inter = 128usize;
+    let e = 8usize;
+    let k = 6usize;
+    let mgs = 64usize;
+    let pairs = mt * k;
+    let x_bytes = f32_to_bf16_bytes(&rng.vec(mt * d, 0.3));
+    let x_m = bf16_bytes_to_f32(&x_bytes);
+    let w1_bytes = f32_to_bf16_bytes(&rng.vec(e * inter * d, 0.2));
+    let w2_bytes = f32_to_bf16_bytes(&rng.vec(e * d * inter, 0.2));
+    let (w1q, s1, z1) =
+        quantize_bf16_mlx_affine(&w1_bytes, e * inter, d, 4, mgs as u32).expect("q1");
+    let (w2q, s2, z2) =
+        quantize_bf16_mlx_affine(&w2_bytes, e * d, inter, 4, mgs as u32).expect("q2");
+    let w1_dq = dequantize_mlx_affine_f32(&w1q, &s1, &z1, e * inter, d, 4, mgs as u32).expect("d1");
+    let w2_dq = dequantize_mlx_affine_f32(&w2q, &s2, &z2, e * d, inter, 4, mgs as u32).expect("d2");
+    let mut topk_idx = Vec::with_capacity(pairs);
+    let mut topk_w = Vec::with_capacity(pairs);
+    for ti in 0..mt {
+        for ki in 0..k {
+            topk_idx.push(((ti + ki) % e) as u32);
+            topk_w.push(0.25 + 0.05 * ki as f32);
+        }
+    }
+    let xm_b = ctx.device_buffer_from_slice(&x_bytes).expect("xm");
+    let w1q_b = ctx.device_buffer_from_slice(&w1q).expect("w1q");
+    let s1_b = ctx.device_buffer_from_slice(&s1).expect("s1");
+    let z1_b = ctx.device_buffer_from_slice(&z1).expect("z1");
+    let w2q_b = ctx.device_buffer_from_slice(&w2q).expect("w2q");
+    let s2_b = ctx.device_buffer_from_slice(&s2).expect("s2");
+    let z2_b = ctx.device_buffer_from_slice(&z2).expect("z2");
+    let idx_b = ctx
+        .device_buffer_from_slice(&u32_bytes(&topk_idx))
+        .expect("idx");
+    let w_b = ctx
+        .device_buffer_from_slice(&f32_bytes(&topk_w))
+        .expect("w");
+    let inter_b = ctx
+        .alloc_zeroed_buffer(pairs * inter * 2, Placement::Host)
+        .expect("ib");
+    let out_b = ctx
+        .alloc_zeroed_buffer(mt * d * 4, Placement::Host)
+        .expect("ob");
+    let tiles_b = ctx
+        .alloc_zeroed_buffer(pairs * NVFP_MOE_TILE_BYTES, Placement::Host)
+        .expect("tb");
+    let tcnt_b = ctx.alloc_zeroed_buffer(12, Placement::Host).expect("tcb");
+    let part_b = ctx
+        .alloc_zeroed_buffer(pairs * d * 4, Placement::Host)
+        .expect("pb");
+    let sh_bytes = f32_to_bf16_bytes(&rng.vec(mt * d, 0.2));
+    let sh_h = bf16_bytes_to_f32(&sh_bytes);
+    let sh_b = ctx.device_buffer_from_slice(&sh_bytes).expect("sh");
+    let comb_b = ctx
+        .alloc_zeroed_buffer(mt * d * 2, Placement::Host)
+        .expect("cb");
+    let mp = Relu2MoeParams {
+        num_tokens: mt as u32,
+        top_k: k as u32,
+        hidden_dim: d as u32,
+        inter_dim: inter as u32,
+        num_experts: e as u32,
+        group_size: mgs as u32,
+        outer_denom: 1.0,
+        pad0: 0,
+    };
+    let mut b = ctx.begin_batch().expect("b");
+    moe.mlx_moe_relu2_forward_f32(
+        &mut b,
+        4,
+        xm_b.view(),
+        w1q_b.view(),
+        s1_b.view(),
+        z1_b.view(),
+        w2q_b.view(),
+        s2_b.view(),
+        z2_b.view(),
+        idx_b.view(),
+        w_b.view(),
+        inter_b.view(),
+        out_b.view(),
+        Some((tiles_b.view(), tcnt_b.view(), part_b.view())),
+        mp,
+    )
+    .expect("nax64");
+    b.barrier().expect("bar");
+    moe.add_f32_bf16_to_bf16(&mut b, out_b.view(), sh_b.view(), comb_b.view(), mt * d)
+        .expect("add");
+    b.commit_and_wait().expect("wait");
+
+    let mut cpu_moe = vec![0.0_f32; mt * d];
+    for ti in 0..mt {
+        for ki in 0..k {
+            let ex = topk_idx[ti * k + ki] as usize;
+            let rw = topk_w[ti * k + ki];
+            let mut h_vec = vec![0.0_f32; inter];
+            for r in 0..inter {
+                let mut acc = 0.0_f32;
+                for c in 0..d {
+                    acc += x_m[ti * d + c] * w1_dq[(ex * inter + r) * d + c];
+                }
+                let v = acc.max(0.0);
+                h_vec[r] = bf16::from_f32(v * v).to_f32();
+            }
+            for r in 0..d {
+                let mut acc = 0.0_f32;
+                for c in 0..inter {
+                    acc += h_vec[c] * w2_dq[(ex * d + r) * inter + c];
+                }
+                cpu_moe[ti * d + r] += acc * rw;
+            }
+        }
+    }
+    let gpu_moe = read_f32::<MetalContext>(&out_b);
+    let moe_diff = max_abs_diff(&cpu_moe, &gpu_moe);
+    assert!(moe_diff < 5e-2, "BK=64 32-token NAX MoE diff: {moe_diff}");
+
+    let cpu_comb: Vec<f32> = cpu_moe
+        .iter()
+        .zip(sh_h.iter())
+        .map(|(a, b)| a + b)
+        .collect();
+    let gpu_comb = read_bf16::<MetalContext>(&comb_b);
+    assert!(
+        max_abs_diff(&cpu_comb, &gpu_comb) < 8e-2,
+        "add_f32_bf16_to_bf16 diff: {}",
+        max_abs_diff(&cpu_comb, &gpu_comb)
+    );
+}

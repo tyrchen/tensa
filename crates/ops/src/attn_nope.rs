@@ -210,13 +210,15 @@ impl<B: Backend> SharedNopeAttnOps<B> {
             checked_bytes(K, &[ql, hq, hd], 2)?,
         )?;
 
+        let gqa = hq / hkv;
+        let g_blocks = gqa.div_ceil(16);
         enc.set_kernel(&self.gqa_attn_bf16)?;
         enc.set_buffer(0, q_bf16)?;
         enc.set_buffer(1, k_cache_bf16)?;
         enc.set_buffer(2, v_cache_bf16)?;
         enc.set_buffer(3, out_bf16)?;
         enc.set_bytes(4, &p)?;
-        enc.dispatch_threadgroups((hq, ql, 1), (32, 1, 1))
+        enc.dispatch_threadgroups((hkv * g_blocks, ql, 1), (128, 1, 1))
     }
 
     /// Encodes Split-KV FlashDecoding (`q_len == 1`) over BF16 KV cache.
@@ -374,6 +376,8 @@ impl<B: Backend> SharedNopeAttnOps<B> {
             checked_bytes(K, &[ql, hq, hd], 2)?,
         )?;
 
+        let gqa = hq / hkv;
+        let g_blocks = gqa.div_ceil(16);
         enc.set_kernel(&self.gqa_attn_rotq4_bf16)?;
         enc.set_buffer(0, q_rot_bf16)?;
         enc.set_buffer(1, k_packed)?;
@@ -382,7 +386,7 @@ impl<B: Backend> SharedNopeAttnOps<B> {
         enc.set_buffer(4, v_meta)?;
         enc.set_buffer(5, out_rot_bf16)?;
         enc.set_bytes(6, &p)?;
-        enc.dispatch_threadgroups((hq, ql, 1), (32, 1, 1))
+        enc.dispatch_threadgroups((hkv * g_blocks, ql, 1), (128, 1, 1))
     }
 
     /// Encodes Split-KV FlashDecoding (`q_len == 1`) over 4-bit Hadamard Rotated KV.

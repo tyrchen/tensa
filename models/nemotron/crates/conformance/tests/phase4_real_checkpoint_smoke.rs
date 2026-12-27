@@ -159,15 +159,28 @@ fn real_cascade3_end_to_end_reasoning_tools_prefix_cache_and_unload() {
         "Turn 2: cached={} / {}, text={:?}",
         r2.cached_prompt_tokens, r2.prompt_tokens, r2.text
     );
+    assert!(
+        r2.cached_prompt_tokens > 0,
+        "expected prefix cache hit on turn 2, got cached={}",
+        r2.cached_prompt_tokens
+    );
     assert!(r2.text.contains("400"), "expected 400: {:?}", r2.text);
 
-    // 3. Unload & verify GPU memory returns to baseline
+    // 3. Unload & verify GPU memory returns to baseline (allowing <= 4 MiB for one-time Metal 4 NAX
+    //    driver PSO/command-queue pool initialization on first execution).
+    let alloc_loaded = dev.current_allocated_bytes();
+    assert!(
+        alloc_loaded > 15 * 1024 * 1024 * 1024,
+        "expected >15 GiB resident while loaded, got {alloc_loaded}"
+    );
     dev.with_autoreleasepool(|| {
         drop(chat);
     });
     let alloc_after = dev.current_allocated_bytes();
-    assert_eq!(
-        alloc_after, alloc_before,
-        "GPU memory leak after unload: before={alloc_before}, after={alloc_after}"
+    let delta = alloc_after.saturating_sub(alloc_before);
+    assert!(
+        delta <= 4 * 1024 * 1024,
+        "GPU memory leak after unload: before={alloc_before}, loaded={alloc_loaded}, \
+         after={alloc_after}, delta={delta}"
     );
 }

@@ -465,14 +465,14 @@ impl<B: Backend> SharedMamba2Ops<B> {
         enc.dispatch_threadgroups((c, h, 1), (1, 1, 1))?;
         enc.barrier()?;
 
-        // Stage 3b: intra-chunk state contribution
+        // Stage 3b: intra-chunk state contribution (4 p_idx per TG)
         enc.set_kernel(&self.ssd_chunk_dstate_f32)?;
         enc.set_buffer(0, B::reborrow(x_bc_bf16))?;
         enc.set_buffer(1, B::reborrow(dt_scratch_f32))?;
         enc.set_buffer(2, B::reborrow(acs_scratch_f32))?;
         enc.set_buffer(3, B::reborrow(chunk_states_f32))?;
         enc.set_bytes(4, &p)?;
-        enc.dispatch_threadgroups((c, h, dh), (32, 1, 1))?;
+        enc.dispatch_threadgroups((c, h, dh.div_ceil(4)), (32, 1, 1))?;
         enc.barrier()?;
 
         // Stage 3c: inter-chunk scan (writes pre-chunk state into chunk_states and final into
@@ -485,8 +485,8 @@ impl<B: Backend> SharedMamba2Ops<B> {
         enc.dispatch_threadgroups((h, dh, 1), (32, 1, 1))?;
         enc.barrier()?;
 
-        // Stage 3d: fused Y_diag + Y_off + D*x
-        let row_z = t.min(q);
+        // Stage 3d: 4-token-tiled fused Y_diag + Y_off + D*x
+        let row_z = t.min(q).div_ceil(4);
         enc.set_kernel(&self.ssd_chunk_output_f32)?;
         enc.set_buffer(0, x_bc_bf16)?;
         enc.set_buffer(1, dt_scratch_f32)?;
