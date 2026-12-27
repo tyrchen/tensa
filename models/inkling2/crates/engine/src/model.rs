@@ -291,6 +291,85 @@ impl<B: Backend> Inkling2Model<B> {
         self.forward_inner(inp, cache, capture_visits, last_logits_only, tap_visit_ids)
     }
 
+    /// Zero-copy speculative verify forward: fuses the pre-verify SConv checkpoint snapshot into
+    /// the SAME GPU command buffer as the 48-layer forward pass and leaves `[T, eff_vocab]` FP32
+    /// logits in Unified Memory `cache.scratch_logits_slice(...)` without copying 6.4 MB into a
+    /// heap `Vec<f32>`.
+    pub(crate) fn forward_verify_in_place(
+        &self,
+        token_ids: &[u32],
+        cache: &mut LoopedStateCache<B>,
+        tap_visit_ids: &[usize],
+    ) -> Result<()> {
+        let tc = &self.cfg.text_config;
+        let d = tc.hidden_size;
+        let t_len = token_ids.len();
+        if t_len == 0 {
+            return Err(Inkling2Error::InvalidArgs(
+                "verify token_ids must be non-empty".to_owned(),
+            ));
+        }
+        cache.check_geometry(tc, &self.schedule)?;
+        if let Some((idx, &tok)) = token_ids
+            .iter()
+            .enumerate()
+            .find(|&(_, &id)| (id as usize) >= tc.vocab_size)
+        {
+            return Err(Inkling2Error::InvalidArgs(format!(
+                "token_ids[{idx}] = {tok} out of range (vocab_size = {})",
+                tc.vocab_size
+            )));
+        }
+        let total_visits = self.schedule.steps().len();
+        for &vid in tap_visit_ids {
+            if vid == 0 || vid > total_visits {
+                return Err(Inkling2Error::InvalidArgs(format!(
+                    "tap_visit_id {vid} out of 1..={total_visits}"
+                )));
+            }
+        }
+        let start_pos = cache.committed_len();
+        let end_pos = start_pos
+            .checked_add(t_len)
+            .ok_or_else(|| Inkling2Error::InvalidArgs("position overflow".to_owned()))?;
+        if end_pos > cache.max_seq_len() {
+            return Err(Inkling2Error::InvalidArgs(format!(
+                "sequence length {end_pos} exceeds cache capacity {}",
+                cache.max_seq_len()
+            )));
+        }
+
+        let max_blocks = self.schedule.max_block_stack_depth();
+        let eff_vocab = tc.effective_vocab_size();
+        let block_stride_bytes = crate::model_aux::checked_size(&[t_len, d, 4])?;
+        let mut scratch = cache.take_or_alloc_scratch(
+            self.dev.as_ref(),
+            tc,
+            t_len,
+            max_blocks,
+            t_len,
+            tap_visit_ids.len(),
+        )?;
+        let res = self.run_forward_with_scratch(
+            ForwardInput::Tokens(token_ids),
+            cache,
+            &mut scratch,
+            t_len,
+            start_pos,
+            end_pos,
+            block_stride_bytes,
+            t_len,
+            eff_vocab,
+            false,
+            false,
+            tap_visit_ids,
+            true,
+            true,
+        );
+        cache.put_scratch(scratch);
+        res.map(|_| ())
+    }
+
     /// Computes normed text token embeddings (`[token_ids.len(), hidden_size]` raw BF16 bits)
     /// through `NormedEmbedding` (`embed + embed_norm`).
     pub fn embed_text_tokens_bf16(&self, token_ids: &[u32]) -> Result<Vec<u16>> {
@@ -476,6 +555,8 @@ impl<B: Backend> Inkling2Model<B> {
             capture_visits,
             last_logits_only,
             tap_visit_ids,
+            false,
+            false,
         );
         cache.put_scratch(scratch);
         res
@@ -496,6 +577,8 @@ impl<B: Backend> Inkling2Model<B> {
         capture_visits: bool,
         last_logits_only: bool,
         tap_visit_ids: &[usize],
+        fused_snapshot: bool,
+        skip_host_collect: bool,
     ) -> Result<ForwardOutput> {
         let tc = &self.cfg.text_config;
         let d = tc.hidden_size;
@@ -593,6 +676,11 @@ impl<B: Backend> Inkling2Model<B> {
             let (src_conv, dst_conv, conv_floats) = cache.conv_staging_copy_views();
             self.kernels
                 .copy_f32(&mut batch, src_conv, dst_conv, conv_floats)?;
+            if fused_snapshot {
+                let (src_ck, dst_ck, ck_floats) = cache.conv_checkpoint_copy_views();
+                self.kernels
+                    .copy_f32(&mut batch, src_ck, dst_ck, ck_floats)?;
+            }
         }
 
         // Step 0: NormedEmbedding (tokens) OR direct bypass (multimodal inputs_embeds) -> cur_f32
@@ -1151,7 +1239,19 @@ impl<B: Backend> Inkling2Model<B> {
         batch.commit_and_wait()?;
 
         // Atomically publish staged SConv state & advance committed_len ONLY after GPU completion
+        if fused_snapshot {
+            cache.mark_snapshot_at(start_pos);
+        }
         cache.commit_staging_and_advance(t_len)?;
+        if skip_host_collect {
+            return Ok(ForwardOutput {
+                logits: Vec::new(),
+                num_tokens: 0,
+                vocab_size: eff_vocab,
+                visit_hidden_states,
+                mtp_taps: Vec::new(),
+            });
+        }
         collect_forward_output::<B>(
             logits_buf,
             (!tap_visit_ids.is_empty()).then_some(tap_buf),

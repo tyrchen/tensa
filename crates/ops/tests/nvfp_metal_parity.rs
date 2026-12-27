@@ -926,3 +926,278 @@ fn test_should_cover_bf16_outputs_partial_nax_tiles_small_head_dim_and_extreme_f
         }
     }
 }
+
+#[test]
+fn test_should_match_cpu_for_nax_8token_grouped_nvfp4_and_mxfp8_moe_all_cnt_paths() {
+    let Ok(dev) = MetalContext::new() else {
+        return;
+    };
+    let dev = Arc::new(dev);
+    let lib = SharedOpsLibrary::load(Arc::clone(&dev)).expect("load ops lib");
+    let ops = SharedNvfpOps::from_library(dev.as_ref(), lib.library()).expect("load nvfp ops");
+
+    // Dimensions divisible by 64 so both Metal 4.0 NVFP4 NAX (K%32==0, cnt>=3) and
+    // Metal 4.1 MXFP8 multiplane NAX (K%64==0, cnt>=2) plus cnt==1 & cnt==2 SIMT paths execute!
+    // Also includes partial tail tile (N not multiple of 64) when D=192, I=96 -> I%32==0, D%64==0.
+    // Wait: make I=64, D=128 so K%64==0 on BOTH gate_up (K=128) and down (K=64)!
+    let (nt, top_k, n_exp, d, inter) = (8usize, 2usize, 6usize, 128usize, 64usize);
+    let mut seed = 1337u64;
+    let x: Vec<bf16> = (0..nt * d)
+        .map(|_| bf16::from_f32(lcg(&mut seed) * 0.25))
+        .collect();
+
+    // Expert hit counts:
+    //   exp 0 -> 7 hits (NAX cnt=7)
+    //   exp 1 -> 5 hits (NAX cnt=5)
+    //   exp 2 -> 2 hits (SIMT cnt=2 for NVFP4, NAX cnt=2 for MXFP8)
+    //   exp 3 -> 1 hit  (SIMT cnt=1)
+    //   exp 4 -> 1 hit  (SIMT cnt=1)
+    //   exp 5 -> 0 hits
+    let topk_idx: Vec<u32> = vec![
+        0, 1, // t0
+        0, 1, // t1
+        0, 1, // t2
+        0, 1, // t3
+        0, 1, // t4
+        0, 2, // t5
+        0, 2, // t6
+        3, 4, // t7
+    ];
+    let topk_w: Vec<f32> = (0..nt * top_k)
+        .map(|i| 0.3 + 0.05 * (i % 5) as f32)
+        .collect();
+    let denom = 448.0 * 6.0_f32;
+
+    // --- NVFP4 weights ---
+    let mut w13_pk = vec![0u8; n_exp * (2 * inter) * (d / 2)];
+    for b in &mut w13_pk {
+        let lo = ((lcg(&mut seed) + 1.0) * 8.0) as u8 & 15;
+        let hi = ((lcg(&mut seed) + 1.0) * 8.0) as u8 & 15;
+        *b = lo | (hi << 4);
+    }
+    let mut ws13 = vec![0u8; n_exp * (2 * inter) * (d / 16)];
+    for s in &mut ws13 {
+        *s = 0x24 + (((lcg(&mut seed) + 1.0) * 14.0) as u8).min(24);
+    }
+    let amax13: Vec<f32> = (0..n_exp).map(|e| 0.9 + 0.1 * e as f32).collect();
+
+    let mut w2_pk = vec![0u8; n_exp * d * (inter / 2)];
+    for b in &mut w2_pk {
+        let lo = ((lcg(&mut seed) + 1.0) * 8.0) as u8 & 15;
+        let hi = ((lcg(&mut seed) + 1.0) * 8.0) as u8 & 15;
+        *b = lo | (hi << 4);
+    }
+    let mut ws2 = vec![0u8; n_exp * d * (inter / 16)];
+    for s in &mut ws2 {
+        *s = 0x24 + (((lcg(&mut seed) + 1.0) * 14.0) as u8).min(24);
+    }
+    let amax2: Vec<f32> = (0..n_exp).map(|e| 1.1 + 0.08 * e as f32).collect();
+
+    let mut exp_nv = vec![0.0_f32; nt * d];
+    for t in 0..nt {
+        for k_i in 0..top_k {
+            let e = topk_idx[t * top_k + k_i] as usize;
+            let rw = topk_w[t * top_k + k_i];
+            let w13_e = dequantize_nvfp4_block16_to_f32(
+                &w13_pk[e * 2 * inter * (d / 2)..(e + 1) * 2 * inter * (d / 2)],
+                &ws13[e * 2 * inter * (d / 16)..(e + 1) * 2 * inter * (d / 16)],
+                amax13[e] / denom,
+                2 * inter,
+                d,
+            )
+            .expect("deq nv w13");
+            let w2_e = dequantize_nvfp4_block16_to_f32(
+                &w2_pk[e * d * (inter / 2)..(e + 1) * d * (inter / 2)],
+                &ws2[e * d * (inter / 16)..(e + 1) * d * (inter / 16)],
+                amax2[e] / denom,
+                d,
+                inter,
+            )
+            .expect("deq nv w2");
+            let mut mid = vec![bf16::ZERO; inter];
+            for i in 0..inter {
+                let mut g = 0.0f32;
+                let mut u = 0.0f32;
+                for j in 0..d {
+                    let xv = x[t * d + j].to_f32();
+                    g += xv * w13_e[(2 * i) * d + j];
+                    u += xv * w13_e[(2 * i + 1) * d + j];
+                }
+                mid[i] = bf16::from_f32(cpu_situ(g, 4.0) * cpu_softcap(u, 25.0));
+            }
+            for o in 0..d {
+                let mut acc = 0.0f32;
+                for i in 0..inter {
+                    acc += mid[i].to_f32() * w2_e[o * inter + i];
+                }
+                exp_nv[t * d + o] += acc * rw;
+            }
+        }
+    }
+
+    // --- MXFP8 weights ---
+    let mut w13_8 = vec![0u8; n_exp * (2 * inter) * d];
+    for b in &mut w13_8 {
+        let sign = if lcg(&mut seed) < 0.0 { 0x80u8 } else { 0 };
+        *b = sign | (((lcg(&mut seed) + 1.0) * 40.0) as u8).min(0x48);
+    }
+    let mut ws13_8 = vec![0u8; n_exp * (2 * inter) * (d / 32)];
+    for s in &mut ws13_8 {
+        *s = 123 + (((lcg(&mut seed) + 1.0) * 2.0) as u8).min(3);
+    }
+    let mut w2_8 = vec![0u8; n_exp * d * inter];
+    for b in &mut w2_8 {
+        let sign = if lcg(&mut seed) < 0.0 { 0x80u8 } else { 0 };
+        *b = sign | (((lcg(&mut seed) + 1.0) * 40.0) as u8).min(0x48);
+    }
+    let mut ws2_8 = vec![0u8; n_exp * d * (inter / 32)];
+    for s in &mut ws2_8 {
+        *s = 123 + (((lcg(&mut seed) + 1.0) * 2.0) as u8).min(3);
+    }
+    let mut exp_mx = vec![0.0_f32; nt * d];
+    for t in 0..nt {
+        for k_i in 0..top_k {
+            let e = topk_idx[t * top_k + k_i] as usize;
+            let rw = topk_w[t * top_k + k_i];
+            let w13_e = dequantize_mxfp8_block32_to_f32(
+                &w13_8[e * 2 * inter * d..(e + 1) * 2 * inter * d],
+                &ws13_8[e * 2 * inter * (d / 32)..(e + 1) * 2 * inter * (d / 32)],
+                2 * inter,
+                d,
+            )
+            .expect("deq mx w13");
+            let w2_e = dequantize_mxfp8_block32_to_f32(
+                &w2_8[e * d * inter..(e + 1) * d * inter],
+                &ws2_8[e * d * (inter / 32)..(e + 1) * d * (inter / 32)],
+                d,
+                inter,
+            )
+            .expect("deq mx w2");
+            let mut mid = vec![bf16::ZERO; inter];
+            for i in 0..inter {
+                let mut g = 0.0f32;
+                let mut u = 0.0f32;
+                for j in 0..d {
+                    let xv = x[t * d + j].to_f32();
+                    g += xv * w13_e[(2 * i) * d + j];
+                    u += xv * w13_e[(2 * i + 1) * d + j];
+                }
+                mid[i] = bf16::from_f32(cpu_situ(g, 4.0) * cpu_softcap(u, 25.0));
+            }
+            for o in 0..d {
+                let mut acc = 0.0f32;
+                for i in 0..inter {
+                    acc += mid[i].to_f32() * w2_e[o * inter + i];
+                }
+                exp_mx[t * d + o] += acc * rw;
+            }
+        }
+    }
+
+    let pairs = nt * top_k;
+    let x_buf = dev.buffer_from_slice(&x).expect("x");
+    let w13_buf = dev.buffer_from_slice(&w13_pk).expect("w13");
+    let ws13_buf = dev.buffer_from_slice(&ws13).expect("ws13");
+    let a13_buf = dev.buffer_from_slice(&amax13).expect("a13");
+    let w2_buf = dev.buffer_from_slice(&w2_pk).expect("w2");
+    let ws2_buf = dev.buffer_from_slice(&ws2).expect("ws2");
+    let a2_buf = dev.buffer_from_slice(&amax2).expect("a2");
+    let w13_8b = dev.buffer_from_slice(&w13_8).expect("w13_8");
+    let ws13_8b = dev.buffer_from_slice(&ws13_8).expect("ws13_8");
+    let w2_8b = dev.buffer_from_slice(&w2_8).expect("w2_8");
+    let ws2_8b = dev.buffer_from_slice(&ws2_8).expect("ws2_8");
+    let idx_buf = dev.buffer_from_slice(&topk_idx).expect("idx");
+    let rw_buf = dev.buffer_from_slice(&topk_w).expect("rw");
+    let inter_buf = dev
+        .alloc_zeroed_buffer(pairs * inter * 2, Placement::Device)
+        .expect("inter");
+    let tiles_buf = dev
+        .alloc_zeroed_buffer(pairs * tensa_ops::NVFP_MOE_TILE_BYTES, Placement::Device)
+        .expect("tiles");
+    let tile_cnt_buf = dev
+        .alloc_zeroed_buffer(64, Placement::Device)
+        .expect("tile_cnt");
+    let partial_buf = dev
+        .alloc_zeroed_buffer(pairs * d * 4, Placement::Device)
+        .expect("partial");
+    let out_nv = dev
+        .alloc_zeroed_buffer(nt * d * 4, Placement::Host)
+        .expect("out_nv");
+    let out_mx = dev
+        .alloc_zeroed_buffer(nt * d * 4, Placement::Host)
+        .expect("out_mx");
+
+    let moe_p = NvfpMoeParams {
+        num_tokens: nt as u32,
+        top_k: top_k as u32,
+        hidden_dim: d as u32,
+        inter_dim: inter as u32,
+        gate_softcap: 4.0,
+        up_softcap: 25.0,
+        outer_denom: denom,
+        num_experts: n_exp as u32,
+    };
+
+    let mut batch = dev.begin_batch().expect("batch");
+    ops.nvfp4_moe_forward_grouped_f32(
+        &mut batch,
+        x_buf.view(),
+        w13_buf.view(),
+        ws13_buf.view(),
+        a13_buf.view(),
+        w2_buf.view(),
+        ws2_buf.view(),
+        a2_buf.view(),
+        idx_buf.view(),
+        rw_buf.view(),
+        inter_buf.view(),
+        out_nv.view(),
+        tiles_buf.view(),
+        tile_cnt_buf.view(),
+        partial_buf.view(),
+        moe_p,
+        moe_p,
+    )
+    .expect("nvfp4 grouped nax");
+    batch.barrier().expect("barrier");
+    ops.mxfp8_moe_forward_grouped_f32(
+        &mut batch,
+        x_buf.view(),
+        w13_8b.view(),
+        ws13_8b.view(),
+        w2_8b.view(),
+        ws2_8b.view(),
+        idx_buf.view(),
+        rw_buf.view(),
+        inter_buf.view(),
+        out_mx.view(),
+        tiles_buf.view(),
+        tile_cnt_buf.view(),
+        partial_buf.view(),
+        moe_p,
+    )
+    .expect("mxfp8 grouped nax");
+    batch.commit_and_wait().expect("wait");
+
+    let got_nv: Vec<f32> = out_nv.to_vec().expect("to_vec");
+    let max_diff_nv = got_nv
+        .iter()
+        .zip(exp_nv.iter())
+        .map(|(g, e)| (g - e).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff_nv < 5e-3,
+        "NAX 8-token grouped NVFP4 MoE max_diff={max_diff_nv}"
+    );
+
+    let got_mx: Vec<f32> = out_mx.to_vec().expect("to_vec");
+    let max_diff_mx = got_mx
+        .iter()
+        .zip(exp_mx.iter())
+        .map(|(g, e)| (g - e).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff_mx < 5e-3,
+        "NAX 8-token grouped MXFP8 MoE max_diff={max_diff_mx}"
+    );
+}

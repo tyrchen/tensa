@@ -337,7 +337,9 @@ fn main() {
             let tiles = dev
                 .alloc_zeroed_buffer(t * tk * tensa_ops::NVFP_MOE_TILE_BYTES, Placement::Device)
                 .expect("tiles");
-            let tcnt = dev.alloc_zeroed_buffer(4, Placement::Device).expect("tcnt");
+            let tcnt = dev
+                .alloc_zeroed_buffer(64, Placement::Device)
+                .expect("tcnt");
             let pout = dev
                 .alloc_zeroed_buffer(t * tk * d * 4, Placement::Device)
                 .expect("pout");

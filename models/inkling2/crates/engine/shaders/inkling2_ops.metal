@@ -1462,6 +1462,133 @@ kernel void inkling2_mtp_bidir_gqa_bf16(
     }
 }
 
+struct InkMtpBidirSplitParams {
+    uint block_len;
+    uint ctx_len;
+    uint ctx_start_pos;
+    uint ring_cap;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint num_splits;
+    float scale;
+    uint pad;
+};
+
+// DFlare GQA 3:1 lockstep L1-sharing + Split-KV bidirectional attention Stage 1.
+// Grid: (n_kv_heads, block_len, num_splits), TG: (96, 1, 1) (3 simdgroups/TG share K/V in L1!).
+kernel void inkling2_mtp_bidir_gqa3_split_bf16(
+    const device bf16_t* Q [[buffer(0)]],         // [block_len, n_heads, 128]
+    const device bf16_t* KCtx [[buffer(1)]],      // [cap, n_kv_heads, 128]
+    const device bf16_t* VCtx [[buffer(2)]],      // [cap, n_kv_heads, 128]
+    const device bf16_t* KBlk [[buffer(3)]],      // [block_len, n_kv_heads, 128]
+    const device bf16_t* VBlk [[buffer(4)]],      // [block_len, n_kv_heads, 128]
+    device float* PartialO [[buffer(5)]],         // [block_len, n_heads, num_splits, 128]
+    device float* PartialM [[buffer(6)]],         // [block_len, n_heads, num_splits]
+    device float* PartialL [[buffer(7)]],         // [block_len, n_heads, num_splits]
+    constant InkMtpBidirSplitParams& p [[buffer(8)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint kvh = tgid.x;
+    uint qi = tgid.y;
+    uint sp = tgid.z;
+    if (kvh >= p.n_kv_heads || qi >= p.block_len || sp >= p.num_splits || sgitg >= 3u) return;
+
+    uint h = kvh * 3u + sgitg;
+    uint total_kv = p.ctx_len + p.block_len;
+    uint chunk = (total_kv + p.num_splits - 1u) / p.num_splits;
+    uint t_start = sp * chunk;
+    uint t_end = min(t_start + chunk, total_kv);
+
+    ulong kv_stride = ulong(p.n_kv_heads) * 128ul;
+    ulong kvh_off = ulong(kvh) * 128ul;
+    const device bf16_t* q_ptr = Q + (ulong(qi) * ulong(p.n_heads) + ulong(h)) * 128ul;
+
+    uint d4 = lane << 2u;
+    float4 qv = bf16x4_to_f32x4(q_ptr + d4);
+    float4 ov = float4(0.0f);
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    for (uint t = t_start; t < t_end; ++t) {
+        const device bf16_t* kp;
+        const device bf16_t* vp;
+        if (t < p.ctx_len) {
+            uint pos = p.ctx_start_pos + t;
+            uint row = (p.ring_cap > 0u) ? (pos % p.ring_cap) : pos;
+            ulong off = ulong(row) * kv_stride + kvh_off;
+            kp = KCtx + off;
+            vp = VCtx + off;
+        } else {
+            ulong off = ulong(t - p.ctx_len) * kv_stride + kvh_off;
+            kp = KBlk + off;
+            vp = VBlk + off;
+        }
+        float score = simd_sum(dot(qv, bf16x4_to_f32x4(kp + d4))) * p.scale;
+        float new_m = max(m_max, score);
+        float alpha = (m_max == -INFINITY) ? 0.0f : precise::exp(m_max - new_m);
+        float w = precise::exp(score - new_m);
+        ov = ov * alpha + bf16x4_to_f32x4(vp + d4) * w;
+        l_sum = l_sum * alpha + w;
+        m_max = new_m;
+    }
+
+    ulong slot = (ulong(qi) * ulong(p.n_heads) + ulong(h)) * ulong(p.num_splits) + ulong(sp);
+    device float* po = PartialO + slot * 128ul;
+    po[d4] = ov.x;
+    po[d4 + 1u] = ov.y;
+    po[d4 + 2u] = ov.z;
+    po[d4 + 3u] = ov.w;
+    if (lane == 0u) {
+        PartialM[slot] = m_max;
+        PartialL[slot] = l_sum;
+    }
+}
+
+// DFlare Split-KV bidirectional attention Stage 2 reduction.
+// Grid: (n_heads, block_len, 1), TG: (32, 1, 1)
+kernel void inkling2_mtp_bidir_gqa_reduce_bf16(
+    const device float* PartialO [[buffer(0)]],   // [block_len, n_heads, num_splits, 128]
+    const device float* PartialM [[buffer(1)]],   // [block_len, n_heads, num_splits]
+    const device float* PartialL [[buffer(2)]],   // [block_len, n_heads, num_splits]
+    device bf16_t* Out [[buffer(3)]],             // [block_len, n_heads, 128]
+    constant InkMtpBidirSplitParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x;
+    uint qi = tgid.y;
+    if (h >= p.n_heads || qi >= p.block_len) return;
+
+    ulong base_slot = (ulong(qi) * ulong(p.n_heads) + ulong(h)) * ulong(p.num_splits);
+    float global_m = -INFINITY;
+    for (uint sp = 0u; sp < p.num_splits; ++sp) {
+        global_m = max(global_m, PartialM[base_slot + sp]);
+    }
+
+    uint d4 = lane << 2u;
+    float4 ov = float4(0.0f);
+    float total_l = 0.0f;
+    for (uint sp = 0u; sp < p.num_splits; ++sp) {
+        float m_sp = PartialM[base_slot + sp];
+        if (m_sp == -INFINITY) continue;
+        float w = precise::exp(m_sp - global_m);
+        total_l += PartialL[base_slot + sp] * w;
+        const device float* po = PartialO + (base_slot + sp) * 128ul + d4;
+        ov += float4(po[0], po[1], po[2], po[3]) * w;
+    }
+
+    float inv_l = (total_l > 0.0f) ? (1.0f / total_l) : 0.0f;
+    float4 res = ov * inv_l;
+    device bf16_t* o_ptr = Out + (ulong(qi) * ulong(p.n_heads) + ulong(h)) * 128ul;
+    o_ptr[d4] = f32_to_bf16(res.x);
+    o_ptr[d4 + 1u] = f32_to_bf16(res.y);
+    o_ptr[d4 + 2u] = f32_to_bf16(res.z);
+    o_ptr[d4 + 3u] = f32_to_bf16(res.w);
+}
+
 // Fuses `summed = bf16(x) + bf16(res)` (unrounded FP32), `carried = bf16(summed)`, and
 // `normed = rmsnorm(summed, Gamma)` -> BF16 (exact `draft.rs:215-218` semantics!).
 kernel void inkling2_mtp_add_norm_bf16(

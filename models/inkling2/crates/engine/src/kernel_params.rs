@@ -304,6 +304,33 @@ pub struct InkMtpBidirAttnParams {
     pub scale: f32,
 }
 
+/// Uniform parameters for `inkling2_mtp_bidir_gqa3_split_bf16` and
+/// `inkling2_mtp_bidir_gqa_reduce_bf16` (3-head L1-sharing Split-KV bidirectional attention).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InkMtpBidirSplitParams {
+    /// Query block length (`8`).
+    pub block_len: u32,
+    /// Number of valid cached context KV entries.
+    pub ctx_len: u32,
+    /// Starting absolute position of the valid context window.
+    pub ctx_start_pos: u32,
+    /// Ring buffer capacity (`512` for local layers, `0` for full-context layer).
+    pub ring_cap: u32,
+    /// Query heads (`24`, must equal `3 * n_kv_heads`).
+    pub n_heads: u32,
+    /// KV heads (`8`).
+    pub n_kv_heads: u32,
+    /// Per-head dimension (`128`).
+    pub head_dim: u32,
+    /// Number of Split-KV partitions (`2..=16`).
+    pub num_splits: u32,
+    /// Attention scale (`1 / sqrt(head_dim)`).
+    pub scale: f32,
+    /// Padding to 40 bytes.
+    pub pad: u32,
+}
+
 /// Uniform parameters for `inkling2_sconv_restore_prefix_f32` (zero-replay MTP SConv rollback).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,6 +391,8 @@ mod abi_tests {
         assert_eq!(size_of::<InkMtpRopeParams>(), 24);
         assert_eq!(size_of::<InkMtpCtxAppendParams>(), 24);
         assert_eq!(size_of::<InkMtpBidirAttnParams>(), 32);
+        assert_eq!(size_of::<InkMtpBidirSplitParams>(), 40);
+        assert_eq!(offset_of!(InkMtpBidirSplitParams, scale), 32);
         assert_eq!(size_of::<InkMtpMarkovParams>(), 16);
         assert_eq!(size_of::<InkSconvRestoreParams>(), 24);
     }

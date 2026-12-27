@@ -712,10 +712,7 @@ TENSA_KERNEL qk_l2_clip_log_scale_f32(
 struct NvfpMoeTile {
     uint exp_id;
     uint cnt;
-    uint p0;
-    uint p1;
-    uint p2;
-    uint p3;
+    uint p[8];
 };
 
 TENSA_KERNEL nvfp_moe_build_tiles_u32(
@@ -749,9 +746,11 @@ TENSA_KERNEL nvfp_moe_build_tiles_u32(
         uint running = 0u;
         for (uint e = 0u; e < p.num_experts; ++e) {
             tg_tile_off[e] = running;
-            running += (tg_cnt[e] + 3u) >> 2;
+            running += (tg_cnt[e] + 7u) >> 3;
         }
         TileCount[0] = running;
+        TileCount[1] = 0u;
+        TileCount[2] = running;
     }
     __syncthreads();
 
@@ -759,23 +758,18 @@ TENSA_KERNEL nvfp_moe_build_tiles_u32(
         uint e = TopKIdx[pair];
         if (e >= p.num_experts) continue;
         uint slot = atomicAdd(&tg_cursor[e], 1u);
-        uint tile_idx = tg_tile_off[e] + (slot >> 2);
-        uint lane4 = slot & 3u;
-        if (lane4 == 0u) {
-            uint rem = tg_cnt[e] - (slot & ~3u);
+        uint tile_idx = tg_tile_off[e] + (slot >> 3);
+        uint lane8 = slot & 7u;
+        if (lane8 == 0u) {
+            uint rem = tg_cnt[e] - (slot & ~7u);
             Tiles[tile_idx].exp_id = e;
-            Tiles[tile_idx].cnt = (rem < 4u) ? rem : 4u;
-            Tiles[tile_idx].p0 = pair;
-        } else if (lane4 == 1u) {
-            Tiles[tile_idx].p1 = pair;
-        } else if (lane4 == 2u) {
-            Tiles[tile_idx].p2 = pair;
-        } else {
-            Tiles[tile_idx].p3 = pair;
+            Tiles[tile_idx].cnt = (rem < 8u) ? rem : 8u;
         }
+        Tiles[tile_idx].p[lane8] = pair;
     }
 }
 
+// Grid: (ceil(inter_dim / 16), pairs, 1), TG: (128, 1, 1)
 TENSA_KERNEL nvfp4_moe_gate_up_grouped_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* X,
@@ -788,27 +782,20 @@ TENSA_KERNEL nvfp4_moe_gate_up_grouped_bf16(
     NvfpMoeParams p
 ) {
     uint3 tgid = threadgroup_position_in_grid();
-    if (tgid.y >= TileCount[0]) return;
-    uint sgitg = threadIdx.x >> 5;
-    uint lane = threadIdx.x & 31u;
-    uint half_id = lane >> 4;
-    uint h_lane = lane & 15u;
-    uint inter_row = tgid.x * 8u + sgitg * 2u + half_id;
+    if (tgid.y >= TileCount[2]) return;
+    uint tid = threadIdx.x;
+    uint sub_id = tid >> 3u;
+    uint sub_lane = tid & 7u;
+    uint inter_row = tgid.x * 16u + sub_id;
     bool valid_row = inter_row < p.inter_dim;
 
     NvfpMoeTile tile = Tiles[tgid.y];
     uint exp_id = tile.exp_id;
     uint cnt = tile.cnt;
-    uint p0 = tile.p0;
-    uint p1 = (cnt > 1u) ? tile.p1 : p0;
-    uint p2 = (cnt > 2u) ? tile.p2 : p0;
-    uint p3 = (cnt > 3u) ? tile.p3 : p0;
     float outer_scale = Amax[exp_id] / p.outer_denom;
 
-    float g0 = 0.0f, u0 = 0.0f;
-    float g1 = 0.0f, u1 = 0.0f;
-    float g2 = 0.0f, u2 = 0.0f;
-    float g3 = 0.0f, u3 = 0.0f;
+    float g[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float u[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     if (valid_row) {
         ulong row_w_bytes = static_cast<ulong>(p.hidden_dim >> 1);
         ulong row_s_bytes = static_cast<ulong>(p.hidden_dim >> 4);
@@ -821,13 +808,8 @@ TENSA_KERNEL nvfp4_moe_gate_up_grouped_bf16(
         const ushort* wu_row = reinterpret_cast<const ushort*>(W13 + up_row_idx * row_w_bytes);
         const uchar* su_row = WS13 + up_row_idx * row_s_bytes;
 
-        const bf16_t* x0 = X + static_cast<ulong>(p0 / p.top_k) * p.hidden_dim;
-        const bf16_t* x1 = X + static_cast<ulong>(p1 / p.top_k) * p.hidden_dim;
-        const bf16_t* x2 = X + static_cast<ulong>(p2 / p.top_k) * p.hidden_dim;
-        const bf16_t* x3 = X + static_cast<ulong>(p3 / p.top_k) * p.hidden_dim;
-
         uint num_blocks = p.hidden_dim >> 4;
-        for (uint blk = h_lane; blk < num_blocks; blk += 16u) {
+        for (uint blk = sub_lane; blk < num_blocks; blk += 8u) {
             uint k0 = blk << 4;
             const ushort* wgp = wg_row + (blk << 2);
             float sg = nvfp_decode_f8e4m3(sg_row[blk]);
@@ -843,72 +825,29 @@ TENSA_KERNEL nvfp4_moe_gate_up_grouped_bf16(
             float4 wu2 = nvfp_decode_fp4_u16(wup[2]);
             float4 wu3 = nvfp_decode_fp4_u16(wup[3]);
 
-            float4 a0 = bf16x4_to_f32x4(x0 + k0);
-            float4 a1 = bf16x4_to_f32x4(x0 + k0 + 4u);
-            float4 a2 = bf16x4_to_f32x4(x0 + k0 + 8u);
-            float4 a3 = bf16x4_to_f32x4(x0 + k0 + 12u);
-            g0 = fmaf(dot(a0, wg0) + dot(a1, wg1) + dot(a2, wg2) + dot(a3, wg3), sg, g0);
-            u0 = fmaf(dot(a0, wu0) + dot(a1, wu1) + dot(a2, wu2) + dot(a3, wu3), su, u0);
-
-            if (cnt > 1u) {
-                float4 b0 = bf16x4_to_f32x4(x1 + k0);
-                float4 b1 = bf16x4_to_f32x4(x1 + k0 + 4u);
-                float4 b2 = bf16x4_to_f32x4(x1 + k0 + 8u);
-                float4 b3 = bf16x4_to_f32x4(x1 + k0 + 12u);
-                g1 = fmaf(dot(b0, wg0) + dot(b1, wg1) + dot(b2, wg2) + dot(b3, wg3), sg, g1);
-                u1 = fmaf(dot(b0, wu0) + dot(b1, wu1) + dot(b2, wu2) + dot(b3, wu3), su, u1);
-            }
-            if (cnt > 2u) {
-                float4 c0 = bf16x4_to_f32x4(x2 + k0);
-                float4 c1 = bf16x4_to_f32x4(x2 + k0 + 4u);
-                float4 c2 = bf16x4_to_f32x4(x2 + k0 + 8u);
-                float4 c3 = bf16x4_to_f32x4(x2 + k0 + 12u);
-                g2 = fmaf(dot(c0, wg0) + dot(c1, wg1) + dot(c2, wg2) + dot(c3, wg3), sg, g2);
-                u2 = fmaf(dot(c0, wu0) + dot(c1, wu1) + dot(c2, wu2) + dot(c3, wu3), su, u2);
-            }
-            if (cnt > 3u) {
-                float4 d0 = bf16x4_to_f32x4(x3 + k0);
-                float4 d1 = bf16x4_to_f32x4(x3 + k0 + 4u);
-                float4 d2 = bf16x4_to_f32x4(x3 + k0 + 8u);
-                float4 d3 = bf16x4_to_f32x4(x3 + k0 + 12u);
-                g3 = fmaf(dot(d0, wg0) + dot(d1, wg1) + dot(d2, wg2) + dot(d3, wg3), sg, g3);
-                u3 = fmaf(dot(d0, wu0) + dot(d1, wu1) + dot(d2, wu2) + dot(d3, wu3), su, u3);
+            for (uint t = 0u; t < cnt; ++t) {
+                const bf16_t* xt = X + static_cast<ulong>(tile.p[t] / p.top_k) * p.hidden_dim + k0;
+                float4 a0 = bf16x4_to_f32x4(xt);
+                float4 a1 = bf16x4_to_f32x4(xt + 4u);
+                float4 a2 = bf16x4_to_f32x4(xt + 8u);
+                float4 a3 = bf16x4_to_f32x4(xt + 12u);
+                g[t] = fmaf(dot(a0, wg0) + dot(a1, wg1) + dot(a2, wg2) + dot(a3, wg3), sg, g[t]);
+                u[t] = fmaf(dot(a0, wu0) + dot(a1, wu1) + dot(a2, wu2) + dot(a3, wu3), su, u[t]);
             }
         }
     }
 
-    float sg0 = nvfp_sub16_sum(g0) * outer_scale;
-    float su0 = nvfp_sub16_sum(u0) * outer_scale;
-    if (valid_row && h_lane == 0u) {
-        Inter[static_cast<ulong>(p0) * p.inter_dim + inter_row] =
-            f32_to_bf16(nvfp_situ_f32(sg0, p.gate_softcap) * nvfp_softcap_f32(su0, p.up_softcap));
-    }
-    if (cnt > 1u) {
-        float sg1 = nvfp_sub16_sum(g1) * outer_scale;
-        float su1 = nvfp_sub16_sum(u1) * outer_scale;
-        if (valid_row && h_lane == 0u) {
-            Inter[static_cast<ulong>(p1) * p.inter_dim + inter_row] =
-                f32_to_bf16(nvfp_situ_f32(sg1, p.gate_softcap) * nvfp_softcap_f32(su1, p.up_softcap));
-        }
-    }
-    if (cnt > 2u) {
-        float sg2 = nvfp_sub16_sum(g2) * outer_scale;
-        float su2 = nvfp_sub16_sum(u2) * outer_scale;
-        if (valid_row && h_lane == 0u) {
-            Inter[static_cast<ulong>(p2) * p.inter_dim + inter_row] =
-                f32_to_bf16(nvfp_situ_f32(sg2, p.gate_softcap) * nvfp_softcap_f32(su2, p.up_softcap));
-        }
-    }
-    if (cnt > 3u) {
-        float sg3 = nvfp_sub16_sum(g3) * outer_scale;
-        float su3 = nvfp_sub16_sum(u3) * outer_scale;
-        if (valid_row && h_lane == 0u) {
-            Inter[static_cast<ulong>(p3) * p.inter_dim + inter_row] =
-                f32_to_bf16(nvfp_situ_f32(sg3, p.gate_softcap) * nvfp_softcap_f32(su3, p.up_softcap));
+    for (uint t = 0u; t < cnt; ++t) {
+        float sgt = nvfp_sub8_sum(g[t]) * outer_scale;
+        float sut = nvfp_sub8_sum(u[t]) * outer_scale;
+        if (valid_row && sub_lane == 0u) {
+            Inter[static_cast<ulong>(tile.p[t]) * p.inter_dim + inter_row] =
+                f32_to_bf16(nvfp_situ_f32(sgt, p.gate_softcap) * nvfp_softcap_f32(sut, p.up_softcap));
         }
     }
 }
 
+// Grid: (ceil(hidden_dim / 16), pairs, 1), TG: (128, 1, 1)
 TENSA_KERNEL nvfp4_moe_down_grouped_f32(
     TENSA_GRID_PARAM,
     const bf16_t* Inter,
@@ -922,37 +861,26 @@ TENSA_KERNEL nvfp4_moe_down_grouped_f32(
     NvfpMoeParams p
 ) {
     uint3 tgid = threadgroup_position_in_grid();
-    if (tgid.y >= TileCount[0]) return;
-    uint sgitg = threadIdx.x >> 5;
-    uint lane = threadIdx.x & 31u;
-    uint sub = lane >> 3;
-    uint sub_lane = lane & 7u;
-    uint out_row = tgid.x * 16u + sgitg * 4u + sub;
+    if (tgid.y >= TileCount[2]) return;
+    uint tid = threadIdx.x;
+    uint sub_id = tid >> 3u;
+    uint sub_lane = tid & 7u;
+    uint out_row = tgid.x * 16u + sub_id;
     bool valid_row = out_row < p.hidden_dim;
 
     NvfpMoeTile tile = Tiles[tgid.y];
     uint exp_id = tile.exp_id;
     uint cnt = tile.cnt;
-    uint p0 = tile.p0;
-    uint p1 = (cnt > 1u) ? tile.p1 : p0;
-    uint p2 = (cnt > 2u) ? tile.p2 : p0;
-    uint p3 = (cnt > 3u) ? tile.p3 : p0;
     float outer_scale = Amax[exp_id] / p.outer_denom;
+    ulong row_w_bytes = static_cast<ulong>(p.inter_dim >> 1);
+    ulong row_s_bytes = static_cast<ulong>(p.inter_dim >> 4);
+    uint num_blocks = p.inter_dim >> 4;
 
-    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+    float c[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     if (valid_row) {
-        ulong row_w_bytes = static_cast<ulong>(p.inter_dim >> 1);
-        ulong row_s_bytes = static_cast<ulong>(p.inter_dim >> 4);
         ulong w_row_idx = static_cast<ulong>(exp_id) * p.hidden_dim + out_row;
         const ushort* w_row = reinterpret_cast<const ushort*>(W2 + w_row_idx * row_w_bytes);
         const uchar* s_row = WS2 + w_row_idx * row_s_bytes;
-
-        const bf16_t* i0 = Inter + static_cast<ulong>(p0) * p.inter_dim;
-        const bf16_t* i1 = Inter + static_cast<ulong>(p1) * p.inter_dim;
-        const bf16_t* i2 = Inter + static_cast<ulong>(p2) * p.inter_dim;
-        const bf16_t* i3 = Inter + static_cast<ulong>(p3) * p.inter_dim;
-
-        uint num_blocks = p.inter_dim >> 4;
         for (uint blk = sub_lane; blk < num_blocks; blk += 8u) {
             float sc = nvfp_decode_f8e4m3(s_row[blk]);
             uint k0 = blk << 4;
@@ -961,48 +889,25 @@ TENSA_KERNEL nvfp4_moe_down_grouped_f32(
             float4 w1 = nvfp_decode_fp4_u16(wp[1]);
             float4 w2 = nvfp_decode_fp4_u16(wp[2]);
             float4 w3 = nvfp_decode_fp4_u16(wp[3]);
-
-            c0 = fmaf(dot(bf16x4_to_f32x4(i0 + k0), w0) + dot(bf16x4_to_f32x4(i0 + k0 + 4u), w1)
-                    + dot(bf16x4_to_f32x4(i0 + k0 + 8u), w2) + dot(bf16x4_to_f32x4(i0 + k0 + 12u), w3), sc, c0);
-            if (cnt > 1u) {
-                c1 = fmaf(dot(bf16x4_to_f32x4(i1 + k0), w0) + dot(bf16x4_to_f32x4(i1 + k0 + 4u), w1)
-                        + dot(bf16x4_to_f32x4(i1 + k0 + 8u), w2) + dot(bf16x4_to_f32x4(i1 + k0 + 12u), w3), sc, c1);
-            }
-            if (cnt > 2u) {
-                c2 = fmaf(dot(bf16x4_to_f32x4(i2 + k0), w0) + dot(bf16x4_to_f32x4(i2 + k0 + 4u), w1)
-                        + dot(bf16x4_to_f32x4(i2 + k0 + 8u), w2) + dot(bf16x4_to_f32x4(i2 + k0 + 12u), w3), sc, c2);
-            }
-            if (cnt > 3u) {
-                c3 = fmaf(dot(bf16x4_to_f32x4(i3 + k0), w0) + dot(bf16x4_to_f32x4(i3 + k0 + 4u), w1)
-                        + dot(bf16x4_to_f32x4(i3 + k0 + 8u), w2) + dot(bf16x4_to_f32x4(i3 + k0 + 12u), w3), sc, c3);
+            for (uint t = 0u; t < cnt; ++t) {
+                const bf16_t* it = Inter + static_cast<ulong>(tile.p[t]) * p.inter_dim + k0;
+                float dt = dot(bf16x4_to_f32x4(it), w0) + dot(bf16x4_to_f32x4(it + 4u), w1)
+                         + dot(bf16x4_to_f32x4(it + 8u), w2) + dot(bf16x4_to_f32x4(it + 12u), w3);
+                c[t] = fmaf(dt, sc, c[t]);
             }
         }
     }
-
-    float r0 = nvfp_sub8_sum(c0);
-    if (valid_row && sub_lane == 0u) {
-        PartialOut[static_cast<ulong>(p0) * p.hidden_dim + out_row] = r0 * (outer_scale * TopKW[p0]);
-    }
-    if (cnt > 1u) {
-        float r1 = nvfp_sub8_sum(c1);
+    for (uint t = 0u; t < cnt; ++t) {
+        float rt = nvfp_sub8_sum(c[t]);
         if (valid_row && sub_lane == 0u) {
-            PartialOut[static_cast<ulong>(p1) * p.hidden_dim + out_row] = r1 * (outer_scale * TopKW[p1]);
-        }
-    }
-    if (cnt > 2u) {
-        float r2 = nvfp_sub8_sum(c2);
-        if (valid_row && sub_lane == 0u) {
-            PartialOut[static_cast<ulong>(p2) * p.hidden_dim + out_row] = r2 * (outer_scale * TopKW[p2]);
-        }
-    }
-    if (cnt > 3u) {
-        float r3 = nvfp_sub8_sum(c3);
-        if (valid_row && sub_lane == 0u) {
-            PartialOut[static_cast<ulong>(p3) * p.hidden_dim + out_row] = r3 * (outer_scale * TopKW[p3]);
+            uint pt = tile.p[t];
+            PartialOut[static_cast<ulong>(pt) * p.hidden_dim + out_row] =
+                rt * (outer_scale * TopKW[pt]);
         }
     }
 }
 
+// Grid: (ceil(inter_dim / 16), pairs, 1), TG: (128, 1, 1)
 TENSA_KERNEL mxfp8_moe_gate_up_grouped_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* X,
@@ -1014,44 +919,30 @@ TENSA_KERNEL mxfp8_moe_gate_up_grouped_bf16(
     NvfpMoeParams p
 ) {
     uint3 tgid = threadgroup_position_in_grid();
-    if (tgid.y >= TileCount[0]) return;
-    uint sgitg = threadIdx.x >> 5;
-    uint lane = threadIdx.x & 31u;
-    uint sub = lane >> 3;
-    uint sub_lane = lane & 7u;
-    uint inter_row = tgid.x * 16u + sgitg * 4u + sub;
+    if (tgid.y >= TileCount[2]) return;
+    uint tid = threadIdx.x;
+    uint sub_id = tid >> 3u;
+    uint sub_lane = tid & 7u;
+    uint inter_row = tgid.x * 16u + sub_id;
     bool valid_row = inter_row < p.inter_dim;
 
     NvfpMoeTile tile = Tiles[tgid.y];
     uint exp_id = tile.exp_id;
     uint cnt = tile.cnt;
-    uint p0 = tile.p0;
-    uint p1 = (cnt > 1u) ? tile.p1 : p0;
-    uint p2 = (cnt > 2u) ? tile.p2 : p0;
-    uint p3 = (cnt > 3u) ? tile.p3 : p0;
+    ulong row_w_bytes = static_cast<ulong>(p.hidden_dim);
+    ulong row_s_bytes = static_cast<ulong>(p.hidden_dim >> 5);
+    ulong exp_rows = static_cast<ulong>(p.inter_dim) * 2ull;
+    uint num_blocks = p.hidden_dim >> 5;
 
-    float g0 = 0.0f, u0 = 0.0f;
-    float g1 = 0.0f, u1 = 0.0f;
-    float g2 = 0.0f, u2 = 0.0f;
-    float g3 = 0.0f, u3 = 0.0f;
+    float g[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float u[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     if (valid_row) {
-        ulong row_w_bytes = static_cast<ulong>(p.hidden_dim);
-        ulong row_s_bytes = static_cast<ulong>(p.hidden_dim >> 5);
-        ulong exp_rows = static_cast<ulong>(p.inter_dim) * 2ull;
         ulong gate_row_idx = static_cast<ulong>(exp_id) * exp_rows + static_cast<ulong>(inter_row) * 2ull;
         ulong up_row_idx = gate_row_idx + 1ull;
-
         const uint* wg_row = reinterpret_cast<const uint*>(W13 + gate_row_idx * row_w_bytes);
         const uchar* sg_row = WS13 + gate_row_idx * row_s_bytes;
         const uint* wu_row = reinterpret_cast<const uint*>(W13 + up_row_idx * row_w_bytes);
         const uchar* su_row = WS13 + up_row_idx * row_s_bytes;
-
-        const bf16_t* x0 = X + static_cast<ulong>(p0 / p.top_k) * p.hidden_dim;
-        const bf16_t* x1 = X + static_cast<ulong>(p1 / p.top_k) * p.hidden_dim;
-        const bf16_t* x2 = X + static_cast<ulong>(p2 / p.top_k) * p.hidden_dim;
-        const bf16_t* x3 = X + static_cast<ulong>(p3 / p.top_k) * p.hidden_dim;
-
-        uint num_blocks = p.hidden_dim >> 5;
         for (uint blk = sub_lane; blk < num_blocks; blk += 8u) {
             uint k0 = blk << 5;
             float sg = nvfp_ue8m0_to_float(sg_row[blk]);
@@ -1076,96 +967,34 @@ TENSA_KERNEL mxfp8_moe_gate_up_grouped_bf16(
             float4 fu6 = nvfp_decode_fp8_u32(wu[6]);
             float4 fu7 = nvfp_decode_fp8_u32(wu[7]);
 
-            float4 a0 = bf16x4_to_f32x4(x0 + k0);
-            float4 a1 = bf16x4_to_f32x4(x0 + k0 + 4u);
-            float4 a2 = bf16x4_to_f32x4(x0 + k0 + 8u);
-            float4 a3 = bf16x4_to_f32x4(x0 + k0 + 12u);
-            float4 a4 = bf16x4_to_f32x4(x0 + k0 + 16u);
-            float4 a5 = bf16x4_to_f32x4(x0 + k0 + 20u);
-            float4 a6 = bf16x4_to_f32x4(x0 + k0 + 24u);
-            float4 a7 = bf16x4_to_f32x4(x0 + k0 + 28u);
-            g0 = fmaf(dot(a0, fg0) + dot(a1, fg1) + dot(a2, fg2) + dot(a3, fg3)
-                    + dot(a4, fg4) + dot(a5, fg5) + dot(a6, fg6) + dot(a7, fg7), sg, g0);
-            u0 = fmaf(dot(a0, fu0) + dot(a1, fu1) + dot(a2, fu2) + dot(a3, fu3)
-                    + dot(a4, fu4) + dot(a5, fu5) + dot(a6, fu6) + dot(a7, fu7), su, u0);
-
-            if (cnt > 1u) {
-                float4 b0 = bf16x4_to_f32x4(x1 + k0);
-                float4 b1 = bf16x4_to_f32x4(x1 + k0 + 4u);
-                float4 b2 = bf16x4_to_f32x4(x1 + k0 + 8u);
-                float4 b3 = bf16x4_to_f32x4(x1 + k0 + 12u);
-                float4 b4 = bf16x4_to_f32x4(x1 + k0 + 16u);
-                float4 b5 = bf16x4_to_f32x4(x1 + k0 + 20u);
-                float4 b6 = bf16x4_to_f32x4(x1 + k0 + 24u);
-                float4 b7 = bf16x4_to_f32x4(x1 + k0 + 28u);
-                g1 = fmaf(dot(b0, fg0) + dot(b1, fg1) + dot(b2, fg2) + dot(b3, fg3)
-                        + dot(b4, fg4) + dot(b5, fg5) + dot(b6, fg6) + dot(b7, fg7), sg, g1);
-                u1 = fmaf(dot(b0, fu0) + dot(b1, fu1) + dot(b2, fu2) + dot(b3, fu3)
-                        + dot(b4, fu4) + dot(b5, fu5) + dot(b6, fu6) + dot(b7, fu7), su, u1);
-            }
-            if (cnt > 2u) {
-                float4 c0 = bf16x4_to_f32x4(x2 + k0);
-                float4 c1 = bf16x4_to_f32x4(x2 + k0 + 4u);
-                float4 c2 = bf16x4_to_f32x4(x2 + k0 + 8u);
-                float4 c3 = bf16x4_to_f32x4(x2 + k0 + 12u);
-                float4 c4 = bf16x4_to_f32x4(x2 + k0 + 16u);
-                float4 c5 = bf16x4_to_f32x4(x2 + k0 + 20u);
-                float4 c6 = bf16x4_to_f32x4(x2 + k0 + 24u);
-                float4 c7 = bf16x4_to_f32x4(x2 + k0 + 28u);
-                g2 = fmaf(dot(c0, fg0) + dot(c1, fg1) + dot(c2, fg2) + dot(c3, fg3)
-                        + dot(c4, fg4) + dot(c5, fg5) + dot(c6, fg6) + dot(c7, fg7), sg, g2);
-                u2 = fmaf(dot(c0, fu0) + dot(c1, fu1) + dot(c2, fu2) + dot(c3, fu3)
-                        + dot(c4, fu4) + dot(c5, fu5) + dot(c6, fu6) + dot(c7, fu7), su, u2);
-            }
-            if (cnt > 3u) {
-                float4 d0 = bf16x4_to_f32x4(x3 + k0);
-                float4 d1 = bf16x4_to_f32x4(x3 + k0 + 4u);
-                float4 d2 = bf16x4_to_f32x4(x3 + k0 + 8u);
-                float4 d3 = bf16x4_to_f32x4(x3 + k0 + 12u);
-                float4 d4 = bf16x4_to_f32x4(x3 + k0 + 16u);
-                float4 d5 = bf16x4_to_f32x4(x3 + k0 + 20u);
-                float4 d6 = bf16x4_to_f32x4(x3 + k0 + 24u);
-                float4 d7 = bf16x4_to_f32x4(x3 + k0 + 28u);
-                g3 = fmaf(dot(d0, fg0) + dot(d1, fg1) + dot(d2, fg2) + dot(d3, fg3)
-                        + dot(d4, fg4) + dot(d5, fg5) + dot(d6, fg6) + dot(d7, fg7), sg, g3);
-                u3 = fmaf(dot(d0, fu0) + dot(d1, fu1) + dot(d2, fu2) + dot(d3, fu3)
-                        + dot(d4, fu4) + dot(d5, fu5) + dot(d6, fu6) + dot(d7, fu7), su, u3);
+            for (uint t = 0u; t < cnt; ++t) {
+                const bf16_t* xt = X + static_cast<ulong>(tile.p[t] / p.top_k) * p.hidden_dim + k0;
+                float4 a0 = bf16x4_to_f32x4(xt);
+                float4 a1 = bf16x4_to_f32x4(xt + 4u);
+                float4 a2 = bf16x4_to_f32x4(xt + 8u);
+                float4 a3 = bf16x4_to_f32x4(xt + 12u);
+                float4 a4 = bf16x4_to_f32x4(xt + 16u);
+                float4 a5 = bf16x4_to_f32x4(xt + 20u);
+                float4 a6 = bf16x4_to_f32x4(xt + 24u);
+                float4 a7 = bf16x4_to_f32x4(xt + 28u);
+                g[t] = fmaf(dot(a0, fg0) + dot(a1, fg1) + dot(a2, fg2) + dot(a3, fg3)
+                          + dot(a4, fg4) + dot(a5, fg5) + dot(a6, fg6) + dot(a7, fg7), sg, g[t]);
+                u[t] = fmaf(dot(a0, fu0) + dot(a1, fu1) + dot(a2, fu2) + dot(a3, fu3)
+                          + dot(a4, fu4) + dot(a5, fu5) + dot(a6, fu6) + dot(a7, fu7), su, u[t]);
             }
         }
     }
-
-    float sg0 = nvfp_sub8_sum(g0);
-    float su0 = nvfp_sub8_sum(u0);
-    if (valid_row && sub_lane == 0u) {
-        Inter[static_cast<ulong>(p0) * p.inter_dim + inter_row] =
-            f32_to_bf16(nvfp_situ_f32(sg0, p.gate_softcap) * nvfp_softcap_f32(su0, p.up_softcap));
-    }
-    if (cnt > 1u) {
-        float sg1 = nvfp_sub8_sum(g1);
-        float su1 = nvfp_sub8_sum(u1);
+    for (uint t = 0u; t < cnt; ++t) {
+        float sgt = nvfp_sub8_sum(g[t]);
+        float sut = nvfp_sub8_sum(u[t]);
         if (valid_row && sub_lane == 0u) {
-            Inter[static_cast<ulong>(p1) * p.inter_dim + inter_row] =
-                f32_to_bf16(nvfp_situ_f32(sg1, p.gate_softcap) * nvfp_softcap_f32(su1, p.up_softcap));
-        }
-    }
-    if (cnt > 2u) {
-        float sg2 = nvfp_sub8_sum(g2);
-        float su2 = nvfp_sub8_sum(u2);
-        if (valid_row && sub_lane == 0u) {
-            Inter[static_cast<ulong>(p2) * p.inter_dim + inter_row] =
-                f32_to_bf16(nvfp_situ_f32(sg2, p.gate_softcap) * nvfp_softcap_f32(su2, p.up_softcap));
-        }
-    }
-    if (cnt > 3u) {
-        float sg3 = nvfp_sub8_sum(g3);
-        float su3 = nvfp_sub8_sum(u3);
-        if (valid_row && sub_lane == 0u) {
-            Inter[static_cast<ulong>(p3) * p.inter_dim + inter_row] =
-                f32_to_bf16(nvfp_situ_f32(sg3, p.gate_softcap) * nvfp_softcap_f32(su3, p.up_softcap));
+            Inter[static_cast<ulong>(tile.p[t]) * p.inter_dim + inter_row] =
+                f32_to_bf16(nvfp_situ_f32(sgt, p.gate_softcap) * nvfp_softcap_f32(sut, p.up_softcap));
         }
     }
 }
 
+// Grid: (ceil(hidden_dim / 16), pairs, 1), TG: (128, 1, 1)
 TENSA_KERNEL mxfp8_moe_down_grouped_f32(
     TENSA_GRID_PARAM,
     const bf16_t* Inter,
@@ -1178,36 +1007,25 @@ TENSA_KERNEL mxfp8_moe_down_grouped_f32(
     NvfpMoeParams p
 ) {
     uint3 tgid = threadgroup_position_in_grid();
-    if (tgid.y >= TileCount[0]) return;
-    uint sgitg = threadIdx.x >> 5;
-    uint lane = threadIdx.x & 31u;
-    uint sub = lane >> 3;
-    uint sub_lane = lane & 7u;
-    uint out_row = tgid.x * 16u + sgitg * 4u + sub;
+    if (tgid.y >= TileCount[2]) return;
+    uint tid = threadIdx.x;
+    uint sub_id = tid >> 3u;
+    uint sub_lane = tid & 7u;
+    uint out_row = tgid.x * 16u + sub_id;
     bool valid_row = out_row < p.hidden_dim;
 
     NvfpMoeTile tile = Tiles[tgid.y];
     uint exp_id = tile.exp_id;
     uint cnt = tile.cnt;
-    uint p0 = tile.p0;
-    uint p1 = (cnt > 1u) ? tile.p1 : p0;
-    uint p2 = (cnt > 2u) ? tile.p2 : p0;
-    uint p3 = (cnt > 3u) ? tile.p3 : p0;
+    ulong row_w_bytes = static_cast<ulong>(p.inter_dim);
+    ulong row_s_bytes = static_cast<ulong>(p.inter_dim >> 5);
+    uint num_blocks = p.inter_dim >> 5;
 
-    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+    float c[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     if (valid_row) {
-        ulong row_w_bytes = static_cast<ulong>(p.inter_dim);
-        ulong row_s_bytes = static_cast<ulong>(p.inter_dim >> 5);
         ulong w_row_idx = static_cast<ulong>(exp_id) * p.hidden_dim + out_row;
         const uint* w_row = reinterpret_cast<const uint*>(W2 + w_row_idx * row_w_bytes);
         const uchar* s_row = WS2 + w_row_idx * row_s_bytes;
-
-        const bf16_t* i0 = Inter + static_cast<ulong>(p0) * p.inter_dim;
-        const bf16_t* i1 = Inter + static_cast<ulong>(p1) * p.inter_dim;
-        const bf16_t* i2 = Inter + static_cast<ulong>(p2) * p.inter_dim;
-        const bf16_t* i3 = Inter + static_cast<ulong>(p3) * p.inter_dim;
-
-        uint num_blocks = p.inter_dim >> 5;
         for (uint blk = sub_lane; blk < num_blocks; blk += 8u) {
             float sc = nvfp_ue8m0_to_float(s_row[blk]);
             uint k0 = blk << 5;
@@ -1220,52 +1038,21 @@ TENSA_KERNEL mxfp8_moe_down_grouped_f32(
             float4 w5 = nvfp_decode_fp8_u32(wp[5]);
             float4 w6 = nvfp_decode_fp8_u32(wp[6]);
             float4 w7 = nvfp_decode_fp8_u32(wp[7]);
-
-            c0 = fmaf(dot(bf16x4_to_f32x4(i0 + k0), w0) + dot(bf16x4_to_f32x4(i0 + k0 + 4u), w1)
-                    + dot(bf16x4_to_f32x4(i0 + k0 + 8u), w2) + dot(bf16x4_to_f32x4(i0 + k0 + 12u), w3)
-                    + dot(bf16x4_to_f32x4(i0 + k0 + 16u), w4) + dot(bf16x4_to_f32x4(i0 + k0 + 20u), w5)
-                    + dot(bf16x4_to_f32x4(i0 + k0 + 24u), w6) + dot(bf16x4_to_f32x4(i0 + k0 + 28u), w7), sc, c0);
-            if (cnt > 1u) {
-                c1 = fmaf(dot(bf16x4_to_f32x4(i1 + k0), w0) + dot(bf16x4_to_f32x4(i1 + k0 + 4u), w1)
-                        + dot(bf16x4_to_f32x4(i1 + k0 + 8u), w2) + dot(bf16x4_to_f32x4(i1 + k0 + 12u), w3)
-                        + dot(bf16x4_to_f32x4(i1 + k0 + 16u), w4) + dot(bf16x4_to_f32x4(i1 + k0 + 20u), w5)
-                        + dot(bf16x4_to_f32x4(i1 + k0 + 24u), w6) + dot(bf16x4_to_f32x4(i1 + k0 + 28u), w7), sc, c1);
-            }
-            if (cnt > 2u) {
-                c2 = fmaf(dot(bf16x4_to_f32x4(i2 + k0), w0) + dot(bf16x4_to_f32x4(i2 + k0 + 4u), w1)
-                        + dot(bf16x4_to_f32x4(i2 + k0 + 8u), w2) + dot(bf16x4_to_f32x4(i2 + k0 + 12u), w3)
-                        + dot(bf16x4_to_f32x4(i2 + k0 + 16u), w4) + dot(bf16x4_to_f32x4(i2 + k0 + 20u), w5)
-                        + dot(bf16x4_to_f32x4(i2 + k0 + 24u), w6) + dot(bf16x4_to_f32x4(i2 + k0 + 28u), w7), sc, c2);
-            }
-            if (cnt > 3u) {
-                c3 = fmaf(dot(bf16x4_to_f32x4(i3 + k0), w0) + dot(bf16x4_to_f32x4(i3 + k0 + 4u), w1)
-                        + dot(bf16x4_to_f32x4(i3 + k0 + 8u), w2) + dot(bf16x4_to_f32x4(i3 + k0 + 12u), w3)
-                        + dot(bf16x4_to_f32x4(i3 + k0 + 16u), w4) + dot(bf16x4_to_f32x4(i3 + k0 + 20u), w5)
-                        + dot(bf16x4_to_f32x4(i3 + k0 + 24u), w6) + dot(bf16x4_to_f32x4(i3 + k0 + 28u), w7), sc, c3);
+            for (uint t = 0u; t < cnt; ++t) {
+                const bf16_t* it = Inter + static_cast<ulong>(tile.p[t]) * p.inter_dim + k0;
+                float dt = dot(bf16x4_to_f32x4(it), w0) + dot(bf16x4_to_f32x4(it + 4u), w1)
+                         + dot(bf16x4_to_f32x4(it + 8u), w2) + dot(bf16x4_to_f32x4(it + 12u), w3)
+                         + dot(bf16x4_to_f32x4(it + 16u), w4) + dot(bf16x4_to_f32x4(it + 20u), w5)
+                         + dot(bf16x4_to_f32x4(it + 24u), w6) + dot(bf16x4_to_f32x4(it + 28u), w7);
+                c[t] = fmaf(dt, sc, c[t]);
             }
         }
     }
-
-    float r0 = nvfp_sub8_sum(c0);
-    if (valid_row && sub_lane == 0u) {
-        PartialOut[static_cast<ulong>(p0) * p.hidden_dim + out_row] = r0 * TopKW[p0];
-    }
-    if (cnt > 1u) {
-        float r1 = nvfp_sub8_sum(c1);
+    for (uint t = 0u; t < cnt; ++t) {
+        float rt = nvfp_sub8_sum(c[t]);
         if (valid_row && sub_lane == 0u) {
-            PartialOut[static_cast<ulong>(p1) * p.hidden_dim + out_row] = r1 * TopKW[p1];
-        }
-    }
-    if (cnt > 2u) {
-        float r2 = nvfp_sub8_sum(c2);
-        if (valid_row && sub_lane == 0u) {
-            PartialOut[static_cast<ulong>(p2) * p.hidden_dim + out_row] = r2 * TopKW[p2];
-        }
-    }
-    if (cnt > 3u) {
-        float r3 = nvfp_sub8_sum(c3);
-        if (valid_row && sub_lane == 0u) {
-            PartialOut[static_cast<ulong>(p3) * p.hidden_dim + out_row] = r3 * TopKW[p3];
+            uint pt = tile.p[t];
+            PartialOut[static_cast<ulong>(pt) * p.hidden_dim + out_row] = rt * TopKW[pt];
         }
     }
 }

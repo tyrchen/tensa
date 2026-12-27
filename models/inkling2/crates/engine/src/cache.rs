@@ -706,6 +706,30 @@ impl<B: Backend> LoopedStateCache<B> {
         )
     }
 
+    pub(crate) fn conv_checkpoint_copy_views(&self) -> (B::View<'_>, B::View<'_>, usize) {
+        (
+            self.conv_active.view(),
+            self.conv_checkpoint.view(),
+            self.total_conv_bytes / 4,
+        )
+    }
+
+    /// Marks the pre-verify snapshot as valid at `saved_len` after a fused GPU copy into
+    /// `conv_checkpoint` has completed.
+    pub(crate) fn mark_snapshot_at(&mut self, saved_len: usize) {
+        self.checkpoint_len = Some(saved_len);
+        self.checkpoint_swa_valid = true;
+    }
+
+    /// Zero-copy read-only view of the Unified Memory FP32 logits written by the most recent
+    /// forward pass (eliminates 6.4 MB `Vec<f32>` copy on every speculative verify step!).
+    pub(crate) fn scratch_logits_slice(&self, total_elems: usize) -> Result<&[f32]> {
+        let scratch = self.scratch.as_ref().ok_or_else(|| {
+            Inkling2Error::InvalidArgs("forward scratch not allocated".to_owned())
+        })?;
+        Ok(scratch.logits_buf.as_typed_slice::<f32>(total_elems)?)
+    }
+
     /// Invalidates the SWA ring snapshot integrity flag whenever a write up to `new_end` wraps
     /// over any token still inside the snapshot's live SWA window `[earliest_live, cp)`.
     fn check_swa_snapshot_wrap(&mut self, new_end: usize) {

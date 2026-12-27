@@ -19,7 +19,7 @@ use crate::{
         InkMtpMixParams, InkMtpRopeParams,
     },
     model::Inkling2Model,
-    mtp_kernels::{Inkling2MtpKernels, MTP_MARKOV_ARGMAX_TGS},
+    mtp_kernels::{Inkling2MtpKernels, MTP_BIDIR_MAX_SPLITS, MTP_MARKOV_ARGMAX_TGS},
     weights_io::load_bf16_shaped,
 };
 
@@ -75,6 +75,9 @@ struct DflareScratch<B: Backend> {
     k_blk_buf: B::Buffer,
     v_blk_buf: B::Buffer,
     attn_buf: B::Buffer,
+    bidir_partial_o: B::Buffer,
+    bidir_partial_m: B::Buffer,
+    bidir_partial_l: B::Buffer,
     o_buf: B::Buffer,
     gate_buf: B::Buffer,
     up_buf: B::Buffer,
@@ -453,6 +456,16 @@ impl<B: Backend> OfficialDflareDrafter<B> {
             k_blk_buf: track(dev.alloc_zeroed_buffer(block * kv_dim * 2, Placement::Device)?),
             v_blk_buf: track(dev.alloc_zeroed_buffer(block * kv_dim * 2, Placement::Device)?),
             attn_buf: track(dev.alloc_zeroed_buffer(block * q_dim * 2, Placement::Device)?),
+            bidir_partial_o: track(dev.alloc_zeroed_buffer(
+                block * q_dim * MTP_BIDIR_MAX_SPLITS * 4,
+                Placement::Device,
+            )?),
+            bidir_partial_m: track(
+                dev.alloc_zeroed_buffer(block * nh * MTP_BIDIR_MAX_SPLITS * 4, Placement::Device)?,
+            ),
+            bidir_partial_l: track(
+                dev.alloc_zeroed_buffer(block * nh * MTP_BIDIR_MAX_SPLITS * 4, Placement::Device)?,
+            ),
             o_buf: track(dev.alloc_zeroed_buffer(block * d * 2, Placement::Device)?),
             gate_buf: track(dev.alloc_zeroed_buffer(block * inter * 2, Placement::Device)?),
             up_buf: track(dev.alloc_zeroed_buffer(block * inter * 2, Placement::Device)?),
@@ -779,15 +792,19 @@ impl<B: Backend> OfficialDflareDrafter<B> {
             batch.barrier()?;
 
             // Bidirectional GQA attending to `[context_kv, block_kv]`
+            // (automatically uses GQA 3:1 lockstep L1 sharing + Split-KV when `ctx_len >= 256`).
             let ctx_len = self.seen.min(ctx.cap);
             let ctx_start_pos = self.seen.saturating_sub(ctx_len);
-            mtp_k.bidir_gqa_bf16(
+            mtp_k.bidir_gqa_dispatch_bf16(
                 &mut batch,
                 self.scratch.q_buf.view(),
                 ctx.k.view(),
                 ctx.v.view(),
                 self.scratch.k_blk_buf.view(),
                 self.scratch.v_blk_buf.view(),
+                self.scratch.bidir_partial_o.view(),
+                self.scratch.bidir_partial_m.view(),
+                self.scratch.bidir_partial_l.view(),
                 self.scratch.attn_buf.view(),
                 InkMtpBidirAttnParams {
                     block_len: block as u32,

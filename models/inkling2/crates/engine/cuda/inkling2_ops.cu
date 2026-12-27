@@ -1148,6 +1148,137 @@ TENSA_KERNEL inkling2_mtp_bidir_gqa_bf16(
     }
 }
 
+struct InkMtpBidirSplitParams {
+    uint block_len;
+    uint ctx_len;
+    uint ctx_start_pos;
+    uint ring_cap;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint num_splits;
+    float scale;
+    uint pad;
+};
+
+TENSA_KERNEL inkling2_mtp_bidir_gqa3_split_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* Q,
+    const bf16_t* KCtx,
+    const bf16_t* VCtx,
+    const bf16_t* KBlk,
+    const bf16_t* VBlk,
+    float* PartialO,
+    float* PartialM,
+    float* PartialL,
+    InkMtpBidirSplitParams p
+) {
+    uint3 tgid = threadgroup_position_in_grid();
+    uint sgitg = threadIdx.x >> 5;
+    uint lane = threadIdx.x & 31u;
+    uint kvh = tgid.x;
+    uint qi = tgid.y;
+    uint sp = tgid.z;
+    if (kvh >= p.n_kv_heads || qi >= p.block_len || sp >= p.num_splits || sgitg >= 3u) return;
+
+    uint h = kvh * 3u + sgitg;
+    uint total_kv = p.ctx_len + p.block_len;
+    uint chunk = (total_kv + p.num_splits - 1u) / p.num_splits;
+    uint t_start = sp * chunk;
+    uint t_end = (t_start + chunk < total_kv) ? (t_start + chunk) : total_kv;
+
+    ulong kv_stride = static_cast<ulong>(p.n_kv_heads) * 128ull;
+    ulong kvh_off = static_cast<ulong>(kvh) * 128ull;
+    const bf16_t* q_ptr = Q + (static_cast<ulong>(qi) * p.n_heads + h) * 128ull;
+
+    uint d4 = lane << 2u;
+    float4 qv = bf16x4_to_f32x4(q_ptr + d4);
+    float4 ov = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    for (uint t = t_start; t < t_end; ++t) {
+        const bf16_t* kp;
+        const bf16_t* vp;
+        if (t < p.ctx_len) {
+            uint pos = p.ctx_start_pos + t;
+            uint row = (p.ring_cap > 0u) ? (pos % p.ring_cap) : pos;
+            ulong off = static_cast<ulong>(row) * kv_stride + kvh_off;
+            kp = KCtx + off;
+            vp = VCtx + off;
+        } else {
+            ulong off = static_cast<ulong>(t - p.ctx_len) * kv_stride + kvh_off;
+            kp = KBlk + off;
+            vp = VBlk + off;
+        }
+        float score = simd_sum(dot(qv, bf16x4_to_f32x4(kp + d4))) * p.scale;
+        float new_m = fmaxf(m_max, score);
+        float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - new_m);
+        float w = expf(score - new_m);
+        float4 vv = bf16x4_to_f32x4(vp + d4);
+        ov.x = fmaf(vv.x, w, ov.x * alpha);
+        ov.y = fmaf(vv.y, w, ov.y * alpha);
+        ov.z = fmaf(vv.z, w, ov.z * alpha);
+        ov.w = fmaf(vv.w, w, ov.w * alpha);
+        l_sum = l_sum * alpha + w;
+        m_max = new_m;
+    }
+
+    ulong slot = (static_cast<ulong>(qi) * p.n_heads + h) * p.num_splits + sp;
+    float* po = PartialO + slot * 128ull;
+    po[d4] = ov.x;
+    po[d4 + 1u] = ov.y;
+    po[d4 + 2u] = ov.z;
+    po[d4 + 3u] = ov.w;
+    if (lane == 0u) {
+        PartialM[slot] = m_max;
+        PartialL[slot] = l_sum;
+    }
+}
+
+TENSA_KERNEL inkling2_mtp_bidir_gqa_reduce_bf16(
+    TENSA_GRID_PARAM,
+    const float* PartialO,
+    const float* PartialM,
+    const float* PartialL,
+    bf16_t* Out,
+    InkMtpBidirSplitParams p
+) {
+    uint3 tgid = threadgroup_position_in_grid();
+    uint lane = threadIdx.x & 31u;
+    uint h = tgid.x;
+    uint qi = tgid.y;
+    if (h >= p.n_heads || qi >= p.block_len) return;
+
+    ulong base_slot = (static_cast<ulong>(qi) * p.n_heads + h) * p.num_splits;
+    float global_m = -INFINITY;
+    for (uint sp = 0u; sp < p.num_splits; ++sp) {
+        global_m = fmaxf(global_m, PartialM[base_slot + sp]);
+    }
+
+    uint d4 = lane << 2u;
+    float4 ov = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float total_l = 0.0f;
+    for (uint sp = 0u; sp < p.num_splits; ++sp) {
+        float m_sp = PartialM[base_slot + sp];
+        if (m_sp == -INFINITY) continue;
+        float w = expf(m_sp - global_m);
+        total_l += PartialL[base_slot + sp] * w;
+        const float* po = PartialO + (base_slot + sp) * 128ull + d4;
+        ov.x = fmaf(po[0], w, ov.x);
+        ov.y = fmaf(po[1], w, ov.y);
+        ov.z = fmaf(po[2], w, ov.z);
+        ov.w = fmaf(po[3], w, ov.w);
+    }
+
+    float inv_l = (total_l > 0.0f) ? (1.0f / total_l) : 0.0f;
+    bf16_t* o_ptr = Out + (static_cast<ulong>(qi) * p.n_heads + h) * 128ull;
+    o_ptr[d4] = f32_to_bf16(ov.x * inv_l);
+    o_ptr[d4 + 1u] = f32_to_bf16(ov.y * inv_l);
+    o_ptr[d4 + 2u] = f32_to_bf16(ov.z * inv_l);
+    o_ptr[d4 + 3u] = f32_to_bf16(ov.w * inv_l);
+}
+
 TENSA_KERNEL inkling2_mtp_add_norm_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* X,

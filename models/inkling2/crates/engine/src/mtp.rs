@@ -7,7 +7,7 @@
 //! reject, `0 < a < K` partial reject, and `a = K` full accept) with zero SConv ghost residue.
 #![forbid(unsafe_code)]
 
-use std::{collections::HashSet, path::Path};
+use std::path::Path;
 
 use half::bf16;
 use tensa_core::{Backend, CommandList, DeviceBuffer};
@@ -15,7 +15,7 @@ use tensa_core::{Backend, CommandList, DeviceBuffer};
 pub use crate::mtp_io::save_synthetic_mtp_safetensors;
 use crate::{
     cache::{LoopedStateCache, SWA_RING_SLACK},
-    chat_helpers::sample_next_token,
+    chat_helpers::{build_target_distribution_fast, sample_next_token},
     config::{Inkling2MtpConfig, Inkling2TextConfig},
     error::{Inkling2Error, Result},
     kernels::{InkLinearParams, InkRmsNormParams},
@@ -766,43 +766,64 @@ pub fn verify_and_commit_speculative_step<B: Backend>(
         });
     }
 
-    // 1. Atomic pre-verify snapshot (3.83 MiB SConv GPU copy + committed_len L)
-    cache.snapshot(dev, kernels)?;
-
-    // 2. Single batched verify forward on [base_token, d_0, ..., d_{K-1}]
+    // 1 + 2. Fused pre-verify SConv snapshot + single batched verify forward in Unified Memory
+    //        (zero 6.4 MB heap logits copy, zero extra GPU round-trip!).
     let mut verify_batch = Vec::with_capacity(1 + k);
     verify_batch.push(base_token);
     verify_batch.extend_from_slice(draft_tokens);
-    let verify_out =
-        match model.forward_tokens_with_taps(&verify_batch, cache, false, false, tap_visit_ids) {
-            Ok(out) => out,
-            Err(err) => {
-                let _ = cache.rollback_to_snapshot(dev, kernels);
-                return Err(err);
-            }
-        };
+    model.forward_verify_in_place(&verify_batch, cache, tap_visit_ids)?;
 
-    // 3. Greedy acceptance prefix count a in 0..=K
-    let mut accepted = 0usize;
-    let mut bonus_token = 0u32;
-    for (i, &draft_id) in draft_tokens.iter().enumerate() {
-        let pred = verify_out.greedy_token_at(i).unwrap_or(0);
-        if pred == draft_id {
-            accepted += 1;
-        } else {
-            bonus_token = pred;
-            break;
+    // 3. Zero-copy greedy acceptance prefix count a in 0..=K directly from Unified Memory logits
+    let eff_vocab = model.config().text_config.effective_vocab_size();
+    let (accepted, bonus_token, last_logits) = {
+        let all_logits = cache.scratch_logits_slice((1 + k) * eff_vocab)?;
+        let argmax_row = |row: usize| -> u32 {
+            let sl = all_logits
+                .get(row * eff_vocab..(row + 1) * eff_vocab)
+                .unwrap_or(&[]);
+            let mut best_i = 0u32;
+            let mut best_v = f32::NEG_INFINITY;
+            for (idx, &v) in sl.iter().enumerate() {
+                if v.is_finite() && v > best_v {
+                    best_v = v;
+                    best_i = idx as u32;
+                }
+            }
+            best_i
+        };
+        let mut accepted = 0usize;
+        let mut bonus = 0u32;
+        for (i, &draft_id) in draft_tokens.iter().enumerate() {
+            let pred = argmax_row(i);
+            if pred == draft_id {
+                accepted += 1;
+            } else {
+                bonus = pred;
+                break;
+            }
         }
-    }
+        if accepted == k {
+            bonus = argmax_row(k);
+        }
+        let last_row = all_logits
+            .get(accepted * eff_vocab..(accepted + 1) * eff_vocab)
+            .unwrap_or(&[])
+            .to_vec();
+        (accepted, bonus, last_row)
+    };
+
     if accepted == k {
-        bonus_token = verify_out.greedy_token_at(k).unwrap_or(0);
-        let last_logits = verify_out.row_logits(k).to_vec();
+        let next_taps = if tap_visit_ids.is_empty() {
+            Vec::new()
+        } else {
+            cache.read_mtp_taps_row_f32(k, tap_visit_ids.len())?
+        };
         return Ok(SpeculativeVerifyResult {
             committed_tokens: verify_batch,
             next_token: bonus_token,
             accepted_drafts: k,
             proposed_drafts: k,
-            next_taps: verify_out.mtp_taps,
+            next_taps,
             last_logits,
         });
     }
@@ -817,7 +838,6 @@ pub fn verify_and_commit_speculative_step<B: Backend>(
         } else {
             cache.read_mtp_taps_row_f32(accepted, tap_visit_ids.len())?
         };
-        let last_logits = verify_out.row_logits(accepted).to_vec();
         return Ok(SpeculativeVerifyResult {
             committed_tokens: accepted_slice.to_vec(),
             next_token: bonus_token,
@@ -912,46 +932,57 @@ pub fn verify_and_commit_speculative_step_sampled<B: Backend>(
         });
     }
 
-    cache.snapshot(dev, kernels)?;
     let mut verify_batch = Vec::with_capacity(1 + k);
     verify_batch.push(base_token);
     verify_batch.extend_from_slice(draft_tokens);
-    let verify_out =
-        match model.forward_tokens_with_taps(&verify_batch, cache, false, false, tap_visit_ids) {
-            Ok(out) => out,
-            Err(err) => {
-                let _ = cache.rollback_to_snapshot(dev, kernels);
-                return Err(err);
-            }
-        };
+    model.forward_verify_in_place(&verify_batch, cache, tap_visit_ids)?;
 
-    let mut accepted = 0usize;
-    let mut bonus_token = 0u32;
-    for (i, &draft_id) in draft_tokens.iter().enumerate() {
-        let probs = build_target_distribution(verify_out.row_logits(i), &history, opts);
-        let p_draft = probs
-            .iter()
-            .find(|&&(id, _)| id == draft_id)
-            .map_or(0.0_f32, |&(_, p)| p);
-        let u = next_unit_f32(rng_state);
-        if u < p_draft {
-            accepted += 1;
-            history.push(draft_id);
-        } else {
-            bonus_token = sample_excluding(&probs, draft_id, rng_state);
-            break;
+    let eff_vocab = model.config().text_config.effective_vocab_size();
+    let (accepted, bonus_token, last_logits) = {
+        let all_logits = cache.scratch_logits_slice((1 + k) * eff_vocab)?;
+        let mut accepted = 0usize;
+        let mut bonus = 0u32;
+        for (i, &draft_id) in draft_tokens.iter().enumerate() {
+            let row = all_logits
+                .get(i * eff_vocab..(i + 1) * eff_vocab)
+                .unwrap_or(&[]);
+            let probs = build_target_distribution_fast(row, &history, opts);
+            let p_draft = probs
+                .iter()
+                .find(|&&(id, _)| id == draft_id)
+                .map_or(0.0_f32, |&(_, p)| p);
+            let u = next_unit_f32(rng_state);
+            if u < p_draft {
+                accepted += 1;
+                history.push(draft_id);
+            } else {
+                bonus = sample_excluding(&probs, draft_id, rng_state);
+                break;
+            }
         }
-    }
+        let mut last_row = all_logits
+            .get(accepted * eff_vocab..(accepted + 1) * eff_vocab)
+            .unwrap_or(&[])
+            .to_vec();
+        if accepted == k {
+            bonus = sample_next_token(&mut last_row, &history, opts, rng_state);
+        }
+        (accepted, bonus, last_row)
+    };
+
     if accepted == k {
-        let mut row_k = verify_out.row_logits(k).to_vec();
-        bonus_token = sample_next_token(&mut row_k, &history, opts, rng_state);
+        let next_taps = if tap_visit_ids.is_empty() {
+            Vec::new()
+        } else {
+            cache.read_mtp_taps_row_f32(k, tap_visit_ids.len())?
+        };
         return Ok(SpeculativeVerifyResult {
             committed_tokens: verify_batch,
             next_token: bonus_token,
             accepted_drafts: k,
             proposed_drafts: k,
-            next_taps: verify_out.mtp_taps,
-            last_logits: row_k,
+            next_taps,
+            last_logits,
         });
     }
 
@@ -963,7 +994,6 @@ pub fn verify_and_commit_speculative_step_sampled<B: Backend>(
         } else {
             cache.read_mtp_taps_row_f32(accepted, tap_visit_ids.len())?
         };
-        let last_logits = verify_out.row_logits(accepted).to_vec();
         return Ok(SpeculativeVerifyResult {
             committed_tokens: accepted_slice.to_vec(),
             next_token: bonus_token,
@@ -994,85 +1024,6 @@ fn next_unit_f32(rng_state: &mut u64) -> f32 {
     x ^= x >> 27;
     *rng_state = x;
     ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32) / ((1u32 << 24) as f32)
-}
-
-fn build_target_distribution(
-    raw_logits: &[f32],
-    recent_tokens: &[u32],
-    opts: &GenerationOptions,
-) -> Vec<(u32, f32)> {
-    let mut logits = raw_logits.to_vec();
-    if (opts.repetition_penalty - 1.0).abs() > 1e-6 {
-        let win_start = recent_tokens.len().saturating_sub(64);
-        if let Some(recent) = recent_tokens.get(win_start..) {
-            let mut seen: HashSet<u32> = HashSet::with_capacity(recent.len());
-            for &tok in recent {
-                if seen.insert(tok)
-                    && let Some(v) = logits.get_mut(tok as usize)
-                {
-                    if *v > 0.0 {
-                        *v /= opts.repetition_penalty;
-                    } else {
-                        *v *= opts.repetition_penalty;
-                    }
-                }
-            }
-        }
-    }
-    if opts.temperature <= 1e-5 {
-        let best = logits
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| v.is_finite())
-            .max_by(|(_, a), (_, b)| a.total_cmp(b))
-            .map_or(0, |(idx, _)| idx as u32);
-        return vec![(best, 1.0_f32)];
-    }
-    let inv_t = 1.0_f32 / opts.temperature;
-    let mut pairs: Vec<(u32, f32)> = logits
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.is_finite())
-        .map(|(i, &v)| (i as u32, v * inv_t))
-        .collect();
-    if pairs.is_empty() {
-        return vec![(0, 1.0_f32)];
-    }
-    if opts.top_k > 0 && pairs.len() > opts.top_k {
-        pairs.select_nth_unstable_by(opts.top_k, |a, b| b.1.total_cmp(&a.1));
-        pairs.truncate(opts.top_k);
-    }
-    pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-    let max_l = pairs.first().map_or(0.0, |p| p.1);
-    let mut probs: Vec<(u32, f32)> = Vec::with_capacity(pairs.len());
-    let mut sum = 0.0_f32;
-    for (id, l) in pairs {
-        let p = (l - max_l).exp();
-        sum += p;
-        probs.push((id, p));
-    }
-    if sum <= 0.0 || !sum.is_finite() {
-        return vec![(probs.first().map_or(0, |p| p.0), 1.0_f32)];
-    }
-    let inv_sum = 1.0_f32 / sum;
-    let mut cum = 0.0_f32;
-    let mut keep = 0usize;
-    for (_, p) in &mut probs {
-        *p *= inv_sum;
-        cum += *p;
-        keep += 1;
-        if cum >= opts.top_p {
-            break;
-        }
-    }
-    probs.truncate(keep.max(1));
-    if cum > 0.0 {
-        let inv_c = 1.0_f32 / cum;
-        for (_, p) in &mut probs {
-            *p *= inv_c;
-        }
-    }
-    probs
 }
 
 fn sample_excluding(probs: &[(u32, f32)], excluded: u32, rng_state: &mut u64) -> u32 {

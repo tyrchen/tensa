@@ -11,8 +11,8 @@ use tensa_core::{
 
 use crate::nvfp::{NvfpMoeParams, SharedNvfpOps, checked_mul2, checked_mul3, validate_moe_params};
 
-/// Byte size of one `NvfpMoeTile` struct (`6 * u32 = 24` bytes) in GPU work-tile scratch.
-pub const NVFP_MOE_TILE_BYTES: usize = 24;
+/// Byte size of one `NvfpMoeTile` struct (`(2 + 8) * u32 = 40` bytes) in GPU work-tile scratch.
+pub const NVFP_MOE_TILE_BYTES: usize = 40;
 
 /// Maximum `num_experts` supported by the shared-memory route-grouping kernel.
 pub const NVFP_MOE_GROUPED_MAX_EXPERTS: usize = 256;
@@ -24,6 +24,14 @@ pub(crate) struct GroupedMoeKernels<B: Backend> {
     pub(crate) nvfp4_down: B::Kernel,
     pub(crate) mxfp8_gate_up: B::Kernel,
     pub(crate) mxfp8_down: B::Kernel,
+    pub(crate) nvfp4_gate_up_simt: Option<B::Kernel>,
+    pub(crate) nvfp4_down_simt: Option<B::Kernel>,
+    pub(crate) mxfp8_gate_up_simt: Option<B::Kernel>,
+    pub(crate) mxfp8_down_simt: Option<B::Kernel>,
+    pub(crate) nvfp4_gate_up_nax: Option<B::Kernel>,
+    pub(crate) nvfp4_down_nax: Option<B::Kernel>,
+    pub(crate) mxfp8_gate_up_nax: Option<B::Kernel>,
+    pub(crate) mxfp8_down_nax: Option<B::Kernel>,
     pub(crate) reduce_pairs: B::Kernel,
 }
 
@@ -35,6 +43,14 @@ impl<B: Backend> GroupedMoeKernels<B> {
             nvfp4_down: lib.kernel("nvfp4_moe_down_grouped_f32")?,
             mxfp8_gate_up: lib.kernel("mxfp8_moe_gate_up_grouped_bf16")?,
             mxfp8_down: lib.kernel("mxfp8_moe_down_grouped_f32")?,
+            nvfp4_gate_up_simt: lib.kernel("nvfp4_moe_gate_up_grouped_simt_bf16").ok(),
+            nvfp4_down_simt: lib.kernel("nvfp4_moe_down_grouped_simt_f32").ok(),
+            mxfp8_gate_up_simt: lib.kernel("mxfp8_moe_gate_up_grouped_simt_bf16").ok(),
+            mxfp8_down_simt: lib.kernel("mxfp8_moe_down_grouped_simt_f32").ok(),
+            nvfp4_gate_up_nax: lib.kernel("nvfp4_moe_gate_up_grouped_nax_bf16").ok(),
+            nvfp4_down_nax: lib.kernel("nvfp4_moe_down_grouped_nax_f32").ok(),
+            mxfp8_gate_up_nax: lib.kernel("mxfp8_moe_gate_up_grouped_nax_bf16").ok(),
+            mxfp8_down_nax: lib.kernel("mxfp8_moe_down_grouped_nax_f32").ok(),
             reduce_pairs: lib.kernel("nvfp_moe_reduce_pairs_f32")?,
         })
     }
@@ -189,7 +205,7 @@ impl<B: Backend> SharedNvfpOps<B> {
             tiles_buf.len_bytes(),
             checked_mul2(K_NAME, pairs, NVFP_MOE_TILE_BYTES)?,
         )?;
-        check_len(K_NAME, "tile_count_buf", tile_count_buf.len_bytes(), 4)?;
+        check_len(K_NAME, "tile_count_buf", tile_count_buf.len_bytes(), 12)?;
         check_len(
             K_NAME,
             "partial_out_f32",
@@ -197,7 +213,9 @@ impl<B: Backend> SharedNvfpOps<B> {
             checked_mul3(K_NAME, pairs, d, 4)?,
         )?;
 
-        // Pass 0: Build active-expert 4-token tiles on GPU (1 TG)
+        let max_nax_tiles = (pairs / 3).max(1);
+
+        // Pass 0: Partition active-expert 8-token tiles on GPU (`[0..simt)` + `[simt..total)`)
         enc.set_kernel(&self.grouped_moe.build_tiles)?;
         enc.set_buffer(0, B::reborrow(topk_idx_u32))?;
         enc.set_buffer(1, B::reborrow(tiles_buf))?;
@@ -206,31 +224,91 @@ impl<B: Backend> SharedNvfpOps<B> {
         enc.dispatch_threadgroups((1, 1, 1), (128, 1, 1))?;
         enc.barrier()?;
 
-        // Pass 1: Grouped NVFP4 Gate+Up+SiTU (16 lanes/row, 8 rows/TG, up to 4 tokens/weight read)
-        enc.set_kernel(&self.grouped_moe.nvfp4_gate_up)?;
-        enc.set_buffer(0, x_bf16)?;
-        enc.set_buffer(1, w13)?;
-        enc.set_buffer(2, ws13)?;
-        enc.set_buffer(3, amax13)?;
-        enc.set_buffer(4, B::reborrow(tiles_buf))?;
-        enc.set_buffer(5, B::reborrow(tile_count_buf))?;
-        enc.set_buffer(6, B::reborrow(inter_bf16))?;
-        enc.set_bytes(7, &p13)?;
-        enc.dispatch_threadgroups((inter.div_ceil(8), pairs, 1), (128, 1, 1))?;
+        // Pass 1: Grouped NVFP4 Gate+Up+SiTU (zero-spill dual SIMT + Metal 4 NAX concurrent!)
+        if d.is_multiple_of(32)
+            && let (Some(k_simt), Some(k_nax)) = (
+                &self.grouped_moe.nvfp4_gate_up_simt,
+                &self.grouped_moe.nvfp4_gate_up_nax,
+            )
+        {
+            enc.set_kernel(k_simt)?;
+            enc.set_buffer(0, B::reborrow(x_bf16))?;
+            enc.set_buffer(1, B::reborrow(w13))?;
+            enc.set_buffer(2, B::reborrow(ws13))?;
+            enc.set_buffer(3, B::reborrow(amax13))?;
+            enc.set_buffer(4, B::reborrow(tiles_buf))?;
+            enc.set_buffer(5, B::reborrow(tile_count_buf))?;
+            enc.set_buffer(6, B::reborrow(inter_bf16))?;
+            enc.set_bytes(7, &p13)?;
+            enc.dispatch_threadgroups((inter.div_ceil(16), pairs, 1), (128, 1, 1))?;
+
+            enc.set_kernel(k_nax)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w13)?;
+            enc.set_buffer(2, ws13)?;
+            enc.set_buffer(3, amax13)?;
+            enc.set_buffer(4, B::reborrow(tiles_buf))?;
+            enc.set_buffer(5, B::reborrow(tile_count_buf))?;
+            enc.set_buffer(6, B::reborrow(inter_bf16))?;
+            enc.set_bytes(7, &p13)?;
+            enc.dispatch_threadgroups((inter.div_ceil(16), max_nax_tiles, 1), (128, 1, 1))?;
+        } else {
+            enc.set_kernel(&self.grouped_moe.nvfp4_gate_up)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w13)?;
+            enc.set_buffer(2, ws13)?;
+            enc.set_buffer(3, amax13)?;
+            enc.set_buffer(4, B::reborrow(tiles_buf))?;
+            enc.set_buffer(5, B::reborrow(tile_count_buf))?;
+            enc.set_buffer(6, B::reborrow(inter_bf16))?;
+            enc.set_bytes(7, &p13)?;
+            enc.dispatch_threadgroups((inter.div_ceil(16), pairs, 1), (128, 1, 1))?;
+        }
         enc.barrier()?;
 
-        // Pass 2: Grouped NVFP4 Down projection -> PartialOut[pairs, D]
-        enc.set_kernel(&self.grouped_moe.nvfp4_down)?;
-        enc.set_buffer(0, inter_bf16)?;
-        enc.set_buffer(1, w2)?;
-        enc.set_buffer(2, ws2)?;
-        enc.set_buffer(3, amax2)?;
-        enc.set_buffer(4, topk_w_f32)?;
-        enc.set_buffer(5, tiles_buf)?;
-        enc.set_buffer(6, tile_count_buf)?;
-        enc.set_buffer(7, B::reborrow(partial_out_f32))?;
-        enc.set_bytes(8, &p2)?;
-        enc.dispatch_threadgroups((d.div_ceil(16), pairs, 1), (128, 1, 1))?;
+        // Pass 2: Grouped NVFP4 Down projection (zero-spill dual SIMT + Metal 4 NAX concurrent!)
+        if inter.is_multiple_of(32)
+            && let (Some(k_simt), Some(k_nax)) = (
+                &self.grouped_moe.nvfp4_down_simt,
+                &self.grouped_moe.nvfp4_down_nax,
+            )
+        {
+            enc.set_kernel(k_simt)?;
+            enc.set_buffer(0, B::reborrow(inter_bf16))?;
+            enc.set_buffer(1, B::reborrow(w2))?;
+            enc.set_buffer(2, B::reborrow(ws2))?;
+            enc.set_buffer(3, B::reborrow(amax2))?;
+            enc.set_buffer(4, B::reborrow(topk_w_f32))?;
+            enc.set_buffer(5, B::reborrow(tiles_buf))?;
+            enc.set_buffer(6, B::reborrow(tile_count_buf))?;
+            enc.set_buffer(7, B::reborrow(partial_out_f32))?;
+            enc.set_bytes(8, &p2)?;
+            enc.dispatch_threadgroups((d.div_ceil(16), pairs, 1), (128, 1, 1))?;
+
+            enc.set_kernel(k_nax)?;
+            enc.set_buffer(0, inter_bf16)?;
+            enc.set_buffer(1, w2)?;
+            enc.set_buffer(2, ws2)?;
+            enc.set_buffer(3, amax2)?;
+            enc.set_buffer(4, topk_w_f32)?;
+            enc.set_buffer(5, tiles_buf)?;
+            enc.set_buffer(6, tile_count_buf)?;
+            enc.set_buffer(7, B::reborrow(partial_out_f32))?;
+            enc.set_bytes(8, &p2)?;
+            enc.dispatch_threadgroups((d.div_ceil(32), max_nax_tiles, 1), (128, 1, 1))?;
+        } else {
+            enc.set_kernel(&self.grouped_moe.nvfp4_down)?;
+            enc.set_buffer(0, inter_bf16)?;
+            enc.set_buffer(1, w2)?;
+            enc.set_buffer(2, ws2)?;
+            enc.set_buffer(3, amax2)?;
+            enc.set_buffer(4, topk_w_f32)?;
+            enc.set_buffer(5, tiles_buf)?;
+            enc.set_buffer(6, tile_count_buf)?;
+            enc.set_buffer(7, B::reborrow(partial_out_f32))?;
+            enc.set_bytes(8, &p2)?;
+            enc.dispatch_threadgroups((d.div_ceil(16), pairs, 1), (128, 1, 1))?;
+        }
         enc.barrier()?;
 
         // Pass 3: Deterministic top_k reduction -> Out[T, D]
@@ -361,13 +439,15 @@ impl<B: Backend> SharedNvfpOps<B> {
             tiles_buf.len_bytes(),
             checked_mul2(K_NAME, pairs, NVFP_MOE_TILE_BYTES)?,
         )?;
-        check_len(K_NAME, "tile_count_buf", tile_count_buf.len_bytes(), 4)?;
+        check_len(K_NAME, "tile_count_buf", tile_count_buf.len_bytes(), 12)?;
         check_len(
             K_NAME,
             "partial_out_f32",
             partial_out_f32.len_bytes(),
             checked_mul3(K_NAME, pairs, d, 4)?,
         )?;
+
+        let max_nax_tiles = (pairs / 3).max(1);
 
         enc.set_kernel(&self.grouped_moe.build_tiles)?;
         enc.set_buffer(0, B::reborrow(topk_idx_u32))?;
@@ -377,27 +457,83 @@ impl<B: Backend> SharedNvfpOps<B> {
         enc.dispatch_threadgroups((1, 1, 1), (128, 1, 1))?;
         enc.barrier()?;
 
-        enc.set_kernel(&self.grouped_moe.mxfp8_gate_up)?;
-        enc.set_buffer(0, x_bf16)?;
-        enc.set_buffer(1, w13)?;
-        enc.set_buffer(2, ws13)?;
-        enc.set_buffer(3, B::reborrow(tiles_buf))?;
-        enc.set_buffer(4, B::reborrow(tile_count_buf))?;
-        enc.set_buffer(5, B::reborrow(inter_bf16))?;
-        enc.set_bytes(6, &params)?;
-        enc.dispatch_threadgroups((inter.div_ceil(16), pairs, 1), (128, 1, 1))?;
+        if d.is_multiple_of(64)
+            && let (Some(k_simt), Some(k_nax)) = (
+                &self.grouped_moe.mxfp8_gate_up_simt,
+                &self.grouped_moe.mxfp8_gate_up_nax,
+            )
+        {
+            enc.set_kernel(k_simt)?;
+            enc.set_buffer(0, B::reborrow(x_bf16))?;
+            enc.set_buffer(1, B::reborrow(w13))?;
+            enc.set_buffer(2, B::reborrow(ws13))?;
+            enc.set_buffer(3, B::reborrow(tiles_buf))?;
+            enc.set_buffer(4, B::reborrow(tile_count_buf))?;
+            enc.set_buffer(5, B::reborrow(inter_bf16))?;
+            enc.set_bytes(6, &params)?;
+            enc.dispatch_threadgroups((inter.div_ceil(16), pairs, 1), (128, 1, 1))?;
+
+            enc.set_kernel(k_nax)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w13)?;
+            enc.set_buffer(2, ws13)?;
+            enc.set_buffer(3, B::reborrow(tiles_buf))?;
+            enc.set_buffer(4, B::reborrow(tile_count_buf))?;
+            enc.set_buffer(5, B::reborrow(inter_bf16))?;
+            enc.set_bytes(6, &params)?;
+            enc.dispatch_threadgroups((inter.div_ceil(32), max_nax_tiles, 1), (128, 1, 1))?;
+        } else {
+            enc.set_kernel(&self.grouped_moe.mxfp8_gate_up)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w13)?;
+            enc.set_buffer(2, ws13)?;
+            enc.set_buffer(3, B::reborrow(tiles_buf))?;
+            enc.set_buffer(4, B::reborrow(tile_count_buf))?;
+            enc.set_buffer(5, B::reborrow(inter_bf16))?;
+            enc.set_bytes(6, &params)?;
+            enc.dispatch_threadgroups((inter.div_ceil(16), pairs, 1), (128, 1, 1))?;
+        }
         enc.barrier()?;
 
-        enc.set_kernel(&self.grouped_moe.mxfp8_down)?;
-        enc.set_buffer(0, inter_bf16)?;
-        enc.set_buffer(1, w2)?;
-        enc.set_buffer(2, ws2)?;
-        enc.set_buffer(3, topk_w_f32)?;
-        enc.set_buffer(4, tiles_buf)?;
-        enc.set_buffer(5, tile_count_buf)?;
-        enc.set_buffer(6, B::reborrow(partial_out_f32))?;
-        enc.set_bytes(7, &params)?;
-        enc.dispatch_threadgroups((d.div_ceil(16), pairs, 1), (128, 1, 1))?;
+        if inter.is_multiple_of(64)
+            && let (Some(k_simt), Some(k_nax)) = (
+                &self.grouped_moe.mxfp8_down_simt,
+                &self.grouped_moe.mxfp8_down_nax,
+            )
+        {
+            enc.set_kernel(k_simt)?;
+            enc.set_buffer(0, B::reborrow(inter_bf16))?;
+            enc.set_buffer(1, B::reborrow(w2))?;
+            enc.set_buffer(2, B::reborrow(ws2))?;
+            enc.set_buffer(3, B::reborrow(topk_w_f32))?;
+            enc.set_buffer(4, B::reborrow(tiles_buf))?;
+            enc.set_buffer(5, B::reborrow(tile_count_buf))?;
+            enc.set_buffer(6, B::reborrow(partial_out_f32))?;
+            enc.set_bytes(7, &params)?;
+            enc.dispatch_threadgroups((d.div_ceil(16), pairs, 1), (128, 1, 1))?;
+
+            enc.set_kernel(k_nax)?;
+            enc.set_buffer(0, inter_bf16)?;
+            enc.set_buffer(1, w2)?;
+            enc.set_buffer(2, ws2)?;
+            enc.set_buffer(3, topk_w_f32)?;
+            enc.set_buffer(4, tiles_buf)?;
+            enc.set_buffer(5, tile_count_buf)?;
+            enc.set_buffer(6, B::reborrow(partial_out_f32))?;
+            enc.set_bytes(7, &params)?;
+            enc.dispatch_threadgroups((d.div_ceil(64), max_nax_tiles, 1), (128, 1, 1))?;
+        } else {
+            enc.set_kernel(&self.grouped_moe.mxfp8_down)?;
+            enc.set_buffer(0, inter_bf16)?;
+            enc.set_buffer(1, w2)?;
+            enc.set_buffer(2, ws2)?;
+            enc.set_buffer(3, topk_w_f32)?;
+            enc.set_buffer(4, tiles_buf)?;
+            enc.set_buffer(5, tile_count_buf)?;
+            enc.set_buffer(6, B::reborrow(partial_out_f32))?;
+            enc.set_bytes(7, &params)?;
+            enc.dispatch_threadgroups((d.div_ceil(16), pairs, 1), (128, 1, 1))?;
+        }
         enc.barrier()?;
 
         enc.set_kernel(&self.grouped_moe.reduce_pairs)?;
