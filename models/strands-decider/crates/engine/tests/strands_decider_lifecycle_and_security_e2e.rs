@@ -321,13 +321,16 @@ fn sd02_bundle_nul_byte_and_empty_weights_file_rejected() -> TestResult {
     let base_manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(tmp.path().join("manifest.json"))?)?;
 
-    for bad in ["head.safetensors\0.evil", "", "."] {
+    for bad in ["head.safetensors\0.evil", "", ".", ".."] {
         let mut m = base_manifest.clone();
         m["weightsFile"] = json!(bad);
         std::fs::write(tmp.path().join("manifest.json"), serde_json::to_string(&m)?)?;
         assert!(
-            TrainedHead::load_bundle(tmp.path(), None).is_err(),
-            "weights_file `{bad:?}` must fail load_bundle"
+            matches!(
+                TrainedHead::load_bundle(tmp.path(), None),
+                Err(StrandsDeciderError::Config(_))
+            ),
+            "weights_file `{bad:?}` must be rejected as Config error"
         );
     }
     Ok(())
@@ -346,7 +349,7 @@ fn sd03_bundle_escaping_symlink_to_non_safetensors_rejected_cleanly() -> TestRes
     let head = sample_linear_head(4, 3);
     head.save_bundle(bundle_dir.path())?;
 
-    // Symlink pointing outside bundle_dir to a non-safetensors file must fail (checksum / parse).
+    // Symlink pointing outside allowed checkpoint roots must be rejected as Config error.
     let link_path = bundle_dir.path().join("escape_link.safetensors");
     symlink(&secret, &link_path)?;
     let mut manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
@@ -358,10 +361,12 @@ fn sd03_bundle_escaping_symlink_to_non_safetensors_rejected_cleanly() -> TestRes
         serde_json::to_string(&manifest)?,
     )?;
 
-    assert!(TrainedHead::load_bundle(bundle_dir.path(), None).is_err());
+    assert!(matches!(
+        TrainedHead::load_bundle(bundle_dir.path(), None),
+        Err(StrandsDeciderError::Config(_))
+    ));
 
-    // Even if attacker recomputes BLAKE3 of the secret file, safetensors deserialization rejects
-    // it.
+    // Even if attacker recomputes BLAKE3 of the secret file, the boundary check still rejects it.
     manifest["weightsBlake3"] = json!(
         blake3::hash(b"sensitive-host-secret-bytes")
             .to_hex()
@@ -374,6 +379,73 @@ fn sd03_bundle_escaping_symlink_to_non_safetensors_rejected_cleanly() -> TestRes
     assert!(matches!(
         TrainedHead::load_bundle(bundle_dir.path(), None),
         Err(StrandsDeciderError::Config(_))
+    ));
+    Ok(())
+}
+
+/// The Hugging Face Hub cache stores every snapshot file as a link into `<repo>/blobs` (and in
+/// shared-blob caches, `<repo>/blobs/<hash>` links further into `<hub>/blobs/<xx>/<hash>`).
+#[cfg(unix)]
+#[test]
+fn sd03_bundle_loads_from_hf_cache_layout() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let hub = tempfile::tempdir()?;
+    let repo = hub.path().join("models--org--head");
+    let blobs = repo.join("blobs");
+    let snapshot = repo.join("snapshots/rev");
+    std::fs::create_dir_all(&snapshot)?;
+    sample_linear_head(4, 3).save_bundle(&blobs)?;
+    for name in ["manifest.json", "head.safetensors"] {
+        symlink(format!("../../blobs/{name}"), snapshot.join(name))?;
+    }
+
+    TrainedHead::load_bundle(&snapshot, None)?;
+
+    // Shared blob store: repo blob is itself a symlink into `<hub>/blobs/<xx>/<hash>`.
+    let shared = hub.path().join("blobs/ab");
+    std::fs::create_dir_all(&shared)?;
+    let repo_weights = blobs.join("head.safetensors");
+    let shared_weights = shared.join("cdef");
+    std::fs::rename(&repo_weights, &shared_weights)?;
+    symlink("../../blobs/ab/cdef", &repo_weights)?;
+    TrainedHead::load_bundle(&snapshot, None)?;
+
+    // Untrusted sibling directory (not `blobs/`) is rejected.
+    let evil = repo.join("evil");
+    std::fs::create_dir_all(&evil)?;
+    std::fs::copy(&shared_weights, evil.join("head.safetensors"))?;
+    std::fs::remove_file(&repo_weights)?;
+    symlink("../evil/head.safetensors", &repo_weights)?;
+    assert!(matches!(
+        TrainedHead::load_bundle(&snapshot, None),
+        Err(StrandsDeciderError::Config(_))
+    ));
+
+    // Dangling symlink fails cleanly.
+    std::fs::remove_file(&repo_weights)?;
+    symlink("../../blobs/ab/missing", &repo_weights)?;
+    assert!(matches!(
+        TrainedHead::load_bundle(&snapshot, None),
+        Err(StrandsDeciderError::Io(_))
+    ));
+    Ok(())
+}
+
+/// Bounded reading rejects an oversized weights file inside the bundle without reading unboundedly.
+#[allow(clippy::disallowed_types)]
+#[test]
+fn sd03_bundle_bounded_read_caps_oversized_weights() -> TestResult {
+    let bundle_dir = tempfile::tempdir()?;
+    sample_linear_head(4, 3).save_bundle(bundle_dir.path())?;
+    let weights_path = bundle_dir.path().join("head.safetensors");
+    let oversized = std::fs::File::create(&weights_path)?;
+    oversized.set_len(64 * 1024 * 1024 + 1)?;
+    drop(oversized);
+
+    assert!(matches!(
+        TrainedHead::load_bundle(bundle_dir.path(), None),
+        Err(StrandsDeciderError::Config(msg)) if msg.contains("64 MiB")
     ));
     Ok(())
 }
