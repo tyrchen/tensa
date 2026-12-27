@@ -64,7 +64,8 @@ pub struct ChotuTrainConfig {
     pub grad_clip: f32,
     /// Detach `log_f0` entering vocoder in Stage 3 to protect tonal F0 contours.
     pub detach_lf0: bool,
-    /// Allow `voice_table` updates in Stage 3 (set `true` when learning new speakers).
+    /// Allow `voice_table` + `emb` + `encoder` updates in Stage 2 (required when adding new
+    /// languages or speakers) and `voice_table` updates in Stage 3.
     pub train_voice_table_s3: bool,
     /// Stage 3 adversarial loss weight (`1.0`).
     pub w_adv: f32,
@@ -353,7 +354,7 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
     let t0 = Instant::now();
     let pad_id = pred_cfg.pad_id as i32;
     let loss_w = PredictorLossWeights {
-        w_latent: if cfg.stage == 3 { 0.0 } else { 0.05 },
+        w_latent: if cfg.stage == 3 { 0.0 } else { 0.005 },
         ..Default::default()
     };
     let voices = if cfg.voices.is_empty() {

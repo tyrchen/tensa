@@ -561,9 +561,9 @@ impl<B: PrimBackend> ChotuV03Predictor<B> {
         Ok(())
     }
 
-    /// Applies upstream Chotu-TTS v0.3 stage freezing (`1 = dur path`, `2 = dec path`,
-    /// `3 = full predictor`).
-    pub fn apply_stage_freezing(&self, stage: u8, train_voice_table_in_s3: bool) {
+    /// Applies upstream Chotu-TTS v0.3 stage freezing (`1 = dur path`, `2 = dec path` or full
+    /// predictor when `train_all_in_s2_or_vt_s3` is `true`, `3 = full predictor`).
+    pub fn apply_stage_freezing(&self, stage: u8, train_all_in_s2_or_vt_s3: bool) {
         let mut map = BTreeMap::new();
         self.state_tensors("pred", &mut map);
         for (name, param) in &map {
@@ -582,13 +582,14 @@ impl<B: PrimBackend> ChotuV03Predictor<B> {
                         || name == "pred.voice_table"
                 }
                 2 => {
-                    name.starts_with("pred.dec_in")
+                    train_all_in_s2_or_vt_s3
+                        || name.starts_with("pred.dec_in")
                         || name.starts_with("pred.dec_spk_proj")
                         || name.starts_with("pred.dec_film")
                         || name.starts_with("pred.decoder")
                         || name.starts_with("pred.out_head")
                 }
-                _ => train_voice_table_in_s3 || name != "pred.voice_table",
+                _ => train_all_in_s2_or_vt_s3 || name != "pred.voice_table",
             };
             param.set_requires_grad(req);
         }

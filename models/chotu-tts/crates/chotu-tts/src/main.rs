@@ -113,6 +113,10 @@ enum Command {
         /// Detach `log_f0` entering vocoder in Stage 3.
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         detach_lf0: bool,
+        /// Unfreeze `emb` + `encoder` + `voice_table` in Stage 2 (required for new languages /
+        /// speakers) and `voice_table` in Stage 3.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        unfreeze_all: bool,
         /// Warm-start checkpoint `.safetensors`.
         #[arg(long)]
         init_weights: Option<PathBuf>,
@@ -418,6 +422,7 @@ fn run() -> Result<()> {
             lr_voc_mult,
             lr_d,
             detach_lf0,
+            unfreeze_all,
             init_weights,
             wespeaker,
             w_wss,
@@ -453,7 +458,7 @@ fn run() -> Result<()> {
                 min_lr_ratio: 0.1,
                 grad_clip: 1.0,
                 detach_lf0,
-                train_voice_table_s3: true,
+                train_voice_table_s3: unfreeze_all,
                 w_adv: 1.0,
                 w_fm: 2.0,
                 w_mel: 15.0,
