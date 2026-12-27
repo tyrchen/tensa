@@ -9,8 +9,81 @@ use tensa_core::Backend;
 use crate::{
     error::{CosyVoice3Error, Result},
     gpu::{CosyGpuRuntime, GpuConv1d},
+    hift::HiFtStreamState,
     weights::WeightStore,
 };
+
+/// Prepares FP64 linear-interpolated F0 harmonic starting phases (in radians) and Box-Muller
+/// Gaussian excitation noise while snapshotting streaming state at `commit_frames`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+pub(crate) fn prepare_nsf_phase_and_noise(
+    f0_frames: &[f64],
+    rand_ini: &[f64],
+    n_harm: usize,
+    upsample_scale: usize,
+    sample_rate: u32,
+    commit_frames: usize,
+    stream_state: Option<&mut HiFtStreamState>,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let n_frames = f0_frames.len();
+    let total = n_frames * upsample_scale;
+    let sr = f64::from(sample_rate);
+
+    let mut phase = match &stream_state {
+        Some(st) if st.phase_cycles.len() == n_harm => st.phase_cycles.clone(),
+        _ => rand_ini.to_vec(),
+    };
+    let mut prng = stream_state
+        .as_ref()
+        .map_or(HiFtStreamState::INITIAL_PRNG_SEED, |st| st.prng_state);
+
+    let mut saved_phase = phase.clone();
+    let mut phase_rad = vec![0.0_f32; n_frames * n_harm];
+    let f0_f32: Vec<f32> = f0_frames.iter().map(|&v| v as f32).collect();
+    for (fr, &f0_cur) in f0_frames.iter().enumerate() {
+        if fr == commit_frames {
+            saved_phase.clone_from(&phase);
+        }
+        let f0_next = f0_frames[(fr + 1).min(n_frames.saturating_sub(1))];
+        let sum_f0 = (upsample_scale as f64) * f0_cur
+            + (f0_next - f0_cur) * ((upsample_scale.saturating_sub(1) as f64) * 0.5);
+        for h in 0..n_harm {
+            phase_rad[fr * n_harm + h] = (2.0 * PI * phase[h]) as f32;
+            let df = sum_f0 * ((h + 1) as f64) / sr;
+            phase[h] = (phase[h] + df).rem_euclid(1.0);
+        }
+    }
+    if commit_frames >= n_frames {
+        saved_phase = phase;
+    }
+
+    let commit_noise_elems = commit_frames.min(n_frames) * upsample_scale * n_harm;
+    let mut saved_prng = prng;
+    let mut noise = vec![0.0_f32; total * n_harm];
+    let next_u = |state: &mut u64| -> f64 {
+        *state ^= *state >> 12;
+        *state ^= *state << 25;
+        *state ^= *state >> 27;
+        let bits = state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40;
+        ((bits as f64) + 1.0) / (f64::from(1u32 << 24) + 2.0)
+    };
+    for (idx, slot) in noise.iter_mut().enumerate() {
+        if idx == commit_noise_elems {
+            saved_prng = prng;
+        }
+        let u1 = next_u(&mut prng).max(1e-12);
+        let u2 = next_u(&mut prng);
+        *slot = ((-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()) as f32;
+    }
+    if commit_noise_elems >= noise.len() {
+        saved_prng = prng;
+    }
+    if let Some(st) = stream_state {
+        st.phase_cycles = saved_phase;
+        st.prng_state = saved_prng;
+    }
+    (f0_f32, phase_rad, noise)
+}
 
 /// Precomputed centered STFT / iSTFT trig + Hann window lookup tables (`n_fft=16, hop=4`).
 pub(crate) struct StftLut {

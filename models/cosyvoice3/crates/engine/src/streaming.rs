@@ -697,7 +697,11 @@ impl BiStreamSession {
         if !finalize && available < chunk_toks + look {
             return Ok(None);
         }
-        if finalize && available == 0 && st.hift_state.overlap_tail.is_empty() {
+        if finalize
+            && available == 0
+            && st.hift_state.overlap_mel.is_empty()
+            && st.hift_state.overlap_tail.is_empty()
+        {
             return Ok(None);
         }
         let target_end = if finalize {
@@ -718,7 +722,7 @@ impl BiStreamSession {
         let mel_dim = engine.config().flow.output_size;
         let skip_frames = (st.emitted_tokens * engine.config().token_mel_ratio).min(mel_frames);
         let new_frames = mel_frames.saturating_sub(skip_frames);
-        let pcm = if new_frames > 0 {
+        let pcm = if new_frames > 0 || (finalize && !st.hift_state.overlap_mel.is_empty()) {
             engine.hift_synthesize(
                 &mel[skip_frames * mel_dim..],
                 new_frames,

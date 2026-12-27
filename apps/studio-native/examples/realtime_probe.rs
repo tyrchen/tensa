@@ -275,12 +275,10 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|error| format!("could not open the socket: {error}"))?;
     let (mut sink, mut stream) = socket.split();
-    sink.send(Message::text(realtime::session_update(
-        &args.instructions,
-        None,
-    )))
-    .await
-    .map_err(|error| format!("could not configure the session: {error}"))?;
+    let update = realtime::session_update(&args.instructions, None);
+    sink.send(Message::text(update))
+        .await
+        .map_err(|error| format!("could not configure the session: {error}"))?;
     println!("session.update sent; the models load before the session is created");
 
     let mut chunks = mic

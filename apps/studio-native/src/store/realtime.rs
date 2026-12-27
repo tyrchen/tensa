@@ -94,7 +94,7 @@ pub struct RealtimeState {
     pub call: CallState,
     /// The system instructions sent at the start of a call.
     pub instructions: String,
-    /// Optional saved voice sent in `session.update` (used by CosyVoice3 / voice-conditioned
+    /// Optional saved voice sent in `session.update` (used by `CosyVoice3` / voice-conditioned
     /// talkers).
     pub voice: Option<String>,
     /// How loud the microphone is, 0..1.

@@ -269,7 +269,13 @@ impl CausalHiFTGenerator {
         mut stream_state: Option<&mut HiFtStreamState>,
     ) -> Result<Vec<f32>> {
         let in_ch = self.cfg.in_channels;
-        if n_frames == 0 || mel_t80.len() != n_frames.saturating_mul(in_ch) {
+        let prev_pending_frames = stream_state
+            .as_ref()
+            .filter(|st| st.overlap_mel.len().is_multiple_of(in_ch))
+            .map_or(0, |st| st.overlap_mel.len() / in_ch);
+        if mel_t80.len() != n_frames.saturating_mul(in_ch)
+            || (n_frames == 0 && (!finalize || prev_pending_frames == 0))
+        {
             return Err(CosyVoice3Error::validation(
                 "mel",
                 format!("expected [{n_frames}, {in_ch}], got len={}", mel_t80.len()),
@@ -278,27 +284,35 @@ impl CausalHiFTGenerator {
 
         let ups_prod: usize = self.cfg.upsample_rates.iter().product();
         let upsample_scale = ups_prod * self.cfg.istft_hop_len;
-        let has_prev_overlap = stream_state.as_ref().is_some_and(|st| {
-            st.overlap_mel.len() == in_ch && st.overlap_tail.len() == upsample_scale
-        });
-        let total_frames = n_frames + usize::from(has_prev_overlap);
+        let lookahead = self.conv_pre.kernel_size.saturating_sub(1).max(2);
+        let total_frames = n_frames + prev_pending_frames;
+        let mut full_mel_tc = Vec::with_capacity(total_frames * in_ch);
+        if prev_pending_frames > 0
+            && let Some(st) = stream_state.as_ref()
+        {
+            full_mel_tc.extend_from_slice(&st.overlap_mel[..prev_pending_frames * in_ch]);
+        }
+        full_mel_tc.extend_from_slice(mel_t80);
+
+        if !finalize
+            && total_frames <= lookahead
+            && let Some(st) = stream_state
+        {
+            st.overlap_mel = full_mel_tc;
+            return Ok(Vec::new());
+        }
+
         let commit_frames = if stream_state.is_some() && !finalize {
-            total_frames.saturating_sub(1)
+            total_frames.saturating_sub(lookahead)
         } else {
             total_frames
         };
 
         // Transpose [total_frames, in_ch] -> channel-major [in_ch, total_frames]
         let mut mel_ct = vec![0.0_f32; in_ch * total_frames];
-        if has_prev_overlap && let Some(st) = stream_state.as_ref() {
+        for t in 0..total_frames {
             for c in 0..in_ch {
-                mel_ct[c * total_frames] = st.overlap_mel[c];
-            }
-        }
-        let dst_offset = usize::from(has_prev_overlap);
-        for t in 0..n_frames {
-            for c in 0..in_ch {
-                mel_ct[c * total_frames + dst_offset + t] = mel_t80[t * in_ch + c];
+                mel_ct[c * total_frames + t] = full_mel_tc[t * in_ch + c];
             }
         }
 
@@ -392,11 +406,11 @@ impl CausalHiFTGenerator {
             *s = s.clamp(-self.cfg.audio_limit, self.cfg.audio_limit);
         }
 
-        // Genuine same-time-interval 4 ms Hann cross-fade over the 1-frame overlap region so
-        // chunk boundaries remain seamless without dropping or time-compressing samples.
+        // Genuine same-time-interval 4 ms Hann cross-fade over the committed/withheld boundary
+        // while withholding the full `conv_pre` right-lookahead before committing audio.
         if let Some(st) = stream_state {
             const FADE_SAMPLES: usize = 96; // 4 ms @ 24 kHz
-            if has_prev_overlap {
+            if !st.overlap_tail.is_empty() {
                 let prev_tail = std::mem::take(&mut st.overlap_tail);
                 let fade = FADE_SAMPLES.min(prev_tail.len()).min(wav.len());
                 for (i, &prev) in prev_tail.iter().enumerate().take(fade) {
@@ -410,9 +424,11 @@ impl CausalHiFTGenerator {
                 st.overlap_tail.clear();
                 st.overlap_mel.clear();
             } else {
-                st.overlap_mel = mel_t80[(n_frames - 1) * in_ch..n_frames * in_ch].to_vec();
-                let split = wav.len().saturating_sub(upsample_scale);
-                st.overlap_tail = wav.split_off(split);
+                st.overlap_mel = full_mel_tc[commit_frames * in_ch..].to_vec();
+                let commit_samples = (commit_frames * upsample_scale).min(wav.len());
+                let tail_end = (commit_samples + FADE_SAMPLES).min(wav.len());
+                st.overlap_tail = wav[commit_samples..tail_end].to_vec();
+                wav.truncate(commit_samples);
             }
         }
 

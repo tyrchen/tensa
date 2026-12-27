@@ -10,7 +10,6 @@
 
 use std::{
     collections::HashMap,
-    f64::consts::PI,
     fmt,
     sync::{Arc, Mutex},
 };
@@ -34,6 +33,7 @@ use crate::{
     gpu_hift_weights::{
         GpuResBlock, GpuStridedConv1d, StftLut, get_1d, get_2d, load_gpu_conv1d,
         load_gpu_conv1d_any, load_gpu_resblock, load_gpu_strided_conv1d,
+        prepare_nsf_phase_and_noise,
     },
     hift::HiFtStreamState,
     weights::WeightStore,
@@ -268,7 +268,13 @@ impl<B: Backend> GpuCausalHiFT<B> {
         mut stream_state: Option<&mut HiFtStreamState>,
     ) -> Result<Vec<f32>> {
         let in_ch = self.cfg.in_channels;
-        if n_frames == 0 || mel_tc.len() != n_frames * in_ch {
+        let prev_pending_frames = stream_state
+            .as_ref()
+            .filter(|st| st.overlap_mel.len().is_multiple_of(in_ch))
+            .map_or(0, |st| st.overlap_mel.len() / in_ch);
+        if mel_tc.len() != n_frames.saturating_mul(in_ch)
+            || (n_frames == 0 && (!finalize || prev_pending_frames == 0))
+        {
             return Err(CosyVoice3Error::validation(
                 "mel",
                 format!("expected [{n_frames}, {in_ch}], got len={}", mel_tc.len()),
@@ -277,32 +283,57 @@ impl<B: Backend> GpuCausalHiFT<B> {
 
         let upsample_prod: usize = self.cfg.upsample_rates.iter().product();
         let upsample_scale = upsample_prod * self.cfg.istft_hop_len;
-        let has_prev_overlap = stream_state.as_ref().is_some_and(|st| {
-            st.overlap_mel.len() == in_ch && st.overlap_tail.len() == upsample_scale
-        });
-        let total_frames = n_frames + usize::from(has_prev_overlap);
+        let lookahead = self.conv_pre.kernel_size().saturating_sub(1).max(2);
+        let total_frames = n_frames + prev_pending_frames;
+        let mut full_mel_tc = Vec::with_capacity(total_frames * in_ch);
+        if prev_pending_frames > 0
+            && let Some(st) = stream_state.as_ref()
+        {
+            full_mel_tc.extend_from_slice(&st.overlap_mel[..prev_pending_frames * in_ch]);
+        }
+        full_mel_tc.extend_from_slice(mel_tc);
+
+        if !finalize
+            && total_frames <= lookahead
+            && let Some(st) = stream_state
+        {
+            st.overlap_mel = full_mel_tc;
+            return Ok(Vec::new());
+        }
+
         let commit_frames = if stream_state.is_some() && !finalize {
-            total_frames.saturating_sub(1)
+            total_frames.saturating_sub(lookahead)
         } else {
             total_frames
         };
 
         let mut mel_ct = vec![0.0_f32; in_ch * total_frames];
-        if has_prev_overlap && let Some(st) = stream_state.as_ref() {
+        for t in 0..total_frames {
             for c in 0..in_ch {
-                mel_ct[c * total_frames] = st.overlap_mel[c];
-            }
-        }
-        let dst_offset = usize::from(has_prev_overlap);
-        for t in 0..n_frames {
-            for c in 0..in_ch {
-                mel_ct[c * total_frames + dst_offset + t] = mel_tc[t * in_ch + c];
+                mel_ct[c * total_frames + t] = full_mel_tc[t * in_ch + c];
             }
         }
 
-        // 1. GPU F0 predictor (5 causal convs + ELU in 1 batch) + exact FP64 classifier & phase
+        // Upload any existing streaming conv caches up front (shared by F0 predictor & vocoder).
+        let is_streaming = stream_state.is_some();
+        let mut prev_cache_bufs: HashMap<String, B::Buffer> = HashMap::new();
+        let mut next_cache_staging: Vec<(String, usize, B::Buffer)> = Vec::new();
+        if let Some(st) = stream_state.as_ref() {
+            for (k, vals) in &st.conv_caches {
+                prev_cache_bufs.insert(k.clone(), self.gpu.upload_f32(vals)?);
+            }
+        }
+
+        // 1. GPU F0 predictor (5 causal convs + ELU in 1 batch, preserving F0 conv caches)
         let b_mel = self.gpu.upload_f32(&mel_ct)?;
-        let f0_frames = self.predict_f0_gpu(&b_mel, total_frames)?;
+        let f0_frames = self.predict_f0_gpu(
+            &b_mel,
+            total_frames,
+            commit_frames,
+            is_streaming,
+            &prev_cache_bufs,
+            &mut next_cache_staging,
+        )?;
 
         // 2. GPU NSF harmonic excitation (`audio_infer_nsf_sine_source_f32`)
         let source_wav = self.generate_nsf_source_gpu(
@@ -350,17 +381,6 @@ impl<B: Backend> GpuCausalHiFT<B> {
         }
         let final_t = total_frames * upsample_prod + 1;
         let stft_ch = self.cfg.istft_n_fft + 2;
-
-        // Upload any existing streaming conv caches up front and allocate tiny staging buffers for
-        // next-chunk cache extraction inside the SAME single CommandBatch.
-        let mut prev_cache_bufs: HashMap<String, B::Buffer> = HashMap::new();
-        let mut next_cache_staging: Vec<(String, usize, B::Buffer)> = Vec::new();
-        if let Some(st) = stream_state.as_ref() {
-            for (k, vals) in &st.conv_caches {
-                prev_cache_bufs.insert(k.clone(), self.gpu.upload_f32(vals)?);
-            }
-        }
-
         let b_spec = self.gpu.alloc_host_f32(stft_ch * final_t)?;
 
         let need_arena = align_up(max_stage_elems * 4) * 6
@@ -396,7 +416,6 @@ impl<B: Backend> GpuCausalHiFT<B> {
         let col_slot = arena.reserve(HIFT_CONV_COL_SCRATCH_BYTES)?;
         let y_act_slot = arena.reserve(HIFT_CONV_Y_SCRATCH_BYTES)?;
 
-        let is_streaming = stream_state.is_some();
         let audio = self.gpu.audio();
         let mut batch = self.gpu.backend().begin_batch()?;
 
@@ -684,7 +703,7 @@ impl<B: Backend> GpuCausalHiFT<B> {
 
         if let Some(st) = stream_state {
             const FADE_SAMPLES: usize = 96; // 4 ms @ 24 kHz
-            if has_prev_overlap {
+            if !st.overlap_tail.is_empty() {
                 let prev_tail = std::mem::take(&mut st.overlap_tail);
                 let fade = FADE_SAMPLES.min(prev_tail.len()).min(wav.len());
                 for (i, &prev) in prev_tail.iter().enumerate().take(fade) {
@@ -698,9 +717,11 @@ impl<B: Backend> GpuCausalHiFT<B> {
                 st.overlap_tail.clear();
                 st.overlap_mel.clear();
             } else {
-                st.overlap_mel = mel_tc[(n_frames - 1) * in_ch..n_frames * in_ch].to_vec();
-                let split = wav.len().saturating_sub(upsample_scale);
-                st.overlap_tail = wav.split_off(split);
+                st.overlap_mel = full_mel_tc[commit_frames * in_ch..].to_vec();
+                let commit_samples = (commit_frames * upsample_scale).min(wav.len());
+                let tail_end = (commit_samples + FADE_SAMPLES).min(wav.len());
+                st.overlap_tail = wav[commit_samples..tail_end].to_vec();
+                wav.truncate(commit_samples);
             }
         }
 
@@ -880,13 +901,23 @@ impl<B: Backend> GpuCausalHiFT<B> {
         Ok(())
     }
 
-    fn predict_f0_gpu(&self, b_mel: &B::Buffer, n_frames: usize) -> Result<Vec<f64>> {
+    #[allow(clippy::too_many_arguments)]
+    fn predict_f0_gpu(
+        &self,
+        b_mel: &B::Buffer,
+        n_frames: usize,
+        commit_frames: usize,
+        is_streaming: bool,
+        prev_cache_bufs: &HashMap<String, B::Buffer>,
+        next_cache_staging: &mut Vec<(String, usize, B::Buffer)>,
+    ) -> Result<Vec<f64>> {
         let ch = self.cfg.base_channels;
         let elems = ch * n_frames;
         let buf_a = self.gpu.alloc_host_f32(elems)?;
         let buf_b = self.gpu.alloc_host_f32(elems)?;
         let audio = self.gpu.audio();
         let mut batch = self.gpu.backend().begin_batch()?;
+        let commit_len = commit_frames.min(n_frames);
         for (idx, layer) in self.f0_layers.iter().enumerate() {
             let right_pad = idx == 0;
             let (src, dst) = if idx == 0 {
@@ -896,9 +927,48 @@ impl<B: Backend> GpuCausalHiFT<B> {
             } else {
                 (buf_b.view(), buf_a.view())
             };
+            let need_cache = if right_pad {
+                0
+            } else {
+                layer.kernel_size().saturating_sub(1)
+            };
+            let cache_key = format!("f0.{idx}");
+            let prev_buf = if is_streaming && need_cache > 0 {
+                prev_cache_bufs
+                    .get(&cache_key)
+                    .filter(|b| b.len_bytes() >= layer.c_in() * need_cache * 4)
+            } else {
+                None
+            };
             layer.encode_f32(
-                &self.gpu, &mut batch, src, None, dst, n_frames, 1, right_pad,
+                &self.gpu,
+                &mut batch,
+                src,
+                prev_buf.map(|b| (b.view(), need_cache)),
+                dst,
+                n_frames,
+                1,
+                right_pad,
             )?;
+            if is_streaming && need_cache > 0 && commit_len > 0 {
+                let cache_elems = layer.c_in() * need_cache;
+                let dst_buf = self.gpu.alloc_host_f32(cache_elems)?;
+                audio.extract_conv_cache_f32(
+                    &mut batch,
+                    src,
+                    prev_buf.map_or_else(|| self.gpu.zero_view(), |b| b.view()),
+                    dst_buf.view(),
+                    AudioInferCacheExtractParams {
+                        c_in: layer.c_in() as u32,
+                        seq_len: n_frames as u32,
+                        commit_len: commit_len as u32,
+                        cache_len: need_cache as u32,
+                        has_prev: u32::from(prev_buf.is_some()),
+                        pad: 0,
+                    },
+                )?;
+                next_cache_staging.push((cache_key, cache_elems, dst_buf));
+            }
             audio.elem_act_f32(
                 &mut batch,
                 dst,
@@ -940,66 +1010,15 @@ impl<B: Backend> GpuCausalHiFT<B> {
         let n_frames = f0_frames.len();
         let n_harm = self.cfg.nb_harmonics + 1;
         let total = n_frames * upsample_scale;
-        let sr = f64::from(self.cfg.sampling_rate);
-
-        let mut phase = match &stream_state {
-            Some(st) if st.phase_cycles.len() == n_harm => st.phase_cycles.clone(),
-            _ => self.rand_ini.clone(),
-        };
-        let mut prng = stream_state
-            .as_ref()
-            .map_or(HiFtStreamState::INITIAL_PRNG_SEED, |st| st.prng_state);
-
-        // Compute per-frame starting phase in radians [n_frames, n_harm] in FP64 using the exact
-        // same linear F0 interpolation integral as CPU `hift.rs::generate_nsf_source`:
-        // sum_{sub=0..U-1} [f0_cur + (f0_next - f0_cur) * (sub / U)]
-        //   = U * f0_cur + (f0_next - f0_cur) * (U - 1) / 2.
-        let mut saved_phase = phase.clone();
-        let mut phase_rad = vec![0.0_f32; n_frames * n_harm];
-        let f0_f32: Vec<f32> = f0_frames.iter().map(|&v| v as f32).collect();
-        for (fr, &f0_cur) in f0_frames.iter().enumerate() {
-            if fr == commit_frames {
-                saved_phase.clone_from(&phase);
-            }
-            let f0_next = f0_frames[(fr + 1).min(n_frames.saturating_sub(1))];
-            let sum_f0 = (upsample_scale as f64) * f0_cur
-                + (f0_next - f0_cur) * ((upsample_scale.saturating_sub(1) as f64) * 0.5);
-            for h in 0..n_harm {
-                phase_rad[fr * n_harm + h] = (2.0 * PI * phase[h]) as f32;
-                let df = sum_f0 * ((h + 1) as f64) / sr;
-                phase[h] = (phase[h] + df).rem_euclid(1.0);
-            }
-        }
-        if commit_frames >= n_frames {
-            saved_phase = phase;
-        }
-
-        // Box-Muller Gaussian N(0, 1) excitation noise
-        let commit_noise_elems = commit_frames.min(n_frames) * upsample_scale * n_harm;
-        let mut saved_prng = prng;
-        let mut noise = vec![0.0_f32; total * n_harm];
-        let next_u = |state: &mut u64| -> f64 {
-            *state ^= *state >> 12;
-            *state ^= *state << 25;
-            *state ^= *state >> 27;
-            let bits = state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40;
-            ((bits as f64) + 1.0) / (f64::from(1u32 << 24) + 2.0)
-        };
-        for (idx, slot) in noise.iter_mut().enumerate() {
-            if idx == commit_noise_elems {
-                saved_prng = prng;
-            }
-            let u1 = next_u(&mut prng).max(1e-12);
-            let u2 = next_u(&mut prng);
-            *slot = ((-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()) as f32;
-        }
-        if commit_noise_elems >= noise.len() {
-            saved_prng = prng;
-        }
-        if let Some(st) = stream_state {
-            st.phase_cycles = saved_phase;
-            st.prng_state = saved_prng;
-        }
+        let (f0_f32, phase_rad, noise) = prepare_nsf_phase_and_noise(
+            f0_frames,
+            &self.rand_ini,
+            n_harm,
+            upsample_scale,
+            self.cfg.sampling_rate,
+            commit_frames,
+            stream_state,
+        );
 
         let bf0 = self.gpu.upload_f32(&f0_f32)?;
         let bp = self.gpu.upload_f32(&phase_rad)?;

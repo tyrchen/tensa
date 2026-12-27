@@ -340,7 +340,7 @@ fn call_card() -> impl IntoElement {
         ))
 }
 
-/// Saved voice picker sent in `session.update` (required when CosyVoice3 is the active talker).
+/// Saved voice picker sent in `session.update` (required when `CosyVoice3` is the active talker).
 fn voice_picker() -> impl IntoElement {
     view()
         .flex_col()
