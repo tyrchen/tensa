@@ -298,10 +298,13 @@ fn u16_slice_to_le_bytes(src: &[u16]) -> Vec<u8> {
 /// Offline Apache-2.0 converter: transforms an official `Inkling-2` safetensors checkpoint in
 /// `src_dir` into a self-contained `tensa-inkling2-q2-eora-v1` checkpoint in `dst_dir`.
 ///
-/// Copies `config.json`, `tokenizer.json` (if present), and `mtp.safetensors` (if present),
-/// atomically writes `model.safetensors` (via temp file + rename), and commits
-/// `requant_config.json` **last** (via temp file + rename) so partial failures never leave a
-/// directory that looks auto-detectable.
+/// Copies `config.json`, `tokenizer.json` (if present), `mtp.safetensors` (if present), and
+/// `vision.safetensors` (if present), atomically writes `model.safetensors` (via temp file +
+/// rename), and commits `requant_config.json` **last** (via temp file + rename) so partial
+/// failures never leave a directory that looks auto-detectable.
+///
+/// Rejects destination directories that alias `src_dir` (including via symlinks) before performing
+/// any filesystem writes so source checkpoint files can never be truncated in place.
 ///
 /// # Errors
 ///
@@ -312,6 +315,24 @@ pub fn save_requantized_checkpoint(
     dst_dir: &Path,
     rcfg: RequantConfig,
 ) -> Result<()> {
+    let canon_src = fs::canonicalize(src_dir).map_err(|source| Inkling2Error::Io {
+        path: src_dir.to_path_buf(),
+        source,
+    })?;
+    if dst_dir.exists() {
+        let canon_dst = fs::canonicalize(dst_dir).map_err(|source| Inkling2Error::Io {
+            path: dst_dir.to_path_buf(),
+            source,
+        })?;
+        if canon_dst == canon_src {
+            return Err(Inkling2Error::InvalidArgs(format!(
+                "requantization destination `{}` aliases source directory `{}`",
+                dst_dir.display(),
+                src_dir.display()
+            )));
+        }
+    }
+
     let full_cfg = Inkling2Config::load_from_dir(src_dir)?;
     let tc = &full_cfg.text_config;
     rcfg.validate(tc)?;
@@ -421,7 +442,25 @@ pub fn save_requantized_checkpoint(
         path: dst_dir.to_path_buf(),
         source,
     })?;
-    for file in ["config.json", "tokenizer.json", "mtp.safetensors"] {
+    let canon_dst = fs::canonicalize(dst_dir).map_err(|source| Inkling2Error::Io {
+        path: dst_dir.to_path_buf(),
+        source,
+    })?;
+    if canon_dst == canon_src {
+        return Err(Inkling2Error::InvalidArgs(format!(
+            "requantization destination `{}` aliases source directory `{}`",
+            dst_dir.display(),
+            src_dir.display()
+        )));
+    }
+    for file in [
+        "config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "mtp.safetensors",
+        "vision.safetensors",
+    ] {
         let src_f = src_dir.join(file);
         if src_f.is_file() {
             let dst_f = dst_dir.join(file);

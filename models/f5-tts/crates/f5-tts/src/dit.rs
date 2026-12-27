@@ -113,6 +113,33 @@ pub struct SampleProfile {
     pub steps: usize,
     /// Total sequence length (`ref_frames + gen_frames`).
     pub total_frames: usize,
+    /// Number of ODE steps where TeaCache reused the 22-block DiT residual.
+    pub tea_skipped: usize,
+    /// Number of tail ODE steps that ran `B=1` conditional-only (Tail CFG-Skip).
+    pub cfg_skipped: usize,
+}
+
+/// Optional inference-time ODE acceleration knobs for [`F5DiT::sample_mel_with_options`].
+#[derive(Debug, Clone, Copy)]
+pub struct SampleOptions {
+    /// Use `SWivid/F5-TTS` Empirically Pruned Step Sampling (EPSS) schedule.
+    pub use_epss: bool,
+    /// Number of final ODE steps to execute conditional-only (`B=1`, skipping the null CFG pass)
+    /// when `cfg_strength > 0`. Always preserves CFG on step 0. `0` disables.
+    pub cfg_skip_tail: usize,
+    /// TeaCache accumulated relative-L1 threshold on block-0 modulated hidden states (`0.0`
+    /// disables; typical fast range `0.08..=0.16`). Never skips the first or last ODE step.
+    pub tea_cache_thresh: f32,
+}
+
+impl Default for SampleOptions {
+    fn default() -> Self {
+        Self {
+            use_epss: true,
+            cfg_skip_tail: 0,
+            tea_cache_thresh: 0.0,
+        }
+    }
 }
 
 /// Official `SWivid/F5-TTS` Empirically Pruned Step Sampling (EPSS) schedule (`use_epss=True`),
@@ -153,6 +180,8 @@ pub fn epss_timesteps(n_steps: usize, use_epss: bool, sway_coef: f32) -> Vec<f32
 struct GroupedConv1d31<B: PrimBackend> {
     /// Channel-last grouped kernel `[dim, 31, g_dim]` matching `Tensor::grouped_conv1d_btc`.
     weight_dkg: Parameter<B>,
+    /// Optional reversible BF16 weight cache for [`F5DiT::prepare_for_eval`].
+    bf16_weight_dkg: Option<Tensor<B>>,
     bias: Parameter<B>, // [dim]
     groups: usize,
     g_dim: usize,
@@ -163,6 +192,7 @@ impl<B: PrimBackend> GroupedConv1d31<B> {
         let g_dim = dim / groups;
         Ok(Self {
             weight_dkg: Parameter::new(init::zeros(dev, [dim, 31, g_dim])?),
+            bf16_weight_dkg: None,
             bias: Parameter::new(init::zeros(dev, [dim])?),
             groups,
             g_dim,
@@ -175,8 +205,12 @@ impl<B: PrimBackend> GroupedConv1d31<B> {
                 || self.weight_dkg.var().requires_grad()
                 || self.bias.var().requires_grad());
         if !need_bwd {
+            let w_data = self
+                .bf16_weight_dkg
+                .clone()
+                .unwrap_or_else(|| self.weight_dkg.data());
             let y = x.data().grouped_conv1d_btc(
-                &self.weight_dkg.data(),
+                &w_data,
                 &self.bias.data(),
                 self.groups,
                 15,
@@ -379,14 +413,31 @@ impl<B: PrimBackend> DiTBlock<B> {
         mask_3d: Option<&Variable<B>>,
         attn_bias: Option<&Variable<B>>,
     ) -> Result<Variable<B>> {
+        let mod_all = self.attn_norm_linear.forward(t_silu)?; // [B, 6*D]
+        self.forward_with_mod(x, &mod_all, None, rope_cos, rope_sin, mask_3d, attn_bias)
+    }
+
+    fn forward_with_mod(
+        &self,
+        x: &Variable<B>,
+        mod_all: &Variable<B>,
+        pre_norm_attn: Option<&Variable<B>>,
+        rope_cos: &Tensor<B>,
+        rope_sin: &Tensor<B>,
+        mask_3d: Option<&Variable<B>>,
+        attn_bias: Option<&Variable<B>>,
+    ) -> Result<Variable<B>> {
         let dims = x.dims();
         let (bsz, seq_len) = (dims[0], dims[1]);
         let d = self.dim;
 
-        // 1. Fused adaLN-Zero modulation: 1 GEMM + 1 fused kernel (replaces 18 separate dispatches)
-        let mod_all = self.attn_norm_linear.forward(t_silu)?; // [B, 6*D]
-        let norm_x = layer_norm(x, None, None, 1e-6)?;
-        let norm = adaln_modulate(&norm_x, &mod_all, 0, d)?;
+        // 1. Fused adaLN-Zero modulation (reuses precomputed `mod_all` & optional block-0 norm)
+        let norm = if let Some(pre) = pre_norm_attn {
+            pre.clone()
+        } else {
+            let norm_x = layer_norm(x, None, None, 1e-6)?;
+            adaln_modulate(&norm_x, mod_all, 0, d)?
+        };
 
         // 2. QKV projections -> [B, S, H, Dh] zero-transpose layout
         let (q4, k4, v4) = if let Some(ref cache) = self.infer_cache {
@@ -422,10 +473,30 @@ impl<B: PrimBackend> DiTBlock<B> {
             (q, k, v)
         };
 
-        // 3. Single-kernel fused Interleaved RoPE on [B, S, H, Dh] + NAX FlashAttention-2
+        // 3. Single-kernel fused Interleaved RoPE on [B, S, H, Dh] + NAX FlashAttention-2 Uses
+        //    Metal 4 NAX BF16 FlashAttention-2 directly during BF16 inference when unmasked.
         let q = rope_interleaved_bshd(&q4, rope_cos, rope_sin)?;
         let k = rope_interleaved_bshd(&k4, rope_cos, rope_sin)?;
-        let y4 = sdpa_bshd(&q, &k, &v4, attn_bias, false, None)?;
+        let use_bf16_sdpa = !is_grad_enabled()
+            && attn_bias.is_none()
+            && self
+                .infer_cache
+                .as_ref()
+                .is_some_and(|c| c.qkv_weight.dtype() == DType::BF16)
+            && q.data()
+                .device()
+                .prim_ops()
+                .has_sdpa_bshd_nax_bf16(self.head_dim);
+        let y4 = if use_bf16_sdpa {
+            let scale = 1.0_f32 / (self.head_dim as f32).sqrt();
+            let q_bf16 = q.data().to_dtype(DType::BF16)?;
+            let k_bf16 = k.data().to_dtype(DType::BF16)?;
+            let v_bf16 = v4.data().to_dtype(DType::BF16)?;
+            let (o, _) = Tensor::sdpa_bshd_nax_fwd(&q_bf16, &k_bf16, &v_bf16, false, scale)?;
+            Variable::constant(o)
+        } else {
+            sdpa_bshd(&q, &k, &v4, attn_bias, false, None)?
+        };
         let y = y4.reshape([bsz, seq_len, d])?;
 
         let mut attn_out = if let Some(ref cache) = self.infer_cache
@@ -449,9 +520,9 @@ impl<B: PrimBackend> DiTBlock<B> {
         }
 
         // 4. Fused gated residual add + Fused LayerNorm + adaLN + Fused GELU-MLP
-        let x = gate_residual_add(x, &attn_out, &mod_all, 2 * d)?;
+        let x = gate_residual_add(x, &attn_out, mod_all, 2 * d)?;
         let norm_ff_base = layer_norm(&x, None, None, 1e-6)?;
-        let norm_ff = adaln_modulate(&norm_ff_base, &mod_all, 3 * d, 4 * d)?;
+        let norm_ff = adaln_modulate(&norm_ff_base, mod_all, 3 * d, 4 * d)?;
 
         let use_fused_mlp = (!self.ff0.has_lora() || self.ff0.is_merged())
             && (!self.ff2.has_lora() || self.ff2.is_merged())
@@ -475,7 +546,7 @@ impl<B: PrimBackend> DiTBlock<B> {
         } else {
             self.ff2.forward(&self.ff0.forward(&norm_ff)?.gelu()?)?
         };
-        Ok(gate_residual_add(&x, &ff_out, &mod_all, 5 * d)?)
+        Ok(gate_residual_add(&x, &ff_out, mod_all, 5 * d)?)
     }
 
     fn lora_named_parameters(&self, prefix: &str, out: &mut BTreeMap<String, Parameter<B>>) {
@@ -752,6 +823,30 @@ impl<B: PrimBackend> F5DiT<B> {
     pub fn prepare_for_inference(&mut self, use_bf16: bool) -> Result<()> {
         for blk in &mut self.blocks {
             blk.prepare_fused_inference(use_bf16, false)?;
+            if use_bf16 {
+                blk.attn_norm_linear
+                    .weight
+                    .set_data(blk.attn_norm_linear.weight.data().to_dtype(DType::BF16)?);
+            }
+        }
+        if use_bf16 {
+            self.conv_pos_0
+                .weight_dkg
+                .set_data(self.conv_pos_0.weight_dkg.data().to_dtype(DType::BF16)?);
+            self.conv_pos_0.bf16_weight_dkg = None;
+            self.conv_pos_2
+                .weight_dkg
+                .set_data(self.conv_pos_2.weight_dkg.data().to_dtype(DType::BF16)?);
+            self.conv_pos_2.bf16_weight_dkg = None;
+            self.input_proj
+                .weight
+                .set_data(self.input_proj.weight.data().to_dtype(DType::BF16)?);
+            self.norm_out_linear
+                .weight
+                .set_data(self.norm_out_linear.weight.data().to_dtype(DType::BF16)?);
+            self.proj_out
+                .weight
+                .set_data(self.proj_out.weight.data().to_dtype(DType::BF16)?);
         }
         Ok(())
     }
@@ -766,6 +861,12 @@ impl<B: PrimBackend> F5DiT<B> {
         for blk in &mut self.blocks {
             blk.prepare_fused_inference(use_bf16, true)?;
         }
+        if use_bf16 {
+            self.conv_pos_0.bf16_weight_dkg =
+                Some(self.conv_pos_0.weight_dkg.data().to_dtype(DType::BF16)?);
+            self.conv_pos_2.bf16_weight_dkg =
+                Some(self.conv_pos_2.weight_dkg.data().to_dtype(DType::BF16)?);
+        }
         Ok(())
     }
 
@@ -776,6 +877,8 @@ impl<B: PrimBackend> F5DiT<B> {
     /// Returns an error if called after destructive BF16 [`Self::prepare_for_inference`], or
     /// propagates GPU tensor errors.
     pub fn unmerge_for_training(&mut self) -> Result<()> {
+        self.conv_pos_0.bf16_weight_dkg = None;
+        self.conv_pos_2.bf16_weight_dkg = None;
         for blk in &mut self.blocks {
             blk.unmerge_inference()?;
         }
@@ -840,7 +943,15 @@ impl<B: PrimBackend> F5DiT<B> {
     /// Propagates file I/O or missing-key errors.
     pub fn load_lora(&self, dev: &Device<B>, path: &Path) -> Result<()> {
         let raw = fs::read(path)?;
-        let st = SafeTensors::deserialize(&raw)?;
+        self.load_lora_bytes(dev, &raw)
+    }
+
+    /// Loads LoRA adapter parameters directly from an in-memory safetensors byte slice.
+    ///
+    /// # Errors
+    /// Propagates safetensors deserialization or shape-mismatch errors.
+    pub fn load_lora_bytes(&self, dev: &Device<B>, raw: &[u8]) -> Result<()> {
+        let st = SafeTensors::deserialize(raw)?;
         let lora = self.lora_named_parameters();
         for (k, p) in lora {
             let expected = p.data().dims().to_vec();
@@ -1022,11 +1133,17 @@ impl<B: PrimBackend> F5DiT<B> {
 
             let (mut adaln_ms, mut qkv_ms, mut rope_ms, mut sdpa_ms, mut out_ms, mut mlp_ms) =
                 (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
-            for blk in &self.blocks {
+            // Precompute all 22 block modulations once (matching ODE sampling)
+            let pre_mods: Vec<Variable<B>> = self
+                .blocks
+                .iter()
+                .map(|blk| Ok(blk.attn_norm_linear.forward(&t_silu)?))
+                .collect::<Result<Vec<_>>>()?;
+            dev.flush()?;
+            for (blk, mod_all) in self.blocks.iter().zip(pre_mods.iter()) {
                 let ta = Instant::now();
-                let mod_all = blk.attn_norm_linear.forward(&t_silu)?;
                 let norm_x = layer_norm(&h, None, None, 1e-6)?;
-                let norm = adaln_modulate(&norm_x, &mod_all, 0, d)?;
+                let norm = adaln_modulate(&norm_x, mod_all, 0, d)?;
                 dev.flush()?;
                 adaln_ms += ta.elapsed().as_secs_f32() * 1000.0;
 
@@ -1081,7 +1198,25 @@ impl<B: PrimBackend> F5DiT<B> {
                 rope_ms += tr.elapsed().as_secs_f32() * 1000.0;
 
                 let ts = Instant::now();
-                let y4 = sdpa_bshd(&q, &k, &v4, None, false, None)?;
+                let use_bf16_sdpa = blk
+                    .infer_cache
+                    .as_ref()
+                    .is_some_and(|c| c.qkv_weight.dtype() == DType::BF16)
+                    && q.data()
+                        .device()
+                        .prim_ops()
+                        .has_sdpa_bshd_nax_bf16(blk.head_dim);
+                let y4 = if use_bf16_sdpa {
+                    let scale = 1.0_f32 / (blk.head_dim as f32).sqrt();
+                    let q_bf16 = q.data().to_dtype(DType::BF16)?;
+                    let k_bf16 = k.data().to_dtype(DType::BF16)?;
+                    let v_bf16 = v4.data().to_dtype(DType::BF16)?;
+                    let (o, _) =
+                        Tensor::sdpa_bshd_nax_fwd(&q_bf16, &k_bf16, &v_bf16, false, scale)?;
+                    Variable::constant(o)
+                } else {
+                    sdpa_bshd(&q, &k, &v4, None, false, None)?
+                };
                 dev.flush()?;
                 sdpa_ms += ts.elapsed().as_secs_f32() * 1000.0;
 
@@ -1103,9 +1238,9 @@ impl<B: PrimBackend> F5DiT<B> {
                 } else {
                     blk.to_out.forward(&y)?
                 };
-                let x_next = gate_residual_add(&h, &attn_out, &mod_all, 2 * d)?;
+                let x_next = gate_residual_add(&h, &attn_out, mod_all, 2 * d)?;
                 let norm_ff_base = layer_norm(&x_next, None, None, 1e-6)?;
-                let norm_ff = adaln_modulate(&norm_ff_base, &mod_all, 3 * d, 4 * d)?;
+                let norm_ff = adaln_modulate(&norm_ff_base, mod_all, 3 * d, 4 * d)?;
                 dev.flush()?;
                 out_ms += to.elapsed().as_secs_f32() * 1000.0;
 
@@ -1129,7 +1264,7 @@ impl<B: PrimBackend> F5DiT<B> {
                 } else {
                     blk.ff2.forward(&blk.ff0.forward(&norm_ff)?.gelu()?)?
                 };
-                h = gate_residual_add(&x_next, &ff_out, &mod_all, 5 * d)?;
+                h = gate_residual_add(&x_next, &ff_out, mod_all, 5 * d)?;
                 dev.flush()?;
                 mlp_ms += tm.elapsed().as_secs_f32() * 1000.0;
             }
@@ -1221,6 +1356,37 @@ impl<B: PrimBackend> F5DiT<B> {
         use_epss: bool,
         seed: u64,
     ) -> Result<(Variable<B>, SampleProfile)> {
+        self.sample_mel_with_options(
+            ref_mel,
+            full_text_ids,
+            total_duration,
+            n_steps,
+            cfg_strength,
+            sway_coef,
+            SampleOptions {
+                use_epss,
+                ..SampleOptions::default()
+            },
+            seed,
+        )
+    }
+
+    /// High-throughput ODE sampling supporting precomputed timestep modulations, Tail CFG-Skip,
+    /// and TeaCache residual reuse across smooth DiT steps.
+    ///
+    /// # Errors
+    /// Propagates tensor/autograd execution errors.
+    pub fn sample_mel_with_options(
+        &self,
+        ref_mel: &Tensor<B>,
+        full_text_ids: &[i32],
+        total_duration: usize,
+        n_steps: usize,
+        cfg_strength: f32,
+        sway_coef: f32,
+        opts: SampleOptions,
+        seed: u64,
+    ) -> Result<(Variable<B>, SampleProfile)> {
         no_grad(|| {
             let t_prep = Instant::now();
             let ref_dims = ref_mel.dims();
@@ -1252,26 +1418,31 @@ impl<B: PrimBackend> F5DiT<B> {
 
             let ids_batch = vec![full_text_ids.to_vec()];
             let text_cond = self.encode_text_embed(dev, &ids_batch, duration, false)?;
-            let text_uncond = self.encode_text_embed(dev, &ids_batch, duration, true)?;
-
             let use_cfg = cfg_strength > 1e-5;
-            let cond_pair = if use_cfg {
-                Some(Variable::cat(&[&cond_v, &zero_cond], 0)?)
+            let (cond_pair, text_pair) = if use_cfg {
+                let text_uncond = self.encode_text_embed(dev, &ids_batch, duration, true)?;
+                (
+                    Some(Variable::cat(&[&cond_v, &zero_cond], 0)?),
+                    Some(Variable::cat(&[&text_cond, &text_uncond], 0)?),
+                )
             } else {
-                None
-            };
-            let text_pair = if use_cfg {
-                Some(Variable::cat(&[&text_cond, &text_uncond], 0)?)
-            } else {
-                None
+                (None, None)
             };
 
-            // Precompute RoPE tables and ALL timestep embeddings ONCE outside the ODE loop
+            // Precompute RoPE tables, timestep embeddings, and ALL 22 blocks' `attn_norm_linear`
+            // modulations ONCE outside the ODE loop (16x less DRAM traffic for modulation weights).
             let (rope_cos, rope_sin) = self.rope_cos_sin(dev, duration)?;
-            let ts = epss_timesteps(n_steps, use_epss, sway_coef);
+            let ts = epss_timesteps(n_steps, opts.use_epss, sway_coef);
             let actual_steps = ts.len().saturating_sub(1);
             let step_t_vals: Vec<f32> = ts[..actual_steps].to_vec();
             let all_t_emb = self.time_embed.forward_scalars(dev, &step_t_vals)?;
+            let all_t_silu = all_t_emb.silu()?;
+            let pre_mods: Vec<Variable<B>> = self
+                .blocks
+                .iter()
+                .map(|blk| Ok(blk.attn_norm_linear.forward(&all_t_silu)?))
+                .collect::<Result<Vec<_>>>()?;
+            let pre_norm_out = self.norm_out_linear.forward(&all_t_silu)?;
 
             let mut rng = StdRng::seed_from_u64(seed);
             let y0 = sample_randn_vec(duration * self.cfg.mel_dim, &mut rng);
@@ -1283,22 +1454,142 @@ impl<B: PrimBackend> F5DiT<B> {
             let prep_ms = t_prep.elapsed().as_secs_f32() * 1000.0;
 
             let t_ode = Instant::now();
+            let mut prev_mod_inp0: Option<Tensor<B>> = None;
+            let mut prev_residual: Option<Tensor<B>> = None;
+            let mut prev_batch: usize = 0;
+            let mut accum_rel_l1 = 0.0_f32;
+            let mut tea_skipped = 0usize;
+            let mut cfg_skipped = 0usize;
+            let d = self.cfg.dim;
+
             for i in 0..actual_steps {
                 let dt = ts[i + 1] - ts[i];
                 if dt <= 1e-6 {
                     continue;
                 }
-                let t_one = all_t_emb.narrow(0, i, 1)?;
-                let v = if let (Some(cp), Some(tp)) = (cond_pair.as_ref(), text_pair.as_ref()) {
-                    let x_pair = Variable::cat(&[&x, &x], 0)?;
-                    let t_pair = Variable::cat(&[&t_one, &t_one], 0)?;
-                    let vp =
-                        self.forward_core(&x_pair, cp, tp, &t_pair, &rope_cos, &rope_sin, None)?;
+                let step_use_cfg = use_cfg && (i == 0 || i + opts.cfg_skip_tail < actual_steps);
+                if use_cfg && !step_use_cfg {
+                    cfg_skipped += 1;
+                }
+                let (x_in, c_in, txt_in, bsz) = if step_use_cfg
+                    && let (Some(cp), Some(tp)) = (cond_pair.as_ref(), text_pair.as_ref())
+                {
+                    (Variable::cat(&[&x, &x], 0)?, cp.clone(), tp.clone(), 2usize)
+                } else {
+                    (x.clone(), cond_v.clone(), text_cond.clone(), 1usize)
+                };
+
+                // Input projection + BF16 NAX ConvPositionEmbedding
+                let inp = Variable::cat(&[&x_in, &c_in, &txt_in], -1)?;
+                let x0 = self.input_proj.forward(&inp)?;
+                let mut pos_h = self.conv_pos_0.forward_maybe_mish(&x0, true)?;
+                pos_h = self.conv_pos_2.forward_maybe_mish(&pos_h, true)?;
+                let h_in = x0.add(&pos_h)?;
+
+                // Slice precomputed block-0 modulation (when depth > 0)
+                let m0 = if let Some(pm0) = pre_mods.first() {
+                    let m0_1 = pm0.narrow(0, i, 1)?;
+                    Some(if bsz == 2 {
+                        Variable::cat(&[&m0_1, &m0_1], 0)?
+                    } else {
+                        m0_1
+                    })
+                } else {
+                    None
+                };
+
+                // Optional TeaCache check on block-0 modulated input (never skip step 0 or last)
+                let allow_tea = opts.tea_cache_thresh > 0.0 && i > 0 && i + 1 < actual_steps;
+                let mut pre_norm_b0: Option<Variable<B>> = None;
+                let mut reused = false;
+                let h_out = if allow_tea && let Some(m0_ref) = m0.as_ref() {
+                    let norm_x0 = layer_norm(&h_in, None, None, 1e-6)?;
+                    let mod_inp0 = adaln_modulate(&norm_x0, m0_ref, 0, d)?;
+                    let reused_h = if prev_batch == bsz
+                        && let (Some(prev_m), Some(res)) =
+                            (prev_mod_inp0.as_ref(), prev_residual.as_ref())
+                    {
+                        let diff_mean =
+                            mod_inp0.data().sub(prev_m)?.abs()?.mean_all()?.item_f32()?;
+                        let base_mean = prev_m.abs()?.mean_all()?.item_f32()?.max(1e-6);
+                        let rel_l1 = diff_mean / base_mean;
+                        if accum_rel_l1 + rel_l1 < opts.tea_cache_thresh {
+                            accum_rel_l1 += rel_l1;
+                            prev_mod_inp0 = Some(mod_inp0.data().clone());
+                            tea_skipped += 1;
+                            reused = true;
+                            Some(Variable::constant(h_in.data().add(res)?))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(cached_h) = reused_h {
+                        cached_h
+                    } else {
+                        pre_norm_b0 = Some(mod_inp0);
+                        h_in.clone()
+                    }
+                } else {
+                    h_in.clone()
+                };
+
+                let h_final = if reused {
+                    h_out
+                } else {
+                    let mut h = h_in.clone();
+                    for (bi, blk) in self.blocks.iter().enumerate() {
+                        let mod_all = if bi == 0
+                            && let Some(m0_val) = m0.as_ref()
+                        {
+                            m0_val.clone()
+                        } else {
+                            let m1 = pre_mods[bi].narrow(0, i, 1)?;
+                            if bsz == 2 {
+                                Variable::cat(&[&m1, &m1], 0)?
+                            } else {
+                                m1
+                            }
+                        };
+                        let pre_n = if bi == 0 { pre_norm_b0.as_ref() } else { None };
+                        h = blk.forward_with_mod(
+                            &h, &mod_all, pre_n, &rope_cos, &rope_sin, None, None,
+                        )?;
+                    }
+                    if opts.tea_cache_thresh > 0.0
+                        && let Some(ref m0_ref) = m0
+                    {
+                        let mod_inp0_save = if let Some(pn) = pre_norm_b0 {
+                            pn.data().clone()
+                        } else {
+                            let norm_x0 = layer_norm(&h_in, None, None, 1e-6)?;
+                            adaln_modulate(&norm_x0, m0_ref, 0, d)?.data().clone()
+                        };
+                        prev_residual = Some(h.data().sub(h_in.data())?);
+                        prev_mod_inp0 = Some(mod_inp0_save);
+                        prev_batch = bsz;
+                        accum_rel_l1 = 0.0;
+                    }
+                    h
+                };
+
+                let mo_1 = pre_norm_out.narrow(0, i, 1)?;
+                let mod_out = if bsz == 2 {
+                    Variable::cat(&[&mo_1, &mo_1], 0)?
+                } else {
+                    mo_1
+                };
+                let h_ln = layer_norm(&h_final, None, None, 1e-6)?;
+                let h_norm = adaln_modulate(&h_ln, &mod_out, d, 0)?;
+                let vp = self.proj_out.forward(&h_norm)?;
+
+                let v = if step_use_cfg {
                     let pred = vp.narrow(0, 0, 1)?;
                     let null_pred = vp.narrow(0, 1, 1)?;
                     pred.add(&pred.sub(&null_pred)?.mul_scalar(cfg_strength)?)?
                 } else {
-                    self.forward_core(&x, &cond_v, &text_cond, &t_one, &rope_cos, &rope_sin, None)?
+                    vp
                 };
                 x = x.add(&v.mul_scalar(dt)?)?;
             }
@@ -1313,6 +1604,8 @@ impl<B: PrimBackend> F5DiT<B> {
                     ode_ms,
                     steps: actual_steps,
                     total_frames: duration,
+                    tea_skipped,
+                    cfg_skipped,
                 },
             ))
         })
@@ -1435,6 +1728,205 @@ impl<B: PrimBackend> F5DiT<B> {
             [bsz, seq_len, 1],
         )?);
         let diff_sq = v_pred.sub(&Variable::constant(flow))?.square()?;
+        let num = diff_sq.mul(&span_m3)?.sum_all()?;
+        let denom = span_m3
+            .sum_all()?
+            .clamp(1.0, f32::MAX)?
+            .mul_scalar(self.cfg.mel_dim as f32)?;
+        Ok(num.div(&denom)?)
+    }
+
+    /// Computes CFG-baked few-step trajectory distillation loss (`B=1` conditional student LoRA
+    /// matching `teacher_substeps` CFG-guided Euler sub-steps of a frozen `teacher` along the
+    /// target `student_steps` Sway/EPSS schedule).
+    ///
+    /// At inference time, the distilled LoRA runs with `steps = student_steps` and `cfg = 0.0`
+    /// (`B = 1` conditional only), cutting total NFEs by `4x-6x` (e.g. 6 NFEs vs 32 NFEs).
+    ///
+    /// # Errors
+    /// Propagates validation or GPU execution errors.
+    pub fn cfm_distill_loss(
+        &self,
+        teacher: &Self,
+        target_mel: &Tensor<B>,
+        raw_text_ids: &[Vec<i32>],
+        valid_lens: &[usize],
+        student_steps: usize,
+        teacher_substeps: usize,
+        teacher_cfg: f32,
+        sway_coef: f32,
+        use_epss: bool,
+        rng: &mut StdRng,
+    ) -> Result<Variable<B>> {
+        let dev = target_mel.device();
+        let dims = target_mel.dims();
+        if dims.len() != 3 || dims[0] == 0 || dims[1] == 0 || dims[2] != self.cfg.mel_dim {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "cfm_distill_loss expects target_mel [B, T, {}] with B,T > 0, got {dims:?}",
+                self.cfg.mel_dim
+            )));
+        }
+        let (bsz, seq_len) = (dims[0], dims[1]);
+        if raw_text_ids.len() != bsz || valid_lens.len() != bsz {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "batch size mismatch: target={bsz}, text={}, lens={}",
+                raw_text_ids.len(),
+                valid_lens.len()
+            )));
+        }
+        if student_steps == 0 || teacher_substeps == 0 {
+            return Err(AudioTrainError::InvalidArg(
+                "student_steps and teacher_substeps must be >= 1".into(),
+            ));
+        }
+        if !teacher_cfg.is_finite() || teacher_cfg < 0.0 {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "teacher_cfg must be finite and >= 0.0, got {teacher_cfg}"
+            )));
+        }
+        for (bi, &vlen) in valid_lens.iter().enumerate() {
+            if vlen == 0 || vlen > seq_len {
+                return Err(AudioTrainError::InvalidArg(format!(
+                    "valid_lens[{bi}]={vlen} must be in 1..={seq_len}"
+                )));
+            }
+        }
+
+        let mut valid_mask_v = vec![0.0_f32; bsz * seq_len];
+        let mut span_mask_v = vec![0.0_f32; bsz * seq_len];
+        let mut keep_cond_v = vec![0.0_f32; bsz * seq_len];
+        for (bi, &vl) in valid_lens.iter().enumerate() {
+            let frac: f32 = rng.random_range(0.7_f32..=1.0_f32);
+            let span_len = ((vl as f32 * frac) as usize).clamp(1, vl);
+            let start = if vl > span_len {
+                rng.random_range(0..=(vl - span_len))
+            } else {
+                0
+            };
+            let end = start + span_len;
+            for t in 0..vl {
+                valid_mask_v[bi * seq_len + t] = 1.0;
+                if t >= start && t < end {
+                    span_mask_v[bi * seq_len + t] = 1.0;
+                } else {
+                    keep_cond_v[bi * seq_len + t] = 1.0;
+                }
+            }
+        }
+
+        let kc = Tensor::from_slice_f32(dev, &keep_cond_v, [bsz, seq_len, 1])?;
+        let cond_t = target_mel.mul(&kc)?;
+
+        // Sample one student interval `[t_start, t_end]` on the exact inference Sway/EPSS schedule
+        // (shared across the micro-batch so teacher sub-steps run vectorized in lockstep).
+        let ts = epss_timesteps(student_steps, use_epss, sway_coef);
+        let n_intervals = ts.len().saturating_sub(1).max(1);
+        let k_idx = rng.random_range(0..n_intervals);
+        let t_start = ts[k_idx];
+        let t_end = ts[k_idx + 1];
+        let dt = (t_end - t_start).max(1e-4);
+        let sub_dt = dt / (teacher_substeps as f32);
+
+        let x0_v = sample_randn_vec(bsz * seq_len * self.cfg.mel_dim, rng);
+        let x0 = Tensor::from_slice_f32(dev, &x0_v, [bsz, seq_len, self.cfg.mel_dim])?;
+        let x_start = x0
+            .mul_scalar(1.0 - t_start)?
+            .add(&target_mel.mul_scalar(t_start)?)?;
+
+        let all_full = valid_lens.iter().all(|&vl| vl >= seq_len);
+        let valid_m = if all_full {
+            None
+        } else {
+            Some(Variable::constant(Tensor::from_slice_f32(
+                dev,
+                &valid_mask_v,
+                [bsz, seq_len],
+            )?))
+        };
+
+        // Frozen teacher executes `teacher_substeps` CFG-guided Euler steps from `t_start -> t_end`
+        let v_target = no_grad(|| -> Result<Tensor<B>> {
+            let zero_cond = Variable::constant(Tensor::zeros(
+                dev,
+                [bsz, seq_len, self.cfg.mel_dim],
+                DType::F32,
+            )?);
+            let cond_v = Variable::constant(cond_t.clone());
+            let t_text_cond = teacher.encode_text_embed(dev, raw_text_ids, seq_len, false)?;
+            let use_cfg = teacher_cfg > 1e-5;
+            let (cond_pair, text_pair, valid_pair) = if use_cfg {
+                let t_text_uncond = teacher.encode_text_embed(dev, raw_text_ids, seq_len, true)?;
+                let vp = match valid_m.as_ref() {
+                    Some(vm) => Some(Variable::cat(&[vm, vm], 0)?),
+                    None => None,
+                };
+                (
+                    Some(Variable::cat(&[&cond_v, &zero_cond], 0)?),
+                    Some(Variable::cat(&[&t_text_cond, &t_text_uncond], 0)?),
+                    vp,
+                )
+            } else {
+                (None, None, None)
+            };
+
+            let (rope_cos, rope_sin) = teacher.rope_cos_sin(dev, seq_len)?;
+            let mut x_cur = Variable::constant(x_start.clone());
+            for s in 0..teacher_substeps {
+                let t_sub = (t_start + (s as f32) * sub_dt).clamp(0.0, 1.0);
+                let v_step = if use_cfg
+                    && let (Some(cp), Some(tp)) = (cond_pair.as_ref(), text_pair.as_ref())
+                {
+                    let x_pair = Variable::cat(&[&x_cur, &x_cur], 0)?;
+                    let t_vals_2b = vec![t_sub; bsz * 2];
+                    let t_emb = teacher.time_embed.forward_scalars(dev, &t_vals_2b)?;
+                    let vp = teacher.forward_core(
+                        &x_pair,
+                        cp,
+                        tp,
+                        &t_emb,
+                        &rope_cos,
+                        &rope_sin,
+                        valid_pair.as_ref(),
+                    )?;
+                    let pred = vp.narrow(0, 0, bsz)?;
+                    let null_pred = vp.narrow(0, bsz, bsz)?;
+                    pred.add(&pred.sub(&null_pred)?.mul_scalar(teacher_cfg)?)?
+                } else {
+                    let t_vals_b = vec![t_sub; bsz];
+                    let t_emb = teacher.time_embed.forward_scalars(dev, &t_vals_b)?;
+                    teacher.forward_core(
+                        &x_cur,
+                        &cond_v,
+                        &t_text_cond,
+                        &t_emb,
+                        &rope_cos,
+                        &rope_sin,
+                        valid_m.as_ref(),
+                    )?
+                };
+                x_cur = x_cur.add(&v_step.mul_scalar(sub_dt)?)?;
+            }
+            let delta = x_cur.data().sub(&x_start)?;
+            Ok(delta.mul_scalar(1.0 / dt)?)
+        })?;
+
+        // Student runs a single conditional (`B = bsz`) forward pass at `t_start`
+        let student_text_emb = self.encode_text_embed(dev, raw_text_ids, seq_len, false)?;
+        let t_vals = vec![t_start; bsz];
+        let v_pred = self.forward_with_text_embed(
+            &Variable::constant(x_start),
+            &Variable::constant(cond_t),
+            &student_text_emb,
+            &t_vals,
+            valid_m.as_ref(),
+        )?;
+
+        let span_m3 = Variable::constant(Tensor::from_slice_f32(
+            dev,
+            &span_mask_v,
+            [bsz, seq_len, 1],
+        )?);
+        let diff_sq = v_pred.sub(&Variable::constant(v_target))?.square()?;
         let num = diff_sq.mul(&span_m3)?.sum_all()?;
         let denom = span_m3
             .sum_all()?
@@ -1679,6 +2171,83 @@ mod tests {
         assert!(
             model
                 .cfm_infill_loss(&short_mel, &[vec![1]], &[4], &mut rng)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_cfm_distill_loss_backward_and_validation() -> Result<()> {
+        let dev = Device::new(Arc::new(CpuContext::new()))?;
+        let cfg = F5Config {
+            dim: 32,
+            depth: 1,
+            heads: 2,
+            dim_head: 16,
+            ff_mult: 2,
+            text_dim: 16,
+            conv_layers: 1,
+            text_num_embeds: 64,
+            mel_dim: 8,
+        };
+        let lora = LoraConfig {
+            rank: 4,
+            alpha: 8.0,
+        };
+        let mut teacher = F5DiT::new(&dev, cfg.clone(), lora)?;
+        teacher.prepare_for_inference(false)?;
+        let student = F5DiT::new(&dev, cfg, lora)?;
+        let trainable = student.freeze_base_for_lora();
+
+        let mel = Tensor::rand_range(&dev, [1, 16, 8], -4.0, 0.0)?;
+        let mut rng = StdRng::seed_from_u64(11);
+        let loss = student.cfm_distill_loss(
+            &teacher,
+            &mel,
+            &[vec![1, 2, 3, 4]],
+            &[16],
+            6,
+            2,
+            2.0,
+            -1.0,
+            true,
+            &mut rng,
+        )?;
+        assert!(loss.data().item_f32()?.is_finite());
+        loss.backward()?;
+        assert!(trainable.iter().all(|p| p.grad().is_some()));
+
+        // Invalid hyperparameters must fail closed
+        assert!(
+            student
+                .cfm_distill_loss(
+                    &teacher,
+                    &mel,
+                    &[vec![1]],
+                    &[16],
+                    0,
+                    2,
+                    2.0,
+                    -1.0,
+                    true,
+                    &mut rng
+                )
+                .is_err()
+        );
+        assert!(
+            student
+                .cfm_distill_loss(
+                    &teacher,
+                    &mel,
+                    &[vec![1]],
+                    &[16],
+                    6,
+                    0,
+                    2.0,
+                    -1.0,
+                    true,
+                    &mut rng
+                )
                 .is_err()
         );
         Ok(())

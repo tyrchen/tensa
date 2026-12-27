@@ -729,6 +729,86 @@ fn test_rope_interleaved_grouped_conv1d_and_bf16_linear_parity() -> anyhow::Resu
                 "BF16 linear_nt_bias_gelu drift: {a} vs {bv}"
             );
         }
+
+        // 4. Native Metal 4 NAX BF16 GroupedConv1d (g_dim == 64, boundary + interior tiles + Mish
+        //    overflow guard) vs F32 Metal/CPU reference.
+        let (gb, gs, gd_full, g_groups, g_ks) = (2usize, 137usize, 128usize, 2usize, 15usize);
+        let g_gd = gd_full / g_groups; // 64
+        let mut gx_v: Vec<f32> = (0..(gb * gs * gd_full))
+            .map(|i| ((i as f32) * 0.037).sin() * 0.4)
+            .collect();
+        gx_v[0] = 80.0; // Mish softplus overflow guard test
+        let gw_v: Vec<f32> = (0..(gd_full * g_ks * g_gd))
+            .map(|i| ((i as f32) * 0.019).cos() * 0.08)
+            .collect();
+        let gb_v: Vec<f32> = (0..gd_full)
+            .map(|i| ((i as f32) * 0.03).sin() * 0.1)
+            .collect();
+        let m_gx = Tensor::from_slice_f32(&metal_dev, &gx_v, [gb, gs, gd_full])?;
+        let m_gw_f32 = Tensor::from_slice_f32(&metal_dev, &gw_v, [gd_full, g_ks, g_gd])?;
+        let m_gw_bf16 = m_gw_f32.to_dtype(tensa_core::DType::BF16)?;
+        let m_gb = Tensor::from_slice_f32(&metal_dev, &gb_v, [gd_full])?;
+        let g_ref = m_gx
+            .grouped_conv1d_btc(&m_gw_f32, &m_gb, g_groups, g_ks / 2, true)?
+            .to_vec_f32()?;
+        let g_bf16_out = m_gx
+            .grouped_conv1d_btc(&m_gw_bf16, &m_gb, g_groups, g_ks / 2, true)?
+            .to_vec_f32()?;
+        assert!(
+            g_bf16_out.iter().all(|v| v.is_finite()),
+            "BF16 NAX grouped_conv1d produced non-finite output"
+        );
+        for (idx, (a, bv)) in g_ref.iter().zip(g_bf16_out.iter()).enumerate() {
+            let tol = 3e-2_f32.max(a.abs() * 3e-2);
+            assert!(
+                (a - bv).abs() <= tol,
+                "BF16 NAX grouped_conv1d drift at {idx}: {a} vs {bv} (tol={tol})"
+            );
+        }
+
+        // 5. Native Metal 4 NAX BF16 FlashAttention-2 forward (`D = 64`) vs F32 NAX reference.
+        if metal_dev.prim_ops().has_sdpa_bshd_nax_bf16(64) {
+            let (sb, ss, sh, sd) = (2usize, 137usize, 4usize, 64usize);
+            let sq_v: Vec<f32> = (0..(sb * ss * sh * sd))
+                .map(|i| ((i as f32) * 0.023).sin() * 0.6)
+                .collect();
+            let sk_v: Vec<f32> = (0..(sb * ss * sh * sd))
+                .map(|i| ((i as f32) * 0.031).cos() * 0.6)
+                .collect();
+            let sv_v: Vec<f32> = (0..(sb * ss * sh * sd))
+                .map(|i| ((i as f32) * 0.017).sin() * 0.5)
+                .collect();
+            let mq = Tensor::from_slice_f32(&metal_dev, &sq_v, [sb, ss, sh, sd])?;
+            let mk = Tensor::from_slice_f32(&metal_dev, &sk_v, [sb, ss, sh, sd])?;
+            let mv = Tensor::from_slice_f32(&metal_dev, &sv_v, [sb, ss, sh, sd])?;
+            let scale = 1.0_f32 / (sd as f32).sqrt();
+            let (o_f32, lse_f32) = Tensor::sdpa_bshd_nax_fwd(&mq, &mk, &mv, false, scale)?;
+            let (o_bf16, lse_bf16) = Tensor::sdpa_bshd_nax_fwd(
+                &mq.to_dtype(tensa_core::DType::BF16)?,
+                &mk.to_dtype(tensa_core::DType::BF16)?,
+                &mv.to_dtype(tensa_core::DType::BF16)?,
+                false,
+                scale,
+            )?;
+            for (a, bv) in o_f32.to_vec_f32()?.iter().zip(o_bf16.to_vec_f32()?.iter()) {
+                assert!(bv.is_finite());
+                assert!(
+                    (a - bv).abs() < 2e-2,
+                    "BF16 NAX SDPA output drift: {a} vs {bv}"
+                );
+            }
+            for (a, bv) in lse_f32
+                .to_vec_f32()?
+                .iter()
+                .zip(lse_bf16.to_vec_f32()?.iter())
+            {
+                assert!(bv.is_finite());
+                assert!(
+                    (a - bv).abs() < 3e-2,
+                    "BF16 NAX SDPA lse drift: {a} vs {bv}"
+                );
+            }
+        }
     }
     Ok(())
 }

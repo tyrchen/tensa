@@ -17,18 +17,15 @@ use tensa_audio_train::{
     AudioTrainError, DefaultAudioBackend, Result, VOCOS_HOP, VOCOS_NMELS, Vocos24k,
     default_audio_device, utmos::Utmos22, verify, write_wav_24k,
 };
-use tensa_autograd::no_grad;
 use tensa_data::{Dataset, LanceAudioDataset, LanceWriteMode, MultimodalAudioRecord};
 use tensa_f5_tts::{
-    F5Config, F5DiT, F5Tokenizer, LoraConfig, MEL_LOG_FLOOR, SampleProfile, normalize_zh_numbers,
-    vocos_mel_f5,
+    F5Config, F5DiT, F5Tokenizer, LoraConfig, MEL_LOG_FLOOR, SampleOptions, TARGET_RMS, TARGET_SR,
+    linear_resample, load_wav_24k_normalized, normalize_ref_text, synthesize_f5_clip,
+    synthesize_f5_clip_with_options, vocos_mel_f5,
 };
 use tensa_optim::{AdamW, Optimizer, ParamGroup, clip_grad_norm};
-use tensa_tensor::{Device, PrimBackend, Tensor};
+use tensa_tensor::{Device, Tensor};
 use tracing::info;
-
-const TARGET_SR: u32 = 24_000;
-const TARGET_RMS: f32 = 0.1;
 
 fn parse_nonzero_usize(s: &str) -> std::result::Result<usize, String> {
     let v: usize = s
@@ -123,6 +120,12 @@ enum Command {
         /// Classifier-Free Guidance strength.
         #[arg(long, default_value_t = 2.0)]
         cfg: f32,
+        /// Number of final ODE steps to skip CFG (`B=1` conditional-only, `0` disables).
+        #[arg(long, default_value_t = 0)]
+        cfg_skip_tail: usize,
+        /// TeaCache relative-L1 threshold (`0.0` disables; typical fast range `0.08..=0.16`).
+        #[arg(long, default_value_t = 0.0)]
+        tea_cache_thresh: f32,
         /// Sway sampling coefficient (`-1.0` matches official F5-TTS default).
         #[arg(long, default_value_t = -1.0, allow_hyphen_values = true)]
         sway: f32,
@@ -213,6 +216,106 @@ enum Command {
         #[arg(long)]
         utmos: Option<PathBuf>,
         /// Optional initial LoRA weights to resume from.
+        #[arg(long)]
+        resume_lora: Option<PathBuf>,
+        /// RNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
+
+    /// Distills a CFG-baked few-step student LoRA (`student_steps` steps at `cfg=0.0`, `B=1`) from
+    /// a frozen BF16 teacher (`base + optional --teacher-lora`) over a Lance multimodal audio
+    /// dataset using multi-substep CFG trajectory matching.
+    DistillLora {
+        /// Path to `F5TTS_v1_Base/model_1250000.safetensors`.
+        #[arg(long)]
+        model: PathBuf,
+        /// Path to `F5TTS_v1_Base/vocab.txt`.
+        #[arg(long)]
+        vocab: PathBuf,
+        /// Path to `charactr/vocos-mel-24khz/model.safetensors`.
+        #[arg(long)]
+        vocos: PathBuf,
+        /// Optional teacher LoRA adapter (also used to initialize student LoRA when
+        /// `--resume-lora` is omitted).
+        #[arg(long)]
+        teacher_lora: Option<PathBuf>,
+        /// Path to Lance audio dataset directory (`*.lance`).
+        #[arg(long)]
+        lance: PathBuf,
+        /// Output directory for distilled student LoRA checkpoints and periodic eval audio.
+        #[arg(long)]
+        out_dir: PathBuf,
+        /// Optional comma-separated record ID prefixes to include (empty = all records).
+        #[arg(long, default_value = "")]
+        id_prefixes: String,
+        /// Minimum clip duration in seconds.
+        #[arg(long, default_value_t = 1.0)]
+        min_sec: f32,
+        /// Maximum clip duration in seconds.
+        #[arg(long, default_value_t = 10.0)]
+        max_sec: f32,
+        /// LoRA rank (must match `--teacher-lora` if initializing student from teacher).
+        #[arg(long, default_value_t = 16, value_parser = parse_nonzero_usize)]
+        rank: usize,
+        /// LoRA alpha.
+        #[arg(long, default_value_t = 32.0)]
+        alpha: f32,
+        /// Target student inference step count (`6` or `8` with `--epss`).
+        #[arg(long, default_value_t = 6, value_parser = parse_nonzero_usize)]
+        student_steps: usize,
+        /// Frozen teacher CFG Euler sub-steps executed per student interval (`2` or `3`).
+        #[arg(long, default_value_t = 3, value_parser = parse_nonzero_usize)]
+        teacher_substeps: usize,
+        /// Teacher CFG guidance strength baked into the student (`2.0` matches default F5-TTS).
+        #[arg(long, default_value_t = 2.0)]
+        teacher_cfg: f32,
+        /// Sway sampling coefficient matching inference (`-1.0`).
+        #[arg(long, default_value_t = -1.0, allow_hyphen_values = true)]
+        sway: f32,
+        /// Use official F5-TTS EPSS schedule.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        epss: bool,
+        /// Total optimizer steps.
+        #[arg(long, default_value_t = 400, value_parser = parse_nonzero_usize)]
+        steps: usize,
+        /// Micro-batch size.
+        #[arg(long, default_value_t = 2, value_parser = parse_nonzero_usize)]
+        batch_size: usize,
+        /// Gradient accumulation steps.
+        #[arg(long, default_value_t = 4, value_parser = parse_nonzero_usize)]
+        grad_accum: usize,
+        /// Peak learning rate.
+        #[arg(long, default_value_t = 1e-4)]
+        lr: f32,
+        /// Warmup steps.
+        #[arg(long, default_value_t = 30)]
+        warmup: usize,
+        /// AdamW weight decay.
+        #[arg(long, default_value_t = 0.01)]
+        weight_decay: f32,
+        /// Max global gradient norm.
+        #[arg(long, default_value_t = 1.0)]
+        grad_clip: f32,
+        /// Optional EMA decay for student LoRA weights (`0.0` disables EMA).
+        #[arg(long, default_value_t = 0.995)]
+        ema_decay: f32,
+        /// Checkpoint & evaluation interval in optimizer steps.
+        #[arg(long, default_value_t = 100)]
+        eval_every: usize,
+        /// Optional reference prompt WAV for periodic student eval rendering.
+        #[arg(long)]
+        ref_wav: Option<PathBuf>,
+        /// Transcript of `--ref-wav`.
+        #[arg(long, default_value = "")]
+        ref_text: String,
+        /// Optional eval JSON prompt manifest.
+        #[arg(long)]
+        eval_json: Option<PathBuf>,
+        /// Optional UTMOS22 checkpoint for periodic eval scoring.
+        #[arg(long)]
+        utmos: Option<PathBuf>,
+        /// Optional existing student LoRA checkpoint to resume from.
         #[arg(long)]
         resume_lora: Option<PathBuf>,
         /// RNG seed.
@@ -344,104 +447,6 @@ fn run_pack_lance(
         "Packed canonical 24 kHz Lance audio dataset"
     );
     Ok(())
-}
-
-fn linear_resample(samples: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
-    if src_sr == dst_sr || samples.is_empty() {
-        return samples.to_vec();
-    }
-    let ratio = f64::from(src_sr) / f64::from(dst_sr);
-    let out_len = ((samples.len() as f64) / ratio).round().max(1.0) as usize;
-    let last = samples.len() - 1;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let pos = (i as f64) * ratio;
-        let idx = (pos.floor() as usize).min(last);
-        let nxt = (idx + 1).min(last);
-        let frac = (pos - idx as f64) as f32;
-        out.push(samples[idx] * (1.0 - frac) + samples[nxt] * frac);
-    }
-    out
-}
-
-fn load_wav_24k_normalized(path: &Path) -> Result<(Vec<f32>, f32)> {
-    let (raw, sr) = verify::load_wav_mono(path)?;
-    let wav = linear_resample(&raw, sr, TARGET_SR);
-    let rms = (wav.iter().map(|&v| v * v).sum::<f32>() / wav.len().max(1) as f32).sqrt();
-    let scaled = if rms > 1e-6 && rms < TARGET_RMS {
-        let g = TARGET_RMS / rms;
-        wav.into_iter()
-            .map(|v| (v * g).clamp(-0.99, 0.99))
-            .collect()
-    } else {
-        wav
-    };
-    Ok((scaled, rms))
-}
-
-fn normalize_ref_text(ref_text: &str) -> String {
-    let trimmed = ref_text.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let last = trimmed.chars().last().unwrap_or(' ');
-    if matches!(last, '。' | '，' | '！' | '？' | '.' | ',' | '!' | '?') {
-        format!("{trimmed} ")
-    } else {
-        format!("{trimmed}. ")
-    }
-}
-
-fn compute_total_duration(
-    ref_frames: usize,
-    ref_text_clean: &str,
-    gen_text: &str,
-    speed: f32,
-) -> usize {
-    let ref_norm = normalize_zh_numbers(ref_text_clean);
-    let gen_norm = normalize_zh_numbers(gen_text.trim());
-    let ref_bytes = ref_norm.len().max(1) as f32;
-    let gen_bytes = gen_norm.len().max(1) as f32;
-    let spd = speed.clamp(0.5, 2.0);
-    let gen_frames = ((ref_frames as f32) / ref_bytes * gen_bytes / spd).round() as usize;
-    ref_frames + gen_frames.max(24)
-}
-
-fn synthesize_clip<B: PrimBackend>(
-    dev: &Device<B>,
-    model: &F5DiT<B>,
-    vocos: &Vocos24k<B>,
-    tok: &F5Tokenizer,
-    ref_mel: &Tensor<B>,
-    ref_text_clean: &str,
-    gen_text: &str,
-    steps: usize,
-    use_epss: bool,
-    cfg: f32,
-    sway: f32,
-    speed: f32,
-    seed: u64,
-) -> Result<(Vec<f32>, usize, SampleProfile, f32)> {
-    let ref_frames = ref_mel.dims()[1];
-    let full_text = format!("{ref_text_clean}{}", gen_text.trim());
-    let full_ids = tok.encode(&full_text);
-    let total_dur = compute_total_duration(ref_frames, ref_text_clean, gen_text, speed);
-    let (gen_mel, prof) = model.sample_mel_profiled(
-        ref_mel, &full_ids, total_dur, steps, cfg, sway, use_epss, seed,
-    )?;
-    let t_voc = Instant::now();
-    let wav_var = no_grad(|| vocos.forward(&gen_mel))?;
-    let mut wav = wav_var.data().to_vec_f32()?;
-    let vocos_ms = t_voc.elapsed().as_secs_f32() * 1000.0;
-    let peak = wav.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
-    if peak > 0.98 {
-        let g = 0.98 / peak;
-        for v in &mut wav {
-            *v *= g;
-        }
-    }
-    let _ = dev;
-    Ok((wav, gen_mel.dims()[1], prof, vocos_ms))
 }
 
 fn run_smoke_test(bench_seq: Option<usize>) -> Result<()> {
@@ -759,6 +764,8 @@ fn run_infer(
     steps: usize,
     use_epss: bool,
     cfg: f32,
+    cfg_skip_tail: usize,
+    tea_cache_thresh: f32,
     sway: f32,
     speed: f32,
     use_bf16: bool,
@@ -831,9 +838,14 @@ fn run_infer(
     let mut iqrs = Vec::new();
     let mut total_gen_s = 0.0_f32;
     let mut total_wall_s = 0.0_f32;
+    let sample_opts = SampleOptions {
+        use_epss,
+        cfg_skip_tail,
+        tea_cache_thresh,
+    };
     for (idx, p) in prompts.iter().enumerate() {
         let ct = Instant::now();
-        let (wav, gen_frames, prof, vocos_ms) = synthesize_clip(
+        let (wav, gen_frames, prof, vocos_ms) = synthesize_f5_clip_with_options(
             &dev,
             &model,
             &vocos,
@@ -842,10 +854,10 @@ fn run_infer(
             &ref_text_clean,
             &p.text,
             steps,
-            use_epss,
             cfg,
             sway,
             speed,
+            sample_opts,
             seed + idx as u64,
         )?;
         let wall_s = ct.elapsed().as_secs_f32();
@@ -1247,7 +1259,7 @@ fn run_train_lora(
                 fs::create_dir_all(&eval_dir)?;
                 let mut us = Vec::new();
                 for (pi, pr) in prompts.iter().enumerate() {
-                    let (wav, _, _, _) = synthesize_clip(
+                    let (wav, _, _, _) = synthesize_f5_clip(
                         &dev,
                         &model,
                         &vocos,
@@ -1279,6 +1291,376 @@ fn run_train_lora(
                         utmos_min = format_args!("{mn:.3}"),
                         dir = %eval_dir.display(),
                         "Saved LoRA eval samples"
+                    );
+                }
+            }
+
+            if !backup.is_empty() {
+                for (p, b) in trainable.iter().zip(backup) {
+                    p.set_data(b);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_distill_lora(
+    model_path: &Path,
+    vocab_path: &Path,
+    vocos_path: &Path,
+    teacher_lora: Option<&Path>,
+    lance_path: &Path,
+    out_dir: &Path,
+    id_prefixes: &str,
+    min_sec: f32,
+    max_sec: f32,
+    rank: usize,
+    alpha: f32,
+    student_steps: usize,
+    teacher_substeps: usize,
+    teacher_cfg: f32,
+    sway: f32,
+    use_epss: bool,
+    steps: usize,
+    batch_size: usize,
+    grad_accum: usize,
+    peak_lr: f32,
+    warmup: usize,
+    weight_decay: f32,
+    grad_clip: f32,
+    ema_decay: f32,
+    eval_every: usize,
+    ref_wav_path: Option<&Path>,
+    ref_text: &str,
+    eval_json: Option<&Path>,
+    utmos_path: Option<&Path>,
+    resume_lora: Option<&Path>,
+    seed: u64,
+) -> Result<()> {
+    validate_train_args(
+        min_sec,
+        max_sec,
+        rank,
+        alpha,
+        steps,
+        batch_size,
+        grad_accum,
+        peak_lr,
+        weight_decay,
+        grad_clip,
+        ema_decay,
+    )?;
+    if student_steps == 0 || teacher_substeps == 0 || !teacher_cfg.is_finite() || teacher_cfg < 0.0
+    {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "invalid distillation params: student_steps={student_steps}, \
+             teacher_substeps={teacher_substeps}, teacher_cfg={teacher_cfg}"
+        )));
+    }
+    fs::create_dir_all(out_dir)?;
+    let backend = default_audio_device()?;
+    let dev = Device::new(backend.clone())?;
+    let tok = F5Tokenizer::load(vocab_path)?;
+    let f5_cfg = F5Config {
+        text_num_embeds: tok.vocab_size(),
+        ..F5Config::default()
+    };
+    let lora_cfg = LoraConfig { rank, alpha };
+
+    // 1. Frozen BF16 NAX Teacher (~680 MB VRAM)
+    let mut teacher = F5DiT::load_hf(&dev, model_path, f5_cfg.clone(), lora_cfg)?;
+    if let Some(tl) = teacher_lora {
+        teacher.load_lora(&dev, tl)?;
+        info!(teacher_lora = %tl.display(), "Loaded teacher LoRA");
+    }
+    teacher.prepare_for_inference(true)?;
+    info!(
+        student_steps,
+        teacher_substeps, teacher_cfg, "Prepared frozen BF16 NAX teacher"
+    );
+
+    // 2. Trainable FP32 Student LoRA (warm-started from resume_lora or teacher_lora)
+    let mut student = F5DiT::load_hf(&dev, model_path, f5_cfg, lora_cfg)?;
+    if let Some(rp) = resume_lora {
+        student.load_lora(&dev, rp)?;
+        info!(resume = %rp.display(), "Resumed student LoRA");
+    } else if let Some(tl) = teacher_lora {
+        student.load_lora(&dev, tl)?;
+        info!(init = %tl.display(), "Warm-started student LoRA from teacher LoRA");
+    }
+
+    let vocos = Vocos24k::load_auto(&dev, vocos_path)?;
+    let utmos = match utmos_path {
+        Some(p) => Some(Utmos22::<DefaultAudioBackend>::load(backend.clone(), p)?),
+        None => None,
+    };
+
+    let lance_uri = lance_path.to_string_lossy();
+    let ds = LanceAudioDataset::open(lance_uri.as_ref()).map_err(|e| {
+        AudioTrainError::InvalidArg(format!("open Lance {}: {e}", lance_path.display()))
+    })?;
+    let prefixes: Vec<&str> = id_prefixes
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let min_frames = ((min_sec * TARGET_SR as f32) as usize) / VOCOS_HOP;
+    let max_frames = ((max_sec * TARGET_SR as f32) as usize) / VOCOS_HOP;
+
+    let mut items = Vec::new();
+    for i in 0..ds.len() {
+        let rec = ds
+            .get(i)
+            .map_err(|e| AudioTrainError::InvalidArg(format!("lance row {i}: {e}")))?;
+        if !prefixes.is_empty() && !prefixes.iter().any(|p| rec.id.starts_with(p)) {
+            continue;
+        }
+        let text = rec.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let sr = if rec.sample_rate == 0 {
+            TARGET_SR
+        } else {
+            rec.sample_rate
+        };
+        let wav = linear_resample(&rec.wav_to_f32(), sr, TARGET_SR);
+        let est_frames = wav.len() / VOCOS_HOP + 1;
+        if est_frames < min_frames || est_frames > max_frames || wav.len() <= 512 {
+            continue;
+        }
+        let rms = (wav.iter().map(|&v| v * v).sum::<f32>() / wav.len() as f32).sqrt();
+        let wav_norm: Vec<f32> = if rms > 1e-6 && rms < TARGET_RMS {
+            let g = TARGET_RMS / rms;
+            wav.into_iter()
+                .map(|v| (v * g).clamp(-0.99, 0.99))
+                .collect()
+        } else {
+            wav
+        };
+        let wav_t = Tensor::from_slice_f32(&dev, &wav_norm, [1, wav_norm.len()])?;
+        let mel_t = vocos_mel_f5(&vocos, &wav_t)?;
+        let frames = mel_t.dims()[1];
+        let mel = mel_t.to_vec_f32()?;
+        let text_ids = tok.encode(text);
+        if text_ids.is_empty() || text_ids.len() + 2 >= frames {
+            continue;
+        }
+        items.push(CachedItem {
+            mel,
+            frames,
+            text_ids,
+        });
+    }
+    if items.is_empty() {
+        return Err(AudioTrainError::InvalidArg(
+            "no valid clips after filtering Lance dataset for distillation".into(),
+        ));
+    }
+    info!(
+        clips = items.len(),
+        student_steps,
+        teacher_substeps,
+        teacher_cfg,
+        steps,
+        batch_size,
+        grad_accum,
+        "Cached Lance dataset for CFG-baked few-step F5-TTS LoRA distillation"
+    );
+
+    let trainable = student.freeze_base_for_lora();
+    let mut opt = AdamW::new(vec![ParamGroup::new(
+        trainable.clone(),
+        peak_lr,
+        weight_decay,
+    )]);
+    let mut ema_shadow: Vec<Tensor<DefaultAudioBackend>> = if ema_decay > 0.0 {
+        trainable.iter().map(|p| p.data().clone()).collect()
+    } else {
+        Vec::new()
+    };
+
+    let eval_ctx = match (ref_wav_path, eval_json) {
+        (Some(rp), Some(ep)) => {
+            let (rw, _) = load_wav_24k_normalized(rp)?;
+            let rt = Tensor::from_slice_f32(&dev, &rw, [1, rw.len()])?;
+            let rmel = vocos_mel_f5(&vocos, &rt)?;
+            let prompts = load_prompts(None, Some(ep.to_path_buf()))?;
+            Some((rmel, normalize_ref_text(ref_text), prompts))
+        }
+        _ => None,
+    };
+
+    items.sort_by_key(|it| it.frames);
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.shuffle(&mut rng);
+    let mut cursor = 0usize;
+    let t_start = Instant::now();
+    let mut ema_loss = 0.0_f32;
+
+    for step in 1..=steps {
+        let lr = cosine_lr(step - 1, steps, warmup, peak_lr);
+        opt.set_lr(lr);
+        opt.zero_grad();
+
+        let mut step_loss = 0.0_f32;
+        for _ in 0..grad_accum {
+            if cursor >= order.len() {
+                order.shuffle(&mut rng);
+                cursor = 0;
+            }
+            let anchor = order[cursor];
+            cursor += 1;
+            let mut batch_idx = Vec::with_capacity(batch_size);
+            batch_idx.push(anchor);
+            let lo = anchor.saturating_sub(12);
+            let hi = (anchor + 12).min(items.len() - 1);
+            for _ in 1..batch_size {
+                let pick = if hi > lo {
+                    let span = hi - lo + 1;
+                    let mut cand = lo + (cursor + batch_idx.len() * 7) % span;
+                    if cand == anchor && span > 1 {
+                        cand = lo + (cand - lo + 1) % span;
+                    }
+                    cand
+                } else {
+                    anchor
+                };
+                batch_idx.push(pick);
+            }
+            let max_t = batch_idx
+                .iter()
+                .map(|&i| items[i].frames)
+                .max()
+                .unwrap_or(16);
+            let mut mel_buf = vec![MEL_LOG_FLOOR; batch_size * max_t * VOCOS_NMELS];
+            let mut text_batch = Vec::with_capacity(batch_size);
+            let mut valid_lens = Vec::with_capacity(batch_size);
+            for (bi, &idx) in batch_idx.iter().enumerate() {
+                let it = &items[idx];
+                let dst = &mut mel_buf
+                    [bi * max_t * VOCOS_NMELS..bi * max_t * VOCOS_NMELS + it.frames * VOCOS_NMELS];
+                dst.copy_from_slice(&it.mel);
+                text_batch.push(it.text_ids.clone());
+                valid_lens.push(it.frames);
+            }
+            let target_mel =
+                Tensor::from_slice_f32(&dev, &mel_buf, [batch_size, max_t, VOCOS_NMELS])?;
+            let raw_loss = student.cfm_distill_loss(
+                &teacher,
+                &target_mel,
+                &text_batch,
+                &valid_lens,
+                student_steps,
+                teacher_substeps,
+                teacher_cfg,
+                sway,
+                use_epss,
+                &mut rng,
+            )?;
+            let scaled_loss = if grad_accum > 1 {
+                raw_loss.mul_scalar(1.0 / grad_accum as f32)?
+            } else {
+                raw_loss
+            };
+            step_loss += scaled_loss.data().item_f32()?;
+            scaled_loss.backward()?;
+        }
+
+        let gnorm = clip_grad_norm(&trainable, grad_clip)
+            .map_err(|e| AudioTrainError::InvalidArg(e.to_string()))?;
+        opt.step()
+            .map_err(|e| AudioTrainError::InvalidArg(e.to_string()))?;
+
+        if ema_decay > 0.0 {
+            let one_minus = 1.0 - ema_decay;
+            for (sh, p) in ema_shadow.iter_mut().zip(trainable.iter()) {
+                let updated = sh
+                    .mul_scalar(ema_decay)?
+                    .add(&p.data().mul_scalar(one_minus)?)?;
+                *sh = updated;
+            }
+        }
+        ema_loss = if step == 1 {
+            step_loss
+        } else {
+            0.95 * ema_loss + 0.05 * step_loss
+        };
+
+        if step == 1 || step % 10 == 0 || step == steps {
+            let ms = t_start.elapsed().as_secs_f32() * 1000.0 / step as f32;
+            info!(
+                step,
+                steps,
+                loss = format_args!("{step_loss:.4}"),
+                ema = format_args!("{ema_loss:.4}"),
+                gnorm = format_args!("{gnorm:.3}"),
+                lr = format_args!("{lr:.2e}"),
+                ms_per_step = format_args!("{ms:.0}"),
+                "F5-TTS Distill-LoRA step"
+            );
+        }
+
+        let is_final = step == steps;
+        let run_periodic = eval_every > 0 && step.is_multiple_of(eval_every);
+        let run_eval = eval_every > 0 && (run_periodic || is_final);
+        if run_periodic || is_final {
+            let backup: Vec<Tensor<DefaultAudioBackend>> = if !ema_shadow.is_empty() {
+                let prev = trainable.iter().map(|p| p.data().clone()).collect();
+                for (p, sh) in trainable.iter().zip(ema_shadow.iter()) {
+                    p.set_data(sh.clone());
+                }
+                prev
+            } else {
+                Vec::new()
+            };
+
+            let ckpt_path = out_dir.join(format!("distill_lora_step_{step:05}.safetensors"));
+            student.save_lora(&ckpt_path)?;
+            let latest_path = out_dir.join("distill_lora_latest.safetensors");
+            fs::copy(&ckpt_path, &latest_path)?;
+
+            if run_eval && let Some((ref rmel, ref rtxt, ref prompts)) = eval_ctx {
+                student.prepare_for_eval(true)?;
+                let eval_dir = out_dir.join(format!("eval_step_{step:05}"));
+                fs::create_dir_all(&eval_dir)?;
+                let mut us = Vec::new();
+                for (pi, pr) in prompts.iter().enumerate() {
+                    let (wav, _, _, _) = synthesize_f5_clip(
+                        &dev,
+                        &student,
+                        &vocos,
+                        &tok,
+                        rmel,
+                        rtxt,
+                        &pr.text,
+                        student_steps,
+                        use_epss,
+                        0.0, // CFG-baked B=1 fast student!
+                        sway,
+                        1.0,
+                        42 + pi as u64,
+                    )?;
+                    let wav_path = safe_eval_wav_path(&eval_dir, &pr.id)?;
+                    write_wav_24k(&wav_path, &wav)?;
+                    if let Some(ref m) = utmos {
+                        let w16 = verify::resample_to_16k(&wav, TARGET_SR)?;
+                        us.push(m.score_16k(&w16)?);
+                    }
+                }
+                student.unmerge_for_training()?;
+                if !us.is_empty() {
+                    let mu = us.iter().sum::<f32>() / us.len() as f32;
+                    let mn = us.iter().copied().fold(f32::MAX, f32::min);
+                    info!(
+                        step,
+                        student_steps,
+                        utmos_mean = format_args!("{mu:.3}"),
+                        utmos_min = format_args!("{mn:.3}"),
+                        dir = %eval_dir.display(),
+                        "Saved distilled few-step eval samples (cfg=0.0, B=1)"
                     );
                 }
             }
@@ -1325,6 +1707,8 @@ fn main() -> Result<()> {
             steps,
             epss,
             cfg,
+            cfg_skip_tail,
+            tea_cache_thresh,
             sway,
             speed,
             fp32,
@@ -1346,6 +1730,8 @@ fn main() -> Result<()> {
                 steps,
                 epss,
                 cfg,
+                cfg_skip_tail,
+                tea_cache_thresh,
                 sway,
                 speed,
                 !fp32,
@@ -1390,6 +1776,71 @@ fn main() -> Result<()> {
             max_sec,
             rank,
             alpha,
+            steps,
+            batch_size,
+            grad_accum,
+            lr,
+            warmup,
+            weight_decay,
+            grad_clip,
+            ema_decay,
+            eval_every,
+            ref_wav.as_deref(),
+            &ref_text,
+            eval_json.as_deref(),
+            utmos.as_deref(),
+            resume_lora.as_deref(),
+            seed,
+        ),
+        Command::DistillLora {
+            model,
+            vocab,
+            vocos,
+            teacher_lora,
+            lance,
+            out_dir,
+            id_prefixes,
+            min_sec,
+            max_sec,
+            rank,
+            alpha,
+            student_steps,
+            teacher_substeps,
+            teacher_cfg,
+            sway,
+            epss,
+            steps,
+            batch_size,
+            grad_accum,
+            lr,
+            warmup,
+            weight_decay,
+            grad_clip,
+            ema_decay,
+            eval_every,
+            ref_wav,
+            ref_text,
+            eval_json,
+            utmos,
+            resume_lora,
+            seed,
+        } => run_distill_lora(
+            &model,
+            &vocab,
+            &vocos,
+            teacher_lora.as_deref(),
+            &lance,
+            &out_dir,
+            &id_prefixes,
+            min_sec,
+            max_sec,
+            rank,
+            alpha,
+            student_steps,
+            teacher_substeps,
+            teacher_cfg,
+            sway,
+            epss,
             steps,
             batch_size,
             grad_accum,

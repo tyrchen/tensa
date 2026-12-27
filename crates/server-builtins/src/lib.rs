@@ -17,11 +17,15 @@ pub mod causal_lm;
     feature = "train"
 ))]
 pub mod chat_bridges;
+#[cfg(feature = "cosyvoice3")]
+pub mod cosyvoice3;
 #[cfg(feature = "decide")]
 pub mod decide;
 pub mod detectors;
 #[cfg(feature = "embed")]
 pub mod embed;
+#[cfg(feature = "f5tts")]
+pub mod f5tts;
 #[cfg(feature = "gemma4")]
 pub mod gemma4;
 #[cfg(feature = "hf_io")]

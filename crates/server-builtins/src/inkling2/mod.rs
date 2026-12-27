@@ -586,16 +586,16 @@ impl Inkling2Executor for OnDemandInkling2Executor {
         cancel: Arc<AtomicBool>,
     ) -> BoxFuture<'_, Result<GenerationResult, Inkling2ApiError>> {
         Box::pin(async move {
-            let _q = self.acquire_queue_slot()?;
-            let _permit = self
-                .gpu_sem
-                .acquire()
+            let q_guard = self.acquire_queue_slot()?;
+            let permit = Arc::clone(&self.gpu_sem)
+                .acquire_owned()
                 .await
                 .map_err(|_| Inkling2ApiError::service_unavailable("executor closed", 1))?;
-            let (_lease, model) = self.acquire_model(input.keep_alive).await?;
+            let (lease, model) = self.acquire_model(input.keep_alive).await?;
             let metrics = Arc::clone(&self.metrics);
             let started = Instant::now();
             tokio::task::spawn_blocking(move || {
+                let _hold = (q_guard, permit, lease);
                 let mut guard = model
                     .lock()
                     .map_err(|_| Inkling2ApiError::internal("Inkling-2 mutex poisoned"))?;
@@ -671,16 +671,16 @@ impl Inkling2Executor for OnDemandInkling2Executor {
         cancel: Arc<AtomicBool>,
     ) -> BoxFuture<'_, Result<GenerationResult, Inkling2ApiError>> {
         Box::pin(async move {
-            let _q = self.acquire_queue_slot()?;
-            let _permit = self
-                .gpu_sem
-                .acquire()
+            let q_guard = self.acquire_queue_slot()?;
+            let permit = Arc::clone(&self.gpu_sem)
+                .acquire_owned()
                 .await
                 .map_err(|_| Inkling2ApiError::service_unavailable("executor closed", 1))?;
-            let (_lease, model) = self.acquire_model(input.keep_alive).await?;
+            let (lease, model) = self.acquire_model(input.keep_alive).await?;
             let metrics = Arc::clone(&self.metrics);
             let started = Instant::now();
             tokio::task::spawn_blocking(move || {
+                let _hold = (q_guard, permit, lease);
                 let mut guard = model
                     .lock()
                     .map_err(|_| Inkling2ApiError::internal("Inkling-2 mutex poisoned"))?;
@@ -756,12 +756,12 @@ impl Inkling2Executor for OnDemandInkling2Executor {
         keep_alive: Option<Duration>,
     ) -> BoxFuture<'_, Result<usize, Inkling2ApiError>> {
         Box::pin(async move {
-            let _permit = self
-                .count_sem
-                .try_acquire()
+            let permit = Arc::clone(&self.count_sem)
+                .try_acquire_owned()
                 .map_err(|_| Inkling2ApiError::overloaded("token counter busy; retry shortly"))?;
-            let (_lease, tokenizer, vision_config) = self.acquire_tokenizer(keep_alive).await?;
+            let (lease, tokenizer, vision_config) = self.acquire_tokenizer(keep_alive).await?;
             tokio::task::spawn_blocking(move || {
+                let _hold = (permit, lease);
                 count_chat_tokens_with_vision(
                     &tokenizer,
                     vision_config.as_ref(),

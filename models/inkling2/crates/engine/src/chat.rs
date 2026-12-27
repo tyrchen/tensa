@@ -641,8 +641,14 @@ impl<B: Backend> Inkling2ChatModel<B> {
                     break;
                 }
                 let rem_gen = max_gen.saturating_sub(generated_ids.len() + 1);
-                // Final token of max_gen: emit directly without a redundant 48-layer forward pass
-                if rem_gen == 0 {
+                let cache_rem = self
+                    .cache
+                    .max_seq_len()
+                    .saturating_sub(self.cache.committed_len());
+                // Final token of max_gen or context capacity (e.g. after thinking-budget forced
+                // close injected control tokens): emit directly without forwarding into a full
+                // cache.
+                if rem_gen == 0 || cache_rem == 0 {
                     generated_ids.push(next_id);
                     if let Some(ref mut lb) = loop_breaker
                         && lb.push(next_id)
@@ -672,10 +678,7 @@ impl<B: Backend> Inkling2ChatModel<B> {
                     break;
                 }
 
-                let rem_ctx = self
-                    .cache
-                    .max_seq_len()
-                    .saturating_sub(self.cache.committed_len() + 1);
+                let rem_ctx = cache_rem.saturating_sub(1);
                 let max_head_draft = if mtp.is_official_dflare() {
                     mtp.config().block_size.saturating_sub(1)
                 } else {

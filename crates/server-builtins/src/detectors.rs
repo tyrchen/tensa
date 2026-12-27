@@ -39,6 +39,8 @@ pub fn all_detectors() -> Vec<Arc<dyn CheckpointDetector>> {
         Family::CohereAsr,
         Family::VoxCpm,
         Family::IndexTts,
+        Family::CosyVoice3,
+        Family::F5Tts,
         Family::AceMusic,
         Family::Ltx,
         Family::Wan,
@@ -96,6 +98,9 @@ fn detect_family(id: &str, dir: &Path) -> Option<Family> {
         ("coheretranscribe", Family::CohereAsr),
         ("voxcpm", Family::VoxCpm),
         ("indextts", Family::IndexTts),
+        ("funcosyvoice3", Family::CosyVoice3),
+        ("cosyvoice3", Family::CosyVoice3),
+        ("f5tts", Family::F5Tts),
         ("acemusic", Family::AceMusic),
         ("ltx", Family::Ltx),
         ("wan22", Family::Wan),
@@ -113,6 +118,7 @@ fn detect_family(id: &str, dir: &Path) -> Option<Family> {
         Some("inkling2_loop" | "inkling2_loop_text") => Some(Family::Inkling2),
         Some("qwen4" | "qwen4_moe" | "qwen4_text") => Some(Family::Qwen4),
         Some("qwen2" | "qwen3" | "llama") => Some(Family::CausalLm),
+        Some("cosyvoice3") => Some(Family::CosyVoice3),
         _ if name.starts_with("gemma4") => Some(Family::Gemma4),
         _ if name.starts_with("inkling2") => Some(Family::Inkling2),
         _ if name.starts_with("qwen4") => Some(Family::Qwen4),
@@ -141,6 +147,8 @@ fn family_spec(family: Family, id: &str, dir: &Path) -> Option<ModelSpec> {
         Family::CohereAsr => adapter!("asr", CohereAsr),
         Family::VoxCpm => adapter!("tts", VoxCpm),
         Family::IndexTts => adapter!("indextts", IndexTts),
+        Family::CosyVoice3 => adapter!("cosyvoice3", CosyVoice3),
+        Family::F5Tts => adapter!("f5tts", F5Tts),
         Family::AceMusic => adapter!("music", AceMusic),
         Family::Ltx => adapter!("video", Ltx),
         Family::Wan => adapter!("video", Wan),
@@ -194,6 +202,23 @@ fn family_complete(family: Family, dir: &Path) -> bool {
             .all(has),
         #[cfg(not(feature = "indextts"))]
         Family::IndexTts => false,
+        Family::CosyVoice3 => {
+            has("config.json")
+                && has("tokenizer.json")
+                && (has("model.safetensors")
+                    || (has("llm.safetensors")
+                        && has("flow.safetensors")
+                        && has("hift.safetensors")
+                        && has("campplus.safetensors")
+                        && has("speech_tokenizer_v3.safetensors")))
+        }
+        #[cfg(feature = "f5tts")]
+        Family::F5Tts => {
+            crate::f5tts::resolve_f5_checkpoint_files(dir).is_some()
+                && crate::f5tts::resolve_vocos_file(None).is_some()
+        }
+        #[cfg(not(feature = "f5tts"))]
+        Family::F5Tts => false,
         #[cfg(feature = "video")]
         Family::Ltx => {
             use tensa_ltx::pipeline::models::{DIT_DISTILLED_REL, GEMMA_REL, VIDEO_VAE_CONV_REL};

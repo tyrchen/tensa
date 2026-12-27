@@ -589,4 +589,180 @@ mod phase4_metal_tests {
             );
         }
     }
+
+    /// Regression test for PR #217 review findings:
+    /// 1. Rejects `dst_dir` aliasing `src_dir` (direct or via symlink) before writing anything so
+    ///    source checkpoint files are never truncated in place.
+    /// 2. Preserves `vision.safetensors` (alongside `tokenizer.json` and `mtp.safetensors`) in the
+    ///    converted requantized checkpoint directory.
+    #[test]
+    fn test_should_reject_aliasing_dst_and_preserve_vision_sidecar_in_requant_save() {
+        let dir = golden_dir();
+        if !dir.join("model.safetensors").exists() {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src_dir = tmp.path().join("src_ckpt");
+        let dst_dir = tmp.path().join("dst_ckpt");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+        std::fs::copy(dir.join("config.json"), src_dir.join("config.json")).expect("copy cfg");
+        std::fs::copy(
+            dir.join("model.safetensors"),
+            src_dir.join("model.safetensors"),
+        )
+        .expect("copy model");
+
+        let tok_bytes = b"{\"version\":\"1.0\"}";
+        let mtp_bytes = b"synthetic-mtp-sidecar-bytes";
+        let vis_bytes = b"synthetic-vision-sidecar-bytes";
+        std::fs::write(src_dir.join("tokenizer.json"), tok_bytes).expect("write tok");
+        std::fs::write(src_dir.join("mtp.safetensors"), mtp_bytes).expect("write mtp");
+        std::fs::write(src_dir.join("vision.safetensors"), vis_bytes).expect("write vision");
+        let orig_cfg = std::fs::read(src_dir.join("config.json")).expect("read cfg");
+
+        let mut rcfg = RequantConfig::q2_compact();
+        rcfg.group_size = 16;
+        rcfg.hadamard_block_size = 32;
+
+        // Direct self-alias MUST be rejected without truncating any source file
+        let direct_err = save_requantized_checkpoint(&src_dir, &src_dir, rcfg)
+            .expect_err("self-alias destination must fail");
+        assert!(
+            direct_err.to_string().contains("aliases source directory"),
+            "unexpected error: {direct_err}"
+        );
+        assert_eq!(
+            std::fs::read(src_dir.join("config.json")).expect("cfg"),
+            orig_cfg
+        );
+        assert_eq!(
+            std::fs::read(src_dir.join("vision.safetensors")).expect("vis"),
+            vis_bytes
+        );
+
+        // Symlink alias MUST also be rejected without truncating any source file
+        #[cfg(unix)]
+        {
+            let alias_dir = tmp.path().join("src_alias");
+            std::os::unix::fs::symlink(&src_dir, &alias_dir).expect("symlink");
+            let alias_err = save_requantized_checkpoint(&src_dir, &alias_dir, rcfg)
+                .expect_err("symlink-alias destination must fail");
+            assert!(
+                alias_err.to_string().contains("aliases source directory"),
+                "unexpected error: {alias_err}"
+            );
+            assert_eq!(
+                std::fs::read(src_dir.join("config.json")).expect("cfg"),
+                orig_cfg
+            );
+            assert_eq!(
+                std::fs::read(src_dir.join("tokenizer.json")).expect("tok"),
+                tok_bytes
+            );
+            assert_eq!(
+                std::fs::read(src_dir.join("mtp.safetensors")).expect("mtp"),
+                mtp_bytes
+            );
+            assert_eq!(
+                std::fs::read(src_dir.join("vision.safetensors")).expect("vis"),
+                vis_bytes
+            );
+        }
+
+        // Clean conversion to distinct destination MUST preserve vision & MTP sidecars
+        save_requantized_checkpoint(&src_dir, &dst_dir, rcfg).expect("save requant");
+        assert_eq!(
+            std::fs::read(dst_dir.join("vision.safetensors")).expect("dst vision"),
+            vis_bytes
+        );
+        assert_eq!(
+            std::fs::read(dst_dir.join("mtp.safetensors")).expect("dst mtp"),
+            mtp_bytes
+        );
+        assert_eq!(
+            std::fs::read(dst_dir.join("tokenizer.json")).expect("dst tok"),
+            tok_bytes
+        );
+    }
+
+    /// Regression test for PR #217 review finding: when MTP is active with a bounded
+    /// `thinking_budget` and injected forced-close control tokens fill the KV cache before
+    /// `generated_ids.len() == max_gen`, generation must finish cleanly with
+    /// `FinishReason::Length` instead of failing a cache-capacity check.
+    #[test]
+    fn test_should_finish_with_length_when_mtp_thinking_budget_exhausts_context_cache() {
+        let dir = golden_dir();
+        if !dir.join("model.safetensors").exists() {
+            return;
+        }
+        let dev = Arc::new(MetalContext::new().expect("MetalContext::new"));
+        let model = Inkling2Model::load_official(Arc::clone(&dev), &dir).expect("load model");
+        let tc = model.config().text_config.clone();
+        let mtp_cfg = synthetic_mtp_config(&tc);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        save_synthetic_mtp_safetensors(&tmp.path().join("mtp.safetensors"), &tc, &mtp_cfg, 123)
+            .expect("save mtp");
+        let mtp_head = Inkling2MtpHead::load_from_dir(dev.as_ref(), tmp.path(), &tc, &mtp_cfg)
+            .expect("load mtp");
+
+        // Build a tokenizer where `<|content_text|>` encodes to 3 separate tokens so injecting it
+        // consumes 3 cache positions while advancing `generated_ids.len()` by 0.
+        let mut vocab = serde_json::Map::new();
+        vocab.insert("<unk>".to_owned(), serde_json::json!(0));
+        for i in 1..tc.effective_vocab_size().saturating_sub(4) {
+            vocab.insert(format!("w{i}"), serde_json::json!(i));
+        }
+        let base = tc.effective_vocab_size() - 4;
+        vocab.insert("<|content".to_owned(), serde_json::json!(base));
+        vocab.insert("_text".to_owned(), serde_json::json!(base + 1));
+        vocab.insert("|>".to_owned(), serde_json::json!(base + 2));
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Split", "pattern": {"Regex": "<\\|content|_text|\\|>|\\S+"}, "behavior": "Isolated", "invert": false},
+            "post_processor": null,
+            "decoder": null,
+            "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "<unk>"}
+        })
+        .to_string();
+        let tok = Inkling2Tokenizer::from_bytes(tok_json.as_bytes()).expect("tok");
+        assert_eq!(
+            tok.encode(CTRL_TEXT, false).expect("enc ctrl").len(),
+            3,
+            "test requires 3-token CTRL_TEXT encoding"
+        );
+
+        let msgs = vec![ChatMessage::text(ChatRole::User, "w1 w2 w3")];
+        let prompt_len = tensa_inkling2::count_chat_tokens_with_tokenizer(
+            &tok,
+            &msgs,
+            &[],
+            ReasoningEffort::Low,
+        )
+        .expect("count prompt tokens");
+
+        // Exactly 6 free cache slots after prompt, thinking_budget = 1, max_tokens = 20:
+        // 1 thinking token + 3 injected CTRL_TEXT tokens + remaining tokens hit cache cap while
+        // `generated_ids.len() < max_gen`!
+        let mut chat = Inkling2ChatModel::from_parts(model, tok, prompt_len + 6, KvPrecision::Bf16)
+            .expect("chat")
+            .with_mtp(mtp_head);
+        let mut opts = GenerationOptions::default();
+        opts.max_tokens = 20;
+        opts.temperature = 0.0;
+        opts.reasoning_effort = ReasoningEffort::Low;
+        opts.thinking_budget = Some(1);
+        opts.loop_breaker = None;
+        let cancel = AtomicBool::new(false);
+
+        let res = chat
+            .generate_chat(SessionId::new(), &msgs, &[], &opts, &cancel, |_| {})
+            .expect("MTP thinking-budget cache exhaustion must finish cleanly, not error");
+        assert_eq!(res.finish_reason, FinishReason::Length);
+        assert!(res.completion_tokens > 0 && res.completion_tokens <= 6);
+    }
 }

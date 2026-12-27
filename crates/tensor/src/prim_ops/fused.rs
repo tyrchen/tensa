@@ -132,6 +132,9 @@ pub(crate) struct FusedOps<B: Backend> {
     pub(crate) sdpa_bshd_nax_fwd32_f32: Option<B::Kernel>,
     pub(crate) sdpa_bshd_nax_fwd64_f32: Option<B::Kernel>,
     pub(crate) sdpa_bshd_nax_fwd128_f32: Option<B::Kernel>,
+    pub(crate) sdpa_bshd_nax_fwd32_bf16: Option<B::Kernel>,
+    pub(crate) sdpa_bshd_nax_fwd64_bf16: Option<B::Kernel>,
+    pub(crate) sdpa_bshd_nax_fwd128_bf16: Option<B::Kernel>,
     pub(crate) sdpa_bshd_nax_bwd_dq32_f32: Option<B::Kernel>,
     pub(crate) sdpa_bshd_nax_bwd_dq64_f32: Option<B::Kernel>,
     pub(crate) sdpa_bshd_nax_bwd_dq128_f32: Option<B::Kernel>,
@@ -148,6 +151,7 @@ pub(crate) struct FusedOps<B: Backend> {
     pub(crate) gate_add_bwd_dmod_f32: B::Kernel,
     pub(crate) rope_interleaved_bshd_f32: B::Kernel,
     pub(crate) grouped_conv1d_f32: B::Kernel,
+    pub(crate) grouped_conv1d_nax64_bf16_f32: Option<B::Kernel>,
 }
 
 impl<B: Backend> FusedOps<B> {
@@ -170,6 +174,9 @@ impl<B: Backend> FusedOps<B> {
             sdpa_bshd_nax_fwd32_f32: lib.kernel("prim_sdpa_bshd_nax_fwd32_f32").ok(),
             sdpa_bshd_nax_fwd64_f32: lib.kernel("prim_sdpa_bshd_nax_fwd64_f32").ok(),
             sdpa_bshd_nax_fwd128_f32: lib.kernel("prim_sdpa_bshd_nax_fwd128_f32").ok(),
+            sdpa_bshd_nax_fwd32_bf16: lib.kernel("prim_sdpa_bshd_nax_fwd32_bf16").ok(),
+            sdpa_bshd_nax_fwd64_bf16: lib.kernel("prim_sdpa_bshd_nax_fwd64_bf16").ok(),
+            sdpa_bshd_nax_fwd128_bf16: lib.kernel("prim_sdpa_bshd_nax_fwd128_bf16").ok(),
             sdpa_bshd_nax_bwd_dq32_f32: lib.kernel("prim_sdpa_bshd_nax_bwd_dq32_f32").ok(),
             sdpa_bshd_nax_bwd_dq64_f32: lib.kernel("prim_sdpa_bshd_nax_bwd_dq64_f32").ok(),
             sdpa_bshd_nax_bwd_dq128_f32: lib.kernel("prim_sdpa_bshd_nax_bwd_dq128_f32").ok(),
@@ -186,6 +193,7 @@ impl<B: Backend> FusedOps<B> {
             gate_add_bwd_dmod_f32: lib.kernel("prim_gate_add_bwd_dmod_f32")?,
             rope_interleaved_bshd_f32: lib.kernel("prim_rope_interleaved_bshd_f32")?,
             grouped_conv1d_f32: lib.kernel("prim_grouped_conv1d_f32")?,
+            grouped_conv1d_nax64_bf16_f32: lib.kernel("prim_grouped_conv1d_nax64_bf16_f32").ok(),
         })
     }
 }
@@ -443,6 +451,22 @@ impl<B: Backend> PrimOps<B> {
                 lse.view()?,
                 *params,
             ),
+            QueuedPrim::SdpaBshdNaxFwdBf16 {
+                q,
+                k,
+                v,
+                o,
+                lse,
+                params,
+            } => self.encode_sdpa_bshd_nax_fwd_bf16(
+                cmd,
+                q.view()?,
+                k.view()?,
+                v.view()?,
+                o.view()?,
+                lse.view()?,
+                *params,
+            ),
             QueuedPrim::SdpaBshdNaxBwdDq {
                 q,
                 k,
@@ -607,6 +631,20 @@ impl<B: Backend> PrimOps<B> {
                 y,
                 params,
             } => self.encode_grouped_conv1d_f32(
+                cmd,
+                x.view()?,
+                w.view()?,
+                bias.view()?,
+                y.view()?,
+                *params,
+            ),
+            QueuedPrim::GroupedConv1dNax64Bf16 {
+                x,
+                w,
+                bias,
+                y,
+                params,
+            } => self.encode_grouped_conv1d_nax64_bf16_f32(
                 cmd,
                 x.view()?,
                 w.view()?,

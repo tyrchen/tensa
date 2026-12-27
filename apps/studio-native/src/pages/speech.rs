@@ -9,7 +9,10 @@ use nsh_core::prelude::*;
 
 use crate::{
     api::speech::{SavedVoice, TtsEngine, Voices},
-    store::speech::{self, ReferenceAudio, SpeechState, Stage, TONE_PRESETS, VoiceChoice},
+    store::speech::{
+        self, COSYVOICE3_STYLE_PRESETS, ReferenceAudio, SpeechState, Stage, TONE_PRESETS,
+        VoiceChoice,
+    },
     ui::{
         controls::{
             ghost_icon_button, ghost_row_button, primary_button, secondary_button, toggle_field,
@@ -27,11 +30,12 @@ use crate::{
 /// The page: the voice studio, or the recording studio that trains a voice.
 pub fn speech_page() -> impl IntoElement {
     speech::load();
-    // `IndexTTS` speaks in the first registered voice until another is chosen.
+    // `IndexTTS` and `CosyVoice3` speak in the first saved voice until another is chosen.
     effect(move || {
         speech::speech().with(|state| state.engine);
-        speech::voices().with(|voices| voices.indextts_voices.len());
+        speech::voices().with(|voices| (voices.indextts_voices.len(), voices.voices.len()));
         speech::set_default_index_voice();
+        speech::set_default_cosyvoice_voice();
     });
     let stage = speech::stage();
     view()
@@ -74,18 +78,32 @@ pub fn speech_page() -> impl IntoElement {
                             Stage::Clone,
                             Some(|| speech::voices().with(|voices| voices.voices.len())),
                         ))
-                        .child(stage_tab(
-                            "LoRA Recording Studio",
-                            IconName::Mic,
-                            stage,
-                            Stage::Record,
-                            None::<fn() -> usize>,
+                        .child(when(
+                            move || {
+                                speech::speech().with(|state| state.engine != TtsEngine::CosyVoice3)
+                            },
+                            move || {
+                                stage_tab(
+                                    "LoRA Recording Studio",
+                                    IconName::Mic,
+                                    stage,
+                                    Stage::Record,
+                                    None::<fn() -> usize>,
+                                )
+                            },
                         )),
                 )
                 .child(
-                    text("48 kHz Native Streaming · Apple AUNewTimePitch · CFG-Zero*")
-                        .text_xs()
-                        .text_color(palette::text_muted()),
+                    text(move || {
+                        SharedString::from(match speech::speech().with(|state| state.engine) {
+                            TtsEngine::CosyVoice3 => "Dialects, styles & live playback",
+                            TtsEngine::VoxCpm | TtsEngine::IndexTts => {
+                                "Fast live playback · High-fidelity voices"
+                            }
+                        })
+                    })
+                    .text_xs()
+                    .text_color(palette::text_muted()),
                 ),
         )
         .child(when(
@@ -119,6 +137,7 @@ fn speak_view(stage: Signal<Stage>) -> impl IntoElement {
         if engine.get() == TtsEngine::IndexTts {
             indextts_view().into_element()
         } else {
+            let show_cli = engine.get() != TtsEngine::CosyVoice3;
             view()
                 .flex_1()
                 .min_h_0()
@@ -131,7 +150,7 @@ fn speak_view(stage: Signal<Stage>) -> impl IntoElement {
                             .gap_4()
                             .p_5()
                             .child(synthesize_card())
-                            .child(output_audio(true))
+                            .child(output_audio(show_cli))
                             .child(clips()),
                     ),
                 )
@@ -694,14 +713,19 @@ fn header() -> impl IntoElement {
                         .child(
                             text(move || {
                                 SharedString::from(
-                                    if speech::speech().with(|state| state.engine)
-                                        == TtsEngine::IndexTts
-                                    {
-                                        "IndexTTS-2.5 · Director scripts [[emo=...]], DeepSeek \
-                                         pacing & live streaming audition"
-                                    } else {
-                                        "VoxCPM2 · 48 kHz streaming TTS, 3-step voice cloning & \
-                                         LoRA recording studio"
+                                    match speech::speech().with(|state| state.engine) {
+                                        TtsEngine::IndexTts => {
+                                            "IndexTTS-2.5 · Director scripts & fine-grained \
+                                             emotion control"
+                                        }
+                                        TtsEngine::CosyVoice3 => {
+                                            "Fun-CosyVoice 3.0 · Expressive speech, dialects & \
+                                             voice cloning"
+                                        }
+                                        TtsEngine::VoxCpm => {
+                                            "VoxCPM2 · Natural voices, instant cloning & voice \
+                                             training"
+                                        }
                                     },
                                 )
                             })
@@ -742,7 +766,7 @@ fn engine_switch() -> impl IntoElement {
                 .child(
                     icon()
                         .name(match engine {
-                            TtsEngine::VoxCpm => IconName::AudioLines,
+                            TtsEngine::VoxCpm | TtsEngine::CosyVoice3 => IconName::AudioLines,
                             TtsEngine::IndexTts => IconName::Sparkles,
                         })
                         .size(14.0)
@@ -1005,7 +1029,24 @@ fn vox_choose_voice(stage: Signal<Stage>) -> impl IntoElement {
                 ),
         )
         .child(cloned_voices())
-        .child(design_presets())
+        .child(when(
+            move || speech::speech().with(|state| state.engine != TtsEngine::CosyVoice3),
+            design_presets,
+        ))
+        .child(when(
+            move || speech::speech().with(|state| state.engine == TtsEngine::CosyVoice3),
+            || {
+                view()
+                    .flex_col()
+                    .gap_2()
+                    .child(reference_audio())
+                    .child(ghost_icon_button(
+                        IconName::Refresh,
+                        "Refresh the voices",
+                        speech::reload_voices,
+                    ))
+            },
+        ))
 }
 
 /// MY CLONED VOICES: each with a way to hear it, use it or drop it.
@@ -1416,25 +1457,30 @@ fn pitch_chip(label: &'static str, semitones: f32) -> impl IntoElement {
 
 /// The tone presets as chips, the one whose instruction fills the field lit.
 fn tone_chips() -> impl IntoElement {
+    let engine = computed(move || speech::speech().with(|state| state.engine));
     view()
         .flex_col()
         .gap_1p5()
-        .child(
+        .child(dynamic(move || {
+            let presets: &[(&str, &str, &str)] = if engine.get() == TtsEngine::CosyVoice3 {
+                &COSYVOICE3_STYLE_PRESETS
+            } else {
+                &TONE_PRESETS
+            };
             view()
                 .flex_row()
                 .flex_wrap()
                 .gap_1()
-                .children(TONE_PRESETS.iter().map(|(id, label, _)| {
+                .children(presets.iter().map(|(id, label, _)| {
+                    let id = *id;
                     chip(
                         label,
-                        {
-                            let id = *id;
-                            move || speech::speech().with(|state| state.tone == id)
-                        },
+                        move || speech::speech().with(|state| state.tone == id),
                         move || speech::pick_tone(id),
                     )
-                })),
-        )
+                }))
+                .into_element()
+        }))
         // The custom instruction, under the chips while `Custom…` is chosen.
         .child(when(
             move || speech::speech().with(|state| state.tone == "__custom__"),
@@ -1470,18 +1516,16 @@ fn advanced_settings() -> impl IntoElement {
                 .border_color(move || theme().border)
                 .bg(move || theme().card)
                 .child(
-                    text("Advanced Synthesis Settings")
+                    text("Advanced Settings")
                         .text_sm()
                         .text_color(move || theme().foreground),
                 )
                 .child(
                     text(move || {
-                        let steps = speech::speech().with(|state| state.steps.clone());
-                        let cfg = speech::speech().with(|state| state.cfg.clone());
                         if speech::speech().with(|state| state.advanced) {
                             "Hide".to_owned()
                         } else {
-                            format!("{steps} steps · CFG {cfg}")
+                            "Optional".to_owned()
                         }
                     })
                     .text_xs()
@@ -1562,7 +1606,10 @@ fn synthesize_card() -> impl IntoElement {
                     .text_color(move || theme().destructive)
             },
         ))
-        .child(chunk_actions())
+        .child(when(
+            move || speech::speech().with(|state| state.engine != TtsEngine::CosyVoice3),
+            chunk_actions,
+        ))
         .child(when(
             move || speech::speech().with(|state| state.engine == TtsEngine::IndexTts),
             cheatsheet,
@@ -2055,33 +2102,55 @@ fn cloned_list() -> impl IntoElement {
         },
     ))
 }
-/// The advanced knobs: the CFM's steps and scale, the sampling, the chunks.
+/// The advanced knobs: engine-appropriate optional tuning.
 fn advanced() -> impl IntoElement {
-    view()
-        .flex_col()
-        .gap_3()
-        .child(advanced_cfm())
-        .child(advanced_sampling())
-        .child(advanced_chunks())
-        .child(toggle_field(
-            "Auto chunk",
-            || speech::speech().with(|state| state.auto_chunk),
-            |on| speech::update(move |state| state.auto_chunk = on),
-        ))
-        .child(toggle_field(
-            "Trim silence of the reference clip",
-            || speech::speech().with(|state| state.trim_vad),
-            |on| speech::update(move |state| state.trim_vad = on),
-        ))
-        .child(toggle_field(
-            "CFG-Zero*",
-            || speech::speech().with(|state| state.cfg_zero_star),
-            |on| speech::update(move |state| state.cfg_zero_star = on),
-        ))
-        .child(when(
-            move || speech::speech().with(|state| state.engine == TtsEngine::IndexTts),
-            advanced_indextts,
-        ))
+    let engine = computed(move || speech::speech().with(|state| state.engine));
+    dynamic(move || {
+        if engine.get() == TtsEngine::CosyVoice3 {
+            view()
+                .flex_col()
+                .gap_3()
+                .child(knob_of(
+                    "Expressiveness",
+                    |state| state.cv3_top_k.clone(),
+                    |state, value| state.cv3_top_k = value,
+                    5.0,
+                    60.0,
+                    1.0,
+                    25.0,
+                    0,
+                ))
+                .child(seed_field())
+                .into_element()
+        } else {
+            view()
+                .flex_col()
+                .gap_3()
+                .child(advanced_cfm())
+                .child(advanced_sampling())
+                .child(advanced_chunks())
+                .child(toggle_field(
+                    "Auto chunk",
+                    || speech::speech().with(|state| state.auto_chunk),
+                    |on| speech::update(move |state| state.auto_chunk = on),
+                ))
+                .child(toggle_field(
+                    "Trim silence of the reference clip",
+                    || speech::speech().with(|state| state.trim_vad),
+                    |on| speech::update(move |state| state.trim_vad = on),
+                ))
+                .child(toggle_field(
+                    "CFG-Zero*",
+                    || speech::speech().with(|state| state.cfg_zero_star),
+                    |on| speech::update(move |state| state.cfg_zero_star = on),
+                ))
+                .child(when(
+                    move || speech::speech().with(|state| state.engine == TtsEngine::IndexTts),
+                    advanced_indextts,
+                ))
+                .into_element()
+        }
+    })
 }
 
 /// Two fields side by side, each bound to the page's state.

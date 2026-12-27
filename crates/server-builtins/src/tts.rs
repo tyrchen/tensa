@@ -357,6 +357,21 @@ pub fn build_tts_v1_router(state: TensaServerState) -> Router {
         .route("/audio/indextts/stream", post(handle_indextts_stream))
         .route("/audio/annotate", post(handle_indextts_annotate));
 
+    #[cfg(feature = "f5tts")]
+    let router = router
+        .route(
+            "/audio/f5tts/voices",
+            get(crate::f5tts::handle_list_f5tts_voices).post(crate::f5tts::handle_save_f5tts_voice),
+        )
+        .route(
+            "/audio/f5tts/voices/{name}",
+            axum::routing::delete(crate::f5tts::handle_delete_f5tts_voice),
+        )
+        .route(
+            "/audio/f5tts/voices/{name}/audio",
+            get(crate::f5tts::handle_get_f5tts_voice_audio),
+        );
+
     router.with_state(state)
 }
 
@@ -505,6 +520,21 @@ struct SpeechRequest {
     /// Optional explicit language hint (`zh`, `en`, `zh/en`, `yue`, `ja`, `es`, `ar`).
     #[serde(default, alias = "lang")]
     language: Option<String>,
+    /// Optional verbatim transcript matching `ref_audio_base64` for F5-TTS zero-shot cloning.
+    #[serde(default, alias = "ref_text")]
+    ref_text: Option<String>,
+    /// Optional Sway sampling coefficient for F5-TTS (default `-1.0`).
+    #[serde(default)]
+    sway: Option<f32>,
+    /// Enable official F5-TTS EPSS step schedule (default `true`).
+    #[serde(default, alias = "use_epss", alias = "epss")]
+    use_epss: Option<bool>,
+    /// Number of final F5-TTS ODE steps to skip CFG (`B=1` conditional-only, default `0`).
+    #[serde(default, alias = "cfg_skip_tail")]
+    cfg_skip_tail: Option<usize>,
+    /// TeaCache relative-L1 skip threshold for F5-TTS (`0.0` disables, typical `0.10..=0.16`).
+    #[serde(default, alias = "tea_cache_thresh")]
+    tea_cache_thresh: Option<f32>,
 }
 
 fn default_wav() -> String {
@@ -615,6 +645,135 @@ async fn handle_audio_speech(
         Err(resp) => return resp,
     };
 
+    #[cfg(feature = "f5tts")]
+    if let Some(loaded_f5) = lease.downcast_ref::<crate::f5tts::LoadedF5Tts>() {
+        let handle = loaded_f5.handle();
+        let format = req.response_format.trim().to_ascii_lowercase();
+        let inline_ref_text = req.ref_text.as_deref().or(req.prompt_text.as_deref());
+        let f5_params = crate::f5tts::F5SynthParams {
+            text,
+            voice: req.voice.as_deref(),
+            ref_wav: ref_wav.as_deref().or(prompt_wav.as_deref()),
+            ref_text: inline_ref_text,
+            steps: req.inference_timesteps.unwrap_or(16),
+            use_epss: req.use_epss.unwrap_or(true),
+            cfg: req.cfg_value.unwrap_or(2.0),
+            cfg_skip_tail: req.cfg_skip_tail.unwrap_or(0),
+            tea_cache_thresh: req.tea_cache_thresh.unwrap_or(0.0),
+            sway: req.sway.unwrap_or(-1.0),
+            speed: req.speed,
+            auto_chunk: req.auto_chunk.unwrap_or(true),
+            chunk_max_units: req.chunk_max_units.unwrap_or(0),
+            seed: req.seed.unwrap_or(42),
+            format: &format,
+        };
+        if req.stream {
+            let stream_rx = match crate::f5tts::synthesize_f5tts_stream(&handle, f5_params).await {
+                Ok(rx) => rx,
+                Err(err) => return api_error(StatusCode::BAD_REQUEST, "tts_failed", err),
+            };
+            let byte_stream = futures_util::stream::unfold(
+                (stream_rx, Some(lease)),
+                |(mut rx, lease_guard)| async move {
+                    match rx.recv().await {
+                        Some(crate::f5tts::F5StreamEvent::Chunk(samples)) => {
+                            let bytes = f32_pcm_to_s16le(&samples);
+                            Some((Ok::<_, std::io::Error>(bytes), (rx, lease_guard)))
+                        }
+                        Some(crate::f5tts::F5StreamEvent::Error(err)) => {
+                            drop(lease_guard);
+                            Some((Err(std::io::Error::other(err)), (rx, None)))
+                        }
+                        Some(crate::f5tts::F5StreamEvent::Done(_)) | None => {
+                            drop(lease_guard);
+                            None
+                        }
+                    }
+                },
+            )
+            .boxed();
+
+            let sr = tensa_f5_tts::TARGET_SR;
+            let mut resp = Response::new(Body::from_stream(byte_stream));
+            if let Ok(ct) =
+                HeaderValue::from_str(&format!("audio/pcm; rate={sr}; channels=1; format=s16le"))
+            {
+                resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+            }
+            if let Ok(sr_hdr) = HeaderValue::from_str(&sr.to_string()) {
+                resp.headers_mut().insert("x-audio-sample-rate", sr_hdr);
+            }
+            return resp;
+        }
+        let outcome = match crate::f5tts::synthesize_f5tts(&handle, f5_params).await {
+            Ok(out) => out,
+            Err(err) => return api_error(StatusCode::BAD_REQUEST, "tts_failed", err),
+        };
+        drop(lease);
+
+        let duration_ms = (outcome.stats.duration_secs * 1000.0).round() as u64;
+        let artifact_id = if outcome.ext == "wav" && req.save_artifact.unwrap_or(true) {
+            let preview: String = text.chars().take(120).collect();
+            let meta_json = serde_json::json!({
+                "engine": "f5tts",
+                "voice": req.voice,
+                "hasLora": outcome.stats.has_lora,
+                "steps": outcome.stats.steps,
+                "chunks": outcome.stats.chunks,
+                "cfg": req.cfg_value.unwrap_or(2.0),
+                "speed": req.speed,
+                "sampleRate": outcome.stats.sample_rate,
+                "durationSecs": outcome.stats.duration_secs,
+                "durationMs": duration_ms,
+                "rtf": outcome.stats.rtf,
+                "elapsedMs": outcome.stats.elapsed_ms,
+            });
+            state
+                .artifacts
+                .put_bytes_with_metadata(
+                    ModelCapability::Tts,
+                    &model_id,
+                    outcome.content_type,
+                    outcome.ext,
+                    &preview,
+                    &outcome.payload,
+                    Some(meta_json),
+                )
+                .await
+                .ok()
+                .map(|meta| meta.id)
+        } else {
+            None
+        };
+
+        let mut resp = (
+            [(header::CONTENT_TYPE, outcome.content_type)],
+            outcome.payload,
+        )
+            .into_response();
+        if let Ok(sr) = HeaderValue::from_str(&outcome.stats.sample_rate.to_string()) {
+            resp.headers_mut().insert("x-audio-sample-rate", sr);
+        }
+        if let Ok(dur) = HeaderValue::from_str(&duration_ms.to_string()) {
+            resp.headers_mut().insert("x-tensa-duration-ms", dur);
+        }
+        if let Ok(elapsed) = HeaderValue::from_str(&outcome.stats.elapsed_ms.to_string()) {
+            resp.headers_mut().insert("x-tensa-elapsed-ms", elapsed);
+        }
+        if let Ok(rtf) = HeaderValue::from_str(&format!("{:.3}", outcome.stats.rtf)) {
+            resp.headers_mut().insert("x-tensa-rtf", rtf);
+        }
+        if let Ok(chunks) = HeaderValue::from_str(&outcome.stats.chunks.to_string()) {
+            resp.headers_mut().insert("x-tensa-chunks", chunks);
+        }
+        if let Some(id) = artifact_id
+            && let Ok(val) = HeaderValue::from_str(&id)
+        {
+            resp.headers_mut().insert("x-tensa-artifact-id", val);
+        }
+        return resp;
+    }
+
     #[cfg(feature = "indextts")]
     if let Some(loaded_itts) = lease.downcast_ref::<crate::indextts::LoadedIndexTts>() {
         let engine = loaded_itts.engine();
@@ -690,6 +849,255 @@ async fn handle_audio_speech(
         }
         if let Ok(elapsed) = HeaderValue::from_str(&outcome.elapsed_ms.to_string()) {
             resp.headers_mut().insert("x-tensa-elapsed-ms", elapsed);
+        }
+        if let Some(id) = artifact_id
+            && let Ok(val) = HeaderValue::from_str(&id)
+        {
+            resp.headers_mut().insert("x-tensa-artifact-id", val);
+        }
+        return resp;
+    }
+
+    #[cfg(feature = "cosyvoice3")]
+    if let Some(loaded_cv3) = lease.downcast_ref::<crate::cosyvoice3::LoadedCosyVoice3>() {
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let handle = loaded_cv3.handle();
+        let voice_id = req
+            .voice
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let instruct = req
+            .instruct
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let sampling = req.top_k.map(|k| {
+            let mut s = tensa_cosyvoice3::config::SamplingConfig::default();
+            s.top_k = (k as usize).clamp(1, 256);
+            s
+        });
+        let mut ref_audio_bytes = ref_wav.or(prompt_wav);
+        let mut prompt_text = req.prompt_text.clone();
+        if ref_audio_bytes.is_none()
+            && let Some(ref vid) = voice_id
+            && let Some((wav, saved_prompt)) =
+                crate::cosyvoice3::load_voice_store_fallback(vid).await
+        {
+            ref_audio_bytes = Some(wav);
+            if prompt_text.is_none() {
+                prompt_text = saved_prompt;
+            }
+        }
+        let cv3_req = tensa_cosyvoice3::SynthesisRequest {
+            text: text.to_owned(),
+            voice_id,
+            ref_audio_bytes,
+            prompt_text,
+            instruct: instruct.clone(),
+            sampling,
+            seed: req.seed.unwrap_or(1986),
+        };
+        let sample_rate = handle.sample_rate();
+        let time_pitch = crate::cosyvoice3::CosyVoice3TimePitch {
+            speed: req.speed,
+            preserve_pitch: req.preserve_pitch,
+            pitch_semitones: req.pitch_semitones,
+        };
+
+        if req.stream {
+            let time_pitch_proc = match time_pitch.into_processor(sample_rate) {
+                Ok(tp) => tp,
+                Err(crate::cosyvoice3::CosyVoice3HttpError::BadRequest(err)) => {
+                    return api_error(StatusCode::BAD_REQUEST, "invalid_speed", err);
+                }
+                Err(crate::cosyvoice3::CosyVoice3HttpError::Internal(err)) => {
+                    return api_error(StatusCode::INTERNAL_SERVER_ERROR, "tts_failed", err);
+                }
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            let stream_rx = match handle.synthesize_stream(cv3_req, Arc::clone(&cancel)).await {
+                Ok(rx) => rx,
+                Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "tts_failed", err),
+            };
+            let cancel_guard = CancelOnDrop(cancel);
+            let byte_stream = futures_util::stream::unfold(
+                (
+                    stream_rx,
+                    Some(lease),
+                    cancel_guard,
+                    Some(time_pitch_proc),
+                    false,
+                ),
+                |(mut rx, lease_guard, cancel_guard, mut tp_opt, finished)| async move {
+                    if finished {
+                        return None;
+                    }
+                    match rx.recv().await {
+                        Some(tensa_cosyvoice3::StreamEvent::Chunk(chunk)) => {
+                            let bytes = if let Some(ref mut tp) = tp_opt
+                                && !tp.is_passthrough()
+                            {
+                                match tp.push(&chunk.samples) {
+                                    Ok(processed) => f32_pcm_to_s16le(&processed),
+                                    Err(err) => {
+                                        drop(lease_guard);
+                                        return Some((
+                                            Err(std::io::Error::other(err.to_string())),
+                                            (rx, None, cancel_guard, None, true),
+                                        ));
+                                    }
+                                }
+                            } else {
+                                f32_pcm_to_s16le(&chunk.samples)
+                            };
+                            Some((
+                                Ok::<_, std::io::Error>(bytes),
+                                (rx, lease_guard, cancel_guard, tp_opt, false),
+                            ))
+                        }
+                        Some(tensa_cosyvoice3::StreamEvent::Error(err)) => {
+                            drop(lease_guard);
+                            Some((
+                                Err(std::io::Error::other(err)),
+                                (rx, None, cancel_guard, None, true),
+                            ))
+                        }
+                        Some(tensa_cosyvoice3::StreamEvent::Done(_)) | None => {
+                            drop(lease_guard);
+                            if let Some(mut tp) = tp_opt.take()
+                                && !tp.is_passthrough()
+                            {
+                                match tp.finish() {
+                                    Ok(tail) if !tail.is_empty() => {
+                                        return Some((
+                                            Ok::<_, std::io::Error>(f32_pcm_to_s16le(&tail)),
+                                            (rx, None, cancel_guard, None, true),
+                                        ));
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) => {
+                                        return Some((
+                                            Err(std::io::Error::other(err.to_string())),
+                                            (rx, None, cancel_guard, None, true),
+                                        ));
+                                    }
+                                }
+                            }
+                            None
+                        }
+                        Some(_) => Some((
+                            Ok::<_, std::io::Error>(Vec::new()),
+                            (rx, lease_guard, cancel_guard, tp_opt, false),
+                        )),
+                    }
+                },
+            )
+            .boxed();
+
+            let mut resp = Response::new(Body::from_stream(byte_stream));
+            if let Ok(ct) = HeaderValue::from_str(&format!(
+                "audio/pcm; rate={sample_rate}; channels=1; format=s16le"
+            )) {
+                resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+            }
+            if let Ok(sr) = HeaderValue::from_str(&sample_rate.to_string()) {
+                resp.headers_mut().insert("x-audio-sample-rate", sr);
+            }
+            return resp;
+        }
+
+        let format = req.response_format.trim().to_ascii_lowercase();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
+        let outcome = match crate::cosyvoice3::synthesize_cosyvoice3(
+            &handle, cv3_req, &format, time_pitch, cancel,
+        )
+        .await
+        {
+            Ok(out) => out,
+            Err(crate::cosyvoice3::CosyVoice3HttpError::BadRequest(err)) => {
+                return api_error(StatusCode::BAD_REQUEST, "tts_failed", err);
+            }
+            Err(crate::cosyvoice3::CosyVoice3HttpError::Internal(err)) => {
+                return api_error(StatusCode::INTERNAL_SERVER_ERROR, "tts_failed", err);
+            }
+        };
+        let peak_mb = loaded_cv3.memory_bytes() / (1024 * 1024);
+        drop(lease);
+
+        let artifact_id = if outcome.ext == "wav" && req.save_artifact.unwrap_or(true) {
+            let preview: String = text.chars().take(120).collect();
+            let meta_json = serde_json::json!({
+                "engine": "cosyvoice3",
+                "voice": req.voice,
+                "instruct": instruct,
+                "speed": req.speed,
+                "pitchSemitones": req.pitch_semitones,
+                "sampleRate": outcome.sample_rate,
+                "durationMs": outcome.duration_ms,
+                "elapsedMs": outcome.elapsed_ms,
+                "rtf": outcome.rtf,
+                "speechTokens": outcome.speech_tokens,
+            });
+            state
+                .artifacts
+                .put_bytes_with_metadata(
+                    ModelCapability::Tts,
+                    &model_id,
+                    outcome.content_type,
+                    outcome.ext,
+                    &preview,
+                    &outcome.payload,
+                    Some(meta_json),
+                )
+                .await
+                .ok()
+                .map(|meta| meta.id)
+        } else {
+            None
+        };
+
+        let mut resp = (
+            [(header::CONTENT_TYPE, outcome.content_type)],
+            outcome.payload,
+        )
+            .into_response();
+        if let Ok(sr) = HeaderValue::from_str(&outcome.sample_rate.to_string()) {
+            resp.headers_mut().insert("x-audio-sample-rate", sr);
+        }
+        if let Ok(dur) = HeaderValue::from_str(&outcome.duration_ms.to_string()) {
+            resp.headers_mut().insert("x-tensa-duration-ms", dur);
+        }
+        if let Ok(elapsed) = HeaderValue::from_str(&outcome.elapsed_ms.to_string()) {
+            resp.headers_mut().insert("x-tensa-elapsed-ms", elapsed);
+        }
+        if let Ok(rtf) = HeaderValue::from_str(&format!("{:.3}", outcome.rtf)) {
+            resp.headers_mut().insert("x-cosyvoice3-rtf", rtf);
+        }
+        #[allow(clippy::cast_precision_loss)]
+        if let Ok(dur_s) =
+            HeaderValue::from_str(&format!("{:.2}", outcome.duration_ms as f64 / 1000.0))
+        {
+            resp.headers_mut()
+                .insert("x-cosyvoice3-duration-secs", dur_s);
+        }
+        if let Ok(toks) = HeaderValue::from_str(&outcome.speech_tokens.to_string()) {
+            resp.headers_mut().insert("x-cosyvoice3-tokens", toks);
+        }
+        if peak_mb > 0
+            && let Ok(peak) = HeaderValue::from_str(&peak_mb.to_string())
+        {
+            resp.headers_mut()
+                .insert("x-cosyvoice3-peak-memory-mb", peak);
         }
         if let Some(id) = artifact_id
             && let Ok(val) = HeaderValue::from_str(&id)
@@ -1699,7 +2107,8 @@ struct PresetVoiceDto {
 
 /// `GET /v1/audio/voices` — list built-in presets and saved cloned voice profiles in parallel
 /// without blocking Tokio worker threads.
-async fn handle_list_voices() -> impl IntoResponse {
+async fn handle_list_voices(State(state): State<TensaServerState>) -> impl IntoResponse {
+    let _ = &state;
     let presets: Vec<PresetVoiceDto> = BUILTIN_PRESETS
         .iter()
         .map(|p| PresetVoiceDto {
@@ -1719,15 +2128,22 @@ async fn handle_list_voices() -> impl IntoResponse {
             .unwrap_or_default()
     });
     #[cfg(feature = "indextts")]
-    let (saved_res, indextts_voices) =
-        tokio::join!(saved_fut, crate::indextts::list_indextts_voices());
+    let indextts_fut = crate::indextts::list_indextts_voices();
     #[cfg(not(feature = "indextts"))]
-    let (saved_res, indextts_voices): (_, Vec<serde_json::Value>) = (saved_fut.await, Vec::new());
+    let indextts_fut = async { Vec::<serde_json::Value>::new() };
+    #[cfg(feature = "f5tts")]
+    let f5tts_fut = crate::f5tts::list_f5tts_voices(&state);
+    #[cfg(not(feature = "f5tts"))]
+    let f5tts_fut = async { Vec::<serde_json::Value>::new() };
+
+    let (saved_res, indextts_voices, f5tts_voices) =
+        tokio::join!(saved_fut, indextts_fut, f5tts_fut);
     let saved = saved_res.unwrap_or_default();
     Json(serde_json::json!({
         "presets": presets,
         "voices": saved,
         "indexttsVoices": indextts_voices,
+        "f5ttsVoices": f5tts_voices,
     }))
 }
 
@@ -1785,7 +2201,8 @@ async fn handle_save_voice(Json(req): Json<SaveVoiceRequest>) -> Response {
                 err.to_string(),
             )
         })?;
-        store
+        let name_str = name.as_str().to_owned();
+        let meta = store
             .save(SaveVoiceInput {
                 name,
                 description: req.description,
@@ -1801,7 +2218,17 @@ async fn handle_save_voice(Json(req): Json<SaveVoiceRequest>) -> Response {
                     "voice_save_failed",
                     err.to_string(),
                 )
-            })
+            })?;
+        #[cfg(feature = "cosyvoice3")]
+        {
+            let cv3_file =
+                crate::cosyvoice3::default_voices_dir().join(format!("{name_str}.cv3_voice"));
+            if cv3_file.is_file() {
+                #[allow(clippy::disallowed_methods)]
+                let _ = std::fs::remove_file(cv3_file);
+            }
+        }
+        Ok(meta)
     })
     .await
     {
@@ -1838,7 +2265,17 @@ async fn handle_delete_voice(AxumPath(raw_name): AxumPath<String>) -> Response {
         })?;
         store
             .delete(&name)
-            .map_err(|err| (StatusCode::NOT_FOUND, "voice_not_found", err.to_string()))
+            .map_err(|err| (StatusCode::NOT_FOUND, "voice_not_found", err.to_string()))?;
+        #[cfg(feature = "cosyvoice3")]
+        {
+            let cv3_file = crate::cosyvoice3::default_voices_dir()
+                .join(format!("{}.cv3_voice", name.as_str()));
+            if cv3_file.is_file() {
+                #[allow(clippy::disallowed_methods)]
+                let _ = std::fs::remove_file(cv3_file);
+            }
+        }
+        Ok(())
     })
     .await
     {

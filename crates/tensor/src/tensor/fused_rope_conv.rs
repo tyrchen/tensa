@@ -124,10 +124,6 @@ impl<B: PrimBackend> Tensor<B> {
                 bias.dims()
             )));
         }
-        let x_c = ensure_f32_contiguous(self)?;
-        let w_c = ensure_f32_contiguous(weight_dkg)?;
-        let b_c = ensure_f32_contiguous(bias)?;
-        let y = Self::alloc_uninit(&self.device, [b, s, d], DType::F32)?;
         let params = GroupedConv1dParams {
             batch: to_u32(b, "batch")?,
             seq: to_u32(s, "seq")?,
@@ -138,6 +134,35 @@ impl<B: PrimBackend> Tensor<B> {
             pad: to_u32(pad, "pad")?,
             act_mish: u32::from(act_mish),
         };
+        let y = Self::alloc_uninit(&self.device, [b, s, d], DType::F32)?;
+        if weight_dkg.dtype() == DType::BF16
+            && gd == 64
+            && self.device.prim_ops().has_grouped_conv1d_nax64_bf16()
+        {
+            let x_bf16 = match self.dtype() {
+                DType::BF16 => self.contiguous()?,
+                DType::F32 | DType::F16 => self.to_dtype(DType::BF16)?.contiguous()?,
+                got => {
+                    return Err(TensorError::DType {
+                        expected: "F32, F16, or BF16",
+                        got,
+                    });
+                }
+            };
+            let w_bf16 = weight_dkg.contiguous()?;
+            let b_c = ensure_f32_contiguous(bias)?;
+            self.device.enqueue(QueuedPrim::GroupedConv1dNax64Bf16 {
+                x: Arc::clone(&x_bf16.storage),
+                w: Arc::clone(&w_bf16.storage),
+                bias: Arc::clone(&b_c.storage),
+                y: Arc::clone(&y.storage),
+                params,
+            })?;
+            return Ok(y);
+        }
+        let x_c = ensure_f32_contiguous(self)?;
+        let w_c = ensure_f32_contiguous(weight_dkg)?;
+        let b_c = ensure_f32_contiguous(bias)?;
         self.device.enqueue(QueuedPrim::GroupedConv1d {
             x: Arc::clone(&x_c.storage),
             w: Arc::clone(&w_c.storage),

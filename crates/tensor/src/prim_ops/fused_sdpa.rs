@@ -4,7 +4,7 @@
 
 use tensa_core::{Backend, KernelEncoder};
 
-use super::{PrimOps, SdpaParams};
+use super::{GroupedConv1dParams, PrimOps, SdpaParams};
 use crate::error::{Result, TensorError};
 
 impl<B: Backend> PrimOps<B> {
@@ -327,6 +327,92 @@ impl<B: Backend> PrimOps<B> {
         cmd.set_buffer(7, dv)?;
         cmd.set_bytes(8, &params)?;
         cmd.dispatch_threadgroups((gx, gy, 1), (128, 1, 1))?;
+        Ok(())
+    }
+
+    /// Returns `true` when this backend provides Metal 4 NAX BF16 `[B, S, H, D]` FlashAttention-2
+    /// forward for `head_dim` (`32`, `64`, or `128`).
+    #[must_use]
+    pub const fn has_sdpa_bshd_nax_bf16(&self, head_dim: usize) -> bool {
+        match head_dim {
+            32 => self.fused.sdpa_bshd_nax_fwd32_bf16.is_some(),
+            64 => self.fused.sdpa_bshd_nax_fwd64_bf16.is_some(),
+            128 => self.fused.sdpa_bshd_nax_fwd128_bf16.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when this backend provides Metal 4 NAX BF16 `GroupedConv1d` (`g_dim == 64`).
+    #[must_use]
+    pub const fn has_grouped_conv1d_nax64_bf16(&self) -> bool {
+        self.fused.grouped_conv1d_nax64_bf16_f32.is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_sdpa_bshd_nax_fwd_bf16(
+        &self,
+        cmd: &mut B::Batch,
+        q: B::View<'_>,
+        k: B::View<'_>,
+        v: B::View<'_>,
+        o: B::View<'_>,
+        lse: B::View<'_>,
+        params: SdpaParams,
+    ) -> Result<()> {
+        let kernel = match params.d {
+            32 => self.fused.sdpa_bshd_nax_fwd32_bf16.as_ref(),
+            64 => self.fused.sdpa_bshd_nax_fwd64_bf16.as_ref(),
+            128 => self.fused.sdpa_bshd_nax_fwd128_bf16.as_ref(),
+            _ => None,
+        };
+        let Some(kernel) = kernel else {
+            return Err(TensorError::InvalidArg(
+                "prim_sdpa_bshd_nax_fwd_bf16 unavailable on this backend".to_owned(),
+            ));
+        };
+        let gx = (params.s_q as usize).div_ceil(32);
+        let gy = (params.batch as usize) * (params.h_q as usize);
+        if gx == 0 || gy == 0 {
+            return Ok(());
+        }
+        cmd.set_kernel(kernel)?;
+        cmd.set_buffer(0, q)?;
+        cmd.set_buffer(1, k)?;
+        cmd.set_buffer(2, v)?;
+        cmd.set_buffer(3, o)?;
+        cmd.set_buffer(4, lse)?;
+        cmd.set_bytes(5, &params)?;
+        cmd.dispatch_threadgroups((gx, gy, 1), (128, 1, 1))?;
+        Ok(())
+    }
+
+    pub(crate) fn encode_grouped_conv1d_nax64_bf16_f32(
+        &self,
+        cmd: &mut B::Batch,
+        x: B::View<'_>,
+        w: B::View<'_>,
+        bias: B::View<'_>,
+        y: B::View<'_>,
+        params: GroupedConv1dParams,
+    ) -> Result<()> {
+        let Some(ref kernel) = self.fused.grouped_conv1d_nax64_bf16_f32 else {
+            return Err(TensorError::InvalidArg(
+                "prim_grouped_conv1d_nax64_bf16_f32 unavailable on this backend".to_owned(),
+            ));
+        };
+        let gx = (params.seq as usize).div_ceil(64);
+        let gy = params.groups as usize;
+        let gz = params.batch as usize;
+        if gx == 0 || gy == 0 || gz == 0 {
+            return Ok(());
+        }
+        cmd.set_kernel(kernel)?;
+        cmd.set_buffer(0, x)?;
+        cmd.set_buffer(1, w)?;
+        cmd.set_buffer(2, bias)?;
+        cmd.set_buffer(3, y)?;
+        cmd.set_bytes(4, &params)?;
+        cmd.dispatch_threadgroups((gx, gy, gz), (128, 1, 1))?;
         Ok(())
     }
 }

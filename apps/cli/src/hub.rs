@@ -229,6 +229,33 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         description: "TTS (IndexTTS-2.5 expressive 8-class emotion + [[emo=...]] director scripts)",
     },
     ModelPreset {
+        name: "cosyvoice3",
+        repo_id: "mlx-community/Fun-CosyVoice3-0.5B-2512-8bit",
+        companion_tokenizer_repo: None,
+        required_files: None,
+        requires_root_tokenizer: false,
+        approx_size: "~1.2 GB",
+        description: "TTS (Fun-CosyVoice 3.0 low-latency 24 kHz bi-streaming, 8-bit)",
+    },
+    ModelPreset {
+        name: "cosyvoice3-4bit",
+        repo_id: "mlx-community/Fun-CosyVoice3-0.5B-2512-4bit",
+        companion_tokenizer_repo: None,
+        required_files: None,
+        requires_root_tokenizer: false,
+        approx_size: "~0.8 GB",
+        description: "TTS compact 4-bit quantized Fun-CosyVoice 3.0 weights",
+    },
+    ModelPreset {
+        name: "cosyvoice3-fp16",
+        repo_id: "mlx-community/Fun-CosyVoice3-0.5B-2512-fp16",
+        companion_tokenizer_repo: None,
+        required_files: None,
+        requires_root_tokenizer: false,
+        approx_size: "~2.0 GB",
+        description: "TTS full FP16 precision Fun-CosyVoice 3.0 weights",
+    },
+    ModelPreset {
         name: "ace-music",
         repo_id: "ACE-Music/ACE-Music-V1-Flash",
         companion_tokenizer_repo: None,
@@ -882,7 +909,8 @@ pub async fn resolve_or_download_model(
                 bail!("cannot combine `--update` with `--offline`");
             }
 
-            if !opts.check_updates
+            let (resolved_dir, companion, requires_tok, resolved_repo, was_latest) = if !opts
+                .check_updates
                 && let Some((cached_dir, _)) =
                     find_cached_snapshot_for_filter(&cache_dir, &repo_id, &opts.revision, filter)
             {
@@ -913,7 +941,45 @@ pub async fn resolve_or_download_model(
                     repo_id,
                     was_already_latest,
                 )
+            };
+
+            // Community MLX CosyVoice3 packs omit S3TokenizerV3; pull the companion
+            // `mlx-community/S3TokenizerV3` repo automatically so Flow DiT always gets acoustic
+            // prompt_mel conditioning and ZeroShot mode works out of the box.
+            if resolved_repo.starts_with("mlx-community/Fun-CosyVoice3-")
+                && !opts.offline
+                && find_cached_snapshot_for_filter(
+                    &cache_dir,
+                    "mlx-community/S3TokenizerV3",
+                    "main",
+                    DownloadFilter::FullModel,
+                )
+                .is_none()
+            {
+                let mut s3_opts = opts.clone();
+                s3_opts.revision = "main".to_owned();
+                if let Err(err) = download_repo_files(
+                    "mlx-community/S3TokenizerV3",
+                    &cache_dir,
+                    &s3_opts,
+                    DownloadFilter::FullModel,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        error = %err,
+                        "optional companion mlx-community/S3TokenizerV3 download failed; \
+                         CosyVoice3 will run in cross-lingual fallback mode"
+                    );
+                }
             }
+            (
+                resolved_dir,
+                companion,
+                requires_tok,
+                resolved_repo,
+                was_latest,
+            )
         };
 
     // Resolve tokenizer.json (explicit -> inside model_dir -> companion HF repo when required).

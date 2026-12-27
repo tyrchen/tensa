@@ -511,6 +511,14 @@ pub(crate) enum QueuedPrim<B: Backend> {
         lse: Arc<PooledBuffer<B>>,
         params: SdpaParams,
     },
+    SdpaBshdNaxFwdBf16 {
+        q: Arc<PooledBuffer<B>>,
+        k: Arc<PooledBuffer<B>>,
+        v: Arc<PooledBuffer<B>>,
+        o: Arc<PooledBuffer<B>>,
+        lse: Arc<PooledBuffer<B>>,
+        params: SdpaParams,
+    },
     SdpaBshdNaxBwdDq {
         q: Arc<PooledBuffer<B>>,
         k: Arc<PooledBuffer<B>>,
@@ -608,6 +616,13 @@ pub(crate) enum QueuedPrim<B: Backend> {
         k: usize,
     },
     GroupedConv1d {
+        x: Arc<PooledBuffer<B>>,
+        w: Arc<PooledBuffer<B>>,
+        bias: Arc<PooledBuffer<B>>,
+        y: Arc<PooledBuffer<B>>,
+        params: GroupedConv1dParams,
+    },
+    GroupedConv1dNax64Bf16 {
         x: Arc<PooledBuffer<B>>,
         w: Arc<PooledBuffer<B>>,
         bias: Arc<PooledBuffer<B>>,
@@ -832,6 +847,9 @@ impl<B: Backend> QueuedPrim<B> {
             }
             | Self::SdpaBshdNaxFwd {
                 q, k, v, o, lse, ..
+            }
+            | Self::SdpaBshdNaxFwdBf16 {
+                q, k, v, o, lse, ..
             } => {
                 on_read(id(q));
                 on_read(id(k));
@@ -939,7 +957,8 @@ impl<B: Backend> QueuedPrim<B> {
                 on_read(id(sin));
                 on_write(id(y));
             }
-            Self::GroupedConv1d { x, w, bias, y, .. } => {
+            Self::GroupedConv1d { x, w, bias, y, .. }
+            | Self::GroupedConv1dNax64Bf16 { x, w, bias, y, .. } => {
                 on_read(id(x));
                 on_read(id(w));
                 on_read(id(bias));

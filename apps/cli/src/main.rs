@@ -197,6 +197,28 @@ struct ServeArgs {
     /// Model ID exposed in `/v1/runtime/models` for IndexTTS-2.5.
     #[arg(long, default_value = "indextts-2.5")]
     indextts_model_id: String,
+    /// Optional Fun-CosyVoice 3.0 local checkpoint directory (auto-detects local HF cache).
+    #[arg(long, env = "COSYVOICE3_MODEL_DIR")]
+    cosyvoice3_model_dir: Option<PathBuf>,
+    /// Model ID exposed in `/v1/runtime/models` for Fun-CosyVoice 3.0.
+    #[arg(long, default_value = "cosyvoice3")]
+    cosyvoice3_model_id: String,
+    /// Optional override for the TTS Talker model ID used by `WS /v1/realtime`
+    /// (supports both `cosyvoice3` and `voxcpm2-*`).
+    #[arg(long, env = "REALTIME_TTS_MODEL_ID")]
+    realtime_tts_model_id: Option<String>,
+    /// Optional F5-TTS v1 Base local checkpoint directory (auto-detects local Tensa/HF caches).
+    #[arg(long)]
+    f5tts_model_dir: Option<PathBuf>,
+    /// Optional companion Vocos24k (`charactr/vocos-mel-24khz`) checkpoint file for F5-TTS.
+    #[arg(long)]
+    f5tts_vocos_path: Option<PathBuf>,
+    /// Optional default F5-TTS LoRA `.safetensors` adapter path.
+    #[arg(long)]
+    f5tts_lora: Option<PathBuf>,
+    /// Model ID exposed in `/v1/runtime/models` for F5-TTS v1 Base.
+    #[arg(long, default_value = "f5-tts")]
+    f5tts_model_id: String,
     /// Optional ACE-Music-V1-Flash local model directory (auto-detects `ACEMUSIC_MODELS_DIR`).
     #[arg(long, env = "ACEMUSIC_MODELS_DIR")]
     music_model_dir: Option<PathBuf>,
