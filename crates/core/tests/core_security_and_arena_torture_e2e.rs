@@ -711,24 +711,69 @@ fn dangling_symlinks_name_the_link_and_its_missing_target() -> Result<(), Box<dy
     use std::os::unix::fs::symlink;
 
     let hub = TempDir::new()?;
-    let (_, snapshot) = hf_repo_layout(hub.path())?;
-    let assert_dangling = |link: &str| {
+    let (blobs, snapshot) = hf_repo_layout(hub.path())?;
+    let assert_dangling = |link: &str, expected_target: &str| {
         let err = SafetensorsRepo::open(&snapshot);
         assert!(
             matches!(&err, Err(BackendError::InvalidArgs { reason, .. })
                 if reason.contains("dangling symlink")
                     && reason.contains(link)
-                    && reason.contains("../../blobs/pruned")),
-            "got {err:?}"
+                    && reason.contains(expected_target)),
+            "expected dangling symlink error naming `{link}` and `{expected_target}`, got {err:?}"
         );
     };
 
+    // Single-file dangling symlink.
     symlink("../../blobs/pruned", snapshot.join("model.safetensors"))?;
-    assert_dangling("model.safetensors");
+    assert_dangling("model.safetensors", "../../blobs/pruned");
 
+    // Multi-hop shared-blob dangling symlink must report the actually missing final hop.
+    fs::remove_file(snapshot.join("model.safetensors"))?;
+    symlink("../../blobs/ab/pruned_shared", blobs.join("etag"))?;
+    symlink("../../blobs/etag", snapshot.join("model.safetensors"))?;
+    assert_dangling("model.safetensors", "../../blobs/ab/pruned_shared");
+
+    // Dangling index symlink must not fall through to "no safetensors files found".
+    fs::remove_file(snapshot.join("model.safetensors"))?;
+    symlink(
+        "../../blobs/pruned_index",
+        snapshot.join("model.safetensors.index.json"),
+    )?;
+    assert_dangling("model.safetensors.index.json", "../../blobs/pruned_index");
+
+    // Dangling shard referenced by a valid index.
+    fs::remove_file(snapshot.join("model.safetensors.index.json"))?;
     symlink("../../blobs/pruned", snapshot.join("s-1.safetensors"))?;
     write_index_json(&snapshot, &[("w", "s-1.safetensors")])?;
-    assert_dangling("s-1.safetensors");
+    assert_dangling("s-1.safetensors", "../../blobs/pruned");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_loop_propagates_io_error_instead_of_missing_files() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new()?;
+    symlink("loop_b", dir.path().join("model.safetensors"))?;
+    symlink("model.safetensors", dir.path().join("loop_b"))?;
+
+    let err = SafetensorsRepo::open(dir.path());
+    assert!(
+        matches!(err, Err(BackendError::Io(_))),
+        "symlink loop on model.safetensors must propagate IO error, got {err:?}"
+    );
+
+    fs::remove_file(dir.path().join("model.safetensors"))?;
+    fs::remove_file(dir.path().join("loop_b"))?;
+    symlink("idx_b", dir.path().join("model.safetensors.index.json"))?;
+    symlink("model.safetensors.index.json", dir.path().join("idx_b"))?;
+
+    let idx_err = SafetensorsRepo::open(dir.path());
+    assert!(
+        matches!(idx_err, Err(BackendError::Io(_))),
+        "symlink loop on index must propagate IO error, got {idx_err:?}"
+    );
     Ok(())
 }
 

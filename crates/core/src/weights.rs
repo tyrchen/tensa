@@ -82,23 +82,46 @@ pub struct SafetensorsRepo {
     metadata: HashMap<String, serde_json::Value>,
 }
 
-/// Names the link and its target when `path` is a symlink to a missing file, such as a Hugging Face
-/// Hub cache snapshot whose blob was pruned.
+/// Names the link and its missing target when `path` is a symlink to a missing file, such as a
+/// Hugging Face Hub cache snapshot whose blob was pruned (following multi-hop shared-blob chains
+/// so the broken hop is reported). Propagates resolution errors such as symlink loops (`ELOOP`).
 #[allow(clippy::disallowed_methods)]
 fn reject_dangling_symlink(path: &Path) -> Result<()> {
-    if let Ok(target) = std::fs::read_link(path)
-        && matches!(path.try_exists(), Ok(false))
-    {
-        return Err(BackendError::InvalidArgs {
-            kernel: "SafetensorsRepo::open",
-            reason: format!(
-                "`{}` is a dangling symlink: its target `{}` does not exist",
-                path.display(),
-                target.display()
-            ),
-        });
+    const MAX_SYMLINK_HOPS: usize = 40;
+
+    let Ok(target) = std::fs::read_link(path) else {
+        return Ok(());
+    };
+    if path.try_exists()? {
+        return Ok(());
     }
-    Ok(())
+
+    let mut cur = path.to_path_buf();
+    let mut missing_target = target;
+    for _ in 0..MAX_SYMLINK_HOPS {
+        let next = if missing_target.is_absolute() {
+            missing_target.clone()
+        } else {
+            cur.parent()
+                .map_or_else(|| missing_target.clone(), |p| p.join(&missing_target))
+        };
+        match std::fs::read_link(&next) {
+            Ok(next_target) => {
+                cur = next;
+                missing_target = next_target;
+            }
+            Err(_) => break,
+        }
+    }
+
+    Err(BackendError::InvalidArgs {
+        kernel: "SafetensorsRepo::open",
+        reason: format!(
+            "`{}` is a dangling symlink: its target `{}` does not exist",
+            path.display(),
+            missing_target.display()
+        ),
+    })
 }
 
 impl SafetensorsRepo {
@@ -117,7 +140,8 @@ impl SafetensorsRepo {
     #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     pub fn open(model_dir: &Path) -> Result<Self> {
         let index_path = model_dir.join("model.safetensors.index.json");
-        let shard_paths: Vec<PathBuf> = if index_path.exists() {
+        reject_dangling_symlink(&index_path)?;
+        let shard_paths: Vec<PathBuf> = if index_path.try_exists()? {
             let text = std::fs::read_to_string(&index_path)?;
             let idx: SafetensorsIndex =
                 serde_json::from_str(&text).map_err(|e| BackendError::InvalidArgs {
@@ -158,7 +182,7 @@ impl SafetensorsRepo {
         } else {
             let single = model_dir.join("model.safetensors");
             reject_dangling_symlink(&single)?;
-            if !single.exists() {
+            if !single.try_exists()? {
                 return Err(BackendError::InvalidArgs {
                     kernel: "SafetensorsRepo::open",
                     reason: format!("no safetensors files found in {}", model_dir.display()),

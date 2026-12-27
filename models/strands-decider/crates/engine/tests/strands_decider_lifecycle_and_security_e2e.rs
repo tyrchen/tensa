@@ -321,13 +321,16 @@ fn sd02_bundle_nul_byte_and_empty_weights_file_rejected() -> TestResult {
     let base_manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(tmp.path().join("manifest.json"))?)?;
 
-    for bad in ["head.safetensors\0.evil", "", "."] {
+    for bad in ["head.safetensors\0.evil", "", ".", ".."] {
         let mut m = base_manifest.clone();
         m["weightsFile"] = json!(bad);
         std::fs::write(tmp.path().join("manifest.json"), serde_json::to_string(&m)?)?;
         assert!(
-            TrainedHead::load_bundle(tmp.path(), None).is_err(),
-            "weights_file `{bad:?}` must fail load_bundle"
+            matches!(
+                TrainedHead::load_bundle(tmp.path(), None),
+                Err(StrandsDeciderError::Config(_))
+            ),
+            "weights_file `{bad:?}` must be rejected as Config error"
         );
     }
     Ok(())
@@ -378,15 +381,17 @@ fn sd03_bundle_symlink_to_non_safetensors_rejected_cleanly() -> TestResult {
     Ok(())
 }
 
-/// The Hugging Face Hub cache stores every snapshot file as a link into `<repo>/blobs`.
+/// The Hugging Face Hub cache stores every snapshot file as a link into `<repo>/blobs` (and in
+/// shared-blob caches, `<repo>/blobs/<hash>` links further into `<hub>/blobs/<xx>/<hash>`).
 #[cfg(unix)]
 #[test]
 fn sd03_bundle_loads_from_hf_cache_layout() -> TestResult {
     use std::os::unix::fs::symlink;
 
-    let repo = tempfile::tempdir()?;
-    let blobs = repo.path().join("blobs");
-    let snapshot = repo.path().join("snapshots/rev");
+    let hub = tempfile::tempdir()?;
+    let repo = hub.path().join("models--org--head");
+    let blobs = repo.join("blobs");
+    let snapshot = repo.join("snapshots/rev");
     std::fs::create_dir_all(&snapshot)?;
     sample_linear_head(4, 3).save_bundle(&blobs)?;
     for name in ["manifest.json", "head.safetensors"] {
@@ -394,6 +399,41 @@ fn sd03_bundle_loads_from_hf_cache_layout() -> TestResult {
     }
 
     TrainedHead::load_bundle(&snapshot, None)?;
+
+    // Shared blob store: repo blob is itself a symlink into `<hub>/blobs/<xx>/<hash>`.
+    let shared = hub.path().join("blobs/ab");
+    std::fs::create_dir_all(&shared)?;
+    let repo_weights = blobs.join("head.safetensors");
+    let shared_weights = shared.join("cdef");
+    std::fs::rename(&repo_weights, &shared_weights)?;
+    symlink("../../blobs/ab/cdef", &repo_weights)?;
+    TrainedHead::load_bundle(&snapshot, None)?;
+
+    // Dangling symlink fails cleanly.
+    std::fs::remove_file(&shared_weights)?;
+    assert!(matches!(
+        TrainedHead::load_bundle(&snapshot, None),
+        Err(StrandsDeciderError::Io(_))
+    ));
+    Ok(())
+}
+
+/// Bounded reading caps memory even if a symlink points at an unbounded stream like `/dev/zero`.
+#[cfg(unix)]
+#[test]
+fn sd03_bundle_bounded_read_caps_oversized_symlink_target() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let bundle_dir = tempfile::tempdir()?;
+    sample_linear_head(4, 3).save_bundle(bundle_dir.path())?;
+    let weights_path = bundle_dir.path().join("head.safetensors");
+    std::fs::remove_file(&weights_path)?;
+    symlink("/dev/zero", &weights_path)?;
+
+    assert!(matches!(
+        TrainedHead::load_bundle(bundle_dir.path(), None),
+        Err(StrandsDeciderError::Config(msg)) if msg.contains("64 MiB")
+    ));
     Ok(())
 }
 

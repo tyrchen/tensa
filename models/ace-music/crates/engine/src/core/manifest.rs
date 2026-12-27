@@ -109,16 +109,17 @@ pub struct ModelManifest {
     pub loop_depth: LoopDepth,
 }
 
-/// Safely joins `rel` under `allowed_root` and canonicalizes the result, rejecting absolute paths,
-/// NUL bytes and `..` traversal in `rel`.
+/// Joins relative path `rel` under `model_root` and canonicalizes the result, rejecting absolute
+/// paths, NUL bytes, and `..` traversal components in `rel`.
 ///
-/// Symlinks below `allowed_root` are followed wherever they lead, as in
+/// Symlinks below `model_root` are followed wherever they lead, as in
 /// `tensa_core::SafetensorsRepo::open`: the caller chose that directory, and the Hugging Face Hub
-/// cache stores snapshot files as links into blob stores outside the snapshot.
+/// cache stores snapshot files as links into blob stores outside the snapshot. This function does
+/// **not** sandbox or restrict resolved symlink targets to `model_root`.
 ///
 /// # Errors
 /// Returns [`CoreError::InvalidPath`] or [`CoreError::Io`].
-pub fn safe_join_canonical(allowed_root: &Path, rel: &Path) -> CoreResult<PathBuf> {
+pub fn safe_join_canonical(model_root: &Path, rel: &Path) -> CoreResult<PathBuf> {
     if rel.is_absolute() {
         return Err(CoreError::InvalidPath {
             path: rel.to_path_buf(),
@@ -143,8 +144,8 @@ pub fn safe_join_canonical(allowed_root: &Path, rel: &Path) -> CoreResult<PathBu
         }
     }
 
-    let root_canon = fs::canonicalize(allowed_root).map_err(|source| CoreError::Io {
-        path: allowed_root.to_path_buf(),
+    let root_canon = fs::canonicalize(model_root).map_err(|source| CoreError::Io {
+        path: model_root.to_path_buf(),
         source,
     })?;
     let candidate = root_canon.join(rel);
@@ -154,8 +155,8 @@ pub fn safe_join_canonical(allowed_root: &Path, rel: &Path) -> CoreResult<PathBu
     })
 }
 
-fn optional_safe_join_canonical(allowed_root: &Path, rel: &Path) -> CoreResult<Option<PathBuf>> {
-    match safe_join_canonical(allowed_root, rel) {
+fn optional_safe_join_canonical(model_root: &Path, rel: &Path) -> CoreResult<Option<PathBuf>> {
+    match safe_join_canonical(model_root, rel) {
         Ok(p) => Ok(Some(p)),
         Err(CoreError::Io { ref source, .. }) if source.kind() == ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
@@ -194,8 +195,7 @@ impl ModelManifest {
     /// can quantize BF16 weights on load.
     ///
     /// # Errors
-    /// Returns [`CoreError`] if required config/weight files are missing, malformed, or escape
-    /// `root`.
+    /// Returns [`CoreError`] if required config/weight files are missing, malformed, or unreadable.
     pub fn load(
         root: &Path,
         preferred_precision: WeightPrecision,
