@@ -18,11 +18,8 @@ cuda = ["dep:tensa-cuda", "tensa-ops/cuda"]
 
 [dependencies]
 blake3.workspace = true
-futures-util.workspace = true
 half.workspace = true
-indicatif.workspace = true
 rand.workspace = true
-reqwest.workspace = true
 rustfft.workspace = true
 safetensors.workspace = true
 serde.workspace = true
@@ -30,6 +27,7 @@ serde_json.workspace = true
 symphonia.workspace = true
 tensa-core.workspace = true
 tensa-cuda = { workspace = true, optional = true }
+tensa-hub.workspace = true
 tensa-ops.workspace = true
 thiserror.workspace = true
 tokenizers.workspace = true
@@ -43,8 +41,10 @@ tensa-metal.workspace = true
 tensa-metal-build.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 hound.workspace = true
 tempfile.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

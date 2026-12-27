@@ -1,14 +1,14 @@
-//! Hugging Face Hub cache resolution and automatic weight download for `baidu/Unlimited-SVG`.
+//! Hugging Face Hub cache resolution and automatic weight download for `baidu/Unlimited-SVG`
+//! (`clade:RFC-159`).
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use std::{
-    fs::{self, File},
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
-use futures_util::StreamExt;
-use indicatif::{ProgressBar, ProgressStyle};
+use tensa_core::{CheckpointRoot, FileName, RepoPath};
+use tensa_hub::{
+    DownloadFilter, HubOptions, default_hf_cache_dir, download_exact_files_to_dir,
+    download_repo_files, find_cached_snapshot_with_legacy, repo_cache_dirname, validate_repo_id,
+};
 
 use crate::{
     core::DEFAULT_MODEL_REPO,
@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// Required files for offline native Metal 4 inference of `baidu/Unlimited-SVG`.
-const REQUIRED_FILES: &[&str] = &[
+const REQUIRED_FILES: [&str; 3] = [
     "config.json",
     "tokenizer.json",
     "model-00001-of-000001.safetensors",
@@ -36,27 +36,29 @@ pub struct ModelFiles {
 }
 
 impl ModelFiles {
-    /// Builds [`ModelFiles`] from a local directory after verifying all required files exist.
+    /// Builds [`ModelFiles`] from a local directory after verifying all required files exist
+    /// within allowed checkpoint roots.
     ///
     /// # Errors
     ///
-    /// Returns [`EngineError::Hub`] if any required artifact is missing.
+    /// Returns [`EngineError::Hub`] if any required artifact is missing or escapes allowed roots.
     pub fn from_dir(dir: &Path) -> Result<Self> {
-        let config_path = dir.join("config.json");
-        let tokenizer_path = dir.join("tokenizer.json");
-        let weights_path = dir.join("model-00001-of-000001.safetensors");
-        for (label, p) in [
-            ("config.json", &config_path),
-            ("tokenizer.json", &tokenizer_path),
-            ("model-00001-of-000001.safetensors", &weights_path),
-        ] {
-            if !p.is_file() {
-                return Err(EngineError::Hub(format!(
-                    "missing required model file '{label}' in {}",
-                    dir.display()
-                )));
-            }
-        }
+        let root = CheckpointRoot::open(dir).map_err(|e| EngineError::Hub(e.to_string()))?;
+        let resolve = |label: &str| -> Result<PathBuf> {
+            let fname = FileName::parse(label).map_err(|e| EngineError::Hub(e.to_string()))?;
+            root.resolve_optional_file(&fname)
+                .map_err(|e| EngineError::Hub(e.to_string()))?
+                .filter(|p| p.is_file())
+                .ok_or_else(|| {
+                    EngineError::Hub(format!(
+                        "missing required model file '{label}' in {}",
+                        dir.display()
+                    ))
+                })
+        };
+        let config_path = resolve("config.json")?;
+        let tokenizer_path = resolve("tokenizer.json")?;
+        let weights_path = resolve("model-00001-of-000001.safetensors")?;
         Ok(Self {
             root_dir: dir.to_path_buf(),
             config_path,
@@ -66,44 +68,25 @@ impl ModelFiles {
     }
 }
 
-/// Returns the standard Hugging Face Hub cache directory (`HF_HUB_CACHE` / `HF_HOME` /
-/// `~/.cache/huggingface/hub`).
+/// Returns the standard Hugging Face Hub cache directory (`HF_HUB_CACHE` /
+/// `HUGGINGFACE_HUB_CACHE` / `HF_HOME/hub` / `~/.cache/huggingface/hub`).
 #[must_use]
 pub fn default_hf_hub_cache_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("HUGGINGFACE_HUB_CACHE")
-        && !p.is_empty()
-    {
-        return PathBuf::from(p);
-    }
-    if let Ok(p) = std::env::var("HF_HOME")
-        && !p.is_empty()
-    {
-        return PathBuf::from(p).join("hub");
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
-    PathBuf::from(home)
-        .join(".cache")
-        .join("huggingface")
-        .join("hub")
+    default_hf_cache_dir()
 }
 
-/// Searches local Hugging Face Hub snapshots for a complete cached copy of `repo_id`.
+/// Searches local Hugging Face Hub snapshots for a complete cached copy of `repo_id`, preserving
+/// read-only compatibility with legacy `snapshots/main` layouts.
 #[must_use]
 pub fn find_cached_snapshot(repo_id: &str) -> Option<ModelFiles> {
-    let slug = format!("models--{}", repo_id.replace('/', "--"));
-    let snapshots_dir = default_hf_hub_cache_dir().join(slug).join("snapshots");
-    let entries = fs::read_dir(&snapshots_dir).ok()?;
-    let mut candidates: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|ent| ent.path()))
-        .filter(|p| p.is_dir())
-        .collect();
-    candidates.sort();
-    for dir in candidates.into_iter().rev() {
-        if let Ok(files) = ModelFiles::from_dir(&dir) {
-            return Some(files);
-        }
-    }
-    None
+    let dir = find_cached_snapshot_with_legacy(
+        &default_hf_hub_cache_dir(),
+        repo_id,
+        "main",
+        &["snapshots/main"],
+        |candidate| ModelFiles::from_dir(candidate).is_ok(),
+    )?;
+    ModelFiles::from_dir(&dir).ok()
 }
 
 /// Resolves a model specification that may be either an existing local directory or a Hugging Face
@@ -148,91 +131,38 @@ pub fn resolve_local_only(model_ref: Option<&str>) -> Result<ModelFiles> {
 }
 
 async fn download_from_hub(repo_id: &str) -> Result<ModelFiles> {
-    let endpoint = std::env::var("HF_ENDPOINT")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "https://huggingface.co".to_owned());
-    let endpoint = endpoint.trim_end_matches('/');
+    validate_repo_id(repo_id).map_err(|e| EngineError::Hub(e.to_string()))?;
+    let mut opts = HubOptions::from_env(None, false);
+    opts.user_agent = format!("unlimited-svg-rs/{}", env!("CARGO_PKG_VERSION"));
+    let cache_dir = opts.resolved_cache_dir();
 
-    let slug = format!("models--{}", repo_id.replace('/', "--"));
-    let target_dir = default_hf_hub_cache_dir()
-        .join(slug)
+    // Prefer canonical `snapshots/<sha>` + `blobs/` download via HF API; fall back to direct
+    // `/resolve/main/` download into `snapshots/main` for minimal mirrors without `/api/models/`.
+    if let Ok(downloaded) = download_repo_files(
+        repo_id,
+        &cache_dir,
+        &opts,
+        DownloadFilter::ExactFiles(&REQUIRED_FILES),
+    )
+    .await
+    {
+        return ModelFiles::from_dir(&downloaded.snapshot_dir);
+    }
+
+    let target_dir = cache_dir
+        .join(repo_cache_dirname(repo_id))
         .join("snapshots")
         .join("main");
-    fs::create_dir_all(&target_dir)?;
-
-    let mut client_builder = reqwest::Client::builder().user_agent("unlimited-svg-rs/0.1.0");
-    if let Ok(token) =
-        std::env::var("HF_TOKEN").or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN"))
-        && !token.is_empty()
-    {
-        let mut headers = reqwest::header::HeaderMap::new();
-        if let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
-            headers.insert(reqwest::header::AUTHORIZATION, val);
-            client_builder = client_builder.default_headers(headers);
-        }
-    }
-    let client = client_builder
-        .build()
-        .map_err(|e| EngineError::Hub(format!("failed to build HTTP client: {e}")))?;
-
-    for filename in REQUIRED_FILES {
-        let dest = target_dir.join(filename);
-        if dest.is_file() {
-            continue;
-        }
-        let url = format!("{endpoint}/{repo_id}/resolve/main/{filename}");
-        let tmp = target_dir.join(format!("{filename}.part"));
-        let resume_from = tmp.metadata().map(|m| m.len()).unwrap_or(0);
-
-        tracing::info!(%url, resume_from, "downloading model artifact");
-        let mut req = client.get(&url);
-        if resume_from > 0 {
-            req = req.header(reqwest::header::RANGE, format!("bytes={resume_from}-"));
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| EngineError::Hub(format!("request failed for {url}: {e}")))?;
-        if !resp.status().is_success() && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-            return Err(EngineError::Hub(format!(
-                "HTTP {} downloading {url}",
-                resp.status()
-            )));
-        }
-
-        let is_resumed = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-        let total = resp
-            .content_length()
-            .map(|l| if is_resumed { l + resume_from } else { l });
-        let pb = total.map_or_else(ProgressBar::new_spinner, ProgressBar::new);
-        if let Ok(style) = ProgressStyle::with_template(
-            "{msg} [{bar:36.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})",
-        ) {
-            pb.set_style(style.progress_chars("##-"));
-        }
-        pb.set_message((*filename).to_owned());
-        if is_resumed {
-            pb.set_position(resume_from);
-        }
-
-        let mut file = if is_resumed {
-            fs::OpenOptions::new().append(true).open(&tmp)?
-        } else {
-            File::create(&tmp)?
-        };
-
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let bytes = chunk
-                .map_err(|e| EngineError::Hub(format!("stream read error for {filename}: {e}")))?;
-            file.write_all(&bytes)?;
-            pb.inc(bytes.len() as u64);
-        }
-        file.flush()?;
-        pb.finish_with_message(format!("downloaded {filename}"));
-        fs::rename(&tmp, &dest)?;
-    }
+    let specs: Vec<(&str, RepoPath, u64)> = REQUIRED_FILES
+        .iter()
+        .map(|f| {
+            let rp = RepoPath::parse(f).map_err(|e| EngineError::Hub(e.to_string()))?;
+            Ok((*f, rp, 0))
+        })
+        .collect::<Result<_>>()?;
+    download_exact_files_to_dir(repo_id, &specs, &target_dir, &opts, |_, _, _| {})
+        .await
+        .map_err(|e| EngineError::Hub(e.to_string()))?;
 
     ModelFiles::from_dir(&target_dir)
 }

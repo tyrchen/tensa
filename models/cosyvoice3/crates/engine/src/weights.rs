@@ -572,8 +572,10 @@ fn discover_companion_s3_tokenizer_v3(model_root: &Path) -> Option<PathBuf> {
     })?;
     let s3_repo = hub_root.join("models--mlx-community--S3TokenizerV3");
     let snaps = s3_repo.join("snapshots");
-    if let Ok(main_rev) = std::fs::read_to_string(s3_repo.join("refs").join("main")) {
-        let cand = snaps.join(main_rev.trim()).join("model.safetensors");
+    if let Ok(main_rev) = std::fs::read_to_string(s3_repo.join("refs").join("main"))
+        && let Ok(rev) = tensa_core::FileName::parse(main_rev.trim())
+    {
+        let cand = rev.join_to(&snaps).join("model.safetensors");
         if cand.is_file() {
             return Some(cand);
         }

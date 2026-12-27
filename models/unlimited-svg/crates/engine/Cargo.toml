@@ -17,17 +17,15 @@ default = []
 cuda = ["dep:tensa-cuda", "dep:tensa-ops", "tensa-ops/cuda"]
 
 [dependencies]
-futures-util.workspace = true
 half.workspace = true
 image.workspace = true
-indicatif.workspace = true
 rand.workspace = true
-reqwest.workspace = true
 roxmltree.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tensa-core.workspace = true
 tensa-cuda = { workspace = true, optional = true }
+tensa-hub.workspace = true
 tensa-ops = { workspace = true, optional = true }
 thiserror.workspace = true
 tokenizers.workspace = true
