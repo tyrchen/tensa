@@ -32,7 +32,6 @@ All model families compile with `#![forbid(unsafe_code)]` across every model, ru
 ```bash
 # Server & GPU lifecycle (default bind 127.0.0.1:8420, boots at 0.00 GiB)
 tensa serve --open                         # Start unified HTTP/SSE API + open embedded Studio UI
-tensa studio                               # Open the native Tensa Studio desktop client (macOS)
 tensa hardware                             # Show GPU backend (Metal 4 NAX / CUDA SM), VRAM, capabilities
 tensa --verbose hardware                   # Enable INFO-level diagnostic logging on any CLI command
 tensa models                               # List all registered models & loaded/unloaded state
@@ -159,7 +158,6 @@ FORK_ID=$(curl -s -X POST http://127.0.0.1:8420/v1/state/fork \
 
 ---
 
-## Embedded Studio UI & Native macOS Studio
+## Embedded Studio UI
 
-- **Web Studio UI (default)**: Embedded via `rust-embed` inside `tensa` (`apps/studio`, React 19 + Tailwind CSS v4) with 10 workspaces (**Chat**, **Fine-Tune**, **Realtime**, **Decide**, **Speech**, **Transcribe**, **Music**, **Video**, **SVG**, **Runtime**). Launch with `tensa serve --open`.
-- **Native Tensa Studio (macOS, optional)**: `apps/studio-native` is a standalone Rust desktop client built on NSH 0.10 (excluded from the main Cargo workspace). Launch with `tensa studio` while `tensa serve` is running. See [apps/studio-native/README.md](../../apps/studio-native/README.md).
+- **Web Studio UI**: Embedded via `rust-embed` inside `tensa` (`apps/studio`, React 19 + Tailwind CSS v4) with 10 workspaces (**Chat**, **Fine-Tune**, **Realtime**, **Decide**, **Speech**, **Transcribe**, **Music**, **Video**, **SVG**, **Runtime**). Launch with `tensa serve --open`.

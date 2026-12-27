@@ -67,7 +67,6 @@ fn tensa_cmd(home: &Path) -> Command {
         .env_remove("HF_ENDPOINT")
         .env_remove("TENSA_URL")
         .env_remove("TENSA_API_KEY")
-        .env_remove("TENSA_STUDIO_BIN")
         .env_remove("TENSA_DECIDER_ADAPTERS");
     cmd
 }
@@ -1477,38 +1476,6 @@ fn sec_redact_chat_api_key_on_invalid_url_scheme_and_unknown_flag() {
     );
     assert!(!o2.status.success());
     assert_secret_never_leaked(&o2, SECRET_API, "chat unknown flag");
-}
-
-#[test]
-fn sec_redact_studio_help_hides_tensa_api_key_env_value() {
-    let tmp = TempDir::new().unwrap();
-    let out = tensa_cmd(tmp.path())
-        .env("TENSA_API_KEY", SECRET_API)
-        .args(["studio", "--help"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "stderr: {}", stderr_str(&out));
-    assert_secret_never_leaked(&out, SECRET_API, "studio --help");
-}
-
-#[test]
-fn sec_redact_studio_missing_bin_error_never_leaks_api_key() {
-    let tmp = TempDir::new().unwrap();
-    let missing = tmp.path().join("no_studio").to_string_lossy().into_owned();
-    let out1 = run_tensa(
-        tmp.path(),
-        &["studio", "--bin", &missing, "--api-key", SECRET_API],
-    );
-    assert!(!out1.status.success());
-    assert_secret_never_leaked(&out1, SECRET_API, "studio missing bin flag");
-
-    let out2 = tensa_cmd(tmp.path())
-        .env("TENSA_API_KEY", SECRET_API)
-        .args(["studio", "--bin", &missing])
-        .output()
-        .unwrap();
-    assert!(!out2.status.success());
-    assert_secret_never_leaked(&out2, SECRET_API, "studio missing bin env");
 }
 
 #[test]

@@ -46,8 +46,7 @@ tensa/
 │   └── unlimited-svg/   # tensa-unlimited-svg image-to-SVG (SAM-ViT-B + CLIP-L-14 + 64-expert MoE LLM)
 ├── apps/
 │   ├── cli/             # Single `tensa` binary (serve, ps, models, chat, realtime, decide, tts, asr, music, video, image, svg, train)
-│   ├── studio/          # Unified 10-tab React 19 + Tailwind CSS v4 Tensa Studio UI (embedded via rust-embed, vision chat enabled)
-│   └── studio-native/   # Optional native macOS desktop client on NSH (standalone Cargo workspace)
+│   └── studio/          # Unified 10-tab React 19 + Tailwind CSS v4 Tensa Studio UI (embedded via rust-embed, vision chat enabled)
 └── docs/                # Multi-page GitHub Pages site (`index.html`, `inference.html`, `training.html`, `api.html`) & guides/
 ```
 
@@ -61,7 +60,7 @@ The graph follows `cargo metadata --no-deps --format-version 1` at **v0.13.0**. 
 Applications & embedders
   apps/cli (tensa-cli) ───────────────► tensa-server-builtins ──► tensa-server + models/*
   External Rust applications ─────────► tensa-server (TensaHost + custom ModelAdapter)
-  Studio / Studio Native ·· HTTP ·····► tensa-server (REST, SSE, WebSocket)
+  Studio ··············· HTTP ·······► tensa-server (REST, SSE, WebSocket)
 
 Runtime & hosting
   tensa-server (pure host, 0 models) ─┬─► tensa-runtime ─► tensa-core
@@ -83,7 +82,7 @@ Core & compute
              └─► tensa-metal-build (Apple build dependency)
 ```
 
-**Embedding.** An external Rust application needs only `tensa-server` (zero `models/*` dependencies) to build a [`tensa_server::host::TensaHost`](../../crates/server/src/host/mod.rs) and register custom [`ModelAdapter`](../../crates/server/src/host/adapter.rs) implementations (chat, speech, custom routes, request guards, health/metrics contributors, and LIFO shutdown hooks). `tensa-cli` uses the workspace-only [`tensa-server-builtins`](../../crates/server-builtins/Cargo.toml) crate to wire all 11 built-in model families and interactive training. [Studio](../../apps/studio/) and [Studio Native](../../apps/studio-native/) are network clients with no Rust dependency on Tensa.
+**Embedding.** An external Rust application needs only `tensa-server` (zero `models/*` dependencies) to build a [`tensa_server::host::TensaHost`](../../crates/server/src/host/mod.rs) and register custom [`ModelAdapter`](../../crates/server/src/host/adapter.rs) implementations (chat, speech, custom routes, request guards, health/metrics contributors, and LIFO shutdown hooks). `tensa-cli` uses the workspace-only [`tensa-server-builtins`](../../crates/server-builtins/Cargo.toml) crate to wire all 11 built-in model families and interactive training. [Studio](../../apps/studio/) is a network client with no Rust dependency on Tensa.
 
 ### Consolidated Model Families & Built-In Server Features
 

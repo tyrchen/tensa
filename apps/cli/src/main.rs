@@ -21,7 +21,7 @@ mod web;
 use std::{
     io::{self, Write},
     net::SocketAddr,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -669,16 +669,6 @@ enum Command {
         #[arg(long)]
         keep_alive: Option<String>,
     },
-    /// Open the native Tensa Studio desktop client (`tensa-studio`) against the running daemon.
-    Studio {
-        /// Path to the `tensa-studio` binary (`TENSA_STUDIO_BIN`); by default it is looked for
-        /// beside `tensa`, then on `PATH`.
-        #[arg(long, env = "TENSA_STUDIO_BIN")]
-        bin: Option<PathBuf>,
-        /// API key forwarded to the client as `Authorization: Bearer` (`TENSA_API_KEY`).
-        #[arg(long, env = "TENSA_API_KEY", hide_env_values = true)]
-        api_key: Option<String>,
-    },
     /// Strands Decider v2 System-1 structured decision / routing / scoring (`POST /v1/decide`).
     Decide {
         /// Text state evaluated by all questions.
@@ -1188,9 +1178,6 @@ async fn main() -> Result<()> {
             })
             .await
         }
-        Command::Studio { bin, api_key } => {
-            cmd_studio(&cli.url, bin.as_deref(), api_key.as_deref()).await
-        }
         Command::Realtime {
             wav,
             prompt,
@@ -1367,68 +1354,6 @@ async fn main() -> Result<()> {
             Ok(())
         }
     }
-}
-
-/// Runs `tensa studio`: the native desktop client (`tensa-studio`), pointed at `url`.
-///
-/// The client is its own workspace under `apps/studio-native`; this command only
-/// finds it and starts it. A missing client says how to build it.
-async fn cmd_studio(url: &str, bin: Option<&Path>, api_key: Option<&str>) -> Result<()> {
-    let client = find_studio_binary(bin, std::env::current_exe().ok().as_deref())
-        .with_context(|| studio_missing_message(bin))?;
-    let mut command = tokio::process::Command::new(&client);
-    command.arg("--server").arg(url);
-    if let Some(api_key) = api_key.filter(|key| !key.trim().is_empty()) {
-        command.arg("--api-key").arg(api_key);
-    }
-    tracing::info!(client = %client.display(), server = %url, "launching Tensa Studio");
-    let status = command
-        .status()
-        .await
-        .with_context(|| format!("failed to launch {}", client.display()))?;
-    if !status.success() {
-        anyhow::bail!("{} exited with {status}", client.display());
-    }
-    Ok(())
-}
-
-/// The names the client binary goes by on this platform.
-const STUDIO_BINARY_NAMES: &[&str] = &["tensa-studio", "tensa-studio.exe"];
-
-/// Finds the `tensa-studio` client: the path given, else beside `tensa` (the
-/// same install), else on `PATH`. `None` when it is nowhere.
-fn find_studio_binary(explicit: Option<&Path>, current_exe: Option<&Path>) -> Option<PathBuf> {
-    if let Some(path) = explicit {
-        return path.is_file().then(|| path.to_path_buf());
-    }
-    if let Some(dir) = current_exe.and_then(Path::parent) {
-        for name in STUDIO_BINARY_NAMES {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .flat_map(|dir| STUDIO_BINARY_NAMES.iter().map(move |name| dir.join(name)))
-        .find(|candidate| candidate.is_file())
-}
-
-/// What to say when no client was found.
-fn studio_missing_message(explicit: Option<&Path>) -> String {
-    let looked_for = explicit.map_or_else(
-        || "beside `tensa` and on PATH".to_owned(),
-        |path| format!("at {}", path.display()),
-    );
-    format!(
-        "tensa-studio was not found ({looked_for}).
-         Build it from the source tree: `cargo build --release --manifest-path \
-         apps/studio-native/Cargo.toml`
-         (or `make studio-native-build`), then pass `--bin \
-         apps/studio-native/target/release/tensa-studio`,
-         put it beside `tensa` or on PATH, or set TENSA_STUDIO_BIN."
-    )
 }
 
 fn cmd_hardware() -> Result<()> {
@@ -1887,60 +1812,6 @@ mod tests {
         let hw = Cli::try_parse_from(["tensa", "--verbose", "hardware"]).expect("--verbose parses");
         assert!(hw.verbose);
         assert!(matches!(hw.command, Command::Hardware));
-    }
-
-    #[test]
-    fn test_should_parse_the_studio_subcommand() {
-        let cli = Cli::try_parse_from(["tensa", "studio", "--bin", "/tmp/tensa-studio"])
-            .expect("tensa studio parses");
-        match cli.command {
-            Command::Studio { bin, api_key } => {
-                assert_eq!(bin.as_deref(), Some(Path::new("/tmp/tensa-studio")));
-                assert!(api_key.is_none());
-            }
-            other => panic!("expected Studio, got {other:?}"),
-        }
-        let cli = Cli::try_parse_from([
-            "tensa",
-            "--url",
-            "http://127.0.0.1:9999",
-            "studio",
-            "--api-key",
-            "secret",
-        ])
-        .expect("tensa studio --api-key parses");
-        assert_eq!(cli.url, "http://127.0.0.1:9999");
-        assert!(
-            matches!(cli.command, Command::Studio { api_key: Some(key), .. } if key == "secret")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_should_find_the_studio_client_beside_tensa_or_at_the_path_given() {
-        let dir = std::env::temp_dir().join(format!("tensa-studio-lookup-{}", std::process::id()));
-        tokio::fs::create_dir_all(&dir).await.expect("temp dir");
-        let client = dir.join("tensa-studio");
-        tokio::fs::write(&client, b"#!/bin/sh\n")
-            .await
-            .expect("temp client");
-        // Given explicitly, it is found; a name that is not there is not.
-        assert_eq!(
-            find_studio_binary(Some(&client), None),
-            Some(client.clone())
-        );
-        assert_eq!(find_studio_binary(Some(&dir.join("missing")), None), None);
-        // Beside `tensa`: the same directory as the running executable.
-        let tensa = dir.join("tensa");
-        assert_eq!(
-            find_studio_binary(None, Some(tensa.as_path())),
-            Some(client.clone())
-        );
-        // Nothing beside `tensa` and nothing on PATH: not found.
-        let empty = dir.join("empty");
-        tokio::fs::create_dir_all(&empty).await.expect("empty dir");
-        let nowhere = empty.join("tensa");
-        assert_eq!(find_studio_binary(None, Some(nowhere.as_path())), None);
-        assert!(studio_missing_message(None).contains("studio-native"));
     }
 
     #[test]

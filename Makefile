@@ -43,19 +43,6 @@ web-build:
 
 studio-build: web-build
 
-# Native Tensa Studio (apps/studio-native, its own workspace: not built by `build`, `lint` or `test`).
-studio-native-build:
-	@cd apps/studio-native && cargo build --release
-
-studio-native-run:
-	@cd apps/studio-native && cargo run
-
-studio-native-check:
-	@cd apps/studio-native && cargo +nightly fmt -- --check && cargo clippy --all-targets -- -D warnings -W clippy::pedantic
-
-studio-native-test:
-	@cd apps/studio-native && cargo nextest run && cargo test --doc
-
 tensa-hardware:
 	@cargo run -p tensa-cli -- hardware
 
@@ -473,4 +460,4 @@ cosyvoice3-golden-synthetic:
 	python3 models/cosyvoice3/scripts/convert_weights.py \
 		--export-synthetic-golden "$(or $(COSYVOICE3_GOLDEN_OUT),target/cosyvoice3-golden)"
 
-.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp bench-inkling2 golden-check golden-record web-install web-dev web-build studio-native-build studio-native-run studio-native-check studio-native-test build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-hub-safety check-boundaries-static check-lifecycle check-crate-metadata publish-crates release update-submodule cosyvoice3-convert cosyvoice3-golden-synthetic
+.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp bench-inkling2 golden-check golden-record web-install web-dev web-build build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-hub-safety check-boundaries-static check-lifecycle check-crate-metadata publish-crates release update-submodule cosyvoice3-convert cosyvoice3-golden-synthetic

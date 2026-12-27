@@ -21,10 +21,9 @@ members = [
     "models/inkling2/crates/*",
     "apps/*",
 ]
-# `apps/studio` is the pnpm project of the web UI; `apps/studio-native` is the
-# NSH desktop client's own workspace (`make studio-native-build`). Neither
-# builds with the tensa workspace.
-exclude = ["vendors", "apps/studio", "apps/studio-native"]
+# `apps/studio` is the pnpm project of the embedded web UI; it does not build
+# as a Cargo crate in the tensa workspace.
+exclude = ["vendors", "apps/studio"]
 resolver = "3"
 
 [workspace.package]

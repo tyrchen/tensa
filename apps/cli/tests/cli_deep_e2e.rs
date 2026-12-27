@@ -72,7 +72,6 @@ fn tensa_cmd(home: &Path) -> Command {
         .env_remove("HUGGING_FACE_HUB_TOKEN")
         .env_remove("TENSA_URL")
         .env_remove("TENSA_API_KEY")
-        .env_remove("TENSA_STUDIO_BIN")
         .env_remove("TENSA_DECIDER_ADAPTERS");
     cmd
 }
@@ -408,17 +407,16 @@ fn write_http_response(stream: &mut TcpStream, resp: &MockResponse) {
 }
 
 // ===========================================================================
-// Group 1: Extended Subcommand Help, Studio Forwarding & Env Precedence (6)
+// Group 1: Extended Subcommand Help & Env Precedence (4)
 // ===========================================================================
 
 #[test]
-fn cli_deep_v011_subcommand_helps_embed_route_studio_push_media() {
+fn cli_deep_v011_subcommand_helps_embed_route_push_media() {
     let tmp = TempDir::new().unwrap();
     let cases: &[(&[&str], &str)] = &[
         (&["embed", "--help"], "--dimensions"),
         (&["embed", "--help"], "--cosine"),
         (&["route", "--help"], "--lambda"),
-        (&["studio", "--help"], "--bin"),
         (&["push", "--help"], "--dataset"),
         (&["music", "--help"], "--list-presets"),
         (&["video", "--help"], "--conditioning-strength"),
@@ -459,74 +457,6 @@ fn cli_deep_train_extended_subcommand_helps() {
         let txt = stdout_str(&out);
         assert!(txt.contains(needle), "{args:?} missing `{needle}`:\n{txt}");
     }
-}
-
-#[cfg(unix)]
-#[test]
-fn cli_deep_studio_explicit_bin_forwards_server_url_and_api_key() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let tmp = TempDir::new().unwrap();
-    let fake_bin = tmp.path().join("fake-studio.sh");
-    fs::write(&fake_bin, "#!/bin/sh\nprintf 'ARGS:%s\\n' \"$*\"\n").unwrap();
-    let mut perms = fs::metadata(&fake_bin).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&fake_bin, perms).unwrap();
-
-    let out = run_tensa(
-        tmp.path(),
-        &[
-            "--url",
-            "http://127.0.0.1:9123",
-            "studio",
-            "--bin",
-            &fake_bin.to_string_lossy(),
-            "--api-key",
-            "sk-test-42",
-        ],
-    );
-    assert!(out.status.success(), "stderr: {}", stderr_str(&out));
-    let txt = stdout_str(&out);
-    assert!(
-        txt.contains("--server http://127.0.0.1:9123 --api-key sk-test-42"),
-        "unexpected forwarded args: {txt}"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn cli_deep_studio_env_vars_tensa_studio_bin_and_api_key_and_missing_bin() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let tmp = TempDir::new().unwrap();
-    let fake_bin = tmp.path().join("env-studio.sh");
-    fs::write(&fake_bin, "#!/bin/sh\nprintf 'ENV_ARGS:%s\\n' \"$*\"\n").unwrap();
-    let mut perms = fs::metadata(&fake_bin).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&fake_bin, perms).unwrap();
-
-    let out = tensa_cmd(tmp.path())
-        .env("TENSA_STUDIO_BIN", &fake_bin)
-        .env("TENSA_API_KEY", "sk-env-99")
-        .env("TENSA_URL", "http://127.0.0.1:7777")
-        .args(["studio"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "stderr: {}", stderr_str(&out));
-    let txt = stdout_str(&out);
-    assert!(txt.contains("--server http://127.0.0.1:7777 --api-key sk-env-99"));
-
-    // Nonexistent explicit --bin must fail cleanly mentioning studio-native build steps.
-    let missing = run_tensa(
-        tmp.path(),
-        &[
-            "studio",
-            "--bin",
-            &tmp.path().join("no_such_studio").to_string_lossy(),
-        ],
-    );
-    assert!(!missing.status.success());
-    assert!(stderr_str(&missing).contains("studio-native"));
 }
 
 #[test]
