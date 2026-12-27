@@ -761,7 +761,7 @@ fn core_e2e_manifest_oversized_and_malformed_json_rejection() {
 }
 
 #[test]
-fn core_e2e_safe_join_canonical_nul_and_symlink_escape() {
+fn core_e2e_safe_join_canonical_nul_and_symlinks() {
     let root = tempdir().expect("root");
     let inside_file = root.path().join("sub/file.bin");
     fs::create_dir_all(root.path().join("sub")).expect("mkdir sub");
@@ -784,51 +784,23 @@ fn core_e2e_safe_join_canonical_nul_and_symlink_escape() {
     #[cfg(unix)]
     {
         let outside = tempdir().expect("outside");
-        let secret = outside.path().join("secret.bin");
-        fs::write(&secret, b"secret").expect("write secret");
+        let external = outside.path().join("weights.bin");
+        fs::write(&external, b"weights").expect("write external");
 
-        let bad_link = root.path().join("sub/escape.bin");
-        std::os::unix::fs::symlink(&secret, &bad_link).expect("symlink escape");
+        for (name, target) in [("external.bin", &external), ("internal.bin", &inside_file)] {
+            let link = root.path().join("sub").join(name);
+            std::os::unix::fs::symlink(target, &link).expect("symlink");
+            assert_eq!(
+                safe_join_canonical(root.path(), &Path::new("sub").join(name)).expect("follow"),
+                fs::canonicalize(target).expect("canon")
+            );
+        }
+
+        std::os::unix::fs::symlink("missing", root.path().join("sub/dangling.bin"))
+            .expect("symlink dangling");
         assert!(matches!(
-            safe_join_canonical(root.path(), Path::new("sub/escape.bin")),
-            Err(CoreError::InvalidPath { .. })
-        ));
-
-        let good_link = root.path().join("sub/internal_link.bin");
-        std::os::unix::fs::symlink(&inside_file, &good_link).expect("symlink internal");
-        assert!(safe_join_canonical(root.path(), Path::new("sub/internal_link.bin")).is_ok());
-    }
-}
-
-#[test]
-fn core_e2e_manifest_hf_hub_snapshot_blobs_symlink_boundary() {
-    #[cfg(unix)]
-    {
-        let hub = tempdir().expect("hub");
-        let repo = hub.path().join("models--ACE-Music--ACE-Music-V1-Flash");
-        let blobs = repo.join("blobs");
-        let evil = repo.join("evil");
-        let snap = repo.join("snapshots/rev123");
-        fs::create_dir_all(&blobs).expect("mkdir blobs");
-        fs::create_dir_all(&evil).expect("mkdir evil");
-        build_mock_model_tree(&snap);
-
-        let blob_target = blobs.join("sha256_valid");
-        fs::write(&blob_target, b"blob-data").expect("write blob");
-        let lm_file = snap.join("lm/model.safetensors");
-        fs::remove_file(&lm_file).expect("rm lm");
-        std::os::unix::fs::symlink("../../../blobs/sha256_valid", &lm_file).expect("link blob");
-
-        assert!(ModelManifest::load(&snap, WeightPrecision::Int4, LoopDepth::Two).is_ok());
-
-        // Sibling directory other than `blobs/` MUST still be rejected.
-        let evil_target = evil.join("not_a_blob");
-        fs::write(&evil_target, b"evil").expect("write evil");
-        fs::remove_file(&lm_file).expect("rm lm link");
-        std::os::unix::fs::symlink("../../../evil/not_a_blob", &lm_file).expect("link evil");
-        assert!(matches!(
-            ModelManifest::load(&snap, WeightPrecision::Int4, LoopDepth::Two),
-            Err(CoreError::InvalidPath { .. })
+            safe_join_canonical(root.path(), Path::new("sub/dangling.bin")),
+            Err(CoreError::Io { .. })
         ));
     }
 }

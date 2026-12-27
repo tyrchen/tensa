@@ -109,26 +109,12 @@ pub struct ModelManifest {
     pub loop_depth: LoopDepth,
 }
 
-/// When `root_canon` is a standard Hugging Face Hub snapshot directory
-/// (`<repo_cache>/snapshots/<rev>`), returns the canonicalized sibling `<repo_cache>/blobs`
-/// directory so content-addressed HF snapshot symlinks (`../../blobs/<hash>`) remain within the
-/// trusted model cache boundary.
-fn hf_snapshot_blobs_root(root_canon: &Path) -> Option<PathBuf> {
-    let snapshots_dir = root_canon.parent()?;
-    if snapshots_dir.file_name().and_then(|n| n.to_str()) != Some("snapshots") {
-        return None;
-    }
-    let repo_dir = snapshots_dir.parent()?;
-    let blobs_dir = repo_dir.join("blobs");
-    if !blobs_dir.is_dir() {
-        return None;
-    }
-    fs::canonicalize(blobs_dir).ok()
-}
-
-/// Safely joins `rel` under `allowed_root`, rejecting absolute paths, NUL bytes, `..` traversal,
-/// and symlinks escaping `allowed_root` (while permitting standard Hugging Face Hub snapshot
-/// symlinks into the sibling `blobs/` directory of the same cached repository).
+/// Safely joins `rel` under `allowed_root` and canonicalizes the result, rejecting absolute paths,
+/// NUL bytes and `..` traversal in `rel`.
+///
+/// Symlinks below `allowed_root` are followed wherever they lead, as in
+/// `tensa_core::SafetensorsRepo::open`: the caller chose that directory, and the Hugging Face Hub
+/// cache stores snapshot files as links into blob stores outside the snapshot.
 ///
 /// # Errors
 /// Returns [`CoreError::InvalidPath`] or [`CoreError::Io`].
@@ -162,20 +148,10 @@ pub fn safe_join_canonical(allowed_root: &Path, rel: &Path) -> CoreResult<PathBu
         source,
     })?;
     let candidate = root_canon.join(rel);
-    let canon = fs::canonicalize(&candidate).map_err(|source| CoreError::Io {
+    fs::canonicalize(&candidate).map_err(|source| CoreError::Io {
         path: candidate,
         source,
-    })?;
-    let within_root = canon.starts_with(&root_canon);
-    let within_hf_blobs =
-        !within_root && hf_snapshot_blobs_root(&root_canon).is_some_and(|b| canon.starts_with(&b));
-    if !within_root && !within_hf_blobs {
-        return Err(CoreError::InvalidPath {
-            path: rel.to_path_buf(),
-            reason: "resolved symlink escapes model root".to_owned(),
-        });
-    }
-    Ok(canon)
+    })
 }
 
 fn optional_safe_join_canonical(allowed_root: &Path, rel: &Path) -> CoreResult<Option<PathBuf>> {
@@ -401,31 +377,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_should_reject_symlink_escaping_model_root() {
-        let root = tempdir();
-        let outside = tempdir();
-        assert!(root.is_ok() && outside.is_ok());
-        if let (Ok(root), Ok(outside)) = (root, outside) {
-            assert!(create_mock_model_tree(root.path()).is_ok());
-            let secret = outside.path().join("outside.safetensors");
-            assert!(fs::write(&secret, b"outside").is_ok());
-            assert!(fs::create_dir_all(root.path().join("drafter")).is_ok());
-            #[cfg(unix)]
-            {
-                assert!(
-                    std::os::unix::fs::symlink(
-                        &secret,
-                        root.path().join("drafter/model.safetensors")
-                    )
-                    .is_ok()
-                );
-                let err = ModelManifest::load(root.path(), WeightPrecision::Int4, LoopDepth::Two);
-                assert!(matches!(err, Err(CoreError::InvalidPath { .. })));
-            }
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn test_should_allow_huggingface_hub_blobs_symlinks() {
@@ -447,6 +398,14 @@ mod tests {
                     .is_ok()
             );
 
+            let manifest = ModelManifest::load(&snap_dir, WeightPrecision::Int4, LoopDepth::Two);
+            assert!(manifest.is_ok());
+
+            // Shared blob store: the repository's blob is itself a link into `<hub>/blobs`.
+            let shared_dir = hub.path().join("blobs/de");
+            assert!(fs::create_dir_all(&shared_dir).is_ok());
+            assert!(fs::rename(&blob_file, shared_dir.join("adbeef")).is_ok());
+            assert!(std::os::unix::fs::symlink("../../blobs/de/adbeef", &blob_file).is_ok());
             let manifest = ModelManifest::load(&snap_dir, WeightPrecision::Int4, LoopDepth::Two);
             assert!(manifest.is_ok());
         }

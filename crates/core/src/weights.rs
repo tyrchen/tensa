@@ -82,13 +82,38 @@ pub struct SafetensorsRepo {
     metadata: HashMap<String, serde_json::Value>,
 }
 
+/// Names the link and its target when `path` is a symlink to a missing file, such as a Hugging Face
+/// Hub cache snapshot whose blob was pruned.
+#[allow(clippy::disallowed_methods)]
+fn reject_dangling_symlink(path: &Path) -> Result<()> {
+    if let Ok(target) = std::fs::read_link(path)
+        && matches!(path.try_exists(), Ok(false))
+    {
+        return Err(BackendError::InvalidArgs {
+            kernel: "SafetensorsRepo::open",
+            reason: format!(
+                "`{}` is a dangling symlink: its target `{}` does not exist",
+                path.display(),
+                target.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
 impl SafetensorsRepo {
     /// Opens and parses the JSON headers of all `.safetensors` shards in `model_dir` (supporting
     /// both sharded `model.safetensors.index.json` and single-file `model.safetensors`).
     ///
+    /// Shard names come from the checkpoint's index, so each must be a plain filename: it can
+    /// never select a path outside `model_dir`. Symlinks inside `model_dir` are followed wherever
+    /// they lead: the caller chose that directory, an index cannot create a link, and the Hugging
+    /// Face Hub cache stores every snapshot file as a link into a blob store outside the snapshot.
+    ///
     /// # Errors
     ///
-    /// Returns [`BackendError`] on missing index/shards or corrupted safetensors headers.
+    /// Returns [`BackendError`] on missing index/shards, shard names that are not plain
+    /// filenames, dangling symlinks or corrupted safetensors headers.
     #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     pub fn open(model_dir: &Path) -> Result<Self> {
         let index_path = model_dir.join("model.safetensors.index.json");
@@ -99,7 +124,6 @@ impl SafetensorsRepo {
                     kernel: "SafetensorsRepo::open",
                     reason: format!("invalid index JSON: {e}"),
                 })?;
-            let canonical_dir = std::fs::canonicalize(model_dir)?;
             let unique: BTreeSet<String> = idx.weight_map.into_values().collect();
             let mut paths = Vec::with_capacity(unique.len());
             for name in unique {
@@ -127,31 +151,17 @@ impl SafetensorsRepo {
                     }
                 }
                 let joined = model_dir.join(&name);
-                if let Ok(canon) = std::fs::canonicalize(&joined)
-                    && !canon.starts_with(&canonical_dir)
-                {
-                    return Err(BackendError::InvalidArgs {
-                        kernel: "SafetensorsRepo::open",
-                        reason: format!("shard `{name}` resolves outside model_dir"),
-                    });
-                }
+                reject_dangling_symlink(&joined)?;
                 paths.push(joined);
             }
             paths
         } else {
             let single = model_dir.join("model.safetensors");
+            reject_dangling_symlink(&single)?;
             if !single.exists() {
                 return Err(BackendError::InvalidArgs {
                     kernel: "SafetensorsRepo::open",
                     reason: format!("no safetensors files found in {}", model_dir.display()),
-                });
-            }
-            let canonical_dir = std::fs::canonicalize(model_dir)?;
-            let canonical_single = std::fs::canonicalize(&single)?;
-            if !canonical_single.starts_with(&canonical_dir) {
-                return Err(BackendError::InvalidArgs {
-                    kernel: "SafetensorsRepo::open",
-                    reason: "model.safetensors symlink resolves outside model_dir".to_owned(),
                 });
             }
             vec![single]

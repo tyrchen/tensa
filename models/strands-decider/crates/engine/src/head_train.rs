@@ -547,15 +547,7 @@ impl TrainedHead {
             )));
         }
         let weights_path = dir.join(&manifest.weights_file);
-        let canonical_dir = std::fs::canonicalize(dir)?;
-        let canonical_weights = std::fs::canonicalize(&weights_path)?;
-        if !canonical_weights.starts_with(&canonical_dir) {
-            return Err(StrandsDeciderError::Config(format!(
-                "weights_file `{}` resolves outside bundle directory",
-                manifest.weights_file
-            )));
-        }
-        let weights_bytes = std::fs::read(&canonical_weights)?;
+        let weights_bytes = std::fs::read(&weights_path)?;
         if weights_bytes.len() > MAX_WEIGHT_BYTES {
             return Err(StrandsDeciderError::Config(
                 "head weights exceed 64 MiB safety cap".to_owned(),

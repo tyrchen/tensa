@@ -335,7 +335,7 @@ fn sd02_bundle_nul_byte_and_empty_weights_file_rejected() -> TestResult {
 
 #[cfg(unix)]
 #[test]
-fn sd03_bundle_escaping_symlink_to_non_safetensors_rejected_cleanly() -> TestResult {
+fn sd03_bundle_symlink_to_non_safetensors_rejected_cleanly() -> TestResult {
     use std::os::unix::fs::symlink;
 
     let outer = tempfile::tempdir()?;
@@ -373,8 +373,27 @@ fn sd03_bundle_escaping_symlink_to_non_safetensors_rejected_cleanly() -> TestRes
     )?;
     assert!(matches!(
         TrainedHead::load_bundle(bundle_dir.path(), None),
-        Err(StrandsDeciderError::Config(_))
+        Err(StrandsDeciderError::Weight { .. })
     ));
+    Ok(())
+}
+
+/// The Hugging Face Hub cache stores every snapshot file as a link into `<repo>/blobs`.
+#[cfg(unix)]
+#[test]
+fn sd03_bundle_loads_from_hf_cache_layout() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let repo = tempfile::tempdir()?;
+    let blobs = repo.path().join("blobs");
+    let snapshot = repo.path().join("snapshots/rev");
+    std::fs::create_dir_all(&snapshot)?;
+    sample_linear_head(4, 3).save_bundle(&blobs)?;
+    for name in ["manifest.json", "head.safetensors"] {
+        symlink(format!("../../blobs/{name}"), snapshot.join(name))?;
+    }
+
+    TrainedHead::load_bundle(&snapshot, None)?;
     Ok(())
 }
 

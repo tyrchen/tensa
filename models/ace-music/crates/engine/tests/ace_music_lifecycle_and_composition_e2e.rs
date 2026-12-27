@@ -408,10 +408,8 @@ fn pipeline_cpu_resolve_vocab_layout_exact_id_mapping() {
 }
 
 #[test]
-fn pipeline_cpu_cwe22_manifest_path_traversal_nested_and_symlink_attacks() {
+fn pipeline_cpu_cwe22_manifest_path_traversal_nested_attacks() {
     let root = tempdir().expect("root");
-    let outside = tempdir().expect("outside");
-    fs::write(outside.path().join("secret.txt"), b"secret").expect("secret");
     create_valid_mock_tree(root.path());
 
     // Direct and nested traversal attacks rejected.
@@ -429,17 +427,6 @@ fn pipeline_cpu_cwe22_manifest_path_traversal_nested_and_symlink_attacks() {
             ),
             "CWE-22 attack not blocked: {attack}"
         );
-    }
-
-    // Symlink inside model directory pointing outside root must be rejected.
-    #[cfg(unix)]
-    {
-        let link_path = root.path().join("lm/escaped_link");
-        std::os::unix::fs::symlink(outside.path().join("secret.txt"), &link_path).expect("symlink");
-        assert!(matches!(
-            safe_join_canonical(root.path(), Path::new("lm/escaped_link")),
-            Err(CoreError::InvalidPath { .. })
-        ));
     }
 }
 

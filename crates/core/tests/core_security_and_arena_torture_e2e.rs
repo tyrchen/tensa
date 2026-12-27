@@ -624,63 +624,135 @@ fn cwe22_rejects_trailing_slash_filename() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Creates `<hub>/models--org--repo/{blobs,snapshots/rev}` and returns `(blobs, snapshot)`.
+#[cfg(unix)]
+fn hf_repo_layout(hub: &Path) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
+    let repo = hub.join("models--org--repo");
+    let (blobs, snapshot) = (repo.join("blobs"), repo.join("snapshots/rev"));
+    fs::create_dir_all(&blobs)?;
+    fs::create_dir_all(&snapshot)?;
+    Ok((blobs, snapshot))
+}
+
 #[cfg(unix)]
 #[test]
-fn cwe22_rejects_escaping_symlink_to_existing_valid_safetensors() -> Result<(), Box<dyn Error>> {
+fn hf_cache_single_file_loads_through_relative_and_absolute_symlinks() -> Result<(), Box<dyn Error>>
+{
     use std::os::unix::fs::symlink;
 
-    let outside = TempDir::new()?;
-    let model_dir = TempDir::new()?;
-    let secret = outside.path().join("outside_valid.safetensors");
-    write_valid_safetensors(&secret, "secret", &[9.0, 8.0, 7.0])?;
+    let hub = TempDir::new()?;
+    let (blobs, snapshot) = hf_repo_layout(hub.path())?;
+    write_valid_safetensors(&blobs.join("abc123"), "w", &[1.0, 2.0])?;
+    let link = snapshot.join("model.safetensors");
 
-    let link = model_dir.path().join("evil_link.safetensors");
-    symlink(&secret, &link)?;
-    write_index_json(model_dir.path(), &[("secret", "evil_link.safetensors")])?;
-
-    let err = SafetensorsRepo::open(model_dir.path());
-    assert!(
-        matches!(err, Err(BackendError::InvalidArgs { .. })),
-        "escaping symlink to valid external safetensors must be rejected, got {err:?}"
-    );
+    for target in [PathBuf::from("../../blobs/abc123"), blobs.join("abc123")] {
+        symlink(&target, &link)?;
+        let repo = SafetensorsRepo::open(&snapshot)?;
+        assert_eq!(repo.load_f32_vec("w")?, vec![1.0, 2.0], "via {target:?}");
+        fs::remove_file(&link)?;
+    }
     Ok(())
 }
 
 #[cfg(unix)]
 #[test]
-fn cwe22_rejects_chained_escaping_symlink_to_outside() -> Result<(), Box<dyn Error>> {
+fn hf_cache_sharded_loads_with_symlinked_index_and_shards() -> Result<(), Box<dyn Error>> {
     use std::os::unix::fs::symlink;
 
-    let outside = TempDir::new()?;
-    let model_dir = TempDir::new()?;
-    let secret = outside.path().join("target.safetensors");
-    write_valid_safetensors(&secret, "t", &[42.0])?;
+    let hub = TempDir::new()?;
+    let (blobs, snapshot) = hf_repo_layout(hub.path())?;
+    write_valid_safetensors(&blobs.join("blob1"), "a", &[1.0])?;
+    write_valid_safetensors(&blobs.join("blob2"), "b", &[2.0])?;
+    write_index_json(
+        &blobs,
+        &[("a", "s-1.safetensors"), ("b", "s-2.safetensors")],
+    )?;
+    symlink(
+        "../../blobs/model.safetensors.index.json",
+        snapshot.join("model.safetensors.index.json"),
+    )?;
+    symlink("../../blobs/blob1", snapshot.join("s-1.safetensors"))?;
+    symlink(blobs.join("blob2"), snapshot.join("s-2.safetensors"))?;
 
-    let hop1 = model_dir.path().join("hop1.safetensors");
-    let hop2 = model_dir.path().join("hop2.safetensors");
-    symlink(&secret, &hop1)?;
-    symlink(&hop1, &hop2)?;
-    write_index_json(model_dir.path(), &[("t", "hop2.safetensors")])?;
+    let repo = SafetensorsRepo::open(&snapshot)?;
+    assert_eq!(repo.load_f32_vec("a")?, vec![1.0]);
+    assert_eq!(repo.load_f32_vec("b")?, vec![2.0]);
+    Ok(())
+}
 
-    let err = SafetensorsRepo::open(model_dir.path());
-    assert!(matches!(err, Err(BackendError::InvalidArgs { .. })));
+/// Newer Hub caches share blobs between repositories: `<repo>/blobs/<hash>` is itself a link into
+/// `<hub>/blobs/<xx>/<hash>`, outside the repository's own cache directory.
+#[cfg(unix)]
+#[test]
+fn hf_cache_shared_blob_store_loads_through_chained_symlinks() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::symlink;
+
+    let hub = TempDir::new()?;
+    let (blobs, snapshot) = hf_repo_layout(hub.path())?;
+    let shared = hub.path().join("blobs/ab");
+    fs::create_dir_all(&shared)?;
+    write_valid_safetensors(&shared.join("cdef"), "w", &[3.0])?;
+    symlink("../../blobs/ab/cdef", blobs.join("etag"))?;
+
+    symlink("../../blobs/etag", snapshot.join("model.safetensors"))?;
+    let single = SafetensorsRepo::open(&snapshot)?;
+    assert_eq!(single.load_f32_vec("w")?, vec![3.0]);
+
+    symlink("../../blobs/etag", snapshot.join("s-1.safetensors"))?;
+    write_index_json(&snapshot, &[("w", "s-1.safetensors")])?;
+    let sharded = SafetensorsRepo::open(&snapshot)?;
+    assert_eq!(sharded.load_f32_vec("w")?, vec![3.0]);
     Ok(())
 }
 
 #[cfg(unix)]
 #[test]
-fn cwe22_rejects_dangling_symlink_escaping_outside() -> Result<(), Box<dyn Error>> {
+fn dangling_symlinks_name_the_link_and_its_missing_target() -> Result<(), Box<dyn Error>> {
     use std::os::unix::fs::symlink;
 
-    let outside = TempDir::new()?;
-    let model_dir = TempDir::new()?;
-    let missing = outside.path().join("does_not_exist.safetensors");
-    let link = model_dir.path().join("dangling.safetensors");
-    symlink(&missing, &link)?;
-    write_index_json(model_dir.path(), &[("t", "dangling.safetensors")])?;
+    let hub = TempDir::new()?;
+    let (_, snapshot) = hf_repo_layout(hub.path())?;
+    let assert_dangling = |link: &str| {
+        let err = SafetensorsRepo::open(&snapshot);
+        assert!(
+            matches!(&err, Err(BackendError::InvalidArgs { reason, .. })
+                if reason.contains("dangling symlink")
+                    && reason.contains(link)
+                    && reason.contains("../../blobs/pruned")),
+            "got {err:?}"
+        );
+    };
 
-    let err = SafetensorsRepo::open(model_dir.path());
-    assert!(err.is_err());
+    symlink("../../blobs/pruned", snapshot.join("model.safetensors"))?;
+    assert_dangling("model.safetensors");
+
+    symlink("../../blobs/pruned", snapshot.join("s-1.safetensors"))?;
+    write_index_json(&snapshot, &[("w", "s-1.safetensors")])?;
+    assert_dangling("s-1.safetensors");
+    Ok(())
+}
+
+/// An index inside an HF snapshot cannot name a blob (or anything else) by path, even though links
+/// to the same blob are followed.
+#[cfg(unix)]
+#[test]
+fn cwe22_rejects_index_traversal_inside_hf_cache_layout() -> Result<(), Box<dyn Error>> {
+    let hub = TempDir::new()?;
+    let (blobs, snapshot) = hf_repo_layout(hub.path())?;
+    let blob = blobs.join("abc123");
+    write_valid_safetensors(&blob, "w", &[1.0])?;
+
+    let absolute = blob.to_string_lossy().into_owned();
+    for name in ["../../blobs/abc123", absolute.as_str()] {
+        write_index_json(&snapshot, &[("w", name)])?;
+        assert!(
+            matches!(
+                SafetensorsRepo::open(&snapshot),
+                Err(BackendError::InvalidArgs { .. })
+            ),
+            "`{name}` must be rejected"
+        );
+    }
     Ok(())
 }
 
