@@ -27,6 +27,12 @@ pub const TENSA_OPS_CUDA_BUNDLE: CudaSourceBundle = CudaSourceBundle {
             "lowbit_ortho_moe.cu",
             include_str!("../cuda/lowbit_ortho_moe.cu"),
         ),
+        ("mamba2.cu", include_str!("../cuda/mamba2.cu")),
+        (
+            "moe_relu2_router.cu",
+            include_str!("../cuda/moe_relu2_router.cu"),
+        ),
+        ("attn_nope.cu", include_str!("../cuda/attn_nope.cu")),
         ("dense_f32.cu", include_str!("../cuda/dense_f32.cu")),
         (
             "infer_quant_common.cu",

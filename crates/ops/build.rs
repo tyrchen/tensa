@@ -22,6 +22,9 @@ fn main() {
         include_files.push("nvfp_mxfp.metal".to_owned());
         include_files.push("kv_rot_4b.metal".to_owned());
         include_files.push("lowbit_ortho_moe.metal".to_owned());
+        include_files.push("mamba2.metal".to_owned());
+        include_files.push("moe_relu2_router.metal".to_owned());
+        include_files.push("attn_nope.metal".to_owned());
     }
     if infer_f32 {
         include_files.push("dense_f32.metal".to_owned());

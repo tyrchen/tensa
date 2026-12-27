@@ -1,0 +1,1085 @@
+//! Metal GPU parity tests for Phase 1 `tensa-ops` shared kernels (`clade:RFC-160`,
+//! `clade:PLAN-122`):
+//! - `SharedMamba2Ops` (Conv1d+SiLU, `T=1` SSM step, Chunked SSD `Q=8/128`, `MambaRMSNormGated`)
+//! - `SharedMoeRouterOps` (warp-parallel & group-limited Sigmoid + Bias Top-K)
+//! - `SharedRelu2MoeOps` (BF16, NVFP4 ungrouped/grouped, MXFP8, MLX-Affine Q4/Q8 ungrouped/grouped)
+//! - `SharedNopeAttnOps` (BF16 GQA, Split-KV FlashDecoding, 4-bit Hadamard Rotated KV)
+#![cfg(target_os = "macos")]
+#![forbid(unsafe_code)]
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+use half::bf16;
+use tensa_core::{
+    Backend, CommandList, DeviceBuffer, Placement, dequantize_mlx_affine_f32,
+    dequantize_mxfp8_block32_to_f32, dequantize_nvfp4_block16_to_f32, f32_to_f8e4m3,
+    f32_to_fp4_e2m1, f32_to_ue8m0_ceil, quantize_bf16_mlx_affine,
+};
+use tensa_metal::MetalContext;
+use tensa_ops::{
+    KvHadamardParams, KvRotQuant4bParams, Mamba2ConvParams, Mamba2NormParams, Mamba2SsmParams,
+    MoeSigmoidRouterParams, NVFP_MOE_TILE_BYTES, NopeAttnParams, NopeKvAppendParams,
+    Relu2MoeParams, SharedKvRotOps, SharedMamba2Ops, SharedMoeRouterOps, SharedNopeAttnOps,
+    SharedNvfpOps, SharedRelu2MoeOps, kv_rot_4b_group_size, metal::SharedOpsLibrary,
+};
+
+struct Rng(u64);
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn f32(&mut self, scale: f32) -> f32 {
+        let u = (self.next_u64() >> 40) as f32 / ((1u32 << 24) as f32);
+        (u * 2.0 - 1.0) * scale
+    }
+    fn vec(&mut self, n: usize, scale: f32) -> Vec<f32> {
+        (0..n).map(|_| self.f32(scale)).collect()
+    }
+}
+
+fn f32_to_bf16_bytes(xs: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(xs.len() * 2);
+    for &x in xs {
+        out.extend_from_slice(&bf16::from_f32(x).to_le_bytes());
+    }
+    out
+}
+
+fn bf16_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| bf16::from_le_bytes(c).to_f32())
+        .collect()
+}
+
+fn f32_bytes(xs: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(xs.len() * 4);
+    for &x in xs {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+fn u32_bytes(xs: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(xs.len() * 4);
+    for &x in xs {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+fn read_f32<B: Backend>(buf: &B::Buffer) -> Vec<f32> {
+    let raw = buf.to_vec().expect("read_to_vec");
+    raw.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect()
+}
+
+fn read_u32<B: Backend>(buf: &B::Buffer) -> Vec<u32> {
+    let raw = buf.to_vec().expect("read_to_vec");
+    raw.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
+        .collect()
+}
+
+fn read_bf16<B: Backend>(buf: &B::Buffer) -> Vec<f32> {
+    bf16_bytes_to_f32(&buf.to_vec().expect("read_to_vec"))
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| (x - y).abs())
+        .fold(0.0_f32, f32::max)
+}
+
+fn silu(x: f32) -> f32 {
+    if x < -80.0 {
+        0.0
+    } else {
+        x / (1.0 + (-x).exp())
+    }
+}
+
+fn softplus(x: f32) -> f32 {
+    if x > 20.0 { x } else { (1.0 + x.exp()).ln() }
+}
+
+fn sigmoid(x: f32) -> f32 {
+    if x < -80.0 {
+        0.0
+    } else {
+        1.0 / (1.0 + (-x).exp())
+    }
+}
+
+fn relu2(x: f32) -> f32 {
+    let r = x.max(0.0);
+    r * r
+}
+
+#[test]
+fn test_mamba2_conv_step_chunked_ssd_and_gated_norm_metal_parity() {
+    let ctx = Arc::new(MetalContext::new().expect("metal context"));
+    let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
+    let ops = SharedMamba2Ops::from_library(ctx.as_ref(), lib.library()).expect("mamba2 ops");
+
+    let mut rng = Rng::new(0x1001);
+    let t = 29usize;
+    let h = 16usize;
+    let d_head = 16usize;
+    let d_inner = h * d_head;
+    let n_groups = 4usize;
+    let n_state = 64usize;
+    let conv_k = 4usize;
+    let conv_dim = d_inner + 2 * n_groups * n_state;
+    let in_stride = d_inner + conv_dim + h;
+    let chunk_size = 8usize;
+
+    // Quantize inputs to BF16 first so CPU oracle sees identical BF16 inputs.
+    let proj_raw = rng.vec(t * in_stride, 0.35);
+    let proj_bytes = f32_to_bf16_bytes(&proj_raw);
+    let proj = bf16_bytes_to_f32(&proj_bytes);
+
+    let conv_w_bytes = f32_to_bf16_bytes(&rng.vec(conv_dim * conv_k, 0.2));
+    let conv_w = bf16_bytes_to_f32(&conv_w_bytes);
+    let conv_b_bytes = f32_to_bf16_bytes(&rng.vec(conv_dim, 0.05));
+    let conv_b = bf16_bytes_to_f32(&conv_b_bytes);
+    let a_log: Vec<f32> = (0..h).map(|i| ((i + 1) as f32 * 0.2).ln()).collect();
+    let dt_bias = rng.vec(h, 0.25);
+    let d_skip: Vec<f32> = (0..h).map(|_| 0.9 + rng.f32(0.1)).collect();
+    let norm_w: Vec<f32> = (0..d_inner).map(|_| 1.0 + rng.f32(0.05)).collect();
+
+    // 1. Run GPU Conv1d + SiLU + Chunked SSD (full T=29) + Grouped RMSNormGated
+    let proj_buf = ctx.device_buffer_from_slice(&proj_bytes).expect("proj");
+    let prev_conv = ctx
+        .alloc_zeroed_buffer((conv_k - 1) * conv_dim * 2, Placement::Host)
+        .expect("prev_conv");
+    let new_conv = ctx
+        .alloc_zeroed_buffer((conv_k - 1) * conv_dim * 2, Placement::Host)
+        .expect("new_conv");
+    let conv_w_buf = ctx.device_buffer_from_slice(&conv_w_bytes).expect("conv_w");
+    let conv_b_buf = ctx.device_buffer_from_slice(&conv_b_bytes).expect("conv_b");
+    let x_bc_buf = ctx
+        .alloc_zeroed_buffer(t * conv_dim * 2, Placement::Host)
+        .expect("x_bc");
+
+    let a_log_buf = ctx
+        .device_buffer_from_slice(&f32_bytes(&a_log))
+        .expect("a_log");
+    let dt_bias_buf = ctx
+        .device_buffer_from_slice(&f32_bytes(&dt_bias))
+        .expect("dt_bias");
+    let d_skip_buf = ctx
+        .device_buffer_from_slice(&f32_bytes(&d_skip))
+        .expect("d_skip");
+    let norm_w_buf = ctx
+        .device_buffer_from_slice(&f32_bytes(&norm_w))
+        .expect("norm_w");
+
+    let ssm_chunk_buf = ctx
+        .alloc_zeroed_buffer(h * d_head * n_state * 4, Placement::Host)
+        .expect("ssm_chunk");
+    let dt_scratch = ctx
+        .alloc_zeroed_buffer(t * h * 4, Placement::Host)
+        .expect("dt");
+    let acs_scratch = ctx
+        .alloc_zeroed_buffer(t * h * 4, Placement::Host)
+        .expect("acs");
+    let num_chunks = t.div_ceil(chunk_size);
+    let chunk_states = ctx
+        .alloc_zeroed_buffer(num_chunks * h * d_head * n_state * 4, Placement::Host)
+        .expect("chunk_states");
+    let y_chunk_buf = ctx
+        .alloc_zeroed_buffer(t * d_inner * 4, Placement::Host)
+        .expect("y_chunk");
+    let norm_out_buf = ctx
+        .alloc_zeroed_buffer(t * d_inner * 2, Placement::Host)
+        .expect("norm_out");
+
+    let mut batch = ctx.begin_batch().expect("batch");
+    ops.conv1d_silu_bf16(
+        &mut batch,
+        proj_buf.view(),
+        prev_conv.view(),
+        conv_w_buf.view(),
+        Some(conv_b_buf.view()),
+        x_bc_buf.view(),
+        new_conv.view(),
+        Mamba2ConvParams {
+            num_tokens: t as u32,
+            in_stride: in_stride as u32,
+            conv_off: d_inner as u32,
+            conv_dim: conv_dim as u32,
+            conv_k: conv_k as u32,
+            has_bias: 1,
+            pad0: 0,
+            pad1: 0,
+        },
+    )
+    .expect("conv1d");
+    batch.barrier().expect("barrier");
+    ops.chunked_ssd_window_f32(
+        &mut batch,
+        x_bc_buf.view(),
+        proj_buf.view(),
+        a_log_buf.view(),
+        dt_bias_buf.view(),
+        d_skip_buf.view(),
+        ssm_chunk_buf.view(),
+        dt_scratch.view(),
+        acs_scratch.view(),
+        chunk_states.view(),
+        y_chunk_buf.view(),
+        Mamba2SsmParams {
+            num_tokens: t as u32,
+            in_stride: in_stride as u32,
+            dt_off: (d_inner + conv_dim) as u32,
+            conv_dim: conv_dim as u32,
+            num_heads: h as u32,
+            d_head: d_head as u32,
+            n_state: n_state as u32,
+            n_groups: n_groups as u32,
+            chunk_size: chunk_size as u32,
+            num_chunks: num_chunks as u32,
+            dt_min: 0.0,
+            dt_max: f32::INFINITY,
+        },
+    )
+    .expect("chunked_ssd");
+    batch.barrier().expect("barrier");
+    ops.grouped_rmsnorm_gated_bf16(
+        &mut batch,
+        y_chunk_buf.view(),
+        proj_buf.view(),
+        norm_w_buf.view(),
+        norm_out_buf.view(),
+        Mamba2NormParams {
+            num_tokens: t as u32,
+            in_stride: in_stride as u32,
+            d_inner: d_inner as u32,
+            n_groups: n_groups as u32,
+            eps: 1e-5,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        },
+    )
+    .expect("grouped_norm");
+    batch.commit_and_wait().expect("wait");
+
+    // 2. Compare GPU Chunked SSD against GPU step-by-step `ssm_step_f32`!
+    let ssm_step_buf = ctx
+        .alloc_zeroed_buffer(h * d_head * n_state * 4, Placement::Host)
+        .expect("ssm_step");
+    let y_step_one = ctx
+        .alloc_zeroed_buffer(d_inner * 4, Placement::Host)
+        .expect("y_one");
+    let mut y_step_all = Vec::with_capacity(t * d_inner);
+    for step in 0..t {
+        let mut sb = ctx.begin_batch().expect("step batch");
+        ops.ssm_step_f32(
+            &mut sb,
+            x_bc_buf
+                .slice(step * conv_dim * 2, conv_dim * 2)
+                .expect("x_bc slice"),
+            proj_buf
+                .slice(step * in_stride * 2, in_stride * 2)
+                .expect("proj slice"),
+            a_log_buf.view(),
+            dt_bias_buf.view(),
+            d_skip_buf.view(),
+            ssm_step_buf.view(),
+            y_step_one.view(),
+            Mamba2SsmParams {
+                num_tokens: 1,
+                in_stride: in_stride as u32,
+                dt_off: (d_inner + conv_dim) as u32,
+                conv_dim: conv_dim as u32,
+                num_heads: h as u32,
+                d_head: d_head as u32,
+                n_state: n_state as u32,
+                n_groups: n_groups as u32,
+                chunk_size: chunk_size as u32,
+                num_chunks: 1,
+                dt_min: 0.0,
+                dt_max: f32::INFINITY,
+            },
+        )
+        .expect("ssm_step");
+        sb.commit_and_wait().expect("step wait");
+        y_step_all.extend_from_slice(&read_f32::<MetalContext>(&y_step_one));
+    }
+
+    let y_chunk = read_f32::<MetalContext>(&y_chunk_buf);
+    let ssm_chunk = read_f32::<MetalContext>(&ssm_chunk_buf);
+    let ssm_step = read_f32::<MetalContext>(&ssm_step_buf);
+    assert!(
+        max_abs_diff(&y_chunk, &y_step_all) < 5e-5,
+        "GPU Chunked SSD vs GPU ssm_step Y diff: {}",
+        max_abs_diff(&y_chunk, &y_step_all)
+    );
+    assert!(
+        max_abs_diff(&ssm_chunk, &ssm_step) < 5e-5,
+        "GPU Chunked SSD vs GPU ssm_step state diff: {}",
+        max_abs_diff(&ssm_chunk, &ssm_step)
+    );
+
+    // 3. Compare against CPU FP32 oracle for Conv1d + SSM + Grouped RMSNormGated!
+    let mut cpu_xbc = vec![0.0_f32; t * conv_dim];
+    let keep = conv_k - 1;
+    for step in 0..t {
+        for ch in 0..conv_dim {
+            let mut acc = conv_b[ch];
+            for tap in 0..conv_k {
+                let src = step as isize + tap as isize - keep as isize;
+                if src >= 0 {
+                    acc = proj[src as usize * in_stride + d_inner + ch]
+                        .mul_add(conv_w[ch * conv_k + tap], acc);
+                }
+            }
+            cpu_xbc[step * conv_dim + ch] = bf16::from_f32(silu(acc)).to_f32();
+        }
+    }
+    let gpu_xbc = read_bf16::<MetalContext>(&x_bc_buf);
+    assert!(
+        max_abs_diff(&cpu_xbc, &gpu_xbc) < 5e-3,
+        "conv1d_silu diff: {}",
+        max_abs_diff(&cpu_xbc, &gpu_xbc)
+    );
+
+    let mut cpu_ssm = vec![0.0_f32; h * d_head * n_state];
+    let mut cpu_y = vec![0.0_f32; t * d_inner];
+    let h_per_g = h / n_groups;
+    for step in 0..t {
+        for hi in 0..h {
+            let g = hi / h_per_g;
+            let dt = softplus(proj[step * in_stride + d_inner + conv_dim + hi] + dt_bias[hi]);
+            let da = (dt * (-a_log[hi].exp())).exp();
+            let b_off = step * conv_dim + d_inner + g * n_state;
+            let c_off = step * conv_dim + d_inner + (n_groups + g) * n_state;
+            for p_idx in 0..d_head {
+                let x_hp = gpu_xbc[step * conv_dim + hi * d_head + p_idx];
+                let sb = (hi * d_head + p_idx) * n_state;
+                let mut acc = d_skip[hi] * x_hp;
+                for n in 0..n_state {
+                    let s = cpu_ssm[sb + n] * da + dt * x_hp * gpu_xbc[b_off + n];
+                    cpu_ssm[sb + n] = s;
+                    acc = s.mul_add(gpu_xbc[c_off + n], acc);
+                }
+                cpu_y[step * d_inner + hi * d_head + p_idx] = acc;
+            }
+        }
+    }
+    assert!(
+        max_abs_diff(&cpu_y, &y_chunk) < 5e-5,
+        "CPU vs GPU Chunked SSD Y diff: {}",
+        max_abs_diff(&cpu_y, &y_chunk)
+    );
+
+    let g_size = d_inner / n_groups;
+    let mut cpu_norm = vec![0.0_f32; t * d_inner];
+    for step in 0..t {
+        for g in 0..n_groups {
+            let g0 = g * g_size;
+            let mut sq = 0.0_f32;
+            for i in 0..g_size {
+                let u = y_chunk[step * d_inner + g0 + i] * silu(proj[step * in_stride + g0 + i]);
+                cpu_norm[step * d_inner + g0 + i] = u;
+                sq = u.mul_add(u, sq);
+            }
+            let rstd = (sq / (g_size as f32) + 1e-5).sqrt().recip();
+            for i in 0..g_size {
+                cpu_norm[step * d_inner + g0 + i] =
+                    bf16::from_f32(cpu_norm[step * d_inner + g0 + i] * rstd * norm_w[g0 + i])
+                        .to_f32();
+            }
+        }
+    }
+    let gpu_norm = read_bf16::<MetalContext>(&norm_out_buf);
+    assert!(
+        max_abs_diff(&cpu_norm, &gpu_norm) <= 0.02,
+        "grouped_rmsnorm_gated diff: {}",
+        max_abs_diff(&cpu_norm, &gpu_norm)
+    );
+}
+
+#[test]
+fn test_moe_sigmoid_bias_router_warp_and_grouped_metal_parity() {
+    let ctx = Arc::new(MetalContext::new().expect("metal context"));
+    let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
+    let ops = SharedMoeRouterOps::from_library(ctx.as_ref(), lib.library()).expect("router ops");
+
+    let mut rng = Rng::new(0x2002);
+    for (e, k, ng, tkg, scale) in [
+        (128usize, 6usize, 1usize, 1usize, 2.5_f32),
+        (32, 4, 4, 2, 1.5),
+    ] {
+        let t = 7usize;
+        let logits = rng.vec(t * e, 1.5);
+        let bias = rng.vec(e, 0.25);
+
+        let logits_buf = ctx
+            .device_buffer_from_slice(&f32_bytes(&logits))
+            .expect("logits");
+        let bias_buf = ctx
+            .device_buffer_from_slice(&f32_bytes(&bias))
+            .expect("bias");
+        let idx_buf = ctx
+            .alloc_zeroed_buffer(t * k * 4, Placement::Host)
+            .expect("idx");
+        let w_buf = ctx
+            .alloc_zeroed_buffer(t * k * 4, Placement::Host)
+            .expect("w");
+
+        let mut batch = ctx.begin_batch().expect("batch");
+        ops.sigmoid_bias_topk_f32(
+            &mut batch,
+            logits_buf.view(),
+            Some(bias_buf.view()),
+            idx_buf.view(),
+            w_buf.view(),
+            MoeSigmoidRouterParams {
+                num_tokens: t as u32,
+                num_experts: e as u32,
+                top_k: k as u32,
+                n_group: ng as u32,
+                topk_group: tkg as u32,
+                has_bias: 1,
+                norm_topk_prob: 1,
+                route_scale: scale,
+                norm_eps: 1e-20,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            },
+        )
+        .expect("router");
+        batch.commit_and_wait().expect("wait");
+
+        let gpu_idx = read_u32::<MetalContext>(&idx_buf);
+        let gpu_w = read_f32::<MetalContext>(&w_buf);
+
+        // Exact CPU reference
+        let g_size = e / ng;
+        for tok in 0..t {
+            let scores: Vec<f32> = logits[tok * e..(tok + 1) * e]
+                .iter()
+                .map(|&v| sigmoid(v))
+                .collect();
+            let mut choice: Vec<f32> = scores.iter().zip(&bias).map(|(&s, &b)| s + b).collect();
+            if ng > 1 && tkg < ng {
+                let mut gs: Vec<(usize, f32)> = (0..ng)
+                    .map(|g| {
+                        let mut v = choice[g * g_size..(g + 1) * g_size].to_vec();
+                        v.sort_by(|a, b| b.total_cmp(a));
+                        (g, v.iter().take(2).sum())
+                    })
+                    .collect();
+                gs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let mut ok = vec![false; ng];
+                for &(g, _) in gs.iter().take(tkg) {
+                    ok[g] = true;
+                }
+                for (g, &allow) in ok.iter().enumerate() {
+                    if !allow {
+                        for x in &mut choice[g * g_size..(g + 1) * g_size] {
+                            *x = 0.0;
+                        }
+                    }
+                }
+            }
+            let mut ranked: Vec<(usize, f32)> = choice.into_iter().enumerate().collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let w_sum: f32 = ranked.iter().take(k).map(|&(ei, _)| scores[ei]).sum();
+            for j in 0..k {
+                assert_eq!(gpu_idx[tok * k + j] as usize, ranked[j].0);
+                let exp_w = scores[ranked[j].0] * scale / (w_sum + 1e-20);
+                assert!((gpu_w[tok * k + j] - exp_w).abs() < 1e-5);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_relu2_moe_bf16_nvfp4_mxfp8_and_mlx_q4_q8_metal_parity() {
+    let ctx = Arc::new(MetalContext::new().expect("metal context"));
+    let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
+    let nvfp_ops = SharedNvfpOps::from_library(ctx.as_ref(), lib.library()).expect("nvfp ops");
+    let moe_ops = SharedRelu2MoeOps::from_library(lib.library()).expect("relu2 moe ops");
+
+    let mut rng = Rng::new(0x3003);
+    let t = 5usize;
+    let e = 8usize;
+    let k = 2usize;
+    let d = 128usize;
+    let inter = 64usize;
+    let gs = 64usize;
+
+    let x_bytes = f32_to_bf16_bytes(&rng.vec(t * d, 0.3));
+    let x = bf16_bytes_to_f32(&x_bytes);
+    let mut topk_idx = Vec::with_capacity(t * k);
+    let mut topk_w = Vec::with_capacity(t * k);
+    for tok in 0..t {
+        topk_idx.push(((tok * 3) % e) as u32);
+        topk_idx.push(((tok * 3 + 1) % e) as u32);
+        topk_w.push(1.4);
+        topk_w.push(1.1);
+    }
+
+    let x_buf = ctx.device_buffer_from_slice(&x_bytes).expect("x");
+    let idx_buf = ctx
+        .device_buffer_from_slice(&u32_bytes(&topk_idx))
+        .expect("idx");
+    let w_buf = ctx
+        .device_buffer_from_slice(&f32_bytes(&topk_w))
+        .expect("w");
+    let inter_buf = ctx
+        .alloc_zeroed_buffer(t * k * inter * 2, Placement::Host)
+        .expect("inter");
+    let out_buf = ctx
+        .alloc_zeroed_buffer(t * d * 4, Placement::Host)
+        .expect("out");
+    let tiles_buf = ctx
+        .alloc_zeroed_buffer(t * k * NVFP_MOE_TILE_BYTES, Placement::Host)
+        .expect("tiles");
+    let tile_cnt_buf = ctx
+        .alloc_zeroed_buffer(12, Placement::Host)
+        .expect("tile_cnt");
+    let partial_buf = ctx
+        .alloc_zeroed_buffer(t * k * d * 4, Placement::Host)
+        .expect("partial");
+
+    let cpu_moe = |w1_deq: &[f32], w2_deq: &[f32]| -> Vec<f32> {
+        let mut out = vec![0.0_f32; t * d];
+        for tok in 0..t {
+            for j in 0..k {
+                let ei = topk_idx[tok * k + j] as usize;
+                let rw = topk_w[tok * k + j];
+                let mut h_vec = vec![0.0_f32; inter];
+                for r in 0..inter {
+                    let mut acc = 0.0_f32;
+                    for c in 0..d {
+                        acc = x[tok * d + c].mul_add(w1_deq[(ei * inter + r) * d + c], acc);
+                    }
+                    h_vec[r] = bf16::from_f32(relu2(acc)).to_f32();
+                }
+                for r in 0..d {
+                    let mut acc = 0.0_f32;
+                    for c in 0..inter {
+                        acc = h_vec[c].mul_add(w2_deq[(ei * d + r) * inter + c], acc);
+                    }
+                    out[tok * d + r] = rw.mul_add(acc, out[tok * d + r]);
+                }
+            }
+        }
+        out
+    };
+
+    let p = Relu2MoeParams {
+        num_tokens: t as u32,
+        top_k: k as u32,
+        hidden_dim: d as u32,
+        inter_dim: inter as u32,
+        num_experts: e as u32,
+        group_size: gs as u32,
+        outer_denom: 1.0,
+        pad0: 0,
+    };
+
+    // 1. BF16
+    let w1_bf16_bytes = f32_to_bf16_bytes(&rng.vec(e * inter * d, 0.15));
+    let w2_bf16_bytes = f32_to_bf16_bytes(&rng.vec(e * d * inter, 0.15));
+    let w1_b = ctx.device_buffer_from_slice(&w1_bf16_bytes).expect("w1");
+    let w2_b = ctx.device_buffer_from_slice(&w2_bf16_bytes).expect("w2");
+    let mut b = ctx.begin_batch().expect("b");
+    moe_ops
+        .bf16_moe_forward_f32(
+            &mut b,
+            x_buf.view(),
+            w1_b.view(),
+            w2_b.view(),
+            idx_buf.view(),
+            w_buf.view(),
+            inter_buf.view(),
+            out_buf.view(),
+            p,
+        )
+        .expect("bf16 moe");
+    b.commit_and_wait().expect("wait");
+    let exp_bf16 = cpu_moe(
+        &bf16_bytes_to_f32(&w1_bf16_bytes),
+        &bf16_bytes_to_f32(&w2_bf16_bytes),
+    );
+    assert!(max_abs_diff(&exp_bf16, &read_f32::<MetalContext>(&out_buf)) < 2e-3);
+
+    // 2. MLX-Affine Q4 (ungrouped + grouped) and Q8
+    for bits in [4u32, 8u32] {
+        let (q1, s1, z1) =
+            quantize_bf16_mlx_affine(&w1_bf16_bytes, e * inter, d, bits, gs as u32).expect("q1");
+        let (q2, s2, z2) =
+            quantize_bf16_mlx_affine(&w2_bf16_bytes, e * d, inter, bits, gs as u32).expect("q2");
+        let w1_deq =
+            dequantize_mlx_affine_f32(&q1, &s1, &z1, e * inter, d, bits, gs as u32).expect("deq1");
+        let w2_deq =
+            dequantize_mlx_affine_f32(&q2, &s2, &z2, e * d, inter, bits, gs as u32).expect("deq2");
+        let exp_q = cpu_moe(&w1_deq, &w2_deq);
+
+        let q1_b = ctx.device_buffer_from_slice(&q1).expect("q1b");
+        let s1_b = ctx.device_buffer_from_slice(&s1).expect("s1b");
+        let z1_b = ctx.device_buffer_from_slice(&z1).expect("z1b");
+        let q2_b = ctx.device_buffer_from_slice(&q2).expect("q2b");
+        let s2_b = ctx.device_buffer_from_slice(&s2).expect("s2b");
+        let z2_b = ctx.device_buffer_from_slice(&z2).expect("z2b");
+
+        // Ungrouped
+        let mut b = ctx.begin_batch().expect("b");
+        moe_ops
+            .mlx_moe_relu2_forward_f32(
+                &mut b,
+                bits,
+                x_buf.view(),
+                q1_b.view(),
+                s1_b.view(),
+                z1_b.view(),
+                q2_b.view(),
+                s2_b.view(),
+                z2_b.view(),
+                idx_buf.view(),
+                w_buf.view(),
+                inter_buf.view(),
+                out_buf.view(),
+                None,
+                p,
+            )
+            .expect("mlx moe");
+        b.commit_and_wait().expect("wait");
+        assert!(
+            max_abs_diff(&exp_q, &read_f32::<MetalContext>(&out_buf)) < 2e-3,
+            "mlx {bits}b ungrouped diff: {}",
+            max_abs_diff(&exp_q, &read_f32::<MetalContext>(&out_buf))
+        );
+
+        // Grouped (4-bit)
+        if bits == 4 {
+            let mut b = ctx.begin_batch().expect("b");
+            moe_ops
+                .mlx_moe_relu2_forward_f32(
+                    &mut b,
+                    4,
+                    x_buf.view(),
+                    q1_b.view(),
+                    s1_b.view(),
+                    z1_b.view(),
+                    q2_b.view(),
+                    s2_b.view(),
+                    z2_b.view(),
+                    idx_buf.view(),
+                    w_buf.view(),
+                    inter_buf.view(),
+                    out_buf.view(),
+                    Some((tiles_buf.view(), tile_cnt_buf.view(), partial_buf.view())),
+                    p,
+                )
+                .expect("mlx grouped moe");
+            b.commit_and_wait().expect("wait");
+            assert!(
+                max_abs_diff(&exp_q, &read_f32::<MetalContext>(&out_buf)) < 2e-3,
+                "mlx 4b grouped diff: {}",
+                max_abs_diff(&exp_q, &read_f32::<MetalContext>(&out_buf))
+            );
+        }
+    }
+
+    // 3. NVFP4 (ungrouped + grouped, ModelOpt outer_denom = 1.0)
+    let make_nvfp4 =
+        |rows: usize, cols: usize, r: &mut Rng| -> (Vec<u8>, Vec<u8>, Vec<f32>, Vec<f32>) {
+            let mut pk = vec![0u8; rows * (cols / 2)];
+            let mut sc = vec![0u8; rows * (cols / 16)];
+            let amax = vec![0.125_f32; e];
+            let rows_per_e = rows / e;
+            let mut deq = Vec::with_capacity(rows * cols);
+            for ei in 0..e {
+                for lr in 0..rows_per_e {
+                    let row = ei * rows_per_e + lr;
+                    for blk in 0..(cols / 16) {
+                        let s_byte = f32_to_f8e4m3(0.5 + (blk % 3) as f32 * 0.25);
+                        sc[row * (cols / 16) + blk] = s_byte;
+                        for p2 in 0..8 {
+                            let c0 = f32_to_fp4_e2m1(r.f32(3.0));
+                            let c1 = f32_to_fp4_e2m1(r.f32(3.0));
+                            pk[row * (cols / 2) + blk * 8 + p2] = (c0 & 0xF) | ((c1 & 0xF) << 4);
+                        }
+                    }
+                }
+                let e_pk = &pk[ei * rows_per_e * (cols / 2)..(ei + 1) * rows_per_e * (cols / 2)];
+                let e_sc = &sc[ei * rows_per_e * (cols / 16)..(ei + 1) * rows_per_e * (cols / 16)];
+                deq.extend_from_slice(
+                    &dequantize_nvfp4_block16_to_f32(e_pk, e_sc, amax[ei], rows_per_e, cols)
+                        .expect("deq nvfp4"),
+                );
+            }
+            (pk, sc, amax, deq)
+        };
+    let (n1_pk, n1_sc, n1_am, n1_deq) = make_nvfp4(e * inter, d, &mut rng);
+    let (n2_pk, n2_sc, n2_am, n2_deq) = make_nvfp4(e * d, inter, &mut rng);
+    let exp_nvfp4 = cpu_moe(&n1_deq, &n2_deq);
+
+    let n1_pk_b = ctx.device_buffer_from_slice(&n1_pk).expect("n1pk");
+    let n1_sc_b = ctx.device_buffer_from_slice(&n1_sc).expect("n1sc");
+    let n1_am_b = ctx
+        .device_buffer_from_slice(&f32_bytes(&n1_am))
+        .expect("n1am");
+    let n2_pk_b = ctx.device_buffer_from_slice(&n2_pk).expect("n2pk");
+    let n2_sc_b = ctx.device_buffer_from_slice(&n2_sc).expect("n2sc");
+    let n2_am_b = ctx
+        .device_buffer_from_slice(&f32_bytes(&n2_am))
+        .expect("n2am");
+
+    for grouped in [false, true] {
+        let mut b = ctx.begin_batch().expect("b");
+        moe_ops
+            .nvfp4_moe_relu2_forward_f32(
+                &mut b,
+                &nvfp_ops,
+                x_buf.view(),
+                n1_pk_b.view(),
+                n1_sc_b.view(),
+                n1_am_b.view(),
+                n2_pk_b.view(),
+                n2_sc_b.view(),
+                n2_am_b.view(),
+                idx_buf.view(),
+                w_buf.view(),
+                inter_buf.view(),
+                out_buf.view(),
+                grouped.then(|| (tiles_buf.view(), tile_cnt_buf.view(), partial_buf.view())),
+                p,
+            )
+            .expect("nvfp4 moe");
+        b.commit_and_wait().expect("wait");
+        assert!(
+            max_abs_diff(&exp_nvfp4, &read_f32::<MetalContext>(&out_buf)) < 3e-3,
+            "nvfp4 grouped={grouped} diff: {}",
+            max_abs_diff(&exp_nvfp4, &read_f32::<MetalContext>(&out_buf))
+        );
+    }
+
+    // 4. MXFP8
+    let make_mxfp8 = |rows: usize, cols: usize, r: &mut Rng| -> (Vec<u8>, Vec<u8>, Vec<f32>) {
+        let mut w = vec![0u8; rows * cols];
+        let mut sc = vec![0u8; rows * (cols / 32)];
+        for s in &mut sc {
+            *s = f32_to_ue8m0_ceil(0.25);
+        }
+        for wb in &mut w {
+            *wb = f32_to_f8e4m3(r.f32(1.5));
+        }
+        let deq = dequantize_mxfp8_block32_to_f32(&w, &sc, rows, cols).expect("deq mxfp8");
+        (w, sc, deq)
+    };
+    let (m1_w, m1_s, m1_deq) = make_mxfp8(e * inter, d, &mut rng);
+    let (m2_w, m2_s, m2_deq) = make_mxfp8(e * d, inter, &mut rng);
+    let exp_mxfp8 = cpu_moe(&m1_deq, &m2_deq);
+    let m1_wb = ctx.device_buffer_from_slice(&m1_w).expect("m1w");
+    let m1_sb = ctx.device_buffer_from_slice(&m1_s).expect("m1s");
+    let m2_wb = ctx.device_buffer_from_slice(&m2_w).expect("m2w");
+    let m2_sb = ctx.device_buffer_from_slice(&m2_s).expect("m2s");
+
+    let mut b = ctx.begin_batch().expect("b");
+    moe_ops
+        .mxfp8_moe_relu2_forward_f32(
+            &mut b,
+            &nvfp_ops,
+            x_buf.view(),
+            m1_wb.view(),
+            m1_sb.view(),
+            m2_wb.view(),
+            m2_sb.view(),
+            idx_buf.view(),
+            w_buf.view(),
+            inter_buf.view(),
+            out_buf.view(),
+            p,
+        )
+        .expect("mxfp8 moe");
+    b.commit_and_wait().expect("wait");
+    assert!(
+        max_abs_diff(&exp_mxfp8, &read_f32::<MetalContext>(&out_buf)) < 3e-3,
+        "mxfp8 diff: {}",
+        max_abs_diff(&exp_mxfp8, &read_f32::<MetalContext>(&out_buf))
+    );
+}
+
+#[test]
+fn test_nope_gqa_bf16_splitkv_and_rotq4_metal_parity() {
+    let ctx = Arc::new(MetalContext::new().expect("metal context"));
+    let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
+    let attn = SharedNopeAttnOps::<MetalContext>::from_library(lib.library()).expect("nope attn");
+    let kv_rot = SharedKvRotOps::from_library(ctx.as_ref(), lib.library()).expect("kv rot");
+
+    let mut rng = Rng::new(0x4004);
+    let h_q = 32usize;
+    let h_kv = 2usize;
+    let hd = 128usize;
+    let cap = 64usize;
+    let t1 = 19usize;
+    let t2 = 1usize;
+    let scale = (hd as f32).sqrt().recip();
+
+    let q1_bytes = f32_to_bf16_bytes(&rng.vec(t1 * h_q * hd, 0.35));
+    let k1_bytes = f32_to_bf16_bytes(&rng.vec(t1 * h_kv * hd, 0.35));
+    let v1_bytes = f32_to_bf16_bytes(&rng.vec(t1 * h_kv * hd, 0.35));
+    let q2_bytes = f32_to_bf16_bytes(&rng.vec(t2 * h_q * hd, 0.35));
+    let k2_bytes = f32_to_bf16_bytes(&rng.vec(t2 * h_kv * hd, 0.35));
+    let v2_bytes = f32_to_bf16_bytes(&rng.vec(t2 * h_kv * hd, 0.35));
+
+    let q1_b = ctx.device_buffer_from_slice(&q1_bytes).expect("q1");
+    let k1_b = ctx.device_buffer_from_slice(&k1_bytes).expect("k1");
+    let v1_b = ctx.device_buffer_from_slice(&v1_bytes).expect("v1");
+    let q2_b = ctx.device_buffer_from_slice(&q2_bytes).expect("q2");
+    let k2_b = ctx.device_buffer_from_slice(&k2_bytes).expect("k2");
+    let v2_b = ctx.device_buffer_from_slice(&v2_bytes).expect("v2");
+
+    let k_cache = ctx
+        .alloc_zeroed_buffer(cap * h_kv * hd * 2, Placement::Host)
+        .expect("kc");
+    let v_cache = ctx
+        .alloc_zeroed_buffer(cap * h_kv * hd * 2, Placement::Host)
+        .expect("vc");
+    let out1_b = ctx
+        .alloc_zeroed_buffer(t1 * h_q * hd * 2, Placement::Host)
+        .expect("o1");
+    let out2_b = ctx
+        .alloc_zeroed_buffer(t2 * h_q * hd * 2, Placement::Host)
+        .expect("o2");
+    let out2_split_b = ctx
+        .alloc_zeroed_buffer(t2 * h_q * hd * 2, Placement::Host)
+        .expect("o2s");
+
+    let splits = 4usize;
+    let partial_o = ctx
+        .alloc_zeroed_buffer(h_q * splits * hd * 4, Placement::Host)
+        .expect("po");
+    let partial_lse = ctx
+        .alloc_zeroed_buffer(h_q * splits * 2 * 4, Placement::Host)
+        .expect("pl");
+
+    let mut b = ctx.begin_batch().expect("b");
+    attn.kv_append_bf16(
+        &mut b,
+        k1_b.view(),
+        v1_b.view(),
+        k_cache.view(),
+        v_cache.view(),
+        NopeKvAppendParams {
+            num_tokens: t1 as u32,
+            n_kv_heads: h_kv as u32,
+            head_dim: hd as u32,
+            start_pos: 0,
+            capacity: cap as u32,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        },
+    )
+    .expect("append1");
+    b.barrier().expect("bar");
+    attn.gqa_attn_bf16(
+        &mut b,
+        q1_b.view(),
+        k_cache.view(),
+        v_cache.view(),
+        out1_b.view(),
+        NopeAttnParams {
+            q_len: t1 as u32,
+            kv_len: t1 as u32,
+            start_pos: 0,
+            n_heads: h_q as u32,
+            n_kv_heads: h_kv as u32,
+            head_dim: hd as u32,
+            num_splits: 1,
+            group_size: 32,
+            scale,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        },
+    )
+    .expect("attn1");
+    b.barrier().expect("bar");
+    attn.kv_append_bf16(
+        &mut b,
+        k2_b.view(),
+        v2_b.view(),
+        k_cache.view(),
+        v_cache.view(),
+        NopeKvAppendParams {
+            num_tokens: t2 as u32,
+            n_kv_heads: h_kv as u32,
+            head_dim: hd as u32,
+            start_pos: t1 as u32,
+            capacity: cap as u32,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        },
+    )
+    .expect("append2");
+    b.barrier().expect("bar");
+    let dec_p = NopeAttnParams {
+        q_len: 1,
+        kv_len: (t1 + t2) as u32,
+        start_pos: t1 as u32,
+        n_heads: h_q as u32,
+        n_kv_heads: h_kv as u32,
+        head_dim: hd as u32,
+        num_splits: splits as u32,
+        group_size: 32,
+        scale,
+        pad0: 0,
+        pad1: 0,
+        pad2: 0,
+    };
+    attn.gqa_attn_bf16(
+        &mut b,
+        q2_b.view(),
+        k_cache.view(),
+        v_cache.view(),
+        out2_b.view(),
+        dec_p,
+    )
+    .expect("attn2");
+    attn.gqa_decode_splitkv_bf16(
+        &mut b,
+        q2_b.view(),
+        k_cache.view(),
+        v_cache.view(),
+        partial_o.view(),
+        partial_lse.view(),
+        out2_split_b.view(),
+        dec_p,
+    )
+    .expect("splitkv2");
+    b.commit_and_wait().expect("wait");
+
+    let gpu_o2 = read_bf16::<MetalContext>(&out2_b);
+    let gpu_o2_split = read_bf16::<MetalContext>(&out2_split_b);
+    assert!(
+        max_abs_diff(&gpu_o2, &gpu_o2_split) < 2e-3,
+        "split-KV vs direct decode diff: {}",
+        max_abs_diff(&gpu_o2, &gpu_o2_split)
+    );
+
+    // Verify RotQ4 KV pipeline end-to-end against BF16 output
+    let gs = kv_rot_4b_group_size(hd);
+    let n_grps = hd / gs;
+    let k_pk = ctx
+        .alloc_zeroed_buffer(cap * h_kv * (hd / 2), Placement::Host)
+        .expect("kpk");
+    let k_mt = ctx
+        .alloc_zeroed_buffer(cap * h_kv * n_grps * 4, Placement::Host)
+        .expect("kmt");
+    let v_pk = ctx
+        .alloc_zeroed_buffer(cap * h_kv * (hd / 2), Placement::Host)
+        .expect("vpk");
+    let v_mt = ctx
+        .alloc_zeroed_buffer(cap * h_kv * n_grps * 4, Placement::Host)
+        .expect("vmt");
+    let q2_rot = ctx
+        .alloc_zeroed_buffer(h_q * hd * 2, Placement::Host)
+        .expect("q2r");
+    let o2_rot = ctx
+        .alloc_zeroed_buffer(h_q * hd * 2, Placement::Host)
+        .expect("o2r");
+
+    let mut b = ctx.begin_batch().expect("b");
+    let q_p1 = KvRotQuant4bParams {
+        num_tokens: t1 as u32,
+        n_kv_heads: h_kv as u32,
+        head_dim: hd as u32,
+        group_size: gs as u32,
+        start_pos: 0,
+        capacity: cap as u32,
+        page_size: 0,
+        num_pages: 0,
+    };
+    kv_rot
+        .rot_quant_4b_bf16(&mut b, k1_b.view(), None, k_pk.view(), k_mt.view(), q_p1)
+        .expect("rk1");
+    kv_rot
+        .rot_quant_4b_bf16(&mut b, v1_b.view(), None, v_pk.view(), v_mt.view(), q_p1)
+        .expect("rv1");
+    let q_p2 = KvRotQuant4bParams {
+        num_tokens: 1,
+        start_pos: t1 as u32,
+        ..q_p1
+    };
+    kv_rot
+        .rot_quant_4b_bf16(&mut b, k2_b.view(), None, k_pk.view(), k_mt.view(), q_p2)
+        .expect("rk2");
+    kv_rot
+        .rot_quant_4b_bf16(&mut b, v2_b.view(), None, v_pk.view(), v_mt.view(), q_p2)
+        .expect("rv2");
+    kv_rot
+        .hadamard_rot_bf16(
+            &mut b,
+            q2_b.view(),
+            q2_rot.view(),
+            KvHadamardParams {
+                num_rows: h_q as u32,
+                head_dim: hd as u32,
+                pad0: 0,
+                pad1: 0,
+            },
+        )
+        .expect("rotq");
+    b.barrier().expect("bar");
+    attn.gqa_decode_splitkv_rotq4_bf16(
+        &mut b,
+        q2_rot.view(),
+        k_pk.view(),
+        k_mt.view(),
+        v_pk.view(),
+        v_mt.view(),
+        partial_o.view(),
+        partial_lse.view(),
+        o2_rot.view(),
+        dec_p,
+    )
+    .expect("rotq4 splitkv");
+    b.barrier().expect("bar");
+    kv_rot
+        .hadamard_rot_bf16(
+            &mut b,
+            o2_rot.view(),
+            o2_rot.view(),
+            KvHadamardParams {
+                num_rows: h_q as u32,
+                head_dim: hd as u32,
+                pad0: 0,
+                pad1: 0,
+            },
+        )
+        .expect("unroto");
+    b.commit_and_wait().expect("wait");
+
+    let gpu_o2_rot = read_bf16::<MetalContext>(&o2_rot);
+    let rot_diff = max_abs_diff(&gpu_o2, &gpu_o2_rot);
+    assert!(rot_diff < 0.04, "RotQ4 split-KV diff too large: {rot_diff}");
+}
