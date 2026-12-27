@@ -14,7 +14,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Instant, UNIX_EPOCH},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use axum::{
@@ -56,6 +56,35 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 /// Maximum number of concurrent in-flight F5-TTS synthesis jobs allowed to hold loaded voice
 /// snapshots (up to 128 MiB LoRA bytes each) in host memory at once.
 const MAX_INFLIGHT_F5_JOBS: usize = 4;
+
+/// Maximum time the shared GPU worker waits on a full streaming channel before abandoning a
+/// stalled client so other synthesis requests are never blocked indefinitely.
+const F5_STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum wait for terminal (`Done` / `Error`) streaming events.
+const F5_STREAM_TERMINAL_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn send_stream_event_bounded(
+    stream_tx: &mpsc::Sender<F5StreamEvent>,
+    mut event: F5StreamEvent,
+    shutdown: &AtomicBool,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match stream_tx.try_send(event) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(mpsc::error::TrySendError::Full(returned)) => {
+                if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    return false;
+                }
+                event = returned;
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
 
 /// Default F5-TTS Hugging Face Hub repository (`F5TTS_v1_Base`).
 pub const F5_TTS_HF_REPO: &str = "SWivid/F5-TTS";
@@ -706,7 +735,12 @@ impl LoadedF5Tts {
                                         apply_edge_fade(&mut wav);
                                     }
                                     total_samples += wav.len();
-                                    if stream_tx.blocking_send(F5StreamEvent::Chunk(wav)).is_err() {
+                                    if !send_stream_event_bounded(
+                                        &stream_tx,
+                                        F5StreamEvent::Chunk(wav),
+                                        &shutdown_bg,
+                                        F5_STREAM_SEND_TIMEOUT,
+                                    ) {
                                         break;
                                     }
                                 }
@@ -726,10 +760,20 @@ impl LoadedF5Tts {
                             });
                             match res {
                                 Ok(stats) => {
-                                    let _ = stream_tx.blocking_send(F5StreamEvent::Done(stats));
+                                    let _ = send_stream_event_bounded(
+                                        &stream_tx,
+                                        F5StreamEvent::Done(stats),
+                                        &shutdown_bg,
+                                        F5_STREAM_TERMINAL_SEND_TIMEOUT,
+                                    );
                                 }
                                 Err(err) => {
-                                    let _ = stream_tx.blocking_send(F5StreamEvent::Error(err));
+                                    let _ = send_stream_event_bounded(
+                                        &stream_tx,
+                                        F5StreamEvent::Error(err),
+                                        &shutdown_bg,
+                                        F5_STREAM_TERMINAL_SEND_TIMEOUT,
+                                    );
                                 }
                             }
                         }
@@ -1339,5 +1383,27 @@ mod tests {
         let del = delete_f5tts_voice_in_dir(root.clone(), "studio_speaker".to_owned()).await;
         assert_eq!(del.status(), StatusCode::OK);
         assert!(!root.join("studio_speaker").exists());
+    }
+
+    #[test]
+    fn test_send_stream_event_bounded_abandons_stalled_channel() {
+        let (tx, _rx) = mpsc::channel::<F5StreamEvent>(1);
+        let shutdown = AtomicBool::new(false);
+        assert!(send_stream_event_bounded(
+            &tx,
+            F5StreamEvent::Chunk(vec![0.0]),
+            &shutdown,
+            Duration::from_millis(50),
+        ));
+        // Channel is now full with an unread receiver; bounded send must time out and return false
+        // rather than blocking the shared GPU worker thread forever.
+        let t0 = Instant::now();
+        assert!(!send_stream_event_bounded(
+            &tx,
+            F5StreamEvent::Chunk(vec![1.0]),
+            &shutdown,
+            Duration::from_millis(30),
+        ));
+        assert!(t0.elapsed() < Duration::from_secs(1));
     }
 }
