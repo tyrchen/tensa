@@ -529,6 +529,12 @@ struct SpeechRequest {
     /// Enable official F5-TTS EPSS step schedule (default `true`).
     #[serde(default, alias = "use_epss", alias = "epss")]
     use_epss: Option<bool>,
+    /// Number of final F5-TTS ODE steps to skip CFG (`B=1` conditional-only, default `0`).
+    #[serde(default, alias = "cfg_skip_tail")]
+    cfg_skip_tail: Option<usize>,
+    /// TeaCache relative-L1 skip threshold for F5-TTS (`0.0` disables, typical `0.10..=0.16`).
+    #[serde(default, alias = "tea_cache_thresh")]
+    tea_cache_thresh: Option<f32>,
 }
 
 fn default_wav() -> String {
@@ -644,24 +650,62 @@ async fn handle_audio_speech(
         let handle = loaded_f5.handle();
         let format = req.response_format.trim().to_ascii_lowercase();
         let inline_ref_text = req.ref_text.as_deref().or(req.prompt_text.as_deref());
-        let outcome = match crate::f5tts::synthesize_f5tts(
-            &handle,
-            crate::f5tts::F5SynthParams {
-                text,
-                voice: req.voice.as_deref(),
-                ref_wav: ref_wav.as_deref().or(prompt_wav.as_deref()),
-                ref_text: inline_ref_text,
-                steps: req.inference_timesteps.unwrap_or(16),
-                use_epss: req.use_epss.unwrap_or(true),
-                cfg: req.cfg_value.unwrap_or(2.0),
-                sway: req.sway.unwrap_or(-1.0),
-                speed: req.speed,
-                seed: req.seed.unwrap_or(42),
-                format: &format,
-            },
-        )
-        .await
-        {
+        let f5_params = crate::f5tts::F5SynthParams {
+            text,
+            voice: req.voice.as_deref(),
+            ref_wav: ref_wav.as_deref().or(prompt_wav.as_deref()),
+            ref_text: inline_ref_text,
+            steps: req.inference_timesteps.unwrap_or(16),
+            use_epss: req.use_epss.unwrap_or(true),
+            cfg: req.cfg_value.unwrap_or(2.0),
+            cfg_skip_tail: req.cfg_skip_tail.unwrap_or(0),
+            tea_cache_thresh: req.tea_cache_thresh.unwrap_or(0.0),
+            sway: req.sway.unwrap_or(-1.0),
+            speed: req.speed,
+            auto_chunk: req.auto_chunk.unwrap_or(true),
+            chunk_max_units: req.chunk_max_units.unwrap_or(0),
+            seed: req.seed.unwrap_or(42),
+            format: &format,
+        };
+        if req.stream {
+            let stream_rx = match crate::f5tts::synthesize_f5tts_stream(&handle, f5_params).await {
+                Ok(rx) => rx,
+                Err(err) => return api_error(StatusCode::BAD_REQUEST, "tts_failed", err),
+            };
+            let byte_stream = futures_util::stream::unfold(
+                (stream_rx, Some(lease)),
+                |(mut rx, lease_guard)| async move {
+                    match rx.recv().await {
+                        Some(crate::f5tts::F5StreamEvent::Chunk(samples)) => {
+                            let bytes = f32_pcm_to_s16le(&samples);
+                            Some((Ok::<_, std::io::Error>(bytes), (rx, lease_guard)))
+                        }
+                        Some(crate::f5tts::F5StreamEvent::Error(err)) => {
+                            drop(lease_guard);
+                            Some((Err(std::io::Error::other(err)), (rx, None)))
+                        }
+                        Some(crate::f5tts::F5StreamEvent::Done(_)) | None => {
+                            drop(lease_guard);
+                            None
+                        }
+                    }
+                },
+            )
+            .boxed();
+
+            let sr = tensa_f5_tts::TARGET_SR;
+            let mut resp = Response::new(Body::from_stream(byte_stream));
+            if let Ok(ct) =
+                HeaderValue::from_str(&format!("audio/pcm; rate={sr}; channels=1; format=s16le"))
+            {
+                resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+            }
+            if let Ok(sr_hdr) = HeaderValue::from_str(&sr.to_string()) {
+                resp.headers_mut().insert("x-audio-sample-rate", sr_hdr);
+            }
+            return resp;
+        }
+        let outcome = match crate::f5tts::synthesize_f5tts(&handle, f5_params).await {
             Ok(out) => out,
             Err(err) => return api_error(StatusCode::BAD_REQUEST, "tts_failed", err),
         };
@@ -675,6 +719,7 @@ async fn handle_audio_speech(
                 "voice": req.voice,
                 "hasLora": outcome.stats.has_lora,
                 "steps": outcome.stats.steps,
+                "chunks": outcome.stats.chunks,
                 "cfg": req.cfg_value.unwrap_or(2.0),
                 "speed": req.speed,
                 "sampleRate": outcome.stats.sample_rate,
@@ -717,6 +762,9 @@ async fn handle_audio_speech(
         }
         if let Ok(rtf) = HeaderValue::from_str(&format!("{:.3}", outcome.stats.rtf)) {
             resp.headers_mut().insert("x-tensa-rtf", rtf);
+        }
+        if let Ok(chunks) = HeaderValue::from_str(&outcome.stats.chunks.to_string()) {
+            resp.headers_mut().insert("x-tensa-chunks", chunks);
         }
         if let Some(id) = artifact_id
             && let Ok(val) = HeaderValue::from_str(&id)

@@ -5,16 +5,24 @@ import {
   Loader2,
   Play,
   Plus,
+  Radio,
   RefreshCw,
+  Square,
   Trash2,
   Upload,
   Wand2,
   X,
+  Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MicRecorder, type RecordedAudioResult } from "../../components/studio/MicRecorder";
 import { WaveformPlayer } from "../../components/studio/WaveformPlayer";
-import { blobToBase64, decodeAudioFileToWav } from "../../lib/audioUtils";
+import {
+  blobToBase64,
+  createStreamingPcmPlayer,
+  decodeAudioFileToWav,
+  type StreamingPcmPlayer,
+} from "../../lib/audioUtils";
 import {
   deleteArtifact,
   fetchHistory,
@@ -33,6 +41,8 @@ export interface F5TtsVoiceDto {
   refDurationSecs: number;
   loraSizeBytes: number;
   createdAtUnix: number;
+  defaultSteps?: number | null;
+  defaultCfg?: number | null;
 }
 
 const SAMPLE_PROMPTS = [
@@ -84,13 +94,17 @@ export function F5TtsWorkbench({
   const [newLoraAlpha, setNewLoraAlpha] = useState(32);
   const [savingVoice, setSavingVoice] = useState(false);
 
-  // Synthesis parameters (fast BF16 NAX + EPSS 16-step default)
+  // Synthesis parameters (fast BF16 NAX + EPSS + streaming auto-chunk default)
   const [steps, setSteps] = useState(16);
   const [useEpss, setUseEpss] = useState(true);
   const [cfg, setCfg] = useState(2.0);
   const [speed, setSpeed] = useState(1.0);
   const [sway, setSway] = useState(-1.0);
   const [seedInput, setSeedInput] = useState("42");
+  const [streamAudio, setStreamAudio] = useState(true);
+  const [autoChunk, setAutoChunk] = useState(true);
+  const [cfgSkipTail, setCfgSkipTail] = useState(4);
+  const [teaCacheThresh, setTeaCacheThresh] = useState(0.0);
 
   const [busy, setBusy] = useState(false);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
@@ -102,16 +116,45 @@ export function F5TtsWorkbench({
   const inlineRefInputRef = useRef<HTMLInputElement | null>(null);
   const newRefInputRef = useRef<HTMLInputElement | null>(null);
   const newLoraInputRef = useRef<HTMLInputElement | null>(null);
+  const streamPlayerRef = useRef<StreamingPcmPlayer | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
   const hasAutoSelectedRef = useRef(false);
+
+  const applyVoiceDefaults = useCallback((voice: F5TtsVoiceDto | undefined) => {
+    if (!voice) return;
+    if (typeof voice.defaultSteps === "number" && voice.defaultSteps >= 1) {
+      setSteps(voice.defaultSteps);
+      setCfgSkipTail(voice.defaultSteps <= 8 ? 0 : Math.floor(voice.defaultSteps / 4));
+    } else {
+      setSteps(16);
+      setCfgSkipTail(4);
+    }
+    if (typeof voice.defaultCfg === "number" && voice.defaultCfg >= 0) {
+      setCfg(voice.defaultCfg);
+      if (voice.defaultCfg <= 0.01) setCfgSkipTail(0);
+    } else {
+      setCfg(2.0);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      streamPlayerRef.current?.dispose();
+    };
+  }, []);
 
   useEffect(() => {
     if (!hasAutoSelectedRef.current && voices.length > 0) {
       hasAutoSelectedRef.current = true;
       setSelectedVoice(voices[0].name);
+      applyVoiceDefaults(voices[0]);
     } else if (selectedVoice && !voices.some((v) => v.name === selectedVoice)) {
-      setSelectedVoice(voices[0]?.name ?? "");
+      const next = voices[0];
+      setSelectedVoice(next?.name ?? "");
+      applyVoiceDefaults(next);
     }
-  }, [voices, selectedVoice]);
+  }, [voices, selectedVoice, applyVoiceDefaults]);
 
   const refreshHistory = useCallback(async () => {
     const items = await fetchHistory("tts", 30);
@@ -233,6 +276,12 @@ export function F5TtsWorkbench({
     }
   };
 
+  const handleStop = () => {
+    abortRef.current?.abort();
+    streamPlayerRef.current?.stopPlayback();
+    setBusy(false);
+  };
+
   const handleSynthesize = async () => {
     setError(null);
     const trimmed = text.trim();
@@ -246,16 +295,25 @@ export function F5TtsWorkbench({
       );
       return;
     }
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setBusy(true);
+    const t0 = performance.now();
     try {
       const parsedSeed = Number.parseInt(seedInput.trim(), 10);
+      const effectiveCfgSkip = cfg > 0.01 ? cfgSkipTail : 0;
       const body: Record<string, unknown> = {
         model: modelId ?? "f5-tts",
         input: trimmed,
-        responseFormat: "wav",
+        responseFormat: streamAudio ? "pcm" : "wav",
+        stream: streamAudio,
+        autoChunk,
         inferenceTimesteps: steps,
         useEpss,
         cfgValue: cfg,
+        cfgSkipTail: effectiveCfgSkip,
+        teaCacheThresh,
         speed,
         sway,
         seed: Number.isFinite(parsedSeed) && parsedSeed >= 0 ? parsedSeed : 42,
@@ -269,33 +327,86 @@ export function F5TtsWorkbench({
       const resp = await fetch("/v1/audio/speech", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify(body),
       });
       if (!resp.ok) {
         const msg = await resp.text();
         throw new Error(msg || `Synthesis failed (${resp.status})`);
       }
-      const blob = await resp.blob();
-      const url = URL.createObjectURL(blob);
-      setAudioUrl((prev) => {
-        if (prev?.startsWith("blob:")) URL.revokeObjectURL(prev);
-        return url;
-      });
-      const durMs = Number(resp.headers.get("x-tensa-duration-ms") ?? "0");
-      const elapsedMs = Number(resp.headers.get("x-tensa-elapsed-ms") ?? "0");
-      const rtf = resp.headers.get("x-tensa-rtf");
-      const parts = [
-        "24 kHz · BF16 NAX",
-        `${steps} steps${useEpss ? " EPSS" : ""}`,
-        durMs > 0 ? `${(durMs / 1000).toFixed(2)}s audio` : null,
-        elapsedMs > 0 ? `${(elapsedMs / 1000).toFixed(2)}s gen` : null,
-        rtf ? `RTF ${rtf}x` : null,
-      ].filter(Boolean);
-      setSummaryMeta(parts.join(" · "));
-      onModelActivity();
-      await refreshHistory();
+
+      if (streamAudio && resp.body) {
+        const sr = Number(resp.headers.get("x-audio-sample-rate") || "24000");
+        streamPlayerRef.current?.dispose();
+        const player = createStreamingPcmPlayer(sr, true);
+        streamPlayerRef.current = player;
+
+        const reader = resp.body.getReader();
+        let firstChunkMs: number | null = null;
+        let totalBytes = 0;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            if (firstChunkMs === null) {
+              firstChunkMs = performance.now() - t0;
+              setSummaryMeta(
+                `Playing live · TTFA ${(firstChunkMs / 1000).toFixed(2)}s · ${steps} steps`,
+              );
+            }
+            totalBytes += value.byteLength;
+            player.pushPcm16(value, sr);
+          }
+        }
+
+        const wavBlob = player.finishToWav();
+        const url = URL.createObjectURL(wavBlob);
+        setAudioUrl((prev) => {
+          if (prev?.startsWith("blob:")) URL.revokeObjectURL(prev);
+          return url;
+        });
+        const durationS = totalBytes / (2 * sr);
+        const totalMs = performance.now() - t0;
+        const rtf = durationS > 0 ? totalMs / 1000 / durationS : 0;
+        const parts = [
+          "24 kHz · BF16 NAX Stream",
+          `${steps} steps${useEpss ? " EPSS" : ""}`,
+          firstChunkMs !== null ? `TTFA ${(firstChunkMs / 1000).toFixed(2)}s` : null,
+          durationS > 0 ? `${durationS.toFixed(2)}s audio` : null,
+          `${(totalMs / 1000).toFixed(2)}s total`,
+          rtf > 0 ? `RTF ${rtf.toFixed(2)}x` : null,
+        ].filter(Boolean);
+        setSummaryMeta(parts.join(" · "));
+        onModelActivity();
+        await refreshHistory();
+      } else {
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        setAudioUrl((prev) => {
+          if (prev?.startsWith("blob:")) URL.revokeObjectURL(prev);
+          return url;
+        });
+        const durMs = Number(resp.headers.get("x-tensa-duration-ms") ?? "0");
+        const elapsedMs = Number(resp.headers.get("x-tensa-elapsed-ms") ?? "0");
+        const rtf = resp.headers.get("x-tensa-rtf");
+        const chunksHdr = resp.headers.get("x-tensa-chunks");
+        const parts = [
+          "24 kHz · BF16 NAX",
+          `${steps} steps${useEpss ? " EPSS" : ""}`,
+          chunksHdr && Number(chunksHdr) > 1 ? `${chunksHdr} chunks` : null,
+          durMs > 0 ? `${(durMs / 1000).toFixed(2)}s audio` : null,
+          elapsedMs > 0 ? `${(elapsedMs / 1000).toFixed(2)}s gen` : null,
+          rtf ? `RTF ${rtf}x` : null,
+        ].filter(Boolean);
+        setSummaryMeta(parts.join(" · "));
+        onModelActivity();
+        await refreshHistory();
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if ((err as Error)?.name !== "AbortError") {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setBusy(false);
     }
@@ -392,22 +503,33 @@ export function F5TtsWorkbench({
               >
                 <button
                   type="button"
-                  onClick={() => setSelectedVoice(v.name)}
+                  onClick={() => {
+                    setSelectedVoice(v.name);
+                    applyVoiceDefaults(v);
+                  }}
                   className="w-full text-left"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="truncate text-xs font-semibold text-[#141413] dark:text-[#F4F3EE]">
                       {v.name}
                     </span>
-                    {v.hasLora ? (
-                      <span className="shrink-0 rounded-md bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
-                        LoRA r{v.loraRank}
-                      </span>
-                    ) : (
-                      <span className="shrink-0 rounded-md bg-[#F5F3EC] px-1.5 py-0.5 text-[10px] text-[#6B6A64] dark:bg-[#262624] dark:text-[#9E9C94]">
-                        Zero-Shot
-                      </span>
-                    )}
+                    <div className="flex shrink-0 items-center gap-1">
+                      {typeof v.defaultSteps === "number" && v.defaultSteps <= 8 && (
+                        <span className="inline-flex items-center gap-0.5 rounded-md bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                          <Zap className="h-2.5 w-2.5" />
+                          {v.defaultSteps}-step
+                        </span>
+                      )}
+                      {v.hasLora ? (
+                        <span className="rounded-md bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                          LoRA r{v.loraRank}
+                        </span>
+                      ) : (
+                        <span className="rounded-md bg-[#F5F3EC] px-1.5 py-0.5 text-[10px] text-[#6B6A64] dark:bg-[#262624] dark:text-[#9E9C94]">
+                          Zero-Shot
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <p className="mt-1 line-clamp-2 text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
                     {v.refText}
@@ -714,9 +836,9 @@ export function F5TtsWorkbench({
               </label>
               <input
                 type="range"
-                min={8}
+                min={4}
                 max={32}
-                step={2}
+                step={1}
                 value={steps}
                 onChange={(e) => setSteps(Number(e.target.value))}
                 className="mt-1 w-full accent-[#D97757]"
@@ -728,7 +850,7 @@ export function F5TtsWorkbench({
               </label>
               <input
                 type="range"
-                min={0.5}
+                min={0.0}
                 max={4.0}
                 step={0.1}
                 value={cfg}
@@ -752,28 +874,77 @@ export function F5TtsWorkbench({
             </div>
             <div>
               <label className="block text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
-                Sway ({sway.toFixed(1)})
+                Tail CFG-Skip ({cfgSkipTail})
               </label>
               <input
                 type="range"
-                min={-1.0}
-                max={1.0}
-                step={0.1}
-                value={sway}
-                onChange={(e) => setSway(Number(e.target.value))}
+                min={0}
+                max={8}
+                step={1}
+                value={cfgSkipTail}
+                onChange={(e) => setCfgSkipTail(Number(e.target.value))}
                 className="mt-1 w-full accent-[#D97757]"
               />
             </div>
             <div>
-              <label className="block text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">Seed</label>
+              <label className="block text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                TeaCache ({teaCacheThresh > 0 ? teaCacheThresh.toFixed(2) : "Off"})
+              </label>
               <input
-                type="text"
-                value={seedInput}
-                onChange={(e) => setSeedInput(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-2 py-1 text-xs font-mono text-[#141413] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#F4F3EE]"
+                type="range"
+                min={0.0}
+                max={0.25}
+                step={0.01}
+                value={teaCacheThresh}
+                onChange={(e) => setTeaCacheThresh(Number(e.target.value))}
+                className="mt-1 w-full accent-[#D97757]"
               />
             </div>
-            <label className="flex items-center gap-2 pt-4 text-xs text-[#141413] dark:text-[#F4F3EE]">
+            <div>
+              <label className="block text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                Sway / Seed
+              </label>
+              <div className="mt-1 flex items-center gap-1.5">
+                <input
+                  type="number"
+                  min={-1.0}
+                  max={1.0}
+                  step={0.1}
+                  value={sway}
+                  onChange={(e) => setSway(Number(e.target.value))}
+                  className="w-16 rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-1.5 py-1 text-xs font-mono text-[#141413] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#F4F3EE]"
+                />
+                <input
+                  type="text"
+                  value={seedInput}
+                  onChange={(e) => setSeedInput(e.target.value)}
+                  className="min-w-0 flex-1 rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-2 py-1 text-xs font-mono text-[#141413] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#F4F3EE]"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-4 text-xs text-[#141413] dark:text-[#F4F3EE]">
+            <label className="inline-flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={streamAudio}
+                onChange={(e) => setStreamAudio(e.target.checked)}
+                className="accent-[#D97757]"
+              />
+              <Radio className="h-3.5 w-3.5 text-[#D97757]" />
+              Stream Playback (low TTFA)
+            </label>
+            <label className="inline-flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={autoChunk}
+                onChange={(e) => setAutoChunk(e.target.checked)}
+                className="accent-[#D97757]"
+              />
+              Auto-Chunk Sentences
+            </label>
+            <label className="inline-flex items-center gap-1.5">
               <input
                 type="checkbox"
                 checked={useEpss}
@@ -786,21 +957,34 @@ export function F5TtsWorkbench({
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <div className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
-              {summaryMeta ?? "BF16 NAX weights (~680 MB VRAM) · 16-step EPSS faster than real time"}
+              {summaryMeta ??
+                "BF16 NAX SDPA + GroupedConv1d (~680 MB VRAM) · Streaming Auto-Chunk"}
             </div>
-            <button
-              type="button"
-              disabled={busy || !modelId}
-              onClick={() => void handleSynthesize()}
-              className="inline-flex items-center gap-2 rounded-xl bg-[#D97757] px-5 py-2 text-xs font-semibold text-white shadow-xs hover:bg-[#C66545] disabled:opacity-50"
-            >
-              {busy ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Wand2 className="h-4 w-4" />
+            <div className="flex items-center gap-2">
+              {busy && (
+                <button
+                  type="button"
+                  onClick={handleStop}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-red-500/40 px-3 py-2 text-xs font-medium text-red-600 hover:bg-red-500/10 dark:text-red-400"
+                >
+                  <Square className="h-3.5 w-3.5" />
+                  Stop
+                </button>
               )}
-              {busy ? "Synthesizing…" : "Generate Speech"}
-            </button>
+              <button
+                type="button"
+                disabled={busy || !modelId}
+                onClick={() => void handleSynthesize()}
+                className="inline-flex items-center gap-2 rounded-xl bg-[#D97757] px-5 py-2 text-xs font-semibold text-white shadow-xs hover:bg-[#C66545] disabled:opacity-50"
+              >
+                {busy ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Wand2 className="h-4 w-4" />
+                )}
+                {busy ? "Synthesizing…" : "Generate Speech"}
+              </button>
+            </div>
           </div>
 
           {audioUrl && (

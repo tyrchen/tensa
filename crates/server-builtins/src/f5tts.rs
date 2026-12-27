@@ -28,10 +28,11 @@ use serde::Deserialize;
 use tensa_audio_train::Vocos24k;
 use tensa_core::Backend;
 use tensa_f5_tts::{
-    F5Config, F5DiT, F5Tokenizer, F5VoiceMeta, F5VoiceName, F5VoiceStore, LoraConfig,
-    MAX_LORA_BYTES, MAX_REF_TEXT_BYTES, MAX_REF_WAV_BYTES, SaveF5VoiceInput, TARGET_SR,
+    DEFAULT_F5_CHUNK_MAX_UNITS, F5Config, F5DiT, F5Tokenizer, F5VoiceMeta, F5VoiceName,
+    F5VoiceStore, LoraConfig, MAX_LORA_BYTES, MAX_REF_TEXT_BYTES, MAX_REF_WAV_BYTES, SampleOptions,
+    SaveF5VoiceInput, TARGET_SR, chunk_f5_text, concat_with_crossfade,
     decode_wav_bytes_24k_normalized, encode_wav_pcm16_24k_bytes, normalize_ref_text,
-    synthesize_f5_clip, vocos_mel_f5,
+    synthesize_f5_clip_with_options, vocos_mel_f5,
 };
 use tensa_runtime::{
     LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, Result as RuntimeResult,
@@ -276,8 +277,12 @@ struct F5SynthJob {
     steps: usize,
     use_epss: bool,
     cfg: f32,
+    cfg_skip_tail: usize,
+    tea_cache_thresh: f32,
     sway: f32,
     speed: f32,
+    auto_chunk: bool,
+    chunk_max_units: usize,
     seed: u64,
 }
 
@@ -292,16 +297,33 @@ pub struct F5SynthStats {
     pub elapsed_ms: u64,
     /// Real-time factor (`elapsed / duration`; `< 1.0` is faster than real time).
     pub rtf: f32,
-    /// Effective ODE steps executed.
+    /// Effective ODE steps executed per chunk.
     pub steps: usize,
+    /// Number of sentence chunks synthesized.
+    pub chunks: usize,
     /// Whether a LoRA adapter was active for this clip.
     pub has_lora: bool,
+}
+
+/// Incremental streaming event emitted by the F5-TTS GPU worker thread.
+#[derive(Debug)]
+pub enum F5StreamEvent {
+    /// One completed 24 kHz mono `f32` PCM sentence chunk ready for immediate playback.
+    Chunk(Vec<f32>),
+    /// End-of-stream telemetry summary.
+    Done(F5SynthStats),
+    /// Terminal synthesis error.
+    Error(String),
 }
 
 enum F5Command {
     Synthesize {
         job: Box<F5SynthJob>,
         reply: oneshot::Sender<Result<(Vec<f32>, F5SynthStats), String>>,
+    },
+    SynthesizeStream {
+        job: Box<F5SynthJob>,
+        stream_tx: mpsc::Sender<F5StreamEvent>,
     },
     Shutdown,
 }
@@ -345,6 +367,21 @@ impl F5TtsActorHandle {
             .map_err(|_| "F5-TTS GPU worker stopped".to_owned())?;
         rx.await
             .map_err(|_| "F5-TTS GPU worker dropped reply".to_owned())?
+    }
+
+    async fn synthesize_stream(
+        &self,
+        job: F5SynthJob,
+    ) -> Result<mpsc::Receiver<F5StreamEvent>, String> {
+        let (stream_tx, stream_rx) = mpsc::channel(8);
+        self.tx
+            .send(F5Command::SynthesizeStream {
+                job: Box::new(job),
+                stream_tx,
+            })
+            .await
+            .map_err(|_| "F5-TTS GPU worker stopped".to_owned())?;
+        Ok(stream_rx)
     }
 }
 
@@ -449,16 +486,23 @@ impl LoadedF5Tts {
                         Ok(m)
                     };
 
+                // Lazy-load `F5DiT` on the first synthesis request unless an explicit startup LoRA
+                // was configured, avoiding a 4-5s double-load when the first request selects a
+                // LoRA voice profile from the voice store.
                 let init_lora_src =
                     init_lora.map(|(path, rank, alpha)| LoraSource::File { path, rank, alpha });
                 let mut active_lora_key = init_lora_src.as_ref().map(LoraSource::cache_key);
                 let mut model: Option<F5DiT<tensa::DefaultBackend>> =
-                    match load_model(init_lora_src.as_ref()) {
-                        Ok(m) => Some(m),
-                        Err(err) => {
-                            let _ = ready_tx.send(Err(err));
-                            return;
+                    if let Some(ref src) = init_lora_src {
+                        match load_model(Some(src)) {
+                            Ok(m) => Some(m),
+                            Err(err) => {
+                                let _ = ready_tx.send(Err(err));
+                                return;
+                            }
                         }
+                    } else {
+                        None
                     };
                 let after = backend.current_allocated_bytes() as u64;
                 let mem = after.saturating_sub(before).max(estimated_floor_bytes);
@@ -472,6 +516,20 @@ impl LoadedF5Tts {
 
                 let mut cached_ref: Option<(u64, Tensor<tensa::DefaultBackend>)> = None;
 
+                let apply_edge_fade = |samples: &mut [f32]| {
+                    let fade = 144usize.min(samples.len() / 4); // 6 ms anti-click ramp
+                    if fade > 0 {
+                        let denom = fade as f32;
+                        for (i, s) in samples[..fade].iter_mut().enumerate() {
+                            *s *= (i as f32) / denom;
+                        }
+                        let start = samples.len() - fade;
+                        for (i, s) in samples[start..].iter_mut().enumerate() {
+                            *s *= 1.0 - (i as f32) / denom;
+                        }
+                    }
+                };
+
                 while !shutdown_bg.load(Ordering::Acquire) {
                     let Some(cmd) = rx.blocking_recv() else {
                         break;
@@ -483,9 +541,6 @@ impl LoadedF5Tts {
                                 let t0 = Instant::now();
                                 let desired_key = job.lora.as_ref().map(LoraSource::cache_key);
                                 if model.is_none() || desired_key != active_lora_key {
-                                    // Drop old BF16 weights and invalidate active key before
-                                    // loading the next LoRA variant so a failed load never poisons
-                                    // future calls.
                                     model = None;
                                     active_lora_key = None;
                                     let loaded = load_model(job.lora.as_ref())?;
@@ -513,22 +568,40 @@ impl LoadedF5Tts {
                                 };
 
                                 let ref_text_clean = normalize_ref_text(&job.ref_text);
-                                let (wav, _frames, prof, _vocos_ms) = synthesize_f5_clip(
-                                    &dev,
-                                    active_model,
-                                    &vocos,
-                                    &tok,
-                                    &ref_mel,
-                                    &ref_text_clean,
-                                    &job.text,
-                                    job.steps,
-                                    job.use_epss,
-                                    job.cfg,
-                                    job.sway,
-                                    job.speed,
-                                    job.seed,
-                                )
-                                .map_err(|e| e.to_string())?;
+                                let chunks_text = if job.auto_chunk {
+                                    chunk_f5_text(&job.text, job.chunk_max_units)
+                                } else {
+                                    vec![job.text.clone()]
+                                };
+                                let opts = SampleOptions {
+                                    use_epss: job.use_epss,
+                                    cfg_skip_tail: job.cfg_skip_tail,
+                                    tea_cache_thresh: job.tea_cache_thresh,
+                                };
+                                let mut chunk_wavs = Vec::with_capacity(chunks_text.len());
+                                let mut effective_steps = job.steps;
+                                for (ci, seg) in chunks_text.iter().enumerate() {
+                                    let (wav, _frames, prof, _vocos_ms) =
+                                        synthesize_f5_clip_with_options(
+                                            &dev,
+                                            active_model,
+                                            &vocos,
+                                            &tok,
+                                            &ref_mel,
+                                            &ref_text_clean,
+                                            seg,
+                                            job.steps,
+                                            job.cfg,
+                                            job.sway,
+                                            job.speed,
+                                            opts,
+                                            job.seed.wrapping_add(ci as u64),
+                                        )
+                                        .map_err(|e| e.to_string())?;
+                                    effective_steps = prof.steps;
+                                    chunk_wavs.push(wav);
+                                }
+                                let wav = concat_with_crossfade(&chunk_wavs, 288);
                                 let elapsed = t0.elapsed();
                                 let duration_secs = wav.len() as f32 / TARGET_SR as f32;
                                 let rtf = elapsed.as_secs_f32() / duration_secs.max(1e-3);
@@ -540,12 +613,110 @@ impl LoadedF5Tts {
                                         elapsed_ms: u64::try_from(elapsed.as_millis())
                                             .unwrap_or(u64::MAX),
                                         rtf,
-                                        steps: prof.steps,
+                                        steps: effective_steps,
+                                        chunks: chunks_text.len(),
                                         has_lora: job.lora.is_some(),
                                     },
                                 ))
                             });
                             let _ = reply.send(res);
+                        }
+                        F5Command::SynthesizeStream { job, stream_tx } => {
+                            let res = backend.with_autoreleasepool(|| {
+                                let t0 = Instant::now();
+                                let desired_key = job.lora.as_ref().map(LoraSource::cache_key);
+                                if model.is_none() || desired_key != active_lora_key {
+                                    model = None;
+                                    active_lora_key = None;
+                                    let loaded = load_model(job.lora.as_ref())?;
+                                    model = Some(loaded);
+                                    active_lora_key = desired_key;
+                                }
+                                let active_model = model
+                                    .as_ref()
+                                    .ok_or_else(|| "F5-TTS model is not loaded".to_owned())?;
+
+                                let ref_mel = match &cached_ref {
+                                    Some((h, t)) if *h == job.ref_hash => t.clone(),
+                                    _ => {
+                                        let ref_t = Tensor::from_slice_f32(
+                                            &dev,
+                                            &job.ref_wav_24k,
+                                            [1, job.ref_wav_24k.len()],
+                                        )
+                                        .map_err(|e| e.to_string())?;
+                                        let mel = vocos_mel_f5(&vocos, &ref_t)
+                                            .map_err(|e| e.to_string())?;
+                                        cached_ref = Some((job.ref_hash, mel.clone()));
+                                        mel
+                                    }
+                                };
+
+                                let ref_text_clean = normalize_ref_text(&job.ref_text);
+                                let chunks_text = if job.auto_chunk {
+                                    chunk_f5_text(&job.text, job.chunk_max_units)
+                                } else {
+                                    vec![job.text.clone()]
+                                };
+                                let opts = SampleOptions {
+                                    use_epss: job.use_epss,
+                                    cfg_skip_tail: job.cfg_skip_tail,
+                                    tea_cache_thresh: job.tea_cache_thresh,
+                                };
+                                let mut total_samples = 0usize;
+                                let mut effective_steps = job.steps;
+                                for (ci, seg) in chunks_text.iter().enumerate() {
+                                    if shutdown_bg.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    let (mut wav, _frames, prof, _vocos_ms) =
+                                        synthesize_f5_clip_with_options(
+                                            &dev,
+                                            active_model,
+                                            &vocos,
+                                            &tok,
+                                            &ref_mel,
+                                            &ref_text_clean,
+                                            seg,
+                                            job.steps,
+                                            job.cfg,
+                                            job.sway,
+                                            job.speed,
+                                            opts,
+                                            job.seed.wrapping_add(ci as u64),
+                                        )
+                                        .map_err(|e| e.to_string())?;
+                                    effective_steps = prof.steps;
+                                    if chunks_text.len() > 1 {
+                                        apply_edge_fade(&mut wav);
+                                    }
+                                    total_samples += wav.len();
+                                    if stream_tx.blocking_send(F5StreamEvent::Chunk(wav)).is_err() {
+                                        break;
+                                    }
+                                }
+                                let elapsed = t0.elapsed();
+                                let duration_secs = total_samples as f32 / TARGET_SR as f32;
+                                let rtf = elapsed.as_secs_f32() / duration_secs.max(1e-3);
+                                Ok(F5SynthStats {
+                                    sample_rate: TARGET_SR,
+                                    duration_secs,
+                                    elapsed_ms: u64::try_from(elapsed.as_millis())
+                                        .unwrap_or(u64::MAX),
+                                    rtf,
+                                    steps: effective_steps,
+                                    chunks: chunks_text.len(),
+                                    has_lora: job.lora.is_some(),
+                                })
+                            });
+                            match res {
+                                Ok(stats) => {
+                                    let _ = stream_tx.blocking_send(F5StreamEvent::Done(stats));
+                                }
+                                Err(err) => {
+                                    let _ = stream_tx.blocking_send(F5StreamEvent::Error(err));
+                                }
+                            }
                         }
                     }
                 }
@@ -688,10 +859,18 @@ pub struct F5SynthParams<'a> {
     pub use_epss: bool,
     /// Classifier-Free Guidance strength (`0.0..=6.0`, default `2.0`).
     pub cfg: f32,
+    /// Number of final ODE steps to run conditional-only (`B=1`, default `0`).
+    pub cfg_skip_tail: usize,
+    /// TeaCache relative-L1 threshold (`0.0` disables; typical fast range `0.08..=0.16`).
+    pub tea_cache_thresh: f32,
     /// Sway sampling coefficient (default `-1.0`).
     pub sway: f32,
     /// Speaking rate multiplier (`0.5..=2.0`, default `1.0`).
     pub speed: f32,
+    /// Enable punctuation auto-chunking across long sentences (default `true`).
+    pub auto_chunk: bool,
+    /// Weighted character unit cap per chunk (default `70`).
+    pub chunk_max_units: usize,
     /// Deterministic RNG seed.
     pub seed: u64,
     /// Output format (`"wav"` or `"pcm"`).
@@ -722,15 +901,10 @@ fn f32_pcm_to_s16le(samples: &[f32]) -> Vec<u8> {
     out
 }
 
-/// Executes one F5-TTS synthesis request via the GPU actor, resolving either inline reference
-/// audio or a saved [`F5VoiceStore`] profile (with optional hot-swapped LoRA adapter).
-///
-/// # Errors
-/// Returns a human-readable error message on missing reference audio, unknown voice, or GPU error.
-pub async fn synthesize_f5tts(
+async fn build_f5_job(
     handle: &F5TtsActorHandle,
-    params: F5SynthParams<'_>,
-) -> Result<F5SynthOutcome, String> {
+    params: &F5SynthParams<'_>,
+) -> Result<F5SynthJob, String> {
     if !(0.5..=2.0).contains(&params.speed) {
         return Err("`speed` must be in 0.5..=2.0 for F5-TTS".to_owned());
     }
@@ -740,7 +914,15 @@ pub async fn synthesize_f5tts(
     if !params.sway.is_finite() {
         return Err("`sway` must be finite".to_owned());
     }
+    if !params.tea_cache_thresh.is_finite() || !(0.0..=0.5).contains(&params.tea_cache_thresh) {
+        return Err("`teaCacheThresh` must be finite and in 0.0..=0.5".to_owned());
+    }
     let steps = params.steps.clamp(1, 64);
+    let chunk_max_units = if params.chunk_max_units == 0 {
+        DEFAULT_F5_CHUNK_MAX_UNITS
+    } else {
+        params.chunk_max_units.clamp(24, 300)
+    };
 
     let (ref_wav_24k, ref_hash, ref_text, lora) = if let Some(raw_wav) = params.ref_wav {
         let ref_txt = params
@@ -797,21 +979,36 @@ pub async fn synthesize_f5tts(
         );
     };
 
-    let (samples, stats) = handle
-        .synthesize(F5SynthJob {
-            text: params.text.to_owned(),
-            ref_wav_24k,
-            ref_hash,
-            ref_text,
-            lora,
-            steps,
-            use_epss: params.use_epss,
-            cfg: params.cfg,
-            sway: params.sway,
-            speed: params.speed,
-            seed: params.seed,
-        })
-        .await?;
+    Ok(F5SynthJob {
+        text: params.text.to_owned(),
+        ref_wav_24k,
+        ref_hash,
+        ref_text,
+        lora,
+        steps,
+        use_epss: params.use_epss,
+        cfg: params.cfg,
+        cfg_skip_tail: params.cfg_skip_tail.min(steps.saturating_sub(1)),
+        tea_cache_thresh: params.tea_cache_thresh,
+        sway: params.sway,
+        speed: params.speed,
+        auto_chunk: params.auto_chunk,
+        chunk_max_units,
+        seed: params.seed,
+    })
+}
+
+/// Executes one F5-TTS synthesis request via the GPU actor, resolving either inline reference
+/// audio or a saved [`F5VoiceStore`] profile (with optional hot-swapped LoRA adapter).
+///
+/// # Errors
+/// Returns a human-readable error message on missing reference audio, unknown voice, or GPU error.
+pub async fn synthesize_f5tts(
+    handle: &F5TtsActorHandle,
+    params: F5SynthParams<'_>,
+) -> Result<F5SynthOutcome, String> {
+    let job = build_f5_job(handle, &params).await?;
+    let (samples, stats) = handle.synthesize(job).await?;
 
     let (content_type, payload, ext) = if params.format == "pcm" {
         ("audio/pcm", f32_pcm_to_s16le(&samples), "pcm")
@@ -825,6 +1022,19 @@ pub async fn synthesize_f5tts(
         payload,
         stats,
     })
+}
+
+/// Starts sentence-chunked streaming F5-TTS synthesis returning incremental 24 kHz `f32` PCM
+/// chunks for low-TTFA streaming playback.
+///
+/// # Errors
+/// Returns a human-readable error message on invalid parameters, unknown voice, or worker stop.
+pub async fn synthesize_f5tts_stream(
+    handle: &F5TtsActorHandle,
+    params: F5SynthParams<'_>,
+) -> Result<mpsc::Receiver<F5StreamEvent>, String> {
+    let job = build_f5_job(handle, &params).await?;
+    handle.synthesize_stream(job).await
 }
 
 /// Lists saved F5-TTS voice profiles from the configured store without blocking Tokio workers.
@@ -862,6 +1072,10 @@ pub struct SaveF5VoiceRequest {
     lora_rank: usize,
     #[serde(default = "default_lora_alpha", alias = "lora_alpha")]
     lora_alpha: f32,
+    #[serde(default, alias = "default_steps")]
+    default_steps: Option<usize>,
+    #[serde(default, alias = "default_cfg")]
+    default_cfg: Option<f32>,
 }
 
 const fn default_lora_rank() -> usize {
@@ -950,6 +1164,8 @@ async fn save_f5tts_voice_in_dir(root: PathBuf, req: SaveF5VoiceRequest) -> Resp
             lora_bytes,
             lora_rank: req.lora_rank,
             lora_alpha: req.lora_alpha,
+            default_steps: req.default_steps,
+            default_cfg: req.default_cfg,
         })
     })
     .await
@@ -1071,6 +1287,8 @@ mod tests {
                 lora_base64: None,
                 lora_rank: 16,
                 lora_alpha: 32.0,
+                default_steps: None,
+                default_cfg: None,
             },
         )
         .await;
@@ -1086,6 +1304,8 @@ mod tests {
                 lora_base64: Some(BASE64.encode(&lora_bytes)),
                 lora_rank: 16,
                 lora_alpha: 32.0,
+                default_steps: Some(6),
+                default_cfg: Some(0.0),
             },
         )
         .await;

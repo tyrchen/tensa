@@ -101,6 +101,12 @@ pub struct F5VoiceMeta {
     pub lora_size_bytes: u64,
     /// Creation/update Unix timestamp in seconds.
     pub created_at_unix: u64,
+    /// Optional recommended ODE steps (e.g. `6` for a few-step distilled LoRA adapter).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_steps: Option<usize>,
+    /// Optional recommended CFG strength (e.g. `0.0` for a CFG-baked distilled LoRA adapter).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_cfg: Option<f32>,
 }
 
 /// Input payload for creating or updating an F5-TTS voice profile.
@@ -120,6 +126,10 @@ pub struct SaveF5VoiceInput {
     pub lora_rank: usize,
     /// LoRA alpha (`> 0.0` when `lora_bytes` is `Some`).
     pub lora_alpha: f32,
+    /// Optional recommended ODE steps (`1..=64`) stored in `meta.json`.
+    pub default_steps: Option<usize>,
+    /// Optional recommended CFG strength (`0.0..=6.0`) stored in `meta.json`.
+    pub default_cfg: Option<f32>,
 }
 
 /// Resolved voice assets ready for F5-TTS synthesis.
@@ -387,6 +397,20 @@ impl F5VoiceStore {
             (false, 0, 0.0, 0)
         };
 
+        if let Some(s) = input.default_steps
+            && !(1..=64).contains(&s)
+        {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "default_steps must be in 1..=64, got {s}"
+            )));
+        }
+        if let Some(c) = input.default_cfg
+            && (!c.is_finite() || !(0.0..=6.0).contains(&c))
+        {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "default_cfg must be finite and in 0.0..=6.0, got {c}"
+            )));
+        }
         let dir = self.voice_dir(&input.name)?;
         let created_at_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -405,6 +429,8 @@ impl F5VoiceStore {
             ref_duration_secs,
             lora_size_bytes,
             created_at_unix,
+            default_steps: input.default_steps,
+            default_cfg: input.default_cfg,
         };
         let meta_bytes = serde_json::to_vec_pretty(&meta)
             .map_err(|e| AudioTrainError::InvalidArg(format!("serialize voice meta: {e}")))?;
@@ -515,6 +541,8 @@ mod tests {
                     lora_bytes: Some(minimal_lora_bytes()?),
                     lora_rank: 1_000_000,
                     lora_alpha: 32.0,
+                    default_steps: None,
+                    default_cfg: None,
                 })
                 .is_err()
         );
@@ -528,6 +556,8 @@ mod tests {
                     lora_bytes: Some(minimal_lora_bytes()?),
                     lora_rank: 8,
                     lora_alpha: 16.0,
+                    default_steps: None,
+                    default_cfg: None,
                 })
                 .is_err()
         );
@@ -565,9 +595,13 @@ mod tests {
             lora_bytes: Some(minimal_lora_bytes()?),
             lora_rank: 16,
             lora_alpha: 32.0,
+            default_steps: Some(6),
+            default_cfg: Some(0.0),
         })?;
         assert!(meta.has_lora);
         assert_eq!(meta.lora_rank, 16);
+        assert_eq!(meta.default_steps, Some(6));
+        assert_eq!(meta.default_cfg, Some(0.0));
         assert_eq!(store.list()?.len(), 1);
 
         let loaded = store.load_for_synthesis(&name)?;
@@ -583,6 +617,8 @@ mod tests {
             lora_bytes: None,
             lora_rank: 0,
             lora_alpha: 0.0,
+            default_steps: None,
+            default_cfg: None,
         })?;
         assert!(!updated.has_lora);
         assert!(!tmp.path().join("demo_voice/lora.safetensors").exists());

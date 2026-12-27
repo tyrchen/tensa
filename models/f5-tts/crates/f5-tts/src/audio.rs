@@ -9,7 +9,7 @@ use tensa_audio_train::{AudioTrainError, Result, Vocos24k, verify};
 use tensa_autograd::no_grad;
 use tensa_tensor::{Device, PrimBackend, Tensor};
 
-use crate::{F5DiT, F5Tokenizer, SampleProfile, normalize_zh_numbers};
+use crate::{F5DiT, F5Tokenizer, SampleOptions, SampleProfile, normalize_zh_numbers};
 
 /// Native sample rate of `F5-TTS` v1 Base + `Vocos24k` (24 kHz).
 pub const TARGET_SR: u32 = 24_000;
@@ -241,6 +241,201 @@ pub fn compute_total_duration(
     ref_frames + gen_frames.max(24)
 }
 
+/// Default weighted unit cap per sentence chunk (`~35` Chinese chars or `~70` English chars,
+/// keeping per-chunk DiT sequence lengths compact so `O(S^2)` attention stays fast and TTFA low).
+pub const DEFAULT_F5_CHUNK_MAX_UNITS: usize = 70;
+
+/// Computes bilingual weighted character units (`2` per CJK/full-width char, `1` per ASCII char).
+#[must_use]
+pub fn weighted_text_units(text: &str) -> usize {
+    text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+}
+
+fn split_long_clause(clause: &str, max_units: usize) -> Vec<String> {
+    let trimmed = clause.trim();
+    if trimmed.is_empty() || weighted_text_units(trimmed) <= max_units {
+        return if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            vec![trimmed.to_owned()]
+        };
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut cur_units = 0usize;
+    let mut last_soft_byte: Option<usize> = None;
+    let mut last_space_byte: Option<usize> = None;
+
+    for ch in trimmed.chars() {
+        let w = if ch.is_ascii() { 1 } else { 2 };
+        cur.push(ch);
+        cur_units += w;
+        if matches!(ch, '，' | ',' | '、' | '：' | ':' | '；' | ';') {
+            last_soft_byte = Some(cur.len());
+        } else if ch.is_whitespace() {
+            last_space_byte = Some(cur.len());
+        }
+        if cur_units >= max_units {
+            let split_at = last_soft_byte
+                .filter(|&idx| weighted_text_units(&cur[..idx]) >= max_units / 3)
+                .or_else(|| {
+                    last_space_byte.filter(|&idx| weighted_text_units(&cur[..idx]) >= max_units / 3)
+                });
+            if let Some(idx) = split_at {
+                let head = cur[..idx].trim().to_owned();
+                let tail = cur[idx..].trim_start().to_owned();
+                if !head.is_empty() {
+                    out.push(head);
+                }
+                cur = tail;
+                cur_units = weighted_text_units(&cur);
+                last_soft_byte = None;
+                last_space_byte = None;
+            } else if !ch.is_ascii_alphanumeric() {
+                let head = cur.trim().to_owned();
+                if !head.is_empty() {
+                    out.push(head);
+                }
+                cur.clear();
+                cur_units = 0;
+                last_soft_byte = None;
+                last_space_byte = None;
+            }
+        }
+    }
+    let rem = cur.trim();
+    if !rem.is_empty() {
+        if weighted_text_units(rem) < 12
+            && let Some(prev) = out.last_mut()
+            && weighted_text_units(prev) + weighted_text_units(rem) <= max_units + 16
+        {
+            if prev
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+                && rem
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+            {
+                prev.push(' ');
+            }
+            prev.push_str(rem);
+        } else {
+            out.push(rem.to_owned());
+        }
+    }
+    out
+}
+
+/// Splits long bilingual text into natural sentence-bounded chunks (`<= max_units` weighted units)
+/// so `F5-TTS` avoids quadratic `O(S^2)` attention blowup and can stream Chunk 1 immediately.
+#[must_use]
+pub fn chunk_f5_text(text: &str, max_units: usize) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let cap = max_units.max(24);
+    if weighted_text_units(trimmed) <= cap {
+        return vec![trimmed.to_owned()];
+    }
+
+    // 1. Split into primary sentences on terminal punctuation or newlines.
+    let mut sentences: Vec<String> = Vec::new();
+    let mut buf = String::new();
+    let chars: Vec<char> = trimmed.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if ch == '\n' || ch == '\r' {
+            let s = buf.trim();
+            if !s.is_empty() {
+                sentences.push(s.to_owned());
+            }
+            buf.clear();
+            continue;
+        }
+        buf.push(ch);
+        let is_decimal_dot = ch == '.'
+            && idx > 0
+            && idx + 1 < chars.len()
+            && chars[idx - 1].is_ascii_digit()
+            && chars[idx + 1].is_ascii_digit();
+        let is_terminal = !is_decimal_dot
+            && matches!(ch, '。' | '！' | '？' | '!' | '?' | '；' | ';')
+            || (ch == '.'
+                && !is_decimal_dot
+                && chars
+                    .get(idx + 1)
+                    .is_none_or(|n| n.is_whitespace() || matches!(n, '"' | '”' | '\'' | ')')));
+        if is_terminal {
+            let s = buf.trim();
+            if !s.is_empty() {
+                sentences.push(s.to_owned());
+            }
+            buf.clear();
+        }
+    }
+    let tail = buf.trim();
+    if !tail.is_empty() {
+        sentences.push(tail.to_owned());
+    }
+
+    // 2. Break any over-long sentence on clause punctuation, then pack tiny adjacent sentences.
+    let mut pieces: Vec<String> = Vec::new();
+    for s in sentences {
+        pieces.extend(split_long_clause(&s, cap));
+    }
+    let mut chunks: Vec<String> = Vec::new();
+    for piece in pieces {
+        let p_units = weighted_text_units(&piece);
+        if let Some(last) = chunks.last_mut() {
+            let l_units = weighted_text_units(last);
+            if l_units + p_units < cap && (l_units < 20 || p_units < 20) {
+                if last.chars().last().is_some_and(|c| c.is_ascii())
+                    && piece.chars().next().is_some_and(|c| c.is_ascii())
+                {
+                    last.push(' ');
+                }
+                last.push_str(&piece);
+                continue;
+            }
+        }
+        chunks.push(piece);
+    }
+    chunks
+}
+
+/// Smoothly concatenates mono 24 kHz audio chunks with a short linear crossfade (`fade_samples`,
+/// e.g. `288` = 12 ms) to eliminate clicks across sentence boundaries.
+#[must_use]
+pub fn concat_with_crossfade(chunks: &[Vec<f32>], fade_samples: usize) -> Vec<f32> {
+    let non_empty: Vec<&Vec<f32>> = chunks.iter().filter(|c| !c.is_empty()).collect();
+    if non_empty.is_empty() {
+        return Vec::new();
+    }
+    if non_empty.len() == 1 {
+        return non_empty[0].clone();
+    }
+    let total_est: usize = non_empty.iter().map(|c| c.len()).sum();
+    let mut out = Vec::with_capacity(total_est);
+    out.extend_from_slice(non_empty[0]);
+    for chunk in &non_empty[1..] {
+        let fade = fade_samples.min(out.len()).min(chunk.len());
+        if fade > 0 {
+            let start = out.len() - fade;
+            let denom = fade as f32;
+            for i in 0..fade {
+                let w = (i as f32) / denom;
+                out[start + i] = out[start + i] * (1.0 - w) + chunk[i] * w;
+            }
+            out.extend_from_slice(&chunk[fade..]);
+        } else {
+            out.extend_from_slice(chunk);
+        }
+    }
+    out
+}
+
 /// Synthesizes a single 24 kHz mono clip from an already-encoded reference Log-Mel `[1, T_ref,
 /// 100]` and normalized reference transcript, returning `(wav_24k, gen_frames, ode_profile,
 /// vocos_ms)`.
@@ -260,6 +455,46 @@ pub fn synthesize_f5_clip<B: PrimBackend>(
     cfg: f32,
     sway: f32,
     speed: f32,
+    seed: u64,
+) -> Result<(Vec<f32>, usize, SampleProfile, f32)> {
+    synthesize_f5_clip_with_options(
+        dev,
+        model,
+        vocos,
+        tok,
+        ref_mel,
+        ref_text_clean,
+        gen_text,
+        steps,
+        cfg,
+        sway,
+        speed,
+        SampleOptions {
+            use_epss,
+            ..SampleOptions::default()
+        },
+        seed,
+    )
+}
+
+/// Extended version of [`synthesize_f5_clip`] forwarding [`SampleOptions`] (EPSS, Tail CFG-Skip,
+/// and TeaCache).
+///
+/// # Errors
+/// Propagates GPU sampling or vocoder errors.
+pub fn synthesize_f5_clip_with_options<B: PrimBackend>(
+    dev: &Device<B>,
+    model: &F5DiT<B>,
+    vocos: &Vocos24k<B>,
+    tok: &F5Tokenizer,
+    ref_mel: &Tensor<B>,
+    ref_text_clean: &str,
+    gen_text: &str,
+    steps: usize,
+    cfg: f32,
+    sway: f32,
+    speed: f32,
+    opts: SampleOptions,
     seed: u64,
 ) -> Result<(Vec<f32>, usize, SampleProfile, f32)> {
     let ref_frames = ref_mel.dims()[1];
@@ -293,9 +528,8 @@ pub fn synthesize_f5_clip<B: PrimBackend>(
              ({MAX_SYNTHESIS_FRAMES} frames, ~43s); shorten the input text or reference audio"
         )));
     }
-    let (gen_mel, prof) = model.sample_mel_profiled(
-        ref_mel, &full_ids, total_dur, steps, cfg, sway, use_epss, seed,
-    )?;
+    let (gen_mel, prof) = model
+        .sample_mel_with_options(ref_mel, &full_ids, total_dur, steps, cfg, sway, opts, seed)?;
     let t_voc = Instant::now();
     let wav_var = no_grad(|| vocos.forward(&gen_mel))?;
     let mut wav = wav_var.data().to_vec_f32()?;
@@ -346,5 +580,29 @@ mod tests {
         }
         assert!(decode_wav_bytes_24k_normalized(&bomb).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn test_chunk_f5_text_and_crossfade_stitching() {
+        let bilingual = "今天我们在本地 GPU 上运行 F5-TTS，配合 BF16 NAX 算子融合和 16 步 EPSS \
+                         采样，实现快于实时的中英双语自然语音合成。Running locally on Apple \
+                         Silicon delivers 2.5x speed.";
+        let chunks = chunk_f5_text(bilingual, 70);
+        assert!(
+            chunks.len() >= 2,
+            "expected multi-chunk split, got {chunks:?}"
+        );
+        for c in &chunks {
+            assert!(!c.trim().is_empty());
+        }
+        // Decimal numbers must not be split on '.'
+        let dec = chunk_f5_text("The model achieves 3.14x faster latency in 2026.", 70);
+        assert_eq!(dec.len(), 1);
+
+        let a = vec![1.0_f32; 400];
+        let b = vec![0.0_f32; 400];
+        let stitched = concat_with_crossfade(&[a, b], 100);
+        assert_eq!(stitched.len(), 700);
+        assert!((stitched[350] - 0.5).abs() < 0.02);
     }
 }

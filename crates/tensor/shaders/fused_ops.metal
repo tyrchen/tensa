@@ -1967,4 +1967,380 @@ kernel void prim_sdpa_bshd_nax_bwd_dkv128_f32(
     threadgroup float sDPT[16u * 64u];
     prim_sdpa_bshd_nax_bwd_dkv_impl<64u, 2u>(q, k, v, dout, lse, delta, dk, dv, p, tgid, sg_id, lane, sST, sDPT);
 }
+
+// ----------------------------------------------------------------------------
+// 9. Metal 4 NAX BF16 FlashAttention-2 Forward & BF16 GroupedConv1d
+// ----------------------------------------------------------------------------
+
+/// Direct-device `[B, S, H, D]` Metal 4 NAX BF16 FlashAttention-2 forward (`head_dim = BD * D_CHUNKS`).
+/// Reads BF16 Q/K/V directly via NAX BF16×BF16→FP32 tensor cores, keeps online softmax and
+/// accumulators in exact FP32, and writes FP32 `out` and `lse`. Uses `BQ = 32` to avoid register
+/// spills and maintain high threadgroup occupancy on Apple Silicon.
+/// Grid: `(ceil(s_q / 32), batch * h_q, 1)`, TG: `(128, 1, 1)`.
+template <uint BQ, uint BD, uint D_CHUNKS>
+static inline void prim_sdpa_bshd_nax_fwd_bf16_impl(
+    device const bfloat* q,
+    device const bfloat* k,
+    device const bfloat* v,
+    device float* out,
+    device float* lse,
+    constant SdpaParams& p,
+    uint2 tgid,
+    uint sg_id,
+    uint lane,
+    threadgroup float* sS,
+    threadgroup bfloat* sP,
+    threadgroup float* sAlpha,
+    threadgroup float* sInvL,
+    threadgroup uint* sNeedRescale
+) {
+    constexpr uint BK = 64u;
+    constexpr uint ROWS_PER_SG = BQ / 4u;
+    constexpr uint HD = BD * D_CHUNKS;
+    uint q0 = tgid.x * BQ;
+    uint bh = tgid.y;
+    if (q0 >= p.s_q || bh >= p.batch * p.h_q) return;
+
+    uint b = bh / p.h_q;
+    uint h = bh % p.h_q;
+    size_t inner_dim = size_t(p.h_q) * size_t(HD);
+    int q_rem = int(min(BQ, p.s_q - q0));
+
+    using DevBf16Tensor = metal::tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    using TgBf16Tensor = metal::tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>;
+    using DevF32Tensor = metal::tensor<device float, dextents<int, 2>, tensor_inline>;
+    using TgF32Tensor = metal::tensor<threadgroup float, dextents<int, 2>, tensor_inline>;
+
+    constexpr auto desc_qk = matmul2d_descriptor(
+        int(BQ), int(BK), int(BD),
+        false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate
+    );
+    constexpr auto desc_pv = matmul2d_descriptor(
+        int(BQ), int(BD), int(BK),
+        false, false, false,
+        matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc_qk, execution_simdgroups<4>> mm_qk;
+    matmul2d<desc_pv, execution_simdgroups<4>> mm_pv;
+
+    auto tS = TgF32Tensor(sS, dextents<int, 2>(int(BK), int(BQ)), array<int, 2>{1, int(BK)});
+    auto tP = TgBf16Tensor(sP, dextents<int, 2>(int(BK), int(BQ)), array<int, 2>{1, int(BK)});
+
+    auto cO0 = mm_pv.template get_destination_cooperative_tensor<TgBf16Tensor, DevBf16Tensor, float>();
+    auto cO1 = mm_pv.template get_destination_cooperative_tensor<TgBf16Tensor, DevBf16Tensor, float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cO0.get_capacity(); ++i) {
+        if (cO0.is_valid_element(i)) {
+            cO0[i] = 0.0f;
+            if constexpr (D_CHUNKS > 1u) cO1[i] = 0.0f;
+        }
+    }
+
+    float m_row[ROWS_PER_SG];
+    float l_row[ROWS_PER_SG];
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+        m_row[r] = -INFINITY;
+        l_row[r] = 0.0f;
+    }
+
+    size_t q_batch_off = size_t(b) * size_t(p.s_q) * inner_dim + size_t(h * HD);
+    size_t kv_batch_off = size_t(b) * size_t(p.s_kv) * inner_dim + size_t(h * HD);
+    device bfloat* q_base = const_cast<device bfloat*>(q) + q_batch_off + size_t(q0) * inner_dim;
+    device bfloat* k_head = const_cast<device bfloat*>(k) + kv_batch_off;
+    device bfloat* v_head = const_cast<device bfloat*>(v) + kv_batch_off;
+
+    uint kv_end = (p.is_causal != 0u) ? min(p.s_kv, q0 + BQ) : p.s_kv;
+    for (uint k0 = 0u; k0 < kv_end; k0 += BK) {
+        int k_rem = int(min(BK, kv_end - k0));
+        auto cS = mm_qk.template get_destination_cooperative_tensor<DevBf16Tensor, DevBf16Tensor, float>();
+        #pragma clang loop unroll(full)
+        for (ushort i = 0; i < cS.get_capacity(); ++i) {
+            if (cS.is_valid_element(i)) cS[i] = 0.0f;
+        }
+        device bfloat* k_tile = k_head + size_t(k0) * inner_dim;
+        #pragma clang loop unroll(full)
+        for (uint dc = 0u; dc < D_CHUNKS; ++dc) {
+            uint d0 = dc * BD;
+            auto tQ = DevBf16Tensor(q_base + d0, dextents<int, 2>(int(BD), q_rem), array<int, 2>{1, int(inner_dim)});
+            auto tK = DevBf16Tensor(k_tile + d0, dextents<int, 2>(int(BD), k_rem), array<int, 2>{1, int(inner_dim)});
+            mm_qk.run(tQ, tK, cS);
+        }
+        cS.store(tS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint local_need = 0u;
+        for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+            uint row = sg_id * ROWS_PER_SG + r;
+            uint gq = q0 + row;
+            if (gq < p.s_q) {
+                uint gk0 = k0 + lane;
+                uint gk1 = k0 + 32u + lane;
+                bool v0 = (lane < uint(k_rem)) && (p.is_causal == 0u || gk0 <= gq);
+                bool v1 = (lane + 32u < uint(k_rem)) && (p.is_causal == 0u || gk1 <= gq);
+                float sc0 = v0 ? (sS[row * BK + lane] * p.scale) : -INFINITY;
+                float sc1 = v1 ? (sS[row * BK + 32u + lane] * p.scale) : -INFINITY;
+                float tile_max = simd_max(max(sc0, sc1));
+                float pmax = m_row[r];
+                float nmax = max(pmax, tile_max);
+                float alpha = (pmax == -INFINITY || nmax == -INFINITY) ? 0.0f : exp(pmax - nmax);
+                float pv0 = (v0 && nmax != -INFINITY) ? exp(sc0 - nmax) : 0.0f;
+                float pv1 = (v1 && nmax != -INFINITY) ? exp(sc1 - nmax) : 0.0f;
+                sP[row * BK + lane] = bfloat(pv0);
+                sP[row * BK + 32u + lane] = bfloat(pv1);
+                l_row[r] = fma(l_row[r], alpha, simd_sum(pv0 + pv1));
+                m_row[r] = nmax;
+                if (lane == 0u) {
+                    sAlpha[row] = alpha;
+                    if (alpha < 1.0f) local_need = 1u;
+                }
+            } else {
+                sP[row * BK + lane] = bfloat(0.0f);
+                sP[row * BK + 32u + lane] = bfloat(0.0f);
+                if (lane == 0u) sAlpha[row] = 1.0f;
+            }
+        }
+        if (lane == 0u) sNeedRescale[sg_id] = local_need;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (k0 > 0u && ((sNeedRescale[0] | sNeedRescale[1] | sNeedRescale[2] | sNeedRescale[3]) != 0u)) {
+            #pragma clang loop unroll(full)
+            for (ushort i = 0; i < cO0.get_capacity(); ++i) {
+                if (cO0.is_valid_element(i)) {
+                    uint row = uint(cO0.get_multidimensional_index(i)[1]);
+                    float a = sAlpha[row];
+                    cO0[i] *= a;
+                    if constexpr (D_CHUNKS > 1u) cO1[i] *= a;
+                }
+            }
+        }
+
+        device bfloat* v_tile = v_head + size_t(k0) * inner_dim;
+        {
+            auto tV0 = DevBf16Tensor(v_tile, dextents<int, 2>(int(BD), k_rem), array<int, 2>{1, int(inner_dim)});
+            mm_pv.run(tP, tV0, cO0);
+        }
+        if constexpr (D_CHUNKS > 1u) {
+            auto tV1 = DevBf16Tensor(v_tile + BD, dextents<int, 2>(int(BD), k_rem), array<int, 2>{1, int(inner_dim)});
+            mm_pv.run(tP, tV1, cO1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (lane == 0u) {
+        size_t stat_base = size_t(bh) * size_t(p.s_q);
+        for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+            uint row = sg_id * ROWS_PER_SG + r;
+            uint gq = q0 + row;
+            sInvL[row] = (l_row[r] > 0.0f) ? (1.0f / l_row[r]) : 0.0f;
+            if (gq < p.s_q) {
+                lse[stat_base + size_t(gq)] = (l_row[r] > 0.0f) ? (m_row[r] + log(l_row[r])) : -INFINITY;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float* o_base = out + q_batch_off + size_t(q0) * inner_dim;
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cO0.get_capacity(); ++i) {
+        if (cO0.is_valid_element(i)) {
+            uint row = uint(cO0.get_multidimensional_index(i)[1]);
+            float inv_l = sInvL[row];
+            cO0[i] *= inv_l;
+            if constexpr (D_CHUNKS > 1u) cO1[i] *= inv_l;
+        }
+    }
+    if (q0 + BQ <= p.s_q) {
+        cO0.store(DevF32Tensor(o_base, dextents<int, 2>(int(BD), int(BQ)), array<int, 2>{1, int(inner_dim)}));
+        if constexpr (D_CHUNKS > 1u) {
+            cO1.store(DevF32Tensor(o_base + BD, dextents<int, 2>(int(BD), int(BQ)), array<int, 2>{1, int(inner_dim)}));
+        }
+        return;
+    }
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cO0.get_capacity(); ++i) {
+        if (cO0.is_valid_element(i)) {
+            auto coord = cO0.get_multidimensional_index(i);
+            uint row = uint(coord[1]);
+            uint col = uint(coord[0]);
+            if (q0 + row < p.s_q) {
+                size_t roff = size_t(row) * inner_dim + size_t(col);
+                o_base[roff] = cO0[i];
+                if constexpr (D_CHUNKS > 1u) o_base[roff + BD] = cO1[i];
+            }
+        }
+    }
+}
+
+kernel void prim_sdpa_bshd_nax_fwd32_bf16(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* k [[buffer(1)]],
+    device const bfloat* v [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    device float* lse [[buffer(4)]],
+    constant SdpaParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sS[32u * 64u];
+    threadgroup bfloat sP[32u * 64u];
+    threadgroup float sAlpha[32u];
+    threadgroup float sInvL[32u];
+    threadgroup uint sNeedRescale[4];
+    prim_sdpa_bshd_nax_fwd_bf16_impl<32u, 32u, 1u>(q, k, v, out, lse, p, tgid, sg_id, lane, sS, sP, sAlpha, sInvL, sNeedRescale);
+}
+
+kernel void prim_sdpa_bshd_nax_fwd64_bf16(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* k [[buffer(1)]],
+    device const bfloat* v [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    device float* lse [[buffer(4)]],
+    constant SdpaParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sS[32u * 64u];
+    threadgroup bfloat sP[32u * 64u];
+    threadgroup float sAlpha[32u];
+    threadgroup float sInvL[32u];
+    threadgroup uint sNeedRescale[4];
+    prim_sdpa_bshd_nax_fwd_bf16_impl<32u, 64u, 1u>(q, k, v, out, lse, p, tgid, sg_id, lane, sS, sP, sAlpha, sInvL, sNeedRescale);
+}
+
+kernel void prim_sdpa_bshd_nax_fwd128_bf16(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* k [[buffer(1)]],
+    device const bfloat* v [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    device float* lse [[buffer(4)]],
+    constant SdpaParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sS[32u * 64u];
+    threadgroup bfloat sP[32u * 64u];
+    threadgroup float sAlpha[32u];
+    threadgroup float sInvL[32u];
+    threadgroup uint sNeedRescale[4];
+    prim_sdpa_bshd_nax_fwd_bf16_impl<32u, 64u, 2u>(q, k, v, out, lse, p, tgid, sg_id, lane, sS, sP, sAlpha, sInvL, sNeedRescale);
+}
+
+/// Metal 4 NAX BF16 channel-last Grouped Conv1d (`[B, T, D]` with `g_dim == 64`, weight `[D, K, 64]`,
+/// `bias[D]`, optional fused Mish). Uses direct strided BF16×BF16→FP32 `matmul2d(64, 64, 64)` over
+/// interior taps with zero threadgroup staging and zero im2col allocation.
+/// Grid: `(ceil(seq / 64), groups, batch)`, TG: `(128, 1, 1)`.
+kernel void prim_grouped_conv1d_nax64_bf16_f32(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant GroupedConv1dParams& p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    constexpr uint BM = 64u;
+    constexpr uint BN = 64u;
+    constexpr uint BK = 64u;
+    uint t0 = tgid.x * BM;
+    uint grp = tgid.y;
+    uint b = tgid.z;
+    if (t0 >= p.seq || grp >= p.groups || b >= p.batch) return;
+
+    int m_rem = int(min(BM, p.seq - t0));
+    uint c_base = grp * BK;
+    size_t x_batch_off = size_t(b) * size_t(p.seq) * size_t(p.dim) + size_t(c_base);
+    size_t w_grp_base = size_t(grp) * size_t(BN) * size_t(p.kernel_size) * size_t(BK);
+    int w_row_stride = int(p.kernel_size * BK);
+
+    threadgroup bfloat sX[BM * BK];
+    threadgroup float sBias[BN];
+    if (tid < BN) {
+        sBias[tid] = bias[c_base + tid];
+    }
+
+    using DevBf16Tensor = metal::tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    using TgBf16Tensor = metal::tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>;
+    using StaticCTensor = metal::tensor<device float, metal::extents<int, int(BN), int(BM)>, tensor_inline>;
+
+    constexpr auto desc = matmul2d_descriptor(
+        int(BM), int(BN), int(BK),
+        false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc, execution_simdgroups<4>> mm;
+    auto cY = mm.template get_destination_cooperative_tensor<DevBf16Tensor, DevBf16Tensor, float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cY.get_capacity(); ++i) {
+        if (cY.is_valid_element(i)) cY[i] = 0.0f;
+    }
+
+    device bfloat* x_head = const_cast<device bfloat*>(x) + x_batch_off;
+    device bfloat* w_head = const_cast<device bfloat*>(w) + w_grp_base;
+
+    for (uint k = 0u; k < p.kernel_size; ++k) {
+        int t_start = int(t0) + int(k) - int(p.pad);
+        if (t_start + m_rem <= 0 || t_start >= int(p.seq)) continue;
+        device bfloat* w_k = w_head + size_t(k) * size_t(BK);
+        auto tW = DevBf16Tensor(w_k, dextents<int, 2>(int(BK), int(BN)), array<int, 2>{1, w_row_stride});
+
+        if (t_start >= 0 && t_start + m_rem <= int(p.seq)) {
+            device bfloat* x_k = x_head + size_t(t_start) * size_t(p.dim);
+            auto tX = DevBf16Tensor(x_k, dextents<int, 2>(int(BK), m_rem), array<int, 2>{1, int(p.dim)});
+            mm.run(tX, tW, cY);
+        } else {
+            for (uint idx = tid; idx < BM * BK; idx += 128u) {
+                uint r = idx >> 6;
+                uint c = idx & 63u;
+                int tin = t_start + int(r);
+                sX[idx] = (int(r) < m_rem && tin >= 0 && tin < int(p.seq))
+                    ? x_head[size_t(tin) * size_t(p.dim) + size_t(c)]
+                    : bfloat(0.0f);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto tX_tg = TgBf16Tensor(sX, dextents<int, 2>(int(BK), m_rem), array<int, 2>{1, int(BK)});
+            mm.run(tX_tg, tW, cY);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float* y_base = y + x_batch_off + size_t(t0) * size_t(p.dim);
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cY.get_capacity(); ++i) {
+        if (cY.is_valid_element(i)) {
+            uint col = uint(cY.get_multidimensional_index(i)[0]);
+            float v = cY[i] + sBias[col];
+            if (p.act_mish != 0u) {
+                float sp = min(max(v, 0.0f) + log(1.0f + exp(-fabs(v))), 20.0f);
+                v = v * tanh(sp);
+            }
+            cY[i] = v;
+        }
+    }
+    if (t0 + BM <= p.seq) {
+        auto tY = StaticCTensor(
+            y_base,
+            metal::extents<int, int(BN), int(BM)>(),
+            array<int, 2>{1, int(p.dim)}
+        );
+        cY.store(tY);
+        return;
+    }
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cY.get_capacity(); ++i) {
+        if (cY.is_valid_element(i)) {
+            auto coord = cY.get_multidimensional_index(i);
+            uint col = uint(coord[0]);
+            uint row = uint(coord[1]);
+            if (t0 + row < p.seq) {
+                y_base[size_t(row) * size_t(p.dim) + size_t(col)] = cY[i];
+            }
+        }
+    }
+}
 #endif
