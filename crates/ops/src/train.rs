@@ -323,7 +323,8 @@ pub struct CceTileParams {
     pub _pad: u32,
 }
 
-/// `#[repr(C)]` parameters for SM80+ fused Tensor Core Pass-1 online-LSE & target-logit kernels.
+/// `#[repr(C)]` parameters for SM80+ fused Tensor Core Pass-1 online-LSE, target-logit, and
+/// Pass-2 fused `Z + dlogits` kernels.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct CceFusedLseParams {
@@ -332,9 +333,9 @@ struct CceFusedLseParams {
     hidden_dim: u32,
     v_per_split: u32,
     inv_t: f32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    v_offset: u32,
+    mode_flags: u32,
+    grad_t_mult: f32,
 }
 
 /// High-level configuration for [`SharedTrainOps::chunked_ce_bwd_bf16`] (Apple Cut Cross-Entropy).
@@ -434,15 +435,16 @@ impl<B: Backend> CceScratch<B> {
     }
 
     /// Allocates a CCE scratchpad with backend-tuned default dimensions (`128 x 4096` = `~1.0 MiB`
-    /// on Metal/CPU; `256 x 3840` = `~1.91 MiB < 2.0 MiB` on CUDA — exact `15 x 256` alignment
-    /// for peak cuBLASLt Tensor Core throughput while staying strictly under 2 MiB combined).
+    /// on Metal/CPU; `256 x 3968` = `~1.96 MiB < 2.0 MiB` on CUDA — giving `cv = 992` for `S=1024`
+    /// CCE and 256-aligned `cv = 3840` for `S=256` Distill while staying strictly under 2 MiB
+    /// combined).
     ///
     /// # Errors
     ///
     /// Propagates device allocation errors.
     pub fn with_defaults(dev: &B) -> Result<Self> {
         if dev.caps().kind == DeviceKind::Cuda {
-            Self::allocate(dev, 256, 3840)
+            Self::allocate(dev, 256, 3968)
         } else {
             Self::allocate(dev, Self::DEFAULT_CHUNK_S, Self::DEFAULT_CHUNK_V)
         }
@@ -552,6 +554,7 @@ pub struct SharedTrainOps<B: Backend> {
     cce_dlogits_tile_bf16: B::Kernel,
     cce_lse_reduce_splits_f32: Option<B::Kernel>,
     cce_fused_lse_fwd_tc_bf16: Option<B::Kernel>,
+    cce_fused_dlogits_tile_tc_bf16: Option<B::Kernel>,
     cce_target_logit_bf16: Option<B::Kernel>,
     rmsnorm_bwd_bf16: B::Kernel,
     rmsnorm_inv_rms_bf16: B::Kernel,
@@ -705,6 +708,9 @@ impl<B: Backend> SharedTrainOps<B> {
                 .flatten(),
             cce_fused_lse_fwd_tc_bf16: use_dense_nt_nax
                 .then(|| library.kernel("cce_fused_lse_fwd_tc_bf16").ok())
+                .flatten(),
+            cce_fused_dlogits_tile_tc_bf16: use_dense_nt_nax
+                .then(|| library.kernel("cce_fused_dlogits_tile_tc_bf16").ok())
                 .flatten(),
             cce_target_logit_bf16: use_dense_nt_nax
                 .then(|| library.kernel("cce_target_logit_bf16").ok())
@@ -2018,8 +2024,8 @@ impl<B: Backend> SharedTrainOps<B> {
         )
     }
 
-    /// Attempts to encode the SM80+ single-launch `BM=128, BN=128, BK=32` fused Tensor Core
-    /// Pass-1 online-LSE sweep (shared by Apple CCE and Top-K KL Distillation).
+    /// Attempts to encode the SM80+ single-launch `BM=64, BN=128, BK=64` XOR-swizzled fused
+    /// Tensor Core Pass-1 online-LSE sweep (shared by Apple CCE and Top-K KL Distillation).
     ///
     /// Returns `Ok(true)` if encoded (populating `scratch.row_max[0..grp_len]` and
     /// `scratch.row_sum[0..grp_len]`), or `Ok(false)` when caller should fall back to tiled Pass 1.
@@ -2043,8 +2049,8 @@ impl<B: Backend> SharedTrainOps<B> {
             || !scratch.is_cuda
             || softcap > 0.0
             || v_total < 4096
-            || hidden_dim < 32
-            || !hidden_dim.is_multiple_of(32)
+            || hidden_dim < 64
+            || !hidden_dim.is_multiple_of(64)
             || grp_len == 0
         {
             return Ok(false);
@@ -2060,7 +2066,7 @@ impl<B: Backend> SharedTrainOps<B> {
             return Ok(false);
         }
         let max_splits = scratch.z_tile.len_bytes() / split_stride_bytes;
-        let m_blks = grp_len.div_ceil(128);
+        let m_blks = grp_len.div_ceil(64);
         let desired_splits = 564_usize.div_ceil(m_blks).clamp(1, max_splits);
         let v_per_split = v_total.div_ceil(desired_splits).next_multiple_of(128);
         let n_splits = v_total.div_ceil(v_per_split);
@@ -2077,9 +2083,9 @@ impl<B: Backend> SharedTrainOps<B> {
             hidden_dim: hidden_dim as u32,
             v_per_split: v_per_split as u32,
             inv_t: 1.0 / temperature,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
+            v_offset: 0,
+            mode_flags: 0,
+            grad_t_mult: 1.0,
         };
         batch.set_kernel(k_fused)?;
         batch.set_buffer(0, hidden_grp)?;
@@ -2087,7 +2093,7 @@ impl<B: Backend> SharedTrainOps<B> {
         batch.set_buffer(2, B::reborrow(split_max_v))?;
         batch.set_buffer(3, B::reborrow(split_sum_v))?;
         batch.set_bytes(4, &fp)?;
-        batch.dispatch_threadgroups((n_splits, m_blks, 1), (256, 1, 1))?;
+        batch.dispatch_threadgroups((n_splits, m_blks, 1), (128, 1, 1))?;
         batch.barrier()?;
 
         let rows_u = grp_len as u32;
@@ -2100,6 +2106,70 @@ impl<B: Backend> SharedTrainOps<B> {
         batch.set_bytes(4, &rows_u)?;
         batch.set_bytes(5, &sv_u)?;
         batch.dispatch_threads((grp_len, 1, 1), (grp_len.min(256), 1, 1))?;
+        Ok(true)
+    }
+
+    /// Attempts to encode the SM80+ fused Pass-2 `BM=64, BN=128, BK=64` Tensor Core `Z + dlogits`
+    /// kernel (shared by Apple CCE and Top-K KL Distillation), replacing `bf16_gemm_nt` +
+    /// `dlogits` + barrier with ONE launch and zero intermediate `z_tile` read/write.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub(crate) fn try_encode_fused_dlogits_tile(
+        &self,
+        batch: &mut B::Batch,
+        h_chunk: B::View<'_>,
+        w_tile: B::View<'_>,
+        lse_chunk: B::View<'_>,
+        targets_or_dummy: B::View<'_>,
+        row_weights: B::View<'_>,
+        mass_or_dummy: B::View<'_>,
+        z_view: B::View<'_>,
+        scratch: &CceScratch<B>,
+        cs: usize,
+        cv: usize,
+        v0: usize,
+        hidden_dim: usize,
+        temperature: f32,
+        softcap: f32,
+        mode_flags: u32,
+        grad_t_mult: f32,
+    ) -> Result<bool> {
+        let disabled = std::env::var("TENSA_CCE_FUSED_PASS2")
+            .ok()
+            .is_some_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("false"));
+        if disabled
+            || !scratch.is_cuda
+            || softcap > 0.0
+            || hidden_dim < 64
+            || !hidden_dim.is_multiple_of(64)
+            || cs == 0
+            || cv == 0
+        {
+            return Ok(false);
+        }
+        let Some(k_fused) = self.cce_fused_dlogits_tile_tc_bf16.as_ref() else {
+            return Ok(false);
+        };
+        let fp = CceFusedLseParams {
+            rows: cs as u32,
+            vocab: cv as u32,
+            hidden_dim: hidden_dim as u32,
+            v_per_split: 0,
+            inv_t: 1.0 / temperature,
+            v_offset: v0 as u32,
+            mode_flags,
+            grad_t_mult,
+        };
+        batch.set_kernel(k_fused)?;
+        batch.set_buffer(0, h_chunk)?;
+        batch.set_buffer(1, w_tile)?;
+        batch.set_buffer(2, lse_chunk)?;
+        batch.set_buffer(3, targets_or_dummy)?;
+        batch.set_buffer(4, row_weights)?;
+        batch.set_buffer(5, mass_or_dummy)?;
+        batch.set_buffer(6, z_view)?;
+        batch.set_bytes(7, &fp)?;
+        batch.dispatch_threadgroups((cv.div_ceil(128), cs.div_ceil(64), 1), (128, 1, 1))?;
+        batch.barrier()?;
         Ok(true)
     }
 
@@ -2211,9 +2281,9 @@ impl<B: Backend> SharedTrainOps<B> {
                     hidden_dim: d as u32,
                     v_per_split: 0,
                     inv_t: 1.0 / params.temperature,
-                    _pad0: 0,
-                    _pad1: 0,
-                    _pad2: 0,
+                    v_offset: 0,
+                    mode_flags: 0,
+                    grad_t_mult: 1.0,
                 };
                 batch.set_kernel(k_tgt)?;
                 batch.set_buffer(0, h_grp_p1)?;
@@ -2456,50 +2526,74 @@ impl<B: Backend> SharedTrainOps<B> {
                     let lse_chunk = scratch.lse.slice(s_rel * 4, cs * 4)?;
                     let z_view = scratch.z_tile.slice(0, cs * cv * 2)?;
 
-                    if use_fused_pass1 || use_parallel_pass1 || !single_v_tile || multi_s_chunk {
-                        self.bf16_gemm_nt(
+                    let need_recompute =
+                        use_fused_pass1 || use_parallel_pass1 || !single_v_tile || multi_s_chunk;
+                    let did_fused_p2 = need_recompute
+                        && self.try_encode_fused_dlogits_tile(
                             batch,
                             B::reborrow(h_chunk),
                             B::reborrow(w_tile),
-                            None,
+                            B::reborrow(lse_chunk),
+                            B::reborrow(tgt_chunk),
+                            B::reborrow(wt_chunk),
                             scratch.dummy_bias.view(),
                             B::reborrow(z_view),
+                            scratch,
                             cs,
                             cv,
+                            v0,
                             d,
-                            scratch.is_cuda,
+                            params.temperature,
+                            params.softcap,
+                            params.mode as u32,
+                            1.0,
                         )?;
+                    if !did_fused_p2 {
+                        if need_recompute {
+                            self.bf16_gemm_nt(
+                                batch,
+                                B::reborrow(h_chunk),
+                                B::reborrow(w_tile),
+                                None,
+                                scratch.dummy_bias.view(),
+                                B::reborrow(z_view),
+                                cs,
+                                cv,
+                                d,
+                                scratch.is_cuda,
+                            )?;
+                            batch.barrier()?;
+                        }
+
+                        let tp = CceTileParams {
+                            rows: cs as u32,
+                            chunk_v: cv as u32,
+                            v_offset: v0 as u32,
+                            mode: params.mode as u32,
+                            softcap: params.softcap,
+                            temperature: params.temperature,
+                            is_first: 0,
+                            _pad: dlogits_vec_mode,
+                        };
+                        batch.set_kernel(&self.cce_dlogits_tile_bf16)?;
+                        batch.set_buffer(0, B::reborrow(z_view))?;
+                        batch.set_buffer(1, lse_chunk)?;
+                        batch.set_buffer(2, tgt_chunk)?;
+                        batch.set_buffer(3, wt_chunk)?;
+                        batch.set_bytes(4, &tp)?;
+                        let dx_grid = match dlogits_vec_mode {
+                            2 => cv / 8,
+                            1 => cv / 4,
+                            _ => cv,
+                        };
+                        let dx_block = if scratch.is_cuda {
+                            dx_grid.min(256).next_multiple_of(32).min(256)
+                        } else {
+                            dx_grid.min(256)
+                        };
+                        batch.dispatch_threads((dx_grid, cs, 1), (dx_block, 1, 1))?;
                         batch.barrier()?;
                     }
-
-                    let tp = CceTileParams {
-                        rows: cs as u32,
-                        chunk_v: cv as u32,
-                        v_offset: v0 as u32,
-                        mode: params.mode as u32,
-                        softcap: params.softcap,
-                        temperature: params.temperature,
-                        is_first: 0,
-                        _pad: dlogits_vec_mode,
-                    };
-                    batch.set_kernel(&self.cce_dlogits_tile_bf16)?;
-                    batch.set_buffer(0, B::reborrow(z_view))?;
-                    batch.set_buffer(1, lse_chunk)?;
-                    batch.set_buffer(2, tgt_chunk)?;
-                    batch.set_buffer(3, wt_chunk)?;
-                    batch.set_bytes(4, &tp)?;
-                    let dx_grid = match dlogits_vec_mode {
-                        2 => cv / 8,
-                        1 => cv / 4,
-                        _ => cv,
-                    };
-                    let dx_block = if scratch.is_cuda {
-                        dx_grid.min(256).next_multiple_of(32).min(256)
-                    } else {
-                        dx_grid.min(256)
-                    };
-                    batch.dispatch_threads((dx_grid, cs, 1), (dx_block, 1, 1))?;
-                    batch.barrier()?;
 
                     let dh_beta = if v0 == 0 { 0.0 } else { 1.0 };
                     if scratch.is_cuda
