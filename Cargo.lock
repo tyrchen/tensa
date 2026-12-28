@@ -8019,6 +8019,7 @@ dependencies = [
  "tensa-conformance",
  "tensa-core",
  "tensa-cpu",
+ "tensa-cuda",
  "tensa-metal",
  "tensa-ops",
  "tensa-tensor",
