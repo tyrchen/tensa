@@ -2,6 +2,28 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.17.0] - 2026-12-27
+
+Cross-platform **BF16 NHWC 2D vision & diffusion training** release delivering native **NVIDIA Hopper `sm_90a` WGMMA + FlashAttention-3 + CUDA Graph** execution (`#228`, `#229`) alongside a complete **Apple Silicon Metal 3 & Metal 4 NAX BF16 NHWC vision training backend** (`#230`) — publishing **42 public `tensa-*` crates**.
+
+### Added & Performance — Apple Silicon Metal 3/4 NAX BF16 NHWC Vision Training (`tensa-ops`, `#230`)
+- **Complete Native Metal 3 & Metal 4 NAX `SharedVisionBf16TrainOps` Backend (`vision_bf16_train.metal`, `vision_bf16_train_metal.rs`)**:
+  - Metal 4 NAX `mpp::tensor_ops::matmul2d` (`64×64×64` / `32×64×64`) + Metal 3 `simdgroup_bfloat8x8` tiled GEMMs (`NT`, `NN`, `TN->f32`) with Split-K NAX `TN` GEMM (`vbf16_gemm_tn_f32_nax[_bm64]_splitk`) for high-`K` small-`M/N` adapter `dW` layers and native Metal 3.0+ hardware `device atomic_float` accumulation.
+  - Zero-materialization Metal 4 NAX Implicit 3×3 Conv2d (`fwd`, `fwd_dual`, `bwd_dx`, `bwd_dx_dual`, `bwd_dw`), vectorized NHWC `im2col`/`col2im`, deformable 3×3 Conv2d forward/backward, fused `GroupNorm+AddBias+SiLU`, `LayerNorm`, `GeGLU`, QKV split/concat, spatial pool/upsample/modulate, BF16 `FlashAttention-2` (`d32/d64/d128/d256` + `splitq`), and zero-sync device-side grad-norm clip + fused `AdamW+EMA+BF16` sync.
+  - Compiles cleanly across Metal 2.4 / 3.1+ / 4.0 NAX (gracefully returning `Ok(None)` on Metal 2) with full numerical parity test coverage (`vision_bf16_train_metal_parity`).
+- **Apple M5 Pro Measured Hardware Speedups (`--release`)**:
+  - `Conv3x3 2×64×64×256→256 fwd+bwd_dx`: **`1.335 ms (14.48 TFLOPS)`** vs FP32 NCHW `5.863 ms` (**4.39× faster**).
+  - `GEMM NT 4096×1024×1024`: **`0.544 ms (15.78 TFLOPS)`** vs FP32 NAX `1.343 ms` (**2.47× faster**).
+  - `SDPA FA2 B=2 H=8 S=1024 D=64 fwd+bwd`: **`2.433 ms`** vs FP32 NAX `4.492 ms` (**1.85× faster**).
+
+### Added & Performance — NVIDIA CUDA SM80+ & Hopper `sm_90a` WGMMA / FA3 / CUDA Graph Vision Training (`tensa-core`, `tensa-cuda`, `tensa-ops`, `#228`, `#229`)
+- **Native BF16 NHWC Vision Training & Hopper `sm_90a` WGMMA (`vision_bf16_train.cu`, `vision_bf16_train_sm90a.cu`, `#228`, `#229`)**:
+  - Added `--gpu-architecture=compute_90a` targeting with `sm90a` PTX cache separation, 2-stage `cp.async` swizzled SMEM (`SWIZZLE_32B`/`SWIZZLE_128B`) + `wgmma.mma_async.m64n64k16` 3×3 Implicit GEMM Conv2d (`fwd`, `fwd_dual` **1.55×**, `bwd_dx_dual` **1.24×**, spatial Split-P `bwd_dw` **1.97×**), and Hopper WGMMA FlashAttention-3 forward (`d128`: **1.40×** faster, `d256`).
+  - Added horizontal dual-branch LoRA Implicit 3×3 Conv2d, saved-`H` LoRA backward (`lora_conv2d_nhwc_bf16_bwd_with_h`, `lora_linear_bf16_bwd_with_h`), QKV split/concat helpers, Hopper hardware `red.global.add.noftz.bf16x2` deformable backward, fused `GroupNorm+AddBias+SiLU`, `uint4` vectorized elementwise ops, device-side zero-sync grad-norm clip + fused `AdamW+EMA+BF16`, and opt-in Hopper/Ada FP8 (`E4M3`/`E5M2`) GEMM (`TENSA_CUDA_FP8=1`).
+- **Stream-Capture CUDA Graphs, `cuBLASLt` Autotune, L2 Persistence & Pinned DMA (`tensa-core`, `tensa-cuda`, `#228`)**:
+  - Full-step stream-capture CUDA Graph replay (interleaved NVRTC kernels + `cuBLASLt` BF16/FP8 GEMMs up to `16,384` ops/graph into 1 `cuGraphLaunch`), persistent `cuBLASLt` top-K (`K=8`) tactic autotune cache, SM80+/SM90 L2 access-policy window persistence (`Backend::set_l2_persistence`), and `64 MiB` write-combined pinned DMA staging ring with double-buffered async transfer stream overlap.
+  - **NVIDIA H100 80GB HBM3 (`sm_90a`, 128×128 UNet LoRA, 1-Graph zero-sync replay)**: **`196.6 ms/step`** (`5.09 step/s`, `81.4 samples/s`) at `B=16` up to **`84.5 samples/s`** at `B=64` with 4-decimal FP32 baseline numerical parity.
+
 ## [0.16.0] - 2026-12-27
 
 Hybrid Mamba-2 + MoE inference & NVIDIA H100 Tensor Core release introducing native **Nemotron-H (`Cascade-3-30B-A3B`)** inference with Apple Metal 4.1 NAX & NVIDIA CUDA SM75–SM90+ Tensor Core kernels (`tensa-nemotron`, `#222`) alongside major A100/H100 CUDA vision/training breakthroughs (**11.46× speedup**, beating PyTorch 2.14.1 + cuDNN by **1.25×–1.60×**, `#225`, `#226`, `#227`) — publishing **42 public `tensa-*` crates**.
