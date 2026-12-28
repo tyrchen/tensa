@@ -230,6 +230,133 @@ def run_pytorch_benchmarks(quick: bool = False) -> dict[str, dict[str, float]]:
         loss.backward()
 
     record("apple_cce_1mib_fwd_bwd_v151936", bench_cuda(pt_ce, 2, iters_ce))
+    del h_ce, w_ce, tgt
+
+    # 9. Phase 4: Top-K KL Distillation (V=151,936, K=64)
+    seq_kl = 256 // min(scale, 2)
+    h_kl = torch.randn(seq_kl, 2048, device=device, dtype=torch.bfloat16, requires_grad=True)
+    w_kl = torch.randn(vocab, 2048, device=device, dtype=torch.bfloat16, requires_grad=True)
+    t_ids = torch.randint(0, vocab, (seq_kl, 64), device=device, dtype=torch.long)
+    t_lp = F.log_softmax(torch.randn(seq_kl, 64, device=device), dim=-1)
+    def pt_kl():
+        h_kl.grad = w_kl.grad = None
+        logits = F.linear(h_kl, w_kl).float() / 2.0
+        logp = F.log_softmax(logits, dim=-1)
+        s_lp = logp.gather(-1, t_ids)
+        loss = (t_lp.exp() * (t_lp - s_lp)).sum(dim=-1).mean() * 4.0
+        loss.backward()
+    record("distill_1mib_topk_kl_bwd_v151936", bench_cuda(pt_kl, 2, iters_ce))
+    del h_kl, w_kl, t_ids, t_lp
+
+    # 10. Phase 5: Grouped-MoE ReLU^2 Forward (N=512, D=1024, H=2048, E=16, K=4)
+    n_tok = 512 // scale
+    d_m, h_m, e_m, k_m = 1024, 2048 // min(scale, 2), 16, 4
+    x_m = torch.randn(n_tok, d_m, device=device)
+    r_m = torch.randn(n_tok, e_m, device=device)
+    wu_m = torch.randn(e_m, h_m, d_m, device=device)
+    wd_m = torch.randn(e_m, d_m, h_m, device=device)
+    def pt_moe_fwd():
+        probs = F.softmax(r_m, dim=-1)
+        tw, ti = probs.topk(k_m, dim=-1)
+        tw = tw / tw.sum(dim=-1, keepdim=True)
+        out = torch.zeros_like(x_m)
+        for ei in range(e_m):
+            mask = (ti == ei)
+            if mask.any():
+                tok_idx, k_idx = mask.nonzero(as_tuple=True)
+                hx = F.relu(F.linear(x_m[tok_idx], wu_m[ei])).square()
+                yx = F.linear(hx, wd_m[ei]) * tw[tok_idx, k_idx].unsqueeze(-1)
+                out.index_add_(0, tok_idx, yx)
+        return out
+    record("moe_grouped_relu2_fwd_e16_k4", bench_cuda(pt_moe_fwd, 2, 3 if quick else 20))
+    del x_m, r_m, wu_m, wd_m
+
+    # 11. Phase 5: Gemma 4 Partial RoPE (head_dim=512, rotary_dim=128)
+    bs_r, nh_r, seq_r, hd_r, rot_r = 4, 16, 1024 // scale, 512, 128
+    x_r = torch.randn(bs_r, nh_r, seq_r, hd_r, device=device, requires_grad=True)
+    g_r = torch.randn_like(x_r)
+    pos = torch.arange(seq_r, device=device, dtype=torch.float32).unsqueeze(-1)
+    inv_f = 1_000_000.0 ** (-2.0 * torch.arange(rot_r // 2, device=device, dtype=torch.float32) / float(hd_r))
+    ang = pos * inv_f
+    cos_t, sin_t = ang.cos()[None, None], ang.sin()[None, None]
+    def pt_partial_rope_fb():
+        x_r.grad = None
+        h_d = hd_r // 2
+        h_r = rot_r // 2
+        x0, x1 = x_r[..., :h_r], x_r[..., h_d:h_d + h_r]
+        y0 = x0 * cos_t - x1 * sin_t
+        y1 = x1 * cos_t + x0 * sin_t
+        out = torch.cat([y0, x_r[..., h_r:h_d], y1, x_r[..., h_d + h_r:]], dim=-1)
+        out.backward(g_r)
+    record("gemma4_partial_rope_hd512_fwd_bwd", bench_cuda(pt_partial_rope_fb, 3, 5 if quick else 40))
+    del x_r, g_r, cos_t, sin_t
+
+    # 12. Phase 5: Mamba-2 Chunked SSD Fwd+Bwd
+    bs_s, t_s, nh_s, hd_s, ng_s, ns_s = 4, 256 // scale, 32, 64, 8, 16
+    u_s = torch.randn(bs_s, t_s, nh_s, hd_s, device=device, requires_grad=True)
+    dt_s = torch.rand(bs_s, t_s, nh_s, device=device).mul(0.1).requires_grad_(True)
+    a_s = -torch.rand(nh_s, ns_s, device=device).requires_grad_(True)
+    b_s = torch.randn(bs_s, t_s, ng_s, ns_s, device=device, requires_grad=True)
+    c_s = torch.randn(bs_s, t_s, ng_s, ns_s, device=device, requires_grad=True)
+    d_s = torch.ones(nh_s, device=device, requires_grad=True)
+    go_s = torch.randn_like(u_s)
+    def pt_ssd_fb():
+        for ten in (u_s, dt_s, a_s, b_s, c_s, d_s):
+            ten.grad = None
+        h_st = torch.zeros(bs_s, nh_s, hd_s, ns_s, device=device)
+        rep = nh_s // ng_s
+        ys = []
+        for ti in range(t_s):
+            dt_t = dt_s[:, ti, :, None, None]
+            dec = torch.exp(dt_t * a_s[None, :, None, :])
+            bt = b_s[:, ti].repeat_interleave(rep, dim=1).unsqueeze(2)
+            ct = c_s[:, ti].repeat_interleave(rep, dim=1).unsqueeze(2)
+            ut = u_s[:, ti].unsqueeze(-1)
+            h_st = dec * h_st + (dt_t * ut) * bt
+            ys.append((h_st * ct).sum(-1) + u_s[:, ti] * d_s[None, :, None])
+        torch.stack(ys, dim=1).backward(go_s)
+    record("mamba2_chunked_ssd_fwd_bwd", bench_cuda(pt_ssd_fb, 2, 3 if quick else 10))
+    del u_s, dt_s, a_s, b_s, c_s, d_s, go_s
+
+    # 13. Phase 5: Qwen4 Gated DeltaNet & Hyper-Connections Fwd+Bwd
+    bs_g, t_g, hk_g, hv_g, dk_g, dv_g = 2, 128 // scale, 8, 16, 64, 64
+    q_g = torch.randn(bs_g, t_g, hk_g, dk_g, device=device, requires_grad=True)
+    k_g = torch.randn(bs_g, t_g, hk_g, dk_g, device=device, requires_grad=True)
+    v_g = torch.randn(bs_g, t_g, hv_g, dv_g, device=device, requires_grad=True)
+    g_g = torch.sigmoid(torch.randn(bs_g, t_g, hv_g, device=device)).detach().requires_grad_(True)
+    bt_g = torch.sigmoid(torch.randn(bs_g, t_g, hv_g, device=device)).detach().requires_grad_(True)
+    go_g = torch.randn_like(v_g)
+    def pt_gdn_fb():
+        for ten in (q_g, k_g, v_g, g_g, bt_g):
+            ten.grad = None
+        s_mat = torch.zeros(bs_g, hv_g, dk_g, dv_g, device=device)
+        rep = hv_g // hk_g
+        ys = []
+        for ti in range(t_g):
+            qt = q_g[:, ti].repeat_interleave(rep, dim=1)
+            kt = k_g[:, ti].repeat_interleave(rep, dim=1)
+            vt = v_g[:, ti]
+            s_mat = s_mat * g_g[:, ti, :, None, None]
+            pred = (s_mat * kt.unsqueeze(-1)).sum(dim=-2)
+            delta = bt_g[:, ti, :, None] * (vt - pred)
+            s_mat = s_mat + kt.unsqueeze(-1) * delta.unsqueeze(-2)
+            ys.append((s_mat * qt.unsqueeze(-1)).sum(dim=-2))
+        torch.stack(ys, dim=1).backward(go_g)
+    record("qwen4_gdn_chunked_fwd_bwd", bench_cuda(pt_gdn_fb, 2, 3 if quick else 10))
+    del q_g, k_g, v_g, g_g, bt_g, go_g
+
+    nt_h, hc_h, hd_h = 2048 // scale, 4, 2048
+    x_h = torch.randn(nt_h, hc_h, hd_h, device=device, requires_grad=True)
+    br_h = torch.randn(nt_h, hd_h, device=device, requires_grad=True)
+    al_h = torch.randn(nt_h, hc_h, hc_h, device=device, requires_grad=True)
+    bt_h = torch.randn(nt_h, hc_h, device=device, requires_grad=True)
+    go_h = torch.randn_like(x_h)
+    def pt_hc_fb():
+        for ten in (x_h, br_h, al_h, bt_h):
+            ten.grad = None
+        y = torch.bmm(al_h, x_h) + bt_h.unsqueeze(-1) * br_h.unsqueeze(1)
+        y.backward(go_h)
+    record("qwen4_hc_mix_fwd_bwd", bench_cuda(pt_hc_fb, 3, 5 if quick else 30))
     return results
 
 

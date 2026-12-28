@@ -19,8 +19,11 @@ use std::{env, fs, sync::Arc, time::Instant};
 use serde::Serialize;
 use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
 use tensa_ops::{
-    CceParams, CceScratch, OPTIM_Q8_BLOCK_SIZE, OptimAdamWGuardedParams, QatScheme,
-    ReadoutLossMode, SdpaBwdParams, SdpaFwdParams, SdpaMaskMode, TrainBackend, qat_clip_mask_words,
+    CceParams, CceScratch, ChunkedKlParams, DistillScratch, GdnTrainParams, HcMixTrainParams,
+    MOE_TRAIN_TILE_M, Mamba2SsdTrainParams, MoeGroupedGemmParams, MoePermuteParams,
+    MoeRouterTrainParams, OPTIM_Q8_BLOCK_SIZE, OptimAdamWGuardedParams, PartialRopeParams,
+    QatScheme, ReadoutLossMode, SdpaBwdParams, SdpaFwdParams, SdpaMaskMode, TrainBackend,
+    moe_max_tiles, qat_clip_mask_words,
 };
 
 #[derive(Debug, Serialize)]
@@ -656,6 +659,413 @@ fn run_suite<B: Backend + TrainBackend>(
             us_cce,
             0,
             cce_flops,
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. Phase 4: 1 MiB Chunked Top-K KL Distillation (V=151,936, K=64)
+    // -------------------------------------------------------------------------
+    {
+        let distill_ops = backend.load_distill_ops().expect("load_distill_ops");
+        let seq_len = 256 / scale.min(2);
+        let hidden_dim = 2048;
+        let vocab = if quick { 32_768 } else { 151_936 };
+        let top_k = 64usize;
+        let hidden = backend
+            .alloc_buffer(seq_len * hidden_dim * 2, Placement::Device)
+            .unwrap();
+        let lm_head = backend
+            .alloc_buffer(vocab * hidden_dim * 2, Placement::Device)
+            .unwrap();
+        let t_ids_host: Vec<u32> = (0..seq_len * top_k).map(|i| (i % vocab) as u32).collect();
+        let t_ids = backend.device_buffer_from_slice(&t_ids_host).unwrap();
+        let t_probs = backend
+            .device_buffer_from_slice(&vec![1.0_f32 / (top_k as f32); seq_len * top_k])
+            .unwrap();
+        let row_weights = backend
+            .device_buffer_from_slice(&vec![1.0_f32 / (seq_len as f32); seq_len])
+            .unwrap();
+        let d_hidden = backend
+            .alloc_zeroed_buffer(seq_len * hidden_dim * 2, Placement::Device)
+            .unwrap();
+        let d_lm = backend
+            .alloc_zeroed_buffer(vocab * hidden_dim * 4, Placement::Device)
+            .unwrap();
+        let kl_out = backend
+            .alloc_zeroed_buffer(seq_len * 4, Placement::Device)
+            .unwrap();
+        let cce_scratch =
+            CceScratch::with_defaults(backend.as_ref()).expect("CceScratch::with_defaults");
+        let scratch =
+            DistillScratch::with_defaults(backend.as_ref()).expect("DistillScratch::with_defaults");
+        let kl_p = ChunkedKlParams {
+            seq_len,
+            vocab,
+            hidden_dim,
+            top_k,
+            temperature: 2.0,
+            softcap: 0.0,
+            scale_by_t2: true,
+            accumulate_d_hidden: false,
+        };
+        let iters = if quick { 2 } else { 10 };
+        let us_kl = measure_batch(backend, 2, iters, |batch| {
+            distill_ops.chunked_topk_kl_bwd_bf16(
+                &train_ops,
+                batch,
+                &hidden,
+                &lm_head,
+                &t_ids,
+                &t_probs,
+                &row_weights,
+                None,
+                &d_hidden,
+                Some(&d_lm),
+                &kl_out,
+                &cce_scratch,
+                &scratch,
+                &kl_p,
+            )
+        });
+        let kl_flops = 6.0 * (seq_len as f64) * (hidden_dim as f64) * (vocab as f64);
+        push_entry(
+            &mut entries,
+            "distill_1mib_topk_kl_bwd_v151936",
+            &format!("S={seq_len},D={hidden_dim},V={vocab},K={top_k}"),
+            "bf16",
+            iters,
+            us_kl,
+            0,
+            kl_flops,
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. Phase 5: Zero-Sync Grouped-MoE (N=512, D=1024, H=2048, E=16, K=4)
+    // -------------------------------------------------------------------------
+    {
+        let moe_ops = backend.load_moe_train_ops().expect("load_moe_train_ops");
+        let n_tok = 512 / scale;
+        let d = 1024;
+        let h = 2048 / scale.min(2);
+        let e = 16usize;
+        let k = 4usize;
+        let slots = n_tok * k;
+        let max_t = moe_max_tiles(n_tok, k, e);
+
+        let x = backend.alloc_zeroed_buffer(n_tok * d * 4, Placement::Device).unwrap();
+        let logits = backend.alloc_zeroed_buffer(n_tok * e * 4, Placement::Device).unwrap();
+        let probs = backend.alloc_zeroed_buffer(n_tok * e * 4, Placement::Device).unwrap();
+        let lse = backend.alloc_zeroed_buffer(n_tok * 4, Placement::Device).unwrap();
+        let topk_ids = backend.alloc_zeroed_buffer(slots * 4, Placement::Device).unwrap();
+        let topk_w = backend.alloc_zeroed_buffer(slots * 4, Placement::Device).unwrap();
+        let counts = backend.alloc_zeroed_buffer(e * 4, Placement::Device).unwrap();
+        let prob_sum = backend.alloc_zeroed_buffer(e * 4, Placement::Device).unwrap();
+        let z_acc = backend.alloc_zeroed_buffer(4, Placement::Device).unwrap();
+        let offsets = backend.alloc_zeroed_buffer((e + 1) * 4, Placement::Device).unwrap();
+        let cursor = backend.alloc_zeroed_buffer(e * 4, Placement::Device).unwrap();
+        let tile_e = backend.alloc_zeroed_buffer(max_t * 4, Placement::Device).unwrap();
+        let tile_s = backend.alloc_zeroed_buffer(max_t * 4, Placement::Device).unwrap();
+        let tile_r = backend.alloc_zeroed_buffer(max_t * 4, Placement::Device).unwrap();
+        let tile_c = backend.alloc_zeroed_buffer(4, Placement::Device).unwrap();
+        let losses = backend.alloc_zeroed_buffer(8, Placement::Device).unwrap();
+        let perm_x = backend.alloc_zeroed_buffer(slots * d * 4, Placement::Device).unwrap();
+        let tok_slot = backend.alloc_zeroed_buffer(slots * 4, Placement::Device).unwrap();
+        let perm_tok = backend.alloc_zeroed_buffer(slots * 4, Placement::Device).unwrap();
+        let w_up = backend.alloc_zeroed_buffer(e * h * d * 4, Placement::Device).unwrap();
+        let w_down = backend.alloc_zeroed_buffer(e * d * h * 4, Placement::Device).unwrap();
+        let up_y = backend.alloc_zeroed_buffer(slots * h * 4, Placement::Device).unwrap();
+        let act_y = backend.alloc_zeroed_buffer(slots * h * 4, Placement::Device).unwrap();
+        let exp_y = backend.alloc_zeroed_buffer(slots * d * 4, Placement::Device).unwrap();
+        let out_y = backend.alloc_zeroed_buffer(n_tok * d * 4, Placement::Device).unwrap();
+
+        let rp = MoeRouterTrainParams {
+            num_tokens: n_tok as u32,
+            num_experts: e as u32,
+            top_k: k as u32,
+            norm_topk_prob: 1,
+            aux_loss_coef: 0.01,
+            z_loss_coef: 0.001,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let pp = MoePermuteParams {
+            num_tokens: n_tok as u32,
+            hidden_dim: d as u32,
+            top_k: k as u32,
+            num_experts: e as u32,
+            total_slots: slots as u32,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let up_p = MoeGroupedGemmParams {
+            total_slots: slots as u32,
+            in_dim: d as u32,
+            out_dim: h as u32,
+            num_experts: e as u32,
+            tile_m: MOE_TRAIN_TILE_M as u32,
+            max_tiles: max_t as u32,
+            act_mode: 0,
+            _pad0: 0,
+        };
+        let dn_p = MoeGroupedGemmParams {
+            total_slots: slots as u32,
+            in_dim: h as u32,
+            out_dim: d as u32,
+            num_experts: e as u32,
+            tile_m: MOE_TRAIN_TILE_M as u32,
+            max_tiles: max_t as u32,
+            act_mode: 0,
+            _pad0: 0,
+        };
+        let iters = if quick { 3 } else { 20 };
+        let us_moe = measure_batch(backend, 2, iters, |b| {
+            moe_ops.router_topk_softmax_fwd(
+                b,
+                logits.view(),
+                probs.view(),
+                lse.view(),
+                topk_ids.view(),
+                topk_w.view(),
+                counts.view(),
+                prob_sum.view(),
+                z_acc.view(),
+                rp,
+            )?;
+            b.barrier()?;
+            moe_ops.expert_prefix_tiles(
+                b,
+                counts.view(),
+                prob_sum.view(),
+                z_acc.view(),
+                offsets.view(),
+                cursor.view(),
+                tile_e.view(),
+                tile_s.view(),
+                tile_r.view(),
+                tile_c.view(),
+                losses.view(),
+                rp,
+            )?;
+            b.barrier()?;
+            moe_ops.permute_tokens(
+                b,
+                x.view(),
+                topk_ids.view(),
+                offsets.view(),
+                cursor.view(),
+                perm_x.view(),
+                tok_slot.view(),
+                perm_tok.view(),
+                pp,
+            )?;
+            b.barrier()?;
+            moe_ops.grouped_gemm_fwd(
+                b,
+                perm_x.view(),
+                w_up.view(),
+                tile_e.view(),
+                tile_s.view(),
+                tile_r.view(),
+                tile_c.view(),
+                up_y.view(),
+                up_p,
+            )?;
+            b.barrier()?;
+            moe_ops.relu2_act_fwd(b, up_y.view(), act_y.view(), slots * h)?;
+            b.barrier()?;
+            moe_ops.grouped_gemm_fwd(
+                b,
+                act_y.view(),
+                w_down.view(),
+                tile_e.view(),
+                tile_s.view(),
+                tile_r.view(),
+                tile_c.view(),
+                exp_y.view(),
+                dn_p,
+            )?;
+            b.barrier()?;
+            moe_ops.unpermute_combine_fwd(
+                b,
+                exp_y.view(),
+                tok_slot.view(),
+                topk_w.view(),
+                out_y.view(),
+                pp,
+            )
+        });
+        let moe_flops = 4.0 * (slots as f64) * (d as f64) * (h as f64);
+        push_entry(
+            &mut entries,
+            "moe_grouped_relu2_fwd_e16_k4",
+            &format!("N={n_tok},D={d},H={h},E={e},K={k}"),
+            "f32",
+            iters,
+            us_moe,
+            0,
+            moe_flops,
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. Phase 5: Gemma 4 Partial RoPE (head_dim=512), Mamba-2 SSD, Qwen4 GDN & HC
+    // -------------------------------------------------------------------------
+    {
+        let g4_ops = backend.load_gemma4_bwd_ops().expect("load_gemma4_bwd_ops");
+        let (bs, nh, seq, hd, rot) = (4usize, 16usize, 1024 / scale, 512usize, 128usize);
+        let n = bs * nh * seq * hd;
+        let x = backend.alloc_zeroed_buffer(n * 4, Placement::Device).unwrap();
+        let y = backend.alloc_zeroed_buffer(n * 4, Placement::Device).unwrap();
+        let rp = PartialRopeParams {
+            num_seqs: bs as u32,
+            num_heads: nh as u32,
+            seq_len: seq as u32,
+            head_dim: hd as u32,
+            rotary_dim: rot as u32,
+            pos_offset: 0,
+            rope_theta: 1_000_000.0,
+            _pad0: 0,
+        };
+        let iters = if quick { 5 } else { 50 };
+        let us_rope = measure_batch(backend, 3, iters, |b| {
+            g4_ops.partial_rope_fwd(b, x.view(), y.view(), rp)?;
+            b.barrier()?;
+            g4_ops.partial_rope_bwd(b, y.view(), x.view(), rp)
+        });
+        push_entry(
+            &mut entries,
+            "gemma4_partial_rope_hd512_fwd_bwd",
+            &format!("[{bs},{nh},{seq},{hd}]"),
+            "f32",
+            iters,
+            us_rope,
+            n * 4 * 4,
+            0.0,
+        );
+    }
+
+    {
+        let m2_ops = backend.load_mamba2_bwd_ops().expect("load_mamba2_bwd_ops");
+        let (bs, t, nh, hd, ng, ns, csz) = (4usize, 256 / scale, 32usize, 64usize, 8usize, 16usize, 16usize);
+        let nc = t.div_ceil(csz);
+        let u = backend.alloc_zeroed_buffer(bs * t * nh * hd * 4, Placement::Device).unwrap();
+        let dt = backend.alloc_zeroed_buffer(bs * t * nh * 4, Placement::Device).unwrap();
+        let a_neg = backend.alloc_zeroed_buffer(nh * ns * 4, Placement::Device).unwrap();
+        let b_m = backend.alloc_zeroed_buffer(bs * t * ng * ns * 4, Placement::Device).unwrap();
+        let c_m = backend.alloc_zeroed_buffer(bs * t * ng * ns * 4, Placement::Device).unwrap();
+        let d_s = backend.alloc_zeroed_buffer(nh * 4, Placement::Device).unwrap();
+        let cs = backend.alloc_zeroed_buffer(bs * nc * nh * hd * ns * 4, Placement::Device).unwrap();
+        let y = backend.alloc_zeroed_buffer(bs * t * nh * hd * 4, Placement::Device).unwrap();
+        let du = backend.alloc_zeroed_buffer(bs * t * nh * hd * 4, Placement::Device).unwrap();
+        let ddt = backend.alloc_zeroed_buffer(bs * t * nh * 4, Placement::Device).unwrap();
+        let da = backend.alloc_zeroed_buffer(nh * ns * 4, Placement::Device).unwrap();
+        let db = backend.alloc_zeroed_buffer(bs * t * ng * ns * 4, Placement::Device).unwrap();
+        let dc = backend.alloc_zeroed_buffer(bs * t * ng * ns * 4, Placement::Device).unwrap();
+        let dd = backend.alloc_zeroed_buffer(nh * 4, Placement::Device).unwrap();
+        let sp = Mamba2SsdTrainParams {
+            batch: bs as u32,
+            seq_len: t as u32,
+            num_heads: nh as u32,
+            head_dim: hd as u32,
+            n_groups: ng as u32,
+            n_state: ns as u32,
+            chunk_size: csz as u32,
+            num_chunks: nc as u32,
+        };
+        let iters = if quick { 3 } else { 20 };
+        let us_ssd = measure_batch(backend, 2, iters, |b| {
+            m2_ops.chunked_ssd_fwd(b, u.view(), dt.view(), a_neg.view(), b_m.view(), c_m.view(), d_s.view(), cs.view(), y.view(), sp)?;
+            b.barrier()?;
+            m2_ops.chunked_ssd_bwd(b, u.view(), dt.view(), a_neg.view(), b_m.view(), c_m.view(), d_s.view(), cs.view(), y.view(), du.view(), ddt.view(), da.view(), db.view(), dc.view(), dd.view(), sp)
+        });
+        push_entry(
+            &mut entries,
+            "mamba2_chunked_ssd_fwd_bwd",
+            &format!("B={bs},T={t},H={nh},P={hd},N={ns}"),
+            "f32",
+            iters,
+            us_ssd,
+            0,
+            0.0,
+        );
+    }
+
+    {
+        let gdn_ops = backend.load_gdn_bwd_ops().expect("load_gdn_bwd_ops");
+        let (bs, t, hk, hv, dk, dv, csz) = (2usize, 128 / scale, 8usize, 16usize, 64usize, 64usize, 8usize);
+        let nc = t.div_ceil(csz);
+        let q = backend.alloc_zeroed_buffer(bs * t * hk * dk * 4, Placement::Device).unwrap();
+        let k = backend.alloc_zeroed_buffer(bs * t * hk * dk * 4, Placement::Device).unwrap();
+        let v = backend.alloc_zeroed_buffer(bs * t * hv * dv * 4, Placement::Device).unwrap();
+        let g = backend.alloc_zeroed_buffer(bs * t * hv * 4, Placement::Device).unwrap();
+        let beta = backend.alloc_zeroed_buffer(bs * t * hv * 4, Placement::Device).unwrap();
+        let cs = backend.alloc_zeroed_buffer(bs * nc * hv * dv * dk * 4, Placement::Device).unwrap();
+        let out = backend.alloc_zeroed_buffer(bs * t * hv * dv * 4, Placement::Device).unwrap();
+        let scr = backend.alloc_zeroed_buffer(bs * hv * dv * csz * dk * 4, Placement::Device).unwrap();
+        let dq = backend.alloc_zeroed_buffer(bs * t * hk * dk * 4, Placement::Device).unwrap();
+        let dk_b = backend.alloc_zeroed_buffer(bs * t * hk * dk * 4, Placement::Device).unwrap();
+        let dv_b = backend.alloc_zeroed_buffer(bs * t * hv * dv * 4, Placement::Device).unwrap();
+        let dg = backend.alloc_zeroed_buffer(bs * t * hv * 4, Placement::Device).unwrap();
+        let db = backend.alloc_zeroed_buffer(bs * t * hv * 4, Placement::Device).unwrap();
+        let gp = GdnTrainParams {
+            batch: bs as u32,
+            seq_len: t as u32,
+            hk: hk as u32,
+            hv: hv as u32,
+            dk: dk as u32,
+            dv: dv as u32,
+            chunk_size: csz as u32,
+            num_chunks: nc as u32,
+        };
+        let iters = if quick { 3 } else { 20 };
+        let us_gdn = measure_batch(backend, 2, iters, |b| {
+            gdn_ops.gdn_chunked_fwd(b, q.view(), k.view(), v.view(), g.view(), beta.view(), cs.view(), out.view(), gp)?;
+            b.barrier()?;
+            gdn_ops.gdn_chunked_bwd(b, q.view(), k.view(), v.view(), g.view(), beta.view(), cs.view(), out.view(), scr.view(), dq.view(), dk_b.view(), dv_b.view(), dg.view(), db.view(), gp)
+        });
+        push_entry(
+            &mut entries,
+            "qwen4_gdn_chunked_fwd_bwd",
+            &format!("B={bs},T={t},Hv={hv},Dk={dk},Dv={dv}"),
+            "f32",
+            iters,
+            us_gdn,
+            0,
+            0.0,
+        );
+
+        let (nt, hc, hd) = (2048 / scale, 4usize, 2048usize);
+        let x = backend.alloc_zeroed_buffer(nt * hc * hd * 4, Placement::Device).unwrap();
+        let br = backend.alloc_zeroed_buffer(nt * hd * 4, Placement::Device).unwrap();
+        let al = backend.alloc_zeroed_buffer(nt * hc * hc * 4, Placement::Device).unwrap();
+        let bt = backend.alloc_zeroed_buffer(nt * hc * 4, Placement::Device).unwrap();
+        let yo = backend.alloc_zeroed_buffer(nt * hc * hd * 4, Placement::Device).unwrap();
+        let dx = backend.alloc_zeroed_buffer(nt * hc * hd * 4, Placement::Device).unwrap();
+        let dbr = backend.alloc_zeroed_buffer(nt * hd * 4, Placement::Device).unwrap();
+        let dal = backend.alloc_zeroed_buffer(nt * hc * hc * 4, Placement::Device).unwrap();
+        let dbt = backend.alloc_zeroed_buffer(nt * hc * 4, Placement::Device).unwrap();
+        let hp = HcMixTrainParams {
+            num_tokens: nt as u32,
+            hc: hc as u32,
+            hidden_dim: hd as u32,
+            _pad0: 0,
+        };
+        let us_hc = measure_batch(backend, 3, iters, |b| {
+            gdn_ops.hc_mix_fwd(b, x.view(), br.view(), al.view(), bt.view(), yo.view(), hp)?;
+            b.barrier()?;
+            gdn_ops.hc_mix_bwd(b, x.view(), br.view(), al.view(), bt.view(), yo.view(), dx.view(), dbr.view(), dal.view(), dbt.view(), hp)
+        });
+        push_entry(
+            &mut entries,
+            "qwen4_hc_mix_fwd_bwd",
+            &format!("N={nt},HC={hc},D={hd}"),
+            "f32",
+            iters,
+            us_hc,
+            nt * (4 * hc + 3) * hd * 4,
+            0.0,
         );
     }
 
