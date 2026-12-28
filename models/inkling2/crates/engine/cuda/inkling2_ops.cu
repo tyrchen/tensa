@@ -210,7 +210,7 @@ TENSA_KERNEL inkling2_bf16_gemv_f32(
             float4 xb = bf16x4_to_f32x4(A + base + 4u);
             float4 wa = bf16x4_to_f32x4(w_row + base);
             float4 wb = bf16x4_to_f32x4(w_row + base + 4u);
-            acc += dot(xa, wa) + dot(xb, wb);
+            acc += tensa_dot4(xa, wa) + tensa_dot4(xb, wb);
         }
     } else {
         for (uint k = lane; k < p.K; k += 32u) {
@@ -240,7 +240,7 @@ TENSA_KERNEL inkling2_f32_bf16w_gemv_f32(
         for (uint i = lane; i < k4; i += 32u) {
             uint base = i << 2;
             float4 av = make_float4(A[base], A[base + 1u], A[base + 2u], A[base + 3u]);
-            acc += dot(av, bf16x4_to_f32x4(w_row + base));
+            acc += tensa_dot4(av, bf16x4_to_f32x4(w_row + base));
         }
     } else {
         for (uint k = lane; k < p.K; k += 32u) {
@@ -284,8 +284,8 @@ TENSA_KERNEL inkling2_bf16_linear_bf16(
                 const bf16_t* am = A + static_cast<ulong>(m0 + mi) * p.K + base;
                 float4 xa = bf16x4_to_f32x4(am);
                 float4 xb = bf16x4_to_f32x4(am + 4u);
-                acc0[mi] += dot(xa, w0a) + dot(xb, w0b);
-                if (has_n1) acc1[mi] += dot(xa, w1a) + dot(xb, w1b);
+                acc0[mi] += tensa_dot4(xa, w0a) + tensa_dot4(xb, w0b);
+                if (has_n1) acc1[mi] += tensa_dot4(xa, w1a) + tensa_dot4(xb, w1b);
             }
         }
     } else {
@@ -343,8 +343,8 @@ TENSA_KERNEL inkling2_bf16_linear_f32(
                 const bf16_t* am = A + static_cast<ulong>(m0 + mi) * p.K + base;
                 float4 xa = bf16x4_to_f32x4(am);
                 float4 xb = bf16x4_to_f32x4(am + 4u);
-                acc0[mi] += dot(xa, w0a) + dot(xb, w0b);
-                if (has_n1) acc1[mi] += dot(xa, w1a) + dot(xb, w1b);
+                acc0[mi] += tensa_dot4(xa, w0a) + tensa_dot4(xb, w0b);
+                if (has_n1) acc1[mi] += tensa_dot4(xa, w1a) + tensa_dot4(xb, w1b);
             }
         }
     } else {
@@ -399,8 +399,8 @@ TENSA_KERNEL inkling2_f32_bf16w_linear_f32(
             for (uint mi = 0u; mi < m_cnt; ++mi) {
                 const float* am = A + static_cast<ulong>(m0 + mi) * p.K + base;
                 float4 av = make_float4(am[0], am[1], am[2], am[3]);
-                acc0[mi] += dot(av, w0v);
-                if (has_n1) acc1[mi] += dot(av, w1v);
+                acc0[mi] += tensa_dot4(av, w0v);
+                if (has_n1) acc1[mi] += tensa_dot4(av, w1v);
             }
         }
     } else {
@@ -1230,7 +1230,7 @@ TENSA_KERNEL inkling2_mtp_bidir_gqa3_split_bf16(
             kp = KBlk + off;
             vp = VBlk + off;
         }
-        float score = simd_sum(dot(qv, bf16x4_to_f32x4(kp + d4))) * p.scale;
+        float score = simd_sum(tensa_dot4(qv, bf16x4_to_f32x4(kp + d4))) * p.scale;
         float new_m = fmaxf(m_max, score);
         float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - new_m);
         float w = expf(score - new_m);
@@ -1461,7 +1461,7 @@ TENSA_KERNEL inkling2_mtp_markov_argmax_stage1_bf16(
         for (uint i = lane; i < r4; i += 32u) {
             uint k0 = i << 2u;
             float4 lv = make_float4(tg_lat[k0], tg_lat[k0 + 1u], tg_lat[k0 + 2u], tg_lat[k0 + 3u]);
-            acc += dot(lv, bf16x4_to_f32x4(w_row + k0));
+            acc += tensa_dot4(lv, bf16x4_to_f32x4(w_row + k0));
         }
         float total = simd_sum(acc);
         if (lane == 0u) {

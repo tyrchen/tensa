@@ -147,6 +147,20 @@ pub struct SharedAudioOps<B: Backend> {
     adain1d_bwd: B::Kernel,
     adain1d_leaky_relu_fwd: B::Kernel,
     adain1d_leaky_relu_bwd: B::Kernel,
+    im2col_nchw_chunk: Option<B::Kernel>,
+    col2im_nchw_chunk: Option<B::Kernel>,
+    bias_leaky_relu_nchw_chunk: Option<B::Kernel>,
+}
+
+/// Optimal threadgroup width for R2C/C2R Four-Step STFT kernels (`128` for small `n_fft <= 256`
+/// on CUDA so 100% of warps stay active at 100% SM occupancy; `256` elsewhere).
+#[inline]
+pub(super) fn stft_tg_size<B: Backend>(n_fft: u32) -> usize {
+    if B::NAME == "CUDA" && n_fft <= 256 {
+        128
+    } else {
+        256
+    }
 }
 
 impl<B: Backend> fmt::Debug for SharedAudioOps<B> {
@@ -273,6 +287,9 @@ impl<B: Backend> SharedAudioOps<B> {
             adain1d_bwd: lib.kernel("audio_adain1d_bwd_f32")?,
             adain1d_leaky_relu_fwd: lib.kernel("audio_adain1d_leaky_relu_fwd_f32")?,
             adain1d_leaky_relu_bwd: lib.kernel("audio_adain1d_leaky_relu_bwd_f32")?,
+            im2col_nchw_chunk: lib.kernel("audio_im2col_nchw_chunk_f32").ok(),
+            col2im_nchw_chunk: lib.kernel("audio_col2im_nchw_chunk_f32").ok(),
+            bias_leaky_relu_nchw_chunk: lib.kernel("audio_bias_leaky_relu_nchw_chunk_f32").ok(),
         })
     }
 

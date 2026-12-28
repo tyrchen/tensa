@@ -71,6 +71,8 @@ impl<B: Backend> CombinedDisc<B> {
                 None,
                 ws_real.splitk_buf.view(),
                 ws_real.splitk_cap,
+                ws_real.col_buf.view(),
+                ws_real.col_cap,
                 self.f16_acc,
             )?;
         }
@@ -110,6 +112,8 @@ impl<B: Backend> CombinedDisc<B> {
                 None,
                 ws_real.splitk_buf.view(),
                 ws_real.splitk_cap,
+                ws_real.col_buf.view(),
+                ws_real.col_cap,
                 self.f16_acc,
             )?;
         }
@@ -151,6 +155,8 @@ impl<B: Backend> CombinedDisc<B> {
                 None,
                 ws_fake.splitk_buf.view(),
                 ws_fake.splitk_cap,
+                ws_fake.col_buf.view(),
+                ws_fake.col_cap,
                 self.f16_acc,
             )?;
         }
@@ -190,6 +196,8 @@ impl<B: Backend> CombinedDisc<B> {
                 None,
                 ws_fake.splitk_buf.view(),
                 ws_fake.splitk_cap,
+                ws_fake.col_buf.view(),
+                ws_fake.col_cap,
                 self.f16_acc,
             )?;
         }
@@ -284,6 +292,8 @@ impl<B: Backend> CombinedDisc<B> {
                 Some(sf.d_x0.view()),
                 ws_fake.splitk_buf.view(),
                 ws_fake.splitk_cap,
+                ws_fake.col_buf.view(),
+                ws_fake.col_cap,
                 self.f16_acc,
             )?;
             let pp = PowerSpecParams {
@@ -375,6 +385,8 @@ impl<B: Backend> CombinedDisc<B> {
                 Some(sf.d_x0.view()),
                 ws_fake.splitk_buf.view(),
                 ws_fake.splitk_cap,
+                ws_fake.col_buf.view(),
+                ws_fake.col_cap,
                 self.f16_acc,
             )?;
             let pp = Pad1dParams {
@@ -450,6 +462,8 @@ impl<B: Backend> CombinedDisc<B> {
                 None,
                 ws_real.splitk_buf.view(),
                 ws_real.splitk_cap,
+                ws_real.col_buf.view(),
+                ws_real.col_cap,
                 self.f16_acc,
             )?;
         }
@@ -482,6 +496,8 @@ impl<B: Backend> CombinedDisc<B> {
                 None,
                 ws_real.splitk_buf.view(),
                 ws_real.splitk_cap,
+                ws_real.col_buf.view(),
+                ws_real.col_cap,
                 self.f16_acc,
             )?;
         }
@@ -515,6 +531,8 @@ impl<B: Backend> CombinedDisc<B> {
                 None,
                 ws_fake.splitk_buf.view(),
                 ws_fake.splitk_cap,
+                ws_fake.col_buf.view(),
+                ws_fake.col_cap,
                 self.f16_acc,
             )?;
         }
@@ -547,6 +565,8 @@ impl<B: Backend> CombinedDisc<B> {
                 None,
                 ws_fake.splitk_buf.view(),
                 ws_fake.splitk_cap,
+                ws_fake.col_buf.view(),
+                ws_fake.col_cap,
                 self.f16_acc,
             )?;
         }
@@ -639,6 +659,8 @@ impl<B: Backend> CombinedDisc<B> {
                 Some(sf.d_x0.view()),
                 ws_fake.splitk_buf.view(),
                 ws_fake.splitk_cap,
+                ws_fake.col_buf.view(),
+                ws_fake.col_cap,
                 self.f16_acc,
             )?;
             let pp = PowerSpecParams {
@@ -732,6 +754,8 @@ impl<B: Backend> CombinedDisc<B> {
                 Some(sf.d_x0.view()),
                 ws_fake.splitk_buf.view(),
                 ws_fake.splitk_cap,
+                ws_fake.col_buf.view(),
+                ws_fake.col_cap,
                 self.f16_acc,
             )?;
             let pp = Pad1dParams {

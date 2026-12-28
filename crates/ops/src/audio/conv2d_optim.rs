@@ -1,9 +1,13 @@
 //! Split-K GEMM, Implicit-GEMM Conv2d (FP32/FP16-acc), and zero-sync GPU AdamW optimizers.
 #![forbid(unsafe_code)]
 
-use tensa_core::{Backend, KernelEncoder, Result};
+use tensa_core::{Backend, BackendError, DeviceView, KernelEncoder, Result, StridedBmmDescriptor};
 
 use super::*;
+
+/// Minimum MACs per strided-BMM chunk before dispatching `cuBLASLt` Conv2d (matches
+/// `tensa-cuda`'s `CUBLASLT_F32_MIN_MACS`).
+const CONV2D_CUBLAS_MIN_MACS: u64 = 16_384;
 
 impl<B: Backend> SharedAudioOps<B> {
     /// Encodes Split-K high-occupancy `C[M, N] = beta * C + alpha * A[K, M]^T @ B[K, N]` using
@@ -363,6 +367,371 @@ impl<B: Backend> SharedAudioOps<B> {
         enc.set_buffer(1, dw)?;
         enc.set_bytes(2, &rp)?;
         enc.dispatch_threads((mn, 1, 1), (mn.min(256), 1, 1))
+    }
+
+    /// Attempts to encode NCHW Conv2d forward via coalesced chunked `im2col` + `cuBLASLt`
+    /// strided-batched Tensor-Core GEMM + coalesced bias/LeakyReLU epilogue.
+    ///
+    /// Returns `Ok(true)` when encoded on CUDA, or `Ok(false)` on backends without the CUDA NCHW
+    /// im2col fast path or when the scratch buffer / MAC count is too small (leaving outputs
+    /// untouched so callers can fall back to [`Self::conv2d_implicit_fwd_prec`]).
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch or buffer slicing errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_conv2d_cublas_fwd<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x_nchw: B::View<'_>,
+        w: B::View<'_>,
+        bias: B::View<'_>,
+        y_nchw: B::View<'_>,
+        act_nchw: B::View<'_>,
+        col_buf: B::View<'_>,
+        col_cap: usize,
+        params: ImplicitConv2dParams,
+    ) -> Result<bool> {
+        let (Some(im2col_k), Some(bias_act_k)) =
+            (&self.im2col_nchw_chunk, &self.bias_leaky_relu_nchw_chunk)
+        else {
+            return Ok(false);
+        };
+        let batch = params.batch as usize;
+        let c_in = params.c_in as usize;
+        let c_out = params.c_out as usize;
+        let hw_in = (params.h_in as usize) * (params.w_in as usize);
+        let hw_out = (params.h_out as usize) * (params.w_out as usize);
+        let k_tot = c_in * (params.kh as usize) * (params.kw as usize);
+        let one_col = k_tot.saturating_mul(hw_out);
+        if batch == 0 || c_out == 0 || one_col == 0 || col_cap < one_col {
+            return Ok(false);
+        }
+        let b_chunk = (col_cap / one_col).clamp(1, batch);
+        let rem = batch % b_chunk;
+        let min_chunk = if rem == 0 { b_chunk } else { rem };
+        let min_macs = (min_chunk as u64)
+            .saturating_mul(c_out as u64)
+            .saturating_mul(hw_out as u64)
+            .saturating_mul(k_tot as u64);
+        if min_macs < CONV2D_CUBLAS_MIN_MACS {
+            return Ok(false);
+        }
+
+        let elem_bytes = size_of::<f32>();
+        let mut b0 = 0usize;
+        while b0 < batch {
+            let b_cnt = (batch - b0).min(b_chunk);
+            let chunk_p = ImplicitConv2dParams {
+                batch: b_cnt as u32,
+                ..params
+            };
+            let x_slice = x_nchw.subslice(
+                b0 * c_in * hw_in * elem_bytes,
+                b_cnt * c_in * hw_in * elem_bytes,
+            )?;
+            let col_slice = col_buf.subslice(0, b_cnt * one_col * elem_bytes)?;
+            let y_slice = y_nchw.subslice(
+                b0 * c_out * hw_out * elem_bytes,
+                b_cnt * c_out * hw_out * elem_bytes,
+            )?;
+
+            enc.set_kernel(im2col_k)?;
+            enc.set_buffer(0, x_slice)?;
+            enc.set_buffer(1, col_slice)?;
+            enc.set_bytes(2, &chunk_p)?;
+            enc.dispatch_threadgroups((hw_out.div_ceil(256), k_tot, b_cnt), (256, 1, 1))?;
+
+            let desc = StridedBmmDescriptor {
+                batch: b_cnt,
+                heads: 1,
+                m: c_out,
+                n: hw_out,
+                k: k_tot,
+                a_row_stride: k_tot,
+                a_batch_stride: 0,
+                a_head_stride: 0,
+                b_row_stride: hw_out,
+                b_batch_stride: one_col,
+                b_head_stride: 0,
+                c_row_stride: hw_out,
+                c_batch_stride: c_out * hw_out,
+                c_head_stride: 0,
+                trans_a: false,
+                trans_b: false,
+                alpha: 1.0,
+                beta: 0.0,
+            };
+            if !enc.try_encode_strided_bmm(w, col_slice, y_slice, desc)? {
+                if b0 == 0 {
+                    return Ok(false);
+                }
+                return Err(BackendError::Execution(
+                    "cuBLASLt strided_bmm rejected trailing Conv2d fwd chunk".to_owned(),
+                ));
+            }
+            b0 += b_cnt;
+        }
+
+        enc.set_kernel(bias_act_k)?;
+        enc.set_buffer(0, bias)?;
+        enc.set_buffer(1, y_nchw)?;
+        enc.set_buffer(2, act_nchw)?;
+        enc.set_bytes(3, &params)?;
+        enc.dispatch_threadgroups((hw_out.div_ceil(256), c_out, batch), (256, 1, 1))?;
+        Ok(true)
+    }
+
+    /// Attempts to encode NCHW Conv2d backward `dw` via coalesced chunked `im2col` + `cuBLASLt`
+    /// strided-batched Tensor-Core GEMM (plus `splitk_reduce` when `b_chunk > 1`).
+    ///
+    /// Returns `Ok(true)` when encoded on CUDA, or `Ok(false)` when ineligible (leaving `dw`
+    /// untouched so callers can fall back to [`Self::conv2d_implicit_bwd_dw_prec`]).
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch or buffer slicing errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_conv2d_cublas_bwd_dw<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        dy_nchw: B::View<'_>,
+        x_nchw: B::View<'_>,
+        col_buf: B::View<'_>,
+        col_cap: usize,
+        partial: B::View<'_>,
+        partial_cap: usize,
+        dw: B::View<'_>,
+        params: ImplicitConv2dParams,
+        beta: f32,
+    ) -> Result<bool> {
+        let Some(im2col_k) = &self.im2col_nchw_chunk else {
+            return Ok(false);
+        };
+        let batch = params.batch as usize;
+        let c_in = params.c_in as usize;
+        let c_out = params.c_out as usize;
+        let hw_in = (params.h_in as usize) * (params.w_in as usize);
+        let hw_out = (params.h_out as usize) * (params.w_out as usize);
+        let k_tot = c_in * (params.kh as usize) * (params.kw as usize);
+        let one_col = k_tot.saturating_mul(hw_out);
+        let mn = c_out.saturating_mul(k_tot);
+        if batch == 0 || mn == 0 || one_col == 0 || col_cap < one_col {
+            return Ok(false);
+        }
+        let max_by_partial = (partial_cap / mn).max(1);
+        let b_chunk = (col_cap / one_col).clamp(1, batch).min(max_by_partial);
+        let rem = batch % b_chunk;
+        let min_chunk = if rem == 0 { b_chunk } else { rem };
+        let min_macs = (min_chunk as u64)
+            .saturating_mul(c_out as u64)
+            .saturating_mul(k_tot as u64)
+            .saturating_mul(hw_out as u64);
+        if min_macs < CONV2D_CUBLAS_MIN_MACS {
+            return Ok(false);
+        }
+
+        let elem_bytes = size_of::<f32>();
+        let mut b0 = 0usize;
+        while b0 < batch {
+            let b_cnt = (batch - b0).min(b_chunk);
+            let chunk_p = ImplicitConv2dParams {
+                batch: b_cnt as u32,
+                ..params
+            };
+            let x_slice = x_nchw.subslice(
+                b0 * c_in * hw_in * elem_bytes,
+                b_cnt * c_in * hw_in * elem_bytes,
+            )?;
+            let col_slice = col_buf.subslice(0, b_cnt * one_col * elem_bytes)?;
+            let dy_slice = dy_nchw.subslice(
+                b0 * c_out * hw_out * elem_bytes,
+                b_cnt * c_out * hw_out * elem_bytes,
+            )?;
+
+            enc.set_kernel(im2col_k)?;
+            enc.set_buffer(0, x_slice)?;
+            enc.set_buffer(1, col_slice)?;
+            enc.set_bytes(2, &chunk_p)?;
+            enc.dispatch_threadgroups((hw_out.div_ceil(256), k_tot, b_cnt), (256, 1, 1))?;
+
+            let chunk_beta = if b0 == 0 { beta } else { 1.0 };
+            if b_cnt == 1 {
+                let desc = StridedBmmDescriptor {
+                    batch: 1,
+                    heads: 1,
+                    m: c_out,
+                    n: k_tot,
+                    k: hw_out,
+                    a_row_stride: hw_out,
+                    a_batch_stride: c_out * hw_out,
+                    a_head_stride: 0,
+                    b_row_stride: hw_out,
+                    b_batch_stride: one_col,
+                    b_head_stride: 0,
+                    c_row_stride: k_tot,
+                    c_batch_stride: mn,
+                    c_head_stride: 0,
+                    trans_a: false,
+                    trans_b: true,
+                    alpha: 1.0,
+                    beta: chunk_beta,
+                };
+                if !enc.try_encode_strided_bmm(dy_slice, col_slice, dw, desc)? {
+                    if b0 == 0 {
+                        return Ok(false);
+                    }
+                    return Err(BackendError::Execution(
+                        "cuBLASLt strided_bmm rejected trailing Conv2d bwd_dw chunk".to_owned(),
+                    ));
+                }
+            } else {
+                let part_slice = partial.subslice(0, b_cnt * mn * elem_bytes)?;
+                let desc = StridedBmmDescriptor {
+                    batch: b_cnt,
+                    heads: 1,
+                    m: c_out,
+                    n: k_tot,
+                    k: hw_out,
+                    a_row_stride: hw_out,
+                    a_batch_stride: c_out * hw_out,
+                    a_head_stride: 0,
+                    b_row_stride: hw_out,
+                    b_batch_stride: one_col,
+                    b_head_stride: 0,
+                    c_row_stride: k_tot,
+                    c_batch_stride: mn,
+                    c_head_stride: 0,
+                    trans_a: false,
+                    trans_b: true,
+                    alpha: 1.0,
+                    beta: 0.0,
+                };
+                if !enc.try_encode_strided_bmm(dy_slice, col_slice, part_slice, desc)? {
+                    if b0 == 0 {
+                        return Ok(false);
+                    }
+                    return Err(BackendError::Execution(
+                        "cuBLASLt strided_bmm rejected trailing Conv2d bwd_dw chunk".to_owned(),
+                    ));
+                }
+                let rp = SplitKGemmParams {
+                    m: c_out as u32,
+                    k: (b_cnt * hw_out) as u32,
+                    n: k_tot as u32,
+                    splits: b_cnt as u32,
+                    alpha: 1.0,
+                    beta: chunk_beta,
+                    _pad0: 0,
+                    _pad1: 0,
+                };
+                enc.set_kernel(&self.splitk_reduce)?;
+                enc.set_buffer(0, part_slice)?;
+                enc.set_buffer(1, dw)?;
+                enc.set_bytes(2, &rp)?;
+                enc.dispatch_threads((mn, 1, 1), (mn.min(256), 1, 1))?;
+            }
+            b0 += b_cnt;
+        }
+        Ok(true)
+    }
+
+    /// Attempts to encode NCHW Conv2d backward `dx` via `cuBLASLt` strided-batched Tensor-Core
+    /// GEMM (`d_col = W^T @ dY`) + atomic-free gather `col2im`.
+    ///
+    /// Returns `Ok(true)` when encoded on CUDA, or `Ok(false)` when ineligible (leaving `dx_nchw`
+    /// untouched so callers can fall back to [`Self::conv2d_implicit_bwd_dx`]).
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch or buffer slicing errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_conv2d_cublas_bwd_dx<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        dy_nchw: B::View<'_>,
+        w: B::View<'_>,
+        col_buf: B::View<'_>,
+        col_cap: usize,
+        dx_nchw: B::View<'_>,
+        params: ImplicitConv2dParams,
+    ) -> Result<bool> {
+        let Some(col2im_k) = &self.col2im_nchw_chunk else {
+            return Ok(false);
+        };
+        let batch = params.batch as usize;
+        let c_in = params.c_in as usize;
+        let c_out = params.c_out as usize;
+        let hw_in = (params.h_in as usize) * (params.w_in as usize);
+        let hw_out = (params.h_out as usize) * (params.w_out as usize);
+        let k_tot = c_in * (params.kh as usize) * (params.kw as usize);
+        let one_col = k_tot.saturating_mul(hw_out);
+        if batch == 0 || c_out == 0 || one_col == 0 || col_cap < one_col {
+            return Ok(false);
+        }
+        let b_chunk = (col_cap / one_col).clamp(1, batch);
+        let rem = batch % b_chunk;
+        let min_chunk = if rem == 0 { b_chunk } else { rem };
+        let min_macs = (min_chunk as u64)
+            .saturating_mul(k_tot as u64)
+            .saturating_mul(hw_out as u64)
+            .saturating_mul(c_out as u64);
+        if min_macs < CONV2D_CUBLAS_MIN_MACS {
+            return Ok(false);
+        }
+
+        let elem_bytes = size_of::<f32>();
+        let mut b0 = 0usize;
+        while b0 < batch {
+            let b_cnt = (batch - b0).min(b_chunk);
+            let chunk_p = ImplicitConv2dParams {
+                batch: b_cnt as u32,
+                ..params
+            };
+            let dy_slice = dy_nchw.subslice(
+                b0 * c_out * hw_out * elem_bytes,
+                b_cnt * c_out * hw_out * elem_bytes,
+            )?;
+            let col_slice = col_buf.subslice(0, b_cnt * one_col * elem_bytes)?;
+            let dx_slice = dx_nchw.subslice(
+                b0 * c_in * hw_in * elem_bytes,
+                b_cnt * c_in * hw_in * elem_bytes,
+            )?;
+
+            let desc = StridedBmmDescriptor {
+                batch: b_cnt,
+                heads: 1,
+                m: k_tot,
+                n: hw_out,
+                k: c_out,
+                a_row_stride: k_tot,
+                a_batch_stride: 0,
+                a_head_stride: 0,
+                b_row_stride: hw_out,
+                b_batch_stride: c_out * hw_out,
+                b_head_stride: 0,
+                c_row_stride: hw_out,
+                c_batch_stride: one_col,
+                c_head_stride: 0,
+                trans_a: true,
+                trans_b: false,
+                alpha: 1.0,
+                beta: 0.0,
+            };
+            if !enc.try_encode_strided_bmm(w, dy_slice, col_slice, desc)? {
+                if b0 == 0 {
+                    return Ok(false);
+                }
+                return Err(BackendError::Execution(
+                    "cuBLASLt strided_bmm rejected trailing Conv2d bwd_dx chunk".to_owned(),
+                ));
+            }
+
+            enc.set_kernel(col2im_k)?;
+            enc.set_buffer(0, col_slice)?;
+            enc.set_buffer(1, dx_slice)?;
+            enc.set_bytes(2, &chunk_p)?;
+            enc.dispatch_threadgroups((hw_in.div_ceil(256), c_in, b_cnt), (256, 1, 1))?;
+            b0 += b_cnt;
+        }
+        Ok(true)
     }
 
     /// Encodes atomic-free per-parameter L2 norm squared into `out_norms[slot]`.
