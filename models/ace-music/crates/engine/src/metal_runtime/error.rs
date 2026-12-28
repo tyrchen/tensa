@@ -57,6 +57,9 @@ impl From<tensa_core::BackendError> for MetalError {
                 Self::Shape(format!("{kernel}: {reason}"))
             }
             tensa_core::BackendError::Execution(msg) => Self::Execution(msg),
+            other @ tensa_core::BackendError::UnexpectedHostSync { .. } => {
+                Self::Execution(other.to_string())
+            }
             tensa_core::BackendError::Io(source) => Self::Io {
                 path: PathBuf::new(),
                 source,

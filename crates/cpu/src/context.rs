@@ -629,6 +629,7 @@ impl Backend for CpuContext {
                     bytes.len()
                 ),
             })?;
+        tensa_core::record_d2h_sync(dst.len(), "CpuContext::read_device_bytes_at")?;
         dst.copy_from_slice(src);
         Ok(())
     }

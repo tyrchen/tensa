@@ -1050,6 +1050,7 @@ impl Backend for MetalContext {
                     reason: format!("range {byte_offset}..{end} out of bounds"),
                 });
             };
+            tensa_core::record_d2h_sync(dst.len(), "MetalContext::read_device_bytes_at")?;
             dst.copy_from_slice(slot);
             return Ok(());
         }
@@ -1059,6 +1060,7 @@ impl Backend for MetalContext {
                 reason: "MetalBuffer base_offset + byte_offset overflow".to_owned(),
             }
         })?;
+        tensa_core::record_d2h_sync(dst.len(), "MetalContext::read_device_bytes_at")?;
         let stage = MetalBuffer::alloc(&self.device, dst.len(), Placement::Host, None)?;
         with_autoreleasepool(|| -> Result<()> {
             let cmd_buf = self.queue.commandBuffer().ok_or_else(|| {

@@ -7,33 +7,43 @@
 //! FFI code behind them.
 #![forbid(unsafe_code)]
 
+pub mod amp;
 pub mod arena;
 pub mod cuda_abi;
 pub mod device;
 pub mod error;
 pub mod fp8;
+pub mod gemm;
 pub mod lifecycle;
 pub mod model_runtime;
 pub mod names;
+pub mod pinned;
 pub mod pod;
 pub mod quant;
+pub mod sync_audit;
 pub mod types;
 pub mod weight_arena;
 pub mod weights;
 
+pub use amp::{
+    AmpOpClass, AutocastEpoch, AutocastGuard, AutocastPolicy, autocast, bump_autocast_epoch,
+    current_autocast, current_autocast_epoch,
+};
 pub use arena::{ARENA_ALIGN, ArenaSlot, ScratchArena};
 pub use cuda_abi::{CUDA_LAUNCH_PARAMS, cuda_launch_args};
 pub use device::{
     Backend, BatchOptions, CommandList, CudaSourceBundle, DeviceBuffer, DeviceCaps, DeviceKind,
-    DeviceView, GemmDescriptor, GemmLayout, KernelEncoder, KernelLibrary, MetalTier, PendingWork,
-    Placement, ResidencySet, StridedBmmDescriptor, TieredMetallib,
+    DeviceView, Fp8GemmDescriptor, GemmDescriptor, GemmLayout, KernelEncoder, KernelLibrary,
+    MetalTier, PendingWork, Placement, ResidencySet, StridedBmmDescriptor, TieredMetallib,
 };
 pub use error::{BackendError, Result};
 pub use fp8::{
-    DType, F8E4M3_MAX, F8E4M3_MIN_SUBNORMAL, FP4_E2M1_MAX, FP4_E2M1_TO_F32_LUT,
-    Fp8ScaleGranularity, Fp8Weight, dequantize_f8e4m3_to_f32, dequantize_mxfp8_block32_to_f32,
-    dequantize_nvfp4_block16_to_f32, f8e4m3_to_bf16, f8e4m3_to_f32, f32_to_f8e4m3, f32_to_fp4_e2m1,
-    f32_to_ue8m0_ceil, fp4_e2m1_to_f32, quantize_f32_to_f8e4m3_per_tensor, ue8m0_to_f32,
+    DType, F8E4M3_MAX, F8E4M3_MIN_SUBNORMAL, F8E5M2_MAX, F8E5M2_MIN_SUBNORMAL, FP4_E2M1_MAX,
+    FP4_E2M1_TO_F32_LUT, Fp8ScaleGranularity, Fp8Weight, dequantize_f8e4m3_to_f32,
+    dequantize_f8e5m2_to_f32, dequantize_mxfp8_block32_to_f32, dequantize_nvfp4_block16_to_f32,
+    f8e4m3_to_bf16, f8e4m3_to_f32, f8e5m2_to_bf16, f8e5m2_to_f32, f32_to_f8e4m3, f32_to_f8e5m2,
+    f32_to_f8e5m2_sat, f32_to_fp4_e2m1, f32_to_ue8m0_ceil, fp4_e2m1_to_f32,
+    quantize_f32_to_f8e4m3_per_tensor, quantize_f32_to_f8e5m2_per_tensor, ue8m0_to_f32,
 };
 pub use lifecycle::{LifecycleState, LiveResourceSnapshot, ResourceLifecycle};
 pub use model_runtime::{
@@ -44,8 +54,13 @@ pub use names::{
     CheckpointRoot, FileName, MAX_PATH_SEGMENT_BYTES, MAX_REPO_PATH_BYTES, MAX_SHARD_INDEX_BYTES,
     PathNameError, PathNameErrorKind, PathNameKind, RepoPath, ShardIndex, format_escaped_name,
 };
+pub use pinned::{PinnedHostBuffer, PinnedHostStorage};
 pub use pod::PodElement;
 pub use quant::{QuantView, QuantWeight, dequantize_mlx_affine_f32, quantize_bf16_mlx_affine};
+pub use sync_audit::{
+    SYNC_AUDIT_ENV, SyncAuditGuard, SyncAuditMode, SyncAuditSnapshot, current_sync_audit_mode,
+    global_d2h_sync_snapshot, record_d2h_sync, thread_d2h_sync_snapshot,
+};
 pub use types::{
     Axis, ByteSize, DomainValidationError, Epsilon, LearningRate, NonZeroDim, Probability, Seed,
     StepCount, TrainPhase, WeightDecay,

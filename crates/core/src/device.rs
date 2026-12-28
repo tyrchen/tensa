@@ -6,84 +6,10 @@
 
 use std::fmt;
 
-use crate::{error::Result, fp8::DType, pod::PodElement};
-
-/// Row-major matrix multiplication transpose convention for hardware BLAS fast paths
-/// (`clade:DES-497`, M0-PR3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum GemmLayout {
-    /// `C[M, N] = beta * C + alpha * A[M, K] @ B[N, K]^T` (linear forward).
-    Nt,
-    /// `C[M, N] = beta * C + alpha * A[M, K] @ B[K, N]` (input gradient `dX`).
-    Nn,
-    /// `C[M, N] = beta * C + alpha * A[K, M]^T @ B[K, N]` (weight gradient `dW`).
-    Tn,
-}
-
-/// Backend-neutral descriptor for a strided 2D-batched (`[batch, heads]`) row-major FP32 GEMM
-/// dispatch eligible for vendor BLAS / Tensor Core fast paths (e.g. CUDA `cuBLASLt` strided
-/// batched matmul, `clade:DES-539` §1A).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct StridedBmmDescriptor {
-    /// Outer batch dimension `B`.
-    pub batch: usize,
-    /// Inner head dimension `H`.
-    pub heads: usize,
-    /// Output row count `M`.
-    pub m: usize,
-    /// Output column count `N`.
-    pub n: usize,
-    /// Inner contraction dimension `K`.
-    pub k: usize,
-    /// Leading row stride (elements) of `A`.
-    pub a_row_stride: usize,
-    /// Batch stride (elements) of `A`.
-    pub a_batch_stride: usize,
-    /// Head stride (elements) of `A`.
-    pub a_head_stride: usize,
-    /// Leading row stride (elements) of `B`.
-    pub b_row_stride: usize,
-    /// Batch stride (elements) of `B`.
-    pub b_batch_stride: usize,
-    /// Head stride (elements) of `B`.
-    pub b_head_stride: usize,
-    /// Leading row stride (elements) of `C`.
-    pub c_row_stride: usize,
-    /// Batch stride (elements) of `C`.
-    pub c_batch_stride: usize,
-    /// Head stride (elements) of `C`.
-    pub c_head_stride: usize,
-    /// Whether `A` is transposed (`A[K, M]^T`).
-    pub trans_a: bool,
-    /// Whether `B` is transposed (`B[N, K]^T`).
-    pub trans_b: bool,
-    /// Scalar multiplier `alpha`.
-    pub alpha: f32,
-    /// Accumulation scale `beta`.
-    pub beta: f32,
-}
-
-/// Backend-neutral descriptor for a single row-major GEMM dispatch eligible for vendor BLAS /
-/// Tensor Core fast paths (e.g. CUDA `cuBLASLt`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GemmDescriptor {
-    /// Matrix transpose convention (`Nt`, `Nn`, or `Tn`).
-    pub layout: GemmLayout,
-    /// Input matrix element type (`DType::BF16`, `DType::F16`, or `DType::F32`).
-    pub in_dtype: DType,
-    /// Output/accumulator destination element type (`DType::BF16`, `DType::F16`, or `DType::F32`).
-    pub out_dtype: DType,
-    /// Output row count `M`.
-    pub m: usize,
-    /// Output column count `N`.
-    pub n: usize,
-    /// Reduction inner dimension `K`.
-    pub k: usize,
-    /// Multiplicative product scale `alpha`.
-    pub alpha: f32,
-    /// Destination accumulate scale `beta` (`0.0` = overwrite, `1.0` = accumulate).
-    pub beta: f32,
-}
+pub use crate::gemm::{Fp8GemmDescriptor, GemmDescriptor, GemmLayout, StridedBmmDescriptor};
+use crate::{
+    error::Result, pinned::PinnedHostBuffer, pod::PodElement, sync_audit::record_d2h_sync,
+};
 
 /// Intended use of a device allocation. Each backend maps it onto its own memory kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -493,8 +419,92 @@ pub trait Backend: fmt::Debug + Sized + Send + Sync + 'static {
                     bytes.len()
                 ),
             })?;
+        record_d2h_sync(dst.len(), "Backend::read_device_bytes_at")?;
         dst.copy_from_slice(src);
         Ok(())
+    }
+
+    /// Opens a specific device by zero-based `ordinal` for single-node multi-GPU training
+    /// (`clade:DES-545` §2.1, M9 `tensa-dist`). Defaults to [`Self::open`] for `ordinal == 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::NoDevice`] or [`crate::BackendError::InvalidArgs`] when
+    /// `ordinal` is unavailable on this backend.
+    fn open_ordinal(ordinal: usize) -> Result<Self> {
+        if ordinal == 0 {
+            Self::open()
+        } else {
+            Err(crate::BackendError::InvalidArgs {
+                kernel: "Backend::open_ordinal",
+                reason: format!("backend does not support device ordinal {ordinal}"),
+            })
+        }
+    }
+
+    /// Zero-based device ordinal of this backend instance (`0` on single-device backends).
+    fn device_ordinal(&self) -> usize {
+        0
+    }
+
+    /// Allocates a [`PinnedHostBuffer`] suitable for asynchronous H2D/D2H DMA transfers and
+    /// double-buffered DataLoader prefetching (`clade:DES-545` §2.1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::Allocation`] when the OS or driver rejects the allocation.
+    fn alloc_pinned_host(&self, byte_len: usize) -> Result<PinnedHostBuffer> {
+        Ok(PinnedHostBuffer::zeroed_pageable(byte_len))
+    }
+
+    /// Asynchronously uploads the leading `byte_len` bytes of a [`PinnedHostBuffer`] into `buf`
+    /// at `byte_offset` on the auxiliary transfer stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] or a backend execution error.
+    fn write_device_bytes_pinned_async(
+        &self,
+        buf: &mut Self::Buffer,
+        byte_offset: usize,
+        src: &PinnedHostBuffer,
+        byte_len: usize,
+    ) -> Result<()> {
+        let slice = src.slice_checked(byte_len, "Backend::write_device_bytes_pinned_async")?;
+        self.write_device_bytes_async(buf, byte_offset, slice)
+    }
+
+    /// Asynchronously downloads `byte_len` bytes from `buf` at `byte_offset` into a
+    /// [`PinnedHostBuffer`]. Defaults to synchronous [`Self::read_device_bytes_at`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] or a backend execution error.
+    fn read_device_bytes_pinned_async(
+        &self,
+        buf: &Self::Buffer,
+        byte_offset: usize,
+        dst: &mut PinnedHostBuffer,
+        byte_len: usize,
+    ) -> Result<()> {
+        let slice = dst.slice_mut_checked(byte_len, "Backend::read_device_bytes_pinned_async")?;
+        self.read_device_bytes_at(buf, byte_offset, slice)
+    }
+
+    /// Returns `true` when this backend supports explicit whole-step GPU graph capture/replay
+    /// (e.g. NVIDIA CUDA stream graph capture for `tensa-graph::StepRunner`).
+    fn supports_whole_step_graph(&self) -> bool {
+        false
+    }
+
+    /// Samples a monotonic device timestamp in nanoseconds for Perfetto / Chrome Trace profiling
+    /// (`clade:DES-545` §5.4). Returns `Ok(None)` on backends without hardware timestamps.
+    ///
+    /// # Errors
+    ///
+    /// Propagates driver timing errors.
+    fn record_gpu_timestamp_ns(&self) -> Result<Option<u64>> {
+        Ok(None)
     }
 
     /// Allocates a buffer of `count` 32-bit words filled with `value` using `placement`
@@ -927,6 +937,31 @@ pub trait KernelEncoder<B: Backend> {
         _desc: GemmDescriptor,
     ) -> Result<bool> {
         Ok(false)
+    }
+
+    /// Extended FP8 Tensor Core GEMM dispatch supporting mixed `F8E5M2 × F8E4M3` operands,
+    /// `fast_accum` control, and an optional device FP32 `amax_d` output slot (`clade:DES-545`
+    /// §2.1). Defaults to [`Self::try_encode_fp8_gemm`] when no extended feature is requested.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid buffer bounds or command encoding failure.
+    #[allow(clippy::too_many_arguments)]
+    fn try_encode_fp8_gemm_ex(
+        &mut self,
+        a: B::View<'_>,
+        b: B::View<'_>,
+        a_scale: B::View<'_>,
+        b_scale: B::View<'_>,
+        bias: Option<B::View<'_>>,
+        c: B::View<'_>,
+        amax_d: Option<B::View<'_>>,
+        desc: Fp8GemmDescriptor,
+    ) -> Result<bool> {
+        if amax_d.is_some() || desc.effective_b_dtype() != desc.a_dtype() || !desc.fast_accum {
+            return Ok(false);
+        }
+        self.try_encode_fp8_gemm(a, b, a_scale, b_scale, bias, c, desc.base)
     }
 }
 

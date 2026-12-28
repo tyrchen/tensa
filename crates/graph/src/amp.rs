@@ -1,90 +1,20 @@
 //! Automatic Mixed Precision (`Autocast`), FP16 Dynamic Loss [`GradScaler`], and TransformerEngine-
-//! style FP8 Delayed Scaling (`clade:DES-497`, M2-PR2).
+//! style FP8 Delayed Scaling (`clade:DES-497` M2-PR2, `clade:DES-545` §2.1).
+//!
+//! Core autocast policy types and thread-local guards live in [`tensa_core::amp`] so
+//! `tensa-autograd` and `tensa-graph` share one context without cyclic crate dependencies.
 #![forbid(unsafe_code)]
 
-use std::{cell::Cell, collections::VecDeque};
+use std::collections::VecDeque;
 
 use tensa_autograd::Variable;
-use tensa_core::DType;
+pub use tensa_core::amp::{
+    AmpOpClass, AutocastEpoch, AutocastGuard, AutocastPolicy, autocast, bump_autocast_epoch,
+    current_autocast, current_autocast_epoch,
+};
 use tensa_tensor::{PrimBackend, Tensor};
 
 use crate::error::Result;
-
-/// Active automatic mixed-precision policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AutocastPolicy {
-    /// Disabled: all operations run in their input precision (FP32).
-    #[default]
-    Off,
-    /// BF16 Tensor Core / NAX compute with FP32 master weights, norms, softmax, and reductions.
-    Bf16,
-    /// FP16 Tensor Core compute paired with [`GradScaler`] dynamic loss scaling.
-    Fp16,
-    /// FP8 E4M3 compute paired with [`Fp8DelayedScaler`] per-tensor/blockwise amax tracking.
-    Fp8E4M3,
-}
-
-/// Op-level precision category used by [`AutocastPolicy::target_dtype`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AmpOpClass {
-    /// GEMM / Linear / Conv / SDPA (safe & 2x–4x faster in low precision).
-    MatrixCompute,
-    /// Softmax / LogSoftmax / LayerNorm / RMSNorm / Exp / Log / Loss / Reductions (always FP32).
-    NumericSensitive,
-    /// Elementwise Add / Mul / Cat (promote to widest input dtype).
-    Promote,
-}
-
-impl AutocastPolicy {
-    /// Resolves the compute [`DType`] for `op_class` under this autocast policy.
-    #[must_use]
-    pub const fn target_dtype(self, op_class: AmpOpClass, input_dtype: DType) -> DType {
-        match (self, op_class) {
-            (Self::Off, _) | (_, AmpOpClass::Promote) => input_dtype,
-            (_, AmpOpClass::NumericSensitive) => DType::F32,
-            (Self::Bf16, AmpOpClass::MatrixCompute) => DType::BF16,
-            (Self::Fp16, AmpOpClass::MatrixCompute) => DType::F16,
-            (Self::Fp8E4M3, AmpOpClass::MatrixCompute) => DType::F8E4M3,
-        }
-    }
-}
-
-thread_local! {
-    static AUTOCAST_POLICY: Cell<AutocastPolicy> = const { Cell::new(AutocastPolicy::Off) };
-}
-
-/// Returns the thread's active [`AutocastPolicy`].
-#[must_use]
-pub fn current_autocast() -> AutocastPolicy {
-    AUTOCAST_POLICY.with(Cell::get)
-}
-
-/// RAII scope guard restoring the prior [`AutocastPolicy`] on drop.
-#[derive(Debug)]
-pub struct AutocastGuard {
-    prev: AutocastPolicy,
-}
-
-impl AutocastGuard {
-    /// Activates `policy` until dropped.
-    #[must_use]
-    pub fn enter(policy: AutocastPolicy) -> Self {
-        let prev = AUTOCAST_POLICY.with(|c| c.replace(policy));
-        Self { prev }
-    }
-}
-
-impl Drop for AutocastGuard {
-    fn drop(&mut self) {
-        AUTOCAST_POLICY.with(|c| c.set(self.prev));
-    }
-}
-
-/// Runs `f` with `policy` active on the current thread.
-pub fn autocast<R>(policy: AutocastPolicy, f: impl FnOnce() -> R) -> R {
-    let _guard = AutocastGuard::enter(policy);
-    f()
-}
 
 /// Dynamic FP16 gradient loss scaler matching PyTorch `torch.amp.GradScaler`.
 #[derive(Debug, Clone)]

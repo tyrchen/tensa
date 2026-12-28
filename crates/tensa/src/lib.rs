@@ -7,12 +7,16 @@
 pub use tensa_autograd as autograd;
 pub use tensa_core as core;
 pub use tensa_core::{
-    ARENA_ALIGN, ArenaSlot, Axis, Backend, BackendError, BatchOptions, ByteSize, CommandList,
-    CudaSourceBundle, DeviceBuffer, DeviceCaps, DeviceKind, DeviceView, DomainValidationError,
-    Epsilon, KernelEncoder, KernelLibrary, LearningRate, LifecycleState, LiveResourceSnapshot,
-    MetalTier, NonZeroDim, PendingWork, Placement, PodElement, Probability, QuantView, QuantWeight,
-    ResidencySet, ResourceLifecycle, Result, SafetensorsRepo, ScratchArena, Seed, ShardTensorMeta,
-    StepCount, TieredMetallib, TrainPhase, WeightDecay,
+    ARENA_ALIGN, AmpOpClass, ArenaSlot, AutocastEpoch, AutocastGuard, AutocastPolicy, Axis,
+    Backend, BackendError, BatchOptions, ByteSize, CommandList, CudaSourceBundle, DeviceBuffer,
+    DeviceCaps, DeviceKind, DeviceView, DomainValidationError, Epsilon, Fp8GemmDescriptor,
+    GemmDescriptor, GemmLayout, KernelEncoder, KernelLibrary, LearningRate, LifecycleState,
+    LiveResourceSnapshot, MetalTier, NonZeroDim, PendingWork, PinnedHostBuffer, PinnedHostStorage,
+    Placement, PodElement, Probability, QuantView, QuantWeight, ResidencySet, ResourceLifecycle,
+    Result, SYNC_AUDIT_ENV, SafetensorsRepo, ScratchArena, Seed, ShardTensorMeta, StepCount,
+    SyncAuditGuard, SyncAuditMode, SyncAuditSnapshot, TieredMetallib, TrainPhase, WeightDecay,
+    autocast, bump_autocast_epoch, current_autocast, current_autocast_epoch,
+    current_sync_audit_mode, global_d2h_sync_snapshot, record_d2h_sync, thread_d2h_sync_snapshot,
 };
 pub use tensa_cpu as cpu;
 #[cfg(feature = "cuda")]

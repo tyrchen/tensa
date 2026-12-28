@@ -43,6 +43,20 @@ pub enum BackendError {
     #[error("GPU command execution failed: {0}")]
     Execution(String),
 
+    /// An unexpected device-to-host synchronization occurred inside a zero-sync audit scope
+    /// (`clade:DES-545` §2.1, `clade:RFC-164`).
+    #[error(
+        "unexpected device-to-host synchronization at '{caller}' ({calls} call(s), {bytes} bytes)"
+    )]
+    UnexpectedHostSync {
+        /// Function or backend site that performed the readback.
+        caller: &'static str,
+        /// Bytes copied from device to host.
+        bytes: usize,
+        /// Number of host readback calls observed.
+        calls: u64,
+    },
+
     /// Filesystem I/O failure.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

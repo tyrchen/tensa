@@ -153,3 +153,90 @@ fn test_should_close_full_lifecycle_with_zero_leaks_on_metal() -> Result<()> {
     let dev = Device::new(Arc::new(tensa::metal::MetalContext::new()?))?;
     verify_full_lifecycle_closure(&dev)
 }
+
+fn verify_phase0_zero_sync_and_core_contracts<B: PrimBackend>(dev: &Device<B>) -> Result<()> {
+    use tensa::{
+        AutocastPolicy, Placement, SyncAuditGuard, SyncAuditMode, autocast, current_autocast,
+    };
+
+    // 1. AutocastPolicy shared across tensa-core and tensa-graph (single thread-local state).
+    assert_eq!(current_autocast(), AutocastPolicy::Off);
+    autocast(AutocastPolicy::Bf16, || {
+        assert_eq!(current_autocast(), AutocastPolicy::Bf16);
+        assert_eq!(tensa::graph::current_autocast(), AutocastPolicy::Bf16);
+    });
+    assert_eq!(tensa::graph::current_autocast(), AutocastPolicy::Off);
+
+    // 2. Pure on-device compute chain incurs strictly zero D2H syncs.
+    let x = Tensor::randn(dev, [4, 8])?;
+    let w = Tensor::randn(dev, [8, 4])?;
+    {
+        let guard = SyncAuditGuard::enter(SyncAuditMode::Error);
+        let y = x.matmul(&w)?.relu()?.sum_all()?;
+        dev.flush_pending()?;
+        guard.assert_zero_syncs()?;
+        assert_eq!(guard.delta().d2h_calls, 0);
+
+        // 3. Deliberate host readback (`item_f32`) MUST be intercepted under Error mode with the
+        //    exact `UnexpectedHostSync` error variant.
+        let sync_res = y.item_f32();
+        assert!(
+            matches!(
+                sync_res,
+                Err(tensa::tensor::TensorError::Backend(
+                    tensa::BackendError::UnexpectedHostSync {
+                        bytes: 4,
+                        calls: 1,
+                        ..
+                    }
+                ))
+            ),
+            "expected UnexpectedHostSync(4 bytes, 1 call), got {sync_res:?}"
+        );
+    }
+
+    // 4. CountOnly mode records exact byte count for deliberate readback.
+    {
+        let guard = SyncAuditGuard::enter(SyncAuditMode::CountOnly);
+        let scalar = x.sum_all()?;
+        let _val = scalar.item_f32()?;
+        assert_eq!(guard.delta().d2h_calls, 1);
+        assert_eq!(guard.delta().d2h_bytes, 4);
+        assert!(guard.assert_zero_syncs().is_err());
+    }
+
+    // 5. Backend pinned host buffer + ordinal contract roundtrip.
+    let backend = dev.backend();
+    assert_eq!(backend.device_ordinal(), 0);
+    let mut pinned = backend.alloc_pinned_host(16)?;
+    let payload: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    pinned
+        .slice_mut_checked(16, "test")?
+        .copy_from_slice(&payload);
+    let mut dev_buf = backend.alloc_buffer(16, Placement::Device)?;
+    backend.write_device_bytes_pinned_async(&mut dev_buf, 0, &pinned, 16)?;
+    backend.sync_transfer_to_compute()?;
+    let mut back = backend.alloc_pinned_host(16)?;
+    backend.read_device_bytes_pinned_async(&dev_buf, 0, &mut back, 16)?;
+    assert_eq!(back.as_bytes(), &payload);
+
+    drop(dev_buf);
+    drop(x);
+    drop(w);
+    dev.reclaim_idle()?;
+    assert!(dev.resource_snapshot().is_fully_reclaimed());
+    Ok(())
+}
+
+#[test]
+fn test_should_enforce_phase0_zero_sync_and_contracts_on_cpu() -> Result<()> {
+    let dev = Device::new(Arc::new(CpuContext::new()))?;
+    verify_phase0_zero_sync_and_core_contracts(&dev)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_should_enforce_phase0_zero_sync_and_contracts_on_metal() -> Result<()> {
+    let dev = Device::new(Arc::new(tensa::metal::MetalContext::new()?))?;
+    verify_phase0_zero_sync_and_core_contracts(&dev)
+}

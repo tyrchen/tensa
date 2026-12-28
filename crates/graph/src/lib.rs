@@ -15,8 +15,8 @@ pub mod offload;
 pub mod step_capture;
 
 pub use amp::{
-    AmpOpClass, AutocastGuard, AutocastPolicy, Fp8DelayedScaler, GradScaler, autocast,
-    current_autocast,
+    AmpOpClass, AutocastEpoch, AutocastGuard, AutocastPolicy, Fp8DelayedScaler, GradScaler,
+    autocast, bump_autocast_epoch, current_autocast, current_autocast_epoch,
 };
 pub use checkpoint::{LayerCost, RematBudgetPlanner, RematPlan, checkpoint};
 pub use codegen::{CpuFusedProgram, FusedUniforms, emit_cuda_source, emit_metal_msl};

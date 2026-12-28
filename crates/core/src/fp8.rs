@@ -22,6 +22,12 @@ pub const F8E4M3_MAX: f32 = 448.0;
 /// Smallest positive subnormal representable by `float8_e4m3fn` (`2^-9`).
 pub const F8E4M3_MIN_SUBNORMAL: f32 = 1.0 / 512.0;
 
+/// Maximum finite representable magnitude of `float8_e5m2` (`(1 + 3/4) * 2^(30 - 15) = 57344.0`).
+pub const F8E5M2_MAX: f32 = 57_344.0;
+
+/// Smallest positive subnormal representable by `float8_e5m2` (`2^-16`).
+pub const F8E5M2_MIN_SUBNORMAL: f32 = 1.0 / 65_536.0;
+
 /// Tensor element data type supported across `tensa-core` backends and model crates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DType {
@@ -269,6 +275,193 @@ pub fn quantize_f32_to_f8e4m3_per_tensor(src: &[f32]) -> (Vec<u8>, f32) {
 #[must_use]
 pub fn dequantize_f8e4m3_to_f32(src: &[u8], scale: f32) -> Vec<f32> {
     src.iter().map(|&b| f8e4m3_to_f32(b) * scale).collect()
+}
+
+/// Decodes a single OCP `float8_e5m2` byte into `f32` at compile time.
+///
+/// Layout of `F8E5M2` (`torch.float8_e5m2`):
+/// - 1 sign bit (`bit 7`)
+/// - 5 exponent bits (`bits 6..2`, bias = `15`)
+/// - 2 mantissa bits (`bits 1..0`)
+/// - `exp == 31, mant == 0`: `±Inf` (`0x7C` / `0xFC`)
+/// - `exp == 31, mant != 0`: `NaN` (`0x7D..=0x7F` / `0xFD..=0xFF`)
+const fn decode_f8e5m2_const(bits: u8) -> f32 {
+    let sign = ((bits >> 7) as u32) << 31;
+    let exp = (bits >> 2) & 0x1F;
+    let mant = bits & 0x03;
+
+    if exp == 0x1F {
+        if mant == 0 {
+            return f32::from_bits(sign | 0x7F80_0000);
+        }
+        return f32::from_bits(sign | 0x7FC0_0000 | ((mant as u32) << 21));
+    }
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        // Subnormal: mant * 2^(-16). Normalize into IEEE f32.
+        let mut m = mant as u32;
+        let mut e: i32 = -16;
+        while (m & 0x04) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        // Hidden 1-bit is now at bit 2; fractional 2 bits shift to f32 mantissa bits 22..21.
+        let f32_exp = ((e + 2 + 127) as u32) << 23;
+        let f32_mant = (m & 0x03) << 21;
+        return f32::from_bits(sign | f32_exp | f32_mant);
+    }
+
+    // Normal: (1 + mant / 4) * 2^(exp - 15).
+    let f32_exp = ((exp as u32) + 112) << 23; // (exp - 15) + 127 = exp + 112
+    let f32_mant = (mant as u32) << 21;
+    f32::from_bits(sign | f32_exp | f32_mant)
+}
+
+/// Compile-time 256-entry lookup table mapping every `float8_e5m2` byte to its exact `f32`.
+const F8E5M2_TO_F32_LUT: [f32; 256] = {
+    let mut lut = [0.0_f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = decode_f8e5m2_const(i as u8);
+        i += 1;
+    }
+    lut
+};
+
+/// Converts an OCP `float8_e5m2` byte to its exact `f32` value (bit-exact with PyTorch
+/// `torch.float8_e5m2`, `clade:DES-545` §2.1).
+#[inline]
+#[must_use]
+pub const fn f8e5m2_to_f32(bits: u8) -> f32 {
+    F8E5M2_TO_F32_LUT[bits as usize]
+}
+
+/// Converts an OCP `float8_e5m2` byte to `bf16`.
+#[inline]
+#[must_use]
+pub fn f8e5m2_to_bf16(bits: u8) -> bf16 {
+    bf16::from_f32(f8e5m2_to_f32(bits))
+}
+
+#[inline]
+fn f32_to_f8e5m2_impl(val: f32, saturate: bool) -> u8 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 31) as u8) << 7;
+    let abs_bits = bits & 0x7FFF_FFFF;
+
+    // NaN -> canonical quiet NaN (`0x7E` / `0xFE` preserves IEEE quiet bit, `0x7F` also NaN).
+    if abs_bits > 0x7F80_0000 {
+        return sign | 0x7F;
+    }
+    // Infinity
+    if abs_bits == 0x7F80_0000 {
+        return sign | if saturate { 0x7B } else { 0x7C };
+    }
+    // Magnitude >= 57344.0 (`0x4760_0000`).
+    // In IEEE mode, values >= 61440.0 (`0x4770_0000`, midpoint between 57344 and 65536) round to
+    // ±Inf (`0x7C`), while [57344, 61440) round to max finite `0x7B` (57344.0; tie at 61440
+    // rounds to even `0x7C`).
+    if saturate && abs_bits >= 0x4760_0000 {
+        return sign | 0x7B;
+    }
+    if !saturate && abs_bits >= 0x4770_0000 {
+        return sign | 0x7C;
+    }
+    // Zero or tiny underflow (< half of smallest subnormal 2^-17 = `0x3700_0000`).
+    if abs_bits < 0x3700_0000 {
+        return sign;
+    }
+
+    let f32_exp = ((abs_bits >> 23) & 0xFF) as i32;
+    let f32_mant = abs_bits & 0x007F_FFFF;
+
+    // Normal threshold in f8e5m2 is 2^-14 => f32 unbiased exp = -14 => biased exp = 113.
+    if f32_exp < 113 {
+        // Subnormal range: representable as m * 2^-16.
+        // Effective shift from f32 hidden+mantissa (LSB at 2^(f32_exp - 150)) to 2^-16:
+        // shift = (150 - f32_exp) - 16 = 134 - f32_exp (in 22..=24).
+        let full_mant = 0x0080_0000_u32 | f32_mant;
+        let shift = (134 - f32_exp) as u32;
+        let truncated = full_mant >> shift;
+        let remainder = full_mant & ((1_u32 << shift) - 1);
+        let halfway = 1_u32 << (shift - 1);
+        let round_up = remainder > halfway || (remainder == halfway && (truncated & 1) != 0);
+        let rounded = truncated + u32::from(round_up);
+        // `rounded == 4` seamlessly carries into exp=1, mant=0 (`0x04` = 2^-14).
+        return sign | (rounded as u8);
+    }
+
+    // Normal range: f8_exp = f32_exp - 112 (in 1..=30).
+    // Round 23-bit f32 mantissa down to 2 bits (shift = 21) with round-to-nearest-even.
+    let f8_exp = (f32_exp - 112) as u32;
+    let truncated_mant = f32_mant >> 21;
+    let remainder = f32_mant & 0x001F_FFFF;
+    let round_up =
+        remainder > 0x0010_0000 || (remainder == 0x0010_0000 && (truncated_mant & 1) != 0);
+    let mut out = (f8_exp << 2) | truncated_mant;
+    if round_up {
+        out += 1;
+    }
+    if saturate && out > 0x7B {
+        out = 0x7B;
+    }
+    sign | (out as u8)
+}
+
+/// Converts an `f32` scalar to OCP `float8_e5m2` using IEEE round-to-nearest-even semantics
+/// (preserving `±Inf` as `0x7C`/`0xFC` and `NaN` as `0x7F`/`0xFF`, matching PyTorch
+/// `tensor.to(torch.float8_e5m2)`).
+#[inline]
+#[must_use]
+pub fn f32_to_f8e5m2(val: f32) -> u8 {
+    f32_to_f8e5m2_impl(val, false)
+}
+
+/// Quantizes an `f32` scalar to OCP `float8_e5m2` using round-to-nearest-even with saturation
+/// clamping overflows and infinities to `±57344.0` (`0x7B` / `0xFB`) for FP8 backward gradient
+/// quantization.
+#[inline]
+#[must_use]
+pub fn f32_to_f8e5m2_sat(val: f32) -> u8 {
+    f32_to_f8e5m2_impl(val, true)
+}
+
+/// Quantizes an `f32` slice into `(f8e5m2_bytes, per_tensor_scale)` such that
+/// `f8e5m2_to_f32(byte) * scale ≈ src`.
+#[must_use]
+pub fn quantize_f32_to_f8e5m2_per_tensor(src: &[f32]) -> (Vec<u8>, f32) {
+    let amax = src
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(f32::abs)
+        .fold(0.0_f32, f32::max);
+    if amax == 0.0 {
+        return (vec![0_u8; src.len()], 1.0);
+    }
+    let scale_f64 = f64::from(amax) / f64::from(F8E5M2_MAX);
+    let scale = (scale_f64 as f32).max(f32::MIN_POSITIVE);
+    let inv_scale = 1.0_f64 / f64::from(scale);
+    let out = src
+        .iter()
+        .map(|&v| {
+            let scaled = if v == 0.0 {
+                v
+            } else {
+                (f64::from(v) * inv_scale) as f32
+            };
+            f32_to_f8e5m2_sat(scaled)
+        })
+        .collect();
+    (out, scale)
+}
+
+/// Dequantizes an `f8e5m2` byte slice into `f32` using a scalar per-tensor `scale`.
+#[must_use]
+pub fn dequantize_f8e5m2_to_f32(src: &[u8], scale: f32) -> Vec<f32> {
+    src.iter().map(|&b| f8e5m2_to_f32(b) * scale).collect()
 }
 
 /// OCP FP4 E2M1 lookup table mapping every 4-bit code (`0..16`) to its exact `f32` value.
@@ -650,5 +843,62 @@ mod tests {
         assert!(deq8.iter().all(|&v| (v - 2.0).abs() < 1e-6));
         assert!(dequantize_mxfp8_block32_to_f32(&w, &[128], 1, 16).is_err());
         assert!(dequantize_mxfp8_block32_to_f32(&w[..16], &[128], 1, 32).is_err());
+    }
+
+    #[test]
+    fn test_should_roundtrip_all_256_f8e5m2_codes_and_quantize_per_tensor() {
+        for code in 0u8..=255 {
+            let val = f8e5m2_to_f32(code);
+            let exp = (code >> 2) & 0x1F;
+            let mant = code & 0x03;
+            if exp == 0x1F && mant != 0 {
+                assert!(val.is_nan(), "expected NaN for code 0x{code:02X}");
+                let rt = f32_to_f8e5m2(val);
+                assert_eq!((rt >> 2) & 0x1F, 0x1F);
+                assert_ne!(rt & 0x03, 0);
+            } else if exp == 0x1F {
+                assert!(val.is_infinite(), "expected Inf for code 0x{code:02X}");
+                assert_eq!(f32_to_f8e5m2(val), code);
+                assert_eq!(f32_to_f8e5m2_sat(val), (code & 0x80) | 0x7B);
+            } else {
+                assert_eq!(
+                    f32_to_f8e5m2(val),
+                    code,
+                    "IEEE roundtrip mismatch for 0x{code:02X} ({val})"
+                );
+                assert_eq!(
+                    f32_to_f8e5m2_sat(val),
+                    code,
+                    "sat roundtrip mismatch for 0x{code:02X} ({val})"
+                );
+            }
+        }
+        assert_eq!(f8e5m2_to_f32(0x7B), F8E5M2_MAX);
+        assert_eq!(f8e5m2_to_f32(0x01), F8E5M2_MIN_SUBNORMAL);
+        assert_eq!(f8e5m2_to_f32(0x3C), 1.0);
+        // Subnormal-to-normal carry: 3.5 * 2^-16 = 0x03.5 rounds to even `0x04` (2^-14).
+        assert_eq!(f32_to_f8e5m2(3.5 * F8E5M2_MIN_SUBNORMAL), 0x04);
+        // Underflow tie-to-even at 2^-17 (`0x3700_0000`) -> 0x00, 1 ULP above -> 0x01.
+        assert_eq!(f32_to_f8e5m2(0.5 * F8E5M2_MIN_SUBNORMAL), 0x00);
+        assert_eq!(f32_to_f8e5m2(f32::from_bits(0x3700_0001)), 0x01);
+        // Negative zero & negative overflow tie boundaries.
+        assert_eq!(f32_to_f8e5m2(-0.0), 0x80);
+        assert_eq!(f32_to_f8e5m2(-61_440.0), 0xFC);
+        assert_eq!(f32_to_f8e5m2_sat(-61_440.0), 0xFB);
+        // Tie at +61440.0 rounds to even (+Inf `0x7C`) in IEEE mode, clamps to `0x7B` in sat mode.
+        assert_eq!(f32_to_f8e5m2(61_440.0), 0x7C);
+        assert_eq!(f32_to_f8e5m2_sat(61_440.0), 0x7B);
+
+        let src: Vec<f32> = (-64..64).map(|i| (i as f32) * 0.125).collect();
+        let (q, scale) = quantize_f32_to_f8e5m2_per_tensor(&src);
+        let deq = dequantize_f8e5m2_to_f32(&q, scale);
+        for (&a, &b) in src.iter().zip(&deq) {
+            let err = (a - b).abs();
+            // 2 mantissa bits -> max relative error <= 1/8 = 12.5% (+ tiny subnormal floor).
+            assert!(
+                err <= a.abs() * 0.13 + 1e-3,
+                "a={a}, b={b}, err={err}, scale={scale}"
+            );
+        }
     }
 }
