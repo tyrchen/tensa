@@ -667,106 +667,48 @@ TENSA_KERNEL audio_conv_reorder_bwd_bf16(
     d_inp[dst] = __ldg(d_out + static_cast<ulong>(bt) * total_cf + cf);
 }
 
-// Sparse gather-dot kernel computing exact `kl_acc[r]` and `mass_acc[r]` directly on the
-// `K <= 128` teacher IDs (paired with `cce_fused_lse_fwd_bf16` for zero-z_tile Pass 1!).
-struct DistillSparseTeacherParams {
-    uint rows;
-    uint vocab;
-    uint hidden_dim;
-    uint top_k;
-    float temperature;
-    float softcap;
-    uint has_subspace_weights;
-    uint _pad;
-};
-
-TENSA_KERNEL_BOUNDS(256, 4) distill_sparse_teacher_kl_bf16(
+// Reduces `n_splits` parallel Pass-1 streams' `(split_max, split_sum, split_kl, split_mass)` into
+// unified per-row `(row_max, row_sum, kl_acc, mass_acc)` in one launch.
+TENSA_KERNEL_BOUNDS(256, 4) distill_kl_reduce_splits_f32(
     TENSA_GRID_PARAM,
-    const bf16_t* __restrict__ hidden,
-    const bf16_t* __restrict__ lm_head_w,
-    const uint* __restrict__ teacher_ids,
-    const float* __restrict__ teacher_probs,
-    const float* __restrict__ subspace_weights,
-    const float* __restrict__ row_weights,
-    float* __restrict__ kl_acc_out,
-    float* __restrict__ mass_acc_out,
-    const DistillSparseTeacherParams p
+    const float* __restrict__ split_max,
+    const float* __restrict__ split_sum,
+    const float* __restrict__ split_kl,
+    const float* __restrict__ split_mass,
+    float* __restrict__ row_max,
+    float* __restrict__ row_sum,
+    float* __restrict__ kl_acc,
+    float* __restrict__ mass_acc,
+    uint rows,
+    uint n_splits
 ) {
-    const uint r = threadgroup_position_in_grid().y;
-    if (r >= p.rows) return;
-    const uint tid = thread_index_in_threadgroup();
-    const float rw = __ldg(row_weights + r);
-    if (rw == 0.0f) {
-        if (tid == 0u) {
-            kl_acc_out[r] = 0.0f;
-            mass_acc_out[r] = 0.0f;
-        }
-        return;
+    const uint r = thread_position_in_grid().x;
+    if (r >= rows) return;
+    float mmax = -INFINITY;
+    float tot_kl = 0.0f;
+    float tot_mass = 0.0f;
+    for (uint s = 0u; s < n_splits; ++s) {
+        const ulong idx = static_cast<ulong>(s) * rows + r;
+        mmax = fmaxf(mmax, __ldg(split_max + idx));
+        tot_kl += __ldg(split_kl + idx);
+        tot_mass += __ldg(split_mass + idx);
     }
-
-    const uint warp_id = tid >> 5;
-    const uint lane = tid & 31u;
-    const float inv_t = 1.0f / p.temperature;
-    const bf16_t* h_row = hidden + static_cast<ulong>(r) * p.hidden_dim;
-    const ulong t_base = static_cast<ulong>(r) * p.top_k;
-    const bool vec8 = ((p.hidden_dim & 7u) == 0u)
-        && ((reinterpret_cast<size_t>(h_row) & 15u) == 0u)
-        && ((reinterpret_cast<size_t>(lm_head_w) & 15u) == 0u);
-    const uint d8 = p.hidden_dim >> 3;
-
-    float w_kl = 0.0f;
-    float w_mass = 0.0f;
-    for (uint m = warp_id; m < p.top_k; m += 8u) {
-        const uint id = __ldg(teacher_ids + t_base + m);
-        if (id == 0xFFFFFFFFu || id >= p.vocab) continue;
-        const float pt = __ldg(teacher_probs + t_base + m);
-        if (pt <= 0.0f) continue;
-
-        const bf16_t* w_row = lm_head_w + static_cast<ulong>(id) * p.hidden_dim;
-        float dot = 0.0f;
-        if (vec8) {
-            const uint4* h8 = reinterpret_cast<const uint4*>(h_row);
-            const uint4* w8 = reinterpret_cast<const uint4*>(w_row);
-            for (uint i = lane; i < d8; i += 32u) {
-                uint4 hv = __ldg(h8 + i);
-                uint4 wv = __ldg(w8 + i);
-                dot = fmaf(bf16_to_f32(static_cast<ushort>(hv.x & 0xFFFFu)), bf16_to_f32(static_cast<ushort>(wv.x & 0xFFFFu)), dot);
-                dot = fmaf(bf16_to_f32(static_cast<ushort>(hv.x >> 16)),     bf16_to_f32(static_cast<ushort>(wv.x >> 16)),     dot);
-                dot = fmaf(bf16_to_f32(static_cast<ushort>(hv.y & 0xFFFFu)), bf16_to_f32(static_cast<ushort>(wv.y & 0xFFFFu)), dot);
-                dot = fmaf(bf16_to_f32(static_cast<ushort>(hv.y >> 16)),     bf16_to_f32(static_cast<ushort>(wv.y >> 16)),     dot);
-                dot = fmaf(bf16_to_f32(static_cast<ushort>(hv.z & 0xFFFFu)), bf16_to_f32(static_cast<ushort>(wv.z & 0xFFFFu)), dot);
-                dot = fmaf(bf16_to_f32(static_cast<ushort>(hv.z >> 16)),     bf16_to_f32(static_cast<ushort>(wv.z >> 16)),     dot);
-                dot = fmaf(bf16_to_f32(static_cast<ushort>(hv.w & 0xFFFFu)), bf16_to_f32(static_cast<ushort>(wv.w & 0xFFFFu)), dot);
-                dot = fmaf(bf16_to_f32(static_cast<ushort>(hv.w >> 16)),     bf16_to_f32(static_cast<ushort>(wv.w >> 16)),     dot);
-            }
-        } else {
-            for (uint i = lane; i < p.hidden_dim; i += 32u) {
-                dot = fmaf(bf16_to_f32(__ldg(h_row + i)), bf16_to_f32(__ldg(w_row + i)), dot);
+    float total = 0.0f;
+    if (mmax > -INFINITY) {
+        for (uint s = 0u; s < n_splits; ++s) {
+            const ulong idx = static_cast<ulong>(s) * rows + r;
+            const float sm = __ldg(split_max + idx);
+            const float ss = __ldg(split_sum + idx);
+            if (ss > 0.0f && sm > -INFINITY) {
+                total += ss * expf(sm - mmax);
             }
         }
-        const float z_raw = simd_sum(dot);
-        if (lane == 0u) {
-            const float sw = (p.has_subspace_weights != 0u) ? __ldg(subspace_weights + id) : 1.0f;
-            const float wpt = sw * pt;
-            const float s = distill_apply_softcap(z_raw, p.softcap) * inv_t;
-            w_kl += wpt * (logf(fmaxf(pt, 1e-30f)) - s);
-            w_mass += wpt;
-        }
+    } else {
+        mmax = 0.0f;
+        total = 1.0f;
     }
-
-    __shared__ float sh_kl[8];
-    __shared__ float sh_mass[8];
-    if (lane == 0u) {
-        sh_kl[warp_id] = w_kl;
-        sh_mass[warp_id] = w_mass;
-    }
-    __syncthreads();
-    if (warp_id == 0u) {
-        const float tot_kl = simd_sum((lane < 8u) ? sh_kl[lane] : 0.0f);
-        const float tot_mass = simd_sum((lane < 8u) ? sh_mass[lane] : 0.0f);
-        if (lane == 0u) {
-            kl_acc_out[r] = tot_kl;
-            mass_acc_out[r] = tot_mass;
-        }
-    }
+    row_max[r] = mmax;
+    row_sum[r] = total;
+    kl_acc[r] = tot_kl;
+    mass_acc[r] = tot_mass;
 }

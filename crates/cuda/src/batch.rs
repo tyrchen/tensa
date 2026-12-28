@@ -35,7 +35,7 @@ use tensa_core::{
 
 use crate::{
     buffer::{Allocation, CudaView},
-    context::{CudaContext, CudaKernel},
+    context::{BranchStreams, CudaContext, CudaKernel},
     cublaslt::CublasLtFp8,
     graph::{BlasOpKey, DagEvent, GraphCache, Launch, Recorded, StreamBatchKey, StreamGraphAction},
 };
@@ -118,6 +118,10 @@ pub(crate) struct BatchStorage {
     /// Ordered DAG synchronization events `(launch_index, event)` (barriers and parallel
     /// fork/join branches).
     dag_events: Vec<(usize, DagEvent)>,
+    /// Multi-stream fork/join events indexed by `(launch_index, cublaslt_op_index)` so
+    /// interleaved compute kernels AND `cuBLASLt` GEMMs execute concurrently across auxiliary
+    /// streams (and capture into multi-branch CUDA Graphs).
+    stream_events: Vec<(usize, usize, DagEvent)>,
 }
 
 impl BatchStorage {
@@ -131,6 +135,7 @@ impl BatchStorage {
             launch_names: Vec::new(),
             cublaslt_ops: Vec::with_capacity(64),
             dag_events: Vec::with_capacity(768),
+            stream_events: Vec::with_capacity(64),
         }
     }
 
@@ -143,6 +148,7 @@ impl BatchStorage {
         self.launch_names.clear();
         self.cublaslt_ops.clear();
         self.dag_events.clear();
+        self.stream_events.clear();
     }
 
     /// Appends the parameters of one launch: the leading arguments every kernel declares
@@ -178,6 +184,7 @@ unsafe impl Send for BatchStorage {}
 /// Records kernel launches and submits them to the context's stream.
 pub struct CommandBatch {
     stream: Arc<CudaStream>,
+    branch_streams: Arc<BranchStreams>,
     graphs: Arc<Mutex<GraphCache>>,
     step_capturing: Arc<AtomicBool>,
     pool: Arc<Mutex<Option<BatchStorage>>>,
@@ -226,6 +233,7 @@ impl CommandBatch {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         stream: Arc<CudaStream>,
+        branch_streams: Arc<BranchStreams>,
         graphs: Arc<Mutex<GraphCache>>,
         step_capturing: Arc<AtomicBool>,
         pool: Arc<Mutex<Option<BatchStorage>>>,
@@ -243,6 +251,7 @@ impl CommandBatch {
         storage.clear();
         Self {
             stream,
+            branch_streams,
             graphs,
             step_capturing,
             pool,
@@ -407,7 +416,10 @@ impl CommandBatch {
             return self.submit_eager(stream, false);
         }
         let prof = profile_kernels_enabled();
-        if !prof && self.storage.cublaslt_ops.is_empty() {
+        if !prof
+            && self.storage.cublaslt_ops.is_empty()
+            && (self.concurrent || self.storage.stream_events.is_empty())
+        {
             let mut recorded = Recorded {
                 launches: &self.storage.launches,
                 param_offsets: &self.storage.param_offsets,
@@ -538,6 +550,7 @@ impl CommandBatch {
                 &self.storage.param_offsets,
                 &self.storage.args,
                 &blas_keys,
+                &self.storage.stream_events,
             );
             let action = self
                 .graphs
@@ -549,6 +562,7 @@ impl CommandBatch {
                     &self.storage.param_offsets,
                     &self.storage.args,
                     &blas_keys,
+                    &self.storage.stream_events,
                     stream,
                 )?;
             match action {
@@ -591,6 +605,7 @@ impl CommandBatch {
                     param_offsets: self.storage.param_offsets.clone(),
                     args: self.storage.args.clone(),
                     blas_ops: blas_keys,
+                    stream_events: self.storage.stream_events.clone(),
                 };
                 let reg_res = self
                     .graphs
@@ -639,7 +654,9 @@ impl CommandBatch {
         }
 
         let cublaslt_ops = &self.storage.cublaslt_ops;
-        let cuda_stream = &self.stream;
+        let stream_events = &self.storage.stream_events;
+        let primary_stream = &self.stream;
+        let branch_streams = &self.branch_streams;
         let allow_tf32 = self.allow_tf32;
         let mut blas_guard = if cublaslt_ops.is_empty() {
             None
@@ -649,122 +666,268 @@ impl CommandBatch {
             })?)
         };
 
-        let mut flush_blas_at =
-            |target_idx: usize, prof_stats: &mut HashMap<String, (usize, f64)>| -> Result<()> {
-                while blas_cursor < cublaslt_ops.len()
-                    && cublaslt_ops[blas_cursor].launch_index == target_idx
-                {
-                    let op = cublaslt_ops[blas_cursor];
-                    blas_cursor += 1;
-                    if prof {
+        let mut ev_cursor = 0_usize;
+        let mut cur_slot = 0_usize;
+        let mut in_branch = false;
+        let mut used_aux_mask = 0_u8;
+
+        let active_cuda_stream = |slot: usize| -> &CudaStream {
+            if slot == 0 {
+                primary_stream.as_ref()
+            } else {
+                branch_streams.aux[slot - 1].as_ref()
+            }
+        };
+
+        let apply_stream_events = |l_idx: usize,
+                                   b_idx: usize,
+                                   ev_cursor: &mut usize,
+                                   cur_slot: &mut usize,
+                                   in_branch: &mut bool,
+                                   used_aux_mask: &mut u8|
+         -> Result<()> {
+            while *ev_cursor < stream_events.len() {
+                let (el, eb, ev) = stream_events[*ev_cursor];
+                if el > l_idx || (el == l_idx && eb > b_idx) {
+                    break;
+                }
+                *ev_cursor += 1;
+                match ev {
+                    DagEvent::BranchBegin => {
+                        // SAFETY: `fork_event` and `stream` belong to this bound CUDA context;
+                        // works identically in eager mode and during `cuStreamBeginCapture_v2`.
                         #[allow(unsafe_code)]
                         unsafe {
-                            let _ = sys::cuEventRecord(ev_start, stream);
+                            sys::cuEventRecord(branch_streams.fork_event, stream)
+                                .result()
+                                .map_err(|err| {
+                                    BackendError::Execution(format!(
+                                        "cuEventRecord(fork) failed: {err}"
+                                    ))
+                                })?;
+                        }
+                        *in_branch = true;
+                        *cur_slot = 0;
+                        *used_aux_mask = 0;
+                    }
+                    DagEvent::BranchNext => {
+                        if *in_branch {
+                            *cur_slot = (*cur_slot + 1) % 4;
+                            if *cur_slot > 0 {
+                                let aux_idx = *cur_slot - 1;
+                                if (*used_aux_mask & (1_u8 << aux_idx)) == 0 {
+                                    #[allow(unsafe_code)]
+                                    unsafe {
+                                        sys::cuStreamWaitEvent(
+                                            branch_streams.aux[aux_idx].cu_stream(),
+                                            branch_streams.fork_event,
+                                            0,
+                                        )
+                                        .result()
+                                        .map_err(
+                                            |err| {
+                                                BackendError::Execution(format!(
+                                                    "cuStreamWaitEvent(aux) failed: {err}"
+                                                ))
+                                            },
+                                        )?;
+                                    }
+                                    *used_aux_mask |= 1_u8 << aux_idx;
+                                }
+                            }
                         }
                     }
-                    {
-                        let handle = blas_guard
-                            .as_deref_mut()
-                            .and_then(Option::as_mut)
-                            .ok_or_else(|| {
-                                BackendError::Execution(
-                                    "cublasLt handle unavailable at submit".to_owned(),
-                                )
-                            })?;
-                        match op.kind {
-                            RecordedCublasKind::Gemm {
-                                a_scale_ptr,
-                                b_scale_ptr,
-                                bias_ptr,
-                                desc,
-                            } => handle.gemm_general(
-                                cuda_stream,
-                                op.a_ptr,
-                                op.b_ptr,
-                                a_scale_ptr,
-                                b_scale_ptr,
-                                bias_ptr,
-                                op.c_ptr,
-                                desc,
-                                allow_tf32,
-                            )?,
-                            RecordedCublasKind::StridedBmm { desc } => handle.strided_bmm_f32(
-                                cuda_stream,
-                                op.a_ptr,
-                                op.b_ptr,
-                                op.c_ptr,
-                                desc,
-                                allow_tf32,
-                            )?,
-                            RecordedCublasKind::Fp8GemmEx {
-                                a_scale_ptr,
-                                b_scale_ptr,
-                                bias_ptr,
-                                amax_d_ptr,
-                                desc,
-                            } => handle.fp8_gemm_ex(
-                                cuda_stream,
-                                op.a_ptr,
-                                op.b_ptr,
-                                a_scale_ptr,
-                                b_scale_ptr,
-                                bias_ptr,
-                                op.c_ptr,
-                                amax_d_ptr,
-                                desc,
-                            )?,
+                    DagEvent::BranchJoin => {
+                        if *in_branch {
+                            for aux_idx in 0..3 {
+                                if (*used_aux_mask & (1_u8 << aux_idx)) != 0 {
+                                    #[allow(unsafe_code)]
+                                    unsafe {
+                                        sys::cuEventRecord(
+                                            branch_streams.join_events[aux_idx],
+                                            branch_streams.aux[aux_idx].cu_stream(),
+                                        )
+                                        .result()
+                                        .map_err(
+                                            |err| {
+                                                BackendError::Execution(format!(
+                                                    "cuEventRecord(join) failed: {err}"
+                                                ))
+                                            },
+                                        )?;
+                                        sys::cuStreamWaitEvent(
+                                            stream,
+                                            branch_streams.join_events[aux_idx],
+                                            0,
+                                        )
+                                        .result()
+                                        .map_err(
+                                            |err| {
+                                                BackendError::Execution(format!(
+                                                    "cuStreamWaitEvent(join) failed: {err}"
+                                                ))
+                                            },
+                                        )?;
+                                    }
+                                }
+                            }
+                            *in_branch = false;
+                            *cur_slot = 0;
+                            *used_aux_mask = 0;
                         }
                     }
-                    if prof {
-                        let mut ms: f32 = 0.0;
-                        #[allow(unsafe_code)]
-                        unsafe {
-                            let _ = sys::cuEventRecord(ev_end, stream);
-                            let _ = sys::cuEventSynchronize(ev_end);
-                            let _ = sys::cuEventElapsedTime(&raw mut ms, ev_start, ev_end);
-                        }
-                        let (key, sum_key) = match op.kind {
-                            RecordedCublasKind::Gemm { desc, .. } => (
-                                format!(
-                                    "cublasLt({:?},m={},n={},k={},b={:.0})",
-                                    desc.layout, desc.m, desc.n, desc.k, desc.beta
-                                ),
-                                format!("cublasLt_ALL({:?})", desc.layout),
-                            ),
-                            RecordedCublasKind::StridedBmm { desc } => (
-                                format!(
-                                    "cublasLt_bmm(b={},h={},m={},n={},k={})",
-                                    desc.batch, desc.heads, desc.m, desc.n, desc.k
-                                ),
-                                "cublasLt_ALL(StridedBmm)".to_owned(),
-                            ),
-                            RecordedCublasKind::Fp8GemmEx { desc, .. } => (
-                                format!(
-                                    "cublasLt_fp8({:?},{:?}x{:?}->{:?},m={},n={},k={})",
-                                    desc.base.layout,
-                                    desc.a_dtype(),
-                                    desc.effective_b_dtype(),
-                                    desc.base.out_dtype,
-                                    desc.base.m,
-                                    desc.base.n,
-                                    desc.base.k
-                                ),
-                                format!("cublasLt_ALL_FP8({:?})", desc.base.layout),
-                            ),
-                        };
-                        let e = prof_stats.entry(key).or_insert((0, 0.0));
-                        e.0 += 1;
-                        e.1 += f64::from(ms);
-                        let se = prof_stats.entry(sum_key).or_insert((0, 0.0));
-                        se.0 += 1;
-                        se.1 += f64::from(ms);
+                    DagEvent::Barrier => {}
+                }
+            }
+            Ok(())
+        };
+
+        let mut flush_blas_at = |target_idx: usize,
+                                 blas_cursor: &mut usize,
+                                 ev_cursor: &mut usize,
+                                 cur_slot: &mut usize,
+                                 in_branch: &mut bool,
+                                 used_aux_mask: &mut u8,
+                                 prof_stats: &mut HashMap<String, (usize, f64)>|
+         -> Result<()> {
+            while *blas_cursor < cublaslt_ops.len()
+                && cublaslt_ops[*blas_cursor].launch_index == target_idx
+            {
+                apply_stream_events(
+                    target_idx,
+                    *blas_cursor,
+                    ev_cursor,
+                    cur_slot,
+                    in_branch,
+                    used_aux_mask,
+                )?;
+                let op = cublaslt_ops[*blas_cursor];
+                *blas_cursor += 1;
+                let s_ref = active_cuda_stream(*cur_slot);
+                let raw_s = s_ref.cu_stream();
+                if prof {
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        let _ = sys::cuEventRecord(ev_start, raw_s);
                     }
                 }
-                Ok(())
-            };
+                {
+                    let handle = blas_guard
+                        .as_deref_mut()
+                        .and_then(Option::as_mut)
+                        .ok_or_else(|| {
+                            BackendError::Execution(
+                                "cublasLt handle unavailable at submit".to_owned(),
+                            )
+                        })?;
+                    match op.kind {
+                        RecordedCublasKind::Gemm {
+                            a_scale_ptr,
+                            b_scale_ptr,
+                            bias_ptr,
+                            desc,
+                        } => handle.gemm_general(
+                            s_ref,
+                            *cur_slot,
+                            op.a_ptr,
+                            op.b_ptr,
+                            a_scale_ptr,
+                            b_scale_ptr,
+                            bias_ptr,
+                            op.c_ptr,
+                            desc,
+                            allow_tf32,
+                        )?,
+                        RecordedCublasKind::StridedBmm { desc } => handle.strided_bmm_f32(
+                            s_ref, *cur_slot, op.a_ptr, op.b_ptr, op.c_ptr, desc, allow_tf32,
+                        )?,
+                        RecordedCublasKind::Fp8GemmEx {
+                            a_scale_ptr,
+                            b_scale_ptr,
+                            bias_ptr,
+                            amax_d_ptr,
+                            desc,
+                        } => handle.fp8_gemm_ex(
+                            s_ref,
+                            *cur_slot,
+                            op.a_ptr,
+                            op.b_ptr,
+                            a_scale_ptr,
+                            b_scale_ptr,
+                            bias_ptr,
+                            op.c_ptr,
+                            amax_d_ptr,
+                            desc,
+                        )?,
+                    }
+                }
+                if prof {
+                    let mut ms: f32 = 0.0;
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        let _ = sys::cuEventRecord(ev_end, raw_s);
+                        let _ = sys::cuEventSynchronize(ev_end);
+                        let _ = sys::cuEventElapsedTime(&raw mut ms, ev_start, ev_end);
+                    }
+                    let (key, sum_key) = match op.kind {
+                        RecordedCublasKind::Gemm { desc, .. } => (
+                            format!(
+                                "cublasLt({:?},m={},n={},k={},b={:.0})",
+                                desc.layout, desc.m, desc.n, desc.k, desc.beta
+                            ),
+                            format!("cublasLt_ALL({:?})", desc.layout),
+                        ),
+                        RecordedCublasKind::StridedBmm { desc } => (
+                            format!(
+                                "cublasLt_bmm(b={},h={},m={},n={},k={})",
+                                desc.batch, desc.heads, desc.m, desc.n, desc.k
+                            ),
+                            "cublasLt_ALL(StridedBmm)".to_owned(),
+                        ),
+                        RecordedCublasKind::Fp8GemmEx { desc, .. } => (
+                            format!(
+                                "cublasLt_fp8({:?},{:?}x{:?}->{:?},m={},n={},k={})",
+                                desc.base.layout,
+                                desc.a_dtype(),
+                                desc.effective_b_dtype(),
+                                desc.base.out_dtype,
+                                desc.base.m,
+                                desc.base.n,
+                                desc.base.k
+                            ),
+                            format!("cublasLt_ALL_FP8({:?})", desc.base.layout),
+                        ),
+                    };
+                    let e = prof_stats.entry(key).or_insert((0, 0.0));
+                    e.0 += 1;
+                    e.1 += f64::from(ms);
+                    let se = prof_stats.entry(sum_key).or_insert((0, 0.0));
+                    se.0 += 1;
+                    se.1 += f64::from(ms);
+                }
+            }
+            Ok(())
+        };
 
         for (launch_idx, launch) in self.storage.launches.iter().enumerate() {
-            flush_blas_at(launch_idx, &mut prof_stats)?;
+            flush_blas_at(
+                launch_idx,
+                &mut blas_cursor,
+                &mut ev_cursor,
+                &mut cur_slot,
+                &mut in_branch,
+                &mut used_aux_mask,
+                &mut prof_stats,
+            )?;
+            apply_stream_events(
+                launch_idx,
+                blas_cursor,
+                &mut ev_cursor,
+                &mut cur_slot,
+                &mut in_branch,
+                &mut used_aux_mask,
+            )?;
+            let raw_s = active_cuda_stream(cur_slot).cu_stream();
             let offsets = self
                 .storage
                 .param_offsets
@@ -793,7 +956,7 @@ impl CommandBatch {
             if prof {
                 #[allow(unsafe_code)]
                 unsafe {
-                    let _ = sys::cuEventRecord(ev_start, stream);
+                    let _ = sys::cuEventRecord(ev_start, raw_s);
                 }
             }
             // SAFETY: `function` belongs to a module kept loaded by `self.module` /
@@ -804,21 +967,14 @@ impl CommandBatch {
             // `keep_alive`.
             #[allow(unsafe_code)]
             unsafe {
-                result::launch_kernel(
-                    launch.function,
-                    launch.grid,
-                    launch.block,
-                    0,
-                    stream,
-                    params,
-                )
+                result::launch_kernel(launch.function, launch.grid, launch.block, 0, raw_s, params)
             }
             .map_err(|err| BackendError::Execution(format!("cuLaunchKernel failed: {err}")))?;
             if prof {
                 let mut ms: f32 = 0.0;
                 #[allow(unsafe_code)]
                 let sync_rc = unsafe {
-                    let _ = sys::cuEventRecord(ev_end, stream);
+                    let _ = sys::cuEventRecord(ev_end, raw_s);
                     let rc = sys::cuEventSynchronize(ev_end);
                     if rc == sys::CUresult::CUDA_SUCCESS {
                         let _ = sys::cuEventElapsedTime(&raw mut ms, ev_start, ev_end);
@@ -851,7 +1007,23 @@ impl CommandBatch {
                 e.1 += f64::from(ms);
             }
         }
-        flush_blas_at(self.storage.launches.len(), &mut prof_stats)?;
+        flush_blas_at(
+            self.storage.launches.len(),
+            &mut blas_cursor,
+            &mut ev_cursor,
+            &mut cur_slot,
+            &mut in_branch,
+            &mut used_aux_mask,
+            &mut prof_stats,
+        )?;
+        apply_stream_events(
+            self.storage.launches.len(),
+            blas_cursor,
+            &mut ev_cursor,
+            &mut cur_slot,
+            &mut in_branch,
+            &mut used_aux_mask,
+        )?;
         if prof {
             #[allow(unsafe_code)]
             unsafe {
@@ -1449,19 +1621,31 @@ impl CommandList for CommandBatch {
 
     fn parallel_branch_begin(&mut self) -> Result<()> {
         let at = self.storage.launches.len();
+        let blas_at = self.storage.cublaslt_ops.len();
         self.storage.dag_events.push((at, DagEvent::BranchBegin));
+        self.storage
+            .stream_events
+            .push((at, blas_at, DagEvent::BranchBegin));
         Ok(())
     }
 
     fn parallel_branch_next(&mut self) -> Result<()> {
         let at = self.storage.launches.len();
+        let blas_at = self.storage.cublaslt_ops.len();
         self.storage.dag_events.push((at, DagEvent::BranchNext));
+        self.storage
+            .stream_events
+            .push((at, blas_at, DagEvent::BranchNext));
         Ok(())
     }
 
     fn parallel_branch_join(&mut self) -> Result<()> {
         let at = self.storage.launches.len();
+        let blas_at = self.storage.cublaslt_ops.len();
         self.storage.dag_events.push((at, DagEvent::BranchJoin));
+        self.storage
+            .stream_events
+            .push((at, blas_at, DagEvent::BranchJoin));
         Ok(())
     }
 

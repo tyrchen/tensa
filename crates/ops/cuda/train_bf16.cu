@@ -3271,7 +3271,7 @@ TENSA_KERNEL_BOUNDS(256, 4) cce_lse_update_bf16(
         if (tid == 0u && p.is_first != 0u) {
             row_max[r] = 0.0f;
             row_sum[r] = 1.0f;
-            target_logit[r] = 0.0f;
+            if (p._pad == 0u) target_logit[r] = 0.0f;
         }
         return;
     }
@@ -3339,7 +3339,7 @@ TENSA_KERNEL_BOUNDS(256, 4) cce_lse_update_bf16(
             if (p.is_first != 0u) {
                 row_max[r] = tm;
                 row_sum[r] = tot_s;
-                target_logit[r] = 0.0f;
+                if (p._pad == 0u) target_logit[r] = 0.0f;
             } else {
                 float pm = row_max[r];
                 float ps = row_sum[r];
@@ -3658,7 +3658,7 @@ static __device__ __forceinline__ void train_sdpa_fwd_causal_fa2_impl(
     SdpaFwdParams p,
     uint3 tgid
 ) {
-    constexpr uint BQ = 128u;
+    constexpr uint BQ = 64u;
     constexpr uint D_PAD = MAX_D + 8u;
     constexpr uint K_D_STEPS = MAX_D / 16u;
     constexpr uint D_TILES = MAX_D / 8u;
@@ -3744,13 +3744,13 @@ static __device__ __forceinline__ void train_sdpa_fwd_causal_fa2_impl(
     const uint k_lim1 = min(p.kv_len, p.q_pos_offset + gr1 + 1u);
 
     if (k_end > 0u) {
-        train_fa2_load_tile_async<BK, MAX_D, D_PAD, 256u>(
+        train_fa2_load_tile_async<BK, MAX_D, D_PAD, 128u>(
             sK, k + kv_head_off, 0u, k_end, hd, kv_inner, tid, vec8_kv);
         tensa_cp_async_commit();
     }
 
     for (uint k0 = 0u; k0 < k_end; k0 += BK) {
-        train_fa2_load_tile_async<BK, MAX_D, D_PAD, 256u>(
+        train_fa2_load_tile_async<BK, MAX_D, D_PAD, 128u>(
             sV, v + kv_head_off, k0, k_end, hd, kv_inner, tid, vec8_kv);
         tensa_cp_async_commit();
         tensa_cp_async_wait<1>();
@@ -3853,7 +3853,7 @@ static __device__ __forceinline__ void train_sdpa_fwd_causal_fa2_impl(
 
         // Overlap next K-tile HBM->SMEM DMA with P@V Tensor Core MMA (sK is completely consumed).
         if (k0 + BK < k_end) {
-            train_fa2_load_tile_async<BK, MAX_D, D_PAD, 256u>(
+            train_fa2_load_tile_async<BK, MAX_D, D_PAD, 128u>(
                 sK, k + kv_head_off, k0 + BK, k_end, hd, kv_inner, tid, vec8_kv);
             tensa_cp_async_commit();
         }
@@ -3929,7 +3929,7 @@ static __device__ __forceinline__ void train_sdpa_bwd_dq_fa2_impl(
     const SdpaBwdParams p,
     uint3 tgid
 ) {
-    constexpr uint BQ = 128u;
+    constexpr uint BQ = 64u;
     constexpr uint BK = 32u;
     constexpr uint D_PAD = MAX_D + 8u;
     constexpr uint K_D_STEPS = MAX_D / 16u;
@@ -4054,7 +4054,7 @@ static __device__ __forceinline__ void train_sdpa_bwd_dq_fa2_impl(
         float l0 = 0.0f;
         float l1 = 0.0f;
         for (uint k0 = k_begin; k0 < k_hi_blk; k0 += BK) {
-            train_fa2_load_tile_async<BK, MAX_D, D_PAD, 256u>(
+            train_fa2_load_tile_async<BK, MAX_D, D_PAD, 128u>(
                 sK[0], k + kv_head_off, k0, k_hi_blk, hd, kv_inner, tid, vec8_kv);
             tensa_cp_async_commit();
             tensa_cp_async_wait<0>();
@@ -4142,10 +4142,10 @@ static __device__ __forceinline__ void train_sdpa_bwd_dq_fa2_impl(
     // Double-buffered `cp.async` pipeline over `sK[2]` / `sV[2]`: overlaps next-tile K+V DMA
     // prefetch with `dO @ V^T`, `exp2f`, and `dS @ K`, cutting 1 `__syncthreads()` per tile.
     if (k_begin < k_hi_blk) {
-        train_fa2_load_tile_async<BK, MAX_D, D_PAD, 256u>(
+        train_fa2_load_tile_async<BK, MAX_D, D_PAD, 128u>(
             sK[0], k + kv_head_off, k_begin, k_hi_blk, hd, kv_inner, tid, vec8_kv);
         tensa_cp_async_commit();
-        train_fa2_load_tile_async<BK, MAX_D, D_PAD, 256u>(
+        train_fa2_load_tile_async<BK, MAX_D, D_PAD, 128u>(
             sV[0], v + kv_head_off, k_begin, k_hi_blk, hd, kv_inner, tid, vec8_kv);
         tensa_cp_async_commit();
     }
@@ -4179,10 +4179,10 @@ static __device__ __forceinline__ void train_sdpa_bwd_dq_fa2_impl(
 
         // Prefetch next K & V tiles into alternate stage while computing dP, dS, and dQ.
         if (k0 + BK < k_hi_blk) {
-            train_fa2_load_tile_async<BK, MAX_D, D_PAD, 256u>(
+            train_fa2_load_tile_async<BK, MAX_D, D_PAD, 128u>(
                 sK[nxt], k + kv_head_off, k0 + BK, k_hi_blk, hd, kv_inner, tid, vec8_kv);
             tensa_cp_async_commit();
-            train_fa2_load_tile_async<BK, MAX_D, D_PAD, 256u>(
+            train_fa2_load_tile_async<BK, MAX_D, D_PAD, 128u>(
                 sV[nxt], v + kv_head_off, k0 + BK, k_hi_blk, hd, kv_inner, tid, vec8_kv);
             tensa_cp_async_commit();
         }
@@ -4584,9 +4584,560 @@ static __device__ __forceinline__ void train_sdpa_bwd_dkv_fa2_impl(
         }
     }
 }
+// SM80+ Single-Pass 5-GEMM FlashAttention-2 SDPA Backward (dQ + dK + dV in ONE pass!
+// `BK=64, BQ=32`, 4 warps = 128 threads, `38.75 KiB` SMEM = 2 CTAs/SM, ZERO register spill).
+// Eliminates redundant Q@K^T, dO@V^T, exp2f, and Q/K/V/dO HBM reads from the 2-pass backward
+// (`7 GEMMs -> 5 GEMMs`) AND overlaps next-tile `sDO`/`sQ` `cp.async` DMA directly behind `dQ = sDS @ sK`
+// with only 2 `__syncthreads()` per `q0` tile!
+template <uint MAX_D, bool SPLIT_H>
+static __device__ __forceinline__ void train_sdpa_bwd_fused_fa2_impl(
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k,
+    const bf16_t* __restrict__ v,
+    const bf16_t* __restrict__ do_in,
+    const float* __restrict__ lse_in,
+    const float* __restrict__ delta_in,
+    float* __restrict__ dq_f32,
+    float* __restrict__ dk_f32,
+    float* __restrict__ dv_f32,
+    const SdpaBwdParams p,
+    uint3 tgid
+) {
+    constexpr uint BK = 64u;
+    constexpr uint BQ = 32u;
+    constexpr uint D_PAD = MAX_D + 8u;
+    constexpr uint BK_PAD = BK + 8u;  // 72 ushorts = 144 B (16B aligned, bank-conflict free)
+    constexpr uint K_D_STEPS = MAX_D / 16u;
+    constexpr uint D_TILES = MAX_D / 8u;
+    constexpr uint DQ_D_TILES = D_TILES / 2u;  // 2x2 warp partition for dQ[32, MAX_D]
+    constexpr uint N_TILES = BQ / 8u;
+    constexpr uint K_STEPS = BQ / 16u;
+    constexpr uint DQ_K_STEPS = BK / 16u;
+    constexpr float LOG2E = 1.4426950408889634f;
+
+    const uint k_start = tgid.y * BK;
+    const uint gqa = p.n_heads / p.kv_heads;
+    const uint kvh = SPLIT_H ? (tgid.z / gqa) : tgid.z;
+    if (k_start >= p.kv_len || (SPLIT_H ? (tgid.z >= p.n_heads) : (kvh >= p.kv_heads))) return;
+
+    const uint tid = thread_index_in_threadgroup();
+    const uint warp_id = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint gid = lane >> 2;
+    const uint tid4 = lane & 3u;
+    const uint ldm_r8 = lane & 7u;
+    const uint ldm_sub = (lane >> 3) & 1u;
+    const uint ldm_r16 = lane & 15u;
+    const uint ldm4_c8 = (lane >> 4) * 8u;
+
+    const uint hd = p.head_dim;
+    const ulong q_inner = static_cast<ulong>(p.n_heads) * hd;
+    const ulong kv_inner = static_cast<ulong>(p.kv_heads) * hd;
+    const ulong kv_head_off = static_cast<ulong>(kvh) * hd;
+    const float scale_log2e = p.scale * LOG2E;
+
+    const uint wk_base = k_start + warp_id * 16u;
+    const uint gk0 = wk_base + gid;
+    const uint gk1 = gk0 + 8u;
+    const uint k0_loc = warp_id * 16u + gid;
+    const uint k1_loc = k0_loc + 8u;
+    const uint2 qr0 = (gk0 < p.kv_len) ? tensa_sdpa_q_range(gk0, p) : make_uint2(0u, 0u);
+    const uint2 qr1 = (gk1 < p.kv_len) ? tensa_sdpa_q_range(gk1, p) : make_uint2(0u, 0u);
+
+    uint q_lo_blk = p.q_len;
+    uint q_hi_blk = 0u;
+    const uint k_end_blk = min(p.kv_len, k_start + BK);
+    for (uint kj = k_start; kj < k_end_blk; ++kj) {
+        uint2 qr = tensa_sdpa_q_range(kj, p);
+        q_lo_blk = min(q_lo_blk, qr.x);
+        q_hi_blk = max(q_hi_blk, qr.y);
+    }
+    const uint q_begin = (q_lo_blk < q_hi_blk) ? ((q_lo_blk / BQ) * BQ) : 0u;
+    const uint num_q_steps = (q_begin < q_hi_blk) ? ((q_hi_blk - q_begin + BQ - 1u) / BQ) : 0u;
+    // Stagger starting Q-tile across K-blocks in FullBidir mode to avoid atomicAdd collisions on dq_f32.
+    const uint step_off = (p.mask_mode == 0u && num_q_steps > 1u) ? ((tgid.y * 2u) % num_q_steps) : 0u;
+
+    // 39,680 B total SMEM for d128 (<= 48 KiB -> 2 CTAs/SM on SM80/SM89/SM90/SM120!).
+    __shared__ __align__(16) ushort sK[BK * D_PAD];
+    __shared__ __align__(16) ushort sQ[BQ * D_PAD];
+    __shared__ __align__(16) ushort sDO[BQ * D_PAD];
+    __shared__ __align__(16) ushort sDS[BQ * BK_PAD];
+    __shared__ __align__(16) float sLSE[BQ];
+    __shared__ __align__(16) float sDEL[BQ];
+
+    const bool vec8_kv = ((hd & 7u) == 0u)
+        && ((kv_inner & 7ull) == 0ull)
+        && ((reinterpret_cast<size_t>(k + kv_head_off) & 15u) == 0u);
+    train_fa2_load_tile_async<BK, MAX_D, D_PAD, 128u>(
+        sK, k + kv_head_off, k_start, p.kv_len, hd, kv_inner, tid, vec8_kv);
+    tensa_cp_async_commit();
+
+    // Load V tile into registers while sK streams into SMEM.
+    const bf16_t* v_src = v + kv_head_off;
+    uint v_frag[K_D_STEPS][4];
+    auto load_v2 = [&](uint gk, uint d) -> uint {
+        if (gk >= p.kv_len) return 0u;
+        const bf16_t* row = v_src + static_cast<ulong>(gk) * kv_inner;
+        if (d + 1u < hd && ((reinterpret_cast<size_t>(row + d) & 3u) == 0u)) {
+            return __ldg(reinterpret_cast<const uint*>(row + d));
+        }
+        const ushort lo = (d < hd) ? __ldg(row + d) : 0u;
+        const ushort hi = (d + 1u < hd) ? __ldg(row + d + 1u) : 0u;
+        return tensa_pack_bf16x2(lo, hi);
+    };
+#pragma unroll
+    for (uint dk = 0u; dk < K_D_STEPS; ++dk) {
+        const uint d0 = dk * 16u + tid4 * 2u;
+        const uint d1 = d0 + 8u;
+        v_frag[dk][0] = load_v2(gk0, d0);
+        v_frag[dk][1] = load_v2(gk1, d0);
+        v_frag[dk][2] = load_v2(gk0, d1);
+        v_frag[dk][3] = load_v2(gk1, d1);
+    }
+    tensa_cp_async_wait<0>();
+    __syncthreads();
+
+    float dk_acc[D_TILES][4];
+    float dv_acc[D_TILES][4];
+#pragma unroll
+    for (uint nt = 0u; nt < D_TILES; ++nt) {
+        dk_acc[nt][0] = 0.0f; dk_acc[nt][1] = 0.0f; dk_acc[nt][2] = 0.0f; dk_acc[nt][3] = 0.0f;
+        dv_acc[nt][0] = 0.0f; dv_acc[nt][1] = 0.0f; dv_acc[nt][2] = 0.0f; dv_acc[nt][3] = 0.0f;
+    }
+
+    const uint dq_q_base = (warp_id >> 1) * 16u;
+    const uint dq_d_base = (warp_id & 1u) * (MAX_D >> 1);
+    const ushort* sK_warp = sK + (warp_id * 16u + ldm_r16) * D_PAD + ldm4_c8;
+
+    const uint h_start = SPLIT_H ? tgid.z : (kvh * gqa);
+    const uint h_end = SPLIT_H ? (tgid.z + 1u) : (h_start + gqa);
+    for (uint h = h_start; h < h_end; ++h) {
+        if (num_q_steps == 0u) continue;
+        const ulong q_head_off = static_cast<ulong>(h) * hd;
+        const bool vec8_q = ((hd & 7u) == 0u)
+            && ((q_inner & 7ull) == 0ull)
+            && ((reinterpret_cast<size_t>(q + q_head_off) & 15u) == 0u)
+            && ((reinterpret_cast<size_t>(do_in + q_head_off) & 15u) == 0u);
+
+        auto prefetch_q_tile = [&](uint q0_t) {
+            train_fa2_load_tile_async<BQ, MAX_D, D_PAD, 128u>(
+                sDO, do_in + q_head_off, q0_t, q_hi_blk, hd, q_inner, tid, vec8_q);
+            train_fa2_load_tile_async<BQ, MAX_D, D_PAD, 128u>(
+                sQ, q + q_head_off, q0_t, q_hi_blk, hd, q_inner, tid, vec8_q);
+            tensa_cp_async_commit();
+            if (tid < BQ) {
+                const uint gq = q0_t + tid;
+                if (gq < q_hi_blk) {
+                    const ulong stat_idx = static_cast<ulong>(gq) * p.n_heads + h;
+                    sLSE[tid] = __ldg(lse_in + stat_idx) * LOG2E;
+                    sDEL[tid] = __ldg(delta_in + stat_idx);
+                } else {
+                    sLSE[tid] = INFINITY;
+                    sDEL[tid] = 0.0f;
+                }
+            }
+        };
+
+        const uint q0_first = q_begin + step_off * BQ;
+        prefetch_q_tile(q0_first);
+
+        for (uint step = 0u; step < num_q_steps; ++step) {
+            const uint q_step_idx = (step + step_off < num_q_steps) ? (step + step_off) : (step + step_off - num_q_steps);
+            const uint q0 = q_begin + q_step_idx * BQ;
+
+            tensa_cp_async_wait<0>();
+            __syncthreads();
+
+            float dp_acc[N_TILES][4];
+            float s_acc[N_TILES][4];
+#pragma unroll
+            for (uint ni = 0u; ni < N_TILES; ++ni) {
+                dp_acc[ni][0] = 0.0f; dp_acc[ni][1] = 0.0f; dp_acc[ni][2] = 0.0f; dp_acc[ni][3] = 0.0f;
+                s_acc[ni][0] = 0.0f; s_acc[ni][1] = 0.0f; s_acc[ni][2] = 0.0f; s_acc[ni][3] = 0.0f;
+            }
+#pragma unroll
+            for (uint dk = 0u; dk < K_D_STEPS; ++dk) {
+                const uint k_col = dk * 16u + ldm_sub * 8u;
+#pragma unroll
+                for (uint ni = 0u; ni < N_TILES; ++ni) {
+                    uint bf[2];
+                    tensa_ldmatrix_x2(bf, sDO + (ni * 8u + ldm_r8) * D_PAD + k_col);
+                    tensa_mma_m16n8k16_bf16(dp_acc[ni], v_frag[dk], bf, dp_acc[ni]);
+                }
+            }
+#pragma unroll
+            for (uint dk = 0u; dk < K_D_STEPS; ++dk) {
+                uint ka[4];
+                tensa_ldmatrix_x4(ka, sK_warp + dk * 16u);
+                const uint k_col = dk * 16u + ldm_sub * 8u;
+#pragma unroll
+                for (uint ni = 0u; ni < N_TILES; ++ni) {
+                    uint bf[2];
+                    tensa_ldmatrix_x2(bf, sQ + (ni * 8u + ldm_r8) * D_PAD + k_col);
+                    tensa_mma_m16n8k16_bf16(s_acc[ni], ka, bf, s_acc[ni]);
+                }
+            }
+
+            const bool full_valid = (q0 >= qr0.x && q0 + BQ <= qr0.y) && (q0 >= qr1.x && q0 + BQ <= qr1.y);
+            uint p_frag[K_STEPS][4];
+            uint ds_frag[K_STEPS][4];
+#pragma unroll
+            for (uint kt = 0u; kt < K_STEPS; ++kt) {
+                const uint n0 = kt * 2u;
+                const uint n1 = n0 + 1u;
+                const uint lq00 = n0 * 8u + tid4 * 2u;
+                const uint lq01 = lq00 + 1u;
+                const uint lq10 = n1 * 8u + tid4 * 2u;
+                const uint lq11 = lq10 + 1u;
+                const float l00 = sLSE[lq00];
+                const float l01 = sLSE[lq01];
+                const float l10 = sLSE[lq10];
+                const float l11 = sLSE[lq11];
+                const float d00 = sDEL[lq00];
+                const float d01 = sDEL[lq01];
+                const float d10 = sDEL[lq10];
+                const float d11 = sDEL[lq11];
+                float p00, p01, p10, p11, q00, q01, q10, q11;
+                if (full_valid) {
+                    p00 = train_fa2_exp2f(s_acc[n0][0] * scale_log2e - l00);
+                    p01 = train_fa2_exp2f(s_acc[n0][1] * scale_log2e - l01);
+                    p10 = train_fa2_exp2f(s_acc[n0][2] * scale_log2e - l00);
+                    p11 = train_fa2_exp2f(s_acc[n0][3] * scale_log2e - l01);
+                    q00 = train_fa2_exp2f(s_acc[n1][0] * scale_log2e - l10);
+                    q01 = train_fa2_exp2f(s_acc[n1][1] * scale_log2e - l11);
+                    q10 = train_fa2_exp2f(s_acc[n1][2] * scale_log2e - l10);
+                    q11 = train_fa2_exp2f(s_acc[n1][3] * scale_log2e - l11);
+                } else {
+                    const uint gq00 = q0 + lq00;
+                    const uint gq01 = q0 + lq01;
+                    const uint gq10 = q0 + lq10;
+                    const uint gq11 = q0 + lq11;
+                    p00 = (gq00 >= qr0.x && gq00 < qr0.y) ? train_fa2_exp2f(s_acc[n0][0] * scale_log2e - l00) : 0.0f;
+                    p01 = (gq01 >= qr0.x && gq01 < qr0.y) ? train_fa2_exp2f(s_acc[n0][1] * scale_log2e - l01) : 0.0f;
+                    p10 = (gq00 >= qr1.x && gq00 < qr1.y) ? train_fa2_exp2f(s_acc[n0][2] * scale_log2e - l00) : 0.0f;
+                    p11 = (gq01 >= qr1.x && gq01 < qr1.y) ? train_fa2_exp2f(s_acc[n0][3] * scale_log2e - l01) : 0.0f;
+                    q00 = (gq10 >= qr0.x && gq10 < qr0.y) ? train_fa2_exp2f(s_acc[n1][0] * scale_log2e - l10) : 0.0f;
+                    q01 = (gq11 >= qr0.x && gq11 < qr0.y) ? train_fa2_exp2f(s_acc[n1][1] * scale_log2e - l11) : 0.0f;
+                    q10 = (gq10 >= qr1.x && gq10 < qr1.y) ? train_fa2_exp2f(s_acc[n1][2] * scale_log2e - l10) : 0.0f;
+                    q11 = (gq11 >= qr1.x && gq11 < qr1.y) ? train_fa2_exp2f(s_acc[n1][3] * scale_log2e - l11) : 0.0f;
+                }
+                p_frag[kt][0] = tensa_f32x2_to_bf16x2(p00, p01);
+                p_frag[kt][1] = tensa_f32x2_to_bf16x2(p10, p11);
+                p_frag[kt][2] = tensa_f32x2_to_bf16x2(q00, q01);
+                p_frag[kt][3] = tensa_f32x2_to_bf16x2(q10, q11);
+
+                const uint ds0 = tensa_f32x2_to_bf16x2(p00 * (dp_acc[n0][0] - d00), p01 * (dp_acc[n0][1] - d01));
+                const uint ds1 = tensa_f32x2_to_bf16x2(p10 * (dp_acc[n0][2] - d00), p11 * (dp_acc[n0][3] - d01));
+                const uint ds2 = tensa_f32x2_to_bf16x2(q00 * (dp_acc[n1][0] - d10), q01 * (dp_acc[n1][1] - d11));
+                const uint ds3 = tensa_f32x2_to_bf16x2(q10 * (dp_acc[n1][2] - d10), q11 * (dp_acc[n1][3] - d11));
+                ds_frag[kt][0] = ds0;
+                ds_frag[kt][1] = ds1;
+                ds_frag[kt][2] = ds2;
+                ds_frag[kt][3] = ds3;
+
+                // Publish transposed dS[q_local, k_local] into SMEM for fused dQ = sDS @ sK.
+                sDS[lq00 * BK_PAD + k0_loc] = static_cast<ushort>(ds0 & 0xFFFFu);
+                sDS[lq01 * BK_PAD + k0_loc] = static_cast<ushort>(ds0 >> 16);
+                sDS[lq00 * BK_PAD + k1_loc] = static_cast<ushort>(ds1 & 0xFFFFu);
+                sDS[lq01 * BK_PAD + k1_loc] = static_cast<ushort>(ds1 >> 16);
+                sDS[lq10 * BK_PAD + k0_loc] = static_cast<ushort>(ds2 & 0xFFFFu);
+                sDS[lq11 * BK_PAD + k0_loc] = static_cast<ushort>(ds2 >> 16);
+                sDS[lq10 * BK_PAD + k1_loc] = static_cast<ushort>(ds3 & 0xFFFFu);
+                sDS[lq11 * BK_PAD + k1_loc] = static_cast<ushort>(ds3 >> 16);
+            }
+
+#pragma unroll
+            for (uint kt = 0u; kt < K_STEPS; ++kt) {
+                const uint row_idx = kt * 16u + ldm_r16;
+#pragma unroll
+                for (uint nt = 0u; nt < D_TILES; ++nt) {
+                    uint bf[2];
+                    tensa_ldmatrix_x2_trans(bf, sDO + row_idx * D_PAD + nt * 8u);
+                    tensa_mma_m16n8k16_bf16(dv_acc[nt], p_frag[kt], bf, dv_acc[nt]);
+                }
+            }
+#pragma unroll
+            for (uint kt = 0u; kt < K_STEPS; ++kt) {
+                const uint row_idx = kt * 16u + ldm_r16;
+#pragma unroll
+                for (uint nt = 0u; nt < D_TILES; ++nt) {
+                    uint bf[2];
+                    tensa_ldmatrix_x2_trans(bf, sQ + row_idx * D_PAD + nt * 8u);
+                    tensa_mma_m16n8k16_bf16(dk_acc[nt], ds_frag[kt], bf, dk_acc[nt]);
+                }
+            }
+
+            // Publish sDS across all 4 warps AND ensure sDO/sQ/sLSE/sDEL are completely consumed.
+            __syncthreads();
+
+            // Overlap NEXT tile's sDO/sQ cp.async DMA + sLSE/sDEL load behind dQ = sDS @ sK!
+            if (step + 1u < num_q_steps) {
+                const uint nxt_idx = (step + 1u + step_off < num_q_steps)
+                    ? (step + 1u + step_off)
+                    : (step + 1u + step_off - num_q_steps);
+                prefetch_q_tile(q_begin + nxt_idx * BQ);
+            }
+
+            // Fused 5th GEMM: dQ_tile[32, MAX_D] = sDS[32, 64] @ sK[64, MAX_D] (2x2 warp partition).
+            float dq_acc[DQ_D_TILES][4];
+#pragma unroll
+            for (uint nt = 0u; nt < DQ_D_TILES; ++nt) {
+                dq_acc[nt][0] = 0.0f; dq_acc[nt][1] = 0.0f; dq_acc[nt][2] = 0.0f; dq_acc[nt][3] = 0.0f;
+            }
+#pragma unroll
+            for (uint kt = 0u; kt < DQ_K_STEPS; ++kt) {
+                const uint k_sub = kt * 16u;
+                uint a_ds[4];
+                tensa_ldmatrix_x4(a_ds, sDS + (dq_q_base + ldm_r16) * BK_PAD + k_sub + ldm4_c8);
+#pragma unroll
+                for (uint nt = 0u; nt < DQ_D_TILES; ++nt) {
+                    uint b_k[2];
+                    tensa_ldmatrix_x2_trans(b_k, sK + (k_sub + ldm_r16) * D_PAD + dq_d_base + nt * 8u);
+                    tensa_mma_m16n8k16_bf16(dq_acc[nt], a_ds, b_k, dq_acc[nt]);
+                }
+            }
+
+            const uint dq_gq0 = q0 + dq_q_base + gid;
+            const uint dq_gq1 = dq_gq0 + 8u;
+            float* dq_base = dq_f32 + q_head_off;
+#pragma unroll
+            for (uint nt = 0u; nt < DQ_D_TILES; ++nt) {
+                const uint gd0 = dq_d_base + nt * 8u + tid4 * 2u;
+                const uint gd1 = gd0 + 1u;
+                if (dq_gq0 < q_hi_blk) {
+                    float* dqr = dq_base + static_cast<ulong>(dq_gq0) * q_inner;
+                    if (gd0 < hd) atomicAdd(dqr + gd0, dq_acc[nt][0] * p.scale);
+                    if (gd1 < hd) atomicAdd(dqr + gd1, dq_acc[nt][1] * p.scale);
+                }
+                if (dq_gq1 < q_hi_blk) {
+                    float* dqr = dq_base + static_cast<ulong>(dq_gq1) * q_inner;
+                    if (gd0 < hd) atomicAdd(dqr + gd0, dq_acc[nt][2] * p.scale);
+                    if (gd1 < hd) atomicAdd(dqr + gd1, dq_acc[nt][3] * p.scale);
+                }
+            }
+        }
+        if (h + 1u < h_end) {
+            __syncthreads();
+        }
+    }
+
+    float* dk_base = dk_f32 + kv_head_off;
+    float* dv_base = dv_f32 + kv_head_off;
+#pragma unroll
+    for (uint nt = 0u; nt < D_TILES; ++nt) {
+        const uint gd0 = nt * 8u + tid4 * 2u;
+        const uint gd1 = gd0 + 1u;
+        if (gk0 < p.kv_len) {
+            float* dkr = dk_base + static_cast<ulong>(gk0) * kv_inner;
+            float* dvr = dv_base + static_cast<ulong>(gk0) * kv_inner;
+            if constexpr (SPLIT_H) {
+                if (gd0 < hd) { atomicAdd(dkr + gd0, dk_acc[nt][0] * p.scale); atomicAdd(dvr + gd0, dv_acc[nt][0]); }
+                if (gd1 < hd) { atomicAdd(dkr + gd1, dk_acc[nt][1] * p.scale); atomicAdd(dvr + gd1, dv_acc[nt][1]); }
+            } else {
+                if (gd0 < hd) {
+                    float k0 = dk_acc[nt][0] * p.scale;
+                    float v0 = dv_acc[nt][0];
+                    dkr[gd0] = (p.accumulate_kv != 0u) ? (dkr[gd0] + k0) : k0;
+                    dvr[gd0] = (p.accumulate_kv != 0u) ? (dvr[gd0] + v0) : v0;
+                }
+                if (gd1 < hd) {
+                    float k1 = dk_acc[nt][1] * p.scale;
+                    float v1 = dv_acc[nt][1];
+                    dkr[gd1] = (p.accumulate_kv != 0u) ? (dkr[gd1] + k1) : k1;
+                    dvr[gd1] = (p.accumulate_kv != 0u) ? (dvr[gd1] + v1) : v1;
+                }
+            }
+        }
+        if (gk1 < p.kv_len) {
+            float* dkr = dk_base + static_cast<ulong>(gk1) * kv_inner;
+            float* dvr = dv_base + static_cast<ulong>(gk1) * kv_inner;
+            if constexpr (SPLIT_H) {
+                if (gd0 < hd) { atomicAdd(dkr + gd0, dk_acc[nt][2] * p.scale); atomicAdd(dvr + gd0, dv_acc[nt][2]); }
+                if (gd1 < hd) { atomicAdd(dkr + gd1, dk_acc[nt][3] * p.scale); atomicAdd(dvr + gd1, dv_acc[nt][3]); }
+            } else {
+                if (gd0 < hd) {
+                    float k2 = dk_acc[nt][2] * p.scale;
+                    float v2 = dv_acc[nt][2];
+                    dkr[gd0] = (p.accumulate_kv != 0u) ? (dkr[gd0] + k2) : k2;
+                    dvr[gd0] = (p.accumulate_kv != 0u) ? (dvr[gd0] + v2) : v2;
+                }
+                if (gd1 < hd) {
+                    float k3 = dk_acc[nt][3] * p.scale;
+                    float v3 = dv_acc[nt][3];
+                    dkr[gd1] = (p.accumulate_kv != 0u) ? (dkr[gd1] + k3) : k3;
+                    dvr[gd1] = (p.accumulate_kv != 0u) ? (dvr[gd1] + v3) : v3;
+                }
+            }
+        }
+    }
+}
 #endif
 
-TENSA_KERNEL_BOUNDS(256, 2) sdpa_fwd_causal_fa2_d64_bf16(
+// Fused pre-pass for single-pass 5-GEMM FA2 backward: computes `delta[q, h] = sum_d(O * dO)`
+// and zeroes `dq_f32[q, h, d]` in one coalesced memory sweep (4 warps/CTA, 1 warp per `(q, h)`).
+TENSA_KERNEL_BOUNDS(128, 4) sdpa_bwd_delta_zero_dq_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ o,
+    const bf16_t* __restrict__ do_in,
+    float* __restrict__ delta_out,
+    float* __restrict__ dq_f32,
+    const SdpaBwdParams p
+) {
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint tid = thread_index_in_threadgroup();
+    const uint warp_id = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint qi = tgid.y * 4u + warp_id;
+    const uint h = tgid.z;
+    if (qi >= p.q_len || h >= p.n_heads) return;
+
+    const uint hd = p.head_dim;
+    const ulong off = (static_cast<ulong>(qi) * p.n_heads + h) * hd;
+    const bf16_t* orow = o + off;
+    const bf16_t* dorow = do_in + off;
+    float* dqrow = dq_f32 + off;
+
+    float acc = 0.0f;
+    if (((hd & 3u) == 0u)
+        && ((reinterpret_cast<size_t>(orow) & 7u) == 0u)
+        && ((reinterpret_cast<size_t>(dorow) & 7u) == 0u)
+        && ((reinterpret_cast<size_t>(dqrow) & 15u) == 0u)) {
+        const uint hd4 = hd >> 2;
+        const uint2* o4 = reinterpret_cast<const uint2*>(orow);
+        const uint2* do4 = reinterpret_cast<const uint2*>(dorow);
+        float4* dq4 = reinterpret_cast<float4*>(dqrow);
+        const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (uint i = lane; i < hd4; i += 32u) {
+            const uint2 ov = __ldg(o4 + i);
+            const uint2 dv = __ldg(do4 + i);
+            dq4[i] = z4;
+            acc = fmaf(bf16_to_f32(static_cast<ushort>(ov.x & 0xFFFFu)), bf16_to_f32(static_cast<ushort>(dv.x & 0xFFFFu)), acc);
+            acc = fmaf(bf16_to_f32(static_cast<ushort>(ov.x >> 16)), bf16_to_f32(static_cast<ushort>(dv.x >> 16)), acc);
+            acc = fmaf(bf16_to_f32(static_cast<ushort>(ov.y & 0xFFFFu)), bf16_to_f32(static_cast<ushort>(dv.y & 0xFFFFu)), acc);
+            acc = fmaf(bf16_to_f32(static_cast<ushort>(ov.y >> 16)), bf16_to_f32(static_cast<ushort>(dv.y >> 16)), acc);
+        }
+    } else {
+        for (uint d = lane; d < hd; d += 32u) {
+            dqrow[d] = 0.0f;
+            acc = fmaf(bf16_to_f32(__ldg(orow + d)), bf16_to_f32(__ldg(dorow + d)), acc);
+        }
+    }
+    const float total = simd_sum(acc);
+    if (lane == 0u) {
+        delta_out[static_cast<ulong>(qi) * p.n_heads + h] = total;
+    }
+}
+
+// 128-bit `float4` -> 64-bit `uint2` vectorized FP32 -> BF16 cast for CUDA training.
+TENSA_KERNEL_BOUNDS(256, 4) f32_to_bf16_vec4(
+    TENSA_GRID_PARAM,
+    const float* __restrict__ src,
+    bf16_t* __restrict__ dst,
+    const uint count
+) {
+    const uint base = thread_position_in_grid().x << 2;
+    if (base >= count) return;
+    if (base + 4u <= count
+        && ((reinterpret_cast<size_t>(src) & 15u) == 0u)
+        && ((reinterpret_cast<size_t>(dst) & 7u) == 0u)) {
+        const float4 v = __ldg(reinterpret_cast<const float4*>(src + base));
+        uint2 out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        out.x = tensa_f32x2_to_bf16x2(v.x, v.y);
+        out.y = tensa_f32x2_to_bf16x2(v.z, v.w);
+#else
+        out.x = tensa_pack_bf16x2(f32_to_bf16(v.x), f32_to_bf16(v.y));
+        out.y = tensa_pack_bf16x2(f32_to_bf16(v.z), f32_to_bf16(v.w));
+#endif
+        *reinterpret_cast<uint2*>(dst + base) = out;
+    } else {
+        for (uint i = base; i < min(base + 4u, count); ++i) {
+            dst[i] = f32_to_bf16(__ldg(src + i));
+        }
+    }
+}
+
+TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_fused_fa2_d64_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k,
+    const bf16_t* __restrict__ v,
+    const bf16_t* __restrict__ do_in,
+    const float* __restrict__ lse_in,
+    const float* __restrict__ delta_in,
+    float* __restrict__ dq_f32,
+    float* __restrict__ dk_f32,
+    float* __restrict__ dv_f32,
+    const SdpaBwdParams p
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    train_sdpa_bwd_fused_fa2_impl<64u, false>(q, k, v, do_in, lse_in, delta_in, dq_f32, dk_f32, dv_f32, p, threadgroup_position_in_grid());
+#else
+    (void)q; (void)k; (void)v; (void)do_in; (void)lse_in; (void)delta_in; (void)dq_f32; (void)dk_f32; (void)dv_f32; (void)p;
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_fused_fa2_d128_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k,
+    const bf16_t* __restrict__ v,
+    const bf16_t* __restrict__ do_in,
+    const float* __restrict__ lse_in,
+    const float* __restrict__ delta_in,
+    float* __restrict__ dq_f32,
+    float* __restrict__ dk_f32,
+    float* __restrict__ dv_f32,
+    const SdpaBwdParams p
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    train_sdpa_bwd_fused_fa2_impl<128u, false>(q, k, v, do_in, lse_in, delta_in, dq_f32, dk_f32, dv_f32, p, threadgroup_position_in_grid());
+#else
+    (void)q; (void)k; (void)v; (void)do_in; (void)lse_in; (void)delta_in; (void)dq_f32; (void)dk_f32; (void)dv_f32; (void)p;
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_fused_fa2_d64_splith_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k,
+    const bf16_t* __restrict__ v,
+    const bf16_t* __restrict__ do_in,
+    const float* __restrict__ lse_in,
+    const float* __restrict__ delta_in,
+    float* __restrict__ dq_f32,
+    float* __restrict__ dk_f32,
+    float* __restrict__ dv_f32,
+    const SdpaBwdParams p
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    train_sdpa_bwd_fused_fa2_impl<64u, true>(q, k, v, do_in, lse_in, delta_in, dq_f32, dk_f32, dv_f32, p, threadgroup_position_in_grid());
+#else
+    (void)q; (void)k; (void)v; (void)do_in; (void)lse_in; (void)delta_in; (void)dq_f32; (void)dk_f32; (void)dv_f32; (void)p;
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_fused_fa2_d128_splith_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k,
+    const bf16_t* __restrict__ v,
+    const bf16_t* __restrict__ do_in,
+    const float* __restrict__ lse_in,
+    const float* __restrict__ delta_in,
+    float* __restrict__ dq_f32,
+    float* __restrict__ dk_f32,
+    float* __restrict__ dv_f32,
+    const SdpaBwdParams p
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    train_sdpa_bwd_fused_fa2_impl<128u, true>(q, k, v, do_in, lse_in, delta_in, dq_f32, dk_f32, dv_f32, p, threadgroup_position_in_grid());
+#else
+    (void)q; (void)k; (void)v; (void)do_in; (void)lse_in; (void)delta_in; (void)dq_f32; (void)dk_f32; (void)dv_f32; (void)p;
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) sdpa_fwd_causal_fa2_d64_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* __restrict__ q,
     const bf16_t* __restrict__ k,
@@ -4602,7 +5153,7 @@ TENSA_KERNEL_BOUNDS(256, 2) sdpa_fwd_causal_fa2_d64_bf16(
 #endif
 }
 
-TENSA_KERNEL_BOUNDS(256, 1) sdpa_fwd_causal_fa2_d128_bf16(
+TENSA_KERNEL_BOUNDS(128, 2) sdpa_fwd_causal_fa2_d128_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* __restrict__ q,
     const bf16_t* __restrict__ k,
@@ -4618,7 +5169,7 @@ TENSA_KERNEL_BOUNDS(256, 1) sdpa_fwd_causal_fa2_d128_bf16(
 #endif
 }
 
-TENSA_KERNEL_BOUNDS(256, 2) sdpa_bwd_dq_fa2_d64_bf16(
+TENSA_KERNEL_BOUNDS(128, 4) sdpa_bwd_dq_fa2_d64_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* __restrict__ q,
     const bf16_t* __restrict__ k,
@@ -4637,7 +5188,7 @@ TENSA_KERNEL_BOUNDS(256, 2) sdpa_bwd_dq_fa2_d64_bf16(
 #endif
 }
 
-TENSA_KERNEL_BOUNDS(256, 1) sdpa_bwd_dq_fa2_d128_bf16(
+TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dq_fa2_d128_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* __restrict__ q,
     const bf16_t* __restrict__ k,
@@ -4733,250 +5284,8 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dkv_fa2_d128_splith_bf16(
 }
 
 // ============================================================================
-// 11b. Fused Tensor Core Pass-1 Online-LSE for Apple CCE & Top-K KL Distillation
-//      Computes global `(row_max, row_sum, target_logit)` directly from `H @ W^T`
-//      in registers with ZERO `z_tile` HBM writes (`cp.async` double-buffered
-//      `BM=64, BN=64, BK=32`, 4 warps = 128 threads, 20 KiB SMEM = 4 CTAs/SM!).
+// 11b. Multi-Stream Split-V Online-LSE Reduction for Apple CCE
 // ============================================================================
-
-struct CceFusedLseParams {
-    uint rows;
-    uint vocab;
-    uint hidden_dim;
-    uint split_v;
-    float softcap;
-    float temperature;
-    uint has_targets;
-    uint _pad;
-};
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-template <uint ROWS, uint BK, uint K_PAD>
-static __device__ __forceinline__ void cce_load_k_tile_async(
-    ushort* smem,
-    const bf16_t* gmem,
-    uint row_start,
-    uint row_limit,
-    uint k0,
-    uint hidden_dim,
-    uint tid,
-    bool vec8_ok
-) {
-    if (vec8_ok) {
-        // 64 rows * (32 / 8) = 256 uint4s -> 2 cp.async.16 per thread (128 threads)
-        constexpr uint K8 = BK >> 3;
-        for (uint idx = tid; idx < ROWS * K8; idx += 128u) {
-            const uint lr = idx / K8;
-            const uint lk8 = idx - lr * K8;
-            const uint gr = row_start + lr;
-            const uint gk = k0 + (lk8 << 3);
-            ushort* dst = smem + lr * K_PAD + (lk8 << 3);
-            if (gr < row_limit && gk + 8u <= hidden_dim) {
-                tensa_cp_async_16(dst, gmem + static_cast<ulong>(gr) * hidden_dim + gk);
-            } else {
-                *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
-            }
-        }
-    } else {
-        for (uint idx = tid; idx < ROWS * BK; idx += 128u) {
-            const uint lr = idx / BK;
-            const uint lk = idx - lr * BK;
-            const uint gr = row_start + lr;
-            const uint gk = k0 + lk;
-            smem[lr * K_PAD + lk] = (gr < row_limit && gk < hidden_dim)
-                ? __ldg(gmem + static_cast<ulong>(gr) * hidden_dim + gk)
-                : 0u;
-        }
-    }
-}
-#endif
-
-TENSA_KERNEL_BOUNDS(128, 4) cce_fused_lse_fwd_bf16(
-    TENSA_GRID_PARAM,
-    const bf16_t* __restrict__ hidden,
-    const bf16_t* __restrict__ lm_head_w,
-    const uint* __restrict__ targets,
-    float* __restrict__ split_max_out,
-    float* __restrict__ split_sum_out,
-    float* __restrict__ target_logit_out,
-    const CceFusedLseParams p
-) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr uint BM = 64u;
-    constexpr uint BN = 64u;
-    constexpr uint BK = 32u;
-    constexpr uint K_PAD = 40u;
-    constexpr uint N_TILES = BN / 8u;
-    constexpr float LOG2E = 1.4426950408889634f;
-    constexpr float LN2 = 0.6931471805599453f;
-
-    const uint3 tgid = threadgroup_position_in_grid();
-    const uint sv = tgid.x;
-    const uint s_start = tgid.y * BM;
-    if (sv >= p.split_v || s_start >= p.rows) return;
-
-    const uint tid = thread_index_in_threadgroup();
-    const uint warp_id = tid >> 5;
-    const uint lane = tid & 31u;
-    const uint gid = lane >> 2;
-    const uint tid4 = lane & 3u;
-    const uint ldm_r8 = lane & 7u;
-    const uint ldm_sub = (lane >> 3) & 1u;
-    const uint ldm_r16 = lane & 15u;
-    const uint ldm4_c8 = (lane >> 4) * 8u;
-
-    const uint gr0 = s_start + warp_id * 16u + gid;
-    const uint gr1 = gr0 + 8u;
-    const uint tgt0 = (p.has_targets != 0u && gr0 < p.rows) ? __ldg(targets + gr0) : 0xFFFFFFFFu;
-    const uint tgt1 = (p.has_targets != 0u && gr1 < p.rows) ? __ldg(targets + gr1) : 0xFFFFFFFFu;
-
-    const uint v_per_split = (((p.vocab + p.split_v - 1u) / p.split_v) + 63u) & ~63u;
-    const uint v_begin = sv * v_per_split;
-    const uint v_end = min(p.vocab, v_begin + v_per_split);
-
-    const float inv_t = 1.0f / p.temperature;
-    const float inv_t_log2e = inv_t * LOG2E;
-    const bool vec8_ok = ((p.hidden_dim & 7u) == 0u)
-        && ((reinterpret_cast<size_t>(hidden) & 15u) == 0u)
-        && ((reinterpret_cast<size_t>(lm_head_w) & 15u) == 0u);
-
-    __shared__ __align__(16) ushort sH[2][BM * K_PAD];
-    __shared__ __align__(16) ushort sW[2][BN * K_PAD];
-
-    float m0 = -INFINITY;
-    float m1 = -INFINITY;
-    float l0 = 0.0f;
-    float l1 = 0.0f;
-
-    for (uint v0 = v_begin; v0 < v_end; v0 += BN) {
-        float z_acc[N_TILES][4];
-#pragma unroll
-        for (uint ni = 0u; ni < N_TILES; ++ni) {
-            z_acc[ni][0] = 0.0f; z_acc[ni][1] = 0.0f; z_acc[ni][2] = 0.0f; z_acc[ni][3] = 0.0f;
-        }
-
-        if (p.hidden_dim > 0u) {
-            cce_load_k_tile_async<BM, BK, K_PAD>(sH[0], hidden, s_start, p.rows, 0u, p.hidden_dim, tid, vec8_ok);
-            cce_load_k_tile_async<BN, BK, K_PAD>(sW[0], lm_head_w, v0, v_end, 0u, p.hidden_dim, tid, vec8_ok);
-            tensa_cp_async_commit();
-        }
-        uint stage = 0u;
-        for (uint k0 = 0u; k0 < p.hidden_dim; k0 += BK, stage ^= 1u) {
-            const uint cur = stage;
-            const uint nxt = stage ^ 1u;
-            tensa_cp_async_wait<0>();
-            __syncthreads();
-            if (k0 + BK < p.hidden_dim) {
-                cce_load_k_tile_async<BM, BK, K_PAD>(sH[nxt], hidden, s_start, p.rows, k0 + BK, p.hidden_dim, tid, vec8_ok);
-                cce_load_k_tile_async<BN, BK, K_PAD>(sW[nxt], lm_head_w, v0, v_end, k0 + BK, p.hidden_dim, tid, vec8_ok);
-                tensa_cp_async_commit();
-            }
-#pragma unroll
-            for (uint kk = 0u; kk < BK; kk += 16u) {
-                uint ha[4];
-                tensa_ldmatrix_x4(ha, sH[cur] + (warp_id * 16u + ldm_r16) * K_PAD + kk + ldm4_c8);
-                const uint k_col = kk + ldm_sub * 8u;
-#pragma unroll
-                for (uint ni = 0u; ni < N_TILES; ++ni) {
-                    uint wb[2];
-                    tensa_ldmatrix_x2(wb, sW[cur] + (ni * 8u + ldm_r8) * K_PAD + k_col);
-                    tensa_mma_m16n8k16_bf16(z_acc[ni], ha, wb, z_acc[ni]);
-                }
-            }
-        }
-        __syncthreads();
-
-        const bool full_v = (v0 + BN <= v_end);
-        float m0_blk = -INFINITY;
-        float m1_blk = -INFINITY;
-#pragma unroll
-        for (uint ni = 0u; ni < N_TILES; ++ni) {
-            const uint c0 = v0 + ni * 8u + tid4 * 2u;
-            const uint c1 = c0 + 1u;
-            float s00, s01, s10, s11;
-            if (p.softcap <= 0.0f) {
-                s00 = (full_v || c0 < v_end) ? (z_acc[ni][0] * inv_t_log2e) : -INFINITY;
-                s01 = (full_v || c1 < v_end) ? (z_acc[ni][1] * inv_t_log2e) : -INFINITY;
-                s10 = (full_v || c0 < v_end) ? (z_acc[ni][2] * inv_t_log2e) : -INFINITY;
-                s11 = (full_v || c1 < v_end) ? (z_acc[ni][3] * inv_t_log2e) : -INFINITY;
-                if (p.has_targets != 0u) {
-                    if (gr0 < p.rows) {
-                        if (c0 == tgt0) target_logit_out[gr0] = z_acc[ni][0] * inv_t;
-                        if (c1 == tgt0) target_logit_out[gr0] = z_acc[ni][1] * inv_t;
-                    }
-                    if (gr1 < p.rows) {
-                        if (c0 == tgt1) target_logit_out[gr1] = z_acc[ni][2] * inv_t;
-                        if (c1 == tgt1) target_logit_out[gr1] = z_acc[ni][3] * inv_t;
-                    }
-                }
-            } else {
-                const float n00 = (full_v || c0 < v_end) ? (tensa_apply_softcap(z_acc[ni][0], p.softcap) * inv_t) : -INFINITY;
-                const float n01 = (full_v || c1 < v_end) ? (tensa_apply_softcap(z_acc[ni][1], p.softcap) * inv_t) : -INFINITY;
-                const float n10 = (full_v || c0 < v_end) ? (tensa_apply_softcap(z_acc[ni][2], p.softcap) * inv_t) : -INFINITY;
-                const float n11 = (full_v || c1 < v_end) ? (tensa_apply_softcap(z_acc[ni][3], p.softcap) * inv_t) : -INFINITY;
-                if (p.has_targets != 0u) {
-                    if (gr0 < p.rows) {
-                        if (c0 == tgt0) target_logit_out[gr0] = n00;
-                        if (c1 == tgt0) target_logit_out[gr0] = n01;
-                    }
-                    if (gr1 < p.rows) {
-                        if (c0 == tgt1) target_logit_out[gr1] = n10;
-                        if (c1 == tgt1) target_logit_out[gr1] = n11;
-                    }
-                }
-                s00 = (full_v || c0 < v_end) ? (n00 * LOG2E) : -INFINITY;
-                s01 = (full_v || c1 < v_end) ? (n01 * LOG2E) : -INFINITY;
-                s10 = (full_v || c0 < v_end) ? (n10 * LOG2E) : -INFINITY;
-                s11 = (full_v || c1 < v_end) ? (n11 * LOG2E) : -INFINITY;
-            }
-            z_acc[ni][0] = s00; z_acc[ni][1] = s01; z_acc[ni][2] = s10; z_acc[ni][3] = s11;
-            m0_blk = fmaxf(m0_blk, fmaxf(s00, s01));
-            m1_blk = fmaxf(m1_blk, fmaxf(s10, s11));
-        }
-        m0_blk = fmaxf(m0_blk, __shfl_xor_sync(TENSA_FULL_MASK, m0_blk, 1));
-        m0_blk = fmaxf(m0_blk, __shfl_xor_sync(TENSA_FULL_MASK, m0_blk, 2));
-        m1_blk = fmaxf(m1_blk, __shfl_xor_sync(TENSA_FULL_MASK, m1_blk, 1));
-        m1_blk = fmaxf(m1_blk, __shfl_xor_sync(TENSA_FULL_MASK, m1_blk, 2));
-
-        const float m0_new = fmaxf(m0, m0_blk);
-        const float m1_new = fmaxf(m1, m1_blk);
-        l0 *= (m0 > -INFINITY && m0_new > -INFINITY) ? train_fa2_exp2f(m0 - m0_new) : 0.0f;
-        l1 *= (m1 > -INFINITY && m1_new > -INFINITY) ? train_fa2_exp2f(m1 - m1_new) : 0.0f;
-
-        float sum0 = 0.0f;
-        float sum1 = 0.0f;
-#pragma unroll
-        for (uint ni = 0u; ni < N_TILES; ++ni) {
-            sum0 += (m0_new > -INFINITY && z_acc[ni][0] > -INFINITY) ? train_fa2_exp2f(z_acc[ni][0] - m0_new) : 0.0f;
-            sum0 += (m0_new > -INFINITY && z_acc[ni][1] > -INFINITY) ? train_fa2_exp2f(z_acc[ni][1] - m0_new) : 0.0f;
-            sum1 += (m1_new > -INFINITY && z_acc[ni][2] > -INFINITY) ? train_fa2_exp2f(z_acc[ni][2] - m1_new) : 0.0f;
-            sum1 += (m1_new > -INFINITY && z_acc[ni][3] > -INFINITY) ? train_fa2_exp2f(z_acc[ni][3] - m1_new) : 0.0f;
-        }
-        sum0 += __shfl_xor_sync(TENSA_FULL_MASK, sum0, 1);
-        sum0 += __shfl_xor_sync(TENSA_FULL_MASK, sum0, 2);
-        sum1 += __shfl_xor_sync(TENSA_FULL_MASK, sum1, 1);
-        sum1 += __shfl_xor_sync(TENSA_FULL_MASK, sum1, 2);
-        m0 = m0_new;
-        m1 = m1_new;
-        l0 += sum0;
-        l1 += sum1;
-    }
-
-    if (tid4 == 0u) {
-        const ulong split_off = static_cast<ulong>(sv) * p.rows;
-        if (gr0 < p.rows) {
-            split_max_out[split_off + gr0] = (m0 > -INFINITY) ? (m0 * LN2) : -INFINITY;
-            split_sum_out[split_off + gr0] = l0;
-        }
-        if (gr1 < p.rows) {
-            split_max_out[split_off + gr1] = (m1 > -INFINITY) ? (m1 * LN2) : -INFINITY;
-            split_sum_out[split_off + gr1] = l1;
-        }
-    }
-#else
-    (void)hidden; (void)lm_head_w; (void)targets; (void)split_max_out; (void)split_sum_out; (void)target_logit_out; (void)p;
-#endif
-}
 
 TENSA_KERNEL_BOUNDS(256, 4) cce_lse_reduce_splits_f32(
     TENSA_GRID_PARAM,

@@ -23,9 +23,11 @@ use tensa_core::{
     StridedBmmDescriptor,
 };
 
-/// Workspace allocated once per `CublasLtFp8` handle for cuBLASLt heuristic algorithm search (32
-/// MiB).
-const CUBLASLT_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
+/// Per-stream cuBLASLt workspace slice size (16 MiB). Four isolated slices (`64 MiB` total) allow
+/// up to 4 concurrent streams / CUDA Graph branches to execute split-K cuBLASLt GEMMs in parallel
+/// without racing on shared workspace memory.
+const CUBLASLT_WORKSPACE_SLOTS: usize = 4;
+const CUBLASLT_WORKSPACE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum top-K heuristic tactics evaluated during one-time shape autotuning.
 const AUTOTUNE_TOP_K: usize = 8;
 /// Maximum temporary device slab size (256 MiB) allocated during one-time tactic benchmarking.
@@ -304,17 +306,19 @@ impl CublasLtFp8 {
         let autotune = compute_capability >= (8, 0) && cublaslt_autotune_enabled();
 
         let mut workspace_ptr: cu_sys::CUdeviceptr = 0;
-        // SAFETY: allocates a contiguous 32 MiB device workspace owned by `Self`.
+        let total_workspace_bytes = CUBLASLT_WORKSPACE_BYTES * CUBLASLT_WORKSPACE_SLOTS;
+        // SAFETY: allocates `CUBLASLT_WORKSPACE_SLOTS` contiguous 16 MiB device workspace slices
+        // owned by `Self`.
         #[allow(unsafe_code)]
         let alloc_st =
-            unsafe { cu_sys::cuMemAlloc_v2(&raw mut workspace_ptr, CUBLASLT_WORKSPACE_BYTES) };
+            unsafe { cu_sys::cuMemAlloc_v2(&raw mut workspace_ptr, total_workspace_bytes) };
         if alloc_st != cu_sys::CUresult::CUDA_SUCCESS {
             #[allow(unsafe_code)]
             unsafe {
                 let _ = sys::cublasLtDestroy(handle);
             }
             return Err(BackendError::CreationFailed(format!(
-                "cuMemAlloc_v2 for cublasLt workspace ({CUBLASLT_WORKSPACE_BYTES} B) failed: \
+                "cuMemAlloc_v2 for cublasLt workspace ({total_workspace_bytes} B) failed: \
                  {alloc_st:?}"
             )));
         }
@@ -837,6 +841,15 @@ impl CublasLtFp8 {
         }
     }
 
+    #[inline]
+    const fn workspace_slice(&self, ws_slot: usize) -> (*mut c_void, usize) {
+        let offset = (ws_slot % CUBLASLT_WORKSPACE_SLOTS) * self.workspace_bytes;
+        (
+            (self.workspace_ptr + offset as u64) as *mut c_void,
+            self.workspace_bytes,
+        )
+    }
+
     /// Executes a general row-major training/inference GEMM (`NT`, `NN`, or `TN`) for `BF16`,
     /// `F16`, or `F32` inputs and `BF16`/`F16`/`F32` outputs with arbitrary `alpha`/`beta` and
     /// optional fused bias epilogue (`clade:DES-497`, M0-PR3).
@@ -844,6 +857,7 @@ impl CublasLtFp8 {
     pub(crate) fn gemm_general(
         &mut self,
         stream: &CudaStream,
+        ws_slot: usize,
         a_ptr: cu_sys::CUdeviceptr,
         b_ptr: cu_sys::CUdeviceptr,
         a_scale_ptr: Option<cu_sys::CUdeviceptr>,
@@ -1347,6 +1361,7 @@ impl CublasLtFp8 {
 
             let host_alpha: f32 = desc.alpha;
             let host_beta: f32 = desc.beta;
+            let (ws_ptr, ws_bytes) = self.workspace_slice(ws_slot);
             check(
                 "Matmul",
                 sys::cublasLtMatmul(
@@ -1363,8 +1378,8 @@ impl CublasLtFp8 {
                     c_ptr as *mut c_void,
                     plan.d_desc,
                     &raw const plan.algo,
-                    self.workspace_ptr as *mut c_void,
-                    self.workspace_bytes,
+                    ws_ptr,
+                    ws_bytes,
                     stream.cu_stream().cast(),
                 ),
             )?;
@@ -1382,6 +1397,7 @@ impl CublasLtFp8 {
     pub(crate) fn strided_bmm_f32(
         &mut self,
         stream: &CudaStream,
+        ws_slot: usize,
         a_ptr: cu_sys::CUdeviceptr,
         b_ptr: cu_sys::CUdeviceptr,
         c_ptr: cu_sys::CUdeviceptr,
@@ -1669,7 +1685,7 @@ impl CublasLtFp8 {
                         c_p as *mut c_void,
                         plan.d_desc,
                         &raw const plan.algo,
-                        self.workspace_ptr as *mut c_void,
+                        self.workspace_slice(ws_slot).0,
                         self.workspace_bytes,
                         stream.cu_stream().cast(),
                     ),
@@ -1688,6 +1704,7 @@ impl CublasLtFp8 {
     pub(crate) fn fp8_gemm_ex(
         &mut self,
         stream: &CudaStream,
+        ws_slot: usize,
         a_ptr: cu_sys::CUdeviceptr,
         b_ptr: cu_sys::CUdeviceptr,
         a_scale_ptr: cu_sys::CUdeviceptr,
@@ -2028,6 +2045,7 @@ impl CublasLtFp8 {
 
             let host_alpha: f32 = base.alpha;
             let host_beta: f32 = base.beta;
+            let (ws_ptr, ws_bytes) = self.workspace_slice(ws_slot);
             check(
                 "Matmul",
                 sys::cublasLtMatmul(
@@ -2044,8 +2062,8 @@ impl CublasLtFp8 {
                     c_ptr as *mut c_void,
                     plan.d_desc,
                     &raw const plan.algo,
-                    self.workspace_ptr as *mut c_void,
-                    self.workspace_bytes,
+                    ws_ptr,
+                    ws_bytes,
                     stream.cu_stream().cast(),
                 ),
             )?;

@@ -548,6 +548,9 @@ fn run_suite<B: Backend + TrainBackend>(
         let dq = backend
             .alloc_buffer(s * nh * hd * 2, Placement::Device)
             .unwrap();
+        let dq_f32 = backend
+            .alloc_buffer(s * nh * hd * 4, Placement::Device)
+            .unwrap();
         let dk = backend
             .alloc_buffer(s * kvh * hd * 4, Placement::Device)
             .unwrap();
@@ -606,7 +609,7 @@ fn run_suite<B: Backend + TrainBackend>(
         );
 
         let us_fa_bwd = measure_batch(backend, 3, iters, |batch| {
-            train_ops.sdpa_bwd_dq_lse_bf16(
+            train_ops.sdpa_bwd_bf16(
                 batch,
                 q.view(),
                 k.view(),
@@ -614,17 +617,7 @@ fn run_suite<B: Backend + TrainBackend>(
                 o.view(),
                 do_in.view(),
                 dq.view(),
-                lse.view(),
-                delta.view(),
-                &bwd_p,
-            )?;
-            batch.barrier()?;
-            train_ops.sdpa_bwd_dkv_bf16(
-                batch,
-                q.view(),
-                k.view(),
-                v.view(),
-                do_in.view(),
+                Some(dq_f32.view()),
                 lse.view(),
                 delta.view(),
                 dk.view(),
@@ -1959,6 +1952,7 @@ fn run_suite<B: Backend + TrainBackend>(
         let d_norm2 = backend.alloc_buffer(s * d * 2, Placement::Device).unwrap();
         let d_attn_o = backend.alloc_buffer(s * d * 2, Placement::Device).unwrap();
         let d_q = backend.alloc_buffer(s * d * 2, Placement::Device).unwrap();
+        let d_q_f32 = backend.alloc_buffer(s * d * 4, Placement::Device).unwrap();
         let d_k = backend
             .alloc_buffer(s * kv_d * 4, Placement::Device)
             .unwrap();
@@ -2039,6 +2033,7 @@ fn run_suite<B: Backend + TrainBackend>(
             // Forward
             train_ops.rmsnorm_bf16(b, x.view(), w_norm1.view(), norm1.view(), s, d, 1e-6)?;
             b.barrier()?;
+            b.parallel_branch_begin()?;
             train_ops.bf16_gemm_nt(
                 b,
                 norm1.view(),
@@ -2051,6 +2046,7 @@ fn run_suite<B: Backend + TrainBackend>(
                 d,
                 is_cuda,
             )?;
+            b.parallel_branch_next()?;
             train_ops.bf16_gemm_nt(
                 b,
                 norm1.view(),
@@ -2063,6 +2059,7 @@ fn run_suite<B: Backend + TrainBackend>(
                 d,
                 is_cuda,
             )?;
+            b.parallel_branch_next()?;
             train_ops.bf16_gemm_nt(
                 b,
                 norm1.view(),
@@ -2075,7 +2072,7 @@ fn run_suite<B: Backend + TrainBackend>(
                 d,
                 is_cuda,
             )?;
-            b.barrier()?;
+            b.parallel_branch_join()?;
             train_ops.sdpa_fwd_causal_bf16(
                 b,
                 q.view(),
@@ -2142,7 +2139,8 @@ fn run_suite<B: Backend + TrainBackend>(
             b.barrier()?;
             train_ops.add_scaled_bf16(b, proj_o.view(), mlp_o.view(), mlp_o.view(), 1.0, s * d)?;
             b.barrier()?;
-            // Backward
+            // Backward: concurrent dX || dW streams + single-pass 5-GEMM FA2 backward
+            b.parallel_branch_begin()?;
             train_ops.bf16_gemm_nn(
                 b,
                 dy.view(),
@@ -2155,6 +2153,7 @@ fn run_suite<B: Backend + TrainBackend>(
                 0.0,
                 false,
             )?;
+            b.parallel_branch_next()?;
             train_ops.bf16_gemm_tn_f32(
                 b,
                 swi.view(),
@@ -2167,9 +2166,10 @@ fn run_suite<B: Backend + TrainBackend>(
                 0.0,
                 false,
             )?;
-            b.barrier()?;
+            b.parallel_branch_join()?;
             train_ops.swiglu_split_bwd_bf16(b, gu.view(), d_swi.view(), d_gu.view(), s, inter)?;
             b.barrier()?;
+            b.parallel_branch_begin()?;
             train_ops.bf16_gemm_nn(
                 b,
                 d_gu.view(),
@@ -2182,6 +2182,7 @@ fn run_suite<B: Backend + TrainBackend>(
                 0.0,
                 false,
             )?;
+            b.parallel_branch_next()?;
             train_ops.bf16_gemm_tn_f32(
                 b,
                 norm2.view(),
@@ -2194,7 +2195,7 @@ fn run_suite<B: Backend + TrainBackend>(
                 0.0,
                 false,
             )?;
-            b.barrier()?;
+            b.parallel_branch_join()?;
             train_ops.rmsnorm_bwd_bf16(
                 b,
                 proj_o.view(),
@@ -2210,6 +2211,7 @@ fn run_suite<B: Backend + TrainBackend>(
             b.barrier()?;
             train_ops.add_scaled_bf16(b, d_norm2.view(), dy.view(), d_norm2.view(), 1.0, s * d)?;
             b.barrier()?;
+            b.parallel_branch_begin()?;
             train_ops.bf16_gemm_nn(
                 b,
                 d_norm2.view(),
@@ -2222,6 +2224,7 @@ fn run_suite<B: Backend + TrainBackend>(
                 0.0,
                 false,
             )?;
+            b.parallel_branch_next()?;
             train_ops.bf16_gemm_tn_f32(
                 b,
                 attn_o.view(),
@@ -2234,8 +2237,8 @@ fn run_suite<B: Backend + TrainBackend>(
                 0.0,
                 false,
             )?;
-            b.barrier()?;
-            train_ops.sdpa_bwd_dq_lse_bf16(
+            b.parallel_branch_join()?;
+            train_ops.sdpa_bwd_bf16(
                 b,
                 q.view(),
                 k.view(),
@@ -2243,17 +2246,7 @@ fn run_suite<B: Backend + TrainBackend>(
                 attn_o.view(),
                 d_attn_o.view(),
                 d_q.view(),
-                lse.view(),
-                delta.view(),
-                &bwd_sdpa,
-            )?;
-            b.barrier()?;
-            train_ops.sdpa_bwd_dkv_bf16(
-                b,
-                q.view(),
-                k.view(),
-                v.view(),
-                d_attn_o.view(),
+                Some(d_q_f32.view()),
                 lse.view(),
                 delta.view(),
                 d_k.view(),
@@ -2261,6 +2254,8 @@ fn run_suite<B: Backend + TrainBackend>(
                 &bwd_sdpa,
             )?;
             b.barrier()?;
+            // Overlap `d_norm1 || dw_q || Zero-Sync AdamW(dw_dn)` (dw_dn already finalized!)
+            b.parallel_branch_begin()?;
             train_ops.bf16_gemm_nn(
                 b,
                 d_q.view(),
@@ -2273,6 +2268,7 @@ fn run_suite<B: Backend + TrainBackend>(
                 0.0,
                 false,
             )?;
+            b.parallel_branch_next()?;
             train_ops.bf16_gemm_tn_f32(
                 b,
                 norm1.view(),
@@ -2285,7 +2281,24 @@ fn run_suite<B: Backend + TrainBackend>(
                 0.0,
                 false,
             )?;
-            b.barrier()?;
+            b.parallel_branch_next()?;
+            optim_ops.advance_adamw_step_guarded_f32(
+                b,
+                ctrl.view(),
+                step_buf.view(),
+                0.9,
+                0.999,
+            )?;
+            optim_ops.adamw_fp32_guarded_f32(
+                b,
+                p_f32.view(),
+                dw_dn.view(),
+                m_f32.view(),
+                v_f32.view(),
+                ctrl.view(),
+                &adamw_p,
+            )?;
+            b.parallel_branch_join()?;
             train_ops.rmsnorm_bwd_bf16(
                 b,
                 x.view(),
@@ -2297,25 +2310,6 @@ fn run_suite<B: Backend + TrainBackend>(
                 true,
                 1e-6,
                 0.0,
-            )?;
-            b.barrier()?;
-            // Zero-Sync Optimizer Step
-            optim_ops.advance_adamw_step_guarded_f32(
-                b,
-                ctrl.view(),
-                step_buf.view(),
-                0.9,
-                0.999,
-            )?;
-            b.barrier()?;
-            optim_ops.adamw_fp32_guarded_f32(
-                b,
-                p_f32.view(),
-                dw_dn.view(),
-                m_f32.view(),
-                v_f32.view(),
-                ctrl.view(),
-                &adamw_p,
             )
         };
 

@@ -72,6 +72,7 @@ pub(crate) struct StreamBatchKey {
     pub(crate) param_offsets: Vec<usize>,
     pub(crate) args: Vec<u64>,
     pub(crate) blas_ops: Vec<BlasOpKey>,
+    pub(crate) stream_events: Vec<(usize, usize, DagEvent)>,
 }
 
 impl StreamBatchKey {
@@ -80,6 +81,7 @@ impl StreamBatchKey {
         param_offsets: &[usize],
         args: &[u64],
         blas_ops: &[BlasOpKey],
+        stream_events: &[(usize, usize, DagEvent)],
     ) -> u64 {
         let mut h = DefaultHasher::new();
         launches.len().hash(&mut h);
@@ -89,6 +91,7 @@ impl StreamBatchKey {
             (l.function as usize, l.grid, l.block, l.params.clone()).hash(&mut h);
         }
         blas_ops.hash(&mut h);
+        stream_events.hash(&mut h);
         h.finish()
     }
 
@@ -99,12 +102,14 @@ impl StreamBatchKey {
         param_offsets: &[usize],
         args: &[u64],
         blas_ops: &[BlasOpKey],
+        stream_events: &[(usize, usize, DagEvent)],
     ) -> bool {
         self.hash == hash
             && self.launches == launches
             && self.param_offsets == param_offsets
             && self.args == args
             && self.blas_ops == blas_ops
+            && self.stream_events == stream_events
     }
 }
 
@@ -511,6 +516,7 @@ impl GraphCache {
     /// Checks whether a batch containing `cuBLASLt` ops (or > `MAX_GRAPH_LAUNCHES` launches)
     /// matches a cached stream-captured graph and replays it, or requests capture on the 2nd
     /// exact sighting.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_stream_graph(
         &mut self,
         hash: u64,
@@ -518,6 +524,7 @@ impl GraphCache {
         param_offsets: &[usize],
         args: &[u64],
         blas_ops: &[BlasOpKey],
+        stream_events: &[(usize, usize, DagEvent)],
         stream: sys::CUstream,
     ) -> Result<StreamGraphAction> {
         let total_ops = launches.len().saturating_add(blas_ops.len());
@@ -527,11 +534,10 @@ impl GraphCache {
         {
             return Ok(StreamGraphAction::RunEager);
         }
-        if let Some(index) = self
-            .stream_entries
-            .iter()
-            .rposition(|e| e.key.matches(hash, launches, param_offsets, args, blas_ops))
-        {
+        if let Some(index) = self.stream_entries.iter().rposition(|e| {
+            e.key
+                .matches(hash, launches, param_offsets, args, blas_ops, stream_events)
+        }) {
             let entry = self.stream_entries.remove(index);
             // SAFETY: `entry.exec` is live and `stream` belongs to its context.
             #[allow(unsafe_code)]

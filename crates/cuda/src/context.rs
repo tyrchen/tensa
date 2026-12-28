@@ -645,6 +645,79 @@ impl Drop for CompletionEventPool {
     }
 }
 
+/// Auxiliary CUDA streams and lightweight non-timing events enabling true multi-stream
+/// fork/join concurrency (`parallel_branch_begin` / `next` / `join`) for both eager submission
+/// and CUDA Graph stream capture (including concurrent `cuBLASLt` GEMMs).
+pub(crate) struct BranchStreams {
+    ctx: Arc<DriverContext>,
+    pub(crate) aux: [Arc<CudaStream>; 3],
+    pub(crate) fork_event: sys::CUevent,
+    pub(crate) join_events: [sys::CUevent; 3],
+}
+
+// SAFETY: `CUstream` / `CUevent` handles belong to `ctx` and are used only on the single owning
+// `CommandBatch::submit_eager` stream submission path.
+#[allow(unsafe_code)]
+unsafe impl Send for BranchStreams {}
+#[allow(unsafe_code)]
+unsafe impl Sync for BranchStreams {}
+
+impl BranchStreams {
+    fn new(ctx: Arc<DriverContext>) -> Result<Self> {
+        let aux = [
+            ctx.new_stream().map_err(creation("cuStreamCreate(aux0)"))?,
+            ctx.new_stream().map_err(creation("cuStreamCreate(aux1)"))?,
+            ctx.new_stream().map_err(creation("cuStreamCreate(aux2)"))?,
+        ];
+        let flags = sys::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32;
+        let mut fork_event = std::ptr::null_mut();
+        let mut join_events = [std::ptr::null_mut(); 3];
+        #[allow(unsafe_code)]
+        unsafe {
+            sys::cuEventCreate(&raw mut fork_event, flags)
+                .result()
+                .map_err(creation("cuEventCreate(fork)"))?;
+            for ev in &mut join_events {
+                if let Err(err) = sys::cuEventCreate(ev, flags).result() {
+                    let _ = sys::cuEventDestroy_v2(fork_event);
+                    for prev in &join_events {
+                        if !prev.is_null() {
+                            let _ = sys::cuEventDestroy_v2(*prev);
+                        }
+                    }
+                    return Err(creation("cuEventCreate(join)")(err));
+                }
+            }
+        }
+        Ok(Self {
+            ctx,
+            aux,
+            fork_event,
+            join_events,
+        })
+    }
+}
+
+impl Drop for BranchStreams {
+    fn drop(&mut self) {
+        if self.ctx.bind_to_thread().is_ok() {
+            #[allow(unsafe_code)]
+            unsafe {
+                if !self.fork_event.is_null() {
+                    let _ = sys::cuEventDestroy_v2(self.fork_event);
+                    self.fork_event = std::ptr::null_mut();
+                }
+                for ev in &mut self.join_events {
+                    if !ev.is_null() {
+                        let _ = sys::cuEventDestroy_v2(*ev);
+                        *ev = std::ptr::null_mut();
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Shared NVIDIA CUDA execution context: compute stream, dedicated async transfer stream,
 /// `cuBLASLt` Tensor Core handle, pinned H2D staging ring, and CUDA graph cache.
 pub struct CudaContext {
@@ -657,6 +730,7 @@ pub struct CudaContext {
     cublaslt: Arc<Mutex<Option<CublasLtFp8>>>,
     pinned_ring: Mutex<PinnedStagingRing>,
     sync_events: StreamSyncEvents,
+    branch_streams: Arc<BranchStreams>,
     ctx: Arc<DriverContext>,
     stream: Arc<CudaStream>,
     transfer_stream: Arc<CudaStream>,
@@ -773,6 +847,7 @@ impl CudaContext {
             Err(_) => compute_capability.0 >= 8,
         };
         let sync_events = StreamSyncEvents::new(Arc::clone(&ctx))?;
+        let branch_streams = Arc::new(BranchStreams::new(Arc::clone(&ctx))?);
         let pinned_ring = Mutex::new(PinnedStagingRing::empty(Arc::clone(&ctx)));
         Ok(Self {
             graphs: Arc::new(Mutex::new(GraphCache::new(
@@ -786,6 +861,7 @@ impl CudaContext {
             cublaslt: Arc::new(Mutex::new(None)),
             pinned_ring,
             sync_events,
+            branch_streams,
             ctx,
             stream,
             transfer_stream,
@@ -1062,6 +1138,7 @@ impl CudaContext {
         };
         handle.gemm_general(
             &self.stream,
+            0,
             a.device_ptr(),
             b.device_ptr(),
             None,
@@ -2012,6 +2089,7 @@ impl Backend for CudaContext {
     fn begin(&self, opts: BatchOptions) -> Result<CommandBatch> {
         Ok(CommandBatch::new(
             Arc::clone(&self.stream),
+            Arc::clone(&self.branch_streams),
             Arc::clone(&self.graphs),
             Arc::clone(&self.step_capturing),
             Arc::clone(&self.batch_pool),

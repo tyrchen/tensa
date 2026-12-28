@@ -343,6 +343,112 @@ fn run_distill_parity<B: TrainBackend>(dev: &Arc<B>) -> Result<()> {
         assert!(cosine_sim(&got_dw2, &ref_dw_f32) >= 0.9999);
     }
 
+    // 2c. Verify 4-stream parallel Pass-1 + 3-stream ping-pong Pass-2 (`S=256, D=64, V=4113`)
+    // against small sequential scratchpad (`chunk_s=64, chunk_v=256`).
+    {
+        let sm = 256_usize;
+        let dm = 64_usize;
+        let vm = 4113_usize;
+        let km = 16_usize;
+        let hm: Vec<f32> = det_vec(301, sm * dm, 0.5)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+        let wm: Vec<f32> = det_vec(302, vm * dm, 0.4)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+        let tids_m: Vec<u32> = (0..sm * km).map(|i| ((i * 257 + 7) % vm) as u32).collect();
+        let tprobs_m = vec![1.0_f32 / (km as f32); sm * km];
+        let rw_m: Vec<f32> = (0..sm)
+            .map(|r| if r % 41 == 0 { 0.0 } else { 1.0 / (sm as f32) })
+            .collect();
+        let hm_b = upload_bf16(dev.as_ref(), &hm)?;
+        let wm_b = upload_bf16(dev.as_ref(), &wm)?;
+        let tid_b = upload_u32(dev.as_ref(), &tids_m)?;
+        let tp_b = upload_f32(dev.as_ref(), &tprobs_m)?;
+        let rw_b = upload_f32(dev.as_ref(), &rw_m)?;
+
+        let ref_dh = dev.alloc_zeroed_buffer(sm * dm * 2, Placement::Device)?;
+        let ref_dw = dev.alloc_zeroed_buffer(vm * dm * 4, Placement::Device)?;
+        let ref_loss = dev.alloc_zeroed_buffer(sm * 4, Placement::Device)?;
+        let got_dh = dev.alloc_zeroed_buffer(sm * dm * 2, Placement::Device)?;
+        let got_dw = dev.alloc_zeroed_buffer(vm * dm * 4, Placement::Device)?;
+        let got_loss = dev.alloc_zeroed_buffer(sm * 4, Placement::Device)?;
+
+        let small_cce = CceScratch::allocate(dev.as_ref(), 64, 256)?;
+        let small_dist = DistillScratch::allocate(dev.as_ref(), 64)?;
+        let kl_m = ChunkedKlParams {
+            seq_len: sm,
+            vocab: vm,
+            hidden_dim: dm,
+            top_k: km,
+            temperature: 2.0,
+            softcap: 0.0,
+            scale_by_t2: true,
+            accumulate_d_hidden: false,
+        };
+
+        let mut b_ref = dev.begin_batch()?;
+        distill_ops.chunked_topk_kl_bwd_bf16_ex(
+            &train_ops,
+            &mut b_ref,
+            &hm_b,
+            &wm_b,
+            &tid_b,
+            &tp_b,
+            &rw_b,
+            None,
+            &ref_dh,
+            Some(&ref_dw),
+            &ref_loss,
+            &small_cce,
+            &small_dist,
+            &kl_m,
+            false,
+        )?;
+        b_ref.commit_and_wait()?;
+
+        let mut b_got = dev.begin_batch()?;
+        distill_ops.chunked_topk_kl_bwd_bf16_ex(
+            &train_ops,
+            &mut b_got,
+            &hm_b,
+            &wm_b,
+            &tid_b,
+            &tp_b,
+            &rw_b,
+            None,
+            &got_dh,
+            Some(&got_dw),
+            &got_loss,
+            &default_cce,
+            &default_dist,
+            &kl_m,
+            false,
+        )?;
+        b_got.commit_and_wait()?;
+
+        let rl = read_f32(dev.as_ref(), &ref_loss, sm)?;
+        let gl = read_f32(dev.as_ref(), &got_loss, sm)?;
+        let rdh = read_bf16_as_f32(dev.as_ref(), &ref_dh, sm * dm)?;
+        let gdh = read_bf16_as_f32(dev.as_ref(), &got_dh, sm * dm)?;
+        let rdw = read_f32(dev.as_ref(), &ref_dw, vm * dm)?;
+        let gdw = read_f32(dev.as_ref(), &got_dw, vm * dm)?;
+        assert!(
+            cosine_sim(&gl, &rl) >= 0.9999,
+            "distill multistream loss mismatch"
+        );
+        assert!(
+            cosine_sim(&gdh, &rdh) >= 0.9995,
+            "distill multistream dH mismatch"
+        );
+        assert!(
+            cosine_sim(&gdw, &rdw) >= 0.9995,
+            "distill multistream dW mismatch"
+        );
+    }
+
     // 3. Verify AudioTowerBwdOps::conv_reorder_{fwd,bwd}_bf16 exact linear adjoint & roundtrip
     let tower_ops = dev.load_audio_tower_bwd_ops()?;
     let (b_c, f_c, t_c, c_c) = (2_usize, 5, 7, 11);
