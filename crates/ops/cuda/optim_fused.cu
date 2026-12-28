@@ -1,8 +1,8 @@
 // Zero-sync device-side gradient norm/inf check, gradient clipping, and guarded FP32/Q8 AdamW
 // NVIDIA CUDA kernels (`clade:DES-545` §2.3 #6, `clade:PLAN-125` PR-1.2).
 //
-// 1:1 ABI and mathematical parity with `crates/ops/shaders/optim_fused.metal` and
-// `crates/ops/src/cpu_optim_fused.rs`.
+// Roofline-optimized with 128-bit `float4` coalesced loads/stores across `grad_norm_sq_and_inf`,
+// `scale_grad_guarded`, and `adamw_fp32_guarded` for full Blackwell HBM bandwidth utilization.
 
 #include "common.cuh"
 
@@ -69,7 +69,7 @@ TENSA_KERNEL_BOUNDS(256, 4) grad_norm_sq_and_inf_f32(
     if (vec_count > 0u) {
         const float4* __restrict__ grad4 = reinterpret_cast<const float4*>(grad);
         for (uint i = tg_id * 256u + tid; i < vec_count; i += stride) {
-            float4 v = grad4[i];
+            float4 v = __ldg(grad4 + i);
             if (isfinite(v.x) && isfinite(v.y) && isfinite(v.z) && isfinite(v.w)) {
                 local_sum = fmaf(v.x, v.x, local_sum);
                 local_sum = fmaf(v.y, v.y, local_sum);
@@ -87,7 +87,7 @@ TENSA_KERNEL_BOUNDS(256, 4) grad_norm_sq_and_inf_f32(
     }
     const uint tail_start = vec_count << 2;
     for (uint i = tail_start + tg_id * 256u + tid; i < p.count; i += stride) {
-        float v = grad[i];
+        float v = __ldg(grad + i);
         if (isfinite(v)) {
             local_sum = fmaf(v, v, local_sum);
         } else if (isnan(v)) {
@@ -159,19 +159,33 @@ TENSA_KERNEL_BOUNDS(32, 1) finalize_clip_and_guard_f32(
     ctrl[1] = 0u;
 }
 
+// 128-bit `float4` vectorized gradient scaling.
 TENSA_KERNEL_BOUNDS(256, 4) scale_grad_guarded_f32(
     TENSA_GRID_PARAM,
     float* __restrict__ grad,
     const uint* __restrict__ ctrl,
     const OptimScaleParams p
 ) {
-    const uint gid = thread_position_in_grid().x;
-    if (gid >= p.count || ctrl[1] != 0u) {
+    if (__ldg(ctrl + 1) != 0u) {
         return;
     }
-    float scale = __uint_as_float(ctrl[0]);
-    if (scale != 1.0f) {
-        grad[gid] *= scale;
+    const float scale = __uint_as_float(__ldg(ctrl));
+    if (scale == 1.0f) {
+        return;
+    }
+    const uint base = thread_position_in_grid().x << 2;
+    if (base >= p.count) return;
+    if (base + 4u <= p.count && ((reinterpret_cast<unsigned long long>(grad) & 15ull) == 0ull)) {
+        float4 g = *reinterpret_cast<const float4*>(grad + base);
+        g.x *= scale;
+        g.y *= scale;
+        g.z *= scale;
+        g.w *= scale;
+        *reinterpret_cast<float4*>(grad + base) = g;
+    } else {
+        for (uint i = base; i < min(base + 4u, p.count); ++i) {
+            grad[i] *= scale;
+        }
     }
 }
 
@@ -196,6 +210,30 @@ TENSA_KERNEL_BOUNDS(32, 1) advance_adamw_step_guarded_f32(
     ctrl[3] = __float_as_uint(1.0f / bc2);
 }
 
+static __device__ __forceinline__ void optim_adamw_scalar_update(
+    float& pv,
+    float g_raw,
+    float& mv,
+    float& vv,
+    float clip_coef,
+    float beta1,
+    float one_minus_b1,
+    float beta2,
+    float one_minus_b2,
+    float decay_mul,
+    float step_size,
+    float sqrt_bc2_inv,
+    float eps
+) {
+    float g = g_raw * clip_coef;
+    float mn = fmaf(beta1, mv, one_minus_b1 * g);
+    float vn = fmaf(beta2, vv, one_minus_b2 * g * g);
+    mv = mn;
+    vv = vn;
+    pv = pv * decay_mul - step_size * mn / (sqrtf(vn) * sqrt_bc2_inv + eps);
+}
+
+// 128-bit `float4` vectorized guarded FP32 AdamW (4 elements per thread).
 TENSA_KERNEL_BOUNDS(256, 4) adamw_fp32_guarded_f32(
     TENSA_GRID_PARAM,
     float* __restrict__ param,
@@ -205,32 +243,53 @@ TENSA_KERNEL_BOUNDS(256, 4) adamw_fp32_guarded_f32(
     const uint* __restrict__ ctrl,
     const OptimAdamWGuardedParams p
 ) {
-    const uint gid = thread_position_in_grid().x;
-    if (gid >= p.count) {
-        return;
-    }
     float clip_coef = 1.0f;
     float bc1_inv = p.bc1_inv;
     float bc2_inv = p.bc2_inv;
     if (p.use_ctrl != 0u) {
-        if (ctrl[1] != 0u) {
+        if (__ldg(ctrl + 1) != 0u) {
             return;
         }
-        clip_coef = __uint_as_float(ctrl[0]);
+        clip_coef = __uint_as_float(__ldg(ctrl));
         if (p.use_ctrl == 2u) {
-            bc1_inv = __uint_as_float(ctrl[2]);
-            bc2_inv = __uint_as_float(ctrl[3]);
+            bc1_inv = __uint_as_float(__ldg(ctrl + 2));
+            bc2_inv = __uint_as_float(__ldg(ctrl + 3));
         }
     }
-    float g = grad[gid] * clip_coef;
-    float mn = fmaf(p.beta1, m[gid], (1.0f - p.beta1) * g);
-    float vn = fmaf(p.beta2, v[gid], (1.0f - p.beta2) * g * g);
-    m[gid] = mn;
-    v[gid] = vn;
-    float m_hat = mn * bc1_inv;
-    float v_hat = vn * bc2_inv;
-    float pv = param[gid] * (1.0f - p.lr * p.weight_decay);
-    param[gid] = pv - p.lr * m_hat / (sqrtf(v_hat) + p.eps);
+    const uint base = thread_position_in_grid().x << 2;
+    if (base >= p.count) return;
+
+    const float one_minus_b1 = 1.0f - p.beta1;
+    const float one_minus_b2 = 1.0f - p.beta2;
+    const float decay_mul = 1.0f - p.lr * p.weight_decay;
+    const float step_size = p.lr * bc1_inv;
+    const float sqrt_bc2_inv = sqrtf(bc2_inv);
+
+    if (base + 4u <= p.count
+        && ((reinterpret_cast<unsigned long long>(param) & 15ull) == 0ull)
+        && ((reinterpret_cast<unsigned long long>(grad) & 15ull) == 0ull)
+        && ((reinterpret_cast<unsigned long long>(m) & 15ull) == 0ull)
+        && ((reinterpret_cast<unsigned long long>(v) & 15ull) == 0ull)) {
+        float4 pv = *reinterpret_cast<const float4*>(param + base);
+        float4 gv = __ldg(reinterpret_cast<const float4*>(grad + base));
+        float4 mv = *reinterpret_cast<const float4*>(m + base);
+        float4 vv = *reinterpret_cast<const float4*>(v + base);
+        optim_adamw_scalar_update(pv.x, gv.x, mv.x, vv.x, clip_coef, p.beta1, one_minus_b1, p.beta2, one_minus_b2, decay_mul, step_size, sqrt_bc2_inv, p.eps);
+        optim_adamw_scalar_update(pv.y, gv.y, mv.y, vv.y, clip_coef, p.beta1, one_minus_b1, p.beta2, one_minus_b2, decay_mul, step_size, sqrt_bc2_inv, p.eps);
+        optim_adamw_scalar_update(pv.z, gv.z, mv.z, vv.z, clip_coef, p.beta1, one_minus_b1, p.beta2, one_minus_b2, decay_mul, step_size, sqrt_bc2_inv, p.eps);
+        optim_adamw_scalar_update(pv.w, gv.w, mv.w, vv.w, clip_coef, p.beta1, one_minus_b1, p.beta2, one_minus_b2, decay_mul, step_size, sqrt_bc2_inv, p.eps);
+        *reinterpret_cast<float4*>(param + base) = pv;
+        *reinterpret_cast<float4*>(m + base) = mv;
+        *reinterpret_cast<float4*>(v + base) = vv;
+    } else {
+        for (uint i = base; i < min(base + 4u, p.count); ++i) {
+            float pv = param[i], mv = m[i], vv = v[i];
+            optim_adamw_scalar_update(pv, __ldg(grad + i), mv, vv, clip_coef, p.beta1, one_minus_b1, p.beta2, one_minus_b2, decay_mul, step_size, sqrt_bc2_inv, p.eps);
+            param[i] = pv;
+            m[i] = mv;
+            v[i] = vv;
+        }
+    }
 }
 
 // 1 block (256 threads) = 1 Q8 quantization block (`OPTIM_Q8_BLOCK_SIZE = 256`).
@@ -249,13 +308,13 @@ TENSA_KERNEL_BOUNDS(256, 4) adamw_q8_guarded_f32(
     float bc1_inv = p.bc1_inv;
     float bc2_inv = p.bc2_inv;
     if (p.use_ctrl != 0u) {
-        if (ctrl[1] != 0u) {
+        if (__ldg(ctrl + 1) != 0u) {
             return;
         }
-        clip_coef = __uint_as_float(ctrl[0]);
+        clip_coef = __uint_as_float(__ldg(ctrl));
         if (p.use_ctrl == 2u) {
-            bc1_inv = __uint_as_float(ctrl[2]);
-            bc2_inv = __uint_as_float(ctrl[3]);
+            bc1_inv = __uint_as_float(__ldg(ctrl + 2));
+            bc2_inv = __uint_as_float(__ldg(ctrl + 3));
         }
     }
 
@@ -268,21 +327,23 @@ TENSA_KERNEL_BOUNDS(256, 4) adamw_q8_guarded_f32(
     const float one_minus_b1 = 1.0f - p.beta1;
     const float one_minus_b2 = 1.0f - p.beta2;
     const float decay_mul = 1.0f - p.lr * p.weight_decay;
+    const float step_size = p.lr * bc1_inv;
+    const float sqrt_bc2_inv = sqrtf(bc2_inv);
+    const float m_deq = __ldg(m_scales + block_id) * (1.0f / 127.0f);
+    const float v_deq = __ldg(v_scales + block_id) * (1.0f / 255.0f);
 
     float m_new = 0.0f;
     float s_new = 0.0f;
     if (idx < p.count) {
-        float g = grad[idx] * clip_coef;
-        float m_old = static_cast<float>(m_q[idx]) * (m_scales[block_id] * (1.0f / 127.0f));
-        float s_old = static_cast<float>(v_sqrt_q[idx]) * (v_scales[block_id] * (1.0f / 255.0f));
+        float g = __ldg(grad + idx) * clip_coef;
+        float m_old = static_cast<float>(m_q[idx]) * m_deq;
+        float s_old = static_cast<float>(v_sqrt_q[idx]) * v_deq;
         float v_old = s_old * s_old;
         m_new = fmaf(p.beta1, m_old, one_minus_b1 * g);
         float v_new = fmaf(p.beta2, v_old, one_minus_b2 * g * g);
         s_new = sqrtf(fmaxf(v_new, 0.0f));
-        float m_hat = m_new * bc1_inv;
-        float v_hat = v_new * bc2_inv;
         float pv = param[idx] * decay_mul;
-        param[idx] = pv - p.lr * m_hat / (sqrtf(v_hat) + p.eps);
+        param[idx] = pv - step_size * m_new / (s_new * sqrt_bc2_inv + p.eps);
     }
 
     float sg_m = simd_max(fabsf(m_new));
@@ -312,11 +373,9 @@ TENSA_KERNEL_BOUNDS(256, 4) adamw_q8_guarded_f32(
     threadgroup_barrier_all();
 
     if (idx < p.count) {
-        float inv_ms = blk_m_scale;
-        float inv_vs = blk_v_scale;
         m_q[idx] = static_cast<signed char>(
-            static_cast<int>(fminf(fmaxf(roundf(m_new * inv_ms), -127.0f), 127.0f)));
+            static_cast<int>(fminf(fmaxf(rintf(m_new * blk_m_scale), -127.0f), 127.0f)));
         v_sqrt_q[idx] = static_cast<uchar>(
-            static_cast<uint>(fminf(fmaxf(roundf(s_new * inv_vs), 0.0f), 255.0f)));
+            static_cast<uint>(fminf(fmaxf(rintf(s_new * blk_v_scale), 0.0f), 255.0f)));
     }
 }

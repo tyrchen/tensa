@@ -17,12 +17,16 @@
 use std::{env, fs, sync::Arc, time::Instant};
 
 use serde::Serialize;
-use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
+use tensa_core::{
+    Backend, CommandList, DType, DeviceBuffer, DeviceKind, Fp8GemmDescriptor, GemmDescriptor,
+    GemmLayout, KernelEncoder, Placement,
+};
 use tensa_ops::{
-    CceParams, CceScratch, ChunkedKlParams, DistillScratch, GdnTrainParams, HcMixTrainParams,
-    MOE_TRAIN_TILE_M, Mamba2SsdTrainParams, MoeGroupedGemmParams, MoePermuteParams,
-    MoeRouterTrainParams, OPTIM_Q8_BLOCK_SIZE, OptimAdamWGuardedParams, PartialRopeParams,
-    QatScheme, ReadoutLossMode, SdpaBwdParams, SdpaFwdParams, SdpaMaskMode, TrainBackend,
+    AxialRope2dParams, CceParams, CceScratch, ChunkedKlParams, DistillScratch, Fp8Format,
+    GdnTrainParams, HcMixTrainParams, MOE_TRAIN_TILE_M, Mamba2GatedNormTrainParams,
+    Mamba2SsdTrainParams, MoeGroupedGemmParams, MoePermuteParams, MoeRouterTrainParams,
+    OPTIM_Q8_BLOCK_SIZE, OptimAdamWGuardedParams, PartialRopeParams, QatScheme,
+    QsaSparseAttnParams, ReadoutLossMode, SdpaBwdParams, SdpaFwdParams, SdpaMaskMode, TrainBackend,
     moe_max_tiles, qat_clip_mask_words,
 };
 
@@ -222,6 +226,8 @@ fn run_suite<B: Backend + TrainBackend>(
             .unwrap();
         let iters = if quick { 10 } else { 50 };
         let us_norm = measure_batch(backend, 3, iters, |b| {
+            train_ops.zero_u32(b, stats.view(), 2)?;
+            b.barrier()?;
             for g in &grads {
                 optim_ops.grad_norm_sq_and_inf_f32(b, g.view(), stats.view(), per_tensor)?;
             }
@@ -753,31 +759,84 @@ fn run_suite<B: Backend + TrainBackend>(
         let slots = n_tok * k;
         let max_t = moe_max_tiles(n_tok, k, e);
 
-        let x = backend.alloc_zeroed_buffer(n_tok * d * 4, Placement::Device).unwrap();
-        let logits = backend.alloc_zeroed_buffer(n_tok * e * 4, Placement::Device).unwrap();
-        let probs = backend.alloc_zeroed_buffer(n_tok * e * 4, Placement::Device).unwrap();
-        let lse = backend.alloc_zeroed_buffer(n_tok * 4, Placement::Device).unwrap();
-        let topk_ids = backend.alloc_zeroed_buffer(slots * 4, Placement::Device).unwrap();
-        let topk_w = backend.alloc_zeroed_buffer(slots * 4, Placement::Device).unwrap();
-        let counts = backend.alloc_zeroed_buffer(e * 4, Placement::Device).unwrap();
-        let prob_sum = backend.alloc_zeroed_buffer(e * 4, Placement::Device).unwrap();
+        let x = backend
+            .alloc_zeroed_buffer(n_tok * d * 4, Placement::Device)
+            .unwrap();
+        let logits_host: Vec<f32> = (0..n_tok * e)
+            .map(|i| {
+                let t = i / e;
+                let ex = i % e;
+                if (ex + e - (t % e)) % e < k {
+                    2.0
+                } else {
+                    -2.0
+                }
+            })
+            .collect();
+        let logits = backend.device_buffer_from_slice(&logits_host).unwrap();
+        let probs = backend
+            .alloc_zeroed_buffer(n_tok * e * 4, Placement::Device)
+            .unwrap();
+        let lse = backend
+            .alloc_zeroed_buffer(n_tok * 4, Placement::Device)
+            .unwrap();
+        let topk_ids = backend
+            .alloc_zeroed_buffer(slots * 4, Placement::Device)
+            .unwrap();
+        let topk_w = backend
+            .alloc_zeroed_buffer(slots * 4, Placement::Device)
+            .unwrap();
+        let counts = backend
+            .alloc_zeroed_buffer(e * 4, Placement::Device)
+            .unwrap();
+        let prob_sum = backend
+            .alloc_zeroed_buffer(e * 4, Placement::Device)
+            .unwrap();
         let z_acc = backend.alloc_zeroed_buffer(4, Placement::Device).unwrap();
-        let offsets = backend.alloc_zeroed_buffer((e + 1) * 4, Placement::Device).unwrap();
-        let cursor = backend.alloc_zeroed_buffer(e * 4, Placement::Device).unwrap();
-        let tile_e = backend.alloc_zeroed_buffer(max_t * 4, Placement::Device).unwrap();
-        let tile_s = backend.alloc_zeroed_buffer(max_t * 4, Placement::Device).unwrap();
-        let tile_r = backend.alloc_zeroed_buffer(max_t * 4, Placement::Device).unwrap();
+        let offsets = backend
+            .alloc_zeroed_buffer((e + 1) * 4, Placement::Device)
+            .unwrap();
+        let cursor = backend
+            .alloc_zeroed_buffer(e * 4, Placement::Device)
+            .unwrap();
+        let tile_e = backend
+            .alloc_zeroed_buffer(max_t * 4, Placement::Device)
+            .unwrap();
+        let tile_s = backend
+            .alloc_zeroed_buffer(max_t * 4, Placement::Device)
+            .unwrap();
+        let tile_r = backend
+            .alloc_zeroed_buffer(max_t * 4, Placement::Device)
+            .unwrap();
         let tile_c = backend.alloc_zeroed_buffer(4, Placement::Device).unwrap();
         let losses = backend.alloc_zeroed_buffer(8, Placement::Device).unwrap();
-        let perm_x = backend.alloc_zeroed_buffer(slots * d * 4, Placement::Device).unwrap();
-        let tok_slot = backend.alloc_zeroed_buffer(slots * 4, Placement::Device).unwrap();
-        let perm_tok = backend.alloc_zeroed_buffer(slots * 4, Placement::Device).unwrap();
-        let w_up = backend.alloc_zeroed_buffer(e * h * d * 4, Placement::Device).unwrap();
-        let w_down = backend.alloc_zeroed_buffer(e * d * h * 4, Placement::Device).unwrap();
-        let up_y = backend.alloc_zeroed_buffer(slots * h * 4, Placement::Device).unwrap();
-        let act_y = backend.alloc_zeroed_buffer(slots * h * 4, Placement::Device).unwrap();
-        let exp_y = backend.alloc_zeroed_buffer(slots * d * 4, Placement::Device).unwrap();
-        let out_y = backend.alloc_zeroed_buffer(n_tok * d * 4, Placement::Device).unwrap();
+        let perm_x = backend
+            .alloc_zeroed_buffer(slots * d * 4, Placement::Device)
+            .unwrap();
+        let tok_slot = backend
+            .alloc_zeroed_buffer(slots * 4, Placement::Device)
+            .unwrap();
+        let perm_tok = backend
+            .alloc_zeroed_buffer(slots * 4, Placement::Device)
+            .unwrap();
+        let w_up = backend
+            .alloc_zeroed_buffer(e * h * d * 4, Placement::Device)
+            .unwrap();
+        let w_down = backend
+            .alloc_zeroed_buffer(e * d * h * 4, Placement::Device)
+            .unwrap();
+        let up_y = backend
+            .alloc_zeroed_buffer(slots * h * 4, Placement::Device)
+            .unwrap();
+        let act_y = backend
+            .alloc_zeroed_buffer(slots * h * 4, Placement::Device)
+            .unwrap();
+        let exp_y = backend
+            .alloc_zeroed_buffer(slots * d * 4, Placement::Device)
+            .unwrap();
+        let out_y = backend
+            .alloc_zeroed_buffer(n_tok * d * 4, Placement::Device)
+            .unwrap();
 
         let rp = MoeRouterTrainParams {
             num_tokens: n_tok as u32,
@@ -821,6 +880,10 @@ fn run_suite<B: Backend + TrainBackend>(
         };
         let iters = if quick { 3 } else { 20 };
         let us_moe = measure_batch(backend, 2, iters, |b| {
+            train_ops.zero_u32(b, counts.view(), e)?;
+            train_ops.zero_u32(b, prob_sum.view(), e)?;
+            train_ops.zero_u32(b, z_acc.view(), 1)?;
+            b.barrier()?;
             moe_ops.router_topk_softmax_fwd(
                 b,
                 logits.view(),
@@ -907,6 +970,200 @@ fn run_suite<B: Backend + TrainBackend>(
             0,
             moe_flops,
         );
+
+        // Full MoE Forward + Backward (including TF32 Tensor Core dX & dW Grouped-GEMMs)
+        let d_out_y = backend
+            .alloc_zeroed_buffer(n_tok * d * 4, Placement::Device)
+            .unwrap();
+        let d_exp_y = backend
+            .alloc_zeroed_buffer(slots * d * 4, Placement::Device)
+            .unwrap();
+        let d_topk_w = backend
+            .alloc_zeroed_buffer(slots * 4, Placement::Device)
+            .unwrap();
+        let d_act_y = backend
+            .alloc_zeroed_buffer(slots * h * 4, Placement::Device)
+            .unwrap();
+        let d_up_y = backend
+            .alloc_zeroed_buffer(slots * h * 4, Placement::Device)
+            .unwrap();
+        let d_perm_x = backend
+            .alloc_zeroed_buffer(slots * d * 4, Placement::Device)
+            .unwrap();
+        let d_x = backend
+            .alloc_zeroed_buffer(n_tok * d * 4, Placement::Device)
+            .unwrap();
+        let d_w_up = backend
+            .alloc_zeroed_buffer(e * h * d * 4, Placement::Device)
+            .unwrap();
+        let d_w_down = backend
+            .alloc_zeroed_buffer(e * d * h * 4, Placement::Device)
+            .unwrap();
+        let d_logits = backend
+            .alloc_zeroed_buffer(n_tok * e * 4, Placement::Device)
+            .unwrap();
+        let us_moe_fb = measure_batch(backend, 2, iters, |b| {
+            train_ops.zero_u32(b, counts.view(), e)?;
+            train_ops.zero_u32(b, prob_sum.view(), e)?;
+            train_ops.zero_u32(b, z_acc.view(), 1)?;
+            b.barrier()?;
+            moe_ops.router_topk_softmax_fwd(
+                b,
+                logits.view(),
+                probs.view(),
+                lse.view(),
+                topk_ids.view(),
+                topk_w.view(),
+                counts.view(),
+                prob_sum.view(),
+                z_acc.view(),
+                rp,
+            )?;
+            b.barrier()?;
+            moe_ops.expert_prefix_tiles(
+                b,
+                counts.view(),
+                prob_sum.view(),
+                z_acc.view(),
+                offsets.view(),
+                cursor.view(),
+                tile_e.view(),
+                tile_s.view(),
+                tile_r.view(),
+                tile_c.view(),
+                losses.view(),
+                rp,
+            )?;
+            b.barrier()?;
+            moe_ops.permute_tokens(
+                b,
+                x.view(),
+                topk_ids.view(),
+                offsets.view(),
+                cursor.view(),
+                perm_x.view(),
+                tok_slot.view(),
+                perm_tok.view(),
+                pp,
+            )?;
+            b.barrier()?;
+            moe_ops.grouped_gemm_fwd(
+                b,
+                perm_x.view(),
+                w_up.view(),
+                tile_e.view(),
+                tile_s.view(),
+                tile_r.view(),
+                tile_c.view(),
+                up_y.view(),
+                up_p,
+            )?;
+            b.barrier()?;
+            moe_ops.relu2_act_fwd(b, up_y.view(), act_y.view(), slots * h)?;
+            b.barrier()?;
+            moe_ops.grouped_gemm_fwd(
+                b,
+                act_y.view(),
+                w_down.view(),
+                tile_e.view(),
+                tile_s.view(),
+                tile_r.view(),
+                tile_c.view(),
+                exp_y.view(),
+                dn_p,
+            )?;
+            b.barrier()?;
+            moe_ops.unpermute_combine_fwd(
+                b,
+                exp_y.view(),
+                tok_slot.view(),
+                topk_w.view(),
+                out_y.view(),
+                pp,
+            )?;
+            b.barrier()?;
+            moe_ops.unpermute_combine_bwd(
+                b,
+                d_out_y.view(),
+                exp_y.view(),
+                tok_slot.view(),
+                topk_w.view(),
+                d_exp_y.view(),
+                d_topk_w.view(),
+                pp,
+            )?;
+            b.barrier()?;
+            moe_ops.grouped_gemm_bwd_dx(
+                b,
+                d_exp_y.view(),
+                w_down.view(),
+                tile_e.view(),
+                tile_s.view(),
+                tile_r.view(),
+                tile_c.view(),
+                d_act_y.view(),
+                dn_p,
+            )?;
+            moe_ops.grouped_gemm_bwd_dw(
+                b,
+                d_exp_y.view(),
+                act_y.view(),
+                tile_e.view(),
+                tile_s.view(),
+                tile_r.view(),
+                tile_c.view(),
+                d_w_down.view(),
+                dn_p,
+            )?;
+            b.barrier()?;
+            moe_ops.relu2_act_bwd(b, up_y.view(), d_act_y.view(), d_up_y.view(), slots * h)?;
+            b.barrier()?;
+            moe_ops.grouped_gemm_bwd_dx(
+                b,
+                d_up_y.view(),
+                w_up.view(),
+                tile_e.view(),
+                tile_s.view(),
+                tile_r.view(),
+                tile_c.view(),
+                d_perm_x.view(),
+                up_p,
+            )?;
+            moe_ops.grouped_gemm_bwd_dw(
+                b,
+                d_up_y.view(),
+                perm_x.view(),
+                tile_e.view(),
+                tile_s.view(),
+                tile_r.view(),
+                tile_c.view(),
+                d_w_up.view(),
+                up_p,
+            )?;
+            b.barrier()?;
+            moe_ops.unpermute_dx(b, d_perm_x.view(), tok_slot.view(), d_x.view(), pp)?;
+            moe_ops.router_bwd(
+                b,
+                probs.view(),
+                lse.view(),
+                topk_ids.view(),
+                topk_w.view(),
+                d_topk_w.view(),
+                counts.view(),
+                d_logits.view(),
+                rp,
+            )
+        });
+        push_entry(
+            &mut entries,
+            "moe_grouped_relu2_fwd_bwd_e16_k4",
+            &format!("N={n_tok},D={d},H={h},E={e},K={k}"),
+            "f32",
+            iters,
+            us_moe_fb,
+            0,
+            moe_flops * 3.0,
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -916,8 +1173,12 @@ fn run_suite<B: Backend + TrainBackend>(
         let g4_ops = backend.load_gemma4_bwd_ops().expect("load_gemma4_bwd_ops");
         let (bs, nh, seq, hd, rot) = (4usize, 16usize, 1024 / scale, 512usize, 128usize);
         let n = bs * nh * seq * hd;
-        let x = backend.alloc_zeroed_buffer(n * 4, Placement::Device).unwrap();
-        let y = backend.alloc_zeroed_buffer(n * 4, Placement::Device).unwrap();
+        let x = backend
+            .alloc_zeroed_buffer(n * 4, Placement::Device)
+            .unwrap();
+        let y = backend
+            .alloc_zeroed_buffer(n * 4, Placement::Device)
+            .unwrap();
         let rp = PartialRopeParams {
             num_seqs: bs as u32,
             num_heads: nh as u32,
@@ -948,22 +1209,58 @@ fn run_suite<B: Backend + TrainBackend>(
 
     {
         let m2_ops = backend.load_mamba2_bwd_ops().expect("load_mamba2_bwd_ops");
-        let (bs, t, nh, hd, ng, ns, csz) = (4usize, 256 / scale, 32usize, 64usize, 8usize, 16usize, 16usize);
+        let (bs, t, nh, hd, ng, ns, csz) = (
+            4usize,
+            256 / scale,
+            32usize,
+            64usize,
+            8usize,
+            16usize,
+            16usize,
+        );
         let nc = t.div_ceil(csz);
-        let u = backend.alloc_zeroed_buffer(bs * t * nh * hd * 4, Placement::Device).unwrap();
-        let dt = backend.alloc_zeroed_buffer(bs * t * nh * 4, Placement::Device).unwrap();
-        let a_neg = backend.alloc_zeroed_buffer(nh * ns * 4, Placement::Device).unwrap();
-        let b_m = backend.alloc_zeroed_buffer(bs * t * ng * ns * 4, Placement::Device).unwrap();
-        let c_m = backend.alloc_zeroed_buffer(bs * t * ng * ns * 4, Placement::Device).unwrap();
-        let d_s = backend.alloc_zeroed_buffer(nh * 4, Placement::Device).unwrap();
-        let cs = backend.alloc_zeroed_buffer(bs * nc * nh * hd * ns * 4, Placement::Device).unwrap();
-        let y = backend.alloc_zeroed_buffer(bs * t * nh * hd * 4, Placement::Device).unwrap();
-        let du = backend.alloc_zeroed_buffer(bs * t * nh * hd * 4, Placement::Device).unwrap();
-        let ddt = backend.alloc_zeroed_buffer(bs * t * nh * 4, Placement::Device).unwrap();
-        let da = backend.alloc_zeroed_buffer(nh * ns * 4, Placement::Device).unwrap();
-        let db = backend.alloc_zeroed_buffer(bs * t * ng * ns * 4, Placement::Device).unwrap();
-        let dc = backend.alloc_zeroed_buffer(bs * t * ng * ns * 4, Placement::Device).unwrap();
-        let dd = backend.alloc_zeroed_buffer(nh * 4, Placement::Device).unwrap();
+        let u = backend
+            .alloc_zeroed_buffer(bs * t * nh * hd * 4, Placement::Device)
+            .unwrap();
+        let dt = backend
+            .alloc_zeroed_buffer(bs * t * nh * 4, Placement::Device)
+            .unwrap();
+        let a_neg = backend
+            .alloc_zeroed_buffer(nh * ns * 4, Placement::Device)
+            .unwrap();
+        let b_m = backend
+            .alloc_zeroed_buffer(bs * t * ng * ns * 4, Placement::Device)
+            .unwrap();
+        let c_m = backend
+            .alloc_zeroed_buffer(bs * t * ng * ns * 4, Placement::Device)
+            .unwrap();
+        let d_s = backend
+            .alloc_zeroed_buffer(nh * 4, Placement::Device)
+            .unwrap();
+        let cs = backend
+            .alloc_zeroed_buffer(bs * nc * nh * hd * ns * 4, Placement::Device)
+            .unwrap();
+        let y = backend
+            .alloc_zeroed_buffer(bs * t * nh * hd * 4, Placement::Device)
+            .unwrap();
+        let du = backend
+            .alloc_zeroed_buffer(bs * t * nh * hd * 4, Placement::Device)
+            .unwrap();
+        let ddt = backend
+            .alloc_zeroed_buffer(bs * t * nh * 4, Placement::Device)
+            .unwrap();
+        let da = backend
+            .alloc_zeroed_buffer(nh * ns * 4, Placement::Device)
+            .unwrap();
+        let db = backend
+            .alloc_zeroed_buffer(bs * t * ng * ns * 4, Placement::Device)
+            .unwrap();
+        let dc = backend
+            .alloc_zeroed_buffer(bs * t * ng * ns * 4, Placement::Device)
+            .unwrap();
+        let dd = backend
+            .alloc_zeroed_buffer(nh * 4, Placement::Device)
+            .unwrap();
         let sp = Mamba2SsdTrainParams {
             batch: bs as u32,
             seq_len: t as u32,
@@ -976,9 +1273,37 @@ fn run_suite<B: Backend + TrainBackend>(
         };
         let iters = if quick { 3 } else { 20 };
         let us_ssd = measure_batch(backend, 2, iters, |b| {
-            m2_ops.chunked_ssd_fwd(b, u.view(), dt.view(), a_neg.view(), b_m.view(), c_m.view(), d_s.view(), cs.view(), y.view(), sp)?;
+            m2_ops.chunked_ssd_fwd(
+                b,
+                u.view(),
+                dt.view(),
+                a_neg.view(),
+                b_m.view(),
+                c_m.view(),
+                d_s.view(),
+                cs.view(),
+                y.view(),
+                sp,
+            )?;
             b.barrier()?;
-            m2_ops.chunked_ssd_bwd(b, u.view(), dt.view(), a_neg.view(), b_m.view(), c_m.view(), d_s.view(), cs.view(), y.view(), du.view(), ddt.view(), da.view(), db.view(), dc.view(), dd.view(), sp)
+            m2_ops.chunked_ssd_bwd(
+                b,
+                u.view(),
+                dt.view(),
+                a_neg.view(),
+                b_m.view(),
+                c_m.view(),
+                d_s.view(),
+                cs.view(),
+                y.view(),
+                du.view(),
+                ddt.view(),
+                da.view(),
+                db.view(),
+                dc.view(),
+                dd.view(),
+                sp,
+            )
         });
         push_entry(
             &mut entries,
@@ -994,21 +1319,55 @@ fn run_suite<B: Backend + TrainBackend>(
 
     {
         let gdn_ops = backend.load_gdn_bwd_ops().expect("load_gdn_bwd_ops");
-        let (bs, t, hk, hv, dk, dv, csz) = (2usize, 128 / scale, 8usize, 16usize, 64usize, 64usize, 8usize);
+        let (bs, t, hk, hv, dk, dv, csz) = (
+            2usize,
+            128 / scale,
+            8usize,
+            16usize,
+            64usize,
+            64usize,
+            8usize,
+        );
         let nc = t.div_ceil(csz);
-        let q = backend.alloc_zeroed_buffer(bs * t * hk * dk * 4, Placement::Device).unwrap();
-        let k = backend.alloc_zeroed_buffer(bs * t * hk * dk * 4, Placement::Device).unwrap();
-        let v = backend.alloc_zeroed_buffer(bs * t * hv * dv * 4, Placement::Device).unwrap();
-        let g = backend.alloc_zeroed_buffer(bs * t * hv * 4, Placement::Device).unwrap();
-        let beta = backend.alloc_zeroed_buffer(bs * t * hv * 4, Placement::Device).unwrap();
-        let cs = backend.alloc_zeroed_buffer(bs * nc * hv * dv * dk * 4, Placement::Device).unwrap();
-        let out = backend.alloc_zeroed_buffer(bs * t * hv * dv * 4, Placement::Device).unwrap();
-        let scr = backend.alloc_zeroed_buffer(bs * hv * dv * csz * dk * 4, Placement::Device).unwrap();
-        let dq = backend.alloc_zeroed_buffer(bs * t * hk * dk * 4, Placement::Device).unwrap();
-        let dk_b = backend.alloc_zeroed_buffer(bs * t * hk * dk * 4, Placement::Device).unwrap();
-        let dv_b = backend.alloc_zeroed_buffer(bs * t * hv * dv * 4, Placement::Device).unwrap();
-        let dg = backend.alloc_zeroed_buffer(bs * t * hv * 4, Placement::Device).unwrap();
-        let db = backend.alloc_zeroed_buffer(bs * t * hv * 4, Placement::Device).unwrap();
+        let q = backend
+            .alloc_zeroed_buffer(bs * t * hk * dk * 4, Placement::Device)
+            .unwrap();
+        let k = backend
+            .alloc_zeroed_buffer(bs * t * hk * dk * 4, Placement::Device)
+            .unwrap();
+        let v = backend
+            .alloc_zeroed_buffer(bs * t * hv * dv * 4, Placement::Device)
+            .unwrap();
+        let g = backend
+            .alloc_zeroed_buffer(bs * t * hv * 4, Placement::Device)
+            .unwrap();
+        let beta = backend
+            .alloc_zeroed_buffer(bs * t * hv * 4, Placement::Device)
+            .unwrap();
+        let cs = backend
+            .alloc_zeroed_buffer(bs * nc * hv * dv * dk * 4, Placement::Device)
+            .unwrap();
+        let out = backend
+            .alloc_zeroed_buffer(bs * t * hv * dv * 4, Placement::Device)
+            .unwrap();
+        let scr = backend
+            .alloc_zeroed_buffer(bs * hv * dv * csz * dk * 4, Placement::Device)
+            .unwrap();
+        let dq = backend
+            .alloc_zeroed_buffer(bs * t * hk * dk * 4, Placement::Device)
+            .unwrap();
+        let dk_b = backend
+            .alloc_zeroed_buffer(bs * t * hk * dk * 4, Placement::Device)
+            .unwrap();
+        let dv_b = backend
+            .alloc_zeroed_buffer(bs * t * hv * dv * 4, Placement::Device)
+            .unwrap();
+        let dg = backend
+            .alloc_zeroed_buffer(bs * t * hv * 4, Placement::Device)
+            .unwrap();
+        let db = backend
+            .alloc_zeroed_buffer(bs * t * hv * 4, Placement::Device)
+            .unwrap();
         let gp = GdnTrainParams {
             batch: bs as u32,
             seq_len: t as u32,
@@ -1021,9 +1380,35 @@ fn run_suite<B: Backend + TrainBackend>(
         };
         let iters = if quick { 3 } else { 20 };
         let us_gdn = measure_batch(backend, 2, iters, |b| {
-            gdn_ops.gdn_chunked_fwd(b, q.view(), k.view(), v.view(), g.view(), beta.view(), cs.view(), out.view(), gp)?;
+            gdn_ops.gdn_chunked_fwd(
+                b,
+                q.view(),
+                k.view(),
+                v.view(),
+                g.view(),
+                beta.view(),
+                cs.view(),
+                out.view(),
+                gp,
+            )?;
             b.barrier()?;
-            gdn_ops.gdn_chunked_bwd(b, q.view(), k.view(), v.view(), g.view(), beta.view(), cs.view(), out.view(), scr.view(), dq.view(), dk_b.view(), dv_b.view(), dg.view(), db.view(), gp)
+            gdn_ops.gdn_chunked_bwd(
+                b,
+                q.view(),
+                k.view(),
+                v.view(),
+                g.view(),
+                beta.view(),
+                cs.view(),
+                out.view(),
+                scr.view(),
+                dq.view(),
+                dk_b.view(),
+                dv_b.view(),
+                dg.view(),
+                db.view(),
+                gp,
+            )
         });
         push_entry(
             &mut entries,
@@ -1037,15 +1422,33 @@ fn run_suite<B: Backend + TrainBackend>(
         );
 
         let (nt, hc, hd) = (2048 / scale, 4usize, 2048usize);
-        let x = backend.alloc_zeroed_buffer(nt * hc * hd * 4, Placement::Device).unwrap();
-        let br = backend.alloc_zeroed_buffer(nt * hd * 4, Placement::Device).unwrap();
-        let al = backend.alloc_zeroed_buffer(nt * hc * hc * 4, Placement::Device).unwrap();
-        let bt = backend.alloc_zeroed_buffer(nt * hc * 4, Placement::Device).unwrap();
-        let yo = backend.alloc_zeroed_buffer(nt * hc * hd * 4, Placement::Device).unwrap();
-        let dx = backend.alloc_zeroed_buffer(nt * hc * hd * 4, Placement::Device).unwrap();
-        let dbr = backend.alloc_zeroed_buffer(nt * hd * 4, Placement::Device).unwrap();
-        let dal = backend.alloc_zeroed_buffer(nt * hc * hc * 4, Placement::Device).unwrap();
-        let dbt = backend.alloc_zeroed_buffer(nt * hc * 4, Placement::Device).unwrap();
+        let x = backend
+            .alloc_zeroed_buffer(nt * hc * hd * 4, Placement::Device)
+            .unwrap();
+        let br = backend
+            .alloc_zeroed_buffer(nt * hd * 4, Placement::Device)
+            .unwrap();
+        let al = backend
+            .alloc_zeroed_buffer(nt * hc * hc * 4, Placement::Device)
+            .unwrap();
+        let bt = backend
+            .alloc_zeroed_buffer(nt * hc * 4, Placement::Device)
+            .unwrap();
+        let yo = backend
+            .alloc_zeroed_buffer(nt * hc * hd * 4, Placement::Device)
+            .unwrap();
+        let dx = backend
+            .alloc_zeroed_buffer(nt * hc * hd * 4, Placement::Device)
+            .unwrap();
+        let dbr = backend
+            .alloc_zeroed_buffer(nt * hd * 4, Placement::Device)
+            .unwrap();
+        let dal = backend
+            .alloc_zeroed_buffer(nt * hc * hc * 4, Placement::Device)
+            .unwrap();
+        let dbt = backend
+            .alloc_zeroed_buffer(nt * hc * 4, Placement::Device)
+            .unwrap();
         let hp = HcMixTrainParams {
             num_tokens: nt as u32,
             hc: hc as u32,
@@ -1055,7 +1458,19 @@ fn run_suite<B: Backend + TrainBackend>(
         let us_hc = measure_batch(backend, 3, iters, |b| {
             gdn_ops.hc_mix_fwd(b, x.view(), br.view(), al.view(), bt.view(), yo.view(), hp)?;
             b.barrier()?;
-            gdn_ops.hc_mix_bwd(b, x.view(), br.view(), al.view(), bt.view(), yo.view(), dx.view(), dbr.view(), dal.view(), dbt.view(), hp)
+            gdn_ops.hc_mix_bwd(
+                b,
+                x.view(),
+                br.view(),
+                al.view(),
+                bt.view(),
+                yo.view(),
+                dx.view(),
+                dbr.view(),
+                dal.view(),
+                dbt.view(),
+                hp,
+            )
         });
         push_entry(
             &mut entries,
@@ -1067,6 +1482,846 @@ fn run_suite<B: Backend + TrainBackend>(
             nt * (4 * hc + 3) * hd * 4,
             0.0,
         );
+
+        // Qwen4 QSA Block-Sparse Causal Attention Fwd+Bwd
+        let (bs_q, hq_q, hkv_q, s_q, d_q, blk_q, tb_q) = (
+            2usize,
+            16usize,
+            4usize,
+            512 / scale,
+            128usize,
+            32usize,
+            4usize,
+        );
+        let q_q = backend
+            .alloc_zeroed_buffer(bs_q * hq_q * s_q * d_q * 4, Placement::Device)
+            .unwrap();
+        let k_q = backend
+            .alloc_zeroed_buffer(bs_q * hkv_q * s_q * d_q * 4, Placement::Device)
+            .unwrap();
+        let v_q = backend
+            .alloc_zeroed_buffer(bs_q * hkv_q * s_q * d_q * 4, Placement::Device)
+            .unwrap();
+        let blk_host: Vec<u32> = (0..bs_q * s_q * tb_q).map(|i| (i % tb_q) as u32).collect();
+        let blks = backend.device_buffer_from_slice(&blk_host).unwrap();
+        let o_q = backend
+            .alloc_zeroed_buffer(bs_q * hq_q * s_q * d_q * 4, Placement::Device)
+            .unwrap();
+        let lse_q = backend
+            .alloc_zeroed_buffer(bs_q * hq_q * s_q * 4, Placement::Device)
+            .unwrap();
+        let dq_q = backend
+            .alloc_zeroed_buffer(bs_q * hq_q * s_q * d_q * 4, Placement::Device)
+            .unwrap();
+        let dk_q = backend
+            .alloc_zeroed_buffer(bs_q * hkv_q * s_q * d_q * 4, Placement::Device)
+            .unwrap();
+        let dv_q = backend
+            .alloc_zeroed_buffer(bs_q * hkv_q * s_q * d_q * 4, Placement::Device)
+            .unwrap();
+        let qp = QsaSparseAttnParams {
+            batch: bs_q as u32,
+            hq: hq_q as u32,
+            hkv: hkv_q as u32,
+            seq_len: s_q as u32,
+            head_dim: d_q as u32,
+            block_size: blk_q as u32,
+            top_b: tb_q as u32,
+            scale: 1.0 / (d_q as f32).sqrt(),
+        };
+        let iters_qsa = if quick { 3 } else { 20 };
+        let us_qsa = measure_batch(backend, 2, iters_qsa, |b| {
+            gdn_ops.qsa_sparse_attn_fwd(
+                b,
+                q_q.view(),
+                k_q.view(),
+                v_q.view(),
+                blks.view(),
+                o_q.view(),
+                lse_q.view(),
+                qp,
+            )?;
+            b.barrier()?;
+            gdn_ops.qsa_sparse_attn_bwd(
+                b,
+                q_q.view(),
+                k_q.view(),
+                v_q.view(),
+                blks.view(),
+                o_q.view(),
+                lse_q.view(),
+                o_q.view(),
+                dq_q.view(),
+                dk_q.view(),
+                dv_q.view(),
+                qp,
+            )
+        });
+        push_entry(
+            &mut entries,
+            "qwen4_qsa_sparse_attn_fwd_bwd",
+            &format!("B={bs_q},Hq={hq_q},S={s_q},D={d_q},topB={tb_q}"),
+            "f32",
+            iters_qsa,
+            us_qsa,
+            0,
+            0.0,
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 12. Phase 5: Mamba-2 Gated RMSNorm & Gemma 4 2D Axial RoPE
+    // -------------------------------------------------------------------------
+    {
+        let m2_ops = backend.load_mamba2_bwd_ops().expect("load_mamba2_bwd_ops");
+        let (rows, d_in, ng) = (4096 / scale, 4096usize, 8usize);
+        let x = backend
+            .alloc_zeroed_buffer(rows * d_in * 4, Placement::Device)
+            .unwrap();
+        let z = backend
+            .alloc_zeroed_buffer(rows * d_in * 4, Placement::Device)
+            .unwrap();
+        let w = backend
+            .alloc_zeroed_buffer(d_in * 4, Placement::Device)
+            .unwrap();
+        let inv = backend
+            .alloc_zeroed_buffer(rows * ng * 4, Placement::Device)
+            .unwrap();
+        let y = backend
+            .alloc_zeroed_buffer(rows * d_in * 4, Placement::Device)
+            .unwrap();
+        let dx = backend
+            .alloc_zeroed_buffer(rows * d_in * 4, Placement::Device)
+            .unwrap();
+        let dz = backend
+            .alloc_zeroed_buffer(rows * d_in * 4, Placement::Device)
+            .unwrap();
+        let dw = backend
+            .alloc_zeroed_buffer(d_in * 4, Placement::Device)
+            .unwrap();
+        let gp = Mamba2GatedNormTrainParams {
+            rows: rows as u32,
+            d_inner: d_in as u32,
+            n_groups: ng as u32,
+            eps: 1e-5,
+        };
+        let iters = if quick { 5 } else { 50 };
+        let us_gn = measure_batch(backend, 3, iters, |b| {
+            m2_ops.grouped_rmsnorm_gated_fwd(
+                b,
+                x.view(),
+                z.view(),
+                w.view(),
+                inv.view(),
+                y.view(),
+                gp,
+            )?;
+            b.barrier()?;
+            m2_ops.grouped_rmsnorm_gated_bwd(
+                b,
+                x.view(),
+                z.view(),
+                w.view(),
+                inv.view(),
+                y.view(),
+                dx.view(),
+                dz.view(),
+                dw.view(),
+                gp,
+            )
+        });
+        push_entry(
+            &mut entries,
+            "mamba2_gated_rmsnorm_fwd_bwd",
+            &format!("[{rows},{d_in}],G={ng}"),
+            "f32",
+            iters,
+            us_gn,
+            rows * d_in * 8 * 4,
+            0.0,
+        );
+
+        let g4_ops = backend.load_gemma4_bwd_ops().expect("load_gemma4_bwd_ops");
+        let (bs, nh, np, hd) = (4usize, 16usize, 1024 / scale, 128usize);
+        let n_ax = bs * nh * np * hd;
+        let xa = backend
+            .alloc_zeroed_buffer(n_ax * 4, Placement::Device)
+            .unwrap();
+        let ya = backend
+            .alloc_zeroed_buffer(n_ax * 4, Placement::Device)
+            .unwrap();
+        let px = backend
+            .alloc_zeroed_buffer(np * 4, Placement::Device)
+            .unwrap();
+        let py = backend
+            .alloc_zeroed_buffer(np * 4, Placement::Device)
+            .unwrap();
+        let ap = AxialRope2dParams {
+            batch: bs as u32,
+            num_heads: nh as u32,
+            num_patches: np as u32,
+            head_dim: hd as u32,
+            rope_theta: 100.0,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let us_ax = measure_batch(backend, 3, iters, |b| {
+            g4_ops.axial_rope_2d_fwd(b, xa.view(), px.view(), py.view(), ya.view(), ap)?;
+            b.barrier()?;
+            g4_ops.axial_rope_2d_bwd(b, ya.view(), px.view(), py.view(), xa.view(), ap)
+        });
+        push_entry(
+            &mut entries,
+            "gemma4_axial_rope_2d_fwd_bwd",
+            &format!("[{bs},{nh},{np},{hd}]"),
+            "f32",
+            iters,
+            us_ax,
+            n_ax * 4 * 4,
+            0.0,
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 13. Phase 6: Mixed FP8 Quant/Transpose+Amax + cuBLASLt E4M3/E5M2 GEMMs
+    // -------------------------------------------------------------------------
+    {
+        let fp8_ops = backend.load_fp8_train_ops().expect("load_fp8_train_ops");
+        let rows = 4096 / scale;
+        let cols = 4096usize;
+        let n = rows * cols;
+        let src_bf16 = backend.alloc_buffer(n * 2, Placement::Device).unwrap();
+        let dst_fp8 = backend.alloc_buffer(n, Placement::Device).unwrap();
+        let dst_t_fp8 = backend.alloc_buffer(n, Placement::Device).unwrap();
+        let scale_buf = backend.device_buffer_from_slice(&[1.0_f32]).unwrap();
+        let amax_buf = backend
+            .alloc_filled_u32_buffer(1, 0, Placement::Device)
+            .unwrap();
+        let iters = if quick { 10 } else { 80 };
+
+        let us_q = measure_batch(backend, 5, iters, |b| {
+            train_ops.zero_u32(b, amax_buf.view(), 1)?;
+            b.barrier()?;
+            fp8_ops.quant_amax_bf16(
+                b,
+                src_bf16.view(),
+                dst_fp8.view(),
+                scale_buf.view(),
+                amax_buf.view(),
+                n,
+                Fp8Format::E4m3,
+            )
+        });
+        push_entry(
+            &mut entries,
+            "fp8_quant_amax_bf16_4096x4096",
+            &format!("[{rows},{cols}]"),
+            "bf16->e4m3",
+            iters,
+            us_q,
+            n * 3,
+            0.0,
+        );
+
+        let us_tq = measure_batch(backend, 5, iters, |b| {
+            train_ops.zero_u32(b, amax_buf.view(), 1)?;
+            b.barrier()?;
+            fp8_ops.quant_transpose_amax_bf16(
+                b,
+                src_bf16.view(),
+                dst_t_fp8.view(),
+                scale_buf.view(),
+                amax_buf.view(),
+                rows,
+                cols,
+                Fp8Format::E4m3,
+            )
+        });
+        push_entry(
+            &mut entries,
+            "fp8_transpose_quant_amax_bf16_4096",
+            &format!("[{rows},{cols}]"),
+            "bf16->e4m3",
+            iters,
+            us_tq,
+            n * 3,
+            0.0,
+        );
+
+        // FP8 Tensor Core GEMMs via Backend::try_encode_fp8_gemm_ex (CUDA cuBLASLt)
+        let m = rows;
+        let k = cols;
+        let n_d = cols;
+        let a_fp8 = backend.alloc_buffer(m * k, Placement::Device).unwrap();
+        let b_fp8 = backend.alloc_buffer(n_d * k, Placement::Device).unwrap();
+        let c_bf16 = backend
+            .alloc_buffer(m * n_d * 2, Placement::Device)
+            .unwrap();
+        let s_a = backend.device_buffer_from_slice(&[1.0_f32]).unwrap();
+        let s_b = backend.device_buffer_from_slice(&[1.0_f32]).unwrap();
+        let desc_e4m3 = Fp8GemmDescriptor::from_gemm(GemmDescriptor {
+            m,
+            k,
+            n: n_d,
+            layout: GemmLayout::Nt,
+            in_dtype: DType::F8E4M3,
+            out_dtype: DType::BF16,
+            alpha: 1.0,
+            beta: 0.0,
+        });
+        let mut probe_batch = backend.begin_batch().unwrap();
+        let fp8_supported = probe_batch
+            .try_encode_fp8_gemm_ex(
+                a_fp8.view(),
+                b_fp8.view(),
+                s_a.view(),
+                s_b.view(),
+                None,
+                c_bf16.view(),
+                None,
+                desc_e4m3,
+            )
+            .unwrap_or(false);
+        let _ = probe_batch.commit_and_wait();
+
+        if fp8_supported {
+            let iters_g = if quick { 5 } else { 50 };
+            let us_fp8_fwd = measure_batch(backend, 5, iters_g, |b| {
+                let _ = b.try_encode_fp8_gemm_ex(
+                    a_fp8.view(),
+                    b_fp8.view(),
+                    s_a.view(),
+                    s_b.view(),
+                    None,
+                    c_bf16.view(),
+                    None,
+                    desc_e4m3,
+                )?;
+                Ok(())
+            });
+            let flops_fp8 = 2.0 * (m as f64) * (k as f64) * (n_d as f64);
+            push_entry(
+                &mut entries,
+                "fp8_gemm_e4m3_4096",
+                &format!("[{m},{k}]@[{n_d},{k}]^T"),
+                "e4m3->bf16",
+                iters_g,
+                us_fp8_fwd,
+                m * k + n_d * k + m * n_d * 2,
+                flops_fp8,
+            );
+
+            let desc_mixed = Fp8GemmDescriptor {
+                base: GemmDescriptor {
+                    m,
+                    k,
+                    n: n_d,
+                    layout: GemmLayout::Nt,
+                    in_dtype: DType::F8E5M2,
+                    out_dtype: DType::BF16,
+                    alpha: 1.0,
+                    beta: 0.0,
+                },
+                b_dtype: Some(DType::F8E4M3),
+                fast_accum: true,
+            };
+            let us_fp8_bwd = measure_batch(backend, 5, iters_g, |b| {
+                let _ = b.try_encode_fp8_gemm_ex(
+                    a_fp8.view(),
+                    b_fp8.view(),
+                    s_a.view(),
+                    s_b.view(),
+                    None,
+                    c_bf16.view(),
+                    None,
+                    desc_mixed,
+                )?;
+                Ok(())
+            });
+            push_entry(
+                &mut entries,
+                "fp8_gemm_e5m2_e4m3_bwd_4096",
+                &format!("[{m},{k}]@[{n_d},{k}]^T"),
+                "e5m2xe4m3->bf16",
+                iters_g,
+                us_fp8_bwd,
+                m * k + n_d * k + m * n_d * 2,
+                flops_fp8,
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 14. Phase 6/7/8: End-to-End BF16 Transformer Decoder Layer Step (RMSNorm + QKV/O + GQA
+    //     FlashAttn-2 + SwiGLU + Zero-Sync AdamW) Comparing Eager vs Whole-Step CUDA Graph Replay
+    // -------------------------------------------------------------------------
+    {
+        let s = if quick { 512usize } else { 2048usize };
+        let d = 2048usize;
+        let nh = 16usize;
+        let kvh = 4usize;
+        let hd = d / nh; // 128
+        let kv_d = kvh * hd; // 512
+        let inter = 5632usize;
+
+        let x = backend.alloc_buffer(s * d * 2, Placement::Device).unwrap();
+        let norm1 = backend.alloc_buffer(s * d * 2, Placement::Device).unwrap();
+        let w_norm1 = backend.alloc_buffer(d * 2, Placement::Device).unwrap();
+        let w_q = backend.alloc_buffer(d * d * 2, Placement::Device).unwrap();
+        let w_k = backend
+            .alloc_buffer(kv_d * d * 2, Placement::Device)
+            .unwrap();
+        let w_v = backend
+            .alloc_buffer(kv_d * d * 2, Placement::Device)
+            .unwrap();
+        let w_o = backend.alloc_buffer(d * d * 2, Placement::Device).unwrap();
+        let w_gu = backend
+            .alloc_buffer(inter * 2 * d * 2, Placement::Device)
+            .unwrap();
+        let w_dn = backend
+            .alloc_buffer(d * inter * 2, Placement::Device)
+            .unwrap();
+
+        let q = backend.alloc_buffer(s * d * 2, Placement::Device).unwrap();
+        let k = backend
+            .alloc_buffer(s * kv_d * 2, Placement::Device)
+            .unwrap();
+        let v = backend
+            .alloc_buffer(s * kv_d * 2, Placement::Device)
+            .unwrap();
+        let attn_o = backend.alloc_buffer(s * d * 2, Placement::Device).unwrap();
+        let proj_o = backend.alloc_buffer(s * d * 2, Placement::Device).unwrap();
+        let lse = backend.alloc_buffer(s * nh * 4, Placement::Device).unwrap();
+        let delta = backend.alloc_buffer(s * nh * 4, Placement::Device).unwrap();
+        let norm2 = backend.alloc_buffer(s * d * 2, Placement::Device).unwrap();
+        let gu = backend
+            .alloc_buffer(s * inter * 2 * 2, Placement::Device)
+            .unwrap();
+        let swi = backend
+            .alloc_buffer(s * inter * 2, Placement::Device)
+            .unwrap();
+        let mlp_o = backend.alloc_buffer(s * d * 2, Placement::Device).unwrap();
+
+        let dy = backend.alloc_buffer(s * d * 2, Placement::Device).unwrap();
+        let d_swi = backend
+            .alloc_buffer(s * inter * 2, Placement::Device)
+            .unwrap();
+        let d_gu = backend
+            .alloc_buffer(s * inter * 2 * 2, Placement::Device)
+            .unwrap();
+        let d_norm2 = backend.alloc_buffer(s * d * 2, Placement::Device).unwrap();
+        let d_attn_o = backend.alloc_buffer(s * d * 2, Placement::Device).unwrap();
+        let d_q = backend.alloc_buffer(s * d * 2, Placement::Device).unwrap();
+        let d_k = backend
+            .alloc_buffer(s * kv_d * 4, Placement::Device)
+            .unwrap();
+        let d_v = backend
+            .alloc_buffer(s * kv_d * 4, Placement::Device)
+            .unwrap();
+        let d_norm1 = backend.alloc_buffer(s * d * 2, Placement::Device).unwrap();
+        let d_x = backend.alloc_buffer(s * d * 2, Placement::Device).unwrap();
+
+        let dw_o = backend.alloc_buffer(d * d * 4, Placement::Device).unwrap();
+        let dw_q = backend.alloc_buffer(d * d * 4, Placement::Device).unwrap();
+        let dw_gu = backend
+            .alloc_buffer(d * inter * 2 * 4, Placement::Device)
+            .unwrap();
+        let dw_dn = backend
+            .alloc_buffer(inter * d * 4, Placement::Device)
+            .unwrap();
+
+        // Zero-Sync Guarded AdamW state for MLP down-projection parameter
+        let p_cnt = d * inter;
+        let p_f32 = backend.alloc_buffer(p_cnt * 4, Placement::Device).unwrap();
+        let m_f32 = backend.alloc_buffer(p_cnt * 4, Placement::Device).unwrap();
+        let v_f32 = backend.alloc_buffer(p_cnt * 4, Placement::Device).unwrap();
+        let ctrl = backend
+            .device_buffer_from_slice(&[
+                1.0_f32.to_bits(),
+                0u32,
+                1.0_f32.to_bits(),
+                1.0_f32.to_bits(),
+            ])
+            .unwrap();
+        let step_buf = backend
+            .alloc_filled_u32_buffer(1, 1, Placement::Device)
+            .unwrap();
+        let adamw_p = OptimAdamWGuardedParams {
+            count: p_cnt as u32,
+            lr: 1e-4,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.01,
+            bc1_inv: 10.0,
+            bc2_inv: 1000.0,
+            use_ctrl: 2,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let fwd_sdpa = SdpaFwdParams {
+            q_len: s as u32,
+            kv_len: s as u32,
+            n_heads: nh as u32,
+            kv_heads: kvh as u32,
+            head_dim: hd as u32,
+            q_pos_offset: 0,
+            scale: 1.0 / (hd as f32).sqrt(),
+            _pad: 0,
+        };
+        let bwd_sdpa = SdpaBwdParams {
+            q_len: s as u32,
+            kv_len: s as u32,
+            n_heads: nh as u32,
+            kv_heads: kvh as u32,
+            head_dim: hd as u32,
+            mask_mode: SdpaMaskMode::Causal as u32,
+            split_or_window: 0,
+            accumulate_kv: 0,
+            scale: 1.0 / (hd as f32).sqrt(),
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+
+        let is_cuda = backend.caps().kind == DeviceKind::Cuda;
+        let dummy_bias = backend.alloc_zeroed_buffer(4, Placement::Device).unwrap();
+
+        let encode_layer_step = |b: &mut B::Batch| -> tensa_core::Result<()> {
+            // Forward
+            train_ops.rmsnorm_bf16(b, x.view(), w_norm1.view(), norm1.view(), s, d, 1e-6)?;
+            b.barrier()?;
+            train_ops.bf16_gemm_nt(
+                b,
+                norm1.view(),
+                w_q.view(),
+                None,
+                dummy_bias.view(),
+                q.view(),
+                s,
+                d,
+                d,
+                is_cuda,
+            )?;
+            train_ops.bf16_gemm_nt(
+                b,
+                norm1.view(),
+                w_k.view(),
+                None,
+                dummy_bias.view(),
+                k.view(),
+                s,
+                kv_d,
+                d,
+                is_cuda,
+            )?;
+            train_ops.bf16_gemm_nt(
+                b,
+                norm1.view(),
+                w_v.view(),
+                None,
+                dummy_bias.view(),
+                v.view(),
+                s,
+                kv_d,
+                d,
+                is_cuda,
+            )?;
+            b.barrier()?;
+            train_ops.sdpa_fwd_causal_bf16(
+                b,
+                q.view(),
+                k.view(),
+                v.view(),
+                attn_o.view(),
+                lse.view(),
+                &fwd_sdpa,
+            )?;
+            b.barrier()?;
+            train_ops.bf16_gemm_nt(
+                b,
+                attn_o.view(),
+                w_o.view(),
+                None,
+                dummy_bias.view(),
+                proj_o.view(),
+                s,
+                d,
+                d,
+                is_cuda,
+            )?;
+            b.barrier()?;
+            train_ops.add_scaled_bf16(b, x.view(), proj_o.view(), proj_o.view(), 1.0, s * d)?;
+            b.barrier()?;
+            train_ops.rmsnorm_bf16(b, proj_o.view(), w_norm1.view(), norm2.view(), s, d, 1e-6)?;
+            b.barrier()?;
+            train_ops.bf16_gemm_nt(
+                b,
+                norm2.view(),
+                w_gu.view(),
+                None,
+                dummy_bias.view(),
+                gu.view(),
+                s,
+                inter * 2,
+                d,
+                is_cuda,
+            )?;
+            b.barrier()?;
+            train_ops.swiglu_split_bf16(b, gu.view(), swi.view(), s, inter)?;
+            b.barrier()?;
+            train_ops.bf16_gemm_nt(
+                b,
+                swi.view(),
+                w_dn.view(),
+                None,
+                dummy_bias.view(),
+                mlp_o.view(),
+                s,
+                d,
+                inter,
+                is_cuda,
+            )?;
+            b.barrier()?;
+            train_ops.add_scaled_bf16(b, proj_o.view(), mlp_o.view(), mlp_o.view(), 1.0, s * d)?;
+            b.barrier()?;
+            // Backward
+            train_ops.bf16_gemm_nn(
+                b,
+                dy.view(),
+                w_dn.view(),
+                d_swi.view(),
+                s,
+                d,
+                inter,
+                1.0,
+                0.0,
+                false,
+            )?;
+            train_ops.bf16_gemm_tn_f32(
+                b,
+                swi.view(),
+                dy.view(),
+                dw_dn.view(),
+                inter,
+                s,
+                d,
+                1.0,
+                0.0,
+                false,
+            )?;
+            b.barrier()?;
+            train_ops.swiglu_split_bwd_bf16(b, gu.view(), d_swi.view(), d_gu.view(), s, inter)?;
+            b.barrier()?;
+            train_ops.bf16_gemm_nn(
+                b,
+                d_gu.view(),
+                w_gu.view(),
+                d_norm2.view(),
+                s,
+                inter * 2,
+                d,
+                1.0,
+                0.0,
+                false,
+            )?;
+            train_ops.bf16_gemm_tn_f32(
+                b,
+                norm2.view(),
+                d_gu.view(),
+                dw_gu.view(),
+                d,
+                s,
+                inter * 2,
+                1.0,
+                0.0,
+                false,
+            )?;
+            b.barrier()?;
+            train_ops.rmsnorm_bwd_bf16(
+                b,
+                proj_o.view(),
+                w_norm1.view(),
+                d_norm2.view(),
+                d_norm2.view(),
+                s,
+                d,
+                true,
+                1e-6,
+                0.0,
+            )?;
+            b.barrier()?;
+            train_ops.add_scaled_bf16(b, d_norm2.view(), dy.view(), d_norm2.view(), 1.0, s * d)?;
+            b.barrier()?;
+            train_ops.bf16_gemm_nn(
+                b,
+                d_norm2.view(),
+                w_o.view(),
+                d_attn_o.view(),
+                s,
+                d,
+                d,
+                1.0,
+                0.0,
+                false,
+            )?;
+            train_ops.bf16_gemm_tn_f32(
+                b,
+                attn_o.view(),
+                d_norm2.view(),
+                dw_o.view(),
+                d,
+                s,
+                d,
+                1.0,
+                0.0,
+                false,
+            )?;
+            b.barrier()?;
+            train_ops.sdpa_bwd_dq_lse_bf16(
+                b,
+                q.view(),
+                k.view(),
+                v.view(),
+                attn_o.view(),
+                d_attn_o.view(),
+                d_q.view(),
+                lse.view(),
+                delta.view(),
+                &bwd_sdpa,
+            )?;
+            b.barrier()?;
+            train_ops.sdpa_bwd_dkv_bf16(
+                b,
+                q.view(),
+                k.view(),
+                v.view(),
+                d_attn_o.view(),
+                lse.view(),
+                delta.view(),
+                d_k.view(),
+                d_v.view(),
+                &bwd_sdpa,
+            )?;
+            b.barrier()?;
+            train_ops.bf16_gemm_nn(
+                b,
+                d_q.view(),
+                w_q.view(),
+                d_norm1.view(),
+                s,
+                d,
+                d,
+                1.0,
+                0.0,
+                false,
+            )?;
+            train_ops.bf16_gemm_tn_f32(
+                b,
+                norm1.view(),
+                d_q.view(),
+                dw_q.view(),
+                d,
+                s,
+                d,
+                1.0,
+                0.0,
+                false,
+            )?;
+            b.barrier()?;
+            train_ops.rmsnorm_bwd_bf16(
+                b,
+                x.view(),
+                w_norm1.view(),
+                d_norm1.view(),
+                d_x.view(),
+                s,
+                d,
+                true,
+                1e-6,
+                0.0,
+            )?;
+            b.barrier()?;
+            // Zero-Sync Optimizer Step
+            optim_ops.advance_adamw_step_guarded_f32(
+                b,
+                ctrl.view(),
+                step_buf.view(),
+                0.9,
+                0.999,
+            )?;
+            b.barrier()?;
+            optim_ops.adamw_fp32_guarded_f32(
+                b,
+                p_f32.view(),
+                dw_dn.view(),
+                m_f32.view(),
+                v_f32.view(),
+                ctrl.view(),
+                &adamw_p,
+            )
+        };
+
+        let iters_e2e = if quick { 3 } else { 25 };
+        let us_eager = measure_batch(backend, 3, iters_e2e, |b| encode_layer_step(b));
+        // Fwd + Bwd GEMMs (~6 * S * (2*D*D + 2*D*kv_d + 3*D*inter)) + Causal SDPA (7 * H * S^2 *
+        // hd)
+        let layer_flops = 6.0 * (s as f64) * ((2 * d * d + 2 * d * kv_d + 3 * d * inter) as f64)
+            + 7.0 * (nh as f64) * (s as f64) * (s as f64) * (hd as f64);
+        push_entry(
+            &mut entries,
+            "e2e_transformer_layer_bf16_eager",
+            &format!("S={s},D={d},H={nh},KV={kvh},I={inter}"),
+            "bf16",
+            iters_e2e,
+            us_eager,
+            0,
+            layer_flops,
+        );
+
+        // Whole-Step CUDA Graph Capture & Replay (zero host launch overhead)
+        if backend.begin_step_graph_capture().is_ok() {
+            let cap_res = (|| -> tensa_core::Result<u64> {
+                let mut b = backend.begin_batch()?;
+                encode_layer_step(&mut b)?;
+                let _ = b.commit_async();
+                backend.end_step_graph_capture()
+            })();
+            match cap_res {
+                Ok(handle) => {
+                    for _ in 0..3 {
+                        backend
+                            .replay_step_graph(handle)
+                            .expect("warmup graph replay");
+                    }
+                    backend.synchronize_device().expect("sync graph warmup");
+                    let t0 = Instant::now();
+                    for _ in 0..iters_e2e {
+                        backend
+                            .replay_step_graph(handle)
+                            .expect("timed graph replay");
+                    }
+                    backend.synchronize_device().expect("sync graph timed");
+                    let us_graph = t0.elapsed().as_secs_f64() * 1e6 / (iters_e2e as f64);
+                    backend.destroy_step_graph(handle);
+                    push_entry(
+                        &mut entries,
+                        "e2e_transformer_layer_bf16_cudagraph",
+                        &format!("S={s},D={d},H={nh},KV={kvh},I={inter}"),
+                        "bf16",
+                        iters_e2e,
+                        us_graph,
+                        0,
+                        layer_flops,
+                    );
+                }
+                Err(_) => {
+                    backend.abort_step_graph_capture();
+                }
+            }
+        }
     }
 
     BenchReport {

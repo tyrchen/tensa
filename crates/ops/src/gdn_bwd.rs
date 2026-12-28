@@ -98,6 +98,7 @@ pub struct QsaSparseAttnParams {
 
 /// Pre-compiled Qwen4 training forward & backward pipelines bound to a [`Backend`].
 pub struct SharedGdnBwdOps<B: Backend> {
+    is_cuda: bool,
     gdn_chunked_fwd: B::Kernel,
     gdn_chunked_bwd: B::Kernel,
     hc_mix_fwd: B::Kernel,
@@ -118,7 +119,16 @@ impl<B: Backend> SharedGdnBwdOps<B> {
     /// # Errors
     /// Propagates missing kernel errors.
     pub fn from_library(library: &B::Library) -> Result<Self> {
+        Self::from_library_for_device(library, false)
+    }
+
+    /// Looks up all Qwen4 training kernels with backend-specific CTA geometry (`is_cuda`).
+    ///
+    /// # Errors
+    /// Propagates missing kernel errors.
+    pub fn from_library_for_device(library: &B::Library, is_cuda: bool) -> Result<Self> {
         Ok(Self {
+            is_cuda,
             gdn_chunked_fwd: library.kernel("gdn_chunked_fwd_f32")?,
             gdn_chunked_bwd: library.kernel("gdn_chunked_bwd_f32")?,
             hc_mix_fwd: library.kernel("hc_mix_fwd_f32")?,
@@ -221,7 +231,11 @@ impl<B: Backend> SharedGdnBwdOps<B> {
         enc.set_buffer(5, chunk_states)?;
         enc.set_buffer(6, out)?;
         enc.set_bytes(7, &p)?;
-        enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+        if self.is_cuda {
+            enc.dispatch_threadgroups((total.div_ceil(8), 1, 1), (256, 1, 1))
+        } else {
+            enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+        }
     }
 
     /// Encodes Gated DeltaNet chunked backward pass. Callers MUST zero `dq`, `dk`, `dg`, `dbeta`.
@@ -332,7 +346,11 @@ impl<B: Backend> SharedGdnBwdOps<B> {
         enc.set_buffer(11, dg)?;
         enc.set_buffer(12, dbeta)?;
         enc.set_bytes(13, &p)?;
-        enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+        if self.is_cuda {
+            enc.dispatch_threadgroups((bs * hv, dv_n.div_ceil(8), 1), (256, 1, 1))
+        } else {
+            enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+        }
     }
 
     /// Encodes Hyper-Connections multi-stream residual mixing forward.
@@ -367,7 +385,12 @@ impl<B: Backend> SharedGdnBwdOps<B> {
         enc.set_buffer(3, beta)?;
         enc.set_buffer(4, out)?;
         enc.set_bytes(5, &p)?;
-        enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+        if self.is_cuda {
+            let work = nt * hd.div_ceil(4);
+            enc.dispatch_threads((work, 1, 1), (work.min(256), 1, 1))
+        } else {
+            enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+        }
     }
 
     /// Encodes Hyper-Connections multi-stream residual mixing backward. Callers MUST zero
@@ -415,7 +438,11 @@ impl<B: Backend> SharedGdnBwdOps<B> {
         enc.set_buffer(7, dalpha)?;
         enc.set_buffer(8, dbeta)?;
         enc.set_bytes(9, &p)?;
-        enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+        if self.is_cuda {
+            enc.dispatch_threadgroups((nt, 1, 1), (256, 1, 1))
+        } else {
+            enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+        }
     }
 
     fn validate_qsa(kernel: &'static str, p: &QsaSparseAttnParams) -> Result<()> {
@@ -513,7 +540,11 @@ impl<B: Backend> SharedGdnBwdOps<B> {
         enc.set_buffer(4, out)?;
         enc.set_buffer(5, lse_out)?;
         enc.set_bytes(6, &p)?;
-        enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+        if self.is_cuda {
+            enc.dispatch_threadgroups((total.div_ceil(4), 1, 1), (128, 1, 1))
+        } else {
+            enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+        }
     }
 
     /// Encodes QSA block-sparse causal attention backward. Callers MUST zero `dk` and `dv`.
@@ -631,6 +662,10 @@ impl<B: Backend> SharedGdnBwdOps<B> {
         enc.set_buffer(8, dk)?;
         enc.set_buffer(9, dv)?;
         enc.set_bytes(10, &p)?;
-        enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+        if self.is_cuda {
+            enc.dispatch_threadgroups((total.div_ceil(4), 1, 1), (128, 1, 1))
+        } else {
+            enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+        }
     }
 }

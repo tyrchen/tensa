@@ -3,6 +3,7 @@
 //
 // 1:1 ABI and bit-exact mathematical parity with `crates/core/src/quant.rs:536-590`,
 // `crates/ops/src/cpu_qat.rs`, and `crates/ops/shaders/qat_ste.metal`.
+// Vectorized 128-bit `float4`/`uint4` STE backward for full G4 HBM bandwidth utilization.
 
 #include "common.cuh"
 
@@ -37,8 +38,6 @@ static __device__ __forceinline__ void qat_compute_group_params(
 ) {
     constexpr float QAT_SCALE_EPS = 1e-7f;
     if (scheme == 0u) {
-        // MLX-affine: exact-zero signed-scale edge selection + BF16 scale/bias storage rounding.
-        // Use IEEE-754 `__fdiv_rn` so fast-math NVRTC flags cannot perturb midpoint rounding.
         float n_bins = static_cast<float>((1u << bits) - 1u);
         bool min_is_edge = fabsf(w_min) > fabsf(w_max);
         float mag = fmaxf(__fdiv_rn(w_max - w_min, n_bins), QAT_SCALE_EPS);
@@ -53,7 +52,6 @@ static __device__ __forceinline__ void qat_compute_group_params(
         q_lo = 0.0f;
         q_hi = n_bins;
     } else {
-        // Symmetric signed quantization: q in [-qmax, qmax].
         uint qmax_u = ((1u << (bits - 1u)) - 1u);
         if (qmax_u < 1u) {
             qmax_u = 1u;
@@ -68,8 +66,6 @@ static __device__ __forceinline__ void qat_compute_group_params(
     }
 }
 
-// 8 warps (256 threads) per CTA, 1 warp per quantization group (`group_size ∈ {32, 64, 128}`)
-// for full SM occupancy on Hopper/Blackwell while keeping zero shared memory.
 TENSA_KERNEL_BOUNDS(256, 4) fake_quantize_group_ste_fwd_f32(
     TENSA_GRID_PARAM,
     const float* __restrict__ src,
@@ -94,7 +90,7 @@ TENSA_KERNEL_BOUNDS(256, 4) fake_quantize_group_ste_fwd_f32(
 #pragma unroll
     for (uint w = 0u; w < 4u; ++w) {
         if (w < words_per_group) {
-            float v = src[base + (w << 5) + lane];
+            float v = __ldg(src + base + (w << 5) + lane);
             vals[w] = v;
             local_min = fminf(local_min, v);
             local_max = fmaxf(local_max, v);
@@ -150,7 +146,7 @@ TENSA_KERNEL_BOUNDS(256, 4) fake_quantize_group_ste_fwd_bf16(
 #pragma unroll
     for (uint w = 0u; w < 4u; ++w) {
         if (w < words_per_group) {
-            float v = bf16_to_f32(src[base + (w << 5) + lane]);
+            float v = bf16_to_f32(__ldg(src + base + (w << 5) + lane));
             vals[w] = v;
             local_min = fminf(local_min, v);
             local_max = fmaxf(local_max, v);
@@ -182,6 +178,7 @@ TENSA_KERNEL_BOUNDS(256, 4) fake_quantize_group_ste_fwd_bf16(
     }
 }
 
+// 128-bit `float4` vectorized STE backward (4 FP32 elements per thread).
 TENSA_KERNEL_BOUNDS(256, 4) fake_quantize_ste_bwd_f32(
     TENSA_GRID_PARAM,
     const float* __restrict__ grad_out,
@@ -189,18 +186,33 @@ TENSA_KERNEL_BOUNDS(256, 4) fake_quantize_ste_bwd_f32(
     float* __restrict__ grad_in,
     const QatSteBwdParams p
 ) {
-    const uint gid = thread_position_in_grid().x;
-    if (gid >= p.count) {
-        return;
-    }
-    if (p.apply_mask != 0u) {
-        uint bit = (clip_mask[gid >> 5] >> (gid & 31u)) & 1u;
-        grad_in[gid] = (bit != 0u) ? grad_out[gid] : 0.0f;
+    const uint base = thread_position_in_grid().x << 2;
+    if (base >= p.count) return;
+    if (base + 4u <= p.count
+        && ((reinterpret_cast<unsigned long long>(grad_out) & 15ull) == 0ull)
+        && ((reinterpret_cast<unsigned long long>(grad_in) & 15ull) == 0ull)) {
+        float4 g = __ldg(reinterpret_cast<const float4*>(grad_out + base));
+        if (p.apply_mask != 0u) {
+            uint bits = (__ldg(clip_mask + (base >> 5)) >> (base & 31u)) & 0xFu;
+            g.x = (bits & 1u) ? g.x : 0.0f;
+            g.y = (bits & 2u) ? g.y : 0.0f;
+            g.z = (bits & 4u) ? g.z : 0.0f;
+            g.w = (bits & 8u) ? g.w : 0.0f;
+        }
+        *reinterpret_cast<float4*>(grad_in + base) = g;
     } else {
-        grad_in[gid] = grad_out[gid];
+        for (uint i = base; i < min(base + 4u, p.count); ++i) {
+            if (p.apply_mask != 0u) {
+                uint bit = (__ldg(clip_mask + (i >> 5)) >> (i & 31u)) & 1u;
+                grad_in[i] = (bit != 0u) ? __ldg(grad_out + i) : 0.0f;
+            } else {
+                grad_in[i] = __ldg(grad_out + i);
+            }
+        }
     }
 }
 
+// 128-bit `uint4` vectorized STE backward (8 BF16 elements per thread).
 TENSA_KERNEL_BOUNDS(256, 4) fake_quantize_ste_bwd_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* __restrict__ grad_out,
@@ -208,14 +220,32 @@ TENSA_KERNEL_BOUNDS(256, 4) fake_quantize_ste_bwd_bf16(
     bf16_t* __restrict__ grad_in,
     const QatSteBwdParams p
 ) {
-    const uint gid = thread_position_in_grid().x;
-    if (gid >= p.count) {
-        return;
-    }
-    if (p.apply_mask != 0u) {
-        uint bit = (clip_mask[gid >> 5] >> (gid & 31u)) & 1u;
-        grad_in[gid] = (bit != 0u) ? grad_out[gid] : f32_to_bf16(0.0f);
+    const uint base = thread_position_in_grid().x << 3;
+    if (base >= p.count) return;
+    if (base + 8u <= p.count
+        && ((reinterpret_cast<unsigned long long>(grad_out) & 15ull) == 0ull)
+        && ((reinterpret_cast<unsigned long long>(grad_in) & 15ull) == 0ull)) {
+        uint4 g = __ldg(reinterpret_cast<const uint4*>(grad_out + base));
+        if (p.apply_mask != 0u) {
+            uint bits = (__ldg(clip_mask + (base >> 5)) >> (base & 31u)) & 0xFFu;
+            uint m0 = ((bits & 0x01u) ? 0x0000FFFFu : 0u) | ((bits & 0x02u) ? 0xFFFF0000u : 0u);
+            uint m1 = ((bits & 0x04u) ? 0x0000FFFFu : 0u) | ((bits & 0x08u) ? 0xFFFF0000u : 0u);
+            uint m2 = ((bits & 0x10u) ? 0x0000FFFFu : 0u) | ((bits & 0x20u) ? 0xFFFF0000u : 0u);
+            uint m3 = ((bits & 0x40u) ? 0x0000FFFFu : 0u) | ((bits & 0x80u) ? 0xFFFF0000u : 0u);
+            g.x &= m0;
+            g.y &= m1;
+            g.z &= m2;
+            g.w &= m3;
+        }
+        *reinterpret_cast<uint4*>(grad_in + base) = g;
     } else {
-        grad_in[gid] = grad_out[gid];
+        for (uint i = base; i < min(base + 8u, p.count); ++i) {
+            if (p.apply_mask != 0u) {
+                uint bit = (__ldg(clip_mask + (i >> 5)) >> (i & 31u)) & 1u;
+                grad_in[i] = (bit != 0u) ? __ldg(grad_out + i) : 0u;
+            } else {
+                grad_in[i] = __ldg(grad_out + i);
+            }
+        }
     }
 }

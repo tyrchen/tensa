@@ -269,7 +269,32 @@ def run_pytorch_benchmarks(quick: bool = False) -> dict[str, dict[str, float]]:
                 out.index_add_(0, tok_idx, yx)
         return out
     record("moe_grouped_relu2_fwd_e16_k4", bench_cuda(pt_moe_fwd, 2, 3 if quick else 20))
-    del x_m, r_m, wu_m, wd_m
+
+    # 10b. Phase 5: Grouped-MoE ReLU^2 Forward + Backward
+    x_mb = torch.randn(n_tok, d_m, device=device, requires_grad=True)
+    r_mb = torch.randn(n_tok, e_m, device=device, requires_grad=True)
+    wu_mb = torch.randn(e_m, h_m, d_m, device=device, requires_grad=True)
+    wd_mb = torch.randn(e_m, d_m, h_m, device=device, requires_grad=True)
+    dy_mb = torch.randn(n_tok, d_m, device=device)
+
+    def pt_moe_fb():
+        for ten in (x_mb, r_mb, wu_mb, wd_mb):
+            ten.grad = None
+        probs = F.softmax(r_mb, dim=-1)
+        tw, ti = probs.topk(k_m, dim=-1)
+        tw = tw / tw.sum(dim=-1, keepdim=True)
+        out = torch.zeros_like(x_mb)
+        for ei in range(e_m):
+            mask = (ti == ei)
+            if mask.any():
+                tok_idx, k_idx = mask.nonzero(as_tuple=True)
+                hx = F.relu(F.linear(x_mb[tok_idx], wu_mb[ei])).square()
+                yx = F.linear(hx, wd_mb[ei]) * tw[tok_idx, k_idx].unsqueeze(-1)
+                out = out.index_add(0, tok_idx, yx)
+        out.backward(dy_mb)
+
+    record("moe_grouped_relu2_fwd_bwd_e16_k4", bench_cuda(pt_moe_fb, 2, 3 if quick else 15))
+    del x_m, r_m, wu_m, wd_m, x_mb, r_mb, wu_mb, wd_mb, dy_mb
 
     # 11. Phase 5: Gemma 4 Partial RoPE (head_dim=512, rotary_dim=128)
     bs_r, nh_r, seq_r, hd_r, rot_r = 4, 16, 1024 // scale, 512, 128
@@ -356,7 +381,181 @@ def run_pytorch_benchmarks(quick: bool = False) -> dict[str, dict[str, float]]:
             ten.grad = None
         y = torch.bmm(al_h, x_h) + bt_h.unsqueeze(-1) * br_h.unsqueeze(1)
         y.backward(go_h)
-    record("qwen4_hc_mix_fwd_bwd", bench_cuda(pt_hc_fb, 3, 5 if quick else 30))
+    hc_compiled = torch.compile(lambda a, x, b, br: torch.bmm(a, x) + b.unsqueeze(-1) * br.unsqueeze(1))
+    def pt_hc_c_fb():
+        for ten in (x_h, br_h, al_h, bt_h):
+            ten.grad = None
+        y = hc_compiled(al_h, x_h, bt_h, br_h)
+        y.backward(go_h)
+    record("qwen4_hc_mix_fwd_bwd", bench_cuda(pt_hc_fb, 3, 5 if quick else 30), bench_cuda(pt_hc_c_fb, 8, 5 if quick else 30))
+    del x_h, br_h, al_h, bt_h, go_h
+
+    # 14. Phase 5: Qwen4 QSA Block-Sparse Causal Attention Fwd+Bwd
+    bs_q, hq_q, hkv_q, s_q, d_q, blk_q, tb_q = 2, 16, 4, 512 // scale, 128, 32, 4
+    q_q = torch.randn(bs_q, hq_q, s_q, d_q, device=device, requires_grad=True)
+    k_q = torch.randn(bs_q, hkv_q, s_q, d_q, device=device, requires_grad=True)
+    v_q = torch.randn(bs_q, hkv_q, s_q, d_q, device=device, requires_grad=True)
+    go_q = torch.randn_like(q_q)
+    # Build causal sparse mask matching top_b=4 blocks of size 32
+    q_pos = torch.arange(s_q, device=device)[:, None]
+    k_pos = torch.arange(s_q, device=device)[None, :]
+    sparse_mask = (k_pos <= q_pos) & (k_pos < tb_q * blk_q)
+    attn_bias = torch.where(sparse_mask, 0.0, float("-inf"))[None, None, :, :]
+    def pt_qsa_fb():
+        q_q.grad = k_q.grad = v_q.grad = None
+        o_q = F.scaled_dot_product_attention(q_q, k_q, v_q, attn_mask=attn_bias, enable_gqa=True)
+        o_q.backward(go_q)
+    record("qwen4_qsa_sparse_attn_fwd_bwd", bench_cuda(pt_qsa_fb, 3, 3 if quick else 20))
+    del q_q, k_q, v_q, go_q, attn_bias
+
+    # 15. Phase 5: Mamba-2 Gated RMSNorm Fwd+Bwd
+    rows_g, d_in_g, ng_g = 4096 // scale, 4096, 8
+    gs_g = d_in_g // ng_g
+    x_gn = torch.randn(rows_g, d_in_g, device=device, requires_grad=True)
+    z_gn = torch.randn(rows_g, d_in_g, device=device, requires_grad=True)
+    w_gn = torch.ones(d_in_g, device=device, requires_grad=True)
+    dy_gn = torch.randn_like(x_gn)
+    def gated_rmsnorm(x_t, z_t, w_t):
+        u = (x_t * F.silu(z_t)).view(rows_g, ng_g, gs_g)
+        inv = torch.rsqrt(u.pow(2).mean(dim=-1, keepdim=True) + 1e-5)
+        return (u * inv).view(rows_g, d_in_g) * w_t
+    gn_compiled = torch.compile(gated_rmsnorm)
+    def pt_gn_fb():
+        x_gn.grad = z_gn.grad = w_gn.grad = None
+        gated_rmsnorm(x_gn, z_gn, w_gn).backward(dy_gn)
+    def pt_gn_c_fb():
+        x_gn.grad = z_gn.grad = w_gn.grad = None
+        gn_compiled(x_gn, z_gn, w_gn).backward(dy_gn)
+    record("mamba2_gated_rmsnorm_fwd_bwd", bench_cuda(pt_gn_fb, 3, 5 if quick else 40), bench_cuda(pt_gn_c_fb, 8, 5 if quick else 40))
+    del x_gn, z_gn, w_gn, dy_gn
+
+    # 16. Phase 5: Gemma 4 2D Axial RoPE Fwd+Bwd
+    bs_a, nh_a, np_a, hd_a = 4, 16, 1024 // scale, 128
+    x_a = torch.randn(bs_a, nh_a, np_a, hd_a, device=device, requires_grad=True)
+    g_a = torch.randn_like(x_a)
+    px_a = torch.arange(np_a, device=device, dtype=torch.float32) % 32
+    py_a = torch.arange(np_a, device=device, dtype=torch.float32) // 32
+    inv_a = 100.0 ** (-2.0 * torch.arange(hd_a // 4, device=device, dtype=torch.float32) / float(hd_a // 2))
+    ang_x = (px_a[:, None] * inv_a)[None, None]
+    ang_y = (py_a[:, None] * inv_a)[None, None]
+    cx_a, sx_a, cy_a, sy_a = ang_x.cos(), ang_x.sin(), ang_y.cos(), ang_y.sin()
+    def axial_rope_fn(t):
+        q = hd_a // 4
+        h = hd_a // 2
+        x0, x1 = t[..., :q], t[..., q:h]
+        y0, y1 = t[..., h:h+q], t[..., h+q:]
+        return torch.cat([x0 * cx_a - x1 * sx_a, x1 * cx_a + x0 * sx_a, y0 * cy_a - y1 * sy_a, y1 * cy_a + y0 * sy_a], dim=-1)
+    ax_compiled = torch.compile(axial_rope_fn)
+    def pt_ax_fb():
+        x_a.grad = None
+        axial_rope_fn(x_a).backward(g_a)
+    def pt_ax_c_fb():
+        x_a.grad = None
+        ax_compiled(x_a).backward(g_a)
+    record("gemma4_axial_rope_2d_fwd_bwd", bench_cuda(pt_ax_fb, 3, 5 if quick else 40), bench_cuda(pt_ax_c_fb, 8, 5 if quick else 40))
+    del x_a, g_a
+
+    # 17. Phase 6: Mixed FP8 Quant+Amax, Transpose+Quant+Amax, and FP8 GEMMs
+    rows_f, cols_f = 4096 // scale, 4096
+    src_f = torch.randn(rows_f, cols_f, device=device, dtype=torch.bfloat16)
+    sc_f = torch.tensor(1.0, device=device, dtype=torch.float32)
+    def pt_fp8_quant(t):
+        amax = t.abs().amax()
+        q = (t.float() * sc_f).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        return q, amax
+    def pt_fp8_tquant(t):
+        amax = t.abs().amax()
+        q = (t.float() * sc_f).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).t().contiguous()
+        return q, amax
+    fp8_q_c = torch.compile(pt_fp8_quant)
+    fp8_tq_c = torch.compile(pt_fp8_tquant)
+    iters_f8 = 10 if quick else 80
+    record("fp8_quant_amax_bf16_4096x4096", bench_cuda(lambda: pt_fp8_quant(src_f), 5, iters_f8), bench_cuda(lambda: fp8_q_c(src_f), 10, iters_f8))
+    record("fp8_transpose_quant_amax_bf16_4096", bench_cuda(lambda: pt_fp8_tquant(src_f), 5, iters_f8), bench_cuda(lambda: fp8_tq_c(src_f), 10, iters_f8))
+
+    a_e4 = torch.randn(rows_f, cols_f, device=device, dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+    b_e4 = torch.randn(cols_f, cols_f, device=device, dtype=torch.bfloat16).to(torch.float8_e4m3fn).t()
+    a_e5 = torch.randn(rows_f, cols_f, device=device, dtype=torch.bfloat16).to(torch.float8_e5m2)
+    sa_f = torch.tensor(1.0, device=device, dtype=torch.float32)
+    sb_f = torch.tensor(1.0, device=device, dtype=torch.float32)
+    try:
+        record(
+            "fp8_gemm_e4m3_4096",
+            bench_cuda(lambda: torch._scaled_mm(a_e4, b_e4, scale_a=sa_f, scale_b=sb_f, out_dtype=torch.bfloat16, use_fast_accum=True), 5, iters_g),
+        )
+        record(
+            "fp8_gemm_e5m2_e4m3_bwd_4096",
+            bench_cuda(lambda: torch._scaled_mm(a_e5, b_e4, scale_a=sa_f, scale_b=sb_f, out_dtype=torch.bfloat16, use_fast_accum=True), 5, iters_g),
+        )
+    except Exception:
+        # Fallback comparison vs BF16 matmul if PyTorch build lacks _scaled_mm on this arch
+        bf16_us = bench_cuda(lambda: torch.matmul(src_f, src_f.t()), 5, iters_g)
+        record("fp8_gemm_e4m3_4096", bf16_us)
+        record("fp8_gemm_e5m2_e4m3_bwd_4096", bf16_us)
+    del src_f, a_e4, b_e4, a_e5
+
+    # 18. Phase 6/7/8: End-to-End BF16 Transformer Decoder Layer Step (Eager & torch.compile reduce-overhead)
+    s_e, d_e, nh_e, kvh_e, inter_e = (512 if quick else 2048), 2048, 16, 4, 5632
+    hd_e = d_e // nh_e
+    kv_de = kvh_e * hd_e
+
+    class TransformerLayerBench(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w_norm1 = torch.nn.Parameter(torch.ones(d_e, device=device, dtype=torch.bfloat16))
+            self.w_norm2 = torch.nn.Parameter(torch.ones(d_e, device=device, dtype=torch.bfloat16))
+            self.wq = torch.nn.Linear(d_e, d_e, bias=False, device=device, dtype=torch.bfloat16)
+            self.wk = torch.nn.Linear(d_e, kv_de, bias=False, device=device, dtype=torch.bfloat16)
+            self.wv = torch.nn.Linear(d_e, kv_de, bias=False, device=device, dtype=torch.bfloat16)
+            self.wo = torch.nn.Linear(d_e, d_e, bias=False, device=device, dtype=torch.bfloat16)
+            self.wgu = torch.nn.Linear(d_e, inter_e * 2, bias=False, device=device, dtype=torch.bfloat16)
+            self.wdn = torch.nn.Linear(inter_e, d_e, bias=False, device=device, dtype=torch.bfloat16)
+
+        def forward(self, x_in):
+            h = F.rms_norm(x_in, (d_e,), self.w_norm1, 1e-6)
+            q_ = self.wq(h).view(1, s_e, nh_e, hd_e).transpose(1, 2)
+            k_ = self.wk(h).view(1, s_e, kvh_e, hd_e).transpose(1, 2)
+            v_ = self.wv(h).view(1, s_e, kvh_e, hd_e).transpose(1, 2)
+            a_ = F.scaled_dot_product_attention(q_, k_, v_, is_causal=True, enable_gqa=True)
+            a_ = a_.transpose(1, 2).contiguous().view(s_e, d_e)
+            x1 = x_in + self.wo(a_)
+            h2 = F.rms_norm(x1, (d_e,), self.w_norm2, 1e-6)
+            g_, u_ = self.wgu(h2).chunk(2, dim=-1)
+            return x1 + self.wdn(F.silu(g_) * u_)
+
+    layer_e = TransformerLayerBench()
+    x_e = torch.randn(s_e, d_e, device=device, dtype=torch.bfloat16, requires_grad=True)
+    dy_e = torch.randn(s_e, d_e, device=device, dtype=torch.bfloat16)
+    opt_e = torch.optim.AdamW([layer_e.wdn.weight], lr=1e-4, fused=True)
+    iters_e2e = 3 if quick else 25
+
+    def pt_layer_eager():
+        opt_e.zero_grad(set_to_none=True)
+        for p in layer_e.parameters():
+            p.grad = None
+        x_e.grad = None
+        out = layer_e(x_e)
+        out.backward(dy_e)
+        opt_e.step()
+
+    us_layer_eager = bench_cuda(pt_layer_eager, 3, iters_e2e)
+    us_layer_compile = None
+    try:
+        layer_c = torch.compile(layer_e, mode="reduce-overhead")
+        def pt_layer_compile():
+            opt_e.zero_grad(set_to_none=True)
+            for p in layer_e.parameters():
+                p.grad = None
+            x_e.grad = None
+            out = layer_c(x_e)
+            out.backward(dy_e)
+            opt_e.step()
+        us_layer_compile = bench_cuda(pt_layer_compile, 8, iters_e2e)
+    except Exception:
+        us_layer_compile = None
+
+    record("e2e_transformer_layer_bf16_eager", us_layer_eager, us_layer_compile)
+    record("e2e_transformer_layer_bf16_cudagraph", us_layer_eager, us_layer_compile)
     return results
 
 

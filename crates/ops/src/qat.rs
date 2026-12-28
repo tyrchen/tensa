@@ -166,6 +166,7 @@ fn validate_qat_views<B: Backend>(
 
 /// Pre-compiled backend-neutral Group-STE QAT kernels (`CPU` / `Metal` / `CUDA`).
 pub struct SharedQatOps<B: Backend> {
+    is_cuda: bool,
     fwd_f32: B::Kernel,
     fwd_bf16: B::Kernel,
     bwd_f32: B::Kernel,
@@ -185,7 +186,17 @@ impl<B: Backend> SharedQatOps<B> {
     ///
     /// Returns [`BackendError::Pipeline`] if any QAT kernel symbol is missing.
     pub fn from_library(library: &B::Library) -> Result<Self> {
+        Self::from_library_for_device(library, false)
+    }
+
+    /// Resolves all Group-STE QAT kernels with backend-specific CTA geometry (`is_cuda`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Pipeline`] if any QAT kernel symbol is missing.
+    pub fn from_library_for_device(library: &B::Library, is_cuda: bool) -> Result<Self> {
         Ok(Self {
+            is_cuda,
             fwd_f32: library.kernel("fake_quantize_group_ste_fwd_f32")?,
             fwd_bf16: library.kernel("fake_quantize_group_ste_fwd_bf16")?,
             bwd_f32: library.kernel("fake_quantize_ste_bwd_f32")?,
@@ -360,7 +371,12 @@ impl<B: Backend> SharedQatOps<B> {
         enc.set_buffer(1, clip_mask)?;
         enc.set_buffer(2, grad_in)?;
         enc.set_bytes(3, &params)?;
-        enc.dispatch_threads((count, 1, 1), (count.min(256), 1, 1))
+        let work = if self.is_cuda {
+            count.div_ceil(4)
+        } else {
+            count
+        };
+        enc.dispatch_threads((work, 1, 1), (work.min(256), 1, 1))
     }
 
     /// Encodes BF16 STE backward (`grad_out_bf16 -> grad_in_bf16`), optionally masking out-of-range
@@ -407,6 +423,11 @@ impl<B: Backend> SharedQatOps<B> {
         enc.set_buffer(1, clip_mask)?;
         enc.set_buffer(2, grad_in)?;
         enc.set_bytes(3, &params)?;
-        enc.dispatch_threads((count, 1, 1), (count.min(256), 1, 1))
+        let work = if self.is_cuda {
+            count.div_ceil(8)
+        } else {
+            count
+        };
+        enc.dispatch_threads((work, 1, 1), (work.min(256), 1, 1))
     }
 }

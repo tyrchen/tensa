@@ -1,8 +1,9 @@
 // GPU-first Mixed FP8 Training Kernels (`F8E4M3` / `F8E5M2`, `clade:DES-545` §2.3 #5,
 // `clade:PLAN-125` PR-6.2):
-// - Fused per-tensor quantization + warp-reduced atomicMax amax (F32 & BF16 -> E4M3 / E5M2)
-// - Fused 32x33 bank-conflict-free tiled transpose + FP8 quantization + amax
-// - Dequantization (E4M3 / E5M2 -> F32 / BF16)
+// Roofline-optimized for NVIDIA Ampere / Hopper / Blackwell (SM80+):
+// - 128-bit vectorized `float4 -> uchar4` and `uint4 (8xBF16) -> uint2 (8xFP8)` fused quant+amax
+// - Fast-path interior 32x33 bank-conflict-free tiled transpose + FP8 quant + amax
+// - Vectorized 128-bit FP8 -> F32 / BF16 dequantization
 // - Zero-D2H device-side TransformerEngine delayed scaling update + NaN/Inf strike tracker
 
 #include "common.cuh"
@@ -30,7 +31,6 @@ struct Fp8DelayedUpdateParams {
 
 static __device__ __forceinline__ uint fp8t_abs_order_bits(float v) {
     uint u = __float_as_uint(v) & 0x7FFFFFFFu;
-    // Canonicalize any NaN to quiet NaN (0x7FC00000 > +Inf > all finite values).
     return (u > 0x7F800000u) ? 0x7FC00000u : u;
 }
 
@@ -46,7 +46,6 @@ static __device__ __forceinline__ uchar fp8t_f32_to_e4m3(float val) {
         return static_cast<uchar>(sign | 0x7Eu);
     }
     if (a < 0.001953125f) {
-        // Subnormal: step = 2^-9, round to nearest even.
         float q = rintf(a * 512.0f);
         uint m = static_cast<uint>(q);
         if (m >= 8u) {
@@ -92,11 +91,9 @@ static __device__ __forceinline__ uchar fp8t_f32_to_e5m2_sat(float val) {
     }
     float a = fabsf(val);
     if (a >= 57344.0f) {
-        // Saturate finite/Inf overflow to max finite E5M2 (0x7B = 57344.0).
         return static_cast<uchar>(sign | 0x7Bu);
     }
     if (a < 6.103515625e-5f) {
-        // Subnormal: step = 2^-16.
         float q = rintf(a * 65536.0f);
         uint m = static_cast<uint>(q);
         if (m >= 4u) {
@@ -139,7 +136,7 @@ static __device__ __forceinline__ float fp8t_e4m3_to_f32(uchar bits) {
     }
     if (exp == 0u) {
         if (mant == 0u) return __uint_as_float(sign);
-        float v = static_cast<float>(mant) * 0.001953125f; // 2^-9
+        float v = static_cast<float>(mant) * 0.001953125f;
         return (sign != 0u) ? -v : v;
     }
     return __uint_as_float(sign | ((exp + 120u) << 23) | (mant << 20));
@@ -155,7 +152,7 @@ static __device__ __forceinline__ float fp8t_e5m2_to_f32(uchar bits) {
     }
     if (exp == 0u) {
         if (mant == 0u) return __uint_as_float(sign);
-        float v = static_cast<float>(mant) * 1.52587890625e-5f; // 2^-16
+        float v = static_cast<float>(mant) * 1.52587890625e-5f;
         return (sign != 0u) ? -v : v;
     }
     return __uint_as_float(sign | ((exp + 112u) << 23) | (mant << 21));
@@ -178,7 +175,14 @@ static __device__ __forceinline__ uint fp8t_warp_max_u32(uint v) {
     return v;
 }
 
-// Fused FP32 -> FP8 (E4M3 or E5M2) quantization + device atomicMax amax reduction.
+static __device__ __forceinline__ uint fp8t_pack4(uchar b0, uchar b1, uchar b2, uchar b3) {
+    return static_cast<uint>(b0)
+        | (static_cast<uint>(b1) << 8)
+        | (static_cast<uint>(b2) << 16)
+        | (static_cast<uint>(b3) << 24);
+}
+
+// Vectorized FP32 -> FP8 (E4M3 or E5M2) quantization + device atomicMax amax reduction.
 TENSA_KERNEL_BOUNDS(256, 4) fp8_quant_amax_f32(
     TENSA_GRID_PARAM,
     const float* __restrict__ src,
@@ -187,16 +191,36 @@ TENSA_KERNEL_BOUNDS(256, 4) fp8_quant_amax_f32(
     uint* __restrict__ amax_bits_out,
     const Fp8QuantParams p
 ) {
-    const float scale = scale_ptr[0];
+    const float scale = __ldg(scale_ptr);
     const uint tid = thread_index_in_threadgroup();
     const uint bid = threadgroup_position_in_grid().x;
     const uint stride = gridDim.x * blockDim.x;
     uint local_max = 0u;
 
-    for (uint i = bid * blockDim.x + tid; i < p.count; i += stride) {
-        float x = src[i];
-        uint ab = fp8t_abs_order_bits(x);
-        if (ab > local_max) local_max = ab;
+    const bool vec_ok = ((reinterpret_cast<unsigned long long>(src) & 15ull) == 0ull)
+        && ((reinterpret_cast<unsigned long long>(dst) & 3ull) == 0ull);
+    const uint vec_n = vec_ok ? (p.count >> 2) : 0u;
+    if (vec_n > 0u) {
+        const float4* __restrict__ src4 = reinterpret_cast<const float4*>(src);
+        uint* __restrict__ dst4 = reinterpret_cast<uint*>(dst);
+        for (uint i = bid * blockDim.x + tid; i < vec_n; i += stride) {
+            float4 v = __ldg(src4 + i);
+            local_max = max(local_max, fp8t_abs_order_bits(v.x));
+            local_max = max(local_max, fp8t_abs_order_bits(v.y));
+            local_max = max(local_max, fp8t_abs_order_bits(v.z));
+            local_max = max(local_max, fp8t_abs_order_bits(v.w));
+            dst4[i] = fp8t_pack4(
+                fp8t_quant(v.x * scale, p.format),
+                fp8t_quant(v.y * scale, p.format),
+                fp8t_quant(v.z * scale, p.format),
+                fp8t_quant(v.w * scale, p.format)
+            );
+        }
+    }
+    const uint tail = vec_n << 2;
+    for (uint i = tail + bid * blockDim.x + tid; i < p.count; i += stride) {
+        float x = __ldg(src + i);
+        local_max = max(local_max, fp8t_abs_order_bits(x));
         dst[i] = fp8t_quant(x * scale, p.format);
     }
 
@@ -215,7 +239,7 @@ TENSA_KERNEL_BOUNDS(256, 4) fp8_quant_amax_f32(
     }
 }
 
-// Fused BF16 -> FP8 (E4M3 or E5M2) quantization + device atomicMax amax reduction.
+// Vectorized BF16 -> FP8 (`uint4` 8 BF16 -> `uint2` 8 FP8) + device atomicMax amax reduction.
 TENSA_KERNEL_BOUNDS(256, 4) fp8_quant_amax_bf16(
     TENSA_GRID_PARAM,
     const ushort* __restrict__ src,
@@ -224,16 +248,56 @@ TENSA_KERNEL_BOUNDS(256, 4) fp8_quant_amax_bf16(
     uint* __restrict__ amax_bits_out,
     const Fp8QuantParams p
 ) {
-    const float scale = scale_ptr[0];
+    const float scale = __ldg(scale_ptr);
     const uint tid = thread_index_in_threadgroup();
     const uint bid = threadgroup_position_in_grid().x;
     const uint stride = gridDim.x * blockDim.x;
     uint local_max = 0u;
 
-    for (uint i = bid * blockDim.x + tid; i < p.count; i += stride) {
-        float x = bf16_to_f32(src[i]);
-        uint ab = fp8t_abs_order_bits(x);
-        if (ab > local_max) local_max = ab;
+    const bool vec_ok = ((reinterpret_cast<unsigned long long>(src) & 15ull) == 0ull)
+        && ((reinterpret_cast<unsigned long long>(dst) & 7ull) == 0ull);
+    const uint vec_n = vec_ok ? (p.count >> 3) : 0u;
+    if (vec_n > 0u) {
+        const uint4* __restrict__ src8 = reinterpret_cast<const uint4*>(src);
+        uint2* __restrict__ dst8 = reinterpret_cast<uint2*>(dst);
+        for (uint i = bid * blockDim.x + tid; i < vec_n; i += stride) {
+            uint4 pk = __ldg(src8 + i);
+            float f0 = bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu));
+            float f1 = bf16_to_f32(static_cast<ushort>(pk.x >> 16));
+            float f2 = bf16_to_f32(static_cast<ushort>(pk.y & 0xFFFFu));
+            float f3 = bf16_to_f32(static_cast<ushort>(pk.y >> 16));
+            float f4 = bf16_to_f32(static_cast<ushort>(pk.z & 0xFFFFu));
+            float f5 = bf16_to_f32(static_cast<ushort>(pk.z >> 16));
+            float f6 = bf16_to_f32(static_cast<ushort>(pk.w & 0xFFFFu));
+            float f7 = bf16_to_f32(static_cast<ushort>(pk.w >> 16));
+            local_max = max(local_max, fp8t_abs_order_bits(f0));
+            local_max = max(local_max, fp8t_abs_order_bits(f1));
+            local_max = max(local_max, fp8t_abs_order_bits(f2));
+            local_max = max(local_max, fp8t_abs_order_bits(f3));
+            local_max = max(local_max, fp8t_abs_order_bits(f4));
+            local_max = max(local_max, fp8t_abs_order_bits(f5));
+            local_max = max(local_max, fp8t_abs_order_bits(f6));
+            local_max = max(local_max, fp8t_abs_order_bits(f7));
+            uint2 out;
+            out.x = fp8t_pack4(
+                fp8t_quant(f0 * scale, p.format),
+                fp8t_quant(f1 * scale, p.format),
+                fp8t_quant(f2 * scale, p.format),
+                fp8t_quant(f3 * scale, p.format)
+            );
+            out.y = fp8t_pack4(
+                fp8t_quant(f4 * scale, p.format),
+                fp8t_quant(f5 * scale, p.format),
+                fp8t_quant(f6 * scale, p.format),
+                fp8t_quant(f7 * scale, p.format)
+            );
+            dst8[i] = out;
+        }
+    }
+    const uint tail = vec_n << 3;
+    for (uint i = tail + bid * blockDim.x + tid; i < p.count; i += stride) {
+        float x = bf16_to_f32(__ldg(src + i));
+        local_max = max(local_max, fp8t_abs_order_bits(x));
         dst[i] = fp8t_quant(x * scale, p.format);
     }
 
@@ -253,8 +317,7 @@ TENSA_KERNEL_BOUNDS(256, 4) fp8_quant_amax_bf16(
 }
 
 // Fused 32x33 bank-conflict-free tiled transpose + FP8 quantization + amax (FP32 input).
-// Input: `src[rows, cols]` -> Output: `dst_t[cols, rows]`.
-TENSA_KERNEL_BOUNDS(256, 2) fp8_quant_transpose_amax_f32(
+TENSA_KERNEL_BOUNDS(256, 4) fp8_quant_transpose_amax_f32(
     TENSA_GRID_PARAM,
     const float* __restrict__ src,
     uchar* __restrict__ dst_t,
@@ -265,34 +328,47 @@ TENSA_KERNEL_BOUNDS(256, 2) fp8_quant_transpose_amax_f32(
     __shared__ uchar tile[32][33];
     __shared__ uint smem_max[8];
 
-    const float scale = scale_ptr[0];
+    const float scale = __ldg(scale_ptr);
     const uint tid = thread_index_in_threadgroup();
     const uint lx = tid & 31u;
-    const uint ly = tid >> 5; // 0..7
+    const uint ly = tid >> 5;
     const uint tile_col = threadgroup_position_in_grid().x * 32u;
     const uint tile_row = threadgroup_position_in_grid().y * 32u;
     uint local_max = 0u;
 
+    const bool full_tile = (tile_row + 32u <= p.rows) && (tile_col + 32u <= p.cols);
     const uint c_in = tile_col + lx;
-    for (uint dy = 0u; dy < 32u; dy += 8u) {
-        uint r_in = tile_row + ly + dy;
-        uchar q = 0u;
-        if (r_in < p.rows && c_in < p.cols) {
-            float x = src[static_cast<unsigned long long>(r_in) * p.cols + c_in];
-            uint ab = fp8t_abs_order_bits(x);
-            if (ab > local_max) local_max = ab;
-            q = fp8t_quant(x * scale, p.format);
+    if (full_tile) {
+#pragma unroll
+        for (uint dy = 0u; dy < 32u; dy += 8u) {
+            float x = __ldg(src + static_cast<unsigned long long>(tile_row + ly + dy) * p.cols + c_in);
+            local_max = max(local_max, fp8t_abs_order_bits(x));
+            tile[ly + dy][lx] = fp8t_quant(x * scale, p.format);
         }
-        tile[ly + dy][lx] = q;
-    }
-    __syncthreads();
-
-    const uint r_out_base = tile_col;
-    const uint c_out = tile_row + lx;
-    for (uint dy = 0u; dy < 32u; dy += 8u) {
-        uint r_out = r_out_base + ly + dy;
-        if (r_out < p.cols && c_out < p.rows) {
-            dst_t[static_cast<unsigned long long>(r_out) * p.rows + c_out] = tile[lx][ly + dy];
+        __syncthreads();
+        const uint c_out = tile_row + lx;
+#pragma unroll
+        for (uint dy = 0u; dy < 32u; dy += 8u) {
+            dst_t[static_cast<unsigned long long>(tile_col + ly + dy) * p.rows + c_out] = tile[lx][ly + dy];
+        }
+    } else {
+        for (uint dy = 0u; dy < 32u; dy += 8u) {
+            uint r_in = tile_row + ly + dy;
+            uchar q = 0u;
+            if (r_in < p.rows && c_in < p.cols) {
+                float x = __ldg(src + static_cast<unsigned long long>(r_in) * p.cols + c_in);
+                local_max = max(local_max, fp8t_abs_order_bits(x));
+                q = fp8t_quant(x * scale, p.format);
+            }
+            tile[ly + dy][lx] = q;
+        }
+        __syncthreads();
+        const uint c_out = tile_row + lx;
+        for (uint dy = 0u; dy < 32u; dy += 8u) {
+            uint r_out = tile_col + ly + dy;
+            if (r_out < p.cols && c_out < p.rows) {
+                dst_t[static_cast<unsigned long long>(r_out) * p.rows + c_out] = tile[lx][ly + dy];
+            }
         }
     }
 
@@ -311,7 +387,7 @@ TENSA_KERNEL_BOUNDS(256, 2) fp8_quant_transpose_amax_f32(
 }
 
 // Fused 32x33 bank-conflict-free tiled transpose + FP8 quantization + amax (BF16 input).
-TENSA_KERNEL_BOUNDS(256, 2) fp8_quant_transpose_amax_bf16(
+TENSA_KERNEL_BOUNDS(256, 4) fp8_quant_transpose_amax_bf16(
     TENSA_GRID_PARAM,
     const ushort* __restrict__ src,
     uchar* __restrict__ dst_t,
@@ -322,7 +398,7 @@ TENSA_KERNEL_BOUNDS(256, 2) fp8_quant_transpose_amax_bf16(
     __shared__ uchar tile[32][33];
     __shared__ uint smem_max[8];
 
-    const float scale = scale_ptr[0];
+    const float scale = __ldg(scale_ptr);
     const uint tid = thread_index_in_threadgroup();
     const uint lx = tid & 31u;
     const uint ly = tid >> 5;
@@ -330,26 +406,39 @@ TENSA_KERNEL_BOUNDS(256, 2) fp8_quant_transpose_amax_bf16(
     const uint tile_row = threadgroup_position_in_grid().y * 32u;
     uint local_max = 0u;
 
+    const bool full_tile = (tile_row + 32u <= p.rows) && (tile_col + 32u <= p.cols);
     const uint c_in = tile_col + lx;
-    for (uint dy = 0u; dy < 32u; dy += 8u) {
-        uint r_in = tile_row + ly + dy;
-        uchar q = 0u;
-        if (r_in < p.rows && c_in < p.cols) {
-            float x = bf16_to_f32(src[static_cast<unsigned long long>(r_in) * p.cols + c_in]);
-            uint ab = fp8t_abs_order_bits(x);
-            if (ab > local_max) local_max = ab;
-            q = fp8t_quant(x * scale, p.format);
+    if (full_tile) {
+#pragma unroll
+        for (uint dy = 0u; dy < 32u; dy += 8u) {
+            float x = bf16_to_f32(__ldg(src + static_cast<unsigned long long>(tile_row + ly + dy) * p.cols + c_in));
+            local_max = max(local_max, fp8t_abs_order_bits(x));
+            tile[ly + dy][lx] = fp8t_quant(x * scale, p.format);
         }
-        tile[ly + dy][lx] = q;
-    }
-    __syncthreads();
-
-    const uint r_out_base = tile_col;
-    const uint c_out = tile_row + lx;
-    for (uint dy = 0u; dy < 32u; dy += 8u) {
-        uint r_out = r_out_base + ly + dy;
-        if (r_out < p.cols && c_out < p.rows) {
-            dst_t[static_cast<unsigned long long>(r_out) * p.rows + c_out] = tile[lx][ly + dy];
+        __syncthreads();
+        const uint c_out = tile_row + lx;
+#pragma unroll
+        for (uint dy = 0u; dy < 32u; dy += 8u) {
+            dst_t[static_cast<unsigned long long>(tile_col + ly + dy) * p.rows + c_out] = tile[lx][ly + dy];
+        }
+    } else {
+        for (uint dy = 0u; dy < 32u; dy += 8u) {
+            uint r_in = tile_row + ly + dy;
+            uchar q = 0u;
+            if (r_in < p.rows && c_in < p.cols) {
+                float x = bf16_to_f32(__ldg(src + static_cast<unsigned long long>(r_in) * p.cols + c_in));
+                local_max = max(local_max, fp8t_abs_order_bits(x));
+                q = fp8t_quant(x * scale, p.format);
+            }
+            tile[ly + dy][lx] = q;
+        }
+        __syncthreads();
+        const uint c_out = tile_row + lx;
+        for (uint dy = 0u; dy < 32u; dy += 8u) {
+            uint r_out = tile_col + ly + dy;
+            if (r_out < p.cols && c_out < p.rows) {
+                dst_t[static_cast<unsigned long long>(r_out) * p.rows + c_out] = tile[lx][ly + dy];
+            }
         }
     }
 
@@ -367,7 +456,7 @@ TENSA_KERNEL_BOUNDS(256, 2) fp8_quant_transpose_amax_bf16(
     }
 }
 
-// Dequantizes FP8 (E4M3/E5M2) -> FP32 applying device `inv_scale[0]`.
+// Vectorized FP8 -> FP32 dequantization (4 elements per thread).
 TENSA_KERNEL_BOUNDS(256, 4) fp8_dequant_to_f32(
     TENSA_GRID_PARAM,
     const uchar* __restrict__ src,
@@ -375,12 +464,28 @@ TENSA_KERNEL_BOUNDS(256, 4) fp8_dequant_to_f32(
     const float* __restrict__ inv_scale_ptr,
     const Fp8QuantParams p
 ) {
-    const uint idx = thread_position_in_grid().x;
-    if (idx >= p.count) return;
-    dst[idx] = fp8t_dequant(src[idx], p.format) * inv_scale_ptr[0];
+    const uint base = thread_position_in_grid().x << 2;
+    if (base >= p.count) return;
+    const float inv_s = __ldg(inv_scale_ptr);
+    if (base + 4u <= p.count
+        && ((reinterpret_cast<unsigned long long>(src) & 3ull) == 0ull)
+        && ((reinterpret_cast<unsigned long long>(dst) & 15ull) == 0ull)) {
+        uint pk = __ldg(reinterpret_cast<const uint*>(src + base));
+        float4 out = make_float4(
+            fp8t_dequant(static_cast<uchar>(pk & 0xFFu), p.format) * inv_s,
+            fp8t_dequant(static_cast<uchar>((pk >> 8) & 0xFFu), p.format) * inv_s,
+            fp8t_dequant(static_cast<uchar>((pk >> 16) & 0xFFu), p.format) * inv_s,
+            fp8t_dequant(static_cast<uchar>((pk >> 24) & 0xFFu), p.format) * inv_s
+        );
+        *reinterpret_cast<float4*>(dst + base) = out;
+    } else {
+        for (uint i = base; i < min(base + 4u, p.count); ++i) {
+            dst[i] = fp8t_dequant(__ldg(src + i), p.format) * inv_s;
+        }
+    }
 }
 
-// Dequantizes FP8 (E4M3/E5M2) -> BF16 applying device `inv_scale[0]`.
+// Vectorized FP8 -> BF16 dequantization (4 elements per thread).
 TENSA_KERNEL_BOUNDS(256, 4) fp8_dequant_to_bf16(
     TENSA_GRID_PARAM,
     const uchar* __restrict__ src,
@@ -388,14 +493,33 @@ TENSA_KERNEL_BOUNDS(256, 4) fp8_dequant_to_bf16(
     const float* __restrict__ inv_scale_ptr,
     const Fp8QuantParams p
 ) {
-    const uint idx = thread_position_in_grid().x;
-    if (idx >= p.count) return;
-    dst[idx] = f32_to_bf16(fp8t_dequant(src[idx], p.format) * inv_scale_ptr[0]);
+    const uint base = thread_position_in_grid().x << 2;
+    if (base >= p.count) return;
+    const float inv_s = __ldg(inv_scale_ptr);
+    if (base + 4u <= p.count
+        && ((reinterpret_cast<unsigned long long>(src) & 3ull) == 0ull)
+        && ((reinterpret_cast<unsigned long long>(dst) & 7ull) == 0ull)) {
+        uint pk = __ldg(reinterpret_cast<const uint*>(src + base));
+        float f0 = fp8t_dequant(static_cast<uchar>(pk & 0xFFu), p.format) * inv_s;
+        float f1 = fp8t_dequant(static_cast<uchar>((pk >> 8) & 0xFFu), p.format) * inv_s;
+        float f2 = fp8t_dequant(static_cast<uchar>((pk >> 16) & 0xFFu), p.format) * inv_s;
+        float f3 = fp8t_dequant(static_cast<uchar>((pk >> 24) & 0xFFu), p.format) * inv_s;
+        uint2 out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        out.x = tensa_f32x2_to_bf16x2(f0, f1);
+        out.y = tensa_f32x2_to_bf16x2(f2, f3);
+#else
+        out.x = tensa_pack_bf16x2(f32_to_bf16(f0), f32_to_bf16(f1));
+        out.y = tensa_pack_bf16x2(f32_to_bf16(f2), f32_to_bf16(f3));
+#endif
+        *reinterpret_cast<uint2*>(dst + base) = out;
+    } else {
+        for (uint i = base; i < min(base + 4u, p.count); ++i) {
+            dst[i] = f32_to_bf16(fp8t_dequant(__ldg(src + i), p.format) * inv_s);
+        }
+    }
 }
 
-// Zero-D2H device-side TransformerEngine delayed scaling update + NaN/Inf circuit breaker.
-// `state_u32`: `[cursor, nan_strikes, skip_step, fallen_back_bf16]`.
-// `scale_buf`: `[scale, inv_scale]`.
 TENSA_KERNEL_BOUNDS(1, 1) fp8_update_delayed_scale_f32(
     TENSA_GRID_PARAM,
     uint* __restrict__ amax_cur_bits,
@@ -406,22 +530,20 @@ TENSA_KERNEL_BOUNDS(1, 1) fp8_update_delayed_scale_f32(
 ) {
     if (thread_position_in_grid().x != 0u) return;
     uint cur_bits = amax_cur_bits[0];
-    amax_cur_bits[0] = 0u; // Reset accumulator for next step.
+    amax_cur_bits[0] = 0u;
 
-    // Non-finite amax (`>= +Inf` in unsigned magnitude order): record strike and skip step.
     if (cur_bits >= 0x7F800000u) {
         uint strikes = state_u32[1] + 1u;
         state_u32[1] = strikes;
-        state_u32[2] = 1u; // skip_step = true
+        state_u32[2] = 1u;
         if (p.max_nan_strikes > 0u && strikes >= p.max_nan_strikes) {
-            state_u32[3] = 1u; // fallen_back_bf16 = true
+            state_u32[3] = 1u;
         }
         return;
     }
 
-    // Clean finite step resets consecutive NaN/Inf strike streak.
     state_u32[1] = 0u;
-    state_u32[2] = 0u; // skip_step = false
+    state_u32[2] = 0u;
     float cur_amax = __uint_as_float(cur_bits);
     uint hlen = (p.history_len > 0u) ? p.history_len : 1u;
     uint cursor = state_u32[0] % hlen;

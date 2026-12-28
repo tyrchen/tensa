@@ -137,6 +137,7 @@ pub const fn moe_max_tiles(num_tokens: usize, top_k: usize, num_experts: usize) 
 
 /// Pre-compiled zero-sync GPU Grouped-MoE training kernels bound to a [`Backend`].
 pub struct SharedMoeTrainOps<B: Backend> {
+    is_cuda: bool,
     router_topk_softmax_fwd: B::Kernel,
     expert_prefix_tiles: B::Kernel,
     permute_tokens: B::Kernel,
@@ -168,7 +169,16 @@ impl<B: Backend> SharedMoeTrainOps<B> {
     /// # Errors
     /// Returns [`BackendError`] if any kernel symbol is missing.
     pub fn from_library(library: &B::Library) -> Result<Self> {
+        Self::from_library_for_device(library, false)
+    }
+
+    /// Looks up all Grouped-MoE training kernels with backend-specific CTA geometry (`is_cuda`).
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if any kernel symbol is missing.
+    pub fn from_library_for_device(library: &B::Library, is_cuda: bool) -> Result<Self> {
         Ok(Self {
+            is_cuda,
             router_topk_softmax_fwd: library.kernel("moe_router_topk_softmax_fwd_f32")?,
             expert_prefix_tiles: library.kernel("moe_expert_prefix_tiles_u32")?,
             permute_tokens: library.kernel("moe_permute_tokens_f32")?,
@@ -263,7 +273,11 @@ impl<B: Backend> SharedMoeTrainOps<B> {
         enc.set_buffer(6, expert_prob_sum)?;
         enc.set_buffer(7, z_loss_accum)?;
         enc.set_bytes(8, &params)?;
-        enc.dispatch_threads((n, 1, 1), (n.min(256), 1, 1))
+        if self.is_cuda {
+            enc.dispatch_threadgroups((n.div_ceil(256), 1, 1), (256, 1, 1))
+        } else {
+            enc.dispatch_threads((n, 1, 1), (n.min(256), 1, 1))
+        }
     }
 
     /// Builds `expert_offsets[E+1]`, zeros `expert_cursor[E]`, builds homogeneous GPU expert tile
@@ -378,7 +392,11 @@ impl<B: Backend> SharedMoeTrainOps<B> {
         enc.set_buffer(5, tok_k_to_slot)?;
         enc.set_buffer(6, perm_to_tok)?;
         enc.set_bytes(7, &params)?;
-        enc.dispatch_threads((slots, 1, 1), (slots.min(256), 1, 1))
+        if self.is_cuda {
+            enc.dispatch_threadgroups((slots, 1, 1), (128, 1, 1))
+        } else {
+            enc.dispatch_threads((slots, 1, 1), (slots.min(256), 1, 1))
+        }
     }
 
     /// Homogeneous expert-tiled grouped GEMM forward (`perm_x[S, in] @ W[e, out, in]^T`).
@@ -420,8 +438,6 @@ impl<B: Backend> SharedMoeTrainOps<B> {
         if slots == 0 || max_t == 0 || out_d == 0 {
             return Ok(());
         }
-        let gx = out_d.div_ceil(MOE_TRAIN_TILE_N);
-        let gy = max_t;
         enc.set_kernel(&self.grouped_gemm_fwd)?;
         enc.set_buffer(0, perm_x)?;
         enc.set_buffer(1, expert_w)?;
@@ -431,7 +447,15 @@ impl<B: Backend> SharedMoeTrainOps<B> {
         enc.set_buffer(5, tile_count)?;
         enc.set_buffer(6, out_y)?;
         enc.set_bytes(7, &params)?;
-        enc.dispatch_threadgroups((gx, gy, 1), (MOE_TRAIN_TILE_N, MOE_TRAIN_TILE_M, 1))
+        if self.is_cuda {
+            let gx = out_d.div_ceil(64);
+            let gy = (slots.div_ceil(64) + e).min(max_t);
+            enc.dispatch_threadgroups((gx, gy, 1), (128, 1, 1))
+        } else {
+            let gx = out_d.div_ceil(MOE_TRAIN_TILE_N);
+            let gy = max_t;
+            enc.dispatch_threadgroups((gx, gy, 1), (MOE_TRAIN_TILE_N, MOE_TRAIN_TILE_M, 1))
+        }
     }
 
     /// Homogeneous expert-tiled grouped GEMM backward `dX` (`d_y[S, out] @ W[e, out, in]`).
@@ -475,8 +499,6 @@ impl<B: Backend> SharedMoeTrainOps<B> {
         if slots == 0 || max_t == 0 || in_d == 0 {
             return Ok(());
         }
-        let gx = in_d.div_ceil(MOE_TRAIN_TILE_N);
-        let gy = max_t;
         enc.set_kernel(&self.grouped_gemm_bwd_dx)?;
         enc.set_buffer(0, d_y)?;
         enc.set_buffer(1, expert_w)?;
@@ -486,7 +508,15 @@ impl<B: Backend> SharedMoeTrainOps<B> {
         enc.set_buffer(5, tile_count)?;
         enc.set_buffer(6, d_x)?;
         enc.set_bytes(7, &params)?;
-        enc.dispatch_threadgroups((gx, gy, 1), (MOE_TRAIN_TILE_N, MOE_TRAIN_TILE_M, 1))
+        if self.is_cuda {
+            let gx = in_d.div_ceil(64);
+            let gy = (slots.div_ceil(64) + e).min(max_t);
+            enc.dispatch_threadgroups((gx, gy, 1), (128, 1, 1))
+        } else {
+            let gx = in_d.div_ceil(MOE_TRAIN_TILE_N);
+            let gy = max_t;
+            enc.dispatch_threadgroups((gx, gy, 1), (MOE_TRAIN_TILE_N, MOE_TRAIN_TILE_M, 1))
+        }
     }
 
     /// Homogeneous expert-tiled grouped GEMM backward `dW` (`d_w[e] += d_y[e]^T @ perm_x[e]`).
@@ -528,9 +558,6 @@ impl<B: Backend> SharedMoeTrainOps<B> {
         if slots == 0 || max_t == 0 || in_d == 0 || out_d == 0 {
             return Ok(());
         }
-        let gx = in_d.div_ceil(MOE_TRAIN_TILE_N);
-        let gy = out_d.div_ceil(MOE_TRAIN_TILE_M);
-        let gz = max_t;
         enc.set_kernel(&self.grouped_gemm_bwd_dw)?;
         enc.set_buffer(0, d_y)?;
         enc.set_buffer(1, perm_x)?;
@@ -540,7 +567,17 @@ impl<B: Backend> SharedMoeTrainOps<B> {
         enc.set_buffer(5, tile_count)?;
         enc.set_buffer(6, d_w)?;
         enc.set_bytes(7, &params)?;
-        enc.dispatch_threadgroups((gx, gy, gz), (MOE_TRAIN_TILE_N, MOE_TRAIN_TILE_M, 1))
+        if self.is_cuda {
+            let gx = in_d.div_ceil(64);
+            let gy = out_d.div_ceil(64);
+            let gz = (slots.div_ceil(64) + e).min(max_t);
+            enc.dispatch_threadgroups((gx, gy, gz), (128, 1, 1))
+        } else {
+            let gx = in_d.div_ceil(MOE_TRAIN_TILE_N);
+            let gy = out_d.div_ceil(MOE_TRAIN_TILE_M);
+            let gz = max_t;
+            enc.dispatch_threadgroups((gx, gy, gz), (MOE_TRAIN_TILE_N, MOE_TRAIN_TILE_M, 1))
+        }
     }
 
     /// Weighted unpermutation & combine forward (`y[t] = sum_k w[t,k] * expert_out[slot]`).
@@ -585,7 +622,12 @@ impl<B: Backend> SharedMoeTrainOps<B> {
         enc.set_buffer(2, topk_weights)?;
         enc.set_buffer(3, y_out)?;
         enc.set_bytes(4, &params)?;
-        enc.dispatch_threads((d, n, 1), (d.min(16), n.min(16), 1))
+        if self.is_cuda {
+            let gx = d.div_ceil(4).div_ceil(256);
+            enc.dispatch_threadgroups((gx, n, 1), (256, 1, 1))
+        } else {
+            enc.dispatch_threads((d, n, 1), (d.min(16), n.min(16), 1))
+        }
     }
 
     /// Weighted unpermutation & combine backward (`d_expert_out` + `d_topk_weights`).
@@ -637,7 +679,11 @@ impl<B: Backend> SharedMoeTrainOps<B> {
         enc.set_buffer(4, d_expert_out)?;
         enc.set_buffer(5, d_topk_weights)?;
         enc.set_bytes(6, &params)?;
-        enc.dispatch_threads((slots, 1, 1), (slots.min(256), 1, 1))
+        if self.is_cuda {
+            enc.dispatch_threadgroups((slots, 1, 1), (128, 1, 1))
+        } else {
+            enc.dispatch_threads((slots, 1, 1), (slots.min(256), 1, 1))
+        }
     }
 
     /// Accumulates permuted `d_perm_x[slot, d]` back into `d_x[t, d]`.
@@ -679,7 +725,12 @@ impl<B: Backend> SharedMoeTrainOps<B> {
         enc.set_buffer(1, tok_k_to_slot)?;
         enc.set_buffer(2, d_x)?;
         enc.set_bytes(3, &params)?;
-        enc.dispatch_threads((d, n, 1), (d.min(16), n.min(16), 1))
+        if self.is_cuda {
+            let gx = d.div_ceil(4).div_ceil(256);
+            enc.dispatch_threadgroups((gx, n, 1), (256, 1, 1))
+        } else {
+            enc.dispatch_threads((d, n, 1), (d.min(16), n.min(16), 1))
+        }
     }
 
     /// Exact router backward (softmax + top-K renorm + Switch Aux Loss + Router Z-Loss).
@@ -755,7 +806,12 @@ impl<B: Backend> SharedMoeTrainOps<B> {
         enc.set_buffer(0, x)?;
         enc.set_buffer(1, y)?;
         enc.set_bytes(2, &n_u32)?;
-        enc.dispatch_threads((count, 1, 1), (count.min(256), 1, 1))
+        let work = if self.is_cuda {
+            count.div_ceil(4)
+        } else {
+            count
+        };
+        enc.dispatch_threads((work, 1, 1), (work.min(256), 1, 1))
     }
 
     /// Elementwise `ReLU^2` backward (`2 * max(x, 0) * d_y`, Nemotron-H MoE).
@@ -787,7 +843,12 @@ impl<B: Backend> SharedMoeTrainOps<B> {
         enc.set_buffer(1, d_y)?;
         enc.set_buffer(2, d_x)?;
         enc.set_bytes(3, &n_u32)?;
-        enc.dispatch_threads((count, 1, 1), (count.min(256), 1, 1))
+        let work = if self.is_cuda {
+            count.div_ceil(4)
+        } else {
+            count
+        };
+        enc.dispatch_threads((work, 1, 1), (work.min(256), 1, 1))
     }
 
     /// Elementwise `SiLU` forward (`x * sigmoid(x)`).
@@ -813,7 +874,12 @@ impl<B: Backend> SharedMoeTrainOps<B> {
         enc.set_buffer(0, x)?;
         enc.set_buffer(1, y)?;
         enc.set_bytes(2, &n_u32)?;
-        enc.dispatch_threads((count, 1, 1), (count.min(256), 1, 1))
+        let work = if self.is_cuda {
+            count.div_ceil(4)
+        } else {
+            count
+        };
+        enc.dispatch_threads((work, 1, 1), (work.min(256), 1, 1))
     }
 
     /// Elementwise `SiLU` backward.
@@ -845,7 +911,12 @@ impl<B: Backend> SharedMoeTrainOps<B> {
         enc.set_buffer(1, d_y)?;
         enc.set_buffer(2, d_x)?;
         enc.set_bytes(3, &n_u32)?;
-        enc.dispatch_threads((count, 1, 1), (count.min(256), 1, 1))
+        let work = if self.is_cuda {
+            count.div_ceil(4)
+        } else {
+            count
+        };
+        enc.dispatch_threads((work, 1, 1), (work.min(256), 1, 1))
     }
 
     /// Elementwise `SwiGLU` forward (`silu(gate) * up`).
@@ -877,7 +948,12 @@ impl<B: Backend> SharedMoeTrainOps<B> {
         enc.set_buffer(1, up)?;
         enc.set_buffer(2, out)?;
         enc.set_bytes(3, &n_u32)?;
-        enc.dispatch_threads((count, 1, 1), (count.min(256), 1, 1))
+        let work = if self.is_cuda {
+            count.div_ceil(4)
+        } else {
+            count
+        };
+        enc.dispatch_threads((work, 1, 1), (work.min(256), 1, 1))
     }
 
     /// Elementwise `SwiGLU` backward (`d_gate`, `d_up`).
@@ -916,7 +992,12 @@ impl<B: Backend> SharedMoeTrainOps<B> {
         enc.set_buffer(3, d_gate)?;
         enc.set_buffer(4, d_up)?;
         enc.set_bytes(5, &n_u32)?;
-        enc.dispatch_threads((count, 1, 1), (count.min(256), 1, 1))
+        let work = if self.is_cuda {
+            count.div_ceil(4)
+        } else {
+            count
+        };
+        enc.dispatch_threads((work, 1, 1), (work.min(256), 1, 1))
     }
 
     /// Zero-sync device-scalar backward for Switch Aux Loss and Router Z-Loss into

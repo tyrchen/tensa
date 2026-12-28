@@ -95,6 +95,7 @@ pub struct ClampActParams {
 
 /// Pre-compiled Gemma 4 training forward & backward pipelines bound to a [`Backend`].
 pub struct SharedGemma4BwdOps<B: Backend> {
+    is_cuda: bool,
     partial_rope_fwd: B::Kernel,
     partial_rope_bwd: B::Kernel,
     axial_rope_2d_fwd: B::Kernel,
@@ -115,7 +116,16 @@ impl<B: Backend> SharedGemma4BwdOps<B> {
     /// # Errors
     /// Propagates missing kernel errors.
     pub fn from_library(library: &B::Library) -> Result<Self> {
+        Self::from_library_for_device(library, false)
+    }
+
+    /// Looks up Gemma 4 training kernels with backend-specific CTA geometry (`is_cuda`).
+    ///
+    /// # Errors
+    /// Propagates missing kernel errors.
+    pub fn from_library_for_device(library: &B::Library, is_cuda: bool) -> Result<Self> {
         Ok(Self {
+            is_cuda,
             partial_rope_fwd: library.kernel("gemma4_partial_rope_fwd_f32")?,
             partial_rope_bwd: library.kernel("gemma4_partial_rope_bwd_f32")?,
             axial_rope_2d_fwd: library.kernel("gemma4_axial_rope_2d_fwd_f32")?,
@@ -363,7 +373,8 @@ impl<B: Backend> SharedGemma4BwdOps<B> {
         enc.set_buffer(0, x)?;
         enc.set_buffer(1, y)?;
         enc.set_bytes(2, &p)?;
-        enc.dispatch_threads((n, 1, 1), (n.min(256), 1, 1))
+        let work = if self.is_cuda { n.div_ceil(4) } else { n };
+        enc.dispatch_threads((work, 1, 1), (work.min(256), 1, 1))
     }
 
     /// Encodes Clipped Linear clamp backward.
@@ -391,6 +402,7 @@ impl<B: Backend> SharedGemma4BwdOps<B> {
         enc.set_buffer(1, dy)?;
         enc.set_buffer(2, dx)?;
         enc.set_bytes(3, &p)?;
-        enc.dispatch_threads((n, 1, 1), (n.min(256), 1, 1))
+        let work = if self.is_cuda { n.div_ceil(4) } else { n };
+        enc.dispatch_threads((work, 1, 1), (work.min(256), 1, 1))
     }
 }

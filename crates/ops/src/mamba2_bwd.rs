@@ -94,6 +94,7 @@ pub struct Mamba2GatedNormTrainParams {
 
 /// Pre-compiled Mamba-2 training forward & backward pipelines bound to a [`Backend`].
 pub struct SharedMamba2BwdOps<B: Backend> {
+    is_cuda: bool,
     conv1d_silu_fwd: B::Kernel,
     conv1d_silu_bwd_dx: B::Kernel,
     conv1d_silu_bwd_scatter: B::Kernel,
@@ -115,7 +116,16 @@ impl<B: Backend> SharedMamba2BwdOps<B> {
     /// # Errors
     /// Propagates missing kernel errors.
     pub fn from_library(library: &B::Library) -> Result<Self> {
+        Self::from_library_for_device(library, false)
+    }
+
+    /// Looks up all Mamba-2 training kernels with backend-specific CTA geometry (`is_cuda`).
+    ///
+    /// # Errors
+    /// Propagates missing kernel errors.
+    pub fn from_library_for_device(library: &B::Library, is_cuda: bool) -> Result<Self> {
         Ok(Self {
+            is_cuda,
             conv1d_silu_fwd: library.kernel("mamba2_conv1d_silu_fwd_f32")?,
             conv1d_silu_bwd_dx: library.kernel("mamba2_conv1d_silu_bwd_dx_f32")?,
             conv1d_silu_bwd_scatter: library.kernel("mamba2_conv1d_silu_bwd_scatter_f32")?,
@@ -446,7 +456,11 @@ impl<B: Backend> SharedMamba2BwdOps<B> {
         enc.set_buffer(6, chunk_states)?;
         enc.set_buffer(7, y_out)?;
         enc.set_bytes(8, &p)?;
-        enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+        if self.is_cuda {
+            enc.dispatch_threadgroups((bs * nh, hd.div_ceil(4), 1), (128, 1, 1))
+        } else {
+            enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+        }
     }
 
     /// Encodes chunked checkpointed SSD backward pass. Callers MUST zero all output gradient
@@ -596,7 +610,11 @@ impl<B: Backend> SharedMamba2BwdOps<B> {
         enc.set_buffer(12, d_c)?;
         enc.set_buffer(13, d_d)?;
         enc.set_bytes(14, &p)?;
-        enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+        if self.is_cuda {
+            enc.dispatch_threadgroups((bs * nh, hd.div_ceil(4), 1), (128, 1, 1))
+        } else {
+            enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+        }
     }
 
     /// Encodes `MambaRMSNormGated` forward (`RMSNorm_grouped(x * silu(z)) * w`).
@@ -667,7 +685,11 @@ impl<B: Backend> SharedMamba2BwdOps<B> {
         enc.set_buffer(3, inv_rms_out)?;
         enc.set_buffer(4, y_out)?;
         enc.set_bytes(5, &p)?;
-        enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+        if self.is_cuda {
+            enc.dispatch_threadgroups((total.div_ceil(8), 1, 1), (256, 1, 1))
+        } else {
+            enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+        }
     }
 
     /// Encodes `MambaRMSNormGated` backward (`dx`, `dz`, `dw`). Callers MUST zero `dw`.
@@ -765,6 +787,10 @@ impl<B: Backend> SharedMamba2BwdOps<B> {
         enc.set_buffer(6, dz)?;
         enc.set_buffer(7, dw)?;
         enc.set_bytes(8, &p)?;
-        enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+        if self.is_cuda {
+            enc.dispatch_threadgroups((total.div_ceil(8), 1, 1), (256, 1, 1))
+        } else {
+            enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+        }
     }
 }

@@ -9,8 +9,8 @@
 use std::fmt;
 
 use tensa_core::{
-    Backend, BackendError, DType, DeviceView, F8E4M3_MAX, F8E5M2_MAX, KernelEncoder,
-    KernelLibrary, Result,
+    Backend, BackendError, DType, DeviceView, F8E4M3_MAX, F8E5M2_MAX, KernelEncoder, KernelLibrary,
+    Result,
 };
 
 /// FP8 operand encoding format selected for fused quantization / dequantization kernels.
@@ -105,6 +105,7 @@ fn check_view_bytes<B: Backend>(
 
 /// Pre-compiled backend-neutral mixed FP8 training kernels (`E4M3` / `E5M2`).
 pub struct SharedFp8TrainOps<B: Backend> {
+    is_cuda: bool,
     quant_amax_f32: B::Kernel,
     quant_amax_bf16: B::Kernel,
     quant_transpose_amax_f32: B::Kernel,
@@ -126,7 +127,16 @@ impl<B: Backend> SharedFp8TrainOps<B> {
     /// # Errors
     /// Returns [`BackendError::Pipeline`] if any kernel symbol is missing.
     pub fn from_library(library: &B::Library) -> Result<Self> {
+        Self::from_library_for_device(library, false)
+    }
+
+    /// Resolves all mixed FP8 training kernels with backend-specific CTA geometry (`is_cuda`).
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Pipeline`] if any kernel symbol is missing.
+    pub fn from_library_for_device(library: &B::Library, is_cuda: bool) -> Result<Self> {
         Ok(Self {
+            is_cuda,
             quant_amax_f32: library.kernel("fp8_quant_amax_f32")?,
             quant_amax_bf16: library.kernel("fp8_quant_amax_bf16")?,
             quant_transpose_amax_f32: library.kernel("fp8_quant_transpose_amax_f32")?,
@@ -403,7 +413,12 @@ impl<B: Backend> SharedFp8TrainOps<B> {
         enc.set_buffer(1, dst_f32)?;
         enc.set_buffer(2, inv_scale)?;
         enc.set_bytes(3, &params)?;
-        enc.dispatch_threads((count, 1, 1), (256.min(count), 1, 1))
+        let work = if self.is_cuda {
+            count.div_ceil(4)
+        } else {
+            count
+        };
+        enc.dispatch_threads((work, 1, 1), (256.min(work), 1, 1))
     }
 
     /// Dequantizes FP8 (`E4M3` or `E5M2`) -> `BF16` multiplying by `inv_scale[0]`.
@@ -446,7 +461,12 @@ impl<B: Backend> SharedFp8TrainOps<B> {
         enc.set_buffer(1, dst_bf16)?;
         enc.set_buffer(2, inv_scale)?;
         enc.set_bytes(3, &params)?;
-        enc.dispatch_threads((count, 1, 1), (256.min(count), 1, 1))
+        let work = if self.is_cuda {
+            count.div_ceil(4)
+        } else {
+            count
+        };
+        enc.dispatch_threads((work, 1, 1), (256.min(work), 1, 1))
     }
 
     /// Zero-D2H device-side delayed scaling update (`amax_history` circular window + `scale` /
@@ -480,7 +500,12 @@ impl<B: Backend> SharedFp8TrainOps<B> {
                 kernel: "fp8_update_delayed_scale_f32",
                 reason: "history byte length overflow".to_owned(),
             })?;
-        check_view_bytes::<B>("fp8_update_delayed_scale_f32", "amax_cur", &amax_cur_bits, 4)?;
+        check_view_bytes::<B>(
+            "fp8_update_delayed_scale_f32",
+            "amax_cur",
+            &amax_cur_bits,
+            4,
+        )?;
         check_view_bytes::<B>(
             "fp8_update_delayed_scale_f32",
             "amax_history",

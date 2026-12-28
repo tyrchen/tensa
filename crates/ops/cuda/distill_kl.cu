@@ -70,11 +70,26 @@ TENSA_KERNEL distill_kl_lse_update_bf16(
 
     const float inv_t = 1.0f / p.temperature;
     const ulong base = static_cast<ulong>(r) * p.chunk_v;
+    const bool vec4 = ((p.chunk_v & 3u) == 0u)
+        && ((reinterpret_cast<unsigned long long>(z_tile + base) & 7ull) == 0ull);
 
     float lmax = -1e30f;
-    for (uint j = tid; j < p.chunk_v; j += 256u) {
-        float s = distill_apply_softcap(bf16_to_f32(__ldg(z_tile + base + j)), p.softcap) * inv_t;
-        lmax = fmaxf(lmax, s);
+    if (vec4 && p.softcap <= 0.0f) {
+        const uint cv4 = p.chunk_v >> 2;
+        const uint2* z4 = reinterpret_cast<const uint2*>(z_tile + base);
+        for (uint j = tid; j < cv4; j += 256u) {
+            uint2 pk = __ldg(z4 + j);
+            float f0 = bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu)) * inv_t;
+            float f1 = bf16_to_f32(static_cast<ushort>(pk.x >> 16)) * inv_t;
+            float f2 = bf16_to_f32(static_cast<ushort>(pk.y & 0xFFFFu)) * inv_t;
+            float f3 = bf16_to_f32(static_cast<ushort>(pk.y >> 16)) * inv_t;
+            lmax = fmaxf(lmax, fmaxf(fmaxf(f0, f1), fmaxf(f2, f3)));
+        }
+    } else {
+        for (uint j = tid; j < p.chunk_v; j += 256u) {
+            float s = distill_apply_softcap(bf16_to_f32(__ldg(z_tile + base + j)), p.softcap) * inv_t;
+            lmax = fmaxf(lmax, s);
+        }
     }
 
     __shared__ float sg_buf[8];
@@ -94,9 +109,21 @@ TENSA_KERNEL distill_kl_lse_update_bf16(
     const float tm = tile_max_s;
 
     float lsum = 0.0f;
-    for (uint j = tid; j < p.chunk_v; j += 256u) {
-        float s = distill_apply_softcap(bf16_to_f32(__ldg(z_tile + base + j)), p.softcap) * inv_t;
-        lsum += expf(s - tm);
+    if (vec4 && p.softcap <= 0.0f) {
+        const uint cv4 = p.chunk_v >> 2;
+        const uint2* z4 = reinterpret_cast<const uint2*>(z_tile + base);
+        for (uint j = tid; j < cv4; j += 256u) {
+            uint2 pk = __ldg(z4 + j);
+            lsum += __expf(bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu)) * inv_t - tm);
+            lsum += __expf(bf16_to_f32(static_cast<ushort>(pk.x >> 16)) * inv_t - tm);
+            lsum += __expf(bf16_to_f32(static_cast<ushort>(pk.y & 0xFFFFu)) * inv_t - tm);
+            lsum += __expf(bf16_to_f32(static_cast<ushort>(pk.y >> 16)) * inv_t - tm);
+        }
+    } else {
+        for (uint j = tid; j < p.chunk_v; j += 256u) {
+            float s = distill_apply_softcap(bf16_to_f32(__ldg(z_tile + base + j)), p.softcap) * inv_t;
+            lsum += __expf(s - tm);
+        }
     }
     float ss = simd_sum(lsum);
     if (lane == 0u) sg_buf[sg] = ss;
@@ -236,11 +263,36 @@ TENSA_KERNEL distill_kl_dlogits_tile_bf16(
     const float grad_t_mult = (p.scale_by_t2 != 0u) ? p.temperature : inv_t;
     const float lse_r = lse[r];
     const float scale_rw = rw * grad_t_mult;
+    const float scale_mass = scale_rw * mass;
+
+    const bool vec4 = ((p.chunk_v & 3u) == 0u)
+        && ((reinterpret_cast<unsigned long long>(z_tile + base) & 7ull) == 0ull);
+    if (cnt == 0u && vec4 && p.softcap <= 0.0f) {
+        const uint cv4 = p.chunk_v >> 2;
+        uint2* z4 = reinterpret_cast<uint2*>(z_tile + base);
+        for (uint j = tid; j < cv4; j += 256u) {
+            uint2 pk = z4[j];
+            float d0 = scale_mass * __expf(bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu)) * inv_t - lse_r);
+            float d1 = scale_mass * __expf(bf16_to_f32(static_cast<ushort>(pk.x >> 16)) * inv_t - lse_r);
+            float d2 = scale_mass * __expf(bf16_to_f32(static_cast<ushort>(pk.y & 0xFFFFu)) * inv_t - lse_r);
+            float d3 = scale_mass * __expf(bf16_to_f32(static_cast<ushort>(pk.y >> 16)) * inv_t - lse_r);
+            uint2 out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            out.x = tensa_f32x2_to_bf16x2(d0, d1);
+            out.y = tensa_f32x2_to_bf16x2(d2, d3);
+#else
+            out.x = tensa_pack_bf16x2(f32_to_bf16(d0), f32_to_bf16(d1));
+            out.y = tensa_pack_bf16x2(f32_to_bf16(d2), f32_to_bf16(d3));
+#endif
+            z4[j] = out;
+        }
+        return;
+    }
 
     for (uint j = tid; j < p.chunk_v; j += 256u) {
         const float z_raw = bf16_to_f32(z_tile[base + j]);
         const float s = distill_apply_softcap(z_raw, p.softcap) * inv_t;
-        const float p_s = expf(s - lse_r);
+        const float p_s = __expf(s - lse_r);
         float hit_wpt = 0.0f;
         for (uint h = 0u; h < cnt; ++h) {
             if (sh_col[h] == j) {

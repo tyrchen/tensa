@@ -346,14 +346,14 @@ impl TrainBackend for tensa_cuda::CudaContext {
 
     fn load_qat_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedQatOps<Self>> {
         let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
-        SharedQatOps::from_library(lib.library())
+        SharedQatOps::from_library_for_device(lib.library(), true)
     }
 
     fn load_optim_fused_ops(
         self: &std::sync::Arc<Self>,
     ) -> tensa_core::Result<SharedOptimFusedOps<Self>> {
         let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
-        SharedOptimFusedOps::from_library(lib.library())
+        SharedOptimFusedOps::from_library_for_device(lib.library(), true)
     }
 
     fn load_distill_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedDistillOps<Self>> {
@@ -372,32 +372,32 @@ impl TrainBackend for tensa_cuda::CudaContext {
         self: &std::sync::Arc<Self>,
     ) -> tensa_core::Result<SharedMoeTrainOps<Self>> {
         let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
-        SharedMoeTrainOps::from_library(lib.library())
+        SharedMoeTrainOps::from_library_for_device(lib.library(), true)
     }
 
     fn load_gemma4_bwd_ops(
         self: &std::sync::Arc<Self>,
     ) -> tensa_core::Result<SharedGemma4BwdOps<Self>> {
         let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
-        SharedGemma4BwdOps::from_library(lib.library())
+        SharedGemma4BwdOps::from_library_for_device(lib.library(), true)
     }
 
     fn load_mamba2_bwd_ops(
         self: &std::sync::Arc<Self>,
     ) -> tensa_core::Result<SharedMamba2BwdOps<Self>> {
         let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
-        SharedMamba2BwdOps::from_library(lib.library())
+        SharedMamba2BwdOps::from_library_for_device(lib.library(), true)
     }
 
     fn load_gdn_bwd_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedGdnBwdOps<Self>> {
         let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
-        SharedGdnBwdOps::from_library(lib.library())
+        SharedGdnBwdOps::from_library_for_device(lib.library(), true)
     }
 
     fn load_fp8_train_ops(
         self: &std::sync::Arc<Self>,
     ) -> tensa_core::Result<SharedFp8TrainOps<Self>> {
         let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
-        SharedFp8TrainOps::from_library(lib.library())
+        SharedFp8TrainOps::from_library_for_device(lib.library(), true)
     }
 }

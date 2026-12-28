@@ -121,6 +121,7 @@ fn check_view_bytes<B: Backend>(
 
 /// Pre-compiled backend-neutral zero-sync gradient norm/clip & guarded FP32/Q8 AdamW kernels.
 pub struct SharedOptimFusedOps<B: Backend> {
+    is_cuda: bool,
     grad_norm_sq_and_inf_f32: B::Kernel,
     finalize_clip_and_guard_f32: B::Kernel,
     scale_grad_guarded_f32: B::Kernel,
@@ -143,7 +144,17 @@ impl<B: Backend> SharedOptimFusedOps<B> {
     ///
     /// Returns [`BackendError::Pipeline`] if any kernel symbol is missing.
     pub fn from_library(library: &B::Library) -> Result<Self> {
+        Self::from_library_for_device(library, false)
+    }
+
+    /// Resolves all fused zero-sync optimizer kernels with backend-specific geometry (`is_cuda`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Pipeline`] if any kernel symbol is missing.
+    pub fn from_library_for_device(library: &B::Library, is_cuda: bool) -> Result<Self> {
         Ok(Self {
+            is_cuda,
             grad_norm_sq_and_inf_f32: library.kernel("grad_norm_sq_and_inf_f32")?,
             finalize_clip_and_guard_f32: library.kernel("finalize_clip_and_guard_f32")?,
             scale_grad_guarded_f32: library.kernel("scale_grad_guarded_f32")?,
@@ -263,7 +274,12 @@ impl<B: Backend> SharedOptimFusedOps<B> {
         enc.set_buffer(0, grad)?;
         enc.set_buffer(1, ctrl)?;
         enc.set_bytes(2, &params)?;
-        enc.dispatch_threads((count, 1, 1), (count.min(256), 1, 1))
+        let work = if self.is_cuda {
+            count.div_ceil(4)
+        } else {
+            count
+        };
+        enc.dispatch_threads((work, 1, 1), (work.min(256), 1, 1))
     }
 
     /// Conditionally advances `step_buf[0]` by 1 on device when `ctrl[1] == 0` (no overflow) and
@@ -341,7 +357,12 @@ impl<B: Backend> SharedOptimFusedOps<B> {
         enc.set_buffer(3, v)?;
         enc.set_buffer(4, ctrl)?;
         enc.set_bytes(5, params)?;
-        enc.dispatch_threads((count, 1, 1), (count.min(256), 1, 1))
+        let work = if self.is_cuda {
+            count.div_ceil(4)
+        } else {
+            count
+        };
+        enc.dispatch_threads((work, 1, 1), (work.min(256), 1, 1))
     }
 
     /// Encodes device-resident 8-bit blockwise AdamW update (`BLOCK = 256`, `i8` `m` + `u8`
