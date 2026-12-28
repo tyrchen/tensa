@@ -14,8 +14,9 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from huggingface_hub import hf_hub_download
 from scipy.signal import resample_poly
-from transformers import Wav2Vec2ForCTC, Wav2Vec2Processor
+from transformers import Wav2Vec2FeatureExtractor, Wav2Vec2ForCTC
 
 FS = 24_000
 HOP_80HZ = 300
@@ -223,16 +224,17 @@ class NeuralPhonemeAligner:
             device = "mps" if torch.backends.mps.is_available() else "cpu"
         self.device = torch.device(device)
         mid = "facebook/wav2vec2-xlsr-53-espeak-cv-ft"
-        self.proc = Wav2Vec2Processor.from_pretrained(mid)
+        self.feat_ext = Wav2Vec2FeatureExtractor.from_pretrained(mid)
         self.model = Wav2Vec2ForCTC.from_pretrained(mid).to(self.device).eval()
-        self.espeak_vocab: dict[str, int] = self.proc.tokenizer.get_vocab()
-        self.blank_id: int = int(self.proc.tokenizer.pad_token_id or 0)
+        vocab_file = hf_hub_download(mid, "vocab.json")
+        self.espeak_vocab: dict[str, int] = json.loads(Path(vocab_file).read_text(encoding="utf-8"))
+        self.blank_id: int = int(self.model.config.pad_token_id or 0)
         self.espeak_groups = _build_espeak_groups(self.espeak_vocab)
 
     @torch.no_grad()
     def _log_probs_50hz(self, wav_24k: np.ndarray) -> np.ndarray:
         wav_16k = resample_poly(wav_24k.astype(np.float32), 2, 3).astype(np.float32)
-        inp = self.proc(wav_16k, sampling_rate=16_000, return_tensors="pt").input_values.to(self.device)
+        inp = self.feat_ext(wav_16k, sampling_rate=16_000, return_tensors="pt").input_values.to(self.device)
         logits = self.model(inp).logits[0]  # [T50, V]
         logp = torch.log_softmax(logits.float(), dim=-1).cpu().numpy()
         return logp
