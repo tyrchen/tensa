@@ -7,6 +7,7 @@ mod args;
 mod auto;
 mod data_eval;
 mod decider;
+mod distill;
 mod lm;
 mod merge;
 mod recipe;
@@ -25,6 +26,7 @@ pub use data_eval::{DataArgs, EvalArgs, run_data, run_eval};
 use decider::cosine_lr;
 #[cfg(feature = "decide")]
 use decider::{run_train_head, run_train_lora, run_train_rl};
+use distill::run_train_distill_v2;
 use lm::{run_train_dus, run_train_full, run_train_full_with_overrides, run_train_sft};
 use merge::run_train_merge;
 use recipe::{run_train_from_config, run_train_init, run_train_runs, run_train_sweep};

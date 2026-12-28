@@ -417,6 +417,38 @@ impl<B: Backend> CceScratch<B> {
             + self.lse.len_bytes()
             + self.dummy_bias.len_bytes()
     }
+
+    pub(crate) const fn chunk_s(&self) -> usize {
+        self.chunk_s
+    }
+
+    pub(crate) const fn chunk_v(&self) -> usize {
+        self.chunk_v
+    }
+
+    pub(crate) const fn is_cuda(&self) -> bool {
+        self.is_cuda
+    }
+
+    pub(crate) const fn z_tile(&self) -> &B::Buffer {
+        &self.z_tile
+    }
+
+    pub(crate) const fn row_max(&self) -> &B::Buffer {
+        &self.row_max
+    }
+
+    pub(crate) const fn row_sum(&self) -> &B::Buffer {
+        &self.row_sum
+    }
+
+    pub(crate) const fn lse(&self) -> &B::Buffer {
+        &self.lse
+    }
+
+    pub(crate) const fn dummy_bias(&self) -> &B::Buffer {
+        &self.dummy_bias
+    }
 }
 
 /// Pre-compiled shared BF16/FP32 training backward & optimizer pipelines bound to a [`Backend`].

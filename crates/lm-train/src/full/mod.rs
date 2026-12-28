@@ -12,18 +12,25 @@
 #![forbid(unsafe_code)]
 
 mod backward;
+mod distill;
 mod export;
+mod multimodal;
 mod qat;
 mod state;
 
 use std::collections::BTreeMap;
 
+pub use distill::{
+    ChunkedDistillConfig, DeviceTeacherTopK, DistillStepStats, TeacherForwardScratch,
+    extract_teacher_topk_from_model_1mib, extract_teacher_topk_with_scratch_1mib,
+};
+pub use multimodal::{EmbeddedSpan, EmbeddedSpanBackwardOutput};
 pub use state::{CausalFullConfig, FullWeightSnapshot};
 use state::{FullLayerState, FullParamState, FullTrainScratch};
 use tensa_core::{Backend, CommandList, DeviceBuffer};
 use tensa_ops::{
-    AdamWStepParams, CceScratch, OptimAdamWGuardedParams, SharedOptimFusedOps, SharedQatOps,
-    TrainBackend,
+    AdamWStepParams, CceScratch, DistillScratch, OptimAdamWGuardedParams, SharedDistillOps,
+    SharedOptimFusedOps, SharedQatOps, TrainBackend,
 };
 
 use crate::{
@@ -45,8 +52,10 @@ pub struct CausalFullTrainer<B: Backend> {
     pub(in crate::full) rope: RopeCache<B>,
     pub(in crate::full) scratch: FullTrainScratch<B>,
     pub(in crate::full) cce_scratch: CceScratch<B>,
+    pub(in crate::full) distill_scratch: DistillScratch<B>,
     pub(in crate::full) optim_ops: Option<SharedOptimFusedOps<B>>,
     pub(in crate::full) qat_ops: Option<SharedQatOps<B>>,
+    pub(in crate::full) distill_ops: Option<SharedDistillOps<B>>,
     pub(in crate::full) max_norm_blocks: usize,
     pub(in crate::full) step: u64,
 }
@@ -342,6 +351,7 @@ impl<B: Backend> CausalFullTrainer<B> {
         let rope = RopeCache::build(dev, cfg, 512)?;
         let scratch = FullTrainScratch::allocate(dev, cfg, 128, max_norm_blocks)?;
         let cce_scratch = CceScratch::allocate(dev, config.cce_chunk_s, config.cce_chunk_v)?;
+        let distill_scratch = DistillScratch::allocate(dev, config.cce_chunk_s)?;
 
         Ok(Self {
             model,
@@ -353,8 +363,10 @@ impl<B: Backend> CausalFullTrainer<B> {
             rope,
             scratch,
             cce_scratch,
+            distill_scratch,
             optim_ops: None,
             qat_ops: None,
+            distill_ops: None,
             max_norm_blocks,
             step: 0,
         })

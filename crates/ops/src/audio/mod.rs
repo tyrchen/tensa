@@ -15,6 +15,7 @@ pub mod infer;
 pub mod infer_fused;
 mod params;
 mod stft_attn;
+pub mod tower_bwd;
 
 use std::fmt;
 
@@ -35,6 +36,7 @@ pub use infer_fused::{
 };
 pub use params::*;
 use tensa_core::{Backend, KernelLibrary, Result};
+pub use tower_bwd::{AudioConvReorderBwdParams, AudioTowerBwdOps};
 
 /// Pre-compiled Stage-D multimodal & audio training kernels bound to a [`Backend`].
 pub struct SharedAudioOps<B: Backend> {

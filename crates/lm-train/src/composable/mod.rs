@@ -11,11 +11,16 @@
 //!   cross-vocabulary / weighted-subspace distillation.
 #![forbid(unsafe_code)]
 
+pub mod distill;
 pub mod losses;
 pub mod qat;
 
 use std::{collections::BTreeMap, fmt, path::Path};
 
+pub use distill::{
+    AnchorSelfKlLoss, ChunkedTopkKdLoss, OfflineTopkCacheTeacher, OfflineTopkRecord,
+    OnlineChunkedTeacher,
+};
 pub use losses::{
     CompositeLoss, KtoLoss, LogZAnchorLoss, LossContext, LossOutput, LossTerm, OrpoLoss,
     PairwiseMarginLoss, SftCceLoss, SimPoLoss, WeightedDpoLoss,
@@ -102,6 +107,22 @@ impl VocabIndexMap {
             .iter()
             .map(|opt| opt.unwrap_or(u32::MAX))
             .collect()
+    }
+
+    /// Builds the inverse `teacher_id -> student_id` lookup table (`len = teacher_vocab_size`,
+    /// `u32::MAX` for unmapped teacher ids) used by 1 MiB chunked teacher Top-K extraction.
+    #[must_use]
+    pub fn to_teacher_to_student_u32(&self) -> Vec<u32> {
+        let mut t2s = vec![u32::MAX; self.teacher_vocab_size];
+        for (sid, &tid_opt) in self.student_to_teacher.iter().enumerate() {
+            if let Some(tid) = tid_opt
+                && (tid as usize) < self.teacher_vocab_size
+                && let Ok(sid_u32) = u32::try_from(sid)
+            {
+                t2s[tid as usize] = sid_u32;
+            }
+        }
+        t2s
     }
 }
 

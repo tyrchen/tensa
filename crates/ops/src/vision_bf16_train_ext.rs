@@ -858,4 +858,56 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
         enc.set_bytes(4, &params)?;
         enc.dispatch_threads((dim / 8, rows, 1), (32, 8, 1))
     }
+
+    /// Native NHWC BF16 Conv2d weight gradient (`dW_f32[C_out, K] = alpha * dY^T @ im2col(X) +
+    /// beta_dw * dW_f32`) routed through Tensor Core `cuBLASLt` / Metal NAX `gemm_tn_bf16_to_f32`
+    /// (`clade:DES-545` §2.3 #4, `clade:PLAN-125` PR-4.2).
+    ///
+    /// - For `1x1, stride=1, pad=0` pointwise convolutions, bypasses `im2col` completely and runs a
+    ///   single Tensor Core TN GEMM directly on `(dy, x)`.
+    /// - For general `kh x kw` (including `3x3 stride=2 pad=1` in `AudioTower` CNNs), unfolds `x`
+    ///   via vectorized `im2col_nhwc_bf16` into `col_scratch[B*Hout*Wout, kh*kw*Cin]` followed by
+    ///   Tensor Core `gemm_tn_bf16_to_f32` accumulating directly into FP32 `dw_f32`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] on invalid convolution geometry or command encoding failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_nhwc_bf16_bwd_dw<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        dy: B::View<'_>,
+        dw_f32: B::View<'_>,
+        col_scratch: B::View<'_>,
+        spec: Conv2dSpec,
+        alpha: f32,
+        beta_dw: f32,
+    ) -> Result<()> {
+        let (h_out, w_out) = spec.output_hw()?;
+        let m = spec.batch * h_out * w_out;
+        let is_1x1 = spec.kh == 1
+            && spec.kw == 1
+            && spec.sh == 1
+            && spec.sw == 1
+            && spec.ph == 0
+            && spec.pw == 0;
+        if is_1x1 {
+            return self
+                .gemm_tn_bf16_to_f32(enc, dy, x, dw_f32, spec.c_out, m, spec.c_in, alpha, beta_dw);
+        }
+        let k = spec.c_in * spec.kh * spec.kw;
+        self.im2col_nhwc_bf16(enc, x, B::reborrow(col_scratch), spec)?;
+        self.gemm_tn_bf16_to_f32(
+            enc,
+            dy,
+            col_scratch,
+            dw_f32,
+            spec.c_out,
+            m,
+            k,
+            alpha,
+            beta_dw,
+        )
+    }
 }

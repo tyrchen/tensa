@@ -50,6 +50,14 @@ pub struct LossContext<'a, B: PrimBackend> {
     pub pos_scores: Option<&'a Variable<B>>,
     /// Optional negative scalar scores `[B]` for general pairwise ranking margin.
     pub neg_scores: Option<&'a Variable<B>>,
+    /// Sparse Top-K teacher token IDs `I32 [N, K]` (for [`super::ChunkedTopkKdLoss`]).
+    pub teacher_topk_ids: Option<&'a Tensor<B>>,
+    /// Sparse Top-K teacher probabilities `F32 [N, K]` (for [`super::ChunkedTopkKdLoss`]).
+    pub teacher_topk_probs: Option<&'a Tensor<B>>,
+    /// Sparse Top-K frozen reference token IDs `I32 [N, K]` (for [`super::AnchorSelfKlLoss`]).
+    pub anchor_topk_ids: Option<&'a Tensor<B>>,
+    /// Sparse Top-K frozen reference probabilities `F32 [N, K]` (for [`super::AnchorSelfKlLoss`]).
+    pub anchor_topk_probs: Option<&'a Tensor<B>>,
 }
 
 impl<B: PrimBackend> Default for LossContext<'_, B> {
@@ -67,6 +75,10 @@ impl<B: PrimBackend> Default for LossContext<'_, B> {
             is_desirable: None,
             pos_scores: None,
             neg_scores: None,
+            teacher_topk_ids: None,
+            teacher_topk_probs: None,
+            anchor_topk_ids: None,
+            anchor_topk_probs: None,
         }
     }
 }

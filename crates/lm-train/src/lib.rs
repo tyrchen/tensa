@@ -34,6 +34,7 @@ pub mod merge;
 pub mod merge_ensemble;
 pub mod model;
 pub mod moe_recipes;
+pub mod multimodal;
 pub mod plan;
 pub mod recipe_config;
 pub mod recipe_v2;
@@ -53,11 +54,12 @@ pub use checkpoint::{
     TrainingResumeMeta, run_with_oom_backoff, write_atomic_dir, write_atomic_dir_with,
 };
 pub use composable::{
-    CompositeLoss, KtoLoss, LogZAnchorLoss, LossContext, LossOutput, LossTerm, OrpoLoss,
-    PairwiseMarginLoss, ParamGroupRule, QatModuleRule, QatModuleSpec, QatRecipe, QatRuleAction,
-    QatSchemeConfig, ResolvedParamGroupPolicy, SftCceLoss, SimPoLoss, SubspaceWeightGroup,
-    SubspaceWeightTable, TeacherProvider, TeacherTopKBatch, VocabIndexMap, WeightedDpoLoss,
-    glob_match,
+    AnchorSelfKlLoss, ChunkedTopkKdLoss, CompositeLoss, KtoLoss, LogZAnchorLoss, LossContext,
+    LossOutput, LossTerm, OfflineTopkCacheTeacher, OfflineTopkRecord, OnlineChunkedTeacher,
+    OrpoLoss, PairwiseMarginLoss, ParamGroupRule, QatModuleRule, QatModuleSpec, QatRecipe,
+    QatRuleAction, QatSchemeConfig, ResolvedParamGroupPolicy, SftCceLoss, SimPoLoss,
+    SubspaceWeightGroup, SubspaceWeightTable, TeacherProvider, TeacherTopKBatch, VocabIndexMap,
+    WeightedDpoLoss, glob_match,
 };
 pub use config::{CausalLmConfig, CausalLmFamily};
 pub use data::{
@@ -77,7 +79,11 @@ pub use eval::{
     aggregate_judge_verdict, build_judge_prompt, parse_judge_response, run_eval_suite,
     run_eval_suite_with_baseline, summarize_judge_outcomes,
 };
-pub use full::{CausalFullConfig, CausalFullTrainer, FullWeightSnapshot};
+pub use full::{
+    CausalFullConfig, CausalFullTrainer, ChunkedDistillConfig, DeviceTeacherTopK, DistillStepStats,
+    EmbeddedSpan, EmbeddedSpanBackwardOutput, FullWeightSnapshot, TeacherForwardScratch,
+    extract_teacher_topk_from_model_1mib, extract_teacher_topk_with_scratch_1mib,
+};
 pub use infer::{AdapterInfo, CartridgeInfo, CausalLmInferenceEngine, validate_registry_name};
 pub use inspect::{
     CleanDatasetSummary, DatasetInspectionReport, LeakageReport, analyze_tokenized_examples,
@@ -101,6 +107,10 @@ pub use merge_ensemble::{
 pub use model::{BaseQuantMode, CausalDecoderLayer, CausalLmModel, LinearWeight};
 pub use moe_recipes::{
     DoraLinearLayer, MoeCausalLm, MoeLmConfig, MoeLmForwardOutput, MoeTransformerBlock,
+};
+pub use multimodal::{
+    AuTAudioTower, AuTAudioTowerConfig, ModalityEncoder, MultimodalProjector, MultimodalWrapper,
+    MultimodalWrapperConfig, NamedTrainableParam, PolicyLinear,
 };
 pub use plan::{
     RecommendedTarget, TrainPlanMode, TrainPlanRequest, TrainingPlan, count_jsonl_examples,

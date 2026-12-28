@@ -351,6 +351,7 @@ pub(super) fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
             }
             Ok(())
         }
+        TrainMethodV2::Distill => run_train_distill_v2(&recipe, args.dry_run),
         TrainMethodV2::Asr => run_train_asr(TrainAsrArgs {
             model: chosen_model,
             data: PathBuf::from(recipe.data.train_path),
@@ -366,9 +367,55 @@ pub(super) fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
             weight_decay: recipe.optimizer.weight_decay,
             seed: recipe.train.seed,
         }),
+        TrainMethodV2::Vlm => {
+            let mm_cfg = MultimodalWrapperConfig::from_submodules_map(
+                &recipe.model.submodules,
+                recipe.model.rank,
+                recipe.model.alpha,
+            );
+            if !matches!(mm_cfg.encoder_policy, SubmodulePolicy::Freeze) {
+                bail!(
+                    "TrainMethodV2::Vlm with trainable vision encoder policy `{:?}` requires the \
+                     Phase 5/7 VisionTower + multimodal dataset pipeline (use `--dry-run` or set \
+                     `encoder: freeze` for text-backbone VLM fine-tuning)",
+                    mm_cfg.encoder_policy
+                );
+            }
+            run_train_full_with_overrides(
+                TrainFullArgs {
+                    model: chosen_model,
+                    data: PathBuf::from(recipe.data.train_path),
+                    out: recipe.train.out,
+                    checkpoint_dir: recipe.train.checkpoint_dir,
+                    save_every: recipe.train.save_every_steps as u64,
+                    resume: recipe.train.resume,
+                    optim_8bit,
+                    freeze_embeddings: matches!(mm_cfg.llm_policy, SubmodulePolicy::Freeze),
+                    epochs: recipe.train.epochs,
+                    batch: recipe.train.batch,
+                    max_seq_len: recipe.data.max_seq_len,
+                    system: recipe.data.system,
+                    lr: recipe.optimizer.lr,
+                    weight_decay: recipe.optimizer.weight_decay,
+                    grad_clip: recipe.optimizer.grad_clip_norm,
+                    max_examples: recipe.data.max_examples.unwrap_or(0),
+                    qat_bits: None,
+                    qat_group_size: 64,
+                    qat_scheme: "mlx_affine".to_owned(),
+                    qat_exclude: String::new(),
+                    export_quantized: recipe.train.export_quantized,
+                    sync_audit,
+                    seed: recipe.train.seed,
+                    plan: args.dry_run,
+                    plan_json: false,
+                },
+                recipe.precision.qat,
+                recipe.optimizer.param_groups,
+            )
+        }
         other => bail!(
             "recipe method `{other:?}` validated under TrainRecipeV2; CLI execution for \
-             `{other:?}` is wired in Phase 4/5 (use `--dry-run` or `--plan-json` to inspect the \
+             `{other:?}` is wired in Phase 5+ (use `--dry-run` or `--plan-json` to inspect the \
              resolved recipe)"
         ),
     }

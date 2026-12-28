@@ -1,0 +1,573 @@
+//! GPU-first 2-Pass 1 MiB Chunked Online Top-K KL Distillation & Teacher Top-K Extraction
+//! (`clade:DES-545` §2.3 #2, D3; `clade:PLAN-125` PR-4.1).
+//!
+//! Computes exact forward KL divergence loss and exact `d_hidden` / `d_lm_head` gradients over
+//! arbitrarily large vocabularies (`V = 151,936+`) using only `~1.05 MiB` of logits scratch
+//! memory (reusing [`CceScratch`]) with zero D2H host synchronizations.
+#![forbid(unsafe_code)]
+
+use std::fmt;
+
+use tensa_core::{
+    Backend, BackendError, CommandList, DeviceBuffer, KernelEncoder, KernelLibrary, Placement,
+    Result,
+};
+
+use crate::train::{CceScratch, SharedTrainOps};
+
+/// Maximum Top-K sparse teacher entries supported per token by the shared-memory tile kernels.
+pub const DISTILL_MAX_TOP_K: usize = 128;
+
+/// Sentinel token ID indicating an unmapped / padded slot in sparse teacher Top-K buffers.
+pub const DISTILL_IGNORE_ID: u32 = u32::MAX;
+
+/// `#[repr(C)]` parameters shared 1:1 across Rust, Metal (`distill_kl.metal`), and CUDA
+/// (`distill_kl.cu`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DistillKlTileParams {
+    /// Active sequence chunk rows (`<= chunk_s`).
+    pub rows: u32,
+    /// Active vocabulary tile columns (`<= chunk_v`).
+    pub chunk_v: u32,
+    /// Starting vocabulary column index of this tile.
+    pub v_offset: u32,
+    /// Sparse Top-K entries per token (`1..=128`).
+    pub top_k: u32,
+    /// Softmax distillation temperature `T > 0`.
+    pub temperature: f32,
+    /// Optional Gemma-style logit softcapping (`<= 0.0` disables).
+    pub softcap: f32,
+    /// Non-zero on the first vocabulary tile (`v_offset == 0`).
+    pub is_first: u32,
+    /// Non-zero when a per-token `subspace_weights[V]` table is active.
+    pub has_subspace_weights: u32,
+    /// Non-zero to apply Hinton `T^2` loss scaling (and `T` gradient scaling); `0` leaves
+    /// unscaled.
+    pub scale_by_t2: u32,
+    /// Non-zero during teacher Top-K extraction to renormalize extracted Top-K probs to sum to 1.
+    pub renormalize_topk: u32,
+    /// Non-zero during teacher Top-K finalization to remap teacher token IDs via `vocab_map`.
+    pub has_vocab_map: u32,
+    /// Length of `vocab_map` when `has_vocab_map != 0`.
+    pub vocab_map_len: u32,
+}
+
+/// High-level geometry and numerical configuration for
+/// [`SharedDistillOps::chunked_topk_kl_bwd_bf16`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChunkedKlParams {
+    /// Total sequence tokens `S`.
+    pub seq_len: usize,
+    /// Student vocabulary size `V`.
+    pub vocab: usize,
+    /// Model hidden dimension `D`.
+    pub hidden_dim: usize,
+    /// Teacher Top-K width `K` (`1..=DISTILL_MAX_TOP_K`).
+    pub top_k: usize,
+    /// Distillation temperature `T > 0`.
+    pub temperature: f32,
+    /// Optional logit softcapping (`<= 0.0` disables).
+    pub softcap: f32,
+    /// Apply standard Hinton `T^2` scaling to loss (and `T` to logit gradients).
+    pub scale_by_t2: bool,
+    /// If `true`, accumulate into `d_hidden` (`beta = 1.0`); if `false`, overwrite (`beta = 0.0`).
+    pub accumulate_d_hidden: bool,
+}
+
+/// Tiny per-chunk auxiliary scratchpad (`< 4 KiB`) paired with [`CceScratch`] (`~1.0 MiB`) for
+/// zero-materialization chunked Top-K KL distillation.
+pub struct DistillScratch<B: Backend> {
+    chunk_s: usize,
+    kl_acc: B::Buffer,
+    mass_acc: B::Buffer,
+    dummy_f32: B::Buffer,
+    dummy_u32: B::Buffer,
+}
+
+impl<B: Backend> fmt::Debug for DistillScratch<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DistillScratch")
+            .field("chunk_s", &self.chunk_s)
+            .field("memory_bytes", &self.memory_bytes())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend> DistillScratch<B> {
+    /// Allocates auxiliary distillation scratch matching `chunk_s` rows (default `128` -> `< 2
+    /// KiB`).
+    ///
+    /// # Errors
+    /// Propagates device allocation errors.
+    pub fn allocate(dev: &B, chunk_s: usize) -> Result<Self> {
+        if chunk_s == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "DistillScratch::allocate",
+                reason: "chunk_s must be positive".to_owned(),
+            });
+        }
+        Ok(Self {
+            chunk_s,
+            kl_acc: dev.alloc_buffer((chunk_s * 4).max(16), Placement::Device)?,
+            mass_acc: dev.alloc_buffer((chunk_s * 4).max(16), Placement::Device)?,
+            dummy_f32: dev.alloc_zeroed_buffer(16, Placement::Device)?,
+            dummy_u32: dev.alloc_zeroed_buffer(16, Placement::Device)?,
+        })
+    }
+
+    /// Allocates auxiliary distillation scratch matching [`CceScratch::DEFAULT_CHUNK_S`].
+    ///
+    /// # Errors
+    /// Propagates device allocation errors.
+    pub fn with_defaults(dev: &B) -> Result<Self> {
+        Self::allocate(dev, CceScratch::<B>::DEFAULT_CHUNK_S)
+    }
+
+    /// Total auxiliary GPU bytes occupied by this scratchpad.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        self.kl_acc.len_bytes()
+            + self.mass_acc.len_bytes()
+            + self.dummy_f32.len_bytes()
+            + self.dummy_u32.len_bytes()
+    }
+}
+
+/// Pre-compiled GPU/CPU chunked Top-K KL distillation kernels bound to a [`Backend`].
+pub struct SharedDistillOps<B: Backend> {
+    kl_lse_update_bf16: B::Kernel,
+    kl_loss_finalize_f32: B::Kernel,
+    kl_dlogits_tile_bf16: B::Kernel,
+    teacher_topk_tile_bf16: B::Kernel,
+    teacher_topk_finalize_f32: B::Kernel,
+}
+
+impl<B: Backend> fmt::Debug for SharedDistillOps<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedDistillOps").finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend> SharedDistillOps<B> {
+    /// Looks up all distillation kernels from an already-compiled `tensa-ops` library.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if any kernel symbol is missing.
+    pub fn from_library(library: &B::Library) -> Result<Self> {
+        Ok(Self {
+            kl_lse_update_bf16: library.kernel("distill_kl_lse_update_bf16")?,
+            kl_loss_finalize_f32: library.kernel("distill_kl_loss_finalize_f32")?,
+            kl_dlogits_tile_bf16: library.kernel("distill_kl_dlogits_tile_bf16")?,
+            teacher_topk_tile_bf16: library.kernel("distill_teacher_topk_tile_bf16")?,
+            teacher_topk_finalize_f32: library.kernel("distill_teacher_topk_finalize_f32")?,
+        })
+    }
+
+    /// 2-Pass 1 MiB Chunked Top-K KL Divergence forward + backward (`clade:DES-545` §2.3 #2, D3).
+    ///
+    /// Computes exact per-token KL loss `loss_out[S]` (FP32) and exact gradients `d_hidden[S, D]`
+    /// (BF16) and optional `d_lm_head_f32[V, D]` (FP32) while materializing at most one
+    /// `chunk_s x chunk_v` (`~1.0 MiB`) logits tile at a time.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on invalid temperature/top-K/scratch geometry or
+    /// propagates GPU command encoding errors.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub fn chunked_topk_kl_bwd_bf16(
+        &self,
+        train_ops: &SharedTrainOps<B>,
+        batch: &mut B::Batch,
+        hidden: &B::Buffer,
+        lm_head_w: &B::Buffer,
+        teacher_ids: &B::Buffer,
+        teacher_probs: &B::Buffer,
+        row_weights: &B::Buffer,
+        subspace_weights: Option<&B::Buffer>,
+        d_hidden: &B::Buffer,
+        d_lm_head_f32: Option<&B::Buffer>,
+        loss_out: &B::Buffer,
+        cce_scratch: &CceScratch<B>,
+        distill_scratch: &DistillScratch<B>,
+        params: &ChunkedKlParams,
+    ) -> Result<()> {
+        if !params.temperature.is_finite() || params.temperature <= 0.0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "chunked_topk_kl_bwd_bf16",
+                reason: "requires finite temperature > 0".to_owned(),
+            });
+        }
+        if !params.softcap.is_finite() {
+            return Err(BackendError::InvalidArgs {
+                kernel: "chunked_topk_kl_bwd_bf16",
+                reason: "requires finite softcap".to_owned(),
+            });
+        }
+        if let Some(sw) = subspace_weights
+            && sw.len_bytes() < params.vocab * 4
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: "chunked_topk_kl_bwd_bf16",
+                reason: format!(
+                    "subspace_weights buffer too small: {} bytes < {} ({} f32s)",
+                    sw.len_bytes(),
+                    params.vocab * 4,
+                    params.vocab
+                ),
+            });
+        }
+        if params.top_k == 0 || params.top_k > DISTILL_MAX_TOP_K {
+            return Err(BackendError::InvalidArgs {
+                kernel: "chunked_topk_kl_bwd_bf16",
+                reason: format!(
+                    "top_k={} out of supported range 1..={DISTILL_MAX_TOP_K}",
+                    params.top_k
+                ),
+            });
+        }
+        if params.seq_len == 0 || params.vocab == 0 || params.hidden_dim == 0 {
+            return Ok(());
+        }
+
+        let chunk_s = cce_scratch.chunk_s().min(distill_scratch.chunk_s);
+        let chunk_v = cce_scratch.chunk_v();
+        let s_total = params.seq_len;
+        let v_total = params.vocab;
+        let d = params.hidden_dim;
+        let k = params.top_k;
+        let single_v_tile = v_total <= chunk_v;
+        let has_subspace = u32::from(subspace_weights.is_some());
+        let sub_buf = subspace_weights.unwrap_or(&distill_scratch.dummy_f32);
+        let scale_t2 = u32::from(params.scale_by_t2);
+
+        let mut s0 = 0_usize;
+        while s0 < s_total {
+            let cs = (s_total - s0).min(chunk_s);
+            let h_chunk = hidden.slice(s0 * d * 2, cs * d * 2)?;
+            let dh_chunk = d_hidden.slice(s0 * d * 2, cs * d * 2)?;
+            let tid_chunk = teacher_ids.slice(s0 * k * 4, cs * k * 4)?;
+            let tprob_chunk = teacher_probs.slice(s0 * k * 4, cs * k * 4)?;
+            let wt_chunk = row_weights.slice(s0 * 4, cs * 4)?;
+            let loss_chunk = loss_out.slice(s0 * 4, cs * 4)?;
+
+            // Pass 1: sweep vocabulary tiles for exact online FP32 LSE + sparse teacher KL accum
+            let mut v0 = 0_usize;
+            while v0 < v_total {
+                let cv = (v_total - v0).min(chunk_v);
+                let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
+                let z_view = cce_scratch.z_tile().slice(0, cs * cv * 2)?;
+                train_ops.bf16_gemm_nt(
+                    batch,
+                    B::reborrow(h_chunk),
+                    w_tile,
+                    None,
+                    cce_scratch.dummy_bias().view(),
+                    B::reborrow(z_view),
+                    cs,
+                    cv,
+                    d,
+                    cce_scratch.is_cuda(),
+                )?;
+                batch.barrier()?;
+
+                let tp = DistillKlTileParams {
+                    rows: cs as u32,
+                    chunk_v: cv as u32,
+                    v_offset: v0 as u32,
+                    top_k: k as u32,
+                    temperature: params.temperature,
+                    softcap: params.softcap,
+                    is_first: u32::from(v0 == 0),
+                    has_subspace_weights: has_subspace,
+                    scale_by_t2: scale_t2,
+                    renormalize_topk: 0,
+                    has_vocab_map: 0,
+                    vocab_map_len: 0,
+                };
+                batch.set_kernel(&self.kl_lse_update_bf16)?;
+                batch.set_buffer(0, z_view)?;
+                batch.set_buffer(1, B::reborrow(tid_chunk))?;
+                batch.set_buffer(2, B::reborrow(tprob_chunk))?;
+                batch.set_buffer(3, sub_buf.view())?;
+                batch.set_buffer(4, B::reborrow(wt_chunk))?;
+                batch.set_buffer(5, cce_scratch.row_max().view())?;
+                batch.set_buffer(6, cce_scratch.row_sum().view())?;
+                batch.set_buffer(7, distill_scratch.kl_acc.view())?;
+                batch.set_buffer(8, distill_scratch.mass_acc.view())?;
+                batch.set_bytes(9, &tp)?;
+                batch.dispatch_threadgroups((1, cs, 1), (256, 1, 1))?;
+                batch.barrier()?;
+
+                v0 += cv;
+            }
+
+            // Finalize per-token LSE and KL loss
+            let fin_p = DistillKlTileParams {
+                rows: cs as u32,
+                chunk_v: 0,
+                v_offset: 0,
+                top_k: k as u32,
+                temperature: params.temperature,
+                softcap: params.softcap,
+                is_first: 0,
+                has_subspace_weights: has_subspace,
+                scale_by_t2: scale_t2,
+                renormalize_topk: 0,
+                has_vocab_map: 0,
+                vocab_map_len: 0,
+            };
+            batch.set_kernel(&self.kl_loss_finalize_f32)?;
+            batch.set_buffer(0, cce_scratch.row_max().view())?;
+            batch.set_buffer(1, cce_scratch.row_sum().view())?;
+            batch.set_buffer(2, distill_scratch.kl_acc.view())?;
+            batch.set_buffer(3, distill_scratch.mass_acc.view())?;
+            batch.set_buffer(4, B::reborrow(wt_chunk))?;
+            batch.set_buffer(5, cce_scratch.lse().view())?;
+            batch.set_buffer(6, loss_chunk)?;
+            batch.set_bytes(7, &fin_p)?;
+            batch.dispatch_threads((cs, 1, 1), (cs.min(256), 1, 1))?;
+            batch.barrier()?;
+
+            // Pass 2: overwrite z_tile in-place with d_logits and project into d_hidden / d_lm_head
+            let mut v0 = 0_usize;
+            while v0 < v_total {
+                let cv = (v_total - v0).min(chunk_v);
+                let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
+                let z_view = cce_scratch.z_tile().slice(0, cs * cv * 2)?;
+                if !single_v_tile {
+                    train_ops.bf16_gemm_nt(
+                        batch,
+                        B::reborrow(h_chunk),
+                        B::reborrow(w_tile),
+                        None,
+                        cce_scratch.dummy_bias().view(),
+                        B::reborrow(z_view),
+                        cs,
+                        cv,
+                        d,
+                        cce_scratch.is_cuda(),
+                    )?;
+                    batch.barrier()?;
+                }
+
+                let tp = DistillKlTileParams {
+                    rows: cs as u32,
+                    chunk_v: cv as u32,
+                    v_offset: v0 as u32,
+                    top_k: k as u32,
+                    temperature: params.temperature,
+                    softcap: params.softcap,
+                    is_first: 0,
+                    has_subspace_weights: has_subspace,
+                    scale_by_t2: scale_t2,
+                    renormalize_topk: 0,
+                    has_vocab_map: 0,
+                    vocab_map_len: 0,
+                };
+                batch.set_kernel(&self.kl_dlogits_tile_bf16)?;
+                batch.set_buffer(0, B::reborrow(z_view))?;
+                batch.set_buffer(1, cce_scratch.lse().view())?;
+                batch.set_buffer(2, distill_scratch.mass_acc.view())?;
+                batch.set_buffer(3, B::reborrow(tid_chunk))?;
+                batch.set_buffer(4, B::reborrow(tprob_chunk))?;
+                batch.set_buffer(5, sub_buf.view())?;
+                batch.set_buffer(6, B::reborrow(wt_chunk))?;
+                batch.set_bytes(7, &tp)?;
+                batch.dispatch_threadgroups((1, cs, 1), (256, 1, 1))?;
+                batch.barrier()?;
+
+                let dh_beta = if v0 == 0 && !params.accumulate_d_hidden {
+                    0.0
+                } else {
+                    1.0
+                };
+                train_ops.bf16_gemm_nn(
+                    batch,
+                    B::reborrow(z_view),
+                    w_tile,
+                    B::reborrow(dh_chunk),
+                    cs,
+                    cv,
+                    d,
+                    1.0,
+                    dh_beta,
+                    false,
+                )?;
+                if let Some(dw_buf) = d_lm_head_f32 {
+                    let dw_tile = dw_buf.slice(v0 * d * 4, cv * d * 4)?;
+                    train_ops.bf16_gemm_tn_f32(
+                        batch,
+                        z_view,
+                        B::reborrow(h_chunk),
+                        dw_tile,
+                        cv,
+                        cs,
+                        d,
+                        1.0,
+                        1.0,
+                        false,
+                    )?;
+                }
+                batch.barrier()?;
+
+                v0 += cv;
+            }
+
+            s0 += cs;
+        }
+        Ok(())
+    }
+
+    /// 1 MiB Chunked Teacher Top-K Probability Extraction (`clade:DES-545` §2.3 #2, §4.1).
+    ///
+    /// Sweeps a frozen teacher's `lm_head_w[V_teacher, D]` without ever materializing
+    /// `[S, V_teacher]` logits, writing exact sparse Top-K softmax probabilities
+    /// `topk_probs_out[S, K]` (FP32) and (optionally remapped) `topk_ids_out[S, K]` (U32) on
+    /// device with zero D2H host syncs.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on invalid temperature/top-K or propagates encoding
+    /// errors.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub fn chunked_teacher_topk_bf16(
+        &self,
+        train_ops: &SharedTrainOps<B>,
+        batch: &mut B::Batch,
+        teacher_hidden: &B::Buffer,
+        teacher_lm_head_w: &B::Buffer,
+        topk_probs_out: &B::Buffer,
+        topk_ids_out: &B::Buffer,
+        teacher_to_student_map: Option<(&B::Buffer, usize)>,
+        cce_scratch: &CceScratch<B>,
+        distill_scratch: &DistillScratch<B>,
+        seq_len: usize,
+        teacher_vocab: usize,
+        hidden_dim: usize,
+        top_k: usize,
+        temperature: f32,
+        softcap: f32,
+        renormalize_topk: bool,
+    ) -> Result<()> {
+        if !temperature.is_finite() || temperature <= 0.0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "chunked_teacher_topk_bf16",
+                reason: "requires finite temperature > 0".to_owned(),
+            });
+        }
+        if !softcap.is_finite() {
+            return Err(BackendError::InvalidArgs {
+                kernel: "chunked_teacher_topk_bf16",
+                reason: "requires finite softcap".to_owned(),
+            });
+        }
+        if let Some((map_buf, map_len)) = teacher_to_student_map
+            && map_buf.len_bytes() < map_len * 4
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: "chunked_teacher_topk_bf16",
+                reason: format!(
+                    "vocab_map buffer too small: {} bytes < {} ({map_len} u32s)",
+                    map_buf.len_bytes(),
+                    map_len * 4
+                ),
+            });
+        }
+        if top_k == 0 || top_k > DISTILL_MAX_TOP_K {
+            return Err(BackendError::InvalidArgs {
+                kernel: "chunked_teacher_topk_bf16",
+                reason: format!("top_k={top_k} out of supported range 1..={DISTILL_MAX_TOP_K}"),
+            });
+        }
+        if seq_len == 0 || teacher_vocab == 0 || hidden_dim == 0 {
+            return Ok(());
+        }
+
+        let chunk_s = cce_scratch.chunk_s().min(distill_scratch.chunk_s);
+        let chunk_v = cce_scratch.chunk_v();
+        let (has_map, map_buf, map_len) = match teacher_to_student_map {
+            Some((buf, len)) => (1_u32, buf, len),
+            None => (0_u32, &distill_scratch.dummy_u32, 0_usize),
+        };
+
+        let mut s0 = 0_usize;
+        while s0 < seq_len {
+            let cs = (seq_len - s0).min(chunk_s);
+            let h_chunk = teacher_hidden.slice(s0 * hidden_dim * 2, cs * hidden_dim * 2)?;
+            let tp_chunk = topk_probs_out.slice(s0 * top_k * 4, cs * top_k * 4)?;
+            let ti_chunk = topk_ids_out.slice(s0 * top_k * 4, cs * top_k * 4)?;
+
+            let mut v0 = 0_usize;
+            while v0 < teacher_vocab {
+                let cv = (teacher_vocab - v0).min(chunk_v);
+                let w_tile = teacher_lm_head_w.slice(v0 * hidden_dim * 2, cv * hidden_dim * 2)?;
+                let z_view = cce_scratch.z_tile().slice(0, cs * cv * 2)?;
+                train_ops.bf16_gemm_nt(
+                    batch,
+                    B::reborrow(h_chunk),
+                    w_tile,
+                    None,
+                    cce_scratch.dummy_bias().view(),
+                    B::reborrow(z_view),
+                    cs,
+                    cv,
+                    hidden_dim,
+                    cce_scratch.is_cuda(),
+                )?;
+                batch.barrier()?;
+
+                let tp = DistillKlTileParams {
+                    rows: cs as u32,
+                    chunk_v: cv as u32,
+                    v_offset: v0 as u32,
+                    top_k: top_k as u32,
+                    temperature,
+                    softcap,
+                    is_first: u32::from(v0 == 0),
+                    has_subspace_weights: 0,
+                    scale_by_t2: 0,
+                    renormalize_topk: u32::from(renormalize_topk),
+                    has_vocab_map: has_map,
+                    vocab_map_len: map_len as u32,
+                };
+                batch.set_kernel(&self.teacher_topk_tile_bf16)?;
+                batch.set_buffer(0, z_view)?;
+                batch.set_buffer(1, cce_scratch.row_max().view())?;
+                batch.set_buffer(2, cce_scratch.row_sum().view())?;
+                batch.set_buffer(3, B::reborrow(tp_chunk))?;
+                batch.set_buffer(4, B::reborrow(ti_chunk))?;
+                batch.set_bytes(5, &tp)?;
+                batch.dispatch_threadgroups((1, cs, 1), (256, 1, 1))?;
+                batch.barrier()?;
+
+                v0 += cv;
+            }
+
+            let fin_p = DistillKlTileParams {
+                rows: cs as u32,
+                chunk_v: 0,
+                v_offset: 0,
+                top_k: top_k as u32,
+                temperature,
+                softcap,
+                is_first: 0,
+                has_subspace_weights: 0,
+                scale_by_t2: 0,
+                renormalize_topk: u32::from(renormalize_topk),
+                has_vocab_map: has_map,
+                vocab_map_len: map_len as u32,
+            };
+            batch.set_kernel(&self.teacher_topk_finalize_f32)?;
+            batch.set_buffer(0, cce_scratch.row_max().view())?;
+            batch.set_buffer(1, cce_scratch.row_sum().view())?;
+            batch.set_buffer(2, tp_chunk)?;
+            batch.set_buffer(3, ti_chunk)?;
+            batch.set_buffer(4, map_buf.view())?;
+            batch.set_bytes(5, &fin_p)?;
+            batch.dispatch_threads((cs, 1, 1), (cs.min(256), 1, 1))?;
+            batch.barrier()?;
+
+            s0 += cs;
+        }
+        Ok(())
+    }
+}

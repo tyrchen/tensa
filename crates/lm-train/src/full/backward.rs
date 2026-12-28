@@ -271,7 +271,6 @@ impl<B: Backend> CausalFullTrainer<B> {
 
         let dev = self.model.dev.as_ref();
         let cfg = &self.model.config;
-        let num_layers = cfg.num_hidden_layers;
         let d = cfg.hidden_size;
 
         self.rope.ensure_capacity(dev, cfg, max_seq_len)?;
@@ -324,62 +323,14 @@ impl<B: Backend> CausalFullTrainer<B> {
             &cce_params,
         )?;
 
-        // 3. Final RMSNorm backward: both `dw` and `dh`
-        self.model.ops.rmsnorm_inv_rms_bf16(
+        // 3. Final RMSNorm + all L decoder layers + embedding backward
+        self.encode_post_readout_backward(
             &mut batch,
-            self.scratch.pre_final_hidden.view(),
-            self.scratch.inv_rms.view(),
+            ids_buf.view(),
+            pos_buf.view(),
+            &segs,
             total_s,
-            d,
-            cfg.rms_norm_eps,
         )?;
-        batch.barrier()?;
-        self.model.ops.rmsnorm_bwd_dw_bf16(
-            &mut batch,
-            self.scratch.pre_final_hidden.view(),
-            self.scratch.d_final.view(),
-            self.scratch.inv_rms.view(),
-            self.final_norm.grad_f32.view(),
-            total_s,
-            d,
-            cfg.rms_norm_eps,
-            1.0,
-        )?;
-        self.model.ops.rmsnorm_bwd_bf16(
-            &mut batch,
-            self.scratch.pre_final_hidden.view(),
-            self.model.final_norm.view(),
-            self.scratch.d_final.view(),
-            self.scratch.dh.view(),
-            total_s,
-            d,
-            true,
-            cfg.rms_norm_eps,
-            0.0,
-        )?;
-        batch.barrier()?;
-
-        // 4. Reverse L-layer sweep with per-layer activation recomputation
-        for l in (0..num_layers).rev() {
-            let need_dx = l > 0 || self.embed.is_some();
-            self.encode_layer_backward(&mut batch, l, pos_buf.view(), &segs, total_s, need_dx)?;
-        }
-
-        // 5. Token embedding scatter-add backward (naturally sums into tied `embed.grad_f32`!)
-        if let Some(ref emb) = self.embed
-            && !emb.frozen
-        {
-            self.model.ops.embed_bwd_scatter_add_f32(
-                &mut batch,
-                ids_buf.view(),
-                self.scratch.dh.view(),
-                emb.grad_f32.view(),
-                total_s,
-                d,
-                cfg.vocab_size,
-                cfg.embed_scale(),
-            )?;
-        }
 
         batch.commit_and_wait()?;
 
@@ -413,7 +364,75 @@ impl<B: Backend> CausalFullTrainer<B> {
         Ok(out)
     }
 
-    fn encode_full_forward(
+    pub(in crate::full) fn encode_post_readout_backward(
+        &self,
+        batch: &mut B::Batch,
+        ids_buf: B::View<'_>,
+        pos_buf: B::View<'_>,
+        segs: &[PackedSeq],
+        total_s: usize,
+    ) -> Result<()> {
+        let cfg = &self.model.config;
+        let d = cfg.hidden_size;
+        let num_layers = cfg.num_hidden_layers;
+
+        self.model.ops.rmsnorm_inv_rms_bf16(
+            batch,
+            self.scratch.pre_final_hidden.view(),
+            self.scratch.inv_rms.view(),
+            total_s,
+            d,
+            cfg.rms_norm_eps,
+        )?;
+        batch.barrier()?;
+        self.model.ops.rmsnorm_bwd_dw_bf16(
+            batch,
+            self.scratch.pre_final_hidden.view(),
+            self.scratch.d_final.view(),
+            self.scratch.inv_rms.view(),
+            self.final_norm.grad_f32.view(),
+            total_s,
+            d,
+            cfg.rms_norm_eps,
+            1.0,
+        )?;
+        self.model.ops.rmsnorm_bwd_bf16(
+            batch,
+            self.scratch.pre_final_hidden.view(),
+            self.model.final_norm.view(),
+            self.scratch.d_final.view(),
+            self.scratch.dh.view(),
+            total_s,
+            d,
+            true,
+            cfg.rms_norm_eps,
+            0.0,
+        )?;
+        batch.barrier()?;
+
+        for l in (0..num_layers).rev() {
+            let need_dx = l > 0 || self.embed.is_some();
+            self.encode_layer_backward(batch, l, pos_buf, segs, total_s, need_dx)?;
+        }
+
+        if let Some(ref emb) = self.embed
+            && !emb.frozen
+        {
+            self.model.ops.embed_bwd_scatter_add_f32(
+                batch,
+                ids_buf,
+                self.scratch.dh.view(),
+                emb.grad_f32.view(),
+                total_s,
+                d,
+                cfg.vocab_size,
+                cfg.embed_scale(),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::full) fn encode_full_forward(
         &self,
         batch: &mut B::Batch,
         ids_buf: B::View<'_>,
@@ -475,7 +494,7 @@ impl<B: Backend> CausalFullTrainer<B> {
     }
 
     #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
-    fn encode_layer_backward(
+    pub(in crate::full) fn encode_layer_backward(
         &self,
         batch: &mut B::Batch,
         l: usize,

@@ -12,6 +12,7 @@ pub mod decoder;
 mod decoder_types;
 pub mod engine;
 pub mod error;
+pub mod train_spec;
 mod weights;
 
 use std::{path::Path, sync::Arc};
@@ -23,6 +24,7 @@ pub use config::{
 };
 pub use engine::Qwen3Asr;
 pub use error::{AsrError, Result};
+pub use train_spec::Qwen3AsrDualSiteSpec;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 impl Qwen3Asr<tensa_metal::MetalContext> {

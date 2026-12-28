@@ -19,11 +19,14 @@ pub mod autotune;
 #[cfg(feature = "cpu")]
 pub mod cpu;
 #[cfg(feature = "cpu")]
+mod cpu_distill;
+#[cfg(feature = "cpu")]
 mod cpu_optim_fused;
 #[cfg(feature = "cpu")]
 mod cpu_qat;
 #[cfg(feature = "cuda")]
 pub mod cuda;
+pub mod distill;
 pub mod infer;
 pub mod kv_rot;
 pub mod lowbit;
@@ -48,21 +51,21 @@ pub use attn_nope::{
     NOPE_ATTN_MAX_HEAD_DIM, NopeAttnParams, NopeKvAppendParams, SharedNopeAttnOps,
 };
 pub use audio::{
-    AudioAdamWParams, AudioGemmParams, AudioInferAdaLnZeroParams, AudioInferAddCtParams,
-    AudioInferBiasActParams, AudioInferBtdBctParams, AudioInferCacheExtractParams,
-    AudioInferCausalConv1dParams, AudioInferCfgEulerParams, AudioInferChunkCausalSdpaParams,
-    AudioInferConv1dIm2ColParams, AudioInferConvReorderParams, AudioInferDitPackParams,
-    AudioInferDitQkvCacheParams, AudioInferDitQkvRopeParams, AudioInferElemActParams,
-    AudioInferFlashChunkSdpaParams, AudioInferGemmOutToCtParams, AudioInferGemmParams,
-    AudioInferIm2ColParams, AudioInferNormParams, AudioInferNsfSineParams,
+    AudioAdamWParams, AudioConvReorderBwdParams, AudioGemmParams, AudioInferAdaLnZeroParams,
+    AudioInferAddCtParams, AudioInferBiasActParams, AudioInferBtdBctParams,
+    AudioInferCacheExtractParams, AudioInferCausalConv1dParams, AudioInferCfgEulerParams,
+    AudioInferChunkCausalSdpaParams, AudioInferConv1dIm2ColParams, AudioInferConvReorderParams,
+    AudioInferDitPackParams, AudioInferDitQkvCacheParams, AudioInferDitQkvRopeParams,
+    AudioInferElemActParams, AudioInferFlashChunkSdpaParams, AudioInferGemmOutToCtParams,
+    AudioInferGemmParams, AudioInferIm2ColParams, AudioInferNormParams, AudioInferNsfSineParams,
     AudioInferPosEmbChunkParams, AudioInferReflectPad1Params, AudioInferSnakeParams,
     AudioInferStridedConv1dParams, AudioInferUpsampleParams, AudioInferWindowedMhaParams,
-    AudioRopeParams, AudioSdpaParams, CAMP_EMB_DIM, CAMP_FEAT_DIM, CampPlus, CampPlusFbank,
-    CampTensor, Conv1dDwParams, ElemParams, EmbedDomParams, GradScaleParams, Im2Col1dParams,
-    Im2Col2dParams, ImplicitConv2dParams, Layout4dParams, LengthRegParams, MelCropParams,
-    NormParams, Pad1dParams, ParamNormParams, PowerSpecParams, ResScaleParams, SharedAudioInferOps,
-    SharedAudioOps, SpecLossParams, SplitKGemmParams, StftParams, VocosHeadParams,
-    WeightNormParams, campplus_fbank,
+    AudioRopeParams, AudioSdpaParams, AudioTowerBwdOps, CAMP_EMB_DIM, CAMP_FEAT_DIM, CampPlus,
+    CampPlusFbank, CampTensor, Conv1dDwParams, ElemParams, EmbedDomParams, GradScaleParams,
+    Im2Col1dParams, Im2Col2dParams, ImplicitConv2dParams, Layout4dParams, LengthRegParams,
+    MelCropParams, NormParams, Pad1dParams, ParamNormParams, PowerSpecParams, ResScaleParams,
+    SharedAudioInferOps, SharedAudioOps, SpecLossParams, SplitKGemmParams, StftParams,
+    VocosHeadParams, WeightNormParams, campplus_fbank,
 };
 pub use autotune::{DEFAULT_BM64_MIN_M, TrainAutotuneProfile};
 #[cfg(feature = "cpu")]
@@ -71,6 +74,10 @@ pub use cpu::{CpuOpsLibrary, build_cpu_train_library};
 pub use cuda::{
     SharedBf16Ops, SharedCudaOps, SharedF32Ops, SharedOpsLibrary, TENSA_CUDA_PRELUDE,
     TENSA_OPS_CUDA_BUNDLE,
+};
+pub use distill::{
+    ChunkedKlParams, DISTILL_IGNORE_ID, DISTILL_MAX_TOP_K, DistillKlTileParams, DistillScratch,
+    SharedDistillOps,
 };
 pub use infer::{
     ActivationDType, InferArgmaxParams, InferCausalAttnParams, InferEmbedParams,
@@ -158,6 +165,24 @@ pub trait TrainBackend: tensa_core::Backend {
     fn load_optim_fused_ops(
         self: &std::sync::Arc<Self>,
     ) -> tensa_core::Result<SharedOptimFusedOps<Self>>;
+
+    /// Loads [`SharedDistillOps`] (1 MiB chunked Top-K KL distillation kernels) bound to this
+    /// device.
+    ///
+    /// # Errors
+    ///
+    /// Propagates shader library compilation or kernel lookup errors.
+    fn load_distill_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedDistillOps<Self>>;
+
+    /// Loads [`AudioTowerBwdOps`] (`AudioTower` BF16 conv-reorder & varlen windowed SDPA backward)
+    /// bound to this device.
+    ///
+    /// # Errors
+    ///
+    /// Propagates shader library compilation or kernel lookup errors.
+    fn load_audio_tower_bwd_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<AudioTowerBwdOps<Self>>;
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -183,6 +208,18 @@ impl TrainBackend for tensa_metal::MetalContext {
         let lib = metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
         SharedOptimFusedOps::from_library(lib.library())
     }
+
+    fn load_distill_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedDistillOps<Self>> {
+        let lib = metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedDistillOps::from_library(lib.library())
+    }
+
+    fn load_audio_tower_bwd_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<AudioTowerBwdOps<Self>> {
+        let lib = metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        AudioTowerBwdOps::from_library(lib.library())
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -207,5 +244,17 @@ impl TrainBackend for tensa_cuda::CudaContext {
     ) -> tensa_core::Result<SharedOptimFusedOps<Self>> {
         let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
         SharedOptimFusedOps::from_library(lib.library())
+    }
+
+    fn load_distill_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedDistillOps<Self>> {
+        let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedDistillOps::from_library(lib.library())
+    }
+
+    fn load_audio_tower_bwd_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<AudioTowerBwdOps<Self>> {
+        let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        AudioTowerBwdOps::from_library(lib.library())
     }
 }

@@ -72,6 +72,16 @@ impl TrainBackend for CpuContext {
         let lib = CpuOpsLibrary::load();
         crate::SharedOptimFusedOps::from_library(lib.library())
     }
+
+    fn load_distill_ops(self: &Arc<Self>) -> Result<crate::SharedDistillOps<Self>> {
+        let lib = CpuOpsLibrary::load();
+        crate::SharedDistillOps::from_library(lib.library())
+    }
+
+    fn load_audio_tower_bwd_ops(self: &Arc<Self>) -> Result<crate::AudioTowerBwdOps<Self>> {
+        let lib = CpuOpsLibrary::load();
+        crate::AudioTowerBwdOps::from_library(lib.library())
+    }
 }
 
 #[inline(always)]
@@ -1485,6 +1495,7 @@ pub fn build_cpu_train_library() -> CpuLibrary {
 
     crate::cpu_qat::register_qat_kernels(&mut b);
     crate::cpu_optim_fused::register_optim_fused_kernels(&mut b);
+    crate::cpu_distill::register_distill_kernels(&mut b);
 
     b.build()
 }
