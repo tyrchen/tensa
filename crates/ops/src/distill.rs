@@ -163,6 +163,7 @@ pub struct SharedDistillOps<B: Backend> {
     teacher_topk_tile_bf16: B::Kernel,
     teacher_topk_finalize_f32: B::Kernel,
     kl_reduce_splits_f32: Option<B::Kernel>,
+    sparse_teacher_kl_bf16: Option<B::Kernel>,
 }
 
 impl<B: Backend> fmt::Debug for SharedDistillOps<B> {
@@ -186,6 +187,7 @@ impl<B: Backend> SharedDistillOps<B> {
             teacher_topk_tile_bf16: library.kernel("distill_teacher_topk_tile_bf16")?,
             teacher_topk_finalize_f32: library.kernel("distill_teacher_topk_finalize_f32")?,
             kl_reduce_splits_f32: library.kernel("distill_kl_reduce_splits_f32").ok(),
+            sparse_teacher_kl_bf16: library.kernel("distill_sparse_teacher_kl_bf16").ok(),
         })
     }
 
@@ -342,14 +344,58 @@ impl<B: Backend> SharedDistillOps<B> {
             let grp_len = (s_total - s_grp).min(s_group_cap);
             let multi_s_chunk = grp_len > eff_cs;
 
-            // Pass 1: with split-K cuBLASLt autotuning + single-pass register-cached
-            // `distill_kl_lse_update_bf16`, keep full `eff_cv` (`3968` for S=256 -> 39 tiles
-            // instead of 80 half-width tiles) on 1 stream by default. Set
-            // `TENSA_DISTILL_PASS1_STREAMS=2` to force 2-stream half-width Pass 1.
+            // Pass 1: prefer SM80+ single-launch `BM=128, BN=128, BK=32` fused Tensor Core online
+            // LSE sweep (shared with Apple CCE, zero `z_tile` materialization, 100% SM saturation)
+            // paired with exact FP32 `distill_sparse_teacher_kl_bf16`.
+            let h_grp_p1 = hidden.slice(s_grp * d * 2, grp_len * d * 2)?;
+            let use_fused_pass1 = if let Some(k_sparse) = self.sparse_teacher_kl_bf16.as_ref()
+                && train_ops.try_encode_fused_lse_pass1(
+                    batch,
+                    B::reborrow(h_grp_p1),
+                    lm_head_w,
+                    cce_scratch,
+                    grp_len,
+                    v_total,
+                    d,
+                    params.temperature,
+                    params.softcap,
+                )? {
+                let sp = DistillKlTileParams {
+                    rows: grp_len as u32,
+                    chunk_v: d as u32,
+                    v_offset: 0,
+                    top_k: k as u32,
+                    temperature: params.temperature,
+                    softcap: params.softcap,
+                    is_first: 0,
+                    has_subspace_weights: has_subspace,
+                    scale_by_t2: scale_t2,
+                    renormalize_topk: 0,
+                    has_vocab_map: 0,
+                    vocab_map_len: v_total as u32,
+                };
+                batch.set_kernel(k_sparse)?;
+                batch.set_buffer(0, h_grp_p1)?;
+                batch.set_buffer(1, lm_head_w.view())?;
+                batch.set_buffer(2, teacher_ids.slice(s_grp * k * 4, grp_len * k * 4)?)?;
+                batch.set_buffer(3, teacher_probs.slice(s_grp * k * 4, grp_len * k * 4)?)?;
+                batch.set_buffer(4, sub_buf.view())?;
+                batch.set_buffer(5, row_weights.slice(s_grp * 4, grp_len * 4)?)?;
+                batch.set_buffer(6, distill_scratch.kl_acc.slice(0, grp_len * 4)?)?;
+                batch.set_buffer(7, distill_scratch.mass_acc.slice(0, grp_len * 4)?)?;
+                batch.set_bytes(8, &sp)?;
+                batch.dispatch_threadgroups((1, grp_len, 1), (256, 1, 1))?;
+                batch.barrier()?;
+                true
+            } else {
+                false
+            };
+
             let force_2stream = std::env::var("TENSA_DISTILL_PASS1_STREAMS")
                 .ok()
                 .is_some_and(|v| v.trim() == "2");
-            let pass1_n_streams = if force_2stream
+            let pass1_n_streams = if !use_fused_pass1
+                && force_2stream
                 && cce_scratch.is_cuda()
                 && !multi_s_chunk
                 && cap_elems >= 524_288
@@ -372,9 +418,12 @@ impl<B: Backend> SharedDistillOps<B> {
             } else {
                 0
             };
-            let use_parallel_pass1 = pass1_n_streams >= 2 && pass1_total_tiles >= pass1_n_streams;
+            let use_parallel_pass1 =
+                !use_fused_pass1 && pass1_n_streams >= 2 && pass1_total_tiles >= pass1_n_streams;
 
-            if use_parallel_pass1 {
+            if use_fused_pass1 {
+                // Pass 1 already populated `row_max`, `row_sum`, `kl_acc`, and `mass_acc`.
+            } else if use_parallel_pass1 {
                 let slot_bytes = grp_len * pass1_slot_cv * 2;
                 let h_grp = hidden.slice(s_grp * d * 2, grp_len * d * 2)?;
                 let tid_grp = teacher_ids.slice(s_grp * k * 4, grp_len * k * 4)?;
@@ -585,7 +634,7 @@ impl<B: Backend> SharedDistillOps<B> {
                     let mass_chunk = distill_scratch.mass_acc.slice(s_rel * 4, cs * 4)?;
                     let z_view = cce_scratch.z_tile().slice(0, cs * cv * 2)?;
 
-                    if use_parallel_pass1 || !single_v_tile || multi_s_chunk {
+                    if use_fused_pass1 || use_parallel_pass1 || !single_v_tile || multi_s_chunk {
                         train_ops.bf16_gemm_nt(
                             batch,
                             B::reborrow(h_chunk),

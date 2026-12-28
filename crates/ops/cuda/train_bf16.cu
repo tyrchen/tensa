@@ -5515,8 +5515,370 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dkv_fa2_d128_splith_bf16(
 }
 
 // ============================================================================
-// 11b. Multi-Stream Split-V Online-LSE Reduction for Apple CCE
+// 11b. Multi-Stream Split-V Online-LSE Reduction & SM80+ Fused Tensor Core
+//      Pass-1 Online-LSE for Apple CCE + Top-K KL Distillation
 // ============================================================================
+
+struct CceFusedLseParams {
+    uint rows;
+    uint vocab;
+    uint hidden_dim;
+    uint v_per_split;
+    float inv_t;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+// Exact FP32 target logit dot product `target_logit[r] = dot(H[r], W[targets[r]]) * inv_t`
+// paired with `cce_fused_lse_fwd_tc_bf16` (~4 us for S=1024, D=2048).
+TENSA_KERNEL_BOUNDS(256, 4) cce_target_logit_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ hidden,
+    const bf16_t* __restrict__ lm_head_w,
+    const uint* __restrict__ targets,
+    float* __restrict__ target_logit,
+    const CceFusedLseParams p
+) {
+    const uint r = threadgroup_position_in_grid().y;
+    if (r >= p.rows) return;
+    const uint tid = thread_index_in_threadgroup();
+    const uint tgt = __ldg(targets + r);
+    if (tgt == 0xFFFFFFFFu || tgt >= p.vocab) {
+        if (tid == 0u) target_logit[r] = 0.0f;
+        return;
+    }
+    const bf16_t* hrow = hidden + static_cast<ulong>(r) * p.hidden_dim;
+    const bf16_t* wrow = lm_head_w + static_cast<ulong>(tgt) * p.hidden_dim;
+    float acc = 0.0f;
+    if (((p.hidden_dim & 7u) == 0u)
+        && ((reinterpret_cast<size_t>(hrow) & 15u) == 0u)
+        && ((reinterpret_cast<size_t>(wrow) & 15u) == 0u)) {
+        const uint d8 = p.hidden_dim >> 3;
+        const uint4* h8 = reinterpret_cast<const uint4*>(hrow);
+        const uint4* w8 = reinterpret_cast<const uint4*>(wrow);
+        for (uint j = tid; j < d8; j += 256u) {
+            const uint4 hv = __ldg(h8 + j);
+            const uint4 wv = __ldg(w8 + j);
+            acc = fmaf(bf16_to_f32(static_cast<ushort>(hv.x & 0xFFFFu)), bf16_to_f32(static_cast<ushort>(wv.x & 0xFFFFu)), acc);
+            acc = fmaf(bf16_to_f32(static_cast<ushort>(hv.x >> 16)), bf16_to_f32(static_cast<ushort>(wv.x >> 16)), acc);
+            acc = fmaf(bf16_to_f32(static_cast<ushort>(hv.y & 0xFFFFu)), bf16_to_f32(static_cast<ushort>(wv.y & 0xFFFFu)), acc);
+            acc = fmaf(bf16_to_f32(static_cast<ushort>(hv.y >> 16)), bf16_to_f32(static_cast<ushort>(wv.y >> 16)), acc);
+            acc = fmaf(bf16_to_f32(static_cast<ushort>(hv.z & 0xFFFFu)), bf16_to_f32(static_cast<ushort>(wv.z & 0xFFFFu)), acc);
+            acc = fmaf(bf16_to_f32(static_cast<ushort>(hv.z >> 16)), bf16_to_f32(static_cast<ushort>(wv.z >> 16)), acc);
+            acc = fmaf(bf16_to_f32(static_cast<ushort>(hv.w & 0xFFFFu)), bf16_to_f32(static_cast<ushort>(wv.w & 0xFFFFu)), acc);
+            acc = fmaf(bf16_to_f32(static_cast<ushort>(hv.w >> 16)), bf16_to_f32(static_cast<ushort>(wv.w >> 16)), acc);
+        }
+    } else {
+        for (uint j = tid; j < p.hidden_dim; j += 256u) {
+            acc = fmaf(bf16_to_f32(__ldg(hrow + j)), bf16_to_f32(__ldg(wrow + j)), acc);
+        }
+    }
+    __shared__ float sg_buf[8];
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5;
+    const float ss = simd_sum(acc);
+    if (lane == 0u) sg_buf[sg] = ss;
+    __syncthreads();
+    if (sg == 0u) {
+        const float tot = simd_sum((lane < 8u) ? sg_buf[lane] : 0.0f);
+        if (lane == 0u) {
+            target_logit[r] = tot * p.inv_t;
+        }
+    }
+}
+
+// Single-launch SM80+ Tensor Core (`BM=128, BN=128, BK=32` double-buffered `cp.async` +
+// `mma.sync.m16n8k16`) fused Pass-1 online-LSE kernel for Apple CCE & Top-K KL Distillation.
+// Sweeps the entire vocabulary (`V = 151,936+`) across all 188 SMs in ONE launch with ZERO
+// `z_tile` materialization, writing per-split `(split_max, split_sum)` for `cce_lse_reduce_splits_f32`.
+TENSA_KERNEL_BOUNDS(256, 2) cce_fused_lse_fwd_tc_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ hidden,
+    const bf16_t* __restrict__ lm_head_w,
+    float* __restrict__ split_max,
+    float* __restrict__ split_sum,
+    const CceFusedLseParams p
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr uint BM = 128u;
+    constexpr uint BN = 128u;
+    constexpr uint BK = 32u;
+    constexpr uint BK_PAD = 40u;
+    constexpr float LOG2E = 1.4426950408889634f;
+
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint sv = tgid.x;
+    const uint m_start = tgid.y * BM;
+    const uint v_begin = sv * p.v_per_split;
+    if (m_start >= p.rows || v_begin >= p.vocab) return;
+    const uint v_end = min(p.vocab, v_begin + p.v_per_split);
+
+    const uint tid = thread_index_in_threadgroup();
+    const uint warp_id = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint warp_m = warp_id >> 1;   // 0..3 (4 warps along M -> 32 rows/warp)
+    const uint warp_n = warp_id & 1u;   // 0..1 (2 warps along N -> 64 cols/warp)
+    const uint wm_base = warp_m * 32u;
+    const uint wn_base = warp_n * 64u;
+    const uint gid = lane >> 2;         // 0..7
+    const uint tid4 = lane & 3u;        // 0..3
+    const uint ldm_r16 = lane & 15u;
+    const uint ldm4_c8 = (lane >> 4) * 8u;
+    const uint ldm_r8 = lane & 7u;
+    const uint ldm_sub = (lane >> 3) & 1u;
+
+    const uint d = p.hidden_dim;
+    const uint k_iters = d >> 5; // Host guarantees `d >= 32 && (d % 32) == 0`
+    const float inv_t = p.inv_t;
+    const float inv_t_log2e = inv_t * LOG2E;
+    const bool vec8_h = ((reinterpret_cast<size_t>(hidden) & 15u) == 0u);
+    const bool vec8_w = ((reinterpret_cast<size_t>(lm_head_w) & 15u) == 0u);
+
+    // 43,008 B SMEM (<= 48 KiB -> 2 CTAs/SM on SM80/SM89/SM90/SM120).
+    __shared__ __align__(16) ushort sH[2][BM * BK_PAD];
+    __shared__ __align__(16) ushort sW[2][BN * BK_PAD];
+    __shared__ __align__(16) float sM[BM * 2u];
+    __shared__ __align__(16) float sS[BM * 2u];
+
+    // Precompute the 2 `128x32` chunk coordinates per thread (`256 * 2 = 512` 16B chunks).
+    const uint r_load0 = tid >> 2;
+    const uint c_load0 = (tid & 3u) << 3;
+    const uint r_load1 = (tid + 256u) >> 2;
+    const uint c_load1 = ((tid + 256u) & 3u) << 3;
+    const bool h_ok0 = (m_start + r_load0) < p.rows;
+    const bool h_ok1 = (m_start + r_load1) < p.rows;
+    const bf16_t* h_ptr0 = h_ok0 ? (hidden + static_cast<ulong>(m_start + r_load0) * d) : nullptr;
+    const bf16_t* h_ptr1 = h_ok1 ? (hidden + static_cast<ulong>(m_start + r_load1) * d) : nullptr;
+
+    float run_max[2][2];
+    float run_sum[2][2];
+#pragma unroll
+    for (uint mt = 0u; mt < 2u; ++mt) {
+        run_max[mt][0] = -INFINITY; run_max[mt][1] = -INFINITY;
+        run_sum[mt][0] = 0.0f;      run_sum[mt][1] = 0.0f;
+    }
+
+    auto load_stage = [&](uint stage, uint k_off, uint n_start) {
+        ushort* sh0 = sH[stage] + r_load0 * BK_PAD + c_load0;
+        ushort* sh1 = sH[stage] + r_load1 * BK_PAD + c_load1;
+        if (h_ok0 && vec8_h) {
+            tensa_cp_async_16(sh0, h_ptr0 + k_off + c_load0);
+        } else if (h_ok0) {
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) sh0[i] = __ldg(h_ptr0 + k_off + c_load0 + i);
+        } else {
+            *reinterpret_cast<uint4*>(sh0) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (h_ok1 && vec8_h) {
+            tensa_cp_async_16(sh1, h_ptr1 + k_off + c_load1);
+        } else if (h_ok1) {
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) sh1[i] = __ldg(h_ptr1 + k_off + c_load1 + i);
+        } else {
+            *reinterpret_cast<uint4*>(sh1) = make_uint4(0u, 0u, 0u, 0u);
+        }
+
+        ushort* sw0 = sW[stage] + r_load0 * BK_PAD + c_load0;
+        ushort* sw1 = sW[stage] + r_load1 * BK_PAD + c_load1;
+        const uint gn0 = n_start + r_load0;
+        const uint gn1 = n_start + r_load1;
+        if (gn0 < v_end && vec8_w) {
+            tensa_cp_async_16(sw0, lm_head_w + static_cast<ulong>(gn0) * d + k_off + c_load0);
+        } else if (gn0 < v_end) {
+            const bf16_t* wp = lm_head_w + static_cast<ulong>(gn0) * d + k_off + c_load0;
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) sw0[i] = __ldg(wp + i);
+        } else {
+            *reinterpret_cast<uint4*>(sw0) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (gn1 < v_end && vec8_w) {
+            tensa_cp_async_16(sw1, lm_head_w + static_cast<ulong>(gn1) * d + k_off + c_load1);
+        } else if (gn1 < v_end) {
+            const bf16_t* wp = lm_head_w + static_cast<ulong>(gn1) * d + k_off + c_load1;
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) sw1[i] = __ldg(wp + i);
+        } else {
+            *reinterpret_cast<uint4*>(sw1) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        tensa_cp_async_commit();
+    };
+
+    for (uint n_start = v_begin; n_start < v_end; n_start += BN) {
+        float acc[2][8][4];
+#pragma unroll
+        for (uint mt = 0u; mt < 2u; ++mt) {
+#pragma unroll
+            for (uint nt = 0u; nt < 8u; ++nt) {
+                acc[mt][nt][0] = 0.0f; acc[mt][nt][1] = 0.0f;
+                acc[mt][nt][2] = 0.0f; acc[mt][nt][3] = 0.0f;
+            }
+        }
+
+        load_stage(0u, 0u, n_start);
+        for (uint ki = 0u; ki < k_iters; ++ki) {
+            const uint cur = ki & 1u;
+            const uint nxt = cur ^ 1u;
+            tensa_cp_async_wait<0>();
+            __syncthreads();
+            if (ki + 1u < k_iters) {
+                load_stage(nxt, (ki + 1u) * BK, n_start);
+            }
+            const ushort* sh_cur = sH[cur];
+            const ushort* sw_cur = sW[cur];
+#pragma unroll
+            for (uint ks = 0u; ks < 2u; ++ks) {
+                const uint k_col = ks * 16u;
+                uint af0[4], af1[4];
+                tensa_ldmatrix_x4(af0, sh_cur + (wm_base + ldm_r16) * BK_PAD + k_col + ldm4_c8);
+                tensa_ldmatrix_x4(af1, sh_cur + (wm_base + 16u + ldm_r16) * BK_PAD + k_col + ldm4_c8);
+                const uint kb_col = k_col + ldm_sub * 8u;
+#pragma unroll
+                for (uint nt = 0u; nt < 8u; ++nt) {
+                    uint bf[2];
+                    tensa_ldmatrix_x2(bf, sw_cur + (wn_base + nt * 8u + ldm_r8) * BK_PAD + kb_col);
+                    tensa_mma_m16n8k16_bf16(acc[0][nt], af0, bf, acc[0][nt]);
+                    tensa_mma_m16n8k16_bf16(acc[1][nt], af1, bf, acc[1][nt]);
+                }
+            }
+        }
+
+        const bool full_n = (n_start + wn_base + 64u) <= v_end;
+#pragma unroll
+        for (uint mt = 0u; mt < 2u; ++mt) {
+            float m0 = -INFINITY;
+            float m1 = -INFINITY;
+            if (full_n) {
+#pragma unroll
+                for (uint nt = 0u; nt < 8u; ++nt) {
+                    m0 = fmaxf(m0, fmaxf(acc[mt][nt][0], acc[mt][nt][1]));
+                    m1 = fmaxf(m1, fmaxf(acc[mt][nt][2], acc[mt][nt][3]));
+                }
+                m0 *= inv_t;
+                m1 *= inv_t;
+            } else {
+#pragma unroll
+                for (uint nt = 0u; nt < 8u; ++nt) {
+                    const uint c0 = n_start + wn_base + nt * 8u + tid4 * 2u;
+                    if (c0 < v_end) {
+                        m0 = fmaxf(m0, acc[mt][nt][0] * inv_t);
+                        m1 = fmaxf(m1, acc[mt][nt][2] * inv_t);
+                    }
+                    if (c0 + 1u < v_end) {
+                        m0 = fmaxf(m0, acc[mt][nt][1] * inv_t);
+                        m1 = fmaxf(m1, acc[mt][nt][3] * inv_t);
+                    }
+                }
+            }
+            m0 = fmaxf(m0, __shfl_xor_sync(0xFFFFFFFFu, m0, 1));
+            m0 = fmaxf(m0, __shfl_xor_sync(0xFFFFFFFFu, m0, 2));
+            m1 = fmaxf(m1, __shfl_xor_sync(0xFFFFFFFFu, m1, 1));
+            m1 = fmaxf(m1, __shfl_xor_sync(0xFFFFFFFFu, m1, 2));
+
+            float s0 = 0.0f;
+            float s1 = 0.0f;
+            const float m0_l2 = m0 * LOG2E;
+            const float m1_l2 = m1 * LOG2E;
+            if (full_n) {
+#pragma unroll
+                for (uint nt = 0u; nt < 8u; ++nt) {
+                    s0 += tensa_fast_exp2f(fmaf(acc[mt][nt][0], inv_t_log2e, -m0_l2));
+                    s0 += tensa_fast_exp2f(fmaf(acc[mt][nt][1], inv_t_log2e, -m0_l2));
+                    s1 += tensa_fast_exp2f(fmaf(acc[mt][nt][2], inv_t_log2e, -m1_l2));
+                    s1 += tensa_fast_exp2f(fmaf(acc[mt][nt][3], inv_t_log2e, -m1_l2));
+                }
+            } else if (m0 > -INFINITY) {
+#pragma unroll
+                for (uint nt = 0u; nt < 8u; ++nt) {
+                    const uint c0 = n_start + wn_base + nt * 8u + tid4 * 2u;
+                    if (c0 < v_end) {
+                        s0 += tensa_fast_exp2f(fmaf(acc[mt][nt][0], inv_t_log2e, -m0_l2));
+                        s1 += tensa_fast_exp2f(fmaf(acc[mt][nt][2], inv_t_log2e, -m1_l2));
+                    }
+                    if (c0 + 1u < v_end) {
+                        s0 += tensa_fast_exp2f(fmaf(acc[mt][nt][1], inv_t_log2e, -m0_l2));
+                        s1 += tensa_fast_exp2f(fmaf(acc[mt][nt][3], inv_t_log2e, -m1_l2));
+                    }
+                }
+            }
+            s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 1);
+            s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 2);
+            s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 1);
+            s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 2);
+
+            if (m0 > -INFINITY) {
+                const float pm = run_max[mt][0];
+                const float nm = fmaxf(pm, m0);
+                run_sum[mt][0] = ((pm > -INFINITY) ? (run_sum[mt][0] * expf(pm - nm)) : 0.0f)
+                    + s0 * expf(m0 - nm);
+                run_max[mt][0] = nm;
+            }
+            if (m1 > -INFINITY) {
+                const float pm = run_max[mt][1];
+                const float nm = fmaxf(pm, m1);
+                run_sum[mt][1] = ((pm > -INFINITY) ? (run_sum[mt][1] * expf(pm - nm)) : 0.0f)
+                    + s1 * expf(m1 - nm);
+                run_max[mt][1] = nm;
+            }
+        }
+        if (n_start + BN < v_end) {
+            __syncthreads();
+        }
+    }
+
+    if (tid4 == 0u) {
+#pragma unroll
+        for (uint mt = 0u; mt < 2u; ++mt) {
+            const uint lr0 = wm_base + mt * 16u + gid;
+            const uint lr1 = lr0 + 8u;
+            sM[lr0 * 2u + warp_n] = run_max[mt][0];
+            sS[lr0 * 2u + warp_n] = run_sum[mt][0];
+            sM[lr1 * 2u + warp_n] = run_max[mt][1];
+            sS[lr1 * 2u + warp_n] = run_sum[mt][1];
+        }
+    }
+    __syncthreads();
+
+    if (warp_n == 0u && tid4 == 0u) {
+        const ulong split_off = static_cast<ulong>(sv) * p.rows;
+#pragma unroll
+        for (uint mt = 0u; mt < 2u; ++mt) {
+            const uint lr0 = wm_base + mt * 16u + gid;
+            const uint lr1 = lr0 + 8u;
+            const uint gr0 = m_start + lr0;
+            const uint gr1 = m_start + lr1;
+            if (gr0 < p.rows) {
+                const float m_a = sM[lr0 * 2u];
+                const float s_a = sS[lr0 * 2u];
+                const float m_b = sM[lr0 * 2u + 1u];
+                const float s_b = sS[lr0 * 2u + 1u];
+                const float nm = fmaxf(m_a, m_b);
+                float ns = 0.0f;
+                if (nm > -INFINITY) {
+                    if (m_a > -INFINITY) ns += s_a * expf(m_a - nm);
+                    if (m_b > -INFINITY) ns += s_b * expf(m_b - nm);
+                }
+                split_max[split_off + gr0] = nm;
+                split_sum[split_off + gr0] = ns;
+            }
+            if (gr1 < p.rows) {
+                const float m_a = sM[lr1 * 2u];
+                const float s_a = sS[lr1 * 2u];
+                const float m_b = sM[lr1 * 2u + 1u];
+                const float s_b = sS[lr1 * 2u + 1u];
+                const float nm = fmaxf(m_a, m_b);
+                float ns = 0.0f;
+                if (nm > -INFINITY) {
+                    if (m_a > -INFINITY) ns += s_a * expf(m_a - nm);
+                    if (m_b > -INFINITY) ns += s_b * expf(m_b - nm);
+                }
+                split_max[split_off + gr1] = nm;
+                split_sum[split_off + gr1] = ns;
+            }
+        }
+    }
+#endif
+}
 
 TENSA_KERNEL_BOUNDS(256, 4) cce_lse_reduce_splits_f32(
     TENSA_GRID_PARAM,
