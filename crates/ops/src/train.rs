@@ -468,6 +468,8 @@ pub struct SharedTrainOps<B: Backend> {
     add_scaled_bf16: B::Kernel,
     rope_fwd_bf16: B::Kernel,
     sdpa_fwd_causal_bf16: B::Kernel,
+    sdpa_fwd_causal_fa2_d64_bf16: Option<B::Kernel>,
+    sdpa_fwd_causal_fa2_d128_bf16: Option<B::Kernel>,
     bias_add_rows_bf16: B::Kernel,
     zero_u32: B::Kernel,
     copy_rows_bf16: B::Kernel,
@@ -587,6 +589,12 @@ impl<B: Backend> SharedTrainOps<B> {
             add_scaled_bf16: library.kernel("add_scaled_bf16")?,
             rope_fwd_bf16: library.kernel("rope_fwd_bf16")?,
             sdpa_fwd_causal_bf16: library.kernel("sdpa_fwd_causal_bf16")?,
+            sdpa_fwd_causal_fa2_d64_bf16: use_dense_nt_nax
+                .then(|| library.kernel("sdpa_fwd_causal_fa2_d64_bf16").ok())
+                .flatten(),
+            sdpa_fwd_causal_fa2_d128_bf16: use_dense_nt_nax
+                .then(|| library.kernel("sdpa_fwd_causal_fa2_d128_bf16").ok())
+                .flatten(),
             bias_add_rows_bf16: library.kernel("bias_add_rows_bf16")?,
             zero_u32: library.kernel("zero_u32")?,
             copy_rows_bf16: library.kernel("copy_rows_bf16")?,
@@ -2491,6 +2499,30 @@ impl<B: Backend> SharedTrainOps<B> {
         }
         if params.q_len == 0 || params.kv_len == 0 {
             return Ok(());
+        }
+        let fa2_kernel = if params.head_dim <= 64 {
+            self.sdpa_fwd_causal_fa2_d64_bf16.as_ref()
+        } else if params.head_dim <= 128 {
+            self.sdpa_fwd_causal_fa2_d128_bf16.as_ref()
+        } else {
+            None
+        };
+        if let Some(k_fa2) = fa2_kernel {
+            enc.set_kernel(k_fa2)?;
+            enc.set_buffer(0, q)?;
+            enc.set_buffer(1, k)?;
+            enc.set_buffer(2, v)?;
+            enc.set_buffer(3, out)?;
+            enc.set_buffer(4, lse_out)?;
+            enc.set_bytes(5, params)?;
+            return enc.dispatch_threadgroups(
+                (
+                    params.n_heads as usize,
+                    (params.q_len as usize).div_ceil(64),
+                    1,
+                ),
+                (128, 1, 1),
+            );
         }
         enc.set_kernel(&self.sdpa_fwd_causal_bf16)?;
         enc.set_buffer(0, q)?;
