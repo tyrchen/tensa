@@ -64,7 +64,10 @@ fn seq_vals(n: usize, freq: f32, scale: f32) -> Vec<f32> {
         .collect()
 }
 
-fn run_full_ops_suite<B: PrimBackend>(dev: &Device<B>, label: &str) -> Result<()> {
+fn run_full_ops_suite<B: PrimBackend + tensa_ops::TrainBackend>(
+    dev: &Device<B>,
+    label: &str,
+) -> Result<()> {
     // 1. Conv1d (groups=2, dilation=2, stride=2, padding=1) -> dX & dW
     let c1_x = seq_vals(2 * 4 * 9, 0.23, 0.7);
     let c1_w = seq_vals(6 * 2 * 3, 0.31, 0.4);

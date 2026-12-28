@@ -17,6 +17,7 @@
 #![deny(unsafe_code)]
 
 pub mod alignment;
+pub mod backbone_registry;
 pub mod checkpoint;
 pub mod composable;
 pub mod config;
@@ -26,6 +27,7 @@ pub mod dus;
 pub mod error;
 pub mod eval;
 pub mod full;
+pub mod gemma4_train;
 pub mod infer;
 pub mod inspect;
 pub mod job;
@@ -35,7 +37,9 @@ pub mod merge_ensemble;
 pub mod model;
 pub mod moe_recipes;
 pub mod multimodal;
+pub mod nemotron_train;
 pub mod plan;
+pub mod qwen4_train;
 pub mod recipe_config;
 pub mod recipe_v2;
 pub mod recipes;
@@ -50,6 +54,9 @@ pub use alignment::{
     DistillationConfig, PpoMetrics, RewardModel, bradley_terry_reward_loss, distillation_loss,
     kto_loss, orpo_loss, ppo_actor_critic_loss, simpo_loss,
 };
+pub use backbone_registry::{
+    BackboneCapabilities, BackboneFamily, BackboneRegistry, TrainableBackbone,
+};
 pub use checkpoint::{
     TrainingResumeMeta, run_with_oom_backoff, write_atomic_dir, write_atomic_dir_with,
 };
@@ -61,7 +68,7 @@ pub use composable::{
     SubspaceWeightGroup, SubspaceWeightTable, TeacherProvider, TeacherTopKBatch, VocabIndexMap,
     WeightedDpoLoss, glob_match,
 };
-pub use config::{CausalLmConfig, CausalLmFamily};
+pub use config::{CausalLmConfig, CausalLmFamily, LayerAttnKind, LayerAttnSpec};
 pub use data::{
     CausalExample, ChatMessage, DatasetSamplePreview, DetectedDatasetKind, DpoExample,
     GrpoPromptExample, count_parquet_rows, detect_dataset_kind, load_dpo_dataset, load_dpo_jsonl,
@@ -83,6 +90,10 @@ pub use full::{
     CausalFullConfig, CausalFullTrainer, ChunkedDistillConfig, DeviceTeacherTopK, DistillStepStats,
     EmbeddedSpan, EmbeddedSpanBackwardOutput, FullWeightSnapshot, TeacherForwardScratch,
     extract_teacher_topk_from_model_1mib, extract_teacher_topk_with_scratch_1mib,
+};
+pub use gemma4_train::{
+    Gemma4DecoderLayer, Gemma4TrainConfig, Gemma4TrainModel, Gemma4VisionTrainConfig,
+    Gemma4VisionTrainTower,
 };
 pub use infer::{AdapterInfo, CartridgeInfo, CausalLmInferenceEngine, validate_registry_name};
 pub use inspect::{
@@ -112,9 +123,14 @@ pub use multimodal::{
     AuTAudioTower, AuTAudioTowerConfig, ModalityEncoder, MultimodalProjector, MultimodalWrapper,
     MultimodalWrapperConfig, NamedTrainableParam, PolicyLinear,
 };
+pub use nemotron_train::{NemotronBlockKind, NemotronTrainConfig, NemotronTrainModel};
 pub use plan::{
     RecommendedTarget, TrainPlanMode, TrainPlanRequest, TrainingPlan, count_jsonl_examples,
     estimate_training_plan,
+};
+pub use qwen4_train::{
+    Qwen4LayerKind, Qwen4TrainConfig, Qwen4TrainModel, Qwen4VisionTrainConfig,
+    Qwen4VisionTrainTower,
 };
 pub use recipe_config::{
     MAX_SWEEP_TRIALS, SweepGrid, SweepReport, SweepTrialOutcome, SweepTrialSpec, TrainRecipeConfig,

@@ -214,7 +214,7 @@ impl<B: Backend> CausalFullTrainer<B> {
             vocab: cfg.vocab_size,
             hidden_dim: d,
             mode: ReadoutLossMode::CrossEntropy,
-            softcap: 0.0,
+            softcap: cfg.final_logit_softcapping.unwrap_or(0.0),
             temperature: 1.0,
         };
         self.model.ops.chunked_ce_bwd_bf16(

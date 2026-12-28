@@ -67,6 +67,8 @@ fn build_tiny_qwen3(backend: &Arc<TestBackend>, seed: u64) -> Arc<CausalLmModel<
         attention_bias: false,
         has_qk_norm: true,
         query_pre_attn_scalar: None,
+        final_logit_softcapping: None,
+        layer_specs: Vec::new(),
         bos_token_id: Some(1),
         eos_token_ids: vec![2],
     };

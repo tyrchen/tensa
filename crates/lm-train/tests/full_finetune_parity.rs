@@ -94,6 +94,8 @@ fn make_synthetic_weights(family: CausalLmFamily, tied: bool, seed: u64) -> Synt
         attention_bias: has_bias,
         has_qk_norm,
         query_pre_attn_scalar: None,
+        final_logit_softcapping: None,
+        layer_specs: Vec::new(),
         bos_token_id: Some(1),
         eos_token_ids: vec![2],
     };

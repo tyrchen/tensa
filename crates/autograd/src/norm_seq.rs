@@ -789,7 +789,8 @@ pub fn gru_forward<B: PrimBackend>(
     Ok((Variable::cat(&refs, 1)?, h))
 }
 
-/// Differentiable Mamba / State-Space Model (SSM) selective scan:
+/// Differentiable Mamba / State-Space Model (SSM) selective scan backed by the fused zero-sync
+/// chunked SSD GPU/CPU kernel ([`tensa_ops::SharedMamba2BwdOps::chunked_ssd_fwd`] / `bwd`):
 /// - `u: [B, T, D]`, `delta: [B, T, D]` (> 0), `a_neg: [D, N]` (< 0), `b_mat: [B, T, N]`, `c_mat:
 ///   [B, T, N]`, `d_skip: [D]`.
 /// - Discretized recurrence: `h_t = exp(delta_t * A) * h_{t-1} + delta_t * B_t * u_t`, `y_t =
@@ -797,7 +798,7 @@ pub fn gru_forward<B: PrimBackend>(
 ///
 /// # Errors
 /// Propagates shape or execution errors.
-pub fn selective_scan_ssm<B: PrimBackend>(
+pub fn selective_scan_ssm<B: PrimBackend + tensa_ops::TrainBackend>(
     u: &Variable<B>,
     delta: &Variable<B>,
     a_neg: &Variable<B>,
@@ -810,29 +811,13 @@ pub fn selective_scan_ssm<B: PrimBackend>(
             "selective_scan_ssm expects u/delta [B,T,D] and a_neg [D,N]".to_owned(),
         ));
     }
-    let (batch, t_len, d_dim) = (u.dims()[0], u.dims()[1], u.dims()[2]);
-    let n_state = a_neg.dims()[1];
-    let mut h = Variable::constant(Tensor::zeros(
-        u.device(),
-        [batch, d_dim, n_state],
-        DType::F32,
-    )?);
-    let mut ys = Vec::with_capacity(t_len);
-
-    for t in 0..t_len {
-        let u_t = u.narrow(1, t, 1)?.squeeze(Some(1))?; // [B, D]
-        let dt_t = delta.narrow(1, t, 1)?.squeeze(Some(1))?; // [B, D]
-        let b_t = b_mat.narrow(1, t, 1)?.squeeze(Some(1))?.unsqueeze(1)?; // [B, 1, N]
-        let c_t = c_mat.narrow(1, t, 1)?.squeeze(Some(1))?.unsqueeze(1)?; // [B, 1, N]
-
-        let dt_a = dt_t.unsqueeze(2)?.mul(a_neg)?.exp()?; // [B, D, N]
-        let dt_b_u = dt_t.mul(&u_t)?.unsqueeze(2)?.mul(&b_t)?; // [B, D, N]
-        h = h.mul(&dt_a)?.add(&dt_b_u)?;
-        let y_t = h.mul(&c_t)?.sum_dim(-1, false)?.add(&u_t.mul(d_skip)?)?; // [B, D]
-        ys.push(y_t.unsqueeze(1)?);
-    }
-    let refs: Vec<&Variable<B>> = ys.iter().collect();
-    Variable::cat(&refs, 1)
+    let ops = Arc::new(u.device().backend().load_mamba2_bwd_ops()?);
+    let u_4d = u.unsqueeze(3)?; // [B, T, D, 1]
+    let b_4d = b_mat.unsqueeze(2)?; // [B, T, 1, N]
+    let c_4d = c_mat.unsqueeze(2)?; // [B, T, 1, N]
+    let y_4d =
+        crate::families::mamba2_chunked_ssd(ops, &u_4d, delta, a_neg, &b_4d, &c_4d, d_skip, 16)?;
+    y_4d.squeeze(Some(3))
 }
 
 // ================================================================================================
@@ -849,16 +834,17 @@ pub struct MoeOutput<B: tensa_core::Backend> {
     pub aux_loss: Variable<B>,
 }
 
-/// Differentiable Sparse Top-K Mixture-of-Experts FFN:
+/// Differentiable Sparse Top-K Mixture-of-Experts FFN backed by zero-sync GPU Grouped-MoE kernels
+/// ([`tensa_ops::SharedMoeTrainOps`]):
 /// - `x: [N, D]`, `router_logits: [N, E]`, `expert_w1: &[Variable<B>]` (`E` matrices `[H, D]`),
 ///   `expert_w2: &[Variable<B>]` (`E` matrices `[D, H]`), `top_k: usize`.
-/// - Dispatches ONLY active tokens per expert (sparse grouped GEMM!) and computes exact gradients
-///   for `x`, `router_logits`, and every activated expert weight, plus the auxiliary load-balance
-///   loss.
+/// - Dispatches ONLY active tokens per expert via GPU-constructed homogeneous expert tiles (zero
+///   D2H host synchronization, zero dense `E*N` expert work) and computes exact gradients for `x`,
+///   `router_logits`, every activated expert weight, and Switch auxiliary load-balance loss.
 ///
 /// # Errors
 /// Propagates shape or execution errors.
-pub fn moe_grouped_ffn<B: PrimBackend>(
+pub fn moe_grouped_ffn<B: PrimBackend + tensa_ops::TrainBackend>(
     x: &Variable<B>,
     router_logits: &Variable<B>,
     expert_w1: &[Variable<B>],
@@ -870,7 +856,6 @@ pub fn moe_grouped_ffn<B: PrimBackend>(
             "moe_grouped_ffn expects x [N, D] and router_logits [N, E]".to_owned(),
         ));
     }
-    let n_tokens = x.dims()[0];
     let n_experts = router_logits.dims()[1];
     if expert_w1.len() != n_experts
         || expert_w2.len() != n_experts
@@ -881,64 +866,26 @@ pub fn moe_grouped_ffn<B: PrimBackend>(
             "moe_grouped_ffn invalid expert count {n_experts} or top_k={top_k}"
         )));
     }
-    let probs = router_logits.softmax(-1)?; // [N, E]
-    let (_top_vals, top_idx_t) = probs.data().topk(top_k, -1, true)?; // [N, K] on device (zero sync)
-
-    // Zero-sync load-balancing fraction f_e = mean_t(one_hot(top_idx)[t, e]) / K on device
-    let ones_nk = Tensor::ones(x.device(), [n_tokens, top_k], DType::F32)?;
-    let zeros_ne = Tensor::zeros(x.device(), [n_tokens, n_experts], DType::F32)?;
-    let assign_mask = zeros_ne.scatter_add_nd(1, &top_idx_t, &ones_nk)?; // [N, E]
-    let total_assignments = (n_tokens * top_k).max(1) as f32;
-    let f_vec = Variable::constant(
-        assign_mask
-            .sum_dim(0, false)?
-            .div_scalar(total_assignments)?,
-    );
-    let p_mean = probs.mean_dim(0, false)?; // [E]
-    let aux_loss = f_vec
-        .mul(&p_mean)?
-        .sum_all()?
-        .mul_scalar(n_experts as f32)?;
-
-    // Gather differentiable top-k routing weights, normalize across K, and scatter into [N, E]
-    let selected_probs = probs.gather(1, &top_idx_t)?; // [N, K]
-    let norm_denom = selected_probs.sum_dim(1, true)?.add_scalar(1e-9)?;
-    let norm_weights = selected_probs.div(&norm_denom)?; // [N, K]
-    let gate_matrix = scatter_add_dim1(&norm_weights, &top_idx_t, n_experts)?; // [N, E]
-
-    // Zero-sync per-expert FFN accumulation weighted by differentiable routing gate
-    let mut acc = Variable::constant(x.data().zeros_like()?);
-    for e in 0..n_experts {
-        let gate_e = gate_matrix.narrow(1, e, 1)?; // [N, 1]
-        let h_e = x.linear(&expert_w1[e], None)?.silu()?;
-        let y_e = h_e.linear(&expert_w2[e], None)?; // [N, D]
-        let weighted_y = y_e.mul(&gate_e)?;
-        acc = acc.add(&weighted_y)?;
-    }
-
+    let ops = Arc::new(x.device().backend().load_moe_train_ops()?);
+    let w1_refs: Vec<&Variable<B>> = expert_w1.iter().collect();
+    let w2_refs: Vec<&Variable<B>> = expert_w2.iter().collect();
+    let w1_stacked = Variable::stack(&w1_refs, 0)?;
+    let w2_stacked = Variable::stack(&w2_refs, 0)?;
+    let out = crate::moe::grouped_moe_ffn(
+        ops,
+        x,
+        router_logits,
+        None,
+        &w1_stacked,
+        &w2_stacked,
+        top_k,
+        true,
+        crate::moe::MoeActivation::Silu,
+    )?;
     Ok(MoeOutput {
-        output: acc,
-        aux_loss,
+        output: out.output,
+        aux_loss: out.aux_loss,
     })
-}
-
-fn scatter_add_dim1<B: PrimBackend>(
-    src: &Variable<B>,
-    indices: &Tensor<B>,
-    dst_cols: usize,
-) -> Result<Variable<B>> {
-    let rows = src.dims()[0];
-    let zeros = Tensor::zeros(src.device(), [rows, dst_cols], src.dtype())?;
-    let out = zeros.scatter_add_nd(1, indices, src.data())?;
-    let gnode = (is_grad_enabled() && src.requires_grad()).then(|| {
-        let idx = indices.clone();
-        Arc::new(GradNode::new(
-            "scatter_add_dim1",
-            vec![src.clone()],
-            move |g| g.gather(1, &idx).map(|dg| vec![Some(dg)]),
-        ))
-    });
-    Ok(Variable::from_op(out, gnode))
 }
 
 // ================================================================================================

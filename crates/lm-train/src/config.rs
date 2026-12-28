@@ -1,5 +1,5 @@
-//! HuggingFace `config.json` parser & validator for dense Causal LMs (`qwen2`, `qwen3`, `llama`,
-//! `mistral`, `smollm`, `gemma`, `gemma2`, `gemma3`).
+//! HuggingFace `config.json` parser & validator for Causal LMs (`qwen2`, `qwen3`, `llama`,
+//! `mistral`, `smollm`, `gemma`, `gemma2`, `gemma3`, `gemma4`).
 #![forbid(unsafe_code)]
 
 use std::path::Path;
@@ -29,6 +29,46 @@ pub enum CausalLmFamily {
     /// Gemma 3 text backbone (GeGLU, QK-norm, unit-offset RMSNorm, `sqrt(D)` embed scale,
     /// 4 norms/layer, supports nested `text_config` multimodal checkpoints).
     Gemma3,
+    /// Gemma 4 text/multimodal backbone (heterogeneous sliding/global layers with `head_dim <=
+    /// 512`, partial RoPE, KV-sharing, `k_eq_v`, PLE, `final_logit_softcapping`, double-wide MLP).
+    Gemma4,
+}
+
+/// Attention window topology of one decoder layer (`clade:DES-545` §4.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerAttnKind {
+    /// Local sliding-window causal attention.
+    SlidingWindow {
+        /// Sliding attention window size in tokens.
+        window_size: usize,
+    },
+    /// Full global causal attention.
+    FullGlobal,
+}
+
+/// Per-layer heterogeneous attention & MLP specification (`clade:DES-545` §4.4, Gemma 4).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayerAttnSpec {
+    /// Sliding window vs. full global attention.
+    pub kind: LayerAttnKind,
+    /// Per-head dimension (`<= 512`).
+    pub head_dim: usize,
+    /// Number of KV heads for this layer.
+    pub num_kv_heads: usize,
+    /// Layer-specific RoPE base frequency.
+    pub rope_theta: f64,
+    /// Fraction of `head_dim` rotated by RoPE (`1.0` full RoPE, `0.25` Gemma 4 global).
+    pub partial_rotary_factor: f64,
+    /// Optional earlier producer layer index whose K/V states are shared by this layer.
+    #[serde(default)]
+    pub kv_source_layer: Option<usize>,
+    /// Whether this layer ties `V = K` before norms (`attention_k_eq_v` in Gemma 4 12B/31B).
+    #[serde(default)]
+    pub k_eq_v: bool,
+    /// Whether this layer uses a 2x wider intermediate MLP (`use_double_wide_mlp` in Gemma 4 E2B).
+    #[serde(default)]
+    pub double_wide_mlp: bool,
 }
 
 impl CausalLmFamily {
@@ -46,9 +86,10 @@ impl CausalLmFamily {
             "gemma" => Ok(Self::Gemma),
             "gemma2" => Ok(Self::Gemma2),
             "gemma3" | "gemma3_text" => Ok(Self::Gemma3),
+            "gemma4" | "gemma4_text" => Ok(Self::Gemma4),
             other => Err(LmTrainError::Config(format!(
                 "unsupported Causal LM model_type `{other}` (supported: qwen2, qwen3, llama, \
-                 mistral, gemma, gemma2, gemma3)"
+                 mistral, gemma, gemma2, gemma3, gemma4)"
             ))),
         }
     }
@@ -91,10 +132,32 @@ pub struct CausalLmConfig {
     /// when `None`, defaults to `head_dim`).
     #[serde(default)]
     pub query_pre_attn_scalar: Option<f32>,
+    /// Optional Gemma 2/3/4 final logit softcapping (`softcap * tanh(logits / softcap)`).
+    #[serde(default)]
+    pub final_logit_softcapping: Option<f32>,
+    /// Optional per-layer heterogeneous attention/MLP specs (populated for Gemma 4).
+    #[serde(default)]
+    pub layer_specs: Vec<LayerAttnSpec>,
     /// Optional BOS token ID.
     pub bos_token_id: Option<u32>,
     /// EOS token IDs (supports single integer or list in HF `config.json`).
     pub eos_token_ids: Vec<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawRopeSubConfig {
+    #[serde(default)]
+    rope_theta: Option<f64>,
+    #[serde(default)]
+    partial_rotary_factor: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawRopeParameters {
+    #[serde(default)]
+    sliding_attention: Option<RawRopeSubConfig>,
+    #[serde(default)]
+    full_attention: Option<RawRopeSubConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,6 +184,24 @@ struct RawHfConfig {
     attention_bias: Option<bool>,
     #[serde(default)]
     query_pre_attn_scalar: Option<f32>,
+    #[serde(default)]
+    final_logit_softcapping: Option<f32>,
+    #[serde(default)]
+    global_head_dim: Option<usize>,
+    #[serde(default)]
+    num_global_key_value_heads: Option<usize>,
+    #[serde(default)]
+    sliding_window: Option<usize>,
+    #[serde(default)]
+    attention_k_eq_v: bool,
+    #[serde(default)]
+    num_kv_shared_layers: usize,
+    #[serde(default)]
+    use_double_wide_mlp: bool,
+    #[serde(default)]
+    layer_types: Vec<String>,
+    #[serde(default)]
+    rope_parameters: Option<RawRopeParameters>,
     #[serde(default)]
     bos_token_id: Option<serde_json::Value>,
     #[serde(default)]
@@ -218,7 +299,10 @@ impl CausalLmConfig {
         let family = CausalLmFamily::from_model_type(&raw.model_type)?;
         let is_gemma = matches!(
             family,
-            CausalLmFamily::Gemma | CausalLmFamily::Gemma2 | CausalLmFamily::Gemma3
+            CausalLmFamily::Gemma
+                | CausalLmFamily::Gemma2
+                | CausalLmFamily::Gemma3
+                | CausalLmFamily::Gemma4
         );
         let act = raw
             .hidden_activation
@@ -260,9 +344,9 @@ impl CausalLmConfig {
         let head_dim = raw
             .head_dim
             .unwrap_or(raw.hidden_size / raw.num_attention_heads);
-        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
+        if head_dim == 0 || head_dim > 512 || !head_dim.is_multiple_of(2) {
             return Err(LmTrainError::Config(format!(
-                "head_dim must be even and in 2..=256, got {head_dim}"
+                "head_dim must be even and in 2..=512, got {head_dim}"
             )));
         }
         if let Some(scalar) = raw.query_pre_attn_scalar
@@ -272,10 +356,20 @@ impl CausalLmConfig {
                 "query_pre_attn_scalar must be finite and > 0, got {scalar}"
             )));
         }
+        if let Some(cap) = raw.final_logit_softcapping
+            && (!cap.is_finite() || cap < 0.0)
+        {
+            return Err(LmTrainError::Config(format!(
+                "final_logit_softcapping must be finite and >= 0, got {cap}"
+            )));
+        }
         let attention_bias = raw
             .attention_bias
             .unwrap_or(matches!(family, CausalLmFamily::Qwen2));
-        let has_qk_norm = matches!(family, CausalLmFamily::Qwen3 | CausalLmFamily::Gemma3);
+        let has_qk_norm = matches!(
+            family,
+            CausalLmFamily::Qwen3 | CausalLmFamily::Gemma3 | CausalLmFamily::Gemma4
+        );
         let tie_word_embeddings = raw.tie_word_embeddings.or(top_tie).unwrap_or(is_gemma);
         let bos_token_id = parse_first_u32(raw.bos_token_id.as_ref().or(top_bos));
         let eos_token_ids = {
@@ -286,6 +380,96 @@ impl CausalLmConfig {
                 v
             }
         };
+
+        let mut layer_specs = Vec::new();
+        if family == CausalLmFamily::Gemma4 {
+            let global_hd = raw.global_head_dim.unwrap_or(512);
+            if global_hd == 0 || global_hd > 512 || !global_hd.is_multiple_of(2) {
+                return Err(LmTrainError::Config(format!(
+                    "global_head_dim must be even and in 2..=512, got {global_hd}"
+                )));
+            }
+            let global_kv = raw.num_global_key_value_heads.unwrap_or(kv_heads);
+            if global_kv == 0 || !raw.num_attention_heads.is_multiple_of(global_kv) {
+                return Err(LmTrainError::Config(format!(
+                    "num_attention_heads ({}) must be divisible by num_global_key_value_heads \
+                     ({global_kv})",
+                    raw.num_attention_heads
+                )));
+            }
+            let win = raw.sliding_window.unwrap_or(512);
+            if win == 0 {
+                return Err(LmTrainError::Config(
+                    "sliding_window must be > 0 for gemma4".to_owned(),
+                ));
+            }
+            if raw.num_kv_shared_layers >= raw.num_hidden_layers {
+                return Err(LmTrainError::Config(format!(
+                    "num_kv_shared_layers ({}) must be < num_hidden_layers ({})",
+                    raw.num_kv_shared_layers, raw.num_hidden_layers
+                )));
+            }
+            let sliding_rope = raw
+                .rope_parameters
+                .as_ref()
+                .and_then(|rp| rp.sliding_attention.as_ref());
+            let full_rope = raw
+                .rope_parameters
+                .as_ref()
+                .and_then(|rp| rp.full_attention.as_ref());
+            let sliding_theta = sliding_rope
+                .and_then(|r| r.rope_theta)
+                .unwrap_or(raw.rope_theta);
+            let sliding_prf = sliding_rope
+                .and_then(|r| r.partial_rotary_factor)
+                .unwrap_or(1.0);
+            let full_theta = full_rope.and_then(|r| r.rope_theta).unwrap_or(1_000_000.0);
+            let full_prf = full_rope
+                .and_then(|r| r.partial_rotary_factor)
+                .unwrap_or(0.25);
+
+            let num_shared = raw.num_kv_shared_layers;
+            let first_shared = raw.num_hidden_layers.saturating_sub(num_shared);
+            let mut last_sliding_producer: Option<usize> = None;
+            let mut last_full_producer: Option<usize> = None;
+
+            for i in 0..raw.num_hidden_layers {
+                let is_full = raw
+                    .layer_types
+                    .get(i)
+                    .map(|s| s == "full_attention")
+                    .unwrap_or_else(|| (i + 1).is_multiple_of(6));
+                let is_shared = i >= first_shared && num_shared > 0;
+                let kv_source_layer = if is_shared {
+                    if is_full {
+                        last_full_producer
+                    } else {
+                        last_sliding_producer
+                    }
+                } else {
+                    if is_full {
+                        last_full_producer = Some(i);
+                    } else {
+                        last_sliding_producer = Some(i);
+                    }
+                    None
+                };
+                layer_specs.push(LayerAttnSpec {
+                    kind: if is_full {
+                        LayerAttnKind::FullGlobal
+                    } else {
+                        LayerAttnKind::SlidingWindow { window_size: win }
+                    },
+                    head_dim: if is_full { global_hd } else { head_dim },
+                    num_kv_heads: if is_full { global_kv } else { kv_heads },
+                    rope_theta: if is_full { full_theta } else { sliding_theta },
+                    partial_rotary_factor: if is_full { full_prf } else { sliding_prf },
+                    kv_source_layer,
+                    k_eq_v: is_full && raw.attention_k_eq_v,
+                    double_wide_mlp: is_shared && raw.use_double_wide_mlp,
+                });
+            }
+        }
 
         Ok(Self {
             model_type: raw.model_type,
@@ -304,6 +488,8 @@ impl CausalLmConfig {
             attention_bias,
             has_qk_norm,
             query_pre_attn_scalar: raw.query_pre_attn_scalar,
+            final_logit_softcapping: raw.final_logit_softcapping.filter(|&c| c > 0.0),
+            layer_specs,
             bos_token_id,
             eos_token_ids,
         })
@@ -326,7 +512,10 @@ impl CausalLmConfig {
     pub const fn use_geglu(&self) -> bool {
         matches!(
             self.family,
-            CausalLmFamily::Gemma | CausalLmFamily::Gemma2 | CausalLmFamily::Gemma3
+            CausalLmFamily::Gemma
+                | CausalLmFamily::Gemma2
+                | CausalLmFamily::Gemma3
+                | CausalLmFamily::Gemma4
         )
     }
 

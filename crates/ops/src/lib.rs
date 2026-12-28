@@ -21,20 +21,32 @@ pub mod cpu;
 #[cfg(feature = "cpu")]
 mod cpu_distill;
 #[cfg(feature = "cpu")]
+mod cpu_gdn_bwd;
+#[cfg(feature = "cpu")]
+mod cpu_gemma4_bwd;
+#[cfg(feature = "cpu")]
+mod cpu_mamba2_bwd;
+#[cfg(feature = "cpu")]
+mod cpu_moe_train;
+#[cfg(feature = "cpu")]
 mod cpu_optim_fused;
 #[cfg(feature = "cpu")]
 mod cpu_qat;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 pub mod distill;
+pub mod gdn_bwd;
+pub mod gemma4_bwd;
 pub mod infer;
 pub mod kv_rot;
 pub mod lowbit;
 pub mod mamba2;
+pub mod mamba2_bwd;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod metal;
 pub mod moe_relu2;
 pub mod moe_router;
+pub mod moe_train;
 pub mod nvfp;
 mod nvfp_moe_grouped;
 pub mod optim_fused;
@@ -79,6 +91,12 @@ pub use distill::{
     ChunkedKlParams, DISTILL_IGNORE_ID, DISTILL_MAX_TOP_K, DistillKlTileParams, DistillScratch,
     SharedDistillOps,
 };
+pub use gdn_bwd::{
+    GDN_MAX_DK, GdnTrainParams, HcMixTrainParams, QsaSparseAttnParams, SharedGdnBwdOps,
+};
+pub use gemma4_bwd::{
+    AxialRope2dParams, ClampActParams, GEMMA4_MAX_HEAD_DIM, PartialRopeParams, SharedGemma4BwdOps,
+};
 pub use infer::{
     ActivationDType, InferArgmaxParams, InferCausalAttnParams, InferEmbedParams,
     InferLoraDownParams, InferLoraUpAddParams, InferNormParams, InferPagedAttnParams,
@@ -98,6 +116,10 @@ pub use mamba2::{
     MAMBA2_MAX_CHUNK_SIZE, MAMBA2_MAX_STATE_SIZE, Mamba2ConvParams, Mamba2NormParams,
     Mamba2SsmParams, SharedMamba2Ops,
 };
+pub use mamba2_bwd::{
+    MAMBA2_BWD_CHUNK_MAX, Mamba2ConvTrainParams, Mamba2GatedNormTrainParams, Mamba2SsdTrainParams,
+    SharedMamba2BwdOps,
+};
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "cuda"))]
 pub use metal::TENSA_OPS_METALLIB;
 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
@@ -106,6 +128,10 @@ pub use moe_relu2::{Add3RmsNormParams, Relu2ElemParams, Relu2MoeParams, SharedRe
 pub use moe_router::{
     LOGITS_TOPK_CHUNK_SIZE, LOGITS_TOPK_MAX_K, LogitsTopKParams, MOE_ROUTER_MAX_EXPERTS,
     MOE_ROUTER_MAX_TOP_K, MoeFusedRouterParams, MoeSigmoidRouterParams, SharedMoeRouterOps,
+};
+pub use moe_train::{
+    MOE_TRAIN_MAX_EXPERTS, MOE_TRAIN_MAX_TOP_K, MOE_TRAIN_TILE_M, MOE_TRAIN_TILE_N,
+    MoeGroupedGemmParams, MoePermuteParams, MoeRouterTrainParams, SharedMoeTrainOps, moe_max_tiles,
 };
 pub use nvfp::{
     Mxfp8MatParams, Mxfp8View, NVFP_NAX_MIN_M, Nvfp4MatParams, Nvfp4View, NvfpMoeParams,
@@ -183,6 +209,41 @@ pub trait TrainBackend: tensa_core::Backend {
     fn load_audio_tower_bwd_ops(
         self: &std::sync::Arc<Self>,
     ) -> tensa_core::Result<AudioTowerBwdOps<Self>>;
+
+    /// Loads [`SharedMoeTrainOps`] (zero-sync GPU Grouped-MoE forward & backward kernels) bound
+    /// to this device.
+    ///
+    /// # Errors
+    ///
+    /// Propagates shader library compilation or kernel lookup errors.
+    fn load_moe_train_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<SharedMoeTrainOps<Self>>;
+
+    /// Loads [`SharedGemma4BwdOps`] (Gemma 4 Partial/2D Axial RoPE & Clipped Linear kernels).
+    ///
+    /// # Errors
+    ///
+    /// Propagates shader library compilation or kernel lookup errors.
+    fn load_gemma4_bwd_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<SharedGemma4BwdOps<Self>>;
+
+    /// Loads [`SharedMamba2BwdOps`] (Mamba-2 Conv1d/Chunked SSD/Gated RMSNorm training kernels).
+    ///
+    /// # Errors
+    ///
+    /// Propagates shader library compilation or kernel lookup errors.
+    fn load_mamba2_bwd_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<SharedMamba2BwdOps<Self>>;
+
+    /// Loads [`SharedGdnBwdOps`] (Qwen4 Gated DeltaNet/Hyper-Connections/QSA training kernels).
+    ///
+    /// # Errors
+    ///
+    /// Propagates shader library compilation or kernel lookup errors.
+    fn load_gdn_bwd_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedGdnBwdOps<Self>>;
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -220,6 +281,32 @@ impl TrainBackend for tensa_metal::MetalContext {
         let lib = metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
         AudioTowerBwdOps::from_library(lib.library())
     }
+
+    fn load_moe_train_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<SharedMoeTrainOps<Self>> {
+        let lib = metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedMoeTrainOps::from_library(lib.library())
+    }
+
+    fn load_gemma4_bwd_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<SharedGemma4BwdOps<Self>> {
+        let lib = metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedGemma4BwdOps::from_library(lib.library())
+    }
+
+    fn load_mamba2_bwd_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<SharedMamba2BwdOps<Self>> {
+        let lib = metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedMamba2BwdOps::from_library(lib.library())
+    }
+
+    fn load_gdn_bwd_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedGdnBwdOps<Self>> {
+        let lib = metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedGdnBwdOps::from_library(lib.library())
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -256,5 +343,31 @@ impl TrainBackend for tensa_cuda::CudaContext {
     ) -> tensa_core::Result<AudioTowerBwdOps<Self>> {
         let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
         AudioTowerBwdOps::from_library(lib.library())
+    }
+
+    fn load_moe_train_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<SharedMoeTrainOps<Self>> {
+        let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedMoeTrainOps::from_library(lib.library())
+    }
+
+    fn load_gemma4_bwd_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<SharedGemma4BwdOps<Self>> {
+        let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedGemma4BwdOps::from_library(lib.library())
+    }
+
+    fn load_mamba2_bwd_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<SharedMamba2BwdOps<Self>> {
+        let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedMamba2BwdOps::from_library(lib.library())
+    }
+
+    fn load_gdn_bwd_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedGdnBwdOps<Self>> {
+        let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedGdnBwdOps::from_library(lib.library())
     }
 }

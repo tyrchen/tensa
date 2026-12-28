@@ -158,6 +158,7 @@ fn build_tiny_lm_with_vocab<B: TrainBackend>(
             CausalLmFamily::Gemma => "gemma",
             CausalLmFamily::Gemma2 => "gemma2",
             CausalLmFamily::Gemma3 => "gemma3",
+            CausalLmFamily::Gemma4 => "gemma4",
         }
         .to_owned(),
         vocab_size: vocab,
@@ -174,6 +175,8 @@ fn build_tiny_lm_with_vocab<B: TrainBackend>(
         attention_bias: has_bias,
         has_qk_norm,
         query_pre_attn_scalar: None,
+        final_logit_softcapping: None,
+        layer_specs: Vec::new(),
         bos_token_id: Some(1),
         eos_token_ids: vec![2],
     };

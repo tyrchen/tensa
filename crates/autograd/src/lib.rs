@@ -10,7 +10,9 @@ pub mod context;
 pub mod conv_pool;
 pub mod custom;
 pub mod error;
+pub mod families;
 pub mod fused_blocks;
+pub mod moe;
 pub mod norm_seq;
 pub mod pool_grid;
 pub mod qat;
@@ -32,12 +34,17 @@ pub use custom::{
     apply_custom,
 };
 pub use error::{AutogradError, Result};
+pub use families::{
+    axial_rope_2d, clamp_act, gdn_chunked, hc_mix, mamba2_chunked_ssd, mamba2_conv1d_silu,
+    mamba2_grouped_rmsnorm_gated, partial_rope, qsa_sparse_attn,
+};
 pub use fused_blocks::{gelu_mlp_bias, mha_qkv_sdpa, swiglu_mlp};
+pub use moe::{GroupedMoeOutput, MoeActivation, grouped_moe_ffn};
 pub use norm_seq::{
     MoeOutput, batch_norm, dora_linear, group_norm, gru_forward, layer_norm, lstm_forward,
     moe_grouped_ffn, rms_norm, rope_1d, rope_2d, rope_3d, sdpa_general, selective_scan_ssm,
     spectral_norm, stft_diff, swiglu, weight_norm,
 };
 pub use qat::{FusedGroupQatSteFn, fake_quantize_group_ste, fake_quantize_ste};
-pub use tensa_ops::QatScheme;
+pub use tensa_ops::{QatScheme, TrainBackend};
 pub use variable::{GradHook, GradNode, VarId, Variable, grad, unbroadcast_var};

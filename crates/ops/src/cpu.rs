@@ -50,10 +50,14 @@ impl CpuOpsLibrary {
     }
 }
 
+fn shared_cpu_train_library() -> &'static CpuLibrary {
+    static LIB: std::sync::OnceLock<CpuLibrary> = std::sync::OnceLock::new();
+    LIB.get_or_init(build_cpu_train_library)
+}
+
 impl TrainBackend for CpuContext {
     fn load_train_ops(self: &Arc<Self>) -> Result<SharedTrainOps<Self>> {
-        let lib = CpuOpsLibrary::load();
-        SharedTrainOps::from_library_autotuned(self.as_ref(), lib.library())
+        SharedTrainOps::from_library_autotuned(self.as_ref(), shared_cpu_train_library())
     }
 
     fn load_audio_ops(self: &Arc<Self>) -> Result<crate::SharedAudioOps<Self>> {
@@ -64,23 +68,35 @@ impl TrainBackend for CpuContext {
     }
 
     fn load_qat_ops(self: &Arc<Self>) -> Result<crate::SharedQatOps<Self>> {
-        let lib = CpuOpsLibrary::load();
-        crate::SharedQatOps::from_library(lib.library())
+        crate::SharedQatOps::from_library(shared_cpu_train_library())
     }
 
     fn load_optim_fused_ops(self: &Arc<Self>) -> Result<crate::SharedOptimFusedOps<Self>> {
-        let lib = CpuOpsLibrary::load();
-        crate::SharedOptimFusedOps::from_library(lib.library())
+        crate::SharedOptimFusedOps::from_library(shared_cpu_train_library())
     }
 
     fn load_distill_ops(self: &Arc<Self>) -> Result<crate::SharedDistillOps<Self>> {
-        let lib = CpuOpsLibrary::load();
-        crate::SharedDistillOps::from_library(lib.library())
+        crate::SharedDistillOps::from_library(shared_cpu_train_library())
     }
 
     fn load_audio_tower_bwd_ops(self: &Arc<Self>) -> Result<crate::AudioTowerBwdOps<Self>> {
-        let lib = CpuOpsLibrary::load();
-        crate::AudioTowerBwdOps::from_library(lib.library())
+        crate::AudioTowerBwdOps::from_library(shared_cpu_train_library())
+    }
+
+    fn load_moe_train_ops(self: &Arc<Self>) -> Result<crate::SharedMoeTrainOps<Self>> {
+        crate::SharedMoeTrainOps::from_library(shared_cpu_train_library())
+    }
+
+    fn load_gemma4_bwd_ops(self: &Arc<Self>) -> Result<crate::SharedGemma4BwdOps<Self>> {
+        crate::SharedGemma4BwdOps::from_library(shared_cpu_train_library())
+    }
+
+    fn load_mamba2_bwd_ops(self: &Arc<Self>) -> Result<crate::SharedMamba2BwdOps<Self>> {
+        crate::SharedMamba2BwdOps::from_library(shared_cpu_train_library())
+    }
+
+    fn load_gdn_bwd_ops(self: &Arc<Self>) -> Result<crate::SharedGdnBwdOps<Self>> {
+        crate::SharedGdnBwdOps::from_library(shared_cpu_train_library())
     }
 }
 
@@ -1496,6 +1512,10 @@ pub fn build_cpu_train_library() -> CpuLibrary {
     crate::cpu_qat::register_qat_kernels(&mut b);
     crate::cpu_optim_fused::register_optim_fused_kernels(&mut b);
     crate::cpu_distill::register_distill_kernels(&mut b);
+    crate::cpu_moe_train::register_moe_train_kernels(&mut b);
+    crate::cpu_gemma4_bwd::register_gemma4_bwd_kernels(&mut b);
+    crate::cpu_mamba2_bwd::register_mamba2_bwd_kernels(&mut b);
+    crate::cpu_gdn_bwd::register_gdn_bwd_kernels(&mut b);
 
     b.build()
 }

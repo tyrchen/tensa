@@ -199,6 +199,7 @@ fn build_tiny_lm<B: TrainBackend>(
             CausalLmFamily::Gemma => "gemma",
             CausalLmFamily::Gemma2 => "gemma2",
             CausalLmFamily::Gemma3 => "gemma3",
+            CausalLmFamily::Gemma4 => "gemma4",
         }
         .to_owned(),
         family,
@@ -216,6 +217,8 @@ fn build_tiny_lm<B: TrainBackend>(
         attention_bias: has_bias,
         has_qk_norm,
         query_pre_attn_scalar: None,
+        final_logit_softcapping: None,
+        layer_specs: Vec::new(),
         bos_token_id: Some(1),
         eos_token_ids: vec![2],
     };
@@ -1612,6 +1615,8 @@ fn e2e_22_plan_memory_budget_quant_scaling_and_target_tiers() {
         attention_bias: false,
         has_qk_norm: true,
         query_pre_attn_scalar: None,
+        final_logit_softcapping: None,
+        layer_specs: Vec::new(),
         bos_token_id: Some(151_643),
         eos_token_ids: vec![151_645],
     };

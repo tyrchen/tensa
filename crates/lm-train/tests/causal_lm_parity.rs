@@ -131,6 +131,7 @@ fn build_synthetic_lm<B: TrainBackend>(
             CausalLmFamily::Gemma => "gemma".to_owned(),
             CausalLmFamily::Gemma2 => "gemma2".to_owned(),
             CausalLmFamily::Gemma3 => "gemma3".to_owned(),
+            CausalLmFamily::Gemma4 => "gemma4".to_owned(),
         },
         family,
         hidden_size: d,
@@ -147,6 +148,8 @@ fn build_synthetic_lm<B: TrainBackend>(
         attention_bias: has_bias,
         has_qk_norm,
         query_pre_attn_scalar: None,
+        final_logit_softcapping: None,
+        layer_specs: Vec::new(),
         bos_token_id: Some(1),
         eos_token_ids: vec![2],
     };
@@ -779,6 +782,8 @@ fn test_should_match_pytorch_fp64_autograd_for_qwen2_and_qwen3_sft_and_linear() 
             attention_bias: family == CausalLmFamily::Qwen2,
             has_qk_norm: family == CausalLmFamily::Qwen3,
             query_pre_attn_scalar: None,
+            final_logit_softcapping: None,
+            layer_specs: Vec::new(),
             bos_token_id: Some(1),
             eos_token_ids: vec![2],
         };

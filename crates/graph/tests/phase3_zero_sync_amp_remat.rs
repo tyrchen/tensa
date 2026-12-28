@@ -38,7 +38,7 @@ fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
     dot / (na.sqrt() * nb.sqrt()).max(1e-12)
 }
 
-fn run_phase3_suite<B: PrimBackend>(dev: &Device<B>) -> Result<()> {
+fn run_phase3_suite<B: PrimBackend + tensa_autograd::TrainBackend>(dev: &Device<B>) -> Result<()> {
     let base_live = dev.allocator_stats().live_bytes;
 
     // 1. Autocast(BF16) ResNet + zero-sync audit

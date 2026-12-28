@@ -572,6 +572,8 @@ mod tests {
             attention_bias: true,
             has_qk_norm: false,
             query_pre_attn_scalar: None,
+            final_logit_softcapping: None,
+            layer_specs: Vec::new(),
             bos_token_id: Some(151_643),
             eos_token_ids: vec![151_643],
         }
