@@ -142,6 +142,7 @@ impl FeatureExtractor80Hz {
         let mut ac_spec = self.r2c_2048.make_output_vec();
         let mut ac_out = vec![0.0_f32; FEAT_N_FFT * 2];
         let mut cmndf_all = vec![1.0_f32; t80 * (yin_lag_max + 1)];
+        let mut ac_peak_all = vec![0.0_f32; t80];
         let mut pass1_f0: Vec<f32> = Vec::new();
 
         for t in 0..t80 {
@@ -162,6 +163,36 @@ impl FeatureExtractor80Hz {
                 tot_p += p;
             }
             frame_energy[t] = tot_p;
+
+            // Upstream-compatible normalized autocorrelation peak on zero-mean windowed frame
+            // (recovers genuine voiced vowel tails & creaky 3rd-tone lows that strict YIN drops
+            // to bap=1.0 noise, while keeping YIN's utterance-anchored octave-free F0).
+            let w_mean = win_buf.iter().sum::<f32>() / (FEAT_N_FFT as f32);
+            let mut w_energy = 0.0_f32;
+            for i in 0..FEAT_N_FFT {
+                let v = win_buf[i] - w_mean;
+                ac_in[i] = v;
+                w_energy += v * v;
+            }
+            if w_energy >= 1e-7 {
+                ac_in[FEAT_N_FFT..].fill(0.0);
+                let _ = self.r2c_2048.process(&mut ac_in, &mut ac_spec);
+                for c in &mut ac_spec {
+                    let p = c.re * c.re + c.im * c.im;
+                    c.re = p;
+                    c.im = 0.0;
+                }
+                let _ = self.c2r_2048.process(&mut ac_spec, &mut ac_out);
+                let ac0 = ac_out[0].max(1e-12);
+                let mut best_ac = 0.0_f32;
+                for &v in ac_out.iter().take(yin_lag_max + 1).skip(yin_lag_min) {
+                    let r = v / ac0;
+                    if r > best_ac {
+                        best_ac = r;
+                    }
+                }
+                ac_peak_all[t] = best_ac;
+            }
 
             // YIN (CMNDF) on unwindowed frame (W = 512, tau in [57..=400] -> 60..420 Hz).
             let raw = &x_pad[start..start + FEAT_N_FFT];
@@ -266,7 +297,7 @@ impl FeatureExtractor80Hz {
                         best_t = k;
                     }
                 }
-                if best_v < 0.36 {
+                if best_v < 0.36 || (ac_peak_all[t] > 0.35 && best_v < 0.65) {
                     chosen = Some(best_t);
                 }
             }

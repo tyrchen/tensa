@@ -34,6 +34,8 @@ pub struct PredictorLossWeights {
     /// Dedicated `delta_std_loss` weight on low-order cepstra `c0..c5` (heavily prioritizing
     /// `c0/c1/c2` envelope gain, spectral tilt, and macro formants to eliminate metallic buzz).
     pub w_low_mcep: f32,
+    /// Full 48-dim standardized `mcep` temporal-delta + temporal-std sharpening weight (`0.75`).
+    pub w_mcep_delta: f32,
     /// Voiced log-F0 delta+std loss weight (`1.0`).
     pub w_lf0: f32,
     /// Energy delta+std loss weight (`0.5`).
@@ -61,6 +63,7 @@ impl Default for PredictorLossWeights {
             w_env: 1.5,
             w_denv: 0.75,
             w_low_mcep: 2.5,
+            w_mcep_delta: 0.75,
             w_lf0: 1.0,
             w_energy: 0.5,
             w_bap: 0.75,
@@ -263,6 +266,53 @@ pub fn predictor_loss<B: PrimBackend>(
     let zeros_m = Variable::constant(Tensor::zeros(gt_mcep.device(), gt_mcep.dims(), DType::F32)?);
     let l_mcep = masked_l1(&mcep_diff, &zeros_m, &fm)?;
 
+    // Vectorized temporal-delta + std sharpening across all 48 standardized MCEP channels
+    // so F2/F3/F4 formants and consonant bursts (c6..c47) do not over-smooth under pure L1.
+    let mut mcep_delta_term: Option<Variable<B>> = None;
+    if w.w_mcep_delta > 0.0 && out.mcep.dims()[1] > 1 {
+        let t_len = out.mcep.dims()[1];
+        let p_norm = out.mcep.div(&scale)?;
+        let g_norm = gt_mcep_v.div(&scale)?;
+        let dm = fm
+            .narrow(1, 1, t_len - 1)?
+            .mul(&fm.narrow(1, 0, t_len - 1)?)?;
+        let dp = p_norm
+            .narrow(1, 1, t_len - 1)?
+            .sub(&p_norm.narrow(1, 0, t_len - 1)?)?;
+        let dg = g_norm
+            .narrow(1, 1, t_len - 1)?
+            .sub(&g_norm.narrow(1, 0, t_len - 1)?)?;
+        let l_md = masked_l1(&dp, &dg, &dm)?;
+
+        let m3 = expand_mask(&p_norm, &fm.clamp(0.0, f32::MAX)?)?;
+        let m_sum = m3.sum_dim(1, true)?.clamp(1.0, f32::MAX)?;
+        let mean_p = p_norm.mul(&m3)?.sum_dim(1, true)?.div(&m_sum)?;
+        let mean_g = g_norm.mul(&m3)?.sum_dim(1, true)?.div(&m_sum)?;
+        let var_p = p_norm
+            .sub(&mean_p)?
+            .square()?
+            .mul(&m3)?
+            .sum_dim(1, false)?
+            .div(&m_sum.squeeze(Some(1))?)?;
+        let var_g = g_norm
+            .sub(&mean_g)?
+            .square()?
+            .mul(&m3)?
+            .sum_dim(1, false)?
+            .div(&m_sum.squeeze(Some(1))?)?;
+        let l_ms = var_p
+            .add_scalar(1e-6)?
+            .sqrt()?
+            .sub(&var_g.add_scalar(1e-6)?.sqrt()?)?
+            .abs()?
+            .mean_all()?;
+        mcep_delta_term = Some(
+            l_md.mul_scalar(0.6)?
+                .add(&l_ms.mul_scalar(0.4)?)?
+                .mul_scalar(w.w_mcep_delta)?,
+        );
+    }
+
     let mut l_env_val = 0.0_f32;
     let mut env_term: Option<Variable<B>> = None;
     if let Some(phi) = phi_syn
@@ -362,6 +412,9 @@ pub fn predictor_loss<B: PrimBackend>(
     }
     if let Some(lm_t) = low_mcep_term {
         total = total.add(&lm_t)?;
+    }
+    if let Some(md_t) = mcep_delta_term {
+        total = total.add(&md_t)?;
     }
     if w.w_latent > 0.0 {
         total = total.add(&l_latent_reg.mul_scalar(w.w_latent)?)?;

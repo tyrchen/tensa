@@ -118,6 +118,9 @@ pub struct ChotuTrainConfig {
     /// Dedicated `delta_std_loss` weight on low-order cepstra `c0..c5` (default `2.5`).
     #[serde(default = "default_w_low_mcep")]
     pub w_low_mcep: f32,
+    /// Full 48-dim standardized `mcep` temporal-delta + std sharpening weight (default `0.75`).
+    #[serde(default = "default_w_mcep_delta")]
+    pub w_mcep_delta: f32,
     /// Bounded latent L2 regularizer weight on non-teacher samples (`latent_mask == 0`, `0.02`).
     #[serde(default = "default_w_latent_nt")]
     pub w_latent_non_teacher: f32,
@@ -133,6 +136,10 @@ fn default_w_denv() -> f32 {
 
 fn default_w_low_mcep() -> f32 {
     2.5
+}
+
+fn default_w_mcep_delta() -> f32 {
+    0.75
 }
 
 fn default_w_latent_nt() -> f32 {
@@ -410,6 +417,7 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
         w_env: cfg.w_env,
         w_denv: cfg.w_denv,
         w_low_mcep: cfg.w_low_mcep,
+        w_mcep_delta: cfg.w_mcep_delta,
         w_latent: 0.0,
         w_latent_distill: 1.0,
         w_latent_non_teacher: cfg.w_latent_non_teacher,

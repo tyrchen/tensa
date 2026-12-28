@@ -165,6 +165,9 @@ enum Command {
         /// Dedicated `delta_std_loss` weight on low-order cepstra `c0..c5`.
         #[arg(long, default_value_t = 2.5)]
         w_low_mcep: f32,
+        /// Full 48-dim standardized `mcep` temporal-delta + std sharpening weight.
+        #[arg(long, default_value_t = 0.75)]
+        w_mcep_delta: f32,
         /// Bounded latent L2 regularizer weight on non-teacher samples (`latent_mask == 0`).
         #[arg(long, default_value_t = 0.02)]
         w_latent_non_teacher: f32,
@@ -539,6 +542,7 @@ fn run() -> Result<()> {
             w_env,
             w_denv,
             w_low_mcep,
+            w_mcep_delta,
             w_latent_non_teacher,
             wss_every,
             utmos,
@@ -595,6 +599,7 @@ fn run() -> Result<()> {
                 w_env,
                 w_denv,
                 w_low_mcep,
+                w_mcep_delta,
                 w_latent_non_teacher,
             };
             train_chotu(&dev, pred_cfg, voc_cfg, &samples, &tcfg)
