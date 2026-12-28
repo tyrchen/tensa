@@ -259,10 +259,26 @@ impl<B: PrimBackend> Device<B> {
         self.allocator.stats()
     }
 
-    /// Releases all idle cached device buffers back to the OS / driver.
+    /// Releases all idle cached and event-tagged deferred device buffers back to the OS / driver.
     pub fn trim_cache(&self) {
         let _ = self.flush();
         self.allocator.trim();
+    }
+
+    /// Non-blocking reclamation of completed event-tagged deferred allocator buffers.
+    #[must_use]
+    pub fn reclaim_deferred(&self) -> usize {
+        self.allocator.reclaim_completed()
+    }
+
+    /// Synchronizes the compute stream and reclaims all event-tagged deferred buffers into the
+    /// free list (returns reclaimed bytes).
+    ///
+    /// # Errors
+    /// Propagates flush or backend synchronization errors.
+    pub fn sync_and_reclaim(&self) -> Result<usize> {
+        self.flush()?;
+        self.allocator.sync_and_reclaim()
     }
 
     /// Resets the device Philox-4x32-10 PRNG seed (offset resets to `0`).

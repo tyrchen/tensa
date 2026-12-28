@@ -497,6 +497,97 @@ pub trait Backend: fmt::Debug + Sized + Send + Sync + 'static {
         false
     }
 
+    /// Begins explicit whole-step stream graph capture on the backend's compute stream
+    /// (`clade:DES-545` §2.2, `clade:PLAN-125` PR-6.1).
+    ///
+    /// Callers MUST pair every successful `begin_step_graph_capture()` with either
+    /// [`Self::end_step_graph_capture`] or [`Self::abort_step_graph_capture`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::Unsupported`] on backends without whole-step graph capture
+    /// or [`crate::BackendError::Execution`] if stream capture fails.
+    fn begin_step_graph_capture(&self) -> Result<()> {
+        Err(crate::BackendError::Execution(format!(
+            "{} does not support whole-step GPU graph capture",
+            Self::NAME
+        )))
+    }
+
+    /// Ends an active whole-step graph capture, instantiates the executable graph, and returns an
+    /// opaque handle owned by the caller (must be released via [`Self::destroy_step_graph`]).
+    ///
+    /// # Errors
+    ///
+    /// Propagates stream-end or graph-instantiation driver errors.
+    fn end_step_graph_capture(&self) -> Result<u64> {
+        Err(crate::BackendError::Execution(format!(
+            "{} does not support whole-step GPU graph capture",
+            Self::NAME
+        )))
+    }
+
+    /// Aborts an active whole-step graph capture (e.g. on error) so the compute stream never
+    /// remains stuck in capture mode. Default no-op.
+    fn abort_step_graph_capture(&self) {}
+
+    /// Replays a previously captured whole-step executable graph handle on the compute stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] for unknown handles or a driver execution
+    /// error.
+    fn replay_step_graph(&self, _handle: u64) -> Result<()> {
+        Err(crate::BackendError::Execution(format!(
+            "{} does not support whole-step GPU graph replay",
+            Self::NAME
+        )))
+    }
+
+    /// Destroys a previously captured whole-step executable graph handle, releasing all GPU
+    /// resources. Safe to call with unknown/already-destroyed handles. Default no-op.
+    fn destroy_step_graph(&self, _handle: u64) {}
+
+    /// Records a lightweight non-blocking completion event on the backend's compute stream and
+    /// returns an opaque monotonic token (`0` on synchronous/CPU backends means already complete).
+    ///
+    /// Used by `CachingAllocator`'s event-tagged deferred free list (`clade:DES-545` §2.2) so
+    /// freed buffers are never recycled before all in-flight GPU kernels reading them finish.
+    ///
+    /// # Errors
+    ///
+    /// Propagates driver event-creation or event-recording errors.
+    fn record_completion_token(&self) -> Result<u64> {
+        Ok(0)
+    }
+
+    /// Non-blocking poll returning `true` once all GPU work preceding `token` has completed.
+    ///
+    /// Implementations should reclaim any underlying driver event handle once complete.
+    fn is_completion_token_ready(&self, _token: u64) -> bool {
+        true
+    }
+
+    /// Blocks the calling host thread until all GPU work preceding `token` has completed and
+    /// releases the token's driver event handle.
+    ///
+    /// # Errors
+    ///
+    /// Propagates driver synchronization errors.
+    fn wait_completion_token(&self, _token: u64) -> Result<()> {
+        Ok(())
+    }
+
+    /// Blocks the calling host thread until all in-flight compute work on this device finishes
+    /// (used for OOM deferred-memory reclamation and clean teardown). Default no-op.
+    ///
+    /// # Errors
+    ///
+    /// Propagates driver synchronization errors.
+    fn synchronize_device(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Samples a monotonic device timestamp in nanoseconds for Perfetto / Chrome Trace profiling
     /// (`clade:DES-545` §5.4). Returns `Ok(None)` on backends without hardware timestamps.
     ///

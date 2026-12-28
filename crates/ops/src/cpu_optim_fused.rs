@@ -66,7 +66,7 @@ pub(crate) fn register_optim_fused_kernels(b: &mut CpuLibraryBuilder) {
             ctrl[1] = 1;
             return Ok(());
         }
-        let clip_coef = if p.max_norm >= 0.0 && total_norm > p.max_norm {
+        let clip_coef = if p.max_norm > 0.0 && total_norm > p.max_norm {
             (p.max_norm / (total_norm + p.eps)) * p.loss_inv_scale
         } else {
             p.loss_inv_scale

@@ -2,8 +2,12 @@
 //! [`tensa_core::Backend`] implementation (`clade:RFC-109`, `clade:DES-439`).
 
 use std::{
+    collections::HashMap,
     fmt,
-    sync::{Arc, Mutex, atomic::AtomicUsize},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use cudarc::driver::{
@@ -19,7 +23,7 @@ use crate::{
     batch::{BatchStorage, CommandBatch},
     buffer::{Allocation, CudaBuffer, CudaView},
     cublaslt::CublasLtFp8,
-    graph::GraphCache,
+    graph::{GraphCache, StepGraphPool},
     library,
 };
 
@@ -523,11 +527,132 @@ impl Drop for CudaPinnedStorage {
     }
 }
 
+/// RAII guard returned by [`CudaContext::begin_step_capture`]; automatically aborts capture on
+/// drop if [`CudaContext::end_step_capture`] was not called so the compute stream never remains
+/// stuck in capture mode (`clade:DES-545` §2.2, `clade:PLAN-125` PR-6.1).
+pub struct StepCaptureGuard<'a> {
+    ctx: &'a CudaContext,
+    active: bool,
+}
+
+impl fmt::Debug for StepCaptureGuard<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StepCaptureGuard")
+            .field("active", &self.active)
+            .finish()
+    }
+}
+
+impl Drop for StepCaptureGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.ctx.abort_step_graph_capture();
+        }
+    }
+}
+
+/// Manages lightweight `CUevent` completion tokens backing `CachingAllocator`'s event-tagged
+/// deferred free list (`clade:DES-545` §2.2).
+struct CompletionEventPool {
+    ctx: Arc<DriverContext>,
+    events: HashMap<u64, sys::CUevent>,
+    next_token: u64,
+}
+
+// SAFETY: Access is serialized behind a `Mutex` on `CudaContext`.
+#[allow(unsafe_code)]
+unsafe impl Send for CompletionEventPool {}
+
+impl CompletionEventPool {
+    fn new(ctx: Arc<DriverContext>) -> Self {
+        Self {
+            ctx,
+            events: HashMap::new(),
+            next_token: 1,
+        }
+    }
+
+    fn record(&mut self, stream: sys::CUstream) -> Result<u64> {
+        self.ctx
+            .bind_to_thread()
+            .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
+        let mut ev: sys::CUevent = std::ptr::null_mut();
+        let flags = sys::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32;
+        // SAFETY: `ctx` is bound and `stream` is valid.
+        #[allow(unsafe_code)]
+        unsafe {
+            sys::cuEventCreate(&raw mut ev, flags)
+                .result()
+                .map_err(|err| BackendError::Execution(format!("cuEventCreate failed: {err}")))?;
+            if let Err(err) = sys::cuEventRecord(ev, stream).result() {
+                let _ = sys::cuEventDestroy_v2(ev);
+                return Err(BackendError::Execution(format!(
+                    "cuEventRecord failed: {err}"
+                )));
+            }
+        }
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        self.events.insert(token, ev);
+        Ok(token)
+    }
+
+    fn is_ready(&mut self, token: u64) -> bool {
+        let Some(&ev) = self.events.get(&token) else {
+            return true;
+        };
+        if self.ctx.bind_to_thread().is_err() {
+            return false;
+        }
+        // SAFETY: `ev` is a live `CUevent` owned by `self.events`.
+        #[allow(unsafe_code)]
+        let st = unsafe { sys::cuEventQuery(ev) };
+        if st == sys::CUresult::CUDA_SUCCESS {
+            if let Some(owned) = self.events.remove(&token) {
+                #[allow(unsafe_code)]
+                unsafe {
+                    let _ = sys::cuEventDestroy_v2(owned);
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_event(&mut self, token: u64) -> Option<sys::CUevent> {
+        self.events.remove(&token)
+    }
+
+    fn reinsert_event(&mut self, token: u64, ev: sys::CUevent) {
+        self.events.insert(token, ev);
+    }
+}
+
+impl Drop for CompletionEventPool {
+    fn drop(&mut self) {
+        if !self.events.is_empty() && self.ctx.bind_to_thread().is_ok() {
+            for (_, ev) in self.events.drain() {
+                if !ev.is_null() {
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        let _ = sys::cuEventDestroy_v2(ev);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Shared NVIDIA CUDA execution context: compute stream, dedicated async transfer stream,
 /// `cuBLASLt` Tensor Core handle, pinned H2D staging ring, and CUDA graph cache.
 pub struct CudaContext {
     // Dropped first: the cached graphs reference loaded modules' functions.
     graphs: Arc<Mutex<GraphCache>>,
+    step_graphs: Mutex<StepGraphPool>,
+    completion_events: Mutex<CompletionEventPool>,
+    step_capturing: Arc<AtomicBool>,
     batch_pool: Arc<Mutex<Option<BatchStorage>>>,
     cublaslt: Arc<Mutex<Option<CublasLtFp8>>>,
     pinned_ring: Mutex<PinnedStagingRing>,
@@ -654,6 +779,9 @@ impl CudaContext {
                 Arc::clone(&ctx),
                 graphs_enabled,
             ))),
+            step_graphs: Mutex::new(StepGraphPool::new(Arc::clone(&ctx))),
+            completion_events: Mutex::new(CompletionEventPool::new(Arc::clone(&ctx))),
+            step_capturing: Arc::new(AtomicBool::new(false)),
             batch_pool: Arc::new(Mutex::new(None)),
             cublaslt: Arc::new(Mutex::new(None)),
             pinned_ring,
@@ -1230,6 +1358,49 @@ impl CudaContext {
             module,
             source_bytes: source.len(),
         })
+    }
+
+    /// Begins explicit whole-step CUDA Graph stream capture on the compute stream, returning an
+    /// RAII [`StepCaptureGuard`] that automatically aborts capture on error/early-return
+    /// (`clade:DES-545` §2.2, `clade:PLAN-125` PR-6.1).
+    ///
+    /// # Errors
+    /// Propagates driver capture errors.
+    pub fn begin_step_capture(&self) -> Result<StepCaptureGuard<'_>> {
+        <Self as Backend>::begin_step_graph_capture(self)?;
+        Ok(StepCaptureGuard {
+            ctx: self,
+            active: true,
+        })
+    }
+
+    /// Ends an active whole-step CUDA Graph capture started by [`Self::begin_step_capture`],
+    /// instantiates the executable graph, and returns its opaque handle.
+    ///
+    /// # Errors
+    /// Propagates stream-end or graph-instantiation driver errors.
+    pub fn end_step_capture(&self, mut guard: StepCaptureGuard<'_>) -> Result<u64> {
+        if !std::ptr::eq(self, guard.ctx) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "CudaContext::end_step_capture",
+                reason: "StepCaptureGuard belongs to a different CudaContext".to_owned(),
+            });
+        }
+        guard.active = false;
+        <Self as Backend>::end_step_graph_capture(self)
+    }
+
+    /// Replays a previously captured whole-step executable graph handle on the compute stream.
+    ///
+    /// # Errors
+    /// Propagates driver launch errors or invalid handle errors.
+    pub fn replay_step_graph(&self, handle: u64) -> Result<()> {
+        <Self as Backend>::replay_step_graph(self, handle)
+    }
+
+    /// Destroys a previously captured whole-step executable graph handle.
+    pub fn destroy_step_graph(&self, handle: u64) {
+        <Self as Backend>::destroy_step_graph(self, handle);
     }
 }
 
@@ -1842,6 +2013,7 @@ impl Backend for CudaContext {
         Ok(CommandBatch::new(
             Arc::clone(&self.stream),
             Arc::clone(&self.graphs),
+            Arc::clone(&self.step_capturing),
             Arc::clone(&self.batch_pool),
             Arc::clone(&self.cublaslt),
             self.compute_capability,
@@ -1849,6 +2021,117 @@ impl Backend for CudaContext {
             self.allow_tf32,
             opts,
         ))
+    }
+
+    fn supports_whole_step_graph(&self) -> bool {
+        true
+    }
+
+    fn begin_step_graph_capture(&self) -> Result<()> {
+        let mut pool = self
+            .step_graphs
+            .lock()
+            .map_err(|_| BackendError::Execution("step_graphs mutex poisoned".to_owned()))?;
+        pool.begin_capture(self.stream.cu_stream())?;
+        self.step_capturing.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn end_step_graph_capture(&self) -> Result<u64> {
+        let mut pool = self
+            .step_graphs
+            .lock()
+            .map_err(|_| BackendError::Execution("step_graphs mutex poisoned".to_owned()))?;
+        let res = pool.end_capture(self.stream.cu_stream());
+        // Clear `step_capturing` ONLY after `cuStreamEndCapture` completes while still holding the
+        // `step_graphs` lock so concurrent batches cannot race into nested capture.
+        self.step_capturing.store(false, Ordering::Release);
+        res
+    }
+
+    fn abort_step_graph_capture(&self) {
+        if let Ok(mut pool) = self.step_graphs.lock() {
+            pool.abort_capture(self.stream.cu_stream());
+            self.step_capturing.store(false, Ordering::Release);
+        } else {
+            self.step_capturing.store(false, Ordering::Release);
+        }
+    }
+
+    fn replay_step_graph(&self, handle: u64) -> Result<()> {
+        let pool = self
+            .step_graphs
+            .lock()
+            .map_err(|_| BackendError::Execution("step_graphs mutex poisoned".to_owned()))?;
+        pool.replay(handle, self.stream.cu_stream())
+    }
+
+    fn destroy_step_graph(&self, handle: u64) {
+        if let Ok(mut pool) = self.step_graphs.lock() {
+            pool.destroy(handle);
+        }
+    }
+
+    fn record_completion_token(&self) -> Result<u64> {
+        // Never record standalone pool events while capturing a CUDA graph.
+        if self.step_capturing.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let mut pool = self
+            .completion_events
+            .lock()
+            .map_err(|_| BackendError::Execution("completion_events mutex poisoned".to_owned()))?;
+        pool.record(self.stream.cu_stream())
+    }
+
+    fn is_completion_token_ready(&self, token: u64) -> bool {
+        if token == 0 {
+            return true;
+        }
+        self.completion_events
+            .lock()
+            .is_ok_and(|mut pool| pool.is_ready(token))
+    }
+
+    fn wait_completion_token(&self, token: u64) -> Result<()> {
+        if token == 0 {
+            return Ok(());
+        }
+        // Take the event handle under the mutex and release the lock BEFORE blocking in
+        // `cuEventSynchronize` so other threads can record/poll events without contention.
+        let ev = {
+            let mut pool = self.completion_events.lock().map_err(|_| {
+                BackendError::Execution("completion_events mutex poisoned".to_owned())
+            })?;
+            pool.take_event(token)
+        };
+        let Some(ev) = ev else {
+            return Ok(());
+        };
+        if let Err(err) = self.ctx.bind_to_thread() {
+            // Re-insert so the event handle is never leaked on bind failure.
+            if let Ok(mut pool) = self.completion_events.lock() {
+                pool.reinsert_event(token, ev);
+            }
+            return Err(BackendError::Execution(format!(
+                "cuCtxSetCurrent failed: {err}"
+            )));
+        }
+        // SAFETY: `ev` was exclusively removed from `completion_events`, `self.ctx` is bound, and
+        // `ev` is destroyed unconditionally.
+        #[allow(unsafe_code)]
+        let res = unsafe {
+            let sync_res = sys::cuEventSynchronize(ev).result();
+            let _ = sys::cuEventDestroy_v2(ev);
+            sync_res
+        };
+        res.map_err(|err| BackendError::Execution(format!("cuEventSynchronize failed: {err}")))
+    }
+
+    fn synchronize_device(&self) -> Result<()> {
+        self.stream
+            .synchronize()
+            .map_err(|err| BackendError::Execution(format!("cuStreamSynchronize failed: {err}")))
     }
 
     fn wire_buffers(&self, buffers: &[&CudaBuffer]) -> Result<CudaResidencySet> {

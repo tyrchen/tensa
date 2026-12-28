@@ -8333,13 +8333,16 @@ version = "0.17.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "half",
  "rayon",
+ "tempfile",
  "tensa-autograd",
  "tensa-conformance",
  "tensa-core",
  "tensa-cpu",
  "tensa-cuda",
  "tensa-metal",
+ "tensa-ops",
  "tensa-tensor",
  "thiserror 2.0.21",
 ]

@@ -21,6 +21,8 @@ pub mod cpu;
 #[cfg(feature = "cpu")]
 mod cpu_distill;
 #[cfg(feature = "cpu")]
+mod cpu_fp8_train;
+#[cfg(feature = "cpu")]
 mod cpu_gdn_bwd;
 #[cfg(feature = "cpu")]
 mod cpu_gemma4_bwd;
@@ -35,6 +37,7 @@ mod cpu_qat;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 pub mod distill;
+pub mod fp8_train;
 pub mod gdn_bwd;
 pub mod gemma4_bwd;
 pub mod infer;
@@ -90,6 +93,9 @@ pub use cuda::{
 pub use distill::{
     ChunkedKlParams, DISTILL_IGNORE_ID, DISTILL_MAX_TOP_K, DistillKlTileParams, DistillScratch,
     SharedDistillOps,
+};
+pub use fp8_train::{
+    Fp8DelayedUpdateParams, Fp8Format, Fp8QuantParams, Fp8TransposeQuantParams, SharedFp8TrainOps,
 };
 pub use gdn_bwd::{
     GDN_MAX_DK, GdnTrainParams, HcMixTrainParams, QsaSparseAttnParams, SharedGdnBwdOps,
@@ -244,6 +250,16 @@ pub trait TrainBackend: tensa_core::Backend {
     ///
     /// Propagates shader library compilation or kernel lookup errors.
     fn load_gdn_bwd_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedGdnBwdOps<Self>>;
+
+    /// Loads [`SharedFp8TrainOps`] (fused E4M3/E5M2 quantization, tiled transpose, amax, and
+    /// zero-D2H delayed scaling kernels).
+    ///
+    /// # Errors
+    ///
+    /// Propagates shader library compilation or kernel lookup errors.
+    fn load_fp8_train_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<SharedFp8TrainOps<Self>>;
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -307,6 +323,13 @@ impl TrainBackend for tensa_metal::MetalContext {
         let lib = metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
         SharedGdnBwdOps::from_library(lib.library())
     }
+
+    fn load_fp8_train_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<SharedFp8TrainOps<Self>> {
+        let lib = metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedFp8TrainOps::from_library(lib.library())
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -369,5 +392,12 @@ impl TrainBackend for tensa_cuda::CudaContext {
     fn load_gdn_bwd_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedGdnBwdOps<Self>> {
         let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
         SharedGdnBwdOps::from_library(lib.library())
+    }
+
+    fn load_fp8_train_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<SharedFp8TrainOps<Self>> {
+        let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedFp8TrainOps::from_library(lib.library())
     }
 }

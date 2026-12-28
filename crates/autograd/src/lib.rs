@@ -11,6 +11,7 @@ pub mod conv_pool;
 pub mod custom;
 pub mod error;
 pub mod families;
+pub mod fp8;
 pub mod fused_blocks;
 pub mod moe;
 pub mod norm_seq;
@@ -38,6 +39,7 @@ pub use families::{
     axial_rope_2d, clamp_act, gdn_chunked, hc_mix, mamba2_chunked_ssd, mamba2_conv1d_silu,
     mamba2_grouped_rmsnorm_gated, partial_rope, qsa_sparse_attn,
 };
+pub use fp8::{Fp8LinearConfig, Fp8LinearState, Fp8ScaleSnapshot, LinearFp8Fn, linear_fp8};
 pub use fused_blocks::{gelu_mlp_bias, mha_qkv_sdpa, swiglu_mlp};
 pub use moe::{GroupedMoeOutput, MoeActivation, grouped_moe_ffn};
 pub use norm_seq::{

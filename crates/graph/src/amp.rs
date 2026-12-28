@@ -138,10 +138,12 @@ impl GradScaler {
     }
 }
 
-/// TransformerEngine-style delayed per-tensor amax scaling state for FP8 E4M3 training.
+/// TransformerEngine-style delayed per-tensor amax scaling state for FP8 (`E4M3` / `E5M2`)
+/// training with automatic `max_nan_strikes` BF16 circuit-breaker fallback (`clade:DES-545`
+/// §2.1 & §2.3 #5, `clade:PLAN-125` PR-6.2).
 #[derive(Debug, Clone)]
 pub struct Fp8DelayedScaler {
-    /// Maximum finite representable value of FP8 E4M3 (`448.0`).
+    /// Maximum finite representable value (`448.0` for E4M3, `57344.0` for E5M2).
     fp8_max: f32,
     /// Power-of-two safety margin (`scale = fp8_max / (amax * 2^margin)`).
     margin: i32,
@@ -151,6 +153,14 @@ pub struct Fp8DelayedScaler {
     amax_history: VecDeque<f32>,
     /// Current quantization scale factor.
     current_scale: f32,
+    /// Consecutive or cumulative non-finite amax strikes observed.
+    nan_strikes: u32,
+    /// Maximum allowed NaN/Inf strikes before circuit-breaking back to BF16 (`0` disables).
+    max_nan_strikes: u32,
+    /// Total steps skipped due to non-finite amax.
+    skipped_steps: u64,
+    /// Set to `true` once `nan_strikes >= max_nan_strikes`; caller falls back to BF16.
+    fallen_back_to_bf16: bool,
 }
 
 impl Default for Fp8DelayedScaler {
@@ -160,23 +170,65 @@ impl Default for Fp8DelayedScaler {
 }
 
 impl Fp8DelayedScaler {
-    /// Creates an FP8 E4M3 delayed scaler (`fp8_max = 448.0`) with history window `history_len`.
+    /// Creates an FP8 E4M3 delayed scaler (`fp8_max = 448.0`) with history window `history_len`
+    /// and default `max_nan_strikes = 3`.
     #[must_use]
     pub fn new(history_len: usize, margin: i32) -> Self {
+        Self::with_fp8_max(448.0, history_len, margin)
+    }
+
+    /// Creates an FP8 E5M2 delayed scaler (`fp8_max = 57344.0`) for backward gradients `dY`.
+    #[must_use]
+    pub fn new_e5m2(history_len: usize, margin: i32) -> Self {
+        Self::with_fp8_max(57_344.0, history_len, margin)
+    }
+
+    /// Creates a delayed scaler with explicit `fp8_max`, history length, and safety margin.
+    #[must_use]
+    pub fn with_fp8_max(fp8_max: f32, history_len: usize, margin: i32) -> Self {
         Self {
-            fp8_max: 448.0,
+            fp8_max,
             margin,
             history_len: history_len.max(1),
             amax_history: VecDeque::with_capacity(history_len.max(1)),
             current_scale: 1.0,
+            nan_strikes: 0,
+            max_nan_strikes: 3,
+            skipped_steps: 0,
+            fallen_back_to_bf16: false,
         }
     }
 
+    /// Overrides the `max_nan_strikes` circuit-breaker threshold (`0` disables automatic BF16
+    /// fallback).
+    #[must_use]
+    pub const fn with_max_nan_strikes(mut self, max_strikes: u32) -> Self {
+        self.max_nan_strikes = max_strikes;
+        self
+    }
+
     /// Records the observed absolute maximum of a tensor from the current step and updates
-    /// `current_scale` for the next step.
+    /// `current_scale` for the next step. Non-finite values are rejected without polluting history.
     pub fn observe_amax(&mut self, amax: f32) {
-        if !amax.is_finite() || amax <= 0.0 {
-            return;
+        let _ = self.observe_amax_checked(amax);
+    }
+
+    /// Records `amax` and returns `true` when finite/valid, or `false` when `NaN`/`Inf` overflow
+    /// was detected (incrementing `nan_strikes` and tripping [`Self::fallen_back_to_bf16`] once
+    /// `nan_strikes >= max_nan_strikes`).
+    pub fn observe_amax_checked(&mut self, amax: f32) -> bool {
+        if !amax.is_finite() {
+            self.nan_strikes = self.nan_strikes.saturating_add(1);
+            self.skipped_steps = self.skipped_steps.saturating_add(1);
+            if self.max_nan_strikes > 0 && self.nan_strikes >= self.max_nan_strikes {
+                self.fallen_back_to_bf16 = true;
+            }
+            return false;
+        }
+        // Clean finite step resets consecutive NaN/Inf strike streak.
+        self.nan_strikes = 0;
+        if amax <= 0.0 {
+            return true;
         }
         if self.amax_history.len() == self.history_len {
             self.amax_history.pop_front();
@@ -190,9 +242,10 @@ impl Fp8DelayedScaler {
             .max(1e-12);
         let margin_mult = 2.0_f32.powi(self.margin);
         self.current_scale = (self.fp8_max / (max_hist * margin_mult)).clamp(1e-6, 1e6);
+        true
     }
 
-    /// Active FP8 scale factor (`x_fp8 = clamp(x * scale, -448, 448)`).
+    /// Active FP8 scale factor (`x_fp8 = clamp(x * scale, -fp8_max, fp8_max)`).
     #[must_use]
     pub const fn scale(&self) -> f32 {
         self.current_scale
@@ -202,5 +255,30 @@ impl Fp8DelayedScaler {
     #[must_use]
     pub fn inv_scale(&self) -> f32 {
         1.0 / self.current_scale
+    }
+
+    /// Number of non-finite (`NaN`/`Inf`) strikes recorded so far.
+    #[must_use]
+    pub const fn nan_strikes(&self) -> u32 {
+        self.nan_strikes
+    }
+
+    /// Total steps skipped due to non-finite FP8 amax.
+    #[must_use]
+    pub const fn skipped_steps(&self) -> u64 {
+        self.skipped_steps
+    }
+
+    /// Returns `true` once `nan_strikes >= max_nan_strikes`, signaling callers to fall back
+    /// cleanly to BF16.
+    #[must_use]
+    pub const fn fallen_back_to_bf16(&self) -> bool {
+        self.fallen_back_to_bf16
+    }
+
+    /// Resets the NaN strike counter and BF16 circuit breaker.
+    pub fn reset_circuit_breaker(&mut self) {
+        self.nan_strikes = 0;
+        self.fallen_back_to_bf16 = false;
     }
 }

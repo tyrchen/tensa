@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fmt,
     sync::{Arc, Mutex},
 };
@@ -24,10 +24,14 @@ pub struct AllocatorStats {
     pub peak_live_bytes: usize,
     /// Bytes currently retained idle in size-class free lists.
     pub cached_bytes: usize,
+    /// Bytes currently awaiting GPU completion events before returning to the free list.
+    pub deferred_bytes: usize,
     /// Number of allocations satisfied directly from the free list (zero driver call).
     pub cache_hits: u64,
     /// Number of allocations requiring a fresh backend allocation.
     pub cache_misses: u64,
+    /// Number of event-tagged deferred buffers successfully reclaimed back into the pool.
+    pub deferred_reclaims: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -57,10 +61,43 @@ pub fn size_class_bytes(len_bytes: usize) -> usize {
     min.next_multiple_of(step)
 }
 
+struct DeferredEntry<B: Backend> {
+    key: BucketKey,
+    buf: B::Buffer,
+    token: u64,
+}
+
 struct PoolInner<B: Backend> {
     free: BTreeMap<BucketKey, Vec<B::Buffer>>,
+    deferred: Vec<DeferredEntry<B>>,
+    /// Nesting depth of active whole-step graph capture pin scopes (`> 0` prevents dropped
+    /// temporary buffers from being recycled into `free` while their addresses are baked into a
+    /// captured `CUgraph`).
+    capture_pin_depth: usize,
+    /// Backing buffers dropped while `capture_pin_depth > 0`, handed to the captured bucket on
+    /// `end_capture_pin()` so they stay pinned for the exact lifetime of the executable graph.
+    capture_pinned: Vec<B::Buffer>,
     stats: AllocatorStats,
     max_cached_bytes: usize,
+}
+
+impl<B: Backend> PoolInner<B> {
+    fn return_to_free_or_drop(&mut self, key: BucketKey, buf: B::Buffer) {
+        if self.stats.cached_bytes.saturating_add(key.bucket_bytes) <= self.max_cached_bytes {
+            self.free.entry(key).or_default().push(buf);
+            self.stats.cached_bytes = self.stats.cached_bytes.saturating_add(key.bucket_bytes);
+        }
+    }
+
+    fn pop_free(&mut self, key: BucketKey) -> Option<B::Buffer> {
+        let list = self.free.get_mut(&key)?;
+        let buf = list.pop()?;
+        self.stats.cached_bytes = self.stats.cached_bytes.saturating_sub(key.bucket_bytes);
+        self.stats.live_bytes = self.stats.live_bytes.saturating_add(key.bucket_bytes);
+        self.stats.peak_live_bytes = self.stats.peak_live_bytes.max(self.stats.live_bytes);
+        self.stats.cache_hits = self.stats.cache_hits.saturating_add(1);
+        Some(buf)
+    }
 }
 
 /// Thread-safe caching device buffer allocator shared across tensors on a [`crate::Device`].
@@ -100,17 +137,168 @@ impl<B: Backend> CachingAllocator<B> {
             backend,
             inner: Arc::new(Mutex::new(PoolInner {
                 free: BTreeMap::new(),
+                deferred: Vec::new(),
+                capture_pin_depth: 0,
+                capture_pinned: Vec::new(),
                 stats: AllocatorStats::default(),
                 max_cached_bytes,
             })),
         }
     }
 
+    /// Non-blocking reclamation of event-tagged deferred buffers whose GPU completion tokens are
+    /// ready. Returns the number of reclaimed bytes.
+    pub fn reclaim_completed(&self) -> usize {
+        let mut reclaimed_bytes = 0_usize;
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.deferred.is_empty() {
+            return 0;
+        }
+        let mut still_pending = Vec::with_capacity(guard.deferred.len());
+        let pending = std::mem::take(&mut guard.deferred);
+        for entry in pending {
+            if entry.token == 0 || self.backend.is_completion_token_ready(entry.token) {
+                reclaimed_bytes = reclaimed_bytes.saturating_add(entry.key.bucket_bytes);
+                guard.stats.deferred_bytes = guard
+                    .stats
+                    .deferred_bytes
+                    .saturating_sub(entry.key.bucket_bytes);
+                guard.stats.deferred_reclaims = guard.stats.deferred_reclaims.saturating_add(1);
+                guard.return_to_free_or_drop(entry.key, entry.buf);
+            } else {
+                still_pending.push(entry);
+            }
+        }
+        guard.deferred = still_pending;
+        reclaimed_bytes
+    }
+
+    /// Begins a whole-step graph capture pinning scope: any [`PooledBuffer`] dropped before
+    /// [`Self::end_capture_pin`] is retained out of `free` so its device pointer stays immutable
+    /// and valid for every subsequent `cuGraphLaunch` (`clade:DES-545` §2.2).
+    pub fn begin_capture_pin(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.capture_pin_depth = guard.capture_pin_depth.saturating_add(1);
+    }
+
+    /// Ends the active capture pinning scope and returns all pinned backing buffers so the
+    /// captured bucket graph can retain ownership for its exact lifetime (or drop them on abort).
+    #[must_use]
+    pub fn end_capture_pin(&self) -> Vec<B::Buffer> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.capture_pin_depth = guard.capture_pin_depth.saturating_sub(1);
+        if guard.capture_pin_depth == 0 {
+            std::mem::take(&mut guard.capture_pinned)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Synchronizes the backend compute stream and reclaims every deferred event-tagged buffer
+    /// that was already queued when this call started (`clade:DES-545` §2.2 OOM recovery contract).
+    ///
+    /// Any buffer concurrently deferred by another thread *after* synchronization started remains
+    /// safely in `deferred` (preventing GPU UAF and `CUevent` leaks).
+    ///
+    /// Returns total reclaimed bytes.
+    ///
+    /// # Errors
+    /// Propagates backend synchronization errors.
+    pub fn sync_and_reclaim(&self) -> Result<usize> {
+        let snap_tokens: HashSet<u64> = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.deferred.is_empty() {
+                return Ok(0);
+            }
+            guard.deferred.iter().map(|e| e.token).collect()
+        };
+        self.backend.synchronize_device()?;
+        for &t in &snap_tokens {
+            if t != 0 {
+                let _ = self.backend.wait_completion_token(t);
+            }
+        }
+        let mut reclaimed_bytes = 0_usize;
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pending = std::mem::take(&mut guard.deferred);
+        let mut remaining = Vec::new();
+        for entry in pending {
+            if entry.token == 0 || snap_tokens.contains(&entry.token) {
+                reclaimed_bytes = reclaimed_bytes.saturating_add(entry.key.bucket_bytes);
+                guard.stats.deferred_bytes = guard
+                    .stats
+                    .deferred_bytes
+                    .saturating_sub(entry.key.bucket_bytes);
+                guard.stats.deferred_reclaims = guard.stats.deferred_reclaims.saturating_add(1);
+                guard.return_to_free_or_drop(entry.key, entry.buf);
+            } else {
+                remaining.push(entry);
+            }
+        }
+        guard.deferred = remaining;
+        Ok(reclaimed_bytes)
+    }
+
+    /// Releases `pb` back to the allocator tagged with GPU completion `token` (`clade:DES-545`
+    /// §2.2). The backing memory is held in the deferred list until `token` completes, ensuring
+    /// in-flight kernels on another stream or earlier in the queue never observe overwritten memory.
+    pub fn release_with_event(&self, mut pb: PooledBuffer<B>, token: u64) {
+        let Some(buf) = pb.buf.take() else {
+            return;
+        };
+        let key = BucketKey {
+            placement_tag: placement_tag(pb.placement),
+            bucket_bytes: pb.bucket_bytes,
+        };
+        let ready_now = token == 0 || self.backend.is_completion_token_ready(token);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.stats.live_bytes = guard.stats.live_bytes.saturating_sub(pb.bucket_bytes);
+        if ready_now {
+            guard.return_to_free_or_drop(key, buf);
+        } else {
+            guard.stats.deferred_bytes = guard.stats.deferred_bytes.saturating_add(pb.bucket_bytes);
+            guard.deferred.push(DeferredEntry { key, buf, token });
+        }
+    }
+
+    /// Records a compute-stream completion token on `backend` and defers recycling of `pb` until
+    /// that GPU point completes.
+    ///
+    /// # Errors
+    /// Propagates driver event creation errors (falling back to immediate release on error).
+    pub fn release_after_current_work(&self, pb: PooledBuffer<B>) -> Result<()> {
+        let token = self.backend.record_completion_token()?;
+        self.release_with_event(pb, token);
+        Ok(())
+    }
+
     /// Allocates a [`PooledBuffer`] of at least `len_bytes` bytes (contents unspecified).
+    ///
+    /// On cache miss, first performs non-blocking reclamation of completed event-tagged buffers;
+    /// if the underlying driver allocation fails (e.g. OOM), automatically synchronizes and
+    /// reclaims all deferred + idle cached buffers before retrying once.
     ///
     /// # Errors
     ///
-    /// Propagates backend allocation errors on cache miss.
+    /// Propagates backend allocation errors if allocation still fails after reclamation.
     pub fn alloc(&self, len_bytes: usize, placement: Placement) -> Result<PooledBuffer<B>> {
         let bucket = size_class_bytes(len_bytes);
         let key = BucketKey {
@@ -118,29 +306,53 @@ impl<B: Backend> CachingAllocator<B> {
             bucket_bytes: bucket,
         };
 
-        let cached_buf = {
+        let (mut cached_buf, has_deferred) = {
             let mut guard = self
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(list) = guard.free.get_mut(&key)
-                && let Some(buf) = list.pop()
-            {
-                guard.stats.cached_bytes = guard.stats.cached_bytes.saturating_sub(bucket);
-                guard.stats.live_bytes = guard.stats.live_bytes.saturating_add(bucket);
-                guard.stats.peak_live_bytes =
-                    guard.stats.peak_live_bytes.max(guard.stats.live_bytes);
-                guard.stats.cache_hits = guard.stats.cache_hits.saturating_add(1);
-                Some(buf)
-            } else {
-                None
-            }
+            (guard.pop_free(key), !guard.deferred.is_empty())
         };
+
+        if cached_buf.is_none() && has_deferred && self.reclaim_completed() > 0 {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cached_buf = guard.pop_free(key);
+        }
 
         let buf = match cached_buf {
             Some(b) => b,
             None => {
-                let b = self.backend.alloc_buffer(bucket, placement)?;
+                let fresh = match self.backend.alloc_buffer(bucket, placement) {
+                    Ok(b) => b,
+                    Err(first_err) => {
+                        // OOM recovery path: synchronize all deferred buffers and release idle
+                        // free-list memory back to the driver before retrying once.
+                        let _ = self.sync_and_reclaim();
+                        let reused = {
+                            let mut guard = self
+                                .inner
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.pop_free(key)
+                        };
+                        if let Some(b) = reused {
+                            return Ok(PooledBuffer {
+                                buf: Some(b),
+                                logical_len: len_bytes,
+                                bucket_bytes: bucket,
+                                placement,
+                                pool: Arc::clone(&self.inner),
+                            });
+                        }
+                        self.trim();
+                        self.backend
+                            .alloc_buffer(bucket, placement)
+                            .map_err(|_| first_err)?
+                    }
+                };
                 let mut guard = self
                     .inner
                     .lock()
@@ -149,7 +361,7 @@ impl<B: Backend> CachingAllocator<B> {
                 guard.stats.peak_live_bytes =
                     guard.stats.peak_live_bytes.max(guard.stats.live_bytes);
                 guard.stats.cache_misses = guard.stats.cache_misses.saturating_add(1);
-                b
+                fresh
             }
         };
 
@@ -191,8 +403,11 @@ impl<B: Backend> CachingAllocator<B> {
         Ok(pb)
     }
 
-    /// Releases all idle cached buffers back to the underlying backend immediately.
+    /// Releases all idle cached (and synchronized deferred) buffers back to the underlying
+    /// backend immediately. Unsynchronized entries concurrently deferred during teardown are
+    /// preserved until their completion events fire.
     pub fn trim(&self) {
+        let _ = self.sync_and_reclaim();
         self.backend.with_autoreleasepool(|| {
             let mut guard = self
                 .inner
@@ -309,7 +524,11 @@ impl<B: Backend> Drop for PooledBuffer<B> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.stats.live_bytes = guard.stats.live_bytes.saturating_sub(self.bucket_bytes);
-            if guard.stats.cached_bytes.saturating_add(self.bucket_bytes) <= guard.max_cached_bytes
+            if guard.capture_pin_depth > 0 {
+                // Keep buffer pinned and out of the free list until the captured graph releases it.
+                guard.capture_pinned.push(buf);
+            } else if guard.stats.cached_bytes.saturating_add(self.bucket_bytes)
+                <= guard.max_cached_bytes
             {
                 let key = BucketKey {
                     placement_tag: placement_tag(self.placement),

@@ -84,20 +84,43 @@ impl MemoryPlanner {
     /// `node_byte_sizes` (byte size of each materialized node).
     #[must_use]
     pub fn plan(plan: &FusionPlan, node_byte_sizes: &HashMap<NodeId, usize>) -> LivenessPlan {
+        Self::plan_inner(plan, node_byte_sizes, false)
+    }
+
+    /// Plans minimal non-overlapping 256B-aligned arena offsets exclusively for `Fused` stage
+    /// outputs (skipping `Matmul`/`SoftmaxLast` outputs allocated outside the static fused arena,
+    /// while still extending upstream fused `last_use` intervals across them).
+    #[must_use]
+    pub fn plan_fused_only(
+        plan: &FusionPlan,
+        node_byte_sizes: &HashMap<NodeId, usize>,
+    ) -> LivenessPlan {
+        Self::plan_inner(plan, node_byte_sizes, true)
+    }
+
+    fn plan_inner(
+        plan: &FusionPlan,
+        node_byte_sizes: &HashMap<NodeId, usize>,
+        fused_only: bool,
+    ) -> LivenessPlan {
         let num_stages = plan.stages.len();
         let mut def_stage: HashMap<NodeId, usize> = HashMap::new();
         let mut last_use: HashMap<NodeId, usize> = HashMap::new();
 
         for (stage_idx, stage) in plan.stages.iter().enumerate() {
-            let (out_id, inputs): (NodeId, Vec<NodeId>) = match stage {
-                FusedStage::Fused(spec) => (spec.output_node, spec.external_inputs.clone()),
+            let (out_opt, inputs): (Option<NodeId>, Vec<NodeId>) = match stage {
+                FusedStage::Fused(spec) => (Some(spec.output_node), spec.external_inputs.clone()),
                 FusedStage::Matmul {
                     output, lhs, rhs, ..
-                } => (*output, vec![*lhs, *rhs]),
-                FusedStage::SoftmaxLast { output, input, .. } => (*output, vec![*input]),
+                } => (if fused_only { None } else { Some(*output) }, vec![*lhs, *rhs]),
+                FusedStage::SoftmaxLast { output, input, .. } => {
+                    (if fused_only { None } else { Some(*output) }, vec![*input])
+                }
             };
-            def_stage.insert(out_id, stage_idx);
-            last_use.entry(out_id).or_insert(stage_idx);
+            if let Some(out_id) = out_opt {
+                def_stage.insert(out_id, stage_idx);
+                last_use.entry(out_id).or_insert(stage_idx);
+            }
             for inp in inputs {
                 if def_stage.contains_key(&inp) {
                     let entry = last_use.entry(inp).or_insert(stage_idx);

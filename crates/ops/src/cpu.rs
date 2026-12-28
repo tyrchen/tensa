@@ -98,6 +98,10 @@ impl TrainBackend for CpuContext {
     fn load_gdn_bwd_ops(self: &Arc<Self>) -> Result<crate::SharedGdnBwdOps<Self>> {
         crate::SharedGdnBwdOps::from_library(shared_cpu_train_library())
     }
+
+    fn load_fp8_train_ops(self: &Arc<Self>) -> Result<crate::SharedFp8TrainOps<Self>> {
+        crate::SharedFp8TrainOps::from_library(shared_cpu_train_library())
+    }
 }
 
 #[inline(always)]
@@ -1516,6 +1520,7 @@ pub fn build_cpu_train_library() -> CpuLibrary {
     crate::cpu_gemma4_bwd::register_gemma4_bwd_kernels(&mut b);
     crate::cpu_mamba2_bwd::register_mamba2_bwd_kernels(&mut b);
     crate::cpu_gdn_bwd::register_gdn_bwd_kernels(&mut b);
+    crate::cpu_fp8_train::register_cpu_fp8_train_kernels(&mut b);
 
     b.build()
 }

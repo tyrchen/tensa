@@ -14,15 +14,17 @@ readme.workspace = true
 
 [features]
 default = []
-cuda = ["dep:tensa-cuda", "tensa-tensor/cuda", "tensa-autograd/cuda"]
+cuda = ["dep:tensa-cuda", "tensa-ops/cuda", "tensa-tensor/cuda", "tensa-autograd/cuda"]
 
 [dependencies]
 blake3.workspace = true
+half.workspace = true
 rayon.workspace = true
 tensa-autograd.workspace = true
 tensa-core.workspace = true
 tensa-cpu.workspace = true
 tensa-cuda = { workspace = true, optional = true }
+tensa-ops.workspace = true
 tensa-tensor.workspace = true
 thiserror.workspace = true
 
@@ -31,6 +33,7 @@ tensa-metal.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+tempfile.workspace = true
 tensa-conformance.workspace = true
 
 [lints]

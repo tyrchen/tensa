@@ -152,7 +152,7 @@ TENSA_KERNEL_BOUNDS(32, 1) finalize_clip_and_guard_f32(
         ctrl[1] = 1u;
         return;
     }
-    float clip_coef = (p.max_norm >= 0.0f && total_norm > p.max_norm)
+    float clip_coef = (p.max_norm > 0.0f && total_norm > p.max_norm)
         ? (p.max_norm / (total_norm + p.eps)) * p.loss_inv_scale
         : p.loss_inv_scale;
     ctrl[0] = __float_as_uint(clip_coef);
