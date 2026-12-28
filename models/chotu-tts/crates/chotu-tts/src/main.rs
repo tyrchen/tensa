@@ -122,6 +122,9 @@ enum Command {
         /// Detach `log_f0` entering vocoder in Stage 3.
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         detach_lf0: bool,
+        /// Detach `bap` entering vocoder in Stage 3 to protect harmonic voicing from noise hijack.
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        detach_bap: bool,
         /// Unfreeze `emb` + `encoder` + `voice_table` in Stage 2 (required for new languages /
         /// speakers) and `voice_table` in Stage 3.
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -174,6 +177,15 @@ enum Command {
         /// Temporal-delta smoothness regularizer on non-teacher latents (`latent_mask == 0`).
         #[arg(long, default_value_t = 0.0)]
         w_latent_delta: f32,
+        /// Voiced log-F0 delta+std loss weight.
+        #[arg(long, default_value_t = 1.0)]
+        w_lf0: f32,
+        /// Energy delta+std loss weight.
+        #[arg(long, default_value_t = 0.5)]
+        w_energy: f32,
+        /// Band aperiodicity (BAP) L1 loss weight.
+        #[arg(long, default_value_t = 0.75)]
+        w_bap: f32,
         /// Apply WSS every N steps.
         #[arg(long, default_value_t = 4)]
         wss_every: usize,
@@ -531,6 +543,7 @@ fn run() -> Result<()> {
             lr_voc_mult,
             lr_d,
             detach_lf0,
+            detach_bap,
             unfreeze_all,
             init_weights,
             wespeaker,
@@ -548,6 +561,9 @@ fn run() -> Result<()> {
             w_mcep_delta,
             w_latent_non_teacher,
             w_latent_delta,
+            w_lf0,
+            w_energy,
+            w_bap,
             wss_every,
             utmos,
             voices,
@@ -580,6 +596,7 @@ fn run() -> Result<()> {
                 min_lr_ratio: 0.1,
                 grad_clip: 1.0,
                 detach_lf0,
+                detach_bap,
                 train_voice_table_s3: unfreeze_all,
                 w_adv,
                 w_fm,
@@ -606,6 +623,9 @@ fn run() -> Result<()> {
                 w_mcep_delta,
                 w_latent_non_teacher,
                 w_latent_delta,
+                w_lf0,
+                w_energy,
+                w_bap,
             };
             train_chotu(&dev, pred_cfg, voc_cfg, &samples, &tcfg)
         }

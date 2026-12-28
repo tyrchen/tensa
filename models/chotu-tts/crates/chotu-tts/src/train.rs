@@ -64,6 +64,10 @@ pub struct ChotuTrainConfig {
     pub grad_clip: f32,
     /// Detach `log_f0` entering vocoder in Stage 3 to protect tonal F0 contours.
     pub detach_lf0: bool,
+    /// Detach `bap` entering vocoder in Stage 3 to prevent spectral/Mel loss from hijacking
+    /// harmonic voicing bands into white noise ("electric buzz").
+    #[serde(default)]
+    pub detach_bap: bool,
     /// Allow `voice_table` + `emb` + `encoder` updates in Stage 2 (required when adding new
     /// languages or speakers) and `voice_table` updates in Stage 3.
     pub train_voice_table_s3: bool,
@@ -127,6 +131,15 @@ pub struct ChotuTrainConfig {
     /// Temporal-delta smoothness regularizer on non-teacher latents (default `0.0`).
     #[serde(default)]
     pub w_latent_delta: f32,
+    /// Voiced log-F0 delta+std loss weight (default `1.0`).
+    #[serde(default = "default_w_lf0")]
+    pub w_lf0: f32,
+    /// Energy delta+std loss weight (default `0.5`).
+    #[serde(default = "default_w_energy")]
+    pub w_energy: f32,
+    /// Band aperiodicity (BAP) L1 loss weight (default `0.75`).
+    #[serde(default = "default_w_bap")]
+    pub w_bap: f32,
 }
 
 fn default_w_env() -> f32 {
@@ -147,6 +160,18 @@ fn default_w_mcep_delta() -> f32 {
 
 fn default_w_latent_nt() -> f32 {
     0.02
+}
+
+fn default_w_lf0() -> f32 {
+    1.0
+}
+
+fn default_w_energy() -> f32 {
+    0.5
+}
+
+fn default_w_bap() -> f32 {
+    0.75
 }
 
 /// Computes cosine LR scale matching upstream `training/config.py::lr_scale`.
@@ -421,6 +446,9 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
         w_denv: cfg.w_denv,
         w_low_mcep: cfg.w_low_mcep,
         w_mcep_delta: cfg.w_mcep_delta,
+        w_lf0: cfg.w_lf0,
+        w_energy: cfg.w_energy,
+        w_bap: cfg.w_bap,
         w_latent: 0.0,
         w_latent_distill: 1.0,
         w_latent_non_teacher: cfg.w_latent_non_teacher,
@@ -564,11 +592,16 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
                 .wav
                 .as_ref()
                 .ok_or_else(|| AudioTrainError::InvalidArg("Stage 3 requires waveforms".into()))?;
+            let bap_in = if cfg.detach_bap {
+                tensa_autograd::Variable::constant(out.bap.data().clone())
+            } else {
+                out.bap.clone()
+            };
             let wav_fake = vocoder.forward(
                 &out.lf0,
                 &out.voi,
                 &out.mcep,
-                &out.bap,
+                &bap_in,
                 &out.latent,
                 &out.energy,
                 &out.dec_spk,
