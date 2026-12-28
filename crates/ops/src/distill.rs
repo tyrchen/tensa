@@ -158,6 +158,8 @@ pub struct SharedDistillOps<B: Backend> {
     kl_lse_update_bf16: B::Kernel,
     kl_loss_finalize_f32: B::Kernel,
     kl_dlogits_tile_bf16: B::Kernel,
+    kl_dlogits_base_vec8_bf16: Option<B::Kernel>,
+    kl_dlogits_sparse_sub_bf16: Option<B::Kernel>,
     teacher_topk_tile_bf16: B::Kernel,
     teacher_topk_finalize_f32: B::Kernel,
     kl_reduce_splits_f32: Option<B::Kernel>,
@@ -179,6 +181,8 @@ impl<B: Backend> SharedDistillOps<B> {
             kl_lse_update_bf16: library.kernel("distill_kl_lse_update_bf16")?,
             kl_loss_finalize_f32: library.kernel("distill_kl_loss_finalize_f32")?,
             kl_dlogits_tile_bf16: library.kernel("distill_kl_dlogits_tile_bf16")?,
+            kl_dlogits_base_vec8_bf16: library.kernel("distill_kl_dlogits_base_vec8_bf16").ok(),
+            kl_dlogits_sparse_sub_bf16: library.kernel("distill_kl_dlogits_sparse_sub_bf16").ok(),
             teacher_topk_tile_bf16: library.kernel("distill_teacher_topk_tile_bf16")?,
             teacher_topk_finalize_f32: library.kernel("distill_teacher_topk_finalize_f32")?,
             kl_reduce_splits_f32: library.kernel("distill_kl_reduce_splits_f32").ok(),
@@ -338,35 +342,23 @@ impl<B: Backend> SharedDistillOps<B> {
             let grp_len = (s_total - s_grp).min(s_group_cap);
             let multi_s_chunk = grp_len > eff_cs;
 
-            // Pass 1: on CUDA with >= 1 MiB scratch and single `s0` chunk, fan out 4 concurrent
-            // cuBLASLt + KL-LSE streams across disjoint vocab slices to saturate all 188 SMs!
+            // Pass 1: on CUDA with >= 1 MiB scratch, run 2 concurrent cuBLASLt + KL-LSE streams
+            // (`slot_cv = 1920` for S=256) so cuBLASLt stays in high-TFLOPS tile regime while
+            // doubling SM utilization and hiding `distill_kl_lse_update_bf16`!
             let pass1_n_streams = if cce_scratch.is_cuda()
                 && !multi_s_chunk
                 && cap_elems >= 524_288
-                && cce_scratch.split_max().len_bytes() >= grp_len * 4 * 4
-                && distill_scratch.split_kl.len_bytes() >= grp_len * 4 * 4
+                && cce_scratch.split_max().len_bytes() >= grp_len * 4 * 2
+                && distill_scratch.split_kl.len_bytes() >= grp_len * 4 * 2
                 && self.kl_reduce_splits_f32.is_some()
+                && cap_elems / (2 * grp_len) >= 448
             {
-                if cap_elems / (4 * grp_len) >= 128 {
-                    4_usize
-                } else if cap_elems / (3 * grp_len) >= 128 {
-                    3_usize
-                } else if cap_elems / (2 * grp_len) >= 128 {
-                    2_usize
-                } else {
-                    1_usize
-                }
+                2_usize
             } else {
                 1_usize
             };
             let pass1_slot_cv = if pass1_n_streams >= 2 {
-                let raw = cap_elems / (pass1_n_streams * grp_len);
-                let aligned = (raw / 128) * 128;
-                if aligned >= 128 {
-                    aligned
-                } else {
-                    (raw & !3).max(4)
-                }
+                ((cap_elems / (pass1_n_streams * grp_len)) & !7).max(8)
             } else {
                 0
             };
@@ -563,193 +555,94 @@ impl<B: Backend> SharedDistillOps<B> {
             batch.dispatch_threads((grp_len, 1, 1), (grp_len.min(256), 1, 1))?;
             batch.barrier()?;
 
-            // Pass 2: 3-stream ping-pong on CUDA (`dH_t || dW_t || (Z_{t+1} + dlogits_{t+1})`)
-            // over 2 disjoint halves of `z_tile` to saturate all 188 SMs!
-            let pp_cv = if cce_scratch.is_cuda() && !multi_s_chunk && cap_elems >= 524_288 {
-                let raw = (cap_elems / 2) / grp_len;
-                let aligned = (raw / 128) * 128;
-                if aligned >= 128 {
-                    aligned
-                } else {
-                    (raw & !3).max(4)
-                }
-            } else {
-                0
-            };
-            let use_pingpong_pass2 = pp_cv > 0 && v_total > pp_cv;
+            // Pass 2 (`v0` outer, `s0` inner): keep FULL `eff_cv` (`3840` for S=256) so cuBLASLt
+            // hits peak TFLOPS, use 2D `uint4` vec8 + parallel sparse-sub dlogits (`8x` faster!),
+            // and overlap `dH || dW` concurrently on 2 streams without splitting `z_tile`!
+            let mut v0 = 0_usize;
+            while v0 < v_total {
+                let cv = (v_total - v0).min(eff_cv);
+                let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
+                let dw_tile_opt = match d_lm_head_f32 {
+                    Some(dw_buf) => Some(dw_buf.slice(v0 * d * 4, cv * d * 4)?),
+                    None => None,
+                };
 
-            if use_pingpong_pass2 {
-                let slot_bytes = grp_len * pp_cv * 2;
-                let num_tiles = v_total.div_ceil(pp_cv);
-                let h_chunk = hidden.slice(s_grp * d * 2, grp_len * d * 2)?;
-                let dh_chunk = d_hidden.slice(s_grp * d * 2, grp_len * d * 2)?;
-                let tid_chunk = teacher_ids.slice(s_grp * k * 4, grp_len * k * 4)?;
-                let tprob_chunk = teacher_probs.slice(s_grp * k * 4, grp_len * k * 4)?;
-                let wt_chunk = row_weights.slice(s_grp * 4, grp_len * 4)?;
-                let lse_chunk = cce_scratch.lse().slice(0, grp_len * 4)?;
-                let mass_chunk = distill_scratch.mass_acc.slice(0, grp_len * 4)?;
+                let mut s_rel = 0_usize;
+                while s_rel < grp_len {
+                    let cs = (grp_len - s_rel).min(eff_cs);
+                    let s0 = s_grp + s_rel;
+                    let h_chunk = hidden.slice(s0 * d * 2, cs * d * 2)?;
+                    let dh_chunk = d_hidden.slice(s0 * d * 2, cs * d * 2)?;
+                    let tid_chunk = teacher_ids.slice(s0 * k * 4, cs * k * 4)?;
+                    let tprob_chunk = teacher_probs.slice(s0 * k * 4, cs * k * 4)?;
+                    let wt_chunk = row_weights.slice(s0 * 4, cs * 4)?;
+                    let lse_chunk = cce_scratch.lse().slice(s_rel * 4, cs * 4)?;
+                    let mass_chunk = distill_scratch.mass_acc.slice(s_rel * 4, cs * 4)?;
+                    let z_view = cce_scratch.z_tile().slice(0, cs * cv * 2)?;
 
-                let encode_z_and_dlogits =
-                    |b: &mut B::Batch, tile_idx: usize, slot_idx: usize| -> Result<()> {
-                        let v0 = tile_idx * pp_cv;
-                        let cv = (v_total - v0).min(pp_cv);
-                        let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
-                        let z_view = cce_scratch
-                            .z_tile()
-                            .slice(slot_idx * slot_bytes, grp_len * cv * 2)?;
+                    if use_parallel_pass1 || !single_v_tile || multi_s_chunk {
                         train_ops.bf16_gemm_nt(
-                            b,
+                            batch,
                             B::reborrow(h_chunk),
-                            w_tile,
+                            B::reborrow(w_tile),
                             None,
                             cce_scratch.dummy_bias().view(),
                             B::reborrow(z_view),
-                            grp_len,
+                            cs,
                             cv,
                             d,
-                            true,
+                            cce_scratch.is_cuda(),
                         )?;
-                        let tp = DistillKlTileParams {
-                            rows: grp_len as u32,
-                            chunk_v: cv as u32,
-                            v_offset: v0 as u32,
-                            top_k: k as u32,
-                            temperature: params.temperature,
-                            softcap: params.softcap,
-                            is_first: 0,
-                            has_subspace_weights: has_subspace,
-                            scale_by_t2: scale_t2,
-                            renormalize_topk: 0,
-                            has_vocab_map: 0,
-                            vocab_map_len: 0,
-                        };
-                        b.set_kernel(&self.kl_dlogits_tile_bf16)?;
-                        b.set_buffer(0, z_view)?;
-                        b.set_buffer(1, B::reborrow(lse_chunk))?;
-                        b.set_buffer(2, B::reborrow(mass_chunk))?;
-                        b.set_buffer(3, B::reborrow(tid_chunk))?;
-                        b.set_buffer(4, B::reborrow(tprob_chunk))?;
-                        b.set_buffer(5, sub_buf.view())?;
-                        b.set_buffer(6, B::reborrow(wt_chunk))?;
-                        b.set_bytes(7, &tp)?;
-                        b.dispatch_threadgroups((1, grp_len, 1), (256, 1, 1))
+                        batch.barrier()?;
+                    }
+
+                    let tp = DistillKlTileParams {
+                        rows: cs as u32,
+                        chunk_v: cv as u32,
+                        v_offset: v0 as u32,
+                        top_k: k as u32,
+                        temperature: params.temperature,
+                        softcap: params.softcap,
+                        is_first: 0,
+                        has_subspace_weights: has_subspace,
+                        scale_by_t2: scale_t2,
+                        renormalize_topk: 0,
+                        has_vocab_map: 0,
+                        vocab_map_len: 0,
                     };
+                    if cce_scratch.is_cuda()
+                        && params.softcap <= 0.0
+                        && cv.is_multiple_of(8)
+                        && let (Some(k_base), Some(k_sub)) = (
+                            self.kl_dlogits_base_vec8_bf16.as_ref(),
+                            self.kl_dlogits_sparse_sub_bf16.as_ref(),
+                        )
+                    {
+                        let cv8 = cv / 8;
+                        batch.set_kernel(k_base)?;
+                        batch.set_buffer(0, B::reborrow(z_view))?;
+                        batch.set_buffer(1, lse_chunk)?;
+                        batch.set_buffer(2, B::reborrow(mass_chunk))?;
+                        batch.set_buffer(3, B::reborrow(wt_chunk))?;
+                        batch.set_bytes(4, &tp)?;
+                        batch.dispatch_threads((cv8, cs, 1), (cv8.min(256), 1, 1))?;
+                        batch.barrier()?;
 
-                encode_z_and_dlogits(batch, 0, 0)?;
-                batch.barrier()?;
-
-                for t in 0..num_tiles {
-                    let cur_slot = t & 1;
-                    let nxt_slot = (t + 1) & 1;
-                    let v0 = t * pp_cv;
-                    let cv = (v_total - v0).min(pp_cv);
-                    let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
-                    let z_cur = cce_scratch
-                        .z_tile()
-                        .slice(cur_slot * slot_bytes, grp_len * cv * 2)?;
-                    let dh_beta = if t == 0 && !params.accumulate_d_hidden {
-                        0.0
+                        batch.set_kernel(k_sub)?;
+                        batch.set_buffer(0, B::reborrow(z_view))?;
+                        batch.set_buffer(1, mass_chunk)?;
+                        batch.set_buffer(2, tid_chunk)?;
+                        batch.set_buffer(3, tprob_chunk)?;
+                        batch.set_buffer(4, sub_buf.view())?;
+                        batch.set_buffer(5, wt_chunk)?;
+                        batch.set_bytes(6, &tp)?;
+                        batch.dispatch_threadgroups((1, cs, 1), (128, 1, 1))?;
+                        batch.barrier()?;
                     } else {
-                        1.0
-                    };
-
-                    batch.parallel_branch_begin()?;
-                    train_ops.bf16_gemm_nn(
-                        batch,
-                        B::reborrow(z_cur),
-                        w_tile,
-                        B::reborrow(dh_chunk),
-                        grp_len,
-                        cv,
-                        d,
-                        1.0,
-                        dh_beta,
-                        false,
-                    )?;
-                    if let Some(dw_buf) = d_lm_head_f32 {
-                        batch.parallel_branch_next()?;
-                        let dw_tile = dw_buf.slice(v0 * d * 4, cv * d * 4)?;
-                        let dw_beta = if !accumulate_d_lm_head && s_grp == 0 {
-                            0.0
-                        } else {
-                            1.0
-                        };
-                        train_ops.bf16_gemm_tn_f32(
-                            batch,
-                            z_cur,
-                            B::reborrow(h_chunk),
-                            dw_tile,
-                            cv,
-                            grp_len,
-                            d,
-                            1.0,
-                            dw_beta,
-                            false,
-                        )?;
-                    }
-                    if t + 1 < num_tiles {
-                        batch.parallel_branch_next()?;
-                        encode_z_and_dlogits(batch, t + 1, nxt_slot)?;
-                    }
-                    batch.parallel_branch_join()?;
-                }
-            } else {
-                // Pass 2 (`v0` outer, `s0` inner): overwrite z_tile in-place with d_logits and
-                // project.
-                let mut v0 = 0_usize;
-                while v0 < v_total {
-                    let cv = (v_total - v0).min(eff_cv);
-                    let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
-                    let dw_tile_opt = match d_lm_head_f32 {
-                        Some(dw_buf) => Some(dw_buf.slice(v0 * d * 4, cv * d * 4)?),
-                        None => None,
-                    };
-
-                    let mut s_rel = 0_usize;
-                    while s_rel < grp_len {
-                        let cs = (grp_len - s_rel).min(eff_cs);
-                        let s0 = s_grp + s_rel;
-                        let h_chunk = hidden.slice(s0 * d * 2, cs * d * 2)?;
-                        let dh_chunk = d_hidden.slice(s0 * d * 2, cs * d * 2)?;
-                        let tid_chunk = teacher_ids.slice(s0 * k * 4, cs * k * 4)?;
-                        let tprob_chunk = teacher_probs.slice(s0 * k * 4, cs * k * 4)?;
-                        let wt_chunk = row_weights.slice(s0 * 4, cs * 4)?;
-                        let z_view = cce_scratch.z_tile().slice(0, cs * cv * 2)?;
-
-                        if use_parallel_pass1 || !single_v_tile || multi_s_chunk {
-                            train_ops.bf16_gemm_nt(
-                                batch,
-                                B::reborrow(h_chunk),
-                                B::reborrow(w_tile),
-                                None,
-                                cce_scratch.dummy_bias().view(),
-                                B::reborrow(z_view),
-                                cs,
-                                cv,
-                                d,
-                                cce_scratch.is_cuda(),
-                            )?;
-                            batch.barrier()?;
-                        }
-
-                        let tp = DistillKlTileParams {
-                            rows: cs as u32,
-                            chunk_v: cv as u32,
-                            v_offset: v0 as u32,
-                            top_k: k as u32,
-                            temperature: params.temperature,
-                            softcap: params.softcap,
-                            is_first: 0,
-                            has_subspace_weights: has_subspace,
-                            scale_by_t2: scale_t2,
-                            renormalize_topk: 0,
-                            has_vocab_map: 0,
-                            vocab_map_len: 0,
-                        };
                         batch.set_kernel(&self.kl_dlogits_tile_bf16)?;
                         batch.set_buffer(0, B::reborrow(z_view))?;
-                        batch.set_buffer(1, cce_scratch.lse().slice(s_rel * 4, cs * 4)?)?;
-                        batch.set_buffer(2, distill_scratch.mass_acc.slice(s_rel * 4, cs * 4)?)?;
+                        batch.set_buffer(1, lse_chunk)?;
+                        batch.set_buffer(2, mass_chunk)?;
                         batch.set_buffer(3, tid_chunk)?;
                         batch.set_buffer(4, tprob_chunk)?;
                         batch.set_buffer(5, sub_buf.view())?;
@@ -757,12 +650,49 @@ impl<B: Backend> SharedDistillOps<B> {
                         batch.set_bytes(7, &tp)?;
                         batch.dispatch_threadgroups((1, cs, 1), (256, 1, 1))?;
                         batch.barrier()?;
+                    }
 
-                        let dh_beta = if v0 == 0 && !params.accumulate_d_hidden {
+                    let dh_beta = if v0 == 0 && !params.accumulate_d_hidden {
+                        0.0
+                    } else {
+                        1.0
+                    };
+                    if cce_scratch.is_cuda()
+                        && let Some(dw_tile) = dw_tile_opt
+                    {
+                        let dw_beta = if !accumulate_d_lm_head && s_grp == 0 && s_rel == 0 {
                             0.0
                         } else {
                             1.0
                         };
+                        batch.parallel_branch_begin()?;
+                        train_ops.bf16_gemm_nn(
+                            batch,
+                            B::reborrow(z_view),
+                            B::reborrow(w_tile),
+                            dh_chunk,
+                            cs,
+                            cv,
+                            d,
+                            1.0,
+                            dh_beta,
+                            false,
+                        )?;
+                        batch.parallel_branch_next()?;
+                        train_ops.bf16_gemm_tn_f32(
+                            batch,
+                            z_view,
+                            h_chunk,
+                            B::reborrow(dw_tile),
+                            cv,
+                            cs,
+                            d,
+                            1.0,
+                            dw_beta,
+                            false,
+                        )?;
+                        batch.parallel_branch_join()?;
+                    } else {
                         train_ops.bf16_gemm_nn(
                             batch,
                             B::reborrow(z_view),
@@ -795,11 +725,11 @@ impl<B: Backend> SharedDistillOps<B> {
                             )?;
                         }
                         batch.barrier()?;
-
-                        s_rel += cs;
                     }
-                    v0 += cv;
+
+                    s_rel += cs;
                 }
+                v0 += cv;
             }
 
             s_grp += grp_len;

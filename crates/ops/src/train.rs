@@ -1332,9 +1332,9 @@ impl<B: Backend> SharedTrainOps<B> {
             enc.set_bytes(8, params)?;
             return enc.dispatch_threadgroups(
                 (
-                    1,
-                    (params.q_len as usize).div_ceil(64),
                     params.n_heads as usize,
+                    (params.q_len as usize).div_ceil(64),
+                    1,
                 ),
                 (128, 1, 1),
             );
@@ -1461,9 +1461,9 @@ impl<B: Backend> SharedTrainOps<B> {
             enc.set_bytes(8, params)?;
             return enc.dispatch_threadgroups(
                 (
-                    1,
-                    (params.kv_len as usize).div_ceil(64),
                     params.n_heads as usize,
+                    (params.kv_len as usize).div_ceil(64),
+                    1,
                 ),
                 (128, 1, 1),
             );
@@ -1488,9 +1488,9 @@ impl<B: Backend> SharedTrainOps<B> {
             enc.set_bytes(8, params)?;
             return enc.dispatch_threadgroups(
                 (
-                    1,
-                    (params.kv_len as usize).div_ceil(64),
                     params.kv_heads as usize,
+                    (params.kv_len as usize).div_ceil(64),
+                    1,
                 ),
                 (128, 1, 1),
             );
@@ -1644,13 +1644,13 @@ impl<B: Backend> SharedTrainOps<B> {
             enc.set_buffer(7, dk_f32)?;
             enc.set_buffer(8, dv_f32)?;
             enc.set_bytes(9, params)?;
-            let grid_z = if use_splith {
+            let grid_h = if use_splith {
                 params.n_heads as usize
             } else {
                 params.kv_heads as usize
             };
             enc.dispatch_threadgroups(
-                (1, (params.kv_len as usize).div_ceil(64), grid_z),
+                (grid_h, (params.kv_len as usize).div_ceil(64), 1),
                 (128, 1, 1),
             )?;
             enc.encoder_barrier()?;
@@ -2074,35 +2074,22 @@ impl<B: Backend> SharedTrainOps<B> {
             let grp_len = (s_total - s_grp).min(s_group_cap);
             let multi_s_chunk = grp_len > eff_cs;
 
-            // Pass 1: on CUDA with multi-stream branch support and >= 1 MiB scratch, fan out
-            // 3-4 concurrent cuBLASLt + online-LSE streams across disjoint vocab slices to
-            // saturate all 188 SMs within the fixed < 2 MiB scratch ceiling!
+            // Pass 1: on CUDA with >= 1 MiB scratch, run 2 concurrent cuBLASLt + online-LSE
+            // streams (keeping `slot_cv >= 480` so cuBLASLt never drops into low-TFLOPS skinny
+            // tiles while hiding `cce_lse_update` and doubling SM utilization!).
             let pass1_n_streams = if scratch.is_cuda
                 && !multi_s_chunk
                 && cap_elems >= 524_288
-                && scratch.split_max.len_bytes() >= grp_len * 4 * 4
+                && scratch.split_max.len_bytes() >= grp_len * 4 * 2
                 && self.cce_lse_reduce_splits_f32.is_some()
+                && cap_elems / (2 * grp_len) >= 448
             {
-                if cap_elems / (4 * grp_len) >= 128 {
-                    4_usize
-                } else if cap_elems / (3 * grp_len) >= 128 {
-                    3_usize
-                } else if cap_elems / (2 * grp_len) >= 128 {
-                    2_usize
-                } else {
-                    1_usize
-                }
+                2_usize
             } else {
                 1_usize
             };
             let pass1_slot_cv = if pass1_n_streams >= 2 {
-                let raw = cap_elems / (pass1_n_streams * grp_len);
-                let aligned = (raw / 128) * 128;
-                if aligned >= 128 {
-                    aligned
-                } else {
-                    (raw & !7).max(8)
-                }
+                ((cap_elems / (pass1_n_streams * grp_len)) & !7).max(8)
             } else {
                 0
             };
@@ -2274,210 +2261,113 @@ impl<B: Backend> SharedTrainOps<B> {
             batch.dispatch_threads((grp_len, 1, 1), (grp_len.min(256), 1, 1))?;
             batch.barrier()?;
 
-            // Pass 2: on CUDA with single `s0` chunk (`!multi_s_chunk`) and >= 2 vocab tiles,
-            // run 3-stream ping-pong (`dH_t || dW_t || (Z_{t+1} + dlogits_{t+1})`) across 2
-            // disjoint halves of `z_tile` to saturate all 188 SMs with zero extra VRAM!
-            let pp_cv = if scratch.is_cuda && !multi_s_chunk && cap_elems >= 524_288 {
-                let raw = (cap_elems / 2) / grp_len;
-                let aligned = (raw / 128) * 128;
-                if aligned >= 128 {
-                    aligned
+            // Pass 2 (`v0` outer, `s0` inner): keep FULL `eff_cv` (`960` for S=1024, `3840` for
+            // S=256) so cuBLASLt runs at peak TFLOPS and overlap `dH || dW` concurrently on 2
+            // streams (both read `z_tile` without splitting it!).
+            let mut v0 = 0_usize;
+            while v0 < v_total {
+                let cv = (v_total - v0).min(eff_cv);
+                let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
+                let dw_tile_opt = match d_lm_head_f32 {
+                    Some(dw_buf) => Some(dw_buf.slice(v0 * d * 4, cv * d * 4)?),
+                    None => None,
+                };
+                let dlogits_vec_mode: u32 = if scratch.is_cuda && cv.is_multiple_of(8) {
+                    2
+                } else if scratch.is_cuda && cv.is_multiple_of(4) {
+                    1
                 } else {
-                    (raw & !7).max(8)
-                }
-            } else {
-                0
-            };
-            let use_pingpong_pass2 = pp_cv > 0 && v_total > pp_cv;
+                    0
+                };
 
-            if use_pingpong_pass2 {
-                let slot_bytes = grp_len * pp_cv * 2;
-                let num_tiles = v_total.div_ceil(pp_cv);
-                let h_chunk = hidden.slice(s_grp * d * 2, grp_len * d * 2)?;
-                let dh_chunk = d_hidden.slice(s_grp * d * 2, grp_len * d * 2)?;
-                let tgt_chunk = targets.slice(s_grp * 4, grp_len * 4)?;
-                let wt_chunk = row_weights.slice(s_grp * 4, grp_len * 4)?;
-                let lse_chunk = scratch.lse.slice(0, grp_len * 4)?;
+                let mut s_rel = 0_usize;
+                while s_rel < grp_len {
+                    let cs = (grp_len - s_rel).min(eff_cs);
+                    let s0 = s_grp + s_rel;
+                    let h_chunk = hidden.slice(s0 * d * 2, cs * d * 2)?;
+                    let dh_chunk = d_hidden.slice(s0 * d * 2, cs * d * 2)?;
+                    let tgt_chunk = targets.slice(s0 * 4, cs * 4)?;
+                    let wt_chunk = row_weights.slice(s0 * 4, cs * 4)?;
+                    let lse_chunk = scratch.lse.slice(s_rel * 4, cs * 4)?;
+                    let z_view = scratch.z_tile.slice(0, cs * cv * 2)?;
 
-                let encode_z_and_dlogits =
-                    |b: &mut B::Batch, tile_idx: usize, slot_idx: usize| -> Result<()> {
-                        let v0 = tile_idx * pp_cv;
-                        let cv = (v_total - v0).min(pp_cv);
-                        let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
-                        let z_view = scratch
-                            .z_tile
-                            .slice(slot_idx * slot_bytes, grp_len * cv * 2)?;
+                    if use_parallel_pass1 || !single_v_tile || multi_s_chunk {
                         self.bf16_gemm_nt(
-                            b,
+                            batch,
                             B::reborrow(h_chunk),
-                            w_tile,
+                            B::reborrow(w_tile),
                             None,
                             scratch.dummy_bias.view(),
                             B::reborrow(z_view),
-                            grp_len,
+                            cs,
                             cv,
                             d,
-                            true,
+                            scratch.is_cuda,
                         )?;
-                        let dlogits_vec_mode: u32 = if cv.is_multiple_of(8) {
-                            2
-                        } else if cv.is_multiple_of(4) {
-                            1
-                        } else {
-                            0
-                        };
-                        let tp = CceTileParams {
-                            rows: grp_len as u32,
-                            chunk_v: cv as u32,
-                            v_offset: v0 as u32,
-                            mode: params.mode as u32,
-                            softcap: params.softcap,
-                            temperature: params.temperature,
-                            is_first: 0,
-                            _pad: dlogits_vec_mode,
-                        };
-                        b.set_kernel(&self.cce_dlogits_tile_bf16)?;
-                        b.set_buffer(0, z_view)?;
-                        b.set_buffer(1, B::reborrow(lse_chunk))?;
-                        b.set_buffer(2, B::reborrow(tgt_chunk))?;
-                        b.set_buffer(3, B::reborrow(wt_chunk))?;
-                        b.set_bytes(4, &tp)?;
-                        let dx_grid = match dlogits_vec_mode {
-                            2 => cv / 8,
-                            1 => cv / 4,
-                            _ => cv,
-                        };
-                        b.dispatch_threads((dx_grid, grp_len, 1), (dx_grid.min(256), 1, 1))
+                        batch.barrier()?;
+                    }
+
+                    let tp = CceTileParams {
+                        rows: cs as u32,
+                        chunk_v: cv as u32,
+                        v_offset: v0 as u32,
+                        mode: params.mode as u32,
+                        softcap: params.softcap,
+                        temperature: params.temperature,
+                        is_first: 0,
+                        _pad: dlogits_vec_mode,
                     };
+                    batch.set_kernel(&self.cce_dlogits_tile_bf16)?;
+                    batch.set_buffer(0, B::reborrow(z_view))?;
+                    batch.set_buffer(1, lse_chunk)?;
+                    batch.set_buffer(2, tgt_chunk)?;
+                    batch.set_buffer(3, wt_chunk)?;
+                    batch.set_bytes(4, &tp)?;
+                    let dx_grid = match dlogits_vec_mode {
+                        2 => cv / 8,
+                        1 => cv / 4,
+                        _ => cv,
+                    };
+                    batch.dispatch_threads((dx_grid, cs, 1), (dx_grid.min(256), 1, 1))?;
+                    batch.barrier()?;
 
-                // Prologue: prepare tile 0 into slot 0.
-                encode_z_and_dlogits(batch, 0, 0)?;
-                batch.barrier()?;
-
-                for t in 0..num_tiles {
-                    let cur_slot = t & 1;
-                    let nxt_slot = (t + 1) & 1;
-                    let v0 = t * pp_cv;
-                    let cv = (v_total - v0).min(pp_cv);
-                    let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
-                    let z_cur = scratch
-                        .z_tile
-                        .slice(cur_slot * slot_bytes, grp_len * cv * 2)?;
-                    let dh_beta = if t == 0 { 0.0 } else { 1.0 };
-
-                    batch.parallel_branch_begin()?;
-                    // Branch 0: dH += dZ_t @ W_t
-                    self.bf16_gemm_nn(
-                        batch,
-                        B::reborrow(z_cur),
-                        w_tile,
-                        B::reborrow(dh_chunk),
-                        grp_len,
-                        cv,
-                        d,
-                        1.0,
-                        dh_beta,
-                        false,
-                    )?;
-                    // Branch 1: dW_t = dZ_t^T @ H (beta = 0.0 on fresh first group!)
-                    if let Some(dw_buf) = d_lm_head_f32 {
-                        batch.parallel_branch_next()?;
-                        let dw_tile = dw_buf.slice(v0 * d * 4, cv * d * 4)?;
-                        let dw_beta = if !accumulate_d_lm_head && s_grp == 0 {
+                    let dh_beta = if v0 == 0 { 0.0 } else { 1.0 };
+                    if scratch.is_cuda
+                        && let Some(dw_tile) = dw_tile_opt
+                    {
+                        let dw_beta = if !accumulate_d_lm_head && s_grp == 0 && s_rel == 0 {
                             0.0
                         } else {
                             1.0
                         };
+                        batch.parallel_branch_begin()?;
+                        self.bf16_gemm_nn(
+                            batch,
+                            B::reborrow(z_view),
+                            B::reborrow(w_tile),
+                            dh_chunk,
+                            cs,
+                            cv,
+                            d,
+                            1.0,
+                            dh_beta,
+                            false,
+                        )?;
+                        batch.parallel_branch_next()?;
                         self.bf16_gemm_tn_f32(
                             batch,
-                            z_cur,
-                            B::reborrow(h_chunk),
-                            dw_tile,
+                            z_view,
+                            h_chunk,
+                            B::reborrow(dw_tile),
                             cv,
-                            grp_len,
+                            cs,
                             d,
                             1.0,
                             dw_beta,
                             false,
                         )?;
-                    }
-                    // Branch 2: overlap Z_{t+1} + dlogits_{t+1} into disjoint ping-pong slot!
-                    if t + 1 < num_tiles {
-                        batch.parallel_branch_next()?;
-                        encode_z_and_dlogits(batch, t + 1, nxt_slot)?;
-                    }
-                    batch.parallel_branch_join()?;
-                }
-            } else {
-                // Standard sequential Pass 2 (`v0` outer, `s0` inner).
-                let mut v0 = 0_usize;
-                while v0 < v_total {
-                    let cv = (v_total - v0).min(eff_cv);
-                    let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
-                    let dw_tile_opt = match d_lm_head_f32 {
-                        Some(dw_buf) => Some(dw_buf.slice(v0 * d * 4, cv * d * 4)?),
-                        None => None,
-                    };
-                    let dlogits_vec_mode: u32 = if scratch.is_cuda && cv.is_multiple_of(8) {
-                        2
-                    } else if scratch.is_cuda && cv.is_multiple_of(4) {
-                        1
+                        batch.parallel_branch_join()?;
                     } else {
-                        0
-                    };
-
-                    let mut s_rel = 0_usize;
-                    while s_rel < grp_len {
-                        let cs = (grp_len - s_rel).min(eff_cs);
-                        let s0 = s_grp + s_rel;
-                        let h_chunk = hidden.slice(s0 * d * 2, cs * d * 2)?;
-                        let dh_chunk = d_hidden.slice(s0 * d * 2, cs * d * 2)?;
-                        let tgt_chunk = targets.slice(s0 * 4, cs * 4)?;
-                        let wt_chunk = row_weights.slice(s0 * 4, cs * 4)?;
-                        let lse_chunk = scratch.lse.slice(s_rel * 4, cs * 4)?;
-                        let z_view = scratch.z_tile.slice(0, cs * cv * 2)?;
-
-                        if use_parallel_pass1 || !single_v_tile || multi_s_chunk {
-                            self.bf16_gemm_nt(
-                                batch,
-                                B::reborrow(h_chunk),
-                                B::reborrow(w_tile),
-                                None,
-                                scratch.dummy_bias.view(),
-                                B::reborrow(z_view),
-                                cs,
-                                cv,
-                                d,
-                                scratch.is_cuda,
-                            )?;
-                            batch.barrier()?;
-                        }
-
-                        let tp = CceTileParams {
-                            rows: cs as u32,
-                            chunk_v: cv as u32,
-                            v_offset: v0 as u32,
-                            mode: params.mode as u32,
-                            softcap: params.softcap,
-                            temperature: params.temperature,
-                            is_first: 0,
-                            _pad: dlogits_vec_mode,
-                        };
-                        batch.set_kernel(&self.cce_dlogits_tile_bf16)?;
-                        batch.set_buffer(0, B::reborrow(z_view))?;
-                        batch.set_buffer(1, lse_chunk)?;
-                        batch.set_buffer(2, tgt_chunk)?;
-                        batch.set_buffer(3, wt_chunk)?;
-                        batch.set_bytes(4, &tp)?;
-                        let dx_grid = match dlogits_vec_mode {
-                            2 => cv / 8,
-                            1 => cv / 4,
-                            _ => cv,
-                        };
-                        batch.dispatch_threads((dx_grid, cs, 1), (dx_grid.min(256), 1, 1))?;
-                        batch.barrier()?;
-
-                        let dh_beta = if v0 == 0 { 0.0 } else { 1.0 };
                         self.bf16_gemm_nn(
                             batch,
                             B::reborrow(z_view),
@@ -2510,11 +2400,11 @@ impl<B: Backend> SharedTrainOps<B> {
                             )?;
                         }
                         batch.barrier()?;
-
-                        s_rel += cs;
                     }
-                    v0 += cv;
+
+                    s_rel += cs;
                 }
+                v0 += cv;
             }
 
             s_grp += grp_len;

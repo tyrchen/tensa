@@ -3609,6 +3609,10 @@ static __device__ __forceinline__ float train_fa2_exp2f(float x) {
     return r;
 }
 
+static __device__ __forceinline__ void train_red_add_f32(float* addr, float val) {
+    asm volatile("red.global.add.f32 [%0], %1;" :: "l"(addr), "f"(val) : "memory");
+}
+
 template <uint ROWS, uint MAX_D, uint D_PAD, uint THREADS>
 static __device__ __forceinline__ void train_fa2_load_tile_async(
     ushort* smem,
@@ -3940,7 +3944,7 @@ static __device__ __forceinline__ void train_sdpa_bwd_dq_fa2_impl(
     constexpr float LN2 = 0.6931471805599453f;
 
     const uint num_q_blocks = (p.q_len + BQ - 1u) / BQ;
-    const uint h = tgid.z;
+    const uint h = tgid.x;
     if (tgid.y >= num_q_blocks || h >= p.n_heads) return;
     // Launch longest causal/sliding blocks first to eliminate tail-wave imbalance on 188 SMs.
     const uint q_blk = (p.mask_mode == 1u || p.mask_mode == 2u) ? (num_q_blocks - 1u - tgid.y) : tgid.y;
@@ -4302,8 +4306,8 @@ static __device__ __forceinline__ void train_sdpa_bwd_dkv_fa2_impl(
 
     const uint k_start = tgid.y * BK;
     const uint gqa = p.n_heads / p.kv_heads;
-    const uint kvh = SPLIT_H ? (tgid.z / gqa) : tgid.z;
-    if (k_start >= p.kv_len || (SPLIT_H ? (tgid.z >= p.n_heads) : (kvh >= p.kv_heads))) return;
+    const uint kvh = SPLIT_H ? (tgid.x / gqa) : tgid.x;
+    if (k_start >= p.kv_len || (SPLIT_H ? (tgid.x >= p.n_heads) : (kvh >= p.kv_heads))) return;
 
     const uint tid = thread_index_in_threadgroup();
     const uint warp_id = tid >> 5;  // 0..3 -> 16 KV rows each (64 KV rows per CTA)
@@ -4384,8 +4388,8 @@ static __device__ __forceinline__ void train_sdpa_bwd_dkv_fa2_impl(
         dv_acc[nt][0] = 0.0f; dv_acc[nt][1] = 0.0f; dv_acc[nt][2] = 0.0f; dv_acc[nt][3] = 0.0f;
     }
 
-    const uint h_start = SPLIT_H ? tgid.z : (kvh * gqa);
-    const uint h_end = SPLIT_H ? (tgid.z + 1u) : (h_start + gqa);
+    const uint h_start = SPLIT_H ? tgid.x : (kvh * gqa);
+    const uint h_end = SPLIT_H ? (tgid.x + 1u) : (h_start + gqa);
     for (uint h = h_start; h < h_end; ++h) {
         const ulong q_head_off = static_cast<ulong>(h) * hd;
         const bool vec8_q = ((hd & 7u) == 0u)
@@ -4544,8 +4548,8 @@ static __device__ __forceinline__ void train_sdpa_bwd_dkv_fa2_impl(
             float* dkr = dk_base + static_cast<ulong>(gk0) * kv_inner;
             float* dvr = dv_base + static_cast<ulong>(gk0) * kv_inner;
             if constexpr (SPLIT_H) {
-                if (gd0 < hd) { atomicAdd(dkr + gd0, dk_acc[nt][0] * p.scale); atomicAdd(dvr + gd0, dv_acc[nt][0]); }
-                if (gd1 < hd) { atomicAdd(dkr + gd1, dk_acc[nt][1] * p.scale); atomicAdd(dvr + gd1, dv_acc[nt][1]); }
+                if (gd0 < hd) { train_red_add_f32(dkr + gd0, dk_acc[nt][0] * p.scale); train_red_add_f32(dvr + gd0, dv_acc[nt][0]); }
+                if (gd1 < hd) { train_red_add_f32(dkr + gd1, dk_acc[nt][1] * p.scale); train_red_add_f32(dvr + gd1, dv_acc[nt][1]); }
             } else {
                 if (gd0 < hd) {
                     float k0 = dk_acc[nt][0] * p.scale;
@@ -4565,8 +4569,8 @@ static __device__ __forceinline__ void train_sdpa_bwd_dkv_fa2_impl(
             float* dkr = dk_base + static_cast<ulong>(gk1) * kv_inner;
             float* dvr = dv_base + static_cast<ulong>(gk1) * kv_inner;
             if constexpr (SPLIT_H) {
-                if (gd0 < hd) { atomicAdd(dkr + gd0, dk_acc[nt][2] * p.scale); atomicAdd(dvr + gd0, dv_acc[nt][2]); }
-                if (gd1 < hd) { atomicAdd(dkr + gd1, dk_acc[nt][3] * p.scale); atomicAdd(dvr + gd1, dv_acc[nt][3]); }
+                if (gd0 < hd) { train_red_add_f32(dkr + gd0, dk_acc[nt][2] * p.scale); train_red_add_f32(dvr + gd0, dv_acc[nt][2]); }
+                if (gd1 < hd) { train_red_add_f32(dkr + gd1, dk_acc[nt][3] * p.scale); train_red_add_f32(dvr + gd1, dv_acc[nt][3]); }
             } else {
                 if (gd0 < hd) {
                     float k2 = dk_acc[nt][2] * p.scale;
@@ -4617,8 +4621,8 @@ static __device__ __forceinline__ void train_sdpa_bwd_fused_fa2_impl(
 
     const uint k_start = tgid.y * BK;
     const uint gqa = p.n_heads / p.kv_heads;
-    const uint kvh = SPLIT_H ? (tgid.z / gqa) : tgid.z;
-    if (k_start >= p.kv_len || (SPLIT_H ? (tgid.z >= p.n_heads) : (kvh >= p.kv_heads))) return;
+    const uint kvh = SPLIT_H ? (tgid.x / gqa) : tgid.x;
+    if (k_start >= p.kv_len || (SPLIT_H ? (tgid.x >= p.n_heads) : (kvh >= p.kv_heads))) return;
 
     const uint tid = thread_index_in_threadgroup();
     const uint warp_id = tid >> 5;
@@ -4709,8 +4713,8 @@ static __device__ __forceinline__ void train_sdpa_bwd_fused_fa2_impl(
     const uint dq_d_base = (warp_id & 1u) * (MAX_D >> 1);
     const ushort* sK_warp = sK + (warp_id * 16u + ldm_r16) * D_PAD + ldm4_c8;
 
-    const uint h_start = SPLIT_H ? tgid.z : (kvh * gqa);
-    const uint h_end = SPLIT_H ? (tgid.z + 1u) : (h_start + gqa);
+    const uint h_start = SPLIT_H ? tgid.x : (kvh * gqa);
+    const uint h_end = SPLIT_H ? (tgid.x + 1u) : (h_start + gqa);
     for (uint h = h_start; h < h_end; ++h) {
         if (num_q_steps == 0u) continue;
         const ulong q_head_off = static_cast<ulong>(h) * hd;
@@ -4906,13 +4910,13 @@ static __device__ __forceinline__ void train_sdpa_bwd_fused_fa2_impl(
                 const uint gd1 = gd0 + 1u;
                 if (dq_gq0 < q_hi_blk) {
                     float* dqr = dq_base + static_cast<ulong>(dq_gq0) * q_inner;
-                    if (gd0 < hd) atomicAdd(dqr + gd0, dq_acc[nt][0] * p.scale);
-                    if (gd1 < hd) atomicAdd(dqr + gd1, dq_acc[nt][1] * p.scale);
+                    if (gd0 < hd) train_red_add_f32(dqr + gd0, dq_acc[nt][0] * p.scale);
+                    if (gd1 < hd) train_red_add_f32(dqr + gd1, dq_acc[nt][1] * p.scale);
                 }
                 if (dq_gq1 < q_hi_blk) {
                     float* dqr = dq_base + static_cast<ulong>(dq_gq1) * q_inner;
-                    if (gd0 < hd) atomicAdd(dqr + gd0, dq_acc[nt][2] * p.scale);
-                    if (gd1 < hd) atomicAdd(dqr + gd1, dq_acc[nt][3] * p.scale);
+                    if (gd0 < hd) train_red_add_f32(dqr + gd0, dq_acc[nt][2] * p.scale);
+                    if (gd1 < hd) train_red_add_f32(dqr + gd1, dq_acc[nt][3] * p.scale);
                 }
             }
         }
@@ -4931,8 +4935,8 @@ static __device__ __forceinline__ void train_sdpa_bwd_fused_fa2_impl(
             float* dkr = dk_base + static_cast<ulong>(gk0) * kv_inner;
             float* dvr = dv_base + static_cast<ulong>(gk0) * kv_inner;
             if constexpr (SPLIT_H) {
-                if (gd0 < hd) { atomicAdd(dkr + gd0, dk_acc[nt][0] * p.scale); atomicAdd(dvr + gd0, dv_acc[nt][0]); }
-                if (gd1 < hd) { atomicAdd(dkr + gd1, dk_acc[nt][1] * p.scale); atomicAdd(dvr + gd1, dv_acc[nt][1]); }
+                if (gd0 < hd) { train_red_add_f32(dkr + gd0, dk_acc[nt][0] * p.scale); train_red_add_f32(dvr + gd0, dv_acc[nt][0]); }
+                if (gd1 < hd) { train_red_add_f32(dkr + gd1, dk_acc[nt][1] * p.scale); train_red_add_f32(dvr + gd1, dv_acc[nt][1]); }
             } else {
                 if (gd0 < hd) {
                     float k0 = dk_acc[nt][0] * p.scale;
@@ -4952,8 +4956,8 @@ static __device__ __forceinline__ void train_sdpa_bwd_fused_fa2_impl(
             float* dkr = dk_base + static_cast<ulong>(gk1) * kv_inner;
             float* dvr = dv_base + static_cast<ulong>(gk1) * kv_inner;
             if constexpr (SPLIT_H) {
-                if (gd0 < hd) { atomicAdd(dkr + gd0, dk_acc[nt][2] * p.scale); atomicAdd(dvr + gd0, dv_acc[nt][2]); }
-                if (gd1 < hd) { atomicAdd(dkr + gd1, dk_acc[nt][3] * p.scale); atomicAdd(dvr + gd1, dv_acc[nt][3]); }
+                if (gd0 < hd) { train_red_add_f32(dkr + gd0, dk_acc[nt][2] * p.scale); train_red_add_f32(dvr + gd0, dv_acc[nt][2]); }
+                if (gd1 < hd) { train_red_add_f32(dkr + gd1, dk_acc[nt][3] * p.scale); train_red_add_f32(dvr + gd1, dv_acc[nt][3]); }
             } else {
                 if (gd0 < hd) {
                     float k2 = dk_acc[nt][2] * p.scale;

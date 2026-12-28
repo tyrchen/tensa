@@ -27,9 +27,9 @@ use tensa_core::{
 /// up to 4 concurrent streams / CUDA Graph branches to execute split-K cuBLASLt GEMMs in parallel
 /// without racing on shared workspace memory.
 const CUBLASLT_WORKSPACE_SLOTS: usize = 4;
-const CUBLASLT_WORKSPACE_BYTES: usize = 16 * 1024 * 1024;
+const CUBLASLT_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum top-K heuristic tactics evaluated during one-time shape autotuning.
-const AUTOTUNE_TOP_K: usize = 8;
+const AUTOTUNE_TOP_K: usize = 16;
 /// Maximum temporary device slab size (256 MiB) allocated during one-time tactic benchmarking.
 const AUTOTUNE_MAX_SLAB_BYTES: usize = 256 * 1024 * 1024;
 
@@ -1188,6 +1188,8 @@ impl CublasLtFp8 {
                                                 {
                                                     continue;
                                                 }
+                                                let (tune_ws_ptr, tune_ws_bytes) =
+                                                    self.workspace_slice(ws_slot);
                                                 let warm = sys::cublasLtMatmul(
                                                     self.handle,
                                                     matmul_desc,
@@ -1202,8 +1204,8 @@ impl CublasLtFp8 {
                                                     tmp_d as *mut c_void,
                                                     d_desc,
                                                     &raw const c.algo,
-                                                    self.workspace_ptr as *mut c_void,
-                                                    self.workspace_bytes,
+                                                    tune_ws_ptr,
+                                                    tune_ws_bytes,
                                                     stream.cu_stream().cast(),
                                                 );
                                                 if warm
@@ -1229,8 +1231,8 @@ impl CublasLtFp8 {
                                                         tmp_d as *mut c_void,
                                                         d_desc,
                                                         &raw const c.algo,
-                                                        self.workspace_ptr as *mut c_void,
-                                                        self.workspace_bytes,
+                                                        tune_ws_ptr,
+                                                        tune_ws_bytes,
                                                         stream.cu_stream().cast(),
                                                     );
                                                     if s != sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {

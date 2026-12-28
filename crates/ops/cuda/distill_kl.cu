@@ -712,3 +712,120 @@ TENSA_KERNEL_BOUNDS(256, 4) distill_kl_reduce_splits_f32(
     kl_acc[r] = tot_kl;
     mass_acc[r] = tot_mass;
 }
+
+// 2D `uint4` (8 BF16/thread) zero-barrier dense probability gradient sweep for `softcap <= 0`:
+// `z_tile[r, j] = rw * grad_t_mult * mass * exp(z_tile[r, j] * inv_t - lse[r])`.
+// Paired with `distill_kl_dlogits_sparse_sub_bf16` to eliminate `O(K^2)` `tid == 0` serialization!
+TENSA_KERNEL_BOUNDS(256, 4) distill_kl_dlogits_base_vec8_bf16(
+    TENSA_GRID_PARAM,
+    bf16_t* __restrict__ z_tile,
+    const float* __restrict__ lse,
+    const float* __restrict__ mass_acc,
+    const float* __restrict__ row_weights,
+    const DistillKlTileParams p
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint j8 = gid.x;
+    const uint r = gid.y;
+    const uint j0 = j8 << 3;
+    if (r >= p.rows || j0 >= p.chunk_v) return;
+
+    const ulong base = static_cast<ulong>(r) * p.chunk_v;
+    uint4* z8 = reinterpret_cast<uint4*>(z_tile + base);
+    const float rw = __ldg(row_weights + r);
+    const float mass = __ldg(mass_acc + r);
+    if (rw == 0.0f || mass <= 0.0f) {
+        z8[j8] = make_uint4(0u, 0u, 0u, 0u);
+        return;
+    }
+
+    const float inv_t = 1.0f / p.temperature;
+    const float grad_t_mult = (p.scale_by_t2 != 0u) ? p.temperature : inv_t;
+    const float scale_mass = rw * grad_t_mult * mass;
+    const float lse_r = __ldg(lse + r);
+    const uint4 pk = z8[j8];
+    auto proc2 = [&](uint u) -> uint {
+        const float d0 = scale_mass * __expf(bf16_to_f32(static_cast<ushort>(u & 0xFFFFu)) * inv_t - lse_r);
+        const float d1 = scale_mass * __expf(bf16_to_f32(static_cast<ushort>(u >> 16)) * inv_t - lse_r);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        return tensa_f32x2_to_bf16x2(d0, d1);
+#else
+        return tensa_pack_bf16x2(f32_to_bf16(d0), f32_to_bf16(d1));
+#endif
+    };
+    uint4 out;
+    out.x = proc2(pk.x);
+    out.y = proc2(pk.y);
+    out.z = proc2(pk.z);
+    out.w = proc2(pk.w);
+    z8[j8] = out;
+}
+
+// Fully-parallel sparse teacher subtraction pass (`softcap <= 0`): subtracts `rw * grad_t_mult * sw * pt`
+// at only the `K <= 128` teacher hits falling inside `[v_offset, v_offset + chunk_v)`, with
+// parallel deduplication for duplicate mapped token IDs and zero `tid == 0` serial bottleneck.
+TENSA_KERNEL_BOUNDS(128, 4) distill_kl_dlogits_sparse_sub_bf16(
+    TENSA_GRID_PARAM,
+    bf16_t* __restrict__ z_tile,
+    const float* __restrict__ mass_acc,
+    const uint* __restrict__ teacher_ids,
+    const float* __restrict__ teacher_probs,
+    const float* __restrict__ subspace_weights,
+    const float* __restrict__ row_weights,
+    const DistillKlTileParams p
+) {
+    const uint r = threadgroup_position_in_grid().y;
+    if (r >= p.rows) return;
+    const float rw = __ldg(row_weights + r);
+    const float mass = __ldg(mass_acc + r);
+    if (rw == 0.0f || mass <= 0.0f) return;
+
+    const uint tid = thread_index_in_threadgroup();
+    const uint k_lim = (p.top_k < DISTILL_MAX_TOP_K_CU) ? p.top_k : DISTILL_MAX_TOP_K_CU;
+    const ulong t_base = static_cast<ulong>(r) * p.top_k;
+
+    bool is_hit = false;
+    uint my_col = 0xFFFFFFFFu;
+    float my_wpt = 0.0f;
+    if (tid < k_lim) {
+        const uint id = __ldg(teacher_ids + t_base + tid);
+        if (id != 0xFFFFFFFFu && id >= p.v_offset && id < p.v_offset + p.chunk_v) {
+            const float pt = __ldg(teacher_probs + t_base + tid);
+            if (pt > 0.0f) {
+                const float sw = (p.has_subspace_weights != 0u) ? __ldg(subspace_weights + id) : 1.0f;
+                is_hit = true;
+                my_col = id - p.v_offset;
+                my_wpt = sw * pt;
+            }
+        }
+    }
+
+    __shared__ uint sh_col[DISTILL_MAX_TOP_K_CU];
+    __shared__ float sh_wpt[DISTILL_MAX_TOP_K_CU];
+    __shared__ uint sh_any;
+    if (tid == 0u) sh_any = 0u;
+    const uint warp_mask = __ballot_sync(TENSA_FULL_MASK, is_hit);
+    if (tid < DISTILL_MAX_TOP_K_CU) {
+        sh_col[tid] = my_col;
+        sh_wpt[tid] = my_wpt;
+    }
+    if ((tid & 31u) == 0u && warp_mask != 0u) {
+        atomicOr(&sh_any, warp_mask);
+    }
+    __syncthreads();
+    if (sh_any == 0u || !is_hit) return;
+
+    // Parallel deduplication: only the smallest `tid` owning `my_col` performs the write.
+    float total_wpt = my_wpt;
+    for (uint j = 0u; j < k_lim; ++j) {
+        if (j != tid && sh_col[j] == my_col) {
+            if (j < tid) return;
+            total_wpt += sh_wpt[j];
+        }
+    }
+    const float inv_t = 1.0f / p.temperature;
+    const float grad_t_mult = (p.scale_by_t2 != 0u) ? p.temperature : inv_t;
+    const ulong idx = static_cast<ulong>(r) * p.chunk_v + my_col;
+    const float cur = bf16_to_f32(z_tile[idx]);
+    z_tile[idx] = f32_to_bf16(cur - rw * grad_t_mult * total_wpt);
+}

@@ -2139,7 +2139,9 @@ fn run_suite<B: Backend + TrainBackend>(
             b.barrier()?;
             train_ops.add_scaled_bf16(b, proj_o.view(), mlp_o.view(), mlp_o.view(), 1.0, s * d)?;
             b.barrier()?;
-            // Backward: concurrent dX || dW streams + single-pass 5-GEMM FA2 backward
+            // Backward Region A: overlap full MLP + Attn-O activation chain (Branch 0) against
+            // `dw_dn -> Zero-Sync AdamW(dw_dn)` (Branch 1), hiding the entire 204 us HBM-bound
+            // AdamW step completely behind compute-bound backward GEMMs!
             b.parallel_branch_begin()?;
             train_ops.bf16_gemm_nn(
                 b,
@@ -2149,6 +2151,49 @@ fn run_suite<B: Backend + TrainBackend>(
                 s,
                 d,
                 inter,
+                1.0,
+                0.0,
+                false,
+            )?;
+            b.barrier()?;
+            train_ops.swiglu_split_bwd_bf16(b, gu.view(), d_swi.view(), d_gu.view(), s, inter)?;
+            b.barrier()?;
+            train_ops.bf16_gemm_nn(
+                b,
+                d_gu.view(),
+                w_gu.view(),
+                d_norm2.view(),
+                s,
+                inter * 2,
+                d,
+                1.0,
+                0.0,
+                false,
+            )?;
+            b.barrier()?;
+            train_ops.rmsnorm_bwd_bf16(
+                b,
+                proj_o.view(),
+                w_norm1.view(),
+                d_norm2.view(),
+                d_norm2.view(),
+                s,
+                d,
+                true,
+                1e-6,
+                0.0,
+            )?;
+            b.barrier()?;
+            train_ops.add_scaled_bf16(b, d_norm2.view(), dy.view(), d_norm2.view(), 1.0, s * d)?;
+            b.barrier()?;
+            train_ops.bf16_gemm_nn(
+                b,
+                d_norm2.view(),
+                w_o.view(),
+                d_attn_o.view(),
+                s,
+                d,
+                d,
                 1.0,
                 0.0,
                 false,
@@ -2166,21 +2211,43 @@ fn run_suite<B: Backend + TrainBackend>(
                 0.0,
                 false,
             )?;
-            b.parallel_branch_join()?;
-            train_ops.swiglu_split_bwd_bf16(b, gu.view(), d_swi.view(), d_gu.view(), s, inter)?;
             b.barrier()?;
-            b.parallel_branch_begin()?;
-            train_ops.bf16_gemm_nn(
+            optim_ops.advance_adamw_step_guarded_f32(
                 b,
-                d_gu.view(),
-                w_gu.view(),
-                d_norm2.view(),
-                s,
-                inter * 2,
-                d,
-                1.0,
-                0.0,
-                false,
+                ctrl.view(),
+                step_buf.view(),
+                0.9,
+                0.999,
+            )?;
+            b.barrier()?;
+            optim_ops.adamw_fp32_guarded_f32(
+                b,
+                p_f32.view(),
+                dw_dn.view(),
+                m_f32.view(),
+                v_f32.view(),
+                ctrl.view(),
+                &adamw_p,
+            )?;
+            b.parallel_branch_join()?;
+
+            // Backward Region B: overlap single-pass 5-GEMM FA2 backward (`sdpa_bwd`) against
+            // `dw_gu` AND `dw_o` concurrently across 3 streams!
+            b.parallel_branch_begin()?;
+            train_ops.sdpa_bwd_bf16(
+                b,
+                q.view(),
+                k.view(),
+                v.view(),
+                attn_o.view(),
+                d_attn_o.view(),
+                d_q.view(),
+                Some(d_q_f32.view()),
+                lse.view(),
+                delta.view(),
+                d_k.view(),
+                d_v.view(),
+                &bwd_sdpa,
             )?;
             b.parallel_branch_next()?;
             train_ops.bf16_gemm_tn_f32(
@@ -2191,35 +2258,6 @@ fn run_suite<B: Backend + TrainBackend>(
                 d,
                 s,
                 inter * 2,
-                1.0,
-                0.0,
-                false,
-            )?;
-            b.parallel_branch_join()?;
-            train_ops.rmsnorm_bwd_bf16(
-                b,
-                proj_o.view(),
-                w_norm1.view(),
-                d_norm2.view(),
-                d_norm2.view(),
-                s,
-                d,
-                true,
-                1e-6,
-                0.0,
-            )?;
-            b.barrier()?;
-            train_ops.add_scaled_bf16(b, d_norm2.view(), dy.view(), d_norm2.view(), 1.0, s * d)?;
-            b.barrier()?;
-            b.parallel_branch_begin()?;
-            train_ops.bf16_gemm_nn(
-                b,
-                d_norm2.view(),
-                w_o.view(),
-                d_attn_o.view(),
-                s,
-                d,
-                d,
                 1.0,
                 0.0,
                 false,
@@ -2238,23 +2276,8 @@ fn run_suite<B: Backend + TrainBackend>(
                 false,
             )?;
             b.parallel_branch_join()?;
-            train_ops.sdpa_bwd_bf16(
-                b,
-                q.view(),
-                k.view(),
-                v.view(),
-                attn_o.view(),
-                d_attn_o.view(),
-                d_q.view(),
-                Some(d_q_f32.view()),
-                lse.view(),
-                delta.view(),
-                d_k.view(),
-                d_v.view(),
-                &bwd_sdpa,
-            )?;
-            b.barrier()?;
-            // Overlap `d_norm1 || dw_q || Zero-Sync AdamW(dw_dn)` (dw_dn already finalized!)
+
+            // Backward Region C: overlap `d_norm1 -> rmsnorm_bwd(d_x)` against `dw_q`!
             b.parallel_branch_begin()?;
             train_ops.bf16_gemm_nn(
                 b,
@@ -2267,6 +2290,19 @@ fn run_suite<B: Backend + TrainBackend>(
                 1.0,
                 0.0,
                 false,
+            )?;
+            b.barrier()?;
+            train_ops.rmsnorm_bwd_bf16(
+                b,
+                x.view(),
+                w_norm1.view(),
+                d_norm1.view(),
+                d_x.view(),
+                s,
+                d,
+                true,
+                1e-6,
+                0.0,
             )?;
             b.parallel_branch_next()?;
             train_ops.bf16_gemm_tn_f32(
@@ -2281,36 +2317,7 @@ fn run_suite<B: Backend + TrainBackend>(
                 0.0,
                 false,
             )?;
-            b.parallel_branch_next()?;
-            optim_ops.advance_adamw_step_guarded_f32(
-                b,
-                ctrl.view(),
-                step_buf.view(),
-                0.9,
-                0.999,
-            )?;
-            optim_ops.adamw_fp32_guarded_f32(
-                b,
-                p_f32.view(),
-                dw_dn.view(),
-                m_f32.view(),
-                v_f32.view(),
-                ctrl.view(),
-                &adamw_p,
-            )?;
-            b.parallel_branch_join()?;
-            train_ops.rmsnorm_bwd_bf16(
-                b,
-                x.view(),
-                w_norm1.view(),
-                d_norm1.view(),
-                d_x.view(),
-                s,
-                d,
-                true,
-                1e-6,
-                0.0,
-            )
+            b.parallel_branch_join()
         };
 
         let iters_e2e = if quick { 3 } else { 25 };
