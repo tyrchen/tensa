@@ -62,6 +62,16 @@ impl TrainBackend for CpuContext {
             reason: "CPU backend does not implement GPU audio training kernels".into(),
         })
     }
+
+    fn load_qat_ops(self: &Arc<Self>) -> Result<crate::SharedQatOps<Self>> {
+        let lib = CpuOpsLibrary::load();
+        crate::SharedQatOps::from_library(lib.library())
+    }
+
+    fn load_optim_fused_ops(self: &Arc<Self>) -> Result<crate::SharedOptimFusedOps<Self>> {
+        let lib = CpuOpsLibrary::load();
+        crate::SharedOptimFusedOps::from_library(lib.library())
+    }
 }
 
 #[inline(always)]
@@ -1472,6 +1482,9 @@ pub fn build_cpu_train_library() -> CpuLibrary {
         }
         Ok(())
     });
+
+    crate::cpu_qat::register_qat_kernels(&mut b);
+    crate::cpu_optim_fused::register_optim_fused_kernels(&mut b);
 
     b.build()
 }

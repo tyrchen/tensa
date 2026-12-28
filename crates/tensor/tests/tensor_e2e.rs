@@ -1940,10 +1940,10 @@ fn test_safetensors_corrupt_truncated_missing_and_unsupported_dtype_rejection() 
         Err(TensorError::InvalidArg(_))
     ));
 
-    // 6. save_safetensors rejects unsupported Tensor dtype (U8)
-    let u8_t = Tensor::zeros(dev, [4], DType::U8)?;
+    // 6. save_safetensors rejects unsupported Tensor dtype (Complex64)
+    let c64_t = Tensor::zeros(dev, [4], DType::Complex64)?;
     ensure!(matches!(
-        Tensor::save_safetensors(f.path(), &[("u", &u8_t)]),
+        Tensor::save_safetensors(f.path(), &[("c", &c64_t)]),
         Err(TensorError::DType { .. })
     ));
     Ok(())

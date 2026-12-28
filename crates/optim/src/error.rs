@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use tensa_autograd::AutogradError;
+use tensa_core::BackendError;
 use tensa_nn::NnError;
 use tensa_tensor::TensorError;
 use thiserror::Error;
@@ -12,6 +13,10 @@ pub type Result<T> = std::result::Result<T, OptimError>;
 /// Errors returned by `tensa-optim`.
 #[derive(Debug, Error)]
 pub enum OptimError {
+    /// Underlying backend / kernel error.
+    #[error("backend error: {0}")]
+    Backend(#[from] BackendError),
+
     /// Underlying tensor error.
     #[error("tensor error: {0}")]
     Tensor(#[from] TensorError),

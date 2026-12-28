@@ -650,8 +650,9 @@ pub(crate) enum QueuedPrim<B: Backend> {
     },
 }
 
-/// Backend extension trait loading [`PrimOps`] generically across CPU, Apple Metal, and CUDA.
-pub trait PrimBackend: Backend {
+/// Backend extension trait loading [`PrimOps`] and shared `tensa-ops` [`tensa_ops::TrainBackend`]
+/// super-ops generically across CPU, Apple Metal, and CUDA (`clade:DES-545`).
+pub trait PrimBackend: Backend + tensa_ops::TrainBackend {
     /// Loads all primitive tensor kernels bound to this backend context.
     ///
     /// # Errors

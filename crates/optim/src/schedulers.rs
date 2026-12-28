@@ -192,3 +192,146 @@ impl ReduceLROnPlateau {
         self.lr
     }
 }
+
+/// Composes multiple [`LrScheduler`] stages in sequence at strictly increasing step `milestones`
+/// (matching `torch.optim.lr_scheduler.SequentialLR`, `clade:DES-545` §4.3).
+///
+/// With `K` schedulers and `K - 1` milestones `[m_0, m_1, ...]`:
+/// - `step < m_0` uses `schedulers[0].lr_at(step)`
+/// - `m_i <= step < m_{i+1}` uses `schedulers[i + 1].lr_at(step - m_i)`
+/// - `step >= m_{K-2}` uses `schedulers[K - 1].lr_at(step - m_{K-2})`
+pub struct SequentialLr {
+    schedulers: Vec<Box<dyn LrScheduler + Send + Sync>>,
+    milestones: Vec<u64>,
+}
+
+impl std::fmt::Debug for SequentialLr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SequentialLr")
+            .field("stages", &self.schedulers.len())
+            .field("milestones", &self.milestones)
+            .finish()
+    }
+}
+
+impl SequentialLr {
+    /// Creates a [`SequentialLr`] from `schedulers` and `milestones` (`milestones.len() ==
+    /// schedulers.len() - 1`, strictly ascending).
+    ///
+    /// # Errors
+    /// Returns [`crate::OptimError::InvalidConfig`] on empty schedulers, mismatched milestone
+    /// count, or non-ascending milestones.
+    pub fn new(
+        schedulers: Vec<Box<dyn LrScheduler + Send + Sync>>,
+        milestones: Vec<u64>,
+    ) -> crate::Result<Self> {
+        if schedulers.is_empty() {
+            return Err(crate::OptimError::InvalidConfig(
+                "SequentialLr requires at least one scheduler".to_owned(),
+            ));
+        }
+        if milestones.len() + 1 != schedulers.len() {
+            return Err(crate::OptimError::InvalidConfig(format!(
+                "SequentialLr expected {} milestone(s) for {} scheduler(s), got {}",
+                schedulers.len() - 1,
+                schedulers.len(),
+                milestones.len()
+            )));
+        }
+        for pair in milestones.windows(2) {
+            if pair[1] <= pair[0] {
+                return Err(crate::OptimError::InvalidConfig(format!(
+                    "SequentialLr milestones must be strictly ascending, got {milestones:?}"
+                )));
+            }
+        }
+        Ok(Self {
+            schedulers,
+            milestones,
+        })
+    }
+}
+
+impl LrScheduler for SequentialLr {
+    fn lr_at(&self, step: u64) -> f32 {
+        let stage = self.milestones.partition_point(|&m| m <= step);
+        let local_step = if stage == 0 {
+            step
+        } else {
+            step.saturating_sub(self.milestones[stage - 1])
+        };
+        self.schedulers[stage].lr_at(local_step)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ConstantLr, CosineAnnealingLr, LinearLr, LrScheduler, SequentialLr};
+
+    #[test]
+    fn test_should_chain_schedulers_across_milestones_and_reject_invalid_configs() {
+        assert!(SequentialLr::new(vec![], vec![]).is_err());
+        assert!(
+            SequentialLr::new(
+                vec![
+                    Box::new(ConstantLr {
+                        base_lr: 1e-3,
+                        warmup_steps: 0
+                    }),
+                    Box::new(ConstantLr {
+                        base_lr: 1e-4,
+                        warmup_steps: 0
+                    }),
+                ],
+                vec![10, 20],
+            )
+            .is_err()
+        );
+        assert!(
+            SequentialLr::new(
+                vec![
+                    Box::new(ConstantLr {
+                        base_lr: 1e-3,
+                        warmup_steps: 0
+                    }),
+                    Box::new(ConstantLr {
+                        base_lr: 5e-4,
+                        warmup_steps: 0
+                    }),
+                    Box::new(ConstantLr {
+                        base_lr: 1e-4,
+                        warmup_steps: 0
+                    }),
+                ],
+                vec![10, 10],
+            )
+            .is_err()
+        );
+
+        let sched = SequentialLr::new(
+            vec![
+                Box::new(LinearLr {
+                    base_lr: 1e-3,
+                    min_lr: 1e-3,
+                    warmup_steps: 10,
+                    total_steps: 10,
+                }),
+                Box::new(CosineAnnealingLr {
+                    base_lr: 1e-3,
+                    min_lr: 1e-4,
+                    warmup_steps: 0,
+                    total_steps: 20,
+                }),
+            ],
+            vec![10],
+        );
+        assert!(sched.is_ok());
+        if let Ok(s) = sched {
+            assert!((s.lr_at(0) - 1e-4).abs() < 1e-6);
+            assert!((s.lr_at(9) - 1e-3).abs() < 1e-6);
+            assert!((s.lr_at(10) - 1e-3).abs() < 1e-6);
+            assert!((s.lr_at(20) - 5.5e-4).abs() < 1e-5);
+            assert!((s.lr_at(30) - 1e-4).abs() < 1e-6);
+        }
+    }
+}

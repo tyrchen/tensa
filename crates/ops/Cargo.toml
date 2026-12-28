@@ -58,3 +58,7 @@ required-features = ["cpu"]
 [[test]]
 name = "full_train_ops_parity"
 required-features = ["cpu"]
+
+[[test]]
+name = "qat_bit_exact_parity"
+required-features = ["cpu"]

@@ -18,6 +18,10 @@ pub mod audio;
 pub mod autotune;
 #[cfg(feature = "cpu")]
 pub mod cpu;
+#[cfg(feature = "cpu")]
+mod cpu_optim_fused;
+#[cfg(feature = "cpu")]
+mod cpu_qat;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 pub mod infer;
@@ -30,6 +34,8 @@ pub mod moe_relu2;
 pub mod moe_router;
 pub mod nvfp;
 mod nvfp_moe_grouped;
+pub mod optim_fused;
+pub mod qat;
 pub mod quant_ops;
 pub mod train;
 pub mod vision;
@@ -99,6 +105,14 @@ pub use nvfp::{
     QkL2ClipLogScaleParams, SharedNvfpOps, SituGluParams, SoftcapParams,
 };
 pub use nvfp_moe_grouped::{NVFP_MOE_GROUPED_MAX_EXPERTS, NVFP_MOE_TILE_BYTES};
+pub use optim_fused::{
+    OPTIM_Q8_BLOCK_SIZE, OptimAdamWGuardedParams, OptimGuardParams, OptimNormParams,
+    OptimScaleParams, OptimStepParams, SharedOptimFusedOps,
+};
+pub use qat::{
+    GroupQatParams, QatScheme, QatSteBwdParams, SharedQatOps, qat_clip_mask_words,
+    validate_group_qat_spec,
+};
 pub use quant_ops::{LM_HEAD_ARGMAX_MAX_TGS, SharedQuantOps};
 pub use train::{
     ADAMW_Q8_BLOCK_SIZE, AdamWStepParams, BiasBwdParams, CCE_IGNORE_INDEX, CceParams, CceScratch,
@@ -127,6 +141,23 @@ pub trait TrainBackend: tensa_core::Backend {
     ///
     /// Propagates shader library compilation or kernel lookup errors.
     fn load_audio_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedAudioOps<Self>>;
+
+    /// Loads [`SharedQatOps`] (GPU-first Group-STE QAT kernels) bound to this device.
+    ///
+    /// # Errors
+    ///
+    /// Propagates shader library compilation or kernel lookup errors.
+    fn load_qat_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedQatOps<Self>>;
+
+    /// Loads [`SharedOptimFusedOps`] (zero-sync device clip/guard & FP32/Q8 AdamW kernels) bound
+    /// to this device.
+    ///
+    /// # Errors
+    ///
+    /// Propagates shader library compilation or kernel lookup errors.
+    fn load_optim_fused_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<SharedOptimFusedOps<Self>>;
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -140,6 +171,18 @@ impl TrainBackend for tensa_metal::MetalContext {
         let lib = metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
         SharedAudioOps::from_library(lib.library())
     }
+
+    fn load_qat_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedQatOps<Self>> {
+        let lib = metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedQatOps::from_library(lib.library())
+    }
+
+    fn load_optim_fused_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<SharedOptimFusedOps<Self>> {
+        let lib = metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedOptimFusedOps::from_library(lib.library())
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -152,5 +195,17 @@ impl TrainBackend for tensa_cuda::CudaContext {
     fn load_audio_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedAudioOps<Self>> {
         let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
         SharedAudioOps::from_library(lib.library())
+    }
+
+    fn load_qat_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedQatOps<Self>> {
+        let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedQatOps::from_library(lib.library())
+    }
+
+    fn load_optim_fused_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<SharedOptimFusedOps<Self>> {
+        let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedOptimFusedOps::from_library(lib.library())
     }
 }

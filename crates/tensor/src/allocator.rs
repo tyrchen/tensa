@@ -253,6 +253,19 @@ impl<B: Backend> PooledBuffer<B> {
         }
     }
 
+    /// Mutable reference to the underlying [`Backend::Buffer`] while exclusively owned.
+    ///
+    /// # Panics
+    ///
+    /// Never panics before `Drop` runs (`buf` is always `Some` while alive).
+    #[must_use]
+    pub fn buffer_mut(&mut self) -> &mut B::Buffer {
+        match self.buf.as_mut() {
+            Some(b) => b,
+            None => unreachable!("PooledBuffer accessed after drop"),
+        }
+    }
+
     /// Borrowed view covering `0..logical_len`.
     ///
     /// # Errors

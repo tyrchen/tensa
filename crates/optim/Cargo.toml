@@ -14,7 +14,7 @@ readme.workspace = true
 
 [features]
 default = []
-cuda = ["tensa-tensor/cuda", "tensa-autograd/cuda", "tensa-nn/cuda", "dep:tensa-cuda"]
+cuda = ["tensa-tensor/cuda", "tensa-autograd/cuda", "tensa-nn/cuda", "tensa-ops/cuda", "dep:tensa-cuda"]
 
 [dependencies]
 rayon.workspace = true
@@ -23,6 +23,7 @@ tensa-core.workspace = true
 tensa-cpu.workspace = true
 tensa-cuda = { workspace = true, optional = true }
 tensa-nn.workspace = true
+tensa-ops.workspace = true
 tensa-tensor.workspace = true
 thiserror.workspace = true
 

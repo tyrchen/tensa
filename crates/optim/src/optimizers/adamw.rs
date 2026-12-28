@@ -1,117 +1,48 @@
-//! Decoupled Weight-Decay [`AdamW`] (FP32 and block-quantized 8-bit state) (`clade:DES-504`).
+//! Decoupled Weight-Decay [`AdamW`] (FP32 foreach & zero-sync GPU-resident 8-bit blockwise
+//! state) (`clade:DES-504`, `clade:DES-545` §4.3, `clade:PLAN-125` PR-1.2).
 #![forbid(unsafe_code)]
 
-use tensa_core::DType;
-use tensa_tensor::{PrimBackend, Tensor};
+use std::sync::Arc;
 
-use super::{Optimizer, ParamGroup};
-use crate::error::Result;
+use tensa_core::{CommandList, DType, DeviceBuffer};
+use tensa_nn::StateDict;
+use tensa_ops::{OPTIM_Q8_BLOCK_SIZE, OptimAdamWGuardedParams, SharedOptimFusedOps};
+use tensa_tensor::{Device, PrimBackend, Tensor};
 
-// ================================================================================================
-// 1. AdamW (FP32 exact + 8-bit blockwise quantized state mode for 3.94x VRAM reduction)
-// ================================================================================================
+use super::{
+    Optimizer, ParamGroup, alloc_zero_raw_tensor, decode_step_tensor, encode_step_tensor,
+    first_group_device, update_group_lr_scale, validate_state_tensor,
+};
+use crate::error::{OptimError, Result};
 
-/// Blockwise 8-bit quantized moment buffer (`BLOCK_SIZE = 256`, ~3.94× smaller than FP32).
-#[derive(Debug, Clone)]
-struct Q8State {
-    q: Vec<i8>,
-    scales: Vec<f32>,
-}
-
-impl Q8State {
-    const BLOCK: usize = 256;
-
-    fn quantize(vals: &[f32]) -> Self {
-        let n_blocks = vals.len().div_ceil(Self::BLOCK);
-        let mut q = vec![0_i8; vals.len()];
-        let mut scales = vec![0.0_f32; n_blocks];
-        for (bi, chunk) in vals.chunks(Self::BLOCK).enumerate() {
-            let amax = chunk.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
-            let scale = if amax > 0.0 { amax / 127.0 } else { 1.0 };
-            scales[bi] = scale;
-            let inv = 1.0 / scale;
-            let base = bi * Self::BLOCK;
-            for (i, &v) in chunk.iter().enumerate() {
-                q[base + i] = (v * inv).round().clamp(-127.0, 127.0) as i8;
-            }
-        }
-        Self { q, scales }
-    }
-
-    fn dequantize(&self) -> Vec<f32> {
-        let mut out = vec![0.0_f32; self.q.len()];
-        for (bi, chunk) in self.q.chunks(Self::BLOCK).enumerate() {
-            let scale = self.scales[bi];
-            let base = bi * Self::BLOCK;
-            for (i, &qv) in chunk.iter().enumerate() {
-                out[base + i] = f32::from(qv) * scale;
-            }
-        }
-        out
-    }
-}
-
-/// Blockwise 8-bit quantized second-moment buffer (`BLOCK_SIZE = 256`, ~3.94× smaller than FP32).
-///
-/// Stores `sqrt(v)` in unsigned `u8` (`0..=255`) rather than quantizing `v = g^2` linearly in `i8`:
-/// linear `v` quantization underflows small entries (`|g_i| < |g_max| / 16`) to exact zero while
-/// `m_i` remains non-zero, triggering `m_hat / eps` weight explosions. Storing `sqrt(v)` preserves
-/// linear dynamic range matching `m` at identical 1 byte/element memory cost.
-#[derive(Debug, Clone)]
-struct Q8SqrtState {
-    q: Vec<u8>,
-    scales: Vec<f32>,
-}
-
-impl Q8SqrtState {
-    const BLOCK: usize = 256;
-
-    fn quantize(vals: &[f32]) -> Self {
-        let n_blocks = vals.len().div_ceil(Self::BLOCK);
-        let mut q = vec![0_u8; vals.len()];
-        let mut scales = vec![0.0_f32; n_blocks];
-        for (bi, chunk) in vals.chunks(Self::BLOCK).enumerate() {
-            let amax_sqrt = chunk
-                .iter()
-                .fold(0.0_f32, |acc, &v| acc.max(v.max(0.0).sqrt()));
-            let scale = if amax_sqrt > 0.0 {
-                amax_sqrt / 255.0
-            } else {
-                1.0
-            };
-            scales[bi] = scale;
-            let inv = 1.0 / scale;
-            let base = bi * Self::BLOCK;
-            for (i, &v) in chunk.iter().enumerate() {
-                let s = v.max(0.0).sqrt();
-                q[base + i] = (s * inv).round().clamp(0.0, 255.0) as u8;
-            }
-        }
-        Self { q, scales }
-    }
-
-    fn dequantize(&self) -> Vec<f32> {
-        let mut out = vec![0.0_f32; self.q.len()];
-        for (bi, chunk) in self.q.chunks(Self::BLOCK).enumerate() {
-            let scale = self.scales[bi];
-            let base = bi * Self::BLOCK;
-            for (i, &qv) in chunk.iter().enumerate() {
-                let s = f32::from(qv) * scale;
-                out[base + i] = s * s;
-            }
-        }
-        out
-    }
+/// 8-bit blockwise quantized moments stored entirely on device (`~3.94x` smaller than FP32):
+/// `m_q: I8 [N]`, `m_scales: F32 [ceil(N/256)]`, `v_sqrt_q: U8 [N]`,
+/// `v_scales: F32 [ceil(N/256)]`.
+#[derive(Debug)]
+struct AdamQ8Moment<B: PrimBackend> {
+    m_q: Tensor<B>,
+    m_scales: Tensor<B>,
+    v_sqrt_q: Tensor<B>,
+    v_scales: Tensor<B>,
 }
 
 #[derive(Debug)]
-enum AdamMoment<B: PrimBackend> {
-    Fp32 { m: Tensor<B>, v: Tensor<B> },
-    Q8 { m: Q8State, v: Q8SqrtState },
+struct AdamFp32Moment<B: PrimBackend> {
+    m: Tensor<B>,
+    v: Tensor<B>,
 }
 
-/// Decoupled Weight Decay AdamW optimizer supporting both exact FP32 moments and 8-bit blockwise
-/// quantized moments (`quantized_8bit = true`).
+/// Device-resident AdamW optimizer moment state (`FP32` or block-256 `Q8`).
+#[derive(Debug)]
+enum AdamMoment<B: PrimBackend> {
+    Fp32(Box<AdamFp32Moment<B>>),
+    Q8(Box<AdamQ8Moment<B>>),
+}
+
+type PreparedParam<B> = (usize, Tensor<B>, Tensor<B>, DType);
+
+/// Decoupled Weight Decay AdamW optimizer supporting both exact FP32 moments and zero-sync
+/// GPU-native 8-bit blockwise quantized moments (`quantized_8bit = true`).
 #[derive(Debug)]
 pub struct AdamW<B: PrimBackend> {
     groups: Vec<ParamGroup<B>>,
@@ -120,7 +51,10 @@ pub struct AdamW<B: PrimBackend> {
     eps: f32,
     quantized_8bit: bool,
     step_count: u64,
+    device_step: Option<Tensor<B>>,
+    device_step_dirty: bool,
     states: Vec<Vec<Option<AdamMoment<B>>>>,
+    fused_ops: Option<Arc<SharedOptimFusedOps<B>>>,
 }
 
 impl<B: PrimBackend> AdamW<B> {
@@ -138,7 +72,10 @@ impl<B: PrimBackend> AdamW<B> {
             eps: 1e-8,
             quantized_8bit: false,
             step_count: 0,
+            device_step: None,
+            device_step_dirty: false,
             states,
+            fused_ops: None,
         }
     }
 
@@ -157,25 +94,113 @@ impl<B: PrimBackend> AdamW<B> {
         self
     }
 
-    /// Enables 8-bit blockwise quantized optimizer states (`~3.94×` optimizer VRAM compression).
+    /// Enables GPU-native 8-bit blockwise quantized optimizer states (`~3.94×` optimizer VRAM
+    /// compression, strictly zero D2H host synchronization).
     #[must_use]
     pub const fn with_8bit_state(mut self, enabled: bool) -> Self {
         self.quantized_8bit = enabled;
         self
     }
-}
 
-impl<B: PrimBackend> Optimizer<B> for AdamW<B> {
-    fn step(&mut self) -> Result<()> {
-        self.step_count += 1;
-        let t = self.step_count as i32;
-        let bc1 = 1.0 - self.beta1.powi(t);
-        let bc2 = 1.0 - self.beta2.powi(t);
+    /// Current host-synchronized step counter. When guarded zero-sync steps have been executed,
+    /// call [`Self::sync_step_count`] (or [`Self::state_dict`]) at logging/checkpoint boundaries.
+    #[must_use]
+    pub const fn step_count(&self) -> u64 {
+        self.step_count
+    }
 
-        for (gi, group) in self.groups.iter().enumerate() {
-            let lr = group.lr;
-            let wd = group.weight_decay;
-            if self.quantized_8bit {
+    /// Reads the device-resident step counter back to host (only when dirty after guarded steps).
+    ///
+    /// # Errors
+    /// Propagates device read errors.
+    pub fn sync_step_count(&mut self) -> Result<u64> {
+        if self.device_step_dirty
+            && let Some(ref step_t) = self.device_step
+        {
+            let mut raw = [0u8; 4];
+            step_t.device().backend().read_device_bytes_at(
+                step_t.storage().buffer(),
+                0,
+                &mut raw,
+            )?;
+            self.step_count = u64::from(u32::from_ne_bytes(raw));
+            self.device_step_dirty = false;
+        }
+        Ok(self.step_count)
+    }
+
+    fn ensure_device_step(&mut self, dev: &Device<B>) -> Result<Tensor<B>> {
+        if let Some(ref t) = self.device_step {
+            return Ok(t.clone());
+        }
+        let mut pb = dev.allocator().alloc_zeroed(4, dev.placement())?;
+        let step_u32 = u32::try_from(self.step_count).unwrap_or(u32::MAX);
+        dev.backend()
+            .write_device_bytes_at(pb.buffer_mut(), 0, &step_u32.to_ne_bytes())?;
+        let t = Tensor::from_storage(
+            dev.clone(),
+            Arc::new(pb),
+            tensa_tensor::Layout::contiguous(vec![1]),
+            DType::U32,
+        )?;
+        self.device_step = Some(t.clone());
+        Ok(t)
+    }
+
+    fn ensure_fused_ops(&mut self, dev: &Device<B>) -> Result<Arc<SharedOptimFusedOps<B>>> {
+        if let Some(ops) = &self.fused_ops {
+            return Ok(Arc::clone(ops));
+        }
+        let ops = Arc::new(dev.backend().load_optim_fused_ops()?);
+        self.fused_ops = Some(Arc::clone(&ops));
+        Ok(ops)
+    }
+
+    fn step_impl(&mut self, ctrl: Option<&Tensor<B>>) -> Result<()> {
+        if let Some(dev) = first_group_device(&self.groups)
+            && (self.quantized_8bit || ctrl.is_some())
+        {
+            let ops = self.ensure_fused_ops(&dev)?;
+            let use_device_step = ctrl.is_some_and(|c| c.numel() >= 4);
+            let (use_ctrl, bc1_inv, bc2_inv, step_buf) = if let Some(c) = ctrl {
+                if use_device_step {
+                    let sb = self.ensure_device_step(&dev)?;
+                    self.device_step_dirty = true;
+                    (2u32, 1.0_f32, 1.0_f32, Some(sb))
+                } else {
+                    self.sync_step_count()?;
+                    self.step_count += 1;
+                    let t = self.step_count as i32;
+                    let bc1 = 1.0 - self.beta1.powi(t);
+                    let bc2 = 1.0 - self.beta2.powi(t);
+                    self.device_step = None;
+                    let _ = c;
+                    (1u32, 1.0 / bc1, 1.0 / bc2, None)
+                }
+            } else {
+                self.sync_step_count()?;
+                self.step_count += 1;
+                let t = self.step_count as i32;
+                let bc1 = 1.0 - self.beta1.powi(t);
+                let bc2 = 1.0 - self.beta2.powi(t);
+                self.device_step = None;
+                (0u32, 1.0 / bc1, 1.0 / bc2, None)
+            };
+
+            let dummy_ctrl = if ctrl.is_none() {
+                Some(alloc_zero_raw_tensor(&dev, vec![4], DType::U32)?)
+            } else {
+                None
+            };
+            let ctrl_ref = ctrl
+                .or(dummy_ctrl.as_ref())
+                .ok_or_else(|| OptimError::InvalidConfig("missing ctrl buffer".to_owned()))?;
+
+            // Phase A: prepare contiguous FP32 params/grads and lazily initialize device state.
+            let mut prepared_groups: Vec<Vec<PreparedParam<B>>> =
+                Vec::with_capacity(self.groups.len());
+            for (gi, group) in self.groups.iter().enumerate() {
+                let mut items = Vec::with_capacity(group.params.len());
                 for (pi, param) in group.params.iter().enumerate() {
                     if !param.requires_grad() {
                         continue;
@@ -191,42 +216,146 @@ impl<B: PrimBackend> Optimizer<B> for AdamW<B> {
                         p_data.to_dtype(DType::F32)?
                     };
                     let g_f32 = if grad.dtype() == DType::F32 {
-                        grad
+                        grad.contiguous()?
                     } else {
-                        grad.to_dtype(DType::F32)?
+                        grad.to_dtype(DType::F32)?.contiguous()?
                     };
-                    let pv = p_f32.to_vec_f32()?;
-                    let gv = g_f32.to_vec_f32()?;
-                    let (mut mv, mut vv) = match &self.states[gi][pi] {
-                        Some(AdamMoment::Q8 { m, v }) => (m.dequantize(), v.dequantize()),
-                        _ => (vec![0.0_f32; pv.len()], vec![0.0_f32; pv.len()]),
+                    let allowed_refs = 1 + param.exclusive_storage_refs();
+                    let p_contig = if p_f32.storage_external_strong_count() > allowed_refs {
+                        p_f32.deep_copy()?
+                    } else {
+                        p_f32.contiguous()?
                     };
-                    let mut out_p = vec![0.0_f32; pv.len()];
-                    for i in 0..pv.len() {
-                        mv[i] = self.beta1 * mv[i] + (1.0 - self.beta1) * gv[i];
-                        vv[i] = self.beta2 * vv[i] + (1.0 - self.beta2) * gv[i] * gv[i];
-                        let m_hat = mv[i] / bc1;
-                        let v_hat = vv[i] / bc2;
-                        out_p[i] = pv[i] * (1.0 - lr * wd) - lr * m_hat / (v_hat.sqrt() + self.eps);
+
+                    if self.quantized_8bit {
+                        let needs_init = !matches!(self.states[gi][pi], Some(AdamMoment::Q8(_)));
+                        if needs_init {
+                            let n = p_contig.numel();
+                            let n_blocks = n.div_ceil(OPTIM_Q8_BLOCK_SIZE).max(1);
+                            let m_q = alloc_zero_raw_tensor(p_contig.device(), vec![n], DType::I8)?;
+                            let m_scales = alloc_zero_raw_tensor(
+                                p_contig.device(),
+                                vec![n_blocks],
+                                DType::F32,
+                            )?;
+                            let v_sqrt_q =
+                                alloc_zero_raw_tensor(p_contig.device(), vec![n], DType::U8)?;
+                            let v_scales = alloc_zero_raw_tensor(
+                                p_contig.device(),
+                                vec![n_blocks],
+                                DType::F32,
+                            )?;
+                            self.states[gi][pi] = Some(AdamMoment::Q8(Box::new(AdamQ8Moment {
+                                m_q,
+                                m_scales,
+                                v_sqrt_q,
+                                v_scales,
+                            })));
+                        }
+                    } else if !matches!(self.states[gi][pi], Some(AdamMoment::Fp32(_))) {
+                        self.states[gi][pi] = Some(AdamMoment::Fp32(Box::new(AdamFp32Moment {
+                            m: p_contig.zeros_like()?,
+                            v: p_contig.zeros_like()?,
+                        })));
                     }
-                    self.states[gi][pi] = Some(AdamMoment::Q8 {
-                        m: Q8State::quantize(&mv),
-                        v: Q8SqrtState::quantize(&vv),
-                    });
-                    let updated =
-                        Tensor::from_slice_f32(p_f32.device(), &out_p, p_f32.shape().clone())?;
-                    let final_p = if orig_dtype == DType::F32 {
-                        updated
-                    } else {
-                        updated.to_dtype(orig_dtype)?
-                    };
-                    param.set_data(final_p);
+                    items.push((pi, p_contig, g_f32, orig_dtype));
                 }
-                continue;
+                prepared_groups.push(items);
             }
 
-            // Collect all eligible FP32 parameter updates in this group and launch them in one
-            // multi-tensor foreach kernel (`clade:DES-539` §2B/§2C).
+            // Phase B: flush pending tensor ops once and submit step-advance + all updates in 1
+            // command batch (strictly zero D2H host syncs).
+            dev.flush()?;
+            let backend = dev.backend();
+            let mut batch = backend.begin_batch()?;
+            if let Some(ref sb) = step_buf {
+                ops.advance_adamw_step_guarded_f32(
+                    &mut batch,
+                    ctrl_ref.storage().buffer().view(),
+                    sb.storage().buffer().view(),
+                    self.beta1,
+                    self.beta2,
+                )?;
+                batch.barrier()?;
+            }
+            for (gi, items) in prepared_groups.iter().enumerate() {
+                let lr = self.groups[gi].lr;
+                let wd = self.groups[gi].weight_decay;
+                for (pi, p_contig, g_f32, _) in items {
+                    let count_u32 = u32::try_from(p_contig.numel()).map_err(|_| {
+                        OptimError::InvalidConfig(format!(
+                            "parameter numel {} exceeds u32::MAX",
+                            p_contig.numel()
+                        ))
+                    })?;
+                    let params = OptimAdamWGuardedParams {
+                        count: count_u32,
+                        lr,
+                        beta1: self.beta1,
+                        beta2: self.beta2,
+                        eps: self.eps,
+                        weight_decay: wd,
+                        bc1_inv,
+                        bc2_inv,
+                        use_ctrl,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
+                    };
+                    match &self.states[gi][*pi] {
+                        Some(AdamMoment::Q8(q8)) => {
+                            ops.adamw_q8_guarded_f32(
+                                &mut batch,
+                                p_contig.storage().buffer().view(),
+                                g_f32.storage().buffer().view(),
+                                q8.m_q.storage().buffer().view(),
+                                q8.m_scales.storage().buffer().view(),
+                                q8.v_sqrt_q.storage().buffer().view(),
+                                q8.v_scales.storage().buffer().view(),
+                                ctrl_ref.storage().buffer().view(),
+                                &params,
+                            )?;
+                        }
+                        Some(AdamMoment::Fp32(fp32)) => {
+                            ops.adamw_fp32_guarded_f32(
+                                &mut batch,
+                                p_contig.storage().buffer().view(),
+                                g_f32.storage().buffer().view(),
+                                fp32.m.storage().buffer().view(),
+                                fp32.v.storage().buffer().view(),
+                                ctrl_ref.storage().buffer().view(),
+                                &params,
+                            )?;
+                        }
+                        None => {}
+                    }
+                }
+            }
+            batch.commit_and_wait()?;
+
+            for (gi, items) in prepared_groups.into_iter().enumerate() {
+                for (pi, p_contig, _, orig_dtype) in items {
+                    let final_p = if orig_dtype == DType::F32 {
+                        p_contig
+                    } else {
+                        p_contig.to_dtype(orig_dtype)?
+                    };
+                    self.groups[gi].params[pi].set_data(final_p);
+                }
+            }
+            return Ok(());
+        }
+
+        // Fast-path unguarded FP32 foreach AdamW (`clade:DES-539` §2B/§2C).
+        self.sync_step_count()?;
+        self.step_count += 1;
+        self.device_step = None;
+        let t = self.step_count as i32;
+        let bc1 = 1.0 - self.beta1.powi(t);
+        let bc2 = 1.0 - self.beta2.powi(t);
+        for (gi, group) in self.groups.iter().enumerate() {
+            let lr = group.lr;
+            let wd = group.weight_decay;
             let mut prepared: Vec<(usize, Tensor<B>, Tensor<B>, DType)> =
                 Vec::with_capacity(group.params.len());
             for (pi, param) in group.params.iter().enumerate() {
@@ -249,18 +378,11 @@ impl<B: PrimBackend> Optimizer<B> for AdamW<B> {
                     grad.to_dtype(DType::F32)?
                 };
                 if self.states[gi][pi].is_none() {
-                    self.states[gi][pi] = Some(AdamMoment::Fp32 {
+                    self.states[gi][pi] = Some(AdamMoment::Fp32(Box::new(AdamFp32Moment {
                         m: p_f32.zeros_like()?,
                         v: p_f32.zeros_like()?,
-                    });
+                    })));
                 }
-                // Copy-on-write when another external handle (e.g., EMA shadow, state_dict
-                // snapshot, or retained autograd graph) shares the backing storage so in-place
-                // AdamW never corrupts aliased tensors. Queue-internal references from earlier
-                // forward/backward dispatches strictly precede this update on the same stream,
-                // and `Parameter::exclusive_storage_refs()` accounts for both `Parameter::data`
-                // and an unshared `active_var` leaf (whose `grad_fn` graph was already released by
-                // `backward()`), enabling true zero-copy in-place updates (`clade:DES-539` §2B).
                 let allowed_refs = 1 + param.exclusive_storage_refs();
                 let p_contig = if p_f32.storage_external_strong_count() > allowed_refs {
                     p_f32.deep_copy()?
@@ -273,8 +395,8 @@ impl<B: PrimBackend> Optimizer<B> for AdamW<B> {
             {
                 let mut foreach_items = Vec::with_capacity(prepared.len());
                 for (pi, p_contig, g_f32, _) in &prepared {
-                    if let Some(AdamMoment::Fp32 { m, v }) = &self.states[gi][*pi] {
-                        foreach_items.push((p_contig, g_f32, m, v));
+                    if let Some(AdamMoment::Fp32(fp32)) = &self.states[gi][*pi] {
+                        foreach_items.push((p_contig, g_f32, &fp32.m, &fp32.v));
                     }
                 }
                 Tensor::adamw_foreach_inplace(
@@ -301,6 +423,34 @@ impl<B: PrimBackend> Optimizer<B> for AdamW<B> {
         Ok(())
     }
 
+    /// Applies one optimizer update guarded by a 2-element `U32` device control tensor
+    /// (`[clip_coef_bits, skip_step]`) produced by [`super::clip_grad_norm_device`] with strictly
+    /// zero D2H host syncs.
+    ///
+    /// # Errors
+    /// Propagates device execution errors or invalid `ctrl` shape/dtype errors.
+    pub fn step_with_guard(&mut self, ctrl: &Tensor<B>) -> Result<()> {
+        if ctrl.dtype() != DType::U32 || ctrl.numel() < 2 {
+            return Err(OptimError::InvalidConfig(format!(
+                "step_with_guard expects U32 ctrl tensor with >= 2 elements, got {:?} {:?}",
+                ctrl.dtype(),
+                ctrl.dims()
+            )));
+        }
+        if !ctrl.layout().is_zero_offset_contiguous() {
+            return Err(OptimError::InvalidConfig(
+                "step_with_guard requires a zero-offset contiguous ctrl tensor".to_owned(),
+            ));
+        }
+        self.step_impl(Some(ctrl))
+    }
+}
+
+impl<B: PrimBackend> Optimizer<B> for AdamW<B> {
+    fn step(&mut self) -> Result<()> {
+        self.step_impl(None)
+    }
+
     fn zero_grad(&self) {
         for g in &self.groups {
             for p in &g.params {
@@ -311,11 +461,142 @@ impl<B: PrimBackend> Optimizer<B> for AdamW<B> {
 
     fn set_lr(&mut self, lr: f32) {
         for g in &mut self.groups {
-            g.lr = lr;
+            g.apply_base_lr(lr);
         }
     }
 
     fn lr(&self) -> f32 {
         self.groups.first().map_or(0.0, |g| g.lr)
+    }
+
+    fn set_group_lr_scale(&mut self, group_idx: usize, scale: f32) -> Result<()> {
+        update_group_lr_scale(&mut self.groups, group_idx, scale)
+    }
+
+    fn state_dict(&self) -> Result<StateDict<B>> {
+        let mut out = StateDict::new();
+        if let Some(dev) = first_group_device(&self.groups) {
+            let effective_step = if self.device_step_dirty
+                && let Some(ref step_t) = self.device_step
+            {
+                let mut raw = [0u8; 4];
+                step_t.device().backend().read_device_bytes_at(
+                    step_t.storage().buffer(),
+                    0,
+                    &mut raw,
+                )?;
+                u64::from(u32::from_ne_bytes(raw))
+            } else {
+                self.step_count
+            };
+            out.insert("step".to_owned(), encode_step_tensor(&dev, effective_step)?);
+        }
+        for (gi, g_states) in self.states.iter().enumerate() {
+            for (pi, st) in g_states.iter().enumerate() {
+                match st {
+                    Some(AdamMoment::Fp32(fp32)) => {
+                        out.insert(format!("g{gi}.p{pi}.m"), fp32.m.deep_copy()?);
+                        out.insert(format!("g{gi}.p{pi}.v"), fp32.v.deep_copy()?);
+                    }
+                    Some(AdamMoment::Q8(q8)) => {
+                        out.insert(format!("g{gi}.p{pi}.m_q"), q8.m_q.deep_copy()?);
+                        out.insert(format!("g{gi}.p{pi}.m_scales"), q8.m_scales.deep_copy()?);
+                        out.insert(format!("g{gi}.p{pi}.v_sqrt_q"), q8.v_sqrt_q.deep_copy()?);
+                        out.insert(format!("g{gi}.p{pi}.v_scales"), q8.v_scales.deep_copy()?);
+                    }
+                    None => {}
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn load_state_dict(&mut self, state: &StateDict<B>) -> Result<()> {
+        let new_step = match state.get("step") {
+            Some(step_t) => decode_step_tensor(step_t)?,
+            None => 0,
+        };
+        let mut new_states: Vec<Vec<Option<AdamMoment<B>>>> = Vec::with_capacity(self.groups.len());
+        for (gi, group) in self.groups.iter().enumerate() {
+            let mut g_states = Vec::with_capacity(group.params.len());
+            for (pi, param) in group.params.iter().enumerate() {
+                let p_shape = param.shape();
+                let p_dims = p_shape.dims();
+                let n = p_shape.numel();
+                let n_blocks = n.div_ceil(OPTIM_Q8_BLOCK_SIZE).max(1);
+                let km = format!("g{gi}.p{pi}.m");
+                let kv = format!("g{gi}.p{pi}.v");
+                let kmq = format!("g{gi}.p{pi}.m_q");
+                let kms = format!("g{gi}.p{pi}.m_scales");
+                let kvq = format!("g{gi}.p{pi}.v_sqrt_q");
+                let kvs = format!("g{gi}.p{pi}.v_scales");
+                let has_fp32 = state.contains_key(&km) || state.contains_key(&kv);
+                let has_q8 = state.contains_key(&kmq)
+                    || state.contains_key(&kms)
+                    || state.contains_key(&kvq)
+                    || state.contains_key(&kvs);
+                if self.quantized_8bit {
+                    if has_fp32 {
+                        return Err(OptimError::InvalidConfig(format!(
+                            "cannot load FP32 AdamW state for g{gi}.p{pi} into 8-bit AdamW"
+                        )));
+                    }
+                    if has_q8 {
+                        let mq = state.get(&kmq).ok_or_else(|| {
+                            OptimError::InvalidConfig(format!("missing Q8 state key '{kmq}'"))
+                        })?;
+                        let ms = state.get(&kms).ok_or_else(|| {
+                            OptimError::InvalidConfig(format!("missing Q8 state key '{kms}'"))
+                        })?;
+                        let vq = state.get(&kvq).ok_or_else(|| {
+                            OptimError::InvalidConfig(format!("missing Q8 state key '{kvq}'"))
+                        })?;
+                        let vs = state.get(&kvs).ok_or_else(|| {
+                            OptimError::InvalidConfig(format!("missing Q8 state key '{kvs}'"))
+                        })?;
+                        validate_state_tensor(&kmq, mq, DType::I8, &[n])?;
+                        validate_state_tensor(&kms, ms, DType::F32, &[n_blocks])?;
+                        validate_state_tensor(&kvq, vq, DType::U8, &[n])?;
+                        validate_state_tensor(&kvs, vs, DType::F32, &[n_blocks])?;
+                        g_states.push(Some(AdamMoment::Q8(Box::new(AdamQ8Moment {
+                            m_q: mq.deep_copy()?,
+                            m_scales: ms.deep_copy()?,
+                            v_sqrt_q: vq.deep_copy()?,
+                            v_scales: vs.deep_copy()?,
+                        }))));
+                    } else {
+                        g_states.push(None);
+                    }
+                } else {
+                    if has_q8 {
+                        return Err(OptimError::InvalidConfig(format!(
+                            "cannot load 8-bit AdamW state for g{gi}.p{pi} into FP32 AdamW"
+                        )));
+                    }
+                    if has_fp32 {
+                        let m = state.get(&km).ok_or_else(|| {
+                            OptimError::InvalidConfig(format!("missing FP32 state key '{km}'"))
+                        })?;
+                        let v = state.get(&kv).ok_or_else(|| {
+                            OptimError::InvalidConfig(format!("missing FP32 state key '{kv}'"))
+                        })?;
+                        validate_state_tensor(&km, m, DType::F32, p_dims)?;
+                        validate_state_tensor(&kv, v, DType::F32, p_dims)?;
+                        g_states.push(Some(AdamMoment::Fp32(Box::new(AdamFp32Moment {
+                            m: m.deep_copy()?,
+                            v: v.deep_copy()?,
+                        }))));
+                    } else {
+                        g_states.push(None);
+                    }
+                }
+            }
+            new_states.push(g_states);
+        }
+        self.step_count = new_step;
+        self.device_step = None;
+        self.device_step_dirty = false;
+        self.states = new_states;
+        Ok(())
     }
 }

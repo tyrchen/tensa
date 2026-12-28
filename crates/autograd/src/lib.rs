@@ -12,6 +12,7 @@ pub mod error;
 pub mod fused_blocks;
 pub mod norm_seq;
 pub mod pool_grid;
+pub mod qat;
 pub mod variable;
 
 pub use adaln::{adaln_modulate, gate_residual_add, mish, rope_interleaved_bshd, sdpa_bshd};
@@ -31,8 +32,9 @@ pub use custom::{
 pub use error::{AutogradError, Result};
 pub use fused_blocks::{gelu_mlp_bias, mha_qkv_sdpa, swiglu_mlp};
 pub use norm_seq::{
-    MoeOutput, batch_norm, dora_linear, fake_quantize_ste, group_norm, gru_forward, layer_norm,
-    lstm_forward, moe_grouped_ffn, rms_norm, rope_1d, rope_2d, rope_3d, sdpa_general,
-    selective_scan_ssm, spectral_norm, stft_diff, swiglu, weight_norm,
+    MoeOutput, batch_norm, dora_linear, group_norm, gru_forward, layer_norm, lstm_forward,
+    moe_grouped_ffn, rms_norm, rope_1d, rope_2d, rope_3d, sdpa_general, selective_scan_ssm,
+    spectral_norm, stft_diff, swiglu, weight_norm,
 };
+pub use qat::{FusedGroupQatSteFn, fake_quantize_group_ste, fake_quantize_ste};
 pub use variable::{GradHook, GradNode, VarId, Variable, grad, unbroadcast_var};

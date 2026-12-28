@@ -14,8 +14,10 @@ pub use losses::{
     kl_div_loss, l1_loss, mse_loss, smooth_l1_loss, triplet_margin_loss, wgan_gp_penalty,
 };
 pub use optimizers::{
-    Adafactor, AdamW, Ema, Lbfgs, Lion, Muon, Optimizer, ParamGroup, RmsProp, Sgd, clip_grad_norm,
+    Adafactor, AdamW, Ema, HybridOptimizer, Lbfgs, Lion, Muon, Optimizer, ParamGroup, RmsProp, Sgd,
+    clip_grad_norm, clip_grad_norm_device, compute_grad_clip_guard,
 };
 pub use schedulers::{
-    ConstantLr, CosineAnnealingLr, LinearLr, LrScheduler, OneCycleLr, ReduceLROnPlateau, WsdLr,
+    ConstantLr, CosineAnnealingLr, LinearLr, LrScheduler, OneCycleLr, ReduceLROnPlateau,
+    SequentialLr, WsdLr,
 };

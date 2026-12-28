@@ -209,12 +209,28 @@ __device__ __forceinline__ T simd_max(T v) {
     }
     return v;
 }
+__device__ __forceinline__ float simd_max_f32(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float other = __shfl_xor_sync(TENSA_FULL_MASK, v, o);
+        v = fmaxf(v, other);
+    }
+    return v;
+}
 template <typename T>
 __device__ __forceinline__ T simd_min(T v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
         const T other = __shfl_xor_sync(TENSA_FULL_MASK, v, o);
         v = other < v ? other : v;
+    }
+    return v;
+}
+__device__ __forceinline__ float simd_min_f32(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float other = __shfl_xor_sync(TENSA_FULL_MASK, v, o);
+        v = fminf(v, other);
     }
     return v;
 }

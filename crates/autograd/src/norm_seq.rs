@@ -937,50 +937,10 @@ fn scatter_add_rows<B: PrimBackend>(
 }
 
 // ================================================================================================
-// QAT (Straight-Through Estimator) & DoRA (Weight-Decomposed Low-Rank Adaptation)
+// QAT (re-exported from `crate::qat`) & DoRA (Weight-Decomposed Low-Rank Adaptation)
 // ================================================================================================
 
-/// Quantization-Aware Training (QAT) affine fake-quantization with Straight-Through Estimator
-/// (`STE`): forward rounds & clamps to `[qmin, qmax]`, backward passes gradient straight through
-/// inside the clamp range and zeroes outside.
-///
-/// # Errors
-/// Propagates execution errors.
-pub fn fake_quantize_ste<B: PrimBackend>(
-    x: &Variable<B>,
-    scale: f32,
-    zero_point: f32,
-    qmin: i32,
-    qmax: i32,
-) -> Result<Variable<B>> {
-    if scale <= 0.0 || !scale.is_finite() {
-        return Err(AutogradError::InvalidGrad(
-            "fake_quantize_ste scale must be positive finite".to_owned(),
-        ));
-    }
-    let lo = qmin as f32;
-    let hi = qmax as f32;
-    let x_v = x.data().to_vec_f32()?;
-    let mut q_v = Vec::with_capacity(x_v.len());
-    let mut mask_v = Vec::with_capacity(x_v.len());
-    for &v in &x_v {
-        let q = (v / scale + zero_point).round();
-        let in_range = q >= lo && q <= hi;
-        mask_v.push(if in_range { 1.0_f32 } else { 0.0_f32 });
-        let qc = q.clamp(lo, hi);
-        q_v.push((qc - zero_point) * scale);
-    }
-    let out = Tensor::from_slice_f32(x.device(), &q_v, x.shape().clone())?;
-    let mask_t = Tensor::from_slice_f32(x.device(), &mask_v, x.shape().clone())?;
-    let gnode = (is_grad_enabled() && x.requires_grad()).then(|| {
-        Arc::new(GradNode::new(
-            "fake_quantize_ste",
-            vec![x.clone()],
-            move |g| Ok(vec![Some(g.mul(&Variable::constant(mask_t.clone()))?)]),
-        ))
-    });
-    Ok(Variable::from_op(out, gnode))
-}
+pub use crate::qat::fake_quantize_ste;
 
 /// Differentiable Weight-Decomposed Low-Rank Adaptation (`DoRA`, Liu et al. 2024):
 /// `W_eff = magnitude * (W_base + scaling * (lora_b @ lora_a)) / ||W_base + scaling * B @ A||_row`,

@@ -22,6 +22,8 @@ const CUDA_FILES: &[&str] = &[
     "cuda/infer_attn_lora.cu",
     "cuda/audio_infer.cu",
     "cuda/train_bf16.cu",
+    "cuda/qat_ste.cu",
+    "cuda/optim_fused.cu",
     "cuda/audio_train.cu",
     "cuda/vision_f32.cu",
     "cuda/vision_train_f32.cu",

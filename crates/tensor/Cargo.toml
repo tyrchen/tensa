@@ -14,7 +14,7 @@ readme.workspace = true
 
 [features]
 default = []
-cuda = ["dep:tensa-cuda", "dep:tensa-ops", "tensa-ops/cuda"]
+cuda = ["dep:tensa-cuda", "tensa-ops/cuda"]
 
 [dependencies]
 half.workspace = true
@@ -25,7 +25,7 @@ safetensors.workspace = true
 tensa-core.workspace = true
 tensa-cpu.workspace = true
 tensa-cuda = { workspace = true, optional = true }
-tensa-ops = { workspace = true, optional = true }
+tensa-ops.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

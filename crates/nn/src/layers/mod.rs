@@ -16,5 +16,5 @@ pub use blocks::{
     TransformerBlock, UNetBlock,
 };
 pub use conv::{Conv1d, Conv2d, Conv3d, ConvTranspose1d, ConvTranspose2d};
-pub use linear::{Embedding, Linear, LoraConfig, LoraLinear};
+pub use linear::{DoraLinearLayer, Embedding, Linear, LoraConfig, LoraLinear};
 pub use norm::{BatchNorm, Dropout, GroupNorm, LayerNorm, RmsNorm};

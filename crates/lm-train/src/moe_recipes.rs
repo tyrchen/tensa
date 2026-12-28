@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use tensa_autograd::{Variable, dora_linear, moe_grouped_ffn, rms_norm, sdpa_general};
+use tensa_autograd::{Variable, moe_grouped_ffn, rms_norm, sdpa_general};
 use tensa_graph::checkpoint;
 use tensa_nn::{
     Embedding, Linear, Module, MultiheadAttention, Parameter, RmsNorm, init, join_prefix,
@@ -337,77 +337,4 @@ impl<B: PrimBackend> Module<B> for MoeCausalLm<B> {
     }
 }
 
-/// Trainable DoRA (Weight-Decomposed Low-Rank Adaptation) wrapper freezing `w_base` while training
-/// `lora_a`, `lora_b`, and per-row `magnitude` (`clade:DES-497`, M4-PR1).
-#[derive(Debug, Clone)]
-pub struct DoraLinearLayer<B: PrimBackend> {
-    /// Frozen base weight `[out_features, in_features]`.
-    pub w_base: Parameter<B>,
-    /// Trainable LoRA A matrix `[rank, in_features]`.
-    pub lora_a: Parameter<B>,
-    /// Trainable LoRA B matrix `[out_features, rank]`.
-    pub lora_b: Parameter<B>,
-    /// Trainable per-row magnitude vector `[out_features, 1]`.
-    pub magnitude: Parameter<B>,
-    /// Scaling factor `alpha / rank`.
-    pub scaling: f32,
-}
-
-impl<B: PrimBackend> DoraLinearLayer<B> {
-    /// Wraps a base weight tensor with DoRA rank-`r` adapters (initializes `magnitude =
-    /// ||W_base||_row` and `lora_b = 0` so step 0 reproduces `W_base` identically!).
-    ///
-    /// # Errors
-    /// Propagates allocation/shape errors.
-    pub fn from_base_weight(base_weight: Tensor<B>, rank: usize, alpha: f32) -> Result<Self> {
-        let map_t = |e: tensa_tensor::TensorError| LmTrainError::Config(e.to_string());
-        let map_nn = |e: tensa_nn::NnError| LmTrainError::Config(e.to_string());
-        let (out_f, in_f) = (base_weight.dims()[0], base_weight.dims()[1]);
-        let dev = base_weight.device();
-        let row_norm = base_weight
-            .square()
-            .map_err(map_t)?
-            .sum_dim(1, true)
-            .map_err(map_t)?
-            .add_scalar(1e-8)
-            .map_err(map_t)?
-            .sqrt()
-            .map_err(map_t)?;
-        let lora_a = init::kaiming_uniform(dev, [rank, in_f], 5.0_f32.sqrt()).map_err(map_nn)?;
-        let lora_b = init::zeros(dev, [out_f, rank]).map_err(map_nn)?;
-        Ok(Self {
-            w_base: Parameter::with_requires_grad(base_weight, false),
-            lora_a: Parameter::new(lora_a),
-            lora_b: Parameter::new(lora_b),
-            magnitude: Parameter::new(row_norm),
-            scaling: alpha / (rank.max(1) as f32),
-        })
-    }
-
-    /// Forward pass through [`dora_linear`].
-    ///
-    /// # Errors
-    /// Propagates autograd errors.
-    pub fn forward(&self, x: &Variable<B>) -> Result<Variable<B>> {
-        dora_linear(
-            x,
-            &self.w_base.var(),
-            &self.lora_a.var(),
-            &self.lora_b.var(),
-            &self.magnitude.var(),
-            self.scaling,
-            None,
-            1e-8,
-        )
-        .map_err(|e| LmTrainError::Config(e.to_string()))
-    }
-}
-
-impl<B: PrimBackend> Module<B> for DoraLinearLayer<B> {
-    fn named_parameters(&self, prefix: &str, out: &mut BTreeMap<String, Parameter<B>>) {
-        out.insert(join_prefix(prefix, "w_base"), self.w_base.clone());
-        out.insert(join_prefix(prefix, "lora_a"), self.lora_a.clone());
-        out.insert(join_prefix(prefix, "lora_b"), self.lora_b.clone());
-        out.insert(join_prefix(prefix, "magnitude"), self.magnitude.clone());
-    }
-}
+pub use tensa_nn::DoraLinearLayer;

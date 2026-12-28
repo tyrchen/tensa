@@ -8096,9 +8096,13 @@ name = "tensa-conformance"
 version = "0.17.0"
 dependencies = [
  "anyhow",
+ "half",
  "serde",
  "serde_json",
  "tensa-core",
+ "tensa-cpu",
+ "tensa-metal",
+ "tensa-ops",
 ]
 
 [[package]]
@@ -8592,6 +8596,7 @@ dependencies = [
  "tensa-cuda",
  "tensa-metal",
  "tensa-nn",
+ "tensa-ops",
  "tensa-tensor",
  "thiserror 2.0.21",
 ]

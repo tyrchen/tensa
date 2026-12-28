@@ -38,6 +38,8 @@ fn main() {
     }
     if train {
         include_files.push("train_bf16.metal".to_owned());
+        include_files.push("qat_ste.metal".to_owned());
+        include_files.push("optim_fused.metal".to_owned());
     }
     if train_vision {
         include_files.push("vision_f32.metal".to_owned());

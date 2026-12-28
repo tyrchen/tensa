@@ -4,9 +4,10 @@
 
 use std::collections::VecDeque;
 
-use tensa_nn::Parameter;
+use tensa_nn::{Parameter, StateDict};
 use tensa_tensor::{PrimBackend, Tensor};
 
+use super::{decode_step_tensor, encode_step_tensor};
 use crate::error::{OptimError, Result};
 
 // ================================================================================================
@@ -235,5 +236,49 @@ impl<B: PrimBackend> Ema<B> {
     #[must_use]
     pub fn shadow_weights(&self) -> &[Tensor<B>] {
         &self.shadow
+    }
+
+    /// Exports EMA update count and shadow weight tensors for lossless checkpoint resume.
+    ///
+    /// # Errors
+    /// Propagates device copy errors.
+    pub fn state_dict(&self) -> Result<StateDict<B>> {
+        let mut out = StateDict::new();
+        if let Some(first) = self.shadow.first() {
+            out.insert(
+                "num_updates".to_owned(),
+                encode_step_tensor(first.device(), self.num_updates)?,
+            );
+        }
+        for (i, w) in self.shadow.iter().enumerate() {
+            out.insert(format!("shadow.{i}"), w.deep_copy()?);
+        }
+        Ok(out)
+    }
+
+    /// Restores EMA update count and shadow weight tensors from a previously exported
+    /// [`StateDict`].
+    ///
+    /// # Errors
+    /// Returns [`OptimError::InvalidConfig`] on missing or mismatched shadow tensors.
+    pub fn load_state_dict(&mut self, state: &StateDict<B>) -> Result<()> {
+        if let Some(step_t) = state.get("num_updates") {
+            self.num_updates = decode_step_tensor(step_t)?;
+        }
+        for (i, dst) in self.shadow.iter_mut().enumerate() {
+            let key = format!("shadow.{i}");
+            let src = state.get(&key).ok_or_else(|| {
+                OptimError::InvalidConfig(format!("missing EMA state tensor '{key}'"))
+            })?;
+            if src.dims() != dst.dims() {
+                return Err(OptimError::InvalidConfig(format!(
+                    "EMA state tensor '{key}' shape {:?} != expected {:?}",
+                    src.dims(),
+                    dst.dims()
+                )));
+            }
+            *dst = src.deep_copy()?;
+        }
+        Ok(())
     }
 }

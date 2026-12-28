@@ -1,9 +1,10 @@
 //! [`Sgd`] (Momentum/Nesterov), [`Lion`], and [`RmsProp`] optimizers (`clade:DES-504`).
 #![forbid(unsafe_code)]
 
+use tensa_nn::StateDict;
 use tensa_tensor::{PrimBackend, Tensor};
 
-use super::{Optimizer, ParamGroup};
+use super::{Optimizer, ParamGroup, update_group_lr_scale, validate_state_tensor};
 use crate::error::Result;
 
 // ================================================================================================
@@ -86,12 +87,47 @@ impl<B: PrimBackend> Optimizer<B> for Sgd<B> {
 
     fn set_lr(&mut self, lr: f32) {
         for g in &mut self.groups {
-            g.lr = lr;
+            g.apply_base_lr(lr);
         }
     }
 
     fn lr(&self) -> f32 {
         self.groups.first().map_or(0.0, |g| g.lr)
+    }
+
+    fn set_group_lr_scale(&mut self, group_idx: usize, scale: f32) -> Result<()> {
+        update_group_lr_scale(&mut self.groups, group_idx, scale)
+    }
+
+    fn state_dict(&self) -> Result<StateDict<B>> {
+        let mut out = StateDict::new();
+        for (gi, g_vels) in self.velocities.iter().enumerate() {
+            for (pi, v) in g_vels.iter().enumerate() {
+                if let Some(vel) = v {
+                    out.insert(format!("g{gi}.p{pi}.vel"), vel.deep_copy()?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn load_state_dict(&mut self, state: &StateDict<B>) -> Result<()> {
+        let mut new_vels: Vec<Vec<Option<Tensor<B>>>> = Vec::with_capacity(self.groups.len());
+        for (gi, group) in self.groups.iter().enumerate() {
+            let mut g_vels = Vec::with_capacity(group.params.len());
+            for (pi, param) in group.params.iter().enumerate() {
+                let key = format!("g{gi}.p{pi}.vel");
+                if let Some(vel) = state.get(&key) {
+                    validate_state_tensor(&key, vel, param.data().dtype(), param.shape().dims())?;
+                    g_vels.push(Some(vel.deep_copy()?));
+                } else {
+                    g_vels.push(None);
+                }
+            }
+            new_vels.push(g_vels);
+        }
+        self.velocities = new_vels;
+        Ok(())
     }
 }
 
@@ -171,12 +207,47 @@ impl<B: PrimBackend> Optimizer<B> for Lion<B> {
 
     fn set_lr(&mut self, lr: f32) {
         for g in &mut self.groups {
-            g.lr = lr;
+            g.apply_base_lr(lr);
         }
     }
 
     fn lr(&self) -> f32 {
         self.groups.first().map_or(0.0, |g| g.lr)
+    }
+
+    fn set_group_lr_scale(&mut self, group_idx: usize, scale: f32) -> Result<()> {
+        update_group_lr_scale(&mut self.groups, group_idx, scale)
+    }
+
+    fn state_dict(&self) -> Result<StateDict<B>> {
+        let mut out = StateDict::new();
+        for (gi, g_moms) in self.moments.iter().enumerate() {
+            for (pi, m) in g_moms.iter().enumerate() {
+                if let Some(mom) = m {
+                    out.insert(format!("g{gi}.p{pi}.m"), mom.deep_copy()?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn load_state_dict(&mut self, state: &StateDict<B>) -> Result<()> {
+        let mut new_moms: Vec<Vec<Option<Tensor<B>>>> = Vec::with_capacity(self.groups.len());
+        for (gi, group) in self.groups.iter().enumerate() {
+            let mut g_moms = Vec::with_capacity(group.params.len());
+            for (pi, param) in group.params.iter().enumerate() {
+                let key = format!("g{gi}.p{pi}.m");
+                if let Some(mom) = state.get(&key) {
+                    validate_state_tensor(&key, mom, param.data().dtype(), param.shape().dims())?;
+                    g_moms.push(Some(mom.deep_copy()?));
+                } else {
+                    g_moms.push(None);
+                }
+            }
+            new_moms.push(g_moms);
+        }
+        self.moments = new_moms;
+        Ok(())
     }
 }
 
@@ -264,11 +335,67 @@ impl<B: PrimBackend> Optimizer<B> for RmsProp<B> {
 
     fn set_lr(&mut self, lr: f32) {
         for g in &mut self.groups {
-            g.lr = lr;
+            g.apply_base_lr(lr);
         }
     }
 
     fn lr(&self) -> f32 {
         self.groups.first().map_or(0.0, |g| g.lr)
+    }
+
+    fn set_group_lr_scale(&mut self, group_idx: usize, scale: f32) -> Result<()> {
+        update_group_lr_scale(&mut self.groups, group_idx, scale)
+    }
+
+    fn state_dict(&self) -> Result<StateDict<B>> {
+        let mut out = StateDict::new();
+        for (gi, g_sq) in self.sq_avg.iter().enumerate() {
+            for (pi, v) in g_sq.iter().enumerate() {
+                if let Some(sq) = v {
+                    out.insert(format!("g{gi}.p{pi}.sq_avg"), sq.deep_copy()?);
+                }
+            }
+        }
+        for (gi, g_buf) in self.bufs.iter().enumerate() {
+            for (pi, b) in g_buf.iter().enumerate() {
+                if let Some(buf) = b {
+                    out.insert(format!("g{gi}.p{pi}.buf"), buf.deep_copy()?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn load_state_dict(&mut self, state: &StateDict<B>) -> Result<()> {
+        let mut new_sq: Vec<Vec<Option<Tensor<B>>>> = Vec::with_capacity(self.groups.len());
+        let mut new_bufs: Vec<Vec<Option<Tensor<B>>>> = Vec::with_capacity(self.groups.len());
+        for (gi, group) in self.groups.iter().enumerate() {
+            let mut g_sq = Vec::with_capacity(group.params.len());
+            let mut g_bufs = Vec::with_capacity(group.params.len());
+            for (pi, param) in group.params.iter().enumerate() {
+                let dtype = param.data().dtype();
+                let p_shape = param.shape();
+                let dims = p_shape.dims();
+                let ksq = format!("g{gi}.p{pi}.sq_avg");
+                if let Some(sq) = state.get(&ksq) {
+                    validate_state_tensor(&ksq, sq, dtype, dims)?;
+                    g_sq.push(Some(sq.deep_copy()?));
+                } else {
+                    g_sq.push(None);
+                }
+                let kbuf = format!("g{gi}.p{pi}.buf");
+                if let Some(buf) = state.get(&kbuf) {
+                    validate_state_tensor(&kbuf, buf, dtype, dims)?;
+                    g_bufs.push(Some(buf.deep_copy()?));
+                } else {
+                    g_bufs.push(None);
+                }
+            }
+            new_sq.push(g_sq);
+            new_bufs.push(g_bufs);
+        }
+        self.sq_avg = new_sq;
+        self.bufs = new_bufs;
+        Ok(())
     }
 }
