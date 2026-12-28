@@ -2044,3 +2044,195 @@ fn test_should_match_fp64_reference_for_causal_lm_forward_helpers() {
          (lse={lse_err:.6}) | sdpa_decode={dec_err:.6}"
     );
 }
+
+#[test]
+fn test_should_match_sdpa_fa2_bwd_large_causal_gqa_with_and_without_lse() {
+    let (dev, ops) = setup();
+    let mut rng = Rng::new(0xFA20_B00D);
+
+    // Non-multiple-of-64 sequence length (`137`) tests both interior full-valid tiles and
+    // boundary causal masked tiles across `d64` and `d128`, with both `has_lse=0` and `has_lse=1`.
+    for (label, s, nh, kvh, hd) in [
+        (
+            "FA2_Causal_GQA_d64_s137",
+            137_usize,
+            8_usize,
+            2_usize,
+            64_usize,
+        ),
+        (
+            "FA2_Causal_GQA_d128_s137",
+            137_usize,
+            8_usize,
+            2_usize,
+            128_usize,
+        ),
+    ] {
+        let q = rng.bf16_vec(s * nh * hd, 0.45);
+        let k = rng.bf16_vec(s * kvh * hd, 0.45);
+        let v = rng.bf16_vec(s * kvh * hd, 0.45);
+        let do_in = rng.bf16_vec(s * nh * hd, 0.45);
+        let scale = (hd as f32).sqrt().recip();
+
+        let p_base = SdpaBwdParams {
+            q_len: s as u32,
+            kv_len: s as u32,
+            n_heads: nh as u32,
+            kv_heads: kvh as u32,
+            head_dim: hd as u32,
+            mask_mode: SdpaMaskMode::Causal as u32,
+            split_or_window: 0,
+            accumulate_kv: 0,
+            scale,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let (o_bf16, exp_dq, exp_dk, exp_dv) = cpu_sdpa_fwd_and_bwd(&q, &k, &v, &do_in, &p_base);
+
+        let buf_q = dev.buffer_from_slice(&q).unwrap();
+        let buf_k = dev.buffer_from_slice(&k).unwrap();
+        let buf_v = dev.buffer_from_slice(&v).unwrap();
+        let buf_do = dev.buffer_from_slice(&do_in).unwrap();
+        let buf_o_ref = dev.buffer_from_slice(&o_bf16).unwrap();
+
+        // Case A: backward-only (`has_lse = 0`) recomputes LSE internally
+        {
+            let buf_dq = dev
+                .alloc_zeroed_buffer(s * nh * hd * 2, tensa_core::Placement::Host)
+                .unwrap();
+            let buf_lse = dev
+                .alloc_zeroed_buffer(s * nh * 4, tensa_core::Placement::Host)
+                .unwrap();
+            let buf_delta = dev
+                .alloc_zeroed_buffer(s * nh * 4, tensa_core::Placement::Host)
+                .unwrap();
+            let buf_dk = dev
+                .alloc_zeroed_buffer(s * kvh * hd * 4, tensa_core::Placement::Host)
+                .unwrap();
+            let buf_dv = dev
+                .alloc_zeroed_buffer(s * kvh * hd * 4, tensa_core::Placement::Host)
+                .unwrap();
+
+            let mut batch = dev.begin_batch().unwrap();
+            ops.sdpa_bwd_dq_lse_bf16(
+                &mut batch,
+                buf_q.view(),
+                buf_k.view(),
+                buf_v.view(),
+                buf_o_ref.view(),
+                buf_do.view(),
+                buf_dq.view(),
+                buf_lse.view(),
+                buf_delta.view(),
+                &p_base,
+            )
+            .unwrap();
+            batch.barrier().unwrap();
+            ops.sdpa_bwd_dkv_bf16(
+                &mut batch,
+                buf_q.view(),
+                buf_k.view(),
+                buf_v.view(),
+                buf_do.view(),
+                buf_lse.view(),
+                buf_delta.view(),
+                buf_dk.view(),
+                buf_dv.view(),
+                &p_base,
+            )
+            .unwrap();
+            batch.commit_and_wait().unwrap();
+
+            let err_dq = rel_l2_bf16(&buf_dq.to_vec::<bf16>().unwrap(), &exp_dq);
+            let err_dk = rel_l2_f32(&buf_dk.to_vec::<f32>().unwrap(), &exp_dk);
+            let err_dv = rel_l2_f32(&buf_dv.to_vec::<f32>().unwrap(), &exp_dv);
+            assert!(err_dq < 6e-3, "{label} (has_lse=0) dQ rel_l2={err_dq:.6}");
+            assert!(err_dk < 6e-3, "{label} (has_lse=0) dK rel_l2={err_dk:.6}");
+            assert!(err_dv < 6e-3, "{label} (has_lse=0) dV rel_l2={err_dv:.6}");
+        }
+
+        // Case B: fwd + bwd reusing forward `lse` (`has_lse = 1`)
+        {
+            let buf_o = dev
+                .alloc_zeroed_buffer(s * nh * hd * 2, tensa_core::Placement::Host)
+                .unwrap();
+            let buf_lse = dev
+                .alloc_zeroed_buffer(s * nh * 4, tensa_core::Placement::Host)
+                .unwrap();
+            let buf_dq = dev
+                .alloc_zeroed_buffer(s * nh * hd * 2, tensa_core::Placement::Host)
+                .unwrap();
+            let buf_delta = dev
+                .alloc_zeroed_buffer(s * nh * 4, tensa_core::Placement::Host)
+                .unwrap();
+            let buf_dk = dev
+                .alloc_zeroed_buffer(s * kvh * hd * 4, tensa_core::Placement::Host)
+                .unwrap();
+            let buf_dv = dev
+                .alloc_zeroed_buffer(s * kvh * hd * 4, tensa_core::Placement::Host)
+                .unwrap();
+
+            let fwd_p = tensa_ops::SdpaFwdParams {
+                q_len: s as u32,
+                kv_len: s as u32,
+                n_heads: nh as u32,
+                kv_heads: kvh as u32,
+                head_dim: hd as u32,
+                q_pos_offset: 0,
+                scale,
+                _pad: 0,
+            };
+            let mut p_reuse = p_base;
+            p_reuse._pad0 = 1;
+
+            let mut batch = dev.begin_batch().unwrap();
+            ops.sdpa_fwd_causal_bf16(
+                &mut batch,
+                buf_q.view(),
+                buf_k.view(),
+                buf_v.view(),
+                buf_o.view(),
+                buf_lse.view(),
+                &fwd_p,
+            )
+            .unwrap();
+            batch.barrier().unwrap();
+            ops.sdpa_bwd_dq_lse_bf16(
+                &mut batch,
+                buf_q.view(),
+                buf_k.view(),
+                buf_v.view(),
+                buf_o.view(),
+                buf_do.view(),
+                buf_dq.view(),
+                buf_lse.view(),
+                buf_delta.view(),
+                &p_reuse,
+            )
+            .unwrap();
+            batch.barrier().unwrap();
+            ops.sdpa_bwd_dkv_bf16(
+                &mut batch,
+                buf_q.view(),
+                buf_k.view(),
+                buf_v.view(),
+                buf_do.view(),
+                buf_lse.view(),
+                buf_delta.view(),
+                buf_dk.view(),
+                buf_dv.view(),
+                &p_reuse,
+            )
+            .unwrap();
+            batch.commit_and_wait().unwrap();
+
+            let err_dq = rel_l2_bf16(&buf_dq.to_vec::<bf16>().unwrap(), &exp_dq);
+            let err_dk = rel_l2_f32(&buf_dk.to_vec::<f32>().unwrap(), &exp_dk);
+            let err_dv = rel_l2_f32(&buf_dv.to_vec::<f32>().unwrap(), &exp_dv);
+            assert!(err_dq < 6e-3, "{label} (has_lse=1) dQ rel_l2={err_dq:.6}");
+            assert!(err_dk < 6e-3, "{label} (has_lse=1) dK rel_l2={err_dk:.6}");
+            assert!(err_dv < 6e-3, "{label} (has_lse=1) dV rel_l2={err_dv:.6}");
+        }
+    }
+}

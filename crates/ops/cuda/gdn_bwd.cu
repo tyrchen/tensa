@@ -399,7 +399,7 @@ TENSA_KERNEL_BOUNDS(256, 4) hc_mix_fwd_f32(
 
 // 1 CTA (256 threads) per token `n`: `float4` coalesced streaming + CTA shared reduction
 // -> ZERO global atomics on `dalpha` and `dbeta`.
-TENSA_KERNEL_BOUNDS(256, 4) hc_mix_bwd_f32(
+TENSA_KERNEL_BOUNDS(256, 2) hc_mix_bwd_f32(
     TENSA_GRID_PARAM,
     const float* __restrict__ x,
     const float* __restrict__ branch,
@@ -575,8 +575,11 @@ TENSA_KERNEL_BOUNDS(256, 4) hc_mix_bwd_f32(
     }
 }
 
-// 4 warps (128 threads) per CTA, 1 warp per query: single-pass online FlashAttention softmax.
-TENSA_KERNEL_BOUNDS(128, 4) qsa_sparse_attn_fwd_f32(
+// 8 warps (256 threads) per CTA covering 8 consecutive queries `(q_base_i..q_base_i+8)` of one
+// `(b, hq)`: grid = `(ceil(seq_len / 8), batch * hq, 1)`, block = `(256, 1, 1)`.
+// When the 8 queries share `block_indices` (standard block-sparse QSA), stages 16-row K/V chunks
+// into SMEM once across all 8 warps (8x less KV HBM traffic, zero spills).
+TENSA_KERNEL_BOUNDS(256, 2) qsa_sparse_attn_fwd_f32(
     TENSA_GRID_PARAM,
     const float* __restrict__ q,
     const float* __restrict__ k,
@@ -586,78 +589,161 @@ TENSA_KERNEL_BOUNDS(128, 4) qsa_sparse_attn_fwd_f32(
     float* __restrict__ lse_out,
     const QsaSparseAttnParams p
 ) {
-    const uint total_q = p.batch * p.hq * p.seq_len;
     const uint tid = thread_index_in_threadgroup();
+    const uint warp_id = tid >> 5;
     const uint lane = tid & 31u;
-    const uint gid = (threadgroup_position_in_grid().x << 2) + (tid >> 5);
-    if (gid >= total_q) return;
+    const uint q_base_i = threadgroup_position_in_grid().x * 8u;
+    const uint bhq = threadgroup_position_in_grid().y;
+    if (q_base_i >= p.seq_len || bhq >= p.batch * p.hq) return;
 
-    const uint qi = gid % p.seq_len;
-    const uint tmp = gid / p.seq_len;
-    const uint hq_i = tmp % p.hq;
-    const uint b = tmp / p.hq;
+    const uint hq_i = bhq % p.hq;
+    const uint b = bhq / p.hq;
     const uint hkv_i = hq_i / (p.hq / p.hkv);
+    const uint qi = q_base_i + warp_id;
+    const bool q_active = (qi < p.seq_len);
+    const uint q_max_blk = min(q_base_i + 8u, p.seq_len) - 1u;
 
-    const long long q_base = static_cast<long long>(gid) * p.head_dim;
+    const long long q_base = (static_cast<long long>(bhq) * p.seq_len + (q_active ? qi : 0u)) * p.head_dim;
     const long long kv_head_base = (static_cast<long long>(b) * p.hkv + hkv_i) * p.seq_len * p.head_dim;
-    const long long blk_base = (static_cast<long long>(b) * p.seq_len + qi) * p.top_b;
+
+    __shared__ float sK[16][128];
+    __shared__ float sV[16][128];
+    __shared__ uint s_same_blks;
 
     if (p.head_dim <= 128u) {
+        if (tid == 0u) {
+            uint same = 1u;
+            const long long b0_base = (static_cast<long long>(b) * p.seq_len + q_base_i) * p.top_b;
+            const uint q_lim = min(q_base_i + 8u, p.seq_len);
+            for (uint qj = q_base_i + 1u; qj < q_lim && same; ++qj) {
+                const long long bj_base = (static_cast<long long>(b) * p.seq_len + qj) * p.top_b;
+                for (uint bi = 0u; bi < p.top_b; ++bi) {
+                    if (__ldg(block_indices + b0_base + bi) != __ldg(block_indices + bj_base + bi)) {
+                        same = 0u;
+                        break;
+                    }
+                }
+            }
+            s_same_blks = same;
+        }
+        __syncthreads();
+
         const uint d0 = lane, d1 = lane + 32u, d2 = lane + 64u, d3 = lane + 96u;
         const bool v0 = (d0 < p.head_dim), v1 = (d1 < p.head_dim), v2 = (d2 < p.head_dim), v3 = (d3 < p.head_dim);
-        const float q0 = v0 ? __ldg(q + q_base + d0) : 0.0f;
-        const float q1 = v1 ? __ldg(q + q_base + d1) : 0.0f;
-        const float q2 = v2 ? __ldg(q + q_base + d2) : 0.0f;
-        const float q3 = v3 ? __ldg(q + q_base + d3) : 0.0f;
+        const float q0 = (q_active && v0) ? __ldg(q + q_base + d0) : 0.0f;
+        const float q1 = (q_active && v1) ? __ldg(q + q_base + d1) : 0.0f;
+        const float q2 = (q_active && v2) ? __ldg(q + q_base + d2) : 0.0f;
+        const float q3 = (q_active && v3) ? __ldg(q + q_base + d3) : 0.0f;
 
         float m_i = -1e38f;
         float l_i = 0.0f;
         float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 
-        for (uint bi = 0u; bi < p.top_b; ++bi) {
-            const uint blk = __ldg(block_indices + blk_base + bi);
-            bool dup = false;
-            for (uint prev = 0u; prev < bi; ++prev) {
-                if (__ldg(block_indices + blk_base + prev) == blk) { dup = true; break; }
+        if (s_same_blks != 0u) {
+            const long long b0_base = (static_cast<long long>(b) * p.seq_len + q_base_i) * p.top_b;
+            for (uint bi = 0u; bi < p.top_b; ++bi) {
+                const uint blk = __ldg(block_indices + b0_base + bi);
+                bool dup = false;
+                for (uint prev = 0u; prev < bi; ++prev) {
+                    if (__ldg(block_indices + b0_base + prev) == blk) { dup = true; break; }
+                }
+                if (dup) continue;
+                const unsigned long long k_start = static_cast<unsigned long long>(blk) * p.block_size;
+                if (k_start > q_max_blk || k_start >= p.seq_len) continue;
+                const unsigned long long k_end = min(
+                    k_start + p.block_size,
+                    static_cast<unsigned long long>(min(q_max_blk + 1u, p.seq_len))
+                );
+                for (unsigned long long k_sub = k_start; k_sub < k_end; k_sub += 16ull) {
+                    const uint chunk = static_cast<uint>(min(16ull, k_end - k_sub));
+                    // 256 threads cooperatively load `chunk x head_dim` K and V into SMEM.
+                    for (uint idx = tid; idx < chunk * p.head_dim; idx += 256u) {
+                        const uint lr = idx / p.head_dim;
+                        const uint ld = idx - lr * p.head_dim;
+                        const long long kb = kv_head_base + static_cast<long long>(k_sub + lr) * p.head_dim + ld;
+                        sK[lr][ld] = __ldg(k + kb);
+                        sV[lr][ld] = __ldg(v + kb);
+                    }
+                    __syncthreads();
+
+                    if (q_active && k_sub <= qi) {
+                        const uint lim = static_cast<uint>(min(
+                            static_cast<unsigned long long>(chunk),
+                            static_cast<unsigned long long>(qi) + 1ull - k_sub
+                        ));
+                        for (uint lr = 0u; lr < lim; ++lr) {
+                            float dot = 0.0f;
+                            if (v0) dot = fmaf(q0, sK[lr][d0], dot);
+                            if (v1) dot = fmaf(q1, sK[lr][d1], dot);
+                            if (v2) dot = fmaf(q2, sK[lr][d2], dot);
+                            if (v3) dot = fmaf(q3, sK[lr][d3], dot);
+                            const float s = simd_sum(dot) * p.scale;
+                            const float m_new = fmaxf(m_i, s);
+                            const float alpha = (l_i > 0.0f) ? __expf(m_i - m_new) : 0.0f;
+                            const float pk = __expf(s - m_new);
+                            l_i = l_i * alpha + pk;
+                            m_i = m_new;
+                            if (v0) o0 = fmaf(pk, sV[lr][d0], o0 * alpha);
+                            if (v1) o1 = fmaf(pk, sV[lr][d1], o1 * alpha);
+                            if (v2) o2 = fmaf(pk, sV[lr][d2], o2 * alpha);
+                            if (v3) o3 = fmaf(pk, sV[lr][d3], o3 * alpha);
+                        }
+                    }
+                    __syncthreads();
+                }
             }
-            if (dup) continue;
-            const unsigned long long k_start = static_cast<unsigned long long>(blk) * p.block_size;
-            if (k_start > qi || k_start >= p.seq_len) continue;
-            const unsigned long long k_end = min(
-                k_start + p.block_size,
-                static_cast<unsigned long long>(min(qi + 1u, p.seq_len))
-            );
-            for (unsigned long long ki = k_start; ki < k_end; ++ki) {
-                const long long k_base = kv_head_base + static_cast<long long>(ki) * p.head_dim;
-                float dot = 0.0f;
-                if (v0) dot = fmaf(q0, __ldg(k + k_base + d0), dot);
-                if (v1) dot = fmaf(q1, __ldg(k + k_base + d1), dot);
-                if (v2) dot = fmaf(q2, __ldg(k + k_base + d2), dot);
-                if (v3) dot = fmaf(q3, __ldg(k + k_base + d3), dot);
-                const float s = simd_sum(dot) * p.scale;
-                const float m_new = fmaxf(m_i, s);
-                const float alpha = (l_i > 0.0f) ? __expf(m_i - m_new) : 0.0f;
-                const float pk = __expf(s - m_new);
-                l_i = l_i * alpha + pk;
-                m_i = m_new;
-                if (v0) o0 = fmaf(pk, __ldg(v + k_base + d0), o0 * alpha);
-                if (v1) o1 = fmaf(pk, __ldg(v + k_base + d1), o1 * alpha);
-                if (v2) o2 = fmaf(pk, __ldg(v + k_base + d2), o2 * alpha);
-                if (v3) o3 = fmaf(pk, __ldg(v + k_base + d3), o3 * alpha);
+        } else if (q_active) {
+            const long long blk_base = (static_cast<long long>(b) * p.seq_len + qi) * p.top_b;
+            for (uint bi = 0u; bi < p.top_b; ++bi) {
+                const uint blk = __ldg(block_indices + blk_base + bi);
+                bool dup = false;
+                for (uint prev = 0u; prev < bi; ++prev) {
+                    if (__ldg(block_indices + blk_base + prev) == blk) { dup = true; break; }
+                }
+                if (dup) continue;
+                const unsigned long long k_start = static_cast<unsigned long long>(blk) * p.block_size;
+                if (k_start > qi || k_start >= p.seq_len) continue;
+                const unsigned long long k_end = min(
+                    k_start + p.block_size,
+                    static_cast<unsigned long long>(min(qi + 1u, p.seq_len))
+                );
+                for (unsigned long long ki = k_start; ki < k_end; ++ki) {
+                    const long long k_base = kv_head_base + static_cast<long long>(ki) * p.head_dim;
+                    float dot = 0.0f;
+                    if (v0) dot = fmaf(q0, __ldg(k + k_base + d0), dot);
+                    if (v1) dot = fmaf(q1, __ldg(k + k_base + d1), dot);
+                    if (v2) dot = fmaf(q2, __ldg(k + k_base + d2), dot);
+                    if (v3) dot = fmaf(q3, __ldg(k + k_base + d3), dot);
+                    const float s = simd_sum(dot) * p.scale;
+                    const float m_new = fmaxf(m_i, s);
+                    const float alpha = (l_i > 0.0f) ? __expf(m_i - m_new) : 0.0f;
+                    const float pk = __expf(s - m_new);
+                    l_i = l_i * alpha + pk;
+                    m_i = m_new;
+                    if (v0) o0 = fmaf(pk, __ldg(v + k_base + d0), o0 * alpha);
+                    if (v1) o1 = fmaf(pk, __ldg(v + k_base + d1), o1 * alpha);
+                    if (v2) o2 = fmaf(pk, __ldg(v + k_base + d2), o2 * alpha);
+                    if (v3) o3 = fmaf(pk, __ldg(v + k_base + d3), o3 * alpha);
+                }
             }
         }
-        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-        if (v0) out[q_base + d0] = o0 * inv_l;
-        if (v1) out[q_base + d1] = o1 * inv_l;
-        if (v2) out[q_base + d2] = o2 * inv_l;
-        if (v3) out[q_base + d3] = o3 * inv_l;
-        if (lane == 0u) {
-            lse_out[gid] = m_i + logf(fmaxf(l_i, 1e-30f));
+
+        if (q_active) {
+            const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+            if (v0) out[q_base + d0] = o0 * inv_l;
+            if (v1) out[q_base + d1] = o1 * inv_l;
+            if (v2) out[q_base + d2] = o2 * inv_l;
+            if (v3) out[q_base + d3] = o3 * inv_l;
+            if (lane == 0u) {
+                lse_out[static_cast<long long>(bhq) * p.seq_len + qi] = m_i + logf(fmaxf(l_i, 1e-30f));
+            }
         }
         return;
     }
 
     // General head_dim > 128 path (warp-cooperative).
+    if (!q_active) return;
+    const long long blk_base = (static_cast<long long>(b) * p.seq_len + qi) * p.top_b;
     float max_s = -1e38f;
     for (uint bi = 0u; bi < p.top_b; ++bi) {
         const uint blk = __ldg(block_indices + blk_base + bi);
@@ -711,11 +797,16 @@ TENSA_KERNEL_BOUNDS(128, 4) qsa_sparse_attn_fwd_f32(
     }
     const float inv_e = 1.0f / fmaxf(sum_e, 1e-30f);
     for (uint d = lane; d < p.head_dim; d += 32u) out[q_base + d] *= inv_e;
-    if (lane == 0u) lse_out[gid] = max_s + logf(fmaxf(sum_e, 1e-30f));
+    if (lane == 0u) {
+        lse_out[static_cast<long long>(bhq) * p.seq_len + qi] = max_s + logf(fmaxf(sum_e, 1e-30f));
+    }
 }
 
-// 4 warps (128 threads) per CTA, 1 warp per query: register-resident Q/dOut/dQ.
-TENSA_KERNEL_BOUNDS(128, 4) qsa_sparse_attn_bwd_f32(
+// 8 warps (256 threads) per CTA covering 8 consecutive queries x all `gqa` query heads of one
+// `(b, hkv)`: grid = `(ceil(seq_len / 8), batch * hkv, 1)`, block = `(256, 1, 1)`.
+// Accumulates `dK` and `dV` in SMEM (`sDK[16][128]`, `sDV[16][128]`) across all `8 * gqa` queries
+// before flushing once per KV block -> `8 * gqa`x (32x for GQA=4) fewer global atomics and KV reads!
+TENSA_KERNEL_BOUNDS(256, 2) qsa_sparse_attn_bwd_f32(
     TENSA_GRID_PARAM,
     const float* __restrict__ q,
     const float* __restrict__ k,
@@ -729,42 +820,234 @@ TENSA_KERNEL_BOUNDS(128, 4) qsa_sparse_attn_bwd_f32(
     float* __restrict__ dv,
     const QsaSparseAttnParams p
 ) {
-    const uint total_q = p.batch * p.hq * p.seq_len;
     const uint tid = thread_index_in_threadgroup();
+    const uint warp_id = tid >> 5;
     const uint lane = tid & 31u;
-    const uint gid = (threadgroup_position_in_grid().x << 2) + (tid >> 5);
-    if (gid >= total_q) return;
+    const uint q_base_i = threadgroup_position_in_grid().x * 8u;
+    const uint bhkv = threadgroup_position_in_grid().y;
+    if (q_base_i >= p.seq_len || bhkv >= p.batch * p.hkv) return;
 
-    const uint qi = gid % p.seq_len;
-    const uint tmp = gid / p.seq_len;
-    const uint hq_i = tmp % p.hq;
-    const uint b = tmp / p.hq;
-    const uint hkv_i = hq_i / (p.hq / p.hkv);
+    const uint hkv_i = bhkv % p.hkv;
+    const uint b = bhkv / p.hkv;
+    const uint gqa = p.hq / p.hkv;
+    const uint hq_start = hkv_i * gqa;
+    const uint qi = q_base_i + warp_id;
+    const bool q_active = (qi < p.seq_len);
+    const uint q_max_blk = min(q_base_i + 8u, p.seq_len) - 1u;
 
-    const long long q_base = static_cast<long long>(gid) * p.head_dim;
-    const long long kv_head_base = (static_cast<long long>(b) * p.hkv + hkv_i) * p.seq_len * p.head_dim;
-    const long long blk_base = (static_cast<long long>(b) * p.seq_len + qi) * p.top_b;
-    const float lse = __ldg(lse_in + gid);
+    const long long kv_head_base = static_cast<long long>(bhkv) * p.seq_len * p.head_dim;
 
-    float delta_part = 0.0f;
-    for (uint d = lane; d < p.head_dim; d += 32u) {
-        delta_part = fmaf(__ldg(dout + q_base + d), __ldg(out + q_base + d), delta_part);
-    }
-    const float delta = simd_sum(delta_part);
+    __shared__ float sK[16][128];
+    __shared__ float sV[16][128];
+    __shared__ float sDK[16][128];
+    __shared__ float sDV[16][128];
+    __shared__ uint s_same_blks;
 
     if (p.head_dim <= 128u) {
+        if (tid == 0u) {
+            uint same = 1u;
+            const long long b0_base = (static_cast<long long>(b) * p.seq_len + q_base_i) * p.top_b;
+            const uint q_lim = min(q_base_i + 8u, p.seq_len);
+            for (uint qj = q_base_i + 1u; qj < q_lim && same; ++qj) {
+                const long long bj_base = (static_cast<long long>(b) * p.seq_len + qj) * p.top_b;
+                for (uint bi = 0u; bi < p.top_b; ++bi) {
+                    if (__ldg(block_indices + b0_base + bi) != __ldg(block_indices + bj_base + bi)) {
+                        same = 0u;
+                        break;
+                    }
+                }
+            }
+            s_same_blks = same;
+        }
+        __syncthreads();
+
         const uint d0 = lane, d1 = lane + 32u, d2 = lane + 64u, d3 = lane + 96u;
         const bool v0 = (d0 < p.head_dim), v1 = (d1 < p.head_dim), v2 = (d2 < p.head_dim), v3 = (d3 < p.head_dim);
-        const float q0 = v0 ? __ldg(q + q_base + d0) : 0.0f;
-        const float q1 = v1 ? __ldg(q + q_base + d1) : 0.0f;
-        const float q2 = v2 ? __ldg(q + q_base + d2) : 0.0f;
-        const float q3 = v3 ? __ldg(q + q_base + d3) : 0.0f;
-        const float do0 = v0 ? __ldg(dout + q_base + d0) : 0.0f;
-        const float do1 = v1 ? __ldg(dout + q_base + d1) : 0.0f;
-        const float do2 = v2 ? __ldg(dout + q_base + d2) : 0.0f;
-        const float do3 = v3 ? __ldg(dout + q_base + d3) : 0.0f;
-        float dq0 = 0.0f, dq1 = 0.0f, dq2 = 0.0f, dq3 = 0.0f;
 
+        if (s_same_blks != 0u) {
+            // Zero `dq` for all `8 * gqa` queries owned by this CTA once.
+            if (q_active) {
+                for (uint ho = 0u; ho < gqa; ++ho) {
+                    const long long gid = (static_cast<long long>(b) * p.hq + (hq_start + ho)) * p.seq_len + qi;
+                    const long long qb = gid * p.head_dim;
+                    if (v0) dq[qb + d0] = 0.0f;
+                    if (v1) dq[qb + d1] = 0.0f;
+                    if (v2) dq[qb + d2] = 0.0f;
+                    if (v3) dq[qb + d3] = 0.0f;
+                }
+            }
+            const long long b0_base = (static_cast<long long>(b) * p.seq_len + q_base_i) * p.top_b;
+            for (uint bi = 0u; bi < p.top_b; ++bi) {
+                const uint blk = __ldg(block_indices + b0_base + bi);
+                bool dup = false;
+                for (uint prev = 0u; prev < bi; ++prev) {
+                    if (__ldg(block_indices + b0_base + prev) == blk) { dup = true; break; }
+                }
+                if (dup) continue;
+                const unsigned long long k_start = static_cast<unsigned long long>(blk) * p.block_size;
+                if (k_start > q_max_blk || k_start >= p.seq_len) continue;
+                const unsigned long long k_end = min(
+                    k_start + p.block_size,
+                    static_cast<unsigned long long>(min(q_max_blk + 1u, p.seq_len))
+                );
+
+                for (unsigned long long k_sub = k_start; k_sub < k_end; k_sub += 16ull) {
+                    const uint chunk = static_cast<uint>(min(16ull, k_end - k_sub));
+                    const uint elems = chunk * p.head_dim;
+                    for (uint idx = tid; idx < elems; idx += 256u) {
+                        const uint lr = idx / p.head_dim;
+                        const uint ld = idx - lr * p.head_dim;
+                        const long long kb = kv_head_base + static_cast<long long>(k_sub + lr) * p.head_dim + ld;
+                        sK[lr][ld] = __ldg(k + kb);
+                        sV[lr][ld] = __ldg(v + kb);
+                        sDK[lr][ld] = 0.0f;
+                        sDV[lr][ld] = 0.0f;
+                    }
+                    __syncthreads();
+
+                    if (q_active && k_sub <= qi) {
+                        const uint lim = static_cast<uint>(min(
+                            static_cast<unsigned long long>(chunk),
+                            static_cast<unsigned long long>(qi) + 1ull - k_sub
+                        ));
+                        for (uint ho = 0u; ho < gqa; ++ho) {
+                            const long long gid = (static_cast<long long>(b) * p.hq + (hq_start + ho)) * p.seq_len + qi;
+                            const long long qb = gid * p.head_dim;
+                            const float lse = __ldg(lse_in + gid);
+                            const float q0 = v0 ? __ldg(q + qb + d0) : 0.0f;
+                            const float q1 = v1 ? __ldg(q + qb + d1) : 0.0f;
+                            const float q2 = v2 ? __ldg(q + qb + d2) : 0.0f;
+                            const float q3 = v3 ? __ldg(q + qb + d3) : 0.0f;
+                            const float do0 = v0 ? __ldg(dout + qb + d0) : 0.0f;
+                            const float do1 = v1 ? __ldg(dout + qb + d1) : 0.0f;
+                            const float do2 = v2 ? __ldg(dout + qb + d2) : 0.0f;
+                            const float do3 = v3 ? __ldg(dout + qb + d3) : 0.0f;
+                            const float o0 = v0 ? __ldg(out + qb + d0) : 0.0f;
+                            const float o1 = v1 ? __ldg(out + qb + d1) : 0.0f;
+                            const float o2 = v2 ? __ldg(out + qb + d2) : 0.0f;
+                            const float o3 = v3 ? __ldg(out + qb + d3) : 0.0f;
+                            const float delta = simd_sum(fmaf(do0, o0, fmaf(do1, o1, fmaf(do2, o2, do3 * o3))));
+                            float dq0 = 0.0f, dq1 = 0.0f, dq2 = 0.0f, dq3 = 0.0f;
+
+                            for (uint lr = 0u; lr < lim; ++lr) {
+                                const float k0 = v0 ? sK[lr][d0] : 0.0f;
+                                const float k1 = v1 ? sK[lr][d1] : 0.0f;
+                                const float k2 = v2 ? sK[lr][d2] : 0.0f;
+                                const float k3 = v3 ? sK[lr][d3] : 0.0f;
+                                const float vv0 = v0 ? sV[lr][d0] : 0.0f;
+                                const float vv1 = v1 ? sV[lr][d1] : 0.0f;
+                                const float vv2 = v2 ? sV[lr][d2] : 0.0f;
+                                const float vv3 = v3 ? sV[lr][d3] : 0.0f;
+                                const float dot = simd_sum(fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3))));
+                                const float dp = simd_sum(fmaf(do0, vv0, fmaf(do1, vv1, fmaf(do2, vv2, do3 * vv3))));
+                                const float prob = __expf(dot * p.scale - lse);
+                                const float ds = prob * (dp - delta) * p.scale;
+
+                                if (v0) { dq0 = fmaf(ds, k0, dq0); atomicAdd(&sDK[lr][d0], ds * q0); atomicAdd(&sDV[lr][d0], prob * do0); }
+                                if (v1) { dq1 = fmaf(ds, k1, dq1); atomicAdd(&sDK[lr][d1], ds * q1); atomicAdd(&sDV[lr][d1], prob * do1); }
+                                if (v2) { dq2 = fmaf(ds, k2, dq2); atomicAdd(&sDK[lr][d2], ds * q2); atomicAdd(&sDV[lr][d2], prob * do2); }
+                                if (v3) { dq3 = fmaf(ds, k3, dq3); atomicAdd(&sDK[lr][d3], ds * q3); atomicAdd(&sDV[lr][d3], prob * do3); }
+                            }
+                            if (v0) dq[qb + d0] += dq0;
+                            if (v1) dq[qb + d1] += dq1;
+                            if (v2) dq[qb + d2] += dq2;
+                            if (v3) dq[qb + d3] += dq3;
+                        }
+                    }
+                    __syncthreads();
+
+                    // Coalesced single flush per CTA (`8 * gqa`x fewer global atomics!).
+                    for (uint idx = tid; idx < elems; idx += 256u) {
+                        const uint lr = idx / p.head_dim;
+                        const uint ld = idx - lr * p.head_dim;
+                        const long long kb = kv_head_base + static_cast<long long>(k_sub + lr) * p.head_dim + ld;
+                        const float gdk = sDK[lr][ld];
+                        const float gdv = sDV[lr][ld];
+                        if (gdk != 0.0f) atomicAdd(dk + kb, gdk);
+                        if (gdv != 0.0f) atomicAdd(dv + kb, gdv);
+                    }
+                    __syncthreads();
+                }
+            }
+            return;
+        }
+
+        // General per-token varying `block_indices` fallback (still head_dim <= 128 register-resident).
+        if (!q_active) return;
+        const long long blk_base = (static_cast<long long>(b) * p.seq_len + qi) * p.top_b;
+        for (uint ho = 0u; ho < gqa; ++ho) {
+            const long long gid = (static_cast<long long>(b) * p.hq + (hq_start + ho)) * p.seq_len + qi;
+            const long long qb = gid * p.head_dim;
+            const float lse = __ldg(lse_in + gid);
+            const float q0 = v0 ? __ldg(q + qb + d0) : 0.0f;
+            const float q1 = v1 ? __ldg(q + qb + d1) : 0.0f;
+            const float q2 = v2 ? __ldg(q + qb + d2) : 0.0f;
+            const float q3 = v3 ? __ldg(q + qb + d3) : 0.0f;
+            const float do0 = v0 ? __ldg(dout + qb + d0) : 0.0f;
+            const float do1 = v1 ? __ldg(dout + qb + d1) : 0.0f;
+            const float do2 = v2 ? __ldg(dout + qb + d2) : 0.0f;
+            const float do3 = v3 ? __ldg(dout + qb + d3) : 0.0f;
+            const float o0 = v0 ? __ldg(out + qb + d0) : 0.0f;
+            const float o1 = v1 ? __ldg(out + qb + d1) : 0.0f;
+            const float o2 = v2 ? __ldg(out + qb + d2) : 0.0f;
+            const float o3 = v3 ? __ldg(out + qb + d3) : 0.0f;
+            const float delta = simd_sum(fmaf(do0, o0, fmaf(do1, o1, fmaf(do2, o2, do3 * o3))));
+            float dq0 = 0.0f, dq1 = 0.0f, dq2 = 0.0f, dq3 = 0.0f;
+
+            for (uint bi = 0u; bi < p.top_b; ++bi) {
+                const uint blk = __ldg(block_indices + blk_base + bi);
+                bool dup = false;
+                for (uint prev = 0u; prev < bi; ++prev) {
+                    if (__ldg(block_indices + blk_base + prev) == blk) { dup = true; break; }
+                }
+                if (dup) continue;
+                const unsigned long long k_start = static_cast<unsigned long long>(blk) * p.block_size;
+                if (k_start > qi || k_start >= p.seq_len) continue;
+                const unsigned long long k_end = min(
+                    k_start + p.block_size,
+                    static_cast<unsigned long long>(min(qi + 1u, p.seq_len))
+                );
+                for (unsigned long long ki = k_start; ki < k_end; ++ki) {
+                    const long long k_base = kv_head_base + static_cast<long long>(ki) * p.head_dim;
+                    const float k0 = v0 ? __ldg(k + k_base + d0) : 0.0f;
+                    const float k1 = v1 ? __ldg(k + k_base + d1) : 0.0f;
+                    const float k2 = v2 ? __ldg(k + k_base + d2) : 0.0f;
+                    const float k3 = v3 ? __ldg(k + k_base + d3) : 0.0f;
+                    const float vv0 = v0 ? __ldg(v + k_base + d0) : 0.0f;
+                    const float vv1 = v1 ? __ldg(v + k_base + d1) : 0.0f;
+                    const float vv2 = v2 ? __ldg(v + k_base + d2) : 0.0f;
+                    const float vv3 = v3 ? __ldg(v + k_base + d3) : 0.0f;
+                    const float dot = simd_sum(fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3))));
+                    const float dp = simd_sum(fmaf(do0, vv0, fmaf(do1, vv1, fmaf(do2, vv2, do3 * vv3))));
+                    const float prob = __expf(dot * p.scale - lse);
+                    const float ds = prob * (dp - delta) * p.scale;
+                    if (v0) { dq0 = fmaf(ds, k0, dq0); atomicAdd(dk + k_base + d0, ds * q0); atomicAdd(dv + k_base + d0, prob * do0); }
+                    if (v1) { dq1 = fmaf(ds, k1, dq1); atomicAdd(dk + k_base + d1, ds * q1); atomicAdd(dv + k_base + d1, prob * do1); }
+                    if (v2) { dq2 = fmaf(ds, k2, dq2); atomicAdd(dk + k_base + d2, ds * q2); atomicAdd(dv + k_base + d2, prob * do2); }
+                    if (v3) { dq3 = fmaf(ds, k3, dq3); atomicAdd(dk + k_base + d3, ds * q3); atomicAdd(dv + k_base + d3, prob * do3); }
+                }
+            }
+            if (v0) dq[qb + d0] = dq0;
+            if (v1) dq[qb + d1] = dq1;
+            if (v2) dq[qb + d2] = dq2;
+            if (v3) dq[qb + d3] = dq3;
+        }
+        return;
+    }
+
+    // General head_dim > 128 path.
+    if (!q_active) return;
+    const long long blk_base = (static_cast<long long>(b) * p.seq_len + qi) * p.top_b;
+    for (uint ho = 0u; ho < gqa; ++ho) {
+        const long long gid = (static_cast<long long>(b) * p.hq + (hq_start + ho)) * p.seq_len + qi;
+        const long long qb = gid * p.head_dim;
+        const float lse = __ldg(lse_in + gid);
+        float delta_part = 0.0f;
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            delta_part = fmaf(__ldg(dout + qb + d), __ldg(out + qb + d), delta_part);
+            dq[qb + d] = 0.0f;
+        }
+        const float delta = simd_sum(delta_part);
         for (uint bi = 0u; bi < p.top_b; ++bi) {
             const uint blk = __ldg(block_indices + blk_base + bi);
             bool dup = false;
@@ -780,61 +1063,19 @@ TENSA_KERNEL_BOUNDS(128, 4) qsa_sparse_attn_bwd_f32(
             );
             for (unsigned long long ki = k_start; ki < k_end; ++ki) {
                 const long long k_base = kv_head_base + static_cast<long long>(ki) * p.head_dim;
-                const float k0 = v0 ? __ldg(k + k_base + d0) : 0.0f;
-                const float k1 = v1 ? __ldg(k + k_base + d1) : 0.0f;
-                const float k2 = v2 ? __ldg(k + k_base + d2) : 0.0f;
-                const float k3 = v3 ? __ldg(k + k_base + d3) : 0.0f;
-                const float vv0 = v0 ? __ldg(v + k_base + d0) : 0.0f;
-                const float vv1 = v1 ? __ldg(v + k_base + d1) : 0.0f;
-                const float vv2 = v2 ? __ldg(v + k_base + d2) : 0.0f;
-                const float vv3 = v3 ? __ldg(v + k_base + d3) : 0.0f;
-
-                const float dot = simd_sum(fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3))));
-                const float dp = simd_sum(fmaf(do0, vv0, fmaf(do1, vv1, fmaf(do2, vv2, do3 * vv3))));
-                const float prob = __expf(dot * p.scale - lse);
-                const float ds = prob * (dp - delta) * p.scale;
-
-                if (v0) { dq0 = fmaf(ds, k0, dq0); atomicAdd(dk + k_base + d0, ds * q0); atomicAdd(dv + k_base + d0, prob * do0); }
-                if (v1) { dq1 = fmaf(ds, k1, dq1); atomicAdd(dk + k_base + d1, ds * q1); atomicAdd(dv + k_base + d1, prob * do1); }
-                if (v2) { dq2 = fmaf(ds, k2, dq2); atomicAdd(dk + k_base + d2, ds * q2); atomicAdd(dv + k_base + d2, prob * do2); }
-                if (v3) { dq3 = fmaf(ds, k3, dq3); atomicAdd(dk + k_base + d3, ds * q3); atomicAdd(dv + k_base + d3, prob * do3); }
-            }
-        }
-        if (v0) dq[q_base + d0] = dq0;
-        if (v1) dq[q_base + d1] = dq1;
-        if (v2) dq[q_base + d2] = dq2;
-        if (v3) dq[q_base + d3] = dq3;
-        return;
-    }
-
-    for (uint d = lane; d < p.head_dim; d += 32u) dq[q_base + d] = 0.0f;
-    for (uint bi = 0u; bi < p.top_b; ++bi) {
-        const uint blk = __ldg(block_indices + blk_base + bi);
-        bool dup = false;
-        for (uint prev = 0u; prev < bi; ++prev) {
-            if (__ldg(block_indices + blk_base + prev) == blk) { dup = true; break; }
-        }
-        if (dup) continue;
-        const unsigned long long k_start = static_cast<unsigned long long>(blk) * p.block_size;
-        if (k_start > qi || k_start >= p.seq_len) continue;
-        const unsigned long long k_end = min(
-            k_start + p.block_size,
-            static_cast<unsigned long long>(min(qi + 1u, p.seq_len))
-        );
-        for (unsigned long long ki = k_start; ki < k_end; ++ki) {
-            const long long k_base = kv_head_base + static_cast<long long>(ki) * p.head_dim;
-            float dot_p = 0.0f;
-            float dp_p = 0.0f;
-            for (uint d = lane; d < p.head_dim; d += 32u) {
-                dot_p = fmaf(__ldg(q + q_base + d), __ldg(k + k_base + d), dot_p);
-                dp_p = fmaf(__ldg(dout + q_base + d), __ldg(v + k_base + d), dp_p);
-            }
-            const float prob = __expf(simd_sum(dot_p) * p.scale - lse);
-            const float ds = prob * (simd_sum(dp_p) - delta) * p.scale;
-            for (uint d = lane; d < p.head_dim; d += 32u) {
-                dq[q_base + d] = fmaf(ds, __ldg(k + k_base + d), dq[q_base + d]);
-                atomicAdd(dk + k_base + d, ds * __ldg(q + q_base + d));
-                atomicAdd(dv + k_base + d, prob * __ldg(dout + q_base + d));
+                float dot_p = 0.0f;
+                float dp_p = 0.0f;
+                for (uint d = lane; d < p.head_dim; d += 32u) {
+                    dot_p = fmaf(__ldg(q + qb + d), __ldg(k + k_base + d), dot_p);
+                    dp_p = fmaf(__ldg(dout + qb + d), __ldg(v + k_base + d), dp_p);
+                }
+                const float prob = __expf(simd_sum(dot_p) * p.scale - lse);
+                const float ds = prob * (simd_sum(dp_p) - delta) * p.scale;
+                for (uint d = lane; d < p.head_dim; d += 32u) {
+                    dq[qb + d] = fmaf(ds, __ldg(k + k_base + d), dq[qb + d]);
+                    atomicAdd(dk + k_base + d, ds * __ldg(q + qb + d));
+                    atomicAdd(dv + k_base + d, prob * __ldg(dout + qb + d));
+                }
             }
         }
     }

@@ -541,7 +541,7 @@ impl<B: Backend> SharedGdnBwdOps<B> {
         enc.set_buffer(5, lse_out)?;
         enc.set_bytes(6, &p)?;
         if self.is_cuda {
-            enc.dispatch_threadgroups((total.div_ceil(4), 1, 1), (128, 1, 1))
+            enc.dispatch_threadgroups((s.div_ceil(8), bs * hq, 1), (256, 1, 1))
         } else {
             enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
         }
@@ -663,7 +663,7 @@ impl<B: Backend> SharedGdnBwdOps<B> {
         enc.set_buffer(9, dv)?;
         enc.set_bytes(10, &p)?;
         if self.is_cuda {
-            enc.dispatch_threadgroups((total.div_ceil(4), 1, 1), (128, 1, 1))
+            enc.dispatch_threadgroups((s.div_ceil(8), bs * hkv, 1), (256, 1, 1))
         } else {
             enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
         }

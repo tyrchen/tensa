@@ -199,7 +199,11 @@ impl<B: Backend> SharedOptimFusedOps<B> {
             _pad1: 0,
             _pad2: 0,
         };
-        let blocks = count.div_ceil(1024).clamp(1, 512);
+        let blocks = if self.is_cuda {
+            count.div_ceil(4096).clamp(1, 64)
+        } else {
+            count.div_ceil(1024).clamp(1, 512)
+        };
         enc.set_kernel(&self.grad_norm_sq_and_inf_f32)?;
         enc.set_buffer(0, grad)?;
         enc.set_buffer(1, stats)?;

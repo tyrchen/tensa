@@ -332,7 +332,7 @@ pub fn compute_grad_clip_guard<B: PrimBackend>(
 
     dev.flush()?;
     let backend = dev.backend();
-    let mut batch = backend.begin_batch()?;
+    let mut batch = backend.begin_concurrent_batch(false)?;
     for g_f32 in &prepared {
         ops.grad_norm_sq_and_inf_f32(
             &mut batch,
@@ -417,7 +417,7 @@ pub fn clip_grad_norm_device<B: PrimBackend>(
 
     dev.flush()?;
     let backend = dev.backend();
-    let mut batch = backend.begin_batch()?;
+    let mut batch = backend.begin_concurrent_batch(false)?;
     for (_, g_f32, _) in &prepared {
         ops.grad_norm_sq_and_inf_f32(
             &mut batch,
@@ -506,7 +506,7 @@ pub fn clip_grad_norm<B: PrimBackend>(params: &[Parameter<B>], max_norm: f32) ->
 
     dev.flush()?;
     let backend = dev.backend();
-    let mut batch = backend.begin_batch()?;
+    let mut batch = backend.begin_concurrent_batch(false)?;
     for (_, g_f32, _) in &prepared {
         ops.grad_norm_sq_and_inf_f32(
             &mut batch,

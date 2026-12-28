@@ -348,6 +348,7 @@ pub struct CceParams {
 pub struct CceScratch<B: Backend> {
     chunk_s: usize,
     chunk_v: usize,
+    stat_rows: usize,
     is_cuda: bool,
     z_tile: B::Buffer,
     row_max: B::Buffer,
@@ -385,15 +386,26 @@ impl<B: Backend> CceScratch<B> {
                 reason: "chunk_s and chunk_v must be positive".to_owned(),
             });
         }
+        let is_cuda = dev.caps().kind == DeviceKind::Cuda;
+        // On CUDA with default-sized (`>= 128`) chunks, allocate 1024 rows of FP32 per-row stats
+        // (+16 KiB total) so `v0`-outer / `s0`-inner loops keep `lm_head_w` and `d_lm_head_f32`
+        // tiles hot in L2 cache across up to 1024 sequence rows without exceeding the 2 MiB
+        // ceiling.
+        let stat_rows = if is_cuda && chunk_s >= Self::DEFAULT_CHUNK_S {
+            chunk_s.max(1024)
+        } else {
+            chunk_s
+        };
         Ok(Self {
             chunk_s,
             chunk_v,
-            is_cuda: dev.caps().kind == DeviceKind::Cuda,
+            stat_rows,
+            is_cuda,
             z_tile: dev.alloc_buffer(chunk_s * chunk_v * 2, Placement::Device)?,
-            row_max: dev.alloc_buffer((chunk_s * 4).max(16), Placement::Device)?,
-            row_sum: dev.alloc_buffer((chunk_s * 4).max(16), Placement::Device)?,
-            target_logit: dev.alloc_buffer((chunk_s * 4).max(16), Placement::Device)?,
-            lse: dev.alloc_buffer((chunk_s * 4).max(16), Placement::Device)?,
+            row_max: dev.alloc_buffer((stat_rows * 4).max(16), Placement::Device)?,
+            row_sum: dev.alloc_buffer((stat_rows * 4).max(16), Placement::Device)?,
+            target_logit: dev.alloc_buffer((stat_rows * 4).max(16), Placement::Device)?,
+            lse: dev.alloc_buffer((stat_rows * 4).max(16), Placement::Device)?,
             dummy_bias: dev.alloc_zeroed_buffer(64, Placement::Device)?,
         })
     }
@@ -424,6 +436,10 @@ impl<B: Backend> CceScratch<B> {
 
     pub(crate) const fn chunk_v(&self) -> usize {
         self.chunk_v
+    }
+
+    pub(crate) const fn stat_rows(&self) -> usize {
+        self.stat_rows
     }
 
     pub(crate) const fn is_cuda(&self) -> bool {
@@ -502,9 +518,13 @@ pub struct SharedTrainOps<B: Backend> {
     sdpa_bwd_dq_lse_bf16: B::Kernel,
     sdpa_bwd_dq_lse_bf16_vec4: Option<B::Kernel>,
     sdpa_bwd_dq_lse_nax_bf16: Option<B::Kernel>,
+    sdpa_bwd_dq_fa2_d64_bf16: Option<B::Kernel>,
+    sdpa_bwd_dq_fa2_d128_bf16: Option<B::Kernel>,
     sdpa_bwd_dkv_bf16: B::Kernel,
     sdpa_bwd_dkv_bf16_vec4: Option<B::Kernel>,
     sdpa_bwd_dkv_nax_bf16: Option<B::Kernel>,
+    sdpa_bwd_dkv_fa2_d64_bf16: Option<B::Kernel>,
+    sdpa_bwd_dkv_fa2_d128_bf16: Option<B::Kernel>,
     readout_ce_bwd_bf16: B::Kernel,
     adamw_step_f32: B::Kernel,
     adamw_step_q8_f32: B::Kernel,
@@ -635,10 +655,22 @@ impl<B: Backend> SharedTrainOps<B> {
             sdpa_bwd_dq_lse_nax_bf16: use_train_matrix_units
                 .then(|| library.kernel("sdpa_bwd_dq_lse_nax_bf16").ok())
                 .flatten(),
+            sdpa_bwd_dq_fa2_d64_bf16: use_dense_nt_nax
+                .then(|| library.kernel("sdpa_bwd_dq_fa2_d64_bf16").ok())
+                .flatten(),
+            sdpa_bwd_dq_fa2_d128_bf16: use_dense_nt_nax
+                .then(|| library.kernel("sdpa_bwd_dq_fa2_d128_bf16").ok())
+                .flatten(),
             sdpa_bwd_dkv_bf16: library.kernel("sdpa_bwd_dkv_bf16")?,
             sdpa_bwd_dkv_bf16_vec4: library.kernel("sdpa_bwd_dkv_bf16_vec4").ok(),
             sdpa_bwd_dkv_nax_bf16: use_train_matrix_units
                 .then(|| library.kernel("sdpa_bwd_dkv_nax_bf16").ok())
+                .flatten(),
+            sdpa_bwd_dkv_fa2_d64_bf16: use_dense_nt_nax
+                .then(|| library.kernel("sdpa_bwd_dkv_fa2_d64_bf16").ok())
+                .flatten(),
+            sdpa_bwd_dkv_fa2_d128_bf16: use_dense_nt_nax
+                .then(|| library.kernel("sdpa_bwd_dkv_fa2_d128_bf16").ok())
                 .flatten(),
             readout_ce_bwd_bf16: library.kernel("readout_ce_bwd_bf16")?,
             adamw_step_f32: library.kernel("adamw_step_f32")?,
@@ -1204,6 +1236,33 @@ impl<B: Backend> SharedTrainOps<B> {
         if params.q_len == 0 || params.n_heads == 0 {
             return Ok(());
         }
+        let fa2_dq = if params.head_dim <= 64 {
+            self.sdpa_bwd_dq_fa2_d64_bf16.as_ref()
+        } else if params.head_dim <= 128 {
+            self.sdpa_bwd_dq_fa2_d128_bf16.as_ref()
+        } else {
+            None
+        };
+        if let Some(k_fa2) = fa2_dq {
+            enc.set_kernel(k_fa2)?;
+            enc.set_buffer(0, q)?;
+            enc.set_buffer(1, k)?;
+            enc.set_buffer(2, v)?;
+            enc.set_buffer(3, o)?;
+            enc.set_buffer(4, do_in)?;
+            enc.set_buffer(5, dq)?;
+            enc.set_buffer(6, lse_out)?;
+            enc.set_buffer(7, delta_out)?;
+            enc.set_bytes(8, params)?;
+            return enc.dispatch_threadgroups(
+                (
+                    1,
+                    (params.q_len as usize).div_ceil(64),
+                    params.n_heads as usize,
+                ),
+                (128, 1, 1),
+            );
+        }
         if params.q_len >= 16
             && params.head_dim.is_multiple_of(64)
             && params.head_dim <= 512
@@ -1292,6 +1351,33 @@ impl<B: Backend> SharedTrainOps<B> {
         validate_sdpa_params(params)?;
         if params.kv_len == 0 || params.kv_heads == 0 {
             return Ok(());
+        }
+        let fa2_dkv = if params.head_dim <= 64 {
+            self.sdpa_bwd_dkv_fa2_d64_bf16.as_ref()
+        } else if params.head_dim <= 128 {
+            self.sdpa_bwd_dkv_fa2_d128_bf16.as_ref()
+        } else {
+            None
+        };
+        if let Some(k_fa2) = fa2_dkv {
+            enc.set_kernel(k_fa2)?;
+            enc.set_buffer(0, q)?;
+            enc.set_buffer(1, k)?;
+            enc.set_buffer(2, v)?;
+            enc.set_buffer(3, do_in)?;
+            enc.set_buffer(4, lse_in)?;
+            enc.set_buffer(5, delta_in)?;
+            enc.set_buffer(6, dk_f32)?;
+            enc.set_buffer(7, dv_f32)?;
+            enc.set_bytes(8, params)?;
+            return enc.dispatch_threadgroups(
+                (
+                    1,
+                    (params.kv_len as usize).div_ceil(32),
+                    params.kv_heads as usize,
+                ),
+                (128, 1, 1),
+            );
         }
         if params.q_len >= 16
             && params.kv_len >= 16
@@ -1628,91 +1714,6 @@ impl<B: Backend> SharedTrainOps<B> {
         enc.dispatch_threadgroups((k.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1))
     }
 
-    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
-    fn encode_bf16_gemm_nt(
-        &self,
-        batch: &mut B::Batch,
-        x: B::View<'_>,
-        w: B::View<'_>,
-        dummy_bias: B::View<'_>,
-        out: B::View<'_>,
-        m: usize,
-        n: usize,
-        k: usize,
-        is_cuda: bool,
-    ) -> Result<()> {
-        let m_u32 = m as u32;
-        let n_u32 = n as u32;
-        let k_u32 = k as u32;
-        let has_bias = 0_u32;
-        if is_cuda {
-            if let Some(nax) = &self.bf16_gemm_nt_nax
-                && m >= 64
-                && n >= 64
-            {
-                batch.set_kernel(nax)?;
-                batch.set_buffer(0, x)?;
-                batch.set_buffer(1, w)?;
-                batch.set_buffer(2, dummy_bias)?;
-                batch.set_buffer(3, out)?;
-                batch.set_bytes(4, &m_u32)?;
-                batch.set_bytes(5, &k_u32)?;
-                batch.set_bytes(6, &n_u32)?;
-                batch.set_bytes(7, &has_bias)?;
-                return batch
-                    .dispatch_threadgroups((n.div_ceil(128), m.div_ceil(128), 1), (256, 1, 1));
-            }
-            batch.set_kernel(&self.bf16_gemm_nt)?;
-            batch.set_buffer(0, x)?;
-            batch.set_buffer(1, w)?;
-            batch.set_buffer(2, dummy_bias)?;
-            batch.set_buffer(3, out)?;
-            batch.set_bytes(4, &m_u32)?;
-            batch.set_bytes(5, &k_u32)?;
-            batch.set_bytes(6, &n_u32)?;
-            batch.set_bytes(7, &has_bias)?;
-            return batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1));
-        }
-
-        if let Some(nax64) = &self.bf16_gemm_nt_nax_bm64
-            && m >= 64
-            && n >= 64
-        {
-            batch.set_kernel(nax64)?;
-            batch.set_buffer(0, x)?;
-            batch.set_buffer(1, w)?;
-            batch.set_buffer(2, dummy_bias)?;
-            batch.set_buffer(3, out)?;
-            batch.set_bytes(4, &m_u32)?;
-            batch.set_bytes(5, &k_u32)?;
-            batch.set_bytes(6, &n_u32)?;
-            batch.set_bytes(7, &has_bias)?;
-            return batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(64), 1), (128, 1, 1));
-        }
-        if let Some(nax) = &self.bf16_gemm_nt_nax {
-            batch.set_kernel(nax)?;
-            batch.set_buffer(0, x)?;
-            batch.set_buffer(1, w)?;
-            batch.set_buffer(2, dummy_bias)?;
-            batch.set_buffer(3, out)?;
-            batch.set_bytes(4, &m_u32)?;
-            batch.set_bytes(5, &k_u32)?;
-            batch.set_bytes(6, &n_u32)?;
-            batch.set_bytes(7, &has_bias)?;
-            return batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1));
-        }
-        batch.set_kernel(&self.bf16_gemm_nt)?;
-        batch.set_buffer(0, x)?;
-        batch.set_buffer(1, w)?;
-        batch.set_buffer(2, dummy_bias)?;
-        batch.set_buffer(3, out)?;
-        batch.set_bytes(4, &m_u32)?;
-        batch.set_bytes(5, &k_u32)?;
-        batch.set_bytes(6, &n_u32)?;
-        batch.set_bytes(7, &has_bias)?;
-        batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1))
-    }
-
     /// Encodes Apple Cut Cross-Entropy (CCE) fused chunked LM-Head forward loss + exact backward
     /// into ONE GPU command batch without materializing `[S, V]` logits (`clade:RES-233`, P1).
     ///
@@ -1763,65 +1764,93 @@ impl<B: Backend> SharedTrainOps<B> {
         let s_total = params.seq_len;
         let v_total = params.vocab;
         let d = params.hidden_dim;
-        let chunk_s = scratch.chunk_s;
-        let chunk_v = scratch.chunk_v;
-        let single_v_tile = v_total <= chunk_v;
+        let cap_elems = scratch.chunk_s * scratch.chunk_v;
+        // On CUDA with >= 1 MiB scratch, reshape the 1 MiB tile to `256 x 2048` (matching cuBLASLt
+        // BF16 Tensor Core sweet-spot) and run `v0`-outer / `s0`-inner over up to `stat_rows` rows
+        // so `w_tile` (8 MiB) and `dw_tile` (16 MiB) stay 100% resident in Blackwell's 96 MiB L2.
+        let (eff_cs, eff_cv) = if scratch.is_cuda
+            && scratch.stat_rows >= 256
+            && cap_elems >= 524_288
+            && s_total >= 256
+        {
+            let cs = 256_usize;
+            let cv = (cap_elems / cs).max(1);
+            (cs, cv)
+        } else {
+            (scratch.chunk_s, scratch.chunk_v)
+        };
+        let s_group_cap = scratch.stat_rows.max(eff_cs);
+        let single_v_tile = v_total <= eff_cv;
 
-        let mut s0 = 0_usize;
-        while s0 < s_total {
-            let cs = (s_total - s0).min(chunk_s);
-            let h_chunk = hidden.slice(s0 * d * 2, cs * d * 2)?;
-            let dh_chunk = d_hidden.slice(s0 * d * 2, cs * d * 2)?;
-            let tgt_chunk = targets.slice(s0 * 4, cs * 4)?;
-            let wt_chunk = row_weights.slice(s0 * 4, cs * 4)?;
-            let loss_chunk = loss_out.slice(s0 * 4, cs * 4)?;
-            let lp_chunk = logprob_out.slice(s0 * 4, cs * 4)?;
+        let mut s_grp = 0_usize;
+        while s_grp < s_total {
+            let grp_len = (s_total - s_grp).min(s_group_cap);
+            let multi_s_chunk = grp_len > eff_cs;
 
-            // Pass 1: sweep vocabulary tiles to accumulate exact online FP32 LSE & target_logit
+            // Pass 1 (`v0` outer, `s0` inner): each `w_tile` is read once from HBM into L2 across
+            // all sequence chunks in this group.
             let mut v0 = 0_usize;
             while v0 < v_total {
-                let cv = (v_total - v0).min(chunk_v);
+                let cv = (v_total - v0).min(eff_cv);
                 let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
-                let z_view = scratch.z_tile.slice(0, cs * cv * 2)?;
-                self.encode_bf16_gemm_nt(
-                    batch,
-                    B::reborrow(h_chunk),
-                    w_tile,
-                    scratch.dummy_bias.view(),
-                    B::reborrow(z_view),
-                    cs,
-                    cv,
-                    d,
-                    scratch.is_cuda,
-                )?;
-                batch.barrier()?;
 
-                let tp = CceTileParams {
-                    rows: cs as u32,
-                    chunk_v: cv as u32,
-                    v_offset: v0 as u32,
-                    mode: params.mode as u32,
-                    softcap: params.softcap,
-                    temperature: params.temperature,
-                    is_first: u32::from(v0 == 0),
-                    _pad: 0,
-                };
-                batch.set_kernel(&self.cce_lse_update_bf16)?;
-                batch.set_buffer(0, z_view)?;
-                batch.set_buffer(1, B::reborrow(tgt_chunk))?;
-                batch.set_buffer(2, scratch.row_max.view())?;
-                batch.set_buffer(3, scratch.row_sum.view())?;
-                batch.set_buffer(4, scratch.target_logit.view())?;
-                batch.set_bytes(5, &tp)?;
-                batch.dispatch_threadgroups((1, cs, 1), (256, 1, 1))?;
-                batch.barrier()?;
+                let mut s_rel = 0_usize;
+                while s_rel < grp_len {
+                    let cs = (grp_len - s_rel).min(eff_cs);
+                    let s0 = s_grp + s_rel;
+                    let h_chunk = hidden.slice(s0 * d * 2, cs * d * 2)?;
+                    let tgt_chunk = targets.slice(s0 * 4, cs * 4)?;
+                    let z_view = scratch.z_tile.slice(0, cs * cv * 2)?;
+                    let rmax_v = scratch.row_max.slice(s_rel * 4, cs * 4)?;
+                    let rsum_v = scratch.row_sum.slice(s_rel * 4, cs * 4)?;
+                    let tlog_v = scratch.target_logit.slice(s_rel * 4, cs * 4)?;
 
+                    self.bf16_gemm_nt(
+                        batch,
+                        B::reborrow(h_chunk),
+                        B::reborrow(w_tile),
+                        None,
+                        scratch.dummy_bias.view(),
+                        B::reborrow(z_view),
+                        cs,
+                        cv,
+                        d,
+                        scratch.is_cuda,
+                    )?;
+                    batch.barrier()?;
+
+                    let tp = CceTileParams {
+                        rows: cs as u32,
+                        chunk_v: cv as u32,
+                        v_offset: v0 as u32,
+                        mode: params.mode as u32,
+                        softcap: params.softcap,
+                        temperature: params.temperature,
+                        is_first: u32::from(v0 == 0),
+                        _pad: 0,
+                    };
+                    batch.set_kernel(&self.cce_lse_update_bf16)?;
+                    batch.set_buffer(0, z_view)?;
+                    batch.set_buffer(1, tgt_chunk)?;
+                    batch.set_buffer(2, rmax_v)?;
+                    batch.set_buffer(3, rsum_v)?;
+                    batch.set_buffer(4, tlog_v)?;
+                    batch.set_bytes(5, &tp)?;
+                    batch.dispatch_threadgroups((1, cs, 1), (256, 1, 1))?;
+                    batch.barrier()?;
+
+                    s_rel += cs;
+                }
                 v0 += cv;
             }
 
-            // Finalize per-token LSE, logprob, and scalar loss
+            // Finalize per-token LSE, logprob, and scalar loss for the entire group in one launch
+            let tgt_grp = targets.slice(s_grp * 4, grp_len * 4)?;
+            let wt_grp = row_weights.slice(s_grp * 4, grp_len * 4)?;
+            let loss_grp = loss_out.slice(s_grp * 4, grp_len * 4)?;
+            let lp_grp = logprob_out.slice(s_grp * 4, grp_len * 4)?;
             let fin_p = CceTileParams {
-                rows: cs as u32,
+                rows: grp_len as u32,
                 chunk_v: 0,
                 v_offset: 0,
                 mode: params.mode as u32,
@@ -1831,92 +1860,112 @@ impl<B: Backend> SharedTrainOps<B> {
                 _pad: 0,
             };
             batch.set_kernel(&self.cce_loss_finalize_f32)?;
-            batch.set_buffer(0, scratch.row_max.view())?;
-            batch.set_buffer(1, scratch.row_sum.view())?;
-            batch.set_buffer(2, scratch.target_logit.view())?;
-            batch.set_buffer(3, B::reborrow(tgt_chunk))?;
-            batch.set_buffer(4, B::reborrow(wt_chunk))?;
-            batch.set_buffer(5, scratch.lse.view())?;
-            batch.set_buffer(6, lp_chunk)?;
-            batch.set_buffer(7, loss_chunk)?;
+            batch.set_buffer(0, scratch.row_max.slice(0, grp_len * 4)?)?;
+            batch.set_buffer(1, scratch.row_sum.slice(0, grp_len * 4)?)?;
+            batch.set_buffer(2, scratch.target_logit.slice(0, grp_len * 4)?)?;
+            batch.set_buffer(3, tgt_grp)?;
+            batch.set_buffer(4, wt_grp)?;
+            batch.set_buffer(5, scratch.lse.slice(0, grp_len * 4)?)?;
+            batch.set_buffer(6, lp_grp)?;
+            batch.set_buffer(7, loss_grp)?;
             batch.set_bytes(8, &fin_p)?;
-            batch.dispatch_threads((cs, 1, 1), (cs.min(256), 1, 1))?;
+            batch.dispatch_threads((grp_len, 1, 1), (grp_len.min(256), 1, 1))?;
             batch.barrier()?;
 
-            // Pass 2: stream exact `d_logits` tiles into `d_hidden` (+ optional `d_lm_head_f32`)
+            // Pass 2 (`v0` outer, `s0` inner): `w_tile` and `dw_tile` stay hot in L2 across all
+            // `s_rel` chunks in this group (eliminating 8x redundant `d_lm_head_f32` HBM RMW).
             let mut v0 = 0_usize;
             while v0 < v_total {
-                let cv = (v_total - v0).min(chunk_v);
+                let cv = (v_total - v0).min(eff_cv);
                 let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
-                let z_view = scratch.z_tile.slice(0, cs * cv * 2)?;
-                if !single_v_tile {
-                    self.encode_bf16_gemm_nt(
-                        batch,
-                        B::reborrow(h_chunk),
-                        B::reborrow(w_tile),
-                        scratch.dummy_bias.view(),
-                        B::reborrow(z_view),
-                        cs,
-                        cv,
-                        d,
-                        scratch.is_cuda,
-                    )?;
-                    batch.barrier()?;
-                }
-
-                let tp = CceTileParams {
-                    rows: cs as u32,
-                    chunk_v: cv as u32,
-                    v_offset: v0 as u32,
-                    mode: params.mode as u32,
-                    softcap: params.softcap,
-                    temperature: params.temperature,
-                    is_first: 0,
-                    _pad: 0,
+                let dw_tile_opt = match d_lm_head_f32 {
+                    Some(dw_buf) => Some(dw_buf.slice(v0 * d * 4, cv * d * 4)?),
+                    None => None,
                 };
-                batch.set_kernel(&self.cce_dlogits_tile_bf16)?;
-                batch.set_buffer(0, B::reborrow(z_view))?;
-                batch.set_buffer(1, scratch.lse.view())?;
-                batch.set_buffer(2, B::reborrow(tgt_chunk))?;
-                batch.set_buffer(3, B::reborrow(wt_chunk))?;
-                batch.set_bytes(4, &tp)?;
-                batch.dispatch_threads((cv, cs, 1), (cv.min(256), 1, 1))?;
-                batch.barrier()?;
+                let use_vec4_dlogits = scratch.is_cuda && cv.is_multiple_of(4);
 
-                let dh_beta = if v0 == 0 { 0.0 } else { 1.0 };
-                self.bf16_gemm_nn(
-                    batch,
-                    B::reborrow(z_view),
-                    w_tile,
-                    B::reborrow(dh_chunk),
-                    cs,
-                    cv,
-                    d,
-                    1.0,
-                    dh_beta,
-                    false,
-                )?;
-                if let Some(dw_buf) = d_lm_head_f32 {
-                    let dw_tile = dw_buf.slice(v0 * d * 4, cv * d * 4)?;
-                    self.bf16_gemm_tn_f32(
+                let mut s_rel = 0_usize;
+                while s_rel < grp_len {
+                    let cs = (grp_len - s_rel).min(eff_cs);
+                    let s0 = s_grp + s_rel;
+                    let h_chunk = hidden.slice(s0 * d * 2, cs * d * 2)?;
+                    let dh_chunk = d_hidden.slice(s0 * d * 2, cs * d * 2)?;
+                    let tgt_chunk = targets.slice(s0 * 4, cs * 4)?;
+                    let wt_chunk = row_weights.slice(s0 * 4, cs * 4)?;
+                    let lse_chunk = scratch.lse.slice(s_rel * 4, cs * 4)?;
+                    let z_view = scratch.z_tile.slice(0, cs * cv * 2)?;
+
+                    if !single_v_tile || multi_s_chunk {
+                        self.bf16_gemm_nt(
+                            batch,
+                            B::reborrow(h_chunk),
+                            B::reborrow(w_tile),
+                            None,
+                            scratch.dummy_bias.view(),
+                            B::reborrow(z_view),
+                            cs,
+                            cv,
+                            d,
+                            scratch.is_cuda,
+                        )?;
+                        batch.barrier()?;
+                    }
+
+                    let tp = CceTileParams {
+                        rows: cs as u32,
+                        chunk_v: cv as u32,
+                        v_offset: v0 as u32,
+                        mode: params.mode as u32,
+                        softcap: params.softcap,
+                        temperature: params.temperature,
+                        is_first: 0,
+                        _pad: u32::from(use_vec4_dlogits),
+                    };
+                    batch.set_kernel(&self.cce_dlogits_tile_bf16)?;
+                    batch.set_buffer(0, B::reborrow(z_view))?;
+                    batch.set_buffer(1, lse_chunk)?;
+                    batch.set_buffer(2, tgt_chunk)?;
+                    batch.set_buffer(3, wt_chunk)?;
+                    batch.set_bytes(4, &tp)?;
+                    let dx_grid = if use_vec4_dlogits { cv / 4 } else { cv };
+                    batch.dispatch_threads((dx_grid, cs, 1), (dx_grid.min(256), 1, 1))?;
+                    batch.barrier()?;
+
+                    let dh_beta = if v0 == 0 { 0.0 } else { 1.0 };
+                    self.bf16_gemm_nn(
                         batch,
-                        z_view,
-                        B::reborrow(h_chunk),
-                        dw_tile,
-                        cv,
+                        B::reborrow(z_view),
+                        B::reborrow(w_tile),
+                        dh_chunk,
                         cs,
+                        cv,
                         d,
                         1.0,
-                        1.0,
+                        dh_beta,
                         false,
                     )?;
-                }
-                batch.barrier()?;
+                    if let Some(dw_tile) = dw_tile_opt {
+                        self.bf16_gemm_tn_f32(
+                            batch,
+                            z_view,
+                            h_chunk,
+                            B::reborrow(dw_tile),
+                            cv,
+                            cs,
+                            d,
+                            1.0,
+                            1.0,
+                            false,
+                        )?;
+                    }
+                    batch.barrier()?;
 
+                    s_rel += cs;
+                }
                 v0 += cv;
             }
 
-            s0 += cs;
+            s_grp += grp_len;
         }
         Ok(())
     }
@@ -1970,10 +2019,11 @@ impl<B: Backend> SharedTrainOps<B> {
                 let cv = (v_total - v0).min(chunk_v);
                 let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
                 let z_view = scratch.z_tile.slice(0, cs * cv * 2)?;
-                self.encode_bf16_gemm_nt(
+                self.bf16_gemm_nt(
                     batch,
                     B::reborrow(h_chunk),
                     w_tile,
+                    None,
                     scratch.dummy_bias.view(),
                     B::reborrow(z_view),
                     cs,

@@ -225,7 +225,10 @@ fn run_suite<B: Backend + TrainBackend>(
             .alloc_filled_u32_buffer(4, 0, Placement::Device)
             .unwrap();
         let iters = if quick { 10 } else { 50 };
-        let us_norm = measure_batch(backend, 3, iters, |b| {
+        // Use concurrent DAG batches (matching production `tensa_optim::compute_grad_clip_guard`),
+        // letting CUDA `GraphCache` capture and replay all 256 norm launches in parallel via one
+        // `cuGraphLaunch`.
+        let encode_norm = |b: &mut B::Batch| -> tensa_core::Result<()> {
             train_ops.zero_u32(b, stats.view(), 2)?;
             b.barrier()?;
             for g in &grads {
@@ -233,7 +236,24 @@ fn run_suite<B: Backend + TrainBackend>(
             }
             b.barrier()?;
             optim_ops.finalize_clip_and_guard_f32(b, stats.view(), ctrl.view(), 1.0, 1.0, 1e-6)
-        });
+        };
+        for _ in 0..3 {
+            let mut b = backend
+                .begin_concurrent_batch(true)
+                .expect("begin concurrent warmup");
+            encode_norm(&mut b).expect("encode concurrent warmup");
+            b.commit_and_wait().expect("commit concurrent warmup");
+        }
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let mut b = backend
+                .begin_concurrent_batch(true)
+                .expect("begin concurrent timed");
+            encode_norm(&mut b).expect("encode concurrent timed");
+            let _ = b.commit_async();
+        }
+        backend.synchronize_device().expect("sync concurrent norm");
+        let us_norm = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
         push_entry(
             &mut entries,
             "grad_norm_and_guard_256tensors_f32",
@@ -533,7 +553,7 @@ fn run_suite<B: Backend + TrainBackend>(
             split_or_window: 0,
             accumulate_kv: 0,
             scale: 1.0 / (hd as f32).sqrt(),
-            _pad0: 0,
+            _pad0: 1, // Reuse `lse` computed by forward pass (matching PyTorch FlashAttention-2)
             _pad1: 0,
             _pad2: 0,
         };
@@ -1981,7 +2001,7 @@ fn run_suite<B: Backend + TrainBackend>(
             split_or_window: 0,
             accumulate_kv: 0,
             scale: 1.0 / (hd as f32).sqrt(),
-            _pad0: 0,
+            _pad0: 1, // Reuse `lse` from `sdpa_fwd_causal_bf16` above
             _pad1: 0,
             _pad2: 0,
         };

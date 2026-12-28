@@ -387,6 +387,8 @@ TENSA_KERNEL_BOUNDS(256, 4) fp8_quant_transpose_amax_f32(
 }
 
 // Fused 32x33 bank-conflict-free tiled transpose + FP8 quantization + amax (BF16 input).
+// Uses 32-bit `uint` (2x BF16) loads and 32-bit `uint` (4x FP8) coalesced transposed stores (4x fewer
+// store transactions on interior tiles).
 TENSA_KERNEL_BOUNDS(256, 4) fp8_quant_transpose_amax_bf16(
     TENSA_GRID_PARAM,
     const ushort* __restrict__ src,
@@ -407,21 +409,61 @@ TENSA_KERNEL_BOUNDS(256, 4) fp8_quant_transpose_amax_bf16(
     uint local_max = 0u;
 
     const bool full_tile = (tile_row + 32u <= p.rows) && (tile_col + 32u <= p.cols);
-    const uint c_in = tile_col + lx;
+    const bool vec_in_ok = full_tile
+        && ((p.cols & 1u) == 0u)
+        && ((reinterpret_cast<unsigned long long>(src) & 3ull) == 0ull);
+    const bool vec_out_ok = full_tile
+        && ((p.rows & 3u) == 0u)
+        && ((reinterpret_cast<unsigned long long>(dst_t) & 3ull) == 0ull);
+
     if (full_tile) {
+        if (vec_in_ok) {
+            const uint lx2 = tid & 15u;
+            const uint ly16 = tid >> 4;
+            const uint c2 = tile_col + (lx2 << 1);
 #pragma unroll
-        for (uint dy = 0u; dy < 32u; dy += 8u) {
-            float x = bf16_to_f32(__ldg(src + static_cast<unsigned long long>(tile_row + ly + dy) * p.cols + c_in));
-            local_max = max(local_max, fp8t_abs_order_bits(x));
-            tile[ly + dy][lx] = fp8t_quant(x * scale, p.format);
+            for (uint dy = 0u; dy < 32u; dy += 16u) {
+                const uint r_in = tile_row + ly16 + dy;
+                const uint pk = __ldg(reinterpret_cast<const uint*>(
+                    src + static_cast<unsigned long long>(r_in) * p.cols + c2));
+                const float x0 = bf16_to_f32(static_cast<ushort>(pk & 0xFFFFu));
+                const float x1 = bf16_to_f32(static_cast<ushort>(pk >> 16));
+                local_max = max(local_max, fp8t_abs_order_bits(x0));
+                local_max = max(local_max, fp8t_abs_order_bits(x1));
+                tile[ly16 + dy][lx2 << 1] = fp8t_quant(x0 * scale, p.format);
+                tile[ly16 + dy][(lx2 << 1) + 1u] = fp8t_quant(x1 * scale, p.format);
+            }
+        } else {
+            const uint c_in = tile_col + lx;
+#pragma unroll
+            for (uint dy = 0u; dy < 32u; dy += 8u) {
+                float x = bf16_to_f32(__ldg(src + static_cast<unsigned long long>(tile_row + ly + dy) * p.cols + c_in));
+                local_max = max(local_max, fp8t_abs_order_bits(x));
+                tile[ly + dy][lx] = fp8t_quant(x * scale, p.format);
+            }
         }
         __syncthreads();
-        const uint c_out = tile_row + lx;
+        if (vec_out_ok) {
+            const uint out_c4 = tid & 7u;
+            const uint out_r = tid >> 3;
+            const uint c0 = out_c4 << 2;
+            const uint packed = fp8t_pack4(
+                tile[c0][out_r],
+                tile[c0 + 1u][out_r],
+                tile[c0 + 2u][out_r],
+                tile[c0 + 3u][out_r]
+            );
+            *reinterpret_cast<uint*>(
+                dst_t + static_cast<unsigned long long>(tile_col + out_r) * p.rows + tile_row + c0) = packed;
+        } else {
+            const uint c_out = tile_row + lx;
 #pragma unroll
-        for (uint dy = 0u; dy < 32u; dy += 8u) {
-            dst_t[static_cast<unsigned long long>(tile_col + ly + dy) * p.rows + c_out] = tile[lx][ly + dy];
+            for (uint dy = 0u; dy < 32u; dy += 8u) {
+                dst_t[static_cast<unsigned long long>(tile_col + ly + dy) * p.rows + c_out] = tile[lx][ly + dy];
+            }
         }
     } else {
+        const uint c_in = tile_col + lx;
         for (uint dy = 0u; dy < 32u; dy += 8u) {
             uint r_in = tile_row + ly + dy;
             uchar q = 0u;

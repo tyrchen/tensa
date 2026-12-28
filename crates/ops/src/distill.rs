@@ -9,8 +9,8 @@
 use std::fmt;
 
 use tensa_core::{
-    Backend, BackendError, CommandList, DeviceBuffer, KernelEncoder, KernelLibrary, Placement,
-    Result,
+    Backend, BackendError, CommandList, DeviceBuffer, DeviceKind, KernelEncoder, KernelLibrary,
+    Placement, Result,
 };
 
 use crate::train::{CceScratch, SharedTrainOps};
@@ -79,6 +79,7 @@ pub struct ChunkedKlParams {
 /// zero-materialization chunked Top-K KL distillation.
 pub struct DistillScratch<B: Backend> {
     chunk_s: usize,
+    stat_rows: usize,
     kl_acc: B::Buffer,
     mass_acc: B::Buffer,
     dummy_f32: B::Buffer,
@@ -107,10 +108,17 @@ impl<B: Backend> DistillScratch<B> {
                 reason: "chunk_s must be positive".to_owned(),
             });
         }
+        let is_cuda = dev.caps().kind == DeviceKind::Cuda;
+        let stat_rows = if is_cuda && chunk_s >= CceScratch::<B>::DEFAULT_CHUNK_S {
+            chunk_s.max(1024)
+        } else {
+            chunk_s
+        };
         Ok(Self {
             chunk_s,
-            kl_acc: dev.alloc_buffer((chunk_s * 4).max(16), Placement::Device)?,
-            mass_acc: dev.alloc_buffer((chunk_s * 4).max(16), Placement::Device)?,
+            stat_rows,
+            kl_acc: dev.alloc_buffer((stat_rows * 4).max(16), Placement::Device)?,
+            mass_acc: dev.alloc_buffer((stat_rows * 4).max(16), Placement::Device)?,
             dummy_f32: dev.alloc_zeroed_buffer(16, Placement::Device)?,
             dummy_u32: dev.alloc_zeroed_buffer(16, Placement::Device)?,
         })
@@ -229,112 +237,53 @@ impl<B: Backend> SharedDistillOps<B> {
             return Ok(());
         }
 
-        let chunk_s = cce_scratch.chunk_s().min(distill_scratch.chunk_s);
-        let chunk_v = cce_scratch.chunk_v();
         let s_total = params.seq_len;
         let v_total = params.vocab;
         let d = params.hidden_dim;
         let k = params.top_k;
-        let single_v_tile = v_total <= chunk_v;
+        let cap_elems = cce_scratch.chunk_s() * cce_scratch.chunk_v();
+        let stat_cap = cce_scratch.stat_rows().min(distill_scratch.stat_rows);
+        // On CUDA with >= 1 MiB scratch, reshape tile to `256 x 2048` for cuBLASLt sweet-spot
+        // and run `v0`-outer / `s0`-inner over `stat_cap` rows so `w_tile`/`dw_tile` stay hot in
+        // L2.
+        let (eff_cs, eff_cv) =
+            if cce_scratch.is_cuda() && stat_cap >= 256 && cap_elems >= 524_288 && s_total >= 256 {
+                let cs = 256_usize;
+                let cv = (cap_elems / cs).max(1);
+                (cs, cv)
+            } else {
+                (
+                    cce_scratch.chunk_s().min(distill_scratch.chunk_s),
+                    cce_scratch.chunk_v(),
+                )
+            };
+        let s_group_cap = stat_cap.max(eff_cs);
+        let single_v_tile = v_total <= eff_cv;
         let has_subspace = u32::from(subspace_weights.is_some());
         let sub_buf = subspace_weights.unwrap_or(&distill_scratch.dummy_f32);
         let scale_t2 = u32::from(params.scale_by_t2);
 
-        let mut s0 = 0_usize;
-        while s0 < s_total {
-            let cs = (s_total - s0).min(chunk_s);
-            let h_chunk = hidden.slice(s0 * d * 2, cs * d * 2)?;
-            let dh_chunk = d_hidden.slice(s0 * d * 2, cs * d * 2)?;
-            let tid_chunk = teacher_ids.slice(s0 * k * 4, cs * k * 4)?;
-            let tprob_chunk = teacher_probs.slice(s0 * k * 4, cs * k * 4)?;
-            let wt_chunk = row_weights.slice(s0 * 4, cs * 4)?;
-            let loss_chunk = loss_out.slice(s0 * 4, cs * 4)?;
+        let mut s_grp = 0_usize;
+        while s_grp < s_total {
+            let grp_len = (s_total - s_grp).min(s_group_cap);
+            let multi_s_chunk = grp_len > eff_cs;
 
-            // Pass 1: sweep vocabulary tiles for exact online FP32 LSE + sparse teacher KL accum
+            // Pass 1 (`v0` outer, `s0` inner): exact online FP32 LSE + sparse teacher KL accum
             let mut v0 = 0_usize;
             while v0 < v_total {
-                let cv = (v_total - v0).min(chunk_v);
+                let cv = (v_total - v0).min(eff_cv);
                 let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
-                let z_view = cce_scratch.z_tile().slice(0, cs * cv * 2)?;
-                train_ops.bf16_gemm_nt(
-                    batch,
-                    B::reborrow(h_chunk),
-                    w_tile,
-                    None,
-                    cce_scratch.dummy_bias().view(),
-                    B::reborrow(z_view),
-                    cs,
-                    cv,
-                    d,
-                    cce_scratch.is_cuda(),
-                )?;
-                batch.barrier()?;
 
-                let tp = DistillKlTileParams {
-                    rows: cs as u32,
-                    chunk_v: cv as u32,
-                    v_offset: v0 as u32,
-                    top_k: k as u32,
-                    temperature: params.temperature,
-                    softcap: params.softcap,
-                    is_first: u32::from(v0 == 0),
-                    has_subspace_weights: has_subspace,
-                    scale_by_t2: scale_t2,
-                    renormalize_topk: 0,
-                    has_vocab_map: 0,
-                    vocab_map_len: 0,
-                };
-                batch.set_kernel(&self.kl_lse_update_bf16)?;
-                batch.set_buffer(0, z_view)?;
-                batch.set_buffer(1, B::reborrow(tid_chunk))?;
-                batch.set_buffer(2, B::reborrow(tprob_chunk))?;
-                batch.set_buffer(3, sub_buf.view())?;
-                batch.set_buffer(4, B::reborrow(wt_chunk))?;
-                batch.set_buffer(5, cce_scratch.row_max().view())?;
-                batch.set_buffer(6, cce_scratch.row_sum().view())?;
-                batch.set_buffer(7, distill_scratch.kl_acc.view())?;
-                batch.set_buffer(8, distill_scratch.mass_acc.view())?;
-                batch.set_bytes(9, &tp)?;
-                batch.dispatch_threadgroups((1, cs, 1), (256, 1, 1))?;
-                batch.barrier()?;
+                let mut s_rel = 0_usize;
+                while s_rel < grp_len {
+                    let cs = (grp_len - s_rel).min(eff_cs);
+                    let s0 = s_grp + s_rel;
+                    let h_chunk = hidden.slice(s0 * d * 2, cs * d * 2)?;
+                    let tid_chunk = teacher_ids.slice(s0 * k * 4, cs * k * 4)?;
+                    let tprob_chunk = teacher_probs.slice(s0 * k * 4, cs * k * 4)?;
+                    let wt_chunk = row_weights.slice(s0 * 4, cs * 4)?;
+                    let z_view = cce_scratch.z_tile().slice(0, cs * cv * 2)?;
 
-                v0 += cv;
-            }
-
-            // Finalize per-token LSE and KL loss
-            let fin_p = DistillKlTileParams {
-                rows: cs as u32,
-                chunk_v: 0,
-                v_offset: 0,
-                top_k: k as u32,
-                temperature: params.temperature,
-                softcap: params.softcap,
-                is_first: 0,
-                has_subspace_weights: has_subspace,
-                scale_by_t2: scale_t2,
-                renormalize_topk: 0,
-                has_vocab_map: 0,
-                vocab_map_len: 0,
-            };
-            batch.set_kernel(&self.kl_loss_finalize_f32)?;
-            batch.set_buffer(0, cce_scratch.row_max().view())?;
-            batch.set_buffer(1, cce_scratch.row_sum().view())?;
-            batch.set_buffer(2, distill_scratch.kl_acc.view())?;
-            batch.set_buffer(3, distill_scratch.mass_acc.view())?;
-            batch.set_buffer(4, B::reborrow(wt_chunk))?;
-            batch.set_buffer(5, cce_scratch.lse().view())?;
-            batch.set_buffer(6, loss_chunk)?;
-            batch.set_bytes(7, &fin_p)?;
-            batch.dispatch_threads((cs, 1, 1), (cs.min(256), 1, 1))?;
-            batch.barrier()?;
-
-            // Pass 2: overwrite z_tile in-place with d_logits and project into d_hidden / d_lm_head
-            let mut v0 = 0_usize;
-            while v0 < v_total {
-                let cv = (v_total - v0).min(chunk_v);
-                let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
-                let z_view = cce_scratch.z_tile().slice(0, cs * cv * 2)?;
-                if !single_v_tile {
                     train_ops.bf16_gemm_nt(
                         batch,
                         B::reborrow(h_chunk),
@@ -348,72 +297,171 @@ impl<B: Backend> SharedDistillOps<B> {
                         cce_scratch.is_cuda(),
                     )?;
                     batch.barrier()?;
+
+                    let tp = DistillKlTileParams {
+                        rows: cs as u32,
+                        chunk_v: cv as u32,
+                        v_offset: v0 as u32,
+                        top_k: k as u32,
+                        temperature: params.temperature,
+                        softcap: params.softcap,
+                        is_first: u32::from(v0 == 0),
+                        has_subspace_weights: has_subspace,
+                        scale_by_t2: scale_t2,
+                        renormalize_topk: 0,
+                        has_vocab_map: 0,
+                        vocab_map_len: 0,
+                    };
+                    batch.set_kernel(&self.kl_lse_update_bf16)?;
+                    batch.set_buffer(0, z_view)?;
+                    batch.set_buffer(1, tid_chunk)?;
+                    batch.set_buffer(2, tprob_chunk)?;
+                    batch.set_buffer(3, sub_buf.view())?;
+                    batch.set_buffer(4, wt_chunk)?;
+                    batch.set_buffer(5, cce_scratch.row_max().slice(s_rel * 4, cs * 4)?)?;
+                    batch.set_buffer(6, cce_scratch.row_sum().slice(s_rel * 4, cs * 4)?)?;
+                    batch.set_buffer(7, distill_scratch.kl_acc.slice(s_rel * 4, cs * 4)?)?;
+                    batch.set_buffer(8, distill_scratch.mass_acc.slice(s_rel * 4, cs * 4)?)?;
+                    batch.set_bytes(9, &tp)?;
+                    batch.dispatch_threadgroups((1, cs, 1), (256, 1, 1))?;
+                    batch.barrier()?;
+
+                    s_rel += cs;
                 }
-
-                let tp = DistillKlTileParams {
-                    rows: cs as u32,
-                    chunk_v: cv as u32,
-                    v_offset: v0 as u32,
-                    top_k: k as u32,
-                    temperature: params.temperature,
-                    softcap: params.softcap,
-                    is_first: 0,
-                    has_subspace_weights: has_subspace,
-                    scale_by_t2: scale_t2,
-                    renormalize_topk: 0,
-                    has_vocab_map: 0,
-                    vocab_map_len: 0,
-                };
-                batch.set_kernel(&self.kl_dlogits_tile_bf16)?;
-                batch.set_buffer(0, B::reborrow(z_view))?;
-                batch.set_buffer(1, cce_scratch.lse().view())?;
-                batch.set_buffer(2, distill_scratch.mass_acc.view())?;
-                batch.set_buffer(3, B::reborrow(tid_chunk))?;
-                batch.set_buffer(4, B::reborrow(tprob_chunk))?;
-                batch.set_buffer(5, sub_buf.view())?;
-                batch.set_buffer(6, B::reborrow(wt_chunk))?;
-                batch.set_bytes(7, &tp)?;
-                batch.dispatch_threadgroups((1, cs, 1), (256, 1, 1))?;
-                batch.barrier()?;
-
-                let dh_beta = if v0 == 0 && !params.accumulate_d_hidden {
-                    0.0
-                } else {
-                    1.0
-                };
-                train_ops.bf16_gemm_nn(
-                    batch,
-                    B::reborrow(z_view),
-                    w_tile,
-                    B::reborrow(dh_chunk),
-                    cs,
-                    cv,
-                    d,
-                    1.0,
-                    dh_beta,
-                    false,
-                )?;
-                if let Some(dw_buf) = d_lm_head_f32 {
-                    let dw_tile = dw_buf.slice(v0 * d * 4, cv * d * 4)?;
-                    train_ops.bf16_gemm_tn_f32(
-                        batch,
-                        z_view,
-                        B::reborrow(h_chunk),
-                        dw_tile,
-                        cv,
-                        cs,
-                        d,
-                        1.0,
-                        1.0,
-                        false,
-                    )?;
-                }
-                batch.barrier()?;
-
                 v0 += cv;
             }
 
-            s0 += cs;
+            // Finalize per-token LSE and KL loss across the full group
+            let wt_grp = row_weights.slice(s_grp * 4, grp_len * 4)?;
+            let loss_grp = loss_out.slice(s_grp * 4, grp_len * 4)?;
+            let fin_p = DistillKlTileParams {
+                rows: grp_len as u32,
+                chunk_v: 0,
+                v_offset: 0,
+                top_k: k as u32,
+                temperature: params.temperature,
+                softcap: params.softcap,
+                is_first: 0,
+                has_subspace_weights: has_subspace,
+                scale_by_t2: scale_t2,
+                renormalize_topk: 0,
+                has_vocab_map: 0,
+                vocab_map_len: 0,
+            };
+            batch.set_kernel(&self.kl_loss_finalize_f32)?;
+            batch.set_buffer(0, cce_scratch.row_max().slice(0, grp_len * 4)?)?;
+            batch.set_buffer(1, cce_scratch.row_sum().slice(0, grp_len * 4)?)?;
+            batch.set_buffer(2, distill_scratch.kl_acc.slice(0, grp_len * 4)?)?;
+            batch.set_buffer(3, distill_scratch.mass_acc.slice(0, grp_len * 4)?)?;
+            batch.set_buffer(4, wt_grp)?;
+            batch.set_buffer(5, cce_scratch.lse().slice(0, grp_len * 4)?)?;
+            batch.set_buffer(6, loss_grp)?;
+            batch.set_bytes(7, &fin_p)?;
+            batch.dispatch_threads((grp_len, 1, 1), (grp_len.min(256), 1, 1))?;
+            batch.barrier()?;
+
+            // Pass 2 (`v0` outer, `s0` inner): overwrite z_tile in-place with d_logits and project
+            let mut v0 = 0_usize;
+            while v0 < v_total {
+                let cv = (v_total - v0).min(eff_cv);
+                let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
+                let dw_tile_opt = match d_lm_head_f32 {
+                    Some(dw_buf) => Some(dw_buf.slice(v0 * d * 4, cv * d * 4)?),
+                    None => None,
+                };
+
+                let mut s_rel = 0_usize;
+                while s_rel < grp_len {
+                    let cs = (grp_len - s_rel).min(eff_cs);
+                    let s0 = s_grp + s_rel;
+                    let h_chunk = hidden.slice(s0 * d * 2, cs * d * 2)?;
+                    let dh_chunk = d_hidden.slice(s0 * d * 2, cs * d * 2)?;
+                    let tid_chunk = teacher_ids.slice(s0 * k * 4, cs * k * 4)?;
+                    let tprob_chunk = teacher_probs.slice(s0 * k * 4, cs * k * 4)?;
+                    let wt_chunk = row_weights.slice(s0 * 4, cs * 4)?;
+                    let z_view = cce_scratch.z_tile().slice(0, cs * cv * 2)?;
+
+                    if !single_v_tile || multi_s_chunk {
+                        train_ops.bf16_gemm_nt(
+                            batch,
+                            B::reborrow(h_chunk),
+                            B::reborrow(w_tile),
+                            None,
+                            cce_scratch.dummy_bias().view(),
+                            B::reborrow(z_view),
+                            cs,
+                            cv,
+                            d,
+                            cce_scratch.is_cuda(),
+                        )?;
+                        batch.barrier()?;
+                    }
+
+                    let tp = DistillKlTileParams {
+                        rows: cs as u32,
+                        chunk_v: cv as u32,
+                        v_offset: v0 as u32,
+                        top_k: k as u32,
+                        temperature: params.temperature,
+                        softcap: params.softcap,
+                        is_first: 0,
+                        has_subspace_weights: has_subspace,
+                        scale_by_t2: scale_t2,
+                        renormalize_topk: 0,
+                        has_vocab_map: 0,
+                        vocab_map_len: 0,
+                    };
+                    batch.set_kernel(&self.kl_dlogits_tile_bf16)?;
+                    batch.set_buffer(0, B::reborrow(z_view))?;
+                    batch.set_buffer(1, cce_scratch.lse().slice(s_rel * 4, cs * 4)?)?;
+                    batch.set_buffer(2, distill_scratch.mass_acc.slice(s_rel * 4, cs * 4)?)?;
+                    batch.set_buffer(3, tid_chunk)?;
+                    batch.set_buffer(4, tprob_chunk)?;
+                    batch.set_buffer(5, sub_buf.view())?;
+                    batch.set_buffer(6, wt_chunk)?;
+                    batch.set_bytes(7, &tp)?;
+                    batch.dispatch_threadgroups((1, cs, 1), (256, 1, 1))?;
+                    batch.barrier()?;
+
+                    let dh_beta = if v0 == 0 && !params.accumulate_d_hidden {
+                        0.0
+                    } else {
+                        1.0
+                    };
+                    train_ops.bf16_gemm_nn(
+                        batch,
+                        B::reborrow(z_view),
+                        B::reborrow(w_tile),
+                        dh_chunk,
+                        cs,
+                        cv,
+                        d,
+                        1.0,
+                        dh_beta,
+                        false,
+                    )?;
+                    if let Some(dw_tile) = dw_tile_opt {
+                        train_ops.bf16_gemm_tn_f32(
+                            batch,
+                            z_view,
+                            h_chunk,
+                            B::reborrow(dw_tile),
+                            cv,
+                            cs,
+                            d,
+                            1.0,
+                            1.0,
+                            false,
+                        )?;
+                    }
+                    batch.barrier()?;
+
+                    s_rel += cs;
+                }
+                v0 += cv;
+            }
+
+            s_grp += grp_len;
         }
         Ok(())
     }

@@ -236,6 +236,7 @@ TENSA_KERNEL distill_kl_dlogits_tile_bf16(
 
     __shared__ uint sh_col[DISTILL_MAX_TOP_K_CU];
     __shared__ float sh_wpt[DISTILL_MAX_TOP_K_CU];
+    __shared__ float sh_zraw[DISTILL_MAX_TOP_K_CU];
     __shared__ uint sh_cnt;
 
     if (tid == 0u) {
@@ -248,9 +249,22 @@ TENSA_KERNEL distill_kl_dlogits_tile_bf16(
                 const float pt = __ldg(teacher_probs + t_base + m);
                 if (pt > 0.0f) {
                     const float sw = (p.has_subspace_weights != 0u) ? __ldg(subspace_weights + id) : 1.0f;
-                    sh_col[cnt] = id - p.v_offset;
-                    sh_wpt[cnt] = sw * pt;
-                    cnt += 1u;
+                    const uint col = id - p.v_offset;
+                    // Merge duplicate mapped columns in-place so post-pass writes are exact & race-free.
+                    bool merged = false;
+                    for (uint prev = 0u; prev < cnt; ++prev) {
+                        if (sh_col[prev] == col) {
+                            sh_wpt[prev] += sw * pt;
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if (!merged) {
+                        sh_col[cnt] = col;
+                        sh_wpt[cnt] = sw * pt;
+                        sh_zraw[cnt] = bf16_to_f32(z_tile[base + col]);
+                        cnt += 1u;
+                    }
                 }
             }
         }
@@ -265,9 +279,11 @@ TENSA_KERNEL distill_kl_dlogits_tile_bf16(
     const float scale_rw = rw * grad_t_mult;
     const float scale_mass = scale_rw * mass;
 
+    // Always execute the full-bandwidth 64-bit `uint2` vectorized sweep for the entire tile,
+    // then patch only the `cnt <= 128` sparse teacher hits using their cached exact `sh_zraw`.
     const bool vec4 = ((p.chunk_v & 3u) == 0u)
         && ((reinterpret_cast<unsigned long long>(z_tile + base) & 7ull) == 0ull);
-    if (cnt == 0u && vec4 && p.softcap <= 0.0f) {
+    if (vec4 && p.softcap <= 0.0f) {
         const uint cv4 = p.chunk_v >> 2;
         uint2* z4 = reinterpret_cast<uint2*>(z_tile + base);
         for (uint j = tid; j < cv4; j += 256u) {
@@ -286,21 +302,24 @@ TENSA_KERNEL distill_kl_dlogits_tile_bf16(
 #endif
             z4[j] = out;
         }
-        return;
-    }
-
-    for (uint j = tid; j < p.chunk_v; j += 256u) {
-        const float z_raw = bf16_to_f32(z_tile[base + j]);
-        const float s = distill_apply_softcap(z_raw, p.softcap) * inv_t;
-        const float p_s = __expf(s - lse_r);
-        float hit_wpt = 0.0f;
-        for (uint h = 0u; h < cnt; ++h) {
-            if (sh_col[h] == j) {
-                hit_wpt += sh_wpt[h];
-            }
+    } else {
+        for (uint j = tid; j < p.chunk_v; j += 256u) {
+            const float z_raw = bf16_to_f32(z_tile[base + j]);
+            const float s = distill_apply_softcap(z_raw, p.softcap) * inv_t;
+            const float d_z = scale_mass * __expf(s - lse_r) * distill_softcap_deriv(z_raw, p.softcap);
+            z_tile[base + j] = f32_to_bf16(d_z);
         }
-        const float d_z = scale_rw * (mass * p_s - hit_wpt) * distill_softcap_deriv(z_raw, p.softcap);
-        z_tile[base + j] = f32_to_bf16(d_z);
+    }
+    if (cnt > 0u) {
+        __syncthreads();
+        if (tid < cnt) {
+            const uint col = sh_col[tid];
+            const float z_raw = sh_zraw[tid];
+            const float s = distill_apply_softcap(z_raw, p.softcap) * inv_t;
+            const float p_s = __expf(s - lse_r);
+            const float d_z = scale_rw * (mass * p_s - sh_wpt[tid]) * distill_softcap_deriv(z_raw, p.softcap);
+            z_tile[base + col] = f32_to_bf16(d_z);
+        }
     }
 }
 

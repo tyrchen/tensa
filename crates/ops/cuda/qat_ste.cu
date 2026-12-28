@@ -122,6 +122,15 @@ TENSA_KERNEL_BOUNDS(256, 4) fake_quantize_group_ste_fwd_f32(
     }
 }
 
+static __device__ __forceinline__ uint qat_spread16(uint x) {
+    x &= 0x0000FFFFu;
+    x = (x | (x << 8)) & 0x00FF00FFu;
+    x = (x | (x << 4)) & 0x0F0F0F0Fu;
+    x = (x | (x << 2)) & 0x33333333u;
+    x = (x | (x << 1)) & 0x55555555u;
+    return x;
+}
+
 TENSA_KERNEL_BOUNDS(256, 4) fake_quantize_group_ste_fwd_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* __restrict__ src,
@@ -139,6 +148,66 @@ TENSA_KERNEL_BOUNDS(256, 4) fake_quantize_group_ste_fwd_bf16(
     const uint gs = p.group_size;
     const uint words_per_group = gs >> 5;
     const unsigned long long base = static_cast<unsigned long long>(group_id) * gs;
+    const unsigned long long mask_base = static_cast<unsigned long long>(group_id) * words_per_group;
+
+    // Fast 32-bit `uint` (2x BF16) coalesced 128-byte warp load/store path for gs in {64, 128}.
+    const bool vec2_ok = (gs == 64u || gs == 128u)
+        && ((reinterpret_cast<unsigned long long>(src + base) & 3ull) == 0ull)
+        && ((reinterpret_cast<unsigned long long>(dst + base) & 3ull) == 0ull);
+    if (vec2_ok) {
+        const uint pairs = gs >> 6; // 1 for gs=64, 2 for gs=128
+        const uint* __restrict__ src2 = reinterpret_cast<const uint*>(src + base);
+        uint* __restrict__ dst2 = reinterpret_cast<uint*>(dst + base);
+        float v_lo[2], v_hi[2];
+        float local_min = INFINITY;
+        float local_max = -INFINITY;
+#pragma unroll
+        for (uint k = 0u; k < 2u; ++k) {
+            if (k < pairs) {
+                uint pk = __ldg(src2 + (k << 5) + lane);
+                float a = bf16_to_f32(static_cast<ushort>(pk & 0xFFFFu));
+                float b = bf16_to_f32(static_cast<ushort>(pk >> 16));
+                v_lo[k] = a;
+                v_hi[k] = b;
+                local_min = fminf(local_min, fminf(a, b));
+                local_max = fmaxf(local_max, fmaxf(a, b));
+            }
+        }
+        float g_min = simd_min_f32(local_min);
+        float g_max = simd_max_f32(local_max);
+
+        float step, offset, inv_step, q_lo, q_hi;
+        qat_compute_group_params(g_min, g_max, p.bits, p.scheme, step, offset, inv_step, q_lo, q_hi);
+
+#pragma unroll
+        for (uint k = 0u; k < 2u; ++k) {
+            if (k < pairs) {
+                float q_raw0 = roundf((v_lo[k] - offset) * inv_step);
+                float q_raw1 = roundf((v_hi[k] - offset) * inv_step);
+                bool in0 = (q_raw0 >= q_lo) && (q_raw0 <= q_hi);
+                bool in1 = (q_raw1 >= q_lo) && (q_raw1 <= q_hi);
+                float q0 = isnan(q_raw0) ? q_raw0 : fminf(fmaxf(q_raw0, q_lo), q_hi);
+                float q1 = isnan(q_raw1) ? q_raw1 : fminf(fmaxf(q_raw1, q_lo), q_hi);
+                float r0 = fmaf(step, q0, offset);
+                float r1 = fmaf(step, q1, offset);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                dst2[(k << 5) + lane] = tensa_f32x2_to_bf16x2(r0, r1);
+#else
+                dst2[(k << 5) + lane] = tensa_pack_bf16x2(f32_to_bf16(r0), f32_to_bf16(r1));
+#endif
+                if (p.write_mask != 0u) {
+                    uint b_lo = __ballot_sync(TENSA_FULL_MASK, in0);
+                    uint b_hi = __ballot_sync(TENSA_FULL_MASK, in1);
+                    if (lane == 0u) {
+                        clip_mask[mask_base + (k << 1)] = qat_spread16(b_lo) | (qat_spread16(b_hi) << 1);
+                        clip_mask[mask_base + (k << 1) + 1u] =
+                            qat_spread16(b_lo >> 16) | (qat_spread16(b_hi >> 16) << 1);
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     float vals[4];
     float local_min = INFINITY;
@@ -159,7 +228,6 @@ TENSA_KERNEL_BOUNDS(256, 4) fake_quantize_group_ste_fwd_bf16(
     float step, offset, inv_step, q_lo, q_hi;
     qat_compute_group_params(g_min, g_max, p.bits, p.scheme, step, offset, inv_step, q_lo, q_hi);
 
-    const unsigned long long mask_base = static_cast<unsigned long long>(group_id) * words_per_group;
 #pragma unroll
     for (uint w = 0u; w < 4u; ++w) {
         if (w < words_per_group) {
