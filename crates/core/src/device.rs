@@ -965,15 +965,17 @@ pub trait KernelEncoder<B: Backend> {
         threadgroup: (usize, usize, usize),
     ) -> Result<()>;
 
-    /// Optional backend fast path for recording a vendor BLAS / Tensor Core GEMM (e.g. NVIDIA
-    /// `cuBLASLt`) directly into the active command list in strict stream order (`clade:DES-497`).
-    ///
-    /// Returns `Ok(true)` when the backend recorded the GEMM (caller skips its fallback kernel),
-    /// or `Ok(false)` when unsupported / below heuristic threshold (caller encodes its normal
-    /// compute kernel).
-    ///
+    /// Intra-batch execution barrier for multi-kernel ops encoded through a generic
+    /// [`KernelEncoder`]; defaults to a no-op for serial encoders.
     /// # Errors
-    ///
+    /// Returns an error when recording a barrier fails.
+    fn encoder_barrier(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Optional backend fast path for recording a vendor BLAS / Tensor Core GEMM (`clade:DES-497`).
+    /// Returns `Ok(true)` when recorded or `Ok(false)` to fall back to compute kernels.
+    /// # Errors
     /// Returns an error on invalid buffer bounds or command encoding failure.
     fn try_encode_gemm(
         &mut self,
@@ -986,15 +988,9 @@ pub trait KernelEncoder<B: Backend> {
         Ok(false)
     }
 
-    /// Optional backend fast path for recording a strided 2D-batched (`[batch, heads]`) FP32 GEMM
-    /// via vendor BLAS / Tensor Cores (e.g. NVIDIA `cuBLASLt` strided-batched matmul,
-    /// `clade:DES-539` §1A).
-    ///
-    /// Returns `Ok(true)` when the backend recorded the strided BMM (caller skips its fallback
-    /// kernel), or `Ok(false)` when unsupported.
-    ///
+    /// Optional backend fast path for a strided 2D-batched FP32 GEMM (`clade:DES-539` §1A).
+    /// Returns `Ok(true)` when recorded or `Ok(false)` when unsupported.
     /// # Errors
-    ///
     /// Returns an error on invalid buffer bounds or command encoding failure.
     fn try_encode_strided_bmm(
         &mut self,
@@ -1006,15 +1002,9 @@ pub trait KernelEncoder<B: Backend> {
         Ok(false)
     }
 
-    /// Optional backend fast path for recording a hardware scaled FP8 Tensor Core GEMM
-    /// (`CUDA_R_8F_E4M3` / `CUDA_R_8F_E5M2` via `cuBLASLt`) directly into the active command list.
-    ///
-    /// `a_scale` and `b_scale` are single-element device FP32 dequantization scale pointers
-    /// (`real_val = fp8_val * scale`). Returns `Ok(true)` when recorded or `Ok(false)` when
-    /// unsupported.
-    ///
+    /// Optional backend fast path for a hardware scaled FP8 Tensor Core GEMM (`cuBLASLt`).
+    /// `a_scale`/`b_scale` are single-element device FP32 dequantization scales.
     /// # Errors
-    ///
     /// Returns an error on invalid buffer bounds or command encoding failure.
     #[allow(clippy::too_many_arguments)]
     fn try_encode_fp8_gemm(
@@ -1030,12 +1020,9 @@ pub trait KernelEncoder<B: Backend> {
         Ok(false)
     }
 
-    /// Extended FP8 Tensor Core GEMM dispatch supporting mixed `F8E5M2 × F8E4M3` operands,
-    /// `fast_accum` control, and an optional device FP32 `amax_d` output slot (`clade:DES-545`
-    /// §2.1). Defaults to [`Self::try_encode_fp8_gemm`] when no extended feature is requested.
-    ///
+    /// Extended FP8 Tensor Core GEMM dispatch (`F8E5M2 × F8E4M3`, `fast_accum`, optional `amax_d`,
+    /// `clade:DES-545` §2.1). Defaults to [`Self::try_encode_fp8_gemm`].
     /// # Errors
-    ///
     /// Returns an error on invalid buffer bounds or command encoding failure.
     #[allow(clippy::too_many_arguments)]
     fn try_encode_fp8_gemm_ex(

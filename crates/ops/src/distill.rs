@@ -243,20 +243,28 @@ impl<B: Backend> SharedDistillOps<B> {
         let k = params.top_k;
         let cap_elems = cce_scratch.chunk_s() * cce_scratch.chunk_v();
         let stat_cap = cce_scratch.stat_rows().min(distill_scratch.stat_rows);
-        // On CUDA with >= 1 MiB scratch, reshape tile to `256 x 2048` for cuBLASLt sweet-spot
-        // and run `v0`-outer / `s0`-inner over `stat_cap` rows so `w_tile`/`dw_tile` stay hot in
-        // L2.
-        let (eff_cs, eff_cv) =
-            if cce_scratch.is_cuda() && stat_cap >= 256 && cap_elems >= 524_288 && s_total >= 256 {
-                let cs = 256_usize;
-                let cv = (cap_elems / cs).max(1);
-                (cs, cv)
-            } else {
-                (
-                    cce_scratch.chunk_s().min(distill_scratch.chunk_s),
-                    cce_scratch.chunk_v(),
-                )
-            };
+        // On CUDA with >= 1 MiB scratch, reshape tile to `512 x eff_cv` (for `S >= 512`) or
+        // `256 x eff_cv` (for `S >= 256`) for cuBLASLt Tensor Core saturation and run `v0`-outer /
+        // `s0`-inner over `stat_cap` rows so `w_tile`/`dw_tile` stay hot in L2.
+        let (eff_cs, eff_cv) = if cce_scratch.is_cuda()
+            && stat_cap >= 512
+            && cap_elems >= 524_288
+            && s_total >= 512
+        {
+            let cs = 512_usize;
+            let cv = ((cap_elems / cs) & !3).max(4);
+            (cs, cv)
+        } else if cce_scratch.is_cuda() && stat_cap >= 256 && cap_elems >= 524_288 && s_total >= 256
+        {
+            let cs = 256_usize;
+            let cv = ((cap_elems / cs) & !3).max(4);
+            (cs, cv)
+        } else {
+            (
+                cce_scratch.chunk_s().min(distill_scratch.chunk_s),
+                cce_scratch.chunk_v(),
+            )
+        };
         let s_group_cap = stat_cap.max(eff_cs);
         let single_v_tile = v_total <= eff_cv;
         let has_subspace = u32::from(subspace_weights.is_some());

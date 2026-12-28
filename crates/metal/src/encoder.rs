@@ -322,6 +322,10 @@ impl KernelEncoder<MetalContext> for CommandBatch {
             }
         }
     }
+
+    fn encoder_barrier(&mut self) -> Result<()> {
+        CommandList::barrier(self)
+    }
 }
 
 enum CommittedInner {

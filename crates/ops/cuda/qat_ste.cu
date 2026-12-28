@@ -141,6 +141,103 @@ TENSA_KERNEL_BOUNDS(256, 4) fake_quantize_group_ste_fwd_bf16(
     const uint tg_id = threadgroup_position_in_grid().x;
     const uint sg = simdgroup_index_in_threadgroup();
     const uint lane = thread_index_in_simdgroup();
+
+    // Fast 8-lane sub-warp path (`p._pad0 == 1`, `gs == 64`, 4 groups/warp = 32 groups/CTA):
+    // 1x 128-bit `uint4` load (8 BF16s) + 1x 128-bit `uint4` store per lane, 3-step sub-warp
+    // min/max shuffle, and 1x `qat_compute_group_params` per 8 lanes (32x less division overhead).
+    if (p._pad0 == 1u) {
+        const uint sub_id = lane >> 3;     // 0..3 within warp
+        const uint sub_lane = lane & 7u;   // 0..7 within 8-lane sub-warp
+        const uint group_id = (tg_id << 5) + (sg << 2) + sub_id;
+        if (group_id >= p.num_groups) {
+            return;
+        }
+        const unsigned long long base = static_cast<unsigned long long>(group_id) * 64ull;
+        const bool vec8_ok = ((reinterpret_cast<unsigned long long>(src) & 15ull) == 0ull)
+            && ((reinterpret_cast<unsigned long long>(dst) & 15ull) == 0ull);
+        float v[8];
+        if (vec8_ok) {
+            const uint4 pk = __ldg(reinterpret_cast<const uint4*>(src + base) + sub_lane);
+            v[0] = bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu));
+            v[1] = bf16_to_f32(static_cast<ushort>(pk.x >> 16));
+            v[2] = bf16_to_f32(static_cast<ushort>(pk.y & 0xFFFFu));
+            v[3] = bf16_to_f32(static_cast<ushort>(pk.y >> 16));
+            v[4] = bf16_to_f32(static_cast<ushort>(pk.z & 0xFFFFu));
+            v[5] = bf16_to_f32(static_cast<ushort>(pk.z >> 16));
+            v[6] = bf16_to_f32(static_cast<ushort>(pk.w & 0xFFFFu));
+            v[7] = bf16_to_f32(static_cast<ushort>(pk.w >> 16));
+        } else {
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                v[i] = bf16_to_f32(__ldg(src + base + (sub_lane << 3) + i));
+            }
+        }
+        float lmin = fminf(fminf(fminf(v[0], v[1]), fminf(v[2], v[3])),
+                           fminf(fminf(v[4], v[5]), fminf(v[6], v[7])));
+        float lmax = fmaxf(fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3])),
+                           fmaxf(fmaxf(v[4], v[5]), fmaxf(v[6], v[7])));
+        lmin = fminf(lmin, __shfl_xor_sync(TENSA_FULL_MASK, lmin, 4));
+        lmin = fminf(lmin, __shfl_xor_sync(TENSA_FULL_MASK, lmin, 2));
+        lmin = fminf(lmin, __shfl_xor_sync(TENSA_FULL_MASK, lmin, 1));
+        lmax = fmaxf(lmax, __shfl_xor_sync(TENSA_FULL_MASK, lmax, 4));
+        lmax = fmaxf(lmax, __shfl_xor_sync(TENSA_FULL_MASK, lmax, 2));
+        lmax = fmaxf(lmax, __shfl_xor_sync(TENSA_FULL_MASK, lmax, 1));
+
+        float step = 0.0f, offset = 0.0f, inv_step = 0.0f, q_lo = 0.0f, q_hi = 0.0f;
+        if (sub_lane == 0u) {
+            qat_compute_group_params(lmin, lmax, p.bits, p.scheme, step, offset, inv_step, q_lo, q_hi);
+        }
+        const int leader = static_cast<int>(sub_id << 3);
+        step = __shfl_sync(TENSA_FULL_MASK, step, leader);
+        offset = __shfl_sync(TENSA_FULL_MASK, offset, leader);
+        inv_step = __shfl_sync(TENSA_FULL_MASK, inv_step, leader);
+        q_lo = __shfl_sync(TENSA_FULL_MASK, q_lo, leader);
+        q_hi = __shfl_sync(TENSA_FULL_MASK, q_hi, leader);
+
+        float r[8];
+        uint m8 = 0u;
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            float q_raw = roundf((v[i] - offset) * inv_step);
+            bool in_r = (q_raw >= q_lo) && (q_raw <= q_hi);
+            m8 |= (in_r ? (1u << i) : 0u);
+            float q = isnan(q_raw) ? q_raw : fminf(fmaxf(q_raw, q_lo), q_hi);
+            r[i] = fmaf(step, q, offset);
+        }
+        if (vec8_ok) {
+            uint4 out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            out.x = tensa_f32x2_to_bf16x2(r[0], r[1]);
+            out.y = tensa_f32x2_to_bf16x2(r[2], r[3]);
+            out.z = tensa_f32x2_to_bf16x2(r[4], r[5]);
+            out.w = tensa_f32x2_to_bf16x2(r[6], r[7]);
+#else
+            out.x = tensa_pack_bf16x2(f32_to_bf16(r[0]), f32_to_bf16(r[1]));
+            out.y = tensa_pack_bf16x2(f32_to_bf16(r[2]), f32_to_bf16(r[3]));
+            out.z = tensa_pack_bf16x2(f32_to_bf16(r[4]), f32_to_bf16(r[5]));
+            out.w = tensa_pack_bf16x2(f32_to_bf16(r[6]), f32_to_bf16(r[7]));
+#endif
+            reinterpret_cast<uint4*>(dst + base)[sub_lane] = out;
+        } else {
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                dst[base + (sub_lane << 3) + i] = f32_to_bf16(r[i]);
+            }
+        }
+        if (p.write_mask != 0u) {
+            // Pack 4 consecutive lanes' 8-bit masks into 32-bit `mask_word`:
+            // sub_lane 0 -> word0 (bits 0..31), sub_lane 4 -> word1 (bits 32..63).
+            const uint b1 = __shfl_down_sync(TENSA_FULL_MASK, m8, 1);
+            const uint b2 = __shfl_down_sync(TENSA_FULL_MASK, m8, 2);
+            const uint b3 = __shfl_down_sync(TENSA_FULL_MASK, m8, 3);
+            if ((sub_lane & 3u) == 0u) {
+                const uint word = m8 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                clip_mask[static_cast<unsigned long long>(group_id) * 2ull + (sub_lane >> 2)] = word;
+            }
+        }
+        return;
+    }
+
     const uint group_id = (tg_id << 3) + sg;
     if (group_id >= p.num_groups) {
         return;

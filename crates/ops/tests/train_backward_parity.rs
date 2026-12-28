@@ -2050,8 +2050,9 @@ fn test_should_match_sdpa_fa2_bwd_large_causal_gqa_with_and_without_lse() {
     let (dev, ops) = setup();
     let mut rng = Rng::new(0xFA20_B00D);
 
-    // Non-multiple-of-64 sequence length (`137`) tests both interior full-valid tiles and
-    // boundary causal masked tiles across `d64` and `d128`, with both `has_lse=0` and `has_lse=1`.
+    // Non-multiple-of-64 sequence lengths (`137` for serial GQA FA2, `263` for SPLIT_H GQA FA2)
+    // test both interior full-valid tiles and boundary causal masked tiles across `d64` and `d128`,
+    // with `has_lse=0`, `has_lse=1`, and `accumulate_kv=1`.
     for (label, s, nh, kvh, hd) in [
         (
             "FA2_Causal_GQA_d64_s137",
@@ -2063,6 +2064,20 @@ fn test_should_match_sdpa_fa2_bwd_large_causal_gqa_with_and_without_lse() {
         (
             "FA2_Causal_GQA_d128_s137",
             137_usize,
+            8_usize,
+            2_usize,
+            128_usize,
+        ),
+        (
+            "FA2_Causal_GQA_SplitH_d64_s263",
+            263_usize,
+            8_usize,
+            2_usize,
+            64_usize,
+        ),
+        (
+            "FA2_Causal_GQA_SplitH_d128_s263",
+            263_usize,
             8_usize,
             2_usize,
             128_usize,
@@ -2233,6 +2248,31 @@ fn test_should_match_sdpa_fa2_bwd_large_causal_gqa_with_and_without_lse() {
             assert!(err_dq < 6e-3, "{label} (has_lse=1) dQ rel_l2={err_dq:.6}");
             assert!(err_dk < 6e-3, "{label} (has_lse=1) dK rel_l2={err_dk:.6}");
             assert!(err_dv < 6e-3, "{label} (has_lse=1) dV rel_l2={err_dv:.6}");
+
+            // Case C: `accumulate_kv = 1` adds a second identical pass into `buf_dk`/`buf_dv`.
+            let mut p_acc = p_reuse;
+            p_acc.accumulate_kv = 1;
+            let mut batch_acc = dev.begin_batch().unwrap();
+            ops.sdpa_bwd_dkv_bf16(
+                &mut batch_acc,
+                buf_q.view(),
+                buf_k.view(),
+                buf_v.view(),
+                buf_do.view(),
+                buf_lse.view(),
+                buf_delta.view(),
+                buf_dk.view(),
+                buf_dv.view(),
+                &p_acc,
+            )
+            .unwrap();
+            batch_acc.commit_and_wait().unwrap();
+            let exp_dk2: Vec<f64> = exp_dk.iter().map(|v| v * 2.0).collect();
+            let exp_dv2: Vec<f64> = exp_dv.iter().map(|v| v * 2.0).collect();
+            let err_dk2 = rel_l2_f32(&buf_dk.to_vec::<f32>().unwrap(), &exp_dk2);
+            let err_dv2 = rel_l2_f32(&buf_dv.to_vec::<f32>().unwrap(), &exp_dv2);
+            assert!(err_dk2 < 6e-3, "{label} (acc_kv=1) dK rel_l2={err_dk2:.6}");
+            assert!(err_dv2 < 6e-3, "{label} (acc_kv=1) dV rel_l2={err_dv2:.6}");
         }
     }
 }

@@ -410,13 +410,19 @@ impl<B: Backend> CceScratch<B> {
         })
     }
 
-    /// Allocates a CCE scratchpad with default dimensions (`128 x 4096`, `~1.0 MiB` total VRAM).
+    /// Allocates a CCE scratchpad with backend-tuned default dimensions (`128 x 4096` = `~1.0 MiB`
+    /// on Metal/CPU; `256 x 3840` = `~1.89 MiB < 2.0 MiB` on CUDA to halve vocabulary tile count
+    /// and saturate cuBLASLt Tensor Cores).
     ///
     /// # Errors
     ///
     /// Propagates device allocation errors.
     pub fn with_defaults(dev: &B) -> Result<Self> {
-        Self::allocate(dev, Self::DEFAULT_CHUNK_S, Self::DEFAULT_CHUNK_V)
+        if dev.caps().kind == DeviceKind::Cuda {
+            Self::allocate(dev, 256, 3840)
+        } else {
+            Self::allocate(dev, Self::DEFAULT_CHUNK_S, Self::DEFAULT_CHUNK_V)
+        }
     }
 
     /// Total GPU memory occupied by this CCE scratchpad in bytes.
@@ -476,12 +482,14 @@ pub struct SharedTrainOps<B: Backend> {
     embed_lookup_bf16: B::Kernel,
     rmsnorm_bf16: B::Kernel,
     swiglu_split_bf16: B::Kernel,
+    swiglu_split_vec4_bf16: Option<B::Kernel>,
     swiglu_bf16: B::Kernel,
     swiglu_bwd_bf16: B::Kernel,
     geglu_bf16: B::Kernel,
     geglu_bwd_bf16: B::Kernel,
     f32_to_bf16: B::Kernel,
     add_scaled_bf16: B::Kernel,
+    add_scaled_vec8_bf16: Option<B::Kernel>,
     rope_fwd_bf16: B::Kernel,
     sdpa_fwd_causal_bf16: B::Kernel,
     sdpa_fwd_causal_fa2_d64_bf16: Option<B::Kernel>,
@@ -525,6 +533,8 @@ pub struct SharedTrainOps<B: Backend> {
     sdpa_bwd_dkv_nax_bf16: Option<B::Kernel>,
     sdpa_bwd_dkv_fa2_d64_bf16: Option<B::Kernel>,
     sdpa_bwd_dkv_fa2_d128_bf16: Option<B::Kernel>,
+    sdpa_bwd_dkv_fa2_d64_splith_bf16: Option<B::Kernel>,
+    sdpa_bwd_dkv_fa2_d128_splith_bf16: Option<B::Kernel>,
     readout_ce_bwd_bf16: B::Kernel,
     adamw_step_f32: B::Kernel,
     adamw_step_q8_f32: B::Kernel,
@@ -601,12 +611,14 @@ impl<B: Backend> SharedTrainOps<B> {
             embed_lookup_bf16: library.kernel("embed_lookup_bf16")?,
             rmsnorm_bf16: library.kernel("rmsnorm_bf16")?,
             swiglu_split_bf16: library.kernel("swiglu_split_bf16")?,
+            swiglu_split_vec4_bf16: library.kernel("swiglu_split_vec4_bf16").ok(),
             swiglu_bf16: library.kernel("swiglu_bf16")?,
             swiglu_bwd_bf16: library.kernel("swiglu_bwd_bf16")?,
             geglu_bf16: library.kernel("geglu_bf16")?,
             geglu_bwd_bf16: library.kernel("geglu_bwd_bf16")?,
             f32_to_bf16: library.kernel("f32_to_bf16")?,
             add_scaled_bf16: library.kernel("add_scaled_bf16")?,
+            add_scaled_vec8_bf16: library.kernel("add_scaled_vec8_bf16").ok(),
             rope_fwd_bf16: library.kernel("rope_fwd_bf16")?,
             sdpa_fwd_causal_bf16: library.kernel("sdpa_fwd_causal_bf16")?,
             sdpa_fwd_causal_fa2_d64_bf16: use_dense_nt_nax
@@ -671,6 +683,12 @@ impl<B: Backend> SharedTrainOps<B> {
                 .flatten(),
             sdpa_bwd_dkv_fa2_d128_bf16: use_dense_nt_nax
                 .then(|| library.kernel("sdpa_bwd_dkv_fa2_d128_bf16").ok())
+                .flatten(),
+            sdpa_bwd_dkv_fa2_d64_splith_bf16: use_dense_nt_nax
+                .then(|| library.kernel("sdpa_bwd_dkv_fa2_d64_splith_bf16").ok())
+                .flatten(),
+            sdpa_bwd_dkv_fa2_d128_splith_bf16: use_dense_nt_nax
+                .then(|| library.kernel("sdpa_bwd_dkv_fa2_d128_splith_bf16").ok())
                 .flatten(),
             readout_ce_bwd_bf16: library.kernel("readout_ce_bwd_bf16")?,
             adamw_step_f32: library.kernel("adamw_step_f32")?,
@@ -1352,6 +1370,46 @@ impl<B: Backend> SharedTrainOps<B> {
         if params.kv_len == 0 || params.kv_heads == 0 {
             return Ok(());
         }
+        let gqa = params.n_heads / params.kv_heads;
+        let fa2_dkv_splith = if gqa > 1 && params.q_len >= 256 {
+            if params.head_dim <= 64 {
+                self.sdpa_bwd_dkv_fa2_d64_splith_bf16.as_ref()
+            } else if params.head_dim <= 128 {
+                self.sdpa_bwd_dkv_fa2_d128_splith_bf16.as_ref()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(k_splith) = fa2_dkv_splith {
+            if params.accumulate_kv == 0 {
+                let kv_elems = (params.kv_len as usize)
+                    * (params.kv_heads as usize)
+                    * (params.head_dim as usize);
+                self.zero_u32(enc, B::reborrow(dk_f32), kv_elems)?;
+                self.zero_u32(enc, B::reborrow(dv_f32), kv_elems)?;
+                enc.encoder_barrier()?;
+            }
+            enc.set_kernel(k_splith)?;
+            enc.set_buffer(0, q)?;
+            enc.set_buffer(1, k)?;
+            enc.set_buffer(2, v)?;
+            enc.set_buffer(3, do_in)?;
+            enc.set_buffer(4, lse_in)?;
+            enc.set_buffer(5, delta_in)?;
+            enc.set_buffer(6, dk_f32)?;
+            enc.set_buffer(7, dv_f32)?;
+            enc.set_bytes(8, params)?;
+            return enc.dispatch_threadgroups(
+                (
+                    1,
+                    (params.kv_len as usize).div_ceil(32),
+                    params.n_heads as usize,
+                ),
+                (128, 1, 1),
+            );
+        }
         let fa2_dkv = if params.head_dim <= 64 {
             self.sdpa_bwd_dkv_fa2_d64_bf16.as_ref()
         } else if params.head_dim <= 128 {
@@ -1765,16 +1823,24 @@ impl<B: Backend> SharedTrainOps<B> {
         let v_total = params.vocab;
         let d = params.hidden_dim;
         let cap_elems = scratch.chunk_s * scratch.chunk_v;
-        // On CUDA with >= 1 MiB scratch, reshape the 1 MiB tile to `256 x 2048` (matching cuBLASLt
-        // BF16 Tensor Core sweet-spot) and run `v0`-outer / `s0`-inner over up to `stat_rows` rows
-        // so `w_tile` (8 MiB) and `dw_tile` (16 MiB) stay 100% resident in Blackwell's 96 MiB L2.
+        // On CUDA with >= 1 MiB scratch, reshape the tile to `512 x eff_cv` (for `S >= 512`) or
+        // `256 x eff_cv` (for `S >= 256`) so cuBLASLt BF16 Tensor Cores operate with large M/K
+        // while `w_tile` + `dw_tile` stay resident in L2 across the `s0` inner loop.
         let (eff_cs, eff_cv) = if scratch.is_cuda
+            && scratch.stat_rows >= 512
+            && cap_elems >= 524_288
+            && s_total >= 512
+        {
+            let cs = 512_usize;
+            let cv = ((cap_elems / cs) & !3).max(4);
+            (cs, cv)
+        } else if scratch.is_cuda
             && scratch.stat_rows >= 256
             && cap_elems >= 524_288
             && s_total >= 256
         {
             let cs = 256_usize;
-            let cv = (cap_elems / cs).max(1);
+            let cv = ((cap_elems / cs) & !3).max(4);
             (cs, cv)
         } else {
             (scratch.chunk_s, scratch.chunk_v)
@@ -2299,6 +2365,17 @@ impl<B: Backend> SharedTrainOps<B> {
         }
         let r_u = rows as u32;
         let i_u = inter as u32;
+        if inter.is_multiple_of(4)
+            && let Some(vec4) = &self.swiglu_split_vec4_bf16
+        {
+            let inter4 = inter / 4;
+            enc.set_kernel(vec4)?;
+            enc.set_buffer(0, gate_up)?;
+            enc.set_buffer(1, out)?;
+            enc.set_bytes(2, &r_u)?;
+            enc.set_bytes(3, &i_u)?;
+            return enc.dispatch_threads((inter4, rows, 1), (inter4.min(256), 1, 1));
+        }
         enc.set_kernel(&self.swiglu_split_bf16)?;
         enc.set_buffer(0, gate_up)?;
         enc.set_buffer(1, out)?;
@@ -2462,6 +2539,16 @@ impl<B: Backend> SharedTrainOps<B> {
             return Ok(());
         }
         let c_u = count as u32;
+        if let Some(vec8) = &self.add_scaled_vec8_bf16 {
+            let n8 = count.div_ceil(8);
+            enc.set_kernel(vec8)?;
+            enc.set_buffer(0, a)?;
+            enc.set_buffer(1, b)?;
+            enc.set_buffer(2, dst)?;
+            enc.set_bytes(3, &scale)?;
+            enc.set_bytes(4, &c_u)?;
+            return enc.dispatch_threads((n8, 1, 1), (n8.min(256), 1, 1));
+        }
         enc.set_kernel(&self.add_scaled_bf16)?;
         enc.set_buffer(0, a)?;
         enc.set_buffer(1, b)?;

@@ -70,6 +70,30 @@ fn measure_batch<B: Backend>(
     t0.elapsed().as_secs_f64() * 1e6 / (iters as f64)
 }
 
+fn measure_step_batch<B: Backend>(
+    backend: &Arc<B>,
+    warmup: usize,
+    iters: usize,
+    mut encode_once: impl FnMut(&mut B::Batch) -> tensa_core::Result<()>,
+) -> f64 {
+    // Submit one step per batch (matching real training step boundaries so CUDA's built-in
+    // `StreamGraph` captures recurring GEMM + kernel sequences and replays them with 1
+    // `cuGraphLaunch`).
+    for _ in 0..warmup {
+        let mut b = backend.begin_batch().expect("begin step warmup");
+        encode_once(&mut b).expect("encode step warmup");
+        b.commit_and_wait().expect("commit step warmup");
+    }
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let mut b = backend.begin_batch().expect("begin step timed");
+        encode_once(&mut b).expect("encode step timed");
+        let _ = b.commit_async();
+    }
+    backend.synchronize_device().expect("sync step timed");
+    t0.elapsed().as_secs_f64() * 1e6 / (iters as f64)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_entry(
     entries: &mut Vec<BenchEntry>,
@@ -659,7 +683,7 @@ fn run_suite<B: Backend + TrainBackend>(
             temperature: 1.0,
         };
         let iters = if quick { 2 } else { 10 };
-        let us_cce = measure_batch(backend, 2, iters, |batch| {
+        let us_cce = measure_step_batch(backend, 3, iters, |batch| {
             train_ops.chunked_ce_bwd_bf16(
                 batch,
                 &hidden,
@@ -735,7 +759,7 @@ fn run_suite<B: Backend + TrainBackend>(
             accumulate_d_hidden: false,
         };
         let iters = if quick { 2 } else { 10 };
-        let us_kl = measure_batch(backend, 2, iters, |batch| {
+        let us_kl = measure_step_batch(backend, 3, iters, |batch| {
             distill_ops.chunked_topk_kl_bwd_bf16(
                 &train_ops,
                 batch,

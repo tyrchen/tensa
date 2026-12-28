@@ -638,118 +638,130 @@ impl CommandBatch {
             }
         }
 
-        let mut flush_blas_at = |target_idx: usize,
-                                 prof_stats: &mut HashMap<String, (usize, f64)>|
-         -> Result<()> {
-            while blas_cursor < self.storage.cublaslt_ops.len()
-                && self.storage.cublaslt_ops[blas_cursor].launch_index == target_idx
-            {
-                let op = self.storage.cublaslt_ops[blas_cursor];
-                blas_cursor += 1;
-                if prof {
-                    #[allow(unsafe_code)]
-                    unsafe {
-                        let _ = sys::cuEventRecord(ev_start, stream);
-                    }
-                }
-                {
-                    let mut guard = self.cublaslt.lock().map_err(|_| {
-                        BackendError::Execution("cublasLt handle mutex poisoned".to_owned())
-                    })?;
-                    let handle = guard.as_mut().ok_or_else(|| {
-                        BackendError::Execution("cublasLt handle unavailable at submit".to_owned())
-                    })?;
-                    match op.kind {
-                        RecordedCublasKind::Gemm {
-                            a_scale_ptr,
-                            b_scale_ptr,
-                            bias_ptr,
-                            desc,
-                        } => handle.gemm_general(
-                            &self.stream,
-                            op.a_ptr,
-                            op.b_ptr,
-                            a_scale_ptr,
-                            b_scale_ptr,
-                            bias_ptr,
-                            op.c_ptr,
-                            desc,
-                            self.allow_tf32,
-                        )?,
-                        RecordedCublasKind::StridedBmm { desc } => handle.strided_bmm_f32(
-                            &self.stream,
-                            op.a_ptr,
-                            op.b_ptr,
-                            op.c_ptr,
-                            desc,
-                            self.allow_tf32,
-                        )?,
-                        RecordedCublasKind::Fp8GemmEx {
-                            a_scale_ptr,
-                            b_scale_ptr,
-                            bias_ptr,
-                            amax_d_ptr,
-                            desc,
-                        } => handle.fp8_gemm_ex(
-                            &self.stream,
-                            op.a_ptr,
-                            op.b_ptr,
-                            a_scale_ptr,
-                            b_scale_ptr,
-                            bias_ptr,
-                            op.c_ptr,
-                            amax_d_ptr,
-                            desc,
-                        )?,
-                    }
-                }
-                if prof {
-                    let mut ms: f32 = 0.0;
-                    #[allow(unsafe_code)]
-                    unsafe {
-                        let _ = sys::cuEventRecord(ev_end, stream);
-                        let _ = sys::cuEventSynchronize(ev_end);
-                        let _ = sys::cuEventElapsedTime(&raw mut ms, ev_start, ev_end);
-                    }
-                    let (key, sum_key) = match op.kind {
-                        RecordedCublasKind::Gemm { desc, .. } => (
-                            format!(
-                                "cublasLt({:?},m={},n={},k={},b={:.0})",
-                                desc.layout, desc.m, desc.n, desc.k, desc.beta
-                            ),
-                            format!("cublasLt_ALL({:?})", desc.layout),
-                        ),
-                        RecordedCublasKind::StridedBmm { desc } => (
-                            format!(
-                                "cublasLt_bmm(b={},h={},m={},n={},k={})",
-                                desc.batch, desc.heads, desc.m, desc.n, desc.k
-                            ),
-                            "cublasLt_ALL(StridedBmm)".to_owned(),
-                        ),
-                        RecordedCublasKind::Fp8GemmEx { desc, .. } => (
-                            format!(
-                                "cublasLt_fp8({:?},{:?}x{:?}->{:?},m={},n={},k={})",
-                                desc.base.layout,
-                                desc.a_dtype(),
-                                desc.effective_b_dtype(),
-                                desc.base.out_dtype,
-                                desc.base.m,
-                                desc.base.n,
-                                desc.base.k
-                            ),
-                            format!("cublasLt_ALL_FP8({:?})", desc.base.layout),
-                        ),
-                    };
-                    let e = prof_stats.entry(key).or_insert((0, 0.0));
-                    e.0 += 1;
-                    e.1 += f64::from(ms);
-                    let se = prof_stats.entry(sum_key).or_insert((0, 0.0));
-                    se.0 += 1;
-                    se.1 += f64::from(ms);
-                }
-            }
-            Ok(())
+        let cublaslt_ops = &self.storage.cublaslt_ops;
+        let cuda_stream = &self.stream;
+        let allow_tf32 = self.allow_tf32;
+        let mut blas_guard = if cublaslt_ops.is_empty() {
+            None
+        } else {
+            Some(self.cublaslt.lock().map_err(|_| {
+                BackendError::Execution("cublasLt handle mutex poisoned".to_owned())
+            })?)
         };
+
+        let mut flush_blas_at =
+            |target_idx: usize, prof_stats: &mut HashMap<String, (usize, f64)>| -> Result<()> {
+                while blas_cursor < cublaslt_ops.len()
+                    && cublaslt_ops[blas_cursor].launch_index == target_idx
+                {
+                    let op = cublaslt_ops[blas_cursor];
+                    blas_cursor += 1;
+                    if prof {
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            let _ = sys::cuEventRecord(ev_start, stream);
+                        }
+                    }
+                    {
+                        let handle = blas_guard
+                            .as_deref_mut()
+                            .and_then(Option::as_mut)
+                            .ok_or_else(|| {
+                                BackendError::Execution(
+                                    "cublasLt handle unavailable at submit".to_owned(),
+                                )
+                            })?;
+                        match op.kind {
+                            RecordedCublasKind::Gemm {
+                                a_scale_ptr,
+                                b_scale_ptr,
+                                bias_ptr,
+                                desc,
+                            } => handle.gemm_general(
+                                cuda_stream,
+                                op.a_ptr,
+                                op.b_ptr,
+                                a_scale_ptr,
+                                b_scale_ptr,
+                                bias_ptr,
+                                op.c_ptr,
+                                desc,
+                                allow_tf32,
+                            )?,
+                            RecordedCublasKind::StridedBmm { desc } => handle.strided_bmm_f32(
+                                cuda_stream,
+                                op.a_ptr,
+                                op.b_ptr,
+                                op.c_ptr,
+                                desc,
+                                allow_tf32,
+                            )?,
+                            RecordedCublasKind::Fp8GemmEx {
+                                a_scale_ptr,
+                                b_scale_ptr,
+                                bias_ptr,
+                                amax_d_ptr,
+                                desc,
+                            } => handle.fp8_gemm_ex(
+                                cuda_stream,
+                                op.a_ptr,
+                                op.b_ptr,
+                                a_scale_ptr,
+                                b_scale_ptr,
+                                bias_ptr,
+                                op.c_ptr,
+                                amax_d_ptr,
+                                desc,
+                            )?,
+                        }
+                    }
+                    if prof {
+                        let mut ms: f32 = 0.0;
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            let _ = sys::cuEventRecord(ev_end, stream);
+                            let _ = sys::cuEventSynchronize(ev_end);
+                            let _ = sys::cuEventElapsedTime(&raw mut ms, ev_start, ev_end);
+                        }
+                        let (key, sum_key) = match op.kind {
+                            RecordedCublasKind::Gemm { desc, .. } => (
+                                format!(
+                                    "cublasLt({:?},m={},n={},k={},b={:.0})",
+                                    desc.layout, desc.m, desc.n, desc.k, desc.beta
+                                ),
+                                format!("cublasLt_ALL({:?})", desc.layout),
+                            ),
+                            RecordedCublasKind::StridedBmm { desc } => (
+                                format!(
+                                    "cublasLt_bmm(b={},h={},m={},n={},k={})",
+                                    desc.batch, desc.heads, desc.m, desc.n, desc.k
+                                ),
+                                "cublasLt_ALL(StridedBmm)".to_owned(),
+                            ),
+                            RecordedCublasKind::Fp8GemmEx { desc, .. } => (
+                                format!(
+                                    "cublasLt_fp8({:?},{:?}x{:?}->{:?},m={},n={},k={})",
+                                    desc.base.layout,
+                                    desc.a_dtype(),
+                                    desc.effective_b_dtype(),
+                                    desc.base.out_dtype,
+                                    desc.base.m,
+                                    desc.base.n,
+                                    desc.base.k
+                                ),
+                                format!("cublasLt_ALL_FP8({:?})", desc.base.layout),
+                            ),
+                        };
+                        let e = prof_stats.entry(key).or_insert((0, 0.0));
+                        e.0 += 1;
+                        e.1 += f64::from(ms);
+                        let se = prof_stats.entry(sum_key).or_insert((0, 0.0));
+                        se.0 += 1;
+                        se.1 += f64::from(ms);
+                    }
+                }
+                Ok(())
+            };
 
         for (launch_idx, launch) in self.storage.launches.iter().enumerate() {
             flush_blas_at(launch_idx, &mut prof_stats)?;
@@ -978,6 +990,10 @@ impl KernelEncoder<CudaContext> for CommandBatch {
                 .ok_or_else(invalid)?,
         );
         self.record(threadgroups, threadgroup, threads)
+    }
+
+    fn encoder_barrier(&mut self) -> Result<()> {
+        CommandList::barrier(self)
     }
 
     fn try_encode_gemm(

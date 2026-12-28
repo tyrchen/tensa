@@ -309,13 +309,14 @@ impl<B: Backend> SharedQatOps<B> {
             kernel: "fake_quantize_group_ste_fwd_bf16",
             reason: format!("num_groups={num_groups} exceeds u32::MAX"),
         })?;
+        let use_subwarp_gs64 = self.is_cuda && group_size == 64;
         let params = GroupQatParams {
             num_groups: num_groups_u32,
             group_size,
             bits,
             scheme: scheme as u32,
             write_mask: u32::from(write_mask),
-            _pad0: 0,
+            _pad0: u32::from(use_subwarp_gs64),
             _pad1: 0,
             _pad2: 0,
         };
@@ -324,7 +325,12 @@ impl<B: Backend> SharedQatOps<B> {
         enc.set_buffer(1, dst)?;
         enc.set_buffer(2, clip_mask)?;
         enc.set_bytes(3, &params)?;
-        enc.dispatch_threadgroups((num_groups.div_ceil(8), 1, 1), (256, 1, 1))
+        let ctas = if use_subwarp_gs64 {
+            num_groups.div_ceil(32)
+        } else {
+            num_groups.div_ceil(8)
+        };
+        enc.dispatch_threadgroups((ctas, 1, 1), (256, 1, 1))
     }
 
     /// Encodes FP32 STE backward (`grad_out -> grad_in`), optionally masking elements where the
