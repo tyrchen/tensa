@@ -90,11 +90,11 @@ impl Allocation {
         };
         allocated.fetch_add(alloc_len, Ordering::Relaxed);
         if placement == Placement::Host {
-            // Only keep tiny single-page control/scalar buffers (token IDs, partial_sq readbacks,
-            // scalar positions) preferred in host DRAM; anything larger (e.g. LoRA weights/grads,
-            // biases, activations, checkpoints) lives in HBM so GPU kernels run at full memory
-            // bandwidth instead of traversing PCIe.
-            if alloc_len <= 4096 {
+            // Only keep tiny scalar/control buffers (token IDs, scalar positions, loss readbacks,
+            // <= 64 bytes) preferred in host DRAM; anything larger (biases, norm gammas, Hann
+            // windows, LoRA weights/grads, activations, checkpoints) lives in HBM so GPU kernels
+            // run at full HBM bandwidth instead of traversing PCIe.
+            if alloc_len <= 64 {
                 alloc.keep_on_host()?;
             } else {
                 alloc.prefer_device()?;

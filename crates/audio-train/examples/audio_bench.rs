@@ -58,7 +58,7 @@ mod gpu_bench {
         dev: &DefaultAudioBackend,
         data: &[f32],
     ) -> AnyResult<<DefaultAudioBackend as Backend>::Buffer> {
-        Ok(dev.buffer_from_slice(data)?)
+        Ok(dev.device_buffer_from_slice(data)?)
     }
 
     fn alloc_zeros(

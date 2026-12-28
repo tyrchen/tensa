@@ -611,7 +611,7 @@ impl<B: Backend> CombinedDisc<B> {
             mrd.push(MrdSub {
                 n_fft,
                 hop,
-                win: dev.buffer_from_slice(&hann_window(n_fft))?,
+                win: dev.device_buffer_from_slice(&hann_window(n_fft))?,
                 layers,
             });
         }

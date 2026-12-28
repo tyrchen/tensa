@@ -469,10 +469,10 @@ impl<B: Backend> GpuMelExtractor<B> {
     /// Returns [`AudioTrainError::InvalidArg`] for invalid configs or propagates GPU errors.
     pub fn with_config(dev: &B, cfg: MelConfig) -> Result<Self> {
         cfg.validate()?;
-        let win = dev.buffer_from_slice(&hann_window(cfg.n_fft))?;
+        let win = dev.device_buffer_from_slice(&hann_window(cfg.n_fft))?;
         let fb = make_mel_fb(cfg.n_fft, cfg.n_mel, cfg.sample_rate, cfg.fmin, cfg.fmax);
-        let mel_fb = dev.buffer_from_slice(&fb)?;
-        let dummy_bias = dev.buffer_from_slice(&vec![0.0f32; cfg.n_mel])?;
+        let mel_fb = dev.device_buffer_from_slice(&fb)?;
+        let dummy_bias = dev.device_buffer_from_slice(&vec![0.0f32; cfg.n_mel])?;
         Ok(Self {
             cfg,
             win,
@@ -837,11 +837,11 @@ impl<B: Backend> GpuMultiResSpecLoss<B> {
                 hop: r.hop,
                 n_mels: r.n_mels,
                 n_freq: r.n_fft / 2 + 1,
-                win: dev.buffer_from_slice(&hann_window(r.n_fft))?,
-                mel_fb: dev.buffer_from_slice(&fb)?,
+                win: dev.device_buffer_from_slice(&hann_window(r.n_fft))?,
+                mel_fb: dev.device_buffer_from_slice(&fb)?,
             });
         }
-        let dummy_bias = dev.buffer_from_slice(&vec![0.0f32; max_mels])?;
+        let dummy_bias = dev.device_buffer_from_slice(&vec![0.0f32; max_mels])?;
         Ok(Self {
             entries,
             dummy_bias,
