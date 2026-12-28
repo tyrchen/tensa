@@ -63,7 +63,7 @@ fn cublaslt_cache_path(major: i32, minor: i32, lib_version: usize) -> Option<Pat
         }
         PathBuf::from(home).join(".cache").join("tensa")
     };
-    Some(base.join(format!("cublaslt_v{lib_version}_sm{major}{minor}.txt")))
+    Some(base.join(format!("cublaslt_v{lib_version}_r7_sm{major}{minor}.txt")))
 }
 
 fn format_tactic_key(key: GeneralAlgoKey, ct: cublasComputeType_t) -> String {
@@ -1179,17 +1179,86 @@ impl CublasLtFp8 {
                                         if ev_ok {
                                             let tune_alpha: f32 = 1.0;
                                             let tune_beta: f32 = 0.0;
-                                            let mut best_ms = f32::INFINITY;
+                                            let mut candidates: Vec<sys::cublasLtMatmulAlgo_t> =
+                                                Vec::with_capacity(n_cands + 12);
                                             for cand in heurs.iter().take(n_cands) {
                                                 let c = cand.assume_init();
                                                 if c.state
-                                                    != sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
-                                                    || c.workspaceSize > self.workspace_bytes
+                                                    == sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                                                    && c.workspaceSize <= self.workspace_bytes
                                                 {
-                                                    continue;
+                                                    candidates.push(c.algo);
                                                 }
-                                                let (tune_ws_ptr, tune_ws_bytes) =
-                                                    self.workspace_slice(ws_slot);
+                                            }
+                                            // For small-output / large-K tiles (such as CCE
+                                            // `1024x992x2048` and Distill `256x3968x2048`) that
+                                            // under-fill 188-SM Blackwell GPUs at `splitK = 1`,
+                                            // also benchmark Split-K `{2, 3, 4}` variants using
+                                            // our isolated 32 MiB per-stream workspace!
+                                            if desc.m.saturating_mul(desc.n) <= 4_194_304
+                                                && desc.k >= 1024
+                                            {
+                                                let base_count = candidates.len().min(4);
+                                                let red_scheme: u32 =
+                                                    sys::cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE
+                                                        as u32;
+                                                for idx in 0..base_count {
+                                                    let base_algo = candidates[idx];
+                                                    for split_k in [2_i32, 3_i32, 4_i32] {
+                                                        let mut sk_algo = base_algo;
+                                                        let st1 = sys::cublasLtMatmulAlgoConfigSetAttribute(
+                                                            &raw mut sk_algo,
+                                                            sys::cublasLtMatmulAlgoConfigAttributes_t::CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                                                            (&raw const split_k).cast::<c_void>(),
+                                                            std::mem::size_of_val(&split_k),
+                                                        );
+                                                        let st2 = sys::cublasLtMatmulAlgoConfigSetAttribute(
+                                                            &raw mut sk_algo,
+                                                            sys::cublasLtMatmulAlgoConfigAttributes_t::CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                                                            (&raw const red_scheme).cast::<c_void>(),
+                                                            std::mem::size_of_val(&red_scheme),
+                                                        );
+                                                        if st1
+                                                            != sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                                                            || st2
+                                                                != sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                                                        {
+                                                            continue;
+                                                        }
+                                                        let mut chk = std::mem::MaybeUninit::<
+                                                            sys::cublasLtMatmulHeuristicResult_t,
+                                                        >::zeroed(
+                                                        );
+                                                        let st_chk = sys::cublasLtMatmulAlgoCheck(
+                                                            self.handle,
+                                                            matmul_desc,
+                                                            a_desc,
+                                                            b_desc,
+                                                            d_desc,
+                                                            d_desc,
+                                                            &raw const sk_algo,
+                                                            chk.as_mut_ptr(),
+                                                        );
+                                                        if st_chk
+                                                            == sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                                                        {
+                                                            let res_chk = chk.assume_init();
+                                                            if res_chk.state
+                                                                == sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                                                                && res_chk.workspaceSize
+                                                                    <= self.workspace_bytes
+                                                            {
+                                                                candidates.push(sk_algo);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            let mut best_ms = f32::INFINITY;
+                                            let (tune_ws_ptr, tune_ws_bytes) =
+                                                self.workspace_slice(ws_slot);
+                                            for algo in candidates {
                                                 let warm = sys::cublasLtMatmul(
                                                     self.handle,
                                                     matmul_desc,
@@ -1203,7 +1272,7 @@ impl CublasLtFp8 {
                                                     d_desc,
                                                     tmp_d as *mut c_void,
                                                     d_desc,
-                                                    &raw const c.algo,
+                                                    &raw const algo,
                                                     tune_ws_ptr,
                                                     tune_ws_bytes,
                                                     stream.cu_stream().cast(),
@@ -1230,15 +1299,15 @@ impl CublasLtFp8 {
                                                         d_desc,
                                                         tmp_d as *mut c_void,
                                                         d_desc,
-                                                        &raw const c.algo,
+                                                        &raw const algo,
                                                         tune_ws_ptr,
                                                         tune_ws_bytes,
                                                         stream.cu_stream().cast(),
                                                     );
                                                     if s != sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
-                                                    ok = false;
-                                                    break;
-                                                }
+                                                        ok = false;
+                                                        break;
+                                                    }
                                                 }
                                                 if !ok {
                                                     continue;
@@ -1257,7 +1326,7 @@ impl CublasLtFp8 {
                                                     && ms < best_ms
                                                 {
                                                     best_ms = ms;
-                                                    chosen = c.algo;
+                                                    chosen = algo;
                                                 }
                                             }
                                         }

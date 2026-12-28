@@ -3254,6 +3254,16 @@ TENSA_KERNEL_BOUNDS(128, 4) qmm_nn_8b_bf16(
 // 11. Apple Cut Cross-Entropy (CCE) Chunked Large-Vocab LM-Head Loss Helpers
 // ============================================================================
 
+static __device__ __forceinline__ float tensa_fast_exp2f(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+#else
+    return __expf(x * 0.6931471805599453f);
+#endif
+}
+
 TENSA_KERNEL_BOUNDS(256, 4) cce_lse_update_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* __restrict__ z_tile,
@@ -3276,15 +3286,116 @@ TENSA_KERNEL_BOUNDS(256, 4) cce_lse_update_bf16(
         return;
     }
 
+    constexpr float LOG2E = 1.4426950408889634f;
+    const uint nthreads = blockDim.x;
+    const uint nwarps = nthreads >> 5;
     const float inv_t = 1.0f / p.temperature;
+    const float inv_t_log2e = inv_t * LOG2E;
     const ulong base = static_cast<ulong>(r) * p.chunk_v;
+    const bool vec8 = ((p.chunk_v & 7u) == 0u)
+        && ((reinterpret_cast<unsigned long long>(z_tile + base) & 15ull) == 0ull);
     const bool vec4 = ((p.chunk_v & 3u) == 0u)
         && ((reinterpret_cast<unsigned long long>(z_tile + base) & 7ull) == 0ull);
+
+    __shared__ float sg_buf[8];
+    __shared__ float tile_max_s;
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5;
+
+    // Single-pass register-cached path: for `chunk_v <= 8 * blockDim.x` (e.g. `cv <= 1024` at
+    // 128 threads or `cv <= 2048` at 256 threads), load each `uint4` (8 BF16s) ONCE into
+    // registers, reduce tile max, and compute `ex2.approx` directly from registers with ZERO
+    // second L2/HBM read!
+    if (vec8 && p.softcap <= 0.0f && (p.chunk_v >> 3) <= nthreads) {
+        const uint cv8 = p.chunk_v >> 3;
+        const uint4* z8 = reinterpret_cast<const uint4*>(z_tile + base);
+        float f0 = -1e30f, f1 = -1e30f, f2 = -1e30f, f3 = -1e30f;
+        float f4 = -1e30f, f5 = -1e30f, f6 = -1e30f, f7 = -1e30f;
+        float lmax = -1e30f;
+        const bool active = tid < cv8;
+        if (active) {
+            const uint4 pk = __ldg(z8 + tid);
+            f0 = bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu));
+            f1 = bf16_to_f32(static_cast<ushort>(pk.x >> 16));
+            f2 = bf16_to_f32(static_cast<ushort>(pk.y & 0xFFFFu));
+            f3 = bf16_to_f32(static_cast<ushort>(pk.y >> 16));
+            f4 = bf16_to_f32(static_cast<ushort>(pk.z & 0xFFFFu));
+            f5 = bf16_to_f32(static_cast<ushort>(pk.z >> 16));
+            f6 = bf16_to_f32(static_cast<ushort>(pk.w & 0xFFFFu));
+            f7 = bf16_to_f32(static_cast<ushort>(pk.w >> 16));
+            lmax = fmaxf(
+                fmaxf(fmaxf(f0, f1), fmaxf(f2, f3)),
+                fmaxf(fmaxf(f4, f5), fmaxf(f6, f7))
+            ) * inv_t;
+        }
+        float sm = simd_max(lmax);
+        if (lane == 0u) sg_buf[sg] = sm;
+        __syncthreads();
+        if (sg == 0u) {
+            float m = simd_max((lane < nwarps) ? sg_buf[lane] : -1e30f);
+            if (lane == 0u) tile_max_s = m;
+        }
+        __syncthreads();
+        const float tm = tile_max_s;
+        const float tm_log2e = tm * LOG2E;
+        float lsum = 0.0f;
+        if (active) {
+            lsum = tensa_fast_exp2f(fmaf(f0, inv_t_log2e, -tm_log2e))
+                 + tensa_fast_exp2f(fmaf(f1, inv_t_log2e, -tm_log2e))
+                 + tensa_fast_exp2f(fmaf(f2, inv_t_log2e, -tm_log2e))
+                 + tensa_fast_exp2f(fmaf(f3, inv_t_log2e, -tm_log2e))
+                 + tensa_fast_exp2f(fmaf(f4, inv_t_log2e, -tm_log2e))
+                 + tensa_fast_exp2f(fmaf(f5, inv_t_log2e, -tm_log2e))
+                 + tensa_fast_exp2f(fmaf(f6, inv_t_log2e, -tm_log2e))
+                 + tensa_fast_exp2f(fmaf(f7, inv_t_log2e, -tm_log2e));
+        }
+        float ss = simd_sum(lsum);
+        if (lane == 0u) sg_buf[sg] = ss;
+        __syncthreads();
+        if (sg == 0u) {
+            float tot_s = simd_sum((lane < nwarps) ? sg_buf[lane] : 0.0f);
+            if (lane == 0u) {
+                if (p.is_first != 0u) {
+                    row_max[r] = tm;
+                    row_sum[r] = tot_s;
+                    if (p._pad == 0u) target_logit[r] = 0.0f;
+                } else {
+                    float pm = row_max[r];
+                    float ps = row_sum[r];
+                    float nm = fmaxf(pm, tm);
+                    row_max[r] = nm;
+                    row_sum[r] = ps * expf(pm - nm) + tot_s * expf(tm - nm);
+                }
+                if (target >= p.v_offset && target < p.v_offset + p.chunk_v) {
+                    float z_t = bf16_to_f32(__ldg(z_tile + base + static_cast<ulong>(target - p.v_offset)));
+                    target_logit[r] = z_t * inv_t;
+                }
+            }
+        }
+        return;
+    }
+
     float lmax = -1e30f;
-    if (vec4 && p.softcap <= 0.0f) {
+    if (vec8 && p.softcap <= 0.0f) {
+        const uint cv8 = p.chunk_v >> 3;
+        const uint4* z8 = reinterpret_cast<const uint4*>(z_tile + base);
+        for (uint j = tid; j < cv8; j += nthreads) {
+            const uint4 pk = __ldg(z8 + j);
+            float f0 = bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu));
+            float f1 = bf16_to_f32(static_cast<ushort>(pk.x >> 16));
+            float f2 = bf16_to_f32(static_cast<ushort>(pk.y & 0xFFFFu));
+            float f3 = bf16_to_f32(static_cast<ushort>(pk.y >> 16));
+            float f4 = bf16_to_f32(static_cast<ushort>(pk.z & 0xFFFFu));
+            float f5 = bf16_to_f32(static_cast<ushort>(pk.z >> 16));
+            float f6 = bf16_to_f32(static_cast<ushort>(pk.w & 0xFFFFu));
+            float f7 = bf16_to_f32(static_cast<ushort>(pk.w >> 16));
+            float m8 = fmaxf(fmaxf(fmaxf(f0, f1), fmaxf(f2, f3)), fmaxf(fmaxf(f4, f5), fmaxf(f6, f7))) * inv_t;
+            lmax = fmaxf(lmax, m8);
+        }
+    } else if (vec4 && p.softcap <= 0.0f) {
         const uint cv4 = p.chunk_v >> 2;
         const uint2* z4 = reinterpret_cast<const uint2*>(z_tile + base);
-        for (uint j = tid; j < cv4; j += 256u) {
+        for (uint j = tid; j < cv4; j += nthreads) {
             uint2 pk = __ldg(z4 + j);
             float f0 = bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu)) * inv_t;
             float f1 = bf16_to_f32(static_cast<ushort>(pk.x >> 16)) * inv_t;
@@ -3293,39 +3404,50 @@ TENSA_KERNEL_BOUNDS(256, 4) cce_lse_update_bf16(
             lmax = fmaxf(lmax, fmaxf(fmaxf(f0, f1), fmaxf(f2, f3)));
         }
     } else {
-        for (uint j = tid; j < p.chunk_v; j += 256u) {
+        for (uint j = tid; j < p.chunk_v; j += nthreads) {
             float s = tensa_apply_softcap(bf16_to_f32(__ldg(z_tile + base + j)), p.softcap) * inv_t;
             lmax = fmaxf(lmax, s);
         }
     }
 
-    __shared__ float sg_buf[8];
-    __shared__ float tile_max_s;
-    const uint lane = tid & 31u;
-    const uint sg = tid >> 5;
     float sm = simd_max(lmax);
     if (lane == 0u) sg_buf[sg] = sm;
     __syncthreads();
     if (sg == 0u) {
-        float m = simd_max((lane < 8u) ? sg_buf[lane] : -1e30f);
+        float m = simd_max((lane < nwarps) ? sg_buf[lane] : -1e30f);
         if (lane == 0u) tile_max_s = m;
     }
     __syncthreads();
     const float tm = tile_max_s;
+    const float tm_log2e = tm * LOG2E;
 
     float lsum = 0.0f;
-    if (vec4 && p.softcap <= 0.0f) {
+    if (vec8 && p.softcap <= 0.0f) {
+        const uint cv8 = p.chunk_v >> 3;
+        const uint4* z8 = reinterpret_cast<const uint4*>(z_tile + base);
+        for (uint j = tid; j < cv8; j += nthreads) {
+            const uint4 pk = __ldg(z8 + j);
+            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu)), inv_t_log2e, -tm_log2e));
+            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.x >> 16)), inv_t_log2e, -tm_log2e));
+            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.y & 0xFFFFu)), inv_t_log2e, -tm_log2e));
+            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.y >> 16)), inv_t_log2e, -tm_log2e));
+            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.z & 0xFFFFu)), inv_t_log2e, -tm_log2e));
+            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.z >> 16)), inv_t_log2e, -tm_log2e));
+            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.w & 0xFFFFu)), inv_t_log2e, -tm_log2e));
+            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.w >> 16)), inv_t_log2e, -tm_log2e));
+        }
+    } else if (vec4 && p.softcap <= 0.0f) {
         const uint cv4 = p.chunk_v >> 2;
         const uint2* z4 = reinterpret_cast<const uint2*>(z_tile + base);
-        for (uint j = tid; j < cv4; j += 256u) {
+        for (uint j = tid; j < cv4; j += nthreads) {
             uint2 pk = __ldg(z4 + j);
-            lsum += __expf(bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu)) * inv_t - tm);
-            lsum += __expf(bf16_to_f32(static_cast<ushort>(pk.x >> 16)) * inv_t - tm);
-            lsum += __expf(bf16_to_f32(static_cast<ushort>(pk.y & 0xFFFFu)) * inv_t - tm);
-            lsum += __expf(bf16_to_f32(static_cast<ushort>(pk.y >> 16)) * inv_t - tm);
+            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu)), inv_t_log2e, -tm_log2e));
+            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.x >> 16)), inv_t_log2e, -tm_log2e));
+            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.y & 0xFFFFu)), inv_t_log2e, -tm_log2e));
+            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.y >> 16)), inv_t_log2e, -tm_log2e));
         }
     } else {
-        for (uint j = tid; j < p.chunk_v; j += 256u) {
+        for (uint j = tid; j < p.chunk_v; j += nthreads) {
             float s = tensa_apply_softcap(bf16_to_f32(__ldg(z_tile + base + j)), p.softcap) * inv_t;
             lsum += __expf(s - tm);
         }
@@ -3334,7 +3456,7 @@ TENSA_KERNEL_BOUNDS(256, 4) cce_lse_update_bf16(
     if (lane == 0u) sg_buf[sg] = ss;
     __syncthreads();
     if (sg == 0u) {
-        float tot_s = simd_sum((lane < 8u) ? sg_buf[lane] : 0.0f);
+        float tot_s = simd_sum((lane < nwarps) ? sg_buf[lane] : 0.0f);
         if (lane == 0u) {
             if (p.is_first != 0u) {
                 row_max[r] = tm;
@@ -3398,7 +3520,8 @@ TENSA_KERNEL_BOUNDS(256, 4) cce_dlogits_tile_bf16(
     const ulong base = static_cast<ulong>(r) * p.chunk_v;
 
     // Ultra-fast 8-BF16 (`uint4` 128-bit) vectorized path when caller dispatches `(chunk_v/8, rows, 1)`
-    // (`_pad == 2` indicates vec8 grid).
+    // (`_pad == 2` indicates vec8 grid). Uses `ex2.approx.ftz.f32` and a branch-free no-target fast
+    // path that triggers on >99% of vocabulary tiles.
     if (p._pad == 2u) {
         const uint j8 = gid.x;
         const uint j0 = j8 << 3;
@@ -3408,23 +3531,61 @@ TENSA_KERNEL_BOUNDS(256, 4) cce_dlogits_tile_bf16(
             z8[j8] = make_uint4(0u, 0u, 0u, 0u);
             return;
         }
+        constexpr float LOG2E = 1.4426950408889634f;
         const float inv_t = 1.0f / p.temperature;
         const float sign = (p.mode == 1u) ? -1.0f : 1.0f;
         const float coeff = sign * __ldg(row_weights + r) * inv_t;
         const float lse_r = __ldg(lse + r);
         const uint4 pk = z8[j8];
         const uint v0 = p.v_offset + j0;
-        auto proc2 = [&](uint u, uint off) -> uint {
+        if (p.softcap <= 0.0f) {
+            const float inv_t_log2e = inv_t * LOG2E;
+            const float neg_lse_log2e = -lse_r * LOG2E;
+            const bool has_tgt_here = (target >= v0 && target < v0 + 8u);
+            if (!has_tgt_here) {
+                auto proc2_fast = [&](uint u) -> uint {
+                    const float z0 = bf16_to_f32(static_cast<ushort>(u & 0xFFFFu));
+                    const float z1 = bf16_to_f32(static_cast<ushort>(u >> 16));
+                    const float d0 = coeff * tensa_fast_exp2f(fmaf(z0, inv_t_log2e, neg_lse_log2e));
+                    const float d1 = coeff * tensa_fast_exp2f(fmaf(z1, inv_t_log2e, neg_lse_log2e));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    return tensa_f32x2_to_bf16x2(d0, d1);
+#else
+                    return tensa_pack_bf16x2(f32_to_bf16(d0), f32_to_bf16(d1));
+#endif
+                };
+                uint4 out;
+                out.x = proc2_fast(pk.x);
+                out.y = proc2_fast(pk.y);
+                out.z = proc2_fast(pk.z);
+                out.w = proc2_fast(pk.w);
+                z8[j8] = out;
+                return;
+            }
+            auto proc2_tgt = [&](uint u, uint off) -> uint {
+                const float z0 = bf16_to_f32(static_cast<ushort>(u & 0xFFFFu));
+                const float z1 = bf16_to_f32(static_cast<ushort>(u >> 16));
+                const float d0 = coeff * (tensa_fast_exp2f(fmaf(z0, inv_t_log2e, neg_lse_log2e)) - ((v0 + off == target) ? 1.0f : 0.0f));
+                const float d1 = coeff * (tensa_fast_exp2f(fmaf(z1, inv_t_log2e, neg_lse_log2e)) - ((v0 + off + 1u == target) ? 1.0f : 0.0f));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                return tensa_f32x2_to_bf16x2(d0, d1);
+#else
+                return tensa_pack_bf16x2(f32_to_bf16(d0), f32_to_bf16(d1));
+#endif
+            };
+            uint4 out;
+            out.x = proc2_tgt(pk.x, 0u);
+            out.y = proc2_tgt(pk.y, 2u);
+            out.z = proc2_tgt(pk.z, 4u);
+            out.w = proc2_tgt(pk.w, 6u);
+            z8[j8] = out;
+            return;
+        }
+        auto proc2_sc = [&](uint u, uint off) -> uint {
             const float z0 = bf16_to_f32(static_cast<ushort>(u & 0xFFFFu));
             const float z1 = bf16_to_f32(static_cast<ushort>(u >> 16));
-            float d0, d1;
-            if (p.softcap <= 0.0f) {
-                d0 = coeff * (__expf(z0 * inv_t - lse_r) - ((v0 + off == target) ? 1.0f : 0.0f));
-                d1 = coeff * (__expf(z1 * inv_t - lse_r) - ((v0 + off + 1u == target) ? 1.0f : 0.0f));
-            } else {
-                d0 = coeff * (__expf(tensa_apply_softcap(z0, p.softcap) * inv_t - lse_r) - ((v0 + off == target) ? 1.0f : 0.0f)) * tensa_softcap_deriv(z0, p.softcap);
-                d1 = coeff * (__expf(tensa_apply_softcap(z1, p.softcap) * inv_t - lse_r) - ((v0 + off + 1u == target) ? 1.0f : 0.0f)) * tensa_softcap_deriv(z1, p.softcap);
-            }
+            const float d0 = coeff * (__expf(tensa_apply_softcap(z0, p.softcap) * inv_t - lse_r) - ((v0 + off == target) ? 1.0f : 0.0f)) * tensa_softcap_deriv(z0, p.softcap);
+            const float d1 = coeff * (__expf(tensa_apply_softcap(z1, p.softcap) * inv_t - lse_r) - ((v0 + off + 1u == target) ? 1.0f : 0.0f)) * tensa_softcap_deriv(z1, p.softcap);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             return tensa_f32x2_to_bf16x2(d0, d1);
 #else
@@ -3432,10 +3593,10 @@ TENSA_KERNEL_BOUNDS(256, 4) cce_dlogits_tile_bf16(
 #endif
         };
         uint4 out;
-        out.x = proc2(pk.x, 0u);
-        out.y = proc2(pk.y, 2u);
-        out.z = proc2(pk.z, 4u);
-        out.w = proc2(pk.w, 6u);
+        out.x = proc2_sc(pk.x, 0u);
+        out.y = proc2_sc(pk.y, 2u);
+        out.z = proc2_sc(pk.z, 4u);
+        out.w = proc2_sc(pk.w, 6u);
         z8[j8] = out;
         return;
     }
@@ -3611,6 +3772,15 @@ static __device__ __forceinline__ float train_fa2_exp2f(float x) {
 
 static __device__ __forceinline__ void train_red_add_f32(float* addr, float val) {
     asm volatile("red.global.add.f32 [%0], %1;" :: "l"(addr), "f"(val) : "memory");
+}
+
+static __device__ __forceinline__ void train_red_add_f32x2(float* addr, float v0, float v1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("red.global.add.v2.f32 [%0], {%1, %2};" :: "l"(addr), "f"(v0), "f"(v1) : "memory");
+#else
+    train_red_add_f32(addr, v0);
+    train_red_add_f32(addr + 1, v1);
+#endif
 }
 
 template <uint ROWS, uint MAX_D, uint D_PAD, uint THREADS>
@@ -4658,8 +4828,9 @@ static __device__ __forceinline__ void train_sdpa_bwd_fused_fa2_impl(
     }
     const uint q_begin = (q_lo_blk < q_hi_blk) ? ((q_lo_blk / BQ) * BQ) : 0u;
     const uint num_q_steps = (q_begin < q_hi_blk) ? ((q_hi_blk - q_begin + BQ - 1u) / BQ) : 0u;
-    // Stagger starting Q-tile across K-blocks in FullBidir mode to avoid atomicAdd collisions on dq_f32.
-    const uint step_off = (p.mask_mode == 0u && num_q_steps > 1u) ? ((tgid.y * 2u) % num_q_steps) : 0u;
+    // Stagger starting Q-tile across K-blocks in ALL modes (including Causal!) so concurrent
+    // K-blocks on the same head never march in lockstep over the same `dq_f32` L2 cache lines.
+    const uint step_off = (num_q_steps > 1u) ? ((tgid.y * 7u) % num_q_steps) : 0u;
 
     // 39,680 B total SMEM for d128 (<= 48 KiB -> 2 CTAs/SM on SM80/SM89/SM90/SM120!).
     __shared__ __align__(16) ushort sK[BK * D_PAD];
@@ -4839,15 +5010,23 @@ static __device__ __forceinline__ void train_sdpa_bwd_fused_fa2_impl(
                 ds_frag[kt][2] = ds2;
                 ds_frag[kt][3] = ds3;
 
-                // Publish transposed dS[q_local, k_local] into SMEM for fused dQ = sDS @ sK.
-                sDS[lq00 * BK_PAD + k0_loc] = static_cast<ushort>(ds0 & 0xFFFFu);
-                sDS[lq01 * BK_PAD + k0_loc] = static_cast<ushort>(ds0 >> 16);
-                sDS[lq00 * BK_PAD + k1_loc] = static_cast<ushort>(ds1 & 0xFFFFu);
-                sDS[lq01 * BK_PAD + k1_loc] = static_cast<ushort>(ds1 >> 16);
-                sDS[lq10 * BK_PAD + k0_loc] = static_cast<ushort>(ds2 & 0xFFFFu);
-                sDS[lq11 * BK_PAD + k0_loc] = static_cast<ushort>(ds2 >> 16);
-                sDS[lq10 * BK_PAD + k1_loc] = static_cast<ushort>(ds3 & 0xFFFFu);
-                sDS[lq11 * BK_PAD + k1_loc] = static_cast<ushort>(ds3 >> 16);
+                // Publish transposed dS[q_local, k_local] into SMEM using warp-shuffle 32-bit
+                // packed stores (halving SMEM writes from 16 -> 8 and eliminating 2-way bank
+                // conflicts: all 32 lanes hit 32 distinct banks because `BK_PAD/2 = 36 ≡ 4 mod 32`).
+                auto store_ds_pair = [&](uint ds_val, uint row0, uint row1, uint k_loc) {
+                    const uint peer_ds = __shfl_xor_sync(0xFFFFFFFFu, ds_val, 4);
+                    const bool is_odd = (gid & 1u) != 0u;
+                    const uint k_even = k_loc & ~1u;
+                    const uint row = is_odd ? row1 : row0;
+                    const uint packed = is_odd
+                        ? ((peer_ds >> 16) | (ds_val & 0xFFFF0000u))
+                        : ((ds_val & 0xFFFFu) | ((peer_ds & 0xFFFFu) << 16));
+                    *reinterpret_cast<uint*>(&sDS[row * BK_PAD + k_even]) = packed;
+                };
+                store_ds_pair(ds0, lq00, lq01, k0_loc);
+                store_ds_pair(ds1, lq00, lq01, k1_loc);
+                store_ds_pair(ds2, lq10, lq11, k0_loc);
+                store_ds_pair(ds3, lq10, lq11, k1_loc);
             }
 
 #pragma unroll
@@ -4904,19 +5083,28 @@ static __device__ __forceinline__ void train_sdpa_bwd_fused_fa2_impl(
             const uint dq_gq0 = q0 + dq_q_base + gid;
             const uint dq_gq1 = dq_gq0 + 8u;
             float* dq_base = dq_f32 + q_head_off;
+            const bool vec2_dq = ((hd & 1u) == 0u) && ((reinterpret_cast<size_t>(dq_base) & 7u) == 0u);
 #pragma unroll
             for (uint nt = 0u; nt < DQ_D_TILES; ++nt) {
                 const uint gd0 = dq_d_base + nt * 8u + tid4 * 2u;
                 const uint gd1 = gd0 + 1u;
                 if (dq_gq0 < q_hi_blk) {
                     float* dqr = dq_base + static_cast<ulong>(dq_gq0) * q_inner;
-                    if (gd0 < hd) train_red_add_f32(dqr + gd0, dq_acc[nt][0] * p.scale);
-                    if (gd1 < hd) train_red_add_f32(dqr + gd1, dq_acc[nt][1] * p.scale);
+                    if (vec2_dq && gd1 < hd) {
+                        train_red_add_f32x2(dqr + gd0, dq_acc[nt][0] * p.scale, dq_acc[nt][1] * p.scale);
+                    } else {
+                        if (gd0 < hd) train_red_add_f32(dqr + gd0, dq_acc[nt][0] * p.scale);
+                        if (gd1 < hd) train_red_add_f32(dqr + gd1, dq_acc[nt][1] * p.scale);
+                    }
                 }
                 if (dq_gq1 < q_hi_blk) {
                     float* dqr = dq_base + static_cast<ulong>(dq_gq1) * q_inner;
-                    if (gd0 < hd) train_red_add_f32(dqr + gd0, dq_acc[nt][2] * p.scale);
-                    if (gd1 < hd) train_red_add_f32(dqr + gd1, dq_acc[nt][3] * p.scale);
+                    if (vec2_dq && gd1 < hd) {
+                        train_red_add_f32x2(dqr + gd0, dq_acc[nt][2] * p.scale, dq_acc[nt][3] * p.scale);
+                    } else {
+                        if (gd0 < hd) train_red_add_f32(dqr + gd0, dq_acc[nt][2] * p.scale);
+                        if (gd1 < hd) train_red_add_f32(dqr + gd1, dq_acc[nt][3] * p.scale);
+                    }
                 }
             }
         }
@@ -4927,6 +5115,9 @@ static __device__ __forceinline__ void train_sdpa_bwd_fused_fa2_impl(
 
     float* dk_base = dk_f32 + kv_head_off;
     float* dv_base = dv_f32 + kv_head_off;
+    const bool vec2_kv = ((hd & 1u) == 0u)
+        && ((reinterpret_cast<size_t>(dk_base) & 7u) == 0u)
+        && ((reinterpret_cast<size_t>(dv_base) & 7u) == 0u);
 #pragma unroll
     for (uint nt = 0u; nt < D_TILES; ++nt) {
         const uint gd0 = nt * 8u + tid4 * 2u;
@@ -4935,8 +5126,13 @@ static __device__ __forceinline__ void train_sdpa_bwd_fused_fa2_impl(
             float* dkr = dk_base + static_cast<ulong>(gk0) * kv_inner;
             float* dvr = dv_base + static_cast<ulong>(gk0) * kv_inner;
             if constexpr (SPLIT_H) {
-                if (gd0 < hd) { train_red_add_f32(dkr + gd0, dk_acc[nt][0] * p.scale); train_red_add_f32(dvr + gd0, dv_acc[nt][0]); }
-                if (gd1 < hd) { train_red_add_f32(dkr + gd1, dk_acc[nt][1] * p.scale); train_red_add_f32(dvr + gd1, dv_acc[nt][1]); }
+                if (vec2_kv && gd1 < hd) {
+                    train_red_add_f32x2(dkr + gd0, dk_acc[nt][0] * p.scale, dk_acc[nt][1] * p.scale);
+                    train_red_add_f32x2(dvr + gd0, dv_acc[nt][0], dv_acc[nt][1]);
+                } else {
+                    if (gd0 < hd) { train_red_add_f32(dkr + gd0, dk_acc[nt][0] * p.scale); train_red_add_f32(dvr + gd0, dv_acc[nt][0]); }
+                    if (gd1 < hd) { train_red_add_f32(dkr + gd1, dk_acc[nt][1] * p.scale); train_red_add_f32(dvr + gd1, dv_acc[nt][1]); }
+                }
             } else {
                 if (gd0 < hd) {
                     float k0 = dk_acc[nt][0] * p.scale;
@@ -4956,8 +5152,13 @@ static __device__ __forceinline__ void train_sdpa_bwd_fused_fa2_impl(
             float* dkr = dk_base + static_cast<ulong>(gk1) * kv_inner;
             float* dvr = dv_base + static_cast<ulong>(gk1) * kv_inner;
             if constexpr (SPLIT_H) {
-                if (gd0 < hd) { train_red_add_f32(dkr + gd0, dk_acc[nt][2] * p.scale); train_red_add_f32(dvr + gd0, dv_acc[nt][2]); }
-                if (gd1 < hd) { train_red_add_f32(dkr + gd1, dk_acc[nt][3] * p.scale); train_red_add_f32(dvr + gd1, dv_acc[nt][3]); }
+                if (vec2_kv && gd1 < hd) {
+                    train_red_add_f32x2(dkr + gd0, dk_acc[nt][2] * p.scale, dk_acc[nt][3] * p.scale);
+                    train_red_add_f32x2(dvr + gd0, dv_acc[nt][2], dv_acc[nt][3]);
+                } else {
+                    if (gd0 < hd) { train_red_add_f32(dkr + gd0, dk_acc[nt][2] * p.scale); train_red_add_f32(dvr + gd0, dv_acc[nt][2]); }
+                    if (gd1 < hd) { train_red_add_f32(dkr + gd1, dk_acc[nt][3] * p.scale); train_red_add_f32(dvr + gd1, dv_acc[nt][3]); }
+                }
             } else {
                 if (gd0 < hd) {
                     float k2 = dk_acc[nt][2] * p.scale;
@@ -4977,14 +5178,17 @@ static __device__ __forceinline__ void train_sdpa_bwd_fused_fa2_impl(
 }
 #endif
 
-// Fused pre-pass for single-pass 5-GEMM FA2 backward: computes `delta[q, h] = sum_d(O * dO)`
-// and zeroes `dq_f32[q, h, d]` in one coalesced memory sweep (4 warps/CTA, 1 warp per `(q, h)`).
+// Fused pre-pass for single-pass 5-GEMM FA2 backward: computes `delta[q, h] = sum_d(O * dO)`,
+// zeroes `dq_f32[q, h, d]`, and (when `p._pad1 != 0`) zeroes `dk_f32` and `dv_f32` in the same
+// coalesced memory sweep (eliminating two separate `zero_u32` kernel launches!).
 TENSA_KERNEL_BOUNDS(128, 4) sdpa_bwd_delta_zero_dq_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* __restrict__ o,
     const bf16_t* __restrict__ do_in,
     float* __restrict__ delta_out,
     float* __restrict__ dq_f32,
+    float* __restrict__ dk_f32,
+    float* __restrict__ dv_f32,
     const SdpaBwdParams p
 ) {
     const uint3 tgid = threadgroup_position_in_grid();
@@ -5001,20 +5205,34 @@ TENSA_KERNEL_BOUNDS(128, 4) sdpa_bwd_delta_zero_dq_bf16(
     const bf16_t* dorow = do_in + off;
     float* dqrow = dq_f32 + off;
 
+    const bool zero_kv = (p._pad1 != 0u) && (qi < p.kv_len) && (h < p.kv_heads);
+    const ulong kv_off = zero_kv ? ((static_cast<ulong>(qi) * p.kv_heads + h) * hd) : 0ull;
+    float* dkrow = dk_f32 + kv_off;
+    float* dvrow = dv_f32 + kv_off;
+
     float acc = 0.0f;
     if (((hd & 3u) == 0u)
         && ((reinterpret_cast<size_t>(orow) & 7u) == 0u)
         && ((reinterpret_cast<size_t>(dorow) & 7u) == 0u)
-        && ((reinterpret_cast<size_t>(dqrow) & 15u) == 0u)) {
+        && ((reinterpret_cast<size_t>(dqrow) & 15u) == 0u)
+        && (!zero_kv
+            || (((reinterpret_cast<size_t>(dkrow) & 15u) == 0u)
+                && ((reinterpret_cast<size_t>(dvrow) & 15u) == 0u)))) {
         const uint hd4 = hd >> 2;
         const uint2* o4 = reinterpret_cast<const uint2*>(orow);
         const uint2* do4 = reinterpret_cast<const uint2*>(dorow);
         float4* dq4 = reinterpret_cast<float4*>(dqrow);
+        float4* dk4 = reinterpret_cast<float4*>(dkrow);
+        float4* dv4 = reinterpret_cast<float4*>(dvrow);
         const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         for (uint i = lane; i < hd4; i += 32u) {
             const uint2 ov = __ldg(o4 + i);
             const uint2 dv = __ldg(do4 + i);
             dq4[i] = z4;
+            if (zero_kv) {
+                dk4[i] = z4;
+                dv4[i] = z4;
+            }
             acc = fmaf(bf16_to_f32(static_cast<ushort>(ov.x & 0xFFFFu)), bf16_to_f32(static_cast<ushort>(dv.x & 0xFFFFu)), acc);
             acc = fmaf(bf16_to_f32(static_cast<ushort>(ov.x >> 16)), bf16_to_f32(static_cast<ushort>(dv.x >> 16)), acc);
             acc = fmaf(bf16_to_f32(static_cast<ushort>(ov.y & 0xFFFFu)), bf16_to_f32(static_cast<ushort>(dv.y & 0xFFFFu)), acc);
@@ -5023,6 +5241,10 @@ TENSA_KERNEL_BOUNDS(128, 4) sdpa_bwd_delta_zero_dq_bf16(
     } else {
         for (uint d = lane; d < hd; d += 32u) {
             dqrow[d] = 0.0f;
+            if (zero_kv) {
+                dkrow[d] = 0.0f;
+                dvrow[d] = 0.0f;
+            }
             acc = fmaf(bf16_to_f32(__ldg(orow + d)), bf16_to_f32(__ldg(dorow + d)), acc);
         }
     }
@@ -5032,30 +5254,35 @@ TENSA_KERNEL_BOUNDS(128, 4) sdpa_bwd_delta_zero_dq_bf16(
     }
 }
 
-// 128-bit `float4` -> 64-bit `uint2` vectorized FP32 -> BF16 cast for CUDA training.
+// 256-bit (`2 x float4`) -> 128-bit (`uint4`) vectorized FP32 -> BF16 cast (8 elements/thread).
 TENSA_KERNEL_BOUNDS(256, 4) f32_to_bf16_vec4(
     TENSA_GRID_PARAM,
     const float* __restrict__ src,
     bf16_t* __restrict__ dst,
     const uint count
 ) {
-    const uint base = thread_position_in_grid().x << 2;
+    const uint base = thread_position_in_grid().x << 3;
     if (base >= count) return;
-    if (base + 4u <= count
+    if (base + 8u <= count
         && ((reinterpret_cast<size_t>(src) & 15u) == 0u)
-        && ((reinterpret_cast<size_t>(dst) & 7u) == 0u)) {
-        const float4 v = __ldg(reinterpret_cast<const float4*>(src + base));
-        uint2 out;
+        && ((reinterpret_cast<size_t>(dst) & 15u) == 0u)) {
+        const float4 v0 = __ldg(reinterpret_cast<const float4*>(src + base));
+        const float4 v1 = __ldg(reinterpret_cast<const float4*>(src + base + 4u));
+        uint4 out;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        out.x = tensa_f32x2_to_bf16x2(v.x, v.y);
-        out.y = tensa_f32x2_to_bf16x2(v.z, v.w);
+        out.x = tensa_f32x2_to_bf16x2(v0.x, v0.y);
+        out.y = tensa_f32x2_to_bf16x2(v0.z, v0.w);
+        out.z = tensa_f32x2_to_bf16x2(v1.x, v1.y);
+        out.w = tensa_f32x2_to_bf16x2(v1.z, v1.w);
 #else
-        out.x = tensa_pack_bf16x2(f32_to_bf16(v.x), f32_to_bf16(v.y));
-        out.y = tensa_pack_bf16x2(f32_to_bf16(v.z), f32_to_bf16(v.w));
+        out.x = tensa_pack_bf16x2(f32_to_bf16(v0.x), f32_to_bf16(v0.y));
+        out.y = tensa_pack_bf16x2(f32_to_bf16(v0.z), f32_to_bf16(v0.w));
+        out.z = tensa_pack_bf16x2(f32_to_bf16(v1.x), f32_to_bf16(v1.y));
+        out.w = tensa_pack_bf16x2(f32_to_bf16(v1.z), f32_to_bf16(v1.w));
 #endif
-        *reinterpret_cast<uint2*>(dst + base) = out;
+        *reinterpret_cast<uint4*>(dst + base) = out;
     } else {
-        for (uint i = base; i < min(base + 4u, count); ++i) {
+        for (uint i = base; i < min(base + 8u, count); ++i) {
             dst[i] = f32_to_bf16(__ldg(src + i));
         }
     }

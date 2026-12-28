@@ -117,7 +117,7 @@ impl<B: Backend> DistillScratch<B> {
             chunk_s
         };
         let split_bytes = if is_cuda && chunk_s >= CceScratch::<B>::DEFAULT_CHUNK_S {
-            (stat_rows * 4 * 4).max(16)
+            (stat_rows * 4 * 2).max(16)
         } else {
             16
         };
@@ -342,10 +342,15 @@ impl<B: Backend> SharedDistillOps<B> {
             let grp_len = (s_total - s_grp).min(s_group_cap);
             let multi_s_chunk = grp_len > eff_cs;
 
-            // Pass 1: on CUDA with >= 1 MiB scratch, run 2 concurrent cuBLASLt + KL-LSE streams
-            // (`slot_cv = 1920` for S=256) so cuBLASLt stays in high-TFLOPS tile regime while
-            // doubling SM utilization and hiding `distill_kl_lse_update_bf16`!
-            let pass1_n_streams = if cce_scratch.is_cuda()
+            // Pass 1: with split-K cuBLASLt autotuning + single-pass register-cached
+            // `distill_kl_lse_update_bf16`, keep full `eff_cv` (`3968` for S=256 -> 39 tiles
+            // instead of 80 half-width tiles) on 1 stream by default. Set
+            // `TENSA_DISTILL_PASS1_STREAMS=2` to force 2-stream half-width Pass 1.
+            let force_2stream = std::env::var("TENSA_DISTILL_PASS1_STREAMS")
+                .ok()
+                .is_some_and(|v| v.trim() == "2");
+            let pass1_n_streams = if force_2stream
+                && cce_scratch.is_cuda()
                 && !multi_s_chunk
                 && cap_elems >= 524_288
                 && cce_scratch.split_max().len_bytes() >= grp_len * 4 * 2
@@ -636,7 +641,8 @@ impl<B: Backend> SharedDistillOps<B> {
                         batch.set_buffer(4, sub_buf.view())?;
                         batch.set_buffer(5, wt_chunk)?;
                         batch.set_bytes(6, &tp)?;
-                        batch.dispatch_threadgroups((1, cs, 1), (128, 1, 1))?;
+                        let sub_grid_y = if k <= 64 { cs.div_ceil(4) } else { cs };
+                        batch.dispatch_threadgroups((1, sub_grid_y, 1), (128, 1, 1))?;
                         batch.barrier()?;
                     } else {
                         batch.set_kernel(&self.kl_dlogits_tile_bf16)?;

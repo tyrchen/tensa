@@ -399,7 +399,7 @@ impl<B: Backend> CceScratch<B> {
             chunk_s
         };
         let split_bytes = if is_cuda && chunk_s >= Self::DEFAULT_CHUNK_S {
-            (stat_rows * 4 * 4).max(16)
+            (stat_rows * 4 * 2).max(16)
         } else {
             16
         };
@@ -420,15 +420,15 @@ impl<B: Backend> CceScratch<B> {
     }
 
     /// Allocates a CCE scratchpad with backend-tuned default dimensions (`128 x 4096` = `~1.0 MiB`
-    /// on Metal/CPU; `256 x 3840` = `~1.89 MiB < 2.0 MiB` on CUDA to halve vocabulary tile count
-    /// and saturate cuBLASLt Tensor Cores).
+    /// on Metal/CPU; `256 x 3968` = `~1.96 MiB < 2.0 MiB` on CUDA to maximize cuBLASLt tile width
+    /// while staying strictly below the 2 MiB combined scratch ceiling).
     ///
     /// # Errors
     ///
     /// Propagates device allocation errors.
     pub fn with_defaults(dev: &B) -> Result<Self> {
         if dev.caps().kind == DeviceKind::Cuda {
-            Self::allocate(dev, 256, 3840)
+            Self::allocate(dev, 256, 3968)
         } else {
             Self::allocate(dev, Self::DEFAULT_CHUNK_S, Self::DEFAULT_CHUNK_V)
         }
@@ -1594,7 +1594,8 @@ impl<B: Backend> SharedTrainOps<B> {
         }
         let gqa = params.n_heads / params.kv_heads;
         let use_splith = gqa > 1 && params.q_len >= 256;
-        let fused_kernel = if params._pad0 != 0 {
+        let force_2pass = std::env::var_os("TENSA_SDPA_BWD_2PASS").is_some();
+        let fused_kernel = if params._pad0 != 0 && !force_2pass {
             match (params.head_dim <= 64, params.head_dim <= 128, use_splith) {
                 (true, _, true) => self.sdpa_bwd_fused_fa2_d64_splith_bf16.as_ref(),
                 (true, _, false) => self.sdpa_bwd_fused_fa2_d64_bf16.as_ref(),
@@ -1610,12 +1611,18 @@ impl<B: Backend> SharedTrainOps<B> {
             self.sdpa_bwd_delta_zero_dq_bf16.as_ref(),
             fused_kernel,
         ) {
+            let need_zero_kv = use_splith && params.accumulate_kv == 0;
+            let fuse_zero_kv = need_zero_kv && params.q_len >= params.kv_len;
+            let mut delta_params = *params;
+            delta_params._pad1 = u32::from(fuse_zero_kv);
             enc.set_kernel(k_delta)?;
             enc.set_buffer(0, o)?;
             enc.set_buffer(1, B::reborrow(do_in))?;
             enc.set_buffer(2, B::reborrow(delta_buf))?;
             enc.set_buffer(3, B::reborrow(dq_f32))?;
-            enc.set_bytes(4, params)?;
+            enc.set_buffer(4, B::reborrow(dk_f32))?;
+            enc.set_buffer(5, B::reborrow(dv_f32))?;
+            enc.set_bytes(6, &delta_params)?;
             enc.dispatch_threadgroups(
                 (
                     1,
@@ -1624,7 +1631,7 @@ impl<B: Backend> SharedTrainOps<B> {
                 ),
                 (128, 1, 1),
             )?;
-            if use_splith && params.accumulate_kv == 0 {
+            if need_zero_kv && !fuse_zero_kv {
                 let kv_elems = (params.kv_len as usize)
                     * (params.kv_heads as usize)
                     * (params.head_dim as usize);
@@ -2074,10 +2081,15 @@ impl<B: Backend> SharedTrainOps<B> {
             let grp_len = (s_total - s_grp).min(s_group_cap);
             let multi_s_chunk = grp_len > eff_cs;
 
-            // Pass 1: on CUDA with >= 1 MiB scratch, run 2 concurrent cuBLASLt + online-LSE
-            // streams (keeping `slot_cv >= 480` so cuBLASLt never drops into low-TFLOPS skinny
-            // tiles while hiding `cce_lse_update` and doubling SM utilization!).
-            let pass1_n_streams = if scratch.is_cuda
+            // Pass 1: on CUDA with split-K cuBLASLt autotuning + single-pass register-cached
+            // `cce_lse_update_bf16`, keep full `eff_cv` (`992` for S=1024 -> 154 tiles instead of
+            // 317 skinny half-width tiles!) on 1 stream by default. Set `TENSA_CCE_PASS1_STREAMS=2`
+            // to force 2-stream half-width Pass 1 for comparison.
+            let force_2stream = std::env::var("TENSA_CCE_PASS1_STREAMS")
+                .ok()
+                .is_some_and(|v| v.trim() == "2");
+            let pass1_n_streams = if force_2stream
+                && scratch.is_cuda
                 && !multi_s_chunk
                 && cap_elems >= 524_288
                 && scratch.split_max.len_bytes() >= grp_len * 4 * 2
@@ -2224,7 +2236,13 @@ impl<B: Backend> SharedTrainOps<B> {
                         batch.set_buffer(3, rsum_v)?;
                         batch.set_buffer(4, tlog_v)?;
                         batch.set_bytes(5, &tp)?;
-                        batch.dispatch_threadgroups((1, cs, 1), (256, 1, 1))?;
+                        let lse_threads = if scratch.is_cuda && params.softcap <= 0.0 && cv <= 1024
+                        {
+                            128
+                        } else {
+                            256
+                        };
+                        batch.dispatch_threadgroups((1, cs, 1), (lse_threads, 1, 1))?;
                         batch.barrier()?;
 
                         s_rel += cs;
@@ -2328,7 +2346,12 @@ impl<B: Backend> SharedTrainOps<B> {
                         1 => cv / 4,
                         _ => cv,
                     };
-                    batch.dispatch_threads((dx_grid, cs, 1), (dx_grid.min(256), 1, 1))?;
+                    let dx_block = if scratch.is_cuda {
+                        dx_grid.min(256).next_multiple_of(32).min(256)
+                    } else {
+                        dx_grid.min(256)
+                    };
+                    batch.dispatch_threads((dx_grid, cs, 1), (dx_block, 1, 1))?;
                     batch.barrier()?;
 
                     let dh_beta = if v0 == 0 { 0.0 } else { 1.0 };
@@ -2941,12 +2964,12 @@ impl<B: Backend> SharedTrainOps<B> {
         }
         let c_u = count as u32;
         if let Some(vec4) = &self.f32_to_bf16_vec4 {
-            let n4 = count.div_ceil(4);
+            let n8 = count.div_ceil(8);
             enc.set_kernel(vec4)?;
             enc.set_buffer(0, src)?;
             enc.set_buffer(1, dst)?;
             enc.set_bytes(2, &c_u)?;
-            return enc.dispatch_threads((n4, 1, 1), (n4.min(256), 1, 1));
+            return enc.dispatch_threads((n8, 1, 1), (n8.min(256), 1, 1));
         }
         enc.set_kernel(&self.f32_to_bf16)?;
         enc.set_buffer(0, src)?;

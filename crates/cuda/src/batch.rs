@@ -599,6 +599,7 @@ impl CommandBatch {
             #[allow(unsafe_code)]
             let end_res = unsafe { sys::cuStreamEndCapture(stream, &raw mut captured) }.result();
             if issue_res.is_ok() && end_res.is_ok() && !captured.is_null() {
+                let n_ops = self.storage.launches.len() + blas_keys.len();
                 let key = StreamBatchKey {
                     hash,
                     launches: self.storage.launches.clone(),
@@ -614,13 +615,43 @@ impl CommandBatch {
                     .register_and_launch_stream_graph(key, captured, stream);
                 if let Err(err) = reg_res {
                     tracing::warn!(%err, "stream-captured CUDA graph launch failed; falling back to eager");
+                    if std::env::var_os("TENSA_CUDA_GRAPH_DEBUG").is_some() {
+                        #[allow(clippy::print_stderr)]
+                        {
+                            eprintln!(
+                                "[tensa-graph] StreamGraph reg_res FAILED (ops={n_ops}, \
+                                 hash={hash:#x}): {err}"
+                            );
+                        }
+                    }
                     self.graphs
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .block_stream_graph(hash);
                     return self.submit_eager(stream, prof);
                 }
+                if std::env::var_os("TENSA_CUDA_GRAPH_DEBUG").is_some() {
+                    #[allow(clippy::print_stderr)]
+                    {
+                        eprintln!(
+                            "[tensa-graph] StreamGraph CAPTURED+LAUNCHED (ops={n_ops}, \
+                             hash={hash:#x})"
+                        );
+                    }
+                }
                 return Ok(());
+            }
+            if std::env::var_os("TENSA_CUDA_GRAPH_DEBUG").is_some() {
+                #[allow(clippy::print_stderr)]
+                {
+                    eprintln!(
+                        "[tensa-graph] StreamGraph capture aborted (issue_ok={}, end_ok={}, \
+                         null={})",
+                        issue_res.is_ok(),
+                        end_res.is_ok(),
+                        captured.is_null()
+                    );
+                }
             }
             if !captured.is_null() {
                 #[allow(unsafe_code)]

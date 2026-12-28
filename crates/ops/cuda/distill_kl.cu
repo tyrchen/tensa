@@ -41,23 +41,33 @@ static __device__ __forceinline__ uint distill_f32_order_key(float v) {
     return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
 }
 
+static __device__ __forceinline__ float distill_fast_exp2f(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+#else
+    return __expf(x * 0.6931471805599453f);
+#endif
+}
+
 TENSA_KERNEL_BOUNDS(256, 4) distill_kl_lse_update_bf16(
     TENSA_GRID_PARAM,
-    const bf16_t* z_tile,
-    const uint* teacher_ids,
-    const float* teacher_probs,
-    const float* subspace_weights,
-    const float* row_weights,
-    float* row_max,
-    float* row_sum,
-    float* kl_acc,
-    float* mass_acc,
+    const bf16_t* __restrict__ z_tile,
+    const uint* __restrict__ teacher_ids,
+    const float* __restrict__ teacher_probs,
+    const float* __restrict__ subspace_weights,
+    const float* __restrict__ row_weights,
+    float* __restrict__ row_max,
+    float* __restrict__ row_sum,
+    float* __restrict__ kl_acc,
+    float* __restrict__ mass_acc,
     const DistillKlTileParams p
 ) {
     const uint r = threadgroup_position_in_grid().y;
     if (r >= p.rows) return;
     const uint tid = thread_index_in_threadgroup();
-    const float rw = row_weights[r];
+    const float rw = __ldg(row_weights + r);
     if (rw == 0.0f) {
         if (tid == 0u && p.is_first != 0u) {
             row_max[r] = 0.0f;
@@ -68,66 +78,138 @@ TENSA_KERNEL_BOUNDS(256, 4) distill_kl_lse_update_bf16(
         return;
     }
 
+    constexpr float LOG2E = 1.4426950408889634f;
     const float inv_t = 1.0f / p.temperature;
+    const float inv_t_log2e = inv_t * LOG2E;
     const ulong base = static_cast<ulong>(r) * p.chunk_v;
+    const bool vec8 = ((p.chunk_v & 7u) == 0u)
+        && ((reinterpret_cast<unsigned long long>(z_tile + base) & 15ull) == 0ull);
     const bool vec4 = ((p.chunk_v & 3u) == 0u)
         && ((reinterpret_cast<unsigned long long>(z_tile + base) & 7ull) == 0ull);
 
-    float lmax = -1e30f;
-    if (vec4 && p.softcap <= 0.0f) {
-        const uint cv4 = p.chunk_v >> 2;
-        const uint2* z4 = reinterpret_cast<const uint2*>(z_tile + base);
-        for (uint j = tid; j < cv4; j += 256u) {
-            uint2 pk = __ldg(z4 + j);
-            float f0 = bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu)) * inv_t;
-            float f1 = bf16_to_f32(static_cast<ushort>(pk.x >> 16)) * inv_t;
-            float f2 = bf16_to_f32(static_cast<ushort>(pk.y & 0xFFFFu)) * inv_t;
-            float f3 = bf16_to_f32(static_cast<ushort>(pk.y >> 16)) * inv_t;
-            lmax = fmaxf(lmax, fmaxf(fmaxf(f0, f1), fmaxf(f2, f3)));
-        }
-    } else {
-        for (uint j = tid; j < p.chunk_v; j += 256u) {
-            float s = distill_apply_softcap(bf16_to_f32(__ldg(z_tile + base + j)), p.softcap) * inv_t;
-            lmax = fmaxf(lmax, s);
-        }
-    }
-
     __shared__ float sg_buf[8];
-    __shared__ float sg_buf2[8];
+    __shared__ float sg_kl[8];
+    __shared__ float sg_mass[8];
     __shared__ float tile_max_s;
     const uint lane = tid & 31u;
     const uint sg = tid >> 5;
 
-    float sm = simd_max(lmax);
-    if (lane == 0u) sg_buf[sg] = sm;
-    __syncthreads();
-    if (sg == 0u) {
-        float m = simd_max((lane < 8u) ? sg_buf[lane] : -1e30f);
-        if (lane == 0u) tile_max_s = m;
-    }
-    __syncthreads();
-    const float tm = tile_max_s;
-
+    float tm = -1e30f;
     float lsum = 0.0f;
-    if (vec4 && p.softcap <= 0.0f) {
-        const uint cv4 = p.chunk_v >> 2;
-        const uint2* z4 = reinterpret_cast<const uint2*>(z_tile + base);
-        for (uint j = tid; j < cv4; j += 256u) {
-            uint2 pk = __ldg(z4 + j);
-            lsum += __expf(bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu)) * inv_t - tm);
-            lsum += __expf(bf16_to_f32(static_cast<ushort>(pk.x >> 16)) * inv_t - tm);
-            lsum += __expf(bf16_to_f32(static_cast<ushort>(pk.y & 0xFFFFu)) * inv_t - tm);
-            lsum += __expf(bf16_to_f32(static_cast<ushort>(pk.y >> 16)) * inv_t - tm);
+
+    // Single-pass register-cached path for `chunk_v <= 4096` (up to 2 `uint4` = 16 BF16s per
+    // thread): reads `z_tile` ONCE from L2/HBM and computes `ex2.approx` straight from registers.
+    if (vec8 && p.softcap <= 0.0f && (p.chunk_v >> 3) <= 512u) {
+        const uint cv8 = p.chunk_v >> 3;
+        const uint4* z8 = reinterpret_cast<const uint4*>(z_tile + base);
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+        float b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
+        float lmax = -1e30f;
+        const bool has_a = tid < cv8;
+        const bool has_b = (tid + 256u) < cv8;
+        if (has_a) {
+            const uint4 pk = __ldg(z8 + tid);
+            a0 = bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu));
+            a1 = bf16_to_f32(static_cast<ushort>(pk.x >> 16));
+            a2 = bf16_to_f32(static_cast<ushort>(pk.y & 0xFFFFu));
+            a3 = bf16_to_f32(static_cast<ushort>(pk.y >> 16));
+            a4 = bf16_to_f32(static_cast<ushort>(pk.z & 0xFFFFu));
+            a5 = bf16_to_f32(static_cast<ushort>(pk.z >> 16));
+            a6 = bf16_to_f32(static_cast<ushort>(pk.w & 0xFFFFu));
+            a7 = bf16_to_f32(static_cast<ushort>(pk.w >> 16));
+            lmax = fmaxf(fmaxf(fmaxf(a0, a1), fmaxf(a2, a3)), fmaxf(fmaxf(a4, a5), fmaxf(a6, a7))) * inv_t;
+        }
+        if (has_b) {
+            const uint4 pk = __ldg(z8 + tid + 256u);
+            b0 = bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu));
+            b1 = bf16_to_f32(static_cast<ushort>(pk.x >> 16));
+            b2 = bf16_to_f32(static_cast<ushort>(pk.y & 0xFFFFu));
+            b3 = bf16_to_f32(static_cast<ushort>(pk.y >> 16));
+            b4 = bf16_to_f32(static_cast<ushort>(pk.z & 0xFFFFu));
+            b5 = bf16_to_f32(static_cast<ushort>(pk.z >> 16));
+            b6 = bf16_to_f32(static_cast<ushort>(pk.w & 0xFFFFu));
+            b7 = bf16_to_f32(static_cast<ushort>(pk.w >> 16));
+            float mb = fmaxf(fmaxf(fmaxf(b0, b1), fmaxf(b2, b3)), fmaxf(fmaxf(b4, b5), fmaxf(b6, b7))) * inv_t;
+            lmax = fmaxf(lmax, mb);
+        }
+        float sm = simd_max(lmax);
+        if (lane == 0u) sg_buf[sg] = sm;
+        __syncthreads();
+        if (sg == 0u) {
+            float m = simd_max((lane < 8u) ? sg_buf[lane] : -1e30f);
+            if (lane == 0u) tile_max_s = m;
+        }
+        __syncthreads();
+        tm = tile_max_s;
+        const float tm_log2e = tm * LOG2E;
+        if (has_a) {
+            lsum += distill_fast_exp2f(fmaf(a0, inv_t_log2e, -tm_log2e))
+                  + distill_fast_exp2f(fmaf(a1, inv_t_log2e, -tm_log2e))
+                  + distill_fast_exp2f(fmaf(a2, inv_t_log2e, -tm_log2e))
+                  + distill_fast_exp2f(fmaf(a3, inv_t_log2e, -tm_log2e))
+                  + distill_fast_exp2f(fmaf(a4, inv_t_log2e, -tm_log2e))
+                  + distill_fast_exp2f(fmaf(a5, inv_t_log2e, -tm_log2e))
+                  + distill_fast_exp2f(fmaf(a6, inv_t_log2e, -tm_log2e))
+                  + distill_fast_exp2f(fmaf(a7, inv_t_log2e, -tm_log2e));
+        }
+        if (has_b) {
+            lsum += distill_fast_exp2f(fmaf(b0, inv_t_log2e, -tm_log2e))
+                  + distill_fast_exp2f(fmaf(b1, inv_t_log2e, -tm_log2e))
+                  + distill_fast_exp2f(fmaf(b2, inv_t_log2e, -tm_log2e))
+                  + distill_fast_exp2f(fmaf(b3, inv_t_log2e, -tm_log2e))
+                  + distill_fast_exp2f(fmaf(b4, inv_t_log2e, -tm_log2e))
+                  + distill_fast_exp2f(fmaf(b5, inv_t_log2e, -tm_log2e))
+                  + distill_fast_exp2f(fmaf(b6, inv_t_log2e, -tm_log2e))
+                  + distill_fast_exp2f(fmaf(b7, inv_t_log2e, -tm_log2e));
         }
     } else {
-        for (uint j = tid; j < p.chunk_v; j += 256u) {
-            float s = distill_apply_softcap(bf16_to_f32(__ldg(z_tile + base + j)), p.softcap) * inv_t;
-            lsum += __expf(s - tm);
+        float lmax = -1e30f;
+        if (vec4 && p.softcap <= 0.0f) {
+            const uint cv4 = p.chunk_v >> 2;
+            const uint2* z4 = reinterpret_cast<const uint2*>(z_tile + base);
+            for (uint j = tid; j < cv4; j += 256u) {
+                uint2 pk = __ldg(z4 + j);
+                float f0 = bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu)) * inv_t;
+                float f1 = bf16_to_f32(static_cast<ushort>(pk.x >> 16)) * inv_t;
+                float f2 = bf16_to_f32(static_cast<ushort>(pk.y & 0xFFFFu)) * inv_t;
+                float f3 = bf16_to_f32(static_cast<ushort>(pk.y >> 16)) * inv_t;
+                lmax = fmaxf(lmax, fmaxf(fmaxf(f0, f1), fmaxf(f2, f3)));
+            }
+        } else {
+            for (uint j = tid; j < p.chunk_v; j += 256u) {
+                float s = distill_apply_softcap(bf16_to_f32(__ldg(z_tile + base + j)), p.softcap) * inv_t;
+                lmax = fmaxf(lmax, s);
+            }
+        }
+        float sm = simd_max(lmax);
+        if (lane == 0u) sg_buf[sg] = sm;
+        __syncthreads();
+        if (sg == 0u) {
+            float m = simd_max((lane < 8u) ? sg_buf[lane] : -1e30f);
+            if (lane == 0u) tile_max_s = m;
+        }
+        __syncthreads();
+        tm = tile_max_s;
+        const float tm_log2e = tm * LOG2E;
+        if (vec4 && p.softcap <= 0.0f) {
+            const uint cv4 = p.chunk_v >> 2;
+            const uint2* z4 = reinterpret_cast<const uint2*>(z_tile + base);
+            for (uint j = tid; j < cv4; j += 256u) {
+                uint2 pk = __ldg(z4 + j);
+                lsum += distill_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu)), inv_t_log2e, -tm_log2e));
+                lsum += distill_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.x >> 16)), inv_t_log2e, -tm_log2e));
+                lsum += distill_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.y & 0xFFFFu)), inv_t_log2e, -tm_log2e));
+                lsum += distill_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.y >> 16)), inv_t_log2e, -tm_log2e));
+            }
+        } else {
+            for (uint j = tid; j < p.chunk_v; j += 256u) {
+                float s = distill_apply_softcap(bf16_to_f32(__ldg(z_tile + base + j)), p.softcap) * inv_t;
+                lsum += __expf(s - tm);
+            }
         }
     }
-    float ss = simd_sum(lsum);
-    if (lane == 0u) sg_buf[sg] = ss;
-    __syncthreads();
 
     // Parallel scan of this row's sparse Top-K teacher hits inside `[v_offset, v_offset + chunk_v)`
     float local_kl = 0.0f;
@@ -147,24 +229,19 @@ TENSA_KERNEL_BOUNDS(256, 4) distill_kl_lse_update_bf16(
             }
         }
     }
-    float skl = simd_sum(local_kl);
-    float smass = simd_sum(local_mass);
+    const float ss = simd_sum(lsum);
+    const float skl = simd_sum(local_kl);
+    const float smass = simd_sum(local_mass);
     if (lane == 0u) {
-        sg_buf2[sg] = skl;
-    }
-    __syncthreads();
-    float tot_kl = 0.0f;
-    if (sg == 0u) {
-        tot_kl = simd_sum((lane < 8u) ? sg_buf2[lane] : 0.0f);
-    }
-    __syncthreads();
-    if (lane == 0u) {
-        sg_buf2[sg] = smass;
+        sg_buf[sg] = ss;
+        sg_kl[sg] = skl;
+        sg_mass[sg] = smass;
     }
     __syncthreads();
     if (sg == 0u) {
-        float tot_s = simd_sum((lane < 8u) ? sg_buf[lane] : 0.0f);
-        float tot_mass = simd_sum((lane < 8u) ? sg_buf2[lane] : 0.0f);
+        const float tot_s = simd_sum((lane < 8u) ? sg_buf[lane] : 0.0f);
+        const float tot_kl = simd_sum((lane < 8u) ? sg_kl[lane] : 0.0f);
+        const float tot_mass = simd_sum((lane < 8u) ? sg_mass[lane] : 0.0f);
         if (lane == 0u) {
             if (p.is_first != 0u) {
                 row_max[r] = tm;
@@ -172,9 +249,9 @@ TENSA_KERNEL_BOUNDS(256, 4) distill_kl_lse_update_bf16(
                 kl_acc[r] = tot_kl;
                 mass_acc[r] = tot_mass;
             } else {
-                float pm = row_max[r];
-                float ps = row_sum[r];
-                float nm = fmaxf(pm, tm);
+                const float pm = row_max[r];
+                const float ps = row_sum[r];
+                const float nm = fmaxf(pm, tm);
                 row_max[r] = nm;
                 row_sum[r] = ps * expf(pm - nm) + tot_s * expf(tm - nm);
                 kl_acc[r] += tot_kl;
@@ -739,14 +816,16 @@ TENSA_KERNEL_BOUNDS(256, 4) distill_kl_dlogits_base_vec8_bf16(
         return;
     }
 
+    constexpr float LOG2E = 1.4426950408889634f;
     const float inv_t = 1.0f / p.temperature;
+    const float inv_t_log2e = inv_t * LOG2E;
     const float grad_t_mult = (p.scale_by_t2 != 0u) ? p.temperature : inv_t;
     const float scale_mass = rw * grad_t_mult * mass;
-    const float lse_r = __ldg(lse + r);
+    const float neg_lse_log2e = -__ldg(lse + r) * LOG2E;
     const uint4 pk = z8[j8];
     auto proc2 = [&](uint u) -> uint {
-        const float d0 = scale_mass * __expf(bf16_to_f32(static_cast<ushort>(u & 0xFFFFu)) * inv_t - lse_r);
-        const float d1 = scale_mass * __expf(bf16_to_f32(static_cast<ushort>(u >> 16)) * inv_t - lse_r);
+        const float d0 = scale_mass * distill_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(u & 0xFFFFu)), inv_t_log2e, neg_lse_log2e));
+        const float d1 = scale_mass * distill_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(u >> 16)), inv_t_log2e, neg_lse_log2e));
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         return tensa_f32x2_to_bf16x2(d0, d1);
 #else
@@ -761,9 +840,10 @@ TENSA_KERNEL_BOUNDS(256, 4) distill_kl_dlogits_base_vec8_bf16(
     z8[j8] = out;
 }
 
-// Fully-parallel sparse teacher subtraction pass (`softcap <= 0`): subtracts `rw * grad_t_mult * sw * pt`
-// at only the `K <= 128` teacher hits falling inside `[v_offset, v_offset + chunk_v)`, with
-// parallel deduplication for duplicate mapped token IDs and zero `tid == 0` serial bottleneck.
+// Fully-parallel sparse teacher subtraction pass (`softcap <= 0`):
+// - Fast 1-warp-per-row (4 rows/CTA) zero-SMEM, zero-barrier path when `top_k <= 64`: 97.5% of
+//   vocabulary tiles have zero hits and exit immediately after a single `__ballot_sync`!
+// - Full 128-thread per-row SMEM path when `64 < top_k <= 128`.
 TENSA_KERNEL_BOUNDS(128, 4) distill_kl_dlogits_sparse_sub_bf16(
     TENSA_GRID_PARAM,
     bf16_t* __restrict__ z_tile,
@@ -774,13 +854,112 @@ TENSA_KERNEL_BOUNDS(128, 4) distill_kl_dlogits_sparse_sub_bf16(
     const float* __restrict__ row_weights,
     const DistillKlTileParams p
 ) {
+    const uint tid = thread_index_in_threadgroup();
+    if (p.top_k <= 64u) {
+        const uint warp_id = tid >> 5;
+        const uint lane = tid & 31u;
+        const uint r = threadgroup_position_in_grid().y * 4u + warp_id;
+        if (r >= p.rows) return;
+        const float rw = __ldg(row_weights + r);
+        const float mass = __ldg(mass_acc + r);
+        if (rw == 0.0f || mass <= 0.0f) return;
+
+        const ulong t_base = static_cast<ulong>(r) * p.top_k;
+        bool hit0 = false;
+        uint col0 = 0xFFFFFFFFu;
+        float wpt0 = 0.0f;
+        if (lane < p.top_k) {
+            const uint id = __ldg(teacher_ids + t_base + lane);
+            if (id != 0xFFFFFFFFu && id >= p.v_offset && id < p.v_offset + p.chunk_v) {
+                const float pt = __ldg(teacher_probs + t_base + lane);
+                if (pt > 0.0f) {
+                    const float sw = (p.has_subspace_weights != 0u) ? __ldg(subspace_weights + id) : 1.0f;
+                    hit0 = true;
+                    col0 = id - p.v_offset;
+                    wpt0 = sw * pt;
+                }
+            }
+        }
+        bool hit1 = false;
+        uint col1 = 0xFFFFFFFFu;
+        float wpt1 = 0.0f;
+        const uint idx1 = lane + 32u;
+        if (idx1 < p.top_k) {
+            const uint id = __ldg(teacher_ids + t_base + idx1);
+            if (id != 0xFFFFFFFFu && id >= p.v_offset && id < p.v_offset + p.chunk_v) {
+                const float pt = __ldg(teacher_probs + t_base + idx1);
+                if (pt > 0.0f) {
+                    const float sw = (p.has_subspace_weights != 0u) ? __ldg(subspace_weights + id) : 1.0f;
+                    hit1 = true;
+                    col1 = id - p.v_offset;
+                    wpt1 = sw * pt;
+                }
+            }
+        }
+
+        uint active_mask = __ballot_sync(TENSA_FULL_MASK, hit0 || hit1);
+        if (active_mask == 0u) return;
+
+        bool own0 = hit0;
+        float tot0 = wpt0;
+        bool own1 = hit1;
+        float tot1 = wpt1;
+        if (hit0 && hit1 && col0 == col1) {
+            tot0 += wpt1;
+            own1 = false;
+        }
+        uint m = active_mask;
+        while (m != 0u) {
+            const uint src = static_cast<uint>(__ffs(static_cast<int>(m)) - 1);
+            m &= (m - 1u);
+            const uint sc0 = __shfl_sync(TENSA_FULL_MASK, col0, src);
+            const float sw0 = __shfl_sync(TENSA_FULL_MASK, wpt0, src);
+            const uint sc1 = __shfl_sync(TENSA_FULL_MASK, col1, src);
+            const float sw1 = __shfl_sync(TENSA_FULL_MASK, wpt1, src);
+            if (src != lane) {
+                if (own0) {
+                    if (sc0 == col0) {
+                        if (src < lane) own0 = false;
+                        else tot0 += sw0;
+                    }
+                    if (own0 && sc1 == col0) {
+                        if (src < lane) own0 = false;
+                        else tot0 += sw1;
+                    }
+                }
+                if (own1) {
+                    if (sc0 == col1) {
+                        if (src < lane) own1 = false;
+                        else tot1 += sw0;
+                    }
+                    if (own1 && sc1 == col1) {
+                        if (src < lane) own1 = false;
+                        else tot1 += sw1;
+                    }
+                }
+            }
+        }
+        const float inv_t = 1.0f / p.temperature;
+        const float grad_t_mult = (p.scale_by_t2 != 0u) ? p.temperature : inv_t;
+        const float scale_rw = rw * grad_t_mult;
+        const ulong row_base = static_cast<ulong>(r) * p.chunk_v;
+        if (own0) {
+            const ulong idx = row_base + col0;
+            z_tile[idx] = f32_to_bf16(bf16_to_f32(z_tile[idx]) - scale_rw * tot0);
+        }
+        if (own1) {
+            const ulong idx = row_base + col1;
+            z_tile[idx] = f32_to_bf16(bf16_to_f32(z_tile[idx]) - scale_rw * tot1);
+        }
+        return;
+    }
+
     const uint r = threadgroup_position_in_grid().y;
     if (r >= p.rows) return;
     const float rw = __ldg(row_weights + r);
     const float mass = __ldg(mass_acc + r);
     if (rw == 0.0f || mass <= 0.0f) return;
 
-    const uint tid = thread_index_in_threadgroup();
     const uint k_lim = (p.top_k < DISTILL_MAX_TOP_K_CU) ? p.top_k : DISTILL_MAX_TOP_K_CU;
     const ulong t_base = static_cast<ulong>(r) * p.top_k;
 
