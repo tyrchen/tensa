@@ -19,6 +19,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape/execution errors.
+    #[track_caller]
     pub fn matmul_transposed(&self, rhs: &Self, trans_a: bool, trans_b: bool) -> Result<Self> {
         if let Some(target) = crate::amp::autocast_compute_dtype()
             && (self.dtype() == tensa_core::DType::F32 || rhs.dtype() == tensa_core::DType::F32)
@@ -75,6 +76,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape/execution errors.
+    #[track_caller]
     pub fn matmul(&self, rhs: &Self) -> Result<Self> {
         match (self.rank(), rhs.rank()) {
             (1, 1) => self.mul(rhs)?.sum_all(),
@@ -94,6 +96,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape/execution errors.
+    #[track_caller]
     pub fn bmm(&self, rhs: &Self) -> Result<Self> {
         if self.rank() != 3 || rhs.rank() != 3 {
             return Err(AutogradError::InvalidGrad(format!(
@@ -115,6 +118,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape/execution errors.
+    #[track_caller]
     pub fn linear(&self, weight: &Self, bias: Option<&Self>) -> Result<Self> {
         if let Some(target) = crate::amp::autocast_compute_dtype()
             && (self.dtype() == tensa_core::DType::F32
@@ -202,6 +206,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape/singularity errors.
+    #[track_caller]
     pub fn solve(&self, rhs: &Self) -> Result<Self> {
         let out = self.data().solve(rhs.data())?;
         let gnode = should_record(&[self, rhs]).then(|| {
@@ -254,6 +259,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape/FFT errors.
+    #[track_caller]
     pub fn rfft(&self) -> Result<Self> {
         let n = *self
             .dims()
@@ -283,6 +289,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape/FFT errors.
+    #[track_caller]
     pub fn irfft(&self, n: Option<usize>) -> Result<Self> {
         let out = self.data().irfft(n)?;
         let out_n = *out.dims().last().unwrap_or(&0);
@@ -312,6 +319,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates invalid probability or execution errors.
+    #[track_caller]
     pub fn dropout(&self, drop_prob: f32, training: bool) -> Result<Self> {
         if !training || drop_prob == 0.0 {
             return Ok(self.clone());
@@ -333,6 +341,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates invalid probability or execution errors.
+    #[track_caller]
     pub fn dropout_with_state(&self, drop_prob: f32, state: PhiloxState) -> Result<Self> {
         let mask =
             Tensor::dropout_mask_with_state(self.device(), self.shape().clone(), drop_prob, state)?;
@@ -345,6 +354,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape/dtype/execution errors.
+    #[track_caller]
     pub fn cross_entropy_logits(&self, targets: &Tensor<B>) -> Result<Self> {
         if self.rank() != 2 || targets.rank() != 1 || self.dims()[0] != targets.dims()[0] {
             return Err(AutogradError::InvalidGrad(format!(
@@ -363,6 +373,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape/execution errors.
+    #[track_caller]
     pub fn mse_loss(&self, target: &Self) -> Result<Self> {
         self.sub(target)?.square()?.mean_all()
     }
@@ -371,6 +382,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape/execution errors.
+    #[track_caller]
     pub fn l1_loss(&self, target: &Self) -> Result<Self> {
         self.sub(target)?.abs()?.mean_all()
     }
@@ -379,6 +391,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape/execution errors.
+    #[track_caller]
     pub fn huber_loss(&self, target: &Self, delta: f32) -> Result<Self> {
         let diff = self.sub(target)?.abs()?;
         let delta_t = Tensor::from_slice_f32(self.device(), &[delta], [1])?;

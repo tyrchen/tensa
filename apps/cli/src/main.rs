@@ -859,6 +859,12 @@ enum Command {
         /// Deterministic Philox PRNG seed.
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// Optional path to write a Perfetto / Chrome Trace JSON timeline (`--profile trace.json`).
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        /// Enable autograd `--detect-anomaly` to pinpoint the first `NaN`/`Inf` op and source line.
+        #[arg(long, default_value_t = false)]
+        detect_anomaly: bool,
     },
     /// Verify layer-by-layer forward & gradient parity of an imported PyTorch `torch.export`
     /// model against a golden PyTorch `.safetensors` reference file.
@@ -1387,6 +1393,8 @@ async fn main() -> Result<()> {
             steps,
             lr,
             seed,
+            profile,
+            detect_anomaly,
         } => {
             use tensa_server_builtins::universal_train::{
                 ComputeDeviceKind, UniversalImportTrainRequest, UniversalOptimizerKind,
@@ -1420,6 +1428,8 @@ async fn main() -> Result<()> {
                 lr,
                 weight_decay: 0.0,
                 seed,
+                profile_path: profile,
+                detect_anomaly,
             };
             let report = tokio::task::spawn_blocking(move || run_imported_training(&req))
                 .await

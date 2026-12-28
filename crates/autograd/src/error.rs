@@ -23,4 +23,21 @@ pub enum AutogradError {
     /// or input not reachable from output when `allow_unused == false`).
     #[error("autograd error: {0}")]
     InvalidGrad(String),
+
+    /// Non-finite (`NaN`/`Inf`) activation or gradient caught by `--detect-anomaly`.
+    #[error(
+        "autograd anomaly detected in `{op_name}` ({stage}, var_id={var_id}) at {forward_site}: {detail}"
+    )]
+    AnomalyDetected {
+        /// Operator name that produced or backpropagated the non-finite value.
+        op_name: String,
+        /// Runtime [`crate::VarId`] of the offending variable.
+        var_id: u64,
+        /// Execution stage (`"forward"` or `"backward"`).
+        stage: String,
+        /// Element index, value kind, and tensor shape detail.
+        detail: String,
+        /// Captured Rust source location (`file:line:col`) where the forward op was created.
+        forward_site: String,
+    },
 }

@@ -8,20 +8,26 @@ pub use tensa_autograd as autograd;
 pub use tensa_core as core;
 pub use tensa_core::{
     ARENA_ALIGN, AmpOpClass, ArenaSlot, AutocastEpoch, AutocastGuard, AutocastPolicy, Axis,
-    Backend, BackendError, BatchOptions, ByteSize, CommandList, CudaSourceBundle, DeviceBuffer,
-    DeviceCaps, DeviceKind, DeviceView, DomainValidationError, Epsilon, Fp8GemmDescriptor,
-    GemmDescriptor, GemmLayout, KernelEncoder, KernelLibrary, LearningRate, LifecycleState,
-    LiveResourceSnapshot, MetalTier, NonZeroDim, PendingWork, PinnedHostBuffer, PinnedHostStorage,
-    Placement, PodElement, Probability, QuantView, QuantWeight, ResidencySet, ResourceLifecycle,
+    Backend, BackendError, BatchOptions, ByteSize, ChromeTraceDocument, ChromeTraceEvent,
+    CommandList, CudaSourceBundle, DEFAULT_PROFILER_MAX_EVENTS, DeviceBuffer, DeviceCaps,
+    DeviceKind, DeviceView, DomainValidationError, Epsilon, Fp8GemmDescriptor, GemmDescriptor,
+    GemmLayout, KernelEncoder, KernelLibrary, LearningRate, LifecycleState, LiveResourceSnapshot,
+    MetalTier, NonZeroDim, PendingWork, PinnedHostBuffer, PinnedHostStorage, Placement, PodElement,
+    Probability, ProfilerSessionGuard, QuantView, QuantWeight, ResidencySet, ResourceLifecycle,
     Result, SYNC_AUDIT_ENV, SafetensorsRepo, ScratchArena, Seed, ShardTensorMeta, StepCount,
-    SyncAuditGuard, SyncAuditMode, SyncAuditSnapshot, TieredMetallib, TrainPhase, WeightDecay,
-    autocast, bump_autocast_epoch, current_autocast, current_autocast_epoch,
-    current_sync_audit_mode, global_d2h_sync_snapshot, record_d2h_sync, thread_d2h_sync_snapshot,
+    SyncAuditGuard, SyncAuditMode, SyncAuditSnapshot, TieredMetallib, TraceSpan, TraceTrack,
+    TrainPhase, WeightDecay, autocast, bump_autocast_epoch, current_autocast,
+    current_autocast_epoch, current_sync_audit_mode, global_d2h_sync_snapshot,
+    profiler_dropped_events, profiler_export_chrome_json, profiler_is_enabled,
+    profiler_record_counter, profiler_record_span, profiler_snapshot_document, profiler_start,
+    profiler_start_with_capacity, profiler_stop, record_d2h_sync, thread_d2h_sync_snapshot,
+    trace_span, trace_span_cat,
 };
 pub use tensa_cpu as cpu;
 #[cfg(feature = "cuda")]
 pub use tensa_cuda as cuda;
 pub use tensa_data as data;
+pub use tensa_dist as dist;
 pub use tensa_graph as graph;
 pub use tensa_guidance as guidance;
 pub use tensa_import as import;

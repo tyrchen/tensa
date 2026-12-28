@@ -17,6 +17,7 @@ default = []
 lance = ["tensa-data/lance"]
 cuda = [
     "dep:tensa-cuda",
+    "tensa-dist/cuda",
     "tensa-ops/cuda",
     "tensa-tensor/cuda",
     "tensa-autograd/cuda",
@@ -33,6 +34,7 @@ tensa-autograd.workspace = true
 tensa-core.workspace = true
 tensa-cpu.workspace = true
 tensa-data.workspace = true
+tensa-dist.workspace = true
 tensa-graph.workspace = true
 tensa-import.workspace = true
 tensa-nn.workspace = true

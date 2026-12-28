@@ -19,6 +19,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape errors.
+    #[track_caller]
     pub fn view(&self, new_shape: impl Into<Shape>) -> Result<Self> {
         let out = self.data().view(new_shape)?;
         let gnode = should_record(&[self]).then(|| {
@@ -34,6 +35,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape errors.
+    #[track_caller]
     pub fn reshape(&self, new_shape: impl Into<Shape>) -> Result<Self> {
         let out = self.data().reshape(new_shape)?;
         let gnode = should_record(&[self]).then(|| {
@@ -49,6 +51,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates dimension errors.
+    #[track_caller]
     pub fn flatten(&self, start_dim: i32, end_dim: i32) -> Result<Self> {
         let out = self.data().flatten(start_dim, end_dim)?;
         let gnode = should_record(&[self]).then(|| {
@@ -64,6 +67,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates backend errors.
+    #[track_caller]
     pub fn contiguous(&self) -> Result<Self> {
         let out = self.data().contiguous()?;
         let gnode = should_record(&[self]).then(|| {
@@ -78,6 +82,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates dtype/backend errors.
+    #[track_caller]
     pub fn to_dtype(&self, target: DType) -> Result<Self> {
         let out = self.data().to_dtype(target)?;
         let orig_dtype = self.dtype();
@@ -93,6 +98,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates dimension errors.
+    #[track_caller]
     pub fn transpose(&self, dim0: i32, dim1: i32) -> Result<Self> {
         let out = self.data().transpose(dim0, dim1)?;
         let gnode = should_record(&[self]).then(|| {
@@ -107,6 +113,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape errors.
+    #[track_caller]
     pub fn t(&self) -> Result<Self> {
         let out = self.data().t()?;
         let gnode = should_record(&[self]).then(|| {
@@ -121,6 +128,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape errors.
+    #[track_caller]
     pub fn permute(&self, order: &[usize]) -> Result<Self> {
         let out = self.data().permute(order)?;
         let gnode = should_record(&[self]).then(|| {
@@ -139,6 +147,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates dimension errors.
+    #[track_caller]
     pub fn unsqueeze(&self, dim: i32) -> Result<Self> {
         let out = self.data().unsqueeze(dim)?;
         let gnode = should_record(&[self]).then(|| {
@@ -154,6 +163,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape errors.
+    #[track_caller]
     pub fn squeeze(&self, dim: Option<i32>) -> Result<Self> {
         let out = self.data().squeeze(dim)?;
         let gnode = should_record(&[self]).then(|| {
@@ -169,6 +179,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape errors.
+    #[track_caller]
     pub fn narrow(&self, dim: i32, start: usize, len: usize) -> Result<Self> {
         let ax = self.shape().normalize_dim(dim)?;
         let orig_ax = self.dims()[ax];
@@ -189,6 +200,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape errors.
+    #[track_caller]
     pub fn broadcast_to(&self, target: &[usize]) -> Result<Self> {
         let out = self.data().broadcast_to(target)?;
         let gnode = should_record(&[self]).then(|| {
@@ -206,6 +218,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape errors.
+    #[track_caller]
     pub fn cat(vars: &[&Self], dim: i32) -> Result<Self> {
         let tensors: Vec<&Tensor<B>> = vars.iter().map(|v| v.data()).collect();
         let out = Tensor::cat(&tensors, dim)?;
@@ -230,6 +243,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape errors.
+    #[track_caller]
     pub fn stack(vars: &[&Self], dim: i32) -> Result<Self> {
         let mut unsqueezed = Vec::with_capacity(vars.len());
         for v in vars {
@@ -243,6 +257,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape errors.
+    #[track_caller]
     pub fn split(&self, chunk_size: usize, dim: i32) -> Result<Vec<Self>> {
         if chunk_size == 0 {
             return Err(AutogradError::InvalidGrad(
@@ -265,6 +280,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape errors.
+    #[track_caller]
     pub fn chunk(&self, chunks: usize, dim: i32) -> Result<Vec<Self>> {
         if chunks == 0 {
             return Err(AutogradError::InvalidGrad("chunks must be > 0".to_owned()));
@@ -279,6 +295,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape errors.
+    #[track_caller]
     pub fn pad(&self, pads: &[(usize, usize)], value: f32) -> Result<Self> {
         let out = self.data().pad(pads, value)?;
         let gnode = should_record(&[self]).then(|| {
@@ -301,6 +318,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape errors.
+    #[track_caller]
     pub fn tril(&self, diagonal: i32) -> Result<Self> {
         let out = self.data().tril(diagonal)?;
         let gnode = should_record(&[self]).then(|| {
@@ -315,6 +333,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape errors.
+    #[track_caller]
     pub fn triu(&self, diagonal: i32) -> Result<Self> {
         let out = self.data().triu(diagonal)?;
         let gnode = should_record(&[self]).then(|| {

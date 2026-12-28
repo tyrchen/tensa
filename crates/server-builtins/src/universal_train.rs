@@ -110,6 +110,12 @@ pub struct UniversalImportTrainRequest {
     /// Deterministic Philox PRNG seed.
     #[serde(default = "default_seed")]
     pub seed: u64,
+    /// Optional path to export a Perfetto / Chrome Trace JSON file (`--profile`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_path: Option<PathBuf>,
+    /// Enable autograd `--detect-anomaly` to abort on the first `NaN`/`Inf` op.
+    #[serde(default)]
+    pub detect_anomaly: bool,
 }
 
 const fn default_steps() -> usize {
@@ -548,6 +554,15 @@ fn execute_on_device<B: PrimBackend>(
         UniversalOptimizerKind::Lion => Box::new(Lion::new(vec![group])),
     };
 
+    let _anomaly_guard = req
+        .detect_anomaly
+        .then(tensa::autograd::detect_anomaly);
+    // Panic- and early-return-safe RAII session guard so `PROFILER_ENABLED` never leaks on error.
+    let prof_guard = req
+        .profile_path
+        .as_ref()
+        .map(|_| tensa::ProfilerSessionGuard::start());
+    let _step_root = tensa::trace_span(tensa::TraceTrack::Cpu, "import_train");
     let mut initial_loss = 0.0_f32;
     let mut final_loss = 0.0_f32;
     let t0 = Instant::now();
@@ -607,6 +622,7 @@ fn execute_on_device<B: PrimBackend>(
             };
             let (step_fi, step_ii, step_tgt_vals) =
                 build_batch_from_jsonl(dev, module.program(), &records)?;
+            let _sp = tensa::trace_span(tensa::TraceTrack::Compute, "train_step");
             opt.zero_grad();
             let outs = module
                 .forward(&step_fi, &step_ii)
@@ -638,6 +654,12 @@ fn execute_on_device<B: PrimBackend>(
             final_loss = lv;
             loss.backward().map_err(|e| e.to_string())?;
             opt.step().map_err(|e| e.to_string())?;
+            let st_now = dev.allocator_stats();
+            tensa::profiler_record_counter(
+                "allocator_memory",
+                "live_bytes",
+                st_now.live_bytes as f64,
+            );
         }
     } else {
         // Synthesize deterministic input batch matching declared input shapes for benchmark/smoke run
@@ -663,6 +685,7 @@ fn execute_on_device<B: PrimBackend>(
         );
 
         for step in 0..req.steps {
+            let _sp = tensa::trace_span(tensa::TraceTrack::Compute, "train_step");
             opt.zero_grad();
             let outs = module
                 .forward(&float_inputs, &int_inputs)
@@ -675,9 +698,21 @@ fn execute_on_device<B: PrimBackend>(
             final_loss = lv;
             loss.backward().map_err(|e| e.to_string())?;
             opt.step().map_err(|e| e.to_string())?;
+            let st_now = dev.allocator_stats();
+            tensa::profiler_record_counter(
+                "allocator_memory",
+                "live_bytes",
+                st_now.live_bytes as f64,
+            );
         }
     }
     dev.flush().map_err(|e| e.to_string())?;
+    drop(_step_root);
+    if let (Some(guard), Some(prof_p)) = (prof_guard, req.profile_path.as_ref()) {
+        guard
+            .finish_and_export(prof_p)
+            .map_err(|e| e.to_string())?;
+    }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let out_weights_path = if let Some(ref out_p) = req.out_weights_path {
@@ -791,6 +826,15 @@ pub async fn post_universal_import_run(
         )
             .into_response();
     }
+    if let Some(ref p) = req.profile_path
+        && let Err(msg) = validate_http_local_path(p, "profilePath", false)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg, "code": "invalid_path" })),
+        )
+            .into_response();
+    }
     let res = tokio::task::spawn_blocking(move || run_imported_training(&req)).await;
     match res {
         Ok(Ok(report)) => (StatusCode::OK, Json(serde_json::json!(report))).into_response(),
@@ -873,6 +917,8 @@ mod tests {
             lr: 5e-2,
             weight_decay: 0.0,
             seed: 42,
+            profile_path: None,
+            detect_anomaly: false,
         };
         let report = run_imported_training(&req).expect("imported training must succeed");
         assert!(
@@ -955,6 +1001,8 @@ mod tests {
             lr: 1e-1,
             weight_decay: 0.0,
             seed: 99,
+            profile_path: None,
+            detect_anomaly: false,
         };
         let train_rep = run_imported_training(&train_req).expect("dataset training");
         assert!(

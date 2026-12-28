@@ -92,6 +92,7 @@ pub(crate) struct VarInner<B: Backend> {
     pub(crate) grad: Mutex<Option<Tensor<B>>>,
     hook: Mutex<Option<GradHook<B>>>,
     pub(crate) grad_fn: Mutex<Option<Arc<GradNode<B>>>>,
+    pub(crate) forward_location: Option<&'static std::panic::Location<'static>>,
 }
 
 /// Differentiable tensor node in Tensa's dynamic autograd graph.
@@ -134,8 +135,14 @@ impl<B: Backend> fmt::Debug for Variable<B> {
 
 impl<B: Backend> Variable<B> {
     /// Wraps a [`Tensor`] as a leaf [`Variable`].
+    #[track_caller]
     #[must_use]
     pub fn new(data: Tensor<B>, requires_grad: bool) -> Self {
+        let forward_location = if crate::anomaly::is_anomaly_detection_enabled() {
+            Some(std::panic::Location::caller())
+        } else {
+            None
+        };
         Self {
             inner: Arc::new(VarInner {
                 id: VarId::next(),
@@ -146,27 +153,37 @@ impl<B: Backend> Variable<B> {
                 grad: Mutex::new(None),
                 hook: Mutex::new(None),
                 grad_fn: Mutex::new(None),
+                forward_location,
             }),
         }
     }
 
     /// Wraps a [`Tensor`] as a constant leaf (`requires_grad = false`).
+    #[track_caller]
     #[must_use]
     pub fn constant(data: Tensor<B>) -> Self {
         Self::new(data, false)
     }
 
     /// Wraps a [`Tensor`] as a trainable leaf parameter (`requires_grad = true`).
+    #[track_caller]
     #[must_use]
     pub fn param(data: Tensor<B>) -> Self {
         Self::new(data, true)
     }
 
     /// Creates a non-leaf [`Variable`] attached to `grad_fn` (used by ops &
-    /// [`crate::CustomFunction`]).
+    /// [`crate::CustomFunction`]), capturing the caller's source location when `--detect-anomaly`
+    /// is enabled.
+    #[track_caller]
     #[must_use]
     pub fn from_op(data: Tensor<B>, grad_fn: Option<Arc<GradNode<B>>>) -> Self {
         let requires_grad = grad_fn.is_some();
+        let forward_location = if crate::anomaly::is_anomaly_detection_enabled() {
+            Some(std::panic::Location::caller())
+        } else {
+            None
+        };
         Self {
             inner: Arc::new(VarInner {
                 id: VarId::next(),
@@ -177,6 +194,7 @@ impl<B: Backend> Variable<B> {
                 grad: Mutex::new(None),
                 hook: Mutex::new(None),
                 grad_fn: Mutex::new(grad_fn),
+                forward_location,
             }),
         }
     }

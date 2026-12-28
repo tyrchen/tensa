@@ -20,6 +20,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn neg(&self) -> Result<Self> {
         let out = self.data().neg()?;
         let gnode = should_record(&[self]).then(|| {
@@ -34,6 +35,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn abs(&self) -> Result<Self> {
         let out = self.data().abs()?;
         let gnode = should_record(&[self]).then(|| {
@@ -49,6 +51,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn exp(&self) -> Result<Self> {
         let out = self.data().exp()?;
         let x = self.clone();
@@ -65,6 +68,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn log(&self) -> Result<Self> {
         let out = self.data().log()?;
         let x = self.clone();
@@ -80,6 +84,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn sqrt(&self) -> Result<Self> {
         let out = self.data().sqrt()?;
         let x = self.clone();
@@ -97,6 +102,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn rsqrt(&self) -> Result<Self> {
         let out = self.data().rsqrt()?;
         let x = self.clone();
@@ -114,6 +120,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn sin(&self) -> Result<Self> {
         let out = self.data().sin()?;
         let x = self.clone();
@@ -129,6 +136,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn cos(&self) -> Result<Self> {
         let out = self.data().cos()?;
         let x = self.clone();
@@ -144,6 +152,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn tanh(&self) -> Result<Self> {
         let out = self.data().tanh()?;
         let x = self.clone();
@@ -161,6 +170,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn sigmoid(&self) -> Result<Self> {
         let out = self.data().sigmoid()?;
         let x = self.clone();
@@ -178,6 +188,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn silu(&self) -> Result<Self> {
         let out = self.data().silu()?;
         let x = self.clone();
@@ -199,6 +210,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn gelu(&self) -> Result<Self> {
         let out = self.data().gelu()?;
         let x = self.clone();
@@ -228,6 +240,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn relu(&self) -> Result<Self> {
         let out = self.data().relu()?;
         let gnode = should_record(&[self]).then(|| {
@@ -245,6 +258,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn leaky_relu(&self, negative_slope: f32) -> Result<Self> {
         let pos = self.relu()?;
         let neg = self.neg()?.relu()?.mul_scalar(negative_slope)?;
@@ -255,6 +269,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn softplus(&self) -> Result<Self> {
         let out = self.data().softplus()?;
         let x = self.clone();
@@ -270,6 +285,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn recip(&self) -> Result<Self> {
         let out = self.data().recip()?;
         let x = self.clone();
@@ -285,6 +301,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn square(&self) -> Result<Self> {
         let out = self.data().square()?;
         let x = self.clone();
@@ -300,6 +317,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn clamp(&self, min_val: f32, max_val: f32) -> Result<Self> {
         let out = self.data().clamp(min_val, max_val)?;
         let gnode = should_record(&[self]).then(|| {
@@ -318,6 +336,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn affine(&self, scale: f32, bias: f32) -> Result<Self> {
         let out = self.data().affine(scale, bias)?;
         let gnode = should_record(&[self]).then(|| {
@@ -332,6 +351,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn add_scalar(&self, s: f32) -> Result<Self> {
         self.affine(1.0, s)
     }
@@ -339,6 +359,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn sub_scalar(&self, s: f32) -> Result<Self> {
         self.affine(1.0, -s)
     }
@@ -346,6 +367,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn mul_scalar(&self, s: f32) -> Result<Self> {
         self.affine(s, 0.0)
     }
@@ -353,6 +375,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn div_scalar(&self, s: f32) -> Result<Self> {
         self.affine(1.0 / s, 0.0)
     }
@@ -361,6 +384,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn pow_scalar(&self, p: f32) -> Result<Self> {
         if (p - 2.0).abs() < f32::EPSILON {
             return self.square();
@@ -389,6 +413,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape/execution errors.
+    #[track_caller]
     pub fn add(&self, rhs: &Self) -> Result<Self> {
         let out = self.data().add(rhs.data())?;
         let gnode = should_record(&[self, rhs]).then(|| {
@@ -421,6 +446,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape/execution errors.
+    #[track_caller]
     pub fn sub(&self, rhs: &Self) -> Result<Self> {
         let out = self.data().sub(rhs.data())?;
         let gnode = should_record(&[self, rhs]).then(|| {
@@ -453,6 +479,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape/execution errors.
+    #[track_caller]
     pub fn mul(&self, rhs: &Self) -> Result<Self> {
         let out = self.data().mul(rhs.data())?;
         let gnode = should_record(&[self, rhs]).then(|| {
@@ -483,6 +510,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape/execution errors.
+    #[track_caller]
     pub fn div(&self, rhs: &Self) -> Result<Self> {
         let out = self.data().div(rhs.data())?;
         let gnode = should_record(&[self, rhs]).then(|| {
@@ -515,6 +543,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape/execution errors.
+    #[track_caller]
     pub fn pow(&self, rhs: &Self) -> Result<Self> {
         let out = self.data().pow(rhs.data())?;
         let gnode = should_record(&[self, rhs]).then(|| {
@@ -549,6 +578,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape/execution errors.
+    #[track_caller]
     pub fn maximum(&self, rhs: &Self) -> Result<Self> {
         let out = self.data().maximum(rhs.data())?;
         let gnode = should_record(&[self, rhs]).then(|| {
@@ -587,6 +617,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape/execution errors.
+    #[track_caller]
     pub fn minimum(&self, rhs: &Self) -> Result<Self> {
         let out = self.data().minimum(rhs.data())?;
         let gnode = should_record(&[self, rhs]).then(|| {
@@ -625,6 +656,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape/execution errors.
+    #[track_caller]
     pub fn where_cond(&self, cond: &Tensor<B>, other: &Self) -> Result<Self> {
         let out = self.data().where_cond(cond, other.data())?;
         let gnode = should_record(&[self, other]).then(|| {
@@ -661,6 +693,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn masked_fill(&self, mask: &Tensor<B>, value: f32) -> Result<Self> {
         let val_v = Self::constant(Tensor::from_slice_f32(self.device(), &[value], [1])?);
         val_v.where_cond(mask, self)
@@ -673,6 +706,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape/dtype/execution errors.
+    #[track_caller]
     pub fn index_select(&self, dim: i32, indices: &Tensor<B>) -> Result<Self> {
         let out = self.data().index_select(dim, indices)?;
         let gnode = should_record(&[self]).then(|| {
@@ -696,6 +730,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates shape/dtype/execution errors.
+    #[track_caller]
     pub fn gather(&self, dim: i32, indices: &Tensor<B>) -> Result<Self> {
         let ax = self.shape().normalize_dim(dim)?;
         let out = self.data().gather(dim, indices)?;
@@ -723,6 +758,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates dimension/execution errors.
+    #[track_caller]
     pub fn sum_dim(&self, dim: i32, keepdim: bool) -> Result<Self> {
         let ax = self.shape().normalize_dim(dim)?;
         let out = self.data().sum_dim(dim, keepdim)?;
@@ -744,6 +780,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn sum_all(&self) -> Result<Self> {
         let out = self.data().sum_all()?;
         let gnode = should_record(&[self]).then(|| {
@@ -759,6 +796,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates dimension/execution errors.
+    #[track_caller]
     pub fn mean_dim(&self, dim: i32, keepdim: bool) -> Result<Self> {
         let ax = self.shape().normalize_dim(dim)?;
         let n = self.dims()[ax].max(1) as f32;
@@ -769,6 +807,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates execution errors.
+    #[track_caller]
     pub fn mean_all(&self) -> Result<Self> {
         let n = self.numel().max(1) as f32;
         self.sum_all()?.div_scalar(n)
@@ -778,6 +817,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates dimension/execution errors.
+    #[track_caller]
     pub fn max_dim(&self, dim: i32, keepdim: bool) -> Result<Self> {
         let ax = self.shape().normalize_dim(dim)?;
         let out = self.data().max_dim(dim, keepdim)?;
@@ -807,6 +847,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates dimension/execution errors.
+    #[track_caller]
     pub fn min_dim(&self, dim: i32, keepdim: bool) -> Result<Self> {
         let ax = self.shape().normalize_dim(dim)?;
         let out = self.data().min_dim(dim, keepdim)?;
@@ -836,6 +877,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates dimension/execution errors.
+    #[track_caller]
     pub fn logsumexp(&self, dim: i32, keepdim: bool) -> Result<Self> {
         let ax = self.shape().normalize_dim(dim)?;
         let out = self.data().logsumexp(dim, keepdim)?;
@@ -858,6 +900,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates dimension/execution errors.
+    #[track_caller]
     pub fn var_dim(&self, dim: i32, unbiased: bool, keepdim: bool) -> Result<Self> {
         let ax = self.shape().normalize_dim(dim)?;
         let n = self.dims()[ax];
@@ -875,6 +918,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates dimension/execution errors.
+    #[track_caller]
     pub fn std_dim(&self, dim: i32, unbiased: bool, keepdim: bool) -> Result<Self> {
         self.var_dim(dim, unbiased, keepdim)?.sqrt()
     }
@@ -883,6 +927,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates dimension/execution errors.
+    #[track_caller]
     pub fn softmax(&self, dim: i32) -> Result<Self> {
         let ax = self.shape().normalize_dim(dim)?;
         let out = self.data().softmax(dim)?;
@@ -901,6 +946,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates dimension/execution errors.
+    #[track_caller]
     pub fn log_softmax(&self, dim: i32) -> Result<Self> {
         let ax = self.shape().normalize_dim(dim)?;
         let out = self.data().log_softmax(dim)?;
@@ -919,6 +965,7 @@ impl<B: PrimBackend> Variable<B> {
     ///
     /// # Errors
     /// Propagates dimension/execution errors.
+    #[track_caller]
     pub fn cumsum(&self, dim: i32) -> Result<Self> {
         let ax = self.shape().normalize_dim(dim)?;
         let out = self.data().cumsum(dim)?;

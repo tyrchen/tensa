@@ -7944,6 +7944,7 @@ dependencies = [
  "tensa-cpu",
  "tensa-cuda",
  "tensa-data",
+ "tensa-dist",
  "tensa-graph",
  "tensa-guidance",
  "tensa-import",
@@ -8013,6 +8014,8 @@ name = "tensa-autograd"
 version = "0.17.0"
 dependencies = [
  "anyhow",
+ "serde_json",
+ "tempfile",
  "tensa-conformance",
  "tensa-core",
  "tensa-cpu",
@@ -8194,6 +8197,22 @@ dependencies = [
  "tensa-tensor",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "tensa-dist"
+version = "0.17.0"
+dependencies = [
+ "libloading",
+ "serde",
+ "serde_json",
+ "tensa-autograd",
+ "tensa-core",
+ "tensa-cpu",
+ "tensa-nn",
+ "tensa-optim",
+ "tensa-tensor",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

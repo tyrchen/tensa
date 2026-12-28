@@ -5,6 +5,7 @@
 
 pub mod adaln;
 pub mod amp;
+pub mod anomaly;
 pub mod audio;
 pub mod context;
 pub mod conv_pool;
@@ -21,6 +22,10 @@ pub mod variable;
 
 pub use adaln::{adaln_modulate, gate_residual_add, mish, rope_interleaved_bshd, sdpa_bshd};
 pub use amp::{autocast_compute_dtype, autocast_var, cached_autocast_tensor, clear_autocast_cache};
+pub use anomaly::{
+    AnomalyDetectGuard, check_tensor_finite, detect_anomaly, is_anomaly_detection_enabled,
+    set_anomaly_detection,
+};
 pub use audio::{
     FusedAdaIn1dFn, FusedAdaIn1dLeakyReluFn, FusedSnake1dFn, FusedStftFn, MelSpecConfig, adain1d,
     mel_spectrogram, multi_res_stft_loss, snake1d,

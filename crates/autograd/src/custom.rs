@@ -49,34 +49,40 @@ impl<B: Backend> FunctionCtx<B> {
     }
 
     /// Saves tensors produced/consumed during forward for backward use.
+    #[track_caller]
     pub fn save_for_backward(&mut self, tensors: Vec<Tensor<B>>) {
         self.saved_tensors = tensors;
     }
 
     /// Previously saved tensors.
     #[must_use]
+    #[track_caller]
     pub fn saved_tensors(&self) -> &[Tensor<B>] {
         &self.saved_tensors
     }
 
     /// Saves an integer metadata value.
+    #[track_caller]
     pub fn push_u64(&mut self, v: u64) {
         self.saved_u64.push(v);
     }
 
     /// Previously saved integer metadata.
     #[must_use]
+    #[track_caller]
     pub fn saved_u64(&self) -> &[u64] {
         &self.saved_u64
     }
 
     /// Saves a float metadata value.
+    #[track_caller]
     pub fn push_f32(&mut self, v: f32) {
         self.saved_f32.push(v);
     }
 
     /// Previously saved float metadata.
     #[must_use]
+    #[track_caller]
     pub fn saved_f32(&self) -> &[f32] {
         &self.saved_f32
     }
@@ -110,6 +116,7 @@ pub trait CustomFunction<B: PrimBackend>: Send + Sync + fmt::Debug + 'static {
 ///
 /// # Errors
 /// Propagates forward execution errors.
+#[track_caller]
 pub fn apply_custom<B, F>(func: F, inputs: &[&Variable<B>]) -> Result<Variable<B>>
 where
     B: PrimBackend,
@@ -186,6 +193,7 @@ impl<B: PrimBackend + TrainBackend> FusedRmsNormFn<B> {
     ///
     /// # Errors
     /// Propagates shape or backend execution errors.
+    #[track_caller]
     pub fn apply(
         train_ops: Arc<SharedTrainOps<B>>,
         x: &Variable<B>,
@@ -313,6 +321,7 @@ impl<B: PrimBackend + TrainBackend> FusedSwiGluFn<B> {
     ///
     /// # Errors
     /// Propagates shape or backend execution errors.
+    #[track_caller]
     pub fn apply(
         train_ops: Arc<SharedTrainOps<B>>,
         gate: &Variable<B>,
@@ -419,6 +428,7 @@ impl<B: PrimBackend + TrainBackend> FusedAppleCceFn<B> {
     ///
     /// # Errors
     /// Propagates shape, dtype, or backend execution errors.
+    #[track_caller]
     pub fn apply(
         train_ops: Arc<SharedTrainOps<B>>,
         hidden: &Variable<B>,
@@ -550,6 +560,7 @@ impl<B: PrimBackend + TrainBackend> FusedCausalSdpaFn<B> {
     ///
     /// # Errors
     /// Propagates shape or backend execution errors.
+    #[track_caller]
     pub fn apply(
         train_ops: Arc<SharedTrainOps<B>>,
         q: &Variable<B>,

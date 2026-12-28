@@ -8,8 +8,14 @@ use clap::{Args, Subcommand};
 /// Top-level `tensa train` subcommand arguments.
 #[derive(Debug, Args)]
 pub struct TrainArgs {
-    /// Training mode (`sft`, `dpo`, `grpo`, `asr`, `router`, `cartridge`, `merge`, `runs`,
-    /// `decider`).
+    /// Export a Perfetto / Chrome Trace JSON timeline (`ui.perfetto.dev`) to this path on exit.
+    #[arg(long, global = true)]
+    pub profile: Option<PathBuf>,
+    /// Enable autograd `--detect-anomaly` to pinpoint the first `NaN`/`Inf` op and source line.
+    #[arg(long, global = true, default_value_t = false)]
+    pub detect_anomaly: bool,
+    /// Training mode (`sft`, `full`, `dus`, `dpo`, `grpo`, `asr`, `router`, `cartridge`, `merge`,
+    /// `runs`, `decider`).
     #[command(subcommand)]
     pub mode: TrainMode,
 }

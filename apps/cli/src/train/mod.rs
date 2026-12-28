@@ -45,7 +45,13 @@ use crate::{
 
 /// Entrypoint for `tensa train`.
 pub fn run_train(args: TrainArgs) -> Result<()> {
-    match args.mode {
+    let _anomaly_guard = args.detect_anomaly.then(tensa::autograd::detect_anomaly);
+    let profile_path = args.profile.clone();
+    let prof_guard = profile_path
+        .as_ref()
+        .map(|_| tensa::ProfilerSessionGuard::start());
+    let _root_span = tensa::trace_span(tensa::TraceTrack::Cpu, "tensa_train");
+    let run_res = match args.mode {
         TrainMode::Auto(a) => run_train_auto(a),
         TrainMode::Run(a) => run_train_from_config(a),
         TrainMode::Sweep(a) => run_train_sweep(a),
@@ -71,7 +77,18 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
             "Strands Decider training modes require the `decide` Cargo feature (rebuild with \
              `--features decide`)"
         ),
+    };
+    drop(_root_span);
+    if let (Some(guard), Some(p)) = (prof_guard, profile_path.as_ref()) {
+        let export_res = guard
+            .finish_and_export(p)
+            .with_context(|| format!("export Perfetto trace to {}", p.display()));
+        // Preserve the original training error if both training and trace export fail.
+        if run_res.is_ok() {
+            export_res?;
+        }
     }
+    run_res
 }
 
 const GIB_F64: f64 = 1024.0 * 1024.0 * 1024.0;

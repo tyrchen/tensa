@@ -1,0 +1,48 @@
+[package]
+name = "tensa-dist"
+description = "Multi-GPU distributed training primitives (dynamic libnccl.so.2 NCCL FFI, InProcessMockProcessGroup, Bucketed DDP, and ZeRO Stage 1/2) for tensa"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+keywords = ["deep-learning", "distributed", "ddp", "nccl", "zero"]
+categories = ["science", "concurrency"]
+
+[features]
+default = []
+cuda = ["tensa-tensor/cuda", "tensa-nn/cuda", "tensa-optim/cuda"]
+
+[dependencies]
+libloading.workspace = true
+serde.workspace = true
+tensa-core.workspace = true
+tensa-nn.workspace = true
+tensa-optim.workspace = true
+tensa-tensor.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tensa-autograd.workspace = true
+tensa-cpu.workspace = true
+
+# Isolated unsafe FFI boundary for dynamic `libnccl.so.2` loading (`src/nccl_ffi.rs`).
+# Every other module in `tensa-dist` enforces `#![forbid(unsafe_code)]`.
+[lints.rust]
+unsafe_code = "warn"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }
+
+[lints.clippy]
+dbg_macro = "warn"
+expect_used = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"

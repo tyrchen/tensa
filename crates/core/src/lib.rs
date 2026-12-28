@@ -19,6 +19,7 @@ pub mod model_runtime;
 pub mod names;
 pub mod pinned;
 pub mod pod;
+pub mod profiler;
 pub mod quant;
 pub mod sync_audit;
 pub mod types;
@@ -56,6 +57,13 @@ pub use names::{
 };
 pub use pinned::{PinnedHostBuffer, PinnedHostStorage};
 pub use pod::PodElement;
+pub use profiler::{
+    ChromeTraceDocument, ChromeTraceEvent, DEFAULT_PROFILER_MAX_EVENTS, ProfilerSessionGuard,
+    TraceSpan, TraceTrack, profiler_dropped_events, profiler_export_chrome_json,
+    profiler_is_enabled, profiler_record_counter, profiler_record_span,
+    profiler_snapshot_document, profiler_start, profiler_start_with_capacity, profiler_stop,
+    trace_span, trace_span_cat,
+};
 pub use quant::{QuantView, QuantWeight, dequantize_mlx_affine_f32, quantize_bf16_mlx_affine};
 pub use sync_audit::{
     SYNC_AUDIT_ENV, SyncAuditGuard, SyncAuditMode, SyncAuditSnapshot, current_sync_audit_mode,

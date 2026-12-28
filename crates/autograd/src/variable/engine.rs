@@ -63,6 +63,55 @@ fn accumulate_var<B: PrimBackend>(
     Ok(())
 }
 
+/// Checks forward activations (including leaf inputs/parameters) in topological forward order
+/// when `--detect-anomaly` is enabled.
+fn check_topo_forward_anomalies<B: PrimBackend>(topo: &[Variable<B>]) -> Result<()> {
+    for node_var in topo.iter().rev() {
+        let gnode = node_var
+            .inner
+            .grad_fn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let (op_name, stage) = match gnode {
+            Some(ref gn) => (gn.op_name, "forward"),
+            None if node_var.requires_grad() => ("leaf_param", "forward_input"),
+            None => ("leaf_input", "forward_input"),
+        };
+        crate::anomaly::check_tensor_finite(
+            node_var.data(),
+            op_name,
+            node_var.id().as_u64(),
+            stage,
+            node_var.inner.forward_location,
+        )?;
+    }
+    Ok(())
+}
+
+/// RAII guard ensuring `retain_graph == false` releases all `grad_fn` graph nodes on scope exit
+/// even when backward aborts early with an error (e.g. `AnomalyDetected`).
+struct TopoCleanupGuard<'a, B: Backend> {
+    topo: &'a [Variable<B>],
+    clear_on_drop: bool,
+}
+
+impl<B: Backend> Drop for TopoCleanupGuard<'_, B> {
+    fn drop(&mut self) {
+        if !self.clear_on_drop {
+            return;
+        }
+        for v in self.topo {
+            let mut slot = v
+                .inner
+                .grad_fn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = slot.take();
+        }
+    }
+}
+
 /// Functional reverse-mode differentiation matching `torch.autograd.grad`.
 ///
 /// Computes and returns the sum of gradients of `outputs` with respect to each variable in
@@ -90,6 +139,7 @@ pub fn grad<B: PrimBackend>(
     let run_body = || -> Result<Vec<Option<Variable<B>>>> {
         let mut grad_map: HashMap<VarId, Variable<B>> = HashMap::new();
 
+        let anomaly_on = crate::anomaly::is_anomaly_detection_enabled();
         match grad_outputs {
             Some(gos) => {
                 if gos.len() != outputs.len() {
@@ -106,6 +156,15 @@ pub fn grad<B: PrimBackend>(
                             go.dims(),
                             out.dims()
                         )));
+                    }
+                    if anomaly_on {
+                        crate::anomaly::check_tensor_finite(
+                            go.data(),
+                            "grad_output",
+                            out.id().as_u64(),
+                            "backward",
+                            out.inner.forward_location,
+                        )?;
                     }
                     accumulate_var(&mut grad_map, out.id(), go.clone())?;
                 }
@@ -126,6 +185,9 @@ pub fn grad<B: PrimBackend>(
         }
 
         let topo = build_topo(outputs);
+        if anomaly_on {
+            check_topo_forward_anomalies(&topo)?;
+        }
         for node_var in &topo {
             let Some(mut g_out) = grad_map.get(&node_var.id()).cloned() else {
                 continue;
@@ -139,6 +201,15 @@ pub fn grad<B: PrimBackend>(
                 .clone();
             if let Some(hook) = hook_opt {
                 let hooked_t = hook(g_out.data())?;
+                if anomaly_on {
+                    crate::anomaly::check_tensor_finite(
+                        &hooked_t,
+                        "grad_hook",
+                        node_var.id().as_u64(),
+                        "backward",
+                        node_var.inner.forward_location,
+                    )?;
+                }
                 g_out = Variable::new(hooked_t, g_out.requires_grad());
                 grad_map.insert(node_var.id(), g_out.clone());
             }
@@ -163,7 +234,27 @@ pub fn grad<B: PrimBackend>(
                     if inp.requires_grad()
                         && let Some(ig) = ig_opt
                     {
+                        if anomaly_on {
+                            crate::anomaly::check_tensor_finite(
+                                ig.data(),
+                                gnode.op_name,
+                                node_var.id().as_u64(),
+                                "backward",
+                                node_var.inner.forward_location,
+                            )?;
+                        }
                         accumulate_var(&mut grad_map, inp.id(), ig)?;
+                        if anomaly_on
+                            && let Some(acc) = grad_map.get(&inp.id())
+                        {
+                            crate::anomaly::check_tensor_finite(
+                                acc.data(),
+                                gnode.op_name,
+                                inp.id().as_u64(),
+                                "backward_accumulate",
+                                node_var.inner.forward_location,
+                            )?;
+                        }
                     }
                 }
             }
@@ -282,9 +373,24 @@ impl<B: PrimBackend> Variable<B> {
             )));
         }
         no_grad(|| -> Result<()> {
+            let anomaly_on = crate::anomaly::is_anomaly_detection_enabled();
+            let topo = build_topo(&[self]);
+            let _cleanup = TopoCleanupGuard {
+                topo: &topo,
+                clear_on_drop: !retain_graph,
+            };
+            if anomaly_on {
+                crate::anomaly::check_tensor_finite(
+                    &grad_output,
+                    "grad_output",
+                    self.id().as_u64(),
+                    "backward",
+                    self.inner.forward_location,
+                )?;
+                check_topo_forward_anomalies(&topo)?;
+            }
             let mut grad_map: HashMap<VarId, Variable<B>> = HashMap::new();
             grad_map.insert(self.id(), Variable::constant(grad_output));
-            let topo = build_topo(&[self]);
 
             for node_var in &topo {
                 let Some(mut g_out) = grad_map.remove(&node_var.id()) else {
@@ -298,6 +404,15 @@ impl<B: PrimBackend> Variable<B> {
                     .clone();
                 if let Some(hook) = hook_opt {
                     let hooked = hook(g_out.data())?;
+                    if anomaly_on {
+                        crate::anomaly::check_tensor_finite(
+                            &hooked,
+                            "grad_hook",
+                            node_var.id().as_u64(),
+                            "backward",
+                            node_var.inner.forward_location,
+                        )?;
+                    }
                     g_out = Variable::constant(hooked);
                 }
 
@@ -309,10 +424,20 @@ impl<B: PrimBackend> Variable<B> {
                         .grad
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *slot = match slot.take() {
-                        Some(prev) => Some(prev.add(g_out.data())?),
-                        None => Some(g_out.data().clone()),
+                    let updated = match slot.take() {
+                        Some(prev) => prev.add(g_out.data())?,
+                        None => g_out.data().clone(),
                     };
+                    if anomaly_on {
+                        crate::anomaly::check_tensor_finite(
+                            &updated,
+                            "grad_accumulate",
+                            node_var.id().as_u64(),
+                            "backward_accumulate",
+                            node_var.inner.forward_location,
+                        )?;
+                    }
+                    *slot = Some(updated);
                 }
 
                 let gnode = {
@@ -329,11 +454,39 @@ impl<B: PrimBackend> Variable<B> {
                 };
                 if let Some(ref gnode) = gnode {
                     let in_grads = (gnode.backward_fn)(&g_out)?;
+                    if in_grads.len() != gnode.inputs.len() {
+                        return Err(AutogradError::InvalidGrad(format!(
+                            "op `{}` backward returned {} grads for {} inputs",
+                            gnode.op_name,
+                            in_grads.len(),
+                            gnode.inputs.len()
+                        )));
+                    }
                     for (inp, ig_opt) in gnode.inputs.iter().zip(in_grads) {
                         if inp.requires_grad()
                             && let Some(ig) = ig_opt
                         {
+                            if anomaly_on {
+                                crate::anomaly::check_tensor_finite(
+                                    ig.data(),
+                                    gnode.op_name,
+                                    node_var.id().as_u64(),
+                                    "backward",
+                                    node_var.inner.forward_location,
+                                )?;
+                            }
                             accumulate_var(&mut grad_map, inp.id(), ig)?;
+                            if anomaly_on
+                                && let Some(acc) = grad_map.get(&inp.id())
+                            {
+                                crate::anomaly::check_tensor_finite(
+                                    acc.data(),
+                                    gnode.op_name,
+                                    inp.id().as_u64(),
+                                    "backward_accumulate",
+                                    node_var.inner.forward_location,
+                                )?;
+                            }
                         }
                     }
                 }
