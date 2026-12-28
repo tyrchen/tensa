@@ -344,8 +344,12 @@ fn test_import_rejects_bad_reshape_specs_and_missing_node_args() -> Result<()> {
 }
 
 #[test]
-fn test_import_overload_normalization_matrix_all_44_supported_ops() {
-    assert_eq!(SUPPORTED_ATEN_OPS.len(), 44);
+fn test_import_overload_normalization_matrix_all_supported_ops() {
+    assert!(
+        SUPPORTED_ATEN_OPS.len() >= 120,
+        "expected >= 120 supported ATen ops, got {}",
+        SUPPORTED_ATEN_OPS.len()
+    );
     for &op in SUPPORTED_ATEN_OPS {
         for suffix in ["", ".default", ".Tensor", ".Scalar", ".int", ".out"] {
             let decorated = format!("  {op}{suffix}  ");

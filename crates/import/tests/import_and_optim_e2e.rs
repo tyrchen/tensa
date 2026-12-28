@@ -1155,7 +1155,12 @@ fn e2e_import_mlp_residual_skip_forward_parity_and_training() -> Result<()> {
                 vec![nref("h1s"), nref("ln_w"), nref("ln_b")],
                 BTreeMap::from([("eps".to_owned(), AttrValue::Float(1e-5))]),
             ),
-            node("h1g", "aten.gelu.default", vec![nref("h1n")]),
+            node_attrs(
+                "h1g",
+                "aten.gelu.default",
+                vec![nref("h1n")],
+                BTreeMap::from([("approximate".to_owned(), AttrValue::Str("tanh".to_owned()))]),
+            ),
             node(
                 "h2",
                 "aten.linear.default",

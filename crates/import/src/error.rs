@@ -41,4 +41,8 @@ pub enum ImportError {
     /// Module state-dict / Safetensors error.
     #[error("nn error: {0}")]
     Nn(#[from] tensa_nn::NnError),
+
+    /// Graph IR / JIT compilation error.
+    #[error("graph error: {0}")]
+    Graph(#[from] tensa_graph::GraphError),
 }

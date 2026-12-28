@@ -2878,7 +2878,7 @@ fn rt_max_pool2d_conv2d_grouped_dilated_train_reimport() -> TestResult {
             node(
                 "mean_hw",
                 "aten.mean",
-                vec![nref("mp"), NodeArg::IntList(vec![2, 2])],
+                vec![nref("mp"), NodeArg::IntList(vec![2, 3])],
             ),
             node_attrs(
                 "out",

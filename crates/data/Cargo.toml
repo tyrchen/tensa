@@ -23,14 +23,20 @@ flume.workspace = true
 hound.workspace = true
 image.workspace = true
 lance = { workspace = true, optional = true }
+parquet.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+symphonia.workspace = true
+tensa-core.workspace = true
+tensa-tensor.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow.workspace = true
 tempfile.workspace = true
+tensa-cpu.workspace = true
 
 [lints]
 workspace = true
