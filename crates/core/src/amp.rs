@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -92,6 +92,22 @@ pub fn bump_autocast_epoch() -> AutocastEpoch {
 
 thread_local! {
     static AUTOCAST_POLICY: Cell<AutocastPolicy> = const { Cell::new(AutocastPolicy::Off) };
+    static AUTOCAST_EXIT_HOOKS: RefCell<Vec<fn()>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Registers an idempotent thread-local cleanup hook invoked whenever the outermost
+/// [`AutocastGuard`] exits back to [`AutocastPolicy::Off`] (including panic unwinds).
+///
+/// Higher crates (such as `tensa-autograd`) use this to release thread-local weight-cast buffer
+/// caches so zero GPU/Metal/CUDA allocations remain pinned after an autocast scope finishes.
+pub fn register_autocast_exit_hook(hook: fn()) {
+    AUTOCAST_EXIT_HOOKS.with(|cell| {
+        let mut hooks = cell.borrow_mut();
+        let addr = hook as usize;
+        if !hooks.iter().any(|&h| (h as usize) == addr) {
+            hooks.push(hook);
+        }
+    });
 }
 
 /// Returns the calling thread's active [`AutocastPolicy`].
@@ -120,6 +136,12 @@ impl AutocastGuard {
 impl Drop for AutocastGuard {
     fn drop(&mut self) {
         AUTOCAST_POLICY.with(|c| c.set(self.prev));
+        if self.prev == AutocastPolicy::Off {
+            let hooks: Vec<fn()> = AUTOCAST_EXIT_HOOKS.with(|cell| cell.borrow().clone());
+            for hook in hooks {
+                hook();
+            }
+        }
     }
 }
 

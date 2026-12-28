@@ -20,6 +20,17 @@ impl<B: PrimBackend> Variable<B> {
     /// # Errors
     /// Propagates shape/execution errors.
     pub fn matmul_transposed(&self, rhs: &Self, trans_a: bool, trans_b: bool) -> Result<Self> {
+        if let Some(target) = crate::amp::autocast_compute_dtype()
+            && (self.dtype() == tensa_core::DType::F32 || rhs.dtype() == tensa_core::DType::F32)
+        {
+            let lhs_c = crate::amp::autocast_var(self, target)?;
+            let rhs_c = crate::amp::autocast_var(rhs, target)?;
+            return lhs_c.matmul_transposed_inner(&rhs_c, trans_a, trans_b);
+        }
+        self.matmul_transposed_inner(rhs, trans_a, trans_b)
+    }
+
+    fn matmul_transposed_inner(&self, rhs: &Self, trans_a: bool, trans_b: bool) -> Result<Self> {
         let out = self
             .data()
             .matmul_transposed(rhs.data(), trans_a, trans_b)?;
@@ -105,6 +116,22 @@ impl<B: PrimBackend> Variable<B> {
     /// # Errors
     /// Propagates shape/execution errors.
     pub fn linear(&self, weight: &Self, bias: Option<&Self>) -> Result<Self> {
+        if let Some(target) = crate::amp::autocast_compute_dtype()
+            && (self.dtype() == tensa_core::DType::F32
+                || weight.dtype() == tensa_core::DType::F32
+                || bias.is_some_and(|b| b.dtype() == tensa_core::DType::F32))
+        {
+            let x_c = crate::amp::autocast_var(self, target)?;
+            let w_c = crate::amp::autocast_var(weight, target)?;
+            let b_c = bias
+                .map(|b| crate::amp::autocast_var(b, target))
+                .transpose()?;
+            return x_c.linear_inner(&w_c, b_c.as_ref());
+        }
+        self.linear_inner(weight, bias)
+    }
+
+    fn linear_inner(&self, weight: &Self, bias: Option<&Self>) -> Result<Self> {
         let rank = self.rank();
         if rank >= 2 && weight.rank() == 2 {
             let k = self.dims()[rank - 1];

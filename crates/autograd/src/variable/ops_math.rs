@@ -704,29 +704,12 @@ impl<B: PrimBackend> Variable<B> {
             let orig_dims = self.dims().to_vec();
             let orig_dtype = self.dtype();
             Arc::new(GradNode::new("gather", vec![self.clone()], move |g| {
-                let outer: usize = orig_dims[..ax].iter().product();
-                let src_dim = orig_dims[ax];
-                let idx_dim = idx.dims()[ax];
-                let inner: usize = orig_dims[ax + 1..].iter().product();
-                let idx_v = idx.to_vec_i32()?;
-                let g_v = g.data().to_vec_f32()?;
-                let mut dst = vec![0.0_f32; outer * src_dim * inner];
-                for o in 0..outer {
-                    for k in 0..idx_dim {
-                        for i in 0..inner {
-                            let pos = (o * idx_dim + k) * inner + i;
-                            let d_idx = idx_v[pos];
-                            if d_idx >= 0 && (d_idx as usize) < src_dim {
-                                dst[(o * src_dim + d_idx as usize) * inner + i] += g_v[pos];
-                            }
-                        }
-                    }
-                }
-                let t = Tensor::from_slice_f32(g.device(), &dst, orig_dims.clone())?;
+                let zeros = Tensor::zeros(g.device(), orig_dims.clone(), DType::F32)?;
+                let scattered = zeros.scatter_add_nd(ax as i32, &idx, g.data())?;
                 let t = if orig_dtype == DType::F32 {
-                    t
+                    scattered
                 } else {
-                    t.to_dtype(orig_dtype)?
+                    scattered.to_dtype(orig_dtype)?
                 };
                 Ok(vec![Some(Self::constant(t))])
             }))

@@ -401,6 +401,7 @@ impl<B: Backend> QueuedPrim<B> {
                 on_read(id(mod_all));
                 on_write(id(out));
             }
+            Self::Ext(ext_op) => ext_op.visit_hazards(on_read, on_write),
         }
     }
 
@@ -624,6 +625,7 @@ impl<B: Backend> QueuedPrim<B> {
                 out,
                 ..
             } => hit(res) + hit(x) + hit(mod_all) + hit(out),
+            Self::Ext(ext_op) => ext_op.count_storage_refs(target_id),
         }
     }
 }

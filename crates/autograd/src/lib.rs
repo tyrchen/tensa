@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adaln;
+pub mod amp;
 pub mod audio;
 pub mod context;
 pub mod conv_pool;
@@ -16,6 +17,7 @@ pub mod qat;
 pub mod variable;
 
 pub use adaln::{adaln_modulate, gate_residual_add, mish, rope_interleaved_bshd, sdpa_bshd};
+pub use amp::{autocast_compute_dtype, autocast_var, cached_autocast_tensor, clear_autocast_cache};
 pub use audio::{
     FusedAdaIn1dFn, FusedAdaIn1dLeakyReluFn, FusedSnake1dFn, FusedStftFn, MelSpecConfig, adain1d,
     mel_spectrogram, multi_res_stft_loss, snake1d,
@@ -37,4 +39,5 @@ pub use norm_seq::{
     spectral_norm, stft_diff, swiglu, weight_norm,
 };
 pub use qat::{FusedGroupQatSteFn, fake_quantize_group_ste, fake_quantize_ste};
+pub use tensa_ops::QatScheme;
 pub use variable::{GradHook, GradNode, VarId, Variable, grad, unbroadcast_var};

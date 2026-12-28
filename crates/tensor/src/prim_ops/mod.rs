@@ -3,11 +3,14 @@
 #![forbid(unsafe_code)]
 
 mod adamw_foreach;
+mod cpu_ext;
 mod cpu_fused;
 mod cpu_kernels;
 mod cpu_matmul_conv;
 mod cpu_rope_conv;
 mod dispatch;
+pub(crate) mod ext;
+pub(crate) mod ext_params;
 mod fused;
 mod fused_sdpa;
 mod hazards;
@@ -44,6 +47,10 @@ pub const TENSA_TENSOR_CUDA_BUNDLE: tensa_core::CudaSourceBundle = tensa_core::C
     sources: &[
         ("prim_ops.cu", include_str!("../../cuda/prim_ops.cu")),
         ("fused_ops.cu", include_str!("../../cuda/fused_ops.cu")),
+        (
+            "prim_ops_ext.cu",
+            include_str!("../../cuda/prim_ops_ext.cu"),
+        ),
     ],
 };
 
@@ -226,6 +233,7 @@ pub struct PrimOps<B: Backend> {
     pub(crate) im2col_2d_f32: B::Kernel,
     pub(crate) col2im_2d_f32: B::Kernel,
     pub(crate) fused: FusedOps<B>,
+    pub(crate) ext: ext::ExtPrimOps<B>,
 }
 
 /// Owned queued GPU primitive command retaining `Arc<PooledBuffer<B>>` references until the
@@ -648,6 +656,7 @@ pub(crate) enum QueuedPrim<B: Backend> {
         y: Arc<PooledBuffer<B>>,
         params: GroupedConv1dParams,
     },
+    Ext(ext::ExtQueuedPrim<B>),
 }
 
 /// Backend extension trait loading [`PrimOps`] and shared `tensa-ops` [`tensa_ops::TrainBackend`]

@@ -41,10 +41,32 @@ pub fn mha_qkv_sdpa<B: PrimBackend>(
     num_heads: usize,
     is_causal: bool,
 ) -> Result<Variable<B>> {
-    if x.rank() != 3 || x.dtype() != DType::F32 {
+    if x.rank() != 3 {
         return Err(AutogradError::InvalidGrad(
-            "mha_qkv_sdpa expects 3D F32 [B, S, D] input".to_owned(),
+            "mha_qkv_sdpa expects 3D [B, S, D] input".to_owned(),
         ));
+    }
+    if x.dtype() != DType::F32 {
+        let orig = x.dtype();
+        let x32 = x.to_dtype(DType::F32)?;
+        let wq32 = w_q.to_dtype(DType::F32)?;
+        let wk32 = w_k.to_dtype(DType::F32)?;
+        let wv32 = w_v.to_dtype(DType::F32)?;
+        let bq32 = b_q.map(|b| b.to_dtype(DType::F32)).transpose()?;
+        let bk32 = b_k.map(|b| b.to_dtype(DType::F32)).transpose()?;
+        let bv32 = b_v.map(|b| b.to_dtype(DType::F32)).transpose()?;
+        let out32 = mha_qkv_sdpa(
+            &x32,
+            &wq32,
+            bq32.as_ref(),
+            &wk32,
+            bk32.as_ref(),
+            &wv32,
+            bv32.as_ref(),
+            num_heads,
+            is_causal,
+        )?;
+        return out32.to_dtype(orig);
     }
     let (b, s, d_model) = (x.dims()[0], x.dims()[1], x.dims()[2]);
     let head_dim = d_model / num_heads;

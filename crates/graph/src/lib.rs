@@ -18,7 +18,7 @@ pub use amp::{
     AmpOpClass, AutocastEpoch, AutocastGuard, AutocastPolicy, Fp8DelayedScaler, GradScaler,
     autocast, bump_autocast_epoch, current_autocast, current_autocast_epoch,
 };
-pub use checkpoint::{LayerCost, RematBudgetPlanner, RematPlan, checkpoint};
+pub use checkpoint::{LayerCost, RematBudgetPlanner, RematPlan, checkpoint, checkpoint_multi};
 pub use codegen::{CpuFusedProgram, FusedUniforms, emit_cuda_source, emit_metal_msl};
 pub use error::{GraphError, Result};
 pub use fusion::{

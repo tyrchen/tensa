@@ -16,6 +16,7 @@
 mod adamw_foreach;
 mod creation;
 mod device;
+mod ext_ops;
 mod fused_ops;
 mod fused_rope_conv;
 mod io;

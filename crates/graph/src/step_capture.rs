@@ -130,6 +130,7 @@ impl<B: PrimBackend> StepRunner<B> {
         }
 
         optim_step(&grads)?;
+        crate::amp::bump_autocast_epoch();
         self.scaler.update(false);
 
         Ok(StepTelemetry {

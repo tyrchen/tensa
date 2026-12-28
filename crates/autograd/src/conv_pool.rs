@@ -8,7 +8,8 @@
 
 use std::sync::Arc;
 
-use tensa_tensor::{PrimBackend, Tensor};
+use tensa_core::DType;
+use tensa_tensor::PrimBackend;
 
 use crate::{
     context::is_grad_enabled,
@@ -110,140 +111,43 @@ pub(crate) fn conv_out_len(
     Ok((padded - eff_k) / stride + 1)
 }
 
-/// Generic im2col / col2im backed N-D convolution helper (handles 1D/2D/3D uniformly with full
-/// `stride`, `padding`, `dilation`, `groups`, and hardware GEMM).
-#[allow(clippy::too_many_arguments)]
-fn im2col_nd(
-    x: &[f32],
-    batch: usize,
-    c_in: usize,
-    in_spatial: &[usize],
-    k_spatial: &[usize],
-    out_spatial: &[usize],
-    stride: &[usize],
-    pad: &[usize],
-    dil: &[usize],
-) -> Vec<f32> {
-    let nd = in_spatial.len();
-    let in_vol: usize = in_spatial.iter().product();
-    let k_vol: usize = k_spatial.iter().product();
-    let out_vol: usize = out_spatial.iter().product();
-    let col_rows = c_in * k_vol;
-    let mut cols = vec![0.0_f32; batch * col_rows * out_vol];
-
-    let mut in_strides = vec![1_usize; nd];
-    for d in (0..nd.saturating_sub(1)).rev() {
-        in_strides[d] = in_strides[d + 1] * in_spatial[d + 1];
+/// Pads 1D/2D/3D spatial dimensions to `(D, H, W)` for zero-sync GPU `im2col_3d`/`col2im_3d`.
+fn pad_spatial_3d(s: &[usize], default: usize) -> (usize, usize, usize) {
+    match s {
+        [w] => (default, default, *w),
+        [h, w] => (default, *h, *w),
+        [d, h, w] => (*d, *h, *w),
+        _ => (default, default, default),
     }
-
-    let mut out_coords = vec![0_usize; nd];
-    let mut k_coords = vec![0_usize; nd];
-    for b in 0..batch {
-        let x_b = b * c_in * in_vol;
-        let c_b = b * col_rows * out_vol;
-        for c in 0..c_in {
-            let x_bc = x_b + c * in_vol;
-            for kf in 0..k_vol {
-                let mut rem = kf;
-                for d in (0..nd).rev() {
-                    k_coords[d] = rem % k_spatial[d];
-                    rem /= k_spatial[d];
-                }
-                let col_row_base = c_b + (c * k_vol + kf) * out_vol;
-                for of in 0..out_vol {
-                    let mut rem = of;
-                    for d in (0..nd).rev() {
-                        out_coords[d] = rem % out_spatial[d];
-                        rem /= out_spatial[d];
-                    }
-                    let mut in_off = 0_usize;
-                    let mut valid = true;
-                    for d in 0..nd {
-                        let pos = (out_coords[d] * stride[d] + k_coords[d] * dil[d]) as isize
-                            - (pad[d] as isize);
-                        if pos < 0 || (pos as usize) >= in_spatial[d] {
-                            valid = false;
-                            break;
-                        }
-                        in_off += (pos as usize) * in_strides[d];
-                    }
-                    if valid {
-                        cols[col_row_base + of] = x[x_bc + in_off];
-                    }
-                }
-            }
-        }
-    }
-    cols
-}
-
-#[allow(clippy::too_many_arguments)]
-fn col2im_nd(
-    cols: &[f32],
-    batch: usize,
-    c_in: usize,
-    in_spatial: &[usize],
-    k_spatial: &[usize],
-    out_spatial: &[usize],
-    stride: &[usize],
-    pad: &[usize],
-    dil: &[usize],
-) -> Vec<f32> {
-    let nd = in_spatial.len();
-    let in_vol: usize = in_spatial.iter().product();
-    let k_vol: usize = k_spatial.iter().product();
-    let out_vol: usize = out_spatial.iter().product();
-    let col_rows = c_in * k_vol;
-    let mut dx = vec![0.0_f32; batch * c_in * in_vol];
-
-    let mut in_strides = vec![1_usize; nd];
-    for d in (0..nd.saturating_sub(1)).rev() {
-        in_strides[d] = in_strides[d + 1] * in_spatial[d + 1];
-    }
-
-    let mut out_coords = vec![0_usize; nd];
-    let mut k_coords = vec![0_usize; nd];
-    for b in 0..batch {
-        let x_b = b * c_in * in_vol;
-        let c_b = b * col_rows * out_vol;
-        for c in 0..c_in {
-            let x_bc = x_b + c * in_vol;
-            for kf in 0..k_vol {
-                let mut rem = kf;
-                for d in (0..nd).rev() {
-                    k_coords[d] = rem % k_spatial[d];
-                    rem /= k_spatial[d];
-                }
-                let col_row_base = c_b + (c * k_vol + kf) * out_vol;
-                for of in 0..out_vol {
-                    let mut rem = of;
-                    for d in (0..nd).rev() {
-                        out_coords[d] = rem % out_spatial[d];
-                        rem /= out_spatial[d];
-                    }
-                    let mut in_off = 0_usize;
-                    let mut valid = true;
-                    for d in 0..nd {
-                        let pos = (out_coords[d] * stride[d] + k_coords[d] * dil[d]) as isize
-                            - (pad[d] as isize);
-                        if pos < 0 || (pos as usize) >= in_spatial[d] {
-                            valid = false;
-                            break;
-                        }
-                        in_off += (pos as usize) * in_strides[d];
-                    }
-                    if valid {
-                        dx[x_bc + in_off] += cols[col_row_base + of];
-                    }
-                }
-            }
-        }
-    }
-    dx
 }
 
 #[allow(clippy::too_many_arguments)]
 fn conv_nd_impl<B: PrimBackend>(
+    op_name: &'static str,
+    x: &Variable<B>,
+    weight: &Variable<B>,
+    bias: Option<&Variable<B>>,
+    stride: Vec<usize>,
+    pad: Vec<usize>,
+    dil: Vec<usize>,
+    groups: usize,
+) -> Result<Variable<B>> {
+    if let Some(target) = crate::amp::autocast_compute_dtype()
+        && x.dtype() == DType::F32
+        && weight.dtype() == DType::F32
+    {
+        let xc = crate::amp::autocast_var(x, target)?;
+        let wc = crate::amp::autocast_var(weight, target)?;
+        let bc = bias
+            .map(|b| crate::amp::autocast_var(b, target))
+            .transpose()?;
+        return conv_nd_inner(op_name, &xc, &wc, bc.as_ref(), stride, pad, dil, groups);
+    }
+    conv_nd_inner(op_name, x, weight, bias, stride, pad, dil, groups)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn conv_nd_inner<B: PrimBackend>(
     op_name: &'static str,
     x: &Variable<B>,
     weight: &Variable<B>,
@@ -290,7 +194,7 @@ fn conv_nd_impl<B: PrimBackend>(
     }
     let k_vol: usize = k_spatial.iter().product();
     let out_vol: usize = out_spatial.iter().product();
-    let dev = x.device();
+    let _dev = x.device();
 
     // Fast path 1: non-overlapping PatchEmbed (`groups == 1, pad == 0, dil == 1, stride == k`)
     // via zero-sync reshape/permute + single 2D GEMM (DiT / ViT).
@@ -426,22 +330,20 @@ fn conv_nd_impl<B: PrimBackend>(
         return Ok(Variable::from_op(y, gnode));
     }
 
-    // General fallback (3D conv and grouped conv): im2col + hardware batched GEMM over (batch,
-    // groups)
-    let x_host = x.data().to_vec_f32()?;
-    let col_vec = im2col_nd(
-        &x_host,
-        batch,
-        c_in,
-        &in_spatial,
-        &k_spatial,
-        &out_spatial,
-        &stride,
-        &pad,
-        &dil,
-    );
-    let col_t =
-        Tensor::from_slice_f32(dev, &col_vec, [batch, groups, c_in_per_g * k_vol, out_vol])?;
+    // Zero-sync GPU general path (3D conv and grouped conv): im2col_3d + hardware batched GEMM
+    let in_dhw = pad_spatial_3d(&in_spatial, 1);
+    let k_dhw = pad_spatial_3d(&k_spatial, 1);
+    let out_dhw = pad_spatial_3d(&out_spatial, 1);
+    let s_dhw = pad_spatial_3d(&stride, 1);
+    let p_dhw = pad_spatial_3d(&pad, 0);
+    let d_dhw = pad_spatial_3d(&dil, 1);
+
+    let x_5d = x
+        .data()
+        .reshape([batch, c_in, in_dhw.0, in_dhw.1, in_dhw.2])?;
+    let col_t = x_5d
+        .im2col_3d(in_dhw, k_dhw, out_dhw, s_dhw, p_dhw, d_dhw)?
+        .reshape([batch, groups, c_in_per_g * k_vol, out_vol])?;
     let w_4d = weight
         .data()
         .reshape([1, groups, c_out_per_g, c_in_per_g * k_vol])?;
@@ -478,24 +380,15 @@ fn conv_nd_impl<B: PrimBackend>(
                 .reshape([batch, groups, c_out_per_g, out_vol])?;
             let gx = if x_req {
                 // d_col = W^T @ dY : [batch, groups, c_in_per_g * k_vol, out_vol]
-                let d_col = w_4d_saved.matmul_transposed(&g4, true, false)?;
-                let d_col_h = d_col.to_vec_f32()?;
-                let dx_h = col2im_nd(
-                    &d_col_h,
+                let d_col = w_4d_saved.matmul_transposed(&g4, true, false)?.reshape([
                     batch,
-                    c_in,
-                    &in_spatial,
-                    &k_spatial,
-                    &out_spatial,
-                    &stride,
-                    &pad,
-                    &dil,
-                );
-                Some(Variable::constant(Tensor::from_slice_f32(
-                    g_out.device(),
-                    &dx_h,
-                    x_dims.clone(),
-                )?))
+                    c_in * k_vol,
+                    out_vol,
+                ])?;
+                let dx = d_col
+                    .col2im_3d(batch, c_in, in_dhw, k_dhw, out_dhw, s_dhw, p_dhw, d_dhw)?
+                    .reshape(x_dims.clone())?;
+                Some(Variable::constant(dx))
             } else {
                 None
             };
@@ -714,6 +607,42 @@ fn conv_transpose_nd_impl<B: PrimBackend>(
     dil: Vec<usize>,
     groups: usize,
 ) -> Result<Variable<B>> {
+    if let Some(target) = crate::amp::autocast_compute_dtype()
+        && x.dtype() == DType::F32
+        && weight.dtype() == DType::F32
+    {
+        let xc = crate::amp::autocast_var(x, target)?;
+        let wc = crate::amp::autocast_var(weight, target)?;
+        let bc = bias
+            .map(|b| crate::amp::autocast_var(b, target))
+            .transpose()?;
+        return conv_transpose_nd_inner(
+            op_name,
+            &xc,
+            &wc,
+            bc.as_ref(),
+            stride,
+            pad,
+            out_pad,
+            dil,
+            groups,
+        );
+    }
+    conv_transpose_nd_inner(op_name, x, weight, bias, stride, pad, out_pad, dil, groups)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn conv_transpose_nd_inner<B: PrimBackend>(
+    op_name: &'static str,
+    x: &Variable<B>,
+    weight: &Variable<B>,
+    bias: Option<&Variable<B>>,
+    stride: Vec<usize>,
+    pad: Vec<usize>,
+    out_pad: Vec<usize>,
+    dil: Vec<usize>,
+    groups: usize,
+) -> Result<Variable<B>> {
     let nd = stride.len();
     if x.rank() != nd + 2 || weight.rank() != nd + 2 {
         return Err(AutogradError::InvalidGrad(format!(
@@ -746,31 +675,30 @@ fn conv_transpose_nd_impl<B: PrimBackend>(
     let in_vol: usize = in_spatial.iter().product();
     let k_vol: usize = k_spatial.iter().product();
     let out_vol: usize = out_spatial.iter().product();
-    let dev = x.device();
+    let _dev = x.device();
 
-    // Forward: col = W^T @ X -> col2im into out_spatial
+    // Zero-sync GPU forward: col = W^T @ X -> col2im_3d into out_spatial
+    let out_dhw = pad_spatial_3d(&out_spatial, 1);
+    let k_dhw = pad_spatial_3d(&k_spatial, 1);
+    let in_dhw = pad_spatial_3d(&in_spatial, 1);
+    let s_dhw = pad_spatial_3d(&stride, 1);
+    let p_dhw = pad_spatial_3d(&pad, 0);
+    let d_dhw = pad_spatial_3d(&dil, 1);
+
     let w_4d = weight
         .data()
         .reshape([1, groups, c_in_per_g, c_out_per_g * k_vol])?;
     let x_4d = x.data().reshape([batch, groups, c_in_per_g, in_vol])?;
-    let col = w_4d.matmul_transposed(&x_4d, true, false)?; // [batch, groups, c_out_per_g * k_vol, in_vol]
-    let col_h = col.to_vec_f32()?;
-    let y_h = col2im_nd(
-        &col_h,
-        batch,
-        c_out,
-        &out_spatial,
-        &k_spatial,
-        &in_spatial,
-        &stride,
-        &pad,
-        &dil,
-    );
+    let col =
+        w_4d.matmul_transposed(&x_4d, true, false)?
+            .reshape([batch, c_out * k_vol, in_vol])?;
     let mut out_dims = Vec::with_capacity(nd + 2);
     out_dims.push(batch);
     out_dims.push(c_out);
     out_dims.extend_from_slice(&out_spatial);
-    let mut y = Tensor::from_slice_f32(dev, &y_h, out_dims)?;
+    let mut y = col
+        .col2im_3d(batch, c_out, out_dhw, k_dhw, in_dhw, s_dhw, p_dhw, d_dhw)?
+        .reshape(out_dims)?;
     if let Some(b) = bias {
         let mut b_shape = vec![1_usize; nd + 2];
         b_shape[1] = c_out;
@@ -790,24 +718,12 @@ fn conv_transpose_nd_impl<B: PrimBackend>(
         let x_dims = x.dims().to_vec();
         let w_dims = weight.dims().to_vec();
         Arc::new(GradNode::new(op_name, inputs_vec, move |g_out| {
-            let g_h = g_out.data().to_vec_f32()?;
-            // im2col(dY) has shape [batch, groups, c_out_per_g * k_vol, in_vol]
-            let g_col_h = im2col_nd(
-                &g_h,
-                batch,
-                c_out,
-                &out_spatial,
-                &k_spatial,
-                &in_spatial,
-                &stride,
-                &pad,
-                &dil,
-            );
-            let g_col = Tensor::from_slice_f32(
-                g_out.device(),
-                &g_col_h,
-                [batch, groups, c_out_per_g * k_vol, in_vol],
-            )?;
+            let g_5d = g_out
+                .data()
+                .reshape([batch, c_out, out_dhw.0, out_dhw.1, out_dhw.2])?;
+            let g_col = g_5d
+                .im2col_3d(out_dhw, k_dhw, in_dhw, s_dhw, p_dhw, d_dhw)?
+                .reshape([batch, groups, c_out_per_g * k_vol, in_vol])?;
             let gx = if x_req {
                 // dX = W @ g_col
                 let dx = w_4d.matmul(&g_col)?.reshape(x_dims.clone())?;

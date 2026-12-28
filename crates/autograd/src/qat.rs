@@ -8,7 +8,7 @@
 
 use std::{fmt, sync::Arc};
 
-use tensa_core::{Backend, CommandList, DType, DeviceBuffer};
+use tensa_core::{Backend, DType};
 use tensa_ops::{QatScheme, SharedQatOps, TrainBackend, qat_clip_mask_words};
 use tensa_tensor::{Layout, PrimBackend, Tensor};
 
@@ -140,35 +140,40 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedGroupQatSteFn<B> 
         };
         let mask_t = alloc_qat_tensor(x.device(), &[mask_words], DType::U32)?;
 
-        x.device().flush()?;
-        let backend = x.device().backend();
-        let mut batch = backend.begin_batch()?;
-        match compute_dtype {
-            DType::F32 => self.qat_ops.fake_quantize_group_ste_fwd_f32(
-                &mut batch,
-                x.storage().buffer().view(),
-                out.storage().buffer().view(),
-                mask_t.storage().buffer().view(),
-                total_elems,
-                self.bits,
-                self.group_size,
-                self.scheme,
-                self.clip_grad_outside_range,
-            )?,
-            DType::BF16 => self.qat_ops.fake_quantize_group_ste_fwd_bf16(
-                &mut batch,
-                x.storage().buffer().view(),
-                out.storage().buffer().view(),
-                mask_t.storage().buffer().view(),
-                total_elems,
-                self.bits,
-                self.group_size,
-                self.scheme,
-                self.clip_grad_outside_range,
-            )?,
-            _ => unreachable!("compute_dtype validated above"),
-        }
-        batch.commit_and_wait()?;
+        let qat_ops = Arc::clone(&self.qat_ops);
+        let bits = self.bits;
+        let group_size = self.group_size;
+        let scheme = self.scheme;
+        let clip_grad = self.clip_grad_outside_range;
+        x.device()
+            .enqueue_custom(&[&x], &[&out, &mask_t], move |batch, r, w| {
+                match compute_dtype {
+                    DType::F32 => qat_ops.fake_quantize_group_ste_fwd_f32(
+                        batch,
+                        r[0],
+                        w[0],
+                        w[1],
+                        total_elems,
+                        bits,
+                        group_size,
+                        scheme,
+                        clip_grad,
+                    )?,
+                    DType::BF16 => qat_ops.fake_quantize_group_ste_fwd_bf16(
+                        batch,
+                        r[0],
+                        w[0],
+                        w[1],
+                        total_elems,
+                        bits,
+                        group_size,
+                        scheme,
+                        clip_grad,
+                    )?,
+                    _ => {}
+                }
+                Ok(())
+            })?;
 
         if self.clip_grad_outside_range {
             ctx.save_for_backward(vec![mask_t]);
@@ -218,29 +223,20 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedGroupQatSteFn<B> 
         let count = g.numel();
         let grad_in = alloc_qat_tensor(g.device(), g.dims(), compute_dtype)?;
 
-        g.device().flush()?;
-        let backend = g.device().backend();
-        let mut batch = backend.begin_batch()?;
-        match compute_dtype {
-            DType::F32 => self.qat_ops.fake_quantize_ste_bwd_f32(
-                &mut batch,
-                g.storage().buffer().view(),
-                mask_t.storage().buffer().view(),
-                grad_in.storage().buffer().view(),
-                count,
-                true,
-            )?,
-            DType::BF16 => self.qat_ops.fake_quantize_ste_bwd_bf16(
-                &mut batch,
-                g.storage().buffer().view(),
-                mask_t.storage().buffer().view(),
-                grad_in.storage().buffer().view(),
-                count,
-                true,
-            )?,
-            _ => unreachable!("compute_dtype validated above"),
-        }
-        batch.commit_and_wait()?;
+        let qat_ops = Arc::clone(&self.qat_ops);
+        g.device()
+            .enqueue_custom(&[&g, mask_t], &[&grad_in], move |batch, r, w| {
+                match compute_dtype {
+                    DType::F32 => {
+                        qat_ops.fake_quantize_ste_bwd_f32(batch, r[0], r[1], w[0], count, true)?
+                    }
+                    DType::BF16 => {
+                        qat_ops.fake_quantize_ste_bwd_bf16(batch, r[0], r[1], w[0], count, true)?
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })?;
 
         let out_t = if grad_in.dtype() == orig_dtype {
             grad_in

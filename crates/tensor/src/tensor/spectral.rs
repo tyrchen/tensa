@@ -1,16 +1,26 @@
-//! Spectral transforms: 1D real FFT/iFFT and windowed STFT/iSTFT (`clade:DES-504`).
+//! Zero-sync GPU/CPU spectral transforms: 1D real FFT/iFFT and windowed STFT/iSTFT
+//! (`clade:DES-504`, `clade:DES-545` §2.4, `clade:PLAN-125` PR-3.1).
 #![forbid(unsafe_code)]
 
-use realfft::RealFftPlanner;
-use rustfft::num_complex::Complex;
+use std::sync::Arc;
+
+use tensa_core::DType;
 
 use super::Tensor;
-use crate::error::{Result, TensorError};
+use crate::{
+    error::{Result, TensorError},
+    prim_ops::{
+        PrimBackend, QueuedPrim,
+        ext::{ExtFftParams, ExtQueuedPrim, ExtStftFrameParams},
+        to_u32,
+    },
+};
 
-impl<B: crate::prim_ops::PrimBackend> Tensor<B> {
-    // ---- Spectral ops: rfft, irfft, stft, istft ----
+impl<B: PrimBackend> Tensor<B> {
+    // ---- Spectral ops: rfft, irfft, stft, istft (100% zero-sync GPU/CPU) ----
 
-    /// 1D real-to-complex FFT along the last axis, returning `[..., N/2 + 1, 2]` `(re, im)` pairs.
+    /// 1D real-to-complex FFT along the last axis, returning `[..., N/2 + 1, 2]` `(re, im)` pairs
+    /// with zero D2H host syncs.
     ///
     /// # Errors
     /// Returns [`TensorError::Shape`] if `self.rank() == 0` or last axis is `0`.
@@ -24,32 +34,30 @@ impl<B: crate::prim_ops::PrimBackend> Tensor<B> {
         }
         let rows = self.numel() / n;
         let freq_bins = n / 2 + 1;
-        let src = self.to_vec_f32()?;
-        let mut planner = RealFftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(n);
-        let mut out = vec![0.0_f32; rows * freq_bins * 2];
-        let mut in_buf = vec![0.0_f32; n];
-        let mut spec = fft.make_output_vec();
-        let mut scratch = fft.make_scratch_vec();
-
-        for r in 0..rows {
-            in_buf.copy_from_slice(&src[r * n..(r + 1) * n]);
-            fft.process_with_scratch(&mut in_buf, &mut spec, &mut scratch)
-                .map_err(|e| TensorError::InvalidArg(format!("rfft failed: {e}")))?;
-            let dst_base = r * freq_bins * 2;
-            for (k, c) in spec.iter().enumerate() {
-                out[dst_base + 2 * k] = c.re;
-                out[dst_base + 2 * k + 1] = c.im;
-            }
-        }
+        let src = if self.dtype() == DType::F32 {
+            self.contiguous()?
+        } else {
+            self.to_dtype(DType::F32)?.contiguous()?
+        };
         let mut out_dims = self.dims()[..self.rank() - 1].to_vec();
         out_dims.push(freq_bins);
         out_dims.push(2);
-        Self::from_slice_f32(&self.device, &out, out_dims)
+        let dst = Self::alloc_uninit(&self.device, out_dims, DType::F32)?;
+        self.device.enqueue(QueuedPrim::Ext(ExtQueuedPrim::Rfft1d {
+            src: Arc::clone(&src.storage),
+            dst: Arc::clone(&dst.storage),
+            params: ExtFftParams {
+                rows: to_u32(rows, "rfft rows")?,
+                n: to_u32(n, "rfft n")?,
+                freq_bins: to_u32(freq_bins, "rfft freq_bins")?,
+                _pad: 0,
+            },
+        }))?;
+        Ok(dst)
     }
 
     /// 1D complex-to-real inverse FFT (`[..., N/2 + 1, 2] -> [..., n]`) with `1/n` normalization
-    /// matching PyTorch `torch.fft.irfft`.
+    /// matching PyTorch `torch.fft.irfft` and zero D2H host syncs.
     ///
     /// # Errors
     /// Returns [`TensorError::Shape`] if the trailing axes are not `[freq_bins, 2]`.
@@ -68,39 +76,31 @@ impl<B: crate::prim_ops::PrimBackend> Tensor<B> {
             )));
         }
         let rows = self.numel() / (freq_bins * 2);
-        let src = self.to_vec_f32()?;
-        let mut planner = RealFftPlanner::<f32>::new();
-        let ifft = planner.plan_fft_inverse(out_n);
-        let mut spec = ifft.make_input_vec();
-        let mut time = ifft.make_output_vec();
-        let mut scratch = ifft.make_scratch_vec();
-        let mut out = vec![0.0_f32; rows * out_n];
-        let scale = 1.0_f32 / (out_n as f32);
-
-        for r in 0..rows {
-            let base = r * freq_bins * 2;
-            for k in 0..freq_bins {
-                spec[k] = Complex::new(src[base + 2 * k], src[base + 2 * k + 1]);
-            }
-            // realfft requires DC and Nyquist imaginary components to be exactly zero.
-            spec[0].im = 0.0;
-            if out_n.is_multiple_of(2) {
-                spec[freq_bins - 1].im = 0.0;
-            }
-            ifft.process_with_scratch(&mut spec, &mut time, &mut scratch)
-                .map_err(|e| TensorError::InvalidArg(format!("irfft failed: {e}")))?;
-            let dst_base = r * out_n;
-            for (j, &v) in time.iter().enumerate() {
-                out[dst_base + j] = v * scale;
-            }
-        }
+        let src = if self.dtype() == DType::F32 {
+            self.contiguous()?
+        } else {
+            self.to_dtype(DType::F32)?.contiguous()?
+        };
         let mut out_dims = self.dims()[..self.rank() - 2].to_vec();
         out_dims.push(out_n);
-        Self::from_slice_f32(&self.device, &out, out_dims)
+        let dst = Self::alloc_uninit(&self.device, out_dims, DType::F32)?;
+        self.device
+            .enqueue(QueuedPrim::Ext(ExtQueuedPrim::Irfft1d {
+                src: Arc::clone(&src.storage),
+                dst: Arc::clone(&dst.storage),
+                params: ExtFftParams {
+                    rows: to_u32(rows, "irfft rows")?,
+                    n: to_u32(out_n, "irfft n")?,
+                    freq_bins: to_u32(freq_bins, "irfft freq_bins")?,
+                    _pad: 0,
+                },
+            }))?;
+        Ok(dst)
     }
 
     /// Short-Time Fourier Transform (`[B?, T] -> [B?, frames, n_fft/2 + 1, 2]`) with optional
-    /// Hann windowing (`window = None` uses periodic Hann window of length `n_fft`).
+    /// Hann windowing (`window = None` uses periodic Hann window of length `n_fft`), running
+    /// 100% on GPU/CPU with zero D2H syncs.
     ///
     /// # Errors
     /// Returns [`TensorError::InvalidArg`] on invalid `n_fft` / `hop_length` or input shorter than
@@ -143,39 +143,39 @@ impl<B: crate::prim_ops::PrimBackend> Tensor<B> {
             )));
         }
         let frames = (sig_len - n_fft) / hop_length + 1;
-        let freq_bins = n_fft / 2 + 1;
-        let src = self.to_vec_f32()?;
-        let mut planner = RealFftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(n_fft);
-        let mut in_buf = vec![0.0_f32; n_fft];
-        let mut spec = fft.make_output_vec();
-        let mut scratch = fft.make_scratch_vec();
-        let mut out = vec![0.0_f32; batch * frames * freq_bins * 2];
-
-        for b in 0..batch {
-            let b_off = b * sig_len;
-            for f in 0..frames {
-                let start = b_off + f * hop_length;
-                for j in 0..n_fft {
-                    in_buf[j] = src[start + j] * win[j];
-                }
-                fft.process_with_scratch(&mut in_buf, &mut spec, &mut scratch)
-                    .map_err(|e| TensorError::InvalidArg(format!("stft failed: {e}")))?;
-                let dst_base = (b * frames + f) * freq_bins * 2;
-                for (k, c) in spec.iter().enumerate() {
-                    out[dst_base + 2 * k] = c.re;
-                    out[dst_base + 2 * k + 1] = c.im;
-                }
-            }
-        }
-        if is_1d {
-            Self::from_slice_f32(&self.device, &out, [frames, freq_bins, 2])
+        let src = if self.dtype() == DType::F32 {
+            self.contiguous()?
         } else {
-            Self::from_slice_f32(&self.device, &out, [batch, frames, freq_bins, 2])
+            self.to_dtype(DType::F32)?.contiguous()?
+        };
+        let win_t = Self::from_slice_f32(&self.device, &win, [n_fft])?;
+        let framed = Self::alloc_uninit(&self.device, [batch, frames, n_fft], DType::F32)?;
+        self.device
+            .enqueue(QueuedPrim::Ext(ExtQueuedPrim::StftFrame {
+                sig: Arc::clone(&src.storage),
+                win: Arc::clone(&win_t.storage),
+                frames_out: Arc::clone(&framed.storage),
+                params: ExtStftFrameParams {
+                    batch: to_u32(batch, "stft batch")?,
+                    sig_len: to_u32(sig_len, "stft sig_len")?,
+                    frames: to_u32(frames, "stft frames")?,
+                    n_fft: to_u32(n_fft, "stft n_fft")?,
+                    hop_length: to_u32(hop_length, "stft hop")?,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                },
+            }))?;
+        let spec = framed.rfft()?;
+        if is_1d {
+            spec.squeeze(Some(0))
+        } else {
+            Ok(spec)
         }
     }
 
-    /// Overlap-add inverse STFT (`[B?, frames, n_fft/2 + 1, 2] -> [B?, length]`).
+    /// Overlap-add inverse STFT (`[B?, frames, n_fft/2 + 1, 2] -> [B?, length]`), running 100%
+    /// on GPU/CPU with zero D2H syncs.
     ///
     /// # Errors
     /// Returns [`TensorError::Shape`] or [`TensorError::InvalidArg`] on malformed spectrogram.
@@ -217,13 +217,14 @@ impl<B: crate::prim_ops::PrimBackend> Tensor<B> {
         };
         let full_len = n_fft + (frames.saturating_sub(1)) * hop_length;
         let out_len = length.unwrap_or(full_len);
-        let src = self.to_vec_f32()?;
-        let mut planner = RealFftPlanner::<f32>::new();
-        let ifft = planner.plan_fft_inverse(n_fft);
-        let mut spec = ifft.make_input_vec();
-        let mut time = ifft.make_output_vec();
-        let mut scratch = ifft.make_scratch_vec();
-        let inv_n = 1.0_f32 / (n_fft as f32);
+        let spec_4d = if is_1d {
+            self.unsqueeze(0)?
+        } else {
+            self.clone()
+        };
+        let time_frames = spec_4d.irfft(Some(n_fft))?; // [B, frames, n_fft]
+        let win_t = Self::from_slice_f32(&self.device, &win, [n_fft])?;
+        let sig = time_frames.overlap_add_1d(&win_t, batch, frames, n_fft, hop_length, full_len)?;
 
         let mut win_env = vec![0.0_f32; full_len];
         for f in 0..frames {
@@ -232,37 +233,24 @@ impl<B: crate::prim_ops::PrimBackend> Tensor<B> {
                 win_env[start + j] += win[j] * win[j];
             }
         }
-
-        let mut out = vec![0.0_f32; batch * out_len];
-        let mut sig = vec![0.0_f32; full_len];
-        for b in 0..batch {
-            sig.fill(0.0);
-            for f in 0..frames {
-                let base = (b * frames + f) * freq_bins * 2;
-                for k in 0..freq_bins {
-                    spec[k] = Complex::new(src[base + 2 * k], src[base + 2 * k + 1]);
-                }
-                spec[0].im = 0.0;
-                if n_fft.is_multiple_of(2) {
-                    spec[freq_bins - 1].im = 0.0;
-                }
-                ifft.process_with_scratch(&mut spec, &mut time, &mut scratch)
-                    .map_err(|e| TensorError::InvalidArg(format!("istft failed: {e}")))?;
-                let start = f * hop_length;
-                for j in 0..n_fft {
-                    sig[start + j] += time[j] * inv_n * win[j];
-                }
-            }
-            let copy_len = out_len.min(full_len);
-            for i in 0..copy_len {
-                let denom = win_env[i];
-                out[b * out_len + i] = if denom > 1e-8 { sig[i] / denom } else { sig[i] };
-            }
-        }
-        if is_1d {
-            Self::from_slice_f32(&self.device, &out, [out_len])
+        let inv_env: Vec<f32> = win_env
+            .iter()
+            .map(|&d| if d > 1e-8 { 1.0 / d } else { 1.0 })
+            .collect();
+        let inv_env_t = Self::from_slice_f32(&self.device, &inv_env, [1, full_len])?;
+        let norm = sig.mul(&inv_env_t)?;
+        let out_2d = if out_len == full_len {
+            norm
+        } else if out_len < full_len {
+            norm.narrow(1, 0, out_len)?.contiguous()?
         } else {
-            Self::from_slice_f32(&self.device, &out, [batch, out_len])
+            let pad = Self::zeros(&self.device, [batch, out_len - full_len], DType::F32)?;
+            Self::cat(&[&norm, &pad], 1)?
+        };
+        if is_1d {
+            out_2d.squeeze(Some(0))
+        } else {
+            Ok(out_2d)
         }
     }
 }

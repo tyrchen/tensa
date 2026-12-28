@@ -998,11 +998,11 @@ fn test_adv_safetensors_adversarial_headers_and_corrupt_payloads() -> Result<()>
     fs::write(g_oob.path(), &oob_bytes)?;
     assert!(Tensor::load_safetensors(dev, g_oob.path()).is_err());
 
-    // 5. Unsupported dtype (F64, I64, U8)
+    // 5. Unsupported dtype (F64, I16, U16)
     for (tag, dtype, raw) in [
         ("f64", StDtype::F64, vec![0_u8; 16]),
-        ("i64", StDtype::I64, vec![0_u8; 16]),
-        ("u8", StDtype::U8, vec![0_u8; 2]),
+        ("i16", StDtype::I16, vec![0_u8; 4]),
+        ("u16", StDtype::U16, vec![0_u8; 4]),
     ] {
         let g = TempFileGuard::new(tag);
         let tv = TensorView::new(dtype, vec![2], &raw)?;

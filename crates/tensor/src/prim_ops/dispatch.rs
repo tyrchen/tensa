@@ -83,6 +83,7 @@ impl<B: Backend> PrimOps<B> {
             im2col_2d_f32: lib.kernel("prim_im2col_2d_f32")?,
             col2im_2d_f32: lib.kernel("prim_col2im_2d_f32")?,
             fused: FusedOps::from_library(lib)?,
+            ext: super::ext::ExtPrimOps::from_library(lib)?,
         })
     }
 
@@ -389,6 +390,7 @@ impl<B: Backend> PrimOps<B> {
                 *dh,
                 *dw,
             ),
+            QueuedPrim::Ext(ext_op) => ext_op.encode(&self.ext, cmd),
             other => self.encode_fused_queued(cmd, other),
         }
     }

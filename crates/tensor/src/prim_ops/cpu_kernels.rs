@@ -923,5 +923,6 @@ pub fn build_cpu_prim_library() -> CpuLibrary {
         .register("prim_gather_f32", cpu_gather_f32);
     super::cpu_matmul_conv::register_cpu_matmul_conv_kernels(&mut b);
     super::cpu_fused::register_cpu_fused_kernels(&mut b);
+    super::cpu_ext::register_cpu_ext_kernels(&mut b);
     b.build()
 }

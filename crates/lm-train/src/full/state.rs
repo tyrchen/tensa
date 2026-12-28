@@ -45,6 +45,10 @@ pub struct CausalFullConfig {
     pub qat: Option<QatRecipe>,
     /// Optional ordered glob rules overriding per-module `lr_scale`, `weight_decay`, or `freeze`.
     pub param_groups: Vec<ParamGroupRule>,
+    /// Optional activation VRAM budget in bytes driving selective rematerialization (`None`
+    /// uses default per-layer activation checkpointing).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remat_budget_bytes: Option<usize>,
 }
 
 impl Default for CausalFullConfig {
@@ -61,6 +65,7 @@ impl Default for CausalFullConfig {
             cce_chunk_v: 4096,
             qat: None,
             param_groups: Vec::new(),
+            remat_budget_bytes: None,
         }
     }
 }

@@ -226,19 +226,14 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedRmsNormFn<B> {
         let w_bf16 = w_orig.to_dtype(DType::BF16)?.contiguous()?;
         let y_bf16 = alloc_tensor_buf(x_orig.device(), x_orig.dims(), DType::BF16)?;
 
-        x_orig.device().flush()?;
-        let backend = x_orig.device().backend();
-        let mut batch = backend.begin_batch()?;
-        self.train_ops.rmsnorm_bf16(
-            &mut batch,
-            x_bf16.storage().view()?,
-            w_bf16.storage().view()?,
-            y_bf16.storage().view()?,
-            rows,
-            d,
-            self.eps,
-        )?;
-        batch.commit_and_wait()?;
+        let train_ops = Arc::clone(&self.train_ops);
+        let eps = self.eps;
+        x_orig
+            .device()
+            .enqueue_custom(&[&x_bf16, &w_bf16], &[&y_bf16], move |batch, r, w| {
+                train_ops.rmsnorm_bf16(batch, r[0], r[1], w[0], rows, d, eps)?;
+                Ok(())
+            })?;
 
         ctx.save_for_backward(vec![x_bf16, w_bf16]);
         ctx.push_u64(u64::from(x_orig.dtype() == DType::F32));
@@ -263,48 +258,26 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedRmsNormFn<B> {
         let d = *x_bf16.dims().last().unwrap_or(&0);
         let rows = x_bf16.numel() / d.max(1);
         let dev = x_bf16.device();
-        let backend = dev.backend();
 
         let dy_bf16 = grad_output.data().to_dtype(DType::BF16)?.contiguous()?;
         let dx_bf16 = alloc_tensor_buf(dev, x_bf16.dims(), DType::BF16)?;
         let inv_rms = alloc_tensor_buf(dev, &[rows], DType::F32)?;
         let dw_f32 = alloc_tensor_buf(dev, &[d], DType::F32)?;
 
-        dev.flush()?;
-        let mut batch = backend.begin_batch()?;
-        self.train_ops.rmsnorm_bwd_bf16(
-            &mut batch,
-            x_bf16.storage().view()?,
-            w_bf16.storage().view()?,
-            dy_bf16.storage().view()?,
-            dx_bf16.storage().view()?,
-            rows,
-            d,
-            true,
-            self.eps,
-            0.0,
+        let train_ops = Arc::clone(&self.train_ops);
+        let eps = self.eps;
+        dev.enqueue_custom(
+            &[x_bf16, w_bf16, &dy_bf16],
+            &[&dx_bf16, &inv_rms, &dw_f32],
+            move |batch, r, w| {
+                train_ops
+                    .rmsnorm_bwd_bf16(batch, r[0], r[1], r[2], w[0], rows, d, true, eps, 0.0)?;
+                train_ops.rmsnorm_inv_rms_bf16(batch, r[0], w[1], rows, d, eps)?;
+                batch.barrier()?;
+                train_ops.rmsnorm_bwd_dw_bf16(batch, r[0], r[2], w[1], w[2], rows, d, eps, 0.0)?;
+                Ok(())
+            },
         )?;
-        self.train_ops.rmsnorm_inv_rms_bf16(
-            &mut batch,
-            x_bf16.storage().view()?,
-            inv_rms.storage().view()?,
-            rows,
-            d,
-            self.eps,
-        )?;
-        batch.barrier()?;
-        self.train_ops.rmsnorm_bwd_dw_bf16(
-            &mut batch,
-            x_bf16.storage().view()?,
-            dy_bf16.storage().view()?,
-            inv_rms.storage().view()?,
-            dw_f32.storage().view()?,
-            rows,
-            d,
-            self.eps,
-            0.0,
-        )?;
-        batch.commit_and_wait()?;
 
         let dx = if x_was_f32 {
             dx_bf16.to_dtype(DType::F32)?
@@ -367,16 +340,12 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedSwiGluFn<B> {
         let u_bf16 = u_orig.to_dtype(DType::BF16)?.contiguous()?;
         let out_bf16 = alloc_tensor_buf(dev, g_orig.dims(), DType::BF16)?;
 
-        dev.flush()?;
-        let mut batch = dev.backend().begin_batch()?;
-        self.train_ops.swiglu_bf16(
-            &mut batch,
-            g_bf16.storage().view()?,
-            u_bf16.storage().view()?,
-            out_bf16.storage().view()?,
-            g_bf16.numel(),
-        )?;
-        batch.commit_and_wait()?;
+        let train_ops = Arc::clone(&self.train_ops);
+        let count = g_bf16.numel();
+        dev.enqueue_custom(&[&g_bf16, &u_bf16], &[&out_bf16], move |batch, r, w| {
+            train_ops.swiglu_bf16(batch, r[0], r[1], w[0], count)?;
+            Ok(())
+        })?;
 
         ctx.save_for_backward(vec![g_bf16, u_bf16]);
         ctx.push_u64(u64::from(g_orig.dtype() == DType::F32));
@@ -400,18 +369,16 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedSwiGluFn<B> {
         let dg_bf16 = alloc_tensor_buf(dev, g_bf16.dims(), DType::BF16)?;
         let du_bf16 = alloc_tensor_buf(dev, u_bf16.dims(), DType::BF16)?;
 
-        dev.flush()?;
-        let mut batch = dev.backend().begin_batch()?;
-        self.train_ops.swiglu_bwd_bf16(
-            &mut batch,
-            g_bf16.storage().view()?,
-            u_bf16.storage().view()?,
-            dy_bf16.storage().view()?,
-            dg_bf16.storage().view()?,
-            du_bf16.storage().view()?,
-            g_bf16.numel(),
+        let train_ops = Arc::clone(&self.train_ops);
+        let count = g_bf16.numel();
+        dev.enqueue_custom(
+            &[g_bf16, u_bf16, &dy_bf16],
+            &[&dg_bf16, &du_bf16],
+            move |batch, r, w| {
+                train_ops.swiglu_bwd_bf16(batch, r[0], r[1], r[2], w[0], w[1], count)?;
+                Ok(())
+            },
         )?;
-        batch.commit_and_wait()?;
 
         let (dg, du) = if was_f32 {
             (dg_bf16.to_dtype(DType::F32)?, du_bf16.to_dtype(DType::F32)?)
@@ -641,18 +608,15 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedCausalSdpaFn<B> {
             scale: self.scale,
             _pad: 0,
         };
-        dev.flush()?;
-        let mut batch = dev.backend().begin_batch()?;
-        self.train_ops.sdpa_fwd_causal_bf16(
-            &mut batch,
-            q_bf16.storage().view()?,
-            k_bf16.storage().view()?,
-            v_bf16.storage().view()?,
-            o_bf16.storage().view()?,
-            lse_f32.storage().view()?,
-            &fwd_p,
+        let train_ops = Arc::clone(&self.train_ops);
+        dev.enqueue_custom(
+            &[&q_bf16, &k_bf16, &v_bf16],
+            &[&o_bf16, &lse_f32],
+            move |batch, r, w| {
+                train_ops.sdpa_fwd_causal_bf16(batch, r[0], r[1], r[2], w[0], w[1], &fwd_p)?;
+                Ok(())
+            },
         )?;
-        batch.commit_and_wait()?;
 
         ctx.save_for_backward(vec![q_bf16, k_bf16, v_bf16, o_bf16.clone()]);
         ctx.push_u64(u64::from(q_o.dtype() == DType::F32));
@@ -701,34 +665,21 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedCausalSdpaFn<B> {
             _pad1: 0,
             _pad2: 0,
         };
-        dev.flush()?;
-        let mut batch = dev.backend().begin_batch()?;
-        self.train_ops.sdpa_bwd_dq_lse_bf16(
-            &mut batch,
-            q.storage().view()?,
-            k.storage().view()?,
-            v.storage().view()?,
-            o.storage().view()?,
-            do_bf16.storage().view()?,
-            dq_bf16.storage().view()?,
-            lse_f32.storage().view()?,
-            delta_f32.storage().view()?,
-            &bwd_p,
+        let train_ops = Arc::clone(&self.train_ops);
+        dev.enqueue_custom(
+            &[q, k, v, o, &do_bf16],
+            &[&dq_bf16, &lse_f32, &delta_f32, &dk_f32, &dv_f32],
+            move |batch, r, w| {
+                train_ops.sdpa_bwd_dq_lse_bf16(
+                    batch, r[0], r[1], r[2], r[3], r[4], w[0], w[1], w[2], &bwd_p,
+                )?;
+                batch.barrier()?;
+                train_ops.sdpa_bwd_dkv_bf16(
+                    batch, r[0], r[1], r[2], r[4], w[1], w[2], w[3], w[4], &bwd_p,
+                )?;
+                Ok(())
+            },
         )?;
-        batch.barrier()?;
-        self.train_ops.sdpa_bwd_dkv_bf16(
-            &mut batch,
-            q.storage().view()?,
-            k.storage().view()?,
-            v.storage().view()?,
-            do_bf16.storage().view()?,
-            lse_f32.storage().view()?,
-            delta_f32.storage().view()?,
-            dk_f32.storage().view()?,
-            dv_f32.storage().view()?,
-            &bwd_p,
-        )?;
-        batch.commit_and_wait()?;
 
         let (dq, dk, dv) = if was_f32 {
             (dq_bf16.to_dtype(DType::F32)?, dk_f32, dv_f32)

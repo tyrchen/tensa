@@ -185,6 +185,17 @@ impl<B: PrimBackend> Tensor<B> {
             })?;
             return Ok(dst);
         }
+        if contig.dtype == DType::I32 {
+            let dst = Self::alloc_uninit(&self.device, contig.shape().clone(), DType::I32)?;
+            self.device.enqueue(QueuedPrim::Ext(
+                crate::prim_ops::ext::ExtQueuedPrim::StridedCopyI32 {
+                    src: Arc::clone(&contig.storage),
+                    dst: Arc::clone(&dst.storage),
+                    layout: contig.layout.clone(),
+                },
+            ))?;
+            return Ok(dst);
+        }
         if contig.dtype == DType::BF16 || contig.dtype == DType::F16 {
             return contig.to_dtype(DType::F32)?.to_dtype(contig.dtype);
         }
@@ -230,24 +241,26 @@ impl<B: PrimBackend> Tensor<B> {
             return Ok(dst);
         }
         if self.dtype == DType::BF16 || self.dtype == DType::F16 {
-            let f32_full = Self {
-                device: self.device.clone(),
-                storage: Arc::clone(&self.storage),
-                layout: Layout::contiguous([self.storage.logical_len() / 2]),
-                dtype: self.dtype,
-            }
-            .to_dtype(DType::F32)?;
-            let strided = Self {
-                device: self.device.clone(),
-                storage: f32_full.storage,
-                layout: self.layout.clone(),
-                dtype: DType::F32,
-            };
-            return strided.contiguous()?.to_dtype(self.dtype);
+            let dst = Self::alloc_uninit(&self.device, self.shape().clone(), self.dtype)?;
+            self.device.enqueue(QueuedPrim::Ext(
+                crate::prim_ops::ext::ExtQueuedPrim::StridedCopyU16 {
+                    src: Arc::clone(&self.storage),
+                    dst: Arc::clone(&dst.storage),
+                    layout: self.layout.clone(),
+                },
+            ))?;
+            return Ok(dst);
         }
         if self.dtype == DType::I32 {
-            let host = self.to_vec_i32()?;
-            return Self::from_slice_i32(&self.device, &host, self.shape().clone());
+            let dst = Self::alloc_uninit(&self.device, self.shape().clone(), DType::I32)?;
+            self.device.enqueue(QueuedPrim::Ext(
+                crate::prim_ops::ext::ExtQueuedPrim::StridedCopyI32 {
+                    src: Arc::clone(&self.storage),
+                    dst: Arc::clone(&dst.storage),
+                    layout: self.layout.clone(),
+                },
+            ))?;
+            return Ok(dst);
         }
         Err(TensorError::DType {
             expected: "F32, BF16, F16, or I32",
@@ -367,20 +380,54 @@ impl<B: PrimBackend> Tensor<B> {
         if dtype == DType::I32 {
             let outer: usize = out_dims[..ax].iter().product();
             let inner: usize = out_dims[ax + 1..].iter().product();
-            let mut out_data = vec![0_i32; outer * total_ax * inner];
+            let out = Self::alloc_uninit(&first.device, out_dims, DType::I32)?;
             let mut ax_cursor = 0_usize;
             for t in tensors {
-                let t_data = t.to_vec_i32()?;
                 let t_ax = t.dims()[ax];
-                for o in 0..outer {
-                    let src_base = o * t_ax * inner;
-                    let dst_base = (o * total_ax + ax_cursor) * inner;
-                    out_data[dst_base..dst_base + t_ax * inner]
-                        .copy_from_slice(&t_data[src_base..src_base + t_ax * inner]);
+                if t_ax == 0 || outer == 0 || inner == 0 {
+                    ax_cursor += t_ax;
+                    continue;
                 }
+                let mut src_c = t.contiguous()?;
+                if !first.device.same_backend(&src_c.device) {
+                    let host = src_c.to_vec_i32()?;
+                    src_c = Self::from_slice_i32(&first.device, &host, src_c.dims())?;
+                } else if !first.device.same_queue(&src_c.device) {
+                    src_c.device.flush()?;
+                }
+                first.device.enqueue(QueuedPrim::Ext(
+                    crate::prim_ops::ext::ExtQueuedPrim::CatSliceI32 {
+                        src: Arc::clone(&src_c.storage),
+                        dst: Arc::clone(&out.storage),
+                        params: crate::prim_ops::ext::ExtCatSliceParams {
+                            outer: u32::try_from(outer).map_err(|_| {
+                                TensorError::InvalidArg(format!("cat outer={outer} exceeds u32"))
+                            })?,
+                            src_dim: u32::try_from(t_ax).map_err(|_| {
+                                TensorError::InvalidArg(format!("cat src_dim={t_ax} exceeds u32"))
+                            })?,
+                            dst_dim: u32::try_from(total_ax).map_err(|_| {
+                                TensorError::InvalidArg(format!(
+                                    "cat dst_dim={total_ax} exceeds u32"
+                                ))
+                            })?,
+                            dst_offset: u32::try_from(ax_cursor).map_err(|_| {
+                                TensorError::InvalidArg(format!(
+                                    "cat dst_offset={ax_cursor} exceeds u32"
+                                ))
+                            })?,
+                            inner: u32::try_from(inner).map_err(|_| {
+                                TensorError::InvalidArg(format!("cat inner={inner} exceeds u32"))
+                            })?,
+                            _pad0: 0,
+                            _pad1: 0,
+                            _pad2: 0,
+                        },
+                    },
+                ))?;
                 ax_cursor += t_ax;
             }
-            return Self::from_slice_i32(&first.device, &out_data, out_dims);
+            return Ok(out);
         }
 
         // Zero-sync GPU concatenation: scatter each slice into disjoint [ax_cursor..ax_cursor+t_ax]
@@ -586,27 +633,32 @@ impl<B: PrimBackend> Tensor<B> {
         let rows = self.dims()[self.rank() - 2];
         let cols = self.dims()[self.rank() - 1];
         let batches: usize = self.dims()[..self.rank() - 2].iter().product();
-        let mut data = self.to_vec_f32()?;
-        for b in 0..batches {
-            let base = b * rows * cols;
-            for r in 0..rows {
-                for c in 0..cols {
-                    let keep = if lower {
-                        (c as i64) <= (r as i64) + i64::from(diagonal)
-                    } else {
-                        (c as i64) >= (r as i64) + i64::from(diagonal)
-                    };
-                    if !keep {
-                        data[base + r * cols + c] = 0.0;
-                    }
-                }
-            }
-        }
-        let res = Self::from_slice_f32(&self.device, &data, self.shape().clone())?;
-        if self.dtype == DType::F32 {
-            Ok(res)
+        let src = if self.dtype == DType::F32 {
+            self.contiguous()?
         } else {
-            res.to_dtype(self.dtype)
+            self.to_dtype(DType::F32)?.contiguous()?
+        };
+        let dst = Self::alloc_uninit(&self.device, self.shape().clone(), DType::F32)?;
+        self.device.enqueue(QueuedPrim::Ext(
+            crate::prim_ops::ext::ExtQueuedPrim::TriangularMask {
+                src: Arc::clone(&src.storage),
+                dst: Arc::clone(&dst.storage),
+                params: crate::prim_ops::ext::ExtTriMaskParams {
+                    batches: batches as u32,
+                    rows: rows as u32,
+                    cols: cols as u32,
+                    diagonal,
+                    lower: u32::from(lower),
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                },
+            },
+        ))?;
+        if self.dtype == DType::F32 {
+            Ok(dst)
+        } else {
+            dst.to_dtype(self.dtype)
         }
     }
 }

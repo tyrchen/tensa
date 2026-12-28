@@ -262,23 +262,37 @@ impl<B: PrimBackend> Tensor<B> {
     pub fn logsumexp(&self, dim: i32, keepdim: bool) -> Result<Self> {
         self.reduce_dim(dim, keepdim, ReduceOp::LogSumExp)
     }
-    /// Argmax indices along `dim` (returned as `I32`).
+    /// Argmax indices along `dim` (returned as `I32`, zero host sync).
     ///
     /// # Errors
     /// Propagates dimension or execution errors.
     pub fn argmax(&self, dim: i32, keepdim: bool) -> Result<Self> {
         let f = self.reduce_dim(dim, keepdim, ReduceOp::ArgMax)?;
-        let vals: Vec<i32> = f.to_vec_f32()?.into_iter().map(|v| v as i32).collect();
-        Self::from_slice_i32(&self.device, &vals, f.shape().clone())
+        let dst = Self::alloc_uninit(&self.device, f.shape().clone(), DType::I32)?;
+        self.device.enqueue(QueuedPrim::Ext(
+            crate::prim_ops::ext::ExtQueuedPrim::CastF32ToI32 {
+                src: Arc::clone(&f.storage),
+                dst: Arc::clone(&dst.storage),
+                count: f.numel(),
+            },
+        ))?;
+        Ok(dst)
     }
-    /// Argmin indices along `dim` (returned as `I32`).
+    /// Argmin indices along `dim` (returned as `I32`, zero host sync).
     ///
     /// # Errors
     /// Propagates dimension or execution errors.
     pub fn argmin(&self, dim: i32, keepdim: bool) -> Result<Self> {
         let f = self.reduce_dim(dim, keepdim, ReduceOp::ArgMin)?;
-        let vals: Vec<i32> = f.to_vec_f32()?.into_iter().map(|v| v as i32).collect();
-        Self::from_slice_i32(&self.device, &vals, f.shape().clone())
+        let dst = Self::alloc_uninit(&self.device, f.shape().clone(), DType::I32)?;
+        self.device.enqueue(QueuedPrim::Ext(
+            crate::prim_ops::ext::ExtQueuedPrim::CastF32ToI32 {
+                src: Arc::clone(&f.storage),
+                dst: Arc::clone(&dst.storage),
+                count: f.numel(),
+            },
+        ))?;
+        Ok(dst)
     }
 
     /// Global sum over all elements, returning a 0D scalar tensor.
@@ -376,7 +390,7 @@ impl<B: PrimBackend> Tensor<B> {
         }
     }
 
-    /// Inclusive prefix sum along `dim`.
+    /// Inclusive prefix sum along `dim` (zero host sync).
     ///
     /// # Errors
     /// Propagates dimension or execution errors.
@@ -385,27 +399,41 @@ impl<B: PrimBackend> Tensor<B> {
         let outer: usize = self.dims()[..ax].iter().product();
         let len = self.dims()[ax];
         let inner: usize = self.dims()[ax + 1..].iter().product();
-        let src = self.to_vec_f32()?;
-        let mut out = vec![0.0_f32; src.len()];
-        for o in 0..outer {
-            for i in 0..inner {
-                let mut acc = 0.0_f64;
-                for r in 0..len {
-                    let idx = (o * len + r) * inner + i;
-                    acc += f64::from(src[idx]);
-                    out[idx] = acc as f32;
-                }
-            }
-        }
-        let res = Self::from_slice_f32(&self.device, &out, self.shape().clone())?;
-        if self.dtype == DType::F32 {
-            Ok(res)
+        let src = if self.dtype == DType::F32 {
+            self.contiguous()?
         } else {
-            res.to_dtype(self.dtype)
+            self.to_dtype(DType::F32)?.contiguous()?
+        };
+        let dst = Self::alloc_uninit(&self.device, self.shape().clone(), DType::F32)?;
+        let outer_u32 = u32::try_from(outer).map_err(|_| {
+            TensorError::InvalidArg(format!("cumsum outer={outer} exceeds u32::MAX"))
+        })?;
+        let len_u32 = u32::try_from(len)
+            .map_err(|_| TensorError::InvalidArg(format!("cumsum len={len} exceeds u32::MAX")))?;
+        let inner_u32 = u32::try_from(inner).map_err(|_| {
+            TensorError::InvalidArg(format!("cumsum inner={inner} exceeds u32::MAX"))
+        })?;
+        self.device.enqueue(QueuedPrim::Ext(
+            crate::prim_ops::ext::ExtQueuedPrim::Cumsum {
+                src: Arc::clone(&src.storage),
+                dst: Arc::clone(&dst.storage),
+                params: crate::prim_ops::ext::ExtCumsumParams {
+                    outer: outer_u32,
+                    len: len_u32,
+                    inner: inner_u32,
+                    _pad: 0,
+                },
+            },
+        ))?;
+        if self.dtype == DType::F32 {
+            Ok(dst)
+        } else {
+            dst.to_dtype(self.dtype)
         }
     }
 
-    /// Top-`k` values and `I32` indices along `dim` (sorted descending if `largest == true`).
+    /// Top-`k` values and `I32` indices along `dim` (sorted descending if `largest == true`,
+    /// zero host sync).
     ///
     /// # Errors
     /// Returns [`TensorError::InvalidArg`] if `k > self.dims()[dim]`.
@@ -419,38 +447,44 @@ impl<B: PrimBackend> Tensor<B> {
         }
         let outer: usize = self.dims()[..ax].iter().product();
         let inner: usize = self.dims()[ax + 1..].iter().product();
-        let src = self.to_vec_f32()?;
         let mut out_dims = self.dims().to_vec();
         out_dims[ax] = k;
-        let out_n = outer * k * inner;
-        let mut vals = vec![0.0_f32; out_n];
-        let mut idxs = vec![0_i32; out_n];
-        let mut lane: Vec<(f32, usize)> = Vec::with_capacity(len);
-        for o in 0..outer {
-            for i in 0..inner {
-                lane.clear();
-                for r in 0..len {
-                    lane.push((src[(o * len + r) * inner + i], r));
-                }
-                if largest {
-                    lane.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                } else {
-                    lane.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                }
-                for (j, &(v, r)) in lane.iter().take(k).enumerate() {
-                    let pos = (o * k + j) * inner + i;
-                    vals[pos] = v;
-                    idxs[pos] = r as i32;
-                }
-            }
-        }
-        let val_t = Self::from_slice_f32(&self.device, &vals, out_dims.clone())?;
+        let src = if self.dtype == DType::F32 {
+            self.contiguous()?
+        } else {
+            self.to_dtype(DType::F32)?.contiguous()?
+        };
+        let val_t = Self::alloc_uninit(&self.device, out_dims.clone(), DType::F32)?;
+        let idx_t = Self::alloc_uninit(&self.device, out_dims, DType::I32)?;
+        let outer_u32 = u32::try_from(outer)
+            .map_err(|_| TensorError::InvalidArg(format!("topk outer={outer} exceeds u32::MAX")))?;
+        let len_u32 = u32::try_from(len)
+            .map_err(|_| TensorError::InvalidArg(format!("topk len={len} exceeds u32::MAX")))?;
+        let inner_u32 = u32::try_from(inner)
+            .map_err(|_| TensorError::InvalidArg(format!("topk inner={inner} exceeds u32::MAX")))?;
+        let k_u32 = u32::try_from(k)
+            .map_err(|_| TensorError::InvalidArg(format!("topk k={k} exceeds u32::MAX")))?;
+        self.device
+            .enqueue(QueuedPrim::Ext(crate::prim_ops::ext::ExtQueuedPrim::Topk {
+                src: Arc::clone(&src.storage),
+                out_vals: Arc::clone(&val_t.storage),
+                out_idxs: Arc::clone(&idx_t.storage),
+                params: crate::prim_ops::ext::ExtTopkParams {
+                    outer: outer_u32,
+                    len: len_u32,
+                    inner: inner_u32,
+                    k: k_u32,
+                    largest: u32::from(largest),
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                },
+            }))?;
         let val_t = if self.dtype == DType::F32 {
             val_t
         } else {
             val_t.to_dtype(self.dtype)?
         };
-        let idx_t = Self::from_slice_i32(&self.device, &idxs, out_dims)?;
         Ok((val_t, idx_t))
     }
 }
