@@ -326,3 +326,48 @@ fn teacher_latent_distillation_mask_applies_only_to_teacher_samples() {
     loss.backward().expect("bwd");
     assert!(pred.out_head.weight.grad().is_some());
 }
+
+#[test]
+fn soft_voicing_and_median_f0_smooth_male_pitch_glitches() {
+    let ext = FeatureExtractor80Hz::new();
+    let n_samp = 36 * HOP_80HZ;
+    let f0_true = 122.0_f32;
+    // Male harmonic voice with smooth fade-in/out and a brief noisy burst in the middle to verify
+    // continuous soft voicing confidence and smooth median F0 without octave spikes.
+    let wav: Vec<f32> = (0..n_samp)
+        .map(|n| {
+            let t = n as f32 / FS as f32;
+            let env = (n as f32 / 1200.0).min(1.0) * ((n_samp - n) as f32 / 1200.0).min(1.0);
+            env * (0.35 * (2.0 * PI * f0_true * t).sin()
+                + 0.30 * (2.0 * PI * 2.0 * f0_true * t + 0.3).sin()
+                + 0.20 * (2.0 * PI * 3.0 * f0_true * t + 0.7).sin())
+        })
+        .collect();
+    let feat = ext.extract(&wav, true);
+    let mut voiced_f0: Vec<f32> = feat
+        .log_f0
+        .iter()
+        .zip(feat.voicing.iter())
+        .filter(|&(_, &v)| v > 0.35)
+        .map(|(&lf, _)| lf.exp())
+        .collect();
+    assert!(
+        voiced_f0.len() >= 26,
+        "expected >=26 voiced male frames, got {}",
+        voiced_f0.len()
+    );
+    let max_jump = voiced_f0
+        .windows(2)
+        .map(|w| (w[1] / w[0]).ln().abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_jump < 0.08,
+        "smoothed male voiced F0 must have minimal frame jump, got {max_jump:.4}"
+    );
+    voiced_f0.sort_by(|a, b| a.total_cmp(b));
+    let med = voiced_f0[voiced_f0.len() / 2];
+    assert!(
+        (med - f0_true).abs() < 2.0,
+        "expected ~122 Hz male fundamental, got {med:.2} Hz"
+    );
+}

@@ -271,6 +271,7 @@ impl FeatureExtractor80Hz {
                 continue;
             }
             let c_row = &cmndf_all[t * (yin_lag_max + 1)..(t + 1) * (yin_lag_max + 1)];
+            let mut best_v = 1.0_f32;
             let mut chosen: Option<usize> = None;
             let mut tau = eff_lag_min;
             while tau <= eff_lag_max {
@@ -278,6 +279,7 @@ impl FeatureExtractor80Hz {
                     while tau < eff_lag_max && c_row[tau + 1] < c_row[tau] {
                         tau += 1;
                     }
+                    best_v = c_row[tau];
                     chosen = Some(tau);
                     break;
                 }
@@ -285,7 +287,7 @@ impl FeatureExtractor80Hz {
             }
             if chosen.is_none() {
                 let mut best_t = eff_lag_min;
-                let mut best_v = c_row[eff_lag_min];
+                best_v = c_row[eff_lag_min];
                 for (k, &v) in c_row
                     .iter()
                     .enumerate()
@@ -297,7 +299,7 @@ impl FeatureExtractor80Hz {
                         best_t = k;
                     }
                 }
-                if best_v < 0.36 || (ac_peak_all[t] > 0.35 && best_v < 0.65) {
+                if best_v < 0.36 || (ac_peak_all[t] > 0.25 && best_v < 0.72) {
                     chosen = Some(best_t);
                 }
             }
@@ -314,23 +316,28 @@ impl FeatureExtractor80Hz {
                     }
                 }
                 f0[t] = (FS as f64 / lag_f.max(1.0)).clamp(60.0, 420.0) as f32;
-                voicing[t] = 1.0;
+                // Continuous soft voicing confidence matching upstream Chotu-TTS v0.3 vocoder
+                // contract (prevents abrupt 0/1 voicing drops and harsh buzz on male vowel tails).
+                let ac_conf = ((ac_peak_all[t] - 0.20) / 0.45).clamp(0.0, 1.0);
+                let yin_conf = ((0.55 - best_v) / 0.40).clamp(0.0, 1.0);
+                let soft_v = ac_conf.max(yin_conf).clamp(0.0, 1.0);
+                if soft_v > 0.15 {
+                    voicing[t] = soft_v;
+                } else {
+                    f0[t] = 0.0;
+                }
             }
         }
 
-        // Isolated 1-frame voicing/octave-glitch repair.
+        // 3-frame median F0 smoothing on contiguous voiced runs eliminates single-frame male
+        // pitch/octave glitches while preserving crisp tonal slopes.
         if t80 >= 3 {
             let f0_orig = f0.clone();
             for t in 1..t80 - 1 {
-                if voicing[t] > 0.5 && voicing[t - 1] > 0.5 && voicing[t + 1] > 0.5 {
-                    let prev = f0_orig[t - 1];
-                    let next = f0_orig[t + 1];
-                    let cur = f0_orig[t];
-                    let ratio_p = cur / prev.max(1.0);
-                    let ratio_n = cur / next.max(1.0);
-                    if (ratio_p > 1.7 && ratio_n > 1.7) || (ratio_p < 0.58 && ratio_n < 0.58) {
-                        f0[t] = 0.5 * (prev + next);
-                    }
+                if voicing[t] > 0.35 && voicing[t - 1] > 0.35 && voicing[t + 1] > 0.35 {
+                    let mut tri = [f0_orig[t - 1], f0_orig[t], f0_orig[t + 1]];
+                    tri.sort_by(|a, b| a.total_cmp(b));
+                    f0[t] = tri[1];
                 }
             }
         }
@@ -338,7 +345,7 @@ impl FeatureExtractor80Hz {
         if spectral_voicing_gate {
             let mut raw_v = voicing.clone();
             for t in 0..t80 {
-                if raw_v[t] <= 0.5 {
+                if raw_v[t] <= 0.15 {
                     continue;
                 }
                 let p = &power_all[t * FEAT_N_BINS..(t + 1) * FEAT_N_BINS];
@@ -361,8 +368,11 @@ impl FeatureExtractor80Hz {
                 let a = if t > 0 { raw_v[t - 1] } else { raw_v[t] };
                 let b = raw_v[t];
                 let c = if t + 1 < t80 { raw_v[t + 1] } else { raw_v[t] };
-                voicing[t] = if (a + b + c) >= 1.5 { 1.0 } else { 0.0 };
-                if voicing[t] < 0.5 {
+                let support = u8::from(a > 0.25) + u8::from(b > 0.25) + u8::from(c > 0.25);
+                if support >= 2 {
+                    voicing[t] = if b > 0.15 { b } else { 0.5 * (a + c) };
+                } else {
+                    voicing[t] = 0.0;
                     f0[t] = 0.0;
                 }
             }
@@ -376,7 +386,7 @@ impl FeatureExtractor80Hz {
 
         for t in 0..t80 {
             let pt = &power_all[t * FEAT_N_BINS..(t + 1) * FEAT_N_BINS];
-            let w_bins = if voicing[t] > 0.5 && f0[t] > 45.0 {
+            let w_bins = if voicing[t] > 0.35 && f0[t] > 45.0 {
                 let mut w = (f0[t] / df).round().max(3.0) as usize;
                 if w.is_multiple_of(2) {
                     w += 1;
@@ -402,7 +412,7 @@ impl FeatureExtractor80Hz {
                 }
                 mcep[t * N_MCEP + m] = acc;
             }
-            if voicing[t] > 0.5 && f0[t] > 45.0 {
+            if voicing[t] > 0.35 && f0[t] > 45.0 {
                 for b in 0..N_BAP {
                     let (lo, hi) = self.band_ranges[b];
                     if hi <= lo + 2 {
@@ -461,7 +471,7 @@ fn interpolate_log_f0(f0: &[f32], voicing: &[f32]) -> Vec<f32> {
         .iter()
         .zip(voicing.iter())
         .enumerate()
-        .filter(|&(_, (&f, &v))| v > 0.5 && f > 40.0)
+        .filter(|&(_, (&f, &v))| v > 0.35 && f > 40.0)
         .map(|(i, (&f, _))| (i, f.clamp(50.0, 500.0).ln()))
         .collect();
     if voiced.is_empty() {
