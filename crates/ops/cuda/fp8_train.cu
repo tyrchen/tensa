@@ -182,6 +182,17 @@ static __device__ __forceinline__ uint fp8t_pack4(uchar b0, uchar b1, uchar b2, 
         | (static_cast<uint>(b3) << 24);
 }
 
+// L2-coherent check-before-atomicMax: eliminates 16,384-way L2 atomic serialization when
+// a tile's local max does not beat the global max already resident in L2.
+static __device__ __forceinline__ void fp8t_atomic_max_checked(uint* addr, uint val) {
+    if (val == 0u) return;
+    uint cur;
+    asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(cur) : "l"(addr));
+    if (val > cur) {
+        atomicMax(addr, val);
+    }
+}
+
 // Vectorized FP32 -> FP8 (E4M3 or E5M2) quantization + device atomicMax amax reduction.
 TENSA_KERNEL_BOUNDS(256, 4) fp8_quant_amax_f32(
     TENSA_GRID_PARAM,
@@ -234,7 +245,7 @@ TENSA_KERNEL_BOUNDS(256, 4) fp8_quant_amax_f32(
         uint v = (lane < 8u) ? smem[lane] : 0u;
         uint bmax = fp8t_warp_max_u32(v);
         if (lane == 0u && bmax > 0u) {
-            atomicMax(amax_bits_out, bmax);
+            fp8t_atomic_max_checked(amax_bits_out, bmax);
         }
     }
 }
@@ -311,7 +322,7 @@ TENSA_KERNEL_BOUNDS(256, 4) fp8_quant_amax_bf16(
         uint v = (lane < 8u) ? smem[lane] : 0u;
         uint bmax = fp8t_warp_max_u32(v);
         if (lane == 0u && bmax > 0u) {
-            atomicMax(amax_bits_out, bmax);
+            fp8t_atomic_max_checked(amax_bits_out, bmax);
         }
     }
 }
@@ -381,7 +392,7 @@ TENSA_KERNEL_BOUNDS(256, 4) fp8_quant_transpose_amax_f32(
         uint v = (lane < 8u) ? smem_max[lane] : 0u;
         uint bmax = fp8t_warp_max_u32(v);
         if (lane == 0u && bmax > 0u) {
-            atomicMax(amax_bits_out, bmax);
+            fp8t_atomic_max_checked(amax_bits_out, bmax);
         }
     }
 }
@@ -409,6 +420,9 @@ TENSA_KERNEL_BOUNDS(256, 4) fp8_quant_transpose_amax_bf16(
     uint local_max = 0u;
 
     const bool full_tile = (tile_row + 32u <= p.rows) && (tile_col + 32u <= p.cols);
+    const bool vec4_in_ok = full_tile
+        && ((p.cols & 3u) == 0u)
+        && ((reinterpret_cast<unsigned long long>(src) & 7ull) == 0ull);
     const bool vec_in_ok = full_tile
         && ((p.cols & 1u) == 0u)
         && ((reinterpret_cast<unsigned long long>(src) & 3ull) == 0ull);
@@ -417,7 +431,26 @@ TENSA_KERNEL_BOUNDS(256, 4) fp8_quant_transpose_amax_bf16(
         && ((reinterpret_cast<unsigned long long>(dst_t) & 3ull) == 0ull);
 
     if (full_tile) {
-        if (vec_in_ok) {
+        if (vec4_in_ok) {
+            // 1 single 64-bit `uint2` load (4 BF16s) per thread across 256 threads = 32x32 tile!
+            const uint lx4 = tid & 7u;
+            const uint ly32 = tid >> 3;
+            const uint c0 = lx4 << 2;
+            const uint2 pk = __ldg(reinterpret_cast<const uint2*>(
+                src + static_cast<unsigned long long>(tile_row + ly32) * p.cols + tile_col + c0));
+            const float x0 = bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu));
+            const float x1 = bf16_to_f32(static_cast<ushort>(pk.x >> 16));
+            const float x2 = bf16_to_f32(static_cast<ushort>(pk.y & 0xFFFFu));
+            const float x3 = bf16_to_f32(static_cast<ushort>(pk.y >> 16));
+            local_max = max(local_max, fp8t_abs_order_bits(x0));
+            local_max = max(local_max, fp8t_abs_order_bits(x1));
+            local_max = max(local_max, fp8t_abs_order_bits(x2));
+            local_max = max(local_max, fp8t_abs_order_bits(x3));
+            tile[ly32][c0]      = fp8t_quant(x0 * scale, p.format);
+            tile[ly32][c0 + 1u] = fp8t_quant(x1 * scale, p.format);
+            tile[ly32][c0 + 2u] = fp8t_quant(x2 * scale, p.format);
+            tile[ly32][c0 + 3u] = fp8t_quant(x3 * scale, p.format);
+        } else if (vec_in_ok) {
             const uint lx2 = tid & 15u;
             const uint ly16 = tid >> 4;
             const uint c2 = tile_col + (lx2 << 1);
@@ -493,7 +526,7 @@ TENSA_KERNEL_BOUNDS(256, 4) fp8_quant_transpose_amax_bf16(
         uint v = (lane < 8u) ? smem_max[lane] : 0u;
         uint bmax = fp8t_warp_max_u32(v);
         if (lane == 0u && bmax > 0u) {
-            atomicMax(amax_bits_out, bmax);
+            fp8t_atomic_max_checked(amax_bits_out, bmax);
         }
     }
 }

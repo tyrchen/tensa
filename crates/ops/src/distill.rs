@@ -142,6 +142,20 @@ impl<B: Backend> DistillScratch<B> {
     }
 }
 
+/// `#[repr(C)]` parameters for sparse teacher gather-dot KL accumulation paired with fused Pass-1.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct DistillSparseTeacherParams {
+    rows: u32,
+    vocab: u32,
+    hidden_dim: u32,
+    top_k: u32,
+    temperature: f32,
+    softcap: f32,
+    has_subspace_weights: u32,
+    _pad: u32,
+}
+
 /// Pre-compiled GPU/CPU chunked Top-K KL distillation kernels bound to a [`Backend`].
 pub struct SharedDistillOps<B: Backend> {
     kl_lse_update_bf16: B::Kernel,
@@ -149,6 +163,7 @@ pub struct SharedDistillOps<B: Backend> {
     kl_dlogits_tile_bf16: B::Kernel,
     teacher_topk_tile_bf16: B::Kernel,
     teacher_topk_finalize_f32: B::Kernel,
+    sparse_teacher_kl_bf16: Option<B::Kernel>,
 }
 
 impl<B: Backend> fmt::Debug for SharedDistillOps<B> {
@@ -169,19 +184,20 @@ impl<B: Backend> SharedDistillOps<B> {
             kl_dlogits_tile_bf16: library.kernel("distill_kl_dlogits_tile_bf16")?,
             teacher_topk_tile_bf16: library.kernel("distill_teacher_topk_tile_bf16")?,
             teacher_topk_finalize_f32: library.kernel("distill_teacher_topk_finalize_f32")?,
+            sparse_teacher_kl_bf16: library.kernel("distill_sparse_teacher_kl_bf16").ok(),
         })
     }
 
     /// 2-Pass 1 MiB Chunked Top-K KL Divergence forward + backward (`clade:DES-545` §2.3 #2, D3).
     ///
-    /// Computes exact per-token KL loss `loss_out[S]` (FP32) and exact gradients `d_hidden[S, D]`
-    /// (BF16) and optional `d_lm_head_f32[V, D]` (FP32) while materializing at most one
-    /// `chunk_s x chunk_v` (`~1.0 MiB`) logits tile at a time.
+    /// Accumulates into `d_lm_head_f32` (`beta = 1.0`). Use
+    /// [`Self::chunked_topk_kl_bwd_bf16_ex`] with `accumulate_d_lm_head = false` on fresh steps
+    /// to halve `d_lm_head` HBM traffic.
     ///
     /// # Errors
     /// Returns [`BackendError::InvalidArgs`] on invalid temperature/top-K/scratch geometry or
     /// propagates GPU command encoding errors.
-    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    #[allow(clippy::too_many_arguments)]
     pub fn chunked_topk_kl_bwd_bf16(
         &self,
         train_ops: &SharedTrainOps<B>,
@@ -198,6 +214,55 @@ impl<B: Backend> SharedDistillOps<B> {
         cce_scratch: &CceScratch<B>,
         distill_scratch: &DistillScratch<B>,
         params: &ChunkedKlParams,
+    ) -> Result<()> {
+        self.chunked_topk_kl_bwd_bf16_ex(
+            train_ops,
+            batch,
+            hidden,
+            lm_head_w,
+            teacher_ids,
+            teacher_probs,
+            row_weights,
+            subspace_weights,
+            d_hidden,
+            d_lm_head_f32,
+            loss_out,
+            cce_scratch,
+            distill_scratch,
+            params,
+            true,
+        )
+    }
+
+    /// Extended 2-Pass Chunked Top-K KL Divergence forward + backward supporting write-only
+    /// (`accumulate_d_lm_head = false`, `beta = 0.0`) or accumulating (`true`, `beta = 1.0`)
+    /// `d_lm_head_f32` projection.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on invalid temperature/top-K/scratch geometry or
+    /// propagates GPU command encoding errors.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::cast_possible_truncation,
+        clippy::too_many_lines
+    )]
+    pub fn chunked_topk_kl_bwd_bf16_ex(
+        &self,
+        train_ops: &SharedTrainOps<B>,
+        batch: &mut B::Batch,
+        hidden: &B::Buffer,
+        lm_head_w: &B::Buffer,
+        teacher_ids: &B::Buffer,
+        teacher_probs: &B::Buffer,
+        row_weights: &B::Buffer,
+        subspace_weights: Option<&B::Buffer>,
+        d_hidden: &B::Buffer,
+        d_lm_head_f32: Option<&B::Buffer>,
+        loss_out: &B::Buffer,
+        cce_scratch: &CceScratch<B>,
+        distill_scratch: &DistillScratch<B>,
+        params: &ChunkedKlParams,
+        accumulate_d_lm_head: bool,
     ) -> Result<()> {
         if !params.temperature.is_finite() || params.temperature <= 0.0 {
             return Err(BackendError::InvalidArgs {
@@ -276,67 +341,110 @@ impl<B: Backend> SharedDistillOps<B> {
             let grp_len = (s_total - s_grp).min(s_group_cap);
             let multi_s_chunk = grp_len > eff_cs;
 
-            // Pass 1 (`v0` outer, `s0` inner): exact online FP32 LSE + sparse teacher KL accum
-            let mut v0 = 0_usize;
-            while v0 < v_total {
-                let cv = (v_total - v0).min(eff_cv);
-                let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
+            // Pass 1: try fused Tensor Core Online-LSE + sparse teacher gather-dot (zero z_tile
+            // HBM writes); fallback to tiled `v0`-outer / `s0`-inner pass otherwise.
+            let pass1_fused = if let Some(k_sparse) = self.sparse_teacher_kl_bf16.as_ref()
+                && train_ops.encode_fused_lse_pass1(
+                    batch,
+                    hidden,
+                    lm_head_w,
+                    None,
+                    s_grp,
+                    grp_len,
+                    v_total,
+                    d,
+                    params.softcap,
+                    params.temperature,
+                    cce_scratch,
+                )? {
+                let sp = DistillSparseTeacherParams {
+                    rows: grp_len as u32,
+                    vocab: v_total as u32,
+                    hidden_dim: d as u32,
+                    top_k: k as u32,
+                    temperature: params.temperature,
+                    softcap: params.softcap,
+                    has_subspace_weights: has_subspace,
+                    _pad: 0,
+                };
+                batch.set_kernel(k_sparse)?;
+                batch.set_buffer(0, hidden.slice(s_grp * d * 2, grp_len * d * 2)?)?;
+                batch.set_buffer(1, lm_head_w.view())?;
+                batch.set_buffer(2, teacher_ids.slice(s_grp * k * 4, grp_len * k * 4)?)?;
+                batch.set_buffer(3, teacher_probs.slice(s_grp * k * 4, grp_len * k * 4)?)?;
+                batch.set_buffer(4, sub_buf.view())?;
+                batch.set_buffer(5, row_weights.slice(s_grp * 4, grp_len * 4)?)?;
+                batch.set_buffer(6, distill_scratch.kl_acc.slice(0, grp_len * 4)?)?;
+                batch.set_buffer(7, distill_scratch.mass_acc.slice(0, grp_len * 4)?)?;
+                batch.set_bytes(8, &sp)?;
+                batch.dispatch_threadgroups((1, grp_len, 1), (256, 1, 1))?;
+                batch.barrier()?;
+                true
+            } else {
+                false
+            };
+            if !pass1_fused {
+                let mut v0 = 0_usize;
+                while v0 < v_total {
+                    let cv = (v_total - v0).min(eff_cv);
+                    let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
 
-                let mut s_rel = 0_usize;
-                while s_rel < grp_len {
-                    let cs = (grp_len - s_rel).min(eff_cs);
-                    let s0 = s_grp + s_rel;
-                    let h_chunk = hidden.slice(s0 * d * 2, cs * d * 2)?;
-                    let tid_chunk = teacher_ids.slice(s0 * k * 4, cs * k * 4)?;
-                    let tprob_chunk = teacher_probs.slice(s0 * k * 4, cs * k * 4)?;
-                    let wt_chunk = row_weights.slice(s0 * 4, cs * 4)?;
-                    let z_view = cce_scratch.z_tile().slice(0, cs * cv * 2)?;
+                    let mut s_rel = 0_usize;
+                    while s_rel < grp_len {
+                        let cs = (grp_len - s_rel).min(eff_cs);
+                        let s0 = s_grp + s_rel;
+                        let h_chunk = hidden.slice(s0 * d * 2, cs * d * 2)?;
+                        let tid_chunk = teacher_ids.slice(s0 * k * 4, cs * k * 4)?;
+                        let tprob_chunk = teacher_probs.slice(s0 * k * 4, cs * k * 4)?;
+                        let wt_chunk = row_weights.slice(s0 * 4, cs * 4)?;
+                        let z_view = cce_scratch.z_tile().slice(0, cs * cv * 2)?;
 
-                    train_ops.bf16_gemm_nt(
-                        batch,
-                        B::reborrow(h_chunk),
-                        B::reborrow(w_tile),
-                        None,
-                        cce_scratch.dummy_bias().view(),
-                        B::reborrow(z_view),
-                        cs,
-                        cv,
-                        d,
-                        cce_scratch.is_cuda(),
-                    )?;
-                    batch.barrier()?;
+                        train_ops.bf16_gemm_nt(
+                            batch,
+                            B::reborrow(h_chunk),
+                            B::reborrow(w_tile),
+                            None,
+                            cce_scratch.dummy_bias().view(),
+                            B::reborrow(z_view),
+                            cs,
+                            cv,
+                            d,
+                            cce_scratch.is_cuda(),
+                        )?;
+                        batch.barrier()?;
 
-                    let tp = DistillKlTileParams {
-                        rows: cs as u32,
-                        chunk_v: cv as u32,
-                        v_offset: v0 as u32,
-                        top_k: k as u32,
-                        temperature: params.temperature,
-                        softcap: params.softcap,
-                        is_first: u32::from(v0 == 0),
-                        has_subspace_weights: has_subspace,
-                        scale_by_t2: scale_t2,
-                        renormalize_topk: 0,
-                        has_vocab_map: 0,
-                        vocab_map_len: 0,
-                    };
-                    batch.set_kernel(&self.kl_lse_update_bf16)?;
-                    batch.set_buffer(0, z_view)?;
-                    batch.set_buffer(1, tid_chunk)?;
-                    batch.set_buffer(2, tprob_chunk)?;
-                    batch.set_buffer(3, sub_buf.view())?;
-                    batch.set_buffer(4, wt_chunk)?;
-                    batch.set_buffer(5, cce_scratch.row_max().slice(s_rel * 4, cs * 4)?)?;
-                    batch.set_buffer(6, cce_scratch.row_sum().slice(s_rel * 4, cs * 4)?)?;
-                    batch.set_buffer(7, distill_scratch.kl_acc.slice(s_rel * 4, cs * 4)?)?;
-                    batch.set_buffer(8, distill_scratch.mass_acc.slice(s_rel * 4, cs * 4)?)?;
-                    batch.set_bytes(9, &tp)?;
-                    batch.dispatch_threadgroups((1, cs, 1), (256, 1, 1))?;
-                    batch.barrier()?;
+                        let tp = DistillKlTileParams {
+                            rows: cs as u32,
+                            chunk_v: cv as u32,
+                            v_offset: v0 as u32,
+                            top_k: k as u32,
+                            temperature: params.temperature,
+                            softcap: params.softcap,
+                            is_first: u32::from(v0 == 0),
+                            has_subspace_weights: has_subspace,
+                            scale_by_t2: scale_t2,
+                            renormalize_topk: 0,
+                            has_vocab_map: 0,
+                            vocab_map_len: 0,
+                        };
+                        batch.set_kernel(&self.kl_lse_update_bf16)?;
+                        batch.set_buffer(0, z_view)?;
+                        batch.set_buffer(1, tid_chunk)?;
+                        batch.set_buffer(2, tprob_chunk)?;
+                        batch.set_buffer(3, sub_buf.view())?;
+                        batch.set_buffer(4, wt_chunk)?;
+                        batch.set_buffer(5, cce_scratch.row_max().slice(s_rel * 4, cs * 4)?)?;
+                        batch.set_buffer(6, cce_scratch.row_sum().slice(s_rel * 4, cs * 4)?)?;
+                        batch.set_buffer(7, distill_scratch.kl_acc.slice(s_rel * 4, cs * 4)?)?;
+                        batch.set_buffer(8, distill_scratch.mass_acc.slice(s_rel * 4, cs * 4)?)?;
+                        batch.set_bytes(9, &tp)?;
+                        batch.dispatch_threadgroups((1, cs, 1), (256, 1, 1))?;
+                        batch.barrier()?;
 
-                    s_rel += cs;
+                        s_rel += cs;
+                    }
+                    v0 += cv;
                 }
-                v0 += cv;
             }
 
             // Finalize per-token LSE and KL loss across the full group
@@ -389,7 +497,7 @@ impl<B: Backend> SharedDistillOps<B> {
                     let wt_chunk = row_weights.slice(s0 * 4, cs * 4)?;
                     let z_view = cce_scratch.z_tile().slice(0, cs * cv * 2)?;
 
-                    if !single_v_tile || multi_s_chunk {
+                    if pass1_fused || !single_v_tile || multi_s_chunk {
                         train_ops.bf16_gemm_nt(
                             batch,
                             B::reborrow(h_chunk),
@@ -449,6 +557,11 @@ impl<B: Backend> SharedDistillOps<B> {
                         false,
                     )?;
                     if let Some(dw_tile) = dw_tile_opt {
+                        let dw_beta = if !accumulate_d_lm_head && s_grp == 0 && s_rel == 0 {
+                            0.0
+                        } else {
+                            1.0
+                        };
                         train_ops.bf16_gemm_tn_f32(
                             batch,
                             z_view,
@@ -458,7 +571,7 @@ impl<B: Backend> SharedDistillOps<B> {
                             cs,
                             d,
                             1.0,
-                            1.0,
+                            dw_beta,
                             false,
                         )?;
                     }

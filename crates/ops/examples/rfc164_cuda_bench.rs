@@ -684,7 +684,7 @@ fn run_suite<B: Backend + TrainBackend>(
         };
         let iters = if quick { 2 } else { 10 };
         let us_cce = measure_step_batch(backend, 3, iters, |batch| {
-            train_ops.chunked_ce_bwd_bf16(
+            train_ops.chunked_ce_bwd_bf16_ex(
                 batch,
                 &hidden,
                 &lm_head,
@@ -696,6 +696,7 @@ fn run_suite<B: Backend + TrainBackend>(
                 &lp_out,
                 &scratch,
                 &cce_p,
+                false,
             )
         });
         // Fwd GEMM + d_hidden GEMM + d_lm_head GEMM = 6 * S * D * V
@@ -760,7 +761,7 @@ fn run_suite<B: Backend + TrainBackend>(
         };
         let iters = if quick { 2 } else { 10 };
         let us_kl = measure_step_batch(backend, 3, iters, |batch| {
-            distill_ops.chunked_topk_kl_bwd_bf16(
+            distill_ops.chunked_topk_kl_bwd_bf16_ex(
                 &train_ops,
                 batch,
                 &hidden,
@@ -775,6 +776,7 @@ fn run_suite<B: Backend + TrainBackend>(
                 &cce_scratch,
                 &scratch,
                 &kl_p,
+                false,
             )
         });
         let kl_flops = 6.0 * (seq_len as f64) * (hidden_dim as f64) * (vocab as f64);
@@ -2097,9 +2099,18 @@ fn run_suite<B: Backend + TrainBackend>(
                 is_cuda,
             )?;
             b.barrier()?;
-            train_ops.add_scaled_bf16(b, x.view(), proj_o.view(), proj_o.view(), 1.0, s * d)?;
-            b.barrier()?;
-            train_ops.rmsnorm_bf16(b, proj_o.view(), w_norm1.view(), norm2.view(), s, d, 1e-6)?;
+            train_ops.add_rmsnorm_bf16(
+                b,
+                x.view(),
+                proj_o.view(),
+                w_norm1.view(),
+                proj_o.view(),
+                norm2.view(),
+                1.0,
+                s,
+                d,
+                1e-6,
+            )?;
             b.barrier()?;
             train_ops.bf16_gemm_nt(
                 b,

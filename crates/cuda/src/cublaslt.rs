@@ -34,11 +34,11 @@ const AUTOTUNE_MAX_SLAB_BYTES: usize = 256 * 1024 * 1024;
 fn cublaslt_autotune_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("TENSA_CUDA_AUTOTUNE").is_ok_and(|v| {
+        // Default ON for large training GEMMs on SM80+ (caches fastest tactic on disk/RAM);
+        // set `TENSA_CUDA_AUTOTUNE=0` or `false` to opt out.
+        std::env::var("TENSA_CUDA_AUTOTUNE").map_or(true, |v| {
             let trimmed = v.trim();
-            trimmed == "1"
-                || trimmed.eq_ignore_ascii_case("true")
-                || trimmed.eq_ignore_ascii_case("full")
+            !(trimmed == "0" || trimmed.eq_ignore_ascii_case("false"))
         })
     })
 }
@@ -1122,7 +1122,9 @@ impl CublasLtFp8 {
                                 && cap_status
                                     != cu_sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
 
-                            if self.autotune && n_cands > 1 && !capturing {
+                            let gemm_ops = (desc.m as u128) * (desc.n as u128) * (desc.k as u128);
+                            if self.autotune && n_cands > 1 && !capturing && gemm_ops >= 64_000_000
+                            {
                                 let in_elem = desc.in_dtype.byte_size();
                                 let out_elem = desc.out_dtype.byte_size();
                                 let bytes_a = (a_rows as usize)

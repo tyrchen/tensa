@@ -312,6 +312,37 @@ fn run_distill_parity<B: TrainBackend>(dev: &Arc<B>) -> Result<()> {
         }
     }
 
+    // 2b. Verify fused Pass-1 (`default_cce` + `default_dist`) + write-only
+    // `accumulate_d_lm_head=false` overwriting the already-populated `d_lm_head_buf` matches the
+    // exact same FP64 reference!
+    {
+        let mut batch_ex = dev.begin_batch()?;
+        distill_ops.chunked_topk_kl_bwd_bf16_ex(
+            &train_ops,
+            &mut batch_ex,
+            &h_s_buf,
+            &w_s_buf,
+            &topk_ids_buf,
+            &topk_probs_buf,
+            &rw_buf,
+            Some(&sub_buf),
+            &d_hidden_buf,
+            Some(&d_lm_head_buf),
+            &loss_out_buf,
+            &default_cce,
+            &default_dist,
+            &kl_params,
+            false,
+        )?;
+        batch_ex.commit_and_wait()?;
+        let got_loss2 = read_f32(dev.as_ref(), &loss_out_buf, s)?;
+        let got_dh2 = read_bf16_as_f32(dev.as_ref(), &d_hidden_buf, s * d)?;
+        let got_dw2 = read_f32(dev.as_ref(), &d_lm_head_buf, v_student * d)?;
+        assert!(cosine_sim(&got_loss2, &ref_loss) >= 0.9999);
+        assert!(cosine_sim(&got_dh2, &ref_dh_f32) >= 0.9999);
+        assert!(cosine_sim(&got_dw2, &ref_dw_f32) >= 0.9999);
+    }
+
     // 3. Verify AudioTowerBwdOps::conv_reorder_{fwd,bwd}_bf16 exact linear adjoint & roundtrip
     let tower_ops = dev.load_audio_tower_bwd_ops()?;
     let (b_c, f_c, t_c, c_c) = (2_usize, 5, 7, 11);

@@ -1892,13 +1892,13 @@ TENSA_KERNEL_BOUNDS(256, 4) rmsnorm_bf16(
     }
 }
 
-TENSA_KERNEL add_rmsnorm_bf16(
+TENSA_KERNEL_BOUNDS(256, 4) add_rmsnorm_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* a,
     const bf16_t* b,
-    const bf16_t* weight,
+    const bf16_t* __restrict__ weight,
     bf16_t* res_out,
-    bf16_t* norm_out,
+    bf16_t* __restrict__ norm_out,
     float scale,
     uint d_dim,
     float eps
@@ -1916,27 +1916,123 @@ TENSA_KERNEL add_rmsnorm_bf16(
     bf16_t* rr = res_out + base;
     bf16_t* nr = norm_out + base;
 
+    const bool vec8 = ((d_dim & 7u) == 0u)
+        && ((reinterpret_cast<size_t>(ar) & 15u) == 0u)
+        && ((reinterpret_cast<size_t>(br) & 15u) == 0u)
+        && ((reinterpret_cast<size_t>(weight) & 15u) == 0u)
+        && ((reinterpret_cast<size_t>(rr) & 15u) == 0u)
+        && ((reinterpret_cast<size_t>(nr) & 15u) == 0u);
+
+    const uint d8 = d_dim >> 3;
     float sum_sq = 0.0f;
-    for (uint i = tid; i < d_dim; i += tg_size) {
-        float v = fmaf(scale, bf16_to_f32(__ldg(br + i)), bf16_to_f32(__ldg(ar + i)));
-        rr[i] = f32_to_bf16(v);
-        sum_sq = fmaf(v, v, sum_sq);
+
+    // Single-pass register-cached 128-bit `uint4` fast path for `d_dim <= 2048` (zero re-read of `rr`!).
+    if (vec8 && d8 <= tg_size) {
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+        float v4 = 0.0f, v5 = 0.0f, v6 = 0.0f, v7 = 0.0f;
+        if (tid < d8) {
+            const uint4 av = __ldg(reinterpret_cast<const uint4*>(ar) + tid);
+            const uint4 bv = __ldg(reinterpret_cast<const uint4*>(br) + tid);
+            v0 = fmaf(scale, bf16_to_f32(bv.x & 0xffffu), bf16_to_f32(av.x & 0xffffu));
+            v1 = fmaf(scale, bf16_to_f32(bv.x >> 16),     bf16_to_f32(av.x >> 16));
+            v2 = fmaf(scale, bf16_to_f32(bv.y & 0xffffu), bf16_to_f32(av.y & 0xffffu));
+            v3 = fmaf(scale, bf16_to_f32(bv.y >> 16),     bf16_to_f32(av.y >> 16));
+            v4 = fmaf(scale, bf16_to_f32(bv.z & 0xffffu), bf16_to_f32(av.z & 0xffffu));
+            v5 = fmaf(scale, bf16_to_f32(bv.z >> 16),     bf16_to_f32(av.z >> 16));
+            v6 = fmaf(scale, bf16_to_f32(bv.w & 0xffffu), bf16_to_f32(av.w & 0xffffu));
+            v7 = fmaf(scale, bf16_to_f32(bv.w >> 16),     bf16_to_f32(av.w >> 16));
+            sum_sq = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3,
+                     fmaf(v4, v4, fmaf(v5, v5, fmaf(v6, v6, v7 * v7)))))));
+            reinterpret_cast<uint4*>(rr)[tid] = make_uint4(
+                tensa_bf16_detail::pack_f32x2_bf16(v0, v1),
+                tensa_bf16_detail::pack_f32x2_bf16(v2, v3),
+                tensa_bf16_detail::pack_f32x2_bf16(v4, v5),
+                tensa_bf16_detail::pack_f32x2_bf16(v6, v7)
+            );
+        }
+        sum_sq = simd_sum(sum_sq);
+        if (lane == 0u) partial[sg] = sum_sq;
+        __syncthreads();
+        const uint num_sg = (tg_size + 31u) >> 5;
+        if (sg == 0u) {
+            float tot = simd_sum((lane < num_sg) ? partial[lane] : 0.0f);
+            if (lane == 0u) partial[0] = rsqrtf(tot / float(d_dim) + eps);
+        }
+        __syncthreads();
+        const float inv_rms = partial[0];
+        if (tid < d8) {
+            const uint4 wv = __ldg(reinterpret_cast<const uint4*>(weight) + tid);
+            reinterpret_cast<uint4*>(nr)[tid] = make_uint4(
+                tensa_bf16_detail::pack_f32x2_bf16(bf16_to_f32(wv.x & 0xffffu) * (v0 * inv_rms), bf16_to_f32(wv.x >> 16) * (v1 * inv_rms)),
+                tensa_bf16_detail::pack_f32x2_bf16(bf16_to_f32(wv.y & 0xffffu) * (v2 * inv_rms), bf16_to_f32(wv.y >> 16) * (v3 * inv_rms)),
+                tensa_bf16_detail::pack_f32x2_bf16(bf16_to_f32(wv.z & 0xffffu) * (v4 * inv_rms), bf16_to_f32(wv.z >> 16) * (v5 * inv_rms)),
+                tensa_bf16_detail::pack_f32x2_bf16(bf16_to_f32(wv.w & 0xffffu) * (v6 * inv_rms), bf16_to_f32(wv.w >> 16) * (v7 * inv_rms))
+            );
+        }
+        return;
+    }
+
+    if (vec8) {
+        const uint4* av4 = reinterpret_cast<const uint4*>(ar);
+        const uint4* bv4 = reinterpret_cast<const uint4*>(br);
+        uint4* rv4 = reinterpret_cast<uint4*>(rr);
+        for (uint i = tid; i < d8; i += tg_size) {
+            const uint4 av = __ldg(av4 + i);
+            const uint4 bv = __ldg(bv4 + i);
+            const float v0 = fmaf(scale, bf16_to_f32(bv.x & 0xffffu), bf16_to_f32(av.x & 0xffffu));
+            const float v1 = fmaf(scale, bf16_to_f32(bv.x >> 16),     bf16_to_f32(av.x >> 16));
+            const float v2 = fmaf(scale, bf16_to_f32(bv.y & 0xffffu), bf16_to_f32(av.y & 0xffffu));
+            const float v3 = fmaf(scale, bf16_to_f32(bv.y >> 16),     bf16_to_f32(av.y >> 16));
+            const float v4 = fmaf(scale, bf16_to_f32(bv.z & 0xffffu), bf16_to_f32(av.z & 0xffffu));
+            const float v5 = fmaf(scale, bf16_to_f32(bv.z >> 16),     bf16_to_f32(av.z >> 16));
+            const float v6 = fmaf(scale, bf16_to_f32(bv.w & 0xffffu), bf16_to_f32(av.w & 0xffffu));
+            const float v7 = fmaf(scale, bf16_to_f32(bv.w >> 16),     bf16_to_f32(av.w >> 16));
+            sum_sq = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3,
+                     fmaf(v4, v4, fmaf(v5, v5, fmaf(v6, v6, fmaf(v7, v7, sum_sq))))))));
+            rv4[i] = make_uint4(
+                tensa_bf16_detail::pack_f32x2_bf16(v0, v1),
+                tensa_bf16_detail::pack_f32x2_bf16(v2, v3),
+                tensa_bf16_detail::pack_f32x2_bf16(v4, v5),
+                tensa_bf16_detail::pack_f32x2_bf16(v6, v7)
+            );
+        }
+    } else {
+        for (uint i = tid; i < d_dim; i += tg_size) {
+            float v = fmaf(scale, bf16_to_f32(__ldg(br + i)), bf16_to_f32(__ldg(ar + i)));
+            rr[i] = f32_to_bf16(v);
+            sum_sq = fmaf(v, v, sum_sq);
+        }
     }
     sum_sq = simd_sum(sum_sq);
     if (lane == 0u) partial[sg] = sum_sq;
     __syncthreads();
 
     const uint num_sg = (tg_size + 31u) >> 5;
-    if (tid == 0u) {
-        float total = 0.0f;
-        for (uint s = 0u; s < num_sg; ++s) total += partial[s];
-        partial[0] = rsqrtf(total / float(d_dim) + eps);
+    if (sg == 0u) {
+        float total = simd_sum((lane < num_sg) ? partial[lane] : 0.0f);
+        if (lane == 0u) partial[0] = rsqrtf(total / float(d_dim) + eps);
     }
     __syncthreads();
     const float inv_rms = partial[0];
 
-    for (uint i = tid; i < d_dim; i += tg_size) {
-        nr[i] = f32_to_bf16(bf16_to_f32(__ldg(weight + i)) * (bf16_to_f32(rr[i]) * inv_rms));
+    if (vec8) {
+        const uint4* rv4 = reinterpret_cast<const uint4*>(rr);
+        const uint4* wv4 = reinterpret_cast<const uint4*>(weight);
+        uint4* nv4 = reinterpret_cast<uint4*>(nr);
+        for (uint i = tid; i < d8; i += tg_size) {
+            const uint4 rv = __ldg(rv4 + i);
+            const uint4 wv = __ldg(wv4 + i);
+            nv4[i] = make_uint4(
+                tensa_bf16_detail::pack_f32x2_bf16(bf16_to_f32(wv.x & 0xffffu) * (bf16_to_f32(rv.x & 0xffffu) * inv_rms), bf16_to_f32(wv.x >> 16) * (bf16_to_f32(rv.x >> 16) * inv_rms)),
+                tensa_bf16_detail::pack_f32x2_bf16(bf16_to_f32(wv.y & 0xffffu) * (bf16_to_f32(rv.y & 0xffffu) * inv_rms), bf16_to_f32(wv.y >> 16) * (bf16_to_f32(rv.y >> 16) * inv_rms)),
+                tensa_bf16_detail::pack_f32x2_bf16(bf16_to_f32(wv.z & 0xffffu) * (bf16_to_f32(rv.z & 0xffffu) * inv_rms), bf16_to_f32(wv.z >> 16) * (bf16_to_f32(rv.z >> 16) * inv_rms)),
+                tensa_bf16_detail::pack_f32x2_bf16(bf16_to_f32(wv.w & 0xffffu) * (bf16_to_f32(rv.w & 0xffffu) * inv_rms), bf16_to_f32(wv.w >> 16) * (bf16_to_f32(rv.w >> 16) * inv_rms))
+            );
+        }
+    } else {
+        for (uint i = tid; i < d_dim; i += tg_size) {
+            nr[i] = f32_to_bf16(bf16_to_f32(__ldg(weight + i)) * (bf16_to_f32(rr[i]) * inv_rms));
+        }
     }
 }
 
