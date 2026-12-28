@@ -66,3 +66,11 @@ cargo run --release -p tensa-chotu-tts -- train \
 | Gate-3 `smoke-test` (Apple M5 Pro Metal 4.1 vs NVIDIA T4 CUDA 13.0) | `s1_loss = 2.414830` (exact cross-backend parity) |
 | Exported `chotu_v0_3_stream_int8.onnx` (official `int8_mm` default) | `1.249 MB`, 10 external `voices/*.bin` (`896 B` each), 0-byte `vocab.json` diff, `TTFA = 3.5–4.6 ms`, `stream_corr = 0.9873` |
 | Exported `chotu_v0_3_stream_int8_min.onnx` (sub-1 MB tier) | `992,423 bytes (0.992 MB)`, `TTFA = 3.3–5.2 ms` |
+
+## Standalone Browser / WASM Inference & SDK
+
+The zero-dependency **64 KB pure-Rust `wasm32 + simd128`** streaming runtime (`chotu-tts-core`), TypeScript browser SDK (`@tyrchen/chotu-tts-web`), static demo, `.pt -> .ctts` exporter, and full `v13_s2_clean` training recipe live in the standalone open-source repository:
+
+- GitHub: [`tyrchen/chotu-tts-rs`](https://github.com/tyrchen/chotu-tts-rs)
+- Live Browser Demo: [`mlpupil/chotu-tts-bilingual` (HF Space)](https://huggingface.co/spaces/mlpupil/chotu-tts-bilingual)
+- Weights & Dataset: [`mlpupil/chotu-v03-bilingual-ckpt`](https://huggingface.co/mlpupil/chotu-v03-bilingual-ckpt) · [`mlpupil/chotu-v03-bilingual-lance`](https://huggingface.co/datasets/mlpupil/chotu-v03-bilingual-lance)
