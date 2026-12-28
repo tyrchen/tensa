@@ -275,11 +275,12 @@ fn test_blackwell_opt_closure_metal() {
 #[cfg(feature = "cuda")]
 #[test]
 fn test_blackwell_opt_closure_cuda() {
+    let Ok(ctx) = tensa_cuda::CudaContext::with_ordinal(0) else {
+        // CPU-only CI runners compile with `--features cuda` without a physical GPU.
+        return;
+    };
     let cpu = Device::new(Arc::new(CpuContext::new())).expect("cpu");
-    let cuda = Device::new(Arc::new(
-        tensa_cuda::CudaContext::with_ordinal(0).expect("cuda"),
-    ))
-    .expect("dev");
+    let cuda = Device::new(Arc::new(ctx)).expect("dev");
     check_two_stage_reduce_all_ops(&cuda, &cpu);
     check_adamw_zero_copy_foreach_and_cow(&cuda);
 }
