@@ -101,6 +101,7 @@ pub struct MoeFusedRouterParams {
 /// Pre-compiled backend-generic Sigmoid-Bias MoE router and GPU logits Top-K dispatcher.
 pub struct SharedMoeRouterOps<B: Backend> {
     sigmoid_bias_router_f32: B::Kernel,
+    sigmoid_bias_router_bf16: B::Kernel,
     linear_sigmoid_bias_router_bf16: B::Kernel,
     bf16_logits_topk_pass1_f32: B::Kernel,
     bf16_logits_topk_pass2_f32: B::Kernel,
@@ -122,6 +123,7 @@ impl<B: Backend> SharedMoeRouterOps<B> {
     pub fn from_library(dev: &B, lib: &B::Library) -> Result<Self> {
         Ok(Self {
             sigmoid_bias_router_f32: lib.kernel("moe_sigmoid_bias_router_f32")?,
+            sigmoid_bias_router_bf16: lib.kernel("moe_sigmoid_bias_router_bf16")?,
             linear_sigmoid_bias_router_bf16: lib.kernel("moe_linear_sigmoid_bias_router_bf16")?,
             bf16_logits_topk_pass1_f32: lib.kernel("bf16_logits_topk_pass1_f32")?,
             bf16_logits_topk_pass2_f32: lib.kernel("bf16_logits_topk_pass2_f32")?,
@@ -403,6 +405,93 @@ impl<B: Backend> SharedMoeRouterOps<B> {
         p.has_bias = u32::from(bias_f32.is_some());
         enc.set_kernel(&self.sigmoid_bias_router_f32)?;
         enc.set_buffer(0, logits_f32)?;
+        match bias_f32 {
+            Some(b) => enc.set_buffer(1, b)?,
+            None => enc.set_buffer(1, self.dummy_buf.view())?,
+        }
+        enc.set_buffer(2, topk_idx_u32)?;
+        enc.set_buffer(3, topk_w_f32)?;
+        enc.set_bytes(4, &p)?;
+        enc.dispatch_threadgroups((t, 1, 1), (32, 1, 1))
+    }
+
+    /// Encodes warp-parallel Sigmoid + optional `e_score_correction_bias` Top-K routing directly
+    /// over BF16 router logits `[T, E]`, eliminating an intermediate `bf16_to_f32` cast and
+    /// barrier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    pub fn sigmoid_bias_topk_bf16(
+        &self,
+        enc: &mut B::Batch,
+        logits_bf16: B::View<'_>,
+        bias_f32: Option<B::View<'_>>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        mut p: MoeSigmoidRouterParams,
+    ) -> Result<()> {
+        const K: &str = "SharedMoeRouterOps::sigmoid_bias_topk_bf16";
+        let t = p.num_tokens as usize;
+        let e = p.num_experts as usize;
+        let k = p.top_k as usize;
+        let ng = p.n_group as usize;
+        let tkg = p.topk_group as usize;
+        if t == 0
+            || e == 0
+            || e > MOE_ROUTER_MAX_EXPERTS
+            || k == 0
+            || k > MOE_ROUTER_MAX_TOP_K
+            || k > e
+            || ng == 0
+            || ng > 64
+            || tkg == 0
+            || tkg > ng
+            || !e.is_multiple_of(ng)
+            || !p.route_scale.is_finite()
+            || !p.norm_eps.is_finite()
+            || p.norm_eps < 0.0
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!("invalid router params: {p:?}"),
+            });
+        }
+        let logits_need = t
+            .checked_mul(e)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "logits byte size overflow".to_owned(),
+            })?;
+        let out_need = t
+            .checked_mul(k)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "output byte size overflow".to_owned(),
+            })?;
+        if logits_bf16.len_bytes() < logits_need
+            || topk_idx_u32.len_bytes() < out_need
+            || topk_w_f32.len_bytes() < out_need
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "undersized logits or output buffer".to_owned(),
+            });
+        }
+        if let Some(ref b) = bias_f32
+            && b.len_bytes() < e * 4
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "undersized bias buffer".to_owned(),
+            });
+        }
+
+        p.has_bias = u32::from(bias_f32.is_some());
+        enc.set_kernel(&self.sigmoid_bias_router_bf16)?;
+        enc.set_buffer(0, logits_bf16)?;
         match bias_f32 {
             Some(b) => enc.set_buffer(1, b)?,
             None => enc.set_buffer(1, self.dummy_buf.view())?,

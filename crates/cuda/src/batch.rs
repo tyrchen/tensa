@@ -720,16 +720,35 @@ impl CommandBatch {
             if prof {
                 let mut ms: f32 = 0.0;
                 #[allow(unsafe_code)]
-                unsafe {
+                let sync_rc = unsafe {
                     let _ = sys::cuEventRecord(ev_end, stream);
-                    let _ = sys::cuEventSynchronize(ev_end);
-                    let _ = sys::cuEventElapsedTime(&raw mut ms, ev_start, ev_end);
-                }
+                    let rc = sys::cuEventSynchronize(ev_end);
+                    if rc == sys::CUresult::CUDA_SUCCESS {
+                        let _ = sys::cuEventElapsedTime(&raw mut ms, ev_start, ev_end);
+                    }
+                    rc
+                };
                 let name = self
                     .storage
                     .launch_names
                     .get(launch_idx)
                     .map_or("<unknown>", Arc::as_ref);
+                if sync_rc != sys::CUresult::CUDA_SUCCESS {
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        if !ev_start.is_null() {
+                            let _ = sys::cuEventDestroy_v2(ev_start);
+                        }
+                        if !ev_end.is_null() {
+                            let _ = sys::cuEventDestroy_v2(ev_end);
+                        }
+                    }
+                    return Err(BackendError::Execution(format!(
+                        "CUDA kernel `{name}` (launch #{launch_idx}, grid={:?}, block={:?}) \
+                         failed: {sync_rc:?}",
+                        launch.grid, launch.block
+                    )));
+                }
                 let e = prof_stats.entry(name.to_owned()).or_insert((0, 0.0));
                 e.0 += 1;
                 e.1 += f64::from(ms);

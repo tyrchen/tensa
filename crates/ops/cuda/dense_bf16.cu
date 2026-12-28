@@ -3094,14 +3094,34 @@ TENSA_KERNEL_BOUNDS(128, 4) qmv_lm_head_argmax_bf16(
 
     float best_v = -INFINITY;
     uint best_i = 0xffffffffu;
-    const bool vec4 = ((k_dim & 3u) == 0u)
+    const bool vec8 = ((k_dim & 7u) == 0u)
+        && ((reinterpret_cast<size_t>(x) & 15u) == 0u)
+        && ((reinterpret_cast<size_t>(w) & 15u) == 0u);
+    const bool vec4 = !vec8
+        && ((k_dim & 3u) == 0u)
         && ((reinterpret_cast<size_t>(x) & 7u) == 0u)
         && ((reinterpret_cast<size_t>(w) & 7u) == 0u);
 
     for (uint row = start + sgitg; row < end; row += 4u) {
         const bf16_t* wr = w + static_cast<ulong>(row) * static_cast<ulong>(k_dim);
         float acc = 0.0f;
-        if (vec4) {
+        if (vec8) {
+            const uint k8 = k_dim >> 3;
+            const uint4* xv4 = reinterpret_cast<const uint4*>(x);
+            const uint4* wv4 = reinterpret_cast<const uint4*>(wr);
+            for (uint i = lane; i < k8; i += 32u) {
+                const uint4 xr = __ldg(xv4 + i);
+                const uint4 wv = __ldg(wv4 + i);
+                acc = fmaf(bf16_to_f32(xr.x & 0xffffu), bf16_to_f32(wv.x & 0xffffu), acc);
+                acc = fmaf(bf16_to_f32(xr.x >> 16),     bf16_to_f32(wv.x >> 16),     acc);
+                acc = fmaf(bf16_to_f32(xr.y & 0xffffu), bf16_to_f32(wv.y & 0xffffu), acc);
+                acc = fmaf(bf16_to_f32(xr.y >> 16),     bf16_to_f32(wv.y >> 16),     acc);
+                acc = fmaf(bf16_to_f32(xr.z & 0xffffu), bf16_to_f32(wv.z & 0xffffu), acc);
+                acc = fmaf(bf16_to_f32(xr.z >> 16),     bf16_to_f32(wv.z >> 16),     acc);
+                acc = fmaf(bf16_to_f32(xr.w & 0xffffu), bf16_to_f32(wv.w & 0xffffu), acc);
+                acc = fmaf(bf16_to_f32(xr.w >> 16),     bf16_to_f32(wv.w >> 16),     acc);
+            }
+        } else if (vec4) {
             for (uint k = lane * 4u; k < k_dim; k += 128u) {
                 acc += tensa_dot4(bf16x4_to_f32x4(x + k), bf16x4_to_f32x4(wr + k));
             }

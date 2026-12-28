@@ -70,7 +70,7 @@ pub struct NemotronOps<B: Backend> {
     f32_to_bf16: B::Kernel,
     bf16_to_f32: B::Kernel,
     dummy_buf: B::Buffer,
-    is_cuda: bool,
+    pub(crate) is_cuda: bool,
 }
 
 impl<B: Backend> fmt::Debug for NemotronOps<B> {

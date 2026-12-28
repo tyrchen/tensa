@@ -202,6 +202,39 @@ enum EosTokenField {
     Many(Vec<u32>),
 }
 
+/// Float field accepting plain JSON numbers, `"Infinity"`/`"-Infinity"` strings, or
+/// `transformers 5.x` / NVIDIA ModelOpt tagged objects (`{"__float__": "Infinity"}`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum FloatOrTagged {
+    Number(f32),
+    Tagged {
+        #[serde(rename = "__float__")]
+        value: String,
+    },
+    Text(String),
+}
+
+impl FloatOrTagged {
+    fn to_f32(&self) -> Result<f32> {
+        match self {
+            Self::Number(v) => Ok(*v),
+            Self::Tagged { value } | Self::Text(value) => parse_special_f32(value),
+        }
+    }
+}
+
+fn parse_special_f32(raw: &str) -> Result<f32> {
+    match raw.trim() {
+        "Infinity" | "+Infinity" | "inf" | "+inf" | "INF" | "+INF" => Ok(f32::INFINITY),
+        "-Infinity" | "-inf" | "-INF" => Ok(f32::NEG_INFINITY),
+        "NaN" | "nan" | "NAN" => Ok(f32::NAN),
+        other => other.parse::<f32>().map_err(|_| {
+            NemotronError::InvalidConfig(format!("invalid float literal `{raw}` in config.json"))
+        }),
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct RawQuantConfig {
     bits: Option<u32>,
@@ -279,7 +312,7 @@ struct RawNemotronConfig {
     #[serde(default = "default_mamba_act")]
     mamba_hidden_act: String,
     #[serde(default)]
-    time_step_limit: Option<[f32; 2]>,
+    time_step_limit: Option<[FloatOrTagged; 2]>,
     #[serde(default)]
     tie_word_embeddings: bool,
     #[serde(default = "default_bos")]
@@ -531,9 +564,10 @@ impl NemotronConfig {
         let n_shared_experts = raw.n_shared_experts.unwrap_or(0);
         let num_experts_per_tok = raw.num_experts_per_tok.unwrap_or(0);
         let norm_eps = raw.layer_norm_epsilon.or(raw.norm_eps).unwrap_or(1e-5);
-        let time_step_limit = raw
-            .time_step_limit
-            .map_or((0.0, f32::INFINITY), |[lo, hi]| (lo, hi));
+        let time_step_limit = match raw.time_step_limit {
+            Some([lo, hi]) => (lo.to_f32()?, hi.to_f32()?),
+            None => (0.0, f32::INFINITY),
+        };
 
         let eos_token_ids = match raw.eos_token_id {
             Some(EosTokenField::Single(id)) => vec![id],
@@ -764,4 +798,38 @@ fn parse_mlx_quant(raw: Option<&RawQuantConfig>) -> Result<Option<MlxQuantConfig
         )));
     }
     Ok(Some(MlxQuantConfig { bits, group_size }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_modelopt_nvfp4_tagged_infinity_time_step_limit() {
+        let json = r#"{
+            "model_type": "nemotron_h",
+            "vocab_size": 131072,
+            "hidden_size": 2688,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "moe_intermediate_size": 1856,
+            "moe_shared_expert_intermediate_size": 3712,
+            "n_routed_experts": 128,
+            "n_shared_experts": 1,
+            "num_experts_per_tok": 6,
+            "mamba_num_heads": 64,
+            "mamba_head_dim": 64,
+            "ssm_state_size": 128,
+            "n_groups": 8,
+            "chunk_size": 128,
+            "hybrid_override_pattern": "ME*",
+            "time_step_limit": [0.0, {"__float__": "Infinity"}]
+        }"#;
+        let cfg =
+            NemotronConfig::from_json_bytes(json.as_bytes()).expect("parse ModelOpt NVFP4 config");
+        assert_eq!(cfg.time_step_limit.0, 0.0);
+        assert!(cfg.time_step_limit.1.is_infinite() && cfg.time_step_limit.1.is_sign_positive());
+    }
 }

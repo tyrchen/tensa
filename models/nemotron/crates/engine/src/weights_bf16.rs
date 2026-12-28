@@ -324,7 +324,7 @@ impl<B: Backend> NemotronWeightBackend<B> for Bf16Weights<B> {
         topk_w_f32: B::View<'_>,
         inter_bf16: B::View<'_>,
         out_f32: B::View<'_>,
-        _grouped_scratch: Option<(B::View<'_>, B::View<'_>, B::View<'_>)>,
+        grouped_scratch: Option<(B::View<'_>, B::View<'_>, B::View<'_>)>,
         num_tokens: usize,
     ) -> Result<()> {
         let m = self
@@ -341,7 +341,7 @@ impl<B: Backend> NemotronWeightBackend<B> for Bf16Weights<B> {
             outer_denom: 1.0,
             pad0: 0,
         };
-        ops.relu2_moe.bf16_moe_forward_f32(
+        ops.relu2_moe.bf16_moe_forward_grouped_f32(
             enc,
             x_bf16,
             m.w1.view(),
@@ -350,6 +350,7 @@ impl<B: Backend> NemotronWeightBackend<B> for Bf16Weights<B> {
             topk_w_f32,
             inter_bf16,
             out_f32,
+            grouped_scratch,
             p,
         )?;
         Ok(())

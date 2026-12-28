@@ -41,7 +41,6 @@ pub(crate) struct NemotronScratch<B: Backend> {
     pub mamba_chunk_states_f32: B::Buffer,
     // MoE scratch
     pub moe_router_logits_bf16: B::Buffer,
-    pub moe_router_logits_f32: B::Buffer,
     pub moe_topk_idx_u32: B::Buffer,
     pub moe_topk_w_f32: B::Buffer,
     pub moe_inter_bf16: B::Buffer,
@@ -121,7 +120,6 @@ impl<B: Backend> NemotronScratch<B> {
 
         let (
             moe_router_logits_bf16,
-            moe_router_logits_f32,
             moe_topk_idx_u32,
             moe_topk_w_f32,
             moe_inter_bf16,
@@ -142,7 +140,6 @@ impl<B: Backend> NemotronScratch<B> {
             };
             (
                 alloc_dev(t * e * 2)?,
-                alloc_dev(t * e * 4)?,
                 alloc_dev(pairs * 4)?,
                 alloc_dev(pairs * 4)?,
                 alloc_dev(pairs * cfg.moe_intermediate_size * 2)?,
@@ -155,7 +152,6 @@ impl<B: Backend> NemotronScratch<B> {
             )
         } else {
             (
-                alloc_dev(64)?,
                 alloc_dev(64)?,
                 alloc_dev(64)?,
                 alloc_dev(64)?,
@@ -223,7 +219,6 @@ impl<B: Backend> NemotronScratch<B> {
             mamba_acs_f32,
             mamba_chunk_states_f32,
             moe_router_logits_bf16,
-            moe_router_logits_f32,
             moe_topk_idx_u32,
             moe_topk_w_f32,
             moe_inter_bf16,
@@ -253,7 +248,7 @@ impl<B: Backend> NemotronScratch<B> {
     }
 
     pub(crate) fn memory_bytes(&self) -> u64 {
-        let bufs: [&B::Buffer; 38] = [
+        let bufs: [&B::Buffer; 37] = [
             &self.token_ids_host,
             &self.hidden_bf16,
             &self.norm_bf16,
@@ -266,7 +261,6 @@ impl<B: Backend> NemotronScratch<B> {
             &self.mamba_acs_f32,
             &self.mamba_chunk_states_f32,
             &self.moe_router_logits_bf16,
-            &self.moe_router_logits_f32,
             &self.moe_topk_idx_u32,
             &self.moe_topk_w_f32,
             &self.moe_inter_bf16,

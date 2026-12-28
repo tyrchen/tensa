@@ -1980,3 +1980,476 @@ fn test_route_b_mamba2_verify_and_rollback_metal_parity() {
         );
     }
 }
+
+#[test]
+fn test_moe_sigmoid_bias_router_bf16_matches_f32() {
+    let ctx = new_test_ctx();
+    let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
+    let ops = SharedMoeRouterOps::from_library(ctx.as_ref(), lib.library()).expect("router ops");
+
+    let mut rng = Rng::new(0xB16F_2026);
+    for (n_group, topk_group) in [(1u32, 1u32), (8u32, 4u32)] {
+        let t = 9usize;
+        let e = 128usize;
+        let k = 6usize;
+        let logits_raw = rng.vec(t * e, 2.0);
+        let logits_bf16_bytes = f32_to_bf16_bytes(&logits_raw);
+        let logits_q_f32 = bf16_bytes_to_f32(&logits_bf16_bytes);
+        let bias = rng.vec(e, 0.4);
+
+        let lb_bf16 = ctx
+            .device_buffer_from_slice(&logits_bf16_bytes)
+            .expect("logits_bf16");
+        let lb_f32 = ctx
+            .device_buffer_from_slice(&f32_bytes(&logits_q_f32))
+            .expect("logits_f32");
+        let bias_b = ctx
+            .device_buffer_from_slice(&f32_bytes(&bias))
+            .expect("bias");
+
+        let idx_f32 = ctx
+            .alloc_zeroed_buffer(t * k * 4, Placement::Host)
+            .expect("idx_f32");
+        let w_f32 = ctx
+            .alloc_zeroed_buffer(t * k * 4, Placement::Host)
+            .expect("w_f32");
+        let idx_bf16 = ctx
+            .alloc_zeroed_buffer(t * k * 4, Placement::Host)
+            .expect("idx_bf16");
+        let w_bf16 = ctx
+            .alloc_zeroed_buffer(t * k * 4, Placement::Host)
+            .expect("w_bf16");
+
+        let p = MoeSigmoidRouterParams {
+            num_tokens: t as u32,
+            num_experts: e as u32,
+            top_k: k as u32,
+            n_group,
+            topk_group,
+            has_bias: 1,
+            norm_topk_prob: 1,
+            route_scale: 2.5,
+            norm_eps: 1e-20,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+
+        let mut b = ctx.begin_batch().expect("batch");
+        ops.sigmoid_bias_topk_f32(
+            &mut b,
+            lb_f32.view(),
+            Some(bias_b.view()),
+            idx_f32.view(),
+            w_f32.view(),
+            p,
+        )
+        .expect("f32 router");
+        ops.sigmoid_bias_topk_bf16(
+            &mut b,
+            lb_bf16.view(),
+            Some(bias_b.view()),
+            idx_bf16.view(),
+            w_bf16.view(),
+            p,
+        )
+        .expect("bf16 router");
+        b.commit_and_wait().expect("wait");
+
+        assert_eq!(
+            read_u32::<TestBackend>(&idx_f32),
+            read_u32::<TestBackend>(&idx_bf16),
+            "bf16 vs f32 router topk indices mismatch (n_group={n_group})"
+        );
+        let diff = max_abs_diff(
+            &read_f32::<TestBackend>(&w_f32),
+            &read_f32::<TestBackend>(&w_bf16),
+        );
+        assert!(
+            diff < 1e-6,
+            "bf16 vs f32 router topk weights diff={diff} (n_group={n_group})"
+        );
+    }
+}
+
+#[test]
+fn test_bf16_moe_grouped_matches_ungrouped() {
+    let ctx = new_test_ctx();
+    let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
+    let ops = SharedRelu2MoeOps::<TestBackend>::from_library(lib.library()).expect("relu2 moe ops");
+
+    let mut rng = Rng::new(0xBF16_600D);
+    let t = 40usize;
+    let e = 16usize;
+    let k = 4usize;
+    let d = 64usize;
+    let inter = 96usize;
+    let pairs = t * k;
+
+    let x_bytes = f32_to_bf16_bytes(&rng.vec(t * d, 0.35));
+    let w1_bytes = f32_to_bf16_bytes(&rng.vec(e * inter * d, 0.15));
+    let w2_bytes = f32_to_bf16_bytes(&rng.vec(e * d * inter, 0.15));
+
+    // Mix heavily loaded experts (cnt >= 3 -> TC NAX tiles) and light experts (cnt <= 2 -> SIMT).
+    let mut topk_idx = Vec::with_capacity(pairs);
+    let mut topk_w = Vec::with_capacity(pairs);
+    for tok in 0..t {
+        let base = if tok < 2 { 12u32 } else { (tok % 4) as u32 * 3 };
+        for ki in 0..k {
+            topk_idx.push((base + ki as u32) % e as u32);
+            topk_w.push(0.15 + 0.1 * (ki as f32));
+        }
+    }
+
+    let x_b = ctx.device_buffer_from_slice(&x_bytes).expect("x");
+    let w1_b = ctx.device_buffer_from_slice(&w1_bytes).expect("w1");
+    let w2_b = ctx.device_buffer_from_slice(&w2_bytes).expect("w2");
+    let idx_b = ctx
+        .device_buffer_from_slice(&u32_bytes(&topk_idx))
+        .expect("idx");
+    let tw_b = ctx
+        .device_buffer_from_slice(&f32_bytes(&topk_w))
+        .expect("tw");
+    let inter_u = ctx
+        .alloc_zeroed_buffer(pairs * inter * 2, Placement::Device)
+        .expect("inter_u");
+    let out_u = ctx
+        .alloc_zeroed_buffer(t * d * 4, Placement::Host)
+        .expect("out_u");
+    let inter_g = ctx
+        .alloc_zeroed_buffer(pairs * inter * 2, Placement::Device)
+        .expect("inter_g");
+    let out_g = ctx
+        .alloc_zeroed_buffer(t * d * 4, Placement::Host)
+        .expect("out_g");
+    let tiles_b = ctx
+        .alloc_zeroed_buffer(pairs * NVFP_MOE_TILE_BYTES, Placement::Device)
+        .expect("tiles");
+    let tcnt_b = ctx
+        .alloc_zeroed_buffer(64, Placement::Device)
+        .expect("tcnt");
+    let part_b = ctx
+        .alloc_zeroed_buffer(pairs * d * 4, Placement::Device)
+        .expect("part");
+
+    let p = Relu2MoeParams {
+        num_tokens: t as u32,
+        top_k: k as u32,
+        hidden_dim: d as u32,
+        inter_dim: inter as u32,
+        num_experts: e as u32,
+        group_size: 1,
+        outer_denom: 1.0,
+        pad0: 0,
+    };
+
+    let mut b = ctx.begin_batch().expect("batch");
+    ops.bf16_moe_forward_f32(
+        &mut b,
+        x_b.view(),
+        w1_b.view(),
+        w2_b.view(),
+        idx_b.view(),
+        tw_b.view(),
+        inter_u.view(),
+        out_u.view(),
+        p,
+    )
+    .expect("ungrouped");
+    b.barrier().expect("bar");
+    ops.bf16_moe_forward_grouped_f32(
+        &mut b,
+        x_b.view(),
+        w1_b.view(),
+        w2_b.view(),
+        idx_b.view(),
+        tw_b.view(),
+        inter_g.view(),
+        out_g.view(),
+        Some((tiles_b.view(), tcnt_b.view(), part_b.view())),
+        p,
+    )
+    .expect("grouped");
+    b.commit_and_wait().expect("wait");
+
+    let diff = max_abs_diff(
+        &read_f32::<TestBackend>(&out_u),
+        &read_f32::<TestBackend>(&out_g),
+    );
+    assert!(diff < 2e-2, "bf16 grouped vs ungrouped max abs diff={diff}");
+}
+
+#[test]
+fn test_mamba2_chunked_ssd_dhead64_nstate128_fast_path_parity() {
+    let ctx = new_test_ctx();
+    let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
+    let ops = SharedMamba2Ops::from_library(ctx.as_ref(), lib.library()).expect("mamba2 ops");
+
+    // Exact Cascade-3 per-head dimensions (`d_head=64`, `n_state=128`, `chunk_size=16`) to
+    // exercise the coalesced 4-token CUDA `mamba2_ssd_chunk_output_f32` fast path.
+    let mut rng = Rng::new(0xC0A1_E5CE);
+    let t = 23usize;
+    let h = 4usize;
+    let d_head = 64usize;
+    let d_inner = h * d_head;
+    let n_groups = 2usize;
+    let n_state = 128usize;
+    let conv_dim = d_inner + 2 * n_groups * n_state;
+    let in_stride = d_inner + conv_dim + h;
+    let chunk_size = 16usize;
+    let num_chunks = t.div_ceil(chunk_size);
+
+    let proj_bytes = f32_to_bf16_bytes(&rng.vec(t * in_stride, 0.2));
+    let x_bc_bytes = f32_to_bf16_bytes(&rng.vec(t * conv_dim, 0.2));
+    let a_log: Vec<f32> = (0..h).map(|i| ((i + 1) as f32 * 0.25).ln()).collect();
+    let dt_bias = rng.vec(h, 0.15);
+    let d_skip: Vec<f32> = (0..h).map(|_| 0.9 + rng.f32(0.05)).collect();
+    let init_ssm = rng.vec(h * d_head * n_state, 0.05);
+
+    let proj_b = ctx.device_buffer_from_slice(&proj_bytes).expect("proj");
+    let xbc_b = ctx.device_buffer_from_slice(&x_bc_bytes).expect("xbc");
+    let a_b = ctx.device_buffer_from_slice(&f32_bytes(&a_log)).expect("a");
+    let dtb_b = ctx
+        .device_buffer_from_slice(&f32_bytes(&dt_bias))
+        .expect("dtb");
+    let d_b = ctx
+        .device_buffer_from_slice(&f32_bytes(&d_skip))
+        .expect("d");
+
+    // Reference: T=1 sequential recurrence
+    let ssm_ref = ctx.buffer_from_slice(&f32_bytes(&init_ssm)).expect("sref");
+    let y_step = ctx
+        .alloc_zeroed_buffer(d_inner * 4, Placement::Host)
+        .expect("ys");
+    let mut ref_y = Vec::with_capacity(t * d_inner);
+    for ti in 0..t {
+        let mut b = ctx.begin_batch().expect("b");
+        ops.ssm_step_f32(
+            &mut b,
+            xbc_b.slice(ti * conv_dim * 2, conv_dim * 2).expect("xbc_t"),
+            proj_b
+                .slice(ti * in_stride * 2, in_stride * 2)
+                .expect("proj_t"),
+            a_b.view(),
+            dtb_b.view(),
+            d_b.view(),
+            ssm_ref.view(),
+            y_step.view(),
+            Mamba2SsmParams {
+                num_tokens: 1,
+                num_heads: h as u32,
+                d_head: d_head as u32,
+                n_state: n_state as u32,
+                n_groups: n_groups as u32,
+                conv_dim: conv_dim as u32,
+                in_stride: in_stride as u32,
+                dt_off: (d_inner + conv_dim) as u32,
+                chunk_size: chunk_size as u32,
+                num_chunks: 1,
+                dt_min: 0.001,
+                dt_max: 0.1,
+            },
+        )
+        .expect("step");
+        b.commit_and_wait().expect("wait");
+        ref_y.extend_from_slice(&read_f32::<TestBackend>(&y_step));
+    }
+
+    // Chunked SSD
+    let ssm_chunk = ctx.buffer_from_slice(&f32_bytes(&init_ssm)).expect("sc");
+    let dt_buf = ctx
+        .alloc_zeroed_buffer(t * h * 4, Placement::Device)
+        .expect("dt");
+    let acs_buf = ctx
+        .alloc_zeroed_buffer(t * h * 4, Placement::Device)
+        .expect("acs");
+    let cs_buf = ctx
+        .alloc_zeroed_buffer(num_chunks * h * d_head * n_state * 4, Placement::Device)
+        .expect("cs");
+    let y_chunk = ctx
+        .alloc_zeroed_buffer(t * d_inner * 4, Placement::Host)
+        .expect("yc");
+
+    let mut b = ctx.begin_batch().expect("bc");
+    ops.chunked_ssd_window_f32(
+        &mut b,
+        xbc_b.view(),
+        proj_b.view(),
+        a_b.view(),
+        dtb_b.view(),
+        d_b.view(),
+        ssm_chunk.view(),
+        dt_buf.view(),
+        acs_buf.view(),
+        cs_buf.view(),
+        y_chunk.view(),
+        Mamba2SsmParams {
+            num_tokens: t as u32,
+            num_heads: h as u32,
+            d_head: d_head as u32,
+            n_state: n_state as u32,
+            n_groups: n_groups as u32,
+            conv_dim: conv_dim as u32,
+            in_stride: in_stride as u32,
+            dt_off: (d_inner + conv_dim) as u32,
+            chunk_size: chunk_size as u32,
+            num_chunks: num_chunks as u32,
+            dt_min: 0.001,
+            dt_max: 0.1,
+        },
+    )
+    .expect("ssd");
+    b.commit_and_wait().expect("wait");
+
+    let y_diff = max_abs_diff(&ref_y, &read_f32::<TestBackend>(&y_chunk));
+    let s_diff = max_abs_diff(
+        &read_f32::<TestBackend>(&ssm_ref),
+        &read_f32::<TestBackend>(&ssm_chunk),
+    );
+    assert!(
+        y_diff < 5e-4,
+        "chunked SSD d_head=64 n_state=128 y_diff={y_diff}"
+    );
+    assert!(
+        s_diff < 5e-4,
+        "chunked SSD d_head=64 n_state=128 s_diff={s_diff}"
+    );
+}
+
+#[test]
+fn test_nope_gqa_hd128_vectorized_matches_cpu_oracle() {
+    let ctx = new_test_ctx();
+    let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
+    let ops = SharedNopeAttnOps::<TestBackend>::from_library(lib.library()).expect("nope attn ops");
+
+    let mut rng = Rng::new(0x40FE_0128);
+    let q_len = 5usize;
+    let kv_len = 37usize;
+    let start_pos = kv_len - q_len;
+    let n_heads = 16usize;
+    let n_kv_heads = 2usize;
+    let hd = 128usize;
+    let scale = 1.0_f32 / (hd as f32).sqrt();
+
+    let q_bytes = f32_to_bf16_bytes(&rng.vec(q_len * n_heads * hd, 0.3));
+    let k_bytes = f32_to_bf16_bytes(&rng.vec(kv_len * n_kv_heads * hd, 0.3));
+    let v_bytes = f32_to_bf16_bytes(&rng.vec(kv_len * n_kv_heads * hd, 0.3));
+    let q_f32 = bf16_bytes_to_f32(&q_bytes);
+    let k_f32 = bf16_bytes_to_f32(&k_bytes);
+    let v_f32 = bf16_bytes_to_f32(&v_bytes);
+
+    let q_b = ctx.device_buffer_from_slice(&q_bytes).expect("q");
+    let k_b = ctx.device_buffer_from_slice(&k_bytes).expect("k");
+    let v_b = ctx.device_buffer_from_slice(&v_bytes).expect("v");
+    let out_b = ctx
+        .alloc_zeroed_buffer(q_len * n_heads * hd * 2, Placement::Host)
+        .expect("out");
+
+    // Also test split-KV decode on the final query row
+    let num_splits = 4usize;
+    let part_o = ctx
+        .alloc_zeroed_buffer(n_heads * num_splits * hd * 4, Placement::Device)
+        .expect("po");
+    let part_lse = ctx
+        .alloc_zeroed_buffer(n_heads * num_splits * 2 * 4, Placement::Device)
+        .expect("plse");
+    let out_dec = ctx
+        .alloc_zeroed_buffer(n_heads * hd * 2, Placement::Host)
+        .expect("out_dec");
+
+    let mut b = ctx.begin_batch().expect("b");
+    ops.gqa_attn_bf16(
+        &mut b,
+        q_b.view(),
+        k_b.view(),
+        v_b.view(),
+        out_b.view(),
+        NopeAttnParams {
+            q_len: q_len as u32,
+            kv_len: kv_len as u32,
+            start_pos: start_pos as u32,
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv_heads as u32,
+            head_dim: hd as u32,
+            num_splits: 1,
+            group_size: 0,
+            scale,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        },
+    )
+    .expect("gqa");
+    ops.gqa_decode_splitkv_bf16(
+        &mut b,
+        q_b.slice((q_len - 1) * n_heads * hd * 2, n_heads * hd * 2)
+            .expect("q_last"),
+        k_b.view(),
+        v_b.view(),
+        part_o.view(),
+        part_lse.view(),
+        out_dec.view(),
+        NopeAttnParams {
+            q_len: 1,
+            kv_len: kv_len as u32,
+            start_pos: (kv_len - 1) as u32,
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv_heads as u32,
+            head_dim: hd as u32,
+            num_splits: num_splits as u32,
+            group_size: 0,
+            scale,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        },
+    )
+    .expect("splitkv");
+    b.commit_and_wait().expect("wait");
+
+    let got = read_bf16::<TestBackend>(&out_b);
+    let got_dec = read_bf16::<TestBackend>(&out_dec);
+
+    let gqa = n_heads / n_kv_heads;
+    let mut oracle = vec![0.0_f32; q_len * n_heads * hd];
+    for qi in 0..q_len {
+        let max_k = (start_pos + qi + 1).min(kv_len);
+        for h in 0..n_heads {
+            let kvh = h / gqa;
+            let q_off = (qi * n_heads + h) * hd;
+            let mut scores = vec![0.0_f32; max_k];
+            let mut m = f32::NEG_INFINITY;
+            for (ki, score_slot) in scores.iter_mut().enumerate() {
+                let k_off = (ki * n_kv_heads + kvh) * hd;
+                let mut dot = 0.0_f32;
+                for d in 0..hd {
+                    dot += q_f32[q_off + d] * k_f32[k_off + d];
+                }
+                let s = dot * scale;
+                *score_slot = s;
+                m = m.max(s);
+            }
+            let mut l = 0.0_f32;
+            for s in &mut scores {
+                *s = (*s - m).exp();
+                l += *s;
+            }
+            for d in 0..hd {
+                let mut acc = 0.0_f32;
+                for (ki, &w) in scores.iter().enumerate() {
+                    acc += w * v_f32[(ki * n_kv_heads + kvh) * hd + d];
+                }
+                oracle[q_off + d] = acc / l;
+            }
+        }
+    }
+
+    let diff_prefill = max_abs_diff(&oracle, &got);
+    assert!(
+        diff_prefill < 5e-3,
+        "nope gqa hd=128 prefill diff={diff_prefill}"
+    );
+    let last_oracle = &oracle[(q_len - 1) * n_heads * hd..];
+    let diff_dec = max_abs_diff(last_oracle, &got_dec);
+    assert!(diff_dec < 5e-3, "nope gqa hd=128 splitkv diff={diff_dec}");
+}

@@ -256,7 +256,6 @@ impl<B: Backend> NemotronEngine<B> {
                     let k = self.cfg.num_experts_per_tok;
                     let pairs = t * k;
                     let logits_bf16 = self.scratch.moe_router_logits_bf16.slice(0, t * e * 2)?;
-                    let logits_f32 = self.scratch.moe_router_logits_f32.slice(0, t * e * 4)?;
                     let topk_idx = self.scratch.moe_topk_idx_u32.slice(0, pairs * 4)?;
                     let topk_w = self.scratch.moe_topk_w_f32.slice(0, pairs * 4)?;
                     let inter_bf16 = self
@@ -268,7 +267,7 @@ impl<B: Backend> NemotronEngine<B> {
                     let ts = Instant::now();
                     {
                         let mut enc = self.dev.begin_unretained_batch()?;
-                        if t == 1 && e <= MOE_ROUTER_MAX_EXPERTS {
+                        if t == 1 && !self.ops.is_cuda && e <= MOE_ROUTER_MAX_EXPERTS {
                             self.ops.router.linear_sigmoid_bias_topk_bf16(
                                 &mut enc,
                                 norm_view,
@@ -305,12 +304,9 @@ impl<B: Backend> NemotronEngine<B> {
                                 e,
                             )?;
                             enc.barrier()?;
-                            self.ops
-                                .bf16_to_f32(&mut enc, logits_bf16, logits_f32, t * e)?;
-                            enc.barrier()?;
-                            self.ops.router.sigmoid_bias_topk_f32(
+                            self.ops.router.sigmoid_bias_topk_bf16(
                                 &mut enc,
-                                logits_f32,
+                                logits_bf16,
                                 router
                                     .e_score_correction_bias
                                     .as_ref()

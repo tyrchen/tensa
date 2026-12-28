@@ -389,7 +389,6 @@ impl<B: Backend> NemotronEngine<B> {
         let pairs = t * k;
 
         let logits_bf16 = self.scratch.moe_router_logits_bf16.slice(0, t * e * 2)?;
-        let logits_f32 = self.scratch.moe_router_logits_f32.slice(0, t * e * 4)?;
         let topk_idx = self.scratch.moe_topk_idx_u32.slice(0, pairs * 4)?;
         let topk_w = self.scratch.moe_topk_w_f32.slice(0, pairs * 4)?;
         let inter_bf16 = self
@@ -407,13 +406,125 @@ impl<B: Backend> NemotronEngine<B> {
         };
 
         if t <= 4 && e <= MOE_ROUTER_MAX_EXPERTS {
-            // Decode & speculative verify (`1 <= t <= 4`) 3-stage concurrent DAG:
-            //   Stage 1: fused_router || shared_up
-            //   Stage 2: relu2(sh_inter) || routed_up   (when split backend supported)
-            //   Stage 3: shared_down     || routed_down
-            //   Stage 4: add3_f32_bf16_rmsnorm_bf16 (replaces add_f32_bf16 + barrier + add_rmsnorm)
-            // Using identical ungrouped routed kernels for `1 <= t <= 4` avoids 46 CSR tile-build/
-            // reduce dispatches on verify steps AND keeps T=2..=4 numerically identical to T=1.
+            // Decode & speculative verify (`1 <= t <= 4`) concurrent DAG:
+            //   - On Metal (narrower GPU, low launch overhead): single-dispatch fused
+            //     `linear_sigmoid_bias_topk_bf16` || `shared_up`.
+            //   - On CUDA (wide 100+ SM GPUs like Blackwell): `linear_bf16` fans out across `ceil(E
+            //     / 8)` CTAs in parallel (`bf16_gemv` / `bf16_gemv_smallm`) overlapped with
+            //     `shared_up`, followed by direct `sigmoid_bias_topk_bf16` (no `bf16_to_f32` cast)
+            //     overlapped with `relu2(sh_inter)`.
+            //   Using identical ungrouped routed kernels for `1 <= t <= 4` avoids 46 CSR
+            //   tile-build/reduce dispatches on verify steps AND keeps T=2..=4 numerically
+            //   identical to T=1.
+            if self.ops.is_cuda {
+                self.ops.linear_bf16(
+                    enc,
+                    norm_bf16,
+                    router.gate_w_bf16.view(),
+                    logits_bf16,
+                    t,
+                    d,
+                    e,
+                )?;
+                if has_shared {
+                    let sh_inter = self.scratch.moe_shared_inter_bf16.slice(0, t * i_sh * 2)?;
+                    self.weights.linear_bf16(
+                        enc,
+                        &self.ops,
+                        NemotronLinearTag::MoeSharedUp(slot),
+                        norm_bf16,
+                        sh_inter,
+                        t,
+                    )?;
+                }
+                enc.barrier()?;
+
+                let rp = MoeSigmoidRouterParams {
+                    num_tokens: t as u32,
+                    num_experts: e as u32,
+                    top_k: k as u32,
+                    n_group: self.cfg.n_group as u32,
+                    topk_group: self.cfg.topk_group as u32,
+                    has_bias: u32::from(router.e_score_correction_bias.is_some()),
+                    norm_topk_prob: u32::from(self.cfg.norm_topk_prob),
+                    route_scale: self.cfg.routed_scaling_factor,
+                    norm_eps: 1e-20,
+                    pad0: 0,
+                    pad1: 0,
+                    pad2: 0,
+                };
+                self.ops.router.sigmoid_bias_topk_bf16(
+                    enc,
+                    logits_bf16,
+                    router
+                        .e_score_correction_bias
+                        .as_ref()
+                        .map(DeviceBuffer::view),
+                    topk_idx,
+                    topk_w,
+                    rp,
+                )?;
+                if has_shared {
+                    let sh_inter = self.scratch.moe_shared_inter_bf16.slice(0, t * i_sh * 2)?;
+                    self.ops
+                        .relu2_moe
+                        .relu2_bf16(enc, sh_inter, sh_inter, t * i_sh)?;
+                }
+                enc.barrier()?;
+
+                if has_shared && self.weights.supports_split_moe_small() {
+                    let sh_inter = self.scratch.moe_shared_inter_bf16.slice(0, t * i_sh * 2)?;
+                    let sh_out = self.scratch.moe_shared_out_bf16.slice(0, t * d * 2)?;
+                    self.weights.moe_routed_up_small_bf16(
+                        enc, &self.ops, slot, norm_bf16, topk_idx, inter_bf16, t,
+                    )?;
+                    self.weights.linear_bf16(
+                        enc,
+                        &self.ops,
+                        NemotronLinearTag::MoeSharedDown(slot),
+                        sh_inter,
+                        sh_out,
+                        t,
+                    )?;
+                    enc.barrier()?;
+
+                    self.weights.moe_routed_down_small_f32(
+                        enc, &self.ops, slot, inter_bf16, topk_idx, topk_w, out_f32, t,
+                    )?;
+                } else {
+                    if has_shared {
+                        let sh_inter = self.scratch.moe_shared_inter_bf16.slice(0, t * i_sh * 2)?;
+                        let sh_out = self.scratch.moe_shared_out_bf16.slice(0, t * d * 2)?;
+                        self.weights.linear_bf16(
+                            enc,
+                            &self.ops,
+                            NemotronLinearTag::MoeSharedDown(slot),
+                            sh_inter,
+                            sh_out,
+                            t,
+                        )?;
+                    }
+                    self.weights.moe_routed_f32(
+                        enc, &self.ops, slot, norm_bf16, topk_idx, topk_w, inter_bf16, out_f32,
+                        None, t,
+                    )?;
+                }
+                enc.barrier()?;
+
+                self.ops.relu2_moe.add3_f32_bf16_rmsnorm_bf16(
+                    enc,
+                    hidden_bf16,
+                    out_f32,
+                    sh_out_opt,
+                    next_norm_w,
+                    norm_bf16,
+                    t,
+                    d,
+                    eps,
+                )?;
+                return Ok(());
+            }
+
             let fp = MoeFusedRouterParams {
                 num_tokens: t as u32,
                 hidden_dim: d as u32,
@@ -512,7 +623,8 @@ impl<B: Backend> NemotronEngine<B> {
             return Ok(());
         }
 
-        // Prefill path (T > 4): overlap router stages with shared expert, then 32-token CSR NAX.
+        // Prefill path (T > 4): overlap router linear with shared_up, then direct BF16
+        // sigmoid_bias_topk_bf16 (zero bf16_to_f32 cast/barrier) with relu2(sh_inter).
         self.ops.linear_bf16(
             enc,
             norm_bf16,
@@ -535,15 +647,6 @@ impl<B: Backend> NemotronEngine<B> {
         }
         enc.barrier()?;
 
-        self.ops.bf16_to_f32(enc, logits_bf16, logits_f32, t * e)?;
-        if has_shared {
-            let sh_inter = self.scratch.moe_shared_inter_bf16.slice(0, t * i_sh * 2)?;
-            self.ops
-                .relu2_moe
-                .relu2_bf16(enc, sh_inter, sh_inter, t * i_sh)?;
-        }
-        enc.barrier()?;
-
         let rp = MoeSigmoidRouterParams {
             num_tokens: t as u32,
             num_experts: e as u32,
@@ -558,9 +661,9 @@ impl<B: Backend> NemotronEngine<B> {
             pad1: 0,
             pad2: 0,
         };
-        self.ops.router.sigmoid_bias_topk_f32(
+        self.ops.router.sigmoid_bias_topk_bf16(
             enc,
-            logits_f32,
+            logits_bf16,
             router
                 .e_score_correction_bias
                 .as_ref()
@@ -569,6 +672,14 @@ impl<B: Backend> NemotronEngine<B> {
             topk_w,
             rp,
         )?;
+        if has_shared {
+            let sh_inter = self.scratch.moe_shared_inter_bf16.slice(0, t * i_sh * 2)?;
+            self.ops
+                .relu2_moe
+                .relu2_bf16(enc, sh_inter, sh_inter, t * i_sh)?;
+        }
+        enc.barrier()?;
+
         if has_shared {
             let sh_inter = self.scratch.moe_shared_inter_bf16.slice(0, t * i_sh * 2)?;
             let sh_out = self.scratch.moe_shared_out_bf16.slice(0, t * d * 2)?;
@@ -581,7 +692,6 @@ impl<B: Backend> NemotronEngine<B> {
                 t,
             )?;
         }
-        enc.barrier()?;
 
         let grouped = if t >= 2 {
             Some((

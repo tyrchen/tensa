@@ -80,6 +80,81 @@ TENSA_KERNEL nope_gqa_attn_bf16(
     uint h_cnt = (h_base < h_group_end)
         ? ((h_group_end - h_base < 4u) ? (h_group_end - h_base) : 4u) : 0u;
 
+    // Fast path for head_dim == 128 (Nemotron Cascade 3 / standard GQA):
+    // load all up to 4 query heads per warp into registers once, stream each K/V row once
+    // with 64-bit `uint2` (`bf16x4`) loads, and share every K/V fetch across all `h_cnt` heads.
+    if (hd == 128u && h_cnt > 0u) {
+        float q_reg[4][4];
+        float o_reg[4][4];
+        float m_run[4];
+        float l_run[4];
+#pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            m_run[r] = -INFINITY;
+            l_run[r] = 0.0f;
+            if (r < h_cnt) {
+                const uint2 qv = __ldg(
+                    reinterpret_cast<const uint2*>(Q + (static_cast<ulong>(qi) * p.n_heads + (h_base + r)) * 128ull)
+                    + lane
+                );
+                q_reg[r][0] = bf16_to_f32(qv.x & 0xffffu);
+                q_reg[r][1] = bf16_to_f32(qv.x >> 16);
+                q_reg[r][2] = bf16_to_f32(qv.y & 0xffffu);
+                q_reg[r][3] = bf16_to_f32(qv.y >> 16);
+            } else {
+                q_reg[r][0] = q_reg[r][1] = q_reg[r][2] = q_reg[r][3] = 0.0f;
+            }
+            o_reg[r][0] = o_reg[r][1] = o_reg[r][2] = o_reg[r][3] = 0.0f;
+        }
+
+        for (uint ki = 0u; ki < max_k; ++ki) {
+            const ulong kv_base = static_cast<ulong>(ki) * kv_stride + static_cast<ulong>(kvh) * 128ull;
+            const uint2 kv = __ldg(reinterpret_cast<const uint2*>(KCache + kv_base) + lane);
+            const uint2 vv = __ldg(reinterpret_cast<const uint2*>(VCache + kv_base) + lane);
+            const float k0 = bf16_to_f32(kv.x & 0xffffu);
+            const float k1 = bf16_to_f32(kv.x >> 16);
+            const float k2 = bf16_to_f32(kv.y & 0xffffu);
+            const float k3 = bf16_to_f32(kv.y >> 16);
+            const float v0 = bf16_to_f32(vv.x & 0xffffu);
+            const float v1 = bf16_to_f32(vv.x >> 16);
+            const float v2 = bf16_to_f32(vv.y & 0xffffu);
+            const float v3 = bf16_to_f32(vv.y >> 16);
+
+#pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                if (r >= h_cnt) break;
+                const float dot_qk = fmaf(q_reg[r][0], k0,
+                                     fmaf(q_reg[r][1], k1,
+                                     fmaf(q_reg[r][2], k2, q_reg[r][3] * k3)));
+                const float score = simd_sum(dot_qk) * p.scale;
+                const float m_new = fmaxf(m_run[r], score);
+                const float alpha = (m_run[r] == -INFINITY) ? 0.0f : expf(m_run[r] - m_new);
+                const float beta = expf(score - m_new);
+                l_run[r] = l_run[r] * alpha + beta;
+                m_run[r] = m_new;
+                o_reg[r][0] = fmaf(o_reg[r][0], alpha, beta * v0);
+                o_reg[r][1] = fmaf(o_reg[r][1], alpha, beta * v1);
+                o_reg[r][2] = fmaf(o_reg[r][2], alpha, beta * v2);
+                o_reg[r][3] = fmaf(o_reg[r][3], alpha, beta * v3);
+            }
+        }
+
+#pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            if (r >= h_cnt) break;
+            const float inv_l = (l_run[r] > 0.0f) ? (1.0f / l_run[r]) : 0.0f;
+            const uint lo = static_cast<uint>(f32_to_bf16(o_reg[r][0] * inv_l))
+                          | (static_cast<uint>(f32_to_bf16(o_reg[r][1] * inv_l)) << 16);
+            const uint hi = static_cast<uint>(f32_to_bf16(o_reg[r][2] * inv_l))
+                          | (static_cast<uint>(f32_to_bf16(o_reg[r][3] * inv_l)) << 16);
+            uint2* out_row = reinterpret_cast<uint2*>(
+                Out + (static_cast<ulong>(qi) * p.n_heads + (h_base + r)) * 128ull
+            );
+            out_row[lane] = make_uint2(lo, hi);
+        }
+        return;
+    }
+
     uint n_iters = (hd + 31u) >> 5;
     for (uint r = 0u; r < h_cnt; ++r) {
         uint h = h_base + r;
@@ -160,6 +235,42 @@ TENSA_KERNEL nope_gqa_decode_splitkv_pass1_bf16(
     }
 
     const bf16_t* q_row = Q + static_cast<ulong>(h) * hd;
+    if (hd == 128u) {
+        const uint2 qv = __ldg(reinterpret_cast<const uint2*>(q_row) + lane);
+        const float q0 = bf16_to_f32(qv.x & 0xffffu);
+        const float q1 = bf16_to_f32(qv.x >> 16);
+        const float q2 = bf16_to_f32(qv.y & 0xffffu);
+        const float q3 = bf16_to_f32(qv.y >> 16);
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        float m_run = -INFINITY;
+        float l_run = 0.0f;
+        for (uint ki = k0; ki < k1; ++ki) {
+            const ulong kv_base = static_cast<ulong>(ki) * kv_stride + static_cast<ulong>(kvh) * 128ull;
+            const uint2 kv = __ldg(reinterpret_cast<const uint2*>(KCache + kv_base) + lane);
+            const uint2 vv = __ldg(reinterpret_cast<const uint2*>(VCache + kv_base) + lane);
+            const float dot_qk = fmaf(q0, bf16_to_f32(kv.x & 0xffffu),
+                                 fmaf(q1, bf16_to_f32(kv.x >> 16),
+                                 fmaf(q2, bf16_to_f32(kv.y & 0xffffu),
+                                      q3 * bf16_to_f32(kv.y >> 16))));
+            const float score = simd_sum(dot_qk) * p.scale;
+            const float m_new = fmaxf(m_run, score);
+            const float alpha = (m_run == -INFINITY) ? 0.0f : expf(m_run - m_new);
+            const float beta = expf(score - m_new);
+            l_run = l_run * alpha + beta;
+            m_run = m_new;
+            o0 = fmaf(o0, alpha, beta * bf16_to_f32(vv.x & 0xffffu));
+            o1 = fmaf(o1, alpha, beta * bf16_to_f32(vv.x >> 16));
+            o2 = fmaf(o2, alpha, beta * bf16_to_f32(vv.y & 0xffffu));
+            o3 = fmaf(o3, alpha, beta * bf16_to_f32(vv.y >> 16));
+        }
+        if (lane == 0u) {
+            PartialLse[lse_base] = m_run;
+            PartialLse[lse_base + 1ull] = l_run;
+        }
+        *reinterpret_cast<float4*>(PartialO + po_base + lane * 4u) = make_float4(o0, o1, o2, o3);
+        return;
+    }
+
     float q_reg[8];
     float o_reg[8];
     uint n_iters = (hd + 31u) >> 5;

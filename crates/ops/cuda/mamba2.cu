@@ -489,12 +489,161 @@ TENSA_KERNEL mamba2_ssd_chunk_output_f32(
     uint b_off = d_inner + g * p.n_state;
     uint c_off = d_inner + (p.n_groups + g) * p.n_state;
 
-    __shared__ float c_shared[256];
-    __shared__ float m_shared[128];
+    __shared__ float c_sh[4][256];
+    __shared__ float m_sh[4][128];
+    __shared__ float diag_red[4][4][128];
 
     float d_val = DSkip[h];
     const float* pre_head = ChunkStates
         + (static_cast<ulong>(c) * p.num_heads + h) * static_cast<ulong>(p.d_head) * p.n_state;
+
+    // High-bandwidth coalesced fast path (d_head <= 128 multiple of 32, n_state <= 256 multiple
+    // of 4, chunk_size <= 128): computes all `bi <= 4` tokens simultaneously, reading `B[t0+j]`,
+    // `X[t0+j]` (100% coalesced across `d_head`!), and `ChunkStates` (`float4`) only ONCE per
+    // 4-token block instead of 64x uncoalesced strided reads.
+    if (p.d_head <= 128u && (p.d_head & 31u) == 0u && p.n_state <= 256u && (p.n_state & 3u) == 0u
+        && p.chunk_size <= 128u && (b_off & 3u) == 0u && (c_off & 3u) == 0u
+        && ((reinterpret_cast<size_t>(Xbc) & 7u) == 0u)
+        && ((reinterpret_cast<size_t>(pre_head) & 15u) == 0u)) {
+        const uint n4 = p.n_state >> 2;
+        float acs_b[4];
+        float out_decay_b[4];
+        for (uint b = 0u; b < bi; ++b) {
+            const uint t_i = t0 + i0 + b;
+            acs_b[b] = AcsIn[static_cast<ulong>(t_i) * p.num_heads + h];
+            out_decay_b[b] = expf(acs_b[b]);
+            const bf16_t* c_row = Xbc + static_cast<ulong>(t_i) * p.conv_dim + c_off;
+            for (uint q = tid; q < n4; q += 128u) {
+                const float4 cv = bf16x4_to_f32x4(c_row + (q << 2));
+                const uint n0 = q << 2;
+                c_sh[b][n0] = cv.x;
+                c_sh[b][n0 + 1u] = cv.y;
+                c_sh[b][n0 + 2u] = cv.z;
+                c_sh[b][n0 + 3u] = cv.w;
+            }
+        }
+        __syncthreads();
+
+        // Stage A: compute all `bi` rows of `m_sh[b][j]` in ONE pass over `B[t0 + j]`.
+        const uint i_last = i0 + bi - 1u;
+        for (uint j = sgitg; j <= i_last; j += 4u) {
+            const uint t_j = t0 + j;
+            const bf16_t* b_row = Xbc + static_cast<ulong>(t_j) * p.conv_dim + b_off;
+            float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
+            for (uint q = lane; q < n4; q += 32u) {
+                const float4 bv = bf16x4_to_f32x4(b_row + (q << 2));
+                const uint n0 = q << 2;
+                const float4 c0 = *reinterpret_cast<const float4*>(&c_sh[0][n0]);
+                dot0 += tensa_dot4(c0, bv);
+                if (bi > 1u) {
+                    const float4 c1 = *reinterpret_cast<const float4*>(&c_sh[1][n0]);
+                    dot1 += tensa_dot4(c1, bv);
+                }
+                if (bi > 2u) {
+                    const float4 c2 = *reinterpret_cast<const float4*>(&c_sh[2][n0]);
+                    dot2 += tensa_dot4(c2, bv);
+                }
+                if (bi > 3u) {
+                    const float4 c3 = *reinterpret_cast<const float4*>(&c_sh[3][n0]);
+                    dot3 += tensa_dot4(c3, bv);
+                }
+            }
+            const float s0 = simd_sum(dot0);
+            const float s1 = (bi > 1u) ? simd_sum(dot1) : 0.0f;
+            const float s2 = (bi > 2u) ? simd_sum(dot2) : 0.0f;
+            const float s3 = (bi > 3u) ? simd_sum(dot3) : 0.0f;
+            if (lane == 0u) {
+                const ulong th_j = static_cast<ulong>(t_j) * p.num_heads + h;
+                const float acs_j = AcsIn[th_j];
+                const float dt_j = DtIn[th_j];
+                m_sh[0][j] = (j <= i0) ? (s0 * expf(acs_b[0] - acs_j) * dt_j) : 0.0f;
+                if (bi > 1u) m_sh[1][j] = (j <= i0 + 1u) ? (s1 * expf(acs_b[1] - acs_j) * dt_j) : 0.0f;
+                if (bi > 2u) m_sh[2][j] = (j <= i0 + 2u) ? (s2 * expf(acs_b[2] - acs_j) * dt_j) : 0.0f;
+                if (bi > 3u) m_sh[3][j] = (j <= i0 + 3u) ? (s3 * expf(acs_b[3] - acs_j) * dt_j) : 0.0f;
+            }
+        }
+        __syncthreads();
+
+        // Stage B: 100% coalesced `y_diag` across `d_head` (each warp splits `j`, 32 lanes read
+        // contiguous `X[t0 + j, h*d_head + 0..d_head]` cache lines once for all `bi` tokens!).
+        const uint p_iters = p.d_head >> 5;  // 1..4
+        float diag_acc[4][4];
+#pragma unroll
+        for (uint b = 0u; b < 4u; ++b) {
+#pragma unroll
+            for (uint ip = 0u; ip < 4u; ++ip) diag_acc[b][ip] = 0.0f;
+        }
+        const uint x_head_off = h * p.d_head;
+        for (uint j = sgitg; j <= i_last; j += 4u) {
+            const bf16_t* x_row = Xbc + static_cast<ulong>(t0 + j) * p.conv_dim + x_head_off;
+            const float m0 = m_sh[0][j];
+            const float m1 = (bi > 1u) ? m_sh[1][j] : 0.0f;
+            const float m2 = (bi > 2u) ? m_sh[2][j] : 0.0f;
+            const float m3 = (bi > 3u) ? m_sh[3][j] : 0.0f;
+            for (uint ip = 0u; ip < p_iters; ++ip) {
+                const float xv = bf16_to_f32(__ldg(x_row + (ip << 5) + lane));
+                diag_acc[0][ip] = fmaf(m0, xv, diag_acc[0][ip]);
+                if (bi > 1u) diag_acc[1][ip] = fmaf(m1, xv, diag_acc[1][ip]);
+                if (bi > 2u) diag_acc[2][ip] = fmaf(m2, xv, diag_acc[2][ip]);
+                if (bi > 3u) diag_acc[3][ip] = fmaf(m3, xv, diag_acc[3][ip]);
+            }
+        }
+        for (uint b = 0u; b < bi; ++b) {
+            for (uint ip = 0u; ip < p_iters; ++ip) {
+                diag_red[sgitg][b][(ip << 5) + lane] = diag_acc[b][ip];
+            }
+        }
+        __syncthreads();
+
+        // Stage C: 128-bit `float4` `ChunkStates @ C` once for all `bi` tokens + final write.
+        for (uint p_idx = sgitg; p_idx < p.d_head; p_idx += 4u) {
+            const float4* pre4 = reinterpret_cast<const float4*>(
+                pre_head + static_cast<ulong>(p_idx) * p.n_state
+            );
+            float off0 = 0.0f, off1 = 0.0f, off2 = 0.0f, off3 = 0.0f;
+            for (uint q = lane; q < n4; q += 32u) {
+                const float4 pv = __ldg(pre4 + q);
+                const uint n0 = q << 2;
+                off0 += tensa_dot4(*reinterpret_cast<const float4*>(&c_sh[0][n0]), pv);
+                if (bi > 1u) off1 += tensa_dot4(*reinterpret_cast<const float4*>(&c_sh[1][n0]), pv);
+                if (bi > 2u) off2 += tensa_dot4(*reinterpret_cast<const float4*>(&c_sh[2][n0]), pv);
+                if (bi > 3u) off3 += tensa_dot4(*reinterpret_cast<const float4*>(&c_sh[3][n0]), pv);
+            }
+            const float os0 = simd_sum(off0) * out_decay_b[0];
+            const float os1 = (bi > 1u) ? (simd_sum(off1) * out_decay_b[1]) : 0.0f;
+            const float os2 = (bi > 2u) ? (simd_sum(off2) * out_decay_b[2]) : 0.0f;
+            const float os3 = (bi > 3u) ? (simd_sum(off3) * out_decay_b[3]) : 0.0f;
+            if (lane == 0u) {
+                const uint x_ch = x_head_off + p_idx;
+                const float d0 = (diag_red[0][0][p_idx] + diag_red[1][0][p_idx])
+                               + (diag_red[2][0][p_idx] + diag_red[3][0][p_idx]);
+                const float x0 = bf16_to_f32(__ldg(Xbc + static_cast<ulong>(t0 + i0) * p.conv_dim + x_ch));
+                YOut[static_cast<ulong>(t0 + i0) * d_inner + x_ch] = fmaf(d_val, x0, d0 + os0);
+                if (bi > 1u) {
+                    const float d1 = (diag_red[0][1][p_idx] + diag_red[1][1][p_idx])
+                                   + (diag_red[2][1][p_idx] + diag_red[3][1][p_idx]);
+                    const float x1 = bf16_to_f32(__ldg(Xbc + static_cast<ulong>(t0 + i0 + 1u) * p.conv_dim + x_ch));
+                    YOut[static_cast<ulong>(t0 + i0 + 1u) * d_inner + x_ch] = fmaf(d_val, x1, d1 + os1);
+                }
+                if (bi > 2u) {
+                    const float d2 = (diag_red[0][2][p_idx] + diag_red[1][2][p_idx])
+                                   + (diag_red[2][2][p_idx] + diag_red[3][2][p_idx]);
+                    const float x2 = bf16_to_f32(__ldg(Xbc + static_cast<ulong>(t0 + i0 + 2u) * p.conv_dim + x_ch));
+                    YOut[static_cast<ulong>(t0 + i0 + 2u) * d_inner + x_ch] = fmaf(d_val, x2, d2 + os2);
+                }
+                if (bi > 3u) {
+                    const float d3 = (diag_red[0][3][p_idx] + diag_red[1][3][p_idx])
+                                   + (diag_red[2][3][p_idx] + diag_red[3][3][p_idx]);
+                    const float x3 = bf16_to_f32(__ldg(Xbc + static_cast<ulong>(t0 + i0 + 3u) * p.conv_dim + x_ch));
+                    YOut[static_cast<ulong>(t0 + i0 + 3u) * d_inner + x_ch] = fmaf(d_val, x3, d3 + os3);
+                }
+            }
+        }
+        return;
+    }
+
+    float* c_shared = c_sh[0];
+    float* m_shared = m_sh[0];
 
     for (uint b = 0u; b < bi; ++b) {
         uint i = i0 + b;
