@@ -1,3 +1,5 @@
 allowBuilds:
   esbuild: true
   "@tailwindcss/oxide": true
+minimumReleaseAgeExclude:
+  - chotu-tts-web@0.1.2

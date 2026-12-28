@@ -1,6 +1,7 @@
-import { AudioLines, Cpu, Sparkles, Waves } from "lucide-react";
+import { AudioLines, Cpu, Globe, Sparkles, Waves } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ModelSnapshot } from "../runtimeApi";
+import { ChotuTtsWorkbench } from "./speech/ChotuTtsWorkbench";
 import { CosyVoice3Workbench } from "./speech/CosyVoice3Workbench";
 import { F5TtsWorkbench, type F5TtsVoiceDto } from "./speech/F5TtsWorkbench";
 import { IndexTtsWorkbench, type IndexTtsVoiceDto } from "./speech/IndexTtsWorkbench";
@@ -15,7 +16,7 @@ interface SpeechPageProps {
   onModelActivity: () => void;
 }
 
-type SpeechEngine = "voxcpm2" | "cosyvoice3" | "indextts" | "f5tts";
+type SpeechEngine = "voxcpm2" | "cosyvoice3" | "indextts" | "f5tts" | "chotu";
 
 export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
   const [engine, setEngine] = useState<SpeechEngine>("voxcpm2");
@@ -120,7 +121,9 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
                   ? "Fun-CosyVoice 3.0 · Expressive speech, dialects & voice cloning"
                   : engine === "indextts"
                     ? "IndexTTS-2.5 · Director scripts & fine-grained emotion control"
-                    : "F5-TTS v1 · Fast bilingual speech & custom voice adapters"}
+                    : engine === "f5tts"
+                      ? "F5-TTS v1 · Fast bilingual speech & custom voice adapters"
+                      : "Chotu-TTS v0.3 · 64 KB Pure-Rust Browser WASM SIMD (<1 MB, zero GPU)"}
             </p>
           </div>
         </div>
@@ -179,6 +182,21 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
               </span>
             )}
           </button>
+          <button
+            type="button"
+            onClick={() => setEngine("chotu")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium transition ${
+              engine === "chotu"
+                ? "bg-white text-[#141413] shadow-2xs dark:bg-[#262624] dark:text-[#F4F3EE]"
+                : "text-[#6B6A64] dark:text-[#9E9C94]"
+            }`}
+          >
+            <Globe className="h-3.5 w-3.5" />
+            Chotu-TTS
+            <span className="hidden rounded bg-[#D97757]/15 px-1 font-mono text-[9px] text-[#D97757] sm:inline">
+              WASM
+            </span>
+          </button>
         </div>
       </div>
 
@@ -215,6 +233,9 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
           onRefreshVoices={refreshVoices}
           onModelActivity={onModelActivity}
         />
+      </div>
+      <div className={engine === "chotu" ? "flex min-h-0 flex-1 flex-col overflow-hidden" : "hidden"}>
+        <ChotuTtsWorkbench />
       </div>
     </div>
   );
