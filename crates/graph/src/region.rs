@@ -62,8 +62,8 @@ impl<B: JitBackend> RegionCompiler<B> {
     ///
     /// - `build_ir` constructs the forward [`Graph`] given a fresh [`GraphBuilder`] and input
     ///   [`NodeId`] slice matching `inputs.len()`.
-    /// - `backward_fn` computes `d_inputs` given `(saved_inputs, grad_out)` (can itself invoke
-    ///   a compiled backward region or fused ops).
+    /// - `backward_fn` computes `d_inputs` given `(saved_inputs, grad_out)` (can itself invoke a
+    ///   compiled backward region or fused ops).
     ///
     /// # Errors
     /// Propagates JIT compilation, graph execution, or autograd errors.

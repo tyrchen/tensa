@@ -51,8 +51,12 @@ pub trait ProcessGroup: Send + Sync + std::fmt::Debug {
     ///
     /// # Errors
     /// Propagates length or collective errors.
-    fn reduce_scatter_f32(&self, send_buf: &[f32], recv_buf: &mut [f32], op: ReduceOp)
-    -> Result<()>;
+    fn reduce_scatter_f32(
+        &self,
+        send_buf: &[f32],
+        recv_buf: &mut [f32],
+        op: ReduceOp,
+    ) -> Result<()>;
 
     /// Gathers each rank's `send_buf` (`send_len` elements) into `recv_buf`
     /// (`send_len * world_size` elements) in rank order.
@@ -298,7 +302,8 @@ pub struct InProcessMockProcessGroup {
 }
 
 impl InProcessMockProcessGroup {
-    /// Creates `world_size` connected [`InProcessMockProcessGroup`] handles (`rank = 0..world_size`).
+    /// Creates `world_size` connected [`InProcessMockProcessGroup`] handles (`rank =
+    /// 0..world_size`).
     ///
     /// # Errors
     /// Returns [`DistError::InvalidConfig`] if `world_size == 0`.
@@ -412,8 +417,11 @@ impl ProcessGroup for InProcessMockProcessGroup {
         } else {
             Vec::new()
         };
-        self.shared
-            .execute(self.rank, CollectiveTag::Broadcast(root), &payload, |slots| {
+        self.shared.execute(
+            self.rank,
+            CollectiveTag::Broadcast(root),
+            &payload,
+            |slots| {
                 let src = &slots[root];
                 if src.len() != buf.len() {
                     return Err(DistError::CollectiveMismatch(format!(
@@ -425,7 +433,8 @@ impl ProcessGroup for InProcessMockProcessGroup {
                 }
                 buf.copy_from_slice(src);
                 Ok(())
-            })
+            },
+        )
     }
 
     fn reduce_scatter_f32(
@@ -437,7 +446,9 @@ impl ProcessGroup for InProcessMockProcessGroup {
         let expected_send = recv_buf
             .len()
             .checked_mul(self.shared.world_size)
-            .ok_or_else(|| DistError::CollectiveMismatch("reduce_scatter length overflow".to_owned()))?;
+            .ok_or_else(|| {
+                DistError::CollectiveMismatch("reduce_scatter length overflow".to_owned())
+            })?;
         if send_buf.len() != expected_send {
             let msg = format!(
                 "rank {} reduce_scatter send len {} != recv_len({}) * world_size({})",
@@ -449,8 +460,11 @@ impl ProcessGroup for InProcessMockProcessGroup {
             self.shared.poison_and_wake(msg.clone());
             return Err(DistError::CollectiveMismatch(msg));
         }
-        self.shared
-            .execute(self.rank, CollectiveTag::ReduceScatter(op), send_buf, |slots| {
+        self.shared.execute(
+            self.rank,
+            CollectiveTag::ReduceScatter(op),
+            send_buf,
+            |slots| {
                 if slots.iter().any(|s| s.len() != expected_send) {
                     return Err(DistError::CollectiveMismatch(
                         "reduce_scatter send_buf length mismatch across ranks".to_owned(),
@@ -462,14 +476,17 @@ impl ProcessGroup for InProcessMockProcessGroup {
                     *dst = reduce_elem(&slices, start + i, op);
                 }
                 Ok(())
-            })
+            },
+        )
     }
 
     fn all_gather_f32(&self, send_buf: &[f32], recv_buf: &mut [f32]) -> Result<()> {
         let expected_recv = send_buf
             .len()
             .checked_mul(self.shared.world_size)
-            .ok_or_else(|| DistError::CollectiveMismatch("all_gather length overflow".to_owned()))?;
+            .ok_or_else(|| {
+                DistError::CollectiveMismatch("all_gather length overflow".to_owned())
+            })?;
         if recv_buf.len() != expected_recv {
             let msg = format!(
                 "rank {} all_gather recv len {} != send_len({}) * world_size({})",

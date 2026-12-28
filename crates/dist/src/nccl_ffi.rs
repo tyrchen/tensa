@@ -47,13 +47,18 @@ impl fmt::Debug for NcclUniqueId {
 }
 
 impl Serialize for NcclUniqueId {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         serializer.serialize_bytes(&self.internal)
     }
 }
 
 impl<'de> Deserialize<'de> for NcclUniqueId {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
         struct IdVisitor;
 
         impl<'de> de::Visitor<'de> for IdVisitor {
@@ -189,7 +194,9 @@ unsafe impl Sync for NcclLibrary {}
 
 impl fmt::Debug for NcclLibrary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NcclLibrary").field("loaded", &true).finish()
+        f.debug_struct("NcclLibrary")
+            .field("loaded", &true)
+            .finish()
     }
 }
 
@@ -419,7 +426,8 @@ impl NcclComm {
                 "NCCL communicator already destroyed".to_owned(),
             ));
         }
-        // SAFETY: Mutex guarantees exclusive communicator access; caller guarantees device ptrs/stream.
+        // SAFETY: Mutex guarantees exclusive communicator access; caller guarantees device
+        // ptrs/stream.
         let code = unsafe {
             (self.lib.all_reduce)(
                 send_ptr,
@@ -467,7 +475,8 @@ impl NcclComm {
                 "NCCL communicator already destroyed".to_owned(),
             ));
         }
-        // SAFETY: Mutex guarantees exclusive communicator access; caller guarantees device ptrs/stream.
+        // SAFETY: Mutex guarantees exclusive communicator access; caller guarantees device
+        // ptrs/stream.
         let code = unsafe {
             (self.lib.broadcast)(
                 send_ptr,
@@ -508,7 +517,8 @@ impl NcclComm {
                 "NCCL communicator already destroyed".to_owned(),
             ));
         }
-        // SAFETY: Mutex guarantees exclusive communicator access; caller guarantees device ptrs/stream.
+        // SAFETY: Mutex guarantees exclusive communicator access; caller guarantees device
+        // ptrs/stream.
         let code = unsafe {
             (self.lib.reduce_scatter)(
                 send_ptr,
@@ -548,7 +558,8 @@ impl NcclComm {
                 "NCCL communicator already destroyed".to_owned(),
             ));
         }
-        // SAFETY: Mutex guarantees exclusive communicator access; caller guarantees device ptrs/stream.
+        // SAFETY: Mutex guarantees exclusive communicator access; caller guarantees device
+        // ptrs/stream.
         let code = unsafe {
             (self.lib.all_gather)(
                 send_ptr,

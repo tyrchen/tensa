@@ -5,8 +5,8 @@
 //!    steps, zero D2H syncs via `SyncAuditGuard`, LRU bucket eviction, capture-failure eager
 //!    fallback, and clean handle destruction on `Drop`).
 //! 3. Production `JitCompiler` (`BF16`/`F16` native codegen + execution, single static
-//!    `LivenessPlan` arena reuse with compression > 1.0x, single-batch encoding, blake3 disk
-//!    cache across compiler instances, and `compile_region` autograd forward+backward parity).
+//!    `LivenessPlan` arena reuse with compression > 1.0x, single-batch encoding, blake3 disk cache
+//!    across compiler instances, and `compile_region` autograd forward+backward parity).
 //! 4. Mixed FP8 Training (`LinearFp8Fn` 50-step convergence parity with BF16, zero D2H syncs,
 //!    injected `Inf` strike skip, and `max_nan_strikes` automatic BF16 circuit-breaker fallback).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -228,7 +228,8 @@ fn run_phase6_suite<B: JitBackend + TrainBackend>(device: Device<B>) {
         };
 
         for dtype in [DType::F32, DType::BF16, DType::F16] {
-            let jit1 = JitCompiler::new(device.clone()).with_disk_cache_dir(Some(cache_dir.clone()));
+            let jit1 =
+                JitCompiler::new(device.clone()).with_disk_cache_dir(Some(cache_dir.clone()));
             let graph = build_diamond(dtype);
             let compiled = jit1.compile_for_dtype(&graph, dtype).unwrap();
 
@@ -253,7 +254,9 @@ fn run_phase6_suite<B: JitBackend + TrainBackend>(device: Device<B>) {
 
             let outs = compiled.run(&[&x_t, &y_t]).unwrap();
             assert_eq!(outs[0].dtype(), dtype);
-            let liveness = compiled.last_liveness_plan().expect("liveness plan recorded");
+            let liveness = compiled
+                .last_liveness_plan()
+                .expect("liveness plan recorded");
             assert!(liveness.verify_no_overlap());
             assert!(liveness.arena_bytes > 0);
 
@@ -280,8 +283,10 @@ fn run_phase6_suite<B: JitBackend + TrainBackend>(device: Device<B>) {
                 );
             }
 
-            // Second cold JitCompiler instance pointing at same disk cache dir must record disk hit!
-            let jit2 = JitCompiler::new(device.clone()).with_disk_cache_dir(Some(cache_dir.clone()));
+            // Second cold JitCompiler instance pointing at same disk cache dir must record disk
+            // hit!
+            let jit2 =
+                JitCompiler::new(device.clone()).with_disk_cache_dir(Some(cache_dir.clone()));
             let _compiled2 = jit2.compile_for_dtype(&graph, dtype).unwrap();
             assert!(
                 jit2.stats().disk_cache_hits >= 1,
@@ -336,7 +341,8 @@ fn run_phase6_suite<B: JitBackend + TrainBackend>(device: Device<B>) {
     }
 
     // -------------------------------------------------------------------------
-    // 4. Mixed FP8 Training (`LinearFp8Fn`): 50-step convergence + Inf circuit-breaker BF16 fallback
+    // 4. Mixed FP8 Training (`LinearFp8Fn`): 50-step convergence + Inf circuit-breaker BF16
+    //    fallback
     // -------------------------------------------------------------------------
     {
         // Host Fp8DelayedScaler consecutive strike circuit breaker check:

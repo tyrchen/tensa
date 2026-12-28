@@ -58,7 +58,8 @@ pub struct PrefetchStats {
     pub batches_delivered: u64,
     /// Cumulative bytes staged through pinned memory and uploaded to the device.
     pub bytes_transferred: u64,
-    /// Cumulative host wait time spent waiting on the input iterator / H2D handoff in microseconds.
+    /// Cumulative host wait time spent waiting on the input iterator / H2D handoff in
+    /// microseconds.
     pub wait_us: u64,
 }
 

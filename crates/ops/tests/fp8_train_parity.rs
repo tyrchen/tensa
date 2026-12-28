@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use half::bf16;
 use tensa_core::{
-    Backend, CommandList, DeviceBuffer, Placement, SyncAuditGuard, SyncAuditMode,
-    f8e4m3_to_f32, f8e5m2_to_f32, f32_to_f8e4m3, f32_to_f8e5m2_sat,
+    Backend, CommandList, DeviceBuffer, Placement, SyncAuditGuard, SyncAuditMode, f8e4m3_to_f32,
+    f8e5m2_to_f32, f32_to_f8e4m3, f32_to_f8e5m2_sat,
 };
 use tensa_ops::{Fp8DelayedUpdateParams, Fp8Format, TrainBackend};
 
@@ -41,8 +41,12 @@ fn run_fp8_parity<B: Backend + TrainBackend>(backend: &Arc<B>) {
     for fmt in [Fp8Format::E4m3, Fp8Format::E5m2] {
         let dst_fp8 = backend.alloc_zeroed_buffer(n, Placement::Device).unwrap();
         let amax_buf = backend.alloc_zeroed_buffer(4, Placement::Device).unwrap();
-        let dq_f32 = backend.alloc_zeroed_buffer(n * 4, Placement::Device).unwrap();
-        let dq_bf16 = backend.alloc_zeroed_buffer(n * 2, Placement::Device).unwrap();
+        let dq_f32 = backend
+            .alloc_zeroed_buffer(n * 4, Placement::Device)
+            .unwrap();
+        let dq_bf16 = backend
+            .alloc_zeroed_buffer(n * 2, Placement::Device)
+            .unwrap();
 
         {
             let _audit = SyncAuditGuard::enter(SyncAuditMode::Error);
@@ -80,9 +84,13 @@ fn run_fp8_parity<B: Backend + TrainBackend>(backend: &Arc<B>) {
         }
 
         let mut got_fp8 = vec![0_u8; n];
-        backend.read_device_bytes_at(&dst_fp8, 0, &mut got_fp8).unwrap();
+        backend
+            .read_device_bytes_at(&dst_fp8, 0, &mut got_fp8)
+            .unwrap();
         let mut amax_raw = [0_u8; 4];
-        backend.read_device_bytes_at(&amax_buf, 0, &mut amax_raw).unwrap();
+        backend
+            .read_device_bytes_at(&amax_buf, 0, &mut amax_raw)
+            .unwrap();
         let got_amax = f32::from_ne_bytes(amax_raw);
         assert!(
             (got_amax - expected_amax).abs() <= 1e-6,
@@ -90,7 +98,9 @@ fn run_fp8_parity<B: Backend + TrainBackend>(backend: &Arc<B>) {
         );
 
         let mut dq_bytes = vec![0_u8; n * 4];
-        backend.read_device_bytes_at(&dq_f32, 0, &mut dq_bytes).unwrap();
+        backend
+            .read_device_bytes_at(&dq_f32, 0, &mut dq_bytes)
+            .unwrap();
         for (i, &x) in data.iter().enumerate() {
             let exp_q = match fmt {
                 Fp8Format::E4m3 => f32_to_f8e4m3(x * scale_val),

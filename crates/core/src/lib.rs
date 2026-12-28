@@ -60,9 +60,8 @@ pub use pod::PodElement;
 pub use profiler::{
     ChromeTraceDocument, ChromeTraceEvent, DEFAULT_PROFILER_MAX_EVENTS, ProfilerSessionGuard,
     TraceSpan, TraceTrack, profiler_dropped_events, profiler_export_chrome_json,
-    profiler_is_enabled, profiler_record_counter, profiler_record_span,
-    profiler_snapshot_document, profiler_start, profiler_start_with_capacity, profiler_stop,
-    trace_span, trace_span_cat,
+    profiler_is_enabled, profiler_record_counter, profiler_record_span, profiler_snapshot_document,
+    profiler_start, profiler_start_with_capacity, profiler_stop, trace_span, trace_span_cat,
 };
 pub use quant::{QuantView, QuantWeight, dequantize_mlx_affine_f32, quantize_bf16_mlx_affine};
 pub use sync_audit::{

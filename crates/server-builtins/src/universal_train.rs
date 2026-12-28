@@ -237,8 +237,8 @@ macro_rules! dispatch_compute_device {
             ComputeDeviceKind::Cuda => {
                 #[cfg(feature = "cuda")]
                 {
-                    let ctx = tensa::cuda::CudaContext::with_ordinal(0)
-                        .map_err(|e| e.to_string())?;
+                    let ctx =
+                        tensa::cuda::CudaContext::with_ordinal(0).map_err(|e| e.to_string())?;
                     let $dev = Device::new(Arc::new(ctx)).map_err(|e| e.to_string())?;
                     let $name = "cuda";
                     $body
@@ -307,7 +307,8 @@ pub struct UniversalImportVerifyRequest {
     pub ir_path: PathBuf,
     /// Path to model `.safetensors` weights file.
     pub weights_path: PathBuf,
-    /// Path to PyTorch golden reference `.safetensors` file (inputs, node outputs, optional grads).
+    /// Path to PyTorch golden reference `.safetensors` file (inputs, node outputs, optional
+    /// grads).
     pub ref_path: PathBuf,
     /// Maximum allowed absolute error per element.
     #[serde(default = "default_verify_tol")]
@@ -342,8 +343,8 @@ fn execute_verify_on_device<B: PrimBackend>(
 ) -> Result<ImportVerifyReport, String> {
     let weights = Tensor::load_safetensors(dev, &req.weights_path).map_err(|e| e.to_string())?;
     let ref_tensors = Tensor::load_safetensors(dev, &req.ref_path).map_err(|e| e.to_string())?;
-    let module = ImportedModule::from_program_and_weights(program, &weights)
-        .map_err(|e| e.to_string())?;
+    let module =
+        ImportedModule::from_program_and_weights(program, &weights).map_err(|e| e.to_string())?;
     module.set_training(false);
 
     let mut float_inputs = BTreeMap::new();
@@ -447,8 +448,9 @@ fn build_batch_from_jsonl<B: PrimBackend>(
                     .and_then(|m| m.get(&inp.name))
                     .or_else(|| rec.get(&inp.name))
                     .ok_or_else(|| format!("JSONL record missing int input '{}'", inp.name))?;
-                let vals = extract_i32_array(raw)
-                    .ok_or_else(|| format!("JSONL input '{}' must be integer scalar/array", inp.name))?;
+                let vals = extract_i32_array(raw).ok_or_else(|| {
+                    format!("JSONL input '{}' must be integer scalar/array", inp.name)
+                })?;
                 if vals.len() != per_sample {
                     return Err(format!(
                         "JSONL input '{}' len {} != expected {}",
@@ -469,8 +471,9 @@ fn build_batch_from_jsonl<B: PrimBackend>(
                     .and_then(|m| m.get(&inp.name))
                     .or_else(|| rec.get(&inp.name))
                     .ok_or_else(|| format!("JSONL record missing float input '{}'", inp.name))?;
-                let vals = extract_f32_array(raw)
-                    .ok_or_else(|| format!("JSONL input '{}' must be float scalar/array", inp.name))?;
+                let vals = extract_f32_array(raw).ok_or_else(|| {
+                    format!("JSONL input '{}' must be float scalar/array", inp.name)
+                })?;
                 if vals.len() != per_sample {
                     return Err(format!(
                         "JSONL input '{}' len {} != expected {}",
@@ -510,7 +513,8 @@ fn build_batch_from_jsonl<B: PrimBackend>(
             (Some(false), None) => {}
             (Some(expected), _) => {
                 return Err(format!(
-                    "JSONL batch has inconsistent target presence at record {idx} (expected has_target={expected})"
+                    "JSONL batch has inconsistent target presence at record {idx} (expected \
+                     has_target={expected})"
                 ));
             }
         }
@@ -554,9 +558,7 @@ fn execute_on_device<B: PrimBackend>(
         UniversalOptimizerKind::Lion => Box::new(Lion::new(vec![group])),
     };
 
-    let _anomaly_guard = req
-        .detect_anomaly
-        .then(tensa::autograd::detect_anomaly);
+    let _anomaly_guard = req.detect_anomaly.then(tensa::autograd::detect_anomaly);
     // Panic- and early-return-safe RAII session guard so `PROFILER_ENABLED` never leaks on error.
     let prof_guard = req
         .profile_path
@@ -568,9 +570,8 @@ fn execute_on_device<B: PrimBackend>(
     let t0 = Instant::now();
 
     if let Some(ref ds_path) = req.dataset_path {
-        let dataset = Arc::new(
-            JsonlDataset::<serde_json::Value>::open(ds_path).map_err(|e| e.to_string())?,
-        );
+        let dataset =
+            Arc::new(JsonlDataset::<serde_json::Value>::open(ds_path).map_err(|e| e.to_string())?);
         if dataset.is_empty() {
             return Err("dataset JSONL file contains zero records".to_owned());
         }
@@ -594,7 +595,8 @@ fn execute_on_device<B: PrimBackend>(
                 req.seed ^ epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15),
             )
             .indices();
-            let batches: Vec<Vec<usize>> = indices.chunks(batch_size).map(<[usize]>::to_vec).collect();
+            let batches: Vec<Vec<usize>> =
+                indices.chunks(batch_size).map(<[usize]>::to_vec).collect();
             let ckpt = DataLoaderCheckpoint {
                 seed: req.seed,
                 epoch,
@@ -631,7 +633,8 @@ fn execute_on_device<B: PrimBackend>(
                 let expected = outs[0].numel();
                 if tgt_vals.len() != expected {
                     return Err(format!(
-                        "JSONL batch target total elements {} != output numel {expected} (shape {:?})",
+                        "JSONL batch target total elements {} != output numel {expected} (shape \
+                         {:?})",
                         tgt_vals.len(),
                         outs[0].dims()
                     ));
@@ -662,7 +665,8 @@ fn execute_on_device<B: PrimBackend>(
             );
         }
     } else {
-        // Synthesize deterministic input batch matching declared input shapes for benchmark/smoke run
+        // Synthesize deterministic input batch matching declared input shapes for benchmark/smoke
+        // run
         let mut float_inputs = BTreeMap::new();
         let mut int_inputs = BTreeMap::new();
         for inp in &module.program().inputs {
@@ -709,9 +713,7 @@ fn execute_on_device<B: PrimBackend>(
     dev.flush().map_err(|e| e.to_string())?;
     drop(_step_root);
     if let (Some(guard), Some(prof_p)) = (prof_guard, req.profile_path.as_ref()) {
-        guard
-            .finish_and_export(prof_p)
-            .map_err(|e| e.to_string())?;
+        guard.finish_and_export(prof_p).map_err(|e| e.to_string())?;
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -751,10 +753,15 @@ pub async fn get_universal_capabilities() -> impl IntoResponse {
 }
 
 #[allow(clippy::disallowed_methods)]
-fn validate_http_local_path(path: &std::path::Path, field: &str, must_exist: bool) -> Result<(), String> {
+fn validate_http_local_path(
+    path: &std::path::Path,
+    field: &str,
+    must_exist: bool,
+) -> Result<(), String> {
     let raw_root = std::env::var("TENSA_UNIVERSAL_TRAIN_ROOT").map_err(|_| {
         format!(
-            "HTTP request field '{field}' referencing local filesystem path is disabled unless TENSA_UNIVERSAL_TRAIN_ROOT is configured"
+            "HTTP request field '{field}' referencing local filesystem path is disabled unless \
+             TENSA_UNIVERSAL_TRAIN_ROOT is configured"
         )
     })?;
     let root = std::fs::canonicalize(raw_root.trim())
@@ -1012,11 +1019,13 @@ mod tests {
             train_rep.final_loss
         );
 
-        // Save golden reference tensors from the trained weights and verify via `run_imported_verify`.
+        // Save golden reference tensors from the trained weights and verify via
+        // `run_imported_verify`.
         let dev = Device::new(Arc::new(CpuContext::new())).expect("cpu dev");
         let module = ImportedModule::load_from_files(&dev, &ir_path, &w_path).expect("load");
-        let x_t = Tensor::from_slice_f32(&dev, &[0.5, -0.5, 0.25, 1.0, -0.2, 0.4, 0.1, -0.3], [2, 4])
-            .expect("x");
+        let x_t =
+            Tensor::from_slice_f32(&dev, &[0.5, -0.5, 0.25, 1.0, -0.2, 0.4, 0.1, -0.3], [2, 4])
+                .expect("x");
         let mut fi = BTreeMap::new();
         fi.insert("x".to_owned(), Variable::constant(x_t.clone()));
         let (outs, trace) = module
@@ -1026,8 +1035,14 @@ mod tests {
         let mut ref_map: BTreeMap<String, Tensor<CpuContext>> = BTreeMap::new();
         ref_map.insert("input.x".to_owned(), x_t);
         ref_map.insert("node.y".to_owned(), trace["y"].data().clone());
-        ref_map.insert("grad.w".to_owned(), module.params_map()["w"].grad().expect("gw"));
-        ref_map.insert("grad.b".to_owned(), module.params_map()["b"].grad().expect("gb"));
+        ref_map.insert(
+            "grad.w".to_owned(),
+            module.params_map()["w"].grad().expect("gw"),
+        );
+        ref_map.insert(
+            "grad.b".to_owned(),
+            module.params_map()["b"].grad().expect("gb"),
+        );
         let pairs: Vec<(&str, &Tensor<CpuContext>)> =
             ref_map.iter().map(|(k, v)| (k.as_str(), v)).collect();
         Tensor::save_safetensors(&ref_path, &pairs).expect("save ref");

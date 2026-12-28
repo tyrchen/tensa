@@ -280,7 +280,10 @@ fn read_next_regular_tar_entry(reader: &mut BufReader<File>) -> Result<Option<(S
             }
             b'L' => {
                 let payload = read_tar_payload(reader, raw_size)?;
-                let end = payload.iter().position(|&b| b == 0).unwrap_or(payload.len());
+                let end = payload
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(payload.len());
                 gnu_long_name = Some(String::from_utf8_lossy(&payload[..end]).into_owned());
                 continue;
             }
@@ -334,7 +337,11 @@ impl WebDatasetIter {
         Ok(false)
     }
 
-    fn emit_sample(&mut self, key: String, fields: BTreeMap<String, Vec<u8>>) -> Option<WebDatasetSample> {
+    fn emit_sample(
+        &mut self,
+        key: String,
+        fields: BTreeMap<String, Vec<u8>>,
+    ) -> Option<WebDatasetSample> {
         self.sample_in_shard += 1;
         if self.skip_in_first_shard > 0 {
             self.skip_in_first_shard -= 1;

@@ -51,7 +51,8 @@ fn find_attr<'a>(node: &'a ExportedNode, attr: &str) -> Option<&'a AttrValue> {
     if let Some(v) = node.attrs.get(attr) {
         return Some(v);
     }
-    // Support PyTorch snake_case equivalents of camelCase attribute names (e.g. `isCausal` -> `is_causal`).
+    // Support PyTorch snake_case equivalents of camelCase attribute names (e.g. `isCausal` ->
+    // `is_causal`).
     let mut snake = String::with_capacity(attr.len() + 4);
     for (i, ch) in attr.chars().enumerate() {
         if ch.is_ascii_uppercase() {
@@ -69,7 +70,12 @@ fn find_attr<'a>(node: &'a ExportedNode, attr: &str) -> Option<&'a AttrValue> {
     None
 }
 
-pub(crate) fn get_int_arg_or_attr(node: &ExportedNode, idx: usize, attr: &str, default: i64) -> i64 {
+pub(crate) fn get_int_arg_or_attr(
+    node: &ExportedNode,
+    idx: usize,
+    attr: &str,
+    default: i64,
+) -> i64 {
     if let Some(NodeArg::Int(v)) = node.args.get(idx) {
         return *v;
     }
@@ -258,7 +264,10 @@ pub(crate) fn approx_erf_var<B: PrimBackend>(x: &Variable<B>) -> Result<Variable
     };
     let sign = Variable::constant(sign_t);
 
-    let t = ax.mul_scalar(0.327_591_1)?.add_scalar(1.0)?.pow_scalar(-1.0)?;
+    let t = ax
+        .mul_scalar(0.327_591_1)?
+        .add_scalar(1.0)?
+        .pow_scalar(-1.0)?;
     let poly = t
         .mul_scalar(1.061_405_4)?
         .add_scalar(-1.453_152_1)?

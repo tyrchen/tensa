@@ -26,7 +26,8 @@ pub enum AutogradError {
 
     /// Non-finite (`NaN`/`Inf`) activation or gradient caught by `--detect-anomaly`.
     #[error(
-        "autograd anomaly detected in `{op_name}` ({stage}, var_id={var_id}) at {forward_site}: {detail}"
+        "autograd anomaly detected in `{op_name}` ({stage}, var_id={var_id}) at {forward_site}: \
+         {detail}"
     )]
     AnomalyDetected {
         /// Operator name that produced or backpropagated the non-finite value.

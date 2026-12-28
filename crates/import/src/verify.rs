@@ -164,7 +164,10 @@ fn evaluate_entry(
             )),
         )
     } else if !st.all_finite {
-        (false, Some("non-finite (NaN/Inf) value encountered".to_owned()))
+        (
+            false,
+            Some("non-finite (NaN/Inf) value encountered".to_owned()),
+        )
     } else if let Some(err) = st.max_abs
         && err > tol
     {
@@ -192,7 +195,8 @@ fn evaluate_entry(
 /// every matched tensor against `ref_tensors`.
 ///
 /// Naming conventions recognized inside `ref_tensors`:
-/// - Runtime inputs (auto-loaded when `inputs` / `int_inputs` are empty): `input.<name>` or `<name>`
+/// - Runtime inputs (auto-loaded when `inputs` / `int_inputs` are empty): `input.<name>` or
+///   `<name>`
 /// - Forward intermediate/output nodes: `node.<node_name>`, `out.<node_name>`, or `<node_name>`
 /// - Optional loss upstream gradient for backward: `grad_output.<out_name>` or `__loss_grad__`
 ///   (defaults to `sum(output[0])` when absent)
@@ -310,7 +314,13 @@ pub fn verify_program_against_reference<B: PrimBackend>(
                 .unwrap_or("");
             let weight_opt = ref_tensors
                 .get(&format!("grad_output.{out_name}"))
-                .or_else(|| if i == 0 { ref_tensors.get("__loss_grad__") } else { None });
+                .or_else(|| {
+                    if i == 0 {
+                        ref_tensors.get("__loss_grad__")
+                    } else {
+                        None
+                    }
+                });
             if let Some(w) = weight_opt {
                 let w_cast = if w.dtype() == out_v.dtype() {
                     w.clone()
@@ -378,7 +388,10 @@ pub fn verify_program_against_reference<B: PrimBackend>(
 
     let all_passed = !entries.is_empty() && entries.iter().all(|e| e.passed);
     let failure_summary = if entries.is_empty() {
-        Some("no matching forward node or parameter gradient keys found in reference safetensors".to_owned())
+        Some(
+            "no matching forward node or parameter gradient keys found in reference safetensors"
+                .to_owned(),
+        )
     } else if !all_passed {
         let failed: Vec<String> = entries
             .iter()

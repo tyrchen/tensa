@@ -2,8 +2,8 @@
 //! - Multi-threaded `InProcessMockProcessGroup` collective parity (`AllReduce`, `Broadcast`,
 //!   `ReduceScatter`, `AllGather`, `barrier`);
 //! - 4-rank `BucketedDdp` end-to-end training exact numerical equivalence to single-device AdamW;
-//! - 4-rank `ZeroAdamW` Stage 1 & Stage 2 exact numerical equivalence to single-device AdamW
-//!   with verified `1 / world_size` optimizer-state memory sharding;
+//! - 4-rank `ZeroAdamW` Stage 1 & Stage 2 exact numerical equivalence to single-device AdamW with
+//!   verified `1 / world_size` optimizer-state memory sharding;
 //! - `NcclUniqueId` serde roundtrip and graceful `NcclLibrary::load()` on hosts without NCCL.
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used)]
@@ -332,14 +332,17 @@ fn test_nccl_unique_id_serde_and_graceful_dlopen_when_absent() {
     // On macOS / hosts without libnccl.so.2, NcclLibrary::load() returns NcclUnavailable cleanly.
     #[cfg(not(target_os = "linux"))]
     {
-        assert!(matches!(NcclLibrary::load(), Err(DistError::NcclUnavailable(_))));
+        assert!(matches!(
+            NcclLibrary::load(),
+            Err(DistError::NcclUnavailable(_))
+        ));
     }
 }
 
 #[test]
 fn test_phase8_review_regressions_frozen_params_nan_min_and_no_deadlock() {
-    // 1. P0-2 & P1-10: Frozen params (`requires_grad=false`) & unused trainable params MUST NOT
-    //    be modified or decayed by ZeroAdamW (Stage 1 & Stage 2) or BucketedDdp.
+    // 1. P0-2 & P1-10: Frozen params (`requires_grad=false`) & unused trainable params MUST NOT be
+    //    modified or decayed by ZeroAdamW (Stage 1 & Stage 2) or BucketedDdp.
     for stage in [ZeroStage::Stage1, ZeroStage::Stage2] {
         let world = InProcessMockProcessGroup::spawn_world(2).expect("spawn 2");
         let handles: Vec<_> = world
@@ -351,12 +354,10 @@ fn test_phase8_review_regressions_frozen_params_nan_min_and_no_deadlock() {
                         Tensor::from_slice_f32(&dev, &[3.0, -4.0, 5.0], [3]).expect("fr"),
                         false,
                     );
-                    let unused = Parameter::new(
-                        Tensor::from_slice_f32(&dev, &[7.0, 8.0], [2]).expect("un"),
-                    );
-                    let active = Parameter::new(
-                        Tensor::from_slice_f32(&dev, &[1.0, 2.0], [2]).expect("ac"),
-                    );
+                    let unused =
+                        Parameter::new(Tensor::from_slice_f32(&dev, &[7.0, 8.0], [2]).expect("un"));
+                    let active =
+                        Parameter::new(Tensor::from_slice_f32(&dev, &[1.0, 2.0], [2]).expect("ac"));
                     let mut zero = ZeroAdamW::new(
                         pg,
                         vec![frozen.clone(), unused.clone(), active.clone()],
@@ -372,7 +373,10 @@ fn test_phase8_review_regressions_frozen_params_nan_min_and_no_deadlock() {
                     loss.backward().expect("bwd");
                     zero.step().expect("step");
 
-                    assert_eq!(frozen.data().to_vec_f32().expect("fv"), vec![3.0, -4.0, 5.0]);
+                    assert_eq!(
+                        frozen.data().to_vec_f32().expect("fv"),
+                        vec![3.0, -4.0, 5.0]
+                    );
                     assert_eq!(unused.data().to_vec_f32().expect("uv"), vec![7.0, 8.0]);
                     assert!(active.data().to_vec_f32().expect("av")[0] < 1.0);
                 })

@@ -859,10 +859,12 @@ enum Command {
         /// Deterministic Philox PRNG seed.
         #[arg(long, default_value_t = 42)]
         seed: u64,
-        /// Optional path to write a Perfetto / Chrome Trace JSON timeline (`--profile trace.json`).
+        /// Optional path to write a Perfetto / Chrome Trace JSON timeline (`--profile
+        /// trace.json`).
         #[arg(long)]
         profile: Option<PathBuf>,
-        /// Enable autograd `--detect-anomaly` to pinpoint the first `NaN`/`Inf` op and source line.
+        /// Enable autograd `--detect-anomaly` to pinpoint the first `NaN`/`Inf` op and source
+        /// line.
         #[arg(long, default_value_t = false)]
         detect_anomaly: bool,
     },

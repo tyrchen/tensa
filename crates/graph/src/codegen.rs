@@ -265,7 +265,8 @@ pub fn emit_metal_msl_for_dtype(spec: &FusedKernelSpec, dtype: DType) -> String 
                             store_expr("tot / float(u.cols)")
                         );
                     } else {
-                        let _ = writeln!(s, "        if (lane == 0u) out[r] = {};", store_expr("tot"));
+                        let _ =
+                            writeln!(s, "        if (lane == 0u) out[r] = {};", store_expr("tot"));
                     }
                     s.push_str("    }\n}");
                 }
@@ -358,50 +359,35 @@ pub fn emit_cuda_source_for_dtype(spec: &FusedKernelSpec, dtype: DType) -> Strin
     s.push_str("#ifndef INFINITY\n#define INFINITY __int_as_float(0x7f800000)\n#endif\n");
     if matches!(dtype, DType::BF16) {
         s.push_str(
-            "__device__ static inline float tensa_bf16_to_f32(unsigned short bits) {\n\
-             \x20   return __uint_as_float(static_cast<uint>(bits) << 16);\n\
-             }\n\
-             __device__ static inline unsigned short tensa_f32_to_bf16(float x) {\n\
-             \x20   uint u = __float_as_uint(x);\n\
-             \x20   if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<unsigned short>((u >> 16) | 0x0040u);\n\
-             \x20   uint lsb = (u >> 16) & 1u;\n\
-             \x20   u += 0x7fffu + lsb;\n\
-             \x20   return static_cast<unsigned short>(u >> 16);\n\
-             }\n",
+            "__device__ static inline float tensa_bf16_to_f32(unsigned short bits) {\n\x20   \
+             return __uint_as_float(static_cast<uint>(bits) << 16);\n}\n__device__ static inline \
+             unsigned short tensa_f32_to_bf16(float x) {\n\x20   uint u = \
+             __float_as_uint(x);\n\x20   if ((u & 0x7fffffffu) > 0x7f800000u) return \
+             static_cast<unsigned short>((u >> 16) | 0x0040u);\n\x20   uint lsb = (u >> 16) & \
+             1u;\n\x20   u += 0x7fffu + lsb;\n\x20   return static_cast<unsigned short>(u >> \
+             16);\n}\n",
         );
     } else if matches!(dtype, DType::F16) {
         s.push_str(
-            "__device__ static inline float tensa_f16_to_f32(unsigned short h) {\n\
-             \x20   uint sign = (static_cast<uint>(h) & 0x8000u) << 16;\n\
-             \x20   uint exp = (static_cast<uint>(h) >> 10) & 0x1fu;\n\
-             \x20   uint mant = static_cast<uint>(h) & 0x03ffu;\n\
-             \x20   if (exp == 0u) {\n\
-             \x20       if (mant == 0u) return __uint_as_float(sign);\n\
-             \x20       return __uint_as_float(sign | 0x33800000u) * static_cast<float>(mant);\n\
-             \x20   } else if (exp == 31u) {\n\
-             \x20       return __uint_as_float(sign | 0x7f800000u | (mant << 13));\n\
-             \x20   }\n\
-             \x20   return __uint_as_float(sign | ((exp + 112u) << 23) | (mant << 13));\n\
-             }\n\
-             __device__ static inline unsigned short tensa_f32_to_f16(float f) {\n\
-             \x20   uint x = __float_as_uint(f);\n\
-             \x20   uint sign = (x >> 16) & 0x8000u;\n\
-             \x20   uint raw_exp = (x >> 23) & 0xffu;\n\
-             \x20   uint mant = x & 0x007fffffu;\n\
-             \x20   if (raw_exp == 0xffu) {\n\
-             \x20       return static_cast<unsigned short>(sign | 0x7c00u | (mant ? 0x0200u : 0u));\n\
-             \x20   }\n\
-             \x20   int exp = static_cast<int>(raw_exp) - 127 + 15;\n\
-             \x20   if (exp <= 0) {\n\
-             \x20       if (exp < -10) return static_cast<unsigned short>(sign);\n\
-             \x20       mant = (mant | 0x00800000u) >> (1 - exp);\n\
-             \x20       return static_cast<unsigned short>(sign | ((mant + 0x1000u) >> 13));\n\
-             \x20   } else if (exp >= 31) {\n\
-             \x20       return static_cast<unsigned short>(sign | 0x7c00u);\n\
-             \x20   }\n\
-             \x20   uint h = sign | (static_cast<uint>(exp) << 10) | (mant >> 13);\n\
-             \x20   return static_cast<unsigned short>(h + ((mant >> 12) & 1u));\n\
-             }\n",
+            "__device__ static inline float tensa_f16_to_f32(unsigned short h) {\n\x20   uint \
+             sign = (static_cast<uint>(h) & 0x8000u) << 16;\n\x20   uint exp = \
+             (static_cast<uint>(h) >> 10) & 0x1fu;\n\x20   uint mant = static_cast<uint>(h) & \
+             0x03ffu;\n\x20   if (exp == 0u) {\n\x20       if (mant == 0u) return \
+             __uint_as_float(sign);\n\x20       return __uint_as_float(sign | 0x33800000u) * \
+             static_cast<float>(mant);\n\x20   } else if (exp == 31u) {\n\x20       return \
+             __uint_as_float(sign | 0x7f800000u | (mant << 13));\n\x20   }\n\x20   return \
+             __uint_as_float(sign | ((exp + 112u) << 23) | (mant << 13));\n}\n__device__ static \
+             inline unsigned short tensa_f32_to_f16(float f) {\n\x20   uint x = \
+             __float_as_uint(f);\n\x20   uint sign = (x >> 16) & 0x8000u;\n\x20   uint raw_exp = \
+             (x >> 23) & 0xffu;\n\x20   uint mant = x & 0x007fffffu;\n\x20   if (raw_exp == \
+             0xffu) {\n\x20       return static_cast<unsigned short>(sign | 0x7c00u | (mant ? \
+             0x0200u : 0u));\n\x20   }\n\x20   int exp = static_cast<int>(raw_exp) - 127 + \
+             15;\n\x20   if (exp <= 0) {\n\x20       if (exp < -10) return static_cast<unsigned \
+             short>(sign);\n\x20       mant = (mant | 0x00800000u) >> (1 - exp);\n\x20       \
+             return static_cast<unsigned short>(sign | ((mant + 0x1000u) >> 13));\n\x20   } else \
+             if (exp >= 31) {\n\x20       return static_cast<unsigned short>(sign | \
+             0x7c00u);\n\x20   }\n\x20   uint h = sign | (static_cast<uint>(exp) << 10) | (mant \
+             >> 13);\n\x20   return static_cast<unsigned short>(h + ((mant >> 12) & 1u));\n}\n",
         );
     }
     s.push_str("struct FusedUniforms { uint count; uint rows; uint cols; uint _pad; };\n\n");
@@ -463,7 +449,8 @@ pub fn emit_cuda_source_for_dtype(spec: &FusedKernelSpec, dtype: DType) -> Strin
                             store_expr("tot / static_cast<float>(u.cols)")
                         );
                     } else {
-                        let _ = writeln!(s, "        if (lane == 0u) out[r] = {};", store_expr("tot"));
+                        let _ =
+                            writeln!(s, "        if (lane == 0u) out[r] = {};", store_expr("tot"));
                     }
                     s.push_str("    }\n}");
                 }

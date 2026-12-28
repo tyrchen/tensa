@@ -256,7 +256,8 @@ impl<B: Backend> CachingAllocator<B> {
 
     /// Releases `pb` back to the allocator tagged with GPU completion `token` (`clade:DES-545`
     /// §2.2). The backing memory is held in the deferred list until `token` completes, ensuring
-    /// in-flight kernels on another stream or earlier in the queue never observe overwritten memory.
+    /// in-flight kernels on another stream or earlier in the queue never observe overwritten
+    /// memory.
     pub fn release_with_event(&self, mut pb: PooledBuffer<B>, token: u64) {
         let Some(buf) = pb.buf.take() else {
             return;

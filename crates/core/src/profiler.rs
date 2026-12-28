@@ -155,7 +155,9 @@ pub fn profiler_start_with_capacity(max_events: usize) {
     let mut guard = state()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let sid = PROFILER_SESSION_ID.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let sid = PROFILER_SESSION_ID
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
     guard.session_id = sid;
     guard.origin = Instant::now();
     guard.max_events = max_events.max(64);
@@ -354,7 +356,10 @@ pub fn profiler_snapshot_document() -> ChromeTraceDocument {
 
     let mut proc_args = BTreeMap::new();
     proc_args.insert("name".to_owned(), serde_json::json!("tensa"));
-    proc_args.insert("droppedEvents".to_owned(), serde_json::json!(guard.dropped_events));
+    proc_args.insert(
+        "droppedEvents".to_owned(),
+        serde_json::json!(guard.dropped_events),
+    );
     trace_events.push(ChromeTraceEvent {
         name: "process_name".to_owned(),
         cat: "__metadata".to_owned(),
@@ -406,8 +411,8 @@ pub fn profiler_export_chrome_json(path: &Path) -> Result<usize> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    let payload = serde_json::to_vec_pretty(&doc)
-        .map_err(|e| BackendError::Io(std::io::Error::other(e)))?;
+    let payload =
+        serde_json::to_vec_pretty(&doc).map_err(|e| BackendError::Io(std::io::Error::other(e)))?;
     std::fs::write(path, payload)?;
     Ok(count)
 }

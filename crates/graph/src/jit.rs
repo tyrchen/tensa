@@ -465,7 +465,9 @@ impl<B: JitBackend> JitCompiler<B> {
                     } else {
                         let _ = std::fs::remove_file(&tmp);
                     }
-                    self.device.backend().compile_from_source(spec, dtype, src)?
+                    self.device
+                        .backend()
+                        .compile_from_source(spec, dtype, src)?
                 } else {
                     if let Some(parent) = path.parent() {
                         let _ = std::fs::create_dir_all(parent);
@@ -639,10 +641,8 @@ fn infer_stage_shapes<B: JitBackend>(
                 } else {
                     b.dims()[b.rank() - 1]
                 };
-                let batch_shape = Shape::broadcast(
-                    &a.dims()[..a.rank() - 2],
-                    &b.dims()[..b.rank() - 2],
-                )?;
+                let batch_shape =
+                    Shape::broadcast(&a.dims()[..a.rank() - 2], &b.dims()[..b.rank() - 2])?;
                 let mut od = batch_shape.dims().to_vec();
                 od.push(m);
                 od.push(n);
@@ -746,19 +746,18 @@ impl<B: JitBackend> CompiledGraph<B> {
         let mut keep_alive_broadcasts: Vec<Tensor<B>> = Vec::new();
 
         let async_stream = self.device.backend().supports_whole_step_graph();
-        let flush_active_batch = |batch_slot: &mut Option<B::Batch>,
-                                  keep: &mut Vec<Tensor<B>>|
-         -> Result<()> {
-            if let Some(b) = batch_slot.take() {
-                if async_stream {
-                    let _pending = b.commit_async();
-                } else {
-                    b.commit_and_wait()?;
+        let flush_active_batch =
+            |batch_slot: &mut Option<B::Batch>, keep: &mut Vec<Tensor<B>>| -> Result<()> {
+                if let Some(b) = batch_slot.take() {
+                    if async_stream {
+                        let _pending = b.commit_async();
+                    } else {
+                        b.commit_and_wait()?;
+                    }
+                    keep.clear();
                 }
-                keep.clear();
-            }
-            Ok(())
-        };
+                Ok(())
+            };
 
         for stage in &self.stages {
             match stage {

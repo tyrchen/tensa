@@ -217,18 +217,19 @@ pub fn lower_fx_to_graph(program: &ExportedProgram) -> Result<LoweredFxProgram> 
         input_bindings.push(buf.name.clone());
     }
 
-    let lookup = |node: &ExportedNode, idx: usize, env: &HashMap<String, NodeId>| -> Result<NodeId> {
-        match node.args.get(idx) {
-            Some(NodeArg::Node(name)) => env
-                .get(name)
-                .copied()
-                .ok_or_else(|| ImportError::MissingTensor(name.clone())),
-            _ => Err(ImportError::InvalidSchema(format!(
-                "lower_fx_to_graph: node '{}' ({}) missing node arg[{idx}]",
-                node.name, node.op
-            ))),
-        }
-    };
+    let lookup =
+        |node: &ExportedNode, idx: usize, env: &HashMap<String, NodeId>| -> Result<NodeId> {
+            match node.args.get(idx) {
+                Some(NodeArg::Node(name)) => env
+                    .get(name)
+                    .copied()
+                    .ok_or_else(|| ImportError::MissingTensor(name.clone())),
+                _ => Err(ImportError::InvalidSchema(format!(
+                    "lower_fx_to_graph: node '{}' ({}) missing node arg[{idx}]",
+                    node.name, node.op
+                ))),
+            }
+        };
 
     for node in &program.nodes {
         if !is_lowerable_node(node) {

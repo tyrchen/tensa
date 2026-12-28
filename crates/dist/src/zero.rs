@@ -322,7 +322,8 @@ impl<B: PrimBackend> ZeroAdamW<B> {
                         off += v.len();
                     }
                     let start = rank * self.shard_len;
-                    st.master.copy_from_slice(&flat_w[start..start + self.shard_len]);
+                    st.master
+                        .copy_from_slice(&flat_w[start..start + self.shard_len]);
                 }
             }
         }
@@ -446,9 +447,10 @@ impl<B: PrimBackend> ZeroAdamW<B> {
     fn step_stage2(&mut self, next_step: u64) -> Result<()> {
         let world = self.group.world_size();
         let rank = self.group.rank();
-        let padded_total = self.shard_len.checked_mul(world).ok_or_else(|| {
-            DistError::InvalidConfig("ZeRO-2 padded_total overflow".to_owned())
-        })?;
+        let padded_total = self
+            .shard_len
+            .checked_mul(world)
+            .ok_or_else(|| DistError::InvalidConfig("ZeRO-2 padded_total overflow".to_owned()))?;
 
         let mut participation: Vec<f32> = self
             .trainable_params
@@ -506,7 +508,13 @@ impl<B: PrimBackend> ZeroAdamW<B> {
         let shard_start = rank * self.shard_len;
         let local_active = &flat_active[shard_start..shard_start + self.shard_len];
         let local_weight_shard = if let Some(ref mut st) = self.stage2_state {
-            Self::apply_adamw_slice(&local_grad_shard, Some(local_active), st, self.cfg, next_step);
+            Self::apply_adamw_slice(
+                &local_grad_shard,
+                Some(local_active),
+                st,
+                self.cfg,
+                next_step,
+            );
             st.master.clone()
         } else {
             vec![0.0_f32; self.shard_len]

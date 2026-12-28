@@ -238,10 +238,8 @@ impl DataLoaderCheckpoint {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("dataloader.ckpt");
-        let tmp_path = path.with_file_name(format!(
-            ".{file_name}.tmp.{}.{seq}",
-            std::process::id()
-        ));
+        let tmp_path =
+            path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
         let write_res: Result<()> = (|| {
             let mut f = File::create(&tmp_path)?;
             f.write_all(&payload)?;

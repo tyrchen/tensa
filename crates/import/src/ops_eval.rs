@@ -141,11 +141,17 @@ pub(crate) fn eval_aten_node<B: PrimBackend>(
             Variable::constant(pos.sub(&neg)?)
         }
         "aten.exp" => get_var(node, 0, env)?.exp()?,
-        "aten.exp2" => get_var(node, 0, env)?.mul_scalar(std::f32::consts::LN_2)?.exp()?,
+        "aten.exp2" => get_var(node, 0, env)?
+            .mul_scalar(std::f32::consts::LN_2)?
+            .exp()?,
         "aten.expm1" => get_var(node, 0, env)?.exp()?.sub_scalar(1.0)?,
         "aten.log" => get_var(node, 0, env)?.log()?,
-        "aten.log2" => get_var(node, 0, env)?.log()?.div_scalar(std::f32::consts::LN_2)?,
-        "aten.log10" => get_var(node, 0, env)?.log()?.div_scalar(std::f32::consts::LN_10)?,
+        "aten.log2" => get_var(node, 0, env)?
+            .log()?
+            .div_scalar(std::f32::consts::LN_2)?,
+        "aten.log10" => get_var(node, 0, env)?
+            .log()?
+            .div_scalar(std::f32::consts::LN_10)?,
         "aten.log1p" => get_var(node, 0, env)?.add_scalar(1.0)?.log()?,
         "aten.sqrt" => get_var(node, 0, env)?.sqrt()?,
         "aten.rsqrt" => get_var(node, 0, env)?.rsqrt()?,
@@ -466,8 +472,9 @@ pub(crate) fn eval_aten_node<B: PrimBackend>(
             x.dropout(p, is_train)?
         }
         "aten.scaled_dot_product_attention" => {
-            // Supports both PyTorch positional `(q, k, v, attn_mask, dropout_p, is_causal, scale, enable_gqa)`
-            // and tensa shorthand `(q, k, v, attn_mask, is_causal)` + camelCase/snake_case attrs.
+            // Supports both PyTorch positional `(q, k, v, attn_mask, dropout_p, is_causal, scale,
+            // enable_gqa)` and tensa shorthand `(q, k, v, attn_mask, is_causal)` +
+            // camelCase/snake_case attrs.
             let q = get_var(node, 0, env)?;
             let k = get_var(node, 1, env)?;
             let v = get_var(node, 2, env)?;
@@ -589,8 +596,7 @@ pub(crate) fn eval_aten_node<B: PrimBackend>(
             let b = get_opt_var(node, 2, env)?;
             let stride = single_usize(get_int_list_arg_or_attr(node, 3, "stride"), None, 1);
             let padding = single_usize(get_int_list_arg_or_attr(node, 4, "padding"), None, 0);
-            let out_pad =
-                single_usize(get_int_list_arg_or_attr(node, 5, "outputPadding"), None, 0);
+            let out_pad = single_usize(get_int_list_arg_or_attr(node, 5, "outputPadding"), None, 0);
             let groups = get_int_arg_or_attr(node, 6, "groups", 1).max(1) as usize;
             let dilation = single_usize(get_int_list_arg_or_attr(node, 7, "dilation"), None, 1);
             conv_transpose1d(
@@ -806,7 +812,11 @@ pub(crate) fn eval_aten_node<B: PrimBackend>(
             let pad = spec.len().saturating_sub(x.rank());
             for (i, &d) in spec.iter().enumerate() {
                 if d == -1 {
-                    let orig = i.checked_sub(pad).and_then(|j| x.dims().get(j)).copied().unwrap_or(1);
+                    let orig = i
+                        .checked_sub(pad)
+                        .and_then(|j| x.dims().get(j))
+                        .copied()
+                        .unwrap_or(1);
                     target.push(orig);
                 } else {
                     target.push(d.max(0) as usize);

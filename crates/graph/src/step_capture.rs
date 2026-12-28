@@ -3,11 +3,7 @@
 //! `clade:DES-545` §2.2 & §3.2, `clade:PLAN-125` PR-6.1).
 #![forbid(unsafe_code)]
 
-use std::{
-    collections::VecDeque,
-    fmt,
-    sync::Arc,
-};
+use std::{collections::VecDeque, fmt, sync::Arc};
 
 use tensa_autograd::Variable;
 use tensa_core::{
@@ -74,7 +70,8 @@ pub struct StepGraphStats {
 }
 
 impl StepGraphStats {
-    /// Fraction of all steps executed using a captured graph (`(captures + replays) / total_steps`).
+    /// Fraction of all steps executed using a captured graph (`(captures + replays) /
+    /// total_steps`).
     ///
     /// On a fixed bucket with `warmup_steps = 1`, step 1 warms up and steps 2..=50 capture/replay,
     /// yielding `49 / 50 = 0.98` (`98.0%`).
@@ -147,7 +144,8 @@ impl<B: Backend> fmt::Debug for DeviceGradScaler<B> {
 }
 
 impl<B: TrainBackend> DeviceGradScaler<B> {
-    /// Allocates device-resident `stats` and `ctrl` guard buffers and loads [`SharedOptimFusedOps`].
+    /// Allocates device-resident `stats` and `ctrl` guard buffers and loads
+    /// [`SharedOptimFusedOps`].
     ///
     /// # Errors
     /// Propagates kernel loading or device buffer allocation errors.
@@ -380,7 +378,8 @@ struct BucketEntry<B: PrimBackend> {
     warmup_seen: usize,
     graph_handle: Option<u64>,
     /// Intermediate device buffers pinned during capture so their addresses remain immutable and
-    /// unrecycled across every `replay_step_graph` invocation until this bucket is evicted/dropped.
+    /// unrecycled across every `replay_step_graph` invocation until this bucket is
+    /// evicted/dropped.
     _pinned_buffers: Vec<B::Buffer>,
     /// Static loss tensor output written on every replay for optional logging-step readback.
     static_loss: Option<Tensor<B>>,
@@ -654,8 +653,8 @@ impl<B: PrimBackend> StepRunner<B> {
     ///
     /// - Replays the cached executable graph immediately when `bucket` has already been captured.
     /// - During capture, installs a strict [`SyncAuditGuard`] (`SyncAuditMode::Error`) so any
-    ///   accidental host readback is caught immediately; on capture error in [`CudaGraphMode::Auto`],
-    ///   aborts capture cleanly and falls back to eager execution.
+    ///   accidental host readback is caught immediately; on capture error in
+    ///   [`CudaGraphMode::Auto`], aborts capture cleanly and falls back to eager execution.
     /// - Non-logging steps perform **0** host readbacks (`read_host_metrics == false`); pass
     ///   `read_host_metrics == true` only on periodic logging steps.
     ///

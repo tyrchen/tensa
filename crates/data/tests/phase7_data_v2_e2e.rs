@@ -2,7 +2,11 @@
 //! `BucketBatchSampler`, `StatefulDataLoader` atomic mid-epoch checkpoint resume,
 //! `SymphoniaAudioDataset` parallel decoding, and double-buffered pinned `DevicePrefetcher`.
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::disallowed_methods, clippy::disallowed_types)]
+#![allow(
+    clippy::expect_used,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
 
 use std::{collections::HashSet, sync::Arc};
 
@@ -99,7 +103,8 @@ fn test_parquet_row_dataset_end_to_end() {
     let pq_path = dir.path().join("samples.parquet");
     let schema = Arc::new(
         parse_message_type(
-            "message record { REQUIRED INT64 id; REQUIRED FLOAT score; REQUIRED BYTE_ARRAY text (UTF8); }",
+            "message record { REQUIRED INT64 id; REQUIRED FLOAT score; REQUIRED BYTE_ARRAY text \
+             (UTF8); }",
         )
         .expect("schema"),
     );
@@ -267,19 +272,16 @@ fn test_stateful_dataloader_atomic_checkpoint_mid_epoch_resume() {
             resumed_ids.push(rec["id"].as_i64().expect("id"));
         }
     }
-    loader.save_checkpoint_atomic(&ckpt_path).expect("save atomic");
+    loader
+        .save_checkpoint_atomic(&ckpt_path)
+        .expect("save atomic");
     drop(loader);
 
     let loaded_ckpt = DataLoaderCheckpoint::load(&ckpt_path).expect("load ckpt");
     assert_eq!(loaded_ckpt.batches_consumed, 3);
     let resumed_sampler = base_sampler.with_batch_cursor(loaded_ckpt.batches_consumed);
-    let loader2 = StatefulDataLoader::start_with_batch_sampler(
-        ds,
-        &resumed_sampler,
-        cfg,
-        loaded_ckpt,
-        Ok,
-    );
+    let loader2 =
+        StatefulDataLoader::start_with_batch_sampler(ds, &resumed_sampler, cfg, loaded_ckpt, Ok);
     for batch in loader2 {
         for rec in batch.expect("batch") {
             resumed_ids.push(rec["id"].as_i64().expect("id"));
@@ -345,7 +347,9 @@ fn test_device_prefetcher_double_buffered_pinned_h2d() {
     let dev2 = Device::new(Arc::new(CpuContext::new())).expect("cpu dev2");
     let err_batches: Vec<std::result::Result<HostByteBatch, tensa_data::DataError>> = vec![
         Ok(HostByteBatch::from_f32(&[1.0, 2.0, 3.0, 4.0], [2, 2])),
-        Err(tensa_data::DataError::InvalidData("injected batch 1 err".to_owned())),
+        Err(tensa_data::DataError::InvalidData(
+            "injected batch 1 err".to_owned(),
+        )),
     ];
     let mut pf2 = DevicePrefetcher::new(dev2, err_batches.into_iter(), 4096).expect("pf2");
     let b0 = pf2.next_batch().expect("b0 some").expect("b0 must succeed");

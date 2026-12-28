@@ -8,9 +8,7 @@
 
 use std::sync::Arc;
 
-use tensa_autograd::{
-    AutogradError, Variable, detect_anomaly, is_anomaly_detection_enabled,
-};
+use tensa_autograd::{AutogradError, Variable, detect_anomaly, is_anomaly_detection_enabled};
 use tensa_core::{
     ChromeTraceDocument, TraceTrack, profiler_export_chrome_json, profiler_is_enabled,
     profiler_record_counter, profiler_start_with_capacity, profiler_stop, trace_span,
@@ -48,8 +46,16 @@ fn test_perfetto_chrome_trace_export_and_ring_buffer_bound() {
     let raw = std::fs::read_to_string(&out_path).expect("read trace");
     let doc: ChromeTraceDocument = serde_json::from_str(&raw).expect("valid chrome trace json");
     assert_eq!(doc.display_time_unit, "ms");
-    assert!(doc.trace_events.iter().any(|e| e.ph == "M" && e.name == "thread_name"));
-    assert!(doc.trace_events.iter().any(|e| e.ph == "X" && e.tid == TraceTrack::Compute.tid()));
+    assert!(
+        doc.trace_events
+            .iter()
+            .any(|e| e.ph == "M" && e.name == "thread_name")
+    );
+    assert!(
+        doc.trace_events
+            .iter()
+            .any(|e| e.ph == "X" && e.tid == TraceTrack::Compute.tid())
+    );
 }
 
 #[test]
@@ -122,7 +128,11 @@ fn test_detect_anomaly_pinpoints_forward_and_backward_nan_with_callsite() {
         //    non-finite counter values ignored by profiler.
         let x_bad_leaf =
             Variable::param(Tensor::from_slice_f32(&dev, &[1.0, f32::NAN, 3.0], [3]).expect("nan"));
-        let y_leaf = x_bad_leaf.mul_scalar(2.0).expect("mul").sum_all().expect("sum");
+        let y_leaf = x_bad_leaf
+            .mul_scalar(2.0)
+            .expect("mul")
+            .sum_all()
+            .expect("sum");
         let err_leaf = y_leaf.backward().expect_err("must detect poisoned leaf");
         assert!(matches!(
             err_leaf,

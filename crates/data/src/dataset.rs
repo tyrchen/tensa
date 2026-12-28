@@ -3,16 +3,16 @@
 //! [`ParquetRowDataset`]) (`clade:DES-497` M3-PR2, `clade:PLAN-125` PR-7.1).
 #![forbid(unsafe_code)]
 
+#[cfg(not(unix))]
+use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::{
     fs::File,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     sync::Arc,
 };
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
-#[cfg(not(unix))]
-use std::io::{Read, Seek, SeekFrom};
 
 use parquet::{
     file::reader::{FileReader, SerializedFileReader},
@@ -445,8 +445,9 @@ impl SymphoniaAudioDataset {
                 Some(ref mut existing) if (existing.capacity() as u64) >= cap => existing,
                 _ => {
                     sbuf = Some(SampleBuffer::<f32>::new(cap, spec));
-                    sbuf.as_mut()
-                        .ok_or_else(|| DataError::InvalidData("sample buffer init failed".to_owned()))?
+                    sbuf.as_mut().ok_or_else(|| {
+                        DataError::InvalidData("sample buffer init failed".to_owned())
+                    })?
                 }
             };
             buf.copy_interleaved_ref(decoded);
@@ -488,9 +489,10 @@ impl Dataset for SymphoniaAudioDataset {
     }
 
     fn get(&self, index: usize) -> Result<Self::Item> {
-        let path = self.paths.get(index).ok_or_else(|| {
-            DataError::InvalidData(format!("audio index {index} out of range"))
-        })?;
+        let path = self
+            .paths
+            .get(index)
+            .ok_or_else(|| DataError::InvalidData(format!("audio index {index} out of range")))?;
         Self::decode_file(path)
     }
 }
@@ -517,9 +519,9 @@ fn parquet_field_to_json(field: &Field) -> serde_json::Value {
                 .map(|&x| serde_json::Value::from(x))
                 .collect(),
         ),
-        Field::ListInternal(list) => serde_json::Value::Array(
-            list.elements().iter().map(parquet_field_to_json).collect(),
-        ),
+        Field::ListInternal(list) => {
+            serde_json::Value::Array(list.elements().iter().map(parquet_field_to_json).collect())
+        }
         Field::Group(row) => {
             let mut map = serde_json::Map::new();
             for (k, v) in row.get_column_iter() {

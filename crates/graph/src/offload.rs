@@ -180,8 +180,8 @@ impl<B: PrimBackend> CpuOffloadManager<B> {
 
     /// Native-dtype async offload (`clade:PLAN-125` PR-7.1):
     /// - On Metal/CPU unified memory (unless `force_pinned_offload` is set): O(1) zero-copy no-op.
-    /// - On discrete CUDA GPUs: copies exact native bytes via `read_device_bytes_pinned_async`
-    ///   into a page-locked [`PinnedHostBuffer`].
+    /// - On discrete CUDA GPUs: copies exact native bytes via `read_device_bytes_pinned_async` into
+    ///   a page-locked [`PinnedHostBuffer`].
     ///
     /// # Errors
     /// Propagates flush, pinned allocation, or D2H transfer errors.

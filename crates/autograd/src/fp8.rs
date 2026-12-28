@@ -222,7 +222,9 @@ impl<B: TrainBackend> Fp8LinearState<B> {
     ///
     /// # Errors
     /// Propagates device readback errors.
-    pub fn sync_circuit_breaker(&self) -> Result<(Fp8ScaleSnapshot, Fp8ScaleSnapshot, Fp8ScaleSnapshot)> {
+    pub fn sync_circuit_breaker(
+        &self,
+    ) -> Result<(Fp8ScaleSnapshot, Fp8ScaleSnapshot, Fp8ScaleSnapshot)> {
         let guard = self
             .inner
             .lock()
@@ -316,10 +318,7 @@ fn fp8_nt_gemm_with_fallback<B: PrimBackend + TrainBackend>(
         let a_sc_v = a_inv_scale.slice(4, 4)?;
         let b_sc_v = b_inv_scale.slice(4, 4)?;
         let c_v = out_buf.view()?;
-        let bias_v = bias_cont
-            .as_ref()
-            .map(|b| b.storage().view())
-            .transpose()?;
+        let bias_v = bias_cont.as_ref().map(|b| b.storage().view()).transpose()?;
         let encoded =
             batch.try_encode_fp8_gemm_ex(a_v, b_v, a_sc_v, b_sc_v, bias_v, c_v, None, desc)?;
         if encoded {
@@ -415,11 +414,7 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for LinearFp8Fn<B> {
         "LinearFp8Fn"
     }
 
-    fn forward(
-        &self,
-        ctx: &mut FunctionCtx<B>,
-        inputs: &[Tensor<B>],
-    ) -> Result<Tensor<B>> {
+    fn forward(&self, ctx: &mut FunctionCtx<B>, inputs: &[Tensor<B>]) -> Result<Tensor<B>> {
         let x = inputs[0].contiguous()?;
         let w = inputs[1].contiguous()?;
         let bias = self.bias_dtype.is_some().then(|| inputs[2].clone());
@@ -780,9 +775,9 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for LinearFp8Fn<B> {
 /// `Y = X @ W^T (+ bias)` governed by `state` (`clade:DES-545` §2.2 #3 & §2.3 #5,
 /// `clade:PLAN-125` PR-6.2).
 ///
-/// Automatically falls back cleanly to BF16 [`Variable::linear`] if `state.is_fallen_back_to_bf16()`
-/// has been tripped by `max_nan_strikes`. Supports arbitrary leading batch/sequence dimensions
-/// `[..., K]`.
+/// Automatically falls back cleanly to BF16 [`Variable::linear`] if
+/// `state.is_fallen_back_to_bf16()` has been tripped by `max_nan_strikes`. Supports arbitrary
+/// leading batch/sequence dimensions `[..., K]`.
 ///
 /// # Errors
 /// Propagates shape, quantization, or GEMM errors.

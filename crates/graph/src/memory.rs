@@ -112,7 +112,10 @@ impl MemoryPlanner {
                 FusedStage::Fused(spec) => (Some(spec.output_node), spec.external_inputs.clone()),
                 FusedStage::Matmul {
                     output, lhs, rhs, ..
-                } => (if fused_only { None } else { Some(*output) }, vec![*lhs, *rhs]),
+                } => (
+                    if fused_only { None } else { Some(*output) },
+                    vec![*lhs, *rhs],
+                ),
                 FusedStage::SoftmaxLast { output, input, .. } => {
                     (if fused_only { None } else { Some(*output) }, vec![*input])
                 }

@@ -52,8 +52,7 @@ fn ref_erf(x: f64) -> f64 {
     let t = 1.0 / (1.0 + 0.3275911 * ax);
     let poly = t
         * (0.254829592
-            + t * (-0.284496736
-                + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+            + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
     sign * (1.0 - poly * (-ax * ax).exp())
 }
 
@@ -204,10 +203,21 @@ fn run_sdpa_gqa_scale_check<B: PrimBackend>(dev: &Device<B>) {
     let loss = outs[0].square().expect("sq").mean_all().expect("mean");
     loss.backward().expect("bwd");
     let gq = q_var.grad().expect("gq").to_vec_f32().expect("gq vec");
-    let gk = module.params_map()["k"].grad().expect("gk").to_vec_f32().expect("gk vec");
-    let gv = module.params_map()["v"].grad().expect("gv").to_vec_f32().expect("gv vec");
+    let gk = module.params_map()["k"]
+        .grad()
+        .expect("gk")
+        .to_vec_f32()
+        .expect("gk vec");
+    let gv = module.params_map()["v"]
+        .grad()
+        .expect("gv")
+        .to_vec_f32()
+        .expect("gv vec");
     for (name, g) in [("q", gq), ("k", gk), ("v", gv)] {
-        assert!(g.iter().all(|x| x.is_finite()), "non-finite grad for {name}");
+        assert!(
+            g.iter().all(|x| x.is_finite()),
+            "non-finite grad for {name}"
+        );
         assert!(g.iter().any(|x| x.abs() > 1e-6), "zero grad for {name}");
     }
 }
@@ -246,7 +256,11 @@ fn run_fx_lowering_and_verify_check<B: JitBackend>(dev: &Device<B>) {
                 "aten.add.Scalar",
                 vec![nref("h1_act"), NodeArg::Float(0.25)],
             ),
-            node("out", "aten.linear.default", vec![nref("h1_shift"), nref("w2")]),
+            node(
+                "out",
+                "aten.linear.default",
+                vec![nref("h1_shift"), nref("w2")],
+            ),
         ],
         outputs: vec!["out".to_owned()],
     };
@@ -287,10 +301,17 @@ fn run_fx_lowering_and_verify_check<B: JitBackend>(dev: &Device<B>) {
         .zip(&jit_v)
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f32, f32::max);
-    assert!(max_diff < 1e-4, "FX lowered JIT vs eager mismatch: {max_diff}");
+    assert!(
+        max_diff < 1e-4,
+        "FX lowered JIT vs eager mismatch: {max_diff}"
+    );
 
     // 2. Verify layer-by-layer forward + grad verification passes on exact golden refs.
-    eager_outs[0].sum_all().expect("sum").backward().expect("bwd");
+    eager_outs[0]
+        .sum_all()
+        .expect("sum")
+        .backward()
+        .expect("bwd");
     let mut refs = BTreeMap::new();
     for (k, v) in &trace {
         refs.insert(format!("node.{k}"), v.data().clone());
@@ -314,7 +335,10 @@ fn run_fx_lowering_and_verify_check<B: JitBackend>(dev: &Device<B>) {
     let fail_rep =
         verify_program_against_reference(&module, &var_inputs, &BTreeMap::new(), &refs, 1e-4)
             .expect("verify fail");
-    assert!(!fail_rep.all_passed, "corrupted node must fail verification");
+    assert!(
+        !fail_rep.all_passed,
+        "corrupted node must fail verification"
+    );
     let h1_entry = fail_rep
         .entries
         .iter()
@@ -328,7 +352,8 @@ fn run_fx_lowering_and_verify_check<B: JitBackend>(dev: &Device<B>) {
 fn test_phase7_review_regression_math_and_batchnorm_and_lowering() {
     let dev = Device::new(Arc::new(CpuContext::new())).expect("cpu dev");
 
-    // 1. P0-3: exact `aten.gelu` and `aten.erf` backward at x == 0.0 must be finite (no 1.4e5 spike / NaN)
+    // 1. P0-3: exact `aten.gelu` and `aten.erf` backward at x == 0.0 must be finite (no 1.4e5 spike
+    //    / NaN)
     let x_zero = Variable::new(
         Tensor::from_slice_f32(&dev, &[-1.0, 0.0, 1.0], [3]).expect("x"),
         true,
@@ -389,12 +414,23 @@ fn test_phase7_review_regression_math_and_batchnorm_and_lowering() {
     let outs2 = m_math.forward(&fi2, &BTreeMap::new()).expect("fwd");
     let a_vals = outs2[0].data().to_vec_f32().expect("a");
     for (&xv, &av) in [-10.0_f32, -2.0, 0.0, 2.0, 10.0, 120.0].iter().zip(&a_vals) {
-        assert!((av - xv.atan()).abs() < 1e-4, "atan({xv}): got {av} vs {}", xv.atan());
+        assert!(
+            (av - xv.atan()).abs() < 1e-4,
+            "atan({xv}): got {av} vs {}",
+            xv.atan()
+        );
     }
     outs2[1].sum_all().expect("sum").backward().expect("bwd");
     let gelu_elu = x_wide.grad().expect("g").to_vec_f32().expect("gv");
-    assert!(gelu_elu.iter().all(|v| v.is_finite()), "elu grad has non-finite: {gelu_elu:?}");
-    assert!((gelu_elu[5] - 1.0).abs() < 1e-5, "elu'(120) must be 1.0, got {}", gelu_elu[5]);
+    assert!(
+        gelu_elu.iter().all(|v| v.is_finite()),
+        "elu grad has non-finite: {gelu_elu:?}"
+    );
+    assert!(
+        (gelu_elu[5] - 1.0).abs() < 1e-5,
+        "elu'(120) must be 1.0, got {}",
+        gelu_elu[5]
+    );
 
     // 3. P0-5 & P1-5: `aten.prod` with negatives/zero + multi-dim `aten.sum([0, 2], keepdim=false)`
     let prod_prog = ExportedProgram {
@@ -409,11 +445,19 @@ fn test_phase7_review_regression_math_and_batchnorm_and_lowering() {
         buffers: vec![],
         nodes: vec![
             node("p_all", "aten.prod.default", vec![nref("x")]),
-            node("p_dim", "aten.prod.dim_int", vec![nref("x"), NodeArg::Int(-1)]),
+            node(
+                "p_dim",
+                "aten.prod.dim_int",
+                vec![nref("x"), NodeArg::Int(-1)],
+            ),
             node(
                 "s_multi",
                 "aten.sum.dim_IntList",
-                vec![nref("x"), NodeArg::IntList(vec![0, 2]), NodeArg::Bool(false)],
+                vec![
+                    nref("x"),
+                    NodeArg::IntList(vec![0, 2]),
+                    NodeArg::Bool(false),
+                ],
             ),
         ],
         outputs: vec!["p_all".to_owned(), "p_dim".to_owned(), "s_multi".to_owned()],
@@ -421,7 +465,9 @@ fn test_phase7_review_regression_math_and_batchnorm_and_lowering() {
     let m_ps = ImportedModule::from_program_and_weights(prod_prog, &BTreeMap::new()).expect("m");
     let x_ps = Tensor::from_slice_f32(
         &dev,
-        &[-2.0, 3.0, 0.0, 5.0, -1.0, -4.0, 2.0, 2.0, 1.0, -3.0, 4.0, 0.5],
+        &[
+            -2.0, 3.0, 0.0, 5.0, -1.0, -4.0, 2.0, 2.0, 1.0, -3.0, 4.0, 0.5,
+        ],
         [2, 3, 2],
     )
     .expect("xps");
@@ -446,12 +492,32 @@ fn test_phase7_review_regression_math_and_batchnorm_and_lowering() {
             dtype: "f32".to_owned(),
         }],
         params: vec![
-            ExportedParam { name: "w".to_owned(), safetensors_key: None, shape: vec![2], requires_grad: true },
-            ExportedParam { name: "b".to_owned(), safetensors_key: None, shape: vec![2], requires_grad: true },
+            ExportedParam {
+                name: "w".to_owned(),
+                safetensors_key: None,
+                shape: vec![2],
+                requires_grad: true,
+            },
+            ExportedParam {
+                name: "b".to_owned(),
+                safetensors_key: None,
+                shape: vec![2],
+                requires_grad: true,
+            },
         ],
         buffers: vec![
-            ExportedParam { name: "rm".to_owned(), safetensors_key: None, shape: vec![2], requires_grad: false },
-            ExportedParam { name: "rv".to_owned(), safetensors_key: None, shape: vec![2], requires_grad: false },
+            ExportedParam {
+                name: "rm".to_owned(),
+                safetensors_key: None,
+                shape: vec![2],
+                requires_grad: false,
+            },
+            ExportedParam {
+                name: "rv".to_owned(),
+                safetensors_key: None,
+                shape: vec![2],
+                requires_grad: false,
+            },
         ],
         nodes: vec![node(
             "y",
@@ -461,13 +527,27 @@ fn test_phase7_review_regression_math_and_batchnorm_and_lowering() {
         outputs: vec!["y".to_owned()],
     };
     let mut bn_w = BTreeMap::new();
-    bn_w.insert("w".to_owned(), Tensor::ones(&dev, [2], DType::F32).expect("w"));
-    bn_w.insert("b".to_owned(), Tensor::zeros(&dev, [2], DType::F32).expect("b"));
-    bn_w.insert("rm".to_owned(), Tensor::zeros(&dev, [2], DType::F32).expect("rm"));
-    bn_w.insert("rv".to_owned(), Tensor::ones(&dev, [2], DType::F32).expect("rv"));
+    bn_w.insert(
+        "w".to_owned(),
+        Tensor::ones(&dev, [2], DType::F32).expect("w"),
+    );
+    bn_w.insert(
+        "b".to_owned(),
+        Tensor::zeros(&dev, [2], DType::F32).expect("b"),
+    );
+    bn_w.insert(
+        "rm".to_owned(),
+        Tensor::zeros(&dev, [2], DType::F32).expect("rm"),
+    );
+    bn_w.insert(
+        "rv".to_owned(),
+        Tensor::ones(&dev, [2], DType::F32).expect("rv"),
+    );
     let m_bn = ImportedModule::from_program_and_weights(bn_prog, &bn_w).expect("bn");
     let x_bn = Tensor::full(&dev, [4, 2, 2, 2], 5.0).expect("xbn");
-    let _ = m_bn.forward_single(&Variable::constant(x_bn)).expect("bn fwd");
+    let _ = m_bn
+        .forward_single(&Variable::constant(x_bn))
+        .expect("bn fwd");
     let updated_rm = m_bn.buffers_map()["rm"].to_vec_f32().expect("rm");
     assert!(
         updated_rm.iter().all(|&v| v > 0.4),
@@ -478,7 +558,11 @@ fn test_phase7_review_regression_math_and_batchnorm_and_lowering() {
     let non_lower = ExportedProgram {
         format_version: 1,
         model_name: "non_lower".to_owned(),
-        inputs: vec![ExportedInput { name: "x".to_owned(), shape: vec![2, 4], dtype: "f32".to_owned() }],
+        inputs: vec![ExportedInput {
+            name: "x".to_owned(),
+            shape: vec![2, 4],
+            dtype: "f32".to_owned(),
+        }],
         params: vec![],
         buffers: vec![],
         nodes: vec![

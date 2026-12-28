@@ -1918,9 +1918,8 @@ impl CublasLtFp8 {
                         ),
                     )?;
 
-                    let mut heur = std::mem::MaybeUninit::<
-                        sys::cublasLtMatmulHeuristicResult_t,
-                    >::zeroed();
+                    let mut heur =
+                        std::mem::MaybeUninit::<sys::cublasLtMatmulHeuristicResult_t>::zeroed();
                     let mut returned: i32 = 0;
                     check(
                         "AlgoGetHeuristic",

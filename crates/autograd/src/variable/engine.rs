@@ -244,9 +244,7 @@ pub fn grad<B: PrimBackend>(
                             )?;
                         }
                         accumulate_var(&mut grad_map, inp.id(), ig)?;
-                        if anomaly_on
-                            && let Some(acc) = grad_map.get(&inp.id())
-                        {
+                        if anomaly_on && let Some(acc) = grad_map.get(&inp.id()) {
                             crate::anomaly::check_tensor_finite(
                                 acc.data(),
                                 gnode.op_name,
@@ -476,9 +474,7 @@ impl<B: PrimBackend> Variable<B> {
                                 )?;
                             }
                             accumulate_var(&mut grad_map, inp.id(), ig)?;
-                            if anomaly_on
-                                && let Some(acc) = grad_map.get(&inp.id())
-                            {
+                            if anomaly_on && let Some(acc) = grad_map.get(&inp.id()) {
                                 crate::anomaly::check_tensor_finite(
                                     acc.data(),
                                     gnode.op_name,
