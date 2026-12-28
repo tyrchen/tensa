@@ -426,3 +426,10 @@ fn test_should_verify_optim_v2_zero_sync_and_resume_on_metal() -> Result<()> {
     let dev = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
     verify_all_optim_v2_contracts(&dev)
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn test_should_verify_optim_v2_zero_sync_and_resume_on_cuda() -> Result<()> {
+    let dev = Device::new(Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?))?;
+    verify_all_optim_v2_contracts(&dev)
+}

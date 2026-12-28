@@ -279,3 +279,36 @@ fn test_should_match_mlx_affine_bit_exact_and_cpu_parity_on_metal() -> Result<()
     }
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn test_should_match_mlx_affine_bit_exact_and_cpu_parity_on_cuda() -> Result<()> {
+    let cpu = Arc::new(CpuContext::new());
+    let cuda = Arc::new(tensa_cuda::CudaContext::open()?);
+    verify_mlx_bit_exact_on_backend(&cuda)?;
+
+    let cpu_ops = cpu.load_qat_ops()?;
+    let cuda_ops = cuda.load_qat_ops()?;
+    let w_bf16 = synth_weights_bf16(4, 256);
+    let w_f32: Vec<f32> = w_bf16.iter().map(|v| v.to_f32()).collect();
+
+    for &scheme in &[QatScheme::MlxAffine, QatScheme::Symmetric] {
+        for &bits in &[2u32, 3u32, 4u32, 6u32, 8u32] {
+            for &gs in &[32u32, 64u32, 128u32] {
+                let (cpu_out, cpu_mask) =
+                    run_group_qat_f32(&cpu, &cpu_ops, &w_f32, bits, gs, scheme, true)?;
+                let (cu_out, cu_mask) =
+                    run_group_qat_f32(&cuda, &cuda_ops, &w_f32, bits, gs, scheme, true)?;
+                assert_eq!(
+                    cpu_out, cu_out,
+                    "CPU vs CUDA f32 mismatch for scheme={scheme:?} bits={bits} gs={gs}"
+                );
+                assert_eq!(
+                    cpu_mask, cu_mask,
+                    "CPU vs CUDA clip_mask mismatch for scheme={scheme:?} bits={bits} gs={gs}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
