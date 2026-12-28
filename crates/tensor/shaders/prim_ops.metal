@@ -543,6 +543,231 @@ kernel void prim_reduce_inner1_f32(
     }
 }
 
+// Deterministic two-stage multi-TG inner==1 reduction (`clade:DES-539` §3).
+// `p.inner` carries `num_chunks` (2..=256).
+kernel void prim_reduce_inner1_stage1_f32(
+    device const float* src [[buffer(0)]],
+    device float* partial [[buffer(1)]],
+    constant ReduceParams& p [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    uint c = tgid.x;
+    uint o = tgid.y;
+    uint num_chunks = p.inner;
+    if (c >= num_chunks || o >= p.outer) return;
+    ulong base = ulong(o) * ulong(p.reduce_len);
+    uint chunk_len = (p.reduce_len + num_chunks - 1u) / num_chunks;
+    uint r_start = c * chunk_len;
+    uint r_end = min(r_start + chunk_len, p.reduce_len);
+    ulong out_slot = (ulong(o) * ulong(num_chunks) + ulong(c)) * 2ul;
+
+    threadgroup float s_v0[256];
+    threadgroup float s_v1[256];
+    threadgroup uint s_idx[256];
+
+    if (p.op == 0u || p.op == 1u) {
+        float acc = 0.0f;
+        for (uint r = r_start + tid; r < r_end; r += 256u) acc += src[base + r];
+        s_v0[tid] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (tid < s) s_v0[tid] += s_v0[tid + s];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0u) {
+            partial[out_slot] = s_v0[0];
+            partial[out_slot + 1ul] = 0.0f;
+        }
+    } else if (p.op == 2u || p.op == 5u) {
+        float best = -INFINITY;
+        uint bidx = 0xFFFFFFFFu;
+        for (uint r = r_start + tid; r < r_end; r += 256u) {
+            float v = src[base + r];
+            if (v > best || (v == best && r < bidx)) { best = v; bidx = r; }
+        }
+        s_v0[tid] = best;
+        s_idx[tid] = bidx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (tid < s) {
+                float ov = s_v0[tid + s];
+                uint oi = s_idx[tid + s];
+                if (ov > s_v0[tid] || (ov == s_v0[tid] && oi < s_idx[tid])) {
+                    s_v0[tid] = ov;
+                    s_idx[tid] = oi;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0u) {
+            partial[out_slot] = s_v0[0];
+            partial[out_slot + 1ul] = as_type<float>(s_idx[0]);
+        }
+    } else if (p.op == 3u || p.op == 6u) {
+        float best = INFINITY;
+        uint bidx = 0xFFFFFFFFu;
+        for (uint r = r_start + tid; r < r_end; r += 256u) {
+            float v = src[base + r];
+            if (v < best || (v == best && r < bidx)) { best = v; bidx = r; }
+        }
+        s_v0[tid] = best;
+        s_idx[tid] = bidx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (tid < s) {
+                float ov = s_v0[tid + s];
+                uint oi = s_idx[tid + s];
+                if (ov < s_v0[tid] || (ov == s_v0[tid] && oi < s_idx[tid])) {
+                    s_v0[tid] = ov;
+                    s_idx[tid] = oi;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0u) {
+            partial[out_slot] = s_v0[0];
+            partial[out_slot + 1ul] = as_type<float>(s_idx[0]);
+        }
+    } else if (p.op == 4u) {
+        float lm = -INFINITY;
+        float ls = 0.0f;
+        for (uint r = r_start + tid; r < r_end; r += 256u) {
+            float v = src[base + r];
+            if (v > lm) {
+                ls = (lm == -INFINITY) ? 1.0f : (ls * precise::exp(lm - v) + 1.0f);
+                lm = v;
+            } else if (lm != -INFINITY) {
+                ls += precise::exp(v - lm);
+            }
+        }
+        s_v0[tid] = lm;
+        s_v1[tid] = ls;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (tid < s) {
+                float m0 = s_v0[tid], e0 = s_v1[tid];
+                float m1 = s_v0[tid + s], e1 = s_v1[tid + s];
+                if (m1 > m0) {
+                    s_v0[tid] = m1;
+                    s_v1[tid] = (m0 == -INFINITY) ? e1 : (e1 + e0 * precise::exp(m0 - m1));
+                } else if (m0 != -INFINITY) {
+                    s_v1[tid] = (m1 == -INFINITY) ? e0 : (e0 + e1 * precise::exp(m1 - m0));
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0u) {
+            partial[out_slot] = s_v0[0];
+            partial[out_slot + 1ul] = s_v1[0];
+        }
+    }
+}
+
+kernel void prim_reduce_inner1_stage2_f32(
+    device const float* partial [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant ReduceParams& p [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint o [[threadgroup_position_in_grid]]
+) {
+    uint num_chunks = p.inner;
+    if (o >= p.outer) return;
+    ulong base = ulong(o) * ulong(num_chunks) * 2ul;
+
+    threadgroup float s_v0[256];
+    threadgroup float s_v1[256];
+    threadgroup uint s_idx[256];
+
+    if (p.op == 0u || p.op == 1u) {
+        float acc = 0.0f;
+        for (uint c = tid; c < num_chunks; c += 256u) acc += partial[base + c * 2u];
+        s_v0[tid] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (tid < s) s_v0[tid] += s_v0[tid + s];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0u) dst[o] = (p.op == 1u) ? (s_v0[0] / float(p.reduce_len)) : s_v0[0];
+    } else if (p.op == 2u || p.op == 5u) {
+        float best = -INFINITY;
+        uint bidx = 0xFFFFFFFFu;
+        for (uint c = tid; c < num_chunks; c += 256u) {
+            float v = partial[base + c * 2u];
+            uint idx = as_type<uint>(partial[base + c * 2u + 1u]);
+            if (v > best || (v == best && idx < bidx)) { best = v; bidx = idx; }
+        }
+        s_v0[tid] = best;
+        s_idx[tid] = bidx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (tid < s) {
+                float ov = s_v0[tid + s];
+                uint oi = s_idx[tid + s];
+                if (ov > s_v0[tid] || (ov == s_v0[tid] && oi < s_idx[tid])) {
+                    s_v0[tid] = ov;
+                    s_idx[tid] = oi;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0u) dst[o] = (p.op == 5u) ? float(s_idx[0]) : s_v0[0];
+    } else if (p.op == 3u || p.op == 6u) {
+        float best = INFINITY;
+        uint bidx = 0xFFFFFFFFu;
+        for (uint c = tid; c < num_chunks; c += 256u) {
+            float v = partial[base + c * 2u];
+            uint idx = as_type<uint>(partial[base + c * 2u + 1u]);
+            if (v < best || (v == best && idx < bidx)) { best = v; bidx = idx; }
+        }
+        s_v0[tid] = best;
+        s_idx[tid] = bidx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (tid < s) {
+                float ov = s_v0[tid + s];
+                uint oi = s_idx[tid + s];
+                if (ov < s_v0[tid] || (ov == s_v0[tid] && oi < s_idx[tid])) {
+                    s_v0[tid] = ov;
+                    s_idx[tid] = oi;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0u) dst[o] = (p.op == 6u) ? float(s_idx[0]) : s_v0[0];
+    } else if (p.op == 4u) {
+        float lm = -INFINITY;
+        float ls = 0.0f;
+        for (uint c = tid; c < num_chunks; c += 256u) {
+            float m1 = partial[base + c * 2u];
+            float e1 = partial[base + c * 2u + 1u];
+            if (m1 > lm) {
+                ls = (lm == -INFINITY) ? e1 : (e1 + ls * precise::exp(lm - m1));
+                lm = m1;
+            } else if (lm != -INFINITY && m1 != -INFINITY) {
+                ls += e1 * precise::exp(m1 - lm);
+            }
+        }
+        s_v0[tid] = lm;
+        s_v1[tid] = ls;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (tid < s) {
+                float m0 = s_v0[tid], e0 = s_v1[tid];
+                float m1 = s_v0[tid + s], e1 = s_v1[tid + s];
+                if (m1 > m0) {
+                    s_v0[tid] = m1;
+                    s_v1[tid] = (m0 == -INFINITY) ? e1 : (e1 + e0 * precise::exp(m0 - m1));
+                } else if (m0 != -INFINITY && m1 != -INFINITY) {
+                    s_v1[tid] = e0 + e1 * precise::exp(m1 - m0);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0u) dst[o] = s_v0[0] + precise::log(s_v1[0]);
+    }
+}
+
 kernel void prim_softmax_f32(
     device const float* src [[buffer(0)]],
     device float* dst [[buffer(1)]],

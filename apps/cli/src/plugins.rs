@@ -39,7 +39,7 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
     if let Some((model_dir, tok_path, chat_tmpl)) = qwen {
         let mut spec = host::Qwen4::new(&args.qwen4_model_id, model_dir)
             .tokenizer(tok_path)
-            .bind(args.bind);
+            .bind(args.resolved_bind());
         if let Some(path) = chat_tmpl {
             spec = spec.chat_template(path);
         }

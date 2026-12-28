@@ -26,7 +26,13 @@ fn build_topo<B: Backend>(roots: &[&Variable<B>]) -> Vec<Variable<B>> {
         if !visited.insert(v.id()) {
             return;
         }
-        if let Some(ref node) = v.inner.grad_fn {
+        let gnode = v
+            .inner
+            .grad_fn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(ref node) = gnode {
             for inp in &node.inputs {
                 dfs(inp, visited, order);
             }
@@ -137,7 +143,13 @@ pub fn grad<B: PrimBackend>(
                 grad_map.insert(node_var.id(), g_out.clone());
             }
 
-            if let Some(ref gnode) = node_var.inner.grad_fn {
+            let gnode = node_var
+                .inner
+                .grad_fn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(ref gnode) = gnode {
                 let in_grads = (gnode.backward_fn)(&g_out)?;
                 if in_grads.len() != gnode.inputs.len() {
                     return Err(AutogradError::InvalidGrad(format!(
@@ -213,12 +225,28 @@ pub(crate) fn should_record<B: Backend>(inputs: &[&Variable<B>]) -> bool {
 
 impl<B: PrimBackend> Variable<B> {
     /// Runs reverse-mode backpropagation from this scalar [`Variable`], accumulating gradients
-    /// into every reachable leaf (and any intermediate with [`Self::retain_grad`]).
+    /// into every reachable leaf (and any intermediate with [`Self::retain_grad`]) and releasing
+    /// consumed graph nodes (`retain_graph = false`, matching PyTorch default so parameter
+    /// storage is not kept aliased during `optimizer.step()`, `clade:DES-539` §2A).
     ///
     /// # Errors
     ///
     /// Returns [`AutogradError::InvalidGrad`] if `self.numel() != 1`.
     pub fn backward(&self) -> Result<()> {
+        self.backward_opt(false)
+    }
+
+    /// Runs reverse-mode backpropagation while retaining intermediate `grad_fn` nodes so
+    /// subsequent backward passes can traverse the same computation graph.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutogradError::InvalidGrad`] if `self.numel() != 1`.
+    pub fn backward_retain_graph(&self) -> Result<()> {
+        self.backward_opt(true)
+    }
+
+    fn backward_opt(&self, retain_graph: bool) -> Result<()> {
         if self.numel() != 1 {
             return Err(AutogradError::InvalidGrad(format!(
                 "backward() requires a scalar output, got shape {:?} (use backward_with_grad)",
@@ -226,15 +254,26 @@ impl<B: PrimBackend> Variable<B> {
             )));
         }
         let ones = Tensor::ones(self.device(), self.shape().clone(), self.dtype())?;
-        self.backward_with_grad(ones)
+        self.backward_with_grad_opt(ones, retain_graph)
     }
 
-    /// Runs reverse-mode backpropagation seeded with an explicit upstream gradient tensor.
+    /// Runs reverse-mode backpropagation seeded with an explicit upstream gradient tensor,
+    /// releasing consumed graph nodes (`retain_graph = false`).
     ///
     /// # Errors
     ///
     /// Returns [`AutogradError::InvalidGrad`] if `grad_output` shape disagrees with `self`.
     pub fn backward_with_grad(&self, grad_output: Tensor<B>) -> Result<()> {
+        self.backward_with_grad_opt(grad_output, false)
+    }
+
+    /// Runs reverse-mode backpropagation seeded with an explicit upstream gradient tensor,
+    /// optionally retaining intermediate `grad_fn` nodes when `retain_graph` is `true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutogradError::InvalidGrad`] if `grad_output` shape disagrees with `self`.
+    pub fn backward_with_grad_opt(&self, grad_output: Tensor<B>, retain_graph: bool) -> Result<()> {
         if grad_output.dims() != self.dims() {
             return Err(AutogradError::InvalidGrad(format!(
                 "grad_output shape {:?} != variable shape {:?}",
@@ -276,7 +315,19 @@ impl<B: PrimBackend> Variable<B> {
                     };
                 }
 
-                if let Some(ref gnode) = node_var.inner.grad_fn {
+                let gnode = {
+                    let mut slot = node_var
+                        .inner
+                        .grad_fn
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if retain_graph {
+                        slot.clone()
+                    } else {
+                        slot.take()
+                    }
+                };
+                if let Some(ref gnode) = gnode {
                     let in_grads = (gnode.backward_fn)(&g_out)?;
                     for (inp, ig_opt) in gnode.inputs.iter().zip(in_grads) {
                         if inp.requires_grad()

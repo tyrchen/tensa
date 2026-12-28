@@ -13,6 +13,7 @@
 //! - [`io`]: 1:1 Safetensors serialization and loading.
 #![forbid(unsafe_code)]
 
+mod adamw_foreach;
 mod creation;
 mod device;
 mod fused_ops;

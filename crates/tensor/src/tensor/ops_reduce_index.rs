@@ -9,7 +9,10 @@ use tensa_core::DType;
 use super::Tensor;
 use crate::{
     error::{Result, TensorError},
-    prim_ops::{PrimBackend, QueuedPrim, ReduceOp},
+    prim_ops::{
+        PrimBackend, QueuedPrim, ReduceOp, TWO_STAGE_REDUCE_MAX_OUTER, TWO_STAGE_REDUCE_MIN_LEN,
+        two_stage_reduce_chunks,
+    },
 };
 
 impl<B: PrimBackend> Tensor<B> {
@@ -190,9 +193,27 @@ impl<B: PrimBackend> Tensor<B> {
             }
         }
         let dst = Self::alloc_uninit(&self.device, out_dims, DType::F32)?;
+        let (partial, num_chunks) = if inner == 1
+            && outer <= TWO_STAGE_REDUCE_MAX_OUTER
+            && reduce_len >= TWO_STAGE_REDUCE_MIN_LEN
+            && self.device.ops.reduce_inner1_stage1_f32.is_some()
+            && self.device.ops.reduce_inner1_stage2_f32.is_some()
+        {
+            let chunks = two_stage_reduce_chunks(reduce_len);
+            let part_bytes = outer.saturating_mul(chunks).saturating_mul(8).max(64);
+            let pbuf = self
+                .device
+                .allocator
+                .alloc(part_bytes, self.device.placement)?;
+            (Some(Arc::new(pbuf)), chunks)
+        } else {
+            (None, 0)
+        };
         self.device.enqueue(QueuedPrim::Reduce {
             src: Arc::clone(&src.storage),
             dst: Arc::clone(&dst.storage),
+            partial,
+            num_chunks,
             outer,
             reduce_len,
             inner,

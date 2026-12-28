@@ -26,7 +26,7 @@ pub use cuda_abi::{CUDA_LAUNCH_PARAMS, cuda_launch_args};
 pub use device::{
     Backend, BatchOptions, CommandList, CudaSourceBundle, DeviceBuffer, DeviceCaps, DeviceKind,
     DeviceView, GemmDescriptor, GemmLayout, KernelEncoder, KernelLibrary, MetalTier, PendingWork,
-    Placement, ResidencySet, TieredMetallib,
+    Placement, ResidencySet, StridedBmmDescriptor, TieredMetallib,
 };
 pub use error::{BackendError, Result};
 pub use fp8::{

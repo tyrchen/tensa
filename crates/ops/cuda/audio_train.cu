@@ -156,33 +156,82 @@ __device__ __forceinline__ int audio_reflect_index(int idx, int len) {
 __device__ __forceinline__ void audio_tg_fft_inplace(
     float* re, float* im, uint n, uint log2_n, uint tid, uint tg_size, float sign
 ) {
+    // Hardware bit-reversal (`__brev`) replaces the scalar bit loop (`clade:DES-539` §5).
+    const uint rshift = 32u - log2_n;
     for (uint i = tid; i < n; i += tg_size) {
-        uint j = audio_bit_reverse(i, log2_n);
+        const uint j = __brev(i) >> rshift;
         if (i < j) {
-            float tr = re[i]; re[i] = re[j]; re[j] = tr;
-            float ti = im[i]; im[i] = im[j]; im[j] = ti;
+            const float tr = re[i]; re[i] = re[j]; re[j] = tr;
+            const float ti = im[i]; im[i] = im[j]; im[j] = ti;
         }
     }
     __syncthreads();
-    for (uint s = 1; s <= log2_n; ++s) {
-        uint m = 1u << s;
-        uint half_m = m >> 1;
-        float theta = sign * (6.2831853071795864769f / (float)m);
-        for (uint k = tid; k < (n >> 1); k += tg_size) {
-            uint blk = k / half_m;
-            uint j = k % half_m;
-            uint u = blk * m + j;
-            uint v = u + half_m;
-            float ang = theta * (float)j;
-            float wr = cosf(ang), wi = sinf(ang);
-            float vr = re[v] * wr - im[v] * wi;
-            float vi = re[v] * wi + im[v] * wr;
-            float ur = re[u], ui = im[u];
+
+    // First 5 stages (`m = 2, 4, 8, 16, 32`) execute entirely in registers via warp shuffles:
+    // 0 `__syncthreads()` and 0 intermediate SMEM round-trips!
+    const uint lane = tid & 31u;
+    const uint warp_id = tid >> 5;
+    const uint n_warps = tg_size >> 5;
+    const uint warp_stages = (log2_n < 5u) ? log2_n : 5u;
+    if (n >= 32u) {
+        const uint total_chunks = n >> 5;
+        for (uint chunk = warp_id; chunk < total_chunks; chunk += n_warps) {
+            const uint base = chunk << 5;
+            float xr = re[base + lane];
+            float xi = im[base + lane];
+#pragma unroll
+            for (uint s = 1u; s <= 5u; ++s) {
+                const uint half_m = 1u << (s - 1u);
+                const uint j = lane & (half_m - 1u);
+                const bool is_hi = (lane & half_m) != 0u;
+                const float or_ = __shfl_xor_sync(0xFFFFFFFFu, xr, half_m);
+                const float oi_ = __shfl_xor_sync(0xFFFFFFFFu, xi, half_m);
+                float ur = is_hi ? or_ : xr;
+                float ui = is_hi ? oi_ : xi;
+                float vr = is_hi ? xr : or_;
+                float vi = is_hi ? xi : oi_;
+                if (j != 0u) {
+                    const float ang = sign * (6.2831853071795864769f / static_cast<float>(half_m << 1)) * static_cast<float>(j);
+                    float wi, wr;
+                    __sincosf(ang, &wi, &wr);
+                    const float tr = fmaf(vr, wr, -vi * wi);
+                    const float ti = fmaf(vr, wi, vi * wr);
+                    vr = tr;
+                    vi = ti;
+                }
+                xr = is_hi ? (ur - vr) : (ur + vr);
+                xi = is_hi ? (ui - vi) : (ui + vi);
+            }
+            re[base + lane] = xr;
+            im[base + lane] = xi;
+        }
+        __syncthreads();
+    }
+
+    // Remaining stages (`s > warp_stages`): bit-shift indexing + `__sincosf` (no `idiv`).
+    const uint half_n = n >> 1;
+    for (uint s = (n >= 32u ? 6u : 1u); s <= log2_n; ++s) {
+        const uint shift = s - 1u;
+        const uint half_m = 1u << shift;
+        const uint mask = half_m - 1u;
+        const float theta = sign * (6.2831853071795864769f / static_cast<float>(half_m << 1));
+        for (uint k = tid; k < half_n; k += tg_size) {
+            const uint blk = k >> shift;
+            const uint j = k & mask;
+            const uint u = (blk << s) + j;
+            const uint v = u + half_m;
+            float wi, wr;
+            __sincosf(theta * static_cast<float>(j), &wi, &wr);
+            const float r_v = re[v], i_v = im[v];
+            const float vr = fmaf(r_v, wr, -i_v * wi);
+            const float vi = fmaf(r_v, wi, i_v * wr);
+            const float ur = re[u], ui = im[u];
             re[u] = ur + vr; im[u] = ui + vi;
             re[v] = ur - vr; im[v] = ui - vi;
         }
         __syncthreads();
     }
+    (void)warp_stages;
 }
 
 // 1. Tiled FP32 GEMM (32x32x32 shared memory, 128 threads -> 2x4 per thread)
@@ -883,40 +932,99 @@ extern "C" __global__ void audio_sdpa_bwd_dkv_f32(
     if (v1) { dk[k_base + d1] = dk1; dv[k_base + d1] = dv1; }
 }
 
-// 6. Shared-Memory Batched Radix-2 STFT / iSTFT
+// 6. Shared-Memory Batched R2C / C2R Warp-Shuffle STFT / iSTFT (`clade:DES-539` §5).
+// Uses N/2-point complex FFT for real N-point signals: 2x fewer butterflies, 8 KiB SMEM (2x SM
+// occupancy on Blackwell), and warp-shuffle stages 1..=5.
 extern "C" __global__ void audio_stft_fwd_f32(TENSA_GRID_PARAM, const float* wav, const float* win, float* spec, StftParams p) {
     uint f = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
     if (f >= p.n_frames || b >= p.batch) return;
-    __shared__ float re[2048], im[2048];
-    int start = (int)(f * p.hop) - (p.center != 0 ? (int)(p.n_fft / 2) : 0);
-    unsigned long long w_base = (unsigned long long)b * p.wav_len;
-    for (uint i = tid; i < p.n_fft; i += 256) {
-        int pos = start + (int)i;
-        float sample = (p.center != 0) ? wav[w_base + (uint)audio_reflect_index(pos, (int)p.wav_len)]
-            : ((pos >= 0 && pos < (int)p.wav_len) ? wav[w_base + (uint)pos] : 0.0f);
-        re[i] = sample * win[i]; im[i] = 0.0f;
+    __shared__ float re[1024], im[1024];
+    const uint half_n = p.n_fft >> 1;
+    const int start = (int)(f * p.hop) - (p.center != 0 ? (int)half_n : 0);
+    const unsigned long long w_base = (unsigned long long)b * p.wav_len;
+    for (uint j = tid; j < half_n; j += 256) {
+        const uint i0 = j << 1;
+        const uint i1 = i0 + 1u;
+        const int p0 = start + (int)i0;
+        const int p1 = start + (int)i1;
+        const float s0 = (p.center != 0) ? __ldg(wav + w_base + (uint)audio_reflect_index(p0, (int)p.wav_len))
+            : ((p0 >= 0 && p0 < (int)p.wav_len) ? __ldg(wav + w_base + (uint)p0) : 0.0f);
+        const float s1 = (p.center != 0) ? __ldg(wav + w_base + (uint)audio_reflect_index(p1, (int)p.wav_len))
+            : ((p1 >= 0 && p1 < (int)p.wav_len) ? __ldg(wav + w_base + (uint)p1) : 0.0f);
+        re[j] = s0 * __ldg(win + i0);
+        im[j] = s1 * __ldg(win + i1);
     }
     __syncthreads();
-    audio_tg_fft_inplace(re, im, p.n_fft, p.log2_n, tid, 256, -1.0f);
-    unsigned long long s_base = ((unsigned long long)b * p.n_frames + f) * p.n_freq * 2;
-    for (uint k = tid; k < p.n_freq; k += 256) { spec[s_base + k * 2 + 0] = re[k]; spec[s_base + k * 2 + 1] = im[k]; }
+    audio_tg_fft_inplace(re, im, half_n, p.log2_n - 1u, tid, 256, -1.0f);
+    const unsigned long long s_base = ((unsigned long long)b * p.n_frames + f) * p.n_freq * 2;
+    if (tid == 0u) {
+        const float r0 = re[0], i0 = im[0];
+        spec[s_base + 0] = r0 + i0;
+        spec[s_base + 1] = 0.0f;
+        spec[s_base + half_n * 2] = r0 - i0;
+        spec[s_base + half_n * 2 + 1] = 0.0f;
+    }
+    const uint qtr_n = half_n >> 1;
+    const float ang_step = -6.2831853071795864769f / (float)p.n_fft;
+    for (uint k = tid + 1u; k <= qtr_n; k += 256) {
+        const uint j = half_n - k;
+        const float zk_r = re[k], zk_i = im[k];
+        const float zj_r = re[j], zj_i = im[j];
+        const float er = 0.5f * (zk_r + zj_r);
+        const float ei = 0.5f * (zk_i - zj_i);
+        const float or_ = 0.5f * (zk_i + zj_i);
+        const float oi = -0.5f * (zk_r - zj_r);
+        float wi, wr;
+        __sincosf(ang_step * (float)k, &wi, &wr);
+        const float wo_r = fmaf(or_, wr, -oi * wi);
+        const float wo_i = fmaf(or_, wi, oi * wr);
+        spec[s_base + k * 2] = er + wo_r;
+        spec[s_base + k * 2 + 1] = ei + wo_i;
+        if (j != k) {
+            spec[s_base + j * 2] = er - wo_r;
+            spec[s_base + j * 2 + 1] = wo_i - ei;
+        }
+    }
 }
 
 extern "C" __global__ void audio_stft_bwd_frames_f32(TENSA_GRID_PARAM, const float* d_spec, const float* win, float* frames, StftParams p) {
     uint f = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
     if (f >= p.n_frames || b >= p.batch) return;
-    __shared__ float re[2048], im[2048];
-    unsigned long long s_base = ((unsigned long long)b * p.n_frames + f) * p.n_freq * 2;
-    uint half_n = p.n_fft / 2;
-    for (uint k = tid; k < p.n_fft; k += 256) {
-        if (k == 0 || k == half_n) { re[k] = d_spec[s_base + k * 2]; im[k] = d_spec[s_base + k * 2 + 1]; }
-        else if (k < half_n) { re[k] = 0.5f * d_spec[s_base + k * 2]; im[k] = 0.5f * d_spec[s_base + k * 2 + 1]; }
-        else { uint mk = p.n_fft - k; re[k] = 0.5f * d_spec[s_base + mk * 2]; im[k] = -0.5f * d_spec[s_base + mk * 2 + 1]; }
+    __shared__ float re[1024], im[1024];
+    const unsigned long long s_base = ((unsigned long long)b * p.n_frames + f) * p.n_freq * 2;
+    const uint half_n = p.n_fft >> 1;
+    const float ang_step = 6.2831853071795864769f / (float)p.n_fft;
+    if (tid == 0u) {
+        const float d0 = __ldg(d_spec + s_base);
+        const float dm = __ldg(d_spec + s_base + half_n * 2);
+        re[0] = d0 + dm;
+        im[0] = d0 - dm;
+    }
+    for (uint k = tid + 1u; k < half_n; k += 256) {
+        const uint j = half_n - k;
+        const float xk_r = 0.5f * __ldg(d_spec + s_base + k * 2);
+        const float xk_i = 0.5f * __ldg(d_spec + s_base + k * 2 + 1);
+        const float xj_r = 0.5f * __ldg(d_spec + s_base + j * 2);
+        const float xj_i = 0.5f * __ldg(d_spec + s_base + j * 2 + 1);
+        const float ar = xk_r + xj_r;
+        const float ai = xk_i - xj_i;
+        const float dr = xk_r - xj_r;
+        const float di = xk_i + xj_i;
+        float wi, wr;
+        __sincosf(ang_step * (float)k, &wi, &wr);
+        const float br = fmaf(dr, wr, -di * wi);
+        const float bi = fmaf(dr, wi, di * wr);
+        re[k] = ar - bi;
+        im[k] = ai + br;
     }
     __syncthreads();
-    audio_tg_fft_inplace(re, im, p.n_fft, p.log2_n, tid, 256, 1.0f);
-    unsigned long long f_base = ((unsigned long long)b * p.n_frames + f) * p.n_fft;
-    for (uint i = tid; i < p.n_fft; i += 256) frames[f_base + i] = re[i] * win[i];
+    audio_tg_fft_inplace(re, im, half_n, p.log2_n - 1u, tid, 256, 1.0f);
+    const unsigned long long f_base = ((unsigned long long)b * p.n_frames + f) * p.n_fft;
+    for (uint j = tid; j < half_n; j += 256) {
+        const uint i0 = j << 1;
+        frames[f_base + i0] = re[j] * __ldg(win + i0);
+        frames[f_base + i0 + 1u] = im[j] * __ldg(win + i0 + 1u);
+    }
 }
 
 extern "C" __global__ void audio_ola_reflect_gather_f32(TENSA_GRID_PARAM, const float* frames, float* d_wav, StftParams p) {
@@ -943,18 +1051,42 @@ extern "C" __global__ void audio_ola_reflect_gather_f32(TENSA_GRID_PARAM, const 
 extern "C" __global__ void audio_istft_fwd_frames_f32(TENSA_GRID_PARAM, const float* spec, const float* win, float* frames, StftParams p) {
     uint f = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
     if (f >= p.n_frames || b >= p.batch) return;
-    __shared__ float re[2048], im[2048];
-    unsigned long long s_base = ((unsigned long long)b * p.n_frames + f) * p.n_freq * 2;
-    uint half_n = p.n_fft / 2;
-    for (uint k = tid; k < p.n_fft; k += 256) {
-        if (k <= half_n) { re[k] = spec[s_base + k * 2]; im[k] = spec[s_base + k * 2 + 1]; }
-        else { uint mk = p.n_fft - k; re[k] = spec[s_base + mk * 2]; im[k] = -spec[s_base + mk * 2 + 1]; }
+    __shared__ float re[1024], im[1024];
+    const unsigned long long s_base = ((unsigned long long)b * p.n_frames + f) * p.n_freq * 2;
+    const uint half_n = p.n_fft >> 1;
+    const float ang_step = 6.2831853071795864769f / (float)p.n_fft;
+    if (tid == 0u) {
+        const float s0 = __ldg(spec + s_base);
+        const float sm = __ldg(spec + s_base + half_n * 2);
+        re[0] = s0 + sm;
+        im[0] = s0 - sm;
+    }
+    for (uint k = tid + 1u; k < half_n; k += 256) {
+        const uint j = half_n - k;
+        const float xk_r = __ldg(spec + s_base + k * 2);
+        const float xk_i = __ldg(spec + s_base + k * 2 + 1);
+        const float xj_r = __ldg(spec + s_base + j * 2);
+        const float xj_i = __ldg(spec + s_base + j * 2 + 1);
+        const float ar = xk_r + xj_r;
+        const float ai = xk_i - xj_i;
+        const float dr = xk_r - xj_r;
+        const float di = xk_i + xj_i;
+        float wi, wr;
+        __sincosf(ang_step * (float)k, &wi, &wr);
+        const float br = fmaf(dr, wr, -di * wi);
+        const float bi = fmaf(dr, wi, di * wr);
+        re[k] = ar - bi;
+        im[k] = ai + br;
     }
     __syncthreads();
-    audio_tg_fft_inplace(re, im, p.n_fft, p.log2_n, tid, 256, 1.0f);
-    float inv_n = 1.0f / (float)p.n_fft;
-    unsigned long long f_base = ((unsigned long long)b * p.n_frames + f) * p.n_fft;
-    for (uint i = tid; i < p.n_fft; i += 256) frames[f_base + i] = re[i] * inv_n * win[i];
+    audio_tg_fft_inplace(re, im, half_n, p.log2_n - 1u, tid, 256, 1.0f);
+    const float inv_n = 1.0f / (float)p.n_fft;
+    const unsigned long long f_base = ((unsigned long long)b * p.n_frames + f) * p.n_fft;
+    for (uint j = tid; j < half_n; j += 256) {
+        const uint i0 = j << 1;
+        frames[f_base + i0] = re[j] * inv_n * __ldg(win + i0);
+        frames[f_base + i0 + 1u] = im[j] * inv_n * __ldg(win + i0 + 1u);
+    }
 }
 
 extern "C" __global__ void audio_istft_ola_f32(TENSA_GRID_PARAM, const float* frames, const float* win, float* wav, StftParams p) {
@@ -2455,22 +2587,56 @@ extern "C" __global__ void audio_stft_fwd_mag_f32(
 ) {
     uint f = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
     if (f >= p.n_frames || b >= p.batch) return;
-    __shared__ float re[2048], im[2048];
-    int start = (int)(f * p.hop) - (p.center != 0 ? (int)(p.n_fft / 2) : 0);
-    unsigned long long wb = (unsigned long long)b * p.wav_len;
-    for (uint i = tid; i < p.n_fft; i += 256) {
-        int pos = start + (int)i;
-        float sample = (p.center != 0) ? wav[wb + (uint)audio_reflect_index(pos, (int)p.wav_len)]
-            : ((pos >= 0 && pos < (int)p.wav_len) ? wav[wb + (uint)pos] : 0.0f);
-        re[i] = sample * win[i]; im[i] = 0.0f;
+    __shared__ float re[1024], im[1024];
+    const uint half_n = p.n_fft >> 1;
+    const int start = (int)(f * p.hop) - (p.center != 0 ? (int)half_n : 0);
+    const unsigned long long wb = (unsigned long long)b * p.wav_len;
+    for (uint j = tid; j < half_n; j += 256) {
+        const uint i0 = j << 1;
+        const uint i1 = i0 + 1u;
+        const int p0 = start + (int)i0;
+        const int p1 = start + (int)i1;
+        const float s0 = (p.center != 0) ? __ldg(wav + wb + (uint)audio_reflect_index(p0, (int)p.wav_len))
+            : ((p0 >= 0 && p0 < (int)p.wav_len) ? __ldg(wav + wb + (uint)p0) : 0.0f);
+        const float s1 = (p.center != 0) ? __ldg(wav + wb + (uint)audio_reflect_index(p1, (int)p.wav_len))
+            : ((p1 >= 0 && p1 < (int)p.wav_len) ? __ldg(wav + wb + (uint)p1) : 0.0f);
+        re[j] = s0 * __ldg(win + i0);
+        im[j] = s1 * __ldg(win + i1);
     }
     __syncthreads();
-    audio_tg_fft_inplace(re, im, p.n_fft, p.log2_n, tid, 256, -1.0f);
-    unsigned long long mb = ((unsigned long long)b * p.n_frames + f) * p.n_freq, sb = mb * 2;
-    for (uint k = tid; k < p.n_freq; k += 256) {
-        float r = re[k], ii = im[k];
-        spec[sb + k * 2] = r; spec[sb + k * 2 + 1] = ii;
-        mag[mb + k] = sqrtf(fmaf(r, r, ii * ii) + 1e-7f);
+    audio_tg_fft_inplace(re, im, half_n, p.log2_n - 1u, tid, 256, -1.0f);
+    const unsigned long long mb = ((unsigned long long)b * p.n_frames + f) * p.n_freq, sb = mb * 2;
+    if (tid == 0u) {
+        const float r0 = re[0], i0 = im[0];
+        const float x0 = r0 + i0;
+        const float xm = r0 - i0;
+        spec[sb + 0] = x0; spec[sb + 1] = 0.0f;
+        mag[mb + 0] = sqrtf(fmaf(x0, x0, 1e-7f));
+        spec[sb + half_n * 2] = xm; spec[sb + half_n * 2 + 1] = 0.0f;
+        mag[mb + half_n] = sqrtf(fmaf(xm, xm, 1e-7f));
+    }
+    const uint qtr_n = half_n >> 1;
+    const float ang_step = -6.2831853071795864769f / (float)p.n_fft;
+    for (uint k = tid + 1u; k <= qtr_n; k += 256) {
+        const uint j = half_n - k;
+        const float zk_r = re[k], zk_i = im[k];
+        const float zj_r = re[j], zj_i = im[j];
+        const float er = 0.5f * (zk_r + zj_r);
+        const float ei = 0.5f * (zk_i - zj_i);
+        const float or_ = 0.5f * (zk_i + zj_i);
+        const float oi = -0.5f * (zk_r - zj_r);
+        float wi, wr;
+        __sincosf(ang_step * (float)k, &wi, &wr);
+        const float wo_r = fmaf(or_, wr, -oi * wi);
+        const float wo_i = fmaf(or_, wi, oi * wr);
+        const float rk = er + wo_r, ik = ei + wo_i;
+        spec[sb + k * 2] = rk; spec[sb + k * 2 + 1] = ik;
+        mag[mb + k] = sqrtf(fmaf(rk, rk, fmaf(ik, ik, 1e-7f)));
+        if (j != k) {
+            const float rj = er - wo_r, ij = wo_i - ei;
+            spec[sb + j * 2] = rj; spec[sb + j * 2 + 1] = ij;
+            mag[mb + j] = sqrtf(fmaf(rj, rj, fmaf(ij, ij, 1e-7f)));
+        }
     }
 }
 

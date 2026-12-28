@@ -115,6 +115,105 @@ TENSA_KERNEL prim_adamw_f32(
     }
 }
 
+// Multi-tensor foreach AdamW single-kernel update (`clade:DES-539` §2C).
+// Collapses N per-parameter launches into 1 dispatch across all contiguous F32 parameters in a
+// `ParamGroup`. Each 256-thread block covers 1024 elements (`4 elems/thread`).
+struct AdamWForeachEntry {
+    ulong param_ptr;
+    ulong grad_ptr;
+    ulong m_ptr;
+    ulong v_ptr;
+    uint count;
+    uint block_offset;
+    uint block_count;
+    uint pad0;
+};
+
+struct AdamWForeachParams {
+    uint num_tensors;
+    uint total_blocks;
+    float beta1;
+    float beta2;
+    float one_minus_beta1;
+    float one_minus_beta2;
+    float inv_bc2;
+    float step_size;
+    float decay_factor;
+    float eps;
+    uint pad0;
+    uint pad1;
+};
+
+TENSA_KERNEL prim_adamw_foreach_f32(
+    TENSA_GRID_PARAM,
+    const AdamWForeachEntry* entries,
+    const AdamWForeachParams p
+) {
+    const uint bid = blockIdx.x;
+    if (bid >= p.total_blocks || p.num_tensors == 0u) return;
+
+    // Binary search for the unique tensor entry owning `bid`.
+    uint lo = 0u;
+    uint hi = p.num_tensors - 1u;
+    while (lo < hi) {
+        const uint mid = (lo + hi + 1u) >> 1;
+        if (entries[mid].block_offset <= bid) {
+            lo = mid;
+        } else {
+            hi = mid - 1u;
+        }
+    }
+    const AdamWForeachEntry e = entries[lo];
+    const uint local_block = bid - e.block_offset;
+    const uint base = (local_block * 256u + threadIdx.x) * 4u;
+    if (base >= e.count) return;
+
+    float* param = reinterpret_cast<float*>(e.param_ptr);
+    const float* grad = reinterpret_cast<const float*>(e.grad_ptr);
+    float* m = reinterpret_cast<float*>(e.m_ptr);
+    float* v = reinterpret_cast<float*>(e.v_ptr);
+
+    if (base + 4u <= e.count
+        && ((e.param_ptr | e.grad_ptr | e.m_ptr | e.v_ptr) & 15ull) == 0ull) {
+        const float4 g4 = __ldg(reinterpret_cast<const float4*>(grad + base));
+        const float4 m_old = *reinterpret_cast<const float4*>(m + base);
+        const float4 v_old = *reinterpret_cast<const float4*>(v + base);
+        const float4 p_old = *reinterpret_cast<const float4*>(param + base);
+        const float4 m4 = make_float4(
+            fmaf(p.beta1, m_old.x, p.one_minus_beta1 * g4.x),
+            fmaf(p.beta1, m_old.y, p.one_minus_beta1 * g4.y),
+            fmaf(p.beta1, m_old.z, p.one_minus_beta1 * g4.z),
+            fmaf(p.beta1, m_old.w, p.one_minus_beta1 * g4.w)
+        );
+        const float4 v4 = make_float4(
+            fmaf(p.beta2, v_old.x, p.one_minus_beta2 * g4.x * g4.x),
+            fmaf(p.beta2, v_old.y, p.one_minus_beta2 * g4.y * g4.y),
+            fmaf(p.beta2, v_old.z, p.one_minus_beta2 * g4.z * g4.z),
+            fmaf(p.beta2, v_old.w, p.one_minus_beta2 * g4.w * g4.w)
+        );
+        *reinterpret_cast<float4*>(m + base) = m4;
+        *reinterpret_cast<float4*>(v + base) = v4;
+        const float4 p4 = make_float4(
+            fmaf(p_old.x, p.decay_factor, -p.step_size * (m4.x / (sqrtf(v4.x * p.inv_bc2) + p.eps))),
+            fmaf(p_old.y, p.decay_factor, -p.step_size * (m4.y / (sqrtf(v4.y * p.inv_bc2) + p.eps))),
+            fmaf(p_old.z, p.decay_factor, -p.step_size * (m4.z / (sqrtf(v4.z * p.inv_bc2) + p.eps))),
+            fmaf(p_old.w, p.decay_factor, -p.step_size * (m4.w / (sqrtf(v4.w * p.inv_bc2) + p.eps)))
+        );
+        *reinterpret_cast<float4*>(param + base) = p4;
+        return;
+    }
+
+    for (uint i = base; i < min(base + 4u, e.count); ++i) {
+        const float gi = __ldg(grad + i);
+        const float mi = fmaf(p.beta1, m[i], p.one_minus_beta1 * gi);
+        const float vi = fmaf(p.beta2, v[i], p.one_minus_beta2 * gi * gi);
+        m[i] = mi;
+        v[i] = vi;
+        const float denom = sqrtf(vi * p.inv_bc2) + p.eps;
+        param[i] = fmaf(param[i], p.decay_factor, -p.step_size * (mi / denom));
+    }
+}
+
 TENSA_KERNEL prim_rms_norm_fwd_f32(
     TENSA_GRID_PARAM,
     const float* x,

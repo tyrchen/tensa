@@ -156,6 +156,28 @@ impl<B: Backend> Parameter<B> {
         g.active_var.as_ref().and_then(Variable::grad)
     }
 
+    /// Number of backing-storage references owned exclusively by this [`Parameter`] (`1` for
+    /// `data`, plus `1` if `active_var` shares the same storage and is not cloned by any retained
+    /// autograd graph or external [`Variable`] handle).
+    ///
+    /// Optimizers use this to distinguish unaliased in-place updates from external aliases (e.g.,
+    /// EMA shadows, `state_dict` snapshots, or `backward_retain_graph` tapes, `clade:DES-539` §2B).
+    #[must_use]
+    pub fn exclusive_storage_refs(&self) -> usize
+    where
+        B: PrimBackend,
+    {
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let exclusive_var = g
+            .active_var
+            .as_ref()
+            .is_some_and(|v| v.inner_strong_count() == 1 && v.data().shares_storage(&g.data));
+        1 + usize::from(exclusive_var)
+    }
+
     /// Clears the accumulated gradient and detaches the active leaf variable so the next forward
     /// pass binds the updated weights.
     pub fn zero_grad(&self) {

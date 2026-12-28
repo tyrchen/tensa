@@ -7,8 +7,8 @@
 //! `gemma4.{metal,cu}`.
 
 use tensa_core::{
-    Backend, BackendError, CommandList, DeviceBuffer, DeviceView, KernelEncoder, KernelLibrary,
-    Placement, QuantView, Result as CoreResult,
+    Backend, BackendError, CommandList, DType, DeviceBuffer, DeviceView, GemmDescriptor,
+    GemmLayout, KernelEncoder, KernelLibrary, Placement, QuantView, Result as CoreResult,
 };
 use tensa_ops::{SharedQuantOps, SharedTrainOps};
 
@@ -381,6 +381,29 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         }
 
         if self.is_cuda {
+            // Prefill (m >= 16): route through cached `cuBLASLt` BF16 Tensor Core plans
+            // (`clade:DES-541` #I3). Decode (`m <= 4`) stays on pure NVRTC GEMV so `GraphCache`
+            // captures the full step into a single parameter-updatable CUDA Graph.
+            if m_s >= 16
+                && batch.try_encode_gemm(
+                    B::reborrow(x),
+                    B::reborrow(w),
+                    None,
+                    B::reborrow(out),
+                    GemmDescriptor {
+                        layout: GemmLayout::Nt,
+                        in_dtype: DType::BF16,
+                        out_dtype: DType::BF16,
+                        m: m_s,
+                        n: n_s,
+                        k: k_s,
+                        alpha: 1.0,
+                        beta: 0.0,
+                    },
+                )?
+            {
+                return Ok(());
+            }
             if let Some(nax) = &self.bf16_gemm_nax
                 && m_s >= 64
                 && n_s >= 64
@@ -1789,7 +1812,21 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
             && kv_span >= 64
             && let Some(part_buf) = partials
         {
-            let num_splits = (kv_span / 32).clamp(2, MAX_SDPA_SPLITS);
+            // Coarse CUDA-Graph-friendly split buckets (`clade:DES-541` #I2): avoid changing
+            // `grid.0` every 32 tokens (which previously invalidated the entire 60-layer CUDA
+            // Graph every 32 decode steps). `causal_ring_sdpa_split_bf16` early-exits empty splits.
+            let num_splits = if self.is_cuda {
+                if kv_span <= 1024 {
+                    32_u32.min(MAX_SDPA_SPLITS)
+                } else {
+                    MAX_SDPA_SPLITS
+                }
+            } else {
+                (kv_span / 32)
+                    .clamp(2, MAX_SDPA_SPLITS)
+                    .next_power_of_two()
+                    .min(MAX_SDPA_SPLITS)
+            };
             let gqa_ratio = (params.n_heads / params.kv_heads.max(1)).clamp(1, 8) as usize;
             let sp = CausalRingSdpaSplitParams {
                 n_heads: params.n_heads,

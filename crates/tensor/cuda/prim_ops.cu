@@ -807,6 +807,238 @@ TENSA_KERNEL prim_reduce_inner1_f32(
     }
 }
 
+// Deterministic two-stage multi-SM inner==1 reduction (`clade:DES-539` §3).
+// Eliminates the 1-block 0.5%-occupancy bottleneck on wide GPUs (e.g. 188-SM Blackwell) for
+// global/low-outer reductions (`outer <= 64, reduce_len >= 8192`) across all 7 ReduceOp variants
+// with zero `atomicAdd` non-determinism.
+// `p.inner` carries `num_chunks` (2..=256).
+TENSA_KERNEL prim_reduce_inner1_stage1_f32(
+    TENSA_GRID_PARAM,
+    const float* src,
+    float* partial,
+    const ReduceParams p
+) {
+    const uint c = blockIdx.x;
+    const uint o = blockIdx.y;
+    const uint num_chunks = p.inner;
+    if (c >= num_chunks || o >= p.outer) return;
+    const uint tid = threadIdx.x;
+    const ulong base = static_cast<ulong>(o) * p.reduce_len;
+    const uint chunk_len = (p.reduce_len + num_chunks - 1u) / num_chunks;
+    const uint r_start = c * chunk_len;
+    const uint r_end = min(r_start + chunk_len, p.reduce_len);
+    const ulong out_slot = (static_cast<ulong>(o) * num_chunks + c) * 2ull;
+
+    __shared__ float s_v0[256];
+    __shared__ float s_v1[256];
+    __shared__ uint s_idx[256];
+
+    if (p.op == 0u || p.op == 1u) {
+        float acc = 0.0f;
+        for (uint r = r_start + tid; r < r_end; r += 256u) acc += __ldg(src + base + r);
+        s_v0[tid] = acc;
+        __syncthreads();
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (tid < s) s_v0[tid] += s_v0[tid + s];
+            __syncthreads();
+        }
+        if (tid == 0u) {
+            partial[out_slot] = s_v0[0];
+            partial[out_slot + 1ull] = 0.0f;
+        }
+    } else if (p.op == 2u || p.op == 5u) {
+        float best = -INFINITY;
+        uint bidx = 0xFFFFFFFFu;
+        for (uint r = r_start + tid; r < r_end; r += 256u) {
+            const float v = __ldg(src + base + r);
+            if (v > best || (v == best && r < bidx)) { best = v; bidx = r; }
+        }
+        s_v0[tid] = best;
+        s_idx[tid] = bidx;
+        __syncthreads();
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (tid < s) {
+                const float ov = s_v0[tid + s];
+                const uint oi = s_idx[tid + s];
+                if (ov > s_v0[tid] || (ov == s_v0[tid] && oi < s_idx[tid])) {
+                    s_v0[tid] = ov;
+                    s_idx[tid] = oi;
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0u) {
+            partial[out_slot] = s_v0[0];
+            partial[out_slot + 1ull] = __uint_as_float(s_idx[0]);
+        }
+    } else if (p.op == 3u || p.op == 6u) {
+        float best = INFINITY;
+        uint bidx = 0xFFFFFFFFu;
+        for (uint r = r_start + tid; r < r_end; r += 256u) {
+            const float v = __ldg(src + base + r);
+            if (v < best || (v == best && r < bidx)) { best = v; bidx = r; }
+        }
+        s_v0[tid] = best;
+        s_idx[tid] = bidx;
+        __syncthreads();
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (tid < s) {
+                const float ov = s_v0[tid + s];
+                const uint oi = s_idx[tid + s];
+                if (ov < s_v0[tid] || (ov == s_v0[tid] && oi < s_idx[tid])) {
+                    s_v0[tid] = ov;
+                    s_idx[tid] = oi;
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0u) {
+            partial[out_slot] = s_v0[0];
+            partial[out_slot + 1ull] = __uint_as_float(s_idx[0]);
+        }
+    } else if (p.op == 4u) {
+        // Single-pass online (m, s) reduction for LogSumExp.
+        float lm = -INFINITY;
+        float ls = 0.0f;
+        for (uint r = r_start + tid; r < r_end; r += 256u) {
+            const float v = __ldg(src + base + r);
+            if (v > lm) {
+                ls = (lm == -INFINITY) ? 1.0f : (ls * expf(lm - v) + 1.0f);
+                lm = v;
+            } else if (lm != -INFINITY) {
+                ls += expf(v - lm);
+            }
+        }
+        s_v0[tid] = lm;
+        s_v1[tid] = ls;
+        __syncthreads();
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (tid < s) {
+                const float m0 = s_v0[tid], e0 = s_v1[tid];
+                const float m1 = s_v0[tid + s], e1 = s_v1[tid + s];
+                if (m1 > m0) {
+                    s_v0[tid] = m1;
+                    s_v1[tid] = (m0 == -INFINITY) ? e1 : (e1 + e0 * expf(m0 - m1));
+                } else if (m0 != -INFINITY) {
+                    s_v1[tid] = (m1 == -INFINITY) ? e0 : (e0 + e1 * expf(m1 - m0));
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0u) {
+            partial[out_slot] = s_v0[0];
+            partial[out_slot + 1ull] = s_v1[0];
+        }
+    }
+}
+
+TENSA_KERNEL prim_reduce_inner1_stage2_f32(
+    TENSA_GRID_PARAM,
+    const float* partial,
+    float* dst,
+    const ReduceParams p
+) {
+    const uint o = blockIdx.x;
+    const uint num_chunks = p.inner;
+    if (o >= p.outer) return;
+    const uint tid = threadIdx.x;
+    const ulong base = static_cast<ulong>(o) * num_chunks * 2ull;
+
+    __shared__ float s_v0[256];
+    __shared__ float s_v1[256];
+    __shared__ uint s_idx[256];
+
+    if (p.op == 0u || p.op == 1u) {
+        float acc = 0.0f;
+        for (uint c = tid; c < num_chunks; c += 256u) acc += partial[base + c * 2u];
+        s_v0[tid] = acc;
+        __syncthreads();
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (tid < s) s_v0[tid] += s_v0[tid + s];
+            __syncthreads();
+        }
+        if (tid == 0u) {
+            dst[o] = (p.op == 1u) ? (s_v0[0] / static_cast<float>(p.reduce_len)) : s_v0[0];
+        }
+    } else if (p.op == 2u || p.op == 5u) {
+        float best = -INFINITY;
+        uint bidx = 0xFFFFFFFFu;
+        for (uint c = tid; c < num_chunks; c += 256u) {
+            const float v = partial[base + c * 2u];
+            const uint idx = __float_as_uint(partial[base + c * 2u + 1u]);
+            if (v > best || (v == best && idx < bidx)) { best = v; bidx = idx; }
+        }
+        s_v0[tid] = best;
+        s_idx[tid] = bidx;
+        __syncthreads();
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (tid < s) {
+                const float ov = s_v0[tid + s];
+                const uint oi = s_idx[tid + s];
+                if (ov > s_v0[tid] || (ov == s_v0[tid] && oi < s_idx[tid])) {
+                    s_v0[tid] = ov;
+                    s_idx[tid] = oi;
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0u) dst[o] = (p.op == 5u) ? static_cast<float>(s_idx[0]) : s_v0[0];
+    } else if (p.op == 3u || p.op == 6u) {
+        float best = INFINITY;
+        uint bidx = 0xFFFFFFFFu;
+        for (uint c = tid; c < num_chunks; c += 256u) {
+            const float v = partial[base + c * 2u];
+            const uint idx = __float_as_uint(partial[base + c * 2u + 1u]);
+            if (v < best || (v == best && idx < bidx)) { best = v; bidx = idx; }
+        }
+        s_v0[tid] = best;
+        s_idx[tid] = bidx;
+        __syncthreads();
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (tid < s) {
+                const float ov = s_v0[tid + s];
+                const uint oi = s_idx[tid + s];
+                if (ov < s_v0[tid] || (ov == s_v0[tid] && oi < s_idx[tid])) {
+                    s_v0[tid] = ov;
+                    s_idx[tid] = oi;
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0u) dst[o] = (p.op == 6u) ? static_cast<float>(s_idx[0]) : s_v0[0];
+    } else if (p.op == 4u) {
+        float lm = -INFINITY;
+        float ls = 0.0f;
+        for (uint c = tid; c < num_chunks; c += 256u) {
+            const float m1 = partial[base + c * 2u];
+            const float e1 = partial[base + c * 2u + 1u];
+            if (m1 > lm) {
+                ls = (lm == -INFINITY) ? e1 : (e1 + ls * expf(lm - m1));
+                lm = m1;
+            } else if (lm != -INFINITY && m1 != -INFINITY) {
+                ls += e1 * expf(m1 - lm);
+            }
+        }
+        s_v0[tid] = lm;
+        s_v1[tid] = ls;
+        __syncthreads();
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (tid < s) {
+                const float m0 = s_v0[tid], e0 = s_v1[tid];
+                const float m1 = s_v0[tid + s], e1 = s_v1[tid + s];
+                if (m1 > m0) {
+                    s_v0[tid] = m1;
+                    s_v1[tid] = (m0 == -INFINITY) ? e1 : (e1 + e0 * expf(m0 - m1));
+                } else if (m0 != -INFINITY && m1 != -INFINITY) {
+                    s_v1[tid] = e0 + e1 * expf(m1 - m0);
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0u) dst[o] = s_v0[0] + logf(s_v1[0]);
+    }
+}
+
 TENSA_KERNEL prim_im2col_2d_f32(
     TENSA_GRID_PARAM,
     const float* x,

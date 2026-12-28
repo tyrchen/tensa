@@ -601,6 +601,33 @@ impl<B: Backend> PrimOps<B> {
         if total_bh == 0 || m == 0 || n == 0 {
             return Ok(());
         }
+        if cmd.try_encode_strided_bmm(
+            B::reborrow(a),
+            B::reborrow(b),
+            B::reborrow(c),
+            tensa_core::StridedBmmDescriptor {
+                batch: params.batch as usize,
+                heads: params.heads as usize,
+                m,
+                n,
+                k: params.k as usize,
+                a_row_stride: params.a_row_stride as usize,
+                a_batch_stride: params.a_batch_stride as usize,
+                a_head_stride: params.a_head_stride as usize,
+                b_row_stride: params.b_row_stride as usize,
+                b_batch_stride: params.b_batch_stride as usize,
+                b_head_stride: params.b_head_stride as usize,
+                c_row_stride: params.c_row_stride as usize,
+                c_batch_stride: params.c_batch_stride as usize,
+                c_head_stride: params.c_head_stride as usize,
+                trans_a: params.trans_a != 0,
+                trans_b: params.trans_b != 0,
+                alpha: params.alpha,
+                beta: params.beta,
+            },
+        )? {
+            return Ok(());
+        }
         let nax64 = if m >= 128 && n >= 128 {
             match (params.trans_a != 0, params.trans_b != 0) {
                 (false, false) => self.bmm_strided_nax64_nn_f32.as_ref(),

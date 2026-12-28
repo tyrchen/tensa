@@ -20,6 +20,49 @@ pub enum GemmLayout {
     Tn,
 }
 
+/// Backend-neutral descriptor for a strided 2D-batched (`[batch, heads]`) row-major FP32 GEMM
+/// dispatch eligible for vendor BLAS / Tensor Core fast paths (e.g. CUDA `cuBLASLt` strided
+/// batched matmul, `clade:DES-539` §1A).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StridedBmmDescriptor {
+    /// Outer batch dimension `B`.
+    pub batch: usize,
+    /// Inner head dimension `H`.
+    pub heads: usize,
+    /// Output row count `M`.
+    pub m: usize,
+    /// Output column count `N`.
+    pub n: usize,
+    /// Inner contraction dimension `K`.
+    pub k: usize,
+    /// Leading row stride (elements) of `A`.
+    pub a_row_stride: usize,
+    /// Batch stride (elements) of `A`.
+    pub a_batch_stride: usize,
+    /// Head stride (elements) of `A`.
+    pub a_head_stride: usize,
+    /// Leading row stride (elements) of `B`.
+    pub b_row_stride: usize,
+    /// Batch stride (elements) of `B`.
+    pub b_batch_stride: usize,
+    /// Head stride (elements) of `B`.
+    pub b_head_stride: usize,
+    /// Leading row stride (elements) of `C`.
+    pub c_row_stride: usize,
+    /// Batch stride (elements) of `C`.
+    pub c_batch_stride: usize,
+    /// Head stride (elements) of `C`.
+    pub c_head_stride: usize,
+    /// Whether `A` is transposed (`A[K, M]^T`).
+    pub trans_a: bool,
+    /// Whether `B` is transposed (`B[N, K]^T`).
+    pub trans_b: bool,
+    /// Scalar multiplier `alpha`.
+    pub alpha: f32,
+    /// Accumulation scale `beta`.
+    pub beta: f32,
+}
+
 /// Backend-neutral descriptor for a single row-major GEMM dispatch eligible for vendor BLAS /
 /// Tensor Core fast paths (e.g. CUDA `cuBLASLt`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -838,6 +881,26 @@ pub trait KernelEncoder<B: Backend> {
         _bias: Option<B::View<'_>>,
         _c: B::View<'_>,
         _desc: GemmDescriptor,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Optional backend fast path for recording a strided 2D-batched (`[batch, heads]`) FP32 GEMM
+    /// via vendor BLAS / Tensor Cores (e.g. NVIDIA `cuBLASLt` strided-batched matmul,
+    /// `clade:DES-539` §1A).
+    ///
+    /// Returns `Ok(true)` when the backend recorded the strided BMM (caller skips its fallback
+    /// kernel), or `Ok(false)` when unsupported.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid buffer bounds or command encoding failure.
+    fn try_encode_strided_bmm(
+        &mut self,
+        _a: B::View<'_>,
+        _b: B::View<'_>,
+        _c: B::View<'_>,
+        _desc: StridedBmmDescriptor,
     ) -> Result<bool> {
         Ok(false)
     }

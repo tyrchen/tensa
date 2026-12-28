@@ -116,6 +116,7 @@ pub(crate) struct GroupedConv1dParams {
 #[derive(Debug)]
 pub(crate) struct FusedOps<B: Backend> {
     pub(crate) adamw_f32: B::Kernel,
+    pub(crate) adamw_foreach_f32: Option<B::Kernel>,
     pub(crate) rms_norm_fwd_f32: B::Kernel,
     pub(crate) rms_norm_bwd_dx_f32: B::Kernel,
     pub(crate) rms_norm_bwd_dw_f32: B::Kernel,
@@ -158,6 +159,7 @@ impl<B: Backend> FusedOps<B> {
     pub(crate) fn from_library(lib: &impl KernelLibrary<B>) -> Result<Self> {
         Ok(Self {
             adamw_f32: lib.kernel("prim_adamw_f32")?,
+            adamw_foreach_f32: lib.kernel("prim_adamw_foreach_f32").ok(),
             rms_norm_fwd_f32: lib.kernel("prim_rms_norm_fwd_f32")?,
             rms_norm_bwd_dx_f32: lib.kernel("prim_rms_norm_bwd_dx_f32")?,
             rms_norm_bwd_dw_f32: lib.kernel("prim_rms_norm_bwd_dw_f32")?,
@@ -213,6 +215,22 @@ impl<B: Backend> PrimOps<B> {
                 grad.view()?,
                 m.view()?,
                 v.view()?,
+                *params,
+            ),
+            QueuedPrim::AdamWForeach {
+                table,
+                params_bufs,
+                grads_bufs,
+                m_bufs,
+                v_bufs,
+                params,
+            } => self.encode_adamw_foreach_f32(
+                cmd,
+                table.view()?,
+                params_bufs,
+                grads_bufs,
+                m_bufs,
+                v_bufs,
                 *params,
             ),
             QueuedPrim::RmsNormFwd {

@@ -1,15 +1,14 @@
 //! Primitive kernel encoding and batch dispatch (`clade:DES-504`).
 #![forbid(unsafe_code)]
 
-use tensa_core::{Backend, CommandList, DType, DeviceKind, KernelEncoder, KernelLibrary};
+use tensa_core::{Backend, CommandList, DType, KernelEncoder, KernelLibrary};
 
 use super::{
-    BinaryOp, PhiloxMode, PrimOps, QueuedPrim, ReduceOp, UnaryOp,
+    BinaryOp, PhiloxMode, PrimOps, QueuedPrim, UnaryOp,
     fused::FusedOps,
     params::{
-        BinaryBroadcastParams, GatherParams, IndexSelectParams, PhiloxParams, ReduceParams,
-        SoftmaxParams, StridedCopyParams, UnaryParams, WhereParams, detect_binary_fast_mode,
-        pack_dims, to_u32,
+        BinaryBroadcastParams, GatherParams, IndexSelectParams, PhiloxParams, SoftmaxParams,
+        StridedCopyParams, UnaryParams, WhereParams, detect_binary_fast_mode, pack_dims, to_u32,
     },
 };
 use crate::{
@@ -31,6 +30,8 @@ impl<B: Backend> PrimOps<B> {
             binary_f32: lib.kernel("prim_binary_f32")?,
             reduce_f32: lib.kernel("prim_reduce_f32")?,
             reduce_inner1_f32: lib.kernel("prim_reduce_inner1_f32").ok(),
+            reduce_inner1_stage1_f32: lib.kernel("prim_reduce_inner1_stage1_f32").ok(),
+            reduce_inner1_stage2_f32: lib.kernel("prim_reduce_inner1_stage2_f32").ok(),
             reduce_col_f32: lib.kernel("prim_reduce_col_f32").ok(),
             softmax_f32: lib.kernel("prim_softmax_f32")?,
             where_f32: lib.kernel("prim_where_f32")?,
@@ -123,20 +124,29 @@ impl<B: Backend> PrimOps<B> {
             QueuedPrim::Reduce {
                 src,
                 dst,
+                partial,
+                num_chunks,
                 outer,
                 reduce_len,
                 inner,
                 op,
-            } => self.encode_reduce_f32(
-                backend,
-                cmd,
-                src.view()?,
-                dst.view()?,
-                *outer,
-                *reduce_len,
-                *inner,
-                *op,
-            ),
+            } => {
+                let part = match partial {
+                    Some(p) => Some((p.view()?, *num_chunks)),
+                    None => None,
+                };
+                self.encode_reduce_f32(
+                    backend,
+                    cmd,
+                    src.view()?,
+                    dst.view()?,
+                    part,
+                    *outer,
+                    *reduce_len,
+                    *inner,
+                    *op,
+                )
+            }
             QueuedPrim::Softmax {
                 src,
                 dst,
@@ -582,92 +592,6 @@ impl<B: Backend> PrimOps<B> {
         }
         let mut batch = backend.begin_batch()?;
         self.encode_binary_f32(&mut batch, a, a_layout, b, b_layout, dst, op)?;
-        batch.commit_and_wait()?;
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_reduce_f32(
-        &self,
-        backend: &B,
-        batch: &mut B::Batch,
-        src: B::View<'_>,
-        dst: B::View<'_>,
-        outer: usize,
-        reduce_len: usize,
-        inner: usize,
-        op: ReduceOp,
-    ) -> Result<()> {
-        let total = outer.saturating_mul(inner);
-        if total == 0 {
-            return Ok(());
-        }
-        if reduce_len == 0 {
-            return Err(TensorError::Shape(
-                "cannot reduce along a zero-length dimension".to_owned(),
-            ));
-        }
-        let params = ReduceParams {
-            outer: to_u32(outer, "outer")?,
-            reduce_len: to_u32(reduce_len, "reduce_len")?,
-            inner: to_u32(inner, "inner")?,
-            op: op as u32,
-        };
-        if inner == 1
-            && reduce_len >= 32
-            && backend.caps().kind != DeviceKind::Cpu
-            && let Some(ref k_inner1) = self.reduce_inner1_f32
-        {
-            batch.set_kernel(k_inner1)?;
-            batch.set_buffer(0, src)?;
-            batch.set_buffer(1, dst)?;
-            batch.set_bytes(2, &params)?;
-            batch.dispatch_threadgroups((outer, 1, 1), (128, 1, 1))?;
-            return Ok(());
-        }
-        if outer == 1
-            && inner >= 16
-            && reduce_len >= 32
-            && matches!(op, ReduceOp::Sum | ReduceOp::Mean)
-            && backend.caps().kind != DeviceKind::Cpu
-            && let Some(ref k_col) = self.reduce_col_f32
-        {
-            batch.set_kernel(k_col)?;
-            batch.set_buffer(0, src)?;
-            batch.set_buffer(1, dst)?;
-            batch.set_bytes(2, &params)?;
-            batch.dispatch_threadgroups((inner.div_ceil(16), 1, 1), (128, 1, 1))?;
-            return Ok(());
-        }
-        batch.set_kernel(&self.reduce_f32)?;
-        batch.set_buffer(0, src)?;
-        batch.set_buffer(1, dst)?;
-        batch.set_bytes(2, &params)?;
-        batch.dispatch_threads((total, 1, 1), (256.min(total), 1, 1))?;
-        Ok(())
-    }
-
-    /// Reduces a contiguous `f32` tensor shaped `[outer, reduce_len, inner]` along the middle axis.
-    ///
-    /// # Errors
-    ///
-    /// Propagates execution errors.
-    #[allow(clippy::too_many_arguments)]
-    pub fn reduce_f32(
-        &self,
-        backend: &B,
-        src: B::View<'_>,
-        dst: B::View<'_>,
-        outer: usize,
-        reduce_len: usize,
-        inner: usize,
-        op: ReduceOp,
-    ) -> Result<()> {
-        if outer.saturating_mul(inner) == 0 {
-            return Ok(());
-        }
-        let mut batch = backend.begin_batch()?;
-        self.encode_reduce_f32(backend, &mut batch, src, dst, outer, reduce_len, inner, op)?;
         batch.commit_and_wait()?;
         Ok(())
     }

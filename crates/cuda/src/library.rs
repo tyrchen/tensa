@@ -63,24 +63,59 @@ fn compile_cached(name: &str, source: &str, major: i32, minor: i32) -> Result<Pt
         return Ok(Ptx::from_src(cached_ptx));
     }
 
-    let mut options = if (major, minor) == (9, 0) {
+    let arch_options = if (major, minor) == (9, 0) {
         vec![
             "--gpu-architecture=compute_90a".to_owned(),
             "-DTENSA_CUDA_SM90A=1".to_owned(),
+            "--std=c++17".to_owned(),
+        ]
+    } else if (major, minor) == (12, 0) {
+        vec![
+            "--gpu-architecture=compute_120a".to_owned(),
+            "-DTENSA_CUDA_SM120A=1".to_owned(),
+            "--std=c++17".to_owned(),
         ]
     } else {
-        vec![format!("--gpu-architecture=compute_{major}{minor}")]
+        vec![
+            format!("--gpu-architecture=compute_{major}{minor}"),
+            "--std=c++17".to_owned(),
+        ]
     };
-    options.push("--std=c++17".to_owned());
     let opts = CompileOptions {
-        options,
+        options: arch_options,
         name: Some(name.to_owned()),
         ..CompileOptions::default()
     };
-    let ptx = compile_ptx_with_opts(source, opts).map_err(|err| BackendError::Pipeline {
-        name: name.to_owned(),
-        reason: format!("NVRTC compilation failed: {err}"),
-    })?;
+    let ptx = match compile_ptx_with_opts(source, opts) {
+        Ok(ptx) => ptx,
+        Err(first_err) if (major, minor) == (12, 0) => {
+            // Older NVRTC toolkits may reject `compute_120a`; gracefully fall back to
+            // `compute_120`.
+            tracing::warn!(
+                library = name,
+                error = %first_err,
+                "NVRTC compute_120a failed; retrying with compute_120"
+            );
+            let fallback_opts = CompileOptions {
+                options: vec![
+                    format!("--gpu-architecture=compute_{major}{minor}"),
+                    "--std=c++17".to_owned(),
+                ],
+                name: Some(name.to_owned()),
+                ..CompileOptions::default()
+            };
+            compile_ptx_with_opts(source, fallback_opts).map_err(|err| BackendError::Pipeline {
+                name: name.to_owned(),
+                reason: format!("NVRTC compilation failed: {err}"),
+            })?
+        }
+        Err(err) => {
+            return Err(BackendError::Pipeline {
+                name: name.to_owned(),
+                reason: format!("NVRTC compilation failed: {err}"),
+            });
+        }
+    };
 
     if let Some(ref path) = cache_path
         && let Some(ptx_bytes) = ptx.as_bytes()

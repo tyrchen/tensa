@@ -10,6 +10,7 @@ use std::{
     collections::HashMap,
     ffi::c_void,
     fmt,
+    hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     ptr,
     sync::{Arc, Mutex, OnceLock, PoisonError},
@@ -26,7 +27,7 @@ fn profile_kernels_enabled() -> bool {
 use cudarc::driver::{CudaEvent, CudaModule, CudaStream, result, sys};
 use tensa_core::{
     BackendError, BatchOptions, CommandList, DType, DeviceView, GemmDescriptor, GemmLayout,
-    KernelEncoder, PendingWork, Result, cuda_launch_args,
+    KernelEncoder, PendingWork, Result, StridedBmmDescriptor, cuda_launch_args,
 };
 
 use crate::{
@@ -45,15 +46,25 @@ const CUBLASLT_F32_MIN_MACS: u64 = 16_384;
 
 /// One recorded `cublasLtMatmul` invocation interleaved at a specific kernel launch index.
 #[derive(Clone, Copy)]
+enum RecordedCublasKind {
+    Gemm {
+        a_scale_ptr: Option<sys::CUdeviceptr>,
+        b_scale_ptr: Option<sys::CUdeviceptr>,
+        bias_ptr: Option<sys::CUdeviceptr>,
+        desc: GemmDescriptor,
+    },
+    StridedBmm {
+        desc: StridedBmmDescriptor,
+    },
+}
+
+#[derive(Clone, Copy)]
 struct RecordedCublasLt {
     launch_index: usize,
     a_ptr: sys::CUdeviceptr,
     b_ptr: sys::CUdeviceptr,
-    a_scale_ptr: Option<sys::CUdeviceptr>,
-    b_scale_ptr: Option<sys::CUdeviceptr>,
-    bias_ptr: Option<sys::CUdeviceptr>,
     c_ptr: sys::CUdeviceptr,
-    desc: GemmDescriptor,
+    kind: RecordedCublasKind,
 }
 
 /// Largest uniform accepted by [`KernelEncoder::set_bytes`] (CUDA's kernel parameter space is
@@ -400,26 +411,71 @@ impl CommandBatch {
                 .storage
                 .cublaslt_ops
                 .iter()
-                .map(|op| BlasOpKey {
-                    launch_index: op.launch_index,
-                    a_ptr: op.a_ptr,
-                    b_ptr: op.b_ptr,
-                    a_scale_ptr: op.a_scale_ptr.unwrap_or(0),
-                    b_scale_ptr: op.b_scale_ptr.unwrap_or(0),
-                    bias_ptr: op.bias_ptr.unwrap_or(0),
-                    c_ptr: op.c_ptr,
-                    layout_tag: match op.desc.layout {
-                        GemmLayout::Nt => 0,
-                        GemmLayout::Nn => 1,
-                        GemmLayout::Tn => 2,
+                .map(|op| match op.kind {
+                    RecordedCublasKind::Gemm {
+                        a_scale_ptr,
+                        b_scale_ptr,
+                        bias_ptr,
+                        desc,
+                    } => BlasOpKey {
+                        launch_index: op.launch_index,
+                        a_ptr: op.a_ptr,
+                        b_ptr: op.b_ptr,
+                        a_scale_ptr: a_scale_ptr.unwrap_or(0),
+                        b_scale_ptr: b_scale_ptr.unwrap_or(0),
+                        bias_ptr: bias_ptr.unwrap_or(0),
+                        c_ptr: op.c_ptr,
+                        layout_tag: match desc.layout {
+                            GemmLayout::Nt => 0,
+                            GemmLayout::Nn => 1,
+                            GemmLayout::Tn => 2,
+                        },
+                        in_dt_tag: desc.in_dtype as u8,
+                        out_dt_tag: desc.out_dtype as u8,
+                        m: desc.m,
+                        n: desc.n,
+                        k: desc.k,
+                        alpha_bits: desc.alpha.to_bits(),
+                        beta_bits: desc.beta.to_bits(),
+                        extra_hash: 0,
                     },
-                    in_dt_tag: op.desc.in_dtype as u8,
-                    out_dt_tag: op.desc.out_dtype as u8,
-                    m: op.desc.m,
-                    n: op.desc.n,
-                    k: op.desc.k,
-                    alpha_bits: op.desc.alpha.to_bits(),
-                    beta_bits: op.desc.beta.to_bits(),
+                    RecordedCublasKind::StridedBmm { desc } => {
+                        let mut h = DefaultHasher::new();
+                        [
+                            desc.batch,
+                            desc.heads,
+                            desc.a_row_stride,
+                            desc.a_batch_stride,
+                            desc.a_head_stride,
+                            desc.b_row_stride,
+                            desc.b_batch_stride,
+                            desc.b_head_stride,
+                            desc.c_row_stride,
+                            desc.c_batch_stride,
+                            desc.c_head_stride,
+                        ]
+                        .hash(&mut h);
+                        desc.trans_a.hash(&mut h);
+                        desc.trans_b.hash(&mut h);
+                        BlasOpKey {
+                            launch_index: op.launch_index,
+                            a_ptr: op.a_ptr,
+                            b_ptr: op.b_ptr,
+                            a_scale_ptr: 0,
+                            b_scale_ptr: 0,
+                            bias_ptr: 0,
+                            c_ptr: op.c_ptr,
+                            layout_tag: 16 | (u8::from(desc.trans_a) << 1) | u8::from(desc.trans_b),
+                            in_dt_tag: DType::F32 as u8,
+                            out_dt_tag: DType::F32 as u8,
+                            m: desc.m,
+                            n: desc.n,
+                            k: desc.k,
+                            alpha_bits: desc.alpha.to_bits(),
+                            beta_bits: desc.beta.to_bits(),
+                            extra_hash: h.finish(),
+                        }
+                    }
                 })
                 .collect();
             let hash = StreamBatchKey::compute_hash(
@@ -548,17 +604,32 @@ impl CommandBatch {
                     let handle = guard.as_mut().ok_or_else(|| {
                         BackendError::Execution("cublasLt handle unavailable at submit".to_owned())
                     })?;
-                    handle.gemm_general(
-                        &self.stream,
-                        op.a_ptr,
-                        op.b_ptr,
-                        op.a_scale_ptr,
-                        op.b_scale_ptr,
-                        op.bias_ptr,
-                        op.c_ptr,
-                        op.desc,
-                        self.allow_tf32,
-                    )?;
+                    match op.kind {
+                        RecordedCublasKind::Gemm {
+                            a_scale_ptr,
+                            b_scale_ptr,
+                            bias_ptr,
+                            desc,
+                        } => handle.gemm_general(
+                            &self.stream,
+                            op.a_ptr,
+                            op.b_ptr,
+                            a_scale_ptr,
+                            b_scale_ptr,
+                            bias_ptr,
+                            op.c_ptr,
+                            desc,
+                            self.allow_tf32,
+                        )?,
+                        RecordedCublasKind::StridedBmm { desc } => handle.strided_bmm_f32(
+                            &self.stream,
+                            op.a_ptr,
+                            op.b_ptr,
+                            op.c_ptr,
+                            desc,
+                            self.allow_tf32,
+                        )?,
+                    }
                 }
                 if prof {
                     let mut ms: f32 = 0.0;
@@ -568,14 +639,25 @@ impl CommandBatch {
                         let _ = sys::cuEventSynchronize(ev_end);
                         let _ = sys::cuEventElapsedTime(&raw mut ms, ev_start, ev_end);
                     }
-                    let key = format!(
-                        "cublasLt({:?},m={},n={},k={},b={:.0})",
-                        op.desc.layout, op.desc.m, op.desc.n, op.desc.k, op.desc.beta
-                    );
+                    let (key, sum_key) = match op.kind {
+                        RecordedCublasKind::Gemm { desc, .. } => (
+                            format!(
+                                "cublasLt({:?},m={},n={},k={},b={:.0})",
+                                desc.layout, desc.m, desc.n, desc.k, desc.beta
+                            ),
+                            format!("cublasLt_ALL({:?})", desc.layout),
+                        ),
+                        RecordedCublasKind::StridedBmm { desc } => (
+                            format!(
+                                "cublasLt_bmm(b={},h={},m={},n={},k={})",
+                                desc.batch, desc.heads, desc.m, desc.n, desc.k
+                            ),
+                            "cublasLt_ALL(StridedBmm)".to_owned(),
+                        ),
+                    };
                     let e = prof_stats.entry(key).or_insert((0, 0.0));
                     e.0 += 1;
                     e.1 += f64::from(ms);
-                    let sum_key = format!("cublasLt_ALL({:?})", op.desc.layout);
                     let se = prof_stats.entry(sum_key).or_insert((0, 0.0));
                     se.0 += 1;
                     se.1 += f64::from(ms);
@@ -812,7 +894,7 @@ impl KernelEncoder<CudaContext> for CommandBatch {
             (DType::BF16, DType::BF16 | DType::F32) => {
                 self.compute_capability >= (8, 0)
                     && macs >= CUBLASLT_MIN_MACS
-                    && desc.m >= 16
+                    && desc.m >= 8
                     && desc.n >= 16
                     && desc.k >= 16
                     && desc.m.is_multiple_of(8)
@@ -895,11 +977,145 @@ impl KernelEncoder<CudaContext> for CommandBatch {
             launch_index,
             a_ptr: a.device_ptr(),
             b_ptr: b.device_ptr(),
-            a_scale_ptr: None,
-            b_scale_ptr: None,
-            bias_ptr: bias.map(|bv| bv.device_ptr()),
             c_ptr: c.device_ptr(),
-            desc,
+            kind: RecordedCublasKind::Gemm {
+                a_scale_ptr: None,
+                b_scale_ptr: None,
+                bias_ptr: bias.map(|bv| bv.device_ptr()),
+                desc,
+            },
+        });
+        self.dispatch_count = self.dispatch_count.saturating_add(1);
+        Ok(true)
+    }
+
+    fn try_encode_strided_bmm(
+        &mut self,
+        a: CudaView<'_>,
+        b: CudaView<'_>,
+        c: CudaView<'_>,
+        desc: StridedBmmDescriptor,
+    ) -> Result<bool> {
+        if !self.cublaslt_enabled
+            || desc.batch == 0
+            || desc.heads == 0
+            || desc.m == 0
+            || desc.n == 0
+            || desc.k == 0
+        {
+            return Ok(false);
+        }
+        // Require valid leading dimensions and non-overlapping output slices.
+        let a_inner_min = if desc.trans_a { desc.m } else { desc.k };
+        let b_inner_min = if desc.trans_b { desc.k } else { desc.n };
+        if desc.a_row_stride < a_inner_min
+            || desc.b_row_stride < b_inner_min
+            || desc.c_row_stride < desc.n
+            || (desc.heads > 1 && desc.c_head_stride == 0)
+            || (desc.batch > 1 && desc.c_batch_stride == 0)
+        {
+            return Ok(false);
+        }
+        let total_macs = (desc.batch as u64)
+            .saturating_mul(desc.heads as u64)
+            .saturating_mul(desc.m as u64)
+            .saturating_mul(desc.n as u64)
+            .saturating_mul(desc.k as u64);
+        if total_macs < CUBLASLT_F32_MIN_MACS {
+            return Ok(false);
+        }
+
+        // Exact element-span bounds verification.
+        let span_bytes = |outer_b: usize,
+                          outer_h: usize,
+                          rows: usize,
+                          cols: usize,
+                          row_st: usize,
+                          b_st: usize,
+                          h_st: usize|
+         -> Option<usize> {
+            let max_elem = outer_b
+                .saturating_sub(1)
+                .checked_mul(b_st)?
+                .checked_add(outer_h.saturating_sub(1).checked_mul(h_st)?)?
+                .checked_add(rows.saturating_sub(1).checked_mul(row_st)?)?
+                .checked_add(cols)?;
+            max_elem.checked_mul(4)
+        };
+        let a_rows = if desc.trans_a { desc.k } else { desc.m };
+        let a_cols = if desc.trans_a { desc.m } else { desc.k };
+        let b_rows = if desc.trans_b { desc.n } else { desc.k };
+        let b_cols = if desc.trans_b { desc.k } else { desc.n };
+        let Some(a_need) = span_bytes(
+            desc.batch,
+            desc.heads,
+            a_rows,
+            a_cols,
+            desc.a_row_stride,
+            desc.a_batch_stride,
+            desc.a_head_stride,
+        ) else {
+            return Ok(false);
+        };
+        let Some(b_need) = span_bytes(
+            desc.batch,
+            desc.heads,
+            b_rows,
+            b_cols,
+            desc.b_row_stride,
+            desc.b_batch_stride,
+            desc.b_head_stride,
+        ) else {
+            return Ok(false);
+        };
+        let Some(c_need) = span_bytes(
+            desc.batch,
+            desc.heads,
+            desc.m,
+            desc.n,
+            desc.c_row_stride,
+            desc.c_batch_stride,
+            desc.c_head_stride,
+        ) else {
+            return Ok(false);
+        };
+        if a.len_bytes() < a_need || b.len_bytes() < b_need || c.len_bytes() < c_need {
+            return Err(BackendError::InvalidArgs {
+                kernel: "CommandBatch::try_encode_strided_bmm",
+                reason: format!(
+                    "buffer too small for {desc:?} (need a={a_need}, b={b_need}, c={c_need})"
+                ),
+            });
+        }
+
+        self.stream
+            .context()
+            .bind_to_thread()
+            .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
+        {
+            let mut guard = self.cublaslt.lock().map_err(|_| {
+                BackendError::Execution("cublasLt handle mutex poisoned".to_owned())
+            })?;
+            if guard.is_none() {
+                match CublasLtFp8::try_new(self.compute_capability)? {
+                    Some(h) => *guard = Some(h),
+                    None => return Ok(false),
+                }
+            }
+        }
+
+        if self.retain {
+            self.keep_alive.push(Arc::clone(a.allocation()));
+            self.keep_alive.push(Arc::clone(b.allocation()));
+            self.keep_alive.push(Arc::clone(c.allocation()));
+        }
+        let launch_index = self.storage.launches.len();
+        self.storage.cublaslt_ops.push(RecordedCublasLt {
+            launch_index,
+            a_ptr: a.device_ptr(),
+            b_ptr: b.device_ptr(),
+            c_ptr: c.device_ptr(),
+            kind: RecordedCublasKind::StridedBmm { desc },
         });
         self.dispatch_count = self.dispatch_count.saturating_add(1);
         Ok(true)
@@ -977,11 +1193,13 @@ impl KernelEncoder<CudaContext> for CommandBatch {
             launch_index,
             a_ptr: a.device_ptr(),
             b_ptr: b.device_ptr(),
-            a_scale_ptr: Some(a_scale.device_ptr()),
-            b_scale_ptr: Some(b_scale.device_ptr()),
-            bias_ptr: bias.map(|bv| bv.device_ptr()),
             c_ptr: c.device_ptr(),
-            desc,
+            kind: RecordedCublasKind::Gemm {
+                a_scale_ptr: Some(a_scale.device_ptr()),
+                b_scale_ptr: Some(b_scale.device_ptr()),
+                bias_ptr: bias.map(|bv| bv.device_ptr()),
+                desc,
+            },
         });
         self.dispatch_count = self.dispatch_count.saturating_add(1);
         Ok(true)

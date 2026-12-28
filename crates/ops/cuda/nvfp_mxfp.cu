@@ -66,16 +66,50 @@ __device__ __forceinline__ float nvfp_decode_fp4_nibble(uint nib) {
     return kNvfpFp4Lut[nib & 15u];
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+__device__ __forceinline__ float nvfp_f16_bits_to_f32(ushort h) {
+    float out;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(out) : "h"(h));
+    return out;
+}
+#endif
+
 __device__ __forceinline__ float4 nvfp_decode_fp4_u16(ushort pk) {
+#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    uint h01, h23;
+    asm(
+        "{\n\t"
+        " .reg .b8 b0, b1;\n\t"
+        " mov.b16 {b0, b1}, %2;\n\t"
+        " cvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
+        " cvt.rn.f16x2.e2m1x2 %1, b1;\n\t"
+        "}"
+        : "=r"(h01), "=r"(h23)
+        : "h"(pk)
+    );
+    return make_float4(
+        nvfp_f16_bits_to_f32(static_cast<ushort>(h01 & 0xFFFFu)),
+        nvfp_f16_bits_to_f32(static_cast<ushort>(h01 >> 16)),
+        nvfp_f16_bits_to_f32(static_cast<ushort>(h23 & 0xFFFFu)),
+        nvfp_f16_bits_to_f32(static_cast<ushort>(h23 >> 16))
+    );
+#else
     return make_float4(
         nvfp_decode_fp4_nibble(pk),
         nvfp_decode_fp4_nibble(pk >> 4),
         nvfp_decode_fp4_nibble(pk >> 8),
         nvfp_decode_fp4_nibble(pk >> 12)
     );
+#endif
 }
 
 __device__ __forceinline__ float nvfp_decode_f8e4m3(uchar bits) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint h01;
+    ushort in_u16 = static_cast<ushort>(bits);
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h01) : "h"(in_u16));
+    return nvfp_f16_bits_to_f32(static_cast<ushort>(h01 & 0xFFFFu));
+#else
     uint sign = (static_cast<uint>(bits >> 7)) << 31;
     uint exp = (bits >> 3) & 0x0Fu;
     uint mant = bits & 0x07u;
@@ -90,15 +124,30 @@ __device__ __forceinline__ float nvfp_decode_f8e4m3(uchar bits) {
     uint f32_exp = (exp + 120u) << 23;
     uint f32_mant = mant << 20;
     return __uint_as_float(sign | f32_exp | f32_mant);
+#endif
 }
 
 __device__ __forceinline__ float4 nvfp_decode_fp8_u32(uint pk) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint h01, h23;
+    ushort lo = static_cast<ushort>(pk & 0xFFFFu);
+    ushort hi = static_cast<ushort>(pk >> 16);
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h01) : "h"(lo));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h23) : "h"(hi));
+    return make_float4(
+        nvfp_f16_bits_to_f32(static_cast<ushort>(h01 & 0xFFFFu)),
+        nvfp_f16_bits_to_f32(static_cast<ushort>(h01 >> 16)),
+        nvfp_f16_bits_to_f32(static_cast<ushort>(h23 & 0xFFFFu)),
+        nvfp_f16_bits_to_f32(static_cast<ushort>(h23 >> 16))
+    );
+#else
     return make_float4(
         nvfp_decode_f8e4m3(static_cast<uchar>(pk & 255u)),
         nvfp_decode_f8e4m3(static_cast<uchar>((pk >> 8) & 255u)),
         nvfp_decode_f8e4m3(static_cast<uchar>((pk >> 16) & 255u)),
         nvfp_decode_f8e4m3(static_cast<uchar>(pk >> 24))
     );
+#endif
 }
 
 __device__ __forceinline__ float nvfp_ue8m0_to_float(uchar e) {

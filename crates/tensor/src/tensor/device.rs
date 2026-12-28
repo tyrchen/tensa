@@ -97,6 +97,29 @@ impl<B: PrimBackend> Device<B> {
         Arc::ptr_eq(&self.backend, &other.backend)
     }
 
+    /// Counts how many `Arc<PooledBuffer>` references to `storage_id` (`Arc::as_ptr`) are
+    /// currently held solely by pending ops in this device's ordered lazy command queue
+    /// (`clade:DES-539` §2B).
+    ///
+    /// Because all queued ops strictly precede any newly enqueued in-place update on the same
+    /// stream, subtracting these queue-internal references lets [`crate::Tensor`] distinguish
+    /// genuine external aliases (EMA shadows, `state_dict` snapshots, retained autograd graphs)
+    /// from pending read-only forward/backward dispatches.
+    #[must_use]
+    pub(crate) fn queued_storage_ref_count(&self, storage_id: usize) -> usize {
+        if !self.use_batching {
+            return 0;
+        }
+        let guard = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .iter()
+            .map(|op| op.count_storage_refs(storage_id))
+            .sum()
+    }
+
     /// Commits and waits for all queued GPU operations on this device, releasing pinned temporary
     /// buffers back to the [`CachingAllocator`]. No-op on CPU or when the queue is empty.
     ///

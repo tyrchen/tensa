@@ -91,7 +91,7 @@ pub(crate) struct VarInner<B: Backend> {
     pub(crate) retain_grad: AtomicBool,
     pub(crate) grad: Mutex<Option<Tensor<B>>>,
     hook: Mutex<Option<GradHook<B>>>,
-    pub(crate) grad_fn: Option<Arc<GradNode<B>>>,
+    pub(crate) grad_fn: Mutex<Option<Arc<GradNode<B>>>>,
 }
 
 /// Differentiable tensor node in Tensa's dynamic autograd graph.
@@ -118,7 +118,16 @@ impl<B: Backend> fmt::Debug for Variable<B> {
             .field("dtype", &self.inner.data.dtype())
             .field("requires_grad", &self.inner.requires_grad)
             .field("is_leaf", &self.inner.is_leaf)
-            .field("grad_fn", &self.inner.grad_fn.as_ref().map(|g| g.op_name))
+            .field(
+                "grad_fn",
+                &self
+                    .inner
+                    .grad_fn
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .map(|g| g.op_name),
+            )
             .finish()
     }
 }
@@ -136,7 +145,7 @@ impl<B: Backend> Variable<B> {
                 retain_grad: AtomicBool::new(false),
                 grad: Mutex::new(None),
                 hook: Mutex::new(None),
-                grad_fn: None,
+                grad_fn: Mutex::new(None),
             }),
         }
     }
@@ -167,7 +176,7 @@ impl<B: Backend> Variable<B> {
                 retain_grad: AtomicBool::new(false),
                 grad: Mutex::new(None),
                 hook: Mutex::new(None),
-                grad_fn,
+                grad_fn: Mutex::new(grad_fn),
             }),
         }
     }
@@ -182,6 +191,13 @@ impl<B: Backend> Variable<B> {
     #[must_use]
     pub fn data(&self) -> &Tensor<B> {
         &self.inner.data
+    }
+
+    /// Number of live handles referencing this [`Variable`] node (used by `Parameter` to detect
+    /// whether an active leaf variable is still retained by an autograd graph or external clone).
+    #[must_use]
+    pub fn inner_strong_count(&self) -> usize {
+        Arc::strong_count(&self.inner)
     }
 
     /// Owning compute [`Device`].
@@ -235,7 +251,12 @@ impl<B: Backend> Variable<B> {
     /// Name of the producing op, if non-leaf.
     #[must_use]
     pub fn grad_fn_name(&self) -> Option<&'static str> {
-        self.inner.grad_fn.as_ref().map(|g| g.op_name)
+        self.inner
+            .grad_fn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|g| g.op_name)
     }
 
     /// Returns a detached leaf sharing storage with `self` (`requires_grad = false`).

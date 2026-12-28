@@ -67,11 +67,30 @@ struct Cli {
     command: Command,
 }
 
+impl ServeArgs {
+    pub(crate) fn resolved_bind(&self) -> SocketAddr {
+        if let Some(addr) = self.bind {
+            return addr;
+        }
+        let ip = self
+            .host
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        let port = self.port.unwrap_or(8420);
+        SocketAddr::new(ip, port)
+    }
+}
+
 #[derive(Debug, Args)]
 struct ServeArgs {
-    /// Bind address (`host:port`).
-    #[arg(long, default_value = "127.0.0.1:8420")]
-    bind: SocketAddr,
+    /// Bind address (`host:port`). Conflicts with `--host` / `--port`.
+    #[arg(long, conflicts_with_all = ["host", "port"])]
+    bind: Option<SocketAddr>,
+    /// Bind host address (alternative to `--bind`; defaults to `127.0.0.1`).
+    #[arg(long)]
+    host: Option<std::net::IpAddr>,
+    /// Bind port (alternative to `--bind`; defaults to `8420`).
+    #[arg(long)]
+    port: Option<u16>,
     /// Open Tensa Studio in the default web browser once the server is listening.
     #[arg(long)]
     open: bool,
@@ -1463,6 +1482,7 @@ async fn cmd_pull(
 }
 
 async fn cmd_serve(args: ServeArgs) -> Result<()> {
+    let bind_addr = args.resolved_bind();
     let models = plugins::resolve_serve_models(&args).await?;
     let studio = studio_router(args.studio_dir).await;
     let host = TensaHost::builder()
@@ -1490,10 +1510,10 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
         .map(|m| m.descriptor.id)
         .collect::<Vec<_>>()
         .join(",");
-    let browser = args.open.then(|| spawn_open_browser_when_ready(args.bind));
+    let browser = args.open.then(|| spawn_open_browser_when_ready(bind_addr));
     let result = tensa_server::serve_with_shutdown(
         host.router(),
-        args.bind,
+        bind_addr,
         args.uds,
         host.capabilities().to_vec(),
         model_summary,
@@ -1821,10 +1841,33 @@ mod tests {
         match cli.command {
             Command::Serve(args) => {
                 assert!(args.open);
-                assert_eq!(args.bind.to_string(), "127.0.0.1:8420");
+                assert_eq!(args.resolved_bind().to_string(), "127.0.0.1:8420");
             }
             other => panic!("expected Serve, got {other:?}"),
         }
+
+        let host_port =
+            Cli::try_parse_from(["tensa", "serve", "--host", "0.0.0.0", "--port", "8431"])
+                .expect("serve --host --port parses");
+        match host_port.command {
+            Command::Serve(args) => {
+                assert_eq!(args.resolved_bind().to_string(), "0.0.0.0:8431");
+            }
+            other => panic!("expected Serve, got {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "tensa",
+                "serve",
+                "--bind",
+                "127.0.0.1:8420",
+                "--port",
+                "8431"
+            ])
+            .is_err(),
+            "--bind must conflict with --port"
+        );
 
         let hw = Cli::try_parse_from(["tensa", "--verbose", "hardware"]).expect("--verbose parses");
         assert!(hw.verbose);

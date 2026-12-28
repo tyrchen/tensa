@@ -175,6 +175,60 @@ impl<B: PrimBackend> Optimizer<B> for AdamW<B> {
         for (gi, group) in self.groups.iter().enumerate() {
             let lr = group.lr;
             let wd = group.weight_decay;
+            if self.quantized_8bit {
+                for (pi, param) in group.params.iter().enumerate() {
+                    if !param.requires_grad() {
+                        continue;
+                    }
+                    let Some(grad) = param.grad() else {
+                        continue;
+                    };
+                    let p_data = param.data();
+                    let orig_dtype = p_data.dtype();
+                    let p_f32 = if orig_dtype == DType::F32 {
+                        p_data
+                    } else {
+                        p_data.to_dtype(DType::F32)?
+                    };
+                    let g_f32 = if grad.dtype() == DType::F32 {
+                        grad
+                    } else {
+                        grad.to_dtype(DType::F32)?
+                    };
+                    let pv = p_f32.to_vec_f32()?;
+                    let gv = g_f32.to_vec_f32()?;
+                    let (mut mv, mut vv) = match &self.states[gi][pi] {
+                        Some(AdamMoment::Q8 { m, v }) => (m.dequantize(), v.dequantize()),
+                        _ => (vec![0.0_f32; pv.len()], vec![0.0_f32; pv.len()]),
+                    };
+                    let mut out_p = vec![0.0_f32; pv.len()];
+                    for i in 0..pv.len() {
+                        mv[i] = self.beta1 * mv[i] + (1.0 - self.beta1) * gv[i];
+                        vv[i] = self.beta2 * vv[i] + (1.0 - self.beta2) * gv[i] * gv[i];
+                        let m_hat = mv[i] / bc1;
+                        let v_hat = vv[i] / bc2;
+                        out_p[i] = pv[i] * (1.0 - lr * wd) - lr * m_hat / (v_hat.sqrt() + self.eps);
+                    }
+                    self.states[gi][pi] = Some(AdamMoment::Q8 {
+                        m: Q8State::quantize(&mv),
+                        v: Q8SqrtState::quantize(&vv),
+                    });
+                    let updated =
+                        Tensor::from_slice_f32(p_f32.device(), &out_p, p_f32.shape().clone())?;
+                    let final_p = if orig_dtype == DType::F32 {
+                        updated
+                    } else {
+                        updated.to_dtype(orig_dtype)?
+                    };
+                    param.set_data(final_p);
+                }
+                continue;
+            }
+
+            // Collect all eligible FP32 parameter updates in this group and launch them in one
+            // multi-tensor foreach kernel (`clade:DES-539` §2B/§2C).
+            let mut prepared: Vec<(usize, Tensor<B>, Tensor<B>, DType)> =
+                Vec::with_capacity(group.params.len());
             for (pi, param) in group.params.iter().enumerate() {
                 if !param.requires_grad() {
                     continue;
@@ -194,57 +248,54 @@ impl<B: PrimBackend> Optimizer<B> for AdamW<B> {
                 } else {
                     grad.to_dtype(DType::F32)?
                 };
-
-                let updated = if self.quantized_8bit {
-                    let pv = p_f32.to_vec_f32()?;
-                    let gv = g_f32.to_vec_f32()?;
-                    let (mut mv, mut vv) = match &self.states[gi][pi] {
-                        Some(AdamMoment::Q8 { m, v }) => (m.dequantize(), v.dequantize()),
-                        _ => (vec![0.0_f32; pv.len()], vec![0.0_f32; pv.len()]),
-                    };
-                    let mut out_p = vec![0.0_f32; pv.len()];
-                    for i in 0..pv.len() {
-                        mv[i] = self.beta1 * mv[i] + (1.0 - self.beta1) * gv[i];
-                        vv[i] = self.beta2 * vv[i] + (1.0 - self.beta2) * gv[i] * gv[i];
-                        let m_hat = mv[i] / bc1;
-                        let v_hat = vv[i] / bc2;
-                        out_p[i] = pv[i] * (1.0 - lr * wd) - lr * m_hat / (v_hat.sqrt() + self.eps);
-                    }
-                    self.states[gi][pi] = Some(AdamMoment::Q8 {
-                        m: Q8State::quantize(&mv),
-                        v: Q8SqrtState::quantize(&vv),
+                if self.states[gi][pi].is_none() {
+                    self.states[gi][pi] = Some(AdamMoment::Fp32 {
+                        m: p_f32.zeros_like()?,
+                        v: p_f32.zeros_like()?,
                     });
-                    Tensor::from_slice_f32(p_f32.device(), &out_p, p_f32.shape().clone())?
+                }
+                // Copy-on-write when another external handle (e.g., EMA shadow, state_dict
+                // snapshot, or retained autograd graph) shares the backing storage so in-place
+                // AdamW never corrupts aliased tensors. Queue-internal references from earlier
+                // forward/backward dispatches strictly precede this update on the same stream,
+                // and `Parameter::exclusive_storage_refs()` accounts for both `Parameter::data`
+                // and an unshared `active_var` leaf (whose `grad_fn` graph was already released by
+                // `backward()`), enabling true zero-copy in-place updates (`clade:DES-539` §2B).
+                let allowed_refs = 1 + param.exclusive_storage_refs();
+                let p_contig = if p_f32.storage_external_strong_count() > allowed_refs {
+                    p_f32.deep_copy()?
                 } else {
-                    if self.states[gi][pi].is_none() {
-                        self.states[gi][pi] = Some(AdamMoment::Fp32 {
-                            m: p_f32.zeros_like()?,
-                            v: p_f32.zeros_like()?,
-                        });
-                    }
-                    // Copy-on-write when another handle (e.g., EMA shadow, state_dict snapshot, or
-                    // another model) shares the backing storage so in-place AdamW never corrupts
-                    // aliased tensors. When unshared (`strong_count <= 2`: Parameter + p_f32),
-                    // updates in place with zero allocation overhead.
-                    let p_contig = if p_f32.storage_strong_count() > 2 {
-                        p_f32.deep_copy()?
-                    } else {
-                        p_f32.contiguous()?
-                    };
-                    if let Some(AdamMoment::Fp32 { m, v }) = &self.states[gi][pi] {
-                        p_contig.adamw_step_inplace(
-                            &g_f32, m, v, lr, self.beta1, self.beta2, self.eps, wd, bc1, bc2,
-                        )?;
-                    }
-                    p_contig
+                    p_f32.contiguous()?
                 };
+                prepared.push((pi, p_contig, g_f32, orig_dtype));
+            }
 
+            {
+                let mut foreach_items = Vec::with_capacity(prepared.len());
+                for (pi, p_contig, g_f32, _) in &prepared {
+                    if let Some(AdamMoment::Fp32 { m, v }) = &self.states[gi][*pi] {
+                        foreach_items.push((p_contig, g_f32, m, v));
+                    }
+                }
+                Tensor::adamw_foreach_inplace(
+                    &foreach_items,
+                    lr,
+                    self.beta1,
+                    self.beta2,
+                    self.eps,
+                    wd,
+                    bc1,
+                    bc2,
+                )?;
+            }
+
+            for (pi, p_contig, _, orig_dtype) in prepared {
                 let final_p = if orig_dtype == DType::F32 {
-                    updated
+                    p_contig
                 } else {
-                    updated.to_dtype(orig_dtype)?
+                    p_contig.to_dtype(orig_dtype)?
                 };
-                param.set_data(final_p);
+                group.params[pi].set_data(final_p);
             }
         }
         Ok(())

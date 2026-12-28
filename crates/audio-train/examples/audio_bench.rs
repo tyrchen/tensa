@@ -356,7 +356,7 @@ mod gpu_bench {
         // 4. Full CombinedDisc (3 MRD + 5 MPD, c_mrd=32, c_mpd=32) D-step + G-step (B=8, L=12000)
         {
             let (batch, wav_len) = (8usize, 12_000usize);
-            let disc = CombinedDisc::new(dev, 32, 32, 42)?;
+            let disc = CombinedDisc::new(dev, 32, 32, 42)?.with_f16_acc(true);
             let real = upload(dev, &fill_det(batch * wav_len, 41, 0.4))?;
             let fake = upload(dev, &fill_det(batch * wav_len, 42, 0.4))?;
             let d_wav_fake = alloc_zeros(dev, batch * wav_len)?;

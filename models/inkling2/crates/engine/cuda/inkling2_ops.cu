@@ -183,7 +183,26 @@ TENSA_KERNEL inkling2_bf16_gemv_f32(
     if (row >= p.N) return;
     const bf16_t* w_row = W + static_cast<ulong>(row) * p.K;
     float acc = 0.0f;
-    if ((p.K & 7u) == 0u) {
+    const bool vec8 = ((p.K & 7u) == 0u)
+        && ((reinterpret_cast<size_t>(A) & 15u) == 0u)
+        && ((reinterpret_cast<size_t>(w_row) & 15u) == 0u);
+    if (vec8) {
+        const uint k8 = p.K >> 3;
+        const uint4* av4 = reinterpret_cast<const uint4*>(A);
+        const uint4* wv4 = reinterpret_cast<const uint4*>(w_row);
+        for (uint i = lane; i < k8; i += 32u) {
+            const uint4 xv = __ldg(av4 + i);
+            const uint4 wv = __ldg(wv4 + i);
+            acc = fmaf(bf16_to_f32(xv.x & 0xffffu), bf16_to_f32(wv.x & 0xffffu), acc);
+            acc = fmaf(bf16_to_f32(xv.x >> 16),     bf16_to_f32(wv.x >> 16),     acc);
+            acc = fmaf(bf16_to_f32(xv.y & 0xffffu), bf16_to_f32(wv.y & 0xffffu), acc);
+            acc = fmaf(bf16_to_f32(xv.y >> 16),     bf16_to_f32(wv.y >> 16),     acc);
+            acc = fmaf(bf16_to_f32(xv.z & 0xffffu), bf16_to_f32(wv.z & 0xffffu), acc);
+            acc = fmaf(bf16_to_f32(xv.z >> 16),     bf16_to_f32(wv.z >> 16),     acc);
+            acc = fmaf(bf16_to_f32(xv.w & 0xffffu), bf16_to_f32(wv.w & 0xffffu), acc);
+            acc = fmaf(bf16_to_f32(xv.w >> 16),     bf16_to_f32(wv.w >> 16),     acc);
+        }
+    } else if ((p.K & 7u) == 0u) {
         uint k8 = p.K >> 3;
         for (uint i = lane; i < k8; i += 32u) {
             uint base = i << 3;

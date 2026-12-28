@@ -4,8 +4,8 @@
 use std::{fmt, sync::Arc};
 
 use tensa_core::{
-    Backend, BackendError, DeviceBuffer, DeviceView, KernelEncoder, KernelLibrary, Placement,
-    Result as CoreResult,
+    Backend, BackendError, DType, DeviceBuffer, DeviceView, GemmDescriptor, GemmLayout,
+    KernelEncoder, KernelLibrary, Placement, Result as CoreResult,
 };
 
 fn check_len<V: DeviceView>(
@@ -424,8 +424,29 @@ impl<B: Backend> Inkling2Kernels<B> {
             return enc.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
         }
 
-        // Hardware-accelerated Metal 4 NAX / CUDA Tensor Core GEMM for prefill (`M >= 5`,
-        // production-sized projections `N, K >= 256`).
+        // Hardware-accelerated `cuBLASLt` / Metal 4 NAX / CUDA Tensor Core GEMM for prefill
+        // (`M >= 5`, production-sized projections `N, K >= 256`, `clade:DES-541` #I3).
+        if self.is_cuda
+            && m >= 16
+            && enc.try_encode_gemm(
+                B::reborrow(a),
+                B::reborrow(w),
+                None,
+                B::reborrow(c),
+                GemmDescriptor {
+                    layout: GemmLayout::Nt,
+                    in_dtype: DType::BF16,
+                    out_dtype: DType::BF16,
+                    m,
+                    n,
+                    k,
+                    alpha: 1.0,
+                    beta: 0.0,
+                },
+            )?
+        {
+            return Ok(());
+        }
         if m >= 5 && n >= 256 && k >= 256 {
             type Dim3 = (usize, usize, usize);
             let gemm_choice: Option<(&B::Kernel, Dim3, Dim3)> = if self.is_cuda {
@@ -544,6 +565,27 @@ impl<B: Backend> Inkling2Kernels<B> {
             enc.set_buffer(2, c)?;
             enc.set_bytes(3, &params)?;
             return enc.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
+        }
+        if self.is_cuda
+            && m >= 8
+            && enc.try_encode_gemm(
+                B::reborrow(a),
+                B::reborrow(w),
+                None,
+                B::reborrow(c),
+                GemmDescriptor {
+                    layout: GemmLayout::Nt,
+                    in_dtype: DType::BF16,
+                    out_dtype: DType::F32,
+                    m,
+                    n,
+                    k,
+                    alpha: 1.0,
+                    beta: 0.0,
+                },
+            )?
+        {
+            return Ok(());
         }
         // Single-pass Metal 4 NAX BF16 -> FP32 GEMM for `M = 5..=8` (MTP verify LM head &
         // Markov RNN context projection: 1 weight read, zero BF16 truncation!).

@@ -28,10 +28,11 @@ use tensa_core::{BackendError, Result};
 /// Batches with fewer launches are cheaper to issue directly.
 const MIN_GRAPH_LAUNCHES: usize = 8;
 /// Batches with more launches than this are variable-length multi-prompt prefill passes (never
-/// fixed-shape decode steps, which stay under ~950 launches even at MTP K=3); capping avoids
-/// 500+ ms `cuGraphInstantiate` stalls and prevents prefill graphs from evicting hot decode graphs
-/// (`clade:RFC-132`).
-const MAX_GRAPH_LAUNCHES: usize = 1_200;
+/// fixed-shape decode steps). Looped MoE architectures such as Inkling-2 Mini issue ~1,850
+/// launches per `T=1` decode step (48 logical layer visits + MessageGate), so `4_096` keeps
+/// parameter-updatable decode CUDA Graphs active while still bounding prefill capture stalls
+/// (`clade:RFC-132`, `clade:DES-539`).
+const MAX_GRAPH_LAUNCHES: usize = 4_096;
 /// Executable graphs kept (least recently used evicted first).
 const GRAPH_CAPACITY: usize = 128;
 /// Batch signatures remembered after one sighting.
@@ -59,6 +60,7 @@ pub(crate) struct BlasOpKey {
     pub(crate) k: usize,
     pub(crate) alpha_bits: u32,
     pub(crate) beta_bits: u32,
+    pub(crate) extra_hash: u64,
 }
 
 /// Exact immutable snapshot of a batch containing `cuBLASLt` ops (or > `MAX_GRAPH_LAUNCHES`

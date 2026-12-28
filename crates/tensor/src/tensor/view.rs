@@ -145,6 +145,29 @@ impl<B: PrimBackend> Tensor<B> {
         Arc::strong_count(&self.storage)
     }
 
+    /// Returns whether `self` and `other` share the exact same backing storage allocation.
+    #[must_use]
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.storage, &other.storage)
+    }
+
+    /// Opaque identity of the backing storage allocation (useful for zero-copy aliasing checks
+    /// without bumping the storage reference count).
+    #[must_use]
+    pub fn storage_ptr_id(&self) -> usize {
+        Arc::as_ptr(&self.storage) as usize
+    }
+
+    /// Returns the number of external (non-queue) references sharing this tensor's backing
+    /// storage (`Arc::strong_count` minus references held exclusively by pending ops in the
+    /// device's ordered lazy command queue, `clade:DES-539` §2B).
+    #[must_use]
+    pub fn storage_external_strong_count(&self) -> usize {
+        let storage_id = self.storage_ptr_id();
+        let queued = self.device.queued_storage_ref_count(storage_id);
+        Arc::strong_count(&self.storage).saturating_sub(queued)
+    }
+
     /// Returns a freshly allocated zero-offset contiguous copy of this tensor's elements,
     /// guaranteed to own unique backing storage (`storage_strong_count() == 1`).
     ///

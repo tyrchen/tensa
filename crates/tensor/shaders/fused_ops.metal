@@ -145,6 +145,82 @@ kernel void prim_adamw_f32(
     }
 }
 
+struct AdamWForeachEntry {
+    device float* param_ptr;
+    device const float* grad_ptr;
+    device float* m_ptr;
+    device float* v_ptr;
+    uint count;
+    uint block_offset;
+    uint block_count;
+    uint pad0;
+};
+
+struct AdamWForeachParams {
+    uint num_tensors;
+    uint total_blocks;
+    float beta1;
+    float beta2;
+    float one_minus_beta1;
+    float one_minus_beta2;
+    float inv_bc2;
+    float step_size;
+    float decay_factor;
+    float eps;
+    uint pad0;
+    uint pad1;
+};
+
+kernel void prim_adamw_foreach_f32(
+    device const AdamWForeachEntry* entries [[buffer(0)]],
+    constant AdamWForeachParams& p [[buffer(1)]],
+    uint bid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (bid >= p.total_blocks || p.num_tensors == 0u) return;
+
+    uint lo = 0u;
+    uint hi = p.num_tensors - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi + 1u) >> 1;
+        if (entries[mid].block_offset <= bid) {
+            lo = mid;
+        } else {
+            hi = mid - 1u;
+        }
+    }
+    AdamWForeachEntry e = entries[lo];
+    uint local_block = bid - e.block_offset;
+    uint base = (local_block * 256u + tid) * 4u;
+    if (base >= e.count) return;
+
+    device float* param = e.param_ptr;
+    device const float* grad = e.grad_ptr;
+    device float* m = e.m_ptr;
+    device float* v = e.v_ptr;
+
+    if (base + 4u <= e.count) {
+        float4 g4 = *(device const float4*)(grad + base);
+        float4 m4 = fma(p.beta1, *(device float4*)(m + base), p.one_minus_beta1 * g4);
+        float4 v4 = fma(p.beta2, *(device float4*)(v + base), p.one_minus_beta2 * g4 * g4);
+        *(device float4*)(m + base) = m4;
+        *(device float4*)(v + base) = v4;
+        float4 denom = precise::sqrt(v4 * p.inv_bc2) + p.eps;
+        float4 p4 = *(device float4*)(param + base);
+        *(device float4*)(param + base) = fma(p4, p.decay_factor, -p.step_size * (m4 / denom));
+        return;
+    }
+    for (uint i = base; i < e.count; ++i) {
+        float gi = grad[i];
+        float mi = fma(p.beta1, m[i], p.one_minus_beta1 * gi);
+        float vi = fma(p.beta2, v[i], p.one_minus_beta2 * gi * gi);
+        m[i] = mi;
+        v[i] = vi;
+        float denom = precise::sqrt(vi * p.inv_bc2) + p.eps;
+        param[i] = fma(param[i], p.decay_factor, -p.step_size * (mi / denom));
+    }
+}
+
 // ----------------------------------------------------------------------------
 // 2. Fused RMSNorm Forward & Backward (1 simdgroup/row, 0 barriers, float4 reg cache)
 // ----------------------------------------------------------------------------
