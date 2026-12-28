@@ -41,6 +41,10 @@ pub enum LmTrainError {
     #[error("GPU backend error: {0}")]
     Backend(#[from] tensa_core::BackendError),
 
+    /// Underlying tensor runtime error.
+    #[error("tensor error: {0}")]
+    Tensor(#[from] tensa_tensor::TensorError),
+
     /// Filesystem I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

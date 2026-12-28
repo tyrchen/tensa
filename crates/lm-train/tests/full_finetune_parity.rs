@@ -710,3 +710,128 @@ fn test_should_converge_full_sft_8bit_adamw_and_export_safetensors_on_cpu() {
         "expected Gemma2 exported norm weight near 0.0 (unit-offset inverted), got {first}"
     );
 }
+
+#[test]
+fn test_should_run_full_v2_qat_zero_sync_save_load_snapshot_and_quantized_export() {
+    use tensa_core::{SyncAuditGuard, SyncAuditMode};
+    use tensa_lm_train::{ParamGroupRule, QatModuleRule, QatModuleSpec, QatRecipe, QatRuleAction};
+
+    let cpu = Arc::new(CpuContext::open().unwrap());
+    let w = make_synthetic_weights(CausalLmFamily::Qwen3, false, 707);
+    let qat_recipe = QatRecipe {
+        default_scheme: Some(QatModuleSpec::mlx_affine(4, 32)),
+        rules: vec![QatModuleRule {
+            pattern: "*embed*".to_owned(),
+            action: QatRuleAction::Skip,
+        }],
+        warmup_steps: 0,
+        clip_grad_outside_range: false,
+    };
+    let cfg = CausalFullConfig {
+        optimizer_8bit: false,
+        cce_chunk_s: 4,
+        cce_chunk_v: 16,
+        qat: Some(qat_recipe),
+        param_groups: vec![ParamGroupRule {
+            pattern: "*embed*".to_owned(),
+            lr_scale: 0.25,
+            weight_decay: Some(0.0),
+            freeze: false,
+        }],
+        ..CausalFullConfig::default()
+    };
+
+    let mut trainer = CausalFullTrainer::new(upload_model(&cpu, &w), cfg.clone()).unwrap();
+    let qat_ops = cpu.load_qat_ops().unwrap();
+    let optim_ops = cpu.load_optim_fused_ops().unwrap();
+
+    let ex1 = CausalExample {
+        input_ids: vec![1, 4, 8, 12, 16, 20],
+        targets: vec![CCE_IGNORE_INDEX, CCE_IGNORE_INDEX, 12, 16, 20, 2],
+    };
+    let ex2 = CausalExample {
+        input_ids: vec![1, 5, 9, 13, 17],
+        targets: vec![CCE_IGNORE_INDEX, 9, 13, 17, 2],
+    };
+
+    // 1. Snapshot before training, run strictly zero-sync QAT + Full-FT steps, verify convergence.
+    let snap0 = trainer.snapshot().unwrap();
+    let init_nll = trainer.forward_logprobs(&ex1).unwrap().mean_nll;
+    for _ in 0..4 {
+        let audit = SyncAuditGuard::enter(SyncAuditMode::Error);
+        let q_count = trainer.apply_qat_weights(&qat_ops).unwrap();
+        assert!(q_count > 0);
+        trainer
+            .forward_backward_sft_batch_zero_sync(&[&ex1, &ex2], 1.0)
+            .unwrap();
+        let _ = trainer.optim_step_zero_sync(&optim_ops, 5e-3).unwrap();
+        audit.assert_zero_syncs().unwrap();
+    }
+    let post_nll = trainer.forward_logprobs(&ex1).unwrap().mean_nll;
+    assert!(
+        post_nll < init_nll,
+        "Zero-sync QAT Full-FT should decrease NLL: {init_nll:.4} -> {post_nll:.4}"
+    );
+
+    // 2. Verify batched linear forward/backward (for full-param DPO/SimPO/GRPO).
+    let c1 = vec![0.0, 0.0, -0.25, -0.25, -0.25, -0.25];
+    let c2 = vec![0.0, 0.25, 0.25, 0.25, 0.25];
+    let lin_stats = trainer
+        .forward_backward_linear_batch(&[&ex1, &ex2], &[&c1, &c2])
+        .unwrap();
+    assert_eq!(lin_stats.len(), 2);
+    trainer.zero_grad().unwrap();
+
+    // 3. Save state -> load into fresh trainer -> verify continued 2-step trajectory matches.
+    let tmp = tempfile::tempdir().unwrap();
+    let ckpt_dir = tmp.path().join("state_ckpt");
+    let meta = trainer.save_state(&ckpt_dir, 1, 10, 42).unwrap();
+    assert_eq!(meta.step, 4);
+
+    let mut resumed = CausalFullTrainer::new(upload_model(&cpu, &w), cfg).unwrap();
+    let loaded_meta = resumed.load_state(&ckpt_dir).unwrap();
+    assert_eq!(loaded_meta, meta);
+    for _ in 0..2 {
+        let _ = trainer.forward_backward_sft_batch(&[&ex1], 1.0).unwrap();
+        let _ = trainer.optim_step(2e-3).unwrap();
+        let _ = resumed.forward_backward_sft_batch(&[&ex1], 1.0).unwrap();
+        let _ = resumed.optim_step(2e-3).unwrap();
+    }
+    let nll_a = trainer.forward_logprobs(&ex1).unwrap().mean_nll;
+    let nll_b = resumed.forward_logprobs(&ex1).unwrap().mean_nll;
+    assert!(
+        (nll_a - nll_b).abs() < 1e-4,
+        "FullTrainer save_state/load_state drift: {nll_a} vs {nll_b}"
+    );
+
+    // 4. Export sharded BF16 + bit-exact MLX-affine Q4 checkpoint.
+    let bf16_dir = tmp.path().join("bf16_export");
+    let shards = trainer.export_safetensors_sharded(&bf16_dir, None).unwrap();
+    assert_eq!(shards, 1);
+    let q4_dir = tmp.path().join("mlx_q4_export");
+    let q_mods = trainer
+        .export_quantized_mlx_safetensors(&q4_dir, None)
+        .unwrap();
+    assert!(q_mods > 0);
+    #[allow(clippy::disallowed_methods)]
+    let q4_bytes = std::fs::read(q4_dir.join("model.safetensors")).unwrap();
+    let q4_st = SafeTensors::deserialize(&q4_bytes).unwrap();
+    assert!(
+        q4_st
+            .tensor("model.layers.0.self_attn.q_proj.scales")
+            .is_ok()
+    );
+    assert!(
+        q4_st
+            .tensor("model.layers.0.self_attn.q_proj.biases")
+            .is_ok()
+    );
+
+    // 5. Restore initial snapshot and verify exact step-0 NLL recovery.
+    trainer.restore_snapshot(&snap0).unwrap();
+    let restored_nll = trainer.forward_logprobs(&ex1).unwrap().mean_nll;
+    assert!(
+        (restored_nll - init_nll).abs() < 1e-4,
+        "snapshot restore mismatch: {restored_nll} vs {init_nll}"
+    );
+}

@@ -58,11 +58,15 @@ struct LoraPairCpu {
     a: Vec<f32>,
     /// `[out_dim, rank]` in FP32 row-major.
     b: Vec<f32>,
+    /// Optional DoRA per-row magnitude vector `[out_dim]` (`W_eff = m * (W + s*B@A) / ||W +
+    /// s*B@A||_row`).
+    dora_magnitude: Option<Vec<f32>>,
 }
 
 impl LoraPairCpu {
-    /// Accumulates `scale * (B @ A)` into `dst` (`[out_dim, in_dim]` in FP32).
-    fn add_scaled_matmul(&self, dst: &mut [f32], scale: f32) {
+    /// Applies LoRA (`W + scale * (B @ A)`) and optional DoRA row normalization
+    /// (`m_i * row / sqrt(||row||_2^2 + 1e-8)`) in-place onto `dst` (`[out_dim, in_dim]` FP32).
+    fn apply_to_base(&self, dst: &mut [f32], scale: f32) {
         let r = self.rank;
         let k_in = self.in_dim;
         for row in 0..self.out_dim {
@@ -76,6 +80,13 @@ impl LoraPairCpu {
                 let a_row = &self.a[p * k_in..(p + 1) * k_in];
                 for (d, &a_val) in d_row.iter_mut().zip(a_row.iter()) {
                     *d += coeff * a_val;
+                }
+            }
+            if let Some(ref mag) = self.dora_magnitude {
+                let sum_sq: f64 = d_row.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+                let inv_norm = (f64::from(mag[row]) / (sum_sq + 1e-8).sqrt()) as f32;
+                for d in d_row.iter_mut() {
+                    *d *= inv_norm;
                 }
             }
         }
@@ -198,6 +209,10 @@ fn load_peft_pairs(adapter_dir: &Path) -> Result<(usize, f32, BTreeMap<String, L
     }
     #[allow(clippy::cast_precision_loss)]
     let scale = alpha / (rank as f32);
+    let use_dora = cfg_val
+        .get("use_dora")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
 
     let st_path = adapter_dir.join("adapter_model.safetensors");
     let st_meta = std::fs::metadata(&st_path)?;
@@ -257,6 +272,38 @@ fn load_peft_pairs(adapter_dir: &Path) -> Result<(usize, f32, BTreeMap<String, L
                 ),
             });
         }
+        let mag_candidates = [
+            format!("{prefix}.lora_magnitude_vector"),
+            format!("{prefix}.lora_magnitude_vector.weight"),
+            format!("{prefix}.lora_magnitude_vector.default.weight"),
+            format!("{prefix}.magnitude"),
+        ];
+        let mut dora_magnitude = None;
+        for cand in &mag_candidates {
+            if st.tensor(cand).is_ok() {
+                let (m_shape, m_vals) = decode_f32_tensor(&st, cand)?;
+                if m_vals.len() != b_shape[0] {
+                    return Err(LmTrainError::Weight {
+                        name: cand.clone(),
+                        reason: format!(
+                            "DoRA magnitude shape {m_shape:?} (len={}) does not match out_dim={}",
+                            m_vals.len(),
+                            b_shape[0]
+                        ),
+                    });
+                }
+                dora_magnitude = Some(m_vals);
+                break;
+            }
+        }
+        if use_dora && dora_magnitude.is_none() {
+            return Err(LmTrainError::Weight {
+                name: format!("{prefix}.lora_magnitude_vector"),
+                reason: "adapter_config.json has `use_dora: true` but matching magnitude tensor \
+                         is missing in adapter_model.safetensors"
+                    .to_owned(),
+            });
+        }
         let target_weight = canonical_base_weight_name(&prefix);
         pairs.insert(
             target_weight,
@@ -266,6 +313,7 @@ fn load_peft_pairs(adapter_dir: &Path) -> Result<(usize, f32, BTreeMap<String, L
                 rank,
                 a,
                 b,
+                dora_magnitude,
             },
         );
     }
@@ -281,7 +329,9 @@ fn load_peft_pairs(adapter_dir: &Path) -> Result<(usize, f32, BTreeMap<String, L
 }
 
 #[allow(clippy::disallowed_methods)]
-fn discover_base_shards(base_model_dir: &Path) -> Result<(Vec<String>, Option<Vec<u8>>)> {
+pub(crate) fn discover_base_shards(
+    base_model_dir: &Path,
+) -> Result<(Vec<String>, Option<Vec<u8>>)> {
     let root =
         tensa_core::CheckpointRoot::open(base_model_dir).map_err(|e| LmTrainError::Weight {
             name: base_model_dir.display().to_string(),
@@ -439,7 +489,7 @@ pub fn merge_peft_to_safetensors(
                         });
                     }
                     let (_, mut base_f32) = decode_f32_tensor(&st, name)?;
-                    pair.add_scaled_matmul(&mut base_f32, scale);
+                    pair.apply_to_base(&mut base_f32, scale);
                     let out_bytes = encode_f32_as_dtype(&base_f32, dtype, name)?;
                     merged_buffers.insert(name.to_owned(), (dtype, shape, out_bytes));
                     fused_projections += 1;
@@ -620,5 +670,66 @@ mod tests {
 
         let err = merge_peft_to_safetensors(&base_dir, &adapter_dir, &out_dir).unwrap_err();
         assert!(err.to_string().contains("BLAKE3 checksum mismatch"));
+    }
+
+    #[test]
+    fn test_should_merge_peft_dora_with_row_magnitude_normalization() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base_dir = tmp.path().join("base");
+        let adapter_dir = tmp.path().join("adapter");
+        let out_dir = tmp.path().join("merged");
+        std::fs::create_dir_all(&base_dir).expect("base");
+        std::fs::create_dir_all(&adapter_dir).expect("adapter");
+
+        let w_bytes = bf16_bytes(&[3.0, 4.0, 0.0, 5.0]); // row norms: 5.0, 5.0
+        let mut base_views = BTreeMap::new();
+        base_views.insert(
+            "model.layers.0.self_attn.q_proj.weight".to_owned(),
+            TensorView::new(StDtype::BF16, vec![2, 2], &w_bytes).expect("view"),
+        );
+        std::fs::write(
+            base_dir.join("model.safetensors"),
+            safetensors::serialize(&base_views, None).expect("ser"),
+        )
+        .expect("w");
+        std::fs::write(base_dir.join("config.json"), r#"{"model_type":"qwen3"}"#).expect("cfg");
+
+        // Zero B so W_combined = W_base; magnitude = [10.0, 2.5] -> row 0 scaled 2x, row 1 0.5x.
+        let a_bytes = bf16_bytes(&[1.0, 0.0]);
+        let b_bytes = bf16_bytes(&[0.0, 0.0]);
+        let m_bytes = bf16_bytes(&[10.0, 2.5]);
+        let mut lora_views = BTreeMap::new();
+        lora_views.insert(
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight".to_owned(),
+            TensorView::new(StDtype::BF16, vec![1, 2], &a_bytes).expect("a"),
+        );
+        lora_views.insert(
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight".to_owned(),
+            TensorView::new(StDtype::BF16, vec![2, 1], &b_bytes).expect("b"),
+        );
+        lora_views.insert(
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_magnitude_vector".to_owned(),
+            TensorView::new(StDtype::BF16, vec![2], &m_bytes).expect("m"),
+        );
+        std::fs::write(
+            adapter_dir.join("adapter_model.safetensors"),
+            safetensors::serialize(&lora_views, None).expect("ser"),
+        )
+        .expect("w");
+        std::fs::write(
+            adapter_dir.join("adapter_config.json"),
+            r#"{"r":1,"lora_alpha":2.0}"#,
+        )
+        .expect("cfg");
+
+        let report = merge_peft_to_safetensors(&base_dir, &adapter_dir, &out_dir).expect("merge");
+        assert_eq!(report.fused_projections, 1);
+        let merged = std::fs::read(out_dir.join("model.safetensors")).expect("read");
+        let st = SafeTensors::deserialize(&merged).expect("deser");
+        let (_, got) = decode_f32_tensor(&st, "model.layers.0.self_attn.q_proj.weight").expect("d");
+        let expected = [6.0_f32, 8.0, 0.0, 2.5];
+        for (g, e) in got.iter().zip(expected.iter()) {
+            assert!((g - e).abs() < 0.05, "DoRA merge got {g}, expected {e}");
+        }
     }
 }

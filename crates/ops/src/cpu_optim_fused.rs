@@ -193,8 +193,8 @@ pub(crate) fn register_optim_fused_kernels(b: &mut CpuLibraryBuilder) {
             .zip(m_scales.par_iter_mut())
             .zip(v_scales.par_iter_mut())
             .for_each(|(((((p_blk, g_blk), mq_blk), vq_blk), ms), vs)| {
-                let old_ms = *ms;
-                let old_vs = *vs;
+                let old_ms = *ms * (1.0 / 127.0);
+                let old_vs = *vs * (1.0 / 255.0);
                 let len = p_blk.len();
                 let mut m_tmp = [0.0_f32; OPTIM_Q8_BLOCK_SIZE];
                 let mut s_tmp = [0.0_f32; OPTIM_Q8_BLOCK_SIZE];
@@ -218,12 +218,10 @@ pub(crate) fn register_optim_fused_kernels(b: &mut CpuLibraryBuilder) {
                     s_amax = s_amax.max(s_new);
                 }
 
-                let new_ms = if m_amax > 0.0 { m_amax / 127.0 } else { 1.0 };
-                let new_vs = if s_amax > 0.0 { s_amax / 255.0 } else { 1.0 };
-                *ms = new_ms;
-                *vs = new_vs;
-                let inv_ms = 1.0 / new_ms;
-                let inv_vs = 1.0 / new_vs;
+                *ms = m_amax;
+                *vs = s_amax;
+                let inv_ms = if m_amax > 0.0 { 127.0 / m_amax } else { 0.0 };
+                let inv_vs = if s_amax > 0.0 { 255.0 / s_amax } else { 0.0 };
                 for i in 0..len {
                     #[allow(clippy::cast_possible_truncation)]
                     {

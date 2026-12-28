@@ -273,8 +273,8 @@ TENSA_KERNEL_BOUNDS(256, 4) adamw_q8_guarded_f32(
     float s_new = 0.0f;
     if (idx < p.count) {
         float g = grad[idx] * clip_coef;
-        float m_old = static_cast<float>(m_q[idx]) * m_scales[block_id];
-        float s_old = static_cast<float>(v_sqrt_q[idx]) * v_scales[block_id];
+        float m_old = static_cast<float>(m_q[idx]) * (m_scales[block_id] * (1.0f / 127.0f));
+        float s_old = static_cast<float>(v_sqrt_q[idx]) * (v_scales[block_id] * (1.0f / 255.0f));
         float v_old = s_old * s_old;
         m_new = fmaf(p.beta1, m_old, one_minus_b1 * g);
         float v_new = fmaf(p.beta2, v_old, one_minus_b2 * g * g);
@@ -303,19 +303,17 @@ TENSA_KERNEL_BOUNDS(256, 4) adamw_q8_guarded_f32(
         float m_amax = simd_max(vm);
         float s_amax = simd_max(vs);
         if (lane == 0u) {
-            float new_ms = (m_amax > 0.0f) ? (m_amax / 127.0f) : 1.0f;
-            float new_vs = (s_amax > 0.0f) ? (s_amax / 255.0f) : 1.0f;
-            blk_m_scale = new_ms;
-            blk_v_scale = new_vs;
-            m_scales[block_id] = new_ms;
-            v_scales[block_id] = new_vs;
+            blk_m_scale = (m_amax > 0.0f) ? (127.0f / m_amax) : 0.0f;
+            blk_v_scale = (s_amax > 0.0f) ? (255.0f / s_amax) : 0.0f;
+            m_scales[block_id] = m_amax;
+            v_scales[block_id] = s_amax;
         }
     }
     threadgroup_barrier_all();
 
     if (idx < p.count) {
-        float inv_ms = 1.0f / blk_m_scale;
-        float inv_vs = 1.0f / blk_v_scale;
+        float inv_ms = blk_m_scale;
+        float inv_vs = blk_v_scale;
         m_q[idx] = static_cast<signed char>(
             static_cast<int>(fminf(fmaxf(roundf(m_new * inv_ms), -127.0f), 127.0f)));
         v_sqrt_q[idx] = static_cast<uchar>(

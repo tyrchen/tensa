@@ -31,16 +31,22 @@ pub struct TrainingResumeMeta {
     pub state_blake3: String,
 }
 
-/// Atomically writes `files` `(relative_filename, bytes)` into `out_dir` via a sibling temporary
+/// Atomically stages and commits a directory using `populate(stage_dir)` via a sibling temporary
 /// directory and atomic rename so interruption / Spot preemption never leaves a half-written
 /// checkpoint.
 ///
 /// # Errors
 ///
-/// Propagates filesystem I/O errors.
+/// Propagates closure or filesystem I/O errors.
 #[allow(clippy::disallowed_methods)]
-pub fn write_atomic_dir(out_dir: &Path, files: &[(&str, &[u8])]) -> Result<()> {
-    let parent = out_dir.parent().unwrap_or_else(|| Path::new("."));
+pub fn write_atomic_dir_with<F>(out_dir: &Path, populate: F) -> Result<()>
+where
+    F: FnOnce(&Path) -> Result<()>,
+{
+    let parent = out_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
 
     let leaf = out_dir
@@ -52,8 +58,9 @@ pub fn write_atomic_dir(out_dir: &Path, files: &[(&str, &[u8])]) -> Result<()> {
         std::fs::remove_dir_all(&tmp_dir)?;
     }
     std::fs::create_dir_all(&tmp_dir)?;
-    for (name, bytes) in files {
-        std::fs::write(tmp_dir.join(name), bytes)?;
+    if let Err(err) = populate(&tmp_dir) {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(err);
     }
 
     if out_dir.exists() {
@@ -72,6 +79,23 @@ pub fn write_atomic_dir(out_dir: &Path, files: &[(&str, &[u8])]) -> Result<()> {
         std::fs::rename(&tmp_dir, out_dir)?;
     }
     Ok(())
+}
+
+/// Atomically writes `files` `(relative_filename, bytes)` into `out_dir` via a sibling temporary
+/// directory and atomic rename so interruption / Spot preemption never leaves a half-written
+/// checkpoint.
+///
+/// # Errors
+///
+/// Propagates filesystem I/O errors.
+#[allow(clippy::disallowed_methods)]
+pub fn write_atomic_dir(out_dir: &Path, files: &[(&str, &[u8])]) -> Result<()> {
+    write_atomic_dir_with(out_dir, |tmp_dir| {
+        for (name, bytes) in files {
+            std::fs::write(tmp_dir.join(name), bytes)?;
+        }
+        Ok(())
+    })
 }
 
 /// Runs a training micro-batch closure with automatic `micro_batch` halving on GPU out-of-memory

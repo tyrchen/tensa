@@ -18,9 +18,11 @@
 
 pub mod alignment;
 pub mod checkpoint;
+pub mod composable;
 pub mod config;
 pub mod data;
 mod decoder;
+pub mod dus;
 pub mod error;
 pub mod eval;
 pub mod full;
@@ -29,10 +31,12 @@ pub mod inspect;
 pub mod job;
 pub mod lora;
 pub mod merge;
+pub mod merge_ensemble;
 pub mod model;
 pub mod moe_recipes;
 pub mod plan;
 pub mod recipe_config;
+pub mod recipe_v2;
 pub mod recipes;
 pub mod reward;
 pub mod rl;
@@ -45,7 +49,16 @@ pub use alignment::{
     DistillationConfig, PpoMetrics, RewardModel, bradley_terry_reward_loss, distillation_loss,
     kto_loss, orpo_loss, ppo_actor_critic_loss, simpo_loss,
 };
-pub use checkpoint::{TrainingResumeMeta, run_with_oom_backoff, write_atomic_dir};
+pub use checkpoint::{
+    TrainingResumeMeta, run_with_oom_backoff, write_atomic_dir, write_atomic_dir_with,
+};
+pub use composable::{
+    CompositeLoss, KtoLoss, LogZAnchorLoss, LossContext, LossOutput, LossTerm, OrpoLoss,
+    PairwiseMarginLoss, ParamGroupRule, QatModuleRule, QatModuleSpec, QatRecipe, QatRuleAction,
+    QatSchemeConfig, ResolvedParamGroupPolicy, SftCceLoss, SimPoLoss, SubspaceWeightGroup,
+    SubspaceWeightTable, TeacherProvider, TeacherTopKBatch, VocabIndexMap, WeightedDpoLoss,
+    glob_match,
+};
 pub use config::{CausalLmConfig, CausalLmFamily};
 pub use data::{
     CausalExample, ChatMessage, DatasetSamplePreview, DetectedDatasetKind, DpoExample,
@@ -54,6 +67,9 @@ pub use data::{
     load_sft_jsonl_with_template, pack_examples_by_token_budget, pack_indices_by_token_budget,
     preview_dataset_samples, tokenize_chat_messages,
 };
+pub use dus::{
+    DusLayerSource, DusReport, DusSpec, apply_dus_to_safetensors, verify_dus_step0_identity,
+};
 pub use error::{LmTrainError, Result};
 pub use eval::{
     EvalCandidateSpec, EvalCandidateSummary, EvalRegressionItem, EvalSampleOutcome,
@@ -61,7 +77,7 @@ pub use eval::{
     aggregate_judge_verdict, build_judge_prompt, parse_judge_response, run_eval_suite,
     run_eval_suite_with_baseline, summarize_judge_outcomes,
 };
-pub use full::{CausalFullConfig, CausalFullTrainer};
+pub use full::{CausalFullConfig, CausalFullTrainer, FullWeightSnapshot};
 pub use infer::{AdapterInfo, CartridgeInfo, CausalLmInferenceEngine, validate_registry_name};
 pub use inspect::{
     CleanDatasetSummary, DatasetInspectionReport, LeakageReport, analyze_tokenized_examples,
@@ -79,6 +95,9 @@ pub use lora::{
     LoraTarget, OptimStepStats, SplitMix64, read_peft_adapter_metadata,
 };
 pub use merge::{MergeReport, merge_peft_to_safetensors};
+pub use merge_ensemble::{
+    DareConfig, EnsembleMergeReport, TiesConfig, merge_dare, merge_model_soup, merge_ties,
+};
 pub use model::{BaseQuantMode, CausalDecoderLayer, CausalLmModel, LinearWeight};
 pub use moe_recipes::{
     DoraLinearLayer, MoeCausalLm, MoeLmConfig, MoeLmForwardOutput, MoeTransformerBlock,
@@ -89,6 +108,11 @@ pub use plan::{
 };
 pub use recipe_config::{
     MAX_SWEEP_TRIALS, SweepGrid, SweepReport, SweepTrialOutcome, SweepTrialSpec, TrainRecipeConfig,
+};
+pub use recipe_v2::{
+    DataSpecV2, DistSpecV2, GraphSpecV2, LossTermSpecV2, ModelSpecV2, OptimizerSpecV2,
+    PrecisionSpecV2, ProfileSpecV2, SubmodulePolicy, TRAIN_RECIPE_SCHEMA_VERSION, TeacherSpecV2,
+    TrainLoopSpecV2, TrainMethodV2, TrainRecipeV2,
 };
 pub use recipes::{
     CartridgeConfig, CartridgeExample, CartridgeStepStats, CartridgeTrainer, ModelRouter,

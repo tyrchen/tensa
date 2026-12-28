@@ -1,0 +1,826 @@
+//! LoRA trainer configuration, adapter parameter buffers, RoPE cache, and reusable scratch state.
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use half::bf16;
+use serde::{Deserialize, Serialize};
+use tensa_core::{Backend, DeviceBuffer, Placement};
+use tensa_ops::ADAMW_Q8_BLOCK_SIZE;
+
+use crate::{
+    config::CausalLmConfig,
+    data::CausalExample,
+    decoder::{LayerLoraAdd, LoraProjRef},
+    error::{LmTrainError, Result},
+};
+
+/// Target linear projection for Causal LM LoRA adaptation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoraTarget {
+    /// `self_attn.q_proj`
+    QProj,
+    /// `self_attn.k_proj`
+    KProj,
+    /// `self_attn.v_proj`
+    VProj,
+    /// `self_attn.o_proj`
+    OProj,
+    /// `mlp.gate_proj`
+    GateProj,
+    /// `mlp.up_proj`
+    UpProj,
+    /// `mlp.down_proj`
+    DownProj,
+}
+
+impl LoraTarget {
+    /// All 7 standard decoder linear projections.
+    #[must_use]
+    pub fn all() -> Vec<Self> {
+        vec![
+            Self::QProj,
+            Self::KProj,
+            Self::VProj,
+            Self::OProj,
+            Self::GateProj,
+            Self::UpProj,
+            Self::DownProj,
+        ]
+    }
+
+    /// Attention-only projections (`q_proj`, `k_proj`, `v_proj`, `o_proj`).
+    #[must_use]
+    pub fn attention() -> Vec<Self> {
+        vec![Self::QProj, Self::KProj, Self::VProj, Self::OProj]
+    }
+
+    /// MLP/FFN-only projections (`gate_proj`, `up_proj`, `down_proj`).
+    #[must_use]
+    pub fn mlp() -> Vec<Self> {
+        vec![Self::GateProj, Self::UpProj, Self::DownProj]
+    }
+
+    /// Parses a LoRA target specification (`"all"`, `"attn"`, `"mlp"`, or comma-separated names
+    /// such as `"q_proj,v_proj"` / `"q,k,v,o"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LmTrainError::Config`] on unknown target names or empty specs.
+    pub fn parse_spec(spec: &str) -> Result<Vec<Self>> {
+        let trimmed = spec.trim().to_ascii_lowercase();
+        if trimmed.is_empty() || trimmed == "all" {
+            return Ok(Self::all());
+        }
+        if matches!(trimmed.as_str(), "attn" | "attention") {
+            return Ok(Self::attention());
+        }
+        if matches!(trimmed.as_str(), "mlp" | "ffn") {
+            return Ok(Self::mlp());
+        }
+        let mut out = Vec::new();
+        for tok in trimmed.split(',') {
+            let t = tok.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let target = match t {
+                "q" | "q_proj" => Self::QProj,
+                "k" | "k_proj" => Self::KProj,
+                "v" | "v_proj" => Self::VProj,
+                "o" | "o_proj" => Self::OProj,
+                "gate" | "gate_proj" => Self::GateProj,
+                "up" | "up_proj" => Self::UpProj,
+                "down" | "down_proj" => Self::DownProj,
+                other => {
+                    return Err(LmTrainError::Config(format!(
+                        "unknown LoRA target `{other}` (expected `all`, `attn`, `mlp`, or \
+                         comma-separated q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj)"
+                    )));
+                }
+            };
+            if !out.contains(&target) {
+                out.push(target);
+            }
+        }
+        if out.is_empty() {
+            return Err(LmTrainError::Config(
+                "LoRA targets list must not be empty".to_owned(),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Standard HuggingFace PEFT `target_modules` short name.
+    #[must_use]
+    pub const fn peft_module_name(self) -> &'static str {
+        match self {
+            Self::QProj => "q_proj",
+            Self::KProj => "k_proj",
+            Self::VProj => "v_proj",
+            Self::OProj => "o_proj",
+            Self::GateProj => "gate_proj",
+            Self::UpProj => "up_proj",
+            Self::DownProj => "down_proj",
+        }
+    }
+
+    /// Subpath beneath `model.layers.{l}.`.
+    #[must_use]
+    pub const fn layer_subpath(self) -> &'static str {
+        match self {
+            Self::QProj => "self_attn.q_proj",
+            Self::KProj => "self_attn.k_proj",
+            Self::VProj => "self_attn.v_proj",
+            Self::OProj => "self_attn.o_proj",
+            Self::GateProj => "mlp.gate_proj",
+            Self::UpProj => "mlp.up_proj",
+            Self::DownProj => "mlp.down_proj",
+        }
+    }
+}
+
+/// Hyperparameters for [`CausalLoraTrainer`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CausalLoraConfig {
+    /// Low-rank adapter dimension `r` (`1..=1024`).
+    pub rank: usize,
+    /// Scaling numerator `alpha` (`scale = alpha / r`).
+    pub alpha: f32,
+    /// Adapted linear projections.
+    pub targets: Vec<LoraTarget>,
+    /// Optional `[start, end)` layer range (`None` adapts all layers `0..L`).
+    pub layer_range: Option<(usize, usize)>,
+    /// Decoupled AdamW weight decay.
+    pub weight_decay: f32,
+    /// Global L2 gradient clipping threshold (`<= 0.0` disables clipping).
+    pub grad_clip_norm: f32,
+    /// AdamW `beta1`.
+    pub beta1: f32,
+    /// AdamW `beta2`.
+    pub beta2: f32,
+    /// AdamW numerical stability epsilon.
+    pub eps: f32,
+    /// LoRA+ B-matrix learning-rate multiplier (`1.0` = standard LoRA, `4.0` = LoRA+).
+    pub lora_plus_b_lr_ratio: f32,
+    /// Enable 8-bit block-quantized AdamW (`3.94x` smaller optimizer state).
+    pub optimizer_8bit: bool,
+    /// Deterministic PRNG seed for Kaiming-uniform `A` initialization.
+    pub seed: u64,
+    /// Apple CCE sequence chunk size (default `128`).
+    pub cce_chunk_s: usize,
+    /// Apple CCE vocabulary tile width (default `4096`; `128 * 4096 * 2 B = 1.00 MiB`).
+    pub cce_chunk_v: usize,
+    /// Optional NEFTune uniform embedding noise magnitude `alpha` (`0.0` disables; typical value
+    /// `5.0` improves small-dataset SFT generalization with zero extra VRAM).
+    #[serde(default)]
+    pub neftune_noise_alpha: f32,
+}
+
+impl Default for CausalLoraConfig {
+    fn default() -> Self {
+        Self {
+            rank: 16,
+            alpha: 32.0,
+            targets: LoraTarget::all(),
+            layer_range: None,
+            weight_decay: 0.01,
+            grad_clip_norm: 1.0,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            lora_plus_b_lr_ratio: 1.0,
+            optimizer_8bit: false,
+            seed: 42,
+            cce_chunk_s: 128,
+            cce_chunk_v: 4096,
+            neftune_noise_alpha: 0.0,
+        }
+    }
+}
+
+impl CausalLoraConfig {
+    /// Scaling factor `alpha / rank`.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn scale(&self) -> f32 {
+        self.alpha / (self.rank as f32)
+    }
+
+    /// Validates configuration against model layer count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LmTrainError::Config`] on invalid parameters.
+    pub fn validate(&self, num_layers: usize) -> Result<()> {
+        if self.rank == 0 || self.rank > 1024 {
+            return Err(LmTrainError::Config(format!(
+                "rank must be in 1..=1024, got {}",
+                self.rank
+            )));
+        }
+        if !self.alpha.is_finite() || self.alpha <= 0.0 {
+            return Err(LmTrainError::Config(format!(
+                "alpha must be finite and > 0, got {}",
+                self.alpha
+            )));
+        }
+        if !self.neftune_noise_alpha.is_finite() || self.neftune_noise_alpha < 0.0 {
+            return Err(LmTrainError::Config(format!(
+                "neftune_noise_alpha must be finite and >= 0, got {}",
+                self.neftune_noise_alpha
+            )));
+        }
+        if self.targets.is_empty() {
+            return Err(LmTrainError::Config(
+                "targets must contain at least one LoraTarget".to_owned(),
+            ));
+        }
+        if !self.lora_plus_b_lr_ratio.is_finite() || self.lora_plus_b_lr_ratio <= 0.0 {
+            return Err(LmTrainError::Config(format!(
+                "lora_plus_b_lr_ratio must be finite and > 0, got {}",
+                self.lora_plus_b_lr_ratio
+            )));
+        }
+        if let Some((start, end)) = self.layer_range
+            && (start >= end || end > num_layers)
+        {
+            return Err(LmTrainError::Config(format!(
+                "invalid layer_range ({start}, {end}) for num_layers={num_layers}"
+            )));
+        }
+        if self.cce_chunk_s == 0 || self.cce_chunk_v == 0 {
+            return Err(LmTrainError::Config(
+                "cce_chunk_s and cce_chunk_v must be >= 1".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Forward-only log-probability evaluation result for one [`CausalExample`].
+#[derive(Debug, Clone)]
+pub struct CausalForwardOutput {
+    /// Per-position target log-probabilities `log p(targets[t] | x[..=t])` (`0.0` at masked
+    /// `CCE_IGNORE_INDEX` positions).
+    pub logprobs: Vec<f32>,
+    /// Mean negative log-likelihood across supervised positions.
+    pub mean_nll: f64,
+    /// Number of supervised (non-masked) tokens.
+    pub supervised_tokens: usize,
+}
+
+/// Diagnostics returned by [`CausalLoraTrainer::forward_backward_sft`] or
+/// [`CausalLoraTrainer::forward_backward_linear`].
+#[derive(Debug, Clone)]
+pub struct CausalStepStats {
+    /// Sum of per-token losses returned by Apple CCE.
+    pub total_loss: f64,
+    /// Mean NLL across supervised tokens (`-mean(logprob)`).
+    pub mean_nll: f64,
+    /// Number of supervised tokens in this sequence.
+    pub supervised_tokens: usize,
+    /// Per-position target log-probabilities from the forward pass.
+    pub logprobs: Vec<f32>,
+}
+
+/// Diagnostics returned by [`CausalLoraTrainer::optim_step`].
+#[derive(Debug, Clone, Copy)]
+pub struct OptimStepStats {
+    /// Completed optimizer step count.
+    pub step: u64,
+    /// Learning rate applied to `A` matrices (`B` receives `lr * lora_plus_b_lr_ratio`).
+    pub lr: f32,
+    /// Global pre-clip L2 gradient norm.
+    pub grad_norm: f32,
+    /// Applied gradient scaling factor (`<= 1.0` when clipped).
+    pub grad_scale: f32,
+}
+
+/// Lightweight host-memory snapshot of all LoRA `(A, B)` weights (for reference scoring,
+/// multi-branch comparison, or rollback without extra GPU VRAM).
+#[derive(Debug, Clone)]
+pub struct LoraAdapterSnapshot {
+    /// Optimizer step at snapshot time.
+    pub step: u64,
+    /// Map from `"layers.{l}.{sub}"` -> `(a_f32, b_f32)`.
+    pub weights: BTreeMap<String, (Vec<f32>, Vec<f32>)>,
+}
+
+pub(crate) enum AdamState<B: Backend> {
+    Fp32 {
+        m: B::Buffer,
+        v: B::Buffer,
+    },
+    Q8 {
+        m_q8: B::Buffer,
+        m_abs: B::Buffer,
+        v_q8: B::Buffer,
+        v_abs: B::Buffer,
+    },
+}
+
+impl<B: Backend> AdamState<B> {
+    pub(crate) fn allocate(dev: &B, count: usize, q8: bool) -> Result<Self> {
+        if q8 {
+            let blocks = count.div_ceil(ADAMW_Q8_BLOCK_SIZE);
+            let q8_bytes = count.next_multiple_of(4);
+            Ok(Self::Q8 {
+                m_q8: dev.alloc_zeroed_buffer(q8_bytes, Placement::Device)?,
+                m_abs: dev.alloc_zeroed_buffer(blocks * 4, Placement::Device)?,
+                v_q8: dev.alloc_zeroed_buffer(q8_bytes, Placement::Device)?,
+                v_abs: dev.alloc_zeroed_buffer(blocks * 4, Placement::Device)?,
+            })
+        } else {
+            Ok(Self::Fp32 {
+                m: dev.alloc_zeroed_buffer(count * 4, Placement::Device)?,
+                v: dev.alloc_zeroed_buffer(count * 4, Placement::Device)?,
+            })
+        }
+    }
+
+    pub(crate) fn memory_bytes(&self) -> usize {
+        match self {
+            Self::Fp32 { m, v } => m.len_bytes() + v.len_bytes(),
+            Self::Q8 {
+                m_q8,
+                m_abs,
+                v_q8,
+                v_abs,
+            } => m_q8.len_bytes() + m_abs.len_bytes() + v_q8.len_bytes() + v_abs.len_bytes(),
+        }
+    }
+}
+
+pub(crate) struct LoraParam<B: Backend> {
+    pub layer: usize,
+    pub target: LoraTarget,
+    pub in_dim: usize,
+    pub out_dim: usize,
+    pub rank: usize,
+    pub a_f32: B::Buffer,
+    pub a_bf16: B::Buffer,
+    pub a_grad: B::Buffer,
+    pub(super) a_opt: AdamState<B>,
+    pub b_f32: B::Buffer,
+    pub b_bf16: B::Buffer,
+    pub b_grad: B::Buffer,
+    pub(super) b_opt: AdamState<B>,
+}
+
+impl<B: Backend> LoraParam<B> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn allocate(
+        dev: &B,
+        layer: usize,
+        target: LoraTarget,
+        in_dim: usize,
+        out_dim: usize,
+        rank: usize,
+        optimizer_8bit: bool,
+        rng: &mut SplitMix64,
+    ) -> Result<Self> {
+        let a_n = rank * in_dim;
+        let b_n = out_dim * rank;
+        // Kaiming uniform initialization for A: U(-bound, +bound), bound = sqrt(1 / in_dim)
+        #[allow(clippy::cast_precision_loss)]
+        let bound = (1.0_f64 / (in_dim as f64)).sqrt();
+        let mut a_f32_host = Vec::with_capacity(a_n);
+        let mut a_bf16_host = Vec::with_capacity(a_n);
+        for _ in 0..a_n {
+            #[allow(clippy::cast_possible_truncation)]
+            let v = ((rng.next_f64() * 2.0 - 1.0) * bound) as f32;
+            a_f32_host.push(v);
+            a_bf16_host.push(bf16::from_f32(v));
+        }
+
+        let a_f32 = dev.device_buffer_from_slice(&a_f32_host)?;
+        let a_bf16 = dev.device_buffer_from_slice(&a_bf16_host)?;
+        let a_grad = dev.alloc_zeroed_buffer(a_n * 4, Placement::Device)?;
+        let a_opt = AdamState::allocate(dev, a_n, optimizer_8bit)?;
+
+        // B initialized to exact zero -> model starts strictly identical to base weights!
+        let b_f32 = dev.alloc_zeroed_buffer(b_n * 4, Placement::Device)?;
+        let b_bf16 = dev.alloc_zeroed_buffer(b_n * 2, Placement::Device)?;
+        let b_grad = dev.alloc_zeroed_buffer(b_n * 4, Placement::Device)?;
+        let b_opt = AdamState::allocate(dev, b_n, optimizer_8bit)?;
+
+        Ok(Self {
+            layer,
+            target,
+            in_dim,
+            out_dim,
+            rank,
+            a_f32,
+            a_bf16,
+            a_grad,
+            a_opt,
+            b_f32,
+            b_bf16,
+            b_grad,
+            b_opt,
+        })
+    }
+
+    pub(super) const fn param_count(&self) -> usize {
+        self.rank * self.in_dim + self.out_dim * self.rank
+    }
+
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.a_f32.len_bytes()
+            + self.a_bf16.len_bytes()
+            + self.a_grad.len_bytes()
+            + self.a_opt.memory_bytes()
+            + self.b_f32.len_bytes()
+            + self.b_bf16.len_bytes()
+            + self.b_grad.len_bytes()
+            + self.b_opt.memory_bytes()
+    }
+
+    pub(super) fn key(&self) -> String {
+        format!("layers.{}.{}", self.layer, self.target.layer_subpath())
+    }
+}
+
+pub(crate) struct LayerLora<B: Backend> {
+    pub q: Option<LoraParam<B>>,
+    pub k: Option<LoraParam<B>>,
+    pub v: Option<LoraParam<B>>,
+    pub o: Option<LoraParam<B>>,
+    pub gate: Option<LoraParam<B>>,
+    pub up: Option<LoraParam<B>>,
+    pub down: Option<LoraParam<B>>,
+}
+
+impl<B: Backend> LayerLora<B> {
+    pub(super) fn iter(&self) -> impl Iterator<Item = &LoraParam<B>> {
+        [
+            self.q.as_ref(),
+            self.k.as_ref(),
+            self.v.as_ref(),
+            self.o.as_ref(),
+            self.gate.as_ref(),
+            self.up.as_ref(),
+            self.down.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut LoraParam<B>> {
+        [
+            self.q.as_mut(),
+            self.k.as_mut(),
+            self.v.as_mut(),
+            self.o.as_mut(),
+            self.gate.as_mut(),
+            self.up.as_mut(),
+            self.down.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    pub(crate) fn as_layer_lora_add<'a>(
+        &'a self,
+        scale: f32,
+        lora_u: &'a B::Buffer,
+        lora_delta: &'a B::Buffer,
+    ) -> LayerLoraAdd<'a, B> {
+        let to_ref = |p: &'a LoraParam<B>| LoraProjRef {
+            a_bf16: &p.a_bf16,
+            b_bf16: &p.b_bf16,
+            rank: p.rank,
+            in_dim: p.in_dim,
+            out_dim: p.out_dim,
+        };
+        LayerLoraAdd {
+            q: self.q.as_ref().map(to_ref),
+            k: self.k.as_ref().map(to_ref),
+            v: self.v.as_ref().map(to_ref),
+            o: self.o.as_ref().map(to_ref),
+            gate: self.gate.as_ref().map(to_ref),
+            up: self.up.as_ref().map(to_ref),
+            down: self.down.as_ref().map(to_ref),
+            scale,
+            lora_u,
+            lora_delta,
+        }
+    }
+}
+
+pub(crate) struct RopeCache<B: Backend> {
+    pub max_seq: usize,
+    pub cos: B::Buffer,
+    pub sin: B::Buffer,
+}
+
+impl<B: Backend> RopeCache<B> {
+    pub(crate) fn build(dev: &B, cfg: &CausalLmConfig, max_seq: usize) -> Result<Self> {
+        let half_d = cfg.head_dim / 2;
+        let mut cos = vec![0.0_f32; max_seq * half_d];
+        let mut sin = vec![0.0_f32; max_seq * half_d];
+        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+        for pos in 0..max_seq {
+            for i in 0..half_d {
+                let exp = (2 * i) as f64 / (cfg.head_dim as f64);
+                let freq = 1.0_f64 / cfg.rope_theta.powf(exp);
+                let ang = (pos as f64) * freq;
+                cos[pos * half_d + i] = ang.cos() as f32;
+                sin[pos * half_d + i] = ang.sin() as f32;
+            }
+        }
+        Ok(Self {
+            max_seq,
+            cos: dev.device_buffer_from_slice(&cos)?,
+            sin: dev.device_buffer_from_slice(&sin)?,
+        })
+    }
+
+    pub(crate) fn ensure_capacity(
+        &mut self,
+        dev: &B,
+        cfg: &CausalLmConfig,
+        needed: usize,
+    ) -> Result<()> {
+        if needed > self.max_seq {
+            let next = needed.next_power_of_two().max(512);
+            *self = Self::build(dev, cfg, next)?;
+        }
+        Ok(())
+    }
+}
+
+/// Byte-aligned contiguous token range of one sequence inside a packed varlen micro-batch.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PackedSeq {
+    pub(crate) offset: usize,
+    pub(crate) len: usize,
+}
+
+/// Static GPU activation workspace sized to `max_seq` (reused across all layers & steps).
+pub(crate) struct TrainScratch<B: Backend> {
+    pub(super) max_seq: usize,
+    pub(super) layer_inputs: Vec<B::Buffer>,
+    pub(super) pre_final_hidden: B::Buffer,
+    pub(super) final_hidden: B::Buffer,
+    pub(super) x_norm: B::Buffer,
+    pub(super) q_raw: B::Buffer,
+    pub(super) q_normed: B::Buffer,
+    pub(super) q_rot: B::Buffer,
+    pub(super) k_raw: B::Buffer,
+    pub(super) k_normed: B::Buffer,
+    pub(super) k_rot: B::Buffer,
+    pub(super) v: B::Buffer,
+    pub(super) attn_out: B::Buffer,
+    pub(super) lse: B::Buffer,
+    pub(super) sdpa_delta: B::Buffer,
+    pub(super) o_out: B::Buffer,
+    pub(super) h_mid: B::Buffer,
+    pub(super) mlp_norm: B::Buffer,
+    pub(super) gate: B::Buffer,
+    pub(super) up: B::Buffer,
+    pub(super) mlp_act: B::Buffer,
+    pub(super) down_out: B::Buffer,
+    // Backward workspace
+    pub(super) dh: B::Buffer,
+    pub(super) d_final: B::Buffer,
+    pub(super) d_mlp_act: B::Buffer,
+    pub(super) d_gate: B::Buffer,
+    pub(super) d_up: B::Buffer,
+    pub(super) d_mlp_norm: B::Buffer,
+    pub(super) d_attn_out: B::Buffer,
+    pub(super) d_qr: B::Buffer,
+    pub(super) d_kr_f32: B::Buffer,
+    pub(super) d_v_f32: B::Buffer,
+    pub(super) d_kr_bf16: B::Buffer,
+    pub(super) d_v_bf16: B::Buffer,
+    pub(super) d_qn: B::Buffer,
+    pub(super) d_kn: B::Buffer,
+    pub(super) d_q: B::Buffer,
+    pub(super) d_k: B::Buffer,
+    pub(super) d_x_norm: B::Buffer,
+    // LoRA temporary buffers
+    pub(crate) lora_u: B::Buffer,
+    pub(super) lora_du: B::Buffer,
+    pub(crate) lora_delta: B::Buffer,
+    // Per-token loss & logprob host-readable buffers
+    pub(super) loss_host: B::Buffer,
+    pub(super) logprob_host: B::Buffer,
+    // Global grad norm partial accumulator
+    pub(super) norm_partial: B::Buffer,
+}
+
+impl<B: Backend> TrainScratch<B> {
+    pub(super) fn allocate(
+        dev: &B,
+        cfg: &CausalLmConfig,
+        rank: usize,
+        max_seq: usize,
+    ) -> Result<Self> {
+        let s = max_seq.max(16);
+        let d = cfg.hidden_size;
+        let q_dim = cfg.q_dim();
+        let kv_dim = cfg.kv_dim();
+        let inter = cfg.intermediate_size;
+        let max_proj = d.max(q_dim).max(kv_dim).max(inter);
+
+        let mut layer_inputs = Vec::with_capacity(cfg.num_hidden_layers);
+        for _ in 0..cfg.num_hidden_layers {
+            layer_inputs.push(dev.alloc_buffer(s * d * 2, Placement::Device)?);
+        }
+        Ok(Self {
+            max_seq: s,
+            layer_inputs,
+            pre_final_hidden: dev.alloc_buffer(s * d * 2, Placement::Device)?,
+            final_hidden: dev.alloc_buffer(s * d * 2, Placement::Device)?,
+            x_norm: dev.alloc_buffer(s * d * 2, Placement::Device)?,
+            q_raw: dev.alloc_buffer(s * q_dim * 2, Placement::Device)?,
+            q_normed: dev.alloc_buffer(s * q_dim * 2, Placement::Device)?,
+            q_rot: dev.alloc_buffer(s * q_dim * 2, Placement::Device)?,
+            k_raw: dev.alloc_buffer(s * kv_dim * 2, Placement::Device)?,
+            k_normed: dev.alloc_buffer(s * kv_dim * 2, Placement::Device)?,
+            k_rot: dev.alloc_buffer(s * kv_dim * 2, Placement::Device)?,
+            v: dev.alloc_buffer(s * kv_dim * 2, Placement::Device)?,
+            attn_out: dev.alloc_buffer(s * q_dim * 2, Placement::Device)?,
+            lse: dev.alloc_buffer(s * cfg.num_attention_heads * 4, Placement::Device)?,
+            sdpa_delta: dev.alloc_buffer(s * cfg.num_attention_heads * 4, Placement::Device)?,
+            o_out: dev.alloc_buffer(s * d * 2, Placement::Device)?,
+            h_mid: dev.alloc_buffer(s * d * 2, Placement::Device)?,
+            mlp_norm: dev.alloc_buffer(s * d * 2, Placement::Device)?,
+            gate: dev.alloc_buffer(s * inter * 2, Placement::Device)?,
+            up: dev.alloc_buffer(s * inter * 2, Placement::Device)?,
+            mlp_act: dev.alloc_buffer(s * inter * 2, Placement::Device)?,
+            down_out: dev.alloc_buffer(s * d * 2, Placement::Device)?,
+            dh: dev.alloc_buffer(s * d * 2, Placement::Device)?,
+            d_final: dev.alloc_buffer(s * d * 2, Placement::Device)?,
+            d_mlp_act: dev.alloc_buffer(s * inter * 2, Placement::Device)?,
+            d_gate: dev.alloc_buffer(s * inter * 2, Placement::Device)?,
+            d_up: dev.alloc_buffer(s * inter * 2, Placement::Device)?,
+            d_mlp_norm: dev.alloc_buffer(s * d * 2, Placement::Device)?,
+            d_attn_out: dev.alloc_buffer(s * q_dim * 2, Placement::Device)?,
+            d_qr: dev.alloc_buffer(s * q_dim * 2, Placement::Device)?,
+            d_kr_f32: dev.alloc_buffer(s * kv_dim * 4, Placement::Device)?,
+            d_v_f32: dev.alloc_buffer(s * kv_dim * 4, Placement::Device)?,
+            d_kr_bf16: dev.alloc_buffer(s * kv_dim * 2, Placement::Device)?,
+            d_v_bf16: dev.alloc_buffer(s * kv_dim * 2, Placement::Device)?,
+            d_qn: dev.alloc_buffer(s * q_dim * 2, Placement::Device)?,
+            d_kn: dev.alloc_buffer(s * kv_dim * 2, Placement::Device)?,
+            d_q: dev.alloc_buffer(s * q_dim * 2, Placement::Device)?,
+            d_k: dev.alloc_buffer(s * kv_dim * 2, Placement::Device)?,
+            d_x_norm: dev.alloc_buffer(s * d * 2, Placement::Device)?,
+            lora_u: dev.alloc_buffer(s * rank * 2, Placement::Device)?,
+            lora_du: dev.alloc_buffer(s * rank * 2, Placement::Device)?,
+            lora_delta: dev.alloc_buffer(s * max_proj * 2, Placement::Device)?,
+            loss_host: dev.alloc_buffer(s * 4, Placement::Host)?,
+            logprob_host: dev.alloc_buffer(s * 4, Placement::Host)?,
+            norm_partial: dev.alloc_buffer(
+                (cfg.num_hidden_layers * 14 * 64).max(4096) * 4,
+                Placement::Host,
+            )?,
+        })
+    }
+
+    pub(super) fn ensure_capacity(
+        &mut self,
+        dev: &B,
+        cfg: &CausalLmConfig,
+        rank: usize,
+        needed: usize,
+    ) -> Result<()> {
+        if needed > self.max_seq {
+            let next = needed.next_power_of_two().max(64);
+            *self = Self::allocate(dev, cfg, rank, next)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn memory_bytes(&self) -> usize {
+        let li: usize = self.layer_inputs.iter().map(DeviceBuffer::len_bytes).sum();
+        li + self.pre_final_hidden.len_bytes()
+            + self.final_hidden.len_bytes()
+            + self.x_norm.len_bytes()
+            + self.q_raw.len_bytes()
+            + self.q_normed.len_bytes()
+            + self.q_rot.len_bytes()
+            + self.k_raw.len_bytes()
+            + self.k_normed.len_bytes()
+            + self.k_rot.len_bytes()
+            + self.v.len_bytes()
+            + self.attn_out.len_bytes()
+            + self.lse.len_bytes()
+            + self.sdpa_delta.len_bytes()
+            + self.o_out.len_bytes()
+            + self.h_mid.len_bytes()
+            + self.mlp_norm.len_bytes()
+            + self.gate.len_bytes()
+            + self.up.len_bytes()
+            + self.mlp_act.len_bytes()
+            + self.down_out.len_bytes()
+            + self.dh.len_bytes()
+            + self.d_final.len_bytes()
+            + self.d_mlp_act.len_bytes()
+            + self.d_gate.len_bytes()
+            + self.d_up.len_bytes()
+            + self.d_mlp_norm.len_bytes()
+            + self.d_attn_out.len_bytes()
+            + self.d_qr.len_bytes()
+            + self.d_kr_f32.len_bytes()
+            + self.d_v_f32.len_bytes()
+            + self.d_kr_bf16.len_bytes()
+            + self.d_v_bf16.len_bytes()
+            + self.d_qn.len_bytes()
+            + self.d_kn.len_bytes()
+            + self.d_q.len_bytes()
+            + self.d_k.len_bytes()
+            + self.d_x_norm.len_bytes()
+            + self.lora_u.len_bytes()
+            + self.lora_du.len_bytes()
+            + self.lora_delta.len_bytes()
+            + self.loss_host.len_bytes()
+            + self.logprob_host.len_bytes()
+            + self.norm_partial.len_bytes()
+    }
+}
+
+pub(crate) fn validate_causal_example(ex: &CausalExample) -> Result<()> {
+    if ex.input_ids.len() < 2 {
+        return Err(LmTrainError::InvalidInput(
+            "CausalExample must have seq_len >= 2".to_owned(),
+        ));
+    }
+    if ex.input_ids.len() != ex.targets.len() {
+        return Err(LmTrainError::InvalidInput(format!(
+            "CausalExample input_ids len ({}) != targets len ({})",
+            ex.input_ids.len(),
+            ex.targets.len()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn read_f32_host<B: Backend>(buf: &B::Buffer, count: usize) -> Result<Vec<f32>> {
+    let bytes = buf.as_bytes()?;
+    if bytes.len() < count * 4 {
+        return Err(LmTrainError::Config(format!(
+            "host f32 buffer too small ({} < {})",
+            bytes.len(),
+            count * 4
+        )));
+    }
+    Ok(bytes[..count * 4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| f32::from_le_bytes(b))
+        .collect())
+}
+
+/// Deterministic SplitMix64 PRNG.
+#[derive(Debug, Clone)]
+pub struct SplitMix64(u64);
+
+impl SplitMix64 {
+    /// Creates a PRNG seeded with `seed`.
+    #[must_use]
+    pub const fn new(seed: u64) -> Self {
+        Self(seed ^ 0x9E37_79B9_7F4A_7C15)
+    }
+
+    /// Current internal state (persisted in [`TrainingResumeMeta::rng_state`]).
+    #[must_use]
+    pub const fn state(&self) -> u64 {
+        self.0
+    }
+
+    /// Restores from a persisted internal state.
+    #[must_use]
+    pub const fn from_state(state: u64) -> Self {
+        Self(state)
+    }
+
+    /// Next pseudo-random `u64`.
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Next uniform float in `[0, 1)`.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64))
+    }
+
+    /// Deterministic Fisher-Yates shuffle.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn shuffle<T>(&mut self, slice: &mut [T]) {
+        for i in (1..slice.len()).rev() {
+            let j = (self.next_u64() as usize) % (i + 1);
+            slice.swap(i, j);
+        }
+    }
+}
