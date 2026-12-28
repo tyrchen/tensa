@@ -523,6 +523,7 @@ pub struct SharedTrainOps<B: Backend> {
     rope_bwd_bf16: B::Kernel,
     geglu_split_bwd_bf16: B::Kernel,
     swiglu_split_bwd_bf16: B::Kernel,
+    swiglu_split_bwd_vec4_bf16: Option<B::Kernel>,
     sdpa_bwd_dq_lse_bf16: B::Kernel,
     sdpa_bwd_dq_lse_bf16_vec4: Option<B::Kernel>,
     sdpa_bwd_dq_lse_nax_bf16: Option<B::Kernel>,
@@ -662,6 +663,7 @@ impl<B: Backend> SharedTrainOps<B> {
             rope_bwd_bf16: library.kernel("rope_bwd_bf16")?,
             geglu_split_bwd_bf16: library.kernel("geglu_split_bwd_bf16")?,
             swiglu_split_bwd_bf16: library.kernel("swiglu_split_bwd_bf16")?,
+            swiglu_split_bwd_vec4_bf16: library.kernel("swiglu_split_bwd_vec4_bf16").ok(),
             sdpa_bwd_dq_lse_bf16: library.kernel("sdpa_bwd_dq_lse_bf16")?,
             sdpa_bwd_dq_lse_bf16_vec4: library.kernel("sdpa_bwd_dq_lse_bf16_vec4").ok(),
             sdpa_bwd_dq_lse_nax_bf16: use_train_matrix_units
@@ -1222,6 +1224,17 @@ impl<B: Backend> SharedTrainOps<B> {
             _pad0: 0,
             _pad1: 0,
         };
+        if inter.is_multiple_of(4)
+            && let Some(vec4) = &self.swiglu_split_bwd_vec4_bf16
+        {
+            let inter4 = inter / 4;
+            enc.set_kernel(vec4)?;
+            enc.set_buffer(0, gate_up)?;
+            enc.set_buffer(1, dy)?;
+            enc.set_buffer(2, d_gate_up)?;
+            enc.set_bytes(3, &params)?;
+            return enc.dispatch_threads((inter4, m, 1), (inter4.min(256), 1, 1));
+        }
         enc.set_kernel(&self.swiglu_split_bwd_bf16)?;
         enc.set_buffer(0, gate_up)?;
         enc.set_buffer(1, dy)?;

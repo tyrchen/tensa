@@ -41,7 +41,7 @@ static __device__ __forceinline__ uint distill_f32_order_key(float v) {
     return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
 }
 
-TENSA_KERNEL distill_kl_lse_update_bf16(
+TENSA_KERNEL_BOUNDS(256, 4) distill_kl_lse_update_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* z_tile,
     const uint* teacher_ids,
@@ -210,23 +210,23 @@ TENSA_KERNEL distill_kl_loss_finalize_f32(
     loss_out[r] = rw * loss_t_mult * (mass * lse + kl_acc[r]);
 }
 
-TENSA_KERNEL distill_kl_dlogits_tile_bf16(
+TENSA_KERNEL_BOUNDS(256, 4) distill_kl_dlogits_tile_bf16(
     TENSA_GRID_PARAM,
-    bf16_t* z_tile,
-    const float* lse,
-    const float* mass_acc,
-    const uint* teacher_ids,
-    const float* teacher_probs,
-    const float* subspace_weights,
-    const float* row_weights,
+    bf16_t* __restrict__ z_tile,
+    const float* __restrict__ lse,
+    const float* __restrict__ mass_acc,
+    const uint* __restrict__ teacher_ids,
+    const float* __restrict__ teacher_probs,
+    const float* __restrict__ subspace_weights,
+    const float* __restrict__ row_weights,
     const DistillKlTileParams p
 ) {
     const uint r = threadgroup_position_in_grid().y;
     if (r >= p.rows) return;
     const uint tid = thread_index_in_threadgroup();
     const ulong base = static_cast<ulong>(r) * p.chunk_v;
-    const float rw = row_weights[r];
-    const float mass = mass_acc[r];
+    const float rw = __ldg(row_weights + r);
+    const float mass = __ldg(mass_acc + r);
     if (rw == 0.0f || mass <= 0.0f) {
         for (uint j = tid; j < p.chunk_v; j += 256u) {
             z_tile[base + j] = f32_to_bf16(0.0f);
@@ -234,34 +234,70 @@ TENSA_KERNEL distill_kl_dlogits_tile_bf16(
         return;
     }
 
+    __shared__ uint sh_raw_col[DISTILL_MAX_TOP_K_CU];
+    __shared__ float sh_raw_wpt[DISTILL_MAX_TOP_K_CU];
+    __shared__ uint sh_warp_mask[4];
     __shared__ uint sh_col[DISTILL_MAX_TOP_K_CU];
     __shared__ float sh_wpt[DISTILL_MAX_TOP_K_CU];
     __shared__ float sh_zraw[DISTILL_MAX_TOP_K_CU];
     __shared__ uint sh_cnt;
 
+    // Parallel ballot-filtered Top-K hit discovery: all `tid < k_lim` lanes check tile membership
+    // concurrently, eliminating 64-128 serial global loads on `tid == 0` when 97%+ miss this tile.
+    const uint k_lim = (p.top_k < DISTILL_MAX_TOP_K_CU) ? p.top_k : DISTILL_MAX_TOP_K_CU;
+    const ulong t_base = static_cast<ulong>(r) * p.top_k;
+    bool is_hit = false;
+    uint hit_col = 0u;
+    float hit_wpt = 0.0f;
+    if (tid < k_lim) {
+        const uint id = __ldg(teacher_ids + t_base + tid);
+        if (id != 0xFFFFFFFFu && id >= p.v_offset && id < p.v_offset + p.chunk_v) {
+            const float pt = __ldg(teacher_probs + t_base + tid);
+            if (pt > 0.0f) {
+                const float sw = (p.has_subspace_weights != 0u) ? __ldg(subspace_weights + id) : 1.0f;
+                is_hit = true;
+                hit_col = id - p.v_offset;
+                hit_wpt = sw * pt;
+            }
+        }
+    }
+    const uint warp_id = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint hit_mask = __ballot_sync(TENSA_FULL_MASK, is_hit);
+    if (warp_id < 4u) {
+        if (is_hit) {
+            sh_raw_col[tid] = hit_col;
+            sh_raw_wpt[tid] = hit_wpt;
+        }
+        if (lane == 0u) {
+            sh_warp_mask[warp_id] = hit_mask;
+        }
+    }
+    __syncthreads();
+
     if (tid == 0u) {
+        const uint any_mask = sh_warp_mask[0] | sh_warp_mask[1] | sh_warp_mask[2] | sh_warp_mask[3];
         uint cnt = 0u;
-        const ulong t_base = static_cast<ulong>(r) * p.top_k;
-        const uint k_lim = (p.top_k < DISTILL_MAX_TOP_K_CU) ? p.top_k : DISTILL_MAX_TOP_K_CU;
-        for (uint m = 0u; m < k_lim; ++m) {
-            const uint id = __ldg(teacher_ids + t_base + m);
-            if (id != 0xFFFFFFFFu && id >= p.v_offset && id < p.v_offset + p.chunk_v) {
-                const float pt = __ldg(teacher_probs + t_base + m);
-                if (pt > 0.0f) {
-                    const float sw = (p.has_subspace_weights != 0u) ? __ldg(subspace_weights + id) : 1.0f;
-                    const uint col = id - p.v_offset;
-                    // Merge duplicate mapped columns in-place so post-pass writes are exact & race-free.
+        if (any_mask != 0u) {
+            for (uint w = 0u; w < 4u; ++w) {
+                uint m = sh_warp_mask[w];
+                while (m != 0u) {
+                    const uint b = static_cast<uint>(__ffs(static_cast<int>(m)) - 1);
+                    m &= (m - 1u);
+                    const uint idx = (w << 5) | b;
+                    const uint col = sh_raw_col[idx];
+                    const float wpt = sh_raw_wpt[idx];
                     bool merged = false;
                     for (uint prev = 0u; prev < cnt; ++prev) {
                         if (sh_col[prev] == col) {
-                            sh_wpt[prev] += sw * pt;
+                            sh_wpt[prev] += wpt;
                             merged = true;
                             break;
                         }
                     }
                     if (!merged) {
                         sh_col[cnt] = col;
-                        sh_wpt[cnt] = sw * pt;
+                        sh_wpt[cnt] = wpt;
                         sh_zraw[cnt] = bf16_to_f32(z_tile[base + col]);
                         cnt += 1u;
                     }
@@ -275,15 +311,38 @@ TENSA_KERNEL distill_kl_dlogits_tile_bf16(
     const uint cnt = sh_cnt;
     const float inv_t = 1.0f / p.temperature;
     const float grad_t_mult = (p.scale_by_t2 != 0u) ? p.temperature : inv_t;
-    const float lse_r = lse[r];
+    const float lse_r = __ldg(lse + r);
     const float scale_rw = rw * grad_t_mult;
     const float scale_mass = scale_rw * mass;
 
-    // Always execute the full-bandwidth 64-bit `uint2` vectorized sweep for the entire tile,
+    // Full-bandwidth 128-bit `uint4` (8 BF16s/thread) or 64-bit `uint2` sweep across the tile,
     // then patch only the `cnt <= 128` sparse teacher hits using their cached exact `sh_zraw`.
+    const bool vec8 = ((p.chunk_v & 7u) == 0u)
+        && ((reinterpret_cast<unsigned long long>(z_tile + base) & 15ull) == 0ull);
     const bool vec4 = ((p.chunk_v & 3u) == 0u)
         && ((reinterpret_cast<unsigned long long>(z_tile + base) & 7ull) == 0ull);
-    if (vec4 && p.softcap <= 0.0f) {
+    if (vec8 && p.softcap <= 0.0f) {
+        const uint cv8 = p.chunk_v >> 3;
+        uint4* z8 = reinterpret_cast<uint4*>(z_tile + base);
+        auto pack2 = [&](uint u) -> uint {
+            float d0 = scale_mass * __expf(bf16_to_f32(static_cast<ushort>(u & 0xFFFFu)) * inv_t - lse_r);
+            float d1 = scale_mass * __expf(bf16_to_f32(static_cast<ushort>(u >> 16)) * inv_t - lse_r);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            return tensa_f32x2_to_bf16x2(d0, d1);
+#else
+            return tensa_pack_bf16x2(f32_to_bf16(d0), f32_to_bf16(d1));
+#endif
+        };
+        for (uint j = tid; j < cv8; j += 256u) {
+            uint4 pk = z8[j];
+            uint4 out;
+            out.x = pack2(pk.x);
+            out.y = pack2(pk.y);
+            out.z = pack2(pk.z);
+            out.w = pack2(pk.w);
+            z8[j] = out;
+        }
+    } else if (vec4 && p.softcap <= 0.0f) {
         const uint cv4 = p.chunk_v >> 2;
         uint2* z4 = reinterpret_cast<uint2*>(z_tile + base);
         for (uint j = tid; j < cv4; j += 256u) {

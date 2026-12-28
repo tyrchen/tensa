@@ -498,6 +498,59 @@ TENSA_KERNEL_BOUNDS(256, 4) swiglu_split_bwd_bf16(
     d_gate_up[row2 + p.inter + i] = f32_to_bf16(dyv * silu_val);
 }
 
+// 64-bit `uint2` (4 BF16s/thread) vectorized split SwiGLU backward for CUDA training.
+TENSA_KERNEL_BOUNDS(256, 4) swiglu_split_bwd_vec4_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ gate_up,
+    const bf16_t* __restrict__ dy,
+    bf16_t* __restrict__ d_gate_up,
+    const GatedSplitBwdParams p
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint c4 = gid.x;
+    const uint m = gid.y;
+    const uint inter4 = p.inter >> 2;
+    if (c4 >= inter4 || m >= p.m) return;
+
+    const ulong row2 = static_cast<ulong>(m) * static_cast<ulong>(p.inter * 2u);
+    const ulong dy_row = static_cast<ulong>(m) * static_cast<ulong>(p.inter);
+    const uint2 gpk = __ldg(reinterpret_cast<const uint2*>(gate_up + row2) + c4);
+    const uint2 upk = __ldg(reinterpret_cast<const uint2*>(gate_up + row2 + p.inter) + c4);
+    const uint2 dpk = __ldg(reinterpret_cast<const uint2*>(dy + dy_row) + c4);
+
+    auto calc = [](ushort gb, ushort ub, ushort db, float& dg_out, float& du_out) {
+        const float g = bf16_to_f32(gb);
+        const float u = bf16_to_f32(ub);
+        const float dv = bf16_to_f32(db);
+        const float sig = (g >= -80.0f) ? (1.0f / (1.0f + __expf(-g))) : 0.0f;
+        const float silu_val = g * sig;
+        const float silu_grad = sig * (1.0f + g * (1.0f - sig));
+        dg_out = dv * u * silu_grad;
+        du_out = dv * silu_val;
+    };
+
+    float dg0, du0, dg1, du1, dg2, du2, dg3, du3;
+    calc(static_cast<ushort>(gpk.x & 0xFFFFu), static_cast<ushort>(upk.x & 0xFFFFu), static_cast<ushort>(dpk.x & 0xFFFFu), dg0, du0);
+    calc(static_cast<ushort>(gpk.x >> 16),     static_cast<ushort>(upk.x >> 16),     static_cast<ushort>(dpk.x >> 16),     dg1, du1);
+    calc(static_cast<ushort>(gpk.y & 0xFFFFu), static_cast<ushort>(upk.y & 0xFFFFu), static_cast<ushort>(dpk.y & 0xFFFFu), dg2, du2);
+    calc(static_cast<ushort>(gpk.y >> 16),     static_cast<ushort>(upk.y >> 16),     static_cast<ushort>(dpk.y >> 16),     dg3, du3);
+
+    uint2 dg_res, du_res;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    dg_res.x = tensa_f32x2_to_bf16x2(dg0, dg1);
+    dg_res.y = tensa_f32x2_to_bf16x2(dg2, dg3);
+    du_res.x = tensa_f32x2_to_bf16x2(du0, du1);
+    du_res.y = tensa_f32x2_to_bf16x2(du2, du3);
+#else
+    dg_res.x = tensa_pack_bf16x2(f32_to_bf16(dg0), f32_to_bf16(dg1));
+    dg_res.y = tensa_pack_bf16x2(f32_to_bf16(dg2), f32_to_bf16(dg3));
+    du_res.x = tensa_pack_bf16x2(f32_to_bf16(du0), f32_to_bf16(du1));
+    du_res.y = tensa_pack_bf16x2(f32_to_bf16(du2), f32_to_bf16(du3));
+#endif
+    reinterpret_cast<uint2*>(d_gate_up + row2)[c4] = dg_res;
+    reinterpret_cast<uint2*>(d_gate_up + row2 + p.inter)[c4] = du_res;
+}
+
 // ============================================================================
 // 5. Two-Pass Atomic-Free FP32-Accumulated SDPA Backward
 // ============================================================================
@@ -3839,8 +3892,8 @@ static __device__ __forceinline__ void train_sdpa_bwd_dq_fa2_impl(
     const uint2 kr0 = (gr0 < p.q_len) ? tensa_sdpa_k_range(gr0, p) : make_uint2(0u, 0u);
     const uint2 kr1 = (gr1 < p.q_len) ? tensa_sdpa_k_range(gr1, p) : make_uint2(0u, 0u);
 
-    __shared__ __align__(16) ushort sK[BK * D_PAD];
-    __shared__ __align__(16) ushort sV[BK * D_PAD];
+    __shared__ __align__(16) ushort sK[2][BK * D_PAD];
+    __shared__ __align__(16) ushort sV[2][BK * D_PAD];
     const bool vec8_kv = ((hd & 7u) == 0u)
         && ((kv_inner & 7ull) == 0ull)
         && ((reinterpret_cast<size_t>(k + kv_head_off) & 15u) == 0u)
@@ -3859,7 +3912,7 @@ static __device__ __forceinline__ void train_sdpa_bwd_dq_fa2_impl(
         float l1 = 0.0f;
         for (uint k0 = k_begin; k0 < k_hi_blk; k0 += BK) {
             train_fa2_load_tile_async<BK, MAX_D, D_PAD, 128u>(
-                sK, k + kv_head_off, k0, k_hi_blk, hd, kv_inner, tid, vec8_kv);
+                sK[0], k + kv_head_off, k0, k_hi_blk, hd, kv_inner, tid, vec8_kv);
             tensa_cp_async_commit();
             tensa_cp_async_wait<0>();
             __syncthreads();
@@ -3875,7 +3928,7 @@ static __device__ __forceinline__ void train_sdpa_bwd_dq_fa2_impl(
 #pragma unroll
                 for (uint ni = 0u; ni < N_TILES; ++ni) {
                     uint kb[2];
-                    tensa_ldmatrix_x2(kb, sK + (ni * 8u + ldm_r8) * D_PAD + k_col);
+                    tensa_ldmatrix_x2(kb, sK[0] + (ni * 8u + ldm_r8) * D_PAD + k_col);
                     tensa_mma_m16n8k16_bf16(s_acc[ni], q_frag[dk], kb, s_acc[ni]);
                 }
             }
@@ -3943,13 +3996,21 @@ static __device__ __forceinline__ void train_sdpa_bwd_dq_fa2_impl(
         dq_acc[nt][0] = 0.0f; dq_acc[nt][1] = 0.0f; dq_acc[nt][2] = 0.0f; dq_acc[nt][3] = 0.0f;
     }
 
-    for (uint k0 = k_begin; k0 < k_hi_blk; k0 += BK) {
+    // Double-buffered `cp.async` pipeline over `sK[2]` / `sV[2]`: overlaps next-tile K+V DMA
+    // prefetch with `dO @ V^T`, `exp2f`, and `dS @ K`, cutting 1 `__syncthreads()` per tile.
+    if (k_begin < k_hi_blk) {
         train_fa2_load_tile_async<BK, MAX_D, D_PAD, 128u>(
-            sK, k + kv_head_off, k0, k_hi_blk, hd, kv_inner, tid, vec8_kv);
+            sK[0], k + kv_head_off, k_begin, k_hi_blk, hd, kv_inner, tid, vec8_kv);
         tensa_cp_async_commit();
         train_fa2_load_tile_async<BK, MAX_D, D_PAD, 128u>(
-            sV, v + kv_head_off, k0, k_hi_blk, hd, kv_inner, tid, vec8_kv);
+            sV[0], v + kv_head_off, k_begin, k_hi_blk, hd, kv_inner, tid, vec8_kv);
         tensa_cp_async_commit();
+    }
+
+    uint stage = 0u;
+    for (uint k0 = k_begin; k0 < k_hi_blk; k0 += BK, stage ^= 1u) {
+        const uint cur = stage;
+        const uint nxt = stage ^ 1u;
         tensa_cp_async_wait<1>();
         __syncthreads();
 
@@ -3966,19 +4027,29 @@ static __device__ __forceinline__ void train_sdpa_bwd_dq_fa2_impl(
 #pragma unroll
             for (uint ni = 0u; ni < N_TILES; ++ni) {
                 uint kb[2];
-                tensa_ldmatrix_x2(kb, sK + (ni * 8u + ldm_r8) * D_PAD + k_col);
+                tensa_ldmatrix_x2(kb, sK[cur] + (ni * 8u + ldm_r8) * D_PAD + k_col);
                 tensa_mma_m16n8k16_bf16(s_acc[ni], q_frag[dk], kb, s_acc[ni]);
             }
         }
         tensa_cp_async_wait<0>();
         __syncthreads();
+
+        // Prefetch next K & V tiles into alternate stage while computing dP, dS, and dQ.
+        if (k0 + BK < k_hi_blk) {
+            train_fa2_load_tile_async<BK, MAX_D, D_PAD, 128u>(
+                sK[nxt], k + kv_head_off, k0 + BK, k_hi_blk, hd, kv_inner, tid, vec8_kv);
+            tensa_cp_async_commit();
+            train_fa2_load_tile_async<BK, MAX_D, D_PAD, 128u>(
+                sV[nxt], v + kv_head_off, k0 + BK, k_hi_blk, hd, kv_inner, tid, vec8_kv);
+            tensa_cp_async_commit();
+        }
 #pragma unroll
         for (uint dk = 0u; dk < K_D_STEPS; ++dk) {
             const uint k_col = dk * 16u + ldm_sub * 8u;
 #pragma unroll
             for (uint ni = 0u; ni < N_TILES; ++ni) {
                 uint vb[2];
-                tensa_ldmatrix_x2(vb, sV + (ni * 8u + ldm_r8) * D_PAD + k_col);
+                tensa_ldmatrix_x2(vb, sV[cur] + (ni * 8u + ldm_r8) * D_PAD + k_col);
                 tensa_mma_m16n8k16_bf16(dp_acc[ni], do_frag[dk], vb, dp_acc[ni]);
             }
         }
@@ -4025,12 +4096,9 @@ static __device__ __forceinline__ void train_sdpa_bwd_dq_fa2_impl(
 #pragma unroll
             for (uint nt = 0u; nt < D_TILES; ++nt) {
                 uint bf[2];
-                tensa_ldmatrix_x2_trans(bf, sK + k_row * D_PAD + nt * 8u);
+                tensa_ldmatrix_x2_trans(bf, sK[cur] + k_row * D_PAD + nt * 8u);
                 tensa_mma_m16n8k16_bf16(dq_acc[nt], ds_frag[kt], bf, dq_acc[nt]);
             }
-        }
-        if (k0 + BK < k_hi_blk) {
-            __syncthreads();
         }
     }
 
