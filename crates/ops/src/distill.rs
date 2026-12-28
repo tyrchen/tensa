@@ -163,7 +163,6 @@ pub struct SharedDistillOps<B: Backend> {
     teacher_topk_tile_bf16: B::Kernel,
     teacher_topk_finalize_f32: B::Kernel,
     kl_reduce_splits_f32: Option<B::Kernel>,
-    sparse_teacher_kl_bf16: Option<B::Kernel>,
 }
 
 impl<B: Backend> fmt::Debug for SharedDistillOps<B> {
@@ -187,7 +186,6 @@ impl<B: Backend> SharedDistillOps<B> {
             teacher_topk_tile_bf16: library.kernel("distill_teacher_topk_tile_bf16")?,
             teacher_topk_finalize_f32: library.kernel("distill_teacher_topk_finalize_f32")?,
             kl_reduce_splits_f32: library.kernel("distill_kl_reduce_splits_f32").ok(),
-            sparse_teacher_kl_bf16: library.kernel("distill_sparse_teacher_kl_bf16").ok(),
         })
     }
 
@@ -351,58 +349,14 @@ impl<B: Backend> SharedDistillOps<B> {
             let grp_len = (s_total - s_grp).min(s_group_cap);
             let multi_s_chunk = grp_len > eff_cs;
 
-            // Pass 1: prefer SM80+ single-launch `BM=128, BN=128, BK=32` fused Tensor Core online
-            // LSE sweep (shared with Apple CCE, zero `z_tile` materialization, 100% SM saturation)
-            // paired with exact FP32 `distill_sparse_teacher_kl_bf16`.
-            let h_grp_p1 = hidden.slice(s_grp * d * 2, grp_len * d * 2)?;
-            let use_fused_pass1 = if let Some(k_sparse) = self.sparse_teacher_kl_bf16.as_ref()
-                && train_ops.try_encode_fused_lse_pass1(
-                    batch,
-                    B::reborrow(h_grp_p1),
-                    lm_head_w,
-                    cce_scratch,
-                    grp_len,
-                    v_total,
-                    d,
-                    params.temperature,
-                    params.softcap,
-                )? {
-                let sp = DistillKlTileParams {
-                    rows: grp_len as u32,
-                    chunk_v: d as u32,
-                    v_offset: 0,
-                    top_k: k as u32,
-                    temperature: params.temperature,
-                    softcap: params.softcap,
-                    is_first: 0,
-                    has_subspace_weights: has_subspace,
-                    scale_by_t2: scale_t2,
-                    renormalize_topk: 0,
-                    has_vocab_map: 0,
-                    vocab_map_len: v_total as u32,
-                };
-                batch.set_kernel(k_sparse)?;
-                batch.set_buffer(0, h_grp_p1)?;
-                batch.set_buffer(1, lm_head_w.view())?;
-                batch.set_buffer(2, teacher_ids.slice(s_grp * k * 4, grp_len * k * 4)?)?;
-                batch.set_buffer(3, teacher_probs.slice(s_grp * k * 4, grp_len * k * 4)?)?;
-                batch.set_buffer(4, sub_buf.view())?;
-                batch.set_buffer(5, row_weights.slice(s_grp * 4, grp_len * 4)?)?;
-                batch.set_buffer(6, distill_scratch.kl_acc.slice(0, grp_len * 4)?)?;
-                batch.set_buffer(7, distill_scratch.mass_acc.slice(0, grp_len * 4)?)?;
-                batch.set_bytes(8, &sp)?;
-                batch.dispatch_threadgroups((1, grp_len, 1), (256, 1, 1))?;
-                batch.barrier()?;
-                true
-            } else {
-                false
-            };
-
+            // Pass 1: with split-K cuBLASLt autotuning + single-pass register-cached
+            // `distill_kl_lse_update_bf16`, keep full `eff_cv` (`3968` for S=256 -> 39 tiles
+            // instead of 80 half-width tiles) on 1 stream by default. Set
+            // `TENSA_DISTILL_PASS1_STREAMS=2` to force 2-stream half-width Pass 1.
             let force_2stream = std::env::var("TENSA_DISTILL_PASS1_STREAMS")
                 .ok()
                 .is_some_and(|v| v.trim() == "2");
-            let pass1_n_streams = if !use_fused_pass1
-                && force_2stream
+            let pass1_n_streams = if force_2stream
                 && cce_scratch.is_cuda()
                 && !multi_s_chunk
                 && cap_elems >= 524_288
@@ -425,12 +379,9 @@ impl<B: Backend> SharedDistillOps<B> {
             } else {
                 0
             };
-            let use_parallel_pass1 =
-                !use_fused_pass1 && pass1_n_streams >= 2 && pass1_total_tiles >= pass1_n_streams;
+            let use_parallel_pass1 = pass1_n_streams >= 2 && pass1_total_tiles >= pass1_n_streams;
 
-            if use_fused_pass1 {
-                // Pass 1 already populated `row_max`, `row_sum`, `kl_acc`, and `mass_acc`.
-            } else if use_parallel_pass1 {
+            if use_parallel_pass1 {
                 let slot_bytes = grp_len * pass1_slot_cv * 2;
                 let h_grp = hidden.slice(s_grp * d * 2, grp_len * d * 2)?;
                 let tid_grp = teacher_ids.slice(s_grp * k * 4, grp_len * k * 4)?;
@@ -641,6 +592,22 @@ impl<B: Backend> SharedDistillOps<B> {
                     let mass_chunk = distill_scratch.mass_acc.slice(s_rel * 4, cs * 4)?;
                     let z_view = cce_scratch.z_tile().slice(0, cs * cv * 2)?;
 
+                    if use_parallel_pass1 || !single_v_tile || multi_s_chunk {
+                        train_ops.bf16_gemm_nt(
+                            batch,
+                            B::reborrow(h_chunk),
+                            B::reborrow(w_tile),
+                            None,
+                            cce_scratch.dummy_bias().view(),
+                            B::reborrow(z_view),
+                            cs,
+                            cv,
+                            d,
+                            cce_scratch.is_cuda(),
+                        )?;
+                        batch.barrier()?;
+                    }
+
                     let tp = DistillKlTileParams {
                         rows: cs as u32,
                         chunk_v: cv as u32,
@@ -655,35 +622,24 @@ impl<B: Backend> SharedDistillOps<B> {
                         has_vocab_map: 0,
                         vocab_map_len: 0,
                     };
-                    let need_recompute =
-                        use_fused_pass1 || use_parallel_pass1 || !single_v_tile || multi_s_chunk;
-                    let grad_t_mult = if params.scale_by_t2 {
-                        params.temperature
-                    } else {
-                        1.0 / params.temperature
-                    };
-                    let did_fused_p2 = need_recompute
-                        && self.kl_dlogits_sparse_sub_bf16.is_some()
-                        && train_ops.try_encode_fused_dlogits_tile(
-                            batch,
-                            B::reborrow(h_chunk),
-                            B::reborrow(w_tile),
-                            B::reborrow(lse_chunk),
-                            distill_scratch.dummy_u32.view(),
-                            B::reborrow(wt_chunk),
-                            B::reborrow(mass_chunk),
-                            B::reborrow(z_view),
-                            cce_scratch,
-                            cs,
-                            cv,
-                            v0,
-                            d,
-                            params.temperature,
-                            params.softcap,
-                            2,
-                            grad_t_mult,
-                        )?;
-                    if did_fused_p2 && let Some(k_sub) = self.kl_dlogits_sparse_sub_bf16.as_ref() {
+                    if cce_scratch.is_cuda()
+                        && params.softcap <= 0.0
+                        && cv.is_multiple_of(8)
+                        && let (Some(k_base), Some(k_sub)) = (
+                            self.kl_dlogits_base_vec8_bf16.as_ref(),
+                            self.kl_dlogits_sparse_sub_bf16.as_ref(),
+                        )
+                    {
+                        let cv8 = cv / 8;
+                        batch.set_kernel(k_base)?;
+                        batch.set_buffer(0, B::reborrow(z_view))?;
+                        batch.set_buffer(1, lse_chunk)?;
+                        batch.set_buffer(2, B::reborrow(mass_chunk))?;
+                        batch.set_buffer(3, B::reborrow(wt_chunk))?;
+                        batch.set_bytes(4, &tp)?;
+                        batch.dispatch_threads((cv8, cs, 1), (cv8.min(256), 1, 1))?;
+                        batch.barrier()?;
+
                         batch.set_kernel(k_sub)?;
                         batch.set_buffer(0, B::reborrow(z_view))?;
                         batch.set_buffer(1, mass_chunk)?;
@@ -696,63 +652,17 @@ impl<B: Backend> SharedDistillOps<B> {
                         batch.dispatch_threadgroups((1, sub_grid_y, 1), (128, 1, 1))?;
                         batch.barrier()?;
                     } else {
-                        if need_recompute {
-                            train_ops.bf16_gemm_nt(
-                                batch,
-                                B::reborrow(h_chunk),
-                                B::reborrow(w_tile),
-                                None,
-                                cce_scratch.dummy_bias().view(),
-                                B::reborrow(z_view),
-                                cs,
-                                cv,
-                                d,
-                                cce_scratch.is_cuda(),
-                            )?;
-                            batch.barrier()?;
-                        }
-                        if cce_scratch.is_cuda()
-                            && params.softcap <= 0.0
-                            && cv.is_multiple_of(8)
-                            && let (Some(k_base), Some(k_sub)) = (
-                                self.kl_dlogits_base_vec8_bf16.as_ref(),
-                                self.kl_dlogits_sparse_sub_bf16.as_ref(),
-                            )
-                        {
-                            let cv8 = cv / 8;
-                            batch.set_kernel(k_base)?;
-                            batch.set_buffer(0, B::reborrow(z_view))?;
-                            batch.set_buffer(1, lse_chunk)?;
-                            batch.set_buffer(2, B::reborrow(mass_chunk))?;
-                            batch.set_buffer(3, B::reborrow(wt_chunk))?;
-                            batch.set_bytes(4, &tp)?;
-                            batch.dispatch_threads((cv8, cs, 1), (cv8.min(256), 1, 1))?;
-                            batch.barrier()?;
-
-                            batch.set_kernel(k_sub)?;
-                            batch.set_buffer(0, B::reborrow(z_view))?;
-                            batch.set_buffer(1, mass_chunk)?;
-                            batch.set_buffer(2, tid_chunk)?;
-                            batch.set_buffer(3, tprob_chunk)?;
-                            batch.set_buffer(4, sub_buf.view())?;
-                            batch.set_buffer(5, wt_chunk)?;
-                            batch.set_bytes(6, &tp)?;
-                            let sub_grid_y = if k <= 64 { cs.div_ceil(4) } else { cs };
-                            batch.dispatch_threadgroups((1, sub_grid_y, 1), (128, 1, 1))?;
-                            batch.barrier()?;
-                        } else {
-                            batch.set_kernel(&self.kl_dlogits_tile_bf16)?;
-                            batch.set_buffer(0, B::reborrow(z_view))?;
-                            batch.set_buffer(1, lse_chunk)?;
-                            batch.set_buffer(2, mass_chunk)?;
-                            batch.set_buffer(3, tid_chunk)?;
-                            batch.set_buffer(4, tprob_chunk)?;
-                            batch.set_buffer(5, sub_buf.view())?;
-                            batch.set_buffer(6, wt_chunk)?;
-                            batch.set_bytes(7, &tp)?;
-                            batch.dispatch_threadgroups((1, cs, 1), (256, 1, 1))?;
-                            batch.barrier()?;
-                        }
+                        batch.set_kernel(&self.kl_dlogits_tile_bf16)?;
+                        batch.set_buffer(0, B::reborrow(z_view))?;
+                        batch.set_buffer(1, lse_chunk)?;
+                        batch.set_buffer(2, mass_chunk)?;
+                        batch.set_buffer(3, tid_chunk)?;
+                        batch.set_buffer(4, tprob_chunk)?;
+                        batch.set_buffer(5, sub_buf.view())?;
+                        batch.set_buffer(6, wt_chunk)?;
+                        batch.set_bytes(7, &tp)?;
+                        batch.dispatch_threadgroups((1, cs, 1), (256, 1, 1))?;
+                        batch.barrier()?;
                     }
 
                     let dh_beta = if v0 == 0 && !params.accumulate_d_hidden {
