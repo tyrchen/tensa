@@ -683,3 +683,16 @@ fn test_metal_families_ops_gradcheck_and_zero_sync() {
     dev.flush().expect("flush");
     assert_eq!(dev.allocator().stats().live_bytes, 0);
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn test_cuda_families_ops_gradcheck_and_zero_sync() {
+    use tensa_core::Backend;
+    let dev = Device::new(Arc::new(
+        tensa_cuda::CudaContext::open().expect("open cuda"),
+    ))
+    .expect("cuda dev");
+    run_families_ops_suite(&dev, "cuda");
+    dev.flush().expect("flush");
+    assert_eq!(dev.allocator().stats().live_bytes, 0);
+}

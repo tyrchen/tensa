@@ -498,3 +498,12 @@ fn test_should_pass_phase6_graph_jit_and_fp8_e2e_on_metal() {
     let dev = Device::new(Arc::new(metal)).expect("Metal device");
     run_phase6_suite(dev);
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn test_should_pass_phase6_graph_jit_and_fp8_e2e_on_cuda() {
+    use tensa_core::Backend;
+    let cuda = tensa_cuda::CudaContext::open().expect("open CUDA");
+    let dev = Device::new(Arc::new(cuda)).expect("CUDA device");
+    run_phase6_suite(dev);
+}

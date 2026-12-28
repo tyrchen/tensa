@@ -299,3 +299,81 @@ fn test_metal_zero_sync_grouped_moe_gradcheck() {
     dev.flush().expect("flush");
     assert_eq!(dev.allocator().stats().live_bytes, 0);
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn test_cuda_zero_sync_grouped_moe_gradcheck_and_tc_parity() {
+    use tensa_core::Backend;
+    let cuda_dev = Device::new(Arc::new(
+        tensa_cuda::CudaContext::open().expect("open cuda"),
+    ))
+    .expect("cuda dev");
+    run_moe_suite(&cuda_dev, "cuda");
+    cuda_dev.flush().expect("flush");
+
+    // Large-shape TF32 Tensor Core Grouped-GEMM fwd + bwd_dx + bwd_dw parity vs CPU FP32
+    let cpu_dev = Device::new(Arc::new(CpuContext::new())).expect("cpu dev");
+    let (n, d, h, e, k) = (96usize, 64usize, 64usize, 4usize, 2usize);
+    let x_d = det_vec(n * d, 101, 0.25);
+    let r_d = det_vec(n * e, 102, 0.7);
+    let wu_d = det_vec(e * h * d, 103, 0.15);
+    let wd_d = det_vec(e * d * h, 104, 0.15);
+    let pr_d = det_vec(n * d, 105, 0.2);
+
+    fn run_one<B: PrimBackend + TrainBackend>(
+        dev: &Device<B>,
+        n: usize,
+        d: usize,
+        h: usize,
+        e: usize,
+        k: usize,
+        x_d: &[f32],
+        r_d: &[f32],
+        wu_d: &[f32],
+        wd_d: &[f32],
+        pr_d: &[f32],
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        let ops = Arc::new(dev.backend().load_moe_train_ops().expect("load moe ops"));
+        let x = Variable::param(Tensor::from_slice_f32(dev, x_d, [n, d]).unwrap());
+        let r = Variable::param(Tensor::from_slice_f32(dev, r_d, [n, e]).unwrap());
+        let wu = Variable::param(Tensor::from_slice_f32(dev, wu_d, [e, h, d]).unwrap());
+        let wd = Variable::param(Tensor::from_slice_f32(dev, wd_d, [e, d, h]).unwrap());
+        let pr = Variable::constant(Tensor::from_slice_f32(dev, pr_d, [n, d]).unwrap());
+        let out = grouped_moe_ffn(ops, &x, &r, None, &wu, &wd, k, true, MoeActivation::Relu2)
+            .expect("moe tc");
+        let loss = out
+            .output
+            .mul(&pr)
+            .unwrap()
+            .sum_all()
+            .unwrap()
+            .add(&out.aux_loss)
+            .unwrap()
+            .add(&out.z_loss)
+            .unwrap();
+        loss.backward().expect("moe tc bwd");
+        (
+            out.output.data().to_vec_f32().unwrap(),
+            x.grad().unwrap().to_vec_f32().unwrap(),
+            wu.grad().unwrap().to_vec_f32().unwrap(),
+            wd.grad().unwrap().to_vec_f32().unwrap(),
+        )
+    }
+
+    let (cy, cgx, cgwu, cgwd) = run_one(&cpu_dev, n, d, h, e, k, &x_d, &r_d, &wu_d, &wd_d, &pr_d);
+    let (gy, ggx, ggwu, ggwd) = run_one(&cuda_dev, n, d, h, e, k, &x_d, &r_d, &wu_d, &wd_d, &pr_d);
+    for (name, a, b) in [
+        ("tc_out", &cy, &gy),
+        ("tc_dX", &cgx, &ggx),
+        ("tc_dW_up", &cgwu, &ggwu),
+        ("tc_dW_down", &cgwd, &ggwd),
+    ] {
+        let cos = cosine(a, b);
+        assert!(
+            cos >= 0.9995,
+            "CUDA TF32 MoE {name} parity vs CPU failed: cosine={cos:.6}"
+        );
+    }
+    cuda_dev.flush().expect("flush");
+    assert_eq!(cuda_dev.allocator().stats().live_bytes, 0);
+}

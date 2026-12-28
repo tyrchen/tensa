@@ -516,6 +516,13 @@ fn test_should_match_chunked_topk_kl_and_teacher_extract_on_metal() -> Result<()
     run_distill_parity(&metal)
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+fn test_should_match_chunked_topk_kl_and_teacher_extract_on_cuda() -> Result<()> {
+    let cuda = Arc::new(tensa_cuda::CudaContext::open()?);
+    run_distill_parity(&cuda)
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn test_should_match_conv2d_nhwc_bf16_bwd_dw_on_metal() -> Result<()> {
