@@ -1,0 +1,42 @@
+[package]
+name = "tensa-nemotron"
+description = "Backend-generic Metal / CUDA hybrid Mamba-2 + ReLU^2 MoE + NoPE GQA inference engine for Nemotron-H (Nemotron-Labs Cascade-3-30B-A3B)"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+keywords = ["nemotron", "mamba2", "moe", "metal", "cuda"]
+categories = ["science", "algorithms"]
+
+[features]
+default = []
+cuda = ["dep:tensa-cuda", "tensa-ops/cuda"]
+
+[dependencies]
+blake3.workspace = true
+half.workspace = true
+minijinja.workspace = true
+minijinja-contrib.workspace = true
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensa-core.workspace = true
+tensa-cuda = { workspace = true, optional = true }
+tensa-ops = { workspace = true, default-features = false, features = ["infer-bf16"] }
+thiserror.workspace = true
+tokenizers.workspace = true
+tracing.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+tensa-metal.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

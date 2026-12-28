@@ -35,6 +35,7 @@ pub fn all_detectors() -> Vec<Arc<dyn CheckpointDetector>> {
     [
         Family::Gemma4,
         Family::Inkling2,
+        Family::Nemotron,
         Family::Qwen4,
         Family::CohereAsr,
         Family::VoxCpm,
@@ -116,9 +117,13 @@ fn detect_family(id: &str, dir: &Path) -> Option<Family> {
     match config.model_type.as_deref() {
         Some("gemma4" | "gemma4_text") => Some(Family::Gemma4),
         Some("inkling2_loop" | "inkling2_loop_text") => Some(Family::Inkling2),
+        Some("nemotron_h") => Some(Family::Nemotron),
         Some("qwen4" | "qwen4_moe" | "qwen4_text") => Some(Family::Qwen4),
         Some("qwen2" | "qwen3" | "llama") => Some(Family::CausalLm),
         Some("cosyvoice3") => Some(Family::CosyVoice3),
+        None if name.starts_with("nemotron") || name.starts_with("cascade3") => {
+            Some(Family::Nemotron)
+        }
         _ if name.starts_with("gemma4") => Some(Family::Gemma4),
         _ if name.starts_with("inkling2") => Some(Family::Inkling2),
         _ if name.starts_with("qwen4") => Some(Family::Qwen4),
@@ -143,6 +148,7 @@ fn family_spec(family: Family, id: &str, dir: &Path) -> Option<ModelSpec> {
     match family {
         Family::Gemma4 => adapter!("gemma4", Gemma4),
         Family::Inkling2 => adapter!("inkling2", Inkling2),
+        Family::Nemotron => adapter!("nemotron", Nemotron),
         Family::Qwen4 => adapter!("qwen4", Qwen4),
         Family::CohereAsr => adapter!("asr", CohereAsr),
         Family::VoxCpm => adapter!("tts", VoxCpm),
@@ -175,6 +181,7 @@ fn family_complete(family: Family, dir: &Path) -> bool {
         }
         Family::Gemma4
         | Family::Inkling2
+        | Family::Nemotron
         | Family::Qwen4
         | Family::CohereAsr
         | Family::VoxCpm

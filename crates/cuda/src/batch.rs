@@ -7,12 +7,21 @@
 //! satisfies every barrier the caller places.
 
 use std::{
+    collections::HashMap,
     ffi::c_void,
     fmt,
     ops::Range,
     ptr,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
 };
+
+fn profile_kernels_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("TENSA_CUDA_PROFILE_KERNELS")
+            .is_ok_and(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.is_empty())
+    })
+}
 
 use cudarc::driver::{CudaEvent, CudaModule, CudaStream, result, sys};
 use tensa_core::{
@@ -24,12 +33,15 @@ use crate::{
     buffer::{Allocation, CudaView},
     context::{CudaContext, CudaKernel},
     cublaslt::CublasLtFp8,
-    graph::{DagEvent, GraphCache, Launch, Recorded},
+    graph::{BlasOpKey, DagEvent, GraphCache, Launch, Recorded, StreamBatchKey, StreamGraphAction},
 };
 
 /// Minimum MACs (`M * N * K`) above which CUDA `CommandBatch::try_encode_gemm` routes to
-/// `cuBLASLt` Tensor Cores instead of NVRTC kernels.
+/// `cuBLASLt` Tensor Cores instead of NVRTC kernels (16-bit BF16/F16).
 const CUBLASLT_MIN_MACS: u64 = 32_768;
+/// Minimum MACs (`M * N * K`) for FP32/TF32 `cuBLASLt` GEMM routing (covers RGB 3×3 convolutions,
+/// narrow LoRA projections, and small-channel vision layers).
+const CUBLASLT_F32_MIN_MACS: u64 = 16_384;
 
 /// One recorded `cublasLtMatmul` invocation interleaved at a specific kernel launch index.
 #[derive(Clone, Copy)]
@@ -37,6 +49,8 @@ struct RecordedCublasLt {
     launch_index: usize,
     a_ptr: sys::CUdeviceptr,
     b_ptr: sys::CUdeviceptr,
+    a_scale_ptr: Option<sys::CUdeviceptr>,
+    b_scale_ptr: Option<sys::CUdeviceptr>,
     bias_ptr: Option<sys::CUdeviceptr>,
     c_ptr: sys::CUdeviceptr,
     desc: GemmDescriptor,
@@ -76,6 +90,8 @@ pub(crate) struct BatchStorage {
     /// Word offset of each kernel parameter, indexed by `Launch::params`.
     param_offsets: Vec<usize>,
     launches: Vec<Launch>,
+    /// Optional per-launch kernel names recorded only when `TENSA_CUDA_PROFILE_KERNELS=1`.
+    launch_names: Vec<Arc<str>>,
     /// Interleaved `cuBLASLt` GEMM operations ordered by `launch_index`.
     cublaslt_ops: Vec<RecordedCublasLt>,
     /// Ordered DAG synchronization events `(launch_index, event)` (barriers and parallel
@@ -91,6 +107,7 @@ impl BatchStorage {
             args: Vec::with_capacity(16_384),
             param_offsets: Vec::with_capacity(8_192),
             launches: Vec::with_capacity(640),
+            launch_names: Vec::new(),
             cublaslt_ops: Vec::with_capacity(64),
             dag_events: Vec::with_capacity(768),
         }
@@ -102,6 +119,7 @@ impl BatchStorage {
         self.args.clear();
         self.param_offsets.clear();
         self.launches.clear();
+        self.launch_names.clear();
         self.cublaslt_ops.clear();
         self.dag_events.clear();
     }
@@ -148,6 +166,7 @@ pub struct CommandBatch {
     retain: bool,
     concurrent: bool,
     kernel: Option<sys::CUfunction>,
+    kernel_name: Option<Arc<str>>,
     storage: BatchStorage,
     /// Primary CUDA module referenced by recorded launches (retained once per batch).
     module: Option<Arc<CudaModule>>,
@@ -210,6 +229,7 @@ impl CommandBatch {
             retain: !opts.caller_keeps_alive,
             concurrent: opts.concurrent,
             kernel: None,
+            kernel_name: None,
             storage,
             module: None,
             extra_modules: Vec::new(),
@@ -331,6 +351,13 @@ impl CommandBatch {
                     block,
                     params,
                 });
+                if profile_kernels_enabled() {
+                    let name = self
+                        .kernel_name
+                        .clone()
+                        .unwrap_or_else(|| Arc::from("<unknown>"));
+                    s.launch_names.push(name);
+                }
                 y0 += gy;
             }
             z0 += gz;
@@ -349,7 +376,8 @@ impl CommandBatch {
             .bind_to_thread()
             .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
         let stream = self.stream.cu_stream();
-        if self.storage.cublaslt_ops.is_empty() {
+        let prof = profile_kernels_enabled();
+        if !prof && self.storage.cublaslt_ops.is_empty() {
             let mut recorded = Recorded {
                 launches: &self.storage.launches,
                 param_offsets: &self.storage.param_offsets,
@@ -366,38 +394,198 @@ impl CommandBatch {
                 return Ok(());
             }
         }
+        let mut capture_state: Option<(u64, Vec<BlasOpKey>)> = None;
+        if !prof {
+            let blas_keys: Vec<BlasOpKey> = self
+                .storage
+                .cublaslt_ops
+                .iter()
+                .map(|op| BlasOpKey {
+                    launch_index: op.launch_index,
+                    a_ptr: op.a_ptr,
+                    b_ptr: op.b_ptr,
+                    a_scale_ptr: op.a_scale_ptr.unwrap_or(0),
+                    b_scale_ptr: op.b_scale_ptr.unwrap_or(0),
+                    bias_ptr: op.bias_ptr.unwrap_or(0),
+                    c_ptr: op.c_ptr,
+                    layout_tag: match op.desc.layout {
+                        GemmLayout::Nt => 0,
+                        GemmLayout::Nn => 1,
+                        GemmLayout::Tn => 2,
+                    },
+                    in_dt_tag: op.desc.in_dtype as u8,
+                    out_dt_tag: op.desc.out_dtype as u8,
+                    m: op.desc.m,
+                    n: op.desc.n,
+                    k: op.desc.k,
+                    alpha_bits: op.desc.alpha.to_bits(),
+                    beta_bits: op.desc.beta.to_bits(),
+                })
+                .collect();
+            let hash = StreamBatchKey::compute_hash(
+                &self.storage.launches,
+                &self.storage.param_offsets,
+                &self.storage.args,
+                &blas_keys,
+            );
+            let action = self
+                .graphs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .prepare_stream_graph(
+                    hash,
+                    &self.storage.launches,
+                    &self.storage.param_offsets,
+                    &self.storage.args,
+                    &blas_keys,
+                    stream,
+                )?;
+            match action {
+                StreamGraphAction::Replayed => return Ok(()),
+                StreamGraphAction::CaptureNow => {
+                    // SAFETY: `stream` belongs to the bound CUDA context; thread-local capture
+                    // isolates other host threads while recording kernels + cuBLASLt calls.
+                    #[allow(unsafe_code)]
+                    let begin_ok = unsafe {
+                        sys::cuStreamBeginCapture_v2(
+                            stream,
+                            sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+                        )
+                    }
+                    .result()
+                    .is_ok();
+                    if begin_ok {
+                        capture_state = Some((hash, blas_keys));
+                    } else {
+                        self.graphs
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .block_stream_graph(hash);
+                    }
+                }
+                StreamGraphAction::RunEager => {}
+            }
+        }
+        let issue_res = self.submit_eager(stream, prof);
+        if let Some((hash, blas_keys)) = capture_state {
+            let mut captured: sys::CUgraph = ptr::null_mut();
+            // SAFETY: `cuStreamBeginCapture_v2` succeeded on `stream`; always end capture so the
+            // stream never stays stuck in capture mode even if `submit_eager` returned an error.
+            #[allow(unsafe_code)]
+            let end_res = unsafe { sys::cuStreamEndCapture(stream, &raw mut captured) }.result();
+            if issue_res.is_ok() && end_res.is_ok() && !captured.is_null() {
+                let key = StreamBatchKey {
+                    hash,
+                    launches: self.storage.launches.clone(),
+                    param_offsets: self.storage.param_offsets.clone(),
+                    args: self.storage.args.clone(),
+                    blas_ops: blas_keys,
+                };
+                let reg_res = self
+                    .graphs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .register_and_launch_stream_graph(key, captured, stream);
+                if let Err(err) = reg_res {
+                    tracing::warn!(%err, "stream-captured CUDA graph launch failed; falling back to eager");
+                    self.graphs
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .block_stream_graph(hash);
+                    return self.submit_eager(stream, prof);
+                }
+                return Ok(());
+            }
+            if !captured.is_null() {
+                #[allow(unsafe_code)]
+                unsafe {
+                    let _ = result::graph::destroy(captured);
+                }
+            }
+            self.graphs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .block_stream_graph(hash);
+            return self.submit_eager(stream, prof);
+        }
+        issue_res
+    }
+
+    fn submit_eager(&mut self, stream: sys::CUstream, prof: bool) -> Result<()> {
         let base = self.storage.args.as_mut_ptr();
         let mut stack_params = [ptr::null_mut::<c_void>(); 32];
         let mut heap_params: Vec<*mut c_void> = Vec::new();
         let mut blas_cursor = 0_usize;
+        let mut prof_stats: HashMap<String, (usize, f64)> = HashMap::new();
+        let mut ev_start: sys::CUevent = ptr::null_mut();
+        let mut ev_end: sys::CUevent = ptr::null_mut();
+        if prof {
+            #[allow(unsafe_code)]
+            unsafe {
+                let _ = sys::cuEventCreate(&raw mut ev_start, 0);
+                let _ = sys::cuEventCreate(&raw mut ev_end, 0);
+            }
+        }
 
-        let mut flush_blas_at = |target_idx: usize| -> Result<()> {
+        let mut flush_blas_at = |target_idx: usize,
+                                 prof_stats: &mut HashMap<String, (usize, f64)>|
+         -> Result<()> {
             while blas_cursor < self.storage.cublaslt_ops.len()
                 && self.storage.cublaslt_ops[blas_cursor].launch_index == target_idx
             {
                 let op = self.storage.cublaslt_ops[blas_cursor];
                 blas_cursor += 1;
-                let mut guard = self.cublaslt.lock().map_err(|_| {
-                    BackendError::Execution("cublasLt handle mutex poisoned".to_owned())
-                })?;
-                let handle = guard.as_mut().ok_or_else(|| {
-                    BackendError::Execution("cublasLt handle unavailable at submit".to_owned())
-                })?;
-                handle.gemm_general(
-                    &self.stream,
-                    op.a_ptr,
-                    op.b_ptr,
-                    op.bias_ptr,
-                    op.c_ptr,
-                    op.desc,
-                    self.allow_tf32,
-                )?;
+                if prof {
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        let _ = sys::cuEventRecord(ev_start, stream);
+                    }
+                }
+                {
+                    let mut guard = self.cublaslt.lock().map_err(|_| {
+                        BackendError::Execution("cublasLt handle mutex poisoned".to_owned())
+                    })?;
+                    let handle = guard.as_mut().ok_or_else(|| {
+                        BackendError::Execution("cublasLt handle unavailable at submit".to_owned())
+                    })?;
+                    handle.gemm_general(
+                        &self.stream,
+                        op.a_ptr,
+                        op.b_ptr,
+                        op.a_scale_ptr,
+                        op.b_scale_ptr,
+                        op.bias_ptr,
+                        op.c_ptr,
+                        op.desc,
+                        self.allow_tf32,
+                    )?;
+                }
+                if prof {
+                    let mut ms: f32 = 0.0;
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        let _ = sys::cuEventRecord(ev_end, stream);
+                        let _ = sys::cuEventSynchronize(ev_end);
+                        let _ = sys::cuEventElapsedTime(&raw mut ms, ev_start, ev_end);
+                    }
+                    let key = format!(
+                        "cublasLt({:?},m={},n={},k={},b={:.0})",
+                        op.desc.layout, op.desc.m, op.desc.n, op.desc.k, op.desc.beta
+                    );
+                    let e = prof_stats.entry(key).or_insert((0, 0.0));
+                    e.0 += 1;
+                    e.1 += f64::from(ms);
+                    let sum_key = format!("cublasLt_ALL({:?})", op.desc.layout);
+                    let se = prof_stats.entry(sum_key).or_insert((0, 0.0));
+                    se.0 += 1;
+                    se.1 += f64::from(ms);
+                }
             }
             Ok(())
         };
 
         for (launch_idx, launch) in self.storage.launches.iter().enumerate() {
-            flush_blas_at(launch_idx)?;
+            flush_blas_at(launch_idx, &mut prof_stats)?;
             let offsets = self
                 .storage
                 .param_offsets
@@ -423,6 +611,12 @@ impl CommandBatch {
                     }
                     &mut heap_params
                 };
+            if prof {
+                #[allow(unsafe_code)]
+                unsafe {
+                    let _ = sys::cuEventRecord(ev_start, stream);
+                }
+            }
             // SAFETY: `function` belongs to a module kept loaded by `self.module` /
             // `self.extra_modules`; `params` holds one pointer per kernel parameter in declaration
             // order (grid, block offset, then the Metal buffer indices), each pointing at storage
@@ -441,8 +635,69 @@ impl CommandBatch {
                 )
             }
             .map_err(|err| BackendError::Execution(format!("cuLaunchKernel failed: {err}")))?;
+            if prof {
+                let mut ms: f32 = 0.0;
+                #[allow(unsafe_code)]
+                unsafe {
+                    let _ = sys::cuEventRecord(ev_end, stream);
+                    let _ = sys::cuEventSynchronize(ev_end);
+                    let _ = sys::cuEventElapsedTime(&raw mut ms, ev_start, ev_end);
+                }
+                let name = self
+                    .storage
+                    .launch_names
+                    .get(launch_idx)
+                    .map_or("<unknown>", Arc::as_ref);
+                let e = prof_stats.entry(name.to_owned()).or_insert((0, 0.0));
+                e.0 += 1;
+                e.1 += f64::from(ms);
+            }
         }
-        flush_blas_at(self.storage.launches.len())?;
+        flush_blas_at(self.storage.launches.len(), &mut prof_stats)?;
+        if prof {
+            #[allow(unsafe_code)]
+            unsafe {
+                if !ev_start.is_null() {
+                    let _ = sys::cuEventDestroy_v2(ev_start);
+                }
+                if !ev_end.is_null() {
+                    let _ = sys::cuEventDestroy_v2(ev_end);
+                }
+            }
+            let total_ops = self.storage.launches.len() + self.storage.cublaslt_ops.len();
+            if total_ops >= 40 {
+                let mut rows: Vec<(String, usize, f64)> = prof_stats
+                    .into_iter()
+                    .map(|(k, (c, t))| (k, c, t))
+                    .collect();
+                rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+                let gpu_sum: f64 = rows
+                    .iter()
+                    .filter(|(k, _, _)| !k.starts_with("cublasLt_ALL"))
+                    .map(|(_, _, t)| *t)
+                    .sum();
+                #[allow(clippy::print_stderr)]
+                {
+                    eprintln!(
+                        "[cuda-prof] batch ops={total_ops} (kernels={}, blas={}) \
+                         gpu_sum={gpu_sum:.2}ms:",
+                        self.storage.launches.len(),
+                        self.storage.cublaslt_ops.len()
+                    );
+                    for (name, cnt, ms) in rows.into_iter().take(25) {
+                        eprintln!(
+                            "  {ms:7.2}ms ({:5.1}%) | {cnt:4}x | avg={:6.1}us | {name}",
+                            if gpu_sum > 0.0 {
+                                ms * 100.0 / gpu_sum
+                            } else {
+                                0.0
+                            },
+                            ms * 1000.0 / (cnt.max(1) as f64)
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -450,6 +705,9 @@ impl CommandBatch {
 impl KernelEncoder<CudaContext> for CommandBatch {
     fn set_kernel(&mut self, kernel: &CudaKernel) -> Result<()> {
         self.kernel = Some(kernel.cu_function());
+        if profile_kernels_enabled() {
+            self.kernel_name = Some(Arc::from(kernel.name()));
+        }
         let k_mod = kernel.module();
         match &self.module {
             Some(m) if Arc::ptr_eq(m, k_mod) => {}
@@ -550,31 +808,39 @@ impl KernelEncoder<CudaContext> for CommandBatch {
         let macs = (desc.m as u64)
             .saturating_mul(desc.n as u64)
             .saturating_mul(desc.k as u64);
-        if macs < CUBLASLT_MIN_MACS || desc.m < 16 || desc.n < 16 || desc.k < 16 {
-            return Ok(false);
-        }
         let dtype_ok = match (desc.in_dtype, desc.out_dtype) {
             (DType::BF16, DType::BF16 | DType::F32) => {
                 self.compute_capability >= (8, 0)
+                    && macs >= CUBLASLT_MIN_MACS
+                    && desc.m >= 16
+                    && desc.n >= 16
+                    && desc.k >= 16
                     && desc.m.is_multiple_of(8)
                     && desc.n.is_multiple_of(8)
                     && desc.k.is_multiple_of(8)
             }
             (DType::F16, DType::F16 | DType::F32) => {
                 self.compute_capability >= (7, 5)
+                    && macs >= CUBLASLT_MIN_MACS
+                    && desc.m >= 16
+                    && desc.n >= 16
+                    && desc.k >= 16
                     && desc.m.is_multiple_of(8)
                     && desc.n.is_multiple_of(8)
                     && desc.k.is_multiple_of(8)
             }
             (DType::F32, DType::F32) => {
-                desc.m.is_multiple_of(4) && desc.n.is_multiple_of(4) && desc.k.is_multiple_of(4)
+                // `cuBLASLt` FP32/TF32 supports arbitrary (M, N, K) dimensions without
+                // multiple-of-4 padding (essential for RGB c_in=3 k=27, c_out=3, LoRA rank=8).
+                // Keep `m == 1` on `f32_gemv` for optimal memory-bound matvec bandwidth.
+                desc.m >= 2 && macs >= CUBLASLT_F32_MIN_MACS
             }
             _ => false,
         };
         if !dtype_ok {
             return Ok(false);
         }
-        if bias.is_some() && (desc.layout != GemmLayout::Nt || desc.beta != 0.0) {
+        if bias.is_some() && desc.layout != GemmLayout::Nt {
             return Ok(false);
         }
 
@@ -609,7 +875,7 @@ impl KernelEncoder<CudaContext> for CommandBatch {
                 BackendError::Execution("cublasLt handle mutex poisoned".to_owned())
             })?;
             if guard.is_none() {
-                match CublasLtFp8::try_new()? {
+                match CublasLtFp8::try_new(self.compute_capability)? {
                     Some(h) => *guard = Some(h),
                     None => return Ok(false),
                 }
@@ -629,6 +895,90 @@ impl KernelEncoder<CudaContext> for CommandBatch {
             launch_index,
             a_ptr: a.device_ptr(),
             b_ptr: b.device_ptr(),
+            a_scale_ptr: None,
+            b_scale_ptr: None,
+            bias_ptr: bias.map(|bv| bv.device_ptr()),
+            c_ptr: c.device_ptr(),
+            desc,
+        });
+        self.dispatch_count = self.dispatch_count.saturating_add(1);
+        Ok(true)
+    }
+
+    fn try_encode_fp8_gemm(
+        &mut self,
+        a: CudaView<'_>,
+        b: CudaView<'_>,
+        a_scale: CudaView<'_>,
+        b_scale: CudaView<'_>,
+        bias: Option<CudaView<'_>>,
+        c: CudaView<'_>,
+        desc: GemmDescriptor,
+    ) -> Result<bool> {
+        if !self.cublaslt_enabled
+            || self.compute_capability < (8, 9)
+            || desc.layout != GemmLayout::Nt
+            || desc.m < 16
+            || desc.n < 16
+            || desc.k < 16
+            || !desc.m.is_multiple_of(16)
+            || !desc.n.is_multiple_of(16)
+            || !desc.k.is_multiple_of(16)
+            || !matches!(desc.in_dtype, DType::F8E4M3 | DType::F8E5M2)
+            || !matches!(desc.out_dtype, DType::BF16 | DType::F32)
+        {
+            return Ok(false);
+        }
+        let macs = (desc.m as u64)
+            .saturating_mul(desc.n as u64)
+            .saturating_mul(desc.k as u64);
+        if macs < CUBLASLT_MIN_MACS {
+            return Ok(false);
+        }
+        let out_b = desc.out_dtype.byte_size();
+        if a.len_bytes() < desc.m.saturating_mul(desc.k)
+            || b.len_bytes() < desc.n.saturating_mul(desc.k)
+            || c.len_bytes() < desc.m.saturating_mul(desc.n).saturating_mul(out_b)
+            || a_scale.len_bytes() < 4
+            || b_scale.len_bytes() < 4
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: "CommandBatch::try_encode_fp8_gemm",
+                reason: format!("buffer too small for FP8 GEMM {desc:?}"),
+            });
+        }
+        self.stream
+            .context()
+            .bind_to_thread()
+            .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
+        {
+            let mut guard = self.cublaslt.lock().map_err(|_| {
+                BackendError::Execution("cublasLt handle mutex poisoned".to_owned())
+            })?;
+            if guard.is_none() {
+                match CublasLtFp8::try_new(self.compute_capability)? {
+                    Some(h) => *guard = Some(h),
+                    None => return Ok(false),
+                }
+            }
+        }
+        if self.retain {
+            self.keep_alive.push(Arc::clone(a.allocation()));
+            self.keep_alive.push(Arc::clone(b.allocation()));
+            self.keep_alive.push(Arc::clone(a_scale.allocation()));
+            self.keep_alive.push(Arc::clone(b_scale.allocation()));
+            self.keep_alive.push(Arc::clone(c.allocation()));
+            if let Some(bv) = bias {
+                self.keep_alive.push(Arc::clone(bv.allocation()));
+            }
+        }
+        let launch_index = self.storage.launches.len();
+        self.storage.cublaslt_ops.push(RecordedCublasLt {
+            launch_index,
+            a_ptr: a.device_ptr(),
+            b_ptr: b.device_ptr(),
+            a_scale_ptr: Some(a_scale.device_ptr()),
+            b_scale_ptr: Some(b_scale.device_ptr()),
             bias_ptr: bias.map(|bv| bv.device_ptr()),
             c_ptr: c.device_ptr(),
             desc,

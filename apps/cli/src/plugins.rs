@@ -104,6 +104,20 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
                 .into(),
         );
     }
+    #[cfg(feature = "nemotron")]
+    if let Some(dir) = args.nemotron_model_dir.clone().or_else(|| {
+        NEMOTRON_DISCOVERY_REPOS
+            .iter()
+            .find_map(|repo| crate::hub::find_cached_hf_snapshot(repo))
+    }) {
+        models.push(
+            host::Nemotron::new(&args.nemotron_model_id, dir)
+                .kv_bits(args.nemotron_kv_bits.parse().map_err(anyhow::Error::msg)?)
+                .max_context(args.nemotron_max_context)
+                .prefix_slots(args.nemotron_prefix_slots)
+                .into(),
+        );
+    }
     #[cfg(feature = "asr")]
     if let Some(dir) = args
         .asr_model_dir
@@ -323,6 +337,13 @@ const GEMMA4_DISCOVERY_REPOS: &[&str] = &[
 
 #[cfg(feature = "inkling2")]
 const INKLING2_DISCOVERY_REPOS: &[&str] = &["thinkingmachines/Inkling-2-Mini"];
+
+#[cfg(feature = "nemotron")]
+const NEMOTRON_DISCOVERY_REPOS: &[&str] = &[
+    "mlx-community/Nemotron-Labs-Cascade-3-30B-A3B-MLX-4bit",
+    "vroomfondel/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4-ModelOpt",
+    "nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
+];
 
 #[cfg(feature = "tts")]
 fn resolve_voxcpm(explicit: Option<&str>) -> Option<(String, Option<PathBuf>)> {

@@ -1423,6 +1423,67 @@ kernel void mse_loss_bwd_f32(
     }
 }
 
+/// Element-weighted MSE loss + gradient backward:
+/// `d_pred[i] = grad_scale * weight[i] * (pred[i] - target[i])`,
+/// `partial_sq[tgid] = sum(weight[i] * (pred[i] - target[i])^2)`.
+kernel void weighted_mse_loss_bwd_f32(
+    device const float* pred [[buffer(0)]],
+    device const float* target [[buffer(1)]],
+    device const float* weight [[buffer(2)]],
+    device float* d_pred [[buffer(3)]],
+    device float* partial_sq [[buffer(4)]],
+    constant MseLossParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint num_tgs [[threadgroups_per_grid]]
+) {
+    float acc = 0.0f;
+    uint stride = num_tgs * 256u;
+    for (uint i = tgid * 256u + tid; i < p.count; i += stride) {
+        float diff = pred[i] - target[i];
+        float w = weight[i];
+        float wdiff = w * diff;
+        d_pred[i] = wdiff * p.grad_scale;
+        acc = fma(wdiff, diff, acc);
+    }
+    threadgroup float sg_buf[8];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    float s = simd_sum(acc);
+    if (lane == 0u) sg_buf[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? sg_buf[lane] : 0.0f);
+        if (lane == 0u) partial_sq[tgid] = tot;
+    }
+}
+
+/// Block-reduced L1 absolute sum: `partial_sum[tgid] = sum(|x[i]|)`.
+kernel void abs_sum_f32(
+    device const float* x [[buffer(0)]],
+    device float* partial_sum [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint num_tgs [[threadgroups_per_grid]]
+) {
+    float acc = 0.0f;
+    uint stride = num_tgs * 256u;
+    for (uint i = tgid * 256u + tid; i < count; i += stride) {
+        acc += fabs(x[i]);
+    }
+    threadgroup float sg_buf[8];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    float s = simd_sum(acc);
+    if (lane == 0u) sg_buf[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? sg_buf[lane] : 0.0f);
+        if (lane == 0u) partial_sum[tgid] = tot;
+    }
+}
+
 struct EmaLerpParams {
     uint count;
     float decay;

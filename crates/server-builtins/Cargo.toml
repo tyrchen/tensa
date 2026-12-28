@@ -12,13 +12,17 @@ rust-version.workspace = true
 readme.workspace = true
 
 [features]
-default = ["qwen4", "gemma4", "inkling2", "asr", "tts", "indextts", "cosyvoice3", "f5tts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
+default = ["qwen4", "gemma4", "inkling2", "nemotron", "asr", "tts", "indextts", "cosyvoice3", "f5tts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
 gemma4 = [
     "dep:tensa-gemma4",
     "dep:uuid",
 ]
 inkling2 = [
     "dep:tensa-inkling2",
+    "dep:uuid",
+]
+nemotron = [
+    "dep:tensa-nemotron",
     "dep:uuid",
 ]
 qwen4 = [
@@ -115,6 +119,7 @@ cuda = [
     "tensa-qwen4?/cuda",
     "tensa-gemma4?/cuda",
     "tensa-inkling2?/cuda",
+    "tensa-nemotron?/cuda",
     "tensa-cohere-asr?/cuda",
     "tensa-voxcpm?/cuda",
     "tensa-index-tts?/cuda",
@@ -166,6 +171,7 @@ tensa-gemma4 = { workspace = true, optional = true }
 tensa-hub = { workspace = true, optional = true }
 tensa-index-tts = { workspace = true, optional = true }
 tensa-inkling2 = { workspace = true, optional = true }
+tensa-nemotron = { workspace = true, optional = true }
 tensa-lm-train = { workspace = true, optional = true }
 tensa-ltx = { workspace = true, optional = true }
 tensa-ops = { workspace = true, optional = true }

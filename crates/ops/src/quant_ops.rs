@@ -36,6 +36,7 @@ pub struct SharedQuantOps<B: Backend> {
     qmm_affine_4b: B::Kernel,
     qmm_nax_8b: Option<B::Kernel>,
     qmm_nax_4b: Option<B::Kernel>,
+    qmm_nax_4b_bn64: Option<B::Kernel>,
     embed_lookup_q8: B::Kernel,
     embed_lookup_q4: B::Kernel,
     qmv_geglu_8b: B::Kernel,
@@ -91,6 +92,9 @@ impl<B: Backend> SharedQuantOps<B> {
                 .flatten(),
             qmm_nax_4b: has_matrix_units
                 .then(|| lib.kernel("qmm_nax_4b").ok())
+                .flatten(),
+            qmm_nax_4b_bn64: has_matrix_units
+                .then(|| lib.kernel("qmm_nax_4b_bn64").ok())
                 .flatten(),
             embed_lookup_q8: lib.kernel("embed_lookup_q8")?,
             embed_lookup_q4: lib.kernel("embed_lookup_q4")?,
@@ -221,7 +225,7 @@ impl<B: Backend> SharedQuantOps<B> {
         let has_bias = 0_u32;
         if m == 1 {
             if w.bits == 4
-                && n_s >= 32_768
+                && n_s > 8192
                 && let Some(lm_pso) = self.qmv_lm_head_logits_4b.as_ref()
             {
                 let num_tgs = n_s.div_ceil(64).clamp(1, LM_HEAD_ARGMAX_MAX_TGS);
@@ -306,6 +310,29 @@ impl<B: Backend> SharedQuantOps<B> {
         } else {
             m_s >= 4
         };
+        if !self.is_cuda
+            && w.bits == 4
+            && m_s >= 16
+            && n_s >= 64
+            && w.in_dim.is_multiple_of(64)
+            && w.group_size >= 64
+            && let Some(nax64) = self.qmm_nax_4b_bn64.as_ref()
+        {
+            batch.set_kernel(nax64)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, w.w_q)?;
+            batch.set_buffer(2, w.scales)?;
+            batch.set_buffer(3, w.biases)?;
+            batch.set_buffer(4, self.dummy_buf.view())?;
+            batch.set_buffer(5, out)?;
+            batch.set_bytes(6, &m)?;
+            batch.set_bytes(7, &w.in_dim)?;
+            batch.set_bytes(8, &w.out_dim)?;
+            batch.set_bytes(9, &w.group_size)?;
+            batch.set_bytes(10, &has_bias)?;
+            return batch
+                .dispatch_threadgroups((n_s.div_ceil(64), m_s.div_ceil(32), 1), (128, 1, 1));
+        }
         if use_nax
             && matches!(w.bits, 4 | 8)
             && let Some(nax) = if w.bits == 8 {

@@ -1,0 +1,1113 @@
+//! Backend-generic 2-matrix ReLU² (`max(0, x)^2`) sparse MoE and standalone ReLU² kernels
+//! supporting `BF16`, `NVFP4 [1,16]`, `MXFP8 [1,32]`, and `MLX-Affine Q4/Q8` weights over
+//! [`tensa_core::Backend`] (`clade:RFC-160`, `clade:PLAN-122`).
+//!
+//! For `NVFP4` and `MXFP8`, down-projection and multi-token tile building/reduction reuse
+//! [`crate::SharedNvfpOps`] (`nvfp_moe_build_tiles_u32`, `*_moe_down_combine_f32`,
+//! `*_moe_down_grouped_f32`, `nvfp_moe_reduce_pairs_f32`) with zero duplicated kernels.
+#![forbid(unsafe_code)]
+
+use std::fmt;
+
+use tensa_core::{
+    Backend, BackendError, CommandList, DeviceView, KernelEncoder, KernelLibrary, Result,
+};
+
+use crate::{
+    nvfp::{NvfpMoeParams, SharedNvfpOps},
+    nvfp_moe_grouped::{NVFP_MOE_GROUPED_MAX_EXPERTS, NVFP_MOE_TILE_BYTES},
+};
+
+/// Uniform parameters for standalone `relu2_{bf16,f32}`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Relu2ElemParams {
+    /// Total scalar element count.
+    pub count: u32,
+    /// Alignment padding (`0`).
+    pub pad0: u32,
+    /// Alignment padding (`0`).
+    pub pad1: u32,
+    /// Alignment padding (`0`).
+    pub pad2: u32,
+}
+
+/// Uniform parameters for fused `add3_f32_bf16_rmsnorm_bf16`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Add3RmsNormParams {
+    /// Number of tokens `T`.
+    pub num_tokens: u32,
+    /// Hidden width `D`.
+    pub hidden_dim: u32,
+    /// RMSNorm epsilon.
+    pub eps: f32,
+    /// Non-zero when `shared_bf16` is added in addition to `routed_f32`.
+    pub has_shared: u32,
+}
+
+/// Uniform parameters for 2-matrix ReLU² sparse MoE kernels.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Relu2MoeParams {
+    /// Token count `T`.
+    pub num_tokens: u32,
+    /// Active routed experts per token `K`.
+    pub top_k: u32,
+    /// Model hidden width `D`.
+    pub hidden_dim: u32,
+    /// Per-expert FFN intermediate width `I`.
+    pub inter_dim: u32,
+    /// Total routed experts `E`.
+    pub num_experts: u32,
+    /// MLX affine quantization group size (`32 | 64 | 128`; ignored for BF16/NVFP4/MXFP8).
+    pub group_size: u32,
+    /// NVFP4 outer scale denominator (`1.0` for ModelOpt `weight_scale_2`; ignored otherwise).
+    pub outer_denom: f32,
+    /// Alignment padding (`0`).
+    pub pad0: u32,
+}
+
+fn check_len(kernel: &'static str, name: &'static str, actual: usize, min: usize) -> Result<()> {
+    if actual < min {
+        return Err(BackendError::InvalidArgs {
+            kernel,
+            reason: format!("buffer `{name}` too small: {actual} < required {min} bytes"),
+        });
+    }
+    Ok(())
+}
+
+fn checked_bytes(kernel: &'static str, dims: &[usize], elem_bytes: usize) -> Result<usize> {
+    let mut acc = elem_bytes;
+    for &d in dims {
+        acc = acc
+            .checked_mul(d)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel,
+                reason: "buffer byte length overflow".to_owned(),
+            })?;
+    }
+    Ok(acc)
+}
+
+/// Pre-compiled backend-generic ReLU² & 2-matrix sparse MoE pipelines.
+pub struct SharedRelu2MoeOps<B: Backend> {
+    relu2_bf16: B::Kernel,
+    relu2_f32: B::Kernel,
+    add_f32_bf16_to_bf16: B::Kernel,
+    add3_f32_bf16_rmsnorm_bf16: B::Kernel,
+    bf16_up_relu2: B::Kernel,
+    bf16_down_combine: B::Kernel,
+    nvfp4_up_relu2: B::Kernel,
+    nvfp4_up_relu2_grouped: B::Kernel,
+    mxfp8_up_relu2: B::Kernel,
+    mlx_build_tiles: B::Kernel,
+    mlx_up_relu2_4b: B::Kernel,
+    mlx_down_combine_4b: B::Kernel,
+    mlx_up_relu2_grouped_4b: B::Kernel,
+    mlx_down_grouped_4b: B::Kernel,
+    mlx_up_relu2_grouped_nax_4b: Option<B::Kernel>,
+    mlx_down_grouped_nax_4b: Option<B::Kernel>,
+    mlx_up_relu2_8b: B::Kernel,
+    mlx_down_combine_8b: B::Kernel,
+    build_tiles: B::Kernel,
+    nvfp4_down_grouped: B::Kernel,
+    reduce_pairs: B::Kernel,
+}
+
+impl<B: Backend> fmt::Debug for SharedRelu2MoeOps<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedRelu2MoeOps").finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend> SharedRelu2MoeOps<B> {
+    /// Resolves all ReLU² MoE kernels (plus shared tile builder/reducer) from `lib`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates missing-kernel errors.
+    pub fn from_library(lib: &B::Library) -> Result<Self> {
+        Ok(Self {
+            relu2_bf16: lib.kernel("relu2_bf16")?,
+            relu2_f32: lib.kernel("relu2_f32")?,
+            add_f32_bf16_to_bf16: lib.kernel("add_f32_bf16_to_bf16")?,
+            add3_f32_bf16_rmsnorm_bf16: lib.kernel("add3_f32_bf16_rmsnorm_bf16")?,
+            bf16_up_relu2: lib.kernel("bf16_moe_up_relu2_bf16")?,
+            bf16_down_combine: lib.kernel("bf16_moe_down_combine_f32")?,
+            nvfp4_up_relu2: lib.kernel("nvfp4_moe_up_relu2_bf16")?,
+            nvfp4_up_relu2_grouped: lib.kernel("nvfp4_moe_up_relu2_grouped_bf16")?,
+            mxfp8_up_relu2: lib.kernel("mxfp8_moe_up_relu2_bf16")?,
+            mlx_build_tiles: lib.kernel("mlx_moe_build_tiles_u32")?,
+            mlx_up_relu2_4b: lib.kernel("mlx_moe_up_relu2_4b_bf16")?,
+            mlx_down_combine_4b: lib.kernel("mlx_moe_down_combine_4b_f32")?,
+            mlx_up_relu2_grouped_4b: lib.kernel("mlx_moe_up_relu2_grouped_4b_bf16")?,
+            mlx_down_grouped_4b: lib.kernel("mlx_moe_down_grouped_4b_f32")?,
+            mlx_up_relu2_grouped_nax_4b: lib.kernel("mlx_moe_up_relu2_grouped_nax_4b_bf16").ok(),
+            mlx_down_grouped_nax_4b: lib.kernel("mlx_moe_down_grouped_nax_4b_f32").ok(),
+            mlx_up_relu2_8b: lib.kernel("mlx_moe_up_relu2_8b_bf16")?,
+            mlx_down_combine_8b: lib.kernel("mlx_moe_down_combine_8b_f32")?,
+            build_tiles: lib.kernel("nvfp_moe_build_tiles_u32")?,
+            nvfp4_down_grouped: lib.kernel("nvfp4_moe_down_grouped_f32")?,
+            reduce_pairs: lib.kernel("nvfp_moe_reduce_pairs_f32")?,
+        })
+    }
+
+    /// Encodes fused `out_bf16[i] = bf16(a_f32[i] + f32(b_bf16[i]))`.
+    ///
+    /// Eliminates an intermediate `f32_to_bf16` conversion and barrier when merging routed MoE
+    /// FP32 output with shared-expert BF16 output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on zero/overflow count or undersized buffers.
+    pub fn add_f32_bf16_to_bf16(
+        &self,
+        enc: &mut B::Batch,
+        a_f32: B::View<'_>,
+        b_bf16: B::View<'_>,
+        out_bf16: B::View<'_>,
+        count: usize,
+    ) -> Result<()> {
+        const K: &str = "SharedRelu2MoeOps::add_f32_bf16_to_bf16";
+        if count == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "count must be non-zero".to_owned(),
+            });
+        }
+        check_len(
+            K,
+            "a_f32",
+            a_f32.len_bytes(),
+            checked_bytes(K, &[count], 4)?,
+        )?;
+        check_len(
+            K,
+            "b_bf16",
+            b_bf16.len_bytes(),
+            checked_bytes(K, &[count], 2)?,
+        )?;
+        check_len(
+            K,
+            "out_bf16",
+            out_bf16.len_bytes(),
+            checked_bytes(K, &[count], 2)?,
+        )?;
+        let p = Relu2ElemParams {
+            count: u32::try_from(count).map_err(|_| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "count overflow".to_owned(),
+            })?,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        let quads = count.div_ceil(4);
+        enc.set_kernel(&self.add_f32_bf16_to_bf16)?;
+        enc.set_buffer(0, a_f32)?;
+        enc.set_buffer(1, b_bf16)?;
+        enc.set_buffer(2, out_bf16)?;
+        enc.set_bytes(3, &p)?;
+        enc.dispatch_threadgroups((quads.div_ceil(256), 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes fused 3-way residual add (`hidden += routed_f32 [+ shared_bf16]`) + next pre-RMSNorm
+    /// in a single pass, eliminating `add_f32_bf16_to_bf16` + 1 barrier per MoE layer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add3_f32_bf16_rmsnorm_bf16(
+        &self,
+        enc: &mut B::Batch,
+        hidden_bf16: B::View<'_>,
+        routed_f32: B::View<'_>,
+        shared_bf16: Option<B::View<'_>>,
+        norm_w_bf16: B::View<'_>,
+        norm_out_bf16: B::View<'_>,
+        num_tokens: usize,
+        hidden_dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        const K: &str = "SharedRelu2MoeOps::add3_f32_bf16_rmsnorm_bf16";
+        if num_tokens == 0 || hidden_dim == 0 || !eps.is_finite() || eps <= 0.0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "num_tokens, hidden_dim must be non-zero and eps > 0".to_owned(),
+            });
+        }
+        let bf16_need = checked_bytes(K, &[num_tokens, hidden_dim], 2)?;
+        let f32_need = checked_bytes(K, &[num_tokens, hidden_dim], 4)?;
+        let w_need = checked_bytes(K, &[hidden_dim], 2)?;
+        check_len(K, "hidden_bf16", hidden_bf16.len_bytes(), bf16_need)?;
+        check_len(K, "routed_f32", routed_f32.len_bytes(), f32_need)?;
+        check_len(K, "norm_w_bf16", norm_w_bf16.len_bytes(), w_need)?;
+        check_len(K, "norm_out_bf16", norm_out_bf16.len_bytes(), bf16_need)?;
+        if let Some(ref s) = shared_bf16 {
+            check_len(K, "shared_bf16", s.len_bytes(), bf16_need)?;
+        }
+        let p = Add3RmsNormParams {
+            num_tokens: u32::try_from(num_tokens).map_err(|_| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "num_tokens overflow".to_owned(),
+            })?,
+            hidden_dim: u32::try_from(hidden_dim).map_err(|_| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "hidden_dim overflow".to_owned(),
+            })?,
+            eps,
+            has_shared: u32::from(shared_bf16.is_some()),
+        };
+        enc.set_kernel(&self.add3_f32_bf16_rmsnorm_bf16)?;
+        enc.set_buffer(0, B::reborrow(hidden_bf16))?;
+        enc.set_buffer(1, routed_f32)?;
+        match shared_bf16 {
+            Some(s) => enc.set_buffer(2, s)?,
+            None => enc.set_buffer(2, hidden_bf16)?,
+        }
+        enc.set_buffer(3, norm_w_bf16)?;
+        enc.set_buffer(4, norm_out_bf16)?;
+        enc.set_bytes(5, &p)?;
+        enc.dispatch_threadgroups((num_tokens, 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes elementwise `y = max(0, x)^2` on BF16 (supports in-place `x == y`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on zero/overflow count or undersized buffers.
+    pub fn relu2_bf16(
+        &self,
+        enc: &mut B::Batch,
+        x_bf16: B::View<'_>,
+        y_bf16: B::View<'_>,
+        count: usize,
+    ) -> Result<()> {
+        const K: &str = "SharedRelu2MoeOps::relu2_bf16";
+        if count == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "count must be non-zero".to_owned(),
+            });
+        }
+        let need = checked_bytes(K, &[count], 2)?;
+        check_len(K, "x_bf16", x_bf16.len_bytes(), need)?;
+        check_len(K, "y_bf16", y_bf16.len_bytes(), need)?;
+        let p = Relu2ElemParams {
+            count: u32::try_from(count).map_err(|_| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "count overflow".to_owned(),
+            })?,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        enc.set_kernel(&self.relu2_bf16)?;
+        enc.set_buffer(0, x_bf16)?;
+        enc.set_buffer(1, y_bf16)?;
+        enc.set_bytes(2, &p)?;
+        enc.dispatch_threadgroups((count.div_ceil(256), 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes elementwise `y = max(0, x)^2` on FP32 (supports in-place `x == y`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on zero/overflow count or undersized buffers.
+    pub fn relu2_f32(
+        &self,
+        enc: &mut B::Batch,
+        x_f32: B::View<'_>,
+        y_f32: B::View<'_>,
+        count: usize,
+    ) -> Result<()> {
+        const K: &str = "SharedRelu2MoeOps::relu2_f32";
+        if count == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "count must be non-zero".to_owned(),
+            });
+        }
+        let need = checked_bytes(K, &[count], 4)?;
+        check_len(K, "x_f32", x_f32.len_bytes(), need)?;
+        check_len(K, "y_f32", y_f32.len_bytes(), need)?;
+        let p = Relu2ElemParams {
+            count: u32::try_from(count).map_err(|_| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "count overflow".to_owned(),
+            })?,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        enc.set_kernel(&self.relu2_f32)?;
+        enc.set_buffer(0, x_f32)?;
+        enc.set_buffer(1, y_f32)?;
+        enc.set_bytes(2, &p)?;
+        enc.dispatch_threadgroups((count.div_ceil(256), 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes full BF16 2-matrix ReLU² MoE (`up_relu2` + `down_combine`) into `out_f32`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bf16_moe_forward_f32(
+        &self,
+        enc: &mut B::Batch,
+        x_bf16: B::View<'_>,
+        w1_bf16: B::View<'_>,
+        w2_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        inter_bf16: B::View<'_>,
+        out_f32: B::View<'_>,
+        p: Relu2MoeParams,
+    ) -> Result<()> {
+        const K: &str = "SharedRelu2MoeOps::bf16_moe_forward_f32";
+        validate_moe_basic(K, &p)?;
+        let t = p.num_tokens as usize;
+        let k = p.top_k as usize;
+        let d = p.hidden_dim as usize;
+        let inter = p.inter_dim as usize;
+        let e = p.num_experts as usize;
+        let pairs = t * k;
+        check_len(K, "x", x_bf16.len_bytes(), checked_bytes(K, &[t, d], 2)?)?;
+        check_len(
+            K,
+            "w1",
+            w1_bf16.len_bytes(),
+            checked_bytes(K, &[e, inter, d], 2)?,
+        )?;
+        check_len(
+            K,
+            "w2",
+            w2_bf16.len_bytes(),
+            checked_bytes(K, &[e, d, inter], 2)?,
+        )?;
+        check_len(
+            K,
+            "topk_idx",
+            topk_idx_u32.len_bytes(),
+            checked_bytes(K, &[pairs], 4)?,
+        )?;
+        check_len(
+            K,
+            "topk_w",
+            topk_w_f32.len_bytes(),
+            checked_bytes(K, &[pairs], 4)?,
+        )?;
+        check_len(
+            K,
+            "inter",
+            inter_bf16.len_bytes(),
+            checked_bytes(K, &[pairs, inter], 2)?,
+        )?;
+        check_len(K, "out", out_f32.len_bytes(), checked_bytes(K, &[t, d], 4)?)?;
+
+        enc.set_kernel(&self.bf16_up_relu2)?;
+        enc.set_buffer(0, x_bf16)?;
+        enc.set_buffer(1, w1_bf16)?;
+        enc.set_buffer(2, B::reborrow(topk_idx_u32))?;
+        enc.set_buffer(3, B::reborrow(inter_bf16))?;
+        enc.set_bytes(4, &p)?;
+        enc.dispatch_threadgroups((inter.div_ceil(4), pairs, 1), (128, 1, 1))?;
+        enc.barrier()?;
+
+        enc.set_kernel(&self.bf16_down_combine)?;
+        enc.set_buffer(0, inter_bf16)?;
+        enc.set_buffer(1, w2_bf16)?;
+        enc.set_buffer(2, topk_idx_u32)?;
+        enc.set_buffer(3, topk_w_f32)?;
+        enc.set_buffer(4, out_f32)?;
+        enc.set_bytes(5, &p)?;
+        enc.dispatch_threadgroups((d.div_ceil(4), t, 1), (128, 1, 1))
+    }
+
+    /// Encodes NVFP4 `[1, 16]` 2-matrix ReLU² MoE (`up_relu2` + `down_combine`), automatically
+    /// using expert-grouped multi-token execution when `T >= 2` and optional tile scratch is
+    /// supplied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nvfp4_moe_relu2_forward_f32(
+        &self,
+        enc: &mut B::Batch,
+        nvfp_ops: &SharedNvfpOps<B>,
+        x_bf16: B::View<'_>,
+        w1: B::View<'_>,
+        ws1: B::View<'_>,
+        amax1: B::View<'_>,
+        w2: B::View<'_>,
+        ws2: B::View<'_>,
+        amax2: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        inter_bf16: B::View<'_>,
+        out_f32: B::View<'_>,
+        grouped_scratch: Option<(B::View<'_>, B::View<'_>, B::View<'_>)>,
+        p: Relu2MoeParams,
+    ) -> Result<()> {
+        const K: &str = "SharedRelu2MoeOps::nvfp4_moe_relu2_forward_f32";
+        validate_moe_basic(K, &p)?;
+        let t = p.num_tokens as usize;
+        let k = p.top_k as usize;
+        let d = p.hidden_dim as usize;
+        let inter = p.inter_dim as usize;
+        let e = p.num_experts as usize;
+        if !d.is_multiple_of(16)
+            || !inter.is_multiple_of(16)
+            || !p.outer_denom.is_finite()
+            || p.outer_denom <= 0.0
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "NVFP4 MoE requires hidden_dim & inter_dim multiples of 16 and \
+                         outer_denom > 0"
+                    .to_owned(),
+            });
+        }
+        let pairs = t * k;
+        check_len(K, "x", x_bf16.len_bytes(), checked_bytes(K, &[t, d], 2)?)?;
+        check_len(
+            K,
+            "w1",
+            w1.len_bytes(),
+            checked_bytes(K, &[e, inter, d / 2], 1)?,
+        )?;
+        check_len(
+            K,
+            "ws1",
+            ws1.len_bytes(),
+            checked_bytes(K, &[e, inter, d / 16], 1)?,
+        )?;
+        check_len(K, "amax1", amax1.len_bytes(), checked_bytes(K, &[e], 4)?)?;
+        check_len(
+            K,
+            "w2",
+            w2.len_bytes(),
+            checked_bytes(K, &[e, d, inter / 2], 1)?,
+        )?;
+        check_len(
+            K,
+            "ws2",
+            ws2.len_bytes(),
+            checked_bytes(K, &[e, d, inter / 16], 1)?,
+        )?;
+        check_len(K, "amax2", amax2.len_bytes(), checked_bytes(K, &[e], 4)?)?;
+        check_len(
+            K,
+            "topk_idx",
+            topk_idx_u32.len_bytes(),
+            checked_bytes(K, &[pairs], 4)?,
+        )?;
+        check_len(
+            K,
+            "topk_w",
+            topk_w_f32.len_bytes(),
+            checked_bytes(K, &[pairs], 4)?,
+        )?;
+        check_len(
+            K,
+            "inter",
+            inter_bf16.len_bytes(),
+            checked_bytes(K, &[pairs, inter], 2)?,
+        )?;
+        check_len(K, "out", out_f32.len_bytes(), checked_bytes(K, &[t, d], 4)?)?;
+
+        let nvfp_p = NvfpMoeParams {
+            num_tokens: p.num_tokens,
+            top_k: p.top_k,
+            hidden_dim: p.hidden_dim,
+            inter_dim: p.inter_dim,
+            gate_softcap: 1.0,
+            up_softcap: 1.0,
+            outer_denom: p.outer_denom,
+            num_experts: p.num_experts,
+        };
+
+        if t >= 2
+            && e <= NVFP_MOE_GROUPED_MAX_EXPERTS
+            && let Some((tiles_buf, tile_count_buf, partial_out_f32)) = grouped_scratch
+        {
+            check_len(
+                K,
+                "tiles",
+                tiles_buf.len_bytes(),
+                checked_bytes(K, &[pairs], NVFP_MOE_TILE_BYTES)?,
+            )?;
+            check_len(K, "tile_count", tile_count_buf.len_bytes(), 12)?;
+            check_len(
+                K,
+                "partial_out",
+                partial_out_f32.len_bytes(),
+                checked_bytes(K, &[pairs, d], 4)?,
+            )?;
+
+            enc.set_kernel(&self.build_tiles)?;
+            enc.set_buffer(0, B::reborrow(topk_idx_u32))?;
+            enc.set_buffer(1, B::reborrow(tiles_buf))?;
+            enc.set_buffer(2, B::reborrow(tile_count_buf))?;
+            enc.set_bytes(3, &nvfp_p)?;
+            enc.dispatch_threadgroups((1, 1, 1), (128, 1, 1))?;
+            enc.barrier()?;
+
+            enc.set_kernel(&self.nvfp4_up_relu2_grouped)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w1)?;
+            enc.set_buffer(2, ws1)?;
+            enc.set_buffer(3, amax1)?;
+            enc.set_buffer(4, B::reborrow(tiles_buf))?;
+            enc.set_buffer(5, B::reborrow(tile_count_buf))?;
+            enc.set_buffer(6, B::reborrow(inter_bf16))?;
+            enc.set_bytes(7, &p)?;
+            enc.dispatch_threadgroups((inter.div_ceil(4), pairs, 1), (128, 1, 1))?;
+            enc.barrier()?;
+
+            enc.set_kernel(&self.nvfp4_down_grouped)?;
+            enc.set_buffer(0, inter_bf16)?;
+            enc.set_buffer(1, w2)?;
+            enc.set_buffer(2, ws2)?;
+            enc.set_buffer(3, amax2)?;
+            enc.set_buffer(4, topk_w_f32)?;
+            enc.set_buffer(5, tiles_buf)?;
+            enc.set_buffer(6, tile_count_buf)?;
+            enc.set_buffer(7, B::reborrow(partial_out_f32))?;
+            enc.set_bytes(8, &nvfp_p)?;
+            enc.dispatch_threadgroups((d.div_ceil(16), pairs, 1), (128, 1, 1))?;
+            enc.barrier()?;
+
+            enc.set_kernel(&self.reduce_pairs)?;
+            enc.set_buffer(0, partial_out_f32)?;
+            enc.set_buffer(1, topk_idx_u32)?;
+            enc.set_buffer(2, out_f32)?;
+            enc.set_bytes(3, &nvfp_p)?;
+            return enc.dispatch_threadgroups((d.div_ceil(256), t, 1), (256, 1, 1));
+        }
+
+        enc.set_kernel(&self.nvfp4_up_relu2)?;
+        enc.set_buffer(0, x_bf16)?;
+        enc.set_buffer(1, w1)?;
+        enc.set_buffer(2, ws1)?;
+        enc.set_buffer(3, amax1)?;
+        enc.set_buffer(4, B::reborrow(topk_idx_u32))?;
+        enc.set_buffer(5, B::reborrow(inter_bf16))?;
+        enc.set_bytes(6, &p)?;
+        enc.dispatch_threadgroups((inter.div_ceil(4), pairs, 1), (128, 1, 1))?;
+        enc.barrier()?;
+
+        nvfp_ops.nvfp4_moe_down_combine_f32(
+            enc,
+            inter_bf16,
+            w2,
+            ws2,
+            amax2,
+            topk_idx_u32,
+            topk_w_f32,
+            out_f32,
+            nvfp_p,
+        )
+    }
+
+    /// Encodes MXFP8 `[1, 32]` 2-matrix ReLU² MoE (`up_relu2` + `down_combine`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mxfp8_moe_relu2_forward_f32(
+        &self,
+        enc: &mut B::Batch,
+        nvfp_ops: &SharedNvfpOps<B>,
+        x_bf16: B::View<'_>,
+        w1: B::View<'_>,
+        ws1: B::View<'_>,
+        w2: B::View<'_>,
+        ws2: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        inter_bf16: B::View<'_>,
+        out_f32: B::View<'_>,
+        p: Relu2MoeParams,
+    ) -> Result<()> {
+        const K: &str = "SharedRelu2MoeOps::mxfp8_moe_relu2_forward_f32";
+        validate_moe_basic(K, &p)?;
+        let t = p.num_tokens as usize;
+        let k = p.top_k as usize;
+        let d = p.hidden_dim as usize;
+        let inter = p.inter_dim as usize;
+        let e = p.num_experts as usize;
+        if !d.is_multiple_of(32) || !inter.is_multiple_of(32) {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "MXFP8 MoE requires hidden_dim & inter_dim multiples of 32".to_owned(),
+            });
+        }
+        let pairs = t * k;
+        check_len(K, "x", x_bf16.len_bytes(), checked_bytes(K, &[t, d], 2)?)?;
+        check_len(
+            K,
+            "w1",
+            w1.len_bytes(),
+            checked_bytes(K, &[e, inter, d], 1)?,
+        )?;
+        check_len(
+            K,
+            "ws1",
+            ws1.len_bytes(),
+            checked_bytes(K, &[e, inter, d / 32], 1)?,
+        )?;
+        check_len(
+            K,
+            "w2",
+            w2.len_bytes(),
+            checked_bytes(K, &[e, d, inter], 1)?,
+        )?;
+        check_len(
+            K,
+            "ws2",
+            ws2.len_bytes(),
+            checked_bytes(K, &[e, d, inter / 32], 1)?,
+        )?;
+        check_len(
+            K,
+            "topk_idx",
+            topk_idx_u32.len_bytes(),
+            checked_bytes(K, &[pairs], 4)?,
+        )?;
+        check_len(
+            K,
+            "topk_w",
+            topk_w_f32.len_bytes(),
+            checked_bytes(K, &[pairs], 4)?,
+        )?;
+        check_len(
+            K,
+            "inter",
+            inter_bf16.len_bytes(),
+            checked_bytes(K, &[pairs, inter], 2)?,
+        )?;
+        check_len(K, "out", out_f32.len_bytes(), checked_bytes(K, &[t, d], 4)?)?;
+
+        enc.set_kernel(&self.mxfp8_up_relu2)?;
+        enc.set_buffer(0, x_bf16)?;
+        enc.set_buffer(1, w1)?;
+        enc.set_buffer(2, ws1)?;
+        enc.set_buffer(3, B::reborrow(topk_idx_u32))?;
+        enc.set_buffer(4, B::reborrow(inter_bf16))?;
+        enc.set_bytes(5, &p)?;
+        enc.dispatch_threadgroups((inter.div_ceil(4), pairs, 1), (128, 1, 1))?;
+        enc.barrier()?;
+
+        let nvfp_p = NvfpMoeParams {
+            num_tokens: p.num_tokens,
+            top_k: p.top_k,
+            hidden_dim: p.hidden_dim,
+            inter_dim: p.inter_dim,
+            gate_softcap: 1.0,
+            up_softcap: 1.0,
+            outer_denom: 1.0,
+            num_experts: p.num_experts,
+        };
+        nvfp_ops.mxfp8_moe_down_combine_f32(
+            enc,
+            inter_bf16,
+            w2,
+            ws2,
+            topk_idx_u32,
+            topk_w_f32,
+            out_f32,
+            nvfp_p,
+        )
+    }
+
+    /// Encodes 3D stacked MLX-Affine Q4 or Q8 2-matrix ReLU² MoE (`switch_mlp.{fc1,fc2}`).
+    ///
+    /// When `bits == 4`, `T >= 2`, and `grouped_scratch` is supplied, automatically runs
+    /// expert-grouped tile execution reading each active expert weight once per up to 8 tokens.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on unsupported `bits`/`group_size` or undersized
+    /// buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_moe_relu2_forward_f32(
+        &self,
+        enc: &mut B::Batch,
+        bits: u32,
+        x_bf16: B::View<'_>,
+        w1_q: B::View<'_>,
+        s1_bf16: B::View<'_>,
+        z1_bf16: B::View<'_>,
+        w2_q: B::View<'_>,
+        s2_bf16: B::View<'_>,
+        z2_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        inter_bf16: B::View<'_>,
+        out_f32: B::View<'_>,
+        grouped_scratch: Option<(B::View<'_>, B::View<'_>, B::View<'_>)>,
+        p: Relu2MoeParams,
+    ) -> Result<()> {
+        const K: &str = "SharedRelu2MoeOps::mlx_moe_relu2_forward_f32";
+        validate_moe_basic(K, &p)?;
+        if !matches!(bits, 4 | 8) || !matches!(p.group_size, 32 | 64 | 128) {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!(
+                    "unsupported MLX MoE bits={bits}, group_size={}",
+                    p.group_size
+                ),
+            });
+        }
+        let t = p.num_tokens as usize;
+        let k = p.top_k as usize;
+        let d = p.hidden_dim as usize;
+        let inter = p.inter_dim as usize;
+        let e = p.num_experts as usize;
+        let gs = p.group_size as usize;
+        if !d.is_multiple_of(gs) || !inter.is_multiple_of(gs) {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!(
+                    "hidden_dim ({d}) and inter_dim ({inter}) must be multiples of group_size \
+                     ({gs})"
+                ),
+            });
+        }
+        let pairs = t * k;
+        let w1_cols = (d * bits as usize) / 8;
+        let w2_cols = (inter * bits as usize) / 8;
+        check_len(K, "x", x_bf16.len_bytes(), checked_bytes(K, &[t, d], 2)?)?;
+        check_len(
+            K,
+            "w1_q",
+            w1_q.len_bytes(),
+            checked_bytes(K, &[e, inter, w1_cols], 1)?,
+        )?;
+        check_len(
+            K,
+            "s1",
+            s1_bf16.len_bytes(),
+            checked_bytes(K, &[e, inter, d / gs], 2)?,
+        )?;
+        check_len(
+            K,
+            "z1",
+            z1_bf16.len_bytes(),
+            checked_bytes(K, &[e, inter, d / gs], 2)?,
+        )?;
+        check_len(
+            K,
+            "w2_q",
+            w2_q.len_bytes(),
+            checked_bytes(K, &[e, d, w2_cols], 1)?,
+        )?;
+        check_len(
+            K,
+            "s2",
+            s2_bf16.len_bytes(),
+            checked_bytes(K, &[e, d, inter / gs], 2)?,
+        )?;
+        check_len(
+            K,
+            "z2",
+            z2_bf16.len_bytes(),
+            checked_bytes(K, &[e, d, inter / gs], 2)?,
+        )?;
+        check_len(
+            K,
+            "topk_idx",
+            topk_idx_u32.len_bytes(),
+            checked_bytes(K, &[pairs], 4)?,
+        )?;
+        check_len(
+            K,
+            "topk_w",
+            topk_w_f32.len_bytes(),
+            checked_bytes(K, &[pairs], 4)?,
+        )?;
+        check_len(
+            K,
+            "inter",
+            inter_bf16.len_bytes(),
+            checked_bytes(K, &[pairs, inter], 2)?,
+        )?;
+        check_len(K, "out", out_f32.len_bytes(), checked_bytes(K, &[t, d], 4)?)?;
+
+        if bits == 4
+            && t >= 2
+            && e <= NVFP_MOE_GROUPED_MAX_EXPERTS
+            && let Some((tiles_buf, tile_count_buf, partial_out_f32)) = grouped_scratch
+        {
+            check_len(
+                K,
+                "tiles",
+                tiles_buf.len_bytes(),
+                checked_bytes(K, &[pairs], NVFP_MOE_TILE_BYTES)?,
+            )?;
+            check_len(K, "tile_count", tile_count_buf.len_bytes(), 12)?;
+            check_len(
+                K,
+                "partial_out",
+                partial_out_f32.len_bytes(),
+                checked_bytes(K, &[pairs, d], 4)?,
+            )?;
+            let tile_p = NvfpMoeParams {
+                num_tokens: p.num_tokens,
+                top_k: p.top_k,
+                hidden_dim: p.hidden_dim,
+                inter_dim: p.inter_dim,
+                gate_softcap: 0.0,
+                up_softcap: 0.0,
+                outer_denom: 1.0,
+                num_experts: p.num_experts,
+            };
+
+            let use_nax = self.mlx_up_relu2_grouped_nax_4b.is_some()
+                && self.mlx_down_grouped_nax_4b.is_some()
+                && d.is_multiple_of(32)
+                && inter.is_multiple_of(32);
+            let mut p_grouped = p;
+            p_grouped.pad0 = u32::from(use_nax);
+
+            // Partition `tiles_buf` (`>= pairs * 40` bytes) into 16-byte-aligned CSR slices:
+            //   - `tiles_v`:  `pairs * 16` bytes (`MlxMoeTile[pairs]`)
+            //   - `sorted_v`: `pairs * 4`  bytes (`u32[pairs]`)
+            let tiles_bytes = pairs * 16;
+            let sorted_bytes = pairs * 4;
+            let tiles_v = tiles_buf.subslice(0, tiles_bytes)?;
+            let sorted_v = tiles_buf.subslice(tiles_bytes, sorted_bytes)?;
+
+            enc.set_kernel(&self.mlx_build_tiles)?;
+            enc.set_buffer(0, B::reborrow(topk_idx_u32))?;
+            enc.set_buffer(1, B::reborrow(tiles_v))?;
+            enc.set_buffer(2, B::reborrow(sorted_v))?;
+            enc.set_buffer(3, B::reborrow(tile_count_buf))?;
+            enc.set_bytes(4, &p_grouped)?;
+            enc.dispatch_threadgroups((1, 1, 1), (128, 1, 1))?;
+            enc.barrier()?;
+
+            // Tight guaranteed Y-grid bounds:
+            //   - NAX mode (`BM = 32`): at most 1 SIMT tile (`cnt <= 2`) per expert -> `min(E,
+            //     pairs)`, and at most `min(pairs / 3, pairs / 32 + E)` NAX tiles (`cnt in
+            //     3..=32`).
+            //   - SIMT fallback (`BM = 8`): at most `min(pairs, pairs / 8 + E)` tiles total.
+            let simt_tile_bound = if use_nax {
+                e.min(pairs).max(1)
+            } else {
+                pairs.min(pairs / 8 + e).max(1)
+            };
+            let nax_tile_bound = (pairs / 3).min(pairs / 32 + e);
+
+            enc.set_kernel(&self.mlx_up_relu2_grouped_4b)?;
+            enc.set_buffer(0, B::reborrow(x_bf16))?;
+            enc.set_buffer(1, B::reborrow(w1_q))?;
+            enc.set_buffer(2, B::reborrow(s1_bf16))?;
+            enc.set_buffer(3, B::reborrow(z1_bf16))?;
+            enc.set_buffer(4, B::reborrow(tiles_v))?;
+            enc.set_buffer(5, B::reborrow(sorted_v))?;
+            enc.set_buffer(6, B::reborrow(tile_count_buf))?;
+            enc.set_buffer(7, B::reborrow(inter_bf16))?;
+            enc.set_bytes(8, &p_grouped)?;
+            enc.dispatch_threadgroups((inter.div_ceil(16), simt_tile_bound, 1), (128, 1, 1))?;
+
+            if let Some(ref nax_up) = self.mlx_up_relu2_grouped_nax_4b
+                && use_nax
+                && nax_tile_bound > 0
+            {
+                enc.set_kernel(nax_up)?;
+                enc.set_buffer(0, x_bf16)?;
+                enc.set_buffer(1, w1_q)?;
+                enc.set_buffer(2, s1_bf16)?;
+                enc.set_buffer(3, z1_bf16)?;
+                enc.set_buffer(4, B::reborrow(tiles_v))?;
+                enc.set_buffer(5, B::reborrow(sorted_v))?;
+                enc.set_buffer(6, B::reborrow(tile_count_buf))?;
+                enc.set_buffer(7, B::reborrow(inter_bf16))?;
+                enc.set_bytes(8, &p_grouped)?;
+                enc.dispatch_threadgroups((inter.div_ceil(64), nax_tile_bound, 1), (128, 1, 1))?;
+            }
+            enc.barrier()?;
+
+            enc.set_kernel(&self.mlx_down_grouped_4b)?;
+            enc.set_buffer(0, B::reborrow(inter_bf16))?;
+            enc.set_buffer(1, B::reborrow(w2_q))?;
+            enc.set_buffer(2, B::reborrow(s2_bf16))?;
+            enc.set_buffer(3, B::reborrow(z2_bf16))?;
+            enc.set_buffer(4, B::reborrow(tiles_v))?;
+            enc.set_buffer(5, B::reborrow(sorted_v))?;
+            enc.set_buffer(6, B::reborrow(tile_count_buf))?;
+            enc.set_buffer(7, B::reborrow(topk_w_f32))?;
+            enc.set_buffer(8, B::reborrow(partial_out_f32))?;
+            enc.set_bytes(9, &p_grouped)?;
+            enc.dispatch_threadgroups((d.div_ceil(16), simt_tile_bound, 1), (128, 1, 1))?;
+
+            if let Some(ref nax_dn) = self.mlx_down_grouped_nax_4b
+                && use_nax
+                && nax_tile_bound > 0
+            {
+                enc.set_kernel(nax_dn)?;
+                enc.set_buffer(0, inter_bf16)?;
+                enc.set_buffer(1, w2_q)?;
+                enc.set_buffer(2, s2_bf16)?;
+                enc.set_buffer(3, z2_bf16)?;
+                enc.set_buffer(4, tiles_v)?;
+                enc.set_buffer(5, sorted_v)?;
+                enc.set_buffer(6, tile_count_buf)?;
+                enc.set_buffer(7, topk_w_f32)?;
+                enc.set_buffer(8, B::reborrow(partial_out_f32))?;
+                enc.set_bytes(9, &p_grouped)?;
+                enc.dispatch_threadgroups((d.div_ceil(64), nax_tile_bound, 1), (128, 1, 1))?;
+            }
+            enc.barrier()?;
+
+            enc.set_kernel(&self.reduce_pairs)?;
+            enc.set_buffer(0, partial_out_f32)?;
+            enc.set_buffer(1, topk_idx_u32)?;
+            enc.set_buffer(2, out_f32)?;
+            enc.set_bytes(3, &tile_p)?;
+            return enc.dispatch_threadgroups((d.div_ceil(256), t, 1), (256, 1, 1));
+        }
+
+        let (up_k, down_k, rows_per_tg) = if bits == 4 {
+            (&self.mlx_up_relu2_4b, &self.mlx_down_combine_4b, 8usize)
+        } else {
+            (&self.mlx_up_relu2_8b, &self.mlx_down_combine_8b, 4usize)
+        };
+
+        enc.set_kernel(up_k)?;
+        enc.set_buffer(0, x_bf16)?;
+        enc.set_buffer(1, w1_q)?;
+        enc.set_buffer(2, s1_bf16)?;
+        enc.set_buffer(3, z1_bf16)?;
+        enc.set_buffer(4, B::reborrow(topk_idx_u32))?;
+        enc.set_buffer(5, B::reborrow(inter_bf16))?;
+        enc.set_bytes(6, &p)?;
+        enc.dispatch_threadgroups((inter.div_ceil(rows_per_tg), pairs, 1), (128, 1, 1))?;
+        enc.barrier()?;
+
+        enc.set_kernel(down_k)?;
+        enc.set_buffer(0, inter_bf16)?;
+        enc.set_buffer(1, w2_q)?;
+        enc.set_buffer(2, s2_bf16)?;
+        enc.set_buffer(3, z2_bf16)?;
+        enc.set_buffer(4, topk_idx_u32)?;
+        enc.set_buffer(5, topk_w_f32)?;
+        enc.set_buffer(6, out_f32)?;
+        enc.set_bytes(7, &p)?;
+        enc.dispatch_threadgroups((d.div_ceil(rows_per_tg), t, 1), (128, 1, 1))
+    }
+
+    /// Encodes only the up+ReLU² stage of MLX-Affine Q4/Q8 sparse MoE (allows overlapping
+    /// `relu2_bf16(shared_inter)` concurrently with routed `up` on `T == 1` decode).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_moe_up_relu2_bf16(
+        &self,
+        enc: &mut B::Batch,
+        bits: u32,
+        x_bf16: B::View<'_>,
+        w1_q: B::View<'_>,
+        s1_bf16: B::View<'_>,
+        z1_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        inter_bf16: B::View<'_>,
+        p: Relu2MoeParams,
+    ) -> Result<()> {
+        const K: &str = "SharedRelu2MoeOps::mlx_moe_up_relu2_bf16";
+        validate_moe_basic(K, &p)?;
+        let (up_k, rows_per_tg) = if bits == 4 {
+            (&self.mlx_up_relu2_4b, 8usize)
+        } else if bits == 8 {
+            (&self.mlx_up_relu2_8b, 4usize)
+        } else {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!("unsupported MLX MoE bit width {bits}"),
+            });
+        };
+        let pairs = (p.num_tokens as usize) * (p.top_k as usize);
+        let inter = p.inter_dim as usize;
+        enc.set_kernel(up_k)?;
+        enc.set_buffer(0, x_bf16)?;
+        enc.set_buffer(1, w1_q)?;
+        enc.set_buffer(2, s1_bf16)?;
+        enc.set_buffer(3, z1_bf16)?;
+        enc.set_buffer(4, topk_idx_u32)?;
+        enc.set_buffer(5, inter_bf16)?;
+        enc.set_bytes(6, &p)?;
+        enc.dispatch_threadgroups((inter.div_ceil(rows_per_tg), pairs, 1), (128, 1, 1))
+    }
+
+    /// Encodes only the down+combine stage of MLX-Affine Q4/Q8 sparse MoE (allows overlapping
+    /// `shared_down` concurrently with routed `down` on `T == 1` decode).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_moe_down_combine_f32(
+        &self,
+        enc: &mut B::Batch,
+        bits: u32,
+        inter_bf16: B::View<'_>,
+        w2_q: B::View<'_>,
+        s2_bf16: B::View<'_>,
+        z2_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        out_f32: B::View<'_>,
+        p: Relu2MoeParams,
+    ) -> Result<()> {
+        const K: &str = "SharedRelu2MoeOps::mlx_moe_down_combine_f32";
+        validate_moe_basic(K, &p)?;
+        let (down_k, rows_per_tg) = if bits == 4 {
+            (&self.mlx_down_combine_4b, 8usize)
+        } else if bits == 8 {
+            (&self.mlx_down_combine_8b, 4usize)
+        } else {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!("unsupported MLX MoE bit width {bits}"),
+            });
+        };
+        let d = p.hidden_dim as usize;
+        let t = p.num_tokens as usize;
+        enc.set_kernel(down_k)?;
+        enc.set_buffer(0, inter_bf16)?;
+        enc.set_buffer(1, w2_q)?;
+        enc.set_buffer(2, s2_bf16)?;
+        enc.set_buffer(3, z2_bf16)?;
+        enc.set_buffer(4, topk_idx_u32)?;
+        enc.set_buffer(5, topk_w_f32)?;
+        enc.set_buffer(6, out_f32)?;
+        enc.set_bytes(7, &p)?;
+        enc.dispatch_threadgroups((d.div_ceil(rows_per_tg), t, 1), (128, 1, 1))
+    }
+}
+
+fn validate_moe_basic(kernel: &'static str, p: &Relu2MoeParams) -> Result<()> {
+    if p.num_tokens == 0
+        || p.top_k == 0
+        || p.hidden_dim == 0
+        || p.inter_dim == 0
+        || p.num_experts == 0
+        || p.top_k > p.num_experts
+    {
+        return Err(BackendError::InvalidArgs {
+            kernel,
+            reason: format!("invalid Relu2MoeParams: {p:?}"),
+        });
+    }
+    Ok(())
+}

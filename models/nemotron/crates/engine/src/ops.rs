@@ -1,0 +1,425 @@
+//! Backend-generic `tensa-ops` kernel bundle and dense BF16 glue dispatchers for
+//! `tensa-nemotron` (`clade:RFC-160`, `clade:PLAN-122`).
+//!
+//! Zero model-private shaders: every compute kernel is loaded from `tensa-ops` identically on
+//! Apple Metal (Metal 2/3/4 NAX) and NVIDIA CUDA (SM80+ Tensor Cores).
+#![forbid(unsafe_code)]
+
+use std::{fmt, sync::Arc};
+
+use tensa_core::{
+    Backend, BackendError, DType, DeviceBuffer, DeviceKind, GemmDescriptor, GemmLayout,
+    KernelEncoder, KernelLibrary, Placement, Result as CoreResult,
+};
+use tensa_ops::{
+    SharedKvRotOps, SharedMamba2Ops, SharedMoeRouterOps, SharedNopeAttnOps, SharedNvfpOps,
+    SharedQuantOps, SharedRelu2MoeOps,
+};
+
+/// Backend extension loading the shared `tensa-ops` library generically across Metal and CUDA.
+pub trait NemotronBackend: Backend {
+    /// Loads all shared `tensa-ops` compute pipelines bound to `self`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates shader library compilation or kernel lookup errors.
+    fn load_nemotron_ops(self: &Arc<Self>) -> CoreResult<NemotronOps<Self>>;
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+impl NemotronBackend for tensa_metal::MetalContext {
+    fn load_nemotron_ops(self: &Arc<Self>) -> CoreResult<NemotronOps<Self>> {
+        let lib = tensa_ops::metal::SharedOpsLibrary::load(Arc::clone(self))?;
+        NemotronOps::from_library(self.as_ref(), lib.library())
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl NemotronBackend for tensa_cuda::CudaContext {
+    fn load_nemotron_ops(self: &Arc<Self>) -> CoreResult<NemotronOps<Self>> {
+        let lib = tensa_ops::cuda::SharedOpsLibrary::load(Arc::clone(self))?;
+        NemotronOps::from_library(self.as_ref(), lib.library())
+    }
+}
+
+/// Complete zero-allocation handle bundle of `tensa-ops` compute pipelines for `NemotronH`.
+pub struct NemotronOps<B: Backend> {
+    /// MLX-Affine Q4/Q8 linear, embedding, and fused LM-head argmax ops.
+    pub quant: SharedQuantOps<B>,
+    /// NVFP4 `[1,16]` & MXFP8 `[1,32]` linear + MoE down ops.
+    pub nvfp: SharedNvfpOps<B>,
+    /// Mamba-2 Conv1d+SiLU, `T=1` SSM step, Chunked SSD, and `MambaRMSNormGated` ops.
+    pub mamba2: SharedMamba2Ops<B>,
+    /// Warp-parallel Sigmoid + `e_score_correction_bias` Top-K MoE router.
+    pub router: SharedMoeRouterOps<B>,
+    /// 2-matrix ReLU² MoE (BF16 / NVFP4 / MXFP8 / MLX-Q4/Q8) and standalone `relu2`.
+    pub relu2_moe: SharedRelu2MoeOps<B>,
+    /// NoPE GQA FlashAttention & Split-KV FlashDecoding (BF16 & RotQ4 KV).
+    pub nope_attn: SharedNopeAttnOps<B>,
+    /// 4-bit Walsh-Hadamard rotated KV compression & FWHT ops.
+    pub kv_rot: SharedKvRotOps<B>,
+    // Shared BF16 primitives from `tensa-ops` (`dense_bf16.{metal,cu}`)
+    bf16_gemv: B::Kernel,
+    bf16_gemv_smallm: B::Kernel,
+    bf16_gemm: B::Kernel,
+    bf16_gemm_nax: Option<B::Kernel>,
+    embed_lookup_bf16: B::Kernel,
+    rmsnorm_bf16: B::Kernel,
+    add_rmsnorm_bf16: B::Kernel,
+    add_scaled_bf16: B::Kernel,
+    f32_to_bf16: B::Kernel,
+    bf16_to_f32: B::Kernel,
+    dummy_buf: B::Buffer,
+    is_cuda: bool,
+}
+
+impl<B: Backend> fmt::Debug for NemotronOps<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NemotronOps")
+            .field("has_bf16_nax", &self.bf16_gemm_nax.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend> NemotronOps<B> {
+    /// Resolves all pipelines from an already-loaded `tensa-ops` library.
+    ///
+    /// # Errors
+    ///
+    /// Propagates missing-kernel or dummy buffer allocation errors.
+    pub fn from_library(dev: &B, lib: &B::Library) -> CoreResult<Self> {
+        let caps = dev.caps();
+        let has_matrix = caps.has_matrix_units;
+        let is_cuda = caps.kind == DeviceKind::Cuda;
+        Ok(Self {
+            quant: SharedQuantOps::from_library(dev, lib)?,
+            nvfp: SharedNvfpOps::from_library(dev, lib)?,
+            mamba2: SharedMamba2Ops::from_library(dev, lib)?,
+            router: SharedMoeRouterOps::from_library(dev, lib)?,
+            relu2_moe: SharedRelu2MoeOps::from_library(lib)?,
+            nope_attn: SharedNopeAttnOps::from_library(lib)?,
+            kv_rot: SharedKvRotOps::from_library(dev, lib)?,
+            bf16_gemv: lib.kernel("bf16_gemv")?,
+            bf16_gemv_smallm: lib.kernel("bf16_gemv_smallm")?,
+            bf16_gemm: lib.kernel("bf16_gemm")?,
+            bf16_gemm_nax: has_matrix
+                .then(|| lib.kernel("bf16_gemm_nax").ok())
+                .flatten(),
+            embed_lookup_bf16: lib.kernel("embed_lookup_bf16")?,
+            rmsnorm_bf16: lib.kernel("rmsnorm_bf16")?,
+            add_rmsnorm_bf16: lib.kernel("add_rmsnorm_bf16")?,
+            add_scaled_bf16: lib.kernel("add_scaled_bf16")?,
+            f32_to_bf16: lib.kernel("f32_to_bf16")?,
+            bf16_to_f32: lib.kernel("bf16_to_f32")?,
+            dummy_buf: dev.alloc_zeroed_buffer(64, Placement::Device)?,
+            is_cuda,
+        })
+    }
+
+    /// Returns `true` when this kernel bundle targets NVIDIA CUDA.
+    #[must_use]
+    pub const fn is_cuda(&self) -> bool {
+        self.is_cuda
+    }
+
+    /// Encodes BF16 embedding lookup `out[T, D] = embed[ids[t], :]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on overflow or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn embed_bf16(
+        &self,
+        enc: &mut B::Batch,
+        ids_u32: B::View<'_>,
+        embed_bf16: B::View<'_>,
+        out_bf16: B::View<'_>,
+        seq_len: usize,
+        embed_dim: usize,
+        vocab_size: usize,
+    ) -> CoreResult<()> {
+        if seq_len == 0 {
+            return Ok(());
+        }
+        let s_u = to_u32("embed_bf16.s", seq_len)?;
+        let d_u = to_u32("embed_bf16.d", embed_dim)?;
+        let v_u = to_u32("embed_bf16.v", vocab_size)?;
+        let scale = 1.0_f32;
+        enc.set_kernel(&self.embed_lookup_bf16)?;
+        enc.set_buffer(0, ids_u32)?;
+        enc.set_buffer(1, embed_bf16)?;
+        enc.set_buffer(2, out_bf16)?;
+        enc.set_bytes(3, &s_u)?;
+        enc.set_bytes(4, &d_u)?;
+        enc.set_bytes(5, &v_u)?;
+        enc.set_bytes(6, &scale)?;
+        enc.dispatch_threadgroups((embed_dim.div_ceil(64), seq_len.div_ceil(4), 1), (64, 4, 1))
+    }
+
+    /// Encodes dense BF16 linear `y[m, n] = x[m, k] @ w[n, k]^T`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid dimensions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_bf16(
+        &self,
+        enc: &mut B::Batch,
+        x_bf16: B::View<'_>,
+        w_bf16: B::View<'_>,
+        y_bf16: B::View<'_>,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> CoreResult<()> {
+        if m == 0 || k == 0 || n == 0 {
+            return Ok(());
+        }
+        let m_u = to_u32("linear_bf16.m", m)?;
+        let k_u = to_u32("linear_bf16.k", k)?;
+        let n_u = to_u32("linear_bf16.n", n)?;
+        let has_bias = 0u32;
+
+        if m == 1 {
+            enc.set_kernel(&self.bf16_gemv)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, y_bf16)?;
+            enc.set_bytes(4, &k_u)?;
+            enc.set_bytes(5, &n_u)?;
+            enc.set_bytes(6, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1))
+        } else if (2..=4).contains(&m) {
+            enc.set_kernel(&self.bf16_gemv_smallm)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, y_bf16)?;
+            enc.set_bytes(4, &m_u)?;
+            enc.set_bytes(5, &k_u)?;
+            enc.set_bytes(6, &n_u)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(8), 1, 1), (128, 1, 1))
+        } else if self.is_cuda {
+            // Prefill (m >= 16): route through cached `cuBLASLt` BF16 Tensor Core plans (`PR
+            // #225`). Decode / speculative verify (`m <= 4`) stay on pure NVRTC kernels so
+            // `GraphCache` captures the entire 52-layer step into a single CUDA Graph without
+            // cuBLASLt breaks.
+            if m >= 16
+                && enc.try_encode_gemm(
+                    B::reborrow(x_bf16),
+                    B::reborrow(w_bf16),
+                    None,
+                    B::reborrow(y_bf16),
+                    GemmDescriptor {
+                        layout: GemmLayout::Nt,
+                        in_dtype: DType::BF16,
+                        out_dtype: DType::BF16,
+                        m,
+                        n,
+                        k,
+                        alpha: 1.0,
+                        beta: 0.0,
+                    },
+                )?
+            {
+                return Ok(());
+            }
+            if let Some(ref nax) = self.bf16_gemm_nax
+                && m >= 64
+                && n >= 64
+            {
+                enc.set_kernel(nax)?;
+                enc.set_buffer(0, x_bf16)?;
+                enc.set_buffer(1, w_bf16)?;
+                enc.set_buffer(2, self.dummy_buf.view())?;
+                enc.set_buffer(3, y_bf16)?;
+                enc.set_bytes(4, &m_u)?;
+                enc.set_bytes(5, &k_u)?;
+                enc.set_bytes(6, &n_u)?;
+                enc.set_bytes(7, &has_bias)?;
+                enc.dispatch_threadgroups((n.div_ceil(128), m.div_ceil(128), 1), (256, 1, 1))
+            } else {
+                enc.set_kernel(&self.bf16_gemm)?;
+                enc.set_buffer(0, x_bf16)?;
+                enc.set_buffer(1, w_bf16)?;
+                enc.set_buffer(2, self.dummy_buf.view())?;
+                enc.set_buffer(3, y_bf16)?;
+                enc.set_bytes(4, &m_u)?;
+                enc.set_bytes(5, &k_u)?;
+                enc.set_bytes(6, &n_u)?;
+                enc.set_bytes(7, &has_bias)?;
+                enc.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1))
+            }
+        } else if let Some(ref nax) = self.bf16_gemm_nax {
+            enc.set_kernel(nax)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, y_bf16)?;
+            enc.set_bytes(4, &m_u)?;
+            enc.set_bytes(5, &k_u)?;
+            enc.set_bytes(6, &n_u)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1))
+        } else {
+            enc.set_kernel(&self.bf16_gemm)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, y_bf16)?;
+            enc.set_bytes(4, &m_u)?;
+            enc.set_bytes(5, &k_u)?;
+            enc.set_bytes(6, &n_u)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1))
+        }
+    }
+
+    /// Encodes BF16 RMSNorm `y[rows, d] = rmsnorm(x, eps) * weight`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on zero `d` or overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_bf16(
+        &self,
+        enc: &mut B::Batch,
+        x_bf16: B::View<'_>,
+        w_bf16: B::View<'_>,
+        y_bf16: B::View<'_>,
+        rows: usize,
+        d: usize,
+        eps: f32,
+    ) -> CoreResult<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let d_u = to_u32("rmsnorm_bf16.d", d)?;
+        enc.set_kernel(&self.rmsnorm_bf16)?;
+        enc.set_buffer(0, x_bf16)?;
+        enc.set_buffer(1, w_bf16)?;
+        enc.set_buffer(2, y_bf16)?;
+        enc.set_bytes(3, &d_u)?;
+        enc.set_bytes(4, &eps)?;
+        enc.dispatch_threadgroups((rows, 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes fused scaled residual add + RMSNorm:
+    /// `res_out = a + scale * b`, `norm_out = rmsnorm(res_out, eps) * weight`.
+    /// `res_out` may safely alias `a`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_rmsnorm_bf16(
+        &self,
+        enc: &mut B::Batch,
+        a_bf16: B::View<'_>,
+        b_bf16: B::View<'_>,
+        w_bf16: B::View<'_>,
+        res_out_bf16: B::View<'_>,
+        norm_out_bf16: B::View<'_>,
+        scale: f32,
+        rows: usize,
+        d: usize,
+        eps: f32,
+    ) -> CoreResult<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let d_u = to_u32("add_rmsnorm_bf16.d", d)?;
+        enc.set_kernel(&self.add_rmsnorm_bf16)?;
+        enc.set_buffer(0, a_bf16)?;
+        enc.set_buffer(1, b_bf16)?;
+        enc.set_buffer(2, w_bf16)?;
+        enc.set_buffer(3, res_out_bf16)?;
+        enc.set_buffer(4, norm_out_bf16)?;
+        enc.set_bytes(5, &scale)?;
+        enc.set_bytes(6, &d_u)?;
+        enc.set_bytes(7, &eps)?;
+        enc.dispatch_threadgroups((rows, 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes `dst = a + scale * b` in BF16 (supports `dst == a`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on count overflow.
+    pub fn add_scaled_bf16(
+        &self,
+        enc: &mut B::Batch,
+        a_bf16: B::View<'_>,
+        b_bf16: B::View<'_>,
+        dst_bf16: B::View<'_>,
+        scale: f32,
+        count: usize,
+    ) -> CoreResult<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let n_u = to_u32("add_scaled_bf16.count", count)?;
+        enc.set_kernel(&self.add_scaled_bf16)?;
+        enc.set_buffer(0, a_bf16)?;
+        enc.set_buffer(1, b_bf16)?;
+        enc.set_buffer(2, dst_bf16)?;
+        enc.set_bytes(3, &scale)?;
+        enc.set_bytes(4, &n_u)?;
+        enc.dispatch_threadgroups((count.div_ceil(256), 1, 1), (256, 1, 1))
+    }
+
+    /// Converts FP32 buffer to BF16.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on count overflow.
+    pub fn f32_to_bf16(
+        &self,
+        enc: &mut B::Batch,
+        src_f32: B::View<'_>,
+        dst_bf16: B::View<'_>,
+        count: usize,
+    ) -> CoreResult<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let n_u = to_u32("f32_to_bf16.count", count)?;
+        enc.set_kernel(&self.f32_to_bf16)?;
+        enc.set_buffer(0, src_f32)?;
+        enc.set_buffer(1, dst_bf16)?;
+        enc.set_bytes(2, &n_u)?;
+        enc.dispatch_threadgroups((count.div_ceil(256), 1, 1), (256, 1, 1))
+    }
+
+    /// Converts BF16 buffer to FP32.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on count overflow.
+    pub fn bf16_to_f32(
+        &self,
+        enc: &mut B::Batch,
+        src_bf16: B::View<'_>,
+        dst_f32: B::View<'_>,
+        count: usize,
+    ) -> CoreResult<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let n_u = to_u32("bf16_to_f32.count", count)?;
+        enc.set_kernel(&self.bf16_to_f32)?;
+        enc.set_buffer(0, src_bf16)?;
+        enc.set_buffer(1, dst_f32)?;
+        enc.set_bytes(2, &n_u)?;
+        enc.dispatch_threadgroups((count.div_ceil(256), 1, 1), (256, 1, 1))
+    }
+}
+
+fn to_u32(kernel: &'static str, v: usize) -> CoreResult<u32> {
+    u32::try_from(v).map_err(|_| BackendError::InvalidArgs {
+        kernel,
+        reason: format!("dimension {v} exceeds u32::MAX"),
+    })
+}

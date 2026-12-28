@@ -34,6 +34,7 @@ impl Checkpoint {
     #[cfg(any(
         feature = "gemma4",
         feature = "inkling2",
+        feature = "nemotron",
         feature = "qwen4",
         feature = "asr",
         feature = "tts",
@@ -91,6 +92,7 @@ impl Checkpoint {
     feature = "qwen4",
     feature = "gemma4",
     feature = "inkling2",
+    feature = "nemotron",
     feature = "tts",
     feature = "asr",
     feature = "image",
@@ -119,6 +121,10 @@ pub use gemma4::Gemma4;
 mod inkling2;
 #[cfg(feature = "inkling2")]
 pub use inkling2::{Inkling2, Inkling2KvBits, Inkling2RequantMode};
+#[cfg(feature = "nemotron")]
+mod nemotron;
+#[cfg(feature = "nemotron")]
+pub use nemotron::{Nemotron, NemotronKvBits};
 #[cfg(feature = "qwen4")]
 mod qwen4;
 #[cfg(feature = "qwen4")]

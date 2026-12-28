@@ -13,6 +13,7 @@
 //! dispatches incur zero allocations, zero locks, and zero string lookups.
 #![forbid(unsafe_code)]
 
+pub mod attn_nope;
 pub mod audio;
 pub mod autotune;
 #[cfg(feature = "cpu")]
@@ -22,17 +23,24 @@ pub mod cuda;
 pub mod infer;
 pub mod kv_rot;
 pub mod lowbit;
+pub mod mamba2;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod metal;
+pub mod moe_relu2;
+pub mod moe_router;
 pub mod nvfp;
 mod nvfp_moe_grouped;
 pub mod quant_ops;
 pub mod train;
 pub mod vision;
 mod vision_bf16;
+pub mod vision_bf16_train;
 pub mod vision_implicit;
 pub mod vision_train;
 
+pub use attn_nope::{
+    NOPE_ATTN_MAX_HEAD_DIM, NopeAttnParams, NopeKvAppendParams, SharedNopeAttnOps,
+};
 pub use audio::{
     AudioAdamWParams, AudioGemmParams, AudioInferAdaLnZeroParams, AudioInferAddCtParams,
     AudioInferBiasActParams, AudioInferBtdBctParams, AudioInferCacheExtractParams,
@@ -73,10 +81,19 @@ pub use lowbit::{
     SharedLowBitOps, block_hadamard_ortho_rot_f32_inplace, is_valid_hadamard_block_size,
     quantize_matrix_q2_eora_cpu, rademacher_sign,
 };
+pub use mamba2::{
+    MAMBA2_MAX_CHUNK_SIZE, MAMBA2_MAX_STATE_SIZE, Mamba2ConvParams, Mamba2NormParams,
+    Mamba2SsmParams, SharedMamba2Ops,
+};
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "cuda"))]
 pub use metal::TENSA_OPS_METALLIB;
 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
 pub use metal::{SharedBf16Ops, SharedF32Ops, SharedOpsLibrary, TENSA_OPS_METALLIB};
+pub use moe_relu2::{Add3RmsNormParams, Relu2ElemParams, Relu2MoeParams, SharedRelu2MoeOps};
+pub use moe_router::{
+    LOGITS_TOPK_CHUNK_SIZE, LOGITS_TOPK_MAX_K, LogitsTopKParams, MOE_ROUTER_MAX_EXPERTS,
+    MOE_ROUTER_MAX_TOP_K, MoeFusedRouterParams, MoeSigmoidRouterParams, SharedMoeRouterOps,
+};
 pub use nvfp::{
     Mxfp8MatParams, Mxfp8View, NVFP_NAX_MIN_M, Nvfp4MatParams, Nvfp4View, NvfpMoeParams,
     QkL2ClipLogScaleParams, SharedNvfpOps, SituGluParams, SoftcapParams,
@@ -90,6 +107,7 @@ pub use train::{
     SdpaBwdParams, SdpaFwdParams, SdpaMaskMode, SharedTrainOps,
 };
 pub use vision::{ChannelModMode, Conv2dSpec, SharedVisionOps, VisionActivation, VisionBackend};
+pub use vision_bf16_train::{SharedVisionBf16TrainOps, VisionBf16TrainBackend};
 pub use vision_implicit::quantize_conv2d_weights_per_channel_i8;
 pub use vision_train::{SharedVisionTrainOps, VisionTrainBackend};
 

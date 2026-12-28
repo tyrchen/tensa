@@ -34,7 +34,7 @@ export async function fetchHealth(): Promise<EngineHealth | null> {
 
 export function isChatCapableModel(model: ModelAliasInfo): boolean {
   const family = model.tensa?.descriptor?.family ?? model.owned_by;
-  if (family === "qwen4" || family === "gemma4" || family === "inkling2") {
+  if (family === "qwen4" || family === "gemma4" || family === "inkling2" || family === "nemotron") {
     return true;
   }
   const caps = model.tensa?.descriptor?.capabilities;
