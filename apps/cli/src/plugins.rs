@@ -14,8 +14,12 @@ use crate::hub::{HubOptions, resolve_or_download_model};
 
 /// Resolve startup flags and offline cache candidates before opening the runtime.
 pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
+    let llm = &args.llm;
+    let media = &args.media;
+    let extra = &args.extra;
+
     #[cfg(feature = "decide")]
-    let adapters = args
+    let adapters = extra
         .decider_adapters
         .iter()
         .map(|s| {
@@ -25,135 +29,135 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
 
     let mut models = Vec::new();
     #[cfg(feature = "qwen4")]
-    let qwen = resolve_qwen4_paths(args.qwen4_model_dir.clone(), args.tokenizer.clone()).await;
+    let qwen = resolve_qwen4_paths(llm.qwen4_model_dir.clone(), llm.tokenizer.clone()).await;
     #[cfg(feature = "train")]
-    if let Some(lm) = &args.lm_model {
+    if let Some(lm) = &extra.lm_model {
         models.push(resolve_lm(args, lm)?.into());
     }
     #[cfg(not(feature = "train"))]
-    if args.lm_model.is_some() {
+    if extra.lm_model.is_some() {
         anyhow::bail!("`--lm-model` requires building `tensa-cli` with the `train` feature");
     }
 
     #[cfg(feature = "qwen4")]
     if let Some((model_dir, tok_path, chat_tmpl)) = qwen {
-        let mut spec = host::Qwen4::new(&args.qwen4_model_id, model_dir)
+        let mut spec = host::Qwen4::new(&llm.qwen4_model_id, model_dir)
             .tokenizer(tok_path)
             .bind(args.resolved_bind());
         if let Some(path) = chat_tmpl {
             spec = spec.chat_template(path);
         }
-        if let Some(value) = &args.config {
+        if let Some(value) = &llm.config {
             spec = spec.config(value);
         }
-        if let Some(value) = &args.dense_bits {
+        if let Some(value) = &llm.dense_bits {
             spec = spec.dense_bits(value.parse().map_err(anyhow::Error::msg)?);
         }
-        if let Some(value) = &args.qwen4_paged_kv {
+        if let Some(value) = &llm.qwen4_paged_kv {
             spec = spec.paged_kv(value.parse().map_err(anyhow::Error::msg)?);
         }
-        if let Some(value) = args.qwen4_paged_kv_threshold {
+        if let Some(value) = llm.qwen4_paged_kv_threshold {
             spec = spec.paged_kv_threshold(value);
         }
-        if let Some(value) = args.qwen4_kv_hot_tokens {
+        if let Some(value) = llm.qwen4_kv_hot_tokens {
             spec = spec.kv_hot_tokens(value);
         }
-        if let Some(value) = &args.qwen4_kv_spill_dir {
+        if let Some(value) = &llm.qwen4_kv_spill_dir {
             spec = spec.kv_spill_dir(value);
         }
-        if let Some(value) = &args.qwen4_kv_snapshot_dir {
+        if let Some(value) = &llm.qwen4_kv_snapshot_dir {
             spec = spec.kv_snapshot_dir(value);
         }
-        if let Some(value) = &args.dflash2_dir {
+        if let Some(value) = &llm.dflash2_dir {
             spec = spec.dflash2_dir(value);
         }
-        if let Some(value) = &args.dflash2_format {
+        if let Some(value) = &llm.dflash2_format {
             spec = spec.dflash2_format(value);
         }
-        if args.ple_disk {
+        if llm.ple_disk {
             spec = spec.ple_disk(true);
         }
         models.push(spec.into());
     }
     #[cfg(feature = "gemma4")]
-    if let Some(dir) = args.gemma4_model_dir.clone().or_else(|| {
+    if let Some(dir) = llm.gemma4_model_dir.clone().or_else(|| {
         GEMMA4_DISCOVERY_REPOS
             .iter()
             .find_map(|repo| crate::hub::find_cached_hf_snapshot(repo))
     }) {
         models.push(
-            host::Gemma4::new(&args.gemma4_model_id, dir)
-                .quant(args.gemma4_quant.parse().map_err(anyhow::Error::msg)?)
-                .vision(!args.gemma4_no_vision)
+            host::Gemma4::new(&llm.gemma4_model_id, dir)
+                .quant(llm.gemma4_quant.parse().map_err(anyhow::Error::msg)?)
+                .vision(!llm.gemma4_no_vision)
                 .into(),
         );
     }
     #[cfg(feature = "inkling2")]
-    if let Some(dir) = args.inkling2_model_dir.clone().or_else(|| {
+    if let Some(dir) = llm.inkling2_model_dir.clone().or_else(|| {
         INKLING2_DISCOVERY_REPOS
             .iter()
             .find_map(|repo| crate::hub::find_cached_hf_snapshot(repo))
     }) {
         models.push(
-            host::Inkling2::new(&args.inkling2_model_id, dir)
-                .kv_bits(args.inkling2_kv_bits.parse().map_err(anyhow::Error::msg)?)
-                .max_context(args.inkling2_max_context)
-                .requant(args.inkling2_requant.parse().map_err(anyhow::Error::msg)?)
-                .mtp(!args.inkling2_no_mtp)
-                .vision(!args.inkling2_no_vision)
+            host::Inkling2::new(&llm.inkling2_model_id, dir)
+                .kv_bits(llm.inkling2_kv_bits.parse().map_err(anyhow::Error::msg)?)
+                .max_context(llm.inkling2_max_context)
+                .requant(llm.inkling2_requant.parse().map_err(anyhow::Error::msg)?)
+                .mtp(!llm.inkling2_no_mtp)
+                .vision(!llm.inkling2_no_vision)
                 .into(),
         );
     }
     #[cfg(feature = "nemotron")]
-    if let Some(dir) = args.nemotron_model_dir.clone().or_else(|| {
+    if let Some(dir) = llm.nemotron_model_dir.clone().or_else(|| {
         NEMOTRON_DISCOVERY_REPOS
             .iter()
             .find_map(|repo| crate::hub::find_cached_hf_snapshot(repo))
     }) {
         models.push(
-            host::Nemotron::new(&args.nemotron_model_id, dir)
-                .kv_bits(args.nemotron_kv_bits.parse().map_err(anyhow::Error::msg)?)
-                .max_context(args.nemotron_max_context)
-                .prefix_slots(args.nemotron_prefix_slots)
+            host::Nemotron::new(&llm.nemotron_model_id, dir)
+                .kv_bits(llm.nemotron_kv_bits.parse().map_err(anyhow::Error::msg)?)
+                .max_context(llm.nemotron_max_context)
+                .prefix_slots(llm.nemotron_prefix_slots)
                 .into(),
         );
     }
     #[cfg(feature = "asr")]
-    if let Some(dir) = args
+    if let Some(dir) = media
         .asr_model_dir
         .clone()
         .or_else(|| crate::hub::find_cached_hf_snapshot(serve::NANO_MODEL))
         .or_else(|| crate::hub::find_cached_hf_snapshot(serve::FULL_MODEL))
     {
-        let mut spec = host::CohereAsr::new(&args.asr_model_id, dir);
-        if let Some(path) = &args.asr_lora {
+        let mut spec = host::CohereAsr::new(&media.asr_model_id, dir);
+        if let Some(path) = &media.asr_lora {
             spec = spec.lora(path);
         }
         models.push(spec.into());
     }
     #[cfg(feature = "tts")]
-    if let Some((source, cached)) = resolve_voxcpm(args.tts_model.as_deref()) {
-        let mut spec = host::VoxCpm::for_serve(&args.tts_model_id, source, cached);
-        if let Some(path) = &args.tts_lora {
+    if let Some((source, cached)) = resolve_voxcpm(media.tts_model.as_deref()) {
+        let mut spec = host::VoxCpm::for_serve(&media.tts_model_id, source, cached);
+        if let Some(path) = &media.tts_lora {
             spec = spec.lora(path);
         }
         models.push(spec.into());
     }
     #[cfg(feature = "indextts")]
-    if let Some(dir) = args
+    if let Some(dir) = media
         .indextts_model_dir
         .clone()
         .or_else(serve::index_tts_dir)
     {
-        models.push(host::IndexTts::new(&args.indextts_model_id, dir).into());
+        models.push(host::IndexTts::new(&media.indextts_model_id, dir).into());
     }
     #[cfg(feature = "cosyvoice3")]
-    let has_cosyvoice3 = if let Some(dir) = args
+    let has_cosyvoice3 = if let Some(dir) = media
         .cosyvoice3_model_dir
         .clone()
         .or_else(resolve_cosyvoice3)
     {
-        models.push(host::CosyVoice3::new(&args.cosyvoice3_model_id, dir).into());
+        models.push(host::CosyVoice3::new(&media.cosyvoice3_model_id, dir).into());
         true
     } else {
         false
@@ -161,68 +165,68 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
     #[cfg(not(feature = "cosyvoice3"))]
     let has_cosyvoice3 = false;
     #[cfg(feature = "f5tts")]
-    if let Some(dir) = args.f5tts_model_dir.clone().or_else(serve::f5_tts_dir)
-        && serve::f5_tts_vocos_file(args.f5tts_vocos_path.as_deref()).is_some()
+    if let Some(dir) = media.f5tts_model_dir.clone().or_else(serve::f5_tts_dir)
+        && serve::f5_tts_vocos_file(media.f5tts_vocos_path.as_deref()).is_some()
     {
-        let mut spec = host::F5Tts::new(&args.f5tts_model_id, dir);
-        if let Some(ref vp) = args.f5tts_vocos_path {
+        let mut spec = host::F5Tts::new(&media.f5tts_model_id, dir);
+        if let Some(ref vp) = media.f5tts_vocos_path {
             spec = spec.vocos_path(vp);
         }
-        if let Some(ref lp) = args.f5tts_lora {
+        if let Some(ref lp) = media.f5tts_lora {
             spec = spec.lora(lp);
         }
         models.push(spec.into());
     }
     #[cfg(feature = "music")]
-    if let Some(dir) = args.music_model_dir.clone().or_else(resolve_music) {
-        models.push(host::AceMusic::new(&args.music_model_id, dir).into());
+    if let Some(dir) = media.music_model_dir.clone().or_else(resolve_music) {
+        models.push(host::AceMusic::new(&media.music_model_id, dir).into());
     }
     #[cfg(feature = "video")]
     {
-        if let Some(dir) = args.video_model_dir.clone().or_else(resolve_ltx) {
-            models.push(host::Ltx::new(&args.video_model_id, dir).into());
+        if let Some(dir) = media.video_model_dir.clone().or_else(resolve_ltx) {
+            models.push(host::Ltx::new(&media.video_model_id, dir).into());
         }
         models.extend(resolve_wan(args));
     }
     #[cfg(feature = "image")]
-    if let Some(dir) = args.image_model_dir.clone().or_else(|| {
+    if let Some(dir) = media.image_model_dir.clone().or_else(|| {
         crate::hub::find_cached_hf_snapshot_with_files(
             serve::FLUX_REPO,
             &["flux1-schnell.safetensors"],
         )
     }) {
-        models.push(host::FluxSchnell::new(&args.image_model_id, dir).into());
+        models.push(host::FluxSchnell::new(&media.image_model_id, dir).into());
     }
     #[cfg(feature = "svg")]
-    if let Some(dir) = args
+    if let Some(dir) = media
         .svg_model_dir
         .clone()
         .or_else(|| crate::hub::find_cached_hf_snapshot(serve::SVG_REPO))
     {
-        let precision = match args.svg_precision.trim().to_ascii_lowercase().as_str() {
+        let precision = match media.svg_precision.trim().to_ascii_lowercase().as_str() {
             "bf16" => host::SvgPrecision::Bf16,
             "q4" => host::SvgPrecision::Q4,
             _ => host::SvgPrecision::Q8,
         };
         models.push(
-            host::UnlimitedSvg::new(&args.svg_model_id, dir)
+            host::UnlimitedSvg::new(&media.svg_model_id, dir)
                 .precision(precision)
                 .into(),
         );
     }
     #[cfg(feature = "realtime")]
     {
-        let realtime_tts_id = args.realtime_tts_model_id.clone().unwrap_or_else(|| {
-            if has_cosyvoice3 && args.tts_model.is_none() && resolve_voxcpm(None).is_none() {
-                args.cosyvoice3_model_id.clone()
+        let realtime_tts_id = media.realtime_tts_model_id.clone().unwrap_or_else(|| {
+            if has_cosyvoice3 && media.tts_model.is_none() && resolve_voxcpm(None).is_none() {
+                media.cosyvoice3_model_id.clone()
             } else {
-                args.tts_model_id.clone()
+                media.tts_model_id.clone()
             }
         });
         models.push(
             serve::DaemonPlugin::Realtime(
-                args.fish_atd_model_dir.clone(),
-                args.fish_thinker_model_dir.clone(),
+                media.fish_atd_model_dir.clone(),
+                media.fish_thinker_model_dir.clone(),
                 realtime_tts_id,
             )
             .into(),
@@ -231,8 +235,8 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
     #[cfg(feature = "decide")]
     models.push(
         serve::DaemonPlugin::Decide(
-            args.decider_model_dir.clone(),
-            args.decider_model_id.clone(),
+            extra.decider_model_dir.clone(),
+            extra.decider_model_id.clone(),
             adapters,
         )
         .into(),
@@ -240,9 +244,9 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
     #[cfg(feature = "embed")]
     models.push(
         serve::DaemonPlugin::Embed(
-            args.embed_model_dir.clone(),
-            args.embed_model_id.clone(),
-            !args.embed_no_vision,
+            extra.embed_model_dir.clone(),
+            extra.embed_model_id.clone(),
+            !extra.embed_no_vision,
         )
         .into(),
     );
@@ -253,6 +257,7 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
 
 #[cfg(feature = "train")]
 fn resolve_lm(args: &ServeArgs, lm: &str) -> Result<host::CausalLm> {
+    let extra = &args.extra;
     fn named_dir<'a>(raw: &'a str, flag: &str) -> Result<(&'a str, PathBuf)> {
         let (name, path) = raw
             .split_once('=')
@@ -261,22 +266,23 @@ fn resolve_lm(args: &ServeArgs, lm: &str) -> Result<host::CausalLm> {
     }
 
     let dir = crate::train::resolve_causal_lm_dir(lm)?;
-    let quant = match args.lm_quant.trim().to_ascii_lowercase().as_str() {
+    let quant = match extra.lm_quant.trim().to_ascii_lowercase().as_str() {
         "bf16" => host::LmQuant::Bf16,
         "q8" => host::LmQuant::Q8 { group_size: 64 },
         "q4" => host::LmQuant::Q4 { group_size: 64 },
         other => anyhow::bail!("invalid --quant `{other}`: expected `bf16`, `q8`, or `q4`"),
     };
-    let mut spec = host::CausalLm::new(args.lm_model_id.as_deref().unwrap_or(lm), dir).quant(quant);
-    for raw in &args.lm_adapters {
+    let mut spec =
+        host::CausalLm::new(extra.lm_model_id.as_deref().unwrap_or(lm), dir).quant(quant);
+    for raw in &extra.lm_adapters {
         let (name, path) = named_dir(raw, "--lm-adapter")?;
         spec = spec.adapter(name, path);
     }
-    for raw in &args.lm_cartridges {
+    for raw in &extra.lm_cartridges {
         let (name, path) = named_dir(raw, "--lm-cartridge")?;
         spec = spec.cartridge(name, path);
     }
-    for raw in &args.lm_routers {
+    for raw in &extra.lm_routers {
         let (name, path) = named_dir(raw, "--lm-router")?;
         spec = spec.router(name, path);
     }
@@ -464,13 +470,13 @@ fn resolve_wan(args: &ServeArgs) -> Vec<ModelSpec> {
     };
 
     // 1. Explicit `--wan-model-dir` or `WAN_MODELS_DIR` override.
-    if let Some(dir) = args.wan_model_dir.clone().or_else(|| {
+    if let Some(dir) = args.media.wan_model_dir.clone().or_else(|| {
         std::env::var_os("WAN_MODELS_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     }) {
         // An incomplete override has always fallen through to the cached variants.
-        let spec = resolve(&args.wan_model_id, dir, host::WanVariant::Auto);
+        let spec = resolve(&args.media.wan_model_id, dir, host::WanVariant::Auto);
         if let Ok(spec) = spec.resolve_for_serve() {
             registered.push(spec.into());
         }

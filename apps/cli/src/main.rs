@@ -109,6 +109,19 @@ struct ServeArgs {
     /// Optional Unix Domain Socket path for zero-port local CLI access.
     #[arg(long)]
     uds: Option<PathBuf>,
+    /// Optional Studio static frontend directory (falls back to embedded Studio UI).
+    #[arg(long)]
+    studio_dir: Option<PathBuf>,
+    #[command(flatten)]
+    llm: ServeLlmArgs,
+    #[command(flatten)]
+    media: ServeMediaArgs,
+    #[command(flatten)]
+    extra: ServeExtraArgs,
+}
+
+#[derive(Debug, Args)]
+struct ServeLlmArgs {
     /// Optional YAML configuration file for Qwen4 chat server parameters.
     #[arg(long)]
     config: Option<PathBuf>,
@@ -209,6 +222,10 @@ struct ServeArgs {
     /// `4`).
     #[arg(long, default_value_t = 4)]
     nemotron_prefix_slots: usize,
+}
+
+#[derive(Debug, Args)]
+struct ServeMediaArgs {
     /// Optional local Cohere Transcribe 2 ASR checkpoint directory (auto-detects HF cache).
     #[arg(long)]
     asr_model_dir: Option<PathBuf>,
@@ -297,6 +314,10 @@ struct ServeArgs {
     /// cache).
     #[arg(long, env = "FISH_THINKER_MODEL_DIR")]
     fish_thinker_model_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct ServeExtraArgs {
     /// Optional local Strands Decider v2 checkpoint directory (auto-detects cached E2B/E4B/12B).
     #[arg(long, env = "STRANDS_DECIDER_MODEL_DIR")]
     decider_model_dir: Option<PathBuf>,
@@ -340,9 +361,351 @@ struct ServeArgs {
     /// Pre-registered Model Router(s) for `/v1/route` (`NAME=PATH`, repeatable).
     #[arg(long = "lm-router")]
     lm_routers: Vec<String>,
-    /// Optional Studio static frontend directory (falls back to embedded Studio UI).
+}
+
+#[derive(Debug, Args)]
+struct ChatArgs {
+    /// Model alias or ID (`qwen4-35b-a3b`, `qwen4-instant`, `qwen4-reasoner`).
+    #[arg(long, short, default_value = "qwen4-35b-a3b")]
+    model: String,
+    /// Optional local dense Causal LM directory or preset (`deepseek-r1-1.5b`, `qwen3-0.6b`)
+    /// to run directly on the local GPU without `tensa serve`.
     #[arg(long)]
-    studio_dir: Option<PathBuf>,
+    lm_model: Option<String>,
+    /// Quantization for `--lm-model` (`q4`, `q8`, or `bf16`).
+    #[arg(long, default_value = "q4")]
+    quant: String,
+    /// Optional PEFT LoRA adapter directory to hot-attach to `--lm-model`.
+    #[arg(long)]
+    adapter: Option<PathBuf>,
+    /// Optional Context Cartridge soft-prefix directory to attach to `--lm-model`.
+    #[arg(long)]
+    cartridge: Option<PathBuf>,
+    /// Optional system prompt.
+    #[arg(long)]
+    system: Option<String>,
+    /// Sampling temperature.
+    #[arg(long)]
+    temperature: Option<f32>,
+    /// Maximum output tokens per reply.
+    #[arg(long, default_value_t = 4096)]
+    max_tokens: usize,
+    /// Reasoning effort (`off`, `low`, `high`, `xhigh`).
+    #[arg(long)]
+    reasoning_effort: Option<String>,
+    /// Optional Bearer API key.
+    #[arg(long, env = "TENSA_API_KEY", hide_env_values = true)]
+    api_key: Option<String>,
+    /// Optional one-shot prompt (enters interactive REPL when omitted).
+    prompt: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct TtsArgs {
+    /// Text to synthesize (omit when using `--list-voices`).
+    text: Option<String>,
+    /// List available built-in presets and saved cloned voices.
+    #[arg(long)]
+    list_voices: bool,
+    /// Model ID override (defaults to the registered TTS model).
+    #[arg(long, short)]
+    model: Option<String>,
+    /// Built-in preset ID or saved voice library name.
+    #[arg(long, short = 'v')]
+    voice: Option<String>,
+    /// Natural-language style / voice-design instruction.
+    #[arg(long)]
+    instruct: Option<String>,
+    /// Reference WAV file for zero-shot timbre cloning.
+    #[arg(long)]
+    ref_audio: Option<PathBuf>,
+    /// Prompt WAV file for continuation ("Ultimate Cloning", pair with `--prompt-text`).
+    #[arg(long)]
+    prompt_audio: Option<PathBuf>,
+    /// Verbatim transcript corresponding to `--prompt-audio`.
+    #[arg(long)]
+    prompt_text: Option<String>,
+    /// Playback speed multiplier (`0.5..=2.0`).
+    #[arg(long, default_value_t = 1.0)]
+    speed: f32,
+    /// Pitch fine-tuning in semitones (`-6.0..=+6.0`).
+    #[arg(long, default_value_t = 0.0)]
+    pitch: f32,
+    /// 8-class emotion vector for IndexTTS-2.5 (`happy:0.6,calm:0.2` or 8 floats).
+    #[arg(long)]
+    emo: Option<String>,
+    /// Emotion blending alpha for IndexTTS-2.5 (`0.0..=2.0`, default `1.0`).
+    #[arg(long)]
+    emo_alpha: Option<f32>,
+    /// GPT sampling temperature for IndexTTS-2.5 (`0.05..=2.0`).
+    #[arg(long)]
+    temperature: Option<f32>,
+    /// GPT top-k for IndexTTS-2.5 (`0..=8194`, default `3`).
+    #[arg(long)]
+    top_k: Option<u32>,
+    /// Language hint (`zh` or `en`).
+    #[arg(long, short)]
+    language: Option<String>,
+    /// Output audio format (`wav` or `pcm`).
+    #[arg(long, default_value = "wav")]
+    format: String,
+    /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
+    #[arg(long)]
+    keep_alive: Option<String>,
+    /// Output file path.
+    #[arg(long, short, default_value = "out.wav")]
+    output: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct AsrArgs {
+    /// Audio file path (WAV, MP3, FLAC, M4A/AAC, OGG, etc.).
+    audio: PathBuf,
+    /// Model ID override (defaults to the registered ASR model).
+    #[arg(long, short)]
+    model: Option<String>,
+    /// Spoken language code (`auto`, `en`, `zh`, `ja`, `ko`, `de`, `fr`, `es`, ...).
+    #[arg(long, short)]
+    language: Option<String>,
+    /// Response format (`text`, `json`, `verbose_json`, `srt`, `vtt`).
+    #[arg(long, short, default_value = "text")]
+    format: String,
+    /// Use verbatim transcription mode (keeps fillers and hesitations).
+    #[arg(long)]
+    verbatim: bool,
+    /// Include 10 ms word-level timestamps.
+    #[arg(long)]
+    timestamps: bool,
+    /// Run single-encode dual-track (`verbatim` + `clean` + filler diff) transcription.
+    #[arg(long)]
+    dual: bool,
+    /// Run decoder-free forced alignment against this reference transcript.
+    #[arg(long)]
+    align_text: Option<String>,
+    /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
+    #[arg(long)]
+    keep_alive: Option<String>,
+    /// Optional file path to save the output (prints to stdout when omitted).
+    #[arg(long, short)]
+    output: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct MusicArgs {
+    /// Musical prompt / caption (omit when using `--preset` or `--list-presets`).
+    prompt: Option<String>,
+    /// Built-in style preset ID (e.g. `motif-tech`, `lofi-rain`).
+    #[arg(long)]
+    preset: Option<String>,
+    /// List curated built-in music presets and exit.
+    #[arg(long)]
+    list_presets: bool,
+    /// Optional lyrics (omit for instrumental music).
+    #[arg(long)]
+    lyrics: Option<String>,
+    /// Target duration in seconds (`1..=600`).
+    #[arg(long, short)]
+    duration: Option<u16>,
+    /// Target tempo in BPM (`20..=300`).
+    #[arg(long)]
+    bpm: Option<u16>,
+    /// Optional deterministic RNG seed.
+    #[arg(long)]
+    seed: Option<u64>,
+    /// Model ID override (defaults to the registered music model).
+    #[arg(long, short)]
+    model: Option<String>,
+    /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
+    #[arg(long)]
+    keep_alive: Option<String>,
+    /// Output 24-bit stereo 48 kHz WAV file path.
+    #[arg(long, short, default_value = "song.wav")]
+    output: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct VideoArgs {
+    /// Video scene description prompt.
+    prompt: String,
+    /// Quality preset for LTX-2.5 (`draft`, `balanced`, `cinema`).
+    #[arg(long, default_value = "balanced")]
+    quality: String,
+    /// Output pixel width (Wan 2.2: multiple of 16 for A14B or 32 for 5B).
+    #[arg(long)]
+    width: Option<usize>,
+    /// Output pixel height (Wan 2.2: multiple of 16 for A14B or 32 for 5B).
+    #[arg(long)]
+    height: Option<usize>,
+    /// Number of pixel video frames (`8*k+1` for LTX-2.5; `4*k+1` for Wan 2.2).
+    #[arg(long, default_value_t = 49)]
+    frames: usize,
+    /// Output frame rate in Hz.
+    #[arg(long, default_value_t = 24.0)]
+    fps: f32,
+    /// Denoising steps for Wan 2.2 (`4..=100`, default `8` for FP8 LoRA / `20` for 5B).
+    #[arg(long)]
+    steps: Option<usize>,
+    /// Classifier-free guidance scale for Wan 2.2 (`1.0` for distilled LoRA, `5.0` standard).
+    #[arg(long)]
+    guidance_scale: Option<f32>,
+    /// Negative prompt for Wan 2.2 classifier-free guidance.
+    #[arg(long)]
+    negative_prompt: Option<String>,
+    /// FlowMatch timestep shift for Wan 2.2 (default `5.0`).
+    #[arg(long)]
+    shift: Option<f32>,
+    /// Random seed.
+    #[arg(long, default_value_t = 10)]
+    seed: u64,
+    /// Disable synchronized 48 kHz stereo audio generation (LTX-2.5).
+    #[arg(long)]
+    no_audio: bool,
+    /// Optional first-frame keyframe image path (PNG/JPEG/WebP) for Image-to-Video (I2V).
+    #[arg(long)]
+    image: Option<PathBuf>,
+    /// Optional last-frame keyframe image path for first-to-last frame interpolation.
+    #[arg(long)]
+    last_image: Option<PathBuf>,
+    /// Anchor both first and last frames to `--image` to produce a seamless loop.
+    #[arg(long)]
+    loop_image: bool,
+    /// Keyframe conditioning strength in `(0.0, 1.0]` (default `0.95`).
+    #[arg(long)]
+    conditioning_strength: Option<f32>,
+    /// Model ID override (`wan-2.2-fp8`, `wan-2.2-5b`, `ltx-2.5`).
+    #[arg(long, short)]
+    model: Option<String>,
+    /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
+    #[arg(long)]
+    keep_alive: Option<String>,
+    /// Output MP4 file path.
+    #[arg(long, short, default_value = "out.mp4")]
+    output: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct SvgArgs {
+    /// Input raster image path (PNG, JPEG, WebP, etc.).
+    image: PathBuf,
+    /// Maximum SVG tokens to generate (default: `8192`).
+    #[arg(long)]
+    max_tokens: Option<usize>,
+    /// Sampling temperature (`0.0` for greedy deterministic output).
+    #[arg(long)]
+    temperature: Option<f32>,
+    /// Nucleus sampling top-p (`0.0..=1.0`).
+    #[arg(long)]
+    top_p: Option<f32>,
+    /// Optional deterministic RNG seed.
+    #[arg(long)]
+    seed: Option<u64>,
+    /// Model ID override (defaults to the registered SVG model).
+    #[arg(long, short)]
+    model: Option<String>,
+    /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
+    #[arg(long)]
+    keep_alive: Option<String>,
+    /// Output `.svg` file path.
+    #[arg(long, short, default_value = "out.svg")]
+    output: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct ImageArgs {
+    /// Image description prompt.
+    prompt: String,
+    /// Output image dimensions (`WxH`, multiples of 16, e.g. `1024x1024`, `1024x768`).
+    #[arg(long, default_value = "1024x1024")]
+    size: String,
+    /// Number of denoising steps (`1..=50`, default `4` for FLUX.1-schnell).
+    #[arg(long, default_value_t = 4)]
+    steps: usize,
+    /// Deterministic RNG seed.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Runtime `.safetensors` LoRA adapter (`PATH` or `PATH:SCALE`, repeatable up to 8).
+    #[arg(long = "lora")]
+    loras: Vec<String>,
+    /// Model ID override (defaults to the registered image model).
+    #[arg(long, short)]
+    model: Option<String>,
+    /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
+    #[arg(long)]
+    keep_alive: Option<String>,
+    /// Output PNG file path.
+    #[arg(long, short, default_value = "image.png")]
+    output: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct DecideArgs {
+    /// Text state evaluated by all questions.
+    #[arg(long, short)]
+    state: Option<String>,
+    /// Image file path(s) attached to the state (PNG/JPEG/WEBP/GIF, repeatable).
+    #[arg(long = "image", short = 'i')]
+    images: Vec<PathBuf>,
+    /// Binary yes/no (`noul`) question (repeatable).
+    #[arg(long = "noul")]
+    nouls: Vec<String>,
+    /// Categorical choice (`QUESTION=opt1,opt2` or `QUESTION=opt1:desc,opt2:desc`,
+    /// repeatable).
+    #[arg(long = "choice")]
+    choices: Vec<String>,
+    /// Ordered score (`QUESTION=level0,level1,level2`, repeatable).
+    #[arg(long = "score")]
+    scores: Vec<String>,
+    /// Optional path to a raw System-One JSON request file.
+    #[arg(long = "json")]
+    json_file: Option<PathBuf>,
+    /// Model ID override (e.g. `strands-decider-e2b`, `strands-decider-e4b`,
+    /// `strands-decider-12b`).
+    #[arg(long, short)]
+    model: Option<String>,
+    /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
+    #[arg(long)]
+    keep_alive: Option<String>,
+    /// Print raw JSON response instead of formatted probabilities.
+    #[arg(long)]
+    raw: bool,
+}
+
+#[derive(Debug, Args)]
+struct EmbedArgs {
+    /// Text input(s) to embed (pass multiple for batch embedding or `--cosine` comparison).
+    inputs: Vec<String>,
+    /// Image file path(s) to embed alongside optional text (PNG/JPEG/WEBP/GIF, repeatable).
+    #[arg(long = "image", short = 'i')]
+    images: Vec<PathBuf>,
+    /// Model ID override (defaults to `embeddinggemma-2`).
+    #[arg(long, short)]
+    model: Option<String>,
+    /// Optional Matryoshka (MRL) output dimension truncation (`1..=768`, e.g. `128`, `256`,
+    /// `512`, `768`).
+    #[arg(long, short = 'd')]
+    dimensions: Option<usize>,
+    /// Optional SentenceTransformers task prompt (`query`, `document`, `STS`,
+    /// `Classification`, `Clustering`, `CodeRetrieval`, etc.).
+    #[arg(long, short = 't')]
+    task: Option<String>,
+    /// Optional document title (`title: <TITLE> | text: <TEXT>`).
+    #[arg(long)]
+    title: Option<String>,
+    /// Output vector encoding (`float` or `base64`).
+    #[arg(long, default_value = "float")]
+    encoding_format: String,
+    /// Disable L2 normalization on output vectors.
+    #[arg(long)]
+    no_normalize: bool,
+    /// Print pairwise cosine similarity matrix when embedding 2+ items.
+    #[arg(long)]
+    cosine: bool,
+    /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
+    #[arg(long)]
+    keep_alive: Option<String>,
+    /// Print raw OpenAI JSON response.
+    #[arg(long)]
+    raw: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -397,41 +760,7 @@ enum Command {
     },
     /// Interactive or one-shot terminal chat backed by `tensa serve` (`/v1/chat/completions`),
     /// or direct local GPU inference when `--lm-model` is provided.
-    Chat {
-        /// Model alias or ID (`qwen4-35b-a3b`, `qwen4-instant`, `qwen4-reasoner`).
-        #[arg(long, short, default_value = "qwen4-35b-a3b")]
-        model: String,
-        /// Optional local dense Causal LM directory or preset (`deepseek-r1-1.5b`, `qwen3-0.6b`)
-        /// to run directly on the local GPU without `tensa serve`.
-        #[arg(long)]
-        lm_model: Option<String>,
-        /// Quantization for `--lm-model` (`q4`, `q8`, or `bf16`).
-        #[arg(long, default_value = "q4")]
-        quant: String,
-        /// Optional PEFT LoRA adapter directory to hot-attach to `--lm-model`.
-        #[arg(long)]
-        adapter: Option<PathBuf>,
-        /// Optional Context Cartridge soft-prefix directory to attach to `--lm-model`.
-        #[arg(long)]
-        cartridge: Option<PathBuf>,
-        /// Optional system prompt.
-        #[arg(long)]
-        system: Option<String>,
-        /// Sampling temperature.
-        #[arg(long)]
-        temperature: Option<f32>,
-        /// Maximum output tokens per reply.
-        #[arg(long, default_value_t = 4096)]
-        max_tokens: usize,
-        /// Reasoning effort (`off`, `low`, `high`, `xhigh`).
-        #[arg(long)]
-        reasoning_effort: Option<String>,
-        /// Optional Bearer API key.
-        #[arg(long, env = "TENSA_API_KEY", hide_env_values = true)]
-        api_key: Option<String>,
-        /// Optional one-shot prompt (enters interactive REPL when omitted).
-        prompt: Option<String>,
-    },
+    Chat(Box<ChatArgs>),
     /// Run a trained truncated-depth Model Router to select the optimal candidate model.
     Route {
         /// Local HF base model directory or preset (`deepseek-r1-1.5b`, `qwen3-0.6b`).
@@ -453,237 +782,18 @@ enum Command {
         prompt: String,
     },
     /// Text-to-speech synthesis and voice cloning backed by `tensa serve` (`/v1/audio/speech`).
-    Tts {
-        /// Text to synthesize (omit when using `--list-voices`).
-        text: Option<String>,
-        /// List available built-in presets and saved cloned voices.
-        #[arg(long)]
-        list_voices: bool,
-        /// Model ID override (defaults to the registered TTS model).
-        #[arg(long, short)]
-        model: Option<String>,
-        /// Built-in preset ID or saved voice library name.
-        #[arg(long, short = 'v')]
-        voice: Option<String>,
-        /// Natural-language style / voice-design instruction.
-        #[arg(long)]
-        instruct: Option<String>,
-        /// Reference WAV file for zero-shot timbre cloning.
-        #[arg(long)]
-        ref_audio: Option<PathBuf>,
-        /// Prompt WAV file for continuation ("Ultimate Cloning", pair with `--prompt-text`).
-        #[arg(long)]
-        prompt_audio: Option<PathBuf>,
-        /// Verbatim transcript corresponding to `--prompt-audio`.
-        #[arg(long)]
-        prompt_text: Option<String>,
-        /// Playback speed multiplier (`0.5..=2.0`).
-        #[arg(long, default_value_t = 1.0)]
-        speed: f32,
-        /// Pitch fine-tuning in semitones (`-6.0..=+6.0`).
-        #[arg(long, default_value_t = 0.0)]
-        pitch: f32,
-        /// 8-class emotion vector for IndexTTS-2.5 (`happy:0.6,calm:0.2` or 8 floats).
-        #[arg(long)]
-        emo: Option<String>,
-        /// Emotion blending alpha for IndexTTS-2.5 (`0.0..=2.0`, default `1.0`).
-        #[arg(long)]
-        emo_alpha: Option<f32>,
-        /// GPT sampling temperature for IndexTTS-2.5 (`0.05..=2.0`).
-        #[arg(long)]
-        temperature: Option<f32>,
-        /// GPT top-k for IndexTTS-2.5 (`0..=8194`, default `3`).
-        #[arg(long)]
-        top_k: Option<u32>,
-        /// Language hint (`zh` or `en`).
-        #[arg(long, short)]
-        language: Option<String>,
-        /// Output audio format (`wav` or `pcm`).
-        #[arg(long, default_value = "wav")]
-        format: String,
-        /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
-        #[arg(long)]
-        keep_alive: Option<String>,
-        /// Output file path.
-        #[arg(long, short, default_value = "out.wav")]
-        output: PathBuf,
-    },
+    Tts(Box<TtsArgs>),
     /// Automatic speech recognition, dual filler diff, and 10 ms alignment backed by `tensa serve`.
-    Asr {
-        /// Audio file path (WAV, MP3, FLAC, M4A/AAC, OGG, etc.).
-        audio: PathBuf,
-        /// Model ID override (defaults to the registered ASR model).
-        #[arg(long, short)]
-        model: Option<String>,
-        /// Spoken language code (`auto`, `en`, `zh`, `ja`, `ko`, `de`, `fr`, `es`, ...).
-        #[arg(long, short)]
-        language: Option<String>,
-        /// Response format (`text`, `json`, `verbose_json`, `srt`, `vtt`).
-        #[arg(long, short, default_value = "text")]
-        format: String,
-        /// Use verbatim transcription mode (keeps fillers and hesitations).
-        #[arg(long)]
-        verbatim: bool,
-        /// Include 10 ms word-level timestamps.
-        #[arg(long)]
-        timestamps: bool,
-        /// Run single-encode dual-track (`verbatim` + `clean` + filler diff) transcription.
-        #[arg(long)]
-        dual: bool,
-        /// Run decoder-free forced alignment against this reference transcript.
-        #[arg(long)]
-        align_text: Option<String>,
-        /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
-        #[arg(long)]
-        keep_alive: Option<String>,
-        /// Optional file path to save the output (prints to stdout when omitted).
-        #[arg(long, short)]
-        output: Option<PathBuf>,
-    },
+    Asr(Box<AsrArgs>),
     /// Music generation (ACE-Music-V1-Flash) backed by `tensa serve` (`/v1/music/generations`).
-    Music {
-        /// Musical prompt / caption (omit when using `--preset` or `--list-presets`).
-        prompt: Option<String>,
-        /// Built-in style preset ID (e.g. `motif-tech`, `lofi-rain`).
-        #[arg(long)]
-        preset: Option<String>,
-        /// List curated built-in music presets and exit.
-        #[arg(long)]
-        list_presets: bool,
-        /// Optional lyrics (omit for instrumental music).
-        #[arg(long)]
-        lyrics: Option<String>,
-        /// Target duration in seconds (`1..=600`).
-        #[arg(long, short)]
-        duration: Option<u16>,
-        /// Target tempo in BPM (`20..=300`).
-        #[arg(long)]
-        bpm: Option<u16>,
-        /// Optional deterministic RNG seed.
-        #[arg(long)]
-        seed: Option<u64>,
-        /// Model ID override (defaults to the registered music model).
-        #[arg(long, short)]
-        model: Option<String>,
-        /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
-        #[arg(long)]
-        keep_alive: Option<String>,
-        /// Output 24-bit stereo 48 kHz WAV file path.
-        #[arg(long, short, default_value = "song.wav")]
-        output: PathBuf,
-    },
+    Music(Box<MusicArgs>),
     /// Video generation (LTX-2.5 audio-video or Wan 2.2 FP8 / TI2V-5B T2V+I2V) backed by
     /// `tensa serve` (`/v1/videos/generations`).
-    Video {
-        /// Video scene description prompt.
-        prompt: String,
-        /// Quality preset for LTX-2.5 (`draft`, `balanced`, `cinema`).
-        #[arg(long, default_value = "balanced")]
-        quality: String,
-        /// Output pixel width (Wan 2.2: multiple of 16 for A14B or 32 for 5B).
-        #[arg(long)]
-        width: Option<usize>,
-        /// Output pixel height (Wan 2.2: multiple of 16 for A14B or 32 for 5B).
-        #[arg(long)]
-        height: Option<usize>,
-        /// Number of pixel video frames (`8*k+1` for LTX-2.5; `4*k+1` for Wan 2.2).
-        #[arg(long, default_value_t = 49)]
-        frames: usize,
-        /// Output frame rate in Hz.
-        #[arg(long, default_value_t = 24.0)]
-        fps: f32,
-        /// Denoising steps for Wan 2.2 (`4..=100`, default `8` for FP8 LoRA / `20` for 5B).
-        #[arg(long)]
-        steps: Option<usize>,
-        /// Classifier-free guidance scale for Wan 2.2 (`1.0` for distilled LoRA, `5.0` standard).
-        #[arg(long)]
-        guidance_scale: Option<f32>,
-        /// Negative prompt for Wan 2.2 classifier-free guidance.
-        #[arg(long)]
-        negative_prompt: Option<String>,
-        /// FlowMatch timestep shift for Wan 2.2 (default `5.0`).
-        #[arg(long)]
-        shift: Option<f32>,
-        /// Random seed.
-        #[arg(long, default_value_t = 10)]
-        seed: u64,
-        /// Disable synchronized 48 kHz stereo audio generation (LTX-2.5).
-        #[arg(long)]
-        no_audio: bool,
-        /// Optional first-frame keyframe image path (PNG/JPEG/WebP) for Image-to-Video (I2V).
-        #[arg(long)]
-        image: Option<PathBuf>,
-        /// Optional last-frame keyframe image path for first-to-last frame interpolation.
-        #[arg(long)]
-        last_image: Option<PathBuf>,
-        /// Anchor both first and last frames to `--image` to produce a seamless loop.
-        #[arg(long)]
-        loop_image: bool,
-        /// Keyframe conditioning strength in `(0.0, 1.0]` (default `0.95`).
-        #[arg(long)]
-        conditioning_strength: Option<f32>,
-        /// Model ID override (`wan-2.2-fp8`, `wan-2.2-5b`, `ltx-2.5`).
-        #[arg(long, short)]
-        model: Option<String>,
-        /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
-        #[arg(long)]
-        keep_alive: Option<String>,
-        /// Output MP4 file path.
-        #[arg(long, short, default_value = "out.mp4")]
-        output: PathBuf,
-    },
+    Video(Box<VideoArgs>),
     /// Image-to-SVG vectorization (Unlimited-SVG) backed by `tensa serve` (`/v1/svg/vectorize`).
-    Svg {
-        /// Input raster image path (PNG, JPEG, WebP, etc.).
-        image: PathBuf,
-        /// Maximum SVG tokens to generate (default: `8192`).
-        #[arg(long)]
-        max_tokens: Option<usize>,
-        /// Sampling temperature (`0.0` for greedy deterministic output).
-        #[arg(long)]
-        temperature: Option<f32>,
-        /// Nucleus sampling top-p (`0.0..=1.0`).
-        #[arg(long)]
-        top_p: Option<f32>,
-        /// Optional deterministic RNG seed.
-        #[arg(long)]
-        seed: Option<u64>,
-        /// Model ID override (defaults to the registered SVG model).
-        #[arg(long, short)]
-        model: Option<String>,
-        /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
-        #[arg(long)]
-        keep_alive: Option<String>,
-        /// Output `.svg` file path.
-        #[arg(long, short, default_value = "out.svg")]
-        output: PathBuf,
-    },
+    Svg(Box<SvgArgs>),
     /// Text-to-Image generation (FLUX.1-schnell + runtime LoRA) via `/v1/images/generations`.
-    Image {
-        /// Image description prompt.
-        prompt: String,
-        /// Output image dimensions (`WxH`, multiples of 16, e.g. `1024x1024`, `1024x768`).
-        #[arg(long, default_value = "1024x1024")]
-        size: String,
-        /// Number of denoising steps (`1..=50`, default `4` for FLUX.1-schnell).
-        #[arg(long, default_value_t = 4)]
-        steps: usize,
-        /// Deterministic RNG seed.
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        /// Runtime `.safetensors` LoRA adapter (`PATH` or `PATH:SCALE`, repeatable up to 8).
-        #[arg(long = "lora")]
-        loras: Vec<String>,
-        /// Model ID override (defaults to the registered image model).
-        #[arg(long, short)]
-        model: Option<String>,
-        /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
-        #[arg(long)]
-        keep_alive: Option<String>,
-        /// Output PNG file path.
-        #[arg(long, short, default_value = "image.png")]
-        output: PathBuf,
-    },
+    Image(Box<ImageArgs>),
     /// Fish Audio Realtime1-Mini speech-in reasoning / audio-chat backed by `tensa serve`
     /// (`/v1/realtime/chat`).
     Realtime {
@@ -706,74 +816,9 @@ enum Command {
         keep_alive: Option<String>,
     },
     /// Strands Decider v2 System-1 structured decision / routing / scoring (`POST /v1/decide`).
-    Decide {
-        /// Text state evaluated by all questions.
-        #[arg(long, short)]
-        state: Option<String>,
-        /// Image file path(s) attached to the state (PNG/JPEG/WEBP/GIF, repeatable).
-        #[arg(long = "image", short = 'i')]
-        images: Vec<PathBuf>,
-        /// Binary yes/no (`noul`) question (repeatable).
-        #[arg(long = "noul")]
-        nouls: Vec<String>,
-        /// Categorical choice (`QUESTION=opt1,opt2` or `QUESTION=opt1:desc,opt2:desc`,
-        /// repeatable).
-        #[arg(long = "choice")]
-        choices: Vec<String>,
-        /// Ordered score (`QUESTION=level0,level1,level2`, repeatable).
-        #[arg(long = "score")]
-        scores: Vec<String>,
-        /// Optional path to a raw System-One JSON request file.
-        #[arg(long = "json")]
-        json_file: Option<PathBuf>,
-        /// Model ID override (e.g. `strands-decider-e2b`, `strands-decider-e4b`,
-        /// `strands-decider-12b`).
-        #[arg(long, short)]
-        model: Option<String>,
-        /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
-        #[arg(long)]
-        keep_alive: Option<String>,
-        /// Print raw JSON response instead of formatted probabilities.
-        #[arg(long)]
-        raw: bool,
-    },
+    Decide(Box<DecideArgs>),
     /// Generate dense text or multimodal (text + image) embeddings (`POST /v1/embeddings`).
-    Embed {
-        /// Text input(s) to embed (pass multiple for batch embedding or `--cosine` comparison).
-        inputs: Vec<String>,
-        /// Image file path(s) to embed alongside optional text (PNG/JPEG/WEBP/GIF, repeatable).
-        #[arg(long = "image", short = 'i')]
-        images: Vec<PathBuf>,
-        /// Model ID override (defaults to `embeddinggemma-2`).
-        #[arg(long, short)]
-        model: Option<String>,
-        /// Optional Matryoshka (MRL) output dimension truncation (`1..=768`, e.g. `128`, `256`,
-        /// `512`, `768`).
-        #[arg(long, short = 'd')]
-        dimensions: Option<usize>,
-        /// Optional SentenceTransformers task prompt (`query`, `document`, `STS`,
-        /// `Classification`, `Clustering`, `CodeRetrieval`, etc.).
-        #[arg(long, short = 't')]
-        task: Option<String>,
-        /// Optional document title (`title: <TITLE> | text: <TEXT>`).
-        #[arg(long)]
-        title: Option<String>,
-        /// Output vector encoding (`float` or `base64`).
-        #[arg(long, default_value = "float")]
-        encoding_format: String,
-        /// Disable L2 normalization on output vectors.
-        #[arg(long)]
-        no_normalize: bool,
-        /// Print pairwise cosine similarity matrix when embedding 2+ items.
-        #[arg(long)]
-        cosine: bool,
-        /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
-        #[arg(long)]
-        keep_alive: Option<String>,
-        /// Print raw OpenAI JSON response.
-        #[arg(long)]
-        raw: bool,
-    },
+    Embed(Box<EmbedArgs>),
     /// Native zero-PyTorch single-GPU training (`auto`, `sft`, `dpo`, `grpo`, `asr`, `router`,
     /// `cartridge`, `merge`, `runs`, `decider`).
     Train(train::TrainArgs),
@@ -951,19 +996,20 @@ async fn main() -> Result<()> {
             hf_endpoint,
             update,
         } => cmd_pull(&model, list, hf_endpoint, update).await,
-        Command::Chat {
-            model,
-            lm_model,
-            quant,
-            adapter,
-            cartridge,
-            system,
-            temperature,
-            max_tokens,
-            reasoning_effort,
-            api_key,
-            prompt,
-        } => {
+        Command::Chat(args) => {
+            let ChatArgs {
+                model,
+                lm_model,
+                quant,
+                adapter,
+                cartridge,
+                system,
+                temperature,
+                max_tokens,
+                reasoning_effort,
+                api_key,
+                prompt,
+            } = *args;
             let resolved_local_model = if let Some(local_model) = lm_model {
                 Some(local_model)
             } else if adapter.is_some() || cartridge.is_some() {
@@ -1026,26 +1072,27 @@ async fn main() -> Result<()> {
         })
         .await
         .context("router worker panicked")?,
-        Command::Tts {
-            text,
-            list_voices,
-            model,
-            voice,
-            instruct,
-            ref_audio,
-            prompt_audio,
-            prompt_text,
-            speed,
-            pitch,
-            emo,
-            emo_alpha,
-            temperature,
-            top_k,
-            language,
-            format,
-            keep_alive,
-            output,
-        } => {
+        Command::Tts(args) => {
+            let TtsArgs {
+                text,
+                list_voices,
+                model,
+                voice,
+                instruct,
+                ref_audio,
+                prompt_audio,
+                prompt_text,
+                speed,
+                pitch,
+                emo,
+                emo_alpha,
+                temperature,
+                top_k,
+                language,
+                format,
+                keep_alive,
+                output,
+            } = *args;
             run_tts(TtsCliOptions {
                 url: cli.url,
                 text,
@@ -1069,18 +1116,19 @@ async fn main() -> Result<()> {
             })
             .await
         }
-        Command::Asr {
-            audio,
-            model,
-            language,
-            format,
-            verbatim,
-            timestamps,
-            dual,
-            align_text,
-            keep_alive,
-            output,
-        } => {
+        Command::Asr(args) => {
+            let AsrArgs {
+                audio,
+                model,
+                language,
+                format,
+                verbatim,
+                timestamps,
+                dual,
+                align_text,
+                keep_alive,
+                output,
+            } = *args;
             run_asr(AsrCliOptions {
                 url: cli.url,
                 audio,
@@ -1096,18 +1144,19 @@ async fn main() -> Result<()> {
             })
             .await
         }
-        Command::Music {
-            prompt,
-            preset,
-            list_presets,
-            lyrics,
-            duration,
-            bpm,
-            seed,
-            model,
-            keep_alive,
-            output,
-        } => {
+        Command::Music(args) => {
+            let MusicArgs {
+                prompt,
+                preset,
+                list_presets,
+                lyrics,
+                duration,
+                bpm,
+                seed,
+                model,
+                keep_alive,
+                output,
+            } = *args;
             run_music(MusicCliOptions {
                 url: cli.url,
                 prompt,
@@ -1123,27 +1172,28 @@ async fn main() -> Result<()> {
             })
             .await
         }
-        Command::Video {
-            prompt,
-            quality,
-            width,
-            height,
-            frames,
-            fps,
-            steps,
-            guidance_scale,
-            negative_prompt,
-            shift,
-            seed,
-            no_audio,
-            image,
-            last_image,
-            loop_image,
-            conditioning_strength,
-            model,
-            keep_alive,
-            output,
-        } => {
+        Command::Video(args) => {
+            let VideoArgs {
+                prompt,
+                quality,
+                width,
+                height,
+                frames,
+                fps,
+                steps,
+                guidance_scale,
+                negative_prompt,
+                shift,
+                seed,
+                no_audio,
+                image,
+                last_image,
+                loop_image,
+                conditioning_strength,
+                model,
+                keep_alive,
+                output,
+            } = *args;
             run_video(VideoCliOptions {
                 url: cli.url,
                 prompt,
@@ -1168,16 +1218,17 @@ async fn main() -> Result<()> {
             })
             .await
         }
-        Command::Svg {
-            image,
-            max_tokens,
-            temperature,
-            top_p,
-            seed,
-            model,
-            keep_alive,
-            output,
-        } => {
+        Command::Svg(args) => {
+            let SvgArgs {
+                image,
+                max_tokens,
+                temperature,
+                top_p,
+                seed,
+                model,
+                keep_alive,
+                output,
+            } = *args;
             run_svg(SvgCliOptions {
                 url: cli.url,
                 image,
@@ -1191,16 +1242,17 @@ async fn main() -> Result<()> {
             })
             .await
         }
-        Command::Image {
-            prompt,
-            size,
-            steps,
-            seed,
-            loras,
-            model,
-            keep_alive,
-            output,
-        } => {
+        Command::Image(args) => {
+            let ImageArgs {
+                prompt,
+                size,
+                steps,
+                seed,
+                loras,
+                model,
+                keep_alive,
+                output,
+            } = *args;
             run_image(ImageCliOptions {
                 url: cli.url,
                 prompt,
@@ -1233,17 +1285,18 @@ async fn main() -> Result<()> {
             })
             .await
         }
-        Command::Decide {
-            state,
-            images,
-            nouls,
-            choices,
-            scores,
-            json_file,
-            model,
-            keep_alive,
-            raw,
-        } => {
+        Command::Decide(args) => {
+            let DecideArgs {
+                state,
+                images,
+                nouls,
+                choices,
+                scores,
+                json_file,
+                model,
+                keep_alive,
+                raw,
+            } = *args;
             run_decide(DecideCliOptions {
                 url: cli.url,
                 state,
@@ -1258,19 +1311,20 @@ async fn main() -> Result<()> {
             })
             .await
         }
-        Command::Embed {
-            inputs,
-            images,
-            model,
-            dimensions,
-            task,
-            title,
-            encoding_format,
-            no_normalize,
-            cosine,
-            keep_alive,
-            raw,
-        } => {
+        Command::Embed(args) => {
+            let EmbedArgs {
+                inputs,
+                images,
+                model,
+                dimensions,
+                task,
+                title,
+                encoding_format,
+                no_normalize,
+                cosine,
+                keep_alive,
+                raw,
+            } = *args;
             run_embed(EmbedCliOptions {
                 url: cli.url,
                 inputs,
