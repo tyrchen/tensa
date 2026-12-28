@@ -2,6 +2,21 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.17.1] - 2026-12-28
+
+Maintenance and audio-training release adding **differentiable autograd Multi-Resolution STFT / Log-Mel losses**, a **zero-GPU client-side Chotu-TTS browser workbench** in Tensa Studio, and **NVIDIA Blackwell SM120 CUDA kernel optimizations**.
+
+### Added — Differentiable Audio Losses & Client-Side Speech Studio (`tensa-audio-train`, `apps/studio`, `#235`)
+- **`tensa-audio-train::autograd_loss`**:
+  - Added `AutogradSpecMelLoss` and `AutogradSpecMelConfig` built on `tensa-autograd::stft_diff` with peak-1.0 `make_unnormalized_mel_fb` preserving 3–12 kHz spectral gradients during TTS and vocoder training.
+  - Added `DiscGenBridgeFn`: zero-copy `CustomFunction` bridge feeding `CombinedDisc` (HiFi-GAN MPD + MRD LSGAN + 37-layer feature matching) into any `Variable<B>` waveform generator.
+  - Added reusable masked sequence losses (`masked_l1`, `masked_mse`, `masked_bce_logits`, `delta_std_loss`).
+- **Tensa Studio (`apps/studio`)**:
+  - Added `ChotuTtsWorkbench` powered by `chotu-tts-web@0.1.2` (64 KB pure-Rust WASM SIMD + 909 KB bilingual weights) as a fifth Speech Studio engine running 100% locally in the browser with zero server GPU usage.
+
+### Performance — NVIDIA Blackwell SM120 CUDA Kernels (`tensa-cuda`, `tensa-ops`, `tensa-nemotron`, `tensa-inkling2`, `#232`, `#233`, `#234`)
+- Added four-step warp-FFT STFT, `cuBLASLt` NCHW Conv2D, HBM small-buffer placement, Inkling-2 `dot4` fix, and Blackwell SM120 grouped BF16 MoE / coalesced SSD / parallel router optimizations.
+
 ## [0.17.0] - 2026-12-27
 
 Cross-platform **BF16 NHWC 2D vision & diffusion training** release delivering native **NVIDIA Hopper `sm_90a` WGMMA + FlashAttention-3 + CUDA Graph** execution (`#228`, `#229`) alongside a complete **Apple Silicon Metal 3 & Metal 4 NAX BF16 NHWC vision training backend** (`#230`) — publishing **42 public `tensa-*` crates**.
