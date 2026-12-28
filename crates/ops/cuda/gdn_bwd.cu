@@ -357,24 +357,25 @@ TENSA_KERNEL_BOUNDS(256, 4) hc_mix_fwd_f32(
         && ((reinterpret_cast<unsigned long long>(branch) & 15ull) == 0ull)
         && ((reinterpret_cast<unsigned long long>(out) & 15ull) == 0ull);
 
-    if (vec_ok && p.hc <= 8u) {
+    if (vec_ok && p.hc == 4u) {
         const float4 br = __ldg(reinterpret_cast<const float4*>(branch + br_base + d0));
-        float4 xv[8];
-        for (uint j = 0u; j < p.hc; ++j) {
-            xv[j] = __ldg(reinterpret_cast<const float4*>(
-                x + x_base + static_cast<long long>(j) * p.hidden_dim + d0));
-        }
-        for (uint i = 0u; i < p.hc; ++i) {
+        const float4 x0 = __ldg(reinterpret_cast<const float4*>(x + x_base + 0ll * p.hidden_dim + d0));
+        const float4 x1 = __ldg(reinterpret_cast<const float4*>(x + x_base + 1ll * p.hidden_dim + d0));
+        const float4 x2 = __ldg(reinterpret_cast<const float4*>(x + x_base + 2ll * p.hidden_dim + d0));
+        const float4 x3 = __ldg(reinterpret_cast<const float4*>(x + x_base + 3ll * p.hidden_dim + d0));
+#pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
             const float bi = __ldg(beta + b_base + i);
-            float4 acc = make_float4(bi * br.x, bi * br.y, bi * br.z, bi * br.w);
-            const long long ai_base = a_n_base + static_cast<long long>(i) * p.hc;
-            for (uint j = 0u; j < p.hc; ++j) {
-                const float aij = __ldg(alpha + ai_base + j);
-                acc.x = fmaf(aij, xv[j].x, acc.x);
-                acc.y = fmaf(aij, xv[j].y, acc.y);
-                acc.z = fmaf(aij, xv[j].z, acc.z);
-                acc.w = fmaf(aij, xv[j].w, acc.w);
-            }
+            const long long ai = a_n_base + static_cast<long long>(i) * 4ll;
+            const float a0 = __ldg(alpha + ai + 0);
+            const float a1 = __ldg(alpha + ai + 1);
+            const float a2 = __ldg(alpha + ai + 2);
+            const float a3 = __ldg(alpha + ai + 3);
+            float4 acc;
+            acc.x = fmaf(a3, x3.x, fmaf(a2, x2.x, fmaf(a1, x1.x, fmaf(a0, x0.x, bi * br.x))));
+            acc.y = fmaf(a3, x3.y, fmaf(a2, x2.y, fmaf(a1, x1.y, fmaf(a0, x0.y, bi * br.y))));
+            acc.z = fmaf(a3, x3.z, fmaf(a2, x2.z, fmaf(a1, x1.z, fmaf(a0, x0.z, bi * br.z))));
+            acc.w = fmaf(a3, x3.w, fmaf(a2, x2.w, fmaf(a1, x1.w, fmaf(a0, x0.w, bi * br.w))));
             *reinterpret_cast<float4*>(
                 out + x_base + static_cast<long long>(i) * p.hidden_dim + d0) = acc;
         }
@@ -424,19 +425,19 @@ TENSA_KERNEL_BOUNDS(256, 4) hc_mix_bwd_f32(
     const long long b_base = static_cast<long long>(n) * hc;
     const long long a_base = static_cast<long long>(n) * hc * hc;
 
-    if (hc <= 8u) {
-        __shared__ float s_alpha[64];
-        __shared__ float s_beta[8];
+    if (hc == 4u) {
+        __shared__ float s_alpha[16];
+        __shared__ float s_beta[4];
         __shared__ float s_red[8];
 
-        if (tid < hc * hc) s_alpha[tid] = __ldg(alpha + a_base + tid);
-        if (tid < hc) s_beta[tid] = __ldg(beta + b_base + tid);
+        if (tid < 16u) s_alpha[tid] = __ldg(alpha + a_base + tid);
+        if (tid < 4u) s_beta[tid] = __ldg(beta + b_base + tid);
         __syncthreads();
 
-        float loc_db[8];
-        float loc_da[64];
-        for (uint i = 0u; i < hc; ++i) loc_db[i] = 0.0f;
-        for (uint k = 0u; k < hc * hc; ++k) loc_da[k] = 0.0f;
+        float db0 = 0.f, db1 = 0.f, db2 = 0.f, db3 = 0.f;
+        float da[16];
+#pragma unroll
+        for (int k = 0; k < 16; ++k) da[k] = 0.f;
 
         const bool vec_ok = ((hd & 3u) == 0u)
             && ((reinterpret_cast<unsigned long long>(x) & 15ull) == 0ull)
@@ -445,94 +446,112 @@ TENSA_KERNEL_BOUNDS(256, 4) hc_mix_bwd_f32(
             && ((reinterpret_cast<unsigned long long>(dx) & 15ull) == 0ull)
             && ((reinterpret_cast<unsigned long long>(dbranch) & 15ull) == 0ull);
 
+        const float b0 = s_beta[0], b1 = s_beta[1], b2 = s_beta[2], b3 = s_beta[3];
         if (vec_ok) {
             const uint hd4 = hd >> 2;
             const float4* br4 = reinterpret_cast<const float4*>(branch + br_base);
             float4* dbr4 = reinterpret_cast<float4*>(dbranch + br_base);
+            const float4* dy0_p = reinterpret_cast<const float4*>(dy + x_base + 0ll * hd);
+            const float4* dy1_p = reinterpret_cast<const float4*>(dy + x_base + 1ll * hd);
+            const float4* dy2_p = reinterpret_cast<const float4*>(dy + x_base + 2ll * hd);
+            const float4* dy3_p = reinterpret_cast<const float4*>(dy + x_base + 3ll * hd);
+            const float4* x0_p = reinterpret_cast<const float4*>(x + x_base + 0ll * hd);
+            const float4* x1_p = reinterpret_cast<const float4*>(x + x_base + 1ll * hd);
+            const float4* x2_p = reinterpret_cast<const float4*>(x + x_base + 2ll * hd);
+            const float4* x3_p = reinterpret_cast<const float4*>(x + x_base + 3ll * hd);
+            float4* dx0_p = reinterpret_cast<float4*>(dx + x_base + 0ll * hd);
+            float4* dx1_p = reinterpret_cast<float4*>(dx + x_base + 1ll * hd);
+            float4* dx2_p = reinterpret_cast<float4*>(dx + x_base + 2ll * hd);
+            float4* dx3_p = reinterpret_cast<float4*>(dx + x_base + 3ll * hd);
+
             for (uint d4 = tid; d4 < hd4; d4 += 256u) {
                 const float4 br = __ldg(br4 + d4);
-                float4 g_br = make_float4(0.f, 0.f, 0.f, 0.f);
-                float4 dyv[8];
-                for (uint i = 0u; i < hc; ++i) {
-                    const float4 g = __ldg(
-                        reinterpret_cast<const float4*>(dy + x_base + static_cast<long long>(i) * hd) + d4);
-                    dyv[i] = g;
-                    const float bi = s_beta[i];
-                    g_br.x = fmaf(g.x, bi, g_br.x);
-                    g_br.y = fmaf(g.y, bi, g_br.y);
-                    g_br.z = fmaf(g.z, bi, g_br.z);
-                    g_br.w = fmaf(g.w, bi, g_br.w);
-                    loc_db[i] = fmaf(g.x, br.x, fmaf(g.y, br.y, fmaf(g.z, br.z, fmaf(g.w, br.w, loc_db[i]))));
-                }
-                dbr4[d4] = g_br;
+                const float4 g0 = __ldg(dy0_p + d4);
+                const float4 g1 = __ldg(dy1_p + d4);
+                const float4 g2 = __ldg(dy2_p + d4);
+                const float4 g3 = __ldg(dy3_p + d4);
 
-                for (uint j = 0u; j < hc; ++j) {
-                    const float4 xj = __ldg(
-                        reinterpret_cast<const float4*>(x + x_base + static_cast<long long>(j) * hd) + d4);
-                    float4 gx = make_float4(0.f, 0.f, 0.f, 0.f);
-                    for (uint i = 0u; i < hc; ++i) {
-                        const float aij = s_alpha[i * hc + j];
-                        const float4 g = dyv[i];
-                        gx.x = fmaf(g.x, aij, gx.x);
-                        gx.y = fmaf(g.y, aij, gx.y);
-                        gx.z = fmaf(g.z, aij, gx.z);
-                        gx.w = fmaf(g.w, aij, gx.w);
-                        loc_da[i * hc + j] = fmaf(g.x, xj.x,
-                            fmaf(g.y, xj.y, fmaf(g.z, xj.z, fmaf(g.w, xj.w, loc_da[i * hc + j]))));
-                    }
-                    reinterpret_cast<float4*>(dx + x_base + static_cast<long long>(j) * hd)[d4] = gx;
+                dbr4[d4] = make_float4(
+                    fmaf(g3.x, b3, fmaf(g2.x, b2, fmaf(g1.x, b1, g0.x * b0))),
+                    fmaf(g3.y, b3, fmaf(g2.y, b2, fmaf(g1.y, b1, g0.y * b0))),
+                    fmaf(g3.z, b3, fmaf(g2.z, b2, fmaf(g1.z, b1, g0.z * b0))),
+                    fmaf(g3.w, b3, fmaf(g2.w, b2, fmaf(g1.w, b1, g0.w * b0)))
+                );
+                db0 = fmaf(g0.x, br.x, fmaf(g0.y, br.y, fmaf(g0.z, br.z, fmaf(g0.w, br.w, db0))));
+                db1 = fmaf(g1.x, br.x, fmaf(g1.y, br.y, fmaf(g1.z, br.z, fmaf(g1.w, br.w, db1))));
+                db2 = fmaf(g2.x, br.x, fmaf(g2.y, br.y, fmaf(g2.z, br.z, fmaf(g2.w, br.w, db2))));
+                db3 = fmaf(g3.x, br.x, fmaf(g3.y, br.y, fmaf(g3.z, br.z, fmaf(g3.w, br.w, db3))));
+
+                const float4 xs[4] = {__ldg(x0_p + d4), __ldg(x1_p + d4), __ldg(x2_p + d4), __ldg(x3_p + d4)};
+                float4* dxp[4] = {dx0_p, dx1_p, dx2_p, dx3_p};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float a0j = s_alpha[0 * 4 + j];
+                    const float a1j = s_alpha[1 * 4 + j];
+                    const float a2j = s_alpha[2 * 4 + j];
+                    const float a3j = s_alpha[3 * 4 + j];
+                    dxp[j][d4] = make_float4(
+                        fmaf(g3.x, a3j, fmaf(g2.x, a2j, fmaf(g1.x, a1j, g0.x * a0j))),
+                        fmaf(g3.y, a3j, fmaf(g2.y, a2j, fmaf(g1.y, a1j, g0.y * a0j))),
+                        fmaf(g3.z, a3j, fmaf(g2.z, a2j, fmaf(g1.z, a1j, g0.z * a0j))),
+                        fmaf(g3.w, a3j, fmaf(g2.w, a2j, fmaf(g1.w, a1j, g0.w * a0j)))
+                    );
+                    const float4 xj = xs[j];
+                    da[0 * 4 + j] = fmaf(g0.x, xj.x, fmaf(g0.y, xj.y, fmaf(g0.z, xj.z, fmaf(g0.w, xj.w, da[0 * 4 + j]))));
+                    da[1 * 4 + j] = fmaf(g1.x, xj.x, fmaf(g1.y, xj.y, fmaf(g1.z, xj.z, fmaf(g1.w, xj.w, da[1 * 4 + j]))));
+                    da[2 * 4 + j] = fmaf(g2.x, xj.x, fmaf(g2.y, xj.y, fmaf(g2.z, xj.z, fmaf(g2.w, xj.w, da[2 * 4 + j]))));
+                    da[3 * 4 + j] = fmaf(g3.x, xj.x, fmaf(g3.y, xj.y, fmaf(g3.z, xj.z, fmaf(g3.w, xj.w, da[3 * 4 + j]))));
                 }
             }
         } else {
             for (uint d = tid; d < hd; d += 256u) {
                 const float br = __ldg(branch + br_base + d);
-                float g_br = 0.0f;
-                float dyv[8];
-                for (uint i = 0u; i < hc; ++i) {
-                    const float g = __ldg(dy + x_base + static_cast<long long>(i) * hd + d);
-                    dyv[i] = g;
-                    g_br = fmaf(g, s_beta[i], g_br);
-                    loc_db[i] = fmaf(g, br, loc_db[i]);
-                }
-                dbranch[br_base + d] = g_br;
-
-                for (uint j = 0u; j < hc; ++j) {
+                const float g0 = __ldg(dy + x_base + 0ll * hd + d);
+                const float g1 = __ldg(dy + x_base + 1ll * hd + d);
+                const float g2 = __ldg(dy + x_base + 2ll * hd + d);
+                const float g3 = __ldg(dy + x_base + 3ll * hd + d);
+                dbranch[br_base + d] = fmaf(g3, b3, fmaf(g2, b2, fmaf(g1, b1, g0 * b0)));
+                db0 = fmaf(g0, br, db0);
+                db1 = fmaf(g1, br, db1);
+                db2 = fmaf(g2, br, db2);
+                db3 = fmaf(g3, br, db3);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
                     const float xj = __ldg(x + x_base + static_cast<long long>(j) * hd + d);
-                    float gx = 0.0f;
-                    for (uint i = 0u; i < hc; ++i) {
-                        const float g = dyv[i];
-                        gx = fmaf(g, s_alpha[i * hc + j], gx);
-                        loc_da[i * hc + j] = fmaf(g, xj, loc_da[i * hc + j]);
-                    }
-                    dx[x_base + static_cast<long long>(j) * hd + d] = gx;
+                    dx[x_base + static_cast<long long>(j) * hd + d] = fmaf(
+                        g3, s_alpha[12 + j],
+                        fmaf(g2, s_alpha[8 + j], fmaf(g1, s_alpha[4 + j], g0 * s_alpha[j]))
+                    );
+                    da[0 * 4 + j] = fmaf(g0, xj, da[0 * 4 + j]);
+                    da[1 * 4 + j] = fmaf(g1, xj, da[1 * 4 + j]);
+                    da[2 * 4 + j] = fmaf(g2, xj, da[2 * 4 + j]);
+                    da[3 * 4 + j] = fmaf(g3, xj, da[3 * 4 + j]);
                 }
             }
         }
 
-        for (uint i = 0u; i < hc; ++i) {
-            float ws = simd_sum(loc_db[i]);
+        auto reduce_write = [&](float val, float* dst_ptr) {
+            float ws = simd_sum(val);
             if (lane == 0u) s_red[sg] = ws;
             __syncthreads();
             if (sg == 0u) {
                 float tot = simd_sum((lane < 8u) ? s_red[lane] : 0.0f);
-                if (lane == 0u) dbeta[b_base + i] += tot;
+                if (lane == 0u) *dst_ptr += tot;
             }
             __syncthreads();
-        }
-        for (uint k = 0u; k < hc * hc; ++k) {
-            float ws = simd_sum(loc_da[k]);
-            if (lane == 0u) s_red[sg] = ws;
-            __syncthreads();
-            if (sg == 0u) {
-                float tot = simd_sum((lane < 8u) ? s_red[lane] : 0.0f);
-                if (lane == 0u) dalpha[a_base + k] += tot;
-            }
-            __syncthreads();
+        };
+        reduce_write(db0, dbeta + b_base + 0);
+        reduce_write(db1, dbeta + b_base + 1);
+        reduce_write(db2, dbeta + b_base + 2);
+        reduce_write(db3, dbeta + b_base + 3);
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            reduce_write(da[k], dalpha + a_base + k);
         }
         return;
     }
 
-    // Fallback for unusually large `hc > 8`.
+    // Fallback for `hc != 4`.
     for (uint d = tid; d < hd; d += 256u) {
         const float br = __ldg(branch + br_base + d);
         float g_br = 0.0f;
