@@ -42,8 +42,10 @@ _TECH_IPA = {
     "WASM": "wˈɑzᵊm",
     "YAML": "jˈæmᵊl",
     "INT": "ˈɪnt",
+    "UINT": "jˈuˌɪnt",
     "NUMPY": "nˈʌmpˌI",
     "PYTORCH": "pˈItˌɔɹʧ",
+    "PYTHON": "pˈIθˌɑn",
     "GITHUB": "ɡˈɪthˌʌb",
     "GITLAB": "ɡˈɪtlˌæb",
     "RUST": "ɹˈʌst",
@@ -51,6 +53,33 @@ _TECH_IPA = {
     "DOCKER": "dˈɑkɚ",
     "MACOS": "mˈækˌOˌɛs",
     "IOS": "ˈIˌOˌɛs",
+    "LORA": "lˈɔɹə",
+    "DORA": "dˈɔɹə",
+    "GGUF": "ʤˈiʤˌijˌuˌɛf",
+    "SAFETENSORS": "sˈAftˌɛnsɚz",
+    "KUBERNETES": "kˌubɚnˈɛtiz",
+    "TENSA": "tˈɛnsə",
+    "TENSOR": "tˈɛnsɚ",
+    "QWEN": "ʧwˈɛn",
+    "LLAMA": "lˈɑmə",
+    "DEEPSEEK": "dˈipsˌik",
+    "GEMINI": "ʤˈɛmənˌI",
+    "CLAUDE": "klˈɔd",
+    "OPENAI": "ˈOpənˌAˌI",
+    "AWS": "ˈAdˌʌbᵊljˌuˌɛs",
+    "GCP": "ʤˈisˌipˌi",
+    "GRPC": "ʤˈiˌɑɹpˌisˌi",
+    "OAUTH": "ˈOˌɔθ",
+    "JWT": "ʤˈAdˌʌbᵊljˌutˌi",
+    "SIMD": "sˈɪmdˌi",
+    "WEBGPU": "wˈɛbʤˌipˌijˌu",
+    "TYPESCRIPT": "tˈIpskɹˌɪpt",
+    "JAVASCRIPT": "ʤˈɑvəskɹˌɪpt",
+    "POSTGRES": "pˈOstɡɹˌɛs",
+    "REDIS": "ɹˈɛdɪs",
+    "KAFKA": "kˈɑfkə",
+    "FASTAPI": "fˈæstˌApˌiˌI",
+    "NEXTJS": "nˈɛkstʤˌAˌɛs",
 }
 _ALNUM_SPLIT = re.compile(r"^([A-Za-z]{1,6})(\d+)$")
 
@@ -267,12 +296,23 @@ class BilingualFrontend:
                 if run_len == 2:
                     entries[i][2] = _set_tone(str(entries[i][2]), "↗")
                 elif run_len >= 3:
+                    # Respect jieba word boundaries on 4+ consecutive 3rd tones (e.g. 小雨伞 | 摆好
+                    # -> 小↗雨↗伞↓ 摆↗好↓) instead of flattening every syllable into a monotone rising run.
                     for k in range(i, j - 1):
                         if (
                             run_len == 3
                             and k == i
                             and entries[i][0] != entries[i + 1][0]
                             and entries[i + 1][0] == entries[i + 2][0]
+                        ):
+                            continue
+                        if (
+                            run_len >= 4
+                            and k > i
+                            and k + 2 < j
+                            and entries[k][0] != entries[k + 1][0]
+                            and entries[k][0] == entries[k - 1][0]
+                            and entries[k + 1][0] == entries[k + 2][0]
                         ):
                             continue
                         entries[k][2] = _set_tone(str(entries[k][2]), "↗")
@@ -307,14 +347,24 @@ class BilingualFrontend:
                     ipa = _TECH_IPA[up]
                 elif m_alnum:
                     pfx, num = m_alnum.group(1).upper(), m_alnum.group(2)
-                    num_ipa = _join_compact_en(self._en_ipa(num, british=False).split())
+                    num_ipa = _join_compact_en(
+                        self._en_ipa(num, british=False).replace("T", "t").split()
+                    )
                     if pfx in _TECH_IPA:
                         pfx_ipa = _TECH_IPA[pfx]
-                    elif len(pfx) <= 3 and (pfx in _SPELL_ACRONYMS or not any(c in "AEIOU" for c in pfx)):
+                    elif len(pfx) == 1 or (
+                        len(pfx) <= 3
+                        and (pfx in _SPELL_ACRONYMS or not any(c in "AEIOU" for c in pfx))
+                    ):
                         pfx_ipa = _join_compact_en([_EN_LETTERS[c] for c in pfx])
                     else:
                         pfx_ipa = _join_compact_en(self._en_ipa(pfx.lower(), british=False).split())
-                    ipa = f"{pfx_ipa} {num_ipa}".strip()
+                    # Join short alnum compounds like INT8 / M5 / FP32 compactly so final stops
+                    # (e.g. 't' in INT8) release cleanly into the digit vowel without glottal drop.
+                    if pfx in ("INT", "UINT") or len(pfx) <= 2:
+                        ipa = _join_compact_en([pfx_ipa, num_ipa])
+                    else:
+                        ipa = f"{pfx_ipa} {num_ipa}".strip()
                 elif _is_letter_acronym(tok):
                     ipa = _join_compact_en([_EN_LETTERS[c] for c in tok])
                 else:

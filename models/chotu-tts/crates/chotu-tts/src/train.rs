@@ -124,6 +124,9 @@ pub struct ChotuTrainConfig {
     /// Bounded latent L2 regularizer weight on non-teacher samples (`latent_mask == 0`, `0.02`).
     #[serde(default = "default_w_latent_nt")]
     pub w_latent_non_teacher: f32,
+    /// Temporal-delta smoothness regularizer on non-teacher latents (default `0.0`).
+    #[serde(default)]
+    pub w_latent_delta: f32,
 }
 
 fn default_w_env() -> f32 {
@@ -421,6 +424,7 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
         w_latent: 0.0,
         w_latent_distill: 1.0,
         w_latent_non_teacher: cfg.w_latent_non_teacher,
+        w_latent_delta: cfg.w_latent_delta,
         ..Default::default()
     };
     let voices = if cfg.voices.is_empty() {

@@ -171,6 +171,9 @@ enum Command {
         /// Bounded latent L2 regularizer weight on non-teacher samples (`latent_mask == 0`).
         #[arg(long, default_value_t = 0.02)]
         w_latent_non_teacher: f32,
+        /// Temporal-delta smoothness regularizer on non-teacher latents (`latent_mask == 0`).
+        #[arg(long, default_value_t = 0.0)]
+        w_latent_delta: f32,
         /// Apply WSS every N steps.
         #[arg(long, default_value_t = 4)]
         wss_every: usize,
@@ -544,6 +547,7 @@ fn run() -> Result<()> {
             w_low_mcep,
             w_mcep_delta,
             w_latent_non_teacher,
+            w_latent_delta,
             wss_every,
             utmos,
             voices,
@@ -601,6 +605,7 @@ fn run() -> Result<()> {
                 w_low_mcep,
                 w_mcep_delta,
                 w_latent_non_teacher,
+                w_latent_delta,
             };
             train_chotu(&dev, pred_cfg, voc_cfg, &samples, &tcfg)
         }

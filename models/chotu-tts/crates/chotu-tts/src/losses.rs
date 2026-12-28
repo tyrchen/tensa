@@ -53,6 +53,10 @@ pub struct PredictorLossWeights {
     /// default `0.02`), preventing latent norm explosion on new languages without shrinking
     /// distilled teacher latents.
     pub w_latent_non_teacher: f32,
+    /// Temporal-delta smoothness regularizer applied ONLY to non-teacher samples
+    /// (`latent_mask == 0`, default `0.0`), allowing expressive non-zero vocoder latents on new
+    /// languages without frame-to-frame high-frequency grain.
+    pub w_latent_delta: f32,
 }
 
 impl Default for PredictorLossWeights {
@@ -71,6 +75,7 @@ impl Default for PredictorLossWeights {
             w_latent: 0.0,
             w_latent_distill: 1.0,
             w_latent_non_teacher: 0.02,
+            w_latent_delta: 0.0,
         }
     }
 }
@@ -380,7 +385,7 @@ pub fn predictor_loss<B: PrimBackend>(
         .to_vec_f32()?
         .iter()
         .zip(gt_voi.to_vec_f32()?.iter())
-        .map(|(&m, &v)| if m > 0.5 && v > 0.5 { 1.0 } else { 0.0 })
+        .map(|(&m, &v)| if m > 0.5 && v > 0.35 { 1.0 } else { 0.0 })
         .collect();
     let vm = Variable::constant(Tensor::from_slice_f32(
         f_mask.device(),
@@ -422,7 +427,7 @@ pub fn predictor_loss<B: PrimBackend>(
     if w.w_latent_distill > 0.0 {
         total = total.add(&l_latent_distill.mul_scalar(w.w_latent_distill)?)?;
     }
-    if w.w_latent_non_teacher > 0.0 {
+    if w.w_latent_non_teacher > 0.0 || w.w_latent_delta > 0.0 {
         let non_t_host: Vec<f32> = f_mask
             .to_vec_f32()?
             .iter()
@@ -434,8 +439,24 @@ pub fn predictor_loss<B: PrimBackend>(
             &non_t_host,
             f_mask.dims(),
         )?);
-        let l_lat_nt = masked_mse(&out.latent, &zeros_lat, &ntm)?;
-        total = total.add(&l_lat_nt.mul_scalar(w.w_latent_non_teacher)?)?;
+        if w.w_latent_non_teacher > 0.0 {
+            let l_lat_nt = masked_mse(&out.latent, &zeros_lat, &ntm)?;
+            total = total.add(&l_lat_nt.mul_scalar(w.w_latent_non_teacher)?)?;
+        }
+        if w.w_latent_delta > 0.0 && out.latent.dims()[1] > 1 {
+            let t_len = out.latent.dims()[1];
+            let dm = ntm
+                .narrow(1, 1, t_len - 1)?
+                .mul(&ntm.narrow(1, 0, t_len - 1)?)?;
+            let dlat =
+                out.latent
+                    .narrow(1, 1, t_len - 1)?
+                    .sub(&out.latent.narrow(1, 0, t_len - 1)?)?;
+            let zeros_dl =
+                Variable::constant(Tensor::zeros(out.latent.device(), dlat.dims(), DType::F32)?);
+            let l_lat_dt = masked_l1(&dlat, &zeros_dl, &dm)?;
+            total = total.add(&l_lat_dt.mul_scalar(w.w_latent_delta)?)?;
+        }
     }
 
     let s = |v: &Variable<B>| -> Result<f32> {
