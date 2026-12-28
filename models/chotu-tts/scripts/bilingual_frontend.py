@@ -347,9 +347,7 @@ class BilingualFrontend:
                     ipa = _TECH_IPA[up]
                 elif m_alnum:
                     pfx, num = m_alnum.group(1).upper(), m_alnum.group(2)
-                    num_ipa = _join_compact_en(
-                        self._en_ipa(num, british=False).replace("T", "t").split()
-                    )
+                    num_ipa = self._en_ipa(num, british=False).replace("T", "t").strip()
                     if pfx in _TECH_IPA:
                         pfx_ipa = _TECH_IPA[pfx]
                     elif len(pfx) == 1 or (
@@ -358,13 +356,8 @@ class BilingualFrontend:
                     ):
                         pfx_ipa = _join_compact_en([_EN_LETTERS[c] for c in pfx])
                     else:
-                        pfx_ipa = _join_compact_en(self._en_ipa(pfx.lower(), british=False).split())
-                    # Join short alnum compounds like INT8 / M5 / FP32 compactly so final stops
-                    # (e.g. 't' in INT8) release cleanly into the digit vowel without glottal drop.
-                    if pfx in ("INT", "UINT") or len(pfx) <= 2:
-                        ipa = _join_compact_en([pfx_ipa, num_ipa])
-                    else:
-                        ipa = f"{pfx_ipa} {num_ipa}".strip()
+                        pfx_ipa = self._en_ipa(pfx.lower(), british=False).strip()
+                    ipa = f"{pfx_ipa} {num_ipa}".strip()
                 elif _is_letter_acronym(tok):
                     ipa = _join_compact_en([_EN_LETTERS[c] for c in tok])
                 else:
