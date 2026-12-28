@@ -8054,6 +8054,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-chotu-tts-wasm"
+version = "0.17.0"
+dependencies = [
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "tensa-cli"
 version = "0.17.0"
 dependencies = [

@@ -1,0 +1,23 @@
+[package]
+name = "tensa-chotu-tts-wasm"
+description = "Zero-bloat pure-Rust wasm32+simd128 streaming inference engine for Chotu-TTS v0.3"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+wasm = ["dep:wasm-bindgen"]
+
+[dependencies]
+wasm-bindgen = { version = "0.2.130", optional = true }
+
+[lints]
+workspace = true
