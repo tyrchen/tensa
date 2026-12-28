@@ -4430,7 +4430,7 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dq_fa2_d128_bf16(
 #endif
 }
 
-TENSA_KERNEL_BOUNDS(128, 4) sdpa_bwd_dkv_fa2_d64_bf16(
+TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dkv_fa2_d64_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* __restrict__ q,
     const bf16_t* __restrict__ k,
