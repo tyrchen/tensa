@@ -637,6 +637,77 @@ fn run_suite<B: Backend + TrainBackend>(
         );
     }
 
+    // Fused QLoRA Q4 / Q8 Tensor Core tiled GEMM (Qwen2.5-3B gate_proj: M=4096, N=11008, K=2048)
+    {
+        let iters = if quick { 5 } else { 30 };
+        let m = if quick { 256usize } else { 4096usize };
+        let n = if quick { 1024usize } else { 11008usize };
+        let k = if quick { 512usize } else { 2048usize };
+        let gs = 64u32;
+        let flops = 2.0 * (m as f64) * (n as f64) * (k as f64);
+        let x = backend
+            .alloc_zeroed_buffer(m * k * 2, Placement::Device)
+            .unwrap();
+        let y = backend
+            .alloc_zeroed_buffer(m * n * 2, Placement::Device)
+            .unwrap();
+        let dy = backend
+            .alloc_zeroed_buffer(m * n * 2, Placement::Device)
+            .unwrap();
+        let dx = backend
+            .alloc_zeroed_buffer(m * k * 2, Placement::Device)
+            .unwrap();
+        let n_groups = k / (gs as usize);
+        let shape_tag = format!("{m}x{n}x{k}");
+        for (bits, tag) in [(4u32, "q4"), (8u32, "q8")] {
+            let w_bytes = n * k * (bits as usize) / 8;
+            let w_q = backend
+                .alloc_zeroed_buffer(w_bytes, Placement::Device)
+                .unwrap();
+            let scales = backend
+                .alloc_zeroed_buffer(n * n_groups * 2, Placement::Device)
+                .unwrap();
+            let biases = backend
+                .alloc_zeroed_buffer(n * n_groups * 2, Placement::Device)
+                .unwrap();
+            let qv = tensa_core::QuantView {
+                w_q: w_q.view(),
+                scales: scales.view(),
+                biases: biases.view(),
+                out_dim: n as u32,
+                in_dim: k as u32,
+                bits,
+                group_size: gs,
+            };
+            let us_nt = measure_batch(backend, 3, iters, |b| {
+                train_ops.qmm_nt_bf16(b, x.view(), qv, y.view(), m, 1.0, 0.0)
+            });
+            push_entry(
+                &mut entries,
+                &format!("qlora_{tag}_nt_fwd_{shape_tag}"),
+                &format!("M={m},N={n},K={k},gs={gs}"),
+                tag,
+                iters,
+                us_nt,
+                0,
+                flops,
+            );
+            let us_nn = measure_batch(backend, 3, iters, |b| {
+                train_ops.qmm_nn_bf16(b, dy.view(), qv, dx.view(), m, 1.0, 0.0)
+            });
+            push_entry(
+                &mut entries,
+                &format!("qlora_{tag}_nn_bwd_{shape_tag}"),
+                &format!("M={m},N={n},K={k},gs={gs}"),
+                tag,
+                iters,
+                us_nn,
+                0,
+                flops,
+            );
+        }
+    }
+
     {
         let seq_len = if quick { 256usize } else { 1024usize };
         let hidden_dim = 2048usize;

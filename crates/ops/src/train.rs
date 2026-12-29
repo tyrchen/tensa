@@ -579,6 +579,10 @@ pub struct SharedTrainOps<B: Backend> {
     qmm_nt_8b_bf16: B::Kernel,
     qmm_nn_4b_bf16: B::Kernel,
     qmm_nn_8b_bf16: B::Kernel,
+    qmm_nt_4b_tc128_bf16: Option<B::Kernel>,
+    qmm_nt_8b_tc128_bf16: Option<B::Kernel>,
+    qmm_nn_4b_tc128_bf16: Option<B::Kernel>,
+    qmm_nn_8b_tc128_bf16: Option<B::Kernel>,
     cce_lse_update_bf16: B::Kernel,
     cce_loss_finalize_f32: B::Kernel,
     cce_dlogits_tile_bf16: B::Kernel,
@@ -627,6 +631,7 @@ impl<B: Backend> fmt::Debug for SharedTrainOps<B> {
         f.debug_struct("SharedTrainOps")
             .field("has_gemm_nn_nax", &self.bf16_gemm_nn_nax.is_some())
             .field("has_gemm_tn_nax", &self.bf16_gemm_tn_f32_nax.is_some())
+            .field("has_qlora_tc128", &self.qmm_nt_4b_tc128_bf16.is_some())
             .field("bm64_min_m", &self.bm64_min_m)
             .finish_non_exhaustive()
     }
@@ -737,6 +742,18 @@ impl<B: Backend> SharedTrainOps<B> {
             qmm_nt_8b_bf16: library.kernel("qmm_nt_8b_bf16")?,
             qmm_nn_4b_bf16: library.kernel("qmm_nn_4b_bf16")?,
             qmm_nn_8b_bf16: library.kernel("qmm_nn_8b_bf16")?,
+            qmm_nt_4b_tc128_bf16: use_dense_nt_nax
+                .then(|| library.kernel("qmm_nt_4b_tc128_bf16").ok())
+                .flatten(),
+            qmm_nt_8b_tc128_bf16: use_dense_nt_nax
+                .then(|| library.kernel("qmm_nt_8b_tc128_bf16").ok())
+                .flatten(),
+            qmm_nn_4b_tc128_bf16: use_dense_nt_nax
+                .then(|| library.kernel("qmm_nn_4b_tc128_bf16").ok())
+                .flatten(),
+            qmm_nn_8b_tc128_bf16: use_dense_nt_nax
+                .then(|| library.kernel("qmm_nn_8b_tc128_bf16").ok())
+                .flatten(),
             cce_lse_update_bf16: library.kernel("cce_lse_update_bf16")?,
             cce_loss_finalize_f32: library.kernel("cce_loss_finalize_f32")?,
             cce_dlogits_tile_bf16: library.kernel("cce_dlogits_tile_bf16")?,
@@ -2046,6 +2063,23 @@ impl<B: Backend> SharedTrainOps<B> {
             enc.set_bytes(5, &params)?;
             return enc.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
         }
+        if qlora_tc128_enabled()
+            && m >= 64
+            && let Some(tc_kern) = if w.bits == 4 {
+                self.qmm_nt_4b_tc128_bf16.as_ref()
+            } else {
+                self.qmm_nt_8b_tc128_bf16.as_ref()
+            }
+        {
+            enc.set_kernel(tc_kern)?;
+            enc.set_buffer(0, x)?;
+            enc.set_buffer(1, w.w_q)?;
+            enc.set_buffer(2, w.scales)?;
+            enc.set_buffer(3, w.biases)?;
+            enc.set_buffer(4, y)?;
+            enc.set_bytes(5, &params)?;
+            return enc.dispatch_threadgroups((n.div_ceil(128), m.div_ceil(128), 1), (256, 1, 1));
+        }
         let kern = if w.bits == 4 {
             &self.qmm_nt_4b_bf16
         } else {
@@ -2112,6 +2146,23 @@ impl<B: Backend> SharedTrainOps<B> {
             enc.set_buffer(4, dx)?;
             enc.set_bytes(5, &params)?;
             return enc.dispatch_threadgroups((k.div_ceil(64), 1, 1), (8, 32, 1));
+        }
+        if qlora_tc128_enabled()
+            && m >= 64
+            && let Some(tc_kern) = if w.bits == 4 {
+                self.qmm_nn_4b_tc128_bf16.as_ref()
+            } else {
+                self.qmm_nn_8b_tc128_bf16.as_ref()
+            }
+        {
+            enc.set_kernel(tc_kern)?;
+            enc.set_buffer(0, dy)?;
+            enc.set_buffer(1, w.w_q)?;
+            enc.set_buffer(2, w.scales)?;
+            enc.set_buffer(3, w.biases)?;
+            enc.set_buffer(4, dx)?;
+            enc.set_bytes(5, &params)?;
+            return enc.dispatch_threadgroups((k.div_ceil(128), m.div_ceil(128), 1), (256, 1, 1));
         }
         let kern = if w.bits == 4 {
             &self.qmm_nn_4b_bf16
@@ -3486,6 +3537,19 @@ impl<B: Backend> SharedTrainOps<B> {
         enc.set_bytes(2, &params)?;
         enc.dispatch_threads((cols, rows, 1), (cols.min(256), 1, 1))
     }
+}
+
+fn qlora_tc128_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("TENSA_QLORA_TC128")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
+        )
+    })
 }
 
 fn validate_quant_view<B: Backend>(kernel: &'static str, w: QuantView<'_, B>) -> Result<()> {

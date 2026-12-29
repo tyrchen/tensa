@@ -1381,18 +1381,28 @@ fn test_should_match_dequantized_reference_for_fused_qlora_q4_and_q8() {
     let mut rng = Rng::new(0x9104_A8F1);
 
     // Exercise Q4 & Q8 across group_size in {32, 64, 128}, M=1 (QMV), M=4 (QMV NT / QMM NN),
-    // M=17 (partial tile), M=73 (multi-tile), both beta=0.0 and beta=1.0, non-unit alpha!
+    // M=17 (partial tile), M=64 (exact TC128 dispatch boundary with warps 4..7 OOB),
+    // num_k={1,2} (K=32,64) and num_n={1,2} (N=17,53) 3-stage pipeline edge paths,
+    // M=73 & M=137 (multi-CTA), odd N=133 (scalar dY + odd-column tail), beta=0.0/0.5/1.0!
     let cases = [
         (
             4_u32, 64_u32, 1_usize, 96_usize, 128_usize, 1.0_f32, 0.0_f32,
         ),
         (4, 32, 4, 73, 128, 0.75, 1.0),
         (4, 64, 17, 130, 256, 1.0, 0.0),
+        (4, 32, 64, 17, 32, 1.0, 0.0),
+        (4, 64, 64, 53, 64, 0.9, 0.5),
         (4, 128, 73, 192, 256, 0.8, 1.0),
+        (4, 64, 137, 133, 256, 1.0, 0.0),
+        (4, 32, 137, 264, 192, 0.75, 0.5),
         (8, 64, 1, 96, 128, 1.0, 0.0),
         (8, 32, 4, 73, 128, 1.25, 1.0),
         (8, 64, 17, 130, 256, 1.0, 0.0),
+        (8, 32, 64, 17, 32, 1.0, 0.0),
+        (8, 64, 64, 53, 64, 1.1, 0.5),
         (8, 128, 73, 192, 256, 0.6, 1.0),
+        (8, 64, 137, 133, 256, 1.0, 0.0),
+        (8, 32, 137, 264, 192, 0.85, 0.5),
     ];
 
     for (bits, gs, m, n, k, alpha, beta) in cases {
@@ -1409,8 +1419,13 @@ fn test_should_match_dequantized_reference_for_fused_qlora_q4_and_q8() {
             .expect("upload QuantWeight");
 
         // 1. Forward NT: Y[M, N] = beta * Y0 + alpha * X[M, K] @ dequant(W[N, K])^T
+        // Initialize Y0 with NaN when beta == 0.0 to prove beta==0 never reads Y0 (`0 * NaN`).
         let x = rng.bf16_vec(m * k, 0.8);
-        let y0 = rng.bf16_vec(m * n, 0.5);
+        let y0 = if beta == 0.0 {
+            vec![bf16::NAN; m * n]
+        } else {
+            rng.bf16_vec(m * n, 0.5)
+        };
         let buf_x = dev.buffer_from_slice(&x).unwrap();
         let buf_y = dev.buffer_from_slice(&y0).unwrap();
         let mut batch = dev.begin_batch().unwrap();
@@ -1449,7 +1464,11 @@ fn test_should_match_dequantized_reference_for_fused_qlora_q4_and_q8() {
 
         // 2. Backward NN: dX[M, K] = beta * dX0 + alpha * dY[M, N] @ dequant(W[N, K])
         let dy = rng.bf16_vec(m * n, 0.8);
-        let dx0 = rng.bf16_vec(m * k, 0.5);
+        let dx0 = if beta == 0.0 {
+            vec![bf16::NAN; m * k]
+        } else {
+            rng.bf16_vec(m * k, 0.5)
+        };
         let buf_dy = dev.buffer_from_slice(&dy).unwrap();
         let buf_dx = dev.buffer_from_slice(&dx0).unwrap();
         let mut batch = dev.begin_batch().unwrap();
@@ -1486,8 +1505,95 @@ fn test_should_match_dequantized_reference_for_fused_qlora_q4_and_q8() {
             "qmm_nn bits={bits} gs={gs} m={m} n={n} k={k} beta={beta}: rel_l2={err_nn:.6}"
         );
         println!(
-            "[QLoRA P1 PASS] Q{bits} G={gs} M={m:2} N={n:3} K={k:3} beta={beta:.0}: \
+            "[QLoRA P1 PASS] Q{bits} G={gs} M={m:2} N={n:3} K={k:3} beta={beta:.1}: \
              nt={err_nt:.6}, nn={err_nn:.6}"
+        );
+    }
+
+    // Exercise non-16B-aligned X/dY (`x_vec=false`/`dy_vec=false`) and non-4B-aligned output
+    // (`aligned_pairs=false`) via a 2-byte offset sub-slice on M=73 >= 64 for both Q4 and Q8.
+    for bits in [4_u32, 8_u32] {
+        let (gs, m, n, k) = (64_u32, 73_usize, 130_usize, 128_usize);
+        let w_bf16 = rng.bf16_vec(n * k, 0.4);
+        let mut w_bytes = Vec::with_capacity(n * k * 2);
+        for &v in &w_bf16 {
+            w_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let (packed, scales, biases) =
+            quantize_bf16_mlx_affine(&w_bytes, n, k, bits, gs).expect("quantize");
+        let w_dq =
+            dequantize_mlx_affine_f32(&packed, &scales, &biases, n, k, bits, gs).expect("dequant");
+        let qw = QuantWeight::from_bf16_bytes(dev.as_ref(), &w_bytes, n, k, bits, gs)
+            .expect("upload QuantWeight");
+
+        let mut x_pad = vec![bf16::ZERO; 1 + m * k];
+        x_pad[1..].copy_from_slice(&rng.bf16_vec(m * k, 0.8));
+        let mut y_pad = vec![bf16::from_f32(0.25); 1 + m * n];
+        y_pad[1..].copy_from_slice(&rng.bf16_vec(m * n, 0.5));
+        let buf_x = dev.buffer_from_slice(&x_pad).unwrap();
+        let buf_y = dev.buffer_from_slice(&y_pad).unwrap();
+        let mut batch = dev.begin_batch().unwrap();
+        ops.qmm_nt_bf16(
+            &mut batch,
+            buf_x.slice(2, m * k * 2).unwrap(),
+            qw.as_view(),
+            buf_y.slice(2, m * n * 2).unwrap(),
+            m,
+            0.9,
+            0.5,
+        )
+        .unwrap();
+        batch.commit_and_wait().unwrap();
+        let got_y = &buf_y.to_vec::<bf16>().unwrap()[1..];
+        let mut exp_y = vec![0.0_f64; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut acc = 0.0_f64;
+                for kk in 0..k {
+                    acc += f64::from(x_pad[1 + i * k + kk].to_f32()) * f64::from(w_dq[j * k + kk]);
+                }
+                exp_y[i * n + j] = 0.9 * acc + 0.5 * f64::from(y_pad[1 + i * n + j].to_f32());
+            }
+        }
+        let err_nt = rel_l2_bf16(got_y, &exp_y);
+        assert!(
+            err_nt < 5e-3,
+            "qmm_nt unaligned bits={bits}: rel_l2={err_nt:.6}"
+        );
+
+        let mut dy_pad = vec![bf16::ZERO; 1 + m * n];
+        dy_pad[1..].copy_from_slice(&rng.bf16_vec(m * n, 0.8));
+        let mut dx_pad = vec![bf16::from_f32(0.25); 1 + m * k];
+        dx_pad[1..].copy_from_slice(&rng.bf16_vec(m * k, 0.5));
+        let buf_dy = dev.buffer_from_slice(&dy_pad).unwrap();
+        let buf_dx = dev.buffer_from_slice(&dx_pad).unwrap();
+        let mut batch = dev.begin_batch().unwrap();
+        ops.qmm_nn_bf16(
+            &mut batch,
+            buf_dy.slice(2, m * n * 2).unwrap(),
+            qw.as_view(),
+            buf_dx.slice(2, m * k * 2).unwrap(),
+            m,
+            0.9,
+            0.5,
+        )
+        .unwrap();
+        batch.commit_and_wait().unwrap();
+        let got_dx = &buf_dx.to_vec::<bf16>().unwrap()[1..];
+        let mut exp_dx = vec![0.0_f64; m * k];
+        for i in 0..m {
+            for kk in 0..k {
+                let mut acc = 0.0_f64;
+                for j in 0..n {
+                    acc += f64::from(dy_pad[1 + i * n + j].to_f32()) * f64::from(w_dq[j * k + kk]);
+                }
+                exp_dx[i * k + kk] = 0.9 * acc + 0.5 * f64::from(dx_pad[1 + i * k + kk].to_f32());
+            }
+        }
+        let err_nn = rel_l2_bf16(got_dx, &exp_dx);
+        assert!(
+            err_nn < 5e-3,
+            "qmm_nn unaligned bits={bits}: rel_l2={err_nn:.6}"
         );
     }
 }
