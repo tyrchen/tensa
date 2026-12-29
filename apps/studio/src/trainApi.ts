@@ -716,30 +716,168 @@ export async function verifyTrainArtifact(payload: {
   return (await resp.json()) as ArtifactVerifyResponse;
 }
 
-export async function fetchWorkerStatus(): Promise<{
-  workers: Array<{ workerId: string; vramGib: number; device: string; lastSeenUnixSecs: number }>;
-  tasks: Array<{
-    taskId: string;
-    method: string;
-    model: string;
-    status: string;
-    minVramGib: number;
-    leasedBy?: string;
-    step: number;
-  }>;
-}> {
+export interface WorkerInfo {
+  workerId: string;
+  vramGib: number;
+  device: string;
+  lastSeenUnixSecs: number;
+}
+
+export interface WorkerTaskRecord {
+  taskId: string;
+  method: string;
+  model: string;
+  data: string;
+  out: string;
+  minVramGib: number;
+  recipe?: Record<string, unknown>;
+  status: "pending" | "leased" | "parked" | "completed" | "failed" | string;
+  leasedBy?: string;
+  leaseExpiresUnixSecs?: number;
+  checkpointDir?: string;
+  step: number;
+  lastLoss?: number;
+  error?: string;
+  createdUnixSecs: number;
+}
+
+export interface WorkerStatusResponse {
+  workers: WorkerInfo[];
+  tasks: WorkerTaskRecord[];
+}
+
+export async function fetchWorkerStatus(): Promise<WorkerStatusResponse> {
   const resp = await fetch("/v1/train/worker/status");
   if (!resp.ok) throw new Error(await readErrorMessage(resp));
-  return (await resp.json()) as {
-    workers: Array<{ workerId: string; vramGib: number; device: string; lastSeenUnixSecs: number }>;
-    tasks: Array<{
-      taskId: string;
-      method: string;
-      model: string;
-      status: string;
-      minVramGib: number;
-      leasedBy?: string;
-      step: number;
-    }>;
+  return (await resp.json()) as WorkerStatusResponse;
+}
+
+export interface BuildTrainRecipeV2Input {
+  method: "sft_lora" | "full_ft" | "full_qat" | "distill" | "dpo" | "grpo";
+  model: string;
+  data: string;
+  out: string;
+  evalData?: string;
+  quant?: string;
+  rank?: number;
+  targets?: string;
+  initAdapter?: string;
+  epochs?: number;
+  neftuneAlpha?: number;
+  systemPrompt?: string;
+  rlReward?: string;
+  qatBits?: number;
+  teacherSource?: string;
+  teacherOfflineCache?: boolean;
+}
+
+/**
+ * Builds a strict `TrainRecipeV2` (`schemaVersion: 2`, `deny_unknown_fields`) JSON payload
+ * accepted by `tensa train worker` -> `TrainRecipeV2::load_from_path()`.
+ */
+export function buildTrainRecipeV2(input: BuildTrainRecipeV2Input): Record<string, unknown> {
+  const isQat = input.method === "full_qat";
+  const isDistill = input.method === "distill";
+  const bits = input.qatBits === 8 ? 8 : 4;
+  return {
+    schemaVersion: 2,
+    method: input.method,
+    model: {
+      path: input.model,
+      ...(input.quant ? { quant: input.quant } : {}),
+      ...(input.rank !== undefined && input.rank > 0 ? { rank: input.rank } : {}),
+      ...(input.targets ? { targets: input.targets } : {}),
+      ...(input.initAdapter ? { initAdapter: input.initAdapter } : {}),
+    },
+    precision: {
+      dtype: "bf16",
+      ...(isQat
+        ? {
+            qat: {
+              defaultScheme: { scheme: "mlxAffine", bits, groupSize: 64 },
+              rules: [],
+              warmupSteps: 0,
+              clipGradOutsideRange: false,
+            },
+          }
+        : {}),
+    },
+    ...(isDistill && input.teacherSource
+      ? {
+          teacher: {
+            source: input.teacherSource,
+            offlineCache: Boolean(input.teacherOfflineCache),
+            topK: 64,
+            temperature: 1.0,
+          },
+        }
+      : {}),
+    data: {
+      trainPath: input.data,
+      ...(input.evalData ? { evalPath: input.evalData } : {}),
+      ...(input.systemPrompt ? { system: input.systemPrompt } : {}),
+    },
+    train: {
+      out: input.out,
+      epochs: Math.max(1, input.epochs ?? 3),
+      exportQuantized: isQat,
+      ...(input.neftuneAlpha && input.neftuneAlpha > 0
+        ? { neftuneAlpha: input.neftuneAlpha }
+        : {}),
+      ...(input.rlReward ? { rlReward: input.rlReward } : {}),
+    },
   };
+}
+
+export interface EnqueueWorkerTaskPayload {
+  method: string;
+  model: string;
+  data: string;
+  out: string;
+  minVramGib?: number;
+  recipe?: Record<string, unknown>;
+}
+
+export async function enqueueWorkerTask(
+  payload: EnqueueWorkerTaskPayload,
+): Promise<WorkerTaskRecord> {
+  const resp = await fetch("/v1/train/worker/enqueue", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as WorkerTaskRecord;
+}
+
+export interface SessionRenderMessage {
+  role: "system" | "user" | "assistant";
+  content: string;
+}
+
+export interface SessionRenderResponse {
+  sessionId: string;
+  renderedText: string;
+  tokenIds: number[];
+  chatTemplateSourceSha256: string;
+  promptSha256: string;
+  renderSha256: string;
+  tokenizerSha256?: string;
+}
+
+export async function renderSessionPrompt(
+  sessionId: string,
+  payload: {
+    messages: SessionRenderMessage[];
+    addGenerationPrompt?: boolean;
+    systemPrompt?: string;
+  },
+): Promise<SessionRenderResponse> {
+  const resp = await fetch(`/v1/train/sessions/${encodeURIComponent(sessionId)}/render`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as SessionRenderResponse;
 }

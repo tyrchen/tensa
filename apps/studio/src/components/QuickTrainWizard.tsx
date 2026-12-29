@@ -21,10 +21,12 @@ import {
   Upload,
 } from "lucide-react";
 import {
+  buildTrainRecipeV2,
   cancelOrDeleteTrainJob,
   chatWithMountedAdapter,
   cleanTrainDataset,
   compareTrainJob,
+  enqueueWorkerTask,
   fetchTrainJobs,
   fetchTrainPresets,
   fetchTrainRunDetails,
@@ -42,9 +44,19 @@ import {
   type MergeAdapterResponse,
   type MountedChatTurn,
   type PushHubReport,
+  type SmartPlanResponse,
   type TrainJobInfo,
   type TrainPresetInfo,
+  type WorkerTaskRecord,
 } from "../trainApi";
+import { ArtifactVerificationBadge } from "./train/ArtifactVerificationBadge";
+import {
+  estimateModelParams,
+  SmartPlanBanner,
+  type ComputeMode,
+  type DeploymentGoal,
+} from "./train/SmartPlanBanner";
+import { TraceImportPanel } from "./train/TraceImportPanel";
 
 const SAMPLE_CSV = `question,answer
 "Classify: My invoice #4021 was double charged.","{""category"":""billing"",""priority"":""high""}"
@@ -332,13 +344,17 @@ export function QuickTrainWizard({
   onNotice,
   onError,
   onOpenChat,
+  onOpenWorkers,
+  onlineWorkersCount = 0,
 }: {
   onNotice: (msg: string | null) => void;
   onError: (msg: string | null) => void;
   onOpenChat?: () => void;
+  onOpenWorkers?: () => void;
+  onlineWorkersCount?: number;
 }) {
   // Step 1: Data source
-  const [dataMode, setDataMode] = useState<"inline" | "hf" | "path" | "synth">("inline");
+  const [dataMode, setDataMode] = useState<"inline" | "hf" | "path" | "synth" | "traces">("inline");
   const [inlineFormat, setInlineFormat] = useState<"jsonl" | "csv" | "tsv" | "md" | "txt">("csv");
   const [inlineData, setInlineData] = useState(SAMPLE_CSV);
   const [dataPathInput, setDataPathInput] = useState("hf:tatsu-lab/alpaca");
@@ -356,12 +372,20 @@ export function QuickTrainWizard({
   const [cleanBusy, setCleanBusy] = useState(false);
   const [systemPrompt, setSystemPrompt] = useState("");
 
-  // Step 2: Model & optional overrides
+  // Step 2: Model, deployment goal, compute target & optional overrides
   const [presets, setPresets] = useState<TrainPresetInfo[]>([]);
   const [hfTokenConfigured, setHfTokenConfigured] = useState(false);
   const [useCustomModel, setUseCustomModel] = useState(false);
   const [model, setModel] = useState("qwen3-1.7b");
   const [outDir, setOutDir] = useState("./peft_quick_out");
+  const [deployment, setDeployment] = useState<DeploymentGoal>("adapter");
+  const [useDistill, setUseDistill] = useState(false);
+  const [teacherModel, setTeacherModel] = useState("");
+  const [teacherCache, setTeacherCache] = useState("");
+  const [localVramGib, setLocalVramGib] = useState(24);
+  const [computeMode, setComputeMode] = useState<ComputeMode>("local");
+  const [smartPlan, setSmartPlan] = useState<SmartPlanResponse | null>(null);
+  const [queuedTask, setQueuedTask] = useState<WorkerTaskRecord | null>(null);
   const [showOverrides, setShowOverrides] = useState(false);
   const [showGlossary, setShowGlossary] = useState(false);
   const [quantOverride, setQuantOverride] = useState<"" | "q4" | "q8" | "bf16">("");
@@ -429,7 +453,9 @@ export function QuickTrainWizard({
   const refreshJobs = useCallback(async () => {
     const list = await fetchTrainJobs();
     setJobs(list);
-    setActiveJobId((prev) => prev ?? list[0]?.jobId ?? null);
+    setActiveJobId((prev) =>
+      prev && list.some((j) => j.jobId === prev) ? prev : (list[0]?.jobId ?? null),
+    );
   }, []);
 
   useEffect(() => {
@@ -558,13 +584,78 @@ export function QuickTrainWizard({
     onError(null);
     onNotice(null);
     setSubmitting(true);
-    setLossPoints([]);
-    setLiveComparisons([]);
-    setLiveCompare(null);
-    setPushReport(null);
-    setMergeReport(null);
-    setMountedLive(false);
     try {
+      if (computeMode === "worker") {
+        if (dataMode === "inline" || dataMode === "synth" || dataMode === "traces") {
+          onError(
+            "Remote Worker Queue requires a dataset path or HuggingFace URI (e.g. ./train.jsonl, hf:..., or imported Production Traces).",
+          );
+          return;
+        }
+        const rec = smartPlan?.recommendation;
+        const workerMethod: "sft_lora" | "full_ft" | "full_qat" | "distill" | "dpo" | "grpo" =
+          rec?.method === "full_bf16"
+            ? "full_ft"
+            : rec?.method === "full_qat_q4" || rec?.method === "full_qat_q8"
+              ? "full_qat"
+              : rec?.method === "distill_1mib_online" || rec?.method === "distill_1mib_offline"
+                ? "distill"
+                : rec?.method === "dpo"
+                  ? "dpo"
+                  : rec?.method === "grpo"
+                    ? "grpo"
+                    : "sft_lora";
+        const teacherSource = teacherCache.trim() || teacherModel.trim();
+        if (workerMethod === "distill" && !teacherSource) {
+          onError(
+            "Distillation worker tasks require an online teacher model or offline Top-K cache path.",
+          );
+          return;
+        }
+        const minVramGib = Math.max(
+          8,
+          smartPlan?.computePlan.minVramGib ??
+            Math.ceil((rec?.estimatedPeakVramBytes ?? 8 * 1024 * 1024 * 1024) / (1024 ** 3)),
+        );
+        const recipe = buildTrainRecipeV2({
+          method: workerMethod,
+          model: model.trim(),
+          data: dataPathInput.trim(),
+          out: outDir.trim(),
+          evalData: evalLeakagePath.trim() || undefined,
+          quant: quantOverride || rec?.quant,
+          rank: rankOverride.trim() ? Number(rankOverride) : rec?.rank,
+          targets: targetsOverride,
+          initAdapter: initAdapterPath.trim() || undefined,
+          epochs: epochsOverride.trim() ? Number(epochsOverride) : rec?.epochs,
+          neftuneAlpha: neftuneAlpha > 0 ? neftuneAlpha : undefined,
+          systemPrompt: systemPrompt.trim() || undefined,
+          rlReward: preview?.detectedKind === "grpo" ? rewardRule.trim() || undefined : undefined,
+          qatBits: rec?.qatBits ?? (deployment === "edge_q8" ? 8 : 4),
+          teacherSource: workerMethod === "distill" ? teacherSource : undefined,
+          teacherOfflineCache: workerMethod === "distill" ? Boolean(teacherCache.trim()) : undefined,
+        });
+        const task = await enqueueWorkerTask({
+          method: workerMethod,
+          model: model.trim(),
+          data: dataPathInput.trim(),
+          out: outDir.trim(),
+          minVramGib,
+          recipe,
+        });
+        setQueuedTask(task);
+        onNotice(
+          `Dispatched task ${task.taskId} (${task.method}, >=${task.minVramGib} GiB) to the single-GPU Worker Queue.`,
+        );
+        return;
+      }
+
+      setLossPoints([]);
+      setLiveComparisons([]);
+      setLiveCompare(null);
+      setPushReport(null);
+      setMergeReport(null);
+      setMountedLive(false);
       const dataPart =
         dataMode === "inline" || dataMode === "synth"
           ? { inlineData, inlineFormat }
@@ -761,6 +852,58 @@ export function QuickTrainWizard({
     () => (activeJob ? buildPlainDiagnosis(activeJob) : null),
     [activeJob],
   );
+  const selectedPreset = useMemo(
+    () => presets.find((p) => p.id === model || (p.cachedPath && p.cachedPath === model)),
+    [presets, model],
+  );
+  const advisorDatasetKind = useMemo<
+    "sft" | "dpo" | "grpo" | "asr" | "text_corpus"
+  >(() => {
+    if (preview?.detectedKind === "dpo") return "dpo";
+    if (preview?.detectedKind === "grpo") return "grpo";
+    if (preview?.detectedKind === "asr") return "asr";
+    if (preview?.detectedKind === "text_corpus" || preview?.detectedKind === "text") {
+      return "text_corpus";
+    }
+    return "sft";
+  }, [preview?.detectedKind]);
+  const estimatedModelParams = useMemo(
+    () => estimateModelParams(model, selectedPreset?.params),
+    [model, selectedPreset?.params],
+  );
+  const estimatedRowCount = useMemo(() => {
+    if (preview?.rowCount && preview.rowCount > 0) return preview.rowCount;
+    if (dataMode === "inline") {
+      const lines = inlineData.trim().split("\n").filter(Boolean).length;
+      return Math.max(1, inlineFormat === "csv" || inlineFormat === "tsv" ? lines - 1 : lines);
+    }
+    return 1000;
+  }, [preview?.rowCount, dataMode, inlineData, inlineFormat]);
+  const activeJobModelDir = useMemo(() => {
+    if (!activeJob) return undefined;
+    const match = presets.find((p) => p.id === activeJob.model || p.repoId === activeJob.model);
+    if (match?.cachedPath) return match.cachedPath;
+    if (activeJob.model.startsWith("/") || activeJob.model.startsWith("./")) {
+      return activeJob.model;
+    }
+    return undefined;
+  }, [activeJob, presets]);
+
+  const handleApplySmartPlan = useCallback(
+    (plan: SmartPlanResponse) => {
+      const rec = plan.recommendation;
+      if (rec.quant === "q4" || rec.quant === "q8" || rec.quant === "bf16") {
+        setQuantOverride(rec.quant);
+      }
+      setRankOverride(rec.rank > 0 ? String(rec.rank) : "");
+      setEpochsOverride(String(rec.epochs));
+      setShowOverrides(true);
+      onNotice(
+        `Applied Smart Advisor defaults (${rec.method}: ${rec.quant.toUpperCase()}, epochs=${rec.epochs}${rec.rank > 0 ? `, rank=${rec.rank}` : ""}).`,
+      );
+    },
+    [onNotice],
+  );
 
   const activeStep = activeJob?.status === "completed" ? 4 : activeJob?.status === "running" ? 3 : 1;
 
@@ -856,10 +999,11 @@ export function QuickTrainWizard({
                 <Database className="h-4 w-4 text-[#D97757]" />
                 Step 1 · Training Data
               </h2>
-              <div className="inline-flex rounded-xl border border-black/10 bg-[#FAF9F5] p-0.5 text-[11px] dark:border-white/12 dark:bg-[#141413]">
+              <div className="inline-flex flex-wrap rounded-xl border border-black/10 bg-[#FAF9F5] p-0.5 text-[11px] dark:border-white/12 dark:bg-[#141413]">
                 {(
                   [
                     ["inline", "Paste / Upload"],
+                    ["traces", "Production Traces"],
                     ["synth", "AI Generate"],
                     ["hf", "HuggingFace (hf:)"],
                     ["path", "Local Parquet / File"],
@@ -889,7 +1033,22 @@ export function QuickTrainWizard({
               </div>
             </div>
 
-            {dataMode === "synth" ? (
+            {dataMode === "traces" ? (
+              <TraceImportPanel
+                onError={onError}
+                onNotice={onNotice}
+                onImported={(trainPath, evalPath) => {
+                  setDataPathInput(trainPath);
+                  setEvalLeakagePath(evalPath);
+                  setDataMode("path");
+                  setPreviewBusy(true);
+                  void previewTrainDataset({ dataPath: trainPath, evalDataPath: evalPath })
+                    .then((res) => setPreview(res))
+                    .catch((e) => onError(e instanceof Error ? e.message : String(e)))
+                    .finally(() => setPreviewBusy(false));
+                }}
+              />
+            ) : dataMode === "synth" ? (
               <div className="space-y-2 rounded-xl border border-[#D97757]/25 bg-[#FFF9F6] p-3 text-xs dark:bg-[#231B17]">
                 <div className="font-medium text-[#141413] dark:text-[#F4F3EE]">
                   No dataset yet? Describe what you want and generate clean training pairs
@@ -1255,7 +1414,7 @@ export function QuickTrainWizard({
 
             <label className="flex flex-col gap-1 text-xs">
               <span className="font-medium text-[#6B6A64] dark:text-[#9E9C94]">
-                Save Trained Adapter To
+                Save Trained Artifact To
               </span>
               <input
                 value={outDir}
@@ -1264,6 +1423,27 @@ export function QuickTrainWizard({
                 className="rounded-xl border border-black/10 bg-[#FAF9F5] px-3 py-1.5 font-mono text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-white/12 dark:bg-[#141413] dark:text-[#F4F3EE]"
               />
             </label>
+
+            <SmartPlanBanner
+              datasetKind={advisorDatasetKind}
+              numExamples={estimatedRowCount}
+              modelParams={estimatedModelParams}
+              deployment={deployment}
+              onDeploymentChange={setDeployment}
+              useDistill={useDistill}
+              onUseDistillChange={setUseDistill}
+              teacherModel={teacherModel}
+              onTeacherModelChange={setTeacherModel}
+              teacherCache={teacherCache}
+              onTeacherCacheChange={setTeacherCache}
+              localVramGib={localVramGib}
+              onLocalVramGibChange={setLocalVramGib}
+              computeMode={computeMode}
+              onComputeModeChange={setComputeMode}
+              onlineWorkersCount={onlineWorkersCount}
+              onPlanChange={setSmartPlan}
+              onApplyRecommendation={handleApplySmartPlan}
+            />
 
             <button
               type="button"
@@ -1391,13 +1571,25 @@ export function QuickTrainWizard({
                 submitting ||
                 !model.trim() ||
                 !outDir.trim() ||
+                dataMode === "traces" ||
+                dataMode === "synth" ||
                 (dataMode === "inline" ? !inlineData.trim() : !dataPathInput.trim())
               }
               onClick={() => void handleStart()}
               className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[#D97757] px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-[#C96848] disabled:opacity-50"
             >
               <Play className="h-3.5 w-3.5" />
-              {submitting ? "Launching Single-GPU Job..." : "Start Auto Fine-Tuning"}
+              {dataMode === "traces"
+                ? "Import & Click 'Use Clean Dataset' Above First"
+                : dataMode === "synth"
+                  ? "Click 'Generate Dataset' Above First"
+                  : submitting
+                    ? computeMode === "worker"
+                      ? "Dispatching to Worker Queue..."
+                      : "Launching Single-GPU Job..."
+                    : computeMode === "worker"
+                      ? "Dispatch to Single-GPU Worker Queue"
+                      : "Start Auto Fine-Tuning"}
             </button>
           </div>
         </div>
@@ -1431,6 +1623,31 @@ export function QuickTrainWizard({
               </span>
             )}
           </div>
+
+          {queuedTask && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#D97757]/30 bg-[#FFF8F5] px-3 py-2 text-xs dark:bg-[#241B17]">
+              <div className="space-y-0.5">
+                <div className="font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                  Dispatched Remote Worker Task{" "}
+                  <span className="font-mono text-[#D97757]">{queuedTask.taskId}</span>
+                </div>
+                <div className="font-mono text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                  {queuedTask.method} · {queuedTask.model} · &gt;={queuedTask.minVramGib} GiB ·
+                  status: {queuedTask.status}
+                </div>
+              </div>
+              {onOpenWorkers && (
+                <button
+                  type="button"
+                  onClick={onOpenWorkers}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[#D97757] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#C96848]"
+                >
+                  Inspect Queue
+                  <ArrowRight className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          )}
 
           {activeJob && (
             <div className="space-y-2 rounded-xl border border-black/8 bg-[#FAF9F5] p-3 text-xs dark:border-white/10 dark:bg-[#141413]">
@@ -1527,12 +1744,18 @@ export function QuickTrainWizard({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="flex items-center gap-2 text-sm font-semibold text-[#141413] dark:text-[#F4F3EE]">
               <MessageSquare className="h-4 w-4 text-emerald-600" />
-              Step 4 · Test Side-by-Side &amp; Publish
+              Step 4 · Verify Artifact, Test Side-by-Side &amp; Publish
             </h2>
             <span className="font-mono text-[11px] text-[#6B6A64]">
-              Saved adapter: {activeJob.outDir}
+              Saved artifact: {activeJob.outDir}
             </span>
           </div>
+
+          <ArtifactVerificationBadge
+            artifactDir={activeJob.outDir}
+            modelDir={activeJobModelDir}
+            autoRun
+          />
 
           {/* Interactive Live Side-by-Side Test */}
           <div className="space-y-2.5 rounded-xl border border-black/8 bg-[#FAF9F5] p-3 dark:border-white/10 dark:bg-[#141413]">
@@ -1915,26 +2138,40 @@ export function QuickTrainWizard({
                     dataMode === "inline" || dataMode === "synth"
                       ? `${activeJob.outDir}/uploaded_data.${inlineFormat}`
                       : dataPathInput.trim();
-                  const parts = [
-                    "tensa train auto",
-                    `--model ${model.trim()}`,
-                    `--data ${dataArg}`,
-                    ...(evalLeakagePath.trim() ? [`--eval-data ${evalLeakagePath.trim()}`] : []),
-                    `--out ${activeJob.outDir}`,
-                    `--rank ${activeJob.rank}`,
-                    `--epochs ${activeJob.epochs}`,
-                    ...(targetsOverride !== "all" ? [`--targets ${targetsOverride}`] : []),
-                    ...(neftuneAlpha > 0 ? [`--neftune ${neftuneAlpha}`] : []),
-                    ...(initAdapterPath.trim()
-                      ? [`--init-adapter ${initAdapterPath.trim()}`]
-                      : []),
-                    ...(systemPrompt.trim()
-                      ? [`--system ${JSON.stringify(systemPrompt.trim())}`]
-                      : []),
-                    ...(preview?.detectedKind === "grpo" && rewardRule.trim()
-                      ? [`--reward ${JSON.stringify(rewardRule.trim())}`]
-                      : []),
-                  ];
+                  const isDistillCli = useDistill && Boolean(teacherModel.trim() || teacherCache.trim());
+                  const parts = isDistillCli
+                    ? [
+                        "tensa train distill",
+                        `--model ${model.trim()}`,
+                        ...(teacherModel.trim() ? [`--teacher ${teacherModel.trim()}`] : []),
+                        ...(teacherCache.trim()
+                          ? [`--teacher-cache ${teacherCache.trim()}`]
+                          : []),
+                        `--data ${dataArg}`,
+                        `--out ${activeJob.outDir}`,
+                        `--epochs ${activeJob.epochs}`,
+                      ]
+                    : [
+                        "tensa train auto",
+                        `--model ${model.trim()}`,
+                        `--data ${dataArg}`,
+                        ...(evalLeakagePath.trim() ? [`--eval-data ${evalLeakagePath.trim()}`] : []),
+                        `--out ${activeJob.outDir}`,
+                        ...(deployment !== "adapter" ? [`--deployment ${deployment}`] : []),
+                        `--rank ${activeJob.rank}`,
+                        `--epochs ${activeJob.epochs}`,
+                        ...(targetsOverride !== "all" ? [`--targets ${targetsOverride}`] : []),
+                        ...(neftuneAlpha > 0 ? [`--neftune ${neftuneAlpha}`] : []),
+                        ...(initAdapterPath.trim()
+                          ? [`--init-adapter ${initAdapterPath.trim()}`]
+                          : []),
+                        ...(systemPrompt.trim()
+                          ? [`--system ${JSON.stringify(systemPrompt.trim())}`]
+                          : []),
+                        ...(preview?.detectedKind === "grpo" && rewardRule.trim()
+                          ? [`--reward ${JSON.stringify(rewardRule.trim())}`]
+                          : []),
+                      ];
                   void navigator.clipboard?.writeText(parts.join(" "));
                   setCopiedKey("cli");
                   window.setTimeout(() => setCopiedKey(null), 1800);

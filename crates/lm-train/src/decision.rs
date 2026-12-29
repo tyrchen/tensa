@@ -39,8 +39,10 @@ pub enum RecommendedMethod {
     /// Full-parameter BF16 fine-tuning with Group-STE 8-bit QAT and bit-exact Q8 export.
     FullQatQ8,
     /// 1 MiB chunked online Top-K KL distillation from a stronger teacher model.
+    #[serde(rename = "distill_1mib_online")]
     Distill1MibOnline,
     /// 1 MiB chunked offline Top-K KL distillation from cached teacher logprobs.
+    #[serde(rename = "distill_1mib_offline")]
     Distill1MibOffline,
     /// Direct Preference Optimization (`(prompt, chosen, rejected)`).
     Dpo,
@@ -429,6 +431,14 @@ mod tests {
             supports_fp8: true,
         });
         assert_eq!(rec_dist.method, RecommendedMethod::Distill1MibOnline);
+        assert_eq!(
+            serde_json::to_string(&RecommendedMethod::Distill1MibOnline).unwrap(),
+            "\"distill_1mib_online\""
+        );
+        assert_eq!(
+            serde_json::to_string(&RecommendedMethod::Distill1MibOffline).unwrap(),
+            "\"distill_1mib_offline\""
+        );
         assert_eq!(rec_dist.compute_advice, ComputeAdvice::RunLocal);
         assert!(rec_dist.fp8);
 

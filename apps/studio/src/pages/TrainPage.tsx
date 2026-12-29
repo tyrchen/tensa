@@ -15,7 +15,9 @@ import {
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { formatBytes } from "../runtimeApi";
 import { QuickTrainWizard } from "../components/QuickTrainWizard";
-import { SmartTrainAdvisorCard } from "../components/SmartTrainAdvisorCard";
+import { SdkQuickstartPanel } from "../components/train/SdkQuickstartPanel";
+import { SessionRenderInspector } from "../components/train/SessionRenderInspector";
+import { WorkerQueuePanel } from "../components/train/WorkerQueuePanel";
 import {
   createTrainSession,
   deleteTrainSession,
@@ -23,6 +25,7 @@ import {
   fetchTrainRunDetails,
   fetchTrainRuns,
   fetchTrainSessions,
+  fetchWorkerStatus,
   runForwardBackward,
   runOptimStep,
   runSessionSample,
@@ -231,7 +234,9 @@ export function TrainPage({
   onModelActivity?: () => void;
   onOpenChat?: () => void;
 }) {
-  const [viewMode, setViewMode] = useState<"wizard" | "lab">("wizard");
+  const [viewMode, setViewMode] = useState<"wizard" | "workers" | "lab" | "sdk">("wizard");
+  const [onlineWorkersCount, setOnlineWorkersCount] = useState<number>(0);
+  const [queuedTasksCount, setQueuedTasksCount] = useState<number>(0);
   const [selectedRunDetails, setSelectedRunDetails] = useState<TrainRunDetailsResponse | null>(
     null,
   );
@@ -277,13 +282,23 @@ export function TrainPage({
   const refreshAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [sessRes, runList] = await Promise.all([
+      const [sessRes, runList, workerRes] = await Promise.all([
         fetchTrainSessions().catch(() => ({ sessions: [], maxSessions: 2 })),
         fetchTrainRuns(50),
+        fetchWorkerStatus().catch(() => ({ workers: [], tasks: [] })),
       ]);
       setSessions(sessRes.sessions);
       setMaxSessions(sessRes.maxSessions);
       setRuns(runList);
+      const nowS = Math.floor(Date.now() / 1000);
+      setOnlineWorkersCount(
+        workerRes.workers.filter((w) => nowS - w.lastSeenUnixSecs <= 180).length,
+      );
+      setQueuedTasksCount(
+        workerRes.tasks.filter(
+          (t) => t.status === "pending" || t.status === "leased" || t.status === "parked",
+        ).length,
+      );
       setSelectedId((prev) => {
         if (prev && sessRes.sessions.some((s) => s.sessionId === prev)) return prev;
         return sessRes.sessions[0]?.sessionId ?? null;
@@ -295,10 +310,30 @@ export function TrainPage({
 
   useEffect(() => {
     void refreshAll();
+    const id = window.setInterval(() => {
+      void fetchWorkerStatus()
+        .then((workerRes) => {
+          const nowS = Math.floor(Date.now() / 1000);
+          setOnlineWorkersCount(
+            workerRes.workers.filter((w) => nowS - w.lastSeenUnixSecs <= 180).length,
+          );
+          setQueuedTasksCount(
+            workerRes.tasks.filter(
+              (t) => t.status === "pending" || t.status === "leased" || t.status === "parked",
+            ).length,
+          );
+        })
+        .catch(() => {});
+    }, 8000);
+    return () => window.clearInterval(id);
   }, [refreshAll]);
 
   // Subscribe to SSE telemetry whenever selected session changes
   useEffect(() => {
+    setEvents([]);
+    setMetrics([]);
+    setAbBase(null);
+    setAbLora(null);
     if (!selectedId) return;
     const unsub = subscribeTrainEvents(selectedId, (ev) => {
       setEvents((prev) => [ev, ...prev].slice(0, 80));
@@ -446,35 +481,38 @@ export function TrainPage({
                 Fine-Tune Studio
               </h1>
               <p className="text-xs text-[#6B6A64] dark:text-[#9E9C94]">
-                Guided 4-step fine-tuning from CSV, Parquet, or HuggingFace datasets to side-by-side
-                testing and one-click publishing
+                Foolproof single-GPU training: Production Traces, Smart Advisor (QLoRA / Full-FT /
+                QAT / 1 MiB Distill), Worker Queue, tensa.artifact/1 Verification &amp; 7-Primitive
+                Lab
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            <div className="inline-flex rounded-xl border border-black/10 bg-white p-0.5 text-xs dark:border-white/12 dark:bg-[#1F1E1C]">
-              <button
-                type="button"
-                onClick={() => setViewMode("wizard")}
-                className={`rounded-lg px-3 py-1 font-medium transition ${
-                  viewMode === "wizard"
-                    ? "bg-[#D97757] text-white"
-                    : "text-[#6B6A64] hover:text-[#141413] dark:text-[#9E9C94] dark:hover:text-[#F4F3EE]"
-                }`}
-              >
-                Guided Fine-Tuning
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode("lab")}
-                className={`rounded-lg px-3 py-1 font-medium transition ${
-                  viewMode === "lab"
-                    ? "bg-[#D97757] text-white"
-                    : "text-[#6B6A64] hover:text-[#141413] dark:text-[#9E9C94] dark:hover:text-[#F4F3EE]"
-                }`}
-              >
-                Advanced API Lab
-              </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex flex-wrap rounded-xl border border-black/10 bg-white p-0.5 text-xs dark:border-white/12 dark:bg-[#1F1E1C]">
+              {(
+                [
+                  ["wizard", "Guided Fine-Tuning"],
+                  [
+                    "workers",
+                    `Workers & Queue${onlineWorkersCount > 0 || queuedTasksCount > 0 ? ` (${onlineWorkersCount}/${queuedTasksCount})` : ""}`,
+                  ],
+                  ["lab", "Interactive Lab"],
+                  ["sdk", "SDK & CLI"],
+                ] as const
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setViewMode(mode)}
+                  className={`rounded-lg px-3 py-1 font-medium transition ${
+                    viewMode === mode
+                      ? "bg-[#D97757] text-white"
+                      : "text-[#6B6A64] hover:text-[#141413] dark:text-[#9E9C94] dark:hover:text-[#F4F3EE]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
             <button
               type="button"
@@ -503,11 +541,12 @@ export function TrainPage({
 
         {viewMode === "wizard" && (
           <div className="w-full min-w-0 space-y-5">
-            <SmartTrainAdvisorCard />
             <QuickTrainWizard
               onNotice={setNotice}
               onError={setError}
               onOpenChat={onOpenChat}
+              onOpenWorkers={() => setViewMode("workers")}
+              onlineWorkersCount={onlineWorkersCount}
             />
             {runs.length > 0 && (
               <div className="w-full min-w-0 rounded-2xl border border-black/8 bg-white p-4 dark:border-white/10 dark:bg-[#1A1917]">
@@ -1143,8 +1182,12 @@ export function TrainPage({
             </div>
           </div>
         </div>
-          </>
-        )}
+
+        {/* Row 2.5: /render Chat Template & SHA-256 Probe Inspector */}
+        <SessionRenderInspector
+          sessionId={activeSession?.sessionId ?? null}
+          onError={setError}
+        />
 
         {/* Row 3: Full-Width SQLite Training Run History */}
         <div className="w-full min-w-0 rounded-2xl border border-black/8 bg-white p-4 dark:border-white/10 dark:bg-[#1A1917]">
@@ -1225,6 +1268,14 @@ export function TrainPage({
             </div>
           )}
         </div>
+          </>
+        )}
+
+        {viewMode === "workers" && (
+          <WorkerQueuePanel onNotice={setNotice} onError={setError} />
+        )}
+
+        {viewMode === "sdk" && <SdkQuickstartPanel />}
       </div>
     </div>
   );
