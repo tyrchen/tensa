@@ -1361,7 +1361,7 @@ impl NemotronBatchActor {
         }
         #[cfg(feature = "cuda")]
         let pad_cnt = {
-            let target = cuda_graph_bucket(active_count).min(self.max_batch);
+            let target = crate::cuda_graph_bucket(active_count).min(self.max_batch);
             if target > active_count && self.cache_pool.len() >= target - active_count {
                 target - active_count
             } else {
@@ -1380,7 +1380,7 @@ impl NemotronBatchActor {
         }
         if pad_cnt > 0 {
             let pad_start = self.cache_pool.len() - pad_cnt;
-            for (cache, dirty) in &mut self.cache_pool[pad_start..] {
+            for (cache, dirty) in self.cache_pool[pad_start..].iter_mut().rev() {
                 *dirty = true;
                 caches.push(cache);
             }
