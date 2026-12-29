@@ -598,6 +598,7 @@ fn fnv1a_seeded(bytes: &[u8], seed: u64) -> u64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

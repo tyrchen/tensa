@@ -619,6 +619,7 @@ pub fn load_synth_batches_jsonl(path: &Path) -> Result<Vec<SynthPromptBatch>> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 
