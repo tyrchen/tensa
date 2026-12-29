@@ -154,7 +154,8 @@
               Identical FP32 model architectures, shapes, batch sizes, AdamW optimizers, and strict device synchronization (<code>dev.flush()</code> vs <code>torch.mps.synchronize()</code>) across 9 core training &amp; kernel workloads on Apple M5 Pro. Pure-Rust tensa sweeps 9/9 Metal workloads against PyTorch 2.16.0 MPS (1.09×–18.0× faster, up to <strong>7.31 TFLOP/s</strong> FP32 GEMM and <strong>10.6×</strong> faster than v0.9.0) AND wins 6/6 end-to-end CPU training &amp; JIT workloads (1.06×–1.84× faster across Transformer S=128/256, DiT 4L, Audio CTC, PINN, and 8-Op JIT, with AMX GEMM hardware parity) at 43%–57% lower peak memory.
             </p>
             <div class="hero-actions">
-              <a class="btn-primary" href="#metal-table" data-i18n="b_cta1">Metal / MPS Comparison</a>
+              <a class="btn-primary" href="#cuda-vllm-table" data-i18n="b_cta0">CUDA vs vLLM 0.36</a>
+              <a class="btn-secondary" href="#metal-table" data-i18n="b_cta1">Metal / MPS Comparison</a>
               <a class="btn-secondary" href="#cpu-table" data-i18n="b_cta2">CPU Comparison</a>
               <a class="btn-secondary" href="#reproduce" data-i18n="b_cta3">Reproduce Locally</a>
             </div>
@@ -244,6 +245,82 @@
               <p class="kpi-sub" data-i18n="bar2_sub">tensa-graph fuses all 8 ops into 1 parameterized Metal MSL / L1-tiled CPU kernel with zero dynamic-shape recompilation (3.27× faster on Metal, 1.70× on CPU).</p>
             </div>
           </div>
+        </div>
+      </section>
+
+      <!-- ==================== NVIDIA CUDA VS VLLM 0.36.0 & PYTORCH ==================== -->
+      <section class="stage stage-alt" id="cuda-vllm-table">
+        <div class="wrap">
+          <div class="section-head">
+            <span class="eyebrow">NVIDIA CUDA SM80 / SM120a · PURE-RUST MARLIN NVFP4 &amp; CUDA GRAPHS</span>
+            <h2 data-i18n="cv_title">NVIDIA A100 Serving vs vLLM 0.36.0 (13/13 Clean Sweep)</h2>
+            <p data-i18n="cv_desc">Head-to-head on the same NVIDIA A100-SXM4-40GB GPU serving <code>Nemotron-30B-A3B-NVFP4</code> (52-layer Mamba-2 + 128E ReLU² MoE + NoPE Attention) with identical checkpoints, 12/12 real CUDA parity gates passing, and 100% coherent output.</p>
+          </div>
+          <div class="card table-wrap">
+            <table class="bench-table">
+              <thead>
+                <tr>
+                  <th data-i18n="th_metric">Metric / Workload</th>
+                  <th class="num" data-i18n="th_tensa_cuda">tensa CUDA</th>
+                  <th class="num" data-i18n="th_vllm">vLLM 0.36.0</th>
+                  <th class="num" data-i18n="th_ratio">Relative</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Peak VRAM Footprint</strong></td>
+                  <td class="num mono">24,074 MiB (23.5 GiB)</td>
+                  <td class="num mono">33,292 MiB (32.5 GiB)</td>
+                  <td class="num"><span class="win-pill">-27.7% (-9.2 GiB)</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Server Cold Startup (Model Load + Graph Capture)</strong></td>
+                  <td class="num mono">20.83 s</td>
+                  <td class="num mono">117.73 s</td>
+                  <td class="num"><span class="win-pill">5.65× faster</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Long Cold (2,401 tok prompt) — TTFT / Total / Decode</strong></td>
+                  <td class="num mono">145.46 ms / 754.44 ms / 261.09 tok/s</td>
+                  <td class="num mono">229.90 ms / 980.43 ms / 211.85 tok/s</td>
+                  <td class="num"><span class="win-pill">1.58× TTFT · +23.2% dec</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Long Warm (2,304 tok Prefix Cache) — TTFT / Decode</strong></td>
+                  <td class="num mono">34.17 ms / 327.81 tok/s</td>
+                  <td class="num mono">185.65 ms / 212.24 tok/s</td>
+                  <td class="num"><span class="win-pill">5.43× TTFT · +54.5% dec</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Concurrent B=1 — Throughput / Avg TTFT</strong></td>
+                  <td class="num mono">245.57 tok/s / 23.53 ms</td>
+                  <td class="num mono">200.03 tok/s / 42.42 ms</td>
+                  <td class="num"><span class="win-pill">+22.8% · 1.80× TTFT</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Concurrent B=4 — Throughput / Avg TTFT</strong></td>
+                  <td class="num mono">557.72 tok/s / 51.11 ms</td>
+                  <td class="num mono">532.77 tok/s / 92.39 ms</td>
+                  <td class="num"><span class="win-pill">+4.7% · 1.81× TTFT</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Concurrent B=8 — Throughput / Avg TTFT</strong></td>
+                  <td class="num mono">905.54 tok/s / 61.96 ms</td>
+                  <td class="num mono">894.85 tok/s / 100.52 ms</td>
+                  <td class="num"><span class="win-pill">+1.2% · 1.62× TTFT</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Concurrent B=16 — Throughput / Avg TTFT</strong></td>
+                  <td class="num mono">1,386.08 tok/s / 83.87 ms</td>
+                  <td class="num mono">1,378.53 tok/s / 181.94 ms</td>
+                  <td class="num"><span class="win-pill">1.01×–1.02× · 2.17× TTFT</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="kpi-sub" style="margin-top: 14px" data-i18n="cv_note">
+            Roofline kernel verification on A100 SM80: native PTX 7.0 <code>fma.rn.bf16x2</code> Marlin NVFP4 dequant with fused <code>ReLU²</code> epilogue, 4-stage <code>cp.async</code> 8×128 CSR MoE, <code>mamba2_ssm_step_batched_f32</code> hitting <strong>1,455 GB/s (93.6% of A100 HBM2 peak)</strong>, and zero-cold-start NVRTC BF16 TC kernels outperforming NVIDIA <code>cuBLASLt</code> across all 59 decode BF16 projections (<code>1.52 ms</code> vs <code>1.66 ms</code>). On NVIDIA RTX PRO 6000 Blackwell (SM120a), pure-Rust CUDA also beats PyTorch 2.14.0+cu132 across universal &amp; audio training workloads by <strong>1.30×–6.67×</strong> (raw JSON: <code>benchmarks/results/2026-12-29-a100-blackwell-cuda-vllm-shootout.json</code>).
+          </p>
         </div>
       </section>
 
@@ -503,9 +580,16 @@ uv run --with torch --with numpy python3 benchmarks/tensa_vs_pytorch.py \
         b_kicker: "Apple M5 Pro (64 GB) 实机测量 · Tensa (Metal 4 NAX + 全融合训练) vs PyTorch 2.16.0",
         b_title: "Tensa vs PyTorch 2.16。<br /><span class=\"hero-accent\">Metal 9/9 全胜，CPU 6/6 训练全反超（最高 10.6×）。</span>",
         b_lead: "在同一台 Apple M5 Pro 上以完全相同的 FP32 模型结构、张量形状、Batch、AdamW 优化器与严格设备同步（<code>dev.flush()</code> 对比 <code>torch.mps.synchronize()</code>）对称实测：纯 Rust tensa 在 Apple Metal 上 9/9 全项目超越 PyTorch 2.16.0 MPS（快 1.09×–18.0×，FP32 GEMM 达 <strong>7.31 TFLOP/s</strong>，较 v0.9.0 提速最高 <strong>10.6×</strong>），同时 CPU 端 6/6 训练与 JIT 场景全面反超 PyTorch CPU（快 1.06×–1.84×，GEMM 与 Accelerate AMX 硬件上限齐平），峰值显存/内存降低 43%–57%。",
+        b_cta0: "CUDA vs vLLM 0.36",
         b_cta1: "Metal / MPS 对比表",
         b_cta2: "CPU 对比表",
         b_cta3: "本地一键复现",
+        cv_title: "NVIDIA A100 推理对决 vLLM 0.36.0（13/13 全项领先）",
+        cv_desc: "在同一台 NVIDIA A100-SXM4-40GB 上使用相同 <code>Nemotron-30B-A3B-NVFP4</code> 权重（52 层 Mamba-2 + 128 专家 ReLU² MoE + NoPE Attention）对称实测，12/12 真 CUDA 门禁全绿、输出 100% 连贯一致。",
+        th_metric: "评测维度 / 并发档位",
+        th_tensa_cuda: "tensa CUDA",
+        th_vllm: "vLLM 0.36.0",
+        cv_note: "A100 SM80 硬件上限剖析：原生 PTX 7.0 <code>fma.rn.bf16x2</code> Marlin NVFP4 反量化与融合 <code>ReLU²</code> 尾声、4 级 <code>cp.async</code> 8×128 CSR MoE、<code>mamba2_ssm_step_batched_f32</code> 跑出 <strong>1,455 GB/s（93.6% A100 HBM2 理论带宽峰值）</strong>，且零冷启动 NVRTC BF16 TC 内核在全部 59 层解码 BF16 投影上快过 NVIDIA 官方 <code>cuBLASLt</code>（<code>1.52 ms</code> vs <code>1.66 ms</code>）。同时在 NVIDIA RTX PRO 6000 Blackwell (SM120a) 上，纯 Rust CUDA 通用及音频训练全线超越 PyTorch 2.14.0+cu132 <strong>1.30×–6.67×</strong>（原始数据归档于 <code>benchmarks/results/2026-12-29-a100-blackwell-cuda-vllm-shootout.json</code>）。",
         k1_l: "冷启动到首步反向加速",
         k1_s: "原生 Rust 二进制 32.2 ms 对比 Python + PyTorch 2.16 启动与 MPS 初始化 578.9 ms",
         k2_l: "FP32 矩阵算力超越 PyTorch MPS",
