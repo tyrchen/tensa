@@ -307,6 +307,21 @@ pub struct StartTrainJobRequest {
     pub compare_samples: Option<usize>,
     /// Deterministic PRNG seed.
     pub seed: Option<u64>,
+    /// Unified local execution method (`auto`, `sft_lora`, `dpo`, `simpo`, `orpo`, `kto`, `grpo`,
+    /// `full_ft`, `full_qat`, `distill`). Defaults to `"auto"` (dataset-driven QLoRA).
+    pub method: Option<String>,
+    /// Group-STE QAT bit width (`4` or `8`) when `method == "full_qat"`.
+    pub qat_bits: Option<u32>,
+    /// Optional online teacher model preset/path/repo when `method == "distill"`.
+    pub teacher_model: Option<String>,
+    /// Optional offline precomputed Top-K teacher cache JSONL path when `method == "distill"`.
+    pub teacher_cache: Option<String>,
+    /// Export bit-exact MLX-affine quantized Safetensors when `method == "full_qat"`.
+    pub export_quantized: Option<bool>,
+    /// Enable FP8 E4M3 delayed-scaling mixed precision for Full-FT/QAT/Distill.
+    pub fp8: Option<bool>,
+    /// Enable zero-cross-document-leakage BFD Varlen sequence packing.
+    pub varlen_packing: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -2030,6 +2045,18 @@ pub fn build_train_v1_router(state: TensaServerState) -> Router {
         .route("/train/preview", post(preview_train_dataset))
         .route("/train/clean", post(clean_train_dataset))
         .route("/train/synth", post(synth_train_dataset))
+        .route(
+            "/train/synth-factory",
+            post(crate::train_flywheel::post_synth_factory),
+        )
+        .route(
+            "/train/eval-gate",
+            post(crate::train_flywheel::post_eval_gate),
+        )
+        .route(
+            "/train/audio-flywheel",
+            post(crate::train_flywheel::post_audio_flywheel),
+        )
         .route("/train/merge", post(merge_train_adapter))
         .route("/train/push", post(push_train_artifact))
         .route("/train/runs", get(list_train_runs))
@@ -2056,6 +2083,10 @@ pub fn build_train_v1_router(state: TensaServerState) -> Router {
         .route(
             "/train/sessions/{id}/render",
             post(crate::train_extras::post_session_render),
+        )
+        .route(
+            "/train/sessions/{id}/agent_rollout",
+            post(crate::train_flywheel::post_session_agent_rollout),
         )
         .route("/train/sessions/{id}/forward", post(session_forward))
         .route(
@@ -2309,63 +2340,97 @@ async fn start_train_job(
 
     // Release any previously hot-mounted inference engine before starting GPU training so VRAM is
     // never oversubscribed on single-GPU machines.
-    if let Ok(mut g) = crate::train_manager(&state).mounted.write() {
-        *g = None;
-    }
-
-    let quant_str = match plan.quant {
-        BaseQuantMode::Bf16 => "bf16",
-        BaseQuantMode::Q8 { .. } => "q8",
-        BaseQuantMode::Q4 { .. } => "q4",
-    }
-    .to_owned();
-
-    let job_id = format!("job_{}", Uuid::new_v4().simple());
-    let created_at_unix_s = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-
-    let initial_info = TrainJobInfo {
-        job_id: job_id.clone(),
-        status: "running".to_owned(),
-        phase: "loading_model".to_owned(),
-        phase_detail: Some(format!("Loading {} weights onto GPU…", req.model.trim())),
-        model: model_dir.display().to_string(),
-        out_dir: out_dir.display().to_string(),
-        quant: quant_str,
-        rank: plan.rank,
-        epochs: plan.epochs,
-        current_epoch: 0,
-        step: 0,
-        total_steps: 0,
-        progress: 0.0,
-        train_nll: None,
-        val_nll: None,
-        best_val_nll: None,
-        tokens_per_sec: None,
-        elapsed_secs: Some(0.0),
-        eta_secs: None,
-        rationale: plan.rationale.clone(),
-        created_at_unix_s,
-        report: None,
-        error: None,
+    let req_method_str = req
+        .method
+        .as_deref()
+        .unwrap_or("auto")
+        .trim()
+        .to_ascii_lowercase();
+    let explicit_lora_kind = match req_method_str.as_str() {
+        "auto" => None,
+        "sft_lora" => Some(DetectedDatasetKind::Sft),
+        "dpo" => Some(DetectedDatasetKind::Dpo),
+        "grpo" => Some(DetectedDatasetKind::Grpo),
+        _ => None,
     };
+    let unified_full_method = match req_method_str.as_str() {
+        "auto" | "sft_lora" | "dpo" | "grpo" => None,
+        "simpo" | "orpo" | "kto" => {
+            return TrainApiError::bad_request(format!(
+                "`method: \"{req_method_str}\"` requires `tensa train run` or the Remote Worker \
+                 Queue (`TrainRecipeV2`); local Studio jobs currently support `auto`, `sft_lora`, \
+                 `dpo`, `grpo`, `full_ft`, `full_qat`, and `distill`"
+            ))
+            .into_response();
+        }
+        "full_ft" => Some(crate::train_flywheel::LocalUnifiedMethod::FullFt),
+        "full_qat" => {
+            let bits = req.qat_bits.unwrap_or(4);
+            if !matches!(bits, 4 | 8) {
+                return TrainApiError::bad_request("`qatBits` must be 4 or 8".to_owned())
+                    .into_response();
+            }
+            Some(crate::train_flywheel::LocalUnifiedMethod::FullQat {
+                bits,
+                export_quantized: req.export_quantized.unwrap_or(true),
+            })
+        }
+        "distill" => {
+            let teacher_model = if let Some(ref tm) = req.teacher_model
+                && !tm.trim().is_empty()
+            {
+                match resolve_model_path_async(
+                    tm.trim(),
+                    &crate::train_manager(&state).config.allowed_model_roots,
+                )
+                .await
+                {
+                    Ok(p) => Some(p),
+                    Err(e) => return e.into_response(),
+                }
+            } else {
+                None
+            };
+            let teacher_cache = if let Some(ref tc) = req.teacher_cache
+                && !tc.trim().is_empty()
+            {
+                match resolve_output_dir(
+                    tc.trim(),
+                    "teacherCache",
+                    crate::train_manager(&state)
+                        .config
+                        .allowed_output_root
+                        .as_deref(),
+                    true,
+                ) {
+                    Ok(p) => Some(p),
+                    Err(e) => return e.into_response(),
+                }
+            } else {
+                None
+            };
+            if teacher_model.is_none() && teacher_cache.is_none() {
+                return TrainApiError::bad_request(
+                    "`method: \"distill\"` requires `teacherModel` or `teacherCache`".to_owned(),
+                )
+                .into_response();
+            }
+            Some(crate::train_flywheel::LocalUnifiedMethod::Distill {
+                teacher_model,
+                teacher_cache,
+            })
+        }
+        other => {
+            return TrainApiError::bad_request(format!(
+                "unsupported `method` `{other}` (expected auto, sft_lora, dpo, grpo, full_ft, \
+                 full_qat, distill)"
+            ))
+            .into_response();
+        }
+    };
+    let req_fp8 = req.fp8.unwrap_or(false);
+    let req_varlen_packing = req.varlen_packing.unwrap_or(true);
 
-    let state_arc = Arc::new(RwLock::new(initial_info.clone()));
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let (events_tx, _) = broadcast::channel::<TrainJobEvent>(EVENT_CHANNEL_CAPACITY);
-
-    crate::train_manager(&state).jobs.insert(
-        job_id.clone(),
-        JobHandle {
-            state: Arc::clone(&state_arc),
-            cancel: Arc::clone(&cancel_flag),
-            events: events_tx.clone(),
-        },
-    );
-
-    let inline_data = req.inline_data;
-    let reward_spec = req.reward;
     let system_prompt = match req.system_prompt {
         Some(ref s) if s.len() > 4096 => {
             return TrainApiError::bad_request("`systemPrompt` must be <= 4096 bytes".to_owned())
@@ -2377,14 +2442,9 @@ async fn start_train_job(
         }
         None => None,
     };
-    let req_model_label = req.model.clone();
-    let quant_label_for_db = initial_info.quant.clone();
-    let job_id_for_db = job_id.clone();
-    let compare_samples = req.compare_samples.unwrap_or(3).min(8);
-    let seed = req.seed.unwrap_or(42);
     let mut job_cfg = SftJobConfig::from_auto_plan(&plan, out_dir.clone());
-    job_cfg.compare_samples = compare_samples;
-    job_cfg.seed = seed;
+    job_cfg.compare_samples = req.compare_samples.unwrap_or(3).min(8);
+    job_cfg.seed = req.seed.unwrap_or(42);
     if let Some(ref targets_spec) = req.targets
         && !targets_spec.trim().is_empty()
     {
@@ -2417,6 +2477,76 @@ async fn start_train_job(
         }
     }
 
+    if let Ok(mut g) = crate::train_manager(&state).mounted.write() {
+        *g = None;
+    }
+
+    let quant_str = if unified_full_method.is_some() {
+        "bf16".to_owned()
+    } else {
+        match plan.quant {
+            BaseQuantMode::Bf16 => "bf16",
+            BaseQuantMode::Q8 { .. } => "q8",
+            BaseQuantMode::Q4 { .. } => "q4",
+        }
+        .to_owned()
+    };
+    let effective_rank = if unified_full_method.is_some() {
+        0
+    } else {
+        plan.rank
+    };
+
+    let job_id = format!("job_{}", Uuid::new_v4().simple());
+    let created_at_unix_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+
+    let initial_info = TrainJobInfo {
+        job_id: job_id.clone(),
+        status: "running".to_owned(),
+        phase: "loading_model".to_owned(),
+        phase_detail: Some(format!("Loading {} weights onto GPU…", req.model.trim())),
+        model: model_dir.display().to_string(),
+        out_dir: out_dir.display().to_string(),
+        quant: quant_str,
+        rank: effective_rank,
+        epochs: plan.epochs,
+        current_epoch: 0,
+        step: 0,
+        total_steps: 0,
+        progress: 0.0,
+        train_nll: None,
+        val_nll: None,
+        best_val_nll: None,
+        tokens_per_sec: None,
+        elapsed_secs: Some(0.0),
+        eta_secs: None,
+        rationale: plan.rationale.clone(),
+        created_at_unix_s,
+        report: None,
+        error: None,
+    };
+
+    let state_arc = Arc::new(RwLock::new(initial_info.clone()));
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let (events_tx, _) = broadcast::channel::<TrainJobEvent>(EVENT_CHANNEL_CAPACITY);
+
+    crate::train_manager(&state).jobs.insert(
+        job_id.clone(),
+        JobHandle {
+            state: Arc::clone(&state_arc),
+            cancel: Arc::clone(&cancel_flag),
+            events: events_tx.clone(),
+        },
+    );
+
+    let inline_data = req.inline_data;
+    let reward_spec = req.reward;
+    let req_model_label = req.model.clone();
+    let quant_label_for_db = initial_info.quant.clone();
+    let job_id_for_db = job_id.clone();
+
     let spawn_res = thread::Builder::new()
         .name(format!("tensa-train-job-{job_id}"))
         .spawn(move || {
@@ -2434,18 +2564,36 @@ async fn start_train_job(
                     f
                 };
 
-                let kind = detect_dataset_kind(&data_file).unwrap_or(DetectedDatasetKind::Sft);
-                let mode_tag = match kind {
-                    DetectedDatasetKind::Dpo => "studio_dpo",
-                    DetectedDatasetKind::Grpo => "studio_grpo",
-                    _ => "studio_sft",
+                let kind = explicit_lora_kind.unwrap_or_else(|| {
+                    detect_dataset_kind(&data_file).unwrap_or(DetectedDatasetKind::Sft)
+                });
+                let mode_tag = if let Some(ref um) = unified_full_method {
+                    match um {
+                        crate::train_flywheel::LocalUnifiedMethod::FullFt => "studio_full_ft",
+                        crate::train_flywheel::LocalUnifiedMethod::FullQat { .. } => {
+                            "studio_full_qat"
+                        }
+                        crate::train_flywheel::LocalUnifiedMethod::Distill { .. } => {
+                            "studio_distill"
+                        }
+                    }
+                } else {
+                    match kind {
+                        DetectedDatasetKind::Dpo => "studio_dpo",
+                        DetectedDatasetKind::Grpo => "studio_grpo",
+                        _ => "studio_sft",
+                    }
                 };
                 record_train_run_start(
                     &job_id_for_db,
                     mode_tag,
                     &req_model_label,
                     &quant_label_for_db,
-                    plan.rank,
+                    if unified_full_method.is_some() {
+                        0
+                    } else {
+                        plan.rank
+                    },
                     &out_dir,
                 );
 
@@ -2453,13 +2601,35 @@ async fn start_train_job(
                     tensa::DefaultBackend::open()
                         .map_err(|e| format!("GPU backend init failed: {e}"))?,
                 );
+                let job_started = Instant::now();
+
+                if let Some(ref um) = unified_full_method {
+                    return crate::train_flywheel::run_studio_full_or_distill_job(
+                        backend,
+                        &model_dir,
+                        &data_file,
+                        resolved_eval_path.as_deref(),
+                        &out_dir,
+                        um,
+                        plan.epochs,
+                        plan.lr,
+                        req_fp8,
+                        req_varlen_packing,
+                        plan.max_seq_len,
+                        system_prompt.as_deref(),
+                        job_started,
+                        &state_arc,
+                        &events_tx,
+                        cancel_flag.as_ref(),
+                    );
+                }
+
                 let model = Arc::new(
                     CausalLmModel::load_with_quant(backend, &model_dir, plan.quant)
                         .map_err(|e| format!("model load failed: {e}"))?
                         .with_system_prompt(system_prompt.as_deref()),
                 );
                 let eos = model.config().eos_token_ids.first().copied();
-                let job_started = Instant::now();
                 if let Ok(mut guard) = state_arc.write() {
                     guard.phase = "tokenizing".to_owned();
                     guard.phase_detail =

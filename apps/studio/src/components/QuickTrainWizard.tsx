@@ -56,6 +56,7 @@ import {
   type ComputeMode,
   type DeploymentGoal,
 } from "./train/SmartPlanBanner";
+import { TaskEvalGateCard } from "./train/TaskEvalGateCard";
 import { TraceImportPanel } from "./train/TraceImportPanel";
 
 const SAMPLE_CSV = `question,answer
@@ -346,12 +347,14 @@ export function QuickTrainWizard({
   onOpenChat,
   onOpenWorkers,
   onlineWorkersCount = 0,
+  externalDataset = null,
 }: {
   onNotice: (msg: string | null) => void;
   onError: (msg: string | null) => void;
   onOpenChat?: () => void;
   onOpenWorkers?: () => void;
   onlineWorkersCount?: number;
+  externalDataset?: { trainPath: string; evalPath?: string; nonce: number } | null;
 }) {
   // Step 1: Data source
   const [dataMode, setDataMode] = useState<"inline" | "hf" | "path" | "synth" | "traces">("inline");
@@ -567,6 +570,22 @@ export function QuickTrainWizard({
     return () => window.clearTimeout(t);
   }, [dataMode, inlineData, inlineFormat, runPreview]);
 
+  // Accept dataset handoff from Data & Eval Flywheel tab
+  useEffect(() => {
+    if (!externalDataset) return;
+    setDataMode("path");
+    setDataPathInput(externalDataset.trainPath);
+    setEvalLeakagePath(externalDataset.evalPath ?? "");
+    setPreviewBusy(true);
+    void previewTrainDataset({
+      dataPath: externalDataset.trainPath,
+      ...(externalDataset.evalPath ? { evalDataPath: externalDataset.evalPath } : {}),
+    })
+      .then((res) => setPreview(res))
+      .catch((e) => onError(e instanceof Error ? e.message : String(e)))
+      .finally(() => setPreviewBusy(false));
+  }, [externalDataset, onError]);
+
   const handleFilePick = async (file: File) => {
     const text = await file.text();
     setDataMode("inline");
@@ -660,10 +679,41 @@ export function QuickTrainWizard({
         dataMode === "inline" || dataMode === "synth"
           ? { inlineData, inlineFormat }
           : { dataPath: dataPathInput.trim() };
+      const rec = smartPlan?.recommendation;
+      const localMethod:
+        | "auto"
+        | "sft_lora"
+        | "dpo"
+        | "grpo"
+        | "full_ft"
+        | "full_qat"
+        | "distill" =
+        useDistill && (teacherModel.trim() || teacherCache.trim())
+          ? "distill"
+          : rec?.method === "full_bf16"
+            ? "full_ft"
+            : rec?.method === "full_qat_q4" || rec?.method === "full_qat_q8"
+              ? "full_qat"
+              : "auto";
       const payload = {
         model: model.trim(),
         outDir: outDir.trim(),
         ...dataPart,
+        ...(localMethod !== "auto" ? { method: localMethod } : {}),
+        ...(localMethod === "full_qat"
+          ? {
+              qatBits: (rec?.qatBits === 8 || deployment === "edge_q8" ? 8 : 4) as 4 | 8,
+              exportQuantized: true,
+            }
+          : {}),
+        ...(localMethod === "distill" && teacherModel.trim()
+          ? { teacherModel: teacherModel.trim() }
+          : {}),
+        ...(localMethod === "distill" && teacherCache.trim()
+          ? { teacherCache: teacherCache.trim() }
+          : {}),
+        ...(rec?.fp8 ? { fp8: true } : {}),
+        varlenPacking: true,
         ...(preview?.detectedKind === "grpo" && rewardRule.trim()
           ? { reward: rewardRule.trim() }
           : {}),
@@ -1756,6 +1806,8 @@ export function QuickTrainWizard({
             modelDir={activeJobModelDir}
             autoRun
           />
+
+          <TaskEvalGateCard comparisons={comparisons} onError={onError} />
 
           {/* Interactive Live Side-by-Side Test */}
           <div className="space-y-2.5 rounded-xl border border-black/8 bg-[#FAF9F5] p-3 dark:border-white/10 dark:bg-[#141413]">

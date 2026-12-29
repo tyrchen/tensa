@@ -15,6 +15,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { formatBytes } from "../runtimeApi";
 import { QuickTrainWizard } from "../components/QuickTrainWizard";
+import { FlywheelPanel } from "../components/train/FlywheelPanel";
 import { SdkQuickstartPanel } from "../components/train/SdkQuickstartPanel";
 import { SessionRenderInspector } from "../components/train/SessionRenderInspector";
 import { WorkerQueuePanel } from "../components/train/WorkerQueuePanel";
@@ -234,7 +235,14 @@ export function TrainPage({
   onModelActivity?: () => void;
   onOpenChat?: () => void;
 }) {
-  const [viewMode, setViewMode] = useState<"wizard" | "workers" | "lab" | "sdk">("wizard");
+  const [viewMode, setViewMode] = useState<"wizard" | "flywheel" | "workers" | "lab" | "sdk">(
+    "wizard",
+  );
+  const [externalDataset, setExternalDataset] = useState<{
+    trainPath: string;
+    evalPath?: string;
+    nonce: number;
+  } | null>(null);
   const [onlineWorkersCount, setOnlineWorkersCount] = useState<number>(0);
   const [queuedTasksCount, setQueuedTasksCount] = useState<number>(0);
   const [selectedRunDetails, setSelectedRunDetails] = useState<TrainRunDetailsResponse | null>(
@@ -492,6 +500,7 @@ export function TrainPage({
               {(
                 [
                   ["wizard", "Guided Fine-Tuning"],
+                  ["flywheel", "Data & Eval Flywheel"],
                   [
                     "workers",
                     `Workers & Queue${onlineWorkersCount > 0 || queuedTasksCount > 0 ? ` (${onlineWorkersCount}/${queuedTasksCount})` : ""}`,
@@ -547,6 +556,7 @@ export function TrainPage({
               onOpenChat={onOpenChat}
               onOpenWorkers={() => setViewMode("workers")}
               onlineWorkersCount={onlineWorkersCount}
+              externalDataset={externalDataset}
             />
             {runs.length > 0 && (
               <div className="w-full min-w-0 rounded-2xl border border-black/8 bg-white p-4 dark:border-white/10 dark:bg-[#1A1917]">
@@ -1269,6 +1279,17 @@ export function TrainPage({
           )}
         </div>
           </>
+        )}
+
+        {viewMode === "flywheel" && (
+          <FlywheelPanel
+            onNotice={setNotice}
+            onError={setError}
+            onSelectDataset={(trainPath, evalPath) => {
+              setExternalDataset({ trainPath, evalPath, nonce: Date.now() });
+              setViewMode("wizard");
+            }}
+          />
         )}
 
         {viewMode === "workers" && (

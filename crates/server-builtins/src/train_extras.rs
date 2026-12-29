@@ -28,7 +28,7 @@ const MAX_PATH_BYTES: usize = 512;
 /// Rejects path traversal (`..`), NUL bytes, oversized paths, symlinks, and escapes outside
 /// optional `allowed_roots`.
 #[allow(clippy::disallowed_methods)]
-fn validate_scoped_path(
+pub(crate) fn validate_scoped_path(
     path: &FsPath,
     label: &str,
     allowed_roots: &[PathBuf],
@@ -66,6 +66,14 @@ fn validate_scoped_path(
                 format!("{label} must not be a symlink"),
             ));
         }
+    } else if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            format!("{label} must not be a symlink"),
+        ));
     }
     if !allowed_roots.is_empty() {
         let canonical = if must_exist {
@@ -77,25 +85,44 @@ fn validate_scoped_path(
                 )
             })?
         } else {
-            let parent = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| FsPath::new("."));
-            let file_name = path.file_name().ok_or_else(|| {
+            // Walk up to the nearest existing ancestor so nested new output directories work
+            // safely without bypassing root scoping or symlinks.
+            let mut existing = path.to_path_buf();
+            let mut tail: Vec<std::ffi::OsString> = Vec::new();
+            while !existing.exists() {
+                if let Some(name) = existing.file_name() {
+                    tail.push(name.to_os_string());
+                } else {
+                    break;
+                }
+                match existing.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => existing = p.to_path_buf(),
+                    _ => {
+                        existing = PathBuf::from(".");
+                        break;
+                    }
+                }
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&existing)
+                && meta.file_type().is_symlink()
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_path",
+                    format!("ancestor of {label} must not be a symlink"),
+                ));
+            }
+            let mut resolved = std::fs::canonicalize(&existing).map_err(|e| {
                 (
                     StatusCode::BAD_REQUEST,
                     "invalid_path",
-                    format!("{label} must include a target directory name"),
+                    format!("parent directory for {label} cannot be canonicalized: {e}"),
                 )
             })?;
-            let parent_canon = std::fs::canonicalize(parent).map_err(|e| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    "invalid_path",
-                    format!("parent directory for {label} does not exist: {e}"),
-                )
-            })?;
-            parent_canon.join(file_name)
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            resolved
         };
         let permitted = allowed_roots.iter().any(|root| {
             std::fs::canonicalize(root)
@@ -432,6 +459,9 @@ pub async fn get_train_openapi() -> impl IntoResponse {
         "paths": {
             "/v1/train/openapi.json": { "get": { "summary": "OpenAPI 3.1.0 specification" } },
             "/v1/train/plan": { "post": { "summary": "Smart single-GPU method advisor & compute placement plan" } },
+            "/v1/train/synth-factory": { "post": { "summary": "Run inference-driven synthetic data factory (Best-of-N verification, semantic dedup, SFT+DPO+GRPO+Eval split)" } },
+            "/v1/train/eval-gate": { "post": { "summary": "Run deterministic task-level evaluation & regression promotion gate (JSON/Regex/Numeric/WER)" } },
+            "/v1/train/audio-flywheel": { "post": { "summary": "Run cross-modal TTS->ASR synthesis filtering or ASR+UTMOS+WeSpeaker->TTS DPO mining" } },
             "/v1/train/trace-import": { "post": { "summary": "Import OpenAI/tensa serve production traces into clean zero-leakage datasets" } },
             "/v1/train/artifacts/verify": { "post": { "summary": "Verify tensa.artifact/1 SHA-256 integrity, safety, and chat-template probe" } },
             "/v1/train/sessions": {
@@ -443,6 +473,7 @@ pub async fn get_train_openapi() -> impl IntoResponse {
                 "delete": { "summary": "Close session and free GPU VRAM" }
             },
             "/v1/train/sessions/{id}/render": { "post": { "summary": "Render chat messages and return prompt_sha256 / render_sha256 / token_ids" } },
+            "/v1/train/sessions/{id}/agent_rollout": { "post": { "summary": "Run bounded multi-turn <tool_call> Agent RL episode with assistant-only loss mask" } },
             "/v1/train/sessions/{id}/forward": { "post": { "summary": "Reference/teacher/current logprob scoring (weights = current|base|snapshot:<name>)" } },
             "/v1/train/sessions/{id}/forward_backward": { "post": { "summary": "Differentiable forward+backward (cross_entropy or linear per-token coefficients) with seq idempotency" } },
             "/v1/train/sessions/{id}/optim_step": { "post": { "summary": "Execute AdamW / 8-bit AdamW optimizer step (requires lr)" } },

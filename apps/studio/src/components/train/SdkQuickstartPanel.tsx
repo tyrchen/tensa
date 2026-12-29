@@ -102,7 +102,16 @@ tensa train distill --model qwen3-0.6b --teacher qwen3-8b --data ./train.jsonl -
 # 4. Verify tensa.artifact/1 SHA-256 integrity & chat-template probe before serving
 tensa train verify-artifact ./out_q4 --model qwen3-1.7b --strict
 
-# 5. Attach any remote single-GPU machine to this Studio worker queue
+# 5. Run synthetic data factory (Best-of-N verification + semantic dedup + SFT/DPO/GRPO/Eval split)
+tensa train synth-factory --input ./rollouts.jsonl --out ./datasets/factory --verifier json
+
+# 6. Run deterministic task-level eval & zero-regression promotion gate
+tensa train eval-gate --suite ./eval_suite.jsonl --verifier json --min-pass-rate 0.85
+
+# 7. Run cross-modal TTS->ASR or ASR+UTMOS+WeSpeaker->TTS DPO audio flywheel
+tensa train audio-flywheel --mode tts-to-asr --input ./synth_audio.jsonl --out ./datasets/asr
+
+# 8. Attach any remote single-GPU machine to this Studio worker queue
 tensa train worker --server ${origin}`,
   };
 

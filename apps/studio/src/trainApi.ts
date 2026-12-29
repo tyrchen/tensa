@@ -504,6 +504,23 @@ export interface StartTrainJobPayload {
   initAdapter?: string;
   systemPrompt?: string;
   compareSamples?: number;
+  method?:
+    | "auto"
+    | "sft_lora"
+    | "dpo"
+    | "simpo"
+    | "orpo"
+    | "kto"
+    | "grpo"
+    | "full_ft"
+    | "full_qat"
+    | "distill";
+  qatBits?: 4 | 8;
+  teacherModel?: string;
+  teacherCache?: string;
+  exportQuantized?: boolean;
+  fp8?: boolean;
+  varlenPacking?: boolean;
 }
 
 export async function fetchTrainJobs(): Promise<TrainJobInfo[]> {
@@ -880,4 +897,152 @@ export async function renderSessionPrompt(
   });
   if (!resp.ok) throw new Error(await readErrorMessage(resp));
   return (await resp.json()) as SessionRenderResponse;
+}
+
+export interface SynthFactoryReport {
+  inputPrompts: number;
+  totalCandidates: number;
+  deduplicatedPrompts: number;
+  candidatePassRate: number;
+  sftExamples: number;
+  evalExamples: number;
+  dpoPairs: number;
+  grpoPrompts: number;
+  sftPath: string;
+  evalPath: string;
+  dpoPath: string;
+  grpoPath: string;
+  manifestPath: string;
+  fileSha256: Record<string, string>;
+}
+
+export async function runSynthFactoryApi(payload: {
+  inputPath?: string;
+  batches?: Array<{
+    prompt: string;
+    answer?: string;
+    candidates: Array<{ completion: string; score?: number }>;
+  }>;
+  outDir: string;
+  config?: {
+    verifierSpec?: string;
+    dedupThreshold?: number;
+    dpoMinMargin?: number;
+    evalFraction?: number;
+  };
+}): Promise<SynthFactoryReport> {
+  const resp = await fetch("/v1/train/synth-factory", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as SynthFactoryReport;
+}
+
+export interface TaskEvalCaseInput {
+  id?: string;
+  prompt: string;
+  expected?: string;
+  baseOutput?: string;
+  candidateOutput: string;
+  verifier?: string;
+  tags?: string[];
+  baseLatencyMs?: number;
+  candidateLatencyMs?: number;
+}
+
+export interface TaskEvalCaseDiff {
+  id: string;
+  prompt: string;
+  expected: string;
+  baseOutput: string;
+  candidateOutput: string;
+  baseScore: number;
+  candidateScore: number;
+  status: "improved" | "regressed" | "both_pass" | "both_fail";
+  tags: string[];
+}
+
+export interface TaskEvalGateReport {
+  totalCases: number;
+  basePassRate: number;
+  candidatePassRate: number;
+  deltaPp: number;
+  baseMeanScore: number;
+  candidateMeanScore: number;
+  improved: number;
+  regressed: number;
+  bothPass: number;
+  bothFail: number;
+  leakageCount: number;
+  p50LatencyMs: number;
+  p95LatencyMs: number;
+  gatePassed: boolean;
+  gateReasons: string[];
+  cases: TaskEvalCaseDiff[];
+}
+
+export async function runTaskEvalGateApi(payload: {
+  cases?: TaskEvalCaseInput[];
+  suitePath?: string;
+  trainPromptsPath?: string;
+  config?: {
+    defaultVerifier?: string;
+    minPassRate?: number;
+    maxRegressions?: number;
+  };
+}): Promise<TaskEvalGateReport> {
+  const resp = await fetch("/v1/train/eval-gate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as TaskEvalGateReport;
+}
+
+export async function runAudioFlywheelApi(
+  payload:
+    | {
+        mode: "plan_tts_synth";
+        phrases: string[];
+        speakers: string[];
+        speeds?: number[];
+        audioOutDir: string;
+      }
+    | {
+        mode: "tts_to_asr";
+        candidates: Array<{
+          audioPath: string;
+          text: string;
+          mos: number;
+          durationS: number;
+          speaker?: string;
+          acousticArtifactDetected?: boolean;
+        }>;
+        outDir: string;
+        config?: { minMos?: number; evalFraction?: number };
+      }
+    | {
+        mode: "mine_tts_dpo";
+        groups: Array<{
+          text: string;
+          candidates: Array<{
+            audioPath: string;
+            asrTranscript: string;
+            mos: number;
+            speakerCosine: number;
+          }>;
+        }>;
+        outDir: string;
+      },
+): Promise<Record<string, unknown>> {
+  const resp = await fetch("/v1/train/audio-flywheel", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as Record<string, unknown>;
 }

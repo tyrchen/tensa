@@ -321,18 +321,17 @@ export function SmartPlanBanner({
       </div>
 
       {needsWorkerOrCli && computeMode === "local" && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/8 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/[0.06] px-2.5 py-1.5 text-[11px] text-emerald-900 dark:text-emerald-200">
           <span>
-            <strong>{methodLabel}</strong> runs best via the Remote Worker Queue or CLI recipe (
-            <code className="font-mono">tensa train auto</code>). Direct Local Mode launches QLoRA
-            SFT/DPO/GRPO.
+            <strong>{methodLabel}</strong> is now supported natively on <strong>Local GPU</strong>{" "}
+            via Tensa&apos;s unified executor (or offload to the Worker Queue if VRAM is tight).
           </span>
           <button
             type="button"
             onClick={() => onComputeModeChange("worker")}
-            className="rounded-md bg-amber-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-amber-700"
+            className="rounded-md border border-emerald-600/35 bg-white px-2 py-0.5 text-[10px] font-semibold text-emerald-700 hover:bg-emerald-500/10 dark:bg-[#1A1917] dark:text-emerald-300"
           >
-            Switch to Worker Queue
+            Offload to Worker
           </button>
         </div>
       )}

@@ -26,6 +26,10 @@ pub enum AudioTrainError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// JSON serialization or deserialization error.
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+
     /// Safetensors serialization or deserialization error.
     #[error("safetensors error: {0}")]
     SafeTensors(String),
