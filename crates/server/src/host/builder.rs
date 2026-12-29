@@ -478,6 +478,7 @@ impl HostBuilder {
                 v1_router: reg.v1_router,
                 root_router: reg.root_router,
                 max_body_bytes: reg.max_body_bytes,
+                studio_panels: reg.studio_panels,
             });
         }
 
@@ -518,6 +519,24 @@ impl HostBuilder {
                 ));
             }
         }
+        let mut panel_ids = HashSet::new();
+        for panel in &applied.studio_panels {
+            if !panel_ids.insert(panel.id.as_str()) {
+                return Err(fail(
+                    HostError::InvalidConfiguration(format!(
+                        "duplicate studio panel ID '{}'",
+                        panel.id
+                    )),
+                    shutdown_hooks,
+                ));
+            }
+        }
+        applied
+            .studio_panels
+            .sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+        state.advertised_capabilities = applied.advertised_capabilities.clone();
+        state.studio_panels = applied.studio_panels;
+
         if use_catalog && let Err(err) = catalog.finish(&state) {
             return Err(fail(err, shutdown_hooks));
         }

@@ -16,7 +16,7 @@ use std::{fmt, path::Path};
 use axum::Router;
 use tensa_runtime::ModelManager;
 
-use crate::TensaServerState;
+use crate::{TensaServerState, host::StudioPanelDescriptor};
 
 /// Extra Axum sub-routers and body-size overrides contributed by [`CapabilityPlugin`]s.
 #[derive(Debug, Default)]
@@ -45,6 +45,8 @@ pub struct PluginRegistration {
     pub root_router: Option<Router>,
     /// Optional HTTP request body limit override.
     pub max_body_bytes: Option<usize>,
+    /// Optional extension UI panels surfaced in Studio (`clade:DES-566`).
+    pub studio_panels: Vec<StudioPanelDescriptor>,
 }
 
 /// Mutable registration context passed to each [`CapabilityPlugin`] during daemon startup.
@@ -88,6 +90,8 @@ pub struct AppliedPlugins {
     pub preload_models: Vec<String>,
     /// Router extensions contributed by plugins.
     pub extensions: RouterExtensions,
+    /// Extension UI panels contributed by adapters and plugins (`clade:DES-566`).
+    pub studio_panels: Vec<StudioPanelDescriptor>,
 }
 
 /// Ordered registry of [`CapabilityPlugin`] implementations.
@@ -171,6 +175,7 @@ impl AppliedPlugins {
                     .map_or(limit, |cur| cur.max(limit)),
             );
         }
+        self.studio_panels.extend(reg.studio_panels);
     }
 }
 

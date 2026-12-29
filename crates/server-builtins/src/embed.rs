@@ -786,6 +786,7 @@ impl EmbeddingGemma2Plugin {
             }),
             root_router: None,
             max_body_bytes: None,
+            ..PluginRegistration::default()
         })
     }
 }

@@ -753,6 +753,7 @@ impl StrandsDeciderPlugin {
             }),
             root_router: None,
             max_body_bytes: None,
+            ..PluginRegistration::default()
         })
     }
 }

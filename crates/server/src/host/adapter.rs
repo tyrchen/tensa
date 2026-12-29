@@ -12,7 +12,7 @@ use std::{any::Any, collections::HashMap, fmt, path::Path, sync::Arc, time::Dura
 
 use async_trait::async_trait;
 use axum::{Router, http::HeaderMap, response::Response};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tensa_runtime::{ArtifactStore, JobManager, ModelManager, ModelSnapshot};
 use tokio::sync::watch;
 
@@ -469,6 +469,113 @@ pub trait CheckpointDetector: fmt::Debug + Send + Sync {
     fn detect(&self, canonical_id: &str, dir: &Path) -> Option<ModelSpec>;
 }
 
+/// Validated descriptor for an extension UI panel mounted in Tensa Studio (`clade:DES-566`).
+///
+/// Panels are served same-origin from the host's own router (for example via
+/// [`AdapterRegistration::root_router`] or [`AdapterRegistration::v1_router`]) so Studio can
+/// dynamically render third-party and model-specific workbenches without hardcoding them into
+/// `apps/studio`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct StudioPanelDescriptor {
+    /// Stable panel identifier (`^[a-z0-9._-]{1,64}$`).
+    pub id: String,
+    /// Human-readable sidebar tab label (`1..=64` non-control bytes).
+    pub label: String,
+    /// Icon slug recognized by Studio (e.g. `"cpu"`, `"sparkles"`, `"gauge"`, `"layers"`).
+    pub icon: String,
+    /// Same-origin relative URL path served by this host (e.g. `"/studio/ext/ane"`).
+    pub route_path: String,
+    /// Sort order in the Studio sidebar (lower values appear earlier; ties break by `id`).
+    #[serde(default)]
+    pub order: i32,
+}
+
+impl StudioPanelDescriptor {
+    /// Validates and constructs a [`StudioPanelDescriptor`].
+    ///
+    /// Enforces strict allowlists on `id`, `label`, `icon`, and same-origin `route_path` (blocks
+    /// external URLs, protocol-relative `//`, path traversal `..`, backslashes, and control
+    /// characters).
+    ///
+    /// # Errors
+    /// Returns [`HostError::InvalidConfiguration`] when any field fails validation.
+    pub fn new(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        icon: impl Into<String>,
+        route_path: impl Into<String>,
+    ) -> Result<Self, HostError> {
+        let id = id.into();
+        if id.is_empty()
+            || id.len() > 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+        {
+            return Err(HostError::InvalidConfiguration(format!(
+                "invalid studio panel id {id:?}"
+            )));
+        }
+
+        let label = label.into();
+        if label.is_empty()
+            || label.len() > 64
+            || label.trim() != label
+            || label.chars().any(char::is_control)
+        {
+            return Err(HostError::InvalidConfiguration(format!(
+                "invalid studio panel label {label:?}"
+            )));
+        }
+
+        let icon = icon.into();
+        if icon.is_empty()
+            || icon.len() > 32
+            || !icon
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
+        {
+            return Err(HostError::InvalidConfiguration(format!(
+                "invalid studio panel icon {icon:?}"
+            )));
+        }
+
+        let route_path = route_path.into();
+        if route_path.len() < 2
+            || route_path.len() > 256
+            || !route_path.starts_with('/')
+            || route_path.starts_with("//")
+            || route_path.contains("..")
+            || route_path.contains('\\')
+            || route_path.contains(':')
+            || route_path
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(HostError::InvalidConfiguration(format!(
+                "invalid same-origin studio panel route_path {route_path:?}"
+            )));
+        }
+
+        Ok(Self {
+            id,
+            label,
+            icon,
+            route_path,
+            order: 0,
+        })
+    }
+
+    /// Sets the sidebar sort order (lower appears first).
+    #[must_use]
+    pub const fn with_order(mut self, order: i32) -> Self {
+        self.order = order;
+        self
+    }
+}
+
 /// Complete registration output returned by [`ModelAdapter::register`].
 #[derive(Debug, Default)]
 #[non_exhaustive]
@@ -497,6 +604,8 @@ pub struct AdapterRegistration {
     pub health_contributor: Option<Arc<dyn HealthContributor>>,
     /// Optional deterministic cleanup hook executed in LIFO order on shutdown or build rollback.
     pub shutdown_hook: Option<Box<dyn ShutdownHook>>,
+    /// Optional extension UI panels surfaced in Studio via `/v1/runtime/status` (`clade:DES-566`).
+    pub studio_panels: Vec<StudioPanelDescriptor>,
 }
 
 /// First-class model or service adapter contract implemented by both built-in families and
@@ -564,4 +673,54 @@ pub trait ModelAdapter: fmt::Debug + Send + Sync + 'static {
         &self,
         ctx: &mut HostRegistrationContext<'_>,
     ) -> Result<AdapterRegistration, HostError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StudioPanelDescriptor;
+
+    #[test]
+    fn test_should_validate_studio_panel_descriptor_allowlists() {
+        let ok = StudioPanelDescriptor::new("ane-monitor", "ANE Monitor", "cpu", "/studio/ext/ane")
+            .expect("valid panel")
+            .with_order(10);
+        assert_eq!(ok.id, "ane-monitor");
+        assert_eq!(ok.order, 10);
+
+        for bad_id in ["", "Upper", "bad id", "../escape", "a/b"] {
+            assert!(
+                StudioPanelDescriptor::new(bad_id, "Label", "cpu", "/ext/ok").is_err(),
+                "id {bad_id:?} must be rejected"
+            );
+        }
+        for bad_label in ["", " leading", "trailing ", "line\nbreak"] {
+            assert!(
+                StudioPanelDescriptor::new("ok", bad_label, "cpu", "/ext/ok").is_err(),
+                "label {bad_label:?} must be rejected"
+            );
+        }
+        for bad_icon in ["", "CPU", "bad icon", "a/b"] {
+            assert!(
+                StudioPanelDescriptor::new("ok", "Label", bad_icon, "/ext/ok").is_err(),
+                "icon {bad_icon:?} must be rejected"
+            );
+        }
+        for bad_path in [
+            "",
+            "/",
+            "relative/path",
+            "//evil.example/panel",
+            "https://evil.example/panel",
+            "javascript:alert(1)",
+            "/ext/../secret",
+            "/ext\\win",
+            "/ext/has space",
+            "/ext/ctrl\x07",
+        ] {
+            assert!(
+                StudioPanelDescriptor::new("ok", "Label", "cpu", bad_path).is_err(),
+                "route_path {bad_path:?} must be rejected"
+            );
+        }
+    }
 }
