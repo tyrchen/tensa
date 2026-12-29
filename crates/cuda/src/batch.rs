@@ -7,14 +7,14 @@
 //! satisfies every barrier the caller places.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::c_void,
     fmt,
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     ptr,
     sync::{
-        Arc, Mutex, OnceLock, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -42,7 +42,7 @@ use tensa_core::{
 };
 
 use crate::{
-    buffer::{Allocation, CudaView},
+    buffer::{Allocation, CudaView, DirtyMirrorRegistry},
     context::{BranchStreams, CudaContext, CudaKernel},
     cublaslt::CublasLtFp8,
     graph::{
@@ -135,6 +135,11 @@ pub(crate) struct BatchStorage {
     /// interleaved compute kernels AND `cuBLASLt` GEMMs execute concurrently across auxiliary
     /// streams (and capture into multi-branch CUDA Graphs).
     stream_events: Vec<(usize, usize, DagEvent)>,
+    /// Pointer-identity dedup set for Tier 2 `Placement::Host` allocations bound to this batch.
+    tracked_mirror_ids: HashSet<usize>,
+    /// Deduplicated Tier 2 `Placement::Host` allocations that may be mutated by GPU launches in
+    /// this batch and therefore must be marked `dev_dirty` at submission.
+    tracked_mirrors_rw: Vec<Arc<Allocation>>,
 }
 
 impl BatchStorage {
@@ -150,6 +155,8 @@ impl BatchStorage {
             op_order: Vec::with_capacity(704),
             dag_events: Vec::with_capacity(768),
             stream_events: Vec::with_capacity(64),
+            tracked_mirror_ids: HashSet::with_capacity(32),
+            tracked_mirrors_rw: Vec::with_capacity(32),
         }
     }
 
@@ -164,6 +171,8 @@ impl BatchStorage {
         self.op_order.clear();
         self.dag_events.clear();
         self.stream_events.clear();
+        self.tracked_mirror_ids.clear();
+        self.tracked_mirrors_rw.clear();
     }
 
     /// Appends the parameters of one launch: the leading arguments every kernel declares
@@ -202,8 +211,10 @@ pub struct CommandBatch {
     branch_streams: Arc<BranchStreams>,
     graphs: Arc<Mutex<GraphCache>>,
     step_capturing: Arc<AtomicBool>,
+    step_capture_rw_mirrors: Arc<Mutex<Vec<Weak<Allocation>>>>,
     pool: Arc<Mutex<Option<BatchStorage>>>,
     cublaslt: Arc<Mutex<Option<CublasLtFp8>>>,
+    dirty_mirrors: Arc<DirtyMirrorRegistry>,
     compute_capability: (i32, i32),
     cublaslt_enabled: bool,
     allow_tf32: bool,
@@ -251,8 +262,10 @@ impl CommandBatch {
         branch_streams: Arc<BranchStreams>,
         graphs: Arc<Mutex<GraphCache>>,
         step_capturing: Arc<AtomicBool>,
+        step_capture_rw_mirrors: Arc<Mutex<Vec<Weak<Allocation>>>>,
         pool: Arc<Mutex<Option<BatchStorage>>>,
         cublaslt: Arc<Mutex<Option<CublasLtFp8>>>,
+        dirty_mirrors: Arc<DirtyMirrorRegistry>,
         compute_capability: (i32, i32),
         cublaslt_enabled: bool,
         allow_tf32: bool,
@@ -269,8 +282,10 @@ impl CommandBatch {
             branch_streams,
             graphs,
             step_capturing,
+            step_capture_rw_mirrors,
             pool,
             cublaslt,
+            dirty_mirrors,
             compute_capability,
             cublaslt_enabled,
             allow_tf32,
@@ -293,6 +308,18 @@ impl CommandBatch {
         }
         // `resize` above guarantees the index exists.
         &mut self.storage.slots[index]
+    }
+
+    /// Records a Tier 2 `Placement::Host` allocation bound for read/write GPU execution so
+    /// [`Self::submit`] marks its HBM state authoritative (`dev_dirty`) once launched.
+    #[inline]
+    fn track_host_mirror_rw(&mut self, alloc: &Arc<Allocation>) {
+        if alloc.is_host_mirror() {
+            let id = Arc::as_ptr(alloc) as usize;
+            if self.storage.tracked_mirror_ids.insert(id) {
+                self.storage.tracked_mirrors_rw.push(Arc::clone(alloc));
+            }
+        }
     }
 
     /// Appends one `u64` scalar (pointer) as an 8-byte aligned kernel parameter.
@@ -428,9 +455,29 @@ impl CommandBatch {
         let stream = self.stream.cu_stream();
         // When an outer whole-step CUDA Graph capture (`StepRunner`) is active on this stream,
         // emit launches and cuBLASLt calls directly onto the capturing stream without attempting
-        // nested batch-level `cuStreamBeginCapture` or sub-graph replay.
+        // nested batch-level `cuStreamBeginCapture` or sub-graph replay. Pending host mirrors were
+        // already flushed before `begin_step_graph_capture`; record RW Tier 2 mirrors so every
+        // subsequent `replay_step_graph` marks them `dev_dirty`.
         if self.step_capturing.load(Ordering::Acquire) {
+            if !self.storage.tracked_mirrors_rw.is_empty() {
+                let mut captured = self
+                    .step_capture_rw_mirrors
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for alloc in &self.storage.tracked_mirrors_rw {
+                    alloc.mark_device_dirty();
+                    captured.push(Arc::downgrade(alloc));
+                }
+            }
             return self.submit_eager(stream, false);
+        }
+        // Flush any CPU-dirtied Tier 2 `Placement::Host` mirrors into HBM *before* graph replay,
+        // stream graph capture (`cuStreamBeginCapture_v2`), or eager kernel submission so HtoD
+        // syncs stay outside captured graphs and every kernel/graph sees the latest CPU writes.
+        let keep_alive = self.retain.then_some(&mut self.keep_alive);
+        self.dirty_mirrors.flush_all(stream, keep_alive)?;
+        for alloc in &self.storage.tracked_mirrors_rw {
+            alloc.mark_device_dirty();
         }
         let prof = profile_kernels_enabled();
         let blas_keys: Vec<BlasOpKey> = if !prof && !self.storage.cublaslt_ops.is_empty() {
@@ -1263,7 +1310,16 @@ impl KernelEncoder<CudaContext> for CommandBatch {
         if self.retain {
             self.keep_alive.push(Arc::clone(view.allocation()));
         }
+        self.track_host_mirror_rw(view.allocation());
         *self.slot_mut(index) = Slot::Ptr(view.device_ptr());
+        Ok(())
+    }
+
+    fn use_buffer_rw(&mut self, view: CudaView<'_>) -> Result<()> {
+        if self.retain {
+            self.keep_alive.push(Arc::clone(view.allocation()));
+        }
+        self.track_host_mirror_rw(view.allocation());
         Ok(())
     }
 
@@ -1434,6 +1490,7 @@ impl KernelEncoder<CudaContext> for CommandBatch {
                 self.keep_alive.push(Arc::clone(bv.allocation()));
             }
         }
+        self.track_host_mirror_rw(c.allocation());
         let launch_index = self.storage.launches.len();
         let blas_idx = self.storage.cublaslt_ops.len();
         self.storage.cublaslt_ops.push(RecordedCublasLt {
@@ -1573,6 +1630,7 @@ impl KernelEncoder<CudaContext> for CommandBatch {
             self.keep_alive.push(Arc::clone(b.allocation()));
             self.keep_alive.push(Arc::clone(c.allocation()));
         }
+        self.track_host_mirror_rw(c.allocation());
         let launch_index = self.storage.launches.len();
         let blas_idx = self.storage.cublaslt_ops.len();
         self.storage.cublaslt_ops.push(RecordedCublasLt {
@@ -1654,6 +1712,7 @@ impl KernelEncoder<CudaContext> for CommandBatch {
                 self.keep_alive.push(Arc::clone(bv.allocation()));
             }
         }
+        self.track_host_mirror_rw(c.allocation());
         let launch_index = self.storage.launches.len();
         let blas_idx = self.storage.cublaslt_ops.len();
         self.storage.cublaslt_ops.push(RecordedCublasLt {
@@ -1762,6 +1821,10 @@ impl KernelEncoder<CudaContext> for CommandBatch {
             if let Some(am) = amax_d {
                 self.keep_alive.push(Arc::clone(am.allocation()));
             }
+        }
+        self.track_host_mirror_rw(c.allocation());
+        if let Some(am) = amax_d {
+            self.track_host_mirror_rw(am.allocation());
         }
         let launch_index = self.storage.launches.len();
         self.storage.cublaslt_ops.push(RecordedCublasLt {

@@ -430,6 +430,11 @@ fn test_should_verify_optim_v2_zero_sync_and_resume_on_metal() -> Result<()> {
 #[cfg(feature = "cuda")]
 #[test]
 fn test_should_verify_optim_v2_zero_sync_and_resume_on_cuda() -> Result<()> {
-    let dev = Device::new(Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?))?;
+    let cuda = match tensa_cuda::CudaContext::with_ordinal(0) {
+        Ok(ctx) => ctx,
+        Err(tensa_core::BackendError::NoDevice) => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    let dev = Device::new(Arc::new(cuda))?;
     verify_all_optim_v2_contracts(&dev)
 }

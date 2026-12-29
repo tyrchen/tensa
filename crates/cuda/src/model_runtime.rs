@@ -12,7 +12,7 @@ use tensa_core::{Backend, CudaSourceBundle, ModelRuntime, Result};
 
 use crate::context::CudaContext;
 
-/// Managed-memory CUDA buffer with bounds-checked host read/write helpers.
+/// Host-accessible CUDA buffer with bounds-checked host read/write helpers.
 pub type SharedBuffer = tensa_core::SharedBuffer<CudaContext>;
 /// Bounds-validated borrowed view into a CUDA [`SharedBuffer`] or [`AtomicScratchArena`].
 pub type BufferSlice<'a> = tensa_core::BufferSlice<'a, CudaContext>;

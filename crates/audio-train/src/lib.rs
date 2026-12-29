@@ -22,6 +22,7 @@ pub mod cfm;
 pub mod data;
 pub mod disc;
 pub mod error;
+pub mod flywheel;
 pub mod param;
 pub mod spectral;
 pub mod utmos;
@@ -40,6 +41,11 @@ pub use cfm::{
 pub use data::{AudioExample, load_tcdat, write_wav_24k, write_wav_mono};
 pub use disc::{CombinedDisc, DiscWorkspace};
 pub use error::{AudioTrainError, Result};
+pub use flywheel::{
+    AudioRewardWeights, SynthesizedAsrCandidate, TtsRewardCandidate, TtsRewardFlywheelReport,
+    TtsRewardGroup, TtsSynthJobSpec, TtsToAsrConfig, TtsToAsrReport, build_asr_dataset_from_tts,
+    mine_tts_preference_dataset, plan_tts_synthesis_jobs, score_tts_candidate,
+};
 pub use param::{
     AdamWWorkspace, DeviceAdamWWorkspace, GpuParam, adamw_clip_step, read_f32_tensor,
     save_params_safetensors,

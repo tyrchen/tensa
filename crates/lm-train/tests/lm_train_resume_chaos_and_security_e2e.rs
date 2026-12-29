@@ -931,8 +931,12 @@ fn rc12_peft_export_1bit_flip_rejected_by_inference_engine_register_adapter() {
     let mut engine = CausalLmInferenceEngine::new(model, 64).unwrap();
     let err = engine.register_adapter("tampered", &peft_dir).unwrap_err();
     assert!(
-        matches!(err, LmTrainError::Weight { ref reason, .. } if reason.contains("BLAKE3")),
-        "expected BLAKE3 Weight error, got {err:?}"
+        matches!(
+            err,
+            LmTrainError::Weight { ref reason, .. }
+                if reason.contains("SHA-256") || reason.contains("BLAKE3")
+        ),
+        "expected SHA-256/BLAKE3 checksum Weight error, got {err:?}"
     );
 }
 
@@ -1002,10 +1006,16 @@ fn rc15_peft_corrupt_manifest_json_rejected_by_load_peft_and_infer() {
     ));
 
     let mut eng = CausalLmInferenceEngine::new(model, 64).unwrap();
-    assert!(matches!(
-        eng.register_adapter("bad_man", &peft_dir).unwrap_err(),
-        LmTrainError::Json(_)
-    ));
+    let reg_err = eng.register_adapter("bad_man", &peft_dir).unwrap_err();
+    assert!(
+        matches!(reg_err, LmTrainError::Json(_))
+            || matches!(
+                reg_err,
+                LmTrainError::Weight { ref name, ref reason }
+                    if name == "manifest.json" && reason.contains("SHA-256")
+            ),
+        "expected Json or manifest.json SHA-256 Weight error, got {reg_err:?}"
+    );
 }
 
 #[test]

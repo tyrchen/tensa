@@ -2,6 +2,19 @@
 
 IMPORTANT: Never enter plan mode automatically!!! Never enter plan mode automatically!!!
 
+## Architectural Vision (First Principles)
+
+`tensa` is **NOT** a Rust clone of PyTorch. PyTorch was born as an open-ended Python research framework whose structural flaw is the hard split between training stacks (PyTorch/TRL/Megatron), inference stacks (vLLM/SGLang/MLX/llama.cpp), and ad-hoc data scripts — causing dual-VRAM waste, format conversions, chat-template/tokenizer drift, and post-training quantization regressions.
+
+`tensa`'s structural moat is being a **single-binary, zero-PyTorch, all-modality Inference + Training Self-Evolving Engine** optimized for single-GPU workstations (Apple Silicon Metal & NVIDIA CUDA/Blackwell):
+
+$$\text{Model Quality} = f(\text{Data Flywheel Quality}, \; \text{Single-GPU Compute \& VRAM Efficiency}, \; \text{Zero-Drift Train-Serve Parity})$$
+
+1. **Inference Feeds Training (Closed-Loop Data Flywheel)**: Use `tensa`'s built-in inference engines (`causal_lm`, `guidance` constrained decoding, `embed` semantic dedup, `tts`, `asr`, `utmos`, `wespeaker`, `image`/`svg`) to synthesize verified SFT + DPO + GRPO + Eval datasets in-process with zero external API lock-in, and close the loop from `tensa serve` production traffic back into gated regression evals and hot-mounted adapters.
+2. **Unified Single-Process Compute**: Share base weights and KV caches across rollouts, teacher distillation, QAT, and fine-tuning; target hardware limits on Metal and CUDA (Tensor Cores, 1 MiB CCE/Distill, Group-STE QAT, FP8/NVFP4, Varlen Packing) so single-GPU training beats PyTorch end-to-end.
+3. **Cryptographic Train-Serve Parity & Task-Level Eval Gates**: Every trained artifact is sealed under `tensa.artifact/1` (SHA-256 + chat-template probe + tokenizer digest) and promoted only after passing deterministic task-level eval gates (JSON Schema, regex, code/tool execution, WER, UTMOS/speaker similarity, QAT accuracy retention).
+4. **Explicit Non-Goals (Anti-ROI Discipline)**: Never chase PyTorch's 2,000+ legacy ATen op tail or multi-node distributed Megatron/FSDP clusters; keep custom research loops outside Rust via the 7-primitive HTTP Trainer API and zero-PyTorch Python/TypeScript SDKs.
+
 ## Core Principles
 
 ### Completion Discipline

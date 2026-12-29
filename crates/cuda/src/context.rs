@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     fmt,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -21,7 +21,7 @@ use tensa_core::{
 
 use crate::{
     batch::{BatchStorage, CommandBatch},
-    buffer::{Allocation, CudaBuffer, CudaView},
+    buffer::{Allocation, CudaBuffer, CudaView, DirtyMirrorRegistry},
     cublaslt::CublasLtFp8,
     graph::{GraphCache, StepGraphPool},
     library,
@@ -252,15 +252,37 @@ impl PinnedStagingRing {
         data: &[u8],
         stream: sys::CUstream,
     ) -> Result<()> {
+        // SAFETY: `data.as_ptr()` is valid for `data.len()` readable bytes.
+        #[allow(unsafe_code)]
+        unsafe {
+            self.copy_htod_async_raw(dst_dev_ptr, data.as_ptr(), data.len(), stream)
+        }
+    }
+
+    /// Uploads `len_bytes` from `src` to `dst_dev_ptr` on `stream`, staging through the pinned
+    /// write-combined ring for transfers up to 32 MiB to avoid pageable-memory sync stalls.
+    ///
+    /// # Safety
+    ///
+    /// `src` must be valid for reading `len_bytes` contiguous bytes for the duration of this call,
+    /// `dst_dev_ptr` must be a live CUDA device range of at least `len_bytes` bytes, and `stream`
+    /// must belong to the bound CUDA context.
+    #[allow(unsafe_code)]
+    unsafe fn copy_htod_async_raw(
+        &mut self,
+        dst_dev_ptr: sys::CUdeviceptr,
+        src: *const u8,
+        len_bytes: usize,
+        stream: sys::CUstream,
+    ) -> Result<()> {
         let half_size = Self::RING_BYTES / 2;
-        if data.len() > half_size {
+        if len_bytes > half_size {
             // Rare giant startup upload (>32 MiB): issue direct pageable copy.
-            #[allow(unsafe_code)]
             unsafe {
                 sys::cuMemcpyHtoDAsync_v2(
                     dst_dev_ptr,
-                    data.as_ptr().cast::<std::ffi::c_void>(),
-                    data.len(),
+                    src.cast::<std::ffi::c_void>(),
+                    len_bytes,
                     stream,
                 )
             }
@@ -272,14 +294,13 @@ impl PinnedStagingRing {
         let cur_half = usize::from(self.cursor >= half_size);
         let half_end = (cur_half + 1) * half_size;
         let stream_changed = !self.last_stream.is_null() && self.last_stream != stream;
-        if stream_changed || self.cursor.saturating_add(data.len()) > half_end {
+        if stream_changed || self.cursor.saturating_add(len_bytes) > half_end {
             let rec_stream = if self.last_stream.is_null() {
                 stream
             } else {
                 self.last_stream
             };
             // SAFETY: `half_events[cur_half]` and `rec_stream` belong to this CUDA context.
-            #[allow(unsafe_code)]
             unsafe {
                 sys::cuEventRecord(self.half_events[cur_half], rec_stream)
                     .result()
@@ -290,7 +311,6 @@ impl PinnedStagingRing {
             self.half_armed[cur_half] = true;
             let next_half = cur_half ^ 1;
             if self.half_armed[next_half] {
-                #[allow(unsafe_code)]
                 unsafe {
                     sys::cuEventSynchronize(self.half_events[next_half])
                         .result()
@@ -305,15 +325,14 @@ impl PinnedStagingRing {
             self.cursor = next_half * half_size;
         }
         let off = self.cursor;
-        // SAFETY: `off + data.len() <= self.cap` and `next_half` has been synchronized.
-        #[allow(unsafe_code)]
+        // SAFETY: `off + len_bytes <= self.cap` and `next_half` has been synchronized.
         unsafe {
             let slot_ptr = self.ptr.add(off);
-            std::ptr::copy_nonoverlapping(data.as_ptr(), slot_ptr, data.len());
+            std::ptr::copy_nonoverlapping(src, slot_ptr, len_bytes);
             sys::cuMemcpyHtoDAsync_v2(
                 dst_dev_ptr,
                 slot_ptr.cast::<std::ffi::c_void>(),
-                data.len(),
+                len_bytes,
                 stream,
             )
             .result()
@@ -321,7 +340,7 @@ impl PinnedStagingRing {
                 BackendError::Execution(format!("cuMemcpyHtoDAsync(pinned) failed: {err}"))
             })?;
         }
-        self.cursor = (off + data.len()).next_multiple_of(64);
+        self.cursor = (off + len_bytes).next_multiple_of(64);
         self.last_stream = stream;
         Ok(())
     }
@@ -726,8 +745,10 @@ pub struct CudaContext {
     step_graphs: Mutex<StepGraphPool>,
     completion_events: Mutex<CompletionEventPool>,
     step_capturing: Arc<AtomicBool>,
+    step_capture_rw_mirrors: Arc<Mutex<Vec<Weak<Allocation>>>>,
     batch_pool: Arc<Mutex<Option<BatchStorage>>>,
     cublaslt: Arc<Mutex<Option<CublasLtFp8>>>,
+    dirty_mirrors: Arc<DirtyMirrorRegistry>,
     pinned_ring: Mutex<PinnedStagingRing>,
     sync_events: StreamSyncEvents,
     branch_streams: Arc<BranchStreams>,
@@ -767,8 +788,8 @@ impl CudaContext {
     /// # Errors
     ///
     /// Returns [`BackendError::NoDevice`] when the CUDA driver or NVRTC library is missing or the
-    /// device does not exist, and [`BackendError::CreationFailed`] when the device lacks
-    /// concurrent managed memory access (required by [`Placement::Host`]).
+    /// device does not exist, and [`BackendError::CreationFailed`] when the device cannot map
+    /// pinned host memory into the CUDA virtual address space.
     pub fn with_ordinal(ordinal: usize) -> Result<Self> {
         // SAFETY: probing for the shared libraries only attempts to `dlopen` them.
         #[allow(unsafe_code)]
@@ -789,10 +810,10 @@ impl CudaContext {
             ctx.disable_event_tracking();
         }
         let attr = |a| ctx.attribute(a).map_err(creation("cuDeviceGetAttribute"));
-        if attr(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS)? == 0 {
+        if attr(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY)? == 0 {
             return Err(BackendError::CreationFailed(
-                "device lacks concurrent managed memory access (requires Linux and Pascal or \
-                 newer)"
+                "device cannot map pinned host memory into CUDA address space \
+                 (CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY == 0)"
                     .to_owned(),
             ));
         }
@@ -857,8 +878,10 @@ impl CudaContext {
             step_graphs: Mutex::new(StepGraphPool::new(Arc::clone(&ctx))),
             completion_events: Mutex::new(CompletionEventPool::new(Arc::clone(&ctx))),
             step_capturing: Arc::new(AtomicBool::new(false)),
+            step_capture_rw_mirrors: Arc::new(Mutex::new(Vec::new())),
             batch_pool: Arc::new(Mutex::new(None)),
             cublaslt: Arc::new(Mutex::new(None)),
+            dirty_mirrors: Arc::new(DirtyMirrorRegistry::new()),
             pinned_ring,
             sync_events,
             branch_streams,
@@ -970,6 +993,8 @@ impl CudaContext {
         self.ctx
             .bind_to_thread()
             .map_err(|e| BackendError::Execution(format!("cuCtxSetCurrent failed: {e}")))?;
+        self.dirty_mirrors
+            .flush_all(self.stream.cu_stream(), None)?;
 
         let mut guard = self
             .cublaslt
@@ -996,6 +1021,7 @@ impl CudaContext {
             n,
             k,
         )?;
+        out_bf16.allocation().mark_device_dirty();
         Ok(true)
     }
 
@@ -1073,6 +1099,8 @@ impl CudaContext {
         self.ctx
             .bind_to_thread()
             .map_err(|e| BackendError::Execution(format!("cuCtxSetCurrent failed: {e}")))?;
+        self.dirty_mirrors
+            .flush_all(self.stream.cu_stream(), None)?;
 
         let mut guard = self
             .cublaslt
@@ -1097,6 +1125,7 @@ impl CudaContext {
             n,
             k,
         )?;
+        out_bf16.allocation().mark_device_dirty();
         Ok(true)
     }
 
@@ -1123,6 +1152,8 @@ impl CudaContext {
         self.ctx
             .bind_to_thread()
             .map_err(|e| BackendError::Execution(format!("cuCtxSetCurrent failed: {e}")))?;
+        self.dirty_mirrors
+            .flush_all(self.stream.cu_stream(), None)?;
         let mut guard = self
             .cublaslt
             .lock()
@@ -1148,6 +1179,7 @@ impl CudaContext {
             desc,
             self.allow_tf32,
         )?;
+        c.allocation().mark_device_dirty();
         Ok(true)
     }
 
@@ -1231,19 +1263,27 @@ impl CudaContext {
                 .bind_to_thread()
                 .map_err(|e| BackendError::Execution(format!("cuCtxSetCurrent failed: {e}")))?;
             let dst_ptr = buf.slice(byte_offset, data.len())?.device_ptr();
-            // SAFETY: `dst_ptr` is bounds-checked within `buf`; `data` is valid for `data.len()`
-            // bytes; `transfer_stream` belongs to this bound CUDA context.
-            #[allow(unsafe_code)]
-            unsafe {
-                sys::cuMemcpyHtoDAsync_v2(
-                    dst_ptr,
-                    data.as_ptr().cast(),
-                    data.len(),
-                    self.transfer_stream.cu_stream(),
-                )
-            }
-            .result()
-            .map_err(|e| BackendError::Execution(format!("cuMemcpyHtoDAsync_v2 failed: {e}")))?;
+            let full_overwrite =
+                buf.offset() == 0 && byte_offset == 0 && data.len() == buf.allocation().len_bytes();
+            let xfer_stream = self.transfer_stream.cu_stream();
+            buf.allocation()
+                .prepare_device_write(xfer_stream, full_overwrite, || {
+                    // SAFETY: `dst_ptr` is bounds-checked within `buf`; `data` is valid for
+                    // `data.len()` bytes; `xfer_stream` belongs to this bound CUDA context.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        sys::cuMemcpyHtoDAsync_v2(
+                            dst_ptr,
+                            data.as_ptr().cast(),
+                            data.len(),
+                            xfer_stream,
+                        )
+                    }
+                    .result()
+                    .map_err(|e| {
+                        BackendError::Execution(format!("cuMemcpyHtoDAsync_v2 failed: {e}"))
+                    })
+                })?;
         }
         self.record_transfer_event()
     }
@@ -1296,16 +1336,13 @@ impl CudaContext {
             self.ctx
                 .bind_to_thread()
                 .map_err(|e| BackendError::Execution(format!("cuCtxSetCurrent failed: {e}")))?;
+            let xfer_stream = self.transfer_stream.cu_stream();
+            buf.allocation().flush_host_to_device(xfer_stream)?;
             // SAFETY: `src_ptr` is bounds-checked within `buf`; `dst` is valid for `dst.len()`
-            // writable bytes; `transfer_stream` belongs to this bound CUDA context.
+            // writable bytes; `xfer_stream` belongs to this bound CUDA context.
             #[allow(unsafe_code)]
             unsafe {
-                sys::cuMemcpyDtoHAsync_v2(
-                    dst.as_mut_ptr().cast(),
-                    src_ptr,
-                    dst.len(),
-                    self.transfer_stream.cu_stream(),
-                )
+                sys::cuMemcpyDtoHAsync_v2(dst.as_mut_ptr().cast(), src_ptr, dst.len(), xfer_stream)
             }
             .result()
             .map_err(|e| BackendError::Execution(format!("cuMemcpyDtoHAsync_v2 failed: {e}")))?;
@@ -1338,39 +1375,15 @@ impl CudaContext {
                 ),
             });
         }
-        if buf.allocation().placement() == Placement::Host {
-            let bytes = buf.as_bytes()?;
-            let Some(slot) = bytes.get(byte_offset..end) else {
-                return Err(BackendError::InvalidArgs {
+        let abs_offset =
+            buf.offset()
+                .checked_add(byte_offset)
+                .ok_or_else(|| BackendError::InvalidArgs {
                     kernel: caller,
-                    reason: format!("range {byte_offset}..{end} out of bounds"),
-                });
-            };
-            record_d2h_sync(dst.len(), caller)?;
-            dst.copy_from_slice(slot);
-            return Ok(());
-        }
-        let ptr = buf
-            .view()
-            .device_ptr()
-            .checked_add(byte_offset as u64)
-            .ok_or_else(|| BackendError::InvalidArgs {
-                kernel: caller,
-                reason: "device pointer offset overflow".to_owned(),
-            })?;
+                    reason: "buffer offset overflow".to_owned(),
+                })?;
         record_d2h_sync(dst.len(), caller)?;
-        self.ctx
-            .bind_to_thread()
-            .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
-        // SAFETY: `buf` owns a live device allocation covering `byte_offset..end`, caller has
-        // synchronized prior GPU writes, and `dst` is a valid writable host slice of `dst.len()`.
-        #[allow(unsafe_code)]
-        unsafe {
-            sys::cuMemcpyDtoH_v2(dst.as_mut_ptr().cast::<std::ffi::c_void>(), ptr, dst.len())
-        }
-        .result()
-        .map_err(|err| BackendError::Execution(format!("cuMemcpyDtoH failed: {err}")))?;
-        Ok(())
+        buf.allocation().read_bytes_at(abs_offset, dst)
     }
 
     /// Blocks until all in-flight asynchronous transfers on `transfer_stream` finish.
@@ -1540,7 +1553,9 @@ impl Backend for CudaContext {
         let async_stream = self.async_mem_pool.then_some(&self.stream);
         let alloc = Allocation::new(
             &self.ctx,
+            &self.stream,
             async_stream,
+            &self.dirty_mirrors,
             len_bytes,
             placement,
             &self.allocated,
@@ -1550,27 +1565,30 @@ impl Backend for CudaContext {
 
     fn alloc_zeroed_buffer(&self, len_bytes: usize, placement: Placement) -> Result<CudaBuffer> {
         let mut buf = self.alloc_buffer(len_bytes, placement)?;
-        if buf.allocation().len_bytes() > 0 {
-            if placement == Placement::Host {
+        if buf.len_bytes() > 0 {
+            if buf.allocation().is_pinned_mapped_host() {
                 buf.as_mut_bytes()?.fill(0);
             } else {
                 self.ctx.bind_to_thread().map_err(|err| {
                     BackendError::Allocation(format!("cuCtxSetCurrent failed: {err}"))
                 })?;
-                // SAFETY: `buf.allocation()` is a live device allocation of `len_bytes` bytes; the
-                // context is bound and `self.stream` is valid.
-                #[allow(unsafe_code)]
-                unsafe {
-                    sys::cuMemsetD8Async(
-                        buf.allocation().ptr(),
-                        0,
-                        buf.allocation().len_bytes(),
-                        self.stream.cu_stream(),
-                    )
-                }
-                .result()
-                .map_err(|err| {
-                    BackendError::Allocation(format!("cuMemsetD8Async failed: {err}"))
+                let stream = self.stream.cu_stream();
+                buf.allocation().prepare_device_write(stream, true, || {
+                    // SAFETY: `buf.allocation()` is a live device HBM allocation of
+                    // `buf.allocation().len_bytes()` bytes; context is bound and `stream` is valid.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        sys::cuMemsetD8Async(
+                            buf.allocation().ptr(),
+                            0,
+                            buf.allocation().len_bytes(),
+                            stream,
+                        )
+                    }
+                    .result()
+                    .map_err(|err| {
+                        BackendError::Allocation(format!("cuMemsetD8Async failed: {err}"))
+                    })
                 })?;
             }
         }
@@ -1580,25 +1598,31 @@ impl Backend for CudaContext {
     fn buffer_from_slice<T: Copy>(&self, data: &[T]) -> Result<CudaBuffer> {
         let len_bytes = size_of_val(data);
         let mut buf = self.alloc_buffer(len_bytes, Placement::Host)?;
-        buf.write_slice(data)?;
-        if len_bytes > 4096 && self.ctx.bind_to_thread().is_ok() {
-            let device = sys::CUmemLocation {
-                type_: sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
-                id: i32::try_from(self.ctx.ordinal()).unwrap_or(0),
-            };
-            // SAFETY: `buf.allocation()` is a live managed allocation on this bound CUDA context;
-            // asynchronous prefetch bulk-DMAs CPU-initialized pages to HBM on `self.stream` so
-            // subsequent kernels avoid per-page UVM faults.
+        if len_bytes == 0 {
+            return Ok(buf);
+        }
+        if buf.allocation().is_pinned_mapped_host() {
+            buf.write_slice(data)?;
+            return Ok(buf);
+        }
+        // Tier 2 (> 64 B): upload directly into HBM via the pinned staging ring without eagerly
+        // allocating a host mirror (marks `dev_dirty = true`, `host_dirty = false`).
+        self.ctx
+            .bind_to_thread()
+            .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
+        let stream = self.stream.cu_stream();
+        let dst_ptr = buf.view().device_ptr();
+        buf.allocation().prepare_device_write(stream, true, || {
+            let mut ring = self.pinned_ring.lock().map_err(|_| {
+                BackendError::Execution("pinned staging ring mutex poisoned".to_owned())
+            })?;
+            // SAFETY: `data.as_ptr()` is valid for reading `len_bytes` bytes; `dst_ptr` owns
+            // `len_bytes` bytes in HBM; `stream` belongs to this bound CUDA context.
             #[allow(unsafe_code)]
             unsafe {
-                let _ = result::mem_prefetch_async(
-                    buf.allocation().ptr(),
-                    buf.allocation().len_bytes(),
-                    device,
-                    self.stream.cu_stream(),
-                );
+                ring.copy_htod_async_raw(dst_ptr, data.as_ptr().cast::<u8>(), len_bytes, stream)
             }
-        }
+        })?;
         Ok(buf)
     }
 
@@ -1622,27 +1646,27 @@ impl Backend for CudaContext {
                 ),
             });
         }
-        if buf.allocation().placement() == Placement::Host {
+        if buf.allocation().is_pinned_mapped_host() {
             return buf.write_slice(data);
         }
         self.ctx
             .bind_to_thread()
             .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
         let ptr = buf.view().device_ptr();
-        // SAFETY: `buf` owns a live device range of at least `len_bytes`; `data` is a valid host
-        // slice of `len_bytes` bytes; CUDA copies pageable host memory into its staging buffer
-        // before `cuMemcpyHtoDAsync` returns, while ordering the device write on `self.stream`.
-        #[allow(unsafe_code)]
-        unsafe {
-            sys::cuMemcpyHtoDAsync_v2(
-                ptr,
-                data.as_ptr().cast::<std::ffi::c_void>(),
-                len_bytes,
-                self.stream.cu_stream(),
-            )
-        }
-        .result()
-        .map_err(|err| BackendError::Execution(format!("cuMemcpyHtoDAsync failed: {err}")))?;
+        let stream = self.stream.cu_stream();
+        let full_overwrite = buf.offset() == 0 && len_bytes == buf.allocation().len_bytes();
+        buf.allocation()
+            .prepare_device_write(stream, full_overwrite, || {
+                let mut ring = self.pinned_ring.lock().map_err(|_| {
+                    BackendError::Execution("pinned staging ring mutex poisoned".to_owned())
+                })?;
+                // SAFETY: `buf` owns a live device range of at least `len_bytes`; `data` is a
+                // valid host slice of `len_bytes` bytes; `stream` belongs to this bound context.
+                #[allow(unsafe_code)]
+                unsafe {
+                    ring.copy_htod_async_raw(ptr, data.as_ptr().cast::<u8>(), len_bytes, stream)
+                }
+            })?;
         Ok(())
     }
 
@@ -1670,7 +1694,7 @@ impl Backend for CudaContext {
                 ),
             });
         }
-        if buf.allocation().placement() == Placement::Host {
+        if buf.allocation().is_pinned_mapped_host() {
             let bytes = buf.as_mut_bytes()?;
             let Some(slot) = bytes.get_mut(byte_offset..end) else {
                 return Err(BackendError::InvalidArgs {
@@ -1692,12 +1716,19 @@ impl Backend for CudaContext {
                 kernel: "CudaContext::write_device_bytes_at",
                 reason: "device pointer offset overflow".to_owned(),
             })?;
-        // Copy through the page-locked write-combined staging ring so `cuMemcpyHtoDAsync_v2`
-        // returns immediately without Linux pageable-memory synchronization stalls.
-        let mut ring = self.pinned_ring.lock().map_err(|_| {
-            BackendError::Execution("pinned staging ring mutex poisoned".to_owned())
-        })?;
-        ring.copy_htod_async(ptr, data, self.stream.cu_stream())?;
+        let stream = self.stream.cu_stream();
+        let full_overwrite =
+            buf.offset() == 0 && byte_offset == 0 && data.len() == buf.allocation().len_bytes();
+        buf.allocation()
+            .prepare_device_write(stream, full_overwrite, || {
+                // Copy through the page-locked write-combined staging ring so
+                // `cuMemcpyHtoDAsync_v2` returns immediately without Linux pageable-memory sync
+                // stalls.
+                let mut ring = self.pinned_ring.lock().map_err(|_| {
+                    BackendError::Execution("pinned staging ring mutex poisoned".to_owned())
+                })?;
+                ring.copy_htod_async(ptr, data, stream)
+            })?;
         Ok(())
     }
 
@@ -1725,7 +1756,7 @@ impl Backend for CudaContext {
                 ),
             });
         }
-        if buf.allocation().placement() == Placement::Host {
+        if buf.allocation().is_pinned_mapped_host() {
             let bytes = buf.as_mut_bytes()?;
             let Some(slot) = bytes.get_mut(byte_offset..end) else {
                 return Err(BackendError::InvalidArgs {
@@ -1747,10 +1778,16 @@ impl Backend for CudaContext {
                 kernel: "CudaContext::write_device_bytes_async",
                 reason: "device pointer offset overflow".to_owned(),
             })?;
-        let mut ring = self.pinned_ring.lock().map_err(|_| {
-            BackendError::Execution("pinned staging ring mutex poisoned".to_owned())
-        })?;
-        ring.copy_htod_async(ptr, data, self.transfer_stream.cu_stream())?;
+        let xfer_stream = self.transfer_stream.cu_stream();
+        let full_overwrite =
+            buf.offset() == 0 && byte_offset == 0 && data.len() == buf.allocation().len_bytes();
+        buf.allocation()
+            .prepare_device_write(xfer_stream, full_overwrite, || {
+                let mut ring = self.pinned_ring.lock().map_err(|_| {
+                    BackendError::Execution("pinned staging ring mutex poisoned".to_owned())
+                })?;
+                ring.copy_htod_async(ptr, data, xfer_stream)
+            })?;
         Ok(())
     }
 
@@ -1921,7 +1958,7 @@ impl Backend for CudaContext {
                 ),
             });
         }
-        if buf.allocation().placement() == Placement::Host {
+        if buf.allocation().is_pinned_mapped_host() {
             let bytes = buf.as_mut_bytes()?;
             let Some(slot) = bytes.get_mut(byte_offset..end) else {
                 return Err(BackendError::InvalidArgs {
@@ -1946,23 +1983,29 @@ impl Backend for CudaContext {
         self.ctx
             .bind_to_thread()
             .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
-        // SAFETY: `cuda_pinned` is page-locked (`CU_MEMHOSTALLOC_PORTABLE`) and valid for
-        // `slice.len()` bytes; `ptr` is bounds-checked within `buf`; we record a completion fence
-        // into `cuda_pinned` immediately after launch so `as_mut_bytes` / `Drop` cannot race with
-        // in-flight H2D DMA.
-        #[allow(unsafe_code)]
-        unsafe {
-            sys::cuMemcpyHtoDAsync_v2(
-                ptr,
-                slice.as_ptr().cast::<std::ffi::c_void>(),
-                slice.len(),
-                self.transfer_stream.cu_stream(),
-            )
-        }
-        .result()
-        .map_err(|err| {
-            BackendError::Execution(format!("cuMemcpyHtoDAsync_v2(pinned) failed: {err}"))
-        })?;
+        let xfer_stream = self.transfer_stream.cu_stream();
+        let full_overwrite =
+            buf.offset() == 0 && byte_offset == 0 && slice.len() == buf.allocation().len_bytes();
+        buf.allocation()
+            .prepare_device_write(xfer_stream, full_overwrite, || {
+                // SAFETY: `cuda_pinned` is page-locked (`CU_MEMHOSTALLOC_PORTABLE`) and valid for
+                // `slice.len()` bytes; `ptr` is bounds-checked within `buf`; we record a completion
+                // fence into `cuda_pinned` immediately after launch so `as_mut_bytes` / `Drop`
+                // cannot race with in-flight H2D DMA.
+                #[allow(unsafe_code)]
+                unsafe {
+                    sys::cuMemcpyHtoDAsync_v2(
+                        ptr,
+                        slice.as_ptr().cast::<std::ffi::c_void>(),
+                        slice.len(),
+                        xfer_stream,
+                    )
+                }
+                .result()
+                .map_err(|err| {
+                    BackendError::Execution(format!("cuMemcpyHtoDAsync_v2(pinned) failed: {err}"))
+                })
+            })?;
         let fence = self.record_transfer_event()?;
         cuda_pinned.record_in_flight_h2d(fence)?;
         Ok(())
@@ -1981,7 +2024,7 @@ impl Backend for CudaContext {
         if slice.is_empty() {
             return Ok(());
         }
-        if buf.allocation().placement() == Placement::Host || !is_pinned {
+        if buf.allocation().is_pinned_mapped_host() || !is_pinned {
             return self.read_device_bytes_sync_checked(
                 buf,
                 byte_offset,
@@ -2011,27 +2054,26 @@ impl Backend for CudaContext {
             .ok_or_else(|| BackendError::Allocation("u32 buffer byte size overflow".to_owned()))?;
         let mut buf = self.alloc_buffer(len_bytes, placement)?;
         if count > 0 {
-            if placement == Placement::Host {
-                let data = vec![value; count];
-                buf.write_slice(&data)?;
+            if buf.allocation().is_pinned_mapped_host() {
+                let pattern = value.to_ne_bytes();
+                let bytes = buf.as_mut_bytes()?;
+                for chunk in bytes.as_chunks_mut::<4>().0 {
+                    chunk.copy_from_slice(&pattern);
+                }
             } else {
                 self.ctx.bind_to_thread().map_err(|err| {
                     BackendError::Allocation(format!("cuCtxSetCurrent failed: {err}"))
                 })?;
-                // SAFETY: `buf.allocation()` is a live 4-byte-aligned device allocation of at
-                // least `count * 4` bytes; the context is bound and `self.stream` is valid.
-                #[allow(unsafe_code)]
-                unsafe {
-                    sys::cuMemsetD32Async(
-                        buf.allocation().ptr(),
-                        value,
-                        count,
-                        self.stream.cu_stream(),
-                    )
-                }
-                .result()
-                .map_err(|err| {
-                    BackendError::Allocation(format!("cuMemsetD32Async failed: {err}"))
+                let stream = self.stream.cu_stream();
+                buf.allocation().prepare_device_write(stream, true, || {
+                    // SAFETY: `buf.allocation()` is a live 4-byte-aligned device HBM allocation of
+                    // at least `count * 4` bytes; context is bound and `stream` is valid.
+                    #[allow(unsafe_code)]
+                    unsafe { sys::cuMemsetD32Async(buf.allocation().ptr(), value, count, stream) }
+                        .result()
+                        .map_err(|err| {
+                            BackendError::Allocation(format!("cuMemsetD32Async failed: {err}"))
+                        })
                 })?;
             }
         }
@@ -2043,7 +2085,7 @@ impl Backend for CudaContext {
         if len_bytes == 0 {
             return Ok(());
         }
-        if buf.allocation().placement() == Placement::Host {
+        if buf.allocation().is_pinned_mapped_host() {
             buf.as_mut_bytes()?.fill(0);
             return Ok(());
         }
@@ -2051,12 +2093,19 @@ impl Backend for CudaContext {
             .bind_to_thread()
             .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
         let ptr = buf.view().device_ptr();
-        // SAFETY: `buf` owns a live device range `[ptr, ptr + len_bytes)`; context is bound and
-        // `self.stream` is valid.
-        #[allow(unsafe_code)]
-        unsafe { sys::cuMemsetD8Async(ptr, 0, len_bytes, self.stream.cu_stream()) }
-            .result()
-            .map_err(|err| BackendError::Execution(format!("cuMemsetD8Async failed: {err}")))?;
+        let stream = self.stream.cu_stream();
+        let full_overwrite = buf.offset() == 0 && len_bytes == buf.allocation().len_bytes();
+        buf.allocation()
+            .prepare_device_write(stream, full_overwrite, || {
+                // SAFETY: `buf` owns a live device range `[ptr, ptr + len_bytes)`; context is
+                // bound and `stream` is valid.
+                #[allow(unsafe_code)]
+                unsafe { sys::cuMemsetD8Async(ptr, 0, len_bytes, stream) }
+                    .result()
+                    .map_err(|err| {
+                        BackendError::Execution(format!("cuMemsetD8Async failed: {err}"))
+                    })
+            })?;
         Ok(())
     }
 
@@ -2065,7 +2114,7 @@ impl Backend for CudaContext {
         if count == 0 {
             return Ok(());
         }
-        if buf.allocation().placement() == Placement::Host {
+        if buf.allocation().is_pinned_mapped_host() {
             let pattern = value.to_ne_bytes();
             let bytes = buf.as_mut_bytes()?;
             for chunk in bytes.as_chunks_mut::<4>().0 {
@@ -2077,12 +2126,19 @@ impl Backend for CudaContext {
             .bind_to_thread()
             .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
         let ptr = buf.view().device_ptr();
-        // SAFETY: `buf` owns a live 4-byte-aligned device range of at least `count * 4` bytes;
-        // context is bound and `self.stream` is valid.
-        #[allow(unsafe_code)]
-        unsafe { sys::cuMemsetD32Async(ptr, value, count, self.stream.cu_stream()) }
-            .result()
-            .map_err(|err| BackendError::Execution(format!("cuMemsetD32Async failed: {err}")))?;
+        let stream = self.stream.cu_stream();
+        let full_overwrite = buf.offset() == 0 && count * 4 == buf.allocation().len_bytes();
+        buf.allocation()
+            .prepare_device_write(stream, full_overwrite, || {
+                // SAFETY: `buf` owns a live 4-byte-aligned device range of at least `count * 4`
+                // bytes; context is bound and `stream` is valid.
+                #[allow(unsafe_code)]
+                unsafe { sys::cuMemsetD32Async(ptr, value, count, stream) }
+                    .result()
+                    .map_err(|err| {
+                        BackendError::Execution(format!("cuMemsetD32Async failed: {err}"))
+                    })
+            })?;
         Ok(())
     }
 
@@ -2092,8 +2148,10 @@ impl Backend for CudaContext {
             Arc::clone(&self.branch_streams),
             Arc::clone(&self.graphs),
             Arc::clone(&self.step_capturing),
+            Arc::clone(&self.step_capture_rw_mirrors),
             Arc::clone(&self.batch_pool),
             Arc::clone(&self.cublaslt),
+            Arc::clone(&self.dirty_mirrors),
             self.compute_capability,
             self.cublaslt_enabled,
             self.allow_tf32,
@@ -2106,10 +2164,18 @@ impl Backend for CudaContext {
     }
 
     fn begin_step_graph_capture(&self) -> Result<()> {
+        // Flush any CPU-dirtied Tier 2 host mirrors before entering CUDA stream capture so HtoD
+        // syncs stay outside the captured whole-step graph.
+        self.dirty_mirrors
+            .flush_all(self.stream.cu_stream(), None)?;
         let mut pool = self
             .step_graphs
             .lock()
             .map_err(|_| BackendError::Execution("step_graphs mutex poisoned".to_owned()))?;
+        self.step_capture_rw_mirrors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         pool.begin_capture(self.stream.cu_stream())?;
         self.step_capturing.store(true, Ordering::Release);
         Ok(())
@@ -2120,7 +2186,13 @@ impl Backend for CudaContext {
             .step_graphs
             .lock()
             .map_err(|_| BackendError::Execution("step_graphs mutex poisoned".to_owned()))?;
-        let res = pool.end_capture(self.stream.cu_stream());
+        let rw_mirrors = std::mem::take(
+            &mut *self
+                .step_capture_rw_mirrors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let res = pool.end_capture(self.stream.cu_stream(), rw_mirrors);
         // Clear `step_capturing` ONLY after `cuStreamEndCapture` completes while still holding the
         // `step_graphs` lock so concurrent batches cannot race into nested capture.
         self.step_capturing.store(false, Ordering::Release);
@@ -2130,6 +2202,10 @@ impl Backend for CudaContext {
     fn abort_step_graph_capture(&self) {
         if let Ok(mut pool) = self.step_graphs.lock() {
             pool.abort_capture(self.stream.cu_stream());
+            self.step_capture_rw_mirrors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
             self.step_capturing.store(false, Ordering::Release);
         } else {
             self.step_capturing.store(false, Ordering::Release);
@@ -2137,6 +2213,10 @@ impl Backend for CudaContext {
     }
 
     fn replay_step_graph(&self, handle: u64) -> Result<()> {
+        // Flush any CPU writes made to Tier 2 `Placement::Host` buffers since the previous replay
+        // before launching the whole-step executable graph.
+        self.dirty_mirrors
+            .flush_all(self.stream.cu_stream(), None)?;
         let pool = self
             .step_graphs
             .lock()
@@ -2216,10 +2296,7 @@ impl Backend for CudaContext {
         self.ctx
             .bind_to_thread()
             .map_err(creation("cuCtxSetCurrent"))?;
-        let device = sys::CUmemLocation {
-            type_: sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
-            id: i32::try_from(self.ctx.ordinal()).unwrap_or(0),
-        };
+        let stream = self.stream.cu_stream();
         let mut seen: Vec<sys::CUdeviceptr> = Vec::with_capacity(buffers.len());
         let mut allocated_bytes = 0_u64;
         for buf in buffers {
@@ -2232,26 +2309,10 @@ impl Backend for CudaContext {
             if alloc.placement() != Placement::Host {
                 continue;
             }
-            // SAFETY: `ptr`/`len_bytes` describe one live managed allocation; the stream belongs
-            // to this context.
-            #[allow(unsafe_code)]
-            unsafe {
-                result::mem_advise(
-                    alloc.ptr(),
-                    alloc.len_bytes(),
-                    sys::CUmem_advise::CU_MEM_ADVISE_SET_PREFERRED_LOCATION,
-                    device,
-                )
-                .and_then(|()| {
-                    result::mem_prefetch_async(
-                        alloc.ptr(),
-                        alloc.len_bytes(),
-                        device,
-                        self.stream.cu_stream(),
-                    )
-                })
-            }
-            .map_err(creation("cuMemPrefetchAsync"))?;
+            // Tier 2 (> 64 B) allocations already reside in device HBM; flush any CPU-initialized
+            // bytes (e.g. safetensors weight loads) into HBM now. Tier 1 (<= 64 B) pinned mapped
+            // buffers are already host/device coherent and no-op here.
+            alloc.flush_host_to_device(stream)?;
         }
         self.stream
             .synchronize()
