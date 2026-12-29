@@ -1120,7 +1120,7 @@ impl<B: Backend> SharedNvfpOps<B> {
             enc.set_buffer(3, out)?;
             enc.set_bytes(4, &params)?;
             return enc
-                .dispatch_threadgroups((w.out_dim.div_ceil(128), m.div_ceil(64), 1), (256, 1, 1));
+                .dispatch_threadgroups((w.out_dim.div_ceil(128), m.div_ceil(64), 1), (128, 1, 1));
         }
         if w.out_dim >= 3_712
             && let Some(kern) = if out_f32 {

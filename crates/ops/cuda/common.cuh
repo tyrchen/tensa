@@ -1145,9 +1145,11 @@ __device__ __forceinline__ void tensa_mma_warp_k32_4x4_bf16(
     }
 }
 
-// Epilogue multiplier compensating Marlin BF16 shift-dequant (`E2M1 * 2^-126`) x fast scale
-// (`UE4M3 * 2^104`) = `E2M1 * UE4M3 * 2^-22` -> exact `2^22 = 4194304.0f`!
+// Epilogue multipliers compensating Marlin shift-dequant x fast 1-byte scale:
+//   - BF16 path (`E2M1 * 2^-126` x `UE4M3 * 2^104` = `2^-22`): `2^22 = 4194304.0f`
+//   - SM80 FP16 path (`E2M1 * 2^-14` x `UE4M3 * 2^7` = `2^-7`): `2^7 = 128.0f`
 static constexpr float TENSA_NVFP4_MARLIN_BIAS_SCALE = 4194304.0f;
+static constexpr float TENSA_NVFP4_MARLIN_FP16_BIAS_SCALE = 128.0f;
 
 // Decodes two 1-byte Marlin fast-scales placed in high bytes `[15:8]` and `[31:24]` into
 // two packed BF16 values equal to `ue4m3 * 2^104` in 3 single-cycle INT instructions.
@@ -1156,11 +1158,37 @@ __device__ __forceinline__ uint tensa_marlin_sc2_to_bf16x2(uint s_hi_bytes) {
     return (m - (m >> 3)) | ((s_hi_bytes & 0x7F007F00u) >> 4);
 }
 
+// Decodes the exact same two 1-byte Marlin fast-scales into packed FP16x2 equal to `ue4m3 * 2^7`
+// (`e5 = e4 + 15 in 15..30`, `m10 = m3 << 7`, zero inter-lane borrow/carry, 5 INT ops).
+__device__ __forceinline__ uint tensa_marlin_sc2_to_f16x2(uint s_hi_bytes) {
+    const uint m = s_hi_bytes & 0x80008000u;
+    return ((m >> 1) - (m >> 5)) + ((s_hi_bytes & 0x7F007F00u) >> 1);
+}
+
+// SM80 zero-XU Marlin FP16 shift-dequant: 8 E2M1 weights -> 4x FP16x2 scaled by `ue4m3 * 2^7`
+// (`E2M1 * UE4M3 * 2^-7`, 100% bit-exact, 15 INT+FP16x2 ops total, ZERO FP32, ZERO XU!).
+__device__ __forceinline__ void tensa_marlin_dequant8_f16(
+    uint q,
+    uint sc_f16x2,
+    uint (&b_k0)[2],
+    uint (&b_k1)[2]
+) {
+    const uint sc0 = __byte_perm(sc_f16x2, sc_f16x2, 0x1010);
+    const uint sc1 = __byte_perm(sc_f16x2, sc_f16x2, 0x3232);
+    const uint r0 = (q & 0x80008000u) | ((q & 0x70007000u) >> 3); q <<= 4;
+    const uint r1 = (q & 0x80008000u) | ((q & 0x70007000u) >> 3); q <<= 4;
+    const uint r2 = (q & 0x80008000u) | ((q & 0x70007000u) >> 3); q <<= 4;
+    const uint r3 = (q & 0x80008000u) | ((q & 0x70007000u) >> 3);
+    b_k0[0] = tensa_mul_f16x2(r0, sc0);
+    b_k0[1] = tensa_mul_f16x2(r1, sc0);
+    b_k1[0] = tensa_mul_f16x2(r2, sc1);
+    b_k1[1] = tensa_mul_f16x2(r3, sc1);
+}
+
 // Dequantizes 8 Marlin-packed E2M1 weights (`q`: 4 pairs at `[31:28,15:12]` shifting `<< 4`)
 // scaled by `sc_bf01` (`bf16x2(s0*2^104, s1*2^104)`) directly into `b_k0[2]` & `b_k1[2]` (`bf16x2`):
 //   - SM90+: native `mul.rn.bf16x2` (17 single-cycle ops total / 8 weights)
-//   - SM80:  parallel INT + FP32 FMUL + XU `cvt.rn.bf16x2.f32` (3x fewer INT/FP16 ops than R38,
-//            100% hidden behind 512 TC cycles in 64x128 and unlocks 1,350 GB/s HBM in B=4/8/16!).
+//   - SM80:  parallel INT + FP32 FMUL + XU `cvt.rn.bf16x2.f32`.
 __device__ __forceinline__ void tensa_marlin_dequant8_bf16(
     uint q,
     uint sc_bf01,
@@ -1193,8 +1221,8 @@ __device__ __forceinline__ void tensa_marlin_dequant8_bf16(
 }
 
 // Marlin tile-repacked NVFP4 (`[N/16, K/64, 32] x uint4` + `[N/16, K/64, 8] x uint2`)
-// direct shift-dequant BF16 Tensor Core warp MMA for `MI*16 x 16 x 64`.
-template <uint MI>
+// direct shift-dequant TC warp MMA for `MI*16 x 16 x 64` (BF16 or SM80 zero-XU FP16).
+template <uint MI, bool USE_FP16 = false>
 __device__ __forceinline__ void tensa_nvfp4_marlin_mma_k64_n16_bf16(
     const uint4* sA_k0,
     const uint4* sA_k1,
@@ -1209,41 +1237,106 @@ __device__ __forceinline__ void tensa_nvfp4_marlin_mma_k64_n16_bf16(
     const uint a_row_off = lane8 + ((mat & 1u) << 3);
     const uint a_c4_off  = mat >> 1;
 
-    const uint s0_01 = tensa_marlin_sc2_to_bf16x2(__byte_perm(sc.x, 0u, 0x1404));
-    const uint s0_23 = tensa_marlin_sc2_to_bf16x2(__byte_perm(sc.x, 0u, 0x3424));
-    const uint s1_01 = tensa_marlin_sc2_to_bf16x2(__byte_perm(sc.y, 0u, 0x1404));
-    const uint s1_23 = tensa_marlin_sc2_to_bf16x2(__byte_perm(sc.y, 0u, 0x3424));
+    auto mma_op = [](float (&d)[4], const uint (&a)[4], const uint (&b)[2]) {
+        if constexpr (USE_FP16) tensa_mma_m16n8k16_f16(d, a, b, d);
+        else tensa_mma_m16n8k16_bf16(d, a, b, d);
+    };
+    auto deq_op = [](uint qq, uint s_hi, uint (&bk0)[2], uint (&bk1)[2]) {
+        if constexpr (USE_FP16) tensa_marlin_dequant8_f16(qq, tensa_marlin_sc2_to_f16x2(s_hi), bk0, bk1);
+        else tensa_marlin_dequant8_bf16(qq, tensa_marlin_sc2_to_bf16x2(s_hi), bk0, bk1);
+    };
 
     {
         uint b0_k0[2], b0_k1[2], b1_k0[2], b1_k1[2];
-        tensa_marlin_dequant8_bf16(q.x, s0_01, b0_k0, b0_k1);
-        tensa_marlin_dequant8_bf16(q.z, s1_01, b1_k0, b1_k1);
+        deq_op(q.x, __byte_perm(sc.x, 0u, 0x1404), b0_k0, b0_k1);
+        deq_op(q.z, __byte_perm(sc.y, 0u, 0x1404), b1_k0, b1_k1);
 #pragma unroll
         for (uint mi = 0u; mi < MI; ++mi) {
             uint a0[4], a1[4];
             tensa_ldmatrix_x4(a0, sA_k0 + tensa_swizzle_c4(warp_m_base + mi * 16u + a_row_off, a_c4_off));
             tensa_ldmatrix_x4(a1, sA_k0 + tensa_swizzle_c4(warp_m_base + mi * 16u + a_row_off, 2u + a_c4_off));
-            tensa_mma_m16n8k16_bf16(c[mi][0], a0, b0_k0, c[mi][0]);
-            tensa_mma_m16n8k16_bf16(c[mi][1], a0, b1_k0, c[mi][1]);
-            tensa_mma_m16n8k16_bf16(c[mi][0], a1, b0_k1, c[mi][0]);
-            tensa_mma_m16n8k16_bf16(c[mi][1], a1, b1_k1, c[mi][1]);
+            mma_op(c[mi][0], a0, b0_k0);
+            mma_op(c[mi][1], a0, b1_k0);
+            mma_op(c[mi][0], a1, b0_k1);
+            mma_op(c[mi][1], a1, b1_k1);
         }
     }
     {
         uint b0_k2[2], b0_k3[2], b1_k2[2], b1_k3[2];
-        tensa_marlin_dequant8_bf16(q.y, s0_23, b0_k2, b0_k3);
-        tensa_marlin_dequant8_bf16(q.w, s1_23, b1_k2, b1_k3);
+        deq_op(q.y, __byte_perm(sc.x, 0u, 0x3424), b0_k2, b0_k3);
+        deq_op(q.w, __byte_perm(sc.y, 0u, 0x3424), b1_k2, b1_k3);
 #pragma unroll
         for (uint mi = 0u; mi < MI; ++mi) {
             uint a0[4], a1[4];
             tensa_ldmatrix_x4(a0, sA_k1 + tensa_swizzle_c4(warp_m_base + mi * 16u + a_row_off, a_c4_off));
             tensa_ldmatrix_x4(a1, sA_k1 + tensa_swizzle_c4(warp_m_base + mi * 16u + a_row_off, 2u + a_c4_off));
-            tensa_mma_m16n8k16_bf16(c[mi][0], a0, b0_k2, c[mi][0]);
-            tensa_mma_m16n8k16_bf16(c[mi][1], a0, b1_k2, c[mi][1]);
-            tensa_mma_m16n8k16_bf16(c[mi][0], a1, b0_k3, c[mi][0]);
-            tensa_mma_m16n8k16_bf16(c[mi][1], a1, b1_k3, c[mi][1]);
+            mma_op(c[mi][0], a0, b0_k2);
+            mma_op(c[mi][1], a0, b1_k2);
+            mma_op(c[mi][0], a1, b0_k3);
+            mma_op(c[mi][1], a1, b1_k3);
         }
     }
+}
+
+// Wide `MI*16 x 32 x 64` (2 Marlin N16 tiles/warp) TC warp MMA: reuses each `ldmatrix.x4`
+// across 4 MMAs (2x SMEM/A reuse; SM80 zero-XU FP16 or SM90+ native BF16).
+template <uint MI, bool USE_FP16 = false>
+__device__ __forceinline__ void tensa_nvfp4_marlin_mma_k64_n32_t(
+    const uint4* sA_k0,
+    const uint4* sA_k1,
+    uint4 q0,
+    uint2 sc0,
+    uint4 q1,
+    uint2 sc1,
+    uint warp_m_base,
+    uint lane,
+    float (&c)[MI][4][4]
+) {
+    const uint mat = lane >> 3;
+    const uint lane8 = lane & 7u;
+    const uint a_row_off = lane8 + ((mat & 1u) << 3);
+    const uint a_c4_off  = mat >> 1;
+
+    auto mma_op = [](float (&d)[4], const uint (&a)[4], const uint (&b)[2]) {
+        if constexpr (USE_FP16) tensa_mma_m16n8k16_f16(d, a, b, d);
+        else tensa_mma_m16n8k16_bf16(d, a, b, d);
+    };
+    auto deq_op = [](uint qq, uint s_hi, uint (&bk0)[2], uint (&bk1)[2]) {
+        if constexpr (USE_FP16) tensa_marlin_dequant8_f16(qq, tensa_marlin_sc2_to_f16x2(s_hi), bk0, bk1);
+        else tensa_marlin_dequant8_bf16(qq, tensa_marlin_sc2_to_bf16x2(s_hi), bk0, bk1);
+    };
+    auto mma_k32 = [&](
+        const uint4* sA_k,
+        uint q0a, uint q0b, uint s0a_hi, uint s0b_hi,
+        uint q1a, uint q1b, uint s1a_hi, uint s1b_hi
+    ) {
+        uint b0_0[2], b0_1[2], b1_0[2], b1_1[2], b2_0[2], b2_1[2], b3_0[2], b3_1[2];
+        deq_op(q0a, s0a_hi, b0_0, b0_1);
+        deq_op(q0b, s0b_hi, b1_0, b1_1);
+        deq_op(q1a, s1a_hi, b2_0, b2_1);
+        deq_op(q1b, s1b_hi, b3_0, b3_1);
+#pragma unroll
+        for (uint mi = 0u; mi < MI; ++mi) {
+            uint a[4];
+            tensa_ldmatrix_x4(a, sA_k + tensa_swizzle_c4(warp_m_base + mi * 16u + a_row_off, a_c4_off));
+            mma_op(c[mi][0], a, b0_0); mma_op(c[mi][1], a, b1_0);
+            mma_op(c[mi][2], a, b2_0); mma_op(c[mi][3], a, b3_0);
+            tensa_ldmatrix_x4(a, sA_k + tensa_swizzle_c4(warp_m_base + mi * 16u + a_row_off, 2u + a_c4_off));
+            mma_op(c[mi][0], a, b0_1); mma_op(c[mi][1], a, b1_1);
+            mma_op(c[mi][2], a, b2_1); mma_op(c[mi][3], a, b3_1);
+        }
+    };
+
+    mma_k32(
+        sA_k0,
+        q0.x, q0.z, __byte_perm(sc0.x, 0u, 0x1404), __byte_perm(sc0.y, 0u, 0x1404),
+        q1.x, q1.z, __byte_perm(sc1.x, 0u, 0x1404), __byte_perm(sc1.y, 0u, 0x1404)
+    );
+    mma_k32(
+        sA_k1,
+        q0.y, q0.w, __byte_perm(sc0.x, 0u, 0x3424), __byte_perm(sc0.y, 0u, 0x3424),
+        q1.y, q1.w, __byte_perm(sc1.x, 0u, 0x3424), __byte_perm(sc1.y, 0u, 0x3424)
+    );
 }
 
 // Single-token (B=1) exact FP32 dot product for Marlin-repacked NVFP4 `N=16 x K=64` tile with
