@@ -210,6 +210,10 @@ pub struct DiscWorkspace<B: Backend> {
     /// Shared Split-K reduction scratch buffer reused across all 45 Conv2d layers.
     splitk_buf: B::Buffer,
     splitk_cap: usize,
+    /// Shared CUDA `im2col`/`d_col` scratch buffer reused across all 45 Conv2d layers (1 dummy
+    /// float on Metal/CPU where Implicit-GEMM is used).
+    col_buf: B::Buffer,
+    col_cap: usize,
     /// Scalar GPU loss accumulators: `[loss_d, loss_adv, loss_fm]`.
     pub loss_d: B::Buffer,
     /// Generator adversarial loss accumulator.
@@ -266,6 +270,7 @@ impl<B: Backend> std::fmt::Debug for CombinedDisc<B> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_conv_chain_fwd<'a, B: Backend, E: KernelEncoder<B>>(
     enc: &mut E,
     audio: &SharedAudioOps<B>,
@@ -273,6 +278,8 @@ fn encode_conv_chain_fwd<'a, B: Backend, E: KernelEncoder<B>>(
     scratches: &'a [Conv2dScratch<B>],
     x0: B::View<'a>,
     batch: usize,
+    col_buf: B::View<'a>,
+    col_cap: usize,
     f16_acc: bool,
 ) -> Result<()> {
     for (i, (layer, sc)) in layers.iter().zip(scratches.iter()).enumerate() {
@@ -309,22 +316,34 @@ fn encode_conv_chain_fwd<'a, B: Backend, E: KernelEncoder<B>>(
             has_act: u32::from(s.has_act),
             act_slope: LEAKY_SLOPE,
         };
-        audio.conv2d_implicit_fwd_prec(
+        if !audio.try_conv2d_cublas_fwd(
             enc,
             x_in,
             layer.w_eff.view(),
             layer.b.w.view(),
             sc.y_nchw.view(),
             sc.act_nchw.view(),
+            col_buf,
+            col_cap,
             icp,
-            f16_acc,
-        )?;
+        )? {
+            audio.conv2d_implicit_fwd_prec(
+                enc,
+                x_in,
+                layer.w_eff.view(),
+                layer.b.w.view(),
+                sc.y_nchw.view(),
+                sc.act_nchw.view(),
+                icp,
+                f16_acc,
+            )?;
+        }
     }
     Ok(())
 }
 
-/// Backward through a `WnConv2d` chain using 100% Zero-Materialization Implicit-GEMM for both
-/// `dw` (Split-K) and `dx` (zero `d_col` buffer, zero layout transposes!).
+/// Backward through a `WnConv2d` chain using cuBLASLt Tensor-Core Conv2d on CUDA (when scratch is
+/// available) or 100% Zero-Materialization Implicit-GEMM on Metal/CPU.
 #[allow(clippy::too_many_arguments)]
 fn encode_conv_chain_bwd<'a, B: Backend, E: KernelEncoder<B>>(
     enc: &mut E,
@@ -340,6 +359,8 @@ fn encode_conv_chain_bwd<'a, B: Backend, E: KernelEncoder<B>>(
     d_x0: Option<B::View<'a>>,
     splitk_buf: B::View<'a>,
     splitk_cap: usize,
+    col_buf: B::View<'a>,
+    col_cap: usize,
     f16_acc: bool,
 ) -> Result<()> {
     let n_layers = layers.len();
@@ -407,16 +428,29 @@ fn encode_conv_chain_bwd<'a, B: Backend, E: KernelEncoder<B>>(
                 splits: splits as u32,
                 ..icp_base
             };
-            audio.conv2d_implicit_bwd_dw_prec(
+            if !audio.try_conv2d_cublas_bwd_dw(
                 enc,
                 sc.d_y_nchw.view(),
                 x_in,
+                col_buf,
+                col_cap,
                 splitk_buf,
+                splitk_cap,
                 layer.dw_eff.view(),
                 icp,
                 0.0,
-                f16_acc,
-            )?;
+            )? {
+                audio.conv2d_implicit_bwd_dw_prec(
+                    enc,
+                    sc.d_y_nchw.view(),
+                    x_in,
+                    splitk_buf,
+                    layer.dw_eff.view(),
+                    icp,
+                    0.0,
+                    f16_acc,
+                )?;
+            }
             let b_splits = (rows / 2048)
                 .clamp(1, 64)
                 .min((splitk_cap / s.c_out.max(1)).max(1));
@@ -481,14 +515,24 @@ fn encode_conv_chain_bwd<'a, B: Backend, E: KernelEncoder<B>>(
             } else {
                 continue;
             };
-            audio.conv2d_implicit_bwd_dx(
+            if !audio.try_conv2d_cublas_bwd_dx(
                 enc,
                 sc.d_y_nchw.view(),
                 layer.w_eff.view(),
+                col_buf,
+                col_cap,
                 dx_dst,
                 icp_base,
-                f16_acc,
-            )?;
+            )? {
+                audio.conv2d_implicit_bwd_dx(
+                    enc,
+                    sc.d_y_nchw.view(),
+                    layer.w_eff.view(),
+                    dx_dst,
+                    icp_base,
+                    f16_acc,
+                )?;
+            }
         }
     }
     Ok(())
@@ -567,7 +611,7 @@ impl<B: Backend> CombinedDisc<B> {
             mrd.push(MrdSub {
                 n_fft,
                 hop,
-                win: dev.buffer_from_slice(&hann_window(n_fft))?,
+                win: dev.device_buffer_from_slice(&hann_window(n_fft))?,
                 layers,
             });
         }
@@ -815,6 +859,32 @@ impl<B: Backend> CombinedDisc<B> {
             .unwrap_or(1024);
         let splitk_cap = max_mn * 64;
 
+        // Reusable CUDA NCHW im2col/d_col scratch capped at 32M floats (128 MiB): fits full batch
+        // for 42/45 layers of CombinedDisc(32,32,B=8) and chunks MRD L1 into 2x4. Metal/CPU stay
+        // zero-materialization (1 dummy float).
+        let (col_buf, col_cap) = if B::NAME == "CUDA" {
+            let mut max_one = 0usize;
+            let mut max_full = 0usize;
+            for (m, ms) in self.mrd.iter().zip(mrd_ws.iter()) {
+                for (l, sc) in m.layers.iter().zip(ms.layers.iter()) {
+                    let one = l.spec.fan_in() * sc.h_out * sc.w_out;
+                    max_one = max_one.max(one);
+                    max_full = max_full.max(one.saturating_mul(batch));
+                }
+            }
+            for (m, ms) in self.mpd.iter().zip(mpd_ws.iter()) {
+                for (l, sc) in m.layers.iter().zip(ms.layers.iter()) {
+                    let one = l.spec.fan_in() * sc.h_out * sc.w_out;
+                    max_one = max_one.max(one);
+                    max_full = max_full.max(one.saturating_mul(batch));
+                }
+            }
+            let cap = max_full.min(32 * 1024 * 1024).max(max_one);
+            (dev_f32(cap)?, cap)
+        } else {
+            (dev_f32(1)?, 0)
+        };
+
         Ok(DiscWorkspace {
             batch,
             wav_len,
@@ -822,6 +892,8 @@ impl<B: Backend> CombinedDisc<B> {
             mpd: mpd_ws,
             splitk_buf: dev_f32(splitk_cap)?,
             splitk_cap,
+            col_buf,
+            col_cap,
             loss_d: host_scalar()?,
             loss_adv: host_scalar()?,
             loss_fm: host_scalar()?,
@@ -861,6 +933,8 @@ impl<B: Backend> CombinedDisc<B> {
                 &s.layers,
                 s.x0.view(),
                 ws.batch,
+                ws.col_buf.view(),
+                ws.col_cap,
                 self.f16_acc,
             )?;
         }
@@ -879,6 +953,8 @@ impl<B: Backend> CombinedDisc<B> {
                 &s.layers,
                 s.x0.view(),
                 ws.batch,
+                ws.col_buf.view(),
+                ws.col_cap,
                 self.f16_acc,
             )?;
         }

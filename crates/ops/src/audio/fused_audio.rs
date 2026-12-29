@@ -220,7 +220,7 @@ impl<B: Backend> SharedAudioOps<B> {
         enc.set_bytes(4, &params)?;
         enc.dispatch_threadgroups(
             (params.n_frames as usize, params.batch as usize, 1),
-            (256, 1, 1),
+            (stft_tg_size::<B>(params.n_fft), 1, 1),
         )
     }
 

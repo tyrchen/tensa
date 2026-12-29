@@ -153,9 +153,173 @@ __device__ __forceinline__ int audio_reflect_index(int idx, int len) {
     return idx;
 }
 
+// Populates 16-entry shared-memory cos/sin LUT for 32-point warp-shuffle FFT stages 3..=5.
+// Placing the LUT in SMEM avoids NVIDIA Constant Cache 16-way serialization when 32 lanes
+// index `lane & 15` simultaneously: SMEM serves all 16 banks in 1 cycle with 0 bank conflicts!
+__device__ __forceinline__ void audio_init_fft32_lut(
+    float* s_cos32, float* s_sin32, uint tid
+) {
+    if (tid < 16u) {
+        float si, co;
+        __sincosf(0.1963495408493620774f * static_cast<float>(tid), &si, &co);
+        s_cos32[tid] = co;
+        s_sin32[tid] = si;
+    }
+}
+
+__device__ __forceinline__ void audio_warp_fft_reg(
+    float& xr, float& xi, uint lane, uint stages, float sign,
+    const float* s_cos32, const float* s_sin32
+) {
+    // Stage 1: m = 2, half_m = 1, W_2^0 = 1 (0 multiplies, 0 SFU).
+    {
+        const bool is_hi = (lane & 1u) != 0u;
+        const float or_ = __shfl_xor_sync(0xFFFFFFFFu, xr, 1);
+        const float oi_ = __shfl_xor_sync(0xFFFFFFFFu, xi, 1);
+        const float ur = is_hi ? or_ : xr;
+        const float ui = is_hi ? oi_ : xi;
+        const float vr = is_hi ? xr : or_;
+        const float vi = is_hi ? xi : oi_;
+        xr = is_hi ? (ur - vr) : (ur + vr);
+        xi = is_hi ? (ui - vi) : (ui + vi);
+    }
+    if (stages < 2u) return;
+
+    // Stage 2: m = 4, half_m = 2, W_4^0 = 1, W_4^1 = sign * i (0 SFU).
+    {
+        const bool is_hi = (lane & 2u) != 0u;
+        const float or_ = __shfl_xor_sync(0xFFFFFFFFu, xr, 2);
+        const float oi_ = __shfl_xor_sync(0xFFFFFFFFu, xi, 2);
+        const float ur = is_hi ? or_ : xr;
+        const float ui = is_hi ? oi_ : xi;
+        float vr = is_hi ? xr : or_;
+        float vi = is_hi ? xi : oi_;
+        if ((lane & 1u) != 0u) {
+            const float tr = -sign * vi;
+            const float ti = sign * vr;
+            vr = tr;
+            vi = ti;
+        }
+        xr = is_hi ? (ur - vr) : (ur + vr);
+        xi = is_hi ? (ui - vi) : (ui + vi);
+    }
+    if (stages < 3u) return;
+
+    // Stage 3: m = 8, half_m = 4 (SMEM LUT, 0 SFU, 0 bank conflicts).
+    {
+        const uint idx = (lane & 3u) << 2;
+        const bool is_hi = (lane & 4u) != 0u;
+        const float or_ = __shfl_xor_sync(0xFFFFFFFFu, xr, 4);
+        const float oi_ = __shfl_xor_sync(0xFFFFFFFFu, xi, 4);
+        const float ur = is_hi ? or_ : xr;
+        const float ui = is_hi ? oi_ : xi;
+        const float r_v = is_hi ? xr : or_;
+        const float i_v = is_hi ? xi : oi_;
+        const float wr = s_cos32[idx];
+        const float wi = sign * s_sin32[idx];
+        const float vr = fmaf(r_v, wr, -i_v * wi);
+        const float vi = fmaf(r_v, wi, i_v * wr);
+        xr = is_hi ? (ur - vr) : (ur + vr);
+        xi = is_hi ? (ui - vi) : (ui + vi);
+    }
+    if (stages < 4u) return;
+
+    // Stage 4: m = 16, half_m = 8 (SMEM LUT, 0 SFU, 0 bank conflicts).
+    {
+        const uint idx = (lane & 7u) << 1;
+        const bool is_hi = (lane & 8u) != 0u;
+        const float or_ = __shfl_xor_sync(0xFFFFFFFFu, xr, 8);
+        const float oi_ = __shfl_xor_sync(0xFFFFFFFFu, xi, 8);
+        const float ur = is_hi ? or_ : xr;
+        const float ui = is_hi ? oi_ : xi;
+        const float r_v = is_hi ? xr : or_;
+        const float i_v = is_hi ? xi : oi_;
+        const float wr = s_cos32[idx];
+        const float wi = sign * s_sin32[idx];
+        const float vr = fmaf(r_v, wr, -i_v * wi);
+        const float vi = fmaf(r_v, wi, i_v * wr);
+        xr = is_hi ? (ur - vr) : (ur + vr);
+        xi = is_hi ? (ui - vi) : (ui + vi);
+    }
+    if (stages < 5u) return;
+
+    // Stage 5: m = 32, half_m = 16 (SMEM LUT, 0 SFU, 0 bank conflicts).
+    {
+        const uint idx = lane & 15u;
+        const bool is_hi = (lane & 16u) != 0u;
+        const float or_ = __shfl_xor_sync(0xFFFFFFFFu, xr, 16);
+        const float oi_ = __shfl_xor_sync(0xFFFFFFFFu, xi, 16);
+        const float ur = is_hi ? or_ : xr;
+        const float ui = is_hi ? oi_ : xi;
+        const float r_v = is_hi ? xr : or_;
+        const float i_v = is_hi ? xi : oi_;
+        const float wr = s_cos32[idx];
+        const float wi = sign * s_sin32[idx];
+        const float vr = fmaf(r_v, wr, -i_v * wi);
+        const float vi = fmaf(r_v, wi, i_v * wr);
+        xr = is_hi ? (ur - vr) : (ur + vr);
+        xi = is_hi ? (ui - vi) : (ui + vi);
+    }
+}
+
+// Four-Step 2D bank-conflict-free warp-shuffle FFT for M = 32 * R2 (M in {128, 256, 512, 1024}).
+// Input z[n] must be stored at s[(n >> 5) * 33 + (n & 31)].
+// Output Z[k] is left in-place at s[(k & (R2 - 1)) * 33 + (k >> log2(R2))] (2 barriers total,
+// 0 SMEM bank conflicts, 0 bit-reversal swap pass, only 1 inter-stage `__sincosf` per element!).
+__device__ __forceinline__ void audio_fourstep_fft_padded(
+    float* s_re, float* s_im, const float* s_cos32, const float* s_sin32,
+    uint m, uint log2_m, uint tid, uint tg_size, float sign
+) {
+    const uint r2 = m >> 5;            // 4, 8, 16, or 32
+    const uint log2_r2 = log2_m - 5u;  // 2, 3, 4, or 5
+    const uint r2_mask = r2 - 1u;
+    const uint lane = tid & 31u;
+    const uint warp_id = tid >> 5;
+    const uint n_warps = tg_size >> 5;
+    const uint pos = lane & r2_mask;
+    const uint sub = lane >> log2_r2;
+    const uint n2_src = __brev(pos) >> (32u - log2_r2);
+    const float tw_step = sign * (6.2831853071795864769f / static_cast<float>(m));
+
+    // Pass 1: 32 independent R2-point FFTs along n2; n1 = col_group + sub * R2 guarantees
+    // (n2 * 33 + n1) % 32 is a bijection over 0..31 -> zero SMEM bank conflicts for all R2!
+    for (uint col_group = warp_id; col_group < r2; col_group += n_warps) {
+        const uint n1 = col_group + (sub << log2_r2);
+        float xr = s_re[n2_src * 33u + n1];
+        float xi = s_im[n2_src * 33u + n1];
+        audio_warp_fft_reg(xr, xi, lane, log2_r2, sign, s_cos32, s_sin32);
+        const uint prod = n1 * pos;
+        if (prod != 0u) {
+            float wi, wr;
+            __sincosf(tw_step * static_cast<float>(prod), &wi, &wr);
+            const float tr = fmaf(xr, wr, -xi * wi);
+            const float ti = fmaf(xr, wi, xi * wr);
+            xr = tr;
+            xi = ti;
+        }
+        s_re[pos * 33u + n1] = xr;
+        s_im[pos * 33u + n1] = xi;
+    }
+    __syncthreads();
+
+    // Pass 2: R2 independent 32-point warp-shuffle FFTs along n1 (0 SFU ops, 0 bank conflicts).
+    const uint n1_src = __brev(lane) >> 27u;
+    for (uint k2 = warp_id; k2 < r2; k2 += n_warps) {
+        float xr = s_re[k2 * 33u + n1_src];
+        float xi = s_im[k2 * 33u + n1_src];
+        audio_warp_fft_reg(xr, xi, lane, 5u, sign, s_cos32, s_sin32);
+        s_re[k2 * 33u + lane] = xr;
+        s_im[k2 * 33u + lane] = xi;
+    }
+    __syncthreads();
+}
+
 __device__ __forceinline__ void audio_tg_fft_inplace(
     float* re, float* im, uint n, uint log2_n, uint tid, uint tg_size, float sign
 ) {
+    __shared__ float s_cos32[16], s_sin32[16];
+    audio_init_fft32_lut(s_cos32, s_sin32, tid);
+
     // Hardware bit-reversal (`__brev`) replaces the scalar bit loop (`clade:DES-539` §5).
     const uint rshift = 32u - log2_n;
     for (uint i = tid; i < n; i += tg_size) {
@@ -167,48 +331,24 @@ __device__ __forceinline__ void audio_tg_fft_inplace(
     }
     __syncthreads();
 
-    // First 5 stages (`m = 2, 4, 8, 16, 32`) execute entirely in registers via warp shuffles:
-    // 0 `__syncthreads()` and 0 intermediate SMEM round-trips!
+    // First 5 stages (`m = 2, 4, 8, 16, 32`) execute entirely in registers via zero-SFU warp shuffles.
     const uint lane = tid & 31u;
     const uint warp_id = tid >> 5;
     const uint n_warps = tg_size >> 5;
-    const uint warp_stages = (log2_n < 5u) ? log2_n : 5u;
     if (n >= 32u) {
         const uint total_chunks = n >> 5;
         for (uint chunk = warp_id; chunk < total_chunks; chunk += n_warps) {
             const uint base = chunk << 5;
             float xr = re[base + lane];
             float xi = im[base + lane];
-#pragma unroll
-            for (uint s = 1u; s <= 5u; ++s) {
-                const uint half_m = 1u << (s - 1u);
-                const uint j = lane & (half_m - 1u);
-                const bool is_hi = (lane & half_m) != 0u;
-                const float or_ = __shfl_xor_sync(0xFFFFFFFFu, xr, half_m);
-                const float oi_ = __shfl_xor_sync(0xFFFFFFFFu, xi, half_m);
-                float ur = is_hi ? or_ : xr;
-                float ui = is_hi ? oi_ : xi;
-                float vr = is_hi ? xr : or_;
-                float vi = is_hi ? xi : oi_;
-                if (j != 0u) {
-                    const float ang = sign * (6.2831853071795864769f / static_cast<float>(half_m << 1)) * static_cast<float>(j);
-                    float wi, wr;
-                    __sincosf(ang, &wi, &wr);
-                    const float tr = fmaf(vr, wr, -vi * wi);
-                    const float ti = fmaf(vr, wi, vi * wr);
-                    vr = tr;
-                    vi = ti;
-                }
-                xr = is_hi ? (ur - vr) : (ur + vr);
-                xi = is_hi ? (ui - vi) : (ui + vi);
-            }
+            audio_warp_fft_reg(xr, xi, lane, 5u, sign, s_cos32, s_sin32);
             re[base + lane] = xr;
             im[base + lane] = xi;
         }
         __syncthreads();
     }
 
-    // Remaining stages (`s > warp_stages`): bit-shift indexing + `__sincosf` (no `idiv`).
+    // Remaining stages (`s > 5`, or `s >= 1` for tiny `n < 32`).
     const uint half_n = n >> 1;
     for (uint s = (n >= 32u ? 6u : 1u); s <= log2_n; ++s) {
         const uint shift = s - 1u;
@@ -231,7 +371,6 @@ __device__ __forceinline__ void audio_tg_fft_inplace(
         }
         __syncthreads();
     }
-    (void)warp_stages;
 }
 
 // 1. Tiled FP32 GEMM (32x32x32 shared memory, 128 threads -> 2x4 per thread)
@@ -932,44 +1071,63 @@ extern "C" __global__ void audio_sdpa_bwd_dkv_f32(
     if (v1) { dk[k_base + d1] = dk1; dv[k_base + d1] = dv1; }
 }
 
-// 6. Shared-Memory Batched R2C / C2R Warp-Shuffle STFT / iSTFT (`clade:DES-539` §5).
-// Uses N/2-point complex FFT for real N-point signals: 2x fewer butterflies, 8 KiB SMEM (2x SM
-// occupancy on Blackwell), and warp-shuffle stages 1..=5.
+// 6. Shared-Memory Batched R2C / C2R Four-Step 2D Warp-Shuffle STFT / iSTFT.
+// Uses N/2-point complex FFT via 2D 32xR2 bank-conflict-free zero-SFU warp shuffles (`half_n >= 128`).
 extern "C" __global__ void audio_stft_fwd_f32(TENSA_GRID_PARAM, const float* wav, const float* win, float* spec, StftParams p) {
     uint f = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
     if (f >= p.n_frames || b >= p.batch) return;
-    __shared__ float re[1024], im[1024];
+    __shared__ float re[1056], im[1056], s_cos32[16], s_sin32[16];
+    audio_init_fft32_lut(s_cos32, s_sin32, tid);
+    const uint tg_size = blockDim.x;
     const uint half_n = p.n_fft >> 1;
+    const bool use_fourstep = (half_n >= 128u);
     const int start = (int)(f * p.hop) - (p.center != 0 ? (int)half_n : 0);
+    const bool interior = (start >= 0 && start + (int)p.n_fft <= (int)p.wav_len);
     const unsigned long long w_base = (unsigned long long)b * p.wav_len;
-    for (uint j = tid; j < half_n; j += 256) {
+    const float2* win2 = reinterpret_cast<const float2*>(win);
+    for (uint j = tid; j < half_n; j += tg_size) {
         const uint i0 = j << 1;
-        const uint i1 = i0 + 1u;
-        const int p0 = start + (int)i0;
-        const int p1 = start + (int)i1;
-        const float s0 = (p.center != 0) ? __ldg(wav + w_base + (uint)audio_reflect_index(p0, (int)p.wav_len))
-            : ((p0 >= 0 && p0 < (int)p.wav_len) ? __ldg(wav + w_base + (uint)p0) : 0.0f);
-        const float s1 = (p.center != 0) ? __ldg(wav + w_base + (uint)audio_reflect_index(p1, (int)p.wav_len))
-            : ((p1 >= 0 && p1 < (int)p.wav_len) ? __ldg(wav + w_base + (uint)p1) : 0.0f);
-        re[j] = s0 * __ldg(win + i0);
-        im[j] = s1 * __ldg(win + i1);
+        const float2 wv = __ldg(win2 + j);
+        float s0, s1;
+        if (interior) {
+            const unsigned long long off = w_base + (uint)(start + (int)i0);
+            s0 = __ldg(wav + off);
+            s1 = __ldg(wav + off + 1u);
+        } else {
+            const int p0 = start + (int)i0;
+            const int p1 = p0 + 1;
+            s0 = (p.center != 0) ? __ldg(wav + w_base + (uint)audio_reflect_index(p0, (int)p.wav_len))
+                : ((p0 >= 0 && p0 < (int)p.wav_len) ? __ldg(wav + w_base + (uint)p0) : 0.0f);
+            s1 = (p.center != 0) ? __ldg(wav + w_base + (uint)audio_reflect_index(p1, (int)p.wav_len))
+                : ((p1 >= 0 && p1 < (int)p.wav_len) ? __ldg(wav + w_base + (uint)p1) : 0.0f);
+        }
+        const uint dst = use_fourstep ? ((j >> 5) * 33u + (j & 31u)) : j;
+        re[dst] = s0 * wv.x;
+        im[dst] = s1 * wv.y;
     }
     __syncthreads();
-    audio_tg_fft_inplace(re, im, half_n, p.log2_n - 1u, tid, 256, -1.0f);
-    const unsigned long long s_base = ((unsigned long long)b * p.n_frames + f) * p.n_freq * 2;
+    if (use_fourstep) {
+        audio_fourstep_fft_padded(re, im, s_cos32, s_sin32, half_n, p.log2_n - 1u, tid, tg_size, -1.0f);
+    } else {
+        audio_tg_fft_inplace(re, im, half_n, p.log2_n - 1u, tid, tg_size, -1.0f);
+    }
+    const unsigned long long s_base = ((unsigned long long)b * p.n_frames + f) * p.n_freq;
+    float2* spec2 = reinterpret_cast<float2*>(spec) + s_base;
     if (tid == 0u) {
         const float r0 = re[0], i0 = im[0];
-        spec[s_base + 0] = r0 + i0;
-        spec[s_base + 1] = 0.0f;
-        spec[s_base + half_n * 2] = r0 - i0;
-        spec[s_base + half_n * 2 + 1] = 0.0f;
+        spec2[0] = make_float2(r0 + i0, 0.0f);
+        spec2[half_n] = make_float2(r0 - i0, 0.0f);
     }
     const uint qtr_n = half_n >> 1;
+    const uint r2_mask = use_fourstep ? ((half_n >> 5) - 1u) : 0u;
+    const uint log2_r2 = use_fourstep ? (p.log2_n - 6u) : 0u;
     const float ang_step = -6.2831853071795864769f / (float)p.n_fft;
-    for (uint k = tid + 1u; k <= qtr_n; k += 256) {
+    for (uint k = tid + 1u; k <= qtr_n; k += tg_size) {
         const uint j = half_n - k;
-        const float zk_r = re[k], zk_i = im[k];
-        const float zj_r = re[j], zj_i = im[j];
+        const uint pk = use_fourstep ? ((k & r2_mask) * 33u + (k >> log2_r2)) : k;
+        const uint pj = use_fourstep ? ((j & r2_mask) * 33u + (j >> log2_r2)) : j;
+        const float zk_r = re[pk], zk_i = im[pk];
+        const float zj_r = re[pj], zj_i = im[pj];
         const float er = 0.5f * (zk_r + zj_r);
         const float ei = 0.5f * (zk_i - zj_i);
         const float or_ = 0.5f * (zk_i + zj_i);
@@ -978,11 +1136,9 @@ extern "C" __global__ void audio_stft_fwd_f32(TENSA_GRID_PARAM, const float* wav
         __sincosf(ang_step * (float)k, &wi, &wr);
         const float wo_r = fmaf(or_, wr, -oi * wi);
         const float wo_i = fmaf(or_, wi, oi * wr);
-        spec[s_base + k * 2] = er + wo_r;
-        spec[s_base + k * 2 + 1] = ei + wo_i;
+        spec2[k] = make_float2(er + wo_r, ei + wo_i);
         if (j != k) {
-            spec[s_base + j * 2] = er - wo_r;
-            spec[s_base + j * 2 + 1] = wo_i - ei;
+            spec2[j] = make_float2(er - wo_r, wo_i - ei);
         }
     }
 }
@@ -990,22 +1146,28 @@ extern "C" __global__ void audio_stft_fwd_f32(TENSA_GRID_PARAM, const float* wav
 extern "C" __global__ void audio_stft_bwd_frames_f32(TENSA_GRID_PARAM, const float* d_spec, const float* win, float* frames, StftParams p) {
     uint f = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
     if (f >= p.n_frames || b >= p.batch) return;
-    __shared__ float re[1024], im[1024];
-    const unsigned long long s_base = ((unsigned long long)b * p.n_frames + f) * p.n_freq * 2;
+    __shared__ float re[1056], im[1056], s_cos32[16], s_sin32[16];
+    audio_init_fft32_lut(s_cos32, s_sin32, tid);
+    const uint tg_size = blockDim.x;
+    const unsigned long long s_base = ((unsigned long long)b * p.n_frames + f) * p.n_freq;
+    const float2* d_spec2 = reinterpret_cast<const float2*>(d_spec) + s_base;
     const uint half_n = p.n_fft >> 1;
+    const uint qtr_n = half_n >> 1;
+    const bool use_fourstep = (half_n >= 128u);
     const float ang_step = 6.2831853071795864769f / (float)p.n_fft;
     if (tid == 0u) {
-        const float d0 = __ldg(d_spec + s_base);
-        const float dm = __ldg(d_spec + s_base + half_n * 2);
+        const float d0 = __ldg(d_spec + s_base * 2u);
+        const float dm = __ldg(d_spec + (s_base + half_n) * 2u);
         re[0] = d0 + dm;
         im[0] = d0 - dm;
     }
-    for (uint k = tid + 1u; k < half_n; k += 256) {
+    // Exploit conjugate symmetry between k and j = half_n - k: 2x fewer global loads & `__sincosf`!
+    for (uint k = tid + 1u; k <= qtr_n; k += tg_size) {
         const uint j = half_n - k;
-        const float xk_r = 0.5f * __ldg(d_spec + s_base + k * 2);
-        const float xk_i = 0.5f * __ldg(d_spec + s_base + k * 2 + 1);
-        const float xj_r = 0.5f * __ldg(d_spec + s_base + j * 2);
-        const float xj_i = 0.5f * __ldg(d_spec + s_base + j * 2 + 1);
+        const float2 vk = __ldg(d_spec2 + k);
+        const float2 vj = __ldg(d_spec2 + j);
+        const float xk_r = 0.5f * vk.x, xk_i = 0.5f * vk.y;
+        const float xj_r = 0.5f * vj.x, xj_i = 0.5f * vj.y;
         const float ar = xk_r + xj_r;
         const float ai = xk_i - xj_i;
         const float dr = xk_r - xj_r;
@@ -1014,16 +1176,30 @@ extern "C" __global__ void audio_stft_bwd_frames_f32(TENSA_GRID_PARAM, const flo
         __sincosf(ang_step * (float)k, &wi, &wr);
         const float br = fmaf(dr, wr, -di * wi);
         const float bi = fmaf(dr, wi, di * wr);
-        re[k] = ar - bi;
-        im[k] = ai + br;
+        const uint pk = use_fourstep ? ((k >> 5) * 33u + (k & 31u)) : k;
+        re[pk] = ar - bi;
+        im[pk] = ai + br;
+        if (j != k) {
+            const uint pj = use_fourstep ? ((j >> 5) * 33u + (j & 31u)) : j;
+            re[pj] = ar + bi;
+            im[pj] = br - ai;
+        }
     }
     __syncthreads();
-    audio_tg_fft_inplace(re, im, half_n, p.log2_n - 1u, tid, 256, 1.0f);
-    const unsigned long long f_base = ((unsigned long long)b * p.n_frames + f) * p.n_fft;
-    for (uint j = tid; j < half_n; j += 256) {
-        const uint i0 = j << 1;
-        frames[f_base + i0] = re[j] * __ldg(win + i0);
-        frames[f_base + i0 + 1u] = im[j] * __ldg(win + i0 + 1u);
+    if (use_fourstep) {
+        audio_fourstep_fft_padded(re, im, s_cos32, s_sin32, half_n, p.log2_n - 1u, tid, tg_size, 1.0f);
+    } else {
+        audio_tg_fft_inplace(re, im, half_n, p.log2_n - 1u, tid, tg_size, 1.0f);
+    }
+    const uint r2_mask = use_fourstep ? ((half_n >> 5) - 1u) : 0u;
+    const uint log2_r2 = use_fourstep ? (p.log2_n - 6u) : 0u;
+    const unsigned long long f_base = ((unsigned long long)b * p.n_frames + f) * half_n;
+    float2* frames2 = reinterpret_cast<float2*>(frames) + f_base;
+    const float2* win2 = reinterpret_cast<const float2*>(win);
+    for (uint j = tid; j < half_n; j += tg_size) {
+        const uint pj = use_fourstep ? ((j & r2_mask) * 33u + (j >> log2_r2)) : j;
+        const float2 wv = __ldg(win2 + j);
+        frames2[j] = make_float2(re[pj] * wv.x, im[pj] * wv.y);
     }
 }
 
@@ -1051,41 +1227,58 @@ extern "C" __global__ void audio_ola_reflect_gather_f32(TENSA_GRID_PARAM, const 
 extern "C" __global__ void audio_istft_fwd_frames_f32(TENSA_GRID_PARAM, const float* spec, const float* win, float* frames, StftParams p) {
     uint f = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
     if (f >= p.n_frames || b >= p.batch) return;
-    __shared__ float re[1024], im[1024];
-    const unsigned long long s_base = ((unsigned long long)b * p.n_frames + f) * p.n_freq * 2;
+    __shared__ float re[1056], im[1056], s_cos32[16], s_sin32[16];
+    audio_init_fft32_lut(s_cos32, s_sin32, tid);
+    const uint tg_size = blockDim.x;
+    const unsigned long long s_base = ((unsigned long long)b * p.n_frames + f) * p.n_freq;
+    const float2* spec2 = reinterpret_cast<const float2*>(spec) + s_base;
     const uint half_n = p.n_fft >> 1;
+    const uint qtr_n = half_n >> 1;
+    const bool use_fourstep = (half_n >= 128u);
     const float ang_step = 6.2831853071795864769f / (float)p.n_fft;
     if (tid == 0u) {
-        const float s0 = __ldg(spec + s_base);
-        const float sm = __ldg(spec + s_base + half_n * 2);
+        const float s0 = __ldg(spec + s_base * 2u);
+        const float sm = __ldg(spec + (s_base + half_n) * 2u);
         re[0] = s0 + sm;
         im[0] = s0 - sm;
     }
-    for (uint k = tid + 1u; k < half_n; k += 256) {
+    for (uint k = tid + 1u; k <= qtr_n; k += tg_size) {
         const uint j = half_n - k;
-        const float xk_r = __ldg(spec + s_base + k * 2);
-        const float xk_i = __ldg(spec + s_base + k * 2 + 1);
-        const float xj_r = __ldg(spec + s_base + j * 2);
-        const float xj_i = __ldg(spec + s_base + j * 2 + 1);
-        const float ar = xk_r + xj_r;
-        const float ai = xk_i - xj_i;
-        const float dr = xk_r - xj_r;
-        const float di = xk_i + xj_i;
+        const float2 vk = __ldg(spec2 + k);
+        const float2 vj = __ldg(spec2 + j);
+        const float ar = vk.x + vj.x;
+        const float ai = vk.y - vj.y;
+        const float dr = vk.x - vj.x;
+        const float di = vk.y + vj.y;
         float wi, wr;
         __sincosf(ang_step * (float)k, &wi, &wr);
         const float br = fmaf(dr, wr, -di * wi);
         const float bi = fmaf(dr, wi, di * wr);
-        re[k] = ar - bi;
-        im[k] = ai + br;
+        const uint pk = use_fourstep ? ((k >> 5) * 33u + (k & 31u)) : k;
+        re[pk] = ar - bi;
+        im[pk] = ai + br;
+        if (j != k) {
+            const uint pj = use_fourstep ? ((j >> 5) * 33u + (j & 31u)) : j;
+            re[pj] = ar + bi;
+            im[pj] = br - ai;
+        }
     }
     __syncthreads();
-    audio_tg_fft_inplace(re, im, half_n, p.log2_n - 1u, tid, 256, 1.0f);
+    if (use_fourstep) {
+        audio_fourstep_fft_padded(re, im, s_cos32, s_sin32, half_n, p.log2_n - 1u, tid, tg_size, 1.0f);
+    } else {
+        audio_tg_fft_inplace(re, im, half_n, p.log2_n - 1u, tid, tg_size, 1.0f);
+    }
+    const uint r2_mask = use_fourstep ? ((half_n >> 5) - 1u) : 0u;
+    const uint log2_r2 = use_fourstep ? (p.log2_n - 6u) : 0u;
     const float inv_n = 1.0f / (float)p.n_fft;
-    const unsigned long long f_base = ((unsigned long long)b * p.n_frames + f) * p.n_fft;
-    for (uint j = tid; j < half_n; j += 256) {
-        const uint i0 = j << 1;
-        frames[f_base + i0] = re[j] * inv_n * __ldg(win + i0);
-        frames[f_base + i0 + 1u] = im[j] * inv_n * __ldg(win + i0 + 1u);
+    const unsigned long long f_base = ((unsigned long long)b * p.n_frames + f) * half_n;
+    float2* frames2 = reinterpret_cast<float2*>(frames) + f_base;
+    const float2* win2 = reinterpret_cast<const float2*>(win);
+    for (uint j = tid; j < half_n; j += tg_size) {
+        const uint pj = use_fourstep ? ((j & r2_mask) * 33u + (j >> log2_r2)) : j;
+        const float2 wv = __ldg(win2 + j);
+        frames2[j] = make_float2(re[pj] * inv_n * wv.x, im[pj] * inv_n * wv.y);
     }
 }
 
@@ -2587,40 +2780,62 @@ extern "C" __global__ void audio_stft_fwd_mag_f32(
 ) {
     uint f = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
     if (f >= p.n_frames || b >= p.batch) return;
-    __shared__ float re[1024], im[1024];
+    __shared__ float re[1056], im[1056], s_cos32[16], s_sin32[16];
+    audio_init_fft32_lut(s_cos32, s_sin32, tid);
+    const uint tg_size = blockDim.x;
     const uint half_n = p.n_fft >> 1;
+    const bool use_fourstep = (half_n >= 128u);
     const int start = (int)(f * p.hop) - (p.center != 0 ? (int)half_n : 0);
+    const bool interior = (start >= 0 && start + (int)p.n_fft <= (int)p.wav_len);
     const unsigned long long wb = (unsigned long long)b * p.wav_len;
-    for (uint j = tid; j < half_n; j += 256) {
+    const float2* win2 = reinterpret_cast<const float2*>(win);
+    for (uint j = tid; j < half_n; j += tg_size) {
         const uint i0 = j << 1;
-        const uint i1 = i0 + 1u;
-        const int p0 = start + (int)i0;
-        const int p1 = start + (int)i1;
-        const float s0 = (p.center != 0) ? __ldg(wav + wb + (uint)audio_reflect_index(p0, (int)p.wav_len))
-            : ((p0 >= 0 && p0 < (int)p.wav_len) ? __ldg(wav + wb + (uint)p0) : 0.0f);
-        const float s1 = (p.center != 0) ? __ldg(wav + wb + (uint)audio_reflect_index(p1, (int)p.wav_len))
-            : ((p1 >= 0 && p1 < (int)p.wav_len) ? __ldg(wav + wb + (uint)p1) : 0.0f);
-        re[j] = s0 * __ldg(win + i0);
-        im[j] = s1 * __ldg(win + i1);
+        const float2 wv = __ldg(win2 + j);
+        float s0, s1;
+        if (interior) {
+            const unsigned long long off = wb + (uint)(start + (int)i0);
+            s0 = __ldg(wav + off);
+            s1 = __ldg(wav + off + 1u);
+        } else {
+            const int p0 = start + (int)i0;
+            const int p1 = p0 + 1;
+            s0 = (p.center != 0) ? __ldg(wav + wb + (uint)audio_reflect_index(p0, (int)p.wav_len))
+                : ((p0 >= 0 && p0 < (int)p.wav_len) ? __ldg(wav + wb + (uint)p0) : 0.0f);
+            s1 = (p.center != 0) ? __ldg(wav + wb + (uint)audio_reflect_index(p1, (int)p.wav_len))
+                : ((p1 >= 0 && p1 < (int)p.wav_len) ? __ldg(wav + wb + (uint)p1) : 0.0f);
+        }
+        const uint dst = use_fourstep ? ((j >> 5) * 33u + (j & 31u)) : j;
+        re[dst] = s0 * wv.x;
+        im[dst] = s1 * wv.y;
     }
     __syncthreads();
-    audio_tg_fft_inplace(re, im, half_n, p.log2_n - 1u, tid, 256, -1.0f);
-    const unsigned long long mb = ((unsigned long long)b * p.n_frames + f) * p.n_freq, sb = mb * 2;
+    if (use_fourstep) {
+        audio_fourstep_fft_padded(re, im, s_cos32, s_sin32, half_n, p.log2_n - 1u, tid, tg_size, -1.0f);
+    } else {
+        audio_tg_fft_inplace(re, im, half_n, p.log2_n - 1u, tid, tg_size, -1.0f);
+    }
+    const unsigned long long mb = ((unsigned long long)b * p.n_frames + f) * p.n_freq;
+    float2* spec2 = reinterpret_cast<float2*>(spec) + mb;
     if (tid == 0u) {
         const float r0 = re[0], i0 = im[0];
         const float x0 = r0 + i0;
         const float xm = r0 - i0;
-        spec[sb + 0] = x0; spec[sb + 1] = 0.0f;
+        spec2[0] = make_float2(x0, 0.0f);
         mag[mb + 0] = sqrtf(fmaf(x0, x0, 1e-7f));
-        spec[sb + half_n * 2] = xm; spec[sb + half_n * 2 + 1] = 0.0f;
+        spec2[half_n] = make_float2(xm, 0.0f);
         mag[mb + half_n] = sqrtf(fmaf(xm, xm, 1e-7f));
     }
     const uint qtr_n = half_n >> 1;
+    const uint r2_mask = use_fourstep ? ((half_n >> 5) - 1u) : 0u;
+    const uint log2_r2 = use_fourstep ? (p.log2_n - 6u) : 0u;
     const float ang_step = -6.2831853071795864769f / (float)p.n_fft;
-    for (uint k = tid + 1u; k <= qtr_n; k += 256) {
+    for (uint k = tid + 1u; k <= qtr_n; k += tg_size) {
         const uint j = half_n - k;
-        const float zk_r = re[k], zk_i = im[k];
-        const float zj_r = re[j], zj_i = im[j];
+        const uint pk = use_fourstep ? ((k & r2_mask) * 33u + (k >> log2_r2)) : k;
+        const uint pj = use_fourstep ? ((j & r2_mask) * 33u + (j >> log2_r2)) : j;
+        const float zk_r = re[pk], zk_i = im[pk];
+        const float zj_r = re[pj], zj_i = im[pj];
         const float er = 0.5f * (zk_r + zj_r);
         const float ei = 0.5f * (zk_i - zj_i);
         const float or_ = 0.5f * (zk_i + zj_i);
@@ -2630,11 +2845,11 @@ extern "C" __global__ void audio_stft_fwd_mag_f32(
         const float wo_r = fmaf(or_, wr, -oi * wi);
         const float wo_i = fmaf(or_, wi, oi * wr);
         const float rk = er + wo_r, ik = ei + wo_i;
-        spec[sb + k * 2] = rk; spec[sb + k * 2 + 1] = ik;
+        spec2[k] = make_float2(rk, ik);
         mag[mb + k] = sqrtf(fmaf(rk, rk, fmaf(ik, ik, 1e-7f)));
         if (j != k) {
             const float rj = er - wo_r, ij = wo_i - ei;
-            spec[sb + j * 2] = rj; spec[sb + j * 2 + 1] = ij;
+            spec2[j] = make_float2(rj, ij);
             mag[mb + j] = sqrtf(fmaf(rj, rj, fmaf(ij, ij, 1e-7f)));
         }
     }
@@ -3000,5 +3215,115 @@ extern "C" __global__ void audio_adain1d_leaky_relu_bwd_f32(
         float pre = fmaf(xhat, scale, shift);
         float g = dy[idx] * ((pre >= 0.0f) ? 1.0f : slope);
         dx[idx] = coeff * (g - (sum_db + xhat * sum_dg) * inv_t);
+    }
+}
+
+// 12. Coalesced NCHW Chunked im2col / col2im / Bias+LeakyReLU for cuBLASLt Tensor-Core Conv2d.
+// Zero NCHW<->NHWC transposes: outputs `col[batch, C_in*kh*kw, H_out*W_out]` so cuBLASLt strided
+// BMM directly produces `y_nchw[batch, C_out, H_out*W_out]`.
+
+// Grid: (ceil(H_out*W_out / 256), C_in*kh*kw, batch), Block: (256, 1, 1).
+extern "C" __global__ void audio_im2col_nchw_chunk_f32(
+    TENSA_GRID_PARAM,
+    const float* __restrict__ x_nchw,
+    float* __restrict__ col,
+    ImplicitConv2dParams p
+) {
+    const uint hw = blockIdx.x * 256u + threadIdx.x;
+    const uint k = blockIdx.y + tensa_block_offset.y;
+    const uint b = blockIdx.z + tensa_block_offset.z;
+    const uint hw_out = p.h_out * p.w_out;
+    const uint k_area = p.kh * p.kw;
+    const uint k_tot = p.c_in * k_area;
+    if (hw >= hw_out || k >= k_tot || b >= p.batch) return;
+
+    // `k` is uniform across the entire threadblock -> zero per-thread `k` divisions.
+    const uint ci = k / k_area;
+    const uint rk = k - ci * k_area;
+    const uint ky = rk / p.kw;
+    const uint kx = rk - ky * p.kw;
+
+    const uint oh = hw / p.w_out;
+    const uint ow = hw - oh * p.w_out;
+    const int iy = static_cast<int>(oh * p.sh + ky) - static_cast<int>(p.ph);
+    const int ix = static_cast<int>(ow * p.sw + kx) - static_cast<int>(p.pw);
+
+    float val = 0.0f;
+    if (iy >= 0 && iy < static_cast<int>(p.h_in) && ix >= 0 && ix < static_cast<int>(p.w_in)) {
+        const unsigned long long src =
+            (((unsigned long long)b * p.c_in + ci) * p.h_in + static_cast<uint>(iy)) * p.w_in
+            + static_cast<uint>(ix);
+        val = __ldg(x_nchw + src);
+    }
+    const unsigned long long dst = ((unsigned long long)b * k_tot + k) * hw_out + hw;
+    col[dst] = val;
+}
+
+// Atomic-free gather col2im: `d_col[batch, C_in*kh*kw, H_out*W_out] -> dx_nchw[batch, C_in, H_in, W_in]`.
+// Grid: (ceil(H_in*W_in / 256), C_in, batch), Block: (256, 1, 1).
+extern "C" __global__ void audio_col2im_nchw_chunk_f32(
+    TENSA_GRID_PARAM,
+    const float* __restrict__ d_col,
+    float* __restrict__ dx_nchw,
+    ImplicitConv2dParams p
+) {
+    const uint hw = blockIdx.x * 256u + threadIdx.x;
+    const uint ci = blockIdx.y + tensa_block_offset.y;
+    const uint b = blockIdx.z + tensa_block_offset.z;
+    const uint hw_in = p.h_in * p.w_in;
+    if (hw >= hw_in || ci >= p.c_in || b >= p.batch || p.sh == 0u || p.sw == 0u) return;
+
+    const uint ih = hw / p.w_in;
+    const uint iw = hw - ih * p.w_in;
+    const uint hw_out = p.h_out * p.w_out;
+    const uint k_area = p.kh * p.kw;
+    const uint k_tot = p.c_in * k_area;
+    const unsigned long long col_base =
+        ((unsigned long long)b * k_tot + (unsigned long long)ci * k_area) * hw_out;
+
+    const uint ky_start = (p.sh == 1u) ? 0u : ((ih + p.ph) % p.sh);
+    int hy = (p.sh == 1u) ? static_cast<int>(ih + p.ph) : static_cast<int>((ih + p.ph) / p.sh);
+    const uint kx_start = (p.sw == 1u) ? 0u : ((iw + p.pw) % p.sw);
+    const int hx_init =
+        (p.sw == 1u) ? static_cast<int>(iw + p.pw) : static_cast<int>((iw + p.pw) / p.sw);
+
+    float acc = 0.0f;
+    for (uint ky = ky_start; ky < p.kh; ky += p.sh, --hy) {
+        if (hy < 0) break;
+        if (hy >= static_cast<int>(p.h_out)) continue;
+        const unsigned long long row_off = static_cast<unsigned long long>(hy) * p.w_out;
+        int hx = hx_init;
+        for (uint kx = kx_start; kx < p.kw; kx += p.sw, --hx) {
+            if (hx < 0) break;
+            if (hx >= static_cast<int>(p.w_out)) continue;
+            const unsigned long long k_off =
+                static_cast<unsigned long long>(ky * p.kw + kx) * hw_out;
+            acc += __ldg(d_col + col_base + k_off + row_off + static_cast<uint>(hx));
+        }
+    }
+    const unsigned long long dst = ((unsigned long long)b * p.c_in + ci) * hw_in + hw;
+    dx_nchw[dst] = acc;
+}
+
+// Coalesced NCHW bias add + optional LeakyReLU activation epilogue.
+// Grid: (ceil(H_out*W_out / 256), C_out, batch), Block: (256, 1, 1).
+extern "C" __global__ void audio_bias_leaky_relu_nchw_chunk_f32(
+    TENSA_GRID_PARAM,
+    const float* __restrict__ bias,
+    float* __restrict__ y_nchw,
+    float* __restrict__ act_nchw,
+    ImplicitConv2dParams p
+) {
+    const uint hw = blockIdx.x * 256u + threadIdx.x;
+    const uint c = blockIdx.y + tensa_block_offset.y;
+    const uint b = blockIdx.z + tensa_block_offset.z;
+    const uint hw_out = p.h_out * p.w_out;
+    if (hw >= hw_out || c >= p.c_out || b >= p.batch) return;
+
+    const unsigned long long idx = ((unsigned long long)b * p.c_out + c) * hw_out + hw;
+    const float val = y_nchw[idx] + __ldg(bias + c);
+    y_nchw[idx] = val;
+    if (p.has_act != 0u) {
+        act_nchw[idx] = (val >= 0.0f) ? val : (val * p.act_slope);
     }
 }

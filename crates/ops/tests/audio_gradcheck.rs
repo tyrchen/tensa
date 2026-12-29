@@ -1561,3 +1561,175 @@ fn test_metal4_nax_audio_gemm_and_fused_adain_leaky_relu_parity() {
         ops.has_nax_gemm()
     );
 }
+
+#[test]
+fn test_conv2d_cublas_nchw_parity_and_chunking() {
+    let (dev, ops) = setup();
+
+    // Test MRD L1 (sh=2, sw=1, kh=7, kw=5), MPD L2 (sh=3, sw=1, kh=5, kw=1),
+    // and MRD post-conv (c_out=1, sh=1, sw=1, kh=3, kw=3) across BOTH full-batch and
+    // multi-chunk (`b_chunk < batch`, including non-divisible `batch=5, b_chunk=2` and
+    // `b_chunk=1`).
+    let shapes = [
+        (
+            5usize, 24usize, 32usize, 33usize, 19usize, 7usize, 5usize, 2usize, 1usize, 3usize,
+            2usize, 1u32,
+        ),
+        (5, 32, 64, 37, 5, 5, 1, 3, 1, 2, 0, 1),
+        (4, 32, 1, 21, 17, 3, 3, 1, 1, 1, 1, 0),
+    ];
+
+    for &(b, c_in, c_out, h_in, w_in, kh, kw, sh, sw, ph, pw, has_act) in &shapes {
+        let h_out = (h_in + 2 * ph - kh) / sh + 1;
+        let w_out = (w_in + 2 * pw - kw) / sw + 1;
+        let k_tot = c_in * kh * kw;
+        let one_col = k_tot * h_out * w_out;
+
+        let x = det_vec(b * c_in * h_in * w_in, 3101 + c_in as u64, 0.4);
+        let w = det_vec(c_out * k_tot, 3102 + c_out as u64, 0.2);
+        let bias = det_vec(c_out, 3103 + kh as u64, 0.3);
+        let dy = det_vec(b * c_out * h_out * w_out, 3104 + sh as u64, 0.4);
+        let dw_init = det_vec(c_out * k_tot, 3105 + kw as u64, 0.15);
+
+        let bx = alloc_f32(&dev, &x);
+        let bw = alloc_f32(&dev, &w);
+        let bb = alloc_f32(&dev, &bias);
+        let bdy = alloc_f32(&dev, &dy);
+
+        let by_ref = alloc_zeros(&dev, dy.len());
+        let bact_ref = alloc_zeros(&dev, dy.len());
+        let bdx_ref = alloc_zeros(&dev, x.len());
+        let bdw_ref = alloc_f32(&dev, &dw_init);
+        let bsplit = alloc_zeros(&dev, c_out * k_tot * b.max(4));
+
+        let icp = ImplicitConv2dParams {
+            batch: b as u32,
+            c_in: c_in as u32,
+            c_out: c_out as u32,
+            h_in: h_in as u32,
+            w_in: w_in as u32,
+            kh: kh as u32,
+            kw: kw as u32,
+            sh: sh as u32,
+            sw: sw as u32,
+            ph: ph as u32,
+            pw: pw as u32,
+            h_out: h_out as u32,
+            w_out: w_out as u32,
+            splits: 4,
+            has_act,
+            act_slope: 0.1,
+        };
+
+        let mut enc = dev.begin_batch().unwrap();
+        ops.conv2d_implicit_fwd_prec(
+            &mut enc,
+            bx.view(),
+            bw.view(),
+            bb.view(),
+            by_ref.view(),
+            bact_ref.view(),
+            icp,
+            false,
+        )
+        .unwrap();
+        ops.conv2d_implicit_bwd_dx(&mut enc, bdy.view(), bw.view(), bdx_ref.view(), icp, false)
+            .unwrap();
+        ops.conv2d_implicit_bwd_dw_prec(
+            &mut enc,
+            bdy.view(),
+            bx.view(),
+            bsplit.view(),
+            bdw_ref.view(),
+            icp,
+            1.0,
+            false,
+        )
+        .unwrap();
+        enc.commit_and_wait().unwrap();
+
+        let y_ref: Vec<f32> = by_ref.to_vec().unwrap();
+        let act_ref: Vec<f32> = bact_ref.to_vec().unwrap();
+        let dx_ref: Vec<f32> = bdx_ref.to_vec().unwrap();
+        let dw_ref: Vec<f32> = bdw_ref.to_vec().unwrap();
+
+        for &chunk_items in &[b, 2usize.min(b), 1usize] {
+            let col_cap = one_col * chunk_items;
+            let bcol = alloc_zeros(&dev, col_cap);
+            let by = alloc_zeros(&dev, dy.len());
+            let bact = alloc_zeros(&dev, dy.len());
+            let bdx = alloc_zeros(&dev, x.len());
+            let bdw = alloc_f32(&dev, &dw_init);
+
+            let mut enc = dev.begin_batch().unwrap();
+            let used_fwd = ops
+                .try_conv2d_cublas_fwd(
+                    &mut enc,
+                    bx.view(),
+                    bw.view(),
+                    bb.view(),
+                    by.view(),
+                    bact.view(),
+                    bcol.view(),
+                    col_cap,
+                    icp,
+                )
+                .unwrap();
+            let used_dx = ops
+                .try_conv2d_cublas_bwd_dx(
+                    &mut enc,
+                    bdy.view(),
+                    bw.view(),
+                    bcol.view(),
+                    col_cap,
+                    bdx.view(),
+                    icp,
+                )
+                .unwrap();
+            let used_dw = ops
+                .try_conv2d_cublas_bwd_dw(
+                    &mut enc,
+                    bdy.view(),
+                    bx.view(),
+                    bcol.view(),
+                    col_cap,
+                    bsplit.view(),
+                    c_out * k_tot * b.max(4),
+                    bdw.view(),
+                    icp,
+                    1.0,
+                )
+                .unwrap();
+            enc.commit_and_wait().unwrap();
+
+            if TestBackend::NAME == "CUDA" {
+                assert!(
+                    used_fwd && used_dx && used_dw,
+                    "CUDA must take cuBLASLt Conv2d path for \
+                     ({b},{c_in},{c_out},chunk={chunk_items})"
+                );
+                let dy_err = max_abs_diff(&by.to_vec().unwrap(), &y_ref);
+                let dact_err = if has_act != 0 {
+                    max_abs_diff(&bact.to_vec().unwrap(), &act_ref)
+                } else {
+                    0.0
+                };
+                let dx_err = max_abs_diff(&bdx.to_vec().unwrap(), &dx_ref);
+                let dw_err = max_abs_diff(&bdw.to_vec().unwrap(), &dw_ref);
+                // TF32 Tensor Cores have 10-bit mantissa (~1e-3 relative tolerance on inner
+                // products).
+                assert!(
+                    dy_err < 3e-2 && dact_err < 3e-2 && dx_err < 3e-2 && dw_err < 5e-2,
+                    "cuBLASLt Conv2d mismatch ({b},{c_in}->{c_out},chunk={chunk_items}): \
+                     y={dy_err:.3e} act={dact_err:.3e} dx={dx_err:.3e} dw={dw_err:.3e}"
+                );
+            } else {
+                assert!(!used_fwd && !used_dx && !used_dw);
+            }
+        }
+    }
+    println!(
+        "PASS Conv2d cuBLASLt NCHW parity & chunking ({})",
+        TestBackend::NAME
+    );
+}

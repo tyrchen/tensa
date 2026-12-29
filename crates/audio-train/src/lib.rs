@@ -4,6 +4,8 @@
 //! Runs identically on Apple Metal and NVIDIA CUDA (`--features cuda`), providing
 //! model-agnostic audio primitives:
 //! - [`GpuMelExtractor`] & [`GpuMultiResSpecLoss`]: GPU 24 kHz 80-Mel + 4-scale STFT spectral loss
+//! - [`AutogradSpecMelLoss`] & [`DiscGenBridgeFn`]: `tensa-autograd::Variable` differentiable
+//!   Multi-Resolution STFT + Log-Mel loss and zero-copy [`CombinedDisc`] autograd bridge
 //! - [`CombinedDisc`] & [`DiscWorkspace`]: standard HiFi-GAN MPD `[2,3,5,7,11]` + MRD `(512, 1024,
 //!   2048)` discriminators with WeightNorm Conv2d, Hinge/LSGAN, and feature matching
 //! - [`vocos24k::Vocos24k`]: native GPU `Vocos-mel-24khz` neural vocoder & 100-bin Mel extractor
@@ -15,6 +17,7 @@
 //! - [`GpuParam`] & [`DeviceAdamWWorkspace`]: GPU parameter and zero-sync AdamW wrappers
 #![forbid(unsafe_code)]
 
+pub mod autograd_loss;
 pub mod cfm;
 pub mod data;
 pub mod disc;
@@ -26,6 +29,10 @@ pub mod verify;
 pub mod vocos24k;
 pub mod wespeaker;
 
+pub use autograd_loss::{
+    AutogradSpecMelConfig, AutogradSpecMelLoss, DiscGenBridgeFn, delta_std_loss,
+    make_unnormalized_mel_fb, masked_bce_logits, masked_l1, masked_mse,
+};
 pub use cfm::{
     CFM_SIGMA_MIN, CfmMelNet, ConvNeXtBlockFilm, MEL_NORM_MEAN, MEL_NORM_STD, denormalize_mel_var,
     ema_update, normalize_mel,

@@ -483,8 +483,8 @@ fn test_should_keep_cuda_audio_train_kernels_with_grid_param_abi() {
         offset = sig_end;
     }
     assert_eq!(
-        kernel_count, 106,
-        "expected all 106 CUDA audio_train kernels to carry TENSA_GRID_PARAM"
+        kernel_count, 109,
+        "expected all 109 CUDA audio_train kernels to carry TENSA_GRID_PARAM"
     );
 }
 
