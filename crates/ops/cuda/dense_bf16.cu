@@ -949,7 +949,8 @@ __device__ __forceinline__ void bf16_gemm_m16_tc_impl(
     uint m_dim,
     uint k_dim,
     uint n_dim,
-    uint has_bias
+    uint has_bias,
+    uint3 tgid
 ) {
     constexpr uint BM = 16u;
     constexpr uint WARPS_N = 4u / WARPS_K;
@@ -958,7 +959,6 @@ __device__ __forceinline__ void bf16_gemm_m16_tc_impl(
     constexpr uint B_ROWS = (BN < 16u) ? 16u : BN;
     constexpr uint RED_SLOTS = WARPS_K - 1u;
 
-    const uint3 tgid = threadgroup_position_in_grid();
     const uint row0 = tgid.y * BM;
     const uint col0 = tgid.x * BN;
     if (row0 >= m_dim || col0 >= n_dim) return;
@@ -1152,7 +1152,7 @@ TENSA_KERNEL_BOUNDS(128, 4) bf16_gemm_m16_tc(
     uint m_dim, uint k_dim, uint n_dim, uint has_bias
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    bf16_gemm_m16_tc_impl<32u, 2u>(x, w, bias, y, m_dim, k_dim, n_dim, has_bias);
+    bf16_gemm_m16_tc_impl<32u, 2u>(x, w, bias, y, m_dim, k_dim, n_dim, has_bias, threadgroup_position_in_grid());
 #else
     (void)x; (void)w; (void)bias; (void)y; (void)m_dim; (void)k_dim; (void)n_dim; (void)has_bias;
 #endif
@@ -1164,7 +1164,7 @@ TENSA_KERNEL_BOUNDS(128, 3) bf16_gemm_m16n16_tc(
     uint m_dim, uint k_dim, uint n_dim, uint has_bias
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    bf16_gemm_m16_tc_impl<16u, 4u>(x, w, bias, y, m_dim, k_dim, n_dim, has_bias);
+    bf16_gemm_m16_tc_impl<16u, 4u>(x, w, bias, y, m_dim, k_dim, n_dim, has_bias, threadgroup_position_in_grid());
 #else
     (void)x; (void)w; (void)bias; (void)y; (void)m_dim; (void)k_dim; (void)n_dim; (void)has_bias;
 #endif
@@ -1176,7 +1176,7 @@ TENSA_KERNEL_BOUNDS(128, 3) bf16_gemm_m16n8_tc(
     uint m_dim, uint k_dim, uint n_dim, uint has_bias
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    bf16_gemm_m16_tc_impl<8u, 4u>(x, w, bias, y, m_dim, k_dim, n_dim, has_bias);
+    bf16_gemm_m16_tc_impl<8u, 4u>(x, w, bias, y, m_dim, k_dim, n_dim, has_bias, threadgroup_position_in_grid());
 #else
     (void)x; (void)w; (void)bias; (void)y; (void)m_dim; (void)k_dim; (void)n_dim; (void)has_bias;
 #endif
