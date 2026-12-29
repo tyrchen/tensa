@@ -202,6 +202,7 @@ half.workspace = true
 image.workspace = true
 safetensors.workspace = true
 tempfile = "3.27.0"
+tensa-studio.workspace = true
 tokenizers.workspace = true
 tower = { workspace = true, features = ["util"] }
 
@@ -272,6 +273,10 @@ required-features = ["qwen4", "asr", "tts", "music", "video", "image", "svg", "r
 name = "server_security_and_protocol_fuzz_e2e"
 required-features = ["qwen4", "asr", "tts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
 
+[[test]]
+name = "extensible_host_e2e"
+required-features = ["qwen4"]
+
 [[example]]
 name = "multi_agent_bench"
 required-features = ["qwen4"]
@@ -283,3 +288,7 @@ required-features = ["gemma4"]
 [[example]]
 name = "host_multi_model_auth"
 required-features = ["qwen4", "gemma4"]
+
+[[example]]
+name = "host_qwen4_custom_accelerator"
+required-features = ["qwen4"]

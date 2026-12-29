@@ -8,7 +8,11 @@
 
 1. **One GPU Substrate for Both Inference and Training**: `tensa-core`, `tensa-metal`, `tensa-cuda`, and `tensa-ops` provide a single backend-neutral `Backend` + `TrainBackend` + `SharedTrainOps<B>` layer. Every forward and backward kernel has symmetric Metal (Metal 2.4 / 3.1 / 4.0 NAX) and CUDA (NVRTC runtime-compiled `sm_75 / 80 / 89 / 90`) implementations with `#![forbid(unsafe_code)]` across every model, training, runtime, server, and CLI crate.
 2. **Zero-Idle On-Demand Model Lifecycle**: `tensa-runtime` boots at `0.00 GiB`, coalesces concurrent cold loads (`singleflight`), tracks RAII leases, and reclaims GPU memory back to `0.00 GiB` via configurable TTL (`--keep-alive-s`) or LRU eviction.
-3. **Pure-Host Plugin Kernel & Built-In Adapters**: `tensa-server` (`crates/server`) is a zero-model-dependency HTTP/SSE/WebSocket host kernel exposing `TensaHost`, `ModelAdapter`, `CapabilityPlugin`, `ChatBackend`, `SpeechBackend`, `CheckpointDetector`, `HostAuthPolicy`, and `HostRateLimitPolicy`. All 11 built-in model adapters and interactive training routes (`/v1/train/sessions/*`) live in workspace-only `crates/server-builtins` (`tensa-server-builtins`, `publish = false`).
+3. **Full-Stack Pluggable Host, Opt-In Built-Ins, Studio & Hardware Accelerators**:
+   - `tensa-server` (`crates/server`) is a zero-model-dependency HTTP/SSE/WebSocket host kernel exposing `TensaHost`, `ModelAdapter`, `CapabilityPlugin`, `ChatBackend`, `SpeechBackend`, `CheckpointDetector`, `StudioPanelDescriptor`, `HostAuthPolicy`, `HostRateLimitPolicy`, and the model-agnostic `tensa_server::kit` adapter toolkit (`Checkpoint`, `checkpoint!`, `managed::mount_once`, `CountersMetricsSource`, `json_bad_request`).
+   - `tensa-server-builtins` (`crates/server-builtins`) is a publishable opt-in crate (`default = []`) exposing built-in adapters (`Qwen4`, `Gemma4`, `Inkling2`, `Nemotron`, `CohereAsr`, `VoxCpm`, `IndexTts`, `CosyVoice3`, `F5Tts`, `AceMusic`, `Ltx`, `Wan`, `FluxSchnell`, `UnlimitedSvg`, `Realtime`, `StrandsDecider`, `EmbeddingGemma2`, `Training`) per feature flag so external repositories pull only the model families they register.
+   - `tensa-studio` (`crates/studio`) packages the embeddable Tensa Studio static asset router (`router`, `embedded_router`) independently of `tensa-cli`; Studio dynamically filters built-in tabs from `/v1/runtime/status` `capabilities`, mounts external `studioPanels` inside same-origin sandboxed iframes, and displays per-model `runtimeMetadata`.
+   - `tensa-qwen4` exposes `PrefillAcceleratorFactory`, `PrefillAccelerator`, and `Qwen4PrefillContext` (wired through `Qwen4::prefill_accelerator(...)`), paired with `MetalContext::wrap_raw_shared_buffer` and `MetalBuffer::contents_ptr` for out-of-tree heterogeneous accelerators (such as ANE or custom co-processors) without forking `tensa`.
 4. **Zero-PyTorch Native Training**: `crates/lm-train` shares frozen base weights directly across SFT, DPO, KV-cached generative GRPO rollouts, Model Router hidden extraction, and Context Cartridge prefix distillation — avoiding dual-engine (vLLM + PyTorch) memory duplication.
 
 ---
@@ -25,8 +29,9 @@ tensa/
 │   ├── ops/           # Shared BF16/FP32/Q8/Q4 inference + training kernels (Apple CCE, QLoRA, SDPA bwd, 8-bit AdamW)
 │   ├── lm-train/      # Zero-PyTorch dense Causal LM trainer (SFT, DPO, GRPO, Planner, Model Router, Context Cartridge)
 │   ├── runtime/         # On-demand ModelManager (singleflight load, TTL/LRU eviction, leases, Jobs, Artifacts)
-│   ├── server/          # Zero-model pure-host kernel (TensaHost, ModelAdapter, CapabilityPlugin, auth/rate-limit, lifecycle)
-│   ├── server-builtins/ # Workspace-only built-in adapters, routers & discovery detectors for all 11 model families + /v1/train/sessions/*
+│   ├── server/          # Zero-model pure-host kernel (TensaHost, ModelAdapter, CapabilityPlugin, kit, StudioPanelDescriptor)
+│   ├── server-builtins/ # Publishable opt-in (default = []) built-in adapters & discovery detectors for all model families + /v1/train/sessions/*
+│   ├── studio/          # Publishable embeddable Tensa Studio static asset router (tensa-studio)
 │   └── tensa/           # Unified facade crate & DefaultBackend selector (Metal on macOS, CUDA with --features cuda)
 ├── models/
 │   ├── qwen4/           # tensa-qwen4 (core + tokenizer + engine) on shared tensa-qwen4-backend (GDN + QSA + HC + PLE + MoE + MTP)
@@ -58,17 +63,19 @@ The graph follows `cargo metadata --no-deps --format-version 1` at **v0.13.0**. 
 
 ```text
 Applications & embedders
-  apps/cli (tensa-cli) ───────────────► tensa-server-builtins ──► tensa-server + models/*
-  External Rust applications ─────────► tensa-server (TensaHost + custom ModelAdapter)
-  Studio ··············· HTTP ·······► tensa-server (REST, SSE, WebSocket)
+  apps/cli (tensa-cli) ───────────────► tensa-server-builtins + tensa-studio ──► tensa-server + models/*
+  External Rust applications ─────────► tensa-server (+ optional tensa-server-builtins/features + tensa-studio)
+  Studio ··············· HTTP ·······► tensa-server (REST, SSE, WebSocket, /v1/runtime/capabilities, studioPanels)
 
 Runtime & hosting
   tensa-server (pure host, 0 models) ─┬─► tensa-runtime ─► tensa-core
                                       └─► tensa + tensa-core
 
-  tensa-server-builtins (workspace) ──┬─► tensa-server
-                                      ├─► models/* (consolidated tensa-* crates, by feature)
+  tensa-server-builtins (opt-in []) ──┬─► tensa-server (reuses tensa_server::kit)
+                                      ├─► models/* (consolidated tensa-* crates, strictly opt-in by feature)
                                       └─► tensa-lm-train + tensa-ops (train)
+
+  tensa-studio ───────────────────────► axum + rust-embed + tower-http (zero model dependencies)
 
 Core & compute
   crates/tensa (facade) ─┬─► tensa-data
@@ -82,11 +89,11 @@ Core & compute
              └─► tensa-metal-build (Apple build dependency)
 ```
 
-**Embedding.** An external Rust application needs only `tensa-server` (zero `models/*` dependencies) to build a [`tensa_server::host::TensaHost`](../../crates/server/src/host/mod.rs) and register custom [`ModelAdapter`](../../crates/server/src/host/adapter.rs) implementations (chat, speech, custom routes, request guards, health/metrics contributors, and LIFO shutdown hooks). `tensa-cli` uses the workspace-only [`tensa-server-builtins`](../../crates/server-builtins/Cargo.toml) crate to wire all 11 built-in model families and interactive training. [Studio](../../apps/studio/) is a network client with no Rust dependency on Tensa.
+**Embedding.** External Rust applications depend on `tensa-server` (zero `models/*` dependencies) to build a [`tensa_server::host::TensaHost`](../../crates/server/src/host/mod.rs), register custom [`ModelAdapter`](../../crates/server/src/host/adapter.rs) implementations (chat, speech, custom routes, Studio extension panels via `StudioPanelDescriptor`, request guards, health/metrics contributors, and LIFO shutdown hooks), optionally pull only the built-in model families they need from [`tensa-server-builtins`](../../crates/server-builtins/Cargo.toml) (`default = []`, e.g. `features = ["qwen4"]`, with `Qwen4::prefill_accelerator(...)` for out-of-tree hardware offload), and optionally embed the dynamic capability-driven Studio UI via [`tensa-studio`](../../crates/studio/Cargo.toml). See [`host_qwen4_custom_accelerator.rs`](../../crates/server-builtins/examples/host_qwen4_custom_accelerator.rs) for a complete external-host skeleton.
 
 ### Consolidated Model Families & Built-In Server Features
 
-Each model family is consolidated into a single `tensa-*` crate (preserving only the two cross-family shared backbones `tensa-qwen4-backend` and `tensa-gemma4-backbone`, plus the isolated macOS AudioToolbox FFI wrapper `tensa-voxcpm-au-timepitch`). The workspace-only [`tensa-server-builtins`](../../crates/server-builtins/Cargo.toml) manifest enables the built-in adapters below by default while `tensa-server` stays completely model-agnostic.
+Each model family is consolidated into a single `tensa-*` crate (preserving only the two cross-family shared backbones `tensa-qwen4-backend` and `tensa-gemma4-backbone`, plus the isolated macOS AudioToolbox FFI wrapper `tensa-voxcpm-au-timepitch`). [`tensa-server-builtins`](../../crates/server-builtins/Cargo.toml) ships with `default = []` so callers opt into only the families they register while `tensa-server` stays completely model-agnostic.
 
 | Built-in feature | Family under `models/` | Consolidated crate dependency path |
 | --- | --- | --- |
@@ -106,14 +113,15 @@ Each model family is consolidated into a single `tensa-*` crate (preserving only
 
 ### Published Crates & Topological Publish Order
 
-Read each row left to right, then top to bottom. The [Makefile](../../Makefile) publishes all **37 public `tensa` crates** (21 core platform + pure-host `tensa-server` crates and 16 consolidated `tensa-*` model family crates) to crates.io in strict topological order. The remaining 5 workspace crates (`tensa-cli`, `tensa-server-builtins`, `tensa-conformance`, `qwen4-rs-conformance`, `qwen4-rs-reference`) are marked `publish = false`.
+Read each row left to right, then top to bottom. The [Makefile](../../Makefile) publishes all **46 public `tensa` crates** (core platform, pure-host `tensa-server`, embeddable `tensa-studio`, consolidated `tensa-*` model family crates, and opt-in `tensa-server-builtins`) to crates.io in strict topological order. The remaining workspace-only crates (`tensa-cli`, `tensa-conformance`, `qwen4-rs-conformance`, `qwen4-rs-reference`) are marked `publish = false`.
 
 | Tier | Crates in publish order |
 | --- | --- |
-| Foundation | `tensa-core`, `tensa-metal-build`, `tensa-data`, `tensa-cpu`, `tensa-cuda`, `tensa-metal`, `tensa-runtime`, `tensa-ops` |
-| Tensor, training, facade & host | `tensa-tensor`, `tensa-autograd`, `tensa-nn`, `tensa-graph`, `tensa-optim`, `tensa-import`, `tensa-audio-train`, `tensa-vision-train`, `tensa-lm-train`, `tensa`, `tensa-server` |
+| Foundation | `tensa-core`, `tensa-hub`, `tensa-metal-build`, `tensa-cpu`, `tensa-cuda`, `tensa-metal`, `tensa-guidance`, `tensa-runtime`, `tensa-ops` |
+| Tensor, training, facade, host & Studio | `tensa-tensor`, `tensa-data`, `tensa-autograd`, `tensa-nn`, `tensa-graph`, `tensa-optim`, `tensa-dist`, `tensa-import`, `tensa-audio-train`, `tensa-vision-train`, `tensa-lm-train`, `tensa`, `tensa-server`, `tensa-studio` |
 | Shared model backbones & FFI | `tensa-qwen3`, `tensa-qwen3-asr`, `tensa-qwen4-backend`, `tensa-gemma4-backbone`, `tensa-voxcpm-au-timepitch` |
-| Model family engines | `tensa-qwen4`, `tensa-gemma4`, `tensa-strands-decider`, `tensa-embedding-gemma2`, `tensa-fish-realtime`, `tensa-cohere-asr`, `tensa-voxcpm`, `tensa-index-tts`, `tensa-ace-music`, `tensa-ltx`, `tensa-wan`, `tensa-flux-schnell`, `tensa-unlimited-svg` |
+| Model family engines | `tensa-qwen4`, `tensa-gemma4`, `tensa-inkling2`, `tensa-nemotron`, `tensa-strands-decider`, `tensa-embedding-gemma2`, `tensa-fish-realtime`, `tensa-cohere-asr`, `tensa-voxcpm`, `tensa-index-tts`, `tensa-cosyvoice3`, `tensa-f5-tts`, `tensa-ace-music`, `tensa-ltx`, `tensa-wan`, `tensa-flux-schnell`, `tensa-unlimited-svg` |
+| Opt-in built-in adapters | `tensa-server-builtins` (`default = []`) |
 
 Run `make check-crate-metadata` to validate the publish order and crate manifests, then `DRY_RUN=1 make publish-crates` to package the platform graph locally and check archive sizes.
 

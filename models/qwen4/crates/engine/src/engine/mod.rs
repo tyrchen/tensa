@@ -7,6 +7,7 @@
 //! - Encodes all 40 decoder layers (30 Gated DeltaNet + 10 QSA with automatic long-context sparse
 //!   indexer + Layer-1 PLE + 81 Hyper-Connections + 40 End-to-End Fused MoE + 6-bit `lm_head` + GPU
 //!   Top-P/Argmax) + single-command-list Lightning MTP (`K` draft + `K + 1` verify) onto the GPU.
+pub mod accelerator;
 pub mod cache;
 pub mod config;
 pub mod dflash2;
@@ -25,6 +26,10 @@ pub mod vision;
 pub mod vision_preprocess;
 pub mod vocab;
 
+pub use accelerator::{
+    PendingPrefillAccelerator, PrefetchedPleWindow, PrefillAccelerator, PrefillAcceleratorFactory,
+    Qwen4PrefillContext,
+};
 pub use cache::{GdnStateDtype, LayerCache, ModelCache, Scratch, VerifyTrace};
 pub use config::{
     DEFAULT_IMAGE_TOKEN_ID, DEFAULT_VIDEO_TOKEN_ID, DEFAULT_VISION_END_TOKEN_ID,

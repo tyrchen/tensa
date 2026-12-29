@@ -862,6 +862,27 @@ pub struct ModelCache<B: Backend> {
 }
 
 impl<B: Backend> ModelCache<B> {
+    #[cfg(test)]
+    pub(crate) fn empty_for_tests() -> Self {
+        Self {
+            layers: Vec::new(),
+            mtp_layer: None,
+            last_h: None,
+            dflash2_tail: None,
+            processed_tokens: 0,
+            rope_delta: 0,
+            pending_pos_0: [0, 0, 0],
+            pending_pos_0_block: None,
+            mtp_pending_pos_0: [0, 0, 0],
+            mtp_pending_pos_0_block: None,
+            max_ctx: 4096,
+            gdn_state_dtype: GdnStateDtype::Fp32,
+            gdn_state_dirty: false,
+            host_tok_idx_buf: None,
+            q4_accum_buf: None,
+        }
+    }
+
     /// Allocates a single QSA layer cache slot packed into one aligned GPU allocation (shared by
     /// main QSA layers and the 1-layer MTP head).
     ///

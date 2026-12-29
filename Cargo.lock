@@ -8803,6 +8803,7 @@ dependencies = [
  "tensa-runtime",
  "tensa-server",
  "tensa-strands-decider",
+ "tensa-studio",
  "tensa-tensor",
  "tensa-unlimited-svg",
  "tensa-voxcpm",

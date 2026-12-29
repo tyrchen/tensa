@@ -861,6 +861,75 @@ impl<B: Backend> DiskPleTable<B> {
         Ok(())
     }
 
+    /// Reads the rolling `ngram_size - 1` PLE n-gram tail from a host-visible cache buffer.
+    pub(crate) fn read_tail_host(&self, ple_nt: &B::Buffer) -> Result<Vec<i32>> {
+        let prev_len = (self.core.ngram_size as usize).saturating_sub(1);
+        Self::read_buf_i32s(ple_nt, prev_len)
+    }
+
+    /// Prefetches and dequantizes on-disk PLE rows for an entire `token_ids` window on CPU,
+    /// returning `(embeddings_bf16, new_tail)` so callers can overlap NVMe I/O with co-processor
+    /// compute before uploading per-chunk slices via [`Self::encode_upload_prefetched_chunk`].
+    pub(crate) fn prefetch_window_host(
+        &self,
+        prev_tail: &[i32],
+        token_ids: &[i32],
+        eos_token_id: i64,
+    ) -> Result<(Vec<u16>, Vec<i32>)> {
+        let prev_len = (self.core.ngram_size as usize).saturating_sub(1);
+        let d_total = (self.core.num_heads as usize).saturating_mul(self.core.head_dim as usize);
+        let total_elems = token_ids.len().saturating_mul(d_total);
+        let mut emb_bf16 = vec![0_u16; total_elems];
+        let mut new_tail = vec![0_i32; prev_len];
+        self.lookup_bf16(
+            prev_tail,
+            token_ids,
+            eos_token_id,
+            1.0,
+            &mut emb_bf16,
+            &mut new_tail,
+        )?;
+        Ok((emb_bf16, new_tail))
+    }
+
+    /// Uploads a host-prefetched BF16 PLE chunk into `ple_emb_v` and writes the updated rolling
+    /// n-gram tail into `ple_nt_nxt` without repeating disk reads.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_upload_prefetched_chunk(
+        &self,
+        ctx: &B,
+        batch: &mut B::Batch,
+        pipes: &Qwen4Kernels<B>,
+        ple_nt_nxt: &mut B::Buffer,
+        chunk_bf16: &[u16],
+        new_tail: &[i32],
+        ple_emb_v: B::View<'_>,
+    ) -> Result<()> {
+        let total_elems = chunk_bf16.len();
+        let total_bytes = total_elems.saturating_mul(2);
+        let mut staging = self.staging_emb.lock().unwrap_or_else(|e| e.into_inner());
+        if staging.len_bytes() < total_bytes {
+            *staging = ctx.alloc_zeroed_buffer(total_bytes, Placement::Host)?;
+        }
+        let dst_bytes = &mut staging.as_mut_bytes()?[..total_bytes];
+        for (chunk, &u) in dst_bytes.as_chunks_mut::<2>().0.iter_mut().zip(chunk_bf16) {
+            chunk.copy_from_slice(&u.to_le_bytes());
+        }
+        Self::write_buf_i32s(ple_nt_nxt, new_tail)?;
+        let count_elems = u32::try_from(total_elems).map_err(|_| {
+            EngineError::InvalidInput("PLE staging elems exceed u32::MAX".to_owned())
+        })?;
+        pipes.copy_bf16_slice(
+            batch,
+            staging.slice(0, total_bytes)?,
+            ple_emb_v,
+            0,
+            0,
+            count_elems,
+        )?;
+        Ok(())
+    }
+
     /// Executes solo on-disk PLE lookup for `encode_forward_impl`, flushing any prior GPU writes
     /// in `batch` ONLY when `flush_prior_gpu` is `true` (e.g. deferred `ple_rollback` or fused
     /// GPU `mtp_draft` prepended to this batch).
