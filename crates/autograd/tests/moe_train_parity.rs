@@ -303,11 +303,13 @@ fn test_metal_zero_sync_grouped_moe_gradcheck() {
 #[cfg(feature = "cuda")]
 #[test]
 fn test_cuda_zero_sync_grouped_moe_gradcheck_and_tc_parity() {
-    use tensa_core::Backend;
-    let cuda_dev = Device::new(Arc::new(
-        tensa_cuda::CudaContext::open().expect("open cuda"),
-    ))
-    .expect("cuda dev");
+    use tensa_core::{Backend, BackendError};
+    let cuda = match tensa_cuda::CudaContext::open() {
+        Ok(ctx) => ctx,
+        Err(BackendError::NoDevice) => return,
+        Err(err) => panic!("open cuda: {err}"),
+    };
+    let cuda_dev = Device::new(Arc::new(cuda)).expect("cuda dev");
     run_moe_suite(&cuda_dev, "cuda");
     cuda_dev.flush().expect("flush");
 

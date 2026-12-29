@@ -687,11 +687,13 @@ fn test_metal_families_ops_gradcheck_and_zero_sync() {
 #[cfg(feature = "cuda")]
 #[test]
 fn test_cuda_families_ops_gradcheck_and_zero_sync() {
-    use tensa_core::Backend;
-    let dev = Device::new(Arc::new(
-        tensa_cuda::CudaContext::open().expect("open cuda"),
-    ))
-    .expect("cuda dev");
+    use tensa_core::{Backend, BackendError};
+    let cuda = match tensa_cuda::CudaContext::open() {
+        Ok(ctx) => ctx,
+        Err(BackendError::NoDevice) => return,
+        Err(err) => panic!("open cuda: {err}"),
+    };
+    let dev = Device::new(Arc::new(cuda)).expect("cuda dev");
     run_families_ops_suite(&dev, "cuda");
     dev.flush().expect("flush");
     assert_eq!(dev.allocator().stats().live_bytes, 0);
