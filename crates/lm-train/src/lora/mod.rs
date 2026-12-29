@@ -124,7 +124,13 @@ impl<B: Backend> CausalLoraTrainer<B> {
 
         let rope = RopeCache::build(dev, cfg, 1024)?;
         let scratch = TrainScratch::allocate(dev, cfg, rank, 256)?;
-        let cce_scratch = CceScratch::allocate(dev, config.cce_chunk_s, config.cce_chunk_v)?;
+        let cce_scratch = if config.cce_chunk_s == CceScratch::<B>::DEFAULT_CHUNK_S
+            && config.cce_chunk_v == CceScratch::<B>::DEFAULT_CHUNK_V
+        {
+            CceScratch::with_adaptive_budget(dev)?
+        } else {
+            CceScratch::allocate(dev, config.cce_chunk_s, config.cce_chunk_v)?
+        };
 
         Ok(Self {
             model,

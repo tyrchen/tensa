@@ -704,6 +704,38 @@ fn run_suite<B: Backend + TrainBackend>(
             0,
             cce_flops,
         );
+
+        let adaptive_scratch = CceScratch::with_adaptive_budget(backend.as_ref())
+            .expect("CceScratch::with_adaptive_budget");
+        let us_cce_adaptive = measure_step_batch(backend, 3, iters, |batch| {
+            train_ops.chunked_ce_bwd_bf16_ex(
+                batch,
+                &hidden,
+                &lm_head,
+                &targets,
+                &row_w,
+                &d_hidden,
+                Some(&d_lm_head),
+                &loss_out,
+                &lp_out,
+                &adaptive_scratch,
+                &cce_p,
+                false,
+            )
+        });
+        push_entry(
+            &mut entries,
+            "apple_cce_adaptive_fwd_bwd_v151936",
+            &format!(
+                "S={seq_len},D={hidden_dim},V={vocab},scratch={}MiB",
+                adaptive_scratch.memory_bytes() / (1024 * 1024)
+            ),
+            "bf16",
+            iters,
+            us_cce_adaptive,
+            0,
+            cce_flops,
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -780,6 +812,43 @@ fn run_suite<B: Backend + TrainBackend>(
             "bf16",
             iters,
             us_kl,
+            0,
+            kl_flops,
+        );
+
+        let adaptive_cce = CceScratch::with_adaptive_budget(backend.as_ref())
+            .expect("CceScratch::with_adaptive_budget");
+        let adaptive_dist = DistillScratch::for_cce(backend.as_ref(), &adaptive_cce)
+            .expect("DistillScratch::for_cce");
+        let us_kl_adaptive = measure_step_batch(backend, 3, iters, |batch| {
+            distill_ops.chunked_topk_kl_bwd_bf16_ex(
+                &train_ops,
+                batch,
+                &hidden,
+                &lm_head,
+                &t_ids,
+                &t_probs,
+                &row_weights,
+                None,
+                &d_hidden,
+                Some(&d_lm),
+                &kl_out,
+                &adaptive_cce,
+                &adaptive_dist,
+                &kl_p,
+                false,
+            )
+        });
+        push_entry(
+            &mut entries,
+            "distill_adaptive_topk_kl_bwd_v151936",
+            &format!(
+                "S={seq_len},D={hidden_dim},V={vocab},K={top_k},scratch={}MiB",
+                adaptive_cce.memory_bytes() / (1024 * 1024)
+            ),
+            "bf16",
+            iters,
+            us_kl_adaptive,
             0,
             kl_flops,
         );

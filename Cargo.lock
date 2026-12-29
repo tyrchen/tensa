@@ -8041,7 +8041,6 @@ dependencies = [
  "mime_guess",
  "reqwest 0.13.5",
  "rusqlite",
- "rust-embed",
  "safetensors",
  "secrecy",
  "serde",
@@ -8059,8 +8058,8 @@ dependencies = [
  "tensa-server",
  "tensa-server-builtins",
  "tensa-strands-decider",
+ "tensa-studio",
  "tokio",
- "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -8804,6 +8803,7 @@ dependencies = [
  "tensa-runtime",
  "tensa-server",
  "tensa-strands-decider",
+ "tensa-studio",
  "tensa-tensor",
  "tensa-unlimited-svg",
  "tensa-voxcpm",
@@ -8838,6 +8838,19 @@ dependencies = [
  "tensa-ops",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",
+ "tracing",
+]
+
+[[package]]
+name = "tensa-studio"
+version = "0.17.1"
+dependencies = [
+ "axum",
+ "mime_guess",
+ "rust-embed",
+ "tempfile",
+ "tokio",
+ "tower-http 0.7.1",
  "tracing",
 ]
 

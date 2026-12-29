@@ -48,8 +48,10 @@ pub enum RecommendedMethod {
     Dpo,
     /// Group Relative Policy Optimization with rule verifier.
     Grpo,
-    /// Domain vocabulary ASR LoRA fine-tuning.
+    /// Domain vocabulary ASR LoRA / multimodal fine-tuning.
     Asr,
+    /// Bidirectional cross-encoder listwise candidate reranker fine-tuning.
+    Reranker,
     /// Soft-prefix Context Cartridge document injection.
     Cartridge,
 }
@@ -183,10 +185,28 @@ impl SmartTrainAdvisor {
                 true,
                 3e-3_f32,
                 (bf16_weights / 2).saturating_add(act_overhead),
-                "Detected ASR audio-transcript dataset -> lightweight ASR LoRA (~544 KiB adapter, \
-                 0 ms fused overhead)."
+                "Detected ASR audio-transcript dataset -> multimodal AuT / Cohere ASR fine-tuning."
                     .to_owned(),
             ),
+            DetectedDatasetKind::Reranker => {
+                let qat_bits = match req.deployment {
+                    DeploymentTarget::EdgeQ4 => Some(4),
+                    DeploymentTarget::EdgeQ8 => Some(8),
+                    _ => None,
+                };
+                (
+                    RecommendedMethod::Reranker,
+                    "bf16".to_owned(),
+                    0,
+                    qat_bits,
+                    true,
+                    1e-4_f32,
+                    (full_vram_q8 / 4).saturating_add(act_overhead),
+                    "Detected candidate-group reranking JSONL -> bidirectional cross-encoder \
+                     listwise reranker."
+                        .to_owned(),
+                )
+            }
             DetectedDatasetKind::Dpo => {
                 let (q, v) = if fits(qlora_q8_vram) {
                     ("q8".to_owned(), qlora_q8_vram)

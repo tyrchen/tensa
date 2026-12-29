@@ -52,6 +52,7 @@ pub struct LoadedLtx {
     model_id: String,
     memory_bytes: u64,
     capabilities: Vec<ModelCapability>,
+    runtime_metadata: std::collections::BTreeMap<String, String>,
 }
 
 impl LoadedLtx {
@@ -82,12 +83,17 @@ impl LoadedLtx {
                     reason: err.to_string(),
                 }
             })?;
+        let runtime_metadata = std::collections::BTreeMap::from([(
+            "residency".to_owned(),
+            format!("{policy:?}").to_ascii_lowercase(),
+        )]);
         Ok(Self {
             pipeline: Some(Arc::new(pipeline)),
             backend,
             model_id,
             memory_bytes: estimated_floor_bytes,
             capabilities: vec![ModelCapability::Video],
+            runtime_metadata,
         })
     }
 
@@ -121,6 +127,10 @@ impl LoadedModel for LoadedLtx {
 
     fn capabilities(&self) -> &[ModelCapability] {
         &self.capabilities
+    }
+
+    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
+        self.runtime_metadata.clone()
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -180,6 +190,7 @@ pub struct LoadedWan {
     model_id: String,
     memory_bytes: u64,
     capabilities: Vec<ModelCapability>,
+    runtime_metadata: std::collections::BTreeMap<String, String>,
 }
 
 impl LoadedWan {
@@ -205,12 +216,19 @@ impl LoadedWan {
             id: model_id.clone(),
             reason: err.to_string(),
         })?;
+        let variant_label = preferred_variant.map_or_else(
+            || "auto".to_owned(),
+            |v| format!("{v:?}").to_ascii_lowercase(),
+        );
+        let runtime_metadata =
+            std::collections::BTreeMap::from([("variant".to_owned(), variant_label)]);
         Ok(Self {
             pipeline: Some(Arc::new(pipeline)),
             backend,
             model_id,
             memory_bytes: estimated_floor_bytes,
             capabilities: vec![ModelCapability::Video],
+            runtime_metadata,
         })
     }
 
@@ -244,6 +262,10 @@ impl LoadedModel for LoadedWan {
 
     fn capabilities(&self) -> &[ModelCapability] {
         &self.capabilities
+    }
+
+    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
+        self.runtime_metadata.clone()
     }
 
     fn as_any(&self) -> &dyn Any {

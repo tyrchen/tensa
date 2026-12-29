@@ -1,5 +1,8 @@
 //! Explicit sources for plugins which also support daemon discovery.
 
+#[cfg(feature = "decide")]
+use std::collections::HashSet;
+
 use tensa_server::{PluginContext, PluginRegistration};
 
 use super::*;
@@ -17,6 +20,7 @@ fn plugin_to_adapter_reg(reg: PluginRegistration) -> AdapterRegistration {
     out.preload_models = reg.preload_models;
     out.v1_router = reg.v1_router;
     out.root_router = reg.root_router;
+    out.studio_panels = reg.studio_panels;
     out.max_body_bytes = reg.max_body_bytes;
     out
 }

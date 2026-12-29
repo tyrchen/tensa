@@ -297,24 +297,26 @@ import time
 import urllib.request
 from pathlib import Path
 
-# Publish all 42 public tensa crates (21 platform + 21 model/backbone crates)
-# in strict topological order (`clade:RFC-157`, `clade:RFC-159`).
+# Publish all 46 public tensa crates in strict topological order
+# (`clade:RFC-157`, `clade:RFC-159`, `clade:DES-566`).
 crates = [
     # Foundation & core compute
     "tensa-core", "tensa-hub", "tensa-metal-build", "tensa-cpu", "tensa-cuda",
     "tensa-metal", "tensa-guidance", "tensa-runtime", "tensa-ops",
-    # Tensor, data, autograd, training, facade & pure-host server
+    # Tensor, data, autograd, training, facade, pure-host server & Studio UI
     "tensa-tensor", "tensa-data", "tensa-autograd", "tensa-nn", "tensa-graph",
     "tensa-optim", "tensa-dist", "tensa-import", "tensa-audio-train", "tensa-vision-train",
-    "tensa-lm-train", "tensa", "tensa-server",
+    "tensa-lm-train", "tensa", "tensa-server", "tensa-studio",
     # Shared model backbones & isolated FFI wrappers
     "tensa-qwen3", "tensa-qwen3-asr",
     "tensa-qwen4-backend", "tensa-gemma4-backbone", "tensa-voxcpm-au-timepitch",
     # Consolidated tensa-* model family engines
     "tensa-qwen4", "tensa-gemma4", "tensa-inkling2", "tensa-nemotron", "tensa-strands-decider", "tensa-embedding-gemma2",
     "tensa-fish-realtime", "tensa-cohere-asr", "tensa-voxcpm", "tensa-index-tts",
-    "tensa-cosyvoice3", "tensa-ace-music", "tensa-ltx", "tensa-wan", "tensa-flux-schnell",
+    "tensa-cosyvoice3", "tensa-f5-tts", "tensa-ace-music", "tensa-ltx", "tensa-wan", "tensa-flux-schnell",
     "tensa-unlimited-svg",
+    # Opt-in built-in server adapters & detectors (default = [])
+    "tensa-server-builtins",
 ]
 
 metadata = json.loads(subprocess.check_output(

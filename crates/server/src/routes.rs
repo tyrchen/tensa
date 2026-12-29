@@ -14,13 +14,13 @@ use axum::{
 };
 use futures_util::stream::{self, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use tensa_runtime::{AcquireOptions, ModelCapability, ModelSnapshot, RuntimeError};
+use tensa_runtime::{AcquireOptions, ModelCapability, ModelSnapshot, RuntimeError, RuntimeStatus};
 use tokio::io::AsyncReadExt;
 
 use crate::{
     TensaServerState,
     chat_catalog::{Catalog, ChatCatalog},
-    host::OpenAiModelCard,
+    host::{OpenAiModelCard, StudioPanelDescriptor},
 };
 
 /// Structured JSON error envelope returned by platform endpoints.
@@ -290,9 +290,41 @@ pub async fn get_model(State(state): State<TensaServerState>, Path(id): Path<Str
     }
 }
 
+/// Response payload for `GET /v1/runtime/status` combining [`RuntimeStatus`] with host
+/// capability and Studio panel self-description (`clade:DES-566`).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeStatusResponse {
+    #[serde(flatten)]
+    status: RuntimeStatus,
+    capabilities: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    studio_panels: Vec<StudioPanelDescriptor>,
+}
+
+/// Response payload for `GET /v1/runtime/capabilities` (`clade:DES-566`).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeCapabilitiesResponse {
+    capabilities: Vec<String>,
+    studio_panels: Vec<StudioPanelDescriptor>,
+}
+
 /// `GET /v1/runtime/status`
 pub async fn runtime_status(State(state): State<TensaServerState>) -> impl IntoResponse {
-    Json(state.models.status())
+    Json(RuntimeStatusResponse {
+        status: state.models.status(),
+        capabilities: state.advertised_capabilities,
+        studio_panels: state.studio_panels,
+    })
+}
+
+/// `GET /v1/runtime/capabilities`
+pub async fn runtime_capabilities(State(state): State<TensaServerState>) -> impl IntoResponse {
+    Json(RuntimeCapabilitiesResponse {
+        capabilities: state.advertised_capabilities,
+        studio_panels: state.studio_panels,
+    })
 }
 
 /// `GET /v1/runtime/models`

@@ -447,6 +447,44 @@ fn run_distill_parity<B: TrainBackend>(dev: &Arc<B>) -> Result<()> {
             cosine_sim(&gdw, &rdw) >= 0.9995,
             "distill multistream dW mismatch"
         );
+
+        // Adaptive budget parity (`CceScratch::with_adaptive_budget` + `DistillScratch::for_cce`).
+        let adapt_cce = CceScratch::with_adaptive_budget(dev.as_ref())?;
+        let adapt_dist = DistillScratch::for_cce(dev.as_ref(), &adapt_cce)?;
+        let mut b_ad = dev.begin_batch()?;
+        distill_ops.chunked_topk_kl_bwd_bf16_ex(
+            &train_ops,
+            &mut b_ad,
+            &hm_b,
+            &wm_b,
+            &tid_b,
+            &tp_b,
+            &rw_b,
+            None,
+            &got_dh,
+            Some(&got_dw),
+            &got_loss,
+            &adapt_cce,
+            &adapt_dist,
+            &kl_m,
+            false,
+        )?;
+        b_ad.commit_and_wait()?;
+        let al = read_f32(dev.as_ref(), &got_loss, sm)?;
+        let adh = read_bf16_as_f32(dev.as_ref(), &got_dh, sm * dm)?;
+        let adw = read_f32(dev.as_ref(), &got_dw, vm * dm)?;
+        assert!(
+            cosine_sim(&al, &rl) >= 0.9999,
+            "distill adaptive loss mismatch"
+        );
+        assert!(
+            cosine_sim(&adh, &rdh) >= 0.9995,
+            "distill adaptive dH mismatch"
+        );
+        assert!(
+            cosine_sim(&adw, &rdw) >= 0.9995,
+            "distill adaptive dW mismatch"
+        );
     }
 
     // 3. Verify AudioTowerBwdOps::conv_reorder_{fwd,bwd}_bf16 exact linear adjoint & roundtrip

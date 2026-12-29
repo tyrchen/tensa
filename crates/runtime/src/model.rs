@@ -1,6 +1,6 @@
 //! Model metadata, capability taxonomy, and plugin traits implemented by each model family.
 
-use std::{any::Any, fmt, path::PathBuf};
+use std::{any::Any, collections::BTreeMap, fmt, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -120,6 +120,10 @@ pub struct ModelSnapshot {
     /// Unix timestamp (milliseconds) when the current `Loading` phase started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loading_started_at_unix_ms: Option<u64>,
+    /// Optional runtime key-value metadata reported by the loaded engine (e.g.
+    /// `accelerator = "ane-hetero-fp16"`, `clade:DES-566`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runtime_metadata: BTreeMap<String, String>,
 }
 
 /// Type-erased handle to a resident GPU model owned by [`crate::ModelManager`].
@@ -132,6 +136,12 @@ pub trait LoadedModel: fmt::Debug + Send + Sync + 'static {
 
     /// Downcast escape hatch so capability handlers retrieve their concrete model engine.
     fn as_any(&self) -> &dyn Any;
+
+    /// Optional runtime key-value metadata surfaced in [`ModelSnapshot::runtime_metadata`]
+    /// (`clade:DES-566`).
+    fn runtime_metadata(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
 }
 
 /// Synchronous factory invoked on a blocking worker pool to load a model onto the shared GPU

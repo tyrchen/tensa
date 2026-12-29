@@ -1,12 +1,16 @@
 import {
+  Activity,
   AlertCircle,
   AudioLines,
+  Box,
   Check,
   CheckCircle2,
   ChevronDown,
   Cpu,
   Film,
   Flame,
+  Gauge,
+  Layers,
   Loader2,
   MessageSquare,
   Mic,
@@ -15,13 +19,18 @@ import {
   Pencil,
   Plus,
   Power,
+  Puzzle,
   Radio,
   Scale,
   Shapes,
+  Sparkles,
   Sun,
+  Terminal,
   Trash2,
   UserPlus,
+  Wrench,
   X,
+  Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { App as ChatPage } from "./App";
@@ -47,6 +56,7 @@ import {
   type ModelSnapshot,
   type RuntimeEventPayload,
   type RuntimeStatus,
+  type StudioPanelDescriptor,
   type StudioUser,
   unloadRuntimeModel,
   updateStudioUser,
@@ -71,7 +81,7 @@ function formatDurationCompact(ms: number): string {
   return `${mins}m ${rem}s`;
 }
 
-type StudioTab =
+type BuiltinTab =
   | "chat"
   | "realtime"
   | "decide"
@@ -83,24 +93,54 @@ type StudioTab =
   | "train"
   | "runtime";
 
+type StudioTab = BuiltinTab | `panel:${string}`;
+
 interface NavItem {
-  id: StudioTab;
+  id: BuiltinTab;
   label: string;
   icon: typeof MessageSquare;
+  /** Required capability slugs (any match shows this tab). `null` means always visible. */
+  capabilities: readonly string[] | null;
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { id: "chat", label: "Chat", icon: MessageSquare },
-  { id: "realtime", label: "Realtime", icon: Radio },
-  { id: "decide", label: "Decide", icon: Scale },
-  { id: "tts", label: "Speech", icon: AudioLines },
-  { id: "asr", label: "Transcribe", icon: Mic },
-  { id: "music", label: "Music", icon: Music },
-  { id: "video", label: "Video", icon: Film },
-  { id: "svg", label: "SVG", icon: Shapes },
-  { id: "train", label: "Train", icon: Flame },
-  { id: "runtime", label: "Runtime", icon: Cpu },
+  { id: "chat", label: "Chat", icon: MessageSquare, capabilities: ["chat"] },
+  { id: "realtime", label: "Realtime", icon: Radio, capabilities: ["realtime"] },
+  { id: "decide", label: "Decide", icon: Scale, capabilities: ["decide"] },
+  { id: "tts", label: "Speech", icon: AudioLines, capabilities: ["tts"] },
+  { id: "asr", label: "Transcribe", icon: Mic, capabilities: ["asr"] },
+  { id: "music", label: "Music", icon: Music, capabilities: ["music"] },
+  { id: "video", label: "Video", icon: Film, capabilities: ["video", "image"] },
+  { id: "svg", label: "SVG", icon: Shapes, capabilities: ["svg"] },
+  { id: "train", label: "Train", icon: Flame, capabilities: ["train"] },
+  { id: "runtime", label: "Runtime", icon: Cpu, capabilities: null },
 ];
+
+const PANEL_ICONS: Record<string, typeof MessageSquare> = {
+  activity: Activity,
+  box: Box,
+  cpu: Cpu,
+  gauge: Gauge,
+  layers: Layers,
+  puzzle: Puzzle,
+  sparkles: Sparkles,
+  terminal: Terminal,
+  wrench: Wrench,
+  zap: Zap,
+};
+
+function resolvePanelIcon(name: string): typeof MessageSquare {
+  return PANEL_ICONS[name.toLowerCase()] ?? Puzzle;
+}
+
+function isSafePanelRoutePath(routePath: string): boolean {
+  return (
+    routePath.startsWith("/") &&
+    !routePath.startsWith("//") &&
+    !routePath.includes("..") &&
+    !routePath.includes("\\")
+  );
+}
 
 const STORAGE_THEME = "tensa_studio_theme_v1";
 const STORAGE_USER_LOCAL = "tensa_studio_active_user_v1";
@@ -145,7 +185,7 @@ function readInitialUserId(): string {
 export function StudioShell() {
   const [tab, setTab] = useState<StudioTab>("chat");
   // Keep-alive lazy mount set so switching tabs NEVER aborts Chat streams or clears workbenches.
-  const [mountedTabs, setMountedTabs] = useState<Record<StudioTab, boolean>>({
+  const [mountedTabs, setMountedTabs] = useState<Record<string, boolean>>({
     chat: true,
     realtime: false,
     decide: false,
@@ -526,6 +566,39 @@ export function StudioShell() {
     [users, activeUserId],
   );
 
+  // Dynamically filter built-in workbenches by host-advertised capabilities (keeping all tabs
+  // when connected to a legacy server that omits `capabilities`, and always keeping `runtime`).
+  const visibleNavItems = useMemo(() => {
+    const caps = status?.capabilities;
+    if (!caps || caps.length === 0) return NAV_ITEMS;
+    const capSet = new Set(caps.map((c) => c.toLowerCase()));
+    return NAV_ITEMS.filter(
+      (item) =>
+        item.capabilities === null || item.capabilities.some((slug) => capSet.has(slug)),
+    );
+  }, [status?.capabilities]);
+
+  const extensionPanels: StudioPanelDescriptor[] = useMemo(
+    () =>
+      (status?.studioPanels ?? []).filter((panel) => isSafePanelRoutePath(panel.routePath)),
+    [status?.studioPanels],
+  );
+
+  const visibleTabIds = useMemo<StudioTab[]>(
+    () => [
+      ...visibleNavItems.map((item) => item.id),
+      ...extensionPanels.map((panel): StudioTab => `panel:${panel.id}`),
+    ],
+    [visibleNavItems, extensionPanels],
+  );
+
+  // Redirect to the first available tab if the current tab is not advertised by this host.
+  useEffect(() => {
+    if (visibleTabIds.length > 0 && !visibleTabIds.includes(tab)) {
+      selectTab(visibleTabIds[0]);
+    }
+  }, [visibleTabIds, tab, selectTab]);
+
   const headerModels = useMemo(
     () =>
       models.filter(
@@ -547,15 +620,15 @@ export function StudioShell() {
       <aside className="flex w-[68px] shrink-0 flex-col items-center border-r border-[#E5E2D9] bg-[#F2EFE7] py-3 dark:border-[#2A2A27] dark:bg-[#181816]">
         <button
           type="button"
-          onClick={() => selectTab("chat")}
+          onClick={() => selectTab(visibleTabIds[0] ?? "runtime")}
           className="group mb-3 flex h-10 w-10 items-center justify-center rounded-xl transition-transform duration-200 hover:scale-[1.05] active:scale-[0.97]"
           title="Tensa Studio"
         >
           <TensaLogo className="h-10 w-10 drop-shadow-sm transition-all duration-200 group-hover:drop-shadow-md" />
         </button>
 
-        <nav className="flex flex-1 flex-col items-center gap-1">
-          {NAV_ITEMS.map((item) => {
+        <nav className="flex flex-1 flex-col items-center gap-1 overflow-y-auto">
+          {visibleNavItems.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
             const showJobDot = item.id === "runtime" && activeJobCount > 0;
@@ -565,7 +638,7 @@ export function StudioShell() {
                 type="button"
                 onClick={() => selectTab(item.id)}
                 title={item.label}
-                className={`relative flex h-12 w-13 flex-col items-center justify-center rounded-xl transition ${
+                className={`relative flex h-12 w-13 shrink-0 flex-col items-center justify-center rounded-xl transition ${
                   active
                     ? "bg-[#D97757]/15 text-[#C66545] font-semibold dark:bg-[#D97757]/20 dark:text-[#E89174]"
                     : "text-[#6B6A64] hover:bg-black/5 hover:text-[#141413] dark:text-[#9E9C94] dark:hover:bg-white/6 dark:hover:text-[#F4F3EE]"
@@ -576,6 +649,32 @@ export function StudioShell() {
                 {showJobDot && (
                   <span className="absolute top-1.5 right-2 h-2 w-2 animate-pulse rounded-full bg-[#D97757]" />
                 )}
+              </button>
+            );
+          })}
+          {extensionPanels.length > 0 && (
+            <span className="my-1 h-px w-8 bg-[#DDD9CE] dark:bg-[#2E2E2B]" />
+          )}
+          {extensionPanels.map((panel) => {
+            const panelTabId: StudioTab = `panel:${panel.id}`;
+            const Icon = resolvePanelIcon(panel.icon);
+            const active = tab === panelTabId;
+            return (
+              <button
+                key={panel.id}
+                type="button"
+                onClick={() => selectTab(panelTabId)}
+                title={panel.label}
+                className={`relative flex h-12 w-13 shrink-0 flex-col items-center justify-center rounded-xl transition ${
+                  active
+                    ? "bg-[#D97757]/15 text-[#C66545] font-semibold dark:bg-[#D97757]/20 dark:text-[#E89174]"
+                    : "text-[#6B6A64] hover:bg-black/5 hover:text-[#141413] dark:text-[#9E9C94] dark:hover:bg-white/6 dark:hover:text-[#F4F3EE]"
+                }`}
+              >
+                <Icon className="h-[18px] w-[18px]" />
+                <span className="mt-0.5 max-w-[50px] truncate text-[10px] leading-none">
+                  {panel.label}
+                </span>
               </button>
             );
           })}
@@ -1063,6 +1162,23 @@ export function StudioShell() {
               />
             </div>
           )}
+          {extensionPanels.map((panel) => {
+            const panelTabId: StudioTab = `panel:${panel.id}`;
+            if (!mountedTabs[panelTabId]) return null;
+            return (
+              <div
+                key={panel.id}
+                className={tab === panelTabId ? "h-full w-full min-h-0 min-w-0" : "hidden"}
+              >
+                <iframe
+                  src={panel.routePath}
+                  title={panel.label}
+                  sandbox="allow-scripts allow-same-origin allow-forms"
+                  className="h-full w-full border-0 bg-transparent"
+                />
+              </div>
+            );
+          })}
         </main>
       </div>
     </div>

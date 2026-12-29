@@ -15,6 +15,7 @@ import {
   enqueueWorkerTask,
   fetchWorkerStatus,
   verifyTrainArtifact,
+  type SubmodulePolicy,
   type WorkerInfo,
   type WorkerTaskRecord,
 } from "../../trainApi";
@@ -41,7 +42,17 @@ function statusPillClass(status: string): string {
   }
 }
 
-type WorkerMethod = "sft_lora" | "full_ft" | "full_qat" | "distill" | "dpo" | "grpo";
+type WorkerMethod =
+  | "sft_lora"
+  | "full_ft"
+  | "full_qat"
+  | "distill"
+  | "dpo"
+  | "grpo"
+  | "asr"
+  | "reranker";
+
+const SUBMODULE_POLICIES: SubmodulePolicy[] = ["freeze", "lora", "dora", "qat", "full"];
 
 export function WorkerQueuePanel({
   onNotice,
@@ -63,6 +74,15 @@ export function WorkerQueuePanel({
   const [out, setOut] = useState("./artifacts/worker_run");
   const [minVramGib, setMinVramGib] = useState(16);
   const [teacher, setTeacher] = useState("");
+  const [asrArch, setAsrArch] = useState<"auto" | "aut-asr" | "cohere">("auto");
+  const [encoderPolicy, setEncoderPolicy] = useState<SubmodulePolicy>("lora");
+  const [projectorPolicy, setProjectorPolicy] = useState<SubmodulePolicy>("full");
+  const [llmPolicy, setLlmPolicy] = useState<SubmodulePolicy>("lora");
+  const [asrKlCoef, setAsrKlCoef] = useState(0.1);
+  const [rerankerLayers, setRerankerLayers] = useState("6");
+  const [rerankerQatBits, setRerankerQatBits] = useState<"" | "4" | "8">("");
+  const [rerankerTeacherKl, setRerankerTeacherKl] = useState(0.2);
+  const [rerankerBaseWeight, setRerankerBaseWeight] = useState(0.0);
   const [submitting, setSubmitting] = useState(false);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const mountedRef = useRef(true);
@@ -119,12 +139,34 @@ export function WorkerQueuePanel({
         teacherTrimmed.endsWith(".safetensors") ||
         teacherTrimmed.endsWith(".jsonl") ||
         teacherTrimmed.endsWith(".bin");
+      const parsedLayers = rerankerLayers.trim() ? Number(rerankerLayers) : undefined;
       const recipe = buildTrainRecipeV2({
         method,
         model: model.trim(),
+        modelFamily: method === "asr" ? asrArch : undefined,
         data: data.trim(),
         out: out.trim(),
-        qatBits: method === "full_qat" ? 4 : undefined,
+        qatBits:
+          method === "full_qat"
+            ? 4
+            : method === "reranker" && rerankerQatBits
+              ? Number(rerankerQatBits)
+              : undefined,
+        submodules:
+          method === "asr"
+            ? {
+                audio_tower: encoderPolicy,
+                projector: projectorPolicy,
+                llm: llmPolicy,
+              }
+            : undefined,
+        klCoef: method === "asr" ? asrKlCoef : undefined,
+        numLayers:
+          method === "reranker" && parsedLayers && Number.isFinite(parsedLayers) && parsedLayers > 0
+            ? parsedLayers
+            : undefined,
+        teacherKlWeight: method === "reranker" ? rerankerTeacherKl : undefined,
+        baseScoreWeight: method === "reranker" ? rerankerBaseWeight : undefined,
         teacherSource: method === "distill" ? teacherTrimmed : undefined,
         teacherOfflineCache: method === "distill" ? isOfflineCache : undefined,
       });
@@ -262,6 +304,8 @@ export function WorkerQueuePanel({
                 <option value="distill">1 MiB Distillation</option>
                 <option value="dpo">DPO Alignment</option>
                 <option value="grpo">GRPO Rule-RL</option>
+                <option value="asr">Speech ASR (AuT / Qwen3-ASR / Cohere)</option>
+                <option value="reranker">Cross-Encoder Listwise Reranker</option>
               </select>
             </label>
             <label className="flex flex-col gap-1">
@@ -318,6 +362,133 @@ export function WorkerQueuePanel({
                 className="rounded-xl border border-black/10 bg-[#FAF9F5] px-3 py-1.5 font-mono text-xs dark:border-white/12 dark:bg-[#141413]"
               />
             </label>
+          )}
+          {method === "asr" && (
+            <div className="grid grid-cols-2 gap-2 rounded-xl border border-black/8 bg-[#FAF9F5] p-2.5 text-xs dark:border-white/10 dark:bg-[#141413]">
+              <label className="flex flex-col gap-1">
+                <span className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">ASR Arch</span>
+                <select
+                  value={asrArch}
+                  onChange={(e) => setAsrArch(e.target.value as "auto" | "aut-asr" | "cohere")}
+                  className="rounded-lg border border-black/10 bg-white px-2 py-1 text-xs dark:border-white/12 dark:bg-[#1A1917]"
+                >
+                  <option value="auto">Auto (config.json)</option>
+                  <option value="aut-asr">AuT / Qwen3-ASR</option>
+                  <option value="cohere">Cohere Transcribe</option>
+                </select>
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">KL Anchor</span>
+                <input
+                  type="number"
+                  step={0.05}
+                  min={0}
+                  max={5}
+                  value={asrKlCoef}
+                  onChange={(e) => setAsrKlCoef(Math.max(0, Number(e.target.value) || 0))}
+                  className="rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-xs dark:border-white/12 dark:bg-[#1A1917]"
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">Encoder</span>
+                <select
+                  value={encoderPolicy}
+                  onChange={(e) => setEncoderPolicy(e.target.value as SubmodulePolicy)}
+                  className="rounded-lg border border-black/10 bg-white px-2 py-1 text-xs dark:border-white/12 dark:bg-[#1A1917]"
+                >
+                  {SUBMODULE_POLICIES.map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">Projector</span>
+                <select
+                  value={projectorPolicy}
+                  onChange={(e) => setProjectorPolicy(e.target.value as SubmodulePolicy)}
+                  className="rounded-lg border border-black/10 bg-white px-2 py-1 text-xs dark:border-white/12 dark:bg-[#1A1917]"
+                >
+                  {SUBMODULE_POLICIES.map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="col-span-2 flex flex-col gap-1">
+                <span className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">LLM Submodule</span>
+                <select
+                  value={llmPolicy}
+                  onChange={(e) => setLlmPolicy(e.target.value as SubmodulePolicy)}
+                  className="rounded-lg border border-black/10 bg-white px-2 py-1 text-xs dark:border-white/12 dark:bg-[#1A1917]"
+                >
+                  {SUBMODULE_POLICIES.map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          )}
+          {method === "reranker" && (
+            <div className="grid grid-cols-2 gap-2 rounded-xl border border-black/8 bg-[#FAF9F5] p-2.5 text-xs dark:border-white/10 dark:bg-[#141413]">
+              <label className="flex flex-col gap-1">
+                <span className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                  Encoder Layers
+                </span>
+                <input
+                  value={rerankerLayers}
+                  onChange={(e) => setRerankerLayers(e.target.value)}
+                  placeholder="6 (blank = all)"
+                  className="rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-xs dark:border-white/12 dark:bg-[#1A1917]"
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                  Group-STE QAT
+                </span>
+                <select
+                  value={rerankerQatBits}
+                  onChange={(e) => setRerankerQatBits(e.target.value as "" | "4" | "8")}
+                  className="rounded-lg border border-black/10 bg-white px-2 py-1 text-xs dark:border-white/12 dark:bg-[#1A1917]"
+                >
+                  <option value="">Off (BF16)</option>
+                  <option value="4">4-bit (MLX Affine)</option>
+                  <option value="8">8-bit (MLX Affine)</option>
+                </select>
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                  Teacher KL Coef
+                </span>
+                <input
+                  type="number"
+                  step={0.05}
+                  min={0}
+                  max={5}
+                  value={rerankerTeacherKl}
+                  onChange={(e) => setRerankerTeacherKl(Math.max(0, Number(e.target.value) || 0))}
+                  className="rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-xs dark:border-white/12 dark:bg-[#1A1917]"
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                  Base Score Weight
+                </span>
+                <input
+                  type="number"
+                  step={0.05}
+                  min={0}
+                  max={5}
+                  value={rerankerBaseWeight}
+                  onChange={(e) => setRerankerBaseWeight(Math.max(0, Number(e.target.value) || 0))}
+                  className="rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-xs dark:border-white/12 dark:bg-[#1A1917]"
+                />
+              </label>
+            </div>
           )}
           <button
             type="button"

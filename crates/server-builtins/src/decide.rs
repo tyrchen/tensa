@@ -179,6 +179,7 @@ pub struct LoadedStrandsDecider {
     model_id: String,
     memory_bytes: u64,
     capabilities: Vec<ModelCapability>,
+    runtime_metadata: std::collections::BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for LoadedStrandsDecider {
@@ -211,6 +212,10 @@ impl LoadedModel for LoadedStrandsDecider {
 
     fn memory_bytes(&self) -> u64 {
         self.memory_bytes
+    }
+
+    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
+        self.runtime_metadata.clone()
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -262,12 +267,24 @@ impl ModelLoader for StrandsDeciderLoader {
             merged_adapters,
             "loaded Strands Decider v2 model"
         );
+        let mut runtime_metadata = std::collections::BTreeMap::new();
+        if let Some(ref adapter_dir) = self.adapter_dir {
+            let label = adapter_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("peft");
+            runtime_metadata.insert("adapter".to_owned(), label.to_owned());
+            runtime_metadata.insert("merged_layers".to_owned(), merged_adapters.to_string());
+        } else {
+            runtime_metadata.insert("adapter".to_owned(), "base".to_owned());
+        }
         Ok(Box::new(LoadedStrandsDecider {
             model: Some(Arc::new(model)),
             backend: Arc::clone(&self.backend),
             model_id,
             memory_bytes,
             capabilities: vec![ModelCapability::Decide],
+            runtime_metadata,
         }))
     }
 }
@@ -753,6 +770,7 @@ impl StrandsDeciderPlugin {
             }),
             root_router: None,
             max_body_bytes: None,
+            ..PluginRegistration::default()
         })
     }
 }

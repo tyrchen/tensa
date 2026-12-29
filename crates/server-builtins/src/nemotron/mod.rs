@@ -272,6 +272,7 @@ pub struct LoadedNemotronModel {
     model_id: String,
     memory_bytes: u64,
     capabilities: Vec<ModelCapability>,
+    runtime_metadata: std::collections::BTreeMap<String, String>,
 }
 
 impl fmt::Debug for LoadedNemotronModel {
@@ -310,6 +311,10 @@ impl LoadedModel for LoadedNemotronModel {
 
     fn memory_bytes(&self) -> u64 {
         self.memory_bytes
+    }
+
+    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
+        self.runtime_metadata.clone()
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -390,6 +395,13 @@ impl ModelLoader for NemotronModelLoader {
             reason: e.message,
         })?;
         self.metrics.set_active_gpu_bytes(memory_bytes);
+        let mut runtime_metadata = std::collections::BTreeMap::new();
+        runtime_metadata.insert(
+            "kv".to_owned(),
+            format!("{:?}", self.kv_precision).to_ascii_lowercase(),
+        );
+        runtime_metadata.insert("max_ctx".to_owned(), self.max_context.to_string());
+        runtime_metadata.insert("prefix_slots".to_owned(), self.prefix_slots.to_string());
         Ok(Box::new(LoadedNemotronModel {
             actor: Some(Arc::new(actor)),
             prompt_encoder,
@@ -397,6 +409,7 @@ impl ModelLoader for NemotronModelLoader {
             model_id,
             memory_bytes,
             capabilities: vec![ModelCapability::Chat],
+            runtime_metadata,
         }))
     }
 }

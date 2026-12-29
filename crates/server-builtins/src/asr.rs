@@ -171,6 +171,7 @@ pub struct LoadedCohereAsr {
     join: Option<JoinHandle<()>>,
     memory_bytes: u64,
     capabilities: Vec<ModelCapability>,
+    has_lora: bool,
 }
 
 impl LoadedCohereAsr {
@@ -186,6 +187,7 @@ impl LoadedCohereAsr {
         estimated_floor_bytes: u64,
         lora_dir: Option<std::path::PathBuf>,
     ) -> RuntimeResult<Self> {
+        let has_lora = lora_dir.is_some();
         let (tx, mut rx) = mpsc::channel::<AsrCommand>(16);
         let (ready_tx, ready_rx) = oneshot::channel::<Result<(u64, String, String), String>>();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -320,6 +322,7 @@ impl LoadedCohereAsr {
             join: Some(join),
             memory_bytes,
             capabilities: vec![ModelCapability::Asr],
+            has_lora,
         })
     }
 
@@ -347,6 +350,15 @@ impl LoadedModel for LoadedCohereAsr {
 
     fn capabilities(&self) -> &[ModelCapability] {
         &self.capabilities
+    }
+
+    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert("precision".to_owned(), self.handle.precision.clone());
+        if self.has_lora {
+            meta.insert("lora".to_owned(), "mounted".to_owned());
+        }
+        meta
     }
 
     fn as_any(&self) -> &dyn Any {

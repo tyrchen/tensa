@@ -252,6 +252,7 @@ pub struct StreamSession<B: Backend> {
     generated_ids: Vec<u32>,
     cached_generated_ids: Vec<u32>,
     ttft_secs: f64,
+    prefill_window_budget: usize,
     loop_detector: DegenerateLoopDetector,
     phase: StreamPhase<B>,
 }
@@ -505,6 +506,7 @@ impl<B: Backend> StreamSession<B> {
             generated_ids: Vec::with_capacity(max_new_tokens.min(4096)),
             cached_generated_ids: Vec::with_capacity(max_new_tokens.min(4096)),
             ttft_secs: 0.0,
+            prefill_window_budget: 4,
             loop_detector: DegenerateLoopDetector::new(),
             phase: StreamPhase::Prefill(Box::new(PrefillState {
                 prompt_i32,
@@ -589,6 +591,7 @@ impl<B: Backend> StreamSession<B> {
             generated_ids: Vec::with_capacity(max_new_tokens.min(4096)),
             cached_generated_ids: Vec::with_capacity(max_new_tokens.min(4096)),
             ttft_secs,
+            prefill_window_budget: 4,
             loop_detector: DegenerateLoopDetector::new(),
             phase: StreamPhase::Finished,
         };
@@ -641,6 +644,13 @@ impl<B: Backend> StreamSession<B> {
             }))
         };
         Ok((session, StreamStepOutcome::Continue))
+    }
+
+    /// Sets the cooperative chunk budget (in 512-token chunks) that an attached external
+    /// prefill accelerator may consume in a single [`Self::step`] call before yielding back to
+    /// the continuous-batching scheduler (`clade:DES-566`).
+    pub fn set_prefill_window_budget(&mut self, max_chunks: usize) {
+        self.prefill_window_budget = max_chunks.max(1);
     }
 
     fn next_seed(&mut self) -> u32 {
@@ -732,6 +742,44 @@ impl<B: Backend> StreamSession<B> {
 
                 let ci = st.next_chunk_idx;
                 let n_chunks = st.chunk_bounds.len();
+
+                // Cooperative external prefill accelerator window (`clade:DES-566`): run at most
+                // `self.prefill_window_budget` consecutive full 512-token non-final,
+                // non-checkpoint, non-DFlash2-capture chunks and yield back to the scheduler so
+                // concurrent decode streams never stall.
+                let mut accel_chunks = 0usize;
+                let accel_start = st.chunk_bounds[ci].0;
+                while ci + accel_chunks + 1 < n_chunks && accel_chunks < self.prefill_window_budget
+                {
+                    let (b_start, b_end, b_cp) = st.chunk_bounds[ci + accel_chunks];
+                    let expected_start = accel_start + accel_chunks * 512;
+                    let needs_df_cap = st.dflash2_sess.is_some() && b_end > st.dflash2_cap_start;
+                    if b_start != expected_start || b_end - b_start != 512 || b_cp || needs_df_cap {
+                        break;
+                    }
+                    accel_chunks += 1;
+                }
+                if accel_chunks > 0 {
+                    let accel_end = accel_start + accel_chunks * 512;
+                    let consumed = model.try_run_prefill_accelerator_window(
+                        &st.prompt_i32[accel_start..accel_end],
+                        accel_chunks,
+                        512,
+                        cache,
+                        &st.prefill_scratch,
+                        &mut st.ids_buf,
+                        st.prefill_h_buf.as_ref(),
+                        st.prev_chunk_last_h.as_ref(),
+                        &mut st.had_prev_chunk_h,
+                        cancel,
+                    )?;
+                    if consumed > 0 {
+                        st.next_chunk_idx += consumed / 512;
+                        self.phase = StreamPhase::Prefill(st);
+                        return Ok(StreamStepOutcome::Continue);
+                    }
+                }
+
                 let (start, end, is_cp) = st.chunk_bounds[ci];
                 let is_last_chunk = ci + 1 == n_chunks;
                 let chunk = &st.prompt_i32[start..end];

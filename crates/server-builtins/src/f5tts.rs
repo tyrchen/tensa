@@ -385,8 +385,8 @@ pub struct F5SynthStats {
 pub enum F5StreamEvent {
     /// One completed 24 kHz mono `f32` PCM sentence chunk ready for immediate playback.
     Chunk(Vec<f32>),
-    /// End-of-stream telemetry summary.
-    Done(F5SynthStats),
+    /// End-of-stream marker.
+    Done,
     /// Terminal synthesis error.
     Error(String),
 }
@@ -408,18 +408,11 @@ enum F5Command {
 pub struct F5TtsActorHandle {
     tx: mpsc::Sender<F5Command>,
     admission: Arc<Semaphore>,
-    model_id: String,
     voices_dir: PathBuf,
     default_lora: Option<(PathBuf, usize, f32)>,
 }
 
 impl F5TtsActorHandle {
-    /// Registered model identifier.
-    #[must_use]
-    pub fn model_id(&self) -> &str {
-        &self.model_id
-    }
-
     /// Configured F5-TTS voice library directory.
     #[must_use]
     pub fn voices_dir(&self) -> &Path {
@@ -798,22 +791,23 @@ impl LoadedF5Tts {
                                 let elapsed = t0.elapsed();
                                 let duration_secs = total_samples as f32 / TARGET_SR as f32;
                                 let rtf = elapsed.as_secs_f32() / duration_secs.max(1e-3);
-                                Ok(F5SynthStats {
-                                    sample_rate: TARGET_SR,
+                                tracing::debug!(
                                     duration_secs,
-                                    elapsed_ms: u64::try_from(elapsed.as_millis())
-                                        .unwrap_or(u64::MAX),
+                                    elapsed_ms =
+                                        u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
                                     rtf,
-                                    steps: effective_steps,
-                                    chunks: chunks_text.len(),
-                                    has_lora: job.lora.is_some(),
-                                })
+                                    steps = effective_steps,
+                                    chunks = chunks_text.len(),
+                                    has_lora = job.lora.is_some(),
+                                    "f5-tts streaming synthesis completed"
+                                );
+                                Ok(())
                             });
                             match res {
-                                Ok(stats) => {
+                                Ok(()) => {
                                     let _ = send_stream_event_bounded(
                                         &stream_tx,
-                                        F5StreamEvent::Done(stats),
+                                        F5StreamEvent::Done,
                                         &shutdown_bg,
                                         F5_STREAM_TERMINAL_SEND_TIMEOUT,
                                     );
@@ -861,7 +855,6 @@ impl LoadedF5Tts {
             handle: F5TtsActorHandle {
                 tx,
                 admission: Arc::new(Semaphore::new(MAX_INFLIGHT_F5_JOBS)),
-                model_id,
                 voices_dir,
                 default_lora,
             },
@@ -897,6 +890,15 @@ impl LoadedModel for LoadedF5Tts {
 
     fn capabilities(&self) -> &[ModelCapability] {
         &self.capabilities
+    }
+
+    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert("sample_rate".to_owned(), format!("{TARGET_SR}Hz"));
+        if self.handle.default_lora.is_some() {
+            meta.insert("lora".to_owned(), "mounted".to_owned());
+        }
+        meta
     }
 
     fn as_any(&self) -> &dyn Any {

@@ -125,6 +125,7 @@ pub struct LoadedVoxCpm {
     join: Option<JoinHandle<()>>,
     memory_bytes: u64,
     capabilities: Vec<ModelCapability>,
+    has_lora: bool,
 }
 
 impl LoadedVoxCpm {
@@ -139,6 +140,7 @@ impl LoadedVoxCpm {
         lora_path: Option<PathBuf>,
         estimated_floor_bytes: u64,
     ) -> RuntimeResult<Self> {
+        let has_lora = lora_path.is_some();
         let (tx, mut rx) = mpsc::channel::<TtsCommand>(16);
         let (ready_tx, ready_rx) = oneshot::channel::<Result<(u64, u32), String>>();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -234,6 +236,7 @@ impl LoadedVoxCpm {
             join: Some(join),
             memory_bytes,
             capabilities: vec![ModelCapability::Tts],
+            has_lora,
         })
     }
 
@@ -261,6 +264,18 @@ impl LoadedModel for LoadedVoxCpm {
 
     fn capabilities(&self) -> &[ModelCapability] {
         &self.capabilities
+    }
+
+    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert(
+            "sample_rate".to_owned(),
+            format!("{}Hz", self.handle.sample_rate),
+        );
+        if self.has_lora {
+            meta.insert("lora".to_owned(), "mounted".to_owned());
+        }
+        meta
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -684,7 +699,7 @@ async fn handle_audio_speech(
                             drop(lease_guard);
                             Some((Err(std::io::Error::other(err)), (rx, None)))
                         }
-                        Some(crate::f5tts::F5StreamEvent::Done(_)) | None => {
+                        Some(crate::f5tts::F5StreamEvent::Done) | None => {
                             drop(lease_guard);
                             None
                         }

@@ -33,6 +33,8 @@ pub enum TrainPlanMode {
     Grpo,
     /// Truncated-depth calibrated Model Router.
     Router,
+    /// Bidirectional cross-encoder listwise reranker.
+    Reranker,
     /// Learnable K-slot prefix Context Cartridge.
     Cartridge,
 }
@@ -306,7 +308,9 @@ pub fn estimate_training_plan(
     let kv_dim = cfg.kv_dim();
     let inter = cfg.intermediate_size;
     let v = cfg.vocab_size;
-    let effective_layers = if req.mode == TrainPlanMode::Router && req.router_layers > 0 {
+    let effective_layers = if matches!(req.mode, TrainPlanMode::Router | TrainPlanMode::Reranker)
+        && req.router_layers > 0
+    {
         req.router_layers.min(cfg.num_hidden_layers)
     } else {
         cfg.num_hidden_layers
@@ -314,7 +318,9 @@ pub fn estimate_training_plan(
 
     // 1. Frozen base weights
     let embed_bytes = v.saturating_mul(d).saturating_mul(2);
-    let head_bytes = if cfg.tie_word_embeddings || req.mode == TrainPlanMode::Router {
+    let head_bytes = if cfg.tie_word_embeddings
+        || matches!(req.mode, TrainPlanMode::Router | TrainPlanMode::Reranker)
+    {
         0
     } else {
         embed_bytes
@@ -350,6 +356,22 @@ pub fn estimate_training_plan(
             // 2-layer calibrated MLP head on hidden size D -> 128 -> M (assume M=8 default)
             let params = d * 128 + 128 + 128 * 8 + 8;
             (params, params * 8, params * 8)
+        }
+        TrainPlanMode::Reranker => {
+            // Bidirectional truncated backbone + scalar scoring head
+            let layer_params = d * q_dim + 2 * d * kv_dim + q_dim * d + 3 * d * inter + 2 * d;
+            let params = v
+                .saturating_mul(d)
+                .saturating_add(layer_params.saturating_mul(effective_layers))
+                .saturating_add(2 * d + 1);
+            let wg = params.saturating_mul(10);
+            let opt = if req.optim_8bit {
+                let blocks = params.div_ceil(ADAMW_Q8_BLOCK_SIZE);
+                params.next_multiple_of(4) * 2 + blocks * 8
+            } else {
+                params.saturating_mul(8)
+            };
+            (params, wg, opt)
         }
         TrainPlanMode::Cartridge => {
             let slots = req.cartridge_slots.max(1);
@@ -472,6 +494,7 @@ pub fn estimate_training_plan(
     let size_scale = (linear_params_ref / model_lin_params.max(50_000_000.0)).clamp(0.05, 8.0);
     let mode_factor = match req.mode {
         TrainPlanMode::Router => 4.0,
+        TrainPlanMode::Reranker => 1.2,
         TrainPlanMode::Grpo => 0.45,
         TrainPlanMode::Dpo => 0.85,
         TrainPlanMode::Cartridge => 0.95,

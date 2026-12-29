@@ -98,6 +98,13 @@ pub struct TrainDistillArgs {
     /// Hard-label SFT CE weight (`1 - alpha` when omitted).
     #[arg(long)]
     pub ce_weight: Option<f32>,
+    /// Target constant for optional self-normalized partition-function regularizer (`log Z`
+    /// anchor, Andreas & Klein 2015).
+    #[arg(long, default_value_t = 0.0)]
+    pub log_z_target: f32,
+    /// Weight on optional `log Z` anchor regularizer (`0.0` disables).
+    #[arg(long, default_value_t = 0.0)]
+    pub log_z_weight: f32,
     /// Number of training epochs.
     #[arg(long, default_value_t = 1)]
     pub epochs: usize,
@@ -282,6 +289,12 @@ pub fn run_train_distill_cli(args: TrainDistillArgs) -> Result<()> {
             softcap: 0.0,
         });
     }
+    if args.log_z_weight > 0.0 {
+        loss_terms.push(LossTermSpecV2::LogZAnchor {
+            weight: args.log_z_weight,
+            target: args.log_z_target,
+        });
+    }
     let qat = args.qat_bits.map(|bits| QatRecipe {
         default_scheme: Some(QatModuleSpec::mlx_affine(bits, args.qat_group_size)),
         rules: vec![QatModuleRule {
@@ -375,6 +388,8 @@ pub fn dispatch_remote_training(
             "distill" => TrainMethodV2::Distill,
             "dpo" => TrainMethodV2::Dpo,
             "grpo" => TrainMethodV2::Grpo,
+            "asr" => TrainMethodV2::Asr,
+            "reranker" => TrainMethodV2::Reranker,
             _ => TrainMethodV2::SftLora,
         },
         ..TrainRecipeV2::default()

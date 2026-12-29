@@ -561,7 +561,7 @@ pub(crate) struct PackedSeq {
 
 /// Static GPU activation workspace sized to `max_seq` (reused across all layers & steps).
 pub(crate) struct TrainScratch<B: Backend> {
-    pub(super) max_seq: usize,
+    pub(crate) max_seq: usize,
     pub(super) layer_inputs: Vec<B::Buffer>,
     pub(super) pre_final_hidden: B::Buffer,
     pub(super) final_hidden: B::Buffer,
@@ -592,6 +592,9 @@ pub(crate) struct TrainScratch<B: Backend> {
     pub(super) d_mlp_norm: B::Buffer,
     pub(super) d_attn_out: B::Buffer,
     pub(super) d_qr: B::Buffer,
+    /// Opaque FP32 scratch (`[q_len, n_heads, head_dim]` elements) for single-pass 5-GEMM FA2
+    /// backward (`sdpa_bwd_bf16`, `clade:DES-567`).
+    pub(super) d_qr_f32: B::Buffer,
     pub(super) d_kr_f32: B::Buffer,
     pub(super) d_v_f32: B::Buffer,
     pub(super) d_kr_bf16: B::Buffer,
@@ -661,6 +664,7 @@ impl<B: Backend> TrainScratch<B> {
             d_mlp_norm: dev.alloc_buffer(s * d * 2, Placement::Device)?,
             d_attn_out: dev.alloc_buffer(s * q_dim * 2, Placement::Device)?,
             d_qr: dev.alloc_buffer(s * q_dim * 2, Placement::Device)?,
+            d_qr_f32: dev.alloc_buffer(s * q_dim * 4, Placement::Device)?,
             d_kr_f32: dev.alloc_buffer(s * kv_dim * 4, Placement::Device)?,
             d_v_f32: dev.alloc_buffer(s * kv_dim * 4, Placement::Device)?,
             d_kr_bf16: dev.alloc_buffer(s * kv_dim * 2, Placement::Device)?,
@@ -682,7 +686,7 @@ impl<B: Backend> TrainScratch<B> {
         })
     }
 
-    pub(super) fn ensure_capacity(
+    pub(crate) fn ensure_capacity(
         &mut self,
         dev: &B,
         cfg: &CausalLmConfig,
@@ -726,6 +730,7 @@ impl<B: Backend> TrainScratch<B> {
             + self.d_mlp_norm.len_bytes()
             + self.d_attn_out.len_bytes()
             + self.d_qr.len_bytes()
+            + self.d_qr_f32.len_bytes()
             + self.d_kr_f32.len_bytes()
             + self.d_v_f32.len_bytes()
             + self.d_kr_bf16.len_bytes()

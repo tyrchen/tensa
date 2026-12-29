@@ -403,6 +403,7 @@ pub struct LoadedEmbeddingGemma2 {
     model_id: String,
     memory_bytes: u64,
     capabilities: Vec<ModelCapability>,
+    runtime_metadata: std::collections::BTreeMap<String, String>,
 }
 
 impl fmt::Debug for LoadedEmbeddingGemma2 {
@@ -436,6 +437,10 @@ impl LoadedModel for LoadedEmbeddingGemma2 {
 
     fn memory_bytes(&self) -> u64 {
         self.memory_bytes
+    }
+
+    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
+        self.runtime_metadata.clone()
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -478,12 +483,21 @@ impl ModelLoader for EmbeddingGemma2Loader {
                     reason: err.to_string(),
                 })?;
         let memory_bytes = model.memory_bytes() as u64;
+        let runtime_metadata = std::collections::BTreeMap::from([(
+            "vision".to_owned(),
+            if self.load_vision {
+                "enabled".to_owned()
+            } else {
+                "disabled".to_owned()
+            },
+        )]);
         Ok(Box::new(LoadedEmbeddingGemma2 {
             model: Some(Arc::new(model)),
             backend: Arc::clone(&self.backend),
             model_id: desc.id.clone(),
             memory_bytes,
             capabilities: vec![ModelCapability::Embed],
+            runtime_metadata,
         }))
     }
 }
@@ -786,6 +800,7 @@ impl EmbeddingGemma2Plugin {
             }),
             root_router: None,
             max_body_bytes: None,
+            ..PluginRegistration::default()
         })
     }
 }

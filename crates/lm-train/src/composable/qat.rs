@@ -99,8 +99,12 @@ pub enum QatRuleAction {
 }
 
 /// Pattern-matched override rule inside [`QatRecipe`].
+///
+/// Note: `deny_unknown_fields` is intentionally omitted on this struct because `serde` rejects
+/// flattened fields (`#[serde(flatten)]`) when `deny_unknown_fields` is present on the outer
+/// container; unknown-field validation is enforced by the inner [`QatModuleSpec`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct QatModuleRule {
     /// Glob pattern matched against canonical parameter name (e.g. `*embed*`, `*lm_head*`,
     /// `model.layers.0.*`, `*down_proj*`).
@@ -361,6 +365,42 @@ mod tests {
         assert!((p.lr_scale - 3.0).abs() < 1e-6);
         assert_eq!(p.weight_decay, 0.0);
         assert!(!p.freeze);
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_roundtrip_qat_recipe_with_flattened_rules_via_serde_json() -> Result<()> {
+        let raw = r#"{
+            "defaultScheme": { "scheme": "mlxAffine", "bits": 4, "groupSize": 64 },
+            "rules": [
+                { "pattern": "*embed*", "action": "skip" },
+                { "pattern": "*lm_head*", "action": "quantize", "scheme": "mlxAffine", "bits": 8, "groupSize": 64 }
+            ],
+            "warmupSteps": 5,
+            "clipGradOutsideRange": true
+        }"#;
+        let parsed: QatRecipe = serde_json::from_str(raw)?;
+        parsed.validate()?;
+        assert_eq!(parsed.rules.len(), 2);
+        assert_eq!(parsed.rules[0].pattern, "*embed*");
+        assert_eq!(parsed.rules[0].action, QatRuleAction::Skip);
+        assert_eq!(parsed.rules[1].pattern, "*lm_head*");
+        assert_eq!(
+            parsed.rules[1].action,
+            QatRuleAction::Quantize {
+                spec: QatModuleSpec::mlx_affine(8, 64),
+            }
+        );
+
+        let serialized = serde_json::to_string(&parsed)?;
+        let roundtripped: QatRecipe = serde_json::from_str(&serialized)?;
+        assert_eq!(roundtripped, parsed);
+
+        // Also verify deserialization via `serde_json::Value` (matching
+        // `TrainRecipeV2::load_from_path`).
+        let as_value: serde_json::Value = serde_json::from_str(raw)?;
+        let from_val: QatRecipe = serde_json::from_value(as_value)?;
+        assert_eq!(from_val, parsed);
         Ok(())
     }
 }

@@ -13,7 +13,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -30,7 +30,13 @@ use tensa_qwen4_backend::{
     should_requantize_shared_tensor,
 };
 
-use crate::core::{DenseBits, PagedKvPolicy, PleBits, SamplingParams, VocabFilter};
+use crate::{
+    core::{DenseBits, PagedKvPolicy, PleBits, SamplingParams, VocabFilter},
+    engine::accelerator::{
+        PrefillAccelerator, PrefillAcceleratorFactory, Qwen4PrefillContext,
+        cache_allows_prefill_accelerator, finalize_pending_accelerator,
+    },
+};
 
 /// Views for exact GPU Leviathan rejection sampling + bonus draw inside `encode_forward_core`
 /// (`clade:DES-476` P1).
@@ -1000,7 +1006,21 @@ pub struct Qwen4Model<B: Backend> {
     snapshot_fingerprint: ModelFingerprint,
     expert_cache: Option<Arc<ExpertSlabCache<B>>>,
     lora_adapter: Option<Arc<LoraAdapter<B>>>,
+    prefill_accelerator: Option<Box<dyn PrefillAccelerator<B>>>,
+    prefill_accelerated_chunks: AtomicUsize,
     _residency: Option<B::Residency>,
+}
+
+fn startup_page_in_from_env() -> bool {
+    !matches!(
+        std::env::var("TENSA_STARTUP_PAGE_IN")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
 }
 
 impl<B: Qwen4Backend> Qwen4Model<B> {
@@ -1062,11 +1082,37 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
     /// Returns [`EngineError`] on missing files/tensors, invalid tokenizer path, or GPU
     /// allocation errors.
     pub fn from_dir_on(ctx: Arc<B>, model_dir: &Path, opts: &ModelLoadOptions) -> Result<Self> {
+        Self::from_dir_on_with_accelerator(ctx, model_dir, opts, None)
+    }
+
+    /// Loads a Qwen4-35B-A3B checkpoint onto a shared GPU context `ctx` with an optional
+    /// out-of-tree [`PrefillAcceleratorFactory`] (`clade:DES-566`).
+    ///
+    /// When `accel_factory` is provided, its background initialization runs concurrently with GPU
+    /// weight loading; any load error, panic, or model-validation rejection logs a warning and
+    /// falls back cleanly to standard GPU prefill.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] on missing files/tensors, invalid tokenizer path, or GPU
+    /// allocation errors.
+    pub fn from_dir_on_with_accelerator(
+        ctx: Arc<B>,
+        model_dir: &Path,
+        opts: &ModelLoadOptions,
+        accel_factory: Option<Arc<dyn PrefillAcceleratorFactory<B>>>,
+    ) -> Result<Self> {
         let dense_bits = opts.dense_bits;
         let include_mtp = opts.include_mtp;
         let t0 = Instant::now();
         let pipes = Qwen4Kernels::load(ctx.as_ref())?;
         let config = Qwen4Config::from_dir(model_dir)?;
+        let pending_accel = accel_factory.as_deref().map(|factory| {
+            (
+                factory.name().to_owned(),
+                factory.spawn_load(model_dir, &config, opts),
+            )
+        });
         let repo = Arc::new(SafetensorsRepo::open(model_dir)?);
         let tc = &config.text_config;
         let ple_disk = opts.ple_disk || ple_disk_from_env();
@@ -2099,8 +2145,39 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             snapshot_fingerprint,
             expert_cache,
             lora_adapter: None,
+            prefill_accelerator: None,
+            prefill_accelerated_chunks: AtomicUsize::new(0),
             _residency: residency,
         };
+        if let Some((accel_name, pending)) = pending_accel {
+            let accel = finalize_pending_accelerator(&accel_name, pending, |a| {
+                a.validate_model(&model.prefill_context())
+            });
+            model.prefill_accelerator = accel;
+        }
+        // Eager startup GPU residency page-in (opt-out via `TENSA_STARTUP_PAGE_IN=0` or
+        // `ModelLoadOptions::startup_page_in = false`, `clade:DES-566`) so the first inference
+        // request avoids cold `IOAccelerator` page-table wiring stalls.
+        if opts.startup_page_in && startup_page_in_from_env() && model._residency.is_some() {
+            let handled_by_accel = model
+                .prefill_accelerator
+                .as_deref()
+                .and_then(|accel| match accel.warmup_page_in(&model.prefill_context()) {
+                    Ok(handled) => Some(handled),
+                    Err(err) => {
+                        tracing::warn!(
+                            accelerator = accel.name(),
+                            error = %err,
+                            "prefill accelerator startup page-in failed; falling back to generic GPU page-in"
+                        );
+                        None
+                    }
+                })
+                .unwrap_or(false);
+            if !handled_by_accel {
+                model.run_generic_startup_page_in();
+            }
+        }
         if let Some(lora_dir) = opts.lora_dir.clone().or_else(lora_dir_from_env) {
             let mounted = model.load_lora_dir(&lora_dir)?;
             tracing::info!(
@@ -2114,6 +2191,183 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
 }
 
 impl<B: Backend> Qwen4Model<B> {
+    pub(crate) fn run_generic_startup_page_in(&self) {
+        let t_pi = Instant::now();
+        let h_bytes = (self.config.text_config.hc_count as usize)
+            .saturating_mul(self.config.text_config.hidden_size as usize)
+            .saturating_mul(2);
+        if let (Ok(mut id_buf), Ok(tmp_h)) = (
+            self.ctx.alloc_buffer(4, Placement::Host),
+            self.ctx.alloc_buffer(h_bytes, Placement::DeviceUntracked),
+        ) && id_buf.write_slice(&[0_i32]).is_ok()
+            && let Ok(mut b) = self.ctx.begin_concurrent_batch(true)
+            && self
+                .pipes
+                .embedding_tile(
+                    &mut b,
+                    id_buf.view(),
+                    self.embed.w_q.view(),
+                    self.embed.scales.view(),
+                    self.embed.biases.view(),
+                    tmp_h.view(),
+                    EmbedParams {
+                        s: 1,
+                        d: self.config.text_config.hidden_size,
+                        hc: self.config.text_config.hc_count,
+                        bits: self.embed.bits,
+                        g: self.embed.group_size,
+                    },
+                )
+                .is_ok()
+            && b.commit_and_wait().is_ok()
+        {
+            tracing::info!(
+                gpu_page_in_ms = format_args!("{:.1}", t_pi.elapsed().as_secs_f64() * 1e3),
+                "completed startup GPU residency page-in"
+            );
+        }
+    }
+
+    /// Returns the active external prefill accelerator name, if one is attached (`clade:DES-566`).
+    #[must_use]
+    pub fn prefill_accelerator_name(&self) -> Option<&str> {
+        self.prefill_accelerator
+            .as_deref()
+            .map(PrefillAccelerator::name)
+    }
+
+    /// Returns the cumulative number of 512-token chunks processed by the attached external
+    /// prefill accelerator.
+    #[must_use]
+    pub fn prefill_accelerated_chunks(&self) -> usize {
+        self.prefill_accelerated_chunks.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn prefill_context(&self) -> Qwen4PrefillContext<'_, B> {
+        Qwen4PrefillContext::new(self)
+    }
+
+    pub(crate) fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub(crate) fn layer_ref(&self, idx: usize) -> Option<&Layer<B>> {
+        self.layers.get(idx)
+    }
+
+    pub(crate) fn eos_token_id(&self) -> i32 {
+        self.eos_token_id
+    }
+
+    pub(crate) fn has_accelerator_runtime_blocker(&self) -> bool {
+        self.lora_adapter.is_some() || self.expert_cache.is_some()
+    }
+
+    pub(crate) fn all_raw_routed_moe(&self) -> bool {
+        self.layers
+            .iter()
+            .all(|l| matches!(l.mlp.routed, MoeRoutedWeights::Raw { .. }))
+    }
+
+    pub(crate) fn ple_layer_indices(&self) -> Vec<usize> {
+        self.layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| l.ple.is_some().then_some(i))
+            .collect()
+    }
+
+    pub(crate) fn for_each_routed_weight_buffer(&self, f: &mut dyn FnMut(&B::Buffer)) {
+        for layer in &self.layers {
+            f(&layer.mlp.gate_w);
+            if let MoeRoutedWeights::Raw {
+                switch_gate_w,
+                switch_gate_s,
+                switch_gate_b,
+                switch_up_w,
+                switch_up_s,
+                switch_up_b,
+                switch_down_w,
+                switch_down_s,
+                switch_down_b,
+            } = &layer.mlp.routed
+            {
+                f(switch_gate_w);
+                f(switch_gate_s);
+                f(switch_gate_b);
+                f(switch_up_w);
+                f(switch_up_s);
+                f(switch_up_b);
+                f(switch_down_w);
+                f(switch_down_s);
+                f(switch_down_b);
+            }
+        }
+    }
+
+    pub(crate) fn can_use_prefill_accelerator(
+        &self,
+        cache: &ModelCache<B>,
+        prefill_chunk: usize,
+    ) -> bool {
+        self.prefill_accelerator.is_some()
+            && !self.has_accelerator_runtime_blocker()
+            && cache_allows_prefill_accelerator(cache, prefill_chunk)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_run_prefill_accelerator_window(
+        &self,
+        token_ids: &[i32],
+        max_chunks: usize,
+        prefill_chunk: usize,
+        cache: &mut ModelCache<B>,
+        scratch: &Scratch<B>,
+        ids_buf: &mut B::Buffer,
+        prefill_h_buf: Option<&B::Buffer>,
+        prev_chunk_last_h: Option<&B::Buffer>,
+        had_prev_chunk_h: &mut bool,
+        cancel: &AtomicBool,
+    ) -> Result<usize> {
+        let Some(accel) = self.prefill_accelerator.as_deref() else {
+            return Ok(0);
+        };
+        if !self.can_use_prefill_accelerator(cache, prefill_chunk) || max_chunks == 0 {
+            return Ok(0);
+        }
+        let available_chunks = (token_ids.len() / 512).min(max_chunks);
+        let min_chunks = accel.min_window_chunks().max(1);
+        if available_chunks < min_chunks {
+            return Ok(0);
+        }
+        let window_tokens = &token_ids[..available_chunks * 512];
+        let ctx = self.prefill_context();
+        let consumed = accel.prefill_window(
+            &ctx,
+            window_tokens,
+            cache,
+            scratch,
+            ids_buf,
+            prefill_h_buf,
+            prev_chunk_last_h,
+            had_prev_chunk_h,
+            cancel,
+        )?;
+        if consumed > window_tokens.len() || !consumed.is_multiple_of(512) {
+            return Err(EngineError::InvalidInput(format!(
+                "prefill accelerator `{}` returned invalid consumed token count {consumed} \
+                 (window={})",
+                accel.name(),
+                window_tokens.len()
+            )));
+        }
+        if consumed > 0 {
+            self.prefill_accelerated_chunks
+                .fetch_add(consumed / 512, Ordering::Relaxed);
+        }
+        Ok(consumed)
+    }
+
     /// Returns the attached DFlash2 parallel block draft model, if loaded.
     #[must_use]
     pub fn dflash2(&self) -> Option<&DFlash2Model<B>> {
@@ -2890,7 +3144,19 @@ impl<B: Backend> Qwen4Model<B> {
             .iter()
             .map(|&id| i32::try_from(id).unwrap_or(0))
             .collect();
-        for chunk in ids_i32.chunks(prefill_chunk) {
+        let accel_consumed = self.try_run_prefill_accelerator_window(
+            &ids_i32,
+            usize::MAX,
+            prefill_chunk,
+            cache,
+            &scratch,
+            &mut ids_buf,
+            prefill_h.as_ref(),
+            prev_h.as_ref(),
+            &mut had_prev,
+            cancel,
+        )?;
+        for chunk in ids_i32[accel_consumed..].chunks(prefill_chunk) {
             if cancel.load(Ordering::Relaxed) {
                 cache.last_h = prev_h;
                 return Ok(false);
@@ -13773,8 +14039,25 @@ impl<B: Backend> Qwen4Model<B> {
         };
         let mut had_prev_chunk_h = cache.processed_tokens > 0;
 
-        let total_chunks = prompt_i32.chunks(prefill_chunk).len();
-        for (ci, chunk) in prompt_i32.chunks(prefill_chunk).enumerate() {
+        // Offload leading full 512-token non-final chunks to an attached external prefill
+        // accelerator while reserving the final chunk for GPU `lm_head` + sampling + grammar.
+        let non_final_len = prompt_i32.len().saturating_sub(1);
+        let no_cancel = AtomicBool::new(false);
+        let accel_consumed = self.try_run_prefill_accelerator_window(
+            &prompt_i32[..non_final_len],
+            usize::MAX,
+            prefill_chunk,
+            cache,
+            &prefill_scratch,
+            &mut ids_buf,
+            prefill_h_buf.as_ref(),
+            prev_chunk_last_h.as_ref(),
+            &mut had_prev_chunk_h,
+            &no_cancel,
+        )?;
+        let remaining_prompt = &prompt_i32[accel_consumed..];
+        let total_chunks = remaining_prompt.chunks(prefill_chunk).len();
+        for (ci, chunk) in remaining_prompt.chunks(prefill_chunk).enumerate() {
             let is_last_chunk = ci + 1 == total_chunks;
             let cs = u32::try_from(chunk.len()).unwrap_or(1);
             ids_buf.write_slice(chunk)?;
@@ -16185,6 +16468,64 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
     straddle_anchor: (Option<u32>, [i32; 3]),
     mm_qsa: Option<MultimodalQsaView<'_, B>>,
 ) -> Result<()> {
+    encode_qsa_block_inner(
+        batch,
+        pipes,
+        tc,
+        qsa,
+        qcache,
+        scratch,
+        s,
+        rope_delta,
+        straddle_anchor,
+        mm_qsa,
+        true,
+        true,
+    )
+}
+
+/// Encodes QSA attention core reading pre-computed `in_proj` activations from `scratch.in_proj_all`
+/// and writing gated attention outputs into `scratch.attn_gated` (skipping `in_proj` and `o_proj`).
+pub(crate) fn encode_qsa_core_from_in_proj<B: Backend>(
+    batch: &mut B::Batch,
+    pipes: &Qwen4Kernels<B>,
+    tc: &TextConfig,
+    qsa: &Qsa<B>,
+    qcache: &mut LayerCache<B>,
+    scratch: &Scratch<B>,
+    s: u32,
+) -> Result<()> {
+    encode_qsa_block_inner(
+        batch,
+        pipes,
+        tc,
+        qsa,
+        qcache,
+        scratch,
+        s,
+        0,
+        (None, [0, 0, 0]),
+        None,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_qsa_block_inner<B: Backend>(
+    batch: &mut B::Batch,
+    pipes: &Qwen4Kernels<B>,
+    tc: &TextConfig,
+    qsa: &Qsa<B>,
+    qcache: &mut LayerCache<B>,
+    scratch: &Scratch<B>,
+    s: u32,
+    rope_delta: i32,
+    straddle_anchor: (Option<u32>, [i32; 3]),
+    mm_qsa: Option<MultimodalQsaView<'_, B>>,
+    run_in_proj: bool,
+    run_o_proj: bool,
+) -> Result<()> {
     match qcache {
         LayerCache::Qsa {
             k_cache,
@@ -16207,8 +16548,10 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
             let attn_gated_v = a.view(scratch.attn_gated)?;
             let block_out_v = a.view(scratch.block_out)?;
 
-            qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
-            batch.barrier()?;
+            if run_in_proj {
+                qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
+                batch.barrier()?;
+            }
 
             let rotary_dim = tc.rotary_dim();
             let log_theta_inv =
@@ -16455,9 +16798,11 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
             }
 
             *offset = new_offset;
-            batch.barrier()?;
-            qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
-            batch.barrier()?;
+            if run_o_proj {
+                batch.barrier()?;
+                qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
+                batch.barrier()?;
+            }
             Ok(())
         }
         LayerCache::QsaPaged {
@@ -16514,8 +16859,10 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
             let block_out_v = a.view(scratch.block_out)?;
             let tok_idx_v = a.view(scratch.idx_tok_ids)?;
 
-            qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
-            batch.barrier()?;
+            if run_in_proj {
+                qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
+                batch.barrier()?;
+            }
 
             let rotary_dim = tc.rotary_dim();
             let log_theta_inv =
@@ -16668,9 +17015,11 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
             }
 
             *offset = new_offset;
-            batch.barrier()?;
-            qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
-            batch.barrier()?;
+            if run_o_proj {
+                batch.barrier()?;
+                qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
+                batch.barrier()?;
+            }
             Ok(())
         }
         LayerCache::QsaPagedQ4 {
@@ -16728,8 +17077,10 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
             let block_out_v = a.view(scratch.block_out)?;
             let tok_idx_v = a.view(scratch.idx_tok_ids)?;
 
-            qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
-            batch.barrier()?;
+            if run_in_proj {
+                qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
+                batch.barrier()?;
+            }
 
             let rotary_dim = tc.rotary_dim();
             let log_theta_inv =
@@ -16886,9 +17237,11 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
             }
 
             *offset = new_offset;
-            batch.barrier()?;
-            qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
-            batch.barrier()?;
+            if run_o_proj {
+                batch.barrier()?;
+                qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
+                batch.barrier()?;
+            }
             Ok(())
         }
         LayerCache::DeltaNet { .. } | LayerCache::QsaFrozenQ8 { .. } => Err(

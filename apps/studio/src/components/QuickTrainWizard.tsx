@@ -48,6 +48,7 @@ import {
   type MountedChatTurn,
   type PushHubReport,
   type SmartPlanResponse,
+  type SubmodulePolicy,
   type TrainJobInfo,
   type TrainPresetInfo,
   type WorkerTaskRecord,
@@ -164,6 +165,45 @@ const SAMPLE_GRPO_JSONL = [
 ]
   .map((row) => JSON.stringify(row))
   .join("\n");
+
+const SAMPLE_ASR_JSONL = [
+  { audio: "./clips/sample_01.wav", text: "Enable hardware accelerated quantization." },
+  { audio: "./clips/sample_02.wav", text: "Deploy the fine-tuned adapter to local inference." },
+  { audio: "./clips/sample_03.wav", text: "Check latency metrics across validation splits." },
+]
+  .map((row) => JSON.stringify(row))
+  .join("\n");
+
+const SAMPLE_RERANKER_JSONL = [
+  {
+    context: "Systems documentation",
+    query: "How to reduce fine-tuning GPU memory?",
+    candidates: [
+      "Use Q4 base quantization with LoRA adapters.",
+      "Increase batch size to 512 in FP32.",
+      "Disable gradient checkpointing everywhere.",
+    ],
+    gold_idx: 0,
+    base_scores: [0.4, 0.2, -0.1],
+    teacher_scores: [3.2, 0.1, -1.4],
+  },
+  {
+    context: "API troubleshooting",
+    query: "Why did validation error increase?",
+    candidates: [
+      "The learning rate was zero.",
+      "The model overfit the training split; enable early stopping.",
+      "The tokenizer file was read-only.",
+    ],
+    gold_idx: 1,
+    base_scores: [0.1, 0.3, 0.0],
+    teacher_scores: [-0.8, 2.9, -1.1],
+  },
+]
+  .map((row) => JSON.stringify(row))
+  .join("\n");
+
+const SUBMODULE_POLICY_OPTIONS: SubmodulePolicy[] = ["freeze", "lora", "dora", "qat", "full"];
 
 const HF_EXAMPLE_DATASETS = [
   { id: "hf:tatsu-lab/alpaca", label: "Alpaca (52k instructions)" },
@@ -400,6 +440,17 @@ export function QuickTrainWizard({
   const [targetsOverride, setTargetsOverride] = useState<"all" | "attn" | "mlp">("all");
   const [neftuneAlpha, setNeftuneAlpha] = useState<number>(0);
   const [initAdapterPath, setInitAdapterPath] = useState("");
+  const [wizardTrack, setWizardTrack] = useState<"auto" | "asr" | "reranker">("auto");
+  const [asrArch, setAsrArch] = useState<"auto" | "aut-asr" | "cohere">("auto");
+  const [asrEncoderPolicy, setAsrEncoderPolicy] = useState<SubmodulePolicy>("lora");
+  const [asrProjectorPolicy, setAsrProjectorPolicy] = useState<SubmodulePolicy>("full");
+  const [asrLlmPolicy, setAsrLlmPolicy] = useState<SubmodulePolicy>("lora");
+  const [asrKlCoef, setAsrKlCoef] = useState<number>(0.1);
+  const [rerankerNumLayers, setRerankerNumLayers] = useState<string>("6");
+  const [rerankerQatBits, setRerankerQatBits] = useState<"" | "4" | "8">("");
+  const [rerankerTeacherKl, setRerankerTeacherKl] = useState<number>(0.2);
+  const [rerankerBaseWeight, setRerankerBaseWeight] = useState<number>(0.0);
+  const [rerankerMaxSeqLen, setRerankerMaxSeqLen] = useState<number>(256);
 
   // Step 3: Live jobs & telemetry
   const [jobs, setJobs] = useState<TrainJobInfo[]>([]);
@@ -616,18 +667,31 @@ export function QuickTrainWizard({
           return;
         }
         const rec = smartPlan?.recommendation;
-        const workerMethod: "sft_lora" | "full_ft" | "full_qat" | "distill" | "dpo" | "grpo" =
-          rec?.method === "full_bf16"
-            ? "full_ft"
-            : rec?.method === "full_qat_q4" || rec?.method === "full_qat_q8"
-              ? "full_qat"
-              : rec?.method === "distill_1mib_online" || rec?.method === "distill_1mib_offline"
-                ? "distill"
-                : rec?.method === "dpo"
-                  ? "dpo"
-                  : rec?.method === "grpo"
-                    ? "grpo"
-                    : "sft_lora";
+        const workerMethod:
+          | "sft_lora"
+          | "full_ft"
+          | "full_qat"
+          | "distill"
+          | "dpo"
+          | "grpo"
+          | "asr"
+          | "reranker" =
+          wizardTrack === "asr" || preview?.detectedKind === "asr"
+            ? "asr"
+            : wizardTrack === "reranker" || preview?.detectedKind === "reranker"
+              ? "reranker"
+              : rec?.method === "full_bf16"
+                ? "full_ft"
+                : rec?.method === "full_qat_q4" || rec?.method === "full_qat_q8"
+                  ? "full_qat"
+                  : rec?.method === "distill_1mib_online" ||
+                      rec?.method === "distill_1mib_offline"
+                    ? "distill"
+                    : rec?.method === "dpo"
+                      ? "dpo"
+                      : rec?.method === "grpo"
+                        ? "grpo"
+                        : "sft_lora";
         const teacherSource = teacherCache.trim() || teacherModel.trim();
         if (workerMethod === "distill" && !teacherSource) {
           onError(
@@ -640,9 +704,11 @@ export function QuickTrainWizard({
           smartPlan?.computePlan.minVramGib ??
             Math.ceil((rec?.estimatedPeakVramBytes ?? 8 * 1024 * 1024 * 1024) / (1024 ** 3)),
         );
+        const parsedRrLayers = rerankerNumLayers.trim() ? Number(rerankerNumLayers) : undefined;
         const recipe = buildTrainRecipeV2({
           method: workerMethod,
           model: model.trim(),
+          modelFamily: workerMethod === "asr" ? asrArch : undefined,
           data: dataPathInput.trim(),
           out: outDir.trim(),
           evalData: evalLeakagePath.trim() || undefined,
@@ -650,11 +716,35 @@ export function QuickTrainWizard({
           rank: rankOverride.trim() ? Number(rankOverride) : rec?.rank,
           targets: targetsOverride,
           initAdapter: initAdapterPath.trim() || undefined,
+          submodules:
+            workerMethod === "asr"
+              ? {
+                  audio_tower: asrEncoderPolicy,
+                  projector: asrProjectorPolicy,
+                  llm: asrLlmPolicy,
+                }
+              : undefined,
+          klCoef: workerMethod === "asr" ? asrKlCoef : undefined,
+          numLayers:
+            workerMethod === "reranker" &&
+            parsedRrLayers &&
+            Number.isFinite(parsedRrLayers) &&
+            parsedRrLayers > 0
+              ? parsedRrLayers
+              : undefined,
+          teacherKlWeight: workerMethod === "reranker" ? rerankerTeacherKl : undefined,
+          baseScoreWeight: workerMethod === "reranker" ? rerankerBaseWeight : undefined,
+          maxSeqLen: workerMethod === "reranker" ? rerankerMaxSeqLen : undefined,
           epochs: epochsOverride.trim() ? Number(epochsOverride) : rec?.epochs,
           neftuneAlpha: neftuneAlpha > 0 ? neftuneAlpha : undefined,
           systemPrompt: systemPrompt.trim() || undefined,
           rlReward: preview?.detectedKind === "grpo" ? rewardRule.trim() || undefined : undefined,
-          qatBits: rec?.qatBits ?? (deployment === "edge_q8" ? 8 : 4),
+          qatBits:
+            workerMethod === "reranker"
+              ? rerankerQatBits
+                ? Number(rerankerQatBits)
+                : undefined
+              : rec?.qatBits ?? (deployment === "edge_q8" ? 8 : 4),
           teacherSource: workerMethod === "distill" ? teacherSource : undefined,
           teacherOfflineCache: workerMethod === "distill" ? Boolean(teacherCache.trim()) : undefined,
         });
@@ -669,6 +759,18 @@ export function QuickTrainWizard({
         setQueuedTask(task);
         onNotice(
           `Dispatched task ${task.taskId} (${task.method}, >=${task.minVramGib} GiB) to the single-GPU Worker Queue.`,
+        );
+        return;
+      }
+
+      if (
+        wizardTrack === "asr" ||
+        wizardTrack === "reranker" ||
+        preview?.detectedKind === "asr" ||
+        preview?.detectedKind === "reranker"
+      ) {
+        onError(
+          `Track "${wizardTrack === "auto" ? preview?.detectedKind : wizardTrack}" runs via TrainRecipeV2. Switch Compute Target to "Remote Worker Queue" (with a dataset path) or run \`tensa train ${wizardTrack === "reranker" || preview?.detectedKind === "reranker" ? "reranker" : "asr"}\` on the CLI.`,
         );
         return;
       }
@@ -931,16 +1033,19 @@ export function QuickTrainWizard({
     [presets, model],
   );
   const advisorDatasetKind = useMemo<
-    "sft" | "dpo" | "grpo" | "asr" | "text_corpus"
+    "sft" | "dpo" | "grpo" | "asr" | "reranker" | "text_corpus"
   >(() => {
+    if (wizardTrack === "asr") return "asr";
+    if (wizardTrack === "reranker") return "reranker";
     if (preview?.detectedKind === "dpo") return "dpo";
     if (preview?.detectedKind === "grpo") return "grpo";
     if (preview?.detectedKind === "asr") return "asr";
+    if (preview?.detectedKind === "reranker") return "reranker";
     if (preview?.detectedKind === "text_corpus" || preview?.detectedKind === "text") {
       return "text_corpus";
     }
     return "sft";
-  }, [preview?.detectedKind]);
+  }, [wizardTrack, preview?.detectedKind]);
   const estimatedModelParams = useMemo(
     () => estimateModelParams(model, selectedPreset?.params),
     [model, selectedPreset?.params],
@@ -1227,10 +1332,35 @@ export function QuickTrainWizard({
                         setInlineFormat("jsonl");
                         setInlineData(SAMPLE_GRPO_JSONL);
                         setRewardRule("exact");
+                        setWizardTrack("auto");
                       }}
                       className="rounded-lg border border-black/10 bg-[#FAF9F5] px-2 py-0.5 text-[11px] font-medium text-[#4A4945] hover:border-[#D97757] dark:border-white/12 dark:bg-[#141413] dark:text-[#D1CFC7]"
                     >
                       GRPO Sample (Rule RL)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInlineFormat("jsonl");
+                        setInlineData(SAMPLE_ASR_JSONL);
+                        setWizardTrack("asr");
+                        setComputeMode("worker");
+                      }}
+                      className="rounded-lg border border-black/10 bg-[#FAF9F5] px-2 py-0.5 text-[11px] font-medium text-[#4A4945] hover:border-[#D97757] dark:border-white/12 dark:bg-[#141413] dark:text-[#D1CFC7]"
+                    >
+                      ASR Sample (AuT)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInlineFormat("jsonl");
+                        setInlineData(SAMPLE_RERANKER_JSONL);
+                        setWizardTrack("reranker");
+                        setComputeMode("worker");
+                      }}
+                      className="rounded-lg border border-black/10 bg-[#FAF9F5] px-2 py-0.5 text-[11px] font-medium text-[#4A4945] hover:border-[#D97757] dark:border-white/12 dark:bg-[#141413] dark:text-[#D1CFC7]"
+                    >
+                      Reranker Sample (Listwise)
                     </button>
                   </div>
                   <select
@@ -1489,6 +1619,216 @@ export function QuickTrainWizard({
                   className="rounded-xl border border-black/10 bg-[#FAF9F5] px-3 py-1.5 font-mono text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-white/12 dark:bg-[#141413] dark:text-[#F4F3EE]"
                 />
               </label>
+            )}
+
+            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+              {(
+                [
+                  {
+                    id: "auto" as const,
+                    label: "Auto / Causal LM",
+                    hint: "SFT · QAT · Distill · DPO · GRPO",
+                  },
+                  {
+                    id: "asr" as const,
+                    label: "Speech ASR (AuT / Cohere)",
+                    hint: "Encoder / Projector / LLM policies",
+                  },
+                  {
+                    id: "reranker" as const,
+                    label: "Listwise Reranker",
+                    hint: "Bidirectional cross-encoder + QAT",
+                  },
+                ] as const
+              ).map((t) => {
+                const active = wizardTrack === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => {
+                      setWizardTrack(t.id);
+                      if (t.id === "asr") {
+                        setComputeMode("worker");
+                        setUseCustomModel(true);
+                        if (!model.toLowerCase().includes("asr")) {
+                          setModel("Qwen/Qwen3-ASR-0.6B");
+                        }
+                      } else if (t.id === "reranker") {
+                        setComputeMode("worker");
+                      }
+                    }}
+                    className={`rounded-xl border px-2.5 py-2 text-left transition ${
+                      active
+                        ? "border-[#D97757] bg-[#FFF8F5] ring-1 ring-[#D97757]/35 dark:bg-[#241B17]"
+                        : "border-black/10 bg-[#FAF9F5] hover:border-black/25 dark:border-white/10 dark:bg-[#141413]"
+                    }`}
+                  >
+                    <div className="text-[11px] font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                      {t.label}
+                    </div>
+                    <div className="text-[10px] text-[#7D7B74]">{t.hint}</div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {wizardTrack === "asr" && (
+              <div className="grid grid-cols-2 gap-2 rounded-xl border border-[#D97757]/25 bg-[#FFF9F6] p-2.5 text-xs sm:grid-cols-3 dark:bg-[#231B17]">
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] font-medium text-[#6B6A64] dark:text-[#9E9C94]">
+                    ASR Architecture
+                  </span>
+                  <select
+                    value={asrArch}
+                    onChange={(e) => setAsrArch(e.target.value as "auto" | "aut-asr" | "cohere")}
+                    className="rounded-lg border border-black/10 bg-white px-2 py-1 text-xs dark:border-white/12 dark:bg-[#141413]"
+                  >
+                    <option value="auto">Auto (config.json)</option>
+                    <option value="aut-asr">AuT / Qwen3-ASR</option>
+                    <option value="cohere">Cohere Transcribe</option>
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] font-medium text-[#6B6A64] dark:text-[#9E9C94]">
+                    Encoder Policy
+                  </span>
+                  <select
+                    value={asrEncoderPolicy}
+                    onChange={(e) => setAsrEncoderPolicy(e.target.value as SubmodulePolicy)}
+                    className="rounded-lg border border-black/10 bg-white px-2 py-1 text-xs dark:border-white/12 dark:bg-[#141413]"
+                  >
+                    {SUBMODULE_POLICY_OPTIONS.map((p) => (
+                      <option key={p} value={p}>
+                        {p}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] font-medium text-[#6B6A64] dark:text-[#9E9C94]">
+                    Projector Policy
+                  </span>
+                  <select
+                    value={asrProjectorPolicy}
+                    onChange={(e) => setAsrProjectorPolicy(e.target.value as SubmodulePolicy)}
+                    className="rounded-lg border border-black/10 bg-white px-2 py-1 text-xs dark:border-white/12 dark:bg-[#141413]"
+                  >
+                    {SUBMODULE_POLICY_OPTIONS.map((p) => (
+                      <option key={p} value={p}>
+                        {p}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] font-medium text-[#6B6A64] dark:text-[#9E9C94]">
+                    LLM Policy
+                  </span>
+                  <select
+                    value={asrLlmPolicy}
+                    onChange={(e) => setAsrLlmPolicy(e.target.value as SubmodulePolicy)}
+                    className="rounded-lg border border-black/10 bg-white px-2 py-1 text-xs dark:border-white/12 dark:bg-[#141413]"
+                  >
+                    {SUBMODULE_POLICY_OPTIONS.map((p) => (
+                      <option key={p} value={p}>
+                        {p}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] font-medium text-[#6B6A64] dark:text-[#9E9C94]">
+                    KL Anchor Coef
+                  </span>
+                  <input
+                    type="number"
+                    step={0.05}
+                    min={0}
+                    max={5}
+                    value={asrKlCoef}
+                    onChange={(e) => setAsrKlCoef(Math.max(0, Number(e.target.value) || 0))}
+                    className="rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-xs dark:border-white/12 dark:bg-[#141413]"
+                  />
+                </label>
+              </div>
+            )}
+
+            {wizardTrack === "reranker" && (
+              <div className="grid grid-cols-2 gap-2 rounded-xl border border-[#D97757]/25 bg-[#FFF9F6] p-2.5 text-xs sm:grid-cols-3 dark:bg-[#231B17]">
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] font-medium text-[#6B6A64] dark:text-[#9E9C94]">
+                    Encoder Layers
+                  </span>
+                  <input
+                    value={rerankerNumLayers}
+                    onChange={(e) => setRerankerNumLayers(e.target.value)}
+                    placeholder="6 (blank = all)"
+                    className="rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-xs dark:border-white/12 dark:bg-[#141413]"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] font-medium text-[#6B6A64] dark:text-[#9E9C94]">
+                    Group-STE QAT
+                  </span>
+                  <select
+                    value={rerankerQatBits}
+                    onChange={(e) => setRerankerQatBits(e.target.value as "" | "4" | "8")}
+                    className="rounded-lg border border-black/10 bg-white px-2 py-1 text-xs dark:border-white/12 dark:bg-[#141413]"
+                  >
+                    <option value="">Off (BF16)</option>
+                    <option value="4">4-bit (MLX Affine)</option>
+                    <option value="8">8-bit (MLX Affine)</option>
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] font-medium text-[#6B6A64] dark:text-[#9E9C94]">
+                    Teacher KL Weight
+                  </span>
+                  <input
+                    type="number"
+                    step={0.05}
+                    min={0}
+                    max={5}
+                    value={rerankerTeacherKl}
+                    onChange={(e) =>
+                      setRerankerTeacherKl(Math.max(0, Number(e.target.value) || 0))
+                    }
+                    className="rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-xs dark:border-white/12 dark:bg-[#141413]"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] font-medium text-[#6B6A64] dark:text-[#9E9C94]">
+                    Base Score Weight
+                  </span>
+                  <input
+                    type="number"
+                    step={0.05}
+                    min={0}
+                    max={5}
+                    value={rerankerBaseWeight}
+                    onChange={(e) =>
+                      setRerankerBaseWeight(Math.max(0, Number(e.target.value) || 0))
+                    }
+                    className="rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-xs dark:border-white/12 dark:bg-[#141413]"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] font-medium text-[#6B6A64] dark:text-[#9E9C94]">
+                    Max Seq Len
+                  </span>
+                  <input
+                    type="number"
+                    min={32}
+                    max={4096}
+                    value={rerankerMaxSeqLen}
+                    onChange={(e) =>
+                      setRerankerMaxSeqLen(Math.max(32, Number(e.target.value) || 256))
+                    }
+                    className="rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-xs dark:border-white/12 dark:bg-[#141413]"
+                  />
+                </label>
+              </div>
             )}
 
             <label className="flex flex-col gap-1 text-xs">

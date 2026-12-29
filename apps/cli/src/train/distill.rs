@@ -142,6 +142,10 @@ pub(super) fn run_train_distill_v2(recipe: &TrainRecipeV2, dry_run: bool) -> Res
                     distill_cfg.anchor_temperature = *temperature;
                 }
             }
+            LossTermSpecV2::LogZAnchor { weight, target } => {
+                distill_cfg.log_z_weight = *weight;
+                distill_cfg.log_z_target = *target;
+            }
             _ => {}
         }
     }
@@ -152,7 +156,8 @@ pub(super) fn run_train_distill_v2(recipe: &TrainRecipeV2, dry_run: bool) -> Res
         writeln!(
             out,
             "Dry-run 1 MiB Chunked KD: student={} | teacher={} (offline={}) | dus={} | qat={} | \
-             top_k={} | T={} | kl_w={} | sft_w={} | anchor_w={} (T_a={}) | out={}",
+             top_k={} | T={} | kl_w={} | sft_w={} | anchor_w={} (T_a={}) | log_z_w={} (c={}) | \
+             out={}",
             recipe.model.path,
             teacher_spec.source,
             teacher_spec.offline_cache,
@@ -164,6 +169,8 @@ pub(super) fn run_train_distill_v2(recipe: &TrainRecipeV2, dry_run: bool) -> Res
             distill_cfg.sft_weight,
             distill_cfg.anchor_self_kl_weight,
             distill_cfg.anchor_temperature,
+            distill_cfg.log_z_weight,
+            distill_cfg.log_z_target,
             recipe.train.out.display(),
         )?;
         return Ok(());

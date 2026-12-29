@@ -16,7 +16,6 @@ mod hub;
 mod plugins;
 mod train;
 mod train_ops;
-mod web;
 
 use std::{
     io::{self, Write},
@@ -30,7 +29,6 @@ use clap::{Args, Parser, Subcommand};
 use secrecy::SecretString;
 use tensa_core::Backend;
 use tensa_server::host::{Preload, RuntimeConfig, TensaHost};
-use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{
     audio::{
@@ -1573,7 +1571,7 @@ fn cmd_hardware() -> Result<()> {
     writeln!(
         out,
         "  Studio UI     : embedded={}",
-        web::embedded_web_router().is_some()
+        tensa_studio::embedded_router().is_some()
     )?;
     Ok(())
 }
@@ -1672,37 +1670,7 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
 }
 
 async fn studio_router(studio_dir: Option<PathBuf>) -> Option<axum::Router> {
-    if let Some(dir) = studio_dir {
-        if tokio::fs::try_exists(dir.join("index.html"))
-            .await
-            .unwrap_or(false)
-        {
-            tracing::info!(dir = %dir.display(), "serving Tensa Studio UI from disk");
-            let index = dir.join("index.html");
-            Some(
-                axum::Router::new()
-                    .fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index))),
-            )
-        } else {
-            web::embedded_web_router()
-        }
-    } else if let Some(embedded) = web::embedded_web_router() {
-        tracing::info!("serving embedded Tensa Studio UI");
-        Some(embedded)
-    } else if tokio::fs::try_exists(PathBuf::from("apps/studio/dist/index.html"))
-        .await
-        .unwrap_or(false)
-    {
-        tracing::info!("serving Tensa Studio UI from apps/studio/dist");
-        Some(
-            axum::Router::new().fallback_service(
-                ServeDir::new("apps/studio/dist")
-                    .fallback(ServeFile::new("apps/studio/dist/index.html")),
-            ),
-        )
-    } else {
-        None
-    }
+    tensa_studio::router(studio_dir.as_deref()).await
 }
 
 async fn cmd_ps(url: &str) -> Result<()> {

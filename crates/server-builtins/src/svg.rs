@@ -58,6 +58,7 @@ pub struct LoadedUnlimitedSvg {
     model_id: String,
     memory_bytes: u64,
     capabilities: Vec<ModelCapability>,
+    runtime_metadata: std::collections::BTreeMap<String, String>,
 }
 
 impl LoadedUnlimitedSvg {
@@ -92,12 +93,17 @@ impl LoadedUnlimitedSvg {
             load_ms = format!("{:.1}", diag.load_ms),
             "Unlimited-SVG engine loaded on shared MetalContext"
         );
+        let runtime_metadata = std::collections::BTreeMap::from([
+            ("precision".to_owned(), precision.as_str().to_owned()),
+            ("max_seq_len".to_owned(), max_seq_len.to_string()),
+        ]);
         Ok(Self {
             engine: Some(Arc::new(Mutex::new(engine))),
             backend,
             model_id,
             memory_bytes,
             capabilities: vec![ModelCapability::Svg],
+            runtime_metadata,
         })
     }
 
@@ -130,6 +136,10 @@ impl LoadedModel for LoadedUnlimitedSvg {
 
     fn capabilities(&self) -> &[ModelCapability] {
         &self.capabilities
+    }
+
+    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
+        self.runtime_metadata.clone()
     }
 
     fn as_any(&self) -> &dyn Any {

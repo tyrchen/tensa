@@ -351,11 +351,11 @@ impl<B: Backend> CausalLoraTrainer<B> {
                 split_or_window: 0,
                 accumulate_kv: 0,
                 scale: cfg.attn_scale(),
-                _pad0: 0,
+                _pad0: 1,
                 _pad1: 0,
                 _pad2: 0,
             };
-            ops.sdpa_bwd_dq_lse_bf16(
+            ops.sdpa_bwd_bf16(
                 batch,
                 ts.q_rot
                     .slice(seg.offset * q_dim * 2, seg.len * q_dim * 2)?,
@@ -367,38 +367,10 @@ impl<B: Backend> CausalLoraTrainer<B> {
                 ts.d_attn_out
                     .slice(seg.offset * q_dim * 2, seg.len * q_dim * 2)?,
                 ts.d_qr.slice(seg.offset * q_dim * 2, seg.len * q_dim * 2)?,
-                ts.lse
-                    .slice(seg.offset * n_heads * 4, seg.len * n_heads * 4)?,
-                ts.sdpa_delta
-                    .slice(seg.offset * n_heads * 4, seg.len * n_heads * 4)?,
-                &sdpa_bwd_p,
-            )?;
-        }
-        batch.barrier()?;
-        for seg in segs {
-            let sdpa_bwd_p = SdpaBwdParams {
-                q_len: seg.len as u32,
-                kv_len: seg.len as u32,
-                n_heads: n_heads as u32,
-                kv_heads: cfg.num_key_value_heads as u32,
-                head_dim: cfg.head_dim as u32,
-                mask_mode: SdpaMaskMode::Causal as u32,
-                split_or_window: 0,
-                accumulate_kv: 0,
-                scale: cfg.attn_scale(),
-                _pad0: 0,
-                _pad1: 0,
-                _pad2: 0,
-            };
-            ops.sdpa_bwd_dkv_bf16(
-                batch,
-                ts.q_rot
-                    .slice(seg.offset * q_dim * 2, seg.len * q_dim * 2)?,
-                ts.k_rot
-                    .slice(seg.offset * kv_dim * 2, seg.len * kv_dim * 2)?,
-                ts.v.slice(seg.offset * kv_dim * 2, seg.len * kv_dim * 2)?,
-                ts.d_attn_out
-                    .slice(seg.offset * q_dim * 2, seg.len * q_dim * 2)?,
+                Some(
+                    ts.d_qr_f32
+                        .slice(seg.offset * q_dim * 4, seg.len * q_dim * 4)?,
+                ),
                 ts.lse
                     .slice(seg.offset * n_heads * 4, seg.len * n_heads * 4)?,
                 ts.sdpa_delta

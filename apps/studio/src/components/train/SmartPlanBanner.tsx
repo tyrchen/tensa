@@ -23,7 +23,8 @@ const METHOD_LABELS: Record<string, string> = {
   distill_1mib_offline: "1 MiB Offline Top-K Distillation",
   dpo: "DPO Alignment",
   grpo: "GRPO Rule-RL",
-  asr: "ASR LoRA",
+  asr: "Multimodal ASR (AuT / Cohere)",
+  reranker: "Bidirectional Listwise Reranker",
   cartridge: "Context Cartridge",
 };
 
@@ -70,7 +71,7 @@ export function SmartPlanBanner({
   onPlanChange,
   onApplyRecommendation,
 }: {
-  datasetKind: "sft" | "dpo" | "grpo" | "asr" | "text_corpus";
+  datasetKind: "sft" | "dpo" | "grpo" | "asr" | "reranker" | "text_corpus";
   numExamples: number;
   modelParams: number;
   deployment: DeploymentGoal;

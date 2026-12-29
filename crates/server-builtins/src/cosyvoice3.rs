@@ -593,6 +593,10 @@ impl LoadedModel for LoadedCosyVoice3 {
         &self.capabilities
     }
 
+    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
+        std::collections::BTreeMap::from([("sample_rate".to_owned(), "24000Hz".to_owned())])
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

@@ -57,6 +57,8 @@ pub enum TrainMethodV2 {
     Cartridge,
     /// Audio/ASR encoder+projector+decoder multi-modal fine-tuning.
     Asr,
+    /// Bidirectional cross-encoder / listwise candidate reranker fine-tuning.
+    Reranker,
     /// Vision-Language multi-modal fine-tuning.
     Vlm,
     /// Vision Diffusion / DiT / LoRA / Flow-Matching training.
@@ -112,6 +114,9 @@ pub struct ModelSpecV2 {
     /// Optional warm-start PEFT adapter directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub init_adapter: Option<PathBuf>,
+    /// Optional backbone layer count cap (e.g., truncated bidirectional reranker depth).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub num_layers: Option<usize>,
 }
 
 impl Default for ModelSpecV2 {
@@ -128,6 +133,7 @@ impl Default for ModelSpecV2 {
             dus: None,
             submodules: BTreeMap::new(),
             init_adapter: None,
+            num_layers: None,
         }
     }
 }
@@ -197,14 +203,15 @@ pub enum LossTermSpecV2 {
         #[serde(default = "default_one")]
         temperature: f32,
     },
-    /// Partition-function `log Z` L2 anchor (`mean((logsumexp(z) - target_c)^2)`).
+    /// Self-normalized partition-function `log Z` L2 anchor (Andreas & Klein 2015):
+    /// `weight * mean((logsumexp(z) - target)^2)` over valid supervised tokens.
     LogZAnchor {
         /// Weight in total loss.
         #[serde(default = "default_z_weight")]
         weight: f32,
-        /// Target constant `c`.
-        #[serde(default)]
-        target_c: f32,
+        /// Target constant for `log Z = logsumexp(logits)`.
+        #[serde(default, alias = "targetC", alias = "target_c")]
+        target: f32,
     },
     /// Pairwise hinge margin ranking loss.
     PairwiseMargin {
@@ -262,6 +269,22 @@ pub enum LossTermSpecV2 {
         /// Undesirable weight.
         #[serde(default = "default_one")]
         lambda_u: f32,
+    },
+    /// Listwise cross-encoder reranking loss with optional teacher KL distillation and base-score
+    /// residual weighting.
+    ListwiseRerank {
+        /// Weight on hard-label listwise cross-entropy.
+        #[serde(default = "default_one")]
+        weight: f32,
+        /// Weight on teacher-score KL divergence (`0.0` disables).
+        #[serde(default)]
+        teacher_kl_weight: f32,
+        /// Softmax temperature for teacher KL divergence (`> 0`).
+        #[serde(default = "default_one")]
+        temperature: f32,
+        /// Residual weight added from optional input `base_scores` (`0.0` disables).
+        #[serde(default)]
+        base_score_weight: f32,
     },
 }
 
@@ -618,6 +641,7 @@ impl TryFrom<TrainRecipeConfig> for TrainRecipeV2 {
                 dus: None,
                 submodules: BTreeMap::new(),
                 init_adapter: v1.init_adapter,
+                num_layers: None,
             },
             precision: PrecisionSpecV2 {
                 dtype: "bf16".to_owned(),
@@ -766,6 +790,20 @@ impl TrainRecipeV2 {
         for rule in &self.optimizer.param_groups {
             rule.validate()?;
         }
+        for loss in &self.losses {
+            if let LossTermSpecV2::LogZAnchor { weight, target } = loss {
+                if !weight.is_finite() || *weight < 0.0 {
+                    return Err(LmTrainError::Config(format!(
+                        "logZAnchor.weight must be finite >= 0, got {weight}"
+                    )));
+                }
+                if !target.is_finite() {
+                    return Err(LmTrainError::Config(format!(
+                        "logZAnchor.target must be finite, got {target}"
+                    )));
+                }
+            }
+        }
         if self.method == TrainMethodV2::Distill && self.teacher.is_none() {
             return Err(LmTrainError::Config(
                 "method 'distill' requires `teacher` section to be configured".to_owned(),
@@ -834,6 +872,31 @@ mod tests {
         assert_eq!(loaded.method, TrainMethodV2::FullQat);
         assert_eq!(loaded.losses.len(), 3);
         assert!(loaded.train.export_quantized);
+
+        // Verify canonical `target` field for `logZAnchor` parses cleanly alongside legacy
+        // `targetC`.
+        let distill_v2_path = tmp.path().join("distill_logz_v2.json");
+        let distill_json = serde_json::json!({
+            "schemaVersion": 2,
+            "method": "distill",
+            "model": { "path": "qwen3-0.6b", "quant": "bf16" },
+            "teacher": { "source": "qwen3-1.7b", "topK": 32, "temperature": 2.0 },
+            "losses": [
+                { "kind": "chunkedTopkKd", "weight": 0.5, "temperature": 2.0, "topK": 32 },
+                { "kind": "sftCce", "weight": 0.5 },
+                { "kind": "logZAnchor", "target": 12.5, "weight": 0.1 }
+            ],
+            "data": { "trainPath": "train.jsonl" },
+            "train": { "out": "./out_distill" }
+        });
+        std::fs::write(&distill_v2_path, serde_json::to_vec_pretty(&distill_json)?)?;
+        let loaded_distill = TrainRecipeV2::load_from_path(&distill_v2_path)?;
+        assert_eq!(loaded_distill.method, TrainMethodV2::Distill);
+        assert!(loaded_distill.losses.iter().any(|l| matches!(
+            l,
+            LossTermSpecV2::LogZAnchor { target, weight }
+                if (*target - 12.5).abs() < 1e-6 && (*weight - 0.1).abs() < 1e-6
+        )));
         Ok(())
     }
 }

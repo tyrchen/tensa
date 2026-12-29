@@ -54,6 +54,11 @@ pub struct CausalFullConfig {
     pub precision_mode: BlockPrecisionMode,
     /// Enable deterministic stochastic rounding for `nvfp4` block-16 STE projections.
     pub stochastic_rounding: bool,
+    /// Target constant for optional self-normalized partition-function regularizer
+    /// `log_z_weight * mean((logsumexp(logits) - log_z_target)^2)` (Andreas & Klein 2015).
+    pub log_z_target: f32,
+    /// Weight on optional `log Z` anchor regularizer (`0.0` disables).
+    pub log_z_weight: f32,
 }
 
 impl Default for CausalFullConfig {
@@ -73,6 +78,8 @@ impl Default for CausalFullConfig {
             remat_budget_bytes: None,
             precision_mode: BlockPrecisionMode::Bf16,
             stochastic_rounding: false,
+            log_z_target: 0.0,
+            log_z_weight: 0.0,
         }
     }
 }
@@ -108,6 +115,18 @@ impl CausalFullConfig {
                 self.eps
             )));
         }
+        if !self.log_z_target.is_finite() {
+            return Err(LmTrainError::Config(format!(
+                "log_z_target must be finite, got {}",
+                self.log_z_target
+            )));
+        }
+        if !self.log_z_weight.is_finite() || self.log_z_weight < 0.0 {
+            return Err(LmTrainError::Config(format!(
+                "log_z_weight must be finite and >= 0, got {}",
+                self.log_z_weight
+            )));
+        }
         if self.cce_chunk_s == 0 || self.cce_chunk_v == 0 {
             return Err(LmTrainError::Config(
                 "cce_chunk_s and cce_chunk_v must be >= 1".to_owned(),
@@ -126,6 +145,33 @@ impl CausalFullConfig {
             rule.validate()?;
         }
         Ok(())
+    }
+
+    /// Computes per-valid-token `log Z` anchor scale from `row_weights` for CrossEntropy steps.
+    #[must_use]
+    pub(in crate::full) fn effective_log_z_scale(
+        &self,
+        targets: &[u32],
+        row_weights: &[f32],
+        is_ce: bool,
+    ) -> f32 {
+        if !is_ce || self.log_z_weight <= 0.0 {
+            return 0.0;
+        }
+        let (mut sup, mut w_sum) = (0_usize, 0.0_f64);
+        for (&t, &w) in targets.iter().zip(row_weights.iter()) {
+            if t != tensa_ops::CCE_IGNORE_INDEX {
+                sup += 1;
+                w_sum += f64::from(w);
+            }
+        }
+        if sup == 0 {
+            return 0.0;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        {
+            ((w_sum / (sup as f64)) as f32) * self.log_z_weight
+        }
     }
 }
 
@@ -272,6 +318,9 @@ pub(super) struct FullTrainScratch<B: Backend> {
     pub(super) d_mlp_norm: B::Buffer,
     pub(super) d_attn_out: B::Buffer,
     pub(super) d_qr: B::Buffer,
+    /// Opaque FP32 scratch (`[q_len, n_heads, head_dim]` elements) for single-pass 5-GEMM FA2
+    /// backward (`sdpa_bwd_bf16`, `clade:DES-567`).
+    pub(super) d_qr_f32: B::Buffer,
     pub(super) d_kr_f32: B::Buffer,
     pub(super) d_v_f32: B::Buffer,
     pub(super) d_kr_bf16: B::Buffer,
@@ -343,6 +392,7 @@ impl<B: Backend> FullTrainScratch<B> {
             d_mlp_norm: dev.alloc_buffer(s * d * 2, Placement::Device)?,
             d_attn_out: dev.alloc_buffer(s * q_dim * 2, Placement::Device)?,
             d_qr: dev.alloc_buffer(s * q_dim * 2, Placement::Device)?,
+            d_qr_f32: dev.alloc_buffer(s * q_dim * 4, Placement::Device)?,
             d_kr_f32: dev.alloc_buffer(s * kv_dim * 4, Placement::Device)?,
             d_v_f32: dev.alloc_buffer(s * kv_dim * 4, Placement::Device)?,
             d_kr_bf16: dev.alloc_buffer(s * kv_dim * 2, Placement::Device)?,

@@ -114,6 +114,8 @@ struct CceTileParams {
     float temperature;
     uint is_first;
     uint _pad;
+    float log_z_target;
+    float log_z_scale;
 };
 
 struct SdpaFwdParams {
@@ -2733,7 +2735,13 @@ kernel void cce_loss_finalize_f32(
     float rw = row_weights[r];
     lse_out[r] = lse;
     logprob_out[r] = lp;
-    loss_out[r] = (p.mode == 1u) ? (rw * lp) : (rw * (-lp));
+    float ce_loss = (p.mode == 1u) ? (rw * lp) : (rw * (-lp));
+    float logz_loss = 0.0f;
+    if (p.log_z_scale != 0.0f) {
+        float diff = lse - p.log_z_target;
+        logz_loss = p.log_z_scale * diff * diff;
+    }
+    loss_out[r] = ce_loss + logz_loss;
 }
 
 /// Pass 2 in-place tile gradient: overwrites `z_tile[rows, chunk_v]` with exact `d_logits_raw`.
@@ -2758,10 +2766,15 @@ kernel void cce_dlogits_tile_bf16(
     float inv_t = 1.0f / p.temperature;
     float z_raw = bf16_to_f32(z_tile[idx]);
     float s = apply_softcap(z_raw, p.softcap) * inv_t;
-    float prob = exp(s - lse[r]);
+    float lse_r = lse[r];
+    float prob = exp(s - lse_r);
     float ind = ((p.v_offset + j) == target) ? 1.0f : 0.0f;
     float sign = (p.mode == 1u) ? -1.0f : 1.0f;
-    float d_z = sign * row_weights[r] * (prob - ind) * inv_t * softcap_deriv(z_raw, p.softcap);
+    float tgt_coeff = sign * row_weights[r] * inv_t;
+    float prob_coeff = tgt_coeff + ((p.log_z_scale != 0.0f)
+        ? (2.0f * p.log_z_scale * (lse_r - p.log_z_target) * inv_t)
+        : 0.0f);
+    float d_z = (prob_coeff * prob - tgt_coeff * ind) * softcap_deriv(z_raw, p.softcap);
     z_tile[idx] = f32_to_bf16(d_z);
 }
 

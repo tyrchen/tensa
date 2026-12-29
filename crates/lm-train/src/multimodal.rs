@@ -14,6 +14,7 @@ use tensa_autograd::{
     Conv2dConfig, Variable, conv2d, dora_linear, fake_quantize_group_ste, layer_norm,
 };
 use tensa_core::DType;
+use tensa_nn::Parameter;
 use tensa_ops::{QatScheme, TrainBackend};
 use tensa_tensor::{Device, PrimBackend, Tensor};
 
@@ -113,17 +114,31 @@ pub struct NamedTrainableParam<B: PrimBackend> {
     pub apply_weight_decay: bool,
 }
 
+/// Named mutable [`Parameter`] entry with its submodule `lr_scale` for `tensa-optim` optimizers
+/// and Safetensors export/reload.
+#[derive(Debug, Clone)]
+pub struct NamedOptimParam<B: PrimBackend> {
+    /// Canonical parameter name (e.g., `audio_tower.layers.0.self_attn.q_proj.lora_a`).
+    pub name: String,
+    /// Mutable optimizer parameter handle.
+    pub param: Parameter<B>,
+    /// Submodule LR scale factor.
+    pub lr_scale: f32,
+    /// Whether decoupled weight decay applies (false for 1D norms/biases/LoRA adapters).
+    pub apply_weight_decay: bool,
+}
+
 /// Policy-controlled linear layer supporting `Freeze | Lora | Dora | Qat | Full` in one unified
 /// differentiable abstraction (`clade:DES-545` §4.4).
 #[derive(Debug, Clone)]
 pub struct PolicyLinear<B: PrimBackend> {
     name: String,
     policy: SubmodulePolicy,
-    weight: Variable<B>,
-    bias: Option<Variable<B>>,
-    lora_a: Option<Variable<B>>,
-    lora_b: Option<Variable<B>>,
-    dora_mag: Option<Variable<B>>,
+    weight: Parameter<B>,
+    bias: Option<Parameter<B>>,
+    lora_a: Option<Parameter<B>>,
+    lora_b: Option<Parameter<B>>,
+    dora_mag: Option<Parameter<B>>,
     lora_scale: f32,
     qat_bits: u32,
     qat_group_size: u32,
@@ -154,9 +169,9 @@ impl<B: PrimBackend + TrainBackend> PolicyLinear<B> {
             .mul_scalar(w_scale)
             .map_err(map_t)?;
         let train_base = matches!(policy, SubmodulePolicy::Full | SubmodulePolicy::Qat);
-        let weight = Variable::new(w_t, train_base);
+        let weight = Parameter::with_requires_grad(w_t, train_base);
         let bias = if has_bias {
-            Some(Variable::new(
+            Some(Parameter::with_requires_grad(
                 Tensor::zeros(dev, [out_dim], DType::F32).map_err(map_t)?,
                 train_base,
             ))
@@ -167,14 +182,14 @@ impl<B: PrimBackend + TrainBackend> PolicyLinear<B> {
         let (lora_a, lora_b, dora_mag) = match policy {
             SubmodulePolicy::Lora | SubmodulePolicy::Dora => {
                 let r = rank.max(1);
-                let a = Variable::param(
+                let a = Parameter::new(
                     Tensor::randn(dev, [r, in_dim])
                         .map_err(map_t)?
                         .mul_scalar((1.0 / (in_dim as f32)).sqrt() * 0.1)
                         .map_err(map_t)?,
                 );
                 let b =
-                    Variable::param(Tensor::zeros(dev, [out_dim, r], DType::F32).map_err(map_t)?);
+                    Parameter::new(Tensor::zeros(dev, [out_dim, r], DType::F32).map_err(map_t)?);
                 let mag = if matches!(policy, SubmodulePolicy::Dora) {
                     let row_norm = weight
                         .data()
@@ -186,7 +201,7 @@ impl<B: PrimBackend + TrainBackend> PolicyLinear<B> {
                         .map_err(map_t)?
                         .sqrt()
                         .map_err(map_t)?;
-                    Some(Variable::param(row_norm))
+                    Some(Parameter::new(row_norm))
                 } else {
                     None
                 };
@@ -211,33 +226,41 @@ impl<B: PrimBackend + TrainBackend> PolicyLinear<B> {
         })
     }
 
+    /// Returns the active [`SubmodulePolicy`] governing this linear layer.
+    #[must_use]
+    pub const fn policy(&self) -> SubmodulePolicy {
+        self.policy
+    }
+
     /// Forward pass honoring `Freeze | Lora | Dora | Qat | Full` with zero host sync.
     ///
     /// # Errors
     /// Propagates autograd errors.
     pub fn forward(&self, x: &Variable<B>) -> Result<Variable<B>> {
+        let w = self.weight.var();
+        let b = self.bias.as_ref().map(Parameter::var);
         match self.policy {
             SubmodulePolicy::Freeze | SubmodulePolicy::Full => {
-                x.linear(&self.weight, self.bias.as_ref()).map_err(map_ag)
+                x.linear(&w, b.as_ref()).map_err(map_ag)
             }
             SubmodulePolicy::Qat => {
                 let w_eff = fake_quantize_group_ste(
-                    &self.weight,
+                    &w,
                     self.qat_bits,
                     self.qat_group_size,
                     QatScheme::MlxAffine,
                     true,
                 )
                 .map_err(map_ag)?;
-                x.linear(&w_eff, self.bias.as_ref()).map_err(map_ag)
+                x.linear(&w_eff, b.as_ref()).map_err(map_ag)
             }
             SubmodulePolicy::Lora => {
-                let base = x.linear(&self.weight, self.bias.as_ref()).map_err(map_ag)?;
-                if let (Some(a), Some(b)) = (&self.lora_a, &self.lora_b) {
+                let base = x.linear(&w, b.as_ref()).map_err(map_ag)?;
+                if let (Some(a), Some(b_mat)) = (&self.lora_a, &self.lora_b) {
                     let delta = x
-                        .linear(a, None)
+                        .linear(&a.var(), None)
                         .map_err(map_ag)?
-                        .linear(b, None)
+                        .linear(&b_mat.var(), None)
                         .map_err(map_ag)?
                         .mul_scalar(self.lora_scale)
                         .map_err(map_ag)?;
@@ -247,31 +270,47 @@ impl<B: PrimBackend + TrainBackend> PolicyLinear<B> {
                 }
             }
             SubmodulePolicy::Dora => {
-                if let (Some(a), Some(b), Some(m)) = (&self.lora_a, &self.lora_b, &self.dora_mag) {
+                if let (Some(a), Some(b_mat), Some(m)) =
+                    (&self.lora_a, &self.lora_b, &self.dora_mag)
+                {
                     dora_linear(
                         x,
-                        &self.weight,
-                        a,
-                        b,
-                        m,
+                        &w,
+                        &a.var(),
+                        &b_mat.var(),
+                        &m.var(),
                         self.lora_scale,
-                        self.bias.as_ref(),
+                        b.as_ref(),
                         1e-6,
                     )
                     .map_err(map_ag)
                 } else {
-                    x.linear(&self.weight, self.bias.as_ref()).map_err(map_ag)
+                    x.linear(&w, b.as_ref()).map_err(map_ag)
                 }
             }
         }
     }
 
-    /// Appends all trainable leaf parameters of this layer to `out`.
+    /// Appends all trainable leaf variables of this layer to `out`.
     pub fn collect_params(&self, lr_scale: f32, out: &mut Vec<NamedTrainableParam<B>>) {
-        if self.weight.requires_grad() {
+        let mut optim_params = Vec::new();
+        self.collect_optim_params(lr_scale, &mut optim_params);
+        for p in optim_params {
             out.push(NamedTrainableParam {
+                name: p.name,
+                var: p.param.var(),
+                lr_scale: p.lr_scale,
+                apply_weight_decay: p.apply_weight_decay,
+            });
+        }
+    }
+
+    /// Appends all trainable [`Parameter`] handles of this layer to `out` for `tensa-optim`.
+    pub fn collect_optim_params(&self, lr_scale: f32, out: &mut Vec<NamedOptimParam<B>>) {
+        if self.weight.requires_grad() {
+            out.push(NamedOptimParam {
                 name: format!("{}.weight", self.name),
-                var: self.weight.clone(),
+                param: self.weight.clone(),
                 lr_scale,
                 apply_weight_decay: true,
             });
@@ -279,36 +318,53 @@ impl<B: PrimBackend + TrainBackend> PolicyLinear<B> {
         if let Some(ref b) = self.bias
             && b.requires_grad()
         {
-            out.push(NamedTrainableParam {
+            out.push(NamedOptimParam {
                 name: format!("{}.bias", self.name),
-                var: b.clone(),
+                param: b.clone(),
                 lr_scale,
                 apply_weight_decay: false,
             });
         }
         if let Some(ref a) = self.lora_a {
-            out.push(NamedTrainableParam {
+            out.push(NamedOptimParam {
                 name: format!("{}.lora_a", self.name),
-                var: a.clone(),
+                param: a.clone(),
                 lr_scale,
                 apply_weight_decay: false,
             });
         }
         if let Some(ref b) = self.lora_b {
-            out.push(NamedTrainableParam {
+            out.push(NamedOptimParam {
                 name: format!("{}.lora_b", self.name),
-                var: b.clone(),
+                param: b.clone(),
                 lr_scale,
                 apply_weight_decay: false,
             });
         }
         if let Some(ref m) = self.dora_mag {
-            out.push(NamedTrainableParam {
+            out.push(NamedOptimParam {
                 name: format!("{}.dora_magnitude", self.name),
-                var: m.clone(),
+                param: m.clone(),
                 lr_scale,
                 apply_weight_decay: false,
             });
+        }
+    }
+
+    /// Inserts every parameter of this layer (base + optional adapter leaves) into `out`.
+    pub fn collect_all_parameters(&self, out: &mut BTreeMap<String, Parameter<B>>) {
+        out.insert(format!("{}.weight", self.name), self.weight.clone());
+        if let Some(ref b) = self.bias {
+            out.insert(format!("{}.bias", self.name), b.clone());
+        }
+        if let Some(ref a) = self.lora_a {
+            out.insert(format!("{}.lora_a", self.name), a.clone());
+        }
+        if let Some(ref b) = self.lora_b {
+            out.insert(format!("{}.lora_b", self.name), b.clone());
+        }
+        if let Some(ref m) = self.dora_mag {
+            out.insert(format!("{}.dora_magnitude", self.name), m.clone());
         }
     }
 }
@@ -325,6 +381,12 @@ pub trait ModalityEncoder<B: PrimBackend>: Send + Sync + fmt::Debug {
 
     /// Collects all trainable leaf parameters with their assigned `lr_scale`.
     fn collect_trainable_params(&self, lr_scale: f32, out: &mut Vec<NamedTrainableParam<B>>);
+
+    /// Collects all trainable [`Parameter`] handles with their assigned `lr_scale` for optimizers.
+    fn collect_optim_params(&self, _lr_scale: f32, _out: &mut Vec<NamedOptimParam<B>>) {}
+
+    /// Collects all named [`Parameter`] handles (trainable and frozen) for checkpoint I/O.
+    fn collect_all_parameters(&self, _out: &mut BTreeMap<String, Parameter<B>>) {}
 }
 
 /// Architecture parameters for a trainable `AuT` `AudioTower` (3-layer strided Conv2d stem +
@@ -350,14 +412,14 @@ pub struct AuTAudioTowerConfig {
 
 #[derive(Debug, Clone)]
 struct AudioTransformerBlock<B: PrimBackend> {
-    ln1_w: Variable<B>,
-    ln1_b: Variable<B>,
+    ln1_w: Parameter<B>,
+    ln1_b: Parameter<B>,
     q_proj: PolicyLinear<B>,
     k_proj: PolicyLinear<B>,
     v_proj: PolicyLinear<B>,
     o_proj: PolicyLinear<B>,
-    ln2_w: Variable<B>,
-    ln2_b: Variable<B>,
+    ln2_w: Parameter<B>,
+    ln2_b: Parameter<B>,
     fc1: PolicyLinear<B>,
     fc2: PolicyLinear<B>,
     num_heads: usize,
@@ -368,19 +430,25 @@ struct AudioTransformerBlock<B: PrimBackend> {
 #[derive(Debug, Clone)]
 pub struct AuTAudioTower<B: PrimBackend> {
     cfg: AuTAudioTowerConfig,
-    conv1_w: Variable<B>,
-    conv1_b: Variable<B>,
-    conv2_w: Variable<B>,
-    conv2_b: Variable<B>,
-    conv3_w: Variable<B>,
-    conv3_b: Variable<B>,
+    conv1_w: Parameter<B>,
+    conv1_b: Parameter<B>,
+    conv2_w: Parameter<B>,
+    conv2_b: Parameter<B>,
+    conv3_w: Parameter<B>,
+    conv3_b: Parameter<B>,
     conv_out: PolicyLinear<B>,
     layers: Vec<AudioTransformerBlock<B>>,
-    ln_post_w: Variable<B>,
-    ln_post_b: Variable<B>,
+    ln_post_w: Parameter<B>,
+    ln_post_b: Parameter<B>,
 }
 
 impl<B: PrimBackend + TrainBackend> AuTAudioTower<B> {
+    /// Returns the tower architecture configuration.
+    #[must_use]
+    pub const fn config(&self) -> &AuTAudioTowerConfig {
+        &self.cfg
+    }
+
     /// Builds a trainable `AuT` `AudioTower` governed by `policy` (`Freeze | Lora | Dora | Qat |
     /// Full`).
     ///
@@ -410,14 +478,17 @@ impl<B: PrimBackend + TrainBackend> AuTAudioTower<B> {
         let d = cfg.d_model;
         let f_out = cfg.num_mel_bins.div_ceil(2).div_ceil(2).div_ceil(2);
 
-        let mk_conv = |c_out: usize, c_in: usize| -> Result<(Variable<B>, Variable<B>)> {
+        let mk_conv = |c_out: usize, c_in: usize| -> Result<(Parameter<B>, Parameter<B>)> {
             let s = (1.0 / ((c_in * 9).max(1) as f32)).sqrt() * 0.5;
             let w = Tensor::randn(dev, [c_out, c_in, 3, 3])
                 .map_err(map_t)?
                 .mul_scalar(s)
                 .map_err(map_t)?;
             let b = Tensor::zeros(dev, [c_out], DType::F32).map_err(map_t)?;
-            Ok((Variable::new(w, train_cnn), Variable::new(b, train_cnn)))
+            Ok((
+                Parameter::with_requires_grad(w, train_cnn),
+                Parameter::with_requires_grad(b, train_cnn),
+            ))
         };
         let (conv1_w, conv1_b) = mk_conv(c, 1)?;
         let (conv2_w, conv2_b) = mk_conv(c, c)?;
@@ -439,11 +510,11 @@ impl<B: PrimBackend + TrainBackend> AuTAudioTower<B> {
         for l in 0..cfg.num_layers {
             let pfx = format!("audio_tower.layers.{l}");
             layers.push(AudioTransformerBlock {
-                ln1_w: Variable::new(
+                ln1_w: Parameter::with_requires_grad(
                     Tensor::ones(dev, [d], DType::F32).map_err(map_t)?,
                     train_cnn,
                 ),
-                ln1_b: Variable::new(
+                ln1_b: Parameter::with_requires_grad(
                     Tensor::zeros(dev, [d], DType::F32).map_err(map_t)?,
                     train_cnn,
                 ),
@@ -495,11 +566,11 @@ impl<B: PrimBackend + TrainBackend> AuTAudioTower<B> {
                     wrapper_cfg.qat_bits,
                     wrapper_cfg.qat_group_size,
                 )?,
-                ln2_w: Variable::new(
+                ln2_w: Parameter::with_requires_grad(
                     Tensor::ones(dev, [d], DType::F32).map_err(map_t)?,
                     train_cnn,
                 ),
-                ln2_b: Variable::new(
+                ln2_b: Parameter::with_requires_grad(
                     Tensor::zeros(dev, [d], DType::F32).map_err(map_t)?,
                     train_cnn,
                 ),
@@ -531,11 +602,11 @@ impl<B: PrimBackend + TrainBackend> AuTAudioTower<B> {
             });
         }
 
-        let ln_post_w = Variable::new(
+        let ln_post_w = Parameter::with_requires_grad(
             Tensor::ones(dev, [d], DType::F32).map_err(map_t)?,
             train_cnn,
         );
-        let ln_post_b = Variable::new(
+        let ln_post_b = Parameter::with_requires_grad(
             Tensor::zeros(dev, [d], DType::F32).map_err(map_t)?,
             train_cnn,
         );
@@ -565,15 +636,15 @@ impl<B: PrimBackend + TrainBackend> ModalityEncoder<B> for AuTAudioTower<B> {
             dilation: (1, 1),
             groups: 1,
         };
-        let h1 = conv2d(mel, &self.conv1_w, Some(&self.conv1_b), c2_cfg)
+        let h1 = conv2d(mel, &self.conv1_w.var(), Some(&self.conv1_b.var()), c2_cfg)
             .map_err(map_ag)?
             .gelu()
             .map_err(map_ag)?;
-        let h2 = conv2d(&h1, &self.conv2_w, Some(&self.conv2_b), c2_cfg)
+        let h2 = conv2d(&h1, &self.conv2_w.var(), Some(&self.conv2_b.var()), c2_cfg)
             .map_err(map_ag)?
             .gelu()
             .map_err(map_ag)?;
-        let h3 = conv2d(&h2, &self.conv3_w, Some(&self.conv3_b), c2_cfg)
+        let h3 = conv2d(&h2, &self.conv3_w.var(), Some(&self.conv3_b.var()), c2_cfg)
             .map_err(map_ag)?
             .gelu()
             .map_err(map_ag)?;
@@ -593,8 +664,13 @@ impl<B: PrimBackend + TrainBackend> ModalityEncoder<B> for AuTAudioTower<B> {
         let win = self.cfg.window_size.max(1);
         let hd = self.cfg.d_model / self.cfg.num_heads.max(1);
         for blk in &self.layers {
-            let norm1 =
-                layer_norm(&hidden, Some(&blk.ln1_w), Some(&blk.ln1_b), 1e-5).map_err(map_ag)?;
+            let norm1 = layer_norm(
+                &hidden,
+                Some(&blk.ln1_w.var()),
+                Some(&blk.ln1_b.var()),
+                1e-5,
+            )
+            .map_err(map_ag)?;
             let mut chunks = Vec::new();
             let mut t0 = 0_usize;
             while t0 < t_out {
@@ -640,19 +716,43 @@ impl<B: PrimBackend + TrainBackend> ModalityEncoder<B> for AuTAudioTower<B> {
             let proj_attn = blk.o_proj.forward(&attn_out)?;
             hidden = hidden.add(&proj_attn).map_err(map_ag)?;
 
-            let norm2 =
-                layer_norm(&hidden, Some(&blk.ln2_w), Some(&blk.ln2_b), 1e-5).map_err(map_ag)?;
+            let norm2 = layer_norm(
+                &hidden,
+                Some(&blk.ln2_w.var()),
+                Some(&blk.ln2_b.var()),
+                1e-5,
+            )
+            .map_err(map_ag)?;
             let ffn = blk
                 .fc2
                 .forward(&blk.fc1.forward(&norm2)?.gelu().map_err(map_ag)?)?;
             hidden = hidden.add(&ffn).map_err(map_ag)?;
         }
 
-        layer_norm(&hidden, Some(&self.ln_post_w), Some(&self.ln_post_b), 1e-5).map_err(map_ag)
+        layer_norm(
+            &hidden,
+            Some(&self.ln_post_w.var()),
+            Some(&self.ln_post_b.var()),
+            1e-5,
+        )
+        .map_err(map_ag)
     }
 
     fn collect_trainable_params(&self, lr_scale: f32, out: &mut Vec<NamedTrainableParam<B>>) {
-        for (name, var, wd) in [
+        let mut optim_params = Vec::new();
+        self.collect_optim_params(lr_scale, &mut optim_params);
+        for p in optim_params {
+            out.push(NamedTrainableParam {
+                name: p.name,
+                var: p.param.var(),
+                lr_scale: p.lr_scale,
+                apply_weight_decay: p.apply_weight_decay,
+            });
+        }
+    }
+
+    fn collect_optim_params(&self, lr_scale: f32, out: &mut Vec<NamedOptimParam<B>>) {
+        for (name, param, wd) in [
             ("audio_tower.conv1.weight", &self.conv1_w, true),
             ("audio_tower.conv1.bias", &self.conv1_b, false),
             ("audio_tower.conv2.weight", &self.conv2_w, true),
@@ -662,38 +762,70 @@ impl<B: PrimBackend + TrainBackend> ModalityEncoder<B> for AuTAudioTower<B> {
             ("audio_tower.ln_post.weight", &self.ln_post_w, false),
             ("audio_tower.ln_post.bias", &self.ln_post_b, false),
         ] {
-            if var.requires_grad() {
-                out.push(NamedTrainableParam {
+            if param.requires_grad() {
+                out.push(NamedOptimParam {
                     name: name.to_owned(),
-                    var: var.clone(),
+                    param: param.clone(),
                     lr_scale,
                     apply_weight_decay: wd,
                 });
             }
         }
-        self.conv_out.collect_params(lr_scale, out);
+        self.conv_out.collect_optim_params(lr_scale, out);
         for (l, blk) in self.layers.iter().enumerate() {
-            for (sfx, var) in [
+            for (sfx, param) in [
                 ("ln1.weight", &blk.ln1_w),
                 ("ln1.bias", &blk.ln1_b),
                 ("ln2.weight", &blk.ln2_w),
                 ("ln2.bias", &blk.ln2_b),
             ] {
-                if var.requires_grad() {
-                    out.push(NamedTrainableParam {
+                if param.requires_grad() {
+                    out.push(NamedOptimParam {
                         name: format!("audio_tower.layers.{l}.{sfx}"),
-                        var: var.clone(),
+                        param: param.clone(),
                         lr_scale,
                         apply_weight_decay: false,
                     });
                 }
             }
-            blk.q_proj.collect_params(lr_scale, out);
-            blk.k_proj.collect_params(lr_scale, out);
-            blk.v_proj.collect_params(lr_scale, out);
-            blk.o_proj.collect_params(lr_scale, out);
-            blk.fc1.collect_params(lr_scale, out);
-            blk.fc2.collect_params(lr_scale, out);
+            blk.q_proj.collect_optim_params(lr_scale, out);
+            blk.k_proj.collect_optim_params(lr_scale, out);
+            blk.v_proj.collect_optim_params(lr_scale, out);
+            blk.o_proj.collect_optim_params(lr_scale, out);
+            blk.fc1.collect_optim_params(lr_scale, out);
+            blk.fc2.collect_optim_params(lr_scale, out);
+        }
+    }
+
+    fn collect_all_parameters(&self, out: &mut BTreeMap<String, Parameter<B>>) {
+        for (name, param) in [
+            ("audio_tower.conv1.weight", &self.conv1_w),
+            ("audio_tower.conv1.bias", &self.conv1_b),
+            ("audio_tower.conv2.weight", &self.conv2_w),
+            ("audio_tower.conv2.bias", &self.conv2_b),
+            ("audio_tower.conv3.weight", &self.conv3_w),
+            ("audio_tower.conv3.bias", &self.conv3_b),
+            ("audio_tower.ln_post.weight", &self.ln_post_w),
+            ("audio_tower.ln_post.bias", &self.ln_post_b),
+        ] {
+            out.insert(name.to_owned(), param.clone());
+        }
+        self.conv_out.collect_all_parameters(out);
+        for (l, blk) in self.layers.iter().enumerate() {
+            for (sfx, param) in [
+                ("ln1.weight", &blk.ln1_w),
+                ("ln1.bias", &blk.ln1_b),
+                ("ln2.weight", &blk.ln2_w),
+                ("ln2.bias", &blk.ln2_b),
+            ] {
+                out.insert(format!("audio_tower.layers.{l}.{sfx}"), param.clone());
+            }
+            blk.q_proj.collect_all_parameters(out);
+            blk.k_proj.collect_all_parameters(out);
+            blk.v_proj.collect_all_parameters(out);
+            blk.o_proj.collect_all_parameters(out);
+            blk.fc1.collect_all_parameters(out);
+            blk.fc2.collect_all_parameters(out);
         }
     }
 }
@@ -761,6 +893,18 @@ impl<B: PrimBackend + TrainBackend> MultimodalProjector<B> {
         self.proj1.collect_params(lr_scale, out);
         self.proj2.collect_params(lr_scale, out);
     }
+
+    /// Appends trainable projector [`Parameter`] handles to `out`.
+    pub fn collect_optim_params(&self, lr_scale: f32, out: &mut Vec<NamedOptimParam<B>>) {
+        self.proj1.collect_optim_params(lr_scale, out);
+        self.proj2.collect_optim_params(lr_scale, out);
+    }
+
+    /// Inserts all projector parameters (base + optional adapters) into `out`.
+    pub fn collect_all_parameters(&self, out: &mut BTreeMap<String, Parameter<B>>) {
+        self.proj1.collect_all_parameters(out);
+        self.proj2.collect_all_parameters(out);
+    }
 }
 
 /// Unified generic multimodal wrapper combining any [`ModalityEncoder`] + [`MultimodalProjector`]
@@ -811,6 +955,28 @@ impl<B: PrimBackend + TrainBackend, E: ModalityEncoder<B>> MultimodalWrapper<B, 
             .collect_trainable_params(self.config.encoder_lr_scale, &mut out);
         self.projector
             .collect_params(self.config.projector_lr_scale, &mut out);
+        out
+    }
+
+    /// Collects all trainable encoder + projector [`Parameter`] handles with their `lr_scale`s
+    /// for `tensa-optim` parameter groups.
+    #[must_use]
+    pub fn optim_params(&self) -> Vec<NamedOptimParam<B>> {
+        let mut out = Vec::new();
+        self.encoder
+            .collect_optim_params(self.config.encoder_lr_scale, &mut out);
+        self.projector
+            .collect_optim_params(self.config.projector_lr_scale, &mut out);
+        out
+    }
+
+    /// Collects all named encoder + projector [`Parameter`] handles (trainable and frozen) for
+    /// Safetensors checkpoint loading/export.
+    #[must_use]
+    pub fn all_parameters(&self) -> BTreeMap<String, Parameter<B>> {
+        let mut out = BTreeMap::new();
+        self.encoder.collect_all_parameters(&mut out);
+        self.projector.collect_all_parameters(&mut out);
         out
     }
 }

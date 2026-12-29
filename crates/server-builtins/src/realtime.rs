@@ -84,6 +84,10 @@ impl LoadedModel for LoadedFishAtd {
         &self.capabilities
     }
 
+    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
+        std::collections::BTreeMap::from([("role".to_owned(), "turn-detector".to_owned())])
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -142,6 +146,10 @@ impl LoadedModel for LoadedFishThinker {
 
     fn capabilities(&self) -> &[ModelCapability] {
         &self.capabilities
+    }
+
+    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
+        std::collections::BTreeMap::from([("role".to_owned(), "thinker".to_owned())])
     }
 
     fn as_any(&self) -> &dyn Any {

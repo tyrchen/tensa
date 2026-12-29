@@ -1,15 +1,16 @@
 //! Qwen configuration, tokenizer and on-demand engine assembly.
 
-use std::{net::SocketAddr, str::FromStr};
+use std::{net::SocketAddr, path::Path, str::FromStr};
 
 use arc_swap::ArcSwap;
 use secrecy::ExposeSecret;
 use tensa_qwen4::{
     core::{DenseBits as CoreBits, PagedKvPolicy, ServerConfig},
+    engine::{DefaultBackend, PrefillAcceleratorFactory},
     tokenizer::{GuidanceFactory, Qwen4Tokenizer},
 };
 use tensa_runtime::ModelCapability;
-use tensa_server::host::ChatBackendRegistration;
+use tensa_server::host::{ChatBackendRegistration, Conversations};
 use tokio::sync::Semaphore;
 
 use super::*;
@@ -98,6 +99,7 @@ checkpoint! {
         dflash2_format: Option<String> = None,
         ple_disk: Option<bool> = None,
         max_concurrency: Option<usize> = None,
+        prefill_accelerator: Option<Arc<dyn PrefillAcceleratorFactory<DefaultBackend>>> = None,
     } group QWEN4
 }
 
@@ -170,6 +172,15 @@ impl Qwen4 {
     /// Limits concurrent requests to 1–128.
     pub fn max_concurrency(mut self, value: usize) -> Self {
         self.max_concurrency = Some(value);
+        self
+    }
+    /// Attaches an out-of-tree Qwen4 [`PrefillAcceleratorFactory`] (e.g. ANE or co-processor
+    /// prefill offload) loaded concurrently alongside GPU weights (`clade:DES-566`).
+    pub fn prefill_accelerator(
+        mut self,
+        factory: Arc<dyn PrefillAcceleratorFactory<DefaultBackend>>,
+    ) -> Self {
+        self.prefill_accelerator = Some(factory);
         self
     }
     fn check(&self) -> Result<(), HostError> {
@@ -321,12 +332,15 @@ impl Qwen4 {
             .encode("<|im_end|>\n")
             .unwrap_or_else(|_| vec![248_046]);
         let metrics = Arc::new(ServerMetrics::new());
-        let loader = Qwen4EngineLoader::new(
+        let mut loader = Qwen4EngineLoader::new(
             ctx.backend.device(),
             cfg.clone(),
             Arc::clone(&metrics),
             message_end_tokens,
         );
+        if let Some(factory) = &self.prefill_accelerator {
+            loader = loader.with_prefill_accelerator(Arc::clone(factory));
+        }
         let mut reg =
             self.source
                 .register(ctx, "qwen4", ModelCapability::Chat, 20 << 30, loader)?;

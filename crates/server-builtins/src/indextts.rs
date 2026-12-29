@@ -79,12 +79,6 @@ impl LoadedIndexTts {
     pub fn engine(&self) -> IndexTtsEngine {
         self.engine.clone()
     }
-
-    /// Registered model identifier.
-    #[must_use]
-    pub fn model_id(&self) -> &str {
-        &self.model_id
-    }
 }
 
 impl Drop for LoadedIndexTts {
@@ -104,6 +98,10 @@ impl LoadedModel for LoadedIndexTts {
 
     fn capabilities(&self) -> &[ModelCapability] {
         &self.capabilities
+    }
+
+    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
+        std::collections::BTreeMap::from([("engine".to_owned(), "indextts-2.5".to_owned())])
     }
 
     fn as_any(&self) -> &dyn Any {

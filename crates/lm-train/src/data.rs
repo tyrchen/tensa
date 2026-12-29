@@ -116,6 +116,8 @@ pub enum DetectedDatasetKind {
     Grpo,
     /// Speech-to-text audio-transcript pairs (`audio`, `text`).
     Asr,
+    /// Listwise candidate reranking groups (`candidates`, `gold_idx`).
+    Reranker,
     /// Plain text or Markdown documents (folder of `.md`/`.txt` or `{"text": "..."}` JSONL).
     TextCorpus,
 }
@@ -353,6 +355,9 @@ fn classify_json_object(obj: &serde_json::Map<String, serde_json::Value>) -> Det
     }
     if obj.contains_key("audio") && obj.contains_key("text") {
         return DetectedDatasetKind::Asr;
+    }
+    if obj.contains_key("candidates") && obj.contains_key("gold_idx") {
+        return DetectedDatasetKind::Reranker;
     }
     if obj.contains_key("messages")
         || obj.contains_key("conversations")

@@ -64,6 +64,34 @@ pub struct QatSteBwdParams {
     pub _pad1: u32,
 }
 
+/// `#[repr(C)]` parameters for fused CUDA MXFP8 / NVFP4 block projection kernels (`clade:DES-563`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockProjectParams {
+    /// Total number of microscaling blocks (`total_elems / 32` for MXFP8, `/ 16` for NVFP4).
+    pub num_groups: u32,
+    /// Non-zero to enable deterministic unbiased piecewise-linear stochastic rounding (NVFP4).
+    pub stochastic: u32,
+    /// Low 32 bits of the per-step/per-tensor 64-bit PRNG seed.
+    pub seed_lo: u32,
+    /// High 32 bits of the per-step/per-tensor 64-bit PRNG seed.
+    pub seed_hi: u32,
+}
+
+/// `#[repr(C)]` parameters for device-side FP32 tensor finite abs-max reduction (`clade:DES-563`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockAmaxParams {
+    /// Total FP32 element count.
+    pub count: u32,
+    /// Alignment padding.
+    pub _pad0: u32,
+    /// Alignment padding.
+    pub _pad1: u32,
+    /// Alignment padding.
+    pub _pad2: u32,
+}
+
 /// Validates group-wise QAT geometry and parameters.
 ///
 /// # Errors
@@ -171,6 +199,9 @@ pub struct SharedQatOps<B: Backend> {
     fwd_bf16: B::Kernel,
     bwd_f32: B::Kernel,
     bwd_bf16: B::Kernel,
+    mxfp8_block32_f32_to_bf16: Option<B::Kernel>,
+    nvfp4_tensor_amax_f32: Option<B::Kernel>,
+    nvfp4_block16_f32_to_bf16: Option<B::Kernel>,
 }
 
 impl<B: Backend> fmt::Debug for SharedQatOps<B> {
@@ -201,7 +232,30 @@ impl<B: Backend> SharedQatOps<B> {
             fwd_bf16: library.kernel("fake_quantize_group_ste_fwd_bf16")?,
             bwd_f32: library.kernel("fake_quantize_ste_bwd_f32")?,
             bwd_bf16: library.kernel("fake_quantize_ste_bwd_bf16")?,
+            mxfp8_block32_f32_to_bf16: if is_cuda {
+                library.kernel("mxfp8_block32_project_f32_to_bf16").ok()
+            } else {
+                None
+            },
+            nvfp4_tensor_amax_f32: if is_cuda {
+                library.kernel("nvfp4_tensor_amax_f32").ok()
+            } else {
+                None
+            },
+            nvfp4_block16_f32_to_bf16: if is_cuda {
+                library.kernel("nvfp4_block16_project_f32_to_bf16").ok()
+            } else {
+                None
+            },
         })
+    }
+
+    /// Returns `true` when fused zero-sync CUDA MXFP8/NVFP4 block projection kernels are loaded.
+    #[must_use]
+    pub const fn has_block_precision_kernels(&self) -> bool {
+        self.mxfp8_block32_f32_to_bf16.is_some()
+            && self.nvfp4_tensor_amax_f32.is_some()
+            && self.nvfp4_block16_f32_to_bf16.is_some()
     }
 
     /// Encodes FP32 group-wise STE QAT forward (`src_f32 -> dst_f32`, optional 1-bit packed
@@ -435,5 +489,206 @@ impl<B: Backend> SharedQatOps<B> {
             count
         };
         enc.dispatch_threads((work, 1, 1), (work.min(256), 1, 1))
+    }
+
+    /// Encodes fused CUDA MXFP8 (block-32 E4M3 + UE8M0) FP32 -> BF16 weight projection with zero
+    /// D2H host sync (`clade:DES-563` Phase 2).
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if the kernel is unavailable on this backend or arguments are
+    /// invalid.
+    pub fn mxfp8_block32_project_f32_to_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        src_f32: B::View<'_>,
+        dst_bf16: B::View<'_>,
+        total_elems: usize,
+    ) -> Result<()> {
+        let kernel =
+            self.mxfp8_block32_f32_to_bf16
+                .as_ref()
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "mxfp8_block32_project_f32_to_bf16",
+                    reason: "fused MXFP8 CUDA kernel unavailable on this backend".to_owned(),
+                })?;
+        if total_elems == 0 {
+            return Ok(());
+        }
+        if !total_elems.is_multiple_of(32) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "mxfp8_block32_project_f32_to_bf16",
+                reason: format!("total_elems={total_elems} must be divisible by 32"),
+            });
+        }
+        let src_bytes = total_elems
+            .checked_mul(4)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "mxfp8_block32_project_f32_to_bf16",
+                reason: format!("total_elems={total_elems} overflows f32 byte count"),
+            })?;
+        let dst_bytes = total_elems
+            .checked_mul(2)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "mxfp8_block32_project_f32_to_bf16",
+                reason: format!("total_elems={total_elems} overflows bf16 byte count"),
+            })?;
+        check_qat_buffer_bytes::<B>(
+            "mxfp8_block32_project_f32_to_bf16",
+            "src_f32",
+            &src_f32,
+            src_bytes,
+        )?;
+        check_qat_buffer_bytes::<B>(
+            "mxfp8_block32_project_f32_to_bf16",
+            "dst_bf16",
+            &dst_bf16,
+            dst_bytes,
+        )?;
+        let num_groups = total_elems / 32;
+        let num_groups_u32 = u32::try_from(num_groups).map_err(|_| BackendError::InvalidArgs {
+            kernel: "mxfp8_block32_project_f32_to_bf16",
+            reason: format!("num_groups={num_groups} exceeds u32::MAX"),
+        })?;
+        let params = BlockProjectParams {
+            num_groups: num_groups_u32,
+            stochastic: 0,
+            seed_lo: 0,
+            seed_hi: 0,
+        };
+        enc.set_kernel(kernel)?;
+        enc.set_buffer(0, src_f32)?;
+        enc.set_buffer(1, dst_bf16)?;
+        enc.set_bytes(2, &params)?;
+        enc.dispatch_threadgroups((num_groups.div_ceil(64), 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes device-only FP32 finite abs-max reduction into a pre-zeroed 4-byte `u32` buffer
+    /// (`clade:DES-563` Phase 2).
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if unavailable or buffer sizes are invalid.
+    pub fn nvfp4_tensor_amax_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        src_f32: B::View<'_>,
+        amax_u32_dev: B::View<'_>,
+        total_elems: usize,
+    ) -> Result<()> {
+        let kernel =
+            self.nvfp4_tensor_amax_f32
+                .as_ref()
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "nvfp4_tensor_amax_f32",
+                    reason: "fused NVFP4 CUDA kernel unavailable on this backend".to_owned(),
+                })?;
+        if total_elems == 0 {
+            return Ok(());
+        }
+        let src_bytes = total_elems
+            .checked_mul(4)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "nvfp4_tensor_amax_f32",
+                reason: format!("total_elems={total_elems} overflows f32 byte count"),
+            })?;
+        check_qat_buffer_bytes::<B>("nvfp4_tensor_amax_f32", "src_f32", &src_f32, src_bytes)?;
+        check_qat_buffer_bytes::<B>("nvfp4_tensor_amax_f32", "amax_u32_dev", &amax_u32_dev, 4)?;
+        let count_u32 = u32::try_from(total_elems).map_err(|_| BackendError::InvalidArgs {
+            kernel: "nvfp4_tensor_amax_f32",
+            reason: format!("total_elems={total_elems} exceeds u32::MAX"),
+        })?;
+        let params = BlockAmaxParams {
+            count: count_u32,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        enc.set_kernel(kernel)?;
+        enc.set_buffer(0, src_f32)?;
+        enc.set_buffer(1, amax_u32_dev)?;
+        enc.set_bytes(2, &params)?;
+        let ctas = total_elems.div_ceil(1024).clamp(1, 512);
+        enc.dispatch_threadgroups((ctas, 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes fused CUDA NVFP4 (block-16 E2M1 + two-level scale + optional unbiased stochastic
+    /// rounding) FP32 -> BF16 weight projection reading tensor abs-max from `amax_u32_dev`
+    /// (`clade:DES-563` Phase 2).
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if unavailable or arguments are invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nvfp4_block16_project_f32_to_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        src_f32: B::View<'_>,
+        amax_u32_dev: B::View<'_>,
+        dst_bf16: B::View<'_>,
+        total_elems: usize,
+        stochastic: bool,
+        seed: u64,
+    ) -> Result<()> {
+        let kernel =
+            self.nvfp4_block16_f32_to_bf16
+                .as_ref()
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "nvfp4_block16_project_f32_to_bf16",
+                    reason: "fused NVFP4 CUDA kernel unavailable on this backend".to_owned(),
+                })?;
+        if total_elems == 0 {
+            return Ok(());
+        }
+        if !total_elems.is_multiple_of(16) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "nvfp4_block16_project_f32_to_bf16",
+                reason: format!("total_elems={total_elems} must be divisible by 16"),
+            });
+        }
+        let src_bytes = total_elems
+            .checked_mul(4)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "nvfp4_block16_project_f32_to_bf16",
+                reason: format!("total_elems={total_elems} overflows f32 byte count"),
+            })?;
+        let dst_bytes = total_elems
+            .checked_mul(2)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "nvfp4_block16_project_f32_to_bf16",
+                reason: format!("total_elems={total_elems} overflows bf16 byte count"),
+            })?;
+        check_qat_buffer_bytes::<B>(
+            "nvfp4_block16_project_f32_to_bf16",
+            "src_f32",
+            &src_f32,
+            src_bytes,
+        )?;
+        check_qat_buffer_bytes::<B>(
+            "nvfp4_block16_project_f32_to_bf16",
+            "amax_u32_dev",
+            &amax_u32_dev,
+            4,
+        )?;
+        check_qat_buffer_bytes::<B>(
+            "nvfp4_block16_project_f32_to_bf16",
+            "dst_bf16",
+            &dst_bf16,
+            dst_bytes,
+        )?;
+        let num_groups = total_elems / 16;
+        let num_groups_u32 = u32::try_from(num_groups).map_err(|_| BackendError::InvalidArgs {
+            kernel: "nvfp4_block16_project_f32_to_bf16",
+            reason: format!("num_groups={num_groups} exceeds u32::MAX"),
+        })?;
+        let params = BlockProjectParams {
+            num_groups: num_groups_u32,
+            stochastic: u32::from(stochastic),
+            seed_lo: seed as u32,
+            seed_hi: (seed >> 32) as u32,
+        };
+        enc.set_kernel(kernel)?;
+        enc.set_buffer(0, src_f32)?;
+        enc.set_buffer(1, amax_u32_dev)?;
+        enc.set_buffer(2, dst_bf16)?;
+        enc.set_bytes(3, &params)?;
+        enc.dispatch_threadgroups((num_groups.div_ceil(128), 1, 1), (256, 1, 1))
     }
 }
