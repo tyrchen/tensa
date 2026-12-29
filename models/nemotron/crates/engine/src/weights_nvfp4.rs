@@ -147,9 +147,15 @@ impl<B: Backend> Nvfp4OrBf16<B> {
                     in_dim: *in_dim,
                 };
                 if *marlin_repacked {
-                    ops.nvfp
-                        .linear_nvfp4_marlin(enc, x_bf16, view, out_bf16, m, false)?;
-                    Ok(false)
+                    Ok(ops.nvfp.linear_nvfp4_marlin_ext(
+                        enc,
+                        x_bf16,
+                        view,
+                        out_bf16,
+                        m,
+                        false,
+                        apply_relu2,
+                    )?)
                 } else {
                     Ok(ops.nvfp.linear_nvfp4_w4a4_preq_ext(
                         enc,

@@ -1588,7 +1588,17 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a16_m16_tc_bf16(
 //   3. `nvfp4_marlin_64x128_tc`: 64x128x64 (`1x4` warps = 128 thr, `MI=4`, `2` N16 tiles/warp,
 //      3-stage `cp.async` BF16 `sA`, ZERO duplicate weight decode, 4 MMAs per `ldmatrix`!).
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-template <bool OUT_F32>
+template <bool APPLY_RELU2>
+__device__ __forceinline__ float nvfp4_marlin_epilogue(float v) {
+    if constexpr (APPLY_RELU2) {
+        const float r = (v > 0.0f) ? v : 0.0f;
+        return r * r;
+    } else {
+        return v;
+    }
+}
+
+template <bool OUT_F32, bool APPLY_RELU2 = false>
 __device__ __forceinline__ void nvfp4_marlin_qmv_b1_impl(
     const bf16_t* A,
     const uchar* Wm,
@@ -1640,8 +1650,8 @@ __device__ __forceinline__ void nvfp4_marlin_qmv_b1_impl(
             s1 += sRed[w][gid + 8u];
         }
         const float os = p.outer_scale * TENSA_NVFP4_MARLIN_BIAS_SCALE;
-        s0 *= os;
-        s1 *= os;
+        s0 = nvfp4_marlin_epilogue<APPLY_RELU2>(s0 * os);
+        s1 = nvfp4_marlin_epilogue<APPLY_RELU2>(s1 * os);
         if constexpr (OUT_F32) {
             OutF32[col0 + gid] = s0;
             OutF32[col0 + gid + 8u] = s1;
@@ -1652,7 +1662,7 @@ __device__ __forceinline__ void nvfp4_marlin_qmv_b1_impl(
     }
 }
 
-template <uint BM, uint BN, uint WARPS_K, bool OUT_F32>
+template <uint BM, uint BN, uint WARPS_K, bool OUT_F32, bool APPLY_RELU2 = false>
 __device__ __forceinline__ void nvfp4_marlin_m16_tc_impl(
     const bf16_t* A,
     const uchar* Wm,
@@ -1811,23 +1821,27 @@ __device__ __forceinline__ void nvfp4_marlin_m16_tc_impl(
                 s01 += sRed[wb + m0 * 16u + gid + 8u];
                 s11 += sRed[wb + m1 * 16u + gid + 8u];
             }
+            const float v00 = nvfp4_marlin_epilogue<APPLY_RELU2>(s00 * os);
+            const float v01 = nvfp4_marlin_epilogue<APPLY_RELU2>(s01 * os);
+            const float v10 = nvfp4_marlin_epilogue<APPLY_RELU2>(s10 * os);
+            const float v11 = nvfp4_marlin_epilogue<APPLY_RELU2>(s11 * os);
             if constexpr (OUT_F32) {
                 if (r0 < p.M) {
-                    if (c0 < p.N) OutF32[static_cast<ulong>(r0) * p.N + c0] = s00 * os;
-                    if (c1 < p.N) OutF32[static_cast<ulong>(r0) * p.N + c1] = s01 * os;
+                    if (c0 < p.N) OutF32[static_cast<ulong>(r0) * p.N + c0] = v00;
+                    if (c1 < p.N) OutF32[static_cast<ulong>(r0) * p.N + c1] = v01;
                 }
                 if (r1 < p.M) {
-                    if (c0 < p.N) OutF32[static_cast<ulong>(r1) * p.N + c0] = s10 * os;
-                    if (c1 < p.N) OutF32[static_cast<ulong>(r1) * p.N + c1] = s11 * os;
+                    if (c0 < p.N) OutF32[static_cast<ulong>(r1) * p.N + c0] = v10;
+                    if (c1 < p.N) OutF32[static_cast<ulong>(r1) * p.N + c1] = v11;
                 }
             } else {
                 if (r0 < p.M) {
-                    if (c0 < p.N) OutBf16[static_cast<ulong>(r0) * p.N + c0] = f32_to_bf16(s00 * os);
-                    if (c1 < p.N) OutBf16[static_cast<ulong>(r0) * p.N + c1] = f32_to_bf16(s01 * os);
+                    if (c0 < p.N) OutBf16[static_cast<ulong>(r0) * p.N + c0] = f32_to_bf16(v00);
+                    if (c1 < p.N) OutBf16[static_cast<ulong>(r0) * p.N + c1] = f32_to_bf16(v01);
                 }
                 if (r1 < p.M) {
-                    if (c0 < p.N) OutBf16[static_cast<ulong>(r1) * p.N + c0] = f32_to_bf16(s10 * os);
-                    if (c1 < p.N) OutBf16[static_cast<ulong>(r1) * p.N + c1] = f32_to_bf16(s11 * os);
+                    if (c0 < p.N) OutBf16[static_cast<ulong>(r1) * p.N + c0] = f32_to_bf16(v10);
+                    if (c1 < p.N) OutBf16[static_cast<ulong>(r1) * p.N + c1] = f32_to_bf16(v11);
                 }
             }
         }
@@ -1868,7 +1882,10 @@ __device__ __forceinline__ void nvfp4_marlin_m16_tc_impl(
                 s10 += sRed[wb + off1];
                 s11 += sRed[wb + off1 + 1u];
             }
-            const float v00 = s00 * os, v01 = s01 * os, v10 = s10 * os, v11 = s11 * os;
+            const float v00 = nvfp4_marlin_epilogue<APPLY_RELU2>(s00 * os);
+            const float v01 = nvfp4_marlin_epilogue<APPLY_RELU2>(s01 * os);
+            const float v10 = nvfp4_marlin_epilogue<APPLY_RELU2>(s10 * os);
+            const float v11 = nvfp4_marlin_epilogue<APPLY_RELU2>(s11 * os);
             if constexpr (OUT_F32) {
                 if (r0 < p.M) {
                     if (cc < p.N) OutF32[static_cast<ulong>(r0) * p.N + cc] = v00;
@@ -1899,7 +1916,7 @@ __device__ __forceinline__ void nvfp4_marlin_m16_tc_impl(
     }
 }
 
-template <bool OUT_F32>
+template <bool OUT_F32, bool APPLY_RELU2 = false>
 __device__ __forceinline__ void nvfp4_marlin_64x128_tc_impl(
     const bf16_t* A,
     const uchar* Wm,
@@ -2036,8 +2053,10 @@ __device__ __forceinline__ void nvfp4_marlin_64x128_tc_impl(
         for (uint ni = 0u; ni < 4u; ++ni) {
             if (ni >= 2u && !nt1_ok) continue;
             const uint cc = n_base_col + ni * 8u + tid4 * 2u;
-            const float v00 = c[mi][ni][0] * os, v01 = c[mi][ni][1] * os;
-            const float v10 = c[mi][ni][2] * os, v11 = c[mi][ni][3] * os;
+            const float v00 = nvfp4_marlin_epilogue<APPLY_RELU2>(c[mi][ni][0] * os);
+            const float v01 = nvfp4_marlin_epilogue<APPLY_RELU2>(c[mi][ni][1] * os);
+            const float v10 = nvfp4_marlin_epilogue<APPLY_RELU2>(c[mi][ni][2] * os);
+            const float v11 = nvfp4_marlin_epilogue<APPLY_RELU2>(c[mi][ni][3] * os);
             if constexpr (OUT_F32) {
                 if (r0 < p.M) {
                     if (cc < p.N) OutF32[static_cast<ulong>(r0) * p.N + cc] = v00;
@@ -2196,6 +2215,50 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_marlin_64x128_tc_bf16(
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     nvfp4_marlin_64x128_tc_impl<false>(A, Wm, WSm, nullptr, C, p, threadgroup_position_in_grid());
+#else
+    (void)A; (void)Wm; (void)WSm; (void)C; (void)p;
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(256, 3) nvfp4_marlin_qmv_b1_relu2_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* A, const uchar* Wm, const uchar* WSm, bf16_t* C, Nvfp4MatParams p
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    nvfp4_marlin_qmv_b1_impl<false, true>(A, Wm, WSm, nullptr, C, p, threadgroup_position_in_grid());
+#else
+    (void)A; (void)Wm; (void)WSm; (void)C; (void)p;
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) nvfp4_marlin_m8n32_tc_relu2_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* A, const uchar* Wm, const uchar* WSm, bf16_t* C, Nvfp4MatParams p
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    nvfp4_marlin_m16_tc_impl<8u, 32u, 2u, false, true>(A, Wm, WSm, nullptr, C, p, threadgroup_position_in_grid());
+#else
+    (void)A; (void)Wm; (void)WSm; (void)C; (void)p;
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) nvfp4_marlin_m16n32_tc_relu2_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* A, const uchar* Wm, const uchar* WSm, bf16_t* C, Nvfp4MatParams p
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    nvfp4_marlin_m16_tc_impl<16u, 32u, 2u, false, true>(A, Wm, WSm, nullptr, C, p, threadgroup_position_in_grid());
+#else
+    (void)A; (void)Wm; (void)WSm; (void)C; (void)p;
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) nvfp4_marlin_64x128_tc_relu2_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* A, const uchar* Wm, const uchar* WSm, bf16_t* C, Nvfp4MatParams p
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    nvfp4_marlin_64x128_tc_impl<false, true>(A, Wm, WSm, nullptr, C, p, threadgroup_position_in_grid());
 #else
     (void)A; (void)Wm; (void)WSm; (void)C; (void)p;
 #endif

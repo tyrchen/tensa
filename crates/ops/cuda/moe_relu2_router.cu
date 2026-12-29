@@ -163,7 +163,8 @@ __device__ __forceinline__ void moe_sigmoid_bias_router_impl(
     uint* TopKIdx,
     float* TopKW,
     MoeSigmoidRouterParams p,
-    uint t
+    uint t,
+    uint in_row
 ) {
     uint lane = threadIdx.x & 31u;
     if (t >= p.num_tokens || p.num_experts == 0u || p.num_experts > 256u
@@ -179,14 +180,14 @@ __device__ __forceinline__ void moe_sigmoid_bias_router_impl(
     float sc[8];
     float ch[8];
     const uint n_slots = (p.num_experts + 31u) >> 5;
-    const ulong row_off = static_cast<ulong>(t) * p.num_experts;
+    const ulong row_off = static_cast<ulong>(in_row) * p.num_experts;
 #pragma unroll
     for (uint i = 0u; i < 8u; ++i) {
         uint e = lane + (i << 5);
         if (e < p.num_experts) {
             float raw = IS_BF16
                 ? bf16_to_f32(__ldg(LogitsBf16 + row_off + e))
-                : __ldg(LogitsF32 + row_off + e);
+                : LogitsF32[row_off + e];
             float s = moe_sigmoid_f32(raw);
             float c = (p.has_bias != 0u) ? (s + __ldg(Bias + e)) : s;
             sc[i] = s;
@@ -318,9 +319,8 @@ TENSA_KERNEL moe_sigmoid_bias_router_f32(
     float* TopKW,
     MoeSigmoidRouterParams p
 ) {
-    moe_sigmoid_bias_router_impl<false>(
-        Logits, nullptr, Bias, TopKIdx, TopKW, p, threadgroup_position_in_grid().x
-    );
+    const uint t = threadgroup_position_in_grid().x;
+    moe_sigmoid_bias_router_impl<false>(Logits, nullptr, Bias, TopKIdx, TopKW, p, t, t);
 }
 
 TENSA_KERNEL moe_sigmoid_bias_router_bf16(
@@ -331,12 +331,11 @@ TENSA_KERNEL moe_sigmoid_bias_router_bf16(
     float* TopKW,
     MoeSigmoidRouterParams p
 ) {
-    moe_sigmoid_bias_router_impl<true>(
-        nullptr, Logits, Bias, TopKIdx, TopKW, p, threadgroup_position_in_grid().x
-    );
+    const uint t = threadgroup_position_in_grid().x;
+    moe_sigmoid_bias_router_impl<true>(nullptr, Logits, Bias, TopKIdx, TopKW, p, t, t);
 }
 
-TENSA_KERNEL moe_linear_sigmoid_bias_router_bf16(
+TENSA_KERNEL_BOUNDS(256, 4) moe_linear_sigmoid_bias_router_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* X,
     const bf16_t* GateW,
@@ -370,14 +369,14 @@ TENSA_KERNEL moe_linear_sigmoid_bias_router_bf16(
             for (uint i = lane; i < k8; i += 32u) {
                 const uint4 xv = __ldg(xv4 + i);
                 const uint4 wv = __ldg(wv4 + i);
-                acc = fmaf(bf16_to_f32(xv.x & 0xffffu), bf16_to_f32(wv.x & 0xffffu), acc);
-                acc = fmaf(bf16_to_f32(xv.x >> 16),     bf16_to_f32(wv.x >> 16),     acc);
-                acc = fmaf(bf16_to_f32(xv.y & 0xffffu), bf16_to_f32(wv.y & 0xffffu), acc);
-                acc = fmaf(bf16_to_f32(xv.y >> 16),     bf16_to_f32(wv.y >> 16),     acc);
-                acc = fmaf(bf16_to_f32(xv.z & 0xffffu), bf16_to_f32(wv.z & 0xffffu), acc);
-                acc = fmaf(bf16_to_f32(xv.z >> 16),     bf16_to_f32(wv.z >> 16),     acc);
-                acc = fmaf(bf16_to_f32(xv.w & 0xffffu), bf16_to_f32(wv.w & 0xffffu), acc);
-                acc = fmaf(bf16_to_f32(xv.w >> 16),     bf16_to_f32(wv.w >> 16),     acc);
+                acc = fmaf(__uint_as_float(xv.x << 16),          __uint_as_float(wv.x << 16),          acc);
+                acc = fmaf(__uint_as_float(xv.x & 0xFFFF0000u),  __uint_as_float(wv.x & 0xFFFF0000u),  acc);
+                acc = fmaf(__uint_as_float(xv.y << 16),          __uint_as_float(wv.y << 16),          acc);
+                acc = fmaf(__uint_as_float(xv.y & 0xFFFF0000u),  __uint_as_float(wv.y & 0xFFFF0000u),  acc);
+                acc = fmaf(__uint_as_float(xv.z << 16),          __uint_as_float(wv.z << 16),          acc);
+                acc = fmaf(__uint_as_float(xv.z & 0xFFFF0000u),  __uint_as_float(wv.z & 0xFFFF0000u),  acc);
+                acc = fmaf(__uint_as_float(xv.w << 16),          __uint_as_float(wv.w << 16),          acc);
+                acc = fmaf(__uint_as_float(xv.w & 0xFFFF0000u),  __uint_as_float(wv.w & 0xFFFF0000u),  acc);
             }
         } else {
             for (uint c = lane; c < p.hidden_dim; c += 32u) {
@@ -391,142 +390,20 @@ TENSA_KERNEL moe_linear_sigmoid_bias_router_bf16(
 
     if (sgitg != 0u) return;
 
-    if (p.n_group <= 1u || p.topk_group >= p.n_group) {
-        float sc[8];
-        float ch[8];
-        uint n_slots = (p.num_experts + 31u) >> 5;
-        for (uint i = 0u; i < 8u; ++i) {
-            uint e = lane + (i << 5);
-            if (e < p.num_experts) {
-                float s = moe_sigmoid_f32(tg_logits[e]);
-                sc[i] = s;
-                ch[i] = (p.has_bias != 0u) ? (s + Bias[e]) : s;
-            } else {
-                sc[i] = 0.0f;
-                ch[i] = -INFINITY;
-            }
-        }
-
-        uint sel_idx[16];
-        float sel_w[16];
-        float w_sum = 0.0f;
-        for (uint k = 0u; k < p.top_k; ++k) {
-            float lmax = -INFINITY;
-            uint lbest_e = 0xFFFFFFFFu;
-            for (uint i = 0u; i < n_slots; ++i) {
-                uint e = lane + (i << 5);
-                if (e < p.num_experts && ch[i] > lmax) {
-                    lmax = ch[i];
-                    lbest_e = e;
-                }
-            }
-            float gmax = simd_max(lmax);
-            uint cand = (lmax == gmax && lbest_e < p.num_experts) ? lbest_e : 0xFFFFFFFFu;
-            uint win_e = cand;
-            for (int off = 16; off > 0; off >>= 1) {
-                uint other = __shfl_xor_sync(0xFFFFFFFFu, win_e, off);
-                win_e = (other < win_e) ? other : win_e;
-            }
-            float win_s = 0.0f;
-            for (uint i = 0u; i < n_slots; ++i) {
-                uint e = lane + (i << 5);
-                if (e == win_e) {
-                    win_s = sc[i];
-                    ch[i] = -INFINITY;
-                }
-            }
-            float bcast_s = simd_sum(win_s);
-            sel_idx[k] = win_e;
-            sel_w[k] = bcast_s;
-            w_sum += bcast_s;
-        }
-
-        if (lane == 0u) {
-            float mult = (p.norm_topk_prob != 0u)
-                ? (p.route_scale / (w_sum + p.norm_eps))
-                : p.route_scale;
-            ulong out_base = static_cast<ulong>(t) * p.top_k;
-            for (uint k = 0u; k < p.top_k; ++k) {
-                TopKIdx[out_base + k] = sel_idx[k];
-                TopKW[out_base + k] = sel_w[k] * mult;
-            }
-        }
-        return;
-    }
-
-    if (lane != 0u) return;
-    float scores[256];
-    float choice[256];
-    for (uint e = 0u; e < p.num_experts; ++e) {
-        float s = moe_sigmoid_f32(tg_logits[e]);
-        scores[e] = s;
-        choice[e] = (p.has_bias != 0u) ? (s + Bias[e]) : s;
-    }
-    uint g_size = p.num_experts / p.n_group;
-    float g_scores[64];
-    bool g_allowed[64];
-    for (uint g = 0u; g < p.n_group; ++g) {
-        float top1 = -INFINITY;
-        float top2 = -INFINITY;
-        uint base = g * g_size;
-        for (uint j = 0u; j < g_size; ++j) {
-            float v = choice[base + j];
-            if (v > top1) {
-                top2 = top1;
-                top1 = v;
-            } else if (v > top2) {
-                top2 = v;
-            }
-        }
-        g_scores[g] = (g_size >= 2u) ? (top1 + top2) : top1;
-        g_allowed[g] = false;
-    }
-    for (uint kg = 0u; kg < p.topk_group; ++kg) {
-        uint best_g = 0u;
-        float best_v = -INFINITY;
-        for (uint g = 0u; g < p.n_group; ++g) {
-            if (!g_allowed[g] && g_scores[g] > best_v) {
-                best_v = g_scores[g];
-                best_g = g;
-            }
-        }
-        g_allowed[best_g] = true;
-    }
-    for (uint g = 0u; g < p.n_group; ++g) {
-        if (!g_allowed[g]) {
-            uint base = g * g_size;
-            for (uint j = 0u; j < g_size; ++j) choice[base + j] = 0.0f;
-        }
-    }
-    bool picked[256];
-    for (uint e = 0u; e < p.num_experts; ++e) picked[e] = false;
-    uint sel_idx[16];
-    float sel_w[16];
-    float w_sum = 0.0f;
-    for (uint k = 0u; k < p.top_k; ++k) {
-        uint best_e = 0u;
-        float best_v = -INFINITY;
-        bool found = false;
-        for (uint e = 0u; e < p.num_experts; ++e) {
-            if (!picked[e] && (!found || choice[e] > best_v)) {
-                best_v = choice[e];
-                best_e = e;
-                found = true;
-            }
-        }
-        picked[best_e] = true;
-        sel_idx[k] = best_e;
-        sel_w[k] = scores[best_e];
-        w_sum += scores[best_e];
-    }
-    float mult = (p.norm_topk_prob != 0u)
-        ? (p.route_scale / (w_sum + p.norm_eps))
-        : p.route_scale;
-    ulong out_base = static_cast<ulong>(t) * p.top_k;
-    for (uint k = 0u; k < p.top_k; ++k) {
-        TopKIdx[out_base + k] = sel_idx[k];
-        TopKW[out_base + k] = sel_w[k] * mult;
-    }
+    MoeSigmoidRouterParams sp;
+    sp.num_tokens = p.num_tokens;
+    sp.num_experts = p.num_experts;
+    sp.top_k = p.top_k;
+    sp.n_group = p.n_group;
+    sp.topk_group = p.topk_group;
+    sp.has_bias = p.has_bias;
+    sp.norm_topk_prob = p.norm_topk_prob;
+    sp.route_scale = p.route_scale;
+    sp.norm_eps = p.norm_eps;
+    sp.pad0 = 0u;
+    sp.pad1 = 0u;
+    sp.pad2 = 0u;
+    moe_sigmoid_bias_router_impl<false>(tg_logits, nullptr, Bias, TopKIdx, TopKW, sp, t, 0u);
 }
 
 TENSA_KERNEL relu2_bf16(

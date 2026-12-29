@@ -353,6 +353,10 @@ pub struct SharedNvfpOps<B: Backend> {
     nvfp4_marlin_m16n32_tc_bf16: Option<B::Kernel>,
     nvfp4_marlin_64x128_tc_f32: Option<B::Kernel>,
     nvfp4_marlin_64x128_tc_bf16: Option<B::Kernel>,
+    nvfp4_marlin_qmv_b1_relu2_bf16: Option<B::Kernel>,
+    nvfp4_marlin_m8n32_tc_relu2_bf16: Option<B::Kernel>,
+    nvfp4_marlin_m16n32_tc_relu2_bf16: Option<B::Kernel>,
+    nvfp4_marlin_64x128_tc_relu2_bf16: Option<B::Kernel>,
     nvfp4_w4a4_tc_64x64_f32: Option<B::Kernel>,
     nvfp4_w4a4_tc_64x64_bf16: Option<B::Kernel>,
     nvfp4_w4a4_tc_128x128_f32: Option<B::Kernel>,
@@ -525,6 +529,18 @@ impl<B: Backend> SharedNvfpOps<B> {
         let nvfp4_marlin_64x128_tc_bf16 = (is_cuda && has_matrix)
             .then(|| lib.kernel("nvfp4_marlin_64x128_tc_bf16").ok())
             .flatten();
+        let nvfp4_marlin_qmv_b1_relu2_bf16 = (is_cuda && has_matrix)
+            .then(|| lib.kernel("nvfp4_marlin_qmv_b1_relu2_bf16").ok())
+            .flatten();
+        let nvfp4_marlin_m8n32_tc_relu2_bf16 = (is_cuda && has_matrix)
+            .then(|| lib.kernel("nvfp4_marlin_m8n32_tc_relu2_bf16").ok())
+            .flatten();
+        let nvfp4_marlin_m16n32_tc_relu2_bf16 = (is_cuda && has_matrix)
+            .then(|| lib.kernel("nvfp4_marlin_m16n32_tc_relu2_bf16").ok())
+            .flatten();
+        let nvfp4_marlin_64x128_tc_relu2_bf16 = (is_cuda && has_matrix)
+            .then(|| lib.kernel("nvfp4_marlin_64x128_tc_relu2_bf16").ok())
+            .flatten();
         Ok(Self {
             is_cuda,
             has_sm120_w4a4,
@@ -564,6 +580,10 @@ impl<B: Backend> SharedNvfpOps<B> {
             nvfp4_marlin_m16n32_tc_bf16,
             nvfp4_marlin_64x128_tc_f32,
             nvfp4_marlin_64x128_tc_bf16,
+            nvfp4_marlin_qmv_b1_relu2_bf16,
+            nvfp4_marlin_m8n32_tc_relu2_bf16,
+            nvfp4_marlin_m16n32_tc_relu2_bf16,
+            nvfp4_marlin_64x128_tc_relu2_bf16,
             nvfp4_w4a4_tc_64x64_f32,
             nvfp4_w4a4_tc_64x64_bf16,
             nvfp4_w4a4_tc_128x128_f32,
@@ -1079,6 +1099,29 @@ impl<B: Backend> SharedNvfpOps<B> {
         m: usize,
         out_f32: bool,
     ) -> Result<()> {
+        let _ = self.linear_nvfp4_marlin_ext(enc, a_bf16, w, out, m, out_f32, false)?;
+        Ok(())
+    }
+
+    /// Encodes Marlin tile-repacked NVFP4 linear with optional fused `ReLU²` epilogue (returns
+    /// `Ok(true)` when `apply_relu2` was fused in-kernel, `Ok(false)` when caller must apply
+    /// `relu2_bf16` separately).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on unsupported device, invalid shapes, or buffer
+    /// sizes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_nvfp4_marlin_ext(
+        &self,
+        enc: &mut B::Batch,
+        a_bf16: B::View<'_>,
+        w: Nvfp4View<'_, B>,
+        out: B::View<'_>,
+        m: usize,
+        out_f32: bool,
+        apply_relu2: bool,
+    ) -> Result<bool> {
         const K_NAME: &str = "SharedNvfpOps::linear_nvfp4_marlin";
         if m == 0
             || w.out_dim == 0
@@ -1110,100 +1153,113 @@ impl<B: Backend> SharedNvfpOps<B> {
             k: to_u32(K_NAME, w.in_dim)?,
             outer_scale: w.outer_scale,
         };
-        if m == 1
-            && let Some(kern) = if out_f32 {
-                self.nvfp4_marlin_qmv_b1_f32.as_ref()
-            } else {
-                self.nvfp4_marlin_qmv_b1_bf16.as_ref()
+        let want_relu2 = apply_relu2 && !out_f32;
+        fn pick<'a, K>(
+            want_relu2: bool,
+            out_f32: bool,
+            f32_k: Option<&'a K>,
+            bf16_k: Option<&'a K>,
+            relu2_k: Option<&'a K>,
+        ) -> Option<(&'a K, bool)> {
+            if want_relu2 && let Some(k) = relu2_k {
+                return Some((k, true));
             }
-        {
-            enc.set_kernel(kern)?;
-            enc.set_buffer(0, a_bf16)?;
-            enc.set_buffer(1, w.packed)?;
-            enc.set_buffer(2, w.scales)?;
-            enc.set_buffer(3, out)?;
-            enc.set_bytes(4, &params)?;
-            return enc.dispatch_threadgroups((w.out_dim / 16, 1, 1), (256, 1, 1));
+            if out_f32 {
+                f32_k.map(|k| (k, false))
+            } else {
+                bf16_k.map(|k| (k, false))
+            }
         }
+
         let use_64x128 = m >= 65 && m.div_ceil(64) * w.out_dim.div_ceil(128) >= 24;
-        if use_64x128
-            && let Some(kern) = if out_f32 {
-                self.nvfp4_marlin_64x128_tc_f32.as_ref()
-            } else {
-                self.nvfp4_marlin_64x128_tc_bf16.as_ref()
-            }
-        {
-            enc.set_kernel(kern)?;
-            enc.set_buffer(0, a_bf16)?;
-            enc.set_buffer(1, w.packed)?;
-            enc.set_buffer(2, w.scales)?;
-            enc.set_buffer(3, out)?;
-            enc.set_bytes(4, &params)?;
-            return enc
-                .dispatch_threadgroups((w.out_dim.div_ceil(128), m.div_ceil(64), 1), (128, 1, 1));
-        }
-        if m <= 8 {
-            if w.out_dim >= 3_712
-                && let Some(kern) = if out_f32 {
-                    self.nvfp4_marlin_m8n32_tc_f32.as_ref()
-                } else {
-                    self.nvfp4_marlin_m8n32_tc_bf16.as_ref()
-                }
-            {
-                enc.set_kernel(kern)?;
-                enc.set_buffer(0, a_bf16)?;
-                enc.set_buffer(1, w.packed)?;
-                enc.set_buffer(2, w.scales)?;
-                enc.set_buffer(3, out)?;
-                enc.set_bytes(4, &params)?;
-                return enc.dispatch_threadgroups((w.out_dim.div_ceil(32), 1, 1), (128, 1, 1));
-            }
-            if let Some(kern) = if out_f32 {
-                self.nvfp4_marlin_m8_tc_f32.as_ref()
-            } else {
-                self.nvfp4_marlin_m8_tc_bf16.as_ref()
-            } {
-                enc.set_kernel(kern)?;
-                enc.set_buffer(0, a_bf16)?;
-                enc.set_buffer(1, w.packed)?;
-                enc.set_buffer(2, w.scales)?;
-                enc.set_buffer(3, out)?;
-                enc.set_bytes(4, &params)?;
-                return enc.dispatch_threadgroups((w.out_dim / 16, 1, 1), (128, 1, 1));
-            }
-        }
-        if w.out_dim >= 3_712
-            && let Some(kern) = if out_f32 {
-                self.nvfp4_marlin_m16n32_tc_f32.as_ref()
-            } else {
-                self.nvfp4_marlin_m16n32_tc_bf16.as_ref()
-            }
-        {
-            enc.set_kernel(kern)?;
-            enc.set_buffer(0, a_bf16)?;
-            enc.set_buffer(1, w.packed)?;
-            enc.set_buffer(2, w.scales)?;
-            enc.set_buffer(3, out)?;
-            enc.set_bytes(4, &params)?;
-            return enc
-                .dispatch_threadgroups((w.out_dim.div_ceil(32), m.div_ceil(16), 1), (128, 1, 1));
-        }
-        let kern = if out_f32 {
-            self.nvfp4_marlin_m16_tc_f32.as_ref()
+        let selected = if m == 1 {
+            pick(
+                want_relu2,
+                out_f32,
+                self.nvfp4_marlin_qmv_b1_f32.as_ref(),
+                self.nvfp4_marlin_qmv_b1_bf16.as_ref(),
+                self.nvfp4_marlin_qmv_b1_relu2_bf16.as_ref(),
+            )
+            .map(|(k, fused)| (k, fused, (w.out_dim / 16, 1, 1), (256, 1, 1)))
+        } else if use_64x128 {
+            pick(
+                want_relu2,
+                out_f32,
+                self.nvfp4_marlin_64x128_tc_f32.as_ref(),
+                self.nvfp4_marlin_64x128_tc_bf16.as_ref(),
+                self.nvfp4_marlin_64x128_tc_relu2_bf16.as_ref(),
+            )
+            .map(|(k, fused)| {
+                (
+                    k,
+                    fused,
+                    (w.out_dim.div_ceil(128), m.div_ceil(64), 1),
+                    (128, 1, 1),
+                )
+            })
+        } else if m <= 8 && w.out_dim >= 3_712 {
+            pick(
+                want_relu2,
+                out_f32,
+                self.nvfp4_marlin_m8n32_tc_f32.as_ref(),
+                self.nvfp4_marlin_m8n32_tc_bf16.as_ref(),
+                self.nvfp4_marlin_m8n32_tc_relu2_bf16.as_ref(),
+            )
+            .map(|(k, fused)| (k, fused, (w.out_dim.div_ceil(32), 1, 1), (128, 1, 1)))
+        } else if m <= 8 {
+            pick(
+                want_relu2,
+                out_f32,
+                self.nvfp4_marlin_m8_tc_f32.as_ref(),
+                self.nvfp4_marlin_m8_tc_bf16.as_ref(),
+                None,
+            )
+            .map(|(k, fused)| (k, fused, (w.out_dim / 16, 1, 1), (128, 1, 1)))
+        } else if w.out_dim >= 3_712 {
+            pick(
+                want_relu2,
+                out_f32,
+                self.nvfp4_marlin_m16n32_tc_f32.as_ref(),
+                self.nvfp4_marlin_m16n32_tc_bf16.as_ref(),
+                self.nvfp4_marlin_m16n32_tc_relu2_bf16.as_ref(),
+            )
+            .map(|(k, fused)| {
+                (
+                    k,
+                    fused,
+                    (w.out_dim.div_ceil(32), m.div_ceil(16), 1),
+                    (128, 1, 1),
+                )
+            })
         } else {
-            self.nvfp4_marlin_m16_tc_bf16.as_ref()
-        }
-        .ok_or_else(|| BackendError::InvalidArgs {
-            kernel: K_NAME,
-            reason: "Marlin NVFP4 CUDA kernels unavailable on this device".to_owned(),
-        })?;
+            None
+        };
+
+        let (kern, fused, grid, block) = match selected {
+            Some(s) => s,
+            None => {
+                let (k, fused) = pick(
+                    want_relu2,
+                    out_f32,
+                    self.nvfp4_marlin_m16_tc_f32.as_ref(),
+                    self.nvfp4_marlin_m16_tc_bf16.as_ref(),
+                    None,
+                )
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: K_NAME,
+                    reason: "Marlin NVFP4 CUDA kernels unavailable on this device".to_owned(),
+                })?;
+                (k, fused, (w.out_dim / 16, m.div_ceil(16), 1), (128, 1, 1))
+            }
+        };
         enc.set_kernel(kern)?;
         enc.set_buffer(0, a_bf16)?;
         enc.set_buffer(1, w.packed)?;
         enc.set_buffer(2, w.scales)?;
         enc.set_buffer(3, out)?;
         enc.set_bytes(4, &params)?;
-        enc.dispatch_threadgroups((w.out_dim / 16, m.div_ceil(16), 1), (128, 1, 1))
+        enc.dispatch_threadgroups(grid, block)?;
+        Ok(fused)
     }
 
     /// Encodes `C[M, N] = A_bf16[M, K] @ dequant(W_nvfp4[N, K])^T` into `out` (`f32` or `bf16`).

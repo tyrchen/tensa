@@ -255,7 +255,7 @@ impl<B: Backend> NemotronOps<B> {
             enc.set_bytes(5, &n_u)?;
             enc.set_bytes(6, &has_bias)?;
             enc.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1))
-        } else if (self.is_cuda && (2..=6).contains(&m)) || (!self.is_cuda && (2..=4).contains(&m))
+        } else if (self.is_cuda && (2..=3).contains(&m)) || (!self.is_cuda && (2..=4).contains(&m))
         {
             enc.set_kernel(&self.bf16_gemv_smallm)?;
             enc.set_buffer(0, x_bf16)?;
@@ -268,7 +268,7 @@ impl<B: Backend> NemotronOps<B> {
             enc.set_bytes(7, &has_bias)?;
             enc.dispatch_threadgroups((n.div_ceil(8), 1, 1), (128, 1, 1))
         } else if self.is_cuda
-            && (7..=16).contains(&m)
+            && (4..=16).contains(&m)
             && (64..256).contains(&n)
             && k.is_multiple_of(64)
             && let Some(ref m16n8_tc) = self.bf16_gemm_m16n8_tc
@@ -284,7 +284,7 @@ impl<B: Backend> NemotronOps<B> {
             enc.set_bytes(7, &has_bias)?;
             enc.dispatch_threadgroups((n.div_ceil(8), m.div_ceil(16), 1), (128, 1, 1))
         } else if self.is_cuda
-            && (7..=16).contains(&m)
+            && (4..=16).contains(&m)
             && (256..3_072).contains(&n)
             && k.is_multiple_of(64)
             && let Some(ref m16n16_tc) = self.bf16_gemm_m16n16_tc
@@ -300,7 +300,7 @@ impl<B: Backend> NemotronOps<B> {
             enc.set_bytes(7, &has_bias)?;
             enc.dispatch_threadgroups((n.div_ceil(16), m.div_ceil(16), 1), (128, 1, 1))
         } else if self.is_cuda
-            && (7..=16).contains(&m)
+            && (4..=16).contains(&m)
             && n >= 256
             && k.is_multiple_of(64)
             && let Some(ref m16_tc) = self.bf16_gemm_m16_tc
