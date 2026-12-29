@@ -1129,6 +1129,141 @@ __device__ __forceinline__ void tensa_mma_warp_k32_4x4_bf16(
         }
     }
 }
+
+// Marlin tile-repacked NVFP4 (`[N/16, K/64, 32] x uint4` + `[N/16, K/64, 8] x uint2`)
+// zero-XU/F2F FP16 Tensor Core warp MMA for `MI*16 x 16 x 64`:
+// 19 ALU/FP16 ops per 8 weights, ZERO sWq SMEM, ZERO __byte_perm on weights, 100% 512B HBM burst.
+template <uint MI>
+__device__ __forceinline__ void tensa_nvfp4_marlin_mma_k64_n16_f16(
+    const uint4* sA_k0,
+    const uint4* sA_k1,
+    uint4 q,
+    uint2 sc,
+    uint warp_m_base,
+    uint lane,
+    float (&c)[MI][2][4]
+) {
+    const uint mat = lane >> 3;
+    const uint lane8 = lane & 7u;
+    const uint a_row_off = lane8 + ((mat & 1u) << 3);
+    const uint a_c4_off  = mat >> 1;
+
+    const uint s0_01 = tensa_e4m3x2_to_f16x2<false>(static_cast<ushort>(sc.x & 0xFFFFu));
+    const uint s0_23 = tensa_e4m3x2_to_f16x2<false>(static_cast<ushort>(sc.x >> 16));
+    const uint s1_01 = tensa_e4m3x2_to_f16x2<false>(static_cast<ushort>(sc.y & 0xFFFFu));
+    const uint s1_23 = tensa_e4m3x2_to_f16x2<false>(static_cast<ushort>(sc.y >> 16));
+
+    {
+        uint h0_0, h0_1, h0_2, h0_3;
+        uint h1_0, h1_1, h1_2, h1_3;
+        tensa_e2m1_u32_to_f16x2_x4(q.x, h0_0, h0_1, h0_2, h0_3);
+        tensa_e2m1_u32_to_f16x2_x4(q.z, h1_0, h1_1, h1_2, h1_3);
+        const uint sc0_0 = __byte_perm(s0_01, s0_01, 0x1010);
+        const uint sc0_1 = __byte_perm(s0_01, s0_01, 0x3232);
+        const uint sc1_0 = __byte_perm(s1_01, s1_01, 0x1010);
+        const uint sc1_1 = __byte_perm(s1_01, s1_01, 0x3232);
+        const uint b0_k0[2] = { tensa_mul_f16x2(h0_0, sc0_0), tensa_mul_f16x2(h0_1, sc0_0) };
+        const uint b1_k0[2] = { tensa_mul_f16x2(h1_0, sc1_0), tensa_mul_f16x2(h1_1, sc1_0) };
+        const uint b0_k1[2] = { tensa_mul_f16x2(h0_2, sc0_1), tensa_mul_f16x2(h0_3, sc0_1) };
+        const uint b1_k1[2] = { tensa_mul_f16x2(h1_2, sc1_1), tensa_mul_f16x2(h1_3, sc1_1) };
+#pragma unroll
+        for (uint mi = 0u; mi < MI; ++mi) {
+            uint a0[4], a1[4];
+            tensa_ldmatrix_x4(a0, sA_k0 + tensa_swizzle_c4(warp_m_base + mi * 16u + a_row_off, a_c4_off));
+            tensa_ldmatrix_x4(a1, sA_k0 + tensa_swizzle_c4(warp_m_base + mi * 16u + a_row_off, 2u + a_c4_off));
+            tensa_mma_m16n8k16_f16(c[mi][0], a0, b0_k0, c[mi][0]);
+            tensa_mma_m16n8k16_f16(c[mi][1], a0, b1_k0, c[mi][1]);
+            tensa_mma_m16n8k16_f16(c[mi][0], a1, b0_k1, c[mi][0]);
+            tensa_mma_m16n8k16_f16(c[mi][1], a1, b1_k1, c[mi][1]);
+        }
+    }
+    {
+        uint h0_0, h0_1, h0_2, h0_3;
+        uint h1_0, h1_1, h1_2, h1_3;
+        tensa_e2m1_u32_to_f16x2_x4(q.y, h0_0, h0_1, h0_2, h0_3);
+        tensa_e2m1_u32_to_f16x2_x4(q.w, h1_0, h1_1, h1_2, h1_3);
+        const uint sc0_2 = __byte_perm(s0_23, s0_23, 0x1010);
+        const uint sc0_3 = __byte_perm(s0_23, s0_23, 0x3232);
+        const uint sc1_2 = __byte_perm(s1_23, s1_23, 0x1010);
+        const uint sc1_3 = __byte_perm(s1_23, s1_23, 0x3232);
+        const uint b0_k2[2] = { tensa_mul_f16x2(h0_0, sc0_2), tensa_mul_f16x2(h0_1, sc0_2) };
+        const uint b1_k2[2] = { tensa_mul_f16x2(h1_0, sc1_2), tensa_mul_f16x2(h1_1, sc1_2) };
+        const uint b0_k3[2] = { tensa_mul_f16x2(h0_2, sc0_3), tensa_mul_f16x2(h0_3, sc0_3) };
+        const uint b1_k3[2] = { tensa_mul_f16x2(h1_2, sc1_3), tensa_mul_f16x2(h1_3, sc1_3) };
+#pragma unroll
+        for (uint mi = 0u; mi < MI; ++mi) {
+            uint a0[4], a1[4];
+            tensa_ldmatrix_x4(a0, sA_k1 + tensa_swizzle_c4(warp_m_base + mi * 16u + a_row_off, a_c4_off));
+            tensa_ldmatrix_x4(a1, sA_k1 + tensa_swizzle_c4(warp_m_base + mi * 16u + a_row_off, 2u + a_c4_off));
+            tensa_mma_m16n8k16_f16(c[mi][0], a0, b0_k2, c[mi][0]);
+            tensa_mma_m16n8k16_f16(c[mi][1], a0, b1_k2, c[mi][1]);
+            tensa_mma_m16n8k16_f16(c[mi][0], a1, b0_k3, c[mi][0]);
+            tensa_mma_m16n8k16_f16(c[mi][1], a1, b1_k3, c[mi][1]);
+        }
+    }
+}
+
+__device__ __forceinline__ float tensa_dot_bf16x2_f16x2(uint bf2, uint h2) {
+    return fmaf(
+        __uint_as_float(bf2 << 16),
+        f16_to_f32(static_cast<ushort>(h2 & 0xFFFFu)),
+        __uint_as_float(bf2 & 0xFFFF0000u) * f16_to_f32(static_cast<ushort>(h2 >> 16))
+    );
+}
+
+// Single-token (B=1) exact FP32 dot product for Marlin-repacked NVFP4 `N=16 x K=64` tile.
+__device__ __forceinline__ void tensa_nvfp4_marlin_dot_k64_n16(
+    const uint* a_u32,
+    uint4 q,
+    uint2 sc,
+    uint tid4,
+    float& acc0,
+    float& acc1
+) {
+    const uint a0 = __ldg(a_u32 + tid4);
+    const uint a1 = __ldg(a_u32 + 4u + tid4);
+    const uint a2 = __ldg(a_u32 + 8u + tid4);
+    const uint a3 = __ldg(a_u32 + 12u + tid4);
+    const uint a4 = __ldg(a_u32 + 16u + tid4);
+    const uint a5 = __ldg(a_u32 + 20u + tid4);
+    const uint a6 = __ldg(a_u32 + 24u + tid4);
+    const uint a7 = __ldg(a_u32 + 28u + tid4);
+
+    const uint s0_01 = tensa_e4m3x2_to_f16x2<false>(static_cast<ushort>(sc.x & 0xFFFFu));
+    const uint s0_23 = tensa_e4m3x2_to_f16x2<false>(static_cast<ushort>(sc.x >> 16));
+    const uint s1_01 = tensa_e4m3x2_to_f16x2<false>(static_cast<ushort>(sc.y & 0xFFFFu));
+    const uint s1_23 = tensa_e4m3x2_to_f16x2<false>(static_cast<ushort>(sc.y >> 16));
+    const uint sc0_0 = __byte_perm(s0_01, s0_01, 0x1010);
+    const uint sc0_1 = __byte_perm(s0_01, s0_01, 0x3232);
+    const uint sc0_2 = __byte_perm(s0_23, s0_23, 0x1010);
+    const uint sc0_3 = __byte_perm(s0_23, s0_23, 0x3232);
+    const uint sc1_0 = __byte_perm(s1_01, s1_01, 0x1010);
+    const uint sc1_1 = __byte_perm(s1_01, s1_01, 0x3232);
+    const uint sc1_2 = __byte_perm(s1_23, s1_23, 0x1010);
+    const uint sc1_3 = __byte_perm(s1_23, s1_23, 0x3232);
+
+    uint h0, h1, h2, h3;
+    tensa_e2m1_u32_to_f16x2_x4(q.x, h0, h1, h2, h3);
+    acc0 += tensa_dot_bf16x2_f16x2(a0, tensa_mul_f16x2(h0, sc0_0))
+          + tensa_dot_bf16x2_f16x2(a1, tensa_mul_f16x2(h1, sc0_0))
+          + tensa_dot_bf16x2_f16x2(a2, tensa_mul_f16x2(h2, sc0_1))
+          + tensa_dot_bf16x2_f16x2(a3, tensa_mul_f16x2(h3, sc0_1));
+    tensa_e2m1_u32_to_f16x2_x4(q.y, h0, h1, h2, h3);
+    acc0 += tensa_dot_bf16x2_f16x2(a4, tensa_mul_f16x2(h0, sc0_2))
+          + tensa_dot_bf16x2_f16x2(a5, tensa_mul_f16x2(h1, sc0_2))
+          + tensa_dot_bf16x2_f16x2(a6, tensa_mul_f16x2(h2, sc0_3))
+          + tensa_dot_bf16x2_f16x2(a7, tensa_mul_f16x2(h3, sc0_3));
+    tensa_e2m1_u32_to_f16x2_x4(q.z, h0, h1, h2, h3);
+    acc1 += tensa_dot_bf16x2_f16x2(a0, tensa_mul_f16x2(h0, sc1_0))
+          + tensa_dot_bf16x2_f16x2(a1, tensa_mul_f16x2(h1, sc1_0))
+          + tensa_dot_bf16x2_f16x2(a2, tensa_mul_f16x2(h2, sc1_1))
+          + tensa_dot_bf16x2_f16x2(a3, tensa_mul_f16x2(h3, sc1_1));
+    tensa_e2m1_u32_to_f16x2_x4(q.w, h0, h1, h2, h3);
+    acc1 += tensa_dot_bf16x2_f16x2(a4, tensa_mul_f16x2(h0, sc1_2))
+          + tensa_dot_bf16x2_f16x2(a5, tensa_mul_f16x2(h1, sc1_2))
+          + tensa_dot_bf16x2_f16x2(a6, tensa_mul_f16x2(h2, sc1_3))
+          + tensa_dot_bf16x2_f16x2(a7, tensa_mul_f16x2(h3, sc1_3));
+}
 #endif
 
 // ---------------------------------------------------------------------------

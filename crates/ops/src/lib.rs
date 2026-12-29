@@ -147,7 +147,7 @@ pub use moe_train::{
 pub use nvfp::{
     Mxfp8MatParams, Mxfp8View, NVFP_NAX_MIN_M, Nvfp4MatParams, Nvfp4View, Nvfp4W4a4MatParams,
     NvfpMoeParams, QkL2ClipLogScaleParams, SharedNvfpOps, SituGluParams, SoftcapParams,
-    nvfp4_dense_preq_scratch_bytes,
+    nvfp4_dense_preq_scratch_bytes, repack_nvfp4_marlin_2d,
 };
 pub use nvfp_moe_grouped::{NVFP_MOE_GROUPED_MAX_EXPERTS, NVFP_MOE_TILE_BYTES};
 pub use optim_fused::{

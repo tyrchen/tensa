@@ -2,8 +2,17 @@
 //! attention) for `tensa-nemotron` (`clade:RFC-160`).
 #![forbid(unsafe_code)]
 
-use tensa_core::{Backend, CommandList, DeviceBuffer, SafetensorsRepo};
-use tensa_ops::{Nvfp4View, Relu2MoeParams};
+use tensa_core::{Backend, CommandList, DeviceBuffer, DeviceKind, SafetensorsRepo};
+use tensa_ops::{Nvfp4View, Relu2MoeParams, repack_nvfp4_marlin_2d};
+
+fn should_repack_sm80_marlin<B: Backend>(dev: &B) -> bool {
+    let caps = dev.caps();
+    caps.kind == DeviceKind::Cuda
+        && caps.has_matrix_units
+        && caps
+            .compute_capability
+            .is_some_and(|cc| ((8, 0)..(12, 0)).contains(&cc))
+}
 
 use crate::{
     config::{LayerSlot, MoeSlotIdx, NemotronConfig, NemotronSchedule},
@@ -25,6 +34,7 @@ enum Nvfp4OrBf16<B: Backend> {
         input_scale: f32,
         out_dim: usize,
         in_dim: usize,
+        marlin_repacked: bool,
     },
     Bf16 {
         buf: B::Buffer,
@@ -61,13 +71,29 @@ impl<B: Backend> Nvfp4OrBf16<B> {
             )?;
             let outer_scale = load_scalar_f32(repo, &sc2_name)?;
             let input_scale = load_opt_input_scale(repo, prefix)?;
+            let marlin_repacked = should_repack_sm80_marlin(dev)
+                && out_dim.is_multiple_of(16)
+                && in_dim.is_multiple_of(64);
+            let (pk_dev, sc_dev) = if marlin_repacked {
+                let (mpk, msc) = repack_nvfp4_marlin_2d(&pk, &sc, out_dim, in_dim)?;
+                (
+                    dev.device_buffer_from_slice(&mpk)?,
+                    dev.device_buffer_from_slice(&msc)?,
+                )
+            } else {
+                (
+                    dev.device_buffer_from_slice(&pk)?,
+                    dev.device_buffer_from_slice(&sc)?,
+                )
+            };
             Ok(Self::Nvfp4 {
-                packed: dev.device_buffer_from_slice(&pk)?,
-                scales: dev.device_buffer_from_slice(&sc)?,
+                packed: pk_dev,
+                scales: sc_dev,
                 outer_scale,
                 input_scale,
                 out_dim,
                 in_dim,
+                marlin_repacked,
             })
         } else {
             Ok(Self::Bf16 {
@@ -111,24 +137,34 @@ impl<B: Backend> Nvfp4OrBf16<B> {
                 input_scale,
                 out_dim,
                 in_dim,
-            } => Ok(ops.nvfp.linear_nvfp4_w4a4_preq_ext(
-                enc,
-                x_bf16,
-                Nvfp4View {
+                marlin_repacked,
+            } => {
+                let view = Nvfp4View {
                     packed: packed.view(),
                     scales: scales.view(),
                     outer_scale: *outer_scale,
                     out_dim: *out_dim,
                     in_dim: *in_dim,
-                },
-                *input_scale,
-                out_bf16,
-                preq_buf,
-                preq_ready,
-                apply_relu2,
-                m,
-                false,
-            )?),
+                };
+                if *marlin_repacked {
+                    ops.nvfp
+                        .linear_nvfp4_marlin(enc, x_bf16, view, out_bf16, m, false)?;
+                    Ok(false)
+                } else {
+                    Ok(ops.nvfp.linear_nvfp4_w4a4_preq_ext(
+                        enc,
+                        x_bf16,
+                        view,
+                        *input_scale,
+                        out_bf16,
+                        preq_buf,
+                        preq_ready,
+                        apply_relu2,
+                        m,
+                        false,
+                    )?)
+                }
+            }
             Self::Bf16 {
                 buf,
                 out_dim,
@@ -158,6 +194,7 @@ struct Nvfp4StackedExperts<B: Backend> {
     ws2: B::Buffer,
     amax2: B::Buffer,
     in_scale2: B::Buffer,
+    marlin_repacked: bool,
     shared_up: Option<Nvfp4OrBf16<B>>,
     shared_down: Option<Nvfp4OrBf16<B>>,
 }
@@ -284,6 +321,9 @@ impl<B: Backend> Nvfp4ModelOptWeights<B> {
                         .clamp(1, 8)
                         .min(e_cnt.max(1));
                     let experts_per_worker = e_cnt.div_ceil(workers);
+                    let marlin_repack_moe = should_repack_sm80_marlin(dev)
+                        && d.is_multiple_of(64)
+                        && inter.is_multiple_of(64);
                     let load_res: Result<()> = std::thread::scope(|s| {
                         let mut handles = Vec::with_capacity(workers);
                         let pfx_ref = pfx.as_str();
@@ -313,15 +353,24 @@ impl<B: Backend> Nvfp4ModelOptWeights<B> {
                                     let up_p = format!("{pfx_ref}.experts.{ei}.up_proj");
                                     let w1 =
                                         load_u8_bytes(repo, &format!("{up_p}.weight"), w1_stride)?;
-                                    w1c[local_i * w1_stride..(local_i + 1) * w1_stride]
-                                        .copy_from_slice(&w1);
                                     let ws1 = load_u8_bytes(
                                         repo,
                                         &format!("{up_p}.weight_scale"),
                                         ws1_stride,
                                     )?;
-                                    ws1c[local_i * ws1_stride..(local_i + 1) * ws1_stride]
-                                        .copy_from_slice(&ws1);
+                                    if marlin_repack_moe {
+                                        let (mw1, mws1) =
+                                            repack_nvfp4_marlin_2d(&w1, &ws1, inter, d)?;
+                                        w1c[local_i * w1_stride..(local_i + 1) * w1_stride]
+                                            .copy_from_slice(&mw1);
+                                        ws1c[local_i * ws1_stride..(local_i + 1) * ws1_stride]
+                                            .copy_from_slice(&mws1);
+                                    } else {
+                                        w1c[local_i * w1_stride..(local_i + 1) * w1_stride]
+                                            .copy_from_slice(&w1);
+                                        ws1c[local_i * ws1_stride..(local_i + 1) * ws1_stride]
+                                            .copy_from_slice(&ws1);
+                                    }
                                     let a1 =
                                         load_scalar_f32(repo, &format!("{up_p}.weight_scale_2"))?
                                             .to_le_bytes();
@@ -332,15 +381,24 @@ impl<B: Backend> Nvfp4ModelOptWeights<B> {
                                     let dn_p = format!("{pfx_ref}.experts.{ei}.down_proj");
                                     let w2 =
                                         load_u8_bytes(repo, &format!("{dn_p}.weight"), w2_stride)?;
-                                    w2c[local_i * w2_stride..(local_i + 1) * w2_stride]
-                                        .copy_from_slice(&w2);
                                     let ws2 = load_u8_bytes(
                                         repo,
                                         &format!("{dn_p}.weight_scale"),
                                         ws2_stride,
                                     )?;
-                                    ws2c[local_i * ws2_stride..(local_i + 1) * ws2_stride]
-                                        .copy_from_slice(&ws2);
+                                    if marlin_repack_moe {
+                                        let (mw2, mws2) =
+                                            repack_nvfp4_marlin_2d(&w2, &ws2, d, inter)?;
+                                        w2c[local_i * w2_stride..(local_i + 1) * w2_stride]
+                                            .copy_from_slice(&mw2);
+                                        ws2c[local_i * ws2_stride..(local_i + 1) * ws2_stride]
+                                            .copy_from_slice(&mws2);
+                                    } else {
+                                        w2c[local_i * w2_stride..(local_i + 1) * w2_stride]
+                                            .copy_from_slice(&w2);
+                                        ws2c[local_i * ws2_stride..(local_i + 1) * ws2_stride]
+                                            .copy_from_slice(&ws2);
+                                    }
                                     let a2 =
                                         load_scalar_f32(repo, &format!("{dn_p}.weight_scale_2"))?
                                             .to_le_bytes();
@@ -396,6 +454,7 @@ impl<B: Backend> Nvfp4ModelOptWeights<B> {
                         ws2: dev.device_buffer_from_slice(&ws2_all)?,
                         amax2: dev.device_buffer_from_slice(&amax2_all)?,
                         in_scale2: dev.device_buffer_from_slice(&in_scale2_all)?,
+                        marlin_repacked: marlin_repack_moe,
                         shared_up,
                         shared_down,
                     });
@@ -657,26 +716,45 @@ impl<B: Backend> NemotronWeightBackend<B> for Nvfp4ModelOptWeights<B> {
             outer_denom: 1.0,
             pad0: 0,
         };
-        ops.relu2_moe.nvfp4_moe_relu2_forward_w4a4_preq_a_f32(
-            enc,
-            &ops.nvfp,
-            x_bf16,
-            m.w1.view(),
-            m.ws1.view(),
-            m.amax1.view(),
-            m.w2.view(),
-            m.ws2.view(),
-            m.amax2.view(),
-            Some((m.in_scale1.view(), m.in_scale2.view())),
-            topk_idx_u32,
-            topk_w_f32,
-            inter_bf16,
-            out_f32,
-            grouped_scratch,
-            preq_buf,
-            x_preq_ready,
-            p,
-        )?;
+        if m.marlin_repacked {
+            ops.relu2_moe.nvfp4_moe_relu2_marlin_forward_f32(
+                enc,
+                x_bf16,
+                m.w1.view(),
+                m.ws1.view(),
+                m.amax1.view(),
+                m.w2.view(),
+                m.ws2.view(),
+                m.amax2.view(),
+                topk_idx_u32,
+                topk_w_f32,
+                inter_bf16,
+                out_f32,
+                grouped_scratch,
+                p,
+            )?;
+        } else {
+            ops.relu2_moe.nvfp4_moe_relu2_forward_w4a4_preq_a_f32(
+                enc,
+                &ops.nvfp,
+                x_bf16,
+                m.w1.view(),
+                m.ws1.view(),
+                m.amax1.view(),
+                m.w2.view(),
+                m.ws2.view(),
+                m.amax2.view(),
+                Some((m.in_scale1.view(), m.in_scale2.view())),
+                topk_idx_u32,
+                topk_w_f32,
+                inter_bf16,
+                out_f32,
+                grouped_scratch,
+                preq_buf,
+                x_preq_ready,
+                p,
+            )?;
+        }
         Ok(())
     }
 

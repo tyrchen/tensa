@@ -3651,3 +3651,223 @@ fn test_add3_rmsnorm_opt_fp4_matches_reference_on_all_backends() {
     assert!(diff_h < 2e-2, "hidden mismatch: max_abs={diff_h}");
     assert!(diff_n < 2e-2, "norm_out mismatch: max_abs={diff_n}");
 }
+
+#[test]
+fn test_nvfp4_marlin_dense_and_moe_parity() {
+    let ctx = new_test_ctx();
+    if ctx.caps().kind != tensa_core::DeviceKind::Cuda || !ctx.caps().has_matrix_units {
+        return;
+    }
+    let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
+    let nvfp_ops = SharedNvfpOps::from_library(ctx.as_ref(), lib.library()).expect("nvfp ops");
+    let moe_ops =
+        SharedRelu2MoeOps::<TestBackend>::from_library(lib.library()).expect("relu2 moe ops");
+
+    // 1. Dense Marlin NVFP4 parity across M=1, 4, 16 (m16_tc) and M=192, N=1024 (64x128_tc) and
+    //    non-multiple-of-256 K=320 (exercises K_SPLIT tail masking).
+    for &(m, n, k) in &[
+        (1usize, 256usize, 320usize),
+        (4, 256, 320),
+        (16, 512, 256),
+        (192, 1024, 256),
+    ] {
+        let mut rng = Rng::new(0x51a7_9e31_u64 ^ ((m as u64) << 16) ^ (n as u64));
+        let a_bytes = f32_to_bf16_bytes(&rng.vec(m * k, 0.5));
+        let (w_pk, w_sc, w_am, _) = make_modelopt_nvfp4(1, n, k, &mut rng);
+        let outer_scale = w_am[0];
+        let (wm_pk, wm_sc) =
+            tensa_ops::repack_nvfp4_marlin_2d(&w_pk, &w_sc, n, k).expect("repack dense");
+
+        let a_b = ctx.device_buffer_from_slice(&a_bytes).expect("a");
+        let w_pk_b = ctx.device_buffer_from_slice(&w_pk).expect("w_pk");
+        let w_sc_b = ctx.device_buffer_from_slice(&w_sc).expect("w_sc");
+        let wm_pk_b = ctx.device_buffer_from_slice(&wm_pk).expect("wm_pk");
+        let wm_sc_b = ctx.device_buffer_from_slice(&wm_sc).expect("wm_sc");
+        let ref_b = ctx
+            .alloc_zeroed_buffer(m * n * 2, Placement::Host)
+            .expect("ref");
+        let got_b = ctx
+            .alloc_zeroed_buffer(m * n * 2, Placement::Host)
+            .expect("got");
+
+        let mut enc = ctx.begin_batch().expect("enc");
+        nvfp_ops
+            .linear_nvfp4(
+                &mut enc,
+                a_b.view(),
+                tensa_ops::Nvfp4View {
+                    packed: w_pk_b.view(),
+                    scales: w_sc_b.view(),
+                    outer_scale,
+                    out_dim: n,
+                    in_dim: k,
+                },
+                ref_b.view(),
+                m,
+                false,
+            )
+            .expect("raw linear_nvfp4");
+        enc.barrier().expect("bar");
+        nvfp_ops
+            .linear_nvfp4_marlin(
+                &mut enc,
+                a_b.view(),
+                tensa_ops::Nvfp4View {
+                    packed: wm_pk_b.view(),
+                    scales: wm_sc_b.view(),
+                    outer_scale,
+                    out_dim: n,
+                    in_dim: k,
+                },
+                got_b.view(),
+                m,
+                false,
+            )
+            .expect("marlin linear_nvfp4");
+        enc.commit_and_wait().expect("wait");
+
+        let ref_v = read_bf16::<TestBackend>(&ref_b);
+        let got_v = read_bf16::<TestBackend>(&got_b);
+        let diff = max_abs_diff(&ref_v, &got_v);
+        assert!(
+            diff < 5e-2,
+            "Marlin dense NVFP4 parity M={m} N={n} K={k}: max_abs={diff}"
+        );
+    }
+
+    // 2. Grouped MoE Marlin NVFP4 parity across T=1 (b1), T=8 (16x64), and T=128 (64x128).
+    let (e, top_k, d, inter) = (4usize, 2usize, 256usize, 256usize);
+    let mut rng = Rng::new(0x77b1_c409_u64);
+    let (w1_raw, ws1_raw, am1, _) = make_modelopt_nvfp4(e, inter, d, &mut rng);
+    let (w2_raw, ws2_raw, am2, _) = make_modelopt_nvfp4(e, d, inter, &mut rng);
+    let mut w1_mar = Vec::with_capacity(w1_raw.len());
+    let mut ws1_mar = Vec::with_capacity(ws1_raw.len());
+    let mut w2_mar = Vec::with_capacity(w2_raw.len());
+    let mut ws2_mar = Vec::with_capacity(ws2_raw.len());
+    let w1_stride = inter * (d / 2);
+    let ws1_stride = inter * (d / 16);
+    let w2_stride = d * (inter / 2);
+    let ws2_stride = d * (inter / 16);
+    for ei in 0..e {
+        let (mpk, msc) = tensa_ops::repack_nvfp4_marlin_2d(
+            &w1_raw[ei * w1_stride..(ei + 1) * w1_stride],
+            &ws1_raw[ei * ws1_stride..(ei + 1) * ws1_stride],
+            inter,
+            d,
+        )
+        .expect("repack w1");
+        w1_mar.extend_from_slice(&mpk);
+        ws1_mar.extend_from_slice(&msc);
+        let (mpk2, msc2) = tensa_ops::repack_nvfp4_marlin_2d(
+            &w2_raw[ei * w2_stride..(ei + 1) * w2_stride],
+            &ws2_raw[ei * ws2_stride..(ei + 1) * ws2_stride],
+            d,
+            inter,
+        )
+        .expect("repack w2");
+        w2_mar.extend_from_slice(&mpk2);
+        ws2_mar.extend_from_slice(&msc2);
+    }
+    let w1_rb = ctx.device_buffer_from_slice(&w1_raw).expect("w1_r");
+    let ws1_rb = ctx.device_buffer_from_slice(&ws1_raw).expect("ws1_r");
+    let w1_mb = ctx.device_buffer_from_slice(&w1_mar).expect("w1_m");
+    let ws1_mb = ctx.device_buffer_from_slice(&ws1_mar).expect("ws1_m");
+    let am1_b = ctx.device_buffer_from_slice(&f32_bytes(&am1)).expect("am1");
+    let w2_rb = ctx.device_buffer_from_slice(&w2_raw).expect("w2_r");
+    let ws2_rb = ctx.device_buffer_from_slice(&ws2_raw).expect("ws2_r");
+    let w2_mb = ctx.device_buffer_from_slice(&w2_mar).expect("w2_m");
+    let ws2_mb = ctx.device_buffer_from_slice(&ws2_mar).expect("ws2_m");
+    let am2_b = ctx.device_buffer_from_slice(&f32_bytes(&am2)).expect("am2");
+
+    for &t in &[1usize, 8usize, 128usize] {
+        let pairs = t * top_k;
+        let x_bytes = f32_to_bf16_bytes(&rng.vec(t * d, 0.5));
+        let topk_idx: Vec<u32> = (0..t)
+            .flat_map(|i| [(i % e) as u32, ((i + 1) % e) as u32])
+            .collect();
+        let topk_w: Vec<f32> = vec![0.6; pairs];
+
+        let x_b = ctx.device_buffer_from_slice(&x_bytes).expect("x");
+        let idx_b = ctx
+            .device_buffer_from_slice(&u32_bytes(&topk_idx))
+            .expect("idx");
+        let tw_b = ctx
+            .device_buffer_from_slice(&f32_bytes(&topk_w))
+            .expect("tw");
+        let inter_b = ctx
+            .alloc_zeroed_buffer(pairs * inter * 2, Placement::Device)
+            .expect("inter");
+        let tiles_b = ctx
+            .alloc_zeroed_buffer(pairs * NVFP_MOE_TILE_BYTES, Placement::Device)
+            .expect("tiles");
+        let tcnt_b = ctx
+            .alloc_zeroed_buffer(12, Placement::Device)
+            .expect("tcnt");
+        let part_b = ctx
+            .alloc_zeroed_buffer(pairs * d * 4, Placement::Device)
+            .expect("part");
+        let out_ref = ctx
+            .alloc_zeroed_buffer(t * d * 4, Placement::Host)
+            .expect("out_ref");
+        let out_got = ctx
+            .alloc_zeroed_buffer(t * d * 4, Placement::Host)
+            .expect("out_got");
+
+        let p = Relu2MoeParams {
+            num_tokens: t as u32,
+            top_k: top_k as u32,
+            hidden_dim: d as u32,
+            inter_dim: inter as u32,
+            num_experts: e as u32,
+            group_size: 16,
+            outer_denom: 1.0,
+            pad0: 0,
+        };
+        let grouped = (t >= 2).then(|| (tiles_b.view(), tcnt_b.view(), part_b.view()));
+        let mut enc = ctx.begin_batch().expect("enc");
+        moe_ops
+            .nvfp4_moe_relu2_forward_f32(
+                &mut enc,
+                &nvfp_ops,
+                x_b.view(),
+                w1_rb.view(),
+                ws1_rb.view(),
+                am1_b.view(),
+                w2_rb.view(),
+                ws2_rb.view(),
+                am2_b.view(),
+                idx_b.view(),
+                tw_b.view(),
+                inter_b.view(),
+                out_ref.view(),
+                grouped,
+                p,
+            )
+            .expect("raw moe");
+        enc.barrier().expect("bar");
+        moe_ops
+            .nvfp4_moe_relu2_marlin_forward_f32(
+                &mut enc,
+                x_b.view(),
+                w1_mb.view(),
+                ws1_mb.view(),
+                am1_b.view(),
+                w2_mb.view(),
+                ws2_mb.view(),
+                am2_b.view(),
+                idx_b.view(),
+                tw_b.view(),
+                inter_b.view(),
+                out_got.view(),
+                grouped,
+                p,
+            )
+            .expect("marlin moe");
+        enc.commit_and_wait().expect("wait");
+
+        let ref_v = read_f32::<TestBackend>(&out_ref);
+        let got_v = read_f32::<TestBackend>(&out_got);
+        let diff = max_abs_diff(&ref_v, &got_v);
+        assert!(diff < 5e-2, "Marlin MoE NVFP4 parity T={t}: max_abs={diff}");
+    }
+}
