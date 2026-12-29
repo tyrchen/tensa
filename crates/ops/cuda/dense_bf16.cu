@@ -2483,76 +2483,12 @@ TENSA_KERNEL_BOUNDS(128, 4) qmm_affine_4b_m16_tc(
         }
     };
 
-    if (sk == 1u) {
-        if (wk == 0u) {
-#pragma unroll
-            for (int ni = 0; ni < 2; ++ni) {
-                const uint lc = warp_n_row + static_cast<uint>(ni) * 8u + tid4 * 2u;
-                write_bf16_quad(
-                    lc,
-                    c[ni][0] + sRed[gid * BN + lc],
-                    c[ni][1] + sRed[gid * BN + lc + 1u],
-                    c[ni][2] + sRed[(gid + 8u) * BN + lc],
-                    c[ni][3] + sRed[(gid + 8u) * BN + lc + 1u]
-                );
-            }
-        }
-        return;
-    }
-
     const uint grid_n = (n_dim + BN - 1u) / BN;
     const uint tile_id = tgid.y * grid_n + tgid.x;
-    float* tile_base = splitk_partial + static_cast<ulong>(tile_id) * static_cast<ulong>(sk) * 512u;
-    float* my_slot = tile_base + static_cast<ulong>(slice_id) * 512u;
-    if (wk == 0u) {
-#pragma unroll
-        for (int ni = 0; ni < 2; ++ni) {
-            const uint lc = warp_n_row + static_cast<uint>(ni) * 8u + tid4 * 2u;
-            const float v00 = c[ni][0] + sRed[gid * BN + lc];
-            const float v01 = c[ni][1] + sRed[gid * BN + lc + 1u];
-            const float v10 = c[ni][2] + sRed[(gid + 8u) * BN + lc];
-            const float v11 = c[ni][3] + sRed[(gid + 8u) * BN + lc + 1u];
-            asm volatile("st.global.cg.v2.f32 [%0], {%1, %2};\n" :: "l"(my_slot + gid * BN + lc), "f"(v00), "f"(v01) : "memory");
-            asm volatile("st.global.cg.v2.f32 [%0], {%1, %2};\n" :: "l"(my_slot + (gid + 8u) * BN + lc), "f"(v10), "f"(v11) : "memory");
-        }
-    }
-    __syncthreads();
-    __shared__ uint s_is_last;
-    if (tid == 0u) {
-        uint prev;
-        asm volatile(
-            "atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;\n"
-            : "=r"(prev)
-            : "l"(splitk_locks + tile_id)
-            : "memory"
-        );
-        s_is_last = (prev == sk - 1u) ? 1u : 0u;
-    }
-    __syncthreads();
-    if (s_is_last == 0u) return;
-
-    if (wk == 0u) {
-#pragma unroll
-        for (int ni = 0; ni < 2; ++ni) {
-            const uint lc = warp_n_row + static_cast<uint>(ni) * 8u + tid4 * 2u;
-            float sum00 = 0.0f, sum01 = 0.0f, sum10 = 0.0f, sum11 = 0.0f;
-            for (uint s = 0u; s < sk; ++s) {
-                const float* slot = tile_base + static_cast<ulong>(s) * 512u;
-                float p00, p01, p10, p11;
-                asm volatile("ld.global.cg.v2.f32 {%0, %1}, [%2];\n" : "=f"(p00), "=f"(p01) : "l"(slot + gid * BN + lc));
-                asm volatile("ld.global.cg.v2.f32 {%0, %1}, [%2];\n" : "=f"(p10), "=f"(p11) : "l"(slot + (gid + 8u) * BN + lc));
-                sum00 += p00;
-                sum01 += p01;
-                sum10 += p10;
-                sum11 += p11;
-            }
-            write_bf16_quad(lc, sum00, sum01, sum10, sum11);
-        }
-    }
-    __syncthreads();
-    if (tid == 0u) {
-        asm volatile("st.global.cg.u32 [%0], 0;\n" :: "l"(splitk_locks + tile_id) : "memory");
-    }
+    tensa_splitk_m16n32_epilogue(
+        c, sRed, splitk_partial, splitk_locks, tile_id, slice_id, sk,
+        tid, wk, warp_n_row, gid, tid4, write_bf16_quad
+    );
 #else
     (void)x; (void)wq; (void)scales; (void)zeros; (void)bias; (void)y;
     (void)splitk_partial; (void)splitk_locks;
