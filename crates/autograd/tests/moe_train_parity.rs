@@ -320,6 +320,7 @@ fn test_cuda_zero_sync_grouped_moe_gradcheck_and_tc_parity() {
     let wd_d = det_vec(e * d * h, 104, 0.15);
     let pr_d = det_vec(n * d, 105, 0.2);
 
+    #[allow(clippy::too_many_arguments)]
     fn run_one<B: PrimBackend + TrainBackend>(
         dev: &Device<B>,
         n: usize,
