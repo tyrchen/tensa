@@ -2231,12 +2231,34 @@ TENSA_KERNEL_BOUNDS(256, 3) nvfp4_marlin_qmv_b1_relu2_bf16(
 #endif
 }
 
+TENSA_KERNEL_BOUNDS(128, 4) nvfp4_marlin_m8_tc_relu2_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* A, const uchar* Wm, const uchar* WSm, bf16_t* C, Nvfp4MatParams p
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    nvfp4_marlin_m16_tc_impl<8u, 16u, 4u, false, true>(A, Wm, WSm, nullptr, C, p, threadgroup_position_in_grid());
+#else
+    (void)A; (void)Wm; (void)WSm; (void)C; (void)p;
+#endif
+}
+
 TENSA_KERNEL_BOUNDS(128, 4) nvfp4_marlin_m8n32_tc_relu2_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* A, const uchar* Wm, const uchar* WSm, bf16_t* C, Nvfp4MatParams p
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     nvfp4_marlin_m16_tc_impl<8u, 32u, 2u, false, true>(A, Wm, WSm, nullptr, C, p, threadgroup_position_in_grid());
+#else
+    (void)A; (void)Wm; (void)WSm; (void)C; (void)p;
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) nvfp4_marlin_m16_tc_relu2_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* A, const uchar* Wm, const uchar* WSm, bf16_t* C, Nvfp4MatParams p
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    nvfp4_marlin_m16_tc_impl<16u, 16u, 4u, false, true>(A, Wm, WSm, nullptr, C, p, threadgroup_position_in_grid());
 #else
     (void)A; (void)Wm; (void)WSm; (void)C; (void)p;
 #endif

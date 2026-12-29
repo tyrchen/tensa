@@ -354,7 +354,9 @@ pub struct SharedNvfpOps<B: Backend> {
     nvfp4_marlin_64x128_tc_f32: Option<B::Kernel>,
     nvfp4_marlin_64x128_tc_bf16: Option<B::Kernel>,
     nvfp4_marlin_qmv_b1_relu2_bf16: Option<B::Kernel>,
+    nvfp4_marlin_m8_tc_relu2_bf16: Option<B::Kernel>,
     nvfp4_marlin_m8n32_tc_relu2_bf16: Option<B::Kernel>,
+    nvfp4_marlin_m16_tc_relu2_bf16: Option<B::Kernel>,
     nvfp4_marlin_m16n32_tc_relu2_bf16: Option<B::Kernel>,
     nvfp4_marlin_64x128_tc_relu2_bf16: Option<B::Kernel>,
     nvfp4_w4a4_tc_64x64_f32: Option<B::Kernel>,
@@ -532,8 +534,14 @@ impl<B: Backend> SharedNvfpOps<B> {
         let nvfp4_marlin_qmv_b1_relu2_bf16 = (is_cuda && has_matrix)
             .then(|| lib.kernel("nvfp4_marlin_qmv_b1_relu2_bf16").ok())
             .flatten();
+        let nvfp4_marlin_m8_tc_relu2_bf16 = (is_cuda && has_matrix)
+            .then(|| lib.kernel("nvfp4_marlin_m8_tc_relu2_bf16").ok())
+            .flatten();
         let nvfp4_marlin_m8n32_tc_relu2_bf16 = (is_cuda && has_matrix)
             .then(|| lib.kernel("nvfp4_marlin_m8n32_tc_relu2_bf16").ok())
+            .flatten();
+        let nvfp4_marlin_m16_tc_relu2_bf16 = (is_cuda && has_matrix)
+            .then(|| lib.kernel("nvfp4_marlin_m16_tc_relu2_bf16").ok())
             .flatten();
         let nvfp4_marlin_m16n32_tc_relu2_bf16 = (is_cuda && has_matrix)
             .then(|| lib.kernel("nvfp4_marlin_m16n32_tc_relu2_bf16").ok())
@@ -581,7 +589,9 @@ impl<B: Backend> SharedNvfpOps<B> {
             nvfp4_marlin_64x128_tc_f32,
             nvfp4_marlin_64x128_tc_bf16,
             nvfp4_marlin_qmv_b1_relu2_bf16,
+            nvfp4_marlin_m8_tc_relu2_bf16,
             nvfp4_marlin_m8n32_tc_relu2_bf16,
+            nvfp4_marlin_m16_tc_relu2_bf16,
             nvfp4_marlin_m16n32_tc_relu2_bf16,
             nvfp4_marlin_64x128_tc_relu2_bf16,
             nvfp4_w4a4_tc_64x64_f32,
@@ -1197,7 +1207,7 @@ impl<B: Backend> SharedNvfpOps<B> {
                     (128, 1, 1),
                 )
             })
-        } else if m <= 8 && w.out_dim >= 3_712 {
+        } else if m <= 8 && w.out_dim >= 4_096 {
             pick(
                 want_relu2,
                 out_f32,
@@ -1212,10 +1222,10 @@ impl<B: Backend> SharedNvfpOps<B> {
                 out_f32,
                 self.nvfp4_marlin_m8_tc_f32.as_ref(),
                 self.nvfp4_marlin_m8_tc_bf16.as_ref(),
-                None,
+                self.nvfp4_marlin_m8_tc_relu2_bf16.as_ref(),
             )
             .map(|(k, fused)| (k, fused, (w.out_dim / 16, 1, 1), (128, 1, 1)))
-        } else if w.out_dim >= 3_712 {
+        } else if w.out_dim >= 4_096 {
             pick(
                 want_relu2,
                 out_f32,
@@ -1243,7 +1253,7 @@ impl<B: Backend> SharedNvfpOps<B> {
                     out_f32,
                     self.nvfp4_marlin_m16_tc_f32.as_ref(),
                     self.nvfp4_marlin_m16_tc_bf16.as_ref(),
-                    None,
+                    self.nvfp4_marlin_m16_tc_relu2_bf16.as_ref(),
                 )
                 .ok_or_else(|| BackendError::InvalidArgs {
                     kernel: K_NAME,

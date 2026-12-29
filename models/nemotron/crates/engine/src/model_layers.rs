@@ -613,58 +613,28 @@ impl<B: Backend> NemotronEngine<B> {
                     // SharedDown) on disjoint scratch buffers across all GPU SMs.
                     enc.parallel_branch_begin()?;
                 }
-                if t >= 4 {
-                    let fp = MoeFusedRouterParams {
-                        num_tokens: t as u32,
-                        hidden_dim: d as u32,
-                        num_experts: e as u32,
-                        top_k: k as u32,
-                        n_group: self.cfg.n_group as u32,
-                        topk_group: self.cfg.topk_group as u32,
-                        has_bias: u32::from(router.e_score_correction_bias.is_some()),
-                        norm_topk_prob: u32::from(self.cfg.norm_topk_prob),
-                        route_scale: self.cfg.routed_scaling_factor,
-                        norm_eps: 1e-20,
-                        pad0: 0,
-                        pad1: 0,
-                    };
-                    self.ops.router.linear_sigmoid_bias_topk_bf16(
-                        enc,
-                        norm_bf16,
-                        router.gate_w_bf16.view(),
-                        router
-                            .e_score_correction_bias
-                            .as_ref()
-                            .map(DeviceBuffer::view),
-                        topk_idx,
-                        topk_w,
-                        fp,
-                    )?;
-                    enc.barrier()?;
-                } else {
-                    self.ops.linear_bf16(
-                        enc,
-                        norm_bf16,
-                        router.gate_w_bf16.view(),
-                        logits_bf16,
-                        t,
-                        d,
-                        e,
-                    )?;
-                    enc.barrier()?;
-                    self.ops.router.sigmoid_bias_topk_bf16(
-                        enc,
-                        logits_bf16,
-                        router
-                            .e_score_correction_bias
-                            .as_ref()
-                            .map(DeviceBuffer::view),
-                        topk_idx,
-                        topk_w,
-                        rp,
-                    )?;
-                    enc.barrier()?;
-                }
+                self.ops.linear_bf16(
+                    enc,
+                    norm_bf16,
+                    router.gate_w_bf16.view(),
+                    logits_bf16,
+                    t,
+                    d,
+                    e,
+                )?;
+                enc.barrier()?;
+                self.ops.router.sigmoid_bias_topk_bf16(
+                    enc,
+                    logits_bf16,
+                    router
+                        .e_score_correction_bias
+                        .as_ref()
+                        .map(DeviceBuffer::view),
+                    topk_idx,
+                    topk_w,
+                    rp,
+                )?;
+                enc.barrier()?;
                 if self.weights.supports_split_moe_small() {
                     self.weights.moe_routed_up_small_bf16(
                         enc, &self.ops, slot, norm_bf16, topk_idx, inter_bf16, t,
@@ -872,58 +842,28 @@ impl<B: Backend> NemotronEngine<B> {
         if has_shared {
             enc.parallel_branch_begin()?;
         }
-        if self.ops.is_cuda && t <= 16 && e <= MOE_ROUTER_MAX_EXPERTS {
-            let fp = MoeFusedRouterParams {
-                num_tokens: t as u32,
-                hidden_dim: d as u32,
-                num_experts: e as u32,
-                top_k: k as u32,
-                n_group: self.cfg.n_group as u32,
-                topk_group: self.cfg.topk_group as u32,
-                has_bias: u32::from(router.e_score_correction_bias.is_some()),
-                norm_topk_prob: u32::from(self.cfg.norm_topk_prob),
-                route_scale: self.cfg.routed_scaling_factor,
-                norm_eps: 1e-20,
-                pad0: 0,
-                pad1: 0,
-            };
-            self.ops.router.linear_sigmoid_bias_topk_bf16(
-                enc,
-                norm_bf16,
-                router.gate_w_bf16.view(),
-                router
-                    .e_score_correction_bias
-                    .as_ref()
-                    .map(DeviceBuffer::view),
-                topk_idx,
-                topk_w,
-                fp,
-            )?;
-            enc.barrier()?;
-        } else {
-            self.ops.linear_bf16(
-                enc,
-                norm_bf16,
-                router.gate_w_bf16.view(),
-                logits_bf16,
-                t,
-                d,
-                e,
-            )?;
-            enc.barrier()?;
-            self.ops.router.sigmoid_bias_topk_bf16(
-                enc,
-                logits_bf16,
-                router
-                    .e_score_correction_bias
-                    .as_ref()
-                    .map(DeviceBuffer::view),
-                topk_idx,
-                topk_w,
-                rp,
-            )?;
-            enc.barrier()?;
-        }
+        self.ops.linear_bf16(
+            enc,
+            norm_bf16,
+            router.gate_w_bf16.view(),
+            logits_bf16,
+            t,
+            d,
+            e,
+        )?;
+        enc.barrier()?;
+        self.ops.router.sigmoid_bias_topk_bf16(
+            enc,
+            logits_bf16,
+            router
+                .e_score_correction_bias
+                .as_ref()
+                .map(DeviceBuffer::view),
+            topk_idx,
+            topk_w,
+            rp,
+        )?;
+        enc.barrier()?;
         self.weights.moe_routed_w4a4_preq_a_f32(
             enc,
             &self.ops,
