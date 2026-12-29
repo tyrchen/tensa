@@ -3765,9 +3765,31 @@ TENSA_KERNEL_BOUNDS(32, 8) sdpa_fwd_causal_bf16(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 static __device__ __forceinline__ float train_fa2_exp2f(float x) {
+#if defined(TENSA_FA4_FAST_EXP2) || __CUDA_ARCH__ >= 1000
+    // FlashAttention-4 Blackwell SM100/SM120 software-emulated exp2 on FMA ALU pipes (`clade:DES-561`
+    // §2): endpoint-matched degree-3 minimax polynomial on [0, 1) with exact p(0)=1.0, p(1)=2.0,
+    // <1.1e-4 max relative error across [-126, 127].
+    if (isnan(x)) {
+        return x;
+    }
+    if (x <= -126.0f) {
+        return 0.0f;
+    }
+    if (isinf(x)) {
+        return x;
+    }
+    const float xc = fminf(x, 127.0f);
+    const float nf = floorf(xc);
+    const int n = static_cast<int>(nf);
+    const float f = xc - nf;
+    const float poly = fmaf(fmaf(fmaf(0.07826797f, f, 0.22630768f), f, 0.69542432f), f, 1.0f);
+    const float scale = __int_as_float((n + 127) << 23);
+    return scale * poly;
+#else
     float r;
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
     return r;
+#endif
 }
 
 static __device__ __forceinline__ void train_red_add_f32(float* addr, float val) {
@@ -3975,11 +3997,21 @@ static __device__ __forceinline__ void train_sdpa_fwd_causal_fa2_impl(
         m1_blk = fmaxf(m1_blk, __shfl_xor_sync(TENSA_FULL_MASK, m1_blk, 1));
         m1_blk = fmaxf(m1_blk, __shfl_xor_sync(TENSA_FULL_MASK, m1_blk, 2));
 
-        const float m0_new = fmaxf(m0, m0_blk);
-        const float m1_new = fmaxf(m1, m1_blk);
-        const float alpha0 = (m0 > -INFINITY && m0_new > -INFINITY) ? train_fa2_exp2f(m0 - m0_new) : 0.0f;
-        const float alpha1 = (m1 > -INFINITY && m1_new > -INFINITY) ? train_fa2_exp2f(m1 - m1_new) : 0.0f;
-        if (k0 > 0u && (alpha0 < 1.0f || alpha1 < 1.0f)) {
+        // FlashAttention-4 Conditional Softmax Rescaling (`clade:DES-561` §2):
+        // Skip rescaling `o_acc` and `l` whenever `m_blk <= m + FA4_RESCALE_TAU` (keeps `exp2 <=
+        // 16.0`, mathematically invariant for `O = o_acc / l` and `LSE = m * LN2 + logf(l)`).
+        constexpr float FA4_RESCALE_TAU = 4.0f;
+        const bool rescale0 =
+            (m0_blk > -INFINITY) && (m0 == -INFINITY || m0_blk > m0 + FA4_RESCALE_TAU);
+        const bool rescale1 =
+            (m1_blk > -INFINITY) && (m1 == -INFINITY || m1_blk > m1 + FA4_RESCALE_TAU);
+        const float m0_new = rescale0 ? fmaxf(m0, m0_blk) : m0;
+        const float m1_new = rescale1 ? fmaxf(m1, m1_blk) : m1;
+        const float alpha0 =
+            (rescale0 && m0 > -INFINITY && m0_new > -INFINITY) ? train_fa2_exp2f(m0 - m0_new) : 1.0f;
+        const float alpha1 =
+            (rescale1 && m1 > -INFINITY && m1_new > -INFINITY) ? train_fa2_exp2f(m1 - m1_new) : 1.0f;
+        if (k0 > 0u && ((rescale0 && alpha0 < 1.0f) || (rescale1 && alpha1 < 1.0f))) {
 #pragma unroll
             for (uint nt = 0u; nt < D_TILES; ++nt) {
                 o_acc[nt][0] *= alpha0;
@@ -3988,8 +4020,12 @@ static __device__ __forceinline__ void train_sdpa_fwd_causal_fa2_impl(
                 o_acc[nt][3] *= alpha1;
             }
         }
-        l0 *= alpha0;
-        l1 *= alpha1;
+        if (rescale0 && m0 > -INFINITY) {
+            l0 *= alpha0;
+        }
+        if (rescale1 && m1 > -INFINITY) {
+            l1 *= alpha1;
+        }
 
         uint p_frag[K_STEPS][4];
         float sum0 = 0.0f;
@@ -4276,8 +4312,12 @@ static __device__ __forceinline__ void train_sdpa_bwd_dq_fa2_impl(
             m1_blk = fmaxf(m1_blk, __shfl_xor_sync(TENSA_FULL_MASK, m1_blk, 2));
             const float m0_new = fmaxf(m0, m0_blk);
             const float m1_new = fmaxf(m1, m1_blk);
-            l0 *= (m0 > -INFINITY && m0_new > -INFINITY) ? train_fa2_exp2f(m0 - m0_new) : 0.0f;
-            l1 *= (m1 > -INFINITY && m1_new > -INFINITY) ? train_fa2_exp2f(m1 - m1_new) : 0.0f;
+            l0 *= (m0 > -INFINITY && m0_new > m0)
+                      ? train_fa2_exp2f(m0 - m0_new)
+                      : ((m0 > -INFINITY) ? 1.0f : 0.0f);
+            l1 *= (m1 > -INFINITY && m1_new > m1)
+                      ? train_fa2_exp2f(m1 - m1_new)
+                      : ((m1 > -INFINITY) ? 1.0f : 0.0f);
             float sum0 = 0.0f;
             float sum1 = 0.0f;
 #pragma unroll

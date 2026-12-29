@@ -138,9 +138,11 @@ pub use eval_harness::{
     export_failed_cases_to_curriculum, load_task_eval_cases_jsonl,
 };
 pub use full::{
-    CausalFullConfig, CausalFullTrainer, ChunkedDistillConfig, DeviceTeacherTopK, DistillStepStats,
-    EmbeddedSpan, EmbeddedSpanBackwardOutput, FullWeightSnapshot, TeacherForwardScratch,
+    BlockPrecisionMode, BlockQuantStats, CausalFullConfig, CausalFullTrainer, ChunkedDistillConfig,
+    DeviceTeacherTopK, DistillStepStats, EmbeddedSpan, EmbeddedSpanBackwardOutput,
+    FullWeightSnapshot, MXFP8_BLOCK_SIZE, NVFP4_BLOCK_SIZE, TeacherForwardScratch,
     extract_teacher_topk_from_model_1mib, extract_teacher_topk_with_scratch_1mib,
+    quantize_dequantize_mxfp8_block32, quantize_dequantize_nvfp4_block16,
 };
 pub use gemma4_train::{
     Gemma4DecoderLayer, Gemma4TrainConfig, Gemma4TrainModel, Gemma4VisionTrainConfig,

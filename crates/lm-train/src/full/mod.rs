@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 mod backward;
+mod block_quant;
 mod distill;
 mod export;
 mod multimodal;
@@ -20,6 +21,10 @@ mod state;
 
 use std::collections::BTreeMap;
 
+pub use block_quant::{
+    BlockPrecisionMode, BlockQuantStats, MXFP8_BLOCK_SIZE, NVFP4_BLOCK_SIZE,
+    quantize_dequantize_mxfp8_block32, quantize_dequantize_nvfp4_block16,
+};
 pub use distill::{
     ChunkedDistillConfig, DeviceTeacherTopK, DistillStepStats, TeacherForwardScratch,
     extract_teacher_topk_from_model_1mib, extract_teacher_topk_with_scratch_1mib,

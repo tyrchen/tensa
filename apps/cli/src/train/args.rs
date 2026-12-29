@@ -808,6 +808,12 @@ pub struct TrainFullArgs {
     /// Global L2 gradient clipping threshold (`<= 0` disables).
     #[arg(long, default_value_t = 1.0)]
     pub grad_clip: f32,
+    /// Blackwell microscaling precision mode (`bf16`, `mxfp8`, or `nvfp4`).
+    #[arg(long, default_value = "bf16")]
+    pub precision: String,
+    /// Enable deterministic stochastic rounding for `nvfp4` block-16 STE projections.
+    #[arg(long)]
+    pub stochastic_rounding: bool,
     /// Optional cap on loaded training examples (`0` = all).
     #[arg(long, default_value_t = 0)]
     pub max_examples: usize,

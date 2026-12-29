@@ -450,3 +450,56 @@ fn test_wave3_preflight_probe_with_lr_finder_restores_exact_weights() {
     }
     assert_eq!(opt_before, opt_after, "probe leaked AdamW moment drift");
 }
+
+#[test]
+fn test_wave4_mxfp8_and_nvfp4_full_training_converges_on_cpu() {
+    use tensa_lm_train::{BlockPrecisionMode, CausalFullConfig, CausalFullTrainer};
+
+    let dev = Arc::new(CpuContext::open().expect("open CPU backend"));
+    let example = CausalExample {
+        input_ids: vec![1, 7, 11, 22, 33, 44],
+        targets: vec![CCE_IGNORE_INDEX, CCE_IGNORE_INDEX, 22, 33, 44, 2],
+    };
+
+    for (mode, stochastic) in [
+        (BlockPrecisionMode::MxFp8, false),
+        (BlockPrecisionMode::NvFp4, true),
+    ] {
+        let model = Arc::try_unwrap(build_synthetic_qwen3_cpu(&dev, BaseQuantMode::Bf16, 404))
+            .ok()
+            .expect("unique arc");
+        let cfg = CausalFullConfig {
+            precision_mode: mode,
+            stochastic_rounding: stochastic,
+            cce_chunk_s: 4,
+            cce_chunk_v: 32,
+            ..CausalFullConfig::default()
+        };
+        let mut trainer = CausalFullTrainer::new(model, cfg).expect("full trainer");
+        let mut losses = Vec::new();
+        for _ in 0..8 {
+            let bq = trainer
+                .apply_block_precision_weights()
+                .expect("apply block precision");
+            assert!(
+                bq.tensors_quantized > 0,
+                "expected 2D linear layers to be quantized under {mode:?}"
+            );
+            assert!(
+                bq.tensors_skipped > 0,
+                "expected 1D norms/embeddings to be preserved in BF16 under {mode:?}"
+            );
+            trainer.zero_grad().expect("zero grad");
+            let st = trainer
+                .forward_backward_sft_batch(&[&example], 1.0)
+                .expect("fwd bwd");
+            losses.push(st[0].mean_nll);
+            let opt = trainer.optim_step(2e-2).expect("optim step");
+            assert!(opt.grad_norm.is_finite());
+        }
+        assert!(
+            losses[7] < losses[0] * 0.6,
+            "{mode:?} full training failed to converge: {losses:?}"
+        );
+    }
+}
