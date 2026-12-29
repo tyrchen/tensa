@@ -263,7 +263,7 @@ fn verify_phase0_zero_sync_and_core_contracts<B: PrimBackend>(dev: &Device<B>) -
         // Discarded KV cache wakes zero-initialized.
         let mut kv_after = [0xFF_u8; 64];
         backend.read_device_bytes_at(
-            pool.get("kv_cache").expect("kv restored"),
+            pool.get("kv_cache").ok_or("kv restored")?,
             0,
             &mut kv_after,
         )?;
@@ -281,7 +281,7 @@ fn verify_phase0_zero_sync_and_core_contracts<B: PrimBackend>(dev: &Device<B>) -
         assert_eq!(pool.offloaded_host_bytes(), 0);
         let mut w_after = [0_u8; 32];
         backend.read_device_bytes_at(
-            pool.get("weights").expect("weights restored"),
+            pool.get("weights").ok_or("weights restored")?,
             0,
             &mut w_after,
         )?;

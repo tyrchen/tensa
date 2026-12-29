@@ -1307,7 +1307,7 @@ mod tests {
         let cfg = tiny_cfg(Some(4));
         let model = BidirectionalRerankerModel::new(&dev, cfg.clone()).expect("model");
 
-        let recs = vec![
+        let recs = [
             RerankerGroupRecord {
                 context: "math".to_owned(),
                 query: "2+2".to_owned(),
