@@ -19,6 +19,7 @@ pub(super) enum SlotPhase {
     },
     Decoding {
         pending_tokens: VecDeque<u32>,
+        first_tok_emitted: bool,
         decode_start: Instant,
         ttft_ms: f64,
         drafter: NgramSpecDrafter,
@@ -70,6 +71,7 @@ impl ActiveSlot {
         pending_tokens.push_back(first_tok);
         self.phase = SlotPhase::Decoding {
             pending_tokens,
+            first_tok_emitted: false,
             decode_start: Instant::now(),
             ttft_ms,
             drafter: NgramSpecDrafter::default(),
@@ -78,6 +80,27 @@ impl ActiveSlot {
             pure_greedy,
             gpu_topk_k,
         };
+    }
+
+    /// Transitions into decoding and immediately flushes `first_tok` to the SSE channel so
+    /// streaming clients receive TTFT without waiting for sibling prefill waves. Returns
+    /// `Ok(Some(reason))` if `first_tok` itself terminates generation (EOS / `max_tokens == 1`).
+    pub(super) fn transition_to_decoding_and_flush(
+        &mut self,
+        first_tok: u32,
+        eos_ids: &[u32],
+    ) -> Result<Option<FinishReason>, NemotronError> {
+        self.transition_to_decoding(first_tok);
+        let outcome = self.consume_token(first_tok, eos_ids)?;
+        if outcome.is_none()
+            && let SlotPhase::Decoding {
+                ref mut first_tok_emitted,
+                ..
+            } = self.phase
+        {
+            *first_tok_emitted = true;
+        }
+        Ok(outcome)
     }
 
     fn emit_chunk(&mut self, chunk: &str) {

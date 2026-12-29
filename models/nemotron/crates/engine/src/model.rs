@@ -86,50 +86,16 @@ impl<B: Backend> NemotronEngine<B> {
             weights,
             scratch,
         };
-        // Pre-warm `cuBLASLt` BF16 handle + actual model shape cubins once at load time on CUDA so
-        // first-request `long_cold` and `B=4/8/16` incur ZERO lazy cubin JIT stalls (notably
-        // eliminating the 8 ms cold load on router `(m, n=128, k=2688)` and 3 ms on `o_proj`).
+        // Pre-warm `cuBLASLt` BF16 handle + fixed bucket `lm_head` shapes (`m in [2, 4, 8, 16]`)
+        // once at load time on CUDA so serving-time `B=4/8/16` incurs ZERO lazy cubin JIT stalls.
+        // Variable-length prefill projections (`n < 16384`) run on zero-cold-start NVRTC TC
+        // kernels.
         if engine.ops.is_cuda() && engine.scratch.max_chunk >= 16 && engine.cfg.hidden_size >= 64 {
             let d = engine.cfg.hidden_size;
-            let q_dim = engine.cfg.num_attention_heads * engine.cfg.head_dim;
-            let kv_dim = engine.cfg.num_key_value_heads * engine.cfg.head_dim;
-            let in_stride = engine.cfg.mamba_in_proj_dim();
             let v = engine.cfg.vocab_size;
-            let e = engine.cfg.n_routed_experts;
-            let shapes = [(e, d), (kv_dim, d), (q_dim, d), (d, q_dim), (in_stride, d)];
-            let m_lg = engine.scratch.max_chunk.min(2484);
             if let Ok(mut enc) = engine.begin_exec_batch() {
-                for &m_w in &[4usize, 8, 16, 25, 256, m_lg] {
-                    if m_w > engine.scratch.max_chunk {
-                        continue;
-                    }
-                    for &(n_w, k_w) in &shapes {
-                        if n_w == 0 || k_w == 0 {
-                            continue;
-                        }
-                        if m_w < 17 && n_w < 2048 {
-                            continue;
-                        }
-                        let x_bytes = m_w.saturating_mul(k_w).saturating_mul(2);
-                        let w_bytes = n_w.saturating_mul(k_w).saturating_mul(2);
-                        let y_bytes = m_w.saturating_mul(n_w).saturating_mul(2);
-                        if engine.scratch.attn_q_bf16.len_bytes() >= x_bytes
-                            && engine.scratch.moe_partial_out_f32.len_bytes() >= w_bytes
-                            && engine.scratch.mamba_in_proj_bf16.len_bytes() >= y_bytes
-                        {
-                            let _ = engine.ops.linear_bf16(
-                                &mut enc,
-                                engine.scratch.attn_q_bf16.slice(0, x_bytes)?,
-                                engine.scratch.moe_partial_out_f32.slice(0, w_bytes)?,
-                                engine.scratch.mamba_in_proj_bf16.slice(0, y_bytes)?,
-                                m_w,
-                                k_w,
-                                n_w,
-                            );
-                            let _ = enc.barrier();
-                        }
-                    }
-                    if m_w <= 16
+                for &m_w in &[4usize, 8, 16] {
+                    if m_w <= engine.scratch.max_chunk
                         && engine.scratch.norm_bf16.len_bytes() >= m_w * d * 2
                         && engine.scratch.logits_bf16.len_bytes() >= m_w * v * 2
                     {
@@ -316,6 +282,162 @@ impl<B: Backend> NemotronEngine<B> {
         Self::commit_cache_after_batch(tokens, cache);
         let _ = prefix_cache.publish_mid_pass_snapshot(&full_prefix, target);
         self.read_validated_logits()
+    }
+
+    /// Runs a single-chunk prefill over `tokens` (with optional chunk-aligned mid-pass prefix
+    /// snapshot at `snap_rel`) and executes GPU `lm_head_argmax` (`4 B` D2H when `pure_greedy`)
+    /// or GPU `lm_head + bf16_logits_topk_f32` (`8 * k` B D2H) directly inside the same GPU
+    /// command batch, avoiding 524 KiB FP32 logits D2H and 131K-vocab CPU scanning on prefill TTFT.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation, context-overflow, numerical, or GPU errors.
+    pub fn forward_last_topk(
+        &mut self,
+        tokens: &[u32],
+        cache: &mut NemotronCache<B>,
+        top_k: usize,
+        pure_greedy: bool,
+        mid_snap: Option<(usize, &mut NemotronPrefixCache<B>)>,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
+        self.validate_tokens_and_budget(tokens, cache)?;
+        let chunk_sz = self.scratch.max_chunk;
+        if tokens.len() > chunk_sz {
+            let split = tokens.len() - chunk_sz;
+            self.prefill_chunk_no_logits(&tokens[..split], cache)?;
+            return self.forward_last_topk(&tokens[split..], cache, top_k, pure_greedy, None);
+        }
+
+        let mut prepared_mid = None;
+        if let Some((snap_rel, prefix_cache)) = mid_snap {
+            let chunk_q = self
+                .cfg
+                .chunk_size
+                .clamp(1, tensa_ops::MAMBA2_MAX_CHUNK_SIZE);
+            let keep = self.cfg.conv_kernel.saturating_sub(1);
+            let can_single_pass = snap_rel > 0
+                && snap_rel < tokens.len()
+                && snap_rel >= keep
+                && snap_rel.is_multiple_of(chunk_q);
+            if can_single_pass {
+                let mut full_prefix = Vec::with_capacity(cache.seq_len() + snap_rel);
+                full_prefix.extend_from_slice(cache.committed_tokens());
+                full_prefix.extend_from_slice(&tokens[..snap_rel]);
+                if let Some(target) = prefix_cache.prepare_mid_pass_snapshot(
+                    self.dev.as_ref(),
+                    cache,
+                    &full_prefix,
+                )? {
+                    prepared_mid = Some((snap_rel, full_prefix, target, prefix_cache));
+                }
+            } else if snap_rel > 0 && snap_rel < tokens.len() {
+                self.prefill_chunk_no_logits(&tokens[..snap_rel], cache)?;
+                let _ = prefix_cache.capture_gpu(self.dev.as_ref(), &self.ops.mamba2, cache);
+                return self.forward_last_topk(
+                    &tokens[snap_rel..],
+                    cache,
+                    top_k,
+                    pure_greedy,
+                    None,
+                );
+            }
+        }
+
+        self.dev
+            .write_device_slice(&mut self.scratch.token_ids_host, tokens)?;
+        let mut enc = self.begin_exec_batch()?;
+        if let Some((snap_rel, _, ref target, _)) = prepared_mid {
+            self.encode_backbone_with_mid_snapshot(
+                &mut enc,
+                tokens.len(),
+                cache,
+                snap_rel,
+                target,
+            )?;
+        } else {
+            self.encode_backbone(&mut enc, tokens.len(), cache)?;
+        }
+
+        let d = self.cfg.hidden_size;
+        let v = self.cfg.vocab_size;
+        let last_off = (tokens.len() - 1) * d * 2;
+        let last_norm = self.scratch.norm_bf16.slice(last_off, d * 2)?;
+
+        let used_fused_argmax = if pure_greedy {
+            self.weights.lm_head_argmax_u32(
+                &mut enc,
+                &self.ops,
+                last_norm,
+                self.scratch.argmax_partial_vals.view(),
+                self.scratch.argmax_partial_idxs.view(),
+                self.scratch.argmax_out_host.view(),
+            )?
+        } else {
+            false
+        };
+
+        let k_eff = top_k.clamp(1, tensa_ops::LOGITS_TOPK_MAX_K).min(v);
+        if !used_fused_argmax {
+            let logits_v = self.scratch.logits_bf16.slice(0, v * 2)?;
+            self.weights
+                .lm_head_bf16(&mut enc, &self.ops, last_norm, logits_v, 1)?;
+        }
+        if let Some((_, _, ref target, _)) = prepared_mid {
+            target.encode_attn_kv_copy(&mut enc, &self.ops.mamba2, cache)?;
+        }
+        if !used_fused_argmax {
+            enc.barrier()?;
+            let logits_v = self.scratch.logits_bf16.slice(0, v * 2)?;
+            let num_chunks = v.div_ceil(tensa_ops::LOGITS_TOPK_CHUNK_SIZE);
+            self.ops.router.bf16_logits_topk_f32(
+                &mut enc,
+                logits_v,
+                self.scratch
+                    .topk_partial_vals
+                    .slice(0, num_chunks * k_eff * 4)?,
+                self.scratch
+                    .topk_partial_idxs
+                    .slice(0, num_chunks * k_eff * 4)?,
+                self.scratch.topk_out_vals_host.slice(0, k_eff * 4)?,
+                self.scratch.topk_out_idxs_host.slice(0, k_eff * 4)?,
+                1,
+                v,
+                k_eff,
+            )?;
+        }
+        enc.commit_and_wait()?;
+        Self::commit_cache_after_batch(tokens, cache);
+        if let Some((_, full_prefix, target, prefix_cache)) = prepared_mid {
+            let _ = prefix_cache.publish_mid_pass_snapshot(&full_prefix, target);
+        }
+
+        if used_fused_argmax {
+            let best = self.scratch.argmax_out_host.read_scalar::<u32>(0)?;
+            if (best as usize) >= v {
+                return Err(NemotronError::Numerical(format!(
+                    "prefill fused GPU argmax produced out-of-range token {best}"
+                )));
+            }
+            return Ok((vec![best], vec![0.0]));
+        }
+
+        let mut vals = vec![0.0f32; k_eff];
+        let mut ids = vec![0u32; k_eff];
+        self.scratch.topk_out_vals_host.read_into(&mut vals)?;
+        self.scratch.topk_out_idxs_host.read_into(&mut ids)?;
+        for (&id, &val) in ids.iter().zip(vals.iter()) {
+            if !val.is_finite() {
+                return Err(NemotronError::Numerical(
+                    "non-finite logit produced during prefill top-k".to_owned(),
+                ));
+            }
+            if (id as usize) >= v {
+                return Err(NemotronError::Numerical(format!(
+                    "prefill GPU top-k produced out-of-range token {id}"
+                )));
+            }
+        }
+        Ok((ids, vals))
     }
 
     /// Runs a prefill chunk updating `cache` without computing LM-head logits (for intermediate

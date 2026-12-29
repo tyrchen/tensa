@@ -1158,46 +1158,32 @@ __device__ __forceinline__ uint tensa_marlin_sc2_to_bf16x2(uint s_hi_bytes) {
 
 // Dequantizes 8 Marlin-packed E2M1 weights (`q`: 4 pairs at `[31:28,15:12]` shifting `<< 4`)
 // scaled by `sc_bf01` (`bf16x2(s0*2^104, s1*2^104)`) directly into `b_k0[2]` & `b_k1[2]` (`bf16x2`):
-//   - SM90+: native `mul.rn.bf16x2` (17 single-cycle ops total / 8 weights)
-//   - SM80:  zero-XU bit-exact PRMT (`__byte_perm(..., 0x7632)`): E2M1 (1 mantissa bit) x UE4M3
-//            (3 mantissa bits) has <= 5 mantissa bits (< BF16's 7), so FP32 bits [15:0] are
-//            mathematically guaranteed 0x0000 — eliminates all 8-cycle XU `cvt.rn.bf16x2.f32`!
+//   - SM90+: native `mul.rn.bf16x2` (18 single-cycle ops total / 8 weights)
+//   - SM80:  native `fma.rn.bf16x2 d, r, sc, 0` (exact vLLM Marlin `__hmul2` lowering on Ampere,
+//            IEEE subnormal-preserving — cuts dequant from 38 -> 18 ops for full TC saturation!)
 __device__ __forceinline__ void tensa_marlin_dequant8_bf16(
     uint q,
     uint sc_bf01,
     uint (&b_k0)[2],
     uint (&b_k1)[2]
 ) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     const uint sc0 = __byte_perm(sc_bf01, sc_bf01, 0x1010);
     const uint sc1 = __byte_perm(sc_bf01, sc_bf01, 0x3232);
     const uint r0 = (q & 0x80008000u) | ((q & 0x70007000u) >> 6); q <<= 4;
     const uint r1 = (q & 0x80008000u) | ((q & 0x70007000u) >> 6); q <<= 4;
     const uint r2 = (q & 0x80008000u) | ((q & 0x70007000u) >> 6); q <<= 4;
     const uint r3 = (q & 0x80008000u) | ((q & 0x70007000u) >> 6);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(b_k0[0]) : "r"(r0), "r"(sc0));
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(b_k0[1]) : "r"(r1), "r"(sc0));
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(b_k1[0]) : "r"(r2), "r"(sc1));
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(b_k1[1]) : "r"(r3), "r"(sc1));
 #else
-    const float s0 = __uint_as_float(sc_bf01 << 16);
-    const float s1 = __uint_as_float(sc_bf01 & 0xFFFF0000u);
-    const uint r0 = (q & 0x80008000u) | ((q & 0x70007000u) >> 6); q <<= 4;
-    const uint r1 = (q & 0x80008000u) | ((q & 0x70007000u) >> 6); q <<= 4;
-    const uint r2 = (q & 0x80008000u) | ((q & 0x70007000u) >> 6); q <<= 4;
-    const uint r3 = (q & 0x80008000u) | ((q & 0x70007000u) >> 6);
-    b_k0[0] = __byte_perm(
-        __float_as_uint(__uint_as_float(r0 << 16) * s0),
-        __float_as_uint(__uint_as_float(r0 & 0xFFFF0000u) * s0), 0x7632);
-    b_k0[1] = __byte_perm(
-        __float_as_uint(__uint_as_float(r1 << 16) * s0),
-        __float_as_uint(__uint_as_float(r1 & 0xFFFF0000u) * s0), 0x7632);
-    b_k1[0] = __byte_perm(
-        __float_as_uint(__uint_as_float(r2 << 16) * s1),
-        __float_as_uint(__uint_as_float(r2 & 0xFFFF0000u) * s1), 0x7632);
-    b_k1[1] = __byte_perm(
-        __float_as_uint(__uint_as_float(r3 << 16) * s1),
-        __float_as_uint(__uint_as_float(r3 & 0xFFFF0000u) * s1), 0x7632);
+    const uint zero = 0u;
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(b_k0[0]) : "r"(r0), "r"(sc0), "r"(zero));
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(b_k0[1]) : "r"(r1), "r"(sc0), "r"(zero));
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(b_k1[0]) : "r"(r2), "r"(sc1), "r"(zero));
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(b_k1[1]) : "r"(r3), "r"(sc1), "r"(zero));
 #endif
 }
 

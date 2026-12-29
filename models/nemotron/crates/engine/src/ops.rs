@@ -202,14 +202,15 @@ impl<B: Backend> NemotronOps<B> {
         let n_u = to_u32("linear_bf16.n", n)?;
         let has_bias = 0u32;
 
-        // Pre-warmed `cuBLASLt` BF16 Tensor Core fast path on CUDA:
-        // - Prefill (`m >= 17`) runs at 800+ TFLOP/s on Blackwell SM120.
-        // - Batched decode ultra-wide matrices (`m >= 4 && n >= 16384`, e.g. `lm_head` N=131072)
-        //   run at 1.45+ TB/s GDDR7 bandwidth, while skinny decode matrices (`n <= 10304`) stay on
-        //   our native 188-SM `bf16_gemv_smallm` / 3-stage `bf16_gemm_m16_tc` kernels with zero
-        //   `cuBLASLt` child-graph overhead.
+        // Pre-warmed `cuBLASLt` BF16 Tensor Core fast path on CUDA ONLY for ultra-wide fixed-bucket
+        // matrices (`m >= 4 && n >= 16384`, e.g. `lm_head` N=131072 pre-warmed at startup).
+        // Variable-length prefill projections (`n < 16384`) run directly on our zero-cold-start
+        // NVRTC Tensor Core kernels (`bf16_gemm_nax` 128x128x32 3-stage `cp.async` + `bf16_gemm`
+        // 32x64x32), eliminating 58-81 ms `cuBLASLt` lazy cubin JIT + heuristic stalls on every
+        // first-seen prompt length!
         if self.is_cuda
-            && (m >= 17 || (m >= 4 && n >= 16_384))
+            && m >= 4
+            && n >= 16_384
             && enc.try_encode_gemm(
                 B::reborrow(x_bf16),
                 B::reborrow(w_bf16),

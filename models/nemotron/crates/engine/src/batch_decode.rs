@@ -34,7 +34,7 @@ pub const MAX_BATCH_DECODE: usize = MAX_BATCH_DECODE_TOKENS;
 #[derive(Debug)]
 pub struct PendingBatchDecode<B: Backend> {
     pending: <B::Batch as CommandList>::Pending,
-    batch_size: usize,
+    active_count: usize,
     k_eff: usize,
     inplace_conv: bool,
 }
@@ -82,10 +82,36 @@ impl<B: Backend> NemotronEngine<B> {
         caches: &[&mut NemotronCache<B>],
         top_k: usize,
     ) -> Result<PendingBatchDecode<B>> {
+        self.submit_decode_batch_topk_padded_async(tokens, caches, tokens.len(), top_k)
+    }
+
+    /// Bucket-padded variant of [`Self::submit_decode_batch_topk_async`] executing at fixed CUDA
+    /// Graph bucket size `b_pad = tokens.len()` (`2 <= b_pad <= MAX_BATCH_DECODE`) while treating
+    /// only `0..active_count` as live requests (`active_count..b_pad` are disjoint idle caches
+    /// whose dummy positions are never committed or validated).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NemotronError::InvalidArgument`] on invalid geometry,
+    /// [`NemotronError::ContextExceeded`] if any live slot exceeds `max_context`, or backend
+    /// encoding errors.
+    pub fn submit_decode_batch_topk_padded_async(
+        &mut self,
+        tokens: &[u32],
+        caches: &[&mut NemotronCache<B>],
+        active_count: usize,
+        top_k: usize,
+    ) -> Result<PendingBatchDecode<B>> {
         let b = tokens.len();
-        if b < 2 || b != caches.len() || b > MAX_BATCH_DECODE || b > self.scratch.max_chunk {
+        if b < 2
+            || b != caches.len()
+            || active_count > b
+            || b > MAX_BATCH_DECODE
+            || b > self.scratch.max_chunk
+        {
             return Err(NemotronError::InvalidArgument(format!(
-                "invalid async batch decode size: tokens={b}, caches={}, max={}",
+                "invalid async batch decode size: tokens={b}, caches={}, active={active_count}, \
+                 max={}",
                 caches.len(),
                 MAX_BATCH_DECODE.min(self.scratch.max_chunk)
             )));
@@ -94,10 +120,15 @@ impl<B: Backend> NemotronEngine<B> {
         let mut start_positions = [0u32; MAX_BATCH_DECODE_TOKENS];
         let mut kv_lens = [0u32; MAX_BATCH_DECODE_TOKENS];
         for (i, (&tok, cache)) in tokens.iter().zip(caches.iter()).enumerate() {
-            self.validate_tokens_and_budget(&[tok], cache)?;
-            let sp = cache.seq_len() as u32;
-            start_positions[i] = sp;
-            kv_lens[i] = sp + 1;
+            if i < active_count {
+                self.validate_tokens_and_budget(&[tok], cache)?;
+                let sp = cache.seq_len() as u32;
+                start_positions[i] = sp;
+                kv_lens[i] = sp + 1;
+            } else {
+                start_positions[i] = 0;
+                kv_lens[i] = 1;
+            }
         }
 
         let k_eff = top_k
@@ -139,14 +170,14 @@ impl<B: Backend> NemotronEngine<B> {
         let pending = enc.commit_async();
         Ok(PendingBatchDecode {
             pending,
-            batch_size: b,
+            active_count,
             k_eff,
             inplace_conv,
         })
     }
 
-    /// Waits for an in-flight [`PendingBatchDecode`], commits every slot's hybrid cache, and
-    /// reads/validates the flattened `(ids, vals)` Top-K outputs.
+    /// Waits for an in-flight [`PendingBatchDecode`], commits every live slot's hybrid cache, and
+    /// reads/validates the flattened `(ids, vals)` Top-K outputs for `0..active_count`.
     ///
     /// # Errors
     ///
@@ -159,21 +190,24 @@ impl<B: Backend> NemotronEngine<B> {
     ) -> Result<(Vec<u32>, Vec<f32>)> {
         let PendingBatchDecode {
             pending,
-            batch_size: b,
+            active_count: b,
             k_eff,
             inplace_conv,
         } = pending;
         pending.wait()?;
 
-        if b != tokens.len() || b != caches.len() {
+        if b == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        if tokens.len() < b || caches.len() < b {
             return Err(NemotronError::InvalidArgument(format!(
-                "finish_decode_batch_topk size mismatch: pending={b}, tokens={}, caches={}",
+                "finish_decode_batch_topk size mismatch: active={b}, tokens={}, caches={}",
                 tokens.len(),
                 caches.len()
             )));
         }
 
-        for (&tok, cache) in tokens.iter().zip(caches.iter_mut()) {
+        for (&tok, cache) in tokens[..b].iter().zip(caches[..b].iter_mut()) {
             if inplace_conv {
                 cache.commit_tokens(&[tok]);
             } else {
