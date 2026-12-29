@@ -18,7 +18,9 @@ pub mod moe;
 pub mod norm_seq;
 pub mod pool_grid;
 pub mod qat;
+pub mod seq_loss;
 pub mod variable;
+pub mod vq4d_qat;
 
 pub use adaln::{adaln_modulate, gate_residual_add, mish, rope_interleaved_bshd, sdpa_bshd};
 pub use amp::{autocast_compute_dtype, autocast_var, cached_autocast_tensor, clear_autocast_cache};
@@ -53,5 +55,12 @@ pub use norm_seq::{
     spectral_norm, stft_diff, swiglu, weight_norm,
 };
 pub use qat::{FusedGroupQatSteFn, fake_quantize_group_ste, fake_quantize_ste};
-pub use tensa_ops::{QatScheme, TrainBackend};
+pub use seq_loss::{
+    CtcLossConfig, FusedCtcLossFn, FusedTdtLossFn, SeqLossReduction, TdtLossConfig, ctc_loss,
+    tdt_loss,
+};
+pub use tensa_ops::{
+    CtcLossParams, QatScheme, SharedSeqLossOps, TdtLossParams, TrainBackend, Vq4dQatParams,
+};
 pub use variable::{GradHook, GradNode, VarId, Variable, grad, unbroadcast_var};
+pub use vq4d_qat::{FusedVq4dQatFn, Vq4dQatConfig, fake_quantize_vq4d_ste};

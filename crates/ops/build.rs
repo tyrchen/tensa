@@ -39,6 +39,7 @@ fn main() {
     if train {
         include_files.push("train_bf16.metal".to_owned());
         include_files.push("qat_ste.metal".to_owned());
+        include_files.push("seq_loss.metal".to_owned());
         include_files.push("optim_fused.metal".to_owned());
         include_files.push("distill_kl.metal".to_owned());
         include_files.push("moe_train.metal".to_owned());

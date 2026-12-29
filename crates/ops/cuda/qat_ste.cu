@@ -776,3 +776,207 @@ TENSA_KERNEL_BOUNDS(256, 4) nvfp4_block16_project_f32_to_bf16(
         }
     }
 }
+
+// ===========================================================================
+// 4D Vector Quantization & Residual Vector Quantization (4D-VQ / 4D-RVQ) STE QAT
+// Shared-memory float4 codebook caching + zero-atomic deterministic codebook backward.
+// ===========================================================================
+
+struct Vq4dQatParams {
+    uint rows;
+    uint cols;
+    uint group_size;
+    uint k1;
+    uint k2;
+    uint zero_centroid;
+    uint _pad0;
+    uint _pad1;
+};
+
+TENSA_KERNEL_BOUNDS(256, 4) vq4d_ste_fwd_f32(
+    TENSA_GRID_PARAM,
+    const float4* __restrict__ w,
+    const float4* __restrict__ c1,
+    const float4* __restrict__ c2,
+    float4* __restrict__ w_q,
+    float* __restrict__ scales,
+    uint* __restrict__ idx1,
+    uint* __restrict__ idx2,
+    const Vq4dQatParams p
+) {
+    const uint g = threadgroup_position_in_grid().x;
+    const uint tid = thread_index_in_threadgroup();
+    const uint sg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+
+    const uint eff_gs = (p.group_size == 0u) ? p.cols : p.group_size;
+    const uint groups_per_row = p.cols / eff_gs;
+    const uint num_groups = p.rows * groups_per_row;
+    if (g >= num_groups) return;
+
+    const uint vecs_per_group = eff_gs >> 2;
+    const ulong group_vec_base = static_cast<ulong>(g) * vecs_per_group;
+
+    __shared__ float4 sh_c1[256];
+    __shared__ float4 sh_c2[256];
+    __shared__ float sh_warp[8];
+
+    if (tid < p.k1) {
+        sh_c1[tid] = (p.zero_centroid != 0u && tid == 0u)
+            ? make_float4(0.0f, 0.0f, 0.0f, 0.0f)
+            : __ldg(c1 + tid);
+    }
+    if (tid < p.k2) {
+        sh_c2[tid] = (p.zero_centroid != 0u && tid == 0u)
+            ? make_float4(0.0f, 0.0f, 0.0f, 0.0f)
+            : __ldg(c2 + tid);
+    }
+
+    float local_amax = 0.0f;
+    for (uint v = tid; v < vecs_per_group; v += 256u) {
+        const float4 x = __ldg(w + group_vec_base + v);
+        local_amax = fmaxf(
+            local_amax,
+            fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w)))
+        );
+    }
+    const float w_max = simd_max_f32(local_amax);
+    if (lane == 0u) sh_warp[sg] = w_max;
+    __syncthreads();
+    if (sg == 0u) {
+        float gm = (lane < 8u) ? sh_warp[lane] : 0.0f;
+        gm = fmaxf(gm, __shfl_xor_sync(TENSA_FULL_MASK, gm, 4));
+        gm = fmaxf(gm, __shfl_xor_sync(TENSA_FULL_MASK, gm, 2));
+        gm = fmaxf(gm, __shfl_xor_sync(TENSA_FULL_MASK, gm, 1));
+        if (lane == 0u) sh_warp[0] = fmaxf(gm, 1e-7f);
+    }
+    __syncthreads();
+
+    const float scale = sh_warp[0];
+    const float inv_scale = 1.0f / scale;
+    if (tid == 0u) {
+        scales[g] = scale;
+    }
+
+    for (uint v = tid; v < vecs_per_group; v += 256u) {
+        const float4 raw = __ldg(w + group_vec_base + v);
+        const float4 wn = make_float4(
+            raw.x * inv_scale, raw.y * inv_scale, raw.z * inv_scale, raw.w * inv_scale
+        );
+        uint best_k = 0u;
+        float best_d = INFINITY;
+        for (uint k = 0u; k < p.k1; ++k) {
+            const float4 ck = sh_c1[k];
+            const float d0 = wn.x - ck.x;
+            const float d1 = wn.y - ck.y;
+            const float d2 = wn.z - ck.z;
+            const float d3 = wn.w - ck.w;
+            const float dist = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+            if (dist < best_d) {
+                best_d = dist;
+                best_k = k;
+            }
+        }
+        idx1[group_vec_base + v] = best_k;
+        float4 q = sh_c1[best_k];
+
+        if (p.k2 > 0u) {
+            const float4 res = make_float4(wn.x - q.x, wn.y - q.y, wn.z - q.z, wn.w - q.w);
+            uint best_j = 0u;
+            float best_d2 = INFINITY;
+            for (uint j = 0u; j < p.k2; ++j) {
+                const float4 cj = sh_c2[j];
+                const float d0 = res.x - cj.x;
+                const float d1 = res.y - cj.y;
+                const float d2 = res.z - cj.z;
+                const float d3 = res.w - cj.w;
+                const float dist = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+                if (dist < best_d2) {
+                    best_d2 = dist;
+                    best_j = j;
+                }
+            }
+            idx2[group_vec_base + v] = best_j;
+            const float4 c2v = sh_c2[best_j];
+            q.x += c2v.x;
+            q.y += c2v.y;
+            q.z += c2v.z;
+            q.w += c2v.w;
+        }
+        w_q[group_vec_base + v] = make_float4(q.x * scale, q.y * scale, q.z * scale, q.w * scale);
+    }
+}
+
+TENSA_KERNEL_BOUNDS(256, 4) vq4d_ste_bwd_codebook_f32(
+    TENSA_GRID_PARAM,
+    const float4* __restrict__ dy,
+    const float* __restrict__ scales,
+    const uint* __restrict__ idx1,
+    const uint* __restrict__ idx2,
+    float4* __restrict__ dc1,
+    float4* __restrict__ dc2,
+    const Vq4dQatParams p
+) {
+    const uint tg_id = threadgroup_position_in_grid().x;
+    const uint tid = thread_index_in_threadgroup();
+    const uint sg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+
+    const bool is_stage2 = (tg_id >= p.k1);
+    const uint c_idx = is_stage2 ? (tg_id - p.k1) : tg_id;
+    if (is_stage2 && c_idx >= p.k2) return;
+    if (!is_stage2 && c_idx >= p.k1) return;
+
+    float4* dc_out = is_stage2 ? dc2 : dc1;
+    if (p.zero_centroid != 0u && c_idx == 0u) {
+        if (tid == 0u) {
+            dc_out[0] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        return;
+    }
+
+    const uint eff_gs = (p.group_size == 0u) ? p.cols : p.group_size;
+    const uint vecs_per_group = eff_gs >> 2;
+    const ulong n_vecs = static_cast<ulong>(p.rows) * static_cast<ulong>(p.cols >> 2);
+    const uint* __restrict__ idx_buf = is_stage2 ? idx2 : idx1;
+
+    float ax = 0.0f, ay = 0.0f, az = 0.0f, aw = 0.0f;
+    for (ulong i = tid; i < n_vecs; i += 256u) {
+        if (__ldg(idx_buf + i) == c_idx) {
+            const float s = __ldg(scales + (i / vecs_per_group));
+            const float4 g = __ldg(dy + i);
+            ax = fmaf(s, g.x, ax);
+            ay = fmaf(s, g.y, ay);
+            az = fmaf(s, g.z, az);
+            aw = fmaf(s, g.w, aw);
+        }
+    }
+
+    ax = simd_sum(ax);
+    ay = simd_sum(ay);
+    az = simd_sum(az);
+    aw = simd_sum(aw);
+
+    __shared__ float4 sh_warp[8];
+    if (lane == 0u) sh_warp[sg] = make_float4(ax, ay, az, aw);
+    __syncthreads();
+    if (sg == 0u) {
+        const float4 v = (lane < 8u) ? sh_warp[lane] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float tx = v.x, ty = v.y, tz = v.z, tw = v.w;
+        tx += __shfl_xor_sync(TENSA_FULL_MASK, tx, 4);
+        tx += __shfl_xor_sync(TENSA_FULL_MASK, tx, 2);
+        tx += __shfl_xor_sync(TENSA_FULL_MASK, tx, 1);
+        ty += __shfl_xor_sync(TENSA_FULL_MASK, ty, 4);
+        ty += __shfl_xor_sync(TENSA_FULL_MASK, ty, 2);
+        ty += __shfl_xor_sync(TENSA_FULL_MASK, ty, 1);
+        tz += __shfl_xor_sync(TENSA_FULL_MASK, tz, 4);
+        tz += __shfl_xor_sync(TENSA_FULL_MASK, tz, 2);
+        tz += __shfl_xor_sync(TENSA_FULL_MASK, tz, 1);
+        tw += __shfl_xor_sync(TENSA_FULL_MASK, tw, 4);
+        tw += __shfl_xor_sync(TENSA_FULL_MASK, tw, 2);
+        tw += __shfl_xor_sync(TENSA_FULL_MASK, tw, 1);
+        if (lane == 0u) {
+            dc_out[c_idx] = make_float4(tx, ty, tz, tw);
+        }
+    }
+}

@@ -212,3 +212,160 @@ kernel void fake_quantize_ste_bwd_bf16(
         grad_in[gid] = grad_out[gid];
     }
 }
+
+// ===========================================================================
+// 4D Vector Quantization & Residual Vector Quantization (4D-VQ / 4D-RVQ) STE QAT
+// Zero atomics (Metal 2.4 / 3.1 / 4.0 / 4.1 compatible), float4 codebook caching.
+// ===========================================================================
+
+struct Vq4dQatParams {
+    uint rows;
+    uint cols;
+    uint group_size;
+    uint k1;
+    uint k2;
+    uint zero_centroid;
+    uint _pad0;
+    uint _pad1;
+};
+
+kernel void vq4d_ste_fwd_f32(
+    device const float4* w [[buffer(0)]],
+    device const float4* c1 [[buffer(1)]],
+    device const float4* c2 [[buffer(2)]],
+    device float4* w_q [[buffer(3)]],
+    device float* scales [[buffer(4)]],
+    device uint* idx1 [[buffer(5)]],
+    device uint* idx2 [[buffer(6)]],
+    constant Vq4dQatParams& p [[buffer(7)]],
+    uint g [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint eff_gs = (p.group_size == 0u) ? p.cols : p.group_size;
+    const uint groups_per_row = p.cols / eff_gs;
+    const uint num_groups = p.rows * groups_per_row;
+    if (g >= num_groups) return;
+
+    const uint vecs_per_group = eff_gs >> 2;
+    const ulong group_vec_base = ulong(g) * vecs_per_group;
+
+    threadgroup float4 sh_c1[256];
+    threadgroup float4 sh_c2[256];
+    threadgroup float sh_warp[8];
+
+    if (tid < p.k1) {
+        sh_c1[tid] = (p.zero_centroid != 0u && tid == 0u) ? float4(0.0f) : c1[tid];
+    }
+    if (tid < p.k2) {
+        sh_c2[tid] = (p.zero_centroid != 0u && tid == 0u) ? float4(0.0f) : c2[tid];
+    }
+
+    float local_amax = 0.0f;
+    for (uint v = tid; v < vecs_per_group; v += 256u) {
+        const float4 x = fabs(w[group_vec_base + v]);
+        local_amax = fmax(local_amax, fmax(fmax(x.x, x.y), fmax(x.z, x.w)));
+    }
+    const float w_max = simd_max(local_amax);
+    if (lane == 0u) sh_warp[sg] = w_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float gm = simd_max((lane < 8u) ? sh_warp[lane] : 0.0f);
+        if (lane == 0u) {
+            sh_warp[0] = fmax(gm, 1e-7f);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float scale = sh_warp[0];
+    const float inv_scale = 1.0f / scale;
+    if (tid == 0u) {
+        scales[g] = scale;
+    }
+
+    for (uint v = tid; v < vecs_per_group; v += 256u) {
+        const float4 wn = w[group_vec_base + v] * inv_scale;
+        uint best_k = 0u;
+        float best_d = INFINITY;
+        for (uint k = 0u; k < p.k1; ++k) {
+            const float4 diff = wn - sh_c1[k];
+            const float dist = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z + diff.w * diff.w;
+            if (dist < best_d) {
+                best_d = dist;
+                best_k = k;
+            }
+        }
+        idx1[group_vec_base + v] = best_k;
+        float4 q = sh_c1[best_k];
+
+        if (p.k2 > 0u) {
+            const float4 res = wn - q;
+            uint best_j = 0u;
+            float best_d2 = INFINITY;
+            for (uint j = 0u; j < p.k2; ++j) {
+                const float4 diff = res - sh_c2[j];
+                const float dist = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z + diff.w * diff.w;
+                if (dist < best_d2) {
+                    best_d2 = dist;
+                    best_j = j;
+                }
+            }
+            idx2[group_vec_base + v] = best_j;
+            q += sh_c2[best_j];
+        }
+        w_q[group_vec_base + v] = q * scale;
+    }
+}
+
+kernel void vq4d_ste_bwd_codebook_f32(
+    device const float4* dy [[buffer(0)]],
+    device const float* scales [[buffer(1)]],
+    device const uint* idx1 [[buffer(2)]],
+    device const uint* idx2 [[buffer(3)]],
+    device float4* dc1 [[buffer(4)]],
+    device float4* dc2 [[buffer(5)]],
+    constant Vq4dQatParams& p [[buffer(6)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const bool is_stage2 = (tg_id >= p.k1);
+    const uint c_idx = is_stage2 ? (tg_id - p.k1) : tg_id;
+    if (is_stage2 && c_idx >= p.k2) return;
+    if (!is_stage2 && c_idx >= p.k1) return;
+
+    device float4* dc_out = is_stage2 ? dc2 : dc1;
+    if (p.zero_centroid != 0u && c_idx == 0u) {
+        if (tid == 0u) {
+            dc_out[0] = float4(0.0f);
+        }
+        return;
+    }
+
+    const uint eff_gs = (p.group_size == 0u) ? p.cols : p.group_size;
+    const uint vecs_per_group = eff_gs >> 2;
+    const ulong n_vecs = ulong(p.rows) * ulong(p.cols >> 2);
+    device const uint* idx_buf = is_stage2 ? idx2 : idx1;
+
+    float4 acc = float4(0.0f);
+    for (ulong i = tid; i < n_vecs; i += 256u) {
+        if (idx_buf[i] == c_idx) {
+            const float s = scales[i / vecs_per_group];
+            acc = fma(float4(s), dy[i], acc);
+        }
+    }
+
+    float4 ws = float4(simd_sum(acc.x), simd_sum(acc.y), simd_sum(acc.z), simd_sum(acc.w));
+    threadgroup float4 sh_warp[8];
+    if (lane == 0u) sh_warp[sg] = ws;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float4 v = (lane < 8u) ? sh_warp[lane] : float4(0.0f);
+        const float4 tot = float4(simd_sum(v.x), simd_sum(v.y), simd_sum(v.z), simd_sum(v.w));
+        if (lane == 0u) {
+            dc_out[c_idx] = tot;
+        }
+    }
+}

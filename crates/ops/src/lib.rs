@@ -34,6 +34,8 @@ mod cpu_moe_train;
 mod cpu_optim_fused;
 #[cfg(feature = "cpu")]
 mod cpu_qat;
+#[cfg(feature = "cpu")]
+mod cpu_seq_loss;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 pub mod distill;
@@ -56,12 +58,14 @@ mod nvfp_moe_grouped;
 pub mod optim_fused;
 pub mod qat;
 pub mod quant_ops;
+pub mod seq_loss;
 pub mod train;
 pub mod vision;
 mod vision_bf16;
 pub mod vision_bf16_train;
 pub mod vision_implicit;
 pub mod vision_train;
+pub mod vq4d_qat;
 
 pub use attn_nope::{
     NOPE_ATTN_MAX_HEAD_DIM, NopeAttnParams, NopeKvAppendParams, SharedNopeAttnOps,
@@ -155,10 +159,13 @@ pub use optim_fused::{
     OptimScaleParams, OptimStepParams, SharedOptimFusedOps,
 };
 pub use qat::{
-    GroupQatParams, QatScheme, QatSteBwdParams, SharedQatOps, qat_clip_mask_words,
-    validate_group_qat_spec,
+    GroupQatParams, QatScheme, QatSteBwdParams, SharedQatOps, VQ4D_MAX_CODEBOOK_SIZE,
+    Vq4dQatParams, qat_clip_mask_words, validate_group_qat_spec, validate_vq4d_qat_params,
 };
 pub use quant_ops::{LM_HEAD_ARGMAX_MAX_TGS, SharedQuantOps};
+pub use seq_loss::{
+    CTC_MAX_TARGET_LEN, CtcLossParams, SharedSeqLossOps, TDT_MAX_DURATIONS, TdtLossParams,
+};
 pub use train::{
     ADAMW_Q8_BLOCK_SIZE, AdamWStepParams, BiasBwdParams, CCE_IGNORE_INDEX, CceParams, CceScratch,
     CceTileParams, CopyRowsParams, EmbedBwdParams, GatedSplitBwdParams, GemmTrainParams,
@@ -266,6 +273,15 @@ pub trait TrainBackend: tensa_core::Backend {
     fn load_fp8_train_ops(
         self: &std::sync::Arc<Self>,
     ) -> tensa_core::Result<SharedFp8TrainOps<Self>>;
+
+    /// Loads [`SharedSeqLossOps`] (fused CTC, RNN-T, and Pruned/Full TDT sequence-transduction
+    /// loss kernels) bound to this device.
+    ///
+    /// # Errors
+    ///
+    /// Propagates shader library compilation or kernel lookup errors.
+    fn load_seq_loss_ops(self: &std::sync::Arc<Self>)
+    -> tensa_core::Result<SharedSeqLossOps<Self>>;
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -336,6 +352,13 @@ impl TrainBackend for tensa_metal::MetalContext {
         let lib = metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
         SharedFp8TrainOps::from_library(lib.library())
     }
+
+    fn load_seq_loss_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<SharedSeqLossOps<Self>> {
+        let lib = metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedSeqLossOps::from_library(lib.library())
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -405,5 +428,12 @@ impl TrainBackend for tensa_cuda::CudaContext {
     ) -> tensa_core::Result<SharedFp8TrainOps<Self>> {
         let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
         SharedFp8TrainOps::from_library_for_device(lib.library(), true)
+    }
+
+    fn load_seq_loss_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<SharedSeqLossOps<Self>> {
+        let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedSeqLossOps::from_library(lib.library())
     }
 }

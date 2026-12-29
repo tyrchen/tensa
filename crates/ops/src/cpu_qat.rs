@@ -8,7 +8,10 @@ use half::bf16;
 use rayon::prelude::*;
 use tensa_cpu::CpuLibraryBuilder;
 
-use crate::qat::{GroupQatParams, QatSteBwdParams};
+use crate::{
+    qat::{GroupQatParams, QatSteBwdParams},
+    vq4d_qat::Vq4dQatParams,
+};
 
 const QAT_SCALE_EPS: f32 = 1e-7;
 
@@ -229,6 +232,203 @@ pub(crate) fn register_qat_kernels(b: &mut CpuLibraryBuilder) {
             });
         } else {
             grad_in.copy_from_slice(grad_out);
+        }
+        Ok(())
+    });
+
+    b.register("vq4d_ste_fwd_f32", |args| {
+        let p: Vq4dQatParams = args.bytes_as(7)?;
+        let rows = p.rows as usize;
+        let cols = p.cols as usize;
+        let eff_gs = if p.group_size == 0 {
+            cols
+        } else {
+            p.group_size as usize
+        };
+        let k1 = p.k1 as usize;
+        let k2 = p.k2 as usize;
+        let zero_c = p.zero_centroid != 0;
+        let total = rows * cols;
+        let num_groups = rows * (cols / eff_gs);
+        let vecs_per_group = eff_gs / 4;
+        let n_vecs = rows * (cols / 4);
+
+        let w = args.buffer_slice::<f32>(0, total)?;
+        let c1 = args.buffer_slice::<f32>(1, k1 * 4)?;
+        let c2 = args.buffer_slice::<f32>(2, k2 * 4)?;
+        let w_q = args.buffer_mut_slice::<f32>(3, total)?;
+        let scales = args.buffer_mut_slice::<f32>(4, num_groups)?;
+        let idx1 = args.buffer_mut_slice::<u32>(5, n_vecs)?;
+        let idx2 = args.buffer_mut_slice::<u32>(6, if k2 > 0 { n_vecs } else { 0 })?;
+
+        let mut cb1 = vec![[0.0_f32; 4]; k1];
+        for k in 0..k1 {
+            if !(zero_c && k == 0) {
+                cb1[k] = [c1[k * 4], c1[k * 4 + 1], c1[k * 4 + 2], c1[k * 4 + 3]];
+            }
+        }
+        let mut cb2 = vec![[0.0_f32; 4]; k2];
+        for j in 0..k2 {
+            if !(zero_c && j == 0) {
+                cb2[j] = [c2[j * 4], c2[j * 4 + 1], c2[j * 4 + 2], c2[j * 4 + 3]];
+            }
+        }
+
+        let quant_group = |g: usize,
+                           wq_g: &mut [f32],
+                           sc_slot: &mut f32,
+                           i1_g: &mut [u32],
+                           mut i2_g: Option<&mut [u32]>| {
+            let w_g = &w[g * eff_gs..(g + 1) * eff_gs];
+            let mut amax = 0.0_f32;
+            for &val in w_g {
+                amax = amax.max(val.abs());
+            }
+            let scale = amax.max(QAT_SCALE_EPS);
+            let inv_scale = 1.0_f32 / scale;
+            *sc_slot = scale;
+
+            for v in 0..vecs_per_group {
+                let b = v * 4;
+                let wn = [
+                    w_g[b] * inv_scale,
+                    w_g[b + 1] * inv_scale,
+                    w_g[b + 2] * inv_scale,
+                    w_g[b + 3] * inv_scale,
+                ];
+                let mut best_k = 0usize;
+                let mut best_d = f32::INFINITY;
+                for (k, ck) in cb1.iter().enumerate() {
+                    let d0 = wn[0] - ck[0];
+                    let d1 = wn[1] - ck[1];
+                    let d2 = wn[2] - ck[2];
+                    let d3 = wn[3] - ck[3];
+                    let dist = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+                    if dist < best_d {
+                        best_d = dist;
+                        best_k = k;
+                    }
+                }
+                i1_g[v] = best_k as u32;
+                let mut q = cb1[best_k];
+
+                if k2 > 0 {
+                    let res = [wn[0] - q[0], wn[1] - q[1], wn[2] - q[2], wn[3] - q[3]];
+                    let mut best_j = 0usize;
+                    let mut best_d2 = f32::INFINITY;
+                    for (j, cj) in cb2.iter().enumerate() {
+                        let d0 = res[0] - cj[0];
+                        let d1 = res[1] - cj[1];
+                        let d2 = res[2] - cj[2];
+                        let d3 = res[3] - cj[3];
+                        let dist = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+                        if dist < best_d2 {
+                            best_d2 = dist;
+                            best_j = j;
+                        }
+                    }
+                    if let Some(i2_slice) = i2_g.as_deref_mut() {
+                        i2_slice[v] = best_j as u32;
+                    }
+                    let c2_v = cb2[best_j];
+                    q[0] += c2_v[0];
+                    q[1] += c2_v[1];
+                    q[2] += c2_v[2];
+                    q[3] += c2_v[3];
+                }
+
+                wq_g[b] = q[0] * scale;
+                wq_g[b + 1] = q[1] * scale;
+                wq_g[b + 2] = q[2] * scale;
+                wq_g[b + 3] = q[3] * scale;
+            }
+        };
+
+        if k2 > 0 {
+            w_q.par_chunks_mut(eff_gs)
+                .zip(scales.par_iter_mut())
+                .zip(idx1.par_chunks_mut(vecs_per_group))
+                .zip(idx2.par_chunks_mut(vecs_per_group))
+                .enumerate()
+                .for_each(|(g, (((wq_g, sc), i1_g), i2_g))| {
+                    quant_group(g, wq_g, sc, i1_g, Some(i2_g));
+                });
+        } else {
+            w_q.par_chunks_mut(eff_gs)
+                .zip(scales.par_iter_mut())
+                .zip(idx1.par_chunks_mut(vecs_per_group))
+                .enumerate()
+                .for_each(|(g, ((wq_g, sc), i1_g))| {
+                    quant_group(g, wq_g, sc, i1_g, None);
+                });
+        }
+        Ok(())
+    });
+
+    b.register("vq4d_ste_bwd_codebook_f32", |args| {
+        let p: Vq4dQatParams = args.bytes_as(6)?;
+        let rows = p.rows as usize;
+        let cols = p.cols as usize;
+        let eff_gs = if p.group_size == 0 {
+            cols
+        } else {
+            p.group_size as usize
+        };
+        let k1 = p.k1 as usize;
+        let k2 = p.k2 as usize;
+        let zero_c = p.zero_centroid != 0;
+        let total = rows * cols;
+        let num_groups = rows * (cols / eff_gs);
+        let vecs_per_group = eff_gs / 4;
+        let n_vecs = rows * (cols / 4);
+
+        let dy = args.buffer_slice::<f32>(0, total)?;
+        let scales = args.buffer_slice::<f32>(1, num_groups)?;
+        let idx1 = args.buffer_slice::<u32>(2, n_vecs)?;
+        let idx2 = args.buffer_slice::<u32>(3, if k2 > 0 { n_vecs } else { 0 })?;
+        let dc1 = args.buffer_mut_slice::<f32>(4, k1 * 4)?;
+        let dc2 = args.buffer_mut_slice::<f32>(5, k2 * 4)?;
+
+        dc1.par_chunks_mut(4).enumerate().for_each(|(k, dst)| {
+            if zero_c && k == 0 {
+                dst.fill(0.0);
+                return;
+            }
+            let ku = k as u32;
+            let mut acc = [0.0_f32; 4];
+            for (i, &ix) in idx1.iter().enumerate() {
+                if ix == ku {
+                    let s = scales[i / vecs_per_group];
+                    let b = i * 4;
+                    acc[0] = s.mul_add(dy[b], acc[0]);
+                    acc[1] = s.mul_add(dy[b + 1], acc[1]);
+                    acc[2] = s.mul_add(dy[b + 2], acc[2]);
+                    acc[3] = s.mul_add(dy[b + 3], acc[3]);
+                }
+            }
+            dst.copy_from_slice(&acc);
+        });
+
+        if k2 > 0 {
+            dc2.par_chunks_mut(4).enumerate().for_each(|(j, dst)| {
+                if zero_c && j == 0 {
+                    dst.fill(0.0);
+                    return;
+                }
+                let ju = j as u32;
+                let mut acc = [0.0_f32; 4];
+                for (i, &ix) in idx2.iter().enumerate() {
+                    if ix == ju {
+                        let s = scales[i / vecs_per_group];
+                        let b = i * 4;
+                        acc[0] = s.mul_add(dy[b], acc[0]);
+                        acc[1] = s.mul_add(dy[b + 1], acc[1]);
+                        acc[2] = s.mul_add(dy[b + 2], acc[2]);
+                        acc[3] = s.mul_add(dy[b + 3], acc[3]);
+                    }
+                }
+                dst.copy_from_slice(&acc);
+            });
         }
         Ok(())
     });

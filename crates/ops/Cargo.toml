@@ -62,3 +62,11 @@ required-features = ["cpu"]
 [[test]]
 name = "qat_bit_exact_parity"
 required-features = ["cpu"]
+
+[[test]]
+name = "seq_loss_parity"
+required-features = ["cpu"]
+
+[[test]]
+name = "vq4d_qat_parity"
+required-features = ["cpu"]

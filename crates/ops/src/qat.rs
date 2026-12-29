@@ -16,6 +16,8 @@ use std::fmt;
 
 use tensa_core::{Backend, BackendError, DeviceView, KernelEncoder, KernelLibrary, Result};
 
+pub use crate::vq4d_qat::{VQ4D_MAX_CODEBOOK_SIZE, Vq4dQatParams, validate_vq4d_qat_params};
+
 /// Quantization scheme for group-wise STE QAT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -199,6 +201,8 @@ pub struct SharedQatOps<B: Backend> {
     fwd_bf16: B::Kernel,
     bwd_f32: B::Kernel,
     bwd_bf16: B::Kernel,
+    pub(crate) vq4d_fwd_f32: B::Kernel,
+    pub(crate) vq4d_bwd_cb_f32: B::Kernel,
     mxfp8_block32_f32_to_bf16: Option<B::Kernel>,
     nvfp4_tensor_amax_f32: Option<B::Kernel>,
     nvfp4_block16_f32_to_bf16: Option<B::Kernel>,
@@ -232,6 +236,8 @@ impl<B: Backend> SharedQatOps<B> {
             fwd_bf16: library.kernel("fake_quantize_group_ste_fwd_bf16")?,
             bwd_f32: library.kernel("fake_quantize_ste_bwd_f32")?,
             bwd_bf16: library.kernel("fake_quantize_ste_bwd_bf16")?,
+            vq4d_fwd_f32: library.kernel("vq4d_ste_fwd_f32")?,
+            vq4d_bwd_cb_f32: library.kernel("vq4d_ste_bwd_codebook_f32")?,
             mxfp8_block32_f32_to_bf16: if is_cuda {
                 library.kernel("mxfp8_block32_project_f32_to_bf16").ok()
             } else {

@@ -102,6 +102,10 @@ impl TrainBackend for CpuContext {
     fn load_fp8_train_ops(self: &Arc<Self>) -> Result<crate::SharedFp8TrainOps<Self>> {
         crate::SharedFp8TrainOps::from_library(shared_cpu_train_library())
     }
+
+    fn load_seq_loss_ops(self: &Arc<Self>) -> Result<crate::SharedSeqLossOps<Self>> {
+        crate::SharedSeqLossOps::from_library(shared_cpu_train_library())
+    }
 }
 
 #[inline(always)]
@@ -1527,6 +1531,7 @@ pub fn build_cpu_train_library() -> CpuLibrary {
     });
 
     crate::cpu_qat::register_qat_kernels(&mut b);
+    crate::cpu_seq_loss::register_seq_loss_kernels(&mut b);
     crate::cpu_optim_fused::register_optim_fused_kernels(&mut b);
     crate::cpu_distill::register_distill_kernels(&mut b);
     crate::cpu_moe_train::register_moe_train_kernels(&mut b);

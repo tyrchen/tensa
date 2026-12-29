@@ -54,6 +54,11 @@ pub use spectral::{
     GpuMelExtractor, GpuMultiResSpecLoss, HOP, MEL_NFFT, MelConfig, MelWorkspace,
     MultiResSpecConfig, N_MEL, SR, SpecLossWorkspace, StftResConfig, hann_window, make_mel_fb,
 };
+pub use tensa_autograd::{
+    CtcLossConfig, FusedCtcLossFn, FusedTdtLossFn, FusedVq4dQatFn, SeqLossReduction, TdtLossConfig,
+    Vq4dQatConfig, ctc_loss, fake_quantize_vq4d_ste, tdt_loss,
+};
+pub use tensa_ops::{CtcLossParams, SharedSeqLossOps, TdtLossParams, Vq4dQatParams};
 pub use vocos24k::{
     VOCOS_DIM, VOCOS_HOP, VOCOS_INTER, VOCOS_LAYERS, VOCOS_NBINS, VOCOS_NFFT, VOCOS_NMELS,
     Vocos24k, VocosConvNeXtBlock, verify_vocos_golden,
