@@ -262,11 +262,8 @@ fn verify_phase0_zero_sync_and_core_contracts<B: PrimBackend>(dev: &Device<B>) -
         assert_eq!(pool.state(), SleepPoolState::Active);
         // Discarded KV cache wakes zero-initialized.
         let mut kv_after = [0xFF_u8; 64];
-        backend.read_device_bytes_at(
-            pool.get("kv_cache").expect("kv restored"),
-            0,
-            &mut kv_after,
-        )?;
+        let kv_restored = pool.get("kv_cache").ok_or("kv restored")?;
+        backend.read_device_bytes_at(kv_restored, 0, &mut kv_after)?;
         assert_eq!(kv_after, [0_u8; 64]);
 
         // Full OffloadToHost sleep -> wake restores exact weight bytes & verifies FNV-1a.
@@ -280,11 +277,8 @@ fn verify_phase0_zero_sync_and_core_contracts<B: PrimBackend>(dev: &Device<B>) -
         assert_eq!(wake_all.host_released_bytes, 96);
         assert_eq!(pool.offloaded_host_bytes(), 0);
         let mut w_after = [0_u8; 32];
-        backend.read_device_bytes_at(
-            pool.get("weights").expect("weights restored"),
-            0,
-            &mut w_after,
-        )?;
+        let weights_restored = pool.get("weights").ok_or("weights restored")?;
+        backend.read_device_bytes_at(weights_restored, 0, &mut w_after)?;
         assert_eq!(w_after, w_payload);
 
         // Double wake rejected cleanly.
