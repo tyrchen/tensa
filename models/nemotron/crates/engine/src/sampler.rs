@@ -180,10 +180,10 @@ impl TokenSampler {
             pairs.len()
         };
         if k < pairs.len() {
-            pairs.select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1));
+            pairs.select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             pairs.truncate(k);
         }
-        pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         self.sample_sorted_scaled_pairs(pairs)
     }
 
@@ -374,5 +374,33 @@ mod tests {
             .expect("sample");
         assert_eq!(tok, 1);
         assert!((logits[0] - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tied_logits_break_ties_deterministically_matching_gpu_topk() {
+        let sp = SamplingParams {
+            temperature: 0.7,
+            top_p: 0.9,
+            top_k: 4,
+            repetition_penalty: 1.0,
+            seed: 2026,
+        };
+        // Multiple tokens tied at the exact same BF16-quantized logit value.
+        let mut full_logits = vec![1.0_f32; 32];
+        full_logits[3] = 2.0;
+        full_logits[11] = 2.0;
+        full_logits[19] = 2.0;
+        full_logits[25] = 2.0;
+        full_logits[29] = 2.0;
+        let gpu_ids = [3u32, 11, 19, 25];
+        let gpu_vals = [2.0_f32; 4];
+
+        let mut cpu_s = TokenSampler::new(sp).expect("cpu");
+        let mut gpu_s = TokenSampler::new(sp).expect("gpu");
+        let cpu_tok = cpu_s.sample(&mut full_logits, &[]).expect("cpu sample");
+        let gpu_tok = gpu_s
+            .sample_gpu_topk(&gpu_ids, &gpu_vals)
+            .expect("gpu sample");
+        assert_eq!(cpu_tok, gpu_tok);
     }
 }
