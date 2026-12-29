@@ -227,8 +227,6 @@ pub struct SharedNvfpOps<B: Backend> {
     nvfp4_nax_128x128_bf16: Option<B::Kernel>,
     nvfp4_w4a16_m16_tc_f32: Option<B::Kernel>,
     nvfp4_w4a16_m16_tc_bf16: Option<B::Kernel>,
-    nvfp4_splitk_partial: Option<B::Buffer>,
-    nvfp4_splitk_locks: Option<B::Buffer>,
     nvfp4_w4a4_tc_64x64_f32: Option<B::Kernel>,
     nvfp4_w4a4_tc_64x64_bf16: Option<B::Kernel>,
     nvfp4_w4a4_tc_128x128_f32: Option<B::Kernel>,
@@ -365,14 +363,6 @@ impl<B: Backend> SharedNvfpOps<B> {
         let nvfp4_w4a16_m16_tc_bf16 = (is_cuda && has_matrix)
             .then(|| lib.kernel("nvfp4_w4a16_m16_tc_bf16").ok())
             .flatten();
-        let (nvfp4_splitk_partial, nvfp4_splitk_locks) =
-            if nvfp4_w4a16_m16_tc_f32.is_some() || nvfp4_w4a16_m16_tc_bf16.is_some() {
-                let partial = dev.alloc_buffer(512 * 4 * 512 * 4, Placement::Device)?;
-                let locks = dev.alloc_zeroed_buffer(512 * 4, Placement::Device)?;
-                (Some(partial), Some(locks))
-            } else {
-                (None, None)
-            };
         Ok(Self {
             is_cuda,
             has_sm120_w4a4,
@@ -400,8 +390,6 @@ impl<B: Backend> SharedNvfpOps<B> {
                 .flatten(),
             nvfp4_w4a16_m16_tc_f32,
             nvfp4_w4a16_m16_tc_bf16,
-            nvfp4_splitk_partial,
-            nvfp4_splitk_locks,
             nvfp4_w4a4_tc_64x64_f32,
             nvfp4_w4a4_tc_64x64_bf16,
             nvfp4_w4a4_tc_128x128_f32,
@@ -951,11 +939,11 @@ impl<B: Backend> SharedNvfpOps<B> {
             k: to_u32(K_NAME, w.in_dim)?,
             outer_scale: w.outer_scale,
         };
-        // On SM80+ CUDA GPUs, `M = 4..=32` exceeds the FP32 SIMT roof-line ridge (~12.5 FLOP/B on
-        // A100 vs 14..57 FLOP/B for NVFP4 M=4..16). Route wide projections straight onto the
-        // 3-stage `cp.async` Marlin W4A16 Tensor Core kernel with lock-free Split-K!
+        // On SM80+ CUDA GPUs, `M = 4..=127` beats both FP32 SIMT (12.5 FLOP/B ridge on A100) and
+        // coarse 128x128 tiles (which launch only ~21 CTAs at M=100, N=2688, leaving 80% of A100
+        // SMs idle!) by launching lean 16x32x64 3-stage `cp.async` Marlin W4A16 Tensor Core tiles.
         if self.is_cuda
-            && (4..=32).contains(&m)
+            && (4..=127).contains(&m)
             && w.in_dim.is_multiple_of(64)
             && w.out_dim >= 1024
             && let Some(kernel) = if out_f32 {
@@ -964,42 +952,14 @@ impl<B: Backend> SharedNvfpOps<B> {
                 self.nvfp4_w4a16_m16_tc_bf16.as_ref()
             }
         {
-            let grid_x = w.out_dim.div_ceil(32);
-            let grid_y = m.div_ceil(16);
-            let total_tiles = grid_x.saturating_mul(grid_y);
-            let num_k = w.in_dim / 64;
-            let split_k: u32 = if self.nvfp4_splitk_partial.is_some()
-                && self.nvfp4_splitk_locks.is_some()
-                && total_tiles <= 512
-            {
-                if total_tiles <= 192 && num_k >= 32 {
-                    4
-                } else if total_tiles <= 384 && num_k >= 16 {
-                    2
-                } else {
-                    1
-                }
-            } else {
-                1
-            };
-            let partial_view = self
-                .nvfp4_splitk_partial
-                .as_ref()
-                .map_or_else(|| self.dummy_buf.view(), DeviceBuffer::view);
-            let locks_view = self
-                .nvfp4_splitk_locks
-                .as_ref()
-                .map_or_else(|| self.dummy_buf.view(), DeviceBuffer::view);
             enc.set_kernel(kernel)?;
             enc.set_buffer(0, a_bf16)?;
             enc.set_buffer(1, w.packed)?;
             enc.set_buffer(2, w.scales)?;
             enc.set_buffer(3, out)?;
-            enc.set_buffer(4, partial_view)?;
-            enc.set_buffer(5, locks_view)?;
-            enc.set_bytes(6, &params)?;
-            enc.set_bytes(7, &split_k)?;
-            return enc.dispatch_threadgroups((grid_x, grid_y, split_k as usize), (128, 1, 1));
+            enc.set_bytes(4, &params)?;
+            return enc
+                .dispatch_threadgroups((w.out_dim.div_ceil(32), m.div_ceil(16), 1), (128, 1, 1));
         }
         // On high-SM CUDA GPUs (e.g. 188-SM Blackwell), `64x64` TC tiles under-fill SMs at
         // `M = 2..=16` (only `N/64` blocks = 42 blocks for `N=2688`), while register-tiled SIMT
@@ -1037,7 +997,8 @@ impl<B: Backend> SharedNvfpOps<B> {
         } else {
             None
         };
-        let nax_128 = if self.is_cuda && m >= 64 && w.out_dim >= 64 && w.in_dim.is_multiple_of(32) {
+        let nax_128 = if self.is_cuda && m >= 256 && w.out_dim >= 128 && w.in_dim.is_multiple_of(32)
+        {
             if out_f32 {
                 self.nvfp4_nax_128x128_f32.as_ref()
             } else {
