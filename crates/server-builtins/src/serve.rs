@@ -51,8 +51,10 @@ pub use legacy::DaemonPlugin;
 mod legacy {
     use std::path::PathBuf;
 
+    #[cfg(feature = "realtime")]
+    use tensa_server::CapabilityPlugin;
     use tensa_server::{
-        CapabilityPlugin, PluginContext, PluginRegistration,
+        PluginContext, PluginRegistration,
         host::{
             AdapterRegistration, CapabilityGroup, HostError, HostRegistrationContext, ModelAdapter,
             RegistrationMode,
@@ -81,6 +83,7 @@ mod legacy {
         out.preload_models = reg.preload_models;
         out.v1_router = reg.v1_router;
         out.root_router = reg.root_router;
+        out.studio_panels = reg.studio_panels;
         out.max_body_bytes = reg.max_body_bytes;
         out
     }

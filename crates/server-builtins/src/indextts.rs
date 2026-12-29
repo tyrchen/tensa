@@ -79,12 +79,6 @@ impl LoadedIndexTts {
     pub fn engine(&self) -> IndexTtsEngine {
         self.engine.clone()
     }
-
-    /// Registered model identifier.
-    #[must_use]
-    pub fn model_id(&self) -> &str {
-        &self.model_id
-    }
 }
 
 impl Drop for LoadedIndexTts {

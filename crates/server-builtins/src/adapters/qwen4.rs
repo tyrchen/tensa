@@ -1,6 +1,6 @@
 //! Qwen configuration, tokenizer and on-demand engine assembly.
 
-use std::{net::SocketAddr, str::FromStr};
+use std::{net::SocketAddr, path::Path, str::FromStr};
 
 use arc_swap::ArcSwap;
 use secrecy::ExposeSecret;
@@ -9,7 +9,7 @@ use tensa_qwen4::{
     tokenizer::{GuidanceFactory, Qwen4Tokenizer},
 };
 use tensa_runtime::ModelCapability;
-use tensa_server::host::ChatBackendRegistration;
+use tensa_server::host::{ChatBackendRegistration, Conversations};
 use tokio::sync::Semaphore;
 
 use super::*;

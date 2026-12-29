@@ -1,13 +1,16 @@
 [package]
 name = "tensa-f5-tts"
 description = "Pure-Rust GPU F5-TTS v1 Diffusion Transformer (OT-CFM + Vocos24k) inference and LoRA fine-tuning on tensa"
+categories = ["science", "multimedia::audio"]
+keywords = ["tensa", "tts", "f5-tts", "audio", "inference"]
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
 license-file.workspace = true
+documentation.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-publish = false
+readme.workspace = true
 
 [[bin]]
 name = "tensa-f5-tts"

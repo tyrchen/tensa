@@ -297,8 +297,8 @@ import time
 import urllib.request
 from pathlib import Path
 
-# Publish all 42 public tensa crates (21 platform + 21 model/backbone crates)
-# in strict topological order (`clade:RFC-157`, `clade:RFC-159`).
+# Publish all 45 public tensa crates in strict topological order
+# (`clade:RFC-157`, `clade:RFC-159`, `clade:DES-566`).
 crates = [
     # Foundation & core compute
     "tensa-core", "tensa-hub", "tensa-metal-build", "tensa-cpu", "tensa-cuda",
@@ -313,8 +313,10 @@ crates = [
     # Consolidated tensa-* model family engines
     "tensa-qwen4", "tensa-gemma4", "tensa-inkling2", "tensa-nemotron", "tensa-strands-decider", "tensa-embedding-gemma2",
     "tensa-fish-realtime", "tensa-cohere-asr", "tensa-voxcpm", "tensa-index-tts",
-    "tensa-cosyvoice3", "tensa-ace-music", "tensa-ltx", "tensa-wan", "tensa-flux-schnell",
+    "tensa-cosyvoice3", "tensa-f5-tts", "tensa-ace-music", "tensa-ltx", "tensa-wan", "tensa-flux-schnell",
     "tensa-unlimited-svg",
+    # Opt-in built-in server adapters & detectors (default = [])
+    "tensa-server-builtins",
 ]
 
 metadata = json.loads(subprocess.check_output(

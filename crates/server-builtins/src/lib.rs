@@ -1,14 +1,18 @@
-//! Built-in model family adapters, HTTP routers, and offline checkpoint detectors for
-//! `tensa-server` (`clade:RFC-157`, `clade:DES-522`).
+//! Opt-in built-in model family adapters and offline checkpoint detectors for
+//! `tensa-server` (`clade:RFC-157`, `clade:DES-522`, `clade:DES-566`).
 //!
-//! This workspace-only (`publish = false`) crate aggregates all 11 built-in model families for
-//! `tensa-cli` and integration tests, keeping `tensa-server` itself a zero-model-dependency host
-//! kernel.
+//! Enable only the model family features you register (for example `features = ["qwen4"]` or
+//! `features = ["gemma4", "asr"]`) while keeping `tensa-server` itself a zero-model-dependency
+//! host kernel.
 #![forbid(unsafe_code)]
 
+// Internal implementation modules exposed with `#[doc(hidden)]` only where workspace integration
+// tests or `tensa-cli` still reach inside; not part of the SemVer-stable public API.
 #[cfg(feature = "asr")]
+#[doc(hidden)]
 pub mod asr;
 #[cfg(feature = "train")]
+#[doc(hidden)]
 pub mod causal_lm;
 #[cfg(any(
     feature = "qwen4",
@@ -17,54 +21,66 @@ pub mod causal_lm;
     feature = "nemotron",
     feature = "train"
 ))]
-pub mod chat_bridges;
+pub(crate) mod chat_bridges;
 #[cfg(feature = "cosyvoice3")]
+#[doc(hidden)]
 pub mod cosyvoice3;
 #[cfg(feature = "decide")]
+#[doc(hidden)]
 pub mod decide;
 pub mod detectors;
 #[cfg(feature = "embed")]
+#[doc(hidden)]
 pub mod embed;
 #[cfg(feature = "f5tts")]
-pub mod f5tts;
+pub(crate) mod f5tts;
 #[cfg(feature = "gemma4")]
+#[doc(hidden)]
 pub mod gemma4;
 #[cfg(feature = "hf_io")]
+#[doc(hidden)]
 pub mod hf_hub;
 #[cfg(feature = "image")]
+#[doc(hidden)]
 pub mod image;
 #[cfg(feature = "indextts")]
-pub mod indextts;
+pub(crate) mod indextts;
 #[cfg(feature = "inkling2")]
+#[doc(hidden)]
 pub mod inkling2;
 #[cfg(feature = "music")]
-pub mod music;
+pub(crate) mod music;
 #[cfg(feature = "nemotron")]
+#[doc(hidden)]
 pub mod nemotron;
 #[cfg(feature = "qwen4")]
+#[doc(hidden)]
 pub mod qwen4;
 #[cfg(feature = "realtime")]
+#[doc(hidden)]
 pub mod realtime;
 #[doc(hidden)]
 pub mod serve;
 #[cfg(feature = "svg")]
-pub mod svg;
+pub(crate) mod svg;
 #[cfg(feature = "train")]
+#[doc(hidden)]
 pub mod train;
 #[cfg(feature = "train")]
-pub mod train_dx;
+pub(crate) mod train_dx;
 #[cfg(feature = "train")]
-pub mod train_extras;
+pub(crate) mod train_extras;
 #[cfg(feature = "train")]
-pub mod train_flywheel;
+pub(crate) mod train_flywheel;
 #[cfg(feature = "train")]
-pub mod train_worker;
+pub(crate) mod train_worker;
 #[cfg(feature = "tts")]
-pub mod tts;
+pub(crate) mod tts;
 #[cfg(feature = "train")]
+#[doc(hidden)]
 pub mod universal_train;
 #[cfg(feature = "video")]
-pub mod video;
+pub(crate) mod video;
 
 pub mod adapters;
 
@@ -83,12 +99,29 @@ pub mod adapters;
 ))]
 use std::sync::Arc;
 
+#[cfg(any(
+    feature = "qwen4",
+    feature = "gemma4",
+    feature = "inkling2",
+    feature = "nemotron",
+    feature = "asr",
+    feature = "tts",
+    feature = "music",
+    feature = "video",
+    feature = "image",
+    feature = "svg",
+    feature = "realtime",
+    feature = "decide",
+    feature = "embed",
+    feature = "train"
+))]
 pub use adapters::*;
 use axum::Router;
 pub use detectors::{ACE_MUSIC_REQUIRED_FILES, all_detectors, hf_cache};
 use tensa_server::{RouterExtensions, TensaServerState, build_unified_router_with_extensions};
 
 /// Extension helpers attaching built-in model states onto a pure [`TensaServerState`].
+#[doc(hidden)]
 pub trait TensaServerStateExt: Sized {
     /// Attaches Qwen4 chat, health, metrics, and request-guard state.
     #[cfg(feature = "qwen4")]
@@ -183,6 +216,7 @@ impl TensaServerStateExt for TensaServerState {
 /// Returns the [`train::TrainSessionManager`] attached to `state`, lazily inserting a default
 /// instance on first use so standalone router tests behave identically to before.
 #[cfg(feature = "train")]
+#[doc(hidden)]
 #[must_use]
 pub fn train_manager(state: &TensaServerState) -> Arc<train::TrainSessionManager> {
     if let Some(mgr) = state.extension::<train::TrainSessionManager>() {
@@ -195,6 +229,7 @@ pub fn train_manager(state: &TensaServerState) -> Arc<train::TrainSessionManager
 
 /// Returns the attached [`causal_lm::CausalLmService`] if present on `state`.
 #[cfg(feature = "train")]
+#[doc(hidden)]
 #[must_use]
 pub fn causal_lm_service(state: &TensaServerState) -> Option<Arc<causal_lm::CausalLmService>> {
     state.extension::<causal_lm::CausalLmService>()
@@ -204,11 +239,32 @@ pub fn causal_lm_service(state: &TensaServerState) -> Option<Arc<causal_lm::Caus
 ///
 /// Mirrors the pre-split `tensa_server::build_unified_router_with_extensions` convenience for
 /// direct router construction in tests and daemon compatibility mode.
+#[doc(hidden)]
 pub fn build_full_platform_router(
     state: TensaServerState,
-    mut extensions: RouterExtensions,
+    extensions: RouterExtensions,
     studio_fallback: Option<Router>,
 ) -> Router {
+    let extensions = apply_builtin_extensions(&state, extensions);
+    build_unified_router_with_extensions(state, extensions, studio_fallback)
+}
+
+#[cfg(any(
+    feature = "qwen4",
+    feature = "gemma4",
+    feature = "inkling2",
+    feature = "asr",
+    feature = "tts",
+    feature = "music",
+    feature = "video",
+    feature = "image",
+    feature = "svg",
+    feature = "train"
+))]
+fn apply_builtin_extensions(
+    state: &TensaServerState,
+    mut extensions: RouterExtensions,
+) -> RouterExtensions {
     #[cfg(feature = "qwen4")]
     if let Some(chat_state) = state.extension::<qwen4::AppState>() {
         let limit = chat_state.config.load().max_body_bytes;
@@ -279,22 +335,43 @@ pub fn build_full_platform_router(
         extensions
             .v1_routers
             .push(train::build_train_v1_router(state.clone()));
-        if causal_lm_service(&state).is_some() {
+        if causal_lm_service(state).is_some() {
             extensions
                 .v1_routers
                 .push(causal_lm::build_causal_lm_v1_router(state.clone(), false));
         }
     }
 
-    build_unified_router_with_extensions(state, extensions, studio_fallback)
+    extensions
+}
+
+#[cfg(not(any(
+    feature = "qwen4",
+    feature = "gemma4",
+    feature = "inkling2",
+    feature = "asr",
+    feature = "tts",
+    feature = "music",
+    feature = "video",
+    feature = "image",
+    feature = "svg",
+    feature = "train"
+)))]
+fn apply_builtin_extensions(
+    _state: &TensaServerState,
+    extensions: RouterExtensions,
+) -> RouterExtensions {
+    extensions
 }
 
 /// Convenience alias mirroring the pre-split `build_platform_router` for direct router tests.
+#[doc(hidden)]
 pub fn build_platform_router(state: TensaServerState) -> Router {
     build_full_platform_router(state, RouterExtensions::default(), None)
 }
 
 /// Convenience alias mirroring the pre-split `build_unified_router` for direct router tests.
+#[doc(hidden)]
 pub fn build_unified_router(state: TensaServerState, studio_fallback: Option<Router>) -> Router {
     build_full_platform_router(state, RouterExtensions::default(), studio_fallback)
 }

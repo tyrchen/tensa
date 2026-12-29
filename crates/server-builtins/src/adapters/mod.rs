@@ -1,20 +1,79 @@
 //! Family adapters. Only caller-supplied paths enter this module.
 
-use std::{
-    collections::HashSet,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+#[cfg(any(
+    feature = "qwen4",
+    feature = "asr",
+    feature = "decide",
+    feature = "train"
+))]
+use std::path::PathBuf;
+#[cfg(any(
+    feature = "qwen4",
+    feature = "gemma4",
+    feature = "inkling2",
+    feature = "nemotron",
+    feature = "asr",
+    feature = "tts",
+    feature = "music",
+    feature = "image",
+    feature = "svg",
+    feature = "video",
+    feature = "realtime",
+    feature = "train"
+))]
+use std::sync::Arc;
 
+#[cfg(any(
+    feature = "qwen4",
+    feature = "gemma4",
+    feature = "inkling2",
+    feature = "nemotron",
+    feature = "asr",
+    feature = "tts",
+    feature = "music",
+    feature = "image",
+    feature = "svg",
+    feature = "video",
+    feature = "realtime",
+    feature = "decide",
+    feature = "embed"
+))]
+use tensa_server::checkpoint;
+#[cfg(any(feature = "qwen4", feature = "train"))]
+use tensa_server::host::RegistrationMode;
+#[cfg(any(
+    feature = "qwen4",
+    feature = "gemma4",
+    feature = "inkling2",
+    feature = "nemotron",
+    feature = "asr",
+    feature = "tts",
+    feature = "music",
+    feature = "image",
+    feature = "svg",
+    feature = "video",
+    feature = "realtime",
+    feature = "decide",
+    feature = "embed",
+    feature = "train"
+))]
+use tensa_server::host::{AdapterRegistration, HostError, HostRegistrationContext};
+#[cfg(any(feature = "realtime", feature = "train"))]
+use tensa_server::host::{CapabilityGroup, ModelAdapter};
+#[cfg(any(feature = "decide", feature = "embed", feature = "train"))]
+use tensa_server::kit::Checkpoint;
+#[cfg(any(feature = "decide", feature = "embed"))]
 pub(crate) use tensa_server::kit::insert_model;
-use tensa_server::{
-    checkpoint,
-    host::{
-        AdapterRegistration, CapabilityGroup, Conversations, HostError, HostRegistrationContext,
-        KeepAlive, ModelAdapter, RegistrationMode,
-    },
-    kit::{Checkpoint, managed},
-};
+#[cfg(any(
+    feature = "asr",
+    feature = "tts",
+    feature = "music",
+    feature = "image",
+    feature = "svg",
+    feature = "video",
+    feature = "train"
+))]
+use tensa_server::kit::managed;
 #[cfg(any(feature = "gemma4", feature = "train"))]
 mod quant;
 #[cfg(feature = "gemma4")]

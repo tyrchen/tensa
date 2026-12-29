@@ -684,7 +684,7 @@ async fn handle_audio_speech(
                             drop(lease_guard);
                             Some((Err(std::io::Error::other(err)), (rx, None)))
                         }
-                        Some(crate::f5tts::F5StreamEvent::Done(_)) | None => {
+                        Some(crate::f5tts::F5StreamEvent::Done) | None => {
                             drop(lease_guard);
                             None
                         }

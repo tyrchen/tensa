@@ -5,24 +5,30 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::{
-    Json,
-    extract::State,
     http::HeaderMap,
     response::{IntoResponse, Response},
 };
-use serde_json::{Value, json};
-use tensa_runtime::ModelSnapshot;
+use serde_json::Value;
+#[cfg(any(
+    feature = "qwen4",
+    feature = "gemma4",
+    feature = "inkling2",
+    feature = "nemotron"
+))]
+use tensa_server::chat_metrics::Samples;
 pub use tensa_server::kit::CountersMetricsSource;
 use tensa_server::{
-    chat_metrics::Samples,
-    host::{
-        ChatBackend, ChatEndpoints, HealthContributor, OpenAiModelCard, RequestGuard, ShutdownHook,
-    },
+    host::{ChatBackend, ChatEndpoints},
     kit::json_bad_request,
 };
 
 #[cfg(feature = "qwen4")]
 mod qwen4_bridge {
+    use axum::{Json, extract::State};
+    use serde_json::json;
+    use tensa_runtime::ModelSnapshot;
+    use tensa_server::host::{HealthContributor, OpenAiModelCard, RequestGuard};
+
     use super::*;
     use crate::qwen4::{AppState, ChatBackend as QwenInnerBackend};
 
@@ -645,6 +651,8 @@ pub use nemotron_bridge::NemotronChatBackend;
 
 #[cfg(feature = "train")]
 mod train_bridge {
+    use tensa_server::host::ShutdownHook;
+
     use super::*;
     use crate::{causal_lm::CausalLmService, train::TrainSessionManager};
 
