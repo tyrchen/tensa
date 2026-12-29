@@ -17,6 +17,12 @@ use tensa_core::{
 /// each for `partial_vals` (`f32`) and `partial_idxs` (`u32`).
 pub const LM_HEAD_ARGMAX_MAX_TGS: usize = 512;
 
+/// Maximum `(M/16) * (N/32)` output tiles supported by `qmm_affine_4b_m16_tc` Split-K scratch.
+const M16_SPLITK_MAX_TILES: usize = 512;
+/// Maximum Split-K slices supported by `qmm_affine_4b_m16_tc` (`512 * 4 * 512 * 4B = 4 MiB`
+/// L2-resident).
+const M16_SPLITK_MAX_SLICES: usize = 4;
+
 /// Compiled backend-generic `tensa-ops` forward quantized & fused readout kernels.
 pub struct SharedQuantOps<B: Backend> {
     is_cuda: bool,
@@ -52,6 +58,8 @@ pub struct SharedQuantOps<B: Backend> {
     qmv_lm_head_argmax_8b_masked: Option<B::Kernel>,
     qmv_lm_head_argmax_4b_masked: Option<B::Kernel>,
     argmax_reduce_partials_f32: B::Kernel,
+    splitk_partial: Option<B::Buffer>,
+    splitk_locks: Option<B::Buffer>,
     dummy_buf: B::Buffer,
 }
 
@@ -76,6 +84,19 @@ impl<B: Backend> SharedQuantOps<B> {
         let caps = dev.caps();
         let is_cuda = caps.kind == DeviceKind::Cuda;
         let has_matrix_units = caps.has_matrix_units;
+        let qmm_affine_4b_m16_tc = (is_cuda && has_matrix_units)
+            .then(|| lib.kernel("qmm_affine_4b_m16_tc").ok())
+            .flatten();
+        let (splitk_partial, splitk_locks) = if qmm_affine_4b_m16_tc.is_some() {
+            let partial = dev.alloc_buffer(
+                M16_SPLITK_MAX_TILES * M16_SPLITK_MAX_SLICES * 512 * 4,
+                Placement::Device,
+            )?;
+            let locks = dev.alloc_zeroed_buffer(M16_SPLITK_MAX_TILES * 4, Placement::Device)?;
+            (Some(partial), Some(locks))
+        } else {
+            (None, None)
+        };
         Ok(Self {
             is_cuda,
             qmv_affine_packed: lib.kernel("qmv_affine_packed")?,
@@ -91,9 +112,7 @@ impl<B: Backend> SharedQuantOps<B> {
             qmv_affine_8b_smallm: lib.kernel("qmv_affine_8b_smallm")?,
             qmv_affine_4b_smallm: lib.kernel("qmv_affine_4b_smallm")?,
             qmv_affine_4b_medm: lib.kernel("qmv_affine_4b_medm").ok(),
-            qmm_affine_4b_m16_tc: (is_cuda && has_matrix_units)
-                .then(|| lib.kernel("qmm_affine_4b_m16_tc").ok())
-                .flatten(),
+            qmm_affine_4b_m16_tc,
             qmm_affine_8b: lib.kernel("qmm_affine_8b")?,
             qmm_affine_4b: lib.kernel("qmm_affine_4b")?,
             qmm_nax_8b: has_matrix_units
@@ -118,6 +137,8 @@ impl<B: Backend> SharedQuantOps<B> {
             qmv_lm_head_argmax_8b_masked: lib.kernel("qmv_lm_head_argmax_8b_masked").ok(),
             qmv_lm_head_argmax_4b_masked: lib.kernel("qmv_lm_head_argmax_4b_masked").ok(),
             argmax_reduce_partials_f32: lib.kernel("argmax_reduce_partials_f32")?,
+            splitk_partial,
+            splitk_locks,
             dummy_buf: dev.alloc_buffer(64, Placement::Device)?,
         })
     }
@@ -300,9 +321,35 @@ impl<B: Backend> SharedQuantOps<B> {
             && w.bits == 4
             && w.in_dim.is_multiple_of(64)
             && w.group_size >= 32
-            && (((4..=32).contains(&m) && n_s >= 4096) || (9..=32).contains(&m))
+            && (((4..=32).contains(&m) && n_s >= 2048) || (9..=32).contains(&m))
             && let Some(m16_tc) = self.qmm_affine_4b_m16_tc.as_ref()
         {
+            let grid_x = n_s.div_ceil(32);
+            let grid_y = m_s.div_ceil(16);
+            let total_tiles = grid_x.saturating_mul(grid_y);
+            let num_k = (w.in_dim as usize) / 64;
+            let split_k: u32 = if self.splitk_partial.is_some()
+                && self.splitk_locks.is_some()
+                && total_tiles <= M16_SPLITK_MAX_TILES
+            {
+                if total_tiles <= 192 && num_k >= 32 {
+                    4
+                } else if total_tiles <= 384 && num_k >= 16 {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                1
+            };
+            let partial_view = self
+                .splitk_partial
+                .as_ref()
+                .map_or_else(|| self.dummy_buf.view(), DeviceBuffer::view);
+            let locks_view = self
+                .splitk_locks
+                .as_ref()
+                .map_or_else(|| self.dummy_buf.view(), DeviceBuffer::view);
             batch.set_kernel(m16_tc)?;
             batch.set_buffer(0, x)?;
             batch.set_buffer(1, w.w_q)?;
@@ -310,13 +357,15 @@ impl<B: Backend> SharedQuantOps<B> {
             batch.set_buffer(3, w.biases)?;
             batch.set_buffer(4, self.dummy_buf.view())?;
             batch.set_buffer(5, out)?;
-            batch.set_bytes(6, &m)?;
-            batch.set_bytes(7, &w.in_dim)?;
-            batch.set_bytes(8, &w.out_dim)?;
-            batch.set_bytes(9, &w.group_size)?;
-            batch.set_bytes(10, &has_bias)?;
-            return batch
-                .dispatch_threadgroups((n_s.div_ceil(32), m_s.div_ceil(16), 1), (128, 1, 1));
+            batch.set_buffer(6, partial_view)?;
+            batch.set_buffer(7, locks_view)?;
+            batch.set_bytes(8, &m)?;
+            batch.set_bytes(9, &w.in_dim)?;
+            batch.set_bytes(10, &w.out_dim)?;
+            batch.set_bytes(11, &w.group_size)?;
+            batch.set_bytes(12, &has_bias)?;
+            batch.set_bytes(13, &split_k)?;
+            return batch.dispatch_threadgroups((grid_x, grid_y, split_k as usize), (128, 1, 1));
         }
 
         if (2..=4).contains(&m) || (self.is_cuda && w.bits == 4 && (2..=8).contains(&m)) {

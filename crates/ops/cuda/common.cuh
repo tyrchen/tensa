@@ -810,6 +810,208 @@ __device__ __forceinline__ void tensa_mma_m16n8k64_nvfp4(
 #endif
 
 // ---------------------------------------------------------------------------
+// Shared branchless FP4 (E2M1) & FP8 (E4M3FN) vector decoders (Marlin-style
+// IEEE-754 exponent-re-bias via non-FTZ `mul.rn.f16x2`, zero constant-cache
+// serialization, zero warp divergence, 100% bit-exact across normal & subnormal).
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ uint tensa_mul_f16x2(uint a, uint b) {
+    uint out;
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(out) : "r"(a), "r"(b));
+    return out;
+}
+
+__device__ __forceinline__ void tensa_e2m1_u16_to_f16x2_x2(
+    ushort pk,
+    uint& h01,
+    uint& h23
+) {
+#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    asm(
+        "{\n\t"
+        " .reg .b8 b0, b1;\n\t"
+        " mov.b16 {b0, b1}, %2;\n\t"
+        " cvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
+        " cvt.rn.f16x2.e2m1x2 %1, b1;\n\t"
+        "}"
+        : "=r"(h01), "=r"(h23)
+        : "h"(pk)
+    );
+#else
+    // Exact E2M1 -> FP16x2: place sign at [15,31] and [e1,e0,m] at [11:9,27:25]
+    // (raw = val * 2^-14, subnormal 0x0200 = 2^-15 for mag=1), then non-FTZ
+    // mul.rn.f16x2 by 2^14 (0x74007400) -> exact {+-0, +-0.5, +-1, +-1.5, +-2, +-3, +-4, +-6}.
+    constexpr uint F16X2_2P14 = 0x74007400u;
+    const uint p = static_cast<uint>(pk);
+    const uint t01 = (p & 0x000Fu) | ((p & 0x00F0u) << 12);
+    const uint t23 = ((p >> 8) & 0x000Fu) | ((p & 0xF000u) << 4);
+    const uint r01 = ((t01 & 0x00080008u) << 12) | ((t01 & 0x00070007u) << 9);
+    const uint r23 = ((t23 & 0x00080008u) << 12) | ((t23 & 0x00070007u) << 9);
+    h01 = tensa_mul_f16x2(r01, F16X2_2P14);
+    h23 = tensa_mul_f16x2(r23, F16X2_2P14);
+#endif
+}
+
+// Marlin-style 15-instruction 8-nibble E2M1 -> 4x FP16x2 unpack (1.875 inst/weight):
+//   h04 = (n0, n4), h15 = (n1, n5), h26 = (n2, n6), h37 = (n3, n7).
+__device__ __forceinline__ void tensa_e2m1_u32_to_f16x2_x4(
+    uint w32,
+    uint& h04,
+    uint& h15,
+    uint& h26,
+    uint& h37
+) {
+    constexpr uint SIGN_MASK  = 0x80008000u;
+    constexpr uint MAG_MASK   = 0x70007000u;
+    constexpr uint F16X2_2P14 = 0x74007400u;
+    uint q = w32;
+    const uint r37 = (q & SIGN_MASK) | ((q & MAG_MASK) >> 3); q <<= 4;
+    const uint r26 = (q & SIGN_MASK) | ((q & MAG_MASK) >> 3); q <<= 4;
+    const uint r15 = (q & SIGN_MASK) | ((q & MAG_MASK) >> 3); q <<= 4;
+    const uint r04 = (q & SIGN_MASK) | ((q & MAG_MASK) >> 3);
+    h37 = tensa_mul_f16x2(r37, F16X2_2P14);
+    h26 = tensa_mul_f16x2(r26, F16X2_2P14);
+    h15 = tensa_mul_f16x2(r15, F16X2_2P14);
+    h04 = tensa_mul_f16x2(r04, F16X2_2P14);
+}
+
+__device__ __forceinline__ float4 tensa_e2m1_u16_to_f32x4(ushort pk) {
+    uint h01, h23;
+    tensa_e2m1_u16_to_f16x2_x2(pk, h01, h23);
+    return make_float4(
+        f16_to_f32(static_cast<ushort>(h01 & 0xFFFFu)),
+        f16_to_f32(static_cast<ushort>(h01 >> 16)),
+        f16_to_f32(static_cast<ushort>(h23 & 0xFFFFu)),
+        f16_to_f32(static_cast<ushort>(h23 >> 16))
+    );
+}
+
+// Branchless OCP FP8 E4M3FN pair -> FP16x2 (`cvt.rn.f16x2.e4m3x2` on SM89+,
+// exact `mul.rn.f16x2(..., 2^8)` on SM80 across normals and subnormals `m * 2^-9`).
+template <bool CHECK_NAN>
+__device__ __forceinline__ uint tensa_e4m3x2_to_f16x2(ushort b2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint h01;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h01) : "h"(b2));
+    return h01;
+#else
+    constexpr uint F16X2_2P8 = 0x5C005C00u;
+    const uint p = static_cast<uint>(b2);
+    const uint t = (p & 0x00FFu) | ((p & 0xFF00u) << 8);
+    const uint r = ((t & 0x00800080u) << 8) | ((t & 0x007F007Fu) << 7);
+    uint h01 = tensa_mul_f16x2(r, F16X2_2P8);
+    if constexpr (CHECK_NAN) {
+        if ((b2 & 0x7Fu) == 0x7Fu) h01 = (h01 & 0xFFFF0000u) | 0x00007E00u;
+        if (((b2 >> 8) & 0x7Fu) == 0x7Fu) h01 = (h01 & 0x0000FFFFu) | 0x7E000000u;
+    }
+    return h01;
+#endif
+}
+
+template <bool CHECK_NAN = false>
+__device__ __forceinline__ float tensa_e4m3_to_f32(uchar b) {
+    const uint h01 = tensa_e4m3x2_to_f16x2<CHECK_NAN>(static_cast<ushort>(b));
+    return f16_to_f32(static_cast<ushort>(h01 & 0xFFFFu));
+}
+
+template <bool CHECK_NAN = false>
+__device__ __forceinline__ float2 tensa_e4m3x2_to_f32(ushort b2) {
+    const uint h01 = tensa_e4m3x2_to_f16x2<CHECK_NAN>(b2);
+    return make_float2(
+        f16_to_f32(static_cast<ushort>(h01 & 0xFFFFu)),
+        f16_to_f32(static_cast<ushort>(h01 >> 16))
+    );
+}
+
+__device__ __forceinline__ float4 tensa_e4m3x4_to_f32x4(uint pk) {
+    const uint h01 = tensa_e4m3x2_to_f16x2<true>(static_cast<ushort>(pk & 0xFFFFu));
+    const uint h23 = tensa_e4m3x2_to_f16x2<true>(static_cast<ushort>(pk >> 16));
+    return make_float4(
+        f16_to_f32(static_cast<ushort>(h01 & 0xFFFFu)),
+        f16_to_f32(static_cast<ushort>(h01 >> 16)),
+        f16_to_f32(static_cast<ushort>(h23 & 0xFFFFu)),
+        f16_to_f32(static_cast<ushort>(h23 >> 16))
+    );
+}
+
+__device__ __forceinline__ float tensa_nvfp4_dot_u32_u4(uint w32, uint4 av) {
+    const float a0 = bf16_to_f32(av.x & 0xFFFFu), a1 = bf16_to_f32(av.x >> 16);
+    const float a2 = bf16_to_f32(av.y & 0xFFFFu), a3 = bf16_to_f32(av.y >> 16);
+    const float a4 = bf16_to_f32(av.z & 0xFFFFu), a5 = bf16_to_f32(av.z >> 16);
+    const float a6 = bf16_to_f32(av.w & 0xFFFFu), a7 = bf16_to_f32(av.w >> 16);
+#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    const float4 w0 = tensa_e2m1_u16_to_f32x4(static_cast<ushort>(w32 & 0xFFFFu));
+    const float4 w1 = tensa_e2m1_u16_to_f32x4(static_cast<ushort>(w32 >> 16));
+    return tensa_dot4(make_float4(a0, a1, a2, a3), w0)
+         + tensa_dot4(make_float4(a4, a5, a6, a7), w1);
+#else
+    uint h04, h15, h26, h37;
+    tensa_e2m1_u32_to_f16x2_x4(w32, h04, h15, h26, h37);
+    const float d0 = fmaf(a0, f16_to_f32(static_cast<ushort>(h04 & 0xFFFFu)),
+                     fmaf(a1, f16_to_f32(static_cast<ushort>(h15 & 0xFFFFu)),
+                     fmaf(a2, f16_to_f32(static_cast<ushort>(h26 & 0xFFFFu)),
+                          a3 * f16_to_f32(static_cast<ushort>(h37 & 0xFFFFu)))));
+    const float d1 = fmaf(a4, f16_to_f32(static_cast<ushort>(h04 >> 16)),
+                     fmaf(a5, f16_to_f32(static_cast<ushort>(h15 >> 16)),
+                     fmaf(a6, f16_to_f32(static_cast<ushort>(h26 >> 16)),
+                          a7 * f16_to_f32(static_cast<ushort>(h37 >> 16)))));
+    return d0 + d1;
+#endif
+}
+
+__device__ __forceinline__ float tensa_nvfp4_dot_blk16_u2_u4(uint2 pk, uint4 av0, uint4 av1) {
+    return tensa_nvfp4_dot_u32_u4(pk.x, av0) + tensa_nvfp4_dot_u32_u4(pk.y, av1);
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// Bit-exact NVFP4 8-weight dequantization into 8 packed BF16 values (`uint4`):
+// Product `E2M1 * UE4M3` lies in `{0} U [2^-10, 2688]` with at most 6 significant bits
+// (vs FP16's 11-bit significand and [2^-14, 65504] normal range), so `mul.rn.f16x2`
+// is 100% bit-exact before `cvt.rn.bf16x2.f32`.
+__device__ __forceinline__ uint4 tensa_nvfp4_dequant_8_to_bf16_u4(uint pk32, uchar sc_byte) {
+    const ushort s2 = static_cast<ushort>(sc_byte) | (static_cast<ushort>(sc_byte) << 8);
+    const uint sc_h2 = tensa_e4m3x2_to_f16x2<false>(s2);
+#if defined(TENSA_CUDA_SM120A) && __CUDA_ARCH__ >= 1200
+    uint h01, h23, h45, h67;
+    tensa_e2m1_u16_to_f16x2_x2(static_cast<ushort>(pk32 & 0xFFFFu), h01, h23);
+    tensa_e2m1_u16_to_f16x2_x2(static_cast<ushort>(pk32 >> 16), h45, h67);
+    h01 = tensa_mul_f16x2(h01, sc_h2);
+    h23 = tensa_mul_f16x2(h23, sc_h2);
+    h45 = tensa_mul_f16x2(h45, sc_h2);
+    h67 = tensa_mul_f16x2(h67, sc_h2);
+    return make_uint4(
+        tensa_f32x2_to_bf16x2(f16_to_f32(static_cast<ushort>(h01 & 0xFFFFu)), f16_to_f32(static_cast<ushort>(h01 >> 16))),
+        tensa_f32x2_to_bf16x2(f16_to_f32(static_cast<ushort>(h23 & 0xFFFFu)), f16_to_f32(static_cast<ushort>(h23 >> 16))),
+        tensa_f32x2_to_bf16x2(f16_to_f32(static_cast<ushort>(h45 & 0xFFFFu)), f16_to_f32(static_cast<ushort>(h45 >> 16))),
+        tensa_f32x2_to_bf16x2(f16_to_f32(static_cast<ushort>(h67 & 0xFFFFu)), f16_to_f32(static_cast<ushort>(h67 >> 16)))
+    );
+#else
+    uint h04, h15, h26, h37;
+    tensa_e2m1_u32_to_f16x2_x4(pk32, h04, h15, h26, h37);
+    h04 = tensa_mul_f16x2(h04, sc_h2);
+    h15 = tensa_mul_f16x2(h15, sc_h2);
+    h26 = tensa_mul_f16x2(h26, sc_h2);
+    h37 = tensa_mul_f16x2(h37, sc_h2);
+    return make_uint4(
+        tensa_f32x2_to_bf16x2(f16_to_f32(static_cast<ushort>(h04 & 0xFFFFu)), f16_to_f32(static_cast<ushort>(h15 & 0xFFFFu))),
+        tensa_f32x2_to_bf16x2(f16_to_f32(static_cast<ushort>(h26 & 0xFFFFu)), f16_to_f32(static_cast<ushort>(h37 & 0xFFFFu))),
+        tensa_f32x2_to_bf16x2(f16_to_f32(static_cast<ushort>(h04 >> 16)),      f16_to_f32(static_cast<ushort>(h15 >> 16))),
+        tensa_f32x2_to_bf16x2(f16_to_f32(static_cast<ushort>(h26 >> 16)),      f16_to_f32(static_cast<ushort>(h37 >> 16)))
+    );
+#endif
+}
+
+__device__ __forceinline__ void tensa_nvfp4_dequant_16_to_bf16_u4x2(
+    uint2 pk,
+    uchar sc_byte,
+    uint4& b0,
+    uint4& b1
+) {
+    b0 = tensa_nvfp4_dequant_8_to_bf16_u4(pk.x, sc_byte);
+    b1 = tensa_nvfp4_dequant_8_to_bf16_u4(pk.y, sc_byte);
+}
+#endif
+
+// ---------------------------------------------------------------------------
 // Constant-offset `.param` table selectors (prevents NVRTC `.local` spills
 // when indexing by-value 16-entry pointer/scalar tables with runtime slot id).
 // ---------------------------------------------------------------------------

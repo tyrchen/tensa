@@ -133,112 +133,20 @@ __device__ __forceinline__ float moe_bf16_sum_u4(uint4 xv) {
           + (bf16_to_f32(xv.w & 0xffffu) + bf16_to_f32(xv.w >> 16)));
 }
 
-__device__ __forceinline__ float moe_fp4_nibble_f32(uint nib) {
-    uint mag = nib & 7u;
-    float val = (mag == 0u) ? 0.0f
-              : (mag == 1u) ? 0.5f
-              : (mag == 2u) ? 1.0f
-              : (mag == 3u) ? 1.5f
-              : (mag == 4u) ? 2.0f
-              : (mag == 5u) ? 3.0f
-              : (mag == 6u) ? 4.0f : 6.0f;
-    return ((nib & 8u) != 0u) ? -val : val;
-}
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-__device__ __forceinline__ float moe_f16_bits_to_f32(ushort h) {
-    float out;
-    asm("cvt.f32.f16 %0, %1;" : "=f"(out) : "h"(h));
-    return out;
-}
-#endif
-
 __device__ __forceinline__ float4 moe_decode_fp4_u16_f32(ushort pk) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    uint h01, h23;
-    asm(
-        "{\n\t"
-        " .reg .b8 b0, b1;\n\t"
-        " mov.b16 {b0, b1}, %2;\n\t"
-        " cvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
-        " cvt.rn.f16x2.e2m1x2 %1, b1;\n\t"
-        "}"
-        : "=r"(h01), "=r"(h23)
-        : "h"(pk)
-    );
-    return make_float4(
-        moe_f16_bits_to_f32(static_cast<ushort>(h01 & 0xFFFFu)),
-        moe_f16_bits_to_f32(static_cast<ushort>(h01 >> 16)),
-        moe_f16_bits_to_f32(static_cast<ushort>(h23 & 0xFFFFu)),
-        moe_f16_bits_to_f32(static_cast<ushort>(h23 >> 16))
-    );
-#else
-    return make_float4(
-        moe_fp4_nibble_f32(pk & 15u),
-        moe_fp4_nibble_f32((pk >> 4u) & 15u),
-        moe_fp4_nibble_f32((pk >> 8u) & 15u),
-        moe_fp4_nibble_f32((pk >> 12u) & 15u)
-    );
-#endif
+    return tensa_e2m1_u16_to_f32x4(pk);
 }
 
 __device__ __forceinline__ float moe_e4m3_to_f32(uchar b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    uint h2;
-    const ushort packed = static_cast<ushort>(b);
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(packed));
-    return moe_f16_bits_to_f32(static_cast<ushort>(h2 & 0xFFFFu));
-#else
-    uint sign = static_cast<uint>(b & 0x80u) << 24u;
-    uint exp = (static_cast<uint>(b) >> 3u) & 0x0Fu;
-    uint mant = static_cast<uint>(b) & 0x07u;
-    if (exp == 0u) {
-        if (mant == 0u) return __uint_as_float(sign);
-        float v = static_cast<float>(mant) * (1.0f / 512.0f);
-        return (sign != 0u) ? -v : v;
-    }
-    if (exp == 15u && mant == 7u) return __int_as_float(0x7fc00000);
-    return __uint_as_float(sign | ((exp + 120u) << 23u) | (mant << 20u));
-#endif
+    return tensa_e4m3_to_f32<false>(b);
 }
 
 __device__ __forceinline__ float2 moe_e4m3x2_to_f32(ushort b2) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    uint h2;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(b2));
-    return make_float2(
-        moe_f16_bits_to_f32(static_cast<ushort>(h2 & 0xFFFFu)),
-        moe_f16_bits_to_f32(static_cast<ushort>(h2 >> 16))
-    );
-#else
-    return make_float2(
-        moe_e4m3_to_f32(static_cast<uchar>(b2 & 0xFFu)),
-        moe_e4m3_to_f32(static_cast<uchar>(b2 >> 8))
-    );
-#endif
+    return tensa_e4m3x2_to_f32<false>(b2);
 }
 
 __device__ __forceinline__ float moe_nvfp4_dot_blk16_u2_u4(uint2 pk, uint4 xv0, uint4 xv1) {
-    const float4 a0 = make_float4(
-        bf16_to_f32(xv0.x & 0xFFFFu), bf16_to_f32(xv0.x >> 16),
-        bf16_to_f32(xv0.y & 0xFFFFu), bf16_to_f32(xv0.y >> 16)
-    );
-    const float4 a1 = make_float4(
-        bf16_to_f32(xv0.z & 0xFFFFu), bf16_to_f32(xv0.z >> 16),
-        bf16_to_f32(xv0.w & 0xFFFFu), bf16_to_f32(xv0.w >> 16)
-    );
-    const float4 a2 = make_float4(
-        bf16_to_f32(xv1.x & 0xFFFFu), bf16_to_f32(xv1.x >> 16),
-        bf16_to_f32(xv1.y & 0xFFFFu), bf16_to_f32(xv1.y >> 16)
-    );
-    const float4 a3 = make_float4(
-        bf16_to_f32(xv1.z & 0xFFFFu), bf16_to_f32(xv1.z >> 16),
-        bf16_to_f32(xv1.w & 0xFFFFu), bf16_to_f32(xv1.w >> 16)
-    );
-    return tensa_dot4(a0, moe_decode_fp4_u16_f32(static_cast<ushort>(pk.x & 0xFFFFu)))
-         + tensa_dot4(a1, moe_decode_fp4_u16_f32(static_cast<ushort>(pk.x >> 16)))
-         + tensa_dot4(a2, moe_decode_fp4_u16_f32(static_cast<ushort>(pk.y & 0xFFFFu)))
-         + tensa_dot4(a3, moe_decode_fp4_u16_f32(static_cast<ushort>(pk.y >> 16)));
+    return tensa_nvfp4_dot_blk16_u2_u4(pk, xv0, xv1);
 }
 
 __device__ __forceinline__ float moe_ue8m0_to_f32(uchar e) {
@@ -1731,12 +1639,11 @@ TENSA_KERNEL mxfp8_moe_up_relu2_bf16(
         float bdot = 0.0f;
         for (uint q = 0u; q < 32u; q += 4u) {
             float4 av = bf16x4_to_f32x4(x_row + k0 + q);
-            float4 wv = make_float4(
-                moe_e4m3_to_f32(w_row[k0 + q]),
-                moe_e4m3_to_f32(w_row[k0 + q + 1u]),
-                moe_e4m3_to_f32(w_row[k0 + q + 2u]),
-                moe_e4m3_to_f32(w_row[k0 + q + 3u])
-            );
+            uint wpk = static_cast<uint>(w_row[k0 + q])
+                     | (static_cast<uint>(w_row[k0 + q + 1u]) << 8)
+                     | (static_cast<uint>(w_row[k0 + q + 2u]) << 16)
+                     | (static_cast<uint>(w_row[k0 + q + 3u]) << 24);
+            float4 wv = tensa_e4m3x4_to_f32x4(wpk);
             bdot += tensa_dot4(av, wv);
         }
         acc = fmaf(bdot, sc, acc);
@@ -3117,7 +3024,7 @@ __device__ __forceinline__ void nvfp4_moe_grouped_tc_impl(
     const uchar* w_base = W + w_row_idx * packed_cols;
     const uchar* s_base = WS + w_row_idx * scale_cols;
 
-    auto issue_stage = [&](uint k0, uint st) {
+    auto issue_a = [&](uint k0, uint st) {
         ushort* a_dst = sA[st] + ar * K_PAD + ac;
         const bool a_ok = valid_a && (k0 + ac + 8u <= k_dim);
         if (a_aligned) {
@@ -3128,28 +3035,25 @@ __device__ __forceinline__ void nvfp4_moe_grouped_tc_impl(
                 a_dst[i] = (valid_a && k0 + ac + i < k_dim) ? __ldg(a_base + k0 + ac + i) : 0u;
             }
         }
+    };
 
-        ushort* b_dst = sB[st] + br * K_PAD + bc;
-        if (valid_b && k0 + bc + 16u <= k_dim) {
+    auto prefetch_b = [&](uint k0, uint2& pk_out, uchar& sc_out, bool& ok_out) {
+        ok_out = valid_b && (k0 + bc + 16u <= k_dim);
+        if (ok_out) {
             const uint blk = (k0 + bc) >> 4;
-            const float sc = moe_e4m3_to_f32(__ldg(s_base + blk));
-            const uint2 pk = __ldg(reinterpret_cast<const uint2*>(w_base + ((k0 + bc) >> 1)));
-            const float4 f0 = moe_decode_fp4_u16_f32(static_cast<ushort>(pk.x & 0xFFFFu));
-            const float4 f1 = moe_decode_fp4_u16_f32(static_cast<ushort>(pk.x >> 16));
-            const float4 f2 = moe_decode_fp4_u16_f32(static_cast<ushort>(pk.y & 0xFFFFu));
-            const float4 f3 = moe_decode_fp4_u16_f32(static_cast<ushort>(pk.y >> 16));
-            const uint4 b0 = make_uint4(
-                tensa_f32x2_to_bf16x2(f0.x * sc, f0.y * sc),
-                tensa_f32x2_to_bf16x2(f0.z * sc, f0.w * sc),
-                tensa_f32x2_to_bf16x2(f1.x * sc, f1.y * sc),
-                tensa_f32x2_to_bf16x2(f1.z * sc, f1.w * sc)
-            );
-            const uint4 b1 = make_uint4(
-                tensa_f32x2_to_bf16x2(f2.x * sc, f2.y * sc),
-                tensa_f32x2_to_bf16x2(f2.z * sc, f2.w * sc),
-                tensa_f32x2_to_bf16x2(f3.x * sc, f3.y * sc),
-                tensa_f32x2_to_bf16x2(f3.z * sc, f3.w * sc)
-            );
+            sc_out = __ldg(s_base + blk);
+            pk_out = __ldg(reinterpret_cast<const uint2*>(w_base + ((k0 + bc) >> 1)));
+        } else {
+            sc_out = 0u;
+            pk_out = make_uint2(0u, 0u);
+        }
+    };
+
+    auto dequant_store_b = [&](uint st, uint2 pk, uchar sc, bool ok) {
+        ushort* b_dst = sB[st] + br * K_PAD + bc;
+        if (ok) {
+            uint4 b0, b1;
+            tensa_nvfp4_dequant_16_to_bf16_u4x2(pk, sc, b0, b1);
             *reinterpret_cast<uint4*>(b_dst) = b0;
             *reinterpret_cast<uint4*>(b_dst + 8u) = b1;
         } else {
@@ -3160,8 +3064,13 @@ __device__ __forceinline__ void nvfp4_moe_grouped_tc_impl(
 
     const uint num_k = (k_dim + BK - 1u) / BK;
     if (num_k > 0u) {
-        issue_stage(0u, 0u);
+        uint2 pk0;
+        uchar sc0;
+        bool ok0;
+        issue_a(0u, 0u);
         tensa_cp_async_commit();
+        prefetch_b(0u, pk0, sc0, ok0);
+        dequant_store_b(0u, pk0, sc0, ok0);
         tensa_cp_async_wait<0>();
         __syncthreads();
     }
@@ -3169,9 +3078,14 @@ __device__ __forceinline__ void nvfp4_moe_grouped_tc_impl(
     uint cur = 0u;
     for (uint kt = 0u; kt < num_k; ++kt) {
         const uint nxt = cur ^ 1u;
-        if (kt + 1u < num_k) {
-            issue_stage((kt + 1u) * BK, nxt);
+        const bool has_nxt = (kt + 1u < num_k);
+        uint2 pk_nxt = make_uint2(0u, 0u);
+        uchar sc_nxt = 0u;
+        bool ok_nxt = false;
+        if (has_nxt) {
+            issue_a((kt + 1u) * BK, nxt);
             tensa_cp_async_commit();
+            prefetch_b((kt + 1u) * BK, pk_nxt, sc_nxt, ok_nxt);
         }
 
         const uint mat = lane >> 3;
@@ -3195,7 +3109,8 @@ __device__ __forceinline__ void nvfp4_moe_grouped_tc_impl(
             tensa_mma_m16n8k16_bf16(acc[0][1], a0, bf1, acc[0][1]);
             tensa_mma_m16n8k16_bf16(acc[1][1], a1, bf1, acc[1][1]);
         }
-        if (kt + 1u < num_k) {
+        if (has_nxt) {
+            dequant_store_b(nxt, pk_nxt, sc_nxt, ok_nxt);
             tensa_cp_async_wait<0>();
             __syncthreads();
         }

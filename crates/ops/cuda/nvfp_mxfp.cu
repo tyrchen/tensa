@@ -57,136 +57,24 @@ struct QkL2ClipLogScaleParams {
     uint pad;
 };
 
-__device__ __constant__ float kNvfpFp4Lut[16] = {
-    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
-    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-};
-
-__device__ __forceinline__ float nvfp_decode_fp4_nibble(uint nib) {
-    return kNvfpFp4Lut[nib & 15u];
-}
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-__device__ __forceinline__ float nvfp_f16_bits_to_f32(ushort h) {
-    float out;
-    asm("cvt.f32.f16 %0, %1;" : "=f"(out) : "h"(h));
-    return out;
-}
-#endif
-
 __device__ __forceinline__ float4 nvfp_decode_fp4_u16(ushort pk) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    uint h01, h23;
-    asm(
-        "{\n\t"
-        " .reg .b8 b0, b1;\n\t"
-        " mov.b16 {b0, b1}, %2;\n\t"
-        " cvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
-        " cvt.rn.f16x2.e2m1x2 %1, b1;\n\t"
-        "}"
-        : "=r"(h01), "=r"(h23)
-        : "h"(pk)
-    );
-    return make_float4(
-        nvfp_f16_bits_to_f32(static_cast<ushort>(h01 & 0xFFFFu)),
-        nvfp_f16_bits_to_f32(static_cast<ushort>(h01 >> 16)),
-        nvfp_f16_bits_to_f32(static_cast<ushort>(h23 & 0xFFFFu)),
-        nvfp_f16_bits_to_f32(static_cast<ushort>(h23 >> 16))
-    );
-#else
-    return make_float4(
-        nvfp_decode_fp4_nibble(pk),
-        nvfp_decode_fp4_nibble(pk >> 4),
-        nvfp_decode_fp4_nibble(pk >> 8),
-        nvfp_decode_fp4_nibble(pk >> 12)
-    );
-#endif
+    return tensa_e2m1_u16_to_f32x4(pk);
 }
 
 __device__ __forceinline__ float nvfp_decode_f8e4m3(uchar bits) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    uint h01;
-    ushort in_u16 = static_cast<ushort>(bits);
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h01) : "h"(in_u16));
-    return nvfp_f16_bits_to_f32(static_cast<ushort>(h01 & 0xFFFFu));
-#else
-    uint sign = (static_cast<uint>(bits >> 7)) << 31;
-    uint exp = (bits >> 3) & 0x0Fu;
-    uint mant = bits & 0x07u;
-    if (exp == 0x0Fu && mant == 0x07u) {
-        return __uint_as_float(sign | 0x7FC00000u); // OCP quiet NaN
-    }
-    if (exp == 0u) {
-        if (mant == 0u) return __uint_as_float(sign);
-        float v = static_cast<float>(mant) * (1.0f / 512.0f);
-        return (sign != 0u) ? -v : v;
-    }
-    uint f32_exp = (exp + 120u) << 23;
-    uint f32_mant = mant << 20;
-    return __uint_as_float(sign | f32_exp | f32_mant);
-#endif
+    return tensa_e4m3_to_f32<false>(bits);
 }
 
 __device__ __forceinline__ float2 nvfp_decode_f8e4m3x2(ushort bits2) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    uint h01;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h01) : "h"(bits2));
-    return make_float2(
-        nvfp_f16_bits_to_f32(static_cast<ushort>(h01 & 0xFFFFu)),
-        nvfp_f16_bits_to_f32(static_cast<ushort>(h01 >> 16))
-    );
-#else
-    return make_float2(
-        nvfp_decode_f8e4m3(static_cast<uchar>(bits2 & 0xFFu)),
-        nvfp_decode_f8e4m3(static_cast<uchar>(bits2 >> 8))
-    );
-#endif
+    return tensa_e4m3x2_to_f32<false>(bits2);
 }
 
 __device__ __forceinline__ float nvfp4_dot_blk16_u2_u4(uint2 pk, uint4 av0, uint4 av1) {
-    const float4 a0 = make_float4(
-        bf16_to_f32(av0.x & 0xFFFFu), bf16_to_f32(av0.x >> 16),
-        bf16_to_f32(av0.y & 0xFFFFu), bf16_to_f32(av0.y >> 16)
-    );
-    const float4 a1 = make_float4(
-        bf16_to_f32(av0.z & 0xFFFFu), bf16_to_f32(av0.z >> 16),
-        bf16_to_f32(av0.w & 0xFFFFu), bf16_to_f32(av0.w >> 16)
-    );
-    const float4 a2 = make_float4(
-        bf16_to_f32(av1.x & 0xFFFFu), bf16_to_f32(av1.x >> 16),
-        bf16_to_f32(av1.y & 0xFFFFu), bf16_to_f32(av1.y >> 16)
-    );
-    const float4 a3 = make_float4(
-        bf16_to_f32(av1.z & 0xFFFFu), bf16_to_f32(av1.z >> 16),
-        bf16_to_f32(av1.w & 0xFFFFu), bf16_to_f32(av1.w >> 16)
-    );
-    return tensa_dot4(a0, nvfp_decode_fp4_u16(static_cast<ushort>(pk.x & 0xFFFFu)))
-         + tensa_dot4(a1, nvfp_decode_fp4_u16(static_cast<ushort>(pk.x >> 16)))
-         + tensa_dot4(a2, nvfp_decode_fp4_u16(static_cast<ushort>(pk.y & 0xFFFFu)))
-         + tensa_dot4(a3, nvfp_decode_fp4_u16(static_cast<ushort>(pk.y >> 16)));
+    return tensa_nvfp4_dot_blk16_u2_u4(pk, av0, av1);
 }
 
 __device__ __forceinline__ float4 nvfp_decode_fp8_u32(uint pk) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    uint h01, h23;
-    ushort lo = static_cast<ushort>(pk & 0xFFFFu);
-    ushort hi = static_cast<ushort>(pk >> 16);
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h01) : "h"(lo));
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h23) : "h"(hi));
-    return make_float4(
-        nvfp_f16_bits_to_f32(static_cast<ushort>(h01 & 0xFFFFu)),
-        nvfp_f16_bits_to_f32(static_cast<ushort>(h01 >> 16)),
-        nvfp_f16_bits_to_f32(static_cast<ushort>(h23 & 0xFFFFu)),
-        nvfp_f16_bits_to_f32(static_cast<ushort>(h23 >> 16))
-    );
-#else
-    return make_float4(
-        nvfp_decode_f8e4m3(static_cast<uchar>(pk & 255u)),
-        nvfp_decode_f8e4m3(static_cast<uchar>((pk >> 8) & 255u)),
-        nvfp_decode_f8e4m3(static_cast<uchar>((pk >> 16) & 255u)),
-        nvfp_decode_f8e4m3(static_cast<uchar>(pk >> 24))
-    );
-#endif
+    return tensa_e4m3x4_to_f32x4(pk);
 }
 
 __device__ __forceinline__ float nvfp_ue8m0_to_float(uchar e) {
@@ -916,7 +804,7 @@ __device__ __forceinline__ void nvfp4_tc_64x64_impl(
     const uchar* w_row_ptr = W + static_cast<ulong>(valid_b ? gc : 0u) * packed_cols;
     const uchar* s_row_ptr = WS + static_cast<ulong>(valid_b ? gc : 0u) * scale_cols;
 
-    auto issue_stage = [&](uint k0, uint st) {
+    auto issue_a = [&](uint k0, uint st) {
         ushort* a_dst = sA[st] + lr * K_PAD + lc;
         const bool a_ok = valid_a && (k0 + lc + 16u <= p.K);
         if (a_aligned) {
@@ -929,28 +817,25 @@ __device__ __forceinline__ void nvfp4_tc_64x64_impl(
             *reinterpret_cast<uint4*>(a_dst) = make_uint4(0u, 0u, 0u, 0u);
             *reinterpret_cast<uint4*>(a_dst + 8u) = make_uint4(0u, 0u, 0u, 0u);
         }
+    };
 
-        ushort* b_dst = sB[st] + lr * K_PAD + lc;
-        if (valid_b && k0 + lc + 16u <= p.K) {
+    auto prefetch_b = [&](uint k0, uint2& pk_out, uchar& sc_out, bool& ok_out) {
+        ok_out = valid_b && (k0 + lc + 16u <= p.K);
+        if (ok_out) {
             const uint blk = (k0 + lc) >> 4;
-            const float sc = nvfp_decode_f8e4m3(__ldg(s_row_ptr + blk));
-            const uint2 pk = __ldg(reinterpret_cast<const uint2*>(w_row_ptr + (blk << 3)));
-            const float4 f0 = nvfp_decode_fp4_u16(static_cast<ushort>(pk.x & 0xffffu));
-            const float4 f1 = nvfp_decode_fp4_u16(static_cast<ushort>(pk.x >> 16));
-            const float4 f2 = nvfp_decode_fp4_u16(static_cast<ushort>(pk.y & 0xffffu));
-            const float4 f3 = nvfp_decode_fp4_u16(static_cast<ushort>(pk.y >> 16));
-            const uint4 b0 = make_uint4(
-                tensa_f32x2_to_bf16x2(f0.x * sc, f0.y * sc),
-                tensa_f32x2_to_bf16x2(f0.z * sc, f0.w * sc),
-                tensa_f32x2_to_bf16x2(f1.x * sc, f1.y * sc),
-                tensa_f32x2_to_bf16x2(f1.z * sc, f1.w * sc)
-            );
-            const uint4 b1 = make_uint4(
-                tensa_f32x2_to_bf16x2(f2.x * sc, f2.y * sc),
-                tensa_f32x2_to_bf16x2(f2.z * sc, f2.w * sc),
-                tensa_f32x2_to_bf16x2(f3.x * sc, f3.y * sc),
-                tensa_f32x2_to_bf16x2(f3.z * sc, f3.w * sc)
-            );
+            sc_out = __ldg(s_row_ptr + blk);
+            pk_out = __ldg(reinterpret_cast<const uint2*>(w_row_ptr + (blk << 3)));
+        } else {
+            sc_out = 0u;
+            pk_out = make_uint2(0u, 0u);
+        }
+    };
+
+    auto dequant_store_b = [&](uint st, uint2 pk, uchar sc, bool ok) {
+        ushort* b_dst = sB[st] + lr * K_PAD + lc;
+        if (ok) {
+            uint4 b0, b1;
+            tensa_nvfp4_dequant_16_to_bf16_u4x2(pk, sc, b0, b1);
             *reinterpret_cast<uint4*>(b_dst) = b0;
             *reinterpret_cast<uint4*>(b_dst + 8u) = b1;
         } else {
@@ -961,8 +846,13 @@ __device__ __forceinline__ void nvfp4_tc_64x64_impl(
 
     const uint num_k = p.K / BK;
     if (num_k > 0u) {
-        issue_stage(0u, 0u);
+        uint2 pk0;
+        uchar sc0;
+        bool ok0;
+        issue_a(0u, 0u);
         tensa_cp_async_commit();
+        prefetch_b(0u, pk0, sc0, ok0);
+        dequant_store_b(0u, pk0, sc0, ok0);
         tensa_cp_async_wait<0>();
         __syncthreads();
     }
@@ -977,9 +867,14 @@ __device__ __forceinline__ void nvfp4_tc_64x64_impl(
     uint cur = 0u;
     for (uint kt = 0u; kt < num_k; ++kt) {
         const uint nxt = cur ^ 1u;
-        if (kt + 1u < num_k) {
-            issue_stage((kt + 1u) * BK, nxt);
+        const bool has_nxt = (kt + 1u < num_k);
+        uint2 pk_nxt = make_uint2(0u, 0u);
+        uchar sc_nxt = 0u;
+        bool ok_nxt = false;
+        if (has_nxt) {
+            issue_a((kt + 1u) * BK, nxt);
             tensa_cp_async_commit();
+            prefetch_b((kt + 1u) * BK, pk_nxt, sc_nxt, ok_nxt);
         }
 
 #pragma unroll
@@ -1004,7 +899,8 @@ __device__ __forceinline__ void nvfp4_tc_64x64_impl(
             tensa_mma_m16n8k16_bf16(acc[0][3], a0, bf3, acc[0][3]);
             tensa_mma_m16n8k16_bf16(acc[1][3], a1, bf3, acc[1][3]);
         }
-        if (kt + 1u < num_k) {
+        if (has_nxt) {
+            dequant_store_b(nxt, pk_nxt, sc_nxt, ok_nxt);
             tensa_cp_async_wait<0>();
             __syncthreads();
         }
@@ -1180,18 +1076,23 @@ __device__ __forceinline__ uint4 nvfp4_dequant_8_to_bf16_u4(
     uint K
 ) {
     if (gk + 8u <= K) {
-        const float sc = nvfp_decode_f8e4m3(__ldg(s_row + (gk >> 4)));
+        const uchar sc_b = __ldg(s_row + (gk >> 4));
         const uint pk32 = __ldg(reinterpret_cast<const uint*>(w_row + (gk >> 1)));
-        const float4 f0 = nvfp_decode_fp4_u16(static_cast<ushort>(pk32 & 0xFFFFu));
-        const float4 f1 = nvfp_decode_fp4_u16(static_cast<ushort>(pk32 >> 16));
-        return make_uint4(
-            tensa_f32x2_to_bf16x2(f0.x * sc, f0.y * sc),
-            tensa_f32x2_to_bf16x2(f0.z * sc, f0.w * sc),
-            tensa_f32x2_to_bf16x2(f1.x * sc, f1.y * sc),
-            tensa_f32x2_to_bf16x2(f1.z * sc, f1.w * sc)
-        );
+        return tensa_nvfp4_dequant_8_to_bf16_u4(pk32, sc_b);
     }
     return make_uint4(0u, 0u, 0u, 0u);
+}
+
+__device__ __forceinline__ uint4 mxfp8_dequant_8_to_bf16_u4_raw(uint2 pk64, uchar sc_b) {
+    const float sc = nvfp_ue8m0_to_float(sc_b);
+    const float4 f0 = nvfp_decode_fp8_u32(pk64.x);
+    const float4 f1 = nvfp_decode_fp8_u32(pk64.y);
+    return make_uint4(
+        tensa_f32x2_to_bf16x2(f0.x * sc, f0.y * sc),
+        tensa_f32x2_to_bf16x2(f0.z * sc, f0.w * sc),
+        tensa_f32x2_to_bf16x2(f1.x * sc, f1.y * sc),
+        tensa_f32x2_to_bf16x2(f1.z * sc, f1.w * sc)
+    );
 }
 
 __device__ __forceinline__ uint4 mxfp8_dequant_8_to_bf16_u4(
@@ -1201,15 +1102,9 @@ __device__ __forceinline__ uint4 mxfp8_dequant_8_to_bf16_u4(
     uint K
 ) {
     if (gk + 8u <= K) {
-        const float sc = nvfp_ue8m0_to_float(__ldg(s_row + (gk >> 5)));
-        const uint2 pk64 = __ldg(reinterpret_cast<const uint2*>(w_row + gk));
-        const float4 f0 = nvfp_decode_fp8_u32(pk64.x);
-        const float4 f1 = nvfp_decode_fp8_u32(pk64.y);
-        return make_uint4(
-            tensa_f32x2_to_bf16x2(f0.x * sc, f0.y * sc),
-            tensa_f32x2_to_bf16x2(f0.z * sc, f0.w * sc),
-            tensa_f32x2_to_bf16x2(f1.x * sc, f1.y * sc),
-            tensa_f32x2_to_bf16x2(f1.z * sc, f1.w * sc)
+        return mxfp8_dequant_8_to_bf16_u4_raw(
+            __ldg(reinterpret_cast<const uint2*>(w_row + gk)),
+            __ldg(s_row + (gk >> 5))
         );
     }
     return make_uint4(0u, 0u, 0u, 0u);
@@ -1288,7 +1183,7 @@ __device__ __forceinline__ void nvfp_tc_128x128_impl(
     const uint sw_0 = nvfp_swizzle_c4(r_load, c4);
     const uint sw_1 = nvfp_swizzle_c4(r_load + 64u, c4);
 
-    auto load_stage = [&](uint kt, uint st) {
+    auto issue_a = [&](uint kt, uint st) {
         const uint k0 = kt * BK;
         const uint gk = k0 + c_off;
         const bool k_ok = (gk + 8u <= K);
@@ -1306,6 +1201,10 @@ __device__ __forceinline__ void nvfp_tc_128x128_impl(
             sA[st][sw_0] = *reinterpret_cast<const uint4*>(tmp0);
             sA[st][sw_1] = *reinterpret_cast<const uint4*>(tmp1);
         }
+    };
+
+    auto load_b_sync = [&](uint kt, uint st) {
+        const uint gk = kt * BK + c_off;
         if constexpr (IS_MXFP8) {
             sB[st][sw_0] = b0_ok ? mxfp8_dequant_8_to_bf16_u4(w_row0, s_row0, gk, K) : make_uint4(0u, 0u, 0u, 0u);
             sB[st][sw_1] = b1_ok ? mxfp8_dequant_8_to_bf16_u4(w_row1, s_row1, gk, K) : make_uint4(0u, 0u, 0u, 0u);
@@ -1315,10 +1214,16 @@ __device__ __forceinline__ void nvfp_tc_128x128_impl(
         }
     };
 
-    load_stage(0u, 0u);
+    issue_a(0u, 0u);
     tensa_cp_async_commit();
-    if (num_k > 1u) load_stage(1u, 1u);
-    tensa_cp_async_commit();
+    load_b_sync(0u, 0u);
+    if (num_k > 1u) {
+        issue_a(1u, 1u);
+        tensa_cp_async_commit();
+        load_b_sync(1u, 1u);
+    } else {
+        tensa_cp_async_commit();
+    }
     tensa_cp_async_wait<1>();
     __syncthreads();
 
@@ -1326,10 +1231,40 @@ __device__ __forceinline__ void nvfp_tc_128x128_impl(
     for (uint kt = 0u; kt < num_k; ++kt) {
         uint st2 = st + 2u;
         if (st2 >= 3u) st2 -= 3u;
-        if (kt + 2u < num_k) load_stage(kt + 2u, st2);
+        const bool has_next = (kt + 2u < num_k);
+        // Software-pipeline raw weight + scale __ldg BEFORE all 32 Tensor Core MMAs
+        // so HBM weight latency (~400 cycles) overlaps 100% behind MMA execution!
+        uint2 pk0_m = make_uint2(0u, 0u), pk1_m = make_uint2(0u, 0u);
+        uint pk0_f = 0u, pk1_f = 0u;
+        uchar sc0_n = 0u, sc1_n = 0u;
+        bool ok0_n = false, ok1_n = false;
+        if (has_next) {
+            issue_a(kt + 2u, st2);
+            const uint gk = (kt + 2u) * BK + c_off;
+            const bool k_ok = (gk + 8u <= K);
+            ok0_n = b0_ok && k_ok;
+            ok1_n = b1_ok && k_ok;
+            if constexpr (IS_MXFP8) {
+                if (ok0_n) { pk0_m = __ldg(reinterpret_cast<const uint2*>(w_row0 + gk)); sc0_n = __ldg(s_row0 + (gk >> 5)); }
+                if (ok1_n) { pk1_m = __ldg(reinterpret_cast<const uint2*>(w_row1 + gk)); sc1_n = __ldg(s_row1 + (gk >> 5)); }
+            } else {
+                if (ok0_n) { pk0_f = __ldg(reinterpret_cast<const uint*>(w_row0 + (gk >> 1))); sc0_n = __ldg(s_row0 + (gk >> 4)); }
+                if (ok1_n) { pk1_f = __ldg(reinterpret_cast<const uint*>(w_row1 + (gk >> 1))); sc1_n = __ldg(s_row1 + (gk >> 4)); }
+            }
+        }
         tensa_cp_async_commit();
 
         nvfp_mma_warp_k32_4x4(sA[st], sB[st], warp_m_row, warp_n_row, lane, c);
+
+        if (has_next) {
+            if constexpr (IS_MXFP8) {
+                sB[st2][sw_0] = ok0_n ? mxfp8_dequant_8_to_bf16_u4_raw(pk0_m, sc0_n) : make_uint4(0u, 0u, 0u, 0u);
+                sB[st2][sw_1] = ok1_n ? mxfp8_dequant_8_to_bf16_u4_raw(pk1_m, sc1_n) : make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                sB[st2][sw_0] = ok0_n ? tensa_nvfp4_dequant_8_to_bf16_u4(pk0_f, sc0_n) : make_uint4(0u, 0u, 0u, 0u);
+                sB[st2][sw_1] = ok1_n ? tensa_nvfp4_dequant_8_to_bf16_u4(pk1_f, sc1_n) : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
 
         tensa_cp_async_wait<1>();
         __syncthreads();
