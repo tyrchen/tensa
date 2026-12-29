@@ -980,7 +980,7 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                         64u32,
                         64usize,
                         128usize,
-                        128usize,
+                        256usize,
                         648usize,
                     )
                 } else {

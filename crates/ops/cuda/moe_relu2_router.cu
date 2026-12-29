@@ -3997,10 +3997,10 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_moe_marlin_down_combine_b1_f32(
     }
 }
 
-// Unified 1x4-warp (128-thread) 3-stage `cp.async` BF16 Marlin NVFP4 Grouped CSR MoE TC:
-//   - BM=16, BN=64,  BK=128 (12 KiB 3-stage BF16 sA, ZERO activation BF16->FP16 XU!)
-//   - BM=64, BN=128, BK=64  (24 KiB 3-stage BF16 sA, MI=4, 2 N16 tiles/warp = HALF scattered A
-//     reads, HALF ldmatrix, ZERO duplicate weight decode, ZERO XU!)
+// Unified 3-stage `cp.async` BF16 Marlin NVFP4 Grouped CSR MoE TC:
+//   - BM=16, BN=64,  BK=128 (1x4 warps = 128 thr, 25.6 KiB SMEM; uniform `cnt<=2` pure-register
+//     dot1/dot2 fast path bypasses SMEM/XU/barriers for 90%+ sparse experts at B=4/8/16!)
+//   - BM=64, BN=128, BK=64  (1x8 warps = 256 thr, 38.0 KiB SMEM, 32 acc regs/thread = ZERO spills!)
 template <uint BM, bool IS_DOWN, bool ATOMIC_OUT>
 __device__ __forceinline__ void nvfp4_moe_marlin_csr_tc_impl(
     const bf16_t* Act,
@@ -4018,8 +4018,10 @@ __device__ __forceinline__ void nvfp4_moe_marlin_csr_tc_impl(
 ) {
     constexpr uint BN = (BM == 64u) ? 128u : 64u;
     constexpr uint MI = (BM == 64u) ? 4u : 1u;
-    constexpr uint NI = (BM == 64u) ? 4u : 2u;
+    constexpr uint NI = 2u;
     constexpr bool K128 = (BM == 16u);
+    constexpr uint W_WARPS = K128 ? 4u : 8u;
+    constexpr uint W_SUB = K128 ? 2u : 1u;
 
     const uint simt_cnt = TileCount[0];
     const uint nax_cnt = TileCount[1];
@@ -4035,7 +4037,7 @@ __device__ __forceinline__ void nvfp4_moe_marlin_csr_tc_impl(
     const uint grid_stride = (gridDim.x > 0u) ? gridDim.x : 1u;
 
     const uint tid = thread_index_in_threadgroup();
-    const uint wn = tid >> 5;           // 0..3 -> 1x4 warps
+    const uint wn = tid >> 5;           // 0..3 (BM=16) or 0..7 (BM=64) -> 1 N16 tile per warp!
     const uint lane = tid & 31u;
     const uint gid = lane >> 2;
     const uint tid4 = lane & 3u;
@@ -4043,7 +4045,7 @@ __device__ __forceinline__ void nvfp4_moe_marlin_csr_tc_impl(
     const bool a_vec = ((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(Act) & 15u) == 0u);
     const bool aligned_bf16 = !IS_DOWN && ((out_dim & 1u) == 0u) && ((reinterpret_cast<size_t>(OutBf16) & 3u) == 0u);
 
-    const uint ar_base = tid >> 3;      // 0..15
+    const uint ar_base = tid >> 3;      // 0..15 (128 thr) or 0..31 (256 thr)
     const uint ac8 = tid & 7u;          // 0..7
     const uint a_kh = ac8 >> 2;         // 0..1
     const uint a_c4 = ac8 & 3u;         // 0..3
@@ -4051,10 +4053,10 @@ __device__ __forceinline__ void nvfp4_moe_marlin_csr_tc_impl(
 
     __shared__ uint tg_pairs[BM];
     __shared__ float tg_rw[BM];
-    // Full 3-stage cp.async for A + W + WS: 25.6 KiB (BM=16, 6 CTAs/SM) or 38.0 KiB (BM=64, 4 CTAs/SM)!
+    // Full 3-stage cp.async for A + W + WS: 25.6 KiB (BM=16) or 38.0 KiB (BM=64, 256 thr)!
     __shared__ uint4 sA[3][K128 ? 4u : 2u][BM * 4u];
-    __shared__ uint4 sW[3][4][2][32];
-    __shared__ uint2 sWS[3][4][2][8];
+    __shared__ uint4 sW[3][W_WARPS][W_SUB][32];
+    __shared__ uint2 sWS[3][W_WARPS][W_SUB][8];
 
     for (uint work = tgid.x; work < total_work; work += grid_stride) {
         const uint tile_idx = work / num_n_tiles;
@@ -4076,6 +4078,76 @@ __device__ __forceinline__ void nvfp4_moe_marlin_csr_tc_impl(
         }
         __syncthreads();
 
+        const uint nt0 = (out_base >> 4) + wn;
+        const bool nt0_ok = (nt0 < total_n16);
+        const ulong e_base = static_cast<ulong>(exp_id) * total_n16;
+        const uint4* w0_base = reinterpret_cast<const uint4*>(Wm)
+            + ((nt0_ok ? (e_base + nt0) : 0ull) * num_k64) * 32ull;
+        const uint2* s0_base = reinterpret_cast<const uint2*>(WSm)
+            + ((nt0_ok ? (e_base + nt0) : 0ull) * num_k64) * 8ull;
+
+        if constexpr (K128) {
+            // CTA-uniform pure-register fast path for sparse experts (`cnt <= 2`, 90%+ of tiles at
+            // B=4/8/16): zero SMEM roundtrip, zero ldmatrix, zero XU F2FP, zero inner barriers!
+            if (cnt <= 2u && a_vec) {
+                if (nt0_ok) {
+                    const uint pr0 = tg_pairs[0];
+                    const ulong r0 = IS_DOWN ? static_cast<ulong>(pr0) : static_cast<ulong>(pr0 / p.top_k);
+                    const uint* a0_u32 = reinterpret_cast<const uint*>(Act + r0 * static_cast<ulong>(k_dim));
+                    const uint c0 = (nt0 << 4) + gid;
+                    const uint c1 = c0 + 8u;
+                    auto emit_row = [&](uint pr, float rw, float a0, float a1) {
+                        a0 += __shfl_xor_sync(TENSA_FULL_MASK, a0, 1);
+                        a0 += __shfl_xor_sync(TENSA_FULL_MASK, a0, 2);
+                        a1 += __shfl_xor_sync(TENSA_FULL_MASK, a1, 1);
+                        a1 += __shfl_xor_sync(TENSA_FULL_MASK, a1, 2);
+                        if (tid4 == 0u) {
+                            if constexpr (IS_DOWN) {
+                                const float v0 = a0 * rw, v1 = a1 * rw;
+                                const ulong row_o = ATOMIC_OUT ? static_cast<ulong>(pr / p.top_k) : static_cast<ulong>(pr);
+                                if constexpr (ATOMIC_OUT) {
+                                    if (c0 < out_dim && v0 != 0.0f) tensa_red_add_f32(OutF32 + row_o * out_dim + c0, v0);
+                                    if (c1 < out_dim && v1 != 0.0f) tensa_red_add_f32(OutF32 + row_o * out_dim + c1, v1);
+                                } else {
+                                    if (c0 < out_dim) OutF32[row_o * out_dim + c0] = v0;
+                                    if (c1 < out_dim) OutF32[row_o * out_dim + c1] = v1;
+                                }
+                            } else {
+                                if (c0 < out_dim) OutBf16[static_cast<ulong>(pr) * out_dim + c0] = f32_to_bf16(relu2_f32_scalar(a0 * outer_scale));
+                                if (c1 < out_dim) OutBf16[static_cast<ulong>(pr) * out_dim + c1] = f32_to_bf16(relu2_f32_scalar(a1 * outer_scale));
+                            }
+                        }
+                    };
+                    float acc0_0 = 0.0f, acc1_0 = 0.0f;
+                    if (cnt == 1u) {
+                        for (uint kt = 0u; kt < num_k64; ++kt) {
+                            const uint4 q = __ldg(w0_base + static_cast<ulong>(kt) * 32ull + lane);
+                            const uint2 sc = __ldg(s0_base + static_cast<ulong>(kt) * 8ull + gid);
+                            tensa_nvfp4_marlin_dot_k64_n16(a0_u32 + (kt << 5), q, sc, tid4, acc0_0, acc1_0);
+                        }
+                        emit_row(pr0, IS_DOWN ? tg_rw[0] : 0.0f, acc0_0, acc1_0);
+                    } else {
+                        const uint pr1 = tg_pairs[1];
+                        const ulong r1 = IS_DOWN ? static_cast<ulong>(pr1) : static_cast<ulong>(pr1 / p.top_k);
+                        const uint* a1_u32 = reinterpret_cast<const uint*>(Act + r1 * static_cast<ulong>(k_dim));
+                        float acc0_1 = 0.0f, acc1_1 = 0.0f;
+                        for (uint kt = 0u; kt < num_k64; ++kt) {
+                            const uint4 q = __ldg(w0_base + static_cast<ulong>(kt) * 32ull + lane);
+                            const uint2 sc = __ldg(s0_base + static_cast<ulong>(kt) * 8ull + gid);
+                            tensa_nvfp4_marlin_dot2_k64_n16(
+                                a0_u32 + (kt << 5), a1_u32 + (kt << 5), q, sc, tid4,
+                                acc0_0, acc1_0, acc0_1, acc1_1
+                            );
+                        }
+                        emit_row(pr0, IS_DOWN ? tg_rw[0] : 0.0f, acc0_0, acc1_0);
+                        emit_row(pr1, IS_DOWN ? tg_rw[1] : 0.0f, acc0_1, acc1_1);
+                    }
+                }
+                __syncthreads();
+                continue;
+            }
+        }
+
         float c[MI][NI][4];
 #pragma unroll
         for (uint mi = 0u; mi < MI; ++mi) {
@@ -4085,18 +4157,8 @@ __device__ __forceinline__ void nvfp4_moe_marlin_csr_tc_impl(
             }
         }
 
-        const uint nt0 = (out_base >> 4) + (K128 ? wn : (wn << 1));
-        const uint nt1 = nt0 + 1u;
-        const bool nt0_ok = (nt0 < total_n16);
-        const bool nt1_ok = !K128 && (nt1 < total_n16);
-        const ulong e_base = static_cast<ulong>(exp_id) * total_n16;
-        const uint4* w0_base = reinterpret_cast<const uint4*>(Wm)
-            + ((nt0_ok ? (e_base + nt0) : 0ull) * num_k64) * 32ull;
-        const uint2* s0_base = reinterpret_cast<const uint2*>(WSm)
-            + ((nt0_ok ? (e_base + nt0) : 0ull) * num_k64) * 8ull;
-
         if constexpr (K128) {
-            // ---- Full 3-stage cp.async (A + W + WS) BM=16, BN=64, BK=128 (B=2..16 & long_warm) ----
+            // ---- Full 3-stage cp.async (A + W + WS) BM=16, BN=64, BK=128 (cnt >= 3) ----
             const uint sw_a = tensa_swizzle_c4(ar_base, a_c4);
             const bool a_ok = (ar_base < cnt);
             const ulong act_r = a_ok
@@ -4166,18 +4228,13 @@ __device__ __forceinline__ void nvfp4_moe_marlin_csr_tc_impl(
             }
             tensa_cp_async_wait<0>();
         } else {
-            // ---- High-TFLOP/s 3-stage cp.async (A + W + WS) BM=64, BN=128, BK=64 ----
-            const uint4* w1_base = reinterpret_cast<const uint4*>(Wm)
-                + ((nt1_ok ? (e_base + nt1) : 0ull) * num_k64) * 32ull;
-            const uint2* s1_base = reinterpret_cast<const uint2*>(WSm)
-                + ((nt1_ok ? (e_base + nt1) : 0ull) * num_k64) * 8ull;
-
-            uint sw_a[4];
-            bool a_ok[4];
-            const bf16_t* a_ptr[4];
+            // ---- Zero-spill 1x8-warp (256-thr) 3-stage cp.async BM=64, BN=128, BK=64 ----
+            uint sw_a[2];
+            bool a_ok[2];
+            const bf16_t* a_ptr[2];
 #pragma unroll
-            for (uint i = 0u; i < 4u; ++i) {
-                const uint ar = ar_base + (i << 4);
+            for (uint i = 0u; i < 2u; ++i) {
+                const uint ar = ar_base + (i << 5);
                 sw_a[i] = tensa_swizzle_c4(ar, a_c4);
                 a_ok[i] = (ar < cnt);
                 const ulong act_r = a_ok[i]
@@ -4188,7 +4245,7 @@ __device__ __forceinline__ void nvfp4_moe_marlin_csr_tc_impl(
             auto load_stage64 = [&](uint kt, uint st) {
                 const uint k0 = kt * 64u + a_off;
 #pragma unroll
-                for (uint i = 0u; i < 4u; ++i) {
+                for (uint i = 0u; i < 2u; ++i) {
                     if (a_vec) {
                         tensa_cp_async_16_z(&sA[st][a_kh][sw_a[i]], a_ptr[i] + k0, a_ok[i]);
                     } else if (a_ok[i]) {
@@ -4202,11 +4259,8 @@ __device__ __forceinline__ void nvfp4_moe_marlin_csr_tc_impl(
                 }
                 const ulong kt_w = static_cast<ulong>(kt) * 32ull + lane;
                 tensa_cp_async_16_z(&sW[st][wn][0][lane], w0_base + kt_w, nt0_ok);
-                tensa_cp_async_16_z(&sW[st][wn][1][lane], w1_base + kt_w, nt1_ok);
                 if (tid4 == 0u) {
-                    const ulong kt_s = static_cast<ulong>(kt) * 8ull + gid;
-                    tensa_cp_async_8_z(&sWS[st][wn][0][gid], s0_base + kt_s, nt0_ok);
-                    tensa_cp_async_8_z(&sWS[st][wn][1][gid], s1_base + kt_s, nt1_ok);
+                    tensa_cp_async_8_z(&sWS[st][wn][0][gid], s0_base + static_cast<ulong>(kt) * 8ull + gid, nt0_ok);
                 }
             };
 
@@ -4224,11 +4278,8 @@ __device__ __forceinline__ void nvfp4_moe_marlin_csr_tc_impl(
                 tensa_cp_async_commit();
 
                 if (nt0_ok) {
-                    tensa_nvfp4_marlin_mma_k64_n32_bf16<MI>(
-                        sA[st][0], sA[st][1],
-                        sW[st][wn][0][lane], sWS[st][wn][0][gid],
-                        sW[st][wn][1][lane], sWS[st][wn][1][gid],
-                        0u, lane, c
+                    tensa_nvfp4_marlin_mma_k64_n16_bf16<MI>(
+                        sA[st][0], sA[st][1], sW[st][wn][0][lane], sWS[st][wn][0][gid], 0u, lane, c
                     );
                 }
                 tensa_cp_async_wait<1>();
@@ -4246,9 +4297,6 @@ __device__ __forceinline__ void nvfp4_moe_marlin_csr_tc_impl(
                 const uint r1 = r0 + 8u;
 #pragma unroll
                 for (uint ni = 0u; ni < NI; ++ni) {
-                    if constexpr (!K128) {
-                        if (ni >= 2u && !nt1_ok) continue;
-                    }
                     const uint col_c0 = n_base_col + ni * 8u + tid4 * 2u;
                     const uint col_c1 = col_c0 + 1u;
                     if (r0 < cnt) {
@@ -4330,7 +4378,7 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_moe_marlin_down_csr_16x64_atomic_f32(
     );
 }
 
-TENSA_KERNEL_BOUNDS(128, 4) nvfp4_moe_marlin_up_relu2_csr_64x128_bf16(
+TENSA_KERNEL_BOUNDS(256, 2) nvfp4_moe_marlin_up_relu2_csr_64x128_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* X, const uchar* W1m, const uchar* WS1m, const float* Amax1,
     const MlxMoeTile* Tiles, const uint* SortedPairs, const uint* TileCount,
@@ -4342,7 +4390,7 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_moe_marlin_up_relu2_csr_64x128_bf16(
     );
 }
 
-TENSA_KERNEL_BOUNDS(128, 4) nvfp4_moe_marlin_down_csr_64x128_atomic_f32(
+TENSA_KERNEL_BOUNDS(256, 2) nvfp4_moe_marlin_down_csr_64x128_atomic_f32(
     TENSA_GRID_PARAM,
     const bf16_t* Inter, const uchar* W2m, const uchar* WS2m, const float* Amax2,
     const MlxMoeTile* Tiles, const uint* SortedPairs, const uint* TileCount,

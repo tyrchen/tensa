@@ -553,6 +553,38 @@ TENSA_KERNEL mamba2_ssd_inter_chunk_scan_f32(
     ulong hp_off = (static_cast<ulong>(h) * p.d_head + p_idx) * p.n_state;
     float* final_st = SsmState + hp_off;
 
+    // Single-pass float4-vectorized scan (`n_state <= 128 && % 4 == 0`, 16B aligned):
+    // 1x 512B coalesced burst per chunk + 1x exp2f/chunk (vs 4x strided scalar passes).
+    if ((p.n_state & 3u) == 0u && p.n_state <= 128u
+        && ((reinterpret_cast<size_t>(ChunkStates) & 15u) == 0u)
+        && ((reinterpret_cast<size_t>(SsmState) & 15u) == 0u)) {
+        const uint n4 = p.n_state >> 2;
+        if (lane < n4) {
+            constexpr float LOG2E = 1.4426950408889634f;
+            float4* st4 = reinterpret_cast<float4*>(final_st);
+            float4* cs4 = reinterpret_cast<float4*>(ChunkStates);
+            const ulong stride4 = state_stride >> 2;
+            const ulong off4 = hp_off >> 2;
+            float4 run = st4[lane];
+            for (uint c = 0u; c < p.num_chunks; ++c) {
+                const uint end_t = (c + 1u) * p.chunk_size;
+                const uint t_last = ((end_t < p.num_tokens) ? end_t : p.num_tokens) - 1u;
+                const float decay = tensa_exp2f(
+                    __ldg(AcsIn + static_cast<ulong>(t_last) * p.num_heads + h) * LOG2E
+                );
+                const ulong c_idx = static_cast<ulong>(c) * stride4 + off4 + lane;
+                const float4 d_s = cs4[c_idx];
+                cs4[c_idx] = run;
+                run.x = fmaf(run.x, decay, d_s.x);
+                run.y = fmaf(run.y, decay, d_s.y);
+                run.z = fmaf(run.z, decay, d_s.z);
+                run.w = fmaf(run.w, decay, d_s.w);
+            }
+            st4[lane] = run;
+        }
+        return;
+    }
+
     for (uint n = lane; n < p.n_state; n += 32u) {
         float running = final_st[n];
         for (uint c = 0u; c < p.num_chunks; ++c) {

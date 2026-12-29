@@ -1246,72 +1246,6 @@ __device__ __forceinline__ void tensa_nvfp4_marlin_mma_k64_n16_bf16(
     }
 }
 
-// Wide `MI*16 x 32 x 64` (2 Marlin N16 tiles per warp) direct shift-dequant BF16 TC warp MMA:
-// reuses each `ldmatrix.x4` A-fragment across 4 MMAs (2x SMEM/A reuse, 512 TC cycles/K64!).
-template <uint MI>
-__device__ __forceinline__ void tensa_nvfp4_marlin_mma_k64_n32_bf16(
-    const uint4* sA_k0,
-    const uint4* sA_k1,
-    uint4 q0,
-    uint2 sc0,
-    uint4 q1,
-    uint2 sc1,
-    uint warp_m_base,
-    uint lane,
-    float (&c)[MI][4][4]
-) {
-    const uint mat = lane >> 3;
-    const uint lane8 = lane & 7u;
-    const uint a_row_off = lane8 + ((mat & 1u) << 3);
-    const uint a_c4_off  = mat >> 1;
-
-    auto mma_k32 = [&](
-        const uint4* sA_k,
-        uint q0a, uint q0b, uint s0a_bf, uint s0b_bf,
-        uint q1a, uint q1b, uint s1a_bf, uint s1b_bf
-    ) {
-        uint b0_0[2], b0_1[2], b1_0[2], b1_1[2], b2_0[2], b2_1[2], b3_0[2], b3_1[2];
-        tensa_marlin_dequant8_bf16(q0a, s0a_bf, b0_0, b0_1);
-        tensa_marlin_dequant8_bf16(q0b, s0b_bf, b1_0, b1_1);
-        tensa_marlin_dequant8_bf16(q1a, s1a_bf, b2_0, b2_1);
-        tensa_marlin_dequant8_bf16(q1b, s1b_bf, b3_0, b3_1);
-
-#pragma unroll
-        for (uint mi = 0u; mi < MI; ++mi) {
-            uint a[4];
-            tensa_ldmatrix_x4(a, sA_k + tensa_swizzle_c4(warp_m_base + mi * 16u + a_row_off, a_c4_off));
-            tensa_mma_m16n8k16_bf16(c[mi][0], a, b0_0, c[mi][0]);
-            tensa_mma_m16n8k16_bf16(c[mi][1], a, b1_0, c[mi][1]);
-            tensa_mma_m16n8k16_bf16(c[mi][2], a, b2_0, c[mi][2]);
-            tensa_mma_m16n8k16_bf16(c[mi][3], a, b3_0, c[mi][3]);
-            tensa_ldmatrix_x4(a, sA_k + tensa_swizzle_c4(warp_m_base + mi * 16u + a_row_off, 2u + a_c4_off));
-            tensa_mma_m16n8k16_bf16(c[mi][0], a, b0_1, c[mi][0]);
-            tensa_mma_m16n8k16_bf16(c[mi][1], a, b1_1, c[mi][1]);
-            tensa_mma_m16n8k16_bf16(c[mi][2], a, b2_1, c[mi][2]);
-            tensa_mma_m16n8k16_bf16(c[mi][3], a, b3_1, c[mi][3]);
-        }
-    };
-
-    mma_k32(
-        sA_k0,
-        q0.x, q0.z,
-        tensa_marlin_sc2_to_bf16x2(__byte_perm(sc0.x, 0u, 0x1404)),
-        tensa_marlin_sc2_to_bf16x2(__byte_perm(sc0.y, 0u, 0x1404)),
-        q1.x, q1.z,
-        tensa_marlin_sc2_to_bf16x2(__byte_perm(sc1.x, 0u, 0x1404)),
-        tensa_marlin_sc2_to_bf16x2(__byte_perm(sc1.y, 0u, 0x1404))
-    );
-    mma_k32(
-        sA_k1,
-        q0.y, q0.w,
-        tensa_marlin_sc2_to_bf16x2(__byte_perm(sc0.x, 0u, 0x3424)),
-        tensa_marlin_sc2_to_bf16x2(__byte_perm(sc0.y, 0u, 0x3424)),
-        q1.y, q1.w,
-        tensa_marlin_sc2_to_bf16x2(__byte_perm(sc1.x, 0u, 0x3424)),
-        tensa_marlin_sc2_to_bf16x2(__byte_perm(sc1.y, 0u, 0x3424))
-    );
-}
-
 // Single-token (B=1) exact FP32 dot product for Marlin-repacked NVFP4 `N=16 x K=64` tile with
 // zero-XU BF16 shift-dequant (`E2M1 * 2^-126` x `UE4M3 * 2^104`; caller scales by `2^22`).
 __device__ __forceinline__ void tensa_nvfp4_marlin_dot_k64_n16(
@@ -1352,6 +1286,60 @@ __device__ __forceinline__ void tensa_nvfp4_marlin_dot_k64_n16(
     dot8(q.y, tensa_marlin_sc2_to_bf16x2(__byte_perm(sc.x, 0u, 0x3424)), a4, a5, a6, a7, acc0);
     dot8(q.z, tensa_marlin_sc2_to_bf16x2(__byte_perm(sc.y, 0u, 0x1404)), a0, a1, a2, a3, acc1);
     dot8(q.w, tensa_marlin_sc2_to_bf16x2(__byte_perm(sc.y, 0u, 0x3424)), a4, a5, a6, a7, acc1);
+}
+
+// Two-token (cnt=2) pure-register FP32 dot product for Marlin-repacked NVFP4 `N=16 x K=64`:
+// dequantizes weights ONCE and dots against both activation rows (zero SMEM, zero XU, 2x reuse).
+__device__ __forceinline__ void tensa_nvfp4_marlin_dot2_k64_n16(
+    const uint* a0_u32,
+    const uint* a1_u32,
+    uint4 q,
+    uint2 sc,
+    uint tid4,
+    float& acc0_0,
+    float& acc1_0,
+    float& acc0_1,
+    float& acc1_1
+) {
+    const uint x0 = __ldg(a0_u32 + tid4),       y0 = __ldg(a1_u32 + tid4);
+    const uint x1 = __ldg(a0_u32 + 4u + tid4),  y1 = __ldg(a1_u32 + 4u + tid4);
+    const uint x2 = __ldg(a0_u32 + 8u + tid4),  y2 = __ldg(a1_u32 + 8u + tid4);
+    const uint x3 = __ldg(a0_u32 + 12u + tid4), y3 = __ldg(a1_u32 + 12u + tid4);
+    const uint x4 = __ldg(a0_u32 + 16u + tid4), y4 = __ldg(a1_u32 + 16u + tid4);
+    const uint x5 = __ldg(a0_u32 + 20u + tid4), y5 = __ldg(a1_u32 + 20u + tid4);
+    const uint x6 = __ldg(a0_u32 + 24u + tid4), y6 = __ldg(a1_u32 + 24u + tid4);
+    const uint x7 = __ldg(a0_u32 + 28u + tid4), y7 = __ldg(a1_u32 + 28u + tid4);
+
+    auto dot8_2 = [](
+        uint qq, uint sc_bf01,
+        uint ax0, uint ax1, uint ax2, uint ax3,
+        uint ay0, uint ay1, uint ay2, uint ay3,
+        float& accx, float& accy
+    ) {
+        const float s0 = __uint_as_float(sc_bf01 << 16);
+        const float s1 = __uint_as_float(sc_bf01 & 0xFFFF0000u);
+        const uint r0 = (qq & 0x80008000u) | ((qq & 0x70007000u) >> 6); qq <<= 4;
+        const uint r1 = (qq & 0x80008000u) | ((qq & 0x70007000u) >> 6); qq <<= 4;
+        const uint r2 = (qq & 0x80008000u) | ((qq & 0x70007000u) >> 6); qq <<= 4;
+        const uint r3 = (qq & 0x80008000u) | ((qq & 0x70007000u) >> 6);
+        float w0 = __uint_as_float(r0 << 16) * s0, w1 = __uint_as_float(r0 & 0xFFFF0000u) * s0;
+        accx = fmaf(__uint_as_float(ax0 << 16), w0, fmaf(__uint_as_float(ax0 & 0xFFFF0000u), w1, accx));
+        accy = fmaf(__uint_as_float(ay0 << 16), w0, fmaf(__uint_as_float(ay0 & 0xFFFF0000u), w1, accy));
+        w0 = __uint_as_float(r1 << 16) * s0; w1 = __uint_as_float(r1 & 0xFFFF0000u) * s0;
+        accx = fmaf(__uint_as_float(ax1 << 16), w0, fmaf(__uint_as_float(ax1 & 0xFFFF0000u), w1, accx));
+        accy = fmaf(__uint_as_float(ay1 << 16), w0, fmaf(__uint_as_float(ay1 & 0xFFFF0000u), w1, accy));
+        w0 = __uint_as_float(r2 << 16) * s1; w1 = __uint_as_float(r2 & 0xFFFF0000u) * s1;
+        accx = fmaf(__uint_as_float(ax2 << 16), w0, fmaf(__uint_as_float(ax2 & 0xFFFF0000u), w1, accx));
+        accy = fmaf(__uint_as_float(ay2 << 16), w0, fmaf(__uint_as_float(ay2 & 0xFFFF0000u), w1, accy));
+        w0 = __uint_as_float(r3 << 16) * s1; w1 = __uint_as_float(r3 & 0xFFFF0000u) * s1;
+        accx = fmaf(__uint_as_float(ax3 << 16), w0, fmaf(__uint_as_float(ax3 & 0xFFFF0000u), w1, accx));
+        accy = fmaf(__uint_as_float(ay3 << 16), w0, fmaf(__uint_as_float(ay3 & 0xFFFF0000u), w1, accy));
+    };
+
+    dot8_2(q.x, tensa_marlin_sc2_to_bf16x2(__byte_perm(sc.x, 0u, 0x1404)), x0, x1, x2, x3, y0, y1, y2, y3, acc0_0, acc0_1);
+    dot8_2(q.y, tensa_marlin_sc2_to_bf16x2(__byte_perm(sc.x, 0u, 0x3424)), x4, x5, x6, x7, y4, y5, y6, y7, acc0_0, acc0_1);
+    dot8_2(q.z, tensa_marlin_sc2_to_bf16x2(__byte_perm(sc.y, 0u, 0x1404)), x0, x1, x2, x3, y0, y1, y2, y3, acc1_0, acc1_1);
+    dot8_2(q.w, tensa_marlin_sc2_to_bf16x2(__byte_perm(sc.y, 0u, 0x3424)), x4, x5, x6, x7, y4, y5, y6, y7, acc1_0, acc1_1);
 }
 #endif
 
