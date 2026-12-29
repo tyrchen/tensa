@@ -612,7 +612,8 @@ fn test_relu2_moe_bf16_nvfp4_mxfp8_and_mlx_q4_q8_metal_parity() {
     let ctx = new_test_ctx();
     let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
     let nvfp_ops = SharedNvfpOps::from_library(ctx.as_ref(), lib.library()).expect("nvfp ops");
-    let moe_ops = SharedRelu2MoeOps::from_library(lib.library()).expect("relu2 moe ops");
+    let moe_ops =
+        SharedRelu2MoeOps::<TestBackend>::from_library(lib.library()).expect("relu2 moe ops");
 
     let mut rng = Rng::new(0x3003);
     let t = 5usize;
@@ -2506,7 +2507,8 @@ fn test_nvfp4_moe_csr_simt_tc_and_nr2_modelopt_scales_parity() {
     let ctx = new_test_ctx();
     let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
     let nvfp_ops = SharedNvfpOps::from_library(ctx.as_ref(), lib.library()).expect("nvfp ops");
-    let moe_ops = SharedRelu2MoeOps::from_library(lib.library()).expect("relu2 moe ops");
+    let moe_ops =
+        SharedRelu2MoeOps::<TestBackend>::from_library(lib.library()).expect("relu2 moe ops");
 
     let mut rng = Rng::new(0x55AA_1337);
 
@@ -3565,4 +3567,87 @@ fn test_nvfp4_w4a4_dense_and_moe_sm120_parity() {
         cos_64x128 > 0.97,
         "grouped MoE NVFP4 preq 64x128 vs W4A16 ref cosine too low: {cos_64x128}"
     );
+}
+
+#[test]
+fn test_add3_rmsnorm_opt_fp4_matches_reference_on_all_backends() {
+    let ctx = new_test_ctx();
+    let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
+    let nvfp_ops = SharedNvfpOps::from_library(ctx.as_ref(), lib.library()).expect("nvfp ops");
+    let moe_ops =
+        SharedRelu2MoeOps::<TestBackend>::from_library(lib.library()).expect("relu2 moe ops");
+
+    let mut rng = Rng::new(0xA100_5EED);
+    let (t, d) = (16usize, 256usize);
+    let eps = 1e-5_f32;
+    let hidden_f32 = bf16_bytes_to_f32(&f32_to_bf16_bytes(&rng.vec(t * d, 0.5)));
+    let routed_f32 = rng.vec(t * d, 0.4);
+    let shared_f32 = bf16_bytes_to_f32(&f32_to_bf16_bytes(&rng.vec(t * d, 0.3)));
+    let norm_w_f32 = bf16_bytes_to_f32(&f32_to_bf16_bytes(&rng.vec(d, 0.8)));
+
+    let mut exp_hidden = vec![0.0_f32; t * d];
+    let mut exp_norm = vec![0.0_f32; t * d];
+    for row in 0..t {
+        let base = row * d;
+        let mut ss = 0.0_f32;
+        for c in 0..d {
+            let h =
+                bf16::from_f32(hidden_f32[base + c] + routed_f32[base + c] + shared_f32[base + c])
+                    .to_f32();
+            exp_hidden[base + c] = h;
+            ss += h * h;
+        }
+        let rstd = 1.0_f32 / (ss / d as f32 + eps).sqrt();
+        for c in 0..d {
+            exp_norm[base + c] =
+                bf16::from_f32(exp_hidden[base + c] * rstd * norm_w_f32[c]).to_f32();
+        }
+    }
+
+    let hidden_b = ctx
+        .buffer_from_slice(&f32_to_bf16_bytes(&hidden_f32))
+        .expect("hidden");
+    let routed_b = ctx.buffer_from_slice(&routed_f32).expect("routed");
+    let shared_b = ctx
+        .buffer_from_slice(&f32_to_bf16_bytes(&shared_f32))
+        .expect("shared");
+    let norm_w_b = ctx
+        .buffer_from_slice(&f32_to_bf16_bytes(&norm_w_f32))
+        .expect("norm_w");
+    let norm_out_b = ctx
+        .alloc_zeroed_buffer(t * d * 2, Placement::Host)
+        .expect("norm_out");
+    let fp4_bytes = tensa_ops::nvfp4_dense_preq_scratch_bytes(t, d);
+    let fp4_b = ctx
+        .alloc_zeroed_buffer(fp4_bytes, Placement::Device)
+        .expect("fp4");
+
+    let mut enc = ctx.begin_batch().expect("batch");
+    let used_fp4 = moe_ops
+        .add3_f32_bf16_rmsnorm_opt_fp4_bf16(
+            &mut enc,
+            hidden_b.view(),
+            routed_b.view(),
+            Some(shared_b.view()),
+            norm_w_b.view(),
+            norm_out_b.view(),
+            Some(fp4_b.view()),
+            t,
+            d,
+            eps,
+        )
+        .expect("add3_rmsnorm_opt_fp4");
+    enc.commit_and_wait().expect("wait");
+
+    assert_eq!(
+        used_fp4,
+        nvfp_ops.has_sm120_w4a4(),
+        "add3_f32_bf16_rmsnorm_opt_fp4_bf16 must emit FP4 iff SM120a W4A4 is active"
+    );
+    let got_hidden = read_bf16::<TestBackend>(&hidden_b);
+    let got_norm = read_bf16::<TestBackend>(&norm_out_b);
+    let diff_h = max_abs_diff(&exp_hidden, &got_hidden);
+    let diff_n = max_abs_diff(&exp_norm, &got_norm);
+    assert!(diff_h < 2e-2, "hidden mismatch: max_abs={diff_h}");
+    assert!(diff_n < 2e-2, "norm_out mismatch: max_abs={diff_n}");
 }

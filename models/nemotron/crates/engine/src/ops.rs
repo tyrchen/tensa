@@ -97,9 +97,11 @@ impl<B: Backend> NemotronOps<B> {
         let caps = dev.caps();
         let has_matrix = caps.has_matrix_units;
         let is_cuda = caps.kind == DeviceKind::Cuda;
+        let nvfp = SharedNvfpOps::from_library(dev, lib)?;
+        let has_sm120_w4a4 = nvfp.has_sm120_w4a4();
         Ok(Self {
             quant: SharedQuantOps::from_library(dev, lib)?,
-            nvfp: SharedNvfpOps::from_library(dev, lib)?,
+            nvfp,
             mamba2: SharedMamba2Ops::from_library(dev, lib)?,
             router: SharedMoeRouterOps::from_library(dev, lib)?,
             relu2_moe: SharedRelu2MoeOps::from_library(lib)?,
@@ -125,7 +127,7 @@ impl<B: Backend> NemotronOps<B> {
             embed_lookup_bf16: lib.kernel("embed_lookup_bf16")?,
             rmsnorm_bf16: lib.kernel("rmsnorm_bf16")?,
             add_rmsnorm_bf16: lib.kernel("add_rmsnorm_bf16")?,
-            add_rmsnorm_fp4_bf16: (is_cuda && has_matrix)
+            add_rmsnorm_fp4_bf16: has_sm120_w4a4
                 .then(|| lib.kernel("add_rmsnorm_fp4_bf16").ok())
                 .flatten(),
             add_scaled_bf16: lib.kernel("add_scaled_bf16")?,

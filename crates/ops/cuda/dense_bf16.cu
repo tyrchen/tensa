@@ -3175,6 +3175,8 @@ TENSA_KERNEL_BOUNDS(256, 4) add_rmsnorm_bf16(
 // (d_dim & 63) == 0`, 256 threads/row): writes BF16 `res_out`, BF16 `norm_out`, AND SM120a
 // pre-quantized `(OutPk, OutSf, OutRowScale)` directly from SMEM with zero HBM re-reads,
 // eliminating downstream `nvfp4_quant_rows_bf16` launches and full-GPU barriers.
+// Guarded at kernel declaration level so non-SM120a PTX never exports an empty no-op stub.
+#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 TENSA_KERNEL_BOUNDS(256, 2) add_rmsnorm_fp4_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* a,
@@ -3189,7 +3191,6 @@ TENSA_KERNEL_BOUNDS(256, 2) add_rmsnorm_fp4_bf16(
     uint d_dim,
     float eps
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     __shared__ float partial[8];
     __shared__ uint4 s_norm4[512];  // 4096 BF16 = 8 KiB, 16B-aligned
     const uint row = threadgroup_position_in_grid().x;
@@ -3292,11 +3293,8 @@ TENSA_KERNEL_BOUNDS(256, 2) add_rmsnorm_fp4_bf16(
         pk_dst[bp] = make_uint4(pk0, pk1, pk2, pk3);
         sf_dst[bp] = static_cast<ushort>(sf0) | (static_cast<ushort>(sf1) << 8);
     }
-#else
-    (void)a; (void)b; (void)weight; (void)res_out; (void)norm_out;
-    (void)out_pk; (void)out_sf; (void)out_row_scale; (void)scale; (void)d_dim; (void)eps;
-#endif
 }
+#endif
 
 TENSA_KERNEL swiglu_split_bf16(
     TENSA_GRID_PARAM,

@@ -780,6 +780,8 @@ TENSA_KERNEL add3_f32_bf16_rmsnorm_bf16(
 // Fused 3-way residual add (`hidden += routed_f32 [+ shared_bf16]`) + next pre-RMSNorm + SM120a
 // NVFP4 dynamic per-row quantization directly from SMEM (`hidden_dim <= 4096 && % 64 == 0`),
 // eliminating downstream `nvfp4_quant_rows_bf16` launches and HBM re-reads.
+// Guarded at kernel declaration level so non-SM120a PTX never exports an empty no-op stub.
+#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 TENSA_KERNEL_BOUNDS(256, 2) add3_f32_bf16_rmsnorm_fp4_bf16(
     TENSA_GRID_PARAM,
     bf16_t* Hidden,
@@ -792,7 +794,6 @@ TENSA_KERNEL_BOUNDS(256, 2) add3_f32_bf16_rmsnorm_fp4_bf16(
     float* OutRowScale,
     Add3RmsNormParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     const uint row = threadgroup_position_in_grid().x;
     if (row >= p.num_tokens) return;
     const uint tid = threadIdx.x;
@@ -899,11 +900,8 @@ TENSA_KERNEL_BOUNDS(256, 2) add3_f32_bf16_rmsnorm_fp4_bf16(
         pk_dst[bp] = make_uint4(pk0, pk1, pk2, pk3);
         sf_dst[bp] = static_cast<ushort>(sf0) | (static_cast<ushort>(sf1) << 8);
     }
-#else
-    (void)Hidden; (void)RoutedF32; (void)SharedBf16; (void)NormW; (void)NormOut;
-    (void)OutPk; (void)OutSf; (void)OutRowScale; (void)p;
-#endif
 }
+#endif
 
 TENSA_KERNEL bf16_logits_topk_pass1_f32(
     TENSA_GRID_PARAM,
@@ -3352,6 +3350,7 @@ struct Nvfp4QuantRowsParams {
     uint pad1;
 };
 
+#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 TENSA_KERNEL_BOUNDS(128, 4) nvfp4_quant_rows_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* Src,
@@ -3360,7 +3359,6 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_quant_rows_bf16(
     float* OutRowScale,
     Nvfp4QuantRowsParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     const uint r = threadgroup_position_in_grid().x;
     if (r >= p.num_rows) return;
     const uint tid = thread_index_in_threadgroup();
@@ -3408,10 +3406,8 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_quant_rows_bf16(
         pk_dst[bp] = make_uint4(pk0, pk1, pk2, pk3);
         sf_dst[bp] = static_cast<ushort>(sf0) | (static_cast<ushort>(sf1) << 8);
     }
-#else
-    (void)Src; (void)OutPk; (void)OutSf; (void)OutRowScale; (void)p;
-#endif
 }
+#endif
 
 // High-throughput 64x128x64 SM120a Pre-Quantized W4A4 Grouped CSR MoE (8 warps = 256 threads,
 // 3-stage cp.async, 21 KiB SMEM): 2x fewer weight HBM reads & 2x wider N-tile vs 32x64!
@@ -4087,8 +4083,6 @@ __device__ __forceinline__ void nvfp4_moe_grouped_w4a4_preq_16x32_tc_impl(
         }
     }
 }
-#endif
-
 TENSA_KERNEL_BOUNDS(256, 2) nvfp4_moe_up_relu2_csr_w4a4_preq_64x128_bf16(
     TENSA_GRID_PARAM,
     const uchar* XPk, const uchar* XSf, const float* XRowScale,
@@ -4096,15 +4090,10 @@ TENSA_KERNEL_BOUNDS(256, 2) nvfp4_moe_up_relu2_csr_w4a4_preq_64x128_bf16(
     const MlxMoeTile* Tiles, const uint* SortedPairs, const uint* TileCount,
     bf16_t* Inter, Relu2MoeParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_moe_grouped_w4a4_preq_64x128_tc_impl<false, false>(
         XPk, XSf, XRowScale, W1, WS1, Amax1, Tiles, SortedPairs, TileCount,
         nullptr, Inter, nullptr, p, threadgroup_position_in_grid()
     );
-#else
-    (void)XPk; (void)XSf; (void)XRowScale; (void)W1; (void)WS1; (void)Amax1;
-    (void)Tiles; (void)SortedPairs; (void)TileCount; (void)Inter; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(256, 2) nvfp4_moe_down_csr_w4a4_preq_64x128_f32(
@@ -4114,15 +4103,10 @@ TENSA_KERNEL_BOUNDS(256, 2) nvfp4_moe_down_csr_w4a4_preq_64x128_f32(
     const MlxMoeTile* Tiles, const uint* SortedPairs, const uint* TileCount,
     const float* TopKW, float* PartialOut, Relu2MoeParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_moe_grouped_w4a4_preq_64x128_tc_impl<true, false>(
         InterPk, InterSf, InterRowScale, W2, WS2, Amax2, Tiles, SortedPairs, TileCount,
         TopKW, nullptr, PartialOut, p, threadgroup_position_in_grid()
     );
-#else
-    (void)InterPk; (void)InterSf; (void)InterRowScale; (void)W2; (void)WS2; (void)Amax2;
-    (void)Tiles; (void)SortedPairs; (void)TileCount; (void)TopKW; (void)PartialOut; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(256, 2) nvfp4_moe_down_csr_w4a4_preq_64x128_atomic_f32(
@@ -4132,15 +4116,10 @@ TENSA_KERNEL_BOUNDS(256, 2) nvfp4_moe_down_csr_w4a4_preq_64x128_atomic_f32(
     const MlxMoeTile* Tiles, const uint* SortedPairs, const uint* TileCount,
     const float* TopKW, float* OutF32, Relu2MoeParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_moe_grouped_w4a4_preq_64x128_tc_impl<true, true>(
         InterPk, InterSf, InterRowScale, W2, WS2, Amax2, Tiles, SortedPairs, TileCount,
         TopKW, nullptr, OutF32, p, threadgroup_position_in_grid()
     );
-#else
-    (void)InterPk; (void)InterSf; (void)InterRowScale; (void)W2; (void)WS2; (void)Amax2;
-    (void)Tiles; (void)SortedPairs; (void)TileCount; (void)TopKW; (void)OutF32; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(128, 4) nvfp4_moe_up_relu2_csr_w4a4_preq_16x32_bf16(
@@ -4150,15 +4129,10 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_moe_up_relu2_csr_w4a4_preq_16x32_bf16(
     const MlxMoeTile* Tiles, const uint* SortedPairs, const uint* TileCount,
     bf16_t* Inter, Relu2MoeParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_moe_grouped_w4a4_preq_16x32_tc_impl<false, false>(
         XPk, XSf, XRowScale, W1, WS1, Amax1, Tiles, SortedPairs, TileCount,
         nullptr, Inter, nullptr, p, threadgroup_position_in_grid()
     );
-#else
-    (void)XPk; (void)XSf; (void)XRowScale; (void)W1; (void)WS1; (void)Amax1;
-    (void)Tiles; (void)SortedPairs; (void)TileCount; (void)Inter; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(128, 4) nvfp4_moe_down_csr_w4a4_preq_16x32_f32(
@@ -4168,15 +4142,10 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_moe_down_csr_w4a4_preq_16x32_f32(
     const MlxMoeTile* Tiles, const uint* SortedPairs, const uint* TileCount,
     const float* TopKW, float* PartialOut, Relu2MoeParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_moe_grouped_w4a4_preq_16x32_tc_impl<true, false>(
         InterPk, InterSf, InterRowScale, W2, WS2, Amax2, Tiles, SortedPairs, TileCount,
         TopKW, nullptr, PartialOut, p, threadgroup_position_in_grid()
     );
-#else
-    (void)InterPk; (void)InterSf; (void)InterRowScale; (void)W2; (void)WS2; (void)Amax2;
-    (void)Tiles; (void)SortedPairs; (void)TileCount; (void)TopKW; (void)PartialOut; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(128, 4) nvfp4_moe_down_csr_w4a4_preq_16x32_atomic_f32(
@@ -4186,15 +4155,10 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_moe_down_csr_w4a4_preq_16x32_atomic_f32(
     const MlxMoeTile* Tiles, const uint* SortedPairs, const uint* TileCount,
     const float* TopKW, float* OutF32, Relu2MoeParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_moe_grouped_w4a4_preq_16x32_tc_impl<true, true>(
         InterPk, InterSf, InterRowScale, W2, WS2, Amax2, Tiles, SortedPairs, TileCount,
         TopKW, nullptr, OutF32, p, threadgroup_position_in_grid()
     );
-#else
-    (void)InterPk; (void)InterSf; (void)InterRowScale; (void)W2; (void)WS2; (void)Amax2;
-    (void)Tiles; (void)SortedPairs; (void)TileCount; (void)TopKW; (void)OutF32; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(256, 2) nvfp4_moe_up_relu2_fp4_csr_w4a4_preq_64x128(
@@ -4204,17 +4168,11 @@ TENSA_KERNEL_BOUNDS(256, 2) nvfp4_moe_up_relu2_fp4_csr_w4a4_preq_64x128(
     const MlxMoeTile* Tiles, const uint* SortedPairs, const uint* TileCount,
     uchar* InterPk, uchar* InterSf, float* InterRowScale, Relu2MoeParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_moe_grouped_w4a4_preq_64x128_tc_impl<false, false, true>(
         XPk, XSf, XRowScale, W1, WS1, Amax1, Tiles, SortedPairs, TileCount,
         nullptr, nullptr, nullptr, p, threadgroup_position_in_grid(),
         InScale2, InterPk, InterSf, InterRowScale
     );
-#else
-    (void)XPk; (void)XSf; (void)XRowScale; (void)W1; (void)WS1; (void)Amax1; (void)InScale2;
-    (void)Tiles; (void)SortedPairs; (void)TileCount;
-    (void)InterPk; (void)InterSf; (void)InterRowScale; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(128, 4) nvfp4_moe_up_relu2_fp4_csr_w4a4_preq_16x32(
@@ -4224,17 +4182,11 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_moe_up_relu2_fp4_csr_w4a4_preq_16x32(
     const MlxMoeTile* Tiles, const uint* SortedPairs, const uint* TileCount,
     uchar* InterPk, uchar* InterSf, float* InterRowScale, Relu2MoeParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_moe_grouped_w4a4_preq_16x32_tc_impl<false, false, true>(
         XPk, XSf, XRowScale, W1, WS1, Amax1, Tiles, SortedPairs, TileCount,
         nullptr, nullptr, nullptr, p, threadgroup_position_in_grid(),
         InScale2, InterPk, InterSf, InterRowScale
     );
-#else
-    (void)XPk; (void)XSf; (void)XRowScale; (void)W1; (void)WS1; (void)Amax1; (void)InScale2;
-    (void)Tiles; (void)SortedPairs; (void)TileCount;
-    (void)InterPk; (void)InterSf; (void)InterRowScale; (void)p;
-#endif
 }
 
 // Maximum-throughput 128x64x128 SM120a Pre-Quantized W4A4 Grouped CSR MoE for long prefill
@@ -4242,7 +4194,6 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_moe_up_relu2_fp4_csr_w4a4_preq_16x32(
 // ONLY 32 accum regs -> 2+ CTA/SM!), 2-stage BK=128 cp.async (32 KiB SMEM, half the barriers,
 // software-pipelined __ldg scales) + single-tile expert coverage (~1.35x vs 2.35x weight reads!).
 // Grid: (ceil(out_dim / 64), nax_tile_bound, 1), Block: (256, 1, 1).
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 template <bool IS_DOWN, bool ATOMIC_OUT = false, bool OUT_FP4 = false>
 __device__ __forceinline__ void nvfp4_moe_grouped_w4a4_preq_128x64_tc_impl(
     const uchar* ActPk,
@@ -4570,8 +4521,6 @@ __device__ __forceinline__ void nvfp4_moe_grouped_w4a4_preq_128x64_tc_impl(
         }
     }
 }
-#endif
-
 TENSA_KERNEL_BOUNDS(256, 2) nvfp4_moe_up_relu2_fp4_csr_w4a4_preq_128x64(
     TENSA_GRID_PARAM,
     const uchar* XPk, const uchar* XSf, const float* XRowScale,
@@ -4579,17 +4528,11 @@ TENSA_KERNEL_BOUNDS(256, 2) nvfp4_moe_up_relu2_fp4_csr_w4a4_preq_128x64(
     const MlxMoeTile* Tiles, const uint* SortedPairs, const uint* TileCount,
     uchar* InterPk, uchar* InterSf, float* InterRowScale, Relu2MoeParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_moe_grouped_w4a4_preq_128x64_tc_impl<false, false, true>(
         XPk, XSf, XRowScale, W1, WS1, Amax1, Tiles, SortedPairs, TileCount,
         nullptr, nullptr, nullptr, p, threadgroup_position_in_grid(),
         InScale2, InterPk, InterSf, InterRowScale
     );
-#else
-    (void)XPk; (void)XSf; (void)XRowScale; (void)W1; (void)WS1; (void)Amax1; (void)InScale2;
-    (void)Tiles; (void)SortedPairs; (void)TileCount;
-    (void)InterPk; (void)InterSf; (void)InterRowScale; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(256, 2) nvfp4_moe_up_relu2_csr_w4a4_preq_128x64_bf16(
@@ -4599,15 +4542,10 @@ TENSA_KERNEL_BOUNDS(256, 2) nvfp4_moe_up_relu2_csr_w4a4_preq_128x64_bf16(
     const MlxMoeTile* Tiles, const uint* SortedPairs, const uint* TileCount,
     bf16_t* Inter, Relu2MoeParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_moe_grouped_w4a4_preq_128x64_tc_impl<false, false>(
         XPk, XSf, XRowScale, W1, WS1, Amax1, Tiles, SortedPairs, TileCount,
         nullptr, Inter, nullptr, p, threadgroup_position_in_grid()
     );
-#else
-    (void)XPk; (void)XSf; (void)XRowScale; (void)W1; (void)WS1; (void)Amax1;
-    (void)Tiles; (void)SortedPairs; (void)TileCount; (void)Inter; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(256, 2) nvfp4_moe_down_csr_w4a4_preq_128x64_f32(
@@ -4617,15 +4555,10 @@ TENSA_KERNEL_BOUNDS(256, 2) nvfp4_moe_down_csr_w4a4_preq_128x64_f32(
     const MlxMoeTile* Tiles, const uint* SortedPairs, const uint* TileCount,
     const float* TopKW, float* PartialOut, Relu2MoeParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_moe_grouped_w4a4_preq_128x64_tc_impl<true, false>(
         InterPk, InterSf, InterRowScale, W2, WS2, Amax2, Tiles, SortedPairs, TileCount,
         TopKW, nullptr, PartialOut, p, threadgroup_position_in_grid()
     );
-#else
-    (void)InterPk; (void)InterSf; (void)InterRowScale; (void)W2; (void)WS2; (void)Amax2;
-    (void)Tiles; (void)SortedPairs; (void)TileCount; (void)TopKW; (void)PartialOut; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(256, 2) nvfp4_moe_down_csr_w4a4_preq_128x64_atomic_f32(
@@ -4635,13 +4568,9 @@ TENSA_KERNEL_BOUNDS(256, 2) nvfp4_moe_down_csr_w4a4_preq_128x64_atomic_f32(
     const MlxMoeTile* Tiles, const uint* SortedPairs, const uint* TileCount,
     const float* TopKW, float* OutF32, Relu2MoeParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_moe_grouped_w4a4_preq_128x64_tc_impl<true, true>(
         InterPk, InterSf, InterRowScale, W2, WS2, Amax2, Tiles, SortedPairs, TileCount,
         TopKW, nullptr, OutF32, p, threadgroup_position_in_grid()
     );
-#else
-    (void)InterPk; (void)InterSf; (void)InterRowScale; (void)W2; (void)WS2; (void)Amax2;
-    (void)Tiles; (void)SortedPairs; (void)TileCount; (void)TopKW; (void)OutF32; (void)p;
-#endif
 }
+#endif

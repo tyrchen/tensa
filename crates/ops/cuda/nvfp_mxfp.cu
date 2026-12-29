@@ -1773,8 +1773,6 @@ __device__ __forceinline__ void nvfp4_w4a4_tc_64x64_impl(
     }
 }
 
-#endif
-
 TENSA_KERNEL_BOUNDS(256, 2) nvfp4_w4a4_tc_128x128_f32(
     TENSA_GRID_PARAM,
     const bf16_t* A,
@@ -1783,11 +1781,7 @@ TENSA_KERNEL_BOUNDS(256, 2) nvfp4_w4a4_tc_128x128_f32(
     float* C,
     Nvfp4W4a4MatParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_w4a4_tc_128x128_impl<true>(A, W, WS, C, nullptr, p, threadgroup_position_in_grid());
-#else
-    (void)A; (void)W; (void)WS; (void)C; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(256, 2) nvfp4_w4a4_tc_128x128_bf16(
@@ -1798,11 +1792,7 @@ TENSA_KERNEL_BOUNDS(256, 2) nvfp4_w4a4_tc_128x128_bf16(
     bf16_t* C,
     Nvfp4W4a4MatParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_w4a4_tc_128x128_impl<false>(A, W, WS, nullptr, C, p, threadgroup_position_in_grid());
-#else
-    (void)A; (void)W; (void)WS; (void)C; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_64x64_f32(
@@ -1813,11 +1803,7 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_64x64_f32(
     float* C,
     Nvfp4W4a4MatParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_w4a4_tc_64x64_impl<true>(A, W, WS, C, nullptr, p, threadgroup_position_in_grid());
-#else
-    (void)A; (void)W; (void)WS; (void)C; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_64x64_bf16(
@@ -1828,11 +1814,7 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_64x64_bf16(
     bf16_t* C,
     Nvfp4W4a4MatParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_w4a4_tc_64x64_impl<false>(A, W, WS, nullptr, C, p, threadgroup_position_in_grid());
-#else
-    (void)A; (void)W; (void)WS; (void)C; (void)p;
-#endif
 }
 
 // ============================================================================
@@ -1842,7 +1824,6 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_64x64_bf16(
 //   All threads perform pure 3-stage `cp.async` DMA on both A and W + double-buffered
 //   32B full-sector coalesced scale prefetch (`sSA_blk` & `sSB_blk`).
 // ============================================================================
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 template <bool APPLY_RELU2>
 __device__ __forceinline__ float nvfp4_ep_act(float v) {
     if constexpr (APPLY_RELU2) {
@@ -2580,8 +2561,6 @@ __device__ __forceinline__ void nvfp4_w4a4_tc_128x128_preq_impl(
         }
     }
 }
-#endif
-
 TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_16x16_k128_preq_f32(
     TENSA_GRID_PARAM,
     const uchar* ActPk,
@@ -2592,13 +2571,9 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_16x16_k128_preq_f32(
     float* C,
     Nvfp4MatParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_w4a4_tc_16x16_k128_preq_impl<true>(
         ActPk, ActSf, ActRowScale, W, WS, C, nullptr, p, threadgroup_position_in_grid()
     );
-#else
-    (void)ActPk; (void)ActSf; (void)ActRowScale; (void)W; (void)WS; (void)C; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_16x16_k128_preq_bf16(
@@ -2611,20 +2586,15 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_16x16_k128_preq_bf16(
     bf16_t* C,
     Nvfp4MatParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_w4a4_tc_16x16_k128_preq_impl<false>(
         ActPk, ActSf, ActRowScale, W, WS, nullptr, C, p, threadgroup_position_in_grid()
     );
-#else
-    (void)ActPk; (void)ActSf; (void)ActRowScale; (void)W; (void)WS; (void)C; (void)p;
-#endif
 }
 
 // Pre-Quantized SM120a W4A4 Batched-Decode Tensor Core GEMM for wide N >= 4096 (e.g. MambaIn N=10304):
 //   16x32x128 tile, 4 warps = 128 threads (2N x 2K warp-split-K), 3-stage cp.async pipeline (~13 KiB SMEM).
 //   Each warp executes 2x `m16n8k64` FP4 MMAs per barrier (2x compute-to-barrier ratio) while
 //   halving CTA count and A L2 traffic (322 CTAs still saturate all 188 Blackwell SMs).
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 template <bool OUT_F32, bool APPLY_RELU2 = false>
 __device__ __forceinline__ void nvfp4_w4a4_tc_16x32_k128_preq_impl(
     const uchar* ActPk,
@@ -2837,8 +2807,6 @@ __device__ __forceinline__ void nvfp4_w4a4_tc_16x32_k128_preq_impl(
         }
     }
 }
-#endif
-
 TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_16x32_k128_preq_f32(
     TENSA_GRID_PARAM,
     const uchar* ActPk,
@@ -2849,13 +2817,9 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_16x32_k128_preq_f32(
     float* C,
     Nvfp4MatParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_w4a4_tc_16x32_k128_preq_impl<true>(
         ActPk, ActSf, ActRowScale, W, WS, C, nullptr, p, threadgroup_position_in_grid()
     );
-#else
-    (void)ActPk; (void)ActSf; (void)ActRowScale; (void)W; (void)WS; (void)C; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_16x32_k128_preq_bf16(
@@ -2868,13 +2832,9 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_16x32_k128_preq_bf16(
     bf16_t* C,
     Nvfp4MatParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_w4a4_tc_16x32_k128_preq_impl<false>(
         ActPk, ActSf, ActRowScale, W, WS, nullptr, C, p, threadgroup_position_in_grid()
     );
-#else
-    (void)ActPk; (void)ActSf; (void)ActRowScale; (void)W; (void)WS; (void)C; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_64x64_preq_f32(
@@ -2887,13 +2847,9 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_64x64_preq_f32(
     float* C,
     Nvfp4MatParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_w4a4_tc_64x64_preq_impl<true>(
         ActPk, ActSf, ActRowScale, W, WS, C, nullptr, p, threadgroup_position_in_grid()
     );
-#else
-    (void)ActPk; (void)ActSf; (void)ActRowScale; (void)W; (void)WS; (void)C; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_64x64_preq_bf16(
@@ -2906,13 +2862,9 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_64x64_preq_bf16(
     bf16_t* C,
     Nvfp4MatParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_w4a4_tc_64x64_preq_impl<false>(
         ActPk, ActSf, ActRowScale, W, WS, nullptr, C, p, threadgroup_position_in_grid()
     );
-#else
-    (void)ActPk; (void)ActSf; (void)ActRowScale; (void)W; (void)WS; (void)C; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(256, 2) nvfp4_w4a4_tc_128x128_preq_f32(
@@ -2925,13 +2877,9 @@ TENSA_KERNEL_BOUNDS(256, 2) nvfp4_w4a4_tc_128x128_preq_f32(
     float* C,
     Nvfp4MatParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_w4a4_tc_128x128_preq_impl<true>(
         ActPk, ActSf, ActRowScale, W, WS, C, nullptr, p, threadgroup_position_in_grid()
     );
-#else
-    (void)ActPk; (void)ActSf; (void)ActRowScale; (void)W; (void)WS; (void)C; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(256, 2) nvfp4_w4a4_tc_128x128_preq_bf16(
@@ -2944,13 +2892,9 @@ TENSA_KERNEL_BOUNDS(256, 2) nvfp4_w4a4_tc_128x128_preq_bf16(
     bf16_t* C,
     Nvfp4MatParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_w4a4_tc_128x128_preq_impl<false>(
         ActPk, ActSf, ActRowScale, W, WS, nullptr, C, p, threadgroup_position_in_grid()
     );
-#else
-    (void)ActPk; (void)ActSf; (void)ActRowScale; (void)W; (void)WS; (void)C; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_16x16_k128_preq_relu2_bf16(
@@ -2958,13 +2902,9 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_16x16_k128_preq_relu2_bf16(
     const uchar* ActPk, const uchar* ActSf, const float* ActRowScale,
     const uchar* W, const uchar* WS, bf16_t* C, Nvfp4MatParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_w4a4_tc_16x16_k128_preq_impl<false, true>(
         ActPk, ActSf, ActRowScale, W, WS, nullptr, C, p, threadgroup_position_in_grid()
     );
-#else
-    (void)ActPk; (void)ActSf; (void)ActRowScale; (void)W; (void)WS; (void)C; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_64x64_preq_relu2_bf16(
@@ -2972,13 +2912,9 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_64x64_preq_relu2_bf16(
     const uchar* ActPk, const uchar* ActSf, const float* ActRowScale,
     const uchar* W, const uchar* WS, bf16_t* C, Nvfp4MatParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_w4a4_tc_64x64_preq_impl<false, true>(
         ActPk, ActSf, ActRowScale, W, WS, nullptr, C, p, threadgroup_position_in_grid()
     );
-#else
-    (void)ActPk; (void)ActSf; (void)ActRowScale; (void)W; (void)WS; (void)C; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(256, 2) nvfp4_w4a4_tc_128x128_preq_relu2_bf16(
@@ -2986,13 +2922,9 @@ TENSA_KERNEL_BOUNDS(256, 2) nvfp4_w4a4_tc_128x128_preq_relu2_bf16(
     const uchar* ActPk, const uchar* ActSf, const float* ActRowScale,
     const uchar* W, const uchar* WS, bf16_t* C, Nvfp4MatParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_w4a4_tc_128x128_preq_impl<false, true>(
         ActPk, ActSf, ActRowScale, W, WS, nullptr, C, p, threadgroup_position_in_grid()
     );
-#else
-    (void)ActPk; (void)ActSf; (void)ActRowScale; (void)W; (void)WS; (void)C; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_16x16_k128_preq_relu2_fp4(
@@ -3002,15 +2934,10 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_16x16_k128_preq_relu2_fp4(
     uchar* OutPk, uchar* OutSf, float* OutRowScale,
     float out_in_scale, Nvfp4MatParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_w4a4_tc_16x16_k128_preq_impl<false, true, true>(
         ActPk, ActSf, ActRowScale, W, WS, nullptr, nullptr, p, threadgroup_position_in_grid(),
         out_in_scale, OutPk, OutSf, OutRowScale
     );
-#else
-    (void)ActPk; (void)ActSf; (void)ActRowScale; (void)W; (void)WS;
-    (void)OutPk; (void)OutSf; (void)OutRowScale; (void)out_in_scale; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_64x64_preq_relu2_fp4(
@@ -3020,15 +2947,10 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_w4a4_tc_64x64_preq_relu2_fp4(
     uchar* OutPk, uchar* OutSf, float* OutRowScale,
     float out_in_scale, Nvfp4MatParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_w4a4_tc_64x64_preq_impl<false, true, true>(
         ActPk, ActSf, ActRowScale, W, WS, nullptr, nullptr, p, threadgroup_position_in_grid(),
         out_in_scale, OutPk, OutSf, OutRowScale
     );
-#else
-    (void)ActPk; (void)ActSf; (void)ActRowScale; (void)W; (void)WS;
-    (void)OutPk; (void)OutSf; (void)OutRowScale; (void)out_in_scale; (void)p;
-#endif
 }
 
 TENSA_KERNEL_BOUNDS(256, 2) nvfp4_w4a4_tc_128x128_preq_relu2_fp4(
@@ -3038,16 +2960,12 @@ TENSA_KERNEL_BOUNDS(256, 2) nvfp4_w4a4_tc_128x128_preq_relu2_fp4(
     uchar* OutPk, uchar* OutSf, float* OutRowScale,
     float out_in_scale, Nvfp4MatParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     nvfp4_w4a4_tc_128x128_preq_impl<false, true, true>(
         ActPk, ActSf, ActRowScale, W, WS, nullptr, nullptr, p, threadgroup_position_in_grid(),
         out_in_scale, OutPk, OutSf, OutRowScale
     );
-#else
-    (void)ActPk; (void)ActSf; (void)ActRowScale; (void)W; (void)WS;
-    (void)OutPk; (void)OutSf; (void)OutRowScale; (void)out_in_scale; (void)p;
-#endif
 }
+#endif
 
 TENSA_KERNEL mxfp8_simt_qmv_f32(
     TENSA_GRID_PARAM,

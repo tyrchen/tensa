@@ -221,3 +221,66 @@ fn test_should_not_index_scalar_thread_helpers_as_vectors() {
         violations.join("\n  ")
     );
 }
+
+/// Architecture-gated SM120a-only kernels must wrap the entire `TENSA_KERNEL` /
+/// `TENSA_KERNEL_BOUNDS` declaration in `#if defined(TENSA_CUDA_SM120A)` rather than guarding
+/// inside the function body, so SM80/SM89/SM90 PTX never exports an empty no-op stub that
+/// `lib.kernel(...)` could resolve and silently dispatch.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn test_should_not_emit_empty_sm120a_stub_kernels() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut violations = Vec::new();
+    for rel in CUDA_FILES {
+        let path = manifest_dir.join(rel);
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let mut brace_depth: usize = 0;
+        let mut in_kernel_sig = false;
+        let mut in_kernel_body = false;
+        let mut kernel_name = String::new();
+        for (idx, raw) in src.lines().enumerate() {
+            let trimmed = raw.trim();
+            if brace_depth == 0
+                && !trimmed.starts_with("//")
+                && (trimmed.contains("TENSA_KERNEL ") || trimmed.contains("TENSA_KERNEL_BOUNDS("))
+            {
+                in_kernel_sig = true;
+                kernel_name =
+                    parse_function_name(trimmed).unwrap_or_else(|| "<unknown>".to_owned());
+            }
+            if in_kernel_body && trimmed.starts_with("#if") && trimmed.contains("TENSA_CUDA_SM120A")
+            {
+                violations.push(format!(
+                    "{rel}:{}: kernel `{kernel_name}` guards TENSA_CUDA_SM120A inside its body \
+                     (would emit empty no-op stub on SM80/SM89/SM90)",
+                    idx + 1
+                ));
+            }
+            for ch in trimmed.chars() {
+                match ch {
+                    '{' => {
+                        if brace_depth == 0 && in_kernel_sig {
+                            in_kernel_body = true;
+                            in_kernel_sig = false;
+                        }
+                        brace_depth += 1;
+                    }
+                    '}' => {
+                        brace_depth = brace_depth.saturating_sub(1);
+                        if brace_depth == 0 {
+                            in_kernel_body = false;
+                            in_kernel_sig = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "SM120a-only CUDA kernels must guard their entire declaration:\n  {}",
+        violations.join("\n  ")
+    );
+}

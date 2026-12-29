@@ -267,7 +267,7 @@ impl<B: Backend> NemotronEngine<B> {
             } else {
                 side.norm_f.view()
             };
-            let want_next_fp4 = b >= 5 && self.ops.is_cuda && l + 1 < num_layers;
+            let want_next_fp4 = b >= 5 && self.ops.nvfp.has_sm120_w4a4() && l + 1 < num_layers;
             let next_fp4_view = want_next_fp4.then(|| self.scratch.norm_fp4_buf.view());
             match *slot {
                 LayerSlot::Mamba { slot: ms, .. } => {

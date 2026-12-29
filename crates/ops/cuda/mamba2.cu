@@ -869,6 +869,7 @@ TENSA_KERNEL mamba2_grouped_rmsnorm_gated_bf16(
 // Fused MambaRMSNormGated -> NVFP4 block-16 quantization using static `out_in_scale`
 // (SM120a Blackwell). Eliminates `normed_bf16` HBM roundtrip and `nvfp4_quant_rows_bf16`
 // before NVFP4 `MambaOut` projection (`g_size <= 2048` and `g_size % 16 == 0`).
+#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 TENSA_KERNEL_BOUNDS(128, 4) mamba2_grouped_rmsnorm_gated_fp4(
     TENSA_GRID_PARAM,
     const float* YIn,
@@ -880,7 +881,6 @@ TENSA_KERNEL_BOUNDS(128, 4) mamba2_grouped_rmsnorm_gated_fp4(
     float out_in_scale,
     Mamba2NormParams p
 ) {
-#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     uint3 tgid = threadgroup_position_in_grid();
     uint tid = threadIdx.x;
     uint sgitg = tid >> 5;
@@ -928,11 +928,8 @@ TENSA_KERNEL_BOUNDS(128, 4) mamba2_grouped_rmsnorm_gated_fp4(
         *reinterpret_cast<uint2*>(OutPk + pk_off) = make_uint2(pk0, pk1);
         OutSf[sf_off] = sf;
     }
-#else
-    (void)YIn; (void)ProjIn; (void)Weight; (void)OutPk; (void)OutSf; (void)OutRowScale;
-    (void)out_in_scale; (void)p;
-#endif
 }
+#endif
 
 TENSA_KERNEL mamba2_copy_u32(
     TENSA_GRID_PARAM,
