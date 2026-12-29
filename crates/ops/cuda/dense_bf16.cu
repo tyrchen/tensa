@@ -2368,29 +2368,6 @@ TENSA_KERNEL_BOUNDS(128, 4) qmm_affine_4b_m16_tc(
     const uint sw_r0 = tensa_bf16_detail::swizzle_wq_c2(warp_n_row + gid, wk);
     const uint sw_r1 = tensa_bf16_detail::swizzle_wq_c2(warp_n_row + 8u + gid, wk);
 
-    // 8-group register-cached scale/zero prefetch (16B uint4 when aligned -> 8x fewer L1/HBM
-    // scale/zero reads on Gemma 4 31B & Nemotron MLX4).
-    const bool use_sz_reg0 = gc0_ok && (group_size >= 64u);
-    const bool use_sz_reg1 = gc1_ok && (group_size >= 64u);
-    uint4 sc0_c = make_uint4(0u, 0u, 0u, 0u), zr0_c = make_uint4(0u, 0u, 0u, 0u);
-    uint4 sc1_c = make_uint4(0u, 0u, 0u, 0u), zr1_c = make_uint4(0u, 0u, 0u, 0u);
-    uint sz_base = 0xFFFFFFFFu;
-    auto fetch_sz_u4 = [&](const bf16_t* row, uint gb) -> uint4 {
-        if ((gb + 8u <= num_groups) && ((reinterpret_cast<size_t>(row + gb) & 15u) == 0u)) {
-            return __ldg(reinterpret_cast<const uint4*>(row + gb));
-        }
-        auto pair = [&](uint o) -> uint {
-            const uint lo = (gb + o < num_groups) ? static_cast<uint>(__ldg(row + gb + o)) : 0u;
-            const uint hi = (gb + o + 1u < num_groups) ? static_cast<uint>(__ldg(row + gb + o + 1u)) : 0u;
-            return lo | (hi << 16);
-        };
-        return make_uint4(pair(0u), pair(2u), pair(4u), pair(6u));
-    };
-    auto pick_u16_u4 = [](const uint4& v, uint idx) -> ushort {
-        const uint w = (idx & 4u) ? ((idx & 2u) ? v.w : v.z) : ((idx & 2u) ? v.y : v.x);
-        return static_cast<ushort>((idx & 1u) ? (w >> 16) : (w & 0xFFFFu));
-    };
-
     uint cached_g = 0xFFFFFFFFu;
     tensa_bf16_detail::Q4DequantScale dq0 = tensa_bf16_detail::make_q4_dequant_scale(0u, 0u);
     tensa_bf16_detail::Q4DequantScale dq1 = tensa_bf16_detail::make_q4_dequant_scale(0u, 0u);
@@ -2405,24 +2382,14 @@ TENSA_KERNEL_BOUNDS(128, 4) qmm_affine_4b_m16_tc(
         const uint g = (kt * BK + (wk << 5)) >> gs_shift;
         if (g != cached_g) {
             const bool g_ok = (g < num_groups);
-            ushort s0 = 0u, z0 = 0u, s1 = 0u, z1 = 0u;
-            if (g_ok) {
-                if (use_sz_reg0 || use_sz_reg1) {
-                    const uint gb = g & ~7u;
-                    if (gb != sz_base) {
-                        if (use_sz_reg0) { sc0_c = fetch_sz_u4(s_row0, gb); zr0_c = fetch_sz_u4(z_row0, gb); }
-                        if (use_sz_reg1) { sc1_c = fetch_sz_u4(s_row1, gb); zr1_c = fetch_sz_u4(z_row1, gb); }
-                        sz_base = gb;
-                    }
-                    if (use_sz_reg0) { s0 = pick_u16_u4(sc0_c, g & 7u); z0 = pick_u16_u4(zr0_c, g & 7u); }
-                    if (use_sz_reg1) { s1 = pick_u16_u4(sc1_c, g & 7u); z1 = pick_u16_u4(zr1_c, g & 7u); }
-                } else {
-                    if (gc0_ok) { s0 = __ldg(s_row0 + g); z0 = __ldg(z_row0 + g); }
-                    if (gc1_ok) { s1 = __ldg(s_row1 + g); z1 = __ldg(z_row1 + g); }
-                }
-            }
-            dq0 = tensa_bf16_detail::make_q4_dequant_scale(s0, z0);
-            dq1 = tensa_bf16_detail::make_q4_dequant_scale(s1, z1);
+            dq0 = tensa_bf16_detail::make_q4_dequant_scale(
+                (gc0_ok && g_ok) ? __ldg(s_row0 + g) : 0u,
+                (gc0_ok && g_ok) ? __ldg(z_row0 + g) : 0u
+            );
+            dq1 = tensa_bf16_detail::make_q4_dequant_scale(
+                (gc1_ok && g_ok) ? __ldg(s_row1 + g) : 0u,
+                (gc1_ok && g_ok) ? __ldg(z_row1 + g) : 0u
+            );
             cached_g = g;
         }
 

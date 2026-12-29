@@ -300,7 +300,7 @@ impl<B: Backend> SharedQuantOps<B> {
             && w.bits == 4
             && w.in_dim.is_multiple_of(64)
             && w.group_size >= 32
-            && (((6..=32).contains(&m) && n_s >= 4096) || (9..=32).contains(&m))
+            && (((4..=32).contains(&m) && n_s >= 4096) || (9..=32).contains(&m))
             && let Some(m16_tc) = self.qmm_affine_4b_m16_tc.as_ref()
         {
             batch.set_kernel(m16_tc)?;
