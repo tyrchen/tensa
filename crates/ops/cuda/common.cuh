@@ -1046,6 +1046,89 @@ __device__ __forceinline__ void tensa_nvfp4_dequant_mma_b_k16_f16(
     bf[0] = tensa_mul_f16x2(h01, sc_h2);
     bf[1] = tensa_mul_f16x2(h23, sc_h2);
 }
+
+// In-register Marlin-style NVFP4 -> BF16x2 B-fragment dequantizer feeding
+// `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` when `sA` stays pure `cp.async` BF16.
+__device__ __forceinline__ void tensa_nvfp4_dequant_mma_b_k16(
+    uint wx,
+    uint wy,
+    uint sc_h2,
+    uint b_shift,
+    uint (&bf)[2]
+) {
+    tensa_nvfp4_dequant_mma_b_k16_f16(wx, wy, sc_h2, b_shift, bf);
+    const uint h01 = bf[0];
+    const uint h23 = bf[1];
+    bf[0] = tensa_f32x2_to_bf16x2(
+        f16_to_f32(static_cast<ushort>(h01 & 0xFFFFu)),
+        f16_to_f32(static_cast<ushort>(h01 >> 16))
+    );
+    bf[1] = tensa_f32x2_to_bf16x2(
+        f16_to_f32(static_cast<ushort>(h23 & 0xFFFFu)),
+        f16_to_f32(static_cast<ushort>(h23 >> 16))
+    );
+}
+
+// XOR-swizzled 128-byte-row index for `uint4` (8x BF16) SMEM tiles (`BK = 32`, 4 `uint4`/row).
+__device__ __forceinline__ uint tensa_swizzle_c4(uint r, uint c4) {
+    return (r << 2) | (c4 ^ ((r >> 1) & 3u));
+}
+
+// Register-slim 64x32x32 BF16 Tensor Core warp MMA (4x4 m16n8k16 tiles across 2 K16 steps).
+// Streams `a[4]` per M-slice instead of holding 32 regs of `a_cur[4][4] + a_nxt[4][4]`,
+// freeing ~28 registers/thread to unlock 2 CTAs/SM occupancy on A100 SM80 & Blackwell SM120a.
+__device__ __forceinline__ void tensa_mma_warp_k32_4x4_bf16(
+    const uint4* sA,
+    const uint4* sB,
+    uint warp_m_row,
+    uint warp_n_row,
+    uint lane,
+    float (&c)[4][4][4]
+) {
+    const uint mat = lane >> 3;
+    const uint lane8 = lane & 7u;
+    const uint a_row_off = lane8 + ((mat & 1u) << 3);
+    const uint a_c4_off  = mat >> 1;
+    const uint b_row_off = lane8 + ((mat >> 1) << 3);
+    const uint b_c4_off  = mat & 1u;
+
+    uint b0_0[4], b1_0[4], b0_1[4], b1_1[4];
+    tensa_ldmatrix_x4(b0_0, sB + tensa_swizzle_c4(warp_n_row + 0u  + b_row_off, b_c4_off));
+    tensa_ldmatrix_x4(b1_0, sB + tensa_swizzle_c4(warp_n_row + 16u + b_row_off, b_c4_off));
+    tensa_ldmatrix_x4(b0_1, sB + tensa_swizzle_c4(warp_n_row + 0u  + b_row_off, 2u + b_c4_off));
+    tensa_ldmatrix_x4(b1_1, sB + tensa_swizzle_c4(warp_n_row + 16u + b_row_off, 2u + b_c4_off));
+
+    {
+        const uint b0[2] = {b0_0[0], b0_0[1]};
+        const uint b1[2] = {b0_0[2], b0_0[3]};
+        const uint b2[2] = {b1_0[0], b1_0[1]};
+        const uint b3[2] = {b1_0[2], b1_0[3]};
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+            uint a[4];
+            tensa_ldmatrix_x4(a, sA + tensa_swizzle_c4(warp_m_row + static_cast<uint>(mi) * 16u + a_row_off, a_c4_off));
+            tensa_mma_m16n8k16_bf16(c[mi][0], a, b0, c[mi][0]);
+            tensa_mma_m16n8k16_bf16(c[mi][1], a, b1, c[mi][1]);
+            tensa_mma_m16n8k16_bf16(c[mi][2], a, b2, c[mi][2]);
+            tensa_mma_m16n8k16_bf16(c[mi][3], a, b3, c[mi][3]);
+        }
+    }
+    {
+        const uint b0[2] = {b0_1[0], b0_1[1]};
+        const uint b1[2] = {b0_1[2], b0_1[3]};
+        const uint b2[2] = {b1_1[0], b1_1[1]};
+        const uint b3[2] = {b1_1[2], b1_1[3]};
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+            uint a[4];
+            tensa_ldmatrix_x4(a, sA + tensa_swizzle_c4(warp_m_row + static_cast<uint>(mi) * 16u + a_row_off, 2u + a_c4_off));
+            tensa_mma_m16n8k16_bf16(c[mi][0], a, b0, c[mi][0]);
+            tensa_mma_m16n8k16_bf16(c[mi][1], a, b1, c[mi][1]);
+            tensa_mma_m16n8k16_bf16(c[mi][2], a, b2, c[mi][2]);
+            tensa_mma_m16n8k16_bf16(c[mi][3], a, b3, c[mi][3]);
+        }
+    }
+}
 #endif
 
 // ---------------------------------------------------------------------------

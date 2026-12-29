@@ -155,8 +155,8 @@ pub struct SharedRelu2MoeOps<B: Backend> {
     nvfp4_down_grouped_nax: Option<B::Kernel>,
     nvfp4_up_relu2_csr_w4a16_16x64: Option<B::Kernel>,
     nvfp4_down_csr_w4a16_16x64_atomic: Option<B::Kernel>,
-    nvfp4_up_relu2_csr_w4a16_64x64: Option<B::Kernel>,
-    nvfp4_down_csr_w4a16_64x64_atomic: Option<B::Kernel>,
+    nvfp4_up_relu2_csr_w4a16_128x128: Option<B::Kernel>,
+    nvfp4_down_csr_w4a16_128x128_atomic: Option<B::Kernel>,
     nvfp4_quant_rows: Option<B::Kernel>,
     moe_zero_f32: Option<B::Kernel>,
     nvfp4_up_relu2_csr_w4a4_preq_16x32: Option<B::Kernel>,
@@ -225,11 +225,11 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
             nvfp4_down_csr_w4a16_16x64_atomic: lib
                 .kernel("nvfp4_moe_down_csr_w4a16_16x64_atomic_f32")
                 .ok(),
-            nvfp4_up_relu2_csr_w4a16_64x64: lib
-                .kernel("nvfp4_moe_up_relu2_csr_w4a16_64x64_bf16")
+            nvfp4_up_relu2_csr_w4a16_128x128: lib
+                .kernel("nvfp4_moe_up_relu2_csr_w4a16_128x128_bf16")
                 .ok(),
-            nvfp4_down_csr_w4a16_64x64_atomic: lib
-                .kernel("nvfp4_moe_down_csr_w4a16_64x64_atomic_f32")
+            nvfp4_down_csr_w4a16_128x128_atomic: lib
+                .kernel("nvfp4_moe_down_csr_w4a16_128x128_atomic_f32")
                 .ok(),
             nvfp4_quant_rows: lib.kernel("nvfp4_quant_rows_bf16").ok(),
             moe_zero_f32: lib.kernel("moe_zero_f32").ok(),
@@ -1161,34 +1161,35 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                     && d.is_multiple_of(64)
                     && inter.is_multiple_of(64)
                     && self.moe_zero_f32.is_some();
-                let use_w4a16_64x64 = has_w4a16_tc
-                    && t >= 256
-                    && self.nvfp4_up_relu2_csr_w4a16_64x64.is_some()
-                    && self.nvfp4_down_csr_w4a16_64x64_atomic.is_some();
+                let use_w4a16_128x128 = has_w4a16_tc
+                    && pairs >= e * 24
+                    && self.nvfp4_up_relu2_csr_w4a16_128x128.is_some()
+                    && self.nvfp4_down_csr_w4a16_128x128_atomic.is_some();
                 let use_w4a16_16x64 = has_w4a16_tc
-                    && !use_w4a16_64x64
+                    && !use_w4a16_128x128
                     && t >= 4
                     && self.nvfp4_up_relu2_csr_w4a16_16x64.is_some()
                     && self.nvfp4_down_csr_w4a16_16x64_atomic.is_some();
-                let use_any_w4a16 = use_w4a16_64x64 || use_w4a16_16x64;
+                let use_any_w4a16 = use_w4a16_128x128 || use_w4a16_16x64;
 
                 // Mode selection:
                 //   - SM120a (`use_any_preq`): native W4A4 PreQ TC (`128x64`, `64x128`, `16x32`).
-                //   - SM80+/SM89/SM90 (`use_any_w4a16`): Marlin W4A16 3-stage `cp.async` TC
-                //     (`64x64x64` for T >= 256 long prefill, `16x64x64` for T = 4..255 decode/warm)
+                //   - SM80+/SM89/SM90 (`use_any_w4a16`): Marlin W4A16 TC (`128x128x32` when avg
+                //     tokens/expert >= 24 for long prefill, `16x64x64` FP16 TC for decode/warm)
                 //     + direct L2-cached `red.global.add.f32` Down (eliminates 54k-CTA SIMT and
                 //     `PartialOut` HBM roundtrip!).
-                let (pad0_mode, run_simt, tc_tile_m): (u32, bool, usize) = if use_preq_128x64 {
-                    (128, false, 128)
-                } else if use_preq_64x128 || use_w4a16_64x64 {
-                    (64, false, 64)
-                } else if use_preq_16x32 || use_w4a16_16x64 {
-                    (160, false, 16)
-                } else if t <= 16 {
-                    (16, true, 32)
-                } else {
-                    (4, true, 32)
-                };
+                let (pad0_mode, run_simt, tc_tile_m): (u32, bool, usize) =
+                    if use_preq_128x64 || use_w4a16_128x128 {
+                        (128, false, 128)
+                    } else if use_preq_64x128 {
+                        (64, false, 64)
+                    } else if use_preq_16x32 || use_w4a16_16x64 {
+                        (160, false, 16)
+                    } else if t <= 16 {
+                        (16, true, 32)
+                    } else {
+                        (4, true, 32)
+                    };
                 let mut p_grouped = p;
                 p_grouped.pad0 = pad0_mode;
                 let tiles_bytes = pairs * 16;
@@ -1394,14 +1395,14 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                             (inter.div_ceil(bn), nax_tile_bound, 1),
                             (threads, 1, 1),
                         )?;
-                    } else if let Some((w4a16_up, threads)) = if use_w4a16_64x64 {
-                        self.nvfp4_up_relu2_csr_w4a16_64x64
+                    } else if let Some((w4a16_up, bn, threads, max_ctas)) = if use_w4a16_128x128 {
+                        self.nvfp4_up_relu2_csr_w4a16_128x128
                             .as_ref()
-                            .map(|k| (k, 256usize))
+                            .map(|k| (k, 128usize, 256usize, 216usize))
                     } else if use_w4a16_16x64 {
                         self.nvfp4_up_relu2_csr_w4a16_16x64
                             .as_ref()
-                            .map(|k| (k, 128usize))
+                            .map(|k| (k, 64usize, 128usize, 864usize))
                     } else {
                         None
                     } {
@@ -1415,9 +1416,7 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                         enc.set_buffer(6, B::reborrow(tile_count_buf))?;
                         enc.set_buffer(7, B::reborrow(inter_bf16))?;
                         enc.set_bytes(8, &p_grouped)?;
-                        let max_persistent_ctas = if threads == 128 { 864 } else { 432 };
-                        let persistent_ctas =
-                            (inter.div_ceil(64) * nax_tile_bound).min(max_persistent_ctas);
+                        let persistent_ctas = (inter.div_ceil(bn) * nax_tile_bound).min(max_ctas);
                         enc.dispatch_threadgroups((persistent_ctas, 1, 1), (threads, 1, 1))?;
                     } else {
                         enc.set_kernel(tc_up)?;
@@ -1553,14 +1552,14 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                         if use_atomic_down {
                             return Ok(());
                         }
-                    } else if let Some((w4a16_dn, threads)) = if use_w4a16_64x64 {
-                        self.nvfp4_down_csr_w4a16_64x64_atomic
+                    } else if let Some((w4a16_dn, bn, threads, max_ctas)) = if use_w4a16_128x128 {
+                        self.nvfp4_down_csr_w4a16_128x128_atomic
                             .as_ref()
-                            .map(|k| (k, 256usize))
+                            .map(|k| (k, 128usize, 256usize, 216usize))
                     } else if use_w4a16_16x64 {
                         self.nvfp4_down_csr_w4a16_16x64_atomic
                             .as_ref()
-                            .map(|k| (k, 128usize))
+                            .map(|k| (k, 64usize, 128usize, 864usize))
                     } else {
                         None
                     } {
@@ -1575,9 +1574,7 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                         enc.set_buffer(7, topk_w_f32)?;
                         enc.set_buffer(8, B::reborrow(out_f32))?;
                         enc.set_bytes(9, &p_grouped)?;
-                        let max_persistent_ctas = if threads == 128 { 864 } else { 432 };
-                        let persistent_ctas =
-                            (d.div_ceil(64) * nax_tile_bound).min(max_persistent_ctas);
+                        let persistent_ctas = (d.div_ceil(bn) * nax_tile_bound).min(max_ctas);
                         enc.dispatch_threadgroups((persistent_ctas, 1, 1), (threads, 1, 1))?;
                         return Ok(());
                     } else {

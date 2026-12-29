@@ -225,6 +225,8 @@ pub struct SharedNvfpOps<B: Backend> {
     nvfp4_nax_64x64_bf16: Option<B::Kernel>,
     nvfp4_nax_128x128_f32: Option<B::Kernel>,
     nvfp4_nax_128x128_bf16: Option<B::Kernel>,
+    nvfp4_w4a16_m16n8_tc_f32: Option<B::Kernel>,
+    nvfp4_w4a16_m16n8_tc_bf16: Option<B::Kernel>,
     nvfp4_w4a16_m16_tc_f32: Option<B::Kernel>,
     nvfp4_w4a16_m16_tc_bf16: Option<B::Kernel>,
     nvfp4_w4a4_tc_64x64_f32: Option<B::Kernel>,
@@ -357,6 +359,12 @@ impl<B: Backend> SharedNvfpOps<B> {
         let has_sm120_w4a4 = sm120_w4a4
             && nvfp4_w4a4_tc_64x64_bf16.is_some()
             && nvfp4_w4a4_tc_128x128_bf16.is_some();
+        let nvfp4_w4a16_m16n8_tc_f32 = (is_cuda && has_matrix)
+            .then(|| lib.kernel("nvfp4_w4a16_m16n8_tc_f32").ok())
+            .flatten();
+        let nvfp4_w4a16_m16n8_tc_bf16 = (is_cuda && has_matrix)
+            .then(|| lib.kernel("nvfp4_w4a16_m16n8_tc_bf16").ok())
+            .flatten();
         let nvfp4_w4a16_m16_tc_f32 = (is_cuda && has_matrix)
             .then(|| lib.kernel("nvfp4_w4a16_m16_tc_f32").ok())
             .flatten();
@@ -388,6 +396,8 @@ impl<B: Backend> SharedNvfpOps<B> {
             nvfp4_nax_128x128_bf16: (is_cuda && has_matrix)
                 .then(|| lib.kernel("nvfp4_nax_128x128_bf16").ok())
                 .flatten(),
+            nvfp4_w4a16_m16n8_tc_f32,
+            nvfp4_w4a16_m16n8_tc_bf16,
             nvfp4_w4a16_m16_tc_f32,
             nvfp4_w4a16_m16_tc_bf16,
             nvfp4_w4a4_tc_64x64_f32,
@@ -939,11 +949,31 @@ impl<B: Backend> SharedNvfpOps<B> {
             k: to_u32(K_NAME, w.in_dim)?,
             outer_scale: w.outer_scale,
         };
-        // On SM80+ CUDA GPUs, `M = 4..=127` beats both FP32 SIMT (12.5 FLOP/B ridge on A100) and
-        // coarse 128x128 tiles (which launch only ~21 CTAs at M=100, N=2688, leaving 80% of A100
-        // SMs idle!) by launching lean 16x32x64 3-stage `cp.async` Marlin W4A16 Tensor Core tiles.
+        // On SM80+ CUDA GPUs:
+        // - `M = 4..=32` (batched decode `B=4,8,16,32`): launch 16x8x128 (K_SPLIT=4, 128 threads)
+        //   for 4x more CTAs (`N/8 = 336..1288`, 12..48 warps/SM) and zero wave tail!
+        // - `M = 33..=127` (warm suffix prefill): launch 16x32x64 (K_SPLIT=2, 128 threads).
         if self.is_cuda
-            && (4..=127).contains(&m)
+            && (4..=32).contains(&m)
+            && w.in_dim.is_multiple_of(64)
+            && w.out_dim >= 512
+            && let Some(kernel) = if out_f32 {
+                self.nvfp4_w4a16_m16n8_tc_f32.as_ref()
+            } else {
+                self.nvfp4_w4a16_m16n8_tc_bf16.as_ref()
+            }
+        {
+            enc.set_kernel(kernel)?;
+            enc.set_buffer(0, a_bf16)?;
+            enc.set_buffer(1, w.packed)?;
+            enc.set_buffer(2, w.scales)?;
+            enc.set_buffer(3, out)?;
+            enc.set_bytes(4, &params)?;
+            return enc
+                .dispatch_threadgroups((w.out_dim.div_ceil(8), m.div_ceil(16), 1), (128, 1, 1));
+        }
+        if self.is_cuda
+            && (33..=127).contains(&m)
             && w.in_dim.is_multiple_of(64)
             && w.out_dim >= 1024
             && let Some(kernel) = if out_f32 {
