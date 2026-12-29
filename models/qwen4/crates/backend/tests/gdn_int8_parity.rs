@@ -443,6 +443,185 @@ fn run_gdn_int8_parity<B: Qwen4Backend>(ctx: B) -> Result<(), Box<dyn std::error
         drop((spec_fp32, spec_int8));
     }
 
+    // --- 4. Bit-exact parity for fused solo/MTP `gdn_step_norm_gated_solo_typed` (S = 1..=4) ---
+    for &state_mode in &[0_u8, 2_u8] {
+        let state_bytes = if state_mode == 2 {
+            int8_state_bytes
+        } else {
+            fp32_state_bytes
+        };
+        for s in 1_u32..=4 {
+            for in_place in [false, true] {
+                let mut q_host = make_bf16_vec((s * hk * d) as usize, &mut seed, 0.25);
+                let mut k_host = make_bf16_vec((s * hk * d) as usize, &mut seed, 0.25);
+                for row in q_host.chunks_exact_mut(d as usize) {
+                    let norm = row
+                        .iter()
+                        .map(|x| x.to_f32() * x.to_f32())
+                        .sum::<f32>()
+                        .sqrt()
+                        .max(1e-6);
+                    for x in row {
+                        *x = bf16::from_f32(x.to_f32() / norm);
+                    }
+                }
+                for row in k_host.chunks_exact_mut(d as usize) {
+                    let norm = row
+                        .iter()
+                        .map(|x| x.to_f32() * x.to_f32())
+                        .sum::<f32>()
+                        .sqrt()
+                        .max(1e-6);
+                    for x in row {
+                        *x = bf16::from_f32(x.to_f32() / norm);
+                    }
+                }
+                let v_host = make_bf16_vec((s * hv_d) as usize, &mut seed, 0.8);
+                let g_host: Vec<f32> = (0..(s * hv) as usize)
+                    .map(|_| (-0.2 - 0.3 * lcg_f32(&mut seed).abs()).exp())
+                    .collect();
+                let beta_host: Vec<f32> = (0..(s * hv) as usize)
+                    .map(|_| 0.15 + 0.4 * lcg_f32(&mut seed).abs())
+                    .collect();
+                let proj_host = make_bf16_vec((s * in_stride) as usize, &mut seed, 0.6);
+                let nw_host = make_bf16_vec(d as usize, &mut seed, 1.0);
+
+                let q = ctx.buffer_from_slice(&q_host)?;
+                let k = ctx.buffer_from_slice(&k_host)?;
+                let v = ctx.buffer_from_slice(&v_host)?;
+                let g = ctx.buffer_from_slice(&g_host)?;
+                let beta = ctx.buffer_from_slice(&beta_host)?;
+                let proj = ctx.buffer_from_slice(&proj_host)?;
+                let norm_w = ctx.buffer_from_slice(&nw_host)?;
+
+                // Seed non-zero initial recurrent state so both reads & updates are exercised.
+                let init_bytes: Vec<u8> = if state_mode == 2 {
+                    let mut raw = vec![0_u8; state_bytes];
+                    let q_len = (hv * d * d) as usize;
+                    for byte in &mut raw[..q_len] {
+                        *byte = ((lcg_f32(&mut seed) * 100.0) as i8) as u8;
+                    }
+                    for r in 0..(hv * d) as usize {
+                        let sc = half::f16::from_f32(0.01 + 0.02 * lcg_f32(&mut seed).abs())
+                            .to_bits()
+                            .to_le_bytes();
+                        raw[q_len + r * 2] = sc[0];
+                        raw[q_len + r * 2 + 1] = sc[1];
+                    }
+                    raw
+                } else {
+                    let floats: Vec<f32> = (0..(hv * d * d) as usize)
+                        .map(|_| lcg_f32(&mut seed) * 0.25)
+                        .collect();
+                    floats
+                        .iter()
+                        .flat_map(|f| f.to_le_bytes())
+                        .collect::<Vec<u8>>()
+                };
+
+                let st_ref_in = ctx.buffer_from_slice(&init_bytes)?;
+                let st_ref_out = ctx.alloc_zeroed_buffer(state_bytes, Placement::Host)?;
+                let st_fus_in = ctx.buffer_from_slice(&init_bytes)?;
+                let st_fus_out = ctx.alloc_zeroed_buffer(state_bytes, Placement::Host)?;
+                let y_ref = ctx.alloc_zeroed_buffer((s * hv_d) as usize * 2, Placement::Device)?;
+                let out_ref = ctx.alloc_zeroed_buffer((s * hv_d) as usize * 2, Placement::Host)?;
+                let out_fus = ctx.alloc_zeroed_buffer((s * hv_d) as usize * 2, Placement::Host)?;
+
+                let params = GdnParams {
+                    s,
+                    hk,
+                    hv,
+                    d,
+                    conv_k,
+                    in_stride,
+                    z_off: conv_dim,
+                    b_off: conv_dim + hv_d,
+                    a_off: conv_dim + hv_d + hv,
+                    use_sigmoid: u32::from(s == 3),
+                    eps: 1e-6,
+                };
+
+                let mut batch = ctx.begin_batch()?;
+                let ref_dst = if in_place {
+                    st_ref_in.view()
+                } else {
+                    st_ref_out.view()
+                };
+                pipes.gdn_step_only_typed(
+                    &mut batch,
+                    q.view(),
+                    k.view(),
+                    v.view(),
+                    g.view(),
+                    beta.view(),
+                    st_ref_in.view(),
+                    y_ref.view(),
+                    ref_dst,
+                    params,
+                    state_mode,
+                )?;
+                batch.barrier()?;
+                pipes.gdn_norm_gated(
+                    &mut batch,
+                    y_ref.view(),
+                    proj.view(),
+                    norm_w.view(),
+                    out_ref.view(),
+                    params,
+                )?;
+
+                let fus_dst = if in_place {
+                    st_fus_in.view()
+                } else {
+                    st_fus_out.view()
+                };
+                let ran_fused = pipes.gdn_step_norm_gated_solo_typed(
+                    &mut batch,
+                    q.view(),
+                    k.view(),
+                    v.view(),
+                    g.view(),
+                    beta.view(),
+                    st_fus_in.view(),
+                    fus_dst,
+                    proj.view(),
+                    norm_w.view(),
+                    out_fus.view(),
+                    params,
+                    state_mode,
+                )?;
+                batch.commit_and_wait()?;
+
+                if ran_fused {
+                    let mut o_ref = vec![bf16::ZERO; (s * hv_d) as usize];
+                    let mut o_fus = vec![bf16::ZERO; (s * hv_d) as usize];
+                    out_ref.read_into(&mut o_ref)?;
+                    out_fus.read_into(&mut o_fus)?;
+                    assert_eq!(
+                        o_ref, o_fus,
+                        "fused solo GDN output mismatch (mode={state_mode}, s={s}, \
+                         in_place={in_place})"
+                    );
+
+                    let mut s_ref = vec![0_u8; state_bytes];
+                    let mut s_fus = vec![0_u8; state_bytes];
+                    if in_place {
+                        st_ref_in.read_into(&mut s_ref)?;
+                        st_fus_in.read_into(&mut s_fus)?;
+                    } else {
+                        st_ref_out.read_into(&mut s_ref)?;
+                        st_fus_out.read_into(&mut s_fus)?;
+                    }
+                    assert_eq!(
+                        s_ref, s_fus,
+                        "fused solo GDN state mismatch (mode={state_mode}, s={s}, \
+                         in_place={in_place})"
+                    );
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 

@@ -81,6 +81,49 @@ kernel void moe_router_matvec_bf16_native(
 }
 
 // ---------------------------------------------------------------------------
+// 1a-wide. Wide-GPU BF16 Router MatVec (`NR = 1` row/simdgroup -> 64 TGs/token, bit-exact FMA
+//          order matching `moe_router_matvec_bf16_native`).
+//          Saturates 30-80 core Apple Silicon Max/Ultra dies while narrow/Pro dies keep `NR = 4`.
+//          Grid: (32, E, S), Threadgroup: (32, 4, 1).
+// ---------------------------------------------------------------------------
+
+kernel void moe_router_matvec_bf16_wide_native(
+    const device bfloat* x [[buffer(0)]],
+    const device bfloat* gate_w [[buffer(1)]],
+    device float* logits_out [[buffer(2)]],
+    constant MoeParams& p [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint e = gid.y;
+    uint s = gid.z;
+    if (e >= p.E || s >= p.S) {
+        return;
+    }
+
+    const device bfloat* xs = x + size_t(s) * size_t(p.D);
+    const device bfloat* w_row = gate_w + size_t(e) * size_t(p.D);
+    float acc = 0.0f;
+
+    for (uint d = lane * 8; d < p.D; d += 256) {
+        const device bfloat4* xp = reinterpret_cast<const device bfloat4*>(xs + d);
+        const device bfloat4* wp = reinterpret_cast<const device bfloat4*>(w_row + d);
+        bfloat4 x0 = xp[0];
+        bfloat4 x1 = xp[1];
+        bfloat4 w0 = wp[0];
+        bfloat4 w1 = wp[1];
+        acc = fma(float(x0.x), float(w0.x), fma(float(x0.y), float(w0.y), fma(float(x0.z), float(w0.z),
+              fma(float(x0.w), float(w0.w), fma(float(x1.x), float(w1.x), fma(float(x1.y), float(w1.y),
+              fma(float(x1.z), float(w1.z), fma(float(x1.w), float(w1.w), acc))))))));
+    }
+
+    float val = simd_sum(acc);
+    if (lane == 0) {
+        logits_out[size_t(s) * size_t(p.E) + e] = val;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 1b. Exact Top-K + Softmax over `logits[S, E]` (1 simdgroup per token, ~2 us).
 //     Grid: (32, S, 1), Threadgroup: (32, min(S, 8), 1).
 // ---------------------------------------------------------------------------

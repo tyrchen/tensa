@@ -391,6 +391,7 @@ impl Qwen4Backend for CpuQwen4Backend {
             fuse_moe_router_topk: false,
             fuse_moe_shared_down: false,
             multiblock_argmax: false,
+            fuse_lm_head_argmax: false,
             grouped_moe_min_s: 8,
             tiled_qmm_min_m: 9,
             tiled_qmm_min_n: 0,
