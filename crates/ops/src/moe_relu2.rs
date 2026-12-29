@@ -1415,10 +1415,10 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                         enc.set_buffer(6, B::reborrow(tile_count_buf))?;
                         enc.set_buffer(7, B::reborrow(inter_bf16))?;
                         enc.set_bytes(8, &p_grouped)?;
-                        enc.dispatch_threadgroups(
-                            (inter.div_ceil(64), nax_tile_bound, 1),
-                            (threads, 1, 1),
-                        )?;
+                        let max_persistent_ctas = if threads == 128 { 864 } else { 432 };
+                        let persistent_ctas =
+                            (inter.div_ceil(64) * nax_tile_bound).min(max_persistent_ctas);
+                        enc.dispatch_threadgroups((persistent_ctas, 1, 1), (threads, 1, 1))?;
                     } else {
                         enc.set_kernel(tc_up)?;
                         enc.set_buffer(0, x_bf16)?;
@@ -1575,10 +1575,10 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                         enc.set_buffer(7, topk_w_f32)?;
                         enc.set_buffer(8, B::reborrow(out_f32))?;
                         enc.set_bytes(9, &p_grouped)?;
-                        enc.dispatch_threadgroups(
-                            (d.div_ceil(64), nax_tile_bound, 1),
-                            (threads, 1, 1),
-                        )?;
+                        let max_persistent_ctas = if threads == 128 { 864 } else { 432 };
+                        let persistent_ctas =
+                            (d.div_ceil(64) * nax_tile_bound).min(max_persistent_ctas);
+                        enc.dispatch_threadgroups((persistent_ctas, 1, 1), (threads, 1, 1))?;
                         return Ok(());
                     } else {
                         enc.set_kernel(tc_down)?;

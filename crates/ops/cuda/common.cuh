@@ -1010,12 +1010,28 @@ __device__ __forceinline__ void tensa_nvfp4_dequant_16_to_bf16_u4x2(
     b1 = tensa_nvfp4_dequant_8_to_bf16_u4(pk.y, sc_byte);
 }
 
-// In-register Marlin-style NVFP4 -> BF16x2 B-fragment dequantizer feeding
-// `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`: extracts the two E2M1 bytes
-// owned by lane `(gid, tid4)` from packed K-32 words `wx` (k=0..7) and `wy` (k=8..15),
-// applies the pre-broadcast FP16x2 E4M3 block scale `sc_h2` with zero rounding error,
-// and packs `bf[0..1]` with zero shared-memory B staging and zero `ldmatrix` on B.
-__device__ __forceinline__ void tensa_nvfp4_dequant_mma_b_k16(
+// Converts 2 packed BF16 values to 2 packed FP16 values clamped to FP16 finite range.
+__device__ __forceinline__ uint tensa_bf16x2_to_f16x2_clamped(uint bf2) {
+    const float f0 = fminf(fmaxf(__uint_as_float(bf2 << 16), -65504.0f), 65504.0f);
+    const float f1 = fminf(fmaxf(__uint_as_float(bf2 & 0xFFFF0000u), -65504.0f), 65504.0f);
+    uint out;
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(f0), "f"(f1));
+    return out;
+}
+
+__device__ __forceinline__ uint4 tensa_bf16_u4_to_f16_u4_clamped(uint4 v) {
+    return make_uint4(
+        tensa_bf16x2_to_f16x2_clamped(v.x),
+        tensa_bf16x2_to_f16x2_clamped(v.y),
+        tensa_bf16x2_to_f16x2_clamped(v.z),
+        tensa_bf16x2_to_f16x2_clamped(v.w)
+    );
+}
+
+// Zero-XU/F2F Marlin-style NVFP4 -> FP16x2 B-fragment dequantizer feeding
+// `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` directly: eliminates all 96
+// `cvt.f32.f16` + `cvt.rn.bf16x2.f32` XU instructions per K64 tile per thread!
+__device__ __forceinline__ void tensa_nvfp4_dequant_mma_b_k16_f16(
     uint wx,
     uint wy,
     uint sc_h2,
@@ -1027,16 +1043,8 @@ __device__ __forceinline__ void tensa_nvfp4_dequant_mma_b_k16(
     );
     uint h01, h23;
     tensa_e2m1_u16_to_f16x2_x2(pk, h01, h23);
-    h01 = tensa_mul_f16x2(h01, sc_h2);
-    h23 = tensa_mul_f16x2(h23, sc_h2);
-    bf[0] = tensa_f32x2_to_bf16x2(
-        f16_to_f32(static_cast<ushort>(h01 & 0xFFFFu)),
-        f16_to_f32(static_cast<ushort>(h01 >> 16))
-    );
-    bf[1] = tensa_f32x2_to_bf16x2(
-        f16_to_f32(static_cast<ushort>(h23 & 0xFFFFu)),
-        f16_to_f32(static_cast<ushort>(h23 >> 16))
-    );
+    bf[0] = tensa_mul_f16x2(h01, sc_h2);
+    bf[1] = tensa_mul_f16x2(h23, sc_h2);
 }
 #endif
 
