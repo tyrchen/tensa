@@ -107,6 +107,7 @@ train = [
     "dep:dashmap",
     "dep:dirs",
     "dep:rusqlite",
+    "dep:tensa-audio-train",
     "dep:tensa-lm-train",
     "dep:tensa-ops",
     "dep:uuid",

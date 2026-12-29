@@ -16,6 +16,7 @@
 //! `#![forbid(unsafe_code)]`.
 #![deny(unsafe_code)]
 
+pub mod agent_rl;
 pub mod alignment;
 pub mod artifact;
 pub mod backbone_dispatch;
@@ -31,6 +32,7 @@ pub mod diagnostics;
 pub mod dus;
 pub mod error;
 pub mod eval;
+pub mod eval_harness;
 pub mod full;
 pub mod gemma4_train;
 pub mod infer;
@@ -43,6 +45,7 @@ pub mod model;
 pub mod moe_recipes;
 pub mod multimodal;
 pub mod nemotron_train;
+pub mod packing;
 pub mod plan;
 pub mod qwen4_train;
 pub mod recipe_config;
@@ -51,11 +54,19 @@ pub mod recipes;
 pub mod reward;
 pub mod rl;
 pub mod sampler;
+pub mod synth_factory;
 pub mod telemetry;
 pub mod template;
 pub mod tok_cache;
 pub mod trace_import;
 
+pub use agent_rl::{
+    AllowlistSubprocessTool, CalculatorTool, EpisodeSpan, EpisodeSpanRole, GroupAdvantageKind,
+    JsonStoreTool, MultiTurnEpisode, RegexValidateTool, RolloutBatchPlan, ToolCall, ToolEnv,
+    ToolExecutionResult, ToolRegistry, build_assistant_only_loss_mask, compute_group_advantages,
+    format_tool_response, parse_tool_call, plan_batched_rollouts, run_multi_turn_episode,
+    run_multi_turn_episode_with_counter,
+};
 pub use alignment::{
     DistillationConfig, PpoMetrics, RewardModel, bradley_terry_reward_loss, distillation_loss,
     kto_loss, orpo_loss, ppo_actor_critic_loss, simpo_loss,
@@ -116,6 +127,10 @@ pub use eval::{
     aggregate_judge_verdict, build_judge_prompt, parse_judge_response, run_eval_suite,
     run_eval_suite_with_baseline, summarize_judge_outcomes,
 };
+pub use eval_harness::{
+    EvalCaseStatus, TagEvalSummary, TaskEvalCase, TaskEvalCaseDiff, TaskEvalGateConfig,
+    TaskEvalGateReport, compute_wer, evaluate_task_gate, load_task_eval_cases_jsonl,
+};
 pub use full::{
     CausalFullConfig, CausalFullTrainer, ChunkedDistillConfig, DeviceTeacherTopK, DistillStepStats,
     EmbeddedSpan, EmbeddedSpanBackwardOutput, FullWeightSnapshot, TeacherForwardScratch,
@@ -154,6 +169,10 @@ pub use multimodal::{
     MultimodalWrapperConfig, NamedTrainableParam, PolicyLinear,
 };
 pub use nemotron_train::{NemotronBlockKind, NemotronTrainConfig, NemotronTrainModel};
+pub use packing::{
+    PackedVarlenBin, VarlenPackConfig, VarlenPackSummary, build_block_diagonal_causal_mask,
+    pack_varlen_sequences, verify_zero_cross_doc_leakage,
+};
 pub use plan::{
     RecommendedTarget, TrainPlanMode, TrainPlanRequest, TrainingPlan, count_jsonl_examples,
     estimate_training_plan,
@@ -184,6 +203,10 @@ pub use rl::{
 };
 pub use sampler::{
     CausalSampler, GeneratedRollout, SampledToken, SamplingParams, sample_from_logits_f64,
+};
+pub use synth_factory::{
+    SynthCandidate, SynthFactoryConfig, SynthFactoryReport, SynthPromptBatch, cosine_similarity,
+    deterministic_text_embedding, load_synth_batches_jsonl, run_synth_factory,
 };
 pub use telemetry::{
     MetricRecord, MetricsWriter, ModelCardSpec, RlCollapseMonitor, write_model_card,

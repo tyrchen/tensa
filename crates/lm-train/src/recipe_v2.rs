@@ -385,6 +385,8 @@ pub struct DataSpecV2 {
     pub bucket_boundaries: Vec<usize>,
     /// Token-budget packing cap (`0` disables).
     pub pack_tokens: usize,
+    /// Enable strict zero-cross-document-leakage Varlen BFD packing (`clade:DES-556` §6).
+    pub varlen_packing: bool,
     /// Maximum sequence length.
     pub max_seq_len: usize,
     /// Enable pinned double-buffered async H2D prefetch.
@@ -405,6 +407,7 @@ impl Default for DataSpecV2 {
             format: "auto".to_owned(),
             bucket_boundaries: Vec::new(),
             pack_tokens: 2048,
+            varlen_packing: true,
             max_seq_len: 512,
             pinned_prefetch: true,
             system: None,
@@ -643,6 +646,7 @@ impl TryFrom<TrainRecipeConfig> for TrainRecipeV2 {
                 format: "auto".to_owned(),
                 bucket_boundaries: Vec::new(),
                 pack_tokens: v1.pack_tokens,
+                varlen_packing: true,
                 max_seq_len: v1.max_seq_len,
                 pinned_prefetch: true,
                 system: v1.system,

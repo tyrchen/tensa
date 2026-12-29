@@ -72,6 +72,13 @@ pub enum TrainMode {
     VerifyArtifact(super::dispatch::TrainVerifyArtifactArgs),
     /// [Worker] Run a pull-based single-GPU training worker polling a `tensa-server` queue.
     Worker(super::dispatch::TrainWorkerArgs),
+    /// [Data Factory] Verify Best-of-N candidates with semantic dedup and 4-way SFT/DPO/GRPO/Eval
+    /// split.
+    SynthFactory(super::flywheel_cli::TrainSynthFactoryArgs),
+    /// [Eval Gate] Run deterministic task-level evaluation & regression promotion gate.
+    EvalGate(super::flywheel_cli::TrainEvalGateArgs),
+    /// [Audio Flywheel] Run cross-modal TTS->ASR filtering or ASR+UTMOS+WeSpeaker->TTS DPO mining.
+    AudioFlywheel(super::flywheel_cli::TrainAudioFlywheelArgs),
     /// [Classifier] Gemma 4 Strands Decider training (`lora`, `head`, `rl`).
     Decider(TrainDeciderArgs),
 }
