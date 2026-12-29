@@ -9,6 +9,7 @@ mod data_eval;
 mod decider;
 mod dispatch;
 mod distill;
+mod dx_cli;
 mod flywheel_cli;
 mod lm;
 mod merge;
@@ -32,6 +33,7 @@ use dispatch::{
     run_train_distill_cli, run_train_trace_import, run_train_verify_artifact, run_train_worker,
 };
 use distill::run_train_distill_v2;
+use dx_cli::{run_train_export_gguf, run_train_probe};
 use flywheel_cli::{run_train_audio_flywheel, run_train_eval_gate, run_train_synth_factory};
 use lm::{run_train_dus, run_train_full, run_train_full_with_overrides, run_train_sft};
 use merge::run_train_merge;
@@ -79,6 +81,8 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
         TrainMode::SynthFactory(a) => run_train_synth_factory(a),
         TrainMode::EvalGate(a) => run_train_eval_gate(a),
         TrainMode::AudioFlywheel(a) => run_train_audio_flywheel(a),
+        TrainMode::Probe(a) => run_train_probe(a),
+        TrainMode::ExportGguf(a) => run_train_export_gguf(a),
         #[cfg(feature = "decide")]
         TrainMode::Decider(d) => match d.mode {
             DeciderTrainMode::Lora(a) => run_train_lora(a),

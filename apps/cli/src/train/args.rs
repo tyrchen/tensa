@@ -79,6 +79,12 @@ pub enum TrainMode {
     EvalGate(super::flywheel_cli::TrainEvalGateArgs),
     /// [Audio Flywheel] Run cross-modal TTS->ASR filtering or ASR+UTMOS+WeSpeaker->TTS DPO mining.
     AudioFlywheel(super::flywheel_cli::TrainAudioFlywheelArgs),
+    /// [Pre-Flight Probe] Run a real 2-step single-GPU throughput/VRAM micro-probe & optional LR
+    /// finder before launching long training.
+    Probe(super::dx_cli::TrainProbeArgs),
+    /// [GGUF Export] Pure-Rust zero-Python export from Safetensors to GGUF v3 (`f16`, `q8_0`,
+    /// `q4_0`) for llama.cpp / Ollama.
+    ExportGguf(super::dx_cli::TrainExportGgufArgs),
     /// [Classifier] Gemma 4 Strands Decider training (`lora`, `head`, `rl`).
     Decider(TrainDeciderArgs),
 }

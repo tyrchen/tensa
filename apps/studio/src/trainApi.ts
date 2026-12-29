@@ -1062,3 +1062,125 @@ export async function runAudioFlywheelApi(
   if (!resp.ok) throw new Error(await readErrorMessage(resp));
   return (await resp.json()) as Record<string, unknown>;
 }
+
+export interface TokenMaskSpan {
+  position: number;
+  tokenId: number;
+  text: string;
+  supervised: boolean;
+  truncated: boolean;
+  isEos: boolean;
+}
+
+export interface TokenMaskInspection {
+  tokens: TokenMaskSpan[];
+  totalTokens: number;
+  keptTokens: number;
+  supervisedTokens: number;
+  maskedTokens: number;
+  truncatedTokens: number;
+  supervisedRatio: number;
+  eosPresent: boolean;
+  eosSupervised: boolean;
+  eosTruncated: boolean;
+  warnings: string[];
+}
+
+export async function inspectTokenLossMask(payload: {
+  modelDir: string;
+  messages: Array<{ role: string; content: string }>;
+  maxSeqLen?: number;
+}): Promise<TokenMaskInspection> {
+  const resp = await fetch("/v1/train/inspect-tokens", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as TokenMaskInspection;
+}
+
+export interface PreFlightProbeReport {
+  recommendedMicroBatch: number;
+  oomBackoffs: number;
+  initialLoss: number;
+  meanStepMs: number;
+  measuredTokPerSec: number;
+  estimatedEpochSecs: number;
+  lrCurve: Array<{ step: number; lr: number; loss: number }>;
+  recommendedLr?: number;
+}
+
+export async function runPreflightProbe(payload: {
+  modelDir: string;
+  dataPath: string;
+  quant?: string;
+  rank?: number;
+  microBatch?: number;
+  maxSeqLen?: number;
+  runLrFinder?: boolean;
+}): Promise<PreFlightProbeReport> {
+  const resp = await fetch("/v1/train/probe", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as PreFlightProbeReport;
+}
+
+export interface GgufExportReport {
+  outFile: string;
+  architecture: string;
+  quant: string;
+  tensorCount: number;
+  quantizedTensors: number;
+  unquantizedTensors: number;
+  totalBytes: number;
+  blake3Hex: string;
+}
+
+export async function exportGgufModel(payload: {
+  modelDir: string;
+  outFile: string;
+  quant?: "f16" | "q8_0" | "q4_0";
+  modelName?: string;
+}): Promise<GgufExportReport> {
+  const resp = await fetch("/v1/train/export-gguf", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as GgufExportReport;
+}
+
+export interface CurriculumExportReport {
+  exportedCases: number;
+  regressedCases: number;
+  hardFailCases: number;
+  skippedDuplicates: number;
+  outPath: string;
+}
+
+export async function exportFailedCurriculum(payload: {
+  cases?: TaskEvalCaseInput[];
+  suitePath?: string;
+  config?: {
+    defaultVerifier?: string;
+    passThreshold?: number;
+    minPassRate?: number;
+    maxRegressions?: number;
+    maxLeakage?: number;
+  };
+  outPath: string;
+  maxCases?: number;
+}): Promise<CurriculumExportReport> {
+  const resp = await fetch("/v1/train/curriculum-export", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as CurriculumExportReport;
+}

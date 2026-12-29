@@ -35,6 +35,7 @@ pub mod eval;
 pub mod eval_harness;
 pub mod full;
 pub mod gemma4_train;
+pub mod gguf_export;
 pub mod infer;
 pub mod inspect;
 pub mod job;
@@ -47,6 +48,7 @@ pub mod multimodal;
 pub mod nemotron_train;
 pub mod packing;
 pub mod plan;
+pub mod probe;
 pub mod qwen4_train;
 pub mod recipe_config;
 pub mod recipe_v2;
@@ -59,6 +61,7 @@ pub mod synth_factory;
 pub mod telemetry;
 pub mod template;
 pub mod tok_cache;
+pub mod token_microscope;
 pub mod trace_import;
 
 pub use agent_rl::{
@@ -130,8 +133,9 @@ pub use eval::{
     run_eval_suite_with_baseline, summarize_judge_outcomes,
 };
 pub use eval_harness::{
-    EvalCaseStatus, TagEvalSummary, TaskEvalCase, TaskEvalCaseDiff, TaskEvalGateConfig,
-    TaskEvalGateReport, compute_wer, evaluate_task_gate, load_task_eval_cases_jsonl,
+    CurriculumExportReport, EvalCaseStatus, TagEvalSummary, TaskEvalCase, TaskEvalCaseDiff,
+    TaskEvalGateConfig, TaskEvalGateReport, compute_wer, evaluate_task_gate,
+    export_failed_cases_to_curriculum, load_task_eval_cases_jsonl,
 };
 pub use full::{
     CausalFullConfig, CausalFullTrainer, ChunkedDistillConfig, DeviceTeacherTopK, DistillStepStats,
@@ -141,6 +145,11 @@ pub use full::{
 pub use gemma4_train::{
     Gemma4DecoderLayer, Gemma4TrainConfig, Gemma4TrainModel, Gemma4VisionTrainConfig,
     Gemma4VisionTrainTower,
+};
+pub use gguf_export::{
+    GgufExportConfig, GgufExportReport, GgufHeaderSummary, GgufQuantType,
+    export_safetensors_to_gguf, map_hf_name_to_gguf, parse_gguf_header, quantize_q4_0_blocks,
+    quantize_q8_0_blocks,
 };
 pub use infer::{AdapterInfo, CartridgeInfo, CausalLmInferenceEngine, validate_registry_name};
 pub use inspect::{
@@ -180,6 +189,10 @@ pub use packing::{
 pub use plan::{
     RecommendedTarget, TrainPlanMode, TrainPlanRequest, TrainingPlan, count_jsonl_examples,
     estimate_training_plan,
+};
+pub use probe::{
+    LrFinderPoint, PreFlightProbeConfig, PreFlightProbeReport, recommend_lr_from_curve,
+    run_preflight_probe,
 };
 pub use qwen4_train::{
     Qwen4LayerKind, Qwen4TrainConfig, Qwen4TrainModel, Qwen4VisionTrainConfig,
@@ -223,5 +236,9 @@ pub use tok_cache::{
     SftDataset, TOK_CACHE_FORMAT_VERSION, TokenizedDataset, TokenizedDatasetMeta,
     compute_source_fingerprint, compute_tokenizer_fingerprint, default_tok_cache_dir,
     is_tok_safetensors_path, load_or_build_tokenized_dataset, pack_sft_dataset_from_model_dir,
+};
+pub use token_microscope::{
+    TokenMaskInspection, TokenMaskSpan, inspect_token_loss_mask,
+    inspect_token_loss_mask_from_model_dir,
 };
 pub use trace_import::{TraceImportConfig, TraceImportReport, import_production_traces};

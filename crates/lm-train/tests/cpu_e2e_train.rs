@@ -380,3 +380,73 @@ fn test_wave1_prefix_sharing_group_rollout_parity_and_dapo_dynamic_sampling() {
     assert_eq!(grpo.trainer().step(), step_before + 1);
     assert!(st_active.mean_loss.is_finite());
 }
+
+#[test]
+fn test_wave3_preflight_probe_with_lr_finder_restores_exact_weights() {
+    use tensa_lm_train::{PreFlightProbeConfig, run_preflight_probe};
+
+    let dev = Arc::new(CpuContext::open().expect("open CPU backend"));
+    let model = build_synthetic_qwen3_cpu(&dev, BaseQuantMode::Bf16, 321);
+    let mut trainer = CausalLoraTrainer::new(
+        model,
+        CausalLoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            targets: LoraTarget::all(),
+            cce_chunk_s: 4,
+            cce_chunk_v: 32,
+            ..CausalLoraConfig::default()
+        },
+    )
+    .expect("trainer");
+
+    let examples = vec![
+        CausalExample {
+            input_ids: vec![1, 5, 9, 13, 17, 21],
+            targets: vec![CCE_IGNORE_INDEX, CCE_IGNORE_INDEX, 13, 17, 21, 2],
+        },
+        CausalExample {
+            input_ids: vec![1, 6, 10, 14, 18, 22],
+            targets: vec![CCE_IGNORE_INDEX, CCE_IGNORE_INDEX, 14, 18, 22, 2],
+        },
+    ];
+
+    let snap_before = trainer.snapshot().expect("snapshot before");
+    let opt_before = trainer
+        .snapshot_optimizer_state()
+        .expect("opt snapshot before");
+    let report = run_preflight_probe(
+        &mut trainer,
+        &examples,
+        &PreFlightProbeConfig {
+            initial_micro_batch: 2,
+            probe_steps: 2,
+            run_lr_finder: true,
+            lr_start: 1.0e-5,
+            lr_end: 1.0e-2,
+            lr_steps: 4,
+            total_dataset_tokens: 1200,
+        },
+    )
+    .expect("preflight probe");
+
+    assert_eq!(report.recommended_micro_batch, 2);
+    assert!(report.initial_loss.is_finite() && report.initial_loss > 0.0);
+    assert!(report.measured_tok_per_sec > 0.0);
+    assert!(report.estimated_epoch_secs > 0.0);
+    assert!(!report.lr_curve.is_empty());
+    assert!(report.recommended_lr.is_some());
+
+    // Exact weight, step, AND AdamW moment preservation after probe + LR finder.
+    let snap_after = trainer.snapshot().expect("snapshot after");
+    let opt_after = trainer
+        .snapshot_optimizer_state()
+        .expect("opt snapshot after");
+    assert_eq!(snap_before.step, snap_after.step);
+    assert_eq!(snap_before.weights.len(), snap_after.weights.len());
+    for ((n1, v1), (n2, v2)) in snap_before.weights.iter().zip(&snap_after.weights) {
+        assert_eq!(n1, n2);
+        assert_eq!(v1, v2, "probe leaked weight change in `{n1}`");
+    }
+    assert_eq!(opt_before, opt_after, "probe leaked AdamW moment drift");
+}

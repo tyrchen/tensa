@@ -52,6 +52,8 @@ pub mod svg;
 #[cfg(feature = "train")]
 pub mod train;
 #[cfg(feature = "train")]
+pub mod train_dx;
+#[cfg(feature = "train")]
 pub mod train_extras;
 #[cfg(feature = "train")]
 pub mod train_flywheel;

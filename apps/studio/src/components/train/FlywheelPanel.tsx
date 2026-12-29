@@ -1,11 +1,14 @@
 import { useRef, useState } from "react";
 import { ArrowRight, AudioWaveform, Factory, Loader2, ShieldCheck } from "lucide-react";
 import {
+  exportGgufModel,
   runAudioFlywheelApi,
   runSynthFactoryApi,
+  type GgufExportReport,
   type SynthFactoryReport,
 } from "../../trainApi";
 import { TaskEvalGateCard } from "./TaskEvalGateCard";
+import { TokenMaskMicroscope } from "./TokenMaskMicroscope";
 
 export function FlywheelPanel({
   onNotice,
@@ -33,8 +36,41 @@ export function FlywheelPanel({
   const [audioOutDir, setAudioOutDir] = useState("./datasets/audio_flywheel/wavs");
   const [audioBusy, setAudioBusy] = useState(false);
   const [audioPlanCount, setAudioPlanCount] = useState<number | null>(null);
+  const [ggufModelDir, setGgufModelDir] = useState("./merged_standalone");
+  const [ggufOutFile, setGgufOutFile] = useState("./model-q8_0.gguf");
+  const [ggufQuant, setGgufQuant] = useState<"f16" | "q8_0" | "q4_0">("q8_0");
+  const [ggufBusy, setGgufBusy] = useState(false);
+  const [ggufReport, setGgufReport] = useState<GgufExportReport | null>(null);
   const sfReqIdRef = useRef(0);
   const audioReqIdRef = useRef(0);
+  const ggufReqIdRef = useRef(0);
+
+  const handleExportGguf = async () => {
+    if (!ggufModelDir.trim() || !ggufOutFile.trim()) {
+      onError("Provide both merged model directory and destination .gguf path.");
+      return;
+    }
+    const reqId = ++ggufReqIdRef.current;
+    onError(null);
+    onNotice(null);
+    setGgufBusy(true);
+    try {
+      const rep = await exportGgufModel({
+        modelDir: ggufModelDir.trim(),
+        outFile: ggufOutFile.trim(),
+        quant: ggufQuant,
+      });
+      if (reqId !== ggufReqIdRef.current) return;
+      setGgufReport(rep);
+      onNotice(`Exported GGUF v3 (${rep.quant}, ${rep.tensorCount} tensors) -> ${rep.outFile}`);
+    } catch (e) {
+      if (reqId !== ggufReqIdRef.current) return;
+      setGgufReport(null);
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (reqId === ggufReqIdRef.current) setGgufBusy(false);
+    }
+  };
 
   const handleRunSynthFactory = async () => {
     if (!sfInputPath.trim() || !sfOutDir.trim()) return;
@@ -309,6 +345,66 @@ export function FlywheelPanel({
       {/* P0-2: Standalone Task-Level Eval & Regression Gate Runner */}
       <div className="w-full min-w-0 rounded-2xl border border-black/8 bg-white p-4 dark:border-white/10 dark:bg-[#1A1917]">
         <TaskEvalGateCard comparisons={[]} onError={onError} />
+      </div>
+
+      {/* Wave 3: Token Loss-Mask Microscope & Zero-Python GGUF v3 Export */}
+      <div className="grid w-full min-w-0 grid-cols-1 gap-4 xl:grid-cols-2">
+        <TokenMaskMicroscope />
+        <div className="w-full min-w-0 space-y-3 rounded-2xl border border-black/8 bg-white p-4 dark:border-white/10 dark:bg-[#1A1917]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                Pure-Rust GGUF v3 Exporter
+              </h3>
+              <p className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                Zero-Python export from merged Safetensors directly to llama.cpp / Ollama GGUF v3
+                (F16 / Q8_0 / Q4_0).
+              </p>
+            </div>
+            <span className="font-mono text-[10px] text-[#7D7B74]">POST /v1/train/export-gguf</span>
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <input
+              value={ggufModelDir}
+              onChange={(e) => setGgufModelDir(e.target.value)}
+              placeholder="Merged Safetensors dir"
+              className="sm:col-span-2 rounded-xl border border-black/10 bg-[#FAF9F5] px-3 py-1.5 font-mono text-xs dark:border-white/12 dark:bg-[#141413]"
+            />
+            <select
+              value={ggufQuant}
+              onChange={(e) => setGgufQuant(e.target.value as "f16" | "q8_0" | "q4_0")}
+              className="rounded-xl border border-black/10 bg-[#FAF9F5] px-3 py-1.5 font-mono text-xs dark:border-white/12 dark:bg-[#141413]"
+            >
+              <option value="q8_0">Q8_0 (high accuracy)</option>
+              <option value="q4_0">Q4_0 (smallest)</option>
+              <option value="f16">F16 (unquantized)</option>
+            </select>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <input
+              value={ggufOutFile}
+              onChange={(e) => setGgufOutFile(e.target.value)}
+              placeholder="./model-q8_0.gguf"
+              className="flex-1 rounded-xl border border-black/10 bg-[#FAF9F5] px-3 py-1.5 font-mono text-xs dark:border-white/12 dark:bg-[#141413]"
+            />
+            <button
+              type="button"
+              disabled={ggufBusy}
+              onClick={() => void handleExportGguf()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#D97757] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#C96848] disabled:opacity-50"
+            >
+              {ggufBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+              {ggufBusy ? "Exporting…" : "Export GGUF v3"}
+            </button>
+          </div>
+          {ggufReport && (
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/[0.06] px-3 py-2 font-mono text-[11px] text-emerald-700 dark:text-emerald-300">
+              {ggufReport.outFile} · {ggufReport.architecture} · {ggufReport.quant.toUpperCase()} ·{" "}
+              {(ggufReport.totalBytes / (1024 * 1024)).toFixed(2)} MiB · {ggufReport.tensorCount}{" "}
+              tensors · BLAKE3 {ggufReport.blake3Hex.slice(0, 12)}…
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
