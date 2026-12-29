@@ -168,6 +168,11 @@ struct ServeLlmArgs {
     /// table (saves ~12.2 GiB VRAM & ~5 s cold load; default: off).
     #[arg(long, env = "TENSA_PLE_DISK")]
     ple_disk: bool,
+    /// Apple Neural Engine zero-copy heterogeneous prefill policy for Qwen4 (`auto` | `fp16` |
+    /// `int8` | `off`; default: `auto` — activates automatically on M1–M4 Macs with sufficient
+    /// unified memory, falls back cleanly to native GPU elsewhere).
+    #[arg(long, env = "TENSA_ANE_PREFILL")]
+    ane_prefill: Option<String>,
     /// Optional local Gemma 4 Dense (`E2B`/`E4B`/`12B`/`31B`) checkpoint directory (auto-detects
     /// cached official HuggingFace Gemma 4 instruct snapshots when omitted).
     #[arg(long, env = "GEMMA4_MODEL_DIR")]

@@ -7986,6 +7986,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-ane"
+version = "0.17.1"
+dependencies = [
+ "blake3",
+ "cc",
+ "half",
+ "tensa-core",
+ "tensa-metal",
+]
+
+[[package]]
 name = "tensa-audio-train"
 version = "0.17.1"
 dependencies = [
@@ -8684,6 +8695,7 @@ dependencies = [
  "serde_json",
  "subtle",
  "tempfile",
+ "tensa-ane",
  "tensa-cuda",
  "tensa-guidance",
  "tensa-metal",

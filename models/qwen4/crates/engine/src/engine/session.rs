@@ -732,6 +732,70 @@ impl<B: Backend> StreamSession<B> {
 
                 let ci = st.next_chunk_idx;
                 let n_chunks = st.chunk_bounds.len();
+
+                // Accelerate contiguous full 512-token prefix chunks (strictly before the final
+                // logits/sampling chunk) via the 40-layer Direct `IOSurface` zero-copy ANE+Metal
+                // pipeline when active, preserving cooperative yielding and checkpoint boundaries.
+                #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+                if st.dflash2_sess.is_none()
+                    && ci + 2 < n_chunks
+                    && let Some(hetero) = &model.hetero_ane
+                {
+                    let prefix_rem = n_chunks - 1 - ci;
+                    let max_win = hetero.max_window_chunks().min(prefix_rem);
+                    let mut full_avail = 0usize;
+                    for &(s0, e0, chunk_is_cp) in &st.chunk_bounds[ci..ci + max_win] {
+                        if e0.saturating_sub(s0) != 512 {
+                            break;
+                        }
+                        full_avail += 1;
+                        if chunk_is_cp {
+                            break;
+                        }
+                    }
+                    if let Some(win_chunks) = hetero.align_window_chunks(full_avail)
+                        && let (Some(model_m), Some(cache_m), Some(scratch_m)) = (
+                            (model as &dyn std::any::Any)
+                                .downcast_ref::<Qwen4Model<tensa_metal::MetalContext>>(),
+                            (cache as &mut dyn std::any::Any)
+                                .downcast_mut::<ModelCache<tensa_metal::MetalContext>>(),
+                            (&st.prefill_scratch as &dyn std::any::Any)
+                                .downcast_ref::<Scratch<tensa_metal::MetalContext>>(),
+                        )
+                        && hetero.can_run(model_m, cache_m, win_chunks)
+                    {
+                        let ph_m = st.prefill_h_buf.as_ref().and_then(|b| {
+                            (b as &dyn std::any::Any).downcast_ref::<tensa_metal::MetalBuffer>()
+                        });
+                        let prev_m = st.prev_chunk_last_h.as_ref().and_then(|b| {
+                            (b as &dyn std::any::Any).downcast_ref::<tensa_metal::MetalBuffer>()
+                        });
+                        let win_slices: Vec<&[i32]> = st.chunk_bounds[ci..ci + win_chunks]
+                            .iter()
+                            .map(|&(a, b, _)| &st.prompt_i32[a..b])
+                            .collect();
+                        hetero.prefill_window(
+                            model_m,
+                            &win_slices,
+                            cache_m,
+                            scratch_m,
+                            ph_m,
+                            prev_m,
+                            &mut st.had_prev_chunk_h,
+                        )?;
+                        let (_, last_end, last_is_cp) = st.chunk_bounds[ci + win_chunks - 1];
+                        if last_is_cp {
+                            cache.last_h = st.prev_chunk_last_h.take();
+                            cache.dflash2_tail = st.dflash2_tail.clone();
+                            on_checkpoint(cache, self.cached_prefix_tokens + last_end);
+                            st.prev_chunk_last_h = cache.last_h.take();
+                        }
+                        st.next_chunk_idx += win_chunks;
+                        self.phase = StreamPhase::Prefill(st);
+                        return Ok(StreamStepOutcome::Continue);
+                    }
+                }
+
                 let (start, end, is_cp) = st.chunk_bounds[ci];
                 let is_last_chunk = ci + 1 == n_chunks;
                 let chunk = &st.prompt_i32[start..end];

@@ -1,0 +1,43 @@
+[package]
+name = "tensa-ane"
+description = "Direct Apple Neural Engine (_ANEInMemoryModel) and zero-copy IOSurface/Metal bridge for Apple Silicon"
+categories = ["science", "os::macos-apis"]
+keywords = ["tensa", "ane", "apple-silicon", "iosurface", "inference"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[package.metadata.docs.rs]
+default-target = "aarch64-apple-darwin"
+targets = ["aarch64-apple-darwin"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+blake3.workspace = true
+half.workspace = true
+tensa-core.workspace = true
+tensa-metal.workspace = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc.workspace = true
+
+[lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "warn"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }
+
+[lints.clippy]
+dbg_macro = "warn"
+expect_used = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "warn"
+unwrap_used = "warn"

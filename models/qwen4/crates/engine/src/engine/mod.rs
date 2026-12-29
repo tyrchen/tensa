@@ -7,6 +7,9 @@
 //! - Encodes all 40 decoder layers (30 Gated DeltaNet + 10 QSA with automatic long-context sparse
 //!   indexer + Layer-1 PLE + 81 Hyper-Connections + 40 End-to-End Fused MoE + 6-bit `lm_head` + GPU
 //!   Top-P/Argmax) + single-command-list Lightning MTP (`K` draft + `K + 1` verify) onto the GPU.
+#[cfg(all(target_os = "macos", not(feature = "cuda")))]
+mod ane_hetero;
+
 pub mod cache;
 pub mod config;
 pub mod dflash2;

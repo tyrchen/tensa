@@ -927,6 +927,82 @@ impl<B: Backend> DiskPleTable<B> {
         Ok(())
     }
 
+    /// Reads the current `ngram_size - 1` tail tokens from a host/unified device buffer.
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    pub(crate) fn read_tail_host(&self, ple_nt_cur: &B::Buffer) -> Result<Vec<i32>> {
+        let prev_len = (self.core.ngram_size as usize).saturating_sub(1);
+        Self::read_buf_i32s(ple_nt_cur, prev_len)
+    }
+
+    /// Writes the updated `ngram_size - 1` tail tokens into `ple_nt_nxt`.
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    pub(crate) fn write_tail_host(
+        &self,
+        ple_nt_nxt: &mut B::Buffer,
+        new_tail: &[i32],
+    ) -> Result<()> {
+        Self::write_buf_i32s(ple_nt_nxt, new_tail)
+    }
+
+    /// Executes the full `pread` + n-gram hash + dequant lookup for a contiguous window of
+    /// `all_ids` on CPU (safe to run on a background thread concurrently with Layer-0 GPU/ANE
+    /// work) and returns `(emb_u16, new_tail)`.
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    pub(crate) fn prefetch_window_host(
+        &self,
+        prev_tail: &[i32],
+        all_ids: &[i32],
+        eos_token_id: i64,
+    ) -> Result<(Vec<u16>, Vec<i32>)> {
+        let prev_len = (self.core.ngram_size as usize).saturating_sub(1);
+        let d_total = (self.core.num_heads as usize).saturating_mul(self.core.head_dim as usize);
+        let mut emb_u16 = vec![0_u16; all_ids.len().saturating_mul(d_total)];
+        let mut new_tail = vec![0_i32; prev_len];
+        self.lookup_bf16(
+            prev_tail,
+            all_ids,
+            eos_token_id,
+            1.0,
+            &mut emb_u16,
+            &mut new_tail,
+        )?;
+        Ok((emb_u16, new_tail))
+    }
+
+    /// Copies one pre-fetched BF16 chunk slice (`chunk_u16`) into the shared staging buffer and
+    /// enqueues a GPU copy into `ple_emb_v` without any synchronous `pread` or `commit_and_wait`.
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    pub(crate) fn encode_upload_prefetched_chunk(
+        &self,
+        ctx: &B,
+        batch: &mut B::Batch,
+        pipes: &Qwen4Kernels<B>,
+        chunk_u16: &[u16],
+        ple_emb_v: B::View<'_>,
+    ) -> Result<()> {
+        let total_bytes = chunk_u16.len().saturating_mul(2);
+        let mut staging = self.staging_emb.lock().unwrap_or_else(|e| e.into_inner());
+        if staging.len_bytes() < total_bytes {
+            *staging = ctx.alloc_zeroed_buffer(total_bytes, Placement::Host)?;
+        }
+        let dst_bytes = &mut staging.as_mut_bytes()?[..total_bytes];
+        for (dst, &u) in dst_bytes.as_chunks_mut::<2>().0.iter_mut().zip(chunk_u16) {
+            dst.copy_from_slice(&u.to_le_bytes());
+        }
+        let count_elems = u32::try_from(chunk_u16.len()).map_err(|_| {
+            EngineError::InvalidInput("PLE staging elems exceed u32::MAX".to_owned())
+        })?;
+        pipes.copy_bf16_slice(
+            batch,
+            staging.slice(0, total_bytes)?,
+            ple_emb_v,
+            0,
+            0,
+            count_elems,
+        )?;
+        Ok(())
+    }
+
     /// Tree-aware on-disk PLE lookup (`clade:DES-476` P3): computes n-gram hashes along each
     /// node's ancestor path in `tree.parent` and leaves `ple_nt_cur` untouched.
     #[allow(clippy::too_many_arguments)]

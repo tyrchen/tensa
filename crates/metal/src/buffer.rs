@@ -4,7 +4,7 @@
 use std::{fmt, marker::PhantomData, sync::Arc};
 
 use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
+use objc2_metal::{MTLBuffer, MTLDevice, MTLResource, MTLResourceOptions, MTLStorageMode};
 use tensa_core::{BackendError, DeviceBuffer, DeviceView, Placement, PodElement, Result};
 
 use crate::{
@@ -117,6 +117,84 @@ impl MetalBuffer {
     #[must_use]
     pub const fn base_offset(&self) -> usize {
         self.base_offset
+    }
+
+    /// Wraps a caller-retained (`+1`) Objective-C `id<MTLBuffer>` backed by shared unified memory
+    /// (for example, a zero-copy `IOSurface` mapping created via `newBufferWithBytesNoCopy:`).
+    ///
+    /// # Safety
+    ///
+    /// `raw_mtl_buffer` must be a valid `+1` retained `id<MTLBuffer>` owned by the caller, whose
+    /// backing storage remains valid until Metal invokes its deallocator on final release.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if the pointer is null, not `MTLStorageModeShared`, or
+    /// smaller than `len_bytes`.
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn from_raw_shared(
+        raw_mtl_buffer: *mut std::ffi::c_void,
+        len_bytes: usize,
+        mtl4_tracker: Option<&Arc<Mtl4ResidencyTracker>>,
+    ) -> Result<Self> {
+        let Some(raw) =
+            (unsafe { Retained::from_raw(raw_mtl_buffer.cast::<ProtocolObject<dyn MTLBuffer>>()) })
+        else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "MetalBuffer::from_raw_shared",
+                reason: "null MTLBuffer pointer".to_owned(),
+            });
+        };
+        if raw.storageMode() != MTLStorageMode::Shared {
+            return Err(BackendError::InvalidArgs {
+                kernel: "MetalBuffer::from_raw_shared",
+                reason: "external buffer must use MTLStorageModeShared".to_owned(),
+            });
+        }
+        if raw.length() < len_bytes {
+            return Err(BackendError::InvalidArgs {
+                kernel: "MetalBuffer::from_raw_shared",
+                reason: format!(
+                    "external MTLBuffer length {} is smaller than requested {len_bytes}",
+                    raw.length()
+                ),
+            });
+        }
+        let mtl4_tracked = mtl4_tracker
+            .map(|tracker| Arc::new(Mtl4TrackedAllocation::new(raw.clone(), Arc::clone(tracker))));
+        Ok(Self {
+            raw,
+            base_offset: 0,
+            len_bytes,
+            placement: Placement::Host,
+            mtl4_tracked,
+        })
+    }
+
+    /// Virtual host address of a [`Placement::Host`] buffer's backing memory (`contents +
+    /// base_offset`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] for private device-only buffers.
+    pub fn contents_ptr(&self) -> Result<usize> {
+        if self.placement != Placement::Host {
+            return Err(BackendError::InvalidArgs {
+                kernel: "MetalBuffer::contents_ptr",
+                reason: "cannot obtain host pointer for Placement::Device buffer".to_owned(),
+            });
+        }
+        // SAFETY: `self.placement == Host` guarantees `contents()` is a valid shared mapping and
+        // `self.base_offset` is bounds-checked at construction.
+        #[allow(unsafe_code)]
+        let ptr = unsafe {
+            self.raw
+                .contents()
+                .as_ptr()
+                .cast::<u8>()
+                .add(self.base_offset)
+        };
+        Ok(ptr as usize)
     }
 
     /// Raw Objective-C `MTLBuffer` protocol reference for encoder binding.

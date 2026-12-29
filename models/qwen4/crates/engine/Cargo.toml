@@ -46,6 +46,7 @@ uuid.workspace = true
 # The platform's default GPU backend (`DefaultBackend`): Metal on macOS, CUDA elsewhere.
 [target.'cfg(target_os = "macos")'.dependencies]
 tensa-metal.workspace = true
+tensa-ane.workspace = true
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 tensa-qwen4-backend = { workspace = true, features = ["cuda"] }
@@ -60,3 +61,7 @@ tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
+
+[[example]]
+name = "ane_hetero_bench"
+path = "examples/ane_hetero_bench.rs"

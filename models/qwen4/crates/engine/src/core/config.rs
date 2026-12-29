@@ -537,6 +537,89 @@ impl<'de> Deserialize<'de> for PagedKvPolicy {
     }
 }
 
+/// Apple Neural Engine heterogeneous prefill policy for Qwen4-35B-A3B (`Direct IOSurface`
+/// zero-copy ANE Dense + Metal GPU Routed MoE/Core).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AnePrefillPolicy {
+    /// Automatically enables zero-copy ANE+Metal prefill on compatible Apple Silicon Macs without
+    /// GPU NAX matrix units (M1–M4) when the checkpoint matches the 40-layer Qwen4-35B-A3B layout
+    /// and unified memory has sufficient headroom (`FP16` lossless at `>= 36 GiB` GPU working set,
+    /// `Int8` at `24..36 GiB`); silently falls back to native GPU (Metal / CUDA) elsewhere.
+    #[default]
+    Auto,
+    /// Explicitly requests 100% lossless FP16 ANE weights (`~3.56 GB`) on Apple Silicon; falls
+    /// back to native GPU with a warning if unavailable.
+    Fp16,
+    /// Explicitly requests per-channel Int8 ANE weights (`~1.78 GB`; shared expert remains
+    /// lossless FP16) for faster warm startup and lower ANE memory footprint.
+    Int8,
+    /// Disables heterogeneous ANE prefill and runs 100% on native GPU (Metal / CUDA).
+    Off,
+}
+
+impl fmt::Display for AnePrefillPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Fp16 => f.write_str("fp16"),
+            Self::Int8 => f.write_str("int8"),
+            Self::Off => f.write_str("off"),
+        }
+    }
+}
+
+impl FromStr for AnePrefillPolicy {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "fp16" | "on" | "true" | "1" | "yes" | "enabled" => Ok(Self::Fp16),
+            "int8" | "i8" => Ok(Self::Int8),
+            "off" | "false" | "0" | "no" | "disabled" => Ok(Self::Off),
+            other => Err(CoreError::Validation {
+                field: "ane_prefill",
+                reason: format!("expected 'auto', 'fp16', 'int8', or 'off'; got '{other}'"),
+            }),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AnePrefillPolicy {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct AnePolicyVisitor;
+        impl serde::de::Visitor<'_> for AnePolicyVisitor {
+            type Value = AnePrefillPolicy;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("'auto', 'fp16', 'int8', 'off', or a boolean")
+            }
+
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                v: bool,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(if v {
+                    AnePrefillPolicy::Auto
+                } else {
+                    AnePrefillPolicy::Off
+                })
+            }
+
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                v.parse().map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(AnePolicyVisitor)
+    }
+}
+
 /// Complete runtime configuration for `qwen4-rs-server`, loaded from YAML + env + CLI overrides.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -591,6 +674,10 @@ pub struct ServerConfig {
     /// 12.23 GiB GPU table (default: `false`; also honors `TENSA_PLE_DISK=1`).
     #[serde(default)]
     pub ple_disk: bool,
+    /// Apple Neural Engine heterogeneous prefill policy (`auto` | `fp16` | `int8` | `off`,
+    /// default: `auto`; also honors `TENSA_ANE_PREFILL`).
+    #[serde(default)]
+    pub ane_prefill: AnePrefillPolicy,
     /// Optional local directory containing a DFlash2 parallel speculative draft checkpoint
     /// (default: `None` — disabled unless explicitly configured).
     #[serde(default)]
@@ -687,6 +774,7 @@ impl fmt::Debug for ServerConfig {
             .field("ple_bits", &self.ple_bits)
             .field("ple_resident", &self.ple_resident)
             .field("ple_disk", &self.ple_disk)
+            .field("ane_prefill", &self.ane_prefill)
             .field("allow_missing_nax", &self.allow_missing_nax)
             .field("max_body_bytes", &self.max_body_bytes)
             .field("max_concurrency", &self.max_concurrency)
@@ -817,6 +905,7 @@ impl Default for ServerConfig {
             ple_bits: PleBits::Native,
             ple_resident: true,
             ple_disk: false,
+            ane_prefill: AnePrefillPolicy::Auto,
             dflash2_dir: None,
             dflash2_format: None,
             allow_missing_nax: false,
@@ -1249,5 +1338,46 @@ mod tests {
             Some(PagedKvPolicy::Off)
         );
         assert!(serde_json::from_str::<PagedKvPolicy>("\"bogus\"").is_err());
+    }
+
+    #[test]
+    fn test_should_default_and_parse_ane_prefill_policy() {
+        use super::AnePrefillPolicy;
+
+        let cfg = ServerConfig::default();
+        assert_eq!(cfg.ane_prefill, AnePrefillPolicy::Auto);
+        assert_eq!(
+            "auto".parse::<AnePrefillPolicy>().ok(),
+            Some(AnePrefillPolicy::Auto)
+        );
+        assert_eq!(
+            "fp16".parse::<AnePrefillPolicy>().ok(),
+            Some(AnePrefillPolicy::Fp16)
+        );
+        assert_eq!(
+            "on".parse::<AnePrefillPolicy>().ok(),
+            Some(AnePrefillPolicy::Fp16)
+        );
+        assert_eq!(
+            "int8".parse::<AnePrefillPolicy>().ok(),
+            Some(AnePrefillPolicy::Int8)
+        );
+        assert_eq!(
+            "off".parse::<AnePrefillPolicy>().ok(),
+            Some(AnePrefillPolicy::Off)
+        );
+        assert!("bogus".parse::<AnePrefillPolicy>().is_err());
+        assert_eq!(
+            serde_json::from_str::<AnePrefillPolicy>("\"int8\"").ok(),
+            Some(AnePrefillPolicy::Int8)
+        );
+        assert_eq!(
+            serde_json::from_str::<AnePrefillPolicy>("true").ok(),
+            Some(AnePrefillPolicy::Auto)
+        );
+        assert_eq!(
+            serde_json::from_str::<AnePrefillPolicy>("false").ok(),
+            Some(AnePrefillPolicy::Off)
+        );
     }
 }

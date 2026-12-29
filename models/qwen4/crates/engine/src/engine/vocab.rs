@@ -16,8 +16,8 @@ use tensa_qwen4_backend::Backend;
 
 use crate::{
     core::{
-        DEFAULT_PAGED_KV_THRESHOLD, DenseBits, LmHeadBits, PagedKvPolicy, PleBits,
-        VisionLoadPolicy, VocabFilter,
+        AnePrefillPolicy, DEFAULT_PAGED_KV_THRESHOLD, DenseBits, LmHeadBits, PagedKvPolicy,
+        PleBits, VisionLoadPolicy, VocabFilter,
     },
     engine::{
         cache::GdnStateDtype,
@@ -78,6 +78,13 @@ pub struct ModelLoadOptions {
     /// Loading policy for Qwen4's embedded 27-layer ViT (`vision_tower`, `clade:DES-508`).
     /// Defaults to [`VisionLoadPolicy::Lazy`] (0 MiB GPU memory on text-only workloads).
     pub vision_policy: VisionLoadPolicy,
+    /// Apple Neural Engine heterogeneous prefill policy (`auto` | `fp16` | `int8` | `off`,
+    /// default: `auto`; also honors `TENSA_ANE_PREFILL`).
+    pub ane_prefill: AnePrefillPolicy,
+    /// Eagerly page in GPU weight residency and resident ANE handles at startup so the first
+    /// request avoids cold `IOAccelerator` page-table wiring stalls (default: `true`; opt out via
+    /// `TENSA_STARTUP_PAGE_IN=0`).
+    pub startup_page_in: bool,
 }
 
 impl Default for ModelLoadOptions {
@@ -103,6 +110,8 @@ impl Default for ModelLoadOptions {
             dflash2_format: DFlash2WeightFormat::from_env(),
             lora_dir: None,
             vision_policy: VisionLoadPolicy::Lazy,
+            ane_prefill: AnePrefillPolicy::Auto,
+            startup_page_in: true,
         }
     }
 }

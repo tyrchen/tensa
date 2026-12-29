@@ -297,12 +297,12 @@ import time
 import urllib.request
 from pathlib import Path
 
-# Publish all 42 public tensa crates (21 platform + 21 model/backbone crates)
+# Publish all 44 public tensa crates (23 platform + 21 model/backbone crates)
 # in strict topological order (`clade:RFC-157`, `clade:RFC-159`).
 crates = [
     # Foundation & core compute
     "tensa-core", "tensa-hub", "tensa-metal-build", "tensa-cpu", "tensa-cuda",
-    "tensa-metal", "tensa-guidance", "tensa-runtime", "tensa-ops",
+    "tensa-metal", "tensa-ane", "tensa-guidance", "tensa-runtime", "tensa-ops",
     # Tensor, data, autograd, training, facade & pure-host server
     "tensa-tensor", "tensa-data", "tensa-autograd", "tensa-nn", "tensa-graph",
     "tensa-optim", "tensa-dist", "tensa-import", "tensa-audio-train", "tensa-vision-train",
@@ -463,4 +463,11 @@ cosyvoice3-golden-synthetic:
 	python3 models/cosyvoice3/scripts/convert_weights.py \
 		--export-synthetic-golden "$(or $(COSYVOICE3_GOLDEN_OUT),target/cosyvoice3-golden)"
 
-.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp bench-inkling2 bench-nemotron golden-check golden-record web-install web-dev web-build build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-hub-safety check-boundaries-static check-lifecycle check-crate-metadata publish-crates release update-submodule cosyvoice3-convert cosyvoice3-golden-synthetic
+.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp bench-inkling2 bench-nemotron bench-ane-hetero golden-check golden-record web-install web-dev web-build build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-hub-safety check-boundaries-static check-lifecycle check-crate-metadata publish-crates release update-submodule cosyvoice3-convert cosyvoice3-golden-synthetic
+
+# Apple Silicon Direct IOSurface zero-copy ANE+Metal prefill & parity benchmark for Qwen4-35B-A3B.
+ANE_MODEL ?= $(firstword $(wildcard $(HOME)/.cache/huggingface/hub/models--mlx-community--Qwen4-35B-A3B-oQ4e-mtp/snapshots/*))
+ANE_BENCH_FLAGS ?=
+bench-ane-hetero:
+	@test -f "$(ANE_MODEL)/config.json" || (echo 'Set ANE_MODEL to the local Qwen4-35B-A3B checkpoint directory'; exit 1)
+	@cargo run --locked --release -p tensa-qwen4 --example ane_hetero_bench -- "$(ANE_MODEL)" $(ANE_BENCH_FLAGS)

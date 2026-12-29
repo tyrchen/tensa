@@ -5,7 +5,7 @@ use std::{net::SocketAddr, str::FromStr};
 use arc_swap::ArcSwap;
 use secrecy::ExposeSecret;
 use tensa_qwen4::{
-    core::{DenseBits as CoreBits, PagedKvPolicy, ServerConfig},
+    core::{AnePrefillPolicy, DenseBits as CoreBits, PagedKvPolicy, ServerConfig},
     tokenizer::{GuidanceFactory, Qwen4Tokenizer},
 };
 use tensa_runtime::ModelCapability;
@@ -81,6 +81,38 @@ impl FromStr for PagedKv {
     }
 }
 
+/// Apple Neural Engine heterogeneous prefill policy for Qwen4.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AnePrefill {
+    /// Automatically enable on compatible Apple Silicon Macs without GPU NAX matrix units.
+    #[default]
+    Auto,
+    /// Lossless FP16 ANE weights (`~3.56 GB`).
+    Fp16,
+    /// Per-channel Int8 ANE weights (`~1.78 GB`; shared expert stays FP16).
+    Int8,
+    /// Disable ANE prefill (100% native GPU).
+    Off,
+}
+
+impl FromStr for AnePrefill {
+    type Err = String;
+    fn from_str(raw: &str) -> Result<Self, String> {
+        Ok(
+            match raw
+                .parse::<AnePrefillPolicy>()
+                .map_err(|err| format!("invalid --ane-prefill `{raw}`: {err}"))?
+            {
+                AnePrefillPolicy::Auto => Self::Auto,
+                AnePrefillPolicy::Fp16 => Self::Fp16,
+                AnePrefillPolicy::Int8 => Self::Int8,
+                AnePrefillPolicy::Off => Self::Off,
+            },
+        )
+    }
+}
+
 checkpoint! {
     /// Qwen4 chat. Explicit options override the optional YAML configuration.
     Qwen4 {
@@ -97,6 +129,7 @@ checkpoint! {
         dflash2_dir: Option<PathBuf> = None,
         dflash2_format: Option<String> = None,
         ple_disk: Option<bool> = None,
+        ane_prefill: Option<AnePrefill> = None,
         max_concurrency: Option<usize> = None,
     } group QWEN4
 }
@@ -165,6 +198,11 @@ impl Qwen4 {
     /// Enables disk-backed PLE.
     pub fn ple_disk(mut self, value: bool) -> Self {
         self.ple_disk = Some(value);
+        self
+    }
+    /// Selects Apple Neural Engine heterogeneous prefill policy (`auto`, `fp16`, `int8`, `off`).
+    pub fn ane_prefill(mut self, value: AnePrefill) -> Self {
+        self.ane_prefill = Some(value);
         self
     }
     /// Limits concurrent requests to 1–128.
@@ -242,6 +280,14 @@ impl Qwen4 {
         }
         if let Some(enabled) = self.ple_disk {
             cfg.ple_disk = enabled;
+        }
+        if let Some(policy) = self.ane_prefill {
+            cfg.ane_prefill = match policy {
+                AnePrefill::Auto => AnePrefillPolicy::Auto,
+                AnePrefill::Fp16 => AnePrefillPolicy::Fp16,
+                AnePrefill::Int8 => AnePrefillPolicy::Int8,
+                AnePrefill::Off => AnePrefillPolicy::Off,
+            };
         }
         cfg.qwen4_kv_spill_dir = self.kv_spill_dir.clone().or(cfg.qwen4_kv_spill_dir);
         cfg.qwen4_kv_snapshot_dir = self.kv_snapshot_dir.clone().or(cfg.qwen4_kv_snapshot_dir);
@@ -433,11 +479,13 @@ mod tests {
             .max_concurrency(5)
             .dense_bits(DenseBits::Bits6)
             .paged_kv(PagedKv::Off)
+            .ane_prefill(AnePrefill::Int8)
             .kv_hot_tokens(100);
         let cfg = model.settings(RegistrationMode::Explicit)?;
         assert_eq!(cfg.max_concurrency, 5);
         assert_eq!(cfg.dense_bits, CoreBits::Bits6);
         assert_eq!(cfg.qwen4_paged_kv, PagedKvPolicy::Off);
+        assert_eq!(cfg.ane_prefill, AnePrefillPolicy::Int8);
         assert_eq!(cfg.qwen4_kv_hot_tokens, 100);
         assert!(cfg.resolve_alias("local").is_some());
         assert_eq!(cfg.resolve_alias("fast"), cfg.resolve_alias("local"));

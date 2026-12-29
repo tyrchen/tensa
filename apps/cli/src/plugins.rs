@@ -77,6 +77,9 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
         if llm.ple_disk {
             spec = spec.ple_disk(true);
         }
+        if let Some(value) = &llm.ane_prefill {
+            spec = spec.ane_prefill(value.parse().map_err(anyhow::Error::msg)?);
+        }
         models.push(spec.into());
     }
     #[cfg(feature = "gemma4")]

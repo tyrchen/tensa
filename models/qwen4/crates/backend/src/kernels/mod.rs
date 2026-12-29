@@ -4787,6 +4787,82 @@ impl<B: Backend> Qwen4Kernels<B> {
         )
     }
 
+    /// Encode routed experts only, leaving the shared branch independent.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped_routed_4b(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        top_idx: B::View<'_>,
+        top_weights: B::View<'_>,
+        gate_w: B::View<'_>,
+        gate_s: B::View<'_>,
+        gate_b: B::View<'_>,
+        up_w: B::View<'_>,
+        up_s: B::View<'_>,
+        up_b: B::View<'_>,
+        down_w: B::View<'_>,
+        down_s: B::View<'_>,
+        down_b: B::View<'_>,
+        expert_offsets: B::View<'_>,
+        sorted_slots: B::View<'_>,
+        inter_buf: B::View<'_>,
+        expert_out_buf: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        self.moe_grouped_routed_4b_inner(
+            batch,
+            x,
+            top_idx,
+            top_weights,
+            gate_w,
+            gate_s,
+            gate_b,
+            up_w,
+            up_s,
+            up_b,
+            down_w,
+            down_s,
+            down_b,
+            expert_offsets,
+            sorted_slots,
+            inter_buf,
+            expert_out_buf,
+            params,
+            false,
+        )
+    }
+
+    /// Join routed outputs with a completed shared expert.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn moe_finish_shared(
+        &self,
+        batch: &mut B::Batch,
+        expert_out_buf: B::View<'_>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        // 4. Vectorized `bfloat4` reduction across `top_k` slots + `sigmoid(shared_gate) *
+        //    shared_out`.
+        batch.set_kernel(&self.moe_combine_shared)?;
+        batch.set_buffer(0, expert_out_buf)?;
+        batch.set_buffer(1, shared_out)?;
+        batch.set_buffer(2, shared_gate_logit)?;
+        batch.set_buffer(3, out)?;
+        batch.set_bytes(4, &params)?;
+        let d4 = (params.d as usize) / 4;
+        batch.dispatch_threads((d4, params.s as usize, 1), (d4.min(256), 1, 1))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn moe_grouped_prefill_4b_inner(
         &self,
@@ -4810,6 +4886,60 @@ impl<B: Backend> Qwen4Kernels<B> {
         inter_buf: B::View<'_>,
         expert_out_buf: B::View<'_>,
         out: B::View<'_>,
+        params: MoeParams,
+        presorted: bool,
+    ) -> Result<()> {
+        self.moe_grouped_routed_4b_inner(
+            batch,
+            x,
+            top_idx,
+            top_weights,
+            gate_w,
+            gate_s,
+            gate_b,
+            up_w,
+            up_s,
+            up_b,
+            down_w,
+            down_s,
+            down_b,
+            expert_offsets,
+            sorted_slots,
+            inter_buf,
+            expert_out_buf,
+            params,
+            presorted,
+        )?;
+        self.moe_finish_shared(
+            batch,
+            expert_out_buf,
+            shared_out,
+            shared_gate_logit,
+            out,
+            params,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_grouped_routed_4b_inner(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        top_idx: B::View<'_>,
+        top_weights: B::View<'_>,
+        gate_w: B::View<'_>,
+        gate_s: B::View<'_>,
+        gate_b: B::View<'_>,
+        up_w: B::View<'_>,
+        up_s: B::View<'_>,
+        up_b: B::View<'_>,
+        down_w: B::View<'_>,
+        down_s: B::View<'_>,
+        down_b: B::View<'_>,
+        expert_offsets: B::View<'_>,
+        sorted_slots: B::View<'_>,
+        inter_buf: B::View<'_>,
+        expert_out_buf: B::View<'_>,
         params: MoeParams,
         presorted: bool,
     ) -> Result<()> {
@@ -4917,6 +5047,15 @@ impl<B: Backend> Qwen4Kernels<B> {
             batch.dispatch_threadgroups((gu_tiles.max(dn_tiles), 1, grid_z), (32, 4, 1))?;
             batch.barrier()?;
         } else {
+            // On Metal (`moe_compact_qmv_4b.is_some()`), split hot experts across `grid.y` M-tiles
+            // for large prefill batches (`S >= 256`) so power-law skewed hot experts (`cnt =
+            // 128..400`) parallelize across GPU cores while cold experts early-exit in 4 ops.
+            let m_splits = if self.moe_compact_qmv_4b.is_some() && params.s >= 256 {
+                ((params.s as usize) / 128).clamp(1, 8)
+            } else {
+                1
+            };
+
             // 2. Expert-grouped tiled fused `gate_proj + up_proj + SwiGLU` (`TM=32, BN=64, BK=64`).
             batch.set_kernel(&self.moe_grouped_gate_up_4b)?;
             batch.set_buffer(0, x)?;
@@ -4932,7 +5071,7 @@ impl<B: Backend> Qwen4Kernels<B> {
             batch.set_bytes(10, &params)?;
             let gu_bn = self.quant.tuning().grouped_moe_gate_up_bn.max(1) as usize;
             batch.dispatch_threadgroups(
-                ((params.i as usize).div_ceil(gu_bn), 1, grid_z),
+                ((params.i as usize).div_ceil(gu_bn), m_splits, grid_z),
                 (32, 4, 1),
             )?;
             batch.barrier()?;
@@ -4950,22 +5089,13 @@ impl<B: Backend> Qwen4Kernels<B> {
             batch.set_bytes(8, &params)?;
             let dn_bn = self.quant.tuning().grouped_moe_down_bn.max(1) as usize;
             batch.dispatch_threadgroups(
-                ((params.d as usize).div_ceil(dn_bn), 1, grid_z),
+                ((params.d as usize).div_ceil(dn_bn), m_splits, grid_z),
                 (32, 4, 1),
             )?;
             batch.barrier()?;
         }
 
-        // 4. Vectorized `bfloat4` reduction across `top_k` slots + `sigmoid(shared_gate) *
-        //    shared_out`.
-        batch.set_kernel(&self.moe_combine_shared)?;
-        batch.set_buffer(0, expert_out_buf)?;
-        batch.set_buffer(1, shared_out)?;
-        batch.set_buffer(2, shared_gate_logit)?;
-        batch.set_buffer(3, out)?;
-        batch.set_bytes(4, &params)?;
-        let d4 = (params.d as usize) / 4;
-        batch.dispatch_threads((d4, params.s as usize, 1), (d4.min(256), 1, 1))
+        Ok(())
     }
 
     /// Encodes Stage 1 of QSA: Q/K RMSNorm + partial NeoX RoPE + direct KV-cache append.

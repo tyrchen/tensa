@@ -978,19 +978,21 @@ impl<B: Backend> std::fmt::Debug for BatchedDecodeWorkspace<B> {
 /// MTP speculative draft head).
 #[derive(Debug)]
 pub struct Qwen4Model<B: Backend> {
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    pub(crate) hetero_ane: Option<crate::engine::ane_hetero::HeteroAne>,
     pub(crate) ctx: Arc<B>,
     pub(crate) pipes: Qwen4Kernels<B>,
     pub(crate) config: Qwen4Config,
     pub(crate) embed: QuantWeight<B>,
-    layers: Vec<Layer<B>>,
+    pub(crate) layers: Vec<Layer<B>>,
     final_hc: GatedResidual<B>,
     pub(crate) lm_head: LinearWeight<B>,
     pub(crate) vocab_map: Option<Arc<VocabProjectionMap<B>>>,
     pub(crate) mtp: Option<MtpHead<B>>,
     pub(crate) dflash2: Option<Arc<DFlash2Model<B>>>,
     pub(crate) vision: LazyVisionTower<B>,
-    eos_token_id: i32,
-    gdn_state_dtype: GdnStateDtype,
+    pub(crate) eos_token_id: i32,
+    pub(crate) gdn_state_dtype: GdnStateDtype,
     paged_kv_policy: PagedKvPolicy,
     paged_kv_threshold: u32,
     paged_kv_mode: QsaKvMode,
@@ -998,8 +1000,8 @@ pub struct Qwen4Model<B: Backend> {
     paged_kv_spill_dir: Option<std::path::PathBuf>,
     kv_snapshot_dir: std::path::PathBuf,
     snapshot_fingerprint: ModelFingerprint,
-    expert_cache: Option<Arc<ExpertSlabCache<B>>>,
-    lora_adapter: Option<Arc<LoraAdapter<B>>>,
+    pub(crate) expert_cache: Option<Arc<ExpertSlabCache<B>>>,
+    pub(crate) lora_adapter: Option<Arc<LoraAdapter<B>>>,
     _residency: Option<B::Residency>,
 }
 
@@ -1076,6 +1078,32 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
         let eos_ids = config.all_eos_token_ids();
         let eos_token_id =
             i32::try_from(eos_ids.first().copied().unwrap_or(248_046)).unwrap_or(248_046);
+
+        // Kick off parallel 8-handle Direct IOSurface hetero ANE loading immediately on a
+        // background thread so it overlaps 100% with Metal 40-layer weight loading.
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        let hetero_loader = (&ctx as &dyn std::any::Any)
+            .downcast_ref::<Arc<tensa_metal::MetalContext>>()
+            .and_then(|mctx| {
+                let has_runtime_blocker = opts.lora_dir.is_some()
+                    || opts.expert_cache_mib.is_some()
+                    || lora_dir_from_env().is_some();
+                let mode = crate::engine::ane_hetero::HeteroAne::resolve_mode(
+                    opts.ane_prefill,
+                    mctx,
+                    tc,
+                    has_runtime_blocker,
+                )?;
+                let mctx = Arc::clone(mctx);
+                let repo_bg = Arc::clone(&repo);
+                let pfx_bg = root_pfx.clone();
+                let tc_bg = tc.clone();
+                Some(std::thread::spawn(move || {
+                    crate::engine::ane_hetero::HeteroAne::load_parallel(
+                        &mctx, &repo_bg, &pfx_bg, fold_one, &tc_bg, mode,
+                    )
+                }))
+            });
 
         let embed = load_quant_linear(
             &*ctx,
@@ -2076,7 +2104,40 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             config.vision_config.as_ref(),
             opts.vision_policy,
         )?;
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        let hetero_ane = if let Some(handle) = hetero_loader {
+            match handle.join() {
+                Ok(Some(engine)) => {
+                    if let Some(metal_layers) = (&layers as &dyn std::any::Any)
+                        .downcast_ref::<Vec<Layer<tensa_metal::MetalContext>>>()
+                    {
+                        match engine.validate_layers(metal_layers) {
+                            Ok(()) => Some(engine),
+                            Err(err) => {
+                                tracing::warn!(
+                                    %err,
+                                    "ANE hetero layer validation failed; falling back to native \
+                                     Metal"
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                }
+                Ok(None) => None,
+                Err(_) => {
+                    tracing::warn!("background hetero ANE loader thread panicked");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut model = Self {
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            hetero_ane,
             ctx,
             pipes,
             config,
@@ -2101,6 +2162,77 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             lora_adapter: None,
             _residency: residency,
         };
+
+        // Eager startup GPU residency + ANE handle page-in (opt-out via `TENSA_STARTUP_PAGE_IN=0`
+        // or `ModelLoadOptions::startup_page_in = false`) so the very first inference request
+        // avoids the multi-second IOAccelerator wiring stall.
+        let startup_page_in = opts.startup_page_in
+            && !matches!(
+                std::env::var("TENSA_STARTUP_PAGE_IN")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
+                    .as_deref(),
+                Some("0" | "false" | "off" | "no")
+            );
+        if startup_page_in && model._residency.is_some() {
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            let warmed_hetero = if let Some(metal_model) = (&model as &dyn std::any::Any)
+                .downcast_ref::<Qwen4Model<tensa_metal::MetalContext>>()
+                && let Some(hetero) = &metal_model.hetero_ane
+            {
+                match hetero.warmup_page_in(metal_model) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::warn!(%err, "startup hetero page-in warmup failed (non-fatal)");
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            #[cfg(not(all(target_os = "macos", not(feature = "cuda"))))]
+            let warmed_hetero = false;
+            if !warmed_hetero {
+                let t_pi = Instant::now();
+                if let (Ok(mut id_buf), Ok(tmp_h)) = (
+                    model.ctx.alloc_buffer(4, Placement::Host),
+                    model.ctx.alloc_buffer(
+                        (model.config.text_config.hc_count as usize)
+                            * (model.config.text_config.hidden_size as usize)
+                            * 2,
+                        Placement::DeviceUntracked,
+                    ),
+                ) && id_buf.write_slice(&[0i32]).is_ok()
+                    && let Ok(mut b) = model.ctx.begin_concurrent_batch(true)
+                    && model
+                        .pipes
+                        .embedding_tile(
+                            &mut b,
+                            id_buf.view(),
+                            model.embed.w_q.view(),
+                            model.embed.scales.view(),
+                            model.embed.biases.view(),
+                            tmp_h.view(),
+                            EmbedParams {
+                                s: 1,
+                                d: model.config.text_config.hidden_size,
+                                hc: model.config.text_config.hc_count,
+                                bits: model.embed.bits,
+                                g: model.embed.group_size,
+                            },
+                        )
+                        .is_ok()
+                    && b.commit_and_wait().is_ok()
+                {
+                    tracing::info!(
+                        gpu_page_in_ms = format_args!("{:.1}", t_pi.elapsed().as_secs_f64() * 1e3),
+                        "completed startup GPU residency page-in"
+                    );
+                }
+            }
+        }
         if let Some(lora_dir) = opts.lora_dir.clone().or_else(lora_dir_from_env) {
             let mounted = model.load_lora_dir(&lora_dir)?;
             tracing::info!(
@@ -2114,6 +2246,27 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
 }
 
 impl<B: Backend> Qwen4Model<B> {
+    /// Number of 512-token chunks processed via the 40-layer Direct `IOSurface` zero-copy hetero
+    /// prefill pipeline.
+    #[must_use]
+    pub fn ane_hetero_chunks(&self) -> usize {
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        if let Some(h) = &self.hetero_ane {
+            return h.chunks_completed();
+        }
+        0
+    }
+
+    /// Active Direct `IOSurface` hetero prefill weight mode (`"fp16"` or `"int8"`), if active.
+    #[must_use]
+    pub fn ane_hetero_mode(&self) -> Option<&'static str> {
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        if let Some(h) = &self.hetero_ane {
+            return Some(h.mode_tag());
+        }
+        None
+    }
+
     /// Returns the attached DFlash2 parallel block draft model, if loaded.
     #[must_use]
     pub fn dflash2(&self) -> Option<&DFlash2Model<B>> {
@@ -2890,11 +3043,54 @@ impl<B: Backend> Qwen4Model<B> {
             .iter()
             .map(|&id| i32::try_from(id).unwrap_or(0))
             .collect();
-        for chunk in ids_i32.chunks(prefill_chunk) {
+        let all_chunks: Vec<&[i32]> = ids_i32.chunks(prefill_chunk).collect();
+        let mut ci = 0usize;
+        while ci < all_chunks.len() {
             if cancel.load(Ordering::Relaxed) {
                 cache.last_h = prev_h;
                 return Ok(false);
             }
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            if prefill_chunk == 512
+                && let Some(hetero) = &self.hetero_ane
+            {
+                let full_avail = all_chunks[ci..]
+                    .iter()
+                    .take(hetero.max_window_chunks())
+                    .take_while(|c| c.len() == 512)
+                    .count();
+                if let Some(win_chunks) = hetero.align_window_chunks(full_avail)
+                    && let (Some(model_m), Some(cache_m), Some(scratch_m)) = (
+                        (self as &dyn std::any::Any)
+                            .downcast_ref::<Qwen4Model<tensa_metal::MetalContext>>(),
+                        (cache as &mut dyn std::any::Any)
+                            .downcast_mut::<ModelCache<tensa_metal::MetalContext>>(),
+                        (&scratch as &dyn std::any::Any)
+                            .downcast_ref::<Scratch<tensa_metal::MetalContext>>(),
+                    )
+                    && hetero.can_run(model_m, cache_m, win_chunks)
+                {
+                    let ph_m = prefill_h.as_ref().and_then(|b| {
+                        (b as &dyn std::any::Any).downcast_ref::<tensa_metal::MetalBuffer>()
+                    });
+                    let prev_m = prev_h.as_ref().and_then(|b| {
+                        (b as &dyn std::any::Any).downcast_ref::<tensa_metal::MetalBuffer>()
+                    });
+                    hetero.prefill_window(
+                        model_m,
+                        &all_chunks[ci..ci + win_chunks],
+                        cache_m,
+                        scratch_m,
+                        ph_m,
+                        prev_m,
+                        &mut had_prev,
+                    )?;
+                    ci += win_chunks;
+                    continue;
+                }
+            }
+            let chunk = all_chunks[ci];
+            ci += 1;
             let cs = u32::try_from(chunk.len()).unwrap_or(1);
             ids_buf.write_slice(chunk)?;
             let mut batch = self.ctx.begin_concurrent_batch(true)?;
@@ -13773,9 +13969,56 @@ impl<B: Backend> Qwen4Model<B> {
         };
         let mut had_prev_chunk_h = cache.processed_tokens > 0;
 
-        let total_chunks = prompt_i32.chunks(prefill_chunk).len();
-        for (ci, chunk) in prompt_i32.chunks(prefill_chunk).enumerate() {
+        let all_chunks: Vec<&[i32]> = prompt_i32.chunks(prefill_chunk).collect();
+        let total_chunks = all_chunks.len();
+        let mut ci = 0usize;
+        while ci < total_chunks {
+            // Accelerate all prefix full 512-token chunks (leaving the final chunk for logits &
+            // sampling) via the 40-layer Direct `IOSurface` zero-copy hetero pipeline when enabled.
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            if prefill_chunk == 512
+                && ci + 2 < total_chunks
+                && let Some(hetero) = &self.hetero_ane
+            {
+                let prefix_rem = total_chunks - 1 - ci;
+                let full_avail = all_chunks[ci..ci + prefix_rem]
+                    .iter()
+                    .take(hetero.max_window_chunks())
+                    .take_while(|c| c.len() == 512)
+                    .count();
+                if let Some(win_chunks) = hetero.align_window_chunks(full_avail)
+                    && let (Some(model_m), Some(cache_m), Some(scratch_m)) = (
+                        (self as &dyn std::any::Any)
+                            .downcast_ref::<Qwen4Model<tensa_metal::MetalContext>>(),
+                        (cache as &mut dyn std::any::Any)
+                            .downcast_mut::<ModelCache<tensa_metal::MetalContext>>(),
+                        (&prefill_scratch as &dyn std::any::Any)
+                            .downcast_ref::<Scratch<tensa_metal::MetalContext>>(),
+                    )
+                    && hetero.can_run(model_m, cache_m, win_chunks)
+                {
+                    let ph_m = prefill_h_buf.as_ref().and_then(|b| {
+                        (b as &dyn std::any::Any).downcast_ref::<tensa_metal::MetalBuffer>()
+                    });
+                    let prev_m = prev_chunk_last_h.as_ref().and_then(|b| {
+                        (b as &dyn std::any::Any).downcast_ref::<tensa_metal::MetalBuffer>()
+                    });
+                    hetero.prefill_window(
+                        model_m,
+                        &all_chunks[ci..ci + win_chunks],
+                        cache_m,
+                        scratch_m,
+                        ph_m,
+                        prev_m,
+                        &mut had_prev_chunk_h,
+                    )?;
+                    ci += win_chunks;
+                    continue;
+                }
+            }
+            let chunk = all_chunks[ci];
             let is_last_chunk = ci + 1 == total_chunks;
+            ci += 1;
             let cs = u32::try_from(chunk.len()).unwrap_or(1);
             ids_buf.write_slice(chunk)?;
 
@@ -16172,6 +16415,36 @@ pub(crate) fn encode_qsa_block<B: Backend>(
     )
 }
 
+/// Encodes QSA sequence-mixer core only (indexer + RoPE + KV cache + dense/sparse SDPA),
+/// assuming `scratch.in_proj_all` is already populated and leaving `scratch.attn_gated` for an
+/// external `o_proj` (used by Direct `IOSurface` zero-copy hetero prefill).
+#[cfg(all(target_os = "macos", not(feature = "cuda")))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_qsa_core_from_in_proj<B: Backend>(
+    batch: &mut B::Batch,
+    pipes: &Qwen4Kernels<B>,
+    tc: &TextConfig,
+    qsa: &Qsa<B>,
+    qcache: &mut LayerCache<B>,
+    scratch: &Scratch<B>,
+    s: u32,
+) -> Result<()> {
+    encode_qsa_block_inner(
+        batch,
+        pipes,
+        tc,
+        qsa,
+        qcache,
+        scratch,
+        s,
+        0,
+        (None, [0; 3]),
+        None,
+        false,
+        false,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
     batch: &mut B::Batch,
@@ -16184,6 +16457,37 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
     rope_delta: i32,
     straddle_anchor: (Option<u32>, [i32; 3]),
     mm_qsa: Option<MultimodalQsaView<'_, B>>,
+) -> Result<()> {
+    encode_qsa_block_inner(
+        batch,
+        pipes,
+        tc,
+        qsa,
+        qcache,
+        scratch,
+        s,
+        rope_delta,
+        straddle_anchor,
+        mm_qsa,
+        true,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_qsa_block_inner<B: Backend>(
+    batch: &mut B::Batch,
+    pipes: &Qwen4Kernels<B>,
+    tc: &TextConfig,
+    qsa: &Qsa<B>,
+    qcache: &mut LayerCache<B>,
+    scratch: &Scratch<B>,
+    s: u32,
+    rope_delta: i32,
+    straddle_anchor: (Option<u32>, [i32; 3]),
+    mm_qsa: Option<MultimodalQsaView<'_, B>>,
+    run_in_proj: bool,
+    run_o_proj: bool,
 ) -> Result<()> {
     match qcache {
         LayerCache::Qsa {
@@ -16207,8 +16511,10 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
             let attn_gated_v = a.view(scratch.attn_gated)?;
             let block_out_v = a.view(scratch.block_out)?;
 
-            qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
-            batch.barrier()?;
+            if run_in_proj {
+                qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
+                batch.barrier()?;
+            }
 
             let rotary_dim = tc.rotary_dim();
             let log_theta_inv =
@@ -16455,9 +16761,11 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
             }
 
             *offset = new_offset;
-            batch.barrier()?;
-            qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
-            batch.barrier()?;
+            if run_o_proj {
+                batch.barrier()?;
+                qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
+                batch.barrier()?;
+            }
             Ok(())
         }
         LayerCache::QsaPaged {
@@ -16514,8 +16822,10 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
             let block_out_v = a.view(scratch.block_out)?;
             let tok_idx_v = a.view(scratch.idx_tok_ids)?;
 
-            qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
-            batch.barrier()?;
+            if run_in_proj {
+                qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
+                batch.barrier()?;
+            }
 
             let rotary_dim = tc.rotary_dim();
             let log_theta_inv =
@@ -16668,9 +16978,11 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
             }
 
             *offset = new_offset;
-            batch.barrier()?;
-            qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
-            batch.barrier()?;
+            if run_o_proj {
+                batch.barrier()?;
+                qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
+                batch.barrier()?;
+            }
             Ok(())
         }
         LayerCache::QsaPagedQ4 {
@@ -16728,8 +17040,10 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
             let block_out_v = a.view(scratch.block_out)?;
             let tok_idx_v = a.view(scratch.idx_tok_ids)?;
 
-            qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
-            batch.barrier()?;
+            if run_in_proj {
+                qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
+                batch.barrier()?;
+            }
 
             let rotary_dim = tc.rotary_dim();
             let log_theta_inv =
@@ -16886,9 +17200,11 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
             }
 
             *offset = new_offset;
-            batch.barrier()?;
-            qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
-            batch.barrier()?;
+            if run_o_proj {
+                batch.barrier()?;
+                qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
+                batch.barrier()?;
+            }
             Ok(())
         }
         LayerCache::DeltaNet { .. } | LayerCache::QsaFrozenQ8 { .. } => Err(
