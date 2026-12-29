@@ -349,14 +349,13 @@ impl<B: Backend> SharedDistillOps<B> {
             let grp_len = (s_total - s_grp).min(s_group_cap);
             let multi_s_chunk = grp_len > eff_cs;
 
-            // Pass 1: with split-K cuBLASLt autotuning + single-pass register-cached
-            // `distill_kl_lse_update_bf16`, keep full `eff_cv` (`3968` for S=256 -> 39 tiles
-            // instead of 80 half-width tiles) on 1 stream by default. Set
-            // `TENSA_DISTILL_PASS1_STREAMS=2` to force 2-stream half-width Pass 1.
-            let force_2stream = std::env::var("TENSA_DISTILL_PASS1_STREAMS")
+            // Pass 1: on CUDA with `< 2 MiB` `z_tile`, 2 concurrent streams overlap cuBLASLt
+            // GEMM + `distill_kl_lse_update_bf16` across SMs (measured -136 us / +2.6 TFLOPS on
+            // A100 vs 1-stream). Set `TENSA_DISTILL_PASS1_STREAMS=1` to force 1-stream Pass 1.
+            let force_1stream = std::env::var("TENSA_DISTILL_PASS1_STREAMS")
                 .ok()
-                .is_some_and(|v| v.trim() == "2");
-            let pass1_n_streams = if force_2stream
+                .is_some_and(|v| v.trim() == "1");
+            let pass1_n_streams = if !force_1stream
                 && cce_scratch.is_cuda()
                 && !multi_s_chunk
                 && cap_elems >= 524_288

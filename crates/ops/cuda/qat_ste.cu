@@ -414,3 +414,365 @@ TENSA_KERNEL_BOUNDS(256, 4) fake_quantize_ste_bwd_bf16(
         }
     }
 }
+
+// ===========================================================================
+// Wave 4 Fused Microscaling Block Projection Kernels (`clade:DES-563` Phase 2)
+// Direct FP32 master -> BF16 active weight projection with ZERO D2H host sync.
+// ===========================================================================
+
+struct BlockProjectParams {
+    uint num_groups;
+    uint stochastic;
+    uint seed_lo;
+    uint seed_hi;
+};
+
+struct BlockAmaxParams {
+    uint count;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+// Bit-exact IEEE FP8 E4M3FN (`bias=7, max=448.0, 3-bit mantissa`) quantize-dequantize.
+static __device__ __forceinline__ float qat_f32_to_f8e4m3_dq(float x) {
+    if (!isfinite(x)) {
+        return isnan(x) ? x : copysignf(448.0f, x);
+    }
+    const float ax = fminf(fabsf(x), 448.0f);
+    float q;
+    if (ax < 0.015625f) {
+        // Subnormal regime: multiples of 2^-9 = 1/512; carry at 8/512 = 2^-6 is exact.
+        q = rintf(ax * 512.0f) * (1.0f / 512.0f);
+    } else {
+        const uint bits = __float_as_uint(ax);
+        const int e = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+        const float step = ldexpf(1.0f, e - 3);
+        const float inv_step = ldexpf(1.0f, 3 - e);
+        q = fminf(rintf(ax * inv_step) * step, 448.0f);
+    }
+    return copysignf(q, x);
+}
+
+static __device__ __forceinline__ float qat_ue8m0_ceil_scale(float req) {
+    if (!(req > 0.0f) || !isfinite(req)) {
+        return 0.0f;
+    }
+    const uint bits = __float_as_uint(req);
+    const uint exp_raw = (bits >> 23) & 0xFFu;
+    const uint mant = bits & 0x7FFFFFu;
+    int e_unbiased;
+    if (exp_raw == 0u) {
+        const int lz = __clz(mant) - 8;
+        const int round_up = ((mant & (mant - 1u)) != 0u) ? 1 : 0;
+        e_unbiased = -126 - lz + round_up;
+    } else {
+        e_unbiased = static_cast<int>(exp_raw) - 127 + ((mant != 0u) ? 1 : 0);
+    }
+    const int ue = max(1, min(254, e_unbiased + 127));
+    return __uint_as_float(static_cast<uint>(ue) << 23);
+}
+
+static __device__ __forceinline__ float qat_splitmix_uniform(unsigned long long x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    x = x ^ (x >> 31);
+    return static_cast<float>(x >> 40) * (1.0f / 16777216.0f);
+}
+
+static __device__ __forceinline__ float qat_fp4_e2m1_project(
+    float norm_v,
+    uint stochastic,
+    unsigned long long key
+) {
+    if (!isfinite(norm_v)) {
+        return isnan(norm_v) ? 0.0f : copysignf(6.0f, norm_v);
+    }
+    const float clamped = fminf(fmaxf(norm_v, -6.0f), 6.0f);
+    const float av = fabsf(clamped);
+    if (stochastic != 0u) {
+        // Exact unbiased piecewise-linear stochastic rounding on [0, 0.5, 1, 1.5, 2, 3, 4, 6].
+        float lo, hi;
+        if (av <= 0.5f) {
+            lo = 0.0f; hi = 0.5f;
+        } else if (av <= 1.0f) {
+            lo = 0.5f; hi = 1.0f;
+        } else if (av <= 1.5f) {
+            lo = 1.0f; hi = 1.5f;
+        } else if (av <= 2.0f) {
+            lo = 1.5f; hi = 2.0f;
+        } else if (av <= 3.0f) {
+            lo = 2.0f; hi = 3.0f;
+        } else if (av <= 4.0f) {
+            lo = 3.0f; hi = 4.0f;
+        } else {
+            lo = 4.0f; hi = 6.0f;
+        }
+        const float u = qat_splitmix_uniform(key);
+        const float p_hi = (av - lo) / (hi - lo);
+        const float mag = (u < p_hi) ? hi : lo;
+        return copysignf(mag, clamped);
+    }
+    // Round-to-nearest-even on FP4 E2M1 magnitude grid [0, 0.5, 1, 1.5, 2, 3, 4, 6].
+    float mag;
+    if (av <= 0.25f) {
+        mag = 0.0f;
+    } else if (av < 0.75f) {
+        mag = 0.5f;
+    } else if (av <= 1.25f) {
+        mag = 1.0f;
+    } else if (av < 1.75f) {
+        mag = 1.5f;
+    } else if (av <= 2.5f) {
+        mag = 2.0f;
+    } else if (av < 3.5f) {
+        mag = 3.0f;
+    } else if (av <= 5.0f) {
+        mag = 4.0f;
+    } else {
+        mag = 6.0f;
+    }
+    return copysignf(mag, clamped);
+}
+
+// Fused OCP MXFP8 (block-32 E4M3 + UE8M0) FP32 -> BF16 projection:
+// 4-lane sub-warp per block-32 (8 elems/lane via 2x float4 reads + 1x uint4 BF16 store),
+// 64 blocks per 256-thread CTA, zero SMEM, zero D2H sync.
+TENSA_KERNEL_BOUNDS(256, 4) mxfp8_block32_project_f32_to_bf16(
+    TENSA_GRID_PARAM,
+    const float* __restrict__ src,
+    bf16_t* __restrict__ dst,
+    const BlockProjectParams p
+) {
+    const uint tg_id = threadgroup_position_in_grid().x;
+    const uint sg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    const uint sub_id = lane >> 2;      // 0..7 within warp
+    const uint sub_lane = lane & 3u;    // 0..3 within 4-lane sub-warp
+    const uint group_id = (tg_id << 6) + (sg << 3) + sub_id;
+    if (group_id >= p.num_groups) {
+        return;
+    }
+
+    const unsigned long long base = static_cast<unsigned long long>(group_id) * 32ull;
+    const unsigned long long lane_off = base + static_cast<unsigned long long>(sub_lane) * 8ull;
+    const bool vec_ok = ((reinterpret_cast<unsigned long long>(src) & 15ull) == 0ull)
+        && ((reinterpret_cast<unsigned long long>(dst) & 15ull) == 0ull);
+    float v[8];
+    if (vec_ok) {
+        const float4 a = __ldg(reinterpret_cast<const float4*>(src + lane_off));
+        const float4 b = __ldg(reinterpret_cast<const float4*>(src + lane_off + 4ull));
+        v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+        v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+    } else {
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            v[i] = __ldg(src + lane_off + i);
+        }
+    }
+
+    float amax = 0.0f;
+#pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+        const float a = fabsf(v[i]);
+        if (isfinite(a) && a > amax) {
+            amax = a;
+        }
+    }
+    const uint sub_mask = 0xFu << (sub_id << 2);
+    amax = fmaxf(amax, __shfl_xor_sync(sub_mask, amax, 1, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(sub_mask, amax, 2, 4));
+
+    const float scale = (amax > 0.0f) ? qat_ue8m0_ceil_scale(amax * (1.0f / 448.0f)) : 0.0f;
+    const float inv_scale = (scale > 0.0f && isfinite(scale)) ? (1.0f / scale) : 0.0f;
+
+    float o[8];
+    if (amax == 0.0f) {
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            o[i] = 0.0f;
+        }
+    } else {
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            const float raw = qat_f32_to_f8e4m3_dq(v[i] * inv_scale) * scale;
+            o[i] = isfinite(v[i]) ? fminf(fmaxf(raw, -3.4028234e38f), 3.4028234e38f) : raw;
+        }
+    }
+
+    if (vec_ok) {
+        const uint4 out_pk = make_uint4(
+            tensa_f32x2_to_bf16x2(o[0], o[1]),
+            tensa_f32x2_to_bf16x2(o[2], o[3]),
+            tensa_f32x2_to_bf16x2(o[4], o[5]),
+            tensa_f32x2_to_bf16x2(o[6], o[7])
+        );
+        *reinterpret_cast<uint4*>(dst + lane_off) = out_pk;
+    } else {
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            dst[lane_off + i] = f32_to_bf16(o[i]);
+        }
+    }
+}
+
+// Fast device-only FP32 tensor finite abs-max reduction into `amax_u32_dev[0]` (must be pre-zeroed).
+TENSA_KERNEL_BOUNDS(256, 4) nvfp4_tensor_amax_f32(
+    TENSA_GRID_PARAM,
+    const float* __restrict__ src,
+    uint* __restrict__ amax_u32_dev,
+    const BlockAmaxParams p
+) {
+    const uint tid = thread_index_in_threadgroup();
+    const uint sg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    const uint gid = threadgroup_position_in_grid().x;
+    const uint stride = gridDim.x * 256u;
+
+    float local_max = 0.0f;
+    const uint count4 = p.count >> 2;
+    const bool vec4_ok = ((reinterpret_cast<unsigned long long>(src) & 15ull) == 0ull);
+    if (vec4_ok) {
+        const float4* src4 = reinterpret_cast<const float4*>(src);
+        for (uint idx = gid * 256u + tid; idx < count4; idx += stride) {
+            const float4 v = __ldg(src4 + idx);
+            const float a0 = fabsf(v.x);
+            const float a1 = fabsf(v.y);
+            const float a2 = fabsf(v.z);
+            const float a3 = fabsf(v.w);
+            if (isfinite(a0) && a0 > local_max) local_max = a0;
+            if (isfinite(a1) && a1 > local_max) local_max = a1;
+            if (isfinite(a2) && a2 > local_max) local_max = a2;
+            if (isfinite(a3) && a3 > local_max) local_max = a3;
+        }
+        if (gid == 0u && tid < (p.count & 3u)) {
+            const float a = fabsf(__ldg(src + (count4 << 2) + tid));
+            if (isfinite(a) && a > local_max) local_max = a;
+        }
+    } else {
+        for (uint idx = gid * 256u + tid; idx < p.count; idx += stride) {
+            const float a = fabsf(__ldg(src + idx));
+            if (isfinite(a) && a > local_max) local_max = a;
+        }
+    }
+
+    local_max = simd_max_f32(local_max);
+    __shared__ float s_max[8];
+    if (lane == 0u) {
+        s_max[sg] = local_max;
+    }
+    __syncthreads();
+    if (sg == 0u) {
+        float w = (lane < 8u) ? s_max[lane] : 0.0f;
+        w = fmaxf(w, __shfl_xor_sync(TENSA_FULL_MASK, w, 1));
+        w = fmaxf(w, __shfl_xor_sync(TENSA_FULL_MASK, w, 2));
+        w = fmaxf(w, __shfl_xor_sync(TENSA_FULL_MASK, w, 4));
+        if (lane == 0u && w > 0.0f) {
+            atomicMax(amax_u32_dev, __float_as_uint(w));
+        }
+    }
+}
+
+// Fused Blackwell NVFP4 (block-16 E2M1 + two-level F8E4M3/FP32 scaling + unbiased piecewise-linear
+// stochastic rounding) FP32 -> BF16 projection:
+// 2-lane sub-warp per block-16 (8 elems/lane via 2x float4 reads + 1x uint4 BF16 store),
+// 128 blocks per 256-thread CTA, zero D2H sync.
+TENSA_KERNEL_BOUNDS(256, 4) nvfp4_block16_project_f32_to_bf16(
+    TENSA_GRID_PARAM,
+    const float* __restrict__ src,
+    const uint* __restrict__ amax_u32_dev,
+    bf16_t* __restrict__ dst,
+    const BlockProjectParams p
+) {
+    const uint tg_id = threadgroup_position_in_grid().x;
+    const uint sg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    const uint sub_id = lane >> 1;      // 0..15 within warp
+    const uint sub_lane = lane & 1u;    // 0..1 within 2-lane sub-warp
+    const uint group_id = (tg_id << 7) + (sg << 4) + sub_id;
+    if (group_id >= p.num_groups) {
+        return;
+    }
+
+    const unsigned long long base = static_cast<unsigned long long>(group_id) * 16ull;
+    const unsigned long long lane_off = base + static_cast<unsigned long long>(sub_lane) * 8ull;
+    const bool vec_ok = ((reinterpret_cast<unsigned long long>(src) & 15ull) == 0ull)
+        && ((reinterpret_cast<unsigned long long>(dst) & 15ull) == 0ull);
+
+    const float tensor_amax = __uint_as_float(__ldg(amax_u32_dev));
+    if (!(tensor_amax > 0.0f) || !isfinite(tensor_amax)) {
+        if (vec_ok) {
+            *reinterpret_cast<uint4*>(dst + lane_off) = make_uint4(0u, 0u, 0u, 0u);
+        } else {
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                dst[lane_off + i] = 0u;
+            }
+        }
+        return;
+    }
+
+    float v[8];
+    if (vec_ok) {
+        const float4 a = __ldg(reinterpret_cast<const float4*>(src + lane_off));
+        const float4 b = __ldg(reinterpret_cast<const float4*>(src + lane_off + 4ull));
+        v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+        v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+    } else {
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            v[i] = __ldg(src + lane_off + i);
+        }
+    }
+
+    float blk_amax = 0.0f;
+#pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+        const float a = fabsf(v[i]);
+        if (isfinite(a) && a > blk_amax) {
+            blk_amax = a;
+        }
+    }
+    const uint sub_mask = 0x3u << (sub_id << 1);
+    blk_amax = fmaxf(blk_amax, __shfl_xor_sync(sub_mask, blk_amax, 1, 2));
+
+    float o[8];
+    if (blk_amax == 0.0f) {
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            o[i] = 0.0f;
+        }
+    } else {
+        const float tensor_scale = fmaxf(tensor_amax / (448.0f * 6.0f), 1.0e-30f);
+        const float raw_blk_scale = fminf(fmaxf(blk_amax / (tensor_scale * 6.0f), 0.001953125f), 448.0f);
+        const float eff_scale = qat_f32_to_f8e4m3_dq(raw_blk_scale) * tensor_scale;
+        const float inv_scale = (eff_scale > 0.0f && isfinite(eff_scale)) ? (1.0f / eff_scale) : 0.0f;
+        const unsigned long long seed = (static_cast<unsigned long long>(p.seed_hi) << 32)
+            | static_cast<unsigned long long>(p.seed_lo);
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            const float qv = qat_fp4_e2m1_project(
+                v[i] * inv_scale,
+                p.stochastic,
+                seed ^ (lane_off + static_cast<unsigned long long>(i))
+            );
+            o[i] = qv * eff_scale;
+        }
+    }
+
+    if (vec_ok) {
+        const uint4 out_pk = make_uint4(
+            tensa_f32x2_to_bf16x2(o[0], o[1]),
+            tensa_f32x2_to_bf16x2(o[2], o[3]),
+            tensa_f32x2_to_bf16x2(o[4], o[5]),
+            tensa_f32x2_to_bf16x2(o[6], o[7])
+        );
+        *reinterpret_cast<uint4*>(dst + lane_off) = out_pk;
+    } else {
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            dst[lane_off + i] = f32_to_bf16(o[i]);
+        }
+    }
+}

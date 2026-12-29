@@ -575,13 +575,6 @@ pub(super) fn run_train_full_with_overrides(
             precision_mode.as_str()
         );
     }
-    if args.sync_audit && precision_mode != BlockPrecisionMode::Bf16 {
-        bail!(
-            "--sync-audit requires --precision bf16 because {} currently performs host-assisted \
-             block-scaled weight projection",
-            precision_mode.as_str()
-        );
-    }
 
     let data_path = resolve_dataset_input(&args.data.to_string_lossy())?;
     let model_dir = resolve_causal_lm_dir(&args.model)?;
@@ -718,13 +711,17 @@ pub(super) fn run_train_full_with_overrides(
             if args.sync_audit && !is_epoch_last {
                 // Strictly zero-D2H-sync training step inside tightly scoped SyncAuditGuard.
                 let audit = tensa_core::SyncAuditGuard::enter(tensa_core::SyncAuditMode::Error);
-                trainer.apply_qat_weights_auto()?;
+                if precision_mode != BlockPrecisionMode::Bf16 {
+                    let _ = trainer.apply_block_precision_weights_auto()?;
+                } else {
+                    trainer.apply_qat_weights_auto()?;
+                }
                 trainer.forward_backward_sft_batch_zero_sync(&batch_ex, 1.0)?;
                 trainer.optim_step_zero_sync_auto(lr)?;
                 audit.assert_zero_syncs()?;
             } else if is_epoch_last {
                 if precision_mode != BlockPrecisionMode::Bf16 {
-                    let _ = trainer.apply_block_precision_weights()?;
+                    let _ = trainer.apply_block_precision_weights_auto()?;
                 } else {
                     trainer.apply_qat_weights_auto()?;
                 }
@@ -738,7 +735,7 @@ pub(super) fn run_train_full_with_overrides(
                 trainer.optim_step_zero_sync_auto(lr)?;
             } else {
                 if precision_mode != BlockPrecisionMode::Bf16 {
-                    let _ = trainer.apply_block_precision_weights()?;
+                    let _ = trainer.apply_block_precision_weights_auto()?;
                 } else {
                     trainer.apply_qat_weights_auto()?;
                 }

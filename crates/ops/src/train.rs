@@ -521,6 +521,7 @@ pub struct SharedTrainOps<B: Backend> {
     sdpa_fwd_causal_bf16: B::Kernel,
     sdpa_fwd_causal_fa2_d64_bf16: Option<B::Kernel>,
     sdpa_fwd_causal_fa2_d128_bf16: Option<B::Kernel>,
+    sdpa_fwd_causal_fa2_d128_64k_bf16: Option<B::Kernel>,
     bias_add_rows_bf16: B::Kernel,
     zero_u32: B::Kernel,
     copy_rows_bf16: B::Kernel,
@@ -569,11 +570,14 @@ pub struct SharedTrainOps<B: Backend> {
     sdpa_bwd_fused_fa2_d128_bf16: Option<B::Kernel>,
     sdpa_bwd_fused_fa2_d64_splith_bf16: Option<B::Kernel>,
     sdpa_bwd_fused_fa2_d128_splith_bf16: Option<B::Kernel>,
+    sdpa_bwd_fused_fa2_d128_144k_bf16: Option<B::Kernel>,
+    sdpa_bwd_fused_fa2_d128_144k_splith_bf16: Option<B::Kernel>,
     readout_ce_bwd_bf16: B::Kernel,
     adamw_step_f32: B::Kernel,
     adamw_step_q8_f32: B::Kernel,
     grad_norm_sq_f32: B::Kernel,
     bm64_min_m: usize,
+    max_dynamic_smem_bytes: usize,
 }
 
 impl<B: Backend> fmt::Debug for SharedTrainOps<B> {
@@ -611,6 +615,7 @@ impl<B: Backend> SharedTrainOps<B> {
             Self::supports_matrix_units(dev),
             dev.caps().has_matrix_units,
         )?;
+        ops.max_dynamic_smem_bytes = dev.max_dynamic_smem_bytes();
         let profile = crate::autotune::load_or_probe_profile(dev, &ops);
         ops.bm64_min_m = profile.bm64_min_m;
         Ok(ops)
@@ -662,6 +667,9 @@ impl<B: Backend> SharedTrainOps<B> {
                 .flatten(),
             sdpa_fwd_causal_fa2_d128_bf16: use_dense_nt_nax
                 .then(|| library.kernel("sdpa_fwd_causal_fa2_d128_bf16").ok())
+                .flatten(),
+            sdpa_fwd_causal_fa2_d128_64k_bf16: use_dense_nt_nax
+                .then(|| library.kernel("sdpa_fwd_causal_fa2_d128_64k_bf16").ok())
                 .flatten(),
             bias_add_rows_bf16: library.kernel("bias_add_rows_bf16")?,
             zero_u32: library.kernel("zero_u32")?,
@@ -743,11 +751,22 @@ impl<B: Backend> SharedTrainOps<B> {
             sdpa_bwd_fused_fa2_d128_splith_bf16: use_dense_nt_nax
                 .then(|| library.kernel("sdpa_bwd_fused_fa2_d128_splith_bf16").ok())
                 .flatten(),
+            sdpa_bwd_fused_fa2_d128_144k_bf16: use_dense_nt_nax
+                .then(|| library.kernel("sdpa_bwd_fused_fa2_d128_144k_bf16").ok())
+                .flatten(),
+            sdpa_bwd_fused_fa2_d128_144k_splith_bf16: use_dense_nt_nax
+                .then(|| {
+                    library
+                        .kernel("sdpa_bwd_fused_fa2_d128_144k_splith_bf16")
+                        .ok()
+                })
+                .flatten(),
             readout_ce_bwd_bf16: library.kernel("readout_ce_bwd_bf16")?,
             adamw_step_f32: library.kernel("adamw_step_f32")?,
             adamw_step_q8_f32: library.kernel("adamw_step_q8_f32")?,
             grad_norm_sq_f32: library.kernel("grad_norm_sq_f32")?,
             bm64_min_m: crate::autotune::DEFAULT_BM64_MIN_M,
+            max_dynamic_smem_bytes: 0,
         })
     }
 
@@ -1599,12 +1618,32 @@ impl<B: Backend> SharedTrainOps<B> {
             return Ok(());
         }
         let gqa = params.n_heads / params.kv_heads;
-        let use_splith = gqa > 1 && params.q_len >= 256;
-        let force_2pass = std::env::var_os("TENSA_SDPA_BWD_2PASS").is_some();
+        static NO_SPLITH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static NO_144K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static FORCE_2PASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let no_splith =
+            *NO_SPLITH.get_or_init(|| std::env::var_os("TENSA_SDPA_BWD_NO_SPLITH").is_some());
+        let no_144k = *NO_144K.get_or_init(|| std::env::var_os("TENSA_SDPA_BWD_NO_144K").is_some());
+        let use_splith = !no_splith && gqa > 1 && params.q_len >= 256;
+        let force_2pass =
+            *FORCE_2PASS.get_or_init(|| std::env::var_os("TENSA_SDPA_BWD_2PASS").is_some());
+        const FA2_BWD_144K_SMEM: usize = 147_968;
+        let use_144k = !no_144k
+            && params.head_dim > 64
+            && params.head_dim <= 128
+            && self.max_dynamic_smem_bytes >= FA2_BWD_144K_SMEM;
         let fused_kernel = if params._pad0 != 0 && !force_2pass {
             match (params.head_dim <= 64, params.head_dim <= 128, use_splith) {
                 (true, _, true) => self.sdpa_bwd_fused_fa2_d64_splith_bf16.as_ref(),
                 (true, _, false) => self.sdpa_bwd_fused_fa2_d64_bf16.as_ref(),
+                (false, true, true) if use_144k => self
+                    .sdpa_bwd_fused_fa2_d128_144k_splith_bf16
+                    .as_ref()
+                    .or(self.sdpa_bwd_fused_fa2_d128_splith_bf16.as_ref()),
+                (false, true, false) if use_144k => self
+                    .sdpa_bwd_fused_fa2_d128_144k_bf16
+                    .as_ref()
+                    .or(self.sdpa_bwd_fused_fa2_d128_bf16.as_ref()),
                 (false, true, true) => self.sdpa_bwd_fused_fa2_d128_splith_bf16.as_ref(),
                 (false, true, false) => self.sdpa_bwd_fused_fa2_d128_bf16.as_ref(),
                 _ => None,
@@ -1612,6 +1651,12 @@ impl<B: Backend> SharedTrainOps<B> {
         } else {
             None
         };
+        let launched_144k = use_144k
+            && (if use_splith {
+                self.sdpa_bwd_fused_fa2_d128_144k_splith_bf16.is_some()
+            } else {
+                self.sdpa_bwd_fused_fa2_d128_144k_bf16.is_some()
+            });
         if let (Some(dq_f32), Some(k_delta), Some(k_fused)) = (
             dq_f32_scratch,
             self.sdpa_bwd_delta_zero_dq_bf16.as_ref(),
@@ -1647,6 +1692,9 @@ impl<B: Backend> SharedTrainOps<B> {
             enc.encoder_barrier()?;
 
             enc.set_kernel(k_fused)?;
+            if launched_144k {
+                enc.set_dynamic_smem_bytes(FA2_BWD_144K_SMEM)?;
+            }
             enc.set_buffer(0, q)?;
             enc.set_buffer(1, k)?;
             enc.set_buffer(2, v)?;
@@ -1662,9 +1710,14 @@ impl<B: Backend> SharedTrainOps<B> {
             } else {
                 params.kv_heads as usize
             };
+            let (bk_tile, cta_threads) = if launched_144k {
+                (128_usize, 256_usize)
+            } else {
+                (64_usize, 128_usize)
+            };
             enc.dispatch_threadgroups(
-                (grid_h, (params.kv_len as usize).div_ceil(64), 1),
-                (128, 1, 1),
+                (grid_h, (params.kv_len as usize).div_ceil(bk_tile), 1),
+                (cta_threads, 1, 1),
             )?;
             enc.encoder_barrier()?;
 
@@ -2143,14 +2196,14 @@ impl<B: Backend> SharedTrainOps<B> {
             let grp_len = (s_total - s_grp).min(s_group_cap);
             let multi_s_chunk = grp_len > eff_cs;
 
-            // Pass 1: on CUDA with split-K cuBLASLt autotuning + single-pass register-cached
-            // `cce_lse_update_bf16`, keep full `eff_cv` (`992` for S=1024 -> 154 tiles instead of
-            // 317 skinny half-width tiles!) on 1 stream by default. Set `TENSA_CCE_PASS1_STREAMS=2`
-            // to force 2-stream half-width Pass 1 for comparison.
-            let force_2stream = std::env::var("TENSA_CCE_PASS1_STREAMS")
+            // Pass 1: on CUDA with `< 2 MiB` `z_tile`, running 2 concurrent streams halves
+            // per-stream tile width (`496` for S=1024) while overlapping GEMM + `cce_lse_update`
+            // across all 108+ SMs (measured -304 us / +2 TFLOPS on A100 vs 1-stream). Set
+            // `TENSA_CCE_PASS1_STREAMS=1` to force 1-stream Pass 1 for A/B comparison.
+            let force_1stream = std::env::var("TENSA_CCE_PASS1_STREAMS")
                 .ok()
-                .is_some_and(|v| v.trim() == "2");
-            let pass1_n_streams = if force_2stream
+                .is_some_and(|v| v.trim() == "1");
+            let pass1_n_streams = if !force_1stream
                 && scratch.is_cuda
                 && !multi_s_chunk
                 && cap_elems >= 524_288
@@ -3169,15 +3222,39 @@ impl<B: Backend> SharedTrainOps<B> {
         if params.q_len == 0 || params.kv_len == 0 {
             return Ok(());
         }
+        const FA2_FWD_80K_SMEM: usize = 81_920;
+        static NO_80K_FWD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let no_80k =
+            *NO_80K_FWD.get_or_init(|| std::env::var_os("TENSA_SDPA_FWD_NO_64K").is_some());
+        let use_80k_fwd = !no_80k
+            && params.head_dim > 64
+            && params.head_dim <= 128
+            && self.max_dynamic_smem_bytes >= FA2_FWD_80K_SMEM
+            && self.sdpa_fwd_causal_fa2_d128_64k_bf16.is_some();
         let fa2_kernel = if params.head_dim <= 64 {
             self.sdpa_fwd_causal_fa2_d64_bf16.as_ref()
+        } else if use_80k_fwd {
+            self.sdpa_fwd_causal_fa2_d128_64k_bf16.as_ref()
         } else if params.head_dim <= 128 {
             self.sdpa_fwd_causal_fa2_d128_bf16.as_ref()
         } else {
             None
         };
         if let Some(k_fa2) = fa2_kernel {
+            let gqa = (params.n_heads / params.kv_heads) as usize;
+            let heads_per_cta = if gqa.is_multiple_of(4) {
+                4
+            } else if gqa.is_multiple_of(2) {
+                2
+            } else {
+                1
+            };
+            let bq_rows = if use_80k_fwd { 128 } else { 64 };
+            let q_toks_per_cta = bq_rows / heads_per_cta;
             enc.set_kernel(k_fa2)?;
+            if use_80k_fwd {
+                enc.set_dynamic_smem_bytes(FA2_FWD_80K_SMEM)?;
+            }
             enc.set_buffer(0, q)?;
             enc.set_buffer(1, k)?;
             enc.set_buffer(2, v)?;
@@ -3186,8 +3263,8 @@ impl<B: Backend> SharedTrainOps<B> {
             enc.set_bytes(5, params)?;
             return enc.dispatch_threadgroups(
                 (
-                    params.n_heads as usize,
-                    (params.q_len as usize).div_ceil(64),
+                    (params.n_heads as usize) / heads_per_cta,
+                    (params.q_len as usize).div_ceil(q_toks_per_cta),
                     1,
                 ),
                 (128, 1, 1),

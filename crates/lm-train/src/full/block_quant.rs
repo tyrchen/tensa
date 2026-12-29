@@ -8,9 +8,11 @@ use std::str::FromStr;
 use half::bf16;
 use serde::{Deserialize, Serialize};
 use tensa_core::{
-    Backend, F8E4M3_MAX, F8E5M2_MAX, FP4_E2M1_MAX, f8e4m3_to_f32, f8e5m2_to_f32, f32_to_f8e4m3,
-    f32_to_f8e5m2_sat, f32_to_fp4_e2m1, f32_to_ue8m0_ceil, fp4_e2m1_to_f32, ue8m0_to_f32,
+    Backend, CommandList, DeviceBuffer, F8E4M3_MAX, F8E5M2_MAX, FP4_E2M1_MAX, f8e4m3_to_f32,
+    f8e5m2_to_f32, f32_to_f8e4m3, f32_to_f8e5m2_sat, f32_to_fp4_e2m1, f32_to_ue8m0_ceil,
+    fp4_e2m1_to_f32, ue8m0_to_f32,
 };
+use tensa_ops::{SharedQatOps, TrainBackend};
 
 use super::CausalFullTrainer;
 use crate::{
@@ -312,6 +314,138 @@ impl<B: Backend> CausalFullTrainer<B> {
             tensors_quantized,
             tensors_skipped,
             max_rel_rms_err,
+        })
+    }
+}
+
+impl<B: Backend + TrainBackend> CausalFullTrainer<B> {
+    /// Applies block-scaled microscaling weight projection (`MXFP8` / `NVFP4`) using fused
+    /// zero-D2H-sync GPU kernels when available on CUDA (`clade:DES-563` Phase 2), falling back
+    /// transparently to [`Self::apply_block_precision_weights`] on CPU/Metal.
+    ///
+    /// # Errors
+    /// Propagates kernel load, GPU dispatch, or host fallback errors.
+    pub fn apply_block_precision_weights_auto(&mut self) -> Result<BlockQuantStats> {
+        let mode = self.config.precision_mode;
+        if mode == BlockPrecisionMode::Bf16 {
+            return Ok(BlockQuantStats {
+                mode,
+                tensors_quantized: 0,
+                tensors_skipped: 0,
+                max_rel_rms_err: 0.0,
+            });
+        }
+        if self.qat_ops.is_none() {
+            let ops = self.model.dev.load_qat_ops()?;
+            self.qat_ops = Some(ops);
+        }
+        let has_gpu = self
+            .qat_ops
+            .as_ref()
+            .is_some_and(SharedQatOps::has_block_precision_kernels);
+        if !has_gpu {
+            return self.apply_block_precision_weights();
+        }
+        let qat_ops = self
+            .qat_ops
+            .take()
+            .ok_or_else(|| LmTrainError::Config("qat_ops uninitialized".to_owned()))?;
+        let res = self.apply_block_precision_weights_gpu(&qat_ops);
+        self.qat_ops = Some(qat_ops);
+        res
+    }
+
+    fn apply_block_precision_weights_gpu(
+        &mut self,
+        qat_ops: &SharedQatOps<B>,
+    ) -> Result<BlockQuantStats> {
+        let mode = self.config.precision_mode;
+        let stochastic = self.config.stochastic_rounding;
+        let step_seed = self
+            .step
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(1);
+        let block_align = match mode {
+            BlockPrecisionMode::MxFp8 => MXFP8_BLOCK_SIZE,
+            BlockPrecisionMode::NvFp4 => NVFP4_BLOCK_SIZE,
+            BlockPrecisionMode::Bf16 => 1,
+        };
+        let dev = self.model.dev.as_ref();
+        let ops = &self.model.ops;
+        let mut tensors_quantized = 0_usize;
+        let mut tensors_skipped = 0_usize;
+        let mut err: Option<LmTrainError> = None;
+
+        let mut batch = dev.begin_batch()?;
+        self.visit_params(|p, bf16_buf| {
+            if err.is_some() {
+                return;
+            }
+            let is_sensitive = p.shape.len() != 2
+                || p.is_rmsnorm_weight
+                || p.name.contains("embed_tokens")
+                || p.name.contains("lm_head")
+                || !p
+                    .shape
+                    .last()
+                    .copied()
+                    .unwrap_or(0)
+                    .is_multiple_of(block_align);
+            if is_sensitive {
+                tensors_skipped += 1;
+                return;
+            }
+            let r = match mode {
+                BlockPrecisionMode::MxFp8 => qat_ops.mxfp8_block32_project_f32_to_bf16(
+                    &mut batch,
+                    p.param_f32.view(),
+                    bf16_buf.view(),
+                    p.count,
+                ),
+                BlockPrecisionMode::NvFp4 => {
+                    let amax_buf = self.scratch.qat_dummy_mask.view();
+                    let seed = step_seed ^ (tensors_quantized as u64);
+                    ops.zero_u32(&mut batch, amax_buf, 1)
+                        .and_then(|()| batch.barrier())
+                        .and_then(|()| {
+                            qat_ops.nvfp4_tensor_amax_f32(
+                                &mut batch,
+                                p.param_f32.view(),
+                                self.scratch.qat_dummy_mask.view(),
+                                p.count,
+                            )
+                        })
+                        .and_then(|()| batch.barrier())
+                        .and_then(|()| {
+                            qat_ops.nvfp4_block16_project_f32_to_bf16(
+                                &mut batch,
+                                p.param_f32.view(),
+                                self.scratch.qat_dummy_mask.view(),
+                                bf16_buf.view(),
+                                p.count,
+                                stochastic,
+                                seed,
+                            )
+                        })
+                        .and_then(|()| batch.barrier())
+                }
+                BlockPrecisionMode::Bf16 => Ok(()),
+            };
+            if let Err(e) = r {
+                err = Some(e.into());
+                return;
+            }
+            tensors_quantized += 1;
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
+        batch.commit_and_wait()?;
+        Ok(BlockQuantStats {
+            mode,
+            tensors_quantized,
+            tensors_skipped,
+            max_rel_rms_err: 0.0,
         })
     }
 }

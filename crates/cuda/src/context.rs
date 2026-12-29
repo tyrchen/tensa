@@ -78,6 +78,8 @@ pub struct CudaKernel {
     module: Arc<CudaModule>,
     raw: sys::CUfunction,
     _function: CudaFunction,
+    /// Monotonically non-decreasing configured opt-in dynamic shared memory limit (bytes).
+    configured_dynamic_smem_bytes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 // SAFETY: `CUfunction` handles are immutable and thread-safe for the lifetime of the owning
@@ -108,6 +110,12 @@ impl CudaKernel {
 
     pub(crate) const fn module(&self) -> &Arc<CudaModule> {
         &self.module
+    }
+
+    pub(crate) const fn configured_dynamic_smem_bytes(
+        &self,
+    ) -> &Arc<std::sync::atomic::AtomicUsize> {
+        &self.configured_dynamic_smem_bytes
     }
 }
 
@@ -171,6 +179,7 @@ impl KernelLibrary<CudaContext> for CudaLibrary {
             module: Arc::clone(&self.module),
             raw,
             _function: function,
+            configured_dynamic_smem_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(48 * 1024)),
         })
     }
 
@@ -761,6 +770,7 @@ pub struct CudaContext {
     device_name: String,
     compute_capability: (i32, i32),
     sm_count: u32,
+    max_optin_smem_bytes: usize,
     total_mem: usize,
     async_mem_pool: bool,
     allocated: Arc<AtomicUsize>,
@@ -821,6 +831,11 @@ impl CudaContext {
             sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
         )?)
         .unwrap_or(1);
+        let max_optin_smem_bytes =
+            attr(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
+                .ok()
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(48 * 1024);
         let device_name = ctx.name().map_err(creation("cuDeviceGetName"))?;
         let compute_capability = ctx
             .compute_capability()
@@ -894,6 +909,7 @@ impl CudaContext {
             device_name,
             compute_capability,
             sm_count,
+            max_optin_smem_bytes,
             total_mem,
             async_mem_pool,
             allocated: Arc::new(AtomicUsize::new(0)),
@@ -1547,6 +1563,10 @@ impl Backend for CudaContext {
 
     fn recommended_max_working_set_bytes(&self) -> u64 {
         self.total_mem as u64
+    }
+
+    fn max_dynamic_smem_bytes(&self) -> usize {
+        self.max_optin_smem_bytes
     }
 
     fn alloc_buffer(&self, len_bytes: usize, placement: Placement) -> Result<CudaBuffer> {

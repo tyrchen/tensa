@@ -3707,26 +3707,6 @@ fn run_studio_dpo_job(
         let _ = mw.restore_bytes(bytes);
     }
     let elapsed_secs = started.elapsed().as_secs_f64();
-    let _ = write_model_card(
-        out_dir,
-        &ModelCardSpec {
-            mode: "dpo".to_owned(),
-            base_model: model_label.to_owned(),
-            quant: quant_label.to_owned(),
-            rank: cfg.rank,
-            alpha: cfg.alpha,
-            epochs: epochs_completed,
-            steps: trainer.step(),
-            lr: cfg.lr,
-            train_examples: pairs.len(),
-            val_examples: val_pairs.len(),
-            initial_loss: initial_loss.unwrap_or(last_loss),
-            final_loss: last_loss,
-            best_val_nll,
-            elapsed_secs,
-            comparisons: comparisons.clone(),
-        },
-    );
     let report = SftJobReport {
         model_type: model.config().model_type.clone(),
         out_dir: out_dir.display().to_string(),
@@ -3746,6 +3726,26 @@ fn run_studio_dpo_job(
     let _ = std::fs::write(
         out_dir.join("eval_report.json"),
         serde_json::to_vec_pretty(&report).unwrap_or_default(),
+    );
+    let _ = write_model_card(
+        out_dir,
+        &ModelCardSpec {
+            mode: "dpo".to_owned(),
+            base_model: model_label.to_owned(),
+            quant: quant_label.to_owned(),
+            rank: cfg.rank,
+            alpha: cfg.alpha,
+            epochs: epochs_completed,
+            steps: trainer.step(),
+            lr: cfg.lr,
+            train_examples: pairs.len(),
+            val_examples: val_pairs.len(),
+            initial_loss: initial_loss.unwrap_or(last_loss),
+            final_loss: last_loss,
+            best_val_nll,
+            elapsed_secs,
+            comparisons: comparisons.clone(),
+        },
     );
     let _ = events_tx.send(TrainJobEvent::Completed {
         out_dir: report.out_dir.clone(),
@@ -4134,26 +4134,6 @@ fn run_studio_grpo_job(
         let _ = mw.restore_bytes(bytes);
     }
     let elapsed_secs = started.elapsed().as_secs_f64();
-    let _ = write_model_card(
-        out_dir,
-        &ModelCardSpec {
-            mode: "grpo".to_owned(),
-            base_model: model_label.to_owned(),
-            quant: quant_label.to_owned(),
-            rank: cfg.rank,
-            alpha: cfg.alpha,
-            epochs: epochs_completed,
-            steps: grpo.trainer().step(),
-            lr: cfg.lr,
-            train_examples: prompts.len(),
-            val_examples: val_prompts.len(),
-            initial_loss: initial_loss.unwrap_or(last_loss),
-            final_loss: last_loss,
-            best_val_nll: best_val_err,
-            elapsed_secs,
-            comparisons: comparisons.clone(),
-        },
-    );
     let report = SftJobReport {
         model_type: model.config().model_type.clone(),
         out_dir: out_dir.display().to_string(),
@@ -4173,6 +4153,26 @@ fn run_studio_grpo_job(
     let _ = std::fs::write(
         out_dir.join("eval_report.json"),
         serde_json::to_vec_pretty(&report).unwrap_or_default(),
+    );
+    let _ = write_model_card(
+        out_dir,
+        &ModelCardSpec {
+            mode: "grpo".to_owned(),
+            base_model: model_label.to_owned(),
+            quant: quant_label.to_owned(),
+            rank: cfg.rank,
+            alpha: cfg.alpha,
+            epochs: epochs_completed,
+            steps: grpo.trainer().step(),
+            lr: cfg.lr,
+            train_examples: prompts.len(),
+            val_examples: val_prompts.len(),
+            initial_loss: initial_loss.unwrap_or(last_loss),
+            final_loss: last_loss,
+            best_val_nll: best_val_err,
+            elapsed_secs,
+            comparisons: comparisons.clone(),
+        },
     );
     let _ = events_tx.send(TrainJobEvent::Completed {
         out_dir: report.out_dir.clone(),

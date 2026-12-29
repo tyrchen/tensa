@@ -90,7 +90,14 @@ impl StreamBatchKey {
         param_offsets.hash(&mut h);
         args.hash(&mut h);
         for l in launches {
-            (l.function as usize, l.grid, l.block, l.params.clone()).hash(&mut h);
+            (
+                l.function as usize,
+                l.grid,
+                l.block,
+                l.shared_mem_bytes,
+                l.params.clone(),
+            )
+                .hash(&mut h);
         }
         blas_ops.hash(&mut h);
         stream_events.hash(&mut h);
@@ -163,6 +170,7 @@ pub(crate) struct Launch {
     pub(crate) function: sys::CUfunction,
     pub(crate) grid: (u32, u32, u32),
     pub(crate) block: (u32, u32, u32),
+    pub(crate) shared_mem_bytes: u32,
     pub(crate) params: Range<usize>,
 }
 
@@ -202,7 +210,14 @@ impl Recorded<'_> {
         self.param_offsets.hash(&mut h);
         self.args.len().hash(&mut h);
         for l in self.launches {
-            (l.function as usize, l.grid, l.block, l.params.clone()).hash(&mut h);
+            (
+                l.function as usize,
+                l.grid,
+                l.block,
+                l.shared_mem_bytes,
+                l.params.clone(),
+            )
+                .hash(&mut h);
         }
         h.finish()
     }
@@ -252,7 +267,7 @@ fn node_params(launch: &Launch, params: &mut [*mut c_void]) -> sys::CUDA_KERNEL_
         blockDimX: launch.block.0,
         blockDimY: launch.block.1,
         blockDimZ: launch.block.2,
-        sharedMemBytes: 0,
+        sharedMemBytes: launch.shared_mem_bytes,
         kernelParams: params.as_mut_ptr(),
         extra: ptr::null_mut(),
         kern: ptr::null_mut(),
