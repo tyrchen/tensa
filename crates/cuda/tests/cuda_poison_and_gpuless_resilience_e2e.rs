@@ -677,3 +677,110 @@ fn cuda_conditional_live_gpu_poison_paths_or_gpuless_fallback() {
         Err(BackendError::InvalidArgs { .. })
     ));
 }
+
+#[test]
+fn cuda_conditional_live_gpu_two_tier_host_coherence_and_graph_replay() {
+    let Ok(ctx) = CudaContext::open() else {
+        assert!(matches!(CudaContext::open(), Err(BackendError::NoDevice)));
+        return;
+    };
+
+    // Tier 1 (<= 64 bytes): pinned device-mapped host memory.
+    let mut small = match ctx.alloc_zeroed_buffer(64, Placement::Host) {
+        Ok(b) => b,
+        Err(e) => panic!("Tier 1 alloc_zeroed_buffer failed: {e}"),
+    };
+    assert!(
+        small
+            .as_bytes()
+            .is_ok_and(|b| b.len() == 64 && b.iter().all(|&x| x == 0))
+    );
+    assert!(
+        small
+            .write_slice(&[0x1234_5678_u32, 0x9ABC_DEF0_u32])
+            .is_ok()
+    );
+    assert_eq!(small.read_scalar::<u32>(0).ok(), Some(0x1234_5678));
+    assert_eq!(small.read_scalar::<u32>(1).ok(), Some(0x9ABC_DEF0));
+    assert_eq!(small.read_scalar::<u32>(2).ok(), Some(0));
+
+    // Tier 2 (> 64 bytes): HBM + lazy pinned host mirror.
+    let large = match ctx.alloc_zeroed_buffer(8192, Placement::Host) {
+        Ok(b) => b,
+        Err(e) => panic!("Tier 2 alloc_zeroed_buffer failed: {e}"),
+    };
+    // Partial subslice write must pull HBM zeros first and preserve untouched bytes.
+    let mut sub = match large.slice_owned(4096, 16) {
+        Ok(s) => s,
+        Err(e) => panic!("Tier 2 slice_owned failed: {e}"),
+    };
+    assert!(sub.write_slice(&[11_u32, 22, 33, 44]).is_ok());
+    assert_eq!(large.read_scalar::<u32>(0).ok(), Some(0));
+    assert_eq!(large.read_scalar::<u32>(1024).ok(), Some(11));
+    assert_eq!(large.read_scalar::<u32>(1027).ok(), Some(44));
+    assert_eq!(large.read_scalar::<u32>(1028).ok(), Some(0));
+
+    // Exercise host -> GPU -> host coherence across repeated batches (including CUDA graph replay).
+    const ADD_ONE_SRC: &str = r#"
+extern "C" __global__ void add_one_u32(
+    uint3 q4_grid, uint3 q4_block_offset,
+    const unsigned int* src, unsigned int* dst, unsigned int n
+) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        dst[idx] = src[idx] + 1u;
+    }
+}
+"#;
+    let lib = match ctx.compile_source("two_tier_coherence", ADD_ONE_SRC) {
+        Ok(l) => l,
+        Err(e) => panic!("compile_source failed: {e}"),
+    };
+    let kern = match lib.kernel("add_one_u32") {
+        Ok(k) => k,
+        Err(e) => panic!("kernel lookup failed: {e}"),
+    };
+    let n: usize = 2048; // 8192 bytes -> Tier 2
+    let mut src_buf = match ctx.alloc_zeroed_buffer(n * 4, Placement::Host) {
+        Ok(b) => b,
+        Err(e) => panic!("src_buf alloc failed: {e}"),
+    };
+    let dst_buf = match ctx.alloc_zeroed_buffer(n * 4, Placement::Host) {
+        Ok(b) => b,
+        Err(e) => panic!("dst_buf alloc failed: {e}"),
+    };
+    assert!(
+        ctx.wire_buffers(&[&small, &large, &src_buf, &dst_buf])
+            .is_ok()
+    );
+
+    let n_u32 = n as u32;
+    for step in 1_u32..=4 {
+        let host_in: Vec<u32> = (0..n_u32).map(|i| i.wrapping_add(step * 10)).collect();
+        assert!(src_buf.write_slice(&host_in).is_ok());
+        let mut batch = match ctx.begin(tensa_core::BatchOptions::default()) {
+            Ok(b) => b,
+            Err(e) => panic!("begin failed: {e}"),
+        };
+        assert!(batch.set_kernel(&kern).is_ok());
+        assert!(batch.set_buffer(0, src_buf.view()).is_ok());
+        assert!(batch.set_buffer(1, dst_buf.view()).is_ok());
+        assert!(batch.set_bytes(2, &n_u32).is_ok());
+        // Record 8 launches so GraphCache captures on step 2 and replays on steps 3-4.
+        for _ in 0..8 {
+            assert!(batch.dispatch_threads((n, 1, 1), (256, 1, 1)).is_ok());
+        }
+        assert!(batch.commit_and_wait().is_ok());
+        let got: Vec<u32> = match dst_buf.to_vec() {
+            Ok(v) => v,
+            Err(e) => panic!("dst_buf.to_vec failed on step {step}: {e}"),
+        };
+        assert_eq!(got.len(), n);
+        assert_eq!(got[0], step * 10 + 1, "step {step} element 0 mismatch");
+        assert_eq!(
+            got[n - 1],
+            (n_u32 - 1) + step * 10 + 1,
+            "step {step} last element mismatch"
+        );
+    }
+}

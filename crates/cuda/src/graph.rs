@@ -19,11 +19,13 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     ptr,
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use cudarc::driver::{CudaContext as DriverContext, result, sys};
 use tensa_core::{BackendError, Result};
+
+use crate::buffer::Allocation;
 
 /// Batches with fewer launches are cheaper to issue directly.
 const MIN_GRAPH_LAUNCHES: usize = 8;
@@ -672,6 +674,9 @@ impl Drop for GraphCache {
 struct OwnedStepGraph {
     graph: sys::CUgraph,
     exec: sys::CUgraphExec,
+    /// Weak references to Tier 2 `Placement::Host` allocations mutated inside this captured step
+    /// graph so each replay marks them `dev_dirty`.
+    rw_mirrors: Vec<Weak<Allocation>>,
 }
 
 // SAFETY: `CUgraph` / `CUgraphExec` handles belong to `StepGraphPool`'s `DriverContext` and are
@@ -752,7 +757,11 @@ impl StepGraphPool {
         Ok(())
     }
 
-    pub(crate) fn end_capture(&mut self, stream: sys::CUstream) -> Result<u64> {
+    pub(crate) fn end_capture(
+        &mut self,
+        stream: sys::CUstream,
+        rw_mirrors: Vec<Weak<Allocation>>,
+    ) -> Result<u64> {
         if !self.capturing {
             return Err(BackendError::InvalidArgs {
                 kernel: "StepGraphPool::end_capture",
@@ -789,7 +798,14 @@ impl StepGraphPool {
             };
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        self.entries.insert(id, OwnedStepGraph { graph, exec });
+        self.entries.insert(
+            id,
+            OwnedStepGraph {
+                graph,
+                exec,
+                rw_mirrors,
+            },
+        );
         Ok(id)
     }
 
@@ -830,7 +846,13 @@ impl StepGraphPool {
             .map_err(driver("cuCtxSetCurrent"))?;
         // SAFETY: `entry.exec` is live and `stream` belongs to `self.ctx`.
         #[allow(unsafe_code)]
-        unsafe { result::graph::launch(entry.exec, stream) }.map_err(driver("cuGraphLaunch"))
+        unsafe { result::graph::launch(entry.exec, stream) }.map_err(driver("cuGraphLaunch"))?;
+        for weak in &entry.rw_mirrors {
+            if let Some(alloc) = weak.upgrade() {
+                alloc.mark_device_dirty();
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn destroy(&mut self, handle: u64) {

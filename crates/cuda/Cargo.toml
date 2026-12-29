@@ -1,6 +1,6 @@
 [package]
 name = "tensa-cuda"
-description = "Shared NVIDIA CUDA runtime for tensa: NVRTC multi-module compilation, managed/device buffers, stream-ordered command batches, and CUDA graph replay"
+description = "Shared NVIDIA CUDA runtime for tensa: NVRTC multi-module compilation, pinned/device buffers, stream-ordered command batches, and CUDA graph replay"
 categories = ["science"]
 keywords = ["tensa", "cuda", "gpu", "nvidia", "inference"]
 version.workspace = true

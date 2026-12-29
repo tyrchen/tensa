@@ -3,8 +3,10 @@
 //!
 //! - Model crates supply their CUDA C++ sources as a [`tensa_core::CudaSourceBundle`] and load an
 //!   isolated [`CudaLibrary`] onto a shared [`CudaContext`].
-//! - [`tensa_core::Placement::Host`] buffers are CUDA managed memory, giving models the same
-//!   CPU-visible weight and readback buffers used on Apple unified memory.
+//! - [`tensa_core::Placement::Host`] buffers use a zero-UVM two-tier layout compatible with NVIDIA
+//!   driver-level CUDA checkpoint/restore (`cuCheckpointProcessCheckpoint`): tiny scalar control
+//!   buffers (`<= 64 B`) use pinned, device-mapped host memory (`cuMemHostAlloc`), while larger
+//!   buffers reside in full-bandwidth device HBM paired with a lazy pinned host mirror.
 //! - Command lists record launches and submit them in order on one stream at commit; recurring
 //!   batches are replayed as CUDA graphs with only changed parameters rewritten.
 //!
