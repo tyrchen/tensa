@@ -817,7 +817,12 @@ fn test_rope_interleaved_grouped_conv1d_and_bf16_linear_parity() -> anyhow::Resu
 #[test]
 fn test_should_match_cpu_for_cuda_tc_sdpa_bshd_fwd_bwd_causal_and_gqa() -> Result<()> {
     let cpu = Device::new(Arc::new(CpuContext::new()))?;
-    let cuda = Device::new(Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?))?;
+    let cuda_ctx = match tensa_cuda::CudaContext::with_ordinal(0) {
+        Ok(ctx) => ctx,
+        Err(tensa_core::BackendError::NoDevice) => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    let cuda = Device::new(Arc::new(cuda_ctx))?;
     for &(b, s_q, s_kv, h_q, h_kv, d, is_causal) in &[
         (2usize, 137usize, 137usize, 4usize, 4usize, 64usize, false),
         (2, 193, 193, 4, 4, 64, true),
