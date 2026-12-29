@@ -453,7 +453,7 @@ fn test_should_converge_full_qat_and_frontier_backbones_on_metal() {
 #[cfg(feature = "cuda")]
 #[test]
 fn test_should_converge_full_qat_and_frontier_backbones_on_cuda() {
-    let backend = Arc::new(tensa_cuda::CudaContext::new(0).expect("cuda"));
+    let backend = Arc::new(tensa_cuda::CudaContext::with_ordinal(0).expect("cuda"));
     run_full_qat_and_artifact_roundtrip(Arc::clone(&backend));
     run_frontier_backbones_convergence(backend);
 }
