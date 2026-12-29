@@ -4,6 +4,8 @@
 //! - `/v1/runtime/status`, `/v1/runtime/capabilities`, `/v1/runtime/models`, and custom panel route
 //! - Clean `TensaHost::shutdown()` lifecycle closure.
 
+mod common;
+
 use std::{
     any::Any,
     collections::BTreeMap,
@@ -163,8 +165,14 @@ async fn test_should_wire_qwen4_accelerator_builder_and_serve_pluggable_studio_m
     assert!(qwen_adapter.validate().is_err());
 
     // 2. Build TensaHost with an external adapter registering a Studio panel and runtime metadata.
+    //    On headless CPU-only CI hosts (e.g. Linux without a CUDA GPU), skip the GPU-backed host
+    //    portion cleanly just like `builtin_host.rs` and `crates/server/tests/host.rs`.
+    let Some(backend) = common::open_backend_or_skip().expect("probe backend") else {
+        return;
+    };
     let dir = tempfile::tempdir().expect("tempdir");
     let host = TensaHost::builder()
+        .backend(backend)
         .data_dir(dir.path().to_path_buf())
         .register(ExternalAcceleratedAdapter)
         .build()

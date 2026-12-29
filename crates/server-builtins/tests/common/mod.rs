@@ -2,7 +2,9 @@
 //! (`UMEM-01MAXGKZGYNA6VBAJ1MS0VGEPH`).
 #![allow(dead_code, clippy::expect_used, clippy::unwrap_used)]
 
-use std::{path::Path, sync::Arc};
+#[cfg(feature = "train")]
+use std::path::Path;
+use std::sync::Arc;
 
 use axum::{
     Router,
@@ -12,8 +14,13 @@ use axum::{
 use serde_json::Value;
 use tensa::{Backend as _, BackendError, DefaultBackend};
 use tensa_core::{DeviceKind, MetalTier};
-use tensa_runtime::{ArtifactStore, JobManager, MemoryDriver, ModelManager, RuntimeConfig};
-use tensa_server::{TensaServerState, host::Backend};
+use tensa_runtime::MemoryDriver;
+#[cfg(feature = "train")]
+use tensa_runtime::{ArtifactStore, JobManager, ModelManager, RuntimeConfig};
+#[cfg(feature = "train")]
+use tensa_server::TensaServerState;
+use tensa_server::host::Backend;
+#[cfg(feature = "train")]
 use tensa_server_builtins::{
     TensaServerStateExt as _, build_platform_router,
     train::{TrainManagerConfig, TrainSessionManager},
@@ -54,6 +61,7 @@ impl MemoryDriver for TestDriver {
     }
 }
 
+#[cfg(feature = "train")]
 pub fn build_test_train_app(runtime_dir: &Path, cfg: TrainManagerConfig) -> Router {
     let models = ModelManager::new(Arc::new(TestDriver), RuntimeConfig::default());
     let jobs = JobManager::new();
