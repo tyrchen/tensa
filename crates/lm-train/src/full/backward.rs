@@ -780,10 +780,13 @@ impl<B: Backend> CausalFullTrainer<B> {
         )?;
         batch.barrier()?;
 
-        // 9. Packed block-diagonal Causal GQA SDPA backward
+        // 9. Packed block-diagonal Causal GQA SDPA backward (reuses recomputed `lse` via single-
+        // pass 5-GEMM fused FA2 on SM80+ CUDA, falling back to 2-pass on CPU/Metal/hd>128).
         for seg in segs {
             let off_q = seg.offset * q_dim * 2;
             let len_q = seg.len * q_dim * 2;
+            let off_q_f32 = seg.offset * q_dim * 4;
+            let len_q_f32 = seg.len * q_dim * 4;
             let off_kv = seg.offset * kv_dim * 2;
             let len_kv = seg.len * kv_dim * 2;
             let off_kv_f32 = seg.offset * kv_dim * 4;
@@ -801,11 +804,11 @@ impl<B: Backend> CausalFullTrainer<B> {
                 split_or_window: 0,
                 accumulate_kv: 0,
                 scale: cfg.attn_scale(),
-                _pad0: 0,
+                _pad0: 1,
                 _pad1: 0,
                 _pad2: 0,
             };
-            ops.sdpa_bwd_dq_lse_bf16(
+            ops.sdpa_bwd_bf16(
                 batch,
                 self.scratch.q_rot.slice(off_q, len_q)?,
                 self.scratch.k_rot.slice(off_kv, len_kv)?,
@@ -813,17 +816,7 @@ impl<B: Backend> CausalFullTrainer<B> {
                 self.scratch.attn_out.slice(off_q, len_q)?,
                 self.scratch.d_attn_out.slice(off_q, len_q)?,
                 self.scratch.d_qr.slice(off_q, len_q)?,
-                self.scratch.lse.slice(off_stat, len_stat)?,
-                self.scratch.sdpa_delta.slice(off_stat, len_stat)?,
-                &sdpa_bwd,
-            )?;
-            batch.barrier()?;
-            ops.sdpa_bwd_dkv_bf16(
-                batch,
-                self.scratch.q_rot.slice(off_q, len_q)?,
-                self.scratch.k_rot.slice(off_kv, len_kv)?,
-                self.scratch.v.slice(off_kv, len_kv)?,
-                self.scratch.d_attn_out.slice(off_q, len_q)?,
+                Some(self.scratch.d_qr_f32.slice(off_q_f32, len_q_f32)?),
                 self.scratch.lse.slice(off_stat, len_stat)?,
                 self.scratch.sdpa_delta.slice(off_stat, len_stat)?,
                 self.scratch.d_kr_f32.slice(off_kv_f32, len_kv_f32)?,

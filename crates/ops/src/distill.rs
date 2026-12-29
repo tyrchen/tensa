@@ -141,6 +141,15 @@ impl<B: Backend> DistillScratch<B> {
         Self::allocate(dev, CceScratch::<B>::DEFAULT_CHUNK_S)
     }
 
+    /// Allocates auxiliary distillation scratch matched to an existing [`CceScratch`] (including
+    /// adaptive `8–16 MiB` CUDA budgets, `clade:DES-567`).
+    ///
+    /// # Errors
+    /// Propagates device allocation errors.
+    pub fn for_cce(dev: &B, cce: &CceScratch<B>) -> Result<Self> {
+        Self::allocate(dev, cce.chunk_s())
+    }
+
     /// Total auxiliary GPU bytes occupied by this scratchpad.
     #[must_use]
     pub fn memory_bytes(&self) -> usize {
@@ -309,29 +318,35 @@ impl<B: Backend> SharedDistillOps<B> {
         let k = params.top_k;
         let cap_elems = cce_scratch.chunk_s() * cce_scratch.chunk_v();
         let stat_cap = cce_scratch.stat_rows().min(distill_scratch.stat_rows);
-        // On CUDA with >= 1 MiB scratch, reshape tile to `512 x eff_cv` (for `S >= 512`) or
-        // `256 x eff_cv` (for `S >= 256`) for cuBLASLt Tensor Core saturation and run `v0`-outer /
-        // `s0`-inner over `stat_cap` rows so `w_tile`/`dw_tile` stay hot in L2.
+        // On CUDA with >= 1 MiB scratch, reshape tile up to `1024 x eff_cv` (for `S >= 1024`,
+        // `>= 4 MiB` scratch) or `512 / 256 x eff_cv` for cuBLASLt Tensor Core saturation while
+        // capping `eff_cv <= 16,384` (aligned to 256) so `z_tile` stays hot inside L2 cache.
+        let shape_cv = |cs: usize| -> usize {
+            let raw = cap_elems / cs;
+            if raw >= 256 {
+                (raw & !255).min(16_384)
+            } else {
+                (raw & !7).max(8)
+            }
+        };
         let (eff_cs, eff_cv) = if cce_scratch.is_cuda()
-            && stat_cap >= 512
-            && cap_elems >= 524_288
-            && s_total >= 512
+            && stat_cap >= 1024
+            && cap_elems >= 2_097_152
+            && s_total >= 1024
         {
-            let cs = 512_usize;
-            let cv = ((cap_elems / cs) & !3).max(4);
-            (cs, cv)
+            (1024_usize, shape_cv(1024))
+        } else if cce_scratch.is_cuda() && stat_cap >= 512 && cap_elems >= 524_288 && s_total >= 512
+        {
+            let raw = cap_elems / 512;
+            let cv = if raw >= 2048 {
+                (raw & !255).min(16_384)
+            } else {
+                (raw & !3).max(4)
+            };
+            (512_usize, cv)
         } else if cce_scratch.is_cuda() && stat_cap >= 256 && cap_elems >= 524_288 && s_total >= 256
         {
-            let cs = 256_usize;
-            // Align `eff_cv` to 256 cols (`3840 = 15 x 256`) so cuBLASLt NN/TN tiles avoid
-            // ragged SM120 256-col epilogue tails (`-300 us` vs `3968`).
-            let raw_cv = cap_elems / cs;
-            let cv = if raw_cv >= 256 {
-                raw_cv & !255
-            } else {
-                (raw_cv & !7).max(8)
-            };
-            (cs, cv)
+            (256_usize, shape_cv(256))
         } else {
             (
                 cce_scratch.chunk_s().min(distill_scratch.chunk_s),
@@ -349,12 +364,15 @@ impl<B: Backend> SharedDistillOps<B> {
             let grp_len = (s_total - s_grp).min(s_group_cap);
             let multi_s_chunk = grp_len > eff_cs;
 
-            // Pass 1: on CUDA with `< 2 MiB` `z_tile`, 2 concurrent streams overlap cuBLASLt
-            // GEMM + `distill_kl_lse_update_bf16` across SMs (measured -136 us / +2.6 TFLOPS on
-            // A100 vs 1-stream). Set `TENSA_DISTILL_PASS1_STREAMS=1` to force 1-stream Pass 1.
-            let force_1stream = std::env::var("TENSA_DISTILL_PASS1_STREAMS")
-                .ok()
-                .is_some_and(|v| v.trim() == "1");
+            // Pass 1: on CUDA with `>= 1 MiB` `z_tile`, 2 concurrent streams overlap cuBLASLt
+            // GEMM + `distill_kl_lse_update_bf16` across SMs (`clade:DES-567`). Set
+            // `TENSA_DISTILL_PASS1_STREAMS=1` to force 1-stream Pass 1.
+            static FORCE_1STREAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let force_1stream = *FORCE_1STREAM.get_or_init(|| {
+                std::env::var("TENSA_DISTILL_PASS1_STREAMS")
+                    .ok()
+                    .is_some_and(|v| v.trim() == "1")
+            });
             let pass1_n_streams = if !force_1stream
                 && cce_scratch.is_cuda()
                 && !multi_s_chunk
@@ -369,7 +387,12 @@ impl<B: Backend> SharedDistillOps<B> {
                 1_usize
             };
             let pass1_slot_cv = if pass1_n_streams >= 2 {
-                ((cap_elems / (pass1_n_streams * grp_len)) & !7).max(8)
+                let raw = cap_elems / (pass1_n_streams * grp_len);
+                if raw >= 2048 {
+                    (raw & !255).min(8_192)
+                } else {
+                    (raw & !7).max(8)
+                }
             } else {
                 0
             };

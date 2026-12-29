@@ -440,6 +440,45 @@ impl<B: Backend> CceScratch<B> {
         }
     }
 
+    /// Allocates an adaptive L2-resident CCE scratchpad sized to the device VRAM tier
+    /// (`clade:DES-567`):
+    /// - CUDA GPUs with `>= 16 GiB` VRAM (`recommended_max_working_set_bytes >= 14 GiB`, e.g. A100,
+    ///   H100, L4, RTX 4090/5090, G4): `1024 x 8192` (`16.0 MiB` BF16 tile — 60–1500x smaller than
+    ///   materialized PyTorch logits while fitting inside L2 and saturating cuBLASLt).
+    /// - CUDA GPUs with `8–16 GiB` VRAM (`>= 7 GiB` working set): `512 x 8192` (`8.0 MiB`).
+    /// - Smaller CUDA GPUs, Metal, and CPU: [`Self::with_defaults`] (`1–2 MiB`).
+    ///
+    /// Override via `TENSA_CCE_SCRATCH_MIB=<1..64>` (`1` forces strict `< 2 MiB` mode).
+    ///
+    /// # Errors
+    ///
+    /// Propagates device allocation errors.
+    pub fn with_adaptive_budget(dev: &B) -> Result<Self> {
+        if dev.caps().kind != DeviceKind::Cuda {
+            return Self::with_defaults(dev);
+        }
+        if let Ok(raw) = std::env::var("TENSA_CCE_SCRATCH_MIB")
+            && let Ok(mib) = raw.trim().parse::<usize>()
+        {
+            if mib <= 1 {
+                return Self::with_defaults(dev);
+            }
+            let clamped = mib.clamp(2, 64);
+            let cs = if clamped >= 16 { 1024 } else { 512 };
+            let cv = (((clamped * 1024 * 1024) / (cs * 2)) & !255).max(256);
+            return Self::allocate(dev, cs, cv);
+        }
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let ws = dev.recommended_max_working_set_bytes();
+        if ws >= 14 * GIB {
+            Self::allocate(dev, 1024, 8192)
+        } else if ws >= 7 * GIB {
+            Self::allocate(dev, 512, 8192)
+        } else {
+            Self::with_defaults(dev)
+        }
+    }
+
     /// Total GPU memory occupied by this CCE scratchpad in bytes.
     #[must_use]
     pub fn memory_bytes(&self) -> usize {
@@ -566,10 +605,13 @@ pub struct SharedTrainOps<B: Backend> {
     sdpa_bwd_dkv_fa2_d64_splith_bf16: Option<B::Kernel>,
     sdpa_bwd_dkv_fa2_d128_splith_bf16: Option<B::Kernel>,
     sdpa_bwd_delta_zero_dq_bf16: Option<B::Kernel>,
+    dq_f32_bhsd_to_bf16_bshd_vec4: Option<B::Kernel>,
     sdpa_bwd_fused_fa2_d64_bf16: Option<B::Kernel>,
     sdpa_bwd_fused_fa2_d128_bf16: Option<B::Kernel>,
     sdpa_bwd_fused_fa2_d64_splith_bf16: Option<B::Kernel>,
     sdpa_bwd_fused_fa2_d128_splith_bf16: Option<B::Kernel>,
+    sdpa_bwd_fused_fa2_d128_96k_bf16: Option<B::Kernel>,
+    sdpa_bwd_fused_fa2_d128_96k_splith_bf16: Option<B::Kernel>,
     sdpa_bwd_fused_fa2_d128_144k_bf16: Option<B::Kernel>,
     sdpa_bwd_fused_fa2_d128_144k_splith_bf16: Option<B::Kernel>,
     readout_ce_bwd_bf16: B::Kernel,
@@ -739,6 +781,7 @@ impl<B: Backend> SharedTrainOps<B> {
                 .then(|| library.kernel("sdpa_bwd_dkv_fa2_d128_splith_bf16").ok())
                 .flatten(),
             sdpa_bwd_delta_zero_dq_bf16: library.kernel("sdpa_bwd_delta_zero_dq_bf16").ok(),
+            dq_f32_bhsd_to_bf16_bshd_vec4: library.kernel("dq_f32_bhsd_to_bf16_bshd_vec4").ok(),
             sdpa_bwd_fused_fa2_d64_bf16: use_dense_nt_nax
                 .then(|| library.kernel("sdpa_bwd_fused_fa2_d64_bf16").ok())
                 .flatten(),
@@ -750,6 +793,16 @@ impl<B: Backend> SharedTrainOps<B> {
                 .flatten(),
             sdpa_bwd_fused_fa2_d128_splith_bf16: use_dense_nt_nax
                 .then(|| library.kernel("sdpa_bwd_fused_fa2_d128_splith_bf16").ok())
+                .flatten(),
+            sdpa_bwd_fused_fa2_d128_96k_bf16: use_dense_nt_nax
+                .then(|| library.kernel("sdpa_bwd_fused_fa2_d128_96k_bf16").ok())
+                .flatten(),
+            sdpa_bwd_fused_fa2_d128_96k_splith_bf16: use_dense_nt_nax
+                .then(|| {
+                    library
+                        .kernel("sdpa_bwd_fused_fa2_d128_96k_splith_bf16")
+                        .ok()
+                })
                 .flatten(),
             sdpa_bwd_fused_fa2_d128_144k_bf16: use_dense_nt_nax
                 .then(|| library.kernel("sdpa_bwd_fused_fa2_d128_144k_bf16").ok())
@@ -1586,8 +1639,10 @@ impl<B: Backend> SharedTrainOps<B> {
 
     /// Encodes combined SDPA backward (`dQ` + `dK` + `dV`) in ONE single fused 5-GEMM
     /// FlashAttention-2 pass on SM80+ CUDA when precomputed `lse` (`params._pad0 != 0`) and
-    /// `dq_f32_scratch` (`[q_len, n_heads, head_dim]` FP32) are provided, eliminating the
-    /// redundant `Q@K^T` / `dO@V^T` / `exp2f` recomputation of 2-pass backward (`7 -> 5 GEMMs`).
+    /// opaque FP32 `dq_f32_scratch` (`q_len * n_heads * head_dim * 4` bytes; internally laid out
+    /// in BHSD `[n_heads, q_len, head_dim]` order for contiguous L2 atomics — callers MUST NOT
+    /// read `dq_f32_scratch` directly as BSHD `dQ`) are provided, eliminating the redundant
+    /// `Q@K^T` / `dO@V^T` / `exp2f` recomputation of 2-pass backward (`7 -> 5 GEMMs`).
     ///
     /// Automatically falls back to the 2-pass (`sdpa_bwd_dq_lse_bf16` + `encoder_barrier` +
     /// `sdpa_bwd_dkv_bf16`) path on Metal, CPU, SM75, `head_dim > 128`, or when `lse` is not
@@ -1620,46 +1675,100 @@ impl<B: Backend> SharedTrainOps<B> {
         let gqa = params.n_heads / params.kv_heads;
         static NO_SPLITH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static NO_144K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static NO_96K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static FORCE_96K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static FORCE_2PASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let no_splith =
             *NO_SPLITH.get_or_init(|| std::env::var_os("TENSA_SDPA_BWD_NO_SPLITH").is_some());
         let no_144k = *NO_144K.get_or_init(|| std::env::var_os("TENSA_SDPA_BWD_NO_144K").is_some());
+        let no_96k = *NO_96K.get_or_init(|| std::env::var_os("TENSA_SDPA_BWD_NO_96K").is_some());
+        let force_96k =
+            *FORCE_96K.get_or_init(|| std::env::var_os("TENSA_SDPA_BWD_FORCE_96K").is_some());
         let use_splith = !no_splith && gqa > 1 && params.q_len >= 256;
         let force_2pass =
             *FORCE_2PASS.get_or_init(|| std::env::var_os("TENSA_SDPA_BWD_2PASS").is_some());
         const FA2_BWD_144K_SMEM: usize = 147_968;
+        const FA2_BWD_96K_SMEM: usize = 98_816;
         let use_144k = !no_144k
+            && !force_96k
             && params.head_dim > 64
             && params.head_dim <= 128
             && self.max_dynamic_smem_bytes >= FA2_BWD_144K_SMEM;
-        let fused_kernel = if params._pad0 != 0 && !force_2pass {
+        let use_96k = !use_144k
+            && !no_96k
+            && params.head_dim > 64
+            && params.head_dim <= 128
+            && self.max_dynamic_smem_bytes >= FA2_BWD_96K_SMEM;
+        let (fused_kernel, dynamic_smem_bytes, bk_tile, cta_threads) = if params._pad0 != 0
+            && !force_2pass
+        {
             match (params.head_dim <= 64, params.head_dim <= 128, use_splith) {
-                (true, _, true) => self.sdpa_bwd_fused_fa2_d64_splith_bf16.as_ref(),
-                (true, _, false) => self.sdpa_bwd_fused_fa2_d64_bf16.as_ref(),
-                (false, true, true) if use_144k => self
-                    .sdpa_bwd_fused_fa2_d128_144k_splith_bf16
-                    .as_ref()
-                    .or(self.sdpa_bwd_fused_fa2_d128_splith_bf16.as_ref()),
-                (false, true, false) if use_144k => self
-                    .sdpa_bwd_fused_fa2_d128_144k_bf16
-                    .as_ref()
-                    .or(self.sdpa_bwd_fused_fa2_d128_bf16.as_ref()),
-                (false, true, true) => self.sdpa_bwd_fused_fa2_d128_splith_bf16.as_ref(),
-                (false, true, false) => self.sdpa_bwd_fused_fa2_d128_bf16.as_ref(),
-                _ => None,
+                (true, _, true) => (
+                    self.sdpa_bwd_fused_fa2_d64_splith_bf16.as_ref(),
+                    0,
+                    64_usize,
+                    128_usize,
+                ),
+                (true, _, false) => (
+                    self.sdpa_bwd_fused_fa2_d64_bf16.as_ref(),
+                    0,
+                    64_usize,
+                    128_usize,
+                ),
+                (false, true, true) if use_144k => {
+                    if let Some(k) = self.sdpa_bwd_fused_fa2_d128_144k_splith_bf16.as_ref() {
+                        (Some(k), FA2_BWD_144K_SMEM, 128, 256)
+                    } else {
+                        (
+                            self.sdpa_bwd_fused_fa2_d128_splith_bf16.as_ref(),
+                            0,
+                            64,
+                            128,
+                        )
+                    }
+                }
+                (false, true, false) if use_144k => {
+                    if let Some(k) = self.sdpa_bwd_fused_fa2_d128_144k_bf16.as_ref() {
+                        (Some(k), FA2_BWD_144K_SMEM, 128, 256)
+                    } else {
+                        (self.sdpa_bwd_fused_fa2_d128_bf16.as_ref(), 0, 64, 128)
+                    }
+                }
+                (false, true, true) if use_96k => {
+                    if let Some(k) = self.sdpa_bwd_fused_fa2_d128_96k_splith_bf16.as_ref() {
+                        (Some(k), FA2_BWD_96K_SMEM, 64, 256)
+                    } else {
+                        (
+                            self.sdpa_bwd_fused_fa2_d128_splith_bf16.as_ref(),
+                            0,
+                            64,
+                            128,
+                        )
+                    }
+                }
+                (false, true, false) if use_96k => {
+                    if let Some(k) = self.sdpa_bwd_fused_fa2_d128_96k_bf16.as_ref() {
+                        (Some(k), FA2_BWD_96K_SMEM, 64, 256)
+                    } else {
+                        (self.sdpa_bwd_fused_fa2_d128_bf16.as_ref(), 0, 64, 128)
+                    }
+                }
+                (false, true, true) => (
+                    self.sdpa_bwd_fused_fa2_d128_splith_bf16.as_ref(),
+                    0,
+                    64,
+                    128,
+                ),
+                (false, true, false) => (self.sdpa_bwd_fused_fa2_d128_bf16.as_ref(), 0, 64, 128),
+                _ => (None, 0, 64, 128),
             }
         } else {
-            None
+            (None, 0, 64, 128)
         };
-        let launched_144k = use_144k
-            && (if use_splith {
-                self.sdpa_bwd_fused_fa2_d128_144k_splith_bf16.is_some()
-            } else {
-                self.sdpa_bwd_fused_fa2_d128_144k_bf16.is_some()
-            });
-        if let (Some(dq_f32), Some(k_delta), Some(k_fused)) = (
+        if let (Some(dq_f32), Some(k_delta), Some(k_dq_cast), Some(k_fused)) = (
             dq_f32_scratch,
             self.sdpa_bwd_delta_zero_dq_bf16.as_ref(),
+            self.dq_f32_bhsd_to_bf16_bshd_vec4.as_ref(),
             fused_kernel,
         ) {
             let need_zero_kv = use_splith && params.accumulate_kv == 0;
@@ -1692,8 +1801,8 @@ impl<B: Backend> SharedTrainOps<B> {
             enc.encoder_barrier()?;
 
             enc.set_kernel(k_fused)?;
-            if launched_144k {
-                enc.set_dynamic_smem_bytes(FA2_BWD_144K_SMEM)?;
+            if dynamic_smem_bytes > 0 {
+                enc.set_dynamic_smem_bytes(dynamic_smem_bytes)?;
             }
             enc.set_buffer(0, q)?;
             enc.set_buffer(1, k)?;
@@ -1710,20 +1819,24 @@ impl<B: Backend> SharedTrainOps<B> {
             } else {
                 params.kv_heads as usize
             };
-            let (bk_tile, cta_threads) = if launched_144k {
-                (128_usize, 256_usize)
-            } else {
-                (64_usize, 128_usize)
-            };
             enc.dispatch_threadgroups(
                 (grid_h, (params.kv_len as usize).div_ceil(bk_tile), 1),
                 (cta_threads, 1, 1),
             )?;
             enc.encoder_barrier()?;
 
-            let q_elems =
-                (params.q_len as usize) * (params.n_heads as usize) * (params.head_dim as usize);
-            return self.f32_to_bf16(enc, dq_f32, dq, q_elems);
+            enc.set_kernel(k_dq_cast)?;
+            enc.set_buffer(0, dq_f32)?;
+            enc.set_buffer(1, dq)?;
+            enc.set_bytes(2, params)?;
+            return enc.dispatch_threadgroups(
+                (
+                    1,
+                    (params.q_len as usize).div_ceil(4),
+                    params.n_heads as usize,
+                ),
+                (128, 1, 1),
+            );
         }
 
         self.sdpa_bwd_dq_lse_bf16(
@@ -2160,31 +2273,34 @@ impl<B: Backend> SharedTrainOps<B> {
         let cap_elems = scratch.chunk_s * scratch.chunk_v;
         // On CUDA with >= 1 MiB scratch, maximize `eff_cs` (up to `1024` for single-chunk `s0`)
         // so `dW = dZ^T @ H` gets max `K` arithmetic intensity and touches each `dw_tile` only
-        // once per group (halving FP32 `dW` HBM traffic).
+        // once per group (halving FP32 `dW` HBM traffic). For large adaptive buffers (`>= 8 MiB`),
+        // align `eff_cv` to 256 and cap at `16,384` so `z_tile` stays hot inside GPU L2 cache.
+        let shape_cv = |cs: usize| -> usize {
+            let raw = cap_elems / cs;
+            if raw >= 2048 {
+                (raw & !255).min(16_384)
+            } else {
+                (raw & !7).max(8)
+            }
+        };
         let (eff_cs, eff_cv) = if scratch.is_cuda
             && scratch.stat_rows >= 1024
             && cap_elems >= 524_288
             && s_total >= 1024
         {
-            let cs = 1024_usize;
-            let cv = ((cap_elems / cs) & !7).max(8);
-            (cs, cv)
+            (1024_usize, shape_cv(1024))
         } else if scratch.is_cuda
             && scratch.stat_rows >= 512
             && cap_elems >= 524_288
             && s_total >= 512
         {
-            let cs = 512_usize;
-            let cv = ((cap_elems / cs) & !7).max(8);
-            (cs, cv)
+            (512_usize, shape_cv(512))
         } else if scratch.is_cuda
             && scratch.stat_rows >= 256
             && cap_elems >= 524_288
             && s_total >= 256
         {
-            let cs = 256_usize;
-            let cv = ((cap_elems / cs) & !7).max(8);
-            (cs, cv)
+            (256_usize, shape_cv(256))
         } else {
             (scratch.chunk_s, scratch.chunk_v)
         };
@@ -2196,13 +2312,15 @@ impl<B: Backend> SharedTrainOps<B> {
             let grp_len = (s_total - s_grp).min(s_group_cap);
             let multi_s_chunk = grp_len > eff_cs;
 
-            // Pass 1: on CUDA with `< 2 MiB` `z_tile`, running 2 concurrent streams halves
-            // per-stream tile width (`496` for S=1024) while overlapping GEMM + `cce_lse_update`
-            // across all 108+ SMs (measured -304 us / +2 TFLOPS on A100 vs 1-stream). Set
+            // Pass 1: on CUDA with `>= 1 MiB` `z_tile`, running 2 concurrent streams overlaps
+            // cuBLASLt GEMM + `cce_lse_update_bf16` across SMs (`clade:DES-567`). Set
             // `TENSA_CCE_PASS1_STREAMS=1` to force 1-stream Pass 1 for A/B comparison.
-            let force_1stream = std::env::var("TENSA_CCE_PASS1_STREAMS")
-                .ok()
-                .is_some_and(|v| v.trim() == "1");
+            static FORCE_1STREAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let force_1stream = *FORCE_1STREAM.get_or_init(|| {
+                std::env::var("TENSA_CCE_PASS1_STREAMS")
+                    .ok()
+                    .is_some_and(|v| v.trim() == "1")
+            });
             let pass1_n_streams = if !force_1stream
                 && scratch.is_cuda
                 && !multi_s_chunk
@@ -2216,7 +2334,12 @@ impl<B: Backend> SharedTrainOps<B> {
                 1_usize
             };
             let pass1_slot_cv = if pass1_n_streams >= 2 {
-                ((cap_elems / (pass1_n_streams * grp_len)) & !7).max(8)
+                let raw = cap_elems / (pass1_n_streams * grp_len);
+                if raw >= 2048 {
+                    (raw & !255).min(8_192)
+                } else {
+                    (raw & !7).max(8)
+                }
             } else {
                 0
             };

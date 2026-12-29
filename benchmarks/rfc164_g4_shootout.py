@@ -229,7 +229,9 @@ def run_pytorch_benchmarks(quick: bool = False) -> dict[str, dict[str, float]]:
         loss = F.cross_entropy(logits.float(), tgt)
         loss.backward()
 
-    record("apple_cce_1mib_fwd_bwd_v151936", bench_cuda(pt_ce, 2, iters_ce))
+    pt_ce_us = bench_cuda(pt_ce, 2, iters_ce)
+    record("apple_cce_1mib_fwd_bwd_v151936", pt_ce_us)
+    record("apple_cce_adaptive_fwd_bwd_v151936", pt_ce_us)
     del h_ce, w_ce, tgt
 
     # 9. Phase 4: Top-K KL Distillation (V=151,936, K=64)
@@ -245,7 +247,9 @@ def run_pytorch_benchmarks(quick: bool = False) -> dict[str, dict[str, float]]:
         s_lp = logp.gather(-1, t_ids)
         loss = (t_lp.exp() * (t_lp - s_lp)).sum(dim=-1).mean() * 4.0
         loss.backward()
-    record("distill_1mib_topk_kl_bwd_v151936", bench_cuda(pt_kl, 2, iters_ce))
+    pt_kl_us = bench_cuda(pt_kl, 2, iters_ce)
+    record("distill_1mib_topk_kl_bwd_v151936", pt_kl_us)
+    record("distill_adaptive_topk_kl_bwd_v151936", pt_kl_us)
     del h_kl, w_kl, t_ids, t_lp
 
     # 10. Phase 5: Grouped-MoE ReLU^2 Forward (N=512, D=1024, H=2048, E=16, K=4)

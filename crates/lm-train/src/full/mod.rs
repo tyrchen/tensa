@@ -355,8 +355,14 @@ impl<B: Backend> CausalFullTrainer<B> {
         let max_norm_blocks = num_tensors * 64;
         let rope = RopeCache::build(dev, cfg, 512)?;
         let scratch = FullTrainScratch::allocate(dev, cfg, 128, max_norm_blocks)?;
-        let cce_scratch = CceScratch::allocate(dev, config.cce_chunk_s, config.cce_chunk_v)?;
-        let distill_scratch = DistillScratch::allocate(dev, config.cce_chunk_s)?;
+        let cce_scratch = if config.cce_chunk_s == CceScratch::<B>::DEFAULT_CHUNK_S
+            && config.cce_chunk_v == CceScratch::<B>::DEFAULT_CHUNK_V
+        {
+            CceScratch::with_adaptive_budget(dev)?
+        } else {
+            CceScratch::allocate(dev, config.cce_chunk_s, config.cce_chunk_v)?
+        };
+        let distill_scratch = DistillScratch::for_cce(dev, &cce_scratch)?;
 
         Ok(Self {
             model,
