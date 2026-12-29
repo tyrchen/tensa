@@ -162,11 +162,8 @@ impl NemotronBatchActor {
             // Pre-warm cache pool + pre-capture CUDA Graph buckets `[1, 2, 4, 8, 16]` at startup
             // (matching vLLM/SGLang zero-alloc, zero-capture serving) so concurrent batch bursts
             // incur ZERO mid-TTFT `cuMemAlloc` or `cuGraphInstantiate` stalls.
-            let total_mem_gib = backend.caps().total_memory_bytes / (1024 * 1024 * 1024);
-            let target_slots = if total_mem_gib >= 36 {
+            let target_slots = if backend.caps().is_wide_gpu {
                 max_batch
-            } else if total_mem_gib >= 24 {
-                max_batch.min(8)
             } else {
                 max_batch.min(4)
             };
