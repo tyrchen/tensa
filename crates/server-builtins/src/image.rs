@@ -93,6 +93,10 @@ impl LoadedModel for LoadedFlux {
         &self.capabilities
     }
 
+    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
+        std::collections::BTreeMap::from([("engine".to_owned(), "flux-schnell".to_owned())])
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

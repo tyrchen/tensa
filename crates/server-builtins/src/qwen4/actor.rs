@@ -764,10 +764,20 @@ impl LoadedModel for LoadedQwen4Engine {
 
     fn runtime_metadata(&self) -> BTreeMap<String, String> {
         let mut meta = BTreeMap::new();
-        if let Qwen4EngineInner::Real(actor) = &self.inner
-            && let Some(accel) = actor.accelerator_name()
-        {
-            meta.insert("accelerator".to_owned(), accel.to_owned());
+        if let Qwen4EngineInner::Real(actor) = &self.inner {
+            if let Some(accel) = actor.accelerator_name() {
+                meta.insert("accelerator".to_owned(), accel.to_owned());
+            }
+            if let Some(handle) = &actor.handle {
+                let info = handle.info();
+                meta.insert("layers".to_owned(), info.num_layers.to_string());
+                if info.mtp_available {
+                    meta.insert("mtp".to_owned(), format!("k{}", info.mtp_draft_depth));
+                }
+                if info.supports_vision {
+                    meta.insert("vision".to_owned(), "enabled".to_owned());
+                }
+            }
         }
         meta
     }

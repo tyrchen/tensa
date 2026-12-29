@@ -892,6 +892,15 @@ impl LoadedModel for LoadedF5Tts {
         &self.capabilities
     }
 
+    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert("sample_rate".to_owned(), format!("{TARGET_SR}Hz"));
+        if self.handle.default_lora.is_some() {
+            meta.insert("lora".to_owned(), "mounted".to_owned());
+        }
+        meta
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

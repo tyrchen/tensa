@@ -43,6 +43,7 @@ pub struct LoadedAceMusic {
     model_id: String,
     memory_bytes: u64,
     capabilities: Vec<ModelCapability>,
+    runtime_metadata: std::collections::BTreeMap<String, String>,
 }
 
 impl LoadedAceMusic {
@@ -82,12 +83,23 @@ impl LoadedAceMusic {
         })?;
         let after = backend.current_allocated_bytes() as u64;
         let memory_bytes = after.saturating_sub(before).max(estimated_floor_bytes);
+        let runtime_metadata = std::collections::BTreeMap::from([
+            (
+                "precision".to_owned(),
+                format!("{precision:?}").to_ascii_lowercase(),
+            ),
+            (
+                "depth".to_owned(),
+                format!("{loop_depth:?}").to_ascii_lowercase(),
+            ),
+        ]);
         Ok(Self {
             engine: Some(Arc::new(engine)),
             backend,
             model_id,
             memory_bytes,
             capabilities: vec![ModelCapability::Music],
+            runtime_metadata,
         })
     }
 
@@ -120,6 +132,10 @@ impl LoadedModel for LoadedAceMusic {
 
     fn capabilities(&self) -> &[ModelCapability] {
         &self.capabilities
+    }
+
+    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
+        self.runtime_metadata.clone()
     }
 
     fn as_any(&self) -> &dyn Any {

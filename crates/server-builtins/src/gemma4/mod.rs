@@ -296,6 +296,7 @@ pub struct LoadedGemma4Model {
     model_id: String,
     memory_bytes: u64,
     capabilities: Vec<ModelCapability>,
+    runtime_metadata: std::collections::BTreeMap<String, String>,
 }
 
 impl fmt::Debug for LoadedGemma4Model {
@@ -331,6 +332,10 @@ impl LoadedModel for LoadedGemma4Model {
 
     fn memory_bytes(&self) -> u64 {
         self.memory_bytes
+    }
+
+    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
+        self.runtime_metadata.clone()
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -394,12 +399,21 @@ impl ModelLoader for Gemma4ModelLoader {
             dir = %model_dir.display(),
             "loaded Gemma 4 chat model"
         );
+        let mut runtime_metadata = std::collections::BTreeMap::new();
+        runtime_metadata.insert(
+            "quant".to_owned(),
+            format!("{:?}", self.quant_mode).to_ascii_lowercase(),
+        );
+        if model.supports_images() {
+            runtime_metadata.insert("vision".to_owned(), "enabled".to_owned());
+        }
         Ok(Box::new(LoadedGemma4Model {
             model: Some(Arc::new(model)),
             backend: Arc::clone(&self.backend),
             model_id,
             memory_bytes,
             capabilities: vec![ModelCapability::Chat],
+            runtime_metadata,
         }))
     }
 }
