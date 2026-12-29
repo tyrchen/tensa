@@ -464,7 +464,6 @@ fn test_wave4_mxfp8_and_nvfp4_full_training_converges_on_cpu() {
         (BlockPrecisionMode::NvFp4, true),
     ] {
         let model = Arc::try_unwrap(build_synthetic_qwen3_cpu(&dev, BaseQuantMode::Bf16, 404))
-            .ok()
             .expect("unique arc");
         let cfg = CausalFullConfig {
             precision_mode: mode,
