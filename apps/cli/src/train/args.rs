@@ -42,6 +42,8 @@ pub enum TrainMode {
     /// [Full-FT / QAT] Full-parameter BF16 fine-tuning & Group-STE QAT with zero-sync GPU
     /// optimizer, atomic resume, sharded Safetensors export, and bit-exact Q4/Q8 export.
     Full(TrainFullArgs),
+    /// [Distillation] 1 MiB chunked online/offline Top-K KL distillation (117x lower logits VRAM).
+    Distill(super::dispatch::TrainDistillArgs),
     /// [Depth Up-Scaling] Zero-Init DUS layer interpolation with Step-0 identity verification.
     Dus(TrainDusArgs),
     /// [Preference / DPO] Align the model using `(prompt, chosen, rejected)` preference pairs with
@@ -63,6 +65,13 @@ pub enum TrainMode {
     Merge(TrainMergeArgs),
     /// [History] List local training runs stored in SQLite (`train_runs.db`).
     Runs(TrainRunsArgs),
+    /// [Traces] Import OpenAI / `tensa serve` production logs into clean zero-leakage train/eval
+    /// JSONL datasets.
+    TraceImport(super::dispatch::TrainTraceImportArgs),
+    /// [Security] Verify a sealed `tensa.artifact/1` bundle (SHA-256, safety, template probe).
+    VerifyArtifact(super::dispatch::TrainVerifyArtifactArgs),
+    /// [Worker] Run a pull-based single-GPU training worker polling a `tensa-server` queue.
+    Worker(super::dispatch::TrainWorkerArgs),
     /// [Classifier] Gemma 4 Strands Decider training (`lora`, `head`, `rl`).
     Decider(TrainDeciderArgs),
 }
@@ -967,6 +976,20 @@ pub struct TrainAutoArgs {
     /// Create `--push-to-hub` repository as private if it does not yet exist.
     #[arg(long)]
     pub private: bool,
+    /// Target deployment profile (`cloud_bf16`, `adapter`, `edge_q4`, `edge_q8`) used by the
+    /// smart method advisor to pick between QLoRA, Full-FT, and Group-STE QAT.
+    #[arg(long, default_value = "cloud_bf16")]
+    pub deployment: String,
+    /// Optional online teacher model for automatic 1 MiB Top-K KL distillation.
+    #[arg(long)]
+    pub teacher: Option<String>,
+    /// Optional offline pre-extracted teacher Top-K cache JSONL for 1 MiB distillation.
+    #[arg(long)]
+    pub teacher_cache: Option<PathBuf>,
+    /// Execution compute target (`auto`, `local`, `colt[:GPU]`, `ssh:<host>[:<dir>]`, or
+    /// `worker:<http-url>`). `auto` runs locally when VRAM fits and offloads seamlessly otherwise.
+    #[arg(long, default_value = "auto")]
+    pub compute: String,
     /// Print auto-detected dataset type and hyperparameter plan without loading GPU weights.
     #[arg(long)]
     pub dry_run: bool,

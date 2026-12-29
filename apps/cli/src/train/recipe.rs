@@ -125,6 +125,22 @@ pub(super) fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
             save_every_steps: recipe.train.save_every_steps,
             push_to_hub: recipe.train.push_to_hub,
             private: recipe.train.private,
+            deployment: if recipe.precision.qat.is_some() {
+                "edge_q4".to_owned()
+            } else {
+                "cloud_bf16".to_owned()
+            },
+            teacher: recipe
+                .teacher
+                .as_ref()
+                .filter(|t| !t.offline_cache)
+                .map(|t| t.source.clone()),
+            teacher_cache: recipe
+                .teacher
+                .as_ref()
+                .filter(|t| t.offline_cache)
+                .map(|t| PathBuf::from(&t.source)),
+            compute: "auto".to_owned(),
             dry_run: args.dry_run,
             seed: recipe.train.seed,
         }),

@@ -17,12 +17,17 @@
 #![deny(unsafe_code)]
 
 pub mod alignment;
+pub mod artifact;
+pub mod backbone_dispatch;
 pub mod backbone_registry;
 pub mod checkpoint;
 pub mod composable;
+pub mod compute;
 pub mod config;
 pub mod data;
+pub mod decision;
 mod decoder;
+pub mod diagnostics;
 pub mod dus;
 pub mod error;
 pub mod eval;
@@ -49,10 +54,23 @@ pub mod sampler;
 pub mod telemetry;
 pub mod template;
 pub mod tok_cache;
+pub mod trace_import;
 
 pub use alignment::{
     DistillationConfig, PpoMetrics, RewardModel, bradley_terry_reward_loss, distillation_loss,
     kto_loss, orpo_loss, ppo_actor_critic_loss, simpo_loss,
+};
+pub use artifact::{
+    ARTIFACT_MANIFEST_FILE, ARTIFACT_SCHEMA_V1, ArtifactEvalSummary, ArtifactFileEntry,
+    ArtifactKind, ArtifactManifestV1, ArtifactProbe, ArtifactVerifyOptions, ArtifactVerifyReport,
+    SealArtifactParams, build_artifact_probe, canonical_probe_messages, compute_template_digests,
+    encode_text_with_tokenizer_file, read_artifact_manifest, seal_artifact_dir, sha256_hex_bytes,
+    sha256_hex_file, verify_artifact_dir,
+};
+pub use backbone_dispatch::{
+    DetectedBackboneSpec, MoeTrainBackbone, UnifiedBackboneTrainConfig, UnifiedBackboneTrainReport,
+    detect_backbone_spec_from_config_json, export_unified_backbone_artifact,
+    load_unified_backbone_weights, train_unified_backbone,
 };
 pub use backbone_registry::{
     BackboneCapabilities, BackboneFamily, BackboneRegistry, TrainableBackbone,
@@ -68,6 +86,10 @@ pub use composable::{
     SubspaceWeightGroup, SubspaceWeightTable, TeacherProvider, TeacherTopKBatch, VocabIndexMap,
     WeightedDpoLoss, glob_match,
 };
+pub use compute::{
+    ComputeTarget, ResolvedComputePlan, format_colt_metric_line, render_colt_queue_spec,
+    resolve_compute_target,
+};
 pub use config::{CausalLmConfig, CausalLmFamily, LayerAttnKind, LayerAttnSpec};
 pub use data::{
     CausalExample, ChatMessage, DatasetSamplePreview, DetectedDatasetKind, DpoExample,
@@ -75,6 +97,14 @@ pub use data::{
     load_grpo_dataset, load_grpo_jsonl, load_sft_dataset, load_sft_jsonl,
     load_sft_jsonl_with_template, pack_examples_by_token_budget, pack_indices_by_token_budget,
     preview_dataset_samples, tokenize_chat_messages,
+};
+pub use decision::{
+    ComputeAdvice, DeploymentTarget, RecommendedMethod, SmartTrainAdvisor,
+    SmartTrainRecommendation, SmartTrainRequest,
+};
+pub use diagnostics::{
+    DatasetHealthReport, HealthDiagnostic, HealthSeverity, StabilityAction, StabilityGuard,
+    audit_dataset_health,
 };
 pub use dus::{
     DusLayerSource, DusReport, DusSpec, apply_dus_to_safetensors, verify_dus_step0_identity,
@@ -164,3 +194,4 @@ pub use tok_cache::{
     compute_source_fingerprint, compute_tokenizer_fingerprint, default_tok_cache_dir,
     is_tok_safetensors_path, load_or_build_tokenized_dataset, pack_sft_dataset_from_model_dir,
 };
+pub use trace_import::{TraceImportConfig, TraceImportReport, import_production_traces};

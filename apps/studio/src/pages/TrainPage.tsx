@@ -15,6 +15,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { formatBytes } from "../runtimeApi";
 import { QuickTrainWizard } from "../components/QuickTrainWizard";
+import { SmartTrainAdvisorCard } from "../components/SmartTrainAdvisorCard";
 import {
   createTrainSession,
   deleteTrainSession,
@@ -502,6 +503,7 @@ export function TrainPage({
 
         {viewMode === "wizard" && (
           <div className="w-full min-w-0 space-y-5">
+            <SmartTrainAdvisorCard />
             <QuickTrainWizard
               onNotice={setNotice}
               onError={setError}

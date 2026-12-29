@@ -34,6 +34,7 @@ regex.workspace = true
 safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tensa-autograd.workspace = true
 tensa-core.workspace = true
 tensa-graph.workspace = true

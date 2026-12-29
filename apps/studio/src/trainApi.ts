@@ -614,3 +614,132 @@ export function subscribeTrainJobEvents(
     es.close();
   };
 }
+
+export interface SmartPlanResponse {
+  recommendation: {
+    method: string;
+    computeAdvice: "run_local" | "offload_cloud";
+    quant: string;
+    rank: number;
+    qatBits?: number;
+    optim8bit: boolean;
+    fp8: boolean;
+    epochs: number;
+    batchSize: number;
+    microBatch: number;
+    lr: number;
+    maxSeqLen: number;
+    estimatedPeakVramBytes: number;
+    estimatedSteps: number;
+    rationale: string;
+  };
+  computePlan: {
+    target: { kind: string; [key: string]: unknown };
+    rationale: string;
+    minVramGib: number;
+  };
+}
+
+export async function fetchSmartTrainPlan(payload: {
+  datasetKind?: "sft" | "dpo" | "grpo" | "asr" | "text_corpus";
+  numExamples: number;
+  p95SeqLen?: number;
+  modelParams?: number;
+  localVramGib?: number;
+  deployment?: "cloud_bf16" | "adapter" | "edge_q4" | "edge_q8";
+  hasOnlineTeacher?: boolean;
+  hasOfflineTeacherCache?: boolean;
+  supportsFp8?: boolean;
+  compute?: string;
+}): Promise<SmartPlanResponse> {
+  const resp = await fetch("/v1/train/plan", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as SmartPlanResponse;
+}
+
+export interface TraceImportResponse {
+  totalLines: number;
+  trainExamples: number;
+  evalExamples: number;
+  skippedMalformed: number;
+  filteredQuality: number;
+  rejectedSecrets: number;
+  deduplicated: number;
+  trainPath: string;
+  evalPath: string;
+}
+
+export async function importProductionTraces(payload: {
+  inputPath: string;
+  outDir: string;
+  config?: {
+    minRating?: number;
+    maxLatencyMs?: number;
+    evalFraction?: number;
+  };
+}): Promise<TraceImportResponse> {
+  const resp = await fetch("/v1/train/trace-import", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as TraceImportResponse;
+}
+
+export interface ArtifactVerifyResponse {
+  verified: boolean;
+  legacyCompat: boolean;
+  schema?: string;
+  kind?: string;
+  filesChecked: number;
+  probeVerified: boolean;
+  tokenizerVerified: boolean;
+  warnings?: string[];
+}
+
+export async function verifyTrainArtifact(payload: {
+  artifactDir: string;
+  modelDir?: string;
+  strict?: boolean;
+}): Promise<ArtifactVerifyResponse> {
+  const resp = await fetch("/v1/train/artifacts/verify", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as ArtifactVerifyResponse;
+}
+
+export async function fetchWorkerStatus(): Promise<{
+  workers: Array<{ workerId: string; vramGib: number; device: string; lastSeenUnixSecs: number }>;
+  tasks: Array<{
+    taskId: string;
+    method: string;
+    model: string;
+    status: string;
+    minVramGib: number;
+    leasedBy?: string;
+    step: number;
+  }>;
+}> {
+  const resp = await fetch("/v1/train/worker/status");
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as {
+    workers: Array<{ workerId: string; vramGib: number; device: string; lastSeenUnixSecs: number }>;
+    tasks: Array<{
+      taskId: string;
+      method: string;
+      model: string;
+      status: string;
+      minVramGib: number;
+      leasedBy?: string;
+      step: number;
+    }>;
+  };
+}

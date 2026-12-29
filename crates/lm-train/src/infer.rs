@@ -270,6 +270,25 @@ impl<B: Backend> CausalLmInferenceEngine<B> {
     #[allow(clippy::disallowed_methods, clippy::too_many_lines)]
     pub fn register_adapter(&mut self, name: &str, adapter_dir: &Path) -> Result<AdapterInfo> {
         validate_registry_name(name)?;
+        let expected_tokenizer_sha256 = self
+            .model
+            .source_dir()
+            .map(|d| d.join("tokenizer.json"))
+            .filter(|p| p.is_file())
+            .and_then(|p| crate::artifact::sha256_hex_file(&p).ok())
+            .map(|(sha, _)| sha);
+        let verify_report = crate::artifact::verify_artifact_dir(
+            adapter_dir,
+            &crate::artifact::ArtifactVerifyOptions {
+                strict: false,
+                expected_template: Some(self.model.chat_template().clone()),
+                expected_tokenizer_sha256,
+                expected_model_type: Some(self.model.config.model_type.clone()),
+            },
+        )?;
+        for w in &verify_report.warnings {
+            tracing::warn!(adapter = name, "{w}");
+        }
         let cfg_text = std::fs::read_to_string(adapter_dir.join("adapter_config.json"))?;
         let cfg_val: serde_json::Value = serde_json::from_str(&cfg_text)?;
         let rank_u64 = cfg_val
@@ -481,6 +500,18 @@ impl<B: Backend> CausalLmInferenceEngine<B> {
         cartridge_dir: &Path,
     ) -> Result<CartridgeInfo> {
         validate_registry_name(name)?;
+        let verify_report = crate::artifact::verify_artifact_dir(
+            cartridge_dir,
+            &crate::artifact::ArtifactVerifyOptions {
+                strict: false,
+                expected_template: Some(self.model.chat_template().clone()),
+                expected_tokenizer_sha256: None,
+                expected_model_type: Some(self.model.config.model_type.clone()),
+            },
+        )?;
+        for w in &verify_report.warnings {
+            tracing::warn!(cartridge = name, "{w}");
+        }
         let cfg_text = std::fs::read_to_string(cartridge_dir.join("cartridge_config.json"))?;
         let meta: serde_json::Value = serde_json::from_str(&cfg_text)?;
         let st_path = cartridge_dir.join("cartridge.safetensors");

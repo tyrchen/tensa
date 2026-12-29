@@ -96,7 +96,7 @@ impl CausalExample {
 }
 
 /// One chat turn in OpenAI `messages` JSONL format.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ChatMessage {
     /// Role (`"system"`, `"user"`, `"assistant"`).
     pub role: String,

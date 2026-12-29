@@ -1,0 +1,15 @@
+{
+  "name": "@tensa/sdk",
+  "version": "0.17.1",
+  "description": "Zero-dependency TypeScript SDK for Tensa single-GPU training, 7-primitive Trainer API, trace import, and tensa.artifact/1 verification.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/client.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

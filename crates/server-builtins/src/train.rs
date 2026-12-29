@@ -127,6 +127,7 @@ pub struct TrainSessionManager {
     sessions: Arc<DashMap<String, SessionHandle>>,
     jobs: Arc<DashMap<String, JobHandle>>,
     mounted: Arc<RwLock<Option<MountedAdapterSlot>>>,
+    worker_queue: Arc<crate::train_worker::TrainWorkerQueue>,
     /// Atomic capacity semaphore acquired *before* loading weights onto GPU, preventing concurrent
     /// `POST /v1/train/sessions` or `POST /v1/train/jobs` races from oversubscribing GPU VRAM.
     session_slots: Arc<Semaphore>,
@@ -148,6 +149,7 @@ impl TrainSessionManager {
             sessions: Arc::new(DashMap::new()),
             jobs: Arc::new(DashMap::new()),
             mounted: Arc::new(RwLock::new(None)),
+            worker_queue: Arc::new(crate::train_worker::TrainWorkerQueue::default()),
             session_slots: Arc::new(Semaphore::new(cap)),
         }
     }
@@ -156,6 +158,18 @@ impl TrainSessionManager {
     #[must_use]
     pub fn active_session_count(&self) -> usize {
         self.sessions.len()
+    }
+
+    /// Returns the model path associated with an active training session.
+    #[must_use]
+    pub fn session_model_path(&self, id: &str) -> Option<String> {
+        self.sessions.get(id).map(|e| e.value().model_path.clone())
+    }
+
+    /// Returns the shared pull-based single-GPU worker queue.
+    #[must_use]
+    pub fn worker_queue(&self) -> Arc<crate::train_worker::TrainWorkerQueue> {
+        Arc::clone(&self.worker_queue)
     }
 
     /// Closes all active training sessions and cancels any running jobs cleanly.
@@ -1959,6 +1973,47 @@ pub fn build_train_v1_router(state: TensaServerState) -> Router {
     Router::new()
         .route("/train/presets", get(list_train_presets))
         .route(
+            "/train/openapi.json",
+            get(crate::train_extras::get_train_openapi),
+        )
+        .route("/train/plan", post(crate::train_extras::post_train_plan))
+        .route(
+            "/train/trace-import",
+            post(crate::train_extras::post_trace_import),
+        )
+        .route(
+            "/train/artifacts/verify",
+            post(crate::train_extras::post_verify_artifact),
+        )
+        .route(
+            "/train/worker/register",
+            post(crate::train_worker::post_worker_register),
+        )
+        .route(
+            "/train/worker/enqueue",
+            post(crate::train_worker::post_worker_enqueue),
+        )
+        .route(
+            "/train/worker/lease",
+            post(crate::train_worker::post_worker_lease),
+        )
+        .route(
+            "/train/worker/heartbeat",
+            post(crate::train_worker::post_worker_heartbeat),
+        )
+        .route(
+            "/train/worker/park",
+            post(crate::train_worker::post_worker_park),
+        )
+        .route(
+            "/train/worker/complete",
+            post(crate::train_worker::post_worker_complete),
+        )
+        .route(
+            "/train/worker/status",
+            get(crate::train_worker::get_worker_status),
+        )
+        .route(
             "/train/universal/capabilities",
             get(crate::universal_train::get_universal_capabilities),
         )
@@ -1992,6 +2047,10 @@ pub fn build_train_v1_router(state: TensaServerState) -> Router {
             get(get_session).delete(delete_session),
         )
         .route("/train/sessions/{id}/events", get(session_events))
+        .route(
+            "/train/sessions/{id}/render",
+            post(crate::train_extras::post_session_render),
+        )
         .route("/train/sessions/{id}/forward", post(session_forward))
         .route(
             "/train/sessions/{id}/forward_backward",

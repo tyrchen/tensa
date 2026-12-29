@@ -7,6 +7,7 @@ mod args;
 mod auto;
 mod data_eval;
 mod decider;
+mod dispatch;
 mod distill;
 mod lm;
 mod merge;
@@ -26,6 +27,9 @@ pub use data_eval::{DataArgs, EvalArgs, run_data, run_eval};
 use decider::cosine_lr;
 #[cfg(feature = "decide")]
 use decider::{run_train_head, run_train_lora, run_train_rl};
+use dispatch::{
+    run_train_distill_cli, run_train_trace_import, run_train_verify_artifact, run_train_worker,
+};
 use distill::run_train_distill_v2;
 use lm::{run_train_dus, run_train_full, run_train_full_with_overrides, run_train_sft};
 use merge::run_train_merge;
@@ -58,6 +62,7 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
         TrainMode::Init(a) => run_train_init(a),
         TrainMode::Sft(a) => run_train_sft(a),
         TrainMode::Full(a) => run_train_full(a),
+        TrainMode::Distill(a) => run_train_distill_cli(a),
         TrainMode::Dus(a) => run_train_dus(a),
         TrainMode::Dpo(a) => run_train_dpo(a),
         TrainMode::Grpo(a) => run_train_grpo(a),
@@ -66,6 +71,9 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
         TrainMode::Merge(a) => run_train_merge(a),
         TrainMode::Asr(a) => run_train_asr(a),
         TrainMode::Runs(a) => run_train_runs(a),
+        TrainMode::TraceImport(a) => run_train_trace_import(a),
+        TrainMode::VerifyArtifact(a) => run_train_verify_artifact(a),
+        TrainMode::Worker(a) => run_train_worker(a),
         #[cfg(feature = "decide")]
         TrainMode::Decider(d) => match d.mode {
             DeciderTrainMode::Lora(a) => run_train_lora(a),

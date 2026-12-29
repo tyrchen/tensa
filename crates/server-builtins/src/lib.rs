@@ -51,6 +51,10 @@ pub mod serve;
 pub mod svg;
 #[cfg(feature = "train")]
 pub mod train;
+#[cfg(feature = "train")]
+pub mod train_extras;
+#[cfg(feature = "train")]
+pub mod train_worker;
 #[cfg(feature = "tts")]
 pub mod tts;
 #[cfg(feature = "train")]

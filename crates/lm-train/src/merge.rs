@@ -536,6 +536,34 @@ pub fn merge_peft_to_safetensors(
             }
         }
 
+        let model_type = std::fs::read_to_string(base_model_dir.join("config.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| {
+                v.get("model_type")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "causal_lm".to_owned());
+        let chat_template = crate::template::ChatTemplate::load_from_dir(&stage_dir);
+        let base_id = base_model_dir.display().to_string();
+        let tok_path = stage_dir.join("tokenizer.json");
+        let _ = crate::artifact::seal_artifact_dir(
+            &stage_dir,
+            &crate::artifact::SealArtifactParams {
+                kind: crate::artifact::ArtifactKind::MergedModel,
+                model_type: &model_type,
+                base_model_id: Some(&base_id),
+                base_model_revision: None,
+                chat_template: &chat_template,
+                tokenizer: None,
+                tokenizer_json_path: tok_path.is_file().then_some(tok_path.as_path()),
+                step: 0,
+                trainable_params: None,
+                eval_summary: None,
+            },
+        )?;
+
         atomic_replace_dir(&stage_dir, out_dir)?;
         Ok(MergeReport {
             shards_written: shards.len(),

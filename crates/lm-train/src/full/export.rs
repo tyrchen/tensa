@@ -392,7 +392,25 @@ impl<B: Backend> CausalFullTrainer<B> {
         }
         let serialized = safetensors::serialize(views, None)
             .map_err(|e| LmTrainError::InvalidInput(format!("safetensors serialize: {e}")))?;
-        write_atomic_dir(out_dir, &[("model.safetensors", &serialized)])
+        write_atomic_dir(out_dir, &[("model.safetensors", &serialized)])?;
+        let base_id = self.model.source_dir().map(|p| p.display().to_string());
+        let tok_path = self.model.source_dir().map(|p| p.join("tokenizer.json"));
+        let _ = crate::artifact::seal_artifact_dir(
+            out_dir,
+            &crate::artifact::SealArtifactParams {
+                kind: crate::artifact::ArtifactKind::FullWeights,
+                model_type: &self.model.config.model_type,
+                base_model_id: base_id.as_deref(),
+                base_model_revision: None,
+                chat_template: self.model.chat_template(),
+                tokenizer: Some(self.model.tokenizer()),
+                tokenizer_json_path: tok_path.as_deref(),
+                step: self.step,
+                trainable_params: Some(self.trainable_param_count() as u64),
+                eval_summary: None,
+            },
+        )?;
+        Ok(())
     }
 
     /// Exports all BF16 weights with automatic 4 GiB sharding (`model.safetensors.index.json`
@@ -478,6 +496,27 @@ impl<B: Backend> CausalFullTrainer<B> {
                     }
                 }
             }
+            let base_id = source_model_dir
+                .or_else(|| self.model.source_dir())
+                .map(|p| p.display().to_string());
+            let tok_path = source_model_dir
+                .or_else(|| self.model.source_dir())
+                .map(|p| p.join("tokenizer.json"));
+            let _ = crate::artifact::seal_artifact_dir(
+                stage,
+                &crate::artifact::SealArtifactParams {
+                    kind: crate::artifact::ArtifactKind::FullWeights,
+                    model_type: &self.model.config.model_type,
+                    base_model_id: base_id.as_deref(),
+                    base_model_revision: None,
+                    chat_template: self.model.chat_template(),
+                    tokenizer: Some(self.model.tokenizer()),
+                    tokenizer_json_path: tok_path.as_deref(),
+                    step: self.step,
+                    trainable_params: Some(self.trainable_param_count() as u64),
+                    eval_summary: None,
+                },
+            )?;
             Ok(())
         })?;
         Ok(shards_written)
@@ -666,6 +705,27 @@ impl<B: Backend> CausalFullTrainer<B> {
                     }
                 }
             }
+            let base_id = source_model_dir
+                .or_else(|| self.model.source_dir())
+                .map(|p| p.display().to_string());
+            let tok_path = source_model_dir
+                .or_else(|| self.model.source_dir())
+                .map(|p| p.join("tokenizer.json"));
+            let _ = crate::artifact::seal_artifact_dir(
+                stage,
+                &crate::artifact::SealArtifactParams {
+                    kind: crate::artifact::ArtifactKind::QuantizedQat,
+                    model_type: &self.model.config.model_type,
+                    base_model_id: base_id.as_deref(),
+                    base_model_revision: None,
+                    chat_template: self.model.chat_template(),
+                    tokenizer: Some(self.model.tokenizer()),
+                    tokenizer_json_path: tok_path.as_deref(),
+                    step: self.step,
+                    trainable_params: Some(self.trainable_param_count() as u64),
+                    eval_summary: None,
+                },
+            )?;
             Ok(())
         })?;
         Ok(quantized_modules)

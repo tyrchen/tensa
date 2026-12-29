@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tensa-sdk"
+version = "0.17.1"
+description = "Zero-PyTorch Python SDK for Tensa single-GPU training, 7-primitive interactive Trainer API, trace import, and tensa.artifact/1 verification."
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["tensa_sdk*"]

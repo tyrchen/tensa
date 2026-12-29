@@ -149,6 +149,24 @@ impl ChatTemplate {
         self.is_fallback
     }
 
+    /// Raw Jinja template source string.
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Configured BOS special token string (may be empty).
+    #[must_use]
+    pub fn bos_token(&self) -> &str {
+        &self.bos_token
+    }
+
+    /// Configured EOS special token string (may be empty).
+    #[must_use]
+    pub fn eos_token(&self) -> &str {
+        &self.eos_token
+    }
+
     /// Renders `messages` with `add_generation_prompt` using `minijinja` + Python compatibility.
     ///
     /// # Errors

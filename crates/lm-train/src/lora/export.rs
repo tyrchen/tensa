@@ -416,6 +416,8 @@ impl<B: Backend> CausalLoraTrainer<B> {
 
         let cfg_bytes = serde_json::to_vec_pretty(&adapter_cfg)?;
         let man_bytes = serde_json::to_vec_pretty(&manifest)?;
+        let base_model_ref = self.model.source_dir().map(|p| p.display().to_string());
+        let tok_json_path = self.model.source_dir().map(|p| p.join("tokenizer.json"));
         write_atomic_dir(
             out_dir,
             &[
@@ -423,7 +425,23 @@ impl<B: Backend> CausalLoraTrainer<B> {
                 ("adapter_config.json", &cfg_bytes),
                 ("manifest.json", &man_bytes),
             ],
-        )
+        )?;
+        let _ = crate::artifact::seal_artifact_dir(
+            out_dir,
+            &crate::artifact::SealArtifactParams {
+                kind: crate::artifact::ArtifactKind::PeftLora,
+                model_type: &self.model.config.model_type,
+                base_model_id: base_model_ref.as_deref(),
+                base_model_revision: None,
+                chat_template: self.model.chat_template(),
+                tokenizer: Some(self.model.tokenizer()),
+                tokenizer_json_path: tok_json_path.as_deref(),
+                step: self.step,
+                trainable_params: Some(self.trainable_param_count() as u64),
+                eval_summary: None,
+            },
+        )?;
+        Ok(())
     }
 
     /// Reads optional `(base_model, system_prompt)` metadata from an exported PEFT adapter
