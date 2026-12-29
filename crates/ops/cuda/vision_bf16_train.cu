@@ -4247,7 +4247,6 @@ TENSA_KERNEL_BOUNDS(128, 4) vbf16_conv2d_3x3_s1_nhwc_implicit_bwd_dw(
     const uint gid = lane >> 2;
     const uint tid4 = lane & 3u;
     const uint ldm_r16 = lane & 15u;
-    const uint ldm_c_sub = (lane >> 4) * 8u;
 
     // 16 spatial pixels x 64 oc cols (stride 72) + 16 spatial pixels x 64 ic cols (stride 72) = 4.6 KiB.
     __shared__ __align__(16) ushort sdY[16 * 72];

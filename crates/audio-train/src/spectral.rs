@@ -980,7 +980,7 @@ impl<B: Backend> GpuMultiResSpecLoss<B> {
                 sp,
             )?;
 
-            // Backprop d_ml @ mel_fb into d_mag, then spec_mag_bwd + stft_bwd
+            // Backprop d_ml @ mel_fb into d_mag, then fused spec_mag_bwd + stft_bwd + OLA acc
             audio.gemm_nn(
                 enc,
                 r.d_ml.view(),
@@ -992,35 +992,49 @@ impl<B: Backend> GpuMultiResSpecLoss<B> {
                 1.0,
                 1.0,
             )?;
-            audio.spec_mag_bwd(
-                enc,
-                r.sp_p.view(),
-                r.mg_p.view(),
-                r.d_mag.view(),
-                r.d_sp.view(),
-                mag_len,
-                0.0,
-            )?;
-            audio.stft_bwd(
-                enc,
-                r.d_sp.view(),
-                e.win.view(),
-                r.bwd_frames.view(),
-                r.d_wav.view(),
-                p,
-            )?;
+            if audio.has_fused_stft_bwd() {
+                audio.spec_mag_stft_bwd_acc(
+                    enc,
+                    r.sp_p.view(),
+                    r.mg_p.view(),
+                    r.d_mag.view(),
+                    e.win.view(),
+                    r.bwd_frames.view(),
+                    ws.d_wav.view(),
+                    p,
+                    idx > 0,
+                )?;
+            } else {
+                audio.spec_mag_bwd(
+                    enc,
+                    r.sp_p.view(),
+                    r.mg_p.view(),
+                    r.d_mag.view(),
+                    r.d_sp.view(),
+                    mag_len,
+                    0.0,
+                )?;
+                audio.stft_bwd(
+                    enc,
+                    r.d_sp.view(),
+                    e.win.view(),
+                    r.bwd_frames.view(),
+                    r.d_wav.view(),
+                    p,
+                )?;
 
-            // Accumulate into ws.d_wav (overwrite on idx == 0, add on idx > 0)
-            let acc_beta = if idx == 0 { 0.0 } else { 1.0 };
-            audio.axpby(
-                enc,
-                ws.d_wav.view(),
-                r.d_wav.view(),
-                ws.d_wav.view(),
-                tot_wav,
-                acc_beta,
-                1.0,
-            )?;
+                // Accumulate into ws.d_wav (overwrite on idx == 0, add on idx > 0)
+                let acc_beta = if idx == 0 { 0.0 } else { 1.0 };
+                audio.axpby(
+                    enc,
+                    ws.d_wav.view(),
+                    r.d_wav.view(),
+                    ws.d_wav.view(),
+                    tot_wav,
+                    acc_beta,
+                    1.0,
+                )?;
+            }
         }
         Ok(())
     }

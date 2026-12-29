@@ -145,6 +145,9 @@ pub(crate) struct ForwardScratch<B: Backend> {
     pub moe_bf16: B::Buffer,
     pub logits_bf16_buf: B::Buffer,
     pub logits_buf: B::Buffer,
+    pub argmax_p_vals: B::Buffer,
+    pub argmax_p_idxs: B::Buffer,
+    pub argmax_out_idx: B::Buffer,
 }
 
 impl<B: Backend> ForwardScratch<B> {
@@ -269,6 +272,11 @@ impl<B: Backend> ForwardScratch<B> {
                 .alloc_zeroed_buffer(checked_size(&[logit_elems, 2])?, Placement::Device)?,
             logits_buf: dev
                 .alloc_zeroed_buffer(checked_size(&[logit_elems, 4])?, Placement::Host)?,
+            argmax_p_vals: dev
+                .alloc_zeroed_buffer(tensa_ops::LM_HEAD_ARGMAX_MAX_TGS * 4, Placement::Device)?,
+            argmax_p_idxs: dev
+                .alloc_zeroed_buffer(tensa_ops::LM_HEAD_ARGMAX_MAX_TGS * 4, Placement::Device)?,
+            argmax_out_idx: dev.alloc_zeroed_buffer(4, Placement::Host)?,
         })
     }
 }

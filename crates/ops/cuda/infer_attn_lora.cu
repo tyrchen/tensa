@@ -220,9 +220,10 @@ static __device__ __forceinline__ void paged_gqa_attn_impl(
     float l_sum = 0.0f;
     float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 
+    const float scale_log2e = p.scale * 1.4426950408889634f;
     const uint* slots = slot_tables + static_cast<ulong>(m) * p.max_seq_stride;
     for (uint t = 0; t < seq_len; ++t) {
-        uint slot = slots[t];
+        uint slot = __ldg(slots + t);
         float part = 0.0f;
         float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
         if (active_lane) {
@@ -236,12 +237,12 @@ static __device__ __forceinline__ void paged_gqa_attn_impl(
             v2 = static_cast<float>(v_pool[kv_base + 2u]);
             v3 = static_cast<float>(v_pool[kv_base + 3u]);
         }
-        float score = simd_sum(part) * p.scale;
+        float score = simd_sum(part) * scale_log2e;
 
         float new_max = fmaxf(m_max, score);
-        float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - new_max);
-        float beta = expf(score - new_max);
-        l_sum = l_sum * alpha + beta;
+        float alpha = (m_max == -INFINITY) ? 0.0f : tensa_exp2f(m_max - new_max);
+        float beta = tensa_exp2f(score - new_max);
+        l_sum = fmaf(l_sum, alpha, beta);
         m_max = new_max;
 
         if (active_lane) {
@@ -299,6 +300,7 @@ static __device__ __forceinline__ void causal_gqa_attn_impl(
     ulong kv_stride = static_cast<ulong>(p.n_kv) * p.head_dim;
     ulong kv_head_off = static_cast<ulong>(kvh) * p.head_dim + d0;
 
+    const float scale_log2e = p.scale * 1.4426950408889634f;
     for (uint t = sg; t < seq_len; t += 4u) {
         float part = 0.0f;
         float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
@@ -313,12 +315,12 @@ static __device__ __forceinline__ void causal_gqa_attn_impl(
             v2 = static_cast<float>(v_pool[kv_base + 2u]);
             v3 = static_cast<float>(v_pool[kv_base + 3u]);
         }
-        float score = simd_sum(part) * p.scale;
+        float score = simd_sum(part) * scale_log2e;
 
         float new_max = fmaxf(m_max, score);
-        float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - new_max);
-        float beta = expf(score - new_max);
-        l_sum = l_sum * alpha + beta;
+        float alpha = (m_max == -INFINITY) ? 0.0f : tensa_exp2f(m_max - new_max);
+        float beta = tensa_exp2f(score - new_max);
+        l_sum = fmaf(l_sum, alpha, beta);
         m_max = new_max;
 
         if (active_lane) {
@@ -342,10 +344,10 @@ static __device__ __forceinline__ void causal_gqa_attn_impl(
 
     if (sg == 0u && active_lane) {
         float g_max = fmaxf(fmaxf(sg_m[0], sg_m[1]), fmaxf(sg_m[2], sg_m[3]));
-        float w0 = (sg_m[0] == -INFINITY) ? 0.0f : expf(sg_m[0] - g_max);
-        float w1 = (sg_m[1] == -INFINITY) ? 0.0f : expf(sg_m[1] - g_max);
-        float w2 = (sg_m[2] == -INFINITY) ? 0.0f : expf(sg_m[2] - g_max);
-        float w3 = (sg_m[3] == -INFINITY) ? 0.0f : expf(sg_m[3] - g_max);
+        float w0 = (sg_m[0] == -INFINITY) ? 0.0f : tensa_exp2f(sg_m[0] - g_max);
+        float w1 = (sg_m[1] == -INFINITY) ? 0.0f : tensa_exp2f(sg_m[1] - g_max);
+        float w2 = (sg_m[2] == -INFINITY) ? 0.0f : tensa_exp2f(sg_m[2] - g_max);
+        float w3 = (sg_m[3] == -INFINITY) ? 0.0f : tensa_exp2f(sg_m[3] - g_max);
         float g_l = w0 * sg_l[0] + w1 * sg_l[1] + w2 * sg_l[2] + w3 * sg_l[3];
         float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
 

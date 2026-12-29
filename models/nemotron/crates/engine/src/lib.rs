@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 #![warn(rust_2024_compatibility, missing_docs, missing_debug_implementations)]
 
+pub mod batch_decode;
+pub mod batch_prefill;
 pub mod cache;
 pub mod channel;
 pub mod chat;
@@ -24,11 +26,15 @@ pub mod weights_io;
 pub mod weights_mlx;
 pub mod weights_nvfp4;
 
+pub use batch_decode::{MAX_BATCH_DECODE, PendingBatchDecode};
 pub use cache::{AttnLayerCache, MambaLayerState, NemotronCache, NemotronKvPrecision};
 pub use channel::{
     FinishReason, NemotronChannelParser, NgramLoopBreaker, StopSequenceFilter, StreamDelta,
 };
-pub use chat::{GenerationOptions, GenerationResult, NemotronChatModel};
+pub use chat::{
+    GenerationOptions, GenerationResult, IncrementalDecoder, NemotronChatModel,
+    NemotronPromptEncoder,
+};
 pub use config::{
     AttnSlotIdx, BlockType, LayerIdx, LayerSlot, MambaSlotIdx, MlpSlotIdx, MlxQuantConfig,
     MoeSlotIdx, NemotronConfig, NemotronSchedule,

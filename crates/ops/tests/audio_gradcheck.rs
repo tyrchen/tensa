@@ -348,12 +348,14 @@ fn test_conv1d_dw_im2col_2d_and_gemm_adjoints() {
     let ip_c = dot(&c_out, &gdc);
     let ip_a = dot(&ga, &da) + dot(&gbias, &dbi);
     let ip_b = dot(&gb, &db_w) + dot(&gbias, &dbi);
+    // SM80+ CUDA enables TF32 Tensor Cores by default (~10-bit mantissa, rel err ~2e-4).
+    let gemm_tol = if cfg!(feature = "cuda") { 5e-4 } else { 1e-4 };
     assert!(
-        (ip_c - ip_a).abs() / ip_c.abs().max(1.0) < 1e-4,
+        (ip_c - ip_a).abs() / ip_c.abs().max(1.0) < gemm_tol,
         "GEMM dA mismatch: {ip_c} vs {ip_a}"
     );
     assert!(
-        (ip_c - ip_b).abs() / ip_c.abs().max(1.0) < 1e-4,
+        (ip_c - ip_b).abs() / ip_c.abs().max(1.0) < gemm_tol,
         "GEMM dB mismatch: {ip_c} vs {ip_b}"
     );
     println!("PASS Conv1d-DW / im2col_1d / im2col_2d / GEMM NT+NN+TN adjoints");

@@ -248,7 +248,8 @@ struct RawNemotronConfig {
     model_type: Option<String>,
     vocab_size: usize,
     hidden_size: usize,
-    num_hidden_layers: usize,
+    #[serde(default)]
+    num_hidden_layers: Option<usize>,
     num_attention_heads: usize,
     num_key_value_heads: usize,
     #[serde(default)]
@@ -535,10 +536,21 @@ impl NemotronConfig {
             )));
         }
 
+        let inferred_layers = raw
+            .num_hidden_layers
+            .or_else(|| raw.layers_block_type.as_ref().map(Vec::len))
+            .or_else(|| raw.hybrid_override_pattern.as_ref().map(|s| s.trim().len()))
+            .ok_or_else(|| {
+                NemotronError::InvalidConfig(
+                    "missing `num_hidden_layers` (and neither `hybrid_override_pattern` nor \
+                     `layers_block_type` provided)"
+                        .to_owned(),
+                )
+            })?;
         let block_types = resolve_block_types(
             raw.hybrid_override_pattern.as_deref(),
             raw.layers_block_type.as_deref(),
-            raw.num_hidden_layers,
+            inferred_layers,
         )?;
 
         let head_dim = match raw.head_dim {
@@ -584,7 +596,7 @@ impl NemotronConfig {
         let cfg = Self {
             vocab_size: raw.vocab_size,
             hidden_size: raw.hidden_size,
-            num_hidden_layers: raw.num_hidden_layers,
+            num_hidden_layers: inferred_layers,
             num_attention_heads: raw.num_attention_heads,
             num_key_value_heads: raw.num_key_value_heads,
             head_dim,

@@ -348,9 +348,56 @@ __device__ __forceinline__ void audio_tg_fft_inplace(
         __syncthreads();
     }
 
-    // Remaining stages (`s > 5`, or `s >= 1` for tiny `n < 32`).
+    // Remaining stages (`s >= 6`): Radix-4 butterflies halve `__syncthreads()` count,
+    // with a final Radix-2 pass when `(log2_n - 5)` is odd (`clade:DES-539` §5).
+    uint s = (n >= 32u ? 6u : 1u);
+    const uint qtr_n = n >> 2;
+    while (s + 1u <= log2_n) {
+        const uint shift = s - 1u;
+        const uint quarter_m = 1u << shift;
+        const uint mask = quarter_m - 1u;
+        const float theta4 = sign * (6.2831853071795864769f / static_cast<float>(quarter_m << 2));
+        for (uint k = tid; k < qtr_n; k += tg_size) {
+            const uint blk = k >> shift;
+            const uint j = k & mask;
+            const uint i0 = (blk << (s + 1u)) + j;
+            const uint i1 = i0 + quarter_m;
+            const uint i2 = i1 + quarter_m;
+            const uint i3 = i2 + quarter_m;
+            const float a0r = re[i0], a0i = im[i0];
+            const float a1r = re[i1], a1i = im[i1];
+            const float a2r = re[i2], a2i = im[i2];
+            const float a3r = re[i3], a3i = im[i3];
+            float w1i, w1r;
+            __sincosf(theta4 * static_cast<float>(j), &w1i, &w1r);
+            const float w2r = fmaf(w1r, w1r, -w1i * w1i);
+            const float w2i = 2.0f * w1r * w1i;
+            // Stage `s` butterflies (twiddle w2 on odd lanes i1, i3):
+            const float t1r = fmaf(a1r, w2r, -a1i * w2i);
+            const float t1i = fmaf(a1r, w2i, a1i * w2r);
+            const float t3r = fmaf(a3r, w2r, -a3i * w2i);
+            const float t3i = fmaf(a3r, w2i, a3i * w2r);
+            const float b0r = a0r + t1r, b0i = a0i + t1i;
+            const float b1r = a0r - t1r, b1i = a0i - t1i;
+            const float b2r = a2r + t3r, b2i = a2i + t3i;
+            const float b3r = a2r - t3r, b3i = a2i - t3i;
+            // Stage `s+1` butterflies: (b0, b2) with w1, (b1, b3) with w1 * (sign * i).
+            const float u2r = fmaf(b2r, w1r, -b2i * w1i);
+            const float u2i = fmaf(b2r, w1i, b2i * w1r);
+            const float w1s_r = -sign * w1i;
+            const float w1s_i = sign * w1r;
+            const float u3r = fmaf(b3r, w1s_r, -b3i * w1s_i);
+            const float u3i = fmaf(b3r, w1s_i, b3i * w1s_r);
+            re[i0] = b0r + u2r; im[i0] = b0i + u2i;
+            re[i2] = b0r - u2r; im[i2] = b0i - u2i;
+            re[i1] = b1r + u3r; im[i1] = b1i + u3i;
+            re[i3] = b1r - u3r; im[i3] = b1i - u3i;
+        }
+        __syncthreads();
+        s += 2u;
+    }
     const uint half_n = n >> 1;
-    for (uint s = (n >= 32u ? 6u : 1u); s <= log2_n; ++s) {
+    for (; s <= log2_n; ++s) {
         const uint shift = s - 1u;
         const uint half_m = 1u << shift;
         const uint mask = half_m - 1u;
@@ -1705,13 +1752,13 @@ extern "C" __global__ void audio_spec_stats_p1_f32(
     uint stride = 64 * 256, idx0 = bid * 256 + tid;
     float lmag = 0.0f, dsq = 0.0f, gsq = 0.0f, lmel = 0.0f;
     for (uint i = idx0; i < p.mag_len; i += stride) {
-        float mp = mg_p[i], mg = mg_g[i], d = mp - mg;
+        float mp = __ldg(mg_p + i), mg = __ldg(mg_g + i), d = mp - mg;
         dsq = fmaf(d, d, dsq); gsq = fmaf(mg, mg, gsq);
-        lmag += fabsf(logf(fmaxf(mp, 1e-4f)) - logf(fmaxf(mg, 1e-4f)));
+        lmag += fabsf(__logf(fmaxf(mp, 1e-4f)) - __logf(fmaxf(mg, 1e-4f)));
     }
     float mel_min = (p.mel_min > 0.0f) ? p.mel_min : 1e-5f;
     for (uint i = idx0; i < p.mel_len; i += stride) {
-        lmel += fabsf(logf(fmaxf(ml_p[i], mel_min)) - logf(fmaxf(ml_g[i], mel_min)));
+        lmel += fabsf(__logf(fmaxf(__ldg(ml_p + i), mel_min)) - __logf(fmaxf(__ldg(ml_g + i), mel_min)));
     }
     lmag = audio_warp_sum(lmag); dsq = audio_warp_sum(dsq); gsq = audio_warp_sum(gsq); lmel = audio_warp_sum(lmel);
     __shared__ float s0[8], s1[8], s2[8], s3[8];
@@ -3326,4 +3373,577 @@ extern "C" __global__ void audio_bias_leaky_relu_nchw_chunk_f32(
     if (p.has_act != 0u) {
         act_nchw[idx] = (val >= 0.0f) ? val : (val * p.act_slope);
     }
+}
+
+// ============================================================================
+// Blackwell SM120 Audio Training Accelerators (`clade:DES-539` #4 & #5)
+// 1. Multi-frame packed R2C STFT + Fused SpecMag-Bwd+STFT-Bwd + OLA Accumulate
+// 2. NHWC-resident WeightNorm + float4 im2col/col2im for cuBLASLt TF32 Conv2d
+// ============================================================================
+
+struct WeightNormNhwcParams {
+    uint out_c;
+    uint c_in;
+    uint kh;
+    uint kw;
+    float eps;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+template <uint HALF_N, uint LOG2_HALF, uint FRAMES_PER_CTA, uint THREADS_PER_FRAME>
+__device__ __forceinline__ void audio_stft_fwd_mag_packed_impl(
+    const float* wav, const float* win, float* spec, float* mag, StftParams p
+) {
+    const uint local_f = threadIdx.x / THREADS_PER_FRAME;
+    const uint ltid = threadIdx.x - local_f * THREADS_PER_FRAME;
+    const uint f = blockIdx.x * FRAMES_PER_CTA + local_f;
+    const uint b = blockIdx.y;
+    const bool active = (f < p.n_frames && b < p.batch);
+
+    __shared__ float re_all[FRAMES_PER_CTA][HALF_N];
+    __shared__ float im_all[FRAMES_PER_CTA][HALF_N];
+    float* re = re_all[local_f];
+    float* im = im_all[local_f];
+
+    if (active) {
+        const int start = (int)(f * p.hop) - (p.center != 0 ? (int)HALF_N : 0);
+        const unsigned long long wb = (unsigned long long)b * p.wav_len;
+        for (uint j = ltid; j < HALF_N; j += THREADS_PER_FRAME) {
+            const uint i0 = j << 1;
+            const uint i1 = i0 + 1u;
+            const int p0 = start + (int)i0;
+            const int p1 = start + (int)i1;
+            const float s0 = (p.center != 0) ? __ldg(wav + wb + (uint)audio_reflect_index(p0, (int)p.wav_len))
+                : ((p0 >= 0 && p0 < (int)p.wav_len) ? __ldg(wav + wb + (uint)p0) : 0.0f);
+            const float s1 = (p.center != 0) ? __ldg(wav + wb + (uint)audio_reflect_index(p1, (int)p.wav_len))
+                : ((p1 >= 0 && p1 < (int)p.wav_len) ? __ldg(wav + wb + (uint)p1) : 0.0f);
+            re[j] = s0 * __ldg(win + i0);
+            im[j] = s1 * __ldg(win + i1);
+        }
+    }
+    __syncthreads();
+
+    if (active) {
+        const uint rshift = 32u - LOG2_HALF;
+        for (uint i = ltid; i < HALF_N; i += THREADS_PER_FRAME) {
+            const uint j = __brev(i) >> rshift;
+            if (i < j) {
+                const float tr = re[i]; re[i] = re[j]; re[j] = tr;
+                const float ti = im[i]; im[i] = im[j]; im[j] = ti;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (active) {
+        const uint lane = ltid & 31u;
+        const uint lwarp = ltid >> 5;
+        constexpr uint N_LWARPS = THREADS_PER_FRAME >> 5;
+        constexpr uint TOTAL_CHUNKS = HALF_N >> 5;
+        for (uint chunk = lwarp; chunk < TOTAL_CHUNKS; chunk += N_LWARPS) {
+            const uint base = chunk << 5;
+            float xr = re[base + lane];
+            float xi = im[base + lane];
+#pragma unroll
+            for (uint s = 1u; s <= 5u; ++s) {
+                const uint half_m = 1u << (s - 1u);
+                const uint j = lane & (half_m - 1u);
+                const bool is_hi = (lane & half_m) != 0u;
+                const float or_ = __shfl_xor_sync(0xFFFFFFFFu, xr, half_m);
+                const float oi_ = __shfl_xor_sync(0xFFFFFFFFu, xi, half_m);
+                float ur = is_hi ? or_ : xr;
+                float ui = is_hi ? oi_ : xi;
+                float vr = is_hi ? xr : or_;
+                float vi = is_hi ? xi : oi_;
+                if (j != 0u) {
+                    const float ang = -(6.2831853071795864769f / static_cast<float>(half_m << 1)) * static_cast<float>(j);
+                    float wi, wr;
+                    __sincosf(ang, &wi, &wr);
+                    const float tr = fmaf(vr, wr, -vi * wi);
+                    const float ti = fmaf(vr, wi, vi * wr);
+                    vr = tr;
+                    vi = ti;
+                }
+                xr = is_hi ? (ur - vr) : (ur + vr);
+                xi = is_hi ? (ui - vi) : (ui + vi);
+            }
+            re[base + lane] = xr;
+            im[base + lane] = xi;
+        }
+    }
+    __syncthreads();
+
+    constexpr uint HALF_HALF = HALF_N >> 1;
+    for (uint s = 6u; s <= LOG2_HALF; ++s) {
+        if (active) {
+            const uint shift = s - 1u;
+            const uint half_m = 1u << shift;
+            const uint mask = half_m - 1u;
+            const float theta = -(6.2831853071795864769f / static_cast<float>(half_m << 1));
+            for (uint k = ltid; k < HALF_HALF; k += THREADS_PER_FRAME) {
+                const uint blk = k >> shift;
+                const uint j = k & mask;
+                const uint u = (blk << s) + j;
+                const uint v = u + half_m;
+                float wi, wr;
+                __sincosf(theta * static_cast<float>(j), &wi, &wr);
+                const float r_v = re[v], i_v = im[v];
+                const float vr = fmaf(r_v, wr, -i_v * wi);
+                const float vi = fmaf(r_v, wi, i_v * wr);
+                const float ur = re[u], ui = im[u];
+                re[u] = ur + vr; im[u] = ui + vi;
+                re[v] = ur - vr; im[v] = ui - vi;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (!active) return;
+    const unsigned long long mb = ((unsigned long long)b * p.n_frames + f) * p.n_freq, sb = mb * 2;
+    if (ltid == 0u) {
+        const float r0 = re[0], i0 = im[0];
+        const float x0 = r0 + i0;
+        const float xm = r0 - i0;
+        spec[sb + 0] = x0; spec[sb + 1] = 0.0f;
+        mag[mb + 0] = sqrtf(fmaf(x0, x0, 1e-7f));
+        spec[sb + HALF_N * 2] = xm; spec[sb + HALF_N * 2 + 1] = 0.0f;
+        mag[mb + HALF_N] = sqrtf(fmaf(xm, xm, 1e-7f));
+    }
+    constexpr uint QTR_N = HALF_N >> 1;
+    const float ang_step = -6.2831853071795864769f / static_cast<float>(HALF_N << 1);
+    for (uint k = ltid + 1u; k <= QTR_N; k += THREADS_PER_FRAME) {
+        const uint j = HALF_N - k;
+        const float zk_r = re[k], zk_i = im[k];
+        const float zj_r = re[j], zj_i = im[j];
+        const float er = 0.5f * (zk_r + zj_r);
+        const float ei = 0.5f * (zk_i - zj_i);
+        const float or_ = 0.5f * (zk_i + zj_i);
+        const float oi = -0.5f * (zk_r - zj_r);
+        float wi, wr;
+        __sincosf(ang_step * static_cast<float>(k), &wi, &wr);
+        const float wo_r = fmaf(or_, wr, -oi * wi);
+        const float wo_i = fmaf(or_, wi, oi * wr);
+        const float rk = er + wo_r, ik = ei + wo_i;
+        spec[sb + k * 2] = rk; spec[sb + k * 2 + 1] = ik;
+        mag[mb + k] = sqrtf(fmaf(rk, rk, fmaf(ik, ik, 1e-7f)));
+        if (j != k) {
+            const float rj = er - wo_r, ij = wo_i - ei;
+            spec[sb + j * 2] = rj; spec[sb + j * 2 + 1] = ij;
+            mag[mb + j] = sqrtf(fmaf(rj, rj, fmaf(ij, ij, 1e-7f)));
+        }
+    }
+}
+
+extern "C" __global__ void audio_stft_fwd_mag_256_f32(
+    TENSA_GRID_PARAM, const float* wav, const float* win, float* spec, float* mag, StftParams p
+) { audio_stft_fwd_mag_packed_impl<128u, 7u, 4u, 64u>(wav, win, spec, mag, p); }
+
+extern "C" __global__ void audio_stft_fwd_mag_512_f32(
+    TENSA_GRID_PARAM, const float* wav, const float* win, float* spec, float* mag, StftParams p
+) { audio_stft_fwd_mag_packed_impl<256u, 8u, 2u, 128u>(wav, win, spec, mag, p); }
+
+template <uint HALF_N, uint LOG2_HALF, uint FRAMES_PER_CTA, uint THREADS_PER_FRAME>
+__device__ __forceinline__ void audio_spec_mag_stft_bwd_packed_impl(
+    const float* spec, const float* mag, const float* d_mag, const float* win, float* frames, StftParams p
+) {
+    const uint local_f = threadIdx.x / THREADS_PER_FRAME;
+    const uint ltid = threadIdx.x - local_f * THREADS_PER_FRAME;
+    const uint f = blockIdx.x * FRAMES_PER_CTA + local_f;
+    const uint b = blockIdx.y;
+    const bool active = (f < p.n_frames && b < p.batch);
+
+    __shared__ float re_all[FRAMES_PER_CTA][HALF_N];
+    __shared__ float im_all[FRAMES_PER_CTA][HALF_N];
+    float* re = re_all[local_f];
+    float* im = im_all[local_f];
+
+    const unsigned long long m_base = ((unsigned long long)b * p.n_frames + f) * p.n_freq;
+    const unsigned long long s_base = m_base * 2;
+    const float ang_step = 6.2831853071795864769f / static_cast<float>(HALF_N << 1);
+    if (active) {
+        if (ltid == 0u) {
+            const float sc0 = __ldg(d_mag + m_base) / fmaxf(__ldg(mag + m_base), 1e-7f);
+            const float scm = __ldg(d_mag + m_base + HALF_N) / fmaxf(__ldg(mag + m_base + HALF_N), 1e-7f);
+            const float d0 = __ldg(spec + s_base) * sc0;
+            const float dm = __ldg(spec + s_base + HALF_N * 2) * scm;
+            re[0] = d0 + dm;
+            im[0] = d0 - dm;
+        }
+        for (uint k = ltid + 1u; k < HALF_N; k += THREADS_PER_FRAME) {
+            const uint j = HALF_N - k;
+            const float sck = 0.5f * __ldg(d_mag + m_base + k) / fmaxf(__ldg(mag + m_base + k), 1e-7f);
+            const float scj = 0.5f * __ldg(d_mag + m_base + j) / fmaxf(__ldg(mag + m_base + j), 1e-7f);
+            const float xk_r = __ldg(spec + s_base + k * 2) * sck;
+            const float xk_i = __ldg(spec + s_base + k * 2 + 1) * sck;
+            const float xj_r = __ldg(spec + s_base + j * 2) * scj;
+            const float xj_i = __ldg(spec + s_base + j * 2 + 1) * scj;
+            const float ar = xk_r + xj_r;
+            const float ai = xk_i - xj_i;
+            const float dr = xk_r - xj_r;
+            const float di = xk_i + xj_i;
+            float wi, wr;
+            __sincosf(ang_step * static_cast<float>(k), &wi, &wr);
+            const float br = fmaf(dr, wr, -di * wi);
+            const float bi = fmaf(dr, wi, di * wr);
+            re[k] = ar - bi;
+            im[k] = ai + br;
+        }
+    }
+    __syncthreads();
+
+    if (active) {
+        const uint rshift = 32u - LOG2_HALF;
+        for (uint i = ltid; i < HALF_N; i += THREADS_PER_FRAME) {
+            const uint j = __brev(i) >> rshift;
+            if (i < j) {
+                const float tr = re[i]; re[i] = re[j]; re[j] = tr;
+                const float ti = im[i]; im[i] = im[j]; im[j] = ti;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (active) {
+        const uint lane = ltid & 31u;
+        const uint lwarp = ltid >> 5;
+        constexpr uint N_LWARPS = THREADS_PER_FRAME >> 5;
+        constexpr uint TOTAL_CHUNKS = HALF_N >> 5;
+        for (uint chunk = lwarp; chunk < TOTAL_CHUNKS; chunk += N_LWARPS) {
+            const uint base = chunk << 5;
+            float xr = re[base + lane];
+            float xi = im[base + lane];
+#pragma unroll
+            for (uint s = 1u; s <= 5u; ++s) {
+                const uint half_m = 1u << (s - 1u);
+                const uint j = lane & (half_m - 1u);
+                const bool is_hi = (lane & half_m) != 0u;
+                const float or_ = __shfl_xor_sync(0xFFFFFFFFu, xr, half_m);
+                const float oi_ = __shfl_xor_sync(0xFFFFFFFFu, xi, half_m);
+                float ur = is_hi ? or_ : xr;
+                float ui = is_hi ? oi_ : xi;
+                float vr = is_hi ? xr : or_;
+                float vi = is_hi ? xi : oi_;
+                if (j != 0u) {
+                    const float ang = (6.2831853071795864769f / static_cast<float>(half_m << 1)) * static_cast<float>(j);
+                    float wi, wr;
+                    __sincosf(ang, &wi, &wr);
+                    const float tr = fmaf(vr, wr, -vi * wi);
+                    const float ti = fmaf(vr, wi, vi * wr);
+                    vr = tr;
+                    vi = ti;
+                }
+                xr = is_hi ? (ur - vr) : (ur + vr);
+                xi = is_hi ? (ui - vi) : (ui + vi);
+            }
+            re[base + lane] = xr;
+            im[base + lane] = xi;
+        }
+    }
+    __syncthreads();
+
+    constexpr uint HALF_HALF = HALF_N >> 1;
+    for (uint s = 6u; s <= LOG2_HALF; ++s) {
+        if (active) {
+            const uint shift = s - 1u;
+            const uint half_m = 1u << shift;
+            const uint mask = half_m - 1u;
+            const float theta = (6.2831853071795864769f / static_cast<float>(half_m << 1));
+            for (uint k = ltid; k < HALF_HALF; k += THREADS_PER_FRAME) {
+                const uint blk = k >> shift;
+                const uint j = k & mask;
+                const uint u = (blk << s) + j;
+                const uint v = u + half_m;
+                float wi, wr;
+                __sincosf(theta * static_cast<float>(j), &wi, &wr);
+                const float r_v = re[v], i_v = im[v];
+                const float vr = fmaf(r_v, wr, -i_v * wi);
+                const float vi = fmaf(r_v, wi, i_v * wr);
+                const float ur = re[u], ui = im[u];
+                re[u] = ur + vr; im[u] = ui + vi;
+                re[v] = ur - vr; im[v] = ui - vi;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (!active) return;
+    const unsigned long long f_base = ((unsigned long long)b * p.n_frames + f) * p.n_fft;
+    for (uint j = ltid; j < HALF_N; j += THREADS_PER_FRAME) {
+        const uint i0 = j << 1;
+        frames[f_base + i0] = re[j] * __ldg(win + i0);
+        frames[f_base + i0 + 1u] = im[j] * __ldg(win + i0 + 1u);
+    }
+}
+
+extern "C" __global__ void audio_spec_mag_stft_bwd_frames_256_f32(
+    TENSA_GRID_PARAM,
+    const float* spec, const float* mag, const float* d_mag, const float* win, float* frames, StftParams p
+) { audio_spec_mag_stft_bwd_packed_impl<128u, 7u, 4u, 64u>(spec, mag, d_mag, win, frames, p); }
+
+extern "C" __global__ void audio_spec_mag_stft_bwd_frames_512_f32(
+    TENSA_GRID_PARAM,
+    const float* spec, const float* mag, const float* d_mag, const float* win, float* frames, StftParams p
+) { audio_spec_mag_stft_bwd_packed_impl<256u, 8u, 2u, 128u>(spec, mag, d_mag, win, frames, p); }
+
+extern "C" __global__ void audio_spec_mag_stft_bwd_frames_f32(
+    TENSA_GRID_PARAM,
+    const float* spec, const float* mag, const float* d_mag, const float* win, float* frames, StftParams p
+) {
+    const uint f = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
+    if (f >= p.n_frames || b >= p.batch) return;
+    __shared__ float re[1024], im[1024];
+    const unsigned long long m_base = ((unsigned long long)b * p.n_frames + f) * p.n_freq;
+    const unsigned long long s_base = m_base * 2;
+    const uint half_n = p.n_fft >> 1;
+    const float ang_step = 6.2831853071795864769f / (float)p.n_fft;
+    if (tid == 0u) {
+        const float sc0 = __ldg(d_mag + m_base) / fmaxf(__ldg(mag + m_base), 1e-7f);
+        const float scm = __ldg(d_mag + m_base + half_n) / fmaxf(__ldg(mag + m_base + half_n), 1e-7f);
+        const float d0 = __ldg(spec + s_base) * sc0;
+        const float dm = __ldg(spec + s_base + half_n * 2) * scm;
+        re[0] = d0 + dm;
+        im[0] = d0 - dm;
+    }
+    for (uint k = tid + 1u; k < half_n; k += 256) {
+        const uint j = half_n - k;
+        const float sck = 0.5f * __ldg(d_mag + m_base + k) / fmaxf(__ldg(mag + m_base + k), 1e-7f);
+        const float scj = 0.5f * __ldg(d_mag + m_base + j) / fmaxf(__ldg(mag + m_base + j), 1e-7f);
+        const float xk_r = __ldg(spec + s_base + k * 2) * sck;
+        const float xk_i = __ldg(spec + s_base + k * 2 + 1) * sck;
+        const float xj_r = __ldg(spec + s_base + j * 2) * scj;
+        const float xj_i = __ldg(spec + s_base + j * 2 + 1) * scj;
+        const float ar = xk_r + xj_r;
+        const float ai = xk_i - xj_i;
+        const float dr = xk_r - xj_r;
+        const float di = xk_i + xj_i;
+        float wi, wr;
+        __sincosf(ang_step * (float)k, &wi, &wr);
+        const float br = fmaf(dr, wr, -di * wi);
+        const float bi = fmaf(dr, wi, di * wr);
+        re[k] = ar - bi;
+        im[k] = ai + br;
+    }
+    __syncthreads();
+    audio_tg_fft_inplace(re, im, half_n, p.log2_n - 1u, tid, 256, 1.0f);
+    const unsigned long long f_base = ((unsigned long long)b * p.n_frames + f) * p.n_fft;
+    for (uint j = tid; j < half_n; j += 256) {
+        const uint i0 = j << 1;
+        frames[f_base + i0] = re[j] * __ldg(win + i0);
+        frames[f_base + i0 + 1u] = im[j] * __ldg(win + i0 + 1u);
+    }
+}
+
+extern "C" __global__ void audio_ola_reflect_gather_add_f32(
+    TENSA_GRID_PARAM, const float* frames, float* d_wav, StftParams p
+) {
+    const uint n = blockIdx.x * blockDim.x + threadIdx.x, b = blockIdx.y;
+    if (n >= p.wav_len || b >= p.batch) return;
+    const int pad = (p.center != 0) ? (int)(p.n_fft / 2) : 0, L = (int)p.wav_len;
+    int cands[3]; int nc = 1; cands[0] = (int)n;
+    if (p.center != 0 && (int)n > 0 && (int)n <= pad) cands[nc++] = -(int)n;
+    if (p.center != 0 && (int)n < L - 1 && (L - 1 - (int)n) <= pad) cands[nc++] = 2 * L - 2 - (int)n;
+    float acc = 0.0f;
+    const unsigned long long b_base = (unsigned long long)b * p.n_frames * p.n_fft;
+    for (int ci = 0; ci < nc; ++ci) {
+        const int p_sh = cands[ci] + pad;
+        const int f_lo = (p_sh >= (int)p.n_fft) ? ((p_sh - (int)p.n_fft) / (int)p.hop + 1) : 0;
+        const int f_hi = min((int)p.n_frames - 1, p_sh / (int)p.hop);
+        for (int f = f_lo; f <= f_hi; ++f) {
+            const int off = p_sh - f * (int)p.hop;
+            if (off >= 0 && off < (int)p.n_fft) acc += __ldg(frames + b_base + (unsigned long long)f * p.n_fft + (uint)off);
+        }
+    }
+    d_wav[(unsigned long long)b * p.wav_len + n] += acc;
+}
+
+extern "C" __global__ void audio_weight_norm_fwd_nhwc_f32(
+    TENSA_GRID_PARAM, const float* v, const float* g, float* w_nhwc, WeightNormNhwcParams p
+) {
+    const uint o = blockIdx.x;
+    if (o >= p.out_c) return;
+    const uint tid = threadIdx.x;
+    const uint khw = p.kh * p.kw;
+    const uint fan_in = p.c_in * khw;
+    const unsigned long long base = (unsigned long long)o * fan_in;
+    float acc = 0.0f;
+    for (uint i = tid; i < fan_in; i += 128) {
+        const float x = __ldg(v + base + i);
+        acc = fmaf(x, x, acc);
+    }
+    acc = audio_warp_sum(acc);
+    __shared__ float s_w[4];
+    if ((tid & 31u) == 0u) s_w[tid >> 5] = acc;
+    __syncthreads();
+    const float norm = sqrtf(s_w[0] + s_w[1] + s_w[2] + s_w[3] + p.eps);
+    const float scale = __ldg(g + o) / norm;
+    for (uint i = tid; i < fan_in; i += 128) {
+        const uint c = i / khw;
+        const uint ks = i - c * khw;
+        w_nhwc[base + ks * p.c_in + c] = __ldg(v + base + i) * scale;
+    }
+}
+
+extern "C" __global__ void audio_weight_norm_bwd_nhwc_f32(
+    TENSA_GRID_PARAM,
+    const float* v, const float* g, const float* dw_nhwc, float* dv, float* dg, WeightNormNhwcParams p
+) {
+    const uint o = blockIdx.x;
+    if (o >= p.out_c) return;
+    const uint tid = threadIdx.x;
+    const uint khw = p.kh * p.kw;
+    const uint fan_in = p.c_in * khw;
+    const unsigned long long base = (unsigned long long)o * fan_in;
+    float n2 = 0.0f, dot_vdw = 0.0f;
+    for (uint i = tid; i < fan_in; i += 128) {
+        const uint c = i / khw;
+        const uint ks = i - c * khw;
+        const float xv = __ldg(v + base + i);
+        const float dw = __ldg(dw_nhwc + base + ks * p.c_in + c);
+        n2 = fmaf(xv, xv, n2);
+        dot_vdw = fmaf(xv, dw, dot_vdw);
+    }
+    n2 = audio_warp_sum(n2);
+    dot_vdw = audio_warp_sum(dot_vdw);
+    __shared__ float sn[4], sd[4];
+    if ((tid & 31u) == 0u) { sn[tid >> 5] = n2; sd[tid >> 5] = dot_vdw; }
+    __syncthreads();
+    const float norm_sq = sn[0] + sn[1] + sn[2] + sn[3] + p.eps;
+    const float dot_tot = sd[0] + sd[1] + sd[2] + sd[3];
+    const float inv_norm = rsqrtf(norm_sq);
+    const float go = __ldg(g + o);
+    const float coef_v = (go * dot_tot) * (inv_norm / norm_sq);
+    const float coef_dw = go * inv_norm;
+    if (tid == 0u) dg[o] = dot_tot * inv_norm;
+    for (uint i = tid; i < fan_in; i += 128) {
+        const uint c = i / khw;
+        const uint ks = i - c * khw;
+        const float xv = __ldg(v + base + i);
+        const float dw = __ldg(dw_nhwc + base + ks * p.c_in + c);
+        dv[base + i] = fmaf(dw, coef_dw, -xv * coef_v);
+    }
+}
+
+extern "C" __global__ void audio_im2col_2d_nhwc_f32(
+    TENSA_GRID_PARAM, const float* x_nhwc, float* col, Im2Col2dParams p
+) {
+    const uint khw = p.kh * p.kw;
+    const uint fan_in = khw * p.c_in;
+    const uint m_tot = p.batch * p.h_out * p.w_out;
+    const uint idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if ((p.c_in & 3u) == 0u) {
+        const uint fan4 = fan_in >> 2;
+        const uint c4 = p.c_in >> 2;
+        const unsigned long long total4 = (unsigned long long)m_tot * fan4;
+        if ((unsigned long long)idx >= total4) return;
+        const uint m = idx / fan4;
+        const uint k4 = idx - m * fan4;
+        const uint ks = k4 / c4;
+        const uint ch4 = k4 - ks * c4;
+        const uint r = ks / p.kw;
+        const uint s = ks - r * p.kw;
+        const uint hw_out = p.h_out * p.w_out;
+        const uint b = m / hw_out;
+        const uint rem = m - b * hw_out;
+        const uint ho = rem / p.w_out;
+        const uint wo = rem - ho * p.w_out;
+        const int hi = (int)(ho * p.sh + r) - (int)p.ph;
+        const int wi = (int)(wo * p.sw + s) - (int)p.pw;
+        float4 val = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (hi >= 0 && hi < (int)p.h_in && wi >= 0 && wi < (int)p.w_in) {
+            const unsigned long long x_off = ((((unsigned long long)b * p.h_in + (uint)hi) * p.w_in + (uint)wi) * c4 + ch4);
+            val = __ldg(reinterpret_cast<const float4*>(x_nhwc) + x_off);
+        }
+        reinterpret_cast<float4*>(col)[idx] = val;
+        return;
+    }
+    const unsigned long long total = (unsigned long long)m_tot * fan_in;
+    if ((unsigned long long)idx >= total) return;
+    const uint m = idx / fan_in;
+    const uint k = idx - m * fan_in;
+    const uint ks = k / p.c_in;
+    const uint c = k - ks * p.c_in;
+    const uint r = ks / p.kw;
+    const uint s = ks - r * p.kw;
+    const uint hw_out = p.h_out * p.w_out;
+    const uint b = m / hw_out;
+    const uint rem = m - b * hw_out;
+    const uint ho = rem / p.w_out;
+    const uint wo = rem - ho * p.w_out;
+    const int hi = (int)(ho * p.sh + r) - (int)p.ph;
+    const int wi = (int)(wo * p.sw + s) - (int)p.pw;
+    float val = 0.0f;
+    if (hi >= 0 && hi < (int)p.h_in && wi >= 0 && wi < (int)p.w_in) {
+        const unsigned long long x_off = ((((unsigned long long)b * p.h_in + (uint)hi) * p.w_in + (uint)wi) * p.c_in + c);
+        val = __ldg(x_nhwc + x_off);
+    }
+    col[idx] = val;
+}
+
+extern "C" __global__ void audio_col2im_2d_nhwc_f32(
+    TENSA_GRID_PARAM, const float* d_col, float* dx_nhwc, Im2Col2dParams p
+) {
+    const uint khw = p.kh * p.kw;
+    const uint fan_in = khw * p.c_in;
+    const uint idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint hw_in = p.h_in * p.w_in;
+    const uint hw_out = p.h_out * p.w_out;
+    if ((p.c_in & 3u) == 0u) {
+        const uint c4 = p.c_in >> 2;
+        const uint fan4 = fan_in >> 2;
+        const unsigned long long total4 = (unsigned long long)p.batch * hw_in * c4;
+        if ((unsigned long long)idx >= total4) return;
+        const uint pix = idx / c4;
+        const uint ch4 = idx - pix * c4;
+        const uint b = pix / hw_in;
+        const uint rem = pix - b * hw_in;
+        const uint hi = rem / p.w_in;
+        const uint wi = rem - hi * p.w_in;
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4* col4 = reinterpret_cast<const float4*>(d_col);
+        for (uint r = 0u; r < p.kh; ++r) {
+            const int num_h = (int)(hi + p.ph) - (int)r;
+            if (num_h < 0 || (num_h % (int)p.sh) != 0) continue;
+            const uint ho = (uint)(num_h / (int)p.sh);
+            if (ho >= p.h_out) continue;
+            for (uint s = 0u; s < p.kw; ++s) {
+                const int num_w = (int)(wi + p.pw) - (int)s;
+                if (num_w < 0 || (num_w % (int)p.sw) != 0) continue;
+                const uint wo = (uint)(num_w / (int)p.sw);
+                if (wo >= p.w_out) continue;
+                const unsigned long long m = ((unsigned long long)b * hw_out + ho * p.w_out + wo);
+                const unsigned long long k4 = (unsigned long long)(r * p.kw + s) * c4 + ch4;
+                const float4 v = __ldg(col4 + m * fan4 + k4);
+                acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+            }
+        }
+        reinterpret_cast<float4*>(dx_nhwc)[idx] = acc;
+        return;
+    }
+    const unsigned long long total = (unsigned long long)p.batch * hw_in * p.c_in;
+    if ((unsigned long long)idx >= total) return;
+    const uint pix = idx / p.c_in;
+    const uint c = idx - pix * p.c_in;
+    const uint b = pix / hw_in;
+    const uint rem = pix - b * hw_in;
+    const uint hi = rem / p.w_in;
+    const uint wi = rem - hi * p.w_in;
+    float acc = 0.0f;
+    for (uint r = 0u; r < p.kh; ++r) {
+        const int num_h = (int)(hi + p.ph) - (int)r;
+        if (num_h < 0 || (num_h % (int)p.sh) != 0) continue;
+        const uint ho = (uint)(num_h / (int)p.sh);
+        if (ho >= p.h_out) continue;
+        for (uint s = 0u; s < p.kw; ++s) {
+            const int num_w = (int)(wi + p.pw) - (int)s;
+            if (num_w < 0 || (num_w % (int)p.sw) != 0) continue;
+            const uint wo = (uint)(num_w / (int)p.sw);
+            if (wo >= p.w_out) continue;
+            const unsigned long long m = ((unsigned long long)b * hw_out + ho * p.w_out + wo);
+            const unsigned long long k = (unsigned long long)(r * p.kw + s) * p.c_in + c;
+            acc += __ldg(d_col + m * fan_in + k);
+        }
+    }
+    dx_nhwc[idx] = acc;
 }

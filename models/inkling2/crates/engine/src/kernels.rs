@@ -195,6 +195,7 @@ pub struct Inkling2Kernels<B: Backend> {
     f32_to_bf16: B::Kernel,
     copy_f32: B::Kernel,
     mtp_kernels: Inkling2MtpKernels<B>,
+    quant_ops: Option<tensa_ops::SharedQuantOps<B>>,
     dummy_buf: B::Buffer,
 }
 
@@ -287,6 +288,8 @@ impl<B: Backend> Inkling2Kernels<B> {
             f32_to_bf16: lib.kernel("inkling2_f32_to_bf16")?,
             copy_f32: lib.kernel("inkling2_copy_f32")?,
             mtp_kernels: Inkling2MtpKernels::from_library(dev, lib)?,
+            quant_ops: shared_lib
+                .and_then(|s| tensa_ops::SharedQuantOps::from_library(dev, s).ok()),
             dummy_buf: dev.alloc_zeroed_buffer(64, Placement::Device)?,
         })
     }
@@ -295,6 +298,13 @@ impl<B: Backend> Inkling2Kernels<B> {
     #[inline]
     pub(crate) const fn mtp_kernels(&self) -> &Inkling2MtpKernels<B> {
         &self.mtp_kernels
+    }
+
+    /// Optional shared `tensa-ops` quantized/BF16 LM-head kernels (enables T=1 zero-copy GPU
+    /// argmax without materializing `[vocab]` FP32 logits, `clade:DES-541` #I7).
+    #[inline]
+    pub(crate) const fn quant_ops(&self) -> Option<&tensa_ops::SharedQuantOps<B>> {
+        self.quant_ops.as_ref()
     }
 
     /// Encodes normed token embedding lookup (`embed[id] -> RMSNorm -> bf16`).

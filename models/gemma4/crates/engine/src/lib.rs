@@ -19,7 +19,8 @@ pub use prompt::{
     prepare_completion_prompt, push_native_value, special_token_id,
 };
 pub use tensa_gemma4_backbone::{
-    BaseQuantMode, Gemma4Backbone, Gemma4Backend, Gemma4ModelConfig, LoadOptions,
+    BaseQuantMode, Gemma4Backbone, Gemma4Backend, Gemma4ModelConfig, KvCache, LoadOptions,
+    MAX_BATCH_DECODE, SamplingParams, TruncateOutcome,
 };
 pub use tensa_guidance::{CompiledGrammar, GuidanceError, ResponseFormat};
 

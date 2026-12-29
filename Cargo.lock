@@ -8893,6 +8893,7 @@ dependencies = [
  "tensa-autograd",
  "tensa-core",
  "tensa-cpu",
+ "tensa-cuda",
  "tensa-graph",
  "tensa-metal",
  "tensa-nn",

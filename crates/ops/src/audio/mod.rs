@@ -152,6 +152,16 @@ pub struct SharedAudioOps<B: Backend> {
     im2col_nchw_chunk: Option<B::Kernel>,
     col2im_nchw_chunk: Option<B::Kernel>,
     bias_leaky_relu_nchw_chunk: Option<B::Kernel>,
+    stft_fwd_mag_256: Option<B::Kernel>,
+    stft_fwd_mag_512: Option<B::Kernel>,
+    spec_mag_stft_bwd_frames: Option<B::Kernel>,
+    spec_mag_stft_bwd_frames_256: Option<B::Kernel>,
+    spec_mag_stft_bwd_frames_512: Option<B::Kernel>,
+    ola_reflect_gather_add: Option<B::Kernel>,
+    weight_norm_fwd_nhwc: Option<B::Kernel>,
+    weight_norm_bwd_nhwc: Option<B::Kernel>,
+    im2col_2d_nhwc: Option<B::Kernel>,
+    col2im_2d_nhwc: Option<B::Kernel>,
 }
 
 /// Optimal threadgroup width for R2C/C2R Four-Step STFT kernels (`128` for small `n_fft <= 256`
@@ -292,6 +302,16 @@ impl<B: Backend> SharedAudioOps<B> {
             im2col_nchw_chunk: lib.kernel("audio_im2col_nchw_chunk_f32").ok(),
             col2im_nchw_chunk: lib.kernel("audio_col2im_nchw_chunk_f32").ok(),
             bias_leaky_relu_nchw_chunk: lib.kernel("audio_bias_leaky_relu_nchw_chunk_f32").ok(),
+            stft_fwd_mag_256: lib.kernel("audio_stft_fwd_mag_256_f32").ok(),
+            stft_fwd_mag_512: lib.kernel("audio_stft_fwd_mag_512_f32").ok(),
+            spec_mag_stft_bwd_frames: lib.kernel("audio_spec_mag_stft_bwd_frames_f32").ok(),
+            spec_mag_stft_bwd_frames_256: lib.kernel("audio_spec_mag_stft_bwd_frames_256_f32").ok(),
+            spec_mag_stft_bwd_frames_512: lib.kernel("audio_spec_mag_stft_bwd_frames_512_f32").ok(),
+            ola_reflect_gather_add: lib.kernel("audio_ola_reflect_gather_add_f32").ok(),
+            weight_norm_fwd_nhwc: lib.kernel("audio_weight_norm_fwd_nhwc_f32").ok(),
+            weight_norm_bwd_nhwc: lib.kernel("audio_weight_norm_bwd_nhwc_f32").ok(),
+            im2col_2d_nhwc: lib.kernel("audio_im2col_2d_nhwc_f32").ok(),
+            col2im_2d_nhwc: lib.kernel("audio_col2im_2d_nhwc_f32").ok(),
         })
     }
 
@@ -299,6 +319,23 @@ impl<B: Backend> SharedAudioOps<B> {
     #[must_use]
     pub const fn has_nax_gemm(&self) -> bool {
         self.gemm_nt_nax.is_some() && self.gemm_nn_nax.is_some() && self.gemm_tn_nax.is_some()
+    }
+
+    /// Returns `true` when CUDA NHWC-resident Conv2d (`weight_norm_*_nhwc` +
+    /// `im2col/col2im_2d_nhwc` paired with `cuBLASLt` TF32 Tensor Core GEMMs) kernels are
+    /// available.
+    #[must_use]
+    pub const fn has_nhwc_conv2d(&self) -> bool {
+        self.weight_norm_fwd_nhwc.is_some()
+            && self.weight_norm_bwd_nhwc.is_some()
+            && self.im2col_2d_nhwc.is_some()
+            && self.col2im_2d_nhwc.is_some()
+    }
+
+    /// Returns `true` when fused `spec_mag_bwd + stft_bwd_frames` + accumulating OLA are available.
+    #[must_use]
+    pub const fn has_fused_stft_bwd(&self) -> bool {
+        self.spec_mag_stft_bwd_frames.is_some() && self.ola_reflect_gather_add.is_some()
     }
 }
 

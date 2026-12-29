@@ -483,8 +483,8 @@ fn test_should_keep_cuda_audio_train_kernels_with_grid_param_abi() {
         offset = sig_end;
     }
     assert_eq!(
-        kernel_count, 109,
-        "expected all 109 CUDA audio_train kernels to carry TENSA_GRID_PARAM"
+        kernel_count, 119,
+        "expected all 119 CUDA audio_train kernels to carry TENSA_GRID_PARAM"
     );
 }
 
@@ -809,6 +809,74 @@ fn test_rope_interleaved_grouped_conv1d_and_bf16_linear_parity() -> anyhow::Resu
                 );
             }
         }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn test_should_match_cpu_for_cuda_tc_sdpa_bshd_fwd_bwd_causal_and_gqa() -> Result<()> {
+    let cpu = Device::new(Arc::new(CpuContext::new()))?;
+    let cuda = Device::new(Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?))?;
+    for &(b, s_q, s_kv, h_q, h_kv, d, is_causal) in &[
+        (2usize, 137usize, 137usize, 4usize, 4usize, 64usize, false),
+        (2, 193, 193, 4, 4, 64, true),
+        (1, 131, 131, 8, 2, 128, true),
+        (2, 97, 113, 4, 4, 32, false),
+    ] {
+        assert!(
+            cuda.prim_ops().has_sdpa_bshd_tc(d),
+            "expected SM80+ TC SDPA kernel for d={d}"
+        );
+        let q_v: Vec<f32> = (0..(b * s_q * h_q * d))
+            .map(|i| ((i as f32) * 0.019).sin() * 0.5)
+            .collect();
+        let k_v: Vec<f32> = (0..(b * s_kv * h_kv * d))
+            .map(|i| ((i as f32) * 0.029).cos() * 0.5)
+            .collect();
+        let v_v: Vec<f32> = (0..(b * s_kv * h_kv * d))
+            .map(|i| ((i as f32) * 0.013).sin() * 0.5)
+            .collect();
+        let do_v: Vec<f32> = (0..(b * s_q * h_q * d))
+            .map(|i| ((i as f32) * 0.037).cos() * 0.4)
+            .collect();
+        let scale = 1.0_f32 / (d as f32).sqrt();
+
+        let cq = Tensor::from_slice_f32(&cpu, &q_v, [b, s_q, h_q, d])?.transpose(1, 2)?;
+        let ck = Tensor::from_slice_f32(&cpu, &k_v, [b, s_kv, h_kv, d])?.transpose(1, 2)?;
+        let cv = Tensor::from_slice_f32(&cpu, &v_v, [b, s_kv, h_kv, d])?.transpose(1, 2)?;
+        let cdo = Tensor::from_slice_f32(&cpu, &do_v, [b, s_q, h_q, d])?.transpose(1, 2)?;
+        let (co, clse) = Tensor::sdpa_fwd(&cq, &ck, &cv, is_causal, scale)?;
+        let (cdq, cdk, cdv) = Tensor::sdpa_bwd(&cq, &ck, &cv, &co, &cdo, &clse, is_causal, scale)?;
+        let ref_o = co.transpose(1, 2)?.contiguous()?.to_vec_f32()?;
+        let ref_dq = cdq.transpose(1, 2)?.contiguous()?.to_vec_f32()?;
+        let ref_dk = cdk.transpose(1, 2)?.contiguous()?.to_vec_f32()?;
+        let ref_dv = cdv.transpose(1, 2)?.contiguous()?.to_vec_f32()?;
+
+        let gq = Tensor::from_slice_f32(&cuda, &q_v, [b, s_q, h_q, d])?;
+        let gk = Tensor::from_slice_f32(&cuda, &k_v, [b, s_kv, h_kv, d])?;
+        let gv = Tensor::from_slice_f32(&cuda, &v_v, [b, s_kv, h_kv, d])?;
+        let gdo = Tensor::from_slice_f32(&cuda, &do_v, [b, s_q, h_q, d])?;
+        let (go, glse) = Tensor::sdpa_bshd_nax_fwd(&gq, &gk, &gv, is_causal, scale)?;
+        let (gdq, gdk, gdv) =
+            Tensor::sdpa_bshd_nax_bwd(&gq, &gk, &gv, &go, &gdo, &glse, is_causal, scale)?;
+
+        let check = |tag: &str, got: &[f32], want: &[f32]| -> Result<()> {
+            let max_err = got
+                .iter()
+                .zip(want.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_err < 2.5e-2,
+                "CUDA TC FA2 {tag} (d={d}, causal={is_causal}, gqa={h_q}/{h_kv}) max_err={max_err}"
+            );
+            Ok(())
+        };
+        check("out", &go.to_vec_f32()?, &ref_o)?;
+        check("dq", &gdq.to_vec_f32()?, &ref_dq)?;
+        check("dk", &gdk.to_vec_f32()?, &ref_dk)?;
+        check("dv", &gdv.to_vec_f32()?, &ref_dv)?;
     }
     Ok(())
 }

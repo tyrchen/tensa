@@ -23,7 +23,7 @@ use crate::{
     },
     config::NemotronConfig,
     error::{NemotronError, Result},
-    model::{NemotronEngine, PREFILL_CHUNK_SIZE},
+    model::NemotronEngine,
     ops::NemotronBackend,
     prefix_cache::{DEFAULT_PREFIX_CACHE_SLOTS, NemotronPrefixCache, PrefixCacheStats},
     sampler::{SamplingParams, TokenSampler},
@@ -94,7 +94,7 @@ pub struct GenerationResult {
 /// corruption across multi-byte CJK/Emoji BPE token boundaries while preserving leading-space
 /// context via a single clean anchor token.
 #[derive(Debug)]
-struct IncrementalDecoder {
+pub struct IncrementalDecoder {
     tokenizer: Arc<Tokenizer>,
     anchor: Option<u32>,
     anchor_text: String,
@@ -102,7 +102,9 @@ struct IncrementalDecoder {
 }
 
 impl IncrementalDecoder {
-    fn new(tokenizer: Arc<Tokenizer>) -> Self {
+    /// Creates a new incremental decoder backed by `tokenizer`.
+    #[must_use]
+    pub fn new(tokenizer: Arc<Tokenizer>) -> Self {
         Self {
             tokenizer,
             anchor: None,
@@ -122,7 +124,12 @@ impl IncrementalDecoder {
             .map_err(|e| NemotronError::Tokenizer(e.to_string()))
     }
 
-    fn push(&mut self, token: u32) -> Result<String> {
+    /// Appends one token ID and returns any newly completed valid UTF-8 string slice.
+    ///
+    /// # Errors
+    ///
+    /// Propagates tokenizer decode errors.
+    pub fn push(&mut self, token: u32) -> Result<String> {
         self.pending.push(token);
         let full = self.decode_window()?;
         if full.ends_with('\u{FFFD}') {
@@ -153,7 +160,12 @@ impl IncrementalDecoder {
         Ok(delta)
     }
 
-    fn flush(&mut self) -> Result<String> {
+    /// Flushes any trailing buffered tokens at end of generation.
+    ///
+    /// # Errors
+    ///
+    /// Propagates tokenizer decode errors.
+    pub fn flush(&mut self) -> Result<String> {
         if self.pending.is_empty() {
             return Ok(String::new());
         }
@@ -170,6 +182,74 @@ impl IncrementalDecoder {
     }
 }
 
+/// Pure-CPU shareable prompt encoder (`Tokenizer` + Jinja2 `NemotronChatTemplate`) that can run
+/// concurrently across HTTP workers without acquiring the GPU inference actor.
+#[derive(Debug, Clone)]
+pub struct NemotronPromptEncoder {
+    tokenizer: Arc<Tokenizer>,
+    template: NemotronChatTemplate,
+}
+
+impl NemotronPromptEncoder {
+    /// Renders `messages` + `tools` via the checkpoint's Jinja2 template and tokenizes the prompt.
+    ///
+    /// # Errors
+    ///
+    /// Propagates template rendering or tokenization errors.
+    pub fn encode_chat_prompt(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        opts: &GenerationOptions,
+    ) -> Result<Vec<u32>> {
+        let rendered = self.template.render(
+            messages,
+            tools,
+            TemplateRenderOptions {
+                enable_thinking: opts.enable_thinking,
+                truncate_history_thinking: opts.truncate_history_thinking,
+                add_generation_prompt: true,
+            },
+        )?;
+        let enc = self
+            .tokenizer
+            .encode(rendered, true)
+            .map_err(|e| NemotronError::Tokenizer(e.to_string()))?;
+        Ok(enc.get_ids().to_vec())
+    }
+
+    /// Tokenizes a raw completion text prompt.
+    ///
+    /// # Errors
+    ///
+    /// Propagates tokenization errors.
+    pub fn encode_text(&self, prompt: &str) -> Result<Vec<u32>> {
+        let enc = self
+            .tokenizer
+            .encode(prompt, true)
+            .map_err(|e| NemotronError::Tokenizer(e.to_string()))?;
+        Ok(enc.get_ids().to_vec())
+    }
+
+    /// Counts prompt tokens for a chat conversation.
+    ///
+    /// # Errors
+    ///
+    /// Propagates template rendering or tokenization errors.
+    pub fn count_chat_tokens(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        enable_thinking: bool,
+    ) -> Result<usize> {
+        let opts = GenerationOptions {
+            enable_thinking,
+            ..GenerationOptions::default()
+        };
+        Ok(self.encode_chat_prompt(messages, tools, &opts)?.len())
+    }
+}
+
 /// High-level `NemotronH` chat model bundling GPU engine, tokenizer, Jinja2 chat template,
 /// hybrid Mamba-2 + NoPE KV cache, bounded LRU prefix snapshot pool, and lifecycle state machine.
 #[derive(Debug)]
@@ -179,7 +259,7 @@ pub struct NemotronChatModel<B: Backend> {
     template: NemotronChatTemplate,
     cache: NemotronCache<B>,
     spec_stage: Option<SpeculativeMambaStage<B>>,
-    prefix_cache: NemotronPrefixCache,
+    prefix_cache: NemotronPrefixCache<B>,
     active_session: Option<NemotronSessionId>,
     session_state: SessionState,
     eos_token_ids: Vec<u32>,
@@ -339,6 +419,35 @@ impl<B: Backend> NemotronChatModel<B> {
     #[must_use]
     pub fn engine_and_cache_mut(&mut self) -> (&mut NemotronEngine<B>, &mut NemotronCache<B>) {
         (&mut self.engine, &mut self.cache)
+    }
+
+    /// Simultaneous mutable access to the GPU engine and bounded LRU prefix snapshot cache
+    /// (used by continuous-batching GPU actors managing multiple active [`NemotronCache`] slots).
+    #[must_use]
+    pub fn engine_and_prefix_cache_mut(
+        &mut self,
+    ) -> (&mut NemotronEngine<B>, &mut NemotronPrefixCache<B>) {
+        (&mut self.engine, &mut self.prefix_cache)
+    }
+
+    /// Allocates an additional independent hybrid cache matching this model's configured
+    /// `max_context` and KV precision for concurrent continuous-batching slots.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU cache allocation failures.
+    pub fn alloc_slot_cache(&self) -> Result<NemotronCache<B>> {
+        self.engine
+            .new_cache(self.cache.max_context(), self.cache.precision())
+    }
+
+    /// Returns a shareable pure-CPU prompt encoder (`Tokenizer` + `NemotronChatTemplate`).
+    #[must_use]
+    pub fn prompt_encoder(&self) -> NemotronPromptEncoder {
+        NemotronPromptEncoder {
+            tokenizer: Arc::clone(&self.tokenizer),
+            template: self.template.clone(),
+        }
     }
 
     /// Recognized EOS / end-of-turn token IDs.
@@ -524,8 +633,9 @@ impl<B: Backend> NemotronChatModel<B> {
             live_cached_len
         } else {
             let dev = Arc::clone(self.engine.device());
-            let restored = self.prefix_cache.restore_longest_prefix(
+            let restored = self.prefix_cache.restore_longest_prefix_gpu(
                 dev.as_ref(),
+                &self.engine.ops().mamba2,
                 prompt_tokens,
                 &mut self.cache,
             )?;
@@ -538,15 +648,42 @@ impl<B: Backend> NemotronChatModel<B> {
         self.session_state = SessionState::Prefilling;
 
         let to_prefill = &prompt_tokens[cached_len..];
-        // Identify the last `<|im_end|>` turn boundary strictly before the assistant generation
-        // header so we capture an invariant multi-turn prefix snapshot immune to `enable_thinking`
-        // and BPE boundary merges at `<think></think>Answer`.
+        // Collect invariant prefix snapshot boundaries strictly before the end of the prompt:
+        // 1. First `<|im_end|>` (shared system prompt end)
+        // 2. Last `<|im_end|>` (multi-turn conversation history end)
+        // 3. Last 256-token-aligned boundary strictly before `len - 32` (enables single-turn
+        //    shared-prefix RAG / long-document caching for recurrent Mamba-2 states).
         let im_end_id = self.tokenizer.token_to_id("<|im_end|>").unwrap_or(11);
-        let turn_boundary_abs = prompt_tokens
+        let mut turn_boundaries: Vec<usize> = Vec::with_capacity(3);
+        if let Some(first) = prompt_tokens
+            .iter()
+            .position(|&tok| tok == im_end_id)
+            .map(|idx| idx + 1)
+            .filter(|&b| b >= 16 && b > cached_len && b < prompt_tokens.len())
+        {
+            turn_boundaries.push(first);
+        }
+        if let Some(last) = prompt_tokens
             .iter()
             .rposition(|&tok| tok == im_end_id)
             .map(|idx| idx + 1)
-            .filter(|&b| b >= 16 && b > cached_len && b < prompt_tokens.len());
+            .filter(|&b| b >= 16 && b > cached_len && b < prompt_tokens.len())
+            && !turn_boundaries.contains(&last)
+        {
+            turn_boundaries.push(last);
+        }
+        if prompt_tokens.len() >= 288 {
+            let aligned = ((prompt_tokens.len() - 33) / 256) * 256;
+            if aligned >= 256
+                && aligned > cached_len
+                && aligned < prompt_tokens.len()
+                && !turn_boundaries.contains(&aligned)
+            {
+                turn_boundaries.push(aligned);
+            }
+        }
+        turn_boundaries.sort_unstable();
+        let mut next_boundary_idx = 0usize;
 
         let mut first_logits: Option<Vec<f32>> = None;
         let mut offset = 0usize;
@@ -569,9 +706,10 @@ impl<B: Backend> NemotronChatModel<B> {
                     decode_tok_s: 0.0,
                 });
             }
-            let mut end = (offset + PREFILL_CHUNK_SIZE).min(to_prefill.len());
+            let chunk_sz = self.engine.max_chunk();
+            let mut end = (offset + chunk_sz).min(to_prefill.len());
             let mut hit_turn_boundary = false;
-            if let Some(b_abs) = turn_boundary_abs {
+            if let Some(&b_abs) = turn_boundaries.get(next_boundary_idx) {
                 let b_rel = b_abs - cached_len;
                 if offset < b_rel && end >= b_rel {
                     end = b_rel;
@@ -597,15 +735,22 @@ impl<B: Backend> NemotronChatModel<B> {
             }
             if hit_turn_boundary {
                 let dev = Arc::clone(self.engine.device());
-                let _ = self.prefix_cache.capture(dev.as_ref(), &self.cache);
+                let _ = self.prefix_cache.capture_gpu(
+                    dev.as_ref(),
+                    &self.engine.ops().mamba2,
+                    &self.cache,
+                );
+                next_boundary_idx += 1;
             }
             offset = end;
         }
 
         // Atomically publish complete prompt prefix snapshot into LRU pool (zero ghost state).
-        if prompt_tokens.len() >= 16 && turn_boundary_abs.is_none() {
+        if prompt_tokens.len() >= 16 && turn_boundaries.is_empty() {
             let dev = Arc::clone(self.engine.device());
-            let _ = self.prefix_cache.capture(dev.as_ref(), &self.cache);
+            let _ =
+                self.prefix_cache
+                    .capture_gpu(dev.as_ref(), &self.engine.ops().mamba2, &self.cache);
         }
 
         self.session_state = SessionState::Decoding;

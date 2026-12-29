@@ -212,16 +212,21 @@ impl<B: Backend> SharedAudioOps<B> {
         mag: B::View<'_>,
         params: StftParams,
     ) -> Result<()> {
-        enc.set_kernel(&self.stft_fwd_mag)?;
+        let (kernel, gx) = match (params.n_fft, &self.stft_fwd_mag_256, &self.stft_fwd_mag_512) {
+            (256, Some(k), _) => (k, (params.n_frames as usize).div_ceil(4)),
+            (512, _, Some(k)) => (k, (params.n_frames as usize).div_ceil(2)),
+            _ => (&self.stft_fwd_mag, params.n_frames as usize),
+        };
+        if gx == 0 || params.batch == 0 {
+            return Ok(());
+        }
+        enc.set_kernel(kernel)?;
         enc.set_buffer(0, wav)?;
         enc.set_buffer(1, win)?;
         enc.set_buffer(2, spec)?;
         enc.set_buffer(3, mag)?;
         enc.set_bytes(4, &params)?;
-        enc.dispatch_threadgroups(
-            (params.n_frames as usize, params.batch as usize, 1),
-            (stft_tg_size::<B>(params.n_fft), 1, 1),
-        )
+        enc.dispatch_threadgroups((gx, params.batch as usize, 1), (256, 1, 1))
     }
 
     /// Encodes GPU embedding + domain broadcast addition.

@@ -137,6 +137,51 @@ pub trait NemotronWeightBackend<B: Backend>: Send + Sync + fmt::Debug {
         m: usize,
     ) -> Result<()>;
 
+    /// Non-expert dense linear projection with optional pre-quantized W4A4 activation scratch.
+    ///
+    /// Defaults to [`Self::linear_bf16`] for non-NVFP4 weight backends.
+    ///
+    /// # Errors
+    ///
+    /// Propagates invalid tag or GPU dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_preq_bf16(
+        &self,
+        enc: &mut B::Batch,
+        ops: &NemotronOps<B>,
+        tag: NemotronLinearTag,
+        x_bf16: B::View<'_>,
+        out_bf16: B::View<'_>,
+        _preq_buf: Option<B::View<'_>>,
+        m: usize,
+    ) -> Result<()> {
+        self.linear_bf16(enc, ops, tag, x_bf16, out_bf16, m)
+    }
+
+    /// Dense linear projection with optional already-quantized FP4 activations (`preq_ready`) and
+    /// optional fused `ReLU²` epilogue (`apply_relu2`). Returns `Ok(true)` if `ReLU²` was fused
+    /// into the epilogue, or `Ok(false)` if the caller must apply `relu2_bf16` separately.
+    ///
+    /// # Errors
+    ///
+    /// Propagates invalid tag or GPU dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_preq_opt_bf16(
+        &self,
+        enc: &mut B::Batch,
+        ops: &NemotronOps<B>,
+        tag: NemotronLinearTag,
+        x_bf16: B::View<'_>,
+        out_bf16: B::View<'_>,
+        preq_buf: Option<B::View<'_>>,
+        _preq_ready: bool,
+        _apply_relu2: bool,
+        m: usize,
+    ) -> Result<bool> {
+        self.linear_preq_bf16(enc, ops, tag, x_bf16, out_bf16, preq_buf, m)?;
+        Ok(false)
+    }
+
     /// Routed 2-matrix ReLU² MoE forward (`x_bf16 [T, D] -> out_f32 [T, D]`).
     ///
     /// # Errors
@@ -156,6 +201,79 @@ pub trait NemotronWeightBackend<B: Backend>: Send + Sync + fmt::Debug {
         grouped_scratch: Option<(B::View<'_>, B::View<'_>, B::View<'_>)>,
         num_tokens: usize,
     ) -> Result<()>;
+
+    /// Routed 2-matrix ReLU² MoE forward with optional pre-quantized W4A4 activation scratch.
+    ///
+    /// Defaults to [`Self::moe_routed_f32`] for non-NVFP4 weight backends.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_routed_w4a4_preq_f32(
+        &self,
+        enc: &mut B::Batch,
+        ops: &NemotronOps<B>,
+        slot: MoeSlotIdx,
+        x_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        inter_bf16: B::View<'_>,
+        out_f32: B::View<'_>,
+        grouped_scratch: Option<(B::View<'_>, B::View<'_>, B::View<'_>)>,
+        _preq_buf: Option<B::View<'_>>,
+        num_tokens: usize,
+    ) -> Result<()> {
+        self.moe_routed_f32(
+            enc,
+            ops,
+            slot,
+            x_bf16,
+            topk_idx_u32,
+            topk_w_f32,
+            inter_bf16,
+            out_f32,
+            grouped_scratch,
+            num_tokens,
+        )
+    }
+
+    /// Routed 2-matrix ReLU² MoE forward accepting an optional already-quantized input buffer
+    /// `x_preq_ready` so the Up pass skips redundant `nvfp4_quant_rows_bf16`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_routed_w4a4_preq_a_f32(
+        &self,
+        enc: &mut B::Batch,
+        ops: &NemotronOps<B>,
+        slot: MoeSlotIdx,
+        x_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        inter_bf16: B::View<'_>,
+        out_f32: B::View<'_>,
+        grouped_scratch: Option<(B::View<'_>, B::View<'_>, B::View<'_>)>,
+        preq_buf: Option<B::View<'_>>,
+        _x_preq_ready: Option<B::View<'_>>,
+        num_tokens: usize,
+    ) -> Result<()> {
+        self.moe_routed_w4a4_preq_f32(
+            enc,
+            ops,
+            slot,
+            x_bf16,
+            topk_idx_u32,
+            topk_w_f32,
+            inter_bf16,
+            out_f32,
+            grouped_scratch,
+            preq_buf,
+            num_tokens,
+        )
+    }
 
     /// Returns `true` when this backend supports split small-batch (`1 <= T <= 4`) routed up/down
     /// dispatch so `relu2(shared_inter)` overlaps with `routed_up` and `shared_down` overlaps with

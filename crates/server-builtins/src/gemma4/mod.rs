@@ -7,6 +7,7 @@
 //! cancellation, and Prometheus telemetry.
 #![forbid(unsafe_code)]
 
+mod actor;
 pub mod protocol;
 
 use std::{
@@ -39,7 +40,7 @@ use tensa_runtime::{
     Result as RuntimeResult, RuntimeError,
 };
 use tensa_server::{ShutdownSignal, chat_metrics::ChatCounters};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 
 /// Default maximum HTTP request body size for Gemma 4 multimodal requests (64 MiB).
 pub const DEFAULT_GEMMA4_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -47,9 +48,9 @@ pub const DEFAULT_GEMMA4_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Bounded event channel capacity between GPU generation worker and SSE responder.
 const STREAM_CHANNEL_CAP: usize = 64;
 
-/// Maximum number of requests allowed to wait behind the single-GPU semaphore before returning
+/// Maximum number of requests allowed to wait in the continuous-batching queue before returning
 /// `429 Overloaded`.
-const MAX_QUEUED_REQUESTS: usize = 16;
+const MAX_QUEUED_REQUESTS: usize = 64;
 
 /// Boxed `Send` future returned by object-safe [`Gemma4Executor`] methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -289,9 +290,11 @@ impl Gemma4Metrics {
     }
 }
 
-/// Resident GPU Gemma 4 chat model managed by [`ModelManager`].
+/// Resident GPU Gemma 4 chat model managed by [`ModelManager`] and driven by a dedicated
+/// continuous-batching GPU actor (`1 <= B <= 16`).
 pub struct LoadedGemma4Model {
     model: Option<Arc<Gemma4ChatModel<tensa::DefaultBackend>>>,
+    actor: Option<Arc<actor::Gemma4BatchHandle>>,
     backend: Arc<tensa::DefaultBackend>,
     model_id: String,
     memory_bytes: u64,
@@ -314,10 +317,17 @@ impl LoadedGemma4Model {
     pub fn model(&self) -> Option<Arc<Gemma4ChatModel<tensa::DefaultBackend>>> {
         self.model.as_ref().map(Arc::clone)
     }
+
+    fn actor(&self) -> Option<Arc<actor::Gemma4BatchHandle>> {
+        self.actor.as_ref().map(Arc::clone)
+    }
 }
 
 impl Drop for LoadedGemma4Model {
     fn drop(&mut self) {
+        if let Some(actor) = self.actor.take() {
+            actor.shutdown_and_join();
+        }
         self.backend.with_autoreleasepool(|| {
             let _ = self.model.take();
         });
@@ -394,8 +404,19 @@ impl ModelLoader for Gemma4ModelLoader {
             dir = %model_dir.display(),
             "loaded Gemma 4 chat model"
         );
+        let model = Arc::new(model);
+        let actor = actor::Gemma4BatchHandle::spawn(
+            Arc::clone(&model),
+            Arc::clone(&self.backend),
+            Arc::clone(&self.metrics),
+        )
+        .map_err(|e| RuntimeError::LoadFailed {
+            id: model_id.clone(),
+            reason: e.message,
+        })?;
         Ok(Box::new(LoadedGemma4Model {
-            model: Some(Arc::new(model)),
+            model: Some(model),
+            actor: Some(Arc::new(actor)),
             backend: Arc::clone(&self.backend),
             model_id,
             memory_bytes,
@@ -492,7 +513,7 @@ pub trait Gemma4Executor: fmt::Debug + Send + Sync {
 }
 
 /// RAII guard decrementing queued-request counter on drop (including early cancellation).
-struct QueueSlotGuard(Arc<AtomicUsize>);
+pub(super) struct QueueSlotGuard(Arc<AtomicUsize>);
 
 impl Drop for QueueSlotGuard {
     fn drop(&mut self) {
@@ -500,13 +521,12 @@ impl Drop for QueueSlotGuard {
     }
 }
 
-/// Production [`Gemma4Executor`] backed by [`ModelManager`] on-demand loading and bounded GPU
-/// concurrency.
+/// Production [`Gemma4Executor`] backed by [`ModelManager`] on-demand loading and a continuous-
+/// batching GPU actor (`1 <= B <= 16`).
 #[derive(Debug, Clone)]
 pub struct OnDemandGemma4Executor {
     manager: ModelManager,
     default_model_id: String,
-    concurrency: Arc<Semaphore>,
     queued: Arc<AtomicUsize>,
     metrics: Arc<Gemma4Metrics>,
 }
@@ -522,7 +542,6 @@ impl OnDemandGemma4Executor {
         Self {
             manager,
             default_model_id: default_model_id.into(),
-            concurrency: Arc::new(Semaphore::new(1)),
             queued: Arc::new(AtomicUsize::new(0)),
             metrics,
         }
@@ -546,6 +565,7 @@ impl OnDemandGemma4Executor {
     ) -> Result<
         (
             Arc<Gemma4ChatModel<tensa::DefaultBackend>>,
+            Arc<actor::Gemma4BatchHandle>,
             tensa_runtime::ModelLease,
         ),
         Gemma4ApiError,
@@ -561,17 +581,20 @@ impl OnDemandGemma4Executor {
             )
             .await
             .map_err(map_runtime_err)?;
-        let model = lease
-            .downcast_ref::<LoadedGemma4Model>()
-            .and_then(LoadedGemma4Model::model)
-            .ok_or_else(|| {
-                Gemma4ApiError::internal(format!(
-                    "loaded model `{model_id}` is not a Gemma 4 chat engine"
-                ))
-            })?;
+        let loaded = lease.downcast_ref::<LoadedGemma4Model>().ok_or_else(|| {
+            Gemma4ApiError::internal(format!(
+                "loaded model `{model_id}` is not a Gemma 4 chat engine"
+            ))
+        })?;
+        let model = loaded
+            .model()
+            .ok_or_else(|| Gemma4ApiError::internal("Gemma 4 model already unloaded"))?;
+        let actor = loaded
+            .actor()
+            .ok_or_else(|| Gemma4ApiError::internal("Gemma 4 actor already shut down"))?;
         self.metrics
             .set_active_gpu_bytes(model.memory_bytes() as u64);
-        Ok((model, lease))
+        Ok((model, actor, lease))
     }
 }
 
@@ -599,7 +622,7 @@ impl Gemma4Executor for OnDemandGemma4Executor {
         enable_thinking: bool,
     ) -> BoxFuture<'_, Result<usize, Gemma4ApiError>> {
         Box::pin(async move {
-            let (model, lease) = self.acquire_model(&model_id, keep_alive).await?;
+            let (model, _actor, lease) = self.acquire_model(&model_id, keep_alive).await?;
             tokio::task::spawn_blocking(move || {
                 let _lease = lease;
                 let prepared = model
@@ -617,12 +640,8 @@ impl Gemma4Executor for OnDemandGemma4Executor {
         input: Gemma4ChatInput,
     ) -> BoxFuture<'_, Result<mpsc::Receiver<Gemma4StreamEvent>, Gemma4ApiError>> {
         Box::pin(async move {
-            let _queue_slot = self.try_enter_queue()?;
-            let permit = Arc::clone(&self.concurrency)
-                .acquire_owned()
-                .await
-                .map_err(|_| Gemma4ApiError::service_unavailable("gemma4 worker closed", 1))?;
-            let (model, lease) = self
+            let queue_slot = self.try_enter_queue()?;
+            let (model, actor, lease) = self
                 .acquire_model(&input.model_id, input.keep_alive)
                 .await?;
             let options = input.options.with_response_format(input.response_format);
@@ -647,45 +666,14 @@ impl Gemma4Executor for OnDemandGemma4Executor {
             let (prepared, grammar) = prepared.map_err(map_gemma_err)?;
 
             let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
-            let metrics = Arc::clone(&self.metrics);
-
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let _lease = lease;
-                let tx_delta = tx.clone();
-                let tx_progress = tx.clone();
-                let res = model.generate_with_grammar(
-                    prepared,
-                    &options.sampling,
-                    grammar,
-                    move |delta| {
-                        tx_delta
-                            .blocking_send(Gemma4StreamEvent::Delta(delta))
-                            .map_err(|_| Gemma4Error::Cancelled)
-                    },
-                    move |progress| {
-                        let _ = tx_progress.try_send(Gemma4StreamEvent::Progress(progress));
-                    },
-                );
-                metrics.set_active_gpu_bytes(model.memory_bytes() as u64);
-                match res {
-                    Ok(done) => {
-                        metrics.record_generation(&done);
-                        let _ = tx.blocking_send(Gemma4StreamEvent::Finished(done));
-                    }
-                    Err(Gemma4Error::Cancelled) => {
-                        metrics.record_cancelled();
-                        let _ = tx.try_send(Gemma4StreamEvent::Error(map_gemma_err(
-                            Gemma4Error::Cancelled,
-                        )));
-                    }
-                    Err(err) => {
-                        metrics.record_failure();
-                        let _ = tx.blocking_send(Gemma4StreamEvent::Error(map_gemma_err(err)));
-                    }
-                }
-            });
-
+            actor.submit(actor::Gemma4ActorRequest {
+                prepared,
+                options: options.sampling,
+                grammar,
+                tx,
+                _lease: lease,
+                _queue_slot: queue_slot,
+            })?;
             Ok(rx)
         })
     }
@@ -695,12 +683,8 @@ impl Gemma4Executor for OnDemandGemma4Executor {
         input: Gemma4CompletionInput,
     ) -> BoxFuture<'_, Result<mpsc::Receiver<Gemma4StreamEvent>, Gemma4ApiError>> {
         Box::pin(async move {
-            let _queue_slot = self.try_enter_queue()?;
-            let permit = Arc::clone(&self.concurrency)
-                .acquire_owned()
-                .await
-                .map_err(|_| Gemma4ApiError::service_unavailable("gemma4 worker closed", 1))?;
-            let (model, lease) = self
+            let queue_slot = self.try_enter_queue()?;
+            let (model, actor, lease) = self
                 .acquire_model(&input.model_id, input.keep_alive)
                 .await?;
             let (lease, prepared) = tokio::task::spawn_blocking({
@@ -722,44 +706,14 @@ impl Gemma4Executor for OnDemandGemma4Executor {
 
             let prepared = prepared.with_controls(Arc::clone(&input.cancel), input.seed);
             let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
-            let metrics = Arc::clone(&self.metrics);
-
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let _lease = lease;
-                let tx_delta = tx.clone();
-                let tx_progress = tx.clone();
-                let res = model.generate_stream(
-                    prepared,
-                    &input.options,
-                    move |delta| {
-                        tx_delta
-                            .blocking_send(Gemma4StreamEvent::Delta(delta))
-                            .map_err(|_| Gemma4Error::Cancelled)
-                    },
-                    move |progress| {
-                        let _ = tx_progress.try_send(Gemma4StreamEvent::Progress(progress));
-                    },
-                );
-                metrics.set_active_gpu_bytes(model.memory_bytes() as u64);
-                match res {
-                    Ok(done) => {
-                        metrics.record_generation(&done);
-                        let _ = tx.blocking_send(Gemma4StreamEvent::Finished(done));
-                    }
-                    Err(Gemma4Error::Cancelled) => {
-                        metrics.record_cancelled();
-                        let _ = tx.try_send(Gemma4StreamEvent::Error(map_gemma_err(
-                            Gemma4Error::Cancelled,
-                        )));
-                    }
-                    Err(err) => {
-                        metrics.record_failure();
-                        let _ = tx.blocking_send(Gemma4StreamEvent::Error(map_gemma_err(err)));
-                    }
-                }
-            });
-
+            actor.submit(actor::Gemma4ActorRequest {
+                prepared,
+                options: input.options,
+                grammar: None,
+                tx,
+                _lease: lease,
+                _queue_slot: queue_slot,
+            })?;
             Ok(rx)
         })
     }

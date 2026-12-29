@@ -154,23 +154,23 @@ impl<B: Backend> RopeCache<B> {
     }
 }
 
-struct ChunkScratch<B: Backend> {
-    hidden: B::Buffer,
-    hidden_last: B::Buffer,
-    norm: B::Buffer,
-    qkv: B::Buffer,
-    q: B::Buffer,
-    attn_out: B::Buffer,
-    o_out: B::Buffer,
-    gate_up: B::Buffer,
-    ff_mid: B::Buffer,
-    ple_tok: Option<B::Buffer>,
-    ple_ctx: Option<B::Buffer>,
-    ple_layer_major: Option<B::Buffer>,
-    ple_last: Option<B::Buffer>,
-    ple_gate: Option<B::Buffer>,
-    sdpa_partials: B::Buffer,
-    last_row_idx_buf: B::Buffer,
+pub(crate) struct ChunkScratch<B: Backend> {
+    pub(crate) hidden: B::Buffer,
+    pub(crate) hidden_last: B::Buffer,
+    pub(crate) norm: B::Buffer,
+    pub(crate) qkv: B::Buffer,
+    pub(crate) q: B::Buffer,
+    pub(crate) attn_out: B::Buffer,
+    pub(crate) o_out: B::Buffer,
+    pub(crate) gate_up: B::Buffer,
+    pub(crate) ff_mid: B::Buffer,
+    pub(crate) ple_tok: Option<B::Buffer>,
+    pub(crate) ple_ctx: Option<B::Buffer>,
+    pub(crate) ple_layer_major: Option<B::Buffer>,
+    pub(crate) ple_last: Option<B::Buffer>,
+    pub(crate) ple_gate: Option<B::Buffer>,
+    pub(crate) sdpa_partials: B::Buffer,
+    pub(crate) last_row_idx_buf: B::Buffer,
 }
 
 impl<B: Backend> ChunkScratch<B> {
@@ -230,7 +230,7 @@ impl<B: Backend> ChunkScratch<B> {
     }
 }
 
-struct ReadoutScratch<B: Backend> {
+pub(crate) struct ReadoutScratch<B: Backend> {
     decode_id_buf: B::Buffer,
     last_hidden_norm: B::Buffer,
     hidden_host: B::Buffer,
@@ -295,27 +295,28 @@ impl<B: Backend> ReadoutScratch<B> {
     }
 }
 
-struct BackboneScratch<B: Backend> {
-    rope: RopeCache<B>,
-    chunk: ChunkScratch<B>,
-    readout: ReadoutScratch<B>,
+pub(crate) struct BackboneScratch<B: Backend> {
+    pub(crate) rope: RopeCache<B>,
+    pub(crate) chunk: ChunkScratch<B>,
+    pub(crate) readout: ReadoutScratch<B>,
+    pub(crate) batch_readout: Option<crate::batch_decode::BatchReadoutScratch<B>>,
     vision: Option<VisionScratch<B>>,
 }
 
 /// Shared GPU-resident Gemma 4 Dense (`E2B` / `E4B` / `12B` / `31B`) backbone powering both
 /// `gemma4-rs` chat/multimodal generation and `clade:RFC-137` streaming duplex.
 pub struct Gemma4Backbone<B: Backend> {
-    dev: Arc<B>,
-    config: Gemma4ModelConfig,
-    kernels: Gemma4Kernels<B>,
+    pub(crate) dev: Arc<B>,
+    pub(crate) config: Gemma4ModelConfig,
+    pub(crate) kernels: Gemma4Kernels<B>,
     tokenizer: Tokenizer,
-    weights: Gemma4Weights<B>,
+    pub(crate) weights: Gemma4Weights<B>,
     vision: Option<VisionTower<B>>,
-    sl_source_layer: Option<usize>,
-    fl_source_layer: Option<usize>,
+    pub(crate) sl_source_layer: Option<usize>,
+    pub(crate) fl_source_layer: Option<usize>,
     memory_bytes: usize,
     _residency: B::Residency,
-    scratch: Mutex<BackboneScratch<B>>,
+    pub(crate) scratch: Mutex<BackboneScratch<B>>,
 }
 
 impl<B: Backend> std::fmt::Debug for Gemma4Backbone<B> {
@@ -405,6 +406,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
                 rope,
                 chunk,
                 readout,
+                batch_readout: None,
                 vision: None,
             }),
         })
@@ -1691,7 +1693,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
     }
 
     #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
-    fn encode_post_attn_mlp_ple(
+    pub(crate) fn encode_post_attn_mlp_ple(
         &self,
         batch: &mut B::Batch,
         layer: &Gemma4Layer<B>,
@@ -1881,18 +1883,35 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         let d = tc.hidden_size as u32;
         let lm_head = self.weights.readout_weight();
 
-        if !masked && sampling.temperature <= 0.0 {
-            self.kernels.lm_head_argmax(
-                batch,
-                readout.last_hidden_norm.view(),
-                lm_head,
-                readout.partial_vals.view(),
-                readout.partial_idxs.view(),
-                out_tok_view,
-                vocab,
-                d,
-            )?;
-            return Ok(());
+        if sampling.temperature <= 0.0 {
+            if !masked {
+                self.kernels.lm_head_argmax(
+                    batch,
+                    readout.last_hidden_norm.view(),
+                    lm_head,
+                    readout.partial_vals.view(),
+                    readout.partial_idxs.view(),
+                    out_tok_view,
+                    vocab,
+                    d,
+                )?;
+                return Ok(());
+            } else if self.kernels.has_masked_lm_head_argmax(lm_head)
+                && let Some(mask) = readout.mask.as_ref()
+            {
+                self.kernels.lm_head_argmax_masked(
+                    batch,
+                    readout.last_hidden_norm.view(),
+                    lm_head,
+                    mask.view(),
+                    readout.partial_vals.view(),
+                    readout.partial_idxs.view(),
+                    out_tok_view,
+                    vocab,
+                    d,
+                )?;
+                return Ok(());
+            }
         }
 
         let Some(logits_buf) = readout.logits.as_ref() else {

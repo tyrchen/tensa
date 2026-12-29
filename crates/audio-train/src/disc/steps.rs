@@ -27,8 +27,8 @@ impl<B: Backend> CombinedDisc<B> {
         compute_scalars: bool,
     ) -> Result<()> {
         let n_heads = self.num_heads() as f32;
-        self.encode_forward(enc, audio, wav_real, ws_real)?;
-        self.encode_forward(enc, audio, wav_fake, ws_fake)?;
+        self.encode_forward_inner(enc, audio, wav_real, ws_real, true)?;
+        self.encode_forward_inner(enc, audio, wav_fake, ws_fake, false)?;
 
         // Zero loss_d accumulator via first reduction beta=0.0
         let mut first_red = true;
@@ -71,9 +71,8 @@ impl<B: Backend> CombinedDisc<B> {
                 None,
                 ws_real.splitk_buf.view(),
                 ws_real.splitk_cap,
-                ws_real.col_buf.view(),
-                ws_real.col_cap,
                 self.f16_acc,
+                ws_real.col_buf.as_ref().map(DeviceBuffer::view),
             )?;
         }
         for (m, s) in self.mpd.iter().zip(ws_real.mpd.iter()) {
@@ -112,9 +111,8 @@ impl<B: Backend> CombinedDisc<B> {
                 None,
                 ws_real.splitk_buf.view(),
                 ws_real.splitk_cap,
-                ws_real.col_buf.view(),
-                ws_real.col_cap,
                 self.f16_acc,
+                ws_real.col_buf.as_ref().map(DeviceBuffer::view),
             )?;
         }
 
@@ -155,9 +153,8 @@ impl<B: Backend> CombinedDisc<B> {
                 None,
                 ws_fake.splitk_buf.view(),
                 ws_fake.splitk_cap,
-                ws_fake.col_buf.view(),
-                ws_fake.col_cap,
                 self.f16_acc,
+                ws_fake.col_buf.as_ref().map(DeviceBuffer::view),
             )?;
         }
         for (m, s) in self.mpd.iter().zip(ws_fake.mpd.iter()) {
@@ -196,9 +193,8 @@ impl<B: Backend> CombinedDisc<B> {
                 None,
                 ws_fake.splitk_buf.view(),
                 ws_fake.splitk_cap,
-                ws_fake.col_buf.view(),
-                ws_fake.col_cap,
                 self.f16_acc,
+                ws_fake.col_buf.as_ref().map(DeviceBuffer::view),
             )?;
         }
         Ok(())
@@ -230,8 +226,8 @@ impl<B: Backend> CombinedDisc<B> {
         let fm_scale = fm_weight / n_fm;
         let tot_wav = ws_fake.batch * ws_fake.wav_len;
 
-        self.encode_forward(enc, audio, wav_real, ws_real)?;
-        self.encode_forward(enc, audio, wav_fake, ws_fake)?;
+        self.encode_forward_inner(enc, audio, wav_real, ws_real, true)?;
+        self.encode_forward_inner(enc, audio, wav_fake, ws_fake, false)?;
 
         let mut first_adv = true;
         let mut first_fm = true;
@@ -292,9 +288,8 @@ impl<B: Backend> CombinedDisc<B> {
                 Some(sf.d_x0.view()),
                 ws_fake.splitk_buf.view(),
                 ws_fake.splitk_cap,
-                ws_fake.col_buf.view(),
-                ws_fake.col_cap,
                 self.f16_acc,
+                ws_fake.col_buf.as_ref().map(DeviceBuffer::view),
             )?;
             let pp = PowerSpecParams {
                 batch: ws_fake.batch as u32,
@@ -385,9 +380,8 @@ impl<B: Backend> CombinedDisc<B> {
                 Some(sf.d_x0.view()),
                 ws_fake.splitk_buf.view(),
                 ws_fake.splitk_cap,
-                ws_fake.col_buf.view(),
-                ws_fake.col_cap,
                 self.f16_acc,
+                ws_fake.col_buf.as_ref().map(DeviceBuffer::view),
             )?;
             let pp = Pad1dParams {
                 batch: ws_fake.batch as u32,
@@ -426,8 +420,8 @@ impl<B: Backend> CombinedDisc<B> {
         ws_fake: &DiscWorkspace<B>,
         compute_scalars: bool,
     ) -> Result<()> {
-        self.encode_forward(enc, audio, wav_real, ws_real)?;
-        self.encode_forward(enc, audio, wav_fake, ws_fake)?;
+        self.encode_forward_inner(enc, audio, wav_real, ws_real, true)?;
+        self.encode_forward_inner(enc, audio, wav_fake, ws_fake, false)?;
 
         let mut first_scalar = true;
         // 1. Real pass (target = 1.0)
@@ -462,9 +456,8 @@ impl<B: Backend> CombinedDisc<B> {
                 None,
                 ws_real.splitk_buf.view(),
                 ws_real.splitk_cap,
-                ws_real.col_buf.view(),
-                ws_real.col_cap,
                 self.f16_acc,
+                ws_real.col_buf.as_ref().map(DeviceBuffer::view),
             )?;
         }
         for (m, s) in self.mpd.iter().zip(ws_real.mpd.iter()) {
@@ -496,9 +489,8 @@ impl<B: Backend> CombinedDisc<B> {
                 None,
                 ws_real.splitk_buf.view(),
                 ws_real.splitk_cap,
-                ws_real.col_buf.view(),
-                ws_real.col_cap,
                 self.f16_acc,
+                ws_real.col_buf.as_ref().map(DeviceBuffer::view),
             )?;
         }
         // 2. Fake pass (target = 0.0), accumulate grads onto real pass
@@ -531,9 +523,8 @@ impl<B: Backend> CombinedDisc<B> {
                 None,
                 ws_fake.splitk_buf.view(),
                 ws_fake.splitk_cap,
-                ws_fake.col_buf.view(),
-                ws_fake.col_cap,
                 self.f16_acc,
+                ws_fake.col_buf.as_ref().map(DeviceBuffer::view),
             )?;
         }
         for (m, s) in self.mpd.iter().zip(ws_fake.mpd.iter()) {
@@ -565,9 +556,8 @@ impl<B: Backend> CombinedDisc<B> {
                 None,
                 ws_fake.splitk_buf.view(),
                 ws_fake.splitk_cap,
-                ws_fake.col_buf.view(),
-                ws_fake.col_cap,
                 self.f16_acc,
+                ws_fake.col_buf.as_ref().map(DeviceBuffer::view),
             )?;
         }
         Ok(())
@@ -595,8 +585,8 @@ impl<B: Backend> CombinedDisc<B> {
         compute_scalars: bool,
     ) -> Result<()> {
         let tot_wav = ws_fake.batch * ws_fake.wav_len;
-        self.encode_forward(enc, audio, wav_real, ws_real)?;
-        self.encode_forward(enc, audio, wav_fake, ws_fake)?;
+        self.encode_forward_inner(enc, audio, wav_real, ws_real, true)?;
+        self.encode_forward_inner(enc, audio, wav_fake, ws_fake, false)?;
 
         let mut first_adv = true;
         let mut first_fm = true;
@@ -659,9 +649,8 @@ impl<B: Backend> CombinedDisc<B> {
                 Some(sf.d_x0.view()),
                 ws_fake.splitk_buf.view(),
                 ws_fake.splitk_cap,
-                ws_fake.col_buf.view(),
-                ws_fake.col_cap,
                 self.f16_acc,
+                ws_fake.col_buf.as_ref().map(DeviceBuffer::view),
             )?;
             let pp = PowerSpecParams {
                 batch: ws_fake.batch as u32,
@@ -754,9 +743,8 @@ impl<B: Backend> CombinedDisc<B> {
                 Some(sf.d_x0.view()),
                 ws_fake.splitk_buf.view(),
                 ws_fake.splitk_cap,
-                ws_fake.col_buf.view(),
-                ws_fake.col_cap,
                 self.f16_acc,
+                ws_fake.col_buf.as_ref().map(DeviceBuffer::view),
             )?;
             let pp = Pad1dParams {
                 batch: ws_fake.batch as u32,

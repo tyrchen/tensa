@@ -178,9 +178,15 @@ pub fn sdpa_bshd<B: PrimBackend>(
     // - S > 256 (s_q * s_kv > 65_536): [B,H,S,S] spills L2 to DRAM, where Metal 4 NAX
     //   FlashAttention-2 beats strided BMM by 1.62x-1.69x+ with O(S) VRAM.
     let use_fused_nax = s_q.saturating_mul(s_kv) > 65_536 && ops.has_sdpa_bshd_nax(d);
+    let gqa_tc_ok = h_q != h_kv
+        && h_kv > 0
+        && h_q.is_multiple_of(h_kv)
+        && ops.has_sdpa_bshd_tc(d)
+        && s_q.saturating_mul(s_kv) >= 16_384;
+    let use_fused_tc_or_nax = use_fused_nax || gqa_tc_ok;
     if attn_bias.is_some()
-        || h_q != h_kv
-        || (!has_fused_cpu && !use_fused_nax && s_q.saturating_mul(s_kv) > 1_048_576)
+        || (h_q != h_kv && !gqa_tc_ok)
+        || (!has_fused_cpu && !use_fused_tc_or_nax && s_q.saturating_mul(s_kv) > 1_048_576)
         || q.dtype() != DType::F32
         || k.dtype() != DType::F32
         || v.dtype() != DType::F32
@@ -196,7 +202,7 @@ pub fn sdpa_bshd<B: PrimBackend>(
     let k_c = k.data().contiguous()?;
     let v_c = v.data().contiguous()?;
 
-    if has_fused_cpu || use_fused_nax {
+    if has_fused_cpu || use_fused_tc_or_nax {
         let (out, lse) = if has_fused_cpu {
             Tensor::sdpa_bshd_fwd(&q_c, &k_c, &v_c, is_causal, sc)?
         } else {

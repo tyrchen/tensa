@@ -936,7 +936,7 @@ impl<B: Backend> SharedDenseWeights<B> {
 }
 
 /// Maximum token batch size using GPU expert-grouped MoE scratch in [`OfficialMixedWeights`].
-const MAX_GROUPED_MOE_TOKENS: usize = 256;
+const MAX_GROUPED_MOE_TOKENS: usize = 512;
 
 /// Official `thinkingmachines/Inkling-2-Mini` mixed-precision checkpoint backend
 /// (`L0–L19` NVFP4 + `L20–L23` MXFP8 + BF16 + FP32, `clade:RES-289`).

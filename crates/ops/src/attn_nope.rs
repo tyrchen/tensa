@@ -92,10 +92,15 @@ fn checked_bytes(kernel: &'static str, dims: &[usize], elem_bytes: usize) -> Res
 /// Pre-compiled backend-generic NoPE GQA attention pipelines.
 pub struct SharedNopeAttnOps<B: Backend> {
     kv_append_bf16: B::Kernel,
+    kv_append_batched_bf16: Option<B::Kernel>,
+    kv_append_batched_devpos_bf16: Option<B::Kernel>,
     gqa_attn_bf16: B::Kernel,
     gqa_attn_fa2_tc_bf16: Option<B::Kernel>,
     splitkv_pass1_bf16: B::Kernel,
     splitkv_pass2_bf16: B::Kernel,
+    splitkv_batched_pass1_bf16: Option<B::Kernel>,
+    splitkv_batched_devlen_pass1_bf16: Option<B::Kernel>,
+    splitkv_batched_pass2_bf16: Option<B::Kernel>,
     gqa_attn_rotq4_bf16: B::Kernel,
     splitkv_rotq4_pass1_bf16: B::Kernel,
 }
@@ -115,10 +120,21 @@ impl<B: Backend> SharedNopeAttnOps<B> {
     pub fn from_library(lib: &B::Library) -> Result<Self> {
         Ok(Self {
             kv_append_bf16: lib.kernel("nope_kv_append_bf16")?,
+            kv_append_batched_bf16: lib.kernel("nope_kv_append_batched_bf16").ok(),
+            kv_append_batched_devpos_bf16: lib.kernel("nope_kv_append_batched_devpos_bf16").ok(),
             gqa_attn_bf16: lib.kernel("nope_gqa_attn_bf16")?,
             gqa_attn_fa2_tc_bf16: lib.kernel("nope_gqa_attn_fa2_tc_bf16").ok(),
             splitkv_pass1_bf16: lib.kernel("nope_gqa_decode_splitkv_pass1_bf16")?,
             splitkv_pass2_bf16: lib.kernel("nope_gqa_decode_splitkv_pass2_bf16")?,
+            splitkv_batched_pass1_bf16: lib
+                .kernel("nope_gqa_decode_splitkv_batched_pass1_bf16")
+                .ok(),
+            splitkv_batched_devlen_pass1_bf16: lib
+                .kernel("nope_gqa_decode_splitkv_batched_devlen_pass1_bf16")
+                .ok(),
+            splitkv_batched_pass2_bf16: lib
+                .kernel("nope_gqa_decode_splitkv_batched_pass2_bf16")
+                .ok(),
             gqa_attn_rotq4_bf16: lib.kernel("nope_gqa_attn_rotq4_bf16")?,
             splitkv_rotq4_pass1_bf16: lib.kernel("nope_gqa_decode_splitkv_rotq4_pass1_bf16")?,
         })
@@ -212,7 +228,7 @@ impl<B: Backend> SharedNopeAttnOps<B> {
             checked_bytes(K, &[ql, hq, hd], 2)?,
         )?;
 
-        if ql >= 16
+        if (ql >= 16 || (ql >= 2 && kvl >= 128))
             && hd <= 128
             && let Some(ref fa2_tc) = self.gqa_attn_fa2_tc_bf16
         {
@@ -236,13 +252,15 @@ impl<B: Backend> SharedNopeAttnOps<B> {
         enc.dispatch_threadgroups((hkv * g_blocks, ql, 1), (128, 1, 1))
     }
 
-    /// Encodes Split-KV FlashDecoding (`q_len == 1`) over BF16 KV cache.
+    /// Encodes Split-KV FlashDecoding Pass 1 (`q_len == 1`) over BF16 KV cache without a trailing
+    /// barrier, enabling multi-slot continuous batching to overlap all `B` slots' Pass 1 waves
+    /// before issuing a single shared barrier and Pass 2 wave.
     ///
     /// # Errors
     ///
     /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
     #[allow(clippy::too_many_arguments)]
-    pub fn gqa_decode_splitkv_bf16(
+    pub fn gqa_decode_splitkv_bf16_pass1(
         &self,
         enc: &mut B::Batch,
         q_bf16: B::View<'_>,
@@ -250,10 +268,9 @@ impl<B: Backend> SharedNopeAttnOps<B> {
         v_cache_bf16: B::View<'_>,
         partial_o_f32: B::View<'_>,
         partial_lse_f32: B::View<'_>,
-        out_bf16: B::View<'_>,
         p: NopeAttnParams,
     ) -> Result<()> {
-        const K: &str = "SharedNopeAttnOps::gqa_decode_splitkv_bf16";
+        const K: &str = "SharedNopeAttnOps::gqa_decode_splitkv_bf16_pass1";
         validate_attn_params(K, &p)?;
         if p.q_len != 1 || p.num_splits == 0 {
             return Err(BackendError::InvalidArgs {
@@ -292,6 +309,46 @@ impl<B: Backend> SharedNopeAttnOps<B> {
             partial_lse_f32.len_bytes(),
             checked_bytes(K, &[hq, sp, 2], 4)?,
         )?;
+
+        enc.set_kernel(&self.splitkv_pass1_bf16)?;
+        enc.set_buffer(0, q_bf16)?;
+        enc.set_buffer(1, k_cache_bf16)?;
+        enc.set_buffer(2, v_cache_bf16)?;
+        enc.set_buffer(3, partial_o_f32)?;
+        enc.set_buffer(4, partial_lse_f32)?;
+        enc.set_bytes(5, &p)?;
+        enc.dispatch_threadgroups((hq, sp, 1), (32, 1, 1))
+    }
+
+    /// Encodes Split-KV FlashDecoding Pass 2 reduction (shared by BF16 and RotQ4 Pass 1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    pub fn gqa_decode_splitkv_pass2(
+        &self,
+        enc: &mut B::Batch,
+        partial_o_f32: B::View<'_>,
+        partial_lse_f32: B::View<'_>,
+        out_bf16: B::View<'_>,
+        p: NopeAttnParams,
+    ) -> Result<()> {
+        const K: &str = "SharedNopeAttnOps::gqa_decode_splitkv_pass2";
+        let hq = p.n_heads as usize;
+        let hd = p.head_dim as usize;
+        let sp = p.num_splits as usize;
+        check_len(
+            K,
+            "partial_o",
+            partial_o_f32.len_bytes(),
+            checked_bytes(K, &[hq, sp, hd], 4)?,
+        )?;
+        check_len(
+            K,
+            "partial_lse",
+            partial_lse_f32.len_bytes(),
+            checked_bytes(K, &[hq, sp, 2], 4)?,
+        )?;
         check_len(
             K,
             "out",
@@ -299,22 +356,42 @@ impl<B: Backend> SharedNopeAttnOps<B> {
             checked_bytes(K, &[hq, hd], 2)?,
         )?;
 
-        enc.set_kernel(&self.splitkv_pass1_bf16)?;
-        enc.set_buffer(0, q_bf16)?;
-        enc.set_buffer(1, k_cache_bf16)?;
-        enc.set_buffer(2, v_cache_bf16)?;
-        enc.set_buffer(3, B::reborrow(partial_o_f32))?;
-        enc.set_buffer(4, B::reborrow(partial_lse_f32))?;
-        enc.set_bytes(5, &p)?;
-        enc.dispatch_threadgroups((hq, sp, 1), (32, 1, 1))?;
-        enc.barrier()?;
-
         enc.set_kernel(&self.splitkv_pass2_bf16)?;
         enc.set_buffer(0, partial_o_f32)?;
         enc.set_buffer(1, partial_lse_f32)?;
         enc.set_buffer(2, out_bf16)?;
         enc.set_bytes(3, &p)?;
         enc.dispatch_threadgroups((hq, 1, 1), (32, 1, 1))
+    }
+
+    /// Encodes Split-KV FlashDecoding (`q_len == 1`) over BF16 KV cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_decode_splitkv_bf16(
+        &self,
+        enc: &mut B::Batch,
+        q_bf16: B::View<'_>,
+        k_cache_bf16: B::View<'_>,
+        v_cache_bf16: B::View<'_>,
+        partial_o_f32: B::View<'_>,
+        partial_lse_f32: B::View<'_>,
+        out_bf16: B::View<'_>,
+        p: NopeAttnParams,
+    ) -> Result<()> {
+        self.gqa_decode_splitkv_bf16_pass1(
+            enc,
+            q_bf16,
+            k_cache_bf16,
+            v_cache_bf16,
+            B::reborrow(partial_o_f32),
+            B::reborrow(partial_lse_f32),
+            p,
+        )?;
+        enc.barrier()?;
+        self.gqa_decode_splitkv_pass2(enc, partial_o_f32, partial_lse_f32, out_bf16, p)
     }
 
     /// Encodes causal NoPE GQA Attention over 4-bit Hadamard Rotated KV (`SharedKvRotOps`).
@@ -404,13 +481,14 @@ impl<B: Backend> SharedNopeAttnOps<B> {
         enc.dispatch_threadgroups((hkv * g_blocks, ql, 1), (128, 1, 1))
     }
 
-    /// Encodes Split-KV FlashDecoding (`q_len == 1`) over 4-bit Hadamard Rotated KV.
+    /// Encodes Split-KV FlashDecoding Pass 1 (`q_len == 1`) over 4-bit Hadamard Rotated KV
+    /// without a trailing barrier (pair with [`Self::gqa_decode_splitkv_pass2`]).
     ///
     /// # Errors
     ///
     /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
     #[allow(clippy::too_many_arguments)]
-    pub fn gqa_decode_splitkv_rotq4_bf16(
+    pub fn gqa_decode_splitkv_rotq4_bf16_pass1(
         &self,
         enc: &mut B::Batch,
         q_rot_bf16: B::View<'_>,
@@ -420,10 +498,9 @@ impl<B: Backend> SharedNopeAttnOps<B> {
         v_meta: B::View<'_>,
         partial_o_f32: B::View<'_>,
         partial_lse_f32: B::View<'_>,
-        out_rot_bf16: B::View<'_>,
         mut p: NopeAttnParams,
-    ) -> Result<()> {
-        const K: &str = "SharedNopeAttnOps::gqa_decode_splitkv_rotq4_bf16";
+    ) -> Result<NopeAttnParams> {
+        const K: &str = "SharedNopeAttnOps::gqa_decode_splitkv_rotq4_bf16_pass1";
         validate_attn_params(K, &p)?;
         let hd = p.head_dim as usize;
         if p.q_len != 1 || p.num_splits == 0 || !is_valid_kv_rot_head_dim(hd) {
@@ -484,12 +561,6 @@ impl<B: Backend> SharedNopeAttnOps<B> {
             partial_lse_f32.len_bytes(),
             checked_bytes(K, &[hq, sp, 2], 4)?,
         )?;
-        check_len(
-            K,
-            "out_rot",
-            out_rot_bf16.len_bytes(),
-            checked_bytes(K, &[hq, hd], 2)?,
-        )?;
 
         enc.set_kernel(&self.splitkv_rotq4_pass1_bf16)?;
         enc.set_buffer(0, q_rot_bf16)?;
@@ -497,18 +568,491 @@ impl<B: Backend> SharedNopeAttnOps<B> {
         enc.set_buffer(2, k_meta)?;
         enc.set_buffer(3, v_packed)?;
         enc.set_buffer(4, v_meta)?;
-        enc.set_buffer(5, B::reborrow(partial_o_f32))?;
-        enc.set_buffer(6, B::reborrow(partial_lse_f32))?;
+        enc.set_buffer(5, partial_o_f32)?;
+        enc.set_buffer(6, partial_lse_f32)?;
         enc.set_bytes(7, &p)?;
         enc.dispatch_threadgroups((hq, sp, 1), (32, 1, 1))?;
+        Ok(p)
+    }
+
+    /// Encodes Split-KV FlashDecoding (`q_len == 1`) over 4-bit Hadamard Rotated KV.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_decode_splitkv_rotq4_bf16(
+        &self,
+        enc: &mut B::Batch,
+        q_rot_bf16: B::View<'_>,
+        k_packed: B::View<'_>,
+        k_meta: B::View<'_>,
+        v_packed: B::View<'_>,
+        v_meta: B::View<'_>,
+        partial_o_f32: B::View<'_>,
+        partial_lse_f32: B::View<'_>,
+        out_rot_bf16: B::View<'_>,
+        p: NopeAttnParams,
+    ) -> Result<()> {
+        let p = self.gqa_decode_splitkv_rotq4_bf16_pass1(
+            enc,
+            q_rot_bf16,
+            k_packed,
+            k_meta,
+            v_packed,
+            v_meta,
+            B::reborrow(partial_o_f32),
+            B::reborrow(partial_lse_f32),
+            p,
+        )?;
+        enc.barrier()?;
+        self.gqa_decode_splitkv_pass2(enc, partial_o_f32, partial_lse_f32, out_rot_bf16, p)
+    }
+
+    /// Encodes pointer-table batched single-token KV append for `1..=16` BF16 slots in a single
+    /// GPU launch when supported (CUDA). Returns `Ok(true)` if dispatched, `Ok(false)` to fall
+    /// back to per-slot [`Self::kv_append_bf16`].
+    ///
+    /// Callers must keep all buffers referenced by `k_caches` and `v_caches` alive until `enc`
+    /// completes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_kv_append_batched_bf16(
+        &self,
+        enc: &mut B::Batch,
+        k_in_all_bf16: B::View<'_>,
+        v_in_all_bf16: B::View<'_>,
+        k_caches: &[B::View<'_>],
+        v_caches: &[B::View<'_>],
+        start_positions: &[u32],
+        capacities: &[u32],
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<bool> {
+        const K: &str = "SharedNopeAttnOps::try_kv_append_batched_bf16";
+        let Some(ref kernel) = self.kv_append_batched_bf16 else {
+            return Ok(false);
+        };
+        let b = k_caches.len();
+        if b == 0
+            || b > 16
+            || b != v_caches.len()
+            || b != start_positions.len()
+            || b != capacities.len()
+            || n_kv_heads == 0
+            || head_dim == 0
+        {
+            return Ok(false);
+        }
+        let in_need = checked_bytes(K, &[b, n_kv_heads, head_dim], 2)?;
+        check_len(K, "k_in_all", k_in_all_bf16.len_bytes(), in_need)?;
+        check_len(K, "v_in_all", v_in_all_bf16.len_bytes(), in_need)?;
+        let mut k_ptrs = [0u64; 16];
+        let mut v_ptrs = [0u64; 16];
+        let mut spos = [0u32; 16];
+        let mut caps = [0u32; 16];
+        for i in 0..b {
+            let cap_i = capacities[i] as usize;
+            if (start_positions[i] as usize) >= cap_i {
+                return Err(BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: format!("slot {i} start_pos >= capacity ({cap_i})"),
+                });
+            }
+            let c_need = checked_bytes(K, &[cap_i, n_kv_heads, head_dim], 2)?;
+            check_len(K, "k_cache", k_caches[i].len_bytes(), c_need)?;
+            check_len(K, "v_cache", v_caches[i].len_bytes(), c_need)?;
+            let (Some(kp), Some(vp)) = (k_caches[i].gpu_address(), v_caches[i].gpu_address())
+            else {
+                return Ok(false);
+            };
+            k_ptrs[i] = kp;
+            v_ptrs[i] = vp;
+            spos[i] = start_positions[i];
+            caps[i] = capacities[i];
+        }
+        let p = NopeKvAppendParams {
+            num_tokens: b as u32,
+            n_kv_heads: n_kv_heads as u32,
+            head_dim: head_dim as u32,
+            start_pos: 0,
+            capacity: 0,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        enc.set_kernel(kernel)?;
+        enc.set_buffer(0, k_in_all_bf16)?;
+        enc.set_buffer(1, v_in_all_bf16)?;
+        enc.set_bytes(2, &p)?;
+        enc.set_bytes(3, &k_ptrs)?;
+        enc.set_bytes(4, &v_ptrs)?;
+        enc.set_bytes(5, &spos)?;
+        enc.set_bytes(6, &caps)?;
+        enc.dispatch_threadgroups(((n_kv_heads * head_dim).div_ceil(64), b, 1), (64, 1, 1))?;
+        Ok(true)
+    }
+
+    /// Encodes pointer-table batched Split-KV FlashDecoding (Pass 1 + barrier + Pass 2) for
+    /// `1..=16` BF16 decode slots in 2 total launches instead of `2 * B` launches when supported
+    /// (CUDA). Returns `Ok(true)` if dispatched, `Ok(false)` to fall back to per-slot waves.
+    ///
+    /// Callers must keep all buffers referenced by `k_caches` and `v_caches` alive until `enc`
+    /// completes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_gqa_decode_splitkv_batched_bf16(
+        &self,
+        enc: &mut B::Batch,
+        q_all_bf16: B::View<'_>,
+        k_caches: &[B::View<'_>],
+        v_caches: &[B::View<'_>],
+        kv_lens: &[u32],
+        partial_o_all_f32: B::View<'_>,
+        partial_lse_all_f32: B::View<'_>,
+        out_all_bf16: B::View<'_>,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        num_splits: usize,
+        max_splits: usize,
+        scale: f32,
+    ) -> Result<bool> {
+        const K: &str = "SharedNopeAttnOps::try_gqa_decode_splitkv_batched_bf16";
+        let (Some(p1), Some(p2)) = (
+            &self.splitkv_batched_pass1_bf16,
+            &self.splitkv_batched_pass2_bf16,
+        ) else {
+            return Ok(false);
+        };
+        let b = k_caches.len();
+        if b == 0
+            || b > 16
+            || b != v_caches.len()
+            || b != kv_lens.len()
+            || num_splits == 0
+            || num_splits > max_splits
+            || head_dim == 0
+            || head_dim > NOPE_ATTN_MAX_HEAD_DIM
+            || n_heads == 0
+            || n_kv_heads == 0
+            || !n_heads.is_multiple_of(n_kv_heads)
+            || !scale.is_finite()
+            || scale <= 0.0
+        {
+            return Ok(false);
+        }
+        check_len(
+            K,
+            "q_all",
+            q_all_bf16.len_bytes(),
+            checked_bytes(K, &[b, n_heads, head_dim], 2)?,
+        )?;
+        check_len(
+            K,
+            "out_all",
+            out_all_bf16.len_bytes(),
+            checked_bytes(K, &[b, n_heads, head_dim], 2)?,
+        )?;
+        check_len(
+            K,
+            "partial_o_all",
+            partial_o_all_f32.len_bytes(),
+            checked_bytes(K, &[b, n_heads, max_splits, head_dim], 4)?,
+        )?;
+        check_len(
+            K,
+            "partial_lse_all",
+            partial_lse_all_f32.len_bytes(),
+            checked_bytes(K, &[b, n_heads, max_splits, 2], 4)?,
+        )?;
+
+        let mut k_ptrs = [0u64; 16];
+        let mut v_ptrs = [0u64; 16];
+        let mut kvl_arr = [0u32; 16];
+        for i in 0..b {
+            let kvl = kv_lens[i] as usize;
+            if kvl == 0 {
+                return Err(BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: format!("slot {i} kv_len must be non-zero"),
+                });
+            }
+            let c_need = checked_bytes(K, &[kvl, n_kv_heads, head_dim], 2)?;
+            check_len(K, "k_cache", k_caches[i].len_bytes(), c_need)?;
+            check_len(K, "v_cache", v_caches[i].len_bytes(), c_need)?;
+            let (Some(kp), Some(vp)) = (k_caches[i].gpu_address(), v_caches[i].gpu_address())
+            else {
+                return Ok(false);
+            };
+            k_ptrs[i] = kp;
+            v_ptrs[i] = vp;
+            kvl_arr[i] = kv_lens[i];
+        }
+        let p = NopeAttnParams {
+            q_len: b as u32,
+            kv_len: 1,
+            start_pos: 0,
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv_heads as u32,
+            head_dim: head_dim as u32,
+            num_splits: num_splits as u32,
+            group_size: 0,
+            scale,
+            pad0: max_splits as u32,
+            pad1: 0,
+            pad2: 0,
+        };
+
+        enc.set_kernel(p1)?;
+        enc.set_buffer(0, q_all_bf16)?;
+        enc.set_buffer(1, B::reborrow(partial_o_all_f32))?;
+        enc.set_buffer(2, B::reborrow(partial_lse_all_f32))?;
+        enc.set_bytes(3, &p)?;
+        enc.set_bytes(4, &k_ptrs)?;
+        enc.set_bytes(5, &v_ptrs)?;
+        enc.set_bytes(6, &kvl_arr)?;
+        enc.dispatch_threadgroups((n_heads, num_splits, b), (32, 1, 1))?;
         enc.barrier()?;
 
-        enc.set_kernel(&self.splitkv_pass2_bf16)?;
-        enc.set_buffer(0, partial_o_f32)?;
-        enc.set_buffer(1, partial_lse_f32)?;
-        enc.set_buffer(2, out_rot_bf16)?;
+        enc.set_kernel(p2)?;
+        enc.set_buffer(0, partial_o_all_f32)?;
+        enc.set_buffer(1, partial_lse_all_f32)?;
+        enc.set_buffer(2, out_all_bf16)?;
         enc.set_bytes(3, &p)?;
-        enc.dispatch_threadgroups((hq, 1, 1), (32, 1, 1))
+        enc.dispatch_threadgroups((n_heads, b, 1), (32, 1, 1))?;
+        Ok(true)
+    }
+
+    /// Encodes CUDA-Graph-invariant batched single-token KV append reading per-slot `start_pos`
+    /// from device-visible `start_pos_dev` (`[B]` `u32`), avoiding per-step
+    /// `cuGraphExecKernelNodeSetParams` updates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_kv_append_batched_devpos_bf16(
+        &self,
+        enc: &mut B::Batch,
+        k_in_all_bf16: B::View<'_>,
+        v_in_all_bf16: B::View<'_>,
+        start_pos_dev: B::View<'_>,
+        k_caches: &[B::View<'_>],
+        v_caches: &[B::View<'_>],
+        start_positions: &[u32],
+        capacities: &[u32],
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<bool> {
+        const K: &str = "SharedNopeAttnOps::try_kv_append_batched_devpos_bf16";
+        let Some(ref kernel) = self.kv_append_batched_devpos_bf16 else {
+            return Ok(false);
+        };
+        let b = k_caches.len();
+        if b == 0
+            || b > 16
+            || b != v_caches.len()
+            || b != start_positions.len()
+            || b != capacities.len()
+            || n_kv_heads == 0
+            || head_dim == 0
+        {
+            return Ok(false);
+        }
+        let in_need = checked_bytes(K, &[b, n_kv_heads, head_dim], 2)?;
+        check_len(K, "k_in_all", k_in_all_bf16.len_bytes(), in_need)?;
+        check_len(K, "v_in_all", v_in_all_bf16.len_bytes(), in_need)?;
+        check_len(
+            K,
+            "start_pos_dev",
+            start_pos_dev.len_bytes(),
+            checked_bytes(K, &[b], 4)?,
+        )?;
+        let mut k_ptrs = [0u64; 16];
+        let mut v_ptrs = [0u64; 16];
+        let mut caps = [0u32; 16];
+        for i in 0..b {
+            let cap_i = capacities[i] as usize;
+            if (start_positions[i] as usize) >= cap_i {
+                return Err(BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: format!("slot {i} start_pos >= capacity ({cap_i})"),
+                });
+            }
+            let c_need = checked_bytes(K, &[cap_i, n_kv_heads, head_dim], 2)?;
+            check_len(K, "k_cache", k_caches[i].len_bytes(), c_need)?;
+            check_len(K, "v_cache", v_caches[i].len_bytes(), c_need)?;
+            let (Some(kp), Some(vp)) = (k_caches[i].gpu_address(), v_caches[i].gpu_address())
+            else {
+                return Ok(false);
+            };
+            k_ptrs[i] = kp;
+            v_ptrs[i] = vp;
+            caps[i] = capacities[i];
+        }
+        let p = NopeKvAppendParams {
+            num_tokens: b as u32,
+            n_kv_heads: n_kv_heads as u32,
+            head_dim: head_dim as u32,
+            start_pos: 0,
+            capacity: 0,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        enc.set_kernel(kernel)?;
+        enc.set_buffer(0, k_in_all_bf16)?;
+        enc.set_buffer(1, v_in_all_bf16)?;
+        enc.set_buffer(2, start_pos_dev)?;
+        enc.set_bytes(3, &p)?;
+        enc.set_bytes(4, &k_ptrs)?;
+        enc.set_bytes(5, &v_ptrs)?;
+        enc.set_bytes(6, &caps)?;
+        enc.dispatch_threadgroups(((n_kv_heads * head_dim).div_ceil(64), b, 1), (64, 1, 1))?;
+        Ok(true)
+    }
+
+    /// Encodes CUDA-Graph-invariant batched Split-KV FlashDecoding reading per-slot `kv_len`
+    /// from device-visible `kv_lens_dev` (`[B]` `u32`), avoiding per-step
+    /// `cuGraphExecKernelNodeSetParams` updates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_gqa_decode_splitkv_batched_devlen_bf16(
+        &self,
+        enc: &mut B::Batch,
+        q_all_bf16: B::View<'_>,
+        kv_lens_dev: B::View<'_>,
+        k_caches: &[B::View<'_>],
+        v_caches: &[B::View<'_>],
+        kv_lens: &[u32],
+        partial_o_all_f32: B::View<'_>,
+        partial_lse_all_f32: B::View<'_>,
+        out_all_bf16: B::View<'_>,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        num_splits: usize,
+        max_splits: usize,
+        scale: f32,
+    ) -> Result<bool> {
+        const K: &str = "SharedNopeAttnOps::try_gqa_decode_splitkv_batched_devlen_bf16";
+        let (Some(p1), Some(p2)) = (
+            &self.splitkv_batched_devlen_pass1_bf16,
+            &self.splitkv_batched_pass2_bf16,
+        ) else {
+            return Ok(false);
+        };
+        let b = k_caches.len();
+        if b == 0
+            || b > 16
+            || b != v_caches.len()
+            || b != kv_lens.len()
+            || num_splits == 0
+            || num_splits > max_splits
+            || head_dim == 0
+            || head_dim > NOPE_ATTN_MAX_HEAD_DIM
+            || n_heads == 0
+            || n_kv_heads == 0
+            || !n_heads.is_multiple_of(n_kv_heads)
+            || !scale.is_finite()
+            || scale <= 0.0
+        {
+            return Ok(false);
+        }
+        check_len(
+            K,
+            "q_all",
+            q_all_bf16.len_bytes(),
+            checked_bytes(K, &[b, n_heads, head_dim], 2)?,
+        )?;
+        check_len(
+            K,
+            "kv_lens_dev",
+            kv_lens_dev.len_bytes(),
+            checked_bytes(K, &[b], 4)?,
+        )?;
+        check_len(
+            K,
+            "out_all",
+            out_all_bf16.len_bytes(),
+            checked_bytes(K, &[b, n_heads, head_dim], 2)?,
+        )?;
+        check_len(
+            K,
+            "partial_o_all",
+            partial_o_all_f32.len_bytes(),
+            checked_bytes(K, &[b, n_heads, max_splits, head_dim], 4)?,
+        )?;
+        check_len(
+            K,
+            "partial_lse_all",
+            partial_lse_all_f32.len_bytes(),
+            checked_bytes(K, &[b, n_heads, max_splits, 2], 4)?,
+        )?;
+
+        let mut k_ptrs = [0u64; 16];
+        let mut v_ptrs = [0u64; 16];
+        for i in 0..b {
+            let kvl = kv_lens[i] as usize;
+            if kvl == 0 {
+                return Err(BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: format!("slot {i} kv_len must be non-zero"),
+                });
+            }
+            let c_need = checked_bytes(K, &[kvl, n_kv_heads, head_dim], 2)?;
+            check_len(K, "k_cache", k_caches[i].len_bytes(), c_need)?;
+            check_len(K, "v_cache", v_caches[i].len_bytes(), c_need)?;
+            let (Some(kp), Some(vp)) = (k_caches[i].gpu_address(), v_caches[i].gpu_address())
+            else {
+                return Ok(false);
+            };
+            k_ptrs[i] = kp;
+            v_ptrs[i] = vp;
+        }
+        let p = NopeAttnParams {
+            q_len: b as u32,
+            kv_len: 1,
+            start_pos: 0,
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv_heads as u32,
+            head_dim: head_dim as u32,
+            num_splits: num_splits as u32,
+            group_size: 0,
+            scale,
+            pad0: max_splits as u32,
+            pad1: 0,
+            pad2: 0,
+        };
+
+        enc.set_kernel(p1)?;
+        enc.set_buffer(0, q_all_bf16)?;
+        enc.set_buffer(1, B::reborrow(partial_o_all_f32))?;
+        enc.set_buffer(2, B::reborrow(partial_lse_all_f32))?;
+        enc.set_buffer(3, kv_lens_dev)?;
+        enc.set_bytes(4, &p)?;
+        enc.set_bytes(5, &k_ptrs)?;
+        enc.set_bytes(6, &v_ptrs)?;
+        enc.dispatch_threadgroups((n_heads, num_splits, b), (32, 1, 1))?;
+        enc.barrier()?;
+
+        enc.set_kernel(p2)?;
+        enc.set_buffer(0, partial_o_all_f32)?;
+        enc.set_buffer(1, partial_lse_all_f32)?;
+        enc.set_buffer(2, out_all_bf16)?;
+        enc.set_bytes(3, &p)?;
+        enc.dispatch_threadgroups((n_heads, b, 1), (32, 1, 1))?;
+        Ok(true)
     }
 }
 

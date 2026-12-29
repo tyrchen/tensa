@@ -590,4 +590,205 @@ __device__ __forceinline__ void tensa_wgmma_m64n32k16_rs_bf16(
 }
 #endif
 
+#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// ---------------------------------------------------------------------------
+// Blackwell SM120a Native Hardware Block-Scaled FP4 (NVFP4 [1, 16]) Tensor Core
+// MMA (`mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64`)
+// and hardware E2M1 / UE4M3 quantization primitives.
+// ---------------------------------------------------------------------------
+
+// Packs 8 FP32 values into 1 uint32_t (8 E2M1 nibbles: f0 in bits 0..3 .. f7 in bits 28..31)
+// using 4 single-cycle Blackwell `cvt.rn.satfinite.e2m1x2.f32` instructions.
+__device__ __forceinline__ uint tensa_f32x8_to_e2m1x8(
+    float f0, float f1, float f2, float f3,
+    float f4, float f5, float f6, float f7
+) {
+    uint bits;
+    asm(
+        "{\n\t"
+        ".reg .b8 b0, b1, b2, b3;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\n\t"
+        "mov.b32 %0, {b0, b1, b2, b3};\n\t"
+        "}"
+        : "=r"(bits)
+        : "f"(f0), "f"(f1), "f"(f2), "f"(f3),
+          "f"(f4), "f"(f5), "f"(f6), "f"(f7)
+    );
+    return bits;
+}
+
+// Converts non-negative FP32 scalar to unsigned E4M3 (`UE4M3`, saturating at 448.0).
+__device__ __forceinline__ uchar tensa_f32_to_ue4m3(float s) {
+    ushort tmp;
+    float zero = 0.0f;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(tmp) : "f"(zero), "f"(s));
+    return static_cast<uchar>(tmp & 0xFFu);
+}
+
+// Decodes a single UE4M3 scale byte back to FP32 via SM89+/SM120 hardware `cvt.rn.f16x2.e4m3x2`.
+__device__ __forceinline__ float tensa_ue4m3_to_f32(uchar b) {
+    uint h01;
+    ushort in_u16 = static_cast<ushort>(b);
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h01) : "h"(in_u16));
+    float out;
+    ushort h0 = static_cast<ushort>(h01 & 0xFFFFu);
+    asm("cvt.f32.f16 %0, %1;" : "=f"(out) : "h"(h0));
+    return out;
+}
+
+__device__ __forceinline__ void tensa_red_add_f32(float* addr, float val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("red.relaxed.gpu.global.add.f32 [%0], %1;" :: "l"(addr), "f"(val) : "memory");
+#else
+    atomicAdd(addr, val);
+#endif
+}
+
+__device__ __forceinline__ void tensa_quant_f32x16_to_nvfp4(
+    const float x[16],
+    float inv_input_scale,
+    uint& out_pk0,
+    uint& out_pk1,
+    uchar& out_sf
+) {
+    const float amax0 = fmaxf(
+        fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3]))),
+        fmaxf(fmaxf(fabsf(x[4]), fabsf(x[5])), fmaxf(fabsf(x[6]), fabsf(x[7])))
+    );
+    const float amax1 = fmaxf(
+        fmaxf(fmaxf(fabsf(x[8]), fabsf(x[9])), fmaxf(fabsf(x[10]), fabsf(x[11]))),
+        fmaxf(fmaxf(fabsf(x[12]), fabsf(x[13])), fmaxf(fabsf(x[14]), fabsf(x[15])))
+    );
+    const float raw_sf = fminf(fmaxf(amax0, amax1) * (1.0f / 6.0f) * inv_input_scale, 448.0f);
+    const uchar sf_byte = tensa_f32_to_ue4m3(raw_sf);
+    const float sf_q = tensa_ue4m3_to_f32(sf_byte);
+    const float inv_q = (sf_q > 0.0f) ? (inv_input_scale / sf_q) : 0.0f;
+    out_pk0 = tensa_f32x8_to_e2m1x8(
+        x[0] * inv_q, x[1] * inv_q, x[2] * inv_q, x[3] * inv_q,
+        x[4] * inv_q, x[5] * inv_q, x[6] * inv_q, x[7] * inv_q
+    );
+    out_pk1 = tensa_f32x8_to_e2m1x8(
+        x[8] * inv_q, x[9] * inv_q, x[10] * inv_q, x[11] * inv_q,
+        x[12] * inv_q, x[13] * inv_q, x[14] * inv_q, x[15] * inv_q
+    );
+    out_sf = sf_byte;
+}
+
+// Quantizes 16 contiguous global-memory BF16 activations into 8 bytes (2 x uint32_t) of packed
+// E2M1 + 1 UE4M3 block scale using `inv_input_scale = 1.0f / input_scale`.
+__device__ __forceinline__ void tensa_quant_bf16x16_to_nvfp4(
+    const bf16_t* src,
+    float inv_input_scale,
+    uint& out_pk0,
+    uint& out_pk1,
+    uchar& out_sf
+) {
+    float x[16];
+    if ((reinterpret_cast<size_t>(src) & 15u) == 0u) {
+        const uint4* p4 = reinterpret_cast<const uint4*>(src);
+        const uint4 v0 = __ldg(p4);
+        const uint4 v1 = __ldg(p4 + 1u);
+        x[ 0] = bf16_to_f32(v0.x & 0xFFFFu); x[ 1] = bf16_to_f32(v0.x >> 16);
+        x[ 2] = bf16_to_f32(v0.y & 0xFFFFu); x[ 3] = bf16_to_f32(v0.y >> 16);
+        x[ 4] = bf16_to_f32(v0.z & 0xFFFFu); x[ 5] = bf16_to_f32(v0.z >> 16);
+        x[ 6] = bf16_to_f32(v0.w & 0xFFFFu); x[ 7] = bf16_to_f32(v0.w >> 16);
+        x[ 8] = bf16_to_f32(v1.x & 0xFFFFu); x[ 9] = bf16_to_f32(v1.x >> 16);
+        x[10] = bf16_to_f32(v1.y & 0xFFFFu); x[11] = bf16_to_f32(v1.y >> 16);
+        x[12] = bf16_to_f32(v1.z & 0xFFFFu); x[13] = bf16_to_f32(v1.z >> 16);
+        x[14] = bf16_to_f32(v1.w & 0xFFFFu); x[15] = bf16_to_f32(v1.w >> 16);
+    } else {
+        const float4 a0 = bf16x4_to_f32x4(src);
+        const float4 a1 = bf16x4_to_f32x4(src + 4u);
+        const float4 a2 = bf16x4_to_f32x4(src + 8u);
+        const float4 a3 = bf16x4_to_f32x4(src + 12u);
+        x[ 0] = a0.x; x[ 1] = a0.y; x[ 2] = a0.z; x[ 3] = a0.w;
+        x[ 4] = a1.x; x[ 5] = a1.y; x[ 6] = a1.z; x[ 7] = a1.w;
+        x[ 8] = a2.x; x[ 9] = a2.y; x[10] = a2.z; x[11] = a2.w;
+        x[12] = a3.x; x[13] = a3.y; x[14] = a3.z; x[15] = a3.w;
+    }
+    tensa_quant_f32x16_to_nvfp4(x, inv_input_scale, out_pk0, out_pk1, out_sf);
+}
+
+// Quantizes 16 contiguous shared-memory BF16 activations (16B-aligned) directly via `ld.shared.v4`
+// with zero global memory re-reads (for fused RMSNorm/GatedNorm -> NVFP4 epilogues).
+__device__ __forceinline__ void tensa_quant_smem_bf16x16_to_nvfp4(
+    const bf16_t* src,
+    float inv_input_scale,
+    uint& out_pk0,
+    uint& out_pk1,
+    uchar& out_sf
+) {
+    float x[16];
+    const uint4* p4 = reinterpret_cast<const uint4*>(src);
+    const uint4 v0 = p4[0];
+    const uint4 v1 = p4[1];
+    x[ 0] = bf16_to_f32(v0.x & 0xFFFFu); x[ 1] = bf16_to_f32(v0.x >> 16);
+    x[ 2] = bf16_to_f32(v0.y & 0xFFFFu); x[ 3] = bf16_to_f32(v0.y >> 16);
+    x[ 4] = bf16_to_f32(v0.z & 0xFFFFu); x[ 5] = bf16_to_f32(v0.z >> 16);
+    x[ 6] = bf16_to_f32(v0.w & 0xFFFFu); x[ 7] = bf16_to_f32(v0.w >> 16);
+    x[ 8] = bf16_to_f32(v1.x & 0xFFFFu); x[ 9] = bf16_to_f32(v1.x >> 16);
+    x[10] = bf16_to_f32(v1.y & 0xFFFFu); x[11] = bf16_to_f32(v1.y >> 16);
+    x[12] = bf16_to_f32(v1.z & 0xFFFFu); x[13] = bf16_to_f32(v1.z >> 16);
+    x[14] = bf16_to_f32(v1.w & 0xFFFFu); x[15] = bf16_to_f32(v1.w >> 16);
+    tensa_quant_f32x16_to_nvfp4(x, inv_input_scale, out_pk0, out_pk1, out_sf);
+}
+
+// Blackwell SM120a native block-scaled NVFP4 [1, 16] Tensor Core MMA:
+//   D[16, 8] = (A_e2m1[16, 64] * SFA_ue4m3[16, 4]) @ (B_e2m1[8, 64] * SFB_ue4m3[8, 4])^T + C[16, 8]
+// Accumulator layout `d[0..3]` matches `mma.sync.aligned.m16n8k16`.
+// Scale ownership (`bid=0, tid=0`):
+//   sfa: lane `(4*g + 0)` holds row `g`, lane `(4*g + 1)` holds row `g + 8` (4 packed UE4M3 bytes).
+//   sfb: lane `(4*g + 0)` holds col `g` (4 packed UE4M3 bytes).
+__device__ __forceinline__ void tensa_mma_m16n8k64_nvfp4(
+    float (&d)[4],
+    const uint (&a)[4],
+    const uint (&b)[2],
+    const float (&c)[4],
+    uint sfa,
+    uint sfb
+) {
+    const ushort zero_id = 0u;
+    asm volatile(
+        "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%10, %11, %12, %13}, "
+        "{%14}, {%15, %16}, "
+        "{%17}, {%18, %19};\n"
+        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b[0]), "r"(b[1]),
+          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]),
+          "r"(sfa), "h"(zero_id), "h"(zero_id),
+          "r"(sfb), "h"(zero_id), "h"(zero_id)
+    );
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Constant-offset `.param` table selectors (prevents NVRTC `.local` spills
+// when indexing by-value 16-entry pointer/scalar tables with runtime slot id).
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ ulong tensa_select_u64_16(const ulong (&a)[16], uint i) {
+    switch (i) {
+        case  0u: return a[ 0]; case  1u: return a[ 1]; case  2u: return a[ 2]; case  3u: return a[ 3];
+        case  4u: return a[ 4]; case  5u: return a[ 5]; case  6u: return a[ 6]; case  7u: return a[ 7];
+        case  8u: return a[ 8]; case  9u: return a[ 9]; case 10u: return a[10]; case 11u: return a[11];
+        case 12u: return a[12]; case 13u: return a[13]; case 14u: return a[14]; default:  return a[15];
+    }
+}
+
+__device__ __forceinline__ uint tensa_select_u32_16(const uint (&a)[16], uint i) {
+    switch (i) {
+        case  0u: return a[ 0]; case  1u: return a[ 1]; case  2u: return a[ 2]; case  3u: return a[ 3];
+        case  4u: return a[ 4]; case  5u: return a[ 5]; case  6u: return a[ 6]; case  7u: return a[ 7];
+        case  8u: return a[ 8]; case  9u: return a[ 9]; case 10u: return a[10]; case 11u: return a[11];
+        case 12u: return a[12]; case 13u: return a[13]; case 14u: return a[14]; default:  return a[15];
+    }
+}
+
 #endif  // TENSA_COMMON_CUH

@@ -402,6 +402,112 @@ mod gpu_parity {
             let got: u32 = out_idx.read_scalar(0)?;
             assert_eq!(got as usize, target_idx, "bits={bits}");
         }
+
+        // 3. Fused sparse `allow_mask` argmax (denying `target_idx`, allowing a narrow subset).
+        let allowed_alt = 19usize;
+        let allowed_top = 413usize;
+        for row_idx in [allowed_alt, allowed_top] {
+            let gain = if row_idx == allowed_top { 1.5 } else { 0.8 };
+            for i in 0..k {
+                w_bf16[row_idx * k + i] = bf16::from_f32(x[i].to_f32() * gain);
+            }
+        }
+        let w_bytes2 = bf16_to_bytes(&w_bf16);
+        let w_buf2 = dev.device_buffer_from_slice(&w_bytes2)?;
+        let mut mask_words = vec![0u32; vocab.div_ceil(32)];
+        mask_words[allowed_alt / 32] |= 1u32 << (allowed_alt % 32);
+        mask_words[allowed_top / 32] |= 1u32 << (allowed_top % 32);
+        let mask_buf = dev.device_buffer_from_slice(&mask_words)?;
+
+        if ops.has_masked_lm_head_argmax(None) {
+            let mut batch = dev.begin_batch()?;
+            ops.lm_head_argmax_bf16_masked(
+                &mut batch,
+                x_buf.view(),
+                w_buf2.view(),
+                mask_buf.view(),
+                p_vals.view(),
+                p_idxs.view(),
+                out_idx.view(),
+                vocab as u32,
+                k as u32,
+            )?;
+            batch.commit_and_wait()?;
+            let got: u32 = out_idx.read_scalar(0)?;
+            assert_eq!(got as usize, allowed_top, "masked BF16 argmax mismatch");
+        }
+        for bits in [8_u32, 4_u32] {
+            if ops.has_masked_lm_head_argmax(Some(bits)) {
+                let qw = QuantWeight::from_bf16_bytes(dev.as_ref(), &w_bytes2, vocab, k, bits, 64)?;
+                let mut batch = dev.begin_batch()?;
+                ops.lm_head_argmax_quantized_masked(
+                    &mut batch,
+                    x_buf.view(),
+                    qw.as_view(),
+                    mask_buf.view(),
+                    p_vals.view(),
+                    p_idxs.view(),
+                    out_idx.view(),
+                )?;
+                batch.commit_and_wait()?;
+                let got: u32 = out_idx.read_scalar(0)?;
+                assert_eq!(got as usize, allowed_top, "masked Q{bits} argmax mismatch");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_match_cpu_for_q4_smallm_and_medm_all_groups() -> Result<()> {
+        let (dev, ops) = load_ops()?;
+        // Exercises `qmv_affine_4b` (m=1), `qmv_affine_4b_smallm` (m=2..=8), `qmv_affine_4b_medm`
+        // (m=9..=16), and `qmm_affine_4b` (m=35) across all affine group sizes {32, 64, 128} and
+        // both aligned (k=512, n=130) and non-power-of-two (k=384, n=70) shapes.
+        for (k, n) in [(384_usize, 70_usize), (512, 130)] {
+            let max_m = 35_usize;
+            let inputs: Vec<_> = (0..max_m * k)
+                .map(|i| bf16::from_f32(((i * 17 + i / 11) % 15) as f32 / 16.0 - 0.5))
+                .collect();
+            let x = dev.device_buffer_from_slice(&bf16_to_bytes(&inputs))?;
+            for gs in [32_usize, 64, 128] {
+                let (qw, dense) = packed_fixture(&dev, 4, gs, n, k)?;
+                let w = qw.as_view();
+                let mut ref_f32 = Vec::with_capacity(max_m * n);
+                let mut ref_bf16_w = Vec::with_capacity(max_m * n);
+                for row in inputs.chunks_exact(k) {
+                    for weight in dense.chunks_exact(k) {
+                        ref_f32.push(bf16::from_f32(
+                            row.iter().zip(weight).map(|(a, b)| a.to_f32() * b).sum(),
+                        ));
+                        ref_bf16_w.push(bf16::from_f32(
+                            row.iter()
+                                .zip(weight)
+                                .map(|(a, b)| a.to_f32() * bf16::from_f32(*b).to_f32())
+                                .sum(),
+                        ));
+                    }
+                }
+                for m in [1_usize, 2, 3, 4, 8, 9, 12, 16, 35] {
+                    let y = dev.alloc_buffer(m * n * 2, Placement::Host)?;
+                    let mut batch = dev.begin_batch()?;
+                    ops.linear_affine_quantized(&mut batch, x.view(), w, y.view(), m as u32)?;
+                    batch.commit_and_wait()?;
+                    let got = bytes_to_bf16(y.as_bytes()?);
+                    let expected = if cfg!(feature = "cuda") && m > 16 {
+                        &ref_bf16_w[..m * n]
+                    } else {
+                        &ref_f32[..m * n]
+                    };
+                    for (i, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+                        let diff = (g.to_f32() - e.to_f32()).abs();
+                        assert!(
+                            diff <= 2e-2 * e.to_f32().abs().max(1.0),
+                            "q4 k={k} n={n} gs={gs} m={m} i={i}: got={g} expected={e} diff={diff}"
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

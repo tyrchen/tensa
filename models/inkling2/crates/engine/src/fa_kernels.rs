@@ -138,6 +138,7 @@ pub struct Inkling2FaKernels<B: Backend> {
     relbias_fa_decode_split_bf16: B::Kernel,
     relbias_fa_decode_split_gqa3_bf16: B::Kernel,
     relbias_fa_reduce_bf16: B::Kernel,
+    relbias_fa_prefill_tc_d128_bf16: Option<B::Kernel>,
     relbias_fa_q4_prefill: B::Kernel,
     relbias_fa_q4_decode_split: B::Kernel,
     dummy_buf: B::Buffer,
@@ -164,6 +165,11 @@ impl<B: Backend> Inkling2FaKernels<B> {
             relbias_fa_decode_split_gqa3_bf16: lib
                 .kernel("inkling2_relbias_fa_decode_split_gqa3_bf16")?,
             relbias_fa_reduce_bf16: lib.kernel("inkling2_relbias_fa_reduce_bf16")?,
+            relbias_fa_prefill_tc_d128_bf16: dev
+                .caps()
+                .has_matrix_units
+                .then(|| lib.kernel("inkling2_relbias_fa_prefill_tc_d128_bf16").ok())
+                .flatten(),
             relbias_fa_q4_prefill: lib.kernel("inkling2_relbias_fa_q4_prefill")?,
             relbias_fa_q4_decode_split: lib.kernel("inkling2_relbias_fa_q4_decode_split")?,
             dummy_buf: dev.alloc_zeroed_buffer(64, Placement::Device)?,
@@ -352,6 +358,25 @@ impl<B: Backend> Inkling2FaKernels<B> {
             Some(v) => B::reborrow(v),
             None => B::reborrow(self.dummy_buf.view()),
         };
+        if ql >= 16
+            && hd == 128
+            && dr <= 64
+            && let Some(ref tc) = self.relbias_fa_prefill_tc_d128_bf16
+        {
+            enc.set_kernel(tc)?;
+            enc.set_buffer(0, q)?;
+            enc.set_buffer(1, k_cache)?;
+            enc.set_buffer(2, v_cache)?;
+            enc.set_buffer(3, k_in)?;
+            enc.set_buffer(4, v_in)?;
+            enc.set_buffer(5, pt_view)?;
+            enc.set_buffer(6, r)?;
+            enc.set_buffer(7, p_rel_t)?;
+            enc.set_buffer(8, sink_f32)?;
+            enc.set_buffer(9, out)?;
+            enc.set_bytes(10, &params)?;
+            return enc.dispatch_threadgroups((nh, ql.div_ceil(64), 1), (128, 1, 1));
+        }
         let use_gqa3 = hd == 128 && dr <= 32 && nh == 3 * nkv;
         if use_gqa3 {
             enc.set_kernel(&self.relbias_fa_prefill_gqa3_bf16)?;

@@ -130,7 +130,10 @@ pub use mamba2_bwd::{
 pub use metal::TENSA_OPS_METALLIB;
 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
 pub use metal::{SharedBf16Ops, SharedF32Ops, SharedOpsLibrary, TENSA_OPS_METALLIB};
-pub use moe_relu2::{Add3RmsNormParams, Relu2ElemParams, Relu2MoeParams, SharedRelu2MoeOps};
+pub use moe_relu2::{
+    Add3RmsNormParams, Nvfp4QuantRowsParams, Relu2ElemParams, Relu2MoeParams, SharedRelu2MoeOps,
+    nvfp4_moe_preq_scratch_bytes,
+};
 pub use moe_router::{
     LOGITS_TOPK_CHUNK_SIZE, LOGITS_TOPK_MAX_K, LogitsTopKParams, MOE_ROUTER_MAX_EXPERTS,
     MOE_ROUTER_MAX_TOP_K, MoeFusedRouterParams, MoeSigmoidRouterParams, SharedMoeRouterOps,
@@ -140,8 +143,9 @@ pub use moe_train::{
     MoeGroupedGemmParams, MoePermuteParams, MoeRouterTrainParams, SharedMoeTrainOps, moe_max_tiles,
 };
 pub use nvfp::{
-    Mxfp8MatParams, Mxfp8View, NVFP_NAX_MIN_M, Nvfp4MatParams, Nvfp4View, NvfpMoeParams,
-    QkL2ClipLogScaleParams, SharedNvfpOps, SituGluParams, SoftcapParams,
+    Mxfp8MatParams, Mxfp8View, NVFP_NAX_MIN_M, Nvfp4MatParams, Nvfp4View, Nvfp4W4a4MatParams,
+    NvfpMoeParams, QkL2ClipLogScaleParams, SharedNvfpOps, SituGluParams, SoftcapParams,
+    nvfp4_dense_preq_scratch_bytes,
 };
 pub use nvfp_moe_grouped::{NVFP_MOE_GROUPED_MAX_EXPERTS, NVFP_MOE_TILE_BYTES};
 pub use optim_fused::{

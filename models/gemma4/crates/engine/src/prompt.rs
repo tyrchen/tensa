@@ -98,6 +98,30 @@ impl PreparedPrompt {
         self.images.len()
     }
 
+    /// Tokenized prompt IDs including template controls and image soft-token placeholders.
+    #[must_use]
+    pub fn token_ids(&self) -> &[u32] {
+        &self.token_ids
+    }
+
+    /// Cache-key tokens aligned 1:1 with [`Self::token_ids`] for KV prefix matching.
+    #[must_use]
+    pub fn cache_tokens(&self) -> &[CacheToken] {
+        &self.cache_tokens
+    }
+
+    /// Per-request cooperative cancellation signal.
+    #[must_use]
+    pub const fn cancel_flag(&self) -> &Arc<AtomicBool> {
+        &self.cancel
+    }
+
+    /// Optional deterministic RNG seed attached to this request.
+    #[must_use]
+    pub const fn seed(&self) -> Option<u64> {
+        self.seed
+    }
+
     /// Attaches a per-request cancellation signal and optional deterministic RNG seed.
     #[must_use]
     pub fn with_controls(mut self, cancel: Arc<AtomicBool>, seed: Option<u64>) -> Self {

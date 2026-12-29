@@ -277,6 +277,80 @@ impl<B: Backend> Inkling2Model<B> {
         )
     }
 
+    /// Returns `true` when this model can execute T=1 greedy decode via fused zero-copy GPU
+    /// LM-head argmax (`4 B` D2H instead of `[eff_vocab]` FP32 logits + softcap + CPU scan,
+    /// `clade:DES-541` #I7).
+    #[inline]
+    #[must_use]
+    pub fn supports_greedy_gpu_argmax(&self) -> bool {
+        self.kernels.quant_ops().is_some() && self.weights.unembed_view().is_some()
+    }
+
+    /// Runs a single-token (`T == 1`) forward pass and returns the greedy argmax token ID directly
+    /// from the GPU (`4 B` readback, skipping `[eff_vocab]` logit materialization and monotonic
+    /// softcap, `clade:DES-541` #I7).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Inkling2Error::InvalidArgs`] if `token_id` is out of range, cache capacity is
+    /// exceeded, or zero-copy argmax is unsupported on this weight backend.
+    pub fn forward_token_greedy_argmax(
+        &self,
+        token_id: u32,
+        cache: &mut LoopedStateCache<B>,
+    ) -> Result<u32> {
+        if !self.supports_greedy_gpu_argmax() {
+            return Err(Inkling2Error::InvalidArgs(
+                "greedy GPU argmax unavailable for this weight backend".to_owned(),
+            ));
+        }
+        let tc = &self.cfg.text_config;
+        let d = tc.hidden_size;
+        cache.check_geometry(tc, &self.schedule)?;
+        if (token_id as usize) >= tc.vocab_size {
+            return Err(Inkling2Error::InvalidArgs(format!(
+                "token_id = {token_id} out of range (vocab_size = {})",
+                tc.vocab_size
+            )));
+        }
+        let start_pos = cache.committed_len();
+        let end_pos = start_pos
+            .checked_add(1)
+            .ok_or_else(|| Inkling2Error::InvalidArgs("position overflow".to_owned()))?;
+        if end_pos > cache.max_seq_len() {
+            return Err(Inkling2Error::InvalidArgs(format!(
+                "sequence length {end_pos} exceeds cache capacity {}",
+                cache.max_seq_len()
+            )));
+        }
+        let max_blocks = self.schedule.max_block_stack_depth();
+        let eff_vocab = tc.effective_vocab_size();
+        let block_stride_bytes = crate::model_aux::checked_size(&[1, d, 4])?;
+        let mut scratch =
+            cache.take_or_alloc_scratch(self.dev.as_ref(), tc, 1, max_blocks, 1, 0)?;
+        let res = self
+            .run_forward_with_scratch(
+                ForwardInput::Tokens(&[token_id]),
+                cache,
+                &mut scratch,
+                1,
+                start_pos,
+                end_pos,
+                block_stride_bytes,
+                1,
+                eff_vocab,
+                false,
+                true,
+                &[],
+                false,
+                true,
+                true,
+            )
+            .and_then(|_| Ok(scratch.argmax_out_idx.read_scalar::<u32>(0)?));
+        cache.put_scratch(scratch);
+        res
+    }
+
     /// Runs a full 48-logical-layer forward pass while capturing the final token's FP32 hidden
     /// state at each 1-indexed visit step in `tap_visit_ids` with zero extra host syncs.
     pub fn forward_tokens_with_taps(
@@ -365,6 +439,7 @@ impl<B: Backend> Inkling2Model<B> {
             tap_visit_ids,
             true,
             true,
+            false,
         );
         cache.put_scratch(scratch);
         res.map(|_| ())
@@ -557,6 +632,7 @@ impl<B: Backend> Inkling2Model<B> {
             tap_visit_ids,
             false,
             false,
+            false,
         );
         cache.put_scratch(scratch);
         res
@@ -579,6 +655,7 @@ impl<B: Backend> Inkling2Model<B> {
         tap_visit_ids: &[usize],
         fused_snapshot: bool,
         skip_host_collect: bool,
+        use_greedy_gpu_argmax: bool,
     ) -> Result<ForwardOutput> {
         let tc = &self.cfg.text_config;
         let d = tc.hidden_size;
@@ -661,6 +738,9 @@ impl<B: Backend> Inkling2Model<B> {
             moe_bf16,
             logits_bf16_buf,
             logits_buf,
+            argmax_p_vals,
+            argmax_p_idxs,
+            argmax_out_idx,
             ..
         } = scratch;
 
@@ -1233,6 +1313,7 @@ impl<B: Backend> Inkling2Model<B> {
             total_visits,
             logits_bf16_buf,
             logits_buf,
+            use_greedy_gpu_argmax.then_some((argmax_p_vals, argmax_p_idxs, argmax_out_idx)),
             t_len,
             last_logits_only,
         )?;

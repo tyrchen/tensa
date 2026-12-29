@@ -121,16 +121,32 @@ fn checked_bytes(kernel: &'static str, dims: &[usize], elem_bytes: usize) -> Res
     Ok(acc)
 }
 
+/// Variable-length sequence slice descriptor table passed by value to batched Mamba-2
+/// short-prefill CUDA kernels (`1 <= B <= 16`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct Mamba2VarlenTable16 {
+    offsets: [u32; 16],
+    lens: [u32; 16],
+}
+
 /// Pre-compiled backend-generic Mamba-2 compute pipelines loaded from `tensa-ops`.
 pub struct SharedMamba2Ops<B: Backend> {
     conv1d_silu_bf16: B::Kernel,
+    conv1d_silu_tiled_bf16: Option<B::Kernel>,
+    conv1d_silu_batched_bf16: Option<B::Kernel>,
+    conv1d_silu_varlen_batched_bf16: Option<B::Kernel>,
     conv1d_silu_verify_bf16: B::Kernel,
     ssm_step_f32: B::Kernel,
+    ssm_step_batched_f32: Option<B::Kernel>,
+    ssm_varlen_batched_f32: Option<B::Kernel>,
     ssm_verify_f32: B::Kernel,
     ssd_prep_dt_acs_f32: B::Kernel,
     ssd_chunk_dstate_f32: B::Kernel,
+    ssd_chunk_dstate_tc_f32: Option<B::Kernel>,
     ssd_inter_chunk_scan_f32: B::Kernel,
     ssd_chunk_output_f32: B::Kernel,
+    ssd_chunk_output_tc_f32: Option<B::Kernel>,
     grouped_rmsnorm_gated_bf16: B::Kernel,
     copy_u32: B::Kernel,
     dummy_buf: B::Buffer,
@@ -149,15 +165,38 @@ impl<B: Backend> SharedMamba2Ops<B> {
     ///
     /// Propagates missing-kernel or dummy buffer allocation errors.
     pub fn from_library(dev: &B, lib: &B::Library) -> Result<Self> {
+        let is_cuda = dev.caps().kind == tensa_core::DeviceKind::Cuda;
+        let has_tc = dev.caps().has_matrix_units && is_cuda;
         Ok(Self {
             conv1d_silu_bf16: lib.kernel("mamba2_conv1d_silu_bf16")?,
+            conv1d_silu_tiled_bf16: is_cuda
+                .then(|| lib.kernel("mamba2_conv1d_silu_tiled_bf16").ok())
+                .flatten(),
+            conv1d_silu_batched_bf16: is_cuda
+                .then(|| lib.kernel("mamba2_conv1d_silu_batched_bf16").ok())
+                .flatten(),
+            conv1d_silu_varlen_batched_bf16: is_cuda
+                .then(|| lib.kernel("mamba2_conv1d_silu_varlen_batched_bf16").ok())
+                .flatten(),
             conv1d_silu_verify_bf16: lib.kernel("mamba2_conv1d_silu_verify_bf16")?,
             ssm_step_f32: lib.kernel("mamba2_ssm_step_f32")?,
+            ssm_step_batched_f32: is_cuda
+                .then(|| lib.kernel("mamba2_ssm_step_batched_f32").ok())
+                .flatten(),
+            ssm_varlen_batched_f32: is_cuda
+                .then(|| lib.kernel("mamba2_ssm_varlen_batched_f32").ok())
+                .flatten(),
             ssm_verify_f32: lib.kernel("mamba2_ssm_verify_f32")?,
             ssd_prep_dt_acs_f32: lib.kernel("mamba2_ssd_prep_dt_acs_f32")?,
             ssd_chunk_dstate_f32: lib.kernel("mamba2_ssd_chunk_dstate_f32")?,
+            ssd_chunk_dstate_tc_f32: has_tc
+                .then(|| lib.kernel("mamba2_ssd_chunk_dstate_tc_f32").ok())
+                .flatten(),
             ssd_inter_chunk_scan_f32: lib.kernel("mamba2_ssd_inter_chunk_scan_f32")?,
             ssd_chunk_output_f32: lib.kernel("mamba2_ssd_chunk_output_f32")?,
+            ssd_chunk_output_tc_f32: has_tc
+                .then(|| lib.kernel("mamba2_ssd_chunk_output_tc_f32").ok())
+                .flatten(),
             grouped_rmsnorm_gated_bf16: lib.kernel("mamba2_grouped_rmsnorm_gated_bf16")?,
             copy_u32: lib.kernel("mamba2_copy_u32")?,
             dummy_buf: dev.alloc_zeroed_buffer(64, Placement::Device)?,
@@ -238,6 +277,24 @@ impl<B: Backend> SharedMamba2Ops<B> {
 
         let mut params = p;
         params.has_bias = u32::from(conv_b_bf16.is_some());
+
+        if t >= 16
+            && ck == 4
+            && let Some(ref tiled) = self.conv1d_silu_tiled_bf16
+        {
+            enc.set_kernel(tiled)?;
+            enc.set_buffer(0, proj_in_bf16)?;
+            enc.set_buffer(1, prev_conv_state_bf16)?;
+            enc.set_buffer(2, conv_w_bf16)?;
+            match conv_b_bf16 {
+                Some(b) => enc.set_buffer(3, b)?,
+                None => enc.set_buffer(3, self.dummy_buf.view())?,
+            }
+            enc.set_buffer(4, x_bc_out_bf16)?;
+            enc.set_buffer(5, new_conv_state_bf16)?;
+            enc.set_bytes(6, &params)?;
+            return enc.dispatch_threadgroups((cd.div_ceil(64), t.div_ceil(16), 1), (64, 1, 1));
+        }
 
         enc.set_kernel(&self.conv1d_silu_bf16)?;
         enc.set_buffer(0, proj_in_bf16)?;
@@ -670,7 +727,7 @@ impl<B: Backend> SharedMamba2Ops<B> {
             checked_bytes(K, &[t, h, dh], 4)?,
         )?;
 
-        // Stage 3a: dt & chunk-local A_cumsum
+        // Stage 3a: dt & chunk-local A_cumsum (32-lane warp-parallel prefix scan)
         enc.set_kernel(&self.ssd_prep_dt_acs_f32)?;
         enc.set_buffer(0, proj_in_bf16)?;
         enc.set_buffer(1, a_log_f32)?;
@@ -678,17 +735,30 @@ impl<B: Backend> SharedMamba2Ops<B> {
         enc.set_buffer(3, B::reborrow(dt_scratch_f32))?;
         enc.set_buffer(4, B::reborrow(acs_scratch_f32))?;
         enc.set_bytes(5, &p)?;
-        enc.dispatch_threadgroups((c, h, 1), (1, 1, 1))?;
+        enc.dispatch_threadgroups((c, h, 1), (32, 1, 1))?;
         enc.barrier()?;
 
-        // Stage 3b: intra-chunk state contribution (4 p_idx per TG)
-        enc.set_kernel(&self.ssd_chunk_dstate_f32)?;
-        enc.set_buffer(0, B::reborrow(x_bc_bf16))?;
-        enc.set_buffer(1, B::reborrow(dt_scratch_f32))?;
-        enc.set_buffer(2, B::reborrow(acs_scratch_f32))?;
-        enc.set_buffer(3, B::reborrow(chunk_states_f32))?;
-        enc.set_bytes(4, &p)?;
-        enc.dispatch_threadgroups((c, h, dh.div_ceil(4)), (32, 1, 1))?;
+        let use_tc_ssd = dh == 64 && ns == 128 && (64..=128).contains(&q) && t >= 64;
+
+        // Stage 3b: intra-chunk state contribution (SM80+ BF16 Tensor Core for d_head=64,
+        // n_state=128, chunk>=64; otherwise vectorized 4-row SIMT)
+        if use_tc_ssd && let Some(tc_dstate) = self.ssd_chunk_dstate_tc_f32.as_ref() {
+            enc.set_kernel(tc_dstate)?;
+            enc.set_buffer(0, B::reborrow(x_bc_bf16))?;
+            enc.set_buffer(1, B::reborrow(dt_scratch_f32))?;
+            enc.set_buffer(2, B::reborrow(acs_scratch_f32))?;
+            enc.set_buffer(3, B::reborrow(chunk_states_f32))?;
+            enc.set_bytes(4, &p)?;
+            enc.dispatch_threadgroups((c, h, 1), (128, 1, 1))?;
+        } else {
+            enc.set_kernel(&self.ssd_chunk_dstate_f32)?;
+            enc.set_buffer(0, B::reborrow(x_bc_bf16))?;
+            enc.set_buffer(1, B::reborrow(dt_scratch_f32))?;
+            enc.set_buffer(2, B::reborrow(acs_scratch_f32))?;
+            enc.set_buffer(3, B::reborrow(chunk_states_f32))?;
+            enc.set_bytes(4, &p)?;
+            enc.dispatch_threadgroups((c, h, dh.div_ceil(4)), (32, 1, 1))?;
+        }
         enc.barrier()?;
 
         // Stage 3c: inter-chunk scan (writes pre-chunk state into chunk_states and final into
@@ -701,17 +771,31 @@ impl<B: Backend> SharedMamba2Ops<B> {
         enc.dispatch_threadgroups((h, dh, 1), (32, 1, 1))?;
         enc.barrier()?;
 
-        // Stage 3d: 4-token-tiled fused Y_diag + Y_off + D*x
-        let row_z = t.min(q).div_ceil(4);
-        enc.set_kernel(&self.ssd_chunk_output_f32)?;
-        enc.set_buffer(0, x_bc_bf16)?;
-        enc.set_buffer(1, dt_scratch_f32)?;
-        enc.set_buffer(2, acs_scratch_f32)?;
-        enc.set_buffer(3, chunk_states_f32)?;
-        enc.set_buffer(4, d_skip_f32)?;
-        enc.set_buffer(5, y_out_f32)?;
-        enc.set_bytes(6, &p)?;
-        enc.dispatch_threadgroups((c, h, row_z), (128, 1, 1))
+        // Stage 3d: fused Y_diag + Y_off + D*x (SM80+ 3-GEMM on-chip SMEM Tensor Core for
+        // d_head=64, n_state=128, chunk>=64; otherwise coalesced 4-token SIMT)
+        if use_tc_ssd && let Some(tc_out) = self.ssd_chunk_output_tc_f32.as_ref() {
+            let row_z = t.min(q).div_ceil(64);
+            enc.set_kernel(tc_out)?;
+            enc.set_buffer(0, x_bc_bf16)?;
+            enc.set_buffer(1, dt_scratch_f32)?;
+            enc.set_buffer(2, acs_scratch_f32)?;
+            enc.set_buffer(3, chunk_states_f32)?;
+            enc.set_buffer(4, d_skip_f32)?;
+            enc.set_buffer(5, y_out_f32)?;
+            enc.set_bytes(6, &p)?;
+            enc.dispatch_threadgroups((c, h, row_z), (128, 1, 1))
+        } else {
+            let row_z = t.min(q).div_ceil(4);
+            enc.set_kernel(&self.ssd_chunk_output_f32)?;
+            enc.set_buffer(0, x_bc_bf16)?;
+            enc.set_buffer(1, dt_scratch_f32)?;
+            enc.set_buffer(2, acs_scratch_f32)?;
+            enc.set_buffer(3, chunk_states_f32)?;
+            enc.set_buffer(4, d_skip_f32)?;
+            enc.set_buffer(5, y_out_f32)?;
+            enc.set_bytes(6, &p)?;
+            enc.dispatch_threadgroups((c, h, row_z), (128, 1, 1))
+        }
     }
 
     /// Encodes `MambaRMSNormGated` (`norm_before_gate = false`): `RMSNorm_group(y * silu(z)) * w`.
@@ -776,6 +860,436 @@ impl<B: Backend> SharedMamba2Ops<B> {
         enc.set_buffer(3, out_bf16)?;
         enc.set_bytes(4, &p)?;
         enc.dispatch_threadgroups((p.n_groups as usize, t, 1), (128, 1, 1))
+    }
+
+    /// Encodes pointer-table batched Conv1d + SiLU + state update across `1..=16` independent
+    /// decode slots in a single GPU launch when supported by the backend (CUDA). Returns
+    /// `Ok(true)` when dispatched, or `Ok(false)` when callers should fall back to per-slot
+    /// [`Self::conv1d_silu_bf16`].
+    ///
+    /// Callers must keep all buffers referenced by `prev_conv_states` and `new_conv_states` alive
+    /// until `enc` completes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_conv1d_silu_batched_bf16(
+        &self,
+        enc: &mut B::Batch,
+        proj_in_all_bf16: B::View<'_>,
+        prev_conv_states: &[B::View<'_>],
+        conv_w_bf16: B::View<'_>,
+        conv_b_bf16: Option<B::View<'_>>,
+        x_bc_out_all_bf16: B::View<'_>,
+        new_conv_states: &[B::View<'_>],
+        p: Mamba2ConvParams,
+    ) -> Result<bool> {
+        const K: &str = "SharedMamba2Ops::try_conv1d_silu_batched_bf16";
+        let Some(ref kernel) = self.conv1d_silu_batched_bf16 else {
+            return Ok(false);
+        };
+        let b = prev_conv_states.len();
+        if b == 0 || b > 16 || b != new_conv_states.len() || p.conv_dim == 0 || p.conv_k == 0 {
+            return Ok(false);
+        }
+        let cd = p.conv_dim as usize;
+        let ck = p.conv_k as usize;
+        let keep = ck.saturating_sub(1);
+        let mut prev_ptrs = [0u64; 16];
+        let mut new_ptrs = [0u64; 16];
+        let st_need = checked_bytes(K, &[keep, cd], 2)?;
+        for i in 0..b {
+            if keep > 0 {
+                check_len(
+                    K,
+                    "prev_conv_state",
+                    prev_conv_states[i].len_bytes(),
+                    st_need,
+                )?;
+                check_len(K, "new_conv_state", new_conv_states[i].len_bytes(), st_need)?;
+            }
+            let (Some(pp), Some(np)) = (
+                prev_conv_states[i].gpu_address(),
+                new_conv_states[i].gpu_address(),
+            ) else {
+                return Ok(false);
+            };
+            prev_ptrs[i] = pp;
+            new_ptrs[i] = np;
+        }
+        check_len(
+            K,
+            "proj_in_all",
+            proj_in_all_bf16.len_bytes(),
+            checked_bytes(K, &[b, p.in_stride as usize], 2)?,
+        )?;
+        check_len(
+            K,
+            "conv_w",
+            conv_w_bf16.len_bytes(),
+            checked_bytes(K, &[cd, ck], 2)?,
+        )?;
+        if let Some(ref cb) = conv_b_bf16 {
+            check_len(K, "conv_b", cb.len_bytes(), checked_bytes(K, &[cd], 2)?)?;
+        }
+        check_len(
+            K,
+            "x_bc_out_all",
+            x_bc_out_all_bf16.len_bytes(),
+            checked_bytes(K, &[b, cd], 2)?,
+        )?;
+        let mut params = p;
+        params.num_tokens = b as u32;
+        params.has_bias = u32::from(conv_b_bf16.is_some());
+        enc.set_kernel(kernel)?;
+        enc.set_buffer(0, proj_in_all_bf16)?;
+        enc.set_buffer(1, conv_w_bf16)?;
+        match conv_b_bf16 {
+            Some(cb) => enc.set_buffer(2, cb)?,
+            None => enc.set_buffer(2, self.dummy_buf.view())?,
+        }
+        enc.set_buffer(3, x_bc_out_all_bf16)?;
+        enc.set_bytes(4, &params)?;
+        enc.set_bytes(5, &prev_ptrs)?;
+        enc.set_bytes(6, &new_ptrs)?;
+        enc.dispatch_threadgroups((cd.div_ceil(64), b, 1), (64, 1, 1))?;
+        Ok(true)
+    }
+
+    /// Encodes pointer-table batched single-token SSM recurrence across `1..=16` independent
+    /// decode slots in a single GPU launch when supported by the backend (CUDA). Returns
+    /// `Ok(true)` when dispatched, or `Ok(false)` when callers should fall back to per-slot
+    /// [`Self::ssm_step_f32`].
+    ///
+    /// Callers must keep all buffers referenced by `ssm_states_f32` alive until `enc` completes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_ssm_step_batched_f32(
+        &self,
+        enc: &mut B::Batch,
+        x_bc_all_bf16: B::View<'_>,
+        proj_in_all_bf16: B::View<'_>,
+        a_log_f32: B::View<'_>,
+        dt_bias_f32: B::View<'_>,
+        d_skip_f32: B::View<'_>,
+        ssm_states_f32: &[B::View<'_>],
+        y_out_all_f32: B::View<'_>,
+        p: Mamba2SsmParams,
+    ) -> Result<bool> {
+        const K: &str = "SharedMamba2Ops::try_ssm_step_batched_f32";
+        let Some(ref kernel) = self.ssm_step_batched_f32 else {
+            return Ok(false);
+        };
+        let b = ssm_states_f32.len();
+        if b == 0 || b > 16 {
+            return Ok(false);
+        }
+        validate_ssm_common(K, &p)?;
+        let h = p.num_heads as usize;
+        let dh = p.d_head as usize;
+        let ns = p.n_state as usize;
+        if dh > MAMBA2_MAX_HEAD_DIM {
+            return Ok(false);
+        }
+        let st_need = checked_bytes(K, &[h, dh, ns], 4)?;
+        let mut state_ptrs = [0u64; 16];
+        for i in 0..b {
+            check_len(K, "ssm_state", ssm_states_f32[i].len_bytes(), st_need)?;
+            let Some(sp) = ssm_states_f32[i].gpu_address() else {
+                return Ok(false);
+            };
+            state_ptrs[i] = sp;
+        }
+        check_len(
+            K,
+            "x_bc_all",
+            x_bc_all_bf16.len_bytes(),
+            checked_bytes(K, &[b, p.conv_dim as usize], 2)?,
+        )?;
+        check_len(
+            K,
+            "proj_in_all",
+            proj_in_all_bf16.len_bytes(),
+            checked_bytes(K, &[b, p.in_stride as usize], 2)?,
+        )?;
+        check_len(
+            K,
+            "a_log",
+            a_log_f32.len_bytes(),
+            checked_bytes(K, &[h], 4)?,
+        )?;
+        check_len(
+            K,
+            "dt_bias",
+            dt_bias_f32.len_bytes(),
+            checked_bytes(K, &[h], 4)?,
+        )?;
+        check_len(
+            K,
+            "d_skip",
+            d_skip_f32.len_bytes(),
+            checked_bytes(K, &[h], 4)?,
+        )?;
+        check_len(
+            K,
+            "y_out_all",
+            y_out_all_f32.len_bytes(),
+            checked_bytes(K, &[b, h, dh], 4)?,
+        )?;
+        let mut params = p;
+        params.num_tokens = b as u32;
+        enc.set_kernel(kernel)?;
+        enc.set_buffer(0, x_bc_all_bf16)?;
+        enc.set_buffer(1, proj_in_all_bf16)?;
+        enc.set_buffer(2, a_log_f32)?;
+        enc.set_buffer(3, dt_bias_f32)?;
+        enc.set_buffer(4, d_skip_f32)?;
+        enc.set_buffer(5, y_out_all_f32)?;
+        enc.set_bytes(6, &params)?;
+        enc.set_bytes(7, &state_ptrs)?;
+        enc.dispatch_threadgroups((h, dh.div_ceil(4), b), (32, 1, 1))?;
+        Ok(true)
+    }
+
+    /// Encodes pointer-table batched variable-length causal Conv1d + SiLU across `1..=16` packed
+    /// sequences in a single GPU launch on CUDA. Returns `Ok(true)` when dispatched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_conv1d_silu_varlen_batched_bf16(
+        &self,
+        enc: &mut B::Batch,
+        proj_in_all_bf16: B::View<'_>,
+        prev_conv_states: &[B::View<'_>],
+        conv_w_bf16: B::View<'_>,
+        conv_b_bf16: Option<B::View<'_>>,
+        x_bc_out_all_bf16: B::View<'_>,
+        new_conv_states: &[B::View<'_>],
+        offsets: &[usize],
+        lens: &[usize],
+        total_tokens: usize,
+        p: Mamba2ConvParams,
+    ) -> Result<bool> {
+        const K: &str = "SharedMamba2Ops::try_conv1d_silu_varlen_batched_bf16";
+        let Some(ref kernel) = self.conv1d_silu_varlen_batched_bf16 else {
+            return Ok(false);
+        };
+        let b = prev_conv_states.len();
+        if b == 0
+            || b > 16
+            || b != new_conv_states.len()
+            || b != offsets.len()
+            || b != lens.len()
+            || total_tokens == 0
+            || p.conv_dim == 0
+            || p.conv_k == 0
+        {
+            return Ok(false);
+        }
+        let cd = p.conv_dim as usize;
+        let ck = p.conv_k as usize;
+        let keep = ck.saturating_sub(1);
+        let st_need = checked_bytes(K, &[keep, cd], 2)?;
+        let mut prev_ptrs = [0u64; 16];
+        let mut new_ptrs = [0u64; 16];
+        let mut vt = Mamba2VarlenTable16::default();
+        for i in 0..b {
+            if offsets[i]
+                .checked_add(lens[i])
+                .is_none_or(|e| e > total_tokens)
+            {
+                return Err(BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: format!("varlen slice {i} exceeds total_tokens {total_tokens}"),
+                });
+            }
+            if keep > 0 {
+                check_len(
+                    K,
+                    "prev_conv_state",
+                    prev_conv_states[i].len_bytes(),
+                    st_need,
+                )?;
+                check_len(K, "new_conv_state", new_conv_states[i].len_bytes(), st_need)?;
+            }
+            let (Some(pp), Some(np)) = (
+                prev_conv_states[i].gpu_address(),
+                new_conv_states[i].gpu_address(),
+            ) else {
+                return Ok(false);
+            };
+            prev_ptrs[i] = pp;
+            new_ptrs[i] = np;
+            vt.offsets[i] = u32::try_from(offsets[i]).map_err(|_| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "offset overflow".to_owned(),
+            })?;
+            vt.lens[i] = u32::try_from(lens[i]).map_err(|_| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "len overflow".to_owned(),
+            })?;
+        }
+        check_len(
+            K,
+            "proj_in_all",
+            proj_in_all_bf16.len_bytes(),
+            checked_bytes(K, &[total_tokens, p.in_stride as usize], 2)?,
+        )?;
+        check_len(
+            K,
+            "conv_w",
+            conv_w_bf16.len_bytes(),
+            checked_bytes(K, &[cd, ck], 2)?,
+        )?;
+        if let Some(ref cb) = conv_b_bf16 {
+            check_len(K, "conv_b", cb.len_bytes(), checked_bytes(K, &[cd], 2)?)?;
+        }
+        check_len(
+            K,
+            "x_bc_out_all",
+            x_bc_out_all_bf16.len_bytes(),
+            checked_bytes(K, &[total_tokens, cd], 2)?,
+        )?;
+        let mut params = p;
+        params.num_tokens = b as u32;
+        params.has_bias = u32::from(conv_b_bf16.is_some());
+        enc.set_kernel(kernel)?;
+        enc.set_buffer(0, proj_in_all_bf16)?;
+        enc.set_buffer(1, conv_w_bf16)?;
+        match conv_b_bf16 {
+            Some(cb) => enc.set_buffer(2, cb)?,
+            None => enc.set_buffer(2, self.dummy_buf.view())?,
+        }
+        enc.set_buffer(3, x_bc_out_all_bf16)?;
+        enc.set_bytes(4, &params)?;
+        enc.set_bytes(5, &vt)?;
+        enc.set_bytes(6, &prev_ptrs)?;
+        enc.set_bytes(7, &new_ptrs)?;
+        enc.dispatch_threadgroups((cd.div_ceil(64), b, 1), (64, 1, 1))?;
+        Ok(true)
+    }
+
+    /// Encodes pointer-table batched variable-length register-resident SSM recurrence across
+    /// `1..=16` packed short-prefill sequences in a single GPU launch on CUDA (1x state read +
+    /// 1x state write per sequence, eliminating `4 * B` serial SSD launches per layer).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_ssm_varlen_batched_f32(
+        &self,
+        enc: &mut B::Batch,
+        x_bc_all_bf16: B::View<'_>,
+        proj_in_all_bf16: B::View<'_>,
+        a_log_f32: B::View<'_>,
+        dt_bias_f32: B::View<'_>,
+        d_skip_f32: B::View<'_>,
+        ssm_states_f32: &[B::View<'_>],
+        y_out_all_f32: B::View<'_>,
+        offsets: &[usize],
+        lens: &[usize],
+        total_tokens: usize,
+        p: Mamba2SsmParams,
+    ) -> Result<bool> {
+        const K: &str = "SharedMamba2Ops::try_ssm_varlen_batched_f32";
+        let Some(ref kernel) = self.ssm_varlen_batched_f32 else {
+            return Ok(false);
+        };
+        let b = ssm_states_f32.len();
+        if b == 0 || b > 16 || b != offsets.len() || b != lens.len() || total_tokens == 0 {
+            return Ok(false);
+        }
+        validate_ssm_common(K, &p)?;
+        let h = p.num_heads as usize;
+        let dh = p.d_head as usize;
+        let ns = p.n_state as usize;
+        if dh > MAMBA2_MAX_HEAD_DIM {
+            return Ok(false);
+        }
+        let st_need = checked_bytes(K, &[h, dh, ns], 4)?;
+        let mut state_ptrs = [0u64; 16];
+        let mut vt = Mamba2VarlenTable16::default();
+        for i in 0..b {
+            if offsets[i]
+                .checked_add(lens[i])
+                .is_none_or(|e| e > total_tokens)
+            {
+                return Err(BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: format!("varlen slice {i} exceeds total_tokens {total_tokens}"),
+                });
+            }
+            check_len(K, "ssm_state", ssm_states_f32[i].len_bytes(), st_need)?;
+            let Some(sp) = ssm_states_f32[i].gpu_address() else {
+                return Ok(false);
+            };
+            state_ptrs[i] = sp;
+            vt.offsets[i] = u32::try_from(offsets[i]).map_err(|_| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "offset overflow".to_owned(),
+            })?;
+            vt.lens[i] = u32::try_from(lens[i]).map_err(|_| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "len overflow".to_owned(),
+            })?;
+        }
+        check_len(
+            K,
+            "x_bc_all",
+            x_bc_all_bf16.len_bytes(),
+            checked_bytes(K, &[total_tokens, p.conv_dim as usize], 2)?,
+        )?;
+        check_len(
+            K,
+            "proj_in_all",
+            proj_in_all_bf16.len_bytes(),
+            checked_bytes(K, &[total_tokens, p.in_stride as usize], 2)?,
+        )?;
+        check_len(
+            K,
+            "a_log",
+            a_log_f32.len_bytes(),
+            checked_bytes(K, &[h], 4)?,
+        )?;
+        check_len(
+            K,
+            "dt_bias",
+            dt_bias_f32.len_bytes(),
+            checked_bytes(K, &[h], 4)?,
+        )?;
+        check_len(
+            K,
+            "d_skip",
+            d_skip_f32.len_bytes(),
+            checked_bytes(K, &[h], 4)?,
+        )?;
+        check_len(
+            K,
+            "y_out_all",
+            y_out_all_f32.len_bytes(),
+            checked_bytes(K, &[total_tokens, h, dh], 4)?,
+        )?;
+        let mut params = p;
+        params.num_tokens = b as u32;
+        enc.set_kernel(kernel)?;
+        enc.set_buffer(0, x_bc_all_bf16)?;
+        enc.set_buffer(1, proj_in_all_bf16)?;
+        enc.set_buffer(2, a_log_f32)?;
+        enc.set_buffer(3, dt_bias_f32)?;
+        enc.set_buffer(4, d_skip_f32)?;
+        enc.set_buffer(5, y_out_all_f32)?;
+        enc.set_bytes(6, &params)?;
+        enc.set_bytes(7, &vt)?;
+        enc.set_bytes(8, &state_ptrs)?;
+        enc.dispatch_threadgroups((h, dh.div_ceil(4), b), (32, 1, 1))?;
+        Ok(true)
     }
 
     /// Encodes a vectorized GPU-to-GPU buffer copy of `len_bytes` (must be a multiple of 4).

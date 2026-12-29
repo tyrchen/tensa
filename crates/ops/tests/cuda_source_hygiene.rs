@@ -35,12 +35,14 @@ const CUDA_FILES: &[&str] = &[
     "cuda/vision_train_f32.cu",
 ];
 
-/// Extracts non-static top-level `__device__` / `__global__` / `TENSA_KERNEL_BOUNDS` function names
-/// from a CUDA source file, ignoring comments and preprocessor lines.
+/// Extracts non-static top-level and namespace-level `__device__` / `__global__` /
+/// `TENSA_KERNEL_BOUNDS` function names (qualified by enclosing `namespace` when applicable) from
+/// a CUDA source file, ignoring comments and preprocessor lines.
 fn extract_cuda_function_defs(src: &str) -> Vec<(String, usize)> {
     let mut defs = Vec::new();
     let mut in_block_comment = false;
     let mut brace_depth: usize = 0;
+    let mut ns_stack: Vec<(String, usize)> = Vec::new();
 
     for (idx, raw_line) in src.lines().enumerate() {
         let mut line = String::with_capacity(raw_line.len());
@@ -66,8 +68,18 @@ fn extract_cuda_function_defs(src: &str) -> Vec<(String, usize)> {
         }
 
         let trimmed = line.trim();
-        let starts_at_top = brace_depth == 0;
-        if starts_at_top
+        let at_decl_scope = brace_depth == ns_stack.len();
+
+        if at_decl_scope
+            && let Some(rest) = trimmed.strip_prefix("namespace ")
+            && trimmed.contains('{')
+        {
+            let ns_name = rest
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .find(|s| !s.is_empty())
+                .unwrap_or("anon");
+            ns_stack.push((ns_name.to_owned(), brace_depth + 1));
+        } else if at_decl_scope
             && !trimmed.is_empty()
             && !trimmed.starts_with('#')
             && !trimmed.ends_with(';')
@@ -77,13 +89,28 @@ fn extract_cuda_function_defs(src: &str) -> Vec<(String, usize)> {
                 || trimmed.contains("TENSA_KERNEL_BOUNDS("))
             && let Some(name) = parse_function_name(trimmed)
         {
-            defs.push((name, idx + 1));
+            let qualified = if ns_stack.is_empty() {
+                name
+            } else {
+                let prefix = ns_stack
+                    .iter()
+                    .map(|(n, _)| n.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                format!("{prefix}::{name}")
+            };
+            defs.push((qualified, idx + 1));
         }
 
         for ch in trimmed.chars() {
             match ch {
                 '{' => brace_depth += 1,
-                '}' => brace_depth = brace_depth.saturating_sub(1),
+                '}' => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    while ns_stack.last().is_some_and(|(_, d)| brace_depth < *d) {
+                        ns_stack.pop();
+                    }
+                }
                 _ => {}
             }
         }

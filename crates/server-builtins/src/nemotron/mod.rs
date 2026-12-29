@@ -8,6 +8,8 @@
 //! client-disconnect cancellation, bounded LRU prefix caching, and Prometheus telemetry.
 #![forbid(unsafe_code)]
 
+mod actor;
+mod actor_slot;
 pub mod anthropic;
 pub mod protocol;
 
@@ -18,7 +20,7 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -33,8 +35,8 @@ use serde_json::json;
 use tensa_core::Backend;
 use tensa_nemotron::{
     ChatMessage, DEFAULT_PREFIX_CACHE_SLOTS, GenerationOptions, GenerationResult,
-    NemotronChatModel, NemotronError, NemotronKvPrecision, NemotronSessionId, StreamDelta,
-    ToolDefinition,
+    NemotronChatModel, NemotronError, NemotronKvPrecision, NemotronPromptEncoder,
+    NemotronSessionId, StreamDelta, ToolDefinition,
 };
 use tensa_runtime::{
     AcquireOptions, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, ModelManager,
@@ -49,7 +51,7 @@ pub const DEFAULT_NEMOTRON_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_NEMOTRON_MAX_CONTEXT: usize = 32_768;
 
 const STREAM_CHANNEL_CAP: usize = 64;
-const MAX_QUEUED_REQUESTS: usize = 16;
+const MAX_QUEUED_REQUESTS: usize = 64;
 const MAX_CONCURRENT_TOKEN_COUNTS: usize = 16;
 
 /// Boxed `Send` future returned by object-safe [`NemotronExecutor`] methods.
@@ -261,10 +263,11 @@ impl NemotronMetrics {
     }
 }
 
-/// GPU-resident Nemotron-H chat model managed by [`ModelManager`].
+/// GPU-resident Nemotron-H chat model managed by [`ModelManager`] and driven by a dedicated
+/// continuous-batching GPU actor (`1 <= B <= 16`).
 pub struct LoadedNemotronModel {
-    model: Option<Arc<Mutex<NemotronChatModel<tensa::DefaultBackend>>>>,
-    backend: Arc<tensa::DefaultBackend>,
+    actor: Option<Arc<actor::NemotronBatchHandle>>,
+    prompt_encoder: NemotronPromptEncoder,
     metrics: Arc<NemotronMetrics>,
     model_id: String,
     memory_bytes: u64,
@@ -276,22 +279,26 @@ impl fmt::Debug for LoadedNemotronModel {
         f.debug_struct("LoadedNemotronModel")
             .field("model_id", &self.model_id)
             .field("memory_bytes", &self.memory_bytes)
-            .field("loaded", &self.model.is_some())
+            .field("loaded", &self.actor.is_some())
             .finish()
     }
 }
 
 impl LoadedNemotronModel {
-    fn model(&self) -> Option<Arc<Mutex<NemotronChatModel<tensa::DefaultBackend>>>> {
-        self.model.as_ref().map(Arc::clone)
+    fn actor(&self) -> Option<Arc<actor::NemotronBatchHandle>> {
+        self.actor.as_ref().map(Arc::clone)
+    }
+
+    fn prompt_encoder(&self) -> NemotronPromptEncoder {
+        self.prompt_encoder.clone()
     }
 }
 
 impl Drop for LoadedNemotronModel {
     fn drop(&mut self) {
-        self.backend.with_autoreleasepool(|| {
-            let _ = self.model.take();
-        });
+        if let Some(actor) = self.actor.take() {
+            actor.shutdown_and_join();
+        }
         self.metrics.set_active_gpu_bytes(0);
     }
 }
@@ -372,10 +379,20 @@ impl ModelLoader for NemotronModelLoader {
                 reason: e.to_string(),
             })?;
         let memory_bytes = chat_model.resident_bytes();
+        let prompt_encoder = chat_model.prompt_encoder();
+        let actor = actor::NemotronBatchHandle::spawn(
+            chat_model,
+            Arc::clone(&self.backend),
+            Arc::clone(&self.metrics),
+        )
+        .map_err(|e| RuntimeError::LoadFailed {
+            id: model_id.clone(),
+            reason: e.message,
+        })?;
         self.metrics.set_active_gpu_bytes(memory_bytes);
         Ok(Box::new(LoadedNemotronModel {
-            model: Some(Arc::new(Mutex::new(chat_model))),
-            backend: Arc::clone(&self.backend),
+            actor: Some(Arc::new(actor)),
+            prompt_encoder,
             metrics: Arc::clone(&self.metrics),
             model_id,
             memory_bytes,
@@ -468,13 +485,11 @@ pub trait NemotronExecutor: fmt::Debug + Send + Sync + 'static {
 struct OnDemandNemotronExecutor {
     models: ModelManager,
     model_id: String,
-    gpu_sem: Arc<Semaphore>,
     count_sem: Arc<Semaphore>,
     queued: Arc<AtomicUsize>,
-    metrics: Arc<NemotronMetrics>,
 }
 
-struct QueueGuard {
+pub(super) struct QueueGuard {
     queued: Arc<AtomicUsize>,
 }
 
@@ -498,13 +513,14 @@ impl OnDemandNemotronExecutor {
         })
     }
 
-    async fn acquire_model(
+    async fn acquire_actor(
         &self,
         keep_alive: Option<Duration>,
     ) -> Result<
         (
             tensa_runtime::ModelLease,
-            Arc<Mutex<NemotronChatModel<tensa::DefaultBackend>>>,
+            Arc<actor::NemotronBatchHandle>,
+            NemotronPromptEncoder,
         ),
         NemotronApiError,
     > {
@@ -520,10 +536,27 @@ impl OnDemandNemotronExecutor {
         let loaded = lease
             .downcast_ref::<LoadedNemotronModel>()
             .ok_or_else(|| NemotronApiError::internal("unexpected loaded model type"))?;
-        let model = loaded
-            .model()
+        let actor = loaded
+            .actor()
             .ok_or_else(|| NemotronApiError::internal("Nemotron model already unloaded"))?;
-        Ok((lease, model))
+        let encoder = loaded.prompt_encoder();
+        Ok((lease, actor, encoder))
+    }
+
+    async fn collect_stream(
+        mut rx: mpsc::Receiver<NemotronStreamEvent>,
+    ) -> Result<GenerationResult, NemotronApiError> {
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                NemotronStreamEvent::Delta(_) => {}
+                NemotronStreamEvent::Done(res) => return Ok(res),
+                NemotronStreamEvent::Error(err) => return Err(err),
+            }
+        }
+        Err(NemotronApiError::service_unavailable(
+            "Nemotron GPU stream closed unexpectedly",
+            1,
+        ))
     }
 }
 
@@ -534,34 +567,8 @@ impl NemotronExecutor for OnDemandNemotronExecutor {
         cancel: Arc<AtomicBool>,
     ) -> BoxFuture<'_, Result<GenerationResult, NemotronApiError>> {
         Box::pin(async move {
-            let q_guard = self.acquire_queue_slot()?;
-            let permit = Arc::clone(&self.gpu_sem)
-                .acquire_owned()
-                .await
-                .map_err(|_| NemotronApiError::service_unavailable("executor closed", 1))?;
-            let (lease, model) = self.acquire_model(input.keep_alive).await?;
-            let metrics = Arc::clone(&self.metrics);
-            let started = Instant::now();
-            tokio::task::spawn_blocking(move || {
-                let _hold = (q_guard, permit, lease);
-                let mut guard = model
-                    .lock()
-                    .map_err(|_| NemotronApiError::internal("Nemotron mutex poisoned"))?;
-                let res = guard
-                    .generate_chat_stream_for_session(
-                        &input.session_id,
-                        &input.messages,
-                        &input.tools,
-                        &input.options,
-                        Some(&cancel),
-                        |_| {},
-                    )
-                    .map_err(map_nemotron_err)?;
-                metrics.record_generation(&res, started.elapsed());
-                Ok(res)
-            })
-            .await
-            .map_err(|e| NemotronApiError::internal(format!("worker join error: {e}")))?
+            let rx = self.generate_chat_stream(input, cancel).await?;
+            Self::collect_stream(rx).await
         })
     }
 
@@ -571,51 +578,31 @@ impl NemotronExecutor for OnDemandNemotronExecutor {
         cancel: Arc<AtomicBool>,
     ) -> BoxFuture<'_, Result<mpsc::Receiver<NemotronStreamEvent>, NemotronApiError>> {
         Box::pin(async move {
-            let q_guard = self.acquire_queue_slot()?;
-            let permit = Arc::clone(&self.gpu_sem)
-                .acquire_owned()
-                .await
-                .map_err(|_| NemotronApiError::service_unavailable("executor closed", 1))?;
-            let (lease, model) = self.acquire_model(input.keep_alive).await?;
-            let metrics = Arc::clone(&self.metrics);
-            let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
             let started = Instant::now();
-            tokio::task::spawn_blocking(move || {
-                let _hold = (q_guard, permit, lease);
-                let mut guard = match model.lock() {
-                    Ok(g) => g,
-                    Err(_) => {
-                        let _ = tx.blocking_send(NemotronStreamEvent::Error(
-                            NemotronApiError::internal("Nemotron mutex poisoned"),
-                        ));
-                        return;
-                    }
-                };
-                let res = guard.generate_chat_stream_for_session(
-                    &input.session_id,
-                    &input.messages,
-                    &input.tools,
-                    &input.options,
-                    Some(&cancel),
-                    |delta| {
-                        if tx
-                            .blocking_send(NemotronStreamEvent::Delta(delta.clone()))
-                            .is_err()
-                        {
-                            cancel.store(true, Ordering::Relaxed);
-                        }
-                    },
-                );
-                match res {
-                    Ok(done) => {
-                        metrics.record_generation(&done, started.elapsed());
-                        let _ = tx.blocking_send(NemotronStreamEvent::Done(done));
-                    }
-                    Err(err) => {
-                        let _ = tx.blocking_send(NemotronStreamEvent::Error(map_nemotron_err(err)));
-                    }
-                }
-            });
+            let q_guard = self.acquire_queue_slot()?;
+            let (lease, actor, encoder) = self.acquire_actor(input.keep_alive).await?;
+            let messages = input.messages;
+            let tools = input.tools;
+            let options = input.options;
+            let opts_for_enc = options.clone();
+            let prompt_tokens = tokio::task::spawn_blocking(move || {
+                encoder
+                    .encode_chat_prompt(&messages, &tools, &opts_for_enc)
+                    .map_err(map_nemotron_err)
+            })
+            .await
+            .map_err(|e| NemotronApiError::internal(format!("tokenize join error: {e}")))??;
+
+            let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
+            actor.submit(actor::ActorRequest {
+                prompt_tokens,
+                options,
+                cancel,
+                tx,
+                started,
+                _lease: lease,
+                _q_guard: q_guard,
+            })?;
             Ok(rx)
         })
     }
@@ -626,40 +613,8 @@ impl NemotronExecutor for OnDemandNemotronExecutor {
         cancel: Arc<AtomicBool>,
     ) -> BoxFuture<'_, Result<GenerationResult, NemotronApiError>> {
         Box::pin(async move {
-            let q_guard = self.acquire_queue_slot()?;
-            let permit = Arc::clone(&self.gpu_sem)
-                .acquire_owned()
-                .await
-                .map_err(|_| NemotronApiError::service_unavailable("executor closed", 1))?;
-            let (lease, model) = self.acquire_model(input.keep_alive).await?;
-            let metrics = Arc::clone(&self.metrics);
-            let started = Instant::now();
-            tokio::task::spawn_blocking(move || {
-                let _hold = (q_guard, permit, lease);
-                let mut guard = model
-                    .lock()
-                    .map_err(|_| NemotronApiError::internal("Nemotron mutex poisoned"))?;
-                let enc = guard
-                    .tokenizer()
-                    .encode(input.prompt, true)
-                    .map_err(|e| NemotronApiError::bad_request(format!("tokenize failed: {e}")))?;
-                let tokens = enc.get_ids().to_vec();
-                let mut opts = input.options;
-                opts.enable_thinking = false;
-                let res = guard
-                    .generate_tokens_stream_for_session(
-                        &input.session_id,
-                        &tokens,
-                        &opts,
-                        Some(&cancel),
-                        |_| {},
-                    )
-                    .map_err(map_nemotron_err)?;
-                metrics.record_generation(&res, started.elapsed());
-                Ok(res)
-            })
-            .await
-            .map_err(|e| NemotronApiError::internal(format!("worker join error: {e}")))?
+            let rx = self.generate_completion_stream(input, cancel).await?;
+            Self::collect_stream(rx).await
         })
     }
 
@@ -669,61 +624,28 @@ impl NemotronExecutor for OnDemandNemotronExecutor {
         cancel: Arc<AtomicBool>,
     ) -> BoxFuture<'_, Result<mpsc::Receiver<NemotronStreamEvent>, NemotronApiError>> {
         Box::pin(async move {
-            let q_guard = self.acquire_queue_slot()?;
-            let permit = Arc::clone(&self.gpu_sem)
-                .acquire_owned()
-                .await
-                .map_err(|_| NemotronApiError::service_unavailable("executor closed", 1))?;
-            let (lease, model) = self.acquire_model(input.keep_alive).await?;
-            let metrics = Arc::clone(&self.metrics);
-            let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
             let started = Instant::now();
-            tokio::task::spawn_blocking(move || {
-                let _hold = (q_guard, permit, lease);
-                let mut guard = match model.lock() {
-                    Ok(g) => g,
-                    Err(_) => {
-                        let _ = tx.blocking_send(NemotronStreamEvent::Error(
-                            NemotronApiError::internal("Nemotron mutex poisoned"),
-                        ));
-                        return;
-                    }
-                };
-                let tokens = match guard.tokenizer().encode(input.prompt, true) {
-                    Ok(enc) => enc.get_ids().to_vec(),
-                    Err(e) => {
-                        let _ = tx.blocking_send(NemotronStreamEvent::Error(
-                            NemotronApiError::bad_request(format!("tokenize failed: {e}")),
-                        ));
-                        return;
-                    }
-                };
-                let mut opts = input.options;
-                opts.enable_thinking = false;
-                let res = guard.generate_tokens_stream_for_session(
-                    &input.session_id,
-                    &tokens,
-                    &opts,
-                    Some(&cancel),
-                    |delta| {
-                        if tx
-                            .blocking_send(NemotronStreamEvent::Delta(delta.clone()))
-                            .is_err()
-                        {
-                            cancel.store(true, Ordering::Relaxed);
-                        }
-                    },
-                );
-                match res {
-                    Ok(done) => {
-                        metrics.record_generation(&done, started.elapsed());
-                        let _ = tx.blocking_send(NemotronStreamEvent::Done(done));
-                    }
-                    Err(err) => {
-                        let _ = tx.blocking_send(NemotronStreamEvent::Error(map_nemotron_err(err)));
-                    }
-                }
-            });
+            let q_guard = self.acquire_queue_slot()?;
+            let (lease, actor, encoder) = self.acquire_actor(input.keep_alive).await?;
+            let prompt = input.prompt;
+            let mut options = input.options;
+            options.enable_thinking = false;
+            let prompt_tokens = tokio::task::spawn_blocking(move || {
+                encoder.encode_text(&prompt).map_err(map_nemotron_err)
+            })
+            .await
+            .map_err(|e| NemotronApiError::internal(format!("tokenize join error: {e}")))??;
+
+            let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
+            actor.submit(actor::ActorRequest {
+                prompt_tokens,
+                options,
+                cancel,
+                tx,
+                started,
+                _lease: lease,
+                _q_guard: q_guard,
+            })?;
             Ok(rx)
         })
     }
@@ -740,13 +662,10 @@ impl NemotronExecutor for OnDemandNemotronExecutor {
                 .acquire_owned()
                 .await
                 .map_err(|_| NemotronApiError::service_unavailable("executor closed", 1))?;
-            let (lease, model) = self.acquire_model(keep_alive).await?;
+            let (lease, _actor, encoder) = self.acquire_actor(keep_alive).await?;
             tokio::task::spawn_blocking(move || {
                 let _hold = lease;
-                let guard = model
-                    .lock()
-                    .map_err(|_| NemotronApiError::internal("Nemotron mutex poisoned"))?;
-                guard
+                encoder
                     .count_chat_tokens(&messages, &tools, enable_thinking)
                     .map_err(map_nemotron_err)
             })
@@ -784,10 +703,8 @@ impl NemotronAppState {
         let executor = Arc::new(OnDemandNemotronExecutor {
             models,
             model_id: model_id.clone(),
-            gpu_sem: Arc::new(Semaphore::new(1)),
             count_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_COUNTS)),
             queued: Arc::new(AtomicUsize::new(0)),
-            metrics: Arc::clone(&metrics),
         });
         Self {
             model_id,

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod backbone;
+pub mod batch_decode;
 pub mod config;
 pub mod error;
 pub mod kernels;
@@ -12,6 +13,7 @@ pub mod vision;
 pub mod weights;
 
 pub use backbone::{Gemma4Backbone, LoadOptions, PREFILL_CHUNK_SIZE, RopeCache, SamplingParams};
+pub use batch_decode::MAX_BATCH_DECODE;
 pub use config::{
     Gemma4ModelConfig, Gemma4RopeParameters, Gemma4TextConfig, Gemma4VisionConfig,
     LayerAttentionType, QuantizationConfig, RopeParams, SingleOrVecU32, TopLevelModelConfig,

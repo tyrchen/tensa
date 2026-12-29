@@ -14,6 +14,7 @@ readme.workspace = true
 [features]
 default = ["qwen4", "gemma4", "inkling2", "nemotron", "asr", "tts", "indextts", "cosyvoice3", "f5tts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
 gemma4 = [
+    "dep:flume",
     "dep:tensa-gemma4",
     "dep:uuid",
 ]
@@ -22,6 +23,7 @@ inkling2 = [
     "dep:uuid",
 ]
 nemotron = [
+    "dep:flume",
     "dep:tensa-nemotron",
     "dep:uuid",
 ]

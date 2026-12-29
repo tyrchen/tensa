@@ -2179,16 +2179,13 @@ fn test_bf16_moe_grouped_matches_ungrouped() {
     assert!(diff < 2e-2, "bf16 grouped vs ungrouped max abs diff={diff}");
 }
 
-#[test]
-fn test_mamba2_chunked_ssd_dhead64_nstate128_fast_path_parity() {
+fn run_mamba2_chunked_ssd_dhead64_parity(t: usize, chunk_size: usize, tol: f32) {
     let ctx = new_test_ctx();
     let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
     let ops = SharedMamba2Ops::from_library(ctx.as_ref(), lib.library()).expect("mamba2 ops");
 
-    // Exact Cascade-3 per-head dimensions (`d_head=64`, `n_state=128`, `chunk_size=16`) to
-    // exercise the coalesced 4-token CUDA `mamba2_ssd_chunk_output_f32` fast path.
-    let mut rng = Rng::new(0xC0A1_E5CE);
-    let t = 23usize;
+    // Exact Cascade-3 per-head dimensions (`d_head=64`, `n_state=128`).
+    let mut rng = Rng::new(0xC0A1_E5CE ^ (t as u64));
     let h = 4usize;
     let d_head = 64usize;
     let d_inner = h * d_head;
@@ -2196,7 +2193,6 @@ fn test_mamba2_chunked_ssd_dhead64_nstate128_fast_path_parity() {
     let n_state = 128usize;
     let conv_dim = d_inner + 2 * n_groups * n_state;
     let in_stride = d_inner + conv_dim + h;
-    let chunk_size = 16usize;
     let num_chunks = t.div_ceil(chunk_size);
 
     let proj_bytes = f32_to_bf16_bytes(&rng.vec(t * in_stride, 0.2));
@@ -2307,13 +2303,25 @@ fn test_mamba2_chunked_ssd_dhead64_nstate128_fast_path_parity() {
         &read_f32::<TestBackend>(&ssm_chunk),
     );
     assert!(
-        y_diff < 5e-4,
-        "chunked SSD d_head=64 n_state=128 y_diff={y_diff}"
+        y_diff < tol,
+        "chunked SSD (t={t}, chunk={chunk_size}) d_head=64 n_state=128 y_diff={y_diff} >= {tol}"
     );
     assert!(
-        s_diff < 5e-4,
-        "chunked SSD d_head=64 n_state=128 s_diff={s_diff}"
+        s_diff < tol,
+        "chunked SSD (t={t}, chunk={chunk_size}) d_head=64 n_state=128 s_diff={s_diff} >= {tol}"
     );
+}
+
+#[test]
+fn test_mamba2_chunked_ssd_dhead64_nstate128_fast_path_parity() {
+    run_mamba2_chunked_ssd_dhead64_parity(23, 16, 5e-4);
+}
+
+#[test]
+fn test_mamba2_chunked_ssd_tc_chunk128_parity() {
+    // Exercises SM80+ BF16 Tensor Core `mamba2_ssd_chunk_{dstate,output}_tc_f32` across one full
+    // 128-token chunk plus a 64-token tail chunk with inter-chunk state handoff.
+    run_mamba2_chunked_ssd_dhead64_parity(192, 128, 2.5e-2);
 }
 
 #[test]
@@ -2452,4 +2460,1109 @@ fn test_nope_gqa_hd128_vectorized_matches_cpu_oracle() {
     let last_oracle = &oracle[(q_len - 1) * n_heads * hd..];
     let diff_dec = max_abs_diff(last_oracle, &got_dec);
     assert!(diff_dec < 5e-3, "nope gqa hd=128 splitkv diff={diff_dec}");
+}
+
+fn make_modelopt_nvfp4(
+    e_cnt: usize,
+    rows_per_e: usize,
+    cols: usize,
+    r: &mut Rng,
+) -> (Vec<u8>, Vec<u8>, Vec<f32>, Vec<f32>) {
+    let total_rows = e_cnt * rows_per_e;
+    let mut pk = vec![0u8; total_rows * (cols / 2)];
+    let mut sc = vec![0u8; total_rows * (cols / 16)];
+    let mut amax = vec![0.0_f32; e_cnt];
+    let mut deq = Vec::with_capacity(total_rows * cols);
+    for ei in 0..e_cnt {
+        amax[ei] = 5.4e-5_f32 * (0.7 + 0.1 * (ei as f32));
+        for row in 0..rows_per_e {
+            let gr = ei * rows_per_e + row;
+            for blk in 0..(cols / 16) {
+                // Realistic ModelOpt FP8 E4M3 scale magnitudes in [0.5 .. 384.0]
+                let s_val = 0.5_f32 + (r.next_u64() % 380) as f32;
+                let s_byte = f32_to_f8e4m3(s_val);
+                sc[gr * (cols / 16) + blk] = s_byte;
+                for pair in 0..8 {
+                    let lo = f32_to_fp4_e2m1(r.f32(5.5));
+                    let hi = f32_to_fp4_e2m1(r.f32(5.5));
+                    pk[gr * (cols / 2) + blk * 8 + pair] = (lo & 0x0F) | ((hi & 0x0F) << 4);
+                }
+            }
+        }
+        let e_pk = &pk[ei * rows_per_e * (cols / 2)..(ei + 1) * rows_per_e * (cols / 2)];
+        let e_sc = &sc[ei * rows_per_e * (cols / 16)..(ei + 1) * rows_per_e * (cols / 16)];
+        deq.extend_from_slice(
+            &dequantize_nvfp4_block16_to_f32(e_pk, e_sc, amax[ei], rows_per_e, cols)
+                .expect("deq modelopt nvfp4"),
+        );
+    }
+    (pk, sc, amax, deq)
+}
+
+#[test]
+fn test_nvfp4_moe_csr_simt_tc_and_nr2_modelopt_scales_parity() {
+    use tensa_ops::Nvfp4View;
+
+    let ctx = new_test_ctx();
+    let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
+    let nvfp_ops = SharedNvfpOps::from_library(ctx.as_ref(), lib.library()).expect("nvfp ops");
+    let moe_ops = SharedRelu2MoeOps::from_library(lib.library()).expect("relu2 moe ops");
+
+    let mut rng = Rng::new(0x55AA_1337);
+
+    // 1. T == 1 NR2 MoE path (inter >= 512, hidden >= 512, top_k = 6)
+    {
+        let (t, e, k, d, inter) = (1usize, 8usize, 6usize, 512usize, 512usize);
+        let x_bytes = f32_to_bf16_bytes(&rng.vec(t * d, 0.25));
+        let x = bf16_bytes_to_f32(&x_bytes);
+        let topk_idx: Vec<u32> = vec![0, 2, 3, 5, 6, 7];
+        let topk_w: Vec<f32> = vec![0.45, 0.42, 0.40, 0.39, 0.42, 0.42];
+        let (w1_pk, w1_sc, w1_am, w1_deq) = make_modelopt_nvfp4(e, inter, d, &mut rng);
+        let (w2_pk, w2_sc, w2_am, w2_deq) = make_modelopt_nvfp4(e, d, inter, &mut rng);
+
+        let mut expected = vec![0.0_f32; d];
+        for ki in 0..k {
+            let ei = topk_idx[ki] as usize;
+            let rw = topk_w[ki];
+            let mut hidden_inter = vec![0.0_f32; inter];
+            for (ir, slot) in hidden_inter.iter_mut().enumerate() {
+                let mut dot = 0.0_f32;
+                let base = (ei * inter + ir) * d;
+                for c in 0..d {
+                    dot += x[c] * w1_deq[base + c];
+                }
+                *slot = bf16::from_f32(relu2(dot)).to_f32();
+            }
+            for (or, slot) in expected.iter_mut().enumerate() {
+                let mut dot = 0.0_f32;
+                let base = (ei * d + or) * inter;
+                for c in 0..inter {
+                    dot += hidden_inter[c] * w2_deq[base + c];
+                }
+                *slot += dot * rw;
+            }
+        }
+
+        let x_b = ctx.device_buffer_from_slice(&x_bytes).expect("x");
+        let w1_pk_b = ctx.device_buffer_from_slice(&w1_pk).expect("w1pk");
+        let w1_sc_b = ctx.device_buffer_from_slice(&w1_sc).expect("w1sc");
+        let w1_am_b = ctx
+            .device_buffer_from_slice(&f32_bytes(&w1_am))
+            .expect("w1am");
+        let w2_pk_b = ctx.device_buffer_from_slice(&w2_pk).expect("w2pk");
+        let w2_sc_b = ctx.device_buffer_from_slice(&w2_sc).expect("w2sc");
+        let w2_am_b = ctx
+            .device_buffer_from_slice(&f32_bytes(&w2_am))
+            .expect("w2am");
+        let idx_b = ctx
+            .device_buffer_from_slice(&u32_bytes(&topk_idx))
+            .expect("idx");
+        let w_b = ctx
+            .device_buffer_from_slice(&f32_bytes(&topk_w))
+            .expect("tw");
+        let inter_b = ctx
+            .alloc_zeroed_buffer(k * inter * 2, Placement::Device)
+            .expect("inter");
+        let out_b = ctx
+            .alloc_zeroed_buffer(d * 4, Placement::Host)
+            .expect("out");
+        let p = Relu2MoeParams {
+            num_tokens: t as u32,
+            top_k: k as u32,
+            hidden_dim: d as u32,
+            inter_dim: inter as u32,
+            num_experts: e as u32,
+            group_size: 16,
+            outer_denom: 1.0,
+            pad0: 0,
+        };
+        let mut b = ctx.begin_batch().expect("b");
+        moe_ops
+            .nvfp4_moe_relu2_forward_f32(
+                &mut b,
+                &nvfp_ops,
+                x_b.view(),
+                w1_pk_b.view(),
+                w1_sc_b.view(),
+                w1_am_b.view(),
+                w2_pk_b.view(),
+                w2_sc_b.view(),
+                w2_am_b.view(),
+                idx_b.view(),
+                w_b.view(),
+                inter_b.view(),
+                out_b.view(),
+                None,
+                p,
+            )
+            .expect("t1 nr2 moe");
+        b.commit_and_wait().expect("wait");
+        let diff = max_abs_diff(&expected, &read_f32::<TestBackend>(&out_b));
+        assert!(diff < 2e-2, "nvfp4 T=1 NR2 MoE diff={diff}");
+    }
+
+    // 2. T == 32 Grouped Dual-Zone CSR SIMT (cnt=1,2) + CSR Tensor Core (cnt=3,17,35)
+    {
+        let (t, e, k, d, inter) = (32usize, 16usize, 6usize, 256usize, 128usize);
+        let pairs = t * k;
+        let x_bytes = f32_to_bf16_bytes(&rng.vec(t * d, 0.2));
+        let x = bf16_bytes_to_f32(&x_bytes);
+        // Deliberately skew expert distribution so we hit cnt=1, cnt=2, cnt=3, cnt=17, cnt=35
+        let mut topk_idx = Vec::with_capacity(pairs);
+        let mut topk_w = Vec::with_capacity(pairs);
+        for tok in 0..t {
+            let experts = [
+                0u32,                         /* e=0 gets 32 (+4 below = 36 -> 1 full 32-tile +
+                                               * 4-tile) */
+                1u32,                         // e=1 gets 32 (full 32-tile)
+                if tok < 17 { 2 } else { 3 }, // e=2 gets 17, e=3 gets 15
+                if tok < 3 {
+                    4
+                } else if tok < 5 {
+                    5
+                } else {
+                    6
+                }, // e=4 gets 3, e=5 gets 2, e=6 gets 27
+                if tok == 0 {
+                    7
+                } else if tok < 3 {
+                    8
+                } else if tok < 7 {
+                    0
+                } else {
+                    9
+                }, // e=7 gets 1, e=8 gets 2, e=0 +4=36, e=9 gets 25
+                (10 + (tok % 6)) as u32,      // e=10..15 get 5..6 each
+            ];
+            for (ki, &ex) in experts.iter().enumerate() {
+                topk_idx.push(ex);
+                topk_w.push(0.35 + 0.03 * (ki as f32));
+            }
+        }
+        let (w1_pk, w1_sc, w1_am, w1_deq) = make_modelopt_nvfp4(e, inter, d, &mut rng);
+        let (w2_pk, w2_sc, w2_am, w2_deq) = make_modelopt_nvfp4(e, d, inter, &mut rng);
+
+        let mut expected = vec![0.0_f32; t * d];
+        for tok in 0..t {
+            for ki in 0..k {
+                let pr = tok * k + ki;
+                let ei = topk_idx[pr] as usize;
+                let rw = topk_w[pr];
+                let mut hidden_inter = vec![0.0_f32; inter];
+                for (ir, slot) in hidden_inter.iter_mut().enumerate() {
+                    let mut dot = 0.0_f32;
+                    let base = (ei * inter + ir) * d;
+                    for c in 0..d {
+                        dot += x[tok * d + c] * w1_deq[base + c];
+                    }
+                    *slot = bf16::from_f32(relu2(dot)).to_f32();
+                }
+                for or in 0..d {
+                    let mut dot = 0.0_f32;
+                    let base = (ei * d + or) * inter;
+                    for c in 0..inter {
+                        dot += hidden_inter[c] * w2_deq[base + c];
+                    }
+                    expected[tok * d + or] += dot * rw;
+                }
+            }
+        }
+
+        let x_b = ctx.device_buffer_from_slice(&x_bytes).expect("x");
+        let w1_pk_b = ctx.device_buffer_from_slice(&w1_pk).expect("w1pk");
+        let w1_sc_b = ctx.device_buffer_from_slice(&w1_sc).expect("w1sc");
+        let w1_am_b = ctx
+            .device_buffer_from_slice(&f32_bytes(&w1_am))
+            .expect("w1am");
+        let w2_pk_b = ctx.device_buffer_from_slice(&w2_pk).expect("w2pk");
+        let w2_sc_b = ctx.device_buffer_from_slice(&w2_sc).expect("w2sc");
+        let w2_am_b = ctx
+            .device_buffer_from_slice(&f32_bytes(&w2_am))
+            .expect("w2am");
+        let idx_b = ctx
+            .device_buffer_from_slice(&u32_bytes(&topk_idx))
+            .expect("idx");
+        let w_b = ctx
+            .device_buffer_from_slice(&f32_bytes(&topk_w))
+            .expect("tw");
+        let inter_b = ctx
+            .alloc_zeroed_buffer(pairs * inter * 2, Placement::Device)
+            .expect("inter");
+        let out_b = ctx
+            .alloc_zeroed_buffer(t * d * 4, Placement::Host)
+            .expect("out");
+        let tiles_b = ctx
+            .alloc_zeroed_buffer(pairs * NVFP_MOE_TILE_BYTES, Placement::Device)
+            .expect("tiles");
+        let cnt_b = ctx.alloc_zeroed_buffer(12, Placement::Device).expect("cnt");
+        let partial_b = ctx
+            .alloc_zeroed_buffer(pairs * d * 4, Placement::Device)
+            .expect("partial");
+        let p = Relu2MoeParams {
+            num_tokens: t as u32,
+            top_k: k as u32,
+            hidden_dim: d as u32,
+            inter_dim: inter as u32,
+            num_experts: e as u32,
+            group_size: 16,
+            outer_denom: 1.0,
+            pad0: 0,
+        };
+        let mut b = ctx.begin_batch().expect("b");
+        moe_ops
+            .nvfp4_moe_relu2_forward_f32(
+                &mut b,
+                &nvfp_ops,
+                x_b.view(),
+                w1_pk_b.view(),
+                w1_sc_b.view(),
+                w1_am_b.view(),
+                w2_pk_b.view(),
+                w2_sc_b.view(),
+                w2_am_b.view(),
+                idx_b.view(),
+                w_b.view(),
+                inter_b.view(),
+                out_b.view(),
+                Some((tiles_b.view(), cnt_b.view(), partial_b.view())),
+                p,
+            )
+            .expect("grouped csr nvfp4 moe");
+        b.commit_and_wait().expect("wait");
+        let diff = max_abs_diff(&expected, &read_f32::<TestBackend>(&out_b));
+        assert!(diff < 2e-2, "nvfp4 T=32 CSR SIMT+TC MoE diff={diff}");
+    }
+
+    // 3. linear_nvfp4 (out_f32=false) across M=1(NR2), 4(smallm), 8(smallm), 12(medm), 16(medm),
+    //    128(128x128)
+    for (m, n, k) in [
+        (1usize, 1536usize, 256usize),
+        (4, 256, 256),
+        (8, 256, 256),
+        (12, 256, 256),
+        (16, 256, 256),
+        (128, 256, 256),
+    ] {
+        let a_bytes = f32_to_bf16_bytes(&rng.vec(m * k, 0.25));
+        let a = bf16_bytes_to_f32(&a_bytes);
+        let (w_pk, w_sc, w_am, w_deq) = make_modelopt_nvfp4(1, n, k, &mut rng);
+        let mut expected = vec![0.0_f32; m * n];
+        for mi in 0..m {
+            for ni in 0..n {
+                let mut dot = 0.0_f32;
+                for ki in 0..k {
+                    dot += a[mi * k + ki] * w_deq[ni * k + ki];
+                }
+                expected[mi * n + ni] = bf16::from_f32(dot).to_f32();
+            }
+        }
+        let a_b = ctx.device_buffer_from_slice(&a_bytes).expect("a");
+        let pk_b = ctx.device_buffer_from_slice(&w_pk).expect("pk");
+        let sc_b = ctx.device_buffer_from_slice(&w_sc).expect("sc");
+        let out_b = ctx
+            .alloc_zeroed_buffer(m * n * 2, Placement::Host)
+            .expect("out");
+        let mut b = ctx.begin_batch().expect("b");
+        nvfp_ops
+            .linear_nvfp4(
+                &mut b,
+                a_b.view(),
+                Nvfp4View {
+                    packed: pk_b.view(),
+                    scales: sc_b.view(),
+                    outer_scale: w_am[0],
+                    out_dim: n,
+                    in_dim: k,
+                },
+                out_b.view(),
+                m,
+                false,
+            )
+            .expect("linear_nvfp4");
+        b.commit_and_wait().expect("wait");
+        let got = read_bf16::<TestBackend>(&out_b);
+        let diff = max_abs_diff(&expected, &got);
+        assert!(
+            diff < 2e-2,
+            "linear_nvfp4 bf16 M={m} N={n} K={k} diff={diff}"
+        );
+    }
+}
+
+#[test]
+fn test_mamba2_and_nope_attn_batched_ptr_table_parity() {
+    let ctx = new_test_ctx();
+    let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
+    let mamba = SharedMamba2Ops::from_library(ctx.as_ref(), lib.library()).expect("mamba");
+    let attn = SharedNopeAttnOps::<TestBackend>::from_library(lib.library()).expect("attn");
+    let mut rng = Rng::new(0xBA7C_120A);
+
+    // 1. Batched Mamba-2 Conv1d + SSM step vs serial per-slot reference across B=5 slots.
+    let batch_sz = 5usize;
+    let num_heads = 8usize;
+    let d_head = 16usize;
+    let d_inner = num_heads * d_head;
+    let n_groups = 2usize;
+    let n_state = 128usize;
+    let conv_dim = d_inner + 2 * n_groups * n_state;
+    let in_stride = d_inner + conv_dim + num_heads;
+    let conv_k = 4usize;
+    let keep = conv_k - 1;
+
+    let proj_bytes = f32_to_bf16_bytes(&rng.vec(batch_sz * in_stride, 0.3));
+    let conv_w_bytes = f32_to_bf16_bytes(&rng.vec(conv_dim * conv_k, 0.2));
+    let conv_b_bytes = f32_to_bf16_bytes(&rng.vec(conv_dim, 0.1));
+    let a_log = rng.vec(num_heads, 0.4);
+    let dt_bias = rng.vec(num_heads, 0.2);
+    let d_skip = rng.vec(num_heads, 0.3);
+
+    let proj_buf = ctx.device_buffer_from_slice(&proj_bytes).expect("proj");
+    let conv_w_buf = ctx.device_buffer_from_slice(&conv_w_bytes).expect("cw");
+    let conv_b_buf = ctx.device_buffer_from_slice(&conv_b_bytes).expect("cb");
+    let a_log_buf = ctx
+        .device_buffer_from_slice(&f32_bytes(&a_log))
+        .expect("alog");
+    let dt_bias_buf = ctx
+        .device_buffer_from_slice(&f32_bytes(&dt_bias))
+        .expect("dtb");
+    let d_skip_buf = ctx
+        .device_buffer_from_slice(&f32_bytes(&d_skip))
+        .expect("dskip");
+
+    let mut prev_ref = Vec::with_capacity(batch_sz);
+    let mut prev_bat = Vec::with_capacity(batch_sz);
+    let mut next_ref = Vec::with_capacity(batch_sz);
+    let mut next_bat = Vec::with_capacity(batch_sz);
+    let mut ssm_ref = Vec::with_capacity(batch_sz);
+    let mut ssm_bat = Vec::with_capacity(batch_sz);
+    for _ in 0..batch_sz {
+        let cs = f32_to_bf16_bytes(&rng.vec(keep * conv_dim, 0.25));
+        let ss = f32_bytes(&rng.vec(num_heads * d_head * n_state, 0.15));
+        prev_ref.push(ctx.device_buffer_from_slice(&cs).expect("pr"));
+        prev_bat.push(ctx.device_buffer_from_slice(&cs).expect("pb"));
+        next_ref.push(
+            ctx.alloc_zeroed_buffer(keep * conv_dim * 2, Placement::Host)
+                .expect("nr"),
+        );
+        next_bat.push(
+            ctx.alloc_zeroed_buffer(keep * conv_dim * 2, Placement::Host)
+                .expect("nb"),
+        );
+        ssm_ref.push(ctx.buffer_from_slice(&ss).expect("sr"));
+        ssm_bat.push(ctx.buffer_from_slice(&ss).expect("sb"));
+    }
+    let xbc_ref = ctx
+        .alloc_zeroed_buffer(batch_sz * conv_dim * 2, Placement::Host)
+        .expect("xbc_r");
+    let xbc_bat = ctx
+        .alloc_zeroed_buffer(batch_sz * conv_dim * 2, Placement::Host)
+        .expect("xbc_b");
+    let y_ref = ctx
+        .alloc_zeroed_buffer(batch_sz * d_inner * 4, Placement::Host)
+        .expect("y_r");
+    let y_bat = ctx
+        .alloc_zeroed_buffer(batch_sz * d_inner * 4, Placement::Host)
+        .expect("y_b");
+
+    let conv_p = Mamba2ConvParams {
+        num_tokens: 1,
+        in_stride: in_stride as u32,
+        conv_off: d_inner as u32,
+        conv_dim: conv_dim as u32,
+        conv_k: conv_k as u32,
+        has_bias: 1,
+        pad0: 0,
+        pad1: 0,
+    };
+    let ssm_p = Mamba2SsmParams {
+        num_tokens: 1,
+        in_stride: in_stride as u32,
+        dt_off: (d_inner + conv_dim) as u32,
+        conv_dim: conv_dim as u32,
+        num_heads: num_heads as u32,
+        d_head: d_head as u32,
+        n_state: n_state as u32,
+        n_groups: n_groups as u32,
+        chunk_size: 64,
+        num_chunks: 1,
+        dt_min: 0.0,
+        dt_max: 1e6,
+    };
+
+    let mut enc = ctx.begin_batch().expect("enc");
+    for i in 0..batch_sz {
+        mamba
+            .conv1d_silu_bf16(
+                &mut enc,
+                proj_buf.slice(i * in_stride * 2, in_stride * 2).expect("p"),
+                prev_ref[i].view(),
+                conv_w_buf.view(),
+                Some(conv_b_buf.view()),
+                xbc_ref.slice(i * conv_dim * 2, conv_dim * 2).expect("x"),
+                next_ref[i].view(),
+                conv_p,
+            )
+            .expect("ref conv");
+    }
+    enc.barrier().expect("bar");
+    for (i, sr) in ssm_ref.iter().enumerate() {
+        mamba
+            .ssm_step_f32(
+                &mut enc,
+                xbc_ref.slice(i * conv_dim * 2, conv_dim * 2).expect("x"),
+                proj_buf.slice(i * in_stride * 2, in_stride * 2).expect("p"),
+                a_log_buf.view(),
+                dt_bias_buf.view(),
+                d_skip_buf.view(),
+                sr.view(),
+                y_ref.slice(i * d_inner * 4, d_inner * 4).expect("y"),
+                ssm_p,
+            )
+            .expect("ref ssm");
+    }
+    enc.barrier().expect("bar");
+    let prev_v: Vec<_> = prev_bat.iter().map(DeviceBuffer::view).collect();
+    let next_v: Vec<_> = next_bat.iter().map(DeviceBuffer::view).collect();
+    let ssm_v: Vec<_> = ssm_bat.iter().map(DeviceBuffer::view).collect();
+    let conv_ok = mamba
+        .try_conv1d_silu_batched_bf16(
+            &mut enc,
+            proj_buf.view(),
+            &prev_v,
+            conv_w_buf.view(),
+            Some(conv_b_buf.view()),
+            xbc_bat.view(),
+            &next_v,
+            conv_p,
+        )
+        .expect("bat conv");
+    enc.barrier().expect("bar");
+    let ssm_ok = mamba
+        .try_ssm_step_batched_f32(
+            &mut enc,
+            xbc_bat.view(),
+            proj_buf.view(),
+            a_log_buf.view(),
+            dt_bias_buf.view(),
+            d_skip_buf.view(),
+            &ssm_v,
+            y_bat.view(),
+            ssm_p,
+        )
+        .expect("bat ssm");
+    enc.commit_and_wait().expect("wait");
+
+    if conv_ok {
+        assert!(
+            max_abs_diff(
+                &read_bf16::<TestBackend>(&xbc_ref),
+                &read_bf16::<TestBackend>(&xbc_bat)
+            ) < 1e-4
+        );
+        for i in 0..batch_sz {
+            assert!(
+                max_abs_diff(
+                    &read_bf16::<TestBackend>(&next_ref[i]),
+                    &read_bf16::<TestBackend>(&next_bat[i])
+                ) < 1e-4
+            );
+        }
+    }
+    if ssm_ok {
+        assert!(
+            max_abs_diff(
+                &read_f32::<TestBackend>(&y_ref),
+                &read_f32::<TestBackend>(&y_bat)
+            ) < 1e-4
+        );
+        for i in 0..batch_sz {
+            assert!(
+                max_abs_diff(
+                    &read_f32::<TestBackend>(&ssm_ref[i]),
+                    &read_f32::<TestBackend>(&ssm_bat[i])
+                ) < 1e-4
+            );
+        }
+    }
+
+    // 2. Batched NoPE KV Append + Split-KV FlashDecoding across heterogeneous kv_lens.
+    let h_q = 16usize;
+    let h_kv = 2usize;
+    let hd = 128usize;
+    let cap = 256usize;
+    let max_splits = 8usize;
+    let scale = 1.0 / (hd as f32).sqrt();
+    let start_pos: [u32; 5] = [0, 15, 63, 127, 200];
+    let kv_lens: [u32; 5] = [1, 16, 64, 128, 201];
+    let caps_arr = [cap as u32; 5];
+
+    let q_all = ctx
+        .device_buffer_from_slice(&f32_to_bf16_bytes(&rng.vec(batch_sz * h_q * hd, 0.25)))
+        .expect("q");
+    let k_in = ctx
+        .device_buffer_from_slice(&f32_to_bf16_bytes(&rng.vec(batch_sz * h_kv * hd, 0.25)))
+        .expect("kin");
+    let v_in = ctx
+        .device_buffer_from_slice(&f32_to_bf16_bytes(&rng.vec(batch_sz * h_kv * hd, 0.25)))
+        .expect("vin");
+
+    let mut kc_ref = Vec::with_capacity(batch_sz);
+    let mut vc_ref = Vec::with_capacity(batch_sz);
+    let mut kc_bat = Vec::with_capacity(batch_sz);
+    let mut vc_bat = Vec::with_capacity(batch_sz);
+    for _ in 0..batch_sz {
+        let kb = f32_to_bf16_bytes(&rng.vec(cap * h_kv * hd, 0.25));
+        let vb = f32_to_bf16_bytes(&rng.vec(cap * h_kv * hd, 0.25));
+        kc_ref.push(ctx.device_buffer_from_slice(&kb).expect("kr"));
+        vc_ref.push(ctx.device_buffer_from_slice(&vb).expect("vr"));
+        kc_bat.push(ctx.device_buffer_from_slice(&kb).expect("kb"));
+        vc_bat.push(ctx.device_buffer_from_slice(&vb).expect("vb"));
+    }
+    let out_ref = ctx
+        .alloc_zeroed_buffer(batch_sz * h_q * hd * 2, Placement::Host)
+        .expect("or");
+    let out_bat = ctx
+        .alloc_zeroed_buffer(batch_sz * h_q * hd * 2, Placement::Host)
+        .expect("ob");
+    let part_o = ctx
+        .alloc_zeroed_buffer(batch_sz * h_q * max_splits * hd * 4, Placement::Device)
+        .expect("po");
+    let part_lse = ctx
+        .alloc_zeroed_buffer(batch_sz * h_q * max_splits * 2 * 4, Placement::Device)
+        .expect("pl");
+
+    let mut enc = ctx.begin_batch().expect("enc");
+    for i in 0..batch_sz {
+        attn.kv_append_bf16(
+            &mut enc,
+            k_in.slice(i * h_kv * hd * 2, h_kv * hd * 2).expect("ki"),
+            v_in.slice(i * h_kv * hd * 2, h_kv * hd * 2).expect("vi"),
+            kc_ref[i].view(),
+            vc_ref[i].view(),
+            NopeKvAppendParams {
+                num_tokens: 1,
+                n_kv_heads: h_kv as u32,
+                head_dim: hd as u32,
+                start_pos: start_pos[i],
+                capacity: cap as u32,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            },
+        )
+        .expect("ref append");
+    }
+    enc.barrier().expect("bar");
+    for i in 0..batch_sz {
+        attn.gqa_attn_bf16(
+            &mut enc,
+            q_all.slice(i * h_q * hd * 2, h_q * hd * 2).expect("qi"),
+            kc_ref[i].view(),
+            vc_ref[i].view(),
+            out_ref.slice(i * h_q * hd * 2, h_q * hd * 2).expect("oi"),
+            NopeAttnParams {
+                q_len: 1,
+                kv_len: kv_lens[i],
+                start_pos: start_pos[i],
+                n_heads: h_q as u32,
+                n_kv_heads: h_kv as u32,
+                head_dim: hd as u32,
+                num_splits: 1,
+                group_size: 32,
+                scale,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            },
+        )
+        .expect("ref attn");
+    }
+    enc.barrier().expect("bar");
+    let kv_v: Vec<_> = kc_bat.iter().map(DeviceBuffer::view).collect();
+    let vv_v: Vec<_> = vc_bat.iter().map(DeviceBuffer::view).collect();
+    let app_ok = attn
+        .try_kv_append_batched_bf16(
+            &mut enc,
+            k_in.view(),
+            v_in.view(),
+            &kv_v,
+            &vv_v,
+            &start_pos,
+            &caps_arr,
+            h_kv,
+            hd,
+        )
+        .expect("bat append");
+    enc.barrier().expect("bar");
+    let att_ok = attn
+        .try_gqa_decode_splitkv_batched_bf16(
+            &mut enc,
+            q_all.view(),
+            &kv_v,
+            &vv_v,
+            &kv_lens,
+            part_o.view(),
+            part_lse.view(),
+            out_bat.view(),
+            h_q,
+            h_kv,
+            hd,
+            8,
+            max_splits,
+            scale,
+        )
+        .expect("bat splitkv");
+    enc.commit_and_wait().expect("wait");
+
+    if app_ok && att_ok {
+        let diff = max_abs_diff(
+            &read_bf16::<TestBackend>(&out_ref),
+            &read_bf16::<TestBackend>(&out_bat),
+        );
+        assert!(diff < 3e-3, "batched splitkv diff too large: {diff}");
+    }
+}
+
+#[test]
+fn test_nvfp4_w4a4_dense_and_moe_sm120_parity() {
+    use tensa_ops::Nvfp4View;
+
+    let ctx = new_test_ctx();
+    let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
+    let nvfp_ops = SharedNvfpOps::from_library(ctx.as_ref(), lib.library()).expect("nvfp");
+    let moe_ops = SharedRelu2MoeOps::<TestBackend>::from_library(lib.library()).expect("moe");
+    let mut rng = Rng::new(0x5120_F404);
+
+    let cosine_sim = |a: &[f32], b: &[f32]| -> f32 {
+        let mut dot = 0.0_f64;
+        let mut na = 0.0_f64;
+        let mut nb = 0.0_f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            assert!(x.is_finite() && y.is_finite(), "non-finite output in W4A4");
+            dot += f64::from(x) * f64::from(y);
+            na += f64::from(x) * f64::from(x);
+            nb += f64::from(y) * f64::from(y);
+        }
+        (dot / (na.sqrt() * nb.sqrt()).max(1e-12)) as f32
+    };
+
+    // 1. Dense W4A4: 16x8x128 (M=4,8,12,16,32 K%128==0), 16x32x64 (M=12 K=192), 64x64x64 (M=48),
+    //    and 128x128x64 (M=160, N=192, K=256)
+    for (m, n, k, in_scale) in [
+        (4usize, 64usize, 256usize, 0.005_f32),
+        (8usize, 64usize, 256usize, 0.005_f32),
+        (12, 64, 192, 0.005_f32),
+        (12, 128, 256, 0.005_f32),
+        (16, 192, 256, 0.005_f32),
+        (32, 128, 256, 0.005_f32),
+        (48, 128, 256, 0.005_f32),
+        (160, 192, 256, 0.01_f32),
+    ] {
+        let a_bytes = f32_to_bf16_bytes(&rng.vec(m * k, 0.35));
+        let (w_pk, w_sc, w_am, _) = make_modelopt_nvfp4(1, n, k, &mut rng);
+        let a_b = ctx.device_buffer_from_slice(&a_bytes).expect("a");
+        let pk_b = ctx.device_buffer_from_slice(&w_pk).expect("pk");
+        let sc_b = ctx.device_buffer_from_slice(&w_sc).expect("sc");
+        let ref_b = ctx
+            .alloc_zeroed_buffer(m * n * 2, Placement::Host)
+            .expect("ref");
+        let w4_b = ctx
+            .alloc_zeroed_buffer(m * n * 2, Placement::Host)
+            .expect("w4");
+        let make_view = || Nvfp4View {
+            packed: pk_b.view(),
+            scales: sc_b.view(),
+            outer_scale: w_am[0],
+            out_dim: n,
+            in_dim: k,
+        };
+        let w4_preq_b = ctx
+            .alloc_zeroed_buffer(m * n * 2, Placement::Host)
+            .expect("w4_preq");
+        let dense_preq_b = ctx
+            .alloc_zeroed_buffer(
+                tensa_ops::nvfp4_dense_preq_scratch_bytes(m, k).max(64),
+                Placement::Device,
+            )
+            .expect("dense_preq");
+        let mut enc = ctx.begin_batch().expect("enc");
+        nvfp_ops
+            .linear_nvfp4(&mut enc, a_b.view(), make_view(), ref_b.view(), m, false)
+            .expect("ref w4a16");
+        nvfp_ops
+            .linear_nvfp4_w4a4(
+                &mut enc,
+                a_b.view(),
+                make_view(),
+                in_scale,
+                w4_b.view(),
+                m,
+                false,
+            )
+            .expect("w4a4");
+        enc.barrier().expect("bar_preq");
+        nvfp_ops
+            .linear_nvfp4_w4a4_preq(
+                &mut enc,
+                a_b.view(),
+                make_view(),
+                in_scale,
+                w4_preq_b.view(),
+                Some(dense_preq_b.view()),
+                m,
+                false,
+            )
+            .expect("w4a4 preq");
+        enc.commit_and_wait().expect("wait");
+        let ref_vals = read_bf16::<TestBackend>(&ref_b);
+        let cos = cosine_sim(&ref_vals, &read_bf16::<TestBackend>(&w4_b));
+        assert!(
+            cos > 0.985,
+            "dense NVFP4 W4A4 vs W4A16 cosine too low for M={m} N={n} K={k}: {cos}"
+        );
+        let cos_preq = cosine_sim(&ref_vals, &read_bf16::<TestBackend>(&w4_preq_b));
+        assert!(
+            cos_preq > 0.985,
+            "dense NVFP4 W4A4 PreQ vs W4A16 cosine too low for M={m} N={n} K={k}: {cos_preq}"
+        );
+    }
+
+    // 2. Grouped CSR MoE W4A4 (T=24, top_k=4, E=8, D=256, I=192) vs W4A16 reference
+    let (t, k_top, e, d, inter) = (24usize, 4usize, 8usize, 256usize, 192usize);
+    let pairs = t * k_top;
+    let x_bytes = f32_to_bf16_bytes(&rng.vec(t * d, 0.35));
+    let (w1_pk, w1_sc, w1_am, _) = make_modelopt_nvfp4(e, inter, d, &mut rng);
+    let (w2_pk, w2_sc, w2_am, _) = make_modelopt_nvfp4(e, d, inter, &mut rng);
+    let is1 = vec![0.005_f32; e];
+    let is2 = vec![0.01_f32; e];
+    let mut topk_idx = Vec::with_capacity(pairs);
+    let mut topk_w = Vec::with_capacity(pairs);
+    for tok in 0..t {
+        for j in 0..k_top {
+            topk_idx.push(((tok + j) % e) as u32);
+            topk_w.push(0.25_f32);
+        }
+    }
+    let x_b = ctx.device_buffer_from_slice(&x_bytes).expect("x");
+    let w1_pk_b = ctx.device_buffer_from_slice(&w1_pk).expect("w1pk");
+    let w1_sc_b = ctx.device_buffer_from_slice(&w1_sc).expect("w1sc");
+    let w1_am_b = ctx
+        .device_buffer_from_slice(&f32_bytes(&w1_am))
+        .expect("w1am");
+    let is1_b = ctx.device_buffer_from_slice(&f32_bytes(&is1)).expect("is1");
+    let w2_pk_b = ctx.device_buffer_from_slice(&w2_pk).expect("w2pk");
+    let w2_sc_b = ctx.device_buffer_from_slice(&w2_sc).expect("w2sc");
+    let w2_am_b = ctx
+        .device_buffer_from_slice(&f32_bytes(&w2_am))
+        .expect("w2am");
+    let is2_b = ctx.device_buffer_from_slice(&f32_bytes(&is2)).expect("is2");
+    let idx_b = ctx
+        .device_buffer_from_slice(&u32_bytes(&topk_idx))
+        .expect("idx");
+    let tw_b = ctx
+        .device_buffer_from_slice(&f32_bytes(&topk_w))
+        .expect("tw");
+    let inter_b = ctx
+        .alloc_zeroed_buffer(pairs * inter * 2, Placement::Device)
+        .expect("inter");
+    let tiles_b = ctx
+        .alloc_zeroed_buffer(pairs * NVFP_MOE_TILE_BYTES, Placement::Device)
+        .expect("tiles");
+    let cnt_b = ctx.alloc_zeroed_buffer(12, Placement::Device).expect("cnt");
+    let part_b = ctx
+        .alloc_zeroed_buffer(pairs * d * 4, Placement::Device)
+        .expect("part");
+    let out_ref = ctx
+        .alloc_zeroed_buffer(t * d * 4, Placement::Host)
+        .expect("out_ref");
+    let out_w4 = ctx
+        .alloc_zeroed_buffer(t * d * 4, Placement::Host)
+        .expect("out_w4");
+    let out_w4_preq = ctx
+        .alloc_zeroed_buffer(t * d * 4, Placement::Host)
+        .expect("out_w4_preq");
+    let preq_bytes = tensa_ops::nvfp4_moe_preq_scratch_bytes(t, pairs, d, inter);
+    let preq_b = ctx
+        .alloc_zeroed_buffer(preq_bytes, Placement::Device)
+        .expect("preq");
+    let p = Relu2MoeParams {
+        num_tokens: t as u32,
+        top_k: k_top as u32,
+        hidden_dim: d as u32,
+        inter_dim: inter as u32,
+        num_experts: e as u32,
+        group_size: 16,
+        outer_denom: 1.0,
+        pad0: 0,
+    };
+    let mut enc = ctx.begin_batch().expect("enc");
+    moe_ops
+        .nvfp4_moe_relu2_forward_f32(
+            &mut enc,
+            &nvfp_ops,
+            x_b.view(),
+            w1_pk_b.view(),
+            w1_sc_b.view(),
+            w1_am_b.view(),
+            w2_pk_b.view(),
+            w2_sc_b.view(),
+            w2_am_b.view(),
+            idx_b.view(),
+            tw_b.view(),
+            inter_b.view(),
+            out_ref.view(),
+            Some((tiles_b.view(), cnt_b.view(), part_b.view())),
+            p,
+        )
+        .expect("moe ref");
+    enc.barrier().expect("bar");
+    moe_ops
+        .nvfp4_moe_relu2_forward_w4a4_f32(
+            &mut enc,
+            &nvfp_ops,
+            x_b.view(),
+            w1_pk_b.view(),
+            w1_sc_b.view(),
+            w1_am_b.view(),
+            w2_pk_b.view(),
+            w2_sc_b.view(),
+            w2_am_b.view(),
+            Some((is1_b.view(), is2_b.view())),
+            idx_b.view(),
+            tw_b.view(),
+            inter_b.view(),
+            out_w4.view(),
+            Some((tiles_b.view(), cnt_b.view(), part_b.view())),
+            p,
+        )
+        .expect("moe w4a4");
+    enc.barrier().expect("bar2");
+    moe_ops
+        .nvfp4_moe_relu2_forward_w4a4_preq_f32(
+            &mut enc,
+            &nvfp_ops,
+            x_b.view(),
+            w1_pk_b.view(),
+            w1_sc_b.view(),
+            w1_am_b.view(),
+            w2_pk_b.view(),
+            w2_sc_b.view(),
+            w2_am_b.view(),
+            Some((is1_b.view(), is2_b.view())),
+            idx_b.view(),
+            tw_b.view(),
+            inter_b.view(),
+            out_w4_preq.view(),
+            Some((tiles_b.view(), cnt_b.view(), part_b.view())),
+            Some(preq_b.view()),
+            p,
+        )
+        .expect("moe w4a4 preq");
+    enc.commit_and_wait().expect("wait");
+    let ref_vals = read_f32::<TestBackend>(&out_ref);
+    let cos = cosine_sim(&ref_vals, &read_f32::<TestBackend>(&out_w4));
+    assert!(
+        cos > 0.96,
+        "grouped MoE NVFP4 W4A4 vs W4A16 cosine too low: {cos}"
+    );
+    let cos_preq = cosine_sim(&ref_vals, &read_f32::<TestBackend>(&out_w4_preq));
+    assert!(
+        cos_preq > 0.97,
+        "grouped MoE NVFP4 pre-quantized W4A4 vs W4A16 cosine too low: {cos_preq}"
+    );
+
+    // 3. Batched-decode SIMT cnt=9..=16 path (T=12 all routed to experts 0..4 => cnt=12 per expert)
+    //    vs W4A16 ungrouped reference (regression test for cnt<16 clamp!).
+    let (t_b, k_b, e_b) = (12usize, 4usize, 8usize);
+    let pairs_b = t_b * k_b;
+    let mut idx_b12 = Vec::with_capacity(pairs_b);
+    let mut tw_b12 = Vec::with_capacity(pairs_b);
+    for _tok in 0..t_b {
+        for j in 0..k_b {
+            idx_b12.push(j as u32);
+            tw_b12.push(0.25_f32);
+        }
+    }
+    let idx_b12_buf = ctx
+        .device_buffer_from_slice(&u32_bytes(&idx_b12))
+        .expect("idx_b12");
+    let tw_b12_buf = ctx
+        .device_buffer_from_slice(&f32_bytes(&tw_b12))
+        .expect("tw_b12");
+    let out_simt = ctx
+        .alloc_zeroed_buffer(t_b * d * 4, Placement::Host)
+        .expect("out_simt");
+    let out_simt_ref = ctx
+        .alloc_zeroed_buffer(t_b * d * 4, Placement::Host)
+        .expect("out_simt_ref");
+    let p_b = Relu2MoeParams {
+        num_tokens: t_b as u32,
+        top_k: k_b as u32,
+        hidden_dim: d as u32,
+        inter_dim: inter as u32,
+        num_experts: e_b as u32,
+        group_size: 16,
+        outer_denom: 1.0,
+        pad0: 0,
+    };
+    let mut enc2 = ctx.begin_batch().expect("enc2");
+    moe_ops
+        .nvfp4_moe_relu2_forward_f32(
+            &mut enc2,
+            &nvfp_ops,
+            x_b.slice(0, t_b * d * 2).expect("xb"),
+            w1_pk_b.view(),
+            w1_sc_b.view(),
+            w1_am_b.view(),
+            w2_pk_b.view(),
+            w2_sc_b.view(),
+            w2_am_b.view(),
+            idx_b12_buf.view(),
+            tw_b12_buf.view(),
+            inter_b.slice(0, pairs_b * inter * 2).expect("intb"),
+            out_simt_ref.view(),
+            None,
+            p_b,
+        )
+        .expect("simt ref");
+    enc2.barrier().expect("bar3");
+    moe_ops
+        .nvfp4_moe_relu2_forward_w4a4_f32(
+            &mut enc2,
+            &nvfp_ops,
+            x_b.slice(0, t_b * d * 2).expect("xb"),
+            w1_pk_b.view(),
+            w1_sc_b.view(),
+            w1_am_b.view(),
+            w2_pk_b.view(),
+            w2_sc_b.view(),
+            w2_am_b.view(),
+            Some((is1_b.view(), is2_b.view())),
+            idx_b12_buf.view(),
+            tw_b12_buf.view(),
+            inter_b.slice(0, pairs_b * inter * 2).expect("intb"),
+            out_simt.view(),
+            Some((
+                tiles_b.slice(0, pairs_b * NVFP_MOE_TILE_BYTES).expect("tb"),
+                cnt_b.view(),
+                part_b.slice(0, pairs_b * d * 4).expect("pb"),
+            )),
+            p_b,
+        )
+        .expect("simt grouped");
+    enc2.commit_and_wait().expect("wait2");
+    let cos_simt = cosine_sim(
+        &read_f32::<TestBackend>(&out_simt_ref),
+        &read_f32::<TestBackend>(&out_simt),
+    );
+    assert!(
+        cos_simt > 0.999,
+        "grouped MoE NVFP4 SIMT cnt<=16 vs ungrouped ref cosine too low: {cos_simt}"
+    );
+
+    // 4. Large-T 64x128 pre-quantized W4A4 grouped MoE (T=260, pad0=64, zero SIMT launch)
+    let (t_lg, k_lg, e_lg) = (260usize, 2usize, 8usize);
+    let pairs_lg = t_lg * k_lg;
+    let x_lg_f32 = rng.vec(t_lg * d, 0.5);
+    let x_lg_b = ctx
+        .device_buffer_from_slice(&f32_to_bf16_bytes(&x_lg_f32))
+        .expect("x_lg");
+    let mut idx_lg = Vec::with_capacity(pairs_lg);
+    let mut tw_lg = Vec::with_capacity(pairs_lg);
+    for tok in 0..t_lg {
+        let e0 = (tok * 3) % e_lg;
+        let e1 = (e0 + 1 + (tok % (e_lg - 1))) % e_lg;
+        idx_lg.push(e0 as u32);
+        idx_lg.push(e1 as u32);
+        tw_lg.push(0.6);
+        tw_lg.push(0.4);
+    }
+    let idx_lg_b = ctx
+        .device_buffer_from_slice(&u32_bytes(&idx_lg))
+        .expect("idx_lg");
+    let tw_lg_b = ctx
+        .device_buffer_from_slice(&f32_bytes(&tw_lg))
+        .expect("tw_lg");
+    let inter_lg_b = ctx
+        .alloc_zeroed_buffer(pairs_lg * inter * 2, Placement::Device)
+        .expect("inter_lg");
+    let tiles_lg_b = ctx
+        .alloc_zeroed_buffer(pairs_lg * NVFP_MOE_TILE_BYTES, Placement::Device)
+        .expect("tiles_lg");
+    let part_lg_b = ctx
+        .alloc_zeroed_buffer(pairs_lg * d * 4, Placement::Device)
+        .expect("part_lg");
+    let preq_lg_b = ctx
+        .alloc_zeroed_buffer(
+            tensa_ops::nvfp4_moe_preq_scratch_bytes(t_lg, pairs_lg, d, inter),
+            Placement::Device,
+        )
+        .expect("preq_lg");
+    let out_lg_ref = ctx
+        .alloc_zeroed_buffer(t_lg * d * 4, Placement::Host)
+        .expect("out_lg_ref");
+    let out_lg_64x128 = ctx
+        .alloc_zeroed_buffer(t_lg * d * 4, Placement::Host)
+        .expect("out_lg_64x128");
+    let p_lg = Relu2MoeParams {
+        num_tokens: t_lg as u32,
+        top_k: k_lg as u32,
+        hidden_dim: d as u32,
+        inter_dim: inter as u32,
+        num_experts: e_lg as u32,
+        group_size: 16,
+        outer_denom: 1.0,
+        pad0: 0,
+    };
+    let mut enc3 = ctx.begin_batch().expect("enc3");
+    moe_ops
+        .nvfp4_moe_relu2_forward_f32(
+            &mut enc3,
+            &nvfp_ops,
+            x_lg_b.view(),
+            w1_pk_b.view(),
+            w1_sc_b.view(),
+            w1_am_b.view(),
+            w2_pk_b.view(),
+            w2_sc_b.view(),
+            w2_am_b.view(),
+            idx_lg_b.view(),
+            tw_lg_b.view(),
+            inter_lg_b.view(),
+            out_lg_ref.view(),
+            None,
+            p_lg,
+        )
+        .expect("lg ref");
+    enc3.barrier().expect("bar_lg");
+    moe_ops
+        .nvfp4_moe_relu2_forward_w4a4_preq_f32(
+            &mut enc3,
+            &nvfp_ops,
+            x_lg_b.view(),
+            w1_pk_b.view(),
+            w1_sc_b.view(),
+            w1_am_b.view(),
+            w2_pk_b.view(),
+            w2_sc_b.view(),
+            w2_am_b.view(),
+            Some((is1_b.view(), is2_b.view())),
+            idx_lg_b.view(),
+            tw_lg_b.view(),
+            inter_lg_b.view(),
+            out_lg_64x128.view(),
+            Some((tiles_lg_b.view(), cnt_b.view(), part_lg_b.view())),
+            Some(preq_lg_b.view()),
+            p_lg,
+        )
+        .expect("lg 64x128");
+    enc3.commit_and_wait().expect("wait3");
+    let cos_64x128 = cosine_sim(
+        &read_f32::<TestBackend>(&out_lg_ref),
+        &read_f32::<TestBackend>(&out_lg_64x128),
+    );
+    assert!(
+        cos_64x128 > 0.97,
+        "grouped MoE NVFP4 preq 64x128 vs W4A16 ref cosine too low: {cos_64x128}"
+    );
 }

@@ -1,0 +1,1234 @@
+//! Dedicated single-thread GPU continuous-batching actor (`nemotron-gpu`) owning
+//! [`NemotronChatModel`] and a bounded pool of reusable [`NemotronCache`] slots (`1 <= B <= 16`).
+//!
+//! - **Solo `B == 1` fast path**: retains fused `lm_head_argmax` (`4 B` D2H) and zero-replay N-gram
+//!   speculative decoding with zero single-stream regression.
+//! - **Multi-sequence `2 <= B <= 16` continuous batching**: batches all linear projections, Grouped
+//!   CSR Tensor Core ReLU² MoE, and `lm_head + top-k` across concurrent sequences so model weights
+//!   are read **once per decode step** instead of `B` times, while interleaving 512-token prefill
+//!   chunks cleanly between decode steps and sharing immutable LRU prefix snapshots across
+//!   requests.
+#![forbid(unsafe_code)]
+
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::Instant,
+};
+
+use tensa_core::Backend;
+use tensa_nemotron::{
+    FinishReason, GenerationOptions, IncrementalDecoder, MAX_BATCH_DECODE, NemotronCache,
+    NemotronChannelParser, NemotronChatModel, NemotronError, NgramLoopBreaker,
+    SpeculativeMambaStage, StopSequenceFilter, TokenSampler,
+};
+use tokio::sync::mpsc;
+
+use super::{
+    NemotronApiError, NemotronMetrics, NemotronStreamEvent, QueueGuard,
+    actor_slot::{ActiveSlot, SlotPhase},
+    map_nemotron_err,
+};
+
+const ACTOR_CMD_CAP: usize = 128;
+const SOLO_DECODE_QUANTUM: usize = 4;
+const BATCH_DECODE_QUANTUM: usize = 8;
+/// Minimum `<|im_end|>` prefix length worth splitting out into a separate prefill pass for prefix
+/// snapshot caching. Short prompts (`< 128` tokens) execute faster in a single packed pass than
+/// splitting into 2-3 separate weight-read passes.
+const MIN_PREFIX_BOUNDARY_TOKENS: usize = 128;
+
+fn max_batch_from_env() -> usize {
+    std::env::var("TENSA_NEMOTRON_MAX_BATCH")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(MAX_BATCH_DECODE, |v| v.clamp(1, MAX_BATCH_DECODE))
+}
+
+/// Incoming generation request submitted to [`NemotronBatchActor`].
+pub(super) struct ActorRequest {
+    pub prompt_tokens: Vec<u32>,
+    pub options: GenerationOptions,
+    pub cancel: Arc<AtomicBool>,
+    pub tx: mpsc::Sender<NemotronStreamEvent>,
+    pub started: Instant,
+    pub _lease: tensa_runtime::ModelLease,
+    pub _q_guard: QueueGuard,
+}
+
+enum ActorCmd {
+    Submit(ActorRequest),
+    Shutdown,
+}
+
+/// Thread-safe handle to a running [`NemotronBatchActor`].
+#[derive(Debug)]
+pub(super) struct NemotronBatchHandle {
+    tx: flume::Sender<ActorCmd>,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl NemotronBatchHandle {
+    pub(super) fn spawn(
+        model: NemotronChatModel<tensa::DefaultBackend>,
+        backend: Arc<tensa::DefaultBackend>,
+        metrics: Arc<NemotronMetrics>,
+    ) -> Result<Self, NemotronApiError> {
+        let (tx, rx) = flume::bounded(ACTOR_CMD_CAP);
+        let max_batch = max_batch_from_env();
+        let handle = thread::Builder::new()
+            .name("nemotron-gpu".to_owned())
+            .spawn(move || {
+                let mut actor = NemotronBatchActor::new(model, backend, metrics, max_batch, rx);
+                actor.run();
+            })
+            .map_err(|e| {
+                NemotronApiError::internal(format!("failed to spawn nemotron-gpu: {e}"))
+            })?;
+        Ok(Self {
+            tx,
+            join: Mutex::new(Some(handle)),
+        })
+    }
+
+    pub(super) fn submit(&self, req: ActorRequest) -> Result<(), NemotronApiError> {
+        self.tx.send(ActorCmd::Submit(req)).map_err(|_| {
+            NemotronApiError::service_unavailable("Nemotron GPU actor shutting down", 1)
+        })
+    }
+
+    pub(super) fn shutdown_and_join(&self) {
+        let _ = self.tx.send(ActorCmd::Shutdown);
+        if let Ok(mut guard) = self.join.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct NemotronBatchActor {
+    model: Option<NemotronChatModel<tensa::DefaultBackend>>,
+    backend: Arc<tensa::DefaultBackend>,
+    metrics: Arc<NemotronMetrics>,
+    max_batch: usize,
+    next_slot_id: u64,
+    rx: flume::Receiver<ActorCmd>,
+    pending: VecDeque<ActorRequest>,
+    active: Vec<ActiveSlot>,
+    cache_pool: Vec<NemotronCache<tensa::DefaultBackend>>,
+    spec_stage: Option<SpeculativeMambaStage<tensa::DefaultBackend>>,
+    eos_ids: Vec<u32>,
+    im_end_id: u32,
+}
+
+impl NemotronBatchActor {
+    fn new(
+        model: NemotronChatModel<tensa::DefaultBackend>,
+        backend: Arc<tensa::DefaultBackend>,
+        metrics: Arc<NemotronMetrics>,
+        max_batch: usize,
+        rx: flume::Receiver<ActorCmd>,
+    ) -> Self {
+        let eos_ids = model.eos_token_ids().to_vec();
+        let im_end_id = model.tokenizer().token_to_id("<|im_end|>").unwrap_or(11);
+        Self {
+            model: Some(model),
+            backend,
+            metrics,
+            max_batch: max_batch.clamp(1, MAX_BATCH_DECODE),
+            next_slot_id: 1,
+            rx,
+            pending: VecDeque::new(),
+            active: Vec::new(),
+            cache_pool: Vec::new(),
+            spec_stage: None,
+            eos_ids,
+            im_end_id,
+        }
+    }
+
+    fn run(&mut self) {
+        let mut shutdown = false;
+        while !shutdown {
+            // 1. Block when idle; otherwise drain all newly queued commands non-blockingly.
+            if self.active.is_empty() && self.pending.is_empty() {
+                match self.rx.recv() {
+                    Ok(ActorCmd::Submit(req)) => self.pending.push_back(req),
+                    Ok(ActorCmd::Shutdown) | Err(_) => break,
+                }
+            }
+            while let Ok(cmd) = self.rx.try_recv() {
+                match cmd {
+                    ActorCmd::Submit(req) => self.pending.push_back(req),
+                    ActorCmd::Shutdown => {
+                        shutdown = true;
+                        break;
+                    }
+                }
+            }
+            if shutdown {
+                break;
+            }
+
+            // 2. Admit pending requests up to `max_batch`.
+            self.admit_pending();
+
+            // 3. Drain ready single-chunk short prefills before entering decode: when >= 2 short
+            //    prompts are ready simultaneously, pack them into ONE forward pass
+            //    (`prefill_batch_short_topk`) so weights are read ONCE instead of B times!
+            let mut did_prefill = false;
+            let mut short_drained = 0usize;
+            while short_drained < self.max_batch {
+                let packed = self.step_batched_short_prefill();
+                if packed > 0 {
+                    did_prefill = true;
+                    short_drained += packed;
+                } else {
+                    let Some(short_idx) = self.next_short_prefill_idx() else {
+                        break;
+                    };
+                    if !self.step_one_prefill_at(Some(short_idx)) {
+                        break;
+                    }
+                    did_prefill = true;
+                    short_drained += 1;
+                }
+                while let Ok(cmd) = self.rx.try_recv() {
+                    match cmd {
+                        ActorCmd::Submit(req) => self.pending.push_back(req),
+                        ActorCmd::Shutdown => {
+                            shutdown = true;
+                            break;
+                        }
+                    }
+                }
+                if shutdown {
+                    break;
+                }
+                self.admit_pending();
+            }
+            if shutdown {
+                break;
+            }
+            if !did_prefill {
+                did_prefill = self.step_one_prefill_at(None);
+            }
+
+            // 4. Advance all active decoding slots (solo fast path vs lock-step batched decode).
+            let has_prefilling = self
+                .active
+                .iter()
+                .any(|s| matches!(s.phase, SlotPhase::Prefilling { .. }));
+            if !self.active.is_empty() {
+                let quantum = if has_prefilling || !self.pending.is_empty() {
+                    1
+                } else if self.active.len() == 1 {
+                    SOLO_DECODE_QUANTUM
+                } else {
+                    BATCH_DECODE_QUANTUM
+                };
+                for _ in 0..quantum {
+                    if !self.rx.is_empty() {
+                        break;
+                    }
+                    if !self.step_decode_round() {
+                        break;
+                    }
+                    if self.active.is_empty() {
+                        break;
+                    }
+                }
+            } else if !did_prefill && self.pending.is_empty() {
+                continue;
+            }
+        }
+
+        // Full Lifecycle Closure: cancel remaining requests and release all GPU allocations
+        // inside an autoreleasepool before thread exit.
+        for req in self.pending.drain(..) {
+            let _ = req.tx.blocking_send(NemotronStreamEvent::Error(
+                NemotronApiError::service_unavailable("server shutting down", 1),
+            ));
+        }
+        let dev = Arc::clone(&self.backend);
+        dev.with_autoreleasepool(|| {
+            for slot in self.active.drain(..) {
+                let _cache = slot.finish_and_send(FinishReason::Cancelled, &self.metrics);
+            }
+            self.cache_pool.clear();
+            let _ = self.spec_stage.take();
+            let _ = self.model.take();
+        });
+    }
+
+    fn return_cache(&mut self, mut cache: NemotronCache<tensa::DefaultBackend>) {
+        if self.cache_pool.len() < self.max_batch {
+            let _ = cache.reset(self.backend.as_ref());
+            self.cache_pool.push(cache);
+        }
+    }
+
+    fn admit_pending(&mut self) {
+        while self.active.len() < self.max_batch {
+            let Some(req) = self.pending.pop_front() else {
+                break;
+            };
+            if req.cancel.load(Ordering::Relaxed) {
+                self.metrics.record_cancelled();
+                let _ = req.tx.blocking_send(NemotronStreamEvent::Error(
+                    NemotronApiError::service_unavailable("request cancelled", 1),
+                ));
+                continue;
+            }
+            if req.prompt_tokens.is_empty() {
+                self.metrics.record_failure();
+                let _ = req.tx.blocking_send(NemotronStreamEvent::Error(
+                    NemotronApiError::bad_request("prompt must not be empty"),
+                ));
+                continue;
+            }
+            let sampler = match TokenSampler::new(req.options.sampling) {
+                Ok(s) => s,
+                Err(err) => {
+                    self.metrics.record_failure();
+                    let _ = req
+                        .tx
+                        .blocking_send(NemotronStreamEvent::Error(map_nemotron_err(err)));
+                    continue;
+                }
+            };
+
+            let mut cache = match self.cache_pool.pop() {
+                Some(c) => c,
+                None => {
+                    let Some(model) = self.model.as_ref() else {
+                        break;
+                    };
+                    match model.alloc_slot_cache() {
+                        Ok(c) => c,
+                        Err(err) => {
+                            self.metrics.record_failure();
+                            let _ = req
+                                .tx
+                                .blocking_send(NemotronStreamEvent::Error(map_nemotron_err(err)));
+                            continue;
+                        }
+                    }
+                }
+            };
+
+            if req.prompt_tokens.len() > cache.max_context() {
+                let max_ctx = cache.max_context();
+                self.return_cache(cache);
+                self.metrics.record_failure();
+                let _ = req
+                    .tx
+                    .blocking_send(NemotronStreamEvent::Error(map_nemotron_err(
+                        NemotronError::ContextExceeded {
+                            requested: req.prompt_tokens.len(),
+                            max_context: max_ctx,
+                        },
+                    )));
+                continue;
+            }
+
+            let Some(model) = self.model.as_mut() else {
+                self.return_cache(cache);
+                break;
+            };
+            let tokenizer = Arc::clone(model.tokenizer());
+            let dev = Arc::clone(&self.backend);
+            let (engine, prefix_cache) = model.engine_and_prefix_cache_mut();
+            let cached_len = match prefix_cache.restore_longest_prefix_gpu(
+                dev.as_ref(),
+                &engine.ops().mamba2,
+                &req.prompt_tokens,
+                &mut cache,
+            ) {
+                Ok(n) => {
+                    if n == 0 && cache.seq_len() > 0 {
+                        let _ = cache.reset(dev.as_ref());
+                    }
+                    n
+                }
+                Err(err) => {
+                    self.return_cache(cache);
+                    self.metrics.record_failure();
+                    let _ = req
+                        .tx
+                        .blocking_send(NemotronStreamEvent::Error(map_nemotron_err(err)));
+                    continue;
+                }
+            };
+
+            let mut turn_boundaries = Vec::with_capacity(3);
+            if let Some(first) = req
+                .prompt_tokens
+                .iter()
+                .position(|&tok| tok == self.im_end_id)
+                .map(|idx| idx + 1)
+                .filter(|&b| {
+                    b >= MIN_PREFIX_BOUNDARY_TOKENS
+                        && b > cached_len
+                        && b + 16 <= req.prompt_tokens.len()
+                })
+            {
+                turn_boundaries.push(first);
+            }
+            if let Some(last) = req
+                .prompt_tokens
+                .iter()
+                .rposition(|&tok| tok == self.im_end_id)
+                .map(|idx| idx + 1)
+                .filter(|&b| {
+                    b >= MIN_PREFIX_BOUNDARY_TOKENS
+                        && b > cached_len
+                        && b + 16 <= req.prompt_tokens.len()
+                })
+                && !turn_boundaries.contains(&last)
+            {
+                turn_boundaries.push(last);
+            }
+            if req.prompt_tokens.len() >= 288 {
+                let aligned = ((req.prompt_tokens.len() - 33) / 256) * 256;
+                if aligned >= 256
+                    && aligned > cached_len
+                    && aligned < req.prompt_tokens.len()
+                    && !turn_boundaries.contains(&aligned)
+                {
+                    turn_boundaries.push(aligned);
+                }
+            }
+            turn_boundaries.sort_unstable();
+
+            let parser = NemotronChannelParser::new(req.options.enable_thinking);
+            let stop_filter = StopSequenceFilter::new(req.options.stop_sequences.clone());
+            let loop_breaker = req
+                .options
+                .enable_loop_breaker
+                .then(|| NgramLoopBreaker::new(8, 4));
+            let decoder = IncrementalDecoder::new(tokenizer);
+
+            let id = self.next_slot_id;
+            self.next_slot_id = self.next_slot_id.wrapping_add(1);
+            self.active.push(ActiveSlot {
+                id,
+                req,
+                cache,
+                cached_prompt_tokens: cached_len,
+                sampler,
+                parser,
+                stop_filter,
+                loop_breaker,
+                decoder,
+                reasoning: String::new(),
+                text: String::new(),
+                tool_calls: Vec::new(),
+                generated_tokens: Vec::new(),
+                phase: SlotPhase::Prefilling {
+                    offset: 0,
+                    turn_boundaries,
+                    next_boundary_idx: 0,
+                },
+            });
+        }
+    }
+
+    fn max_prefill_chunk(&self) -> usize {
+        self.model
+            .as_ref()
+            .map_or(512, |m| m.engine().max_chunk().max(1))
+    }
+
+    fn step_batched_short_prefill(&mut self) -> usize {
+        let chunk_sz = self.max_prefill_chunk();
+        let mut eligible: Vec<(usize, usize, bool, usize)> = Vec::with_capacity(self.active.len());
+        let mut total_tokens = 0usize;
+
+        for (idx, slot) in self.active.iter().enumerate() {
+            if slot.is_cancelled() || slot.req.options.max_tokens == 0 {
+                continue;
+            }
+            let SlotPhase::Prefilling {
+                offset,
+                turn_boundaries,
+                next_boundary_idx,
+            } = &slot.phase
+            else {
+                continue;
+            };
+            if turn_boundaries.get(*next_boundary_idx).is_some() {
+                continue;
+            }
+            let start = slot.cached_prompt_tokens + *offset;
+            let rem = slot.req.prompt_tokens.len().saturating_sub(start);
+            if rem == 0 || rem > chunk_sz || total_tokens + rem > chunk_sz {
+                continue;
+            }
+            let pure_greedy = slot.req.options.sampling.is_pure_greedy();
+            let slot_k = if pure_greedy {
+                1
+            } else if let Some(k) = slot.req.options.sampling.gpu_topk_k() {
+                k
+            } else {
+                continue;
+            };
+            total_tokens += rem;
+            eligible.push((idx, start, pure_greedy, slot_k));
+            if eligible.len() >= MAX_BATCH_DECODE {
+                break;
+            }
+        }
+        if eligible.len() < 2 {
+            return 0;
+        }
+
+        let Some(model) = self.model.as_mut() else {
+            return 0;
+        };
+        let max_k = eligible.iter().map(|&(_, _, _, k)| k).max().unwrap_or(1);
+        let mut wanted = vec![false; self.active.len()];
+        for &(slot_idx, _, _, _) in &eligible {
+            wanted[slot_idx] = true;
+        }
+
+        let mut token_slices: Vec<&[u32]> = Vec::with_capacity(eligible.len());
+        let mut caches: Vec<&mut NemotronCache<tensa::DefaultBackend>> =
+            Vec::with_capacity(eligible.len());
+        let mut start_by_slot = vec![0usize; self.active.len()];
+        for &(slot_idx, start, _, _) in &eligible {
+            start_by_slot[slot_idx] = start;
+        }
+        for (i, slot) in self.active.iter_mut().enumerate() {
+            if wanted[i] {
+                token_slices.push(&slot.req.prompt_tokens[start_by_slot[i]..]);
+                caches.push(&mut slot.cache);
+            }
+        }
+
+        let dev = Arc::clone(&self.backend);
+        let (engine, prefix_cache) = model.engine_and_prefix_cache_mut();
+        let batch_res = engine.prefill_batch_short_topk(&token_slices, &mut caches, max_k);
+        drop(caches);
+        drop(token_slices);
+
+        let count = eligible.len();
+        match batch_res {
+            Ok((ids, vals)) => {
+                let mut failed: Vec<(usize, NemotronError)> = Vec::new();
+                for (row, &(slot_idx, _, pure_greedy, slot_k)) in eligible.iter().enumerate() {
+                    let row_start = row * max_k;
+                    let row_ids = &ids[row_start..row_start + slot_k];
+                    let row_vals = &vals[row_start..row_start + slot_k];
+                    let slot = &mut self.active[slot_idx];
+                    if slot.req.prompt_tokens.len() >= MIN_PREFIX_BOUNDARY_TOKENS {
+                        let _ = prefix_cache.capture_gpu(
+                            dev.as_ref(),
+                            &engine.ops().mamba2,
+                            &slot.cache,
+                        );
+                    }
+                    let next_res = if pure_greedy {
+                        Ok(row_ids[0])
+                    } else {
+                        slot.sampler.sample_gpu_topk(row_ids, row_vals)
+                    };
+                    match next_res {
+                        Ok(tok) => slot.transition_to_decoding(tok),
+                        Err(err) => failed.push((slot_idx, err)),
+                    }
+                }
+                for (idx, err) in failed.into_iter().rev() {
+                    let slot = self.active.remove(idx);
+                    let cache = slot.fail_and_send(err, &self.metrics);
+                    self.return_cache(cache);
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                for &(slot_idx, _, _, _) in eligible.iter().rev() {
+                    let slot = self.active.remove(slot_idx);
+                    let cache = slot.fail_and_send(
+                        NemotronError::Backend(tensa_core::BackendError::Execution(msg.clone())),
+                        &self.metrics,
+                    );
+                    self.return_cache(cache);
+                }
+            }
+        }
+        count
+    }
+
+    fn next_short_prefill_idx(&self) -> Option<usize> {
+        let chunk_sz = self.max_prefill_chunk();
+        self.active.iter().position(|s| match &s.phase {
+            SlotPhase::Prefilling { offset, .. } => {
+                let rem = s
+                    .req
+                    .prompt_tokens
+                    .len()
+                    .saturating_sub(s.cached_prompt_tokens + *offset);
+                rem <= chunk_sz
+            }
+            SlotPhase::Decoding { .. } => false,
+        })
+    }
+
+    fn step_one_prefill_at(&mut self, forced_idx: Option<usize>) -> bool {
+        let Some(idx) = forced_idx.or_else(|| {
+            self.active
+                .iter()
+                .position(|s| matches!(s.phase, SlotPhase::Prefilling { .. }))
+        }) else {
+            return false;
+        };
+
+        if self.active[idx].is_cancelled() {
+            let slot = self.active.swap_remove(idx);
+            let cache = slot.finish_and_send(FinishReason::Cancelled, &self.metrics);
+            self.return_cache(cache);
+            return true;
+        }
+
+        let (offset, next_b_abs, remaining_boundaries, has_boundaries) =
+            match &self.active[idx].phase {
+                SlotPhase::Prefilling {
+                    offset,
+                    turn_boundaries,
+                    next_boundary_idx,
+                } => (
+                    *offset,
+                    turn_boundaries.get(*next_boundary_idx).copied(),
+                    turn_boundaries.len().saturating_sub(*next_boundary_idx),
+                    !turn_boundaries.is_empty(),
+                ),
+                SlotPhase::Decoding { .. } => return false,
+            };
+
+        let cached_len = self.active[idx].cached_prompt_tokens;
+        let to_prefill_len = self.active[idx].req.prompt_tokens.len() - cached_len;
+        let chunk_sz = self.max_prefill_chunk();
+        let Some(model) = self.model.as_mut() else {
+            return false;
+        };
+        let dev = Arc::clone(&self.backend);
+        let (engine, prefix_cache) = model.engine_and_prefix_cache_mut();
+        let slot = &mut self.active[idx];
+
+        // Single-pass mid-snapshot fast path: when the entire remaining prompt fits in ONE chunk
+        // with a single remaining chunk-aligned boundary (e.g. 2304 inside a 2401-token prompt),
+        // capture the Mamba-2 + Attention KV prefix snapshot mid-pass inside the single forward
+        // pass instead of splitting into 2 separate weight-read passes!
+        let mid_snap_rel = if remaining_boundaries == 1
+            && offset == 0
+            && to_prefill_len <= chunk_sz
+            && let Some(b_abs) = next_b_abs
+        {
+            let b_rel = b_abs.saturating_sub(cached_len);
+            let chunk_q = engine.config().chunk_size.clamp(1, 128);
+            let keep = engine.config().conv_kernel.saturating_sub(1);
+            (b_rel > 0 && b_rel < to_prefill_len && b_rel >= keep && b_rel.is_multiple_of(chunk_q))
+                .then_some(b_rel)
+        } else {
+            None
+        };
+
+        let mut end = (offset + chunk_sz).min(to_prefill_len);
+        let mut hit_turn_boundary = false;
+        if mid_snap_rel.is_none()
+            && let Some(b_abs) = next_b_abs
+        {
+            let b_rel = b_abs - cached_len;
+            if offset < b_rel && end >= b_rel {
+                end = b_rel;
+                hit_turn_boundary = true;
+            }
+        }
+        let is_last = end == to_prefill_len;
+        let slice = &slot.req.prompt_tokens[cached_len + offset..cached_len + end];
+
+        let step_res = if let Some(snap_rel) = mid_snap_rel {
+            engine
+                .forward_last_logits_with_mid_snapshot(
+                    slice,
+                    &mut slot.cache,
+                    snap_rel,
+                    prefix_cache,
+                )
+                .map(Some)
+        } else if is_last {
+            engine
+                .forward_last_logits_f32(slice, &mut slot.cache)
+                .map(Some)
+        } else {
+            engine
+                .prefill_chunk_no_logits(slice, &mut slot.cache)
+                .map(|()| None)
+        };
+
+        match step_res {
+            Err(err) => {
+                let slot = self.active.swap_remove(idx);
+                let cache = slot.fail_and_send(err, &self.metrics);
+                self.return_cache(cache);
+                return true;
+            }
+            Ok(first_logits) => {
+                if hit_turn_boundary {
+                    let _ =
+                        prefix_cache.capture_gpu(dev.as_ref(), &engine.ops().mamba2, &slot.cache);
+                }
+                if !is_last {
+                    if let SlotPhase::Prefilling {
+                        offset: ref mut slot_off,
+                        next_boundary_idx: ref mut b_idx,
+                        ..
+                    } = slot.phase
+                    {
+                        *slot_off = end;
+                        if hit_turn_boundary {
+                            *b_idx += 1;
+                        }
+                    }
+                    return true;
+                }
+                if slot.req.prompt_tokens.len() >= 16 && !has_boundaries {
+                    let _ =
+                        prefix_cache.capture_gpu(dev.as_ref(), &engine.ops().mamba2, &slot.cache);
+                }
+                if slot.req.options.max_tokens == 0 {
+                    let slot = self.active.swap_remove(idx);
+                    let cache = slot.finish_and_send(FinishReason::Length, &self.metrics);
+                    self.return_cache(cache);
+                    return true;
+                }
+                let Some(mut logits) = first_logits else {
+                    let slot = self.active.swap_remove(idx);
+                    let cache = slot.fail_and_send(
+                        NemotronError::InvalidArgument("missing prefill logits".to_owned()),
+                        &self.metrics,
+                    );
+                    self.return_cache(cache);
+                    return true;
+                };
+                let next_tok = match slot.sampler.sample(&mut logits, &slot.generated_tokens) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        let slot = self.active.swap_remove(idx);
+                        let cache = slot.fail_and_send(err, &self.metrics);
+                        self.return_cache(cache);
+                        return true;
+                    }
+                };
+                slot.transition_to_decoding(next_tok);
+            }
+        }
+        true
+    }
+
+    /// Executes one decoding step across all active `Decoding` slots.
+    /// Returns `true` if any decoding work was performed.
+    fn step_decode_round(&mut self) -> bool {
+        // CPU/GPU overlapped continuous-batching fast path: when >= 2 decoding slots are all
+        // guaranteed to need a batched GPU forward pass next (1 pending non-EOS token each,
+        // budget & context remaining, GPU top-k/greedy), launch the next GPU pass FIRST via
+        // `submit_decode_batch_topk_async`, then overlap all B slots' CPU detokenization,
+        // stop-filtering, channel parsing, loop detection, and `try_send` while the GPU runs!
+        if self.try_step_pipelined_batched_decode() {
+            return true;
+        }
+
+        // First consume one pending token per decoding slot and retire any completed/cancelled
+        // slots BEFORE launching the next GPU forward pass.
+        let mut ready_for_gpu: Vec<(usize, u32)> = Vec::with_capacity(self.active.len());
+        let mut finished: Vec<(usize, Result<FinishReason, NemotronError>)> = Vec::new();
+        let mut any_consumed = false;
+
+        for (idx, slot) in self.active.iter_mut().enumerate() {
+            let cur_tok = match &mut slot.phase {
+                SlotPhase::Decoding { pending_tokens, .. } => pending_tokens.pop_front(),
+                SlotPhase::Prefilling { .. } => None,
+            };
+            let Some(tok) = cur_tok else {
+                continue;
+            };
+            any_consumed = true;
+            match slot.consume_token(tok, &self.eos_ids) {
+                Ok(Some(reason)) => finished.push((idx, Ok(reason))),
+                Err(err) => finished.push((idx, Err(err))),
+                Ok(None) => {
+                    // Only queue GPU decode if no more already-verified tokens remain in queue.
+                    let empty_after = matches!(
+                        &slot.phase,
+                        SlotPhase::Decoding { pending_tokens, .. } if pending_tokens.is_empty()
+                    );
+                    if empty_after {
+                        ready_for_gpu.push((idx, tok));
+                    }
+                }
+            }
+        }
+
+        // Remove finished slots in reverse index order so earlier indices stay valid.
+        if !finished.is_empty() {
+            // Adjust ready_for_gpu indices if we remove any finished slots by mapping via flag.
+            let mut is_finished = vec![false; self.active.len()];
+            for &(idx, _) in &finished {
+                is_finished[idx] = true;
+            }
+            let mut old_to_new = vec![usize::MAX; self.active.len()];
+            let mut kept_cursor = 0usize;
+            for (old_i, &done) in is_finished.iter().enumerate() {
+                if !done {
+                    old_to_new[old_i] = kept_cursor;
+                    kept_cursor += 1;
+                }
+            }
+            for (idx, outcome) in finished.into_iter().rev() {
+                let slot = self.active.remove(idx);
+                let cache = match outcome {
+                    Ok(reason) => slot.finish_and_send(reason, &self.metrics),
+                    Err(err) => slot.fail_and_send(err, &self.metrics),
+                };
+                self.return_cache(cache);
+            }
+            for (slot_idx, _) in &mut ready_for_gpu {
+                *slot_idx = old_to_new[*slot_idx];
+            }
+        }
+
+        if ready_for_gpu.is_empty() {
+            return any_consumed;
+        }
+
+        // Solo fast path: preserves fused `lm_head_argmax` + zero-replay N-gram speculative decode!
+        if ready_for_gpu.len() == 1 {
+            let (slot_idx, cur_tok) = ready_for_gpu[0];
+            self.step_solo_gpu(slot_idx, cur_tok);
+            return true;
+        }
+
+        // Multi-sequence Continuous Batching (`2 <= B <= 16`): split into GPU Top-K/greedy batch
+        // and rare full-vocab CPU sampling fallback (e.g. `repetition_penalty != 1.0`). Track
+        // CPU fallback slots by stable `slot.id` so any removal during batched decode cannot
+        // shift indices.
+        let mut batched: Vec<(usize, u32, bool, usize)> = Vec::with_capacity(ready_for_gpu.len());
+        let mut cpu_fallback: Vec<(u64, u32)> = Vec::new();
+        for (slot_idx, cur_tok) in ready_for_gpu {
+            let slot_id = self.active[slot_idx].id;
+            if let SlotPhase::Decoding {
+                pure_greedy,
+                gpu_topk_k,
+                ..
+            } = self.active[slot_idx].phase
+            {
+                if pure_greedy {
+                    batched.push((slot_idx, cur_tok, true, 1));
+                } else if let Some(k) = gpu_topk_k {
+                    batched.push((slot_idx, cur_tok, false, k));
+                } else {
+                    cpu_fallback.push((slot_id, cur_tok));
+                }
+            }
+        }
+
+        if batched.len() == 1 {
+            let (slot_idx, cur_tok, _, _) = batched[0];
+            self.step_solo_gpu(slot_idx, cur_tok);
+        } else if batched.len() >= 2 {
+            self.step_batched_gpu(&batched);
+        }
+
+        for (slot_id, cur_tok) in cpu_fallback {
+            let Some(slot_idx) = self.active.iter().position(|s| s.id == slot_id) else {
+                continue;
+            };
+            let Some(model) = self.model.as_mut() else {
+                break;
+            };
+            let slot = &mut self.active[slot_idx];
+            match model
+                .engine_mut()
+                .forward_last_logits_f32(&[cur_tok], &mut slot.cache)
+                .and_then(|mut logits| slot.sampler.sample(&mut logits, &slot.generated_tokens))
+            {
+                Ok(next_tok) => {
+                    if let SlotPhase::Decoding { pending_tokens, .. } = &mut slot.phase {
+                        pending_tokens.push_back(next_tok);
+                    }
+                }
+                Err(err) => {
+                    let slot = self.active.remove(slot_idx);
+                    let cache = slot.fail_and_send(err, &self.metrics);
+                    self.return_cache(cache);
+                }
+            }
+        }
+
+        true
+    }
+
+    fn try_step_pipelined_batched_decode(&mut self) -> bool {
+        let mut batched: Vec<(usize, u32, bool, usize)> = Vec::with_capacity(self.active.len());
+        for (idx, slot) in self.active.iter().enumerate() {
+            let SlotPhase::Decoding {
+                pending_tokens,
+                pure_greedy,
+                gpu_topk_k,
+                ..
+            } = &slot.phase
+            else {
+                continue;
+            };
+            if pending_tokens.len() != 1 || slot.is_cancelled() {
+                return false;
+            }
+            let Some(&tok) = pending_tokens.front() else {
+                return false;
+            };
+            if self.eos_ids.contains(&tok)
+                || slot.generated_tokens.len() + 1 >= slot.req.options.max_tokens
+                || slot.cache.seq_len() + 1 >= slot.cache.max_context()
+            {
+                return false;
+            }
+            if *pure_greedy {
+                batched.push((idx, tok, true, 1));
+            } else if let Some(k) = *gpu_topk_k {
+                batched.push((idx, tok, false, k));
+            } else {
+                return false;
+            }
+        }
+        if batched.len() < 2 {
+            return false;
+        }
+
+        let max_k = batched.iter().map(|&(_, _, _, k)| k).max().unwrap_or(1);
+        let tokens: Vec<u32> = batched.iter().map(|&(_, tok, _, _)| tok).collect();
+        let mut wanted = vec![false; self.active.len()];
+        for &(slot_idx, _, _, _) in &batched {
+            wanted[slot_idx] = true;
+        }
+
+        let submit_res = {
+            let Some(model) = self.model.as_mut() else {
+                return false;
+            };
+            let mut caches: Vec<&mut NemotronCache<tensa::DefaultBackend>> =
+                Vec::with_capacity(batched.len());
+            for (i, slot) in self.active.iter_mut().enumerate() {
+                if wanted[i] {
+                    caches.push(&mut slot.cache);
+                }
+            }
+            model
+                .engine_mut()
+                .submit_decode_batch_topk_async(&tokens, &caches, max_k)
+        };
+
+        let pending = match submit_res {
+            Ok(p) => p,
+            Err(err) => {
+                // Fall back cleanly if async submit fails (e.g. unexpected transient error).
+                let msg = err.to_string();
+                for &(slot_idx, _, _, _) in batched.iter().rev() {
+                    let slot = self.active.remove(slot_idx);
+                    let cache = slot.fail_and_send(
+                        NemotronError::Backend(tensa_core::BackendError::Execution(msg.clone())),
+                        &self.metrics,
+                    );
+                    self.return_cache(cache);
+                }
+                return true;
+            }
+        };
+
+        // GPU is now running the 52-layer forward pass concurrently! Execute all B slots' CPU
+        // detokenization, stop-sequence filtering, channel parsing, loop breaking, and SSE send.
+        let mut post_finished: Vec<(usize, Result<FinishReason, NemotronError>)> = Vec::new();
+        let mut finished_flags = vec![false; self.active.len()];
+        for &(slot_idx, tok, _, _) in &batched {
+            let slot = &mut self.active[slot_idx];
+            if let SlotPhase::Decoding { pending_tokens, .. } = &mut slot.phase {
+                let _ = pending_tokens.pop_front();
+            }
+            match slot.consume_token(tok, &self.eos_ids) {
+                Ok(Some(reason)) => {
+                    finished_flags[slot_idx] = true;
+                    post_finished.push((slot_idx, Ok(reason)));
+                }
+                Err(err) => {
+                    finished_flags[slot_idx] = true;
+                    post_finished.push((slot_idx, Err(err)));
+                }
+                Ok(None) => {}
+            }
+        }
+
+        // Wait for GPU completion, commit all participating caches, and read top-k outputs.
+        let finish_res = {
+            let Some(model) = self.model.as_mut() else {
+                return true;
+            };
+            let mut caches: Vec<&mut NemotronCache<tensa::DefaultBackend>> =
+                Vec::with_capacity(batched.len());
+            for (i, slot) in self.active.iter_mut().enumerate() {
+                if wanted[i] {
+                    caches.push(&mut slot.cache);
+                }
+            }
+            model
+                .engine_mut()
+                .finish_decode_batch_topk(pending, &tokens, &mut caches)
+        };
+
+        match finish_res {
+            Ok((ids, vals)) => {
+                for (row, &(slot_idx, _, pure_greedy, slot_k)) in batched.iter().enumerate() {
+                    if finished_flags[slot_idx] {
+                        continue;
+                    }
+                    let row_start = row * max_k;
+                    let row_ids = &ids[row_start..row_start + slot_k];
+                    let row_vals = &vals[row_start..row_start + slot_k];
+                    let slot = &mut self.active[slot_idx];
+                    let next_res = if pure_greedy {
+                        Ok(row_ids[0])
+                    } else {
+                        slot.sampler.sample_gpu_topk(row_ids, row_vals)
+                    };
+                    match next_res {
+                        Ok(next_tok) => {
+                            if let SlotPhase::Decoding { pending_tokens, .. } = &mut slot.phase {
+                                pending_tokens.push_back(next_tok);
+                            }
+                        }
+                        Err(err) => {
+                            finished_flags[slot_idx] = true;
+                            post_finished.push((slot_idx, Err(err)));
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                for &(slot_idx, _, _, _) in &batched {
+                    if !finished_flags[slot_idx] {
+                        finished_flags[slot_idx] = true;
+                        post_finished.push((
+                            slot_idx,
+                            Err(NemotronError::Backend(tensa_core::BackendError::Execution(
+                                msg.clone(),
+                            ))),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if !post_finished.is_empty() {
+            post_finished.sort_unstable_by_key(|&(idx, _)| idx);
+            for (idx, outcome) in post_finished.into_iter().rev() {
+                let slot = self.active.remove(idx);
+                let cache = match outcome {
+                    Ok(reason) => slot.finish_and_send(reason, &self.metrics),
+                    Err(err) => slot.fail_and_send(err, &self.metrics),
+                };
+                self.return_cache(cache);
+            }
+        }
+        true
+    }
+
+    fn step_solo_gpu(&mut self, slot_idx: usize, cur_tok: u32) {
+        let Some(model) = self.model.as_mut() else {
+            return;
+        };
+        let slot = &mut self.active[slot_idx];
+        let (spec_eligible, pure_greedy, gpu_topk_k) = match slot.phase {
+            SlotPhase::Decoding {
+                spec_eligible,
+                pure_greedy,
+                gpu_topk_k,
+                ..
+            } => (spec_eligible, pure_greedy, gpu_topk_k),
+            SlotPhase::Prefilling { .. } => return,
+        };
+
+        let rem_tokens = slot
+            .req
+            .options
+            .max_tokens
+            .saturating_sub(slot.generated_tokens.len());
+        let rem_ctx = slot
+            .cache
+            .max_context()
+            .saturating_sub(slot.cache.seq_len() + 1);
+        let draft_limit = rem_tokens.saturating_sub(1).min(rem_ctx);
+        let drafts = if spec_eligible && draft_limit > 0 {
+            if let SlotPhase::Decoding {
+                ref mut drafter,
+                ref full_history,
+                ..
+            } = slot.phase
+            {
+                drafter.propose(full_history, draft_limit)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        if !drafts.is_empty() {
+            if self.spec_stage.is_none() {
+                match model.engine().new_speculative_stage() {
+                    Ok(st) => self.spec_stage = Some(st),
+                    Err(err) => {
+                        let slot = self.active.remove(slot_idx);
+                        let cache = slot.fail_and_send(err, &self.metrics);
+                        self.return_cache(cache);
+                        return;
+                    }
+                }
+            }
+            if let Some(stage) = self.spec_stage.as_ref() {
+                let top_k_req = gpu_topk_k.unwrap_or(1);
+                match model.engine_mut().verify_speculative_step(
+                    cur_tok,
+                    &drafts,
+                    &mut slot.cache,
+                    stage,
+                    top_k_req,
+                    pure_greedy,
+                    &mut slot.sampler,
+                ) {
+                    Ok(outcome) => {
+                        if let SlotPhase::Decoding {
+                            ref mut drafter,
+                            ref mut pending_tokens,
+                            ..
+                        } = slot.phase
+                        {
+                            drafter.record_outcome(drafts.len(), outcome.accepted_drafts);
+                            for tok in outcome.emitted_tokens {
+                                pending_tokens.push_back(tok);
+                            }
+                        }
+                        return;
+                    }
+                    Err(err) => {
+                        let slot = self.active.remove(slot_idx);
+                        let cache = slot.fail_and_send(err, &self.metrics);
+                        self.return_cache(cache);
+                        return;
+                    }
+                }
+            }
+        }
+
+        let step_res = if pure_greedy {
+            model
+                .engine_mut()
+                .decode_greedy_step(cur_tok, &mut slot.cache)
+        } else if let Some(k) = gpu_topk_k {
+            model
+                .engine_mut()
+                .decode_topk_step(cur_tok, &mut slot.cache, k)
+                .and_then(|(ids, vals)| slot.sampler.sample_gpu_topk(&ids, &vals))
+        } else {
+            model
+                .engine_mut()
+                .forward_last_logits_f32(&[cur_tok], &mut slot.cache)
+                .and_then(|mut logits| slot.sampler.sample(&mut logits, &slot.generated_tokens))
+        };
+
+        match step_res {
+            Ok(tok) => {
+                if let SlotPhase::Decoding { pending_tokens, .. } = &mut slot.phase {
+                    pending_tokens.push_back(tok);
+                }
+            }
+            Err(err) => {
+                let slot = self.active.remove(slot_idx);
+                let cache = slot.fail_and_send(err, &self.metrics);
+                self.return_cache(cache);
+            }
+        }
+    }
+
+    fn step_batched_gpu(&mut self, batched: &[(usize, u32, bool, usize)]) {
+        let Some(model) = self.model.as_mut() else {
+            return;
+        };
+        let max_k = batched.iter().map(|&(_, _, _, k)| k).max().unwrap_or(1);
+        let tokens: Vec<u32> = batched.iter().map(|&(_, tok, _, _)| tok).collect();
+
+        // Collect disjoint mutable references to each participating slot's cache safely without
+        // `unsafe` by indexing via `iter_mut()` in ascending order (since `batched` is already
+        // strictly ascending in `slot_idx`).
+        let mut wanted = vec![false; self.active.len()];
+        for &(slot_idx, _, _, _) in batched {
+            wanted[slot_idx] = true;
+        }
+        let mut caches: Vec<&mut NemotronCache<tensa::DefaultBackend>> =
+            Vec::with_capacity(batched.len());
+        for (i, slot) in self.active.iter_mut().enumerate() {
+            if wanted[i] {
+                caches.push(&mut slot.cache);
+            }
+        }
+
+        let batch_res = model
+            .engine_mut()
+            .decode_batch_topk(&tokens, &mut caches, max_k);
+        drop(caches);
+
+        match batch_res {
+            Ok((ids, vals)) => {
+                let mut failed: Vec<(usize, NemotronError)> = Vec::new();
+                for (row, &(slot_idx, _, pure_greedy, slot_k)) in batched.iter().enumerate() {
+                    let row_start = row * max_k;
+                    let row_ids = &ids[row_start..row_start + slot_k];
+                    let row_vals = &vals[row_start..row_start + slot_k];
+                    let slot = &mut self.active[slot_idx];
+                    let next_res = if pure_greedy {
+                        Ok(row_ids[0])
+                    } else {
+                        slot.sampler.sample_gpu_topk(row_ids, row_vals)
+                    };
+                    match next_res {
+                        Ok(tok) => {
+                            if let SlotPhase::Decoding { pending_tokens, .. } = &mut slot.phase {
+                                pending_tokens.push_back(tok);
+                            }
+                        }
+                        Err(err) => failed.push((slot_idx, err)),
+                    }
+                }
+                for (idx, err) in failed.into_iter().rev() {
+                    let slot = self.active.remove(idx);
+                    let cache = slot.fail_and_send(err, &self.metrics);
+                    self.return_cache(cache);
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                for &(slot_idx, _, _, _) in batched.iter().rev() {
+                    let slot = self.active.remove(slot_idx);
+                    let cache = slot.fail_and_send(
+                        NemotronError::Backend(tensa_core::BackendError::Execution(msg.clone())),
+                        &self.metrics,
+                    );
+                    self.return_cache(cache);
+                }
+            }
+        }
+    }
+}

@@ -465,8 +465,8 @@ kernel void mamba2_ssm_verify_f32(
 // 3. Chunked SSD Prefill (4-stage pipeline, T_win <= MAX_CHUNKS * chunk_size)
 // ============================================================================
 
-// Stage 3a: Compute per-token discretized dt and chunk-local cumulative A_cs.
-// Grid: (num_chunks, num_heads, 1), TG: (1, 1, 1)
+// Stage 3a: Compute per-token discretized dt and chunk-local cumulative A_cs (32-lane warp scan).
+// Grid: (num_chunks, num_heads, 1), TG: (32, 1, 1)
 kernel void mamba2_ssd_prep_dt_acs_f32(
     const device bf16_t* ProjIn [[buffer(0)]], // [T_win, in_stride]
     const device float* ALog [[buffer(1)]],    // [num_heads]
@@ -474,26 +474,41 @@ kernel void mamba2_ssd_prep_dt_acs_f32(
     device float* DtOut [[buffer(3)]],         // [T_win, num_heads]
     device float* AcsOut [[buffer(4)]],        // [T_win, num_heads]
     constant Mamba2SsmParams& p [[buffer(5)]],
-    uint2 gid [[thread_position_in_grid]]
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
 ) {
-    uint c = gid.x;
-    uint h = gid.y;
+    uint c = tgid.x;
+    uint h = tgid.y;
     if (c >= p.num_chunks || h >= p.num_heads) return;
 
     uint t0 = c * p.chunk_size;
     uint len = min(p.chunk_size, p.num_tokens - t0);
     float a_val = -precise::exp(ALog[h]);
     float bias = DtBias[h];
-    float running = 0.0f;
 
-    for (uint i = 0u; i < len; ++i) {
-        uint t = t0 + i;
-        float dt_raw = bf16_to_f32(ProjIn[ulong(t) * p.in_stride + p.dt_off + h]);
-        float dt = clamp(mamba2_softplus_f32(dt_raw + bias), p.dt_min, p.dt_max);
-        running += a_val * dt;
-        ulong idx = ulong(t) * p.num_heads + h;
-        DtOut[idx] = dt;
-        AcsOut[idx] = running;
+    float dt_loc[4];
+    float acs_loc[4];
+    float lane_sum = 0.0f;
+    uint i_base = lane << 2;
+    for (uint k = 0u; k < 4u; ++k) {
+        uint i = i_base + k;
+        if (i < len) {
+            uint t = t0 + i;
+            float dt_raw = bf16_to_f32(ProjIn[ulong(t) * p.in_stride + p.dt_off + h]);
+            float dt = clamp(mamba2_softplus_f32(dt_raw + bias), p.dt_min, p.dt_max);
+            lane_sum += a_val * dt;
+            dt_loc[k] = dt;
+            acs_loc[k] = lane_sum;
+        }
+    }
+    float lane_excl = simd_prefix_exclusive_sum(lane_sum);
+    for (uint k = 0u; k < 4u; ++k) {
+        uint i = i_base + k;
+        if (i < len) {
+            ulong idx = ulong(t0 + i) * p.num_heads + h;
+            DtOut[idx] = dt_loc[k];
+            AcsOut[idx] = lane_excl + acs_loc[k];
+        }
     }
 }
 

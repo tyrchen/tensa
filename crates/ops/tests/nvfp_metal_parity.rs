@@ -2,7 +2,10 @@
 //! MoE with `SiTU-GLU`, `Softcap`, and per-head `QK L2-Clip + Log-Scale`) (`clade:DES-525`,
 //! `clade:RES-290`).
 
-#![cfg(all(any(target_os = "macos", target_os = "ios"), feature = "infer-bf16"))]
+#![cfg(any(
+    all(any(target_os = "macos", target_os = "ios"), feature = "infer-bf16"),
+    feature = "cuda"
+))]
 
 use std::sync::Arc;
 
@@ -11,11 +14,28 @@ use tensa_core::{
     Backend, CommandList, DeviceBuffer, Placement, dequantize_mxfp8_block32_to_f32,
     dequantize_nvfp4_block16_to_f32,
 };
-use tensa_metal::MetalContext;
+#[cfg(feature = "cuda")]
+use tensa_cuda::CudaContext as TestBackend;
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
+use tensa_metal::MetalContext as TestBackend;
+#[cfg(feature = "cuda")]
+use tensa_ops::cuda::SharedOpsLibrary;
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
+use tensa_ops::metal::SharedOpsLibrary;
 use tensa_ops::{
     Mxfp8View, Nvfp4View, NvfpMoeParams, QkL2ClipLogScaleParams, SharedNvfpOps, SituGluParams,
-    metal::SharedOpsLibrary,
 };
+
+fn open_test_backend() -> Option<Arc<TestBackend>> {
+    #[cfg(feature = "cuda")]
+    {
+        TestBackend::with_ordinal(0).ok().map(Arc::new)
+    }
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
+    {
+        TestBackend::new().ok().map(Arc::new)
+    }
+}
 
 fn lcg(state: &mut u64) -> f32 {
     *state = state
@@ -35,10 +55,9 @@ fn cpu_softcap(x: f32, beta: f32) -> f32 {
 
 #[test]
 fn test_should_match_cpu_reference_for_nvfp4_and_mxfp8_simt_and_nax() {
-    let Ok(dev) = MetalContext::new() else {
+    let Some(dev) = open_test_backend() else {
         return;
     };
-    let dev = Arc::new(dev);
     let lib = SharedOpsLibrary::load(Arc::clone(&dev)).expect("load ops lib");
     let ops = SharedNvfpOps::from_library(dev.as_ref(), lib.library()).expect("load nvfp ops");
 
@@ -165,10 +184,9 @@ fn test_should_match_cpu_reference_for_nvfp4_and_mxfp8_simt_and_nax() {
 
 #[test]
 fn test_should_match_cpu_reference_for_situ_softcap_and_qk_l2_clip_log_scale() {
-    let Ok(dev) = MetalContext::new() else {
+    let Some(dev) = open_test_backend() else {
         return;
     };
-    let dev = Arc::new(dev);
     let lib = SharedOpsLibrary::load(Arc::clone(&dev)).expect("load ops lib");
     let ops = SharedNvfpOps::from_library(dev.as_ref(), lib.library()).expect("load nvfp ops");
 
@@ -298,10 +316,9 @@ fn test_should_match_cpu_reference_for_situ_softcap_and_qk_l2_clip_log_scale() {
 
 #[test]
 fn test_should_match_cpu_reference_for_fused_nvfp4_and_mxfp8_moe() {
-    let Ok(dev) = MetalContext::new() else {
+    let Some(dev) = open_test_backend() else {
         return;
     };
-    let dev = Arc::new(dev);
     let lib = SharedOpsLibrary::load(Arc::clone(&dev)).expect("load ops lib");
     let ops = SharedNvfpOps::from_library(dev.as_ref(), lib.library()).expect("load nvfp ops");
 
@@ -748,10 +765,9 @@ fn test_should_match_cpu_reference_for_fused_nvfp4_and_mxfp8_moe() {
 
 #[test]
 fn test_should_cover_bf16_outputs_partial_nax_tiles_small_head_dim_and_extreme_fast_math() {
-    let Ok(dev) = MetalContext::new() else {
+    let Some(dev) = open_test_backend() else {
         return;
     };
-    let dev = Arc::new(dev);
     let lib = SharedOpsLibrary::load(Arc::clone(&dev)).expect("load ops lib");
     let ops = SharedNvfpOps::from_library(dev.as_ref(), lib.library()).expect("load nvfp ops");
 
@@ -929,10 +945,9 @@ fn test_should_cover_bf16_outputs_partial_nax_tiles_small_head_dim_and_extreme_f
 
 #[test]
 fn test_should_match_cpu_for_nax_8token_grouped_nvfp4_and_mxfp8_moe_all_cnt_paths() {
-    let Ok(dev) = MetalContext::new() else {
+    let Some(dev) = open_test_backend() else {
         return;
     };
-    let dev = Arc::new(dev);
     let lib = SharedOpsLibrary::load(Arc::clone(&dev)).expect("load ops lib");
     let ops = SharedNvfpOps::from_library(dev.as_ref(), lib.library()).expect("load nvfp ops");
 
@@ -1200,4 +1215,257 @@ fn test_should_match_cpu_for_nax_8token_grouped_nvfp4_and_mxfp8_moe_all_cnt_path
         max_diff_mx < 5e-3,
         "NAX 8-token grouped MXFP8 MoE max_diff={max_diff_mx}"
     );
+}
+
+#[test]
+fn test_should_match_cpu_for_nvfp4_nr2_smallm_and_128x128_nax_and_mxfp8_128x128() {
+    let Some(dev) = open_test_backend() else {
+        return;
+    };
+    let lib = SharedOpsLibrary::load(Arc::clone(&dev)).expect("load ops lib");
+    let ops = SharedNvfpOps::from_library(dev.as_ref(), lib.library()).expect("load nvfp ops");
+
+    let mut seed = 9001u64;
+
+    // 1. NVFP4 NR=2 (M=1, N=1536, K=128) in both f32 and bf16 output
+    {
+        let (m, n, k) = (1usize, 1536usize, 128usize);
+        let mut w_pk = vec![0u8; n * (k / 2)];
+        for b in &mut w_pk {
+            let lo = ((lcg(&mut seed) + 1.0) * 8.0) as u8 & 15;
+            let hi = ((lcg(&mut seed) + 1.0) * 8.0) as u8 & 15;
+            *b = lo | (hi << 4);
+        }
+        let mut w_sc = vec![0u8; n * (k / 16)];
+        for s in &mut w_sc {
+            *s = 0x24 + (((lcg(&mut seed) + 1.0) * 20.0) as u8).min(38);
+        }
+        let outer = 1.25_f32 / (448.0 * 6.0);
+        let w_deq = dequantize_nvfp4_block16_to_f32(&w_pk, &w_sc, outer, n, k).expect("deq nvfp4");
+        let a: Vec<bf16> = (0..m * k)
+            .map(|_| bf16::from_f32(lcg(&mut seed) * 0.5))
+            .collect();
+        let mut expected = vec![0.0_f32; m * n];
+        for ni in 0..n {
+            let mut acc = 0.0_f32;
+            for ki in 0..k {
+                acc += a[ki].to_f32() * w_deq[ni * k + ki];
+            }
+            expected[ni] = acc;
+        }
+        let a_buf = dev.buffer_from_slice(&a).expect("a_buf");
+        let w_buf = dev.buffer_from_slice(&w_pk).expect("w_buf");
+        let ws_buf = dev.buffer_from_slice(&w_sc).expect("ws_buf");
+        for out_f32 in [true, false] {
+            let out_buf = dev
+                .alloc_zeroed_buffer(m * n * if out_f32 { 4 } else { 2 }, Placement::Host)
+                .expect("out");
+            let mut batch = dev.begin_batch().expect("batch");
+            ops.linear_nvfp4(
+                &mut batch,
+                a_buf.view(),
+                Nvfp4View {
+                    packed: w_buf.view(),
+                    scales: ws_buf.view(),
+                    outer_scale: outer,
+                    out_dim: n,
+                    in_dim: k,
+                },
+                out_buf.view(),
+                m,
+                out_f32,
+            )
+            .expect("linear_nvfp4 nr2");
+            batch.commit_and_wait().expect("wait");
+            let got: Vec<f32> = if out_f32 {
+                out_buf.to_vec().expect("to_vec f32")
+            } else {
+                out_buf
+                    .to_vec::<bf16>()
+                    .expect("to_vec bf16")
+                    .into_iter()
+                    .map(bf16::to_f32)
+                    .collect()
+            };
+            let max_diff = got
+                .iter()
+                .zip(expected.iter())
+                .map(|(&g, &e)| {
+                    if out_f32 {
+                        (g - e).abs()
+                    } else {
+                        (g - bf16::from_f32(e).to_f32()).abs() / e.abs().max(1.0)
+                    }
+                })
+                .fold(0.0_f32, f32::max);
+            let tol = if out_f32 { 1e-3 } else { 1.5e-2 };
+            assert!(
+                max_diff < tol,
+                "NVFP4 NR2 M=1 N=1536 out_f32={out_f32} max_diff={max_diff}"
+            );
+        }
+    }
+
+    // 2. NVFP4 128x128 NAX + smallm/medm with non-multiple-of-128 tiles (M in [4, 12, 135], N=140,
+    //    K=128)
+    {
+        let (n, k) = (140usize, 128usize);
+        let mut w_pk = vec![0u8; n * (k / 2)];
+        for b in &mut w_pk {
+            let lo = ((lcg(&mut seed) + 1.0) * 8.0) as u8 & 15;
+            let hi = ((lcg(&mut seed) + 1.0) * 8.0) as u8 & 15;
+            *b = lo | (hi << 4);
+        }
+        let mut w_sc = vec![0u8; n * (k / 16)];
+        for s in &mut w_sc {
+            *s = 0x24 + (((lcg(&mut seed) + 1.0) * 20.0) as u8).min(38);
+        }
+        let outer = 1.5_f32 / (448.0 * 6.0);
+        let w_deq = dequantize_nvfp4_block16_to_f32(&w_pk, &w_sc, outer, n, k).expect("deq nvfp4");
+        let w_buf = dev.buffer_from_slice(&w_pk).expect("w_buf");
+        let ws_buf = dev.buffer_from_slice(&w_sc).expect("ws_buf");
+
+        for &m in &[4usize, 12usize, 135usize] {
+            let a: Vec<bf16> = (0..m * k)
+                .map(|_| bf16::from_f32(lcg(&mut seed) * 0.5))
+                .collect();
+            let mut expected = vec![0.0_f32; m * n];
+            for mi in 0..m {
+                for ni in 0..n {
+                    let mut acc = 0.0_f32;
+                    for ki in 0..k {
+                        acc += a[mi * k + ki].to_f32() * w_deq[ni * k + ki];
+                    }
+                    expected[mi * n + ni] = acc;
+                }
+            }
+            let a_buf = dev.buffer_from_slice(&a).expect("a_buf");
+            for out_f32 in [true, false] {
+                let out_buf = dev
+                    .alloc_zeroed_buffer(m * n * if out_f32 { 4 } else { 2 }, Placement::Host)
+                    .expect("out");
+                let mut batch = dev.begin_batch().expect("batch");
+                ops.linear_nvfp4(
+                    &mut batch,
+                    a_buf.view(),
+                    Nvfp4View {
+                        packed: w_buf.view(),
+                        scales: ws_buf.view(),
+                        outer_scale: outer,
+                        out_dim: n,
+                        in_dim: k,
+                    },
+                    out_buf.view(),
+                    m,
+                    out_f32,
+                )
+                .expect("linear_nvfp4");
+                batch.commit_and_wait().expect("wait");
+                let got: Vec<f32> = if out_f32 {
+                    out_buf.to_vec().expect("to_vec f32")
+                } else {
+                    out_buf
+                        .to_vec::<bf16>()
+                        .expect("to_vec bf16")
+                        .into_iter()
+                        .map(bf16::to_f32)
+                        .collect()
+                };
+                let max_diff = got
+                    .iter()
+                    .zip(expected.iter())
+                    .map(|(&g, &e)| {
+                        if out_f32 {
+                            (g - e).abs()
+                        } else {
+                            (g - bf16::from_f32(e).to_f32()).abs() / e.abs().max(1.0)
+                        }
+                    })
+                    .fold(0.0_f32, f32::max);
+                let tol = if out_f32 { 3e-3 } else { 1.5e-2 };
+                assert!(
+                    max_diff < tol,
+                    "NVFP4 M={m} N={n} out_f32={out_f32} max_diff={max_diff}"
+                );
+            }
+        }
+    }
+
+    // 3. MXFP8 128x128 NAX with non-multiple-of-128 tiles (M=135, N=140, K=128)
+    {
+        let (m, n, k) = (135usize, 140usize, 128usize);
+        let mut w8 = vec![0u8; n * k];
+        for b in &mut w8 {
+            let sign = if lcg(&mut seed) < 0.0 { 0x80u8 } else { 0 };
+            *b = sign | (((lcg(&mut seed) + 1.0) * 48.0) as u8).min(0x54);
+        }
+        let mut s8 = vec![0u8; n * (k / 32)];
+        for s in &mut s8 {
+            *s = 122 + (((lcg(&mut seed) + 1.0) * 3.0) as u8).min(5);
+        }
+        let w8_deq = dequantize_mxfp8_block32_to_f32(&w8, &s8, n, k).expect("deq mxfp8");
+        let a: Vec<bf16> = (0..m * k)
+            .map(|_| bf16::from_f32(lcg(&mut seed) * 0.5))
+            .collect();
+        let mut expected = vec![0.0_f32; m * n];
+        for mi in 0..m {
+            for ni in 0..n {
+                let mut acc = 0.0_f32;
+                for ki in 0..k {
+                    acc += a[mi * k + ki].to_f32() * w8_deq[ni * k + ki];
+                }
+                expected[mi * n + ni] = acc;
+            }
+        }
+        let a_buf = dev.buffer_from_slice(&a).expect("a_buf");
+        let w8_buf = dev.buffer_from_slice(&w8).expect("w8_buf");
+        let s8_buf = dev.buffer_from_slice(&s8).expect("s8_buf");
+        for out_f32 in [true, false] {
+            let out_buf = dev
+                .alloc_zeroed_buffer(m * n * if out_f32 { 4 } else { 2 }, Placement::Host)
+                .expect("out");
+            let mut batch = dev.begin_batch().expect("batch");
+            ops.linear_mxfp8(
+                &mut batch,
+                a_buf.view(),
+                Mxfp8View {
+                    weights: w8_buf.view(),
+                    scales: s8_buf.view(),
+                    out_dim: n,
+                    in_dim: k,
+                },
+                out_buf.view(),
+                m,
+                out_f32,
+            )
+            .expect("linear_mxfp8");
+            batch.commit_and_wait().expect("wait");
+            let got: Vec<f32> = if out_f32 {
+                out_buf.to_vec().expect("to_vec f32")
+            } else {
+                out_buf
+                    .to_vec::<bf16>()
+                    .expect("to_vec bf16")
+                    .into_iter()
+                    .map(bf16::to_f32)
+                    .collect()
+            };
+            let max_diff = got
+                .iter()
+                .zip(expected.iter())
+                .map(|(&g, &e)| {
+                    if out_f32 {
+                        (g - e).abs()
+                    } else {
+                        (g - bf16::from_f32(e).to_f32()).abs() / e.abs().max(1.0)
+                    }
+                })
+                .fold(0.0_f32, f32::max);
+            let tol = if out_f32 { 3e-3 } else { 1.5e-2 };
+            assert!(
+                max_diff < tol,
+                "MXFP8 M={m} N={n} out_f32={out_f32} max_diff={max_diff}"
+            );
+        }
+    }
 }

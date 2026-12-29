@@ -497,7 +497,7 @@ impl<B: Backend> NemotronEngine<B> {
         Ok(outcome)
     }
 
-    fn read_host_prefix_f32(&self, buf: &B::Buffer, dst: &mut [f32]) -> Result<()> {
+    pub(crate) fn read_host_prefix_f32(&self, buf: &B::Buffer, dst: &mut [f32]) -> Result<()> {
         let mut raw = vec![0u8; dst.len() * 4];
         self.dev.read_device_bytes_at(buf, 0, &mut raw)?;
         for (slot, chunk) in dst.iter_mut().zip(raw.as_chunks::<4>().0) {
@@ -506,7 +506,7 @@ impl<B: Backend> NemotronEngine<B> {
         Ok(())
     }
 
-    fn read_host_prefix_u32(&self, buf: &B::Buffer, dst: &mut [u32]) -> Result<()> {
+    pub(crate) fn read_host_prefix_u32(&self, buf: &B::Buffer, dst: &mut [u32]) -> Result<()> {
         let mut raw = vec![0u8; dst.len() * 4];
         self.dev.read_device_bytes_at(buf, 0, &mut raw)?;
         for (slot, chunk) in dst.iter_mut().zip(raw.as_chunks::<4>().0) {

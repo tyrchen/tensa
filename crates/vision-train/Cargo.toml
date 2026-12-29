@@ -13,16 +13,19 @@ readme.workspace = true
 [features]
 default = []
 cuda = [
+    "dep:tensa-cuda",
     "tensa-tensor/cuda",
     "tensa-autograd/cuda",
     "tensa-nn/cuda",
     "tensa-optim/cuda",
+    "tensa-graph/cuda",
 ]
 
 [dependencies]
 serde.workspace = true
 tensa-autograd.workspace = true
 tensa-core.workspace = true
+tensa-cuda = { workspace = true, optional = true }
 tensa-nn.workspace = true
 tensa-optim.workspace = true
 tensa-tensor.workspace = true

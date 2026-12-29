@@ -234,6 +234,57 @@ fn bench_device<B: PrimBackend + JitBackend>(
         });
     }
 
+    // 4b. Long-Sequence Causal Transformer 4L (B=2, S=1024, D=512, H=8, MLP=1536) + AdamW
+    {
+        let (b, s, d, h, mlp) = (2, 1024, 512, 8, 1536);
+        let mut blocks = Vec::new();
+        let mut params = Vec::new();
+        for _ in 0..4 {
+            let blk = TransformerBlock::new(dev, d, h, h, mlp, 1e-5)?;
+            params.extend(blk.parameters());
+            blocks.push(blk);
+        }
+        let mut opt = AdamW::new(vec![ParamGroup::new(params, 1e-3, 0.01)]);
+        let x_in = Variable::constant(Tensor::randn(dev, [b, s, d])?);
+        let target = Variable::constant(Tensor::randn(dev, [b, s, d])?);
+
+        for _ in 0..2 {
+            opt.zero_grad();
+            let mut h_var = x_in.clone();
+            for blk in &blocks {
+                h_var = blk.forward(&h_var, true)?;
+            }
+            let loss = h_var.mse_loss(&target)?;
+            loss.backward()?;
+            opt.step()?;
+            dev.flush()?;
+        }
+        let steps = 5;
+        let t0 = Instant::now();
+        for _ in 0..steps {
+            opt.zero_grad();
+            let mut h_var = x_in.clone();
+            for blk in &blocks {
+                h_var = blk.forward(&h_var, true)?;
+            }
+            let loss = h_var.mse_loss(&target)?;
+            loss.backward()?;
+            opt.step()?;
+            dev.flush()?;
+        }
+        let mean_ms = t0.elapsed().as_secs_f64() * 1000.0 / (steps as f64);
+        let tok_s = (b * s) as f64 / (mean_ms / 1000.0);
+        println!("transformer_4l_s1024_d512: {mean_ms:.2} ms/step | {tok_s:.0} tokens/s");
+        entries.push(BenchEntry {
+            id: "transformer_4l_s1024_d512".to_owned(),
+            label: "Long-Seq Causal Transformer 4L (B=2, S=1024, D=512, AdamW)".to_owned(),
+            device: device_tag.to_owned(),
+            mean_ms,
+            throughput: tok_s,
+            throughput_unit: "tokens/s".to_owned(),
+        });
+    }
+
     // 5. 2D Diffusion DiT Flow Matching 4L (B=8, 3x32x32, patch=4, D=256) + AdamW
     {
         let b = 8;
@@ -567,12 +618,15 @@ fn run_profile<B: PrimBackend>(dev: &Device<B>) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    let gpu_only = args.iter().any(|a| a == "--gpu-only");
     if args.iter().any(|a| a == "--cold-start-probe") {
-        // Measure process startup -> first gradient step completion on Metal (or CPU fallback)
+        // Measure process startup -> first gradient step completion on CUDA / Metal / CPU
         let t0 = Instant::now();
-        #[cfg(target_os = "macos")]
+        #[cfg(feature = "cuda")]
+        let dev = Device::new(Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?))?;
+        #[cfg(all(not(feature = "cuda"), target_os = "macos"))]
         let dev = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(not(feature = "cuda"), not(target_os = "macos")))]
         let dev = Device::new(Arc::new(tensa_cpu::CpuContext::new()))?;
         let x = Variable::param(Tensor::randn(&dev, [32, 64])?);
         let w = Variable::param(Tensor::randn(&dev, [64, 64])?);
@@ -586,6 +640,11 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--profile") {
         let profile_dev = |tag: &str| -> Result<()> {
             println!("\n=== PROFILE ({tag}) ===");
+            #[cfg(feature = "cuda")]
+            if tag == "cuda" {
+                let dev = Device::new(Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?))?;
+                return run_profile(&dev);
+            }
             #[cfg(target_os = "macos")]
             if tag == "metal" {
                 let dev = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
@@ -594,7 +653,11 @@ fn main() -> Result<()> {
             let dev = Device::new(Arc::new(tensa_cpu::CpuContext::new()))?;
             run_profile(&dev)
         };
-        profile_dev("cpu")?;
+        if !gpu_only {
+            profile_dev("cpu")?;
+        }
+        #[cfg(feature = "cuda")]
+        profile_dev("cuda")?;
         #[cfg(target_os = "macos")]
         profile_dev("metal")?;
         return Ok(());
@@ -609,8 +672,16 @@ fn main() -> Result<()> {
     let cpu = Device::new(Arc::new(tensa_cpu::CpuContext::new()))?;
     let cold_init_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
-    #[allow(unused_mut)]
-    let mut devices = vec![bench_device("cpu", &cpu)?];
+    let mut devices = Vec::new();
+    if !gpu_only {
+        devices.push(bench_device("cpu", &cpu)?);
+    }
+
+    #[cfg(feature = "cuda")]
+    {
+        let cuda = Device::new(Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?))?;
+        devices.push(bench_device("cuda", &cuda)?);
+    }
 
     #[cfg(target_os = "macos")]
     {

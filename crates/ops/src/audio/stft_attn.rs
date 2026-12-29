@@ -301,6 +301,113 @@ impl<B: Backend> SharedAudioOps<B> {
         )
     }
 
+    /// Encodes fused `spec_mag_bwd + stft_bwd_frames` + OLA gather (with optional `+=`
+    /// accumulation into `d_wav` when `accumulate == true`), eliminating the global `d_sp`
+    /// materialization and subsequent `axpby` pass on CUDA.
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spec_mag_stft_bwd_acc<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        spec: B::View<'_>,
+        mag: B::View<'_>,
+        d_mag: B::View<'_>,
+        win: B::View<'_>,
+        frames_scratch: B::View<'_>,
+        d_wav: B::View<'_>,
+        params: StftParams,
+        accumulate: bool,
+    ) -> Result<()> {
+        let (fused, gx) = match (
+            params.n_fft,
+            &self.spec_mag_stft_bwd_frames_256,
+            &self.spec_mag_stft_bwd_frames_512,
+        ) {
+            (256, Some(k), _) => (k, (params.n_frames as usize).div_ceil(4)),
+            (512, _, Some(k)) => (k, (params.n_frames as usize).div_ceil(2)),
+            _ => {
+                let Some(ref k) = self.spec_mag_stft_bwd_frames else {
+                    return Err(BackendError::InvalidArgs {
+                        kernel: "audio_spec_mag_stft_bwd_frames_f32",
+                        reason: "fused spec_mag_stft_bwd unavailable on this backend".into(),
+                    });
+                };
+                (k, params.n_frames as usize)
+            }
+        };
+        enc.set_kernel(fused)?;
+        enc.set_buffer(0, spec)?;
+        enc.set_buffer(1, mag)?;
+        enc.set_buffer(2, d_mag)?;
+        enc.set_buffer(3, win)?;
+        enc.set_buffer(4, frames_scratch)?;
+        enc.set_bytes(5, &params)?;
+        enc.dispatch_threadgroups((gx, params.batch as usize, 1), (256, 1, 1))?;
+
+        let ola_kernel = if accumulate {
+            self.ola_reflect_gather_add
+                .as_ref()
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "audio_ola_reflect_gather_add_f32",
+                    reason: "accumulating OLA kernel unavailable on this backend".into(),
+                })?
+        } else {
+            &self.ola_reflect_gather
+        };
+        enc.set_kernel(ola_kernel)?;
+        enc.set_buffer(0, frames_scratch)?;
+        enc.set_buffer(1, d_wav)?;
+        enc.set_bytes(2, &params)?;
+        enc.dispatch_threads(
+            (params.wav_len as usize, params.batch as usize, 1),
+            ((params.wav_len as usize).min(256), 1, 1),
+        )
+    }
+
+    /// Encodes `stft_bwd` with optional `+=` accumulation into `d_wav` when `accumulate == true`.
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stft_bwd_acc<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        d_spec: B::View<'_>,
+        win: B::View<'_>,
+        frames_scratch: B::View<'_>,
+        d_wav: B::View<'_>,
+        params: StftParams,
+        accumulate: bool,
+    ) -> Result<()> {
+        enc.set_kernel(&self.stft_bwd_frames)?;
+        enc.set_buffer(0, d_spec)?;
+        enc.set_buffer(1, win)?;
+        enc.set_buffer(2, frames_scratch)?;
+        enc.set_bytes(3, &params)?;
+        enc.dispatch_threadgroups(
+            (params.n_frames as usize, params.batch as usize, 1),
+            (256, 1, 1),
+        )?;
+
+        let ola_kernel = if accumulate {
+            self.ola_reflect_gather_add
+                .as_ref()
+                .unwrap_or(&self.ola_reflect_gather)
+        } else {
+            &self.ola_reflect_gather
+        };
+        enc.set_kernel(ola_kernel)?;
+        enc.set_buffer(0, frames_scratch)?;
+        enc.set_buffer(1, d_wav)?;
+        enc.set_bytes(2, &params)?;
+        enc.dispatch_threads(
+            (params.wav_len as usize, params.batch as usize, 1),
+            ((params.wav_len as usize).min(256), 1, 1),
+        )
+    }
+
     /// Encodes shared-memory Radix-2 iSTFT forward (`spec -> wav`), using scratch `frames[B,
     /// n_frames, n_fft]`.
     ///

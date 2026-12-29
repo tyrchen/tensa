@@ -40,7 +40,11 @@ const SEEN_CAPACITY: usize = 256;
 /// Maximum total ops (kernel launches + cuBLASLt GEMMs) eligible for stream-captured CUDA graphs.
 const MAX_STREAM_GRAPH_OPS: usize = 16_384;
 /// Maximum cached stream-captured executable graphs (LRU evicted).
-const STREAM_GRAPH_CAPACITY: usize = 16;
+const STREAM_GRAPH_CAPACITY: usize = 128;
+/// Maximum `cuBLASLt` child-graph nodes embedded in one parameter-updatable hybrid graph.
+/// Larger prefill batches (e.g., 496-BLAS looped-MoE prefills) run far faster eagerly than
+/// issuing hundreds of per-op `cuStreamBeginCapture` + `cuGraphAddChildGraphNode` roundtrips.
+const MAX_HYBRID_BLAS_OPS: usize = 64;
 
 /// Exact fingerprint of one recorded `cuBLASLt` op for stream-captured graph equality.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -145,7 +149,16 @@ impl Drop for CachedStreamGraph {
     }
 }
 
-/// DAG synchronization event placed between recorded launches (`clade:RFC-129` M1).
+/// Unified recording order interleaving custom kernel launches and `cuBLASLt` GEMMs so
+/// parameter-updatable CUDA graphs can embed `cuBLASLt` ops via `cuGraphAddChildGraphNode` while
+/// preserving exact concurrent DAG barrier/fork-join semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum OpOrder {
+    Kernel(usize),
+    CublasLt(usize),
+}
+
+/// DAG synchronization event placed between recorded operations (`clade:RFC-129` M1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DagEvent {
     Barrier,
@@ -171,7 +184,11 @@ pub(crate) struct Recorded<'a> {
     pub(crate) param_offsets: &'a [usize],
     /// Kernel parameter words of every launch.
     pub(crate) args: &'a mut [u64],
-    /// Ordered DAG synchronization events `(launch_index, event)`.
+    /// Unified interleaved order of kernel launches and `cuBLASLt` ops.
+    pub(crate) op_order: &'a [OpOrder],
+    /// Exact fingerprints of any `cuBLASLt` ops embedded as child graph nodes.
+    pub(crate) blas_ops: &'a [BlasOpKey],
+    /// Ordered DAG synchronization events `(op_seq_index, event)`.
     pub(crate) dag_events: &'a [(usize, DagEvent)],
     pub(crate) concurrent: bool,
 }
@@ -192,11 +209,13 @@ impl Recorded<'_> {
         start..end
     }
 
-    /// Signature of everything that shapes the graph (not the parameter values).
+    /// Signature of everything that shapes the graph (not the mutable kernel parameter values).
     fn key(&self) -> u64 {
         let mut h = DefaultHasher::new();
         self.concurrent.hash(&mut h);
         self.dag_events.hash(&mut h);
+        self.op_order.hash(&mut h);
+        self.blas_ops.hash(&mut h);
         self.param_offsets.hash(&mut h);
         self.args.len().hash(&mut h);
         for l in self.launches {
@@ -262,18 +281,20 @@ fn driver(op: &'static str) -> impl FnOnce(result::DriverError) -> BackendError 
     move |err| BackendError::Execution(format!("{op} failed: {err}"))
 }
 
-/// One instantiated batch.
+/// One instantiated batch (custom kernels + optional `cuBLASLt` child graph nodes).
 struct CachedGraph {
     key: u64,
     concurrent: bool,
     dag_events: Vec<(usize, DagEvent)>,
+    op_order: Vec<OpOrder>,
+    blas_ops: Vec<BlasOpKey>,
     param_offsets: Vec<usize>,
     launches: Vec<Launch>,
     /// Parameter words the executable graph currently holds.
     words: Vec<u64>,
     graph: sys::CUgraph,
     exec: sys::CUgraphExec,
-    /// Kernel node of each launch.
+    /// Kernel node of each launch (indexed identically to `launches`).
     nodes: Vec<sys::CUgraphNode>,
 }
 
@@ -282,12 +303,17 @@ impl CachedGraph {
         self.concurrent == rec.concurrent
             && self.words.len() == rec.args.len()
             && self.dag_events == rec.dag_events
+            && self.op_order == rec.op_order
+            && self.blas_ops == rec.blas_ops
             && self.param_offsets == rec.param_offsets
             && self.launches == rec.launches
     }
 
     /// Builds and instantiates the graph of `rec`. On failure every created object is destroyed.
-    fn build(key: u64, rec: &mut Recorded<'_>) -> Result<Self> {
+    fn build<F>(key: u64, rec: &mut Recorded<'_>, capture_blas: &mut F) -> Result<Self>
+    where
+        F: FnMut(usize) -> Result<sys::CUgraph>,
+    {
         let mut graph: sys::CUgraph = ptr::null_mut();
         // SAFETY: `graph` is a valid out-pointer; the caller bound the context to this thread.
         #[allow(unsafe_code)]
@@ -298,6 +324,8 @@ impl CachedGraph {
             key,
             concurrent: rec.concurrent,
             dag_events: rec.dag_events.to_vec(),
+            op_order: rec.op_order.to_vec(),
+            blas_ops: rec.blas_ops.to_vec(),
             param_offsets: rec.param_offsets.to_vec(),
             launches: rec.launches.to_vec(),
             words: rec.args.to_vec(),
@@ -305,8 +333,8 @@ impl CachedGraph {
             exec: ptr::null_mut(),
             nodes: Vec::with_capacity(rec.launches.len()),
         };
-        cached.add_nodes(rec)?;
-        // SAFETY: `graph` is a complete, valid graph of kernel and empty nodes.
+        cached.add_nodes(rec, capture_blas)?;
+        // SAFETY: `graph` is a complete, valid graph of kernel, child, and empty nodes.
         #[allow(unsafe_code)]
         let exec = unsafe { result::graph::instantiate(graph, sys::CUgraphInstantiate_flags(0)) }
             .map_err(driver("cuGraphInstantiate"))?;
@@ -314,20 +342,28 @@ impl CachedGraph {
         Ok(cached)
     }
 
-    /// Adds one kernel node per launch, wired as a chain or as a barrier/fork-join DAG.
-    fn add_nodes(&mut self, rec: &mut Recorded<'_>) -> Result<()> {
+    /// Adds one kernel node per custom launch and one child graph node per `cuBLASLt` op, wired as
+    /// a chain or as a barrier/fork-join DAG.
+    fn add_nodes<F>(&mut self, rec: &mut Recorded<'_>, capture_blas: &mut F) -> Result<()>
+    where
+        F: FnMut(usize) -> Result<sys::CUgraph>,
+    {
         let mut stack_params = [ptr::null_mut::<c_void>(); 32];
         let mut overflow_params: Vec<*mut c_void> = Vec::new();
-        // Nodes every launch of the current segment depends on, and the segment's own nodes.
+        // Nodes every op of the current segment depends on, and the segment's own nodes.
         let mut frontier: Vec<sys::CUgraphNode> = Vec::new();
         let mut segment: Vec<sys::CUgraphNode> = Vec::new();
+        // Serialize `cuBLASLt` child-graph nodes against one another inside concurrent DAGs
+        // because all `cuBLASLt` ops on a context share a single 32 MiB device workspace buffer
+        // (`CublasLtFp8::workspace_ptr`). Custom NVRTC kernels still overlap freely with cuBLASLt.
+        let mut last_blas_node: Option<sys::CUgraphNode> = None;
+        let mut blas_deps: Vec<sys::CUgraphNode> = Vec::new();
         // Stack of active parallel fork/join regions: `(fork_frontier, accumulated_branch_tails)`.
         let mut branch_stack: Vec<(Vec<sys::CUgraphNode>, Vec<sys::CUgraphNode>)> = Vec::new();
         let mut events = rec.dag_events.iter().copied().peekable();
-        let launches = rec.launches;
-        for (index, launch) in launches.iter().enumerate() {
+        for (seq_idx, &op) in rec.op_order.iter().enumerate() {
             if self.concurrent {
-                while let Some((_, ev)) = events.next_if(|&(at, _)| at <= index) {
+                while let Some((_, ev)) = events.next_if(|&(at, _)| at <= seq_idx) {
                     match ev {
                         DagEvent::Barrier => {
                             if !segment.is_empty() {
@@ -376,25 +412,69 @@ impl CachedGraph {
                     }
                 }
             }
-            let params = rec.param_ptrs(launch, &mut stack_params, &mut overflow_params);
-            let node_params = node_params(launch, params);
-            let mut node: sys::CUgraphNode = ptr::null_mut();
-            // SAFETY: `self.graph` is live; `frontier` holds nodes of this graph; `node_params`
-            // points at one parameter pointer per kernel argument, each valid for the call (the
-            // driver copies the values).
-            #[allow(unsafe_code)]
-            unsafe {
-                sys::cuGraphAddKernelNode_v2(
-                    &raw mut node,
-                    self.graph,
-                    frontier.as_ptr(),
-                    frontier.len(),
-                    &raw const node_params,
-                )
-            }
-            .result()
-            .map_err(driver("cuGraphAddKernelNode"))?;
-            self.nodes.push(node);
+
+            let node = match op {
+                OpOrder::Kernel(launch_idx) => {
+                    let launch = &rec.launches[launch_idx];
+                    let params = rec.param_ptrs(launch, &mut stack_params, &mut overflow_params);
+                    let node_params = node_params(launch, params);
+                    let mut n: sys::CUgraphNode = ptr::null_mut();
+                    // SAFETY: `self.graph` is live; `frontier` holds nodes of this graph;
+                    // `node_params` points at one parameter pointer per kernel argument, each valid
+                    // for the call (the driver copies the values).
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        sys::cuGraphAddKernelNode_v2(
+                            &raw mut n,
+                            self.graph,
+                            frontier.as_ptr(),
+                            frontier.len(),
+                            &raw const node_params,
+                        )
+                    }
+                    .result()
+                    .map_err(driver("cuGraphAddKernelNode"))?;
+                    self.nodes.push(n);
+                    n
+                }
+                OpOrder::CublasLt(blas_idx) => {
+                    let child = capture_blas(blas_idx)?;
+                    let mut n: sys::CUgraphNode = ptr::null_mut();
+                    let deps: &[sys::CUgraphNode] = if self.concurrent
+                        && let Some(prev_blas) = last_blas_node
+                        && !frontier.contains(&prev_blas)
+                    {
+                        blas_deps.clear();
+                        blas_deps.extend_from_slice(&frontier);
+                        blas_deps.push(prev_blas);
+                        &blas_deps
+                    } else {
+                        &frontier
+                    };
+                    // SAFETY: `self.graph` and `child` are live graphs; `cuGraphAddChildGraphNode`
+                    // deep-copies `child`, so we unconditionally destroy `child` immediately after.
+                    #[allow(unsafe_code)]
+                    let add_res = unsafe {
+                        sys::cuGraphAddChildGraphNode(
+                            &raw mut n,
+                            self.graph,
+                            deps.as_ptr(),
+                            deps.len(),
+                            child,
+                        )
+                    }
+                    .result()
+                    .map_err(driver("cuGraphAddChildGraphNode"));
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        let _ = result::graph::destroy(child);
+                    }
+                    add_res?;
+                    last_blas_node = Some(n);
+                    n
+                }
+            };
+
             if self.concurrent {
                 segment.push(node);
             } else {
@@ -468,12 +548,26 @@ impl Drop for CachedGraph {
     }
 }
 
+/// Runtime observability counters for [`GraphCache`] (`clade:DES-541` #I1).
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct GraphCacheStats {
+    pub(crate) hits: u64,
+    pub(crate) captures: u64,
+    pub(crate) evictions: u64,
+    pub(crate) skipped_too_many: u64,
+    pub(crate) stream_hits: u64,
+    pub(crate) stream_captures: u64,
+}
+
 /// Executable graphs of recently submitted batches, shared by a context and its batches.
 pub(crate) struct GraphCache {
     ctx: Arc<DriverContext>,
     enabled: bool,
     stream_capture_enabled: bool,
+    log_stats: bool,
+    stats: GraphCacheStats,
     seen: VecDeque<u64>,
+    hybrid_blocked: VecDeque<u64>,
     /// Least recently used first.
     entries: Vec<CachedGraph>,
     stream_seen: VecDeque<u64>,
@@ -501,11 +595,16 @@ impl GraphCache {
         let stream_capture_enabled = enabled
             && std::env::var("TENSA_CUDA_GRAPH_CAPTURE")
                 .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"));
+        let log_stats = std::env::var("TENSA_CUDA_GRAPH_STATS")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         Self {
             ctx,
             enabled,
             stream_capture_enabled,
+            log_stats,
+            stats: GraphCacheStats::default(),
             seen: VecDeque::with_capacity(SEEN_CAPACITY),
+            hybrid_blocked: VecDeque::with_capacity(32),
             entries: Vec::with_capacity(GRAPH_CAPACITY),
             stream_seen: VecDeque::with_capacity(64),
             stream_blocked: VecDeque::with_capacity(32),
@@ -545,6 +644,7 @@ impl GraphCache {
                 .map_err(driver("cuGraphLaunch"));
             self.stream_entries.push(entry);
             res?;
+            self.stats.stream_hits += 1;
             return Ok(StreamGraphAction::Replayed);
         }
         if let Some(pos) = self.stream_seen.iter().position(|&h| h == hash) {
@@ -590,6 +690,7 @@ impl GraphCache {
             graphs = self.stream_entries.len() + 1,
             "instantiated stream-captured CUDA graph"
         );
+        self.stats.stream_captures += 1;
         self.stream_entries.push(entry);
         Ok(())
     }
@@ -603,16 +704,33 @@ impl GraphCache {
         }
     }
 
-    /// Launches `rec` on `stream` as a graph when it recurs; returns `false` when the caller
-    /// must issue the launches itself. The context must be bound to this thread.
-    pub(crate) fn launch(&mut self, rec: &mut Recorded<'_>, stream: sys::CUstream) -> Result<bool> {
-        if !self.enabled
-            || rec.launches.len() < MIN_GRAPH_LAUNCHES
-            || rec.launches.len() > MAX_GRAPH_LAUNCHES
-        {
+    /// Launches `rec` on `stream` as a parameter-updatable CUDA graph (including optional
+    /// `cuBLASLt` child graph nodes) when it recurs; returns `false` when the caller must fall
+    /// back to stream capture or eager submission. The context must be bound to this thread.
+    pub(crate) fn launch<F>(
+        &mut self,
+        rec: &mut Recorded<'_>,
+        stream: sys::CUstream,
+        mut capture_blas: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(usize) -> Result<sys::CUgraph>,
+    {
+        let total_ops = rec.op_order.len();
+        if !self.enabled || total_ops < MIN_GRAPH_LAUNCHES {
+            return Ok(false);
+        }
+        if total_ops > MAX_GRAPH_LAUNCHES {
+            self.stats.skipped_too_many += 1;
+            return Ok(false);
+        }
+        if rec.blas_ops.len() > MAX_HYBRID_BLAS_OPS {
             return Ok(false);
         }
         let key = rec.key();
+        if !rec.blas_ops.is_empty() && self.hybrid_blocked.contains(&key) {
+            return Ok(false);
+        }
         if let Some(index) = self
             .entries
             .iter()
@@ -621,25 +739,37 @@ impl GraphCache {
             let mut entry = self.entries.remove(index);
             let launched = entry.update(rec).and_then(|_| Self::replay(&entry, stream));
             self.entries.push(entry);
+            self.stats.hits += 1;
             return launched.map(|()| true);
         }
         if let Some(index) = self.seen.iter().position(|&k| k == key) {
             self.seen.remove(index);
-            let entry = match CachedGraph::build(key, rec) {
+            let entry = match CachedGraph::build(key, rec, &mut capture_blas) {
                 Ok(entry) => entry,
                 Err(err) => {
-                    tracing::warn!(%err, "CUDA graph capture failed; issuing launches directly from now on");
-                    self.enabled = false;
+                    if rec.blas_ops.is_empty() {
+                        tracing::warn!(%err, "CUDA graph capture failed; issuing launches directly from now on");
+                        self.enabled = false;
+                    } else {
+                        tracing::warn!(%err, "hybrid cuBLASLt CUDA graph build failed; falling back for this batch signature");
+                        if self.hybrid_blocked.len() >= 32 {
+                            self.hybrid_blocked.pop_front();
+                        }
+                        self.hybrid_blocked.push_back(key);
+                    }
                     return Ok(false);
                 }
             };
             if self.entries.len() >= GRAPH_CAPACITY {
                 drop(self.entries.remove(0));
+                self.stats.evictions += 1;
             }
+            self.stats.captures += 1;
             tracing::debug!(
                 launches = rec.launches.len(),
+                blas_ops = rec.blas_ops.len(),
                 graphs = self.entries.len() + 1,
-                "instantiated CUDA graph"
+                "instantiated parameter-updatable CUDA graph"
             );
             Self::replay(&entry, stream)?;
             self.entries.push(entry);
@@ -661,6 +791,17 @@ impl GraphCache {
 
 impl Drop for GraphCache {
     fn drop(&mut self) {
+        if self.log_stats {
+            tracing::info!(
+                hits = self.stats.hits,
+                captures = self.stats.captures,
+                evictions = self.stats.evictions,
+                skipped_too_many = self.stats.skipped_too_many,
+                stream_hits = self.stats.stream_hits,
+                stream_captures = self.stats.stream_captures,
+                "CUDA GraphCacheStats summary"
+            );
+        }
         if !self.entries.is_empty() || !self.stream_entries.is_empty() {
             // The entries are destroyed right after this; a failed bind leaves nothing better to
             // do.

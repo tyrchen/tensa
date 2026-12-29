@@ -213,7 +213,8 @@ impl<B: Backend> SharedNvfpOps<B> {
             checked_mul3(K_NAME, pairs, d, 4)?,
         )?;
 
-        let max_nax_tiles = (pairs / 3).max(1);
+        let simt_tile_bound = e.min(pairs).max(1);
+        let max_nax_tiles = (pairs / 4).min(pairs / 8 + e).max(1);
 
         // Pass 0: Partition active-expert 8-token tiles on GPU (`[0..simt)` + `[simt..total)`)
         enc.set_kernel(&self.grouped_moe.build_tiles)?;
@@ -240,7 +241,7 @@ impl<B: Backend> SharedNvfpOps<B> {
             enc.set_buffer(5, B::reborrow(tile_count_buf))?;
             enc.set_buffer(6, B::reborrow(inter_bf16))?;
             enc.set_bytes(7, &p13)?;
-            enc.dispatch_threadgroups((inter.div_ceil(16), pairs, 1), (128, 1, 1))?;
+            enc.dispatch_threadgroups((inter.div_ceil(16), simt_tile_bound, 1), (128, 1, 1))?;
 
             enc.set_kernel(k_nax)?;
             enc.set_buffer(0, x_bf16)?;
@@ -262,7 +263,7 @@ impl<B: Backend> SharedNvfpOps<B> {
             enc.set_buffer(5, B::reborrow(tile_count_buf))?;
             enc.set_buffer(6, B::reborrow(inter_bf16))?;
             enc.set_bytes(7, &p13)?;
-            enc.dispatch_threadgroups((inter.div_ceil(16), pairs, 1), (128, 1, 1))?;
+            enc.dispatch_threadgroups((inter.div_ceil(16), simt_tile_bound, 1), (128, 1, 1))?;
         }
         enc.barrier()?;
 
@@ -283,7 +284,7 @@ impl<B: Backend> SharedNvfpOps<B> {
             enc.set_buffer(6, B::reborrow(tile_count_buf))?;
             enc.set_buffer(7, B::reborrow(partial_out_f32))?;
             enc.set_bytes(8, &p2)?;
-            enc.dispatch_threadgroups((d.div_ceil(16), pairs, 1), (128, 1, 1))?;
+            enc.dispatch_threadgroups((d.div_ceil(16), simt_tile_bound, 1), (128, 1, 1))?;
 
             enc.set_kernel(k_nax)?;
             enc.set_buffer(0, inter_bf16)?;
@@ -307,7 +308,7 @@ impl<B: Backend> SharedNvfpOps<B> {
             enc.set_buffer(6, tile_count_buf)?;
             enc.set_buffer(7, B::reborrow(partial_out_f32))?;
             enc.set_bytes(8, &p2)?;
-            enc.dispatch_threadgroups((d.div_ceil(16), pairs, 1), (128, 1, 1))?;
+            enc.dispatch_threadgroups((d.div_ceil(16), simt_tile_bound, 1), (128, 1, 1))?;
         }
         enc.barrier()?;
 
@@ -447,7 +448,8 @@ impl<B: Backend> SharedNvfpOps<B> {
             checked_mul3(K_NAME, pairs, d, 4)?,
         )?;
 
-        let max_nax_tiles = (pairs / 3).max(1);
+        let simt_tile_bound = e.min(pairs).max(1);
+        let max_nax_tiles = (pairs / 4).min(pairs / 8 + e).max(1);
 
         enc.set_kernel(&self.grouped_moe.build_tiles)?;
         enc.set_buffer(0, B::reborrow(topk_idx_u32))?;
@@ -471,7 +473,7 @@ impl<B: Backend> SharedNvfpOps<B> {
             enc.set_buffer(4, B::reborrow(tile_count_buf))?;
             enc.set_buffer(5, B::reborrow(inter_bf16))?;
             enc.set_bytes(6, &params)?;
-            enc.dispatch_threadgroups((inter.div_ceil(16), pairs, 1), (128, 1, 1))?;
+            enc.dispatch_threadgroups((inter.div_ceil(16), simt_tile_bound, 1), (128, 1, 1))?;
 
             enc.set_kernel(k_nax)?;
             enc.set_buffer(0, x_bf16)?;
@@ -491,7 +493,7 @@ impl<B: Backend> SharedNvfpOps<B> {
             enc.set_buffer(4, B::reborrow(tile_count_buf))?;
             enc.set_buffer(5, B::reborrow(inter_bf16))?;
             enc.set_bytes(6, &params)?;
-            enc.dispatch_threadgroups((inter.div_ceil(16), pairs, 1), (128, 1, 1))?;
+            enc.dispatch_threadgroups((inter.div_ceil(16), simt_tile_bound, 1), (128, 1, 1))?;
         }
         enc.barrier()?;
 
@@ -510,7 +512,7 @@ impl<B: Backend> SharedNvfpOps<B> {
             enc.set_buffer(5, B::reborrow(tile_count_buf))?;
             enc.set_buffer(6, B::reborrow(partial_out_f32))?;
             enc.set_bytes(7, &params)?;
-            enc.dispatch_threadgroups((d.div_ceil(16), pairs, 1), (128, 1, 1))?;
+            enc.dispatch_threadgroups((d.div_ceil(16), simt_tile_bound, 1), (128, 1, 1))?;
 
             enc.set_kernel(k_nax)?;
             enc.set_buffer(0, inter_bf16)?;
@@ -532,7 +534,7 @@ impl<B: Backend> SharedNvfpOps<B> {
             enc.set_buffer(5, tile_count_buf)?;
             enc.set_buffer(6, B::reborrow(partial_out_f32))?;
             enc.set_bytes(7, &params)?;
-            enc.dispatch_threadgroups((d.div_ceil(16), pairs, 1), (128, 1, 1))?;
+            enc.dispatch_threadgroups((d.div_ceil(16), simt_tile_bound, 1), (128, 1, 1))?;
         }
         enc.barrier()?;
 

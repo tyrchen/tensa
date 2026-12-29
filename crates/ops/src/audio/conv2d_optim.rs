@@ -809,4 +809,160 @@ impl<B: Backend> SharedAudioOps<B> {
         enc.set_bytes(5, &params)?;
         enc.dispatch_threads((n, 1, 1), (n.min(256), 1, 1))
     }
+
+    /// Encodes NHWC-reordered WeightNorm forward: `v[C_out, C_in, KH, KW]` + `g[C_out]` ->
+    /// `w_nhwc[C_out, KH, KW, C_in]`.
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn weight_norm_fwd_nhwc<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        v: B::View<'_>,
+        g: B::View<'_>,
+        w_nhwc: B::View<'_>,
+        out_c: usize,
+        c_in: usize,
+        kh: usize,
+        kw: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let Some(ref k) = self.weight_norm_fwd_nhwc else {
+            return Err(tensa_core::BackendError::InvalidArgs {
+                kernel: "audio_weight_norm_fwd_nhwc_f32",
+                reason: "NHWC weight_norm unavailable on this backend".into(),
+            });
+        };
+        let params = WeightNormNhwcParams {
+            out_c: out_c as u32,
+            c_in: c_in as u32,
+            kh: kh as u32,
+            kw: kw as u32,
+            eps,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        enc.set_kernel(k)?;
+        enc.set_buffer(0, v)?;
+        enc.set_buffer(1, g)?;
+        enc.set_buffer(2, w_nhwc)?;
+        enc.set_bytes(3, &params)?;
+        enc.dispatch_threadgroups((out_c, 1, 1), (128, 1, 1))
+    }
+
+    /// Encodes NHWC-reordered WeightNorm backward: `dw_nhwc[C_out, KH, KW, C_in]` ->
+    /// `dv[C_out, C_in, KH, KW]` + `dg[C_out]`.
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn weight_norm_bwd_nhwc<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        v: B::View<'_>,
+        g: B::View<'_>,
+        dw_nhwc: B::View<'_>,
+        dv: B::View<'_>,
+        dg: B::View<'_>,
+        out_c: usize,
+        c_in: usize,
+        kh: usize,
+        kw: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let Some(ref k) = self.weight_norm_bwd_nhwc else {
+            return Err(tensa_core::BackendError::InvalidArgs {
+                kernel: "audio_weight_norm_bwd_nhwc_f32",
+                reason: "NHWC weight_norm_bwd unavailable on this backend".into(),
+            });
+        };
+        let params = WeightNormNhwcParams {
+            out_c: out_c as u32,
+            c_in: c_in as u32,
+            kh: kh as u32,
+            kw: kw as u32,
+            eps,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        enc.set_kernel(k)?;
+        enc.set_buffer(0, v)?;
+        enc.set_buffer(1, g)?;
+        enc.set_buffer(2, dw_nhwc)?;
+        enc.set_buffer(3, dv)?;
+        enc.set_buffer(4, dg)?;
+        enc.set_bytes(5, &params)?;
+        enc.dispatch_threadgroups((out_c, 1, 1), (128, 1, 1))
+    }
+
+    /// Encodes coalesced NHWC 2D `im2col`: `x_nhwc[B, H_in, W_in, C_in]` ->
+    /// `col[B*H_out*W_out, KH*KW*C_in]`.
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch errors.
+    pub fn im2col_2d_nhwc<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x_nhwc: B::View<'_>,
+        col: B::View<'_>,
+        params: Im2Col2dParams,
+    ) -> Result<()> {
+        let Some(ref k) = self.im2col_2d_nhwc else {
+            return Err(tensa_core::BackendError::InvalidArgs {
+                kernel: "audio_im2col_2d_nhwc_f32",
+                reason: "NHWC im2col_2d unavailable on this backend".into(),
+            });
+        };
+        let fan_in = (params.kh * params.kw * params.c_in) as usize;
+        let m_tot = (params.batch * params.h_out * params.w_out) as usize;
+        let total = if (params.c_in & 3) == 0 {
+            m_tot * (fan_in >> 2)
+        } else {
+            m_tot * fan_in
+        };
+        if total == 0 {
+            return Ok(());
+        }
+        enc.set_kernel(k)?;
+        enc.set_buffer(0, x_nhwc)?;
+        enc.set_buffer(1, col)?;
+        enc.set_bytes(2, &params)?;
+        enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+    }
+
+    /// Encodes atomic-free coalesced NHWC 2D `col2im`: `d_col[B*H_out*W_out, KH*KW*C_in]` ->
+    /// `dx_nhwc[B, H_in, W_in, C_in]`.
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch errors.
+    pub fn col2im_2d_nhwc<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        d_col: B::View<'_>,
+        dx_nhwc: B::View<'_>,
+        params: Im2Col2dParams,
+    ) -> Result<()> {
+        let Some(ref k) = self.col2im_2d_nhwc else {
+            return Err(tensa_core::BackendError::InvalidArgs {
+                kernel: "audio_col2im_2d_nhwc_f32",
+                reason: "NHWC col2im_2d unavailable on this backend".into(),
+            });
+        };
+        let total = if (params.c_in & 3) == 0 {
+            (params.batch * params.h_in * params.w_in * (params.c_in >> 2)) as usize
+        } else {
+            (params.batch * params.h_in * params.w_in * params.c_in) as usize
+        };
+        if total == 0 {
+            return Ok(());
+        }
+        enc.set_kernel(k)?;
+        enc.set_buffer(0, d_col)?;
+        enc.set_buffer(1, dx_nhwc)?;
+        enc.set_bytes(2, &params)?;
+        enc.dispatch_threads((total, 1, 1), (total.min(256), 1, 1))
+    }
 }

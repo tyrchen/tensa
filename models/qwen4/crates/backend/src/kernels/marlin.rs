@@ -446,10 +446,13 @@ impl<B: Backend> MarlinKernels<B> {
             return 1;
         }
         let target_blocks = (self.sm_count as usize).max(108);
-        if n_tiles >= target_blocks {
+        // Avoid Split-K writeback/reduce overhead once `n_tiles` already fills >=80% of SMs;
+        // otherwise round UP (`div_ceil`) so wide GPUs like 188-SM Blackwell never leave 60+ SMs
+        // idle on `N = 2048` (`128` tiles -> `split_k = 2`).
+        if n_tiles.saturating_mul(5) >= target_blocks.saturating_mul(4) {
             return 1;
         }
-        let desired = (target_blocks / n_tiles).max(1);
+        let desired = target_blocks.div_ceil(n_tiles).max(1);
         let max_by_k = k_tiles / 8;
         let max_by_buf = MARLIN_SPLIT_K_MAX_TILE_SPLITS / n_tiles;
         u32::try_from(desired.min(max_by_k).min(max_by_buf).clamp(1, 16)).unwrap_or(1)

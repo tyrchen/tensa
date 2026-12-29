@@ -717,7 +717,8 @@ impl SharedBf16Ops {
             batch.set_bytes(8, &n_u);
             batch.set_bytes(9, &gs_u);
             batch.set_bytes(10, &has_bias);
-            batch.dispatch_threadgroups((n.div_ceil(128), m.div_ceil(128), 1), (256, 1, 1));
+            let m_tile = if bits == 4 { 64 } else { 128 };
+            batch.dispatch_threadgroups((n.div_ceil(128), m.div_ceil(m_tile), 1), (256, 1, 1));
         } else {
             let pso = match bits {
                 8 => &self.qmm_affine_8b,

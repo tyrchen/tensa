@@ -17,7 +17,8 @@ use crate::{
     config::{AttnSlotIdx, LayerSlot, MambaSlotIdx, MlpSlotIdx, MoeSlotIdx},
     error::{NemotronError, Result},
     model::{NemotronEngine, SPLIT_KV_MIN_LEN},
-    model_scratch::{MAX_CHUNKS_PER_WINDOW, MAX_KV_SPLITS},
+    model_scratch::MAX_KV_SPLITS,
+    prefix_cache::MidPassSnapshotTarget,
     speculative::SpeculativeMambaStage,
     weights::NemotronLinearTag,
 };
@@ -29,6 +30,28 @@ impl<B: Backend> NemotronEngine<B> {
         t: usize,
         cache: &NemotronCache<B>,
         spec_stage: Option<&SpeculativeMambaStage<B>>,
+    ) -> Result<()> {
+        self.encode_backbone_inner(enc, t, cache, spec_stage, None)
+    }
+
+    pub(crate) fn encode_backbone_with_mid_snapshot(
+        &self,
+        enc: &mut B::Batch,
+        t: usize,
+        cache: &NemotronCache<B>,
+        snap_rel: usize,
+        target: &MidPassSnapshotTarget<B>,
+    ) -> Result<()> {
+        self.encode_backbone_inner(enc, t, cache, None, Some((snap_rel, target)))
+    }
+
+    fn encode_backbone_inner(
+        &self,
+        enc: &mut B::Batch,
+        t: usize,
+        cache: &NemotronCache<B>,
+        spec_stage: Option<&SpeculativeMambaStage<B>>,
+        mid_snap: Option<(usize, &MidPassSnapshotTarget<B>)>,
     ) -> Result<()> {
         let d = self.cfg.hidden_size;
         let eps = self.cfg.norm_eps;
@@ -64,23 +87,37 @@ impl<B: Backend> NemotronEngine<B> {
         )?;
         enc.barrier()?;
 
+        let mut norm_fp4_valid = false;
         for (l, slot) in self.schedule.slots.iter().enumerate() {
             let next_norm_w = if l + 1 < num_layers {
                 side.layer_norms[l + 1].view()
             } else {
                 side.norm_f.view()
             };
+            let want_next_fp4 = t >= 5 && self.ops.is_cuda && l + 1 < num_layers;
+            let next_fp4_view = want_next_fp4.then(|| self.scratch.norm_fp4_buf.view());
             match *slot {
                 LayerSlot::Mamba { slot: ms, .. } => {
-                    self.encode_mamba_layer(enc, ms, norm_view, delta_view, t, cache, spec_stage)?;
+                    self.encode_mamba_layer(
+                        enc,
+                        ms,
+                        norm_view,
+                        delta_view,
+                        t,
+                        cache,
+                        spec_stage,
+                        mid_snap,
+                        norm_fp4_valid,
+                    )?;
                     enc.barrier()?;
-                    self.ops.add_rmsnorm_bf16(
+                    norm_fp4_valid = self.ops.add_rmsnorm_opt_fp4_bf16(
                         enc,
                         hidden_view,
                         delta_view,
                         next_norm_w,
                         hidden_view,
                         norm_view,
+                        next_fp4_view,
                         1.0,
                         t,
                         d,
@@ -88,7 +125,7 @@ impl<B: Backend> NemotronEngine<B> {
                     )?;
                 }
                 LayerSlot::Moe { slot: es, .. } => {
-                    self.encode_moe_layer_and_norm(
+                    norm_fp4_valid = self.encode_moe_layer_and_norm(
                         enc,
                         es,
                         hidden_view,
@@ -96,18 +133,21 @@ impl<B: Backend> NemotronEngine<B> {
                         next_norm_w,
                         t,
                         eps,
+                        norm_fp4_valid,
+                        want_next_fp4,
                     )?;
                 }
                 LayerSlot::Attention { slot: aslot, .. } => {
                     self.encode_attn_layer(enc, aslot, norm_view, delta_view, t, start_pos, cache)?;
                     enc.barrier()?;
-                    self.ops.add_rmsnorm_bf16(
+                    norm_fp4_valid = self.ops.add_rmsnorm_opt_fp4_bf16(
                         enc,
                         hidden_view,
                         delta_view,
                         next_norm_w,
                         hidden_view,
                         norm_view,
+                        next_fp4_view,
                         1.0,
                         t,
                         d,
@@ -117,13 +157,14 @@ impl<B: Backend> NemotronEngine<B> {
                 LayerSlot::Mlp { slot: mps, .. } => {
                     self.encode_mlp_layer(enc, mps, norm_view, delta_view, t)?;
                     enc.barrier()?;
-                    self.ops.add_rmsnorm_bf16(
+                    norm_fp4_valid = self.ops.add_rmsnorm_opt_fp4_bf16(
                         enc,
                         hidden_view,
                         delta_view,
                         next_norm_w,
                         hidden_view,
                         norm_view,
+                        next_fp4_view,
                         1.0,
                         t,
                         d,
@@ -146,6 +187,8 @@ impl<B: Backend> NemotronEngine<B> {
         t: usize,
         cache: &NemotronCache<B>,
         spec_stage: Option<&SpeculativeMambaStage<B>>,
+        mid_snap: Option<(usize, &MidPassSnapshotTarget<B>)>,
+        norm_fp4_valid: bool,
     ) -> Result<()> {
         let side = self
             .weights
@@ -170,12 +213,24 @@ impl<B: Backend> NemotronEngine<B> {
         let normed_bf16 = self.scratch.mamba_normed_bf16.slice(0, t * d_inner * 2)?;
 
         // 1. Fused input projection [T, in_proj_dim] = [z | x_B_C | dt]
-        self.weights.linear_bf16(
+        let dense_preq = self
+            .ops
+            .is_cuda
+            .then(|| self.scratch.dense_w4a4_preq_buf.view());
+        let in_preq = if norm_fp4_valid {
+            Some(self.scratch.norm_fp4_buf.view())
+        } else {
+            dense_preq
+        };
+        let _ = self.weights.linear_preq_opt_bf16(
             enc,
             &self.ops,
             NemotronLinearTag::MambaIn(slot),
             norm_bf16,
             proj_in,
+            in_preq,
+            norm_fp4_valid,
+            false,
             t,
         )?;
         enc.barrier()?;
@@ -217,6 +272,24 @@ impl<B: Backend> NemotronEngine<B> {
                 conv_next,
                 conv_p,
             )?;
+        }
+        if let Some((snap_rel, target)) = mid_snap {
+            let keep = self.cfg.conv_kernel.saturating_sub(1);
+            if keep > 0 && snap_rel >= keep {
+                let c_span = target.mamba_conv[slot.0];
+                let row_bytes = conv_dim * 2;
+                for k_slot in 0..keep {
+                    let src_t = snap_rel - keep + k_slot;
+                    let src = self
+                        .scratch
+                        .mamba_in_proj_bf16
+                        .slice((src_t * in_stride + d_inner) * 2, row_bytes)?;
+                    let dst = target
+                        .buf
+                        .slice(c_span.offset + k_slot * row_bytes, row_bytes)?;
+                    self.ops.mamba2.copy_bytes_u32(enc, src, dst, row_bytes)?;
+                }
+            }
         }
         enc.barrier()?;
 
@@ -279,10 +352,29 @@ impl<B: Backend> NemotronEngine<B> {
                 ssm_p,
             )?;
         } else {
-            let win_max_tokens = MAX_CHUNKS_PER_WINDOW * chunk_q;
+            let win_max_tokens = self.scratch.max_ssd_chunks * chunk_q;
             let mut win_start = 0usize;
             while win_start < t {
-                let win_len = (t - win_start).min(win_max_tokens);
+                let mut win_len = (t - win_start).min(win_max_tokens);
+                // When `mid_snap` lands on an exact `chunk_q` boundary inside this single SSD
+                // window, `mamba2_ssd_inter_chunk_scan_f32` already materializes the exact
+                // pre-chunk SSM state in `mamba_chunk_states_f32[snap_chunk]`! Copying it directly
+                // avoids splitting a 2484-token prefill into 2 waves (halving SSD kernel
+                // launches!).
+                let inline_snap_chunk = if let Some((snap_rel, _)) = mid_snap
+                    && win_start < snap_rel
+                    && win_start + win_len > snap_rel
+                {
+                    let rel = snap_rel - win_start;
+                    if rel.is_multiple_of(chunk_q) {
+                        Some(rel / chunk_q)
+                    } else {
+                        win_len = rel;
+                        None
+                    }
+                } else {
+                    None
+                };
                 let win_chunks = win_len.div_ceil(chunk_q);
                 let x_bc_w = self
                     .scratch
@@ -325,7 +417,35 @@ impl<B: Backend> NemotronEngine<B> {
                     ssm_p,
                 )?;
                 win_start += win_len;
-                if win_start < t {
+                if let (Some(snap_chunk), Some((_, target))) = (inline_snap_chunk, mid_snap) {
+                    let s_span = target.mamba_ssm[slot.0];
+                    enc.barrier()?;
+                    self.ops.mamba2.copy_bytes_u32(
+                        enc,
+                        self.scratch
+                            .mamba_chunk_states_f32
+                            .slice(snap_chunk * s_span.len, s_span.len)?,
+                        target.buf.slice(s_span.offset, s_span.len)?,
+                        s_span.len,
+                    )?;
+                    if win_start < t {
+                        enc.barrier()?;
+                    }
+                } else if let Some((snap_rel, target)) = mid_snap
+                    && win_start == snap_rel
+                {
+                    let s_span = target.mamba_ssm[slot.0];
+                    enc.barrier()?;
+                    self.ops.mamba2.copy_bytes_u32(
+                        enc,
+                        state.ssm_state_f32.slice(0, s_span.len)?,
+                        target.buf.slice(s_span.offset, s_span.len)?,
+                        s_span.len,
+                    )?;
+                    if win_start < t {
+                        enc.barrier()?;
+                    }
+                } else if win_start < t {
                     enc.barrier()?;
                 }
             }
@@ -354,18 +474,22 @@ impl<B: Backend> NemotronEngine<B> {
         enc.barrier()?;
 
         // 5. Output projection [T, D]
-        self.weights.linear_bf16(
+        let _ = self.weights.linear_preq_opt_bf16(
             enc,
             &self.ops,
             NemotronLinearTag::MambaOut(slot),
             normed_bf16,
             delta_bf16,
+            dense_preq,
+            false,
+            false,
             t,
-        )
+        )?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_moe_layer_and_norm(
+    pub(crate) fn encode_moe_layer_and_norm(
         &self,
         enc: &mut B::Batch,
         slot: MoeSlotIdx,
@@ -374,7 +498,9 @@ impl<B: Backend> NemotronEngine<B> {
         next_norm_w: B::View<'_>,
         t: usize,
         eps: f32,
-    ) -> Result<()> {
+        norm_fp4_valid: bool,
+        want_next_fp4: bool,
+    ) -> Result<bool> {
         let router = self
             .weights
             .side_weights()
@@ -417,28 +543,6 @@ impl<B: Backend> NemotronEngine<B> {
             //   tile-build/reduce dispatches on verify steps AND keeps T=2..=4 numerically
             //   identical to T=1.
             if self.ops.is_cuda {
-                self.ops.linear_bf16(
-                    enc,
-                    norm_bf16,
-                    router.gate_w_bf16.view(),
-                    logits_bf16,
-                    t,
-                    d,
-                    e,
-                )?;
-                if has_shared {
-                    let sh_inter = self.scratch.moe_shared_inter_bf16.slice(0, t * i_sh * 2)?;
-                    self.weights.linear_bf16(
-                        enc,
-                        &self.ops,
-                        NemotronLinearTag::MoeSharedUp(slot),
-                        norm_bf16,
-                        sh_inter,
-                        t,
-                    )?;
-                }
-                enc.barrier()?;
-
                 let rp = MoeSigmoidRouterParams {
                     num_tokens: t as u32,
                     num_experts: e as u32,
@@ -453,6 +557,22 @@ impl<B: Backend> NemotronEngine<B> {
                     pad1: 0,
                     pad2: 0,
                 };
+                if has_shared {
+                    // True CUDA Graph fork/join concurrency: Branch 1 (Router -> TopK -> Routed
+                    // Up/Down) executes independently alongside Branch 2 (SharedUp -> ReLU² ->
+                    // SharedDown) on disjoint scratch buffers across all 188 Blackwell SMs.
+                    enc.parallel_branch_begin()?;
+                }
+                self.ops.linear_bf16(
+                    enc,
+                    norm_bf16,
+                    router.gate_w_bf16.view(),
+                    logits_bf16,
+                    t,
+                    d,
+                    e,
+                )?;
+                enc.barrier()?;
                 self.ops.router.sigmoid_bias_topk_bf16(
                     enc,
                     logits_bf16,
@@ -464,65 +584,71 @@ impl<B: Backend> NemotronEngine<B> {
                     topk_w,
                     rp,
                 )?;
-                if has_shared {
-                    let sh_inter = self.scratch.moe_shared_inter_bf16.slice(0, t * i_sh * 2)?;
-                    self.ops
-                        .relu2_moe
-                        .relu2_bf16(enc, sh_inter, sh_inter, t * i_sh)?;
-                }
                 enc.barrier()?;
-
-                if has_shared && self.weights.supports_split_moe_small() {
-                    let sh_inter = self.scratch.moe_shared_inter_bf16.slice(0, t * i_sh * 2)?;
-                    let sh_out = self.scratch.moe_shared_out_bf16.slice(0, t * d * 2)?;
+                if self.weights.supports_split_moe_small() {
                     self.weights.moe_routed_up_small_bf16(
                         enc, &self.ops, slot, norm_bf16, topk_idx, inter_bf16, t,
                     )?;
-                    self.weights.linear_bf16(
-                        enc,
-                        &self.ops,
-                        NemotronLinearTag::MoeSharedDown(slot),
-                        sh_inter,
-                        sh_out,
-                        t,
-                    )?;
                     enc.barrier()?;
-
                     self.weights.moe_routed_down_small_f32(
                         enc, &self.ops, slot, inter_bf16, topk_idx, topk_w, out_f32, t,
                     )?;
                 } else {
-                    if has_shared {
-                        let sh_inter = self.scratch.moe_shared_inter_bf16.slice(0, t * i_sh * 2)?;
-                        let sh_out = self.scratch.moe_shared_out_bf16.slice(0, t * d * 2)?;
-                        self.weights.linear_bf16(
-                            enc,
-                            &self.ops,
-                            NemotronLinearTag::MoeSharedDown(slot),
-                            sh_inter,
-                            sh_out,
-                            t,
-                        )?;
-                    }
                     self.weights.moe_routed_f32(
                         enc, &self.ops, slot, norm_bf16, topk_idx, topk_w, inter_bf16, out_f32,
                         None, t,
                     )?;
                 }
-                enc.barrier()?;
 
-                self.ops.relu2_moe.add3_f32_bf16_rmsnorm_bf16(
+                if has_shared {
+                    enc.parallel_branch_next()?;
+                    let sh_inter = self.scratch.moe_shared_inter_bf16.slice(0, t * i_sh * 2)?;
+                    let sh_out = self.scratch.moe_shared_out_bf16.slice(0, t * d * 2)?;
+                    let dense_preq = self
+                        .ops
+                        .is_cuda
+                        .then(|| self.scratch.dense_w4a4_preq_buf.view());
+                    self.weights.linear_preq_bf16(
+                        enc,
+                        &self.ops,
+                        NemotronLinearTag::MoeSharedUp(slot),
+                        norm_bf16,
+                        sh_inter,
+                        dense_preq,
+                        t,
+                    )?;
+                    enc.barrier()?;
+                    self.ops
+                        .relu2_moe
+                        .relu2_bf16(enc, sh_inter, sh_inter, t * i_sh)?;
+                    enc.barrier()?;
+                    self.weights.linear_preq_bf16(
+                        enc,
+                        &self.ops,
+                        NemotronLinearTag::MoeSharedDown(slot),
+                        sh_inter,
+                        sh_out,
+                        dense_preq,
+                        t,
+                    )?;
+                    enc.parallel_branch_join()?;
+                } else {
+                    enc.barrier()?;
+                }
+
+                let next_fp4 = self.ops.relu2_moe.add3_f32_bf16_rmsnorm_opt_fp4_bf16(
                     enc,
                     hidden_bf16,
                     out_f32,
                     sh_out_opt,
                     next_norm_w,
                     norm_bf16,
+                    want_next_fp4.then(|| self.scratch.norm_fp4_buf.view()),
                     t,
                     d,
                     eps,
                 )?;
-                return Ok(());
+                return Ok(next_fp4);
             }
 
             let fp = MoeFusedRouterParams {
@@ -620,33 +746,20 @@ impl<B: Backend> NemotronEngine<B> {
                 d,
                 eps,
             )?;
-            return Ok(());
+            return Ok(false);
         }
 
-        // Prefill path (T > 4): overlap router linear with shared_up, then direct BF16
-        // sigmoid_bias_topk_bf16 (zero bf16_to_f32 cast/barrier) with relu2(sh_inter).
-        self.ops.linear_bf16(
-            enc,
-            norm_bf16,
-            router.gate_w_bf16.view(),
-            logits_bf16,
-            t,
-            d,
-            e,
-        )?;
-        if has_shared {
-            let sh_inter = self.scratch.moe_shared_inter_bf16.slice(0, t * i_sh * 2)?;
-            self.weights.linear_bf16(
-                enc,
-                &self.ops,
-                NemotronLinearTag::MoeSharedUp(slot),
-                norm_bf16,
-                sh_inter,
-                t,
-            )?;
-        }
-        enc.barrier()?;
-
+        // Batched decode (`5 <= T <= 16`) & Prefill (`T > 16`) concurrent Fork/Join DAG:
+        //   - Branch 1 (Routed MoE): Router -> TopK -> Grouped W4A4 MoE consuming shared read-only
+        //     `norm_fp4_buf` (skipping redundant `nvfp4_quant_rows_bf16`!)
+        //   - Branch 2 (Shared Expert): `SharedUp+ReLU²` consuming shared read-only `norm_fp4_buf`
+        //     (skipping `quant_rows` + `relu2_bf16`!) -> `SharedDown` using disjoint
+        //     `dense_w4a4_preq_buf`.
+        let dense_preq = self
+            .ops
+            .is_cuda
+            .then(|| self.scratch.dense_w4a4_preq_buf.view());
+        let norm_fp4_ready = norm_fp4_valid.then(|| self.scratch.norm_fp4_buf.view());
         let rp = MoeSigmoidRouterParams {
             num_tokens: t as u32,
             num_experts: e as u32,
@@ -661,6 +774,30 @@ impl<B: Backend> NemotronEngine<B> {
             pad1: 0,
             pad2: 0,
         };
+        let grouped = if t >= 2 {
+            Some((
+                self.scratch.moe_tiles_buf.view(),
+                self.scratch.moe_tile_count_buf.view(),
+                self.scratch.moe_partial_out_f32.view(),
+            ))
+        } else {
+            None
+        };
+        let preq_buf = (t >= 5 && self.ops.is_cuda).then(|| self.scratch.moe_w4a4_preq_buf.view());
+
+        if has_shared {
+            enc.parallel_branch_begin()?;
+        }
+        self.ops.linear_bf16(
+            enc,
+            norm_bf16,
+            router.gate_w_bf16.view(),
+            logits_bf16,
+            t,
+            d,
+            e,
+        )?;
+        enc.barrier()?;
         self.ops.router.sigmoid_bias_topk_bf16(
             enc,
             logits_bf16,
@@ -672,53 +809,71 @@ impl<B: Backend> NemotronEngine<B> {
             topk_w,
             rp,
         )?;
-        if has_shared {
-            let sh_inter = self.scratch.moe_shared_inter_bf16.slice(0, t * i_sh * 2)?;
-            self.ops
-                .relu2_moe
-                .relu2_bf16(enc, sh_inter, sh_inter, t * i_sh)?;
-        }
         enc.barrier()?;
+        self.weights.moe_routed_w4a4_preq_a_f32(
+            enc,
+            &self.ops,
+            slot,
+            norm_bf16,
+            topk_idx,
+            topk_w,
+            inter_bf16,
+            out_f32,
+            grouped,
+            preq_buf,
+            norm_fp4_ready,
+            t,
+        )?;
 
         if has_shared {
+            enc.parallel_branch_next()?;
             let sh_inter = self.scratch.moe_shared_inter_bf16.slice(0, t * i_sh * 2)?;
             let sh_out = self.scratch.moe_shared_out_bf16.slice(0, t * d * 2)?;
-            self.weights.linear_bf16(
+            let sh_up_preq = norm_fp4_ready.or(dense_preq);
+            let fused_relu2 = self.weights.linear_preq_opt_bf16(
+                enc,
+                &self.ops,
+                NemotronLinearTag::MoeSharedUp(slot),
+                norm_bf16,
+                sh_inter,
+                sh_up_preq,
+                norm_fp4_ready.is_some(),
+                true,
+                t,
+            )?;
+            enc.barrier()?;
+            if !fused_relu2 {
+                self.ops
+                    .relu2_moe
+                    .relu2_bf16(enc, sh_inter, sh_inter, t * i_sh)?;
+                enc.barrier()?;
+            }
+            self.weights.linear_preq_bf16(
                 enc,
                 &self.ops,
                 NemotronLinearTag::MoeSharedDown(slot),
                 sh_inter,
                 sh_out,
+                dense_preq,
                 t,
             )?;
+            enc.parallel_branch_join()?;
+        } else {
+            enc.barrier()?;
         }
 
-        let grouped = if t >= 2 {
-            Some((
-                self.scratch.moe_tiles_buf.view(),
-                self.scratch.moe_tile_count_buf.view(),
-                self.scratch.moe_partial_out_f32.view(),
-            ))
-        } else {
-            None
-        };
-        self.weights.moe_routed_f32(
-            enc, &self.ops, slot, norm_bf16, topk_idx, topk_w, inter_bf16, out_f32, grouped, t,
-        )?;
-        enc.barrier()?;
-
-        self.ops.relu2_moe.add3_f32_bf16_rmsnorm_bf16(
+        Ok(self.ops.relu2_moe.add3_f32_bf16_rmsnorm_opt_fp4_bf16(
             enc,
             hidden_bf16,
             out_f32,
             sh_out_opt,
             next_norm_w,
             norm_bf16,
+            want_next_fp4.then(|| self.scratch.norm_fp4_buf.view()),
             t,
             d,
             eps,
-        )?;
-        Ok(())
+        )?)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -773,12 +928,17 @@ impl<B: Backend> NemotronEngine<B> {
         enc.barrier()?;
 
         // 3. Output projection [T, D]
-        self.weights.linear_bf16(
+        let dense_preq = self
+            .ops
+            .is_cuda
+            .then(|| self.scratch.dense_w4a4_preq_buf.view());
+        self.weights.linear_preq_bf16(
             enc,
             &self.ops,
             NemotronLinearTag::AttnO(slot),
             o,
             delta_bf16,
+            dense_preq,
             t,
         )
     }
@@ -802,11 +962,16 @@ impl<B: Backend> NemotronEngine<B> {
         let kv_len = start_pos + t;
         let scale = 1.0 / (hd as f32).sqrt();
 
-        let num_splits = if t == 1 && kv_len >= SPLIT_KV_MIN_LEN {
+        let split_min = if self.ops.is_cuda() {
+            32
+        } else {
+            SPLIT_KV_MIN_LEN
+        };
+        let num_splits = if t == 1 && kv_len >= split_min {
             if self.ops.is_cuda() {
                 // Fixed Split-KV partition count on CUDA keeps the `GraphCache` grid signature
-                // 100% invariant from `kv_len = 256` to `32,768` (empty splits early-exit in O(1)),
-                // avoiding `cuGraphInstantiate` stalls every 128 tokens.
+                // 100% invariant from `kv_len = 32` to `32,768` (empty splits early-exit in O(1)),
+                // avoiding `cuGraphInstantiate` stalls while filling all 188 Blackwell SMs.
                 16u32.min(MAX_KV_SPLITS as u32)
             } else {
                 kv_len.div_ceil(128).clamp(2, MAX_KV_SPLITS) as u32
@@ -853,14 +1018,22 @@ impl<B: Backend> NemotronEngine<B> {
                     app_p,
                 )?;
                 enc.barrier()?;
-                if t == 1 && kv_len >= SPLIT_KV_MIN_LEN {
+                if t == 1 && kv_len >= split_min {
+                    let split_o = self
+                        .scratch
+                        .attn_split_o_f32
+                        .slice(0, hq * MAX_KV_SPLITS * hd * 4)?;
+                    let split_lse = self
+                        .scratch
+                        .attn_split_lse_f32
+                        .slice(0, hq * MAX_KV_SPLITS * 2 * 4)?;
                     self.ops.nope_attn.gqa_decode_splitkv_bf16(
                         enc,
                         q,
                         k_cache.view(),
                         v_cache.view(),
-                        self.scratch.attn_split_o_f32.view(),
-                        self.scratch.attn_split_lse_f32.view(),
+                        split_o,
+                        split_lse,
                         o,
                         attn_p,
                     )?;
@@ -916,7 +1089,15 @@ impl<B: Backend> NemotronEngine<B> {
                 )?;
                 self.ops.kv_rot.hadamard_rot_bf16(enc, q, q, had_p)?;
                 enc.barrier()?;
-                if t == 1 && kv_len >= SPLIT_KV_MIN_LEN {
+                if t == 1 && kv_len >= split_min {
+                    let split_o = self
+                        .scratch
+                        .attn_split_o_f32
+                        .slice(0, hq * MAX_KV_SPLITS * hd * 4)?;
+                    let split_lse = self
+                        .scratch
+                        .attn_split_lse_f32
+                        .slice(0, hq * MAX_KV_SPLITS * 2 * 4)?;
                     self.ops.nope_attn.gqa_decode_splitkv_rotq4_bf16(
                         enc,
                         q,
@@ -924,8 +1105,8 @@ impl<B: Backend> NemotronEngine<B> {
                         k_meta.view(),
                         v_packed.view(),
                         v_meta.view(),
-                        self.scratch.attn_split_o_f32.view(),
-                        self.scratch.attn_split_lse_f32.view(),
+                        split_o,
+                        split_lse,
                         o,
                         attn_p,
                     )?;
@@ -959,23 +1140,29 @@ impl<B: Backend> NemotronEngine<B> {
     ) -> Result<()> {
         let inter = self.cfg.intermediate_size;
         let h = self.scratch.mlp_inter_bf16.slice(0, t * inter * 2)?;
-        self.weights.linear_bf16(
+        let dense_preq = self
+            .ops
+            .is_cuda
+            .then(|| self.scratch.dense_w4a4_preq_buf.view());
+        self.weights.linear_preq_bf16(
             enc,
             &self.ops,
             NemotronLinearTag::MlpUp(slot),
             norm_bf16,
             h,
+            dense_preq,
             t,
         )?;
         enc.barrier()?;
         self.ops.relu2_moe.relu2_bf16(enc, h, h, t * inter)?;
         enc.barrier()?;
-        self.weights.linear_bf16(
+        self.weights.linear_preq_bf16(
             enc,
             &self.ops,
             NemotronLinearTag::MlpDown(slot),
             h,
             delta_bf16,
+            dense_preq,
             t,
         )
     }

@@ -1064,6 +1064,7 @@ pub(crate) fn encode_final_head<B: Backend>(
     total_visits: usize,
     logits_bf16_buf: &B::Buffer,
     logits_buf: &B::Buffer,
+    greedy_argmax: Option<(&B::Buffer, &B::Buffer, &B::Buffer)>,
     t_len: usize,
     last_logits_only: bool,
 ) -> Result<()> {
@@ -1137,6 +1138,25 @@ pub(crate) fn encode_final_head<B: Backend>(
         hq_bf16.view()
     };
     let _ = logits_bf16_buf;
+    // Zero-copy T=1 greedy GPU argmax (`clade:DES-541` #I7): `cap * tanh(x / cap)` is strictly
+    // monotonic for `cap > 0`, so `argmax(softcap(W @ h)) == argmax(W @ h)`. Eliminates 800 KiB
+    // VRAM write + PCIe D2H copy + softcap launch + 200K CPU scan per decoded token.
+    if logit_rows == 1
+        && let Some((p_vals, p_idxs, out_idx)) = greedy_argmax
+        && let (Some(qops), Some(unembed)) = (kernels.quant_ops(), weights.unembed_view())
+    {
+        qops.lm_head_argmax_bf16(
+            batch,
+            lm_in_view,
+            unembed,
+            p_vals.view(),
+            p_idxs.view(),
+            out_idx.view(),
+            eff_vocab as u32,
+            d as u32,
+        )?;
+        return Ok(());
+    }
     weights.lm_head_f32(batch, kernels, lm_in_view, logits_buf.view(), logit_rows)?;
     if tc.final_logit_softcapping > 0.0 {
         batch.barrier()?;

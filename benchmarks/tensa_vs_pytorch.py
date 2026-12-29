@@ -230,6 +230,16 @@ def bench_pytorch_device(device_tag: str, device: torch.device) -> dict[str, Any
             1536,
             5,
         ),
+        (
+            "transformer_4l_s1024_d512",
+            "Long-Seq Causal Transformer 4L (B=2, S=1024, D=512, AdamW)",
+            2,
+            1024,
+            512,
+            8,
+            1536,
+            5,
+        ),
     ]:
         blocks = nn.ModuleList([CausalTransformerBlock(d, h, mlp) for _ in range(4)]).to(device)
         opt = torch.optim.AdamW(blocks.parameters(), lr=1e-3, weight_decay=0.01)
@@ -412,30 +422,47 @@ def main() -> None:
     parser.add_argument("--tensa-json", type=Path, required=True)
     parser.add_argument("--tensa-bin", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--gpu-only", action="store_true")
     args = parser.parse_args()
 
     tensa_data = json.loads(args.tensa_json.read_text(encoding="utf-8"))
 
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
     # Measure cold-start time-to-first-gradient-step (process spawn -> first backward finished)
     tensa_cold_ms = measure_cold_start([str(args.tensa_bin), "--cold-start-probe"])
     py_probe = (
-        "import torch; dev=torch.device('mps' if torch.backends.mps.is_available() else 'cpu');"
+        "import torch; dev=torch.device('cuda' if torch.cuda.is_available() else "
+        "('mps' if torch.backends.mps.is_available() else 'cpu'));"
         "x=torch.randn(32,64,device=dev,requires_grad=True);"
         "w=torch.randn(64,64,device=dev,requires_grad=True);"
         "(x@w).pow(2).mean().backward();"
-        "(torch.mps.synchronize() if dev.type=='mps' else None)"
+        "(torch.cuda.synchronize() if dev.type=='cuda' else "
+        "(torch.mps.synchronize() if dev.type=='mps' else None))"
     )
     pytorch_cold_ms = measure_cold_start([sys.executable, "-c", py_probe])
 
-    pt_devices = [bench_pytorch_device("cpu", torch.device("cpu"))]
-    if torch.backends.mps.is_available():
+    pt_devices = []
+    if not args.gpu_only:
+        pt_devices.append(bench_pytorch_device("cpu", torch.device("cpu")))
+    if torch.cuda.is_available():
+        pt_devices.append(bench_pytorch_device("cuda", torch.device("cuda")))
+    elif torch.backends.mps.is_available():
         pt_devices.append(bench_pytorch_device("metal", torch.device("mps")))
+
+    hw_desc = (
+        torch.cuda.get_device_name(0)
+        if torch.cuda.is_available()
+        else "Apple M5 Pro (64 GB Unified Memory)"
+    )
 
     report = {
         "hardware": {
             "platform": platform.platform(),
             "machine": platform.machine(),
-            "cpu": "Apple M5 Pro (64 GB Unified Memory)",
+            "cpu": hw_desc,
             "pytorchVersion": torch.__version__,
             "tensaVersion": tensa_data["version"],
         },

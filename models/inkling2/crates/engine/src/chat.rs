@@ -841,6 +841,10 @@ impl<B: Backend> Inkling2ChatModel<B> {
                 cur_taps = step.next_taps;
             }
         } else {
+            let use_gpu_greedy = opts.temperature <= 1e-5
+                && (opts.repetition_penalty - 1.0).abs() <= 1e-6
+                && self.model.supports_greedy_gpu_argmax();
+            let mut prefetched_next_id: Option<u32> = None;
             for _step in 0..max_gen {
                 if cancel.load(Ordering::Acquire) {
                     self.prefix_cache = None;
@@ -848,8 +852,11 @@ impl<B: Backend> Inkling2ChatModel<B> {
                     return Err(Inkling2Error::Cancelled);
                 }
 
-                let next_id =
-                    sample_next_token(&mut last_logits, &generated_ids, opts, &mut rng_state);
+                let next_id = if let Some(tok) = prefetched_next_id.take() {
+                    tok
+                } else {
+                    sample_next_token(&mut last_logits, &generated_ids, opts, &mut rng_state)
+                };
 
                 if self.eos_token_ids.contains(&next_id) {
                     finish_reason = FinishReason::Stop;
@@ -947,18 +954,32 @@ impl<B: Backend> Inkling2ChatModel<B> {
                     finish_reason = FinishReason::Length;
                     break;
                 }
-                let out =
-                    match self
+                if use_gpu_greedy {
+                    let tok = match self
                         .model
-                        .forward_tokens_last_logits(&[next_id], &mut self.cache, false)
+                        .forward_token_greedy_argmax(next_id, &mut self.cache)
                     {
+                        Ok(tok) => tok,
+                        Err(err) => {
+                            self.prefix_cache = None;
+                            return Err(err);
+                        }
+                    };
+                    prefetched_next_id = Some(tok);
+                } else {
+                    let out = match self.model.forward_tokens_last_logits(
+                        &[next_id],
+                        &mut self.cache,
+                        false,
+                    ) {
                         Ok(out) => out,
                         Err(err) => {
                             self.prefix_cache = None;
                             return Err(err);
                         }
                     };
-                last_logits = out.logits;
+                    last_logits = out.logits;
+                }
             }
         }
 

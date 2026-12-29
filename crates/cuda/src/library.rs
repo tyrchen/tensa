@@ -9,6 +9,8 @@ use tensa_core::{BackendError, CudaSourceBundle, Result};
 fn arch_tag(major: i32, minor: i32) -> String {
     if (major, minor) == (9, 0) {
         "sm90a".to_owned()
+    } else if (major, minor) == (12, 0) {
+        "sm120a".to_owned()
     } else {
         format!("sm{major}{minor}")
     }
@@ -159,11 +161,14 @@ mod tests {
         let k1 = ptx_cache_key("vision_train", "extern \"C\" __global__ void f() {}", 9, 0);
         let k2 = ptx_cache_key("vision_train", "extern \"C\" __global__ void f() {}", 9, 0);
         let k_arch = ptx_cache_key("vision_train", "extern \"C\" __global__ void f() {}", 8, 9);
+        let k_sm120 = ptx_cache_key("vision_train", "extern \"C\" __global__ void f() {}", 12, 0);
         let k_src = ptx_cache_key("vision_train", "extern \"C\" __global__ void g() {}", 9, 0);
         assert_eq!(k1, k2);
         assert_ne!(k1, k_arch);
+        assert_ne!(k1, k_sm120);
         assert_ne!(k1, k_src);
         assert!(k1.starts_with("vision_train_sm90a_"));
+        assert!(k_sm120.starts_with("vision_train_sm120a_"));
         assert!(k_arch.starts_with("vision_train_sm89_"));
         assert!(k1.ends_with(".ptx"));
     }

@@ -22,6 +22,7 @@ enum Nvfp4OrBf16<B: Backend> {
         packed: B::Buffer,
         scales: B::Buffer,
         outer_scale: f32,
+        input_scale: f32,
         out_dim: usize,
         in_dim: usize,
     },
@@ -30,6 +31,16 @@ enum Nvfp4OrBf16<B: Backend> {
         out_dim: usize,
         in_dim: usize,
     },
+}
+
+fn load_opt_input_scale(repo: &SafetensorsRepo, prefix: &str) -> Result<f32> {
+    let name = format!("{prefix}.input_scale");
+    if repo.contains(&name) {
+        let s = load_scalar_f32(repo, &name)?;
+        Ok(if s.is_finite() && s > 0.0 { s } else { 1.0 })
+    } else {
+        Ok(1.0)
+    }
 }
 
 impl<B: Backend> Nvfp4OrBf16<B> {
@@ -49,10 +60,12 @@ impl<B: Backend> Nvfp4OrBf16<B> {
                 out_dim * (in_dim / 16),
             )?;
             let outer_scale = load_scalar_f32(repo, &sc2_name)?;
+            let input_scale = load_opt_input_scale(repo, prefix)?;
             Ok(Self::Nvfp4 {
                 packed: dev.device_buffer_from_slice(&pk)?,
                 scales: dev.device_buffer_from_slice(&sc)?,
                 outer_scale,
+                input_scale,
                 out_dim,
                 in_dim,
             })
@@ -71,39 +84,58 @@ impl<B: Backend> Nvfp4OrBf16<B> {
         ops: &NemotronOps<B>,
         x_bf16: B::View<'_>,
         out_bf16: B::View<'_>,
+        preq_buf: Option<B::View<'_>>,
         m: usize,
     ) -> Result<()> {
+        let _ = self.linear_opt_bf16(enc, ops, x_bf16, out_bf16, preq_buf, false, false, m)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn linear_opt_bf16(
+        &self,
+        enc: &mut B::Batch,
+        ops: &NemotronOps<B>,
+        x_bf16: B::View<'_>,
+        out_bf16: B::View<'_>,
+        preq_buf: Option<B::View<'_>>,
+        preq_ready: bool,
+        apply_relu2: bool,
+        m: usize,
+    ) -> Result<bool> {
         match self {
             Self::Nvfp4 {
                 packed,
                 scales,
                 outer_scale,
+                input_scale,
                 out_dim,
                 in_dim,
-            } => {
-                ops.nvfp.linear_nvfp4(
-                    enc,
-                    x_bf16,
-                    Nvfp4View {
-                        packed: packed.view(),
-                        scales: scales.view(),
-                        outer_scale: *outer_scale,
-                        out_dim: *out_dim,
-                        in_dim: *in_dim,
-                    },
-                    out_bf16,
-                    m,
-                    false,
-                )?;
-                Ok(())
-            }
+            } => Ok(ops.nvfp.linear_nvfp4_w4a4_preq_ext(
+                enc,
+                x_bf16,
+                Nvfp4View {
+                    packed: packed.view(),
+                    scales: scales.view(),
+                    outer_scale: *outer_scale,
+                    out_dim: *out_dim,
+                    in_dim: *in_dim,
+                },
+                *input_scale,
+                out_bf16,
+                preq_buf,
+                preq_ready,
+                apply_relu2,
+                m,
+                false,
+            )?),
             Self::Bf16 {
                 buf,
                 out_dim,
                 in_dim,
             } => {
                 ops.linear_bf16(enc, x_bf16, buf.view(), out_bf16, m, *in_dim, *out_dim)?;
-                Ok(())
+                Ok(false)
             }
         }
     }
@@ -121,9 +153,11 @@ struct Nvfp4StackedExperts<B: Backend> {
     w1: B::Buffer,
     ws1: B::Buffer,
     amax1: B::Buffer,
+    in_scale1: B::Buffer,
     w2: B::Buffer,
     ws2: B::Buffer,
     amax2: B::Buffer,
+    in_scale2: B::Buffer,
     shared_up: Option<Nvfp4OrBf16<B>>,
     shared_down: Option<Nvfp4OrBf16<B>>,
 }
@@ -232,46 +266,104 @@ impl<B: Backend> Nvfp4ModelOptWeights<B> {
                 }
                 LayerSlot::Moe { global, .. } => {
                     let pfx = format!("backbone.layers.{}.mixer", global.0);
-                    let mut w1_all = Vec::with_capacity(e_cnt * inter * (d / 2));
-                    let mut ws1_all = Vec::with_capacity(e_cnt * inter * (d / 16));
-                    let mut amax1_all = Vec::with_capacity(e_cnt * 4);
-                    let mut w2_all = Vec::with_capacity(e_cnt * d * (inter / 2));
-                    let mut ws2_all = Vec::with_capacity(e_cnt * d * (inter / 16));
-                    let mut amax2_all = Vec::with_capacity(e_cnt * 4);
+                    let w1_stride = inter * (d / 2);
+                    let ws1_stride = inter * (d / 16);
+                    let w2_stride = d * (inter / 2);
+                    let ws2_stride = d * (inter / 16);
+                    let mut w1_all = vec![0u8; e_cnt * w1_stride];
+                    let mut ws1_all = vec![0u8; e_cnt * ws1_stride];
+                    let mut amax1_all = vec![0u8; e_cnt * 4];
+                    let mut in_scale1_all = vec![0u8; e_cnt * 4];
+                    let mut w2_all = vec![0u8; e_cnt * w2_stride];
+                    let mut ws2_all = vec![0u8; e_cnt * ws2_stride];
+                    let mut amax2_all = vec![0u8; e_cnt * 4];
+                    let mut in_scale2_all = vec![0u8; e_cnt * 4];
 
-                    for ei in 0..e_cnt {
-                        let up_p = format!("{pfx}.experts.{ei}.up_proj");
-                        w1_all.extend_from_slice(&load_u8_bytes(
-                            repo,
-                            &format!("{up_p}.weight"),
-                            inter * (d / 2),
-                        )?);
-                        ws1_all.extend_from_slice(&load_u8_bytes(
-                            repo,
-                            &format!("{up_p}.weight_scale"),
-                            inter * (d / 16),
-                        )?);
-                        amax1_all.extend_from_slice(
-                            &load_scalar_f32(repo, &format!("{up_p}.weight_scale_2"))?
-                                .to_le_bytes(),
-                        );
+                    let workers = std::thread::available_parallelism()
+                        .map_or(4, std::num::NonZeroUsize::get)
+                        .clamp(1, 8)
+                        .min(e_cnt.max(1));
+                    let experts_per_worker = e_cnt.div_ceil(workers);
+                    let load_res: Result<()> = std::thread::scope(|s| {
+                        let mut handles = Vec::with_capacity(workers);
+                        let pfx_ref = pfx.as_str();
+                        let w1_chunks = w1_all.chunks_mut(experts_per_worker * w1_stride);
+                        let ws1_chunks = ws1_all.chunks_mut(experts_per_worker * ws1_stride);
+                        let am1_chunks = amax1_all.chunks_mut(experts_per_worker * 4);
+                        let is1_chunks = in_scale1_all.chunks_mut(experts_per_worker * 4);
+                        let w2_chunks = w2_all.chunks_mut(experts_per_worker * w2_stride);
+                        let ws2_chunks = ws2_all.chunks_mut(experts_per_worker * ws2_stride);
+                        let am2_chunks = amax2_all.chunks_mut(experts_per_worker * 4);
+                        let is2_chunks = in_scale2_all.chunks_mut(experts_per_worker * 4);
+                        for (wi, (((((((w1c, ws1c), am1c), is1c), w2c), ws2c), am2c), is2c)) in
+                            w1_chunks
+                                .zip(ws1_chunks)
+                                .zip(am1_chunks)
+                                .zip(is1_chunks)
+                                .zip(w2_chunks)
+                                .zip(ws2_chunks)
+                                .zip(am2_chunks)
+                                .zip(is2_chunks)
+                                .enumerate()
+                        {
+                            let e_start = wi * experts_per_worker;
+                            let e_end = (e_start + experts_per_worker).min(e_cnt);
+                            handles.push(s.spawn(move || -> Result<()> {
+                                for (local_i, ei) in (e_start..e_end).enumerate() {
+                                    let up_p = format!("{pfx_ref}.experts.{ei}.up_proj");
+                                    let w1 =
+                                        load_u8_bytes(repo, &format!("{up_p}.weight"), w1_stride)?;
+                                    w1c[local_i * w1_stride..(local_i + 1) * w1_stride]
+                                        .copy_from_slice(&w1);
+                                    let ws1 = load_u8_bytes(
+                                        repo,
+                                        &format!("{up_p}.weight_scale"),
+                                        ws1_stride,
+                                    )?;
+                                    ws1c[local_i * ws1_stride..(local_i + 1) * ws1_stride]
+                                        .copy_from_slice(&ws1);
+                                    let a1 =
+                                        load_scalar_f32(repo, &format!("{up_p}.weight_scale_2"))?
+                                            .to_le_bytes();
+                                    am1c[local_i * 4..(local_i + 1) * 4].copy_from_slice(&a1);
+                                    let i1 = load_opt_input_scale(repo, &up_p)?.to_le_bytes();
+                                    is1c[local_i * 4..(local_i + 1) * 4].copy_from_slice(&i1);
 
-                        let dn_p = format!("{pfx}.experts.{ei}.down_proj");
-                        w2_all.extend_from_slice(&load_u8_bytes(
-                            repo,
-                            &format!("{dn_p}.weight"),
-                            d * (inter / 2),
-                        )?);
-                        ws2_all.extend_from_slice(&load_u8_bytes(
-                            repo,
-                            &format!("{dn_p}.weight_scale"),
-                            d * (inter / 16),
-                        )?);
-                        amax2_all.extend_from_slice(
-                            &load_scalar_f32(repo, &format!("{dn_p}.weight_scale_2"))?
-                                .to_le_bytes(),
-                        );
-                    }
+                                    let dn_p = format!("{pfx_ref}.experts.{ei}.down_proj");
+                                    let w2 =
+                                        load_u8_bytes(repo, &format!("{dn_p}.weight"), w2_stride)?;
+                                    w2c[local_i * w2_stride..(local_i + 1) * w2_stride]
+                                        .copy_from_slice(&w2);
+                                    let ws2 = load_u8_bytes(
+                                        repo,
+                                        &format!("{dn_p}.weight_scale"),
+                                        ws2_stride,
+                                    )?;
+                                    ws2c[local_i * ws2_stride..(local_i + 1) * ws2_stride]
+                                        .copy_from_slice(&ws2);
+                                    let a2 =
+                                        load_scalar_f32(repo, &format!("{dn_p}.weight_scale_2"))?
+                                            .to_le_bytes();
+                                    am2c[local_i * 4..(local_i + 1) * 4].copy_from_slice(&a2);
+                                    let i2 = load_opt_input_scale(repo, &dn_p)?.to_le_bytes();
+                                    is2c[local_i * 4..(local_i + 1) * 4].copy_from_slice(&i2);
+                                }
+                                Ok(())
+                            }));
+                        }
+                        for h in handles {
+                            match h.join() {
+                                Ok(r) => r?,
+                                Err(_) => {
+                                    return Err(NemotronError::Weights(
+                                        "parallel NVFP4 MoE loader thread panicked".to_owned(),
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(())
+                    });
+                    load_res?;
 
                     let (shared_up, shared_down) = if cfg.n_shared_experts == 1 {
                         let i_sh = cfg.moe_shared_expert_intermediate_size;
@@ -299,9 +391,11 @@ impl<B: Backend> Nvfp4ModelOptWeights<B> {
                         w1: dev.device_buffer_from_slice(&w1_all)?,
                         ws1: dev.device_buffer_from_slice(&ws1_all)?,
                         amax1: dev.device_buffer_from_slice(&amax1_all)?,
+                        in_scale1: dev.device_buffer_from_slice(&in_scale1_all)?,
                         w2: dev.device_buffer_from_slice(&w2_all)?,
                         ws2: dev.device_buffer_from_slice(&ws2_all)?,
                         amax2: dev.device_buffer_from_slice(&amax2_all)?,
+                        in_scale2: dev.device_buffer_from_slice(&in_scale2_all)?,
                         shared_up,
                         shared_down,
                     });
@@ -340,9 +434,11 @@ impl<B: Backend> Nvfp4ModelOptWeights<B> {
             bytes += (m.w1.len_bytes()
                 + m.ws1.len_bytes()
                 + m.amax1.len_bytes()
+                + m.in_scale1.len_bytes()
                 + m.w2.len_bytes()
                 + m.ws2.len_bytes()
-                + m.amax2.len_bytes()) as u64
+                + m.amax2.len_bytes()
+                + m.in_scale2.len_bytes()) as u64
                 + m.shared_up.as_ref().map_or(0, Nvfp4OrBf16::memory_bytes)
                 + m.shared_down.as_ref().map_or(0, Nvfp4OrBf16::memory_bytes);
         }
@@ -419,7 +515,65 @@ impl<B: Backend> NemotronWeightBackend<B> for Nvfp4ModelOptWeights<B> {
         .ok_or_else(|| {
             NemotronError::InvalidArgument(format!("missing linear weight for {tag:?}"))
         })?;
-        w.linear_bf16(enc, ops, x_bf16, out_bf16, m)
+        w.linear_bf16(enc, ops, x_bf16, out_bf16, None, m)
+    }
+
+    fn linear_preq_bf16(
+        &self,
+        enc: &mut B::Batch,
+        ops: &NemotronOps<B>,
+        tag: NemotronLinearTag,
+        x_bf16: B::View<'_>,
+        out_bf16: B::View<'_>,
+        preq_buf: Option<B::View<'_>>,
+        m: usize,
+    ) -> Result<()> {
+        let _ =
+            self.linear_preq_opt_bf16(enc, ops, tag, x_bf16, out_bf16, preq_buf, false, false, m)?;
+        Ok(())
+    }
+
+    fn linear_preq_opt_bf16(
+        &self,
+        enc: &mut B::Batch,
+        ops: &NemotronOps<B>,
+        tag: NemotronLinearTag,
+        x_bf16: B::View<'_>,
+        out_bf16: B::View<'_>,
+        preq_buf: Option<B::View<'_>>,
+        preq_ready: bool,
+        apply_relu2: bool,
+        m: usize,
+    ) -> Result<bool> {
+        let w = match tag {
+            NemotronLinearTag::MambaIn(s) => self.mamba_in.get(s.0),
+            NemotronLinearTag::MambaOut(s) => self.mamba_out.get(s.0),
+            NemotronLinearTag::AttnQ(s) => self.attn_q.get(s.0),
+            NemotronLinearTag::AttnK(s) => self.attn_k.get(s.0),
+            NemotronLinearTag::AttnV(s) => self.attn_v.get(s.0),
+            NemotronLinearTag::AttnO(s) => self.attn_o.get(s.0),
+            NemotronLinearTag::MoeSharedUp(s) => {
+                self.moe.get(s.0).and_then(|e| e.shared_up.as_ref())
+            }
+            NemotronLinearTag::MoeSharedDown(s) => {
+                self.moe.get(s.0).and_then(|e| e.shared_down.as_ref())
+            }
+            NemotronLinearTag::MlpUp(s) => self.mlp_up.get(s.0),
+            NemotronLinearTag::MlpDown(s) => self.mlp_down.get(s.0),
+        }
+        .ok_or_else(|| {
+            NemotronError::InvalidArgument(format!("missing linear weight for {tag:?}"))
+        })?;
+        w.linear_opt_bf16(
+            enc,
+            ops,
+            x_bf16,
+            out_bf16,
+            preq_buf,
+            preq_ready,
+            apply_relu2,
+            m,
+        )
     }
 
     fn moe_routed_f32(
@@ -433,6 +587,66 @@ impl<B: Backend> NemotronWeightBackend<B> for Nvfp4ModelOptWeights<B> {
         inter_bf16: B::View<'_>,
         out_f32: B::View<'_>,
         grouped_scratch: Option<(B::View<'_>, B::View<'_>, B::View<'_>)>,
+        num_tokens: usize,
+    ) -> Result<()> {
+        self.moe_routed_w4a4_preq_f32(
+            enc,
+            ops,
+            slot,
+            x_bf16,
+            topk_idx_u32,
+            topk_w_f32,
+            inter_bf16,
+            out_f32,
+            grouped_scratch,
+            None,
+            num_tokens,
+        )
+    }
+
+    fn moe_routed_w4a4_preq_f32(
+        &self,
+        enc: &mut B::Batch,
+        ops: &NemotronOps<B>,
+        slot: MoeSlotIdx,
+        x_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        inter_bf16: B::View<'_>,
+        out_f32: B::View<'_>,
+        grouped_scratch: Option<(B::View<'_>, B::View<'_>, B::View<'_>)>,
+        preq_buf: Option<B::View<'_>>,
+        num_tokens: usize,
+    ) -> Result<()> {
+        self.moe_routed_w4a4_preq_a_f32(
+            enc,
+            ops,
+            slot,
+            x_bf16,
+            topk_idx_u32,
+            topk_w_f32,
+            inter_bf16,
+            out_f32,
+            grouped_scratch,
+            preq_buf,
+            None,
+            num_tokens,
+        )
+    }
+
+    fn moe_routed_w4a4_preq_a_f32(
+        &self,
+        enc: &mut B::Batch,
+        ops: &NemotronOps<B>,
+        slot: MoeSlotIdx,
+        x_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        inter_bf16: B::View<'_>,
+        out_f32: B::View<'_>,
+        grouped_scratch: Option<(B::View<'_>, B::View<'_>, B::View<'_>)>,
+        preq_buf: Option<B::View<'_>>,
+        x_preq_ready: Option<B::View<'_>>,
         num_tokens: usize,
     ) -> Result<()> {
         let m = self
@@ -449,7 +663,7 @@ impl<B: Backend> NemotronWeightBackend<B> for Nvfp4ModelOptWeights<B> {
             outer_denom: 1.0,
             pad0: 0,
         };
-        ops.relu2_moe.nvfp4_moe_relu2_forward_f32(
+        ops.relu2_moe.nvfp4_moe_relu2_forward_w4a4_preq_a_f32(
             enc,
             &ops.nvfp,
             x_bf16,
@@ -459,11 +673,14 @@ impl<B: Backend> NemotronWeightBackend<B> for Nvfp4ModelOptWeights<B> {
             m.w2.view(),
             m.ws2.view(),
             m.amax2.view(),
+            Some((m.in_scale1.view(), m.in_scale2.view())),
             topk_idx_u32,
             topk_w_f32,
             inter_bf16,
             out_f32,
             grouped_scratch,
+            preq_buf,
+            x_preq_ready,
             p,
         )?;
         Ok(())
@@ -478,7 +695,7 @@ impl<B: Backend> NemotronWeightBackend<B> for Nvfp4ModelOptWeights<B> {
         m: usize,
     ) -> Result<()> {
         if let Some(ref head) = self.lm_head {
-            head.linear_bf16(enc, ops, x_bf16, logits_bf16, m)
+            head.linear_bf16(enc, ops, x_bf16, logits_bf16, None, m)
         } else {
             ops.linear_bf16(
                 enc,

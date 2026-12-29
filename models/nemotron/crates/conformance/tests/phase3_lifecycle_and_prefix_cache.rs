@@ -641,3 +641,163 @@ fn speculative_verify_and_gpu_topk_match_non_speculative_reference() {
     assert_eq!(r_on.text, r_off.text);
     assert_eq!(r_on.finish_reason, r_off.finish_reason);
 }
+
+#[test]
+fn packed_batched_short_prefill_and_gpu_prefix_cache_match_sequential_reference() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let _cfg = write_synthetic_bf16_dir(tmp.path(), 0xBA7C_2026);
+    let dev = new_test_dev();
+    let mut engine = NemotronEngine::load_from_dir(Arc::clone(&dev), tmp.path()).expect("load");
+
+    // Variable-length short prompts including length 1, medium, and longer sequences.
+    let prompts: [&[u32]; 4] = [
+        &[10, 20, 30, 40, 50],
+        &[7, 14, 21],
+        &[33],
+        &[5, 11, 17, 23, 29, 35, 41, 47, 53],
+    ];
+
+    for precision in [NemotronKvPrecision::Bf16, NemotronKvPrecision::RotQ4] {
+        // 1. Sequential reference logits + 2 greedy decode steps per prompt.
+        let mut ref_first = Vec::new();
+        let mut ref_next = Vec::new();
+        for &p in &prompts {
+            let mut c = engine.new_cache(256, precision).expect("ref cache");
+            let logits = engine
+                .forward_last_logits_f32(p, &mut c)
+                .expect("seq prefill");
+            let t0 = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .expect("argmax")
+                .0 as u32;
+            let t1 = engine.decode_greedy_step(t0, &mut c).expect("seq dec1");
+            ref_first.push(t0);
+            ref_next.push(t1);
+        }
+
+        // 2. Packed batched short prefill + batched decode step.
+        let mut caches: Vec<_> = (0..prompts.len())
+            .map(|_| engine.new_cache(256, precision).expect("batch cache"))
+            .collect();
+        let mut cache_refs: Vec<_> = caches.iter_mut().collect();
+        let (ids, _vals) = engine
+            .prefill_batch_short_topk(&prompts, &mut cache_refs, 1)
+            .expect("packed prefill");
+        assert_eq!(
+            ids, ref_first,
+            "packed batched short prefill argmax mismatch for {precision:?}"
+        );
+        let next_ids = engine
+            .decode_batch_greedy(&ids, &mut cache_refs)
+            .expect("post-packed batched decode");
+        assert_eq!(
+            next_ids, ref_next,
+            "post-packed batched decode mismatch for {precision:?}"
+        );
+    }
+
+    // 3. GPU-resident D2D NemotronPrefixCache capture_gpu / restore_longest_prefix_gpu parity.
+    let prefix: Vec<u32> = (1..=24).collect();
+    let suffix_a = [31u32, 42, 53, 64];
+    let suffix_b = [71u32, 82, 93, 104];
+    let mut full_b = prefix.clone();
+    full_b.extend_from_slice(&suffix_b);
+
+    let mut cold_b = engine
+        .new_cache(256, NemotronKvPrecision::Bf16)
+        .expect("cold_b");
+    let ref_b = engine
+        .forward_last_logits_f32(&full_b, &mut cold_b)
+        .expect("ref_b");
+
+    let mut pcache = NemotronPrefixCache::new(2);
+    let mut live = engine
+        .new_cache(256, NemotronKvPrecision::Bf16)
+        .expect("live");
+    let _ = engine
+        .forward_last_logits_f32(&prefix, &mut live)
+        .expect("warm");
+    assert!(
+        pcache
+            .capture_gpu(dev.as_ref(), &engine.ops().mamba2, &live)
+            .expect("capture_gpu")
+    );
+    let _ = engine
+        .forward_last_logits_f32(&suffix_a, &mut live)
+        .expect("diverge");
+    let restored = pcache
+        .restore_longest_prefix_gpu(dev.as_ref(), &engine.ops().mamba2, &full_b, &mut live)
+        .expect("restore_gpu");
+    assert_eq!(restored, prefix.len());
+    let got_b = engine
+        .forward_last_logits_f32(&suffix_b, &mut live)
+        .expect("branch b");
+    assert!(
+        cosine(&ref_b, &got_b) > 0.9999,
+        "GPU D2D prefix cache restore parity failed: cos={}",
+        cosine(&ref_b, &got_b)
+    );
+
+    // 4. Single-pass mid-snapshot capture (`forward_last_logits_with_mid_snapshot`) must match both
+    //    the cold full-prompt logits AND restore cleanly for a diverging suffix B!
+    let chunk_q = engine.config().chunk_size.clamp(1, 128);
+    let snap_pos = chunk_q;
+    let full_a_mid: Vec<u32> = (1..=(snap_pos + 12) as u32).map(|x| (x % 60) + 1).collect();
+    let mut full_b_mid = full_a_mid[..snap_pos].to_vec();
+    full_b_mid.extend_from_slice(&[51, 52, 53, 54, 55, 56]);
+
+    let mut cold_ma = engine
+        .new_cache(256, NemotronKvPrecision::Bf16)
+        .expect("cold_ma");
+    let ref_ma = engine
+        .forward_last_logits_f32(&full_a_mid, &mut cold_ma)
+        .expect("ref_ma");
+    let mut cold_mb = engine
+        .new_cache(256, NemotronKvPrecision::Bf16)
+        .expect("cold_mb");
+    let ref_mb = engine
+        .forward_last_logits_f32(&full_b_mid, &mut cold_mb)
+        .expect("ref_mb");
+
+    let mut pcache_mid = NemotronPrefixCache::new(2);
+    let mut live_mid = engine
+        .new_cache(256, NemotronKvPrecision::Bf16)
+        .expect("live_mid");
+    let got_ma = engine
+        .forward_last_logits_with_mid_snapshot(
+            &full_a_mid,
+            &mut live_mid,
+            snap_pos,
+            &mut pcache_mid,
+        )
+        .expect("mid snap");
+    assert!(
+        cosine(&ref_ma, &got_ma) > 0.9999,
+        "single-pass mid-snapshot logits diverged: cos={}",
+        cosine(&ref_ma, &got_ma)
+    );
+    assert_eq!(pcache_mid.len(), 1);
+
+    let mut live_mb = engine
+        .new_cache(256, NemotronKvPrecision::Bf16)
+        .expect("live_mb");
+    let restored_m = pcache_mid
+        .restore_longest_prefix_gpu(
+            dev.as_ref(),
+            &engine.ops().mamba2,
+            &full_b_mid,
+            &mut live_mb,
+        )
+        .expect("restore mid snap");
+    assert_eq!(restored_m, snap_pos);
+    let got_mb = engine
+        .forward_last_logits_f32(&full_b_mid[snap_pos..], &mut live_mb)
+        .expect("suffix b after mid snap");
+    assert!(
+        cosine(&ref_mb, &got_mb) > 0.9999,
+        "mid-snapshot warm restore diverged: cos={}",
+        cosine(&ref_mb, &got_mb)
+    );
+}

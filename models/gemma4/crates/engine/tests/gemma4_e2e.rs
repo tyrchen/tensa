@@ -911,7 +911,7 @@ fn test_gemma4_prepared_prompt_controls_cancellation_and_seed() {
 // Group C: Synthetic Tiny Gemma 4 End-to-End GPU Tests (Metal)
 // ===========================================================================
 
-#[cfg(all(target_os = "macos", not(feature = "cuda")))]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 mod metal_e2e {
     use std::{
         path::Path,
@@ -931,7 +931,22 @@ mod metal_e2e {
         TruncateOutcome,
         params::{GemmaSampleParams, QNormRopeParams},
     };
-    use tensa_metal::MetalContext;
+
+    #[cfg(feature = "cuda")]
+    type TestBackend = tensa_cuda::CudaContext;
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    type TestBackend = tensa_metal::MetalContext;
+
+    fn open_test_backend() -> tensa_core::Result<TestBackend> {
+        #[cfg(feature = "cuda")]
+        {
+            tensa_cuda::CudaContext::with_ordinal(0)
+        }
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        {
+            tensa_metal::MetalContext::new()
+        }
+    }
 
     use super::{TOK_BOS, TOK_EOS, TOK_TURN_CLOSE, build_gemma4_tokenizer_bytes};
 
@@ -1269,10 +1284,10 @@ mod metal_e2e {
     fn load_tiny_backbone(
         spec: &TinyGemma4Spec,
         quant_mode: BaseQuantMode,
-    ) -> (tempfile::TempDir, Arc<Gemma4Backbone<MetalContext>>) {
+    ) -> (tempfile::TempDir, Arc<Gemma4Backbone<TestBackend>>) {
         let dir = tempfile::tempdir().expect("tempdir gemma4");
         write_tiny_gemma4_checkpoint(dir.path(), spec);
-        let dev = Arc::new(MetalContext::new().expect("metal"));
+        let dev = Arc::new(open_test_backend().expect("gpu backend"));
         let mut opts = LoadOptions::default();
         opts.quant_mode = quant_mode;
         opts.load_vision = false;
@@ -1741,7 +1756,7 @@ mod metal_e2e {
 
     #[test]
     fn test_metal_gemma4_logit_softcapping_strict_bounds_and_saturation() {
-        let dev = Arc::new(MetalContext::new().expect("metal"));
+        let dev = Arc::new(open_test_backend().expect("gpu backend"));
         let kernels = Gemma4Kernels::load(dev.as_ref()).expect("kernels");
         let vocab = 256_usize;
 
@@ -1796,7 +1811,7 @@ mod metal_e2e {
     fn test_metal_gemma4_deterministic_sampling_seed_and_temperature_regimes() {
         let dir = tempfile::tempdir().expect("tempdir chat seed");
         write_tiny_gemma4_checkpoint(dir.path(), &TinyGemma4Spec::default());
-        let dev = Arc::new(MetalContext::new().expect("metal"));
+        let dev = Arc::new(open_test_backend().expect("gpu backend"));
         let mut opts = LoadOptions::default();
         opts.load_vision = false;
         let model = Gemma4ChatModel::load(dev, dir.path(), opts).expect("load chat");
@@ -1867,7 +1882,7 @@ mod metal_e2e {
     fn test_metal_gemma4_quantized_q8_and_q4_weight_paths_vs_bf16_parity() {
         let dir = tempfile::tempdir().expect("tempdir quant");
         write_tiny_gemma4_checkpoint(dir.path(), &TinyGemma4Spec::default());
-        let dev = Arc::new(MetalContext::new().expect("metal"));
+        let dev = Arc::new(open_test_backend().expect("gpu backend"));
         let seq = [TOK_BOS, 15, 22, 37, 51];
 
         let run_mode = |mode: BaseQuantMode| -> (usize, Vec<bf16>) {
@@ -1907,7 +1922,7 @@ mod metal_e2e {
     fn test_metal_gemma4_mlx_prequantized_safetensors_q4_load_and_forward() {
         // Synthesize a pre-quantized MLX U32+scales+biases Q4 g64 checkpoint on disk and load it!
         let dir = tempfile::tempdir().expect("tempdir mlx q4");
-        let dev = Arc::new(MetalContext::new().expect("metal"));
+        let dev = Arc::new(open_test_backend().expect("gpu backend"));
         let (d, inter, vocab, hd, n_heads, kv_heads) = (128_usize, 256, 272, 128, 4, 2);
         let q_dim = n_heads * hd;
         let kv_dim = kv_heads * hd;
@@ -2196,7 +2211,7 @@ mod metal_e2e {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         write_tiny_gemma4_checkpoint(dir.path(), &TinyGemma4Spec::default());
-        let dev = Arc::new(MetalContext::new()?);
+        let dev = Arc::new(open_test_backend()?);
         // This fixture normally pads the output head by two rows. Require a
         // byte-exact binding, then fill those rows for the positive case.
         let mut tokenizer: serde_json::Value =
@@ -2266,7 +2281,7 @@ mod metal_e2e {
             dir.path().join("tokenizer.json"),
             serde_json::to_vec(&tokenizer)?,
         )?;
-        let dev = Arc::new(MetalContext::new()?);
+        let dev = Arc::new(open_test_backend()?);
         let model = Gemma4ChatModel::load(dev, dir.path(), LoadOptions::default())?;
         let messages = [ChatMessage {
             role: "user".into(),
@@ -2435,7 +2450,7 @@ mod metal_e2e {
     fn test_metal_gemma4_chat_model_multi_turn_prefix_reuse_and_clear_kv() {
         let dir = tempfile::tempdir().expect("tempdir chat prefix");
         write_tiny_gemma4_checkpoint(dir.path(), &TinyGemma4Spec::default());
-        let dev = Arc::new(MetalContext::new().expect("metal"));
+        let dev = Arc::new(open_test_backend().expect("gpu backend"));
         let mut opts = LoadOptions::default();
         opts.load_vision = false;
         let model = Gemma4ChatModel::load(dev, dir.path(), opts).expect("load chat");
@@ -2508,7 +2523,7 @@ mod metal_e2e {
     fn test_metal_gemma4_chat_model_stop_sequence_and_max_tokens_termination() {
         let dir = tempfile::tempdir().expect("tempdir chat stop");
         write_tiny_gemma4_checkpoint(dir.path(), &TinyGemma4Spec::default());
-        let dev = Arc::new(MetalContext::new().expect("metal"));
+        let dev = Arc::new(open_test_backend().expect("gpu backend"));
         let mut opts = LoadOptions::default();
         opts.load_vision = false;
         let model = Gemma4ChatModel::load(dev, dir.path(), opts).expect("load chat");
@@ -2562,7 +2577,7 @@ mod metal_e2e {
     fn test_metal_gemma4_chat_model_cancellation_before_generation() {
         let dir = tempfile::tempdir().expect("tempdir chat cancel");
         write_tiny_gemma4_checkpoint(dir.path(), &TinyGemma4Spec::default());
-        let dev = Arc::new(MetalContext::new().expect("metal"));
+        let dev = Arc::new(open_test_backend().expect("gpu backend"));
         let mut opts = LoadOptions::default();
         opts.load_vision = false;
         let model = Gemma4ChatModel::load(dev, dir.path(), opts).expect("load chat");
@@ -2578,7 +2593,7 @@ mod metal_e2e {
 
     #[test]
     fn test_metal_gemma4_rope_cache_dynamic_growth_preserves_values() {
-        let dev = MetalContext::new().expect("metal");
+        let dev = open_test_backend().expect("gpu backend");
         let cfg = super::base_gemma4_model_config(false);
         let mut rc = RopeCache::allocate(&dev, &cfg.text, 64).expect("alloc 64");
         assert_eq!(rc.capacity, 64);
@@ -2597,7 +2612,7 @@ mod metal_e2e {
 
     #[test]
     fn test_metal_gemma4_kernel_geglu_split_and_rmsnorm_cpu_parity() {
-        let dev = MetalContext::new().expect("metal");
+        let dev = open_test_backend().expect("gpu backend");
         let kernels = Gemma4Kernels::load(&dev).expect("kernels");
         let mut rng = DetRng::new(0x0006_E610);
 
@@ -2671,7 +2686,7 @@ mod metal_e2e {
 
     #[test]
     fn test_metal_gemma4_kernel_ple_combine_and_q_norm_rope_cpu_parity() {
-        let dev = MetalContext::new().expect("metal");
+        let dev = open_test_backend().expect("gpu backend");
         let kernels = Gemma4Kernels::load(&dev).expect("kernels");
         let mut rng = DetRng::new(0x91E_C0B);
 
@@ -2938,7 +2953,7 @@ mod metal_e2e {
 
     #[test]
     fn test_metal_gemma4_temperature_and_top_k_nucleus_histogram_boundaries() {
-        let dev = MetalContext::new().expect("metal");
+        let dev = open_test_backend().expect("gpu backend");
         let kernels = Gemma4Kernels::load(&dev).expect("kernels");
         let vocab = 128_usize;
         let mut logits = vec![bf16::from_f32(-20.0); vocab];
@@ -3082,7 +3097,7 @@ mod metal_e2e {
         let dir = tempfile::tempdir().expect("tempdir dir");
         write_tiny_gemma4_checkpoint(dir.path(), &TinyGemma4Spec::default());
         let cfg = Gemma4ModelConfig::load_from_dir(dir.path()).expect("load cfg");
-        let dev = MetalContext::new().expect("metal");
+        let dev = open_test_backend().expect("gpu backend");
         let rc = RopeCache::build(&dev, &cfg.text, 128).expect("RopeCache::build");
         assert_eq!(rc.capacity, 128);
         assert_eq!(rc.sl_cos.len_bytes(), 128 * (cfg.text.head_dim / 2) * 4);
@@ -3096,7 +3111,7 @@ mod metal_e2e {
     fn test_metal_gemma4_chat_model_stream_callback_error_propagates_cleanly() {
         let dir = tempfile::tempdir().expect("tempdir cb err");
         write_tiny_gemma4_checkpoint(dir.path(), &TinyGemma4Spec::default());
-        let dev = Arc::new(MetalContext::new().expect("metal"));
+        let dev = Arc::new(open_test_backend().expect("gpu backend"));
         let mut opts = LoadOptions::default();
         opts.load_vision = false;
         let model = Gemma4ChatModel::load(dev, dir.path(), opts).expect("load chat");
@@ -3123,6 +3138,163 @@ mod metal_e2e {
             assert!(matches!(res, Err(Error::InvalidInput(_))));
         } else {
             assert!(res.is_ok());
+        }
+    }
+
+    #[test]
+    fn test_metal_gemma4_decode_batch_step_parity_with_single_decode() {
+        // Verify lock-step continuous batching (`B = 4` independent sequences of varying lengths)
+        // produces bit-identical greedy decode tokens to 4 independent `decode_step` runs for both
+        // dense 31B-style (no KV sharing, no PLE) and E2B-style (KV sharing + PLE) configs.
+        let specs = [
+            TinyGemma4Spec {
+                ple_dim: 0,
+                num_kv_shared_layers: 0,
+                layer_types: vec!["sliding_attention", "full_attention"],
+                ..TinyGemma4Spec::default()
+            },
+            TinyGemma4Spec::default(),
+        ];
+        let prompts: [&[u32]; 4] = [
+            &[TOK_BOS, 11, 23, 37],
+            &[TOK_BOS, 7, 19, 29, 43, 53],
+            &[TOK_BOS, 13, 31],
+            &[TOK_BOS, 5, 17, 41, 61, 71, 79, 83],
+        ];
+        for (cfg_idx, spec) in specs.iter().enumerate() {
+            let (_dir, bb) = load_tiny_backbone(spec, BaseQuantMode::Bf16);
+
+            // Reference: 4 independent single-sequence runs (4 decode steps each).
+            let mut ref_seqs = Vec::with_capacity(prompts.len());
+            for &p in &prompts {
+                let mut kv = bb.allocate_kv_cache(64, 128).expect("kv ref");
+                bb.prefill_tokens(&mut kv, p, &[], &text_cache_tokens(p))
+                    .expect("prefill ref");
+                let mut tok = bb
+                    .sample_from_last_hidden(SamplingParams::greedy())
+                    .expect("first ref");
+                let mut seq = vec![tok];
+                for _ in 0..4 {
+                    tok = bb
+                        .decode_step(&mut kv, tok, SamplingParams::greedy())
+                        .expect("decode ref");
+                    seq.push(tok);
+                }
+                ref_seqs.push(seq);
+            }
+
+            // Batched: prefill each slot independently, then step all 4 together via
+            // decode_batch_step.
+            let mut kvs: Vec<_> = (0..prompts.len())
+                .map(|_| bb.allocate_kv_cache(64, 128).expect("kv batch"))
+                .collect();
+            let mut cur_toks = Vec::with_capacity(prompts.len());
+            let mut batch_seqs: Vec<Vec<u32>> = Vec::with_capacity(prompts.len());
+            for (i, &p) in prompts.iter().enumerate() {
+                bb.prefill_tokens(&mut kvs[i], p, &[], &text_cache_tokens(p))
+                    .expect("prefill batch");
+                let first = bb
+                    .sample_from_last_hidden(SamplingParams::greedy())
+                    .expect("first batch");
+                cur_toks.push(first);
+                batch_seqs.push(vec![first]);
+            }
+            let samplings = vec![SamplingParams::greedy(); prompts.len()];
+            for _ in 0..4 {
+                let mut kv_refs: Vec<_> = kvs.iter_mut().collect();
+                cur_toks = bb
+                    .decode_batch_step(&mut kv_refs, &cur_toks, &samplings)
+                    .expect("decode_batch_step");
+                for (seq, &t) in batch_seqs.iter_mut().zip(&cur_toks) {
+                    seq.push(t);
+                }
+            }
+
+            assert_eq!(
+                batch_seqs, ref_seqs,
+                "cfg {cfg_idx}: decode_batch_step diverged from independent decode_step"
+            );
+        }
+
+        // Also verify Q4 (group_size=64) 31B-style (head_dim=256, global_head_dim=512,
+        // k_eq_v=true, ple_dim=0) continuous batching across B=3 (smallm), B=9 (medm),
+        // and long prompts (len=80 > 64 -> Split-KV 2-wave + 3-wave histogram sampling).
+        let q4_31b_spec = TinyGemma4Spec {
+            hidden_size: 256,
+            intermediate_size: 512,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 256,
+            global_head_dim: 512,
+            sliding_window: 32,
+            ple_dim: 0,
+            num_kv_shared_layers: 0,
+            attention_k_eq_v: true,
+            layer_types: vec!["sliding_attention", "full_attention"],
+            ..TinyGemma4Spec::default()
+        };
+        let (_dir_q4, bb_q4) =
+            load_tiny_backbone(&q4_31b_spec, BaseQuantMode::Q4 { group_size: 64 });
+        let long_prompt: Vec<u32> = std::iter::once(TOK_BOS)
+            .chain((0..79_u32).map(|i| 5 + (i * 7) % 120))
+            .collect();
+        for batch_n in [3_usize, 9] {
+            let mut slot_prompts: Vec<Vec<u32>> = Vec::with_capacity(batch_n);
+            for i in 0..batch_n {
+                if i == 0 {
+                    slot_prompts.push(long_prompt.clone());
+                } else {
+                    slot_prompts.push(prompts[i % prompts.len()].to_vec());
+                }
+            }
+            let mut ref_seqs = Vec::with_capacity(batch_n);
+            for p in &slot_prompts {
+                let mut kv = bb_q4.allocate_kv_cache(128, 256).expect("kv ref q4");
+                bb_q4
+                    .prefill_tokens(&mut kv, p, &[], &text_cache_tokens(p))
+                    .expect("prefill ref q4");
+                let mut tok = bb_q4
+                    .sample_from_last_hidden(SamplingParams::greedy())
+                    .expect("first ref q4");
+                let mut seq = vec![tok];
+                for _ in 0..3 {
+                    tok = bb_q4
+                        .decode_step(&mut kv, tok, SamplingParams::greedy())
+                        .expect("decode ref q4");
+                    seq.push(tok);
+                }
+                ref_seqs.push(seq);
+            }
+
+            let mut kvs: Vec<_> = (0..batch_n)
+                .map(|_| bb_q4.allocate_kv_cache(128, 256).expect("kv batch q4"))
+                .collect();
+            let mut cur_toks = Vec::with_capacity(batch_n);
+            let mut batch_seqs: Vec<Vec<u32>> = Vec::with_capacity(batch_n);
+            for (i, p) in slot_prompts.iter().enumerate() {
+                bb_q4
+                    .prefill_tokens(&mut kvs[i], p, &[], &text_cache_tokens(p))
+                    .expect("prefill batch q4");
+                let first = bb_q4
+                    .sample_from_last_hidden(SamplingParams::greedy())
+                    .expect("first batch q4");
+                cur_toks.push(first);
+                batch_seqs.push(vec![first]);
+            }
+            let samplings = vec![SamplingParams::greedy(); batch_n];
+            for _ in 0..3 {
+                let mut kv_refs: Vec<_> = kvs.iter_mut().collect();
+                cur_toks = bb_q4
+                    .decode_batch_step(&mut kv_refs, &cur_toks, &samplings)
+                    .expect("decode_batch_step q4");
+                for (seq, &t) in batch_seqs.iter_mut().zip(&cur_toks) {
+                    seq.push(t);
+                }
+            }
+            assert_eq!(
+                batch_seqs, ref_seqs,
+                "Q4 31B-style B={batch_n}: decode_batch_step diverged from single decode_step"
+            );
         }
     }
 }

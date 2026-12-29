@@ -147,6 +147,29 @@ pub struct WeightNormParams {
     pub _pad0: u32,
 }
 
+/// `#[repr(C)]` parameters for NHWC-reordered `WeightNorm` kernels (`[C_out, C_in, KH, KW]` <->
+/// `[C_out, KH, KW, C_in]`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct WeightNormNhwcParams {
+    /// Number of output channels `C_out`.
+    pub out_c: u32,
+    /// Number of input channels `C_in`.
+    pub c_in: u32,
+    /// Kernel height `KH`.
+    pub kh: u32,
+    /// Kernel width `KW`.
+    pub kw: u32,
+    /// Numerical stability epsilon.
+    pub eps: f32,
+    /// Alignment padding.
+    pub _pad0: u32,
+    /// Alignment padding.
+    pub _pad1: u32,
+    /// Alignment padding.
+    pub _pad2: u32,
+}
+
 /// `#[repr(C)]` parameters for `LayerNorm`, `RMSNorm`, and column-reduction kernels.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
