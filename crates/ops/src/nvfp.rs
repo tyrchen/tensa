@@ -246,20 +246,44 @@ pub fn repack_nvfp4_marlin_2d(
     let mut w_out = vec![0u8; w_need];
     let mut ws_out = vec![0u8; ws_need];
 
+    // Encodes an unsigned FP8 E4M3FN block scale (`0x00..=0x7E`, value in `{0} U [2^-9, 448]`)
+    // into 1-byte Marlin BF16 fast-scale format:
+    //   - `0x00` for zero or `< 2^-7` (< 1.3e-5 of 448 max)
+    //   - `0x80 | ((exp + 7) << 3) | m3` for `val >= 2^-7` (`exp in -7..=8`, `exp+7 in 0..=15`)
+    // Runtime decode `(m - (m >> 3)) | ((s & 0x7F007F00) >> 4)` produces exact BF16 `val * 2^104`
+    // in 3 single-cycle INT instructions; combined with raw E2M1 shift (`E2M1 * 2^-126`), every
+    // weight product is `E2M1 * val * 2^-22` (centered in normal IEEE-754 range) and compensated
+    // once in epilogue by `2^22 = 4194304.0f`.
+    let encode_scale = |b: u8| -> u8 {
+        let e4 = (b >> 3) & 0x0F;
+        let m3 = b & 0x07;
+        if e4 >= 1 {
+            let m_clamped = if e4 == 15 && m3 == 7 { 6 } else { m3 };
+            0x80 | (e4 << 3) | m_clamped
+        } else if m3 >= 4 {
+            0x80 | ((m3 - 4) << 1)
+        } else {
+            0
+        }
+    };
+
+    // Packs 8 E2M1 nibbles (w0..w7) for 2-instruction Marlin BF16 shift-dequant (`q <<= 4` per
+    // pair):   low-lane  [15:12]=w0, [11:8]=w2, [7:4]=w4, [3:0]=w6
+    //   high-lane [31:28]=w1, [27:24]=w3, [23:20]=w5, [19:16]=w7
     let pack_k32 = |row: usize, k0: usize, tid4: usize| -> u32 {
         let base = row * pk_cols + (k0 / 2);
         let b0 = w_raw[base + tid4];
         let b1 = w_raw[base + 4 + tid4];
         let b2 = w_raw[base + 8 + tid4];
         let b3 = w_raw[base + 12 + tid4];
-        let lo = u32::from(b0 & 0x0F)
-            | (u32::from(b1 & 0x0F) << 4)
-            | (u32::from(b2 & 0x0F) << 8)
-            | (u32::from(b3 & 0x0F) << 12);
-        let hi = (u32::from(b0 >> 4) << 16)
-            | (u32::from(b1 >> 4) << 20)
-            | (u32::from(b2 >> 4) << 24)
-            | (u32::from(b3 >> 4) << 28);
+        let lo = (u32::from(b0 & 0x0F) << 12)
+            | (u32::from(b1 & 0x0F) << 8)
+            | (u32::from(b2 & 0x0F) << 4)
+            | u32::from(b3 & 0x0F);
+        let hi = (u32::from(b0 >> 4) << 28)
+            | (u32::from(b1 >> 4) << 24)
+            | (u32::from(b2 >> 4) << 20)
+            | (u32::from(b3 >> 4) << 16);
         lo | hi
     };
 
@@ -274,8 +298,10 @@ pub fn repack_nvfp4_marlin_2d(
                 let sc_dst = (tile_idx * 8 + gid) * 8;
                 let s0_off = r0 * sc_cols + s_base;
                 let s1_off = r1 * sc_cols + s_base;
-                ws_out[sc_dst..sc_dst + 4].copy_from_slice(&ws_raw[s0_off..s0_off + 4]);
-                ws_out[sc_dst + 4..sc_dst + 8].copy_from_slice(&ws_raw[s1_off..s1_off + 4]);
+                for j in 0..4 {
+                    ws_out[sc_dst + j] = encode_scale(ws_raw[s0_off + j]);
+                    ws_out[sc_dst + 4 + j] = encode_scale(ws_raw[s1_off + j]);
+                }
                 for tid4 in 0..4 {
                     let lane = (gid << 2) | tid4;
                     let dst = (tile_idx * 32 + lane) * 16;

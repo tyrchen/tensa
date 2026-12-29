@@ -1639,8 +1639,9 @@ __device__ __forceinline__ void nvfp4_marlin_qmv_b1_impl(
             s0 += sRed[w][gid];
             s1 += sRed[w][gid + 8u];
         }
-        s0 *= p.outer_scale;
-        s1 *= p.outer_scale;
+        const float os = p.outer_scale * TENSA_NVFP4_MARLIN_BIAS_SCALE;
+        s0 *= os;
+        s1 *= os;
         if constexpr (OUT_F32) {
             OutF32[col0 + gid] = s0;
             OutF32[col0 + gid + 8u] = s1;
@@ -1786,7 +1787,7 @@ __device__ __forceinline__ void nvfp4_marlin_m16_tc_impl(
     __syncthreads();
 
     if (wk == 0u && nt_ok) {
-        const float os = p.outer_scale;
+        const float os = p.outer_scale * TENSA_NVFP4_MARLIN_BIAS_SCALE;
         const uint r0 = row0 + gid;
         const uint r1 = r0 + 8u;
         const uint n_base_col = n_tile << 4;
@@ -1964,7 +1965,7 @@ __device__ __forceinline__ void nvfp4_marlin_64x128_tc_impl(
     }
 
     if (!nt0_ok) return;
-    const float os = p.outer_scale;
+    const float os = p.outer_scale * TENSA_NVFP4_MARLIN_BIAS_SCALE;
     const uint n_base_col = nt0 << 4;
     const bool aligned_pairs = !OUT_F32 && ((p.N & 1u) == 0u) && ((reinterpret_cast<size_t>(OutBf16) & 3u) == 0u);
 #pragma unroll

@@ -3932,7 +3932,7 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_moe_marlin_up_relu2_b1_bf16(
     }
     __syncthreads();
     if (wk == 0u && tid4 == 0u) {
-        const float os = __ldg(Amax1 + exp_id) / p.outer_denom;
+        const float os = (__ldg(Amax1 + exp_id) / p.outer_denom) * TENSA_NVFP4_MARLIN_BIAS_SCALE;
         const float v0 = relu2_f32_scalar((acc0 + sRed[0][gid] + sRed[1][gid] + sRed[2][gid]) * os);
         const float v1 = relu2_f32_scalar((acc1 + sRed[0][gid + 8u] + sRed[1][gid + 8u] + sRed[2][gid + 8u]) * os);
         bf16_t* dst = Inter + static_cast<ulong>(pair) * p.inter_dim + (n_tile << 4);
@@ -3988,7 +3988,7 @@ TENSA_KERNEL_BOUNDS(128, 4) nvfp4_moe_marlin_down_combine_b1_f32(
     }
     __syncthreads();
     if (wk == 0u && tid4 == 0u) {
-        const float rw = __ldg(TopKW + pair) * (__ldg(Amax2 + exp_id) / p.outer_denom);
+        const float rw = __ldg(TopKW + pair) * (__ldg(Amax2 + exp_id) / p.outer_denom) * TENSA_NVFP4_MARLIN_BIAS_SCALE;
         const float v0 = (acc0 + sRed[0][gid] + sRed[1][gid] + sRed[2][gid]) * rw;
         const float v1 = (acc1 + sRed[0][gid + 8u] + sRed[1][gid + 8u] + sRed[2][gid + 8u]) * rw;
         float* dst = OutF32 + static_cast<ulong>(tok) * p.hidden_dim + (n_tile << 4);
@@ -4065,7 +4065,7 @@ __device__ __forceinline__ void nvfp4_moe_marlin_csr_tc_impl(
         const uint exp_id = tile.exp_id;
         const uint cnt = (tile.cnt < BM) ? tile.cnt : BM;
         if (cnt == 0u) continue;
-        const float outer_scale = __ldg(Amax + exp_id) / p.outer_denom;
+        const float outer_scale = (__ldg(Amax + exp_id) / p.outer_denom) * TENSA_NVFP4_MARLIN_BIAS_SCALE;
 
         if (tid < cnt) {
             const uint pr = SortedPairs[tile.start + tid];
