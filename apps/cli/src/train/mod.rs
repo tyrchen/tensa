@@ -6,6 +6,7 @@ mod alignment;
 mod args;
 mod asr_reranker;
 mod auto;
+mod cache_topk;
 mod data_eval;
 mod decider;
 mod dispatch;
@@ -27,6 +28,7 @@ use anyhow::{Context, Result, bail};
 pub use args::*;
 use asr_reranker::{run_train_asr, run_train_reranker};
 use auto::run_train_auto;
+use cache_topk::run_train_cache_topk;
 pub use data_eval::{DataArgs, EvalArgs, run_data, run_eval};
 use decider::cosine_lr;
 #[cfg(feature = "decide")]
@@ -69,6 +71,7 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
         TrainMode::Sft(a) => run_train_sft(a),
         TrainMode::Full(a) => run_train_full(a),
         TrainMode::Distill(a) => run_train_distill_cli(a),
+        TrainMode::CacheTopk(a) => run_train_cache_topk(a),
         TrainMode::Dus(a) => run_train_dus(a),
         TrainMode::Dpo(a) => run_train_dpo(a),
         TrainMode::Grpo(a) => run_train_grpo(a),

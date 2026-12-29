@@ -24,6 +24,10 @@ use half::{bf16, f16};
 use safetensors::{Dtype as StDtype, SafeTensors, tensor::TensorView};
 use serde::{Deserialize, Serialize};
 use tensa_autograd::{MelSpecConfig, Variable, mel_spectrogram, no_grad};
+use tensa_core::{
+    DeviceKind,
+    amp::{AutocastGuard, AutocastPolicy, bump_autocast_epoch},
+};
 use tensa_nn::Parameter;
 use tensa_ops::TrainBackend;
 use tensa_optim::{AdamW, Optimizer, ParamGroup, clip_grad_norm};
@@ -1153,6 +1157,9 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
         let mut opt = AdamW::new(param_groups);
         let epochs = self.config.epochs.max(1);
         let mut history = Vec::with_capacity(epochs);
+        let use_bf16 = samples
+            .first()
+            .is_some_and(|s| s.mel.device().backend().caps().kind != DeviceKind::Cpu);
 
         for ep in 0..epochs {
             let lr_now = cosine_epoch_lr(ep, epochs, self.config.lr);
@@ -1163,80 +1170,112 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
             let mut ep_correct = 0_usize;
             let mut ep_tokens = 0_usize;
 
+            struct DetachedAsrStepMetrics<B: PrimBackend> {
+                total: Tensor<B>,
+                ce: Tensor<B>,
+                kl: Option<Tensor<B>>,
+                pred_ids: Tensor<B>,
+                tgt_i32: Vec<i32>,
+            }
+            // Defer host readbacks until epoch end and compute token argmax on device so zero
+            // mid-step D2H syncs or full `[T_out, V]` logit downloads stall GPU execution.
+            let mut detached_metrics: Vec<DetachedAsrStepMetrics<B>> =
+                Vec::with_capacity(samples.len());
+
             for (sample, ref_p_opt) in samples.iter().zip(&ref_probs) {
                 opt.zero_grad();
-                let logits = self.forward_logits(&sample.mel)?;
-                let t_out = logits.dims()[0];
-                let vocab = logits.dims()[1];
-                let aligned_len = t_out.min(sample.target_ids.len()).max(1);
-                let aligned_logits = logits.narrow(0, 0, aligned_len).map_err(map_ag)?;
-                let tgt_i32: Vec<i32> = (0..aligned_len)
-                    .map(|i| {
-                        let id = sample
-                            .target_ids
-                            .get(i)
-                            .copied()
-                            .unwrap_or(0)
-                            .min((vocab - 1) as u32);
-                        id as i32
-                    })
-                    .collect();
-                let dev = sample.mel.device().clone();
-                let tgt_t = Tensor::from_slice_i32(&dev, &tgt_i32, [aligned_len]).map_err(map_t)?;
-                let ce = aligned_logits
-                    .cross_entropy_logits(&tgt_t)
-                    .map_err(map_ag)?;
-                let ce_val = ce.data().to_vec_f32().map_err(map_t)?[0];
+                let (aligned_logits, ce, kl_opt, loss, tgt_i32) = {
+                    let _amp_guard = use_bf16.then(|| AutocastGuard::enter(AutocastPolicy::Bf16));
+                    let logits = self.forward_logits(&sample.mel)?;
+                    let logits_f32 = if logits.dtype() != tensa_core::DType::F32 {
+                        logits.to_dtype(tensa_core::DType::F32).map_err(map_ag)?
+                    } else {
+                        logits
+                    };
+                    let t_out = logits_f32.dims()[0];
+                    let vocab = logits_f32.dims()[1];
+                    let aligned_len = t_out.min(sample.target_ids.len()).max(1);
+                    let aligned_logits = logits_f32.narrow(0, 0, aligned_len).map_err(map_ag)?;
+                    let tgt_i32: Vec<i32> = (0..aligned_len)
+                        .map(|i| {
+                            let id = sample
+                                .target_ids
+                                .get(i)
+                                .copied()
+                                .unwrap_or(0)
+                                .min((vocab - 1) as u32);
+                            id as i32
+                        })
+                        .collect();
+                    let dev = sample.mel.device().clone();
+                    let tgt_t =
+                        Tensor::from_slice_i32(&dev, &tgt_i32, [aligned_len]).map_err(map_t)?;
+                    let ce = aligned_logits
+                        .cross_entropy_logits(&tgt_t)
+                        .map_err(map_ag)?;
 
-                let (loss, kl_val) = if let Some(ref_p) = ref_p_opt
-                    && self.config.kl_coef > 0.0
-                {
-                    let log_p = aligned_logits.log_softmax(-1).map_err(map_ag)?;
-                    let ref_v = Variable::constant(ref_p.clone());
-                    let ref_log = ref_v
-                        .clamp(1e-7, 1.0)
-                        .map_err(map_ag)?
-                        .log()
-                        .map_err(map_ag)?;
-                    let kl = ref_v
-                        .mul(&ref_log.sub(&log_p).map_err(map_ag)?)
-                        .map_err(map_ag)?
-                        .sum_dim(-1, false)
-                        .map_err(map_ag)?
-                        .mean_all()
-                        .map_err(map_ag)?;
-                    let kl_f = kl.data().to_vec_f32().map_err(map_t)?[0].max(0.0);
-                    let total = ce
-                        .add(&kl.mul_scalar(self.config.kl_coef).map_err(map_ag)?)
-                        .map_err(map_ag)?;
-                    (total, kl_f)
-                } else {
-                    (ce, 0.0_f32)
+                    let (loss, kl_opt) = if let Some(ref_p) = ref_p_opt
+                        && self.config.kl_coef > 0.0
+                    {
+                        let log_p = aligned_logits.log_softmax(-1).map_err(map_ag)?;
+                        let ref_v = Variable::constant(ref_p.clone());
+                        let ref_log = ref_v
+                            .clamp(1e-7, 1.0)
+                            .map_err(map_ag)?
+                            .log()
+                            .map_err(map_ag)?;
+                        let kl = ref_v
+                            .mul(&ref_log.sub(&log_p).map_err(map_ag)?)
+                            .map_err(map_ag)?
+                            .sum_dim(-1, false)
+                            .map_err(map_ag)?
+                            .mean_all()
+                            .map_err(map_ag)?;
+                        let total = ce
+                            .add(&kl.mul_scalar(self.config.kl_coef).map_err(map_ag)?)
+                            .map_err(map_ag)?;
+                        (total, Some(kl.data().clone()))
+                    } else {
+                        (ce.clone(), None)
+                    };
+
+                    loss.backward().map_err(map_ag)?;
+                    (aligned_logits, ce, kl_opt, loss, tgt_i32)
                 };
 
-                let total_val = loss.data().to_vec_f32().map_err(map_t)?[0];
-                loss.backward().map_err(map_ag)?;
                 if self.config.max_grad_norm > 0.0 {
                     let _ = clip_grad_norm(&all_trainable_params, self.config.max_grad_norm)
                         .map_err(map_opt)?;
                 }
                 opt.step().map_err(map_opt)?;
+                bump_autocast_epoch();
 
-                // Track argmax accuracy on host
-                let logits_host = aligned_logits.data().to_vec_f32().map_err(map_t)?;
-                for (pos, &tgt) in tgt_i32.iter().enumerate() {
-                    let row = &logits_host[pos * vocab..(pos + 1) * vocab];
-                    let best = row
-                        .iter()
-                        .enumerate()
-                        .max_by(|a, b| a.1.total_cmp(b.1))
-                        .map_or(0, |(idx, _)| idx);
-                    if best == tgt as usize {
+                // Compute predicted token IDs on device (`[aligned_len]` I32 instead of copying
+                // `[aligned_len, vocab_size]` F32 to host!).
+                let pred_ids = aligned_logits.data().argmax(-1, false).map_err(map_t)?;
+                detached_metrics.push(DetachedAsrStepMetrics {
+                    total: loss.data().clone(),
+                    ce: ce.data().clone(),
+                    kl: kl_opt,
+                    pred_ids,
+                    tgt_i32,
+                });
+            }
+
+            for m in detached_metrics {
+                let total_val = m.total.to_vec_f32().map_err(map_t)?[0];
+                let ce_val = m.ce.to_vec_f32().map_err(map_t)?[0];
+                let kl_val = match m.kl {
+                    Some(kt) => kt.to_vec_f32().map_err(map_t)?[0].max(0.0),
+                    None => 0.0_f32,
+                };
+                let preds = m.pred_ids.to_vec_i32().map_err(map_t)?;
+                for (&pred, &tgt) in preds.iter().zip(&m.tgt_i32) {
+                    if pred == tgt {
                         ep_correct += 1;
                     }
                     ep_tokens += 1;
                 }
-
                 ep_total += f64::from(total_val);
                 ep_ce += f64::from(ce_val);
                 ep_kl += f64::from(kl_val);
@@ -1584,5 +1623,71 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_should_train_aut_asr_bf16_gpu_argmax_on_metal() {
+        let Ok(metal) = tensa_metal::MetalContext::new() else {
+            return;
+        };
+        let dev = Device::new(Arc::new(metal)).expect("metal device");
+        let spec = AutAsrModelSpec {
+            model_type: "qwen3_asr".to_owned(),
+            audio: AuTAudioTowerConfig {
+                num_mel_bins: 16,
+                cnn_channels: 8,
+                d_model: 16,
+                num_heads: 4,
+                ffn_dim: 32,
+                num_layers: 1,
+                window_size: 4,
+            },
+            llm_hidden_size: 16,
+            llm_vocab_size: 12,
+        };
+        let wrapper_cfg = MultimodalWrapperConfig {
+            encoder_policy: SubmodulePolicy::Lora,
+            projector_policy: SubmodulePolicy::Full,
+            llm_policy: SubmodulePolicy::Lora,
+            encoder_lr_scale: 1.0,
+            projector_lr_scale: 2.0,
+            llm_lr_scale: 1.0,
+            adapter_rank: 4,
+            adapter_alpha: 8.0,
+            qat_bits: 4,
+            qat_group_size: 32,
+        };
+        let cfg = AutAsrTrainConfig {
+            wrapper: wrapper_cfg,
+            lr: 2e-2,
+            weight_decay: 0.0,
+            kl_coef: 0.05,
+            epochs: 6,
+            max_grad_norm: 1.0,
+            init_adapter: None,
+        };
+        let trainer = AutAsrTrainer::new(&dev, spec, cfg).expect("trainer");
+        let mel1 = Tensor::randn(&dev, [1, 1, 16, 24]).expect("mel1");
+        let mel2 = Tensor::randn(&dev, [1, 1, 16, 24]).expect("mel2");
+        let samples = vec![
+            AutAsrSample {
+                mel: mel1,
+                target_ids: vec![2, 5, 7],
+            },
+            AutAsrSample {
+                mel: mel2,
+                target_ids: vec![1, 3, 9],
+            },
+        ];
+        let history = trainer.fit(&samples, |_| {}).expect("fit on metal");
+        assert_eq!(history.len(), 6);
+        let first = history.first().expect("first");
+        let last = history.last().expect("last");
+        assert!(first.ce_loss.is_finite() && last.ce_loss.is_finite());
+        assert!(
+            last.ce_loss < first.ce_loss,
+            "Metal BF16 ASR CE loss must decrease: first={first:?} last={last:?}"
+        );
     }
 }

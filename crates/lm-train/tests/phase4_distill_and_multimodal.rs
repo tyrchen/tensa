@@ -342,6 +342,7 @@ fn run_phase4_suite<B: PrimBackend + TrainBackend>(backend: &Arc<B>) -> TestResu
         topk_logprobs: vec![-(8.0_f32.ln()); 48],
         top_k: 8,
         temperature: 2.0,
+        topk_ids_in_student_vocab: false,
     });
     let off_batch = offline_teacher.topk_logprobs(&ex.input_ids, &[0, 6], 8, 2.0, None)?;
     assert_eq!(off_batch.topk_ids.dims(), &[6, 8]);

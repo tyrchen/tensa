@@ -43,6 +43,11 @@ pub struct OfflineTopkRecord {
     /// Temperature `T` used when generating this record.
     #[serde(default = "default_temp")]
     pub temperature: f32,
+    /// When `true`, `topk_ids` are already mapped into student vocabulary space
+    /// (`u32::MAX` for unmapped slots), so a `VocabIndexMap` supplied at train time will not be
+    /// applied a second time. Defaults to `false` (raw teacher vocabulary IDs).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub topk_ids_in_student_vocab: bool,
 }
 
 const fn default_temp() -> f32 {
@@ -178,12 +183,18 @@ impl<B: PrimBackend> TeacherProvider<B> for OfflineTopkCacheTeacher<B> {
             for r in 0..s {
                 for m in 0..k {
                     let raw_id = rec.topk_ids[r * src_k + m];
-                    let mapped_id = match &t2s {
-                        Some(tbl) => tbl
-                            .get(raw_id as usize)
-                            .copied()
-                            .unwrap_or(DISTILL_IGNORE_ID),
-                        None => raw_id,
+                    let mapped_id = if raw_id == DISTILL_IGNORE_ID {
+                        DISTILL_IGNORE_ID
+                    } else if rec.topk_ids_in_student_vocab {
+                        raw_id
+                    } else {
+                        match &t2s {
+                            Some(tbl) => tbl
+                                .get(raw_id as usize)
+                                .copied()
+                                .unwrap_or(DISTILL_IGNORE_ID),
+                            None => raw_id,
+                        }
                     };
                     #[allow(clippy::cast_possible_wrap)]
                     out_ids.push(if mapped_id == DISTILL_IGNORE_ID {

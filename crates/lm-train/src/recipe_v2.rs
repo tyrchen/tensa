@@ -316,6 +316,14 @@ pub struct TeacherSpecV2 {
     /// `true` for offline precomputed Top-K cache, `false` for online teacher forward.
     #[serde(default)]
     pub offline_cache: bool,
+    /// Optional independent weight quantization for online teacher loading (`"bf16"`, `"q8"`,
+    /// `"q4"`, `"dynamic_q4"`). When omitted, inherits `model.quant`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quant: Option<String>,
+    /// Optional independent quantization group size for online teacher loading (`32`, `64`,
+    /// `128`). When omitted, inherits `model.group_size`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_size: Option<u32>,
     /// Top-K logits per token.
     #[serde(default = "default_top_k")]
     pub top_k: usize,
@@ -809,6 +817,35 @@ impl TrainRecipeV2 {
                 "method 'distill' requires `teacher` section to be configured".to_owned(),
             ));
         }
+        if let Some(ref teacher) = self.teacher {
+            if let Some(ref q) = teacher.quant {
+                match q.trim().to_ascii_lowercase().as_str() {
+                    "bf16" | "q8" | "q4" | "dynamic_q4" | "dq4" => {}
+                    other => {
+                        return Err(LmTrainError::Config(format!(
+                            "teacher.quant `{other}` invalid (expected bf16, q8, q4, or \
+                             dynamic_q4)"
+                        )));
+                    }
+                }
+            }
+            if let Some(gs) = teacher.group_size
+                && !matches!(gs, 32 | 64 | 128)
+            {
+                return Err(LmTrainError::Config(format!(
+                    "teacher.groupSize must be 32, 64, or 128, got {gs}"
+                )));
+            }
+            if teacher.top_k == 0 {
+                return Err(LmTrainError::Config("teacher.topK must be >= 1".to_owned()));
+            }
+            if !teacher.temperature.is_finite() || teacher.temperature <= 0.0 {
+                return Err(LmTrainError::Config(format!(
+                    "teacher.temperature must be positive finite, got {}",
+                    teacher.temperature
+                )));
+            }
+        }
         if self.method == TrainMethodV2::FullQat && self.precision.qat.is_none() {
             return Err(LmTrainError::Config(
                 "method 'full_qat' requires `precision.qat` to be configured".to_owned(),
@@ -897,6 +934,114 @@ mod tests {
             LossTermSpecV2::LogZAnchor { target, weight }
                 if (*target - 12.5).abs() < 1e-6 && (*weight - 0.1).abs() < 1e-6
         )));
+        assert!(
+            loaded_distill
+                .teacher
+                .as_ref()
+                .is_some_and(|t| { t.quant.is_none() && t.group_size.is_none() })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_roundtrip_independent_teacher_quant_and_group_size_json_and_yaml() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+
+        // JSON round-trip: BF16 student + Q4 teacher with group_size 64
+        let json_path = tmp.path().join("distill_q4_teacher.json");
+        let recipe_json = serde_json::json!({
+            "schemaVersion": 2,
+            "method": "distill",
+            "model": { "path": "qwen3-0.6b", "quant": "bf16", "groupSize": 64 },
+            "teacher": {
+                "source": "qwen3-1.7b",
+                "quant": "q4",
+                "groupSize": 32,
+                "topK": 64,
+                "temperature": 1.5
+            },
+            "data": { "trainPath": "train.jsonl" },
+            "train": { "out": "./out_q4_kd" }
+        });
+        std::fs::write(&json_path, serde_json::to_vec_pretty(&recipe_json)?)?;
+        let loaded = TrainRecipeV2::load_from_path(&json_path)?;
+        assert_eq!(loaded.model.quant, "bf16");
+        assert_eq!(loaded.model.group_size, 64);
+        let teacher = loaded
+            .teacher
+            .as_ref()
+            .ok_or_else(|| LmTrainError::Config("missing teacher".to_owned()))?;
+        assert_eq!(teacher.quant.as_deref(), Some("q4"));
+        assert_eq!(teacher.group_size, Some(32));
+
+        let serialized = serde_json::to_string(&loaded)?;
+        let reparsed: TrainRecipeV2 = serde_json::from_str(&serialized)?;
+        assert_eq!(
+            reparsed.teacher.as_ref().and_then(|t| t.quant.as_deref()),
+            Some("q4")
+        );
+        assert_eq!(
+            reparsed.teacher.as_ref().and_then(|t| t.group_size),
+            Some(32)
+        );
+
+        // YAML round-trip: BF16 student + Q8 teacher
+        let yaml_path = tmp.path().join("distill_q8_teacher.yaml");
+        std::fs::write(
+            &yaml_path,
+            r#"schemaVersion: 2
+method: distill
+model:
+  path: qwen3-0.6b
+  quant: bf16
+teacher:
+  source: qwen3-1.7b
+  quant: q8
+  groupSize: 128
+  topK: 32
+  temperature: 2.0
+data:
+  trainPath: train.jsonl
+train:
+  out: ./out_q8_kd
+"#,
+        )?;
+        let loaded_yaml = TrainRecipeV2::load_from_path(&yaml_path)?;
+        let t_yaml = loaded_yaml
+            .teacher
+            .as_ref()
+            .ok_or_else(|| LmTrainError::Config("missing yaml teacher".to_owned()))?;
+        assert_eq!(t_yaml.quant.as_deref(), Some("q8"));
+        assert_eq!(t_yaml.group_size, Some(128));
+
+        // Omitting quant/groupSize omits them from JSON output
+        let omitted_json = serde_json::json!({
+            "schemaVersion": 2,
+            "method": "distill",
+            "model": { "path": "qwen3-0.6b", "quant": "bf16" },
+            "teacher": { "source": "qwen3-1.7b" },
+            "data": { "trainPath": "train.jsonl" },
+            "train": { "out": "./out_inherit" }
+        });
+        let omitted: TrainRecipeV2 = serde_json::from_value(omitted_json)?;
+        omitted.validate()?;
+        let omitted_val = serde_json::to_value(&omitted)?;
+        assert!(omitted_val["teacher"].get("quant").is_none());
+        assert!(omitted_val["teacher"].get("groupSize").is_none());
+
+        // Invalid teacher.quant / teacher.groupSize rejected by validate()
+        let mut bad_q = loaded.clone();
+        if let Some(ref mut t) = bad_q.teacher {
+            t.quant = Some("int2_bogus".to_owned());
+        }
+        assert!(bad_q.validate().is_err());
+
+        let mut bad_gs = loaded;
+        if let Some(ref mut t) = bad_gs.teacher {
+            t.group_size = Some(48);
+        }
+        assert!(bad_gs.validate().is_err());
         Ok(())
     }
 }

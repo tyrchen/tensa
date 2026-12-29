@@ -77,6 +77,13 @@ pub struct TrainDistillArgs {
     /// Optional online teacher model directory, preset, or HF `owner/repo`.
     #[arg(long)]
     pub teacher: Option<String>,
+    /// Optional independent weight quantization for online teacher (`bf16`, `q8`, `q4`,
+    /// `dynamic_q4`). Defaults to inheriting student `model.quant`.
+    #[arg(long)]
+    pub teacher_quant: Option<String>,
+    /// Optional independent quantization group size for online teacher (`32`, `64`, `128`).
+    #[arg(long)]
+    pub teacher_group_size: Option<u32>,
     /// Optional offline pre-extracted teacher Top-K logprobs JSONL cache.
     #[arg(long)]
     pub teacher_cache: Option<PathBuf>,
@@ -328,6 +335,8 @@ pub fn run_train_distill_cli(args: TrainDistillArgs) -> Result<()> {
             .or_else(|| args.teacher_cache.as_ref().map(|p| p.display().to_string()))
             .unwrap_or_default(),
         offline_cache: args.teacher_cache.is_some() && args.teacher.is_none(),
+        quant: args.teacher_quant.clone(),
+        group_size: args.teacher_group_size,
         top_k: args.top_k,
         temperature: args.temperature,
         vocab_map_path: None,

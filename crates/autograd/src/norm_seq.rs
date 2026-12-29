@@ -253,12 +253,13 @@ pub fn rms_norm<B: PrimBackend>(
     eps: f32,
 ) -> Result<Variable<B>> {
     if x.dtype() != DType::F32 {
-        let inv_rms = x.square()?.mean_dim(-1, true)?.add_scalar(eps)?.rsqrt()?;
-        let y = x.mul(&inv_rms)?;
-        return match weight {
-            Some(w) => y.mul(w),
-            None => Ok(y),
-        };
+        // Compute RMSNorm in F32 via the fused single-pass kernel (matching `layer_norm` for
+        // numerical stability under BF16/F16 autocast and F32 master norm weights) and cast back.
+        let orig_dtype = x.dtype();
+        let x32 = x.to_dtype(DType::F32)?;
+        let w32 = weight.map(|w| w.to_dtype(DType::F32)).transpose()?;
+        let y32 = rms_norm(&x32, w32.as_ref(), eps)?;
+        return y32.to_dtype(orig_dtype);
     }
     let w_data = weight.map(Variable::data);
     let (y, rstd) = x.data().rms_norm_fwd(w_data, eps)?;
