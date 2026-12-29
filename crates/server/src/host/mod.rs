@@ -26,7 +26,7 @@ pub use adapter::{
     AdapterRegistration, BackgroundWorkGuard, BackgroundWorkTracker, CapabilityGroup, ChatBackend,
     ChatBackendRegistration, ChatEndpoints, CheckpointDetector, HealthContributor,
     HostRegistrationContext, MetricsSource, ModelAdapter, OpenAiModelCard, RegistrationMode,
-    RequestGuard, ShutdownHook, SpeechBackend,
+    RequestGuard, ShutdownHook, SpeechBackend, StudioPanelDescriptor,
 };
 pub use builder::{Conversations, HostBuilder, Preload};
 pub use config::{Backend, KeepAlive, ModelSpec};

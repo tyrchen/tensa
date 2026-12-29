@@ -377,6 +377,10 @@ pub fn write_model_card(out_dir: &Path, spec: &ModelCardSpec) -> Result<()> {
     let _ = writeln!(md, "```");
 
     fs::write(out_dir.join("README.md"), md)?;
+    // If the artifact directory was already cryptographically sealed (`tensa_artifact.json`),
+    // re-hash the directory so `README.md`, `train_config.json`, `metrics.jsonl`, and
+    // `eval_report.json` are registered cleanly (`clade:DES-563`).
+    crate::artifact::reseal_artifact_files(out_dir)?;
     Ok(())
 }
 

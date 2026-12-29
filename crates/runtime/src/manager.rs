@@ -504,6 +504,11 @@ impl ModelManager {
                         }
                     })
                 };
+                let runtime_metadata = slot
+                    .instance
+                    .as_ref()
+                    .map(|m| m.runtime_metadata())
+                    .unwrap_or_default();
                 ModelSnapshot {
                     descriptor: slot.descriptor.clone(),
                     state: slot.state,
@@ -515,6 +520,7 @@ impl ModelManager {
                     loaded_at_unix_s: slot.loaded_at_unix_s,
                     load_count: slot.load_count,
                     loading_started_at_unix_ms: slot.loading_started_at_unix_ms,
+                    runtime_metadata,
                 }
             })
             .collect();

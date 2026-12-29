@@ -499,6 +499,39 @@ pub fn seal_artifact_dir(
     Ok(manifest)
 }
 
+/// Re-hashes all safe files inside an already-sealed artifact directory and atomically updates
+/// `tensa_artifact.json`, preserving all original cryptographic metadata (schema, kind, base
+/// model, template probe, tokenizer digest, step, and eval summary).
+///
+/// Returns `Ok(None)` if `dir` does not contain a `tensa_artifact.json` manifest yet.
+///
+/// # Errors
+/// Returns an error if the existing manifest is invalid or if any file in `dir` violates artifact
+/// safety rules (symlinks, forbidden extensions, unreadable files).
+#[allow(clippy::disallowed_methods)]
+pub fn reseal_artifact_files(dir: &Path) -> Result<Option<ArtifactManifestV1>> {
+    let Some(mut manifest) = read_artifact_manifest(dir)? else {
+        return Ok(None);
+    };
+    let rel_files = collect_safe_artifact_files(dir)?;
+    let mut files = BTreeMap::new();
+    for rel in rel_files {
+        if rel == ARTIFACT_MANIFEST_FILE {
+            continue;
+        }
+        let (sha256, bytes) = sha256_hex_file(&dir.join(&rel))?;
+        files.insert(rel, ArtifactFileEntry { sha256, bytes });
+    }
+    manifest.files = files;
+
+    let json_bytes = serde_json::to_vec_pretty(&manifest)?;
+    let tmp_path = dir.join(".tensa_artifact.json.tmp");
+    let dst_path = dir.join(ARTIFACT_MANIFEST_FILE);
+    fs::write(&tmp_path, json_bytes)?;
+    fs::rename(&tmp_path, &dst_path)?;
+    Ok(Some(manifest))
+}
+
 /// Reads `tensa_artifact.json` from `dir`, returning `Ok(None)` when absent.
 ///
 /// # Errors
@@ -751,6 +784,43 @@ mod tests {
         assert!(!ok.legacy_compat);
         assert!(ok.probe_verified);
         assert_eq!(ok.files_checked, 2);
+
+        // Post-export metadata files (`README.md`, `metrics.jsonl`, `train_config.json`) written
+        // after initial sealing must verify cleanly once `reseal_artifact_files` runs, while
+        // subsequent tampering is still caught.
+        fs::write(tmp.path().join("README.md"), b"# Model Card\n").expect("write readme");
+        fs::write(tmp.path().join("metrics.jsonl"), b"{\"step\":1}\n").expect("write metrics");
+        let resealed = reseal_artifact_files(tmp.path())
+            .expect("reseal ok")
+            .expect("manifest present");
+        assert_eq!(resealed.files.len(), 4);
+        assert_eq!(resealed.step, 42);
+        let ok_after = verify_artifact_dir(
+            tmp.path(),
+            &ArtifactVerifyOptions {
+                strict: true,
+                expected_template: Some(tmpl.clone()),
+                expected_tokenizer_sha256: None,
+                expected_model_type: Some("qwen3".to_owned()),
+            },
+        )
+        .expect("verify after reseal");
+        assert_eq!(ok_after.files_checked, 4);
+        fs::write(tmp.path().join("README.md"), b"# Tampered\n").expect("tamper readme");
+        assert!(
+            verify_artifact_dir(
+                tmp.path(),
+                &ArtifactVerifyOptions {
+                    strict: true,
+                    expected_template: Some(tmpl.clone()),
+                    expected_tokenizer_sha256: None,
+                    expected_model_type: Some("qwen3".to_owned()),
+                },
+            )
+            .is_err()
+        );
+        // Restore original README before subsequent template-drift check.
+        fs::write(tmp.path().join("README.md"), b"# Model Card\n").expect("restore readme");
 
         // Template drift (single newline difference!) must be rejected.
         let drifted = ChatTemplate::from_source(

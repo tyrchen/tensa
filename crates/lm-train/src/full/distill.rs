@@ -220,6 +220,8 @@ impl<B: Backend> TeacherForwardScratch<B> {
         let inter = cfg.intermediate_size;
         let alloc_bf16 = |elems: usize| dev.alloc_buffer((elems * 2).max(16), Placement::Device);
         let alloc_f32 = |elems: usize| dev.alloc_buffer((elems * 4).max(16), Placement::Device);
+        let cce_scratch = CceScratch::with_adaptive_budget(dev)?;
+        let distill_scratch = DistillScratch::for_cce(dev, &cce_scratch)?;
 
         Ok(Self {
             cap_s: cap,
@@ -245,8 +247,8 @@ impl<B: Backend> TeacherForwardScratch<B> {
             down_out: alloc_bf16(cap * d)?,
             post_ffn_tmp: alloc_bf16(cap * d)?,
             rope: RopeCache::build(dev, cfg, cap.max(16))?,
-            cce_scratch: CceScratch::with_defaults(dev)?,
-            distill_scratch: DistillScratch::with_defaults(dev)?,
+            cce_scratch,
+            distill_scratch,
         })
     }
 

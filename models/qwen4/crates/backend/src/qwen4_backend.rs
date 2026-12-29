@@ -52,6 +52,10 @@ pub struct LaunchTuning {
     /// Use compact active-expert list (`expert_offsets[E+1..]`) and `grid.z = min(E, S*top_k)` in
     /// `moe_grouped_prefill_4b`.
     pub grouped_moe_compact_experts: bool,
+    /// Split hot routed MoE experts across `grid.y` M-tiles for large prefill batches (`S >= 256`)
+    /// when the backend's grouped MoE kernels support `tgid.y`/`num_tgs.y` striding (`true` on
+    /// Metal, `false` on CUDA, `clade:DES-566`).
+    pub grouped_moe_m_tile_splits: bool,
     /// Maximum `S` where `moe_grouped_prefill_4b` dispatches zero-TG-memory compact active-expert
     /// QMV kernels (`moe_compact_qmv_gate_up_4b` / `moe_compact_qmv_down_4b`) instead of tiled NAX
     /// `moe_grouped_*` (`15` on Metal so `S = 2..15` avoids NAX 16x32 padding waste, `0` on CUDA).
@@ -160,6 +164,7 @@ mod metal_impl {
             grouped_moe_gate_up_bn: 64,
             grouped_moe_down_bn: 64,
             grouped_moe_compact_experts: true,
+            grouped_moe_m_tile_splits: true,
             compact_moe_qmv_max_s: 16,
             small_m_fused_max_s: 16,
             nax_cb_qmm: profile.has_nax
@@ -199,6 +204,7 @@ mod metal_impl {
             let m2_max = GpuProfile::from_device_caps("Apple M2 Max", true, false);
             let t2 = metal_launch_tuning(m2_max);
             assert_eq!(t2.narrow_qmv_max_n, 1024);
+            assert!(t2.grouped_moe_m_tile_splits);
             assert!(t2.prefer_narrow_qmv(1024, 2048));
             assert!(!t2.prefer_narrow_qmv(2048, 2048));
 
@@ -295,6 +301,7 @@ mod cuda_impl {
                 grouped_moe_gate_up_bn: 8,
                 grouped_moe_down_bn: 32,
                 grouped_moe_compact_experts: true,
+                grouped_moe_m_tile_splits: false,
                 compact_moe_qmv_max_s: 0,
                 small_m_fused_max_s: 0,
                 nax_cb_qmm: false,

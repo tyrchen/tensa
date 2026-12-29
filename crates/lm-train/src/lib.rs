@@ -81,8 +81,8 @@ pub use artifact::{
     ARTIFACT_MANIFEST_FILE, ARTIFACT_SCHEMA_V1, ArtifactEvalSummary, ArtifactFileEntry,
     ArtifactKind, ArtifactManifestV1, ArtifactProbe, ArtifactVerifyOptions, ArtifactVerifyReport,
     SealArtifactParams, build_artifact_probe, canonical_probe_messages, compute_template_digests,
-    encode_text_with_tokenizer_file, read_artifact_manifest, seal_artifact_dir, sha256_hex_bytes,
-    sha256_hex_file, verify_artifact_dir,
+    encode_text_with_tokenizer_file, read_artifact_manifest, reseal_artifact_files,
+    seal_artifact_dir, sha256_hex_bytes, sha256_hex_file, verify_artifact_dir,
 };
 pub use asr_train::{
     AsrArchKind, AsrPairExample, AutAsrEpochMetrics, AutAsrExportReport, AutAsrModelSpec,

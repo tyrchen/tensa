@@ -275,7 +275,13 @@ impl<B: Backend> CartridgeTrainer<B> {
         let prefix_bf16 = dev.device_buffer_from_slice(&prefix_bf16_host)?;
         let rope = RopeCache::build(dev, cfg, 1024)?;
         let scratch = CartridgeScratch::allocate(dev, cfg, config.num_slots, 256)?;
-        let cce_scratch = CceScratch::allocate(dev, config.cce_chunk_s, config.cce_chunk_v)?;
+        let cce_scratch = if config.cce_chunk_s == CceScratch::<B>::DEFAULT_CHUNK_S
+            && config.cce_chunk_v == CceScratch::<B>::DEFAULT_CHUNK_V
+        {
+            CceScratch::with_adaptive_budget(dev)?
+        } else {
+            CceScratch::allocate(dev, config.cce_chunk_s, config.cce_chunk_v)?
+        };
 
         Ok(Self {
             model,

@@ -264,6 +264,7 @@ pub struct LoadedInkling2Model {
     model_id: String,
     memory_bytes: u64,
     capabilities: Vec<ModelCapability>,
+    runtime_metadata: std::collections::BTreeMap<String, String>,
 }
 
 impl fmt::Debug for LoadedInkling2Model {
@@ -308,6 +309,10 @@ impl LoadedModel for LoadedInkling2Model {
 
     fn memory_bytes(&self) -> u64 {
         self.memory_bytes
+    }
+
+    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
+        self.runtime_metadata.clone()
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -395,6 +400,18 @@ impl ModelLoader for Inkling2ModelLoader {
         let tokenizer = chat_model.tokenizer();
         let vision_config = chat_model.vision_config().cloned();
         self.metrics.set_active_gpu_bytes(memory_bytes);
+        let mut runtime_metadata = std::collections::BTreeMap::new();
+        runtime_metadata.insert(
+            "kv".to_owned(),
+            format!("{:?}", self.kv_precision).to_ascii_lowercase(),
+        );
+        runtime_metadata.insert("max_ctx".to_owned(), self.max_context.to_string());
+        if self.enable_mtp {
+            runtime_metadata.insert("mtp".to_owned(), "enabled".to_owned());
+        }
+        if vision_config.is_some() {
+            runtime_metadata.insert("vision".to_owned(), "enabled".to_owned());
+        }
         Ok(Box::new(LoadedInkling2Model {
             model: Some(Arc::new(Mutex::new(chat_model))),
             tokenizer,
@@ -404,6 +421,7 @@ impl ModelLoader for Inkling2ModelLoader {
             model_id,
             memory_bytes,
             capabilities: vec![ModelCapability::Chat],
+            runtime_metadata,
         }))
     }
 }

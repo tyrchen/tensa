@@ -755,6 +755,32 @@ impl MetalContext {
         &self.queue
     }
 
+    /// Adopts a `+1` retained external `MTLStorageModeShared` `id<MTLBuffer>` (such as a zero-copy
+    /// `IOSurface`-backed `newBufferWithBytesNoCopy:` buffer) created on [`Self::device`]
+    /// (`clade:DES-566`).
+    ///
+    /// # Safety
+    ///
+    /// - `raw_mtl_buffer` must be a valid `+1` retained `id<MTLBuffer>` created on this context's
+    ///   `MTLDevice` whose underlying memory stays valid until the Metal deallocator runs.
+    /// - Callers sharing the backing pages with another hardware engine must synchronize GPU and
+    ///   external access explicitly and must not create overlapping mutable host slices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if the buffer is null, non-shared, or smaller than
+    /// `len_bytes`.
+    #[allow(unsafe_code)]
+    pub unsafe fn wrap_raw_shared_buffer(
+        &self,
+        raw_mtl_buffer: *mut std::ffi::c_void,
+        len_bytes: usize,
+    ) -> Result<MetalBuffer> {
+        let tracker = self.mtl4.as_ref().map(|rt| rt.tracker());
+        // SAFETY: caller upholds ownership, device affinity, and synchronization invariants.
+        unsafe { MetalBuffer::from_raw_shared(raw_mtl_buffer, len_bytes, tracker) }
+    }
+
     /// Loads a raw AOT-compiled `.metallib` byte slice into a dedicated [`MetalLibrary`].
     ///
     /// # Errors

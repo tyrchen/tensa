@@ -2082,6 +2082,13 @@ fn test_should_match_sdpa_fa2_bwd_large_causal_gqa_with_and_without_lse() {
             2_usize,
             128_usize,
         ),
+        (
+            "FA2_Causal_GQA_OddHd65_s137",
+            137_usize,
+            8_usize,
+            2_usize,
+            65_usize,
+        ),
     ] {
         let q = rng.bf16_vec(s * nh * hd, 0.45);
         let k = rng.bf16_vec(s * kvh * hd, 0.45);
@@ -2495,4 +2502,48 @@ fn test_should_match_cce_multistream_parallel_and_pingpong() {
     assert!(err_lp < 2e-3, "CCE multistream logprob rel_l2={err_lp:.6}");
     assert!(err_dh < 1e-2, "CCE multistream dH rel_l2={err_dh:.6}");
     assert!(err_dw < 5e-3, "CCE multistream dW rel_l2={err_dw:.6}");
+
+    // Adaptive budget + 2-`uint4` single-pass boundary widths (`2056`, `4096`, `4104`, `DES-567`).
+    let mut extra_scratches: Vec<(&str, CceScratch<_>)> = vec![(
+        "adaptive",
+        CceScratch::with_adaptive_budget(dev.as_ref()).unwrap(),
+    )];
+    for (tag, cv) in [("cv2056", 2056_usize), ("cv4096", 4096), ("cv4104", 4104)] {
+        extra_scratches.push((tag, CceScratch::allocate(dev.as_ref(), 64, cv).unwrap()));
+    }
+    for (tag, scratch) in &extra_scratches {
+        let mut b_ad = dev.begin_batch().unwrap();
+        ops.chunked_ce_bwd_bf16_ex(
+            &mut b_ad,
+            &buf_h,
+            &buf_w,
+            &buf_t,
+            &buf_rw,
+            &got_dh,
+            Some(&got_dw),
+            &got_loss,
+            &got_lp,
+            scratch,
+            &params,
+            false,
+        )
+        .unwrap();
+        b_ad.commit_and_wait().unwrap();
+        assert!(
+            rel_l2_f32(&got_loss.to_vec::<f32>().unwrap(), &ref_loss_f64) < 2e-3,
+            "CCE {tag} loss mismatch"
+        );
+        assert!(
+            rel_l2_f32(&got_lp.to_vec::<f32>().unwrap(), &ref_lp_f64) < 2e-3,
+            "CCE {tag} logprob mismatch"
+        );
+        assert!(
+            rel_l2_bf16(&got_dh.to_vec::<bf16>().unwrap(), &ref_dh_f64) < 1e-2,
+            "CCE {tag} dH mismatch"
+        );
+        assert!(
+            rel_l2_f32(&got_dw.to_vec::<f32>().unwrap(), &ref_dw_f64) < 5e-3,
+            "CCE {tag} dW mismatch"
+        );
+    }
 }

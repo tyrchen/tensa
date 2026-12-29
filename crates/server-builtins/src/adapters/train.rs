@@ -1,7 +1,9 @@
 //! Dedicated Causal LM and training services, outside runtime memory admission.
 
+use std::path::Path;
+
 use tensa_lm_train::BaseQuantMode;
-use tensa_server::host::ChatBackendRegistration;
+use tensa_server::host::{ChatBackendRegistration, KeepAlive};
 use tokio::sync::Semaphore;
 
 use super::*;

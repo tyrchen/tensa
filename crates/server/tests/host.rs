@@ -495,3 +495,154 @@ async fn shutdown_waits_for_externally_mounted_sse_body_to_drain() -> Result<()>
     assert_eq!(fixture.0.load(Ordering::SeqCst), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn runtime_status_and_capabilities_advertise_panels_and_model_metadata() -> Result<()> {
+    use std::collections::BTreeMap;
+
+    use tensa_server::host::StudioPanelDescriptor;
+
+    #[derive(Debug)]
+    struct MetaModel;
+
+    impl LoadedModel for MetaModel {
+        fn memory_bytes(&self) -> u64 {
+            128
+        }
+        fn capabilities(&self) -> &[ModelCapability] {
+            &[ModelCapability::Chat]
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn runtime_metadata(&self) -> BTreeMap<String, String> {
+            BTreeMap::from([("accelerator".to_owned(), "custom-fast-fp16".to_owned())])
+        }
+    }
+
+    #[derive(Debug)]
+    struct PanelPlugin {
+        panel_id: &'static str,
+        order: i32,
+        register_model: bool,
+    }
+
+    impl ModelLoader for PanelPlugin {
+        fn load(&self, _desc: &ModelDescriptor) -> tensa_runtime::Result<Box<dyn LoadedModel>> {
+            Ok(Box::new(MetaModel))
+        }
+    }
+
+    impl CapabilityPlugin for PanelPlugin {
+        fn name(&self) -> &'static str {
+            self.panel_id
+        }
+
+        fn register(
+            &self,
+            ctx: &mut PluginContext<'_>,
+        ) -> Result<Option<PluginRegistration>, String> {
+            let mut registered_models = Vec::new();
+            if self.register_model {
+                ctx.models
+                    .try_register_model(
+                        ModelDescriptor {
+                            id: "meta-chat".into(),
+                            family: "custom".into(),
+                            capabilities: vec![ModelCapability::Chat],
+                            estimated_bytes: 128,
+                            source_path: None,
+                            default_keep_alive_s: None,
+                        },
+                        Arc::new(Self {
+                            panel_id: self.panel_id,
+                            order: self.order,
+                            register_model: false,
+                        }),
+                    )
+                    .map_err(|e| e.to_string())?;
+                registered_models.push("meta-chat".into());
+            }
+            let panel = StudioPanelDescriptor::new(
+                self.panel_id,
+                self.panel_id,
+                "cpu",
+                format!("/ext/{}", self.panel_id),
+            )
+            .map_err(|e| e.to_string())?
+            .with_order(self.order);
+            Ok(Some(PluginRegistration {
+                registered_models,
+                advertised_capabilities: vec!["chat".into()],
+                studio_panels: vec![panel],
+                root_router: Some(Router::new().route(
+                    &format!("/ext/{}", self.panel_id),
+                    get(|| async { "panel-ok" }),
+                )),
+                ..Default::default()
+            }))
+        }
+    }
+
+    let Some(backend) = open_backend_or_skip()? else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+
+    // Duplicate studio panel IDs must be rejected at build time.
+    let dup = TensaHost::builder()
+        .backend(backend.clone())
+        .data_dir(dir.path())
+        .plugin(Box::new(PanelPlugin {
+            panel_id: "dup-panel",
+            order: 1,
+            register_model: false,
+        }))
+        .plugin(Box::new(PanelPlugin {
+            panel_id: "dup-panel",
+            order: 2,
+            register_model: false,
+        }))
+        .build()
+        .await;
+    assert!(matches!(dup, Err(HostError::InvalidConfiguration(_))));
+
+    let host = TensaHost::builder()
+        .backend(backend)
+        .data_dir(dir.path())
+        .plugin(Box::new(PanelPlugin {
+            panel_id: "panel-b",
+            order: 20,
+            register_model: true,
+        }))
+        .plugin(Box::new(PanelPlugin {
+            panel_id: "panel-a",
+            order: 10,
+            register_model: false,
+        }))
+        .preload(Preload::All)
+        .build()
+        .await?;
+
+    let status_body = request(&host, "/v1/runtime/status").await?;
+    let status_json: serde_json::Value = serde_json::from_str(&status_body)?;
+    assert_eq!(status_json["capabilities"], serde_json::json!(["chat"]));
+    assert_eq!(status_json["studioPanels"][0]["id"], "panel-a");
+    assert_eq!(status_json["studioPanels"][1]["id"], "panel-b");
+
+    let caps_body = request(&host, "/v1/runtime/capabilities").await?;
+    let caps_json: serde_json::Value = serde_json::from_str(&caps_body)?;
+    assert_eq!(caps_json["capabilities"], serde_json::json!(["chat"]));
+    assert_eq!(caps_json["studioPanels"].as_array().map(Vec::len), Some(2));
+
+    let models_body = request(&host, "/v1/runtime/models").await?;
+    let models_json: serde_json::Value = serde_json::from_str(&models_body)?;
+    assert_eq!(
+        models_json["models"][0]["runtimeMetadata"]["accelerator"],
+        "custom-fast-fp16"
+    );
+
+    assert_eq!(request(&host, "/ext/panel-a").await?, "panel-ok");
+    host.shutdown().await?;
+    Ok(())
+}

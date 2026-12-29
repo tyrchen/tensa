@@ -13,6 +13,7 @@ pub mod chat_catalog;
 pub mod chat_dispatch;
 pub mod chat_metrics;
 pub mod host;
+pub mod kit;
 pub mod plugin;
 pub mod registry;
 pub mod routes;
@@ -136,6 +137,10 @@ pub struct TensaServerState {
     pub health_contributors: Vec<Arc<dyn host::HealthContributor>>,
     /// Lightweight telemetry sources registered by adapters.
     pub metrics_sources: Vec<Arc<dyn host::MetricsSource>>,
+    /// Deduplicated capability slugs advertised by adapters and plugins (`clade:DES-566`).
+    pub advertised_capabilities: Vec<String>,
+    /// Extension UI panels surfaced to Tensa Studio via `/v1/runtime/status` (`clade:DES-566`).
+    pub studio_panels: Vec<host::StudioPanelDescriptor>,
     /// Type-erased extension bag allowing adapters to attach shared domain state without coupling
     /// the pure host kernel to concrete model types.
     extensions: Arc<RwLock<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>>,
@@ -154,6 +159,8 @@ impl std::fmt::Debug for TensaServerState {
             .field("request_guards", &self.request_guards.len())
             .field("health_contributors", &self.health_contributors.len())
             .field("metrics_sources", &self.metrics_sources.len())
+            .field("advertised_capabilities", &self.advertised_capabilities)
+            .field("studio_panels", &self.studio_panels.len())
             .finish_non_exhaustive()
     }
 }
@@ -179,6 +186,8 @@ impl TensaServerState {
             request_guards: Vec::new(),
             health_contributors: Vec::new(),
             metrics_sources: Vec::new(),
+            advertised_capabilities: Vec::new(),
+            studio_panels: Vec::new(),
             extensions: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -245,6 +254,7 @@ pub fn build_unified_router_with_extensions(
         .route("/models", get(routes::catalog_models))
         .route("/models/{id}", get(routes::catalog_model))
         .route("/runtime/status", get(routes::runtime_status))
+        .route("/runtime/capabilities", get(routes::runtime_capabilities))
         .route("/runtime/events", get(routes::runtime_events))
         .route("/runtime/models", get(routes::runtime_models))
         .route("/runtime/models/load", post(routes::runtime_load_model))

@@ -206,7 +206,9 @@ pub struct CommandBatch {
     retain: bool,
     concurrent: bool,
     kernel: Option<sys::CUfunction>,
+    kernel_smem_cap: Option<Arc<std::sync::atomic::AtomicUsize>>,
     kernel_name: Option<Arc<str>>,
+    dynamic_smem_bytes: u32,
     storage: BatchStorage,
     /// Primary CUDA module referenced by recorded launches (retained once per batch).
     module: Option<Arc<CudaModule>>,
@@ -277,7 +279,9 @@ impl CommandBatch {
             retain: !opts.caller_keeps_alive,
             concurrent: opts.concurrent,
             kernel: None,
+            kernel_smem_cap: None,
             kernel_name: None,
+            dynamic_smem_bytes: 0,
             storage,
             module: None,
             extra_modules: Vec::new(),
@@ -409,6 +413,7 @@ impl CommandBatch {
                     function,
                     grid: (blocks.0, gy, gz),
                     block,
+                    shared_mem_bytes: self.dynamic_smem_bytes,
                     params,
                 });
                 if profile_kernels_enabled() {
@@ -1045,7 +1050,14 @@ impl CommandBatch {
             // `keep_alive`.
             #[allow(unsafe_code)]
             unsafe {
-                result::launch_kernel(launch.function, launch.grid, launch.block, 0, raw_s, params)
+                result::launch_kernel(
+                    launch.function,
+                    launch.grid,
+                    launch.block,
+                    launch.shared_mem_bytes,
+                    raw_s,
+                    params,
+                )
             }
             .map_err(|err| BackendError::Execution(format!("cuLaunchKernel failed: {err}")))?;
             if prof {
@@ -1153,6 +1165,8 @@ impl CommandBatch {
 impl KernelEncoder<CudaContext> for CommandBatch {
     fn set_kernel(&mut self, kernel: &CudaKernel) -> Result<()> {
         self.kernel = Some(kernel.cu_function());
+        self.kernel_smem_cap = Some(Arc::clone(kernel.configured_dynamic_smem_bytes()));
+        self.dynamic_smem_bytes = 0;
         if profile_kernels_enabled() {
             self.kernel_name = Some(Arc::from(kernel.name()));
         }
@@ -1209,6 +1223,47 @@ impl KernelEncoder<CudaContext> for CommandBatch {
             );
         }
         *self.slot_mut(index) = Slot::Bytes { start, len };
+        Ok(())
+    }
+
+    fn set_dynamic_smem_bytes(&mut self, bytes: usize) -> Result<()> {
+        let bytes_u32 = u32::try_from(bytes).map_err(|_| BackendError::InvalidArgs {
+            kernel: "CommandBatch::set_dynamic_smem_bytes",
+            reason: format!("dynamic shared memory {bytes} bytes exceeds u32::MAX"),
+        })?;
+        self.dynamic_smem_bytes = bytes_u32;
+        if let (Some(func), Some(cap)) = (self.kernel, &self.kernel_smem_cap)
+            && bytes > cap.load(Ordering::Acquire)
+        {
+            let bytes_i32 = i32::try_from(bytes).map_err(|_| BackendError::InvalidArgs {
+                kernel: "CommandBatch::set_dynamic_smem_bytes",
+                reason: format!("dynamic shared memory {bytes} bytes exceeds i32::MAX"),
+            })?;
+            self.stream.context().bind_to_thread().map_err(|err| {
+                BackendError::Execution(format!("CUDA context bind failed: {err}"))
+            })?;
+            // SAFETY: `func` is a live `CUfunction` owned by a loaded module retained on `self`,
+            // and the owning CUDA context was just bound to the current thread.
+            #[allow(unsafe_code)]
+            let rc = unsafe {
+                let _ = sys::cuFuncSetAttribute(
+                    func,
+                    sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    100,
+                );
+                sys::cuFuncSetAttribute(
+                    func,
+                    sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    bytes_i32,
+                )
+            };
+            if rc != sys::CUresult::CUDA_SUCCESS {
+                return Err(BackendError::Execution(format!(
+                    "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES={bytes}) failed: {rc:?}"
+                )));
+            }
+            cap.fetch_max(bytes, Ordering::AcqRel);
+        }
         Ok(())
     }
 

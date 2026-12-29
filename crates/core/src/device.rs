@@ -243,6 +243,11 @@ pub trait Backend: fmt::Debug + Sized + Send + Sync + 'static {
     /// Recommended upper bound for the resident working set in bytes.
     fn recommended_max_working_set_bytes(&self) -> u64;
 
+    /// Maximum opt-in dynamic shared memory per block in bytes (`0` on CPU/Metal).
+    fn max_dynamic_smem_bytes(&self) -> usize {
+        0
+    }
+
     /// Allocates `len_bytes` with the given placement. Contents are unspecified.
     ///
     /// # Errors
@@ -942,6 +947,14 @@ pub trait KernelEncoder<B: Backend> {
     ///
     /// Returns [`crate::BackendError::InvalidArgs`] when the value is too large.
     fn set_bytes<T: Copy>(&mut self, index: usize, value: &T) -> Result<()>;
+
+    /// Configures opt-in dynamic shared memory in bytes for subsequent dispatches (reset on
+    /// [`Self::set_kernel`]; no-op on CPU/Metal).
+    /// # Errors
+    /// Returns an error if `bytes` exceeds the device opt-in shared memory limit.
+    fn set_dynamic_smem_bytes(&mut self, _bytes: usize) -> Result<()> {
+        Ok(())
+    }
 
     /// Launches the bound kernel over exactly `grid` threads in threadgroups of `threadgroup`.
     ///

@@ -430,6 +430,7 @@ fn cpu_test_launch_tuning() -> LaunchTuning {
         grouped_moe_gate_up_bn: 64,
         grouped_moe_down_bn: 64,
         grouped_moe_compact_experts: false,
+        grouped_moe_m_tile_splits: false,
         compact_moe_qmv_max_s: 0,
         small_m_fused_max_s: 0,
         nax_cb_qmm: false,

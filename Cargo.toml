@@ -138,7 +138,8 @@ tensa-import = { version = "0.17.1", path = "crates/import" }
 tensa-nn = { version = "0.17.1", path = "crates/nn" }
 tensa-optim = { version = "0.17.1", path = "crates/optim" }
 tensa-server = { version = "0.17.1", path = "crates/server", default-features = false }
-tensa-server-builtins = { path = "crates/server-builtins", default-features = false }
+tensa-server-builtins = { version = "0.17.1", path = "crates/server-builtins", default-features = false }
+tensa-studio = { version = "0.17.1", path = "crates/studio" }
 tensa-tensor = { version = "0.17.1", path = "crates/tensor" }
 tensa-vision-train = { version = "0.17.1", path = "crates/vision-train" }
 
@@ -164,7 +165,7 @@ tensa-index-tts = { version = "0.17.1", path = "models/index-tts/crates/engine" 
 tensa-cosyvoice3 = { version = "0.17.1", path = "models/cosyvoice3/crates/engine" }
 
 # f5-tts model crate
-tensa-f5-tts = { path = "models/f5-tts/crates/f5-tts", default-features = false }
+tensa-f5-tts = { version = "0.17.1", path = "models/f5-tts/crates/f5-tts", default-features = false }
 
 # ace-music model crate
 tensa-ace-music = { version = "0.17.1", path = "models/ace-music/crates/engine" }

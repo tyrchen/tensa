@@ -7,7 +7,7 @@
 
 use std::{
     any::Any,
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -22,9 +22,10 @@ use tensa_qwen4::{
     core::{FinishReason, ImageSpanMeta, SamplingParams, ServerConfig, StateId},
     engine::{
         BatchedDecodeWorkspace, BatchedSlotPrep, DEFAULT_VISION_EMBED_CACHE_BYTES, DefaultBackend,
-        GrammarDriver, ModelCache, ModelLoadOptions, MultimodalPrefillOutcome, PreparedQwen4Image,
-        Qwen4Model, SamplingConfig, SavedSnapshotInfo, StreamGenerationStats, StreamSession,
-        StreamStepOutcome, VisionConfig, VisionEmbedCache, slot_sampling_views,
+        GrammarDriver, ModelCache, ModelLoadOptions, MultimodalPrefillOutcome,
+        PrefillAcceleratorFactory, PreparedQwen4Image, Qwen4Model, SamplingConfig,
+        SavedSnapshotInfo, StreamGenerationStats, StreamSession, StreamStepOutcome, VisionConfig,
+        VisionEmbedCache, slot_sampling_views,
     },
     tokenizer::{GuidanceMatcher, guidance::OwnedGrammarDriver},
 };
@@ -536,6 +537,7 @@ impl ActorHandle {
 pub struct EngineActor {
     handle: Option<ActorHandle>,
     wired_bytes: u64,
+    accelerator_name: Option<String>,
     shutdown: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
 }
@@ -551,7 +553,7 @@ impl EngineActor {
         metrics: Arc<ServerMetrics>,
         message_end_tokens: Vec<u32>,
     ) -> anyhow::Result<Self> {
-        Self::spawn_inner(None, cfg, metrics, message_end_tokens)
+        Self::spawn_inner(None, cfg, metrics, message_end_tokens, None)
     }
 
     /// Spawns the dedicated OS GPU thread (`qwen4-gpu`) mounted onto a shared `tensa` GPU
@@ -566,7 +568,29 @@ impl EngineActor {
         metrics: Arc<ServerMetrics>,
         message_end_tokens: Vec<u32>,
     ) -> anyhow::Result<Self> {
-        Self::spawn_inner(Some(backend), cfg, metrics, message_end_tokens)
+        Self::spawn_inner(Some(backend), cfg, metrics, message_end_tokens, None)
+    }
+
+    /// Spawns the dedicated OS GPU thread (`qwen4-gpu`) on a shared backend context with an
+    /// optional out-of-tree [`PrefillAcceleratorFactory`] (`clade:DES-566`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if model loading or warmup fails.
+    pub fn spawn_on_with_accelerator(
+        backend: Arc<DefaultBackend>,
+        cfg: ServerConfig,
+        metrics: Arc<ServerMetrics>,
+        message_end_tokens: Vec<u32>,
+        prefill_accelerator: Option<Arc<dyn PrefillAcceleratorFactory<DefaultBackend>>>,
+    ) -> anyhow::Result<Self> {
+        Self::spawn_inner(
+            Some(backend),
+            cfg,
+            metrics,
+            message_end_tokens,
+            prefill_accelerator,
+        )
     }
 
     fn spawn_inner(
@@ -574,10 +598,12 @@ impl EngineActor {
         cfg: ServerConfig,
         metrics: Arc<ServerMetrics>,
         message_end_tokens: Vec<u32>,
+        prefill_accelerator: Option<Arc<dyn PrefillAcceleratorFactory<DefaultBackend>>>,
     ) -> anyhow::Result<Self> {
         let (cmd_tx, cmd_rx) =
             flume::bounded::<ActorCommand>(cfg.max_concurrency.max(8).saturating_mul(2));
-        let (ready_tx, ready_rx) = oneshot::channel::<anyhow::Result<(EngineInfo, u64)>>();
+        let (ready_tx, ready_rx) =
+            oneshot::channel::<anyhow::Result<(EngineInfo, u64, Option<String>)>>();
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_thread = Arc::clone(&shutdown);
         let alive = Arc::new(AtomicBool::new(true));
@@ -591,6 +617,7 @@ impl EngineActor {
                     cfg,
                     metrics,
                     message_end_tokens,
+                    prefill_accelerator,
                     cmd_rx,
                     shutdown_thread,
                     alive_thread,
@@ -598,7 +625,7 @@ impl EngineActor {
                 );
             })?;
 
-        let (info, wired_bytes) = ready_rx
+        let (info, wired_bytes, accelerator_name) = ready_rx
             .blocking_recv()
             .map_err(|_| anyhow::anyhow!("qwen4-gpu thread exited before signaling readiness"))??;
 
@@ -609,6 +636,7 @@ impl EngineActor {
                 alive,
             }),
             wired_bytes,
+            accelerator_name,
             shutdown,
             join: Some(join),
         })
@@ -644,6 +672,12 @@ impl EngineActor {
     #[must_use]
     pub const fn wired_bytes(&self) -> u64 {
         self.wired_bytes
+    }
+
+    /// Active external prefill accelerator name, if attached.
+    #[must_use]
+    pub fn accelerator_name(&self) -> Option<&str> {
+        self.accelerator_name.as_deref()
     }
 
     /// Signals graceful shutdown and joins the OS GPU thread immediately.
@@ -728,6 +762,26 @@ impl LoadedModel for LoadedQwen4Engine {
         &self.capabilities
     }
 
+    fn runtime_metadata(&self) -> BTreeMap<String, String> {
+        let mut meta = BTreeMap::new();
+        if let Qwen4EngineInner::Real(actor) = &self.inner {
+            if let Some(accel) = actor.accelerator_name() {
+                meta.insert("accelerator".to_owned(), accel.to_owned());
+            }
+            if let Some(handle) = &actor.handle {
+                let info = handle.info();
+                meta.insert("layers".to_owned(), info.num_layers.to_string());
+                if info.mtp_available {
+                    meta.insert("mtp".to_owned(), format!("k{}", info.mtp_draft_depth));
+                }
+                if info.supports_vision {
+                    meta.insert("vision".to_owned(), "enabled".to_owned());
+                }
+            }
+        }
+        meta
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -741,6 +795,7 @@ pub struct Qwen4EngineLoader {
     config: ServerConfig,
     metrics: Arc<ServerMetrics>,
     message_end_tokens: Vec<u32>,
+    prefill_accelerator: Option<Arc<dyn PrefillAcceleratorFactory<DefaultBackend>>>,
 }
 
 impl Qwen4EngineLoader {
@@ -757,7 +812,18 @@ impl Qwen4EngineLoader {
             config,
             metrics,
             message_end_tokens,
+            prefill_accelerator: None,
         }
+    }
+
+    /// Attaches an optional out-of-tree [`PrefillAcceleratorFactory`] to every loaded engine.
+    #[must_use]
+    pub fn with_prefill_accelerator(
+        mut self,
+        factory: Arc<dyn PrefillAcceleratorFactory<DefaultBackend>>,
+    ) -> Self {
+        self.prefill_accelerator = Some(factory);
+        self
     }
 }
 
@@ -767,11 +833,12 @@ impl ModelLoader for Qwen4EngineLoader {
         if let Some(ref dir) = desc.source_path {
             cfg.model_dir.clone_from(dir);
         }
-        let actor = EngineActor::spawn_on(
+        let actor = EngineActor::spawn_on_with_accelerator(
             Arc::clone(&self.backend),
             cfg,
             Arc::clone(&self.metrics),
             self.message_end_tokens.clone(),
+            self.prefill_accelerator.clone(),
         )
         .map_err(|err| RuntimeError::LoadFailed {
             id: desc.id.clone(),
@@ -1778,10 +1845,11 @@ fn run_gpu_thread(
     cfg: ServerConfig,
     metrics: Arc<ServerMetrics>,
     message_end_tokens: Vec<u32>,
+    prefill_accelerator: Option<Arc<dyn PrefillAcceleratorFactory<DefaultBackend>>>,
     rx: flume::Receiver<ActorCommand>,
     shutdown: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
-    ready_tx: oneshot::Sender<anyhow::Result<(EngineInfo, u64)>>,
+    ready_tx: oneshot::Sender<anyhow::Result<(EngineInfo, u64, Option<String>)>>,
 ) {
     let _liveness = LivenessGuard(alive);
 
@@ -1810,8 +1878,21 @@ fn run_gpu_thread(
         ..ModelLoadOptions::default()
     };
     let model = match shared_backend {
-        Some(ctx) => EngineModel::from_dir_on(ctx, &cfg.model_dir, &load_opts),
-        None => EngineModel::from_dir_with_load_options(&cfg.model_dir, &load_opts),
+        Some(ctx) => EngineModel::from_dir_on_with_accelerator(
+            ctx,
+            &cfg.model_dir,
+            &load_opts,
+            prefill_accelerator,
+        ),
+        None => match DefaultBackend::open() {
+            Ok(ctx) => EngineModel::from_dir_on_with_accelerator(
+                Arc::new(ctx),
+                &cfg.model_dir,
+                &load_opts,
+                prefill_accelerator,
+            ),
+            Err(err) => Err(err.into()),
+        },
     };
     let model = match model {
         Ok(m) => m,
@@ -1901,7 +1982,11 @@ fn run_gpu_thread(
     let wired_bytes = model
         .wired_bytes()
         .max(model.current_allocated_bytes() as u64);
-    if ready_tx.send(Ok((info, wired_bytes))).is_err() {
+    let accelerator_name = model.prefill_accelerator_name().map(str::to_owned);
+    if ready_tx
+        .send(Ok((info, wired_bytes, accelerator_name)))
+        .is_err()
+    {
         return;
     }
 
@@ -2443,7 +2528,11 @@ fn run_gpu_thread(
         if let Some(idx) = prefill_idx {
             prefill_cursor = idx.wrapping_add(1);
             let was_short_prefill = active_sessions[idx].session.is_short_prefill();
+            let has_other_sessions = active_sessions.len() > 1 || !pending_gens.is_empty();
             let mut active = active_sessions.remove(idx);
+            active
+                .session
+                .set_prefill_window_budget(if has_other_sessions { 1 } else { 4 });
             let outcome = step_solo_session(
                 &model,
                 &mut active,
@@ -4448,6 +4537,7 @@ mod tests {
                 alive: Arc::clone(&alive),
             }),
             wired_bytes: 1024,
+            accelerator_name: None,
             shutdown,
             join: Some(join),
         };

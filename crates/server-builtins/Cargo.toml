@@ -1,7 +1,8 @@
 [package]
 name = "tensa-server-builtins"
-description = "Internal built-in model family adapters, HTTP routers, and offline discovery detectors for tensa-cli (workspace-only)"
-publish = false
+description = "Opt-in built-in model family adapters and offline checkpoint detectors for tensa-server"
+categories = ["science", "web-programming::http-server"]
+keywords = ["tensa", "server", "adapters", "inference", "llm"]
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -12,7 +13,8 @@ rust-version.workspace = true
 readme.workspace = true
 
 [features]
-default = ["qwen4", "gemma4", "inkling2", "nemotron", "asr", "tts", "indextts", "cosyvoice3", "f5tts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
+# Opt-in per model family so external hosts compile only the families they register (`clade:DES-566`).
+default = []
 gemma4 = [
     "dep:tensa-gemma4",
     "dep:uuid",
@@ -195,9 +197,12 @@ uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow.workspace = true
+base64.workspace = true
 half.workspace = true
+image.workspace = true
 safetensors.workspace = true
 tempfile = "3.27.0"
+tensa-studio.workspace = true
 tokenizers.workspace = true
 tower = { workspace = true, features = ["util"] }
 
@@ -228,6 +233,50 @@ required-features = ["train"]
 name = "cosyvoice3_server_integration"
 required-features = ["cosyvoice3", "realtime"]
 
+[[test]]
+name = "builtin_host"
+required-features = ["qwen4", "gemma4"]
+
+[[test]]
+name = "multi_checkpoint"
+required-features = ["qwen4", "gemma4"]
+
+[[test]]
+name = "nemotron_chat_dispatch"
+required-features = ["nemotron"]
+
+[[test]]
+name = "grad_ux_control_plane_e2e"
+required-features = ["train"]
+
+[[test]]
+name = "host_discovery"
+required-features = ["qwen4", "gemma4", "inkling2", "nemotron", "asr", "tts", "indextts", "cosyvoice3", "f5tts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
+
+[[test]]
+name = "server_full_surface_e2e"
+required-features = ["qwen4", "asr", "tts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
+
+[[test]]
+name = "server_concurrency_and_chaos_e2e"
+required-features = ["qwen4", "asr", "tts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
+
+[[test]]
+name = "server_embeddings_and_streaming_e2e"
+required-features = ["qwen4", "asr", "tts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
+
+[[test]]
+name = "server_multimodal_and_platform_e2e"
+required-features = ["qwen4", "asr", "tts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
+
+[[test]]
+name = "server_security_and_protocol_fuzz_e2e"
+required-features = ["qwen4", "asr", "tts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
+
+[[test]]
+name = "extensible_host_e2e"
+required-features = ["qwen4"]
+
 [[example]]
 name = "multi_agent_bench"
 required-features = ["qwen4"]
@@ -239,3 +288,7 @@ required-features = ["gemma4"]
 [[example]]
 name = "host_multi_model_auth"
 required-features = ["qwen4", "gemma4"]
+
+[[example]]
+name = "host_qwen4_custom_accelerator"
+required-features = ["qwen4"]
