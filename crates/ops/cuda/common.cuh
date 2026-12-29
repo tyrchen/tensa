@@ -491,6 +491,21 @@ __device__ __forceinline__ void tensa_cp_async_16_z(
     );
 }
 
+__device__ __forceinline__ void tensa_cp_async_8_z(
+    void* smem_ptr,
+    const void* gmem_ptr,
+    bool pred
+) {
+    uint addr = tensa_smem_addr(smem_ptr);
+    uint src_size = pred ? 8u : 0u;
+    asm volatile(
+        "cp.async.ca.shared.global [%0], [%1], 8, %2;\n"
+        :
+        : "r"(addr), "l"(gmem_ptr), "r"(src_size)
+        : "memory"
+    );
+}
+
 __device__ __forceinline__ void tensa_cp_async_commit() {
     asm volatile("cp.async.commit_group;\n" ::: "memory");
 }
