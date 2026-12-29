@@ -4,7 +4,7 @@
 use std::{fmt, marker::PhantomData, sync::Arc};
 
 use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
+use objc2_metal::{MTLBuffer, MTLDevice, MTLResource, MTLResourceOptions, MTLStorageMode};
 use tensa_core::{BackendError, DeviceBuffer, DeviceView, Placement, PodElement, Result};
 
 use crate::{
@@ -117,6 +117,92 @@ impl MetalBuffer {
     #[must_use]
     pub const fn base_offset(&self) -> usize {
         self.base_offset
+    }
+
+    /// Wraps a caller-retained (`+1`) Objective-C `id<MTLBuffer>` backed by shared unified memory
+    /// (for example, a zero-copy `IOSurface` mapping created via `newBufferWithBytesNoCopy:`,
+    /// `clade:DES-566`).
+    ///
+    /// # Safety
+    ///
+    /// - `raw_mtl_buffer` must be a valid `+1` retained `id<MTLBuffer>` created on the owning
+    ///   `MTLDevice` whose backing storage remains valid until Metal invokes its deallocator on
+    ///   final release.
+    /// - Callers sharing the backing pages with another hardware engine (such as Apple Neural
+    ///   Engine or external DMA) must enforce explicit synchronization and mutual exclusion before
+    ///   taking host `&[u8]` / `&mut [u8]` references via [`DeviceBuffer::as_bytes`] or
+    ///   [`DeviceBuffer::as_mut_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if the pointer is null, not `MTLStorageModeShared`, or
+    /// smaller than `len_bytes`.
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn from_raw_shared(
+        raw_mtl_buffer: *mut std::ffi::c_void,
+        len_bytes: usize,
+        mtl4_tracker: Option<&Arc<Mtl4ResidencyTracker>>,
+    ) -> Result<Self> {
+        let Some(raw) =
+            // SAFETY: caller guarantees `raw_mtl_buffer` is either null or a `+1` retained
+            // `id<MTLBuffer>` transferred to this `Retained`.
+            (unsafe { Retained::from_raw(raw_mtl_buffer.cast::<ProtocolObject<dyn MTLBuffer>>()) })
+        else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "MetalBuffer::from_raw_shared",
+                reason: "null MTLBuffer pointer".to_owned(),
+            });
+        };
+        if raw.storageMode() != MTLStorageMode::Shared {
+            return Err(BackendError::InvalidArgs {
+                kernel: "MetalBuffer::from_raw_shared",
+                reason: "external buffer must use MTLStorageModeShared".to_owned(),
+            });
+        }
+        if raw.length() < len_bytes {
+            return Err(BackendError::InvalidArgs {
+                kernel: "MetalBuffer::from_raw_shared",
+                reason: format!(
+                    "external MTLBuffer length {} is smaller than requested {len_bytes}",
+                    raw.length()
+                ),
+            });
+        }
+        let mtl4_tracked = mtl4_tracker
+            .map(|tracker| Arc::new(Mtl4TrackedAllocation::new(raw.clone(), Arc::clone(tracker))));
+        Ok(Self {
+            raw,
+            base_offset: 0,
+            len_bytes,
+            placement: Placement::Host,
+            mtl4_tracked,
+        })
+    }
+
+    /// Virtual host address of a [`Placement::Host`] buffer's backing memory (`contents +
+    /// base_offset`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] for private device-only buffers.
+    pub fn contents_ptr(&self) -> Result<usize> {
+        if self.placement != Placement::Host {
+            return Err(BackendError::InvalidArgs {
+                kernel: "MetalBuffer::contents_ptr",
+                reason: "cannot obtain host pointer for Placement::Device buffer".to_owned(),
+            });
+        }
+        // SAFETY: `self.placement == Host` guarantees `contents()` is a valid shared mapping and
+        // `self.base_offset` is bounds-checked at construction.
+        #[allow(unsafe_code)]
+        let ptr = unsafe {
+            self.raw
+                .contents()
+                .as_ptr()
+                .cast::<u8>()
+                .add(self.base_offset)
+        };
+        Ok(ptr as usize)
     }
 
     /// Raw Objective-C `MTLBuffer` protocol reference for encoder binding.
@@ -650,6 +736,75 @@ mod tests {
         let host = buf.as_bytes()?;
         assert_eq!(&host[0..7], &[0x11_u8; 7]);
         assert_eq!(&host[ARENA_ALIGN..ARENA_ALIGN + 30], &[0x22_u8; 30]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_expose_contents_ptr_and_validate_wrap_raw_shared() -> Result<()> {
+        use objc2::rc::Retained;
+
+        let ctx = MetalContext::new()?;
+        let host_buf = MetalBuffer::alloc(ctx.device(), 128, Placement::Host, None)?;
+        let host_addr = host_buf.contents_ptr()?;
+        assert_ne!(host_addr, 0);
+        let sub = host_buf.slice_owned(32, 64)?;
+        assert_eq!(sub.contents_ptr()?, host_addr + 32);
+
+        let dev_buf = MetalBuffer::alloc(ctx.device(), 128, Placement::Device, None)?;
+        assert!(matches!(
+            dev_buf.contents_ptr(),
+            Err(BackendError::InvalidArgs {
+                kernel: "MetalBuffer::contents_ptr",
+                ..
+            })
+        ));
+
+        // Null pointer must be rejected cleanly.
+        #[allow(unsafe_code)]
+        let null_res = unsafe { ctx.wrap_raw_shared_buffer(std::ptr::null_mut(), 64) };
+        assert!(matches!(
+            null_res,
+            Err(BackendError::InvalidArgs {
+                kernel: "MetalBuffer::from_raw_shared",
+                ..
+            })
+        ));
+
+        // Adopting a `+1` retained private buffer must be rejected.
+        let priv_raw = Retained::into_raw(dev_buf.raw.clone()).cast::<std::ffi::c_void>();
+        #[allow(unsafe_code)]
+        let priv_res = unsafe { ctx.wrap_raw_shared_buffer(priv_raw, 64) };
+        assert!(matches!(
+            priv_res,
+            Err(BackendError::InvalidArgs {
+                kernel: "MetalBuffer::from_raw_shared",
+                ..
+            })
+        ));
+
+        // Adopting a `+1` retained shared buffer with oversized length must be rejected.
+        let small_raw = Retained::into_raw(host_buf.raw.clone()).cast::<std::ffi::c_void>();
+        #[allow(unsafe_code)]
+        let oversize_res = unsafe { ctx.wrap_raw_shared_buffer(small_raw, 1024) };
+        assert!(matches!(
+            oversize_res,
+            Err(BackendError::InvalidArgs {
+                kernel: "MetalBuffer::from_raw_shared",
+                ..
+            })
+        ));
+
+        // Adopting a valid `+1` retained shared buffer preserves exact backing address.
+        let mut adopted = {
+            let shared_raw = Retained::into_raw(host_buf.raw.clone()).cast::<std::ffi::c_void>();
+            #[allow(unsafe_code)]
+            unsafe {
+                ctx.wrap_raw_shared_buffer(shared_raw, 128)?
+            }
+        };
+        assert_eq!(adopted.contents_ptr()?, host_addr);
+        adopted.as_mut_bytes()?[0..4].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+        assert_eq!(&host_buf.as_bytes()?[0..4], &0xCAFE_BABEu32.to_le_bytes());
         Ok(())
     }
 }

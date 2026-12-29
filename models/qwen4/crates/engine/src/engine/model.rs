@@ -1003,6 +1003,18 @@ pub struct Qwen4Model<B: Backend> {
     _residency: Option<B::Residency>,
 }
 
+fn startup_page_in_from_env() -> bool {
+    !matches!(
+        std::env::var("TENSA_STARTUP_PAGE_IN")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
 impl<B: Qwen4Backend> Qwen4Model<B> {
     /// Loads a Qwen4-35B-A3B safetensors checkpoint directly into the GPU memory of backend
     /// `B` and optional load-time GPU dense compression (`native` | `6` | `4`).
@@ -2101,6 +2113,12 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             lora_adapter: None,
             _residency: residency,
         };
+        // Eager startup GPU residency page-in (opt-out via `TENSA_STARTUP_PAGE_IN=0` or
+        // `ModelLoadOptions::startup_page_in = false`, `clade:DES-566`) so the first inference
+        // request avoids cold `IOAccelerator` page-table wiring stalls.
+        if opts.startup_page_in && startup_page_in_from_env() && model._residency.is_some() {
+            model.run_generic_startup_page_in();
+        }
         if let Some(lora_dir) = opts.lora_dir.clone().or_else(lora_dir_from_env) {
             let mounted = model.load_lora_dir(&lora_dir)?;
             tracing::info!(
@@ -2114,6 +2132,43 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
 }
 
 impl<B: Backend> Qwen4Model<B> {
+    pub(crate) fn run_generic_startup_page_in(&self) {
+        let t_pi = Instant::now();
+        let h_bytes = (self.config.text_config.hc_count as usize)
+            .saturating_mul(self.config.text_config.hidden_size as usize)
+            .saturating_mul(2);
+        if let (Ok(mut id_buf), Ok(tmp_h)) = (
+            self.ctx.alloc_buffer(4, Placement::Host),
+            self.ctx.alloc_buffer(h_bytes, Placement::DeviceUntracked),
+        ) && id_buf.write_slice(&[0_i32]).is_ok()
+            && let Ok(mut b) = self.ctx.begin_concurrent_batch(true)
+            && self
+                .pipes
+                .embedding_tile(
+                    &mut b,
+                    id_buf.view(),
+                    self.embed.w_q.view(),
+                    self.embed.scales.view(),
+                    self.embed.biases.view(),
+                    tmp_h.view(),
+                    EmbedParams {
+                        s: 1,
+                        d: self.config.text_config.hidden_size,
+                        hc: self.config.text_config.hc_count,
+                        bits: self.embed.bits,
+                        g: self.embed.group_size,
+                    },
+                )
+                .is_ok()
+            && b.commit_and_wait().is_ok()
+        {
+            tracing::info!(
+                gpu_page_in_ms = format_args!("{:.1}", t_pi.elapsed().as_secs_f64() * 1e3),
+                "completed startup GPU residency page-in"
+            );
+        }
+    }
+
     /// Returns the attached DFlash2 parallel block draft model, if loaded.
     #[must_use]
     pub fn dflash2(&self) -> Option<&DFlash2Model<B>> {
@@ -16185,6 +16240,37 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
     straddle_anchor: (Option<u32>, [i32; 3]),
     mm_qsa: Option<MultimodalQsaView<'_, B>>,
 ) -> Result<()> {
+    encode_qsa_block_inner(
+        batch,
+        pipes,
+        tc,
+        qsa,
+        qcache,
+        scratch,
+        s,
+        rope_delta,
+        straddle_anchor,
+        mm_qsa,
+        true,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_qsa_block_inner<B: Backend>(
+    batch: &mut B::Batch,
+    pipes: &Qwen4Kernels<B>,
+    tc: &TextConfig,
+    qsa: &Qsa<B>,
+    qcache: &mut LayerCache<B>,
+    scratch: &Scratch<B>,
+    s: u32,
+    rope_delta: i32,
+    straddle_anchor: (Option<u32>, [i32; 3]),
+    mm_qsa: Option<MultimodalQsaView<'_, B>>,
+    run_in_proj: bool,
+    run_o_proj: bool,
+) -> Result<()> {
     match qcache {
         LayerCache::Qsa {
             k_cache,
@@ -16207,8 +16293,10 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
             let attn_gated_v = a.view(scratch.attn_gated)?;
             let block_out_v = a.view(scratch.block_out)?;
 
-            qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
-            batch.barrier()?;
+            if run_in_proj {
+                qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
+                batch.barrier()?;
+            }
 
             let rotary_dim = tc.rotary_dim();
             let log_theta_inv =
@@ -16455,9 +16543,11 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
             }
 
             *offset = new_offset;
-            batch.barrier()?;
-            qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
-            batch.barrier()?;
+            if run_o_proj {
+                batch.barrier()?;
+                qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
+                batch.barrier()?;
+            }
             Ok(())
         }
         LayerCache::QsaPaged {
@@ -16514,8 +16604,10 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
             let block_out_v = a.view(scratch.block_out)?;
             let tok_idx_v = a.view(scratch.idx_tok_ids)?;
 
-            qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
-            batch.barrier()?;
+            if run_in_proj {
+                qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
+                batch.barrier()?;
+            }
 
             let rotary_dim = tc.rotary_dim();
             let log_theta_inv =
@@ -16668,9 +16760,11 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
             }
 
             *offset = new_offset;
-            batch.barrier()?;
-            qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
-            batch.barrier()?;
+            if run_o_proj {
+                batch.barrier()?;
+                qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
+                batch.barrier()?;
+            }
             Ok(())
         }
         LayerCache::QsaPagedQ4 {
@@ -16728,8 +16822,10 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
             let block_out_v = a.view(scratch.block_out)?;
             let tok_idx_v = a.view(scratch.idx_tok_ids)?;
 
-            qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
-            batch.barrier()?;
+            if run_in_proj {
+                qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
+                batch.barrier()?;
+            }
 
             let rotary_dim = tc.rotary_dim();
             let log_theta_inv =
@@ -16886,9 +16982,11 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
             }
 
             *offset = new_offset;
-            batch.barrier()?;
-            qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
-            batch.barrier()?;
+            if run_o_proj {
+                batch.barrier()?;
+                qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
+                batch.barrier()?;
+            }
             Ok(())
         }
         LayerCache::DeltaNet { .. } | LayerCache::QsaFrozenQ8 { .. } => Err(

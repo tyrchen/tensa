@@ -78,6 +78,10 @@ pub struct ModelLoadOptions {
     /// Loading policy for Qwen4's embedded 27-layer ViT (`vision_tower`, `clade:DES-508`).
     /// Defaults to [`VisionLoadPolicy::Lazy`] (0 MiB GPU memory on text-only workloads).
     pub vision_policy: VisionLoadPolicy,
+    /// Eagerly page in GPU weight residency at startup so the first inference request avoids cold
+    /// `IOAccelerator` page-table wiring stalls (default: `true`; opt out via
+    /// `TENSA_STARTUP_PAGE_IN=0`, `clade:DES-566`).
+    pub startup_page_in: bool,
 }
 
 impl Default for ModelLoadOptions {
@@ -103,6 +107,7 @@ impl Default for ModelLoadOptions {
             dflash2_format: DFlash2WeightFormat::from_env(),
             lora_dir: None,
             vision_policy: VisionLoadPolicy::Lazy,
+            startup_page_in: true,
         }
     }
 }
