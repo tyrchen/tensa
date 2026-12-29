@@ -20,6 +20,74 @@ __device__ __forceinline__ uint swizzle_c4(uint r, uint c4) {
     return (r << 2) | (c4 ^ ((r >> 1) & 3u));
 }
 
+// XOR bank-conflict-free swizzle for row-major [R, 64] 4-bit weights stored as [R, 2] uint4
+// (32 bytes/row = 8 SMEM banks/row; XORing kh with (r>>2)&1 spreads 8 consecutive rows across
+// all 32 SMEM banks with zero padding and 16-byte alignment for cp.async.16).
+__device__ __forceinline__ uint swizzle_wq_c2(uint r, uint kh) {
+    return (r << 1) | (kh ^ ((r >> 2) & 1u));
+}
+
+struct Q4DequantScale {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint sc2;
+    uint zr2;
+#else
+    float sc;
+    float zr_adj;
+#endif
+};
+
+__device__ __forceinline__ Q4DequantScale make_q4_dequant_scale(ushort sc_bits, ushort zr_bits) {
+    Q4DequantScale out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    out.sc2 = static_cast<uint>(sc_bits) | (static_cast<uint>(sc_bits) << 16);
+    out.zr2 = static_cast<uint>(zr_bits) | (static_cast<uint>(zr_bits) << 16);
+#else
+    out.sc = bf16_to_f32(sc_bits);
+    out.zr_adj = fmaf(-16.0f, out.sc, bf16_to_f32(zr_bits));
+#endif
+    return out;
+}
+
+// Marlin-style in-register Q4 byte -> packed BF16x2 dequantization directly feeding
+// `mma.sync.m16n8k16.bf16`:
+//   - SM90+/SM120a: native 2-wide `sub.rn.bf16x2` + `fma.rn.bf16x2` via exact `0x4300` (128.0 + q).
+//   - SM80/SM89: zero-I2F magic-float `0x41800000` (16.0 + q) + `cvt.rn.bf16x2.f32`.
+__device__ __forceinline__ uint dequant_q4_byte_to_bf16x2(uint b_byte, Q4DequantScale s) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    const uint v = 0x43004300u | (b_byte & 0x0Fu) | ((b_byte & 0xF0u) << 12);
+    uint q2, out2;
+    asm("sub.rn.bf16x2 %0, %1, %2;" : "=r"(q2) : "r"(v), "r"(0x43004300u));
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(out2) : "r"(q2), "r"(s.sc2), "r"(s.zr2));
+    return out2;
+#else
+    const float f0 = fmaf(__uint_as_float(0x41800000u | ((b_byte & 0x0Fu) << 19)), s.sc, s.zr_adj);
+    const float f1 = fmaf(__uint_as_float(0x41800000u | ((b_byte & 0xF0u) << 15)), s.sc, s.zr_adj);
+    return tensa_f32x2_to_bf16x2(f0, f1);
+#endif
+}
+
+__device__ __forceinline__ void load_q4_16b_scalar_to_u4(
+    uint4* dst_swizzled,
+    const uchar* w_row,
+    uint byte_start,
+    uint packed_cols,
+    bool row_valid
+) {
+    uchar tmp[16];
+    if (row_valid) {
+#pragma unroll
+        for (uint i = 0u; i < 16u; ++i) {
+            const uint off = byte_start + i;
+            tmp[i] = (off < packed_cols) ? __ldg(w_row + off) : 0u;
+        }
+    } else {
+#pragma unroll
+        for (uint i = 0u; i < 16u; ++i) tmp[i] = 0u;
+    }
+    *dst_swizzled = *reinterpret_cast<const uint4*>(tmp);
+}
+
 __device__ __forceinline__ uint pack_f32x2_bf16(float lo, float hi) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return tensa_f32x2_to_bf16x2(lo, hi);
@@ -2182,7 +2250,12 @@ __device__ __forceinline__ void qmm_small_impl(
 //         16x32x64 tile, 4 warps = 128 threads (2N x 2K warp-split-K), 2-stage cp.async +
 //         32B/row full-sector coalesced uint2 weight loads + zero-I2F magic-float dequant +
 //         ldmatrix.x4 + mma.m16n8k16 (14 KiB SMEM, 6 CTAs/SM).
-//         Fixes 50% sector waste & 4x redundant scale/zero loads on Gemma 4 31B & Nemotron MLX4!
+// ---------------------------------------------------------------------------
+// 4a-bis. MLX Affine Q4 Batched-Decode Tensor Core GEMM (6 <= M <= 32, K % 64 == 0, gs >= 32):
+//         Marlin-style 3-stage `cp.async` pipeline on BOTH A (BF16) and packed 4-bit W (`sWq`,
+//         4x smaller SMEM = 11 KiB total -> 8+ CTA/SM) + zero-stall in-register BF16x2 dequant
+//         (`sub.rn.bf16x2` + `fma.rn.bf16x2` on SM90+/SM120a, magic-float on SM80/SM89) directly
+//         feeding `mma.sync.m16n8k16.bf16` (zero `sB` SMEM, zero B `ldmatrix`, zero HBM stall!).
 //         Grid: (ceil(N / 32), ceil(M / 16), 1), Block: (128, 1, 1).
 // ---------------------------------------------------------------------------
 TENSA_KERNEL_BOUNDS(128, 4) qmm_affine_4b_m16_tc(
@@ -2217,18 +2290,12 @@ TENSA_KERNEL_BOUNDS(128, 4) qmm_affine_4b_m16_tc(
 
     const uint num_groups = k_dim / group_size;
     const uint packed_cols = k_dim >> 1;
-    const bool fast_group = (group_size >= 32u) && ((group_size & (group_size - 1u)) == 0u)
-        && ((k_dim & 15u) == 0u)
-        && ((reinterpret_cast<size_t>(wq) & 7u) == 0u);
-    const uint gs_shift = fast_group ? static_cast<uint>(__ffs(static_cast<int>(group_size)) - 1) : 0u;
+    const uint gs_shift = static_cast<uint>(__ffs(static_cast<int>(group_size)) - 1);
     const bool x_vec = ((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(x) & 15u) == 0u);
+    const bool w_vec = ((packed_cols & 15u) == 0u) && ((reinterpret_cast<size_t>(wq) & 15u) == 0u);
 
-    __shared__ uint4 sA[2][2][BM * 4u];
-    __shared__ uint4 sB[2][2][BN * 4u];
-    // Cooperative 16-group (32B full-sector coalesced) scale/zero SMEM cache (2.18 KiB):
-    // eliminates 16x L2/HBM sector amplification on Gemma 4 31B & Nemotron MLX4!
-    __shared__ ushort sSc[16][BN + 2u];
-    __shared__ ushort sZr[16][BN + 2u];
+    __shared__ uint4 sA[3][2][BM * 4u];
+    __shared__ uint4 sWq[3][BN * 2u];
     __shared__ float sRed[BM * BN];
 
     float c[2][4] = {{0.f}};
@@ -2246,163 +2313,121 @@ TENSA_KERNEL_BOUNDS(128, 4) qmm_affine_4b_m16_tc(
     const bf16_t* x_row = x + static_cast<ulong>(a_ok ? gr_a : 0u) * static_cast<ulong>(k_dim);
     const uint sw_a = tensa_bf16_detail::swizzle_c4(ar, a_c4);
 
-    // B[32, 64]: 128 threads -> 32 rows x 4 uint2 (4 threads/row x 8B = 32B FULL SECTOR coalesced!).
-    const uint br = tid >> 2;
-    const uint bc4 = tid & 3u;
-    const uint b_kh = bc4 >> 1;
-    const uint b_c4_0 = (bc4 & 1u) << 1;
-    const uint b_off = bc4 << 4;  // 0, 16, 32, 48
+    // Wq[32, 32B]: threads 0..63 load 32 rows x 2 uint4 (2 threads/row x 16B = 32B FULL SECTOR!).
+    const uint br = tid >> 1;
+    const uint b_kh = tid & 1u;
     const uint gc_b = col0 + br;
-    const bool b_ok = (gc_b < n_dim);
+    const bool b_load = (tid < 64u);
+    const bool b_ok = b_load && (gc_b < n_dim);
     const uchar* w_row = b_ok ? (wq + static_cast<ulong>(gc_b) * static_cast<ulong>(packed_cols)) : nullptr;
-    const bf16_t* s_row = b_ok ? (scales + static_cast<ulong>(gc_b) * static_cast<ulong>(num_groups)) : nullptr;
-    const bf16_t* z_row = b_ok ? (zeros + static_cast<ulong>(gc_b) * static_cast<ulong>(num_groups)) : nullptr;
-    const uint sw_b0 = tensa_bf16_detail::swizzle_c4(br, b_c4_0);
-    const uint sw_b1 = tensa_bf16_detail::swizzle_c4(br, b_c4_0 + 1u);
-
-    const bool use_sz_cache = fast_group && (group_size == 64u || group_size == 128u);
-    const uint sz_c16 = tid & 15u;
-    const uint sz_r8 = tid >> 4;  // 0..7 (16 contiguous bf16/row = 32B full sector!)
-    uint sz_cached_base = 0xFFFFFFFFu;
-
-    auto ensure_sz_cache = [&](uint g_tile) {
-        const uint g_base = g_tile & ~15u;
-        if (g_base != sz_cached_base) {
-            const uint g_col = g_base + sz_c16;
-            const bool g_ok = (g_col < num_groups);
-#pragma unroll
-            for (uint it = 0u; it < 4u; ++it) {
-                const uint r = sz_r8 + it * 8u;
-                ushort sc_u = 0u, zr_u = 0u;
-                if (g_ok && (col0 + r < n_dim)) {
-                    const ulong off = static_cast<ulong>(col0 + r) * static_cast<ulong>(num_groups) + g_col;
-                    sc_u = __ldg(scales + off);
-                    zr_u = __ldg(zeros + off);
-                }
-                sSc[sz_c16][r] = sc_u;
-                sZr[sz_c16][r] = zr_u;
-            }
-            __syncthreads();
-            sz_cached_base = g_base;
-        }
-    };
+    const uint sw_b = tensa_bf16_detail::swizzle_wq_c2(br, b_kh);
 
     auto load_stage = [&](uint kt, uint st) {
         const uint k0 = kt * BK;
-        if (use_sz_cache) {
-            ensure_sz_cache(k0 >> gs_shift);
-        }
         const bool ka_ok = (k0 + a_off < k_dim);
         if (x_vec) {
             tensa_cp_async_16_z(sA[st][a_kh] + sw_a, x_row + (ka_ok ? (k0 + a_off) : 0u), a_ok && ka_ok);
         } else {
             tensa_bf16_detail::load_bf16_row_scalar_to_u4(sA[st][a_kh] + sw_a, x_row, k0 + a_off, k_dim, a_ok);
         }
-        const uint gk = k0 + b_off;
-        if (b_ok && fast_group && (gk + 16u <= k_dim)) {
-            const uint g = gk >> gs_shift;
-            const ushort sc_bits = use_sz_cache ? sSc[g & 15u][br] : __ldg(s_row + g);
-            const ushort zr_bits = use_sz_cache ? sZr[g & 15u][br] : __ldg(z_row + g);
-            const float sc = bf16_to_f32(sc_bits);
-            const float zr_adj = fmaf(-16.0f, sc, bf16_to_f32(zr_bits));
-            const uint2 pk = __ldg(reinterpret_cast<const uint2*>(w_row + (gk >> 1)));
-            const uint p0 = pk.x;
-            const uint p1 = pk.y;
-            sB[st][b_kh][sw_b0] = make_uint4(
-                tensa_bf16_detail::pack_f32x2_bf16(
-                    fmaf(__uint_as_float(0x41800000u | ((p0 << 19) & 0x00780000u)), sc, zr_adj),
-                    fmaf(__uint_as_float(0x41800000u | ((p0 << 15) & 0x00780000u)), sc, zr_adj)
-                ),
-                tensa_bf16_detail::pack_f32x2_bf16(
-                    fmaf(__uint_as_float(0x41800000u | ((p0 << 11) & 0x00780000u)), sc, zr_adj),
-                    fmaf(__uint_as_float(0x41800000u | ((p0 <<  7) & 0x00780000u)), sc, zr_adj)
-                ),
-                tensa_bf16_detail::pack_f32x2_bf16(
-                    fmaf(__uint_as_float(0x41800000u | ((p0 <<  3) & 0x00780000u)), sc, zr_adj),
-                    fmaf(__uint_as_float(0x41800000u | ((p0 >>  1) & 0x00780000u)), sc, zr_adj)
-                ),
-                tensa_bf16_detail::pack_f32x2_bf16(
-                    fmaf(__uint_as_float(0x41800000u | ((p0 >>  5) & 0x00780000u)), sc, zr_adj),
-                    fmaf(__uint_as_float(0x41800000u | ((p0 >>  9) & 0x00780000u)), sc, zr_adj)
-                )
-            );
-            sB[st][b_kh][sw_b1] = make_uint4(
-                tensa_bf16_detail::pack_f32x2_bf16(
-                    fmaf(__uint_as_float(0x41800000u | ((p1 << 19) & 0x00780000u)), sc, zr_adj),
-                    fmaf(__uint_as_float(0x41800000u | ((p1 << 15) & 0x00780000u)), sc, zr_adj)
-                ),
-                tensa_bf16_detail::pack_f32x2_bf16(
-                    fmaf(__uint_as_float(0x41800000u | ((p1 << 11) & 0x00780000u)), sc, zr_adj),
-                    fmaf(__uint_as_float(0x41800000u | ((p1 <<  7) & 0x00780000u)), sc, zr_adj)
-                ),
-                tensa_bf16_detail::pack_f32x2_bf16(
-                    fmaf(__uint_as_float(0x41800000u | ((p1 <<  3) & 0x00780000u)), sc, zr_adj),
-                    fmaf(__uint_as_float(0x41800000u | ((p1 >>  1) & 0x00780000u)), sc, zr_adj)
-                ),
-                tensa_bf16_detail::pack_f32x2_bf16(
-                    fmaf(__uint_as_float(0x41800000u | ((p1 >>  5) & 0x00780000u)), sc, zr_adj),
-                    fmaf(__uint_as_float(0x41800000u | ((p1 >>  9) & 0x00780000u)), sc, zr_adj)
-                )
-            );
-        } else if (b_ok) {
-            sB[st][b_kh][sw_b0] = tensa_bf16_detail::dequant_8_to_bf16_u4<4>(
-                w_row, s_row, z_row, gk, k_dim, group_size, gs_shift, false
-            );
-            sB[st][b_kh][sw_b1] = tensa_bf16_detail::dequant_8_to_bf16_u4<4>(
-                w_row, s_row, z_row, gk + 8u, k_dim, group_size, gs_shift, false
-            );
-        } else {
-            sB[st][b_kh][sw_b0] = make_uint4(0u, 0u, 0u, 0u);
-            sB[st][b_kh][sw_b1] = make_uint4(0u, 0u, 0u, 0u);
+        if (b_load) {
+            const uint b_byte_off = (k0 >> 1) + (b_kh << 4);
+            const bool kb_ok = (b_byte_off < packed_cols);
+            if (w_vec) {
+                tensa_cp_async_16_z(sWq[st] + sw_b, w_row + (kb_ok ? b_byte_off : 0u), b_ok && kb_ok);
+            } else {
+                tensa_bf16_detail::load_q4_16b_scalar_to_u4(sWq[st] + sw_b, w_row, b_byte_off, packed_cols, b_ok);
+            }
         }
     };
 
     load_stage(0u, 0u);
     tensa_cp_async_commit();
-    tensa_cp_async_wait<0>();
+    if (num_k > 1u) load_stage(1u, 1u);
+    tensa_cp_async_commit();
+    tensa_cp_async_wait<1>();
     __syncthreads();
 
     const uint mat = lane >> 3;
     const uint lane8 = lane & 7u;
     const uint a_row_off = lane8 + ((mat & 1u) << 3);
     const uint a_c4_off = mat >> 1;
-    const uint b_row_off = lane8 + ((mat >> 1) << 3);
-    const uint b_c4_off = mat & 1u;
+    const uint gid = lane >> 2;
+    const uint tid4 = lane & 3u;
+    const uint b_shift = tid4 << 3;
     const uint warp_n_row = wn * 16u;
 
-    uint cur = 0u;
+    const uint gc0 = col0 + warp_n_row + gid;
+    const uint gc1 = gc0 + 8u;
+    const bool gc0_ok = (gc0 < n_dim);
+    const bool gc1_ok = (gc1 < n_dim);
+    const bf16_t* s_row0 = gc0_ok ? (scales + static_cast<ulong>(gc0) * static_cast<ulong>(num_groups)) : nullptr;
+    const bf16_t* z_row0 = gc0_ok ? (zeros + static_cast<ulong>(gc0) * static_cast<ulong>(num_groups)) : nullptr;
+    const bf16_t* s_row1 = gc1_ok ? (scales + static_cast<ulong>(gc1) * static_cast<ulong>(num_groups)) : nullptr;
+    const bf16_t* z_row1 = gc1_ok ? (zeros + static_cast<ulong>(gc1) * static_cast<ulong>(num_groups)) : nullptr;
+    const uint sw_r0 = tensa_bf16_detail::swizzle_wq_c2(warp_n_row + gid, wk);
+    const uint sw_r1 = tensa_bf16_detail::swizzle_wq_c2(warp_n_row + 8u + gid, wk);
+
+    uint cached_g = 0xFFFFFFFFu;
+    tensa_bf16_detail::Q4DequantScale dq0 = tensa_bf16_detail::make_q4_dequant_scale(0u, 0u);
+    tensa_bf16_detail::Q4DequantScale dq1 = tensa_bf16_detail::make_q4_dequant_scale(0u, 0u);
+
+    uint st = 0u;
     for (uint kt = 0u; kt < num_k; ++kt) {
-        const uint nxt = cur ^ 1u;
-        if (kt + 1u < num_k) {
-            load_stage(kt + 1u, nxt);
-            tensa_cp_async_commit();
+        uint st2 = st + 2u;
+        if (st2 >= 3u) st2 -= 3u;
+        if (kt + 2u < num_k) load_stage(kt + 2u, st2);
+        tensa_cp_async_commit();
+
+        const uint g = (kt * BK + (wk << 5)) >> gs_shift;
+        if (g != cached_g) {
+            const bool g_ok = (g < num_groups);
+            dq0 = tensa_bf16_detail::make_q4_dequant_scale(
+                (gc0_ok && g_ok) ? __ldg(s_row0 + g) : 0u,
+                (gc0_ok && g_ok) ? __ldg(z_row0 + g) : 0u
+            );
+            dq1 = tensa_bf16_detail::make_q4_dequant_scale(
+                (gc1_ok && g_ok) ? __ldg(s_row1 + g) : 0u,
+                (gc1_ok && g_ok) ? __ldg(z_row1 + g) : 0u
+            );
+            cached_g = g;
         }
-        uint a0[4], a1[4], b0[4], b1[4];
-        tensa_ldmatrix_x4(a0, sA[cur][wk] + tensa_bf16_detail::swizzle_c4(a_row_off, a_c4_off));
-        tensa_ldmatrix_x4(b0, sB[cur][wk] + tensa_bf16_detail::swizzle_c4(warp_n_row + b_row_off, b_c4_off));
-        tensa_ldmatrix_x4(a1, sA[cur][wk] + tensa_bf16_detail::swizzle_c4(a_row_off, 2u + a_c4_off));
-        tensa_ldmatrix_x4(b1, sB[cur][wk] + tensa_bf16_detail::swizzle_c4(warp_n_row + b_row_off, 2u + b_c4_off));
+
+        uint a0[4], a1[4];
+        tensa_ldmatrix_x4(a0, sA[st][wk] + tensa_bf16_detail::swizzle_c4(a_row_off, a_c4_off));
+        tensa_ldmatrix_x4(a1, sA[st][wk] + tensa_bf16_detail::swizzle_c4(a_row_off, 2u + a_c4_off));
+        const uint4 w0 = sWq[st][sw_r0];
+        const uint4 w1 = sWq[st][sw_r1];
         {
-            const uint bf0[2] = {b0[0], b0[1]};
-            const uint bf1[2] = {b0[2], b0[3]};
+            const uint bf0[2] = {
+                tensa_bf16_detail::dequant_q4_byte_to_bf16x2((w0.x >> b_shift) & 0xFFu, dq0),
+                tensa_bf16_detail::dequant_q4_byte_to_bf16x2((w0.y >> b_shift) & 0xFFu, dq0)
+            };
+            const uint bf1[2] = {
+                tensa_bf16_detail::dequant_q4_byte_to_bf16x2((w1.x >> b_shift) & 0xFFu, dq1),
+                tensa_bf16_detail::dequant_q4_byte_to_bf16x2((w1.y >> b_shift) & 0xFFu, dq1)
+            };
             tensa_mma_m16n8k16_bf16(c[0], a0, bf0, c[0]);
             tensa_mma_m16n8k16_bf16(c[1], a0, bf1, c[1]);
         }
         {
-            const uint bf0[2] = {b1[0], b1[1]};
-            const uint bf1[2] = {b1[2], b1[3]};
+            const uint bf0[2] = {
+                tensa_bf16_detail::dequant_q4_byte_to_bf16x2((w0.z >> b_shift) & 0xFFu, dq0),
+                tensa_bf16_detail::dequant_q4_byte_to_bf16x2((w0.w >> b_shift) & 0xFFu, dq0)
+            };
+            const uint bf1[2] = {
+                tensa_bf16_detail::dequant_q4_byte_to_bf16x2((w1.z >> b_shift) & 0xFFu, dq1),
+                tensa_bf16_detail::dequant_q4_byte_to_bf16x2((w1.w >> b_shift) & 0xFFu, dq1)
+            };
             tensa_mma_m16n8k16_bf16(c[0], a1, bf0, c[0]);
             tensa_mma_m16n8k16_bf16(c[1], a1, bf1, c[1]);
         }
-        if (kt + 1u < num_k) {
-            tensa_cp_async_wait<0>();
-            __syncthreads();
-        }
-        cur = nxt;
+
+        tensa_cp_async_wait<1>();
+        __syncthreads();
+        st = (st == 2u) ? 0u : (st + 1u);
     }
 
-    const uint gid = lane >> 2;
-    const uint tid4 = lane & 3u;
     if (wk == 1u) {
 #pragma unroll
         for (int ni = 0; ni < 2; ++ni) {
@@ -2457,9 +2482,10 @@ TENSA_KERNEL_BOUNDS(128, 4) qmm_affine_4b_m16_tc(
 
 // ---------------------------------------------------------------------------
 // 4b-bis. MLX Affine Q4 Prefill Tensor Core GEMM (M >= 64, N >= 64, BK = 64):
-//         64x128x64 tile, 8 warps = 256 threads, 2-stage cp.async (48 KiB static SMEM),
-//         2 threads/row x uint4 = 32B FULL SECTOR coalesced 4-bit loads + 4x fewer scale/zero
-//         loads + half the K-loop barriers vs BK=32!
+//         Marlin-style 64x128x64 tile, 8 warps = 256 threads, 3-stage `cp.async` pipeline on BOTH
+//         A (BF16, 24 KiB) and packed 4-bit W (`sWq`, 12 KiB = 36 KiB total SMEM, down from 48 KiB)
+//         + zero-stall in-register BF16x2 dequant directly feeding `mma.sync.m16n8k16.bf16`
+//         (eliminates synchronous HBM stalls before MMA, `sB` SMEM writes, and B `ldmatrix`).
 //         Grid: (ceil(N / 128), ceil(M / 64), 1), Block: (256, 1, 1).
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ void qmm_nax_4b_k64_impl(
@@ -2481,6 +2507,11 @@ __device__ __forceinline__ void qmm_nax_4b_k64_impl(
     constexpr uint BN = 128u;
     constexpr uint BK = 64u;
 
+    if (group_size < 32u || (group_size & (group_size - 1u)) != 0u) {
+        qmm_small_impl<4>(x, wq, scales, zeros, bias, y, m_dim, k_dim, n_dim, group_size, has_bias, tgid);
+        return;
+    }
+
     const uint num_m = (m_dim + BM - 1u) / BM;
     const uint num_n = (n_dim + BN - 1u) / BN;
     if (tgid.y >= num_m || tgid.x >= num_n) return;
@@ -2500,14 +2531,12 @@ __device__ __forceinline__ void qmm_nax_4b_k64_impl(
     const uint lane = thread_index_in_simdgroup();
     const uint num_groups = k_dim / group_size;
     const uint packed_cols = k_dim >> 1;
-    const bool fast_group = (group_size >= 32u) && ((group_size & (group_size - 1u)) == 0u)
-        && ((k_dim & 31u) == 0u)
-        && ((reinterpret_cast<size_t>(wq) & 15u) == 0u);
-    const uint gs_shift = fast_group ? static_cast<uint>(__ffs(static_cast<int>(group_size)) - 1) : 0u;
+    const uint gs_shift = static_cast<uint>(__ffs(static_cast<int>(group_size)) - 1);
     const bool x_vec = ((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(x) & 15u) == 0u);
+    const bool w_vec = ((packed_cols & 15u) == 0u) && ((reinterpret_cast<size_t>(wq) & 15u) == 0u);
 
-    __shared__ uint4 sA[2][2][BM * 4u];
-    __shared__ uint4 sB[2][2][BN * 4u];
+    __shared__ uint4 sA[3][2][BM * 4u];
+    __shared__ uint4 sWq[3][BN * 2u];
 
     const uint warp_m_row = (sgitg >> 2) * 32u;
     const uint warp_n_row = (sgitg & 3u) * 32u;
@@ -2531,66 +2560,13 @@ __device__ __forceinline__ void qmm_nax_4b_k64_impl(
     const uint sw_a0 = tensa_bf16_detail::swizzle_c4(ar, a_c4);
     const uint sw_a1 = tensa_bf16_detail::swizzle_c4(ar + 32u, a_c4);
 
-    // B[128, 64]: 256 threads load 128 rows x 2 uint4 (2 threads/row x 16B = 32B FULL SECTOR!).
+    // Wq[128, 32B]: 256 threads load 128 rows x 2 uint4 (2 threads/row x 16B = 32B FULL SECTOR!).
     const uint br = tid >> 1;
     const uint b_kh = tid & 1u;
-    const uint b_off = b_kh << 5;  // 0 or 32
     const uint gc_b = col0 + br;
     const bool b_ok = (gc_b < n_dim);
     const uchar* w_row = b_ok ? (wq + static_cast<ulong>(gc_b) * static_cast<ulong>(packed_cols)) : nullptr;
-    const bf16_t* s_row = b_ok ? (scales + static_cast<ulong>(gc_b) * static_cast<ulong>(num_groups)) : nullptr;
-    const bf16_t* z_row = b_ok ? (zeros + static_cast<ulong>(gc_b) * static_cast<ulong>(num_groups)) : nullptr;
-    const uint sw_b0 = tensa_bf16_detail::swizzle_c4(br, 0u);
-    const uint sw_b1 = tensa_bf16_detail::swizzle_c4(br, 1u);
-    const uint sw_b2 = tensa_bf16_detail::swizzle_c4(br, 2u);
-    const uint sw_b3 = tensa_bf16_detail::swizzle_c4(br, 3u);
-
-    auto dequant_u32_to_u4 = [](uint p, float sc, float zr_adj) -> uint4 {
-        return make_uint4(
-            tensa_bf16_detail::pack_f32x2_bf16(
-                fmaf(__uint_as_float(0x41800000u | ((p << 19) & 0x00780000u)), sc, zr_adj),
-                fmaf(__uint_as_float(0x41800000u | ((p << 15) & 0x00780000u)), sc, zr_adj)
-            ),
-            tensa_bf16_detail::pack_f32x2_bf16(
-                fmaf(__uint_as_float(0x41800000u | ((p << 11) & 0x00780000u)), sc, zr_adj),
-                fmaf(__uint_as_float(0x41800000u | ((p <<  7) & 0x00780000u)), sc, zr_adj)
-            ),
-            tensa_bf16_detail::pack_f32x2_bf16(
-                fmaf(__uint_as_float(0x41800000u | ((p <<  3) & 0x00780000u)), sc, zr_adj),
-                fmaf(__uint_as_float(0x41800000u | ((p >>  1) & 0x00780000u)), sc, zr_adj)
-            ),
-            tensa_bf16_detail::pack_f32x2_bf16(
-                fmaf(__uint_as_float(0x41800000u | ((p >>  5) & 0x00780000u)), sc, zr_adj),
-                fmaf(__uint_as_float(0x41800000u | ((p >>  9) & 0x00780000u)), sc, zr_adj)
-            )
-        );
-    };
-
-    // Zero-SMEM register-cached 8-group scale/zero prefetch (16B uint4 when aligned, else 2x uint2
-    // or 8x scalar batched while L1 sector is hot; 100% registers via 4-way ternary, zero spill).
-    uint4 sc_cache = make_uint4(0u, 0u, 0u, 0u);
-    uint4 zr_cache = make_uint4(0u, 0u, 0u, 0u);
-    uint sz_reg_base = 0xFFFFFFFFu;
-    const bool use_sz_reg = b_ok && fast_group && (group_size >= 64u);
-
-    auto fetch_sz_u4 = [&](const bf16_t* row, uint g_base) -> uint4 {
-        if ((g_base + 8u <= num_groups) && ((reinterpret_cast<size_t>(row + g_base) & 15u) == 0u)) {
-            return __ldg(reinterpret_cast<const uint4*>(row + g_base));
-        }
-        auto load_pair = [&](uint off) -> uint {
-            const uint lo = (g_base + off < num_groups) ? static_cast<uint>(__ldg(row + g_base + off)) : 0u;
-            const uint hi = (g_base + off + 1u < num_groups) ? static_cast<uint>(__ldg(row + g_base + off + 1u)) : 0u;
-            return lo | (hi << 16);
-        };
-        return make_uint4(load_pair(0u), load_pair(2u), load_pair(4u), load_pair(6u));
-    };
-
-    auto pick_u16_u4 = [](const uint4& v, uint idx) -> ushort {
-        const uint w = (idx & 4u)
-            ? ((idx & 2u) ? v.w : v.z)
-            : ((idx & 2u) ? v.y : v.x);
-        return static_cast<ushort>((idx & 1u) ? (w >> 16) : (w & 0xFFFFu));
-    };
+    const uint sw_b = tensa_bf16_detail::swizzle_wq_c2(br, b_kh);
 
     auto load_stage = [&](uint kt, uint st) {
         const uint k0 = kt * BK;
@@ -2603,62 +2579,95 @@ __device__ __forceinline__ void qmm_nax_4b_k64_impl(
             tensa_bf16_detail::load_bf16_row_scalar_to_u4(sA[st][a_kh] + sw_a0, x_row0, k0 + a_off, k_dim, a0_ok);
             tensa_bf16_detail::load_bf16_row_scalar_to_u4(sA[st][a_kh] + sw_a1, x_row1, k0 + a_off, k_dim, a1_ok);
         }
-        const uint gk = k0 + b_off;
-        if (b_ok && fast_group && (gk + 32u <= k_dim)) {
-            const uint g = gk >> gs_shift;
-            ushort sc_bits, zr_bits;
-            if (use_sz_reg) {
-                const uint g_base = g & ~7u;
-                if (g_base != sz_reg_base) {
-                    sc_cache = fetch_sz_u4(s_row, g_base);
-                    zr_cache = fetch_sz_u4(z_row, g_base);
-                    sz_reg_base = g_base;
-                }
-                sc_bits = pick_u16_u4(sc_cache, g & 7u);
-                zr_bits = pick_u16_u4(zr_cache, g & 7u);
-            } else {
-                sc_bits = __ldg(s_row + g);
-                zr_bits = __ldg(z_row + g);
-            }
-            const float sc = bf16_to_f32(sc_bits);
-            const float zr_adj = fmaf(-16.0f, sc, bf16_to_f32(zr_bits));
-            const uint4 pk = __ldg(reinterpret_cast<const uint4*>(w_row + (gk >> 1)));
-            sB[st][b_kh][sw_b0] = dequant_u32_to_u4(pk.x, sc, zr_adj);
-            sB[st][b_kh][sw_b1] = dequant_u32_to_u4(pk.y, sc, zr_adj);
-            sB[st][b_kh][sw_b2] = dequant_u32_to_u4(pk.z, sc, zr_adj);
-            sB[st][b_kh][sw_b3] = dequant_u32_to_u4(pk.w, sc, zr_adj);
-        } else if (b_ok) {
-            sB[st][b_kh][sw_b0] = tensa_bf16_detail::dequant_8_to_bf16_u4<4>(w_row, s_row, z_row, gk, k_dim, group_size, gs_shift, false);
-            sB[st][b_kh][sw_b1] = tensa_bf16_detail::dequant_8_to_bf16_u4<4>(w_row, s_row, z_row, gk + 8u, k_dim, group_size, gs_shift, false);
-            sB[st][b_kh][sw_b2] = tensa_bf16_detail::dequant_8_to_bf16_u4<4>(w_row, s_row, z_row, gk + 16u, k_dim, group_size, gs_shift, false);
-            sB[st][b_kh][sw_b3] = tensa_bf16_detail::dequant_8_to_bf16_u4<4>(w_row, s_row, z_row, gk + 24u, k_dim, group_size, gs_shift, false);
+        const uint b_byte_off = (k0 >> 1) + (b_kh << 4);
+        const bool kb_ok = (b_byte_off < packed_cols);
+        if (w_vec) {
+            tensa_cp_async_16_z(sWq[st] + sw_b, w_row + (kb_ok ? b_byte_off : 0u), b_ok && kb_ok);
         } else {
-            sB[st][b_kh][sw_b0] = make_uint4(0u, 0u, 0u, 0u);
-            sB[st][b_kh][sw_b1] = make_uint4(0u, 0u, 0u, 0u);
-            sB[st][b_kh][sw_b2] = make_uint4(0u, 0u, 0u, 0u);
-            sB[st][b_kh][sw_b3] = make_uint4(0u, 0u, 0u, 0u);
+            tensa_bf16_detail::load_q4_16b_scalar_to_u4(sWq[st] + sw_b, w_row, b_byte_off, packed_cols, b_ok);
         }
     };
 
     load_stage(0u, 0u);
     tensa_cp_async_commit();
-    tensa_cp_async_wait<0>();
+    if (num_k > 1u) load_stage(1u, 1u);
+    tensa_cp_async_commit();
+    tensa_cp_async_wait<1>();
     __syncthreads();
 
-    uint cur = 0u;
+    const uint mat = lane >> 3;
+    const uint lane8 = lane & 7u;
+    const uint a_row_off = lane8 + ((mat & 1u) << 3);
+    const uint a_c4_off = mat >> 1;
+    const uint gid = lane >> 2;
+    const uint tid4 = lane & 3u;
+    const uint b_shift = tid4 << 3;
+
+    const bf16_t* s_rows[4];
+    const bf16_t* z_rows[4];
+    bool gc_ok[4];
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+        const uint gc = col0 + warp_n_row + static_cast<uint>(ni) * 8u + gid;
+        gc_ok[ni] = (gc < n_dim);
+        s_rows[ni] = gc_ok[ni] ? (scales + static_cast<ulong>(gc) * static_cast<ulong>(num_groups)) : nullptr;
+        z_rows[ni] = gc_ok[ni] ? (zeros + static_cast<ulong>(gc) * static_cast<ulong>(num_groups)) : nullptr;
+    }
+
+    uint cached_g = 0xFFFFFFFFu;
+    tensa_bf16_detail::Q4DequantScale dq[4];
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+        dq[ni] = tensa_bf16_detail::make_q4_dequant_scale(0u, 0u);
+    }
+
+    uint st = 0u;
     for (uint kt = 0u; kt < num_k; ++kt) {
-        const uint nxt = cur ^ 1u;
-        if (kt + 1u < num_k) {
-            load_stage(kt + 1u, nxt);
-            tensa_cp_async_commit();
+        uint st2 = st + 2u;
+        if (st2 >= 3u) st2 -= 3u;
+        if (kt + 2u < num_k) load_stage(kt + 2u, st2);
+        tensa_cp_async_commit();
+
+#pragma unroll
+        for (uint kh = 0u; kh < 2u; ++kh) {
+            const uint g = (kt * BK + (kh << 5)) >> gs_shift;
+            if (g != cached_g) {
+                const bool g_ok = (g < num_groups);
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    dq[ni] = tensa_bf16_detail::make_q4_dequant_scale(
+                        (gc_ok[ni] && g_ok) ? __ldg(s_rows[ni] + g) : 0u,
+                        (gc_ok[ni] && g_ok) ? __ldg(z_rows[ni] + g) : 0u
+                    );
+                }
+                cached_g = g;
+            }
+            uint a0[2][4], a1[2][4];
+            tensa_ldmatrix_x4(a0[0], sA[st][kh] + tensa_bf16_detail::swizzle_c4(warp_m_row + a_row_off, a_c4_off));
+            tensa_ldmatrix_x4(a0[1], sA[st][kh] + tensa_bf16_detail::swizzle_c4(warp_m_row + 16u + a_row_off, a_c4_off));
+            tensa_ldmatrix_x4(a1[0], sA[st][kh] + tensa_bf16_detail::swizzle_c4(warp_m_row + a_row_off, 2u + a_c4_off));
+            tensa_ldmatrix_x4(a1[1], sA[st][kh] + tensa_bf16_detail::swizzle_c4(warp_m_row + 16u + a_row_off, 2u + a_c4_off));
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const uint4 w = sWq[st][tensa_bf16_detail::swizzle_wq_c2(warp_n_row + static_cast<uint>(ni) * 8u + gid, kh)];
+                const uint bf0[2] = {
+                    tensa_bf16_detail::dequant_q4_byte_to_bf16x2((w.x >> b_shift) & 0xFFu, dq[ni]),
+                    tensa_bf16_detail::dequant_q4_byte_to_bf16x2((w.y >> b_shift) & 0xFFu, dq[ni])
+                };
+                const uint bf1[2] = {
+                    tensa_bf16_detail::dequant_q4_byte_to_bf16x2((w.z >> b_shift) & 0xFFu, dq[ni]),
+                    tensa_bf16_detail::dequant_q4_byte_to_bf16x2((w.w >> b_shift) & 0xFFu, dq[ni])
+                };
+                tensa_mma_m16n8k16_bf16(c[0][ni], a0[0], bf0, c[0][ni]);
+                tensa_mma_m16n8k16_bf16(c[1][ni], a0[1], bf0, c[1][ni]);
+                tensa_mma_m16n8k16_bf16(c[0][ni], a1[0], bf1, c[0][ni]);
+                tensa_mma_m16n8k16_bf16(c[1][ni], a1[1], bf1, c[1][ni]);
+            }
         }
-        tensa_bf16_detail::mma_warp_k32<2>(sA[cur][0], sB[cur][0], warp_m_row, warp_n_row, lane, c);
-        tensa_bf16_detail::mma_warp_k32<2>(sA[cur][1], sB[cur][1], warp_m_row, warp_n_row, lane, c);
-        if (kt + 1u < num_k) {
-            tensa_cp_async_wait<0>();
-            __syncthreads();
-        }
-        cur = nxt;
+
+        tensa_cp_async_wait<1>();
+        __syncthreads();
+        st = (st == 2u) ? 0u : (st + 1u);
     }
 
     tensa_bf16_detail::store_warp_mma_bf16<2>(
