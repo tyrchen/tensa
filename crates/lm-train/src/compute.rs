@@ -287,13 +287,15 @@ pub fn render_colt_queue_spec(
     let recipe_s = recipe_path.display().to_string();
     let out_s = local_out_dir.display().to_string();
     format!(
-        "id = {}\ngroup = {}\npriority = {priority}\ngpu_mode = \"exclusive\"\nrunner = \
-         \"tensa\"\n\n[resources]\nmin_vram_gib = {min_vram_gib}\nbf16 = true\nmax_minutes = \
-         120\nresumable = true\n\n[tensa]\nrecipe = {}\n\n[outputs]\nlocal_dir = {}\n",
+        "id = {}\nname = {}\ngroup = {}\npriority = {priority}\n\n[resources]\ngpu_mode = \
+         \"exclusive\"\nmin_vram_gib = {min_vram_gib}.0\nbf16 = true\nmax_minutes = \
+         120\nresumable = true\n\n[outputs]\nlocal_dir = {}\n\n[runner]\nkind = \"tensa\"\nrecipe \
+         = {}\n",
+        q(task_id),
         q(task_id),
         q(group),
-        q(&recipe_s),
         q(&out_s),
+        q(&recipe_s),
     )
 }
 
