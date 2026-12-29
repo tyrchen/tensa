@@ -590,6 +590,14 @@ __device__ __forceinline__ void tensa_wgmma_m64n32k16_rs_bf16(
 }
 #endif
 
+__device__ __forceinline__ void tensa_red_add_f32(float* addr, float val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("red.relaxed.gpu.global.add.f32 [%0], %1;" :: "l"(addr), "f"(val) : "memory");
+#else
+    atomicAdd(addr, val);
+#endif
+}
+
 #if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 // ---------------------------------------------------------------------------
 // Blackwell SM120a Native Hardware Block-Scaled FP4 (NVFP4 [1, 16]) Tensor Core
@@ -637,14 +645,6 @@ __device__ __forceinline__ float tensa_ue4m3_to_f32(uchar b) {
     ushort h0 = static_cast<ushort>(h01 & 0xFFFFu);
     asm("cvt.f32.f16 %0, %1;" : "=f"(out) : "h"(h0));
     return out;
-}
-
-__device__ __forceinline__ void tensa_red_add_f32(float* addr, float val) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    asm volatile("red.relaxed.gpu.global.add.f32 [%0], %1;" :: "l"(addr), "f"(val) : "memory");
-#else
-    atomicAdd(addr, val);
-#endif
 }
 
 __device__ __forceinline__ void tensa_quant_f32x16_to_nvfp4(

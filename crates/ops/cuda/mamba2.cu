@@ -897,11 +897,9 @@ TENSA_KERNEL_BOUNDS(128, 4) mamba2_grouped_rmsnorm_gated_fp4(
     ulong z_base = static_cast<ulong>(t) * p.in_stride + g0;
 
     float sum_sq = 0.0f;
-    float u_reg[16];
-    uint cnt = 0u;
     for (uint i = tid; i < g_size; i += 128u) {
         float u = __ldg(YIn + y_base + i) * mamba2_silu_f32(bf16_to_f32(__ldg(ProjIn + z_base + i)));
-        u_reg[cnt++] = u;
+        s_out[i] = u;
         sum_sq = fmaf(u, u, sum_sq);
     }
     float w_sum = simd_sum(sum_sq);
@@ -910,9 +908,8 @@ TENSA_KERNEL_BOUNDS(128, 4) mamba2_grouped_rmsnorm_gated_fp4(
     float tot_sq = sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3];
     float rstd = rsqrtf(tot_sq / static_cast<float>(g_size) + p.eps);
 
-    uint c2 = 0u;
     for (uint i = tid; i < g_size; i += 128u) {
-        s_out[i] = u_reg[c2++] * rstd * __ldg(Weight + g0 + i);
+        s_out[i] = s_out[i] * rstd * __ldg(Weight + g0 + i);
     }
     __syncthreads();
 
