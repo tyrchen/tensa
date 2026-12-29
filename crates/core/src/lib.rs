@@ -21,6 +21,7 @@ pub mod pinned;
 pub mod pod;
 pub mod profiler;
 pub mod quant;
+pub mod sleep_pool;
 pub mod sync_audit;
 pub mod types;
 pub mod weight_arena;
@@ -64,6 +65,9 @@ pub use profiler::{
     profiler_start, profiler_start_with_capacity, profiler_stop, trace_span, trace_span_cat,
 };
 pub use quant::{QuantView, QuantWeight, dequantize_mlx_affine_f32, quantize_bf16_mlx_affine};
+pub use sleep_pool::{
+    PoolTag, SleepLevel, SleepPool, SleepPoolState, SleepReport, WakeReport, fnv1a_64,
+};
 pub use sync_audit::{
     SYNC_AUDIT_ENV, SyncAuditGuard, SyncAuditMode, SyncAuditSnapshot, current_sync_audit_mode,
     global_d2h_sync_snapshot, record_d2h_sync, thread_d2h_sync_snapshot,

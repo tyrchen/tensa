@@ -330,6 +330,10 @@ pub enum TrainJobEvent {
         /// Evaluated held-out samples.
         samples: Vec<BeforeAfterSample>,
     },
+    /// Job paused at step boundary to yield single-GPU compute to inference.
+    Paused,
+    /// Job resumed from paused state.
+    Resumed,
     /// Training completed and PEFT adapter + `eval_report.json` exported.
     Completed {
         /// Output directory path.

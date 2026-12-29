@@ -10,10 +10,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path as FsPath, PathBuf},
-    sync::{
-        Arc, RwLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, RwLock, atomic::AtomicBool},
     time::Instant,
 };
 
@@ -570,6 +567,7 @@ pub(crate) fn run_studio_full_or_distill_job(
     state_arc: &Arc<RwLock<TrainJobInfo>>,
     events_tx: &broadcast::Sender<TrainJobEvent>,
     cancel_flag: &AtomicBool,
+    pause_ctrl: &crate::train::PauseControl,
 ) -> Result<SftJobReport, String> {
     if let Ok(mut g) = state_arc.write() {
         g.phase = "loading_model".to_owned();
@@ -711,7 +709,7 @@ pub(crate) fn run_studio_full_or_distill_job(
 
     for ep in 1..=epochs {
         for batch_docs in &train_batches {
-            if cancel_flag.load(Ordering::Relaxed) {
+            if pause_ctrl.wait_if_paused(cancel_flag) {
                 cancelled = true;
                 break;
             }

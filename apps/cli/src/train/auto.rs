@@ -499,7 +499,10 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
                         if early_stopped { ", early stop" } else { "" }
                     );
                 }
-                TrainJobEvent::Comparison { .. } | TrainJobEvent::Completed { .. } => {}
+                TrainJobEvent::Comparison { .. }
+                | TrainJobEvent::Paused
+                | TrainJobEvent::Resumed
+                | TrainJobEvent::Completed { .. } => {}
             }
         },
     )?;

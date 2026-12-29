@@ -23,7 +23,7 @@ use std::{
     convert::Infallible,
     path::{Component, Path as FsPath, PathBuf},
     sync::{
-        Arc, RwLock,
+        Arc, Condvar, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -185,6 +185,7 @@ impl TrainSessionManager {
         }
         for entry in self.jobs.iter() {
             entry.value().cancel.store(true, Ordering::Release);
+            entry.value().pause_ctrl.cancel_and_wake();
         }
         let keys: Vec<String> = self.sessions.iter().map(|e| e.key().clone()).collect();
         for id in keys {
@@ -195,10 +196,76 @@ impl TrainSessionManager {
     }
 }
 
+#[derive(Debug, Default)]
+struct PauseState {
+    paused: bool,
+    cancelled: bool,
+}
+
+/// Zero-polling, deadlock-free pause/resume coordinator shared between HTTP handlers and blocking
+/// single-GPU training worker threads (`clade:DES-559` §2, `clade:PLAN-130` Phase 2.4).
+#[derive(Debug, Default)]
+pub(crate) struct PauseControl {
+    paused_fast: AtomicBool,
+    state: Mutex<PauseState>,
+    cv: Condvar,
+}
+
+impl PauseControl {
+    /// Marks the job paused so the worker blocks at the next step boundary, yielding GPU compute.
+    pub(crate) fn pause(&self) {
+        if let Ok(mut st) = self.state.lock()
+            && !st.cancelled
+        {
+            st.paused = true;
+            self.paused_fast.store(true, Ordering::Release);
+        }
+    }
+
+    /// Resumes a paused job immediately (<1ms latency via `Condvar::notify_all`).
+    pub(crate) fn resume(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.paused = false;
+            self.paused_fast.store(false, Ordering::Release);
+            self.cv.notify_all();
+        }
+    }
+
+    /// Atomically cancels and wakes any worker blocked in [`Self::wait_if_paused`], guaranteeing
+    /// zero deadlock on cancel or server shutdown.
+    pub(crate) fn cancel_and_wake(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.cancelled = true;
+            st.paused = false;
+            self.paused_fast.store(false, Ordering::Release);
+            self.cv.notify_all();
+        }
+    }
+
+    /// Fast-path step-boundary check: zero mutex overhead when not paused. When paused, blocks
+    /// until resumed or cancelled, returning `true` iff cancellation was requested.
+    pub(crate) fn wait_if_paused(&self, cancel: &AtomicBool) -> bool {
+        if !self.paused_fast.load(Ordering::Acquire) {
+            return cancel.load(Ordering::Acquire);
+        }
+        let Ok(mut st) = self.state.lock() else {
+            return true;
+        };
+        while st.paused && !st.cancelled && !cancel.load(Ordering::Acquire) {
+            match self.cv.wait(st) {
+                Ok(next) => st = next,
+                Err(_) => return true,
+            }
+        }
+        st.cancelled || cancel.load(Ordering::Acquire)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct JobHandle {
     state: Arc<RwLock<TrainJobInfo>>,
     cancel: Arc<AtomicBool>,
+    pause_ctrl: Arc<PauseControl>,
     events: broadcast::Sender<TrainJobEvent>,
 }
 
@@ -208,7 +275,7 @@ struct JobHandle {
 pub struct TrainJobInfo {
     /// Unique job identifier.
     pub job_id: String,
-    /// Lifecycle status (`"running"`, `"completed"`, `"cancelled"`, `"failed"`).
+    /// Lifecycle status (`"running"`, `"paused"`, `"completed"`, `"cancelled"`, `"failed"`).
     pub status: String,
     /// Fine-grained execution phase (`"loading_model"`, `"tokenizing"`, `"training"`,
     /// `"evaluating"`, `"completed"`, `"cancelled"`, `"failed"`).
@@ -2068,6 +2135,8 @@ pub fn build_train_v1_router(state: TensaServerState) -> Router {
             get(get_train_job).delete(delete_train_job),
         )
         .route("/train/jobs/{id}/events", get(train_job_events))
+        .route("/train/jobs/{id}/pause", post(pause_train_job))
+        .route("/train/jobs/{id}/resume", post(resume_train_job))
         .route("/train/jobs/{id}/compare", post(compare_train_job))
         .route("/train/jobs/{id}/mount", post(mount_train_job_adapter))
         .route(
@@ -2532,6 +2601,7 @@ async fn start_train_job(
 
     let state_arc = Arc::new(RwLock::new(initial_info.clone()));
     let cancel_flag = Arc::new(AtomicBool::new(false));
+    let pause_ctrl = Arc::new(PauseControl::default());
     let (events_tx, _) = broadcast::channel::<TrainJobEvent>(EVENT_CHANNEL_CAPACITY);
 
     crate::train_manager(&state).jobs.insert(
@@ -2539,6 +2609,7 @@ async fn start_train_job(
         JobHandle {
             state: Arc::clone(&state_arc),
             cancel: Arc::clone(&cancel_flag),
+            pause_ctrl: Arc::clone(&pause_ctrl),
             events: events_tx.clone(),
         },
     );
@@ -2623,6 +2694,7 @@ async fn start_train_job(
                         &state_arc,
                         &events_tx,
                         cancel_flag.as_ref(),
+                        pause_ctrl.as_ref(),
                     );
                 }
 
@@ -2653,6 +2725,7 @@ async fn start_train_job(
                         &state_arc,
                         &events_tx,
                         cancel_flag.as_ref(),
+                        pause_ctrl.as_ref(),
                     ),
                     DetectedDatasetKind::Grpo => run_studio_grpo_job(
                         model,
@@ -2668,6 +2741,7 @@ async fn start_train_job(
                         &state_arc,
                         &events_tx,
                         cancel_flag.as_ref(),
+                        pause_ctrl.as_ref(),
                     ),
                     _ => {
                         let tok_hash = compute_tokenizer_fingerprint(&model_dir);
@@ -2702,6 +2776,8 @@ async fn start_train_job(
 
                         let state_cb = Arc::clone(&state_arc);
                         let tx_cb = events_tx.clone();
+                        let pause_cb = Arc::clone(&pause_ctrl);
+                        let cancel_cb = Arc::clone(&cancel_flag);
                         run_sft_job_dataset(
                             model,
                             &tok_ds,
@@ -2709,20 +2785,30 @@ async fn start_train_job(
                             &eff_cfg,
                             cancel_flag.as_ref(),
                             move |ev| {
+                                let is_terminal = matches!(ev, TrainJobEvent::Completed { .. });
+                                let cancelled_now = if is_terminal {
+                                    false
+                                } else {
+                                    pause_cb.wait_if_paused(cancel_cb.as_ref())
+                                };
                                 if let Ok(mut guard) = state_cb.write() {
                                     let elapsed = job_started.elapsed().as_secs_f64();
                                     guard.elapsed_secs = Some(elapsed);
+                                    let can_update_phase =
+                                        !cancelled_now && guard.status == "running";
                                     match &ev {
                                         TrainJobEvent::Started {
                                             total_steps,
                                             epochs,
                                             ..
                                         } => {
-                                            guard.phase = "training".to_owned();
-                                            guard.phase_detail = Some(format!(
-                                                "Training started ({epochs} passes, {total_steps} \
-                                                 steps)…"
-                                            ));
+                                            if can_update_phase {
+                                                guard.phase = "training".to_owned();
+                                                guard.phase_detail = Some(format!(
+                                                    "Training started ({epochs} passes, \
+                                                     {total_steps} steps)…"
+                                                ));
+                                            }
                                             guard.total_steps = *total_steps;
                                             guard.epochs = *epochs;
                                         }
@@ -2736,10 +2822,13 @@ async fn start_train_job(
                                             tok_per_sec,
                                             ..
                                         } => {
-                                            guard.phase = "training".to_owned();
-                                            guard.phase_detail = Some(format!(
-                                                "Pass {epoch}/{epochs} · Step {step}/{total_steps}"
-                                            ));
+                                            if can_update_phase {
+                                                guard.phase = "training".to_owned();
+                                                guard.phase_detail = Some(format!(
+                                                    "Pass {epoch}/{epochs} · Step \
+                                                     {step}/{total_steps}"
+                                                ));
+                                            }
                                             guard.current_epoch = *epoch;
                                             guard.step = *step;
                                             guard.total_steps = *total_steps;
@@ -2762,23 +2851,29 @@ async fn start_train_job(
                                             best_val_nll,
                                             ..
                                         } => {
-                                            guard.phase = "evaluating".to_owned();
-                                            guard.phase_detail = Some(format!(
-                                                "Checked held-out validation (pass \
-                                                 {epoch}/{epochs})"
-                                            ));
+                                            if can_update_phase {
+                                                guard.phase = "evaluating".to_owned();
+                                                guard.phase_detail = Some(format!(
+                                                    "Checked held-out validation (pass \
+                                                     {epoch}/{epochs})"
+                                                ));
+                                            }
                                             guard.current_epoch = *epoch;
                                             guard.val_nll = Some(*val_nll);
                                             guard.best_val_nll = Some(*best_val_nll);
                                         }
                                         TrainJobEvent::Comparison { .. } => {
-                                            guard.phase = "evaluating".to_owned();
-                                            guard.phase_detail = Some(
-                                                "Generating Before vs After comparison samples…"
-                                                    .to_owned(),
-                                            );
+                                            if can_update_phase {
+                                                guard.phase = "evaluating".to_owned();
+                                                guard.phase_detail = Some(
+                                                    "Generating Before vs After comparison \
+                                                     samples…"
+                                                        .to_owned(),
+                                                );
+                                            }
                                             guard.eta_secs = Some(0.0);
                                         }
+                                        TrainJobEvent::Paused | TrainJobEvent::Resumed => {}
                                         TrainJobEvent::Completed { .. } => {
                                             guard.phase = "completed".to_owned();
                                             guard.phase_detail = None;
@@ -2889,18 +2984,83 @@ async fn delete_train_job(
     let Some(entry) = mgr.jobs.get(&id) else {
         return TrainApiError::not_found(format!("training job `{id}` not found")).into_response();
     };
-    let is_running = entry
+    let is_active = entry
         .value()
         .state
         .read()
-        .is_ok_and(|g| g.status == "running");
-    if is_running {
+        .is_ok_and(|g| matches!(g.status.as_str(), "running" | "paused"));
+    if is_active {
         entry.value().cancel.store(true, Ordering::Release);
+        entry.value().pause_ctrl.cancel_and_wake();
         return Json(serde_json::json!({ "jobId": id, "status": "cancelling" })).into_response();
     }
     drop(entry);
     crate::train_manager(&state).jobs.remove(&id);
     Json(serde_json::json!({ "jobId": id, "deleted": true })).into_response()
+}
+
+/// `POST /v1/train/jobs/{id}/pause` — pauses a running job at the next step boundary so single-GPU
+/// inference (`tensa serve`) gets full GPU priority without cancelling training (`clade:DES-559`).
+async fn pause_train_job(
+    State(state): State<TensaServerState>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(e) = validate_identifier(&id, "job id") {
+        return e.into_response();
+    }
+    let mgr = crate::train_manager(&state);
+    let Some(entry) = mgr.jobs.get(&id) else {
+        return TrainApiError::not_found(format!("training job `{id}` not found")).into_response();
+    };
+    let Ok(mut guard) = entry.value().state.write() else {
+        return TrainApiError::internal("job state lock poisoned".to_owned()).into_response();
+    };
+    if guard.status != "running" {
+        return TrainApiError::conflict(
+            "invalid_job_state",
+            format!("cannot pause job `{id}` in status `{}`", guard.status),
+        )
+        .into_response();
+    }
+    guard.status = "paused".to_owned();
+    guard.phase = "paused".to_owned();
+    guard.phase_detail = Some("Paused — GPU yielded to inference".to_owned());
+    // Enforce lock ordering `job.state -> pause_ctrl.state` to prevent pause/resume races.
+    entry.value().pause_ctrl.pause();
+    let _ = entry.value().events.send(TrainJobEvent::Paused);
+    drop(guard);
+    Json(serde_json::json!({ "jobId": id, "status": "paused" })).into_response()
+}
+
+/// `POST /v1/train/jobs/{id}/resume` — resumes a paused training job immediately (`clade:DES-559`).
+async fn resume_train_job(
+    State(state): State<TensaServerState>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(e) = validate_identifier(&id, "job id") {
+        return e.into_response();
+    }
+    let mgr = crate::train_manager(&state);
+    let Some(entry) = mgr.jobs.get(&id) else {
+        return TrainApiError::not_found(format!("training job `{id}` not found")).into_response();
+    };
+    let Ok(mut guard) = entry.value().state.write() else {
+        return TrainApiError::internal("job state lock poisoned".to_owned()).into_response();
+    };
+    if guard.status != "paused" {
+        return TrainApiError::conflict(
+            "invalid_job_state",
+            format!("cannot resume job `{id}` in status `{}`", guard.status),
+        )
+        .into_response();
+    }
+    guard.status = "running".to_owned();
+    guard.phase = "training".to_owned();
+    guard.phase_detail = Some("Resumed training…".to_owned());
+    entry.value().pause_ctrl.resume();
+    let _ = entry.value().events.send(TrainJobEvent::Resumed);
+    drop(guard);
+    Json(serde_json::json!({ "jobId": id, "status": "running" })).into_response()
 }
 
 /// `GET /v1/train/jobs/{id}/events` — live SSE stream of [`TrainJobEvent`].
@@ -3240,6 +3400,7 @@ fn run_studio_dpo_job(
     state_arc: &Arc<RwLock<TrainJobInfo>>,
     events_tx: &broadcast::Sender<TrainJobEvent>,
     cancel_flag: &AtomicBool,
+    pause_ctrl: &PauseControl,
 ) -> Result<SftJobReport, String> {
     let mut pairs = load_dpo_dataset(
         data_file,
@@ -3380,14 +3541,14 @@ fn run_studio_dpo_job(
     }
 
     for epoch in 0..cfg.epochs {
-        if cancel_flag.load(Ordering::Acquire) {
+        if pause_ctrl.wait_if_paused(cancel_flag) {
             cancelled = true;
             break;
         }
         let mut rng = SplitMix64::new(cfg.seed.wrapping_add(epoch as u64 + 1));
         rng.shuffle(&mut order);
         for chunk in order.chunks(batch_size) {
-            if cancel_flag.load(Ordering::Acquire) {
+            if pause_ctrl.wait_if_paused(cancel_flag) {
                 cancelled = true;
                 break;
             }
@@ -3598,6 +3759,7 @@ fn run_studio_grpo_job(
     state_arc: &Arc<RwLock<TrainJobInfo>>,
     events_tx: &broadcast::Sender<TrainJobEvent>,
     cancel_flag: &AtomicBool,
+    pause_ctrl: &PauseControl,
 ) -> Result<SftJobReport, String> {
     let mut prompts = load_grpo_dataset(
         data_file,
@@ -3756,14 +3918,14 @@ fn run_studio_grpo_job(
     }
 
     for epoch in 0..cfg.epochs {
-        if cancel_flag.load(Ordering::Acquire) {
+        if pause_ctrl.wait_if_paused(cancel_flag) {
             cancelled = true;
             break;
         }
         let mut rng = SplitMix64::new(cfg.seed.wrapping_add(epoch as u64 + 1));
         rng.shuffle(&mut order);
         for chunk in order.chunks(batch_size) {
-            if cancel_flag.load(Ordering::Acquire) {
+            if pause_ctrl.wait_if_paused(cancel_flag) {
                 cancelled = true;
                 break;
             }
@@ -6110,5 +6272,33 @@ mod tests {
         assert!(
             resolve_output_dir("/tmp/outside_escape", "outDir", Some(root.path()), false).is_err()
         );
+    }
+
+    #[test]
+    fn test_pause_control_resumes_and_cancels_without_deadlock() {
+        let pause = Arc::new(PauseControl::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // 1. Fast path when unpaused
+        assert!(!pause.wait_if_paused(&cancel));
+
+        // 2. Pause -> resume unblocks worker with cancelled=false
+        pause.pause();
+        let p1 = Arc::clone(&pause);
+        let c1 = Arc::clone(&cancel);
+        let h1 = thread::spawn(move || p1.wait_if_paused(&c1));
+        thread::sleep(Duration::from_millis(20));
+        pause.resume();
+        assert!(!h1.join().expect("resume join"));
+
+        // 3. Pause -> cancel_and_wake unblocks worker with cancelled=true
+        pause.pause();
+        let p2 = Arc::clone(&pause);
+        let c2 = Arc::clone(&cancel);
+        let h2 = thread::spawn(move || p2.wait_if_paused(&c2));
+        thread::sleep(Duration::from_millis(20));
+        cancel.store(true, Ordering::Release);
+        pause.cancel_and_wake();
+        assert!(h2.join().expect("cancel join"));
     }
 }

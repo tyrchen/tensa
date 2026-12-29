@@ -34,7 +34,8 @@ pub use ir::{
 pub use jit::{CompiledGraph, JitBackend, JitCacheStats, JitCompiler};
 pub use memory::{BufferSlot, LivenessPlan, MemoryPlanner};
 pub use offload::{
-    AsyncOffloadedTensor, CpuOffloadManager, InFlightPrefetch, OffloadStats, OffloadedTensor,
+    ActivationOffloadRing, ActivationRingStats, AsyncOffloadedTensor, CpuOffloadManager,
+    InFlightPrefetch, OffloadStats, OffloadedTensor,
 };
 pub use region::{RegionCompiler, compile_region};
 pub use step_capture::{
