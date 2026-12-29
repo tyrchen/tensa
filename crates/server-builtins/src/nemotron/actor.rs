@@ -175,23 +175,31 @@ impl NemotronBatchActor {
                 }
             }
             if !cache_pool.is_empty() {
-                // Capture B=1 greedy CUDA Graph (2 sightings: 1st seen, 2nd instantiate).
-                for _ in 0..2 {
-                    let _ = model
-                        .engine_mut()
-                        .decode_greedy_step(0, &mut cache_pool[0].0);
-                    let _ = cache_pool[0].0.reset(backend.as_ref());
+                // Capture B=1 greedy CUDA Graph using `last_mut()` (matching `cache_pool.pop()`
+                // order in `admit_pending()` so live bursts hit the pre-captured graph on step 1!).
+                if let Some((first_cache, _)) = cache_pool.last_mut() {
+                    for _ in 0..2 {
+                        let _ = model.engine_mut().decode_greedy_step(0, first_cache);
+                        let _ = first_cache.reset(backend.as_ref());
+                    }
                 }
-                // Capture batched decode CUDA Graph buckets `{2, 4, 8, 16}` (2 sightings each).
+                // Capture batched decode CUDA Graph buckets `{2, 4, 8, 16}` in reverse pool order
+                // (`pop()` order) so both full bursts and bucket-padded transient batches match
+                // pre-captured cache pointer sequences with zero mid-serving graph re-captures.
+                let pool_len = cache_pool.len();
                 let mut max_touched = 0usize;
                 for &b_pad in &[2usize, 4, 8, 16] {
-                    if b_pad > cache_pool.len() {
+                    if b_pad > pool_len {
                         break;
                     }
                     let dummy_toks = [0u32; MAX_BATCH_DECODE];
                     for _ in 0..2 {
-                        let mut c_refs: Vec<&mut NemotronCache<tensa::DefaultBackend>> =
-                            cache_pool[..b_pad].iter_mut().map(|(c, _)| c).collect();
+                        let mut c_refs: Vec<&mut NemotronCache<tensa::DefaultBackend>> = cache_pool
+                            [pool_len - b_pad..]
+                            .iter_mut()
+                            .rev()
+                            .map(|(c, _)| c)
+                            .collect();
                         if let Ok(p) = model.engine_mut().submit_decode_batch_topk_padded_async(
                             &dummy_toks[..b_pad],
                             &c_refs,
@@ -207,7 +215,7 @@ impl NemotronBatchActor {
                     }
                     max_touched = b_pad;
                 }
-                for (cache, dirty) in &mut cache_pool[..max_touched] {
+                for (cache, dirty) in &mut cache_pool[pool_len - max_touched..] {
                     let _ = cache.reset(backend.as_ref());
                     *dirty = false;
                 }
@@ -1094,7 +1102,7 @@ impl NemotronBatchActor {
             }
             if pad_cnt > 0 {
                 let pad_start = self.cache_pool.len() - pad_cnt;
-                for (cache, dirty) in &mut self.cache_pool[pad_start..] {
+                for (cache, dirty) in self.cache_pool[pad_start..].iter_mut().rev() {
                     *dirty = true;
                     caches.push(cache);
                 }

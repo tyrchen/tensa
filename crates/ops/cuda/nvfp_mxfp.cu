@@ -1673,7 +1673,7 @@ __device__ __forceinline__ void nvfp4_marlin_m16_tc_impl(
     uint3 tgid
 ) {
     constexpr bool M8 = (BM == 8u);
-    constexpr uint STAGES = 3u;
+    constexpr uint STAGES = 2u;
     constexpr uint WARPS_N = BN / 16u;
     constexpr uint BK = WARPS_K * 64u;
     constexpr uint K_HALVES = WARPS_K * 2u;
@@ -1705,10 +1705,9 @@ __device__ __forceinline__ void nvfp4_marlin_m16_tc_impl(
     const uint2* s_base = reinterpret_cast<const uint2*>(WSm)
         + (static_cast<ulong>(nt_ok ? n_tile : 0u) * num_k64) * 8ull;
 
-    // Full 3-stage cp.async for A + W + WS: 18.75/12.75 KiB (BM=8) or 30.75/18.75 KiB (BM=16)!
+    // 2-stage cp.async for sA + register double-buffered __ldg for warp-private W/WS:
+    // cuts static SMEM from 31.5 -> 16 KiB (m16) and 18.75 -> 8 KiB (m16n32) for 3-4 CTAs/SM!
     __shared__ uint4 sA[STAGES][K_HALVES][BM * 4u];
-    __shared__ uint4 sW[STAGES][4][32];
-    __shared__ uint2 sWS[STAGES][4][8];
     float c16[1][2][4] = {{{0.f}}};
     float c8[4] = {0.f, 0.f, 0.f, 0.f};
 
@@ -1732,7 +1731,7 @@ __device__ __forceinline__ void nvfp4_marlin_m16_tc_impl(
         a_ptr[i] = A + static_cast<ulong>(a_ok[i] ? (row0 + ar) : 0u) * static_cast<ulong>(p.K);
     }
 
-    auto load_stage = [&](uint kt, uint st) {
+    auto load_a_stage = [&](uint kt, uint st) {
         const uint k0 = kt * BK + a_off;
         const bool k_ok = (k0 + 8u <= p.K);
         const uint safe_k = k_ok ? k0 : 0u;
@@ -1750,47 +1749,52 @@ __device__ __forceinline__ void nvfp4_marlin_m16_tc_impl(
                 sA[st][a_kh][sw_a[i]] = make_uint4(0u, 0u, 0u, 0u);
             }
         }
-        const uint kw = kt * WARPS_K + wk;
-        const bool w_ok = nt_ok && (kw < num_k64);
-        const ulong safe_kw = w_ok ? static_cast<ulong>(kw) : 0ull;
-        tensa_cp_async_16_z(&sW[st][warp_id][lane], w_base + safe_kw * 32ull + lane, w_ok);
-        if (tid4 == 0u) {
-            tensa_cp_async_8_z(&sWS[st][warp_id][gid], s_base + safe_kw * 8ull + gid, w_ok);
-        }
     };
 
-    load_stage(0u, 0u);
+    load_a_stage(0u, 0u);
     tensa_cp_async_commit();
-    if (num_k > 1u) load_stage(1u, 1u);
-    tensa_cp_async_commit();
-    tensa_cp_async_wait<1>();
+    const bool w0_ok = nt_ok && (wk < num_k64);
+    uint4 q_cur = w0_ok ? __ldg(w_base + static_cast<ulong>(wk) * 32ull + lane) : make_uint4(0u, 0u, 0u, 0u);
+    uint2 sc_cur = w0_ok ? __ldg(s_base + static_cast<ulong>(wk) * 8ull + gid) : make_uint2(0u, 0u);
+    tensa_cp_async_wait<0>();
     __syncthreads();
 
     uint st = 0u;
     for (uint kt = 0u; kt < num_k; ++kt) {
-        const uint st2 = (st == 0u) ? 2u : (st - 1u);
-        if (kt + 2u < num_k) load_stage(kt + 2u, st2);
-        tensa_cp_async_commit();
+        const uint next_st = st ^ 1u;
+        const bool has_next = (kt + 1u < num_k);
+        uint4 q_next = make_uint4(0u, 0u, 0u, 0u);
+        uint2 sc_next = make_uint2(0u, 0u);
+        if (has_next) {
+            load_a_stage(kt + 1u, next_st);
+            tensa_cp_async_commit();
+            const uint kw_next = (kt + 1u) * WARPS_K + wk;
+            if (nt_ok && kw_next < num_k64) {
+                q_next = __ldg(w_base + static_cast<ulong>(kw_next) * 32ull + lane);
+                sc_next = __ldg(s_base + static_cast<ulong>(kw_next) * 8ull + gid);
+            }
+        }
 
         const uint kw = kt * WARPS_K + wk;
         if (nt_ok && kw < num_k64) {
-            const uint4 q = sW[st][warp_id][lane];
-            const uint2 sc = sWS[st][warp_id][gid];
             if constexpr (M8) {
                 tensa_nvfp4_marlin_mma_k64_n16_m8_trans_bf16(
-                    sA[st][wk * 2u], sA[st][wk * 2u + 1u], q, sc, lane, c8
+                    sA[st][wk * 2u], sA[st][wk * 2u + 1u], q_cur, sc_cur, lane, c8
                 );
             } else {
                 tensa_nvfp4_marlin_mma_k64_n16_bf16<1u>(
-                    sA[st][wk * 2u], sA[st][wk * 2u + 1u], q, sc, 0u, lane, c16
+                    sA[st][wk * 2u], sA[st][wk * 2u + 1u], q_cur, sc_cur, 0u, lane, c16
                 );
             }
         }
-        tensa_cp_async_wait<1>();
-        __syncthreads();
-        st = (st == 2u) ? 0u : (st + 1u);
+        if (has_next) {
+            q_cur = q_next;
+            sc_cur = sc_next;
+            tensa_cp_async_wait<0>();
+            __syncthreads();
+            st = next_st;
+        }
     }
-    tensa_cp_async_wait<0>();
     __syncthreads();
     float* sRed = reinterpret_cast<float*>(sA);
     if constexpr (M8) {

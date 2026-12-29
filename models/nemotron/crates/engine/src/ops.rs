@@ -202,15 +202,15 @@ impl<B: Backend> NemotronOps<B> {
         let n_u = to_u32("linear_bf16.n", n)?;
         let has_bias = 0u32;
 
-        // Pre-warmed `cuBLASLt` BF16 Tensor Core fast path on CUDA ONLY for ultra-wide fixed-bucket
-        // matrices (`m >= 4 && n >= 16384`, e.g. `lm_head` N=131072 pre-warmed at startup).
-        // Variable-length prefill projections (`n < 16384`) run directly on our zero-cold-start
-        // NVRTC Tensor Core kernels (`bf16_gemm_nax` 128x128x32 3-stage `cp.async` + `bf16_gemm`
-        // 32x64x32), eliminating 58-81 ms `cuBLASLt` lazy cubin JIT + heuristic stalls on every
-        // first-seen prompt length!
+        // Pre-warmed `cuBLASLt` BF16 Tensor Core fast path on CUDA for:
+        // 1. Ultra-wide fixed projections (`m >= 4 && n >= 16384`, e.g. `lm_head` N=131072), AND
+        // 2. Startup-prewarmed fixed CUDA Graph decode buckets (`m in {4, 8, 16} && n >= 128`),
+        //    which run NVIDIA SASS Split-K Tensor Core kernels inside captured decode graphs with
+        //    ZERO runtime JIT stall (while variable-length prefill `m > 16` stays on
+        //    zero-cold-start NVRTC `bf16_gemm_nax` / `bf16_gemm` to avoid 58-81 ms heuristic JIT
+        //    stalls!).
         if self.is_cuda
-            && m >= 4
-            && n >= 16_384
+            && ((m >= 4 && n >= 16_384) || (matches!(m, 4 | 8 | 16) && n >= 128))
             && enc.try_encode_gemm(
                 B::reborrow(x_bf16),
                 B::reborrow(w_bf16),
