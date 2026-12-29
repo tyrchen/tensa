@@ -509,7 +509,15 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
 
 /// Offline lookup for a previously cached Hugging Face snapshot of `repo_id` in
 /// `~/.cache/huggingface/hub` containing `config.json`.
-#[cfg(any(feature = "gemma4", feature = "asr", feature = "tts", feature = "svg"))]
+#[cfg(any(
+    feature = "gemma4",
+    feature = "inkling2",
+    feature = "nemotron",
+    feature = "asr",
+    feature = "tts",
+    feature = "cosyvoice3",
+    feature = "svg"
+))]
 #[must_use]
 #[allow(clippy::disallowed_methods)]
 pub fn find_cached_hf_snapshot(repo_id: &str) -> Option<PathBuf> {

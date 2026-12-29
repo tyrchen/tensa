@@ -14,7 +14,7 @@ const GIB: u64 = 1024 * 1024 * 1024;
 
 checkpoint! {
     /// Gemma 4 chat with optional vision.
-    Gemma4 { quant: GemmaQuant = GemmaQuant::Bf16, vision: bool = true } group GEMMA4
+    Gemma4 { quant: GemmaQuant = GemmaQuant::Bf16, vision: bool = true } family "gemma4" group GEMMA4
 }
 
 impl Gemma4 {

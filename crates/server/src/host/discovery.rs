@@ -168,7 +168,7 @@ impl HfCache {
             if let Some(spec) = detector.detect(id, dir)
                 && spec.validate().is_ok()
             {
-                return Some(spec);
+                return Some(spec.auto_discovered());
             }
         }
         None

@@ -27,7 +27,7 @@ pub enum LtxResidency {
 
 checkpoint! {
     /// LTX-2.5 audio and video generation.
-    Ltx { residency: LtxResidency = LtxResidency::Auto }
+    Ltx { residency: LtxResidency = LtxResidency::Auto } family "ltx"
 }
 
 impl Ltx {
@@ -76,7 +76,7 @@ pub enum WanVariant {
 
 checkpoint! {
     /// Wan 2.2 video generation.
-    Wan { variant: WanVariant = WanVariant::Auto, tokenizer: Option<PathBuf> = None }
+    Wan { variant: WanVariant = WanVariant::Auto, tokenizer: Option<PathBuf> = None } family "wan"
 }
 
 impl Wan {

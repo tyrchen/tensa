@@ -80,7 +80,10 @@ pub enum KeepAlive {
 
 /// Type-erased wrapper around any [`ModelAdapter`] implementation.
 #[derive(Debug, Clone)]
-pub struct ModelSpec(pub(super) Arc<dyn ModelAdapter>);
+pub struct ModelSpec {
+    pub(super) adapter: Arc<dyn ModelAdapter>,
+    auto_discovered: bool,
+}
 
 impl<T: ModelAdapter> From<T> for ModelSpec {
     fn from(adapter: T) -> Self {
@@ -92,43 +95,70 @@ impl ModelSpec {
     /// Wraps any [`ModelAdapter`] implementation into a [`ModelSpec`].
     #[must_use]
     pub fn from_adapter(adapter: impl ModelAdapter) -> Self {
-        Self(Arc::new(adapter))
+        Self {
+            adapter: Arc::new(adapter),
+            auto_discovered: false,
+        }
+    }
+
+    /// Marks this specification as auto-discovered from a local cache rather than explicitly
+    /// configured by the caller.
+    ///
+    /// During [`super::HostBuilder::build`], auto-discovered specifications that fail checkpoint
+    /// validation or registration are logged at `warn` level and skipped instead of aborting
+    /// startup.
+    #[must_use]
+    pub fn auto_discovered(mut self) -> Self {
+        self.auto_discovered = true;
+        self
+    }
+
+    /// Returns `true` when this specification was auto-discovered from a local cache.
+    #[must_use]
+    pub const fn is_auto_discovered(&self) -> bool {
+        self.auto_discovered
     }
 
     /// Canonical ID, absent for services such as training and realtime composition.
     #[must_use]
     pub fn id(&self) -> Option<&str> {
-        self.0.id()
+        self.adapter.id()
+    }
+
+    /// Optional model family slug used in diagnostics.
+    #[must_use]
+    pub fn family(&self) -> Option<&str> {
+        self.adapter.family()
     }
 
     /// Alternative names declared by the application.
     #[must_use]
     pub fn aliases(&self) -> &[String] {
-        self.0.aliases()
+        self.adapter.aliases()
     }
 
     /// Explicit local directory, absent for services without their own checkpoint.
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
-        self.0.path()
+        self.adapter.path()
     }
 
     /// Optional shared capability group declared by the adapter.
     #[must_use]
     pub fn capability_group(&self) -> Option<CapabilityGroup> {
-        self.0.capability_group()
+        self.adapter.capability_group()
     }
 
     pub(super) fn is_chat(&self) -> bool {
-        self.0.is_chat()
+        self.adapter.is_chat()
     }
 
     pub(super) fn supports_multiple_checkpoints(&self) -> bool {
-        self.0.supports_multiple_checkpoints()
+        self.adapter.supports_multiple_checkpoints()
     }
 
     pub(super) fn mounts_shared_extension_router(&self) -> bool {
-        self.0.mounts_shared_extension_router()
+        self.adapter.mounts_shared_extension_router()
     }
 
     /// Checks options and local checkpoint layout without opening a device or loading weights.
@@ -136,7 +166,7 @@ impl ModelSpec {
     /// # Errors
     /// Returns a configuration or checkpoint error for invalid input.
     pub fn validate(&self) -> Result<(), HostError> {
-        self.0.validate()
+        self.adapter.validate()
     }
 
     /// Invokes [`ModelAdapter::register`] with the given host registration context.
@@ -147,6 +177,6 @@ impl ModelSpec {
         &self,
         ctx: &mut HostRegistrationContext<'_>,
     ) -> Result<AdapterRegistration, HostError> {
-        self.0.register(ctx)
+        self.adapter.register(ctx)
     }
 }

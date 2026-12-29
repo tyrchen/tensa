@@ -100,7 +100,7 @@ checkpoint! {
         ple_disk: Option<bool> = None,
         max_concurrency: Option<usize> = None,
         prefill_accelerator: Option<Arc<dyn PrefillAcceleratorFactory<DefaultBackend>>> = None,
-    } group QWEN4
+    } family "qwen4" group QWEN4
 }
 
 impl Qwen4 {

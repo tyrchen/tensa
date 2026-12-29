@@ -7,7 +7,7 @@ use crate::realtime::{FishAtdLoader, FishThinkerLoader, RealtimeRouterState, rea
 
 checkpoint! {
     /// Fish realtime turn detector.
-    FishAtd {}
+    FishAtd {} family "fish-atd"
 }
 
 impl FishAtd {
@@ -31,7 +31,7 @@ impl FishAtd {
 
 checkpoint! {
     /// Fish realtime thinker.
-    FishThinker {}
+    FishThinker {} family "fish-thinker"
 }
 
 impl FishThinker {

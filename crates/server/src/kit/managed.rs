@@ -203,6 +203,7 @@ macro_rules! checkpoint {
     (
         $(#[$meta:meta])*
         $name:ident { $($field:ident : $ty:ty = $default:expr),* $(,)? }
+        $(family $family:literal)?
         $(group $group:ident)?
         $(shared_ext $shared:literal)?
     ) => {
@@ -237,6 +238,11 @@ macro_rules! checkpoint {
         }
 
         impl $crate::host::ModelAdapter for $name {
+            $(
+                fn family(&self) -> Option<&str> {
+                    Some($family)
+                }
+            )?
             $(
                 fn capability_group(&self) -> Option<$crate::host::CapabilityGroup> {
                     $crate::host::CapabilityGroup::new($crate::host::CapabilityGroup::$group).ok()

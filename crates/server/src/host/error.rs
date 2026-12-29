@@ -66,3 +66,13 @@ pub enum HostError {
     #[error(transparent)]
     Io(#[from] io::Error),
 }
+
+impl HostError {
+    /// Returns `true` when this error reflects a broken, incomplete, or incompatible local
+    /// checkpoint that should be logged and skipped during cache auto-discovery rather than
+    /// aborting host startup.
+    #[must_use]
+    pub const fn is_skippable_autodiscovery(&self) -> bool {
+        matches!(self, Self::InvalidCheckpoint { .. } | Self::Io(_))
+    }
+}

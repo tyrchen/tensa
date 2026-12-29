@@ -29,6 +29,8 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
 
     let mut models = Vec::new();
     #[cfg(feature = "qwen4")]
+    let qwen_explicit = llm.qwen4_model_dir.is_some();
+    #[cfg(feature = "qwen4")]
     let qwen = resolve_qwen4_paths(llm.qwen4_model_dir.clone(), llm.tokenizer.clone()).await;
     #[cfg(feature = "train")]
     if let Some(lm) = &extra.lm_model {
@@ -77,87 +79,124 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
         if llm.ple_disk {
             spec = spec.ple_disk(true);
         }
-        models.push(spec.into());
+        let model_spec: ModelSpec = spec.into();
+        if qwen_explicit {
+            models.push(model_spec);
+        } else if let Some(valid) = validate_autodiscovered_candidate(model_spec)? {
+            models.push(valid);
+        }
     }
     #[cfg(feature = "gemma4")]
-    if let Some(dir) = llm.gemma4_model_dir.clone().or_else(|| {
+    if let Some(spec) = resolve_explicit_or_discovered(
+        llm.gemma4_model_dir.clone(),
         GEMMA4_DISCOVERY_REPOS
             .iter()
-            .find_map(|repo| crate::hub::find_cached_hf_snapshot(repo))
-    }) {
-        models.push(
-            host::Gemma4::new(&llm.gemma4_model_id, dir)
+            .filter_map(|repo| crate::hub::find_cached_hf_snapshot(repo)),
+        |dir| {
+            Ok(host::Gemma4::new(&llm.gemma4_model_id, dir)
                 .quant(llm.gemma4_quant.parse().map_err(anyhow::Error::msg)?)
                 .vision(!llm.gemma4_no_vision)
-                .into(),
-        );
+                .into())
+        },
+    )? {
+        models.push(spec);
     }
     #[cfg(feature = "inkling2")]
-    if let Some(dir) = llm.inkling2_model_dir.clone().or_else(|| {
+    if let Some(spec) = resolve_explicit_or_discovered(
+        llm.inkling2_model_dir.clone(),
         INKLING2_DISCOVERY_REPOS
             .iter()
-            .find_map(|repo| crate::hub::find_cached_hf_snapshot(repo))
-    }) {
-        models.push(
-            host::Inkling2::new(&llm.inkling2_model_id, dir)
+            .filter_map(|repo| crate::hub::find_cached_hf_snapshot(repo)),
+        |dir| {
+            Ok(host::Inkling2::new(&llm.inkling2_model_id, dir)
                 .kv_bits(llm.inkling2_kv_bits.parse().map_err(anyhow::Error::msg)?)
                 .max_context(llm.inkling2_max_context)
                 .requant(llm.inkling2_requant.parse().map_err(anyhow::Error::msg)?)
                 .mtp(!llm.inkling2_no_mtp)
                 .vision(!llm.inkling2_no_vision)
-                .into(),
-        );
+                .into())
+        },
+    )? {
+        models.push(spec);
     }
     #[cfg(feature = "nemotron")]
-    if let Some(dir) = llm.nemotron_model_dir.clone().or_else(|| {
+    if let Some(spec) = resolve_explicit_or_discovered(
+        llm.nemotron_model_dir.clone(),
         NEMOTRON_DISCOVERY_REPOS
             .iter()
-            .find_map(|repo| crate::hub::find_cached_hf_snapshot(repo))
-    }) {
-        models.push(
-            host::Nemotron::new(&llm.nemotron_model_id, dir)
+            .filter_map(|repo| crate::hub::find_cached_hf_snapshot(repo)),
+        |dir| {
+            Ok(host::Nemotron::new(&llm.nemotron_model_id, dir)
                 .kv_bits(llm.nemotron_kv_bits.parse().map_err(anyhow::Error::msg)?)
                 .max_context(llm.nemotron_max_context)
                 .prefix_slots(llm.nemotron_prefix_slots)
-                .into(),
-        );
+                .into())
+        },
+    )? {
+        models.push(spec);
     }
     #[cfg(feature = "asr")]
-    if let Some(dir) = media
-        .asr_model_dir
-        .clone()
-        .or_else(|| crate::hub::find_cached_hf_snapshot(serve::NANO_MODEL))
-        .or_else(|| crate::hub::find_cached_hf_snapshot(serve::FULL_MODEL))
-    {
-        let mut spec = host::CohereAsr::new(&media.asr_model_id, dir);
-        if let Some(path) = &media.asr_lora {
-            spec = spec.lora(path);
-        }
-        models.push(spec.into());
+    if let Some(spec) = resolve_explicit_or_discovered(
+        media.asr_model_dir.clone(),
+        [serve::NANO_MODEL, serve::FULL_MODEL]
+            .into_iter()
+            .filter_map(crate::hub::find_cached_hf_snapshot),
+        |dir| {
+            let mut spec = host::CohereAsr::new(&media.asr_model_id, dir);
+            if let Some(path) = &media.asr_lora {
+                spec = spec.lora(path);
+            }
+            Ok(spec.into())
+        },
+    )? {
+        models.push(spec);
     }
     #[cfg(feature = "tts")]
-    if let Some((source, cached)) = resolve_voxcpm(media.tts_model.as_deref()) {
+    let has_voxcpm = if let Some(explicit) = media.tts_model.as_deref() {
+        let (source, cached) = resolve_voxcpm_explicit(explicit);
         let mut spec = host::VoxCpm::for_serve(&media.tts_model_id, source, cached);
         if let Some(path) = &media.tts_lora {
             spec = spec.lora(path);
         }
         models.push(spec.into());
-    }
+        true
+    } else {
+        let mut found = false;
+        for &repo in VOXCPM_DISCOVERY_REPOS {
+            let Some(dir) = crate::hub::find_cached_hf_snapshot(repo) else {
+                continue;
+            };
+            let mut spec = host::VoxCpm::for_serve(&media.tts_model_id, repo.to_owned(), Some(dir));
+            if let Some(path) = &media.tts_lora {
+                spec = spec.lora(path);
+            }
+            if let Some(valid) = validate_autodiscovered_candidate(spec.into())? {
+                models.push(valid);
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    #[cfg(not(feature = "tts"))]
+    let has_voxcpm = false;
     #[cfg(feature = "indextts")]
-    if let Some(dir) = media
-        .indextts_model_dir
-        .clone()
-        .or_else(serve::index_tts_dir)
-    {
-        models.push(host::IndexTts::new(&media.indextts_model_id, dir).into());
+    if let Some(spec) = resolve_explicit_or_discovered(
+        media.indextts_model_dir.clone(),
+        serve::index_tts_dir(),
+        |dir| Ok(host::IndexTts::new(&media.indextts_model_id, dir).into()),
+    )? {
+        models.push(spec);
     }
     #[cfg(feature = "cosyvoice3")]
-    let has_cosyvoice3 = if let Some(dir) = media
-        .cosyvoice3_model_dir
-        .clone()
-        .or_else(resolve_cosyvoice3)
-    {
-        models.push(host::CosyVoice3::new(&media.cosyvoice3_model_id, dir).into());
+    let has_cosyvoice3 = if let Some(spec) = resolve_explicit_or_discovered(
+        media.cosyvoice3_model_dir.clone(),
+        COSYVOICE3_DISCOVERY_REPOS
+            .iter()
+            .filter_map(|repo| crate::hub::find_cached_hf_snapshot(repo)),
+        |dir| Ok(host::CosyVoice3::new(&media.cosyvoice3_model_id, dir).into()),
+    )? {
+        models.push(spec);
         true
     } else {
         false
@@ -165,59 +204,75 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
     #[cfg(not(feature = "cosyvoice3"))]
     let has_cosyvoice3 = false;
     #[cfg(feature = "f5tts")]
-    if let Some(dir) = media.f5tts_model_dir.clone().or_else(serve::f5_tts_dir)
-        && serve::f5_tts_vocos_file(media.f5tts_vocos_path.as_deref()).is_some()
+    if serve::f5_tts_vocos_file(media.f5tts_vocos_path.as_deref()).is_some()
+        && let Some(spec) = resolve_explicit_or_discovered(
+            media.f5tts_model_dir.clone(),
+            serve::f5_tts_dir(),
+            |dir| {
+                let mut spec = host::F5Tts::new(&media.f5tts_model_id, dir);
+                if let Some(ref vp) = media.f5tts_vocos_path {
+                    spec = spec.vocos_path(vp);
+                }
+                if let Some(ref lp) = media.f5tts_lora {
+                    spec = spec.lora(lp);
+                }
+                Ok(spec.into())
+            },
+        )?
     {
-        let mut spec = host::F5Tts::new(&media.f5tts_model_id, dir);
-        if let Some(ref vp) = media.f5tts_vocos_path {
-            spec = spec.vocos_path(vp);
-        }
-        if let Some(ref lp) = media.f5tts_lora {
-            spec = spec.lora(lp);
-        }
-        models.push(spec.into());
+        models.push(spec);
     }
     #[cfg(feature = "music")]
-    if let Some(dir) = media.music_model_dir.clone().or_else(resolve_music) {
-        models.push(host::AceMusic::new(&media.music_model_id, dir).into());
+    if let Some(spec) =
+        resolve_explicit_or_discovered(media.music_model_dir.clone(), resolve_music(), |dir| {
+            Ok(host::AceMusic::new(&media.music_model_id, dir).into())
+        })?
+    {
+        models.push(spec);
     }
     #[cfg(feature = "video")]
     {
-        if let Some(dir) = media.video_model_dir.clone().or_else(resolve_ltx) {
-            models.push(host::Ltx::new(&media.video_model_id, dir).into());
+        if let Some(spec) =
+            resolve_explicit_or_discovered(media.video_model_dir.clone(), resolve_ltx(), |dir| {
+                Ok(host::Ltx::new(&media.video_model_id, dir).into())
+            })?
+        {
+            models.push(spec);
         }
         models.extend(resolve_wan(args));
     }
     #[cfg(feature = "image")]
-    if let Some(dir) = media.image_model_dir.clone().or_else(|| {
+    if let Some(spec) = resolve_explicit_or_discovered(
+        media.image_model_dir.clone(),
         crate::hub::find_cached_hf_snapshot_with_files(
             serve::FLUX_REPO,
             &["flux1-schnell.safetensors"],
-        )
-    }) {
-        models.push(host::FluxSchnell::new(&media.image_model_id, dir).into());
+        ),
+        |dir| Ok(host::FluxSchnell::new(&media.image_model_id, dir).into()),
+    )? {
+        models.push(spec);
     }
     #[cfg(feature = "svg")]
-    if let Some(dir) = media
-        .svg_model_dir
-        .clone()
-        .or_else(|| crate::hub::find_cached_hf_snapshot(serve::SVG_REPO))
-    {
-        let precision = match media.svg_precision.trim().to_ascii_lowercase().as_str() {
-            "bf16" => host::SvgPrecision::Bf16,
-            "q4" => host::SvgPrecision::Q4,
-            _ => host::SvgPrecision::Q8,
-        };
-        models.push(
-            host::UnlimitedSvg::new(&media.svg_model_id, dir)
+    if let Some(spec) = resolve_explicit_or_discovered(
+        media.svg_model_dir.clone(),
+        crate::hub::find_cached_hf_snapshot(serve::SVG_REPO),
+        |dir| {
+            let precision = match media.svg_precision.trim().to_ascii_lowercase().as_str() {
+                "bf16" => host::SvgPrecision::Bf16,
+                "q4" => host::SvgPrecision::Q4,
+                _ => host::SvgPrecision::Q8,
+            };
+            Ok(host::UnlimitedSvg::new(&media.svg_model_id, dir)
                 .precision(precision)
-                .into(),
-        );
+                .into())
+        },
+    )? {
+        models.push(spec);
     }
     #[cfg(feature = "realtime")]
     {
         let realtime_tts_id = media.realtime_tts_model_id.clone().unwrap_or_else(|| {
-            if has_cosyvoice3 && media.tts_model.is_none() && resolve_voxcpm(None).is_none() {
+            if has_cosyvoice3 && !has_voxcpm {
                 media.cosyvoice3_model_id.clone()
             } else {
                 media.tts_model_id.clone()
@@ -351,39 +406,105 @@ const NEMOTRON_DISCOVERY_REPOS: &[&str] = &[
     "nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
 ];
 
-#[cfg(feature = "tts")]
-fn resolve_voxcpm(explicit: Option<&str>) -> Option<(String, Option<PathBuf>)> {
-    if let Some(spec) = explicit {
-        let expanded = serve::expand_model_shorthand(spec);
-        let path = PathBuf::from(&expanded);
-        let cached = if path.is_dir() {
-            Some(path)
-        } else {
-            crate::hub::find_cached_hf_snapshot(&expanded)
-        };
-        return Some((expanded, cached));
+#[cfg(any(
+    feature = "qwen4",
+    feature = "gemma4",
+    feature = "inkling2",
+    feature = "nemotron",
+    feature = "asr",
+    feature = "tts",
+    feature = "indextts",
+    feature = "cosyvoice3",
+    feature = "f5tts",
+    feature = "music",
+    feature = "video",
+    feature = "image",
+    feature = "svg"
+))]
+fn validate_autodiscovered_candidate(spec: ModelSpec) -> Result<Option<ModelSpec>> {
+    let spec = spec.auto_discovered();
+    match spec.validate() {
+        Ok(()) => Ok(Some(spec)),
+        Err(err) if err.is_skippable_autodiscovery() => {
+            let group_slug = spec.capability_group().map(|g| g.as_str().to_owned());
+            let family = spec
+                .family()
+                .or(group_slug.as_deref())
+                .or_else(|| spec.id())
+                .unwrap_or("unknown");
+            let path = spec
+                .path()
+                .map_or_else(|| "<none>".to_owned(), |p| p.display().to_string());
+            tracing::warn!(
+                family = %family,
+                model = %spec.id().unwrap_or("<unnamed>"),
+                path = %path,
+                error = %err,
+                "skipping invalid auto-discovered checkpoint"
+            );
+            Ok(None)
+        }
+        Err(err) => Err(err.into()),
     }
-    [
-        "mlx-community/VoxCPM2-8bit",
-        "mlx-community/VoxCPM2-4bit",
-        "mlx-community/VoxCPM2-bf16",
-    ]
-    .into_iter()
-    .find_map(|repo| {
-        crate::hub::find_cached_hf_snapshot(repo).map(|dir| (repo.to_owned(), Some(dir)))
-    })
+}
+
+#[cfg(any(
+    feature = "gemma4",
+    feature = "inkling2",
+    feature = "nemotron",
+    feature = "asr",
+    feature = "indextts",
+    feature = "cosyvoice3",
+    feature = "f5tts",
+    feature = "music",
+    feature = "video",
+    feature = "image",
+    feature = "svg"
+))]
+fn resolve_explicit_or_discovered<F>(
+    explicit_dir: Option<PathBuf>,
+    candidates: impl IntoIterator<Item = PathBuf>,
+    mut build: F,
+) -> Result<Option<ModelSpec>>
+where
+    F: FnMut(PathBuf) -> Result<ModelSpec>,
+{
+    if let Some(dir) = explicit_dir {
+        return Ok(Some(build(dir)?));
+    }
+    for dir in candidates {
+        if let Some(spec) = validate_autodiscovered_candidate(build(dir)?)? {
+            return Ok(Some(spec));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "tts")]
+const VOXCPM_DISCOVERY_REPOS: &[&str] = &[
+    "mlx-community/VoxCPM2-8bit",
+    "mlx-community/VoxCPM2-4bit",
+    "mlx-community/VoxCPM2-bf16",
+];
+
+#[cfg(feature = "tts")]
+fn resolve_voxcpm_explicit(spec: &str) -> (String, Option<PathBuf>) {
+    let expanded = serve::expand_model_shorthand(spec);
+    let path = PathBuf::from(&expanded);
+    let cached = if path.is_dir() {
+        Some(path)
+    } else {
+        crate::hub::find_cached_hf_snapshot(&expanded)
+    };
+    (expanded, cached)
 }
 
 #[cfg(feature = "cosyvoice3")]
-fn resolve_cosyvoice3() -> Option<PathBuf> {
-    [
-        "mlx-community/Fun-CosyVoice3-0.5B-2512-8bit",
-        "mlx-community/Fun-CosyVoice3-0.5B-2512-4bit",
-        "mlx-community/Fun-CosyVoice3-0.5B-2512-fp16",
-    ]
-    .into_iter()
-    .find_map(crate::hub::find_cached_hf_snapshot)
-}
+const COSYVOICE3_DISCOVERY_REPOS: &[&str] = &[
+    "mlx-community/Fun-CosyVoice3-0.5B-2512-8bit",
+    "mlx-community/Fun-CosyVoice3-0.5B-2512-4bit",
+    "mlx-community/Fun-CosyVoice3-0.5B-2512-fp16",
+];
 
 #[cfg(feature = "music")]
 fn resolve_music() -> Option<PathBuf> {
@@ -497,7 +618,10 @@ fn resolve_wan(args: &ServeArgs) -> Vec<ModelSpec> {
             crate::hub::find_cached_hf_snapshot_with_files(crate::hub::WAN_22_HF_REPO, &min_a14b)
             && (hf_dir.join("tokenizer.json").is_file() || tok_fallback.is_some())
         {
-            registered.push(resolve("wan-2.2-fp8", hf_dir, host::WanVariant::I2vA14b).into());
+            registered.push(
+                ModelSpec::from(resolve("wan-2.2-fp8", hf_dir, host::WanVariant::I2vA14b))
+                    .auto_discovered(),
+            );
         }
     }
 
@@ -511,7 +635,10 @@ fn resolve_wan(args: &ServeArgs) -> Vec<ModelSpec> {
         )
         && (hf_dir.join("tokenizer.json").is_file() || tok_fallback.is_some())
     {
-        registered.push(resolve("wan-2.2-5b", hf_dir, host::WanVariant::Ti2v5b).into());
+        registered.push(
+            ModelSpec::from(resolve("wan-2.2-5b", hf_dir, host::WanVariant::Ti2v5b))
+                .auto_discovered(),
+        );
     }
 
     registered
@@ -529,5 +656,41 @@ mod tests {
             let found = find_preset(preset).expect("a built-in preset");
             assert!(found.repo_id.starts_with("mlx-community/Qwen4-"));
         }
+    }
+
+    #[cfg(feature = "nemotron")]
+    #[tokio::test]
+    async fn test_should_skip_incomplete_autodiscovered_candidate_and_preserve_explicit()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let incomplete = dir.path().join("incomplete");
+        let complete = dir.path().join("complete");
+        tokio::fs::create_dir_all(&incomplete).await?;
+        tokio::fs::write(incomplete.join("config.json"), "{}").await?;
+        tokio::fs::create_dir_all(&complete).await?;
+        tokio::fs::write(complete.join("config.json"), "{}").await?;
+        tokio::fs::write(complete.join("tokenizer.json"), "{}").await?;
+        tokio::fs::write(complete.join("model.safetensors"), b"weights").await?;
+
+        // Auto-discovery skips the incomplete first candidate and picks the complete fallback.
+        let discovered = super::resolve_explicit_or_discovered(
+            None,
+            [incomplete.clone(), complete.clone()],
+            |path| Ok(tensa_server_builtins::Nemotron::new("nemotron", path).into()),
+        )?
+        .expect("complete candidate should be selected");
+        assert!(discovered.is_auto_discovered());
+        assert_eq!(discovered.path(), Some(complete.as_path()));
+        assert_eq!(discovered.family(), Some("nemotron"));
+
+        // Explicit override is never marked auto-discovered and is not silently skipped.
+        let explicit =
+            super::resolve_explicit_or_discovered(Some(incomplete.clone()), [], |path| {
+                Ok(tensa_server_builtins::Nemotron::new("nemotron", path).into())
+            })?
+            .expect("explicit candidate should be returned");
+        assert!(!explicit.is_auto_discovered());
+        assert_eq!(explicit.path(), Some(incomplete.as_path()));
+        Ok(())
     }
 }

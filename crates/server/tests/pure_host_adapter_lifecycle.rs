@@ -527,5 +527,138 @@ async fn hf_cache_supports_pluggable_checkpoint_detectors() -> anyhow::Result<()
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id(), Some("acme--custom-model"));
+    assert!(found[0].is_auto_discovered());
+    Ok(())
+}
+
+#[derive(Debug)]
+struct BrokenCheckpointAdapter {
+    id: &'static str,
+    family: &'static str,
+    path: PathBuf,
+    config_error: bool,
+}
+
+impl ModelAdapter for BrokenCheckpointAdapter {
+    fn id(&self) -> Option<&str> {
+        Some(self.id)
+    }
+
+    fn family(&self) -> Option<&str> {
+        Some(self.family)
+    }
+
+    fn path(&self) -> Option<&Path> {
+        Some(&self.path)
+    }
+
+    fn validate(&self) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn register(
+        &self,
+        _ctx: &mut HostRegistrationContext<'_>,
+    ) -> Result<AdapterRegistration, HostError> {
+        if self.config_error {
+            Err(HostError::InvalidConfiguration(
+                "explicit configuration flag failed".into(),
+            ))
+        } else {
+            Err(HostError::InvalidCheckpoint {
+                model: self.id.to_owned(),
+                path: self.path.clone(),
+                reason: "JSON error: missing field `num_hidden_layers`".into(),
+            })
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_should_skip_autodiscovered_invalid_checkpoint_but_fail_explicit() -> anyhow::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let shutdown_log = Arc::new(Mutex::new(Vec::new()));
+    let broken_path = dir.path().join("broken-nemotron");
+
+    // 1. Auto-discovered InvalidCheckpoint is skipped cleanly while valid sibling registers.
+    let res = TensaHost::builder()
+        .data_dir(dir.path())
+        .serve_compatibility()
+        .register_adapter(MockChatAdapter {
+            id: "valid-sibling".into(),
+            aliases: vec![],
+            counters: Arc::new(ChatCounters::default()),
+            seen_models: Arc::new(Mutex::new(Vec::new())),
+            shutdown_log: Arc::clone(&shutdown_log),
+            hook_name: "sibling-hook",
+        })
+        .register(
+            ModelSpec::from_adapter(BrokenCheckpointAdapter {
+                id: "nemotron",
+                family: "nemotron",
+                path: broken_path.clone(),
+                config_error: false,
+            })
+            .auto_discovered(),
+        )
+        .build()
+        .await;
+    match res {
+        Err(HostError::Backend(_)) => return Ok(()),
+        Ok(host) => {
+            assert!(
+                host.control()
+                    .metrics()
+                    .checkpoints
+                    .contains_key("valid-sibling")
+            );
+            assert!(
+                !host
+                    .control()
+                    .metrics()
+                    .checkpoints
+                    .contains_key("nemotron")
+            );
+            host.shutdown().await?;
+        }
+        Err(other) => {
+            panic!("expected auto-discovered broken checkpoint to be skipped, got {other:?}")
+        }
+    }
+
+    // 2. Explicit InvalidCheckpoint still fails fast.
+    let explicit_res = TensaHost::builder()
+        .data_dir(dir.path())
+        .serve_compatibility()
+        .register(ModelSpec::from_adapter(BrokenCheckpointAdapter {
+            id: "nemotron",
+            family: "nemotron",
+            path: broken_path.clone(),
+            config_error: false,
+        }))
+        .build()
+        .await;
+    assert!(matches!(
+        explicit_res,
+        Err(HostError::InvalidCheckpoint { ref model, .. }) if model == "nemotron"
+    ));
+
+    // 3. InvalidConfiguration (explicit CLI/config flag error) is never silently skipped.
+    let cfg_err = TensaHost::builder()
+        .data_dir(dir.path())
+        .serve_compatibility()
+        .register(
+            ModelSpec::from_adapter(BrokenCheckpointAdapter {
+                id: "nemotron",
+                family: "nemotron",
+                path: broken_path,
+                config_error: true,
+            })
+            .auto_discovered(),
+        )
+        .build()
+        .await;
+    assert!(matches!(cfg_err, Err(HostError::InvalidConfiguration(_))));
     Ok(())
 }

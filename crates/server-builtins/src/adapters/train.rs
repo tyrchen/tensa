@@ -77,6 +77,9 @@ impl CausalLm {
 }
 
 impl ModelAdapter for CausalLm {
+    fn family(&self) -> Option<&str> {
+        Some("causal-lm")
+    }
     fn capability_group(&self) -> Option<CapabilityGroup> {
         CapabilityGroup::new(CapabilityGroup::CAUSAL_LM).ok()
     }

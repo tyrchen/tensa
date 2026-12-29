@@ -58,7 +58,7 @@ checkpoint! {
         kv_bits: NemotronKvBits = NemotronKvBits::Bf16,
         max_context: usize = DEFAULT_NEMOTRON_MAX_CONTEXT,
         prefix_slots: usize = DEFAULT_PREFIX_CACHE_SLOTS,
-    } group NEMOTRON
+    } family "nemotron" group NEMOTRON
 }
 
 impl Nemotron {

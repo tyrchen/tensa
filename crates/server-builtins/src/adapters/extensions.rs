@@ -28,7 +28,7 @@ fn plugin_to_adapter_reg(reg: PluginRegistration) -> AdapterRegistration {
 #[cfg(feature = "embed")]
 checkpoint! {
     /// EmbeddingGemma 2 text and optional image embeddings.
-    EmbeddingGemma2 { vision: bool = true } group EMBED shared_ext true
+    EmbeddingGemma2 { vision: bool = true } family "embedding-gemma2" group EMBED shared_ext true
 }
 
 #[cfg(feature = "embed")]
@@ -72,7 +72,7 @@ impl EmbeddingGemma2 {
 #[cfg(feature = "decide")]
 checkpoint! {
     /// Strands Decider base checkpoint with optional named PEFT adapters.
-    StrandsDecider { adapters: Vec<DeciderAdapterSpec> = Vec::new() } group DECIDE shared_ext true
+    StrandsDecider { adapters: Vec<DeciderAdapterSpec> = Vec::new() } family "strands-decider" group DECIDE shared_ext true
 }
 
 #[cfg(feature = "decide")]

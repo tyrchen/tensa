@@ -10,8 +10,8 @@ use axum::{
     http::{Request, StatusCode},
 };
 use serde_json::Value;
-use tensa_server::host::{Conversations, HostError, TensaHost};
-use tensa_server_builtins::{Gemma4, Qwen4};
+use tensa_server::host::{Conversations, HostError, ModelSpec, TensaHost};
+use tensa_server_builtins::{CohereAsr, Gemma4, Inkling2, Nemotron, Qwen4};
 use tower::ServiceExt;
 
 async fn request(host: &TensaHost, uri: &str) -> Result<String> {
@@ -99,5 +99,159 @@ async fn qwen_local_checkpoint_uses_the_selected_conversation_store() -> Result<
         host.shutdown().await?;
     }
     assert!(db.exists());
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "qwen4",
+    feature = "nemotron",
+    feature = "gemma4",
+    feature = "inkling2"
+))]
+async fn write_synthetic_checkpoint(
+    dir: &std::path::Path,
+    config_json: &str,
+    write_weights: bool,
+) -> Result<()> {
+    tokio::fs::create_dir_all(dir).await?;
+    tokio::fs::write(dir.join("config.json"), config_json).await?;
+    tokio::fs::write(
+        dir.join("tokenizer.json"),
+        r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"<unk>":0},"unk_token":"<unk>"}}"#,
+    )
+    .await?;
+    if write_weights {
+        tokio::fs::write(dir.join("model.safetensors"), b"synthetic").await?;
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "qwen4",
+    feature = "nemotron",
+    feature = "gemma4",
+    feature = "inkling2",
+    feature = "asr"
+))]
+#[tokio::test]
+async fn test_should_skip_corrupt_autodiscovered_nemotron_and_sibling_checkpoints() -> Result<()> {
+    let Some(backend) = common::open_backend_or_skip()? else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+
+    let valid_qwen = root.join("qwen4-valid");
+    write_synthetic_checkpoint(&valid_qwen, "{}", true).await?;
+
+    // Exact Nemotron-Labs-Cascade-3-30B-A3B-NVFP4-ModelOpt failure mode: missing
+    // `num_hidden_layers`.
+    let bad_nemotron = root.join("nemotron-missing-layers");
+    write_synthetic_checkpoint(
+        &bad_nemotron,
+        r#"{"model_type":"nemotron_h","vocab_size":1024,"hidden_size":256,"num_attention_heads":4,"num_key_value_heads":2}"#,
+        true,
+    )
+    .await?;
+
+    // Sibling family 1: Gemma4 with malformed JSON config.
+    let bad_gemma = root.join("gemma4-corrupt");
+    write_synthetic_checkpoint(&bad_gemma, "{not-valid-json", true).await?;
+
+    // Sibling family 2: Inkling2 with missing required config fields.
+    let bad_inkling = root.join("inkling2-incompatible");
+    write_synthetic_checkpoint(&bad_inkling, r#"{"model_type":"inkling2_loop"}"#, true).await?;
+
+    // Sibling family 3: incomplete CohereAsr snapshot missing model weights (caught by validate).
+    let incomplete_asr = root.join("asr-incomplete");
+    write_synthetic_checkpoint(&incomplete_asr, "{}", false).await?;
+
+    let host = TensaHost::builder()
+        .backend(backend)
+        .data_dir(root.join("data"))
+        .serve_compatibility()
+        .register(Qwen4::new("qwen4-35b-a3b", &valid_qwen))
+        .register(ModelSpec::from(Nemotron::new("nemotron", &bad_nemotron)).auto_discovered())
+        .register(ModelSpec::from(Gemma4::new("gemma4", &bad_gemma)).auto_discovered())
+        .register(ModelSpec::from(Inkling2::new("inkling2", &bad_inkling)).auto_discovered())
+        .register(ModelSpec::from(CohereAsr::new("asr", &incomplete_asr)).auto_discovered())
+        .build()
+        .await?;
+
+    let registered: Vec<String> = host
+        .control()
+        .models()
+        .into_iter()
+        .map(|m| m.descriptor.id)
+        .collect();
+    assert_eq!(registered, vec!["qwen4-35b-a3b"]);
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "qwen4",
+    feature = "nemotron",
+    feature = "gemma4",
+    feature = "inkling2"
+))]
+#[tokio::test]
+async fn test_should_fail_fast_on_explicit_invalid_nemotron_gemma4_and_inkling2() -> Result<()> {
+    let Some(backend) = common::open_backend_or_skip()? else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+
+    let bad_nemotron = root.join("nemotron-missing-layers");
+    write_synthetic_checkpoint(
+        &bad_nemotron,
+        r#"{"model_type":"nemotron_h","vocab_size":1024,"hidden_size":256,"num_attention_heads":4,"num_key_value_heads":2}"#,
+        true,
+    )
+    .await?;
+    let res = TensaHost::builder()
+        .backend(backend.clone())
+        .data_dir(root.join("data-nemotron"))
+        .serve_compatibility()
+        .register(Nemotron::new("nemotron", &bad_nemotron))
+        .build()
+        .await;
+    assert!(
+        matches!(
+            res,
+            Err(HostError::InvalidCheckpoint { ref model, ref reason, .. })
+                if model == "nemotron" && reason.contains("num_hidden_layers")
+        ),
+        "expected explicit nemotron checkpoint error, got {res:?}"
+    );
+
+    let bad_gemma = root.join("gemma4-corrupt");
+    write_synthetic_checkpoint(&bad_gemma, "{not-valid-json", true).await?;
+    let res = TensaHost::builder()
+        .backend(backend.clone())
+        .data_dir(root.join("data-gemma"))
+        .serve_compatibility()
+        .register(Gemma4::new("gemma4", &bad_gemma))
+        .build()
+        .await;
+    assert!(
+        matches!(res, Err(HostError::InvalidCheckpoint { ref model, .. }) if model == "gemma4"),
+        "expected explicit gemma4 checkpoint error, got {res:?}"
+    );
+
+    let bad_inkling = root.join("inkling2-incompatible");
+    write_synthetic_checkpoint(&bad_inkling, r#"{"model_type":"inkling2_loop"}"#, true).await?;
+    let res = TensaHost::builder()
+        .backend(backend)
+        .data_dir(root.join("data-inkling"))
+        .serve_compatibility()
+        .register(Inkling2::new("inkling2", &bad_inkling))
+        .build()
+        .await;
+    assert!(
+        matches!(res, Err(HostError::InvalidCheckpoint { ref model, .. }) if model == "inkling2"),
+        "expected explicit inkling2 checkpoint error, got {res:?}"
+    );
     Ok(())
 }

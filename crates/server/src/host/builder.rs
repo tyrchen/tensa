@@ -292,7 +292,9 @@ impl HostBuilder {
                 ));
             }
             for spec in &self.specs {
-                spec.validate()?;
+                if !spec.is_auto_discovered() {
+                    spec.validate()?;
+                }
             }
         }
         Ok(())
@@ -410,9 +412,7 @@ impl HostBuilder {
 
         for spec in self.specs {
             let group = spec.capability_group();
-            let is_first = group
-                .as_ref()
-                .is_none_or(|g| mounted_groups.insert(g.clone()));
+            let is_first = group.as_ref().is_none_or(|g| !mounted_groups.contains(g));
             let registration_mode = if !is_first && spec.mounts_shared_extension_router() {
                 RegistrationMode::Additional
             } else {
@@ -426,6 +426,15 @@ impl HostBuilder {
                 Some(primary_id) => spec.id() == Some(primary_id),
                 None => is_first,
             };
+            if spec.is_auto_discovered()
+                && let Err(err) = spec.validate()
+            {
+                if err.is_skippable_autodiscovery() {
+                    log_skipped_autodiscovered(&spec, &err);
+                    continue;
+                }
+                return Err(fail(err, shutdown_hooks));
+            }
             let mut reg_ctx = HostRegistrationContext {
                 backend: &backend,
                 server_state: &state,
@@ -443,8 +452,15 @@ impl HostBuilder {
             };
             let reg = match spec.register_with(&mut reg_ctx) {
                 Ok(r) => r,
+                Err(err) if spec.is_auto_discovered() && err.is_skippable_autodiscovery() => {
+                    log_skipped_autodiscovered(&spec, &err);
+                    continue;
+                }
                 Err(err) => return Err(fail(err, shutdown_hooks)),
             };
+            if let Some(g) = group {
+                mounted_groups.insert(g);
+            }
             if let Some(hook) = reg.shutdown_hook {
                 shutdown_hooks.push(hook);
             }
@@ -588,4 +604,24 @@ struct BuiltHost {
     parts: HostParts,
     targets: Vec<String>,
     options: AcquireOptions,
+}
+
+fn log_skipped_autodiscovered(spec: &ModelSpec, err: &HostError) {
+    let group_slug = spec.capability_group().map(|g| g.as_str().to_owned());
+    let family = spec
+        .family()
+        .or(group_slug.as_deref())
+        .or_else(|| spec.id())
+        .unwrap_or("unknown");
+    let model = spec.id().unwrap_or("<unnamed>");
+    let path = spec
+        .path()
+        .map_or_else(|| "<none>".to_owned(), |p| p.display().to_string());
+    tracing::warn!(
+        family = %family,
+        model = %model,
+        path = %path,
+        error = %err,
+        "skipping invalid auto-discovered checkpoint"
+    );
 }

@@ -21,7 +21,7 @@ pub enum MusicPrecision {
 #[cfg(feature = "music")]
 checkpoint! {
     /// ACE-Music-V1-Flash generation.
-    AceMusic { precision: MusicPrecision = MusicPrecision::Int4, loop_depth: u8 = 2 }
+    AceMusic { precision: MusicPrecision = MusicPrecision::Int4, loop_depth: u8 = 2 } family "ace-music"
 }
 
 #[cfg(feature = "music")]
@@ -71,7 +71,7 @@ impl AceMusic {
 #[cfg(feature = "image")]
 checkpoint! {
     /// FLUX.1-schnell generation. Generation and LoRA options are per request.
-    FluxSchnell {}
+    FluxSchnell {} family "flux-schnell"
 }
 #[cfg(feature = "image")]
 impl FluxSchnell {
@@ -113,7 +113,7 @@ pub enum SvgPrecision {
 #[cfg(feature = "svg")]
 checkpoint! {
     /// Unlimited-SVG raster vectorization.
-    UnlimitedSvg { precision: SvgPrecision = SvgPrecision::Q8 }
+    UnlimitedSvg { precision: SvgPrecision = SvgPrecision::Q8 } family "unlimited-svg"
 }
 
 #[cfg(feature = "svg")]

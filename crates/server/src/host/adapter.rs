@@ -616,6 +616,11 @@ pub trait ModelAdapter: fmt::Debug + Send + Sync + 'static {
         None
     }
 
+    /// Optional model family slug used in diagnostics (for example `"nemotron"`, `"gemma4"`).
+    fn family(&self) -> Option<&str> {
+        None
+    }
+
     /// Additional routing aliases validated globally for uniqueness.
     fn aliases(&self) -> &[String] {
         &[]

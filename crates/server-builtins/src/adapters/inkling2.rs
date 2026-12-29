@@ -104,7 +104,7 @@ checkpoint! {
         requant: Inkling2RequantMode = Inkling2RequantMode::Off,
         enable_mtp: bool = true,
         vision: bool = true,
-    } group INKLING2
+    } family "inkling2" group INKLING2
 }
 
 impl Inkling2 {

@@ -21,7 +21,7 @@ pub enum AsrPrecision {
 #[cfg(feature = "asr")]
 checkpoint! {
     /// Cohere Transcribe 2 recognition.
-    CohereAsr { precision: AsrPrecision = AsrPrecision::Bf16, lora: Option<PathBuf> = None }
+    CohereAsr { precision: AsrPrecision = AsrPrecision::Bf16, lora: Option<PathBuf> = None } family "cohere-asr"
 }
 
 #[cfg(feature = "asr")]
@@ -78,7 +78,7 @@ impl CohereAsr {
 #[cfg(feature = "tts")]
 checkpoint! {
     /// VoxCPM2 speech synthesis and voice cloning.
-    VoxCpm { lora: Option<PathBuf> = None, repo: Option<String> = None }
+    VoxCpm { lora: Option<PathBuf> = None, repo: Option<String> = None } family "voxcpm"
 }
 
 #[cfg(feature = "tts")]
@@ -139,7 +139,7 @@ impl VoxCpm {
 #[cfg(feature = "indextts")]
 checkpoint! {
     /// IndexTTS-2.5 expressive speech synthesis.
-    IndexTts { voices_dir: Option<PathBuf> = None }
+    IndexTts { voices_dir: Option<PathBuf> = None } family "index-tts"
 }
 
 #[cfg(feature = "indextts")]
@@ -173,7 +173,7 @@ impl IndexTts {
 #[cfg(feature = "cosyvoice3")]
 checkpoint! {
     /// Fun-CosyVoice 3.0 low-latency 24 kHz TTS and bi-streaming synthesis (`clade:DES-526`).
-    CosyVoice3 { voices_dir: Option<PathBuf> = None }
+    CosyVoice3 { voices_dir: Option<PathBuf> = None } family "cosyvoice3"
 }
 
 #[cfg(feature = "cosyvoice3")]
@@ -239,7 +239,7 @@ checkpoint! {
         lora_rank: usize = 16,
         lora_alpha: f32 = 32.0,
         voices_dir: Option<PathBuf> = None,
-    }
+    } family "f5-tts"
 }
 
 #[cfg(feature = "f5tts")]
