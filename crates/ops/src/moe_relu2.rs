@@ -161,8 +161,8 @@ pub struct SharedRelu2MoeOps<B: Backend> {
     nvfp4_marlin_down_combine_b1: Option<B::Kernel>,
     nvfp4_marlin_up_relu2_csr_16x64: Option<B::Kernel>,
     nvfp4_marlin_down_csr_16x64_atomic: Option<B::Kernel>,
-    nvfp4_marlin_up_relu2_csr_64x128: Option<B::Kernel>,
-    nvfp4_marlin_down_csr_64x128_atomic: Option<B::Kernel>,
+    nvfp4_marlin_up_relu2_csr_64x64: Option<B::Kernel>,
+    nvfp4_marlin_down_csr_64x64_atomic: Option<B::Kernel>,
     nvfp4_quant_rows: Option<B::Kernel>,
     moe_zero_f32: Option<B::Kernel>,
     nvfp4_up_relu2_csr_w4a4_preq_16x32: Option<B::Kernel>,
@@ -245,11 +245,11 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
             nvfp4_marlin_down_csr_16x64_atomic: lib
                 .kernel("nvfp4_moe_marlin_down_csr_16x64_atomic_f32")
                 .ok(),
-            nvfp4_marlin_up_relu2_csr_64x128: lib
-                .kernel("nvfp4_moe_marlin_up_relu2_csr_64x128_bf16")
+            nvfp4_marlin_up_relu2_csr_64x64: lib
+                .kernel("nvfp4_moe_marlin_up_relu2_csr_64x64_bf16")
                 .ok(),
-            nvfp4_marlin_down_csr_64x128_atomic: lib
-                .kernel("nvfp4_moe_marlin_down_csr_64x128_atomic_f32")
+            nvfp4_marlin_down_csr_64x64_atomic: lib
+                .kernel("nvfp4_moe_marlin_down_csr_64x64_atomic_f32")
                 .ok(),
             nvfp4_quant_rows: lib.kernel("nvfp4_quant_rows_bf16").ok(),
             moe_zero_f32: lib.kernel("moe_zero_f32").ok(),
@@ -969,19 +969,19 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                 checked_bytes(K, &[pairs], NVFP_MOE_TILE_BYTES)?,
             )?;
             check_len(K, "tile_count", tile_count_buf.len_bytes(), 12)?;
-            let use_64x128 = pairs >= e * 16
-                && self.nvfp4_marlin_up_relu2_csr_64x128.is_some()
-                && self.nvfp4_marlin_down_csr_64x128_atomic.is_some();
+            let use_64x64 = pairs >= e * 16
+                && self.nvfp4_marlin_up_relu2_csr_64x64.is_some()
+                && self.nvfp4_marlin_down_csr_64x64_atomic.is_some();
             if let (Some(k_up), Some(k_dn), pad0_mode, tc_tile_m, bn, threads, max_ctas) =
-                if use_64x128 {
+                if use_64x64 {
                     (
-                        self.nvfp4_marlin_up_relu2_csr_64x128.as_ref(),
-                        self.nvfp4_marlin_down_csr_64x128_atomic.as_ref(),
+                        self.nvfp4_marlin_up_relu2_csr_64x64.as_ref(),
+                        self.nvfp4_marlin_down_csr_64x64_atomic.as_ref(),
                         64u32,
                         64usize,
+                        64usize,
                         128usize,
-                        256usize,
-                        432usize,
+                        648usize,
                     )
                 } else {
                     (
@@ -1051,9 +1051,10 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
             }
         }
 
-        let (Some(k_up), Some(k_dn)) = (
+        let (Some(k_up), Some(k_dn), Some(k_zero)) = (
             self.nvfp4_marlin_up_relu2_b1.as_ref(),
             self.nvfp4_marlin_down_combine_b1.as_ref(),
+            self.moe_zero_f32.as_ref(),
         ) else {
             return Err(BackendError::InvalidArgs {
                 kernel: K,
@@ -1069,6 +1070,15 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
         enc.set_buffer(5, B::reborrow(inter_bf16))?;
         enc.set_bytes(6, &p)?;
         enc.dispatch_threadgroups((inter / 16, pairs, 1), (128, 1, 1))?;
+
+        let count_u32 = u32::try_from(t * d).map_err(|_| BackendError::InvalidArgs {
+            kernel: K,
+            reason: "moe_zero_f32 count overflow".to_owned(),
+        })?;
+        enc.set_kernel(k_zero)?;
+        enc.set_buffer(0, B::reborrow(out_f32))?;
+        enc.set_bytes(1, &count_u32)?;
+        enc.dispatch_threadgroups(((t * d).div_ceil(4).div_ceil(256), 1, 1), (256, 1, 1))?;
         enc.barrier()?;
 
         enc.set_kernel(k_dn)?;
@@ -1080,7 +1090,7 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
         enc.set_buffer(5, topk_w_f32)?;
         enc.set_buffer(6, out_f32)?;
         enc.set_bytes(7, &p)?;
-        enc.dispatch_threadgroups((d / 16, t, 1), (128, 1, 1))
+        enc.dispatch_threadgroups((d / 16, pairs, 1), (128, 1, 1))
     }
 
     /// Encodes NVFP4 `[1, 16]` 2-matrix ReLU² MoE (`up_relu2` + `down_combine`), automatically
