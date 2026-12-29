@@ -65,28 +65,51 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
     /// # Errors
     ///
     /// Returns [`Gemma4Error`] on invalid batch geometry, KV overflow, or GPU execution failures.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     pub fn decode_batch_step(
         &self,
         kvs: &mut [&mut KvCache<B>],
         token_ids: &[u32],
         samplings: &[SamplingParams],
     ) -> Result<Vec<u32>> {
+        self.decode_batch_step_padded(kvs, token_ids, samplings, token_ids.len())
+    }
+
+    /// Bucket-padded variant of [`Self::decode_batch_step`] executing at fixed CUDA Graph bucket
+    /// size `b_pad = token_ids.len()` while treating only `0..active_count` as live requests
+    /// (`active_count..b_pad` are disjoint idle KV caches whose positions are never committed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Gemma4Error`] on invalid batch geometry, KV overflow, or GPU execution failures.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    pub fn decode_batch_step_padded(
+        &self,
+        kvs: &mut [&mut KvCache<B>],
+        token_ids: &[u32],
+        samplings: &[SamplingParams],
+        active_count: usize,
+    ) -> Result<Vec<u32>> {
         let b = token_ids.len();
-        if b == 0 || b != kvs.len() || b != samplings.len() || b > MAX_BATCH_DECODE {
+        if b == 0
+            || b != kvs.len()
+            || b != samplings.len()
+            || active_count > b
+            || b > MAX_BATCH_DECODE
+        {
             return Err(Gemma4Error::InvalidRequest(format!(
                 "invalid Gemma4 batch decode size: tokens={b}, kvs={}, samplings={}, \
-                 max={MAX_BATCH_DECODE}",
+                 active={active_count}, max={MAX_BATCH_DECODE}",
                 kvs.len(),
                 samplings.len()
             )));
         }
         if b == 1 {
-            return Ok(vec![self.decode_step(
-                kvs[0],
-                token_ids[0],
-                samplings[0],
-            )?]);
+            let tok = self.decode_step(kvs[0], token_ids[0], samplings[0])?;
+            return Ok(if active_count == 1 {
+                vec![tok]
+            } else {
+                Vec::new()
+            });
         }
 
         let dev = self.dev.as_ref();
@@ -718,10 +741,13 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         }
         batch.commit_and_wait()?;
 
-        // 7. Commit all KVs and read back 4*B bytes of sampled token IDs.
-        let mut raw = vec![0u8; b * 4];
+        // 7. Commit live KVs (`0..active_count`) and read back sampled token IDs.
+        if active_count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut raw = vec![0u8; active_count * 4];
         dev.read_device_bytes_at(&br.out_tokens_host, 0, &mut raw)?;
-        let mut out = Vec::with_capacity(b);
+        let mut out = Vec::with_capacity(active_count);
         for (i, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
             kvs[i].commit_tokens(&[CacheToken::Text(token_ids[i])]);
             out.push(u32::from_le_bytes(*chunk));

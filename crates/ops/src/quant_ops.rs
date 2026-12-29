@@ -7,8 +7,8 @@
 use std::fmt;
 
 use tensa_core::{
-    Backend, BackendError, CommandList, DeviceBuffer, DeviceKind, DeviceView, KernelEncoder,
-    KernelLibrary, Placement, QuantView, Result,
+    Backend, BackendError, CommandList, DType, DeviceBuffer, DeviceKind, DeviceView,
+    GemmDescriptor, GemmLayout, KernelEncoder, KernelLibrary, Placement, QuantView, Result,
 };
 
 /// Maximum number of threadgroups launched by fused LM-head argmax pass 1.
@@ -52,6 +52,17 @@ pub struct SharedQuantOps<B: Backend> {
     qmv_lm_head_argmax_8b_masked: Option<B::Kernel>,
     qmv_lm_head_argmax_4b_masked: Option<B::Kernel>,
     argmax_reduce_partials_f32: B::Kernel,
+    // Shared zero-cold-start dense BF16 GEMV / Tensor Core GEMM pipelines
+    // (`dense_bf16.{cu,metal}`).
+    bf16_gemv: B::Kernel,
+    bf16_gemv_nr2: Option<B::Kernel>,
+    bf16_gemv_smallm: B::Kernel,
+    bf16_gemv_medm: Option<B::Kernel>,
+    bf16_gemm_m16_tc: Option<B::Kernel>,
+    bf16_gemm_m16n16_tc: Option<B::Kernel>,
+    bf16_gemm_m16n8_tc: Option<B::Kernel>,
+    bf16_gemm: B::Kernel,
+    bf16_gemm_nax: Option<B::Kernel>,
     dummy_buf: B::Buffer,
 }
 
@@ -118,8 +129,235 @@ impl<B: Backend> SharedQuantOps<B> {
             qmv_lm_head_argmax_8b_masked: lib.kernel("qmv_lm_head_argmax_8b_masked").ok(),
             qmv_lm_head_argmax_4b_masked: lib.kernel("qmv_lm_head_argmax_4b_masked").ok(),
             argmax_reduce_partials_f32: lib.kernel("argmax_reduce_partials_f32")?,
+            bf16_gemv: lib.kernel("bf16_gemv")?,
+            bf16_gemv_nr2: is_cuda.then(|| lib.kernel("bf16_gemv_nr2").ok()).flatten(),
+            bf16_gemv_smallm: lib.kernel("bf16_gemv_smallm")?,
+            bf16_gemv_medm: is_cuda.then(|| lib.kernel("bf16_gemv_medm").ok()).flatten(),
+            bf16_gemm_m16_tc: (is_cuda && has_matrix_units)
+                .then(|| lib.kernel("bf16_gemm_m16_tc").ok())
+                .flatten(),
+            bf16_gemm_m16n16_tc: (is_cuda && has_matrix_units)
+                .then(|| lib.kernel("bf16_gemm_m16n16_tc").ok())
+                .flatten(),
+            bf16_gemm_m16n8_tc: (is_cuda && has_matrix_units)
+                .then(|| lib.kernel("bf16_gemm_m16n8_tc").ok())
+                .flatten(),
+            bf16_gemm: lib.kernel("bf16_gemm")?,
+            bf16_gemm_nax: has_matrix_units
+                .then(|| lib.kernel("bf16_gemm_nax").ok())
+                .flatten(),
             dummy_buf: dev.alloc_buffer(64, Placement::Device)?,
         })
+    }
+
+    /// Encodes dense BF16 linear `y[m, n] = x[m, k] @ w[n, k]^T` using `tensa`'s unified
+    /// zero-cold-start CUDA Tensor Core + GEMV schedule (`bf16_gemv_nr2` for `m == 1`,
+    /// `bf16_gemm_m16{,n16,n8}_tc` for `4 <= m <= 16`, `bf16_gemm_nax` / `bf16_gemm` for
+    /// variable-length prefill `m >= 17`, and pre-warmed `cuBLASLt` only for ultra-wide
+    /// `n >= 16384` such as `lm_head`).
+    ///
+    /// Returns `Ok(true)` when the CUDA path encoded the op, or `Ok(false)` on non-CUDA backends
+    /// so Metal callers retain their specialized Metal 4 NAX multi-tile / Split-K dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on dimension overflow or dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_bf16_cuda(
+        &self,
+        enc: &mut B::Batch,
+        x_bf16: B::View<'_>,
+        w_bf16: B::View<'_>,
+        y_bf16: B::View<'_>,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<bool> {
+        if !self.is_cuda {
+            return Ok(false);
+        }
+        if m == 0 || k == 0 || n == 0 {
+            return Ok(true);
+        }
+        let m_u = u32::try_from(m).map_err(|_| BackendError::InvalidArgs {
+            kernel: "SharedQuantOps::linear_bf16_cuda",
+            reason: format!("m ({m}) exceeds u32"),
+        })?;
+        let k_u = u32::try_from(k).map_err(|_| BackendError::InvalidArgs {
+            kernel: "SharedQuantOps::linear_bf16_cuda",
+            reason: format!("k ({k}) exceeds u32"),
+        })?;
+        let n_u = u32::try_from(n).map_err(|_| BackendError::InvalidArgs {
+            kernel: "SharedQuantOps::linear_bf16_cuda",
+            reason: format!("n ({n}) exceeds u32"),
+        })?;
+        let has_bias = 0u32;
+
+        // Pre-warmed `cuBLASLt` BF16 TC ONLY for ultra-wide matrices (`n >= 16384`, e.g. lm_head).
+        // All projection matrices (`n < 16384`) use zero-cold-start NVRTC TC kernels so unseen
+        // prompt lengths never trigger 58-81 ms `cuBLASLt` heuristic/JIT stalls, and decode
+        // buckets `m in 4..=16` run faster than `cuBLASLt` inside pure-kernel CUDA Graphs.
+        if m >= 4
+            && n >= 16_384
+            && enc.try_encode_gemm(
+                B::reborrow(x_bf16),
+                B::reborrow(w_bf16),
+                None,
+                B::reborrow(y_bf16),
+                GemmDescriptor {
+                    layout: GemmLayout::Nt,
+                    in_dtype: DType::BF16,
+                    out_dtype: DType::BF16,
+                    m,
+                    n,
+                    k,
+                    alpha: 1.0,
+                    beta: 0.0,
+                },
+            )?
+        {
+            return Ok(true);
+        }
+
+        if m == 1 {
+            if n >= 1024
+                && let Some(ref nr2) = self.bf16_gemv_nr2
+            {
+                enc.set_kernel(nr2)?;
+                enc.set_buffer(0, x_bf16)?;
+                enc.set_buffer(1, w_bf16)?;
+                enc.set_buffer(2, self.dummy_buf.view())?;
+                enc.set_buffer(3, y_bf16)?;
+                enc.set_bytes(4, &k_u)?;
+                enc.set_bytes(5, &n_u)?;
+                enc.set_bytes(6, &has_bias)?;
+                enc.dispatch_threadgroups((n.div_ceil(8), 1, 1), (128, 1, 1))?;
+                return Ok(true);
+            }
+            enc.set_kernel(&self.bf16_gemv)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, y_bf16)?;
+            enc.set_bytes(4, &k_u)?;
+            enc.set_bytes(5, &n_u)?;
+            enc.set_bytes(6, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1))?;
+            return Ok(true);
+        }
+
+        if (2..=3).contains(&m) {
+            enc.set_kernel(&self.bf16_gemv_smallm)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, y_bf16)?;
+            enc.set_bytes(4, &m_u)?;
+            enc.set_bytes(5, &k_u)?;
+            enc.set_bytes(6, &n_u)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(8), 1, 1), (128, 1, 1))?;
+            return Ok(true);
+        }
+
+        if (4..=16).contains(&m)
+            && (64..256).contains(&n)
+            && k.is_multiple_of(64)
+            && let Some(ref m16n8_tc) = self.bf16_gemm_m16n8_tc
+        {
+            enc.set_kernel(m16n8_tc)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, y_bf16)?;
+            enc.set_bytes(4, &m_u)?;
+            enc.set_bytes(5, &k_u)?;
+            enc.set_bytes(6, &n_u)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(8), m.div_ceil(16), 1), (128, 1, 1))?;
+            return Ok(true);
+        }
+
+        if (4..=16).contains(&m)
+            && (256..3_072).contains(&n)
+            && k.is_multiple_of(64)
+            && let Some(ref m16n16_tc) = self.bf16_gemm_m16n16_tc
+        {
+            enc.set_kernel(m16n16_tc)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, y_bf16)?;
+            enc.set_bytes(4, &m_u)?;
+            enc.set_bytes(5, &k_u)?;
+            enc.set_bytes(6, &n_u)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(16), m.div_ceil(16), 1), (128, 1, 1))?;
+            return Ok(true);
+        }
+
+        if (4..=16).contains(&m)
+            && n >= 256
+            && k.is_multiple_of(64)
+            && let Some(ref m16_tc) = self.bf16_gemm_m16_tc
+        {
+            enc.set_kernel(m16_tc)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, y_bf16)?;
+            enc.set_bytes(4, &m_u)?;
+            enc.set_bytes(5, &k_u)?;
+            enc.set_bytes(6, &n_u)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(16), 1), (128, 1, 1))?;
+            return Ok(true);
+        }
+
+        if (7..=16).contains(&m)
+            && n < 16_384
+            && let Some(ref medm) = self.bf16_gemv_medm
+        {
+            enc.set_kernel(medm)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, y_bf16)?;
+            enc.set_bytes(4, &m_u)?;
+            enc.set_bytes(5, &k_u)?;
+            enc.set_bytes(6, &n_u)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1))?;
+            return Ok(true);
+        }
+
+        if let Some(ref nax) = self.bf16_gemm_nax
+            && m >= 128
+            && n >= 512
+        {
+            enc.set_kernel(nax)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, y_bf16)?;
+            enc.set_bytes(4, &m_u)?;
+            enc.set_bytes(5, &k_u)?;
+            enc.set_bytes(6, &n_u)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(128), m.div_ceil(128), 1), (256, 1, 1))?;
+        } else {
+            enc.set_kernel(&self.bf16_gemm)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, y_bf16)?;
+            enc.set_bytes(4, &m_u)?;
+            enc.set_bytes(5, &k_u)?;
+            enc.set_bytes(6, &n_u)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1))?;
+        }
+        Ok(true)
     }
 
     /// Validates an affine Q4/Q5/Q6/Q8 weight view against input/output dimensions and buffer

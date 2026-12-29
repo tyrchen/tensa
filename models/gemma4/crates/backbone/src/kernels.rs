@@ -7,8 +7,8 @@
 //! `gemma4.{metal,cu}`.
 
 use tensa_core::{
-    Backend, BackendError, CommandList, DType, DeviceBuffer, DeviceView, GemmDescriptor,
-    GemmLayout, KernelEncoder, KernelLibrary, Placement, QuantView, Result as CoreResult,
+    Backend, BackendError, CommandList, DeviceBuffer, DeviceView, KernelEncoder, KernelLibrary,
+    Placement, QuantView, Result as CoreResult,
 };
 use tensa_ops::{SharedQuantOps, SharedTrainOps};
 
@@ -373,6 +373,16 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         let k_s = k as usize;
         let has_bias = 0_u32;
 
+        if self.is_cuda {
+            // Unified zero-cold-start CUDA BF16 Tensor Core / GEMV schedule from `tensa-ops`
+            // (`bf16_gemv_nr2`, `bf16_gemm_m16*` TC, zero-cold-start `bf16_gemm_nax` prefill,
+            // and `cuBLASLt` only for ultra-wide `lm_head` `n >= 16384`).
+            let _ = self
+                .quant_ops
+                .linear_bf16_cuda(batch, x, w, out, m_s, k_s, n_s)?;
+            return Ok(());
+        }
+
         if m_s == 1 {
             if let Some(nr2) = &self.bf16_gemv_nr2 {
                 batch.set_kernel(nr2)?;
@@ -404,59 +414,6 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
             batch.set_bytes(6, &n)?;
             batch.set_bytes(7, &has_bias)?;
             return batch.dispatch_threadgroups((n_s.div_ceil(8), 1, 1), (128, 1, 1));
-        }
-
-        if self.is_cuda {
-            // Prefill (m >= 16): route through cached `cuBLASLt` BF16 Tensor Core plans
-            // (`clade:DES-541` #I3). Decode (`m <= 4`) stays on pure NVRTC GEMV so `GraphCache`
-            // captures the full step into a single parameter-updatable CUDA Graph.
-            if m_s >= 16
-                && batch.try_encode_gemm(
-                    B::reborrow(x),
-                    B::reborrow(w),
-                    None,
-                    B::reborrow(out),
-                    GemmDescriptor {
-                        layout: GemmLayout::Nt,
-                        in_dtype: DType::BF16,
-                        out_dtype: DType::BF16,
-                        m: m_s,
-                        n: n_s,
-                        k: k_s,
-                        alpha: 1.0,
-                        beta: 0.0,
-                    },
-                )?
-            {
-                return Ok(());
-            }
-            if let Some(nax) = &self.bf16_gemm_nax
-                && m_s >= 64
-                && n_s >= 64
-            {
-                batch.set_kernel(nax)?;
-                batch.set_buffer(0, x)?;
-                batch.set_buffer(1, w)?;
-                batch.set_buffer(2, self.dummy_buf.view())?;
-                batch.set_buffer(3, out)?;
-                batch.set_bytes(4, &m)?;
-                batch.set_bytes(5, &k)?;
-                batch.set_bytes(6, &n)?;
-                batch.set_bytes(7, &has_bias)?;
-                return batch
-                    .dispatch_threadgroups((n_s.div_ceil(128), m_s.div_ceil(128), 1), (256, 1, 1));
-            }
-            batch.set_kernel(&self.bf16_gemm)?;
-            batch.set_buffer(0, x)?;
-            batch.set_buffer(1, w)?;
-            batch.set_buffer(2, self.dummy_buf.view())?;
-            batch.set_buffer(3, out)?;
-            batch.set_bytes(4, &m)?;
-            batch.set_bytes(5, &k)?;
-            batch.set_bytes(6, &n)?;
-            batch.set_bytes(7, &has_bias)?;
-            return batch
-                .dispatch_threadgroups((n_s.div_ceil(64), m_s.div_ceil(32), 1), (128, 1, 1));
         }
 
         // Apple Silicon Metal 4 NAX multi-tile + Split-K selection (matching `tensa-ops::metal`)

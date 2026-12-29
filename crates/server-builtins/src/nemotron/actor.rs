@@ -42,22 +42,6 @@ const BATCH_DECODE_QUANTUM: usize = 8;
 /// splitting into 2-3 separate weight-read passes.
 const MIN_PREFIX_BOUNDARY_TOKENS: usize = 128;
 
-/// Fixed CUDA Graph batch buckets matching vLLM/SGLang (`{2, 4, 8, 16}`): padding transient
-/// staggered batch sizes (`3, 5..7, 9..15`) up to the nearest pre-captured bucket eliminates
-/// mid-burst CUDA Graph capture stalls (`captures = 0` at serving time).
-#[cfg(feature = "cuda")]
-const fn cuda_graph_bucket(b: usize) -> usize {
-    if b <= 2 {
-        2
-    } else if b <= 4 {
-        4
-    } else if b <= 8 {
-        8
-    } else {
-        16
-    }
-}
-
 fn max_batch_from_env() -> usize {
     std::env::var("TENSA_NEMOTRON_MAX_BATCH")
         .ok()
@@ -1083,7 +1067,7 @@ impl NemotronBatchActor {
             };
             #[cfg(feature = "cuda")]
             let pad_cnt = {
-                let target = cuda_graph_bucket(active_count).min(self.max_batch);
+                let target = crate::cuda_graph_bucket(active_count).min(self.max_batch);
                 if target > active_count && self.cache_pool.len() >= target - active_count {
                     target - active_count
                 } else {

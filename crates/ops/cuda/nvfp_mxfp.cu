@@ -5627,24 +5627,12 @@ TENSA_KERNEL_BOUNDS(128, 2) nvfp4_moe_gate_up_grouped_nax_bf16(
             if (gr < p.inter_dim * 2u && k0 + lc + 16u <= p.hidden_dim) {
                 const ulong w_row_idx = exp_row_base + gr;
                 const uint blk = (k0 + lc) >> 4;
-                const float sc = nvfp_decode_f8e4m3(__ldg(WS13 + w_row_idx * scale_cols + blk));
+                const uchar sc_b = __ldg(WS13 + w_row_idx * scale_cols + blk);
                 const uint2 pk = __ldg(reinterpret_cast<const uint2*>(W13 + w_row_idx * packed_cols + (blk << 3)));
-                const float4 f0 = nvfp_decode_fp4_u16(static_cast<ushort>(pk.x & 0xffffu));
-                const float4 f1 = nvfp_decode_fp4_u16(static_cast<ushort>(pk.x >> 16));
-                const float4 f2 = nvfp_decode_fp4_u16(static_cast<ushort>(pk.y & 0xffffu));
-                const float4 f3 = nvfp_decode_fp4_u16(static_cast<ushort>(pk.y >> 16));
-                *reinterpret_cast<uint4*>(dst) = make_uint4(
-                    tensa_f32x2_to_bf16x2(f0.x * sc, f0.y * sc),
-                    tensa_f32x2_to_bf16x2(f0.z * sc, f0.w * sc),
-                    tensa_f32x2_to_bf16x2(f1.x * sc, f1.y * sc),
-                    tensa_f32x2_to_bf16x2(f1.z * sc, f1.w * sc)
-                );
-                *reinterpret_cast<uint4*>(dst + 8u) = make_uint4(
-                    tensa_f32x2_to_bf16x2(f2.x * sc, f2.y * sc),
-                    tensa_f32x2_to_bf16x2(f2.z * sc, f2.w * sc),
-                    tensa_f32x2_to_bf16x2(f3.x * sc, f3.y * sc),
-                    tensa_f32x2_to_bf16x2(f3.z * sc, f3.w * sc)
-                );
+                uint4 b0, b1;
+                tensa_nvfp4_dequant_16_to_bf16_u4x2(pk, sc_b, b0, b1);
+                *reinterpret_cast<uint4*>(dst) = b0;
+                *reinterpret_cast<uint4*>(dst + 8u) = b1;
             } else {
                 *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
                 *reinterpret_cast<uint4*>(dst + 8u) = make_uint4(0u, 0u, 0u, 0u);
@@ -5725,24 +5713,12 @@ TENSA_KERNEL_BOUNDS(128, 2) nvfp4_moe_down_grouped_nax_f32(
             if (gr < p.hidden_dim && k0 + lc + 16u <= p.inter_dim) {
                 const ulong w_row_idx = exp_row_base + gr;
                 const uint blk = (k0 + lc) >> 4;
-                const float sc = nvfp_decode_f8e4m3(__ldg(WS2 + w_row_idx * scale_cols + blk));
+                const uchar sc_b = __ldg(WS2 + w_row_idx * scale_cols + blk);
                 const uint2 pk = __ldg(reinterpret_cast<const uint2*>(W2 + w_row_idx * packed_cols + (blk << 3)));
-                const float4 f0 = nvfp_decode_fp4_u16(static_cast<ushort>(pk.x & 0xffffu));
-                const float4 f1 = nvfp_decode_fp4_u16(static_cast<ushort>(pk.x >> 16));
-                const float4 f2 = nvfp_decode_fp4_u16(static_cast<ushort>(pk.y & 0xffffu));
-                const float4 f3 = nvfp_decode_fp4_u16(static_cast<ushort>(pk.y >> 16));
-                *reinterpret_cast<uint4*>(dst) = make_uint4(
-                    tensa_f32x2_to_bf16x2(f0.x * sc, f0.y * sc),
-                    tensa_f32x2_to_bf16x2(f0.z * sc, f0.w * sc),
-                    tensa_f32x2_to_bf16x2(f1.x * sc, f1.y * sc),
-                    tensa_f32x2_to_bf16x2(f1.z * sc, f1.w * sc)
-                );
-                *reinterpret_cast<uint4*>(dst + 8u) = make_uint4(
-                    tensa_f32x2_to_bf16x2(f2.x * sc, f2.y * sc),
-                    tensa_f32x2_to_bf16x2(f2.z * sc, f2.w * sc),
-                    tensa_f32x2_to_bf16x2(f3.x * sc, f3.y * sc),
-                    tensa_f32x2_to_bf16x2(f3.z * sc, f3.w * sc)
-                );
+                uint4 b0, b1;
+                tensa_nvfp4_dequant_16_to_bf16_u4x2(pk, sc_b, b0, b1);
+                *reinterpret_cast<uint4*>(dst) = b0;
+                *reinterpret_cast<uint4*>(dst + 8u) = b1;
             } else {
                 *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
                 *reinterpret_cast<uint4*>(dst + 8u) = make_uint4(0u, 0u, 0u, 0u);

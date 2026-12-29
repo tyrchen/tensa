@@ -235,11 +235,69 @@ struct ActiveBatchSlot {
     started: Instant,
     first_token_at: Option<Instant>,
     pending_tok: u32,
+    first_tok_emitted: bool,
 }
 
 impl ActiveBatchSlot {
     fn is_cancelled(&self) -> bool {
         self.req.prepared.cancel_flag().load(Ordering::Relaxed)
+    }
+
+    fn consume_token(
+        &mut self,
+        model: &Gemma4ChatModel<tensa::DefaultBackend>,
+        tok: u32,
+        eos_ids: &[u32],
+        max_ctx: usize,
+    ) -> Result<Option<(String, Option<String>)>, Gemma4Error> {
+        if self.is_cancelled() {
+            return Ok(Some(("cancelled".to_owned(), None)));
+        }
+        let now = Instant::now();
+        let first_at = *self.first_token_at.get_or_insert(now);
+        if is_eos(tok, eos_ids) {
+            return Ok(Some(("stop".to_owned(), None)));
+        }
+        self.generated_tokens += 1;
+        let ttft_secs = first_at.duration_since(self.started).as_secs_f64();
+        let decode_secs = now.duration_since(first_at).as_secs_f64();
+        let _ = self
+            .req
+            .tx
+            .try_send(Gemma4StreamEvent::Progress(GenerationProgress {
+                generated_tokens: self.generated_tokens,
+                ttft_secs,
+                prefill_tps: if ttft_secs > 0.0 {
+                    (self.prompt_tokens - self.cached_prefix_tokens) as f64 / ttft_secs
+                } else {
+                    0.0
+                },
+                live_decode_tps: if self.generated_tokens > 1 && decode_secs > 0.0 {
+                    (self.generated_tokens - 1) as f64 / decode_secs
+                } else {
+                    0.0
+                },
+            }));
+
+        let piece = self.decoder.push(model, tok)?;
+        if !piece.is_empty() {
+            let (visible, hit_stop) = self.stop_matcher.push(&piece);
+            if !visible.is_empty() {
+                let deltas = self.channel.push(&visible);
+                if !self.emit_deltas(deltas) {
+                    return Ok(Some(("cancelled".to_owned(), None)));
+                }
+            }
+            if hit_stop {
+                let matched = self.stop_matcher.matched_stop().map(str::to_owned);
+                return Ok(Some(("stop".to_owned(), matched)));
+            }
+        }
+        if self.generated_tokens >= self.req.options.max_tokens || self.kv.seq_len() + 1 >= max_ctx
+        {
+            return Ok(Some(("length".to_owned(), None)));
+        }
+        Ok(None)
     }
 
     fn next_sampling(&mut self) -> SamplingParams {
@@ -357,7 +415,8 @@ struct Gemma4BatchActor {
     rx: flume::Receiver<ActorCmd>,
     pending: VecDeque<Gemma4ActorRequest>,
     active: Vec<ActiveBatchSlot>,
-    kv_pool: Vec<KvCache<tensa::DefaultBackend>>,
+    /// Reusable KV cache pool storing `(kv, dirty_from_graph_pad)`.
+    kv_pool: Vec<(KvCache<tensa::DefaultBackend>, bool)>,
 }
 
 impl Gemma4BatchActor {
@@ -374,18 +433,78 @@ impl Gemma4BatchActor {
             .max_position_embeddings
             .min(MAX_CONTEXT_TOKENS);
         let eos_ids = model.config().eos_token_ids.clone();
+        let max_batch = max_batch.clamp(1, MAX_BATCH_DECODE);
+        #[allow(unused_mut)]
+        let mut kv_pool: Vec<(KvCache<tensa::DefaultBackend>, bool)> =
+            Vec::with_capacity(max_batch);
+        #[cfg(feature = "cuda")]
+        {
+            // Pre-warm KV cache pool + pre-capture CUDA Graph buckets `{1, 2, 4, 8, 16}` at
+            // startup in `pop()` reverse order (matching `NemotronBatchActor`) so concurrent batch
+            // bursts incur ZERO mid-TTFT `cuMemAlloc` or `cuGraphInstantiate` stalls.
+            let target_slots = if backend.caps().is_wide_gpu {
+                max_batch
+            } else {
+                max_batch.min(4)
+            };
+            for _ in 0..target_slots {
+                if let Ok(kv) = model.backbone().allocate_kv_cache(4096, max_ctx) {
+                    kv_pool.push((kv, false));
+                } else {
+                    break;
+                }
+            }
+            if !kv_pool.is_empty() {
+                if let Some((last_kv, _)) = kv_pool.last_mut() {
+                    for _ in 0..2 {
+                        let _ = model
+                            .backbone()
+                            .decode_step(last_kv, 0, SamplingParams::greedy());
+                        let _ = last_kv.truncate(0);
+                    }
+                }
+                let pool_len = kv_pool.len();
+                let mut max_touched = 0usize;
+                for &b_pad in &[2usize, 4, 8, 16] {
+                    if b_pad > pool_len {
+                        break;
+                    }
+                    let dummy_toks = [0u32; MAX_BATCH_DECODE];
+                    let dummy_samp = [SamplingParams::greedy(); MAX_BATCH_DECODE];
+                    for _ in 0..2 {
+                        let mut kv_refs: Vec<&mut KvCache<tensa::DefaultBackend>> = kv_pool
+                            [pool_len - b_pad..]
+                            .iter_mut()
+                            .rev()
+                            .map(|(kv, _)| kv)
+                            .collect();
+                        let _ = model.backbone().decode_batch_step_padded(
+                            &mut kv_refs,
+                            &dummy_toks[..b_pad],
+                            &dummy_samp[..b_pad],
+                            0,
+                        );
+                    }
+                    max_touched = b_pad;
+                }
+                for (kv, dirty) in &mut kv_pool[pool_len - max_touched..] {
+                    let _ = kv.truncate(0);
+                    *dirty = false;
+                }
+            }
+        }
         Self {
             model: Some(model),
             backend,
             metrics,
-            max_batch: max_batch.clamp(1, MAX_BATCH_DECODE),
+            max_batch,
             max_ctx,
             eos_ids,
             next_slot_id: 1,
             rx,
             pending: VecDeque::new(),
             active: Vec::new(),
-            kv_pool: Vec::new(),
+            kv_pool,
         }
     }
 
@@ -544,7 +663,7 @@ impl Gemma4BatchActor {
 
     fn return_kv(&mut self, kv: KvCache<tensa::DefaultBackend>) {
         if self.kv_pool.len() < self.max_batch {
-            self.kv_pool.push(kv);
+            self.kv_pool.push((kv, false));
         }
     }
 
@@ -580,24 +699,42 @@ impl Gemma4BatchActor {
         let started = Instant::now();
         let prompt_tokens = req.prepared.token_count();
 
-        // Pick the pooled KV cache with the longest matching prefix for maximum prefix reuse!
+        // Pick the pooled KV cache with the longest clean matching prefix for maximum prefix
+        // reuse; fall back to `pop()` order when all pooled entries match zero prefix so live
+        // bursts align with startup-pre-captured CUDA Graph cache pointers!
         let best_kv_idx = self
             .kv_pool
             .iter()
             .enumerate()
-            .max_by_key(|(_, kv)| kv.common_prefix_len(req.prepared.cache_tokens()))
+            .filter_map(|(i, (kv, dirty))| {
+                if *dirty {
+                    None
+                } else {
+                    let m = kv.common_prefix_len(req.prepared.cache_tokens());
+                    (m > 0).then_some((i, m))
+                }
+            })
+            .max_by_key(|&(_, m)| m)
             .map(|(i, _)| i);
         let mut kv = match best_kv_idx {
-            Some(i) => self.kv_pool.swap_remove(i),
-            None => match model.backbone().allocate_kv_cache(4096, self.max_ctx) {
-                Ok(c) => c,
-                Err(err) => {
-                    self.metrics.record_failure();
-                    let _ = req.tx.blocking_send(Gemma4StreamEvent::Error(map_gemma_err(
-                        Gemma4Error::Backbone(err),
-                    )));
-                    return;
+            Some(i) => self.kv_pool.swap_remove(i).0,
+            None => match self.kv_pool.pop() {
+                Some((mut c, dirty)) => {
+                    if dirty {
+                        let _ = c.truncate(0);
+                    }
+                    c
                 }
+                None => match model.backbone().allocate_kv_cache(4096, self.max_ctx) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        self.metrics.record_failure();
+                        let _ = req.tx.blocking_send(Gemma4StreamEvent::Error(map_gemma_err(
+                            Gemma4Error::Backbone(err),
+                        )));
+                        return;
+                    }
+                },
             },
         };
 
@@ -666,7 +803,7 @@ impl Gemma4BatchActor {
         };
 
         let stop_matcher = StopMatcher::new(req.options.stop_sequences.clone());
-        self.active.push(ActiveBatchSlot {
+        let mut slot = ActiveBatchSlot {
             req,
             kv,
             cached_prefix_tokens: prefix_len,
@@ -682,7 +819,24 @@ impl Gemma4BatchActor {
             started,
             first_token_at: None,
             pending_tok: first_tok,
-        });
+            first_tok_emitted: false,
+        };
+        // Immediately flush token 0 over SSE right after prefill (before waiting for remaining
+        // concurrent prefills in a burst) for optimal TTFT.
+        match slot.consume_token(&model, first_tok, &self.eos_ids, self.max_ctx) {
+            Ok(Some((reason, matched))) => {
+                let kv = slot.finish_and_send(&model, reason, matched, &self.metrics);
+                self.return_kv(kv);
+            }
+            Err(err) => {
+                let kv = slot.fail_and_send(err, &self.metrics);
+                self.return_kv(kv);
+            }
+            Ok(None) => {
+                slot.first_tok_emitted = true;
+                self.active.push(slot);
+            }
+        }
     }
 
     fn step_decode_round(&mut self) {
@@ -690,70 +844,22 @@ impl Gemma4BatchActor {
             return;
         };
 
-        // 1. Consume each slot's pending token and retire finished/cancelled slots first.
+        // 1. Consume each slot's pending token (skipping token 0 if already flushed at prefill
+        //    admission) and retire finished/cancelled slots first.
         type SlotFinishOutcome = Result<(String, Option<String>), Gemma4Error>;
         let mut finished: Vec<(usize, SlotFinishOutcome)> = Vec::new();
         for (idx, slot) in self.active.iter_mut().enumerate() {
-            if slot.is_cancelled() {
-                finished.push((idx, Ok(("cancelled".to_owned(), None))));
+            if std::mem::take(&mut slot.first_tok_emitted) {
+                if slot.is_cancelled() {
+                    finished.push((idx, Ok(("cancelled".to_owned(), None))));
+                }
                 continue;
             }
             let tok = slot.pending_tok;
-            let now = Instant::now();
-            let first_at = *slot.first_token_at.get_or_insert(now);
-            if is_eos(tok, &self.eos_ids) {
-                finished.push((idx, Ok(("stop".to_owned(), None))));
-                continue;
-            }
-            slot.generated_tokens += 1;
-            let ttft_secs = first_at.duration_since(slot.started).as_secs_f64();
-            let decode_secs = now.duration_since(first_at).as_secs_f64();
-            let _ = slot
-                .req
-                .tx
-                .try_send(Gemma4StreamEvent::Progress(GenerationProgress {
-                    generated_tokens: slot.generated_tokens,
-                    ttft_secs,
-                    prefill_tps: if ttft_secs > 0.0 {
-                        (slot.prompt_tokens - slot.cached_prefix_tokens) as f64 / ttft_secs
-                    } else {
-                        0.0
-                    },
-                    live_decode_tps: if slot.generated_tokens > 1 && decode_secs > 0.0 {
-                        (slot.generated_tokens - 1) as f64 / decode_secs
-                    } else {
-                        0.0
-                    },
-                }));
-
-            match slot.decoder.push(&model, tok) {
-                Ok(piece) => {
-                    if !piece.is_empty() {
-                        let (visible, hit_stop) = slot.stop_matcher.push(&piece);
-                        if !visible.is_empty() {
-                            let deltas = slot.channel.push(&visible);
-                            if !slot.emit_deltas(deltas) {
-                                finished.push((idx, Ok(("cancelled".to_owned(), None))));
-                                continue;
-                            }
-                        }
-                        if hit_stop {
-                            let matched = slot.stop_matcher.matched_stop().map(str::to_owned);
-                            finished.push((idx, Ok(("stop".to_owned(), matched))));
-                            continue;
-                        }
-                    }
-                }
-                Err(err) => {
-                    finished.push((idx, Err(err)));
-                    continue;
-                }
-            }
-
-            if slot.generated_tokens >= slot.req.options.max_tokens
-                || slot.kv.seq_len() + 1 >= self.max_ctx
-            {
-                finished.push((idx, Ok(("length".to_owned(), None))));
+            match slot.consume_token(&model, tok, &self.eos_ids, self.max_ctx) {
+                Ok(Some(done)) => finished.push((idx, Ok(done))),
+                Err(err) => finished.push((idx, Err(err))),
+                Ok(None) => {}
             }
         }
 
@@ -772,19 +878,49 @@ impl Gemma4BatchActor {
             return;
         }
 
-        // 2. Lock-step batched decode across all remaining active slots (`1..=16`)!
-        let tokens: Vec<u32> = self.active.iter().map(|s| s.pending_tok).collect();
-        let samplings: Vec<SamplingParams> = self
-            .active
-            .iter_mut()
-            .map(ActiveBatchSlot::next_sampling)
-            .collect();
-        let mut kvs: Vec<&mut KvCache<tensa::DefaultBackend>> =
-            self.active.iter_mut().map(|s| &mut s.kv).collect();
+        // 2. Lock-step batched decode across all remaining active slots (`1..=16`) with CUDA Graph
+        //    bucket padding (`{2, 4, 8, 16}`) when idle KV slots are available in `kv_pool`.
+        let active_count = self.active.len();
+        #[cfg(feature = "cuda")]
+        let pad_cnt = if active_count >= 2 {
+            let target = crate::cuda_graph_bucket(active_count).min(self.max_batch);
+            if target > active_count && self.kv_pool.len() >= target - active_count {
+                target - active_count
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        #[cfg(not(feature = "cuda"))]
+        let pad_cnt = 0usize;
 
-        let step_res = model
-            .backbone()
-            .decode_batch_step(&mut kvs, &tokens, &samplings);
+        let mut tokens: Vec<u32> = Vec::with_capacity(active_count + pad_cnt);
+        let mut samplings: Vec<SamplingParams> = Vec::with_capacity(active_count + pad_cnt);
+        let mut kvs: Vec<&mut KvCache<tensa::DefaultBackend>> =
+            Vec::with_capacity(active_count + pad_cnt);
+        for slot in &mut self.active {
+            tokens.push(slot.pending_tok);
+            samplings.push(slot.next_sampling());
+            kvs.push(&mut slot.kv);
+        }
+        if pad_cnt > 0 {
+            tokens.resize(active_count + pad_cnt, 0u32);
+            samplings.resize(active_count + pad_cnt, SamplingParams::greedy());
+            let pad_start = self.kv_pool.len() - pad_cnt;
+            for (kv, dirty) in self.kv_pool[pad_start..].iter_mut().rev() {
+                if !*dirty && kv.seq_len() > 0 {
+                    let _ = kv.truncate(0);
+                }
+                *dirty = true;
+                kvs.push(kv);
+            }
+        }
+
+        let step_res =
+            model
+                .backbone()
+                .decode_batch_step_padded(&mut kvs, &tokens, &samplings, active_count);
         drop(kvs);
 
         match step_res {
