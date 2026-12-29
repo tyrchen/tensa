@@ -391,7 +391,7 @@ export function QuickTrainWizard({
   const [queuedTask, setQueuedTask] = useState<WorkerTaskRecord | null>(null);
   const [showOverrides, setShowOverrides] = useState(false);
   const [showGlossary, setShowGlossary] = useState(false);
-  const [quantOverride, setQuantOverride] = useState<"" | "q4" | "q8" | "bf16">("");
+  const [quantOverride, setQuantOverride] = useState<"" | "q4" | "dynamic_q4" | "q8" | "bf16">("");
   const [epochsOverride, setEpochsOverride] = useState("");
   const [rankOverride, setRankOverride] = useState("");
   const [targetsOverride, setTargetsOverride] = useState<"all" | "attn" | "mlp">("all");
@@ -942,7 +942,12 @@ export function QuickTrainWizard({
   const handleApplySmartPlan = useCallback(
     (plan: SmartPlanResponse) => {
       const rec = plan.recommendation;
-      if (rec.quant === "q4" || rec.quant === "q8" || rec.quant === "bf16") {
+      if (
+        rec.quant === "q4" ||
+        rec.quant === "dynamic_q4" ||
+        rec.quant === "q8" ||
+        rec.quant === "bf16"
+      ) {
         setQuantOverride(rec.quant);
       }
       setRankOverride(rec.rank > 0 ? String(rec.rank) : "");
@@ -1519,12 +1524,15 @@ export function QuickTrainWizard({
                   <select
                     value={quantOverride}
                     onChange={(e) =>
-                      setQuantOverride(e.target.value as "" | "q4" | "q8" | "bf16")
+                      setQuantOverride(
+                        e.target.value as "" | "q4" | "dynamic_q4" | "q8" | "bf16",
+                      )
                     }
                     className="rounded-lg border border-black/10 bg-white px-2 py-1 text-xs dark:border-white/12 dark:bg-[#1A1917]"
                   >
                     <option value="">Auto (Recommended)</option>
-                    <option value="q4">Q4 · Low VRAM</option>
+                    <option value="dynamic_q4">Dynamic Q4 · Protect Sensitive Layers</option>
+                    <option value="q4">Q4 · Lowest VRAM</option>
                     <option value="q8">Q8 · Balanced</option>
                     <option value="bf16">BF16 · Full Precision</option>
                   </select>

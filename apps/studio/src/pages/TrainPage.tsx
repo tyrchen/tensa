@@ -261,7 +261,7 @@ export function TrainPage({
 
   // Create session form
   const [modelInput, setModelInput] = useState<string>("deepseek-r1-1.5b");
-  const [quant, setQuant] = useState<"q4" | "q8" | "bf16">("q4");
+  const [quant, setQuant] = useState<"q4" | "dynamic_q4" | "q8" | "bf16">("q4");
   const [rank, setRank] = useState<number>(16);
   const [loraPlus, setLoraPlus] = useState<number>(4.0);
   const [optim8bit, setOptim8bit] = useState<boolean>(true);
@@ -868,10 +868,13 @@ export function TrainPage({
                 </span>
                 <select
                   value={quant}
-                  onChange={(e) => setQuant(e.target.value as "q4" | "q8" | "bf16")}
+                  onChange={(e) =>
+                    setQuant(e.target.value as "q4" | "dynamic_q4" | "q8" | "bf16")
+                  }
                   className="w-full rounded-xl border border-black/12 bg-[#FAF9F5] px-3 py-1.5 text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-white/12 dark:bg-[#141413] dark:text-[#F4F3EE]"
                 >
                   <option value="q4">Q4 QLoRA (smallest VRAM)</option>
+                  <option value="dynamic_q4">Dynamic Q4 (BF16 sensitive layers)</option>
                   <option value="q8">Q8 QLoRA</option>
                   <option value="bf16">BF16 Full Base</option>
                 </select>

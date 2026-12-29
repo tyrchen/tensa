@@ -218,15 +218,7 @@ pub(super) fn run_train_distill_v2(recipe: &TrainRecipeV2, dry_run: bool) -> Res
         );
     }
 
-    let teacher_quant = match recipe.model.quant.to_ascii_lowercase().as_str() {
-        "q4" => LmQuantMode::Q4 {
-            group_size: recipe.model.group_size,
-        },
-        "q8" => LmQuantMode::Q8 {
-            group_size: recipe.model.group_size,
-        },
-        _ => LmQuantMode::Bf16,
-    };
+    let teacher_quant = parse_lm_quant(&recipe.model.quant, recipe.model.group_size)?;
     let (online_teacher, mut teacher_scratch, offline_cache) = if teacher_spec.offline_cache {
         let cache_path = PathBuf::from(&teacher_spec.source);
         (None, None, Some(load_offline_topk_map(&cache_path)?))

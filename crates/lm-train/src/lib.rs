@@ -53,6 +53,7 @@ pub mod recipe_v2;
 pub mod recipes;
 pub mod reward;
 pub mod rl;
+pub mod rl_policy;
 pub mod sampler;
 pub mod synth_factory;
 pub mod telemetry;
@@ -160,7 +161,9 @@ pub use merge::{MergeReport, merge_peft_to_safetensors};
 pub use merge_ensemble::{
     DareConfig, EnsembleMergeReport, TiesConfig, merge_dare, merge_model_soup, merge_ties,
 };
-pub use model::{BaseQuantMode, CausalDecoderLayer, CausalLmModel, LinearWeight};
+pub use model::{
+    BaseQuantMode, CausalDecoderLayer, CausalLmModel, LinearWeight, should_keep_bf16_for_dynamic_q4,
+};
 pub use moe_recipes::{
     DoraLinearLayer, MoeCausalLm, MoeLmConfig, MoeLmForwardOutput, MoeTransformerBlock,
 };
@@ -200,6 +203,9 @@ pub use rl::{
     GenerativeGrpoStats, GenerativeGrpoTrainer, GrpoEvalStats, GrpoSeqGrad, compute_advantages,
     compute_dpo_token_coeffs, compute_grpo_token_coeffs, dpo_step_batch, dpo_step_batch_with_ref,
     eval_dpo_dataset, eval_dpo_dataset_with_ref,
+};
+pub use rl_policy::{
+    OverlongShapingConfig, PolicyLossKind, apply_overlong_soft_shaping, compute_policy_token_coeffs,
 };
 pub use sampler::{
     CausalSampler, GeneratedRollout, SampledToken, SamplingParams, sample_from_logits_f64,

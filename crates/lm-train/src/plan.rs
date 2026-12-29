@@ -224,6 +224,11 @@ fn quantized_weight_bytes(out_dim: usize, in_dim: usize, mode: BaseQuantMode) ->
             // 0.5 byte/param + 4 bytes (f16 scale + f16 bias) per group
             params.div_ceil(2).saturating_add(groups.saturating_mul(4))
         }
+        BaseQuantMode::DynamicQ4 { group_size } => {
+            // Exact layer-aware calculation happens in `estimate_training_plan` via
+            // `resolve_for_layer`; fallback here treats an unresolved matrix as Q4.
+            quantized_weight_bytes(out_dim, in_dim, BaseQuantMode::Q4 { group_size })
+        }
     }
 }
 
@@ -316,12 +321,19 @@ pub fn estimate_training_plan(
     };
     let embed_and_head_bytes = embed_bytes.saturating_add(head_bytes);
 
-    let per_layer_linear = quantized_weight_bytes(q_dim, d, req.quant)
-        + quantized_weight_bytes(kv_dim, d, req.quant) * 2
-        + quantized_weight_bytes(d, q_dim, req.quant)
-        + quantized_weight_bytes(inter, d, req.quant) * 2
-        + quantized_weight_bytes(d, inter, req.quant);
-    let linear_weight_bytes = per_layer_linear.saturating_mul(effective_layers);
+    let mut linear_weight_bytes = 0_usize;
+    let total_layers = cfg.num_hidden_layers;
+    for l in 0..effective_layers {
+        let q = |proj: &str| req.quant.resolve_for_layer(l, total_layers, proj);
+        let layer_linear = quantized_weight_bytes(q_dim, d, q("q_proj"))
+            .saturating_add(quantized_weight_bytes(kv_dim, d, q("k_proj")))
+            .saturating_add(quantized_weight_bytes(kv_dim, d, q("v_proj")))
+            .saturating_add(quantized_weight_bytes(d, q_dim, q("o_proj")))
+            .saturating_add(quantized_weight_bytes(inter, d, q("gate_proj")))
+            .saturating_add(quantized_weight_bytes(inter, d, q("up_proj")))
+            .saturating_add(quantized_weight_bytes(d, inter, q("down_proj")));
+        linear_weight_bytes = linear_weight_bytes.saturating_add(layer_linear);
+    }
 
     let per_layer_norm = (2 * d + 2 * cfg.head_dim) * 2;
     let norm_and_bias_bytes = per_layer_norm
@@ -643,5 +655,38 @@ mod tests {
         )
         .expect("plan");
         assert_eq!(plan.recommended_target, RecommendedTarget::KaggleT4);
+    }
+
+    #[test]
+    fn test_dynamic_q4_vram_sits_strictly_between_q4_and_q8() {
+        let cfg = qwen_1_5b_cfg();
+        let req_for = |quant: BaseQuantMode| TrainPlanRequest {
+            mode: TrainPlanMode::Sft,
+            quant,
+            rank: 16,
+            targets: LoraTarget::all(),
+            layer_range: None,
+            optim_8bit: true,
+            num_examples: 64,
+            epochs: 1,
+            batch_size: 4,
+            micro_batch: 4,
+            max_seq_len: 128,
+            group_size: 1,
+            cartridge_slots: 0,
+            router_layers: 0,
+            local_vram_budget_bytes: 48 * GIB,
+        };
+        let q4 = estimate_training_plan(&cfg, &req_for(BaseQuantMode::Q4 { group_size: 64 }))
+            .expect("q4 plan");
+        let dq4 =
+            estimate_training_plan(&cfg, &req_for(BaseQuantMode::DynamicQ4 { group_size: 64 }))
+                .expect("dynamic_q4 plan");
+        let q8 = estimate_training_plan(&cfg, &req_for(BaseQuantMode::Q8 { group_size: 64 }))
+            .expect("q8 plan");
+        let bf16 = estimate_training_plan(&cfg, &req_for(BaseQuantMode::Bf16)).expect("bf16 plan");
+        assert!(q4.base_model_bytes < dq4.base_model_bytes);
+        assert!(dq4.base_model_bytes < q8.base_model_bytes);
+        assert!(q8.base_model_bytes < bf16.base_model_bytes);
     }
 }

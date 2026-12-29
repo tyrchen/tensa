@@ -228,6 +228,7 @@ impl CausalLmService {
             BaseQuantMode::Bf16 => "bf16".to_owned(),
             BaseQuantMode::Q8 { group_size } => format!("q8(g={group_size})"),
             BaseQuantMode::Q4 { group_size } => format!("q4(g={group_size})"),
+            BaseQuantMode::DynamicQ4 { group_size } => format!("dynamic_q4(g={group_size})"),
         };
 
         Self::spawn_from_engine(

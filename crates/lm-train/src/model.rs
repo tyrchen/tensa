@@ -22,7 +22,7 @@ use crate::{
     template::ChatTemplate,
 };
 
-/// Frozen base linear weight storage precision (`BF16`, `Q8`, or `Q4` QLoRA).
+/// Frozen base linear weight storage precision (`BF16`, `Q8`, `Q4`, or `DynamicQ4` QLoRA).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum BaseQuantMode {
     /// Native BF16 dense weights (supports in-place PEFT merge).
@@ -38,6 +38,44 @@ pub enum BaseQuantMode {
         /// Quantization group size (`32`, `64`, or `128`).
         group_size: u32,
     },
+    /// Unsloth-style Dynamic 4-bit quantization (`clade:DES-557` §3): preserves high-sensitivity
+    /// layers (Layer 0, Layer `N-1`, and all `down_proj` matrices) in BF16 while compressing all
+    /// remaining projections to MLX-affine 4-bit (near-BF16 accuracy while saving ~60% of linear
+    /// base-weight VRAM vs pure BF16).
+    DynamicQ4 {
+        /// Quantization group size (`32`, `64`, or `128`) for 4-bit projections.
+        group_size: u32,
+    },
+}
+
+/// Returns `true` when `(layer_idx, proj_name)` is a quantization-sensitive projection that
+/// [`BaseQuantMode::DynamicQ4`] keeps in native BF16 to protect model accuracy.
+#[must_use]
+pub fn should_keep_bf16_for_dynamic_q4(
+    layer_idx: usize,
+    num_layers: usize,
+    proj_name: &str,
+) -> bool {
+    layer_idx == 0
+        || (num_layers > 0 && layer_idx.saturating_add(1) >= num_layers)
+        || proj_name == "down_proj"
+}
+
+impl BaseQuantMode {
+    /// Resolves the concrete storage precision for projection `proj_name` at `layer_idx`.
+    #[must_use]
+    pub fn resolve_for_layer(self, layer_idx: usize, num_layers: usize, proj_name: &str) -> Self {
+        match self {
+            Self::DynamicQ4 { group_size } => {
+                if should_keep_bf16_for_dynamic_q4(layer_idx, num_layers, proj_name) {
+                    Self::Bf16
+                } else {
+                    Self::Q4 { group_size }
+                }
+            }
+            other => other,
+        }
+    }
 }
 
 /// One frozen linear projection weight stored either in dense BF16 or MLX affine Q4/Q8.
@@ -777,8 +815,13 @@ fn upload_linear<B: Backend>(
 ) -> Result<LinearWeight<B>> {
     match quant_mode {
         BaseQuantMode::Bf16 => Ok(LinearWeight::Bf16(upload_bf16_bytes(dev, bf16_bytes)?)),
-        BaseQuantMode::Q8 { group_size } | BaseQuantMode::Q4 { group_size } => {
-            let bits = if matches!(quant_mode, BaseQuantMode::Q4 { .. }) {
+        BaseQuantMode::Q8 { group_size }
+        | BaseQuantMode::Q4 { group_size }
+        | BaseQuantMode::DynamicQ4 { group_size } => {
+            let bits = if matches!(
+                quant_mode,
+                BaseQuantMode::Q4 { .. } | BaseQuantMode::DynamicQ4 { .. }
+            ) {
                 4
             } else {
                 8
@@ -866,7 +909,8 @@ impl<B: TrainBackend> CausalLmModel<B> {
         };
 
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
-        for l in 0..config.num_hidden_layers {
+        let n_layers = config.num_hidden_layers;
+        for l in 0..n_layers {
             let p = format!("{model_prefix}.layers.{l}");
             let input_layernorm = upload_norm_bf16(
                 dev.as_ref(),
@@ -878,28 +922,28 @@ impl<B: TrainBackend> CausalLmModel<B> {
                 &format!("{p}.self_attn.q_proj"),
                 q_dim,
                 d,
-                quant_mode,
+                quant_mode.resolve_for_layer(l, n_layers, "q_proj"),
             )?;
             let k_proj = st.load_linear(
                 dev.as_ref(),
                 &format!("{p}.self_attn.k_proj"),
                 kv_dim,
                 d,
-                quant_mode,
+                quant_mode.resolve_for_layer(l, n_layers, "k_proj"),
             )?;
             let v_proj = st.load_linear(
                 dev.as_ref(),
                 &format!("{p}.self_attn.v_proj"),
                 kv_dim,
                 d,
-                quant_mode,
+                quant_mode.resolve_for_layer(l, n_layers, "v_proj"),
             )?;
             let o_proj = st.load_linear(
                 dev.as_ref(),
                 &format!("{p}.self_attn.o_proj"),
                 d,
                 q_dim,
-                quant_mode,
+                quant_mode.resolve_for_layer(l, n_layers, "o_proj"),
             )?;
 
             let q_bias_name = format!("{p}.self_attn.q_proj.bias");
@@ -990,21 +1034,21 @@ impl<B: TrainBackend> CausalLmModel<B> {
                 &format!("{p}.mlp.gate_proj"),
                 inter,
                 d,
-                quant_mode,
+                quant_mode.resolve_for_layer(l, n_layers, "gate_proj"),
             )?;
             let up_proj = st.load_linear(
                 dev.as_ref(),
                 &format!("{p}.mlp.up_proj"),
                 inter,
                 d,
-                quant_mode,
+                quant_mode.resolve_for_layer(l, n_layers, "up_proj"),
             )?;
             let down_proj = st.load_linear(
                 dev.as_ref(),
                 &format!("{p}.mlp.down_proj"),
                 d,
                 inter,
-                quant_mode,
+                quant_mode.resolve_for_layer(l, n_layers, "down_proj"),
             )?;
 
             layers.push(CausalDecoderLayer {
@@ -1338,5 +1382,35 @@ mod security_tests {
             err.to_string().contains("must be a plain file name"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_dynamic_q4_protects_boundary_layers_and_down_proj() {
+        use super::{BaseQuantMode, should_keep_bf16_for_dynamic_q4};
+
+        let n = 28;
+        // Layer 0 and Layer N-1 stay BF16 across all projections.
+        assert!(should_keep_bf16_for_dynamic_q4(0, n, "q_proj"));
+        assert!(should_keep_bf16_for_dynamic_q4(n - 1, n, "gate_proj"));
+        // Middle-layer down_proj stays BF16; other projections quantize to Q4.
+        assert!(should_keep_bf16_for_dynamic_q4(10, n, "down_proj"));
+        assert!(!should_keep_bf16_for_dynamic_q4(10, n, "q_proj"));
+        assert!(!should_keep_bf16_for_dynamic_q4(10, n, "up_proj"));
+        assert!(!should_keep_bf16_for_dynamic_q4(10, n, "o_proj"));
+
+        let dq4 = BaseQuantMode::DynamicQ4 { group_size: 64 };
+        assert_eq!(dq4.resolve_for_layer(0, n, "q_proj"), BaseQuantMode::Bf16);
+        assert_eq!(
+            dq4.resolve_for_layer(10, n, "down_proj"),
+            BaseQuantMode::Bf16
+        );
+        assert_eq!(
+            dq4.resolve_for_layer(10, n, "q_proj"),
+            BaseQuantMode::Q4 { group_size: 64 }
+        );
+        // Edge cases: 0-layer, 1-layer, and usize::MAX must never overflow.
+        assert!(should_keep_bf16_for_dynamic_q4(0, 0, "q_proj"));
+        assert!(should_keep_bf16_for_dynamic_q4(0, 1, "q_proj"));
+        assert!(should_keep_bf16_for_dynamic_q4(usize::MAX, 4, "q_proj"));
     }
 }

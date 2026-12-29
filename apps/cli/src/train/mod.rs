@@ -115,7 +115,8 @@ pub fn parse_lm_quant(raw: &str, group_size: u32) -> Result<LmQuantMode> {
         "bf16" => Ok(LmQuantMode::Bf16),
         "q8" => Ok(LmQuantMode::Q8 { group_size }),
         "q4" => Ok(LmQuantMode::Q4 { group_size }),
-        other => bail!("invalid --quant `{other}`: expected `bf16`, `q8`, or `q4`"),
+        "dynamic_q4" | "dq4" => Ok(LmQuantMode::DynamicQ4 { group_size }),
+        other => bail!("invalid --quant `{other}`: expected `bf16`, `q8`, `q4`, or `dynamic_q4`"),
     }
 }
 

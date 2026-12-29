@@ -14,6 +14,10 @@ use crate::{
     data::{CausalExample, DpoExample},
     error::{LmTrainError, Result},
     lora::{CausalLoraTrainer, LoraAdapterSnapshot, OptimStepStats, SplitMix64},
+    rl_policy::{
+        OverlongShapingConfig, PolicyLossKind, apply_overlong_soft_shaping,
+        compute_policy_token_coeffs,
+    },
     sampler::{CausalSampler, GeneratedRollout, SamplingParams},
 };
 
@@ -122,88 +126,18 @@ pub fn compute_grpo_token_coeffs(
     kl_coef: f32,
     inv_total_tokens: f32,
 ) -> Result<GrpoSeqGrad> {
-    let s = targets.len();
-    if cur_lps.len() != s || ref_lps.len() != s {
-        return Err(LmTrainError::InvalidInput(format!(
-            "cur_lps ({}) and ref_lps ({}) must match targets ({s})",
-            cur_lps.len(),
-            ref_lps.len()
-        )));
-    }
-    let mut token_coeffs = vec![0.0_f32; s];
-    let adv = f64::from(advantage);
-    let lo = 1.0_f64 - f64::from(clip_eps_low);
-    let hi = 1.0_f64 + f64::from(clip_eps_high);
-    let beta = f64::from(kl_coef);
-    let inv_n = f64::from(inv_total_tokens);
-
-    let mut comp_idx = 0_usize;
-    let mut pg_loss_sum = 0.0_f64;
-    let mut kl_sum = 0.0_f64;
-    let mut diff_sum = 0.0_f64;
-    let mut diff_max = 0.0_f64;
-    let mut clipped = 0_usize;
-
-    for t in 0..s {
-        if targets[t] == CCE_IGNORE_INDEX {
-            continue;
-        }
-        let old_lp = sample_lps.get(comp_idx).copied().ok_or_else(|| {
-            LmTrainError::InvalidInput(format!(
-                "sample_lps len ({}) smaller than supervised token count",
-                sample_lps.len()
-            ))
-        })?;
-        comp_idx += 1;
-
-        let cur = f64::from(cur_lps[t]);
-        let old = f64::from(old_lp);
-        let r_lp = f64::from(ref_lps[t]);
-
-        let diff = (cur - old).abs();
-        diff_sum += diff;
-        if diff > diff_max {
-            diff_max = diff;
-        }
-
-        // Clipped PPO/GRPO importance ratio (clamped exponent prevents overflow)
-        let log_ratio = (cur - old).clamp(-20.0, 20.0);
-        let ratio = log_ratio.exp();
-        let clipped_ratio = ratio.clamp(lo, hi);
-        let obj_unclipped = ratio * adv;
-        let obj_clipped = clipped_ratio * adv;
-
-        let (pg_t, d_pg_d_cur) = if obj_clipped < obj_unclipped {
-            clipped += 1;
-            (-obj_clipped, 0.0_f64)
-        } else {
-            (-obj_unclipped, -ratio * adv)
-        };
-
-        // Schulman k3 unbiased KL estimator: kl = exp(delta) - delta - 1 >= 0, delta = ref - cur
-        // d(kl)/d(cur) = 1 - exp(delta)
-        let delta = (r_lp - cur).clamp(-20.0, 20.0);
-        let exp_delta = delta.exp();
-        let kl_t = exp_delta - delta - 1.0;
-        let d_kl_d_cur = 1.0 - exp_delta;
-
-        pg_loss_sum += pg_t;
-        kl_sum += kl_t;
-        token_coeffs[t] = (inv_n * (d_pg_d_cur + beta * d_kl_d_cur)) as f32;
-    }
-
-    let n_f = comp_idx.max(1) as f64;
-    let total_loss = inv_n * (pg_loss_sum + beta * kl_sum);
-    Ok(GrpoSeqGrad {
-        token_coeffs,
-        total_loss,
-        pg_loss: inv_n * pg_loss_sum,
-        mean_kl: kl_sum / n_f,
-        mean_sample_train_diff: diff_sum / n_f,
-        max_sample_train_diff: diff_max,
-        clip_fraction: (clipped as f64) / n_f,
-        num_tokens: comp_idx,
-    })
+    compute_policy_token_coeffs(
+        PolicyLossKind::Grpo,
+        cur_lps,
+        sample_lps,
+        ref_lps,
+        targets,
+        advantage,
+        clip_eps_low,
+        clip_eps_high,
+        kl_coef,
+        inv_total_tokens,
+    )
 }
 
 /// Analytical DPO loss and exact per-token gradients for one `(chosen, rejected)` pair.
@@ -560,6 +494,16 @@ pub struct GenerativeGrpoConfig {
     pub ppo_epochs: usize,
     /// Advantage estimation strategy (`GrpoNormalized`, `Rloo`, or `DrGrpoCentered`).
     pub advantage_mode: AdvantageMode,
+    /// Policy-gradient surrogate family (`Grpo`, `Gspo`, or `Cispo`).
+    #[serde(default)]
+    pub policy_loss: PolicyLossKind,
+    /// DAPO Dynamic Sampling: skip zero-variance unanimous prompt groups without wasting backward
+    /// compute (`clade:DES-557` §1).
+    #[serde(default)]
+    pub dynamic_sampling: bool,
+    /// DAPO Overlong Soft Reward Shaping config (`buffer_tokens = 0` disables).
+    #[serde(default)]
+    pub overlong_shaping: OverlongShapingConfig,
     /// Sampling parameters used for KV-cached rollout generation.
     pub sampling: SamplingParams,
     /// Deterministic PRNG seed for rollout sampling.
@@ -575,13 +519,41 @@ impl Default for GenerativeGrpoConfig {
             kl_coef: 0.04,
             ppo_epochs: 1,
             advantage_mode: AdvantageMode::Rloo,
+            policy_loss: PolicyLossKind::Grpo,
+            dynamic_sampling: false,
+            overlong_shaping: OverlongShapingConfig::default(),
             sampling: SamplingParams::default(),
             seed: 42,
         }
     }
 }
 
-/// Aggregate diagnostics for one generative GRPO / RLOO update step.
+impl GenerativeGrpoConfig {
+    /// Returns recommended 2026 DAPO single-GPU RLVR defaults: asymmetric Clip-Higher
+    /// (`0.20` / `0.28`), Dynamic Sampling (skipping zero-variance groups), and Overlong Soft
+    /// Reward Shaping.
+    #[must_use]
+    pub fn dapo_default(max_new_tokens: usize) -> Self {
+        Self {
+            group_size: 4,
+            clip_eps_low: 0.20,
+            clip_eps_high: 0.28,
+            kl_coef: 0.02,
+            ppo_epochs: 1,
+            advantage_mode: AdvantageMode::GrpoNormalized,
+            policy_loss: PolicyLossKind::Grpo,
+            dynamic_sampling: true,
+            overlong_shaping: OverlongShapingConfig::dapo(max_new_tokens),
+            sampling: SamplingParams {
+                max_new_tokens,
+                ..SamplingParams::default()
+            },
+            seed: 42,
+        }
+    }
+}
+
+/// Aggregate diagnostics for one generative GRPO / DAPO / GSPO / CISPO update step.
 #[derive(Debug, Clone)]
 pub struct GenerativeGrpoStats {
     /// Mean verifier reward across all `B * G` generated completions.
@@ -596,6 +568,8 @@ pub struct GenerativeGrpoStats {
     pub mean_entropy: f64,
     /// Fraction of generated tokens clipped by PPO ratio guard.
     pub clip_fraction: f64,
+    /// Number of zero-variance prompt groups skipped by DAPO Dynamic Sampling.
+    pub skipped_zero_variance_groups: usize,
     /// Mean `|train_logprob - sampling_logprob|` numerical drift (first PPO epoch).
     pub mean_sample_train_diff: f64,
     /// Maximum `|train_logprob - sampling_logprob|` numerical drift (first PPO epoch).
@@ -640,9 +614,21 @@ impl<B: Backend> GenerativeGrpoTrainer<B> {
         if config.ppo_epochs == 0 {
             return Err(LmTrainError::Config("ppo_epochs must be >= 1".to_owned()));
         }
-        if config.kl_coef < 0.0 || config.clip_eps_low < 0.0 || config.clip_eps_high < 0.0 {
+        if !config.kl_coef.is_finite()
+            || config.kl_coef < 0.0
+            || !config.clip_eps_low.is_finite()
+            || config.clip_eps_low < 0.0
+            || config.clip_eps_low > 1.0
+            || !config.clip_eps_high.is_finite()
+            || config.clip_eps_high < 0.0
+            || config.clip_eps_high > 10.0
+            || !config.overlong_shaping.max_penalty.is_finite()
+            || config.overlong_shaping.max_penalty < 0.0
+        {
             return Err(LmTrainError::Config(
-                "kl_coef and clip epsilons must be >= 0".to_owned(),
+                "kl_coef, clip epsilons, and overlong max_penalty must be finite and within valid \
+                 bounds"
+                    .to_owned(),
             ));
         }
         let sampler = CausalSampler::allocate(
@@ -775,31 +761,76 @@ impl<B: Backend> GenerativeGrpoTrainer<B> {
         let mut comp_len_sum = 0_usize;
         let mut entropy_sum = 0.0_f64;
         let mut total_comp_tokens = 0_usize;
+        let mut total_sampled_rollouts = 0_usize;
+        let mut skipped_zero_variance_groups = 0_usize;
 
         for (pi, &prompt_ids) in prompts.iter().enumerate() {
-            let mut rollouts = Vec::with_capacity(g);
+            // Prefix-sharing group rollout: prefill prompt KV ONCE for all `G` completions!
+            let rollouts = self.sampler.generate_rollout_group(
+                &mut self.trainer,
+                prompt_ids,
+                g,
+                &self.config.sampling,
+                true,
+                &mut self.rng,
+            )?;
             let mut rewards = Vec::with_capacity(g);
-            for _ in 0..g {
-                let r_out = self.sampler.generate_rollout(
-                    &mut self.trainer,
-                    prompt_ids,
-                    &self.config.sampling,
-                    true,
-                    &mut self.rng,
-                )?;
-                let rew = reward_fn(pi, &r_out.completion_ids);
+            for r_out in &rollouts {
+                let raw_rew = reward_fn(pi, &r_out.completion_ids);
+                let rew = apply_overlong_soft_shaping(
+                    raw_rew,
+                    r_out.completion_ids.len(),
+                    self.config.sampling.max_new_tokens,
+                    r_out.finished_eos,
+                    self.config.overlong_shaping,
+                );
+                if !rew.is_finite() {
+                    return Err(LmTrainError::InvalidInput(format!(
+                        "reward_fn returned non-finite reward ({rew})"
+                    )));
+                }
                 reward_sum += f64::from(rew);
                 comp_len_sum += r_out.completion_ids.len();
                 entropy_sum += r_out.mean_entropy();
+                total_sampled_rollouts += 1;
                 rewards.push(rew);
-                rollouts.push(r_out);
             }
             let advs = compute_advantages(&rewards, self.config.advantage_mode);
+            if advs.iter().any(|a| !a.is_finite()) {
+                skipped_zero_variance_groups += 1;
+                continue;
+            }
+            if self.config.dynamic_sampling && advs.iter().all(|&a| a.abs() < 1e-8) {
+                skipped_zero_variance_groups += 1;
+                continue;
+            }
             for (rollout, adv) in rollouts.into_iter().zip(advs) {
                 let example = rollout.to_causal_example()?;
                 total_comp_tokens += example.supervised_tokens();
                 raw_collected.push((example, rollout, adv));
             }
+        }
+
+        let mut last_optim = OptimStepStats {
+            step: self.trainer.step(),
+            lr,
+            grad_norm: 0.0,
+            grad_scale: 1.0,
+        };
+        if raw_collected.is_empty() {
+            let denom = total_sampled_rollouts.max(1) as f64;
+            return Ok(GenerativeGrpoStats {
+                mean_reward: reward_sum / denom,
+                mean_completion_len: (comp_len_sum as f64) / denom,
+                mean_loss: 0.0,
+                mean_kl: 0.0,
+                mean_entropy: entropy_sum / denom,
+                clip_fraction: 0.0,
+                skipped_zero_variance_groups,
+                mean_sample_train_diff: 0.0,
+                max_sample_train_diff: 0.0,
+                optim: last_optim,
+            });
         }
 
         // Compute all reference logprobs in a single swap pair (zero extra GPU VRAM).
@@ -825,12 +856,6 @@ impl<B: Backend> GenerativeGrpoTrainer<B> {
         let mut last_clip = 0.0_f64;
         let mut first_ep_diff_sum = 0.0_f64;
         let mut first_ep_diff_max = 0.0_f64;
-        let mut last_optim = OptimStepStats {
-            step: self.trainer.step(),
-            lr,
-            grad_norm: 0.0,
-            grad_scale: 1.0,
-        };
 
         for ppo_ep in 0..self.config.ppo_epochs {
             self.trainer.zero_grad()?;
@@ -840,7 +865,8 @@ impl<B: Backend> GenerativeGrpoTrainer<B> {
 
             for item in &collected {
                 let cur_fwd = self.trainer.forward_logprobs(&item.example, true)?;
-                let seq_grad = compute_grpo_token_coeffs(
+                let seq_grad = compute_policy_token_coeffs(
+                    self.config.policy_loss,
                     &cur_fwd.logprobs,
                     &item.rollout.sampling_logprobs,
                     &item.ref_logprobs,
@@ -871,15 +897,17 @@ impl<B: Backend> GenerativeGrpoTrainer<B> {
             last_clip = clip_sum / count_f;
         }
 
-        let total_rollouts = collected.len().max(1) as f64;
+        let sampled_denom = total_sampled_rollouts.max(1) as f64;
+        let active_denom = collected.len().max(1) as f64;
         Ok(GenerativeGrpoStats {
-            mean_reward: reward_sum / total_rollouts,
-            mean_completion_len: (comp_len_sum as f64) / total_rollouts,
+            mean_reward: reward_sum / sampled_denom,
+            mean_completion_len: (comp_len_sum as f64) / sampled_denom,
             mean_loss: last_loss,
             mean_kl: last_kl,
-            mean_entropy: entropy_sum / total_rollouts,
+            mean_entropy: entropy_sum / sampled_denom,
             clip_fraction: last_clip,
-            mean_sample_train_diff: first_ep_diff_sum / total_rollouts,
+            skipped_zero_variance_groups,
+            mean_sample_train_diff: first_ep_diff_sum / active_denom,
             max_sample_train_diff: first_ep_diff_max,
             optim: last_optim,
         })
