@@ -289,6 +289,8 @@ fn run_phase4_suite<B: PrimBackend + TrainBackend>(backend: &Arc<B>) -> TestResu
         renormalize_teacher_topk: true,
         anchor_self_kl_weight: 0.05,
         anchor_temperature: 1.0,
+        log_z_target: 4.5,
+        log_z_weight: 0.1,
     };
 
     let mut first_loss = 0.0_f64;
@@ -306,6 +308,13 @@ fn run_phase4_suite<B: PrimBackend + TrainBackend>(backend: &Arc<B>) -> TestResu
         )?;
         assert!(stats.total_loss.is_finite());
         assert!(stats.kl_loss >= 0.0);
+        assert!(stats.log_z_loss.is_finite() && stats.log_z_loss > 0.0);
+        assert!(
+            (stats.total_loss
+                - (stats.kl_loss + stats.sft_loss + stats.anchor_kl_loss + stats.log_z_loss))
+                .abs()
+                < 1e-6
+        );
         if step == 0 {
             first_loss = stats.total_loss;
         }

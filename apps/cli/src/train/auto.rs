@@ -135,6 +135,8 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
             temperature: 2.0,
             alpha: 0.5,
             ce_weight: None,
+            log_z_target: 0.0,
+            log_z_weight: 0.0,
             epochs: args.epochs.unwrap_or(smart_rec.epochs),
             batch: smart_rec.batch_size,
             lr: smart_rec.lr,

@@ -319,8 +319,14 @@ pub struct CceTileParams {
     pub temperature: f32,
     /// `1` on the first vocabulary tile for a sequence chunk, `0` thereafter.
     pub is_first: u32,
-    /// Alignment padding.
+    /// Alignment / vectorization mode tag (`0` scalar, `1` vec4/split-stream, `2` vec8).
     pub _pad: u32,
+    /// Target constant `c` for optional self-normalized partition-function regularizer
+    /// `log_z_scale * (lse - log_z_target)^2`.
+    pub log_z_target: f32,
+    /// Per-valid-token quadratic `log Z` anchor scale (`weight * loss_scale / n_valid`; `0.0`
+    /// disables).
+    pub log_z_scale: f32,
 }
 
 /// High-level configuration for [`SharedTrainOps::chunked_ce_bwd_bf16`] (Apple Cut Cross-Entropy).
@@ -2003,11 +2009,7 @@ impl<B: Backend> SharedTrainOps<B> {
     /// # Errors
     ///
     /// Returns [`BackendError::InvalidArgs`] on invalid parameters or buffer slicing errors.
-    #[allow(
-        clippy::too_many_arguments,
-        clippy::cast_possible_truncation,
-        clippy::too_many_lines
-    )]
+    #[allow(clippy::too_many_arguments)]
     pub fn chunked_ce_bwd_bf16_ex(
         &self,
         batch: &mut B::Batch,
@@ -2023,10 +2025,70 @@ impl<B: Backend> SharedTrainOps<B> {
         params: &CceParams,
         accumulate_d_lm_head: bool,
     ) -> Result<()> {
+        self.chunked_ce_bwd_bf16_with_log_z(
+            batch,
+            hidden,
+            lm_head_w,
+            targets,
+            row_weights,
+            d_hidden,
+            d_lm_head_f32,
+            loss_out,
+            logprob_out,
+            scratch,
+            params,
+            accumulate_d_lm_head,
+            0.0,
+            0.0,
+        )
+    }
+
+    /// Extended Apple Cut Cross-Entropy (CCE) forward + backward with optional fused
+    /// self-normalized partition-function regularizer (`log_z_scale * (lse - log_z_target)^2`
+    /// per valid token, Andreas & Klein 2015) computed inside the same 1 MiB chunked loop with
+    /// zero extra matmuls and zero extra VRAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid parameters or buffer slicing errors.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::cast_possible_truncation,
+        clippy::too_many_lines
+    )]
+    pub fn chunked_ce_bwd_bf16_with_log_z(
+        &self,
+        batch: &mut B::Batch,
+        hidden: &B::Buffer,
+        lm_head_w: &B::Buffer,
+        targets: &B::Buffer,
+        row_weights: &B::Buffer,
+        d_hidden: &B::Buffer,
+        d_lm_head_f32: Option<&B::Buffer>,
+        loss_out: &B::Buffer,
+        logprob_out: &B::Buffer,
+        scratch: &CceScratch<B>,
+        params: &CceParams,
+        accumulate_d_lm_head: bool,
+        log_z_target: f32,
+        log_z_scale: f32,
+    ) -> Result<()> {
         if !params.temperature.is_finite() || params.temperature <= 0.0 {
             return Err(BackendError::InvalidArgs {
                 kernel: "chunked_ce_bwd_bf16",
                 reason: "requires finite temperature > 0".to_owned(),
+            });
+        }
+        if !log_z_target.is_finite() {
+            return Err(BackendError::InvalidArgs {
+                kernel: "chunked_ce_bwd_bf16",
+                reason: "requires finite log_z_target".to_owned(),
+            });
+        }
+        if !log_z_scale.is_finite() || log_z_scale < 0.0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "chunked_ce_bwd_bf16",
+                reason: "requires finite log_z_scale >= 0".to_owned(),
             });
         }
         if matches!(params.mode, ReadoutLossMode::ScoreEmd) {
@@ -2156,6 +2218,8 @@ impl<B: Backend> SharedTrainOps<B> {
                             temperature: params.temperature,
                             is_first: u32::from(t == t_start),
                             _pad: 1, // Split-stream mode: target_logit pre-zeroed
+                            log_z_target: 0.0,
+                            log_z_scale: 0.0,
                         };
                         batch.set_kernel(&self.cce_lse_update_bf16)?;
                         batch.set_buffer(0, z_view)?;
@@ -2228,6 +2292,8 @@ impl<B: Backend> SharedTrainOps<B> {
                             temperature: params.temperature,
                             is_first: u32::from(v0 == 0),
                             _pad: 0,
+                            log_z_target: 0.0,
+                            log_z_scale: 0.0,
                         };
                         batch.set_kernel(&self.cce_lse_update_bf16)?;
                         batch.set_buffer(0, z_view)?;
@@ -2265,6 +2331,8 @@ impl<B: Backend> SharedTrainOps<B> {
                 temperature: params.temperature,
                 is_first: 0,
                 _pad: 0,
+                log_z_target,
+                log_z_scale,
             };
             batch.set_kernel(&self.cce_loss_finalize_f32)?;
             batch.set_buffer(0, scratch.row_max.slice(0, grp_len * 4)?)?;
@@ -2334,6 +2402,8 @@ impl<B: Backend> SharedTrainOps<B> {
                         temperature: params.temperature,
                         is_first: 0,
                         _pad: dlogits_vec_mode,
+                        log_z_target,
+                        log_z_scale,
                     };
                     batch.set_kernel(&self.cce_dlogits_tile_bf16)?;
                     batch.set_buffer(0, B::reborrow(z_view))?;
@@ -2507,6 +2577,8 @@ impl<B: Backend> SharedTrainOps<B> {
                     temperature: params.temperature,
                     is_first: u32::from(v0 == 0),
                     _pad: 0,
+                    log_z_target: 0.0,
+                    log_z_scale: 0.0,
                 };
                 batch.set_kernel(&self.cce_lse_update_bf16)?;
                 batch.set_buffer(0, z_view)?;
@@ -2530,6 +2602,8 @@ impl<B: Backend> SharedTrainOps<B> {
                 temperature: params.temperature,
                 is_first: 0,
                 _pad: 0,
+                log_z_target: 0.0,
+                log_z_scale: 0.0,
             };
             batch.set_kernel(&self.cce_loss_finalize_f32)?;
             batch.set_buffer(0, scratch.row_max.view())?;

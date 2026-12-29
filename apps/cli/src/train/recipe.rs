@@ -235,6 +235,12 @@ pub(super) fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                 },
                 recipe.precision.qat,
                 recipe.optimizer.param_groups,
+                recipe.losses.iter().find_map(|l| match l {
+                    LossTermSpecV2::LogZAnchor { target, weight } if *weight > 0.0 => {
+                        Some((*target, *weight))
+                    }
+                    _ => None,
+                }),
             )?;
             if !args.dry_run {
                 maybe_push_to_hub(
@@ -537,6 +543,12 @@ pub(super) fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                 },
                 recipe.precision.qat,
                 recipe.optimizer.param_groups,
+                recipe.losses.iter().find_map(|l| match l {
+                    LossTermSpecV2::LogZAnchor { target, weight } if *weight > 0.0 => {
+                        Some((*target, *weight))
+                    }
+                    _ => None,
+                }),
             )
         }
         other => bail!(

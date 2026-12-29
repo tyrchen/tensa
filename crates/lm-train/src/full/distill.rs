@@ -44,6 +44,11 @@ pub struct ChunkedDistillConfig {
     pub anchor_self_kl_weight: f32,
     /// Softmax temperature for Anchor Self-KL (default `1.0`).
     pub anchor_temperature: f32,
+    /// Target constant for self-normalized partition-function regularizer (Andreas & Klein 2015):
+    /// `log_z_weight * mean((logsumexp(logits) - log_z_target)^2)` over valid supervised tokens.
+    pub log_z_target: f32,
+    /// Weight on the `log Z` anchor regularizer (`0.0` disables).
+    pub log_z_weight: f32,
 }
 
 impl Default for ChunkedDistillConfig {
@@ -58,6 +63,8 @@ impl Default for ChunkedDistillConfig {
             renormalize_teacher_topk: true,
             anchor_self_kl_weight: 0.0,
             anchor_temperature: 1.0,
+            log_z_target: 0.0,
+            log_z_weight: 0.0,
         }
     }
 }
@@ -111,6 +118,18 @@ impl ChunkedDistillConfig {
                 self.anchor_self_kl_weight
             )));
         }
+        if !self.log_z_target.is_finite() {
+            return Err(LmTrainError::Config(format!(
+                "distill log_z_target must be finite, got {}",
+                self.log_z_target
+            )));
+        }
+        if !self.log_z_weight.is_finite() || self.log_z_weight < 0.0 {
+            return Err(LmTrainError::Config(format!(
+                "distill log_z_weight must be finite >= 0, got {}",
+                self.log_z_weight
+            )));
+        }
         Ok(())
     }
 }
@@ -124,7 +143,9 @@ pub struct DistillStepStats {
     pub sft_loss: f64,
     /// Optional weighted Anchor Self-KL loss (`0.0` when `anchor_self_kl_weight == 0`).
     pub anchor_kl_loss: f64,
-    /// Combined scalar loss (`kl_loss + sft_loss + anchor_kl_loss`).
+    /// Optional weighted self-normalized `log Z` anchor loss (`0.0` when `log_z_weight == 0`).
+    pub log_z_loss: f64,
+    /// Combined scalar loss (`kl_loss + sft_loss + anchor_kl_loss + log_z_loss`).
     pub total_loss: f64,
     /// Total supervised tokens in this packed batch.
     pub supervised_tokens: usize,
@@ -639,8 +660,9 @@ impl<B: TrainBackend> CausalFullTrainer<B> {
         let sft_loss_buf = dev.alloc_zeroed_buffer((total_s * 4).max(16), Placement::Device)?;
         let anchor_loss_buf = dev.alloc_zeroed_buffer((total_s * 4).max(16), Placement::Device)?;
 
-        let sft_bufs = if cfg_d.sft_weight > 0.0 {
-            let sft_weights: Vec<f32> = base_mask.iter().map(|&w| w * cfg_d.sft_weight).collect();
+        let sft_weights: Vec<f32> = base_mask.iter().map(|&w| w * cfg_d.sft_weight).collect();
+        let run_cce = cfg_d.sft_weight > 0.0 || cfg_d.log_z_weight > 0.0;
+        let sft_bufs = if run_cce {
             Some((
                 dev.device_buffer_from_slice(&targets)?,
                 dev.device_buffer_from_slice(&sft_weights)?,
@@ -674,8 +696,9 @@ impl<B: TrainBackend> CausalFullTrainer<B> {
             _ => None,
         };
 
-        // 2a. Optional 1 MiB SFT CCE (writes d_final first if active)
+        // 2a. Optional 1 MiB SFT CCE + fused self-normalized `log Z` anchor (writes d_final first)
         let mut dh_written = false;
+        let log_z_scale = inv_sup * cfg_d.log_z_weight;
         if let Some((ref tgt_buf, ref sft_wt_buf)) = sft_bufs {
             let cce_params = CceParams {
                 seq_len: total_s,
@@ -685,7 +708,7 @@ impl<B: TrainBackend> CausalFullTrainer<B> {
                 softcap: cfg_d.softcap,
                 temperature: 1.0,
             };
-            self.model.ops.chunked_ce_bwd_bf16(
+            self.model.ops.chunked_ce_bwd_bf16_with_log_z(
                 &mut batch,
                 &self.scratch.final_hidden,
                 self.model.lm_head_weight(),
@@ -697,38 +720,44 @@ impl<B: TrainBackend> CausalFullTrainer<B> {
                 &self.scratch.logprob_host,
                 &self.cce_scratch,
                 &cce_params,
+                true,
+                cfg_d.log_z_target,
+                log_z_scale,
             )?;
             dh_written = true;
         }
 
         // 2b. Primary 1 MiB Chunked Top-K KL Distillation
-        let kl_params = ChunkedKlParams {
-            seq_len: total_s,
-            vocab: cfg.vocab_size,
-            hidden_dim: d,
-            top_k: cfg_d.top_k,
-            temperature: cfg_d.temperature,
-            softcap: cfg_d.softcap,
-            scale_by_t2: cfg_d.scale_by_t2,
-            accumulate_d_hidden: dh_written,
-        };
-        distill_ops.chunked_topk_kl_bwd_bf16(
-            &self.model.ops,
-            &mut batch,
-            &self.scratch.final_hidden,
-            self.model.lm_head_weight(),
-            &teacher.topk_ids,
-            &teacher.topk_probs,
-            &kl_wt_buf,
-            sub_buf_opt.as_ref(),
-            &self.scratch.d_final,
-            d_lm_head_opt,
-            &kl_loss_buf,
-            &self.cce_scratch,
-            &self.distill_scratch,
-            &kl_params,
-        )?;
-        dh_written = true;
+        let run_kl = cfg_d.kl_weight > 0.0 || !dh_written;
+        if run_kl {
+            let kl_params = ChunkedKlParams {
+                seq_len: total_s,
+                vocab: cfg.vocab_size,
+                hidden_dim: d,
+                top_k: cfg_d.top_k,
+                temperature: cfg_d.temperature,
+                softcap: cfg_d.softcap,
+                scale_by_t2: cfg_d.scale_by_t2,
+                accumulate_d_hidden: dh_written,
+            };
+            distill_ops.chunked_topk_kl_bwd_bf16(
+                &self.model.ops,
+                &mut batch,
+                &self.scratch.final_hidden,
+                self.model.lm_head_weight(),
+                &teacher.topk_ids,
+                &teacher.topk_probs,
+                &kl_wt_buf,
+                sub_buf_opt.as_ref(),
+                &self.scratch.d_final,
+                d_lm_head_opt,
+                &kl_loss_buf,
+                &self.cce_scratch,
+                &self.distill_scratch,
+                &kl_params,
+            )?;
+            dh_written = true;
+        }
 
         // 2c. Optional 1 MiB Anchor Self-KL against frozen reference snapshot
         if let (Some(aref), Some(aw_buf)) = (anchor_ref, &anchor_wt_buf) {
@@ -793,11 +822,24 @@ impl<B: TrainBackend> CausalFullTrainer<B> {
                 .map(|&c| f64::from(f32::from_le_bytes(c)))
                 .sum())
         };
-        let kl_loss = read_sum(&kl_loss_buf)?;
-        let sft_loss = if sft_bufs.is_some() {
-            read_sum(&sft_loss_buf)?
+        let kl_loss = if run_kl { read_sum(&kl_loss_buf)? } else { 0.0 };
+        let (sft_loss, log_z_loss) = if cfg_d.sft_weight > 0.0 && cfg_d.log_z_weight > 0.0 {
+            let combined = read_sum(&sft_loss_buf)?;
+            let logprobs = crate::lora::read_f32_host::<B>(&self.scratch.logprob_host, total_s)?;
+            let ce: f64 = targets
+                .iter()
+                .zip(sft_weights.iter())
+                .zip(logprobs.iter())
+                .filter(|&((&t, _), _)| t != CCE_IGNORE_INDEX)
+                .map(|((_, &w), &lp)| f64::from(w) * (-f64::from(lp)))
+                .sum();
+            (ce, (combined - ce).max(0.0))
+        } else if cfg_d.sft_weight > 0.0 {
+            (read_sum(&sft_loss_buf)?, 0.0)
+        } else if cfg_d.log_z_weight > 0.0 {
+            (0.0, read_sum(&sft_loss_buf)?)
         } else {
-            0.0
+            (0.0, 0.0)
         };
         let anchor_kl_loss = if anchor_wt_buf.is_some() {
             read_sum(&anchor_loss_buf)?
@@ -808,8 +850,201 @@ impl<B: TrainBackend> CausalFullTrainer<B> {
             kl_loss,
             sft_loss,
             anchor_kl_loss,
-            total_loss: kl_loss + sft_loss + anchor_kl_loss,
+            log_z_loss,
+            total_loss: kl_loss + sft_loss + anchor_kl_loss + log_z_loss,
             supervised_tokens: total_sup,
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss
+)]
+mod tests {
+    use std::sync::Arc;
+
+    use half::bf16;
+    use tensa_cpu::CpuContext;
+
+    use super::*;
+    use crate::lora::SplitMix64;
+
+    /// Finite-difference check of the fused 1 MiB chunked `LogZAnchor` loss & exact gradient
+    /// `dL/dz_i = (2 * weight / n_valid) * (lse - target) * softmax(z)_i`, verified directly
+    /// through `chunked_ce_bwd_bf16_with_log_z` (both standalone and combined with SFT CCE).
+    #[test]
+    fn test_should_match_finite_difference_gradient_for_chunked_log_z_anchor() {
+        let dev = Arc::new(CpuContext::new());
+        let ops = dev.load_train_ops().expect("load CPU train ops");
+
+        let s = 4_usize;
+        let v = 17_usize;
+        let d = 8_usize;
+        let targets: Vec<u32> = vec![CCE_IGNORE_INDEX, 3, 11, 5];
+        let n_valid = targets.iter().filter(|&&t| t != CCE_IGNORE_INDEX).count();
+        let target_c = 3.25_f32;
+        let log_z_weight = 0.35_f32;
+        let log_z_scale = log_z_weight / (n_valid as f32);
+
+        let mut rng = SplitMix64::new(2026);
+        let h_f32: Vec<f32> = (0..s * d)
+            .map(|_| ((rng.next_f64() * 2.0 - 1.0) * 0.6) as f32)
+            .collect();
+        let w_f32: Vec<f32> = (0..v * d)
+            .map(|_| ((rng.next_f64() * 2.0 - 1.0) * 0.6) as f32)
+            .collect();
+        let h_bf16: Vec<bf16> = h_f32.iter().map(|&x| bf16::from_f32(x)).collect();
+        let w_bf16: Vec<bf16> = w_f32.iter().map(|&x| bf16::from_f32(x)).collect();
+        let h_q: Vec<f64> = h_bf16.iter().map(|x| f64::from(x.to_f32())).collect();
+        let w_q: Vec<f64> = w_bf16.iter().map(|x| f64::from(x.to_f32())).collect();
+
+        // Check both pure LogZAnchor (`sft_weight = 0.0`) and fused SFT + LogZAnchor (`sft_weight =
+        // 0.7`).
+        for &sft_weight in &[0.0_f32, 0.7_f32] {
+            let row_weights: Vec<f32> = targets
+                .iter()
+                .map(|&t| {
+                    if t == CCE_IGNORE_INDEX {
+                        0.0
+                    } else {
+                        sft_weight / (n_valid as f32)
+                    }
+                })
+                .collect();
+
+            // Exact FP64 analytical loss and gradients w.r.t. hidden `H` and lm_head `W`
+            let eval_loss_f64 = |h_vals: &[f64], w_vals: &[f64]| -> f64 {
+                let mut total = 0.0_f64;
+                for r in 0..s {
+                    if targets[r] == CCE_IGNORE_INDEX {
+                        continue;
+                    }
+                    let mut logits = vec![0.0_f64; v];
+                    let mut max_z = f64::NEG_INFINITY;
+                    for j in 0..v {
+                        let mut acc = 0.0_f64;
+                        for k in 0..d {
+                            acc += h_vals[r * d + k] * w_vals[j * d + k];
+                        }
+                        logits[j] = acc;
+                        max_z = max_z.max(acc);
+                    }
+                    let sum_exp: f64 = logits.iter().map(|&z| (z - max_z).exp()).sum();
+                    let lse = max_z + sum_exp.ln();
+                    let tgt = targets[r] as usize;
+                    let ce = f64::from(row_weights[r]) * (lse - logits[tgt]);
+                    let lz = f64::from(log_z_scale) * (lse - f64::from(target_c)).powi(2);
+                    total += ce + lz;
+                }
+                total
+            };
+
+            let h_buf = dev.device_buffer_from_slice(&h_bf16).expect("h_buf");
+            let w_buf = dev.device_buffer_from_slice(&w_bf16).expect("w_buf");
+            let tgt_buf = dev.device_buffer_from_slice(&targets).expect("tgt_buf");
+            let wt_buf = dev.device_buffer_from_slice(&row_weights).expect("wt_buf");
+            let dh_buf = dev
+                .alloc_zeroed_buffer(s * d * 2, Placement::Device)
+                .expect("dh_buf");
+            let dw_buf = dev
+                .alloc_zeroed_buffer(v * d * 4, Placement::Device)
+                .expect("dw_buf");
+            let loss_buf = dev
+                .alloc_zeroed_buffer(s * 4, Placement::Host)
+                .expect("loss_buf");
+            let lp_buf = dev
+                .alloc_zeroed_buffer(s * 4, Placement::Host)
+                .expect("lp_buf");
+            let scratch = CceScratch::allocate(dev.as_ref(), 2, 5).expect("scratch");
+            let params = CceParams {
+                seq_len: s,
+                vocab: v,
+                hidden_dim: d,
+                mode: ReadoutLossMode::CrossEntropy,
+                softcap: 0.0,
+                temperature: 1.0,
+            };
+
+            let mut batch = dev.begin_batch().expect("batch");
+            ops.chunked_ce_bwd_bf16_with_log_z(
+                &mut batch,
+                &h_buf,
+                &w_buf,
+                &tgt_buf,
+                &wt_buf,
+                &dh_buf,
+                Some(&dw_buf),
+                &loss_buf,
+                &lp_buf,
+                &scratch,
+                &params,
+                true,
+                target_c,
+                log_z_scale,
+            )
+            .expect("chunked_ce_bwd_bf16_with_log_z");
+            batch.commit_and_wait().expect("commit");
+
+            let losses = crate::lora::read_f32_host::<CpuContext>(&loss_buf, s).expect("losses");
+            let got_loss: f64 = losses.iter().map(|&x| f64::from(x)).sum();
+            let ref_loss = eval_loss_f64(&h_q, &w_q);
+            assert!(
+                (got_loss - ref_loss).abs() < 2e-2,
+                "sft_w={sft_weight}: loss mismatch got={got_loss} ref={ref_loss}"
+            );
+
+            let mut dh_bytes = vec![0_u8; s * d * 2];
+            dev.read_device_bytes_at(&dh_buf, 0, &mut dh_bytes)
+                .expect("read dh");
+            let dh_got: Vec<f64> = dh_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| f64::from(bf16::from_le_bytes(b).to_f32()))
+                .collect();
+
+            let mut dw_bytes = vec![0_u8; v * d * 4];
+            dev.read_device_bytes_at(&dw_buf, 0, &mut dw_bytes)
+                .expect("read dw");
+            let dw_got: Vec<f64> = dw_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f64::from(f32::from_le_bytes(b)))
+                .collect();
+
+            // Central finite-difference check on every element of `H` and `W`
+            let eps = 1e-4_f64;
+            let mut max_h_err = 0.0_f64;
+            for idx in 0..s * d {
+                let mut hp = h_q.clone();
+                let mut hm = h_q.clone();
+                hp[idx] += eps;
+                hm[idx] -= eps;
+                let fd = (eval_loss_f64(&hp, &w_q) - eval_loss_f64(&hm, &w_q)) / (2.0 * eps);
+                max_h_err = max_h_err.max((dh_got[idx] - fd).abs());
+            }
+            assert!(
+                max_h_err < 1.5e-2,
+                "sft_w={sft_weight}: dH finite-diff max_err={max_h_err}"
+            );
+
+            let mut max_w_err = 0.0_f64;
+            for idx in 0..v * d {
+                let mut wp = w_q.clone();
+                let mut wm = w_q.clone();
+                wp[idx] += eps;
+                wm[idx] -= eps;
+                let fd = (eval_loss_f64(&h_q, &wp) - eval_loss_f64(&h_q, &wm)) / (2.0 * eps);
+                max_w_err = max_w_err.max((dw_got[idx] - fd).abs());
+            }
+            assert!(
+                max_w_err < 1.5e-2,
+                "sft_w={sft_weight}: dW finite-diff max_err={max_w_err}"
+            );
+        }
     }
 }

@@ -561,7 +561,7 @@ pub(crate) struct PackedSeq {
 
 /// Static GPU activation workspace sized to `max_seq` (reused across all layers & steps).
 pub(crate) struct TrainScratch<B: Backend> {
-    pub(super) max_seq: usize,
+    pub(crate) max_seq: usize,
     pub(super) layer_inputs: Vec<B::Buffer>,
     pub(super) pre_final_hidden: B::Buffer,
     pub(super) final_hidden: B::Buffer,
@@ -682,7 +682,7 @@ impl<B: Backend> TrainScratch<B> {
         })
     }
 
-    pub(super) fn ensure_capacity(
+    pub(crate) fn ensure_capacity(
         &mut self,
         dev: &B,
         cfg: &CausalLmConfig,

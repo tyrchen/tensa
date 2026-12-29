@@ -309,7 +309,12 @@ impl<B: Backend> CausalFullTrainer<B> {
             softcap: cfg.final_logit_softcapping.unwrap_or(0.0),
             temperature: 1.0,
         };
-        self.model.ops.chunked_ce_bwd_bf16(
+        let log_z_scale = self.config.effective_log_z_scale(
+            &targets,
+            row_weights,
+            matches!(mode, ReadoutLossMode::CrossEntropy),
+        );
+        self.model.ops.chunked_ce_bwd_bf16_with_log_z(
             &mut batch,
             &self.scratch.final_hidden,
             self.model.lm_head_weight(),
@@ -321,6 +326,9 @@ impl<B: Backend> CausalFullTrainer<B> {
             &self.scratch.logprob_host,
             &self.cce_scratch,
             &cce_params,
+            true,
+            self.config.log_z_target,
+            log_z_scale,
         )?;
 
         // 3. Final RMSNorm + all L decoder layers + embedding backward

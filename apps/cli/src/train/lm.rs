@@ -517,7 +517,7 @@ fn parse_qat_scheme(raw: &str) -> Result<QatSchemeConfig> {
 }
 
 pub(super) fn run_train_full(args: TrainFullArgs) -> Result<()> {
-    run_train_full_with_overrides(args, None, Vec::new())
+    run_train_full_with_overrides(args, None, Vec::new(), None)
 }
 
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
@@ -525,6 +525,7 @@ pub(super) fn run_train_full_with_overrides(
     args: TrainFullArgs,
     qat_override: Option<QatRecipe>,
     param_groups: Vec<ParamGroupRule>,
+    log_z_anchor: Option<(f32, f32)>,
 ) -> Result<()> {
     if args.epochs == 0 || args.batch == 0 {
         bail!("--epochs and --batch must be >= 1");
@@ -637,6 +638,7 @@ pub(super) fn run_train_full_with_overrides(
     }
     let examples: Vec<CausalExample> = (0..train_count).filter_map(|i| tok_ds.get(i)).collect();
 
+    let (log_z_target, log_z_weight) = log_z_anchor.unwrap_or((0.0, 0.0));
     let full_cfg = CausalFullConfig {
         weight_decay: args.weight_decay,
         grad_clip_norm: args.grad_clip,
@@ -646,6 +648,8 @@ pub(super) fn run_train_full_with_overrides(
         param_groups,
         precision_mode,
         stochastic_rounding: args.stochastic_rounding,
+        log_z_target,
+        log_z_weight,
         ..CausalFullConfig::default()
     };
     let mut trainer = CausalFullTrainer::new(model, full_cfg)?;

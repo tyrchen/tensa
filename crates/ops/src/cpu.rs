@@ -1215,11 +1215,18 @@ pub fn build_cpu_train_library() -> CpuLibrary {
                 let rw = row_weights[r];
                 lse_out[r] = lse;
                 lp_out[r] = lp;
-                loss_out[r] = if p.mode == ReadoutLossMode::Linear as u32 {
+                let ce_loss = if p.mode == ReadoutLossMode::Linear as u32 {
                     rw * lp
                 } else {
                     rw * (-lp)
                 };
+                let logz_loss = if p.log_z_scale != 0.0 {
+                    let diff = lse - p.log_z_target;
+                    p.log_z_scale * diff * diff
+                } else {
+                    0.0
+                };
+                loss_out[r] = ce_loss + logz_loss;
             }
         }
         Ok(())
@@ -1247,6 +1254,12 @@ pub fn build_cpu_train_library() -> CpuLibrary {
             }
             let lse_r = lse[r];
             let rw = row_weights[r];
+            let tgt_coeff = sign * rw * inv_t;
+            let prob_coeff = if p.log_z_scale != 0.0 {
+                tgt_coeff + 2.0 * p.log_z_scale * (lse_r - p.log_z_target) * inv_t
+            } else {
+                tgt_coeff
+            };
             for (j, cell) in row.iter_mut().enumerate() {
                 let z_raw = bf16_f32(*cell);
                 let s = apply_softcap(z_raw, p.softcap) * inv_t;
@@ -1256,7 +1269,7 @@ pub fn build_cpu_train_library() -> CpuLibrary {
                 } else {
                     0.0_f32
                 };
-                let d_z = sign * rw * (prob - ind) * inv_t * softcap_deriv(z_raw, p.softcap);
+                let d_z = (prob_coeff * prob - tgt_coeff * ind) * softcap_deriv(z_raw, p.softcap);
                 *cell = bf16::from_f32(d_z);
             }
         });
