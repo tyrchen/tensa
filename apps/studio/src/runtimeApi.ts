@@ -11,6 +11,14 @@ export type ModelCapability =
   | "decide";
 export type ModelState = "unloaded" | "loading" | "ready" | "unloading";
 
+export interface StudioPanelDescriptor {
+  id: string;
+  label: string;
+  icon: string;
+  routePath: string;
+  order: number;
+}
+
 export interface RuntimeStatus {
   deviceName: string;
   backend: string;
@@ -21,6 +29,8 @@ export interface RuntimeStatus {
   trackedModelBytes: number;
   loadedModels: number;
   registeredModels: number;
+  capabilities?: string[];
+  studioPanels?: StudioPanelDescriptor[];
 }
 
 export interface ModelDescriptor {
@@ -43,6 +53,7 @@ export interface ModelSnapshot {
   loadedAtUnixS?: number;
   loadCount?: number;
   loadingStartedAtUnixMs?: number;
+  runtimeMetadata?: Record<string, string>;
 }
 
 export type RuntimeEventPayload =

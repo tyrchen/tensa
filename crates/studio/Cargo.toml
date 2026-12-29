@@ -1,0 +1,29 @@
+[package]
+name = "tensa-studio"
+description = "Embeddable Tensa Studio web UI asset router for tensa-server and custom TensaHost binaries"
+categories = ["web-programming::http-server", "gui"]
+keywords = ["tensa", "studio", "ui", "server", "inference"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+include = ["Cargo.toml", "build.rs", "src/**", "web-dist/**"]
+
+[dependencies]
+axum.workspace = true
+mime_guess.workspace = true
+rust-embed.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+tower-http.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

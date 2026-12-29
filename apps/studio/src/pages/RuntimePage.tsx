@@ -274,6 +274,23 @@ export function RuntimePage({ status, models, jobs, onRefresh }: RuntimePageProp
                           <span>· leases: {m.activeLeases}</span>
                           {m.idleSeconds !== undefined && <span>· idle: {m.idleSeconds}s</span>}
                         </div>
+                        {m.runtimeMetadata && Object.keys(m.runtimeMetadata).length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                            {Object.entries(m.runtimeMetadata)
+                              .sort(([a], [b]) => a.localeCompare(b))
+                              .map(([key, value]) => (
+                                <span
+                                  key={key}
+                                  className="inline-flex items-center gap-1 rounded-md border border-[#E5E2D9] bg-white px-1.5 py-0.5 font-mono text-[10px] text-[#57564F] dark:border-[#2E2E2B] dark:bg-[#1C1C1A] dark:text-[#A3A199]"
+                                >
+                                  <span className="opacity-70">{key}:</span>
+                                  <span className="font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                                    {value}
+                                  </span>
+                                </span>
+                              ))}
+                          </div>
+                        )}
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5">
