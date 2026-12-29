@@ -136,16 +136,32 @@ impl NemotronBatchActor {
     ) -> Self {
         let eos_ids = model.eos_token_ids().to_vec();
         let im_end_id = model.tokenizer().token_to_id("<|im_end|>").unwrap_or(11);
+        let max_batch = max_batch.clamp(1, MAX_BATCH_DECODE);
+        #[allow(unused_mut)]
+        let mut cache_pool = Vec::with_capacity(max_batch);
+        #[cfg(feature = "cuda")]
+        {
+            // Pre-warm a bounded cache pool at startup (matching vLLM/SGLang zero-alloc serving)
+            // so concurrent batch bursts avoid synchronous 81x cuMemAlloc stalls during TTFT.
+            let prewarm = max_batch.min(4);
+            for _ in 0..prewarm {
+                if let Ok(cache) = model.alloc_slot_cache() {
+                    cache_pool.push(cache);
+                } else {
+                    break;
+                }
+            }
+        }
         Self {
             model: Some(model),
             backend,
             metrics,
-            max_batch: max_batch.clamp(1, MAX_BATCH_DECODE),
+            max_batch,
             next_slot_id: 1,
             rx,
             pending: VecDeque::new(),
             active: Vec::new(),
-            cache_pool: Vec::new(),
+            cache_pool,
             spec_stage: None,
             eos_ids,
             im_end_id,

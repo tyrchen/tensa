@@ -1670,11 +1670,6 @@ __device__ __forceinline__ void nvfp4_marlin_m16_tc_impl(
     constexpr uint THREADS_PER_ROW = BK / 8u;
     constexpr uint ROWS_PER_STEP = 128u / THREADS_PER_ROW;
     constexpr uint LOADS = BM / ROWS_PER_STEP;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
-    constexpr bool USE_FP16 = (BN >= 32u);
-#else
-    constexpr bool USE_FP16 = false;
-#endif
 
     const uint row0 = tgid.y * BM;
     const uint col0 = tgid.x * BN;
@@ -1725,33 +1720,12 @@ __device__ __forceinline__ void nvfp4_marlin_m16_tc_impl(
     }
 
     auto load_stage = [&](uint kt, uint st) {
-        const uint kw = kt * WARPS_K + wk;
-        const bool w_ok = nt_ok && (kw < num_k64);
-        const ulong safe_kw = w_ok ? static_cast<ulong>(kw) : 0ull;
-        tensa_cp_async_16_z(&sW[st][warp_id][lane], w_base + safe_kw * 32ull + lane, w_ok);
-        if (tid4 == 0u) {
-            tensa_cp_async_8_z(&sWS[st][warp_id][gid], s_base + safe_kw * 8ull + gid, w_ok);
-        }
         const uint k0 = kt * BK + a_off;
         const bool k_ok = (k0 + 8u <= p.K);
         const uint safe_k = k_ok ? k0 : 0u;
 #pragma unroll
         for (uint i = 0u; i < LOADS; ++i) {
-            if constexpr (USE_FP16) {
-                uint4 av = make_uint4(0u, 0u, 0u, 0u);
-                if (a_ok[i] && k_ok) {
-                    if (a_vec) {
-                        av = __ldg(reinterpret_cast<const uint4*>(a_ptr[i] + k0));
-                    } else {
-                        ushort tmp[8];
-#pragma unroll
-                        for (uint j = 0u; j < 8u; ++j) tmp[j] = __ldg(a_ptr[i] + k0 + j);
-                        av = *reinterpret_cast<const uint4*>(tmp);
-                    }
-                    av = tensa_bf16_u4_to_f16_u4_clamped(av);
-                }
-                sA[st][a_kh][sw_a[i]] = av;
-            } else if (a_vec) {
+            if (a_vec) {
                 tensa_cp_async_16_z(&sA[st][a_kh][sw_a[i]], a_ptr[i] + safe_k, a_ok[i] && k_ok);
             } else if (a_ok[i] && k_ok) {
                 ushort tmp[8];
@@ -1761,6 +1735,13 @@ __device__ __forceinline__ void nvfp4_marlin_m16_tc_impl(
             } else {
                 sA[st][a_kh][sw_a[i]] = make_uint4(0u, 0u, 0u, 0u);
             }
+        }
+        const uint kw = kt * WARPS_K + wk;
+        const bool w_ok = nt_ok && (kw < num_k64);
+        const ulong safe_kw = w_ok ? static_cast<ulong>(kw) : 0ull;
+        tensa_cp_async_16_z(&sW[st][warp_id][lane], w_base + safe_kw * 32ull + lane, w_ok);
+        if (tid4 == 0u) {
+            tensa_cp_async_8_z(&sWS[st][warp_id][gid], s_base + safe_kw * 8ull + gid, w_ok);
         }
     };
 
@@ -1781,7 +1762,7 @@ __device__ __forceinline__ void nvfp4_marlin_m16_tc_impl(
         if (nt_ok && kw < num_k64) {
             const uint4 q = sW[st][warp_id][lane];
             const uint2 sc = sWS[st][warp_id][gid];
-            tensa_nvfp4_marlin_mma_k64_n16_bf16<1u, USE_FP16>(
+            tensa_nvfp4_marlin_mma_k64_n16_bf16<1u>(
                 sA[st][wk * 2u], sA[st][wk * 2u + 1u], q, sc, 0u, lane, c
             );
         }
@@ -1806,8 +1787,7 @@ __device__ __forceinline__ void nvfp4_marlin_m16_tc_impl(
     __syncthreads();
 
     if (wk == 0u && nt_ok) {
-        constexpr float BIAS = USE_FP16 ? TENSA_NVFP4_MARLIN_FP16_BIAS_SCALE : TENSA_NVFP4_MARLIN_BIAS_SCALE;
-        const float os = p.outer_scale * BIAS;
+        const float os = p.outer_scale * TENSA_NVFP4_MARLIN_BIAS_SCALE;
         const uint r0 = row0 + gid;
         const uint r1 = r0 + 8u;
         const uint n_base_col = n_tile << 4;
@@ -1886,11 +1866,6 @@ __device__ __forceinline__ void nvfp4_marlin_64x128_tc_impl(
     const uint row0 = (first_m + (in_group % group_m)) * BM;
     const uint col0 = (in_group / group_m) * BN;
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
-    constexpr bool USE_FP16 = true;
-#else
-    constexpr bool USE_FP16 = false;
-#endif
     const uint tid = thread_index_in_threadgroup();
     const uint wn = tid >> 5;            // 0..3 -> 1x4 warps (128 thr, 2x ldmatrix reuse via n32!)
     const uint lane = tid & 31u;
@@ -1913,7 +1888,7 @@ __device__ __forceinline__ void nvfp4_marlin_64x128_tc_impl(
     const uint2* s1_base = reinterpret_cast<const uint2*>(WSm)
         + (static_cast<ulong>(nt1_ok ? nt1 : 0u) * num_k64) * 8ull;
 
-    // 3-stage pipeline: A (24 KiB) + cp.async W (12 KiB) + cp.async WS (1.5 KiB) = 37.5 KiB!
+    // Pure 3-stage cp.async BF16: A (24 KiB) + W (12 KiB) + WS (1.5 KiB) = 37.5 KiB!
     __shared__ uint4 sA[3][2][BM * 4u];
     __shared__ uint4 sW[3][4][2][32];
     __shared__ uint2 sWS[3][4][2][8];
@@ -1938,32 +1913,10 @@ __device__ __forceinline__ void nvfp4_marlin_64x128_tc_impl(
     }
 
     auto load_stage = [&](uint kt, uint st) {
-        const ulong kt_w = static_cast<ulong>(kt) * 32ull + lane;
-        tensa_cp_async_16_z(&sW[st][wn][0][lane], w0_base + kt_w, nt0_ok);
-        tensa_cp_async_16_z(&sW[st][wn][1][lane], w1_base + kt_w, nt1_ok);
-        if (tid4 == 0u) {
-            const ulong kt_s = static_cast<ulong>(kt) * 8ull + gid;
-            tensa_cp_async_8_z(&sWS[st][wn][0][gid], s0_base + kt_s, nt0_ok);
-            tensa_cp_async_8_z(&sWS[st][wn][1][gid], s1_base + kt_s, nt1_ok);
-        }
         const uint k0 = kt * BK + a_off;
 #pragma unroll
         for (uint i = 0u; i < 4u; ++i) {
-            if constexpr (USE_FP16) {
-                uint4 av = make_uint4(0u, 0u, 0u, 0u);
-                if (a_ok[i]) {
-                    if (a_vec) {
-                        av = __ldg(reinterpret_cast<const uint4*>(a_ptr[i] + k0));
-                    } else {
-                        ushort t[8];
-#pragma unroll
-                        for (uint j = 0u; j < 8u; ++j) t[j] = __ldg(a_ptr[i] + k0 + j);
-                        av = *reinterpret_cast<const uint4*>(t);
-                    }
-                    av = tensa_bf16_u4_to_f16_u4_clamped(av);
-                }
-                sA[st][a_kh][sw_a[i]] = av;
-            } else if (a_vec) {
+            if (a_vec) {
                 tensa_cp_async_16_z(&sA[st][a_kh][sw_a[i]], a_ptr[i] + k0, a_ok[i]);
             } else if (a_ok[i]) {
                 ushort t[8];
@@ -1973,6 +1926,14 @@ __device__ __forceinline__ void nvfp4_marlin_64x128_tc_impl(
             } else {
                 sA[st][a_kh][sw_a[i]] = make_uint4(0u, 0u, 0u, 0u);
             }
+        }
+        const ulong kt_w = static_cast<ulong>(kt) * 32ull + lane;
+        tensa_cp_async_16_z(&sW[st][wn][0][lane], w0_base + kt_w, nt0_ok);
+        tensa_cp_async_16_z(&sW[st][wn][1][lane], w1_base + kt_w, nt1_ok);
+        if (tid4 == 0u) {
+            const ulong kt_s = static_cast<ulong>(kt) * 8ull + gid;
+            tensa_cp_async_8_z(&sWS[st][wn][0][gid], s0_base + kt_s, nt0_ok);
+            tensa_cp_async_8_z(&sWS[st][wn][1][gid], s1_base + kt_s, nt1_ok);
         }
     };
 
@@ -1990,7 +1951,7 @@ __device__ __forceinline__ void nvfp4_marlin_64x128_tc_impl(
         tensa_cp_async_commit();
 
         if (nt0_ok) {
-            tensa_nvfp4_marlin_mma_k64_n32_t<4u, USE_FP16>(
+            tensa_nvfp4_marlin_mma_k64_n32_bf16<4u>(
                 sA[st][0], sA[st][1],
                 sW[st][wn][0][lane], sWS[st][wn][0][gid],
                 sW[st][wn][1][lane], sWS[st][wn][1][gid],
@@ -2003,8 +1964,7 @@ __device__ __forceinline__ void nvfp4_marlin_64x128_tc_impl(
     }
 
     if (!nt0_ok) return;
-    constexpr float BIAS = USE_FP16 ? TENSA_NVFP4_MARLIN_FP16_BIAS_SCALE : TENSA_NVFP4_MARLIN_BIAS_SCALE;
-    const float os = p.outer_scale * BIAS;
+    const float os = p.outer_scale * TENSA_NVFP4_MARLIN_BIAS_SCALE;
     const uint n_base_col = nt0 << 4;
     const bool aligned_pairs = !OUT_F32 && ((p.N & 1u) == 0u) && ((reinterpret_cast<size_t>(OutBf16) & 3u) == 0u);
 #pragma unroll

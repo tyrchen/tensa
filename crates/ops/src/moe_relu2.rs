@@ -159,8 +159,8 @@ pub struct SharedRelu2MoeOps<B: Backend> {
     nvfp4_down_csr_w4a16_128x128_atomic: Option<B::Kernel>,
     nvfp4_marlin_up_relu2_b1: Option<B::Kernel>,
     nvfp4_marlin_down_combine_b1: Option<B::Kernel>,
-    nvfp4_marlin_up_relu2_csr_16x64: Option<B::Kernel>,
-    nvfp4_marlin_down_csr_16x64_atomic: Option<B::Kernel>,
+    nvfp4_marlin_up_relu2_csr_8x128: Option<B::Kernel>,
+    nvfp4_marlin_down_csr_8x128_atomic: Option<B::Kernel>,
     nvfp4_marlin_up_relu2_csr_64x128: Option<B::Kernel>,
     nvfp4_marlin_down_csr_64x128_atomic: Option<B::Kernel>,
     nvfp4_quant_rows: Option<B::Kernel>,
@@ -239,11 +239,11 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                 .ok(),
             nvfp4_marlin_up_relu2_b1: lib.kernel("nvfp4_moe_marlin_up_relu2_b1_bf16").ok(),
             nvfp4_marlin_down_combine_b1: lib.kernel("nvfp4_moe_marlin_down_combine_b1_f32").ok(),
-            nvfp4_marlin_up_relu2_csr_16x64: lib
-                .kernel("nvfp4_moe_marlin_up_relu2_csr_16x64_bf16")
+            nvfp4_marlin_up_relu2_csr_8x128: lib
+                .kernel("nvfp4_moe_marlin_up_relu2_csr_8x128_bf16")
                 .ok(),
-            nvfp4_marlin_down_csr_16x64_atomic: lib
-                .kernel("nvfp4_moe_marlin_down_csr_16x64_atomic_f32")
+            nvfp4_marlin_down_csr_8x128_atomic: lib
+                .kernel("nvfp4_moe_marlin_down_csr_8x128_atomic_f32")
                 .ok(),
             nvfp4_marlin_up_relu2_csr_64x128: lib
                 .kernel("nvfp4_moe_marlin_up_relu2_csr_64x128_bf16")
@@ -868,9 +868,9 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
     }
 
     /// Encodes Marlin tile-repacked NVFP4 2-matrix ReLU² MoE (`W1m`/`W2m` repacked per expert via
-    /// [`crate::repack_nvfp4_marlin_2d`]): B=1 sequential HBM bursts for `T == 1`, `16x64` FP16
-    /// TC persistent grid for batched decode/warm (`pairs < E * 16`), and `64x128` FP16 TC
-    /// persistent grid for long prefill (`pairs >= E * 16`).
+    /// [`crate::repack_nvfp4_marlin_2d`]): B=1 sequential HBM bursts for `T == 1`, `8x128` 4-stage
+    /// `mma_trans` BF16 TC persistent grid for batched decode/warm (`pairs < E * 16`), and
+    /// `64x128` 256-thr BF16 TC persistent grid for long prefill (`pairs >= E * 16`).
     ///
     /// # Errors
     ///
@@ -985,13 +985,13 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                     )
                 } else {
                     (
-                        self.nvfp4_marlin_up_relu2_csr_16x64.as_ref(),
-                        self.nvfp4_marlin_down_csr_16x64_atomic.as_ref(),
-                        160u32,
-                        16usize,
-                        64usize,
+                        self.nvfp4_marlin_up_relu2_csr_8x128.as_ref(),
+                        self.nvfp4_marlin_down_csr_8x128_atomic.as_ref(),
+                        80u32,
+                        8usize,
                         128usize,
-                        864usize,
+                        256usize,
+                        648usize,
                     )
                 }
             {
