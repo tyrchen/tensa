@@ -23,12 +23,18 @@ pub use state::{
     OptimStepStats, SplitMix64,
 };
 use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
-use tensa_ops::{AdamWStepParams, CCE_IGNORE_INDEX, CceParams, CceScratch, ReadoutLossMode};
+use tensa_ops::{
+    AdamWStepParams, CCE_IGNORE_INDEX, CceParams, CceScratch, OptimAdamWGuardedParams,
+    ReadoutLossMode, SharedOptimFusedOps, TrainBackend,
+};
 
 use crate::{
     data::CausalExample,
     error::{LmTrainError, Result},
     model::CausalLmModel,
+    step_graph::{
+        StepGraphCache, StepGraphKey, StepGraphStats, collect_step_stats, write_packed_inputs_dev,
+    },
 };
 
 /// Generic dense Causal LM LoRA/QLoRA trainer supporting SFT, linear per-token RL/DPO backward,
@@ -40,6 +46,8 @@ pub struct CausalLoraTrainer<B: Backend> {
     pub(crate) rope: RopeCache<B>,
     pub(crate) scratch: TrainScratch<B>,
     pub(super) cce_scratch: CceScratch<B>,
+    pub(super) optim_ops: Option<SharedOptimFusedOps<B>>,
+    pub(super) step_graphs: Option<StepGraphCache<B>>,
     pub(super) step: u64,
 }
 
@@ -132,6 +140,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
             CceScratch::allocate(dev, config.cce_chunk_s, config.cce_chunk_v)?
         };
 
+        let step_graphs = Some(StepGraphCache::new(Arc::clone(&model.dev)));
         Ok(Self {
             model,
             config,
@@ -139,8 +148,68 @@ impl<B: Backend> CausalLoraTrainer<B> {
             rope,
             scratch,
             cce_scratch,
+            optim_ops: None,
+            step_graphs,
             step: 0,
         })
+    }
+
+    /// Whole-step CUDA Graph capture/replay telemetry (`clade:DES-569`).
+    #[must_use]
+    pub fn step_graph_stats(&self) -> StepGraphStats {
+        self.step_graphs
+            .as_ref()
+            .map(StepGraphCache::stats)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn invalidate_step_graphs(&mut self) {
+        if let Some(ref mut sg) = self.step_graphs {
+            sg.invalidate_all();
+        }
+    }
+
+    /// Grows RoPE and scratch workspaces as needed, invalidating cached whole-step CUDA Graphs
+    /// immediately after each reallocation so a partial OOM can never leave dangling pointers.
+    pub(crate) fn ensure_step_capacity(
+        &mut self,
+        max_seq_len: usize,
+        total_s: usize,
+    ) -> Result<()> {
+        if self
+            .rope
+            .ensure_capacity(self.model.dev.as_ref(), &self.model.config, max_seq_len)?
+        {
+            self.invalidate_step_graphs();
+        }
+        if self.scratch.ensure_capacity(
+            self.model.dev.as_ref(),
+            &self.model.config,
+            self.config.rank,
+            total_s,
+        )? {
+            self.invalidate_step_graphs();
+        }
+        Ok(())
+    }
+
+    pub(super) fn read_device_step(&self) -> Result<u64> {
+        let mut raw = [0u8; 4];
+        self.model
+            .dev
+            .read_device_bytes_at(&self.scratch.opt_step_dev, 0, &mut raw)?;
+        Ok(u64::from(u32::from_le_bytes(raw)))
+    }
+
+    pub(super) fn write_device_step(&mut self, step: u64) -> Result<()> {
+        let s32 = u32::try_from(step).unwrap_or(u32::MAX);
+        self.model.dev.write_device_bytes_at(
+            &mut self.scratch.opt_step_dev,
+            0,
+            &s32.to_le_bytes(),
+        )?;
+        self.step = step;
+        Ok(())
     }
 
     /// Total trainable FP32 LoRA parameters.
@@ -294,11 +363,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
             max_seq_len = max_seq_len.max(len);
         }
 
-        let dev = self.model.dev.as_ref();
-        let cfg = &self.model.config;
-        self.rope.ensure_capacity(dev, cfg, max_seq_len)?;
-        self.scratch
-            .ensure_capacity(dev, cfg, self.config.rank, total_s)?;
+        self.ensure_step_capacity(max_seq_len, total_s)?;
 
         let mut ids_i32 = Vec::with_capacity(total_s);
         let mut pos_ids = Vec::with_capacity(total_s);
@@ -309,16 +374,25 @@ impl<B: Backend> CausalLoraTrainer<B> {
             targets.extend_from_slice(&ex.targets);
         }
         let ones = vec![1.0_f32; total_s];
-        let ids_buf = dev.device_buffer_from_slice(&ids_i32)?;
-        let pos_buf = dev.device_buffer_from_slice(&pos_ids)?;
-        let tgt_buf = dev.device_buffer_from_slice(&targets)?;
-        let wt_buf = dev.device_buffer_from_slice(&ones)?;
+        let dev = self.model.dev.as_ref();
+        let cfg = &self.model.config;
+        write_packed_inputs_dev(
+            dev,
+            &mut self.scratch.input_ids_dev,
+            &mut self.scratch.pos_ids_dev,
+            &mut self.scratch.targets_dev,
+            &mut self.scratch.row_weights_dev,
+            &ids_i32,
+            &pos_ids,
+            &targets,
+            &ones,
+        )?;
 
         let mut batch = dev.begin_batch()?;
         self.encode_full_forward(
             &mut batch,
-            ids_buf.view(),
-            pos_buf.view(),
+            self.scratch.input_ids_dev.view(),
+            self.scratch.pos_ids_dev.view(),
             &segs,
             total_s,
             apply_lora,
@@ -337,8 +411,8 @@ impl<B: Backend> CausalLoraTrainer<B> {
             &mut batch,
             &self.scratch.final_hidden,
             self.model.lm_head_weight(),
-            &tgt_buf,
-            &wt_buf,
+            &self.scratch.targets_dev,
+            &self.scratch.row_weights_dev,
             &self.scratch.loss_host,
             &self.scratch.logprob_host,
             &self.cce_scratch,
@@ -407,7 +481,28 @@ impl<B: Backend> CausalLoraTrainer<B> {
         }
         let total_s: usize = examples.iter().map(|e| e.seq_len()).sum();
         let weights = vec![loss_weight; total_s];
-        self.forward_backward_packed(examples, &weights, ReadoutLossMode::CrossEntropy)
+        self.forward_backward_packed(examples, &weights, ReadoutLossMode::CrossEntropy, true)
+    }
+
+    /// Runs a packed varlen micro-batch of supervised SFT examples with **strictly zero D2H host
+    /// readbacks** (ideal for non-logging steps guarded by `SyncAuditGuard`, `clade:DES-569`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LmTrainError`] on validation or GPU execution failure.
+    pub fn forward_backward_sft_batch_zero_sync(
+        &mut self,
+        examples: &[&CausalExample],
+        loss_weight: f32,
+    ) -> Result<()> {
+        if examples.is_empty() {
+            return Ok(());
+        }
+        let total_s: usize = examples.iter().map(|e| e.seq_len()).sum();
+        let weights = vec![loss_weight; total_s];
+        let _ =
+            self.forward_backward_packed(examples, &weights, ReadoutLossMode::CrossEntropy, false)?;
+        Ok(())
     }
 
     /// Runs a full causal forward + `1.00 MiB` Apple CCE linear loss `sum_t coeffs[t] * log p_t`
@@ -464,7 +559,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
             }
             flat_weights.extend_from_slice(coeffs);
         }
-        self.forward_backward_packed(examples, &flat_weights, ReadoutLossMode::Linear)
+        self.forward_backward_packed(examples, &flat_weights, ReadoutLossMode::Linear, true)
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -473,6 +568,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
         examples: &[&CausalExample],
         row_weights: &[f32],
         mode: ReadoutLossMode,
+        readback_metrics: bool,
     ) -> Result<Vec<CausalStepStats>> {
         let mut total_s = 0_usize;
         let mut max_seq_len = 0_usize;
@@ -494,18 +590,14 @@ impl<B: Backend> CausalLoraTrainer<B> {
             )));
         }
 
-        let dev = self.model.dev.as_ref();
-        let cfg = &self.model.config;
-        let num_layers = cfg.num_hidden_layers;
+        let num_layers = self.model.config.num_hidden_layers;
         let min_lora_layer = self
             .layers
             .iter()
             .position(|ll| ll.iter().next().is_some())
             .unwrap_or(num_layers);
 
-        self.rope.ensure_capacity(dev, cfg, max_seq_len)?;
-        self.scratch
-            .ensure_capacity(dev, cfg, self.config.rank, total_s)?;
+        self.ensure_step_capacity(max_seq_len, total_s)?;
 
         let mut ids_i32 = Vec::with_capacity(total_s);
         let mut pos_ids = Vec::with_capacity(total_s);
@@ -515,13 +607,21 @@ impl<B: Backend> CausalLoraTrainer<B> {
             pos_ids.extend(0..ex.seq_len() as u32);
             targets.extend_from_slice(&ex.targets);
         }
-        let ids_buf = dev.device_buffer_from_slice(&ids_i32)?;
-        let pos_buf = dev.device_buffer_from_slice(&pos_ids)?;
-        let tgt_buf = dev.device_buffer_from_slice(&targets)?;
-        let wt_buf = dev.device_buffer_from_slice(row_weights)?;
+        write_packed_inputs_dev(
+            self.model.dev.as_ref(),
+            &mut self.scratch.input_ids_dev,
+            &mut self.scratch.pos_ids_dev,
+            &mut self.scratch.targets_dev,
+            &mut self.scratch.row_weights_dev,
+            &ids_i32,
+            &pos_ids,
+            &targets,
+            row_weights,
+        )?;
 
         let neftune_buf =
             if self.config.neftune_noise_alpha > 0.0 && mode == ReadoutLossMode::CrossEntropy {
+                let cfg = &self.model.config;
                 let avg_len = (total_s as f64) / (examples.len().max(1) as f64);
                 #[allow(clippy::cast_possible_truncation)]
                 let mag = self.config.neftune_noise_alpha
@@ -539,100 +639,97 @@ impl<B: Backend> CausalLoraTrainer<B> {
                     let u = (nrng.next_f64() * 2.0 - 1.0) as f32;
                     noise.push(bf16::from_f32(u));
                 }
-                Some((dev.device_buffer_from_slice(&noise)?, mag))
+                Some((self.model.dev.device_buffer_from_slice(&noise)?, mag))
             } else {
                 None
             };
 
-        let mut batch = dev.begin_batch()?;
-
-        // 1. Full L-layer packed forward saving ONLY `layer_inputs[l]` checkpoints
-        self.encode_full_forward(
-            &mut batch,
-            ids_buf.view(),
-            pos_buf.view(),
-            &segs,
-            total_s,
-            true,
-            neftune_buf.as_ref().map(|(b, m)| (b.view(), *m)),
-        )?;
-
-        // 2. Apple CCE chunked LM-head loss + exact `d_final[total_s, D]` in 1.00 MiB scratch
-        let cce_params = CceParams {
-            seq_len: total_s,
-            vocab: cfg.vocab_size,
-            hidden_dim: cfg.hidden_size,
-            mode,
-            softcap: cfg.final_logit_softcapping.unwrap_or(0.0),
-            temperature: 1.0,
+        let graph_key = StepGraphKey {
+            seg_lens: segs.iter().map(|s| s.len).collect(),
+            mode: mode as u8,
+            log_z_bits: 0,
         };
-        self.model.ops.chunked_ce_bwd_bf16(
-            &mut batch,
-            &self.scratch.final_hidden,
-            self.model.lm_head_weight(),
-            &tgt_buf,
-            &wt_buf,
-            &self.scratch.d_final,
-            None,
-            &self.scratch.loss_host,
-            &self.scratch.logprob_host,
-            &self.cce_scratch,
-            &cce_params,
-        )?;
+        let allow_capture = neftune_buf.is_none();
+        let mut cache = self.step_graphs.take();
+        let exec_res = {
+            let cfg = &self.model.config;
+            let cce_params = CceParams {
+                seq_len: total_s,
+                vocab: cfg.vocab_size,
+                hidden_dim: cfg.hidden_size,
+                mode,
+                softcap: cfg.final_logit_softcapping.unwrap_or(0.0),
+                temperature: 1.0,
+            };
+            let encode = |batch: &mut B::Batch| -> Result<()> {
+                let ids_v = self.scratch.input_ids_dev.view();
+                let pos_v = self.scratch.pos_ids_dev.view();
+                self.encode_full_forward(
+                    batch,
+                    ids_v,
+                    B::reborrow(pos_v),
+                    &segs,
+                    total_s,
+                    true,
+                    neftune_buf.as_ref().map(|(b, m)| (b.view(), *m)),
+                )?;
+                self.model.ops.chunked_ce_bwd_bf16(
+                    batch,
+                    &self.scratch.final_hidden,
+                    self.model.lm_head_weight(),
+                    &self.scratch.targets_dev,
+                    &self.scratch.row_weights_dev,
+                    &self.scratch.d_final,
+                    None,
+                    &self.scratch.loss_host,
+                    &self.scratch.logprob_host,
+                    &self.cce_scratch,
+                    &cce_params,
+                )?;
+                self.model.ops.rmsnorm_bwd_bf16(
+                    batch,
+                    self.scratch.pre_final_hidden.view(),
+                    self.model.final_norm.view(),
+                    self.scratch.d_final.view(),
+                    self.scratch.dh.view(),
+                    total_s,
+                    cfg.hidden_size,
+                    true,
+                    cfg.rms_norm_eps,
+                    0.0,
+                )?;
+                batch.barrier()?;
+                for l in (min_lora_layer..num_layers).rev() {
+                    self.encode_layer_backward(
+                        batch,
+                        l,
+                        B::reborrow(pos_v),
+                        &segs,
+                        total_s,
+                        l > min_lora_layer,
+                    )?;
+                }
+                Ok(())
+            };
+            if let Some(ref mut sg) = cache {
+                sg.execute(graph_key, allow_capture, readback_metrics, encode)
+            } else {
+                let mut batch = self.model.dev.begin_batch()?;
+                encode(&mut batch)?;
+                batch.commit_and_wait()?;
+                Ok(false)
+            }
+        };
+        self.step_graphs = cache;
+        let _replayed = exec_res?;
 
-        // 3. Final RMSNorm backward -> `dh[total_s, D]`
-        self.model.ops.rmsnorm_bwd_bf16(
-            &mut batch,
-            self.scratch.pre_final_hidden.view(),
-            self.model.final_norm.view(),
-            self.scratch.d_final.view(),
-            self.scratch.dh.view(),
-            total_s,
-            cfg.hidden_size,
-            true,
-            cfg.rms_norm_eps,
-            0.0,
-        )?;
-        batch.barrier()?;
-
-        // 4. Reverse layer sweep with per-layer activation recomputation
-        for l in (min_lora_layer..num_layers).rev() {
-            self.encode_layer_backward(
-                &mut batch,
-                l,
-                pos_buf.view(),
-                &segs,
-                total_s,
-                l > min_lora_layer,
-            )?;
+        if !readback_metrics {
+            return Ok(Vec::new());
         }
-
-        batch.commit_and_wait()?;
 
         let losses = read_f32_host::<B>(&self.scratch.loss_host, total_s)?;
         let logprobs = read_f32_host::<B>(&self.scratch.logprob_host, total_s)?;
-        let mut out = Vec::with_capacity(examples.len());
-        for (&ex, seg) in examples.iter().zip(&segs) {
-            let ls_slice = &losses[seg.offset..seg.offset + seg.len];
-            let lp_slice = &logprobs[seg.offset..seg.offset + seg.len];
-            let mut total_loss = 0.0_f64;
-            let mut nll_sum = 0.0_f64;
-            let mut sup = 0_usize;
-            for ((&t, &ls), &lp) in ex.targets.iter().zip(ls_slice).zip(lp_slice) {
-                if t != CCE_IGNORE_INDEX {
-                    total_loss += f64::from(ls);
-                    nll_sum -= f64::from(lp);
-                    sup += 1;
-                }
-            }
-            out.push(CausalStepStats {
-                total_loss,
-                mean_nll: nll_sum / (sup.max(1) as f64),
-                supervised_tokens: sup,
-                logprobs: lp_slice.to_vec(),
-            });
-        }
-        Ok(out)
+        Ok(collect_step_stats(examples, &segs, &losses, &logprobs))
     }
 
     /// Computes global L2 gradient norm, applies gradient clipping, and runs fused FP32 or 8-bit
@@ -677,7 +774,10 @@ impl<B: Backend> CausalLoraTrainer<B> {
             };
 
         // 2. Step AdamW (FP32 or 8-bit block-quantized) with LoRA+ B learning-rate multiplier
-        self.step += 1;
+        let next_step = self.read_device_step()? + 1;
+        self.write_device_step(next_step)?;
+        let dev = self.model.dev.as_ref();
+        let ops = &self.model.ops;
         let step_i32 = i32::try_from(self.step).unwrap_or(i32::MAX);
         let bc1 = 1.0 - self.config.beta1.powi(step_i32);
         let bc2 = 1.0 - self.config.beta2.powi(step_i32);
@@ -814,6 +914,149 @@ impl<B: Backend> CausalLoraTrainer<B> {
             .iter()
             .map(|&b| f32::from_le_bytes(b))
             .collect())
+    }
+}
+
+impl<B: Backend + TrainBackend> CausalLoraTrainer<B> {
+    /// Zero-sync LoRA/QLoRA optimizer step using a lazily cached [`SharedOptimFusedOps`] instance
+    /// (`clade:DES-569`: zero D2H host syncs, single global barrier across all LoRA adapters).
+    ///
+    /// # Errors
+    /// Propagates GPU execution errors.
+    pub fn optim_step_zero_sync_auto(&mut self, lr: f32) -> Result<u64> {
+        if self.optim_ops.is_none() {
+            let ops = self.model.dev.load_optim_fused_ops()?;
+            self.optim_ops = Some(ops);
+        }
+        let ops = self
+            .optim_ops
+            .take()
+            .ok_or_else(|| LmTrainError::Config("optim_ops uninitialized".to_owned()))?;
+        let res = self.optim_step_zero_sync(&ops, lr);
+        self.optim_ops = Some(ops);
+        res
+    }
+
+    /// Zero-sync device-side gradient norm/clipping + guarded FP32/Q8 AdamW + LoRA+ + BF16 sync
+    /// + gradient zeroing in ONE command batch (`clade:DES-569`).
+    ///
+    /// # Errors
+    /// Propagates GPU execution errors.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn optim_step_zero_sync(
+        &mut self,
+        optim_ops: &SharedOptimFusedOps<B>,
+        lr: f32,
+    ) -> Result<u64> {
+        let dev = self.model.dev.as_ref();
+        let ops = &self.model.ops;
+        let lr_b = lr * self.config.lora_plus_b_lr_ratio;
+
+        let mut batch = dev.begin_batch()?;
+        ops.zero_u32(&mut batch, self.scratch.opt_stats_dev.view(), 2)?;
+        batch.barrier()?;
+
+        for p in self.layers.iter().flat_map(LayerLora::iter) {
+            optim_ops.grad_norm_sq_and_inf_f32(
+                &mut batch,
+                p.a_grad.view(),
+                self.scratch.opt_stats_dev.view(),
+                p.rank * p.in_dim,
+            )?;
+            optim_ops.grad_norm_sq_and_inf_f32(
+                &mut batch,
+                p.b_grad.view(),
+                self.scratch.opt_stats_dev.view(),
+                p.out_dim * p.rank,
+            )?;
+        }
+        batch.barrier()?;
+
+        let max_norm = if self.config.grad_clip_norm > 0.0 {
+            self.config.grad_clip_norm
+        } else {
+            -1.0
+        };
+        optim_ops.finalize_clip_and_guard_f32(
+            &mut batch,
+            self.scratch.opt_stats_dev.view(),
+            self.scratch.opt_ctrl_dev.view(),
+            max_norm,
+            1.0,
+            1e-6,
+        )?;
+        batch.barrier()?;
+        optim_ops.advance_adamw_step_guarded_f32(
+            &mut batch,
+            self.scratch.opt_ctrl_dev.view(),
+            self.scratch.opt_step_dev.view(),
+            self.config.beta1,
+            self.config.beta2,
+        )?;
+        batch.barrier()?;
+
+        // Pass 1: all guarded AdamW updates run concurrently.
+        for p in self.layers.iter().flat_map(LayerLora::iter) {
+            for (param_f32, grad_f32, opt, count, cur_lr) in [
+                (&p.a_f32, &p.a_grad, &p.a_opt, p.rank * p.in_dim, lr),
+                (&p.b_f32, &p.b_grad, &p.b_opt, p.out_dim * p.rank, lr_b),
+            ] {
+                let params = OptimAdamWGuardedParams {
+                    count: count as u32,
+                    lr: cur_lr,
+                    beta1: self.config.beta1,
+                    beta2: self.config.beta2,
+                    eps: self.config.eps,
+                    weight_decay: self.config.weight_decay,
+                    bc1_inv: 1.0,
+                    bc2_inv: 1.0,
+                    use_ctrl: 2,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                };
+                match opt {
+                    AdamState::Fp32 { m, v } => optim_ops.adamw_fp32_guarded_f32(
+                        &mut batch,
+                        param_f32.view(),
+                        grad_f32.view(),
+                        m.view(),
+                        v.view(),
+                        self.scratch.opt_ctrl_dev.view(),
+                        &params,
+                    )?,
+                    AdamState::Q8 {
+                        m_q8,
+                        m_abs,
+                        v_q8,
+                        v_abs,
+                    } => optim_ops.adamw_q8_guarded_f32(
+                        &mut batch,
+                        param_f32.view(),
+                        grad_f32.view(),
+                        m_q8.view(),
+                        m_abs.view(),
+                        v_q8.view(),
+                        v_abs.view(),
+                        self.scratch.opt_ctrl_dev.view(),
+                        &params,
+                    )?,
+                }
+            }
+        }
+        // Single global barrier before BF16 weight sync and gradient zeroing.
+        batch.barrier()?;
+        for p in self.layers.iter().flat_map(LayerLora::iter) {
+            let a_n = p.rank * p.in_dim;
+            let b_n = p.out_dim * p.rank;
+            ops.f32_to_bf16(&mut batch, p.a_f32.view(), p.a_bf16.view(), a_n)?;
+            ops.f32_to_bf16(&mut batch, p.b_f32.view(), p.b_bf16.view(), b_n)?;
+            ops.zero_u32(&mut batch, p.a_grad.view(), a_n)?;
+            ops.zero_u32(&mut batch, p.b_grad.view(), b_n)?;
+        }
+        batch.commit_and_wait()?;
+        self.step += 1;
+        Ok(self.step)
     }
 }
 

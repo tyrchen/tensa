@@ -543,12 +543,13 @@ impl<B: Backend> RopeCache<B> {
         dev: &B,
         cfg: &CausalLmConfig,
         needed: usize,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if needed > self.max_seq {
             let next = needed.next_power_of_two().max(512);
             *self = Self::build(dev, cfg, next)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -608,11 +609,20 @@ pub(crate) struct TrainScratch<B: Backend> {
     pub(crate) lora_u: B::Buffer,
     pub(super) lora_du: B::Buffer,
     pub(crate) lora_delta: B::Buffer,
+    // Pre-allocated device input buffers (`max_seq * 4 B` each) for zero-alloc step graph replay
+    pub(super) input_ids_dev: B::Buffer,
+    pub(super) pos_ids_dev: B::Buffer,
+    pub(super) targets_dev: B::Buffer,
+    pub(super) row_weights_dev: B::Buffer,
     // Per-token loss & logprob host-readable buffers
     pub(super) loss_host: B::Buffer,
     pub(super) logprob_host: B::Buffer,
     // Global grad norm partial accumulator
     pub(super) norm_partial: B::Buffer,
+    // Device-resident control/stats/step buffers for zero-sync guarded AdamW (`clade:DES-569`)
+    pub(super) opt_stats_dev: B::Buffer,
+    pub(super) opt_ctrl_dev: B::Buffer,
+    pub(super) opt_step_dev: B::Buffer,
 }
 
 impl<B: Backend> TrainScratch<B> {
@@ -633,6 +643,11 @@ impl<B: Backend> TrainScratch<B> {
         for _ in 0..cfg.num_hidden_layers {
             layer_inputs.push(dev.alloc_buffer(s * d * 2, Placement::Device)?);
         }
+        let input_placement = if dev.supports_whole_step_graph() {
+            Placement::Device
+        } else {
+            Placement::Host
+        };
         Ok(Self {
             max_seq: s,
             layer_inputs,
@@ -677,12 +692,19 @@ impl<B: Backend> TrainScratch<B> {
             lora_u: dev.alloc_buffer(s * rank * 2, Placement::Device)?,
             lora_du: dev.alloc_buffer(s * rank * 2, Placement::Device)?,
             lora_delta: dev.alloc_buffer(s * max_proj * 2, Placement::Device)?,
+            input_ids_dev: dev.alloc_buffer(s * 4, input_placement)?,
+            pos_ids_dev: dev.alloc_buffer(s * 4, input_placement)?,
+            targets_dev: dev.alloc_buffer(s * 4, input_placement)?,
+            row_weights_dev: dev.alloc_buffer(s * 4, input_placement)?,
             loss_host: dev.alloc_buffer(s * 4, Placement::Host)?,
             logprob_host: dev.alloc_buffer(s * 4, Placement::Host)?,
             norm_partial: dev.alloc_buffer(
                 (cfg.num_hidden_layers * 14 * 64).max(4096) * 4,
                 Placement::Host,
             )?,
+            opt_stats_dev: dev.alloc_zeroed_buffer(8, Placement::Device)?,
+            opt_ctrl_dev: dev.alloc_zeroed_buffer(16, Placement::Device)?,
+            opt_step_dev: dev.alloc_zeroed_buffer(4, Placement::Device)?,
         })
     }
 
@@ -692,12 +714,15 @@ impl<B: Backend> TrainScratch<B> {
         cfg: &CausalLmConfig,
         rank: usize,
         needed: usize,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if needed > self.max_seq {
             let next = needed.next_power_of_two().max(64);
-            *self = Self::allocate(dev, cfg, rank, next)?;
+            let mut next_scratch = Self::allocate(dev, cfg, rank, next)?;
+            std::mem::swap(&mut self.opt_step_dev, &mut next_scratch.opt_step_dev);
+            *self = next_scratch;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) fn memory_bytes(&self) -> usize {
@@ -743,9 +768,16 @@ impl<B: Backend> TrainScratch<B> {
             + self.lora_u.len_bytes()
             + self.lora_du.len_bytes()
             + self.lora_delta.len_bytes()
+            + self.input_ids_dev.len_bytes()
+            + self.pos_ids_dev.len_bytes()
+            + self.targets_dev.len_bytes()
+            + self.row_weights_dev.len_bytes()
             + self.loss_host.len_bytes()
             + self.logprob_host.len_bytes()
             + self.norm_partial.len_bytes()
+            + self.opt_stats_dev.len_bytes()
+            + self.opt_ctrl_dev.len_bytes()
+            + self.opt_step_dev.len_bytes()
     }
 }
 

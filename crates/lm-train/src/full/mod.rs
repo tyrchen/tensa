@@ -19,7 +19,7 @@ mod multimodal;
 mod qat;
 mod state;
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 pub use block_quant::{
     BlockPrecisionMode, BlockQuantStats, MXFP8_BLOCK_SIZE, NVFP4_BLOCK_SIZE,
@@ -42,6 +42,7 @@ use crate::{
     error::{LmTrainError, Result},
     lora::{AdamState, OptimStepStats, RopeCache, read_f32_host},
     model::{CausalLmModel, LinearWeight},
+    step_graph::{StepGraphCache, StepGraphStats},
 };
 
 /// Full-parameter Causal LM trainer supporting SFT, batched linear RL/preference objectives,
@@ -61,6 +62,7 @@ pub struct CausalFullTrainer<B: Backend> {
     pub(in crate::full) optim_ops: Option<SharedOptimFusedOps<B>>,
     pub(in crate::full) qat_ops: Option<SharedQatOps<B>>,
     pub(in crate::full) distill_ops: Option<SharedDistillOps<B>>,
+    pub(in crate::full) step_graphs: Option<StepGraphCache<B>>,
     pub(in crate::full) max_norm_blocks: usize,
     pub(in crate::full) step: u64,
 }
@@ -364,6 +366,7 @@ impl<B: Backend> CausalFullTrainer<B> {
         };
         let distill_scratch = DistillScratch::for_cce(dev, &cce_scratch)?;
 
+        let step_graphs = Some(StepGraphCache::new(Arc::clone(&model.dev)));
         Ok(Self {
             model,
             config,
@@ -378,9 +381,49 @@ impl<B: Backend> CausalFullTrainer<B> {
             optim_ops: None,
             qat_ops: None,
             distill_ops: None,
+            step_graphs,
             max_norm_blocks,
             step: 0,
         })
+    }
+
+    /// Whole-step CUDA Graph capture/replay telemetry (`clade:DES-569`).
+    #[must_use]
+    pub fn step_graph_stats(&self) -> StepGraphStats {
+        self.step_graphs
+            .as_ref()
+            .map(StepGraphCache::stats)
+            .unwrap_or_default()
+    }
+
+    pub(in crate::full) fn invalidate_step_graphs(&mut self) {
+        if let Some(ref mut sg) = self.step_graphs {
+            sg.invalidate_all();
+        }
+    }
+
+    /// Grows RoPE and scratch workspaces as needed, invalidating cached whole-step CUDA Graphs
+    /// immediately after each reallocation so a partial OOM can never leave dangling pointers.
+    pub(in crate::full) fn ensure_step_capacity(
+        &mut self,
+        max_seq_len: usize,
+        total_s: usize,
+    ) -> Result<()> {
+        if self
+            .rope
+            .ensure_capacity(self.model.dev.as_ref(), &self.model.config, max_seq_len)?
+        {
+            self.invalidate_step_graphs();
+        }
+        if self.scratch.ensure_capacity(
+            self.model.dev.as_ref(),
+            &self.model.config,
+            total_s,
+            self.max_norm_blocks,
+        )? {
+            self.invalidate_step_graphs();
+        }
+        Ok(())
     }
 
     /// Borrowed reference to the underlying model.
@@ -879,7 +922,8 @@ impl<B: Backend + TrainBackend> CausalFullTrainer<B> {
         )?;
         batch.barrier()?;
 
-        self.visit_params(|p, bf16_buf| {
+        // Pass 1: all guarded AdamW updates run concurrently without per-tensor barriers.
+        self.visit_params(|p, _| {
             if err.is_some() || p.frozen {
                 return;
             }
@@ -926,10 +970,15 @@ impl<B: Backend + TrainBackend> CausalFullTrainer<B> {
             };
             if let Err(e) = upd_res {
                 err = Some(e.into());
-                return;
             }
-            if let Err(e) = batch.barrier() {
-                err = Some(e.into());
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
+        // Single global barrier before syncing updated FP32 master weights to BF16 & zeroing grads.
+        batch.barrier()?;
+        self.visit_params(|p, bf16_buf| {
+            if err.is_some() || p.frozen {
                 return;
             }
             if let Err(e) =

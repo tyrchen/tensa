@@ -500,3 +500,73 @@ fn test_wave4_mxfp8_and_nvfp4_full_training_converges_on_cpu() {
         );
     }
 }
+
+#[test]
+fn test_des569_lora_zero_sync_optim_matches_sync_optim_and_step_graphs() {
+    let dev = Arc::new(CpuContext::open().expect("open CPU backend"));
+    let example = CausalExample {
+        input_ids: vec![1, 5, 9, 13, 17, 21, 25, 29],
+        targets: vec![CCE_IGNORE_INDEX, CCE_IGNORE_INDEX, 9, 13, 17, 21, 25, 2],
+    };
+
+    for (optimizer_8bit, grad_clip_norm, tol) in [
+        (false, 0.0_f32, 1e-5_f32),
+        (true, 0.0_f32, 1e-5_f32),
+        (false, 1.0_f32, 5e-4_f32),
+        (true, 1.0_f32, 2e-3_f32),
+    ] {
+        let model_a = build_synthetic_qwen3_cpu(&dev, BaseQuantMode::Bf16, 707);
+        let model_b = build_synthetic_qwen3_cpu(&dev, BaseQuantMode::Bf16, 707);
+        let cfg = CausalLoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            targets: LoraTarget::all(),
+            weight_decay: 0.01,
+            lora_plus_b_lr_ratio: 4.0,
+            grad_clip_norm,
+            optimizer_8bit,
+            seed: 99,
+            cce_chunk_s: 4,
+            cce_chunk_v: 32,
+            ..CausalLoraConfig::default()
+        };
+        let mut sync_tr = CausalLoraTrainer::new(model_a, cfg.clone()).expect("sync trainer");
+        let mut zsync_tr = CausalLoraTrainer::new(model_b, cfg).expect("zero-sync trainer");
+
+        let inv_sup = 1.0 / (example.supervised_tokens() as f32);
+        sync_tr.zero_grad().expect("zero grad");
+        zsync_tr.zero_grad().expect("zero grad");
+        for _ in 0..4 {
+            let _ = sync_tr
+                .forward_backward_sft_batch(&[&example], inv_sup)
+                .expect("sync fwd bwd");
+            let _ = sync_tr.optim_step(5e-3).expect("sync optim");
+
+            zsync_tr
+                .forward_backward_sft_batch_zero_sync(&[&example], inv_sup)
+                .expect("zsync fwd bwd");
+            let _ = zsync_tr
+                .optim_step_zero_sync_auto(5e-3)
+                .expect("zsync optim");
+        }
+        assert_eq!(sync_tr.step(), 4);
+        assert_eq!(zsync_tr.step(), 4);
+        assert!(!zsync_tr.step_graph_stats().enabled);
+
+        let snap_a = sync_tr.snapshot().expect("snap sync");
+        let snap_b = zsync_tr.snapshot().expect("snap zsync");
+        assert_eq!(snap_a.weights.len(), snap_b.weights.len());
+        let mut max_diff = 0.0_f32;
+        for ((ka, (aa, ba)), (kb, (ab, bb))) in snap_a.weights.iter().zip(&snap_b.weights) {
+            assert_eq!(ka, kb);
+            for (&x, &y) in aa.iter().chain(ba.iter()).zip(ab.iter().chain(bb.iter())) {
+                max_diff = max_diff.max((x - y).abs());
+            }
+        }
+        assert!(
+            max_diff < tol,
+            "LoRA zero-sync optim diverged from sync optim (optimizer_8bit={optimizer_8bit}, \
+             clip={grad_clip_norm}): max_diff={max_diff} >= tol={tol}"
+        );
+    }
+}

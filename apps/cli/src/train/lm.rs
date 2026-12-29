@@ -248,6 +248,11 @@ pub(super) fn run_train_sft(args: TrainSftArgs) -> Result<()> {
     let mut early_stopped = false;
     let mut last_eval_step = 0_u64;
     let mut epochs_completed = 0_usize;
+    let mut train_loop_steps = 0_usize;
+    let mut steady_toks = 0_usize;
+    let mut steady_steps = 0_usize;
+    let mut steady_elapsed = std::time::Duration::ZERO;
+    trainer.zero_grad()?;
 
     for epoch in start_epoch..args.epochs {
         let mut ep_rng = SplitMix64::new(args.seed.wrapping_add(epoch as u64 + 1));
@@ -278,11 +283,21 @@ pub(super) fn run_train_sft(args: TrainSftArgs) -> Result<()> {
                 .sum();
             let inv_sup = 1.0_f32 / (total_sup.max(1) as f32);
             let step_idx = usize::try_from(trainer.step()).unwrap_or(usize::MAX);
+            let next_step = trainer.step() + 1;
+            let is_log_step = next_step == 1 || next_step.is_multiple_of(5) || end >= order.len();
             let lr = cosine_lr(step_idx, total_steps, warmup_steps, args.lr);
 
-            let ((step_nll, step_sup, step_toks, opt), used_mb) =
+            let mut attempt = 0_usize;
+            if train_loop_steps == 2 {
+                let _ = backend.synchronize_device();
+            }
+            let t_step = Instant::now();
+            let ((step_nll, step_sup, step_toks, opt_gnorm), used_mb) =
                 run_with_oom_backoff(effective_mb.min(batch_owned.len().max(1)), |mb| {
-                    trainer.zero_grad()?;
+                    if attempt > 0 {
+                        trainer.zero_grad()?;
+                    }
+                    attempt += 1;
                     let mut nll_acc = 0.0_f64;
                     let mut sup_acc = 0_usize;
                     let mut tok_acc = 0_usize;
@@ -296,25 +311,46 @@ pub(super) fn run_train_sft(args: TrainSftArgs) -> Result<()> {
                         for pack in packs {
                             let pack_refs: Vec<&CausalExample> =
                                 pack.iter().filter_map(|&i| batch_owned.get(i)).collect();
-                            let stats = trainer.forward_backward_sft_batch(&pack_refs, inv_sup)?;
-                            for (ex, st) in pack_refs.iter().zip(stats) {
-                                nll_acc += st.mean_nll * (st.supervised_tokens as f64);
-                                sup_acc += st.supervised_tokens;
-                                tok_acc += ex.seq_len();
+                            if is_log_step {
+                                let stats =
+                                    trainer.forward_backward_sft_batch(&pack_refs, inv_sup)?;
+                                for (ex, st) in pack_refs.iter().zip(stats) {
+                                    nll_acc += st.mean_nll * (st.supervised_tokens as f64);
+                                    sup_acc += st.supervised_tokens;
+                                    tok_acc += ex.seq_len();
+                                }
+                            } else {
+                                trainer
+                                    .forward_backward_sft_batch_zero_sync(&pack_refs, inv_sup)?;
+                                for ex in &pack_refs {
+                                    tok_acc += ex.seq_len();
+                                }
                             }
                         }
                     } else {
                         for chunk in batch_refs.chunks(mb) {
-                            let stats = trainer.forward_backward_sft_batch(chunk, inv_sup)?;
-                            for (ex, st) in chunk.iter().zip(stats) {
-                                nll_acc += st.mean_nll * (st.supervised_tokens as f64);
-                                sup_acc += st.supervised_tokens;
-                                tok_acc += ex.seq_len();
+                            if is_log_step {
+                                let stats = trainer.forward_backward_sft_batch(chunk, inv_sup)?;
+                                for (ex, st) in chunk.iter().zip(stats) {
+                                    nll_acc += st.mean_nll * (st.supervised_tokens as f64);
+                                    sup_acc += st.supervised_tokens;
+                                    tok_acc += ex.seq_len();
+                                }
+                            } else {
+                                trainer.forward_backward_sft_batch_zero_sync(chunk, inv_sup)?;
+                                for ex in chunk {
+                                    tok_acc += ex.seq_len();
+                                }
                             }
                         }
                     }
-                    let opt = trainer.optim_step(lr)?;
-                    Ok((nll_acc, sup_acc, tok_acc, opt))
+                    let gnorm = if is_log_step {
+                        Some(trainer.optim_step(lr)?.grad_norm)
+                    } else {
+                        let _ = trainer.optim_step_zero_sync_auto(lr)?;
+                        None
+                    };
+                    Ok((nll_acc, sup_acc, tok_acc, gnorm))
                 })?;
 
             effective_mb = effective_mb.min(used_mb);
@@ -325,31 +361,40 @@ pub(super) fn run_train_sft(args: TrainSftArgs) -> Result<()> {
             let _ = rng.next_u64();
 
             let cur_step = trainer.step();
+            train_loop_steps += 1;
+            if train_loop_steps > 2 {
+                steady_elapsed += t_step.elapsed();
+                steady_toks += step_toks;
+                steady_steps += 1;
+            }
             let elapsed = t_ep.elapsed().as_secs_f64().max(1e-6);
             let mean_nll = ep_nll_sum / (ep_sup_toks.max(1) as f64);
             let tps = ep_total_toks as f64 / elapsed;
-            if initial_train_nll.is_none() {
+            if initial_train_nll.is_none() && step_sup > 0 {
                 initial_train_nll = Some(mean_nll);
             }
-            last_train_nll = mean_nll;
-            if let Some(ref mw) = metrics_writer {
+            if step_sup > 0 {
+                last_train_nll = mean_nll;
+            }
+            if let Some(ref mw) = metrics_writer
+                && is_log_step
+            {
                 let mut rec = MetricRecord::new(cur_step, epoch + 1, "train");
                 rec.nll = Some(mean_nll);
-                rec.lr = Some(opt.lr);
-                rec.grad_norm = Some(f64::from(opt.grad_norm));
+                rec.lr = Some(lr);
+                rec.grad_norm = opt_gnorm.map(f64::from);
                 rec.tok_per_sec = Some(tps);
                 let _ = mw.append(&rec);
             }
-            if cur_step == 1 || cur_step.is_multiple_of(5) || cursor >= order.len() {
+            if is_log_step {
                 writeln!(
                     out,
-                    "  [epoch {}/{} step {cur_step}] lr={:.2e} nll={mean_nll:.4} ppl={:.2} \
+                    "  [epoch {}/{} step {cur_step}] lr={lr:.2e} nll={mean_nll:.4} ppl={:.2} \
                      gnorm={:.3} | {tps:.0} tok/s | gpu={:.2} GiB",
                     epoch + 1,
                     args.epochs,
-                    opt.lr,
                     mean_nll.exp(),
-                    opt.grad_norm,
+                    opt_gnorm.unwrap_or(0.0),
                     backend.current_allocated_bytes() as f64 / GIB_F64,
                 )?;
                 out.flush()?;
@@ -500,6 +545,22 @@ pub(super) fn run_train_sft(args: TrainSftArgs) -> Result<()> {
         "final_train_nll": last_train_nll,
         "elapsed_secs": elapsed_s,
     }));
+    let sg = trainer.step_graph_stats();
+    if steady_steps > 0 && steady_toks > 0 {
+        let ss_sec = steady_elapsed.as_secs_f64().max(1e-6);
+        writeln!(
+            out,
+            "  steady-state: {:.1} tok/s ({steady_toks} tok / {steady_steps} steps in \
+             {ss_sec:.2}s, {:.1} ms/step) | cuda_graph(enabled={}, captures={}, hits={}, \
+             fallbacks={})",
+            steady_toks as f64 / ss_sec,
+            ss_sec * 1e3 / (steady_steps as f64),
+            sg.enabled,
+            sg.captures,
+            sg.hits,
+            sg.fallbacks,
+        )?;
+    }
     writeln!(
         out,
         "\nExported Causal LM PEFT adapter to `{}` in {elapsed_s:.2}s total.",
@@ -690,6 +751,10 @@ pub(super) fn run_train_full_with_overrides(
 
     // Prime cached ops once outside SyncAuditGuard so lazy kernel loads never confuse audit.
     trainer.zero_grad()?;
+    let mut steady_toks = 0_usize;
+    let mut steady_steps = 0_usize;
+    let mut steady_elapsed = std::time::Duration::ZERO;
+    let mut train_loop_steps = 0_usize;
     for epoch in start_epoch..args.epochs {
         rng.shuffle(&mut indices);
         let skip = if epoch == start_epoch {
@@ -706,8 +771,13 @@ pub(super) fn run_train_full_with_overrides(
             .chunks(args.batch)
         {
             let batch_ex: Vec<&CausalExample> = chunk.iter().map(|&idx| &examples[idx]).collect();
+            let batch_toks: usize = batch_ex.iter().map(|e| e.seq_len()).sum();
             let lr = cosine_lr(trainer.step() as usize, total_steps, warmup_steps, args.lr);
             let is_epoch_last = cursor + chunk.len() >= examples.len();
+            if train_loop_steps == 2 {
+                let _ = backend.synchronize_device();
+            }
+            let t_step = Instant::now();
             if args.sync_audit && !is_epoch_last {
                 // Strictly zero-D2H-sync training step inside tightly scoped SyncAuditGuard.
                 let audit = tensa_core::SyncAuditGuard::enter(tensa_core::SyncAuditMode::Error);
@@ -742,6 +812,12 @@ pub(super) fn run_train_full_with_overrides(
                 trainer.forward_backward_sft_batch_zero_sync(&batch_ex, 1.0)?;
                 trainer.optim_step_zero_sync_auto(lr)?;
             }
+            train_loop_steps += 1;
+            if train_loop_steps > 2 {
+                steady_elapsed += t_step.elapsed();
+                steady_toks += batch_toks;
+                steady_steps += 1;
+            }
             cursor += chunk.len();
             if args.save_every > 0
                 && trainer.step() % args.save_every == 0
@@ -761,6 +837,22 @@ pub(super) fn run_train_full_with_overrides(
         if let Some(dir) = ckpt_dir {
             trainer.save_state(dir, epoch + 1, 0, rng.state())?;
         }
+    }
+    let sg = trainer.step_graph_stats();
+    if steady_steps > 0 && steady_toks > 0 {
+        let ss_sec = steady_elapsed.as_secs_f64().max(1e-6);
+        writeln!(
+            out,
+            "  steady-state: {:.1} tok/s ({steady_toks} tok / {steady_steps} steps in \
+             {ss_sec:.2}s, {:.1} ms/step) | cuda_graph(enabled={}, captures={}, hits={}, \
+             fallbacks={})",
+            steady_toks as f64 / ss_sec,
+            ss_sec * 1e3 / (steady_steps as f64),
+            sg.enabled,
+            sg.captures,
+            sg.hits,
+            sg.fallbacks,
+        )?;
     }
 
     if args.export_quantized {

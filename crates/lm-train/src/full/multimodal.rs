@@ -96,11 +96,9 @@ impl<B: Backend> CausalFullTrainer<B> {
             )));
         }
 
+        self.ensure_step_capacity(s, s)?;
         let dev = self.model.dev.as_ref();
         let cfg = &self.model.config;
-        self.rope.ensure_capacity(dev, cfg, s)?;
-        self.scratch
-            .ensure_capacity(dev, cfg, s, self.max_norm_blocks)?;
 
         let sup_count = ex
             .targets

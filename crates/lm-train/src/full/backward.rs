@@ -13,6 +13,7 @@ use crate::{
     lora::{
         CausalForwardOutput, CausalStepStats, PackedSeq, read_f32_host, validate_causal_example,
     },
+    step_graph::{StepGraphKey, collect_step_stats, write_packed_inputs_dev},
 };
 
 impl<B: Backend> CausalFullTrainer<B> {
@@ -25,23 +26,32 @@ impl<B: Backend> CausalFullTrainer<B> {
     pub fn forward_logprobs(&mut self, ex: &CausalExample) -> Result<CausalForwardOutput> {
         validate_causal_example(ex)?;
         let s = ex.seq_len();
+        self.ensure_step_capacity(s, s)?;
         let dev = self.model.dev.as_ref();
         let cfg = &self.model.config;
-        self.rope.ensure_capacity(dev, cfg, s)?;
-        self.scratch
-            .ensure_capacity(dev, cfg, s, self.max_norm_blocks)?;
-
         let ids_i32: Vec<i32> = ex.input_ids.iter().map(|&id| id as i32).collect();
         let pos_ids: Vec<u32> = (0..s as u32).collect();
-        let ids_buf = dev.device_buffer_from_slice(&ids_i32)?;
-        let pos_buf = dev.device_buffer_from_slice(&pos_ids)?;
-        let tgt_buf = dev.device_buffer_from_slice(&ex.targets)?;
         let ones = vec![1.0_f32; s];
-        let wt_buf = dev.device_buffer_from_slice(&ones)?;
+        write_packed_inputs_dev(
+            dev,
+            &mut self.scratch.input_ids_dev,
+            &mut self.scratch.pos_ids_dev,
+            &mut self.scratch.targets_dev,
+            &mut self.scratch.row_weights_dev,
+            &ids_i32,
+            &pos_ids,
+            &ex.targets,
+            &ones,
+        )?;
         let segs = [PackedSeq { offset: 0, len: s }];
-
         let mut batch = dev.begin_batch()?;
-        self.encode_full_forward(&mut batch, ids_buf.view(), pos_buf.view(), &segs, s)?;
+        self.encode_full_forward(
+            &mut batch,
+            self.scratch.input_ids_dev.view(),
+            self.scratch.pos_ids_dev.view(),
+            &segs,
+            s,
+        )?;
         let cce_params = CceParams {
             seq_len: s,
             vocab: cfg.vocab_size,
@@ -54,8 +64,8 @@ impl<B: Backend> CausalFullTrainer<B> {
             &mut batch,
             &self.scratch.final_hidden,
             self.model.lm_head_weight(),
-            &tgt_buf,
-            &wt_buf,
+            &self.scratch.targets_dev,
+            &self.scratch.row_weights_dev,
             &self.scratch.loss_host,
             &self.scratch.logprob_host,
             &self.cce_scratch,
@@ -95,46 +105,42 @@ impl<B: Backend> CausalFullTrainer<B> {
         Ok(res.remove(0))
     }
 
+    #[allow(clippy::cast_precision_loss)]
+    fn build_sft_row_weights(examples: &[&CausalExample], loss_scale: f32) -> Result<Vec<f32>> {
+        if examples.is_empty() {
+            return Err(LmTrainError::InvalidInput(
+                "forward_backward_sft_batch requires at least one example".to_owned(),
+            ));
+        }
+        let total_sup: usize = examples
+            .iter()
+            .flat_map(|ex| ex.targets.iter())
+            .filter(|&&t| t != CCE_IGNORE_INDEX)
+            .count();
+        let w = if total_sup > 0 {
+            loss_scale / (total_sup as f32)
+        } else {
+            0.0
+        };
+        Ok(examples
+            .iter()
+            .flat_map(|ex| ex.targets.iter())
+            .map(|&t| if t == CCE_IGNORE_INDEX { 0.0 } else { w })
+            .collect())
+    }
+
     /// Runs packed varlen full-parameter Causal SFT forward + backward over `examples` in ONE
     /// command batch.
     ///
     /// # Errors
     ///
     /// Propagates validation or GPU execution errors.
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn forward_backward_sft_batch(
         &mut self,
         examples: &[&CausalExample],
         loss_scale: f32,
     ) -> Result<Vec<CausalStepStats>> {
-        if examples.is_empty() {
-            return Err(LmTrainError::InvalidInput(
-                "forward_backward_sft_batch requires at least one example".to_owned(),
-            ));
-        }
-        let mut total_sup = 0_usize;
-        for &ex in examples {
-            total_sup += ex
-                .targets
-                .iter()
-                .filter(|&&t| t != CCE_IGNORE_INDEX)
-                .count();
-        }
-        let token_weight = if total_sup > 0 {
-            loss_scale / (total_sup as f32)
-        } else {
-            0.0
-        };
-        let mut row_weights = Vec::new();
-        for &ex in examples {
-            for &t in &ex.targets {
-                row_weights.push(if t == CCE_IGNORE_INDEX {
-                    0.0
-                } else {
-                    token_weight
-                });
-            }
-        }
+        let row_weights = Self::build_sft_row_weights(examples, loss_scale)?;
         self.forward_backward_packed(examples, &row_weights, ReadoutLossMode::CrossEntropy, true)
     }
 
@@ -144,40 +150,12 @@ impl<B: Backend> CausalFullTrainer<B> {
     /// # Errors
     ///
     /// Propagates validation or GPU execution errors.
-    #[allow(clippy::cast_precision_loss)]
     pub fn forward_backward_sft_batch_zero_sync(
         &mut self,
         examples: &[&CausalExample],
         loss_scale: f32,
     ) -> Result<()> {
-        if examples.is_empty() {
-            return Err(LmTrainError::InvalidInput(
-                "forward_backward_sft_batch_zero_sync requires at least one example".to_owned(),
-            ));
-        }
-        let mut total_sup = 0_usize;
-        for &ex in examples {
-            total_sup += ex
-                .targets
-                .iter()
-                .filter(|&&t| t != CCE_IGNORE_INDEX)
-                .count();
-        }
-        let token_weight = if total_sup > 0 {
-            loss_scale / (total_sup as f32)
-        } else {
-            0.0
-        };
-        let mut row_weights = Vec::new();
-        for &ex in examples {
-            for &t in &ex.targets {
-                row_weights.push(if t == CCE_IGNORE_INDEX {
-                    0.0
-                } else {
-                    token_weight
-                });
-            }
-        }
+        let row_weights = Self::build_sft_row_weights(examples, loss_scale)?;
         let _ = self.forward_backward_packed(
             examples,
             &row_weights,
@@ -269,13 +247,7 @@ impl<B: Backend> CausalFullTrainer<B> {
             )));
         }
 
-        let dev = self.model.dev.as_ref();
-        let cfg = &self.model.config;
-        let d = cfg.hidden_size;
-
-        self.rope.ensure_capacity(dev, cfg, max_seq_len)?;
-        self.scratch
-            .ensure_capacity(dev, cfg, total_s, self.max_norm_blocks)?;
+        self.ensure_step_capacity(max_seq_len, total_s)?;
 
         let mut ids_i32 = Vec::with_capacity(total_s);
         let mut pos_ids = Vec::with_capacity(total_s);
@@ -285,62 +257,84 @@ impl<B: Backend> CausalFullTrainer<B> {
             pos_ids.extend(0..ex.seq_len() as u32);
             targets.extend_from_slice(&ex.targets);
         }
-        let ids_buf = dev.device_buffer_from_slice(&ids_i32)?;
-        let pos_buf = dev.device_buffer_from_slice(&pos_ids)?;
-        let tgt_buf = dev.device_buffer_from_slice(&targets)?;
-        let wt_buf = dev.device_buffer_from_slice(row_weights)?;
+        write_packed_inputs_dev(
+            self.model.dev.as_ref(),
+            &mut self.scratch.input_ids_dev,
+            &mut self.scratch.pos_ids_dev,
+            &mut self.scratch.targets_dev,
+            &mut self.scratch.row_weights_dev,
+            &ids_i32,
+            &pos_ids,
+            &targets,
+            row_weights,
+        )?;
 
-        let mut batch = dev.begin_batch()?;
-
-        // 1. Full L-layer packed forward saving ONLY `layer_inputs[l]` checkpoints
-        self.encode_full_forward(&mut batch, ids_buf.view(), pos_buf.view(), &segs, total_s)?;
-
-        // 2. Apple CCE 1.00 MiB chunked LM-head loss + `d_final` + chunked `d_lm_head_f32`
-        let d_lm_head_opt: Option<&B::Buffer> = match (&self.lm_head, &self.embed) {
-            (Some(head), _) if !head.frozen => Some(&head.grad_f32),
-            (None, Some(emb)) if !emb.frozen => Some(&emb.grad_f32),
-            _ => None,
-        };
-        let cce_params = CceParams {
-            seq_len: total_s,
-            vocab: cfg.vocab_size,
-            hidden_dim: d,
-            mode,
-            softcap: cfg.final_logit_softcapping.unwrap_or(0.0),
-            temperature: 1.0,
-        };
         let log_z_scale = self.config.effective_log_z_scale(
             &targets,
             row_weights,
             matches!(mode, ReadoutLossMode::CrossEntropy),
         );
-        self.model.ops.chunked_ce_bwd_bf16_with_log_z(
-            &mut batch,
-            &self.scratch.final_hidden,
-            self.model.lm_head_weight(),
-            &tgt_buf,
-            &wt_buf,
-            &self.scratch.d_final,
-            d_lm_head_opt,
-            &self.scratch.loss_host,
-            &self.scratch.logprob_host,
-            &self.cce_scratch,
-            &cce_params,
-            true,
-            self.config.log_z_target,
-            log_z_scale,
-        )?;
-
-        // 3. Final RMSNorm + all L decoder layers + embedding backward
-        self.encode_post_readout_backward(
-            &mut batch,
-            ids_buf.view(),
-            pos_buf.view(),
-            &segs,
-            total_s,
-        )?;
-
-        batch.commit_and_wait()?;
+        let graph_key = StepGraphKey {
+            seg_lens: segs.iter().map(|s| s.len).collect(),
+            mode: mode as u8,
+            log_z_bits: log_z_scale.to_bits(),
+        };
+        let mut cache = self.step_graphs.take();
+        let exec_res = {
+            let cfg = &self.model.config;
+            let d = cfg.hidden_size;
+            let d_lm_head_opt: Option<&B::Buffer> = match (&self.lm_head, &self.embed) {
+                (Some(head), _) if !head.frozen => Some(&head.grad_f32),
+                (None, Some(emb)) if !emb.frozen => Some(&emb.grad_f32),
+                _ => None,
+            };
+            let cce_params = CceParams {
+                seq_len: total_s,
+                vocab: cfg.vocab_size,
+                hidden_dim: d,
+                mode,
+                softcap: cfg.final_logit_softcapping.unwrap_or(0.0),
+                temperature: 1.0,
+            };
+            let encode = |batch: &mut B::Batch| -> Result<()> {
+                let ids_v = self.scratch.input_ids_dev.view();
+                let pos_v = self.scratch.pos_ids_dev.view();
+                self.encode_full_forward(
+                    batch,
+                    B::reborrow(ids_v),
+                    B::reborrow(pos_v),
+                    &segs,
+                    total_s,
+                )?;
+                self.model.ops.chunked_ce_bwd_bf16_with_log_z(
+                    batch,
+                    &self.scratch.final_hidden,
+                    self.model.lm_head_weight(),
+                    &self.scratch.targets_dev,
+                    &self.scratch.row_weights_dev,
+                    &self.scratch.d_final,
+                    d_lm_head_opt,
+                    &self.scratch.loss_host,
+                    &self.scratch.logprob_host,
+                    &self.cce_scratch,
+                    &cce_params,
+                    true,
+                    self.config.log_z_target,
+                    log_z_scale,
+                )?;
+                self.encode_post_readout_backward(batch, ids_v, pos_v, &segs, total_s)
+            };
+            if let Some(ref mut sg) = cache {
+                sg.execute(graph_key, true, readback_metrics, encode)
+            } else {
+                let mut batch = self.model.dev.begin_batch()?;
+                encode(&mut batch)?;
+                batch.commit_and_wait()?;
+                Ok(false)
+            }
+        };
+        self.step_graphs = cache;
+        let _replayed = exec_res?;
 
         if !readback_metrics {
             return Ok(Vec::new());
@@ -348,28 +342,7 @@ impl<B: Backend> CausalFullTrainer<B> {
 
         let losses = read_f32_host::<B>(&self.scratch.loss_host, total_s)?;
         let logprobs = read_f32_host::<B>(&self.scratch.logprob_host, total_s)?;
-        let mut out = Vec::with_capacity(examples.len());
-        for (&ex, seg) in examples.iter().zip(&segs) {
-            let ls_slice = &losses[seg.offset..seg.offset + seg.len];
-            let lp_slice = &logprobs[seg.offset..seg.offset + seg.len];
-            let mut total_loss = 0.0_f64;
-            let mut nll_sum = 0.0_f64;
-            let mut sup = 0_usize;
-            for ((&t, &ls), &lp) in ex.targets.iter().zip(ls_slice).zip(lp_slice) {
-                if t != CCE_IGNORE_INDEX {
-                    total_loss += f64::from(ls);
-                    nll_sum -= f64::from(lp);
-                    sup += 1;
-                }
-            }
-            out.push(CausalStepStats {
-                total_loss,
-                mean_nll: nll_sum / (sup.max(1) as f64),
-                supervised_tokens: sup,
-                logprobs: lp_slice.to_vec(),
-            });
-        }
-        Ok(out)
+        Ok(collect_step_stats(examples, &segs, &losses, &logprobs))
     }
 
     pub(in crate::full) fn encode_post_readout_backward(

@@ -622,13 +622,10 @@ impl<B: TrainBackend> CausalFullTrainer<B> {
             )));
         }
 
+        self.ensure_step_capacity(max_seq_len, total_s)?;
         let dev = self.model.dev.as_ref();
         let cfg = &self.model.config;
         let d = cfg.hidden_size;
-
-        self.rope.ensure_capacity(dev, cfg, max_seq_len)?;
-        self.scratch
-            .ensure_capacity(dev, cfg, total_s, self.max_norm_blocks)?;
 
         let mut ids_i32 = Vec::with_capacity(total_s);
         let mut pos_ids = Vec::with_capacity(total_s);

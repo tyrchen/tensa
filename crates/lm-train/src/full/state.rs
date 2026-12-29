@@ -331,6 +331,11 @@ pub(super) struct FullTrainScratch<B: Backend> {
     pub(super) d_k: B::Buffer,
     pub(super) d_x_norm: B::Buffer,
     pub(super) inv_rms: B::Buffer,
+    /// Pre-allocated device input buffers (`max_seq * 4 B` each) for zero-alloc step graph replay.
+    pub(super) input_ids_dev: B::Buffer,
+    pub(super) pos_ids_dev: B::Buffer,
+    pub(super) targets_dev: B::Buffer,
+    pub(super) row_weights_dev: B::Buffer,
     pub(super) loss_host: B::Buffer,
     pub(super) logprob_host: B::Buffer,
     pub(super) norm_partial: B::Buffer,
@@ -361,6 +366,11 @@ impl<B: Backend> FullTrainScratch<B> {
         for _ in 0..cfg.num_hidden_layers {
             layer_inputs.push(dev.alloc_buffer(s * d * 2, Placement::Device)?);
         }
+        let input_placement = if dev.supports_whole_step_graph() {
+            Placement::Device
+        } else {
+            Placement::Host
+        };
         Ok(Self {
             max_seq: s,
             layer_inputs,
@@ -403,6 +413,10 @@ impl<B: Backend> FullTrainScratch<B> {
             d_k: dev.alloc_buffer(s * kv_dim * 2, Placement::Device)?,
             d_x_norm: dev.alloc_buffer(s * d * 2, Placement::Device)?,
             inv_rms: dev.alloc_buffer(max_inv_rms * 4, Placement::Device)?,
+            input_ids_dev: dev.alloc_buffer(s * 4, input_placement)?,
+            pos_ids_dev: dev.alloc_buffer(s * 4, input_placement)?,
+            targets_dev: dev.alloc_buffer(s * 4, input_placement)?,
+            row_weights_dev: dev.alloc_buffer(s * 4, input_placement)?,
             loss_host: dev.alloc_buffer(s * 4, Placement::Host)?,
             logprob_host: dev.alloc_buffer(s * 4, Placement::Host)?,
             norm_partial: dev.alloc_buffer(max_norm_blocks.max(64) * 4, Placement::Host)?,
@@ -419,14 +433,15 @@ impl<B: Backend> FullTrainScratch<B> {
         cfg: &CausalLmConfig,
         needed_seq: usize,
         max_norm_blocks: usize,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if needed_seq > self.max_seq {
             let next = needed_seq.next_power_of_two().max(64);
             let mut next_scratch = Self::allocate(dev, cfg, next, max_norm_blocks)?;
             std::mem::swap(&mut self.opt_step_dev, &mut next_scratch.opt_step_dev);
             *self = next_scratch;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(super) fn as_decoder_bufs(&self) -> DecoderLayerBuffers<'_, B> {

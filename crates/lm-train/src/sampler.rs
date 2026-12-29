@@ -363,14 +363,23 @@ impl<B: Backend> CausalSampler<B> {
             .ok_or_else(|| {
                 LmTrainError::InvalidInput("prompt_ids + max_new_tokens overflows usize".to_owned())
             })?;
-        let dev = trainer.model.dev.as_ref();
-        let cfg = &trainer.model.config;
-        trainer.rope.ensure_capacity(dev, cfg, total_cap)?;
-        self.ensure_capacity(dev, cfg, total_cap)?;
-        if apply_lora {
-            trainer
-                .scratch
-                .ensure_capacity(dev, cfg, trainer.config.rank, prompt_ids.len())?;
+        if trainer.rope.ensure_capacity(
+            trainer.model.dev.as_ref(),
+            &trainer.model.config,
+            total_cap,
+        )? {
+            trainer.invalidate_step_graphs();
+        }
+        self.ensure_capacity(trainer.model.dev.as_ref(), &trainer.model.config, total_cap)?;
+        if apply_lora
+            && trainer.scratch.ensure_capacity(
+                trainer.model.dev.as_ref(),
+                &trainer.model.config,
+                trainer.config.rank,
+                prompt_ids.len(),
+            )?
+        {
+            trainer.invalidate_step_graphs();
         }
 
         // 1. Prefill prompt -> populate KV cache [0..P] and compute last-token logits
@@ -448,14 +457,23 @@ impl<B: Backend> CausalSampler<B> {
             .ok_or_else(|| {
                 LmTrainError::InvalidInput("prompt_ids + max_new_tokens overflows usize".to_owned())
             })?;
-        let dev = trainer.model.dev.as_ref();
-        let cfg = &trainer.model.config;
-        trainer.rope.ensure_capacity(dev, cfg, total_cap)?;
-        self.ensure_capacity(dev, cfg, total_cap)?;
-        if apply_lora {
-            trainer
-                .scratch
-                .ensure_capacity(dev, cfg, trainer.config.rank, prompt_ids.len())?;
+        if trainer.rope.ensure_capacity(
+            trainer.model.dev.as_ref(),
+            &trainer.model.config,
+            total_cap,
+        )? {
+            trainer.invalidate_step_graphs();
+        }
+        self.ensure_capacity(trainer.model.dev.as_ref(), &trainer.model.config, total_cap)?;
+        if apply_lora
+            && trainer.scratch.ensure_capacity(
+                trainer.model.dev.as_ref(),
+                &trainer.model.config,
+                trainer.config.rank,
+                prompt_ids.len(),
+            )?
+        {
+            trainer.invalidate_step_graphs();
         }
 
         // 1. Single shared prompt prefill -> populates KV cache [0..P] ONCE for all G rollouts.
@@ -518,13 +536,15 @@ impl<B: Backend> CausalSampler<B> {
     ) -> Result<Vec<f32>> {
         let s = tokens.len();
         let kv_len = pos_offset + s;
-        if apply_lora {
-            trainer.scratch.ensure_capacity(
+        if apply_lora
+            && trainer.scratch.ensure_capacity(
                 trainer.model.dev.as_ref(),
                 &trainer.model.config,
                 trainer.config.rank,
                 s,
-            )?;
+            )?
+        {
+            trainer.invalidate_step_graphs();
         }
         let dev = trainer.model.dev.as_ref();
         let ops = &trainer.model.ops;

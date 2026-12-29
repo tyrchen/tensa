@@ -29,10 +29,8 @@ impl<B: Backend> CausalLoraTrainer<B> {
             let b = self.read_f32_vec(&p.b_f32, p.out_dim * p.rank)?;
             weights.insert(p.key(), (a, b));
         }
-        Ok(LoraAdapterSnapshot {
-            step: self.step,
-            weights,
-        })
+        let step = self.read_device_step()?;
+        Ok(LoraAdapterSnapshot { step, weights })
     }
 
     /// Restores LoRA adapter weights (both FP32 masters and BF16 compute buffers) from `snap`.
@@ -42,6 +40,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
     /// Returns [`LmTrainError::Weight`] if the snapshot is missing any active adapter key or has
     /// mismatched tensor lengths.
     pub fn restore_snapshot(&mut self, snap: &LoraAdapterSnapshot) -> Result<()> {
+        self.invalidate_step_graphs();
         let dev = self.model.dev.as_ref();
         for p in self.layers.iter_mut().flat_map(LayerLora::iter_mut) {
             let key = p.key();
@@ -64,7 +63,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
             p.b_f32 = dev.device_buffer_from_slice(b_f32)?;
             p.b_bf16 = dev.device_buffer_from_slice(&b_bf16)?;
         }
-        self.step = snap.step;
+        self.write_device_step(snap.step)?;
         Ok(())
     }
 
@@ -248,9 +247,10 @@ impl<B: Backend> CausalLoraTrainer<B> {
             reason: e.to_string(),
         })?;
         let state_blake3 = blake3::hash(&st_bytes).to_hex().to_string();
+        let step = self.read_device_step()?;
         let meta = TrainingResumeMeta {
             schema: "tensa.train_state/1".to_owned(),
-            step: self.step,
+            step,
             epoch,
             data_cursor,
             rng_state,
@@ -313,6 +313,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
             name: "trainer_state.safetensors".to_owned(),
             reason: e.to_string(),
         })?;
+        self.invalidate_step_graphs();
         let dev = self.model.dev.as_ref();
 
         let load_f32 = |name: &str, expected_n: usize| -> Result<Vec<f32>> {
@@ -399,7 +400,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
                 }
             }
         }
-        self.step = meta.step;
+        self.write_device_step(meta.step)?;
         self.zero_grad()?;
         Ok(meta)
     }
@@ -474,6 +475,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
                 serde_json::Value::String(base.clone()),
             );
         }
+        let step = self.read_device_step()?;
         let mut manifest = serde_json::json!({
             "schema": "tensa.artifact/1",
             "kind": "causal_lm_lora_adapter",
@@ -485,7 +487,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
             "alpha": self.config.alpha,
             "layer_range": self.config.layer_range,
             "trainable_params": self.trainable_param_count(),
-            "step": self.step,
+            "step": step,
         });
         if let Some(obj) = manifest.as_object_mut() {
             if let Some(base) = base_model_path {
@@ -518,7 +520,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
                 chat_template: self.model.chat_template(),
                 tokenizer: Some(self.model.tokenizer()),
                 tokenizer_json_path: tok_json_path.as_deref(),
-                step: self.step,
+                step,
                 trainable_params: Some(self.trainable_param_count() as u64),
                 eval_summary: None,
             },
@@ -562,6 +564,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
             name: "adapter_model.safetensors".to_owned(),
             reason: e.to_string(),
         })?;
+        self.invalidate_step_graphs();
         let dev = self.model.dev.as_ref();
         for p in self.layers.iter_mut().flat_map(LayerLora::iter_mut) {
             let prefix = format!(
