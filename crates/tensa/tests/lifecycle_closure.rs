@@ -223,6 +223,76 @@ fn verify_phase0_zero_sync_and_core_contracts<B: PrimBackend>(dev: &Device<B>) -
     drop(dev_buf);
     drop(x);
     drop(w);
+
+    // 6. Wave 2 SleepPool lifecycle: OffloadToHost bit-for-bit integrity + Discard zero-init +
+    //    selective PoolTag sleep + zero-leak clear.
+    {
+        use tensa::core::{PoolTag, SleepLevel, SleepPool, SleepPoolState};
+        let mut pool = SleepPool::new(Arc::clone(dev.backend()));
+        let w_payload: [u8; 32] =
+            core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
+        let mut w_buf = backend.alloc_buffer(32, Placement::Device)?;
+        backend.write_device_bytes_at(&mut w_buf, 0, &w_payload)?;
+        let mut kv_buf = backend.alloc_buffer(64, Placement::Device)?;
+        backend.write_device_bytes_at(&mut kv_buf, 0, &[0xAB_u8; 64])?;
+
+        pool.register("weights", PoolTag::Weights, Placement::Device, w_buf)?;
+        pool.register("kv_cache", PoolTag::KvCache, Placement::Device, kv_buf)?;
+        assert_eq!(pool.live_vram_bytes(), 96);
+
+        // 0-match tag filter must leave pool Active (no-op sleep).
+        let rep_none = pool.sleep(SleepLevel::Discard, Some(&[PoolTag::Optimizer]))?;
+        assert_eq!(rep_none.regions_slept, 0);
+        assert_eq!(pool.state(), SleepPoolState::Active);
+
+        // Selective Discard sleep on KvCache only -> weights stay resident!
+        let rep_kv = pool.sleep(SleepLevel::Discard, Some(&[PoolTag::KvCache]))?;
+        assert_eq!(rep_kv.regions_slept, 1);
+        assert_eq!(rep_kv.vram_freed_bytes, 64);
+        assert_eq!(rep_kv.host_offloaded_bytes, 0);
+        assert_eq!(pool.live_vram_bytes(), 32);
+        assert!(pool.get("weights").is_some());
+        assert!(pool.get("kv_cache").is_none());
+        // Double sleep rejected cleanly.
+        assert!(pool.sleep(SleepLevel::Discard, None).is_err());
+
+        let wake_kv = pool.wake()?;
+        assert_eq!(wake_kv.regions_restored, 1);
+        assert_eq!(pool.live_vram_bytes(), 96);
+        assert_eq!(pool.state(), SleepPoolState::Active);
+        // Discarded KV cache wakes zero-initialized.
+        let mut kv_after = [0xFF_u8; 64];
+        backend.read_device_bytes_at(
+            pool.get("kv_cache").expect("kv restored"),
+            0,
+            &mut kv_after,
+        )?;
+        assert_eq!(kv_after, [0_u8; 64]);
+
+        // Full OffloadToHost sleep -> wake restores exact weight bytes & verifies FNV-1a.
+        let rep_all = pool.sleep(SleepLevel::OffloadToHost, None)?;
+        assert_eq!(rep_all.regions_slept, 2);
+        assert_eq!(rep_all.vram_freed_bytes, 96);
+        assert_eq!(rep_all.host_offloaded_bytes, 96);
+        assert_eq!(pool.live_vram_bytes(), 0);
+        let wake_all = pool.wake()?;
+        assert_eq!(wake_all.regions_restored, 2);
+        assert_eq!(wake_all.host_released_bytes, 96);
+        assert_eq!(pool.offloaded_host_bytes(), 0);
+        let mut w_after = [0_u8; 32];
+        backend.read_device_bytes_at(
+            pool.get("weights").expect("weights restored"),
+            0,
+            &mut w_after,
+        )?;
+        assert_eq!(w_after, w_payload);
+
+        // Double wake rejected cleanly.
+        assert!(pool.wake().is_err());
+        pool.clear();
+        assert!(pool.resource_snapshot().is_fully_reclaimed());
+    }
+
     dev.reclaim_idle()?;
     assert!(dev.resource_snapshot().is_fully_reclaimed());
     Ok(())

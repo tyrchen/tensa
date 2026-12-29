@@ -260,7 +260,7 @@ export interface SftJobReport {
 
 export interface TrainJobInfo {
   jobId: string;
-  status: "running" | "completed" | "cancelled" | "failed" | string;
+  status: "running" | "paused" | "completed" | "cancelled" | "failed" | string;
   phase?: string;
   phaseDetail?: string;
   model: string;
@@ -676,6 +676,22 @@ export async function fetchSmartTrainPlan(payload: {
   });
   if (!resp.ok) throw new Error(await readErrorMessage(resp));
   return (await resp.json()) as SmartPlanResponse;
+}
+
+export async function pauseTrainJob(jobId: string): Promise<{ jobId: string; status: string }> {
+  const resp = await fetch(`/v1/train/jobs/${encodeURIComponent(jobId)}/pause`, {
+    method: "POST",
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as { jobId: string; status: string };
+}
+
+export async function resumeTrainJob(jobId: string): Promise<{ jobId: string; status: string }> {
+  const resp = await fetch(`/v1/train/jobs/${encodeURIComponent(jobId)}/resume`, {
+    method: "POST",
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as { jobId: string; status: string };
 }
 
 export interface TraceImportResponse {

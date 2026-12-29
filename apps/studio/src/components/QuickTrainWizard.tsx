@@ -12,6 +12,7 @@ import {
   HelpCircle,
   Loader2,
   MessageSquare,
+  Pause,
   Play,
   Rocket,
   SlidersHorizontal,
@@ -32,8 +33,10 @@ import {
   fetchTrainRunDetails,
   mergeTrainAdapter,
   mountTrainJobAdapter,
+  pauseTrainJob,
   previewTrainDataset,
   pushTrainArtifact,
+  resumeTrainJob,
   startTrainJob,
   subscribeTrainJobEvents,
   synthTrainDataset,
@@ -423,6 +426,7 @@ export function QuickTrainWizard({
   const [chatBusy, setChatBusy] = useState(false);
   const [mergeOutDir, setMergeOutDir] = useState("./merged_standalone");
   const [merging, setMerging] = useState(false);
+  const [pauseBusy, setPauseBusy] = useState(false);
   const [mergeReport, setMergeReport] = useState<MergeAdapterResponse | null>(null);
   const [hfRepoId, setHfRepoId] = useState("");
   const [hfPrivate, setHfPrivate] = useState(true);
@@ -514,7 +518,7 @@ export function QuickTrainWizard({
         });
       } else if (ty === "comparison" && Array.isArray(ev.samples)) {
         setLiveComparisons(ev.samples as BeforeAfterSample[]);
-      } else if (ty === "completed") {
+      } else if (ty === "completed" || ty === "paused" || ty === "resumed") {
         void refreshJobs();
       }
     });
@@ -788,6 +792,26 @@ export function QuickTrainWizard({
       await refreshJobs();
     } catch (e) {
       onError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleTogglePause = async (job: TrainJobInfo) => {
+    if (pauseBusy) return;
+    onError(null);
+    setPauseBusy(true);
+    try {
+      if (job.status === "paused") {
+        await resumeTrainJob(job.jobId);
+        onNotice("Training resumed.");
+      } else if (job.status === "running") {
+        await pauseTrainJob(job.jobId);
+        onNotice("Training paused — GPU yielded to inference.");
+      }
+      await refreshJobs();
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPauseBusy(false);
     }
   };
 
@@ -1674,7 +1698,9 @@ export function QuickTrainWizard({
                     ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
                     : activeJob.status === "failed"
                       ? "bg-red-500/15 text-red-700 dark:text-red-300"
-                      : "bg-[#D97757]/15 text-[#D97757]"
+                      : activeJob.status === "paused"
+                        ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                        : "bg-[#D97757]/15 text-[#D97757]"
                 }`}
               >
                 {activeJob.status} · {(activeJob.progress * 100).toFixed(0)}%
@@ -1713,22 +1739,47 @@ export function QuickTrainWizard({
                 <span className="font-mono text-[11px] text-[#6B6A64]">
                   Pass {activeJob.currentEpoch}/{activeJob.epochs} · Step {activeJob.step}/
                   {activeJob.totalSteps || "…"} · {activeJob.quant.toUpperCase()} r={activeJob.rank}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void handleCancelOrDelete(activeJob.jobId)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-black/10 px-2 py-0.5 text-[11px] text-[#6B6A64] hover:text-red-600 dark:border-white/12"
-                >
-                  {activeJob.status === "running" ? (
-                    <>
-                      <Square className="h-3 w-3" /> Stop
-                    </>
-                  ) : (
-                    <>
-                      <Trash2 className="h-3 w-3" /> Clear
-                    </>
+                  {activeJob.status === "paused" && (
+                    <span className="ml-2 rounded-full bg-amber-500/15 px-2 py-0.5 font-sans text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                      Paused · GPU yielded
+                    </span>
                   )}
-                </button>
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {(activeJob.status === "running" || activeJob.status === "paused") && (
+                    <button
+                      type="button"
+                      disabled={pauseBusy}
+                      onClick={() => void handleTogglePause(activeJob)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-black/10 px-2 py-0.5 text-[11px] text-[#4A4945] hover:border-[#D97757] hover:text-[#D97757] disabled:opacity-50 dark:border-white/12 dark:text-[#C5C3BB]"
+                    >
+                      {activeJob.status === "paused" ? (
+                        <>
+                          <Play className="h-3 w-3" /> Resume
+                        </>
+                      ) : (
+                        <>
+                          <Pause className="h-3 w-3" /> Pause
+                        </>
+                      )}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleCancelOrDelete(activeJob.jobId)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-black/10 px-2 py-0.5 text-[11px] text-[#6B6A64] hover:text-red-600 dark:border-white/12"
+                  >
+                    {activeJob.status === "running" || activeJob.status === "paused" ? (
+                      <>
+                        <Square className="h-3 w-3" /> Stop
+                      </>
+                    ) : (
+                      <>
+                        <Trash2 className="h-3 w-3" /> Clear
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
               <div className="h-2 w-full overflow-hidden rounded-full bg-black/8 dark:bg-white/10">
                 <div
@@ -1759,9 +1810,14 @@ export function QuickTrainWizard({
                 {activeJob.status === "running" && activeJob.etaSecs !== undefined && (
                   <span>ETA ~{formatDuration(activeJob.etaSecs)}</span>
                 )}
-                {activeJob.elapsedSecs !== undefined && activeJob.status !== "running" && (
-                  <span>Done in {formatDuration(activeJob.elapsedSecs)}</span>
+                {activeJob.status === "paused" && activeJob.elapsedSecs !== undefined && (
+                  <span>Elapsed {formatDuration(activeJob.elapsedSecs)}</span>
                 )}
+                {activeJob.elapsedSecs !== undefined &&
+                  activeJob.status !== "running" &&
+                  activeJob.status !== "paused" && (
+                    <span>Done in {formatDuration(activeJob.elapsedSecs)}</span>
+                  )}
               </div>
               {activeJob.status === "running" && activeJob.phaseDetail && (
                 <div className="flex items-center gap-1.5 rounded-lg bg-[#D97757]/10 px-2.5 py-1.5 text-[11px] text-[#9A4B31] dark:text-[#F6B99E]">

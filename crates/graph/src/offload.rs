@@ -349,6 +349,173 @@ impl<B: PrimBackend> CpuOffloadManager<B> {
     }
 }
 
+/// Telemetry reported by [`ActivationOffloadRing`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActivationRingStats {
+    /// Total layers pushed into the ring during forward passes.
+    pub layers_pushed: u64,
+    /// Total async prefetches launched before backward layer consumption.
+    pub overlapped_prefetches: u64,
+    /// Number of layers currently stored in the ring.
+    pub stored_layers: usize,
+    /// Peak concurrent layers held in the ring.
+    pub peak_stored_layers: usize,
+    /// Underlying DMA/UMA transfer telemetry.
+    pub offload: OffloadStats,
+}
+
+/// Double-buffered layer activation offload & reverse-order prefetch ring (`clade:DES-559` §4,
+/// `clade:PLAN-130` Phase 2.2).
+///
+/// During the forward pass, callers invoke [`Self::push_layer`] to offload checkpointed activations
+/// (`PinnedHostBuffer` DMA on CUDA; O(1) zero-copy alias on Apple Silicon Metal & CPU). During
+/// backward propagation (`L-1 ..= 0`), callers invoke [`Self::start_prefetch`] for layer `L-1`
+/// before computing layer `L` and then [`Self::take_prefetched`] to obtain the ready device tensor
+/// with hardware-overlapped H2D transfer.
+#[derive(Debug)]
+pub struct ActivationOffloadRing<B: PrimBackend> {
+    manager: CpuOffloadManager<B>,
+    stored: std::collections::BTreeMap<usize, AsyncOffloadedTensor<B>>,
+    in_flight: [Option<(usize, InFlightPrefetch<B>)>; 2],
+    layers_pushed: u64,
+    overlapped_prefetches: u64,
+    peak_stored_layers: usize,
+}
+
+impl<B: PrimBackend> ActivationOffloadRing<B> {
+    /// Creates an empty activation offload ring backed by `manager`.
+    #[must_use]
+    pub fn new(manager: CpuOffloadManager<B>) -> Self {
+        Self {
+            manager,
+            stored: std::collections::BTreeMap::new(),
+            in_flight: [None, None],
+            layers_pushed: 0,
+            overlapped_prefetches: 0,
+            peak_stored_layers: 0,
+        }
+    }
+
+    /// Offloads the checkpointed activation `tensor` for `layer_idx` during the forward pass.
+    ///
+    /// # Errors
+    /// Returns [`crate::GraphError::InvalidGraph`] if `layer_idx` is already stored or in flight,
+    /// or propagates offload/DMA errors.
+    pub fn push_layer(&mut self, layer_idx: usize, tensor: &Tensor<B>) -> Result<()> {
+        let slot = layer_idx & 1;
+        let in_flight_dup = self.in_flight[slot]
+            .as_ref()
+            .is_some_and(|(idx, _)| *idx == layer_idx);
+        if self.stored.contains_key(&layer_idx) || in_flight_dup {
+            return Err(crate::GraphError::InvalidGraph(format!(
+                "activation layer {layer_idx} is already present in ActivationOffloadRing"
+            )));
+        }
+        let handle = self.manager.offload_async(tensor)?;
+        self.stored.insert(layer_idx, handle);
+        self.layers_pushed = self.layers_pushed.saturating_add(1);
+        self.peak_stored_layers = self.peak_stored_layers.max(self.stored.len());
+        Ok(())
+    }
+
+    /// Launches a non-blocking H2D prefetch for `layer_idx` into double-buffer slot `layer_idx &
+    /// 1`.
+    ///
+    /// Returns `Ok(true)` if a prefetch was launched (or already in flight for `layer_idx`), and
+    /// `Ok(false)` if `layer_idx` is not stored in this ring.
+    ///
+    /// # Errors
+    /// Returns [`crate::GraphError::InvalidGraph`] if double-buffer slot `layer_idx & 1` is still
+    /// occupied by a different in-flight layer, or propagates allocation/async H2D errors.
+    pub fn start_prefetch(&mut self, layer_idx: usize) -> Result<bool> {
+        let slot = layer_idx & 1;
+        if let Some((existing_idx, _)) = &self.in_flight[slot] {
+            if *existing_idx == layer_idx {
+                return Ok(true);
+            }
+            return Err(crate::GraphError::InvalidGraph(format!(
+                "double-buffer slot {slot} is still occupied by in-flight layer {existing_idx}; \
+                 consume it before prefetching layer {layer_idx}"
+            )));
+        }
+        let Some(offloaded) = self.stored.get(&layer_idx) else {
+            return Ok(false);
+        };
+        let inflight = self.manager.launch_prefetch_async(slot, offloaded)?;
+        self.in_flight[slot] = Some((layer_idx, inflight));
+        self.overlapped_prefetches = self.overlapped_prefetches.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Consumes the activation tensor for `layer_idx`, completing any overlapping prefetch in slot
+    /// `layer_idx & 1` or falling back to an on-demand prefetch if [`Self::start_prefetch`] was not
+    /// called ahead of time.
+    ///
+    /// Callers MUST invoke [`Self::mark_layer_consumed`] after enqueuing compute kernels that read
+    /// the returned tensor so the double-buffer slot can be safely reused for subsequent H2D DMA.
+    ///
+    /// # Errors
+    /// Returns [`crate::GraphError::InvalidGraph`] if `layer_idx` was not pushed or its slot is
+    /// occupied by a different in-flight layer, or propagates synchronization/H2D errors.
+    pub fn take_prefetched(&mut self, layer_idx: usize) -> Result<Tensor<B>> {
+        let slot = layer_idx & 1;
+        let matches_slot = self.in_flight[slot]
+            .as_ref()
+            .is_some_and(|(idx, _)| *idx == layer_idx);
+        if matches_slot && let Some((_, inflight)) = self.in_flight[slot].take() {
+            let tensor = inflight.wait_for_compute()?;
+            let _ = self.stored.remove(&layer_idx);
+            return Ok(tensor);
+        }
+        if let Some((other_idx, _)) = &self.in_flight[slot] {
+            return Err(crate::GraphError::InvalidGraph(format!(
+                "double-buffer slot {slot} holds in-flight layer {other_idx}; cannot prefetch \
+                 layer {layer_idx} on demand before consuming it"
+            )));
+        }
+        let offloaded = self.stored.get(&layer_idx).ok_or_else(|| {
+            crate::GraphError::InvalidGraph(format!(
+                "activation layer {layer_idx} not found in ActivationOffloadRing"
+            ))
+        })?;
+        let tensor = self.manager.prefetch_async(slot, offloaded)?;
+        let _ = self.stored.remove(&layer_idx);
+        Ok(tensor)
+    }
+
+    /// Marks compute-stream consumption complete for `layer_idx`'s double-buffer slot
+    /// (`layer_idx & 1`) so subsequent H2D prefetches may safely reuse that slot.
+    ///
+    /// # Errors
+    /// Propagates stream event recording errors.
+    pub fn mark_layer_consumed(&self, layer_idx: usize) -> Result<()> {
+        self.manager.mark_slot_consumed(layer_idx & 1)
+    }
+
+    /// Synchronizes any in-flight prefetches and drops all stored offloaded handles to reclaim
+    /// memory safely without mid-DMA buffer reclamation.
+    pub fn clear(&mut self) {
+        for slot in &mut self.in_flight {
+            if let Some((_, inflight)) = slot.take() {
+                let _ = inflight.wait_for_compute();
+            }
+        }
+        self.stored.clear();
+    }
+
+    /// Returns a point-in-time telemetry snapshot for this ring.
+    #[must_use]
+    pub fn stats(&self) -> ActivationRingStats {
+        ActivationRingStats {
+            layers_pushed: self.layers_pushed,
+            overlapped_prefetches: self.overlapped_prefetches,
+            stored_layers: self.stored.len(),
+            peak_stored_layers: self.peak_stored_layers,
+            offload: self.manager.stats(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -385,5 +552,48 @@ mod tests {
         assert_eq!(st_pin.zero_copy_hits, 0);
         assert_eq!(st_pin.bytes_offloaded, 32 * 4);
         assert_eq!(st_pin.bytes_prefetched, 32 * 4);
+    }
+
+    #[test]
+    fn test_activation_offload_ring_double_buffered_reverse_pass() {
+        let dev = Device::new(Arc::new(CpuContext::new())).expect("cpu dev");
+        let mgr = CpuOffloadManager::new(dev.clone()).with_force_pinned_offload(true);
+        let mut ring = ActivationOffloadRing::new(mgr);
+
+        // Forward: push 4 layers
+        let mut expected = Vec::new();
+        for layer in 0..4 {
+            let data: Vec<f32> = (0..16).map(|i| (layer * 16 + i) as f32 * 0.5).collect();
+            let t = Tensor::from_slice_f32(&dev, &data, [2, 8]).expect("layer tensor");
+            ring.push_layer(layer, &t).expect("push layer");
+            expected.push(data);
+        }
+        assert_eq!(ring.stats().peak_stored_layers, 4);
+
+        // Duplicate layer push rejected cleanly.
+        let dup_t = Tensor::from_slice_f32(&dev, &[0.0_f32; 16], [2, 8]).expect("dup");
+        assert!(ring.push_layer(0, &dup_t).is_err());
+
+        // Backward: reverse prefetch L-1 while consuming L
+        assert!(ring.start_prefetch(3).expect("prefetch 3"));
+        // Slot 1 collision (layer 1 shares slot 1 with in-flight layer 3) rejected cleanly.
+        assert!(ring.start_prefetch(1).is_err());
+        for layer in (0..4).rev() {
+            if layer > 0 {
+                assert!(ring.start_prefetch(layer - 1).expect("prefetch prev"));
+            }
+            let act = ring.take_prefetched(layer).expect("take layer");
+            assert_eq!(act.to_vec_f32().expect("to_vec"), expected[layer]);
+            ring.mark_layer_consumed(layer).expect("mark consumed");
+        }
+        let st = ring.stats();
+        assert_eq!(st.layers_pushed, 4);
+        assert_eq!(st.overlapped_prefetches, 4);
+        assert_eq!(st.stored_layers, 0);
+        assert_eq!(st.offload.bytes_offloaded, 4 * 16 * 4);
+        assert_eq!(st.offload.bytes_prefetched, 4 * 16 * 4);
+
+        // Missing layer returns explicit error
+        assert!(ring.take_prefetched(99).is_err());
     }
 }

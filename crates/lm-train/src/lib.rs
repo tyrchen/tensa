@@ -88,7 +88,8 @@ pub use backbone_registry::{
     BackboneCapabilities, BackboneFamily, BackboneRegistry, TrainableBackbone,
 };
 pub use checkpoint::{
-    TrainingResumeMeta, run_with_oom_backoff, write_atomic_dir, write_atomic_dir_with,
+    AsyncCheckpointStats, AsyncCheckpointWriter, TrainingResumeMeta, run_with_oom_backoff,
+    write_atomic_dir, write_atomic_dir_with,
 };
 pub use composable::{
     AnchorSelfKlLoss, ChunkedTopkKdLoss, CompositeLoss, KtoLoss, LogZAnchorLoss, LossContext,
