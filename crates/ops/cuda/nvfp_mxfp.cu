@@ -1380,30 +1380,6 @@ __device__ __forceinline__ uint nvfp_w4a16_swizzle_wq_c2(uint r, uint c2) {
     return (r << 1) | (c2 ^ ((r >> 2) & 1u));
 }
 
-__device__ __forceinline__ void nvfp4_dequant_mma_b_k16(
-    uint wx,
-    uint wy,
-    uint sc_h2,
-    uint b_shift,
-    uint (&bf)[2]
-) {
-    const ushort pk = static_cast<ushort>(
-        ((wx >> b_shift) & 0xFFu) | (((wy >> b_shift) & 0xFFu) << 8)
-    );
-    uint h01, h23;
-    tensa_e2m1_u16_to_f16x2_x2(pk, h01, h23);
-    h01 = tensa_mul_f16x2(h01, sc_h2);
-    h23 = tensa_mul_f16x2(h23, sc_h2);
-    bf[0] = tensa_f32x2_to_bf16x2(
-        f16_to_f32(static_cast<ushort>(h01 & 0xFFFFu)),
-        f16_to_f32(static_cast<ushort>(h01 >> 16))
-    );
-    bf[1] = tensa_f32x2_to_bf16x2(
-        f16_to_f32(static_cast<ushort>(h23 & 0xFFFFu)),
-        f16_to_f32(static_cast<ushort>(h23 >> 16))
-    );
-}
-
 template <bool OUT_F32>
 __device__ __forceinline__ void nvfp4_w4a16_m16_tc_impl(
     const bf16_t* A,
@@ -1548,15 +1524,15 @@ __device__ __forceinline__ void nvfp4_w4a16_m16_tc_impl(
         const uint4 w1 = sWq[st][sw_r1];
         {
             uint bf0[2], bf1[2];
-            nvfp4_dequant_mma_b_k16(w0.x, w0.y, sc0_lo, b_shift, bf0);
-            nvfp4_dequant_mma_b_k16(w1.x, w1.y, sc1_lo, b_shift, bf1);
+            tensa_nvfp4_dequant_mma_b_k16(w0.x, w0.y, sc0_lo, b_shift, bf0);
+            tensa_nvfp4_dequant_mma_b_k16(w1.x, w1.y, sc1_lo, b_shift, bf1);
             tensa_mma_m16n8k16_bf16(c[0], a0, bf0, c[0]);
             tensa_mma_m16n8k16_bf16(c[1], a0, bf1, c[1]);
         }
         {
             uint bf0[2], bf1[2];
-            nvfp4_dequant_mma_b_k16(w0.z, w0.w, sc0_hi, b_shift, bf0);
-            nvfp4_dequant_mma_b_k16(w1.z, w1.w, sc1_hi, b_shift, bf1);
+            tensa_nvfp4_dequant_mma_b_k16(w0.z, w0.w, sc0_hi, b_shift, bf0);
+            tensa_nvfp4_dequant_mma_b_k16(w1.z, w1.w, sc1_hi, b_shift, bf1);
             tensa_mma_m16n8k16_bf16(c[0], a1, bf0, c[0]);
             tensa_mma_m16n8k16_bf16(c[1], a1, bf1, c[1]);
         }

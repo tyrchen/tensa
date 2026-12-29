@@ -1009,6 +1009,35 @@ __device__ __forceinline__ void tensa_nvfp4_dequant_16_to_bf16_u4x2(
     b0 = tensa_nvfp4_dequant_8_to_bf16_u4(pk.x, sc_byte);
     b1 = tensa_nvfp4_dequant_8_to_bf16_u4(pk.y, sc_byte);
 }
+
+// In-register Marlin-style NVFP4 -> BF16x2 B-fragment dequantizer feeding
+// `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`: extracts the two E2M1 bytes
+// owned by lane `(gid, tid4)` from packed K-32 words `wx` (k=0..7) and `wy` (k=8..15),
+// applies the pre-broadcast FP16x2 E4M3 block scale `sc_h2` with zero rounding error,
+// and packs `bf[0..1]` with zero shared-memory B staging and zero `ldmatrix` on B.
+__device__ __forceinline__ void tensa_nvfp4_dequant_mma_b_k16(
+    uint wx,
+    uint wy,
+    uint sc_h2,
+    uint b_shift,
+    uint (&bf)[2]
+) {
+    const ushort pk = static_cast<ushort>(
+        ((wx >> b_shift) & 0xFFu) | (((wy >> b_shift) & 0xFFu) << 8)
+    );
+    uint h01, h23;
+    tensa_e2m1_u16_to_f16x2_x2(pk, h01, h23);
+    h01 = tensa_mul_f16x2(h01, sc_h2);
+    h23 = tensa_mul_f16x2(h23, sc_h2);
+    bf[0] = tensa_f32x2_to_bf16x2(
+        f16_to_f32(static_cast<ushort>(h01 & 0xFFFFu)),
+        f16_to_f32(static_cast<ushort>(h01 >> 16))
+    );
+    bf[1] = tensa_f32x2_to_bf16x2(
+        f16_to_f32(static_cast<ushort>(h23 & 0xFFFFu)),
+        f16_to_f32(static_cast<ushort>(h23 >> 16))
+    );
+}
 #endif
 
 // ---------------------------------------------------------------------------
