@@ -166,6 +166,12 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
             lr: smart_rec.lr,
             weight_decay: 0.01,
             grad_clip: 1.0,
+            precision: if smart_rec.fp8 {
+                "mxfp8".to_owned()
+            } else {
+                "bf16".to_owned()
+            },
+            stochastic_rounding: false,
             max_examples: 0,
             qat_bits,
             qat_group_size: 64,

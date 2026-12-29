@@ -178,6 +178,11 @@ impl TrainSessionManager {
         &self.config
     }
 
+    /// Attempts to acquire one single-GPU training concurrency permit without blocking.
+    pub(crate) fn try_acquire_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.session_slots).try_acquire_owned().ok()
+    }
+
     /// Closes all active training sessions and cancels any running jobs cleanly.
     pub async fn shutdown_all(&self) {
         if let Ok(mut g) = self.mounted.write() {
@@ -2124,6 +2129,19 @@ pub fn build_train_v1_router(state: TensaServerState) -> Router {
         .route(
             "/train/audio-flywheel",
             post(crate::train_flywheel::post_audio_flywheel),
+        )
+        .route(
+            "/train/inspect-tokens",
+            post(crate::train_dx::post_inspect_tokens),
+        )
+        .route("/train/probe", post(crate::train_dx::post_preflight_probe))
+        .route(
+            "/train/export-gguf",
+            post(crate::train_dx::post_export_gguf),
+        )
+        .route(
+            "/train/curriculum-export",
+            post(crate::train_dx::post_curriculum_export),
         )
         .route("/train/merge", post(merge_train_adapter))
         .route("/train/push", post(push_train_artifact))

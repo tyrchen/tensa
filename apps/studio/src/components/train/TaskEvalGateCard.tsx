@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { CheckCircle2, Loader2, ShieldAlert, ShieldCheck } from "lucide-react";
+import { CheckCircle2, Download, Loader2, ShieldAlert, ShieldCheck } from "lucide-react";
 import {
+  exportFailedCurriculum,
   runTaskEvalGateApi,
   type BeforeAfterSample,
+  type CurriculumExportReport,
   type TaskEvalGateReport,
 } from "../../trainApi";
 
@@ -18,13 +20,20 @@ export function TaskEvalGateCard({
   const [maxRegressions, setMaxRegressions] = useState("0");
   const [suitePath, setSuitePath] = useState("");
   const [busy, setBusy] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [curriculumOut, setCurriculumOut] = useState("./next_curriculum.jsonl");
+  const [curriculumReport, setCurriculumReport] = useState<CurriculumExportReport | null>(null);
   const [report, setReport] = useState<TaskEvalGateReport | null>(null);
   const reqIdRef = useRef(0);
+  const exportReqIdRef = useRef(0);
 
   useEffect(() => {
     reqIdRef.current += 1;
+    exportReqIdRef.current += 1;
     setReport(null);
+    setCurriculumReport(null);
     setBusy(false);
+    setExportBusy(false);
   }, [comparisons]);
 
   const handleRunGate = async () => {
@@ -62,11 +71,48 @@ export function TaskEvalGateCard({
       });
       if (reqId !== reqIdRef.current) return;
       setReport(res);
+      setCurriculumReport(null);
     } catch (e) {
       if (reqId !== reqIdRef.current) return;
       onError(e instanceof Error ? e.message : String(e));
     } finally {
       if (reqId === reqIdRef.current) setBusy(false);
+    }
+  };
+
+  const handleExportCurriculum = async () => {
+    const trimmedSuite = suitePath.trim();
+    if (!trimmedSuite && comparisons.length === 0) {
+      onError("Provide a JSONL eval suite path or held-out comparison samples.");
+      return;
+    }
+    const reqId = ++exportReqIdRef.current;
+    onError(null);
+    setExportBusy(true);
+    try {
+      const res = await exportFailedCurriculum({
+        ...(trimmedSuite
+          ? { suitePath: trimmedSuite }
+          : {
+              cases: comparisons.map((c, idx) => ({
+                id: `heldout-${idx + 1}`,
+                prompt: c.prompt,
+                expected: c.expected,
+                baseOutput: c.baseOutput,
+                candidateOutput: c.tunedOutput,
+              })),
+            }),
+        config: { defaultVerifier: verifier.trim() || "exact" },
+        outPath: curriculumOut.trim() || "./next_curriculum.jsonl",
+      });
+      if (reqId !== exportReqIdRef.current) return;
+      setCurriculumReport(res);
+    } catch (e) {
+      if (reqId !== exportReqIdRef.current) return;
+      setCurriculumReport(null);
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (reqId === exportReqIdRef.current) setExportBusy(false);
     }
   };
 
@@ -177,6 +223,36 @@ export function TaskEvalGateCard({
               {report.gateReasons.map((r, i) => (
                 <div key={i}>• {r}</div>
               ))}
+            </div>
+          )}
+          {(comparisons.length > 0 || suitePath.trim().length > 0) &&
+            report.regressed + report.bothFail > 0 && (
+            <div className="flex flex-wrap items-center gap-2 border-t border-black/8 pt-2 dark:border-white/10">
+              <input
+                value={curriculumOut}
+                onChange={(e) => setCurriculumOut(e.target.value)}
+                placeholder="./next_curriculum.jsonl"
+                className="flex-1 rounded-lg border border-black/10 bg-white px-2.5 py-1 font-mono text-[11px] dark:border-white/12 dark:bg-[#1A1917]"
+              />
+              <button
+                type="button"
+                disabled={exportBusy}
+                onClick={() => void handleExportCurriculum()}
+                className="inline-flex items-center gap-1 rounded-lg bg-[#D97757] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#C96848] disabled:opacity-50"
+              >
+                {exportBusy ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Download className="h-3 w-3" />
+                )}
+                Export {report.regressed + report.bothFail} Hard Cases
+              </button>
+            </div>
+          )}
+          {curriculumReport && (
+            <div className="rounded-lg bg-emerald-500/10 px-2.5 py-1.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-300">
+              Exported {curriculumReport.exportedCases} hard cases ({curriculumReport.regressedCases}{" "}
+              regressed, {curriculumReport.hardFailCases} hard-fail) → {curriculumReport.outPath}
             </div>
           )}
         </div>

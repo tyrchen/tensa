@@ -136,7 +136,7 @@ impl Default for ModelSpecV2 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct PrecisionSpecV2 {
-    /// Compute dtype (`"bf16"`, `"fp16"`, `"fp8_e4m3"`, `"f32"`).
+    /// Compute dtype (`"bf16"`, `"fp16"`, `"fp8_e4m3"`, `"mxfp8"`, `"nvfp4"`, `"f32"`).
     pub dtype: String,
     /// FP8 delayed-scaling amax history window length.
     pub fp8_amax_history: usize,

@@ -37,6 +37,7 @@ mod cpu_qat;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 pub mod distill;
+pub mod fa4;
 pub mod fp8_train;
 pub mod gdn_bwd;
 pub mod gemma4_bwd;
@@ -94,6 +95,7 @@ pub use distill::{
     ChunkedKlParams, DISTILL_IGNORE_ID, DISTILL_MAX_TOP_K, DistillKlTileParams, DistillScratch,
     SharedDistillOps,
 };
+pub use fa4::{FA4_RESCALE_TAU, Fa4SdpaStats, fa4_causal_sdpa_reference_f32, fa4_fast_exp2_f32};
 pub use fp8_train::{
     Fp8DelayedUpdateParams, Fp8Format, Fp8QuantParams, Fp8TransposeQuantParams, SharedFp8TrainOps,
 };

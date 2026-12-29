@@ -8,6 +8,7 @@ use half::bf16;
 use serde::{Deserialize, Serialize};
 use tensa_core::{Backend, DeviceBuffer, Placement};
 
+use super::block_quant::BlockPrecisionMode;
 use crate::{
     composable::{ParamGroupRule, QatRecipe, ResolvedParamGroupPolicy},
     config::CausalLmConfig,
@@ -49,6 +50,10 @@ pub struct CausalFullConfig {
     /// uses default per-layer activation checkpointing).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remat_budget_bytes: Option<usize>,
+    /// Microscaling compute precision mode (`bf16`, `mxfp8`, or `nvfp4`, `clade:DES-561` §1).
+    pub precision_mode: BlockPrecisionMode,
+    /// Enable deterministic stochastic rounding for `nvfp4` block-16 STE projections.
+    pub stochastic_rounding: bool,
 }
 
 impl Default for CausalFullConfig {
@@ -66,6 +71,8 @@ impl Default for CausalFullConfig {
             qat: None,
             param_groups: Vec::new(),
             remat_budget_bytes: None,
+            precision_mode: BlockPrecisionMode::Bf16,
+            stochastic_rounding: false,
         }
     }
 }
@@ -104,6 +111,12 @@ impl CausalFullConfig {
         if self.cce_chunk_s == 0 || self.cce_chunk_v == 0 {
             return Err(LmTrainError::Config(
                 "cce_chunk_s and cce_chunk_v must be >= 1".to_owned(),
+            ));
+        }
+        if self.precision_mode != BlockPrecisionMode::Bf16 && self.qat.is_some() {
+            return Err(LmTrainError::Config(
+                "precision_mode (mxfp8/nvfp4) and qat cannot both be enabled simultaneously"
+                    .to_owned(),
             ));
         }
         if let Some(ref qat) = self.qat {

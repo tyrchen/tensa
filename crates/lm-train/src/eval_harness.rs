@@ -10,7 +10,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
@@ -580,6 +580,158 @@ pub fn load_task_eval_cases_jsonl(path: &Path) -> Result<Vec<TaskEvalCase>> {
     Ok(out)
 }
 
+/// Summary returned by [`export_failed_cases_to_curriculum`] (`clade:DES-560` §4).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurriculumExportReport {
+    /// Total failed/regressed cases written to the curriculum JSONL.
+    pub exported_cases: usize,
+    /// Highest-priority regressed cases (base passed, candidate failed).
+    pub regressed_cases: usize,
+    /// Persistent hard failures (both base and candidate failed).
+    pub hard_fail_cases: usize,
+    /// Duplicate prompts skipped during deduplication.
+    pub skipped_duplicates: usize,
+    /// Destination curriculum JSONL file path.
+    pub out_path: String,
+}
+
+/// Turns failing cases from a [`TaskEvalGateReport`] into a prioritized, deduplicated training
+/// curriculum JSONL (`Regressed` first, then `BothFail`) so users close the evaluation-to-training
+/// flywheel in one click (`clade:DES-560` §4, `clade:PLAN-131` Phase 3.1).
+///
+/// # Errors
+/// Returns [`LmTrainError::InvalidInput`] on length mismatch or propagates filesystem I/O errors.
+#[allow(clippy::disallowed_methods)]
+pub fn export_failed_cases_to_curriculum(
+    cases: &[TaskEvalCase],
+    report: &TaskEvalGateReport,
+    out_path: &Path,
+    max_cases: usize,
+) -> Result<CurriculumExportReport> {
+    if cases.len() != report.cases.len() {
+        return Err(LmTrainError::InvalidInput(format!(
+            "cases len ({}) does not match report.cases len ({})",
+            cases.len(),
+            report.cases.len()
+        )));
+    }
+    if out_path.is_dir() {
+        return Err(LmTrainError::InvalidInput(format!(
+            "curriculum output path `{}` is a directory",
+            out_path.display()
+        )));
+    }
+    let verifier_by_id: HashMap<String, Option<&str>> = cases
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| {
+            let key = if c.id.trim().is_empty() {
+                format!("case-{}", idx + 1)
+            } else {
+                c.id.clone()
+            };
+            (key, c.verifier.as_deref())
+        })
+        .collect();
+
+    let mut ordered_diffs: Vec<(&TaskEvalCaseDiff, &'static str)> = Vec::new();
+    for diff in &report.cases {
+        if diff.status == EvalCaseStatus::Regressed {
+            ordered_diffs.push((diff, "regressed"));
+        }
+    }
+    for diff in &report.cases {
+        if diff.status == EvalCaseStatus::BothFail {
+            ordered_diffs.push((diff, "hard_fail"));
+        }
+    }
+
+    let cap = if max_cases == 0 {
+        usize::MAX
+    } else {
+        max_cases
+    };
+    let mut seen_prompts: HashSet<String> = HashSet::new();
+    let mut lines: Vec<String> = Vec::new();
+    let mut regressed_cases = 0_usize;
+    let mut hard_fail_cases = 0_usize;
+    let mut skipped_duplicates = 0_usize;
+
+    for (diff, difficulty) in ordered_diffs {
+        if lines.len() >= cap {
+            break;
+        }
+        let norm_prompt = diff
+            .prompt
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if !seen_prompts.insert(norm_prompt) {
+            skipped_duplicates += 1;
+            continue;
+        }
+        let verifier = verifier_by_id.get(diff.id.as_str()).copied().flatten();
+        let row = serde_json::json!({
+            "id": diff.id,
+            "prompt": diff.prompt,
+            "completion": diff.expected,
+            "expected": diff.expected,
+            "difficulty": difficulty,
+            "tags": diff.tags,
+            "verifier": verifier,
+        });
+        let line = serde_json::to_string(&row)?;
+        lines.push(line);
+        if difficulty == "regressed" {
+            regressed_cases += 1;
+        } else {
+            hard_fail_cases += 1;
+        }
+    }
+
+    if lines.is_empty() {
+        // Do not clobber an existing file when 0 failed/regressed cases were found.
+        return Ok(CurriculumExportReport {
+            exported_cases: 0,
+            regressed_cases: 0,
+            hard_fail_cases: 0,
+            skipped_duplicates,
+            out_path: out_path.display().to_string(),
+        });
+    }
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    static CURRICULUM_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = CURRICULUM_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp_os = out_path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp_path = PathBuf::from(tmp_os);
+    let mut payload = lines.join("\n");
+    payload.push('\n');
+    if let Err(err) = fs::write(&tmp_path, payload) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(LmTrainError::Io(err));
+    }
+    if let Err(err) = fs::rename(&tmp_path, out_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(LmTrainError::Io(err));
+    }
+
+    Ok(CurriculumExportReport {
+        exported_cases: lines.len(),
+        regressed_cases,
+        hard_fail_cases,
+        skipped_duplicates,
+        out_path: out_path.display().to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -644,5 +796,71 @@ mod tests {
         assert!((rep.candidate_pass_rate - 1.0).abs() < 1e-9);
         assert!(rep.delta_pp > 60.0);
         assert_eq!(rep.by_tag.len(), 3);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn test_export_failed_cases_to_curriculum_prioritizes_regressions_and_dedups() {
+        let cases = vec![
+            TaskEvalCase {
+                id: "fail-1".to_owned(),
+                prompt: "Hard question A".to_owned(),
+                expected: "42".to_owned(),
+                base_output: "0".to_owned(),
+                candidate_output: "1".to_owned(),
+                verifier: Some("exact".to_owned()),
+                inline_schema: None,
+                tags: vec!["math".to_owned()],
+                weight: 1.0,
+                base_latency_ms: 10,
+                candidate_latency_ms: 10,
+            },
+            TaskEvalCase {
+                id: "reg-1".to_owned(),
+                prompt: "Regressed question B".to_owned(),
+                expected: "yes".to_owned(),
+                base_output: "yes".to_owned(),
+                candidate_output: "no".to_owned(),
+                verifier: Some("exact".to_owned()),
+                inline_schema: None,
+                tags: vec!["qa".to_owned()],
+                weight: 1.0,
+                base_latency_ms: 10,
+                candidate_latency_ms: 10,
+            },
+            TaskEvalCase {
+                id: "dup-fail".to_owned(),
+                prompt: "  hard   question a ".to_owned(),
+                expected: "42".to_owned(),
+                base_output: "0".to_owned(),
+                candidate_output: "1".to_owned(),
+                verifier: Some("exact".to_owned()),
+                inline_schema: None,
+                tags: vec!["math".to_owned()],
+                weight: 1.0,
+                base_latency_ms: 10,
+                candidate_latency_ms: 10,
+            },
+        ];
+        let rep = evaluate_task_gate(&cases, &TaskEvalGateConfig::default(), None).expect("eval");
+        assert_eq!(rep.regressed, 1);
+        assert_eq!(rep.both_fail, 2);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("curriculum.jsonl");
+        let cur = export_failed_cases_to_curriculum(&cases, &rep, &out, 0).expect("export");
+        assert_eq!(cur.exported_cases, 2);
+        assert_eq!(cur.regressed_cases, 1);
+        assert_eq!(cur.hard_fail_cases, 1);
+        assert_eq!(cur.skipped_duplicates, 1);
+
+        let raw = fs::read_to_string(&out).expect("read jsonl");
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 2);
+        // First line must be the regressed case, second the hard_fail case.
+        assert!(lines[0].contains("\"id\":\"reg-1\""));
+        assert!(lines[0].contains("\"difficulty\":\"regressed\""));
+        assert!(lines[1].contains("\"id\":\"fail-1\""));
+        assert!(lines[1].contains("\"difficulty\":\"hard_fail\""));
     }
 }

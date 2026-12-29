@@ -532,6 +532,7 @@ pub(super) fn run_train_full_with_overrides(
     if !args.lr.is_finite() || args.lr <= 0.0 {
         bail!("--lr must be finite and > 0");
     }
+    let precision_mode: BlockPrecisionMode = args.precision.parse()?;
 
     let qat = if let Some(recipe) = qat_override {
         recipe.validate()?;
@@ -566,6 +567,19 @@ pub(super) fn run_train_full_with_overrides(
 
     if args.export_quantized && qat.is_none() {
         bail!("--export-quantized requires QAT to be configured (e.g. --qat-bits 4)");
+    }
+    if precision_mode != BlockPrecisionMode::Bf16 && qat.is_some() {
+        bail!(
+            "--precision {} cannot be combined with QAT (--qat-bits / recipe qat)",
+            precision_mode.as_str()
+        );
+    }
+    if args.sync_audit && precision_mode != BlockPrecisionMode::Bf16 {
+        bail!(
+            "--sync-audit requires --precision bf16 because {} currently performs host-assisted \
+             block-scaled weight projection",
+            precision_mode.as_str()
+        );
     }
 
     let data_path = resolve_dataset_input(&args.data.to_string_lossy())?;
@@ -630,6 +644,8 @@ pub(super) fn run_train_full_with_overrides(
         freeze_embeddings: args.freeze_embeddings,
         qat: qat.clone(),
         param_groups,
+        precision_mode,
+        stochastic_rounding: args.stochastic_rounding,
         ..CausalFullConfig::default()
     };
     let mut trainer = CausalFullTrainer::new(model, full_cfg)?;
@@ -660,9 +676,11 @@ pub(super) fn run_train_full_with_overrides(
 
     writeln!(
         out,
-        "Full-FT v2 ({}, params={}, 8bit_opt={}, qat={}): {} examples, {} epochs, batch={}",
+        "Full-FT v2 ({}, params={}, precision={}, 8bit_opt={}, qat={}): {} examples, {} epochs, \
+         batch={}",
         backend.device_name(),
         trainer.trainable_param_count(),
+        precision_mode.as_str(),
         args.optim_8bit,
         qat.as_ref().and_then(|q| q.default_scheme).map_or_else(
             || "off".to_owned(),
@@ -701,7 +719,11 @@ pub(super) fn run_train_full_with_overrides(
                 trainer.optim_step_zero_sync_auto(lr)?;
                 audit.assert_zero_syncs()?;
             } else if is_epoch_last {
-                trainer.apply_qat_weights_auto()?;
+                if precision_mode != BlockPrecisionMode::Bf16 {
+                    let _ = trainer.apply_block_precision_weights()?;
+                } else {
+                    trainer.apply_qat_weights_auto()?;
+                }
                 let stats = trainer.forward_backward_sft_batch(&batch_ex, 1.0)?;
                 if !stats.is_empty() {
                     last_loss = Some(
@@ -711,7 +733,11 @@ pub(super) fn run_train_full_with_overrides(
                 }
                 trainer.optim_step_zero_sync_auto(lr)?;
             } else {
-                trainer.apply_qat_weights_auto()?;
+                if precision_mode != BlockPrecisionMode::Bf16 {
+                    let _ = trainer.apply_block_precision_weights()?;
+                } else {
+                    trainer.apply_qat_weights_auto()?;
+                }
                 trainer.forward_backward_sft_batch_zero_sync(&batch_ex, 1.0)?;
                 trainer.optim_step_zero_sync_auto(lr)?;
             }

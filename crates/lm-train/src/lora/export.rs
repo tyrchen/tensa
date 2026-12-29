@@ -68,6 +68,88 @@ impl<B: Backend> CausalLoraTrainer<B> {
         Ok(())
     }
 
+    /// Captures a host-RAM snapshot of every AdamW moment buffer (`m`, `v` in FP32 or Q8) so
+    /// zero-side-effect pre-flight probes and LR finders can restore exact optimizer state
+    /// (`clade:DES-560` §2).
+    ///
+    /// # Errors
+    /// Propagates GPU readback errors.
+    pub fn snapshot_optimizer_state(&self) -> Result<BTreeMap<String, Vec<u8>>> {
+        let mut raw = BTreeMap::new();
+        for p in self.layers.iter().flat_map(LayerLora::iter) {
+            let k = p.key();
+            let a_n = p.rank * p.in_dim;
+            let b_n = p.out_dim * p.rank;
+            for (tag, opt, n) in [("a", &p.a_opt, a_n), ("b", &p.b_opt, b_n)] {
+                match opt {
+                    AdamState::Fp32 { m, v } => {
+                        raw.insert(format!("{k}.{tag}_m"), self.read_gpu_bytes(m, n * 4)?);
+                        raw.insert(format!("{k}.{tag}_v"), self.read_gpu_bytes(v, n * 4)?);
+                    }
+                    AdamState::Q8 {
+                        m_q8,
+                        m_abs,
+                        v_q8,
+                        v_abs,
+                    } => {
+                        let blocks = n.div_ceil(ADAMW_Q8_BLOCK_SIZE);
+                        raw.insert(format!("{k}.{tag}_m_q8"), self.read_gpu_bytes(m_q8, n)?);
+                        raw.insert(
+                            format!("{k}.{tag}_m_abs"),
+                            self.read_gpu_bytes(m_abs, blocks * 4)?,
+                        );
+                        raw.insert(format!("{k}.{tag}_v_q8"), self.read_gpu_bytes(v_q8, n)?);
+                        raw.insert(
+                            format!("{k}.{tag}_v_abs"),
+                            self.read_gpu_bytes(v_abs, blocks * 4)?,
+                        );
+                    }
+                }
+            }
+        }
+        Ok(raw)
+    }
+
+    /// Restores AdamW optimizer moment buffers previously captured by
+    /// [`Self::snapshot_optimizer_state`].
+    ///
+    /// # Errors
+    /// Returns [`LmTrainError::Weight`] on missing keys or propagates GPU upload errors.
+    pub fn restore_optimizer_state(&mut self, snap: &BTreeMap<String, Vec<u8>>) -> Result<()> {
+        let dev = self.model.dev.as_ref();
+        let get = |key: String| -> Result<&[u8]> {
+            snap.get(&key)
+                .map(Vec::as_slice)
+                .ok_or_else(|| LmTrainError::Weight {
+                    name: key,
+                    reason: "optimizer state snapshot missing buffer".to_owned(),
+                })
+        };
+        for p in self.layers.iter_mut().flat_map(LayerLora::iter_mut) {
+            let k = p.key();
+            for (tag, opt) in [("a", &mut p.a_opt), ("b", &mut p.b_opt)] {
+                match opt {
+                    AdamState::Fp32 { m, v } => {
+                        dev.write_device_bytes_at(m, 0, get(format!("{k}.{tag}_m"))?)?;
+                        dev.write_device_bytes_at(v, 0, get(format!("{k}.{tag}_v"))?)?;
+                    }
+                    AdamState::Q8 {
+                        m_q8,
+                        m_abs,
+                        v_q8,
+                        v_abs,
+                    } => {
+                        dev.write_device_bytes_at(m_q8, 0, get(format!("{k}.{tag}_m_q8"))?)?;
+                        dev.write_device_bytes_at(m_abs, 0, get(format!("{k}.{tag}_m_abs"))?)?;
+                        dev.write_device_bytes_at(v_q8, 0, get(format!("{k}.{tag}_v_q8"))?)?;
+                        dev.write_device_bytes_at(v_abs, 0, get(format!("{k}.{tag}_v_abs"))?)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Atomically persists the FULL resumable training state (`trainer_state.safetensors` +
     /// `state_meta.json`): FP32 master LoRA weights + complete FP32 or 8-bit AdamW optimizer
     /// states + step + epoch + data cursor + RNG state, verified by BLAKE3.

@@ -48,7 +48,7 @@ const MAX_HTTP_PEER_REWARDS: usize = 128;
 
 /// Rejects host-exec (`cmd:`, `exit-code:`) and arbitrary-file-read (`json-schema:<path>`) specs
 /// at the HTTP boundary; remote callers must use pure in-process verifiers or `inlineSchema`.
-fn validate_http_verifier_spec(
+pub(crate) fn validate_http_verifier_spec(
     spec: &str,
     label: &str,
 ) -> Result<(), (StatusCode, &'static str, String)> {
