@@ -15,7 +15,7 @@ use half::bf16;
 use safetensors::{Dtype as StDtype, tensor::TensorView};
 use tensa_autograd::Variable;
 use tensa_core::{
-    SyncAuditGuard, SyncAuditMode,
+    Backend, SyncAuditGuard, SyncAuditMode,
     amp::{AutocastPolicy, autocast},
 };
 use tensa_cpu::CpuContext;
@@ -525,6 +525,132 @@ fn run_phase4_suite<B: PrimBackend + TrainBackend>(backend: &Arc<B>) -> TestResu
 fn test_should_pass_phase4_distill_and_multimodal_on_cpu() -> TestResult<()> {
     let cpu = Arc::new(CpuContext::new());
     run_phase4_suite(&cpu)
+}
+
+#[test]
+fn test_should_map_student_input_ids_for_cross_vocab_online_teacher_topk() -> TestResult<()> {
+    let cpu = Arc::new(CpuContext::new());
+    let tmp = tempfile::tempdir()?;
+    let teacher_dir = tmp.path().join("teacher_v24");
+    build_synthetic_qwen3_dir(&teacher_dir, 24, 32, 64, 1, 777)?;
+
+    let teacher = CausalLmModel::load(Arc::clone(&cpu), &teacher_dir)?;
+    let distill_ops = cpu.load_distill_ops()?;
+
+    // 1) Reversed bijection student_id `s` -> teacher_id `23 - s`: If input_ids were NOT mapped
+    //    through `student_to_teacher`, the teacher would embed `[1, 2, 3, 4]` instead of `[22, 21,
+    //    20, 19]` and produce completely different probs!
+    let vm_perm = VocabIndexMap {
+        student_vocab_size: 24,
+        teacher_vocab_size: 24,
+        student_to_teacher: (0..24_u32).map(|s| Some(23 - s)).collect(),
+    };
+    let student_perm_ex = CausalExample::from_prompt_completion(&[1, 2], &[3, 4], 16)?;
+    let teacher_perm_ex = CausalExample::from_prompt_completion(&[22, 21], &[20, 19], 16)?;
+
+    let mapped = extract_teacher_topk_from_model_1mib(
+        &teacher,
+        &distill_ops,
+        &[&student_perm_ex],
+        4,
+        1.0,
+        0.0,
+        true,
+        Some(&vm_perm),
+    )?;
+    let direct_unmapped = extract_teacher_topk_from_model_1mib(
+        &teacher,
+        &distill_ops,
+        &[&teacher_perm_ex],
+        4,
+        1.0,
+        0.0,
+        true,
+        None,
+    )?;
+
+    let read_f32s = |buf: &_, n: usize| -> TestResult<Vec<f32>> {
+        let mut raw = vec![0_u8; n * 4];
+        cpu.read_device_bytes_at(buf, 0, &mut raw)?;
+        Ok(raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
+            .collect())
+    };
+    let read_u32s = |buf: &_, n: usize| -> TestResult<Vec<u32>> {
+        let mut raw = vec![0_u8; n * 4];
+        cpu.read_device_bytes_at(buf, 0, &mut raw)?;
+        Ok(raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| u32::from_le_bytes(b))
+            .collect())
+    };
+
+    let mp = read_f32s(&mapped.topk_probs, mapped.seq_len * mapped.top_k)?;
+    let dp = read_f32s(
+        &direct_unmapped.topk_probs,
+        direct_unmapped.seq_len * direct_unmapped.top_k,
+    )?;
+    let mids = read_u32s(&mapped.topk_ids, mapped.seq_len * mapped.top_k)?;
+    let dids = read_u32s(
+        &direct_unmapped.topk_ids,
+        direct_unmapped.seq_len * direct_unmapped.top_k,
+    )?;
+
+    assert_eq!(mp.len(), dp.len());
+    for (a, b) in mp.iter().zip(&dp) {
+        assert!(
+            (a - b).abs() < 1e-5,
+            "cross-vocab topk prob mismatch: {a} vs {b}"
+        );
+    }
+    for (&mid, &did) in mids.iter().zip(&dids) {
+        assert_eq!(mid, 23 - did, "output topk id must invert bijection");
+    }
+
+    // 2) Pruned student vocab (8 < 24) with an unmapped `None` entry (must fall back safely to
+    //    teacher token 0 without OOB and output valid student IDs `< 8` or `u32::MAX`).
+    let vm_pruned = VocabIndexMap {
+        student_vocab_size: 8,
+        teacher_vocab_size: 24,
+        student_to_teacher: vec![
+            Some(18),
+            Some(19),
+            Some(20),
+            Some(21),
+            Some(22),
+            Some(23),
+            None,
+            Some(5),
+        ],
+    };
+    let pruned_ex = CausalExample::from_prompt_completion(&[0, 6], &[2, 7], 16)?;
+    let pruned_out = extract_teacher_topk_from_model_1mib(
+        &teacher,
+        &distill_ops,
+        &[&pruned_ex],
+        4,
+        1.0,
+        0.0,
+        true,
+        Some(&vm_pruned),
+    )?;
+    let pruned_ids = read_u32s(&pruned_out.topk_ids, pruned_out.seq_len * pruned_out.top_k)?;
+    let pruned_probs = read_f32s(
+        &pruned_out.topk_probs,
+        pruned_out.seq_len * pruned_out.top_k,
+    )?;
+    assert!(pruned_probs.iter().all(|p| p.is_finite() && *p >= 0.0));
+    assert!(
+        pruned_ids
+            .iter()
+            .all(|&id| id == u32::MAX || (id as usize) < vm_pruned.student_vocab_size)
+    );
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]

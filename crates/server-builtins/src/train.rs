@@ -2443,10 +2443,11 @@ async fn start_train_job(
     };
     let unified_full_method = match req_method_str.as_str() {
         "auto" | "sft_lora" | "dpo" | "grpo" => None,
-        "simpo" | "orpo" | "kto" => {
+        "simpo" | "orpo" | "kto" | "asr" | "reranker" => {
             return TrainApiError::bad_request(format!(
-                "`method: \"{req_method_str}\"` requires `tensa train run` or the Remote Worker \
-                 Queue (`TrainRecipeV2`); local Studio jobs currently support `auto`, `sft_lora`, \
+                "`method: \"{req_method_str}\"` executes via `TrainRecipeV2` on the Remote Worker \
+                 Queue (`POST /v1/train/worker/enqueue`) or `tensa train {req_method_str}` / \
+                 `tensa train run`; local Studio jobs currently support `auto`, `sft_lora`, \
                  `dpo`, `grpo`, `full_ft`, `full_qat`, and `distill`"
             ))
             .into_response();

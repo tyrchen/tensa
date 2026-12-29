@@ -313,15 +313,6 @@ pub fn extract_teacher_topk_with_scratch_1mib<B: TrainBackend>(
     let d = cfg.hidden_size;
     scratch.ensure_capacity(dev, cfg, total_s, max_seq_len)?;
 
-    let mut ids_i32 = Vec::with_capacity(total_s);
-    let mut pos_ids = Vec::with_capacity(total_s);
-    for &ex in examples {
-        ids_i32.extend(ex.input_ids.iter().map(|&id| id as i32));
-        pos_ids.extend(0..ex.seq_len() as u32);
-    }
-    let ids_buf = dev.device_buffer_from_slice(&ids_i32)?;
-    let pos_buf = dev.device_buffer_from_slice(&pos_ids)?;
-
     let map_buf_opt = if let Some(vm) = vocab_map {
         vm.validate()?;
         let t2s = vm.to_teacher_to_student_u32();
@@ -329,6 +320,32 @@ pub fn extract_teacher_topk_with_scratch_1mib<B: TrainBackend>(
     } else {
         None
     };
+
+    let mut ids_i32 = Vec::with_capacity(total_s);
+    let mut pos_ids = Vec::with_capacity(total_s);
+    for &ex in examples {
+        if let Some(vm) = vocab_map {
+            ids_i32.extend(ex.input_ids.iter().map(|&id| {
+                let mapped = vm
+                    .student_to_teacher
+                    .get(id as usize)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(0);
+                let clamped = if cfg.vocab_size > 0 {
+                    (mapped as usize).min(cfg.vocab_size - 1)
+                } else {
+                    0
+                };
+                clamped as i32
+            }));
+        } else {
+            ids_i32.extend(ex.input_ids.iter().map(|&id| id as i32));
+        }
+        pos_ids.extend(0..ex.seq_len() as u32);
+    }
+    let ids_buf = dev.device_buffer_from_slice(&ids_i32)?;
+    let pos_buf = dev.device_buffer_from_slice(&pos_ids)?;
 
     let topk_probs = dev.alloc_zeroed_buffer((total_s * top_k * 4).max(16), Placement::Device)?;
     let topk_ids = dev.alloc_zeroed_buffer((total_s * top_k * 4).max(16), Placement::Device)?;

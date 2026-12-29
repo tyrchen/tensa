@@ -52,9 +52,12 @@ pub enum TrainMode {
     /// [Rule-Verified RL] Optimize reasoning/format via GRPO/RLOO whenever an automatic rule
     /// (`exact`, `json`, `regex`, `exit-code`, `cmd`) can score completions.
     Grpo(TrainGrpoArgs),
-    /// [Speech ASR] Fine-tune Cohere Transcribe 2.0 ASR domain vocabulary (~544 KiB LoRA, 0 ms
-    /// runtime overhead when fused).
+    /// [Speech ASR] Fine-tune multimodal `AuT` (`Qwen3-ASR` style) or Cohere Transcribe 2.0 ASR
+    /// models with per-submodule policies (`encoder`, `projector`, `llm`) and KL regularization.
     Asr(TrainAsrArgs),
+    /// [Reranker] Train a bidirectional cross-encoder listwise candidate reranker with optional
+    /// teacher KL distillation and Group-STE QAT.
+    Reranker(TrainRerankerArgs),
     /// [Routing] Train a fast truncated-depth Model Router (`argmax_m (p_m(x) - lambda * c_m)`).
     Router(TrainRouterArgs),
     /// [Docs Injection] Compress a documents folder into a `< 2 MiB` soft-prefix Context
@@ -905,16 +908,19 @@ pub struct TrainMergeArgs {
     pub out: PathBuf,
 }
 
-/// Arguments for `tensa train asr` (zero-PyTorch Cohere Transcribe 2.0 LM-Head LoRA).
+/// Arguments for `tensa train asr` (multimodal `AuT`/`Qwen3-ASR` or Cohere Transcribe 2.0 ASR).
 #[derive(Debug, Args)]
 pub struct TrainAsrArgs {
-    /// Cohere Transcribe 2.0 model shorthand (`nano`, `full`), HF repo ID, or local directory.
+    /// ASR model preset (`nano`, `full`), HF repo ID (`Qwen/Qwen3-ASR-0.6B`), or local directory.
     #[arg(long, default_value = "nano")]
     pub model: String,
+    /// ASR architecture selector (`auto`, `cohere`, or `aut-asr`). `auto` inspects `config.json`.
+    #[arg(long, default_value = "auto")]
+    pub arch: String,
     /// Audio-transcript dataset JSONL (`{"audio": "clip.wav", "text": "target transcript"}`).
     #[arg(long)]
     pub data: PathBuf,
-    /// Output directory for BLAKE3-verified `asr_lora.safetensors` bundle.
+    /// Output directory for exported Safetensors adapter/checkpoint bundle.
     #[arg(long, short)]
     pub out: PathBuf,
     /// Language prompt code (`en`, `zh`, `ja`, `fr`, `de`, `es`, `auto`, ...).
@@ -926,17 +932,30 @@ pub struct TrainAsrArgs {
     /// Frozen ASR encoder/decoder precision (`bf16`, `q8`, or `q4`).
     #[arg(long, default_value = "bf16")]
     pub precision: String,
-    /// LoRA rank `r` (`1..=512`).
+    /// Audio encoder submodule policy for `aut-asr` (`freeze`, `lora`, `dora`, `qat`, `full`).
+    #[arg(long, default_value = "lora")]
+    pub encoder_policy: String,
+    /// Cross-modal projector submodule policy for `aut-asr` (`freeze`, `lora`, `dora`, `qat`,
+    /// `full`).
+    #[arg(long, default_value = "full")]
+    pub projector_policy: String,
+    /// LLM backbone/head submodule policy for `aut-asr` (`freeze`, `lora`, `dora`, `qat`, `full`).
+    #[arg(long, default_value = "lora")]
+    pub llm_policy: String,
+    /// Optional existing adapter directory to warm-start from.
+    #[arg(long)]
+    pub init_adapter: Option<PathBuf>,
+    /// LoRA / DoRA rank `r` (`1..=512`).
     #[arg(long, default_value_t = 16)]
     pub rank: usize,
-    /// LoRA alpha scaling (defaults to `2 * rank`).
+    /// LoRA / DoRA alpha scaling (defaults to `2 * rank`).
     #[arg(long)]
     pub alpha: Option<f32>,
     /// KL-to-base regularization weight (`0.1` prevents catastrophic forgetting on general
     /// speech).
     #[arg(long, default_value_t = 0.1)]
     pub kl_coef: f32,
-    /// Training epochs over cached teacher-forcing decoder states.
+    /// Training epochs.
     #[arg(long, default_value_t = 30)]
     pub epochs: usize,
     /// Peak AdamW learning rate.
@@ -948,6 +967,82 @@ pub struct TrainAsrArgs {
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
+    /// Print static parameter and memory plan without allocating GPU memory and exit.
+    #[arg(long)]
+    pub plan: bool,
+    /// Print static plan as JSON without allocating GPU memory and exit.
+    #[arg(long)]
+    pub plan_json: bool,
+    /// Validate config and print plan without running training.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// Arguments for `tensa train reranker` (bidirectional cross-encoder listwise reranker).
+#[derive(Debug, Args)]
+pub struct TrainRerankerArgs {
+    /// Local HF checkpoint directory, preset (`qwen3-0.6b`, `qwen3-1.7b`), or HF `owner/repo`.
+    #[arg(long, default_value = "qwen3-0.6b")]
+    pub model: String,
+    /// Candidate-group JSONL (`{"context": "...", "query": "...", "candidates": [...], "gold_idx":
+    /// 0, "base_scores": [...], "teacher_scores": [...]}`).
+    #[arg(long)]
+    pub data: PathBuf,
+    /// Optional held-out evaluation candidate-group JSONL.
+    #[arg(long)]
+    pub eval_data: Option<PathBuf>,
+    /// Output directory for exported `model.safetensors` + `reranker_config.json`.
+    #[arg(long, short)]
+    pub out: PathBuf,
+    /// Optional truncated bidirectional encoder depth (`1..=num_hidden_layers`; omit for full
+    /// depth).
+    #[arg(long)]
+    pub num_layers: Option<usize>,
+    /// Maximum packed sequence length in tokens.
+    #[arg(long, default_value_t = 256)]
+    pub max_seq_len: usize,
+    /// Training epochs.
+    #[arg(long, default_value_t = 3)]
+    pub epochs: usize,
+    /// Candidate groups per optimizer step.
+    #[arg(long, default_value_t = 4)]
+    pub batch: usize,
+    /// Peak AdamW learning rate.
+    #[arg(long, default_value_t = 1e-4)]
+    pub lr: f32,
+    /// Decoupled AdamW weight decay.
+    #[arg(long, default_value_t = 1e-2)]
+    pub weight_decay: f32,
+    /// Global L2 gradient clip norm (`<= 0` disables).
+    #[arg(long, default_value_t = 1.0)]
+    pub grad_clip: f32,
+    /// Teacher-score KL divergence weight (`0.0` disables).
+    #[arg(long, default_value_t = 0.0)]
+    pub teacher_kl_coef: f32,
+    /// Softmax temperature `T > 0` for teacher KL divergence.
+    #[arg(long, default_value_t = 1.0)]
+    pub teacher_temperature: f32,
+    /// Residual weight added from optional `base_scores` (`0.0` disables).
+    #[arg(long, default_value_t = 0.0)]
+    pub base_score_weight: f32,
+    /// Optional Group-STE QAT bit width (`4` or `8`).
+    #[arg(long)]
+    pub qat_bits: Option<u32>,
+    /// Group-STE QAT group size (`32`, `64`, or `128`).
+    #[arg(long, default_value_t = 64)]
+    pub qat_group_size: u32,
+    /// Deterministic PRNG seed.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+    /// Print static plan without allocating GPU memory and exit.
+    #[arg(long)]
+    pub plan: bool,
+    /// Print static plan as JSON without allocating GPU memory and exit.
+    #[arg(long)]
+    pub plan_json: bool,
+    /// Validate config and print plan without running training.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// Arguments for `tensa train auto` (2-flag smart single-GPU training entrypoint).

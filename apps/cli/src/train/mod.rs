@@ -4,6 +4,7 @@
 
 mod alignment;
 mod args;
+mod asr_reranker;
 mod auto;
 mod data_eval;
 mod decider;
@@ -24,6 +25,7 @@ use std::{
 use alignment::{run_train_dpo, run_train_grpo};
 use anyhow::{Context, Result, bail};
 pub use args::*;
+use asr_reranker::{run_train_asr, run_train_reranker};
 use auto::run_train_auto;
 pub use data_eval::{DataArgs, EvalArgs, run_data, run_eval};
 use decider::cosine_lr;
@@ -39,7 +41,7 @@ use lm::{run_train_dus, run_train_full, run_train_full_with_overrides, run_train
 use merge::run_train_merge;
 use recipe::{run_train_from_config, run_train_init, run_train_runs, run_train_sweep};
 pub use specialized::{LocalLmChatOptions, run_local_lm_chat, run_route};
-use specialized::{run_train_asr, run_train_cartridge, run_train_router};
+use specialized::{run_train_cartridge, run_train_router};
 use tensa_lm_train::{
     AdvantageMode as LmAdvantageMode, BaseQuantMode as LmQuantMode, CausalLmConfig,
     TrainPlanRequest, count_jsonl_examples, estimate_training_plan,
@@ -74,6 +76,7 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
         TrainMode::Cartridge(a) => run_train_cartridge(a),
         TrainMode::Merge(a) => run_train_merge(a),
         TrainMode::Asr(a) => run_train_asr(a),
+        TrainMode::Reranker(a) => run_train_reranker(a),
         TrainMode::Runs(a) => run_train_runs(a),
         TrainMode::TraceImport(a) => run_train_trace_import(a),
         TrainMode::VerifyArtifact(a) => run_train_verify_artifact(a),

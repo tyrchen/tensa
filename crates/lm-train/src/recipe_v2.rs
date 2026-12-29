@@ -57,6 +57,8 @@ pub enum TrainMethodV2 {
     Cartridge,
     /// Audio/ASR encoder+projector+decoder multi-modal fine-tuning.
     Asr,
+    /// Bidirectional cross-encoder / listwise candidate reranker fine-tuning.
+    Reranker,
     /// Vision-Language multi-modal fine-tuning.
     Vlm,
     /// Vision Diffusion / DiT / LoRA / Flow-Matching training.
@@ -112,6 +114,9 @@ pub struct ModelSpecV2 {
     /// Optional warm-start PEFT adapter directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub init_adapter: Option<PathBuf>,
+    /// Optional backbone layer count cap (e.g., truncated bidirectional reranker depth).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub num_layers: Option<usize>,
 }
 
 impl Default for ModelSpecV2 {
@@ -128,6 +133,7 @@ impl Default for ModelSpecV2 {
             dus: None,
             submodules: BTreeMap::new(),
             init_adapter: None,
+            num_layers: None,
         }
     }
 }
@@ -262,6 +268,22 @@ pub enum LossTermSpecV2 {
         /// Undesirable weight.
         #[serde(default = "default_one")]
         lambda_u: f32,
+    },
+    /// Listwise cross-encoder reranking loss with optional teacher KL distillation and base-score
+    /// residual weighting.
+    ListwiseRerank {
+        /// Weight on hard-label listwise cross-entropy.
+        #[serde(default = "default_one")]
+        weight: f32,
+        /// Weight on teacher-score KL divergence (`0.0` disables).
+        #[serde(default)]
+        teacher_kl_weight: f32,
+        /// Softmax temperature for teacher KL divergence (`> 0`).
+        #[serde(default = "default_one")]
+        temperature: f32,
+        /// Residual weight added from optional input `base_scores` (`0.0` disables).
+        #[serde(default)]
+        base_score_weight: f32,
     },
 }
 
@@ -618,6 +640,7 @@ impl TryFrom<TrainRecipeConfig> for TrainRecipeV2 {
                 dus: None,
                 submodules: BTreeMap::new(),
                 init_adapter: v1.init_adapter,
+                num_layers: None,
             },
             precision: PrecisionSpecV2 {
                 dtype: "bf16".to_owned(),

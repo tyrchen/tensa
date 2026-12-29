@@ -19,6 +19,7 @@
 pub mod agent_rl;
 pub mod alignment;
 pub mod artifact;
+pub mod asr_train;
 pub mod backbone_dispatch;
 pub mod backbone_registry;
 pub mod checkpoint;
@@ -53,6 +54,7 @@ pub mod qwen4_train;
 pub mod recipe_config;
 pub mod recipe_v2;
 pub mod recipes;
+pub mod reranker;
 pub mod reward;
 pub mod rl;
 pub mod rl_policy;
@@ -81,6 +83,13 @@ pub use artifact::{
     SealArtifactParams, build_artifact_probe, canonical_probe_messages, compute_template_digests,
     encode_text_with_tokenizer_file, read_artifact_manifest, seal_artifact_dir, sha256_hex_bytes,
     sha256_hex_file, verify_artifact_dir,
+};
+pub use asr_train::{
+    AsrArchKind, AsrPairExample, AutAsrEpochMetrics, AutAsrExportReport, AutAsrModelSpec,
+    AutAsrSample, AutAsrTrainConfig, AutAsrTrainPlan, AutAsrTrainer, detect_asr_arch,
+    encode_asr_target_tokens, estimate_aut_asr_plan, extract_asr_mel_tensor, load_asr_pairs_jsonl,
+    load_asr_samples_for_model_dir, parse_submodule_policy, parse_wav_bytes_mono_16k,
+    read_wav_mono_16k,
 };
 pub use backbone_dispatch::{
     DetectedBackboneSpec, MoeTrainBackbone, UnifiedBackboneTrainConfig, UnifiedBackboneTrainReport,
@@ -181,7 +190,7 @@ pub use moe_recipes::{
 };
 pub use multimodal::{
     AuTAudioTower, AuTAudioTowerConfig, ModalityEncoder, MultimodalProjector, MultimodalWrapper,
-    MultimodalWrapperConfig, NamedTrainableParam, PolicyLinear,
+    MultimodalWrapperConfig, NamedOptimParam, NamedTrainableParam, PolicyLinear,
 };
 pub use nemotron_train::{NemotronBlockKind, NemotronTrainConfig, NemotronTrainModel};
 pub use packing::{
@@ -212,6 +221,12 @@ pub use recipes::{
     CartridgeConfig, CartridgeExample, CartridgeStepStats, CartridgeTrainer, ModelRouter,
     ModelRouterConfig, RouterEvalMetrics, RouterExample, RouterPrediction, RouterSpec,
     TopKTeacherTarget, extract_truncated_hidden, load_router_jsonl,
+};
+pub use reranker::{
+    BidirectionalRerankerModel, RerankerConfig, RerankerEpochMetrics, RerankerEvalMetrics,
+    RerankerExportReport, RerankerGroupRecord, RerankerTrainConfig, RerankerTrainer,
+    TokenizedRerankerGroup, load_reranker_jsonl, load_reranker_jsonl_with_model_dir,
+    load_reranker_records_jsonl, tokenize_reranker_group,
 };
 pub use reward::{ExternalRewardVerifier, RewardVerifier};
 pub use rl::{

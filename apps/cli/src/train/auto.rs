@@ -106,6 +106,8 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
             }
             RecommendedMethod::Dpo => "dpo",
             RecommendedMethod::Grpo => "grpo",
+            RecommendedMethod::Asr => "asr",
+            RecommendedMethod::Reranker => "reranker",
             _ => "sft_lora",
         };
         return super::dispatch::dispatch_remote_training(
@@ -200,11 +202,16 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
         DetectedDatasetKind::Asr => {
             run_train_asr(TrainAsrArgs {
                 model: chosen_model.clone(),
+                arch: "auto".to_owned(),
                 data: data_path,
                 out: args.out,
                 language: "en".to_owned(),
                 mode: "verbatim".to_owned(),
                 precision: "bf16".to_owned(),
+                encoder_policy: "lora".to_owned(),
+                projector_policy: "full".to_owned(),
+                llm_policy: "lora".to_owned(),
+                init_adapter: args.init_adapter,
                 rank: args.rank.unwrap_or(16),
                 alpha: None,
                 kl_coef: 0.1,
@@ -212,6 +219,9 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
                 lr: 3e-3,
                 weight_decay: 1e-2,
                 seed: args.seed,
+                plan: false,
+                plan_json: false,
+                dry_run: false,
             })?;
             return maybe_push_to_hub(
                 push_repo.as_deref(),
@@ -219,6 +229,37 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
                 false,
                 push_private,
                 &format!("Upload tensa ASR LoRA adapter ({chosen_model})"),
+            );
+        }
+        DetectedDatasetKind::Reranker => {
+            run_train_reranker(TrainRerankerArgs {
+                model: chosen_model.clone(),
+                data: data_path,
+                eval_data: args.eval_data,
+                out: args.out,
+                num_layers: None,
+                max_seq_len: plan.max_seq_len,
+                epochs: args.epochs.unwrap_or(3),
+                batch: plan.batch_size,
+                lr: smart_rec.lr,
+                weight_decay: 1e-2,
+                grad_clip: 1.0,
+                teacher_kl_coef: 0.0,
+                teacher_temperature: 1.0,
+                base_score_weight: 0.0,
+                qat_bits: smart_rec.qat_bits,
+                qat_group_size: 64,
+                seed: args.seed,
+                plan: false,
+                plan_json: false,
+                dry_run: false,
+            })?;
+            return maybe_push_to_hub(
+                push_repo.as_deref(),
+                &out_dir_for_push,
+                false,
+                push_private,
+                &format!("Upload tensa Reranker model ({chosen_model})"),
             );
         }
         DetectedDatasetKind::Dpo => {

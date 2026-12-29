@@ -486,6 +486,8 @@ export async function fetchTrainRunDetails(runId: string): Promise<TrainRunDetai
   return (await resp.json()) as TrainRunDetailsResponse;
 }
 
+export type SubmodulePolicy = "freeze" | "lora" | "dora" | "qat" | "full";
+
 export interface StartTrainJobPayload {
   model: string;
   outDir: string;
@@ -514,7 +516,9 @@ export interface StartTrainJobPayload {
     | "grpo"
     | "full_ft"
     | "full_qat"
-    | "distill";
+    | "distill"
+    | "asr"
+    | "reranker";
   qatBits?: 4 | 8;
   teacherModel?: string;
   teacherCache?: string;
@@ -658,7 +662,7 @@ export interface SmartPlanResponse {
 }
 
 export async function fetchSmartTrainPlan(payload: {
-  datasetKind?: "sft" | "dpo" | "grpo" | "asr" | "text_corpus";
+  datasetKind?: "sft" | "dpo" | "grpo" | "asr" | "reranker" | "text_corpus";
   numExamples: number;
   p95SeqLen?: number;
   modelParams?: number;
@@ -786,8 +790,17 @@ export async function fetchWorkerStatus(): Promise<WorkerStatusResponse> {
 }
 
 export interface BuildTrainRecipeV2Input {
-  method: "sft_lora" | "full_ft" | "full_qat" | "distill" | "dpo" | "grpo";
+  method:
+    | "sft_lora"
+    | "full_ft"
+    | "full_qat"
+    | "distill"
+    | "dpo"
+    | "grpo"
+    | "asr"
+    | "reranker";
   model: string;
+  modelFamily?: string;
   data: string;
   out: string;
   evalData?: string;
@@ -795,11 +808,18 @@ export interface BuildTrainRecipeV2Input {
   rank?: number;
   targets?: string;
   initAdapter?: string;
+  numLayers?: number;
+  submodules?: Record<string, SubmodulePolicy>;
   epochs?: number;
+  maxSeqLen?: number;
   neftuneAlpha?: number;
   systemPrompt?: string;
   rlReward?: string;
   qatBits?: number;
+  klCoef?: number;
+  teacherKlWeight?: number;
+  teacherTemperature?: number;
+  baseScoreWeight?: number;
   teacherSource?: string;
   teacherOfflineCache?: boolean;
 }
@@ -811,20 +831,50 @@ export interface BuildTrainRecipeV2Input {
 export function buildTrainRecipeV2(input: BuildTrainRecipeV2Input): Record<string, unknown> {
   const isQat = input.method === "full_qat";
   const isDistill = input.method === "distill";
+  const isAsr = input.method === "asr";
+  const isReranker = input.method === "reranker";
+  const wantsQat =
+    isQat || (isReranker && (input.qatBits === 4 || input.qatBits === 8));
   const bits = input.qatBits === 8 ? 8 : 4;
+
+  const losses: Array<Record<string, unknown>> = [];
+  if (isAsr && input.klCoef !== undefined && input.klCoef > 0) {
+    losses.push({
+      kind: "anchorSelfKl",
+      weight: input.klCoef,
+      temperature: 1.0,
+    });
+  }
+  if (isReranker) {
+    losses.push({
+      kind: "listwiseRerank",
+      weight: 1.0,
+      teacherKlWeight: Math.max(0, input.teacherKlWeight ?? 0),
+      temperature: Math.max(0.1, input.teacherTemperature ?? 1.0),
+      baseScoreWeight: input.baseScoreWeight ?? 0,
+    });
+  }
+
   return {
     schemaVersion: 2,
     method: input.method,
     model: {
       path: input.model,
+      ...(input.modelFamily ? { family: input.modelFamily } : {}),
       ...(input.quant ? { quant: input.quant } : {}),
       ...(input.rank !== undefined && input.rank > 0 ? { rank: input.rank } : {}),
       ...(input.targets ? { targets: input.targets } : {}),
       ...(input.initAdapter ? { initAdapter: input.initAdapter } : {}),
+      ...(input.numLayers !== undefined && input.numLayers > 0
+        ? { numLayers: input.numLayers }
+        : {}),
+      ...(input.submodules && Object.keys(input.submodules).length > 0
+        ? { submodules: input.submodules }
+        : {}),
     },
     precision: {
       dtype: "bf16",
-      ...(isQat
+      ...(wantsQat
         ? {
             qat: {
               defaultScheme: { scheme: "mlxAffine", bits, groupSize: 64 },
@@ -835,6 +885,7 @@ export function buildTrainRecipeV2(input: BuildTrainRecipeV2Input): Record<strin
           }
         : {}),
     },
+    ...(losses.length > 0 ? { losses } : {}),
     ...(isDistill && input.teacherSource
       ? {
           teacher: {
@@ -847,7 +898,11 @@ export function buildTrainRecipeV2(input: BuildTrainRecipeV2Input): Record<strin
       : {}),
     data: {
       trainPath: input.data,
+      ...(isAsr ? { format: "audio" } : {}),
       ...(input.evalData ? { evalPath: input.evalData } : {}),
+      ...(input.maxSeqLen !== undefined && input.maxSeqLen > 0
+        ? { maxSeqLen: input.maxSeqLen }
+        : {}),
       ...(input.systemPrompt ? { system: input.systemPrompt } : {}),
     },
     train: {

@@ -375,6 +375,8 @@ pub fn dispatch_remote_training(
             "distill" => TrainMethodV2::Distill,
             "dpo" => TrainMethodV2::Dpo,
             "grpo" => TrainMethodV2::Grpo,
+            "asr" => TrainMethodV2::Asr,
+            "reranker" => TrainMethodV2::Reranker,
             _ => TrainMethodV2::SftLora,
         },
         ..TrainRecipeV2::default()

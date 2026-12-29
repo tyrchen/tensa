@@ -79,7 +79,6 @@ pub(super) fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                 | TrainMethodV2::Orpo
                 | TrainMethodV2::Kto
                 | TrainMethodV2::Ppo
-                | TrainMethodV2::Asr
                 | TrainMethodV2::Vlm
                 | TrainMethodV2::Diffusion
                 | TrainMethodV2::AudioCfm
@@ -380,21 +379,114 @@ pub(super) fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
             Ok(())
         }
         TrainMethodV2::Distill => run_train_distill_v2(&recipe, args.dry_run),
-        TrainMethodV2::Asr => run_train_asr(TrainAsrArgs {
-            model: chosen_model,
-            data: PathBuf::from(recipe.data.train_path),
-            out: recipe.train.out,
-            language: "auto".to_owned(),
-            mode: "verbatim".to_owned(),
-            precision: recipe.model.quant,
-            rank: recipe.model.rank,
-            alpha: recipe.model.alpha,
-            kl_coef: 0.1,
-            epochs: recipe.train.epochs,
-            lr: recipe.optimizer.lr,
-            weight_decay: recipe.optimizer.weight_decay,
-            seed: recipe.train.seed,
-        }),
+        TrainMethodV2::Asr => {
+            let mm_cfg = MultimodalWrapperConfig::from_submodules_map(
+                &recipe.model.submodules,
+                recipe.model.rank,
+                recipe.model.alpha,
+            );
+            let policy_str = |p: SubmodulePolicy| match p {
+                SubmodulePolicy::Freeze => "freeze",
+                SubmodulePolicy::Lora => "lora",
+                SubmodulePolicy::Dora => "dora",
+                SubmodulePolicy::Qat => "qat",
+                SubmodulePolicy::Full => "full",
+            };
+            let kl_coef = recipe
+                .losses
+                .iter()
+                .find_map(|l| match l {
+                    LossTermSpecV2::AnchorSelfKl { weight, .. } => Some(*weight),
+                    _ => None,
+                })
+                .unwrap_or(0.1);
+            run_train_asr(TrainAsrArgs {
+                model: chosen_model.clone(),
+                arch: recipe.model.family,
+                data: PathBuf::from(recipe.data.train_path),
+                out: recipe.train.out,
+                language: "auto".to_owned(),
+                mode: "verbatim".to_owned(),
+                precision: recipe.model.quant,
+                encoder_policy: policy_str(mm_cfg.encoder_policy).to_owned(),
+                projector_policy: policy_str(mm_cfg.projector_policy).to_owned(),
+                llm_policy: policy_str(mm_cfg.llm_policy).to_owned(),
+                init_adapter: recipe.model.init_adapter,
+                rank: recipe.model.rank,
+                alpha: recipe.model.alpha,
+                kl_coef,
+                epochs: recipe.train.epochs,
+                lr: recipe.optimizer.lr,
+                weight_decay: recipe.optimizer.weight_decay,
+                seed: recipe.train.seed,
+                plan: args.dry_run,
+                plan_json: false,
+                dry_run: args.dry_run,
+            })?;
+            if !args.dry_run {
+                maybe_push_to_hub(
+                    push_repo.as_deref(),
+                    &out_dir,
+                    false,
+                    push_private,
+                    &format!("Upload tensa ASR adapter ({chosen_model})"),
+                )?;
+            }
+            Ok(())
+        }
+        TrainMethodV2::Reranker => {
+            let (teacher_kl_coef, teacher_temperature, base_score_weight) = recipe
+                .losses
+                .iter()
+                .find_map(|l| match l {
+                    LossTermSpecV2::ListwiseRerank {
+                        teacher_kl_weight,
+                        temperature,
+                        base_score_weight,
+                        ..
+                    } => Some((*teacher_kl_weight, *temperature, *base_score_weight)),
+                    _ => None,
+                })
+                .unwrap_or((0.0, 1.0, 0.0));
+            let (qat_bits, qat_group_size) = recipe
+                .precision
+                .qat
+                .as_ref()
+                .and_then(|q| q.default_scheme.as_ref())
+                .map_or((None, 64), |s| (Some(s.bits), s.group_size));
+            run_train_reranker(TrainRerankerArgs {
+                model: chosen_model.clone(),
+                data: PathBuf::from(recipe.data.train_path),
+                eval_data: recipe.data.eval_path.map(PathBuf::from),
+                out: recipe.train.out,
+                num_layers: recipe.model.num_layers,
+                max_seq_len: recipe.data.max_seq_len,
+                epochs: recipe.train.epochs,
+                batch: recipe.train.batch,
+                lr: recipe.optimizer.lr,
+                weight_decay: recipe.optimizer.weight_decay,
+                grad_clip: recipe.optimizer.grad_clip_norm,
+                teacher_kl_coef,
+                teacher_temperature,
+                base_score_weight,
+                qat_bits,
+                qat_group_size,
+                seed: recipe.train.seed,
+                plan: args.dry_run,
+                plan_json: false,
+                dry_run: args.dry_run,
+            })?;
+            if !args.dry_run {
+                maybe_push_to_hub(
+                    push_repo.as_deref(),
+                    &out_dir,
+                    false,
+                    push_private,
+                    &format!("Upload tensa Reranker model ({chosen_model})"),
+                )?;
+            }
+            Ok(())
+        }
         TrainMethodV2::Vlm => {
             let mm_cfg = MultimodalWrapperConfig::from_submodules_map(
                 &recipe.model.submodules,
@@ -873,5 +965,171 @@ mod v2_cli_tests {
             plan_json: true,
         })
         .expect("v2 plan_json");
+    }
+
+    #[test]
+    fn test_should_parse_asr_and_reranker_cli_and_studio_v2_recipes_dry_run() {
+        let cli_asr = TestCli::try_parse_from([
+            "tensa",
+            "asr",
+            "--model",
+            "Qwen/Qwen3-ASR-0.6B",
+            "--arch",
+            "aut-asr",
+            "--data",
+            "asr.jsonl",
+            "--out",
+            "out_asr",
+            "--encoder-policy",
+            "lora",
+            "--projector-policy",
+            "full",
+            "--llm-policy",
+            "dora",
+            "--kl-coef",
+            "0.15",
+            "--dry-run",
+        ])
+        .expect("parse asr");
+        match cli_asr.train.mode {
+            TrainMode::Asr(a) => {
+                assert_eq!(a.arch, "aut-asr");
+                assert_eq!(a.encoder_policy, "lora");
+                assert_eq!(a.projector_policy, "full");
+                assert_eq!(a.llm_policy, "dora");
+                assert!((a.kl_coef - 0.15).abs() < 1e-6);
+                assert!(a.dry_run);
+            }
+            other => panic!("expected Asr, got {other:?}"),
+        }
+
+        let cli_rr = TestCli::try_parse_from([
+            "tensa",
+            "reranker",
+            "--model",
+            "qwen3-0.6b",
+            "--data",
+            "rerank.jsonl",
+            "--out",
+            "out_rr",
+            "--num-layers",
+            "6",
+            "--teacher-kl-coef",
+            "0.25",
+            "--base-score-weight",
+            "0.1",
+            "--qat-bits",
+            "4",
+            "--dry-run",
+        ])
+        .expect("parse reranker");
+        match cli_rr.train.mode {
+            TrainMode::Reranker(a) => {
+                assert_eq!(a.num_layers, Some(6));
+                assert_eq!(a.qat_bits, Some(4));
+                assert!((a.teacher_kl_coef - 0.25).abs() < 1e-6);
+                assert!((a.base_score_weight - 0.1).abs() < 1e-6);
+                assert!(a.dry_run);
+            }
+            other => panic!("expected Reranker, got {other:?}"),
+        }
+
+        // Exact JSON shape emitted by Studio `buildTrainRecipeV2` for `asr` and `reranker`.
+        let tmp = tempfile::tempdir().expect("tmp");
+        let asr_data = tmp.path().join("asr.jsonl");
+        std::fs::write(&asr_data, "{\"audio\":\"a.wav\",\"text\":\"hi\"}\n").expect("write");
+        let asr_recipe = tmp.path().join("studio_asr.json");
+        std::fs::write(
+            &asr_recipe,
+            serde_json::json!({
+                "schemaVersion": 2,
+                "method": "asr",
+                "model": {
+                    "path": "Qwen/Qwen3-ASR-0.6B",
+                    "family": "aut-asr",
+                    "rank": 16,
+                    "submodules": {
+                        "audio_tower": "lora",
+                        "projector": "full",
+                        "llm": "dora"
+                    }
+                },
+                "precision": { "dtype": "bf16" },
+                "losses": [
+                    { "kind": "anchorSelfKl", "weight": 0.1, "temperature": 1.0 }
+                ],
+                "data": {
+                    "trainPath": asr_data.display().to_string(),
+                    "format": "audio"
+                },
+                "train": {
+                    "out": tmp.path().join("out_asr").display().to_string(),
+                    "epochs": 2,
+                    "exportQuantized": false
+                }
+            })
+            .to_string(),
+        )
+        .expect("write asr recipe");
+        run_train_from_config(TrainRunConfigArgs {
+            config: asr_recipe,
+            dry_run: true,
+            plan_json: false,
+        })
+        .expect("studio asr recipe dry_run");
+
+        let rr_data = tmp.path().join("rerank.jsonl");
+        std::fs::write(
+            &rr_data,
+            "{\"context\":\"c\",\"query\":\"q\",\"candidates\":[\"a\",\"b\"],\"gold_idx\":0}\n",
+        )
+        .expect("write");
+        let rr_recipe = tmp.path().join("studio_reranker.json");
+        std::fs::write(
+            &rr_recipe,
+            serde_json::json!({
+                "schemaVersion": 2,
+                "method": "reranker",
+                "model": {
+                    "path": "qwen3-0.6b",
+                    "numLayers": 6
+                },
+                "precision": {
+                    "dtype": "bf16",
+                    "qat": {
+                        "defaultScheme": { "scheme": "mlxAffine", "bits": 4, "groupSize": 64 },
+                        "rules": [],
+                        "warmupSteps": 0,
+                        "clipGradOutsideRange": false
+                    }
+                },
+                "losses": [
+                    {
+                        "kind": "listwiseRerank",
+                        "weight": 1.0,
+                        "teacherKlWeight": 0.2,
+                        "temperature": 1.5,
+                        "baseScoreWeight": 0.1
+                    }
+                ],
+                "data": {
+                    "trainPath": rr_data.display().to_string(),
+                    "maxSeqLen": 256
+                },
+                "train": {
+                    "out": tmp.path().join("out_rr").display().to_string(),
+                    "epochs": 2,
+                    "exportQuantized": false
+                }
+            })
+            .to_string(),
+        )
+        .expect("write rr recipe");
+        run_train_from_config(TrainRunConfigArgs {
+            config: rr_recipe,
+            dry_run: true,
+            plan_json: false,
+        })
+        .expect("studio reranker recipe dry_run");
     }
 }
