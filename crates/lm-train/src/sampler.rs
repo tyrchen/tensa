@@ -357,7 +357,12 @@ impl<B: Backend> CausalSampler<B> {
             ));
         }
 
-        let total_cap = prompt_ids.len() + params.max_new_tokens;
+        let total_cap = prompt_ids
+            .len()
+            .checked_add(params.max_new_tokens)
+            .ok_or_else(|| {
+                LmTrainError::InvalidInput("prompt_ids + max_new_tokens overflows usize".to_owned())
+            })?;
         let dev = trainer.model.dev.as_ref();
         let cfg = &trainer.model.config;
         trainer.rope.ensure_capacity(dev, cfg, total_cap)?;
@@ -394,6 +399,100 @@ impl<B: Backend> CausalSampler<B> {
             entropies,
             finished_eos,
         })
+    }
+
+    /// Generates `group_size` rollouts for the SAME `prompt_ids` while executing prompt prefill
+    /// **exactly once** (`clade:DES-557` §2, `clade:PLAN-128` Phase 1.2).
+    ///
+    /// Positions `[0..P]` in `k_caches` / `v_caches` are read-only during autoregressive decode;
+    /// each rollout reuses the prefilled prefix in place and overwrites only `[P..P+C]`, achieving
+    /// `group_size`x less prefill compute with **0 extra KV VRAM**.
+    ///
+    /// # Errors
+    /// Returns [`LmTrainError::InvalidInput`] on empty prompt, `group_size == 0`, or invalid
+    /// sampling params, or propagates GPU execution errors.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn generate_rollout_group(
+        &mut self,
+        trainer: &mut CausalLoraTrainer<B>,
+        prompt_ids: &[u32],
+        group_size: usize,
+        params: &SamplingParams,
+        apply_lora: bool,
+        rng: &mut SplitMix64,
+    ) -> Result<Vec<GeneratedRollout>> {
+        if group_size == 0 {
+            return Err(LmTrainError::InvalidInput(
+                "group_size must be >= 1".to_owned(),
+            ));
+        }
+        if prompt_ids.is_empty() {
+            return Err(LmTrainError::InvalidInput(
+                "prompt_ids must not be empty".to_owned(),
+            ));
+        }
+        if params.max_new_tokens == 0 {
+            return Err(LmTrainError::InvalidInput(
+                "max_new_tokens must be >= 1".to_owned(),
+            ));
+        }
+
+        let total_cap = prompt_ids
+            .len()
+            .checked_add(params.max_new_tokens)
+            .ok_or_else(|| {
+                LmTrainError::InvalidInput("prompt_ids + max_new_tokens overflows usize".to_owned())
+            })?;
+        let dev = trainer.model.dev.as_ref();
+        let cfg = &trainer.model.config;
+        trainer.rope.ensure_capacity(dev, cfg, total_cap)?;
+        self.ensure_capacity(dev, cfg, total_cap)?;
+
+        // 1. Single shared prompt prefill -> populates KV cache [0..P] ONCE for all G rollouts.
+        let first_logits = self.run_step(trainer, prompt_ids, 0, apply_lora)?;
+
+        let mut results = Vec::with_capacity(group_size);
+        for _ in 0..group_size {
+            let mut completion_ids = Vec::with_capacity(params.max_new_tokens);
+            let mut sampling_logprobs = Vec::with_capacity(params.max_new_tokens);
+            let mut entropies = Vec::with_capacity(params.max_new_tokens);
+            let mut finished_eos = false;
+
+            let first_tok = sample_from_logits_f64(&first_logits, params, rng)?;
+            completion_ids.push(first_tok.token_id);
+            sampling_logprobs.push(first_tok.logprob);
+            entropies.push(first_tok.entropy);
+
+            if params.stop_token_ids.contains(&first_tok.token_id) {
+                finished_eos = true;
+            } else if params.max_new_tokens > 1 {
+                let mut prev_tok = first_tok.token_id;
+                for (cur_pos, step_idx) in (prompt_ids.len()..).zip(1..params.max_new_tokens) {
+                    let logits = self.run_step(trainer, &[prev_tok], cur_pos, apply_lora)?;
+                    let tok = sample_from_logits_f64(&logits, params, rng)?;
+                    completion_ids.push(tok.token_id);
+                    sampling_logprobs.push(tok.logprob);
+                    entropies.push(tok.entropy);
+                    if params.stop_token_ids.contains(&tok.token_id) {
+                        finished_eos = true;
+                        break;
+                    }
+                    prev_tok = tok.token_id;
+                    if step_idx + 1 == params.max_new_tokens {
+                        break;
+                    }
+                }
+            }
+
+            results.push(GeneratedRollout {
+                prompt_ids: prompt_ids.to_vec(),
+                completion_ids,
+                sampling_logprobs,
+                entropies,
+                finished_eos,
+            });
+        }
+        Ok(results)
     }
 
     /// Runs either prompt prefill (`pos_offset == 0, tokens.len() == P`) or 1-token KV-cached

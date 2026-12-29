@@ -960,8 +960,9 @@ fn parse_quant_mode(raw: &str, group_size: u32) -> Result<BaseQuantMode, TrainAp
         "bf16" => Ok(BaseQuantMode::Bf16),
         "q8" => Ok(BaseQuantMode::Q8 { group_size }),
         "q4" => Ok(BaseQuantMode::Q4 { group_size }),
+        "dynamic_q4" | "dq4" => Ok(BaseQuantMode::DynamicQ4 { group_size }),
         other => Err(TrainApiError::bad_request(format!(
-            "invalid quant `{other}`: expected `bf16`, `q8`, or `q4`"
+            "invalid quant `{other}`: expected `bf16`, `q8`, `q4`, or `dynamic_q4`"
         ))),
     }
 }
@@ -2488,6 +2489,7 @@ async fn start_train_job(
             BaseQuantMode::Bf16 => "bf16",
             BaseQuantMode::Q8 { .. } => "q8",
             BaseQuantMode::Q4 { .. } => "q4",
+            BaseQuantMode::DynamicQ4 { .. } => "dynamic_q4",
         }
         .to_owned()
     };

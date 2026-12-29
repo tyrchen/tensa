@@ -23,7 +23,7 @@ export interface TrainSessionsResponse {
 
 export interface CreateTrainSessionPayload {
   model: string;
-  quant: "q4" | "q8" | "bf16";
+  quant: "q4" | "dynamic_q4" | "q8" | "bf16";
   rank: number;
   loraPlus: number;
   optim8bit: boolean;
@@ -493,7 +493,7 @@ export interface StartTrainJobPayload {
   evalDataPath?: string;
   inlineData?: string;
   inlineFormat?: "jsonl" | "csv" | "tsv" | "md" | "txt";
-  quant?: "q4" | "q8" | "bf16";
+  quant?: "q4" | "dynamic_q4" | "q8" | "bf16";
   rank?: number;
   epochs?: number;
   lr?: number;

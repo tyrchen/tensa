@@ -354,7 +354,7 @@ pub struct TrainSftArgs {
     /// training continuation without offline weight merge).
     #[arg(long)]
     pub init_adapter: Option<PathBuf>,
-    /// Frozen base quantization (`bf16`, `q8`, or `q4`).
+    /// Frozen base quantization (`bf16`, `q8`, `q4`, or `dynamic_q4`).
     #[arg(long, default_value = "q4")]
     pub quant: String,
     /// Quantization group size (`32`, `64`, or `128`).
@@ -468,7 +468,7 @@ pub struct TrainDpoArgs {
     /// DPO inverse temperature `beta`.
     #[arg(long, default_value_t = 0.1)]
     pub beta: f32,
-    /// Frozen base quantization (`bf16`, `q8`, or `q4`).
+    /// Frozen base quantization (`bf16`, `q8`, `q4`, or `dynamic_q4`).
     #[arg(long, default_value = "q4")]
     pub quant: String,
     /// Quantization group size (`32`, `64`, or `128`).
@@ -552,6 +552,25 @@ pub struct TrainGrpoArgs {
     /// Advantage mode (`grpo`, `rloo`, or `dr_grpo`).
     #[arg(long, default_value = "rloo")]
     pub algo: String,
+    /// Policy loss estimator (`grpo`, `gspo`, or `cispo`).
+    #[arg(long, default_value = "grpo")]
+    pub policy_loss: String,
+    /// Enable DAPO stability preset (Clip-Higher 0.20/0.28, dynamic zero-variance group skipping,
+    /// `kl_coef = 0.0` unless explicitly overridden).
+    #[arg(long)]
+    pub dapo: bool,
+    /// Lower PPO/DAPO importance-ratio clip bound (`epsilon_low`, default 0.20).
+    #[arg(long)]
+    pub clip_eps_low: Option<f32>,
+    /// Upper PPO/DAPO importance-ratio clip bound (`epsilon_high`; 0.28 in DAPO Clip-Higher).
+    #[arg(long)]
+    pub clip_eps_high: Option<f32>,
+    /// Skip rollout groups whose rewards all tie (zero advantage variance).
+    #[arg(long)]
+    pub dynamic_sampling: bool,
+    /// Optional DAPO overlong soft reward penalty buffer in tokens (`0` disables).
+    #[arg(long, default_value_t = 0)]
+    pub overlong_buffer: usize,
     /// Sampled completions per prompt (`G >= 2`).
     #[arg(long, default_value_t = 4)]
     pub group_size: usize,
@@ -573,7 +592,7 @@ pub struct TrainGrpoArgs {
     /// PPO epochs per collected rollout batch.
     #[arg(long, default_value_t = 1)]
     pub ppo_epochs: usize,
-    /// Frozen base quantization (`bf16`, `q8`, or `q4`).
+    /// Frozen base quantization (`bf16`, `q8`, `q4`, or `dynamic_q4`).
     #[arg(long, default_value = "q4")]
     pub quant: String,
     /// Quantization group size (`32`, `64`, or `128`).
@@ -664,7 +683,7 @@ pub struct TrainRouterArgs {
     /// Cost-tradeoff coefficient `lambda` evaluated in the final summary.
     #[arg(long, default_value_t = 0.2)]
     pub lambda: f32,
-    /// Frozen base quantization (`bf16`, `q8`, or `q4`).
+    /// Frozen base quantization (`bf16`, `q8`, `q4`, or `dynamic_q4`).
     #[arg(long, default_value = "q4")]
     pub quant: String,
     /// Quantization group size (`32`, `64`, or `128`).
@@ -706,7 +725,7 @@ pub struct TrainCartridgeArgs {
     /// Number of learnable prefix embedding slots `K` (`1..=512`).
     #[arg(long, default_value_t = 32)]
     pub slots: usize,
-    /// Frozen base quantization (`bf16`, `q8`, or `q4`).
+    /// Frozen base quantization (`bf16`, `q8`, `q4`, or `dynamic_q4`).
     #[arg(long, default_value = "q4")]
     pub quant: String,
     /// Quantization group size (`32`, `64`, or `128`).

@@ -45,8 +45,13 @@ fn linear_w<B: Backend>(
 ) -> LinearWeight<B> {
     match quant {
         BaseQuantMode::Bf16 => LinearWeight::Bf16(bf16_buf(dev, vals)),
-        BaseQuantMode::Q8 { group_size } | BaseQuantMode::Q4 { group_size } => {
-            let bits = if matches!(quant, BaseQuantMode::Q4 { .. }) {
+        BaseQuantMode::Q8 { group_size }
+        | BaseQuantMode::Q4 { group_size }
+        | BaseQuantMode::DynamicQ4 { group_size } => {
+            let bits = if matches!(
+                quant,
+                BaseQuantMode::Q4 { .. } | BaseQuantMode::DynamicQ4 { .. }
+            ) {
                 4
             } else {
                 8
@@ -273,4 +278,105 @@ fn test_should_converge_bf16_sft_and_q4_qlora_8bit_adamw_on_cpu() {
         margins[5] > margins[0] + 0.5,
         "CPU DPO margin failed to rise: {margins:?}"
     );
+}
+
+#[test]
+fn test_wave1_prefix_sharing_group_rollout_parity_and_dapo_dynamic_sampling() {
+    use tensa_lm_train::{
+        CausalSampler, GenerativeGrpoConfig, GenerativeGrpoTrainer, PolicyLossKind, SamplingParams,
+        SplitMix64,
+    };
+
+    let dev = Arc::new(CpuContext::open().expect("open CPU backend"));
+    let model = build_synthetic_qwen3_cpu(&dev, BaseQuantMode::Bf16, 123);
+    let mut trainer = CausalLoraTrainer::new(
+        Arc::clone(&model),
+        CausalLoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            targets: LoraTarget::all(),
+            cce_chunk_s: 4,
+            cce_chunk_v: 32,
+            ..CausalLoraConfig::default()
+        },
+    )
+    .expect("trainer");
+
+    // 1. Prefix-sharing `generate_rollout_group` MUST match `G` independent `generate_rollout`
+    // calls bit-for-bit across tokens, logprobs, and entropies (zero stale KV leakage).
+    let mut sampler_group = CausalSampler::allocate(dev.as_ref(), model.config(), 32).unwrap();
+    let mut sampler_indep = CausalSampler::allocate(dev.as_ref(), model.config(), 32).unwrap();
+    let prompt = [1_u32, 5, 9, 13, 17];
+    let params = SamplingParams {
+        max_new_tokens: 6,
+        temperature: 1.0,
+        top_k: 0,
+        top_p: 1.0,
+        stop_token_ids: vec![2],
+    };
+    let mut rng_group = SplitMix64::new(777);
+    let mut rng_indep = SplitMix64::new(777);
+
+    let grouped = sampler_group
+        .generate_rollout_group(&mut trainer, &prompt, 4, &params, true, &mut rng_group)
+        .expect("group rollout");
+    assert_eq!(grouped.len(), 4);
+    for (g_idx, got) in grouped.iter().enumerate() {
+        let expected = sampler_indep
+            .generate_rollout(&mut trainer, &prompt, &params, true, &mut rng_indep)
+            .expect("independent rollout");
+        assert_eq!(
+            got.completion_ids, expected.completion_ids,
+            "rollout {g_idx} tokens diverged between prefix-sharing and independent prefill"
+        );
+        assert_eq!(got.finished_eos, expected.finished_eos);
+        for (t, (&a, &b)) in got
+            .sampling_logprobs
+            .iter()
+            .zip(&expected.sampling_logprobs)
+            .enumerate()
+        {
+            assert!(
+                (a - b).abs() < 1e-6,
+                "rollout {g_idx} step {t} logprob mismatch: {a} vs {b}"
+            );
+        }
+    }
+    // Boundary rejection: group_size == 0 must error cleanly.
+    assert!(
+        sampler_group
+            .generate_rollout_group(&mut trainer, &prompt, 0, &params, true, &mut rng_group)
+            .is_err()
+    );
+
+    // 2. DAPO dynamic_sampling: all-tied rewards MUST skip all groups and leave step unchanged!
+    let mut dapo_cfg = GenerativeGrpoConfig::dapo_default(4);
+    dapo_cfg.group_size = 3;
+    dapo_cfg.policy_loss = PolicyLossKind::Gspo;
+    let mut grpo = GenerativeGrpoTrainer::new(trainer, dapo_cfg).expect("grpo trainer");
+    let step_before = grpo.trainer().step();
+    let st_skip = grpo
+        .step_batch(&[&prompt[..], &[1, 3, 7]], 1e-3, |_pi, _comp| 1.0)
+        .expect("all-zero-variance step");
+    assert_eq!(st_skip.skipped_zero_variance_groups, 2);
+    assert_eq!(grpo.trainer().step(), step_before);
+    assert_eq!(st_skip.mean_loss, 0.0);
+
+    // 3. Partial skip + active GSPO/CISPO update advances step by exactly 1.
+    let mut call_idx = 0_usize;
+    let st_active = grpo
+        .step_batch(&[&prompt[..], &[1, 3, 7]], 1e-3, |pi, _comp| {
+            call_idx += 1;
+            if pi == 0 {
+                1.0 // group 0 tied -> skipped
+            } else if call_idx % 2 == 0 {
+                1.0
+            } else {
+                0.0
+            }
+        })
+        .expect("partial-skip active step");
+    assert_eq!(st_active.skipped_zero_variance_groups, 1);
+    assert_eq!(grpo.trainer().step(), step_before + 1);
+    assert!(st_active.mean_loss.is_finite());
 }

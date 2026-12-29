@@ -85,8 +85,13 @@ fn linear_w<B: Backend>(
 ) -> LinearWeight<B> {
     match quant {
         BaseQuantMode::Bf16 => LinearWeight::Bf16(bf16_buf(dev, vals)),
-        BaseQuantMode::Q8 { group_size } | BaseQuantMode::Q4 { group_size } => {
-            let bits = if matches!(quant, BaseQuantMode::Q4 { .. }) {
+        BaseQuantMode::Q8 { group_size }
+        | BaseQuantMode::Q4 { group_size }
+        | BaseQuantMode::DynamicQ4 { group_size } => {
+            let bits = if matches!(
+                quant,
+                BaseQuantMode::Q4 { .. } | BaseQuantMode::DynamicQ4 { .. }
+            ) {
                 4
             } else {
                 8

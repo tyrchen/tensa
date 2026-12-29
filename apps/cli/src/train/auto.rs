@@ -268,6 +268,12 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
                 early_stop_patience: 2,
                 optim_8bit: plan.optim_8bit,
                 algo: "rloo".to_owned(),
+                policy_loss: "grpo".to_owned(),
+                dapo: true,
+                clip_eps_low: None,
+                clip_eps_high: None,
+                dynamic_sampling: true,
+                overlong_buffer: 0,
                 max_new_tokens: 64,
                 max_prompt_len: 256,
                 temperature: 0.9,
@@ -356,6 +362,7 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
         LmQuantMode::Bf16 => "bf16",
         LmQuantMode::Q8 { .. } => "q8",
         LmQuantMode::Q4 { .. } => "q4",
+        LmQuantMode::DynamicQ4 { .. } => "dynamic_q4",
     };
     let run_guard = TrainRunStore::open_default().map_or_else(
         |_| TrainRunGuard::noop(),

@@ -432,21 +432,57 @@ pub(super) fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
         )?;
     }
 
-    let grpo_cfg = GenerativeGrpoConfig {
-        group_size: args.group_size,
-        kl_coef: args.kl_coef,
-        ppo_epochs: args.ppo_epochs,
-        advantage_mode: adv_mode,
-        sampling: SamplingParams {
-            max_new_tokens: args.max_new_tokens,
-            temperature: args.temperature,
-            top_k: args.top_k,
-            top_p: args.top_p,
-            stop_token_ids: model.config().eos_token_ids.clone(),
-        },
-        seed: args.seed,
-        ..GenerativeGrpoConfig::default()
+    let policy_loss = match args.policy_loss.trim().to_ascii_lowercase().as_str() {
+        "grpo" => PolicyLossKind::Grpo,
+        "gspo" => PolicyLossKind::Gspo,
+        "cispo" => PolicyLossKind::Cispo,
+        other => bail!("invalid --policy-loss `{other}`: expected `grpo`, `gspo`, or `cispo`"),
     };
+    let mut grpo_cfg = if args.dapo {
+        GenerativeGrpoConfig::dapo_default(args.max_new_tokens)
+    } else {
+        GenerativeGrpoConfig::default()
+    };
+    grpo_cfg.group_size = args.group_size;
+    grpo_cfg.kl_coef = if args.dapo && (args.kl_coef - 0.04).abs() < 1e-6 {
+        0.0
+    } else {
+        args.kl_coef
+    };
+    grpo_cfg.ppo_epochs = args.ppo_epochs;
+    grpo_cfg.advantage_mode = adv_mode;
+    grpo_cfg.policy_loss = policy_loss;
+    if let Some(lo) = args.clip_eps_low {
+        if !lo.is_finite() || lo <= 0.0 || lo >= 1.0 {
+            bail!("--clip-eps-low must be finite and in (0, 1), got {lo}");
+        }
+        grpo_cfg.clip_eps_low = lo;
+    }
+    if let Some(hi) = args.clip_eps_high {
+        if !hi.is_finite() || hi <= 0.0 || hi >= 10.0 {
+            bail!("--clip-eps-high must be finite and in (0, 10), got {hi}");
+        }
+        grpo_cfg.clip_eps_high = hi;
+    }
+    if args.dynamic_sampling {
+        grpo_cfg.dynamic_sampling = true;
+    }
+    if args.overlong_buffer > 0 {
+        grpo_cfg.overlong_shaping = OverlongShapingConfig {
+            buffer_tokens: args.overlong_buffer,
+            max_penalty: 1.0,
+        };
+    }
+    grpo_cfg.sampling = SamplingParams {
+        max_new_tokens: args.max_new_tokens,
+        temperature: args.temperature,
+        top_k: args.top_k,
+        top_p: args.top_p,
+        stop_token_ids: model.config().eos_token_ids.clone(),
+    };
+    grpo_cfg.seed = args.seed;
+    let effective_policy_loss = grpo_cfg.policy_loss;
+    let effective_kl_coef = grpo_cfg.kl_coef;
     let mut grpo = GenerativeGrpoTrainer::new(lora_tr, grpo_cfg)?;
     if let Some(snap) = ref_snap {
         grpo.set_ref_snapshot(Some(snap));
@@ -469,14 +505,16 @@ pub(super) fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
 
     writeln!(
         out,
-        "tensa train grpo | device={} | train_prompts={} val_prompts={} | algo={adv_mode:?} G={} \
-         max_new={} kl={:.3} | quant={quant_mode:?} | optim={}",
+        "tensa train grpo | device={} | train_prompts={} val_prompts={} | algo={adv_mode:?} \
+         policy={:?} dapo={} G={} max_new={} kl={:.3} | quant={quant_mode:?} | optim={}",
         backend.device_name(),
         prompts.len(),
         eval_prompts.len(),
+        effective_policy_loss,
+        args.dapo,
         args.group_size,
         args.max_new_tokens,
-        args.kl_coef,
+        effective_kl_coef,
         if args.optim_8bit {
             "AdamW-8bit"
         } else {
@@ -547,10 +585,12 @@ pub(super) fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
                     score_grpo_completion(&decoded, ans)
                 }
             })?;
-            if initial_loss.is_none() {
+            if initial_loss.is_none() && st.skipped_zero_variance_groups < prompt_slices.len() {
                 initial_loss = Some(st.mean_loss);
             }
-            last_loss = st.mean_loss;
+            if st.skipped_zero_variance_groups < prompt_slices.len() {
+                last_loss = st.mean_loss;
+            }
             let warnings = watchdog.check_grpo(st.mean_kl, st.mean_entropy, st.mean_completion_len);
             if let Some(ref mw) = metrics_writer {
                 let mut rec = MetricRecord::new(st.optim.step, epoch + 1, "grpo");
@@ -564,10 +604,15 @@ pub(super) fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
                 rec.warnings = warnings.clone();
                 let _ = mw.append(&rec);
             }
+            let skip_tag = if st.skipped_zero_variance_groups > 0 {
+                format!(" skipped={}", st.skipped_zero_variance_groups)
+            } else {
+                String::new()
+            };
             writeln!(
                 out,
                 "  [epoch {}/{} step {}] lr={:.2e} reward={:.3} len={:.1} loss={:.4} kl={:.4} \
-                 ent={:.2} clip={:.1}% drift={:.5} gnorm={:.3}",
+                 ent={:.2} clip={:.1}% drift={:.5} gnorm={:.3}{skip_tag}",
                 epoch + 1,
                 args.epochs,
                 st.optim.step,
