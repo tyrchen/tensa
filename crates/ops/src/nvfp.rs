@@ -225,10 +225,6 @@ pub struct SharedNvfpOps<B: Backend> {
     nvfp4_nax_64x64_bf16: Option<B::Kernel>,
     nvfp4_nax_128x128_f32: Option<B::Kernel>,
     nvfp4_nax_128x128_bf16: Option<B::Kernel>,
-    nvfp4_w4a4_tc_16x16_k128_f32: Option<B::Kernel>,
-    nvfp4_w4a4_tc_16x16_k128_bf16: Option<B::Kernel>,
-    nvfp4_w4a4_tc_16x32_f32: Option<B::Kernel>,
-    nvfp4_w4a4_tc_16x32_bf16: Option<B::Kernel>,
     nvfp4_w4a4_tc_64x64_f32: Option<B::Kernel>,
     nvfp4_w4a4_tc_64x64_bf16: Option<B::Kernel>,
     nvfp4_w4a4_tc_128x128_f32: Option<B::Kernel>,
@@ -243,9 +239,11 @@ pub struct SharedNvfpOps<B: Backend> {
     nvfp4_w4a4_tc_128x128_preq_f32: Option<B::Kernel>,
     nvfp4_w4a4_tc_128x128_preq_bf16: Option<B::Kernel>,
     nvfp4_w4a4_tc_16x16_k128_preq_relu2_bf16: Option<B::Kernel>,
-    nvfp4_w4a4_tc_16x32_k128_preq_relu2_bf16: Option<B::Kernel>,
     nvfp4_w4a4_tc_64x64_preq_relu2_bf16: Option<B::Kernel>,
     nvfp4_w4a4_tc_128x128_preq_relu2_bf16: Option<B::Kernel>,
+    nvfp4_w4a4_tc_16x16_k128_preq_relu2_fp4: Option<B::Kernel>,
+    nvfp4_w4a4_tc_64x64_preq_relu2_fp4: Option<B::Kernel>,
+    nvfp4_w4a4_tc_128x128_preq_relu2_fp4: Option<B::Kernel>,
     mxfp8_simt_qmv_f32: B::Kernel,
     mxfp8_simt_qmv_bf16: B::Kernel,
     mxfp8_simt_smallm_f32: Option<B::Kernel>,
@@ -297,18 +295,6 @@ impl<B: Backend> SharedNvfpOps<B> {
             .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
         let sm120_w4a4 =
             is_cuda && has_matrix && caps.compute_capability >= Some((12, 0)) && w4a4_env_enabled;
-        let nvfp4_w4a4_tc_16x16_k128_f32 = sm120_w4a4
-            .then(|| lib.kernel("nvfp4_w4a4_tc_16x16_k128_f32").ok())
-            .flatten();
-        let nvfp4_w4a4_tc_16x16_k128_bf16 = sm120_w4a4
-            .then(|| lib.kernel("nvfp4_w4a4_tc_16x16_k128_bf16").ok())
-            .flatten();
-        let nvfp4_w4a4_tc_16x32_f32 = sm120_w4a4
-            .then(|| lib.kernel("nvfp4_w4a4_tc_16x32_f32").ok())
-            .flatten();
-        let nvfp4_w4a4_tc_16x32_bf16 = sm120_w4a4
-            .then(|| lib.kernel("nvfp4_w4a4_tc_16x32_bf16").ok())
-            .flatten();
         let nvfp4_w4a4_tc_64x64_f32 = sm120_w4a4
             .then(|| lib.kernel("nvfp4_w4a4_tc_64x64_f32").ok())
             .flatten();
@@ -351,14 +337,20 @@ impl<B: Backend> SharedNvfpOps<B> {
         let nvfp4_w4a4_tc_16x16_k128_preq_relu2_bf16 = sm120_w4a4
             .then(|| lib.kernel("nvfp4_w4a4_tc_16x16_k128_preq_relu2_bf16").ok())
             .flatten();
-        let nvfp4_w4a4_tc_16x32_k128_preq_relu2_bf16 = sm120_w4a4
-            .then(|| lib.kernel("nvfp4_w4a4_tc_16x32_k128_preq_relu2_bf16").ok())
-            .flatten();
         let nvfp4_w4a4_tc_64x64_preq_relu2_bf16 = sm120_w4a4
             .then(|| lib.kernel("nvfp4_w4a4_tc_64x64_preq_relu2_bf16").ok())
             .flatten();
         let nvfp4_w4a4_tc_128x128_preq_relu2_bf16 = sm120_w4a4
             .then(|| lib.kernel("nvfp4_w4a4_tc_128x128_preq_relu2_bf16").ok())
+            .flatten();
+        let nvfp4_w4a4_tc_16x16_k128_preq_relu2_fp4 = sm120_w4a4
+            .then(|| lib.kernel("nvfp4_w4a4_tc_16x16_k128_preq_relu2_fp4").ok())
+            .flatten();
+        let nvfp4_w4a4_tc_64x64_preq_relu2_fp4 = sm120_w4a4
+            .then(|| lib.kernel("nvfp4_w4a4_tc_64x64_preq_relu2_fp4").ok())
+            .flatten();
+        let nvfp4_w4a4_tc_128x128_preq_relu2_fp4 = sm120_w4a4
+            .then(|| lib.kernel("nvfp4_w4a4_tc_128x128_preq_relu2_fp4").ok())
             .flatten();
         let has_sm120_w4a4 = sm120_w4a4
             && nvfp4_w4a4_tc_64x64_bf16.is_some()
@@ -388,10 +380,6 @@ impl<B: Backend> SharedNvfpOps<B> {
             nvfp4_nax_128x128_bf16: (is_cuda && has_matrix)
                 .then(|| lib.kernel("nvfp4_nax_128x128_bf16").ok())
                 .flatten(),
-            nvfp4_w4a4_tc_16x16_k128_f32,
-            nvfp4_w4a4_tc_16x16_k128_bf16,
-            nvfp4_w4a4_tc_16x32_f32,
-            nvfp4_w4a4_tc_16x32_bf16,
             nvfp4_w4a4_tc_64x64_f32,
             nvfp4_w4a4_tc_64x64_bf16,
             nvfp4_w4a4_tc_128x128_f32,
@@ -406,9 +394,11 @@ impl<B: Backend> SharedNvfpOps<B> {
             nvfp4_w4a4_tc_128x128_preq_f32,
             nvfp4_w4a4_tc_128x128_preq_bf16,
             nvfp4_w4a4_tc_16x16_k128_preq_relu2_bf16,
-            nvfp4_w4a4_tc_16x32_k128_preq_relu2_bf16,
             nvfp4_w4a4_tc_64x64_preq_relu2_bf16,
             nvfp4_w4a4_tc_128x128_preq_relu2_bf16,
+            nvfp4_w4a4_tc_16x16_k128_preq_relu2_fp4,
+            nvfp4_w4a4_tc_64x64_preq_relu2_fp4,
+            nvfp4_w4a4_tc_128x128_preq_relu2_fp4,
             mxfp8_simt_qmv_f32: lib.kernel("mxfp8_simt_qmv_f32")?,
             mxfp8_simt_qmv_bf16: lib.kernel("mxfp8_simt_qmv_bf16")?,
             mxfp8_simt_smallm_f32: lib.kernel("mxfp8_simt_smallm_f32").ok(),
@@ -509,41 +499,8 @@ impl<B: Backend> SharedNvfpOps<B> {
             pad0: 0,
             pad1: 0,
         };
-        if m <= 32
-            && w.in_dim.is_multiple_of(128)
-            && let Some(kernel) = if out_f32 {
-                self.nvfp4_w4a4_tc_16x16_k128_f32.as_ref()
-            } else {
-                self.nvfp4_w4a4_tc_16x16_k128_bf16.as_ref()
-            }
-        {
-            enc.set_kernel(kernel)?;
-            enc.set_buffer(0, a_bf16)?;
-            enc.set_buffer(1, w.packed)?;
-            enc.set_buffer(2, w.scales)?;
-            enc.set_buffer(3, out)?;
-            enc.set_bytes(4, &params)?;
-            return enc
-                .dispatch_threadgroups((w.out_dim.div_ceil(16), m.div_ceil(16), 1), (128, 1, 1));
-        }
-        if m <= 8 {
+        if m <= 16 {
             return self.linear_nvfp4(enc, a_bf16, w, out, m, out_f32);
-        }
-        if m <= 16
-            && let Some(kernel) = if out_f32 {
-                self.nvfp4_w4a4_tc_16x32_f32.as_ref()
-            } else {
-                self.nvfp4_w4a4_tc_16x32_bf16.as_ref()
-            }
-        {
-            enc.set_kernel(kernel)?;
-            enc.set_buffer(0, a_bf16)?;
-            enc.set_buffer(1, w.packed)?;
-            enc.set_buffer(2, w.scales)?;
-            enc.set_buffer(3, out)?;
-            enc.set_bytes(4, &params)?;
-            return enc
-                .dispatch_threadgroups((w.out_dim.div_ceil(32), m.div_ceil(16), 1), (64, 1, 1));
         }
         let use_128 = m >= 128 && w.out_dim >= 128;
         if use_128
@@ -666,12 +623,14 @@ impl<B: Backend> SharedNvfpOps<B> {
                 ),
             });
         }
-        let a_need = checked_mul3(K_NAME, m, w.in_dim, 2)?;
         let pk_need = checked_mul2(K_NAME, w.out_dim, w.in_dim / 2)?;
         let sc_need = checked_mul2(K_NAME, w.out_dim, w.in_dim / 16)?;
         let out_elem = if out_f32 { 4 } else { 2 };
         let out_need = checked_mul3(K_NAME, m, w.out_dim, out_elem)?;
-        check_len(K_NAME, "a_bf16", a_bf16.len_bytes(), a_need)?;
+        if !preq_ready {
+            let a_need = checked_mul3(K_NAME, m, w.in_dim, 2)?;
+            check_len(K_NAME, "a_bf16", a_bf16.len_bytes(), a_need)?;
+        }
         check_len(K_NAME, "w.packed", w.packed.len_bytes(), pk_need)?;
         check_len(K_NAME, "w.scales", w.scales.len_bytes(), sc_need)?;
         check_len(K_NAME, "out", out.len_bytes(), out_need)?;
@@ -679,13 +638,8 @@ impl<B: Backend> SharedNvfpOps<B> {
         let want_relu2 = apply_relu2 && !out_f32;
         let mut fused_relu2 = false;
         let chosen = if m <= 32 && w.in_dim.is_multiple_of(128) {
-            let wide = if w.out_dim >= 4096 {
-                let k = if want_relu2 {
-                    self.nvfp4_w4a4_tc_16x32_k128_preq_relu2_bf16
-                        .as_ref()
-                        .inspect(|_| fused_relu2 = true)
-                        .or(self.nvfp4_w4a4_tc_16x32_k128_preq_bf16.as_ref())
-                } else if out_f32 {
+            let wide = if w.out_dim >= 4096 && !want_relu2 {
+                let k = if out_f32 {
                     self.nvfp4_w4a4_tc_16x32_k128_preq_f32.as_ref()
                 } else {
                     self.nvfp4_w4a4_tc_16x32_k128_preq_bf16.as_ref()
@@ -808,6 +762,109 @@ impl<B: Backend> SharedNvfpOps<B> {
         enc.set_bytes(6, &mp)?;
         enc.dispatch_threadgroups(grid, block)?;
         Ok(fused_relu2)
+    }
+
+    /// Encodes SM120a pre-quantized W4A4 linear with fused `ReLU² -> NVFP4` epilogue writing
+    /// directly into `out_preq_buf` (`[pk | sf | row_scale]`) using static `next_input_scale`,
+    /// eliminating `relu2_bf16`, `nvfp4_quant_rows_bf16`, and intermediate BF16 round-trips.
+    ///
+    /// Returns `Ok(true)` when dispatched, or `Ok(false)` when callers should fall back to BF16.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid shapes or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_nvfp4_w4a4_preq_relu2_to_fp4(
+        &self,
+        enc: &mut B::Batch,
+        x_preq_buf: B::View<'_>,
+        w: Nvfp4View<'_, B>,
+        next_input_scale: f32,
+        out_preq_buf: B::View<'_>,
+        m: usize,
+    ) -> Result<bool> {
+        const K_NAME: &str = "SharedNvfpOps::linear_nvfp4_w4a4_preq_relu2_to_fp4";
+        if m == 0 {
+            return Ok(true);
+        }
+        if !self.has_sm120_w4a4
+            || !w.in_dim.is_multiple_of(64)
+            || !w.out_dim.is_multiple_of(16)
+            || !w.outer_scale.is_finite()
+            || !next_input_scale.is_finite()
+        {
+            return Ok(false);
+        }
+        let in_pk_len = align_up_256(m * (w.in_dim / 2));
+        let in_sf_len = align_up_256(m * (w.in_dim / 16));
+        let in_rs_len = align_up_256(m * 4);
+        let out_pk_len = align_up_256(m * (w.out_dim / 2));
+        let out_sf_len = align_up_256(m * (w.out_dim / 16));
+        let out_rs_len = align_up_256(m * 4);
+        if x_preq_buf.len_bytes() < in_pk_len + in_sf_len + in_rs_len
+            || out_preq_buf.len_bytes() < out_pk_len + out_sf_len + out_rs_len
+        {
+            return Ok(false);
+        }
+
+        let chosen = if m <= 32 && w.in_dim.is_multiple_of(128) {
+            self.nvfp4_w4a4_tc_16x16_k128_preq_relu2_fp4
+                .as_ref()
+                .map(|k| (k, (w.out_dim.div_ceil(16), m.div_ceil(16), 1), (128, 1, 1)))
+        } else if m <= 8 {
+            None
+        } else if m >= 128 && w.out_dim >= 128 {
+            self.nvfp4_w4a4_tc_128x128_preq_relu2_fp4.as_ref().map(|k| {
+                (
+                    k,
+                    (w.out_dim.div_ceil(128), m.div_ceil(128), 1),
+                    (256, 1, 1),
+                )
+            })
+        } else {
+            self.nvfp4_w4a4_tc_64x64_preq_relu2_fp4
+                .as_ref()
+                .map(|k| (k, (w.out_dim.div_ceil(64), m.div_ceil(64), 1), (128, 1, 1)))
+        };
+        let Some((kern, grid, block)) = chosen else {
+            return Ok(false);
+        };
+
+        let pk_need = checked_mul2(K_NAME, w.out_dim, w.in_dim / 2)?;
+        let sc_need = checked_mul2(K_NAME, w.out_dim, w.in_dim / 16)?;
+        check_len(K_NAME, "w.packed", w.packed.len_bytes(), pk_need)?;
+        check_len(K_NAME, "w.scales", w.scales.len_bytes(), sc_need)?;
+
+        let a_pk = x_preq_buf.subslice(0, in_pk_len)?;
+        let a_sf = x_preq_buf.subslice(in_pk_len, in_sf_len)?;
+        let a_rs = x_preq_buf.subslice(in_pk_len + in_sf_len, in_rs_len)?;
+        let o_pk = out_preq_buf.subslice(0, out_pk_len)?;
+        let o_sf = out_preq_buf.subslice(out_pk_len, out_sf_len)?;
+        let o_rs = out_preq_buf.subslice(out_pk_len + out_sf_len, out_rs_len)?;
+        let mp = Nvfp4MatParams {
+            m: to_u32(K_NAME, m)?,
+            n: to_u32(K_NAME, w.out_dim)?,
+            k: to_u32(K_NAME, w.in_dim)?,
+            outer_scale: w.outer_scale,
+        };
+        let eff_in_sc = if next_input_scale > 0.0 {
+            next_input_scale
+        } else {
+            1.0
+        };
+        enc.set_kernel(kern)?;
+        enc.set_buffer(0, a_pk)?;
+        enc.set_buffer(1, a_sf)?;
+        enc.set_buffer(2, a_rs)?;
+        enc.set_buffer(3, w.packed)?;
+        enc.set_buffer(4, w.scales)?;
+        enc.set_buffer(5, o_pk)?;
+        enc.set_buffer(6, o_sf)?;
+        enc.set_buffer(7, o_rs)?;
+        enc.set_bytes(8, &eff_in_sc)?;
+        enc.set_bytes(9, &mp)?;
+        enc.dispatch_threadgroups(grid, block)?;
+        Ok(true)
     }
 
     /// Returns `true` when Metal 4.0+ TG-dequant NVFP4 NAX GEMM is available.

@@ -736,6 +736,46 @@ __device__ __forceinline__ void tensa_quant_smem_bf16x16_to_nvfp4(
     tensa_quant_f32x16_to_nvfp4(x, inv_input_scale, out_pk0, out_pk1, out_sf);
 }
 
+// Warp-4-lane register-only NVFP4 block-16 quantizer for Tensor Core MMA epilogues:
+// 4 consecutive lanes (`tid4 = lane & 3`) hold 16 contiguous output columns across two adjacent
+// `m16n8` N-tiles (`a0, a1` = cols `2*tid4, 2*tid4+1`; `b0, b1` = cols `8+2*tid4, 8+2*tid4+1`).
+// All 4 lanes must call unconditionally; lane `tid4 == 0` receives packed `out_pk0` (cols 0..7),
+// `out_pk1` (cols 8..15), and `out_sf` (UE4M3 block scale) with zero SMEM and zero `__syncthreads()`.
+__device__ __forceinline__ void tensa_warp4_quant_16_to_nvfp4(
+    float a0, float a1, float b0, float b1,
+    float inv_input_scale,
+    uint& out_pk0,
+    uint& out_pk1,
+    uchar& out_sf
+) {
+    float amax = fmaxf(fmaxf(fabsf(a0), fabsf(a1)), fmaxf(fabsf(b0), fabsf(b1)));
+    amax = fmaxf(amax, __shfl_xor_sync(TENSA_FULL_MASK, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(TENSA_FULL_MASK, amax, 2));
+    const float raw_sf = fminf(amax * (1.0f / 6.0f) * inv_input_scale, 448.0f);
+    const uchar sf_byte = tensa_f32_to_ue4m3(raw_sf);
+    const float sf_q = tensa_ue4m3_to_f32(sf_byte);
+    const float inv_q = (sf_q > 0.0f) ? (inv_input_scale / sf_q) : 0.0f;
+    ushort pair_u16;
+    asm(
+        "{\n\t"
+        ".reg .b8 ba, bb;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 ba, %2, %1;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 bb, %4, %3;\n\t"
+        "mov.b16 %0, {ba, bb};\n\t"
+        "}"
+        : "=h"(pair_u16)
+        : "f"(a0 * inv_q), "f"(a1 * inv_q), "f"(b0 * inv_q), "f"(b1 * inv_q)
+    );
+    const uint base_lane = threadIdx.x & 28u;
+    const uint p0 = static_cast<uint>(__shfl_sync(TENSA_FULL_MASK, pair_u16, base_lane | 0u));
+    const uint p1 = static_cast<uint>(__shfl_sync(TENSA_FULL_MASK, pair_u16, base_lane | 1u));
+    const uint p2 = static_cast<uint>(__shfl_sync(TENSA_FULL_MASK, pair_u16, base_lane | 2u));
+    const uint p3 = static_cast<uint>(__shfl_sync(TENSA_FULL_MASK, pair_u16, base_lane | 3u));
+    out_pk0 = (p0 & 0xFFu) | ((p1 & 0xFFu) << 8) | ((p2 & 0xFFu) << 16) | ((p3 & 0xFFu) << 24);
+    out_pk1 = ((p0 >> 8) & 0xFFu) | (((p1 >> 8) & 0xFFu) << 8) | (((p2 >> 8) & 0xFFu) << 16) | (((p3 >> 8) & 0xFFu) << 24);
+    out_sf = sf_byte;
+}
+
 // Blackwell SM120a native block-scaled NVFP4 [1, 16] Tensor Core MMA:
 //   D[16, 8] = (A_e2m1[16, 64] * SFA_ue4m3[16, 4]) @ (B_e2m1[8, 64] * SFB_ue4m3[8, 4])^T + C[16, 8]
 // Accumulator layout `d[0..3]` matches `mma.sync.aligned.m16n8k16`.

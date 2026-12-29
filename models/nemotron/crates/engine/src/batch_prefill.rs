@@ -9,8 +9,8 @@
 
 use tensa_core::{Backend, CommandList, DeviceBuffer};
 use tensa_ops::{
-    KvHadamardParams, KvRotQuant4bParams, MAMBA2_MAX_CHUNK_SIZE, Mamba2ConvParams,
-    Mamba2NormParams, Mamba2SsmParams, NopeAttnParams, NopeKvAppendParams, kv_rot_4b_group_size,
+    KvHadamardParams, KvRotQuant4bParams, MAMBA2_MAX_CHUNK_SIZE, Mamba2ConvParams, Mamba2SsmParams,
+    NopeAttnParams, NopeKvAppendParams, kv_rot_4b_group_size,
 };
 
 use crate::{
@@ -597,38 +597,19 @@ impl<B: Backend> NemotronEngine<B> {
         }
         enc.barrier()?;
 
-        // 4. Packed MambaRMSNormGated [T_total, d_inner]
-        let norm_p = Mamba2NormParams {
-            num_tokens: total_tokens as u32,
-            in_stride: in_stride as u32,
-            d_inner: d_inner as u32,
-            n_groups: self.cfg.n_groups as u32,
-            eps: self.cfg.norm_eps,
-            pad0: 0,
-            pad1: 0,
-            pad2: 0,
-        };
-        self.ops.mamba2.grouped_rmsnorm_gated_bf16(
+        // 4 + 5. Packed MambaRMSNormGated (+ fused NVFP4 on SM120) -> MambaOut [T_total, D]
+        self.encode_mamba_norm_and_out_proj(
             enc,
+            slot,
             y_f32_all,
             proj_in_all,
             side.gated_norm_w.view(),
             normed_all,
-            norm_p,
-        )?;
-        enc.barrier()?;
-
-        // 5. Packed output projection [T_total, D] (weight read ONCE across all sequences!)
-        let _ = self.weights.linear_preq_opt_bf16(
-            enc,
-            &self.ops,
-            NemotronLinearTag::MambaOut(slot),
-            normed_all,
             delta_bf16,
             dense_preq,
-            false,
-            false,
             total_tokens,
+            in_stride,
+            d_inner,
         )?;
         Ok(())
     }

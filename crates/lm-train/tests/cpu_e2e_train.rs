@@ -367,10 +367,8 @@ fn test_wave1_prefix_sharing_group_rollout_parity_and_dapo_dynamic_sampling() {
     let st_active = grpo
         .step_batch(&[&prompt[..], &[1, 3, 7]], 1e-3, |pi, _comp| {
             call_idx += 1;
-            if pi == 0 {
-                1.0 // group 0 tied -> skipped
-            } else if call_idx % 2 == 0 {
-                1.0
+            if pi == 0 || call_idx.is_multiple_of(2) {
+                1.0 // group 0 tied -> skipped; group 1 alternates 1.0/0.0
             } else {
                 0.0
             }

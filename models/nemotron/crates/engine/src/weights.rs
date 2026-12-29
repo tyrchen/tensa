@@ -158,6 +158,12 @@ pub trait NemotronWeightBackend<B: Backend>: Send + Sync + fmt::Debug {
         self.linear_bf16(enc, ops, tag, x_bf16, out_bf16, m)
     }
 
+    /// Returns static calibrated `input_scale` when `tag` is backed by ModelOpt NVFP4 weights,
+    /// enabling fused activation quantization epilogues (e.g. `MambaRMSNormGated -> NVFP4`).
+    fn nvfp4_input_scale(&self, _tag: NemotronLinearTag) -> Option<f32> {
+        None
+    }
+
     /// Dense linear projection with optional already-quantized FP4 activations (`preq_ready`) and
     /// optional fused `ReLU²` epilogue (`apply_relu2`). Returns `Ok(true)` if `ReLU²` was fused
     /// into the epilogue, or `Ok(false)` if the caller must apply `relu2_bf16` separately.
@@ -273,6 +279,27 @@ pub trait NemotronWeightBackend<B: Backend>: Send + Sync + fmt::Debug {
             preq_buf,
             num_tokens,
         )
+    }
+
+    /// Returns `true` when this backend supports fused SM120a W4A4 `SharedUp(ReLU² -> NVFP4)`
+    /// followed by `SharedDown(NVFP4 -> BF16)` on disjoint pre-quantized scratch buffers,
+    /// eliminating `relu2_bf16`, `nvfp4_quant_rows_bf16`, and the intermediate BF16 round-trip.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    fn try_shared_mlp_fused_fp4(
+        &self,
+        _enc: &mut B::Batch,
+        _ops: &NemotronOps<B>,
+        _slot: MoeSlotIdx,
+        _x_preq_buf: B::View<'_>,
+        _sh_preq_buf: B::View<'_>,
+        _sh_out_bf16: B::View<'_>,
+        _num_tokens: usize,
+    ) -> Result<bool> {
+        Ok(false)
     }
 
     /// Returns `true` when this backend supports split small-batch (`1 <= T <= 4`) routed up/down

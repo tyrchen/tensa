@@ -148,6 +148,7 @@ pub struct SharedMamba2Ops<B: Backend> {
     ssd_chunk_output_f32: B::Kernel,
     ssd_chunk_output_tc_f32: Option<B::Kernel>,
     grouped_rmsnorm_gated_bf16: B::Kernel,
+    grouped_rmsnorm_gated_fp4: Option<B::Kernel>,
     copy_u32: B::Kernel,
     dummy_buf: B::Buffer,
 }
@@ -167,6 +168,7 @@ impl<B: Backend> SharedMamba2Ops<B> {
     pub fn from_library(dev: &B, lib: &B::Library) -> Result<Self> {
         let is_cuda = dev.caps().kind == tensa_core::DeviceKind::Cuda;
         let has_tc = dev.caps().has_matrix_units && is_cuda;
+        let has_sm120_fp4 = has_tc && dev.caps().compute_capability >= Some((12, 0));
         Ok(Self {
             conv1d_silu_bf16: lib.kernel("mamba2_conv1d_silu_bf16")?,
             conv1d_silu_tiled_bf16: is_cuda
@@ -198,6 +200,9 @@ impl<B: Backend> SharedMamba2Ops<B> {
                 .then(|| lib.kernel("mamba2_ssd_chunk_output_tc_f32").ok())
                 .flatten(),
             grouped_rmsnorm_gated_bf16: lib.kernel("mamba2_grouped_rmsnorm_gated_bf16")?,
+            grouped_rmsnorm_gated_fp4: has_sm120_fp4
+                .then(|| lib.kernel("mamba2_grouped_rmsnorm_gated_fp4").ok())
+                .flatten(),
             copy_u32: lib.kernel("mamba2_copy_u32")?,
             dummy_buf: dev.alloc_zeroed_buffer(64, Placement::Device)?,
         })
@@ -860,6 +865,91 @@ impl<B: Backend> SharedMamba2Ops<B> {
         enc.set_buffer(3, out_bf16)?;
         enc.set_bytes(4, &p)?;
         enc.dispatch_threadgroups((p.n_groups as usize, t, 1), (128, 1, 1))
+    }
+
+    /// Encodes SM120a fused `MambaRMSNormGated -> NVFP4` writing directly into `out_preq_buf`
+    /// (`[pk | sf | row_scale]`) using static `out_in_scale`. Returns `Ok(true)` when dispatched,
+    /// or `Ok(false)` when callers should fall back to [`Self::grouped_rmsnorm_gated_bf16`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_grouped_rmsnorm_gated_fp4(
+        &self,
+        enc: &mut B::Batch,
+        y_in_f32: B::View<'_>,
+        proj_in_bf16: B::View<'_>,
+        weight_f32: B::View<'_>,
+        out_preq_buf: B::View<'_>,
+        out_in_scale: f32,
+        p: Mamba2NormParams,
+    ) -> Result<bool> {
+        const K: &str = "SharedMamba2Ops::try_grouped_rmsnorm_gated_fp4";
+        let Some(ref kern) = self.grouped_rmsnorm_gated_fp4 else {
+            return Ok(false);
+        };
+        if p.num_tokens == 0
+            || p.d_inner == 0
+            || p.n_groups == 0
+            || !p.d_inner.is_multiple_of(p.n_groups)
+            || p.d_inner > p.in_stride
+            || !p.eps.is_finite()
+            || p.eps <= 0.0
+            || !out_in_scale.is_finite()
+        {
+            return Ok(false);
+        }
+        let g_size = (p.d_inner / p.n_groups) as usize;
+        if g_size > 2048 || !g_size.is_multiple_of(16) {
+            return Ok(false);
+        }
+        let t = p.num_tokens as usize;
+        let di = p.d_inner as usize;
+        let pk_len = (t * (di / 2)).next_multiple_of(256);
+        let sf_len = (t * (di / 16)).next_multiple_of(256);
+        let rs_len = (t * 4).next_multiple_of(256);
+        if out_preq_buf.len_bytes() < pk_len + sf_len + rs_len {
+            return Ok(false);
+        }
+        check_len(
+            K,
+            "y_in",
+            y_in_f32.len_bytes(),
+            checked_bytes(K, &[t, di], 4)?,
+        )?;
+        check_len(
+            K,
+            "proj_in",
+            proj_in_bf16.len_bytes(),
+            checked_bytes(K, &[t, p.in_stride as usize], 2)?,
+        )?;
+        check_len(
+            K,
+            "weight",
+            weight_f32.len_bytes(),
+            checked_bytes(K, &[di], 4)?,
+        )?;
+
+        let out_pk = out_preq_buf.subslice(0, pk_len)?;
+        let out_sf = out_preq_buf.subslice(pk_len, sf_len)?;
+        let out_rs = out_preq_buf.subslice(pk_len + sf_len, rs_len)?;
+        let eff_sc = if out_in_scale > 0.0 {
+            out_in_scale
+        } else {
+            1.0
+        };
+        enc.set_kernel(kern)?;
+        enc.set_buffer(0, y_in_f32)?;
+        enc.set_buffer(1, proj_in_bf16)?;
+        enc.set_buffer(2, weight_f32)?;
+        enc.set_buffer(3, out_pk)?;
+        enc.set_buffer(4, out_sf)?;
+        enc.set_buffer(5, out_rs)?;
+        enc.set_bytes(6, &eff_sc)?;
+        enc.set_bytes(7, &p)?;
+        enc.dispatch_threadgroups((p.n_groups as usize, t, 1), (128, 1, 1))?;
+        Ok(true)
     }
 
     /// Encodes pointer-table batched Conv1d + SiLU + state update across `1..=16` independent

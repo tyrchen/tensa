@@ -932,13 +932,16 @@ TENSA_KERNEL_BOUNDS(128, 4) bf16_gemm(
 
 // ---------------------------------------------------------------------------
 // 2a-bis. Dense BF16 Batched-Decode Tensor Core GEMM (9 <= M <= 16, K % 64 == 0):
-//         16x32x64 tile, 4 warps = 128 threads (2N x 2K warp-split-K),
-//         3-stage cp.async pipeline (128B/row coalesced loads, 18 KiB SMEM).
-//         Saturates all 188 Blackwell SMs on Attention Q/K/V/O & LM-Head at B=9..16!
-//         Grid: (ceil(N / 32), ceil(M / 16), 1), Block: (128, 1, 1).
+//         Unified 16xBNx(WARPS_K*32) BF16 Tensor Core GEMM (4 warps = 128 threads,
+//         WARPS_N x WARPS_K warp-split-K, 3-stage cp.async pipeline).
+//         Specializations:
+//           - 16x32x64  (WARPS_K=2, 2N x 2K): wide-N Attention/LM-Head (N >= 16384)
+//           - 16x16x128 (WARPS_K=4, 1N x 4K): mid-N projections (N = 256..16383)
+//           - 16x8x128  (WARPS_K=4, 1N x 4K): skinny-N MoE Router (N = 64..255)
 // ---------------------------------------------------------------------------
-TENSA_KERNEL_BOUNDS(128, 4) bf16_gemm_m16_tc(
-    TENSA_GRID_PARAM,
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+template <uint BN, uint WARPS_K>
+__device__ __forceinline__ void bf16_gemm_m16_tc_impl(
     const bf16_t* x,
     const bf16_t* w,
     const bf16_t* bias,
@@ -948,10 +951,12 @@ TENSA_KERNEL_BOUNDS(128, 4) bf16_gemm_m16_tc(
     uint n_dim,
     uint has_bias
 ) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr uint BM = 16u;
-    constexpr uint BN = 32u;
-    constexpr uint BK = 64u;
+    constexpr uint WARPS_N = 4u / WARPS_K;
+    constexpr uint BK = WARPS_K * 32u;
+    constexpr uint N_ITERS = (BN / WARPS_N) / 8u;  // 1 for BN=8, 2 for BN=16/32
+    constexpr uint B_ROWS = (BN < 16u) ? 16u : BN;
+    constexpr uint RED_SLOTS = WARPS_K - 1u;
 
     const uint3 tgid = threadgroup_position_in_grid();
     const uint row0 = tgid.y * BM;
@@ -961,54 +966,78 @@ TENSA_KERNEL_BOUNDS(128, 4) bf16_gemm_m16_tc(
     const uint tid = thread_index_in_threadgroup();
     const uint warp_id = tid >> 5;
     const uint lane = tid & 31u;
-    const uint wn = warp_id & 1u;
-    const uint wk = warp_id >> 1;
+    const uint wn = (WARPS_N > 1u) ? (warp_id & (WARPS_N - 1u)) : 0u;
+    const uint wk = (WARPS_N > 1u) ? (warp_id / WARPS_N) : warp_id;
 
-    __shared__ uint4 sA[3][2][BM * 4u];
-    __shared__ uint4 sB[3][2][BN * 4u];
-    __shared__ float sRed[BM * BN];
+    __shared__ uint4 sA[3][WARPS_K][BM * 4u];
+    __shared__ uint4 sB[3][WARPS_K][B_ROWS * 4u];
+    __shared__ float sRed[RED_SLOTS][BM * BN];
 
-    float c[2][4] = {{0.f}};
+    float c[N_ITERS][4] = {{0.f}};
     const uint num_k = (k_dim + BK - 1u) / BK;
     if (num_k == 0u) return;
 
     const bool x_vec = ((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(x) & 15u) == 0u);
     const bool w_vec = ((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(w) & 15u) == 0u);
 
-    // 128 threads: 16 rows x 8 uint4 (kh=0..1, c4=0..3) -> 128B/row coalesced!
     const uint r_load = tid >> 3;   // 0..15
     const uint c8 = tid & 7u;       // 0..7
-    const uint kh = c8 >> 2;        // 0..1
+    const uint kh0 = c8 >> 2;       // 0..1
     const uint c4 = c8 & 3u;        // 0..3
-    const uint c_off = c8 << 3;     // 0, 8, ..., 56
-
+    const uint c_off0 = c8 << 3;
     const uint gr_a = row0 + r_load;
-    const uint gc_b0 = col0 + r_load;
-    const uint gc_b1 = col0 + r_load + 16u;
     const bool a_ok = (gr_a < m_dim);
-    const bool b0_ok = (gc_b0 < n_dim);
-    const bool b1_ok = (gc_b1 < n_dim);
     const bf16_t* x_row = x + static_cast<ulong>(a_ok ? gr_a : 0u) * static_cast<ulong>(k_dim);
+
+    const uint gc_b0 = col0 + r_load;
+    const bool b0_ok = (r_load < BN) && (gc_b0 < n_dim);
     const bf16_t* w_row0 = w + static_cast<ulong>(b0_ok ? gc_b0 : 0u) * static_cast<ulong>(k_dim);
+    const uint gc_b1 = col0 + r_load + 16u;
+    const bool b1_ok = (BN > 16u) && (gc_b1 < n_dim);
     const bf16_t* w_row1 = w + static_cast<ulong>(b1_ok ? gc_b1 : 0u) * static_cast<ulong>(k_dim);
-    const uint sw_0 = tensa_bf16_detail::swizzle_c4(r_load, c4);
-    const uint sw_1 = tensa_bf16_detail::swizzle_c4(r_load + 16u, c4);
+    const uint sw0 = tensa_bf16_detail::swizzle_c4(r_load, c4);
+    const uint sw1 = tensa_bf16_detail::swizzle_c4(r_load + 16u, c4);
 
     auto load_stage = [&](uint kt, uint st) {
         const uint k0 = kt * BK;
-        const bool k_ok = (k0 + c_off < k_dim);
-        const uint safe_kc = k_ok ? (k0 + c_off) : 0u;
+        const bool k0_ok = (k0 + c_off0 < k_dim);
+        const uint safe_k0 = k0_ok ? (k0 + c_off0) : 0u;
         if (x_vec) {
-            tensa_cp_async_16_z(sA[st][kh] + sw_0, x_row + safe_kc, a_ok && k_ok);
+            tensa_cp_async_16_z(sA[st][kh0] + sw0, x_row + safe_k0, a_ok && k0_ok);
         } else {
-            tensa_bf16_detail::load_bf16_row_scalar_to_u4(sA[st][kh] + sw_0, x_row, k0 + c_off, k_dim, a_ok);
+            tensa_bf16_detail::load_bf16_row_scalar_to_u4(sA[st][kh0] + sw0, x_row, k0 + c_off0, k_dim, a_ok);
         }
-        if (w_vec) {
-            tensa_cp_async_16_z(sB[st][kh] + sw_0, w_row0 + safe_kc, b0_ok && k_ok);
-            tensa_cp_async_16_z(sB[st][kh] + sw_1, w_row1 + safe_kc, b1_ok && k_ok);
-        } else {
-            tensa_bf16_detail::load_bf16_row_scalar_to_u4(sB[st][kh] + sw_0, w_row0, k0 + c_off, k_dim, b0_ok);
-            tensa_bf16_detail::load_bf16_row_scalar_to_u4(sB[st][kh] + sw_1, w_row1, k0 + c_off, k_dim, b1_ok);
+        if (r_load < BN) {
+            if (w_vec) {
+                tensa_cp_async_16_z(sB[st][kh0] + sw0, w_row0 + safe_k0, b0_ok && k0_ok);
+            } else {
+                tensa_bf16_detail::load_bf16_row_scalar_to_u4(sB[st][kh0] + sw0, w_row0, k0 + c_off0, k_dim, b0_ok);
+            }
+        }
+        if constexpr (BN > 16u) {
+            if (w_vec) {
+                tensa_cp_async_16_z(sB[st][kh0] + sw1, w_row1 + safe_k0, b1_ok && k0_ok);
+            } else {
+                tensa_bf16_detail::load_bf16_row_scalar_to_u4(sB[st][kh0] + sw1, w_row1, k0 + c_off0, k_dim, b1_ok);
+            }
+        }
+        if constexpr (WARPS_K == 4u) {
+            const uint kh1 = kh0 + 2u;
+            const uint c_off1 = (c8 + 8u) << 3;
+            const bool k1_ok = (k0 + c_off1 < k_dim);
+            const uint safe_k1 = k1_ok ? (k0 + c_off1) : 0u;
+            if (x_vec) {
+                tensa_cp_async_16_z(sA[st][kh1] + sw0, x_row + safe_k1, a_ok && k1_ok);
+            } else {
+                tensa_bf16_detail::load_bf16_row_scalar_to_u4(sA[st][kh1] + sw0, x_row, k0 + c_off1, k_dim, a_ok);
+            }
+            if (r_load < BN) {
+                if (w_vec) {
+                    tensa_cp_async_16_z(sB[st][kh1] + sw0, w_row0 + safe_k1, b0_ok && k1_ok);
+                } else {
+                    tensa_bf16_detail::load_bf16_row_scalar_to_u4(sB[st][kh1] + sw0, w_row0, k0 + c_off1, k_dim, b0_ok);
+                }
+            }
         }
     };
 
@@ -1025,7 +1054,7 @@ TENSA_KERNEL_BOUNDS(128, 4) bf16_gemm_m16_tc(
     const uint a_c4_off = mat >> 1;
     const uint b_row_off = lane8 + ((mat >> 1) << 3);
     const uint b_c4_off = mat & 1u;
-    const uint warp_n_row = wn * 16u;
+    const uint warp_n_row = wn * (BN / WARPS_N);
 
     uint st = 0u;
     for (uint kt = 0u; kt < num_k; ++kt) {
@@ -1041,194 +1070,19 @@ TENSA_KERNEL_BOUNDS(128, 4) bf16_gemm_m16_tc(
         tensa_ldmatrix_x4(b1, sB[st][wk] + tensa_bf16_detail::swizzle_c4(warp_n_row + b_row_off, 2u + b_c4_off));
         {
             const uint bf0[2] = {b0[0], b0[1]};
-            const uint bf1[2] = {b0[2], b0[3]};
             tensa_mma_m16n8k16_bf16(c[0], a0, bf0, c[0]);
-            tensa_mma_m16n8k16_bf16(c[1], a0, bf1, c[1]);
-        }
-        {
-            const uint bf0[2] = {b1[0], b1[1]};
-            const uint bf1[2] = {b1[2], b1[3]};
-            tensa_mma_m16n8k16_bf16(c[0], a1, bf0, c[0]);
-            tensa_mma_m16n8k16_bf16(c[1], a1, bf1, c[1]);
-        }
-
-        tensa_cp_async_wait<1>();
-        __syncthreads();
-        st = (st == 2u) ? 0u : (st + 1u);
-    }
-
-    const uint gid = lane >> 2;
-    const uint tid4 = lane & 3u;
-    if (wk == 1u) {
-#pragma unroll
-        for (int ni = 0; ni < 2; ++ni) {
-            const uint lc = warp_n_row + static_cast<uint>(ni) * 8u + tid4 * 2u;
-            sRed[gid * BN + lc] = c[ni][0];
-            sRed[gid * BN + lc + 1u] = c[ni][1];
-            sRed[(gid + 8u) * BN + lc] = c[ni][2];
-            sRed[(gid + 8u) * BN + lc + 1u] = c[ni][3];
-        }
-    }
-    __syncthreads();
-
-    if (wk == 0u) {
-        const bool aligned_pairs = ((n_dim & 1u) == 0u) && ((reinterpret_cast<size_t>(y) & 3u) == 0u);
-        const uint r0 = row0 + gid;
-        const uint r1 = r0 + 8u;
-#pragma unroll
-        for (int ni = 0; ni < 2; ++ni) {
-            const uint lc = warp_n_row + static_cast<uint>(ni) * 8u + tid4 * 2u;
-            const uint cc = col0 + lc;
-            const float v00 = c[ni][0] + sRed[gid * BN + lc];
-            const float v01 = c[ni][1] + sRed[gid * BN + lc + 1u];
-            const float v10 = c[ni][2] + sRed[(gid + 8u) * BN + lc];
-            const float v11 = c[ni][3] + sRed[(gid + 8u) * BN + lc + 1u];
-            if (cc + 1u < n_dim) {
-                const float bv0 = (has_bias != 0u) ? bf16_to_f32(__ldg(bias + cc)) : 0.0f;
-                const float bv1 = (has_bias != 0u) ? bf16_to_f32(__ldg(bias + cc + 1u)) : 0.0f;
-                if (r0 < m_dim) {
-                    const uint packed = tensa_f32x2_to_bf16x2(v00 + bv0, v01 + bv1);
-                    bf16_t* dst = y + static_cast<ulong>(r0) * static_cast<ulong>(n_dim) + cc;
-                    if (aligned_pairs) *reinterpret_cast<uint*>(dst) = packed;
-                    else { dst[0] = static_cast<ushort>(packed & 0xffffu); dst[1] = static_cast<ushort>(packed >> 16); }
-                }
-                if (r1 < m_dim) {
-                    const uint packed = tensa_f32x2_to_bf16x2(v10 + bv0, v11 + bv1);
-                    bf16_t* dst = y + static_cast<ulong>(r1) * static_cast<ulong>(n_dim) + cc;
-                    if (aligned_pairs) *reinterpret_cast<uint*>(dst) = packed;
-                    else { dst[0] = static_cast<ushort>(packed & 0xffffu); dst[1] = static_cast<ushort>(packed >> 16); }
-                }
-            } else if (cc < n_dim) {
-                const float bv0 = (has_bias != 0u) ? bf16_to_f32(__ldg(bias + cc)) : 0.0f;
-                if (r0 < m_dim) y[static_cast<ulong>(r0) * static_cast<ulong>(n_dim) + cc] = f32_to_bf16(v00 + bv0);
-                if (r1 < m_dim) y[static_cast<ulong>(r1) * static_cast<ulong>(n_dim) + cc] = f32_to_bf16(v10 + bv0);
+            if constexpr (N_ITERS == 2u) {
+                const uint bf1[2] = {b0[2], b0[3]};
+                tensa_mma_m16n8k16_bf16(c[1], a0, bf1, c[1]);
             }
         }
-    }
-#else
-    (void)x; (void)w; (void)bias; (void)y; (void)m_dim; (void)k_dim; (void)n_dim; (void)has_bias;
-#endif
-}
-
-// ---------------------------------------------------------------------------
-// 2a-bis. Skinny-N Batched Decode BF16 Tensor Core GEMM (9 <= M <= 16, N <= 4096):
-//         16x16x128 tile, 4 warps = 128 threads (1N x 4K warp-split-K),
-//         3-stage cp.async pipeline (256B/row coalesced loads, 27 KiB SMEM -> 3 CTA/SM).
-//         Doubles CTA count over 16x32 (168 CTAs at N=2688, 256 at N=4096) to saturate 188 SMs!
-//         Grid: (ceil(N / 16), ceil(M / 16), 1), Block: (128, 1, 1).
-// ---------------------------------------------------------------------------
-TENSA_KERNEL_BOUNDS(128, 3) bf16_gemm_m16n16_tc(
-    TENSA_GRID_PARAM,
-    const bf16_t* x,
-    const bf16_t* w,
-    const bf16_t* bias,
-    bf16_t* y,
-    uint m_dim,
-    uint k_dim,
-    uint n_dim,
-    uint has_bias
-) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr uint BM = 16u;
-    constexpr uint BN = 16u;
-    constexpr uint BK = 128u;
-
-    const uint3 tgid = threadgroup_position_in_grid();
-    const uint row0 = tgid.y * BM;
-    const uint col0 = tgid.x * BN;
-    if (row0 >= m_dim || col0 >= n_dim) return;
-
-    const uint tid = thread_index_in_threadgroup();
-    const uint wk = tid >> 5;   // 0..3 (4-way warp-split-K, 32 BF16/warp)
-    const uint lane = tid & 31u;
-
-    __shared__ uint4 sA[3][4][BM * 4u];
-    __shared__ uint4 sB[3][4][BN * 4u];
-    __shared__ float sRed[3][BM * BN];
-
-    float c[2][4] = {{0.f}};
-    const uint num_k = (k_dim + BK - 1u) / BK;
-    if (num_k == 0u) return;
-
-    const bool x_vec = ((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(x) & 15u) == 0u);
-    const bool w_vec = ((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(w) & 15u) == 0u);
-
-    // 128 threads: 16 rows x 8 uint4 per half (kh0 = 0..1, kh1 = 2..3) -> 256B/row coalesced!
-    const uint r_load = tid >> 3;   // 0..15
-    const uint c8 = tid & 7u;       // 0..7
-    const uint kh0 = c8 >> 2;       // 0..1
-    const uint kh1 = kh0 + 2u;      // 2..3
-    const uint c4 = c8 & 3u;        // 0..3
-    const uint c_off0 = c8 << 3;         // 0, 8, ..., 56
-    const uint c_off1 = (c8 + 8u) << 3;  // 64, 72, ..., 120
-
-    const uint gr_a = row0 + r_load;
-    const uint gc_b = col0 + r_load;
-    const bool a_ok = (gr_a < m_dim);
-    const bool b_ok = (gc_b < n_dim);
-    const bf16_t* x_row = x + static_cast<ulong>(a_ok ? gr_a : 0u) * static_cast<ulong>(k_dim);
-    const bf16_t* w_row = w + static_cast<ulong>(b_ok ? gc_b : 0u) * static_cast<ulong>(k_dim);
-    const uint sw = tensa_bf16_detail::swizzle_c4(r_load, c4);
-
-    auto load_stage = [&](uint kt, uint st) {
-        const uint k0 = kt * BK;
-        const bool k0_ok = (k0 + c_off0 < k_dim);
-        const bool k1_ok = (k0 + c_off1 < k_dim);
-        const uint safe_k0 = k0_ok ? (k0 + c_off0) : 0u;
-        const uint safe_k1 = k1_ok ? (k0 + c_off1) : 0u;
-        if (x_vec) {
-            tensa_cp_async_16_z(sA[st][kh0] + sw, x_row + safe_k0, a_ok && k0_ok);
-            tensa_cp_async_16_z(sA[st][kh1] + sw, x_row + safe_k1, a_ok && k1_ok);
-        } else {
-            tensa_bf16_detail::load_bf16_row_scalar_to_u4(sA[st][kh0] + sw, x_row, k0 + c_off0, k_dim, a_ok);
-            tensa_bf16_detail::load_bf16_row_scalar_to_u4(sA[st][kh1] + sw, x_row, k0 + c_off1, k_dim, a_ok);
-        }
-        if (w_vec) {
-            tensa_cp_async_16_z(sB[st][kh0] + sw, w_row + safe_k0, b_ok && k0_ok);
-            tensa_cp_async_16_z(sB[st][kh1] + sw, w_row + safe_k1, b_ok && k1_ok);
-        } else {
-            tensa_bf16_detail::load_bf16_row_scalar_to_u4(sB[st][kh0] + sw, w_row, k0 + c_off0, k_dim, b_ok);
-            tensa_bf16_detail::load_bf16_row_scalar_to_u4(sB[st][kh1] + sw, w_row, k0 + c_off1, k_dim, b_ok);
-        }
-    };
-
-    load_stage(0u, 0u);
-    tensa_cp_async_commit();
-    if (num_k > 1u) load_stage(1u, 1u);
-    tensa_cp_async_commit();
-    tensa_cp_async_wait<1>();
-    __syncthreads();
-
-    const uint mat = lane >> 3;
-    const uint lane8 = lane & 7u;
-    const uint a_row_off = lane8 + ((mat & 1u) << 3);
-    const uint a_c4_off = mat >> 1;
-    const uint b_row_off = lane8 + ((mat >> 1) << 3);
-    const uint b_c4_off = mat & 1u;
-
-    uint st = 0u;
-    for (uint kt = 0u; kt < num_k; ++kt) {
-        uint st2 = st + 2u;
-        if (st2 >= 3u) st2 -= 3u;
-        if (kt + 2u < num_k) load_stage(kt + 2u, st2);
-        tensa_cp_async_commit();
-
-        uint a0[4], a1[4], b0[4], b1[4];
-        tensa_ldmatrix_x4(a0, sA[st][wk] + tensa_bf16_detail::swizzle_c4(a_row_off, a_c4_off));
-        tensa_ldmatrix_x4(b0, sB[st][wk] + tensa_bf16_detail::swizzle_c4(b_row_off, b_c4_off));
-        tensa_ldmatrix_x4(a1, sA[st][wk] + tensa_bf16_detail::swizzle_c4(a_row_off, 2u + a_c4_off));
-        tensa_ldmatrix_x4(b1, sB[st][wk] + tensa_bf16_detail::swizzle_c4(b_row_off, 2u + b_c4_off));
-        {
-            const uint bf0[2] = {b0[0], b0[1]};
-            const uint bf1[2] = {b0[2], b0[3]};
-            tensa_mma_m16n8k16_bf16(c[0], a0, bf0, c[0]);
-            tensa_mma_m16n8k16_bf16(c[1], a0, bf1, c[1]);
-        }
         {
             const uint bf0[2] = {b1[0], b1[1]};
-            const uint bf1[2] = {b1[2], b1[3]};
             tensa_mma_m16n8k16_bf16(c[0], a1, bf0, c[0]);
-            tensa_mma_m16n8k16_bf16(c[1], a1, bf1, c[1]);
+            if constexpr (N_ITERS == 2u) {
+                const uint bf1[2] = {b1[2], b1[3]};
+                tensa_mma_m16n8k16_bf16(c[1], a1, bf1, c[1]);
+            }
         }
 
         tensa_cp_async_wait<1>();
@@ -1241,8 +1095,8 @@ TENSA_KERNEL_BOUNDS(128, 3) bf16_gemm_m16n16_tc(
     if (wk > 0u) {
         const uint slot = wk - 1u;
 #pragma unroll
-        for (int ni = 0; ni < 2; ++ni) {
-            const uint lc = static_cast<uint>(ni) * 8u + tid4 * 2u;
+        for (uint ni = 0u; ni < N_ITERS; ++ni) {
+            const uint lc = warp_n_row + ni * 8u + tid4 * 2u;
             sRed[slot][gid * BN + lc] = c[ni][0];
             sRed[slot][gid * BN + lc + 1u] = c[ni][1];
             sRed[slot][(gid + 8u) * BN + lc] = c[ni][2];
@@ -1256,13 +1110,17 @@ TENSA_KERNEL_BOUNDS(128, 3) bf16_gemm_m16n16_tc(
         const uint r0 = row0 + gid;
         const uint r1 = r0 + 8u;
 #pragma unroll
-        for (int ni = 0; ni < 2; ++ni) {
-            const uint lc = static_cast<uint>(ni) * 8u + tid4 * 2u;
+        for (uint ni = 0u; ni < N_ITERS; ++ni) {
+            const uint lc = warp_n_row + ni * 8u + tid4 * 2u;
             const uint cc = col0 + lc;
-            const float v00 = c[ni][0] + sRed[0][gid * BN + lc] + sRed[1][gid * BN + lc] + sRed[2][gid * BN + lc];
-            const float v01 = c[ni][1] + sRed[0][gid * BN + lc + 1u] + sRed[1][gid * BN + lc + 1u] + sRed[2][gid * BN + lc + 1u];
-            const float v10 = c[ni][2] + sRed[0][(gid + 8u) * BN + lc] + sRed[1][(gid + 8u) * BN + lc] + sRed[2][(gid + 8u) * BN + lc];
-            const float v11 = c[ni][3] + sRed[0][(gid + 8u) * BN + lc + 1u] + sRed[1][(gid + 8u) * BN + lc + 1u] + sRed[2][(gid + 8u) * BN + lc + 1u];
+            float v00 = c[ni][0], v01 = c[ni][1], v10 = c[ni][2], v11 = c[ni][3];
+#pragma unroll
+            for (uint s = 0u; s < RED_SLOTS; ++s) {
+                v00 += sRed[s][gid * BN + lc];
+                v01 += sRed[s][gid * BN + lc + 1u];
+                v10 += sRed[s][(gid + 8u) * BN + lc];
+                v11 += sRed[s][(gid + 8u) * BN + lc + 1u];
+            }
             if (cc + 1u < n_dim) {
                 const float bv0 = (has_bias != 0u) ? bf16_to_f32(__ldg(bias + cc)) : 0.0f;
                 const float bv1 = (has_bias != 0u) ? bf16_to_f32(__ldg(bias + cc + 1u)) : 0.0f;
@@ -1285,172 +1143,40 @@ TENSA_KERNEL_BOUNDS(128, 3) bf16_gemm_m16n16_tc(
             }
         }
     }
+}
+#endif
+
+TENSA_KERNEL_BOUNDS(128, 4) bf16_gemm_m16_tc(
+    TENSA_GRID_PARAM,
+    const bf16_t* x, const bf16_t* w, const bf16_t* bias, bf16_t* y,
+    uint m_dim, uint k_dim, uint n_dim, uint has_bias
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    bf16_gemm_m16_tc_impl<32u, 2u>(x, w, bias, y, m_dim, k_dim, n_dim, has_bias);
 #else
     (void)x; (void)w; (void)bias; (void)y; (void)m_dim; (void)k_dim; (void)n_dim; (void)has_bias;
 #endif
 }
 
-// ---------------------------------------------------------------------------
-// 2a-ter. Ultra-Skinny-N Batched Decode BF16 Tensor Core GEMM (7 <= M <= 16, N=64..255 e.g. Router N=128):
-//         16x8x128 tile, 4 warps = 128 threads (1N x 4K warp-split-K),
-//         3-stage cp.async pipeline (256B/row coalesced loads, 25.5 KiB SMEM -> 3 CTA/SM).
-//         Replaces SIMT `bf16_gemv_medm` on 23x MoE Router GEMMs (`14.8us -> ~5us`!).
-//         Grid: (ceil(N / 8), ceil(M / 16), 1), Block: (128, 1, 1).
-// ---------------------------------------------------------------------------
-TENSA_KERNEL_BOUNDS(128, 3) bf16_gemm_m16n8_tc(
+TENSA_KERNEL_BOUNDS(128, 3) bf16_gemm_m16n16_tc(
     TENSA_GRID_PARAM,
-    const bf16_t* x,
-    const bf16_t* w,
-    const bf16_t* bias,
-    bf16_t* y,
-    uint m_dim,
-    uint k_dim,
-    uint n_dim,
-    uint has_bias
+    const bf16_t* x, const bf16_t* w, const bf16_t* bias, bf16_t* y,
+    uint m_dim, uint k_dim, uint n_dim, uint has_bias
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr uint BM = 16u;
-    constexpr uint BN = 8u;
-    constexpr uint BK = 128u;
+    bf16_gemm_m16_tc_impl<16u, 4u>(x, w, bias, y, m_dim, k_dim, n_dim, has_bias);
+#else
+    (void)x; (void)w; (void)bias; (void)y; (void)m_dim; (void)k_dim; (void)n_dim; (void)has_bias;
+#endif
+}
 
-    const uint3 tgid = threadgroup_position_in_grid();
-    const uint row0 = tgid.y * BM;
-    const uint col0 = tgid.x * BN;
-    if (row0 >= m_dim || col0 >= n_dim) return;
-
-    const uint tid = thread_index_in_threadgroup();
-    const uint wk = tid >> 5;   // 0..3 (4-way warp-split-K, 32 BF16/warp)
-    const uint lane = tid & 31u;
-
-    __shared__ uint4 sA[3][4][BM * 4u];
-    __shared__ uint4 sB[3][4][16u * 4u];
-    __shared__ float sRed[3][BM * BN];
-
-    float c[4] = {0.f, 0.f, 0.f, 0.f};
-    const uint num_k = (k_dim + BK - 1u) / BK;
-    if (num_k == 0u) return;
-
-    const bool x_vec = ((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(x) & 15u) == 0u);
-    const bool w_vec = ((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(w) & 15u) == 0u);
-
-    const uint r_load = tid >> 3;   // 0..15
-    const uint c8 = tid & 7u;       // 0..7
-    const uint kh0 = c8 >> 2;       // 0..1
-    const uint kh1 = kh0 + 2u;      // 2..3
-    const uint c4 = c8 & 3u;        // 0..3
-    const uint c_off0 = c8 << 3;
-    const uint c_off1 = (c8 + 8u) << 3;
-
-    const uint gr_a = row0 + r_load;
-    const uint gc_b = col0 + r_load;
-    const bool a_ok = (gr_a < m_dim);
-    const bool b_ok = (r_load < BN) && (gc_b < n_dim);
-    const bf16_t* x_row = x + static_cast<ulong>(a_ok ? gr_a : 0u) * static_cast<ulong>(k_dim);
-    const bf16_t* w_row = w + static_cast<ulong>(b_ok ? gc_b : 0u) * static_cast<ulong>(k_dim);
-    const uint sw = tensa_bf16_detail::swizzle_c4(r_load, c4);
-
-    auto load_stage = [&](uint kt, uint st) {
-        const uint k0 = kt * BK;
-        const bool k0_ok = (k0 + c_off0 < k_dim);
-        const bool k1_ok = (k0 + c_off1 < k_dim);
-        const uint safe_k0 = k0_ok ? (k0 + c_off0) : 0u;
-        const uint safe_k1 = k1_ok ? (k0 + c_off1) : 0u;
-        if (x_vec) {
-            tensa_cp_async_16_z(sA[st][kh0] + sw, x_row + safe_k0, a_ok && k0_ok);
-            tensa_cp_async_16_z(sA[st][kh1] + sw, x_row + safe_k1, a_ok && k1_ok);
-        } else {
-            tensa_bf16_detail::load_bf16_row_scalar_to_u4(sA[st][kh0] + sw, x_row, k0 + c_off0, k_dim, a_ok);
-            tensa_bf16_detail::load_bf16_row_scalar_to_u4(sA[st][kh1] + sw, x_row, k0 + c_off1, k_dim, a_ok);
-        }
-        if (r_load < BN) {
-            if (w_vec) {
-                tensa_cp_async_16_z(sB[st][kh0] + sw, w_row + safe_k0, b_ok && k0_ok);
-                tensa_cp_async_16_z(sB[st][kh1] + sw, w_row + safe_k1, b_ok && k1_ok);
-            } else {
-                tensa_bf16_detail::load_bf16_row_scalar_to_u4(sB[st][kh0] + sw, w_row, k0 + c_off0, k_dim, b_ok);
-                tensa_bf16_detail::load_bf16_row_scalar_to_u4(sB[st][kh1] + sw, w_row, k0 + c_off1, k_dim, b_ok);
-            }
-        }
-    };
-
-    load_stage(0u, 0u);
-    tensa_cp_async_commit();
-    if (num_k > 1u) load_stage(1u, 1u);
-    tensa_cp_async_commit();
-    tensa_cp_async_wait<1>();
-    __syncthreads();
-
-    const uint mat = lane >> 3;
-    const uint lane8 = lane & 7u;
-    const uint a_row_off = lane8 + ((mat & 1u) << 3);
-    const uint a_c4_off = mat >> 1;
-    const uint b_row_off = lane8 + ((mat >> 1) << 3);
-    const uint b_c4_off = mat & 1u;
-
-    uint st = 0u;
-    for (uint kt = 0u; kt < num_k; ++kt) {
-        uint st2 = st + 2u;
-        if (st2 >= 3u) st2 -= 3u;
-        if (kt + 2u < num_k) load_stage(kt + 2u, st2);
-        tensa_cp_async_commit();
-
-        uint a0[4], a1[4], b0[4], b1[4];
-        tensa_ldmatrix_x4(a0, sA[st][wk] + tensa_bf16_detail::swizzle_c4(a_row_off, a_c4_off));
-        tensa_ldmatrix_x4(b0, sB[st][wk] + tensa_bf16_detail::swizzle_c4(b_row_off, b_c4_off));
-        tensa_ldmatrix_x4(a1, sA[st][wk] + tensa_bf16_detail::swizzle_c4(a_row_off, 2u + a_c4_off));
-        tensa_ldmatrix_x4(b1, sB[st][wk] + tensa_bf16_detail::swizzle_c4(b_row_off, 2u + b_c4_off));
-        const uint bf0[2] = {b0[0], b0[1]};
-        const uint bf1[2] = {b1[0], b1[1]};
-        tensa_mma_m16n8k16_bf16(c, a0, bf0, c);
-        tensa_mma_m16n8k16_bf16(c, a1, bf1, c);
-
-        tensa_cp_async_wait<1>();
-        __syncthreads();
-        st = (st == 2u) ? 0u : (st + 1u);
-    }
-
-    const uint gid = lane >> 2;
-    const uint tid4 = lane & 3u;
-    const uint lc = tid4 * 2u;
-    if (wk > 0u) {
-        const uint slot = wk - 1u;
-        sRed[slot][gid * BN + lc] = c[0];
-        sRed[slot][gid * BN + lc + 1u] = c[1];
-        sRed[slot][(gid + 8u) * BN + lc] = c[2];
-        sRed[slot][(gid + 8u) * BN + lc + 1u] = c[3];
-    }
-    __syncthreads();
-
-    if (wk == 0u) {
-        const bool aligned_pairs = ((n_dim & 1u) == 0u) && ((reinterpret_cast<size_t>(y) & 3u) == 0u);
-        const uint r0 = row0 + gid;
-        const uint r1 = r0 + 8u;
-        const uint cc = col0 + lc;
-        const float v00 = c[0] + sRed[0][gid * BN + lc] + sRed[1][gid * BN + lc] + sRed[2][gid * BN + lc];
-        const float v01 = c[1] + sRed[0][gid * BN + lc + 1u] + sRed[1][gid * BN + lc + 1u] + sRed[2][gid * BN + lc + 1u];
-        const float v10 = c[2] + sRed[0][(gid + 8u) * BN + lc] + sRed[1][(gid + 8u) * BN + lc] + sRed[2][(gid + 8u) * BN + lc];
-        const float v11 = c[3] + sRed[0][(gid + 8u) * BN + lc + 1u] + sRed[1][(gid + 8u) * BN + lc + 1u] + sRed[2][(gid + 8u) * BN + lc + 1u];
-        if (cc + 1u < n_dim) {
-            const float bv0 = (has_bias != 0u) ? bf16_to_f32(__ldg(bias + cc)) : 0.0f;
-            const float bv1 = (has_bias != 0u) ? bf16_to_f32(__ldg(bias + cc + 1u)) : 0.0f;
-            if (r0 < m_dim) {
-                const uint packed = tensa_f32x2_to_bf16x2(v00 + bv0, v01 + bv1);
-                bf16_t* dst = y + static_cast<ulong>(r0) * static_cast<ulong>(n_dim) + cc;
-                if (aligned_pairs) *reinterpret_cast<uint*>(dst) = packed;
-                else { dst[0] = static_cast<ushort>(packed & 0xffffu); dst[1] = static_cast<ushort>(packed >> 16); }
-            }
-            if (r1 < m_dim) {
-                const uint packed = tensa_f32x2_to_bf16x2(v10 + bv0, v11 + bv1);
-                bf16_t* dst = y + static_cast<ulong>(r1) * static_cast<ulong>(n_dim) + cc;
-                if (aligned_pairs) *reinterpret_cast<uint*>(dst) = packed;
-                else { dst[0] = static_cast<ushort>(packed & 0xffffu); dst[1] = static_cast<ushort>(packed >> 16); }
-            }
-        } else if (cc < n_dim) {
-            const float bv0 = (has_bias != 0u) ? bf16_to_f32(__ldg(bias + cc)) : 0.0f;
-            if (r0 < m_dim) y[static_cast<ulong>(r0) * static_cast<ulong>(n_dim) + cc] = f32_to_bf16(v00 + bv0);
-            if (r1 < m_dim) y[static_cast<ulong>(r1) * static_cast<ulong>(n_dim) + cc] = f32_to_bf16(v10 + bv0);
-        }
-    }
+TENSA_KERNEL_BOUNDS(128, 3) bf16_gemm_m16n8_tc(
+    TENSA_GRID_PARAM,
+    const bf16_t* x, const bf16_t* w, const bf16_t* bias, bf16_t* y,
+    uint m_dim, uint k_dim, uint n_dim, uint has_bias
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    bf16_gemm_m16_tc_impl<8u, 4u>(x, w, bias, y, m_dim, k_dim, n_dim, has_bias);
 #else
     (void)x; (void)w; (void)bias; (void)y; (void)m_dim; (void)k_dim; (void)n_dim; (void)has_bias;
 #endif

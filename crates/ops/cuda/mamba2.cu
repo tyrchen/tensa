@@ -866,6 +866,77 @@ TENSA_KERNEL mamba2_grouped_rmsnorm_gated_bf16(
     }
 }
 
+// Fused MambaRMSNormGated -> NVFP4 block-16 quantization using static `out_in_scale`
+// (SM120a Blackwell). Eliminates `normed_bf16` HBM roundtrip and `nvfp4_quant_rows_bf16`
+// before NVFP4 `MambaOut` projection (`g_size <= 2048` and `g_size % 16 == 0`).
+TENSA_KERNEL_BOUNDS(128, 4) mamba2_grouped_rmsnorm_gated_fp4(
+    TENSA_GRID_PARAM,
+    const float* YIn,
+    const bf16_t* ProjIn,
+    const float* Weight,
+    uchar* OutPk,
+    uchar* OutSf,
+    float* OutRowScale,
+    float out_in_scale,
+    Mamba2NormParams p
+) {
+#if defined(TENSA_CUDA_SM120A) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    uint3 tgid = threadgroup_position_in_grid();
+    uint tid = threadIdx.x;
+    uint sgitg = tid >> 5;
+    uint lane = tid & 31u;
+    uint g = tgid.x;
+    uint t = tgid.y;
+    uint g_size = p.d_inner / p.n_groups;
+    if (g >= p.n_groups || t >= p.num_tokens || g_size > 2048u || (g_size & 15u) != 0u) return;
+
+    __shared__ float sg_sq[4];
+    __shared__ float s_out[2048];
+    uint g0 = g * g_size;
+    ulong y_base = static_cast<ulong>(t) * p.d_inner + g0;
+    ulong z_base = static_cast<ulong>(t) * p.in_stride + g0;
+
+    float sum_sq = 0.0f;
+    float u_reg[16];
+    uint cnt = 0u;
+    for (uint i = tid; i < g_size; i += 128u) {
+        float u = __ldg(YIn + y_base + i) * mamba2_silu_f32(bf16_to_f32(__ldg(ProjIn + z_base + i)));
+        u_reg[cnt++] = u;
+        sum_sq = fmaf(u, u, sum_sq);
+    }
+    float w_sum = simd_sum(sum_sq);
+    if (lane == 0u) sg_sq[sgitg] = w_sum;
+    __syncthreads();
+    float tot_sq = sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3];
+    float rstd = rsqrtf(tot_sq / static_cast<float>(g_size) + p.eps);
+
+    uint c2 = 0u;
+    for (uint i = tid; i < g_size; i += 128u) {
+        s_out[i] = u_reg[c2++] * rstd * __ldg(Weight + g0 + i);
+    }
+    __syncthreads();
+
+    const float eff_sc = (out_in_scale > 0.0f) ? out_in_scale : 1.0f;
+    const float inv_in_sc = 1.0f / eff_sc;
+    if (g == 0u && tid == 0u) {
+        OutRowScale[t] = eff_sc;
+    }
+    const uint num_blks = g_size >> 4;
+    if (tid < num_blks) {
+        uint pk0, pk1;
+        uchar sf;
+        tensa_quant_f32x16_to_nvfp4(s_out + tid * 16u, inv_in_sc, pk0, pk1, sf);
+        const ulong pk_off = static_cast<ulong>(t) * (p.d_inner >> 1) + (g0 >> 1) + static_cast<ulong>(tid) * 8u;
+        const ulong sf_off = static_cast<ulong>(t) * (p.d_inner >> 4) + (g0 >> 4) + tid;
+        *reinterpret_cast<uint2*>(OutPk + pk_off) = make_uint2(pk0, pk1);
+        OutSf[sf_off] = sf;
+    }
+#else
+    (void)YIn; (void)ProjIn; (void)Weight; (void)OutPk; (void)OutSf; (void)OutRowScale;
+    (void)out_in_scale; (void)p;
+#endif
+}
+
 TENSA_KERNEL mamba2_copy_u32(
     TENSA_GRID_PARAM,
     const uint* Src,

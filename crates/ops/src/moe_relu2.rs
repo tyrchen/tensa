@@ -153,19 +153,18 @@ pub struct SharedRelu2MoeOps<B: Backend> {
     nvfp4_down_csr_atomic: Option<B::Kernel>,
     nvfp4_up_relu2_grouped_nax: Option<B::Kernel>,
     nvfp4_down_grouped_nax: Option<B::Kernel>,
-    nvfp4_up_relu2_csr_w4a4: Option<B::Kernel>,
-    nvfp4_down_csr_w4a4: Option<B::Kernel>,
     nvfp4_quant_rows: Option<B::Kernel>,
     moe_zero_f32: Option<B::Kernel>,
-    nvfp4_up_relu2_csr_w4a4_preq: Option<B::Kernel>,
-    nvfp4_down_csr_w4a4_preq: Option<B::Kernel>,
     nvfp4_up_relu2_csr_w4a4_preq_16x32: Option<B::Kernel>,
+    nvfp4_up_relu2_fp4_csr_w4a4_preq_16x32: Option<B::Kernel>,
     nvfp4_down_csr_w4a4_preq_16x32: Option<B::Kernel>,
     nvfp4_down_csr_w4a4_preq_16x32_atomic: Option<B::Kernel>,
     nvfp4_up_relu2_csr_w4a4_preq_64x128: Option<B::Kernel>,
+    nvfp4_up_relu2_fp4_csr_w4a4_preq_64x128: Option<B::Kernel>,
     nvfp4_down_csr_w4a4_preq_64x128: Option<B::Kernel>,
     nvfp4_down_csr_w4a4_preq_64x128_atomic: Option<B::Kernel>,
     nvfp4_up_relu2_csr_w4a4_preq_128x64: Option<B::Kernel>,
+    nvfp4_up_relu2_fp4_csr_w4a4_preq_128x64: Option<B::Kernel>,
     nvfp4_down_csr_w4a4_preq_128x64: Option<B::Kernel>,
     nvfp4_down_csr_w4a4_preq_128x64_atomic: Option<B::Kernel>,
     mxfp8_up_relu2: B::Kernel,
@@ -216,14 +215,13 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
             nvfp4_down_csr_atomic: lib.kernel("nvfp4_moe_down_csr_atomic_f32").ok(),
             nvfp4_up_relu2_grouped_nax: lib.kernel("nvfp4_moe_up_relu2_csr_nax_bf16").ok(),
             nvfp4_down_grouped_nax: lib.kernel("nvfp4_moe_down_csr_nax_f32").ok(),
-            nvfp4_up_relu2_csr_w4a4: lib.kernel("nvfp4_moe_up_relu2_csr_w4a4_bf16").ok(),
-            nvfp4_down_csr_w4a4: lib.kernel("nvfp4_moe_down_csr_w4a4_f32").ok(),
             nvfp4_quant_rows: lib.kernel("nvfp4_quant_rows_bf16").ok(),
             moe_zero_f32: lib.kernel("moe_zero_f32").ok(),
-            nvfp4_up_relu2_csr_w4a4_preq: lib.kernel("nvfp4_moe_up_relu2_csr_w4a4_preq_bf16").ok(),
-            nvfp4_down_csr_w4a4_preq: lib.kernel("nvfp4_moe_down_csr_w4a4_preq_f32").ok(),
             nvfp4_up_relu2_csr_w4a4_preq_16x32: lib
                 .kernel("nvfp4_moe_up_relu2_csr_w4a4_preq_16x32_bf16")
+                .ok(),
+            nvfp4_up_relu2_fp4_csr_w4a4_preq_16x32: lib
+                .kernel("nvfp4_moe_up_relu2_fp4_csr_w4a4_preq_16x32")
                 .ok(),
             nvfp4_down_csr_w4a4_preq_16x32: lib
                 .kernel("nvfp4_moe_down_csr_w4a4_preq_16x32_f32")
@@ -234,6 +232,9 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
             nvfp4_up_relu2_csr_w4a4_preq_64x128: lib
                 .kernel("nvfp4_moe_up_relu2_csr_w4a4_preq_64x128_bf16")
                 .ok(),
+            nvfp4_up_relu2_fp4_csr_w4a4_preq_64x128: lib
+                .kernel("nvfp4_moe_up_relu2_fp4_csr_w4a4_preq_64x128")
+                .ok(),
             nvfp4_down_csr_w4a4_preq_64x128: lib
                 .kernel("nvfp4_moe_down_csr_w4a4_preq_64x128_f32")
                 .ok(),
@@ -242,6 +243,9 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                 .ok(),
             nvfp4_up_relu2_csr_w4a4_preq_128x64: lib
                 .kernel("nvfp4_moe_up_relu2_csr_w4a4_preq_128x64_bf16")
+                .ok(),
+            nvfp4_up_relu2_fp4_csr_w4a4_preq_128x64: lib
+                .kernel("nvfp4_moe_up_relu2_fp4_csr_w4a4_preq_128x64")
                 .ok(),
             nvfp4_down_csr_w4a4_preq_128x64: lib
                 .kernel("nvfp4_moe_down_csr_w4a4_preq_128x64_f32")
@@ -1119,8 +1123,6 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                     && d.is_multiple_of(64)
                     && inter.is_multiple_of(64)
                     && self.nvfp4_quant_rows.is_some()
-                    && self.nvfp4_up_relu2_csr_w4a4_preq.is_some()
-                    && self.nvfp4_down_csr_w4a4_preq.is_some()
                     && preq_buf
                         .as_ref()
                         .is_some_and(|b| b.len_bytes() >= preq_need);
@@ -1138,11 +1140,7 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                     && !use_preq_64x128
                     && self.nvfp4_up_relu2_csr_w4a4_preq_16x32.is_some()
                     && self.nvfp4_down_csr_w4a4_preq_16x32.is_some();
-                let use_preq_32_only = has_w4a4_preq
-                    && !use_preq_128x64
-                    && !use_preq_64x128
-                    && !use_preq_16x32
-                    && t >= 64;
+                let use_any_preq = use_preq_128x64 || use_preq_64x128 || use_preq_16x32;
 
                 // Mode selection on SM120a:
                 //   - T >= 1024 (long prefill, avg >100 tok/expert): `pad0 = 128`, 100% 128x64x128
@@ -1161,8 +1159,6 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                     (160, false, 16)
                 } else if t <= 16 {
                     (16, true, 32)
-                } else if use_preq_32_only {
-                    (32, false, 32)
                 } else {
                     (4, true, 32)
                 };
@@ -1194,19 +1190,12 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                     && self.moe_zero_f32.is_some()
                     && self.nvfp4_down_csr_atomic.is_some();
 
-                let use_w4a4 = nvfp_ops.has_sm120_w4a4()
-                    && d.is_multiple_of(64)
-                    && inter.is_multiple_of(64)
-                    && in_scales.is_some()
-                    && self.nvfp4_up_relu2_csr_w4a4.is_some()
-                    && self.nvfp4_down_csr_w4a4.is_some();
-                if let Some((is1, is2)) = in_scales
-                    && use_w4a4
+                let use_w4a4_preq = use_any_preq && nax_tile_bound > 0;
+                if let Some((_, is2)) = in_scales
+                    && use_w4a4_preq
                 {
-                    check_len(K, "in_scale1", is1.len_bytes(), checked_bytes(K, &[e], 4)?)?;
                     check_len(K, "in_scale2", is2.len_bytes(), checked_bytes(K, &[e], 4)?)?;
                 }
-                let use_w4a4_preq = has_w4a4_preq && nax_tile_bound > 0;
 
                 enc.set_kernel(&self.mlx_build_tiles)?;
                 enc.set_buffer(0, B::reborrow(topk_idx_u32))?;
@@ -1285,8 +1274,60 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                 let up_preq_src = x_preq_supplied
                     .map(B::reborrow)
                     .or_else(|| preq_buf.map(B::reborrow));
+                let mut inter_preq_ready = false;
+                let fused_up_fp4_kern = if use_preq_128x64 {
+                    self.nvfp4_up_relu2_fp4_csr_w4a4_preq_128x64.as_ref()
+                } else if use_preq_64x128 {
+                    self.nvfp4_up_relu2_fp4_csr_w4a4_preq_64x128.as_ref()
+                } else if use_preq_16x32 {
+                    self.nvfp4_up_relu2_fp4_csr_w4a4_preq_16x32.as_ref()
+                } else {
+                    None
+                };
                 if nax_tile_bound > 0 {
-                    if let (Some(w4_preq_up), Some(pbuf)) = (
+                    if let (Some(w4_fp4_up), Some(xbuf), Some(ibuf), Some((_, is2))) = (
+                        fused_up_fp4_kern,
+                        x_preq_supplied.as_ref(),
+                        preq_buf.as_ref(),
+                        in_scales,
+                    ) {
+                        let x_pk = xbuf.subslice(0, x_pk_len)?;
+                        let x_sf = xbuf.subslice(x_pk_len, x_sf_len)?;
+                        let x_sc = xbuf.subslice(x_pk_len + x_sf_len, x_sc_len)?;
+                        let i_pk_len = align_up_256(pairs * (inter / 2));
+                        let i_sf_len = align_up_256(pairs * (inter / 16));
+                        let i_sc_len = align_up_256(pairs * 4);
+                        let i_pk = ibuf.subslice(0, i_pk_len)?;
+                        let i_sf = ibuf.subslice(i_pk_len, i_sf_len)?;
+                        let i_sc = ibuf.subslice(i_pk_len + i_sf_len, i_sc_len)?;
+                        let (bn, threads) = if use_preq_128x64 {
+                            (64usize, 256usize)
+                        } else if use_preq_64x128 {
+                            (128usize, 256usize)
+                        } else {
+                            (32usize, 128usize)
+                        };
+                        enc.set_kernel(w4_fp4_up)?;
+                        enc.set_buffer(0, x_pk)?;
+                        enc.set_buffer(1, x_sf)?;
+                        enc.set_buffer(2, x_sc)?;
+                        enc.set_buffer(3, w1)?;
+                        enc.set_buffer(4, ws1)?;
+                        enc.set_buffer(5, amax1)?;
+                        enc.set_buffer(6, is2)?;
+                        enc.set_buffer(7, B::reborrow(tiles_v))?;
+                        enc.set_buffer(8, B::reborrow(sorted_v))?;
+                        enc.set_buffer(9, B::reborrow(tile_count_buf))?;
+                        enc.set_buffer(10, i_pk)?;
+                        enc.set_buffer(11, i_sf)?;
+                        enc.set_buffer(12, i_sc)?;
+                        enc.set_bytes(13, &p_grouped)?;
+                        enc.dispatch_threadgroups(
+                            (inter.div_ceil(bn), nax_tile_bound, 1),
+                            (threads, 1, 1),
+                        )?;
+                        inter_preq_ready = true;
+                    } else if let (Some(w4_preq_up), Some(pbuf)) = (
                         if use_preq_128x64 {
                             self.nvfp4_up_relu2_csr_w4a4_preq_128x64.as_ref()
                         } else if use_preq_64x128 {
@@ -1323,48 +1364,6 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                         enc.dispatch_threadgroups(
                             (inter.div_ceil(bn), nax_tile_bound, 1),
                             (threads, 1, 1),
-                        )?;
-                    } else if use_w4a4_preq
-                        && let (Some(w4_preq_up), Some(pbuf)) =
-                            (&self.nvfp4_up_relu2_csr_w4a4_preq, up_preq_src.as_ref())
-                    {
-                        let x_pk = pbuf.subslice(0, x_pk_len)?;
-                        let x_sf = pbuf.subslice(x_pk_len, x_sf_len)?;
-                        let x_sc = pbuf.subslice(x_pk_len + x_sf_len, x_sc_len)?;
-                        enc.set_kernel(w4_preq_up)?;
-                        enc.set_buffer(0, x_pk)?;
-                        enc.set_buffer(1, x_sf)?;
-                        enc.set_buffer(2, x_sc)?;
-                        enc.set_buffer(3, w1)?;
-                        enc.set_buffer(4, ws1)?;
-                        enc.set_buffer(5, amax1)?;
-                        enc.set_buffer(6, B::reborrow(tiles_v))?;
-                        enc.set_buffer(7, B::reborrow(sorted_v))?;
-                        enc.set_buffer(8, B::reborrow(tile_count_buf))?;
-                        enc.set_buffer(9, B::reborrow(inter_bf16))?;
-                        enc.set_bytes(10, &p_grouped)?;
-                        enc.dispatch_threadgroups(
-                            (inter.div_ceil(64), nax_tile_bound, 1),
-                            (128, 1, 1),
-                        )?;
-                    } else if let (Some(w4_up), Some((is1, _))) =
-                        (&self.nvfp4_up_relu2_csr_w4a4, in_scales)
-                        && use_w4a4
-                    {
-                        enc.set_kernel(w4_up)?;
-                        enc.set_buffer(0, x_bf16)?;
-                        enc.set_buffer(1, w1)?;
-                        enc.set_buffer(2, ws1)?;
-                        enc.set_buffer(3, amax1)?;
-                        enc.set_buffer(4, is1)?;
-                        enc.set_buffer(5, B::reborrow(tiles_v))?;
-                        enc.set_buffer(6, B::reborrow(sorted_v))?;
-                        enc.set_buffer(7, B::reborrow(tile_count_buf))?;
-                        enc.set_buffer(8, B::reborrow(inter_bf16))?;
-                        enc.set_bytes(9, &p_grouped)?;
-                        enc.dispatch_threadgroups(
-                            (inter.div_ceil(64), nax_tile_bound, 1),
-                            (128, 1, 1),
                         )?;
                     } else {
                         enc.set_kernel(tc_up)?;
@@ -1452,20 +1451,22 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                         let i_pk = pbuf.subslice(0, i_pk_len)?;
                         let i_sf = pbuf.subslice(i_pk_len, i_sf_len)?;
                         let i_sc = pbuf.subslice(i_pk_len + i_sf_len, i_sc_len)?;
-                        let qp = Nvfp4QuantRowsParams {
-                            num_rows: pairs as u32,
-                            k_dim: inter as u32,
-                            pad0: 0,
-                            pad1: 0,
-                        };
-                        enc.set_kernel(k_quant)?;
-                        enc.set_buffer(0, inter_bf16)?;
-                        enc.set_buffer(1, B::reborrow(i_pk))?;
-                        enc.set_buffer(2, B::reborrow(i_sf))?;
-                        enc.set_buffer(3, B::reborrow(i_sc))?;
-                        enc.set_bytes(4, &qp)?;
-                        enc.dispatch_threadgroups((pairs, 1, 1), (128, 1, 1))?;
-                        enc.barrier()?;
+                        if !inter_preq_ready {
+                            let qp = Nvfp4QuantRowsParams {
+                                num_rows: pairs as u32,
+                                k_dim: inter as u32,
+                                pad0: 0,
+                                pad1: 0,
+                            };
+                            enc.set_kernel(k_quant)?;
+                            enc.set_buffer(0, inter_bf16)?;
+                            enc.set_buffer(1, B::reborrow(i_pk))?;
+                            enc.set_buffer(2, B::reborrow(i_sf))?;
+                            enc.set_buffer(3, B::reborrow(i_sc))?;
+                            enc.set_bytes(4, &qp)?;
+                            enc.dispatch_threadgroups((pairs, 1, 1), (128, 1, 1))?;
+                            enc.barrier()?;
+                        }
 
                         let (bn, threads) = if use_preq_128x64 {
                             (64usize, 256usize)
@@ -1498,71 +1499,6 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                         if use_atomic_down {
                             return Ok(());
                         }
-                    } else if use_w4a4_preq
-                        && let (Some(k_quant), Some(w4_preq_dn), Some(pbuf)) = (
-                            &self.nvfp4_quant_rows,
-                            &self.nvfp4_down_csr_w4a4_preq,
-                            preq_buf.as_ref(),
-                        )
-                    {
-                        let i_pk_len = align_up_256(pairs * (inter / 2));
-                        let i_sf_len = align_up_256(pairs * (inter / 16));
-                        let i_sc_len = align_up_256(pairs * 4);
-                        let i_pk = pbuf.subslice(0, i_pk_len)?;
-                        let i_sf = pbuf.subslice(i_pk_len, i_sf_len)?;
-                        let i_sc = pbuf.subslice(i_pk_len + i_sf_len, i_sc_len)?;
-                        let qp = Nvfp4QuantRowsParams {
-                            num_rows: pairs as u32,
-                            k_dim: inter as u32,
-                            pad0: 0,
-                            pad1: 0,
-                        };
-                        enc.set_kernel(k_quant)?;
-                        enc.set_buffer(0, inter_bf16)?;
-                        enc.set_buffer(1, B::reborrow(i_pk))?;
-                        enc.set_buffer(2, B::reborrow(i_sf))?;
-                        enc.set_buffer(3, B::reborrow(i_sc))?;
-                        enc.set_bytes(4, &qp)?;
-                        enc.dispatch_threadgroups((pairs, 1, 1), (128, 1, 1))?;
-                        enc.barrier()?;
-
-                        enc.set_kernel(w4_preq_dn)?;
-                        enc.set_buffer(0, i_pk)?;
-                        enc.set_buffer(1, i_sf)?;
-                        enc.set_buffer(2, i_sc)?;
-                        enc.set_buffer(3, w2)?;
-                        enc.set_buffer(4, ws2)?;
-                        enc.set_buffer(5, amax2)?;
-                        enc.set_buffer(6, tiles_v)?;
-                        enc.set_buffer(7, sorted_v)?;
-                        enc.set_buffer(8, tile_count_buf)?;
-                        enc.set_buffer(9, topk_w_f32)?;
-                        enc.set_buffer(10, B::reborrow(partial_out_f32))?;
-                        enc.set_bytes(11, &p_grouped)?;
-                        enc.dispatch_threadgroups(
-                            (d.div_ceil(64), nax_tile_bound, 1),
-                            (128, 1, 1),
-                        )?;
-                    } else if let (Some(w4_dn), Some((_, is2))) =
-                        (&self.nvfp4_down_csr_w4a4, in_scales)
-                        && use_w4a4
-                    {
-                        enc.set_kernel(w4_dn)?;
-                        enc.set_buffer(0, inter_bf16)?;
-                        enc.set_buffer(1, w2)?;
-                        enc.set_buffer(2, ws2)?;
-                        enc.set_buffer(3, amax2)?;
-                        enc.set_buffer(4, is2)?;
-                        enc.set_buffer(5, tiles_v)?;
-                        enc.set_buffer(6, sorted_v)?;
-                        enc.set_buffer(7, tile_count_buf)?;
-                        enc.set_buffer(8, topk_w_f32)?;
-                        enc.set_buffer(9, B::reborrow(partial_out_f32))?;
-                        enc.set_bytes(10, &p_grouped)?;
-                        enc.dispatch_threadgroups(
-                            (d.div_ceil(64), nax_tile_bound, 1),
-                            (128, 1, 1),
-                        )?;
                     } else {
                         enc.set_kernel(tc_down)?;
                         enc.set_buffer(0, inter_bf16)?;

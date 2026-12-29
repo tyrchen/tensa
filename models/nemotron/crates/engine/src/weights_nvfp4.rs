@@ -2,7 +2,7 @@
 //! attention) for `tensa-nemotron` (`clade:RFC-160`).
 #![forbid(unsafe_code)]
 
-use tensa_core::{Backend, DeviceBuffer, SafetensorsRepo};
+use tensa_core::{Backend, CommandList, DeviceBuffer, SafetensorsRepo};
 use tensa_ops::{Nvfp4View, Relu2MoeParams};
 
 use crate::{
@@ -460,6 +460,25 @@ impl<B: Backend> Nvfp4ModelOptWeights<B> {
             bytes,
         })
     }
+
+    fn linear_weight(&self, tag: NemotronLinearTag) -> Option<&Nvfp4OrBf16<B>> {
+        match tag {
+            NemotronLinearTag::MambaIn(s) => self.mamba_in.get(s.0),
+            NemotronLinearTag::MambaOut(s) => self.mamba_out.get(s.0),
+            NemotronLinearTag::AttnQ(s) => self.attn_q.get(s.0),
+            NemotronLinearTag::AttnK(s) => self.attn_k.get(s.0),
+            NemotronLinearTag::AttnV(s) => self.attn_v.get(s.0),
+            NemotronLinearTag::AttnO(s) => self.attn_o.get(s.0),
+            NemotronLinearTag::MoeSharedUp(s) => {
+                self.moe.get(s.0).and_then(|e| e.shared_up.as_ref())
+            }
+            NemotronLinearTag::MoeSharedDown(s) => {
+                self.moe.get(s.0).and_then(|e| e.shared_down.as_ref())
+            }
+            NemotronLinearTag::MlpUp(s) => self.mlp_up.get(s.0),
+            NemotronLinearTag::MlpDown(s) => self.mlp_down.get(s.0),
+        }
+    }
 }
 
 impl<B: Backend> NemotronWeightBackend<B> for Nvfp4ModelOptWeights<B> {
@@ -496,23 +515,7 @@ impl<B: Backend> NemotronWeightBackend<B> for Nvfp4ModelOptWeights<B> {
         out_bf16: B::View<'_>,
         m: usize,
     ) -> Result<()> {
-        let w = match tag {
-            NemotronLinearTag::MambaIn(s) => self.mamba_in.get(s.0),
-            NemotronLinearTag::MambaOut(s) => self.mamba_out.get(s.0),
-            NemotronLinearTag::AttnQ(s) => self.attn_q.get(s.0),
-            NemotronLinearTag::AttnK(s) => self.attn_k.get(s.0),
-            NemotronLinearTag::AttnV(s) => self.attn_v.get(s.0),
-            NemotronLinearTag::AttnO(s) => self.attn_o.get(s.0),
-            NemotronLinearTag::MoeSharedUp(s) => {
-                self.moe.get(s.0).and_then(|e| e.shared_up.as_ref())
-            }
-            NemotronLinearTag::MoeSharedDown(s) => {
-                self.moe.get(s.0).and_then(|e| e.shared_down.as_ref())
-            }
-            NemotronLinearTag::MlpUp(s) => self.mlp_up.get(s.0),
-            NemotronLinearTag::MlpDown(s) => self.mlp_down.get(s.0),
-        }
-        .ok_or_else(|| {
+        let w = self.linear_weight(tag).ok_or_else(|| {
             NemotronError::InvalidArgument(format!("missing linear weight for {tag:?}"))
         })?;
         w.linear_bf16(enc, ops, x_bf16, out_bf16, None, m)
@@ -533,6 +536,13 @@ impl<B: Backend> NemotronWeightBackend<B> for Nvfp4ModelOptWeights<B> {
         Ok(())
     }
 
+    fn nvfp4_input_scale(&self, tag: NemotronLinearTag) -> Option<f32> {
+        match self.linear_weight(tag)? {
+            Nvfp4OrBf16::Nvfp4 { input_scale, .. } => Some(*input_scale),
+            Nvfp4OrBf16::Bf16 { .. } => None,
+        }
+    }
+
     fn linear_preq_opt_bf16(
         &self,
         enc: &mut B::Batch,
@@ -545,23 +555,7 @@ impl<B: Backend> NemotronWeightBackend<B> for Nvfp4ModelOptWeights<B> {
         apply_relu2: bool,
         m: usize,
     ) -> Result<bool> {
-        let w = match tag {
-            NemotronLinearTag::MambaIn(s) => self.mamba_in.get(s.0),
-            NemotronLinearTag::MambaOut(s) => self.mamba_out.get(s.0),
-            NemotronLinearTag::AttnQ(s) => self.attn_q.get(s.0),
-            NemotronLinearTag::AttnK(s) => self.attn_k.get(s.0),
-            NemotronLinearTag::AttnV(s) => self.attn_v.get(s.0),
-            NemotronLinearTag::AttnO(s) => self.attn_o.get(s.0),
-            NemotronLinearTag::MoeSharedUp(s) => {
-                self.moe.get(s.0).and_then(|e| e.shared_up.as_ref())
-            }
-            NemotronLinearTag::MoeSharedDown(s) => {
-                self.moe.get(s.0).and_then(|e| e.shared_down.as_ref())
-            }
-            NemotronLinearTag::MlpUp(s) => self.mlp_up.get(s.0),
-            NemotronLinearTag::MlpDown(s) => self.mlp_down.get(s.0),
-        }
-        .ok_or_else(|| {
+        let w = self.linear_weight(tag).ok_or_else(|| {
             NemotronError::InvalidArgument(format!("missing linear weight for {tag:?}"))
         })?;
         w.linear_opt_bf16(
@@ -684,6 +678,71 @@ impl<B: Backend> NemotronWeightBackend<B> for Nvfp4ModelOptWeights<B> {
             p,
         )?;
         Ok(())
+    }
+
+    fn try_shared_mlp_fused_fp4(
+        &self,
+        enc: &mut B::Batch,
+        ops: &NemotronOps<B>,
+        slot: MoeSlotIdx,
+        x_preq_buf: B::View<'_>,
+        sh_preq_buf: B::View<'_>,
+        sh_out_bf16: B::View<'_>,
+        num_tokens: usize,
+    ) -> Result<bool> {
+        let Some(m) = self.moe.get(slot.0) else {
+            return Ok(false);
+        };
+        let (
+            Some(Nvfp4OrBf16::Nvfp4 {
+                packed: up_pk,
+                scales: up_sc,
+                outer_scale: up_outer,
+                out_dim: up_n,
+                in_dim: up_k,
+                ..
+            }),
+            Some(
+                down_w @ Nvfp4OrBf16::Nvfp4 {
+                    input_scale: down_in_sc,
+                    ..
+                },
+            ),
+        ) = (m.shared_up.as_ref(), m.shared_down.as_ref())
+        else {
+            return Ok(false);
+        };
+        let dispatched = ops.nvfp.linear_nvfp4_w4a4_preq_relu2_to_fp4(
+            enc,
+            x_preq_buf,
+            Nvfp4View {
+                packed: up_pk.view(),
+                scales: up_sc.view(),
+                outer_scale: *up_outer,
+                out_dim: *up_n,
+                in_dim: *up_k,
+            },
+            *down_in_sc,
+            B::reborrow(sh_preq_buf),
+            num_tokens,
+        )?;
+        if !dispatched {
+            return Ok(false);
+        }
+        enc.barrier()?;
+        // `sh_preq_buf` already holds quantized FP4 activations (`preq_ready = true`), so
+        // `linear_nvfp4_w4a4_preq_ext` reads only `sh_preq_buf` and ignores `a_bf16`.
+        let _ = down_w.linear_opt_bf16(
+            enc,
+            ops,
+            B::reborrow(sh_out_bf16),
+            sh_out_bf16,
+            Some(sh_preq_buf),
+            true,
+            false,
+            num_tokens,
+        )?;
+        Ok(true)
     }
 
     fn lm_head_bf16(

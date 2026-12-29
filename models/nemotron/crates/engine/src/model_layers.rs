@@ -452,7 +452,38 @@ impl<B: Backend> NemotronEngine<B> {
         }
         enc.barrier()?;
 
-        // 4. MambaRMSNormGated (norm_before_gate = false, eps = norm_eps)
+        // 4 + 5. MambaRMSNormGated (+ fused static-scale NVFP4 on SM120) -> MambaOut [T, D]
+        self.encode_mamba_norm_and_out_proj(
+            enc,
+            slot,
+            y_f32,
+            proj_in,
+            side.gated_norm_w.view(),
+            normed_bf16,
+            delta_bf16,
+            dense_preq,
+            t,
+            in_stride,
+            d_inner,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_mamba_norm_and_out_proj(
+        &self,
+        enc: &mut B::Batch,
+        slot: MambaSlotIdx,
+        y_f32: B::View<'_>,
+        proj_in: B::View<'_>,
+        gated_norm_w: B::View<'_>,
+        normed_bf16: B::View<'_>,
+        delta_bf16: B::View<'_>,
+        dense_preq: Option<B::View<'_>>,
+        t: usize,
+        in_stride: usize,
+        d_inner: usize,
+    ) -> Result<()> {
         let norm_p = Mamba2NormParams {
             num_tokens: t as u32,
             in_stride: in_stride as u32,
@@ -463,17 +494,36 @@ impl<B: Backend> NemotronEngine<B> {
             pad1: 0,
             pad2: 0,
         };
-        self.ops.mamba2.grouped_rmsnorm_gated_bf16(
-            enc,
-            y_f32,
-            proj_in,
-            side.gated_norm_w.view(),
-            normed_bf16,
-            norm_p,
-        )?;
+        let fused_fp4 = if t > 4
+            && self.ops.nvfp.has_sm120_w4a4()
+            && let (Some(preq_buf), Some(in_sc)) = (
+                dense_preq,
+                self.weights
+                    .nvfp4_input_scale(NemotronLinearTag::MambaOut(slot)),
+            ) {
+            self.ops.mamba2.try_grouped_rmsnorm_gated_fp4(
+                enc,
+                y_f32,
+                proj_in,
+                gated_norm_w,
+                preq_buf,
+                in_sc,
+                norm_p,
+            )?
+        } else {
+            false
+        };
+        if !fused_fp4 {
+            self.ops.mamba2.grouped_rmsnorm_gated_bf16(
+                enc,
+                y_f32,
+                proj_in,
+                gated_norm_w,
+                normed_bf16,
+                norm_p,
+            )?;
+        }
         enc.barrier()?;
-
-        // 5. Output projection [T, D]
         let _ = self.weights.linear_preq_opt_bf16(
             enc,
             &self.ops,
@@ -481,7 +531,7 @@ impl<B: Backend> NemotronEngine<B> {
             normed_bf16,
             delta_bf16,
             dense_preq,
-            false,
+            fused_fp4,
             false,
             t,
         )?;
@@ -829,34 +879,44 @@ impl<B: Backend> NemotronEngine<B> {
             enc.parallel_branch_next()?;
             let sh_inter = self.scratch.moe_shared_inter_bf16.slice(0, t * i_sh * 2)?;
             let sh_out = self.scratch.moe_shared_out_bf16.slice(0, t * d * 2)?;
-            let sh_up_preq = norm_fp4_ready.or(dense_preq);
-            let fused_relu2 = self.weights.linear_preq_opt_bf16(
-                enc,
-                &self.ops,
-                NemotronLinearTag::MoeSharedUp(slot),
-                norm_bf16,
-                sh_inter,
-                sh_up_preq,
-                norm_fp4_ready.is_some(),
-                true,
-                t,
-            )?;
-            enc.barrier()?;
-            if !fused_relu2 {
-                self.ops
-                    .relu2_moe
-                    .relu2_bf16(enc, sh_inter, sh_inter, t * i_sh)?;
+            let fused_shared_done = if let (Some(x_preq), Some(sh_preq)) =
+                (norm_fp4_ready, dense_preq)
+            {
+                self.weights
+                    .try_shared_mlp_fused_fp4(enc, &self.ops, slot, x_preq, sh_preq, sh_out, t)?
+            } else {
+                false
+            };
+            if !fused_shared_done {
+                let sh_up_preq = norm_fp4_ready.or(dense_preq);
+                let fused_relu2 = self.weights.linear_preq_opt_bf16(
+                    enc,
+                    &self.ops,
+                    NemotronLinearTag::MoeSharedUp(slot),
+                    norm_bf16,
+                    sh_inter,
+                    sh_up_preq,
+                    norm_fp4_ready.is_some(),
+                    true,
+                    t,
+                )?;
                 enc.barrier()?;
+                if !fused_relu2 {
+                    self.ops
+                        .relu2_moe
+                        .relu2_bf16(enc, sh_inter, sh_inter, t * i_sh)?;
+                    enc.barrier()?;
+                }
+                self.weights.linear_preq_bf16(
+                    enc,
+                    &self.ops,
+                    NemotronLinearTag::MoeSharedDown(slot),
+                    sh_inter,
+                    sh_out,
+                    dense_preq,
+                    t,
+                )?;
             }
-            self.weights.linear_preq_bf16(
-                enc,
-                &self.ops,
-                NemotronLinearTag::MoeSharedDown(slot),
-                sh_inter,
-                sh_out,
-                dense_preq,
-                t,
-            )?;
             enc.parallel_branch_join()?;
         } else {
             enc.barrier()?;
