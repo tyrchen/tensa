@@ -116,9 +116,9 @@ pub struct TrainDistillArgs {
     /// QAT group size (`32`, `64`, or `128`).
     #[arg(long, default_value_t = 64)]
     pub qat_group_size: u32,
-    /// Optional directory to export quantized MLX-affine student weights when `--qat-bits` is set.
+    /// Export bit-exact quantized MLX-affine student weights when `--qat-bits` is set.
     #[arg(long)]
-    pub export_quantized: Option<PathBuf>,
+    pub export_quantized: bool,
     /// Enable FP8 mixed-precision matmul execution when supported by the GPU.
     #[arg(long)]
     pub fp8: bool,
@@ -324,7 +324,7 @@ pub fn run_train_distill_cli(args: TrainDistillArgs) -> Result<()> {
     recipe.train.epochs = args.epochs;
     recipe.train.batch = args.batch;
     recipe.train.seed = args.seed;
-    recipe.train.export_quantized = args.export_quantized.is_some() || args.qat_bits.is_some();
+    recipe.train.export_quantized = args.export_quantized || args.qat_bits.is_some();
     if args.fp8 {
         writeln!(
             io::stdout().lock(),
@@ -427,10 +427,21 @@ pub fn dispatch_remote_training(
             Ok(())
         }
         ComputeTarget::Ssh { host, remote_dir } => {
+            if host.starts_with('-')
+                || !remote_dir
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_'))
+                || remote_dir.contains("..")
+            {
+                bail!("unsafe SSH host or remote_dir rejected");
+            }
+            let remote_recipe = format!("{remote_dir}/remote_recipe.json");
             let status = Command::new("ssh")
+                .arg("--")
                 .arg(host)
                 .arg("mkdir")
                 .arg("-p")
+                .arg("--")
                 .arg(remote_dir)
                 .status()
                 .with_context(|| format!("failed to contact SSH host `{host}`"))?;
@@ -438,20 +449,22 @@ pub fn dispatch_remote_training(
                 bail!("SSH preflight to `{host}` failed with {status}");
             }
             let status = Command::new("scp")
+                .arg("--")
                 .arg(&recipe_path)
-                .arg(format!("{host}:{remote_dir}/remote_recipe.yaml"))
+                .arg(format!("{host}:{remote_recipe}"))
                 .status()
                 .context("failed to copy recipe over scp")?;
             if !status.success() {
                 bail!("scp upload to `{host}` failed with {status}");
             }
             let status = Command::new("ssh")
+                .arg("--")
                 .arg(host)
                 .arg("tensa")
                 .arg("train")
                 .arg("run")
                 .arg("--config")
-                .arg(format!("{remote_dir}/remote_recipe.yaml"))
+                .arg(&remote_recipe)
                 .status()
                 .context("failed to run remote `tensa train run` over SSH")?;
             if !status.success() {
@@ -515,16 +528,23 @@ pub fn run_train_worker(args: TrainWorkerArgs) -> Result<()> {
         .build()?;
 
     let reg_url = format!("{base}/v1/train/worker/register");
-    let _ = rt.block_on(
-        client
+    rt.block_on(async {
+        let resp = client
             .post(&reg_url)
             .json(&serde_json::json!({
                 "workerId": worker_id,
                 "vramGib": vram_gib.max(8),
                 "device": std::env::consts::OS,
             }))
-            .send(),
-    )?;
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            bail!("worker registration failed with {status}: {body}");
+        }
+        Ok::<(), anyhow::Error>(())
+    })?;
 
     writeln!(
         io::stdout().lock(),
@@ -544,14 +564,27 @@ pub fn run_train_worker(args: TrainWorkerArgs) -> Result<()> {
                 }))
                 .send()
                 .await?;
-            Ok::<serde_json::Value, anyhow::Error>(resp.json().await?)
+            let status = resp.status();
+            let text = resp.text().await?;
+            if !status.is_success() {
+                bail!("worker lease failed with {status}: {text}");
+            }
+            Ok::<serde_json::Value, anyhow::Error>(serde_json::from_str(&text)?)
         })?;
 
         if let Some(task) = leased.get("task").filter(|t| !t.is_null()) {
             let task_id = task
                 .get("taskId")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown");
+                .ok_or_else(|| anyhow::anyhow!("leased task missing `taskId`"))?;
+            if task_id.is_empty()
+                || task_id.len() > 64
+                || !task_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                bail!("server returned unsafe taskId `{task_id}`");
+            }
             writeln!(
                 io::stdout().lock(),
                 "  leased task `{task_id}` -> executing recipe locally"
@@ -559,19 +592,61 @@ pub fn run_train_worker(args: TrainWorkerArgs) -> Result<()> {
             let recipe_val = task.get("recipe").cloned().unwrap_or_default();
             let tmp_recipe = std::env::temp_dir().join(format!("tensa_worker_{task_id}.json"));
             std::fs::write(&tmp_recipe, serde_json::to_vec_pretty(&recipe_val)?)?;
+
+            // Renew lease every 30s on a background heartbeat thread so long jobs never expire.
+            let stop_hb = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hb_flag = std::sync::Arc::clone(&stop_hb);
+            let hb_url = format!("{base}/v1/train/worker/heartbeat");
+            let hb_worker = worker_id.clone();
+            let hb_task = task_id.to_owned();
+            let hb_handle = std::thread::spawn(move || {
+                let Ok(hb_rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                let Ok(hb_client) = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(15))
+                    .build()
+                else {
+                    return;
+                };
+                while !hb_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    for _ in 0..30 {
+                        if hb_flag.load(std::sync::atomic::Ordering::Acquire) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                    let _ = hb_rt.block_on(
+                        hb_client
+                            .post(&hb_url)
+                            .json(&serde_json::json!({
+                                "workerId": hb_worker,
+                                "taskId": hb_task,
+                                "step": 0,
+                            }))
+                            .send(),
+                    );
+                }
+            });
+
             let exec_res = super::recipe::run_train_from_config(super::TrainRunConfigArgs {
                 config: tmp_recipe.clone(),
                 dry_run: false,
                 plan_json: false,
             });
+            stop_hb.store(true, std::sync::atomic::Ordering::Release);
+            let _ = hb_handle.join();
             let _ = std::fs::remove_file(&tmp_recipe);
             let complete_url = format!("{base}/v1/train/worker/complete");
             let (ok, err_msg) = match exec_res {
                 Ok(()) => (true, None),
                 Err(e) => (false, Some(e.to_string())),
             };
-            let _ = rt.block_on(
-                client
+            rt.block_on(async {
+                let resp = client
                     .post(&complete_url)
                     .json(&serde_json::json!({
                         "workerId": worker_id,
@@ -579,8 +654,15 @@ pub fn run_train_worker(args: TrainWorkerArgs) -> Result<()> {
                         "succeeded": ok,
                         "error": err_msg,
                     }))
-                    .send(),
-            );
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    bail!("worker complete failed with {status}: {body}");
+                }
+                Ok::<(), anyhow::Error>(())
+            })?;
             if args.once {
                 break;
             }

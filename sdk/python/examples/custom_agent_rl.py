@@ -2,7 +2,7 @@
 
 All untrusted tool calls, MCP environments, and custom reward scoring stay on the client;
 the GPU worker only executes `render`, `sample`, `forward(weights='base')`,
-`forward_backward(loss=linear)`, `optim_step`, and `export`.
+`forward_backward(loss={"type": "linear", "coeffs": ...})`, `optim_step`, and `export`.
 """
 
 from __future__ import annotations
@@ -21,19 +21,31 @@ def main() -> None:
         rendered = sess.render(
             [{"role": "user", "content": 'Return JSON {"ok": true} for health check.'}]
         )
+        prompt_ids: list[int] = rendered["tokenIds"]
         rollouts = sess.sample(
-            [{"tokenIds": rendered["tokenIds"]}], n=4, max_new_tokens=32, temperature=0.8
+            [{"promptIds": prompt_ids}], n=4, max_new_tokens=32, temperature=0.8
         )
-        rewards = [score_tool_reply(r.get("text", "")) for r in rollouts["samples"]]
+        completions = rollouts["completions"]
+        rewards = [score_tool_reply(c.get("text") or "") for c in completions]
         mean_r = sum(rewards) / max(len(rewards), 1)
         examples = []
-        for sample, r in zip(rollouts["samples"], rewards):
+        coeffs = []
+        for comp, r in zip(completions, rewards):
             adv = r - mean_r
-            ids = rendered["tokenIds"] + sample["completionIds"]
-            coeffs = [0.0] * len(rendered["tokenIds"]) + [-adv] * len(sample["completionIds"])
-            examples.append({"inputIds": ids, "coefficients": coeffs})
-        sess.forward_backward(examples, loss={"kind": "linear"})
-        sess.optim_step()
+            comp_ids = comp["completionIds"]
+            full_ids = prompt_ids + comp_ids
+            # Next-token shift: mask prompt positions with -100.
+            input_ids = full_ids[:-1]
+            targets = [-100] * max(len(prompt_ids) - 1, 0) + comp_ids
+            per_tok_coeffs = [0.0] * max(len(prompt_ids) - 1, 0) + [-adv] * len(comp_ids)
+            examples.append({"inputIds": input_ids, "targets": targets})
+            coeffs.append(per_tok_coeffs)
+        sess.forward_backward(
+            examples,
+            loss={"type": "linear", "coeffs": coeffs},
+            zero_grad=True,
+        )
+        sess.optim_step(lr=1.5e-4)
         out_dir = "./out_agent_rl"
         sess.export(out_dir, prompt_digest=rendered["promptSha256"])
         print("Verified:", client.verify_artifact(out_dir, strict=True))

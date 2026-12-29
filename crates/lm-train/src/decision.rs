@@ -141,7 +141,10 @@ impl SmartTrainAdvisor {
     pub fn recommend(req: &SmartTrainRequest) -> SmartTrainRecommendation {
         const GIB: u64 = 1024 * 1024 * 1024;
         let max_seq_len = if req.p95_seq_len > 0 {
-            req.p95_seq_len.next_power_of_two().clamp(256, 4096)
+            req.p95_seq_len
+                .clamp(256, 4096)
+                .next_power_of_two()
+                .clamp(256, 4096)
         } else {
             1024
         };
@@ -150,9 +153,11 @@ impl SmartTrainAdvisor {
 
         // Estimate memory footprints (1 MiB Apple CCE removes giant logits allocation!).
         let bf16_weights = params.saturating_mul(2);
-        let q4_weights = params / 2 + params / 16;
-        let q8_weights = params + params / 16;
-        let act_overhead = (max_seq_len as u64).saturating_mul(256 * 1024) + GIB / 2;
+        let q4_weights = (params / 2).saturating_add(params / 16);
+        let q8_weights = params.saturating_add(params / 16);
+        let act_overhead = (max_seq_len as u64)
+            .saturating_mul(256 * 1024)
+            .saturating_add(GIB / 2);
         // Full-FT + 8-bit AdamW: BF16 weights (2B) + FP32 master (4B) + Q8 states (2B) + grads (2B)
         // ~ 10B/param.
         let full_vram_q8 = params.saturating_mul(10).saturating_add(act_overhead);
@@ -175,7 +180,7 @@ impl SmartTrainAdvisor {
                 None,
                 true,
                 3e-3_f32,
-                bf16_weights / 2 + act_overhead,
+                (bf16_weights / 2).saturating_add(act_overhead),
                 "Detected ASR audio-transcript dataset -> lightweight ASR LoRA (~544 KiB adapter, \
                  0 ms fused overhead)."
                     .to_owned(),
@@ -206,7 +211,7 @@ impl SmartTrainAdvisor {
                 None,
                 true,
                 2e-5_f32,
-                qlora_q4_vram + GIB / 2,
+                qlora_q4_vram.saturating_add(GIB / 2),
                 "Detected rule-verifiable prompts -> single-process zero-copy GRPO/RLOO."
                     .to_owned(),
             ),
@@ -251,7 +256,7 @@ impl SmartTrainAdvisor {
                         },
                         true,
                         5e-5_f32,
-                        full_vram_q8 + q4_weights,
+                        full_vram_q8.saturating_add(q4_weights),
                         "Online teacher model provided -> 1 MiB chunked online Top-K KL \
                          distillation."
                             .to_owned(),
@@ -346,7 +351,7 @@ impl SmartTrainAdvisor {
             1
         };
         let steps_per_epoch = n.div_ceil(batch_size);
-        let estimated_steps = (steps_per_epoch * epochs).max(1);
+        let estimated_steps = steps_per_epoch.saturating_mul(epochs).max(1);
         let fp8 = req.supports_fp8
             && matches!(
                 method,

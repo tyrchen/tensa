@@ -1,4 +1,4 @@
-"""Stdlib-only HTTP/SSE client for `tensa serve` training control plane (`clade:DES-553` §5)."""
+"""Stdlib-only HTTP/SSE client matching `tensa-server`'s strict `deny_unknown_fields` DTOs (`clade:DES-553` §5)."""
 
 from __future__ import annotations
 
@@ -134,30 +134,45 @@ class TensaClient:
             payload["modelDir"] = model_dir
         return self._request("POST", "/v1/train/artifacts/verify", payload)
 
-    # --- Interactive 7-Primitive Sessions ---
+    # --- Interactive 7-Primitive Sessions (exact `CreateSessionRequest` DTO) ---
 
     def create_session(
         self,
         *,
         model: str,
         quant: str = "q4",
+        group_size: int = 64,
         rank: int = 16,
         alpha: float | None = None,
-        lr: float = 1.5e-4,
+        targets: list[str] | None = None,
+        layer_range: tuple[int, int] | None = None,
+        weight_decay: float = 0.01,
+        grad_clip_norm: float = 1.0,
+        lora_plus: float = 1.0,
         optim_8bit: bool = True,
-        **extra: Any,
+        seed: int = 42,
+        resume_dir: str | None = None,
     ) -> "TrainerSession":
         """Creates a dedicated GPU training session and returns a [`TrainerSession`] handle."""
         body: dict[str, Any] = {
             "model": model,
             "quant": quant,
+            "groupSize": group_size,
             "rank": rank,
-            "lr": lr,
+            "weightDecay": weight_decay,
+            "gradClipNorm": grad_clip_norm,
+            "loraPlus": lora_plus,
             "optim8bit": optim_8bit,
-            **extra,
+            "seed": seed,
         }
         if alpha is not None:
             body["alpha"] = alpha
+        if targets is not None:
+            body["targets"] = targets
+        if layer_range is not None:
+            body["layerRange"] = list(layer_range)
+        if resume_dir is not None:
+            body["resumeDir"] = resume_dir
         res = self._request("POST", "/v1/train/sessions", body)
         return TrainerSession(self, res["sessionId"], res)
 
@@ -232,24 +247,27 @@ class TrainerSession:
         examples: list[dict[str, Any]],
         *,
         loss: dict[str, Any] | None = None,
+        zero_grad: bool = False,
         seq: int | None = None,
     ) -> dict[str, Any]:
-        """Executes forward+backward (`cross_entropy` or custom `linear` per-token coefficients)."""
+        """Executes forward+backward (`{"type": "cross_entropy"}` or `{"type": "linear", "coeffs": [...]}`)."""
         if seq is None:
             self._seq += 1
             seq = self._seq
-        body: dict[str, Any] = {"examples": examples, "seq": seq}
+        body: dict[str, Any] = {
+            "examples": examples,
+            "zeroGrad": zero_grad,
+            "seq": seq,
+        }
         if loss is not None:
             body["loss"] = loss
         return self.client._request("POST", self._path("/forward_backward"), body)
 
-    def optim_step(self, *, lr: float | None = None, max_grad_norm: float | None = None) -> dict[str, Any]:
-        """Runs one optimizer step."""
-        body: dict[str, Any] = {}
-        if lr is not None:
-            body["lr"] = lr
-        if max_grad_norm is not None:
-            body["maxGradNorm"] = max_grad_norm
+    def optim_step(self, lr: float, *, seq: int | None = None) -> dict[str, Any]:
+        """Runs one optimizer step with explicit learning rate `lr`."""
+        body: dict[str, Any] = {"lr": lr}
+        if seq is not None:
+            body["seq"] = seq
         return self.client._request("POST", self._path("/optim_step"), body)
 
     def sample(
@@ -259,9 +277,10 @@ class TrainerSession:
         n: int = 1,
         max_new_tokens: int = 128,
         temperature: float = 0.8,
+        top_k: int = 0,
         top_p: float = 0.95,
     ) -> dict[str, Any]:
-        """Generates zero-copy KV-cached rollouts returning `completionIds` & `samplingLogprobs`."""
+        """Generates zero-copy KV-cached rollouts returning `completions` with `samplingLogprobs`."""
         return self.client._request(
             "POST",
             self._path("/sample"),
@@ -270,6 +289,7 @@ class TrainerSession:
                 "n": n,
                 "maxNewTokens": max_new_tokens,
                 "temperature": temperature,
+                "topK": top_k,
                 "topP": top_p,
             },
         )
@@ -282,13 +302,19 @@ class TrainerSession:
         """Restores an in-memory adapter snapshot."""
         return self.client._request("POST", self._path("/restore"), {"name": name})
 
-    def save_state(self, path: str) -> dict[str, Any]:
-        """Writes an atomic resumable full-state checkpoint."""
-        return self.client._request("POST", self._path("/save_state"), {"path": path})
+    def save_state(self, out_dir: str, *, epoch: int = 0, data_cursor: int = 0) -> dict[str, Any]:
+        """Writes an atomic resumable full-state checkpoint to `out_dir`."""
+        return self.client._request(
+            "POST",
+            self._path("/save_state"),
+            {"outDir": out_dir, "epoch": epoch, "dataCursor": data_cursor},
+        )
 
-    def load_state(self, path: str) -> dict[str, Any]:
-        """Restores an atomic full-state checkpoint."""
-        return self.client._request("POST", self._path("/load_state"), {"path": path})
+    def load_state(self, checkpoint_dir: str) -> dict[str, Any]:
+        """Restores an atomic full-state checkpoint from `checkpoint_dir`."""
+        return self.client._request(
+            "POST", self._path("/load_state"), {"checkpointDir": checkpoint_dir}
+        )
 
     def export(self, out_dir: str, *, prompt_digest: str | None = None) -> dict[str, Any]:
         """Exports a PEFT adapter sealed with `tensa.artifact/1`."""

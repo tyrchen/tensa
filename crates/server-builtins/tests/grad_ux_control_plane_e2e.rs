@@ -119,6 +119,29 @@ async fn test_should_serve_openapi_plan_trace_import_artifact_verify_and_worker_
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(vr["verified"], true);
+
+    // Unmanifested extra file injected post-sealing must be rejected!
+    fs::write(art_dir.join("injected.json"), b"{}").expect("inject");
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/v1/train/artifacts/verify",
+        Some(json!({ "artifactDir": art_dir, "strict": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    fs::remove_file(art_dir.join("injected.json")).expect("rm");
+
+    // Path traversal must be rejected with 400!
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/v1/train/artifacts/verify",
+        Some(json!({ "artifactDir": "/tmp/../etc", "strict": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
     fs::write(art_dir.join("adapter_model.safetensors"), b"tampered!").expect("tamper");
     let (st, _) = send_json(
         &app,

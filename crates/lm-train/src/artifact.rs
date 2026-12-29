@@ -401,6 +401,10 @@ fn collect_safe_artifact_files(root: &Path) -> Result<Vec<String>> {
                 )));
             }
             let name = entry.file_name().to_string_lossy().to_string();
+            // Skip internal atomic-seal temp file so a crashed prior seal never corrupts the list.
+            if depth == 0 && name == ".tensa_artifact.json.tmp" {
+                continue;
+            }
             let rel = if prefix.is_empty() {
                 name
             } else {
@@ -597,6 +601,27 @@ pub fn verify_artifact_dir(
         });
     }
 
+    if manifest.files.len() > MAX_ARTIFACT_FILES {
+        return Err(LmTrainError::InvalidInput(format!(
+            "artifact manifest lists {} files, exceeding safety cap ({MAX_ARTIFACT_FILES})",
+            manifest.files.len()
+        )));
+    }
+
+    // Reject unmanifested extra files added after sealing (prevents silent template/weight
+    // injection).
+    for rel in &actual_files {
+        if rel == ARTIFACT_MANIFEST_FILE {
+            continue;
+        }
+        if !manifest.files.contains_key(rel) {
+            return Err(LmTrainError::Weight {
+                name: rel.clone(),
+                reason: "unmanifested file present inside sealed artifact directory".to_owned(),
+            });
+        }
+    }
+
     // Verify every file listed in the manifest exists and matches exact SHA-256 + length.
     let mut files_checked = 0usize;
     for (rel, expected) in &manifest.files {
@@ -628,13 +653,7 @@ pub fn verify_artifact_dir(
     // Verify serving-side chat template renders the exact same probe text bit-for-bit.
     let mut probe_verified = false;
     if let Some(serving_template) = options.expected_template.as_ref() {
-        let effective_template =
-            if manifest.system_prompt.is_some() && serving_template.system_prompt().is_none() {
-                serving_template.with_system_prompt(manifest.system_prompt.as_deref())
-            } else {
-                serving_template.clone()
-            };
-        let live_rendered = effective_template.render(
+        let live_rendered = serving_template.render(
             &manifest.probe.messages,
             manifest.probe.add_generation_prompt,
         )?;

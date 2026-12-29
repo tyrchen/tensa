@@ -250,6 +250,7 @@ pub struct StabilityGuard {
     lr_decay: f32,
     max_rollbacks: usize,
     rollbacks: usize,
+    consecutive_rollbacks: usize,
     warmup_steps: usize,
     steps_seen: usize,
     best_val_nll: Option<f64>,
@@ -273,13 +274,24 @@ impl StabilityGuard {
         lr_decay: f32,
         max_rollbacks: usize,
     ) -> Self {
+        let safe_spike = if spike_factor.is_finite() {
+            spike_factor.max(1.5)
+        } else {
+            3.5
+        };
+        let safe_decay = if lr_decay.is_finite() {
+            lr_decay.clamp(0.1, 0.9)
+        } else {
+            0.5
+        };
         Self {
             ema_loss: None,
             ema_alpha: 0.15,
-            spike_factor: spike_factor.max(1.5),
-            lr_decay: lr_decay.clamp(0.1, 0.9),
+            spike_factor: safe_spike,
+            lr_decay: safe_decay,
             max_rollbacks: max_rollbacks.max(1),
             rollbacks: 0,
+            consecutive_rollbacks: 0,
             warmup_steps,
             steps_seen: 0,
             best_val_nll: None,
@@ -308,6 +320,7 @@ impl StabilityGuard {
 
         if is_non_finite || is_spike {
             self.rollbacks += 1;
+            self.consecutive_rollbacks += 1;
             let reason = if is_non_finite {
                 format!(
                     "Step {} produced non-finite loss ({loss}); rolling back to last healthy \
@@ -323,12 +336,12 @@ impl StabilityGuard {
                     self.ema_loss.unwrap_or(0.0)
                 )
             };
-            if self.rollbacks > self.max_rollbacks {
+            if self.consecutive_rollbacks > self.max_rollbacks {
                 return StabilityAction::Abort {
                     reason: format!(
                         "{reason} Training diverged {} consecutive times — try lowering --lr by \
                          4x or enabling --detect-anomaly.",
-                        self.rollbacks
+                        self.consecutive_rollbacks
                     ),
                 };
             }
@@ -336,6 +349,7 @@ impl StabilityGuard {
             return StabilityAction::RollbackAndLowerLr { new_lr, reason };
         }
 
+        self.consecutive_rollbacks = 0;
         self.steps_seen += 1;
         self.ema_loss = Some(match self.ema_loss {
             None => loss_f64,

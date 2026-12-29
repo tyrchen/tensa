@@ -172,6 +172,12 @@ impl TrainSessionManager {
         Arc::clone(&self.worker_queue)
     }
 
+    /// Returns the active security & concurrency configuration for training endpoints.
+    #[must_use]
+    pub fn config(&self) -> &TrainManagerConfig {
+        &self.config
+    }
+
     /// Closes all active training sessions and cancels any running jobs cleanly.
     pub async fn shutdown_all(&self) {
         if let Ok(mut g) = self.mounted.write() {

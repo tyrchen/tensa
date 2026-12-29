@@ -19,7 +19,30 @@ use uuid::Uuid;
 
 const DEFAULT_LEASE_TTL_SECS: u64 = 120;
 const MAX_WORKER_ID_BYTES: usize = 64;
+const MAX_FIELD_BYTES: usize = 512;
+const MAX_ERROR_BYTES: usize = 2048;
+const MAX_WORKERS: usize = 128;
 const MAX_TASKS_IN_QUEUE: usize = 512;
+
+fn validate_bounded_str(
+    s: &str,
+    label: &str,
+    max_bytes: usize,
+    allow_empty: bool,
+) -> Result<(), (StatusCode, &'static str, String)> {
+    if (!allow_empty && s.is_empty())
+        || s.len() > max_bytes
+        || s.contains('\0')
+        || s.bytes().any(|b| b.is_ascii_control() && b != b'\n')
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            format!("{label} must be bounded to <= {max_bytes} bytes without control chars"),
+        ));
+    }
+    Ok(())
+}
 
 fn now_unix_s() -> u64 {
     SystemTime::now()
@@ -126,6 +149,28 @@ impl TrainWorkerQueue {
     #[must_use]
     pub fn from_state(state: &TensaServerState) -> Arc<Self> {
         crate::train_manager(state).worker_queue()
+    }
+
+    fn evict_oldest_terminal_if_full(&self) -> bool {
+        if self.tasks.len() < MAX_TASKS_IN_QUEUE {
+            return true;
+        }
+        let oldest = self
+            .tasks
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.value().status,
+                    WorkerTaskStatus::Completed | WorkerTaskStatus::Failed
+                )
+            })
+            .min_by_key(|e| (e.value().created_unix_secs, e.key().clone()))
+            .map(|e| e.key().clone());
+        if let Some(id) = oldest {
+            self.tasks.remove(&id);
+            return self.tasks.len() < MAX_TASKS_IN_QUEUE;
+        }
+        false
     }
 
     fn reclaim_expired_leases(&self, now: u64) {
@@ -250,7 +295,17 @@ pub async fn post_worker_register(
     if let Err((st, code, msg)) = validate_id(&req.worker_id, "workerId") {
         return api_error(st, code, msg);
     }
+    if let Err((st, code, msg)) = validate_bounded_str(&req.device, "device", 128, true) {
+        return api_error(st, code, msg);
+    }
     let q = TrainWorkerQueue::from_state(&state);
+    if !q.workers.contains_key(&req.worker_id) && q.workers.len() >= MAX_WORKERS {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "worker_registry_full",
+            format!("worker registry reached capacity ({MAX_WORKERS})"),
+        );
+    }
     let info = WorkerInfo {
         worker_id: req.worker_id.clone(),
         vram_gib: req.vram_gib,
@@ -270,12 +325,24 @@ pub async fn post_worker_enqueue(
     State(state): State<TensaServerState>,
     Json(req): Json<WorkerEnqueueRequest>,
 ) -> impl IntoResponse {
+    if let Err((st, code, msg)) = validate_id(&req.method, "method") {
+        return api_error(st, code, msg);
+    }
+    for (val, label) in [
+        (&req.model, "model"),
+        (&req.data, "data"),
+        (&req.out, "out"),
+    ] {
+        if let Err((st, code, msg)) = validate_bounded_str(val, label, MAX_FIELD_BYTES, false) {
+            return api_error(st, code, msg);
+        }
+    }
     let q = TrainWorkerQueue::from_state(&state);
-    if q.tasks.len() >= MAX_TASKS_IN_QUEUE {
+    if !q.evict_oldest_terminal_if_full() {
         return api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "queue_full",
-            format!("worker queue reached capacity ({MAX_TASKS_IN_QUEUE})"),
+            format!("worker queue reached active capacity ({MAX_TASKS_IN_QUEUE})"),
         );
     }
     let task_id = format!("wt-{}", Uuid::new_v4().simple());
@@ -347,7 +414,7 @@ pub async fn post_worker_lease(
             }
             t.status = WorkerTaskStatus::Leased;
             t.leased_by = Some(req.worker_id.clone());
-            t.lease_expires_unix_secs = Some(now + ttl);
+            t.lease_expires_unix_secs = Some(now.saturating_add(ttl));
             Some(t.clone())
         })
     });
@@ -360,8 +427,20 @@ pub async fn post_worker_heartbeat(
     State(state): State<TensaServerState>,
     Json(req): Json<WorkerHeartbeatRequest>,
 ) -> impl IntoResponse {
+    if let Err((st, code, msg)) =
+        validate_id(&req.worker_id, "workerId").and_then(|()| validate_id(&req.task_id, "taskId"))
+    {
+        return api_error(st, code, msg);
+    }
+    if let Some(ref cp) = req.checkpoint_dir
+        && let Err((st, code, msg)) =
+            validate_bounded_str(cp, "checkpointDir", MAX_FIELD_BYTES, false)
+    {
+        return api_error(st, code, msg);
+    }
     let now = now_unix_s();
     let q = TrainWorkerQueue::from_state(&state);
+    q.reclaim_expired_leases(now);
     let Some(mut entry) = q.tasks.get_mut(&req.task_id) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "worker task not found");
     };
@@ -373,7 +452,7 @@ pub async fn post_worker_heartbeat(
             "task is not leased by this worker",
         );
     }
-    t.lease_expires_unix_secs = Some(now + DEFAULT_LEASE_TTL_SECS);
+    t.lease_expires_unix_secs = Some(now.saturating_add(DEFAULT_LEASE_TTL_SECS));
     t.step = req.step;
     if let Some(l) = req.loss {
         t.last_loss = Some(l);
@@ -389,16 +468,28 @@ pub async fn post_worker_park(
     State(state): State<TensaServerState>,
     Json(req): Json<WorkerParkRequest>,
 ) -> impl IntoResponse {
+    if let Err((st, code, msg)) =
+        validate_id(&req.worker_id, "workerId").and_then(|()| validate_id(&req.task_id, "taskId"))
+    {
+        return api_error(st, code, msg);
+    }
+    if let Some(ref cp) = req.checkpoint_dir
+        && let Err((st, code, msg)) =
+            validate_bounded_str(cp, "checkpointDir", MAX_FIELD_BYTES, false)
+    {
+        return api_error(st, code, msg);
+    }
     let q = TrainWorkerQueue::from_state(&state);
+    q.reclaim_expired_leases(now_unix_s());
     let Some(mut entry) = q.tasks.get_mut(&req.task_id) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "worker task not found");
     };
     let t = entry.value_mut();
-    if t.leased_by.as_deref() != Some(&req.worker_id) {
+    if t.status != WorkerTaskStatus::Leased || t.leased_by.as_deref() != Some(&req.worker_id) {
         return api_error(
             StatusCode::CONFLICT,
             "lease_mismatch",
-            "only the leasing worker may park a task",
+            "only the active leasing worker may park a task",
         );
     }
     t.status = WorkerTaskStatus::Parked;
@@ -416,16 +507,27 @@ pub async fn post_worker_complete(
     State(state): State<TensaServerState>,
     Json(req): Json<WorkerCompleteRequest>,
 ) -> impl IntoResponse {
+    if let Err((st, code, msg)) =
+        validate_id(&req.worker_id, "workerId").and_then(|()| validate_id(&req.task_id, "taskId"))
+    {
+        return api_error(st, code, msg);
+    }
+    if let Some(ref err_s) = req.error
+        && let Err((st, code, msg)) = validate_bounded_str(err_s, "error", MAX_ERROR_BYTES, true)
+    {
+        return api_error(st, code, msg);
+    }
     let q = TrainWorkerQueue::from_state(&state);
+    q.reclaim_expired_leases(now_unix_s());
     let Some(mut entry) = q.tasks.get_mut(&req.task_id) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "worker task not found");
     };
     let t = entry.value_mut();
-    if t.leased_by.as_deref() != Some(&req.worker_id) {
+    if t.status != WorkerTaskStatus::Leased || t.leased_by.as_deref() != Some(&req.worker_id) {
         return api_error(
             StatusCode::CONFLICT,
             "lease_mismatch",
-            "only the leasing worker may complete a task",
+            "only the active leasing worker may complete a task",
         );
     }
     t.status = if req.succeeded {

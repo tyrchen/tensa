@@ -139,10 +139,51 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
             max_seq_len: args.max_seq_len.unwrap_or(smart_rec.max_seq_len),
             qat_bits: smart_rec.qat_bits,
             qat_group_size: 64,
-            export_quantized: None,
+            export_quantized: smart_rec.qat_bits.is_some(),
             fp8: smart_rec.fp8,
             seed: args.seed,
         });
+    }
+
+    if matches!(
+        smart_rec.method,
+        RecommendedMethod::FullBf16 | RecommendedMethod::FullQatQ4 | RecommendedMethod::FullQatQ8
+    ) {
+        let qat_bits = smart_rec.qat_bits.and_then(|b| u8::try_from(b).ok());
+        run_train_full(TrainFullArgs {
+            model: chosen_model.clone(),
+            data: data_path,
+            out: args.out.clone(),
+            checkpoint_dir: args.checkpoint_dir,
+            resume: args.resume,
+            save_every: args.save_every_steps as u64,
+            optim_8bit: smart_rec.optim_8bit,
+            freeze_embeddings: false,
+            epochs: args.epochs.unwrap_or(smart_rec.epochs),
+            batch: smart_rec.batch_size,
+            max_seq_len: args.max_seq_len.unwrap_or(smart_rec.max_seq_len),
+            system: args.system,
+            lr: smart_rec.lr,
+            weight_decay: 0.01,
+            grad_clip: 1.0,
+            max_examples: 0,
+            qat_bits,
+            qat_group_size: 64,
+            qat_scheme: "mlx_affine".to_owned(),
+            qat_exclude: "embed_tokens,lm_head".to_owned(),
+            export_quantized: qat_bits.is_some(),
+            sync_audit: false,
+            seed: args.seed,
+            plan: false,
+            plan_json: false,
+        })?;
+        return maybe_push_to_hub(
+            args.push_to_hub.as_deref(),
+            &args.out,
+            false,
+            args.private,
+            &format!("Upload tensa Full-FT/QAT model ({chosen_model})"),
+        );
     }
 
     let push_repo = args.push_to_hub.clone();

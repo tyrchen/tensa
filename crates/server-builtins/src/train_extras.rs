@@ -6,7 +6,7 @@
 //! - `GET  /v1/train/openapi.json` — OpenAPI 3.1.0 schema for Python & TypeScript SDKs
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::path::{Component, Path as FsPath, PathBuf};
 
 use axum::{
     Json,
@@ -23,9 +23,100 @@ use tensa_lm_train::{
 };
 use tensa_server::{TensaServerState, routes::api_error};
 
+const MAX_PATH_BYTES: usize = 512;
+
+/// Rejects path traversal (`..`), NUL bytes, oversized paths, symlinks, and escapes outside
+/// optional `allowed_roots`.
+#[allow(clippy::disallowed_methods)]
+fn validate_scoped_path(
+    path: &FsPath,
+    label: &str,
+    allowed_roots: &[PathBuf],
+    must_exist: bool,
+) -> Result<PathBuf, (StatusCode, &'static str, String)> {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() || raw.len() > MAX_PATH_BYTES || raw.contains('\0') {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            format!("{label} must be 1..={MAX_PATH_BYTES} bytes without NUL"),
+        ));
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "path_traversal",
+                format!("{label} must not contain `..` path traversal"),
+            ));
+        }
+    }
+    if must_exist {
+        let meta = std::fs::symlink_metadata(path).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "not_found",
+                format!("{label} does not exist"),
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                format!("{label} must not be a symlink"),
+            ));
+        }
+    }
+    if !allowed_roots.is_empty() {
+        let canonical = if must_exist {
+            std::fs::canonicalize(path).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "invalid_path",
+                    format!("cannot canonicalize {label}: {e}"),
+                )
+            })?
+        } else {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| FsPath::new("."));
+            let file_name = path.file_name().ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "invalid_path",
+                    format!("{label} must include a target directory name"),
+                )
+            })?;
+            let parent_canon = std::fs::canonicalize(parent).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "invalid_path",
+                    format!("parent directory for {label} does not exist: {e}"),
+                )
+            })?;
+            parent_canon.join(file_name)
+        };
+        let permitted = allowed_roots.iter().any(|root| {
+            std::fs::canonicalize(root)
+                .map(|r| canonical.starts_with(r))
+                .unwrap_or(false)
+        });
+        if !permitted {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "path_forbidden",
+                format!("{label} resolves outside configured allowed root directories"),
+            ));
+        }
+        return Ok(canonical);
+    }
+    Ok(path.to_path_buf())
+}
+
 /// Request body for `POST /v1/train/sessions/{id}/render`.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionRenderRequest {
     /// Chat messages to render.
     pub messages: Vec<ChatMessage>,
@@ -64,7 +155,7 @@ pub struct SessionRenderResponse {
 
 /// Request body for `POST /v1/train/plan`.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SmartPlanRequest {
     /// Dataset kind (`sft`, `dpo`, `grpo`, `asr`, `text_corpus`).
     #[serde(default = "default_sft_kind")]
@@ -115,7 +206,7 @@ fn default_compute() -> String {
 
 /// Request body for `POST /v1/train/trace-import`.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TraceImportHttpRequest {
     /// Path to input OpenAI / `tensa serve` JSONL trace file.
     pub input_path: PathBuf,
@@ -128,7 +219,7 @@ pub struct TraceImportHttpRequest {
 
 /// Request body for `POST /v1/train/artifacts/verify`.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ArtifactVerifyHttpRequest {
     /// Artifact directory to verify.
     pub artifact_dir: PathBuf,
@@ -141,7 +232,6 @@ pub struct ArtifactVerifyHttpRequest {
 }
 
 /// `POST /v1/train/sessions/{id}/render`
-#[allow(clippy::disallowed_methods)]
 pub async fn post_session_render(
     State(state): State<TensaServerState>,
     Path(id): Path<String>,
@@ -161,34 +251,44 @@ pub async fn post_session_render(
             format!("training session `{id}` not found"),
         );
     };
-    let model_dir = PathBuf::from(&model_path);
-    let mut tmpl = ChatTemplate::load_from_dir(&model_dir);
-    if let Some(ref sys) = req.system_prompt {
-        tmpl = tmpl.with_system_prompt(Some(sys));
-    }
-    let rendered_text = match tmpl.render(&req.messages, req.add_generation_prompt) {
-        Ok(t) => t,
-        Err(e) => {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "template_error",
-                format!("failed to render chat template: {e}"),
-            );
+    let joined = tokio::task::spawn_blocking(move || {
+        let model_dir = PathBuf::from(&model_path);
+        let mut tmpl = ChatTemplate::load_from_dir(&model_dir);
+        if let Some(ref sys) = req.system_prompt {
+            tmpl = tmpl.with_system_prompt(Some(sys));
         }
-    };
-    let (chat_template_source_sha256, prompt_sha256) = compute_template_digests(&tmpl);
-    let render_sha256 = sha256_hex_bytes(rendered_text.as_bytes());
-    let tok_path = model_dir.join("tokenizer.json");
-    let (token_ids, tokenizer_sha256) = if tok_path.is_file() {
-        let sha = sha256_hex_file(&tok_path).ok().map(|(s, _)| s);
-        let ids = encode_text_with_tokenizer_file(&tok_path, &rendered_text).unwrap_or_default();
-        (ids, sha)
-    } else {
-        (Vec::new(), None)
-    };
-    (
-        StatusCode::OK,
-        Json(SessionRenderResponse {
+        let rendered_text = tmpl
+            .render(&req.messages, req.add_generation_prompt)
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "template_error",
+                    format!("failed to render chat template: {e}"),
+                )
+            })?;
+        let (chat_template_source_sha256, prompt_sha256) = compute_template_digests(&tmpl);
+        let render_sha256 = sha256_hex_bytes(rendered_text.as_bytes());
+        let tok_path = model_dir.join("tokenizer.json");
+        let (token_ids, tokenizer_sha256) = if tok_path.is_file() {
+            let (sha, _) = sha256_hex_file(&tok_path).map_err(|e| {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "tokenizer_error",
+                    format!("failed to hash tokenizer.json: {e}"),
+                )
+            })?;
+            let ids = encode_text_with_tokenizer_file(&tok_path, &rendered_text).map_err(|e| {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "tokenizer_error",
+                    format!("failed to tokenize rendered prompt: {e}"),
+                )
+            })?;
+            (ids, Some(sha))
+        } else {
+            (Vec::new(), None)
+        };
+        Ok::<SessionRenderResponse, (StatusCode, &'static str, String)>(SessionRenderResponse {
             session_id: id,
             rendered_text,
             token_ids,
@@ -196,9 +296,19 @@ pub async fn post_session_render(
             prompt_sha256,
             render_sha256,
             tokenizer_sha256,
-        }),
-    )
-        .into_response()
+        })
+    })
+    .await;
+
+    match joined {
+        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(Err((st, code, msg))) => api_error(st, code, msg),
+        Err(e) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            format!("render worker panicked: {e}"),
+        ),
+    }
 }
 
 /// `POST /v1/train/plan`
@@ -232,41 +342,80 @@ pub async fn post_train_plan(Json(req): Json<SmartPlanRequest>) -> impl IntoResp
 }
 
 /// `POST /v1/train/trace-import`
-pub async fn post_trace_import(Json(req): Json<TraceImportHttpRequest>) -> impl IntoResponse {
-    match import_production_traces(&req.input_path, &req.out_dir, &req.config) {
-        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
-        Err(e) => api_error(StatusCode::BAD_REQUEST, "trace_import_error", e.to_string()),
+pub async fn post_trace_import(
+    State(state): State<TensaServerState>,
+    Json(req): Json<TraceImportHttpRequest>,
+) -> impl IntoResponse {
+    let cfg = crate::train_manager(&state).config().clone();
+    let out_roots: Vec<PathBuf> = cfg.allowed_output_root.into_iter().collect();
+    let in_roots = cfg.allowed_model_roots;
+    let joined = tokio::task::spawn_blocking(move || {
+        let safe_in = validate_scoped_path(&req.input_path, "inputPath", &in_roots, true)?;
+        let safe_out = validate_scoped_path(&req.out_dir, "outDir", &out_roots, false)?;
+        import_production_traces(&safe_in, &safe_out, &req.config)
+            .map_err(|e| (StatusCode::BAD_REQUEST, "trace_import_error", e.to_string()))
+    })
+    .await;
+
+    match joined {
+        Ok(Ok(report)) => (StatusCode::OK, Json(report)).into_response(),
+        Ok(Err((st, code, msg))) => api_error(st, code, msg),
+        Err(e) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            format!("trace import worker panicked: {e}"),
+        ),
     }
 }
 
 /// `POST /v1/train/artifacts/verify`
 #[allow(clippy::disallowed_methods)]
-pub async fn post_verify_artifact(Json(req): Json<ArtifactVerifyHttpRequest>) -> impl IntoResponse {
-    let mut opts = ArtifactVerifyOptions {
-        strict: req.strict,
-        ..ArtifactVerifyOptions::default()
-    };
-    if let Some(ref model_dir) = req.model_dir {
-        opts.expected_template = Some(ChatTemplate::load_from_dir(model_dir));
-        let tok = model_dir.join("tokenizer.json");
-        if tok.is_file()
-            && let Ok((sha, _)) = sha256_hex_file(&tok)
-        {
-            opts.expected_tokenizer_sha256 = Some(sha);
+pub async fn post_verify_artifact(
+    State(state): State<TensaServerState>,
+    Json(req): Json<ArtifactVerifyHttpRequest>,
+) -> impl IntoResponse {
+    let cfg = crate::train_manager(&state).config().clone();
+    let art_roots: Vec<PathBuf> = cfg.allowed_output_root.into_iter().collect();
+    let model_roots = cfg.allowed_model_roots;
+    let joined = tokio::task::spawn_blocking(move || {
+        let safe_art = validate_scoped_path(&req.artifact_dir, "artifactDir", &art_roots, true)?;
+        let mut opts = ArtifactVerifyOptions {
+            strict: req.strict,
+            ..ArtifactVerifyOptions::default()
+        };
+        if let Some(ref model_dir) = req.model_dir {
+            let safe_model = validate_scoped_path(model_dir, "modelDir", &model_roots, true)?;
+            opts.expected_template = Some(ChatTemplate::load_from_dir(&safe_model));
+            let tok = safe_model.join("tokenizer.json");
+            if tok.is_file()
+                && let Ok((sha, _)) = sha256_hex_file(&tok)
+            {
+                opts.expected_tokenizer_sha256 = Some(sha);
+            }
+            if let Ok(raw) = std::fs::read_to_string(safe_model.join("config.json"))
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let Some(mt) = val.get("model_type").and_then(serde_json::Value::as_str)
+            {
+                opts.expected_model_type = Some(mt.to_owned());
+            }
         }
-        if let Ok(raw) = std::fs::read_to_string(model_dir.join("config.json"))
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-            && let Some(mt) = val.get("model_type").and_then(serde_json::Value::as_str)
-        {
-            opts.expected_model_type = Some(mt.to_owned());
-        }
-    }
-    match verify_artifact_dir(&req.artifact_dir, &opts) {
-        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        verify_artifact_dir(&safe_art, &opts).map_err(|e| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "artifact_verification_failed",
+                e.to_string(),
+            )
+        })
+    })
+    .await;
+
+    match joined {
+        Ok(Ok(report)) => (StatusCode::OK, Json(report)).into_response(),
+        Ok(Err((st, code, msg))) => api_error(st, code, msg),
         Err(e) => api_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "artifact_verification_failed",
-            e.to_string(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            format!("artifact verify worker panicked: {e}"),
         ),
     }
 }
@@ -296,12 +445,12 @@ pub async fn get_train_openapi() -> impl IntoResponse {
             "/v1/train/sessions/{id}/render": { "post": { "summary": "Render chat messages and return prompt_sha256 / render_sha256 / token_ids" } },
             "/v1/train/sessions/{id}/forward": { "post": { "summary": "Reference/teacher/current logprob scoring (weights = current|base|snapshot:<name>)" } },
             "/v1/train/sessions/{id}/forward_backward": { "post": { "summary": "Differentiable forward+backward (cross_entropy or linear per-token coefficients) with seq idempotency" } },
-            "/v1/train/sessions/{id}/optim_step": { "post": { "summary": "Execute AdamW / 8-bit AdamW optimizer step" } },
-            "/v1/train/sessions/{id}/sample": { "post": { "summary": "Single-process zero-copy KV-cached rollout sampling with exact samplingLogprobs" } },
+            "/v1/train/sessions/{id}/optim_step": { "post": { "summary": "Execute AdamW / 8-bit AdamW optimizer step (requires lr)" } },
+            "/v1/train/sessions/{id}/sample": { "post": { "summary": "Single-process zero-copy KV-cached rollout sampling returning completions" } },
             "/v1/train/sessions/{id}/snapshot": { "post": { "summary": "Capture in-memory LoRA weight snapshot" } },
             "/v1/train/sessions/{id}/restore": { "post": { "summary": "Restore in-memory LoRA weight snapshot" } },
-            "/v1/train/sessions/{id}/save_state": { "post": { "summary": "Write atomic resumable training state checkpoint" } },
-            "/v1/train/sessions/{id}/load_state": { "post": { "summary": "Restore resumable training state checkpoint" } },
+            "/v1/train/sessions/{id}/save_state": { "post": { "summary": "Write atomic resumable training state checkpoint (outDir)" } },
+            "/v1/train/sessions/{id}/load_state": { "post": { "summary": "Restore resumable training state checkpoint (checkpointDir)" } },
             "/v1/train/sessions/{id}/export": { "post": { "summary": "Export PEFT adapter sealed with tensa.artifact/1 manifest" } },
             "/v1/train/sessions/{id}/events": { "get": { "summary": "Server-Sent Events live telemetry stream" } },
             "/v1/train/jobs": {

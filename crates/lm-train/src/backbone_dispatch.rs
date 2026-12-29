@@ -185,13 +185,55 @@ pub fn detect_backbone_spec_from_config_json(path: &Path) -> Result<DetectedBack
             let inter = get_u("intermediate_size", hidden * 4);
             let n_heads = get_u("num_attention_heads", 8);
             let n_kv = get_u("num_key_value_heads", n_heads);
+            let global_n_kv = get_u("global_num_key_value_heads", n_kv);
             let n_layers = get_u("num_hidden_layers", 2).max(1);
             let hd = get_u("head_dim", hidden / n_heads.max(1));
             let global_hd = get_u("global_head_dim", hd);
             let sliding_win = get_u("sliding_window", 512);
+            let num_kv_shared = get_u("num_kv_shared_layers", 0);
+            let use_double_wide = val
+                .get("use_double_wide_mlp")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let k_eq_v_global = val
+                .get("attention_k_eq_v")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let layer_types: Vec<String> = val
+                .get("layer_types")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let first_shared = n_layers.saturating_sub(num_kv_shared);
+            let mut last_sliding_producer: Option<usize> = None;
+            let mut last_full_producer: Option<usize> = None;
             let mut layer_specs = Vec::with_capacity(n_layers);
             for l in 0..n_layers {
-                let is_global = (l + 1) % 6 == 0 || l + 1 == n_layers;
+                let is_global = match layer_types.get(l).map(String::as_str) {
+                    Some("full_attention" | "full_global" | "global") => true,
+                    Some("sliding_attention" | "sliding_window") => false,
+                    _ => (l + 1) % 6 == 0 || l + 1 == n_layers,
+                };
+                let is_shared = l >= first_shared && num_kv_shared > 0;
+                let kv_source_layer = if is_shared {
+                    if is_global {
+                        last_full_producer
+                    } else {
+                        last_sliding_producer
+                    }
+                } else {
+                    if is_global {
+                        last_full_producer = Some(l);
+                    } else {
+                        last_sliding_producer = Some(l);
+                    }
+                    None
+                };
                 layer_specs.push(LayerAttnSpec {
                     kind: if is_global {
                         LayerAttnKind::FullGlobal
@@ -201,12 +243,12 @@ pub fn detect_backbone_spec_from_config_json(path: &Path) -> Result<DetectedBack
                         }
                     },
                     head_dim: if is_global { global_hd } else { hd },
-                    num_kv_heads: n_kv,
+                    num_kv_heads: if is_global { global_n_kv } else { n_kv },
                     rope_theta: if is_global { 1_000_000.0 } else { 10_000.0 },
                     partial_rotary_factor: if is_global { 0.25 } else { 1.0 },
-                    kv_source_layer: None,
-                    k_eq_v: false,
-                    double_wide_mlp: false,
+                    kv_source_layer,
+                    k_eq_v: is_global && k_eq_v_global,
+                    double_wide_mlp: is_shared && use_double_wide,
                 });
             }
             Ok(DetectedBackboneSpec::Gemma4(Gemma4TrainConfig {
@@ -342,6 +384,13 @@ where
             "train_unified_backbone requires steps >= 1 and at least 1 batch".to_owned(),
         ));
     }
+    if cfg.qat_bits.is_some() {
+        return Err(LmTrainError::Config(
+            "Group-STE QAT (`qat_bits`) on unified autograd backbones requires \
+             `CausalFullTrainer` or explicit `PolicyLinear` QAT wrapping"
+                .to_owned(),
+        ));
+    }
     let named = model.named_parameters();
     let params: Vec<Parameter<B>> = named.values().cloned().collect();
     let total_parameters: usize = params.iter().map(|p| p.data().numel()).sum();
@@ -372,7 +421,8 @@ where
             .backward()
             .map_err(|e| LmTrainError::Config(format!("backward step {step}: {e}")))?;
         if cfg.max_grad_norm > 0.0 {
-            let _ = tensa_optim::clip_grad_norm(&params, cfg.max_grad_norm);
+            tensa_optim::clip_grad_norm(&params, cfg.max_grad_norm)
+                .map_err(|e| LmTrainError::Config(format!("clip_grad_norm step {step}: {e}")))?;
         }
         opt.step()
             .map_err(|e| LmTrainError::Config(format!("AdamW step {step}: {e}")))?;
@@ -386,7 +436,7 @@ where
         initial_loss: loss_history.first().copied().unwrap_or(0.0),
         final_loss: loss_history.last().copied().unwrap_or(0.0),
         loss_history,
-        fp8_enabled: cfg.fp8,
+        fp8_enabled: false,
     })
 }
 

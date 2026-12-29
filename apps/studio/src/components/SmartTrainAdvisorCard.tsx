@@ -27,14 +27,16 @@ export function SmartTrainAdvisorCard() {
   const [traceIn, setTraceIn] = useState("");
   const [traceOut, setTraceOut] = useState("./clean_traces");
   const [traceRes, setTraceRes] = useState<TraceImportResponse | null>(null);
+  const [traceErr, setTraceErr] = useState<string | null>(null);
 
   const [artifactDir, setArtifactDir] = useState("");
   const [modelDir, setModelDir] = useState("");
   const [verifyRes, setVerifyRes] = useState<ArtifactVerifyResponse | null>(null);
-  const [actionErr, setActionErr] = useState<string | null>(null);
+  const [verifyErr, setVerifyErr] = useState<string | null>(null);
 
   async function onPlan() {
     setPlanErr(null);
+    setPlan(null);
     try {
       const res = await fetchSmartTrainPlan({
         datasetKind: "sft",
@@ -52,7 +54,8 @@ export function SmartTrainAdvisorCard() {
   }
 
   async function onImportTraces() {
-    setActionErr(null);
+    setTraceErr(null);
+    setTraceRes(null);
     try {
       const res = await importProductionTraces({
         inputPath: traceIn.trim(),
@@ -61,12 +64,13 @@ export function SmartTrainAdvisorCard() {
       });
       setTraceRes(res);
     } catch (e) {
-      setActionErr(e instanceof Error ? e.message : String(e));
+      setTraceErr(e instanceof Error ? e.message : String(e));
     }
   }
 
   async function onVerifyArtifact() {
-    setActionErr(null);
+    setVerifyErr(null);
+    setVerifyRes(null);
     try {
       const res = await verifyTrainArtifact({
         artifactDir: artifactDir.trim(),
@@ -75,7 +79,7 @@ export function SmartTrainAdvisorCard() {
       });
       setVerifyRes(res);
     } catch (e) {
-      setActionErr(e instanceof Error ? e.message : String(e));
+      setVerifyErr(e instanceof Error ? e.message : String(e));
     }
   }
 
@@ -110,8 +114,12 @@ export function SmartTrainAdvisorCard() {
               <span>Examples</span>
               <input
                 type="number"
+                min={1}
                 value={numExamples}
-                onChange={(e) => setNumExamples(Number(e.target.value) || 1)}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  setNumExamples(Number.isFinite(v) && v >= 1 ? Math.floor(v) : 1);
+                }}
                 className="rounded border border-black/15 bg-transparent px-2 py-1 dark:border-white/15"
               />
             </label>
@@ -119,18 +127,26 @@ export function SmartTrainAdvisorCard() {
               <span>Model Params (B)</span>
               <input
                 type="number"
+                min={0.1}
                 step="0.1"
                 value={modelParamsB}
-                onChange={(e) => setModelParamsB(Number(e.target.value) || 0.6)}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  setModelParamsB(Number.isFinite(v) && v > 0 ? v : 0.6);
+                }}
                 className="rounded border border-black/15 bg-transparent px-2 py-1 dark:border-white/15"
               />
             </label>
             <label className="flex flex-col gap-1">
-              <span>Local VRAM (GiB)</span>
+              <span>Local VRAM (GiB, 0=CPU)</span>
               <input
                 type="number"
+                min={0}
                 value={localVramGib}
-                onChange={(e) => setLocalVramGib(Number(e.target.value) || 8)}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  setLocalVramGib(Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0);
+                }}
                 className="rounded border border-black/15 bg-transparent px-2 py-1 dark:border-white/15"
               />
             </label>
@@ -167,7 +183,12 @@ export function SmartTrainAdvisorCard() {
               Recommend Plan
             </button>
           </div>
-          {planErr && <p className="mt-2 text-xs text-red-500">{planErr}</p>}
+          {planErr && (
+            <div className="mt-2 flex items-center gap-1.5 text-[11px] text-red-500">
+              <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+              <span>{planErr}</span>
+            </div>
+          )}
           {plan && (
             <div className="mt-2 rounded-lg bg-black/[0.03] p-2 text-xs dark:bg-white/[0.04]">
               <div className="flex items-center justify-between font-medium">
@@ -217,6 +238,12 @@ export function SmartTrainAdvisorCard() {
               {traceRes.deduplicated}, secrets blocked {traceRes.rejectedSecrets}).
             </p>
           )}
+          {traceErr && (
+            <div className="mt-2 flex items-center gap-1.5 text-[11px] text-red-500">
+              <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+              <span>{traceErr}</span>
+            </div>
+          )}
         </div>
 
         {/* 3. tensa.artifact/1 Probe Verifier */}
@@ -251,17 +278,17 @@ export function SmartTrainAdvisorCard() {
           </div>
           {verifyRes && (
             <div className="mt-2 flex items-center gap-1.5 text-[11px] text-emerald-600 dark:text-emerald-400">
-              <CheckCircle2 className="h-3.5 w-3.5" />
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
               <span>
                 Verified {verifyRes.filesChecked} files ({verifyRes.schema ?? "legacy"}, probe=
                 {String(verifyRes.probeVerified)})
               </span>
             </div>
           )}
-          {actionErr && (
+          {verifyErr && (
             <div className="mt-2 flex items-center gap-1.5 text-[11px] text-red-500">
-              <ShieldAlert className="h-3.5 w-3.5" />
-              <span>{actionErr}</span>
+              <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+              <span>{verifyErr}</span>
             </div>
           )}
         </div>

@@ -28,8 +28,11 @@ const SECRET_PREFIXES: &[&str] = &[
     "hf_",
     "xoxb-",
     "xoxp-",
-    "-----BEGIN PRIVATE KEY-----",
+    "PRIVATE KEY-----",
 ];
+
+const MAX_TRACE_LINE_BYTES: usize = 1024 * 1024;
+const DEFAULT_MAX_TRACE_RECORDS: usize = 200_000;
 
 /// Filtering and splitting configuration for [`import_production_traces`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -264,7 +267,7 @@ pub fn import_production_traces(
         )));
     }
     let file = fs::File::open(input_jsonl)?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
 
     let mut total_lines = 0usize;
     let mut skipped_malformed = 0usize;
@@ -274,9 +277,28 @@ pub fn import_production_traces(
 
     let mut seen: HashSet<[u8; 32]> = HashSet::new();
     let mut clean: Vec<Vec<ChatMessage>> = Vec::new();
+    let cap = cfg
+        .max_records
+        .unwrap_or(DEFAULT_MAX_TRACE_RECORDS)
+        .min(DEFAULT_MAX_TRACE_RECORDS);
+    let mut buf = Vec::new();
 
-    for line_res in reader.lines() {
-        let line = line_res?;
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() > MAX_TRACE_LINE_BYTES {
+            total_lines += 1;
+            skipped_malformed += 1;
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            total_lines += 1;
+            skipped_malformed += 1;
+            continue;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -304,7 +326,7 @@ pub fn import_production_traces(
             continue;
         }
         clean.push(msgs);
-        if cfg.max_records.is_some_and(|cap| clean.len() >= cap) {
+        if clean.len() >= cap {
             break;
         }
     }
@@ -326,7 +348,11 @@ pub fn import_production_traces(
         clean.swap(i, j);
     }
 
-    let frac = cfg.eval_fraction.clamp(0.0, 0.5);
+    let frac = if cfg.eval_fraction.is_finite() {
+        cfg.eval_fraction.clamp(0.0, 0.5)
+    } else {
+        0.0
+    };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let eval_count = if clean.len() >= 4 && frac > 0.0 {
         ((clean.len() as f64) * frac).round().max(1.0) as usize

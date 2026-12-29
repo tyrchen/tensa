@@ -101,9 +101,16 @@ impl FromStr for ComputeTarget {
         if let Some(rest) = s.strip_prefix("ssh:") {
             let mut parts = rest.splitn(2, ':');
             let host = parts.next().unwrap_or("").trim();
-            if host.is_empty() || host.contains(char::is_whitespace) {
+            if host.is_empty()
+                || host.len() > 256
+                || host.starts_with('-')
+                || !host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'@'))
+            {
                 return Err(LmTrainError::InvalidInput(format!(
-                    "invalid ssh compute target `{s}`"
+                    "invalid ssh host in compute target `{s}` (must match [a-zA-Z0-9._@-] and not \
+                     start with `-`)"
                 )));
             }
             let remote_dir = parts
@@ -112,6 +119,17 @@ impl FromStr for ComputeTarget {
                 .filter(|d| !d.is_empty())
                 .unwrap_or("/tmp/tensa-train")
                 .to_owned();
+            if remote_dir.len() > 512
+                || remote_dir.contains("..")
+                || !remote_dir
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_'))
+            {
+                return Err(LmTrainError::InvalidInput(format!(
+                    "invalid ssh remote_dir `{remote_dir}` (must match [a-zA-Z0-9/._-] without \
+                     `..`)"
+                )));
+            }
             return Ok(Self::Ssh {
                 host: host.to_owned(),
                 remote_dir,
@@ -119,9 +137,15 @@ impl FromStr for ComputeTarget {
         }
         if let Some(url) = s.strip_prefix("worker:") {
             let trimmed = url.trim();
-            if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+            if trimmed.len() > 512
+                || !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                || trimmed
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                || trimmed.contains('@')
+            {
                 return Err(LmTrainError::InvalidInput(format!(
-                    "worker compute target must start with http:// or https://, got `{trimmed}`"
+                    "invalid worker compute URL `{trimmed}`"
                 )));
             }
             return Ok(Self::WorkerServer {
@@ -247,8 +271,9 @@ pub fn format_colt_metric_line(
     format!("@@colt-metric {json}")
 }
 
-/// Generates a minimal `colt queue` task TOML spec string for dispatching a `TrainRecipeV2` YAML
+/// Generates a minimal `colt queue` task TOML spec string for dispatching a `TrainRecipeV2`
 /// file to a remote single-GPU worker and pulling the sealed `tensa.artifact/1` directory back.
+/// Uses JSON/TOML double-quoted escaping to prevent TOML injection via paths or identifiers.
 #[must_use]
 pub fn render_colt_queue_spec(
     task_id: &str,
@@ -258,13 +283,17 @@ pub fn render_colt_queue_spec(
     recipe_path: &Path,
     local_out_dir: &Path,
 ) -> String {
+    let q = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned());
+    let recipe_s = recipe_path.display().to_string();
+    let out_s = local_out_dir.display().to_string();
     format!(
-        "id = '{task_id}'\ngroup = '{group}'\npriority = {priority}\ngpu_mode = \
-         'exclusive'\nrunner = 'tensa'\n\n[resources]\nmin_vram_gib = {min_vram_gib}\nbf16 = \
-         true\nmax_minutes = 120\nresumable = true\n\n[tensa]\nrecipe = \
-         '{}'\n\n[outputs]\nlocal_dir = '{}'\n",
-        recipe_path.display(),
-        local_out_dir.display(),
+        "id = {}\ngroup = {}\npriority = {priority}\ngpu_mode = \"exclusive\"\nrunner = \
+         \"tensa\"\n\n[resources]\nmin_vram_gib = {min_vram_gib}\nbf16 = true\nmax_minutes = \
+         120\nresumable = true\n\n[tensa]\nrecipe = {}\n\n[outputs]\nlocal_dir = {}\n",
+        q(task_id),
+        q(group),
+        q(&recipe_s),
+        q(&out_s),
     )
 }
 

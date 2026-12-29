@@ -1,12 +1,29 @@
 /**
- * Zero-dependency TypeScript SDK for Tensa's 7-primitive Trainer API, smart advisor,
- * production trace import, tensa.artifact/1 verification, and pull-based worker queue.
+ * Zero-dependency TypeScript SDK matching `tensa-server`'s strict `deny_unknown_fields` DTOs
+ * (`clade:DES-553` §5).
  */
 
 export interface ChatMessage {
   role: string;
   content: string;
 }
+
+export interface SequenceInput {
+  inputIds?: number[];
+  targets?: number[];
+  prompt?: string;
+  completion?: string;
+  maxSeqLen?: number;
+}
+
+export interface PromptInput {
+  promptIds?: number[];
+  prompt?: string;
+}
+
+export type ForwardBackwardLoss =
+  | { type: "cross_entropy"; lossWeight?: number }
+  | { type: "linear"; coeffs: number[][] };
 
 export interface SmartPlanInput {
   datasetKind?: "sft" | "dpo" | "grpo" | "asr" | "text_corpus";
@@ -116,10 +133,17 @@ export class TensaClient {
   async createSession(input: {
     model: string;
     quant?: "bf16" | "q8" | "q4";
+    groupSize?: number;
     rank?: number;
     alpha?: number;
-    lr?: number;
+    targets?: string[];
+    layerRange?: [number, number];
+    weightDecay?: number;
+    gradClipNorm?: number;
+    loraPlus?: number;
     optim8bit?: boolean;
+    seed?: number;
+    resumeDir?: string;
   }): Promise<TrainerSession> {
     const res = await this.request<{ sessionId: string } & Record<string, unknown>>(
       "POST",
@@ -162,27 +186,38 @@ export class TrainerSession {
     });
   }
 
-  forward(examples: Record<string, unknown>[], weights = "current"): Promise<Record<string, unknown>> {
+  forward(examples: SequenceInput[], weights = "current"): Promise<Record<string, unknown>> {
     return this.client.request("POST", this.p("/forward"), { examples, weights });
   }
 
   forwardBackward(
-    examples: Record<string, unknown>[],
-    options: { loss?: Record<string, unknown>; seq?: number } = {},
+    examples: SequenceInput[],
+    options: { loss?: ForwardBackwardLoss; zeroGrad?: boolean; seq?: number } = {},
   ): Promise<Record<string, unknown>> {
     const seq = options.seq ?? ++this.seq;
     return this.client.request("POST", this.p("/forward_backward"), {
       examples,
+      zeroGrad: options.zeroGrad ?? false,
       seq,
       ...(options.loss ? { loss: options.loss } : {}),
     });
   }
 
-  optimStep(options: { lr?: number; maxGradNorm?: number } = {}): Promise<Record<string, unknown>> {
-    return this.client.request("POST", this.p("/optim_step"), options);
+  optimStep(lr: number, options: { seq?: number } = {}): Promise<Record<string, unknown>> {
+    return this.client.request("POST", this.p("/optim_step"), {
+      lr,
+      ...(options.seq !== undefined ? { seq: options.seq } : {}),
+    });
   }
 
-  sample(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+  sample(input: {
+    prompts: PromptInput[];
+    n?: number;
+    maxNewTokens?: number;
+    temperature?: number;
+    topK?: number;
+    topP?: number;
+  }): Promise<Record<string, unknown>> {
     return this.client.request("POST", this.p("/sample"), input);
   }
 
@@ -194,12 +229,19 @@ export class TrainerSession {
     return this.client.request("POST", this.p("/restore"), { name });
   }
 
-  saveState(path: string): Promise<Record<string, unknown>> {
-    return this.client.request("POST", this.p("/save_state"), { path });
+  saveState(
+    outDir: string,
+    options: { epoch?: number; dataCursor?: number } = {},
+  ): Promise<Record<string, unknown>> {
+    return this.client.request("POST", this.p("/save_state"), {
+      outDir,
+      epoch: options.epoch ?? 0,
+      dataCursor: options.dataCursor ?? 0,
+    });
   }
 
-  loadState(path: string): Promise<Record<string, unknown>> {
-    return this.client.request("POST", this.p("/load_state"), { path });
+  loadState(checkpointDir: string): Promise<Record<string, unknown>> {
+    return this.client.request("POST", this.p("/load_state"), { checkpointDir });
   }
 
   export(outDir: string, promptDigest?: string): Promise<Record<string, unknown>> {
