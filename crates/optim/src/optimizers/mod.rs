@@ -516,6 +516,24 @@ pub fn clip_grad_norm<B: PrimBackend>(params: &[Parameter<B>], max_norm: f32) ->
         )?;
     }
     batch.barrier()?;
+    if max_norm == 0.0 {
+        batch.commit_and_wait()?;
+        let mut raw = [0u8; 8];
+        backend.read_device_bytes_at(stats.storage().buffer(), 0, &mut raw)?;
+        let norm_sq = f32::from_bits(u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]));
+        let flags = u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        if (flags & 2) != 0 || norm_sq.is_nan() {
+            return Ok(f32::NAN);
+        }
+        if (flags & 1) != 0 || !norm_sq.is_finite() {
+            return Ok(f32::INFINITY);
+        }
+        for (idx, g_f32, orig_dtype) in prepared {
+            let zero_g = Tensor::zeros(&dev, g_f32.shape().clone(), orig_dtype)?;
+            params[idx].var().set_grad(Some(zero_g));
+        }
+        return Ok(norm_sq.sqrt());
+    }
     ops.finalize_clip_and_guard_f32(
         &mut batch,
         stats.storage().buffer().view(),
