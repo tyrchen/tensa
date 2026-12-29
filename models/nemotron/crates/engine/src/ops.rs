@@ -284,7 +284,7 @@ impl<B: Backend> NemotronOps<B> {
             enc.dispatch_threadgroups((n.div_ceil(8), m.div_ceil(16), 1), (128, 1, 1))
         } else if self.is_cuda
             && (7..=16).contains(&m)
-            && (256..16_384).contains(&n)
+            && (256..3_072).contains(&n)
             && k.is_multiple_of(64)
             && let Some(ref m16n16_tc) = self.bf16_gemm_m16n16_tc
         {

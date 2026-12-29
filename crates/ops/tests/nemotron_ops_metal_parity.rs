@@ -3663,14 +3663,15 @@ fn test_nvfp4_marlin_dense_and_moe_parity() {
     let moe_ops =
         SharedRelu2MoeOps::<TestBackend>::from_library(lib.library()).expect("relu2 moe ops");
 
-    // 1. Dense Marlin NVFP4 parity across M=1 (qmv_b1), M=4, 16 (m16_tc K_SPLIT=8, including K=320
-    //    tail-only and K=576 multi-iter + tail), and M=192, N=1024 (64x64_tc).
+    // 1. Dense Marlin NVFP4 parity across M=1 (qmv_b1), M=4, 16 (m16_tc + m16n32_tc with 3-stage
+    //    cp.async BF16 & tail K), and M=192, N=1856 (64x128_tc with non-128-multiple N).
     for &(m, n, k) in &[
         (1usize, 256usize, 320usize),
         (1, 256, 576),
         (4, 256, 320),
         (16, 512, 576),
-        (192, 1024, 256),
+        (16, 3712, 320),
+        (192, 1856, 256),
     ] {
         let mut rng = Rng::new(0x51a7_9e31_u64 ^ ((m as u64) << 16) ^ (n as u64));
         let a_bytes = f32_to_bf16_bytes(&rng.vec(m * k, 0.5));

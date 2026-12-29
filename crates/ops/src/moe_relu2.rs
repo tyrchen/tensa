@@ -161,8 +161,8 @@ pub struct SharedRelu2MoeOps<B: Backend> {
     nvfp4_marlin_down_combine_b1: Option<B::Kernel>,
     nvfp4_marlin_up_relu2_csr_16x64: Option<B::Kernel>,
     nvfp4_marlin_down_csr_16x64_atomic: Option<B::Kernel>,
-    nvfp4_marlin_up_relu2_csr_64x64: Option<B::Kernel>,
-    nvfp4_marlin_down_csr_64x64_atomic: Option<B::Kernel>,
+    nvfp4_marlin_up_relu2_csr_64x128: Option<B::Kernel>,
+    nvfp4_marlin_down_csr_64x128_atomic: Option<B::Kernel>,
     nvfp4_quant_rows: Option<B::Kernel>,
     moe_zero_f32: Option<B::Kernel>,
     nvfp4_up_relu2_csr_w4a4_preq_16x32: Option<B::Kernel>,
@@ -245,11 +245,11 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
             nvfp4_marlin_down_csr_16x64_atomic: lib
                 .kernel("nvfp4_moe_marlin_down_csr_16x64_atomic_f32")
                 .ok(),
-            nvfp4_marlin_up_relu2_csr_64x64: lib
-                .kernel("nvfp4_moe_marlin_up_relu2_csr_64x64_bf16")
+            nvfp4_marlin_up_relu2_csr_64x128: lib
+                .kernel("nvfp4_moe_marlin_up_relu2_csr_64x128_bf16")
                 .ok(),
-            nvfp4_marlin_down_csr_64x64_atomic: lib
-                .kernel("nvfp4_moe_marlin_down_csr_64x64_atomic_f32")
+            nvfp4_marlin_down_csr_64x128_atomic: lib
+                .kernel("nvfp4_moe_marlin_down_csr_64x128_atomic_f32")
                 .ok(),
             nvfp4_quant_rows: lib.kernel("nvfp4_quant_rows_bf16").ok(),
             moe_zero_f32: lib.kernel("moe_zero_f32").ok(),
@@ -969,17 +969,17 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                 checked_bytes(K, &[pairs], NVFP_MOE_TILE_BYTES)?,
             )?;
             check_len(K, "tile_count", tile_count_buf.len_bytes(), 12)?;
-            let use_64x64 = pairs >= e * 16
-                && self.nvfp4_marlin_up_relu2_csr_64x64.is_some()
-                && self.nvfp4_marlin_down_csr_64x64_atomic.is_some();
+            let use_64x128 = pairs >= e * 16
+                && self.nvfp4_marlin_up_relu2_csr_64x128.is_some()
+                && self.nvfp4_marlin_down_csr_64x128_atomic.is_some();
             if let (Some(k_up), Some(k_dn), pad0_mode, tc_tile_m, bn, threads, max_ctas) =
-                if use_64x64 {
+                if use_64x128 {
                     (
-                        self.nvfp4_marlin_up_relu2_csr_64x64.as_ref(),
-                        self.nvfp4_marlin_down_csr_64x64_atomic.as_ref(),
+                        self.nvfp4_marlin_up_relu2_csr_64x128.as_ref(),
+                        self.nvfp4_marlin_down_csr_64x128_atomic.as_ref(),
                         64u32,
                         64usize,
-                        64usize,
+                        128usize,
                         128usize,
                         648usize,
                     )

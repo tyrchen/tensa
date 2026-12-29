@@ -319,8 +319,10 @@ pub struct SharedNvfpOps<B: Backend> {
     nvfp4_marlin_qmv_b1_bf16: Option<B::Kernel>,
     nvfp4_marlin_m16_tc_f32: Option<B::Kernel>,
     nvfp4_marlin_m16_tc_bf16: Option<B::Kernel>,
-    nvfp4_marlin_64x64_tc_f32: Option<B::Kernel>,
-    nvfp4_marlin_64x64_tc_bf16: Option<B::Kernel>,
+    nvfp4_marlin_m16n32_tc_f32: Option<B::Kernel>,
+    nvfp4_marlin_m16n32_tc_bf16: Option<B::Kernel>,
+    nvfp4_marlin_64x128_tc_f32: Option<B::Kernel>,
+    nvfp4_marlin_64x128_tc_bf16: Option<B::Kernel>,
     nvfp4_w4a4_tc_64x64_f32: Option<B::Kernel>,
     nvfp4_w4a4_tc_64x64_bf16: Option<B::Kernel>,
     nvfp4_w4a4_tc_128x128_f32: Option<B::Kernel>,
@@ -469,11 +471,17 @@ impl<B: Backend> SharedNvfpOps<B> {
         let nvfp4_marlin_m16_tc_bf16 = (is_cuda && has_matrix)
             .then(|| lib.kernel("nvfp4_marlin_m16_tc_bf16").ok())
             .flatten();
-        let nvfp4_marlin_64x64_tc_f32 = (is_cuda && has_matrix)
-            .then(|| lib.kernel("nvfp4_marlin_64x64_tc_f32").ok())
+        let nvfp4_marlin_m16n32_tc_f32 = (is_cuda && has_matrix)
+            .then(|| lib.kernel("nvfp4_marlin_m16n32_tc_f32").ok())
             .flatten();
-        let nvfp4_marlin_64x64_tc_bf16 = (is_cuda && has_matrix)
-            .then(|| lib.kernel("nvfp4_marlin_64x64_tc_bf16").ok())
+        let nvfp4_marlin_m16n32_tc_bf16 = (is_cuda && has_matrix)
+            .then(|| lib.kernel("nvfp4_marlin_m16n32_tc_bf16").ok())
+            .flatten();
+        let nvfp4_marlin_64x128_tc_f32 = (is_cuda && has_matrix)
+            .then(|| lib.kernel("nvfp4_marlin_64x128_tc_f32").ok())
+            .flatten();
+        let nvfp4_marlin_64x128_tc_bf16 = (is_cuda && has_matrix)
+            .then(|| lib.kernel("nvfp4_marlin_64x128_tc_bf16").ok())
             .flatten();
         Ok(Self {
             is_cuda,
@@ -506,8 +514,10 @@ impl<B: Backend> SharedNvfpOps<B> {
             nvfp4_marlin_qmv_b1_bf16,
             nvfp4_marlin_m16_tc_f32,
             nvfp4_marlin_m16_tc_bf16,
-            nvfp4_marlin_64x64_tc_f32,
-            nvfp4_marlin_64x64_tc_bf16,
+            nvfp4_marlin_m16n32_tc_f32,
+            nvfp4_marlin_m16n32_tc_bf16,
+            nvfp4_marlin_64x128_tc_f32,
+            nvfp4_marlin_64x128_tc_bf16,
             nvfp4_w4a4_tc_64x64_f32,
             nvfp4_w4a4_tc_64x64_bf16,
             nvfp4_w4a4_tc_128x128_f32,
@@ -1069,12 +1079,12 @@ impl<B: Backend> SharedNvfpOps<B> {
             enc.set_bytes(4, &params)?;
             return enc.dispatch_threadgroups((w.out_dim / 16, 1, 1), (256, 1, 1));
         }
-        let use_64x64 = m >= 65 && m.div_ceil(64) * w.out_dim.div_ceil(64) >= 32;
-        if use_64x64
+        let use_64x128 = m >= 65 && m.div_ceil(64) * w.out_dim.div_ceil(128) >= 24;
+        if use_64x128
             && let Some(kern) = if out_f32 {
-                self.nvfp4_marlin_64x64_tc_f32.as_ref()
+                self.nvfp4_marlin_64x128_tc_f32.as_ref()
             } else {
-                self.nvfp4_marlin_64x64_tc_bf16.as_ref()
+                self.nvfp4_marlin_64x128_tc_bf16.as_ref()
             }
         {
             enc.set_kernel(kern)?;
@@ -1084,7 +1094,23 @@ impl<B: Backend> SharedNvfpOps<B> {
             enc.set_buffer(3, out)?;
             enc.set_bytes(4, &params)?;
             return enc
-                .dispatch_threadgroups((w.out_dim.div_ceil(64), m.div_ceil(64), 1), (128, 1, 1));
+                .dispatch_threadgroups((w.out_dim.div_ceil(128), m.div_ceil(64), 1), (128, 1, 1));
+        }
+        if w.out_dim >= 3_712
+            && let Some(kern) = if out_f32 {
+                self.nvfp4_marlin_m16n32_tc_f32.as_ref()
+            } else {
+                self.nvfp4_marlin_m16n32_tc_bf16.as_ref()
+            }
+        {
+            enc.set_kernel(kern)?;
+            enc.set_buffer(0, a_bf16)?;
+            enc.set_buffer(1, w.packed)?;
+            enc.set_buffer(2, w.scales)?;
+            enc.set_buffer(3, out)?;
+            enc.set_bytes(4, &params)?;
+            return enc
+                .dispatch_threadgroups((w.out_dim.div_ceil(32), m.div_ceil(16), 1), (128, 1, 1));
         }
         let kern = if out_f32 {
             self.nvfp4_marlin_m16_tc_f32.as_ref()
@@ -1101,7 +1127,7 @@ impl<B: Backend> SharedNvfpOps<B> {
         enc.set_buffer(2, w.scales)?;
         enc.set_buffer(3, out)?;
         enc.set_bytes(4, &params)?;
-        enc.dispatch_threadgroups((w.out_dim / 16, m.div_ceil(16), 1), (256, 1, 1))
+        enc.dispatch_threadgroups((w.out_dim / 16, m.div_ceil(16), 1), (128, 1, 1))
     }
 
     /// Encodes `C[M, N] = A_bf16[M, K] @ dequant(W_nvfp4[N, K])^T` into `out` (`f32` or `bf16`).
