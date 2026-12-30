@@ -822,6 +822,71 @@ TENSA_KERNEL loop_ortho_inject_bf16(
     }
 }
 
+TENSA_KERNEL loop_ortho_inject_devpos_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* state_table,
+    const bf16_t* write_buf,
+    const float* decay,
+    bf16_t* out,
+    const uint* pos_dev,
+    uint num_rows,
+    uint dim,
+    float ortho_eps,
+    uint use_ortho
+) {
+    const uint tgid = threadgroup_position_in_grid().x;
+    const uint tid = thread_index_in_threadgroup();
+    const uint tg_size = threads_per_threadgroup().x;
+    if (tgid >= num_rows) return;
+    __shared__ float sh_rw[8];
+    __shared__ float sh_ww[8];
+
+    const uint pos_off = pos_dev[0];
+    const ulong st_base = static_cast<ulong>(pos_off + tgid) * static_cast<ulong>(dim);
+    const ulong base = static_cast<ulong>(tgid) * static_cast<ulong>(dim);
+    float alpha = 0.0f;
+
+    if (use_ortho != 0u) {
+        float partial_rw = 0.0f;
+        float partial_ww = 0.0f;
+        for (uint d = tid; d < dim; d += tg_size) {
+            float r = bf16_to_f32(state_table[st_base + d]) * decay[d];
+            float w = bf16_to_f32(write_buf[base + d]);
+            partial_rw = fmaf(r, w, partial_rw);
+            partial_ww = fmaf(w, w, partial_ww);
+        }
+        const float sg_rw = simd_sum(partial_rw);
+        const float sg_ww = simd_sum(partial_ww);
+        const uint simd_id = tid >> 5;
+        const uint lane = tid & 31u;
+        if (lane == 0u) {
+            sh_rw[simd_id] = sg_rw;
+            sh_ww[simd_id] = sg_ww;
+        }
+        __syncthreads();
+
+        const uint num_sg = (tg_size + 31u) >> 5;
+        if (simd_id == 0u) {
+            float v_rw = (lane < num_sg) ? sh_rw[lane] : 0.0f;
+            float v_ww = (lane < num_sg) ? sh_ww[lane] : 0.0f;
+            float tot_rw = simd_sum(v_rw);
+            float tot_ww = simd_sum(v_ww);
+            if (lane == 0u) {
+                sh_rw[0] = tot_rw / (tot_ww + ortho_eps);
+            }
+        }
+        __syncthreads();
+        alpha = sh_rw[0];
+    }
+
+    for (uint d = tid; d < dim; d += tg_size) {
+        float r = bf16_to_f32(state_table[st_base + d]) * decay[d];
+        float w = bf16_to_f32(write_buf[base + d]);
+        float res = (use_ortho != 0u) ? (r - alpha * w) : r;
+        out[base + d] = f32_to_bf16(res + w);
+    }
+}
+
 // ============================================================================
 // Accelerated Dense & Group-32 Quantized CUDA Kernels
 // ============================================================================

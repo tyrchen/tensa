@@ -4,6 +4,7 @@
 use half::bf16;
 use safetensors::Dtype as StDtype;
 use tensa_core::{Backend, DeviceBuffer, QuantWeight, SafetensorsRepo};
+use tensa_ops::quant_ops::{MarlinAffineWeight, should_repack_affine_marlin};
 
 use crate::{
     config::{Gemma4ModelConfig, LayerAttentionType, QuantizationConfig},
@@ -32,14 +33,16 @@ pub enum BaseQuantMode {
     },
 }
 
-/// A 2D projection or embedding matrix resident in GPU memory as either dense BF16 or MLX affine
-/// `Q4`/`Q5`/`Q6`/`Q8`.
+/// A 2D projection or embedding matrix resident in GPU memory as dense BF16, MLX affine
+/// `Q4`/`Q5`/`Q6`/`Q8`, or load-time Marlin-repacked `Q4`/`Q8`.
 #[derive(Debug)]
 pub enum LinearWeight<B: Backend> {
     /// Row-major BF16 matrix `[out_dim, in_dim]`.
     Bf16(B::Buffer),
     /// MLX affine quantized matrix (`bits` in `{4, 5, 6, 8}`, `group_size` in `{32, 64, 128}`).
     Quant(QuantWeight<B>),
+    /// Load-time Marlin-repacked affine `Q4`/`Q8` matrix for Tensor Core GEMM/GEMV.
+    Marlin(MarlinAffineWeight<B>),
     /// Row-concatenated projections with different native widths (inference only).
     Mixed(Vec<QuantWeight<B>>),
 }
@@ -51,6 +54,7 @@ impl<B: Backend> LinearWeight<B> {
         match self {
             Self::Bf16(b) => b.len_bytes(),
             Self::Quant(q) => q.memory_bytes(),
+            Self::Marlin(m) => m.memory_bytes(),
             Self::Mixed(parts) => parts.iter().map(QuantWeight::memory_bytes).sum(),
         }
     }
@@ -60,6 +64,7 @@ impl<B: Backend> LinearWeight<B> {
         match self {
             Self::Bf16(b) => out.push(b),
             Self::Quant(q) => out.extend([&q.w_q, &q.scales, &q.biases]),
+            Self::Marlin(m) => out.extend([&m.w_marlin, &m.sb_marlin]),
             Self::Mixed(parts) => {
                 for q in parts {
                     out.extend([&q.w_q, &q.scales, &q.biases]);
@@ -73,8 +78,33 @@ impl<B: Backend> LinearWeight<B> {
     pub const fn as_bf16(&self) -> Option<&B::Buffer> {
         match self {
             Self::Bf16(b) => Some(b),
-            Self::Quant(_) | Self::Mixed(_) => None,
+            Self::Quant(_) | Self::Marlin(_) | Self::Mixed(_) => None,
         }
+    }
+
+    /// Quantizes row-major BF16 weight bytes `[out_dim, in_dim]` and repacks them into a
+    /// load-time [`MarlinAffineWeight`] (`bits` in `{4, 8}`, `group_size` in `{32, 64, 128}`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Gemma4Error`] on invalid shape/quantization spec or GPU upload failure.
+    pub fn from_bf16_marlin(
+        dev: &B,
+        bf16_bytes: &[u8],
+        out_dim: usize,
+        in_dim: usize,
+        bits: u32,
+        group_size: u32,
+    ) -> Result<Self> {
+        let bf16_vals: Vec<bf16> = bf16_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| bf16::from_le_bytes(b))
+            .collect();
+        Ok(Self::Marlin(MarlinAffineWeight::from_bf16_slice(
+            dev, &bf16_vals, out_dim, in_dim, bits, group_size,
+        )?))
     }
 }
 
@@ -325,7 +355,9 @@ impl<B: Backend> Gemma4Weights<B> {
             ];
             let found = candidates.iter().find(|k| repo.contains(k));
             match found {
-                Some(key) => Some(load_linear_weight(dev, repo, key, ckpt_q, quant_mode)?),
+                Some(key) => Some(load_linear_weight_with_marlin(
+                    dev, repo, key, ckpt_q, quant_mode, false,
+                )?),
                 None => None,
             }
         };
@@ -702,9 +734,50 @@ fn load_linear_weight<B: Backend>(
     ckpt_q: Option<QuantizationConfig>,
     quant_mode: BaseQuantMode,
 ) -> Result<LinearWeight<B>> {
+    load_linear_weight_with_marlin(dev, repo, name, ckpt_q, quant_mode, true)
+}
+
+fn load_linear_weight_with_marlin<B: Backend>(
+    dev: &B,
+    repo: &SafetensorsRepo,
+    name: &str,
+    ckpt_q: Option<QuantizationConfig>,
+    quant_mode: BaseQuantMode,
+    allow_marlin: bool,
+) -> Result<LinearWeight<B>> {
+    let want_marlin = allow_marlin && should_repack_affine_marlin(dev);
     if let Some((out_dim, in_dim, bits, group_size)) =
         infer_mlx_quant_spec(repo, name, ckpt_q.map(|q| q.group_size))?
     {
+        if want_marlin && matches!(bits, 4 | 8) {
+            let (s_name, b_name) =
+                scales_and_biases_names(name).ok_or_else(|| Gemma4Error::Weight {
+                    name: name.to_owned(),
+                    reason: "missing `.weight` suffix".to_owned(),
+                })?;
+            let (_, w_raw) = repo.read_vec(name)?;
+            let (s_meta, s_raw) = repo.read_vec(&s_name)?;
+            let (b_meta, b_raw) = repo.read_vec(&b_name)?;
+            let s_bf16 = convert_raw_to_bf16_bytes(&s_name, s_meta.dtype, s_raw)?;
+            let b_bf16 = convert_raw_to_bf16_bytes(&b_name, b_meta.dtype, b_raw)?;
+            let s_u16: Vec<u16> = s_bf16
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| u16::from_le_bytes(b))
+                .collect();
+            let b_u16: Vec<u16> = b_bf16
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| u16::from_le_bytes(b))
+                .collect();
+            return Ok(LinearWeight::Marlin(
+                MarlinAffineWeight::from_mlx_quant_bytes(
+                    dev, &w_raw, &s_u16, &b_u16, out_dim, in_dim, bits, group_size,
+                )?,
+            ));
+        }
         return load_mlx_quant_single(dev, repo, name, out_dim, in_dim, bits, group_size)
             .map(LinearWeight::Quant);
     }
@@ -718,9 +791,13 @@ fn load_linear_weight<B: Backend>(
             };
             let (out_dim, in_dim, bytes) = read_bf16_matrix_bytes(repo, name)?;
             if in_dim.is_multiple_of(group_size as usize) {
-                Ok(LinearWeight::Quant(QuantWeight::from_bf16_bytes(
-                    dev, &bytes, out_dim, in_dim, bits, group_size,
-                )?))
+                if want_marlin {
+                    LinearWeight::from_bf16_marlin(dev, &bytes, out_dim, in_dim, bits, group_size)
+                } else {
+                    Ok(LinearWeight::Quant(QuantWeight::from_bf16_bytes(
+                        dev, &bytes, out_dim, in_dim, bits, group_size,
+                    )?))
+                }
             } else {
                 Ok(LinearWeight::Bf16(dev.device_buffer_from_slice(&bytes)?))
             }
@@ -791,6 +868,25 @@ fn load_concat_linear_weight<B: Backend>(
             s_all.extend_from_slice(&convert_raw_to_bf16_bytes(&s_name, s_meta.dtype, s_raw)?);
             b_all.extend_from_slice(&convert_raw_to_bf16_bytes(&b_name, b_meta.dtype, b_raw)?);
         }
+        if should_repack_affine_marlin(dev) && matches!(bits0, 4 | 8) {
+            let s_u16: Vec<u16> = s_all
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| u16::from_le_bytes(b))
+                .collect();
+            let b_u16: Vec<u16> = b_all
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| u16::from_le_bytes(b))
+                .collect();
+            return Ok(LinearWeight::Marlin(
+                MarlinAffineWeight::from_mlx_quant_bytes(
+                    dev, &w_all, &s_u16, &b_u16, total_out, in_dim0, bits0, gs0,
+                )?,
+            ));
+        }
         return Ok(LinearWeight::Quant(QuantWeight {
             w_q: dev.device_buffer_from_slice(&w_all)?,
             scales: dev.device_buffer_from_slice(&s_all)?,
@@ -833,9 +929,15 @@ fn load_concat_linear_weight<B: Backend>(
                 combined.extend_from_slice(&bytes);
             }
             if in_dim.is_multiple_of(group_size as usize) {
-                Ok(LinearWeight::Quant(QuantWeight::from_bf16_bytes(
-                    dev, &combined, total_out, in_dim, bits, group_size,
-                )?))
+                if should_repack_affine_marlin(dev) {
+                    LinearWeight::from_bf16_marlin(
+                        dev, &combined, total_out, in_dim, bits, group_size,
+                    )
+                } else {
+                    Ok(LinearWeight::Quant(QuantWeight::from_bf16_bytes(
+                        dev, &combined, total_out, in_dim, bits, group_size,
+                    )?))
+                }
             } else {
                 Ok(LinearWeight::Bf16(dev.device_buffer_from_slice(&combined)?))
             }

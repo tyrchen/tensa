@@ -8,8 +8,9 @@
 //! - `mamba2_grouped_rmsnorm_gated_bf16`: `MambaRMSNormGated` (`norm_before_gate = false`)
 #![forbid(unsafe_code)]
 
-use std::fmt;
+use std::{fmt, str::FromStr};
 
+use half::{bf16, f16};
 use tensa_core::{
     Backend, BackendError, CommandList, DeviceBuffer, DeviceView, KernelEncoder, KernelLibrary,
     Placement, Result,
@@ -23,6 +24,83 @@ pub const MAMBA2_MAX_STATE_SIZE: usize = 256;
 
 /// Maximum `d_head` supported by the TG-SRAM Chunked SSD output kernel.
 pub const MAMBA2_MAX_HEAD_DIM: usize = 256;
+
+/// Maximum concurrent decode/varlen sequences supported by pointer-table batched Mamba-2 kernels.
+pub const MAMBA2_MAX_BATCH: usize = 32;
+
+/// Recurrent SSM state storage precision for Mamba-2 layers (`[num_heads, d_head, n_state]`).
+///
+/// Recurrence arithmetic always executes in FP32 registers; `Fp16` and `Int8PerRow` quantize
+/// only the HBM state buffer to cut per-slot memory and per-token memory bandwidth by 2x and ~3.9x.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum SsmStatePrecision {
+    /// Lossless IEEE-754 FP32 state (`4 B/elem`, zero quantization error).
+    #[default]
+    Fp32,
+    /// IEEE-754 FP16 state (`2 B/elem`, 2x memory & bandwidth reduction).
+    Fp16,
+    /// Symmetric per-row INT8 state (`1 B/elem` + `[num_heads, d_head]` FP32 per-row scales,
+    /// ~3.9x memory & bandwidth reduction).
+    Int8PerRow,
+}
+
+impl SsmStatePrecision {
+    /// Canonical lowercase name for configuration, telemetry, and environment overrides.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fp32 => "fp32",
+            Self::Fp16 => "fp16",
+            Self::Int8PerRow => "int8_per_row",
+        }
+    }
+
+    /// Byte size of the primary `[num_heads, d_head, n_state]` state buffer.
+    #[must_use]
+    pub const fn state_data_bytes(self, num_heads: usize, d_head: usize, n_state: usize) -> usize {
+        let elems = num_heads.saturating_mul(d_head).saturating_mul(n_state);
+        match self {
+            Self::Fp32 => elems.saturating_mul(4),
+            Self::Fp16 => elems.saturating_mul(2),
+            Self::Int8PerRow => elems,
+        }
+    }
+
+    /// Byte size of the auxiliary per-row FP32 scale buffer (`0` for `Fp32`/`Fp16`).
+    #[must_use]
+    pub const fn state_scale_bytes(self, num_heads: usize, d_head: usize) -> usize {
+        match self {
+            Self::Fp32 | Self::Fp16 => 0,
+            Self::Int8PerRow => num_heads.saturating_mul(d_head).saturating_mul(4),
+        }
+    }
+
+    /// Total bytes required for one Mamba-2 layer's SSM state (data + optional per-row scales).
+    #[must_use]
+    pub const fn total_state_bytes(self, num_heads: usize, d_head: usize, n_state: usize) -> usize {
+        self.state_data_bytes(num_heads, d_head, n_state)
+            .saturating_add(self.state_scale_bytes(num_heads, d_head))
+    }
+}
+
+impl FromStr for SsmStatePrecision {
+    type Err = BackendError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fp32" | "f32" | "float32" => Ok(Self::Fp32),
+            "fp16" | "f16" | "float16" | "half" => Ok(Self::Fp16),
+            "int8" | "i8" | "int8_per_row" | "int8-per-row" | "q8" => Ok(Self::Int8PerRow),
+            other => Err(BackendError::InvalidArgs {
+                kernel: "SsmStatePrecision::from_str",
+                reason: format!(
+                    "unsupported SSM state precision `{other}` (expected fp32, fp16, or int8)"
+                ),
+            }),
+        }
+    }
+}
 
 /// Uniform parameters for `mamba2_conv1d_silu_bf16`.
 #[repr(C)]
@@ -122,25 +200,34 @@ fn checked_bytes(kernel: &'static str, dims: &[usize], elem_bytes: usize) -> Res
 }
 
 /// Variable-length sequence slice descriptor table passed by value to batched Mamba-2
-/// short-prefill CUDA kernels (`1 <= B <= 16`).
+/// short-prefill CUDA kernels (`1 <= B <= 32`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-struct Mamba2VarlenTable16 {
-    offsets: [u32; 16],
-    lens: [u32; 16],
+struct Mamba2VarlenTable32 {
+    offsets: [u32; MAMBA2_MAX_BATCH],
+    lens: [u32; MAMBA2_MAX_BATCH],
 }
 
 /// Pre-compiled backend-generic Mamba-2 compute pipelines loaded from `tensa-ops`.
 pub struct SharedMamba2Ops<B: Backend> {
     conv1d_silu_bf16: B::Kernel,
+    conv1d_silu_step_inplace_bf16: B::Kernel,
     conv1d_silu_tiled_bf16: Option<B::Kernel>,
     conv1d_silu_batched_bf16: Option<B::Kernel>,
     conv1d_silu_varlen_batched_bf16: Option<B::Kernel>,
     conv1d_silu_verify_bf16: B::Kernel,
     ssm_step_f32: B::Kernel,
+    ssm_step_f16: B::Kernel,
+    ssm_step_i8: B::Kernel,
     ssm_step_batched_f32: Option<B::Kernel>,
+    ssm_step_batched_f16: Option<B::Kernel>,
+    ssm_step_batched_i8: Option<B::Kernel>,
     ssm_varlen_batched_f32: Option<B::Kernel>,
     ssm_verify_f32: B::Kernel,
+    ssm_state_f16_to_f32: B::Kernel,
+    ssm_state_f32_to_f16: B::Kernel,
+    ssm_state_i8_to_f32: B::Kernel,
+    ssm_state_f32_to_i8: B::Kernel,
     ssd_prep_dt_acs_f32: B::Kernel,
     ssd_chunk_dstate_f32: B::Kernel,
     ssd_chunk_dstate_tc_f32: Option<B::Kernel>,
@@ -171,6 +258,7 @@ impl<B: Backend> SharedMamba2Ops<B> {
         let has_sm120_fp4 = has_tc && dev.caps().compute_capability >= Some((12, 0));
         Ok(Self {
             conv1d_silu_bf16: lib.kernel("mamba2_conv1d_silu_bf16")?,
+            conv1d_silu_step_inplace_bf16: lib.kernel("mamba2_conv1d_silu_step_inplace_bf16")?,
             conv1d_silu_tiled_bf16: is_cuda
                 .then(|| lib.kernel("mamba2_conv1d_silu_tiled_bf16").ok())
                 .flatten(),
@@ -182,13 +270,25 @@ impl<B: Backend> SharedMamba2Ops<B> {
                 .flatten(),
             conv1d_silu_verify_bf16: lib.kernel("mamba2_conv1d_silu_verify_bf16")?,
             ssm_step_f32: lib.kernel("mamba2_ssm_step_f32")?,
+            ssm_step_f16: lib.kernel("mamba2_ssm_step_f16")?,
+            ssm_step_i8: lib.kernel("mamba2_ssm_step_i8")?,
             ssm_step_batched_f32: is_cuda
                 .then(|| lib.kernel("mamba2_ssm_step_batched_f32").ok())
+                .flatten(),
+            ssm_step_batched_f16: is_cuda
+                .then(|| lib.kernel("mamba2_ssm_step_batched_f16").ok())
+                .flatten(),
+            ssm_step_batched_i8: is_cuda
+                .then(|| lib.kernel("mamba2_ssm_step_batched_i8").ok())
                 .flatten(),
             ssm_varlen_batched_f32: is_cuda
                 .then(|| lib.kernel("mamba2_ssm_varlen_batched_f32").ok())
                 .flatten(),
             ssm_verify_f32: lib.kernel("mamba2_ssm_verify_f32")?,
+            ssm_state_f16_to_f32: lib.kernel("mamba2_ssm_state_f16_to_f32")?,
+            ssm_state_f32_to_f16: lib.kernel("mamba2_ssm_state_f32_to_f16")?,
+            ssm_state_i8_to_f32: lib.kernel("mamba2_ssm_state_i8_to_f32")?,
+            ssm_state_f32_to_i8: lib.kernel("mamba2_ssm_state_f32_to_i8")?,
             ssd_prep_dt_acs_f32: lib.kernel("mamba2_ssd_prep_dt_acs_f32")?,
             ssd_chunk_dstate_f32: lib.kernel("mamba2_ssd_chunk_dstate_f32")?,
             ssd_chunk_dstate_tc_f32: has_tc
@@ -206,6 +306,87 @@ impl<B: Backend> SharedMamba2Ops<B> {
             copy_u32: lib.kernel("mamba2_copy_u32")?,
             dummy_buf: dev.alloc_zeroed_buffer(64, Placement::Device)?,
         })
+    }
+
+    /// Encodes single-token (`T == 1`) in-place causal depthwise Conv1d + optional bias + SiLU +
+    /// rolling window shift directly inside `conv_state_bf16`, eliminating `swap_conv` ping-pong
+    /// so `B=1` GPU graphs require only a single invariant graph.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv1d_silu_step_inplace_bf16(
+        &self,
+        enc: &mut B::Batch,
+        proj_in_bf16: B::View<'_>,
+        conv_state_bf16: B::View<'_>,
+        conv_w_bf16: B::View<'_>,
+        conv_b_bf16: Option<B::View<'_>>,
+        x_bc_out_bf16: B::View<'_>,
+        p: Mamba2ConvParams,
+    ) -> Result<()> {
+        const K: &str = "SharedMamba2Ops::conv1d_silu_step_inplace_bf16";
+        if p.num_tokens != 1 || p.conv_dim == 0 || p.conv_k == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "conv1d_silu_step_inplace_bf16 requires num_tokens == 1, conv_dim > 0, \
+                         conv_k > 0"
+                    .to_owned(),
+            });
+        }
+        if (p.conv_off as usize) + (p.conv_dim as usize) > (p.in_stride as usize) {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "conv_off + conv_dim exceeds in_stride".to_owned(),
+            });
+        }
+        let cd = p.conv_dim as usize;
+        let ck = p.conv_k as usize;
+        let keep = ck.saturating_sub(1);
+        check_len(
+            K,
+            "proj_in",
+            proj_in_bf16.len_bytes(),
+            checked_bytes(K, &[p.in_stride as usize], 2)?,
+        )?;
+        if keep > 0 {
+            check_len(
+                K,
+                "conv_state",
+                conv_state_bf16.len_bytes(),
+                checked_bytes(K, &[keep, cd], 2)?,
+            )?;
+        }
+        check_len(
+            K,
+            "conv_w",
+            conv_w_bf16.len_bytes(),
+            checked_bytes(K, &[cd, ck], 2)?,
+        )?;
+        if let Some(ref b) = conv_b_bf16 {
+            check_len(K, "conv_b", b.len_bytes(), checked_bytes(K, &[cd], 2)?)?;
+        }
+        check_len(
+            K,
+            "x_bc_out",
+            x_bc_out_bf16.len_bytes(),
+            checked_bytes(K, &[cd], 2)?,
+        )?;
+
+        let mut params = p;
+        params.has_bias = u32::from(conv_b_bf16.is_some());
+        enc.set_kernel(&self.conv1d_silu_step_inplace_bf16)?;
+        enc.set_buffer(0, proj_in_bf16)?;
+        enc.set_buffer(1, conv_state_bf16)?;
+        enc.set_buffer(2, conv_w_bf16)?;
+        match conv_b_bf16 {
+            Some(b) => enc.set_buffer(3, b)?,
+            None => enc.set_buffer(3, self.dummy_buf.view())?,
+        }
+        enc.set_buffer(4, x_bc_out_bf16)?;
+        enc.set_bytes(5, &params)?;
+        enc.dispatch_threadgroups((cd.div_ceil(64), 1, 1), (64, 1, 1))
     }
 
     /// Encodes causal depthwise Conv1d + optional bias + SiLU + `conv_state` update.
@@ -501,6 +682,390 @@ impl<B: Backend> SharedMamba2Ops<B> {
         enc.set_buffer(6, y_out_f32)?;
         enc.set_bytes(7, &p)?;
         enc.dispatch_threadgroups((h, dh.div_ceil(4), 1), (32, 1, 1))
+    }
+
+    /// Encodes single-token (`T == 1`) in-place FP16 Selective SSM recurrence (accumulating in
+    /// FP32 registers and quantizing back to FP16 on writeback).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ssm_step_f16(
+        &self,
+        enc: &mut B::Batch,
+        x_bc_bf16: B::View<'_>,
+        proj_in_bf16: B::View<'_>,
+        a_log_f32: B::View<'_>,
+        dt_bias_f32: B::View<'_>,
+        d_skip_f32: B::View<'_>,
+        ssm_state_f16: B::View<'_>,
+        y_out_f32: B::View<'_>,
+        p: Mamba2SsmParams,
+    ) -> Result<()> {
+        const K: &str = "SharedMamba2Ops::ssm_step_f16";
+        if p.num_tokens != 1 {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!(
+                    "ssm_step_f16 requires num_tokens == 1, got {}",
+                    p.num_tokens
+                ),
+            });
+        }
+        validate_ssm_common(K, &p)?;
+        let h = p.num_heads as usize;
+        let dh = p.d_head as usize;
+        let ns = p.n_state as usize;
+        if dh > MAMBA2_MAX_HEAD_DIM {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!(
+                    "d_head ({dh}) exceeds MAMBA2_MAX_HEAD_DIM ({MAMBA2_MAX_HEAD_DIM})"
+                ),
+            });
+        }
+        check_len(
+            K,
+            "x_bc",
+            x_bc_bf16.len_bytes(),
+            checked_bytes(K, &[p.conv_dim as usize], 2)?,
+        )?;
+        check_len(
+            K,
+            "proj_in",
+            proj_in_bf16.len_bytes(),
+            checked_bytes(K, &[p.in_stride as usize], 2)?,
+        )?;
+        check_len(
+            K,
+            "a_log",
+            a_log_f32.len_bytes(),
+            checked_bytes(K, &[h], 4)?,
+        )?;
+        check_len(
+            K,
+            "dt_bias",
+            dt_bias_f32.len_bytes(),
+            checked_bytes(K, &[h], 4)?,
+        )?;
+        check_len(
+            K,
+            "d_skip",
+            d_skip_f32.len_bytes(),
+            checked_bytes(K, &[h], 4)?,
+        )?;
+        check_len(
+            K,
+            "ssm_state_f16",
+            ssm_state_f16.len_bytes(),
+            checked_bytes(K, &[h, dh, ns], 2)?,
+        )?;
+        check_len(
+            K,
+            "y_out",
+            y_out_f32.len_bytes(),
+            checked_bytes(K, &[h, dh], 4)?,
+        )?;
+
+        enc.set_kernel(&self.ssm_step_f16)?;
+        enc.set_buffer(0, x_bc_bf16)?;
+        enc.set_buffer(1, proj_in_bf16)?;
+        enc.set_buffer(2, a_log_f32)?;
+        enc.set_buffer(3, dt_bias_f32)?;
+        enc.set_buffer(4, d_skip_f32)?;
+        enc.set_buffer(5, ssm_state_f16)?;
+        enc.set_buffer(6, y_out_f32)?;
+        enc.set_bytes(7, &p)?;
+        enc.dispatch_threadgroups((h, dh.div_ceil(4), 1), (32, 1, 1))
+    }
+
+    /// Encodes single-token (`T == 1`) in-place symmetric per-row INT8 Selective SSM recurrence
+    /// (`ssm_state_i8: [H, d_head, n_state]`, `ssm_scales_f32: [H, d_head]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ssm_step_i8(
+        &self,
+        enc: &mut B::Batch,
+        x_bc_bf16: B::View<'_>,
+        proj_in_bf16: B::View<'_>,
+        a_log_f32: B::View<'_>,
+        dt_bias_f32: B::View<'_>,
+        d_skip_f32: B::View<'_>,
+        ssm_state_i8: B::View<'_>,
+        ssm_scales_f32: B::View<'_>,
+        y_out_f32: B::View<'_>,
+        p: Mamba2SsmParams,
+    ) -> Result<()> {
+        const K: &str = "SharedMamba2Ops::ssm_step_i8";
+        if p.num_tokens != 1 {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!("ssm_step_i8 requires num_tokens == 1, got {}", p.num_tokens),
+            });
+        }
+        validate_ssm_common(K, &p)?;
+        let h = p.num_heads as usize;
+        let dh = p.d_head as usize;
+        let ns = p.n_state as usize;
+        if dh > MAMBA2_MAX_HEAD_DIM || ns > MAMBA2_MAX_STATE_SIZE {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!(
+                    "d_head ({dh}) or n_state ({ns}) exceeds limits ({MAMBA2_MAX_HEAD_DIM}, \
+                     {MAMBA2_MAX_STATE_SIZE})"
+                ),
+            });
+        }
+        check_len(
+            K,
+            "x_bc",
+            x_bc_bf16.len_bytes(),
+            checked_bytes(K, &[p.conv_dim as usize], 2)?,
+        )?;
+        check_len(
+            K,
+            "proj_in",
+            proj_in_bf16.len_bytes(),
+            checked_bytes(K, &[p.in_stride as usize], 2)?,
+        )?;
+        check_len(
+            K,
+            "a_log",
+            a_log_f32.len_bytes(),
+            checked_bytes(K, &[h], 4)?,
+        )?;
+        check_len(
+            K,
+            "dt_bias",
+            dt_bias_f32.len_bytes(),
+            checked_bytes(K, &[h], 4)?,
+        )?;
+        check_len(
+            K,
+            "d_skip",
+            d_skip_f32.len_bytes(),
+            checked_bytes(K, &[h], 4)?,
+        )?;
+        check_len(
+            K,
+            "ssm_state_i8",
+            ssm_state_i8.len_bytes(),
+            checked_bytes(K, &[h, dh, ns], 1)?,
+        )?;
+        check_len(
+            K,
+            "ssm_scales_f32",
+            ssm_scales_f32.len_bytes(),
+            checked_bytes(K, &[h, dh], 4)?,
+        )?;
+        check_len(
+            K,
+            "y_out",
+            y_out_f32.len_bytes(),
+            checked_bytes(K, &[h, dh], 4)?,
+        )?;
+
+        enc.set_kernel(&self.ssm_step_i8)?;
+        enc.set_buffer(0, x_bc_bf16)?;
+        enc.set_buffer(1, proj_in_bf16)?;
+        enc.set_buffer(2, a_log_f32)?;
+        enc.set_buffer(3, dt_bias_f32)?;
+        enc.set_buffer(4, d_skip_f32)?;
+        enc.set_buffer(5, ssm_state_i8)?;
+        enc.set_buffer(6, ssm_scales_f32)?;
+        enc.set_buffer(7, y_out_f32)?;
+        enc.set_bytes(8, &p)?;
+        enc.dispatch_threadgroups((h, dh.div_ceil(4), 1), (32, 1, 1))
+    }
+
+    /// Converts an FP16 SSM state buffer `[elems]` into FP32 `[elems]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on count overflow or undersized buffers.
+    pub fn ssm_state_f16_to_f32(
+        &self,
+        enc: &mut B::Batch,
+        src_f16: B::View<'_>,
+        dst_f32: B::View<'_>,
+        elems: usize,
+    ) -> Result<()> {
+        const K: &str = "SharedMamba2Ops::ssm_state_f16_to_f32";
+        if elems == 0 {
+            return Ok(());
+        }
+        check_len(
+            K,
+            "src_f16",
+            src_f16.len_bytes(),
+            checked_bytes(K, &[elems], 2)?,
+        )?;
+        check_len(
+            K,
+            "dst_f32",
+            dst_f32.len_bytes(),
+            checked_bytes(K, &[elems], 4)?,
+        )?;
+        let count = u32::try_from(elems).map_err(|_| BackendError::InvalidArgs {
+            kernel: K,
+            reason: "elems exceeds u32".to_owned(),
+        })?;
+        enc.set_kernel(&self.ssm_state_f16_to_f32)?;
+        enc.set_buffer(0, src_f16)?;
+        enc.set_buffer(1, dst_f32)?;
+        enc.set_bytes(2, &count)?;
+        enc.dispatch_threadgroups((elems.div_ceil(256), 1, 1), (256, 1, 1))
+    }
+
+    /// Converts an FP32 SSM state buffer `[elems]` into FP16 `[elems]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on count overflow or undersized buffers.
+    pub fn ssm_state_f32_to_f16(
+        &self,
+        enc: &mut B::Batch,
+        src_f32: B::View<'_>,
+        dst_f16: B::View<'_>,
+        elems: usize,
+    ) -> Result<()> {
+        const K: &str = "SharedMamba2Ops::ssm_state_f32_to_f16";
+        if elems == 0 {
+            return Ok(());
+        }
+        check_len(
+            K,
+            "src_f32",
+            src_f32.len_bytes(),
+            checked_bytes(K, &[elems], 4)?,
+        )?;
+        check_len(
+            K,
+            "dst_f16",
+            dst_f16.len_bytes(),
+            checked_bytes(K, &[elems], 2)?,
+        )?;
+        let count = u32::try_from(elems).map_err(|_| BackendError::InvalidArgs {
+            kernel: K,
+            reason: "elems exceeds u32".to_owned(),
+        })?;
+        enc.set_kernel(&self.ssm_state_f32_to_f16)?;
+        enc.set_buffer(0, src_f32)?;
+        enc.set_buffer(1, dst_f16)?;
+        enc.set_bytes(2, &count)?;
+        enc.dispatch_threadgroups((elems.div_ceil(256), 1, 1), (256, 1, 1))
+    }
+
+    /// Dequantizes a symmetric per-row INT8 SSM state `[num_rows, n_state]` + `[num_rows]` FP32
+    /// scales into FP32 `[num_rows, n_state]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    pub fn ssm_state_i8_to_f32(
+        &self,
+        enc: &mut B::Batch,
+        src_i8: B::View<'_>,
+        scales_f32: B::View<'_>,
+        dst_f32: B::View<'_>,
+        num_rows: usize,
+        n_state: usize,
+    ) -> Result<()> {
+        const K: &str = "SharedMamba2Ops::ssm_state_i8_to_f32";
+        if num_rows == 0 || n_state == 0 {
+            return Ok(());
+        }
+        check_len(
+            K,
+            "src_i8",
+            src_i8.len_bytes(),
+            checked_bytes(K, &[num_rows, n_state], 1)?,
+        )?;
+        check_len(
+            K,
+            "scales_f32",
+            scales_f32.len_bytes(),
+            checked_bytes(K, &[num_rows], 4)?,
+        )?;
+        check_len(
+            K,
+            "dst_f32",
+            dst_f32.len_bytes(),
+            checked_bytes(K, &[num_rows, n_state], 4)?,
+        )?;
+        let nr_u = u32::try_from(num_rows).map_err(|_| BackendError::InvalidArgs {
+            kernel: K,
+            reason: "num_rows exceeds u32".to_owned(),
+        })?;
+        let ns_u = u32::try_from(n_state).map_err(|_| BackendError::InvalidArgs {
+            kernel: K,
+            reason: "n_state exceeds u32".to_owned(),
+        })?;
+        enc.set_kernel(&self.ssm_state_i8_to_f32)?;
+        enc.set_buffer(0, src_i8)?;
+        enc.set_buffer(1, scales_f32)?;
+        enc.set_buffer(2, dst_f32)?;
+        enc.set_bytes(3, &nr_u)?;
+        enc.set_bytes(4, &ns_u)?;
+        enc.dispatch_threadgroups((num_rows, 1, 1), (32, 1, 1))
+    }
+
+    /// Quantizes an FP32 SSM state `[num_rows, n_state]` into symmetric per-row INT8
+    /// `[num_rows, n_state]` + `[num_rows]` FP32 scales.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    pub fn ssm_state_f32_to_i8(
+        &self,
+        enc: &mut B::Batch,
+        src_f32: B::View<'_>,
+        dst_i8: B::View<'_>,
+        scales_f32: B::View<'_>,
+        num_rows: usize,
+        n_state: usize,
+    ) -> Result<()> {
+        const K: &str = "SharedMamba2Ops::ssm_state_f32_to_i8";
+        if num_rows == 0 || n_state == 0 {
+            return Ok(());
+        }
+        check_len(
+            K,
+            "src_f32",
+            src_f32.len_bytes(),
+            checked_bytes(K, &[num_rows, n_state], 4)?,
+        )?;
+        check_len(
+            K,
+            "dst_i8",
+            dst_i8.len_bytes(),
+            checked_bytes(K, &[num_rows, n_state], 1)?,
+        )?;
+        check_len(
+            K,
+            "scales_f32",
+            scales_f32.len_bytes(),
+            checked_bytes(K, &[num_rows], 4)?,
+        )?;
+        let nr_u = u32::try_from(num_rows).map_err(|_| BackendError::InvalidArgs {
+            kernel: K,
+            reason: "num_rows exceeds u32".to_owned(),
+        })?;
+        let ns_u = u32::try_from(n_state).map_err(|_| BackendError::InvalidArgs {
+            kernel: K,
+            reason: "n_state exceeds u32".to_owned(),
+        })?;
+        enc.set_kernel(&self.ssm_state_f32_to_i8)?;
+        enc.set_buffer(0, src_f32)?;
+        enc.set_buffer(1, dst_i8)?;
+        enc.set_buffer(2, scales_f32)?;
+        enc.set_bytes(3, &nr_u)?;
+        enc.set_bytes(4, &ns_u)?;
+        enc.dispatch_threadgroups((num_rows, 1, 1), (32, 1, 1))
     }
 
     /// Encodes zero-replay speculative verify SSM recurrence (`2 <= M <= 4`), advancing `ssm_state`
@@ -952,7 +1517,7 @@ impl<B: Backend> SharedMamba2Ops<B> {
         Ok(true)
     }
 
-    /// Encodes pointer-table batched Conv1d + SiLU + state update across `1..=16` independent
+    /// Encodes pointer-table batched Conv1d + SiLU + state update across `1..=32` independent
     /// decode slots in a single GPU launch when supported by the backend (CUDA). Returns
     /// `Ok(true)` when dispatched, or `Ok(false)` when callers should fall back to per-slot
     /// [`Self::conv1d_silu_bf16`].
@@ -980,14 +1545,19 @@ impl<B: Backend> SharedMamba2Ops<B> {
             return Ok(false);
         };
         let b = prev_conv_states.len();
-        if b == 0 || b > 16 || b != new_conv_states.len() || p.conv_dim == 0 || p.conv_k == 0 {
+        if b == 0
+            || b > MAMBA2_MAX_BATCH
+            || b != new_conv_states.len()
+            || p.conv_dim == 0
+            || p.conv_k == 0
+        {
             return Ok(false);
         }
         let cd = p.conv_dim as usize;
         let ck = p.conv_k as usize;
         let keep = ck.saturating_sub(1);
-        let mut prev_ptrs = [0u64; 16];
-        let mut new_ptrs = [0u64; 16];
+        let mut prev_ptrs = [0u64; MAMBA2_MAX_BATCH];
+        let mut new_ptrs = [0u64; MAMBA2_MAX_BATCH];
         let st_need = checked_bytes(K, &[keep, cd], 2)?;
         for i in 0..b {
             if keep > 0 {
@@ -1047,7 +1617,7 @@ impl<B: Backend> SharedMamba2Ops<B> {
         Ok(true)
     }
 
-    /// Encodes pointer-table batched single-token SSM recurrence across `1..=16` independent
+    /// Encodes pointer-table batched single-token SSM recurrence across `1..=32` independent
     /// decode slots in a single GPU launch when supported by the backend (CUDA). Returns
     /// `Ok(true)` when dispatched, or `Ok(false)` when callers should fall back to per-slot
     /// [`Self::ssm_step_f32`].
@@ -1075,7 +1645,7 @@ impl<B: Backend> SharedMamba2Ops<B> {
             return Ok(false);
         };
         let b = ssm_states_f32.len();
-        if b == 0 || b > 16 {
+        if b == 0 || b > MAMBA2_MAX_BATCH {
             return Ok(false);
         }
         validate_ssm_common(K, &p)?;
@@ -1086,7 +1656,7 @@ impl<B: Backend> SharedMamba2Ops<B> {
             return Ok(false);
         }
         let st_need = checked_bytes(K, &[h, dh, ns], 4)?;
-        let mut state_ptrs = [0u64; 16];
+        let mut state_ptrs = [0u64; MAMBA2_MAX_BATCH];
         for i in 0..b {
             check_len(K, "ssm_state", ssm_states_f32[i].len_bytes(), st_need)?;
             let Some(sp) = ssm_states_f32[i].gpu_address() else {
@@ -1145,7 +1715,203 @@ impl<B: Backend> SharedMamba2Ops<B> {
         Ok(true)
     }
 
-    /// Encodes pointer-table batched variable-length causal Conv1d + SiLU across `1..=16` packed
+    /// Encodes pointer-table batched single-token FP16 SSM recurrence across `1..=32` decode slots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_ssm_step_batched_f16(
+        &self,
+        enc: &mut B::Batch,
+        x_bc_all_bf16: B::View<'_>,
+        proj_in_all_bf16: B::View<'_>,
+        a_log_f32: B::View<'_>,
+        dt_bias_f32: B::View<'_>,
+        d_skip_f32: B::View<'_>,
+        ssm_states_f16: &[B::View<'_>],
+        y_out_all_f32: B::View<'_>,
+        p: Mamba2SsmParams,
+    ) -> Result<bool> {
+        const K: &str = "SharedMamba2Ops::try_ssm_step_batched_f16";
+        let Some(ref kernel) = self.ssm_step_batched_f16 else {
+            return Ok(false);
+        };
+        let b = ssm_states_f16.len();
+        if b == 0 || b > MAMBA2_MAX_BATCH {
+            return Ok(false);
+        }
+        validate_ssm_common(K, &p)?;
+        let h = p.num_heads as usize;
+        let dh = p.d_head as usize;
+        let ns = p.n_state as usize;
+        if dh > MAMBA2_MAX_HEAD_DIM {
+            return Ok(false);
+        }
+        let st_need = checked_bytes(K, &[h, dh, ns], 2)?;
+        let mut state_ptrs = [0u64; MAMBA2_MAX_BATCH];
+        for i in 0..b {
+            check_len(K, "ssm_state_f16", ssm_states_f16[i].len_bytes(), st_need)?;
+            let Some(sp) = ssm_states_f16[i].gpu_address() else {
+                return Ok(false);
+            };
+            state_ptrs[i] = sp;
+        }
+        check_len(
+            K,
+            "x_bc_all",
+            x_bc_all_bf16.len_bytes(),
+            checked_bytes(K, &[b, p.conv_dim as usize], 2)?,
+        )?;
+        check_len(
+            K,
+            "proj_in_all",
+            proj_in_all_bf16.len_bytes(),
+            checked_bytes(K, &[b, p.in_stride as usize], 2)?,
+        )?;
+        check_len(
+            K,
+            "a_log",
+            a_log_f32.len_bytes(),
+            checked_bytes(K, &[h], 4)?,
+        )?;
+        check_len(
+            K,
+            "dt_bias",
+            dt_bias_f32.len_bytes(),
+            checked_bytes(K, &[h], 4)?,
+        )?;
+        check_len(
+            K,
+            "d_skip",
+            d_skip_f32.len_bytes(),
+            checked_bytes(K, &[h], 4)?,
+        )?;
+        check_len(
+            K,
+            "y_out_all",
+            y_out_all_f32.len_bytes(),
+            checked_bytes(K, &[b, h, dh], 4)?,
+        )?;
+        let mut params = p;
+        params.num_tokens = b as u32;
+        enc.set_kernel(kernel)?;
+        enc.set_buffer(0, x_bc_all_bf16)?;
+        enc.set_buffer(1, proj_in_all_bf16)?;
+        enc.set_buffer(2, a_log_f32)?;
+        enc.set_buffer(3, dt_bias_f32)?;
+        enc.set_buffer(4, d_skip_f32)?;
+        enc.set_buffer(5, y_out_all_f32)?;
+        enc.set_bytes(6, &params)?;
+        enc.set_bytes(7, &state_ptrs)?;
+        enc.dispatch_threadgroups((h, dh.div_ceil(4), b), (32, 1, 1))?;
+        Ok(true)
+    }
+
+    /// Encodes pointer-table batched single-token symmetric per-row INT8 SSM recurrence across
+    /// `1..=32` decode slots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_ssm_step_batched_i8(
+        &self,
+        enc: &mut B::Batch,
+        x_bc_all_bf16: B::View<'_>,
+        proj_in_all_bf16: B::View<'_>,
+        a_log_f32: B::View<'_>,
+        dt_bias_f32: B::View<'_>,
+        d_skip_f32: B::View<'_>,
+        ssm_states_i8: &[B::View<'_>],
+        ssm_scales_f32: &[B::View<'_>],
+        y_out_all_f32: B::View<'_>,
+        p: Mamba2SsmParams,
+    ) -> Result<bool> {
+        const K: &str = "SharedMamba2Ops::try_ssm_step_batched_i8";
+        let Some(ref kernel) = self.ssm_step_batched_i8 else {
+            return Ok(false);
+        };
+        let b = ssm_states_i8.len();
+        if b == 0 || b > MAMBA2_MAX_BATCH || b != ssm_scales_f32.len() {
+            return Ok(false);
+        }
+        validate_ssm_common(K, &p)?;
+        let h = p.num_heads as usize;
+        let dh = p.d_head as usize;
+        let ns = p.n_state as usize;
+        if dh > MAMBA2_MAX_HEAD_DIM || ns > MAMBA2_MAX_STATE_SIZE {
+            return Ok(false);
+        }
+        let st_need = checked_bytes(K, &[h, dh, ns], 1)?;
+        let sc_need = checked_bytes(K, &[h, dh], 4)?;
+        let mut state_ptrs = [0u64; MAMBA2_MAX_BATCH];
+        let mut scale_ptrs = [0u64; MAMBA2_MAX_BATCH];
+        for i in 0..b {
+            check_len(K, "ssm_state_i8", ssm_states_i8[i].len_bytes(), st_need)?;
+            check_len(K, "ssm_scales_f32", ssm_scales_f32[i].len_bytes(), sc_need)?;
+            let (Some(sp), Some(scp)) = (
+                ssm_states_i8[i].gpu_address(),
+                ssm_scales_f32[i].gpu_address(),
+            ) else {
+                return Ok(false);
+            };
+            state_ptrs[i] = sp;
+            scale_ptrs[i] = scp;
+        }
+        check_len(
+            K,
+            "x_bc_all",
+            x_bc_all_bf16.len_bytes(),
+            checked_bytes(K, &[b, p.conv_dim as usize], 2)?,
+        )?;
+        check_len(
+            K,
+            "proj_in_all",
+            proj_in_all_bf16.len_bytes(),
+            checked_bytes(K, &[b, p.in_stride as usize], 2)?,
+        )?;
+        check_len(
+            K,
+            "a_log",
+            a_log_f32.len_bytes(),
+            checked_bytes(K, &[h], 4)?,
+        )?;
+        check_len(
+            K,
+            "dt_bias",
+            dt_bias_f32.len_bytes(),
+            checked_bytes(K, &[h], 4)?,
+        )?;
+        check_len(
+            K,
+            "d_skip",
+            d_skip_f32.len_bytes(),
+            checked_bytes(K, &[h], 4)?,
+        )?;
+        check_len(
+            K,
+            "y_out_all",
+            y_out_all_f32.len_bytes(),
+            checked_bytes(K, &[b, h, dh], 4)?,
+        )?;
+        let mut params = p;
+        params.num_tokens = b as u32;
+        enc.set_kernel(kernel)?;
+        enc.set_buffer(0, x_bc_all_bf16)?;
+        enc.set_buffer(1, proj_in_all_bf16)?;
+        enc.set_buffer(2, a_log_f32)?;
+        enc.set_buffer(3, dt_bias_f32)?;
+        enc.set_buffer(4, d_skip_f32)?;
+        enc.set_buffer(5, y_out_all_f32)?;
+        enc.set_bytes(6, &params)?;
+        enc.set_bytes(7, &state_ptrs)?;
+        enc.set_bytes(8, &scale_ptrs)?;
+        enc.dispatch_threadgroups((h, dh.div_ceil(4), b), (32, 1, 1))?;
+        Ok(true)
+    }
+
+    /// Encodes pointer-table batched variable-length causal Conv1d + SiLU across `1..=32` packed
     /// sequences in a single GPU launch on CUDA. Returns `Ok(true)` when dispatched.
     ///
     /// # Errors
@@ -1172,7 +1938,7 @@ impl<B: Backend> SharedMamba2Ops<B> {
         };
         let b = prev_conv_states.len();
         if b == 0
-            || b > 16
+            || b > MAMBA2_MAX_BATCH
             || b != new_conv_states.len()
             || b != offsets.len()
             || b != lens.len()
@@ -1186,9 +1952,9 @@ impl<B: Backend> SharedMamba2Ops<B> {
         let ck = p.conv_k as usize;
         let keep = ck.saturating_sub(1);
         let st_need = checked_bytes(K, &[keep, cd], 2)?;
-        let mut prev_ptrs = [0u64; 16];
-        let mut new_ptrs = [0u64; 16];
-        let mut vt = Mamba2VarlenTable16::default();
+        let mut prev_ptrs = [0u64; MAMBA2_MAX_BATCH];
+        let mut new_ptrs = [0u64; MAMBA2_MAX_BATCH];
+        let mut vt = Mamba2VarlenTable32::default();
         for i in 0..b {
             if offsets[i]
                 .checked_add(lens[i])
@@ -1293,7 +2059,12 @@ impl<B: Backend> SharedMamba2Ops<B> {
             return Ok(false);
         };
         let b = ssm_states_f32.len();
-        if b == 0 || b > 16 || b != offsets.len() || b != lens.len() || total_tokens == 0 {
+        if b == 0
+            || b > MAMBA2_MAX_BATCH
+            || b != offsets.len()
+            || b != lens.len()
+            || total_tokens == 0
+        {
             return Ok(false);
         }
         validate_ssm_common(K, &p)?;
@@ -1304,8 +2075,8 @@ impl<B: Backend> SharedMamba2Ops<B> {
             return Ok(false);
         }
         let st_need = checked_bytes(K, &[h, dh, ns], 4)?;
-        let mut state_ptrs = [0u64; 16];
-        let mut vt = Mamba2VarlenTable16::default();
+        let mut state_ptrs = [0u64; MAMBA2_MAX_BATCH];
+        let mut vt = Mamba2VarlenTable32::default();
         for i in 0..b {
             if offsets[i]
                 .checked_add(lens[i])
@@ -1461,6 +2232,251 @@ fn validate_ssm_common(kernel: &'static str, p: &Mamba2SsmParams) -> Result<()> 
             kernel,
             reason: "invalid dt clamp bounds".to_owned(),
         });
+    }
+    Ok(())
+}
+
+/// CPU-resident Mamba-2 SSM state buffer supporting FP32, FP16, and symmetric per-row INT8.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum CpuMamba2SsmState {
+    /// Lossless FP32 state `[num_heads * d_head * n_state]`.
+    Fp32(Vec<f32>),
+    /// FP16 state `[num_heads * d_head * n_state]`.
+    Fp16(Vec<f16>),
+    /// Symmetric per-row INT8 state `[num_heads * d_head * n_state]` + FP32 scales `[num_heads *
+    /// d_head]`.
+    Int8PerRow {
+        /// Quantized state elements.
+        data: Vec<i8>,
+        /// Per-row scales (`amax / 127.0`).
+        scales: Vec<f32>,
+    },
+}
+
+impl CpuMamba2SsmState {
+    /// Allocates a zero-initialized CPU SSM state for `precision`.
+    #[must_use]
+    pub fn zeros(
+        precision: SsmStatePrecision,
+        num_heads: usize,
+        d_head: usize,
+        n_state: usize,
+    ) -> Self {
+        let rows = num_heads.saturating_mul(d_head);
+        let elems = rows.saturating_mul(n_state);
+        match precision {
+            SsmStatePrecision::Fp32 => Self::Fp32(vec![0.0; elems]),
+            SsmStatePrecision::Fp16 => Self::Fp16(vec![f16::ZERO; elems]),
+            SsmStatePrecision::Int8PerRow => Self::Int8PerRow {
+                data: vec![0; elems],
+                scales: vec![0.0; rows],
+            },
+        }
+    }
+
+    /// Returns the active [`SsmStatePrecision`].
+    #[must_use]
+    pub const fn precision(&self) -> SsmStatePrecision {
+        match self {
+            Self::Fp32(_) => SsmStatePrecision::Fp32,
+            Self::Fp16(_) => SsmStatePrecision::Fp16,
+            Self::Int8PerRow { .. } => SsmStatePrecision::Int8PerRow,
+        }
+    }
+}
+
+#[inline]
+fn cpu_softplus(x: f32) -> f32 {
+    if x > 20.0 { x } else { (1.0 + x.exp()).ln() }
+}
+
+#[inline]
+fn cpu_silu(x: f32) -> f32 {
+    if x >= -80.0 {
+        x / (1.0 + (-x).exp())
+    } else {
+        0.0
+    }
+}
+
+/// Pure-Rust CPU reference for single-token in-place Conv1d + SiLU + rolling window shift.
+///
+/// # Errors
+///
+/// Returns [`BackendError::InvalidArgs`] on mismatched slice lengths.
+pub fn mamba2_conv1d_silu_step_inplace_cpu(
+    proj_in: &[bf16],
+    conv_state: &mut [bf16],
+    conv_w: &[bf16],
+    conv_b: Option<&[bf16]>,
+    x_bc_out: &mut [bf16],
+    p: Mamba2ConvParams,
+) -> Result<()> {
+    const K: &str = "mamba2_conv1d_silu_step_inplace_cpu";
+    let cd = p.conv_dim as usize;
+    let ck = p.conv_k as usize;
+    let keep = ck.saturating_sub(1);
+    let off = p.conv_off as usize;
+    if p.num_tokens != 1
+        || cd == 0
+        || ck == 0
+        || off + cd > proj_in.len()
+        || conv_state.len() < keep * cd
+        || conv_w.len() < cd * ck
+        || x_bc_out.len() < cd
+        || conv_b.is_some_and(|b| b.len() < cd)
+    {
+        return Err(BackendError::InvalidArgs {
+            kernel: K,
+            reason: "invalid CPU in-place conv1d shapes".to_owned(),
+        });
+    }
+    for ch in 0..cd {
+        let mut acc = conv_b.map_or(0.0, |b| b[ch].to_f32());
+        let cur_in = proj_in[off + ch];
+        for tap in 0..keep {
+            let prev = conv_state[tap * cd + ch];
+            acc = prev.to_f32().mul_add(conv_w[ch * ck + tap].to_f32(), acc);
+            if tap > 0 {
+                conv_state[(tap - 1) * cd + ch] = prev;
+            }
+        }
+        acc = cur_in
+            .to_f32()
+            .mul_add(conv_w[ch * ck + keep].to_f32(), acc);
+        x_bc_out[ch] = bf16::from_f32(cpu_silu(acc));
+        if keep > 0 {
+            conv_state[(keep - 1) * cd + ch] = cur_in;
+        }
+    }
+    Ok(())
+}
+
+/// Pure-Rust CPU reference for single-token Mamba-2 selective SSM recurrence across
+/// [`SsmStatePrecision`] (`Fp32`, `Fp16`, `Int8PerRow`).
+///
+/// # Errors
+///
+/// Returns [`BackendError::InvalidArgs`] on invalid parameters or undersized slices.
+#[allow(clippy::too_many_arguments)]
+pub fn mamba2_ssm_step_cpu(
+    x_bc: &[bf16],
+    proj_in: &[bf16],
+    a_log: &[f32],
+    dt_bias: &[f32],
+    d_skip: &[f32],
+    state: &mut CpuMamba2SsmState,
+    y_out: &mut [f32],
+    p: Mamba2SsmParams,
+) -> Result<()> {
+    const K: &str = "mamba2_ssm_step_cpu";
+    if p.num_tokens != 1 {
+        return Err(BackendError::InvalidArgs {
+            kernel: K,
+            reason: format!("expected num_tokens == 1, got {}", p.num_tokens),
+        });
+    }
+    validate_ssm_common(K, &p)?;
+    let nh = p.num_heads as usize;
+    let dh = p.d_head as usize;
+    let ns = p.n_state as usize;
+    let ng = p.n_groups as usize;
+    let d_inner = nh * dh;
+    let rows = d_inner;
+    let elems = rows * ns;
+    if x_bc.len() < p.conv_dim as usize
+        || proj_in.len() < p.in_stride as usize
+        || a_log.len() < nh
+        || dt_bias.len() < nh
+        || d_skip.len() < nh
+        || y_out.len() < d_inner
+    {
+        return Err(BackendError::InvalidArgs {
+            kernel: K,
+            reason: "undersized input/output slices for mamba2_ssm_step_cpu".to_owned(),
+        });
+    }
+
+    let h_per_g = nh / ng;
+    let mut row_tmp = vec![0.0f32; ns];
+    for h in 0..nh {
+        let g = h / h_per_g;
+        let dt_raw = proj_in[p.dt_off as usize + h].to_f32();
+        let dt = cpu_softplus(dt_raw + dt_bias[h]).clamp(p.dt_min, p.dt_max);
+        let da = (dt * (-a_log[h].exp())).exp();
+        let d_val = d_skip[h];
+        let b_base = d_inner + g * ns;
+        let c_base = d_inner + (ng + g) * ns;
+
+        for p_idx in 0..dh {
+            let row = h * dh + p_idx;
+            let x_val = x_bc[row].to_f32();
+            let dtx = dt * x_val;
+            let base = row * ns;
+            let mut acc = 0.0f32;
+            match state {
+                CpuMamba2SsmState::Fp32(buf) => {
+                    if buf.len() < elems {
+                        return Err(BackendError::InvalidArgs {
+                            kernel: K,
+                            reason: "Fp32 state buffer too small".to_owned(),
+                        });
+                    }
+                    for n in 0..ns {
+                        let bv = x_bc[b_base + n].to_f32();
+                        let cv = x_bc[c_base + n].to_f32();
+                        let v = buf[base + n].mul_add(da, dtx * bv);
+                        buf[base + n] = v;
+                        acc = v.mul_add(cv, acc);
+                    }
+                }
+                CpuMamba2SsmState::Fp16(buf) => {
+                    if buf.len() < elems {
+                        return Err(BackendError::InvalidArgs {
+                            kernel: K,
+                            reason: "Fp16 state buffer too small".to_owned(),
+                        });
+                    }
+                    for n in 0..ns {
+                        let bv = x_bc[b_base + n].to_f32();
+                        let cv = x_bc[c_base + n].to_f32();
+                        let v = buf[base + n].to_f32().mul_add(da, dtx * bv);
+                        buf[base + n] = f16::from_f32(v);
+                        acc = v.mul_add(cv, acc);
+                    }
+                }
+                CpuMamba2SsmState::Int8PerRow { data, scales } => {
+                    if data.len() < elems || scales.len() < rows {
+                        return Err(BackendError::InvalidArgs {
+                            kernel: K,
+                            reason: "Int8PerRow state/scale buffer too small".to_owned(),
+                        });
+                    }
+                    let sc_old = scales[row];
+                    let mut amax = 0.0f32;
+                    for n in 0..ns {
+                        let bv = x_bc[b_base + n].to_f32();
+                        let cv = x_bc[c_base + n].to_f32();
+                        let s_old = f32::from(data[base + n]) * sc_old;
+                        let v = s_old.mul_add(da, dtx * bv);
+                        row_tmp[n] = v;
+                        acc = v.mul_add(cv, acc);
+                        amax = amax.max(v.abs());
+                    }
+                    let new_scale = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+                    let inv_scale = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                    scales[row] = new_scale;
+                    for n in 0..ns {
+                        let q = (row_tmp[n] * inv_scale)
+                            .round_ties_even()
+                            .clamp(-127.0, 127.0);
+                        data[base + n] = q as i8;
+                    }
+                }
+            }
+            y_out[row] = d_val.mul_add(x_val, acc);
+        }
     }
     Ok(())
 }

@@ -1,4 +1,4 @@
-//! Packed multi-sequence short prefill (`1 <= B <= 16`) for [`NemotronEngine`] (`clade:RFC-160`).
+//! Packed multi-sequence short prefill (`1 <= B <= 32`) for [`NemotronEngine`] (`clade:RFC-160`).
 //!
 //! Packs `B` independent variable-length prompt slices (`sum(len_i) <= max_chunk`) into a single
 //! contiguous `[T_total, D]` forward pass so all weight-bound projections (`MambaIn/Out`,
@@ -10,12 +10,12 @@
 use tensa_core::{Backend, CommandList, DeviceBuffer};
 use tensa_ops::{
     KvHadamardParams, KvRotQuant4bParams, MAMBA2_MAX_CHUNK_SIZE, Mamba2ConvParams, Mamba2SsmParams,
-    NopeAttnParams, NopeKvAppendParams, kv_rot_4b_group_size,
+    NopeAttnParams, NopeKvAppendParams, kv_rot_4b_group_size, mamba2::SsmStatePrecision,
 };
 
 use crate::{
     batch_decode::MAX_BATCH_DECODE,
-    cache::{AttnLayerCache, NemotronCache},
+    cache::{AttnLayerCache, NemotronCache, SsmStateBuffer},
     config::{AttnSlotIdx, LayerSlot, MambaSlotIdx},
     error::{NemotronError, Result},
     model::{NemotronEngine, SPLIT_KV_MIN_LEN},
@@ -431,10 +431,15 @@ impl<B: Backend> NemotronEngine<B> {
         let h = self.cfg.mamba_num_heads;
         let dh = self.cfg.mamba_head_dim;
         let ns = self.cfg.ssm_state_size;
-        let ssm_batched = if b >= 2 && lens.iter().all(|&l| l <= chunk_q) {
+        let ssm_rows = h * dh;
+        let ssm_elems = ssm_rows * ns;
+        let all_fp32 = caches
+            .iter()
+            .all(|c| c.ssm_precision() == SsmStatePrecision::Fp32);
+        let ssm_batched = if all_fp32 && b >= 2 && lens.iter().all(|&l| l <= chunk_q) {
             let mut ssm_states = Vec::with_capacity(b);
             for cache in caches {
-                ssm_states.push(cache.mamba_slot(slot)?.ssm_state_f32.view());
+                ssm_states.push(cache.mamba_slot(slot)?.ssm_state().data_buf().view());
             }
             let ssm_p_varlen = Mamba2SsmParams {
                 num_tokens: b as u32,
@@ -478,7 +483,7 @@ impl<B: Backend> NemotronEngine<B> {
             let mut wave_tok_cursor = 0usize;
             let mut wave_chunk_cursor = 0usize;
             for ((&off, &len), cache) in offsets.iter().zip(lens.iter()).zip(caches.iter()) {
-                let st_view = cache.mamba_slot(slot)?.ssm_state_f32.view();
+                let ssm_state = cache.mamba_slot(slot)?.ssm_state();
                 if len == 1 {
                     let x_bc_i = self
                         .scratch
@@ -506,19 +511,82 @@ impl<B: Backend> NemotronEngine<B> {
                         dt_min,
                         dt_max,
                     };
-                    self.ops.mamba2.ssm_step_f32(
-                        enc,
-                        x_bc_i,
-                        proj_i,
-                        side.a_log.view(),
-                        side.dt_bias.view(),
-                        side.d_skip.view(),
-                        st_view,
-                        y_i,
-                        ssm_p,
-                    )?;
+                    match ssm_state {
+                        SsmStateBuffer::Fp32(buf) => {
+                            self.ops.mamba2.ssm_step_f32(
+                                enc,
+                                x_bc_i,
+                                proj_i,
+                                side.a_log.view(),
+                                side.dt_bias.view(),
+                                side.d_skip.view(),
+                                buf.view(),
+                                y_i,
+                                ssm_p,
+                            )?;
+                        }
+                        SsmStateBuffer::Fp16(buf) => {
+                            self.ops.mamba2.ssm_step_f16(
+                                enc,
+                                x_bc_i,
+                                proj_i,
+                                side.a_log.view(),
+                                side.dt_bias.view(),
+                                side.d_skip.view(),
+                                buf.view(),
+                                y_i,
+                                ssm_p,
+                            )?;
+                        }
+                        SsmStateBuffer::Int8PerRow { data, scales } => {
+                            self.ops.mamba2.ssm_step_i8(
+                                enc,
+                                x_bc_i,
+                                proj_i,
+                                side.a_log.view(),
+                                side.dt_bias.view(),
+                                side.d_skip.view(),
+                                data.view(),
+                                scales.view(),
+                                y_i,
+                                ssm_p,
+                            )?;
+                        }
+                    }
                     continue;
                 }
+
+                let quantized_ssm = !matches!(ssm_state, SsmStateBuffer::Fp32(_));
+                if quantized_ssm && wave_tok_cursor > 0 {
+                    enc.barrier()?;
+                    wave_tok_cursor = 0;
+                    wave_chunk_cursor = 0;
+                }
+                let st_view = match ssm_state {
+                    SsmStateBuffer::Fp32(buf) => buf.view(),
+                    SsmStateBuffer::Fp16(buf) => {
+                        self.ops.mamba2.ssm_state_f16_to_f32(
+                            enc,
+                            buf.view(),
+                            self.scratch.mamba_ssm_f32_tmp.view(),
+                            ssm_elems,
+                        )?;
+                        enc.barrier()?;
+                        self.scratch.mamba_ssm_f32_tmp.view()
+                    }
+                    SsmStateBuffer::Int8PerRow { data, scales } => {
+                        self.ops.mamba2.ssm_state_i8_to_f32(
+                            enc,
+                            data.view(),
+                            scales.view(),
+                            self.scratch.mamba_ssm_f32_tmp.view(),
+                            ssm_rows,
+                            ns,
+                        )?;
+                        enc.barrier()?;
+                        self.scratch.mamba_ssm_f32_tmp.view()
+                    }
+                };
 
                 let mut win_start = 0usize;
                 while win_start < len {
@@ -589,6 +657,36 @@ impl<B: Backend> NemotronEngine<B> {
                     wave_chunk_cursor += win_chunks;
                     win_start += win_len;
                     if win_start < len {
+                        enc.barrier()?;
+                        wave_tok_cursor = 0;
+                        wave_chunk_cursor = 0;
+                    }
+                }
+
+                match ssm_state {
+                    SsmStateBuffer::Fp32(_) => {}
+                    SsmStateBuffer::Fp16(buf) => {
+                        enc.barrier()?;
+                        self.ops.mamba2.ssm_state_f32_to_f16(
+                            enc,
+                            self.scratch.mamba_ssm_f32_tmp.view(),
+                            buf.view(),
+                            ssm_elems,
+                        )?;
+                        enc.barrier()?;
+                        wave_tok_cursor = 0;
+                        wave_chunk_cursor = 0;
+                    }
+                    SsmStateBuffer::Int8PerRow { data, scales } => {
+                        enc.barrier()?;
+                        self.ops.mamba2.ssm_state_f32_to_i8(
+                            enc,
+                            self.scratch.mamba_ssm_f32_tmp.view(),
+                            data.view(),
+                            scales.view(),
+                            ssm_rows,
+                            ns,
+                        )?;
                         enc.barrier()?;
                         wave_tok_cursor = 0;
                         wave_chunk_cursor = 0;

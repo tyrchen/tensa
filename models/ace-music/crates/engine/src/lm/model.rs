@@ -21,15 +21,17 @@ use crate::{
         gdn_attn::{
             CausalConv1dParams, GdnScanParams, SdpaParams, encode_causal_conv1d_silu_bf16,
             encode_gdn_chunkwise_wy_f32, encode_gdn_recurrent_scan_f32, encode_kv_cache_write_bf16,
-            encode_partial_rope_bf16, encode_sdpa_gqa_gated_bf16, encode_split_q_gate_bf16,
-            gdn_wy_scratch_bytes,
+            encode_kv_cache_write_devpos_bf16, encode_partial_rope_bf16,
+            encode_partial_rope_devpos_bf16, encode_sdpa_gqa_gated_bf16,
+            encode_sdpa_gqa_gated_devlen_bf16, encode_split_q_gate_bf16, gdn_wy_scratch_bytes,
         },
         ops::{
             encode_add_bf16, encode_add_rmsnorm_offset_bf16, encode_bf16_to_f32,
             encode_embed_lookup_bf16, encode_embed_lookup_int4_g32_bf16, encode_linear,
             encode_linear_bf16, encode_linear_int4_g32_slices, encode_loop_ortho_inject_bf16,
-            encode_rmsnorm_gated_bf16, encode_rmsnorm_offset_bf16, encode_scale_rows_bf16_by_f32,
-            encode_scatter_tap_bf16, encode_swiglu_split_bf16,
+            encode_loop_ortho_inject_devpos_bf16, encode_rmsnorm_gated_bf16,
+            encode_rmsnorm_offset_bf16, encode_scale_rows_bf16_by_f32, encode_scatter_tap_bf16,
+            encode_swiglu_split_bf16,
         },
     },
 };
@@ -237,6 +239,8 @@ pub struct LmState {
     visits: Vec<VisitState>,
     arena: ScratchArena,
     tok_buf: MetalBuffer,
+    pos_dev: MetalBuffer,
+    kv_len_dev: MetalBuffer,
     pos: usize,
     max_seq_len: usize,
 }
@@ -293,10 +297,14 @@ impl LmState {
         let arena_bytes = (64 * 1024 * 1024usize).max(wy_bytes.saturating_add(48 * 1024 * 1024));
         let arena = ScratchArena::new(ctx, arena_bytes)?;
         let tok_buf = ctx.alloc_buffer(Self::PREFILL_CHUNK * 4)?;
+        let pos_dev = ctx.alloc_buffer(4)?;
+        let kv_len_dev = ctx.alloc_buffer(4)?;
         Ok(Self {
             visits,
             arena,
             tok_buf,
+            pos_dev,
+            kv_len_dev,
             pos: 0,
             max_seq_len: cfg.max_seq_len,
         })
@@ -1600,6 +1608,10 @@ impl LoopedQwen35Model {
         let kv_total = self.cfg.num_kv_heads * self.cfg.head_dim;
 
         state.tok_buf.write_slice(0, token_ids)?;
+        if seq_len == 1 {
+            state.pos_dev.write_slice(0, &[pos_offset as u32])?;
+            state.kv_len_dev.write_slice(0, &[next_pos as u32])?;
+        }
         let tok_slice = state.tok_buf.subslice(0, seq_len * 4)?;
         let hidden = state.arena.alloc_elems::<bf16>(seq_len * h_dim)?;
         let norm_buf = state.arena.alloc_elems::<bf16>(seq_len * h_dim)?;
@@ -1679,21 +1691,38 @@ impl LoopedQwen35Model {
                         seq_len,
                         h_dim,
                     )?;
-                    let init_slice = self
-                        .loop_boundary
-                        .initial_state
-                        .subslice(pos_offset * h_dim * 2, seq_len * h_dim * 2)?;
-                    encode_loop_ortho_inject_bf16(
-                        &self.ctx,
-                        &batch,
-                        init_slice,
-                        loop_write,
-                        self.loop_boundary.decay_f32.as_slice(),
-                        hidden,
-                        seq_len,
-                        h_dim,
-                        self.loop_boundary.ortho_eps,
-                    )?;
+                    if seq_len == 1 {
+                        // Graph-invariant decode: keep `initial_state` at base offset 0 and read
+                        // `pos_offset` from `state.pos_dev[0]` (zero pointer drift in CUDA Graph).
+                        encode_loop_ortho_inject_devpos_bf16(
+                            &self.ctx,
+                            &batch,
+                            self.loop_boundary.initial_state.as_slice(),
+                            loop_write,
+                            self.loop_boundary.decay_f32.as_slice(),
+                            hidden,
+                            state.pos_dev.as_slice(),
+                            1,
+                            h_dim,
+                            self.loop_boundary.ortho_eps,
+                        )?;
+                    } else {
+                        let init_slice = self
+                            .loop_boundary
+                            .initial_state
+                            .subslice(pos_offset * h_dim * 2, seq_len * h_dim * 2)?;
+                        encode_loop_ortho_inject_bf16(
+                            &self.ctx,
+                            &batch,
+                            init_slice,
+                            loop_write,
+                            self.loop_boundary.decay_f32.as_slice(),
+                            hidden,
+                            seq_len,
+                            h_dim,
+                            self.loop_boundary.ortho_eps,
+                        )?;
+                    }
                 } else {
                     encode_loop_ortho_inject_bf16(
                         &self.ctx,
@@ -1951,71 +1980,136 @@ impl LoopedQwen35Model {
                         self.cfg.rms_norm_eps,
                     )?;
 
-                    encode_partial_rope_bf16(
-                        &self.ctx,
-                        &batch,
-                        q_buf,
-                        seq_len,
-                        self.cfg.num_q_heads,
-                        self.cfg.head_dim,
-                        self.cfg.rotary_dim,
-                        pos_offset,
-                        self.cfg.rope_theta,
-                    )?;
-                    encode_partial_rope_bf16(
-                        &self.ctx,
-                        &batch,
-                        k_buf,
-                        seq_len,
-                        self.cfg.num_kv_heads,
-                        self.cfg.head_dim,
-                        self.cfg.rotary_dim,
-                        pos_offset,
-                        self.cfg.rope_theta,
-                    )?;
-
-                    encode_kv_cache_write_bf16(
-                        &self.ctx,
-                        &batch,
-                        k_buf,
-                        k_cache.as_slice(),
-                        seq_len,
-                        kv_total,
-                        pos_offset,
-                        self.cfg.max_seq_len,
-                    )?;
-                    encode_kv_cache_write_bf16(
-                        &self.ctx,
-                        &batch,
-                        v_buf,
-                        v_cache.as_slice(),
-                        seq_len,
-                        kv_total,
-                        pos_offset,
-                        self.cfg.max_seq_len,
-                    )?;
-
                     #[allow(clippy::cast_precision_loss)]
                     let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
-                    encode_sdpa_gqa_gated_bf16(
-                        &self.ctx,
-                        &batch,
-                        q_buf,
-                        k_cache.as_slice(),
-                        v_cache.as_slice(),
-                        Some(gate_buf),
-                        attn_out,
-                        SdpaParams {
-                            l_q: seq_len,
-                            l_k: next_pos,
-                            num_q_heads: self.cfg.num_q_heads,
-                            num_kv_heads: self.cfg.num_kv_heads,
-                            head_dim: self.cfg.head_dim,
+                    if seq_len == 1 {
+                        // Graph-invariant single-token decode: read `pos_offset` and `kv_len` from
+                        // device scratch buffers so CUDA Graph replay needs ZERO kernel param
+                        // updates across every token.
+                        encode_partial_rope_devpos_bf16(
+                            &self.ctx,
+                            &batch,
+                            q_buf,
+                            state.pos_dev.as_slice(),
+                            1,
+                            self.cfg.num_q_heads,
+                            self.cfg.head_dim,
+                            self.cfg.rotary_dim,
+                            self.cfg.rope_theta,
+                        )?;
+                        encode_partial_rope_devpos_bf16(
+                            &self.ctx,
+                            &batch,
+                            k_buf,
+                            state.pos_dev.as_slice(),
+                            1,
+                            self.cfg.num_kv_heads,
+                            self.cfg.head_dim,
+                            self.cfg.rotary_dim,
+                            self.cfg.rope_theta,
+                        )?;
+                        encode_kv_cache_write_devpos_bf16(
+                            &self.ctx,
+                            &batch,
+                            k_buf,
+                            k_cache.as_slice(),
+                            state.pos_dev.as_slice(),
+                            1,
+                            kv_total,
+                            self.cfg.max_seq_len,
+                        )?;
+                        encode_kv_cache_write_devpos_bf16(
+                            &self.ctx,
+                            &batch,
+                            v_buf,
+                            v_cache.as_slice(),
+                            state.pos_dev.as_slice(),
+                            1,
+                            kv_total,
+                            self.cfg.max_seq_len,
+                        )?;
+                        encode_sdpa_gqa_gated_devlen_bf16(
+                            &self.ctx,
+                            &batch,
+                            q_buf,
+                            k_cache.as_slice(),
+                            v_cache.as_slice(),
+                            Some(gate_buf),
+                            attn_out,
+                            state.kv_len_dev.as_slice(),
+                            state.pos_dev.as_slice(),
+                            1,
+                            self.cfg.num_q_heads,
+                            self.cfg.num_kv_heads,
+                            self.cfg.head_dim,
                             scale,
-                            is_causal: true,
-                            q_offset: pos_offset,
-                        },
-                    )?;
+                            true,
+                        )?;
+                    } else {
+                        encode_partial_rope_bf16(
+                            &self.ctx,
+                            &batch,
+                            q_buf,
+                            seq_len,
+                            self.cfg.num_q_heads,
+                            self.cfg.head_dim,
+                            self.cfg.rotary_dim,
+                            pos_offset,
+                            self.cfg.rope_theta,
+                        )?;
+                        encode_partial_rope_bf16(
+                            &self.ctx,
+                            &batch,
+                            k_buf,
+                            seq_len,
+                            self.cfg.num_kv_heads,
+                            self.cfg.head_dim,
+                            self.cfg.rotary_dim,
+                            pos_offset,
+                            self.cfg.rope_theta,
+                        )?;
+
+                        encode_kv_cache_write_bf16(
+                            &self.ctx,
+                            &batch,
+                            k_buf,
+                            k_cache.as_slice(),
+                            seq_len,
+                            kv_total,
+                            pos_offset,
+                            self.cfg.max_seq_len,
+                        )?;
+                        encode_kv_cache_write_bf16(
+                            &self.ctx,
+                            &batch,
+                            v_buf,
+                            v_cache.as_slice(),
+                            seq_len,
+                            kv_total,
+                            pos_offset,
+                            self.cfg.max_seq_len,
+                        )?;
+
+                        encode_sdpa_gqa_gated_bf16(
+                            &self.ctx,
+                            &batch,
+                            q_buf,
+                            k_cache.as_slice(),
+                            v_cache.as_slice(),
+                            Some(gate_buf),
+                            attn_out,
+                            SdpaParams {
+                                l_q: seq_len,
+                                l_k: next_pos,
+                                num_q_heads: self.cfg.num_q_heads,
+                                num_kv_heads: self.cfg.num_kv_heads,
+                                head_dim: self.cfg.head_dim,
+                                scale,
+                                is_causal: true,
+                                q_offset: pos_offset,
+                            },
+                        )?;
+                    }
 
                     encode_linear(&self.ctx, &batch, attn_out, &a.o_proj, mixer_out, seq_len)?;
 

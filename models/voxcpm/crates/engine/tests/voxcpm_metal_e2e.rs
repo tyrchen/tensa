@@ -2482,3 +2482,122 @@ fn e2e_bounds_alignment_and_param_error_rejection() -> TestResult {
     batch.commit_and_wait()?;
     Ok(())
 }
+
+#[test]
+fn e2e_devpos_devlen_sdpa_and_copy_bf16_16step_parity() -> TestResult {
+    let ctx = Arc::new(MetalContext::new()?);
+    let ops = MetalOps::new(Arc::clone(&ctx))?;
+
+    let (num_heads, num_kv_heads, head_dim) = (4usize, 2usize, 64usize);
+    let q_dim = num_heads * head_dim;
+    let kv_dim = num_kv_heads * head_dim;
+    let qkv_dim = q_dim + 2 * kv_dim;
+    let max_seq = 32usize;
+    let scale = 1.0_f32 / (head_dim as f32).sqrt();
+
+    let cos_vals: Vec<f32> = (0..max_seq * head_dim)
+        .map(|i| ((i as f32) * 0.017).cos())
+        .collect();
+    let sin_vals: Vec<f32> = (0..max_seq * head_dim)
+        .map(|i| ((i as f32) * 0.017).sin())
+        .collect();
+    let cos_buf = ctx.buffer_from_slice(&cos_vals)?;
+    let sin_buf = ctx.buffer_from_slice(&sin_vals)?;
+
+    let k_ref = ctx.alloc_buffer(max_seq * kv_dim * 2)?;
+    let v_ref = ctx.alloc_buffer(max_seq * kv_dim * 2)?;
+    let q_ref = ctx.alloc_buffer(q_dim * 2)?;
+    let out_ref = ctx.alloc_buffer(q_dim * 2)?;
+
+    let k_dev = ctx.alloc_buffer(max_seq * kv_dim * 2)?;
+    let v_dev = ctx.alloc_buffer(max_seq * kv_dim * 2)?;
+    let q_dev = ctx.alloc_buffer(q_dim * 2)?;
+    let out_dev = ctx.alloc_buffer(q_dim * 2)?;
+    let out_copied = ctx.alloc_buffer(q_dim * 2)?;
+    let mut pos_dev = ctx.alloc_buffer(4)?;
+    let mut kv_len_dev = ctx.alloc_buffer(4)?;
+
+    for step in 0..16usize {
+        let qkv_b = to_bf16(&det_f32(qkv_dim, 0.5, 8100 + step as u64));
+        let qkv_buf = ctx.buffer_from_slice(&qkv_b)?;
+        pos_dev.write_slice(0, &[step as u32])?;
+        kv_len_dev.write_slice(0, &[(step + 1) as u32])?;
+
+        let batch = ctx.begin_batch()?;
+        ops.split_qkv_rope_bf16(
+            &batch,
+            qkv_buf.as_slice(),
+            q_ref.as_slice(),
+            k_ref.as_slice(),
+            v_ref.as_slice(),
+            Some((&cos_buf, &sin_buf, step)),
+            1,
+            1,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            step,
+        )?;
+        ops.sdpa_causal_gqa_bf16(
+            &batch,
+            q_ref.as_slice(),
+            &k_ref,
+            &v_ref,
+            out_ref.as_slice(),
+            1,
+            step + 1,
+            step,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            scale,
+        )?;
+        ops.split_qkv_rope_devpos_bf16(
+            &batch,
+            qkv_buf.as_slice(),
+            q_dev.as_slice(),
+            k_dev.as_slice(),
+            v_dev.as_slice(),
+            Some((&cos_buf, &sin_buf)),
+            &pos_dev,
+            1,
+            1,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+        )?;
+        ops.sdpa_causal_gqa_devlen_bf16(
+            &batch,
+            q_dev.as_slice(),
+            &k_dev,
+            &v_dev,
+            out_dev.as_slice(),
+            &kv_len_dev,
+            &pos_dev,
+            1,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            scale,
+        )?;
+        ops.copy_bf16(&batch, out_dev.as_slice(), out_copied.as_slice(), q_dim)?;
+        batch.commit_and_wait()?;
+
+        let got_ref: Vec<bf16> = out_ref.read_vec(0, q_dim)?;
+        let got_dev: Vec<bf16> = out_dev.read_vec(0, q_dim)?;
+        let got_cpy: Vec<bf16> = out_copied.read_vec(0, q_dim)?;
+        assert_eq!(
+            got_cpy, got_dev,
+            "copy_bf16 must be bit-exact at step {step}"
+        );
+        for (i, (a, b)) in got_ref.iter().zip(got_dev.iter()).enumerate() {
+            assert!(
+                (a.to_f32() - b.to_f32()).abs() < 1e-3,
+                "step {step} idx {i}: scalar={} vs devpos={}",
+                a.to_f32(),
+                b.to_f32()
+            );
+        }
+    }
+    Ok(())
+}

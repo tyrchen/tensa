@@ -46,6 +46,28 @@ pub struct Add3RmsNormParams {
     pub has_shared: u32,
 }
 
+/// Uniform parameters for fused post-MoE `routed_down + shared_down + residual_add`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoeDownSharedAddParams {
+    /// Number of tokens `T`.
+    pub num_tokens: u32,
+    /// Active routed experts per token `K`.
+    pub top_k: u32,
+    /// Model hidden width `D`.
+    pub hidden_dim: u32,
+    /// Routed expert intermediate width `I`.
+    pub inter_dim: u32,
+    /// Total routed experts `E`.
+    pub num_experts: u32,
+    /// Routed MLX quantization group size (`32 | 64 | 128`; ignored for BF16).
+    pub group_size: u32,
+    /// Shared expert intermediate width (`0` when no shared expert is present).
+    pub shared_inter_dim: u32,
+    /// Shared expert quantization group size (`32 | 64 | 128`; ignored for BF16).
+    pub shared_group_size: u32,
+}
+
 /// Uniform parameters for `nvfp4_quant_rows_bf16`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +209,8 @@ pub struct SharedRelu2MoeOps<B: Backend> {
     mlx_down_grouped_nax_4b: Option<B::Kernel>,
     mlx_up_relu2_8b: B::Kernel,
     mlx_down_combine_8b: B::Kernel,
+    mlx_down_shared_add_4b: Option<B::Kernel>,
+    bf16_down_shared_add: Option<B::Kernel>,
     build_tiles: B::Kernel,
     nvfp4_down_grouped: B::Kernel,
     reduce_pairs: B::Kernel,
@@ -299,6 +323,8 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
             mlx_down_grouped_nax_4b: lib.kernel("mlx_moe_down_grouped_nax_4b_f32").ok(),
             mlx_up_relu2_8b: lib.kernel("mlx_moe_up_relu2_8b_bf16")?,
             mlx_down_combine_8b: lib.kernel("mlx_moe_down_combine_8b_f32")?,
+            mlx_down_shared_add_4b: lib.kernel("mlx_moe_down_shared_add_4b_bf16").ok(),
+            bf16_down_shared_add: lib.kernel("bf16_moe_down_shared_add_bf16").ok(),
             build_tiles: lib.kernel("nvfp_moe_build_tiles_u32")?,
             nvfp4_down_grouped: lib.kernel("nvfp4_moe_down_grouped_f32")?,
             reduce_pairs: lib.kernel("nvfp_moe_reduce_pairs_f32")?,
@@ -661,6 +687,64 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
         enc.dispatch_threadgroups((inter.div_ceil(4), pairs, 1), (128, 1, 1))?;
         enc.barrier()?;
 
+        enc.set_kernel(&self.bf16_down_combine)?;
+        enc.set_buffer(0, inter_bf16)?;
+        enc.set_buffer(1, w2_bf16)?;
+        enc.set_buffer(2, topk_idx_u32)?;
+        enc.set_buffer(3, topk_w_f32)?;
+        enc.set_buffer(4, out_f32)?;
+        enc.set_bytes(5, &p)?;
+        enc.dispatch_threadgroups((d.div_ceil(4), t, 1), (128, 1, 1))
+    }
+
+    /// Encodes BF16 routed `up + ReLU²` stage (`x_bf16 [T, D] -> inter_bf16 [T*K, I]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bf16_moe_up_relu2_bf16(
+        &self,
+        enc: &mut B::Batch,
+        x_bf16: B::View<'_>,
+        w1_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        inter_bf16: B::View<'_>,
+        p: Relu2MoeParams,
+    ) -> Result<()> {
+        const K: &str = "SharedRelu2MoeOps::bf16_moe_up_relu2_bf16";
+        validate_moe_basic(K, &p)?;
+        let pairs = (p.num_tokens as usize) * (p.top_k as usize);
+        let inter = p.inter_dim as usize;
+        enc.set_kernel(&self.bf16_up_relu2)?;
+        enc.set_buffer(0, x_bf16)?;
+        enc.set_buffer(1, w1_bf16)?;
+        enc.set_buffer(2, topk_idx_u32)?;
+        enc.set_buffer(3, inter_bf16)?;
+        enc.set_bytes(4, &p)?;
+        enc.dispatch_threadgroups((inter.div_ceil(4), pairs, 1), (128, 1, 1))
+    }
+
+    /// Encodes BF16 routed `down + combine` stage (`inter_bf16 [T*K, I] -> out_f32 [T, D]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bf16_moe_down_combine_f32(
+        &self,
+        enc: &mut B::Batch,
+        inter_bf16: B::View<'_>,
+        w2_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        out_f32: B::View<'_>,
+        p: Relu2MoeParams,
+    ) -> Result<()> {
+        const K: &str = "SharedRelu2MoeOps::bf16_moe_down_combine_f32";
+        validate_moe_basic(K, &p)?;
+        let d = p.hidden_dim as usize;
+        let t = p.num_tokens as usize;
         enc.set_kernel(&self.bf16_down_combine)?;
         enc.set_buffer(0, inter_bf16)?;
         enc.set_buffer(1, w2_bf16)?;
@@ -2410,6 +2494,146 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
         enc.set_buffer(6, out_f32)?;
         enc.set_bytes(7, &p)?;
         enc.dispatch_threadgroups((d.div_ceil(rows_per_tg), t, 1), (128, 1, 1))
+    }
+
+    /// Encodes fused post-MoE `routed_down + shared_down + residual_add` for MLX 4-bit weights,
+    /// updating `hidden_bf16` in place without materializing intermediate `out_f32` or
+    /// `shared_out_bf16`. Returns `Ok(true)` when dispatched, or `Ok(false)` if unavailable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_mlx_moe_down_shared_add_4b_bf16(
+        &self,
+        enc: &mut B::Batch,
+        inter_bf16: B::View<'_>,
+        w2_q: B::View<'_>,
+        s2_bf16: B::View<'_>,
+        z2_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        shared_inter_bf16: B::View<'_>,
+        sh_w2_q: B::View<'_>,
+        sh_s2_bf16: B::View<'_>,
+        sh_z2_bf16: B::View<'_>,
+        hidden_bf16: B::View<'_>,
+        p: MoeDownSharedAddParams,
+    ) -> Result<bool> {
+        const K: &str = "SharedRelu2MoeOps::try_mlx_moe_down_shared_add_4b_bf16";
+        let Some(ref kern) = self.mlx_down_shared_add_4b else {
+            return Ok(false);
+        };
+        if p.num_tokens == 0
+            || p.top_k == 0
+            || p.hidden_dim == 0
+            || p.inter_dim == 0
+            || p.num_experts == 0
+            || p.top_k > p.num_experts
+            || !matches!(p.group_size, 32 | 64 | 128)
+            || !p.inter_dim.is_multiple_of(p.group_size)
+            || !p.inter_dim.is_multiple_of(8)
+        {
+            return Ok(false);
+        }
+        if p.shared_inter_dim > 0
+            && (!matches!(p.shared_group_size, 32 | 64 | 128)
+                || !p.shared_inter_dim.is_multiple_of(p.shared_group_size)
+                || !p.shared_inter_dim.is_multiple_of(8))
+        {
+            return Ok(false);
+        }
+        let t = p.num_tokens as usize;
+        let d = p.hidden_dim as usize;
+        let pairs = t * (p.top_k as usize);
+        check_len(
+            K,
+            "inter",
+            inter_bf16.len_bytes(),
+            checked_bytes(K, &[pairs, p.inter_dim as usize], 2)?,
+        )?;
+        check_len(
+            K,
+            "hidden",
+            hidden_bf16.len_bytes(),
+            checked_bytes(K, &[t, d], 2)?,
+        )?;
+        enc.set_kernel(kern)?;
+        enc.set_buffer(0, inter_bf16)?;
+        enc.set_buffer(1, w2_q)?;
+        enc.set_buffer(2, s2_bf16)?;
+        enc.set_buffer(3, z2_bf16)?;
+        enc.set_buffer(4, topk_idx_u32)?;
+        enc.set_buffer(5, topk_w_f32)?;
+        enc.set_buffer(6, shared_inter_bf16)?;
+        enc.set_buffer(7, sh_w2_q)?;
+        enc.set_buffer(8, sh_s2_bf16)?;
+        enc.set_buffer(9, sh_z2_bf16)?;
+        enc.set_buffer(10, hidden_bf16)?;
+        enc.set_bytes(11, &p)?;
+        enc.dispatch_threadgroups((d.div_ceil(8), t, 1), (128, 1, 1))?;
+        Ok(true)
+    }
+
+    /// Encodes fused post-MoE `routed_down + shared_down + residual_add` for dense BF16 weights,
+    /// updating `hidden_bf16` in place without materializing intermediate `out_f32` or
+    /// `shared_out_bf16`. Returns `Ok(true)` when dispatched, or `Ok(false)` if unavailable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_bf16_moe_down_shared_add_bf16(
+        &self,
+        enc: &mut B::Batch,
+        inter_bf16: B::View<'_>,
+        w2_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        shared_inter_bf16: B::View<'_>,
+        sh_w2_bf16: B::View<'_>,
+        hidden_bf16: B::View<'_>,
+        p: MoeDownSharedAddParams,
+    ) -> Result<bool> {
+        const K: &str = "SharedRelu2MoeOps::try_bf16_moe_down_shared_add_bf16";
+        let Some(ref kern) = self.bf16_down_shared_add else {
+            return Ok(false);
+        };
+        if p.num_tokens == 0
+            || p.top_k == 0
+            || p.hidden_dim == 0
+            || p.inter_dim == 0
+            || p.num_experts == 0
+            || p.top_k > p.num_experts
+        {
+            return Ok(false);
+        }
+        let t = p.num_tokens as usize;
+        let d = p.hidden_dim as usize;
+        let pairs = t * (p.top_k as usize);
+        check_len(
+            K,
+            "inter",
+            inter_bf16.len_bytes(),
+            checked_bytes(K, &[pairs, p.inter_dim as usize], 2)?,
+        )?;
+        check_len(
+            K,
+            "hidden",
+            hidden_bf16.len_bytes(),
+            checked_bytes(K, &[t, d], 2)?,
+        )?;
+        enc.set_kernel(kern)?;
+        enc.set_buffer(0, inter_bf16)?;
+        enc.set_buffer(1, w2_bf16)?;
+        enc.set_buffer(2, topk_idx_u32)?;
+        enc.set_buffer(3, topk_w_f32)?;
+        enc.set_buffer(4, shared_inter_bf16)?;
+        enc.set_buffer(5, sh_w2_bf16)?;
+        enc.set_buffer(6, hidden_bf16)?;
+        enc.set_bytes(7, &p)?;
+        enc.dispatch_threadgroups((d.div_ceil(4), t, 1), (128, 1, 1))?;
+        Ok(true)
     }
 }
 

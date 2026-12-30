@@ -1395,11 +1395,11 @@ TENSA_KERNEL_BOUNDS(128, 1) mamba2_ssd_chunk_output_tc_f32(
 #endif
 }
 
-struct Mamba2PtrTable16 {
-    ulong ptrs[16];
+struct Mamba2PtrTable32 {
+    ulong ptrs[32];
 };
 
-// Pointer-table batched causal Conv1d + SiLU + state shift for `1 <= B <= 16` decode slots
+// Pointer-table batched causal Conv1d + SiLU + state shift for `1 <= B <= 32` decode slots
 // (`p.num_tokens == B`). Eliminates `B` per-slot kernel launches per Mamba-2 layer.
 // Grid: (ceil(conv_dim / 64), B, 1), Block: (64, 1, 1).
 TENSA_KERNEL mamba2_conv1d_silu_batched_bf16(
@@ -1409,16 +1409,16 @@ TENSA_KERNEL mamba2_conv1d_silu_batched_bf16(
     const bf16_t* ConvB,
     bf16_t* XbcOut,
     Mamba2ConvParams p,
-    Mamba2PtrTable16 prev_ptrs,
-    Mamba2PtrTable16 new_ptrs
+    Mamba2PtrTable32 prev_ptrs,
+    Mamba2PtrTable32 new_ptrs
 ) {
     uint3 gid = thread_position_in_grid();
     uint ch = gid.x;
     uint bi = gid.y;
-    if (ch >= p.conv_dim || bi >= p.num_tokens || bi >= 16u) return;
+    if (ch >= p.conv_dim || bi >= p.num_tokens || bi >= 32u) return;
 
-    const bf16_t* PrevConvState = reinterpret_cast<const bf16_t*>(tensa_select_u64_16(prev_ptrs.ptrs, bi));
-    bf16_t* NewConvState = reinterpret_cast<bf16_t*>(tensa_select_u64_16(new_ptrs.ptrs, bi));
+    const bf16_t* PrevConvState = reinterpret_cast<const bf16_t*>(tensa_select_u64_32(prev_ptrs.ptrs, bi));
+    bf16_t* NewConvState = reinterpret_cast<bf16_t*>(tensa_select_u64_32(new_ptrs.ptrs, bi));
     uint keep = p.conv_k - 1u;
     const bf16_t* cw = ConvW + static_cast<ulong>(ch) * p.conv_k;
     float acc = (p.has_bias != 0u) ? bf16_to_f32(__ldg(ConvB + ch)) : 0.0f;
@@ -1438,7 +1438,7 @@ TENSA_KERNEL mamba2_conv1d_silu_batched_bf16(
     }
 }
 
-// Pointer-table batched single-token selective SSM recurrence for `1 <= B <= 16` decode slots
+// Pointer-table batched single-token selective SSM recurrence for `1 <= B <= 32` decode slots
 // (`p.num_tokens == B`). Launches one unified `(num_heads, ceil(d_head / 4), B)` grid instead
 // of `B` separate kernels per Mamba-2 layer.
 TENSA_KERNEL mamba2_ssm_step_batched_f32(
@@ -1450,18 +1450,18 @@ TENSA_KERNEL mamba2_ssm_step_batched_f32(
     const float* DSkip,
     float* YOutAll,
     Mamba2SsmParams p,
-    Mamba2PtrTable16 state_ptrs
+    Mamba2PtrTable32 state_ptrs
 ) {
     uint3 tgid = threadgroup_position_in_grid();
     uint lane = threadIdx.x & 31u;
     uint h = tgid.x;
     uint p0 = tgid.y * 4u;
     uint bi = tgid.z;
-    if (h >= p.num_heads || p0 >= p.d_head || bi >= p.num_tokens || bi >= 16u) return;
+    if (h >= p.num_heads || p0 >= p.d_head || bi >= p.num_tokens || bi >= 32u) return;
 
     const bf16_t* Xbc = XbcAll + static_cast<ulong>(bi) * p.conv_dim;
     const bf16_t* ProjIn = ProjInAll + static_cast<ulong>(bi) * p.in_stride;
-    float* SsmState = reinterpret_cast<float*>(tensa_select_u64_16(state_ptrs.ptrs, bi));
+    float* SsmState = reinterpret_cast<float*>(tensa_select_u64_32(state_ptrs.ptrs, bi));
     float* YOut = YOutAll + static_cast<ulong>(bi) * (p.num_heads * p.d_head);
 
     uint p_cnt = (p.d_head - p0 < 4u) ? (p.d_head - p0) : 4u;
@@ -1550,12 +1550,12 @@ TENSA_KERNEL mamba2_ssm_step_batched_f32(
     }
 }
 
-struct Mamba2VarlenTable16 {
-    uint offsets[16];
-    uint lens[16];
+struct Mamba2VarlenTable32 {
+    uint offsets[32];
+    uint lens[32];
 };
 
-// Pointer-table batched variable-length causal Conv1d + SiLU + state update for `1 <= B <= 16`
+// Pointer-table batched variable-length causal Conv1d + SiLU + state update for `1 <= B <= 32`
 // packed short-prefill sequences (`p.num_tokens == B`). Eliminates `B` serial kernel launches
 // per Mamba-2 layer while holding Conv1d taps and weights in registers.
 // Grid: (ceil(conv_dim / 64), B, 1), Block: (64, 1, 1).
@@ -1566,21 +1566,21 @@ TENSA_KERNEL_BOUNDS(64, 4) mamba2_conv1d_silu_varlen_batched_bf16(
     const bf16_t* ConvB,
     bf16_t* XbcOut,
     Mamba2ConvParams p,
-    Mamba2VarlenTable16 vt,
-    Mamba2PtrTable16 prev_ptrs,
-    Mamba2PtrTable16 new_ptrs
+    Mamba2VarlenTable32 vt,
+    Mamba2PtrTable32 prev_ptrs,
+    Mamba2PtrTable32 new_ptrs
 ) {
     uint3 gid = thread_position_in_grid();
     uint ch = gid.x;
     uint bi = gid.y;
-    if (ch >= p.conv_dim || bi >= p.num_tokens || bi >= 16u) return;
+    if (ch >= p.conv_dim || bi >= p.num_tokens || bi >= 32u) return;
 
-    const uint off = tensa_select_u32_16(vt.offsets, bi);
-    const uint len = tensa_select_u32_16(vt.lens, bi);
+    const uint off = tensa_select_u32_32(vt.offsets, bi);
+    const uint len = tensa_select_u32_32(vt.lens, bi);
     if (len == 0u) return;
 
-    const bf16_t* PrevConvState = reinterpret_cast<const bf16_t*>(tensa_select_u64_16(prev_ptrs.ptrs, bi));
-    bf16_t* NewConvState = reinterpret_cast<bf16_t*>(tensa_select_u64_16(new_ptrs.ptrs, bi));
+    const bf16_t* PrevConvState = reinterpret_cast<const bf16_t*>(tensa_select_u64_32(prev_ptrs.ptrs, bi));
+    bf16_t* NewConvState = reinterpret_cast<bf16_t*>(tensa_select_u64_32(new_ptrs.ptrs, bi));
     const uint keep = p.conv_k - 1u;
     const bf16_t* cw = ConvW + static_cast<ulong>(ch) * p.conv_k;
     const float bias = (p.has_bias != 0u) ? bf16_to_f32(__ldg(ConvB + ch)) : 0.0f;
@@ -1631,7 +1631,7 @@ TENSA_KERNEL_BOUNDS(64, 4) mamba2_conv1d_silu_varlen_batched_bf16(
     }
 }
 
-// Pointer-table batched variable-length selective SSM recurrence for `1 <= B <= 16` packed
+// Pointer-table batched variable-length selective SSM recurrence for `1 <= B <= 32` packed
 // short-prefill sequences (`p.num_tokens == B`). Holds `ssm_state[h, p0..p0+4, 0..128]` in
 // registers across all `lens[bi]` tokens — 1x HBM read + 1x HBM write per sequence, replacing
 // `4 * B` serial SSD launches per layer with ONE unified `(num_heads, ceil(d_head / 4), B)` grid.
@@ -1644,21 +1644,21 @@ TENSA_KERNEL_BOUNDS(32, 4) mamba2_ssm_varlen_batched_f32(
     const float* DSkip,
     float* YOutAll,
     Mamba2SsmParams p,
-    Mamba2VarlenTable16 vt,
-    Mamba2PtrTable16 state_ptrs
+    Mamba2VarlenTable32 vt,
+    Mamba2PtrTable32 state_ptrs
 ) {
     uint3 tgid = threadgroup_position_in_grid();
     uint lane = threadIdx.x & 31u;
     uint h = tgid.x;
     uint p0 = tgid.y * 4u;
     uint bi = tgid.z;
-    if (h >= p.num_heads || p0 >= p.d_head || bi >= p.num_tokens || bi >= 16u) return;
+    if (h >= p.num_heads || p0 >= p.d_head || bi >= p.num_tokens || bi >= 32u) return;
 
-    const uint off = tensa_select_u32_16(vt.offsets, bi);
-    const uint len = tensa_select_u32_16(vt.lens, bi);
+    const uint off = tensa_select_u32_32(vt.offsets, bi);
+    const uint len = tensa_select_u32_32(vt.lens, bi);
     if (len == 0u) return;
 
-    float* SsmState = reinterpret_cast<float*>(tensa_select_u64_16(state_ptrs.ptrs, bi));
+    float* SsmState = reinterpret_cast<float*>(tensa_select_u64_32(state_ptrs.ptrs, bi));
     const uint p_cnt = (p.d_head - p0 < 4u) ? (p.d_head - p0) : 4u;
     const uint d_inner = p.num_heads * p.d_head;
     const uint g = h / (p.num_heads / p.n_groups);
@@ -1784,5 +1784,435 @@ TENSA_KERNEL_BOUNDS(32, 4) mamba2_ssm_varlen_batched_f32(
             if (p_cnt > 2u) YOut[x_base + 2u] = fmaf(d_val, x2, y2);
             if (p_cnt > 3u) YOut[x_base + 3u] = fmaf(d_val, x3, y3);
         }
+    }
+}
+
+// ============================================================================
+// Single-Token In-Place Causal Conv1d + SiLU + Shift (`T == 1`)
+// Eliminates B=1 conv_state double-buffer ping-pong (`swap_conv`) so B=1
+// CUDA Graph replay uses ONE invariant graph with zero buffer pointer toggles.
+// ============================================================================
+TENSA_KERNEL mamba2_conv1d_silu_step_inplace_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* ProjIn,
+    bf16_t* ConvState,
+    const bf16_t* ConvW,
+    const bf16_t* ConvB,
+    bf16_t* XbcOut,
+    Mamba2ConvParams p
+) {
+    uint3 gid = thread_position_in_grid();
+    uint ch = gid.x;
+    if (ch >= p.conv_dim || p.conv_k == 0u) return;
+
+    uint keep = p.conv_k - 1u;
+    const bf16_t* cw = ConvW + static_cast<ulong>(ch) * p.conv_k;
+    float acc = (p.has_bias != 0u) ? bf16_to_f32(__ldg(ConvB + ch)) : 0.0f;
+
+    bf16_t cur_in = __ldg(ProjIn + p.conv_off + ch);
+    for (uint tap = 0u; tap < keep; ++tap) {
+        bf16_t prev_v = ConvState[static_cast<ulong>(tap) * p.conv_dim + ch];
+        acc = fmaf(bf16_to_f32(prev_v), bf16_to_f32(__ldg(cw + tap)), acc);
+        if (tap > 0u) {
+            ConvState[static_cast<ulong>(tap - 1u) * p.conv_dim + ch] = prev_v;
+        }
+    }
+    acc = fmaf(bf16_to_f32(cur_in), bf16_to_f32(__ldg(cw + keep)), acc);
+    XbcOut[ch] = f32_to_bf16(mamba2_silu_f32(acc));
+    if (keep > 0u) {
+        ConvState[static_cast<ulong>(keep - 1u) * p.conv_dim + ch] = cur_in;
+    }
+}
+
+__device__ __forceinline__ signed char mamba2_quant_i8_elem(float v, float inv_scale) {
+    float q = mamba2_clamp_f32(rintf(v * inv_scale), -127.0f, 127.0f);
+    return static_cast<signed char>(static_cast<int>(q));
+}
+
+__device__ __forceinline__ void mamba2_ssm_step_f16_core(
+    const bf16_t* Xbc,
+    const bf16_t* ProjIn,
+    const float* ALog,
+    const float* DtBias,
+    const float* DSkip,
+    ushort* SsmState,
+    float* YOut,
+    Mamba2SsmParams p,
+    uint h,
+    uint p0,
+    uint lane
+) {
+    uint p_cnt = (p.d_head - p0 < 4u) ? (p.d_head - p0) : 4u;
+    uint d_inner = p.num_heads * p.d_head;
+    uint g = h / (p.num_heads / p.n_groups);
+
+    float dt_raw = bf16_to_f32(__ldg(ProjIn + p.dt_off + h));
+    float dt = mamba2_clamp_f32(mamba2_softplus_f32(dt_raw + __ldg(DtBias + h)), p.dt_min, p.dt_max);
+    float da = expf(dt * (-expf(__ldg(ALog + h))));
+    float d_val = __ldg(DSkip + h);
+
+    uint x_base = h * p.d_head + p0;
+    float x0 = bf16_to_f32(__ldg(Xbc + x_base));
+    float x1 = (p_cnt > 1u) ? bf16_to_f32(__ldg(Xbc + x_base + 1u)) : 0.0f;
+    float x2 = (p_cnt > 2u) ? bf16_to_f32(__ldg(Xbc + x_base + 2u)) : 0.0f;
+    float x3 = (p_cnt > 3u) ? bf16_to_f32(__ldg(Xbc + x_base + 3u)) : 0.0f;
+    float dtx0 = dt * x0;
+    float dtx1 = dt * x1;
+    float dtx2 = dt * x2;
+    float dtx3 = dt * x3;
+
+    uint b_base = d_inner + g * p.n_state;
+    uint c_base = d_inner + (p.n_groups + g) * p.n_state;
+    ushort* st0 = SsmState + (static_cast<ulong>(h) * p.d_head + p0) * p.n_state;
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    if (p.n_state == 128u) {
+        const uint2 bv2 = __ldg(reinterpret_cast<const uint2*>(Xbc + b_base) + lane);
+        const uint2 cv2 = __ldg(reinterpret_cast<const uint2*>(Xbc + c_base) + lane);
+        const float4 b4 = make_float4(
+            bf16_to_f32(bv2.x & 0xFFFFu), bf16_to_f32(bv2.x >> 16),
+            bf16_to_f32(bv2.y & 0xFFFFu), bf16_to_f32(bv2.y >> 16)
+        );
+        const float4 c4 = make_float4(
+            bf16_to_f32(cv2.x & 0xFFFFu), bf16_to_f32(cv2.x >> 16),
+            bf16_to_f32(cv2.y & 0xFFFFu), bf16_to_f32(cv2.y >> 16)
+        );
+        uint2* st2 = reinterpret_cast<uint2*>(st0);
+        auto step_row = [&](uint row_idx, float dtx, float& acc) {
+            uint2 raw = st2[row_idx * 32u + lane];
+            float s0 = fmaf(f16_to_f32(static_cast<ushort>(raw.x & 0xFFFFu)), da, dtx * b4.x);
+            float s1 = fmaf(f16_to_f32(static_cast<ushort>(raw.x >> 16)),      da, dtx * b4.y);
+            float s2 = fmaf(f16_to_f32(static_cast<ushort>(raw.y & 0xFFFFu)), da, dtx * b4.z);
+            float s3 = fmaf(f16_to_f32(static_cast<ushort>(raw.y >> 16)),      da, dtx * b4.w);
+            uint lo = static_cast<uint>(f32_to_f16(s0)) | (static_cast<uint>(f32_to_f16(s1)) << 16);
+            uint hi = static_cast<uint>(f32_to_f16(s2)) | (static_cast<uint>(f32_to_f16(s3)) << 16);
+            st2[row_idx * 32u + lane] = make_uint2(lo, hi);
+            acc = fmaf(s0, c4.x, fmaf(s1, c4.y, fmaf(s2, c4.z, fmaf(s3, c4.w, acc))));
+        };
+        step_row(0u, dtx0, acc0);
+        if (p_cnt > 1u) step_row(1u, dtx1, acc1);
+        if (p_cnt > 2u) step_row(2u, dtx2, acc2);
+        if (p_cnt > 3u) step_row(3u, dtx3, acc3);
+    } else {
+        for (uint n = lane; n < p.n_state; n += 32u) {
+            float bv = bf16_to_f32(__ldg(Xbc + b_base + n));
+            float cv = bf16_to_f32(__ldg(Xbc + c_base + n));
+            float v0 = fmaf(f16_to_f32(st0[n]), da, dtx0 * bv);
+            st0[n] = f32_to_f16(v0);
+            acc0 = fmaf(v0, cv, acc0);
+            if (p_cnt > 1u) {
+                float v1 = fmaf(f16_to_f32(st0[p.n_state + n]), da, dtx1 * bv);
+                st0[p.n_state + n] = f32_to_f16(v1);
+                acc1 = fmaf(v1, cv, acc1);
+            }
+            if (p_cnt > 2u) {
+                float v2 = fmaf(f16_to_f32(st0[2ul * p.n_state + n]), da, dtx2 * bv);
+                st0[2ul * p.n_state + n] = f32_to_f16(v2);
+                acc2 = fmaf(v2, cv, acc2);
+            }
+            if (p_cnt > 3u) {
+                float v3 = fmaf(f16_to_f32(st0[3ul * p.n_state + n]), da, dtx3 * bv);
+                st0[3ul * p.n_state + n] = f32_to_f16(v3);
+                acc3 = fmaf(v3, cv, acc3);
+            }
+        }
+    }
+
+    float y0 = simd_sum(acc0);
+    float y1 = simd_sum(acc1);
+    float y2 = simd_sum(acc2);
+    float y3 = simd_sum(acc3);
+    if (lane == 0u) {
+        YOut[x_base] = fmaf(d_val, x0, y0);
+        if (p_cnt > 1u) YOut[x_base + 1u] = fmaf(d_val, x1, y1);
+        if (p_cnt > 2u) YOut[x_base + 2u] = fmaf(d_val, x2, y2);
+        if (p_cnt > 3u) YOut[x_base + 3u] = fmaf(d_val, x3, y3);
+    }
+}
+
+__device__ __forceinline__ void mamba2_ssm_step_i8_core(
+    const bf16_t* Xbc,
+    const bf16_t* ProjIn,
+    const float* ALog,
+    const float* DtBias,
+    const float* DSkip,
+    signed char* SsmState,
+    float* SsmScales,
+    float* YOut,
+    Mamba2SsmParams p,
+    uint h,
+    uint p0,
+    uint lane
+) {
+    if (p.n_state > 256u) return;
+    uint p_cnt = (p.d_head - p0 < 4u) ? (p.d_head - p0) : 4u;
+    uint d_inner = p.num_heads * p.d_head;
+    uint g = h / (p.num_heads / p.n_groups);
+
+    float dt_raw = bf16_to_f32(__ldg(ProjIn + p.dt_off + h));
+    float dt = mamba2_clamp_f32(mamba2_softplus_f32(dt_raw + __ldg(DtBias + h)), p.dt_min, p.dt_max);
+    float da = expf(dt * (-expf(__ldg(ALog + h))));
+    float d_val = __ldg(DSkip + h);
+
+    uint x_base = h * p.d_head + p0;
+    float x[4];
+    float dtx[4];
+    float sc_old[4];
+#pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+        x[r] = (r < p_cnt) ? bf16_to_f32(__ldg(Xbc + x_base + r)) : 0.0f;
+        dtx[r] = dt * x[r];
+        sc_old[r] = (r < p_cnt) ? SsmScales[static_cast<ulong>(h) * p.d_head + p0 + r] : 0.0f;
+    }
+
+    uint b_base = d_inner + g * p.n_state;
+    uint c_base = d_inner + (p.n_groups + g) * p.n_state;
+    signed char* st0 = SsmState + (static_cast<ulong>(h) * p.d_head + p0) * p.n_state;
+
+    if (p.n_state == 128u) {
+        const uint2 bv2 = __ldg(reinterpret_cast<const uint2*>(Xbc + b_base) + lane);
+        const uint2 cv2 = __ldg(reinterpret_cast<const uint2*>(Xbc + c_base) + lane);
+        const float4 b4 = make_float4(
+            bf16_to_f32(bv2.x & 0xFFFFu), bf16_to_f32(bv2.x >> 16),
+            bf16_to_f32(bv2.y & 0xFFFFu), bf16_to_f32(bv2.y >> 16)
+        );
+        const float4 c4 = make_float4(
+            bf16_to_f32(cv2.x & 0xFFFFu), bf16_to_f32(cv2.x >> 16),
+            bf16_to_f32(cv2.y & 0xFFFFu), bf16_to_f32(cv2.y >> 16)
+        );
+        uint* st_u32 = reinterpret_cast<uint*>(st0);
+        for (uint r = 0u; r < p_cnt; ++r) {
+            uint packed = st_u32[r * 32u + lane];
+            signed char q0 = static_cast<signed char>(packed & 0xFFu);
+            signed char q1 = static_cast<signed char>((packed >> 8) & 0xFFu);
+            signed char q2 = static_cast<signed char>((packed >> 16) & 0xFFu);
+            signed char q3 = static_cast<signed char>((packed >> 24) & 0xFFu);
+            float sc = sc_old[r];
+            float v0 = fmaf(static_cast<float>(q0) * sc, da, dtx[r] * b4.x);
+            float v1 = fmaf(static_cast<float>(q1) * sc, da, dtx[r] * b4.y);
+            float v2 = fmaf(static_cast<float>(q2) * sc, da, dtx[r] * b4.z);
+            float v3 = fmaf(static_cast<float>(q3) * sc, da, dtx[r] * b4.w);
+            float acc = fmaf(v0, c4.x, fmaf(v1, c4.y, fmaf(v2, c4.z, v3 * c4.w)));
+            float local_max = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+            float y = simd_sum(acc);
+            float amax = simd_max_f32(local_max);
+            float new_scale = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+            float inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            uint n0 = static_cast<uint>(static_cast<uchar>(mamba2_quant_i8_elem(v0, inv_scale)));
+            uint n1 = static_cast<uint>(static_cast<uchar>(mamba2_quant_i8_elem(v1, inv_scale)));
+            uint n2 = static_cast<uint>(static_cast<uchar>(mamba2_quant_i8_elem(v2, inv_scale)));
+            uint n3 = static_cast<uint>(static_cast<uchar>(mamba2_quant_i8_elem(v3, inv_scale)));
+            st_u32[r * 32u + lane] = n0 | (n1 << 8) | (n2 << 16) | (n3 << 24);
+            if (lane == 0u) {
+                SsmScales[static_cast<ulong>(h) * p.d_head + p0 + r] = new_scale;
+                YOut[x_base + r] = fmaf(d_val, x[r], y);
+            }
+        }
+        return;
+    }
+
+    float b_reg[8];
+    float c_reg[8];
+    uint n_iters = (p.n_state + 31u) >> 5;
+    for (uint it = 0u; it < n_iters; ++it) {
+        uint n = lane + (it << 5);
+        b_reg[it] = (n < p.n_state) ? bf16_to_f32(__ldg(Xbc + b_base + n)) : 0.0f;
+        c_reg[it] = (n < p.n_state) ? bf16_to_f32(__ldg(Xbc + c_base + n)) : 0.0f;
+    }
+    for (uint r = 0u; r < p_cnt; ++r) {
+        signed char* sr = st0 + static_cast<ulong>(r) * p.n_state;
+        float v_reg[8];
+        float acc = 0.0f;
+        float local_max = 0.0f;
+        for (uint it = 0u; it < n_iters; ++it) {
+            uint n = lane + (it << 5);
+            if (n < p.n_state) {
+                float s_old = static_cast<float>(static_cast<int>(sr[n])) * sc_old[r];
+                float v = fmaf(s_old, da, dtx[r] * b_reg[it]);
+                v_reg[it] = v;
+                acc = fmaf(v, c_reg[it], acc);
+                local_max = fmaxf(local_max, fabsf(v));
+            } else {
+                v_reg[it] = 0.0f;
+            }
+        }
+        float y = simd_sum(acc);
+        float amax = simd_max_f32(local_max);
+        float new_scale = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+        float inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        for (uint it = 0u; it < n_iters; ++it) {
+            uint n = lane + (it << 5);
+            if (n < p.n_state) {
+                sr[n] = mamba2_quant_i8_elem(v_reg[it], inv_scale);
+            }
+        }
+        if (lane == 0u) {
+            SsmScales[static_cast<ulong>(h) * p.d_head + p0 + r] = new_scale;
+            YOut[x_base + r] = fmaf(d_val, x[r], y);
+        }
+    }
+}
+
+TENSA_KERNEL mamba2_ssm_step_f16(
+    TENSA_GRID_PARAM,
+    const bf16_t* Xbc,
+    const bf16_t* ProjIn,
+    const float* ALog,
+    const float* DtBias,
+    const float* DSkip,
+    ushort* SsmState,
+    float* YOut,
+    Mamba2SsmParams p
+) {
+    uint3 tgid = threadgroup_position_in_grid();
+    uint lane = threadIdx.x & 31u;
+    uint h = tgid.x;
+    uint p0 = tgid.y * 4u;
+    if (h >= p.num_heads || p0 >= p.d_head) return;
+    mamba2_ssm_step_f16_core(Xbc, ProjIn, ALog, DtBias, DSkip, SsmState, YOut, p, h, p0, lane);
+}
+
+TENSA_KERNEL mamba2_ssm_step_i8(
+    TENSA_GRID_PARAM,
+    const bf16_t* Xbc,
+    const bf16_t* ProjIn,
+    const float* ALog,
+    const float* DtBias,
+    const float* DSkip,
+    signed char* SsmState,
+    float* SsmScales,
+    float* YOut,
+    Mamba2SsmParams p
+) {
+    uint3 tgid = threadgroup_position_in_grid();
+    uint lane = threadIdx.x & 31u;
+    uint h = tgid.x;
+    uint p0 = tgid.y * 4u;
+    if (h >= p.num_heads || p0 >= p.d_head) return;
+    mamba2_ssm_step_i8_core(
+        Xbc, ProjIn, ALog, DtBias, DSkip, SsmState, SsmScales, YOut, p, h, p0, lane
+    );
+}
+
+TENSA_KERNEL mamba2_ssm_step_batched_f16(
+    TENSA_GRID_PARAM,
+    const bf16_t* XbcAll,
+    const bf16_t* ProjInAll,
+    const float* ALog,
+    const float* DtBias,
+    const float* DSkip,
+    float* YOutAll,
+    Mamba2SsmParams p,
+    Mamba2PtrTable32 state_ptrs
+) {
+    uint3 tgid = threadgroup_position_in_grid();
+    uint lane = threadIdx.x & 31u;
+    uint h = tgid.x;
+    uint p0 = tgid.y * 4u;
+    uint bi = tgid.z;
+    if (h >= p.num_heads || p0 >= p.d_head || bi >= p.num_tokens || bi >= 32u) return;
+
+    const bf16_t* Xbc = XbcAll + static_cast<ulong>(bi) * p.conv_dim;
+    const bf16_t* ProjIn = ProjInAll + static_cast<ulong>(bi) * p.in_stride;
+    ushort* SsmState = reinterpret_cast<ushort*>(tensa_select_u64_32(state_ptrs.ptrs, bi));
+    float* YOut = YOutAll + static_cast<ulong>(bi) * (p.num_heads * p.d_head);
+    mamba2_ssm_step_f16_core(Xbc, ProjIn, ALog, DtBias, DSkip, SsmState, YOut, p, h, p0, lane);
+}
+
+TENSA_KERNEL mamba2_ssm_step_batched_i8(
+    TENSA_GRID_PARAM,
+    const bf16_t* XbcAll,
+    const bf16_t* ProjInAll,
+    const float* ALog,
+    const float* DtBias,
+    const float* DSkip,
+    float* YOutAll,
+    Mamba2SsmParams p,
+    Mamba2PtrTable32 state_ptrs,
+    Mamba2PtrTable32 scale_ptrs
+) {
+    uint3 tgid = threadgroup_position_in_grid();
+    uint lane = threadIdx.x & 31u;
+    uint h = tgid.x;
+    uint p0 = tgid.y * 4u;
+    uint bi = tgid.z;
+    if (h >= p.num_heads || p0 >= p.d_head || bi >= p.num_tokens || bi >= 32u) return;
+
+    const bf16_t* Xbc = XbcAll + static_cast<ulong>(bi) * p.conv_dim;
+    const bf16_t* ProjIn = ProjInAll + static_cast<ulong>(bi) * p.in_stride;
+    signed char* SsmState = reinterpret_cast<signed char*>(tensa_select_u64_32(state_ptrs.ptrs, bi));
+    float* SsmScales = reinterpret_cast<float*>(tensa_select_u64_32(scale_ptrs.ptrs, bi));
+    float* YOut = YOutAll + static_cast<ulong>(bi) * (p.num_heads * p.d_head);
+    mamba2_ssm_step_i8_core(
+        Xbc, ProjIn, ALog, DtBias, DSkip, SsmState, SsmScales, YOut, p, h, p0, lane
+    );
+}
+
+TENSA_KERNEL mamba2_ssm_state_f16_to_f32(
+    TENSA_GRID_PARAM,
+    const ushort* Src,
+    float* Dst,
+    uint count
+) {
+    uint gid = thread_position_in_grid().x;
+    if (gid < count) {
+        Dst[gid] = f16_to_f32(Src[gid]);
+    }
+}
+
+TENSA_KERNEL mamba2_ssm_state_f32_to_f16(
+    TENSA_GRID_PARAM,
+    const float* Src,
+    ushort* Dst,
+    uint count
+) {
+    uint gid = thread_position_in_grid().x;
+    if (gid < count) {
+        Dst[gid] = f32_to_f16(Src[gid]);
+    }
+}
+
+TENSA_KERNEL mamba2_ssm_state_i8_to_f32(
+    TENSA_GRID_PARAM,
+    const signed char* Src,
+    const float* Scales,
+    float* Dst,
+    uint num_rows,
+    uint n_state
+) {
+    uint row = threadgroup_position_in_grid().x;
+    uint lane = threadIdx.x & 31u;
+    if (row >= num_rows) return;
+    float sc = __ldg(Scales + row);
+    ulong base = static_cast<ulong>(row) * n_state;
+    for (uint n = lane; n < n_state; n += 32u) {
+        Dst[base + n] = static_cast<float>(static_cast<int>(Src[base + n])) * sc;
+    }
+}
+
+TENSA_KERNEL mamba2_ssm_state_f32_to_i8(
+    TENSA_GRID_PARAM,
+    const float* Src,
+    signed char* Dst,
+    float* Scales,
+    uint num_rows,
+    uint n_state
+) {
+    uint row = threadgroup_position_in_grid().x;
+    uint lane = threadIdx.x & 31u;
+    if (row >= num_rows) return;
+    ulong base = static_cast<ulong>(row) * n_state;
+    float local_max = 0.0f;
+    for (uint n = lane; n < n_state; n += 32u) {
+        local_max = fmaxf(local_max, fabsf(Src[base + n]));
+    }
+    float amax = simd_max_f32(local_max);
+    float new_scale = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+    float inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    for (uint n = lane; n < n_state; n += 32u) {
+        Dst[base + n] = mamba2_quant_i8_elem(Src[base + n], inv_scale);
+    }
+    if (lane == 0u) {
+        Scales[row] = new_scale;
     }
 }

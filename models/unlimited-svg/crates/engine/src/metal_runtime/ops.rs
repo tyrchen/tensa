@@ -1025,6 +1025,45 @@ pub fn rope_and_kv_write_qkv(
     Ok(())
 }
 
+/// Graph-invariant fused QKV split + RoPE + KV write reading `pos_offset` from device buffer
+/// `pos_dev[0]` (zero scalar param updates across decode steps).
+///
+/// # Errors
+///
+/// Propagates pipeline or encoder errors.
+#[allow(clippy::too_many_arguments)]
+pub fn rope_and_kv_write_qkv_devpos(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch,
+    qkv: BufferView<'_>,
+    q_out: BufferView<'_>,
+    k_cache: BufferView<'_>,
+    v_cache: BufferView<'_>,
+    pos_dev: BufferView<'_>,
+    s: usize,
+    num_heads: usize,
+    head_dim: usize,
+    rope_theta: f32,
+) -> Result<()> {
+    let params = RopeKvParams {
+        s: s as u32,
+        pos_offset: 0,
+        num_heads: num_heads as u32,
+        head_dim: head_dim as u32,
+        rope_theta,
+    };
+    let pipe = ctx.pipeline("rope_and_kv_write_qkv_devpos_bf16")?;
+    batch.set_kernel(&pipe)?;
+    batch.set_buffer(0, qkv)?;
+    batch.set_buffer(1, q_out)?;
+    batch.set_buffer(2, k_cache)?;
+    batch.set_buffer(3, v_cache)?;
+    batch.set_buffer(4, pos_dev)?;
+    batch.set_bytes(5, &params)?;
+    batch.dispatch_threads((head_dim / 2, num_heads, s), (64, 1, 1))?;
+    Ok(())
+}
+
 /// Causal online-softmax FlashAttention for Prefill (`S > 1`) or short Decode.
 ///
 /// # Errors
@@ -1098,6 +1137,58 @@ pub fn decode_flash_attn_split_kv(
     batch.set_buffer(4, partial_m)?;
     batch.set_buffer(5, partial_l)?;
     batch.set_bytes(6, &params)?;
+    batch.dispatch_threadgroups((num_splits, num_heads, 1), (32, 1, 1))?;
+
+    let p2 = ctx.pipeline("decode_flash_attn_reduce_bf16")?;
+    batch.set_kernel(&p2)?;
+    batch.set_buffer(0, partial_o)?;
+    batch.set_buffer(1, partial_m)?;
+    batch.set_buffer(2, partial_l)?;
+    batch.set_buffer(3, out)?;
+    batch.set_bytes(4, &params)?;
+    batch.dispatch_threadgroups((1, num_heads, 1), (32, 1, 1))?;
+    Ok(())
+}
+
+/// Graph-invariant Split-KV Flash-Decoding (`S == 1`) reading `kv_len` from device buffer
+/// `kv_len_dev[0]` (zero scalar param updates across decode steps).
+///
+/// # Errors
+///
+/// Propagates pipeline or encoder errors.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_flash_attn_split_kv_devlen(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch,
+    q: BufferView<'_>,
+    k_cache: BufferView<'_>,
+    v_cache: BufferView<'_>,
+    partial_o: BufferView<'_>,
+    partial_m: BufferView<'_>,
+    partial_l: BufferView<'_>,
+    kv_len_dev: BufferView<'_>,
+    out: BufferView<'_>,
+    num_heads: usize,
+    head_dim: usize,
+    num_splits: usize,
+) -> Result<()> {
+    let params = SplitKvParams {
+        kv_len: 0,
+        num_heads: num_heads as u32,
+        head_dim: head_dim as u32,
+        num_splits: num_splits as u32,
+        scale: 1.0 / (head_dim as f32).sqrt(),
+    };
+    let p1 = ctx.pipeline("decode_flash_attn_split_devlen_bf16")?;
+    batch.set_kernel(&p1)?;
+    batch.set_buffer(0, q)?;
+    batch.set_buffer(1, k_cache)?;
+    batch.set_buffer(2, v_cache)?;
+    batch.set_buffer(3, partial_o)?;
+    batch.set_buffer(4, partial_m)?;
+    batch.set_buffer(5, partial_l)?;
+    batch.set_buffer(6, kv_len_dev)?;
+    batch.set_bytes(7, &params)?;
     batch.dispatch_threadgroups((num_splits, num_heads, 1), (32, 1, 1))?;
 
     let p2 = ctx.pipeline("decode_flash_attn_reduce_bf16")?;

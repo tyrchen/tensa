@@ -41,8 +41,10 @@ struct CachedPipelines {
     qk_norm_only_bf16: ComputePipeline,
     kv_cache_write_bf16: ComputePipeline,
     dec_qkv_split_norm_rope_kv_bf16: ComputePipeline,
+    dec_qkv_split_norm_rope_kv_devpos_bf16: ComputePipeline,
     decoder_causal_gqa_bf16: ComputePipeline,
     decoder_causal_gqa_batched_bf16: ComputePipeline,
+    decoder_causal_gqa_batched_devpos_bf16: ComputePipeline,
     decoder_cross_attn_bf16: ComputePipeline,
     decoder_cross_attn_fast_bf16: ComputePipeline,
     argmax_pass1_bf16: ComputePipeline,
@@ -127,8 +129,12 @@ impl MetalOps {
             qk_norm_only_bf16: ctx.pipeline("qk_norm_only_bf16")?,
             kv_cache_write_bf16: ctx.pipeline("kv_cache_write_bf16")?,
             dec_qkv_split_norm_rope_kv_bf16: ctx.pipeline("dec_qkv_split_norm_rope_kv_bf16")?,
+            dec_qkv_split_norm_rope_kv_devpos_bf16: ctx
+                .pipeline("dec_qkv_split_norm_rope_kv_devpos_bf16")?,
             decoder_causal_gqa_bf16: ctx.pipeline("decoder_causal_gqa_bf16")?,
             decoder_causal_gqa_batched_bf16: ctx.pipeline("decoder_causal_gqa_batched_bf16")?,
+            decoder_causal_gqa_batched_devpos_bf16: ctx
+                .pipeline("decoder_causal_gqa_batched_devpos_bf16")?,
             decoder_cross_attn_bf16: ctx.pipeline("decoder_cross_attn_bf16")?,
             decoder_cross_attn_fast_bf16: ctx.pipeline("decoder_cross_attn_fast_bf16")?,
             argmax_pass1_bf16: ctx.pipeline("argmax_pass1_bf16")?,
@@ -931,6 +937,57 @@ impl MetalOps {
         Ok(())
     }
 
+    /// Graph-invariant fused Decoder QKV split + QK-Norm + RoPE + KV write reading `pos_offset`
+    /// from device buffer `pos_offset_dev[0]` (zero scalar param updates across decode steps).
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] on dispatch error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dec_qkv_split_norm_rope_kv_devpos(
+        &self,
+        batch: &CommandBatch,
+        qkv_buf: &MetalBuffer,
+        qkv_off: usize,
+        q_norm_w: &MetalBuffer,
+        k_norm_w: &MetalBuffer,
+        q_buf: &MetalBuffer,
+        q_off: usize,
+        k_cache: &MetalBuffer,
+        v_cache: &MetalBuffer,
+        pos_offset_dev: &MetalBuffer,
+        batch_size: usize,
+        seq_len: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        kv_cache_stride: usize,
+        batch_slot_offset: usize,
+        rope_theta: f32,
+        eps: f32,
+    ) -> Result<(), MetalError> {
+        batch.set_pipeline(&self.psos.dec_qkv_split_norm_rope_kv_devpos_bf16);
+        batch.set_buffer(0, qkv_buf, qkv_off);
+        batch.set_buffer(1, q_norm_w, 0);
+        batch.set_buffer(2, k_norm_w, 0);
+        batch.set_buffer(3, q_buf, q_off);
+        batch.set_buffer(4, k_cache, 0);
+        batch.set_buffer(5, v_cache, 0);
+        batch.set_bytes(6, &(seq_len as u32));
+        batch.set_bytes(7, &(num_q_heads as u32));
+        batch.set_bytes(8, &(num_kv_heads as u32));
+        batch.set_bytes(9, &(head_dim as u32));
+        batch.set_buffer(10, pos_offset_dev, 0);
+        batch.set_bytes(11, &(kv_cache_stride as u32));
+        batch.set_bytes(12, &(batch_slot_offset as u32));
+        batch.set_bytes(13, &rope_theta);
+        batch.set_bytes(14, &eps);
+        batch.dispatch_threadgroups(
+            (num_q_heads + 2 * num_kv_heads, batch_size * seq_len, 1),
+            (32, 1, 1),
+        );
+        Ok(())
+    }
+
     /// Causal GQA Self-Attention over static self-KV cache (single-track legacy helper).
     ///
     /// # Errors
@@ -995,6 +1052,46 @@ impl MetalOps {
         batch.set_buffer(3, out_buf, out_off);
         batch.set_bytes(4, &(t_q as u32));
         batch.set_bytes(5, &(pos_offset as u32));
+        batch.set_bytes(6, &(kv_cache_stride as u32));
+        batch.set_bytes(7, &(batch_slot_offset as u32));
+        batch.set_bytes(8, &(num_q_heads as u32));
+        batch.set_bytes(9, &(num_kv_heads as u32));
+        batch.set_bytes(10, &(head_dim as u32));
+        batch.dispatch_threadgroups((num_q_heads, batch_size * t_q, 1), (128, 1, 1));
+        Ok(())
+    }
+
+    /// Graph-invariant 4-warp Split-KV Batched Causal GQA Self-Attention reading `pos_offset` from
+    /// device buffer `pos_offset_dev[0]` (zero scalar param updates across decode steps).
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] on dispatch error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decoder_causal_gqa_batched_devpos(
+        &self,
+        batch: &CommandBatch,
+        q_buf: &MetalBuffer,
+        q_off: usize,
+        k_cache: &MetalBuffer,
+        v_cache: &MetalBuffer,
+        out_buf: &MetalBuffer,
+        out_off: usize,
+        pos_offset_dev: &MetalBuffer,
+        batch_size: usize,
+        t_q: usize,
+        kv_cache_stride: usize,
+        batch_slot_offset: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<(), MetalError> {
+        batch.set_pipeline(&self.psos.decoder_causal_gqa_batched_devpos_bf16);
+        batch.set_buffer(0, q_buf, q_off);
+        batch.set_buffer(1, k_cache, 0);
+        batch.set_buffer(2, v_cache, 0);
+        batch.set_buffer(3, out_buf, out_off);
+        batch.set_bytes(4, &(t_q as u32));
+        batch.set_buffer(5, pos_offset_dev, 0);
         batch.set_bytes(6, &(kv_cache_stride as u32));
         batch.set_bytes(7, &(batch_slot_offset as u32));
         batch.set_bytes(8, &(num_q_heads as u32));

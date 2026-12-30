@@ -489,6 +489,9 @@ impl MetalLayerKvCache {
 #[derive(Debug)]
 pub struct MetalModelKvCache {
     layers: Vec<MetalLayerKvCache>,
+    pos_dev: MetalBuffer,
+    kv_len_dev: MetalBuffer,
+    devpos_ready: Option<(usize, usize)>,
 }
 
 impl MetalModelKvCache {
@@ -503,7 +506,27 @@ impl MetalModelKvCache {
         for _ in 0..num_layers {
             layers.push(MetalLayerKvCache::new(ctx, initial_cap, kv_stride)?);
         }
-        Ok(Self { layers })
+        let pos_dev = ctx.alloc_buffer(4)?;
+        let kv_len_dev = ctx.alloc_buffer(4)?;
+        Ok(Self {
+            layers,
+            pos_dev,
+            kv_len_dev,
+            devpos_ready: None,
+        })
+    }
+
+    /// Writes `(offset, offset + seq_len)` into device buffers before beginning a command batch so
+    /// single-token decode kernels read positions from GPU memory with zero scalar param updates.
+    pub fn prepare_devpos(&mut self, seq_len: usize) -> Result<()> {
+        let off = self.offset();
+        let next = off
+            .checked_add(seq_len)
+            .ok_or_else(|| VoxCpmError::InvalidInput("KV cache offset overflow".into()))?;
+        self.pos_dev.write_slice(0, &[off as u32])?;
+        self.kv_len_dev.write_slice(0, &[next as u32])?;
+        self.devpos_ready = Some((off, seq_len));
+        Ok(())
     }
 
     /// Current cached token offset.
@@ -525,6 +548,7 @@ impl MetalModelKvCache {
         for layer in &mut self.layers {
             layer.len = 0;
         }
+        self.devpos_ready = None;
     }
 }
 
@@ -610,6 +634,7 @@ impl MetalAttention {
         out: BufferSlice<'_>,
         seq_len: usize,
         rope: Option<(&MetalBuffer, &MetalBuffer, usize)>,
+        devpos: Option<(&MetalBuffer, &MetalBuffer)>,
         cache: &mut MetalLayerKvCache,
     ) -> Result<()> {
         let mark = arena.mark();
@@ -626,99 +651,137 @@ impl MetalAttention {
         ops.linear(batch, x, &self.qkv_weight, qkv_slice, seq_len)?;
 
         let prev_len = cache.len;
-        if !self.has_qkv_lora() {
-            ops.split_qkv_rope_bf16(
+        let use_devpos = devpos.is_some()
+            && !self.has_qkv_lora()
+            && rope.is_none_or(|(_, _, pos_off)| pos_off == prev_len);
+
+        if let (true, Some((pos_dev, kv_len_dev))) = (use_devpos, devpos) {
+            // Graph-invariant decode path: reads `pos` and `kv_len` from device buffers so CUDA
+            // Graph replay incurs ZERO `cuGraphExecKernelNodeSetParams` calls.
+            ops.split_qkv_rope_devpos_bf16(
                 batch,
                 qkv_slice,
                 q_slice,
                 cache.k_buf.as_slice(),
                 cache.v_buf.as_slice(),
-                rope,
+                rope.map(|(c, s, _)| (c, s)),
+                pos_dev,
                 1,
                 seq_len,
                 self.num_heads,
                 self.num_kv_heads,
                 self.head_dim,
-                prev_len,
+            )?;
+            cache.len = prev_len + seq_len;
+            ops.sdpa_causal_gqa_devlen_bf16(
+                batch,
+                q_slice,
+                &cache.k_buf,
+                &cache.v_buf,
+                attn_slice,
+                kv_len_dev,
+                pos_dev,
+                seq_len,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.scale,
             )?;
         } else {
-            let kv_bytes = seq_len * kv_stride * 2;
-            let k_slice = arena.alloc_slice(kv_bytes)?;
-            let v_slice = arena.alloc_slice(kv_bytes)?;
-            ops.split_qkv_rope_bf16(
-                batch,
-                qkv_slice,
-                q_slice,
-                k_slice,
-                v_slice,
-                None,
-                1,
-                seq_len,
-                self.num_heads,
-                self.num_kv_heads,
-                self.head_dim,
-                0,
-            )?;
-            if let Some(lora) = &self.q_lora {
-                ops.add_lora(batch, arena, x, lora, q_slice, seq_len)?;
-            }
-            if let Some(lora) = &self.k_lora {
-                ops.add_lora(batch, arena, x, lora, k_slice, seq_len)?;
-            }
-            if let Some(lora) = &self.v_lora {
-                ops.add_lora(batch, arena, x, lora, v_slice, seq_len)?;
-            }
-            if let Some((cos, sin, pos_off)) = rope {
-                ops.apply_rope_bf16(
+            if !self.has_qkv_lora() {
+                ops.split_qkv_rope_bf16(
                     batch,
+                    qkv_slice,
                     q_slice,
-                    cos,
-                    sin,
+                    cache.k_buf.as_slice(),
+                    cache.v_buf.as_slice(),
+                    rope,
                     1,
                     seq_len,
                     self.num_heads,
-                    self.head_dim,
-                    pos_off,
-                )?;
-                ops.apply_rope_bf16(
-                    batch,
-                    k_slice,
-                    cos,
-                    sin,
-                    1,
-                    seq_len,
                     self.num_kv_heads,
                     self.head_dim,
-                    pos_off,
+                    prev_len,
+                )?;
+            } else {
+                let kv_bytes = seq_len * kv_stride * 2;
+                let k_slice = arena.alloc_slice(kv_bytes)?;
+                let v_slice = arena.alloc_slice(kv_bytes)?;
+                ops.split_qkv_rope_bf16(
+                    batch,
+                    qkv_slice,
+                    q_slice,
+                    k_slice,
+                    v_slice,
+                    None,
+                    1,
+                    seq_len,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    0,
+                )?;
+                if let Some(lora) = &self.q_lora {
+                    ops.add_lora(batch, arena, x, lora, q_slice, seq_len)?;
+                }
+                if let Some(lora) = &self.k_lora {
+                    ops.add_lora(batch, arena, x, lora, k_slice, seq_len)?;
+                }
+                if let Some(lora) = &self.v_lora {
+                    ops.add_lora(batch, arena, x, lora, v_slice, seq_len)?;
+                }
+                if let Some((cos, sin, pos_off)) = rope {
+                    ops.apply_rope_bf16(
+                        batch,
+                        q_slice,
+                        cos,
+                        sin,
+                        1,
+                        seq_len,
+                        self.num_heads,
+                        self.head_dim,
+                        pos_off,
+                    )?;
+                    ops.apply_rope_bf16(
+                        batch,
+                        k_slice,
+                        cos,
+                        sin,
+                        1,
+                        seq_len,
+                        self.num_kv_heads,
+                        self.head_dim,
+                        pos_off,
+                    )?;
+                }
+                ops.kv_cache_write_bf16(
+                    batch,
+                    k_slice,
+                    v_slice,
+                    &cache.k_buf,
+                    &cache.v_buf,
+                    seq_len,
+                    kv_stride,
+                    prev_len,
                 )?;
             }
-            ops.kv_cache_write_bf16(
+            cache.len = prev_len + seq_len;
+
+            ops.sdpa_causal_gqa_bf16(
                 batch,
-                k_slice,
-                v_slice,
+                q_slice,
                 &cache.k_buf,
                 &cache.v_buf,
+                attn_slice,
                 seq_len,
-                kv_stride,
+                cache.len,
                 prev_len,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.scale,
             )?;
         }
-        cache.len = prev_len + seq_len;
-
-        ops.sdpa_causal_gqa_bf16(
-            batch,
-            q_slice,
-            &cache.k_buf,
-            &cache.v_buf,
-            attn_slice,
-            seq_len,
-            cache.len,
-            prev_len,
-            self.num_heads,
-            self.num_kv_heads,
-            self.head_dim,
-            self.scale,
-        )?;
 
         self.o_proj
             .forward(ops, batch, arena, attn_slice, out, seq_len)?;
@@ -1136,14 +1199,16 @@ impl MetalMiniCpmLayer {
         next_norm_out: BufferSlice<'_>,
         seq_len: usize,
         rope: Option<(&MetalBuffer, &MetalBuffer, usize)>,
+        devpos: Option<(&MetalBuffer, &MetalBuffer)>,
         cache: &mut MetalLayerKvCache,
     ) -> Result<()> {
         let mark = arena.mark();
         let bytes = seq_len * self.hidden_size * 2;
         let sub_buf = arena.alloc_slice(bytes)?;
 
-        self.self_attn
-            .forward_causal(ops, batch, arena, norm_in, sub_buf, seq_len, rope, cache)?;
+        self.self_attn.forward_causal(
+            ops, batch, arena, norm_in, sub_buf, seq_len, rope, devpos, cache,
+        )?;
         ops.add_rmsnorm_bf16(
             batch,
             x,
@@ -1386,11 +1451,13 @@ impl MetalMiniCpmModel {
         owned_rope_keepalive: &mut Vec<MetalBuffer>,
     ) -> Result<()> {
         let offset = cache.offset();
+        let use_devpos = cache.devpos_ready.take() == Some((offset, seq_len));
         let rope_tables = match &self.rope {
             Some(rope) => Some(rope.tables_for(ops.ctx(), offset, seq_len)?),
             None => None,
         };
         let rope_ref = rope_tables.as_ref().map(RopeTables::refs);
+        let devpos_ref = use_devpos.then_some((&cache.pos_dev, &cache.kv_len_dev));
 
         let mark = arena.mark();
         if self.layers.is_empty() {
@@ -1430,6 +1497,7 @@ impl MetalMiniCpmModel {
                     next_norm_out,
                     seq_len,
                     rope_ref,
+                    devpos_ref,
                     layer_cache,
                 )?;
             }

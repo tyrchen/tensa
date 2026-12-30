@@ -177,6 +177,7 @@ struct StaticCaches {
     ctc_logits_f32: MetalBuffer,
     boundary_logits_f32: MetalBuffer,
     token_ids_u32: MetalBuffer,
+    pos_offset_u32: MetalBuffer,
     argmax_vals: MetalBuffer,
     argmax_idxs: MetalBuffer,
     argmax_out: MetalBuffer,
@@ -700,6 +701,7 @@ impl CohereAsrModel {
             ctx.alloc_buffer(MAX_ENC_FRAMES * config.alignment_head_config.vocab_size * 4)?;
         let boundary_logits_f32 = ctx.alloc_buffer(MAX_MEL_FRAMES * 2 * 4)?;
         let token_ids_u32 = ctx.alloc_buffer(MAX_DEC_BATCH * 64 * 4)?;
+        let pos_offset_u32 = ctx.alloc_buffer(16)?;
         let argmax_vals = ctx.alloc_buffer(MAX_DEC_BATCH * 64 * 4)?;
         let argmax_idxs = ctx.alloc_buffer(MAX_DEC_BATCH * 64 * 4)?;
         let argmax_out = ctx.alloc_buffer(16)?;
@@ -712,6 +714,7 @@ impl CohereAsrModel {
             &ctc_logits_f32,
             &boundary_logits_f32,
             &token_ids_u32,
+            &pos_offset_u32,
             &argmax_vals,
             &argmax_idxs,
             &argmax_out,
@@ -754,6 +757,7 @@ impl CohereAsrModel {
                 ctc_logits_f32,
                 boundary_logits_f32,
                 token_ids_u32,
+                pos_offset_u32,
                 argmax_vals,
                 argmax_idxs,
                 argmax_out,
@@ -1969,6 +1973,11 @@ impl CohereAsrModel {
         let rope_theta = dec_cfg.rope_parameters.rope_theta;
 
         self.caches.token_ids_u32.write_slice(0, input_ids)?;
+        if seq_len == 1 {
+            self.caches
+                .pos_offset_u32
+                .write_slice(0, &[pos_offset as u32])?;
+        }
 
         self.arena.reset();
         let h_a_off = self.arena.alloc(total_rows * d_dec * 2)?;
@@ -2023,44 +2032,87 @@ impl CohereAsrModel {
                 qkv_off,
                 total_rows,
             )?;
-            self.ops.dec_qkv_split_norm_rope_kv(
-                &batch,
-                abuf,
-                qkv_off,
-                &layer.self_q_norm,
-                &layer.self_k_norm,
-                abuf,
-                q_off,
-                &self.caches.self_k[l],
-                &self.caches.self_v[l],
-                batch_size,
-                seq_len,
-                n_q,
-                n_kv,
-                head_dim,
-                pos_offset,
-                MAX_DEC_TOKENS,
-                batch_slot_offset,
-                rope_theta,
-                eps,
-            )?;
-            self.ops.decoder_causal_gqa_batched(
-                &batch,
-                abuf,
-                q_off,
-                &self.caches.self_k[l],
-                &self.caches.self_v[l],
-                abuf,
-                attn_off,
-                batch_size,
-                seq_len,
-                pos_offset,
-                MAX_DEC_TOKENS,
-                batch_slot_offset,
-                n_q,
-                n_kv,
-                head_dim,
-            )?;
+            if seq_len == 1 {
+                // Single-token decode reads `pos_offset` from device buffer `pos_offset_u32` so
+                // CUDA Graph replay needs ZERO `cuGraphExecKernelNodeSetParams` calls per step.
+                self.ops.dec_qkv_split_norm_rope_kv_devpos(
+                    &batch,
+                    abuf,
+                    qkv_off,
+                    &layer.self_q_norm,
+                    &layer.self_k_norm,
+                    abuf,
+                    q_off,
+                    &self.caches.self_k[l],
+                    &self.caches.self_v[l],
+                    &self.caches.pos_offset_u32,
+                    batch_size,
+                    1,
+                    n_q,
+                    n_kv,
+                    head_dim,
+                    MAX_DEC_TOKENS,
+                    batch_slot_offset,
+                    rope_theta,
+                    eps,
+                )?;
+                self.ops.decoder_causal_gqa_batched_devpos(
+                    &batch,
+                    abuf,
+                    q_off,
+                    &self.caches.self_k[l],
+                    &self.caches.self_v[l],
+                    abuf,
+                    attn_off,
+                    &self.caches.pos_offset_u32,
+                    batch_size,
+                    1,
+                    MAX_DEC_TOKENS,
+                    batch_slot_offset,
+                    n_q,
+                    n_kv,
+                    head_dim,
+                )?;
+            } else {
+                self.ops.dec_qkv_split_norm_rope_kv(
+                    &batch,
+                    abuf,
+                    qkv_off,
+                    &layer.self_q_norm,
+                    &layer.self_k_norm,
+                    abuf,
+                    q_off,
+                    &self.caches.self_k[l],
+                    &self.caches.self_v[l],
+                    batch_size,
+                    seq_len,
+                    n_q,
+                    n_kv,
+                    head_dim,
+                    pos_offset,
+                    MAX_DEC_TOKENS,
+                    batch_slot_offset,
+                    rope_theta,
+                    eps,
+                )?;
+                self.ops.decoder_causal_gqa_batched(
+                    &batch,
+                    abuf,
+                    q_off,
+                    &self.caches.self_k[l],
+                    &self.caches.self_v[l],
+                    abuf,
+                    attn_off,
+                    batch_size,
+                    seq_len,
+                    pos_offset,
+                    MAX_DEC_TOKENS,
+                    batch_slot_offset,
+                    n_q,
+                    n_kv,
+                    head_dim,
+                )?;
+            }
             self.ops.linear(
                 &batch,
                 abuf,

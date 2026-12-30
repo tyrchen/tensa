@@ -15,7 +15,7 @@
 use std::collections::VecDeque;
 
 use tensa_core::{Backend, BatchOptions, CommandList, DeviceBuffer, Placement};
-use tensa_ops::SharedMamba2Ops;
+use tensa_ops::{SharedMamba2Ops, mamba2::SsmStatePrecision};
 
 use crate::{
     cache::{AttnLayerCache, NemotronCache, NemotronKvPrecision},
@@ -96,8 +96,10 @@ pub(crate) struct MidPassSnapshotTarget<B: Backend> {
     pub(crate) buf: B::Buffer,
     pub(crate) mamba_conv: Vec<SliceSpan>,
     pub(crate) mamba_ssm: Vec<SliceSpan>,
+    pub(crate) mamba_ssm_scales: Vec<Option<SliceSpan>>,
     attn_kv: Vec<DeviceAttnKvSpan>,
     precision: NemotronKvPrecision,
+    ssm_precision: SsmStatePrecision,
 }
 
 impl<B: Backend> MidPassSnapshotTarget<B> {
@@ -184,11 +186,13 @@ enum SnapshotPayload<B: Backend> {
         buf: B::Buffer,
         mamba_conv: Vec<SliceSpan>,
         mamba_ssm: Vec<SliceSpan>,
+        mamba_ssm_scales: Vec<Option<SliceSpan>>,
         attn_kv: Vec<DeviceAttnKvSpan>,
     },
     Host {
         mamba_conv: Vec<Vec<u8>>,
         mamba_ssm: Vec<Vec<u8>>,
+        mamba_ssm_scales: Vec<Option<Vec<u8>>>,
         attn_kv: Vec<HostAttnKvSlice>,
     },
 }
@@ -198,6 +202,7 @@ struct PrefixSnapshot<B: Backend> {
     key_hash: [u8; 32],
     prefix_tokens: Vec<u32>,
     precision: NemotronKvPrecision,
+    ssm_precision: SsmStatePrecision,
     payload: SnapshotPayload<B>,
     bytes: u64,
 }
@@ -282,7 +287,8 @@ impl<B: Backend> NemotronPrefixCache<B> {
         }
         let key_hash = hash_tokens(prefix_tokens);
         let precision = cache.precision();
-        if self.touch_existing(key_hash, precision, prefix_tokens) {
+        let ssm_precision = cache.ssm_precision();
+        if self.touch_existing(key_hash, precision, ssm_precision, prefix_tokens) {
             return Ok(None);
         }
 
@@ -300,15 +306,25 @@ impl<B: Backend> NemotronPrefixCache<B> {
 
         let mut mamba_conv = Vec::with_capacity(cache.mamba_slots().len());
         let mut mamba_ssm = Vec::with_capacity(cache.mamba_slots().len());
+        let mut mamba_ssm_scales = Vec::with_capacity(cache.mamba_slots().len());
         for slot in cache.mamba_slots() {
             let (Some(cs), Some(ss)) = (
                 alloc_span(slot.active_conv_buf().len_bytes()),
-                alloc_span(slot.ssm_state_f32.len_bytes()),
+                alloc_span(slot.ssm_state().data_buf().len_bytes()),
             ) else {
                 return Ok(None);
             };
+            let sc_span = if let Some(sc_buf) = slot.ssm_state().scales_buf() {
+                let Some(s) = alloc_span(sc_buf.len_bytes()) else {
+                    return Ok(None);
+                };
+                Some(s)
+            } else {
+                None
+            };
             mamba_conv.push(cs);
             mamba_ssm.push(ss);
+            mamba_ssm_scales.push(sc_span);
         }
 
         let mut attn_kv = Vec::with_capacity(cache.attn_slots().len());
@@ -349,8 +365,10 @@ impl<B: Backend> NemotronPrefixCache<B> {
             buf,
             mamba_conv,
             mamba_ssm,
+            mamba_ssm_scales,
             attn_kv,
             precision,
+            ssm_precision,
         }))
     }
 
@@ -365,7 +383,12 @@ impl<B: Backend> NemotronPrefixCache<B> {
             return false;
         }
         let key_hash = hash_tokens(prefix_tokens);
-        if self.touch_existing(key_hash, target.precision, prefix_tokens) {
+        if self.touch_existing(
+            key_hash,
+            target.precision,
+            target.ssm_precision,
+            prefix_tokens,
+        ) {
             return false;
         }
         let bytes = target.buf.len_bytes() as u64;
@@ -373,11 +396,13 @@ impl<B: Backend> NemotronPrefixCache<B> {
             key_hash,
             prefix_tokens: prefix_tokens.to_vec(),
             precision: target.precision,
+            ssm_precision: target.ssm_precision,
             bytes,
             payload: SnapshotPayload::Device {
                 buf: target.buf,
                 mamba_conv: target.mamba_conv,
                 mamba_ssm: target.mamba_ssm,
+                mamba_ssm_scales: target.mamba_ssm_scales,
                 attn_kv: target.attn_kv,
             },
         });
@@ -411,7 +436,8 @@ impl<B: Backend> NemotronPrefixCache<B> {
         }
         let key_hash = hash_tokens(tokens);
         let precision = cache.precision();
-        if self.touch_existing(key_hash, precision, tokens) {
+        let ssm_precision = cache.ssm_precision();
+        if self.touch_existing(key_hash, precision, ssm_precision, tokens) {
             return Ok(false);
         }
 
@@ -431,18 +457,29 @@ impl<B: Backend> NemotronPrefixCache<B> {
 
         let mut mamba_conv = Vec::with_capacity(cache.mamba_slots().len());
         let mut mamba_ssm = Vec::with_capacity(cache.mamba_slots().len());
+        let mut mamba_ssm_scales = Vec::with_capacity(cache.mamba_slots().len());
         let mut aligned_ok = true;
         for slot in cache.mamba_slots() {
             let Some(cs) = alloc_span(slot.active_conv_buf().len_bytes()) else {
                 aligned_ok = false;
                 break;
             };
-            let Some(ss) = alloc_span(slot.ssm_state_f32.len_bytes()) else {
+            let Some(ss) = alloc_span(slot.ssm_state().data_buf().len_bytes()) else {
                 aligned_ok = false;
                 break;
             };
+            let sc_span = if let Some(sc_buf) = slot.ssm_state().scales_buf() {
+                let Some(s) = alloc_span(sc_buf.len_bytes()) else {
+                    aligned_ok = false;
+                    break;
+                };
+                Some(s)
+            } else {
+                None
+            };
             mamba_conv.push(cs);
             mamba_ssm.push(ss);
+            mamba_ssm_scales.push(sc_span);
         }
 
         let mut attn_kv = Vec::with_capacity(cache.attn_slots().len());
@@ -493,11 +530,12 @@ impl<B: Backend> NemotronPrefixCache<B> {
             caller_keeps_alive: true,
         })?;
 
-        for ((slot, &c_span), &s_span) in cache
+        for (((slot, &c_span), &s_span), &sc_span_opt) in cache
             .mamba_slots()
             .iter()
             .zip(mamba_conv.iter())
             .zip(mamba_ssm.iter())
+            .zip(mamba_ssm_scales.iter())
         {
             if c_span.len > 0 {
                 mamba2_ops.copy_bytes_u32(
@@ -510,9 +548,19 @@ impl<B: Backend> NemotronPrefixCache<B> {
             if s_span.len > 0 {
                 mamba2_ops.copy_bytes_u32(
                     &mut enc,
-                    slot.ssm_state_f32.slice(0, s_span.len)?,
+                    slot.ssm_state().data_buf().slice(0, s_span.len)?,
                     buf.slice(s_span.offset, s_span.len)?,
                     s_span.len,
+                )?;
+            }
+            if let (Some(sc_buf), Some(sc_span)) = (slot.ssm_state().scales_buf(), sc_span_opt)
+                && sc_span.len > 0
+            {
+                mamba2_ops.copy_bytes_u32(
+                    &mut enc,
+                    sc_buf.slice(0, sc_span.len)?,
+                    buf.slice(sc_span.offset, sc_span.len)?,
+                    sc_span.len,
                 )?;
             }
         }
@@ -590,11 +638,13 @@ impl<B: Backend> NemotronPrefixCache<B> {
             key_hash,
             prefix_tokens: tokens.to_vec(),
             precision,
+            ssm_precision,
             bytes: buf.len_bytes() as u64,
             payload: SnapshotPayload::Device {
                 buf,
                 mamba_conv,
                 mamba_ssm,
+                mamba_ssm_scales,
                 attn_kv,
             },
         });
@@ -625,13 +675,15 @@ impl<B: Backend> NemotronPrefixCache<B> {
         }
         let key_hash = hash_tokens(tokens);
         let precision = cache.precision();
-        if self.touch_existing(key_hash, precision, tokens) {
+        let ssm_precision = cache.ssm_precision();
+        if self.touch_existing(key_hash, precision, ssm_precision, tokens) {
             return Ok(false);
         }
 
         // Read all Mamba-2 states and valid 0..seq_len Attention KV slices before publishing.
         let mut mamba_conv = Vec::with_capacity(cache.mamba_slots().len());
         let mut mamba_ssm = Vec::with_capacity(cache.mamba_slots().len());
+        let mut mamba_ssm_scales = Vec::with_capacity(cache.mamba_slots().len());
         let mut total_bytes = 0u64;
 
         for slot in cache.mamba_slots() {
@@ -641,10 +693,20 @@ impl<B: Backend> NemotronPrefixCache<B> {
             total_bytes += conv_bytes.len() as u64;
             mamba_conv.push(conv_bytes);
 
-            let mut ssm_bytes = vec![0u8; slot.ssm_state_f32.len_bytes()];
-            dev.read_device_bytes_at(&slot.ssm_state_f32, 0, &mut ssm_bytes)?;
+            let ssm_buf = slot.ssm_state().data_buf();
+            let mut ssm_bytes = vec![0u8; ssm_buf.len_bytes()];
+            dev.read_device_bytes_at(ssm_buf, 0, &mut ssm_bytes)?;
             total_bytes += ssm_bytes.len() as u64;
             mamba_ssm.push(ssm_bytes);
+
+            if let Some(sc_buf) = slot.ssm_state().scales_buf() {
+                let mut sc_bytes = vec![0u8; sc_buf.len_bytes()];
+                dev.read_device_bytes_at(sc_buf, 0, &mut sc_bytes)?;
+                total_bytes += sc_bytes.len() as u64;
+                mamba_ssm_scales.push(Some(sc_bytes));
+            } else {
+                mamba_ssm_scales.push(None);
+            }
         }
 
         let seq_len = cache.seq_len();
@@ -695,9 +757,11 @@ impl<B: Backend> NemotronPrefixCache<B> {
             key_hash,
             prefix_tokens: tokens.to_vec(),
             precision,
+            ssm_precision,
             payload: SnapshotPayload::Host {
                 mamba_conv,
                 mamba_ssm,
+                mamba_ssm_scales,
                 attn_kv,
             },
             bytes: total_bytes,
@@ -745,10 +809,14 @@ impl<B: Backend> NemotronPrefixCache<B> {
         &mut self,
         key_hash: [u8; 32],
         precision: NemotronKvPrecision,
+        ssm_precision: SsmStatePrecision,
         tokens: &[u32],
     ) -> bool {
         if let Some(pos) = self.entries.iter().position(|e| {
-            e.key_hash == key_hash && e.precision == precision && e.prefix_tokens == tokens
+            e.key_hash == key_hash
+                && e.precision == precision
+                && e.ssm_precision == ssm_precision
+                && e.prefix_tokens == tokens
         }) {
             if let Some(entry) = self.entries.remove(pos) {
                 self.entries.push_back(entry);
@@ -778,12 +846,14 @@ impl<B: Backend> NemotronPrefixCache<B> {
             return Ok(0);
         }
         let precision = cache.precision();
+        let ssm_precision = cache.ssm_precision();
         let best_idx = self
             .entries
             .iter()
             .enumerate()
             .filter(|(_, e)| {
                 e.precision == precision
+                    && e.ssm_precision == ssm_precision
                     && !e.prefix_tokens.is_empty()
                     && e.prefix_tokens.len() < prompt_tokens.len()
                     && e.prefix_tokens.len() <= cache.max_context()
@@ -829,6 +899,7 @@ fn apply_snapshot_to_cache<B: Backend>(
             buf,
             mamba_conv,
             mamba_ssm,
+            mamba_ssm_scales,
             attn_kv,
         } => {
             if mamba_conv.len() != cache.mamba_slots().len()
@@ -843,11 +914,12 @@ fn apply_snapshot_to_cache<B: Backend>(
                     concurrent: true,
                     caller_keeps_alive: true,
                 })?;
-                for ((slot, &c_span), &s_span) in cache
+                for (((slot, &c_span), &s_span), &sc_span_opt) in cache
                     .mamba_slots()
                     .iter()
                     .zip(mamba_conv.iter())
                     .zip(mamba_ssm.iter())
+                    .zip(mamba_ssm_scales.iter())
                 {
                     if c_span.len > 0 {
                         ops.copy_bytes_u32(
@@ -861,8 +933,19 @@ fn apply_snapshot_to_cache<B: Backend>(
                         ops.copy_bytes_u32(
                             &mut enc,
                             buf.slice(s_span.offset, s_span.len)?,
-                            slot.ssm_state_f32.slice(0, s_span.len)?,
+                            slot.ssm_state().data_buf().slice(0, s_span.len)?,
                             s_span.len,
+                        )?;
+                    }
+                    if let (Some(sc_buf), Some(sc_span)) =
+                        (slot.ssm_state().scales_buf(), sc_span_opt)
+                        && sc_span.len > 0
+                    {
+                        ops.copy_bytes_u32(
+                            &mut enc,
+                            buf.slice(sc_span.offset, sc_span.len)?,
+                            sc_buf.slice(0, sc_span.len)?,
+                            sc_span.len,
                         )?;
                     }
                 }
@@ -949,14 +1032,20 @@ fn apply_snapshot_to_cache<B: Backend>(
                     dev.write_device_bytes_at(dst, 0, &bounce)?;
                     Ok(())
                 };
-                for ((slot, &c_span), &s_span) in cache
+                for (((slot, &c_span), &s_span), &sc_span_opt) in cache
                     .mamba_slots_mut()
                     .iter_mut()
                     .zip(mamba_conv.iter())
                     .zip(mamba_ssm.iter())
+                    .zip(mamba_ssm_scales.iter())
                 {
                     copy_via_host(c_span, slot.active_conv_buf_mut())?;
-                    copy_via_host(s_span, &mut slot.ssm_state_f32)?;
+                    copy_via_host(s_span, slot.ssm_state_mut().data_buf_mut())?;
+                    if let (Some(sc_buf), Some(sc_span)) =
+                        (slot.ssm_state_mut().scales_buf_mut(), sc_span_opt)
+                    {
+                        copy_via_host(sc_span, sc_buf)?;
+                    }
                 }
                 for (slot, &kv_span) in cache.attn_slots_mut().iter_mut().zip(attn_kv.iter()) {
                     match (slot, kv_span) {
@@ -999,6 +1088,7 @@ fn apply_snapshot_to_cache<B: Backend>(
         SnapshotPayload::Host {
             mamba_conv,
             mamba_ssm,
+            mamba_ssm_scales,
             attn_kv,
         } => {
             if mamba_conv.len() != cache.mamba_slots().len()
@@ -1008,14 +1098,20 @@ fn apply_snapshot_to_cache<B: Backend>(
                     "prefix snapshot slot geometry mismatch".to_owned(),
                 ));
             }
-            for ((slot, conv_bytes), ssm_bytes) in cache
+            for (((slot, conv_bytes), ssm_bytes), sc_bytes_opt) in cache
                 .mamba_slots_mut()
                 .iter_mut()
                 .zip(mamba_conv.iter())
                 .zip(mamba_ssm.iter())
+                .zip(mamba_ssm_scales.iter())
             {
                 dev.write_device_bytes_at(slot.active_conv_buf_mut(), 0, conv_bytes)?;
-                dev.write_device_bytes_at(&mut slot.ssm_state_f32, 0, ssm_bytes)?;
+                dev.write_device_bytes_at(slot.ssm_state_mut().data_buf_mut(), 0, ssm_bytes)?;
+                if let (Some(sc_buf), Some(sc_bytes)) =
+                    (slot.ssm_state_mut().scales_buf_mut(), sc_bytes_opt)
+                {
+                    dev.write_device_bytes_at(sc_buf, 0, sc_bytes)?;
+                }
             }
             for (slot, kv_snap) in cache.attn_slots_mut().iter_mut().zip(attn_kv.iter()) {
                 match (slot, kv_snap) {

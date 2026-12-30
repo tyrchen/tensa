@@ -1176,19 +1176,21 @@ impl VoxCpm2Model {
         let audio_feat_bf16: Vec<bf16> =
             audio_feat_f32.iter().map(|&v| bf16::from_f32(v)).collect();
         let last_patch_start = (seq_len - 1) * patch_elems;
-        let mut prefix_cond_buf = self.ctx.buffer_from_slice(
+        let prefix_cond_buf = self.ctx.buffer_from_slice(
             &audio_feat_bf16[last_patch_start..last_patch_start + patch_elems],
         )?;
-        let mut next_prefix_cond_buf = self.ctx.alloc_buffer(patch_elems * 2)?;
+        let next_prefix_cond_buf = self.ctx.alloc_buffer(patch_elems * 2)?;
 
-        let mut lm_hidden_buf = self.ctx.alloc_buffer(lm_hidden * 2)?;
-        let mut next_lm_hidden_buf = self.ctx.alloc_buffer(lm_hidden * 2)?;
-        let mut res_hidden_buf = self.ctx.alloc_buffer(lm_hidden * 2)?;
-        let mut next_res_hidden_buf = self.ctx.alloc_buffer(lm_hidden * 2)?;
+        let lm_hidden_buf = self.ctx.alloc_buffer(lm_hidden * 2)?;
+        let next_lm_hidden_buf = self.ctx.alloc_buffer(lm_hidden * 2)?;
+        let res_hidden_buf = self.ctx.alloc_buffer(lm_hidden * 2)?;
+        let next_res_hidden_buf = self.ctx.alloc_buffer(lm_hidden * 2)?;
         let mut x_f32_buf = self.ctx.alloc_buffer(patch_elems * 4)?;
         let stop_logits_buf = self.ctx.alloc_buffer(2 * 2)?;
 
-        let init_kv_cap = (seq_len + max_tokens.min(512)).max(256);
+        // Pre-size both KV caches for the full prefill + max_tokens budget upfront so zero
+        // mid-loop reallocations invalidate CUDA Graph buffer addresses.
+        let init_kv_cap = (seq_len + max_tokens).max(256);
         let mut lm_cache = self.base_lm.new_cache(&self.ctx, init_kv_cap)?;
         let mut res_cache = self.residual_lm.new_cache(&self.ctx, init_kv_cap)?;
 
@@ -1387,6 +1389,8 @@ impl VoxCpm2Model {
         for step in 0..max_tokens {
             lm_cache.ensure_capacity(&self.ctx, lm_cache.offset() + 1)?;
             res_cache.ensure_capacity(&self.ctx, res_cache.offset() + 1)?;
+            lm_cache.prepare_devpos(1)?;
+            res_cache.prepare_devpos(1)?;
 
             // Generate fresh Gaussian noise for CFM Euler ODE (`[P, D]` FP32).
             {
@@ -1543,6 +1547,28 @@ impl VoxCpm2Model {
                 &mut keepalive,
             )?;
 
+            // Copy next-step state into primary buffers inside the same command batch so device
+            // buffer addresses stay 100% invariant (1 CUDA Graph variant instead of 2 ping-pong
+            // variants).
+            self.ops.copy_bf16(
+                &batch,
+                next_lm_hidden_buf.as_slice(),
+                lm_hidden_buf.as_slice(),
+                lm_hidden,
+            )?;
+            self.ops.copy_bf16(
+                &batch,
+                next_res_hidden_buf.as_slice(),
+                res_hidden_buf.as_slice(),
+                lm_hidden,
+            )?;
+            self.ops.copy_bf16(
+                &batch,
+                next_prefix_cond_buf.as_slice(),
+                prefix_cond_buf.as_slice(),
+                patch_elems,
+            )?;
+
             batch.commit_and_wait()?;
             *peak_memory_bytes = (*peak_memory_bytes).max(self.ctx.current_allocated_bytes());
 
@@ -1581,10 +1607,6 @@ impl VoxCpm2Model {
                 stopped = true;
                 break;
             }
-
-            std::mem::swap(&mut lm_hidden_buf, &mut next_lm_hidden_buf);
-            std::mem::swap(&mut res_hidden_buf, &mut next_res_hidden_buf);
-            std::mem::swap(&mut prefix_cond_buf, &mut next_prefix_cond_buf);
         }
 
         if !stream_vae {

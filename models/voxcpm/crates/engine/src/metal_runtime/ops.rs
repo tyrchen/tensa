@@ -32,11 +32,14 @@ pub struct MetalOps {
     cfm_cfg_euler_step: Pso,
     assemble_dit_tokens_bf16: Pso,
     slice_seq_tail_bf16: Pso,
+    copy_bf16: Pso,
     apply_rope_bf16: Pso,
     kv_cache_write_bf16: Pso,
     split_qkv_rope_bf16: Pso,
+    split_qkv_rope_devpos_bf16: Pso,
     dummy_f32_buf: MetalBuffer,
     sdpa_causal_gqa_bf16: Pso,
+    sdpa_causal_gqa_devlen_bf16: Pso,
     sdpa_full_bf16: Pso,
 }
 
@@ -69,11 +72,14 @@ impl MetalOps {
             cfm_cfg_euler_step: ctx.pipeline("cfm_cfg_euler_step")?,
             assemble_dit_tokens_bf16: ctx.pipeline("assemble_dit_tokens_bf16")?,
             slice_seq_tail_bf16: ctx.pipeline("slice_seq_tail_bf16")?,
+            copy_bf16: ctx.pipeline("copy_bf16")?,
             apply_rope_bf16: ctx.pipeline("apply_rope_bf16")?,
             kv_cache_write_bf16: ctx.pipeline("kv_cache_write_bf16")?,
             split_qkv_rope_bf16: ctx.pipeline("split_qkv_rope_bf16")?,
+            split_qkv_rope_devpos_bf16: ctx.pipeline("split_qkv_rope_devpos_bf16")?,
             dummy_f32_buf: ctx.alloc_buffer(64)?,
             sdpa_causal_gqa_bf16: ctx.pipeline("sdpa_causal_gqa_bf16")?,
+            sdpa_causal_gqa_devlen_bf16: ctx.pipeline("sdpa_causal_gqa_devlen_bf16")?,
             sdpa_full_bf16: ctx.pipeline("sdpa_full_bf16")?,
             ctx,
             shared,
@@ -801,6 +807,32 @@ impl MetalOps {
         Ok(())
     }
 
+    /// Elementwise BF16 buffer copy (`dst[0..count] = src[0..count]`), keeping device buffer
+    /// addresses constant across steps for single-variant CUDA Graph capture.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] on bounds mismatch.
+    pub fn copy_bf16(
+        &self,
+        batch: &CommandBatch,
+        src: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        count: usize,
+    ) -> Result<(), MetalError> {
+        check_bf16_bounds("copy_bf16.src", src, 1, count)?;
+        check_bf16_bounds("copy_bf16.dst", dst, 1, count)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let n_u = to_u32("copy_bf16.count", count)?;
+        batch.set_pipeline(&self.copy_bf16);
+        batch.set_slice(0, src);
+        batch.set_slice(1, dst);
+        batch.set_bytes(2, &n_u);
+        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
+        Ok(())
+    }
+
     /// Applies precomputed LongRoPE `(cos_table, sin_table)` in-place to `x[batch, seq_len,
     /// num_heads, head_dim]`.
     ///
@@ -986,6 +1018,66 @@ impl MetalOps {
         Ok(())
     }
 
+    /// Graph-invariant fused QKV split + LongRoPE + KV cache write reading `pos_offset` from
+    /// device buffer `pos_dev[0]` (zero scalar param updates per decode step).
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] on bounds mismatch or odd `head_dim`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_qkv_rope_devpos_bf16(
+        &self,
+        batch_enc: &CommandBatch,
+        qkv: BufferSlice<'_>,
+        q_out: BufferSlice<'_>,
+        k_dst: BufferSlice<'_>,
+        v_dst: BufferSlice<'_>,
+        rope: Option<(&MetalBuffer, &MetalBuffer)>,
+        pos_dev: &MetalBuffer,
+        batch: usize,
+        seq_len: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<(), MetalError> {
+        if !head_dim.is_multiple_of(2) || head_dim == 0 {
+            return Err(MetalError::Shape(format!(
+                "split_qkv_rope_devpos head_dim must be non-zero even, got {head_dim}"
+            )));
+        }
+        let bl = batch
+            .checked_mul(seq_len)
+            .ok_or_else(|| MetalError::Shape("split_qkv_rope_devpos bl overflow".to_owned()))?;
+        let total_heads = num_heads + 2 * num_kv_heads;
+        check_bf16_bounds("split_qkv_devpos.qkv", qkv, bl, total_heads * head_dim)?;
+        check_bf16_bounds("split_qkv_devpos.q", q_out, bl, num_heads * head_dim)?;
+        if bl == 0 || total_heads == 0 {
+            return Ok(());
+        }
+        let (cos_buf, sin_buf, apply_rope) = match rope {
+            Some((c, s)) => (c, s, 1u32),
+            None => (&self.dummy_f32_buf, &self.dummy_f32_buf, 0u32),
+        };
+        let l_u = to_u32("split_qkv_devpos.seq_len", seq_len)?;
+        let h_u = to_u32("split_qkv_devpos.num_heads", num_heads)?;
+        let kh_u = to_u32("split_qkv_devpos.num_kv_heads", num_kv_heads)?;
+        let d_u = to_u32("split_qkv_devpos.head_dim", head_dim)?;
+        batch_enc.set_pipeline(&self.split_qkv_rope_devpos_bf16);
+        batch_enc.set_slice(0, qkv);
+        batch_enc.set_slice(1, q_out);
+        batch_enc.set_slice(2, k_dst);
+        batch_enc.set_slice(3, v_dst);
+        batch_enc.set_buffer(4, cos_buf, 0);
+        batch_enc.set_buffer(5, sin_buf, 0);
+        batch_enc.set_bytes(6, &l_u);
+        batch_enc.set_bytes(7, &h_u);
+        batch_enc.set_bytes(8, &kh_u);
+        batch_enc.set_bytes(9, &d_u);
+        batch_enc.set_buffer(10, pos_dev, 0);
+        batch_enc.set_bytes(11, &apply_rope);
+        batch_enc.dispatch_threads((head_dim / 2, total_heads, bl), (32, 4, 1));
+        Ok(())
+    }
+
     /// Encodes causal GQA SDPA (`B == 1`) against pre-allocated KV caches.
     ///
     /// # Errors
@@ -1046,6 +1138,64 @@ impl MetalOps {
         batch.set_bytes(4, &lq_u);
         batch.set_bytes(5, &tot_u);
         batch.set_bytes(6, &off_u);
+        batch.set_bytes(7, &nh_u);
+        batch.set_bytes(8, &nkv_u);
+        batch.set_bytes(9, &hd_u);
+        batch.set_bytes(10, &scale);
+        batch.dispatch_threadgroups((num_heads, l_q, 1), (32, 1, 1));
+        Ok(())
+    }
+
+    /// Graph-invariant causal GQA SDPA (`B == 1`) reading `total_kv_len` and `q_offset` from
+    /// device buffers `kv_len_dev[0]` and `pos_dev[0]` (zero scalar param updates per step).
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions or buffer sizes are invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sdpa_causal_gqa_devlen_bf16(
+        &self,
+        batch: &CommandBatch,
+        q: BufferSlice<'_>,
+        k_cache: &MetalBuffer,
+        v_cache: &MetalBuffer,
+        out: BufferSlice<'_>,
+        kv_len_dev: &MetalBuffer,
+        pos_dev: &MetalBuffer,
+        l_q: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        scale: f32,
+    ) -> Result<(), MetalError> {
+        if head_dim == 0
+            || head_dim > 256
+            || num_kv_heads == 0
+            || !num_heads.is_multiple_of(num_kv_heads)
+        {
+            return Err(MetalError::Shape(format!(
+                "invalid SDPA devlen heads/dim: H={num_heads}, H_kv={num_kv_heads}, D={head_dim}"
+            )));
+        }
+        let q_stride = num_heads
+            .checked_mul(head_dim)
+            .ok_or_else(|| MetalError::Shape("sdpa_devlen q_stride overflow".to_owned()))?;
+        check_bf16_bounds("sdpa_causal_devlen.q", q, l_q, q_stride)?;
+        check_bf16_bounds("sdpa_causal_devlen.out", out, l_q, q_stride)?;
+        if l_q == 0 {
+            return Ok(());
+        }
+        let lq_u = to_u32("sdpa_devlen.l_q", l_q)?;
+        let nh_u = to_u32("sdpa_devlen.num_heads", num_heads)?;
+        let nkv_u = to_u32("sdpa_devlen.num_kv_heads", num_kv_heads)?;
+        let hd_u = to_u32("sdpa_devlen.head_dim", head_dim)?;
+        batch.set_pipeline(&self.sdpa_causal_gqa_devlen_bf16);
+        batch.set_slice(0, q);
+        batch.set_buffer(1, k_cache, 0);
+        batch.set_buffer(2, v_cache, 0);
+        batch.set_slice(3, out);
+        batch.set_bytes(4, &lq_u);
+        batch.set_buffer(5, kv_len_dev, 0);
+        batch.set_buffer(6, pos_dev, 0);
         batch.set_bytes(7, &nh_u);
         batch.set_bytes(8, &nkv_u);
         batch.set_bytes(9, &hd_u);

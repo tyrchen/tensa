@@ -8,15 +8,26 @@
 //! - `vocab_size = 129280`, `bos_token_id = 0`, `eos_token_id = 1`
 
 use rand::{Rng, SeedableRng, rngs::StdRng};
+use tensa_core::PendingWork;
 
 use crate::{
     core::Precision,
     engine::error::{EngineError, Result},
     metal_runtime::{
-        ArenaSlot, CommandList, DeviceBuffer, MetalBuffer, MetalContext, SafetensorsReader,
-        ScratchArena, StorageMode, WeightMatrix, ops,
+        ArenaSlot, CommandBatch, CommandList, DeviceBuffer, MetalBuffer, MetalContext,
+        SafetensorsReader, ScratchArena, StorageMode, WeightMatrix, ops,
     },
 };
+
+/// In-flight single-token GPU decode submitted via [`DeepseekDecoder::submit_decode_step_async`].
+///
+/// Allows callers to overlap step-`t` host detokenization and streaming callbacks with step-`t+1`
+/// GPU execution.
+#[derive(Debug)]
+pub struct PendingSvgDecode {
+    pending: <CommandBatch as CommandList>::Pending,
+    next_kv_len: usize,
+}
 
 /// Number of transformer decoder layers.
 pub const LLM_LAYERS: usize = 12;
@@ -185,9 +196,11 @@ pub struct DecodeScratch {
     logits_bf16: ArenaSlot,
     argmax_vals: ArenaSlot,
     argmax_ids: ArenaSlot,
-    // Small shared host-visible buffers for 1-token input & 4-byte greedy/top-p output (or f32
-    // logits)
+    // Small shared host-visible buffers for 1-token input, device-side pos/kv_len (zero graph
+    // param updates), and 4-byte greedy/top-p output (or f32 logits).
     token_in: MetalBuffer,
+    pos_dev: MetalBuffer,
+    kv_len_dev: MetalBuffer,
     token_out: MetalBuffer,
     logits_f32: MetalBuffer,
 }
@@ -222,6 +235,8 @@ impl DecodeScratch {
         let argmax_ids = arena.reserve(256 * 4)?;
 
         let token_in = ctx.alloc_buffer(4, StorageMode::Shared)?;
+        let pos_dev = ctx.alloc_buffer(4, StorageMode::Shared)?;
+        let kv_len_dev = ctx.alloc_buffer(4, StorageMode::Shared)?;
         let token_out = ctx.alloc_buffer(4, StorageMode::Shared)?;
         let logits_f32 = ctx.alloc_buffer(LLM_VOCAB_SIZE * 4, StorageMode::Shared)?;
 
@@ -248,6 +263,8 @@ impl DecodeScratch {
             argmax_vals,
             argmax_ids,
             token_in,
+            pos_dev,
+            kv_len_dev,
             token_out,
             logits_f32,
         })
@@ -784,23 +801,25 @@ impl DeepseekDecoder {
         Ok(scratch.token_out.to_vec::<u32>()?[0])
     }
 
-    /// Executes ONE autoregressive decode step (`S == 1`) across all 12 layers + `lm_head` +
-    /// sampler inside a **single `MTLCommandBuffer`** with zero dynamic GPU allocations.
+    /// Submits ONE autoregressive decode step (`S == 1`) asynchronously with graph-invariant
+    /// device-buffer `pos_dev`/`kv_len_dev` (zero `cuGraphExecKernelNodeSetParams` updates on
+    /// CUDA), returning a [`PendingSvgDecode`] handle that must be awaited via
+    /// [`Self::finish_decode_step`].
     ///
     /// # Errors
     ///
-    /// Returns [`EngineError::ContextOverflow`] or propagates Metal execution errors.
+    /// Returns [`EngineError::ContextOverflow`] or propagates backend encoding errors.
     #[allow(clippy::too_many_arguments)]
-    pub fn decode_step(
+    pub fn submit_decode_step_async(
         &self,
         ctx: &MetalContext,
         token_id: u32,
-        kv: &mut KvCache,
+        kv: &KvCache,
         scratch: &mut DecodeScratch,
         temperature: f32,
         top_p: f32,
         rng: &mut StdRng,
-    ) -> Result<u32> {
+    ) -> Result<PendingSvgDecode> {
         let pos = kv.cur_len;
         if pos >= kv.capacity() {
             return Err(EngineError::ContextOverflow {
@@ -808,9 +827,11 @@ impl DeepseekDecoder {
                 capacity: kv.capacity(),
             });
         }
-        scratch.token_in.write_slice(&[token_id])?;
-
         let kv_len = pos + 1;
+        scratch.token_in.write_slice(&[token_id])?;
+        scratch.pos_dev.write_slice(&[pos as u32])?;
+        scratch.kv_len_dev.write_slice(&[kv_len as u32])?;
+
         let mut batch = ctx.begin_unretained_batch()?;
 
         ops::embed_lookup(
@@ -842,20 +863,20 @@ impl DeepseekDecoder {
                 scratch.arena.view(scratch.qkv)?,
                 1,
             )?;
-            ops::rope_and_kv_write_qkv(
+            ops::rope_and_kv_write_qkv_devpos(
                 ctx,
                 &mut batch,
                 scratch.arena.view(scratch.qkv)?,
                 scratch.arena.view(scratch.q)?,
                 kv.k_caches[l_idx].view(),
                 kv.v_caches[l_idx].view(),
+                scratch.pos_dev.view(),
                 1,
-                pos,
                 LLM_HEADS,
                 LLM_HEAD_DIM,
                 LLM_ROPE_THETA,
             )?;
-            ops::decode_flash_attn_split_kv(
+            ops::decode_flash_attn_split_kv_devlen(
                 ctx,
                 &mut batch,
                 scratch.arena.view(scratch.q)?,
@@ -864,8 +885,8 @@ impl DeepseekDecoder {
                 scratch.arena.view(scratch.partial_o)?,
                 scratch.arena.view(scratch.partial_m)?,
                 scratch.arena.view(scratch.partial_l)?,
+                scratch.kv_len_dev.view(),
                 scratch.arena.view(scratch.attn_out)?,
-                kv_len,
                 LLM_HEADS,
                 LLM_HEAD_DIM,
                 SPLIT_KV_PARTITIONS,
@@ -1015,8 +1036,6 @@ impl DeepseekDecoder {
             1,
         )?;
 
-        kv.cur_len = kv_len;
-
         if temperature <= 0.0 {
             ops::argmax_bf16(
                 ctx,
@@ -1042,8 +1061,49 @@ impl DeepseekDecoder {
                 rand_u,
             )?;
         }
-        batch.commit_and_wait()?;
+        let pending = batch.commit_async();
+        Ok(PendingSvgDecode {
+            pending,
+            next_kv_len: kv_len,
+        })
+    }
+
+    /// Awaits an in-flight [`PendingSvgDecode`], commits `kv.cur_len`, and reads the sampled token.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU execution or readback errors.
+    pub fn finish_decode_step(
+        &self,
+        pending: PendingSvgDecode,
+        kv: &mut KvCache,
+        scratch: &DecodeScratch,
+    ) -> Result<u32> {
+        pending.pending.wait()?;
+        kv.cur_len = pending.next_kv_len;
         Ok(scratch.token_out.to_vec::<u32>()?[0])
+    }
+
+    /// Executes ONE autoregressive decode step (`S == 1`) across all 12 layers + `lm_head` +
+    /// sampler inside a **single `MTLCommandBuffer`** with zero dynamic GPU allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::ContextOverflow`] or propagates Metal execution errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_step(
+        &self,
+        ctx: &MetalContext,
+        token_id: u32,
+        kv: &mut KvCache,
+        scratch: &mut DecodeScratch,
+        temperature: f32,
+        top_p: f32,
+        rng: &mut StdRng,
+    ) -> Result<u32> {
+        let pending =
+            self.submit_decode_step_async(ctx, token_id, kv, scratch, temperature, top_p, rng)?;
+        self.finish_decode_step(pending, kv, scratch)
     }
 
     /// Reads the `f32` logits from the most recent `prefill` / `decode_step` when needed for tests.

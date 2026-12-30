@@ -1152,3 +1152,149 @@ fn e2e_metal_logits_bf16_to_f32_and_sample_top_p_bf16_invariants() -> TestResult
     assert_eq!(tok_hi, 777);
     Ok(())
 }
+
+#[test]
+fn e2e_metal_devpos_devlen_16step_decode_parity() -> TestResult {
+    let ctx = MetalContext::new()?;
+    let (nh, hd, max_seq, num_splits) = (4usize, 128usize, 32usize, 4usize);
+    let dim = nh * hd;
+    let rope_theta = 10_000.0_f32;
+    let prefill_s = 4usize;
+    let decode_steps = 16usize;
+
+    let qkv_prefill = to_bf16(&det_f32(301, prefill_s * 3 * dim, 0.5));
+    let qkv_prefill_buf = ctx.buffer_from_slice(&qkv_prefill)?;
+
+    // Scalar reference KV cache & buffers.
+    let k_ref = ctx.alloc_buffer(max_seq * dim * 2, StorageMode::Shared)?;
+    let v_ref = ctx.alloc_buffer(max_seq * dim * 2, StorageMode::Shared)?;
+    let q_ref = ctx.alloc_buffer(prefill_s * dim * 2, StorageMode::Shared)?;
+    let out_ref = ctx.alloc_buffer(dim * 2, StorageMode::Shared)?;
+
+    // Graph-invariant devpos/devlen KV cache & buffers.
+    let k_dev = ctx.alloc_buffer(max_seq * dim * 2, StorageMode::Shared)?;
+    let v_dev = ctx.alloc_buffer(max_seq * dim * 2, StorageMode::Shared)?;
+    let q_dev = ctx.alloc_buffer(prefill_s * dim * 2, StorageMode::Shared)?;
+    let out_dev = ctx.alloc_buffer(dim * 2, StorageMode::Shared)?;
+    let mut pos_dev = ctx.alloc_buffer(4, StorageMode::Shared)?;
+    let mut kv_len_dev = ctx.alloc_buffer(4, StorageMode::Shared)?;
+
+    let partial_o = ctx.alloc_buffer(nh * num_splits * hd * 4, StorageMode::Shared)?;
+    let partial_m = ctx.alloc_buffer(nh * num_splits * 4, StorageMode::Shared)?;
+    let partial_l = ctx.alloc_buffer(nh * num_splits * 4, StorageMode::Shared)?;
+
+    // Identical 4-token prefill into both caches.
+    {
+        let mut batch = ctx.begin_batch()?;
+        ops::rope_and_kv_write_qkv(
+            &ctx,
+            &mut batch,
+            qkv_prefill_buf.view(),
+            q_ref.view(),
+            k_ref.view(),
+            v_ref.view(),
+            prefill_s,
+            0,
+            nh,
+            hd,
+            rope_theta,
+        )?;
+        ops::rope_and_kv_write_qkv(
+            &ctx,
+            &mut batch,
+            qkv_prefill_buf.view(),
+            q_dev.view(),
+            k_dev.view(),
+            v_dev.view(),
+            prefill_s,
+            0,
+            nh,
+            hd,
+            rope_theta,
+        )?;
+        batch.commit_and_wait()?;
+    }
+
+    // 16 single-token decode steps comparing scalar vs devpos/devlen paths.
+    for step in 0..decode_steps {
+        let pos = prefill_s + step;
+        let kv_len = pos + 1;
+        let qkv_step = to_bf16(&det_f32(400 + step as u64, 3 * dim, 0.5));
+        let qkv_buf = ctx.buffer_from_slice(&qkv_step)?;
+        pos_dev.write_slice(&[pos as u32])?;
+        kv_len_dev.write_slice(&[kv_len as u32])?;
+
+        let mut batch = ctx.begin_batch()?;
+        ops::rope_and_kv_write_qkv(
+            &ctx,
+            &mut batch,
+            qkv_buf.view(),
+            q_ref.view(),
+            k_ref.view(),
+            v_ref.view(),
+            1,
+            pos,
+            nh,
+            hd,
+            rope_theta,
+        )?;
+        ops::decode_flash_attn_split_kv(
+            &ctx,
+            &mut batch,
+            q_ref.view(),
+            k_ref.view(),
+            v_ref.view(),
+            partial_o.view(),
+            partial_m.view(),
+            partial_l.view(),
+            out_ref.view(),
+            kv_len,
+            nh,
+            hd,
+            num_splits,
+        )?;
+        ops::rope_and_kv_write_qkv_devpos(
+            &ctx,
+            &mut batch,
+            qkv_buf.view(),
+            q_dev.view(),
+            k_dev.view(),
+            v_dev.view(),
+            pos_dev.view(),
+            1,
+            nh,
+            hd,
+            rope_theta,
+        )?;
+        ops::decode_flash_attn_split_kv_devlen(
+            &ctx,
+            &mut batch,
+            q_dev.view(),
+            k_dev.view(),
+            v_dev.view(),
+            partial_o.view(),
+            partial_m.view(),
+            partial_l.view(),
+            kv_len_dev.view(),
+            out_dev.view(),
+            nh,
+            hd,
+            num_splits,
+        )?;
+        batch.commit_and_wait()?;
+
+        let got_ref = read_bf16(&out_ref, dim)?;
+        let got_dev = read_bf16(&out_dev, dim)?;
+        assert!(
+            cosine_sim(&got_ref, &got_dev) > 0.9999,
+            "step {step} devpos/devlen cosine mismatch"
+        );
+        for (i, (a, b)) in got_ref.iter().zip(got_dev.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "step {step} idx {i}: scalar={a} vs devpos={b}"
+            );
+        }
+    }
+    Ok(())
+}

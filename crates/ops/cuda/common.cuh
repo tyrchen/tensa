@@ -1396,4 +1396,30 @@ __device__ __forceinline__ uint tensa_select_u32_16(const uint (&a)[16], uint i)
     }
 }
 
+__device__ __forceinline__ ulong tensa_select_u64_32(const ulong (&a)[32], uint i) {
+    switch (i) {
+        case  0u: return a[ 0]; case  1u: return a[ 1]; case  2u: return a[ 2]; case  3u: return a[ 3];
+        case  4u: return a[ 4]; case  5u: return a[ 5]; case  6u: return a[ 6]; case  7u: return a[ 7];
+        case  8u: return a[ 8]; case  9u: return a[ 9]; case 10u: return a[10]; case 11u: return a[11];
+        case 12u: return a[12]; case 13u: return a[13]; case 14u: return a[14]; case 15u: return a[15];
+        case 16u: return a[16]; case 17u: return a[17]; case 18u: return a[18]; case 19u: return a[19];
+        case 20u: return a[20]; case 21u: return a[21]; case 22u: return a[22]; case 23u: return a[23];
+        case 24u: return a[24]; case 25u: return a[25]; case 26u: return a[26]; case 27u: return a[27];
+        case 28u: return a[28]; case 29u: return a[29]; case 30u: return a[30]; default:  return a[31];
+    }
+}
+
+__device__ __forceinline__ uint tensa_select_u32_32(const uint (&a)[32], uint i) {
+    switch (i) {
+        case  0u: return a[ 0]; case  1u: return a[ 1]; case  2u: return a[ 2]; case  3u: return a[ 3];
+        case  4u: return a[ 4]; case  5u: return a[ 5]; case  6u: return a[ 6]; case  7u: return a[ 7];
+        case  8u: return a[ 8]; case  9u: return a[ 9]; case 10u: return a[10]; case 11u: return a[11];
+        case 12u: return a[12]; case 13u: return a[13]; case 14u: return a[14]; case 15u: return a[15];
+        case 16u: return a[16]; case 17u: return a[17]; case 18u: return a[18]; case 19u: return a[19];
+        case 20u: return a[20]; case 21u: return a[21]; case 22u: return a[22]; case 23u: return a[23];
+        case 24u: return a[24]; case 25u: return a[25]; case 26u: return a[26]; case 27u: return a[27];
+        case 28u: return a[28]; case 29u: return a[29]; case 30u: return a[30]; default:  return a[31];
+    }
+}
+
 #endif  // TENSA_COMMON_CUH

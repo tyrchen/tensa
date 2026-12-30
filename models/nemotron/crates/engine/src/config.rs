@@ -9,12 +9,56 @@
 //! - ModelOpt NVFP4 (`layers_block_type` with `"linear_attention"` / `"full_attention"` aliases)
 #![forbid(unsafe_code)]
 
-use std::{fs::File, io::Read, path::Path};
+use std::{fs::File, io::Read, path::Path, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 use tensa_core::{CheckpointRoot, FileName};
+pub use tensa_ops::mamba2::SsmStatePrecision;
 
 use crate::error::{NemotronError, Result};
+
+/// Optional load-time quantization policy for BF16 `lm_head` or Attention projections
+/// (reclaims ~350-700 MB/tok of memory bandwidth on ModelOpt NVFP4 checkpoints where
+/// `lm_head` or Attention projections were left in BF16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum LoadTimeQuantBits {
+    /// Keep native checkpoint precision (default).
+    #[default]
+    None,
+    /// Quantize BF16 weights to MLX-compatible affine Q8 (`group_size = 64`) at load time.
+    Q8,
+    /// Quantize BF16 weights to MLX-compatible affine Q4 (`group_size = 64`) at load time.
+    Q4,
+}
+
+impl LoadTimeQuantBits {
+    /// Bit width when enabled (`Some(8)` or `Some(4)`), or `None` when disabled.
+    #[must_use]
+    pub const fn bits(self) -> Option<u32> {
+        match self {
+            Self::None => None,
+            Self::Q8 => Some(8),
+            Self::Q4 => Some(4),
+        }
+    }
+}
+
+impl FromStr for LoadTimeQuantBits {
+    type Err = NemotronError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "bf16" | "off" | "0" => Ok(Self::None),
+            "q8" | "int8" | "8" => Ok(Self::Q8),
+            "q4" | "int4" | "4" => Ok(Self::Q4),
+            other => Err(NemotronError::InvalidConfig(format!(
+                "unsupported load-time quant mode `{other}` (expected none, q8, or q4)"
+            ))),
+        }
+    }
+}
 
 const MAX_CONFIG_BYTES: usize = 2 * 1024 * 1024;
 
@@ -427,6 +471,15 @@ pub struct NemotronConfig {
     pub block_types: Vec<BlockType>,
     /// Optional MLX affine quantization metadata parsed from `config.json`.
     pub mlx_quant: Option<MlxQuantConfig>,
+    /// Mamba-2 SSM recurrent state precision (`Fp32`, `Fp16`, or `Int8PerRow`).
+    /// Overridable via `TENSA_NEMOTRON_SSM_PRECISION`.
+    pub ssm_state_precision: SsmStatePrecision,
+    /// Optional load-time quantization for BF16 `lm_head` (`None`, `Q8`, `Q4`).
+    /// Overridable via `TENSA_NEMOTRON_LM_HEAD_QUANT`.
+    pub lm_head_quant: LoadTimeQuantBits,
+    /// Optional load-time quantization for BF16 Attention projections (`None`, `Q8`, `Q4`).
+    /// Overridable via `TENSA_NEMOTRON_ATTN_QUANT`.
+    pub attn_proj_quant: LoadTimeQuantBits,
 }
 
 impl NemotronConfig {
@@ -593,6 +646,19 @@ impl NemotronConfig {
                 .or(raw.quantization_config.as_ref()),
         )?;
 
+        let ssm_state_precision = std::env::var("TENSA_NEMOTRON_SSM_PRECISION")
+            .ok()
+            .and_then(|v| v.parse::<SsmStatePrecision>().ok())
+            .unwrap_or_default();
+        let lm_head_quant = std::env::var("TENSA_NEMOTRON_LM_HEAD_QUANT")
+            .ok()
+            .and_then(|v| v.parse::<LoadTimeQuantBits>().ok())
+            .unwrap_or_default();
+        let attn_proj_quant = std::env::var("TENSA_NEMOTRON_ATTN_QUANT")
+            .ok()
+            .and_then(|v| v.parse::<LoadTimeQuantBits>().ok())
+            .unwrap_or_default();
+
         let cfg = Self {
             vocab_size: raw.vocab_size,
             hidden_size: raw.hidden_size,
@@ -626,6 +692,9 @@ impl NemotronConfig {
             pad_token_id: raw.pad_token_id,
             block_types,
             mlx_quant,
+            ssm_state_precision,
+            lm_head_quant,
+            attn_proj_quant,
         };
         cfg.validate()?;
         Ok(cfg)

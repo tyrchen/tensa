@@ -2,19 +2,80 @@
 //! `tensa-nemotron` (`clade:RFC-160`).
 #![forbid(unsafe_code)]
 
-use tensa_core::{Backend, DeviceBuffer, SafetensorsRepo};
-use tensa_ops::Relu2MoeParams;
+use tensa_core::{Backend, DeviceBuffer, QuantWeight, SafetensorsRepo};
+use tensa_ops::{Relu2MoeParams, moe_relu2::MoeDownSharedAddParams};
 
 use crate::{
-    config::{LayerSlot, MoeSlotIdx, NemotronConfig, NemotronSchedule},
+    config::{LayerSlot, LoadTimeQuantBits, MoeSlotIdx, NemotronConfig, NemotronSchedule},
     error::{NemotronError, Result},
     ops::NemotronOps,
     weights::{
         NemotronLinearTag, NemotronSideWeights, NemotronWeightBackend, NemotronWeightFormat,
         side_weights_bytes,
     },
-    weights_io::{load_bf16_buf, read_raw_bytes, to_bf16_bytes},
+    weights_io::{load_bf16_buf, read_raw_bytes, to_bf16_bytes, try_load_bf16_as_quant},
 };
+
+#[derive(Debug)]
+enum Bf16OrQuant<B: Backend> {
+    Bf16(B::Buffer),
+    Quant(QuantWeight<B>),
+}
+
+impl<B: Backend> Bf16OrQuant<B> {
+    fn load(
+        dev: &B,
+        repo: &SafetensorsRepo,
+        name: &str,
+        out_dim: usize,
+        in_dim: usize,
+        quant_bits: LoadTimeQuantBits,
+    ) -> Result<Self> {
+        if let Some(qw) = try_load_bf16_as_quant(dev, repo, name, out_dim, in_dim, quant_bits)? {
+            Ok(Self::Quant(qw))
+        } else {
+            Ok(Self::Bf16(load_bf16_buf(
+                dev,
+                repo,
+                name,
+                out_dim * in_dim,
+            )?))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn linear_bf16(
+        &self,
+        enc: &mut B::Batch,
+        ops: &NemotronOps<B>,
+        x_bf16: B::View<'_>,
+        out_bf16: B::View<'_>,
+        m: usize,
+        in_dim: usize,
+        out_dim: usize,
+    ) -> Result<()> {
+        match self {
+            Self::Bf16(buf) => {
+                ops.linear_bf16(enc, x_bf16, buf.view(), out_bf16, m, in_dim, out_dim)?;
+                Ok(())
+            }
+            Self::Quant(q) => {
+                let m_u = u32::try_from(m)
+                    .map_err(|_| NemotronError::InvalidArgument(format!("m overflow: {m}")))?;
+                ops.quant
+                    .linear_affine_quantized(enc, x_bf16, q.as_view(), out_bf16, m_u)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn memory_bytes(&self) -> u64 {
+        match self {
+            Self::Bf16(b) => b.len_bytes() as u64,
+            Self::Quant(q) => q.memory_bytes() as u64,
+        }
+    }
+}
 
 #[derive(Debug)]
 struct Bf16StackedExperts<B: Backend> {
@@ -30,13 +91,13 @@ struct Bf16StackedExperts<B: Backend> {
 pub struct Bf16Weights<B: Backend> {
     cfg: NemotronConfig,
     embeddings: B::Buffer,
-    lm_head: Option<B::Buffer>,
+    lm_head: Option<Bf16OrQuant<B>>,
     mamba_in: Vec<B::Buffer>,
     mamba_out: Vec<B::Buffer>,
-    attn_q: Vec<B::Buffer>,
-    attn_k: Vec<B::Buffer>,
-    attn_v: Vec<B::Buffer>,
-    attn_o: Vec<B::Buffer>,
+    attn_q: Vec<Bf16OrQuant<B>>,
+    attn_k: Vec<Bf16OrQuant<B>>,
+    attn_v: Vec<Bf16OrQuant<B>>,
+    attn_o: Vec<Bf16OrQuant<B>>,
     moe: Vec<Bf16StackedExperts<B>>,
     mlp_up: Vec<B::Buffer>,
     mlp_down: Vec<B::Buffer>,
@@ -58,11 +119,13 @@ impl<B: Backend> Bf16Weights<B> {
         let lm_head = if cfg.tie_word_embeddings {
             None
         } else {
-            Some(load_bf16_buf(
+            Some(Bf16OrQuant::load(
                 dev,
                 repo,
                 "lm_head.weight",
-                cfg.vocab_size * d,
+                cfg.vocab_size,
+                d,
+                cfg.lm_head_quant,
             )?)
         };
 
@@ -100,29 +163,37 @@ impl<B: Backend> Bf16Weights<B> {
                     let pfx = format!("backbone.layers.{}.mixer", global.0);
                     let q_dim = cfg.num_attention_heads * cfg.head_dim;
                     let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
-                    attn_q.push(load_bf16_buf(
+                    attn_q.push(Bf16OrQuant::load(
                         dev,
                         repo,
                         &format!("{pfx}.q_proj.weight"),
-                        q_dim * d,
+                        q_dim,
+                        d,
+                        cfg.attn_proj_quant,
                     )?);
-                    attn_k.push(load_bf16_buf(
+                    attn_k.push(Bf16OrQuant::load(
                         dev,
                         repo,
                         &format!("{pfx}.k_proj.weight"),
-                        kv_dim * d,
+                        kv_dim,
+                        d,
+                        cfg.attn_proj_quant,
                     )?);
-                    attn_v.push(load_bf16_buf(
+                    attn_v.push(Bf16OrQuant::load(
                         dev,
                         repo,
                         &format!("{pfx}.v_proj.weight"),
-                        kv_dim * d,
+                        kv_dim,
+                        d,
+                        cfg.attn_proj_quant,
                     )?);
-                    attn_o.push(load_bf16_buf(
+                    attn_o.push(Bf16OrQuant::load(
                         dev,
                         repo,
                         &format!("{pfx}.o_proj.weight"),
-                        d * q_dim,
+                        d,
+                        q_dim,
+                        cfg.attn_proj_quant,
                     )?);
                 }
                 LayerSlot::Moe { global, .. } => {
@@ -194,12 +265,15 @@ impl<B: Backend> Bf16Weights<B> {
 
         let mut bytes = side_weights_bytes(&side)
             + embeddings.len_bytes() as u64
-            + lm_head.as_ref().map_or(0, |b| b.len_bytes()) as u64;
-        for v in [
-            &mamba_in, &mamba_out, &attn_q, &attn_k, &attn_v, &attn_o, &mlp_up, &mlp_down,
-        ] {
+            + lm_head.as_ref().map_or(0, Bf16OrQuant::memory_bytes);
+        for v in [&mamba_in, &mamba_out, &mlp_up, &mlp_down] {
             for b in v {
                 bytes += b.len_bytes() as u64;
+            }
+        }
+        for v in [&attn_q, &attn_k, &attn_v, &attn_o] {
+            for item in v {
+                bytes += item.memory_bytes();
             }
         }
         for m in &moe {
@@ -255,6 +329,7 @@ impl<B: Backend> NemotronWeightBackend<B> for Bf16Weights<B> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn linear_bf16(
         &self,
         enc: &mut B::Batch,
@@ -265,6 +340,65 @@ impl<B: Backend> NemotronWeightBackend<B> for Bf16Weights<B> {
         m: usize,
     ) -> Result<()> {
         let d = self.cfg.hidden_size;
+        match tag {
+            NemotronLinearTag::AttnQ(s) => {
+                let w = self.attn_q.get(s.0).ok_or_else(|| {
+                    NemotronError::InvalidArgument(format!("missing BF16 weight for {tag:?}"))
+                })?;
+                return w.linear_bf16(
+                    enc,
+                    ops,
+                    x_bf16,
+                    out_bf16,
+                    m,
+                    d,
+                    self.cfg.num_attention_heads * self.cfg.head_dim,
+                );
+            }
+            NemotronLinearTag::AttnK(s) => {
+                let w = self.attn_k.get(s.0).ok_or_else(|| {
+                    NemotronError::InvalidArgument(format!("missing BF16 weight for {tag:?}"))
+                })?;
+                return w.linear_bf16(
+                    enc,
+                    ops,
+                    x_bf16,
+                    out_bf16,
+                    m,
+                    d,
+                    self.cfg.num_key_value_heads * self.cfg.head_dim,
+                );
+            }
+            NemotronLinearTag::AttnV(s) => {
+                let w = self.attn_v.get(s.0).ok_or_else(|| {
+                    NemotronError::InvalidArgument(format!("missing BF16 weight for {tag:?}"))
+                })?;
+                return w.linear_bf16(
+                    enc,
+                    ops,
+                    x_bf16,
+                    out_bf16,
+                    m,
+                    d,
+                    self.cfg.num_key_value_heads * self.cfg.head_dim,
+                );
+            }
+            NemotronLinearTag::AttnO(s) => {
+                let w = self.attn_o.get(s.0).ok_or_else(|| {
+                    NemotronError::InvalidArgument(format!("missing BF16 weight for {tag:?}"))
+                })?;
+                return w.linear_bf16(
+                    enc,
+                    ops,
+                    x_bf16,
+                    out_bf16,
+                    m,
+                    self.cfg.num_attention_heads * self.cfg.head_dim,
+                    d,
+                );
+            }
+            _ => {}
+        }
         let (buf, in_dim, out_dim) = match tag {
             NemotronLinearTag::MambaIn(s) => {
                 (self.mamba_in.get(s.0), d, self.cfg.mamba_in_proj_dim())
@@ -272,26 +406,6 @@ impl<B: Backend> NemotronWeightBackend<B> for Bf16Weights<B> {
             NemotronLinearTag::MambaOut(s) => {
                 (self.mamba_out.get(s.0), self.cfg.mamba_d_inner(), d)
             }
-            NemotronLinearTag::AttnQ(s) => (
-                self.attn_q.get(s.0),
-                d,
-                self.cfg.num_attention_heads * self.cfg.head_dim,
-            ),
-            NemotronLinearTag::AttnK(s) => (
-                self.attn_k.get(s.0),
-                d,
-                self.cfg.num_key_value_heads * self.cfg.head_dim,
-            ),
-            NemotronLinearTag::AttnV(s) => (
-                self.attn_v.get(s.0),
-                d,
-                self.cfg.num_key_value_heads * self.cfg.head_dim,
-            ),
-            NemotronLinearTag::AttnO(s) => (
-                self.attn_o.get(s.0),
-                self.cfg.num_attention_heads * self.cfg.head_dim,
-                d,
-            ),
             NemotronLinearTag::MoeSharedUp(s) => (
                 self.moe.get(s.0).and_then(|e| e.shared_up.as_ref()),
                 d,
@@ -306,6 +420,10 @@ impl<B: Backend> NemotronWeightBackend<B> for Bf16Weights<B> {
             NemotronLinearTag::MlpDown(s) => {
                 (self.mlp_down.get(s.0), self.cfg.intermediate_size, d)
             }
+            NemotronLinearTag::AttnQ(_)
+            | NemotronLinearTag::AttnK(_)
+            | NemotronLinearTag::AttnV(_)
+            | NemotronLinearTag::AttnO(_) => (None, 0, 0),
         };
         let b = buf.ok_or_else(|| {
             NemotronError::InvalidArgument(format!("missing BF16 weight for {tag:?}"))
@@ -356,6 +474,123 @@ impl<B: Backend> NemotronWeightBackend<B> for Bf16Weights<B> {
         Ok(())
     }
 
+    fn supports_split_moe_small(&self) -> bool {
+        true
+    }
+
+    fn moe_routed_up_small_bf16(
+        &self,
+        enc: &mut B::Batch,
+        ops: &NemotronOps<B>,
+        slot: MoeSlotIdx,
+        x_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        inter_bf16: B::View<'_>,
+        num_tokens: usize,
+    ) -> Result<()> {
+        let m = self
+            .moe
+            .get(slot.0)
+            .ok_or_else(|| NemotronError::InvalidArgument(format!("invalid MoE slot {slot:?}")))?;
+        let p = Relu2MoeParams {
+            num_tokens: num_tokens as u32,
+            top_k: self.cfg.num_experts_per_tok as u32,
+            hidden_dim: self.cfg.hidden_size as u32,
+            inter_dim: self.cfg.moe_intermediate_size as u32,
+            num_experts: self.cfg.n_routed_experts as u32,
+            group_size: 1,
+            outer_denom: 1.0,
+            pad0: 0,
+        };
+        ops.relu2_moe.bf16_moe_up_relu2_bf16(
+            enc,
+            x_bf16,
+            m.w1.view(),
+            topk_idx_u32,
+            inter_bf16,
+            p,
+        )?;
+        Ok(())
+    }
+
+    fn moe_routed_down_small_f32(
+        &self,
+        enc: &mut B::Batch,
+        ops: &NemotronOps<B>,
+        slot: MoeSlotIdx,
+        inter_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        out_f32: B::View<'_>,
+        num_tokens: usize,
+    ) -> Result<()> {
+        let m = self
+            .moe
+            .get(slot.0)
+            .ok_or_else(|| NemotronError::InvalidArgument(format!("invalid MoE slot {slot:?}")))?;
+        let p = Relu2MoeParams {
+            num_tokens: num_tokens as u32,
+            top_k: self.cfg.num_experts_per_tok as u32,
+            hidden_dim: self.cfg.hidden_size as u32,
+            inter_dim: self.cfg.moe_intermediate_size as u32,
+            num_experts: self.cfg.n_routed_experts as u32,
+            group_size: 1,
+            outer_denom: 1.0,
+            pad0: 0,
+        };
+        ops.relu2_moe.bf16_moe_down_combine_f32(
+            enc,
+            inter_bf16,
+            m.w2.view(),
+            topk_idx_u32,
+            topk_w_f32,
+            out_f32,
+            p,
+        )?;
+        Ok(())
+    }
+
+    fn try_moe_down_shared_add_bf16(
+        &self,
+        enc: &mut B::Batch,
+        ops: &NemotronOps<B>,
+        slot: MoeSlotIdx,
+        inter_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        shared_inter_bf16: B::View<'_>,
+        hidden_bf16: B::View<'_>,
+        num_tokens: usize,
+    ) -> Result<bool> {
+        let Some(m) = self.moe.get(slot.0) else {
+            return Ok(false);
+        };
+        let Some(sh_w2) = m.shared_down.as_ref() else {
+            return Ok(false);
+        };
+        let p = MoeDownSharedAddParams {
+            num_tokens: num_tokens as u32,
+            top_k: self.cfg.num_experts_per_tok as u32,
+            hidden_dim: self.cfg.hidden_size as u32,
+            inter_dim: self.cfg.moe_intermediate_size as u32,
+            num_experts: self.cfg.n_routed_experts as u32,
+            group_size: 1,
+            shared_inter_dim: self.cfg.moe_shared_expert_intermediate_size as u32,
+            shared_group_size: 1,
+        };
+        Ok(ops.relu2_moe.try_bf16_moe_down_shared_add_bf16(
+            enc,
+            inter_bf16,
+            m.w2.view(),
+            topk_idx_u32,
+            topk_w_f32,
+            shared_inter_bf16,
+            sh_w2.view(),
+            hidden_bf16,
+            p,
+        )?)
+    }
+
     fn lm_head_bf16(
         &self,
         enc: &mut B::Batch,
@@ -364,17 +599,28 @@ impl<B: Backend> NemotronWeightBackend<B> for Bf16Weights<B> {
         logits_bf16: B::View<'_>,
         m: usize,
     ) -> Result<()> {
-        let head = self.lm_head.as_ref().unwrap_or(&self.embeddings);
-        ops.linear_bf16(
-            enc,
-            x_bf16,
-            head.view(),
-            logits_bf16,
-            m,
-            self.cfg.hidden_size,
-            self.cfg.vocab_size,
-        )?;
-        Ok(())
+        if let Some(ref head) = self.lm_head {
+            head.linear_bf16(
+                enc,
+                ops,
+                x_bf16,
+                logits_bf16,
+                m,
+                self.cfg.hidden_size,
+                self.cfg.vocab_size,
+            )
+        } else {
+            ops.linear_bf16(
+                enc,
+                x_bf16,
+                self.embeddings.view(),
+                logits_bf16,
+                m,
+                self.cfg.hidden_size,
+                self.cfg.vocab_size,
+            )?;
+            Ok(())
+        }
     }
 
     fn lm_head_argmax_u32(
@@ -386,18 +632,45 @@ impl<B: Backend> NemotronWeightBackend<B> for Bf16Weights<B> {
         partial_idxs_u32: B::View<'_>,
         out_idx_u32: B::View<'_>,
     ) -> Result<bool> {
-        let head = self.lm_head.as_ref().unwrap_or(&self.embeddings);
-        ops.quant.lm_head_argmax_bf16(
-            enc,
-            x_bf16,
-            head.view(),
-            partial_vals_f32,
-            partial_idxs_u32,
-            out_idx_u32,
-            self.cfg.vocab_size as u32,
-            self.cfg.hidden_size as u32,
-        )?;
-        Ok(true)
+        match self.lm_head.as_ref() {
+            Some(Bf16OrQuant::Quant(q)) => {
+                ops.quant.lm_head_argmax_quantized(
+                    enc,
+                    x_bf16,
+                    q.as_view(),
+                    partial_vals_f32,
+                    partial_idxs_u32,
+                    out_idx_u32,
+                )?;
+                Ok(true)
+            }
+            Some(Bf16OrQuant::Bf16(buf)) => {
+                ops.quant.lm_head_argmax_bf16(
+                    enc,
+                    x_bf16,
+                    buf.view(),
+                    partial_vals_f32,
+                    partial_idxs_u32,
+                    out_idx_u32,
+                    self.cfg.vocab_size as u32,
+                    self.cfg.hidden_size as u32,
+                )?;
+                Ok(true)
+            }
+            None => {
+                ops.quant.lm_head_argmax_bf16(
+                    enc,
+                    x_bf16,
+                    self.embeddings.view(),
+                    partial_vals_f32,
+                    partial_idxs_u32,
+                    out_idx_u32,
+                    self.cfg.vocab_size as u32,
+                    self.cfg.hidden_size as u32,
+                )?;
+                Ok(true)
+            }
+        }
     }
 
     fn side_weights(&self) -> &NemotronSideWeights<B> {

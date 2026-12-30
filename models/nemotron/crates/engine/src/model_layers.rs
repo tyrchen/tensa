@@ -13,7 +13,7 @@ use tensa_ops::{
 };
 
 use crate::{
-    cache::{AttnLayerCache, NemotronCache},
+    cache::{AttnLayerCache, NemotronCache, SsmStateBuffer},
     config::{AttnSlotIdx, LayerSlot, MambaSlotIdx, MlpSlotIdx, MoeSlotIdx},
     error::{NemotronError, Result},
     model::{NemotronEngine, SPLIT_KV_MIN_LEN},
@@ -247,7 +247,19 @@ impl<B: Backend> NemotronEngine<B> {
             pad0: 0,
             pad1: 0,
         };
-        if let Some(stage) = spec_stage
+        if t == 1 && spec_stage.is_none() && mid_snap.is_none() {
+            // Single-token decode updates conv_state in-place so B=1 CUDA Graph buffer addresses
+            // stay 100% invariant (1 graph variant instead of 2 ping-pong variants).
+            self.ops.mamba2.conv1d_silu_step_inplace_bf16(
+                enc,
+                proj_in,
+                state.active_conv_buf().view(),
+                side.conv_w.view(),
+                side.conv_b.as_ref().map(DeviceBuffer::view),
+                x_bc,
+                conv_p,
+            )?;
+        } else if let Some(stage) = spec_stage
             && (2..=4).contains(&t)
         {
             self.ops.mamba2.conv1d_silu_verify_bf16(
@@ -296,157 +308,272 @@ impl<B: Backend> NemotronEngine<B> {
         // 3. Selective SSM recurrence (T == 1 step, 2..=4 zero-replay verify, or Chunked SSD)
         let (dt_min, dt_max) = self.cfg.time_step_limit;
         let chunk_q = self.cfg.chunk_size.clamp(1, MAMBA2_MAX_CHUNK_SIZE);
+        let h = self.cfg.mamba_num_heads;
+        let dh = self.cfg.mamba_head_dim;
+        let ns = self.cfg.ssm_state_size;
+        let ssm_rows = h * dh;
+        let ssm_elems = ssm_rows * ns;
         if t == 1 {
             let ssm_p = Mamba2SsmParams {
                 num_tokens: 1,
                 in_stride: in_stride as u32,
                 dt_off: (d_inner + conv_dim) as u32,
                 conv_dim: conv_dim as u32,
-                num_heads: self.cfg.mamba_num_heads as u32,
-                d_head: self.cfg.mamba_head_dim as u32,
-                n_state: self.cfg.ssm_state_size as u32,
+                num_heads: h as u32,
+                d_head: dh as u32,
+                n_state: ns as u32,
                 n_groups: self.cfg.n_groups as u32,
                 chunk_size: chunk_q as u32,
                 num_chunks: 1,
                 dt_min,
                 dt_max,
             };
-            self.ops.mamba2.ssm_step_f32(
-                enc,
-                x_bc,
-                proj_in,
-                side.a_log.view(),
-                side.dt_bias.view(),
-                side.d_skip.view(),
-                state.ssm_state_f32.view(),
-                y_f32,
-                ssm_p,
-            )?;
-        } else if let Some(stage) = spec_stage
-            && (2..=4).contains(&t)
-        {
-            let ssm_p = Mamba2SsmParams {
-                num_tokens: t as u32,
-                in_stride: in_stride as u32,
-                dt_off: (d_inner + conv_dim) as u32,
-                conv_dim: conv_dim as u32,
-                num_heads: self.cfg.mamba_num_heads as u32,
-                d_head: self.cfg.mamba_head_dim as u32,
-                n_state: self.cfg.ssm_state_size as u32,
-                n_groups: self.cfg.n_groups as u32,
-                chunk_size: chunk_q as u32,
-                num_chunks: 1,
-                dt_min,
-                dt_max,
-            };
-            self.ops.mamba2.ssm_verify_f32(
-                enc,
-                x_bc,
-                proj_in,
-                side.a_log.view(),
-                side.dt_bias.view(),
-                side.d_skip.view(),
-                state.ssm_state_f32.view(),
-                stage.ssm_stage_view(slot)?,
-                y_f32,
-                ssm_p,
-            )?;
+            match state.ssm_state() {
+                SsmStateBuffer::Fp32(buf) => {
+                    self.ops.mamba2.ssm_step_f32(
+                        enc,
+                        x_bc,
+                        proj_in,
+                        side.a_log.view(),
+                        side.dt_bias.view(),
+                        side.d_skip.view(),
+                        buf.view(),
+                        y_f32,
+                        ssm_p,
+                    )?;
+                }
+                SsmStateBuffer::Fp16(buf) => {
+                    self.ops.mamba2.ssm_step_f16(
+                        enc,
+                        x_bc,
+                        proj_in,
+                        side.a_log.view(),
+                        side.dt_bias.view(),
+                        side.d_skip.view(),
+                        buf.view(),
+                        y_f32,
+                        ssm_p,
+                    )?;
+                }
+                SsmStateBuffer::Int8PerRow { data, scales } => {
+                    self.ops.mamba2.ssm_step_i8(
+                        enc,
+                        x_bc,
+                        proj_in,
+                        side.a_log.view(),
+                        side.dt_bias.view(),
+                        side.d_skip.view(),
+                        data.view(),
+                        scales.view(),
+                        y_f32,
+                        ssm_p,
+                    )?;
+                }
+            }
         } else {
-            let win_max_tokens = self.scratch.max_ssd_chunks * chunk_q;
-            let mut win_start = 0usize;
-            while win_start < t {
-                let mut win_len = (t - win_start).min(win_max_tokens);
-                // When `mid_snap` lands on an exact `chunk_q` boundary inside this single SSD
-                // window, `mamba2_ssd_inter_chunk_scan_f32` already materializes the exact
-                // pre-chunk SSM state in `mamba_chunk_states_f32[snap_chunk]`! Copying it directly
-                // avoids splitting a 2484-token prefill into 2 waves (halving SSD kernel
-                // launches!).
-                let inline_snap_chunk = if let Some((snap_rel, _)) = mid_snap
-                    && win_start < snap_rel
-                    && win_start + win_len > snap_rel
-                {
-                    let rel = snap_rel - win_start;
-                    if rel.is_multiple_of(chunk_q) {
-                        Some(rel / chunk_q)
-                    } else {
-                        win_len = rel;
-                        None
-                    }
-                } else {
-                    None
-                };
-                let win_chunks = win_len.div_ceil(chunk_q);
-                let x_bc_w = self
-                    .scratch
-                    .mamba_x_bc_bf16
-                    .slice(win_start * conv_dim * 2, win_len * conv_dim * 2)?;
-                let proj_w = self
-                    .scratch
-                    .mamba_in_proj_bf16
-                    .slice(win_start * in_stride * 2, win_len * in_stride * 2)?;
-                let y_w = self
-                    .scratch
-                    .mamba_y_f32
-                    .slice(win_start * d_inner * 4, win_len * d_inner * 4)?;
+            // Unpack quantized SSM state to FP32 scratch for multi-token SSD / verify kernels.
+            let ssm_f32_work = match state.ssm_state() {
+                SsmStateBuffer::Fp32(buf) => buf.view(),
+                SsmStateBuffer::Fp16(buf) => {
+                    self.ops.mamba2.ssm_state_f16_to_f32(
+                        enc,
+                        buf.view(),
+                        self.scratch.mamba_ssm_f32_tmp.view(),
+                        ssm_elems,
+                    )?;
+                    enc.barrier()?;
+                    self.scratch.mamba_ssm_f32_tmp.view()
+                }
+                SsmStateBuffer::Int8PerRow { data, scales } => {
+                    self.ops.mamba2.ssm_state_i8_to_f32(
+                        enc,
+                        data.view(),
+                        scales.view(),
+                        self.scratch.mamba_ssm_f32_tmp.view(),
+                        ssm_rows,
+                        ns,
+                    )?;
+                    enc.barrier()?;
+                    self.scratch.mamba_ssm_f32_tmp.view()
+                }
+            };
+
+            if let Some(stage) = spec_stage
+                && (2..=4).contains(&t)
+            {
                 let ssm_p = Mamba2SsmParams {
-                    num_tokens: win_len as u32,
+                    num_tokens: t as u32,
                     in_stride: in_stride as u32,
                     dt_off: (d_inner + conv_dim) as u32,
                     conv_dim: conv_dim as u32,
-                    num_heads: self.cfg.mamba_num_heads as u32,
-                    d_head: self.cfg.mamba_head_dim as u32,
-                    n_state: self.cfg.ssm_state_size as u32,
+                    num_heads: h as u32,
+                    d_head: dh as u32,
+                    n_state: ns as u32,
                     n_groups: self.cfg.n_groups as u32,
                     chunk_size: chunk_q as u32,
-                    num_chunks: win_chunks as u32,
+                    num_chunks: 1,
                     dt_min,
                     dt_max,
                 };
-                self.ops.mamba2.chunked_ssd_window_f32(
+                self.ops.mamba2.ssm_verify_f32(
                     enc,
-                    x_bc_w,
-                    proj_w,
+                    x_bc,
+                    proj_in,
                     side.a_log.view(),
                     side.dt_bias.view(),
                     side.d_skip.view(),
-                    state.ssm_state_f32.view(),
-                    self.scratch.mamba_dt_f32.view(),
-                    self.scratch.mamba_acs_f32.view(),
-                    self.scratch.mamba_chunk_states_f32.view(),
-                    y_w,
+                    ssm_f32_work,
+                    stage.ssm_stage_view(slot)?,
+                    y_f32,
                     ssm_p,
                 )?;
-                win_start += win_len;
-                if let (Some(snap_chunk), Some((_, target))) = (inline_snap_chunk, mid_snap) {
-                    let s_span = target.mamba_ssm[slot.0];
-                    enc.barrier()?;
-                    self.ops.mamba2.copy_bytes_u32(
+            } else {
+                let win_max_tokens = self.scratch.max_ssd_chunks * chunk_q;
+                let ssm_f32_bytes = ssm_elems * 4;
+                let mut win_start = 0usize;
+                while win_start < t {
+                    let mut win_len = (t - win_start).min(win_max_tokens);
+                    // When `mid_snap` lands on an exact `chunk_q` boundary inside this single SSD
+                    // window, `mamba2_ssd_inter_chunk_scan_f32` already materializes the exact
+                    // pre-chunk SSM state in `mamba_chunk_states_f32[snap_chunk]`! Copying/packing
+                    // it directly avoids splitting a 2484-token prefill into 2 waves.
+                    let inline_snap_chunk = if let Some((snap_rel, _)) = mid_snap
+                        && win_start < snap_rel
+                        && win_start + win_len > snap_rel
+                    {
+                        let rel = snap_rel - win_start;
+                        if rel.is_multiple_of(chunk_q) {
+                            Some(rel / chunk_q)
+                        } else {
+                            win_len = rel;
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let win_chunks = win_len.div_ceil(chunk_q);
+                    let x_bc_w = self
+                        .scratch
+                        .mamba_x_bc_bf16
+                        .slice(win_start * conv_dim * 2, win_len * conv_dim * 2)?;
+                    let proj_w = self
+                        .scratch
+                        .mamba_in_proj_bf16
+                        .slice(win_start * in_stride * 2, win_len * in_stride * 2)?;
+                    let y_w = self
+                        .scratch
+                        .mamba_y_f32
+                        .slice(win_start * d_inner * 4, win_len * d_inner * 4)?;
+                    let ssm_p = Mamba2SsmParams {
+                        num_tokens: win_len as u32,
+                        in_stride: in_stride as u32,
+                        dt_off: (d_inner + conv_dim) as u32,
+                        conv_dim: conv_dim as u32,
+                        num_heads: h as u32,
+                        d_head: dh as u32,
+                        n_state: ns as u32,
+                        n_groups: self.cfg.n_groups as u32,
+                        chunk_size: chunk_q as u32,
+                        num_chunks: win_chunks as u32,
+                        dt_min,
+                        dt_max,
+                    };
+                    self.ops.mamba2.chunked_ssd_window_f32(
                         enc,
-                        self.scratch
-                            .mamba_chunk_states_f32
-                            .slice(snap_chunk * s_span.len, s_span.len)?,
-                        target.buf.slice(s_span.offset, s_span.len)?,
-                        s_span.len,
+                        x_bc_w,
+                        proj_w,
+                        side.a_log.view(),
+                        side.dt_bias.view(),
+                        side.d_skip.view(),
+                        ssm_f32_work,
+                        self.scratch.mamba_dt_f32.view(),
+                        self.scratch.mamba_acs_f32.view(),
+                        self.scratch.mamba_chunk_states_f32.view(),
+                        y_w,
+                        ssm_p,
                     )?;
-                    if win_start < t {
+                    win_start += win_len;
+                    let snap_src_f32 =
+                        if let (Some(snap_chunk), Some((_, _))) = (inline_snap_chunk, mid_snap) {
+                            Some(
+                                self.scratch
+                                    .mamba_chunk_states_f32
+                                    .slice(snap_chunk * ssm_f32_bytes, ssm_f32_bytes)?,
+                            )
+                        } else if let Some((snap_rel, _)) = mid_snap
+                            && win_start == snap_rel
+                        {
+                            Some(ssm_f32_work)
+                        } else {
+                            None
+                        };
+                    if let (Some(src_f32), Some((_, target))) = (snap_src_f32, mid_snap) {
+                        let s_span = target.mamba_ssm[slot.0];
+                        enc.barrier()?;
+                        match state.ssm_state() {
+                            SsmStateBuffer::Fp32(_) => {
+                                self.ops.mamba2.copy_bytes_u32(
+                                    enc,
+                                    src_f32,
+                                    target.buf.slice(s_span.offset, s_span.len)?,
+                                    s_span.len,
+                                )?;
+                            }
+                            SsmStateBuffer::Fp16(_) => {
+                                self.ops.mamba2.ssm_state_f32_to_f16(
+                                    enc,
+                                    src_f32,
+                                    target.buf.slice(s_span.offset, s_span.len)?,
+                                    ssm_elems,
+                                )?;
+                            }
+                            SsmStateBuffer::Int8PerRow { .. } => {
+                                let sc_span = target.mamba_ssm_scales[slot.0].ok_or_else(|| {
+                                    NemotronError::InvalidArgument(
+                                        "missing INT8 mid-pass snapshot scales span".to_owned(),
+                                    )
+                                })?;
+                                self.ops.mamba2.ssm_state_f32_to_i8(
+                                    enc,
+                                    src_f32,
+                                    target.buf.slice(s_span.offset, s_span.len)?,
+                                    target.buf.slice(sc_span.offset, sc_span.len)?,
+                                    ssm_rows,
+                                    ns,
+                                )?;
+                            }
+                        }
+                        if win_start < t {
+                            enc.barrier()?;
+                        }
+                    } else if win_start < t {
                         enc.barrier()?;
                     }
-                } else if let Some((snap_rel, target)) = mid_snap
-                    && win_start == snap_rel
-                {
-                    let s_span = target.mamba_ssm[slot.0];
+                }
+            }
+
+            // Pack updated FP32 work state back into FP16 / INT8 storage if quantized.
+            match state.ssm_state() {
+                SsmStateBuffer::Fp32(_) => {}
+                SsmStateBuffer::Fp16(buf) => {
                     enc.barrier()?;
-                    self.ops.mamba2.copy_bytes_u32(
+                    self.ops.mamba2.ssm_state_f32_to_f16(
                         enc,
-                        state.ssm_state_f32.slice(0, s_span.len)?,
-                        target.buf.slice(s_span.offset, s_span.len)?,
-                        s_span.len,
+                        self.scratch.mamba_ssm_f32_tmp.view(),
+                        buf.view(),
+                        ssm_elems,
                     )?;
-                    if win_start < t {
-                        enc.barrier()?;
-                    }
-                } else if win_start < t {
+                }
+                SsmStateBuffer::Int8PerRow { data, scales } => {
                     enc.barrier()?;
+                    self.ops.mamba2.ssm_state_f32_to_i8(
+                        enc,
+                        self.scratch.mamba_ssm_f32_tmp.view(),
+                        data.view(),
+                        scales.view(),
+                        ssm_rows,
+                        ns,
+                    )?;
                 }
             }
         }
@@ -613,28 +740,60 @@ impl<B: Backend> NemotronEngine<B> {
                     // SharedDown) on disjoint scratch buffers across all GPU SMs.
                     enc.parallel_branch_begin()?;
                 }
-                self.ops.linear_bf16(
-                    enc,
-                    norm_bf16,
-                    router.gate_w_bf16.view(),
-                    logits_bf16,
-                    t,
-                    d,
-                    e,
-                )?;
-                enc.barrier()?;
-                self.ops.router.sigmoid_bias_topk_bf16(
-                    enc,
-                    logits_bf16,
-                    router
-                        .e_score_correction_bias
-                        .as_ref()
-                        .map(DeviceBuffer::view),
-                    topk_idx,
-                    topk_w,
-                    rp,
-                )?;
-                enc.barrier()?;
+                if t == 1 {
+                    // Single-token decode fuses router GEMV + sigmoid + bias + top-k into 1 kernel
+                    // launch (saving 1 launch, 1 barrier, and `logits_bf16` HBM traffic).
+                    let fp = MoeFusedRouterParams {
+                        num_tokens: 1,
+                        hidden_dim: d as u32,
+                        num_experts: e as u32,
+                        top_k: k as u32,
+                        n_group: self.cfg.n_group as u32,
+                        topk_group: self.cfg.topk_group as u32,
+                        has_bias: u32::from(router.e_score_correction_bias.is_some()),
+                        norm_topk_prob: u32::from(self.cfg.norm_topk_prob),
+                        route_scale: self.cfg.routed_scaling_factor,
+                        norm_eps: 1e-20,
+                        pad0: 0,
+                        pad1: 0,
+                    };
+                    self.ops.router.linear_sigmoid_bias_topk_bf16(
+                        enc,
+                        norm_bf16,
+                        router.gate_w_bf16.view(),
+                        router
+                            .e_score_correction_bias
+                            .as_ref()
+                            .map(DeviceBuffer::view),
+                        topk_idx,
+                        topk_w,
+                        fp,
+                    )?;
+                    enc.barrier()?;
+                } else {
+                    self.ops.linear_bf16(
+                        enc,
+                        norm_bf16,
+                        router.gate_w_bf16.view(),
+                        logits_bf16,
+                        t,
+                        d,
+                        e,
+                    )?;
+                    enc.barrier()?;
+                    self.ops.router.sigmoid_bias_topk_bf16(
+                        enc,
+                        logits_bf16,
+                        router
+                            .e_score_correction_bias
+                            .as_ref()
+                            .map(DeviceBuffer::view),
+                        topk_idx,
+                        topk_w,
+                        rp,
+                    )?;
+                    enc.barrier()?;
+                }
                 if self.weights.supports_split_moe_small() {
                     self.weights.moe_routed_up_small_bf16(
                         enc, &self.ops, slot, norm_bf16, topk_idx, inter_bf16, t,
@@ -754,6 +913,26 @@ impl<B: Backend> NemotronEngine<B> {
                     enc, &self.ops, slot, norm_bf16, topk_idx, inter_bf16, t,
                 )?;
                 enc.barrier()?;
+
+                // Fused post-MoE: routed_down + shared_down + residual add in a single dispatch,
+                // eliminating `out_f32` and `sh_out` HBM round-trips on Metal.
+                let fused_down_add = self.weights.try_moe_down_shared_add_bf16(
+                    enc,
+                    &self.ops,
+                    slot,
+                    inter_bf16,
+                    topk_idx,
+                    topk_w,
+                    sh_inter,
+                    hidden_bf16,
+                    t,
+                )?;
+                if fused_down_add {
+                    enc.barrier()?;
+                    self.ops
+                        .rmsnorm_bf16(enc, hidden_bf16, next_norm_w, norm_bf16, t, d, eps)?;
+                    return Ok(false);
+                }
 
                 self.weights.linear_bf16(
                     enc,
@@ -1063,26 +1242,29 @@ impl<B: Backend> NemotronEngine<B> {
                 k: k_cache,
                 v: v_cache,
             } => {
-                let app_p = NopeKvAppendParams {
-                    num_tokens: t as u32,
-                    n_kv_heads: hkv as u32,
-                    head_dim: hd as u32,
-                    start_pos: start_pos as u32,
-                    capacity: cache.max_context() as u32,
-                    pad0: 0,
-                    pad1: 0,
-                    pad2: 0,
-                };
-                self.ops.nope_attn.kv_append_bf16(
-                    enc,
-                    k,
-                    v,
-                    k_cache.view(),
-                    v_cache.view(),
-                    app_p,
-                )?;
-                enc.barrier()?;
-                if t == 1 && kv_len >= split_min {
+                if t == 1 {
+                    // Single-token decode reads `start_pos` and `kv_len` from device scratch
+                    // buffers with a fixed Split-KV partition count so CUDA Graph replay needs
+                    // ZERO `cuGraphExecKernelNodeSetParams` calls across every decode step.
+                    let pos_dev = self.scratch.attn_start_pos_host.slice(0, 4)?;
+                    let kv_len_dev = self.scratch.attn_kv_lens_host.slice(0, 4)?;
+                    self.ops.nope_attn.kv_append_devpos_bf16(
+                        enc,
+                        k,
+                        v,
+                        k_cache.view(),
+                        v_cache.view(),
+                        pos_dev,
+                        hkv,
+                        hd,
+                        cache.max_context(),
+                    )?;
+                    enc.barrier()?;
+                    let const_splits = if self.ops.is_cuda() {
+                        16usize.min(MAX_KV_SPLITS)
+                    } else {
+                        4usize.min(MAX_KV_SPLITS)
+                    };
                     let split_o = self
                         .scratch
                         .attn_split_o_f32
@@ -1091,17 +1273,41 @@ impl<B: Backend> NemotronEngine<B> {
                         .scratch
                         .attn_split_lse_f32
                         .slice(0, hq * MAX_KV_SPLITS * 2 * 4)?;
-                    self.ops.nope_attn.gqa_decode_splitkv_bf16(
+                    self.ops.nope_attn.gqa_decode_splitkv_devlen_bf16(
                         enc,
                         q,
                         k_cache.view(),
                         v_cache.view(),
                         split_o,
                         split_lse,
+                        kv_len_dev,
                         o,
-                        attn_p,
+                        hq,
+                        hkv,
+                        hd,
+                        const_splits,
+                        scale,
                     )?;
                 } else {
+                    let app_p = NopeKvAppendParams {
+                        num_tokens: t as u32,
+                        n_kv_heads: hkv as u32,
+                        head_dim: hd as u32,
+                        start_pos: start_pos as u32,
+                        capacity: cache.max_context() as u32,
+                        pad0: 0,
+                        pad1: 0,
+                        pad2: 0,
+                    };
+                    self.ops.nope_attn.kv_append_bf16(
+                        enc,
+                        k,
+                        v,
+                        k_cache.view(),
+                        v_cache.view(),
+                        app_p,
+                    )?;
+                    enc.barrier()?;
                     self.ops.nope_attn.gqa_attn_bf16(
                         enc,
                         q,

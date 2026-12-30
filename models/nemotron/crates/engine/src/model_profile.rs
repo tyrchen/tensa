@@ -10,7 +10,7 @@ use tensa_ops::{
 };
 
 use crate::{
-    cache::NemotronCache,
+    cache::{NemotronCache, SsmStateBuffer},
     config::LayerSlot,
     error::{NemotronError, Result},
     model::NemotronEngine,
@@ -67,6 +67,9 @@ impl<B: Backend> NemotronEngine<B> {
         }
         self.dev
             .write_device_slice(&mut self.scratch.token_ids_host, tokens)?;
+        if t == 1 {
+            self.prepare_solo_attn_devpos(cache)?;
+        }
 
         let mut p = NemotronProfileBreakdown {
             num_tokens: t,
@@ -159,32 +162,92 @@ impl<B: Backend> NemotronEngine<B> {
                         enc.barrier()?;
                         let (dt_min, dt_max) = self.cfg.time_step_limit;
                         let chunk_q = self.cfg.chunk_size.clamp(1, MAMBA2_MAX_CHUNK_SIZE);
+                        let ssm_rows = self.cfg.mamba_num_heads * self.cfg.mamba_head_dim;
+                        let ns = self.cfg.ssm_state_size;
+                        let ssm_elems = ssm_rows * ns;
                         if t == 1 {
-                            self.ops.mamba2.ssm_step_f32(
-                                &mut enc,
-                                x_bc,
-                                proj_in,
-                                s_m.a_log.view(),
-                                s_m.dt_bias.view(),
-                                s_m.d_skip.view(),
-                                state.ssm_state_f32.view(),
-                                y_f32,
-                                Mamba2SsmParams {
-                                    num_tokens: 1,
-                                    in_stride: in_stride as u32,
-                                    dt_off: (d_inner + conv_dim) as u32,
-                                    conv_dim: conv_dim as u32,
-                                    num_heads: self.cfg.mamba_num_heads as u32,
-                                    d_head: self.cfg.mamba_head_dim as u32,
-                                    n_state: self.cfg.ssm_state_size as u32,
-                                    n_groups: self.cfg.n_groups as u32,
-                                    chunk_size: chunk_q as u32,
-                                    num_chunks: 1,
-                                    dt_min,
-                                    dt_max,
-                                },
-                            )?;
+                            let ssm_p = Mamba2SsmParams {
+                                num_tokens: 1,
+                                in_stride: in_stride as u32,
+                                dt_off: (d_inner + conv_dim) as u32,
+                                conv_dim: conv_dim as u32,
+                                num_heads: self.cfg.mamba_num_heads as u32,
+                                d_head: self.cfg.mamba_head_dim as u32,
+                                n_state: ns as u32,
+                                n_groups: self.cfg.n_groups as u32,
+                                chunk_size: chunk_q as u32,
+                                num_chunks: 1,
+                                dt_min,
+                                dt_max,
+                            };
+                            match state.ssm_state() {
+                                SsmStateBuffer::Fp32(buf) => {
+                                    self.ops.mamba2.ssm_step_f32(
+                                        &mut enc,
+                                        x_bc,
+                                        proj_in,
+                                        s_m.a_log.view(),
+                                        s_m.dt_bias.view(),
+                                        s_m.d_skip.view(),
+                                        buf.view(),
+                                        y_f32,
+                                        ssm_p,
+                                    )?;
+                                }
+                                SsmStateBuffer::Fp16(buf) => {
+                                    self.ops.mamba2.ssm_step_f16(
+                                        &mut enc,
+                                        x_bc,
+                                        proj_in,
+                                        s_m.a_log.view(),
+                                        s_m.dt_bias.view(),
+                                        s_m.d_skip.view(),
+                                        buf.view(),
+                                        y_f32,
+                                        ssm_p,
+                                    )?;
+                                }
+                                SsmStateBuffer::Int8PerRow { data, scales } => {
+                                    self.ops.mamba2.ssm_step_i8(
+                                        &mut enc,
+                                        x_bc,
+                                        proj_in,
+                                        s_m.a_log.view(),
+                                        s_m.dt_bias.view(),
+                                        s_m.d_skip.view(),
+                                        data.view(),
+                                        scales.view(),
+                                        y_f32,
+                                        ssm_p,
+                                    )?;
+                                }
+                            }
                         } else {
+                            let st_f32 = match state.ssm_state() {
+                                SsmStateBuffer::Fp32(buf) => buf.view(),
+                                SsmStateBuffer::Fp16(buf) => {
+                                    self.ops.mamba2.ssm_state_f16_to_f32(
+                                        &mut enc,
+                                        buf.view(),
+                                        self.scratch.mamba_ssm_f32_tmp.view(),
+                                        ssm_elems,
+                                    )?;
+                                    enc.barrier()?;
+                                    self.scratch.mamba_ssm_f32_tmp.view()
+                                }
+                                SsmStateBuffer::Int8PerRow { data, scales } => {
+                                    self.ops.mamba2.ssm_state_i8_to_f32(
+                                        &mut enc,
+                                        data.view(),
+                                        scales.view(),
+                                        self.scratch.mamba_ssm_f32_tmp.view(),
+                                        ssm_rows,
+                                        ns,
+                                    )?;
+                                    enc.barrier()?;
+                                    self.scratch.mamba_ssm_f32_tmp.view()
+                                }
+                            };
                             self.ops.mamba2.chunked_ssd_window_f32(
                                 &mut enc,
                                 x_bc,
@@ -192,7 +255,7 @@ impl<B: Backend> NemotronEngine<B> {
                                 s_m.a_log.view(),
                                 s_m.dt_bias.view(),
                                 s_m.d_skip.view(),
-                                state.ssm_state_f32.view(),
+                                st_f32,
                                 self.scratch.mamba_dt_f32.view(),
                                 self.scratch.mamba_acs_f32.view(),
                                 self.scratch.mamba_chunk_states_f32.view(),
@@ -204,7 +267,7 @@ impl<B: Backend> NemotronEngine<B> {
                                     conv_dim: conv_dim as u32,
                                     num_heads: self.cfg.mamba_num_heads as u32,
                                     d_head: self.cfg.mamba_head_dim as u32,
-                                    n_state: self.cfg.ssm_state_size as u32,
+                                    n_state: ns as u32,
                                     n_groups: self.cfg.n_groups as u32,
                                     chunk_size: chunk_q as u32,
                                     num_chunks: t.div_ceil(chunk_q) as u32,
@@ -212,6 +275,29 @@ impl<B: Backend> NemotronEngine<B> {
                                     dt_max,
                                 },
                             )?;
+                            match state.ssm_state() {
+                                SsmStateBuffer::Fp32(_) => {}
+                                SsmStateBuffer::Fp16(buf) => {
+                                    enc.barrier()?;
+                                    self.ops.mamba2.ssm_state_f32_to_f16(
+                                        &mut enc,
+                                        self.scratch.mamba_ssm_f32_tmp.view(),
+                                        buf.view(),
+                                        ssm_elems,
+                                    )?;
+                                }
+                                SsmStateBuffer::Int8PerRow { data, scales } => {
+                                    enc.barrier()?;
+                                    self.ops.mamba2.ssm_state_f32_to_i8(
+                                        &mut enc,
+                                        self.scratch.mamba_ssm_f32_tmp.view(),
+                                        data.view(),
+                                        scales.view(),
+                                        ssm_rows,
+                                        ns,
+                                    )?;
+                                }
+                            }
                         }
                         enc.barrier()?;
                         self.ops.mamba2.grouped_rmsnorm_gated_bf16(

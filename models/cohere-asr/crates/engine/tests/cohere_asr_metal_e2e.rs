@@ -2006,3 +2006,130 @@ fn test_metal_loader_and_ops_error_and_bounds_rejection() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn test_metal_decoder_devpos_16step_b1_and_b2_parity() -> TestResult {
+    let (ctx, ops) = make_ctx_ops()?;
+    let (num_q_heads, num_kv_heads, head_dim) = (4usize, 2usize, 64usize);
+    let q_dim = num_q_heads * head_dim;
+    let kv_dim = num_kv_heads * head_dim;
+    let qkv_dim = q_dim + 2 * kv_dim;
+    let kv_stride = 32usize;
+    let rope_theta = 10_000.0_f32;
+    let eps = 1e-6_f32;
+
+    let qn_buf = ctx.buffer_from_slice(&pseudo_bf16_bits(head_dim, 9101, 1.0))?;
+    let kn_buf = ctx.buffer_from_slice(&pseudo_bf16_bits(head_dim, 9102, 1.0))?;
+
+    for batch_size in [1usize, 2usize] {
+        let k_ref = ctx.alloc_buffer(batch_size * kv_stride * kv_dim * 2)?;
+        let v_ref = ctx.alloc_buffer(batch_size * kv_stride * kv_dim * 2)?;
+        let q_ref = ctx.alloc_buffer(batch_size * q_dim * 2)?;
+        let out_ref = ctx.alloc_buffer(batch_size * q_dim * 2)?;
+
+        let k_dev = ctx.alloc_buffer(batch_size * kv_stride * kv_dim * 2)?;
+        let v_dev = ctx.alloc_buffer(batch_size * kv_stride * kv_dim * 2)?;
+        let q_dev = ctx.alloc_buffer(batch_size * q_dim * 2)?;
+        let out_dev = ctx.alloc_buffer(batch_size * q_dim * 2)?;
+        let mut pos_dev = ctx.alloc_buffer(4)?;
+
+        for step in 0..16usize {
+            let qkv_bits = pseudo_bf16_bits(
+                batch_size * qkv_dim,
+                9200 + (batch_size * 100 + step) as u64,
+                0.5,
+            );
+            let qkv_buf = ctx.buffer_from_slice(&qkv_bits)?;
+            pos_dev.write_slice(0, &[step as u32])?;
+
+            let batch = ctx.begin_batch()?;
+            ops.dec_qkv_split_norm_rope_kv(
+                &batch,
+                &qkv_buf,
+                0,
+                &qn_buf,
+                &kn_buf,
+                &q_ref,
+                0,
+                &k_ref,
+                &v_ref,
+                batch_size,
+                1,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                step,
+                kv_stride,
+                0,
+                rope_theta,
+                eps,
+            )?;
+            ops.decoder_causal_gqa_batched(
+                &batch,
+                &q_ref,
+                0,
+                &k_ref,
+                &v_ref,
+                &out_ref,
+                0,
+                batch_size,
+                1,
+                step,
+                kv_stride,
+                0,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+            )?;
+            ops.dec_qkv_split_norm_rope_kv_devpos(
+                &batch,
+                &qkv_buf,
+                0,
+                &qn_buf,
+                &kn_buf,
+                &q_dev,
+                0,
+                &k_dev,
+                &v_dev,
+                &pos_dev,
+                batch_size,
+                1,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                kv_stride,
+                0,
+                rope_theta,
+                eps,
+            )?;
+            ops.decoder_causal_gqa_batched_devpos(
+                &batch,
+                &q_dev,
+                0,
+                &k_dev,
+                &v_dev,
+                &out_dev,
+                0,
+                &pos_dev,
+                batch_size,
+                1,
+                kv_stride,
+                0,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+            )?;
+            batch.commit_and_wait()?;
+
+            let got_ref = bits_to_f32(&out_ref.read_vec::<u16>(0, batch_size * q_dim)?);
+            let got_dev = bits_to_f32(&out_dev.read_vec::<u16>(0, batch_size * q_dim)?);
+            assert_close_f32(
+                &got_dev,
+                &got_ref,
+                1e-3,
+                &format!("decoder_devpos B={batch_size} step={step}"),
+            );
+        }
+    }
+    Ok(())
+}

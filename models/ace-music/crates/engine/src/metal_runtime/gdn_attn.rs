@@ -512,6 +512,59 @@ pub fn encode_partial_rope_bf16(
     Ok(())
 }
 
+/// Graph-invariant Partial `NeoX` `RoPE` reading `pos_offset` from device buffer `pos_dev[0]`.
+///
+/// # Errors
+/// Returns [`MetalError`] on invalid dimensions or undersized buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_partial_rope_devpos_bf16(
+    ctx: &MetalContext,
+    batch: &CommandBatch,
+    tensor: BufferSlice<'_>,
+    pos_dev: BufferSlice<'_>,
+    seq_len: usize,
+    num_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    rope_theta: f32,
+) -> MetalResult<()> {
+    if seq_len == 0 || rotary_dim == 0 {
+        return Ok(());
+    }
+    if !rotary_dim.is_multiple_of(2) || rotary_dim > head_dim {
+        return Err(MetalError::Shape(format!(
+            "invalid rotary_dim={rotary_dim} for head_dim={head_dim}"
+        )));
+    }
+    check_slice_bytes(
+        tensor,
+        seq_len
+            .saturating_mul(num_heads)
+            .saturating_mul(head_dim)
+            .saturating_mul(2),
+        "tensor",
+    )?;
+    check_slice_bytes(pos_dev, 4, "pos_dev")?;
+
+    let pso = ctx.pipeline("partial_rope_devpos_bf16")?;
+    let s_u32 = checked_u32(seq_len, "seq_len")?;
+    let h_u32 = checked_u32(num_heads, "num_heads")?;
+    let d_u32 = checked_u32(head_dim, "head_dim")?;
+    let r_u32 = checked_u32(rotary_dim, "rotary_dim")?;
+    let half_r = rotary_dim / 2;
+
+    batch.set_pipeline(&pso);
+    batch.set_slice(0, tensor);
+    batch.set_bytes(1, &s_u32);
+    batch.set_bytes(2, &h_u32);
+    batch.set_bytes(3, &d_u32);
+    batch.set_bytes(4, &r_u32);
+    batch.set_slice(5, pos_dev);
+    batch.set_bytes(6, &rope_theta);
+    batch.dispatch_threads((half_r, num_heads, seq_len), (half_r.min(64), 1, 1));
+    Ok(())
+}
+
 /// Dispatches KV-cache append write at `[pos_offset..pos_offset + seq_len)`.
 ///
 /// # Errors
@@ -558,6 +611,52 @@ pub fn encode_kv_cache_write_bf16(
     batch.set_bytes(2, &s_u32);
     batch.set_bytes(3, &r_u32);
     batch.set_bytes(4, &p_u32);
+    batch.set_bytes(5, &m_u32);
+    batch.dispatch_threads((row_elems, seq_len, 1), (row_elems.min(256), 1, 1));
+    Ok(())
+}
+
+/// Graph-invariant KV-cache write reading `pos_offset` from device buffer `pos_dev[0]`.
+///
+/// # Errors
+/// Returns [`MetalError`] if buffers are undersized.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_kv_cache_write_devpos_bf16(
+    ctx: &MetalContext,
+    batch: &CommandBatch,
+    src: BufferSlice<'_>,
+    cache: BufferSlice<'_>,
+    pos_dev: BufferSlice<'_>,
+    seq_len: usize,
+    row_elems: usize,
+    max_seq: usize,
+) -> MetalResult<()> {
+    if seq_len == 0 {
+        return Ok(());
+    }
+    check_slice_bytes(
+        src,
+        seq_len.saturating_mul(row_elems).saturating_mul(2),
+        "src",
+    )?;
+    check_slice_bytes(
+        cache,
+        max_seq.saturating_mul(row_elems).saturating_mul(2),
+        "cache",
+    )?;
+    check_slice_bytes(pos_dev, 4, "pos_dev")?;
+
+    let pso = ctx.pipeline("kv_cache_write_devpos_bf16")?;
+    let s_u32 = checked_u32(seq_len, "seq_len")?;
+    let r_u32 = checked_u32(row_elems, "row_elems")?;
+    let m_u32 = checked_u32(max_seq, "max_seq")?;
+
+    batch.set_pipeline(&pso);
+    batch.set_slice(0, src);
+    batch.set_slice(1, cache);
+    batch.set_bytes(2, &s_u32);
+    batch.set_bytes(3, &r_u32);
+    batch.set_slice(4, pos_dev);
     batch.set_bytes(5, &m_u32);
     batch.dispatch_threads((row_elems, seq_len, 1), (row_elems.min(256), 1, 1));
     Ok(())
@@ -746,6 +845,83 @@ pub fn encode_sdpa_gqa_gated_bf16(
     batch.set_bytes(12, &qoff_u32);
     batch.set_bytes(13, &has_gate);
     batch.dispatch_threadgroups((params.num_q_heads, params.l_q, 1), (32, 1, 1));
+    Ok(())
+}
+
+/// Graph-invariant 4-warp Split-KV GQA `FlashAttention` with optional sigmoid gate reading `l_k`
+/// and `q_offset` from device buffers `kv_len_dev[0]` and `pos_dev[0]` (zero scalar param updates
+/// across decode steps).
+///
+/// # Errors
+/// Returns [`MetalError`] if dimensions are invalid or buffers are undersized.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_sdpa_gqa_gated_devlen_bf16(
+    ctx: &MetalContext,
+    batch: &CommandBatch,
+    query: BufferSlice<'_>,
+    key: BufferSlice<'_>,
+    value: BufferSlice<'_>,
+    gate: Option<BufferSlice<'_>>,
+    output: BufferSlice<'_>,
+    kv_len_dev: BufferSlice<'_>,
+    pos_dev: BufferSlice<'_>,
+    l_q: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+    is_causal: bool,
+) -> MetalResult<()> {
+    if l_q == 0 {
+        return Ok(());
+    }
+    if head_dim == 0 || head_dim > 256 {
+        return Err(MetalError::Shape(format!(
+            "SDPA devlen head_dim={head_dim} must be in 1..=256"
+        )));
+    }
+    if num_kv_heads == 0 || !num_q_heads.is_multiple_of(num_kv_heads) {
+        return Err(MetalError::Shape(format!(
+            "SDPA devlen num_q_heads={num_q_heads} not divisible by num_kv_heads={num_kv_heads}"
+        )));
+    }
+    let q_bytes = l_q
+        .saturating_mul(num_q_heads)
+        .saturating_mul(head_dim)
+        .saturating_mul(2);
+    check_slice_bytes(query, q_bytes, "query")?;
+    check_slice_bytes(output, q_bytes, "output")?;
+    check_slice_bytes(kv_len_dev, 4, "kv_len_dev")?;
+    check_slice_bytes(pos_dev, 4, "pos_dev")?;
+    if let Some(g) = gate {
+        check_slice_bytes(g, q_bytes, "gate")?;
+    }
+
+    let query_len_u32 = checked_u32(l_q, "l_q")?;
+    let hq_u32 = checked_u32(num_q_heads, "num_q_heads")?;
+    let hkv_u32 = checked_u32(num_kv_heads, "num_kv_heads")?;
+    let d_u32 = checked_u32(head_dim, "head_dim")?;
+    let causal_u32: u32 = u32::from(is_causal);
+    let has_gate: u32 = u32::from(gate.is_some());
+    let gate_slice = gate.unwrap_or(query);
+
+    let pso = ctx.pipeline("sdpa_gqa_gated_devlen_bf16")?;
+    batch.set_pipeline(&pso);
+    batch.set_slice(0, query);
+    batch.set_slice(1, key);
+    batch.set_slice(2, value);
+    batch.set_slice(3, gate_slice);
+    batch.set_slice(4, output);
+    batch.set_bytes(5, &query_len_u32);
+    batch.set_slice(6, kv_len_dev);
+    batch.set_bytes(7, &hq_u32);
+    batch.set_bytes(8, &hkv_u32);
+    batch.set_bytes(9, &d_u32);
+    batch.set_bytes(10, &scale);
+    batch.set_bytes(11, &causal_u32);
+    batch.set_slice(12, pos_dev);
+    batch.set_bytes(13, &has_gate);
+    batch.dispatch_threadgroups((num_q_heads, l_q, 1), (128, 1, 1));
     Ok(())
 }
 

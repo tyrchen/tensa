@@ -279,6 +279,51 @@ TENSA_KERNEL rope_and_kv_write_qkv_bf16(
     v_cache[dst_h + i + half_d] = __ldg(v_src + i + half_d);
 }
 
+TENSA_KERNEL rope_and_kv_write_qkv_devpos_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* qkv,
+    bf16_t* q_out,
+    bf16_t* k_cache,
+    bf16_t* v_cache,
+    const uint* pos_dev,
+    RopeKvParams p
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint i = gid.x;
+    const uint h = gid.y;
+    const uint s = gid.z;
+    const uint half_d = p.head_dim >> 1;
+    if (i >= half_d || h >= p.num_heads || s >= p.S) return;
+
+    const uint pos = pos_dev[0] + s;
+    const float inv_freq = powf(p.rope_theta, -float(2u * i) / float(p.head_dim));
+    const float angle = float(pos) * inv_freq;
+    const float c = cosf(angle);
+    const float sn = sinf(angle);
+
+    const uint dim = p.num_heads * p.head_dim;
+    const ulong qkv_base = static_cast<ulong>(s) * static_cast<ulong>(3u * dim);
+    const ulong h_off = static_cast<ulong>(h * p.head_dim);
+
+    const bf16_t* q_src = qkv + qkv_base + h_off;
+    const bf16_t* k_src = qkv + qkv_base + static_cast<ulong>(dim) + h_off;
+    const bf16_t* v_src = qkv + qkv_base + static_cast<ulong>(2u * dim) + h_off;
+
+    const ulong q_dst = static_cast<ulong>(s) * static_cast<ulong>(dim) + h_off;
+    const float q1 = bf16_to_f32(__ldg(q_src + i));
+    const float q2 = bf16_to_f32(__ldg(q_src + i + half_d));
+    q_out[q_dst + i]          = f32_to_bf16(fmaf(q1, c, -q2 * sn));
+    q_out[q_dst + i + half_d] = f32_to_bf16(fmaf(q2, c,  q1 * sn));
+
+    const float k1 = bf16_to_f32(__ldg(k_src + i));
+    const float k2 = bf16_to_f32(__ldg(k_src + i + half_d));
+    const ulong dst_h = static_cast<ulong>(pos) * static_cast<ulong>(dim) + h_off;
+    k_cache[dst_h + i]          = f32_to_bf16(fmaf(k1, c, -k2 * sn));
+    k_cache[dst_h + i + half_d] = f32_to_bf16(fmaf(k2, c,  k1 * sn));
+    v_cache[dst_h + i]          = __ldg(v_src + i);
+    v_cache[dst_h + i + half_d] = __ldg(v_src + i + half_d);
+}
+
 TENSA_KERNEL causal_flash_attn_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* q,
@@ -437,4 +482,69 @@ TENSA_KERNEL decode_flash_attn_reduce_bf16(
     const uint hi = static_cast<uint>(f32_to_bf16(o2 * inv_l))
                   | (static_cast<uint>(f32_to_bf16(o3 * inv_l)) << 16);
     *reinterpret_cast<uint2*>(out + out_off) = make_uint2(lo, hi);
+}
+
+TENSA_KERNEL decode_flash_attn_split_devlen_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* q,
+    const bf16_t* k_cache,
+    const bf16_t* v_cache,
+    float* partial_o,
+    float* partial_m,
+    float* partial_l,
+    const uint* kv_len_dev,
+    SplitKvParams p
+) {
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint lane = thread_index_in_simdgroup();
+    const uint sp = tgid.x;
+    const uint h = tgid.y;
+    if (sp >= p.num_splits || h >= p.num_heads) return;
+
+    const uint kv_len = kv_len_dev[0];
+    const uint chunk = (kv_len + p.num_splits - 1u) / p.num_splits;
+    const uint t_start = sp * chunk;
+    const uint t_end = min(t_start + chunk, kv_len);
+
+    const uint dim = p.num_heads * p.head_dim;
+    const ulong head_lane_off = static_cast<ulong>(h * p.head_dim) + static_cast<ulong>(lane * 4u);
+    const float4 qf = bf16x4_to_f32x4(q + head_lane_off);
+    const float q0 = qf.x * p.scale;
+    const float q1 = qf.y * p.scale;
+    const float q2 = qf.z * p.scale;
+    const float q3 = qf.w * p.scale;
+
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+    for (uint t = t_start; t < t_end; ++t) {
+        const ulong kv_off = static_cast<ulong>(t) * static_cast<ulong>(dim) + head_lane_off;
+        const float4 kf = bf16x4_to_f32x4(k_cache + kv_off);
+        const float dot = fmaf(q0, kf.x, fmaf(q1, kf.y, fmaf(q2, kf.z, q3 * kf.w)));
+        const float score = simd_sum(dot);
+
+        const float m_new = fmaxf(m_i, score);
+        const float alpha = __expf(m_i - m_new);
+        const float pv = __expf(score - m_new);
+        l_i = fmaf(l_i, alpha, pv);
+
+        const float4 vf = bf16x4_to_f32x4(v_cache + kv_off);
+        o0 = fmaf(o0, alpha, pv * vf.x);
+        o1 = fmaf(o1, alpha, pv * vf.y);
+        o2 = fmaf(o2, alpha, pv * vf.z);
+        o3 = fmaf(o3, alpha, pv * vf.w);
+        m_i = m_new;
+    }
+
+    const ulong slot = static_cast<ulong>(h) * static_cast<ulong>(p.num_splits) + static_cast<ulong>(sp);
+    const ulong po_off = slot * static_cast<ulong>(p.head_dim) + static_cast<ulong>(lane * 4u);
+    partial_o[po_off + 0u] = o0;
+    partial_o[po_off + 1u] = o1;
+    partial_o[po_off + 2u] = o2;
+    partial_o[po_off + 3u] = o3;
+    if (lane == 0u) {
+        partial_m[slot] = m_i;
+        partial_l[slot] = l_i;
+    }
 }

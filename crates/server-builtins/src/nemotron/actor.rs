@@ -1,9 +1,9 @@
 //! Dedicated single-thread GPU continuous-batching actor (`nemotron-gpu`) owning
-//! [`NemotronChatModel`] and a bounded pool of reusable [`NemotronCache`] slots (`1 <= B <= 16`).
+//! [`NemotronChatModel`] and a bounded pool of reusable [`NemotronCache`] slots (`1 <= B <= 32`).
 //!
-//! - **Solo `B == 1` fast path**: retains fused `lm_head_argmax` (`4 B` D2H) and zero-replay N-gram
-//!   speculative decoding with zero single-stream regression.
-//! - **Multi-sequence `2 <= B <= 16` continuous batching**: batches all linear projections, Grouped
+//! - **Solo `B == 1` fast path**: retains fused `lm_head_argmax` (`4 B` D2H), 1-step CPU/GPU async
+//!   overlap (`submit_decode_{greedy,topk}_async`), and zero-replay N-gram speculative decoding.
+//! - **Multi-sequence `2 <= B <= 32` continuous batching**: batches all linear projections, Grouped
 //!   CSR Tensor Core ReLU² MoE, and `lm_head + top-k` across concurrent sequences so model weights
 //!   are read **once per decode step** instead of `B` times, while interleaving 512-token prefill
 //!   chunks cleanly between decode steps and sharing immutable LRU prefix snapshots across
@@ -47,6 +47,21 @@ fn max_batch_from_env() -> usize {
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .map_or(MAX_BATCH_DECODE, |v| v.clamp(1, MAX_BATCH_DECODE))
+}
+
+#[cfg(feature = "cuda")]
+const fn nemotron_cuda_graph_bucket(active_count: usize) -> usize {
+    if active_count <= 2 {
+        2
+    } else if active_count <= 4 {
+        4
+    } else if active_count <= 8 {
+        8
+    } else if active_count <= 16 {
+        16
+    } else {
+        MAX_BATCH_DECODE
+    }
 }
 
 /// Incoming generation request submitted to [`NemotronBatchActor`].
@@ -167,12 +182,13 @@ impl NemotronBatchActor {
                         let _ = first_cache.reset(backend.as_ref());
                     }
                 }
-                // Capture batched decode CUDA Graph buckets `{2, 4, 8, 16}` in reverse pool order
-                // (`pop()` order) so both full bursts and bucket-padded transient batches match
-                // pre-captured cache pointer sequences with zero mid-serving graph re-captures.
+                // Capture batched decode CUDA Graph buckets `{2, 4, 8, 16, 32}` in reverse pool
+                // order (`pop()` order) so both full bursts and bucket-padded transient batches
+                // match pre-captured cache pointer sequences with zero mid-serving graph
+                // re-captures.
                 let pool_len = cache_pool.len();
                 let mut max_touched = 0usize;
-                for &b_pad in &[2usize, 4, 8, 16] {
+                for &b_pad in &[2usize, 4, 8, 16, 32] {
                     if b_pad > pool_len {
                         break;
                     }
@@ -867,6 +883,12 @@ impl NemotronBatchActor {
         if self.try_step_pipelined_batched_decode() {
             return true;
         }
+        // Solo B=1 1-step async overlap: launch step t+1 GPU decode BEFORE step t host
+        // detokenization/stop-filtering/SSE streaming, always draining the in-flight GPU handle
+        // cleanly before returning the cache on EOS/stop/cancel/error.
+        if self.try_step_pipelined_solo_decode() {
+            return true;
+        }
 
         // First consume one pending token per decoding slot and retire any completed/cancelled
         // slots BEFORE launching the next GPU forward pass.
@@ -1067,7 +1089,7 @@ impl NemotronBatchActor {
             };
             #[cfg(feature = "cuda")]
             let pad_cnt = {
-                let target = crate::cuda_graph_bucket(active_count).min(self.max_batch);
+                let target = nemotron_cuda_graph_bucket(active_count).min(self.max_batch);
                 if target > active_count && self.cache_pool.len() >= target - active_count {
                     target - active_count
                 } else {
@@ -1226,6 +1248,158 @@ impl NemotronBatchActor {
         true
     }
 
+    /// 1-step CPU/GPU async overlap for solo (`B == 1`) decoding.
+    ///
+    /// Submits step `t+1` GPU decode (`submit_decode_greedy_async` or `submit_decode_topk_async`)
+    /// BEFORE running step `t` host detokenization, stop-sequence filtering, channel parsing, and
+    /// SSE dispatch, and ALWAYS awaits GPU completion before returning the cache to `cache_pool`
+    /// even when step `t` ends on stop-sequence, cancel, or error.
+    fn try_step_pipelined_solo_decode(&mut self) -> bool {
+        let mut solo_idx: Option<usize> = None;
+        for (idx, slot) in self.active.iter().enumerate() {
+            if matches!(slot.phase, SlotPhase::Decoding { .. }) {
+                if solo_idx.is_some() {
+                    return false;
+                }
+                solo_idx = Some(idx);
+            }
+        }
+        let Some(slot_idx) = solo_idx else {
+            return false;
+        };
+
+        let (tok, pure_greedy, gpu_topk_k) = {
+            let slot = &self.active[slot_idx];
+            if slot.is_cancelled() {
+                return false;
+            }
+            let SlotPhase::Decoding {
+                pending_tokens,
+                first_tok_emitted,
+                spec_eligible,
+                pure_greedy,
+                gpu_topk_k,
+                ..
+            } = &slot.phase
+            else {
+                return false;
+            };
+            if pending_tokens.len() != 1 {
+                return false;
+            }
+            // Defer to `step_solo_gpu` when speculative N-gram drafting is eligible so speculative
+            // multi-token verification stays active without wasting a solo submission.
+            if *spec_eligible {
+                return false;
+            }
+            let Some(&tok) = pending_tokens.front() else {
+                return false;
+            };
+            if !*first_tok_emitted
+                && (self.eos_ids.contains(&tok)
+                    || slot.generated_tokens.len() + 1 >= slot.req.options.max_tokens)
+                || slot.cache.seq_len() + 1 >= slot.cache.max_context()
+            {
+                return false;
+            }
+            if !*pure_greedy && gpu_topk_k.is_none() {
+                return false;
+            }
+            (tok, *pure_greedy, *gpu_topk_k)
+        };
+
+        let submit_res = {
+            let Some(model) = self.model.as_mut() else {
+                return false;
+            };
+            let cache = &self.active[slot_idx].cache;
+            if pure_greedy {
+                model.engine_mut().submit_decode_greedy_async(tok, cache)
+            } else {
+                let k = gpu_topk_k.unwrap_or(1);
+                model.engine_mut().submit_decode_topk_async(tok, cache, k)
+            }
+        };
+
+        let pending = match submit_res {
+            Ok(p) => p,
+            Err(err) => {
+                let slot = self.active.remove(slot_idx);
+                let cache = slot.fail_and_send(err, &self.metrics);
+                self.return_cache(cache);
+                return true;
+            }
+        };
+
+        // GPU is now executing step `t+1` concurrently! Process step `t` on the host CPU.
+        let host_outcome: Option<Result<FinishReason, NemotronError>> = {
+            let slot = &mut self.active[slot_idx];
+            let already_emitted = if let SlotPhase::Decoding {
+                pending_tokens,
+                first_tok_emitted,
+                ..
+            } = &mut slot.phase
+            {
+                let _ = pending_tokens.pop_front();
+                std::mem::take(first_tok_emitted)
+            } else {
+                false
+            };
+            if already_emitted {
+                None
+            } else {
+                match slot.consume_token(tok, &self.eos_ids) {
+                    Ok(Some(reason)) => Some(Ok(reason)),
+                    Err(err) => Some(Err(err)),
+                    Ok(None) => None,
+                }
+            }
+        };
+
+        // ALWAYS drain the in-flight GPU command batch before returning or mutating the cache!
+        let gpu_res: Result<u32, NemotronError> = {
+            let Some(model) = self.model.as_mut() else {
+                return true;
+            };
+            let slot = &mut self.active[slot_idx];
+            if pure_greedy {
+                model
+                    .engine_mut()
+                    .finish_decode_greedy(pending, &mut slot.cache)
+            } else {
+                model
+                    .engine_mut()
+                    .finish_decode_topk(pending, &mut slot.cache)
+                    .and_then(|(ids, vals)| slot.sampler.sample_gpu_topk(&ids, &vals))
+            }
+        };
+
+        if let Some(outcome) = host_outcome {
+            let slot = self.active.remove(slot_idx);
+            let cache = match outcome {
+                Ok(reason) => slot.finish_and_send(reason, &self.metrics),
+                Err(err) => slot.fail_and_send(err, &self.metrics),
+            };
+            self.return_cache(cache);
+            return true;
+        }
+
+        match gpu_res {
+            Ok(next_tok) => {
+                if let SlotPhase::Decoding { pending_tokens, .. } = &mut self.active[slot_idx].phase
+                {
+                    pending_tokens.push_back(next_tok);
+                }
+            }
+            Err(err) => {
+                let slot = self.active.remove(slot_idx);
+                let cache = slot.fail_and_send(err, &self.metrics);
+                self.return_cache(cache);
+            }
+        }
+        true
+    }
+
     fn step_solo_gpu(&mut self, slot_idx: usize, cur_tok: u32) {
         let Some(model) = self.model.as_mut() else {
             return;
@@ -1361,7 +1535,7 @@ impl NemotronBatchActor {
         }
         #[cfg(feature = "cuda")]
         let pad_cnt = {
-            let target = crate::cuda_graph_bucket(active_count).min(self.max_batch);
+            let target = nemotron_cuda_graph_bucket(active_count).min(self.max_batch);
             if target > active_count && self.cache_pool.len() >= target - active_count {
                 target - active_count
             } else {
@@ -1436,5 +1610,542 @@ impl NemotronBatchActor {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "ios", feature = "cuda")))]
+#[allow(clippy::expect_used, clippy::disallowed_methods)]
+mod tests {
+    use std::{
+        collections::BTreeMap,
+        fs,
+        path::Path,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    use half::bf16;
+    use safetensors::{Dtype, tensor::TensorView};
+    use tensa_core::Backend as _;
+    use tensa_nemotron::{
+        FinishReason, GenerationOptions, NemotronChatModel, NemotronConfig, NemotronKvPrecision,
+        SamplingParams,
+    };
+    use tensa_runtime::{
+        AcquireOptions, LoadedModel, MemoryDriver, ModelCapability, ModelDescriptor, ModelLoader,
+        ModelManager, Result as RuntimeResult, RuntimeConfig,
+    };
+    use tokio::sync::mpsc;
+
+    use super::{
+        ActorRequest, NemotronBatchHandle, NemotronMetrics, NemotronStreamEvent, QueueGuard,
+    };
+
+    #[derive(Debug)]
+    struct TestDriver;
+
+    impl MemoryDriver for TestDriver {
+        fn device_name(&self) -> String {
+            "test-gpu".to_owned()
+        }
+        fn device_kind(&self) -> tensa_core::DeviceKind {
+            tensa_core::DeviceKind::Metal
+        }
+        fn metal_tier(&self) -> Option<tensa_core::MetalTier> {
+            None
+        }
+        fn recommended_max_working_set_bytes(&self) -> u64 {
+            32 * 1024 * 1024 * 1024
+        }
+        fn current_allocated_bytes(&self) -> u64 {
+            0
+        }
+        fn reclaim(&self, drop_handle: Box<dyn FnOnce() + Send + 'static>) {
+            drop_handle();
+        }
+    }
+
+    #[derive(Debug)]
+    struct DummyLoaded;
+    impl LoadedModel for DummyLoaded {
+        fn capabilities(&self) -> &[ModelCapability] {
+            &[ModelCapability::Chat]
+        }
+        fn memory_bytes(&self) -> u64 {
+            1024
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[derive(Debug)]
+    struct DummyLoader;
+    impl ModelLoader for DummyLoader {
+        fn load(&self, _desc: &ModelDescriptor) -> RuntimeResult<Box<dyn LoadedModel>> {
+            Ok(Box::new(DummyLoaded))
+        }
+    }
+
+    fn det_vals(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        (0..len)
+            .map(|_| {
+                s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = s;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                let u = ((z >> 11) as f64) / ((1u64 << 53) as f64);
+                ((u * 2.0 - 1.0) as f32) * scale
+            })
+            .collect()
+    }
+
+    fn put_bf16(
+        tensors: &mut BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)>,
+        name: String,
+        shape: Vec<usize>,
+        vals: &[f32],
+    ) {
+        let bytes: Vec<u8> = vals
+            .iter()
+            .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
+            .collect();
+        tensors.insert(name, (Dtype::BF16, shape, bytes));
+    }
+
+    fn put_f32(
+        tensors: &mut BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)>,
+        name: String,
+        shape: Vec<usize>,
+        vals: &[f32],
+    ) {
+        let bytes: Vec<u8> = vals.iter().flat_map(|&v| v.to_le_bytes()).collect();
+        tensors.insert(name, (Dtype::F32, shape, bytes));
+    }
+
+    fn write_tiny_nemotron_checkpoint(dir: &Path) {
+        let cfg_json = r#"{
+  "model_type": "nemotron_h",
+  "architectures": ["NemotronHForCausalLM"],
+  "vocab_size": 128,
+  "hidden_size": 128,
+  "num_hidden_layers": 5,
+  "hybrid_override_pattern": "MEM*E",
+  "num_attention_heads": 4,
+  "num_key_value_heads": 2,
+  "head_dim": 32,
+  "intermediate_size": 128,
+  "moe_intermediate_size": 128,
+  "moe_shared_expert_intermediate_size": 128,
+  "n_routed_experts": 8,
+  "n_shared_experts": 1,
+  "num_experts_per_tok": 2,
+  "n_group": 1,
+  "topk_group": 1,
+  "norm_topk_prob": true,
+  "routed_scaling_factor": 2.5,
+  "mamba_num_heads": 4,
+  "mamba_head_dim": 16,
+  "ssm_state_size": 16,
+  "conv_kernel": 4,
+  "n_groups": 2,
+  "chunk_size": 4,
+  "use_conv_bias": true,
+  "layer_norm_epsilon": 1e-5,
+  "max_position_embeddings": 1024,
+  "tie_word_embeddings": false,
+  "bos_token_id": 1,
+  "eos_token_id": [2, 11],
+  "pad_token_id": 0
+}"#;
+        let cfg = NemotronConfig::from_json_bytes(cfg_json.as_bytes()).expect("cfg");
+        let d = cfg.hidden_size;
+        let mut tensors: BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)> = BTreeMap::new();
+
+        put_bf16(
+            &mut tensors,
+            "backbone.embeddings.weight".to_owned(),
+            vec![cfg.vocab_size, d],
+            &det_vals(cfg.vocab_size * d, 1, 0.2),
+        );
+        put_bf16(
+            &mut tensors,
+            "backbone.norm_f.weight".to_owned(),
+            vec![d],
+            &vec![1.0; d],
+        );
+        // Zero EOS rows so synthetic greedy decode runs all requested steps deterministically.
+        let mut lm_head = det_vals(cfg.vocab_size * d, 2, 0.2);
+        for &eos in &[2usize, 11usize] {
+            for c in 0..d {
+                lm_head[eos * d + c] = 0.0;
+            }
+        }
+        put_bf16(
+            &mut tensors,
+            "lm_head.weight".to_owned(),
+            vec![cfg.vocab_size, d],
+            &lm_head,
+        );
+
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        for (l, ch) in "MEM*E".chars().enumerate() {
+            let pfx = format!("backbone.layers.{l}.mixer");
+            put_bf16(
+                &mut tensors,
+                format!("backbone.layers.{l}.norm.weight"),
+                vec![d],
+                &vec![1.0; d],
+            );
+            let s = (l as u64 + 1) * 100;
+            match ch {
+                'M' => {
+                    put_bf16(
+                        &mut tensors,
+                        format!("{pfx}.in_proj.weight"),
+                        vec![cfg.mamba_in_proj_dim(), d],
+                        &det_vals(cfg.mamba_in_proj_dim() * d, s + 1, 0.1),
+                    );
+                    put_bf16(
+                        &mut tensors,
+                        format!("{pfx}.out_proj.weight"),
+                        vec![d, cfg.mamba_d_inner()],
+                        &det_vals(d * cfg.mamba_d_inner(), s + 2, 0.1),
+                    );
+                    put_bf16(
+                        &mut tensors,
+                        format!("{pfx}.conv1d.weight"),
+                        vec![cfg.mamba_conv_dim(), 1, cfg.conv_kernel],
+                        &det_vals(cfg.mamba_conv_dim() * cfg.conv_kernel, s + 3, 0.1),
+                    );
+                    put_bf16(
+                        &mut tensors,
+                        format!("{pfx}.conv1d.bias"),
+                        vec![cfg.mamba_conv_dim()],
+                        &det_vals(cfg.mamba_conv_dim(), s + 4, 0.05),
+                    );
+                    put_f32(
+                        &mut tensors,
+                        format!("{pfx}.A_log"),
+                        vec![cfg.mamba_num_heads],
+                        &vec![-0.5; cfg.mamba_num_heads],
+                    );
+                    put_f32(
+                        &mut tensors,
+                        format!("{pfx}.dt_bias"),
+                        vec![cfg.mamba_num_heads],
+                        &vec![0.1; cfg.mamba_num_heads],
+                    );
+                    put_f32(
+                        &mut tensors,
+                        format!("{pfx}.D"),
+                        vec![cfg.mamba_num_heads],
+                        &vec![1.0; cfg.mamba_num_heads],
+                    );
+                    put_f32(
+                        &mut tensors,
+                        format!("{pfx}.norm.weight"),
+                        vec![cfg.mamba_d_inner()],
+                        &vec![1.0; cfg.mamba_d_inner()],
+                    );
+                }
+                'E' => {
+                    put_bf16(
+                        &mut tensors,
+                        format!("{pfx}.gate.weight"),
+                        vec![cfg.n_routed_experts, d],
+                        &det_vals(cfg.n_routed_experts * d, s + 10, 0.1),
+                    );
+                    put_f32(
+                        &mut tensors,
+                        format!("{pfx}.gate.e_score_correction_bias"),
+                        vec![cfg.n_routed_experts],
+                        &vec![0.0; cfg.n_routed_experts],
+                    );
+                    for ei in 0..cfg.n_routed_experts {
+                        put_bf16(
+                            &mut tensors,
+                            format!("{pfx}.experts.{ei}.up_proj.weight"),
+                            vec![cfg.moe_intermediate_size, d],
+                            &det_vals(cfg.moe_intermediate_size * d, s + 20 + ei as u64, 0.08),
+                        );
+                        put_bf16(
+                            &mut tensors,
+                            format!("{pfx}.experts.{ei}.down_proj.weight"),
+                            vec![d, cfg.moe_intermediate_size],
+                            &det_vals(d * cfg.moe_intermediate_size, s + 40 + ei as u64, 0.08),
+                        );
+                    }
+                    put_bf16(
+                        &mut tensors,
+                        format!("{pfx}.shared_experts.up_proj.weight"),
+                        vec![cfg.moe_shared_expert_intermediate_size, d],
+                        &det_vals(cfg.moe_shared_expert_intermediate_size * d, s + 60, 0.08),
+                    );
+                    put_bf16(
+                        &mut tensors,
+                        format!("{pfx}.shared_experts.down_proj.weight"),
+                        vec![d, cfg.moe_shared_expert_intermediate_size],
+                        &det_vals(d * cfg.moe_shared_expert_intermediate_size, s + 61, 0.08),
+                    );
+                }
+                '*' => {
+                    put_bf16(
+                        &mut tensors,
+                        format!("{pfx}.q_proj.weight"),
+                        vec![q_dim, d],
+                        &det_vals(q_dim * d, s + 70, 0.1),
+                    );
+                    put_bf16(
+                        &mut tensors,
+                        format!("{pfx}.k_proj.weight"),
+                        vec![kv_dim, d],
+                        &det_vals(kv_dim * d, s + 71, 0.1),
+                    );
+                    put_bf16(
+                        &mut tensors,
+                        format!("{pfx}.v_proj.weight"),
+                        vec![kv_dim, d],
+                        &det_vals(kv_dim * d, s + 72, 0.1),
+                    );
+                    put_bf16(
+                        &mut tensors,
+                        format!("{pfx}.o_proj.weight"),
+                        vec![d, q_dim],
+                        &det_vals(d * q_dim, s + 73, 0.1),
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        fs::write(dir.join("config.json"), cfg_json).expect("config.json");
+        let mut vocab = serde_json::Map::new();
+        for i in 0..128u32 {
+            let tok = match i {
+                0 => "<pad>".to_owned(),
+                1 => "<s>".to_owned(),
+                2 => "</s>".to_owned(),
+                11 => "<|im_end|>".to_owned(),
+                _ => format!("w{i} "),
+            };
+            vocab.insert(tok, serde_json::Value::Number(i.into()));
+        }
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": { "type": "Whitespace" },
+            "post_processor": null,
+            "decoder": null,
+            "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<pad>" }
+        })
+        .to_string();
+        fs::write(dir.join("tokenizer.json"), tok_json).expect("tokenizer.json");
+
+        let views: Vec<(&str, TensorView<'_>)> = tensors
+            .iter()
+            .map(|(k, (dt, sh, bytes))| {
+                (
+                    k.as_str(),
+                    TensorView::new(*dt, sh.clone(), bytes.as_slice()).expect("view"),
+                )
+            })
+            .collect();
+        let bytes = safetensors::serialize(views, None).expect("serialize");
+        fs::write(dir.join("model.safetensors"), bytes).expect("safetensors");
+    }
+
+    #[tokio::test]
+    async fn e2e_actor_solo_1step_async_overlap_parity_and_midstream_cancel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_tiny_nemotron_checkpoint(dir.path());
+
+        let backend = Arc::new(tensa::DefaultBackend::open().expect("gpu device"));
+        let mut ref_chat = NemotronChatModel::load_with_prefix_slots(
+            Arc::clone(&backend),
+            dir.path(),
+            256,
+            NemotronKvPrecision::Bf16,
+            2,
+        )
+        .expect("ref chat");
+        let prompt_tokens = vec![1u32, 5, 13, 21, 34, 55];
+        let opts = GenerationOptions {
+            max_tokens: 10,
+            sampling: SamplingParams::greedy(),
+            enable_thinking: false,
+            enable_loop_breaker: false,
+            ..GenerationOptions::default()
+        };
+        let sid = tensa_nemotron::NemotronSessionId::new("sync-ref");
+        let sync_res = ref_chat
+            .generate_tokens_stream_for_session(&sid, &prompt_tokens, &opts, None, |_| {})
+            .expect("sync generate");
+        assert!(sync_res.completion_tokens > 0);
+        drop(ref_chat);
+
+        let chat_model = NemotronChatModel::load_with_prefix_slots(
+            Arc::clone(&backend),
+            dir.path(),
+            256,
+            NemotronKvPrecision::Bf16,
+            2,
+        )
+        .expect("actor chat");
+        let metrics = Arc::new(NemotronMetrics::new());
+        let handle =
+            NemotronBatchHandle::spawn(chat_model, Arc::clone(&backend), Arc::clone(&metrics))
+                .expect("spawn actor");
+
+        let manager = ModelManager::new(Arc::new(TestDriver), RuntimeConfig::default());
+        manager.register_model(
+            ModelDescriptor {
+                id: "nemotron-test".to_owned(),
+                family: "nemotron".to_owned(),
+                capabilities: vec![ModelCapability::Chat],
+                estimated_bytes: 1024,
+                source_path: None,
+                default_keep_alive_s: None,
+            },
+            Arc::new(DummyLoader),
+        );
+        let queued = Arc::new(AtomicUsize::new(0));
+
+        // 1) Exact token/text parity vs synchronous reference.
+        let lease1 = manager
+            .acquire("nemotron-test", AcquireOptions::default())
+            .await
+            .expect("lease1");
+        let (tx1, mut rx1) = mpsc::channel(64);
+        queued.fetch_add(1, Ordering::AcqRel);
+        handle
+            .submit(ActorRequest {
+                prompt_tokens: prompt_tokens.clone(),
+                options: opts.clone(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                tx: tx1,
+                started: Instant::now(),
+                _lease: lease1,
+                _q_guard: QueueGuard {
+                    queued: Arc::clone(&queued),
+                },
+            })
+            .expect("submit 1");
+
+        let mut done1 = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(10), rx1.recv())
+            .await
+            .expect("timeout 1")
+        {
+            match ev {
+                NemotronStreamEvent::Delta(_) => {}
+                NemotronStreamEvent::Done(r) => {
+                    done1 = Some(r);
+                    break;
+                }
+                NemotronStreamEvent::Error(e) => panic!("unexpected error: {e:?}"),
+            }
+        }
+        let done1 = done1.expect("missing Done 1");
+        assert_eq!(done1.text, sync_res.text);
+        assert_eq!(done1.completion_tokens, sync_res.completion_tokens);
+        assert_eq!(done1.finish_reason, sync_res.finish_reason);
+
+        // 2) Mid-stream cancellation during 1-step async overlap drains cleanly without hang.
+        let lease2 = manager
+            .acquire("nemotron-test", AcquireOptions::default())
+            .await
+            .expect("lease2");
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let (tx2, mut rx2) = mpsc::channel(64);
+        let long_opts = GenerationOptions {
+            max_tokens: 32,
+            ..opts.clone()
+        };
+        queued.fetch_add(1, Ordering::AcqRel);
+        handle
+            .submit(ActorRequest {
+                prompt_tokens: prompt_tokens.clone(),
+                options: long_opts,
+                cancel: Arc::clone(&cancel2),
+                tx: tx2,
+                started: Instant::now(),
+                _lease: lease2,
+                _q_guard: QueueGuard {
+                    queued: Arc::clone(&queued),
+                },
+            })
+            .expect("submit 2");
+
+        let mut deltas_seen = 0usize;
+        let mut done2 = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(10), rx2.recv())
+            .await
+            .expect("timeout 2")
+        {
+            match ev {
+                NemotronStreamEvent::Delta(_) => {
+                    deltas_seen += 1;
+                    if deltas_seen == 2 {
+                        cancel2.store(true, Ordering::SeqCst);
+                    }
+                }
+                NemotronStreamEvent::Done(r) => {
+                    done2 = Some(r);
+                    break;
+                }
+                NemotronStreamEvent::Error(e) => panic!("unexpected error on cancel: {e:?}"),
+            }
+        }
+        let done2 = done2.expect("missing Done 2");
+        assert_eq!(done2.finish_reason, FinishReason::Cancelled);
+        assert!(done2.completion_tokens < 32);
+
+        // 3) Post-cancellation follow-up request proves zero ghost state / cache corruption.
+        let lease3 = manager
+            .acquire("nemotron-test", AcquireOptions::default())
+            .await
+            .expect("lease3");
+        let (tx3, mut rx3) = mpsc::channel(64);
+        queued.fetch_add(1, Ordering::AcqRel);
+        handle
+            .submit(ActorRequest {
+                prompt_tokens: prompt_tokens.clone(),
+                options: opts,
+                cancel: Arc::new(AtomicBool::new(false)),
+                tx: tx3,
+                started: Instant::now(),
+                _lease: lease3,
+                _q_guard: QueueGuard {
+                    queued: Arc::clone(&queued),
+                },
+            })
+            .expect("submit 3");
+
+        let mut done3 = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(10), rx3.recv())
+            .await
+            .expect("timeout 3")
+        {
+            if let NemotronStreamEvent::Done(r) = ev {
+                done3 = Some(r);
+                break;
+            }
+        }
+        let done3 = done3.expect("missing Done 3");
+        assert_eq!(done3.text, sync_res.text);
+        assert_eq!(done3.completion_tokens, sync_res.completion_tokens);
+
+        handle.shutdown_and_join();
+        assert_eq!(queued.load(Ordering::Acquire), 0);
     }
 }

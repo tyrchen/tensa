@@ -2,8 +2,12 @@
 //! with 3D pre-stacked `switch_mlp.{fc1,fc2}` experts (`clade:RFC-160`).
 #![forbid(unsafe_code)]
 
-use tensa_core::{Backend, DeviceBuffer, QuantWeight, SafetensorsRepo};
-use tensa_ops::Relu2MoeParams;
+use tensa_core::{Backend, DeviceBuffer, SafetensorsRepo};
+use tensa_ops::{
+    Relu2MoeParams,
+    moe_relu2::MoeDownSharedAddParams,
+    quant_ops::{MarlinAffineWeight, should_repack_affine_marlin},
+};
 
 use crate::{
     config::{LayerSlot, MoeSlotIdx, NemotronConfig, NemotronSchedule},
@@ -13,12 +17,13 @@ use crate::{
         NemotronLinearTag, NemotronSideWeights, NemotronWeightBackend, NemotronWeightFormat,
         side_weights_bytes,
     },
-    weights_io::{load_bf16_buf, load_mlx_quant_weight},
+    weights_io::{load_bf16_buf, load_mlx_marlin_weight, load_mlx_quant_weight},
 };
 
 #[derive(Debug)]
 enum QuantOrBf16<B: Backend> {
-    Quant(QuantWeight<B>),
+    Quant(tensa_core::QuantWeight<B>),
+    Marlin(MarlinAffineWeight<B>),
     Bf16 {
         buf: B::Buffer,
         out_dim: usize,
@@ -27,6 +32,7 @@ enum QuantOrBf16<B: Backend> {
 }
 
 impl<B: Backend> QuantOrBf16<B> {
+    #[allow(clippy::too_many_arguments)]
     fn load_mlx_or_bf16(
         dev: &B,
         repo: &SafetensorsRepo,
@@ -35,11 +41,18 @@ impl<B: Backend> QuantOrBf16<B> {
         in_dim: usize,
         bits: u32,
         group_size: u32,
+        allow_marlin: bool,
     ) -> Result<Self> {
         if repo.contains(&format!("{prefix}.scales")) {
-            Ok(Self::Quant(load_mlx_quant_weight(
-                dev, repo, prefix, out_dim, in_dim, bits, group_size,
-            )?))
+            if allow_marlin && matches!(bits, 4 | 8) && should_repack_affine_marlin(dev) {
+                Ok(Self::Marlin(load_mlx_marlin_weight(
+                    dev, repo, prefix, out_dim, in_dim, bits, group_size,
+                )?))
+            } else {
+                Ok(Self::Quant(load_mlx_quant_weight(
+                    dev, repo, prefix, out_dim, in_dim, bits, group_size,
+                )?))
+            }
         } else {
             Ok(Self::Bf16 {
                 buf: load_bf16_buf(dev, repo, &format!("{prefix}.weight"), out_dim * in_dim)?,
@@ -63,6 +76,13 @@ impl<B: Backend> QuantOrBf16<B> {
                     .map_err(|_| NemotronError::InvalidArgument(format!("m overflow: {m}")))?;
                 ops.quant
                     .linear_affine_quantized(enc, x_bf16, q.as_view(), out_bf16, m_u)?;
+                Ok(())
+            }
+            Self::Marlin(mw) => {
+                let m_u = u32::try_from(m)
+                    .map_err(|_| NemotronError::InvalidArgument(format!("m overflow: {m}")))?;
+                ops.quant
+                    .linear_marlin_affine(enc, x_bf16, mw.as_view(), out_bf16, m_u)?;
                 Ok(())
             }
             Self::Bf16 {
@@ -97,6 +117,7 @@ impl<B: Backend> QuantOrBf16<B> {
                 )?;
                 Ok(true)
             }
+            Self::Marlin(_) => Ok(false),
             Self::Bf16 {
                 buf,
                 out_dim,
@@ -120,6 +141,7 @@ impl<B: Backend> QuantOrBf16<B> {
     fn memory_bytes(&self) -> u64 {
         match self {
             Self::Quant(q) => q.memory_bytes() as u64,
+            Self::Marlin(mw) => mw.memory_bytes() as u64,
             Self::Bf16 { buf, .. } => buf.len_bytes() as u64,
         }
     }
@@ -177,6 +199,7 @@ impl<B: Backend> MlxAffineWeights<B> {
             d,
             bits,
             group_size,
+            false,
         )?;
         let lm_head = if cfg.tie_word_embeddings {
             None
@@ -189,6 +212,7 @@ impl<B: Backend> MlxAffineWeights<B> {
                 d,
                 bits,
                 group_size,
+                false,
             )?)
         };
 
@@ -217,6 +241,7 @@ impl<B: Backend> MlxAffineWeights<B> {
                         d,
                         bits,
                         group_size,
+                        true,
                     )?);
                     mamba_out.push(QuantOrBf16::load_mlx_or_bf16(
                         dev,
@@ -226,6 +251,7 @@ impl<B: Backend> MlxAffineWeights<B> {
                         cfg.mamba_d_inner(),
                         bits,
                         group_size,
+                        true,
                     )?);
                 }
                 LayerSlot::Attention { global, .. } => {
@@ -240,6 +266,7 @@ impl<B: Backend> MlxAffineWeights<B> {
                         d,
                         bits,
                         group_size,
+                        true,
                     )?);
                     attn_k.push(QuantOrBf16::load_mlx_or_bf16(
                         dev,
@@ -249,6 +276,7 @@ impl<B: Backend> MlxAffineWeights<B> {
                         d,
                         bits,
                         group_size,
+                        true,
                     )?);
                     attn_v.push(QuantOrBf16::load_mlx_or_bf16(
                         dev,
@@ -258,6 +286,7 @@ impl<B: Backend> MlxAffineWeights<B> {
                         d,
                         bits,
                         group_size,
+                        true,
                     )?);
                     attn_o.push(QuantOrBf16::load_mlx_or_bf16(
                         dev,
@@ -267,6 +296,7 @@ impl<B: Backend> MlxAffineWeights<B> {
                         q_dim,
                         bits,
                         group_size,
+                        true,
                     )?);
                 }
                 LayerSlot::Moe { global, .. } => {
@@ -300,6 +330,7 @@ impl<B: Backend> MlxAffineWeights<B> {
                                 d,
                                 bits,
                                 group_size,
+                                true,
                             )?),
                             Some(QuantOrBf16::load_mlx_or_bf16(
                                 dev,
@@ -309,6 +340,7 @@ impl<B: Backend> MlxAffineWeights<B> {
                                 i_sh,
                                 bits,
                                 group_size,
+                                true,
                             )?),
                         )
                     } else {
@@ -335,6 +367,7 @@ impl<B: Backend> MlxAffineWeights<B> {
                         d,
                         bits,
                         group_size,
+                        true,
                     )?);
                     mlp_down.push(QuantOrBf16::load_mlx_or_bf16(
                         dev,
@@ -344,6 +377,7 @@ impl<B: Backend> MlxAffineWeights<B> {
                         cfg.intermediate_size,
                         bits,
                         group_size,
+                        true,
                     )?);
                 }
             }
@@ -434,6 +468,9 @@ impl<B: Backend> NemotronWeightBackend<B> for MlxAffineWeights<B> {
                 )?;
                 Ok(())
             }
+            QuantOrBf16::Marlin(_) => Err(NemotronError::InvalidArgument(
+                "embedding table cannot use Marlin-repacked weights".to_owned(),
+            )),
         }
     }
 
@@ -595,6 +632,57 @@ impl<B: Backend> NemotronWeightBackend<B> for MlxAffineWeights<B> {
             p,
         )?;
         Ok(())
+    }
+
+    fn try_moe_down_shared_add_bf16(
+        &self,
+        enc: &mut B::Batch,
+        ops: &NemotronOps<B>,
+        slot: MoeSlotIdx,
+        inter_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        shared_inter_bf16: B::View<'_>,
+        hidden_bf16: B::View<'_>,
+        num_tokens: usize,
+    ) -> Result<bool> {
+        if self.bits != 4 {
+            return Ok(false);
+        }
+        let Some(m) = self.moe.get(slot.0) else {
+            return Ok(false);
+        };
+        let Some(QuantOrBf16::Quant(sh_q)) = m.shared_down.as_ref() else {
+            return Ok(false);
+        };
+        if sh_q.bits != 4 {
+            return Ok(false);
+        }
+        let p = MoeDownSharedAddParams {
+            num_tokens: num_tokens as u32,
+            top_k: self.cfg.num_experts_per_tok as u32,
+            hidden_dim: self.cfg.hidden_size as u32,
+            inter_dim: self.cfg.moe_intermediate_size as u32,
+            num_experts: self.cfg.n_routed_experts as u32,
+            group_size: self.group_size,
+            shared_inter_dim: self.cfg.moe_shared_expert_intermediate_size as u32,
+            shared_group_size: sh_q.group_size,
+        };
+        Ok(ops.relu2_moe.try_mlx_moe_down_shared_add_4b_bf16(
+            enc,
+            inter_bf16,
+            m.w2_q.view(),
+            m.s2.view(),
+            m.z2.view(),
+            topk_idx_u32,
+            topk_w_f32,
+            shared_inter_bf16,
+            sh_q.w_q.view(),
+            sh_q.scales.view(),
+            sh_q.biases.view(),
+            hidden_bf16,
+            p,
+        )?)
     }
 
     fn lm_head_bf16(

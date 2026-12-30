@@ -496,6 +496,73 @@ kernel void loop_ortho_inject_bf16(
     }
 }
 
+/// Graph-invariant Looped Qwen3.5 boundary orthogonal injection reading `pos_offset` from device
+/// buffer `pos_dev[0]` so `initial_state` is passed at constant base offset 0 (no per-step
+/// subslice pointer drift in CUDA Graph capture).
+kernel void loop_ortho_inject_devpos_bf16(
+    device const bfloat* state_table [[buffer(0)]],
+    device const bfloat* write_buf [[buffer(1)]],
+    device const float* decay [[buffer(2)]],
+    device bfloat* out [[buffer(3)]],
+    device const uint* pos_dev [[buffer(4)]],
+    constant uint& num_rows [[buffer(5)]],
+    constant uint& dim [[buffer(6)]],
+    constant float& ortho_eps [[buffer(7)]],
+    constant uint& use_ortho [[buffer(8)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    if (tgid >= num_rows) return;
+    threadgroup float sh_rw[8];
+    threadgroup float sh_ww[8];
+
+    uint pos_off = pos_dev[0];
+    ulong st_base = (ulong)(pos_off + tgid) * (ulong)dim;
+    ulong base = (ulong)tgid * (ulong)dim;
+    float alpha = 0.0f;
+
+    if (use_ortho != 0u) {
+        float partial_rw = 0.0f;
+        float partial_ww = 0.0f;
+        for (uint d = tid; d < dim; d += tg_size) {
+            float r = float(state_table[st_base + d]) * decay[d];
+            float w = float(write_buf[base + d]);
+            partial_rw = fma(r, w, partial_rw);
+            partial_ww = fma(w, w, partial_ww);
+        }
+        float sg_rw = simd_sum(partial_rw);
+        float sg_ww = simd_sum(partial_ww);
+        uint simd_id = tid >> 5;
+        uint lane = tid & 31u;
+        if (lane == 0u) {
+            sh_rw[simd_id] = sg_rw;
+            sh_ww[simd_id] = sg_ww;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint num_sg = (tg_size + 31u) >> 5;
+        if (simd_id == 0u) {
+            float v_rw = (lane < num_sg) ? sh_rw[lane] : 0.0f;
+            float v_ww = (lane < num_sg) ? sh_ww[lane] : 0.0f;
+            float tot_rw = simd_sum(v_rw);
+            float tot_ww = simd_sum(v_ww);
+            if (lane == 0u) {
+                sh_rw[0] = tot_rw / (tot_ww + ortho_eps);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        alpha = sh_rw[0];
+    }
+
+    for (uint d = tid; d < dim; d += tg_size) {
+        float r = float(state_table[st_base + d]) * decay[d];
+        float w = float(write_buf[base + d]);
+        float res = (use_ortho != 0u) ? (r - alpha * w) : r;
+        out[base + d] = bfloat(res + w);
+    }
+}
+
 // ============================================================================
 // Accelerated Dense & Group-32 Quantized Kernels (Fused Add+RMSNorm,
 // Vectorized Parallel-Group QMV, Tiled NAX / Metal 3 QMM)

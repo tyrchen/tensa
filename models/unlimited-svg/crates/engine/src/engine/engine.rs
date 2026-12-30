@@ -435,45 +435,85 @@ impl SvgEngine {
             }
             generated_ids.push(cur_tok);
 
+            // 1-step async overlap: launch step `t+1` GPU decode BEFORE host tokenizer decode and
+            // streaming callback for step `t`, always draining `pending_next` cleanly even if the
+            // callback cancels or `</svg>` stops generation early.
+            let can_prefetch =
+                step + 1 < options.max_new_tokens && self.kv_cache.len() < self.kv_cache.capacity();
+            let pending_next = if can_prefetch {
+                Some(self.decoder.submit_decode_step_async(
+                    &self.ctx,
+                    cur_tok,
+                    &self.kv_cache,
+                    &mut self.decode_scratch,
+                    options.temperature,
+                    options.top_p,
+                    &mut rng,
+                )?)
+            } else {
+                None
+            };
+
+            let mut stop_now = false;
+            let mut host_err: Option<EngineError> = None;
+
             // Decode incrementally every 4 tokens (or on first token / near closing tag) to keep
             // UTF-8 multi-byte sequences intact and streaming smooth.
             let should_flush = step == 0 || generated_ids.len().is_multiple_of(4);
             if should_flush {
-                let decoded = self
-                    .tokenizer
-                    .decode(&generated_ids, true)
-                    .map_err(|e| EngineError::Tokenizer(e.to_string()))?;
-                if decoded.len() > emitted_bytes && decoded.is_char_boundary(emitted_bytes) {
-                    let delta = decoded[emitted_bytes..].to_owned();
-                    emitted_bytes = decoded.len();
-                    let dec_s = t_dec.elapsed().as_secs_f64().max(1e-6);
-                    let tps = generated_ids.len() as f64 / dec_s;
-                    if !on_event(StreamEvent::Token {
-                        text: delta,
-                        tokens_generated: generated_ids.len(),
-                        tokens_per_sec: tps,
-                    }) {
-                        break;
+                match self.tokenizer.decode(&generated_ids, true) {
+                    Ok(decoded) => {
+                        if decoded.len() > emitted_bytes && decoded.is_char_boundary(emitted_bytes)
+                        {
+                            let delta = decoded[emitted_bytes..].to_owned();
+                            emitted_bytes = decoded.len();
+                            let dec_s = t_dec.elapsed().as_secs_f64().max(1e-6);
+                            let tps = generated_ids.len() as f64 / dec_s;
+                            if !on_event(StreamEvent::Token {
+                                text: delta,
+                                tokens_generated: generated_ids.len(),
+                                tokens_per_sec: tps,
+                            }) || (options.stop_on_svg_close && decoded.contains("</svg>"))
+                            {
+                                stop_now = true;
+                            }
+                        }
                     }
-                    if options.stop_on_svg_close && decoded.contains("</svg>") {
-                        break;
+                    Err(e) => {
+                        host_err = Some(EngineError::Tokenizer(e.to_string()));
                     }
                 }
             }
 
-            if step + 1 >= options.max_new_tokens {
+            // Always drain the in-flight GPU step before returning or breaking so no GPU work
+            // remains referencing `kv_cache`/`decode_scratch`.
+            let next_tok_res = match pending_next {
+                Some(pending) => Some(self.decoder.finish_decode_step(
+                    pending,
+                    &mut self.kv_cache,
+                    &self.decode_scratch,
+                )),
+                None => None,
+            };
+
+            if let Some(err) = host_err {
+                return Err(err);
+            }
+            if stop_now || step + 1 >= options.max_new_tokens {
                 break;
             }
-
-            cur_tok = self.decoder.decode_step(
-                &self.ctx,
-                cur_tok,
-                &mut self.kv_cache,
-                &mut self.decode_scratch,
-                options.temperature,
-                options.top_p,
-                &mut rng,
-            )?;
+            cur_tok = match next_tok_res {
+                Some(res) => res?,
+                None => self.decoder.decode_step(
+                    &self.ctx,
+                    cur_tok,
+                    &mut self.kv_cache,
+                    &mut self.decode_scratch,
+                    options.temperature,
+                    options.top_p,
+                    &mut rng,
+                )?,
+            };
         }
 
         // Final full decode flush

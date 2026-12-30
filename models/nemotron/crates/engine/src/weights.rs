@@ -354,6 +354,29 @@ pub trait NemotronWeightBackend<B: Backend>: Send + Sync + fmt::Debug {
         ))
     }
 
+    /// Optional fused post-MoE `routed_down + shared_down + residual_add` updating `hidden_bf16`
+    /// in place without intermediate `out_f32` / `shared_out_bf16` materialization.
+    /// Returns `Ok(true)` when encoded, or `Ok(false)` to use the standard unfused path.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    fn try_moe_down_shared_add_bf16(
+        &self,
+        _enc: &mut B::Batch,
+        _ops: &NemotronOps<B>,
+        _slot: MoeSlotIdx,
+        _inter_bf16: B::View<'_>,
+        _topk_idx_u32: B::View<'_>,
+        _topk_w_f32: B::View<'_>,
+        _shared_inter_bf16: B::View<'_>,
+        _hidden_bf16: B::View<'_>,
+        _num_tokens: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Final LM head projection (`x_bf16 [m, D] -> logits_bf16 [m, vocab_size]`).
     ///
     /// # Errors

@@ -259,6 +259,37 @@ kernel void partial_rope_bf16(
     x[base + k + half_r] = bfloat(fma(x1, c, x0 * s));
 }
 
+/// Graph-invariant Partial NeoX RoPE reading `pos_offset` from device buffer `pos_dev[0]`.
+kernel void partial_rope_devpos_bf16(
+    device bfloat* x [[buffer(0)]],
+    constant uint& seq_len [[buffer(1)]],
+    constant uint& num_heads [[buffer(2)]],
+    constant uint& head_dim [[buffer(3)]],
+    constant uint& rotary_dim [[buffer(4)]],
+    device const uint* pos_dev [[buffer(5)]],
+    constant float& rope_theta [[buffer(6)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint half_r = rotary_dim >> 1;
+    uint k = gid.x;
+    uint h = gid.y;
+    uint t = gid.z;
+    if (k >= half_r || h >= num_heads || t >= seq_len) return;
+
+    uint pos_offset = pos_dev[0];
+    float exp_arg = -float(2u * k) / float(rotary_dim);
+    float inv_freq = pow(rope_theta, exp_arg);
+    float angle = float(pos_offset + t) * inv_freq;
+    float c = cos(angle);
+    float s = sin(angle);
+
+    ulong base = ((ulong)t * (ulong)num_heads + (ulong)h) * (ulong)head_dim;
+    float x0 = float(x[base + k]);
+    float x1 = float(x[base + k + half_r]);
+    x[base + k] = bfloat(fma(x0, c, -x1 * s));
+    x[base + k + half_r] = bfloat(fma(x1, c, x0 * s));
+}
+
 /// Copies `src[seq_len, num_kv_heads, head_dim]` into preallocated KV cache
 /// `cache[max_seq, num_kv_heads, head_dim]` starting at `pos_offset`.
 /// Grid: `(num_kv_heads * head_dim, seq_len, 1)`.
@@ -275,6 +306,24 @@ kernel void kv_cache_write_bf16(
     uint t = gid.y;
     if (d >= row_elems || t >= seq_len) return;
     uint dst_pos = pos_offset + t;
+    if (dst_pos >= max_seq) return;
+    cache[(ulong)dst_pos * (ulong)row_elems + (ulong)d] = src[(ulong)t * (ulong)row_elems + (ulong)d];
+}
+
+/// Graph-invariant KV-cache write reading `pos_offset` from device buffer `pos_dev[0]`.
+kernel void kv_cache_write_devpos_bf16(
+    device const bfloat* src [[buffer(0)]],
+    device bfloat* cache [[buffer(1)]],
+    constant uint& seq_len [[buffer(2)]],
+    constant uint& row_elems [[buffer(3)]],
+    device const uint* pos_dev [[buffer(4)]],
+    constant uint& max_seq [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint t = gid.y;
+    if (d >= row_elems || t >= seq_len) return;
+    uint dst_pos = pos_dev[0] + t;
     if (dst_pos >= max_seq) return;
     cache[(ulong)dst_pos * (ulong)row_elems + (ulong)d] = src[(ulong)t * (ulong)row_elems + (ulong)d];
 }
@@ -363,6 +412,120 @@ kernel void sdpa_gqa_gated_bf16(
             if (has_gate != 0u) {
                 float gv = float(gate_ptr[d]);
                 val *= safe_sigmoid_gdn(gv);
+            }
+            out_ptr[d] = bfloat(val);
+        }
+    }
+}
+
+/// Graph-invariant 4-warp Split-KV GQA FlashAttention with optional sigmoid gate reading `l_k`
+/// and `q_offset` from device buffers `kv_len_dev[0]` and `pos_dev[0]` (zero scalar param updates
+/// per decode step). Grid: `(num_q_heads, l_q, 1)`, Threadgroup: `(128, 1, 1)`.
+kernel void sdpa_gqa_gated_devlen_bf16(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* k [[buffer(1)]],
+    device const bfloat* v [[buffer(2)]],
+    device const bfloat* gate [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    constant uint& l_q [[buffer(5)]],
+    device const uint* kv_len_dev [[buffer(6)]],
+    constant uint& num_q_heads [[buffer(7)]],
+    constant uint& num_kv_heads [[buffer(8)]],
+    constant uint& head_dim [[buffer(9)]],
+    constant float& scale [[buffer(10)]],
+    constant uint& is_causal [[buffer(11)]],
+    device const uint* pos_dev [[buffer(12)]],
+    constant uint& has_gate [[buffer(13)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint head = tgid.x;
+    uint q_idx = tgid.y;
+    if (head >= num_q_heads || q_idx >= l_q) return;
+
+    uint l_k = kv_len_dev[0];
+    uint q_offset = pos_dev[0];
+    uint kv_head = head / (num_q_heads / num_kv_heads);
+    uint k_limit = (is_causal != 0u) ? min(l_k, q_offset + q_idx + 1u) : l_k;
+    uint q_stride = num_q_heads * head_dim;
+    uint kv_stride = num_kv_heads * head_dim;
+
+    device const bfloat* q_ptr = q + (ulong)q_idx * (ulong)q_stride + (ulong)head * (ulong)head_dim;
+
+    float q_reg[8];
+    float acc[8];
+    uint n_iters = (head_dim + 31u) >> 5;
+    for (uint j = 0u; j < n_iters; ++j) {
+        uint d = (j << 5) + lane;
+        q_reg[j] = (d < head_dim) ? float(q_ptr[d]) : 0.0f;
+        acc[j] = 0.0f;
+    }
+
+    float max_score = -INFINITY;
+    float sum_exp = 0.0f;
+
+    for (uint kp = sg; kp < k_limit; kp += 4u) {
+        ulong kv_base = (ulong)kp * (ulong)kv_stride + (ulong)kv_head * (ulong)head_dim;
+        device const bfloat* k_ptr = k + kv_base;
+        device const bfloat* v_ptr = v + kv_base;
+
+        float dot = 0.0f;
+        for (uint j = 0u; j < n_iters; ++j) {
+            uint d = (j << 5) + lane;
+            if (d < head_dim) {
+                dot = fma(q_reg[j], float(k_ptr[d]), dot);
+            }
+        }
+        float score = simd_sum(dot) * scale;
+
+        float new_max = max(max_score, score);
+        float alpha = (max_score == -INFINITY) ? 0.0f : exp(max_score - new_max);
+        float p = exp(score - new_max);
+        sum_exp = sum_exp * alpha + p;
+        max_score = new_max;
+
+        for (uint j = 0u; j < n_iters; ++j) {
+            uint d = (j << 5) + lane;
+            float vv = (d < head_dim) ? float(v_ptr[d]) : 0.0f;
+            acc[j] = fma(p, vv, acc[j] * alpha);
+        }
+    }
+
+    threadgroup float s_m[4];
+    threadgroup float s_l[4];
+    threadgroup float s_acc[4 * 256];
+    if (lane == 0u) {
+        s_m[sg] = max_score;
+        s_l[sg] = sum_exp;
+    }
+    for (uint j = 0u; j < n_iters; ++j) {
+        uint d = (j << 5) + lane;
+        if (d < head_dim) s_acc[sg * 256u + d] = acc[j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg != 0u) return;
+    float gm = max(max(s_m[0], s_m[1]), max(s_m[2], s_m[3]));
+    float w0 = (s_l[0] > 0.0f) ? exp(s_m[0] - gm) : 0.0f;
+    float w1 = (s_l[1] > 0.0f) ? exp(s_m[1] - gm) : 0.0f;
+    float w2 = (s_l[2] > 0.0f) ? exp(s_m[2] - gm) : 0.0f;
+    float w3 = (s_l[3] > 0.0f) ? exp(s_m[3] - gm) : 0.0f;
+    float gl = w0 * s_l[0] + w1 * s_l[1] + w2 * s_l[2] + w3 * s_l[3];
+    float inv_sum = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+
+    device bfloat* out_ptr = out + (ulong)q_idx * (ulong)q_stride + (ulong)head * (ulong)head_dim;
+    device const bfloat* gate_ptr = gate + (ulong)q_idx * (ulong)q_stride + (ulong)head * (ulong)head_dim;
+    for (uint j = 0u; j < n_iters; ++j) {
+        uint d = (j << 5) + lane;
+        if (d < head_dim) {
+            float o = w0 * s_acc[0u * 256u + d]
+                    + w1 * s_acc[1u * 256u + d]
+                    + w2 * s_acc[2u * 256u + d]
+                    + w3 * s_acc[3u * 256u + d];
+            float val = o * inv_sum;
+            if (has_gate != 0u) {
+                val *= safe_sigmoid_gdn(float(gate_ptr[d]));
             }
             out_ptr[d] = bfloat(val);
         }

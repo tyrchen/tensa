@@ -670,3 +670,140 @@ kernel void nope_gqa_decode_splitkv_rotq4_pass1_bf16(
         if (d < hd) PartialO[po_base + d] = o_reg[it];
     }
 }
+
+// ============================================================================
+// 6. Single-Sequence Device-Position KV Append (`T == 1`, zero-graph-update B=1)
+//    Reads `start_pos = StartPosDev[0]` from device memory so scalar params stay
+//    100% invariant across decode steps.
+//    Grid: (ceil(n_kv_heads * head_dim / 64), 1, 1), TG: (64, 1, 1)
+// ============================================================================
+kernel void nope_kv_append_devpos_bf16(
+    const device bf16_t* KIn [[buffer(0)]],
+    const device bf16_t* VIn [[buffer(1)]],
+    device bf16_t* KCache [[buffer(2)]],
+    device bf16_t* VCache [[buffer(3)]],
+    const device uint* StartPosDev [[buffer(4)]],
+    constant NopeKvAppendParams& p [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint row_elems = p.n_kv_heads * p.head_dim;
+    if (gid >= row_elems) return;
+    uint dst_pos = StartPosDev[0];
+    if (dst_pos >= p.capacity) return;
+
+    ulong dst_off = ulong(dst_pos) * row_elems + gid;
+    KCache[dst_off] = KIn[gid];
+    VCache[dst_off] = VIn[gid];
+}
+
+// ============================================================================
+// 7. Single-Sequence Device-Length Split-KV FlashDecoding Pass 1 (`q_len == 1`)
+//    Reads `kv_len = KvLenDev[0]` from device memory so grid & scalar params stay
+//    100% invariant across all decode steps (0 graph node param updates!).
+//    Grid: (n_heads, num_splits, 1), TG: (32, 1, 1)
+// ============================================================================
+kernel void nope_gqa_decode_splitkv_devlen_pass1_bf16(
+    const device bf16_t* Q [[buffer(0)]],
+    const device bf16_t* KCache [[buffer(1)]],
+    const device bf16_t* VCache [[buffer(2)]],
+    device float* PartialO [[buffer(3)]],
+    device float* PartialLse [[buffer(4)]],
+    const device uint* KvLenDev [[buffer(5)]],
+    constant NopeAttnParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x;
+    uint sp = tgid.y;
+    if (h >= p.n_heads || sp >= p.num_splits || p.head_dim > 256u) return;
+
+    uint hd = p.head_dim;
+    uint kvh = h / (p.n_heads / p.n_kv_heads);
+    uint kv_stride = p.n_kv_heads * hd;
+    uint kv_len = KvLenDev[0];
+
+    uint chunk = (kv_len + p.num_splits - 1u) / p.num_splits;
+    uint k0 = sp * chunk;
+    uint k1 = min(k0 + chunk, kv_len);
+
+    ulong po_base = (ulong(h) * p.num_splits + sp) * hd;
+    ulong lse_base = (ulong(h) * p.num_splits + sp) * 2ul;
+
+    if (k0 >= k1) {
+        if (lane == 0u) {
+            PartialLse[lse_base] = -INFINITY;
+            PartialLse[lse_base + 1ul] = 0.0f;
+        }
+        for (uint d = lane; d < hd; d += 32u) {
+            PartialO[po_base + d] = 0.0f;
+        }
+        return;
+    }
+
+    if (hd == 128u) {
+        uint d4 = lane << 2u;
+        float4 qv = bf16x4_to_f32x4(Q + ulong(h) * 128ul + d4);
+        float4 ov = float4(0.0f);
+        float m_run = -INFINITY;
+        float l_run = 0.0f;
+        float scale_log2 = p.scale * 1.4426950408889634f;
+        for (uint ki = k0; ki < k1; ++ki) {
+            ulong kv_base = ulong(ki) * kv_stride + ulong(kvh) * 128ul + d4;
+            float4 kv = bf16x4_to_f32x4(KCache + kv_base);
+            float4 vv = bf16x4_to_f32x4(VCache + kv_base);
+            float score = simd_sum(dot(qv, kv)) * scale_log2;
+            float m_new = max(m_run, score);
+            float alpha = (m_run == -INFINITY) ? 0.0f : exp2(m_run - m_new);
+            float beta = exp2(score - m_new);
+            l_run = l_run * alpha + beta;
+            m_run = m_new;
+            ov = fma(ov, float4(alpha), float4(beta) * vv);
+        }
+        if (lane == 0u) {
+            PartialLse[lse_base] = m_run * 0.6931471805599453f;
+            PartialLse[lse_base + 1ul] = l_run;
+        }
+        *reinterpret_cast<device float4*>(PartialO + po_base + d4) = ov;
+        return;
+    }
+
+    const device bf16_t* q_row = Q + ulong(h) * hd;
+    float q_reg[8];
+    float o_reg[8];
+    uint n_iters = (hd + 31u) >> 5;
+    for (uint it = 0u; it < 8u; ++it) {
+        uint d = lane + (it << 5);
+        q_reg[it] = (d < hd) ? bf16_to_f32(q_row[d]) : 0.0f;
+        o_reg[it] = 0.0f;
+    }
+    float m_run = -INFINITY;
+    float l_run = 0.0f;
+    for (uint ki = k0; ki < k1; ++ki) {
+        ulong kv_base = ulong(ki) * kv_stride + ulong(kvh) * hd;
+        const device bf16_t* k_row = KCache + kv_base;
+        const device bf16_t* v_row = VCache + kv_base;
+        float dot_qk = 0.0f;
+        for (uint it = 0u; it < n_iters; ++it) {
+            uint d = lane + (it << 5);
+            if (d < hd) dot_qk = fma(q_reg[it], bf16_to_f32(k_row[d]), dot_qk);
+        }
+        float score = simd_sum(dot_qk) * p.scale;
+        float m_new = max(m_run, score);
+        float alpha = (m_run == -INFINITY) ? 0.0f : precise::exp(m_run - m_new);
+        float beta = precise::exp(score - m_new);
+        l_run = l_run * alpha + beta;
+        m_run = m_new;
+        for (uint it = 0u; it < n_iters; ++it) {
+            uint d = lane + (it << 5);
+            if (d < hd) o_reg[it] = fma(o_reg[it], alpha, beta * bf16_to_f32(v_row[d]));
+        }
+    }
+    if (lane == 0u) {
+        PartialLse[lse_base] = m_run;
+        PartialLse[lse_base + 1ul] = l_run;
+    }
+    for (uint it = 0u; it < n_iters; ++it) {
+        uint d = lane + (it << 5);
+        if (d < hd) PartialO[po_base + d] = o_reg[it];
+    }
+}

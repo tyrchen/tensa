@@ -4046,3 +4046,176 @@ kernel void qmv_lm_head_argmax_packed(
     }
     tensa_tg_argmax_reduce_4(best, idx, sg, lane, tg, vals, idxs, tg_vals, tg_idxs);
 }
+
+// ============================================================================
+// Unified Marlin Affine Q4/Q8 Tile-Repacked GEMV/GEMM (`[N_pad/16, K_pad/64, ...]`)
+// Matches the exact tile layout produced by `repack_affine_marlin_2d` in `tensa-ops`.
+// Grid: (n_pad / 16, m_dim, 1), TG: (32, 1, 1) (1 simdgroup owns one N=16 tile).
+// ============================================================================
+struct MarlinAffineParams {
+    uint m_dim;
+    uint n_dim;
+    uint k_dim;
+    uint n_pad;
+    uint k_pad;
+    uint bits;
+    uint group_size;
+    uint pad0;
+};
+
+inline float marlin_q4_dot_k32(
+    const device bf16_t* x_row,
+    uint k0,
+    uint k_dim,
+    uint tid4,
+    uint packed_u32,
+    uint sb_word
+) {
+    float sc = as_type<float>((sb_word & 0xFFFFu) << 16);
+    float zr = as_type<float>(sb_word & 0xFFFF0000u);
+    float acc = 0.0f;
+    for (uint sub = 0u; sub < 4u; ++sub) {
+        uint k_even = k0 + (sub << 3) + (tid4 << 1);
+        uint byte_v = (packed_u32 >> (sub << 3)) & 0xFFu;
+        if (k_even < k_dim) {
+            float w0 = fma(float(byte_v & 0xFu), sc, zr);
+            acc = fma(bf16_to_f32(x_row[k_even]), w0, acc);
+        }
+        if (k_even + 1u < k_dim) {
+            float w1 = fma(float(byte_v >> 4), sc, zr);
+            acc = fma(bf16_to_f32(x_row[k_even + 1u]), w1, acc);
+        }
+    }
+    return acc;
+}
+
+kernel void marlin_affine_q4_gemm_bf16(
+    const device bf16_t* X [[buffer(0)]],
+    const device uint4* WMarlin [[buffer(1)]],
+    const device uint4* SbMarlin [[buffer(2)]],
+    device bf16_t* Y [[buffer(3)]],
+    constant MarlinAffineParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint nt = tgid.x;
+    uint m = tgid.y;
+    uint num_nt = p.n_pad >> 4;
+    uint num_kt = p.k_pad >> 6;
+    if (nt >= num_nt || m >= p.m_dim) return;
+
+    uint gid = lane >> 2;
+    uint tid4 = lane & 3u;
+    uint r0 = (nt << 4) + gid;
+    uint r1 = r0 + 8u;
+    const device bf16_t* x_row = X + ulong(m) * p.k_dim;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (uint kt = 0u; kt < num_kt; ++kt) {
+        ulong tile_idx = ulong(nt) * num_kt + kt;
+        uint4 q = WMarlin[tile_idx * 32ul + lane];
+        uint4 sb = SbMarlin[tile_idx * 8ul + gid];
+        uint k_base = kt << 6;
+        acc0 += marlin_q4_dot_k32(x_row, k_base, p.k_dim, tid4, q.x, sb.x);
+        acc0 += marlin_q4_dot_k32(x_row, k_base + 32u, p.k_dim, tid4, q.y, sb.y);
+        acc1 += marlin_q4_dot_k32(x_row, k_base, p.k_dim, tid4, q.z, sb.z);
+        acc1 += marlin_q4_dot_k32(x_row, k_base + 32u, p.k_dim, tid4, q.w, sb.w);
+    }
+
+    // Reduce across the 4 tid4 lanes sharing the same gid (lanes gid*4 + 0..3).
+    acc0 += simd_shuffle_xor(acc0, 1u);
+    acc0 += simd_shuffle_xor(acc0, 2u);
+    acc1 += simd_shuffle_xor(acc1, 1u);
+    acc1 += simd_shuffle_xor(acc1, 2u);
+
+    if (tid4 == 0u) {
+        ulong y_base = ulong(m) * p.n_dim;
+        if (r0 < p.n_dim) Y[y_base + r0] = f32_to_bf16(acc0);
+        if (r1 < p.n_dim) Y[y_base + r1] = f32_to_bf16(acc1);
+    }
+}
+
+inline float marlin_q8_dot_k32(
+    const device bf16_t* x_row,
+    uint k0,
+    uint k_dim,
+    uint tid4,
+    uint w_sub0,
+    uint w_sub1,
+    uint sb_word
+) {
+    float sc = as_type<float>((sb_word & 0xFFFFu) << 16);
+    float zr = as_type<float>(sb_word & 0xFFFF0000u);
+    float acc = 0.0f;
+    uint ks[4] = {
+        k0 + (tid4 << 1),
+        k0 + 8u + (tid4 << 1),
+        k0 + 16u + (tid4 << 1),
+        k0 + 24u + (tid4 << 1)
+    };
+    uint pairs[4] = {
+        w_sub0 & 0xFFFFu,
+        w_sub0 >> 16,
+        w_sub1 & 0xFFFFu,
+        w_sub1 >> 16
+    };
+    for (uint s = 0u; s < 4u; ++s) {
+        uint ke = ks[s];
+        uint pr = pairs[s];
+        if (ke < k_dim) {
+            acc = fma(bf16_to_f32(x_row[ke]), fma(float(pr & 0xFFu), sc, zr), acc);
+        }
+        if (ke + 1u < k_dim) {
+            acc = fma(bf16_to_f32(x_row[ke + 1u]), fma(float((pr >> 8) & 0xFFu), sc, zr), acc);
+        }
+    }
+    return acc;
+}
+
+kernel void marlin_affine_q8_gemm_bf16(
+    const device bf16_t* X [[buffer(0)]],
+    const device uint4* WMarlin [[buffer(1)]],
+    const device uint4* SbMarlin [[buffer(2)]],
+    device bf16_t* Y [[buffer(3)]],
+    constant MarlinAffineParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint nt = tgid.x;
+    uint m = tgid.y;
+    uint num_nt = p.n_pad >> 4;
+    uint num_kt = p.k_pad >> 6;
+    if (nt >= num_nt || m >= p.m_dim) return;
+
+    uint gid = lane >> 2;
+    uint tid4 = lane & 3u;
+    uint r0 = (nt << 4) + gid;
+    uint r1 = r0 + 8u;
+    const device bf16_t* x_row = X + ulong(m) * p.k_dim;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (uint kt = 0u; kt < num_kt; ++kt) {
+        ulong tile_idx = ulong(nt) * num_kt + kt;
+        uint4 q0 = WMarlin[(tile_idx * 2ul) * 32ul + lane];
+        uint4 q1 = WMarlin[(tile_idx * 2ul + 1ul) * 32ul + lane];
+        uint4 sb = SbMarlin[tile_idx * 8ul + gid];
+        uint k_base = kt << 6;
+        acc0 += marlin_q8_dot_k32(x_row, k_base, p.k_dim, tid4, q0.x, q0.y, sb.x);
+        acc0 += marlin_q8_dot_k32(x_row, k_base + 32u, p.k_dim, tid4, q1.x, q1.y, sb.y);
+        acc1 += marlin_q8_dot_k32(x_row, k_base, p.k_dim, tid4, q0.z, q0.w, sb.z);
+        acc1 += marlin_q8_dot_k32(x_row, k_base + 32u, p.k_dim, tid4, q1.z, q1.w, sb.w);
+    }
+
+    acc0 += simd_shuffle_xor(acc0, 1u);
+    acc0 += simd_shuffle_xor(acc0, 2u);
+    acc1 += simd_shuffle_xor(acc1, 1u);
+    acc1 += simd_shuffle_xor(acc1, 2u);
+
+    if (tid4 == 0u) {
+        ulong y_base = ulong(m) * p.n_dim;
+        if (r0 < p.n_dim) Y[y_base + r0] = f32_to_bf16(acc0);
+        if (r1 < p.n_dim) Y[y_base + r1] = f32_to_bf16(acc1);
+    }
+}

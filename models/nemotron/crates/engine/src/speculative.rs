@@ -19,7 +19,7 @@
 use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
 
 use crate::{
-    cache::NemotronCache,
+    cache::{NemotronCache, SsmStateBuffer},
     config::{MambaSlotIdx, NemotronConfig, NemotronSchedule},
     error::{NemotronError, Result},
     model::NemotronEngine,
@@ -340,47 +340,8 @@ impl<B: Backend> NemotronEngine<B> {
         cache: &mut NemotronCache<B>,
         top_k: usize,
     ) -> Result<(Vec<u32>, Vec<f32>)> {
-        let tokens = [token];
-        self.validate_tokens_and_budget(&tokens, cache)?;
-        let k_eff = top_k
-            .clamp(1, tensa_ops::LOGITS_TOPK_MAX_K)
-            .min(self.cfg.vocab_size);
-        let d = self.cfg.hidden_size;
-        let v = self.cfg.vocab_size;
-
-        self.dev
-            .write_device_slice(&mut self.scratch.token_ids_host, &tokens)?;
-        let mut enc = self.begin_exec_batch()?;
-        self.encode_backbone_with_stage(&mut enc, 1, cache, None)?;
-
-        let last_norm = self.scratch.norm_bf16.slice(0, d * 2)?;
-        let logits_v = self.scratch.logits_bf16.slice(0, v * 2)?;
-        self.weights
-            .lm_head_bf16(&mut enc, &self.ops, last_norm, logits_v, 1)?;
-        enc.barrier()?;
-
-        let num_chunks = v.div_ceil(tensa_ops::LOGITS_TOPK_CHUNK_SIZE);
-        let part_bytes = num_chunks * k_eff * 4;
-        let out_bytes = k_eff * 4;
-        self.ops.router.bf16_logits_topk_f32(
-            &mut enc,
-            logits_v,
-            self.scratch.topk_partial_vals.slice(0, part_bytes)?,
-            self.scratch.topk_partial_idxs.slice(0, part_bytes)?,
-            self.scratch.topk_out_vals_host.slice(0, out_bytes)?,
-            self.scratch.topk_out_idxs_host.slice(0, out_bytes)?,
-            1,
-            v,
-            k_eff,
-        )?;
-        enc.commit_and_wait()?;
-        Self::commit_cache_after_batch(&tokens, cache);
-
-        let mut vals = vec![0.0f32; k_eff];
-        let mut ids = vec![0u32; k_eff];
-        self.read_host_prefix_f32(&self.scratch.topk_out_vals_host, &mut vals)?;
-        self.read_host_prefix_u32(&self.scratch.topk_out_idxs_host, &mut ids)?;
-        Ok((ids, vals))
+        let pending = self.submit_decode_topk_async(token, cache, top_k)?;
+        self.finish_decode_topk(pending, cache)
     }
 
     /// Executes one zero-replay speculative verification pass over `[cur_tok, drafts[0..K]]`
@@ -470,6 +431,9 @@ impl<B: Backend> NemotronEngine<B> {
             let mut rb = self.begin_exec_batch()?;
             let conv_off = accepted * stage.conv_slot_bytes;
             let ssm_off = accepted * stage.ssm_slot_bytes;
+            let ssm_rows = self.cfg.mamba_num_heads * self.cfg.mamba_head_dim;
+            let ns = self.cfg.ssm_state_size;
+            let ssm_elems = ssm_rows * ns;
             for (idx, ms) in cache.mamba_slots().iter().enumerate() {
                 if stage.conv_slot_bytes > 0 {
                     let src_c = stage.conv_stages[idx].slice(conv_off, stage.conv_slot_bytes)?;
@@ -481,12 +445,34 @@ impl<B: Backend> NemotronEngine<B> {
                     )?;
                 }
                 let src_s = stage.ssm_stages[idx].slice(ssm_off, stage.ssm_slot_bytes)?;
-                self.ops.mamba2.copy_bytes_u32(
-                    &mut rb,
-                    src_s,
-                    ms.ssm_state_f32.view(),
-                    stage.ssm_slot_bytes,
-                )?;
+                match ms.ssm_state() {
+                    SsmStateBuffer::Fp32(buf) => {
+                        self.ops.mamba2.copy_bytes_u32(
+                            &mut rb,
+                            src_s,
+                            buf.view(),
+                            stage.ssm_slot_bytes,
+                        )?;
+                    }
+                    SsmStateBuffer::Fp16(buf) => {
+                        self.ops.mamba2.ssm_state_f32_to_f16(
+                            &mut rb,
+                            src_s,
+                            buf.view(),
+                            ssm_elems,
+                        )?;
+                    }
+                    SsmStateBuffer::Int8PerRow { data, scales } => {
+                        self.ops.mamba2.ssm_state_f32_to_i8(
+                            &mut rb,
+                            src_s,
+                            data.view(),
+                            scales.view(),
+                            ssm_rows,
+                            ns,
+                        )?;
+                    }
+                }
             }
             rb.commit_and_wait()?;
         }

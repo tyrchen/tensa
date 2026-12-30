@@ -1300,6 +1300,68 @@ pub fn encode_loop_ortho_inject_bf16(
     Ok(())
 }
 
+/// Graph-invariant Looped Qwen3.5 boundary orthogonal injection reading `pos_offset` from device
+/// buffer `pos_dev[0]` so `state_table` stays at constant base offset 0 across decode steps.
+///
+/// # Errors
+/// Returns [`MetalError`] if `dim == 0`, `ortho_eps` is invalid, or buffers are undersized.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_loop_ortho_inject_devpos_bf16(
+    ctx: &MetalContext,
+    batch: &CommandBatch,
+    state_table: BufferSlice<'_>,
+    write_buf: BufferSlice<'_>,
+    decay_f32: BufferSlice<'_>,
+    out: BufferSlice<'_>,
+    pos_dev: BufferSlice<'_>,
+    num_rows: usize,
+    dim: usize,
+    ortho_eps: Option<f32>,
+) -> MetalResult<()> {
+    if num_rows == 0 {
+        return Ok(());
+    }
+    if dim == 0 {
+        return Err(MetalError::Shape(
+            "loop_ortho_inject_devpos dim must be non-zero".to_owned(),
+        ));
+    }
+    if let Some(e) = ortho_eps
+        && (!e.is_finite() || e <= 0.0)
+    {
+        return Err(MetalError::Shape(format!(
+            "ortho_eps must be finite and > 0.0, got {e}"
+        )));
+    }
+    let mat_bytes = num_rows.saturating_mul(dim).saturating_mul(2);
+    check_slice_aligned(state_table, dim.saturating_mul(2), 2, "state_table")?;
+    check_slice_aligned(write_buf, mat_bytes, 2, "write_buf")?;
+    check_slice_aligned(decay_f32, dim.saturating_mul(4), 4, "decay_f32")?;
+    check_slice_aligned(out, mat_bytes, 2, "out")?;
+    check_slice_aligned(pos_dev, 4, 4, "pos_dev")?;
+
+    let pso = ctx.pipeline("loop_ortho_inject_devpos_bf16")?;
+    let r_u32 = checked_u32(num_rows, "num_rows")?;
+    let d_u32 = checked_u32(dim, "dim")?;
+    let (use_ortho, eps): (u32, f32) = match ortho_eps {
+        Some(e) => (1, e),
+        None => (0, 1e-6),
+    };
+
+    batch.set_pipeline(&pso);
+    batch.set_slice(0, state_table);
+    batch.set_slice(1, write_buf);
+    batch.set_slice(2, decay_f32);
+    batch.set_slice(3, out);
+    batch.set_slice(4, pos_dev);
+    batch.set_bytes(5, &r_u32);
+    batch.set_bytes(6, &d_u32);
+    batch.set_bytes(7, &eps);
+    batch.set_bytes(8, &use_ortho);
+    batch.dispatch_threadgroups((num_rows, 1, 1), (256, 1, 1));
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(
     clippy::cast_precision_loss,

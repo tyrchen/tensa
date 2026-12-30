@@ -2,7 +2,7 @@
 //! attention) for `tensa-nemotron` (`clade:RFC-160`).
 #![forbid(unsafe_code)]
 
-use tensa_core::{Backend, CommandList, DeviceBuffer, DeviceKind, SafetensorsRepo};
+use tensa_core::{Backend, CommandList, DeviceBuffer, DeviceKind, QuantWeight, SafetensorsRepo};
 use tensa_ops::{Nvfp4View, Relu2MoeParams, repack_nvfp4_marlin_2d};
 
 fn should_repack_sm80_marlin<B: Backend>(dev: &B) -> bool {
@@ -15,14 +15,14 @@ fn should_repack_sm80_marlin<B: Backend>(dev: &B) -> bool {
 }
 
 use crate::{
-    config::{LayerSlot, MoeSlotIdx, NemotronConfig, NemotronSchedule},
+    config::{LayerSlot, LoadTimeQuantBits, MoeSlotIdx, NemotronConfig, NemotronSchedule},
     error::{NemotronError, Result},
     ops::NemotronOps,
     weights::{
         NemotronLinearTag, NemotronSideWeights, NemotronWeightBackend, NemotronWeightFormat,
         side_weights_bytes,
     },
-    weights_io::{load_bf16_buf, load_scalar_f32, load_u8_bytes},
+    weights_io::{load_bf16_buf, load_scalar_f32, load_u8_bytes, try_load_bf16_as_quant},
 };
 
 #[derive(Debug)]
@@ -36,6 +36,7 @@ enum Nvfp4OrBf16<B: Backend> {
         in_dim: usize,
         marlin_repacked: bool,
     },
+    Quant(QuantWeight<B>),
     Bf16 {
         buf: B::Buffer,
         out_dim: usize,
@@ -60,6 +61,17 @@ impl<B: Backend> Nvfp4OrBf16<B> {
         prefix: &str,
         out_dim: usize,
         in_dim: usize,
+    ) -> Result<Self> {
+        Self::load_with_bf16_quant(dev, repo, prefix, out_dim, in_dim, LoadTimeQuantBits::None)
+    }
+
+    fn load_with_bf16_quant(
+        dev: &B,
+        repo: &SafetensorsRepo,
+        prefix: &str,
+        out_dim: usize,
+        in_dim: usize,
+        bf16_quant: LoadTimeQuantBits,
     ) -> Result<Self> {
         let sc2_name = format!("{prefix}.weight_scale_2");
         if repo.contains(&sc2_name) {
@@ -95,6 +107,15 @@ impl<B: Backend> Nvfp4OrBf16<B> {
                 in_dim,
                 marlin_repacked,
             })
+        } else if let Some(qw) = try_load_bf16_as_quant(
+            dev,
+            repo,
+            &format!("{prefix}.weight"),
+            out_dim,
+            in_dim,
+            bf16_quant,
+        )? {
+            Ok(Self::Quant(qw))
         } else {
             Ok(Self::Bf16 {
                 buf: load_bf16_buf(dev, repo, &format!("{prefix}.weight"), out_dim * in_dim)?,
@@ -171,6 +192,13 @@ impl<B: Backend> Nvfp4OrBf16<B> {
                     )?)
                 }
             }
+            Self::Quant(q) => {
+                let m_u = u32::try_from(m)
+                    .map_err(|_| NemotronError::InvalidArgument(format!("m overflow: {m}")))?;
+                ops.quant
+                    .linear_affine_quantized(enc, x_bf16, q.as_view(), out_bf16, m_u)?;
+                Ok(false)
+            }
             Self::Bf16 {
                 buf,
                 out_dim,
@@ -185,6 +213,7 @@ impl<B: Backend> Nvfp4OrBf16<B> {
     fn memory_bytes(&self) -> u64 {
         match self {
             Self::Nvfp4 { packed, scales, .. } => (packed.len_bytes() + scales.len_bytes()) as u64,
+            Self::Quant(q) => q.memory_bytes() as u64,
             Self::Bf16 { buf, .. } => buf.len_bytes() as u64,
         }
     }
@@ -239,7 +268,14 @@ impl<B: Backend> Nvfp4ModelOptWeights<B> {
         let lm_head = if cfg.tie_word_embeddings {
             None
         } else {
-            Some(Nvfp4OrBf16::load(dev, repo, "lm_head", cfg.vocab_size, d)?)
+            Some(Nvfp4OrBf16::load_with_bf16_quant(
+                dev,
+                repo,
+                "lm_head",
+                cfg.vocab_size,
+                d,
+                cfg.lm_head_quant,
+            )?)
         };
 
         let mut mamba_in = Vec::with_capacity(schedule.num_mamba);
@@ -278,33 +314,37 @@ impl<B: Backend> Nvfp4ModelOptWeights<B> {
                     let pfx = format!("backbone.layers.{}.mixer", global.0);
                     let q_dim = cfg.num_attention_heads * cfg.head_dim;
                     let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
-                    attn_q.push(Nvfp4OrBf16::load(
+                    attn_q.push(Nvfp4OrBf16::load_with_bf16_quant(
                         dev,
                         repo,
                         &format!("{pfx}.q_proj"),
                         q_dim,
                         d,
+                        cfg.attn_proj_quant,
                     )?);
-                    attn_k.push(Nvfp4OrBf16::load(
+                    attn_k.push(Nvfp4OrBf16::load_with_bf16_quant(
                         dev,
                         repo,
                         &format!("{pfx}.k_proj"),
                         kv_dim,
                         d,
+                        cfg.attn_proj_quant,
                     )?);
-                    attn_v.push(Nvfp4OrBf16::load(
+                    attn_v.push(Nvfp4OrBf16::load_with_bf16_quant(
                         dev,
                         repo,
                         &format!("{pfx}.v_proj"),
                         kv_dim,
                         d,
+                        cfg.attn_proj_quant,
                     )?);
-                    attn_o.push(Nvfp4OrBf16::load(
+                    attn_o.push(Nvfp4OrBf16::load_with_bf16_quant(
                         dev,
                         repo,
                         &format!("{pfx}.o_proj"),
                         d,
                         q_dim,
+                        cfg.attn_proj_quant,
                     )?);
                 }
                 LayerSlot::Moe { global, .. } => {
@@ -604,7 +644,7 @@ impl<B: Backend> NemotronWeightBackend<B> for Nvfp4ModelOptWeights<B> {
     fn nvfp4_input_scale(&self, tag: NemotronLinearTag) -> Option<f32> {
         match self.linear_weight(tag)? {
             Nvfp4OrBf16::Nvfp4 { input_scale, .. } => Some(*input_scale),
-            Nvfp4OrBf16::Bf16 { .. } => None,
+            Nvfp4OrBf16::Bf16 { .. } | Nvfp4OrBf16::Quant(_) => None,
         }
     }
 
@@ -862,25 +902,45 @@ impl<B: Backend> NemotronWeightBackend<B> for Nvfp4ModelOptWeights<B> {
         partial_idxs_u32: B::View<'_>,
         out_idx_u32: B::View<'_>,
     ) -> Result<bool> {
-        let bf16_buf = match self.lm_head.as_ref() {
-            Some(Nvfp4OrBf16::Bf16 { buf, .. }) => Some(buf),
-            Some(Nvfp4OrBf16::Nvfp4 { .. }) => None,
-            None => Some(&self.embeddings),
-        };
-        if let Some(buf) = bf16_buf {
-            ops.quant.lm_head_argmax_bf16(
-                enc,
-                x_bf16,
-                buf.view(),
-                partial_vals_f32,
-                partial_idxs_u32,
-                out_idx_u32,
-                self.cfg.vocab_size as u32,
-                self.cfg.hidden_size as u32,
-            )?;
-            Ok(true)
-        } else {
-            Ok(false)
+        match self.lm_head.as_ref() {
+            Some(Nvfp4OrBf16::Quant(q)) => {
+                ops.quant.lm_head_argmax_quantized(
+                    enc,
+                    x_bf16,
+                    q.as_view(),
+                    partial_vals_f32,
+                    partial_idxs_u32,
+                    out_idx_u32,
+                )?;
+                Ok(true)
+            }
+            Some(Nvfp4OrBf16::Bf16 { buf, .. }) => {
+                ops.quant.lm_head_argmax_bf16(
+                    enc,
+                    x_bf16,
+                    buf.view(),
+                    partial_vals_f32,
+                    partial_idxs_u32,
+                    out_idx_u32,
+                    self.cfg.vocab_size as u32,
+                    self.cfg.hidden_size as u32,
+                )?;
+                Ok(true)
+            }
+            Some(Nvfp4OrBf16::Nvfp4 { .. }) => Ok(false),
+            None => {
+                ops.quant.lm_head_argmax_bf16(
+                    enc,
+                    x_bf16,
+                    self.embeddings.view(),
+                    partial_vals_f32,
+                    partial_idxs_u32,
+                    out_idx_u32,
+                    self.cfg.vocab_size as u32,
+                    self.cfg.hidden_size as u32,
+                )?;
+                Ok(true)
+            }
         }
     }
 

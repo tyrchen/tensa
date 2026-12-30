@@ -5503,3 +5503,176 @@ TENSA_KERNEL_BOUNDS(256, 2) nvfp4_moe_down_csr_w4a4_preq_128x64_atomic_f32(
     );
 }
 #endif
+
+struct MoeDownSharedAddParams {
+    uint num_tokens;
+    uint top_k;
+    uint hidden_dim;
+    uint inter_dim;
+    uint num_experts;
+    uint group_size;
+    uint shared_inter_dim;
+    uint shared_group_size;
+};
+
+TENSA_KERNEL mlx_moe_down_shared_add_4b_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* Inter,
+    const uchar* W2Q,
+    const bf16_t* S2,
+    const bf16_t* Z2,
+    const uint* TopKIdx,
+    const float* TopKW,
+    const bf16_t* SharedInter,
+    const uchar* ShW2Q,
+    const bf16_t* ShS2,
+    const bf16_t* ShZ2,
+    bf16_t* Hidden,
+    MoeDownSharedAddParams p
+) {
+    uint3 tgid = threadgroup_position_in_grid();
+    uint tid = threadIdx.x;
+    uint sgitg = tid >> 5;
+    uint lane = tid & 31u;
+    uint row0 = (tgid.x * 4u + sgitg) * 2u;
+    uint tok = tgid.y;
+    if (row0 >= p.hidden_dim || tok >= p.num_tokens) return;
+
+    uint r0 = row0;
+    uint r1 = (row0 + 1u < p.hidden_dim) ? (row0 + 1u) : (p.hidden_dim - 1u);
+    uint g_shift = static_cast<uint>(__ffs(static_cast<int>(p.group_size)) - 1);
+    uint n_grps = p.inter_dim >> g_shift;
+    ulong packed_cols = static_cast<ulong>(p.inter_dim >> 1);
+
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    for (uint k = 0u; k < p.top_k; ++k) {
+        uint pair_idx = tok * p.top_k + k;
+        uint exp_id = TopKIdx[pair_idx];
+        if (exp_id >= p.num_experts) continue;
+        float rw = TopKW[pair_idx];
+        ulong base0 = static_cast<ulong>(exp_id) * p.hidden_dim + r0;
+        ulong base1 = static_cast<ulong>(exp_id) * p.hidden_dim + r1;
+        const bf16_t* ir = Inter + static_cast<ulong>(pair_idx) * p.inter_dim;
+        const uchar* w0 = W2Q + base0 * packed_cols;
+        const uchar* w1 = W2Q + base1 * packed_cols;
+        const bf16_t* s0 = S2 + base0 * n_grps;
+        const bf16_t* s1 = S2 + base1 * n_grps;
+        const bf16_t* z0 = Z2 + base0 * n_grps;
+        const bf16_t* z1 = Z2 + base1 * n_grps;
+
+        float k0_acc = 0.0f;
+        float k1_acc = 0.0f;
+        for (uint c = lane * 2u; c < p.inter_dim; c += 64u) {
+            uint g = c >> g_shift;
+            float a0 = bf16_to_f32(__ldg(ir + c));
+            float a1 = bf16_to_f32(__ldg(ir + c + 1u));
+            uchar b0 = __ldg(w0 + (c >> 1));
+            uchar b1 = __ldg(w1 + (c >> 1));
+            float sc0 = bf16_to_f32(__ldg(s0 + g));
+            float zr0 = bf16_to_f32(__ldg(z0 + g));
+            float sc1 = bf16_to_f32(__ldg(s1 + g));
+            float zr1 = bf16_to_f32(__ldg(z1 + g));
+            k0_acc = fmaf(a0, fmaf(static_cast<float>(b0 & 0xFu), sc0, zr0),
+                     fmaf(a1, fmaf(static_cast<float>(b0 >> 4), sc0, zr0), k0_acc));
+            k1_acc = fmaf(a0, fmaf(static_cast<float>(b1 & 0xFu), sc1, zr1),
+                     fmaf(a1, fmaf(static_cast<float>(b1 >> 4), sc1, zr1), k1_acc));
+        }
+        sum0 = fmaf(k0_acc, rw, sum0);
+        sum1 = fmaf(k1_acc, rw, sum1);
+    }
+
+    if (p.shared_inter_dim > 0u) {
+        uint sg_shift = static_cast<uint>(__ffs(static_cast<int>(p.shared_group_size)) - 1);
+        uint sh_grps = p.shared_inter_dim >> sg_shift;
+        ulong sh_pk_cols = static_cast<ulong>(p.shared_inter_dim >> 1);
+        const bf16_t* sh_x = SharedInter + static_cast<ulong>(tok) * p.shared_inter_dim;
+        const uchar* sw0 = ShW2Q + static_cast<ulong>(r0) * sh_pk_cols;
+        const uchar* sw1 = ShW2Q + static_cast<ulong>(r1) * sh_pk_cols;
+        const bf16_t* ss0 = ShS2 + static_cast<ulong>(r0) * sh_grps;
+        const bf16_t* ss1 = ShS2 + static_cast<ulong>(r1) * sh_grps;
+        const bf16_t* sz0 = ShZ2 + static_cast<ulong>(r0) * sh_grps;
+        const bf16_t* sz1 = ShZ2 + static_cast<ulong>(r1) * sh_grps;
+
+        float sh0 = 0.0f;
+        float sh1 = 0.0f;
+        for (uint c = lane * 2u; c < p.shared_inter_dim; c += 64u) {
+            uint g = c >> sg_shift;
+            float a0 = bf16_to_f32(__ldg(sh_x + c));
+            float a1 = bf16_to_f32(__ldg(sh_x + c + 1u));
+            uchar b0 = __ldg(sw0 + (c >> 1));
+            uchar b1 = __ldg(sw1 + (c >> 1));
+            float sc0 = bf16_to_f32(__ldg(ss0 + g));
+            float zr0 = bf16_to_f32(__ldg(sz0 + g));
+            float sc1 = bf16_to_f32(__ldg(ss1 + g));
+            float zr1 = bf16_to_f32(__ldg(sz1 + g));
+            sh0 = fmaf(a0, fmaf(static_cast<float>(b0 & 0xFu), sc0, zr0),
+                  fmaf(a1, fmaf(static_cast<float>(b0 >> 4), sc0, zr0), sh0));
+            sh1 = fmaf(a0, fmaf(static_cast<float>(b1 & 0xFu), sc1, zr1),
+                  fmaf(a1, fmaf(static_cast<float>(b1 >> 4), sc1, zr1), sh1));
+        }
+        sum0 += sh0;
+        sum1 += sh1;
+    }
+
+    float tot0 = simd_sum(sum0);
+    float tot1 = simd_sum(sum1);
+    if (lane == 0u) {
+        ulong h_base = static_cast<ulong>(tok) * p.hidden_dim;
+        Hidden[h_base + row0] = f32_to_bf16(bf16_to_f32(Hidden[h_base + row0]) + tot0);
+        if (row0 + 1u < p.hidden_dim) {
+            Hidden[h_base + row0 + 1u] = f32_to_bf16(bf16_to_f32(Hidden[h_base + row0 + 1u]) + tot1);
+        }
+    }
+}
+
+TENSA_KERNEL bf16_moe_down_shared_add_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* Inter,
+    const bf16_t* W2,
+    const uint* TopKIdx,
+    const float* TopKW,
+    const bf16_t* SharedInter,
+    const bf16_t* ShW2,
+    bf16_t* Hidden,
+    MoeDownSharedAddParams p
+) {
+    uint3 tgid = threadgroup_position_in_grid();
+    uint tid = threadIdx.x;
+    uint sgitg = tid >> 5;
+    uint lane = tid & 31u;
+    uint row = tgid.x * 4u + sgitg;
+    uint tok = tgid.y;
+    if (row >= p.hidden_dim || tok >= p.num_tokens) return;
+
+    float sum = 0.0f;
+    for (uint k = 0u; k < p.top_k; ++k) {
+        uint pair_idx = tok * p.top_k + k;
+        uint exp_id = TopKIdx[pair_idx];
+        if (exp_id >= p.num_experts) continue;
+        float rw = TopKW[pair_idx];
+        const bf16_t* ir = Inter + static_cast<ulong>(pair_idx) * p.inter_dim;
+        const bf16_t* wr = W2 + (static_cast<ulong>(exp_id) * p.hidden_dim + row) * p.inter_dim;
+        float acc = 0.0f;
+        for (uint c = lane; c < p.inter_dim; c += 32u) {
+            acc = fmaf(bf16_to_f32(__ldg(ir + c)), bf16_to_f32(__ldg(wr + c)), acc);
+        }
+        sum = fmaf(acc, rw, sum);
+    }
+
+    if (p.shared_inter_dim > 0u) {
+        const bf16_t* sh_x = SharedInter + static_cast<ulong>(tok) * p.shared_inter_dim;
+        const bf16_t* sw = ShW2 + static_cast<ulong>(row) * p.shared_inter_dim;
+        float sh_acc = 0.0f;
+        for (uint c = lane; c < p.shared_inter_dim; c += 32u) {
+            sh_acc = fmaf(bf16_to_f32(__ldg(sh_x + c)), bf16_to_f32(__ldg(sw + c)), sh_acc);
+        }
+        sum += sh_acc;
+    }
+
+    float tot = simd_sum(sum);
+    if (lane == 0u) {
+        ulong idx = static_cast<ulong>(tok) * p.hidden_dim + row;
+        Hidden[idx] = f32_to_bf16(bf16_to_f32(Hidden[idx]) + tot);
+    }
+}

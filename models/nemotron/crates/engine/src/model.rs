@@ -9,7 +9,8 @@
 
 use std::{path::Path, sync::Arc};
 
-use tensa_core::{Backend, BatchOptions, CommandList, DeviceBuffer};
+use tensa_core::{Backend, BatchOptions, CommandList, DeviceBuffer, PendingWork};
+use tensa_ops::mamba2::SsmStatePrecision;
 
 use crate::{
     cache::{NemotronCache, NemotronKvPrecision},
@@ -20,6 +21,19 @@ use crate::{
     prefix_cache::NemotronPrefixCache,
     weights::{NemotronWeightBackend, NemotronWeightFormat, load_nemotron_weights},
 };
+
+/// In-flight single-sequence (`B == 1`) GPU decode submitted asynchronously via
+/// [`NemotronEngine::submit_decode_greedy_async`] or [`NemotronEngine::submit_decode_topk_async`].
+///
+/// Holds no borrow on [`NemotronEngine`] or [`NemotronCache`] so serving actors can overlap
+/// step-`t` CPU sampling/detokenization/SSE dispatch with step-`t+1` GPU execution.
+#[derive(Debug)]
+pub struct PendingSoloDecode<B: Backend> {
+    pending: <B::Batch as CommandList>::Pending,
+    token: u32,
+    used_fused_argmax: bool,
+    k_eff: usize,
+}
 
 /// Default chunk size for long prefills (`4 * 128 = 512` tokens = 1 Chunked SSD window).
 pub const PREFILL_CHUNK_SIZE: usize = 512;
@@ -86,15 +100,15 @@ impl<B: Backend> NemotronEngine<B> {
             weights,
             scratch,
         };
-        // Pre-warm `cuBLASLt` BF16 handle + fixed bucket `lm_head` shapes (`m in [2, 4, 8, 16]`)
-        // once at load time on CUDA so serving-time `B=4/8/16` incurs ZERO lazy cubin JIT stalls.
-        // Variable-length prefill projections (`n < 16384`) run on zero-cold-start NVRTC TC
-        // kernels.
+        // Pre-warm `cuBLASLt` BF16 handle + fixed bucket `lm_head` shapes (`m in [4, 8, 16, 32]`)
+        // once at load time on CUDA so serving-time `B=4/8/16/32` incurs ZERO lazy cubin JIT
+        // stalls. Variable-length prefill projections (`n < 16384`) run on zero-cold-start NVRTC
+        // TC kernels.
         if engine.ops.is_cuda() && engine.scratch.max_chunk >= 16 && engine.cfg.hidden_size >= 64 {
             let d = engine.cfg.hidden_size;
             let v = engine.cfg.vocab_size;
             if let Ok(mut enc) = engine.begin_exec_batch() {
-                for &m_w in &[4usize, 8, 16] {
+                for &m_w in &[4usize, 8, 16, 32] {
                     if m_w <= engine.scratch.max_chunk
                         && engine.scratch.norm_bf16.len_bytes() >= m_w * d * 2
                         && engine.scratch.logits_bf16.len_bytes() >= m_w * v * 2
@@ -157,7 +171,8 @@ impl<B: Backend> NemotronEngine<B> {
         self.weights.resident_bytes() + self.scratch.memory_bytes()
     }
 
-    /// Allocates a fresh zeroed hybrid cache for `max_context` tokens.
+    /// Allocates a fresh zeroed hybrid cache for `max_context` tokens using the config's
+    /// configured [`SsmStatePrecision`].
     ///
     /// # Errors
     ///
@@ -173,6 +188,27 @@ impl<B: Backend> NemotronEngine<B> {
             &self.schedule,
             max_context,
             precision,
+        )
+    }
+
+    /// Allocates a fresh zeroed hybrid cache with an explicit [`SsmStatePrecision`] override.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cache validation or GPU allocation errors.
+    pub fn new_cache_with_ssm_precision(
+        &self,
+        max_context: usize,
+        precision: NemotronKvPrecision,
+        ssm_precision: SsmStatePrecision,
+    ) -> Result<NemotronCache<B>> {
+        NemotronCache::new_with_ssm_precision(
+            self.dev.as_ref(),
+            &self.cfg,
+            &self.schedule,
+            max_context,
+            precision,
+            ssm_precision,
         )
     }
 
@@ -345,6 +381,10 @@ impl<B: Backend> NemotronEngine<B> {
 
         self.dev
             .write_device_slice(&mut self.scratch.token_ids_host, tokens)?;
+        let inplace_conv = tokens.len() == 1 && prepared_mid.is_none();
+        if tokens.len() == 1 {
+            self.prepare_solo_attn_devpos(cache)?;
+        }
         let mut enc = self.begin_exec_batch()?;
         if let Some((snap_rel, _, ref target, _)) = prepared_mid {
             self.encode_backbone_with_mid_snapshot(
@@ -406,7 +446,11 @@ impl<B: Backend> NemotronEngine<B> {
             )?;
         }
         enc.commit_and_wait()?;
-        Self::commit_cache_after_batch(tokens, cache);
+        if inplace_conv {
+            cache.commit_tokens(tokens);
+        } else {
+            Self::commit_cache_after_batch(tokens, cache);
+        }
         if let Some((_, full_prefix, target, prefix_cache)) = prepared_mid {
             let _ = prefix_cache.publish_mid_pass_snapshot(&full_prefix, target);
         }
@@ -470,27 +514,41 @@ impl<B: Backend> NemotronEngine<B> {
         })?)
     }
 
-    /// Single-token (`T == 1`) greedy decode fast path.
-    ///
-    /// Encodes all 52 layers + fused GPU `lm_head_argmax` into a SINGLE command batch and reads
-    /// back only the 4-byte winning token ID (zero 256 KiB logits copy). Falls back cleanly to
-    /// [`Self::forward_last_logits_f32`] if the weight backend does not support fused argmax.
+    /// Writes single-sequence `[start_pos]` and `[kv_len]` into device scratch buffers for
+    /// zero-graph-update `B == 1` attention decode.
+    pub(crate) fn prepare_solo_attn_devpos(&mut self, cache: &NemotronCache<B>) -> Result<()> {
+        let sp = cache.seq_len() as u32;
+        self.dev
+            .write_device_slice(&mut self.scratch.attn_start_pos_host, &[sp])?;
+        self.dev
+            .write_device_slice(&mut self.scratch.attn_kv_lens_host, &[sp + 1])?;
+        Ok(())
+    }
+
+    /// Submits a single-token (`B == 1`) greedy decode pass asynchronously without waiting for
+    /// GPU completion, returning a [`PendingSoloDecode`] handle that must be drained via
+    /// [`Self::finish_decode_greedy`] before touching the engine or cache again.
     ///
     /// # Errors
     ///
-    /// Propagates validation, context-overflow, numerical, or GPU errors.
-    pub fn decode_greedy_step(&mut self, token: u32, cache: &mut NemotronCache<B>) -> Result<u32> {
+    /// Propagates validation, context-overflow, or backend encoding errors.
+    pub fn submit_decode_greedy_async(
+        &mut self,
+        token: u32,
+        cache: &NemotronCache<B>,
+    ) -> Result<PendingSoloDecode<B>> {
         let tokens = [token];
         self.validate_tokens_and_budget(&tokens, cache)?;
         self.dev
             .write_device_slice(&mut self.scratch.token_ids_host, &tokens)?;
+        self.prepare_solo_attn_devpos(cache)?;
 
         let mut enc = self.begin_exec_batch()?;
         self.encode_backbone(&mut enc, 1, cache)?;
 
         let d = self.cfg.hidden_size;
         let last_norm = self.scratch.norm_bf16.slice(0, d * 2)?;
-        let used_fused = self.weights.lm_head_argmax_u32(
+        let used_fused_argmax = self.weights.lm_head_argmax_u32(
             &mut enc,
             &self.ops,
             last_norm,
@@ -498,10 +556,53 @@ impl<B: Backend> NemotronEngine<B> {
             self.scratch.argmax_partial_idxs.view(),
             self.scratch.argmax_out_host.view(),
         )?;
+        if !used_fused_argmax {
+            self.weights.lm_head_bf16(
+                &mut enc,
+                &self.ops,
+                last_norm,
+                self.scratch.logits_bf16.view(),
+                1,
+            )?;
+            enc.barrier()?;
+            self.ops.bf16_to_f32(
+                &mut enc,
+                self.scratch.logits_bf16.view(),
+                self.scratch.logits_f32_host.view(),
+                self.cfg.vocab_size,
+            )?;
+        }
+        let pending = enc.commit_async();
+        Ok(PendingSoloDecode {
+            pending,
+            token,
+            used_fused_argmax,
+            k_eff: 1,
+        })
+    }
 
-        if used_fused {
-            enc.commit_and_wait()?;
-            Self::commit_cache_after_batch(&tokens, cache);
+    /// Completes an in-flight [`PendingSoloDecode`] submitted by
+    /// [`Self::submit_decode_greedy_async`], commits the cache, and returns the winning token ID.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU execution or numerical validation errors.
+    pub fn finish_decode_greedy(
+        &mut self,
+        pending: PendingSoloDecode<B>,
+        cache: &mut NemotronCache<B>,
+    ) -> Result<u32> {
+        let PendingSoloDecode {
+            pending,
+            token,
+            used_fused_argmax,
+            ..
+        } = pending;
+        pending.wait()?;
+        // Single-token decode updates conv_state in-place; no swap_conv needed.
+        cache.commit_tokens(&[token]);
+
+        if used_fused_argmax {
             let best = self.scratch.argmax_out_host.read_scalar::<u32>(0)?;
             if (best as usize) >= self.cfg.vocab_size {
                 return Err(NemotronError::Numerical(format!(
@@ -510,24 +611,6 @@ impl<B: Backend> NemotronEngine<B> {
             }
             return Ok(best);
         }
-
-        // Fallback when weight backend doesn't provide fused GPU argmax (e.g. NVFP4 lm_head).
-        self.weights.lm_head_bf16(
-            &mut enc,
-            &self.ops,
-            last_norm,
-            self.scratch.logits_bf16.view(),
-            1,
-        )?;
-        enc.barrier()?;
-        self.ops.bf16_to_f32(
-            &mut enc,
-            self.scratch.logits_bf16.view(),
-            self.scratch.logits_f32_host.view(),
-            self.cfg.vocab_size,
-        )?;
-        enc.commit_and_wait()?;
-        Self::commit_cache_after_batch(&tokens, cache);
 
         let logits = self.read_validated_logits()?;
         let mut best_id = 0u32;
@@ -539,6 +622,117 @@ impl<B: Backend> NemotronEngine<B> {
             }
         }
         Ok(best_id)
+    }
+
+    /// Submits a single-token (`B == 1`) GPU Top-K decode pass asynchronously without waiting for
+    /// GPU completion, returning a [`PendingSoloDecode`] handle that must be drained via
+    /// [`Self::finish_decode_topk`] before touching the engine or cache again.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation, context-overflow, or backend encoding errors.
+    pub fn submit_decode_topk_async(
+        &mut self,
+        token: u32,
+        cache: &NemotronCache<B>,
+        top_k: usize,
+    ) -> Result<PendingSoloDecode<B>> {
+        let tokens = [token];
+        self.validate_tokens_and_budget(&tokens, cache)?;
+        let k_eff = top_k
+            .clamp(1, tensa_ops::LOGITS_TOPK_MAX_K)
+            .min(self.cfg.vocab_size);
+        let d = self.cfg.hidden_size;
+        let v = self.cfg.vocab_size;
+
+        self.dev
+            .write_device_slice(&mut self.scratch.token_ids_host, &tokens)?;
+        self.prepare_solo_attn_devpos(cache)?;
+
+        let mut enc = self.begin_exec_batch()?;
+        self.encode_backbone(&mut enc, 1, cache)?;
+
+        let last_norm = self.scratch.norm_bf16.slice(0, d * 2)?;
+        let logits_v = self.scratch.logits_bf16.slice(0, v * 2)?;
+        self.weights
+            .lm_head_bf16(&mut enc, &self.ops, last_norm, logits_v, 1)?;
+        enc.barrier()?;
+
+        let num_chunks = v.div_ceil(tensa_ops::LOGITS_TOPK_CHUNK_SIZE);
+        let part_bytes = num_chunks * k_eff * 4;
+        let out_bytes = k_eff * 4;
+        self.ops.router.bf16_logits_topk_f32(
+            &mut enc,
+            logits_v,
+            self.scratch.topk_partial_vals.slice(0, part_bytes)?,
+            self.scratch.topk_partial_idxs.slice(0, part_bytes)?,
+            self.scratch.topk_out_vals_host.slice(0, out_bytes)?,
+            self.scratch.topk_out_idxs_host.slice(0, out_bytes)?,
+            1,
+            v,
+            k_eff,
+        )?;
+        let pending = enc.commit_async();
+        Ok(PendingSoloDecode {
+            pending,
+            token,
+            used_fused_argmax: false,
+            k_eff,
+        })
+    }
+
+    /// Completes an in-flight [`PendingSoloDecode`] submitted by
+    /// [`Self::submit_decode_topk_async`], commits the cache, and returns Top-K `(ids, vals)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU execution or numerical validation errors.
+    pub fn finish_decode_topk(
+        &mut self,
+        pending: PendingSoloDecode<B>,
+        cache: &mut NemotronCache<B>,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
+        let PendingSoloDecode {
+            pending,
+            token,
+            k_eff,
+            ..
+        } = pending;
+        pending.wait()?;
+        cache.commit_tokens(&[token]);
+
+        let v = self.cfg.vocab_size;
+        let mut vals = vec![0.0f32; k_eff];
+        let mut ids = vec![0u32; k_eff];
+        self.read_host_prefix_f32(&self.scratch.topk_out_vals_host, &mut vals)?;
+        self.read_host_prefix_u32(&self.scratch.topk_out_idxs_host, &mut ids)?;
+        for (&id, &val) in ids.iter().zip(vals.iter()) {
+            if !val.is_finite() {
+                return Err(NemotronError::Numerical(
+                    "non-finite logit produced during solo top-k decode".to_owned(),
+                ));
+            }
+            if (id as usize) >= v {
+                return Err(NemotronError::Numerical(format!(
+                    "solo GPU top-k produced out-of-range token {id}"
+                )));
+            }
+        }
+        Ok((ids, vals))
+    }
+
+    /// Single-token (`T == 1`) greedy decode fast path.
+    ///
+    /// Encodes all 52 layers + fused GPU `lm_head_argmax` into a SINGLE command batch and reads
+    /// back only the 4-byte winning token ID (zero 256 KiB logits copy). Falls back cleanly to
+    /// [`Self::forward_last_logits_f32`] if the weight backend does not support fused argmax.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation, context-overflow, numerical, or GPU errors.
+    pub fn decode_greedy_step(&mut self, token: u32, cache: &mut NemotronCache<B>) -> Result<u32> {
+        let pending = self.submit_decode_greedy_async(token, cache)?;
+        self.finish_decode_greedy(pending, cache)
     }
 
     pub(crate) fn validate_tokens_and_budget(
@@ -575,10 +769,17 @@ impl<B: Backend> NemotronEngine<B> {
     fn run_chunk_no_logits(&mut self, chunk: &[u32], cache: &mut NemotronCache<B>) -> Result<()> {
         self.dev
             .write_device_slice(&mut self.scratch.token_ids_host, chunk)?;
+        if chunk.len() == 1 {
+            self.prepare_solo_attn_devpos(cache)?;
+        }
         let mut enc = self.begin_exec_batch()?;
         self.encode_backbone(&mut enc, chunk.len(), cache)?;
         enc.commit_and_wait()?;
-        Self::commit_cache_after_batch(chunk, cache);
+        if chunk.len() == 1 {
+            cache.commit_tokens(chunk);
+        } else {
+            Self::commit_cache_after_batch(chunk, cache);
+        }
         Ok(())
     }
 
@@ -589,6 +790,9 @@ impl<B: Backend> NemotronEngine<B> {
     ) -> Result<Vec<f32>> {
         self.dev
             .write_device_slice(&mut self.scratch.token_ids_host, chunk)?;
+        if chunk.len() == 1 {
+            self.prepare_solo_attn_devpos(cache)?;
+        }
         let mut enc = self.begin_exec_batch()?;
         self.encode_backbone(&mut enc, chunk.len(), cache)?;
 
@@ -610,7 +814,11 @@ impl<B: Backend> NemotronEngine<B> {
             self.cfg.vocab_size,
         )?;
         enc.commit_and_wait()?;
-        Self::commit_cache_after_batch(chunk, cache);
+        if chunk.len() == 1 {
+            cache.commit_tokens(chunk);
+        } else {
+            Self::commit_cache_after_batch(chunk, cache);
+        }
         self.read_validated_logits()
     }
 

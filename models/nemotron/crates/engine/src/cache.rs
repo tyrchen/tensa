@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use tensa_core::{Backend, DeviceBuffer, Placement};
-use tensa_ops::{is_valid_kv_rot_head_dim, kv_rot_4b_group_size};
+use tensa_ops::{is_valid_kv_rot_head_dim, kv_rot_4b_group_size, mamba2::SsmStatePrecision};
 
 use crate::{
     config::{AttnSlotIdx, MambaSlotIdx, NemotronConfig, NemotronSchedule},
@@ -28,6 +28,96 @@ pub enum NemotronKvPrecision {
     RotQ4,
 }
 
+/// Device-resident Mamba-2 SSM recurrent state buffer (`[mamba_num_heads, mamba_head_dim,
+/// ssm_state_size]`) parameterized by [`SsmStatePrecision`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum SsmStateBuffer<B: Backend> {
+    /// Lossless IEEE-754 FP32 state (`4 B/elem`).
+    Fp32(B::Buffer),
+    /// IEEE-754 FP16 state (`2 B/elem`, 2x smaller state & bandwidth).
+    Fp16(B::Buffer),
+    /// Symmetric per-row INT8 state (`1 B/elem`) + per-row FP32 scales (`[H, d_head]`, ~3.9x
+    /// smaller state & bandwidth).
+    Int8PerRow {
+        /// Quantized INT8 state `[H, d_head, n_state]`.
+        data: B::Buffer,
+        /// Per-row symmetric FP32 scales `[H, d_head]`.
+        scales: B::Buffer,
+    },
+}
+
+impl<B: Backend> SsmStateBuffer<B> {
+    /// Returns the active [`SsmStatePrecision`].
+    #[must_use]
+    pub const fn precision(&self) -> SsmStatePrecision {
+        match self {
+            Self::Fp32(_) => SsmStatePrecision::Fp32,
+            Self::Fp16(_) => SsmStatePrecision::Fp16,
+            Self::Int8PerRow { .. } => SsmStatePrecision::Int8PerRow,
+        }
+    }
+
+    /// Primary state data buffer (`f32`, `f16`, or `i8`).
+    #[must_use]
+    pub const fn data_buf(&self) -> &B::Buffer {
+        match self {
+            Self::Fp32(b) | Self::Fp16(b) | Self::Int8PerRow { data: b, .. } => b,
+        }
+    }
+
+    /// Mutable primary state data buffer.
+    #[must_use]
+    pub const fn data_buf_mut(&mut self) -> &mut B::Buffer {
+        match self {
+            Self::Fp32(b) | Self::Fp16(b) | Self::Int8PerRow { data: b, .. } => b,
+        }
+    }
+
+    /// Optional per-row FP32 scale buffer (`Some` only for [`Self::Int8PerRow`]).
+    #[must_use]
+    pub const fn scales_buf(&self) -> Option<&B::Buffer> {
+        match self {
+            Self::Int8PerRow { scales, .. } => Some(scales),
+            Self::Fp32(_) | Self::Fp16(_) => None,
+        }
+    }
+
+    /// Optional mutable per-row FP32 scale buffer.
+    #[must_use]
+    pub const fn scales_buf_mut(&mut self) -> Option<&mut B::Buffer> {
+        match self {
+            Self::Int8PerRow { scales, .. } => Some(scales),
+            Self::Fp32(_) | Self::Fp16(_) => None,
+        }
+    }
+
+    /// Total GPU bytes held by this SSM state (data + optional scales).
+    #[must_use]
+    pub fn memory_bytes(&self) -> u64 {
+        match self {
+            Self::Fp32(b) | Self::Fp16(b) => b.len_bytes() as u64,
+            Self::Int8PerRow { data, scales } => (data.len_bytes() + scales.len_bytes()) as u64,
+        }
+    }
+
+    /// Zeroes all underlying device buffers in place.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU zero-fill errors.
+    pub fn zero(&mut self, dev: &B) -> Result<()> {
+        match self {
+            Self::Fp32(b) | Self::Fp16(b) => dev.zero_buffer(b)?,
+            Self::Int8PerRow { data, scales } => {
+                dev.zero_buffer(data)?;
+                dev.zero_buffer(scales)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Per-Mamba-slot recurrent state (fixed size regardless of context length).
 #[derive(Debug)]
 pub struct MambaLayerState<B: Backend> {
@@ -35,8 +125,8 @@ pub struct MambaLayerState<B: Backend> {
     conv_state: [B::Buffer; 2],
     /// Index (`0` or `1`) of the currently valid Conv1d state buffer.
     conv_active: usize,
-    /// FP32 SSM recurrent state (`[mamba_num_heads, mamba_head_dim, ssm_state_size]` F32).
-    pub ssm_state_f32: B::Buffer,
+    /// SSM recurrent state (`Fp32`, `Fp16`, or `Int8PerRow`).
+    ssm_state: SsmStateBuffer<B>,
 }
 
 impl<B: Backend> MambaLayerState<B> {
@@ -78,12 +168,29 @@ impl<B: Backend> MambaLayerState<B> {
         &mut self.conv_state[self.conv_active]
     }
 
+    /// Borrowed SSM state storage (`Fp32`, `Fp16`, or `Int8PerRow`).
+    #[must_use]
+    pub const fn ssm_state(&self) -> &SsmStateBuffer<B> {
+        &self.ssm_state
+    }
+
+    /// Mutable SSM state storage.
+    #[must_use]
+    pub const fn ssm_state_mut(&mut self) -> &mut SsmStateBuffer<B> {
+        &mut self.ssm_state
+    }
+
+    /// Active SSM state precision.
+    #[must_use]
+    pub const fn ssm_precision(&self) -> SsmStatePrecision {
+        self.ssm_state.precision()
+    }
+
     /// Total GPU bytes held by this Mamba slot.
     #[must_use]
     pub fn memory_bytes(&self) -> u64 {
-        (self.conv_state[0].len_bytes()
-            + self.conv_state[1].len_bytes()
-            + self.ssm_state_f32.len_bytes()) as u64
+        (self.conv_state[0].len_bytes() + self.conv_state[1].len_bytes()) as u64
+            + self.ssm_state.memory_bytes()
     }
 }
 
@@ -141,6 +248,7 @@ pub struct NemotronCache<B: Backend> {
     mamba: Vec<MambaLayerState<B>>,
     attn: Vec<AttnLayerCache<B>>,
     precision: NemotronKvPrecision,
+    ssm_precision: SsmStatePrecision,
     max_context: usize,
     seq_len: usize,
     committed_tokens: Vec<u32>,
@@ -149,7 +257,8 @@ pub struct NemotronCache<B: Backend> {
 }
 
 impl<B: Backend> NemotronCache<B> {
-    /// Allocates zero-initialized Mamba-2 states and Attention KV caches for `max_context` tokens.
+    /// Allocates zero-initialized Mamba-2 states (using `cfg.ssm_state_precision`) and Attention
+    /// KV caches for `max_context` tokens.
     ///
     /// # Errors
     ///
@@ -161,6 +270,31 @@ impl<B: Backend> NemotronCache<B> {
         schedule: &NemotronSchedule,
         max_context: usize,
         precision: NemotronKvPrecision,
+    ) -> Result<Self> {
+        Self::new_with_ssm_precision(
+            dev,
+            cfg,
+            schedule,
+            max_context,
+            precision,
+            cfg.ssm_state_precision,
+        )
+    }
+
+    /// Allocates zero-initialized Mamba-2 states with explicit `ssm_precision` (`Fp32`, `Fp16`,
+    /// or `Int8PerRow`) and Attention KV caches for `max_context` tokens.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NemotronError::InvalidArgument`] if `max_context == 0` or `RotQ4` is requested
+    /// with an incompatible `head_dim`, or propagates GPU allocation failures.
+    pub fn new_with_ssm_precision(
+        dev: &B,
+        cfg: &NemotronConfig,
+        schedule: &NemotronSchedule,
+        max_context: usize,
+        precision: NemotronKvPrecision,
+        ssm_precision: SsmStatePrecision,
     ) -> Result<Self> {
         if max_context == 0 {
             return Err(NemotronError::InvalidArgument(
@@ -176,17 +310,37 @@ impl<B: Backend> NemotronCache<B> {
 
         let conv_hist = cfg.conv_kernel.saturating_sub(1);
         let conv_bytes = (cfg.mamba_conv_dim() * conv_hist * 2).max(64);
-        let ssm_bytes = (cfg.mamba_num_heads * cfg.mamba_head_dim * cfg.ssm_state_size * 4).max(64);
+        let ssm_data_bytes = ssm_precision
+            .state_data_bytes(cfg.mamba_num_heads, cfg.mamba_head_dim, cfg.ssm_state_size)
+            .max(64);
+        let ssm_scale_bytes = ssm_precision
+            .state_scale_bytes(cfg.mamba_num_heads, cfg.mamba_head_dim)
+            .max(64);
 
         let mut mamba = Vec::with_capacity(schedule.num_mamba);
         for _ in 0..schedule.num_mamba {
+            let ssm_state = match ssm_precision {
+                SsmStatePrecision::Fp32 => SsmStateBuffer::Fp32(
+                    dev.alloc_zeroed_buffer(ssm_data_bytes, Placement::Device)?,
+                ),
+                SsmStatePrecision::Fp16 => SsmStateBuffer::Fp16(
+                    dev.alloc_zeroed_buffer(ssm_data_bytes, Placement::Device)?,
+                ),
+                SsmStatePrecision::Int8PerRow => SsmStateBuffer::Int8PerRow {
+                    data: dev.alloc_zeroed_buffer(ssm_data_bytes, Placement::Device)?,
+                    scales: dev.alloc_zeroed_buffer(ssm_scale_bytes, Placement::Device)?,
+                },
+                _ => SsmStateBuffer::Fp32(
+                    dev.alloc_zeroed_buffer(ssm_data_bytes, Placement::Device)?,
+                ),
+            };
             mamba.push(MambaLayerState {
                 conv_state: [
                     dev.alloc_zeroed_buffer(conv_bytes, Placement::Device)?,
                     dev.alloc_zeroed_buffer(conv_bytes, Placement::Device)?,
                 ],
                 conv_active: 0,
-                ssm_state_f32: dev.alloc_zeroed_buffer(ssm_bytes, Placement::Device)?,
+                ssm_state,
             });
         }
 
@@ -239,6 +393,7 @@ impl<B: Backend> NemotronCache<B> {
             mamba,
             attn,
             precision,
+            ssm_precision,
             max_context,
             seq_len: 0,
             committed_tokens: Vec::new(),
@@ -249,7 +404,7 @@ impl<B: Backend> NemotronCache<B> {
 
     /// Resets the entire sequence state cleanly without reallocating GPU buffers.
     ///
-    /// Zeroes all 23 Mamba-2 Conv1d and FP32 SSM states, resets `seq_len = 0`, and clears
+    /// Zeroes all 23 Mamba-2 Conv1d and SSM states, resets `seq_len = 0`, and clears
     /// `committed_tokens` so no ghost state can leak across turns or sessions.
     ///
     /// # Errors
@@ -260,7 +415,7 @@ impl<B: Backend> NemotronCache<B> {
             dev.zero_buffer(&mut m.conv_state[0])?;
             dev.zero_buffer(&mut m.conv_state[1])?;
             m.conv_active = 0;
-            dev.zero_buffer(&mut m.ssm_state_f32)?;
+            m.ssm_state.zero(dev)?;
         }
         self.seq_len = 0;
         self.committed_tokens.clear();
@@ -283,6 +438,12 @@ impl<B: Backend> NemotronCache<B> {
     #[must_use]
     pub const fn precision(&self) -> NemotronKvPrecision {
         self.precision
+    }
+
+    /// Active Mamba-2 SSM state precision policy.
+    #[must_use]
+    pub const fn ssm_precision(&self) -> SsmStatePrecision {
+        self.ssm_precision
     }
 
     /// Committed token prefix currently represented by this cache.

@@ -27,7 +27,9 @@ pub mod weights_mlx;
 pub mod weights_nvfp4;
 
 pub use batch_decode::{MAX_BATCH_DECODE, PendingBatchDecode};
-pub use cache::{AttnLayerCache, MambaLayerState, NemotronCache, NemotronKvPrecision};
+pub use cache::{
+    AttnLayerCache, MambaLayerState, NemotronCache, NemotronKvPrecision, SsmStateBuffer,
+};
 pub use channel::{
     FinishReason, NemotronChannelParser, NgramLoopBreaker, StopSequenceFilter, StreamDelta,
 };
@@ -36,11 +38,11 @@ pub use chat::{
     NemotronPromptEncoder,
 };
 pub use config::{
-    AttnSlotIdx, BlockType, LayerIdx, LayerSlot, MambaSlotIdx, MlpSlotIdx, MlxQuantConfig,
-    MoeSlotIdx, NemotronConfig, NemotronSchedule,
+    AttnSlotIdx, BlockType, LayerIdx, LayerSlot, LoadTimeQuantBits, MambaSlotIdx, MlpSlotIdx,
+    MlxQuantConfig, MoeSlotIdx, NemotronConfig, NemotronSchedule, SsmStatePrecision,
 };
 pub use error::{NemotronError, Result};
-pub use model::{NemotronEngine, PREFILL_CHUNK_SIZE};
+pub use model::{NemotronEngine, PREFILL_CHUNK_SIZE, PendingSoloDecode};
 pub use model_profile::NemotronProfileBreakdown;
 pub use ops::{NemotronBackend, NemotronOps};
 pub use prefix_cache::{

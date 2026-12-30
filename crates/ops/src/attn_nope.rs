@@ -14,6 +14,9 @@ use crate::kv_rot::{is_valid_kv_rot_head_dim, kv_rot_4b_group_size};
 /// Maximum `head_dim` supported by [`SharedNopeAttnOps`].
 pub const NOPE_ATTN_MAX_HEAD_DIM: usize = 256;
 
+/// Maximum concurrent decode slots supported by pointer-table batched NoPE attention kernels.
+pub const NOPE_ATTN_MAX_BATCH: usize = 32;
+
 /// Uniform parameters for `nope_kv_append_bf16`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,11 +95,13 @@ fn checked_bytes(kernel: &'static str, dims: &[usize], elem_bytes: usize) -> Res
 /// Pre-compiled backend-generic NoPE GQA attention pipelines.
 pub struct SharedNopeAttnOps<B: Backend> {
     kv_append_bf16: B::Kernel,
+    kv_append_devpos_bf16: B::Kernel,
     kv_append_batched_bf16: Option<B::Kernel>,
     kv_append_batched_devpos_bf16: Option<B::Kernel>,
     gqa_attn_bf16: B::Kernel,
     gqa_attn_fa2_tc_bf16: Option<B::Kernel>,
     splitkv_pass1_bf16: B::Kernel,
+    splitkv_devlen_pass1_bf16: B::Kernel,
     splitkv_pass2_bf16: B::Kernel,
     splitkv_batched_pass1_bf16: Option<B::Kernel>,
     splitkv_batched_devlen_pass1_bf16: Option<B::Kernel>,
@@ -120,11 +125,13 @@ impl<B: Backend> SharedNopeAttnOps<B> {
     pub fn from_library(lib: &B::Library) -> Result<Self> {
         Ok(Self {
             kv_append_bf16: lib.kernel("nope_kv_append_bf16")?,
+            kv_append_devpos_bf16: lib.kernel("nope_kv_append_devpos_bf16")?,
             kv_append_batched_bf16: lib.kernel("nope_kv_append_batched_bf16").ok(),
             kv_append_batched_devpos_bf16: lib.kernel("nope_kv_append_batched_devpos_bf16").ok(),
             gqa_attn_bf16: lib.kernel("nope_gqa_attn_bf16")?,
             gqa_attn_fa2_tc_bf16: lib.kernel("nope_gqa_attn_fa2_tc_bf16").ok(),
             splitkv_pass1_bf16: lib.kernel("nope_gqa_decode_splitkv_pass1_bf16")?,
+            splitkv_devlen_pass1_bf16: lib.kernel("nope_gqa_decode_splitkv_devlen_pass1_bf16")?,
             splitkv_pass2_bf16: lib.kernel("nope_gqa_decode_splitkv_pass2_bf16")?,
             splitkv_batched_pass1_bf16: lib
                 .kernel("nope_gqa_decode_splitkv_batched_pass1_bf16")
@@ -138,6 +145,151 @@ impl<B: Backend> SharedNopeAttnOps<B> {
             gqa_attn_rotq4_bf16: lib.kernel("nope_gqa_attn_rotq4_bf16")?,
             splitkv_rotq4_pass1_bf16: lib.kernel("nope_gqa_decode_splitkv_rotq4_pass1_bf16")?,
         })
+    }
+
+    /// Appends a single token (`T == 1`) into contiguous BF16 KV caches at device-resident
+    /// `start_pos_dev[0]` so graph node parameters remain 100% invariant across decode steps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_append_devpos_bf16(
+        &self,
+        enc: &mut B::Batch,
+        k_in_bf16: B::View<'_>,
+        v_in_bf16: B::View<'_>,
+        k_cache_bf16: B::View<'_>,
+        v_cache_bf16: B::View<'_>,
+        start_pos_dev: B::View<'_>,
+        n_kv_heads: usize,
+        head_dim: usize,
+        capacity: usize,
+    ) -> Result<()> {
+        const K: &str = "SharedNopeAttnOps::kv_append_devpos_bf16";
+        if n_kv_heads == 0 || head_dim == 0 || capacity == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "n_kv_heads, head_dim, and capacity must be non-zero".to_owned(),
+            });
+        }
+        let in_need = checked_bytes(K, &[n_kv_heads, head_dim], 2)?;
+        let cache_need = checked_bytes(K, &[capacity, n_kv_heads, head_dim], 2)?;
+        check_len(K, "k_in", k_in_bf16.len_bytes(), in_need)?;
+        check_len(K, "v_in", v_in_bf16.len_bytes(), in_need)?;
+        check_len(K, "k_cache", k_cache_bf16.len_bytes(), cache_need)?;
+        check_len(K, "v_cache", v_cache_bf16.len_bytes(), cache_need)?;
+        check_len(K, "start_pos_dev", start_pos_dev.len_bytes(), 4)?;
+
+        let p = NopeKvAppendParams {
+            num_tokens: 1,
+            n_kv_heads: n_kv_heads as u32,
+            head_dim: head_dim as u32,
+            start_pos: 0,
+            capacity: capacity as u32,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        enc.set_kernel(&self.kv_append_devpos_bf16)?;
+        enc.set_buffer(0, k_in_bf16)?;
+        enc.set_buffer(1, v_in_bf16)?;
+        enc.set_buffer(2, k_cache_bf16)?;
+        enc.set_buffer(3, v_cache_bf16)?;
+        enc.set_buffer(4, start_pos_dev)?;
+        enc.set_bytes(5, &p)?;
+        enc.dispatch_threadgroups(((n_kv_heads * head_dim).div_ceil(64), 1, 1), (64, 1, 1))
+    }
+
+    /// Encodes graph-invariant single-sequence (`q_len == 1`) Split-KV FlashDecoding reading
+    /// `kv_len` from device-resident `kv_len_dev[0]` (Pass 1 + barrier + Pass 2).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_decode_splitkv_devlen_bf16(
+        &self,
+        enc: &mut B::Batch,
+        q_bf16: B::View<'_>,
+        k_cache_bf16: B::View<'_>,
+        v_cache_bf16: B::View<'_>,
+        partial_o_f32: B::View<'_>,
+        partial_lse_f32: B::View<'_>,
+        kv_len_dev: B::View<'_>,
+        out_bf16: B::View<'_>,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        num_splits: usize,
+        scale: f32,
+    ) -> Result<()> {
+        const K: &str = "SharedNopeAttnOps::gqa_decode_splitkv_devlen_bf16";
+        if n_heads == 0
+            || n_kv_heads == 0
+            || head_dim == 0
+            || head_dim > NOPE_ATTN_MAX_HEAD_DIM
+            || !n_heads.is_multiple_of(n_kv_heads)
+            || num_splits == 0
+            || !scale.is_finite()
+            || scale <= 0.0
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "invalid devlen split-KV parameters".to_owned(),
+            });
+        }
+        check_len(
+            K,
+            "q",
+            q_bf16.len_bytes(),
+            checked_bytes(K, &[n_heads, head_dim], 2)?,
+        )?;
+        check_len(
+            K,
+            "out",
+            out_bf16.len_bytes(),
+            checked_bytes(K, &[n_heads, head_dim], 2)?,
+        )?;
+        check_len(
+            K,
+            "partial_o",
+            partial_o_f32.len_bytes(),
+            checked_bytes(K, &[n_heads, num_splits, head_dim], 4)?,
+        )?;
+        check_len(
+            K,
+            "partial_lse",
+            partial_lse_f32.len_bytes(),
+            checked_bytes(K, &[n_heads, num_splits, 2], 4)?,
+        )?;
+        check_len(K, "kv_len_dev", kv_len_dev.len_bytes(), 4)?;
+
+        let p = NopeAttnParams {
+            q_len: 1,
+            kv_len: 1,
+            start_pos: 0,
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv_heads as u32,
+            head_dim: head_dim as u32,
+            num_splits: num_splits as u32,
+            group_size: 0,
+            scale,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        enc.set_kernel(&self.splitkv_devlen_pass1_bf16)?;
+        enc.set_buffer(0, q_bf16)?;
+        enc.set_buffer(1, k_cache_bf16)?;
+        enc.set_buffer(2, v_cache_bf16)?;
+        enc.set_buffer(3, B::reborrow(partial_o_f32))?;
+        enc.set_buffer(4, B::reborrow(partial_lse_f32))?;
+        enc.set_buffer(5, kv_len_dev)?;
+        enc.set_bytes(6, &p)?;
+        enc.dispatch_threadgroups((n_heads, num_splits, 1), (32, 1, 1))?;
+        enc.barrier()?;
+        self.gqa_decode_splitkv_pass2(enc, partial_o_f32, partial_lse_f32, out_bf16, p)
     }
 
     /// Appends `KIn`/`VIn` (`[T, H_kv, head_dim]`) into contiguous BF16 KV caches at `start_pos`.
@@ -638,7 +790,7 @@ impl<B: Backend> SharedNopeAttnOps<B> {
         };
         let b = k_caches.len();
         if b == 0
-            || b > 16
+            || b > NOPE_ATTN_MAX_BATCH
             || b != v_caches.len()
             || b != start_positions.len()
             || b != capacities.len()
@@ -650,10 +802,10 @@ impl<B: Backend> SharedNopeAttnOps<B> {
         let in_need = checked_bytes(K, &[b, n_kv_heads, head_dim], 2)?;
         check_len(K, "k_in_all", k_in_all_bf16.len_bytes(), in_need)?;
         check_len(K, "v_in_all", v_in_all_bf16.len_bytes(), in_need)?;
-        let mut k_ptrs = [0u64; 16];
-        let mut v_ptrs = [0u64; 16];
-        let mut spos = [0u32; 16];
-        let mut caps = [0u32; 16];
+        let mut k_ptrs = [0u64; NOPE_ATTN_MAX_BATCH];
+        let mut v_ptrs = [0u64; NOPE_ATTN_MAX_BATCH];
+        let mut spos = [0u32; NOPE_ATTN_MAX_BATCH];
+        let mut caps = [0u32; NOPE_ATTN_MAX_BATCH];
         for i in 0..b {
             let cap_i = capacities[i] as usize;
             if (start_positions[i] as usize) >= cap_i {
@@ -733,7 +885,7 @@ impl<B: Backend> SharedNopeAttnOps<B> {
         };
         let b = k_caches.len();
         if b == 0
-            || b > 16
+            || b > NOPE_ATTN_MAX_BATCH
             || b != v_caches.len()
             || b != kv_lens.len()
             || num_splits == 0
@@ -773,9 +925,9 @@ impl<B: Backend> SharedNopeAttnOps<B> {
             checked_bytes(K, &[b, n_heads, max_splits, 2], 4)?,
         )?;
 
-        let mut k_ptrs = [0u64; 16];
-        let mut v_ptrs = [0u64; 16];
-        let mut kvl_arr = [0u32; 16];
+        let mut k_ptrs = [0u64; NOPE_ATTN_MAX_BATCH];
+        let mut v_ptrs = [0u64; NOPE_ATTN_MAX_BATCH];
+        let mut kvl_arr = [0u32; NOPE_ATTN_MAX_BATCH];
         for i in 0..b {
             let kvl = kv_lens[i] as usize;
             if kvl == 0 {
@@ -857,7 +1009,7 @@ impl<B: Backend> SharedNopeAttnOps<B> {
         };
         let b = k_caches.len();
         if b == 0
-            || b > 16
+            || b > NOPE_ATTN_MAX_BATCH
             || b != v_caches.len()
             || b != start_positions.len()
             || b != capacities.len()
@@ -875,9 +1027,9 @@ impl<B: Backend> SharedNopeAttnOps<B> {
             start_pos_dev.len_bytes(),
             checked_bytes(K, &[b], 4)?,
         )?;
-        let mut k_ptrs = [0u64; 16];
-        let mut v_ptrs = [0u64; 16];
-        let mut caps = [0u32; 16];
+        let mut k_ptrs = [0u64; NOPE_ATTN_MAX_BATCH];
+        let mut v_ptrs = [0u64; NOPE_ATTN_MAX_BATCH];
+        let mut caps = [0u32; NOPE_ATTN_MAX_BATCH];
         for i in 0..b {
             let cap_i = capacities[i] as usize;
             if (start_positions[i] as usize) >= cap_i {
@@ -954,7 +1106,7 @@ impl<B: Backend> SharedNopeAttnOps<B> {
         };
         let b = k_caches.len();
         if b == 0
-            || b > 16
+            || b > NOPE_ATTN_MAX_BATCH
             || b != v_caches.len()
             || b != kv_lens.len()
             || num_splits == 0
@@ -1000,8 +1152,8 @@ impl<B: Backend> SharedNopeAttnOps<B> {
             checked_bytes(K, &[b, n_heads, max_splits, 2], 4)?,
         )?;
 
-        let mut k_ptrs = [0u64; 16];
-        let mut v_ptrs = [0u64; 16];
+        let mut k_ptrs = [0u64; NOPE_ATTN_MAX_BATCH];
+        let mut v_ptrs = [0u64; NOPE_ATTN_MAX_BATCH];
         for i in 0..b {
             let kvl = kv_lens[i] as usize;
             if kvl == 0 {

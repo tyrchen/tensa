@@ -1147,4 +1147,258 @@ mod metal_e2e {
         );
         assert!(loaded.is_ok());
     }
+
+    #[test]
+    fn lm_e2e_metal_devpos_devlen_kernels_and_16step_decode_parity() {
+        use tensa_ace_music::metal_runtime::{gdn_attn, ops};
+
+        let ctx = Arc::new(MetalContext::new().expect("MetalContext"));
+        let (hq, hkv, hd, rotary_dim, max_seq) = (4usize, 2usize, 32usize, 16usize, 32usize);
+        let q_dim = hq * hd;
+        let kv_dim = hkv * hd;
+        let scale = 1.0_f32 / (hd as f32).sqrt();
+        let rope_theta = 10_000_000.0_f32;
+
+        // 1) Direct 16-step kernel parity: devpos/devlen vs scalar variants.
+        let state_tbl = det_bf16_buf(&ctx, max_seq * hd, 501, 0.05);
+        let decay_f32 = ctx.buffer_from_slice(&vec![0.75f32; hd]).expect("decay");
+        let loop_ref = ctx.alloc_buffer(hd * 2).expect("loop_ref");
+        let loop_dev = ctx.alloc_buffer(hd * 2).expect("loop_dev");
+
+        let k_ref = ctx.alloc_buffer(max_seq * kv_dim * 2).expect("k_ref");
+        let v_ref = ctx.alloc_buffer(max_seq * kv_dim * 2).expect("v_ref");
+        let k_dev = ctx.alloc_buffer(max_seq * kv_dim * 2).expect("k_dev");
+        let v_dev = ctx.alloc_buffer(max_seq * kv_dim * 2).expect("v_dev");
+        let out_ref = ctx.alloc_buffer(q_dim * 2).expect("out_ref");
+        let out_dev = ctx.alloc_buffer(q_dim * 2).expect("out_dev");
+        let mut pos_dev = ctx.alloc_buffer(4).expect("pos_dev");
+        let mut kv_len_dev = ctx.alloc_buffer(4).expect("kv_len_dev");
+
+        for step in 0..16usize {
+            let write_buf = det_bf16_buf(&ctx, hd, 600 + step, 0.04);
+            let q_in = det_bf16_buf(&ctx, q_dim, 700 + step, 0.05);
+            let q_in_dev = det_bf16_buf(&ctx, q_dim, 700 + step, 0.05);
+            let k_in = det_bf16_buf(&ctx, kv_dim, 800 + step, 0.05);
+            let k_in_dev = det_bf16_buf(&ctx, kv_dim, 800 + step, 0.05);
+            let v_in = det_bf16_buf(&ctx, kv_dim, 900 + step, 0.05);
+            let gate = det_bf16_buf(&ctx, q_dim, 1000 + step, 0.05);
+            pos_dev.write_slice(0, &[step as u32]).expect("pos");
+            kv_len_dev
+                .write_slice(0, &[(step + 1) as u32])
+                .expect("len");
+
+            let batch = ctx.begin_batch().expect("batch");
+            // Loop orthogonal inject: scalar slice vs devpos.
+            ops::encode_loop_ortho_inject_bf16(
+                &ctx,
+                &batch,
+                state_tbl.subslice(step * hd * 2, hd * 2).expect("sub"),
+                write_buf.as_slice(),
+                decay_f32.as_slice(),
+                loop_ref.as_slice(),
+                1,
+                hd,
+                Some(1e-6),
+            )
+            .expect("loop ref");
+            ops::encode_loop_ortho_inject_devpos_bf16(
+                &ctx,
+                &batch,
+                state_tbl.as_slice(),
+                write_buf.as_slice(),
+                decay_f32.as_slice(),
+                loop_dev.as_slice(),
+                pos_dev.as_slice(),
+                1,
+                hd,
+                Some(1e-6),
+            )
+            .expect("loop dev");
+
+            // Partial RoPE + KV write + gated GQA SDPA: scalar vs devpos/devlen.
+            gdn_attn::encode_partial_rope_bf16(
+                &ctx,
+                &batch,
+                q_in.as_slice(),
+                1,
+                hq,
+                hd,
+                rotary_dim,
+                step,
+                rope_theta,
+            )
+            .expect("rope q ref");
+            gdn_attn::encode_partial_rope_bf16(
+                &ctx,
+                &batch,
+                k_in.as_slice(),
+                1,
+                hkv,
+                hd,
+                rotary_dim,
+                step,
+                rope_theta,
+            )
+            .expect("rope k ref");
+            gdn_attn::encode_kv_cache_write_bf16(
+                &ctx,
+                &batch,
+                k_in.as_slice(),
+                k_ref.as_slice(),
+                1,
+                kv_dim,
+                step,
+                max_seq,
+            )
+            .expect("kw ref");
+            gdn_attn::encode_kv_cache_write_bf16(
+                &ctx,
+                &batch,
+                v_in.as_slice(),
+                v_ref.as_slice(),
+                1,
+                kv_dim,
+                step,
+                max_seq,
+            )
+            .expect("vw ref");
+            gdn_attn::encode_sdpa_gqa_gated_bf16(
+                &ctx,
+                &batch,
+                q_in.as_slice(),
+                k_ref.as_slice(),
+                v_ref.as_slice(),
+                Some(gate.as_slice()),
+                out_ref.as_slice(),
+                gdn_attn::SdpaParams {
+                    l_q: 1,
+                    l_k: step + 1,
+                    num_q_heads: hq,
+                    num_kv_heads: hkv,
+                    head_dim: hd,
+                    scale,
+                    is_causal: true,
+                    q_offset: step,
+                },
+            )
+            .expect("sdpa ref");
+
+            gdn_attn::encode_partial_rope_devpos_bf16(
+                &ctx,
+                &batch,
+                q_in_dev.as_slice(),
+                pos_dev.as_slice(),
+                1,
+                hq,
+                hd,
+                rotary_dim,
+                rope_theta,
+            )
+            .expect("rope q dev");
+            gdn_attn::encode_partial_rope_devpos_bf16(
+                &ctx,
+                &batch,
+                k_in_dev.as_slice(),
+                pos_dev.as_slice(),
+                1,
+                hkv,
+                hd,
+                rotary_dim,
+                rope_theta,
+            )
+            .expect("rope k dev");
+            gdn_attn::encode_kv_cache_write_devpos_bf16(
+                &ctx,
+                &batch,
+                k_in_dev.as_slice(),
+                k_dev.as_slice(),
+                pos_dev.as_slice(),
+                1,
+                kv_dim,
+                max_seq,
+            )
+            .expect("kw dev");
+            gdn_attn::encode_kv_cache_write_devpos_bf16(
+                &ctx,
+                &batch,
+                v_in.as_slice(),
+                v_dev.as_slice(),
+                pos_dev.as_slice(),
+                1,
+                kv_dim,
+                max_seq,
+            )
+            .expect("vw dev");
+            gdn_attn::encode_sdpa_gqa_gated_devlen_bf16(
+                &ctx,
+                &batch,
+                q_in_dev.as_slice(),
+                k_dev.as_slice(),
+                v_dev.as_slice(),
+                Some(gate.as_slice()),
+                out_dev.as_slice(),
+                kv_len_dev.as_slice(),
+                pos_dev.as_slice(),
+                1,
+                hq,
+                hkv,
+                hd,
+                scale,
+                true,
+            )
+            .expect("sdpa dev");
+            batch.commit_and_wait().expect("commit");
+
+            let lr: Vec<bf16> = loop_ref.read_vec(0, hd).expect("lr");
+            let ld: Vec<bf16> = loop_dev.read_vec(0, hd).expect("ld");
+            assert_eq!(lr, ld, "loop_ortho_inject_devpos mismatch at step {step}");
+
+            let or: Vec<bf16> = out_ref.read_vec(0, q_dim).expect("or");
+            let od: Vec<bf16> = out_dev.read_vec(0, q_dim).expect("od");
+            for (i, (a, b)) in or.iter().zip(od.iter()).enumerate() {
+                assert!(
+                    (a.to_f32() - b.to_f32()).abs() < 2e-3,
+                    "step {step} idx {i}: scalar={} vs devlen={}",
+                    a.to_f32(),
+                    b.to_f32()
+                );
+            }
+        }
+
+        // 2) Full synthetic LoopedQwen35Model prefill + 16-step single-token decode replay parity.
+        let cfg = mini_cfg(LoopDepth::Two, 32);
+        let vocab = mini_vocab();
+        let model = build_mini_model(Arc::clone(&ctx), cfg, false);
+        let mut st = LmState::new(&ctx, &cfg).expect("st");
+        let _ = model
+            .forward_logits(&mut st, &[1, 4, 7, 10], Stage::Plan, &vocab)
+            .expect("prefill");
+        let mut run1 = Vec::with_capacity(16);
+        for step in 0..16u32 {
+            let logits = model
+                .forward_logits(&mut st, &[44 + (step % 12)], Stage::Music, &vocab)
+                .expect("decode 1");
+            assert!(
+                logits[vocab.first_music_id as usize..=vocab.last_music_id as usize]
+                    .iter()
+                    .all(|v| v.is_finite())
+            );
+            run1.push(logits);
+        }
+        assert_eq!(st.position(), 20);
+
+        st.reset().expect("reset");
+        let _ = model
+            .forward_logits(&mut st, &[1, 4, 7, 10], Stage::Plan, &vocab)
+            .expect("prefill 2");
+        for step in 0..16u32 {
+            let logits = model
+                .forward_logits(&mut st, &[44 + (step % 12)], Stage::Music, &vocab)
+                .expect("decode 2");
+            assert_eq!(
+                logits, run1[step as usize],
+                "16-step replay drift at {step}"
+            );
+        }
+    }
 }

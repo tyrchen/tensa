@@ -259,7 +259,7 @@ impl NemotronMetrics {
 }
 
 /// GPU-resident Nemotron-H chat model managed by [`ModelManager`] and driven by a dedicated
-/// continuous-batching GPU actor (`1 <= B <= 16`).
+/// continuous-batching GPU actor (`1 <= B <= 32`).
 pub struct LoadedNemotronModel {
     actor: Option<Arc<actor::NemotronBatchHandle>>,
     prompt_encoder: NemotronPromptEncoder,

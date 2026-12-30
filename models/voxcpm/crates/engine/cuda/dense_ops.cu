@@ -276,3 +276,16 @@ TENSA_KERNEL slice_seq_tail_bf16(
     const ulong dst_idx = (static_cast<ulong>(b) * static_cast<ulong>(take_len) + static_cast<ulong>(p)) * static_cast<ulong>(hidden) + static_cast<ulong>(h);
     dst[dst_idx] = src[src_idx];
 }
+
+/// Elementwise BF16 buffer copy (`dst[i] = src[i]`) keeping buffer addresses invariant for CUDA
+/// Graph capture (eliminates period-2 ping-pong swaps).
+TENSA_KERNEL copy_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* src,
+    bf16_t* dst,
+    uint count
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= count) return;
+    dst[gid] = src[gid];
+}

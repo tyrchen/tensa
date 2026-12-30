@@ -549,6 +549,10 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
                 self.quant_ops
                     .linear_affine_quantized(batch, x, qw.as_view(), out, m)
             }
+            LinearWeight::Marlin(mw) => {
+                self.quant_ops
+                    .linear_marlin_affine(batch, x, mw.as_view(), out, m)
+            }
         }
     }
 
@@ -569,9 +573,10 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         beta: f32,
     ) -> CoreResult<()> {
         match w {
-            LinearWeight::Mixed(_) => Err(BackendError::InvalidArgs {
+            LinearWeight::Mixed(_) | LinearWeight::Marlin(_) => Err(BackendError::InvalidArgs {
                 kernel: "linear_weight_bwd",
-                reason: "mixed projections only support linear forward passes".into(),
+                reason: "mixed and Marlin-repacked projections only support linear forward passes"
+                    .into(),
             }),
             LinearWeight::Bf16(buf) => {
                 self.train_ops
@@ -600,9 +605,10 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         scale: f32,
     ) -> CoreResult<()> {
         match table {
-            LinearWeight::Mixed(_) => Err(BackendError::InvalidArgs {
+            LinearWeight::Mixed(_) | LinearWeight::Marlin(_) => Err(BackendError::InvalidArgs {
                 kernel: "embed_weight_scaled",
-                reason: "mixed projections only support linear forward passes".into(),
+                reason: "mixed and Marlin-repacked projections only support linear forward passes"
+                    .into(),
             }),
             LinearWeight::Bf16(buf) => {
                 self.embed_gather_scaled(batch, ids, buf.view(), out, s, d, vocab, scale)
@@ -678,9 +684,10 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         k: u32,
     ) -> CoreResult<()> {
         match w {
-            LinearWeight::Mixed(_) => Err(BackendError::InvalidArgs {
+            LinearWeight::Mixed(_) | LinearWeight::Marlin(_) => Err(BackendError::InvalidArgs {
                 kernel: "lm_head_argmax",
-                reason: "mixed projections only support linear forward passes".into(),
+                reason: "mixed and Marlin-repacked projections only support linear forward passes"
+                    .into(),
             }),
             LinearWeight::Bf16(buf) => self.quant_ops.lm_head_argmax_bf16(
                 batch,
@@ -707,7 +714,7 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
     #[must_use]
     pub const fn has_masked_lm_head_argmax(&self, w: &LinearWeight<B>) -> bool {
         match w {
-            LinearWeight::Mixed(_) => false,
+            LinearWeight::Mixed(_) | LinearWeight::Marlin(_) => false,
             LinearWeight::Bf16(_) => self.quant_ops.has_masked_lm_head_argmax(None),
             LinearWeight::Quant(qw) => self.quant_ops.has_masked_lm_head_argmax(Some(qw.bits)),
         }
@@ -729,9 +736,9 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         k: u32,
     ) -> CoreResult<()> {
         match w {
-            LinearWeight::Mixed(_) => Err(BackendError::InvalidArgs {
+            LinearWeight::Mixed(_) | LinearWeight::Marlin(_) => Err(BackendError::InvalidArgs {
                 kernel: "lm_head_argmax_masked",
-                reason: "mixed projections do not support masked argmax".into(),
+                reason: "mixed and Marlin-repacked projections do not support masked argmax".into(),
             }),
             LinearWeight::Bf16(buf) => self.quant_ops.lm_head_argmax_bf16_masked(
                 batch,

@@ -1,4 +1,4 @@
-//! Multi-sequence lock-step continuous-batching decode (`1 <= B <= 16`) for [`NemotronEngine`]
+//! Multi-sequence lock-step continuous-batching decode (`1 <= B <= 32`) for [`NemotronEngine`]
 //! (`clade:RFC-160`).
 //!
 //! Batches all weight-bound linear projections (`MambaIn/Out`, `AttnQ/K/V/O`, `MoeRouter`,
@@ -11,11 +11,11 @@
 use tensa_core::{Backend, CommandList, DeviceBuffer, PendingWork};
 use tensa_ops::{
     KvHadamardParams, KvRotQuant4bParams, MAMBA2_MAX_CHUNK_SIZE, Mamba2ConvParams, Mamba2SsmParams,
-    NopeAttnParams, NopeKvAppendParams, kv_rot_4b_group_size,
+    NopeAttnParams, NopeKvAppendParams, kv_rot_4b_group_size, mamba2::SsmStatePrecision,
 };
 
 use crate::{
-    cache::{AttnLayerCache, NemotronCache},
+    cache::{AttnLayerCache, NemotronCache, SsmStateBuffer},
     config::{AttnSlotIdx, LayerSlot, MambaSlotIdx},
     error::{NemotronError, Result},
     model::{NemotronEngine, SPLIT_KV_MIN_LEN},
@@ -450,11 +450,8 @@ impl<B: Backend> NemotronEngine<B> {
         };
         let x_bc_all = self.scratch.mamba_x_bc_bf16.slice(0, b * conv_dim * 2)?;
         let mut prev_views = Vec::with_capacity(b);
-        let mut next_views = Vec::with_capacity(b);
         for cache in caches.iter() {
-            let (cp, cn) = cache.mamba_slot(slot)?.conv_views();
-            prev_views.push(cp);
-            next_views.push(cn);
+            prev_views.push(cache.mamba_slot(slot)?.active_conv_buf().view());
         }
         let inplace_conv = self.ops.mamba2.try_conv1d_silu_batched_bf16(
             enc,
@@ -467,7 +464,7 @@ impl<B: Backend> NemotronEngine<B> {
             conv_p,
         )?;
         if !inplace_conv {
-            for (i, (conv_prev, conv_next)) in prev_views.into_iter().zip(next_views).enumerate() {
+            for (i, conv_active) in prev_views.into_iter().enumerate() {
                 let proj_i = self
                     .scratch
                     .mamba_in_proj_bf16
@@ -476,14 +473,13 @@ impl<B: Backend> NemotronEngine<B> {
                     .scratch
                     .mamba_x_bc_bf16
                     .slice(i * conv_dim * 2, conv_dim * 2)?;
-                self.ops.mamba2.conv1d_silu_bf16(
+                self.ops.mamba2.conv1d_silu_step_inplace_bf16(
                     enc,
                     proj_i,
-                    conv_prev,
+                    conv_active,
                     side.conv_w.view(),
                     side.conv_b.as_ref().map(DeviceBuffer::view),
                     x_bc_i,
-                    conv_next,
                     conv_p,
                 )?;
             }
@@ -491,6 +487,7 @@ impl<B: Backend> NemotronEngine<B> {
         enc.barrier()?;
 
         // 3. Batched pointer-table selective SSM recurrence (1 launch on CUDA vs B launches!)
+        //    Supports FP32, FP16, and INT8 per-row SSM states natively.
         let (dt_min, dt_max) = self.cfg.time_step_limit;
         let chunk_q = self.cfg.chunk_size.clamp(1, MAMBA2_MAX_CHUNK_SIZE);
         let ssm_p = Mamba2SsmParams {
@@ -507,22 +504,77 @@ impl<B: Backend> NemotronEngine<B> {
             dt_min,
             dt_max,
         };
-        let mut state_views = Vec::with_capacity(b);
-        for cache in caches.iter() {
-            state_views.push(cache.mamba_slot(slot)?.ssm_state_f32.view());
-        }
-        if !self.ops.mamba2.try_ssm_step_batched_f32(
-            enc,
-            x_bc_all,
-            proj_in_all,
-            side.a_log.view(),
-            side.dt_bias.view(),
-            side.d_skip.view(),
-            &state_views,
-            y_f32_all,
-            ssm_p,
-        )? {
-            for (i, st_view) in state_views.into_iter().enumerate() {
+        let first_prec = caches[0].ssm_precision();
+        let all_same_prec = caches.iter().all(|c| c.ssm_precision() == first_prec);
+        let batched_ssm_done = if all_same_prec {
+            match first_prec {
+                SsmStatePrecision::Fp32 => {
+                    let mut state_views = Vec::with_capacity(b);
+                    for cache in caches.iter() {
+                        state_views.push(cache.mamba_slot(slot)?.ssm_state().data_buf().view());
+                    }
+                    self.ops.mamba2.try_ssm_step_batched_f32(
+                        enc,
+                        x_bc_all,
+                        proj_in_all,
+                        side.a_log.view(),
+                        side.dt_bias.view(),
+                        side.d_skip.view(),
+                        &state_views,
+                        y_f32_all,
+                        ssm_p,
+                    )?
+                }
+                SsmStatePrecision::Fp16 => {
+                    let mut state_views = Vec::with_capacity(b);
+                    for cache in caches.iter() {
+                        state_views.push(cache.mamba_slot(slot)?.ssm_state().data_buf().view());
+                    }
+                    self.ops.mamba2.try_ssm_step_batched_f16(
+                        enc,
+                        x_bc_all,
+                        proj_in_all,
+                        side.a_log.view(),
+                        side.dt_bias.view(),
+                        side.d_skip.view(),
+                        &state_views,
+                        y_f32_all,
+                        ssm_p,
+                    )?
+                }
+                SsmStatePrecision::Int8PerRow => {
+                    let mut data_views = Vec::with_capacity(b);
+                    let mut scale_views = Vec::with_capacity(b);
+                    for cache in caches.iter() {
+                        let st = cache.mamba_slot(slot)?.ssm_state();
+                        data_views.push(st.data_buf().view());
+                        let sc = st.scales_buf().ok_or_else(|| {
+                            NemotronError::InvalidArgument(
+                                "INT8 SSM state missing scales buffer".to_owned(),
+                            )
+                        })?;
+                        scale_views.push(sc.view());
+                    }
+                    self.ops.mamba2.try_ssm_step_batched_i8(
+                        enc,
+                        x_bc_all,
+                        proj_in_all,
+                        side.a_log.view(),
+                        side.dt_bias.view(),
+                        side.d_skip.view(),
+                        &data_views,
+                        &scale_views,
+                        y_f32_all,
+                        ssm_p,
+                    )?
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if !batched_ssm_done {
+            for (i, cache) in caches.iter().enumerate() {
                 let proj_i = self
                     .scratch
                     .mamba_in_proj_bf16
@@ -535,17 +587,48 @@ impl<B: Backend> NemotronEngine<B> {
                     .scratch
                     .mamba_y_f32
                     .slice(i * d_inner * 4, d_inner * 4)?;
-                self.ops.mamba2.ssm_step_f32(
-                    enc,
-                    x_bc_i,
-                    proj_i,
-                    side.a_log.view(),
-                    side.dt_bias.view(),
-                    side.d_skip.view(),
-                    st_view,
-                    y_i,
-                    ssm_p,
-                )?;
+                match cache.mamba_slot(slot)?.ssm_state() {
+                    SsmStateBuffer::Fp32(buf) => {
+                        self.ops.mamba2.ssm_step_f32(
+                            enc,
+                            x_bc_i,
+                            proj_i,
+                            side.a_log.view(),
+                            side.dt_bias.view(),
+                            side.d_skip.view(),
+                            buf.view(),
+                            y_i,
+                            ssm_p,
+                        )?;
+                    }
+                    SsmStateBuffer::Fp16(buf) => {
+                        self.ops.mamba2.ssm_step_f16(
+                            enc,
+                            x_bc_i,
+                            proj_i,
+                            side.a_log.view(),
+                            side.dt_bias.view(),
+                            side.d_skip.view(),
+                            buf.view(),
+                            y_i,
+                            ssm_p,
+                        )?;
+                    }
+                    SsmStateBuffer::Int8PerRow { data, scales } => {
+                        self.ops.mamba2.ssm_step_i8(
+                            enc,
+                            x_bc_i,
+                            proj_i,
+                            side.a_log.view(),
+                            side.dt_bias.view(),
+                            side.d_skip.view(),
+                            data.view(),
+                            scales.view(),
+                            y_i,
+                            ssm_p,
+                        )?;
+                    }
+                }
             }
         }
         enc.barrier()?;
@@ -564,7 +647,8 @@ impl<B: Backend> NemotronEngine<B> {
             in_stride,
             d_inner,
         )?;
-        Ok(inplace_conv)
+        // Both batched CUDA and per-slot Metal paths update conv_state in-place.
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]

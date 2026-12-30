@@ -675,4 +675,81 @@ mod metal_tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn test_should_match_quant_and_bf16_for_gemma4_marlin_linear_weight_q4_and_q8() -> Result<()> {
+        use tensa_gemma4_backbone::weights::LinearWeight;
+
+        let dev = Arc::new(MetalContext::new()?);
+        let kernels = Gemma4Kernels::load(dev.as_ref())?;
+
+        for (out_dim, in_dim, bits, group_size) in [
+            (128usize, 128usize, 4u32, 64u32),
+            (70, 192, 4, 64),
+            (128, 128, 8, 64),
+            (70, 192, 8, 32),
+        ] {
+            let w_bf16 = pseudo_bf16(out_dim * in_dim, 900 + bits as u64 + out_dim as u64, 0.25);
+            let w_bytes = bf16_bytes(&w_bf16);
+            let w_quant = LinearWeight::Quant(tensa_core::QuantWeight::from_bf16_bytes(
+                dev.as_ref(),
+                &w_bytes,
+                out_dim,
+                in_dim,
+                bits,
+                group_size,
+            )?);
+            let w_marlin = LinearWeight::from_bf16_marlin(
+                dev.as_ref(),
+                &w_bytes,
+                out_dim,
+                in_dim,
+                bits,
+                group_size,
+            )
+            .expect("from_bf16_marlin");
+
+            for m in [1usize, 16, 64] {
+                let x = pseudo_bf16(m * in_dim, 1200 + m as u64, 0.3);
+                let x_buf = dev.device_buffer_from_slice(&bf16_bytes(&x))?;
+                let y_q = dev.alloc_buffer(m * out_dim * 2, Placement::Host)?;
+                let y_m = dev.alloc_buffer(m * out_dim * 2, Placement::Host)?;
+
+                let mut batch = dev.begin_batch()?;
+                kernels.linear_weight_fwd(
+                    &mut batch,
+                    x_buf.view(),
+                    &w_quant,
+                    y_q.view(),
+                    m as u32,
+                    out_dim as u32,
+                    in_dim as u32,
+                )?;
+                kernels.linear_weight_fwd(
+                    &mut batch,
+                    x_buf.view(),
+                    &w_marlin,
+                    y_m.view(),
+                    m as u32,
+                    out_dim as u32,
+                    in_dim as u32,
+                )?;
+                batch.commit_and_wait()?;
+
+                let got_q = bytes_to_bf16(&y_q.as_bytes()?[..m * out_dim * 2]);
+                let got_m = bytes_to_bf16(&y_m.as_bytes()?[..m * out_dim * 2]);
+                let max_diff = got_q
+                    .iter()
+                    .zip(got_m.iter())
+                    .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_diff <= 5e-2,
+                    "Gemma4 Marlin vs Quant mismatch (M={m}, N={out_dim}, K={in_dim}, \
+                     bits={bits}, gs={group_size}): max_diff={max_diff}"
+                );
+            }
+        }
+        Ok(())
+    }
 }
