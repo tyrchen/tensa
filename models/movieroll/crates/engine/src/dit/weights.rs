@@ -43,14 +43,26 @@ struct TensorEntry {
 
 /// Offset-seeking safetensors reader supporting both `File` (streaming from disk) and
 /// `Cursor<&[u8]>`.
-struct StreamingSafetensors<R: Read + Seek> {
+pub(crate) struct StreamingSafetensors<R: Read + Seek> {
     reader: R,
     data_offset: u64,
     tensors: HashMap<String, TensorEntry>,
 }
 
+/// Non-block head/tail modules shared between CPU [`MovieRollDit`] and GPU
+/// [`crate::dit::GpuMovieRollDit`].
+pub(crate) struct DitHeaderModules {
+    pub adaln_basis: Option<AdaLnBasis>,
+    pub img_in: PatchEmbed1x1x1,
+    pub time_in: TimestepEmbedder,
+    pub txt_in: SingleTokenRefiner,
+    pub byt5_in: Option<ByT5Mapper>,
+    pub cond_type_emb: [Vec<f32>; 2],
+    pub final_layer: FinalLayer,
+}
+
 impl<R: Read + Seek> StreamingSafetensors<R> {
-    fn open(mut reader: R) -> Result<Self> {
+    pub(crate) fn open(mut reader: R) -> Result<Self> {
         let mut len_buf = [0u8; 8];
         reader.read_exact(&mut len_buf).map_err(|e| {
             MovieRollError::Weight(format!("failed reading safetensors length: {e}"))
@@ -248,113 +260,134 @@ impl MovieRollDit {
             )));
         }
 
-        let adaln_basis = if st.contains("adaln_basis") {
-            let (shape, basis) = st.read_f32("adaln_basis")?;
-            if shape.len() != 2 {
-                return Err(MovieRollError::Weight(format!(
-                    "expected 2D adaln_basis, got {shape:?}"
-                )));
-            }
-            let rank = shape.first().copied().unwrap_or(0);
-            let hidden = shape.get(1).copied().unwrap_or(0);
-            if rank == 0 || hidden != arch.hidden_size {
-                return Err(MovieRollError::Weight(format!(
-                    "invalid adaln_basis shape {shape:?}: expected [rank >= 1, {}]",
-                    arch.hidden_size
-                )));
-            }
-            Some(AdaLnBasis {
-                rank,
-                hidden_size: hidden,
-                basis,
-            })
-        } else {
-            None
-        };
-
-        let img_in = PatchEmbed1x1x1 {
-            in_channels: arch.in_channels,
-            proj: load_patch_embed_linear(
-                st,
-                "img_in.proj",
-                arch.hidden_size,
-                arch.patch_embed_in_channels(),
-            )?,
-        };
-        let time_in = load_timestep_embedder(st, "time_in", arch.hidden_size)?;
-        let txt_in = load_token_refiner(st, &arch)?;
-        let byt5_in = load_optional_byt5_mapper(st, arch.hidden_size)?;
-        let cond_type_emb = load_cond_type_emb(st, arch.hidden_size)?;
-
-        let mod_in_dim = adaln_basis.as_ref().map_or(arch.hidden_size, |b| b.rank);
-        let h = arch.hidden_size;
-        let d = arch.head_dim();
-        let mlp_h = h * arch.mlp_width_ratio;
+        let header = load_dit_header_modules(st, &arch)?;
+        let mod_in_dim = header
+            .adaln_basis
+            .as_ref()
+            .map_or(arch.hidden_size, |b| b.rank);
 
         let mut double_blocks = Vec::with_capacity(arch.mm_double_blocks_depth);
         for idx in 0..arch.mm_double_blocks_depth {
-            let p = format!("double_blocks.{idx}");
-            let img_mod =
-                load_linear(st, &format!("{p}.img_mod.linear"), 6 * h, mod_in_dim, false)?;
-            let img_attn_qkv = load_qkv_linear(st, &format!("{p}.img_attn"), h, true)?;
-            let img_attn_q_norm = load_vec_or_ones(st, &format!("{p}.img_attn_q_norm.weight"), d)?;
-            let img_attn_k_norm = load_vec_or_ones(st, &format!("{p}.img_attn_k_norm.weight"), d)?;
-            let img_attn_proj = load_linear(st, &format!("{p}.img_attn_proj"), h, h, true)?;
-            let img_mlp = FeedForwardMlp {
-                fc1: load_linear(st, &format!("{p}.img_mlp.fc1"), mlp_h, h, true)?,
-                fc2: load_linear(st, &format!("{p}.img_mlp.fc2"), h, mlp_h, true)?,
-            };
-
-            let txt_mod =
-                load_linear(st, &format!("{p}.txt_mod.linear"), 6 * h, mod_in_dim, false)?;
-            let txt_attn_qkv = load_qkv_linear(st, &format!("{p}.txt_attn"), h, true)?;
-            let txt_attn_q_norm = load_vec_or_ones(st, &format!("{p}.txt_attn_q_norm.weight"), d)?;
-            let txt_attn_k_norm = load_vec_or_ones(st, &format!("{p}.txt_attn_k_norm.weight"), d)?;
-            let txt_attn_proj = load_linear(st, &format!("{p}.txt_attn_proj"), h, h, true)?;
-            let txt_mlp = FeedForwardMlp {
-                fc1: load_linear(st, &format!("{p}.txt_mlp.fc1"), mlp_h, h, true)?,
-                fc2: load_linear(st, &format!("{p}.txt_mlp.fc2"), h, mlp_h, true)?,
-            };
-
-            double_blocks.push(MMDoubleStreamBlock {
-                hidden_size: h,
-                heads_num: arch.heads_num,
-                head_dim: d,
-                img_mod,
-                img_attn_qkv,
-                img_attn_q_norm,
-                img_attn_k_norm,
-                img_attn_proj,
-                img_mlp,
-                txt_mod,
-                txt_attn_qkv,
-                txt_attn_q_norm,
-                txt_attn_k_norm,
-                txt_attn_proj,
-                txt_mlp,
-            });
+            double_blocks.push(load_single_double_block(st, &arch, idx, mod_in_dim)?);
         }
-
-        let final_layer = FinalLayer {
-            hidden_size: h,
-            out_channels: arch.out_channels,
-            adaln_mod: load_linear(st, "final_layer.adaLN_modulation.1", 2 * h, h, false)?,
-            linear: load_linear(st, "final_layer.linear", arch.out_channels, h, false)?,
-        };
 
         Ok(Self {
             arch,
             full_history_block_num,
-            adaln_basis,
-            img_in,
-            time_in,
-            txt_in,
-            byt5_in,
-            cond_type_emb,
+            adaln_basis: header.adaln_basis,
+            img_in: header.img_in,
+            time_in: header.time_in,
+            txt_in: header.txt_in,
+            byt5_in: header.byt5_in,
+            cond_type_emb: header.cond_type_emb,
             double_blocks,
-            final_layer,
+            final_layer: header.final_layer,
         })
     }
+}
+
+pub(crate) fn load_dit_header_modules<R: Read + Seek>(
+    st: &mut StreamingSafetensors<R>,
+    arch: &MovieRollArchConfig,
+) -> Result<DitHeaderModules> {
+    let adaln_basis = if st.contains("adaln_basis") {
+        let (shape, basis) = st.read_f32("adaln_basis")?;
+        if shape.len() != 2 {
+            return Err(MovieRollError::Weight(format!(
+                "expected 2D adaln_basis, got {shape:?}"
+            )));
+        }
+        let rank = shape.first().copied().unwrap_or(0);
+        let hidden = shape.get(1).copied().unwrap_or(0);
+        if rank == 0 || hidden != arch.hidden_size {
+            return Err(MovieRollError::Weight(format!(
+                "invalid adaln_basis shape {shape:?}: expected [rank >= 1, {}]",
+                arch.hidden_size
+            )));
+        }
+        Some(AdaLnBasis {
+            rank,
+            hidden_size: hidden,
+            basis,
+        })
+    } else {
+        None
+    };
+
+    let h = arch.hidden_size;
+    let img_in = PatchEmbed1x1x1 {
+        in_channels: arch.in_channels,
+        proj: load_patch_embed_linear(st, "img_in.proj", h, arch.patch_embed_in_channels())?,
+    };
+    let time_in = load_timestep_embedder(st, "time_in", h)?;
+    let txt_in = load_token_refiner(st, arch)?;
+    let byt5_in = load_optional_byt5_mapper(st, h)?;
+    let cond_type_emb = load_cond_type_emb(st, h)?;
+    let final_layer = FinalLayer {
+        hidden_size: h,
+        out_channels: arch.out_channels,
+        adaln_mod: load_linear(st, "final_layer.adaLN_modulation.1", 2 * h, h, false)?,
+        linear: load_linear(st, "final_layer.linear", arch.out_channels, h, false)?,
+    };
+
+    Ok(DitHeaderModules {
+        adaln_basis,
+        img_in,
+        time_in,
+        txt_in,
+        byt5_in,
+        cond_type_emb,
+        final_layer,
+    })
+}
+
+pub(crate) fn load_single_double_block<R: Read + Seek>(
+    st: &mut StreamingSafetensors<R>,
+    arch: &MovieRollArchConfig,
+    idx: usize,
+    mod_in_dim: usize,
+) -> Result<MMDoubleStreamBlock> {
+    let h = arch.hidden_size;
+    let d = arch.head_dim();
+    let mlp_h = h * arch.mlp_width_ratio;
+    let p = format!("double_blocks.{idx}");
+    let img_mod = load_linear(st, &format!("{p}.img_mod.linear"), 6 * h, mod_in_dim, false)?;
+    let img_attn_qkv = load_qkv_linear(st, &format!("{p}.img_attn"), h, true)?;
+    let img_attn_q_norm = load_vec_or_ones(st, &format!("{p}.img_attn_q_norm.weight"), d)?;
+    let img_attn_k_norm = load_vec_or_ones(st, &format!("{p}.img_attn_k_norm.weight"), d)?;
+    let img_attn_proj = load_linear(st, &format!("{p}.img_attn_proj"), h, h, true)?;
+    let img_mlp = FeedForwardMlp {
+        fc1: load_linear(st, &format!("{p}.img_mlp.fc1"), mlp_h, h, true)?,
+        fc2: load_linear(st, &format!("{p}.img_mlp.fc2"), h, mlp_h, true)?,
+    };
+
+    let txt_mod = load_linear(st, &format!("{p}.txt_mod.linear"), 6 * h, mod_in_dim, false)?;
+    let txt_attn_qkv = load_qkv_linear(st, &format!("{p}.txt_attn"), h, true)?;
+    let txt_attn_q_norm = load_vec_or_ones(st, &format!("{p}.txt_attn_q_norm.weight"), d)?;
+    let txt_attn_k_norm = load_vec_or_ones(st, &format!("{p}.txt_attn_k_norm.weight"), d)?;
+    let txt_attn_proj = load_linear(st, &format!("{p}.txt_attn_proj"), h, h, true)?;
+    let txt_mlp = FeedForwardMlp {
+        fc1: load_linear(st, &format!("{p}.txt_mlp.fc1"), mlp_h, h, true)?,
+        fc2: load_linear(st, &format!("{p}.txt_mlp.fc2"), h, mlp_h, true)?,
+    };
+
+    Ok(MMDoubleStreamBlock {
+        hidden_size: h,
+        heads_num: arch.heads_num,
+        head_dim: d,
+        img_mod,
+        img_attn_qkv,
+        img_attn_q_norm,
+        img_attn_k_norm,
+        img_attn_proj,
+        img_mlp,
+        txt_mod,
+        txt_attn_qkv,
+        txt_attn_q_norm,
+        txt_attn_k_norm,
+        txt_attn_proj,
+        txt_mlp,
+    })
 }
 
 fn load_patch_embed_linear<R: Read + Seek>(
@@ -364,7 +397,16 @@ fn load_patch_embed_linear<R: Read + Seek>(
     in_f: usize,
 ) -> Result<MovieRollLinear> {
     let w_key = format!("{prefix}.weight");
-    let (_, w) = st.read_f32(&w_key)?;
+    let (shape, w) = st.read_f32(&w_key)?;
+    let total_elems: usize = shape.iter().product();
+    let expected = out_f
+        .checked_mul(in_f)
+        .ok_or_else(|| MovieRollError::Weight(format!("patch embed shape overflow `{w_key}`")))?;
+    if shape.first().copied() != Some(out_f) || total_elems != expected {
+        return Err(MovieRollError::Weight(format!(
+            "`{w_key}` shape mismatch: got {shape:?}, expected [{out_f}, {in_f}, ...]"
+        )));
+    }
     let b = load_optional_vec(st, &format!("{prefix}.bias"), out_f)?;
     MovieRollLinear::new_dense(out_f, in_f, w, b)
 }
@@ -500,46 +542,72 @@ fn load_qkv_linear<R: Read + Seek>(
         let mut w_q = Vec::with_capacity(3 * hidden * hidden);
         let mut s_all = Vec::with_capacity(3 * hidden);
         let mut b_all = Vec::new();
-        let mut has_bias = false;
+        let mut bias_count = 0usize;
         for suffix in ["q", "k", "v"] {
             let w_key = format!("{prefix}_{suffix}.weight");
             let s_key = format!("{prefix}_{suffix}.weight_scale");
-            let (dt, _, raw) = st.read_raw(&w_key)?;
+            let (dt, shape, raw) = st.read_raw(&w_key)?;
             if dt != "I8" {
                 return Err(MovieRollError::Weight(format!(
                     "mixed dtype in `{w_key}`: expected I8, got {dt}"
                 )));
             }
+            if shape != [hidden, hidden] {
+                return Err(MovieRollError::Weight(format!(
+                    "`{w_key}` shape mismatch: got {shape:?}, expected [{hidden}, {hidden}]"
+                )));
+            }
             w_q.extend(raw.into_iter().map(|b| b as i8));
             let (_, scales) = st.read_f32(&s_key)?;
+            if scales.len() != hidden {
+                return Err(MovieRollError::Weight(format!(
+                    "`{s_key}` length mismatch: got {}, expected {hidden}",
+                    scales.len()
+                )));
+            }
             s_all.extend_from_slice(&scales);
             if let Some(b) = load_optional_vec(st, &format!("{prefix}_{suffix}.bias"), hidden)? {
-                has_bias = true;
+                bias_count += 1;
                 b_all.extend_from_slice(&b);
             }
+        }
+        if bias_count != 0 && bias_count != 3 {
+            return Err(MovieRollError::Weight(format!(
+                "inconsistent Q/K/V bias presence under `{prefix}` ({bias_count}/3 present)"
+            )));
         }
         return MovieRollLinear::new_int8(
             3 * hidden,
             hidden,
             w_q,
             s_all,
-            has_bias.then_some(b_all),
+            (bias_count == 3).then_some(b_all),
         );
     }
 
     let mut w = Vec::with_capacity(3 * hidden * hidden);
     let mut b_all = Vec::new();
-    let mut has_bias = false;
+    let mut bias_count = 0usize;
     for suffix in ["q", "k", "v"] {
         let w_key = format!("{prefix}_{suffix}.weight");
-        let (_, part) = st.read_f32(&w_key)?;
+        let (shape, part) = st.read_f32(&w_key)?;
+        if shape != [hidden, hidden] {
+            return Err(MovieRollError::Weight(format!(
+                "`{w_key}` shape mismatch: got {shape:?}, expected [{hidden}, {hidden}]"
+            )));
+        }
         w.extend_from_slice(&part);
         if let Some(b) = load_optional_vec(st, &format!("{prefix}_{suffix}.bias"), hidden)? {
-            has_bias = true;
+            bias_count += 1;
             b_all.extend_from_slice(&b);
         }
     }
-    MovieRollLinear::new_dense(3 * hidden, hidden, w, has_bias.then_some(b_all))
+    if bias_count != 0 && bias_count != 3 {
+        return Err(MovieRollError::Weight(format!(
+            "inconsistent Q/K/V bias presence under `{prefix}` ({bias_count}/3 present)"
+        )));
+    }
+    MovieRollLinear::new_dense(3 * hidden, hidden, w, (bias_count == 3).then_some(b_all))
 }
 
 fn load_linear<R: Read + Seek>(

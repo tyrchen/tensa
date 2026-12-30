@@ -4,14 +4,109 @@
 //! `[full_history_block_num, depth)` sink-recent) and atomic dual-group KV recomputation.
 
 pub mod block;
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+pub mod gpu_block;
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+pub mod gpu_dit;
 pub mod refiner;
 pub mod weights;
 
 pub use block::{FeedForwardMlp, MMDoubleStreamBlock, prepare_modulation_vec};
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+pub use gpu_block::GpuKvChunk;
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+pub use gpu_dit::GpuMovieRollDit;
 pub use refiner::{
     ByT5Mapper, FinalLayer, PatchEmbed1x1x1, SingleTokenRefiner, TimestepEmbedder,
     TokenRefinerBlock,
 };
+
+/// Polymorphic HieraKV cache backing either CPU [`MovieRollDit`] or GPU `GpuMovieRollDit`.
+#[derive(Debug)]
+pub enum MovieRollKvState {
+    /// Host `f32` KV cache used by the CPU reference engine.
+    Cpu(HieraKvCache<KvChunk>),
+    /// Device `BF16` KV cache used by `GpuMovieRollDit`.
+    #[cfg(any(target_os = "macos", feature = "cuda"))]
+    Gpu(HieraKvCache<GpuKvChunk>),
+}
+
+impl MovieRollKvState {
+    /// Returns `true` when the full-history layer group reached `kv_recompute_threshold`.
+    #[must_use]
+    pub fn should_recompute_on_threshold(&self) -> bool {
+        match self {
+            Self::Cpu(c) => c.should_recompute_on_threshold(),
+            #[cfg(any(target_os = "macos", feature = "cuda"))]
+            Self::Gpu(c) => c.should_recompute_on_threshold(),
+        }
+    }
+}
+
+/// Polymorphic DiT execution engine implemented by CPU [`MovieRollDit`] and GPU
+/// [`GpuMovieRollDit`].
+pub trait MovieRollDitEngine: std::fmt::Debug + Send + Sync {
+    /// Architectural hyperparameters.
+    fn arch(&self) -> &MovieRollArchConfig;
+
+    /// Total number of `MMDoubleStreamBlock`s (`54` in released checkpoints).
+    fn num_blocks(&self) -> usize;
+
+    /// Number of shallow full-history blocks (`6` in released checkpoints).
+    fn full_history_block_num(&self) -> usize;
+
+    /// Whether this DiT checkpoint includes the optional ByT5 glyph mapper (`byt5_in`).
+    fn has_byt5(&self) -> bool;
+
+    /// Allocates a fresh HieraKV cache matching this engine's storage tier.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError`] on invalid cache geometry.
+    fn new_kv_state(&self, recompute_threshold: usize) -> Result<MovieRollKvState>;
+
+    /// Read-only denoising forward over the active rolling window.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError`] on shape, RoPE, or GPU execution error.
+    #[allow(clippy::too_many_arguments)]
+    fn denoise_window(
+        &self,
+        window_latents: &[f32],
+        window_frames: usize,
+        frame_timesteps: &[f32],
+        text_cond: &TextCondition<'_>,
+        rope_table: &CompactRopeTable,
+        kv_state: &MovieRollKvState,
+        policy: AttentionPolicy,
+        event_transition: bool,
+    ) -> Result<Vec<f32>>;
+
+    /// `t = 0` clean-chunk KV encoding pass.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError`] on shape, RoPE, or GPU execution error.
+    fn encode_clean_chunk_to_kv(
+        &self,
+        clean_chunk_latents: &[f32],
+        chunk_frames: usize,
+        rope_table: &CompactRopeTable,
+        kv_state: &mut MovieRollKvState,
+    ) -> Result<()>;
+
+    /// `t = 0` atomic dual-group KV recomputation pass (FBCA).
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError`] on shape, RoPE, or GPU execution error.
+    fn recompute_kv_cache(
+        &self,
+        selected_chunks: &[(&[f32], usize)],
+        rope_table: &CompactRopeTable,
+        kv_state: &mut MovieRollKvState,
+    ) -> Result<()>;
+
+    /// Releases reusable device scratch buffers between rollouts (default no-op).
+    fn clear_scratch(&self) {}
+}
 
 use crate::{
     backend::{AttentionPolicy, KvChunk, MovieRollLinear, silu},
@@ -516,7 +611,97 @@ impl MovieRollDit {
     }
 }
 
-fn add_cond_type_emb(tokens: &mut [f32], emb: &[f32], count: usize, hidden: usize) {
+impl MovieRollDitEngine for MovieRollDit {
+    fn arch(&self) -> &MovieRollArchConfig {
+        &self.arch
+    }
+
+    fn num_blocks(&self) -> usize {
+        self.double_blocks.len()
+    }
+
+    fn full_history_block_num(&self) -> usize {
+        self.full_history_block_num
+    }
+
+    fn has_byt5(&self) -> bool {
+        self.byt5_in.is_some()
+    }
+
+    fn new_kv_state(&self, recompute_threshold: usize) -> Result<MovieRollKvState> {
+        Ok(MovieRollKvState::Cpu(HieraKvCache::new(
+            self.double_blocks.len(),
+            self.full_history_block_num,
+            recompute_threshold,
+        )?))
+    }
+
+    fn denoise_window(
+        &self,
+        window_latents: &[f32],
+        window_frames: usize,
+        frame_timesteps: &[f32],
+        text_cond: &TextCondition<'_>,
+        rope_table: &CompactRopeTable,
+        kv_state: &MovieRollKvState,
+        policy: AttentionPolicy,
+        event_transition: bool,
+    ) -> Result<Vec<f32>> {
+        let MovieRollKvState::Cpu(kv_cache) = kv_state else {
+            return Err(MovieRollError::Invariant(
+                "CPU MovieRollDit requires MovieRollKvState::Cpu".to_owned(),
+            ));
+        };
+        Self::denoise_window(
+            self,
+            window_latents,
+            window_frames,
+            frame_timesteps,
+            text_cond,
+            rope_table,
+            kv_cache,
+            policy,
+            event_transition,
+        )
+    }
+
+    fn encode_clean_chunk_to_kv(
+        &self,
+        clean_chunk_latents: &[f32],
+        chunk_frames: usize,
+        rope_table: &CompactRopeTable,
+        kv_state: &mut MovieRollKvState,
+    ) -> Result<()> {
+        let MovieRollKvState::Cpu(kv_cache) = kv_state else {
+            return Err(MovieRollError::Invariant(
+                "CPU MovieRollDit requires MovieRollKvState::Cpu".to_owned(),
+            ));
+        };
+        Self::encode_clean_chunk_to_kv(
+            self,
+            clean_chunk_latents,
+            chunk_frames,
+            rope_table,
+            kv_cache,
+        )
+    }
+
+    fn recompute_kv_cache(
+        &self,
+        selected_chunks: &[(&[f32], usize)],
+        rope_table: &CompactRopeTable,
+        kv_state: &mut MovieRollKvState,
+    ) -> Result<()> {
+        let MovieRollKvState::Cpu(kv_cache) = kv_state else {
+            return Err(MovieRollError::Invariant(
+                "CPU MovieRollDit requires MovieRollKvState::Cpu".to_owned(),
+            ));
+        };
+        Self::recompute_kv_cache(self, selected_chunks, rope_table, kv_cache)
+    }
+}
+
+pub(crate) fn add_cond_type_emb(tokens: &mut [f32], emb: &[f32], count: usize, hidden: usize) {
     for t in 0..count {
         if let Some(row) = tokens.get_mut(t * hidden..(t + 1) * hidden) {
             for (dst, &e) in row.iter_mut().zip(emb.iter()) {

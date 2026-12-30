@@ -1,0 +1,469 @@
+//! Extended GPU kernel dispatchers and `SafetensorsRepo` BF16 weight upload helpers for
+//! `Qwen2.5-VL-7B`, `ByT5-small`, `AutoencoderKLConv3D`, and `GpuMovieRollDit`.
+#![forbid(unsafe_code)]
+
+use tensa_core::SafetensorsRepo;
+
+use crate::{
+    core::error::{MovieRollError, Result},
+    gpu::{BufferSlice, GpuLinear, MovieRollGpu, ScopedBatch, SharedBuffer},
+};
+
+impl MovieRollGpu {
+    /// Streams a tensor from `repo` (`BF16`, `F16`, or `F32`) directly into a GPU `BF16` buffer.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError`] if the tensor is missing or cannot be converted/uploaded.
+    pub fn load_bf16_tensor(&self, repo: &SafetensorsRepo, name: &str) -> Result<SharedBuffer> {
+        let inner = repo.load_bf16_converting(self.rt.backend(), name)?;
+        Ok(SharedBuffer::from_inner(inner))
+    }
+
+    /// Streams a dense linear layer (`{prefix}.weight` + optional `{prefix}.bias`) from `repo`
+    /// into a BF16 [`GpuLinear`] on device, validating dimensions `[out_features, in_features]`.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError`] on missing weight, shape mismatch, or GPU allocation failure.
+    pub fn load_gpu_linear_from_repo(
+        &self,
+        repo: &SafetensorsRepo,
+        prefix: &str,
+        out_features: usize,
+        in_features: usize,
+        require_bias: bool,
+    ) -> Result<GpuLinear> {
+        let w_key = format!("{prefix}.weight");
+        let meta = repo
+            .meta(&w_key)
+            .ok_or_else(|| MovieRollError::Weight(format!("missing tensor `{w_key}`")))?;
+        let total_elems: usize = meta.shape.iter().product();
+        let expected = out_features
+            .checked_mul(in_features)
+            .ok_or_else(|| MovieRollError::Weight(format!("shape overflow for `{w_key}`")))?;
+        if total_elems != expected {
+            return Err(MovieRollError::Weight(format!(
+                "tensor `{w_key}` shape {:?} ({total_elems} elems) != [{out_features}, \
+                 {in_features}]",
+                meta.shape
+            )));
+        }
+        let w_buf = self.load_bf16_tensor(repo, &w_key)?;
+        let b_key = format!("{prefix}.bias");
+        let bias = if repo.contains(&b_key) {
+            let b_meta = repo
+                .meta(&b_key)
+                .ok_or_else(|| MovieRollError::Weight(format!("missing bias meta `{b_key}`")))?;
+            let b_elems: usize = b_meta.shape.iter().product();
+            if b_elems != out_features {
+                return Err(MovieRollError::Weight(format!(
+                    "bias `{b_key}` shape {:?} ({b_elems} elems) != [{out_features}]",
+                    b_meta.shape
+                )));
+            }
+            Some(self.load_bf16_tensor(repo, &b_key)?)
+        } else if require_bias {
+            return Err(MovieRollError::Weight(format!("missing bias `{b_key}`")));
+        } else {
+            None
+        };
+        Ok(GpuLinear {
+            out_features,
+            in_features,
+            storage: crate::gpu::GpuWeightStorage::Bf16(w_buf),
+            bias,
+        })
+    }
+
+    /// Dispatches BF16 token embedding lookup via `SharedBf16Ops`.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError::Backend`] on dispatch error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn embed_lookup_bf16(
+        &self,
+        batch: &ScopedBatch,
+        ids: BufferSlice<'_>,
+        weight: &SharedBuffer,
+        out: BufferSlice<'_>,
+        seq_len: usize,
+        embed_dim: usize,
+        vocab_size: usize,
+    ) -> Result<()> {
+        self.ops
+            .embed_lookup_bf16(batch, ids, weight, out, seq_len, embed_dim, vocab_size, 1.0)?;
+        Ok(())
+    }
+
+    /// Dispatches per-row BF16 RMSNorm via `SharedBf16Ops`.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError::Backend`] on dispatch error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_bf16(
+        &self,
+        batch: &ScopedBatch,
+        x: BufferSlice<'_>,
+        weight: &SharedBuffer,
+        y: BufferSlice<'_>,
+        rows: usize,
+        d_dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        self.ops
+            .rmsnorm_bf16(batch, x, weight, y, rows, d_dim, eps)?;
+        Ok(())
+    }
+
+    /// Dispatches elementwise SwiGLU `out = silu(gate) * up` via `SharedBf16Ops`.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError::Backend`] on dispatch error.
+    pub fn swiglu_bf16(
+        &self,
+        batch: &ScopedBatch,
+        gate: BufferSlice<'_>,
+        up: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        count: usize,
+    ) -> Result<()> {
+        self.ops.swiglu_bf16(batch, gate, up, out, count)?;
+        Ok(())
+    }
+
+    /// Dispatches elementwise `out = silu(x)` via `SharedBf16Ops`.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError::Backend`] on dispatch error.
+    pub fn silu_bf16(
+        &self,
+        batch: &ScopedBatch,
+        x: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        count: usize,
+    ) -> Result<()> {
+        self.ops.silu_bf16(batch, x, out, count)?;
+        Ok(())
+    }
+
+    /// Dispatches online-softmax multi-head SDPA with additive `[heads, q_len, k_len]` f32 bias.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError`] on dimension overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sdpa_bias_bf16(
+        &self,
+        batch: &ScopedBatch,
+        q: BufferSlice<'_>,
+        k: BufferSlice<'_>,
+        v: BufferSlice<'_>,
+        bias_f32: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        q_len: usize,
+        k_len: usize,
+        heads_num: usize,
+        head_dim: usize,
+        scale: f32,
+    ) -> Result<()> {
+        if q_len == 0 || k_len == 0 {
+            return Ok(());
+        }
+        if head_dim == 0 || head_dim > 128 {
+            return Err(MovieRollError::InvalidConfig(format!(
+                "mr_sdpa_bias_bf16 requires head_dim in 1..=128, got {head_dim}"
+            )));
+        }
+        let ql = u32::try_from(q_len)
+            .map_err(|_| MovieRollError::Invariant("q_len overflows u32".to_owned()))?;
+        let kl = u32::try_from(k_len)
+            .map_err(|_| MovieRollError::Invariant("k_len overflows u32".to_owned()))?;
+        let h_u = u32::try_from(heads_num)
+            .map_err(|_| MovieRollError::Invariant("heads_num overflows u32".to_owned()))?;
+        let d_u = u32::try_from(head_dim)
+            .map_err(|_| MovieRollError::Invariant("head_dim overflows u32".to_owned()))?;
+        batch.set_pipeline(&self.sdpa_bias_bf16);
+        batch.set_slice(0, q);
+        batch.set_slice(1, k);
+        batch.set_slice(2, v);
+        batch.set_slice(3, bias_f32);
+        batch.set_slice(4, out);
+        batch.set_bytes(5, &ql);
+        batch.set_bytes(6, &kl);
+        batch.set_bytes(7, &h_u);
+        batch.set_bytes(8, &d_u);
+        batch.set_bytes(9, &scale);
+        batch.dispatch_threadgroups((q_len, heads_num, 1), (128, 1, 1));
+        Ok(())
+    }
+
+    /// Dispatches elementwise GEGLU `out = gelu_tanh(gate) * up` for ByT5 FFN.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError`] on dimension overflow.
+    pub fn geglu_bf16(
+        &self,
+        batch: &ScopedBatch,
+        gate: BufferSlice<'_>,
+        up: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        total: usize,
+    ) -> Result<()> {
+        if total == 0 {
+            return Ok(());
+        }
+        let t_u = u32::try_from(total)
+            .map_err(|_| MovieRollError::Invariant("total overflows u32".to_owned()))?;
+        batch.set_pipeline(&self.geglu_bf16);
+        batch.set_slice(0, gate);
+        batch.set_slice(1, up);
+        batch.set_slice(2, out);
+        batch.set_bytes(3, &t_u);
+        batch.dispatch_threadgroups((total.div_ceil(256), 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// Dispatches elementwise BF16 add `out = a + b`.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError`] on dimension overflow.
+    pub fn add_bf16(
+        &self,
+        batch: &ScopedBatch,
+        a: BufferSlice<'_>,
+        b: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        total: usize,
+    ) -> Result<()> {
+        if total == 0 {
+            return Ok(());
+        }
+        let t_u = u32::try_from(total)
+            .map_err(|_| MovieRollError::Invariant("total overflows u32".to_owned()))?;
+        batch.set_pipeline(&self.add_bf16);
+        batch.set_slice(0, a);
+        batch.set_slice(1, b);
+        batch.set_slice(2, out);
+        batch.set_bytes(3, &t_u);
+        batch.dispatch_threadgroups((total.div_ceil(256), 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// Copies `total` BF16 elements from `src` to `dst` on device.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError`] on dimension overflow.
+    pub fn copy_bf16(
+        &self,
+        batch: &ScopedBatch,
+        src: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        total: usize,
+    ) -> Result<()> {
+        if total == 0 {
+            return Ok(());
+        }
+        let t_u = u32::try_from(total)
+            .map_err(|_| MovieRollError::Invariant("total overflows u32".to_owned()))?;
+        batch.set_pipeline(&self.copy_bf16);
+        batch.set_slice(0, src);
+        batch.set_slice(1, dst);
+        batch.set_bytes(2, &t_u);
+        batch.dispatch_threadgroups((total.div_ceil(256), 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// Dispatches VAE `conv_in` channel-repeat residual add (`conv_out + repeat_interleave(x_in)`).
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError`] on dimension overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vae_repeat_add_bf16(
+        &self,
+        batch: &ScopedBatch,
+        conv_out: BufferSlice<'_>,
+        x_in: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        rows: usize,
+        c_out: usize,
+        c_in: usize,
+    ) -> Result<()> {
+        let total = rows * c_out;
+        if total == 0 {
+            return Ok(());
+        }
+        let tot_u = u32::try_from(total)
+            .map_err(|_| MovieRollError::Invariant("total overflows u32".to_owned()))?;
+        let co_u = u32::try_from(c_out)
+            .map_err(|_| MovieRollError::Invariant("c_out overflows u32".to_owned()))?;
+        let ci_u = u32::try_from(c_in)
+            .map_err(|_| MovieRollError::Invariant("c_in overflows u32".to_owned()))?;
+        batch.set_pipeline(&self.vae_repeat_add_bf16);
+        batch.set_slice(0, conv_out);
+        batch.set_slice(1, x_in);
+        batch.set_slice(2, out);
+        batch.set_bytes(3, &tot_u);
+        batch.set_bytes(4, &co_u);
+        batch.set_bytes(5, &ci_u);
+        batch.dispatch_threadgroups((total.div_ceil(256), 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// Dispatches fused `UpsampleDCAE` unshuffle + residual shortcut.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError`] on dimension overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vae_upsample_dcae_bf16(
+        &self,
+        batch: &ScopedBatch,
+        conv_out: BufferSlice<'_>,
+        x_in: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        t_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_in: usize,
+        c_out: usize,
+        ft: usize,
+        drop_first: usize,
+        add_shortcut: bool,
+    ) -> Result<()> {
+        let t_out = t_in
+            .checked_mul(ft)
+            .and_then(|v| v.checked_sub(drop_first))
+            .ok_or_else(|| {
+                MovieRollError::Invariant(format!(
+                    "invalid UpsampleDCAE frames: t_in={t_in}, ft={ft}, drop_first={drop_first}"
+                ))
+            })?;
+        let total = t_out * (h_in * 2) * (w_in * 2) * c_out;
+        if total == 0 {
+            return Ok(());
+        }
+        let ti = u32::try_from(t_in)
+            .map_err(|_| MovieRollError::Invariant("t_in overflows u32".to_owned()))?;
+        let hi = u32::try_from(h_in)
+            .map_err(|_| MovieRollError::Invariant("h_in overflows u32".to_owned()))?;
+        let wi = u32::try_from(w_in)
+            .map_err(|_| MovieRollError::Invariant("w_in overflows u32".to_owned()))?;
+        let ci = u32::try_from(c_in)
+            .map_err(|_| MovieRollError::Invariant("c_in overflows u32".to_owned()))?;
+        let co = u32::try_from(c_out)
+            .map_err(|_| MovieRollError::Invariant("c_out overflows u32".to_owned()))?;
+        let ft_u = u32::try_from(ft)
+            .map_err(|_| MovieRollError::Invariant("ft overflows u32".to_owned()))?;
+        let df_u = u32::try_from(drop_first)
+            .map_err(|_| MovieRollError::Invariant("drop_first overflows u32".to_owned()))?;
+        let sc_u = u32::from(add_shortcut);
+        batch.set_pipeline(&self.vae_upsample_dcae_bf16);
+        batch.set_slice(0, conv_out);
+        batch.set_slice(1, x_in);
+        batch.set_slice(2, out);
+        batch.set_bytes(3, &ti);
+        batch.set_bytes(4, &hi);
+        batch.set_bytes(5, &wi);
+        batch.set_bytes(6, &ci);
+        batch.set_bytes(7, &co);
+        batch.set_bytes(8, &ft_u);
+        batch.set_bytes(9, &df_u);
+        batch.set_bytes(10, &sc_u);
+        batch.dispatch_threadgroups((total.div_ceil(256), 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// Dispatches fused single-frame `DownsampleDCAE` pixel-unshuffle + residual shortcut for I2V
+    /// anchor encoding (`t_in == 1`).
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError`] on dimension overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vae_downsample_2d_shortcut_bf16(
+        &self,
+        batch: &ScopedBatch,
+        conv_out: BufferSlice<'_>,
+        x_in: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        h_in: usize,
+        w_in: usize,
+        c_in: usize,
+        conv_c: usize,
+        c_out: usize,
+        add_shortcut: bool,
+    ) -> Result<()> {
+        let total = (h_in / 2) * (w_in / 2) * c_out;
+        if total == 0 {
+            return Ok(());
+        }
+        let hi = u32::try_from(h_in)
+            .map_err(|_| MovieRollError::Invariant("h_in overflows u32".to_owned()))?;
+        let wi = u32::try_from(w_in)
+            .map_err(|_| MovieRollError::Invariant("w_in overflows u32".to_owned()))?;
+        let ci = u32::try_from(c_in)
+            .map_err(|_| MovieRollError::Invariant("c_in overflows u32".to_owned()))?;
+        let cc = u32::try_from(conv_c)
+            .map_err(|_| MovieRollError::Invariant("conv_c overflows u32".to_owned()))?;
+        let co = u32::try_from(c_out)
+            .map_err(|_| MovieRollError::Invariant("c_out overflows u32".to_owned()))?;
+        let sc = u32::from(add_shortcut);
+        batch.set_pipeline(&self.vae_downsample_2d_shortcut_bf16);
+        batch.set_slice(0, conv_out);
+        batch.set_slice(1, x_in);
+        batch.set_slice(2, out);
+        batch.set_bytes(3, &hi);
+        batch.set_bytes(4, &wi);
+        batch.set_bytes(5, &ci);
+        batch.set_bytes(6, &cc);
+        batch.set_bytes(7, &co);
+        batch.set_bytes(8, &sc);
+        batch.dispatch_threadgroups((total.div_ceil(256), 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// Dispatches causal 3D attention over `[t_q * hw, c_dim]` attending to `[t_k * hw, c_dim]`.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError`] on dimension overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vae_causal_attn_bf16(
+        &self,
+        batch: &ScopedBatch,
+        q: BufferSlice<'_>,
+        k: BufferSlice<'_>,
+        v: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        t_q: usize,
+        t_k: usize,
+        hw: usize,
+        c_dim: usize,
+    ) -> Result<()> {
+        let q_rows = t_q * hw;
+        if q_rows == 0 || t_k == 0 || c_dim == 0 {
+            return Ok(());
+        }
+        if c_dim > 1024 {
+            return Err(MovieRollError::InvalidConfig(format!(
+                "mr_vae_causal_attn_bf16 requires c_dim in 1..=1024, got {c_dim}"
+            )));
+        }
+        let tq_u = u32::try_from(t_q)
+            .map_err(|_| MovieRollError::Invariant("t_q overflows u32".to_owned()))?;
+        let tk_u = u32::try_from(t_k)
+            .map_err(|_| MovieRollError::Invariant("t_k overflows u32".to_owned()))?;
+        let hw_u = u32::try_from(hw)
+            .map_err(|_| MovieRollError::Invariant("hw overflows u32".to_owned()))?;
+        let c_u = u32::try_from(c_dim)
+            .map_err(|_| MovieRollError::Invariant("c_dim overflows u32".to_owned()))?;
+        let scale = 1.0_f32 / (c_dim as f32).sqrt();
+        batch.set_pipeline(&self.vae_causal_attn_bf16);
+        batch.set_slice(0, q);
+        batch.set_slice(1, k);
+        batch.set_slice(2, v);
+        batch.set_slice(3, out);
+        batch.set_bytes(4, &tq_u);
+        batch.set_bytes(5, &tk_u);
+        batch.set_bytes(6, &hw_u);
+        batch.set_bytes(7, &c_u);
+        batch.set_bytes(8, &scale);
+        batch.dispatch_threadgroups((q_rows, 1, 1), (256, 1, 1));
+        Ok(())
+    }
+}

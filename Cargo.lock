@@ -8580,7 +8580,12 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-metal-build",
+ "tensa-ops",
  "thiserror 2.0.21",
+ "tokenizers 0.23.2",
  "tracing",
 ]
 

@@ -1,8 +1,24 @@
 //! Dual text conditioning (`Qwen2.5-VL-7B` language model + lazy `ByT5-small` glyph encoder),
 //! upstream prompt templates, and bounded Blake3 `PromptEmbedLruCache` (`clade:DES-578` §5).
 
-use std::collections::VecDeque;
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+pub mod byt5;
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+pub mod qwen_vl;
 
+use std::collections::VecDeque;
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+use std::sync::Mutex;
+
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+pub use byt5::{
+    BYT5_EOS_TOKEN_ID, BYT5_MAX_LEN, ByT5Config, LazyByT5GlyphEncoder, encode_byt5_bytes,
+};
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+pub use qwen_vl::{DEFAULT_QWEN_HIDDEN_STATE_SKIP, Qwen25VlConfig, Qwen25VlTextEncoder};
+
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+use crate::core::error::MovieRollError;
 use crate::{
     core::{chunking::extract_glyph_texts, error::Result},
     dit::TextCondition,
@@ -143,6 +159,98 @@ pub trait TextConditioner: std::fmt::Debug + Send + Sync {
     /// # Errors
     /// Returns [`crate::MovieRollError`] on tokenization or encoder failure.
     fn encode_prompt(&self, prompt: &str, max_len: usize) -> Result<EncodedPrompt>;
+
+    /// Releases resident encoder weights from VRAM when staged text-encoder release is active
+    /// (`vram_plan.stage_text_encoder_release`). Default is a no-op.
+    fn evict_weights(&self) {}
+
+    /// Clears any internal prompt-embedding cache owned by this conditioner.
+    fn clear_cache(&self) {}
+}
+
+/// Production dual text encoder combining [`Qwen25VlTextEncoder`], optional lazy
+/// [`LazyByT5GlyphEncoder`], and bounded Blake3 [`PromptEmbedLruCache`].
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+#[derive(Debug)]
+pub struct DualTextEncoder {
+    qwen: Qwen25VlTextEncoder,
+    byt5: Option<LazyByT5GlyphEncoder>,
+    cache: Mutex<PromptEmbedLruCache>,
+}
+
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+impl DualTextEncoder {
+    /// Wraps a `Qwen2.5-VL` encoder and optional lazy `ByT5` glyph encoder with an LRU cache.
+    #[must_use]
+    pub fn new(
+        qwen: Qwen25VlTextEncoder,
+        byt5: Option<LazyByT5GlyphEncoder>,
+        cache_capacity: usize,
+    ) -> Self {
+        Self {
+            qwen,
+            byt5,
+            cache: Mutex::new(PromptEmbedLruCache::new(cache_capacity)),
+        }
+    }
+
+    /// Borrows the underlying `Qwen2.5-VL` encoder.
+    #[must_use]
+    pub const fn qwen(&self) -> &Qwen25VlTextEncoder {
+        &self.qwen
+    }
+
+    /// Borrows the optional lazy `ByT5` glyph encoder.
+    #[must_use]
+    pub const fn byt5(&self) -> Option<&LazyByT5GlyphEncoder> {
+        self.byt5.as_ref()
+    }
+}
+
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+impl TextConditioner for DualTextEncoder {
+    fn encode_prompt(&self, prompt: &str, max_len: usize) -> Result<EncodedPrompt> {
+        let key = PromptEmbedLruCache::cache_key(prompt, max_len, self.byt5.is_some());
+        if let Ok(mut guard) = self.cache.lock()
+            && let Some(hit) = guard.get(&key)
+        {
+            return Ok(hit);
+        }
+
+        let (llm_states, llm_valid_len) = self.qwen.encode(prompt, max_len)?;
+        let (byt5_states, byt5_valid_len, glyph_quotes) = if let Some(ref byt5) = self.byt5 {
+            byt5.encode_prompt_glyphs(prompt)?
+        } else {
+            (Vec::new(), 0, Vec::new())
+        };
+        let encoded = EncodedPrompt {
+            llm_states,
+            llm_valid_len,
+            llm_hidden_dim: self.qwen.hidden_size(),
+            byt5_states,
+            byt5_valid_len,
+            glyph_quotes,
+        };
+        let mut guard = self
+            .cache
+            .lock()
+            .map_err(|_| MovieRollError::Invariant("PromptEmbedLruCache poisoned".to_owned()))?;
+        guard.insert(key, encoded.clone());
+        Ok(encoded)
+    }
+
+    fn evict_weights(&self) {
+        self.qwen.evict();
+        if let Some(ref byt5) = self.byt5 {
+            byt5.evict();
+        }
+    }
+
+    fn clear_cache(&self) {
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.clear();
+        }
+    }
 }
 
 /// Deterministic lightweight text encoder for synthetic E2E tests and offline pipeline
@@ -256,5 +364,276 @@ mod tests {
         assert_eq!(cache.len(), 2);
         assert!(cache.get(&k2).is_none());
         assert!(cache.get(&k1).is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn test_gpu_qwen25_vl_and_lazy_byt5_encoders_with_eviction() {
+        use std::sync::Arc;
+
+        use half::bf16;
+        use safetensors::{Dtype, tensor::TensorView};
+
+        use crate::gpu::{ActiveBackend, MovieRollGpu};
+
+        let Ok(ctx) = ActiveBackend::new() else {
+            return;
+        };
+        let gpu =
+            Arc::new(MovieRollGpu::from_shared(Arc::new(ctx)).unwrap_or_else(|_| unreachable!()));
+        let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+
+        // Helper to serialize BF16 tensors to safetensors file.
+        let write_st = |path: &std::path::Path, specs: Vec<(&str, Vec<usize>, f32)>| {
+            let mut owned: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::with_capacity(specs.len());
+            for (name, shape, seed) in specs {
+                let n: usize = shape.iter().product();
+                let mut bytes = Vec::with_capacity(n * 2);
+                for i in 0..n {
+                    let v = seed * (((i % 11) as f32 - 5.0) * 0.04 + 0.02);
+                    bytes.extend_from_slice(&bf16::from_f32(v).to_bits().to_le_bytes());
+                }
+                owned.push((name.to_owned(), shape, bytes));
+            }
+            let views: Vec<(&str, TensorView<'_>)> = owned
+                .iter()
+                .map(|(n, s, b)| {
+                    (
+                        n.as_str(),
+                        TensorView::new(Dtype::BF16, s.clone(), b)
+                            .unwrap_or_else(|_| unreachable!()),
+                    )
+                })
+                .collect();
+            let blob = safetensors::serialize(views, None).unwrap_or_else(|_| unreachable!());
+            std::fs::write(path, blob).unwrap_or_else(|_| unreachable!());
+        };
+
+        // 1. Build miniature 2-layer Qwen2.5-VL checkpoint (`hidden=32, inter=64, qh=2, kvh=1`).
+        let qwen_dir = dir.path().join("qwen");
+        std::fs::create_dir_all(&qwen_dir).unwrap_or_else(|_| unreachable!());
+        std::fs::write(
+            qwen_dir.join("config.json"),
+            r#"{"text_config":{"hidden_size":32,"intermediate_size":64,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"vocab_size":64,"rms_norm_eps":1e-6,"rope_theta":1000000.0}}"#,
+        )
+        .unwrap_or_else(|_| unreachable!());
+
+        std::fs::write(
+            qwen_dir.join("tokenizer.json"),
+            r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"<unk>":0,"You":1,"are":2,"a":3,"helpful":4,"fox":5,"runs":6,"SIGN":7,"cat":8},"unk_token":"<unk>"}}"#,
+        )
+        .unwrap_or_else(|_| unreachable!());
+
+        let mut q_specs = vec![
+            (
+                "model.language_model.embed_tokens.weight",
+                vec![64, 32],
+                1.0,
+            ),
+            ("model.language_model.norm.weight", vec![32], 1.0),
+        ];
+        for i in 0..2 {
+            let s = (i + 1) as f32 * 0.5;
+            q_specs.extend([
+                (
+                    Box::leak(
+                        format!("model.language_model.layers.{i}.input_layernorm.weight")
+                            .into_boxed_str(),
+                    ) as &str,
+                    vec![32],
+                    1.0,
+                ),
+                (
+                    Box::leak(
+                        format!("model.language_model.layers.{i}.self_attn.q_proj.weight")
+                            .into_boxed_str(),
+                    ),
+                    vec![32, 32],
+                    s,
+                ),
+                (
+                    Box::leak(
+                        format!("model.language_model.layers.{i}.self_attn.q_proj.bias")
+                            .into_boxed_str(),
+                    ),
+                    vec![32],
+                    0.1,
+                ),
+                (
+                    Box::leak(
+                        format!("model.language_model.layers.{i}.self_attn.k_proj.weight")
+                            .into_boxed_str(),
+                    ),
+                    vec![16, 32],
+                    s,
+                ),
+                (
+                    Box::leak(
+                        format!("model.language_model.layers.{i}.self_attn.k_proj.bias")
+                            .into_boxed_str(),
+                    ),
+                    vec![16],
+                    0.1,
+                ),
+                (
+                    Box::leak(
+                        format!("model.language_model.layers.{i}.self_attn.v_proj.weight")
+                            .into_boxed_str(),
+                    ),
+                    vec![16, 32],
+                    s,
+                ),
+                (
+                    Box::leak(
+                        format!("model.language_model.layers.{i}.self_attn.v_proj.bias")
+                            .into_boxed_str(),
+                    ),
+                    vec![16],
+                    0.1,
+                ),
+                (
+                    Box::leak(
+                        format!("model.language_model.layers.{i}.self_attn.o_proj.weight")
+                            .into_boxed_str(),
+                    ),
+                    vec![32, 32],
+                    s,
+                ),
+                (
+                    Box::leak(
+                        format!("model.language_model.layers.{i}.post_attention_layernorm.weight")
+                            .into_boxed_str(),
+                    ),
+                    vec![32],
+                    1.0,
+                ),
+                (
+                    Box::leak(
+                        format!("model.language_model.layers.{i}.mlp.gate_proj.weight")
+                            .into_boxed_str(),
+                    ),
+                    vec![64, 32],
+                    s,
+                ),
+                (
+                    Box::leak(
+                        format!("model.language_model.layers.{i}.mlp.up_proj.weight")
+                            .into_boxed_str(),
+                    ),
+                    vec![64, 32],
+                    s,
+                ),
+                (
+                    Box::leak(
+                        format!("model.language_model.layers.{i}.mlp.down_proj.weight")
+                            .into_boxed_str(),
+                    ),
+                    vec![32, 64],
+                    s,
+                ),
+            ]);
+        }
+        write_st(&qwen_dir.join("model.safetensors"), q_specs);
+
+        // 2. Build miniature 1-layer ByT5 checkpoint (`d_model=32, d_ff=64, heads=2, d_kv=16`).
+        let byt5_dir = dir.path().join("byt5");
+        std::fs::create_dir_all(&byt5_dir).unwrap_or_else(|_| unreachable!());
+        std::fs::write(
+            byt5_dir.join("config.json"),
+            r#"{"d_model":32,"d_ff":64,"d_kv":16,"num_heads":2,"num_layers":1,"relative_attention_num_buckets":32,"relative_attention_max_distance":128,"layer_norm_epsilon":1e-6,"vocab_size":384}"#,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        write_st(
+            &byt5_dir.join("model.safetensors"),
+            vec![
+                ("shared.weight", vec![384, 32], 1.0),
+                ("encoder.block.0.layer.0.layer_norm.weight", vec![32], 1.0),
+                (
+                    "encoder.block.0.layer.0.SelfAttention.q.weight",
+                    vec![32, 32],
+                    0.5,
+                ),
+                (
+                    "encoder.block.0.layer.0.SelfAttention.k.weight",
+                    vec![32, 32],
+                    0.5,
+                ),
+                (
+                    "encoder.block.0.layer.0.SelfAttention.v.weight",
+                    vec![32, 32],
+                    0.5,
+                ),
+                (
+                    "encoder.block.0.layer.0.SelfAttention.o.weight",
+                    vec![32, 32],
+                    0.5,
+                ),
+                (
+                    "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight",
+                    vec![32, 2],
+                    0.2,
+                ),
+                ("encoder.block.0.layer.1.layer_norm.weight", vec![32], 1.0),
+                (
+                    "encoder.block.0.layer.1.DenseReluDense.wi_0.weight",
+                    vec![64, 32],
+                    0.5,
+                ),
+                (
+                    "encoder.block.0.layer.1.DenseReluDense.wi_1.weight",
+                    vec![64, 32],
+                    0.5,
+                ),
+                (
+                    "encoder.block.0.layer.1.DenseReluDense.wo.weight",
+                    vec![32, 64],
+                    0.5,
+                ),
+                ("encoder.final_layer_norm.weight", vec![32], 1.0),
+            ],
+        );
+
+        let qwen = Qwen25VlTextEncoder::open(Arc::clone(&gpu), &qwen_dir, 0, true)
+            .unwrap_or_else(|_| unreachable!());
+        let byt5 = LazyByT5GlyphEncoder::new(Arc::clone(&gpu), &byt5_dir, BYT5_MAX_LEN)
+            .unwrap_or_else(|_| unreachable!());
+        let dual = DualTextEncoder::new(qwen, Some(byt5), 4);
+
+        // Prompt without quotes MUST NOT load ByT5!
+        let enc1 = dual
+            .encode_prompt("a fox runs", 64)
+            .unwrap_or_else(|_| unreachable!());
+        assert!(enc1.llm_valid_len >= 1);
+        assert_eq!(enc1.llm_states.len(), enc1.llm_valid_len * 32);
+        assert!(enc1.llm_states.iter().all(|v| v.is_finite()));
+        assert_eq!(enc1.byt5_valid_len, 0);
+        assert!(!dual.byt5().is_some_and(LazyByT5GlyphEncoder::is_loaded));
+
+        // Prompt with quotes lazily loads ByT5 and emits finite glyph states.
+        let enc2 = dual
+            .encode_prompt("a fox runs \"SIGN\"", 64)
+            .unwrap_or_else(|_| unreachable!());
+        assert!(dual.byt5().is_some_and(LazyByT5GlyphEncoder::is_loaded));
+        assert_eq!(enc2.glyph_quotes, vec!["SIGN"]);
+        assert_eq!(enc2.byt5_valid_len, 5); // "SIGN" + EOS
+        assert!(enc2.byt5_states.iter().all(|v| v.is_finite()));
+
+        // Eviction releases GPU weights; cached prompt still hits without reload, new prompt
+        // reloads.
+        dual.evict_weights();
+        assert!(!dual.qwen().is_loaded());
+        assert!(!dual.byt5().is_some_and(LazyByT5GlyphEncoder::is_loaded));
+        let hit = dual
+            .encode_prompt("a fox runs", 64)
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(hit.llm_states, enc1.llm_states);
+        assert!(!dual.qwen().is_loaded());
+
+        let miss = dual
+            .encode_prompt("cat runs", 64)
+            .unwrap_or_else(|_| unreachable!());
+        assert!(dual.qwen().is_loaded());
+        assert!(miss.llm_states.iter().all(|v| v.is_finite()));
     }
 }

@@ -15,6 +15,8 @@
 pub mod backend;
 pub mod core;
 pub mod dit;
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+pub mod gpu;
 pub mod pipeline;
 pub mod text;
 pub mod vae;
@@ -31,17 +33,27 @@ pub use crate::{
         StreamingSchedulerWrapper, TaskMode, VramPlan, VramTier, VramTierPlanner,
         compute_chunk_sizes, compute_event_chunk_spans,
     },
-    dit::{MMDoubleStreamBlock, MovieRollDit, TextCondition},
+    dit::{MMDoubleStreamBlock, MovieRollDit, MovieRollDitEngine, MovieRollKvState, TextCondition},
     pipeline::{
         DecodedChunk, GenerationStats, MovieRollPipeline, MovieRollProgress, MuxMode,
         StreamingMp4Muxer,
     },
     text::{
-        DeterministicTextConditioner, EncodedPrompt, PromptEmbedLruCache, TextConditioner,
-        render_video_prompt_template,
+        DEFAULT_PROMPT_CACHE_CAPACITY, DeterministicTextConditioner, EncodedPrompt,
+        PromptEmbedLruCache, TextConditioner, render_video_prompt_template,
     },
     vae::{
         AttentionTCache, ConvTCache, DecoderStreamState, RgbFrame, StreamingVae,
         SyntheticStreamingVae, VaeConfig,
     },
+};
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+pub use crate::{
+    dit::{GpuKvChunk, GpuMovieRollDit},
+    gpu::{GpuLinear, GpuWeightStorage, MovieRollGpu},
+    text::{
+        BYT5_EOS_TOKEN_ID, BYT5_MAX_LEN, ByT5Config, DEFAULT_QWEN_HIDDEN_STATE_SKIP,
+        DualTextEncoder, LazyByT5GlyphEncoder, Qwen25VlConfig, Qwen25VlTextEncoder,
+    },
+    vae::GpuStreamingCausalVae3d,
 };

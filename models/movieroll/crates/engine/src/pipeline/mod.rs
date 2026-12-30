@@ -16,16 +16,16 @@ use std::{
 pub use muxer::{MuxMode, StreamingMp4Muxer};
 
 use crate::{
-    backend::{AttentionPolicy, KvChunk},
+    backend::AttentionPolicy,
     core::{
         AnnealCfg, ChunkAction, CompactRopeTable, DeterministicRng, DeviceMemorySnapshot,
-        FlowMatchStreamingScheduler, HieraKvCache, MovieRollConfig, MovieRollError,
-        MovieRollRequest, QuantFormat, RecomputeTrigger, Result, RollingQueue, SamplingMode,
+        FlowMatchStreamingScheduler, MovieRollConfig, MovieRollError, MovieRollRequest,
+        QuantFormat, RecomputeTrigger, Result, RollingQueue, SamplingMode,
         StreamingSchedulerWrapper, TaskMode, VramPlan, VramTier, VramTierPlanner,
         apply_context_noise, compute_chunk_sizes, compute_event_chunk_spans,
         select_recompute_chunks,
     },
-    dit::MovieRollDit,
+    dit::{MovieRollDit, MovieRollDitEngine},
     text::{DEFAULT_PROMPT_CACHE_CAPACITY, EncodedPrompt, PromptEmbedLruCache, TextConditioner},
     vae::{RgbFrame, StreamingVae},
 };
@@ -85,7 +85,7 @@ pub struct GenerationStats {
 pub struct MovieRollPipeline {
     config: MovieRollConfig,
     quant_format: QuantFormat,
-    dit: Arc<MovieRollDit>,
+    dit: Arc<dyn MovieRollDitEngine>,
     text_conditioner: Arc<dyn TextConditioner>,
     vae: Arc<dyn StreamingVae>,
     prompt_cache: Mutex<PromptEmbedLruCache>,
@@ -93,12 +93,25 @@ pub struct MovieRollPipeline {
 }
 
 impl MovieRollPipeline {
-    /// Assembles a pipeline from validated components.
+    /// Assembles a pipeline backed by the CPU reference [`MovieRollDit`].
     #[must_use]
     pub fn new(
         config: MovieRollConfig,
         quant_format: QuantFormat,
         dit: Arc<MovieRollDit>,
+        text_conditioner: Arc<dyn TextConditioner>,
+        vae: Arc<dyn StreamingVae>,
+    ) -> Self {
+        Self::from_engine(config, quant_format, dit, text_conditioner, vae)
+    }
+
+    /// Assembles a pipeline backed by any [`MovieRollDitEngine`] (e.g., GPU `GpuMovieRollDit` or
+    /// CPU `MovieRollDit`).
+    #[must_use]
+    pub fn from_engine(
+        config: MovieRollConfig,
+        quant_format: QuantFormat,
+        dit: Arc<dyn MovieRollDitEngine>,
         text_conditioner: Arc<dyn TextConditioner>,
         vae: Arc<dyn StreamingVae>,
     ) -> Self {
@@ -126,11 +139,13 @@ impl MovieRollPipeline {
         &self.config
     }
 
-    /// Evicts cached prompt embeddings to reclaim host memory.
+    /// Evicts cached prompt embeddings and reusable GPU scratch buffers.
     pub fn clear_prompt_cache(&self) {
         if let Ok(mut guard) = self.prompt_cache.lock() {
             guard.clear();
         }
+        self.text_conditioner.clear_cache();
+        self.dit.clear_scratch();
     }
 
     /// Runs a full rolling generation, invoking `on_chunk` as each clean chunk is decoded and
@@ -167,7 +182,7 @@ impl MovieRollPipeline {
             requested_tier,
             self.quant_format,
             self.config.sampling_mode,
-            self.dit.double_blocks.len(),
+            self.dit.num_blocks(),
             req.stream_playback,
         )?;
 
@@ -214,6 +229,9 @@ impl MovieRollPipeline {
             None
         };
         let text_encode_ms = t_text.elapsed().as_millis() as u64;
+        if vram_plan.stage_text_encoder_release {
+            self.text_conditioner.evict_weights();
+        }
 
         // 2. Build scheduler, compact RoPE table, HieraKV cache, VAE stream state, and per-sample
         //    RNG.
@@ -243,19 +261,16 @@ impl MovieRollPipeline {
         let lh = req.latent_height();
         let lw = req.latent_width();
         let tpf = req.tokens_per_frame();
-        let lat_c = self.dit.arch.in_channels;
+        let arch = self.dit.arch();
+        let lat_c = arch.in_channels;
         let rope_table = CompactRopeTable::new(
             self.config.max_num_latent_frames,
             lh,
             lw,
-            self.dit.arch.rope_dim_list,
-            self.dit.arch.rope_theta as f32,
+            arch.rope_dim_list,
+            arch.rope_theta as f32,
         )?;
-        let mut kv_cache = HieraKvCache::<KvChunk>::new(
-            self.dit.double_blocks.len(),
-            self.dit.full_history_block_num,
-            self.config.kv_recompute_threshold,
-        )?;
+        let mut kv_cache = self.dit.new_kv_state(self.config.kv_recompute_threshold)?;
         let mut vae_state = self.vae.new_stream_state();
         let mut rng = DeterministicRng::new(req.seed);
         let context_noise = req
@@ -493,13 +508,29 @@ impl MovieRollPipeline {
                     ChunkAction::EmitFinalSkipKv => {}
                 }
 
-                let decoded = self.vae.decode_chunk_streaming(
-                    &clean_latent,
-                    clean_frames,
-                    lh,
-                    lw,
-                    &mut vae_state,
-                )?;
+                // Split large clean chunks by `vae_stream_decode_max_chunk_size` to cap peak VAE
+                // activation VRAM (e.g. T2V chunk 0 of 5 latent frames -> `[4, 1]`).
+                let max_vae_chunk = self.config.vae_stream_decode_max_chunk_size.max(1);
+                let elems_per_frame = tpf * lat_c;
+                let mut decoded = Vec::new();
+                let mut f_off = 0usize;
+                while f_off < clean_frames {
+                    let sub_frames = (clean_frames - f_off).min(max_vae_chunk);
+                    let sub_slice = clean_latent
+                        .get(f_off * elems_per_frame..(f_off + sub_frames) * elems_per_frame)
+                        .ok_or_else(|| {
+                            MovieRollError::Invariant("VAE sub-chunk latent slice OOB".to_owned())
+                        })?;
+                    let mut sub_frames_rgb = self.vae.decode_chunk_streaming(
+                        sub_slice,
+                        sub_frames,
+                        lh,
+                        lw,
+                        &mut vae_state,
+                    )?;
+                    decoded.append(&mut sub_frames_rgb);
+                    f_off += sub_frames;
+                }
                 total_frames += decoded.len();
                 chunks_emitted += 1;
                 on_chunk(DecodedChunk {
@@ -519,6 +550,7 @@ impl MovieRollPipeline {
             });
         }
 
+        self.dit.clear_scratch();
         let rollout_ms = t_rollout.elapsed().as_millis() as u64;
         let total_ms = t_total.elapsed().as_millis() as u64;
 
@@ -536,11 +568,7 @@ impl MovieRollPipeline {
     }
 
     fn encode_cached(&self, prompt: &str) -> Result<(EncodedPrompt, bool)> {
-        let key = PromptEmbedLruCache::cache_key(
-            prompt,
-            self.config.text_len,
-            self.dit.byt5_in.is_some(),
-        );
+        let key = PromptEmbedLruCache::cache_key(prompt, self.config.text_len, self.dit.has_byt5());
         if let Ok(mut guard) = self.prompt_cache.lock()
             && let Some(hit) = guard.get(&key)
         {

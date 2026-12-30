@@ -20,9 +20,10 @@ use axum::{
 };
 use tensa_core::Backend;
 use tensa_movieroll::{
-    DeviceMemorySnapshot, EventPrompt, MovieRollModelRegistry, MovieRollPipeline, MovieRollRequest,
-    MuxMode, RgbFrame, StreamingMp4Muxer, TaskMode, VaeConfig, VramTier, compute_chunk_sizes,
-    compute_event_chunk_spans,
+    DEFAULT_PROMPT_CACHE_CAPACITY, DEFAULT_QWEN_HIDDEN_STATE_SKIP, DeviceMemorySnapshot,
+    DualTextEncoder, EventPrompt, GpuMovieRollDit, GpuStreamingCausalVae3d, LazyByT5GlyphEncoder,
+    MovieRollArchConfig, MovieRollGpu, MovieRollModelRegistry, MovieRollPipeline, MovieRollRequest,
+    MuxMode, Qwen25VlTextEncoder, RgbFrame, StreamingMp4Muxer, TaskMode, VramTier, VramTierPlanner,
 };
 use tensa_runtime::{
     AcquireOptions, JobState, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader,
@@ -42,60 +43,162 @@ pub struct LoadedMovieRoll {
     backend: Arc<tensa::DefaultBackend>,
     model_id: String,
     memory_bytes: u64,
+    resident_weight_bytes: u64,
     capabilities: Vec<ModelCapability>,
     runtime_metadata: std::collections::BTreeMap<String, String>,
 }
 
 impl LoadedMovieRoll {
-    /// Loads and validates a MovieRoll checkpoint directory (`config.json` + `model.safetensors`,
-    /// shared `vae/`, and `text_encoder/llm`) sharing `backend`.
+    /// Loads a MovieRoll checkpoint directory (`config.json` + `model.safetensors`, shared `vae/`,
+    /// `text_encoder/llm`, and optional lazy `text_encoder/byt5-small`) onto the shared GPU
+    /// `backend` (`clade:RFC-170`, `clade:DES-578`).
     ///
     /// # Errors
-    /// Returns [`RuntimeError::LoadFailed`] if discovery or config validation fails, or because
-    /// Phase 2B real GPU DiT + `Qwen2.5-VL` + 3D Causal VAE weight loaders are not yet wired into
-    /// production `tensa serve` (never silently falls back to synthetic test encoders/VAEs).
+    /// Returns [`RuntimeError::LoadFailed`] if discovery, VRAM planning, shader initialization, or
+    /// weight streaming fails.
     pub fn load_on(
-        _backend: Arc<tensa::DefaultBackend>,
+        backend: Arc<tensa::DefaultBackend>,
         model_id: String,
         model_dir: PathBuf,
         shared_root: Option<PathBuf>,
-        _estimated_floor_bytes: u64,
+        estimated_floor_bytes: u64,
     ) -> RuntimeResult<Self> {
+        let map_err = |err: tensa_movieroll::MovieRollError| RuntimeError::LoadFailed {
+            id: model_id.clone(),
+            reason: err.to_string(),
+        };
         let mut reg = MovieRollModelRegistry::new(model_dir);
         if let Some(root) = shared_root {
             reg = reg.with_shared_root(root);
         }
-        let paths = reg.discover().map_err(|err| RuntimeError::LoadFailed {
-            id: model_id.clone(),
-            reason: err.to_string(),
+        let paths = reg.discover().map_err(&map_err)?;
+        #[allow(clippy::disallowed_methods)]
+        let config_raw = std::fs::read_to_string(&paths.config_path).map_err(|err| {
+            RuntimeError::LoadFailed {
+                id: model_id.clone(),
+                reason: format!("failed reading `{}`: {err}", paths.config_path.display()),
+            }
         })?;
-        let vae_cfg_path = paths.vae_dir.join("config.json");
-        if vae_cfg_path.is_file() {
-            let _ =
-                VaeConfig::from_file(&vae_cfg_path).map_err(|err| RuntimeError::LoadFailed {
-                    id: model_id.clone(),
-                    reason: format!("invalid VAE config `{}`: {err}", vae_cfg_path.display()),
-                })?;
-        }
-        Err(RuntimeError::LoadFailed {
-            id: model_id,
-            reason: format!(
-                "validated MovieRoll checkpoint (`{:?}`, `{:?}`), but Phase 2B GPU kernels \
-                 (Metal/CUDA MMDiT + Qwen2.5-VL + 3D Causal VAE weight loaders, clade:PLAN-143) \
-                 are required before serving real checkpoints",
-                paths.config.sampling_mode, paths.metadata.quant_format
+        let arch: MovieRollArchConfig =
+            serde_json::from_str(&config_raw).map_err(|err| RuntimeError::LoadFailed {
+                id: model_id.clone(),
+                reason: format!(
+                    "invalid MovieRoll arch config `{}`: {err}",
+                    paths.config_path.display()
+                ),
+            })?;
+        arch.validate().map_err(&map_err)?;
+
+        let total_bytes = backend.recommended_max_working_set_bytes();
+        let allocated_before = backend.current_allocated_bytes() as u64;
+        let snapshot = DeviceMemorySnapshot {
+            total_bytes,
+            available_bytes: total_bytes.saturating_sub(allocated_before),
+            unified_memory: cfg!(target_os = "macos"),
+        };
+        let vram_plan = VramTierPlanner::plan(
+            snapshot,
+            VramTier::Auto,
+            paths.metadata.quant_format,
+            paths.config.sampling_mode,
+            arch.mm_double_blocks_depth,
+            false,
+        )
+        .map_err(&map_err)?;
+
+        let gpu = Arc::new(MovieRollGpu::from_shared(Arc::clone(&backend)).map_err(&map_err)?);
+        let dit = Arc::new(
+            GpuMovieRollDit::from_safetensors_file(
+                Arc::clone(&gpu),
+                &paths.dit_weights_path,
+                arch,
+                paths.config.full_history_block_num,
+                vram_plan.resident_blocks,
+            )
+            .map_err(&map_err)?,
+        );
+        let qwen = Qwen25VlTextEncoder::open(
+            Arc::clone(&gpu),
+            &paths.text_encoder_dir,
+            DEFAULT_QWEN_HIDDEN_STATE_SKIP,
+            !vram_plan.stage_text_encoder_release,
+        )
+        .map_err(&map_err)?;
+        let byt5 = match paths.byt5_dir.as_deref() {
+            Some(dir) => Some(
+                LazyByT5GlyphEncoder::new(Arc::clone(&gpu), dir, paths.config.byt5_max_length)
+                    .map_err(&map_err)?,
             ),
+            None => None,
+        };
+        let text = Arc::new(DualTextEncoder::new(
+            qwen,
+            byt5,
+            DEFAULT_PROMPT_CACHE_CAPACITY,
+        ));
+        let vae = Arc::new(
+            GpuStreamingCausalVae3d::load(Arc::clone(&gpu), &paths.vae_dir).map_err(&map_err)?,
+        );
+
+        let quant_format = paths.metadata.quant_format;
+        let sampling_mode = paths.config.sampling_mode;
+        let dit_vram = dit.resident_vram_bytes() as u64;
+        let pipeline = Arc::new(MovieRollPipeline::from_engine(
+            paths.config,
+            quant_format,
+            dit,
+            text,
+            vae,
+        ));
+
+        let allocated_after = backend.current_allocated_bytes() as u64;
+        let delta_bytes = allocated_after.saturating_sub(allocated_before);
+        let memory_bytes = delta_bytes.max(dit_vram).max(estimated_floor_bytes);
+
+        let mut runtime_metadata = std::collections::BTreeMap::new();
+        runtime_metadata.insert("sampling_mode".to_owned(), format!("{sampling_mode:?}"));
+        runtime_metadata.insert("quant_format".to_owned(), format!("{quant_format:?}"));
+        runtime_metadata.insert(
+            "resident_blocks".to_owned(),
+            vram_plan.resident_blocks.to_string(),
+        );
+        runtime_metadata.insert(
+            "stage_text_encoder_release".to_owned(),
+            vram_plan.stage_text_encoder_release.to_string(),
+        );
+        runtime_metadata.insert("device".to_owned(), gpu.device_name());
+
+        tracing::info!(
+            model_id = %model_id,
+            sampling_mode = ?sampling_mode,
+            quant_format = ?quant_format,
+            resident_blocks = vram_plan.resident_blocks,
+            stage_text_encoder_release = vram_plan.stage_text_encoder_release,
+            memory_mib = memory_bytes / (1024 * 1024),
+            "loaded MovieRoll GPU pipeline"
+        );
+
+        Ok(Self {
+            pipeline: Some(pipeline),
+            backend,
+            model_id,
+            memory_bytes,
+            resident_weight_bytes: delta_bytes.max(dit_vram),
+            capabilities: vec![ModelCapability::Video],
+            runtime_metadata,
         })
     }
 
-    /// Computes a live [`DeviceMemorySnapshot`] from the shared GPU backend.
+    /// Computes a live [`DeviceMemorySnapshot`] from the shared GPU backend without
+    /// double-counting this pipeline's own already-resident weights.
     #[must_use]
     pub fn memory_snapshot(&self) -> DeviceMemorySnapshot {
         let total_bytes = self.backend.recommended_max_working_set_bytes();
         let allocated = self.backend.current_allocated_bytes() as u64;
+        let other_allocated = allocated.saturating_sub(self.resident_weight_bytes);
         DeviceMemorySnapshot {
             total_bytes,
-            available_bytes: total_bytes.saturating_sub(allocated),
+            available_bytes: total_bytes.saturating_sub(other_allocated),
             unified_memory: cfg!(target_os = "macos"),
         }
     }
@@ -265,25 +368,23 @@ pub(crate) fn handle_create_movieroll_video_job(
     .with_context_noise_override(req.context_noise)
     .with_negative_prompt(req.negative_prompt)
     .with_stream_playback(stream_playback);
-    // Validate against default Distilled geometry up front for immediate HTTP 400 feedback.
-    let preview_cfg = tensa_movieroll::MovieRollConfig::distilled_default(task);
-    if let Err(err) = mr_req.validate(&preview_cfg) {
+    // Perform model-agnostic resolution/frame sanity checks up front (leaving sampling_mode and
+    // chunk_size constraints to the loaded model's exact config).
+    if width == 0
+        || height == 0
+        || !width.is_multiple_of(16)
+        || !height.is_multiple_of(16)
+        || req.num_frames == 0
+    {
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_movieroll_request",
-            err.to_string(),
+            format!(
+                "width ({width}) and height ({height}) must be positive multiples of 16 and \
+                 num_frames ({}) must be positive",
+                req.num_frames
+            ),
         );
-    }
-    if let Ok(chunks) = compute_chunk_sizes(mr_req.latent_frames(), preview_cfg.chunk_size, task) {
-        let gen_chunks = match task {
-            TaskMode::T2v => chunks.len(),
-            TaskMode::I2v => chunks.len().saturating_sub(1),
-        };
-        if let Err(err) =
-            compute_event_chunk_spans(gen_chunks, mr_req.events.len(), preview_cfg.sampling_mode)
-        {
-            return api_error(StatusCode::BAD_REQUEST, "invalid_events", err.to_string());
-        }
     }
 
     let keep_alive = parse_keep_alive_header(&headers);

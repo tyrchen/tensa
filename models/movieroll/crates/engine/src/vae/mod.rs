@@ -1,10 +1,14 @@
 //! HunyuanVideo-1.5 `AutoencoderKLConv3D` streaming 3D Causal VAE (`16x16x4`, `32ch`,
 //! `scaling_factor = 1.03682`) (`clade:DES-578` §5).
 
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+pub mod causal_3d;
 pub mod tcache;
 
 use std::path::Path;
 
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+pub use causal_3d::GpuStreamingCausalVae3d;
 use serde::{Deserialize, Serialize};
 pub use tcache::{
     AttentionTCache, ConvTCache, DEFAULT_STREAMING_EXACT_ATTENTION_FRAMES, DecoderStreamState,
@@ -390,5 +394,161 @@ mod tests {
         // I2V: anchor chunk 0 has 1 latent frame -> 1 px; chunk 1 has 4 -> 16 px; total = 17 px.
         assert_eq!(cfg.decoded_pixel_frames(1, true), 1);
         assert_eq!(cfg.decoded_pixel_frames(4, false), 16);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn test_gpu_causal_3d_vae_streaming_matches_full_sequence_and_i2v_encodes() {
+        use std::sync::Arc;
+
+        use half::bf16;
+        use safetensors::{Dtype, tensor::TensorView};
+
+        use crate::gpu::{ActiveBackend, MovieRollGpu};
+
+        let Ok(ctx) = ActiveBackend::new() else {
+            return;
+        };
+        let gpu =
+            Arc::new(MovieRollGpu::from_shared(Arc::new(ctx)).unwrap_or_else(|_| unreachable!()));
+        let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+
+        let cfg = VaeConfig {
+            block_out_channels: vec![8, 16],
+            ffactor_spatial: 2,
+            ffactor_temporal: 2,
+            in_channels: 3,
+            out_channels: 3,
+            latent_channels: 4,
+            layers_per_block: 1,
+            scaling_factor: 1.036_82,
+            shift_factor: None,
+            downsample_match_channel: true,
+            upsample_match_channel: true,
+        };
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_string(&cfg).unwrap_or_else(|_| unreachable!()),
+        )
+        .unwrap_or_else(|_| unreachable!());
+
+        type SpecList = Vec<(String, Vec<usize>, f32)>;
+        fn push_conv(specs: &mut SpecList, p: &str, co: usize, ci: usize, s: f32) {
+            specs.push((format!("{p}.conv.weight"), vec![co, ci, 3, 3, 3], s));
+            specs.push((format!("{p}.conv.bias"), vec![co], s * 0.1));
+        }
+        fn push_pw(specs: &mut SpecList, p: &str, co: usize, ci: usize, s: f32) {
+            specs.push((format!("{p}.conv.weight"), vec![co, ci, 1, 1, 1], s));
+            specs.push((format!("{p}.conv.bias"), vec![co], s * 0.1));
+        }
+        fn push_res(specs: &mut SpecList, p: &str, ci: usize, co: usize, s: f32) {
+            specs.push((format!("{p}.norm1.gamma"), vec![ci, 1, 1, 1], 1.0));
+            push_conv(specs, &format!("{p}.conv1"), co, ci, s);
+            specs.push((format!("{p}.norm2.gamma"), vec![co, 1, 1, 1], 1.0));
+            push_conv(specs, &format!("{p}.conv2"), co, co, s);
+            if ci != co {
+                push_pw(specs, &format!("{p}.nin_shortcut"), co, ci, s);
+            }
+        }
+        fn push_attn(specs: &mut SpecList, p: &str, c: usize) {
+            specs.push((format!("{p}.norm.gamma"), vec![c, 1, 1, 1], 1.0));
+            push_pw(specs, &format!("{p}.q"), c, c, 0.2);
+            push_pw(specs, &format!("{p}.k"), c, c, 0.2);
+            push_pw(specs, &format!("{p}.v"), c, c, 0.2);
+            push_pw(specs, &format!("{p}.proj_out"), c, c, 0.2);
+        }
+
+        let mut specs: SpecList = Vec::new();
+        push_conv(&mut specs, "decoder.conv_in", 16, 4, 0.15);
+        push_res(&mut specs, "decoder.mid.block_1", 16, 16, 0.1);
+        push_attn(&mut specs, "decoder.mid.attn_1", 16);
+        push_res(&mut specs, "decoder.mid.block_2", 16, 16, 0.1);
+        push_res(&mut specs, "decoder.up.1.block.0", 16, 16, 0.1);
+        push_res(&mut specs, "decoder.up.1.block.1", 16, 16, 0.1);
+        push_conv(&mut specs, "decoder.up.1.upsample.conv", 64, 16, 0.1);
+        push_res(&mut specs, "decoder.up.0.block.0", 8, 8, 0.1);
+        push_res(&mut specs, "decoder.up.0.block.1", 8, 8, 0.1);
+        specs.push(("decoder.norm_out.gamma".to_owned(), vec![8, 1, 1, 1], 1.0));
+        push_conv(&mut specs, "decoder.conv_out", 3, 8, 0.1);
+
+        push_conv(&mut specs, "encoder.conv_in", 8, 3, 0.15);
+        push_res(&mut specs, "encoder.down.0.block.0", 8, 8, 0.1);
+        // Upstream `HunyuanVideo15Downsample`: stride-1 conv outputs `stage_out / factor`
+        // (`16 / 8 = 2` for `ft=2` temporal+spatial downsample) before pixel-unshuffle to 16ch.
+        push_conv(&mut specs, "encoder.down.0.downsample.conv", 2, 8, 0.1);
+        push_res(&mut specs, "encoder.down.1.block.0", 16, 16, 0.1);
+        push_res(&mut specs, "encoder.mid.block_1", 16, 16, 0.1);
+        push_attn(&mut specs, "encoder.mid.attn_1", 16);
+        push_res(&mut specs, "encoder.mid.block_2", 16, 16, 0.1);
+        specs.push(("encoder.norm_out.gamma".to_owned(), vec![16, 1, 1, 1], 1.0));
+        push_conv(&mut specs, "encoder.conv_out", 8, 16, 0.1);
+
+        let mut owned = Vec::with_capacity(specs.len());
+        for (name, shape, scale) in specs {
+            let n: usize = shape.iter().product();
+            let mut bytes = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                let v = scale * (((i * 7 % 13) as f32 - 6.0) * 0.05 + 0.01);
+                bytes.extend_from_slice(&bf16::from_f32(v).to_bits().to_le_bytes());
+            }
+            owned.push((name, shape, bytes));
+        }
+        let views: Vec<(&str, TensorView<'_>)> = owned
+            .iter()
+            .map(|(n, s, b)| {
+                (
+                    n.as_str(),
+                    TensorView::new(Dtype::BF16, s.clone(), b).unwrap_or_else(|_| unreachable!()),
+                )
+            })
+            .collect();
+        let blob = safetensors::serialize(views, None).unwrap_or_else(|_| unreachable!());
+        std::fs::write(dir.path().join("diffusion_pytorch_model.safetensors"), blob)
+            .unwrap_or_else(|_| unreachable!());
+
+        let vae = GpuStreamingCausalVae3d::load(gpu, dir.path()).unwrap_or_else(|_| unreachable!());
+
+        let lh = 2;
+        let lw = 2;
+        let z_all: Vec<f32> = (0..(3 * lh * lw * 4))
+            .map(|i| ((i * 11 % 19) as f32 - 9.0) * 0.1)
+            .collect();
+        let mut st_full = vae.new_stream_state();
+        let full_frames = vae
+            .decode_chunk_streaming(&z_all, 3, lh, lw, &mut st_full)
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(full_frames.len(), 5);
+
+        let mut st_stream = vae.new_stream_state();
+        let f_elems = lh * lw * 4;
+        let c0 = vae
+            .decode_chunk_streaming(&z_all[..f_elems], 1, lh, lw, &mut st_stream)
+            .unwrap_or_else(|_| unreachable!());
+        let c1 = vae
+            .decode_chunk_streaming(&z_all[f_elems..], 2, lh, lw, &mut st_stream)
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(c0.len(), 1);
+        assert_eq!(c1.len(), 4);
+        let streamed: Vec<RgbFrame> = c0.into_iter().chain(c1).collect();
+        assert_eq!(streamed.len(), full_frames.len());
+        for (fi, (a, b)) in full_frames.iter().zip(streamed.iter()).enumerate() {
+            assert_eq!(a.width, b.width);
+            assert_eq!(a.height, b.height);
+            for (pi, (&pa, &pb)) in a.rgb.iter().zip(b.rgb.iter()).enumerate() {
+                let diff = pa.abs_diff(pb);
+                assert!(
+                    diff <= 2,
+                    "streaming VAE frame {fi} byte {pi} mismatch: full={pa}, stream={pb}"
+                );
+            }
+        }
+
+        let anchor = RgbFrame::new(4, 4, vec![120u8; 4 * 4 * 3]).unwrap_or_else(|_| unreachable!());
+        let z0 = vae
+            .encode_anchor_image_mode(&anchor, 4, 4)
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(z0.len(), lh * lw * 4);
+        assert!(z0.iter().all(|v| v.is_finite()));
     }
 }

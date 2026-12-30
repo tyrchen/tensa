@@ -59,6 +59,7 @@ pub enum TaskMode {
 
 /// Fixed architectural dimensions of `MovieRoll-16164-MMDiT`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 #[non_exhaustive]
 pub struct MovieRollArchConfig {
     /// VAE latent channel count (`32`; `PatchEmbed` consumes `2 * in_channels + 1 = 65`).

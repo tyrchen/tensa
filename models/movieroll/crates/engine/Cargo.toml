@@ -14,7 +14,7 @@ readme.workspace = true
 
 [features]
 default = []
-cuda = []
+cuda = ["dep:tensa-cuda", "tensa-ops/cuda"]
 
 [dependencies]
 blake3.workspace = true
@@ -24,8 +24,17 @@ safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tensa-core.workspace = true
+tensa-cuda = { workspace = true, optional = true }
+tensa-ops = { workspace = true, default-features = false, features = ["infer-bf16"] }
 thiserror.workspace = true
+tokenizers.workspace = true
 tracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal.workspace = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+tensa-metal-build.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
