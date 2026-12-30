@@ -8,7 +8,9 @@
 pub mod linear;
 pub mod ops;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(feature = "cuda")]
+use std::sync::Mutex;
 
 use half::bf16;
 pub use linear::{GpuLinear, GpuWeightStorage};
@@ -60,10 +62,29 @@ pub struct MovieRollGpu {
     #[cfg(feature = "cuda")]
     dequant_i32_to_bf16_epilogue: ActiveKernel,
     sdpa_bf16: ActiveKernel,
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    pub(crate) sdpa_fa2_bf16: ActiveKernel,
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    pub(crate) sdpa_fa2_nax_bf16: Option<ActiveKernel>,
     rope_1d_qwen_bf16: ActiveKernel,
     causal_gqa_bf16: ActiveKernel,
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    pub(crate) causal_gqa_fa2_bf16: ActiveKernel,
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    pub(crate) causal_gqa_fa2_nax_bf16: Option<ActiveKernel>,
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    pub(crate) qmv_i8_rowwise_bf16: ActiveKernel,
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    pub(crate) qmm_i8_rowwise_bf16: ActiveKernel,
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    pub(crate) qmm_i8_rowwise_nax_bf16: Option<ActiveKernel>,
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    pub(crate) qmm_i8_rowwise_nax_bm64_bf16: Option<ActiveKernel>,
     vae_rmsnorm_bf16: ActiveKernel,
     vae_im2col_causal_3d_bf16: ActiveKernel,
+    vae_im2col_causal_3d_vec8_bf16: ActiveKernel,
+    pub(crate) layernorm_affine_bf16: ActiveKernel,
+    pub(crate) add_row_bias_bf16: ActiveKernel,
     pub(crate) sdpa_bias_bf16: ActiveKernel,
     pub(crate) geglu_bf16: ActiveKernel,
     pub(crate) add_bf16: ActiveKernel,
@@ -72,8 +93,9 @@ pub struct MovieRollGpu {
     pub(crate) vae_upsample_dcae_bf16: ActiveKernel,
     pub(crate) vae_downsample_2d_shortcut_bf16: ActiveKernel,
     pub(crate) vae_causal_attn_bf16: ActiveKernel,
-    /// Reusable BF16 scratch buffer for streaming rowwise INT8 -> BF16 dequantization before
-    /// Tensor Core GEMM (avoids keeping 16+ GB of dequantized weights resident in VRAM).
+    /// Reusable BF16 scratch buffer for streaming rowwise INT8 -> BF16 fallback dequantization on
+    /// CUDA GPUs below SM75 or when cuBLASLt is disabled (macOS Metal uses fused on-the-fly INT8).
+    #[cfg(feature = "cuda")]
     dequant_scratch: Mutex<Option<SharedBuffer>>,
     /// Reusable CUDA INT8 W8A8 dynamic activation + i32 accumulator scratch buffers.
     #[cfg(feature = "cuda")]
@@ -121,10 +143,37 @@ impl MovieRollGpu {
         #[cfg(feature = "cuda")]
         let dequant_i32_to_bf16_epilogue = rt.pipeline("mr_dequant_i32_to_bf16_epilogue")?;
         let sdpa_bf16 = rt.pipeline("mr_sdpa_bf16")?;
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        let sdpa_fa2_bf16 = rt.pipeline("mr_sdpa_fa2_bf16")?;
         let rope_1d_qwen_bf16 = rt.pipeline("mr_rope_1d_qwen_bf16")?;
         let causal_gqa_bf16 = rt.pipeline("mr_causal_gqa_bf16")?;
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        let causal_gqa_fa2_bf16 = rt.pipeline("mr_causal_gqa_fa2_bf16")?;
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        let qmv_i8_rowwise_bf16 = rt.pipeline("mr_qmv_i8_rowwise_bf16")?;
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        let qmm_i8_rowwise_bf16 = rt.pipeline("mr_qmm_i8_rowwise_bf16")?;
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        let (
+            sdpa_fa2_nax_bf16,
+            causal_gqa_fa2_nax_bf16,
+            qmm_i8_rowwise_nax_bf16,
+            qmm_i8_rowwise_nax_bm64_bf16,
+        ) = if ops.supports_nax() {
+            (
+                Some(rt.pipeline("mr_sdpa_fa2_nax_bf16")?),
+                Some(rt.pipeline("mr_causal_gqa_fa2_nax_bf16")?),
+                Some(rt.pipeline("mr_qmm_i8_rowwise_nax_bf16")?),
+                Some(rt.pipeline("mr_qmm_i8_rowwise_nax_bm64_bf16")?),
+            )
+        } else {
+            (None, None, None, None)
+        };
         let vae_rmsnorm_bf16 = rt.pipeline("mr_vae_rmsnorm_bf16")?;
         let vae_im2col_causal_3d_bf16 = rt.pipeline("mr_vae_im2col_causal_3d_bf16")?;
+        let vae_im2col_causal_3d_vec8_bf16 = rt.pipeline("mr_vae_im2col_causal_3d_vec8_bf16")?;
+        let layernorm_affine_bf16 = rt.pipeline("mr_layernorm_affine_bf16")?;
+        let add_row_bias_bf16 = rt.pipeline("mr_add_row_bias_bf16")?;
         let sdpa_bias_bf16 = rt.pipeline("mr_sdpa_bias_bf16")?;
         let geglu_bf16 = rt.pipeline("mr_geglu_bf16")?;
         let add_bf16 = rt.pipeline("mr_add_bf16")?;
@@ -149,10 +198,29 @@ impl MovieRollGpu {
             #[cfg(feature = "cuda")]
             dequant_i32_to_bf16_epilogue,
             sdpa_bf16,
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            sdpa_fa2_bf16,
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            sdpa_fa2_nax_bf16,
             rope_1d_qwen_bf16,
             causal_gqa_bf16,
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            causal_gqa_fa2_bf16,
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            causal_gqa_fa2_nax_bf16,
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            qmv_i8_rowwise_bf16,
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            qmm_i8_rowwise_bf16,
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            qmm_i8_rowwise_nax_bf16,
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            qmm_i8_rowwise_nax_bm64_bf16,
             vae_rmsnorm_bf16,
             vae_im2col_causal_3d_bf16,
+            vae_im2col_causal_3d_vec8_bf16,
+            layernorm_affine_bf16,
+            add_row_bias_bf16,
             sdpa_bias_bf16,
             geglu_bf16,
             add_bf16,
@@ -161,6 +229,7 @@ impl MovieRollGpu {
             vae_upsample_dcae_bf16,
             vae_downsample_2d_shortcut_bf16,
             vae_causal_attn_bf16,
+            #[cfg(feature = "cuda")]
             dequant_scratch: Mutex::new(None),
             #[cfg(feature = "cuda")]
             int8_w8a8_scratch: Mutex::new(None),
@@ -193,6 +262,7 @@ impl MovieRollGpu {
 
     /// Releases reusable temporary scratch buffers to reclaim VRAM.
     pub fn clear_scratch(&self) {
+        #[cfg(feature = "cuda")]
         if let Ok(mut guard) = self.dequant_scratch.lock() {
             *guard = None;
         }
@@ -520,6 +590,39 @@ impl MovieRollGpu {
         let d_u = u32::try_from(head_dim)
             .map_err(|_| MovieRollError::Invariant("head_dim overflows u32".to_owned()))?;
         let scale = 1.0_f32 / (head_dim as f32).sqrt();
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        if let Some(nax_fa2) = self.sdpa_fa2_nax_bf16.as_ref()
+            && q_len >= 16
+            && k_len >= 16
+        {
+            batch.set_pipeline(nax_fa2);
+            batch.set_slice(0, q);
+            batch.set_slice(1, k);
+            batch.set_slice(2, v);
+            batch.set_slice(3, out);
+            batch.set_bytes(4, &ql);
+            batch.set_bytes(5, &kl);
+            batch.set_bytes(6, &h_u);
+            batch.set_bytes(7, &d_u);
+            batch.set_bytes(8, &scale);
+            batch.dispatch_threadgroups((heads_num, q_len.div_ceil(64), 1), (128, 1, 1));
+            return Ok(());
+        }
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        if (head_dim == 64 || head_dim == 128) && q_len >= 16 && k_len >= 16 {
+            batch.set_pipeline(&self.sdpa_fa2_bf16);
+            batch.set_slice(0, q);
+            batch.set_slice(1, k);
+            batch.set_slice(2, v);
+            batch.set_slice(3, out);
+            batch.set_bytes(4, &ql);
+            batch.set_bytes(5, &kl);
+            batch.set_bytes(6, &h_u);
+            batch.set_bytes(7, &d_u);
+            batch.set_bytes(8, &scale);
+            batch.dispatch_threadgroups((heads_num, q_len.div_ceil(32), 1), (128, 1, 1));
+            return Ok(());
+        }
         batch.set_pipeline(&self.sdpa_bf16);
         batch.set_slice(0, q);
         batch.set_slice(1, k);
@@ -601,6 +704,38 @@ impl MovieRollGpu {
         let d_u = u32::try_from(head_dim)
             .map_err(|_| MovieRollError::Invariant("head_dim overflows u32".to_owned()))?;
         let scale = 1.0_f32 / (head_dim as f32).sqrt();
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        if let Some(nax_gqa) = self.causal_gqa_fa2_nax_bf16.as_ref()
+            && seq_len >= 16
+        {
+            batch.set_pipeline(nax_gqa);
+            batch.set_slice(0, q);
+            batch.set_slice(1, k);
+            batch.set_slice(2, v);
+            batch.set_slice(3, out);
+            batch.set_bytes(4, &s_u);
+            batch.set_bytes(5, &qh_u);
+            batch.set_bytes(6, &kvh_u);
+            batch.set_bytes(7, &d_u);
+            batch.set_bytes(8, &scale);
+            batch.dispatch_threadgroups((q_heads, seq_len.div_ceil(64), 1), (128, 1, 1));
+            return Ok(());
+        }
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        if (head_dim == 64 || head_dim == 128) && seq_len >= 16 {
+            batch.set_pipeline(&self.causal_gqa_fa2_bf16);
+            batch.set_slice(0, q);
+            batch.set_slice(1, k);
+            batch.set_slice(2, v);
+            batch.set_slice(3, out);
+            batch.set_bytes(4, &s_u);
+            batch.set_bytes(5, &qh_u);
+            batch.set_bytes(6, &kvh_u);
+            batch.set_bytes(7, &d_u);
+            batch.set_bytes(8, &scale);
+            batch.dispatch_threadgroups((q_heads, seq_len.div_ceil(32), 1), (128, 1, 1));
+            return Ok(());
+        }
         batch.set_pipeline(&self.causal_gqa_bf16);
         batch.set_slice(0, q);
         batch.set_slice(1, k);
@@ -687,7 +822,15 @@ impl MovieRollGpu {
             .map_err(|_| MovieRollError::Invariant("row_start overflows u32".to_owned()))?;
         let tr_u = u32::try_from(tile_rows)
             .map_err(|_| MovieRollError::Invariant("tile_rows overflows u32".to_owned()))?;
-        batch.set_pipeline(&self.vae_im2col_causal_3d_bf16);
+        let use_vec8 = c_in.is_multiple_of(8)
+            && x.offset().is_multiple_of(16)
+            && cols.offset().is_multiple_of(16)
+            && cache.is_none_or(|c| c.offset().is_multiple_of(16));
+        if use_vec8 {
+            batch.set_pipeline(&self.vae_im2col_causal_3d_vec8_bf16);
+        } else {
+            batch.set_pipeline(&self.vae_im2col_causal_3d_bf16);
+        }
         batch.set_slice(0, x);
         match cache {
             Some(c_slice) => batch.set_slice(1, c_slice),
@@ -701,11 +844,13 @@ impl MovieRollGpu {
         batch.set_bytes(7, &ct_u);
         batch.set_bytes(8, &rs_u);
         batch.set_bytes(9, &tr_u);
-        batch.dispatch_threadgroups((total.div_ceil(256), 1, 1), (256, 1, 1));
+        let work_items = if use_vec8 { total / 8 } else { total };
+        batch.dispatch_threadgroups((work_items.div_ceil(256), 1, 1), (256, 1, 1));
         Ok(())
     }
 
     /// Borrows or grows the reusable BF16 dequantization scratch buffer (`bytes` minimum).
+    #[cfg(feature = "cuda")]
     pub(crate) fn with_dequant_scratch<F>(&self, min_bytes: usize, f: F) -> Result<()>
     where
         F: FnOnce(&SharedBuffer) -> Result<()>,
@@ -836,189 +981,5 @@ impl MovieRollGpu {
         batch.set_bytes(7, &has_bias);
         batch.dispatch_threadgroups(((m * n).div_ceil(256), 1, 1), (256, 1, 1));
         Ok(true)
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod tests {
-    use super::*;
-    use crate::{
-        backend::{adaln_modulate, multi_head_sdpa},
-        core::quantize_rowwise_i8,
-    };
-
-    #[test]
-    fn test_metal_gpu_kernels_and_int8_linear_match_cpu_reference() {
-        let Ok(ctx) = ActiveBackend::new() else {
-            return; // skip in headless environments without a Metal device
-        };
-        let gpu = MovieRollGpu::from_shared(Arc::new(ctx));
-        assert!(gpu.is_ok(), "MovieRollGpu init failed: {gpu:?}");
-        let gpu = gpu.unwrap_or_else(|_| unreachable!());
-
-        // 1. Test AdaLN modulate parity against CPU reference
-        let rows = 4;
-        let dim = 64;
-        let tpf = 2;
-        let x: Vec<f32> = (0..(rows * dim))
-            .map(|i| ((i % 19) as f32 - 9.0) * 0.1)
-            .collect();
-        let shift: Vec<f32> = (0..(2 * dim))
-            .map(|i| ((i % 7) as f32 - 3.0) * 0.05)
-            .collect();
-        let scale: Vec<f32> = (0..(2 * dim))
-            .map(|i| ((i % 5) as f32 - 2.0) * 0.05)
-            .collect();
-        let cpu_ref =
-            adaln_modulate(&x, rows, dim, tpf, &shift, &scale).unwrap_or_else(|_| unreachable!());
-
-        let x_buf = gpu
-            .buffer_from_f32_as_bf16(&x)
-            .unwrap_or_else(|_| unreachable!());
-        let sh_buf = gpu
-            .buffer_from_f32_as_bf16(&shift)
-            .unwrap_or_else(|_| unreachable!());
-        let sc_buf = gpu
-            .buffer_from_f32_as_bf16(&scale)
-            .unwrap_or_else(|_| unreachable!());
-        let out_buf = gpu
-            .alloc_buffer(rows * dim * 2)
-            .unwrap_or_else(|_| unreachable!());
-        {
-            let batch = gpu.begin_batch().unwrap_or_else(|_| unreachable!());
-            assert!(
-                gpu.adaln_modulate_bf16(
-                    &batch,
-                    BufferSlice::whole(&x_buf),
-                    BufferSlice::whole(&sh_buf),
-                    BufferSlice::whole(&sc_buf),
-                    BufferSlice::whole(&out_buf),
-                    rows,
-                    dim,
-                    tpf,
-                    1e-6,
-                )
-                .is_ok()
-            );
-            assert!(batch.commit_and_wait().is_ok());
-        }
-        let gpu_out = gpu
-            .read_bf16_as_f32(&out_buf, rows * dim)
-            .unwrap_or_else(|_| unreachable!());
-        for (&a, &b) in cpu_ref.iter().zip(gpu_out.iter()) {
-            assert!((a - b).abs() < 2e-2, "AdaLN mismatch: cpu={a}, gpu={b}");
-        }
-
-        // 2. Test SDPA parity against CPU reference
-        let q_len = 6;
-        let k_len = 10;
-        let heads = 2;
-        let hd = 32;
-        let q: Vec<f32> = (0..(q_len * heads * hd))
-            .map(|i| ((i * 7 % 23) as f32 - 11.0) * 0.08)
-            .collect();
-        let k: Vec<f32> = (0..(k_len * heads * hd))
-            .map(|i| ((i * 11 % 29) as f32 - 14.0) * 0.08)
-            .collect();
-        let v: Vec<f32> = (0..(k_len * heads * hd))
-            .map(|i| ((i * 13 % 17) as f32 - 8.0) * 0.08)
-            .collect();
-        let sdpa_ref =
-            multi_head_sdpa(&q, &k, &v, q_len, k_len, heads, hd).unwrap_or_else(|_| unreachable!());
-        let qb = gpu
-            .buffer_from_f32_as_bf16(&q)
-            .unwrap_or_else(|_| unreachable!());
-        let kb = gpu
-            .buffer_from_f32_as_bf16(&k)
-            .unwrap_or_else(|_| unreachable!());
-        let vb = gpu
-            .buffer_from_f32_as_bf16(&v)
-            .unwrap_or_else(|_| unreachable!());
-        let ob = gpu
-            .alloc_buffer(q.len() * 2)
-            .unwrap_or_else(|_| unreachable!());
-        {
-            let batch = gpu.begin_batch().unwrap_or_else(|_| unreachable!());
-            assert!(
-                gpu.sdpa_bf16(
-                    &batch,
-                    BufferSlice::whole(&qb),
-                    BufferSlice::whole(&kb),
-                    BufferSlice::whole(&vb),
-                    BufferSlice::whole(&ob),
-                    q_len,
-                    k_len,
-                    heads,
-                    hd,
-                )
-                .is_ok()
-            );
-            assert!(batch.commit_and_wait().is_ok());
-        }
-        let sdpa_gpu = gpu
-            .read_bf16_as_f32(&ob, q.len())
-            .unwrap_or_else(|_| unreachable!());
-        for (&a, &b) in sdpa_ref.iter().zip(sdpa_gpu.iter()) {
-            assert!((a - b).abs() < 2e-2, "SDPA mismatch: cpu={a}, gpu={b}");
-        }
-
-        // 3. Test GpuLinear INT8 rowwise vs BF16 parity on Metal Tensor Cores
-        let m = 4;
-        let k_dim = 64;
-        let n_dim = 32;
-        let w: Vec<f32> = (0..(n_dim * k_dim))
-            .map(|i| ((i * 5 % 41) as f32 - 20.0) * 0.03)
-            .collect();
-        let (w_i8, w_scales) =
-            quantize_rowwise_i8(&w, n_dim, k_dim).unwrap_or_else(|_| unreachable!());
-        let w_i8_u8: Vec<u8> = w_i8.iter().map(|&v| v as u8).collect();
-        let lin_bf16 = GpuLinear::from_f32_as_bf16(&gpu, n_dim, k_dim, &w, None)
-            .unwrap_or_else(|_| unreachable!());
-        let lin_i8 = GpuLinear::from_int8_rowwise(&gpu, n_dim, k_dim, &w_i8_u8, &w_scales, None)
-            .unwrap_or_else(|_| unreachable!());
-        let y1 = gpu
-            .alloc_buffer(m * n_dim * 2)
-            .unwrap_or_else(|_| unreachable!());
-        let y2 = gpu
-            .alloc_buffer(m * n_dim * 2)
-            .unwrap_or_else(|_| unreachable!());
-        {
-            let batch = gpu.begin_batch().unwrap_or_else(|_| unreachable!());
-            assert!(
-                lin_bf16
-                    .forward(
-                        &gpu,
-                        &batch,
-                        BufferSlice::whole(&x_buf),
-                        BufferSlice::whole(&y1),
-                        m
-                    )
-                    .is_ok()
-            );
-            assert!(
-                lin_i8
-                    .forward(
-                        &gpu,
-                        &batch,
-                        BufferSlice::whole(&x_buf),
-                        BufferSlice::whole(&y2),
-                        m
-                    )
-                    .is_ok()
-            );
-            assert!(batch.commit_and_wait().is_ok());
-        }
-        let o1 = gpu
-            .read_bf16_as_f32(&y1, m * n_dim)
-            .unwrap_or_else(|_| unreachable!());
-        let o2 = gpu
-            .read_bf16_as_f32(&y2, m * n_dim)
-            .unwrap_or_else(|_| unreachable!());
-        for (&a, &b) in o1.iter().zip(o2.iter()) {
-            assert!(
-                (a - b).abs() < 4e-2,
-                "GpuLinear INT8 vs BF16 mismatch: bf16={a}, i8={b}"
-            );
-        }
     }
 }

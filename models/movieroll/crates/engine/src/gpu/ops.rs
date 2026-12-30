@@ -466,4 +466,131 @@ impl MovieRollGpu {
         batch.dispatch_threadgroups((q_rows, 1, 1), (256, 1, 1));
         Ok(())
     }
+
+    /// Dispatches affine LayerNorm over `[rows, dim]` BF16 (`(x - mean) * inv_std * w + b`).
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError`] on dimension overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layernorm_affine_bf16(
+        &self,
+        batch: &ScopedBatch,
+        x: BufferSlice<'_>,
+        weight: BufferSlice<'_>,
+        bias: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        if rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        let d_u = u32::try_from(dim)
+            .map_err(|_| MovieRollError::Invariant("dim overflows u32".to_owned()))?;
+        batch.set_pipeline(&self.layernorm_affine_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, weight);
+        batch.set_slice(2, bias);
+        batch.set_slice(3, out);
+        batch.set_bytes(4, &d_u);
+        batch.set_bytes(5, &eps);
+        batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// Broadcasts `row_bias[dim]` onto every row of `x[rows, dim]` BF16.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError`] on dimension overflow.
+    pub fn add_row_bias_bf16(
+        &self,
+        batch: &ScopedBatch,
+        x: BufferSlice<'_>,
+        row_bias: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        rows: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let total = rows * dim;
+        if total == 0 {
+            return Ok(());
+        }
+        let tot_u = u32::try_from(total)
+            .map_err(|_| MovieRollError::Invariant("total overflows u32".to_owned()))?;
+        let d_u = u32::try_from(dim)
+            .map_err(|_| MovieRollError::Invariant("dim overflows u32".to_owned()))?;
+        batch.set_pipeline(&self.add_row_bias_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, row_bias);
+        batch.set_slice(2, out);
+        batch.set_bytes(3, &tot_u);
+        batch.set_bytes(4, &d_u);
+        batch.dispatch_threadgroups((total.div_ceil(256), 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// Fused on-the-fly rowwise INT8 GEMM / GEMV on Apple Silicon Metal:
+    /// - `M <= 4`: vectorized `mr_qmv_i8_rowwise_bf16` (4 rows/TG, zero scratch)
+    /// - Metal 4 NAX (`M >= 64` -> 64x64x64, else 32x64x64) with direct device `X` tensor
+    /// - Metal 2.4 / 3 `simdgroup_float8x8` (`mr_qmm_i8_rowwise_bf16`, 32x32x32 tiles)
+    ///
+    /// Zero temporary dequantization buffer allocation; cuts weight memory traffic by 2x vs BF16.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError`] on dimension overflow.
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn linear_int8_rowwise_metal(
+        &self,
+        batch: &ScopedBatch,
+        x_bf16: BufferSlice<'_>,
+        w_i8: &SharedBuffer,
+        scales_f32: &SharedBuffer,
+        bias_bf16: Option<&SharedBuffer>,
+        y_bf16: BufferSlice<'_>,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<()> {
+        let m_u = u32::try_from(m)
+            .map_err(|_| MovieRollError::Invariant("m overflows u32".to_owned()))?;
+        let k_u = u32::try_from(k)
+            .map_err(|_| MovieRollError::Invariant("k overflows u32".to_owned()))?;
+        let n_u = u32::try_from(n)
+            .map_err(|_| MovieRollError::Invariant("n overflows u32".to_owned()))?;
+        let has_bias = u32::from(bias_bf16.is_some());
+        let bias_buf = bias_bf16.unwrap_or(&self.dummy_buf);
+
+        let (pipe, grid) = if m <= 4 {
+            (&self.qmv_i8_rowwise_bf16, (n.div_ceil(4), m, 1))
+        } else if m >= 64
+            && n >= 64
+            && let Some(nax64) = self.qmm_i8_rowwise_nax_bm64_bf16.as_ref()
+        {
+            (nax64, (n.div_ceil(64), m.div_ceil(64), 1))
+        } else if m >= 16
+            && let Some(nax32) = self.qmm_i8_rowwise_nax_bf16.as_ref()
+        {
+            (nax32, (n.div_ceil(64), m.div_ceil(32), 1))
+        } else {
+            (
+                &self.qmm_i8_rowwise_bf16,
+                (n.div_ceil(32), m.div_ceil(32), 1),
+            )
+        };
+
+        batch.set_pipeline(pipe);
+        batch.set_slice(0, x_bf16);
+        batch.set_buffer(1, w_i8, 0);
+        batch.set_buffer(2, scales_f32, 0);
+        batch.set_buffer(3, bias_buf, 0);
+        batch.set_slice(4, y_bf16);
+        batch.set_bytes(5, &m_u);
+        batch.set_bytes(6, &k_u);
+        batch.set_bytes(7, &n_u);
+        batch.set_bytes(8, &has_bias);
+        batch.dispatch_threadgroups(grid, (128, 1, 1));
+        Ok(())
+    }
 }

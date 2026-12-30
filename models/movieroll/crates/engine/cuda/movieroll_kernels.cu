@@ -752,3 +752,130 @@ TENSA_KERNEL_BOUNDS(256, 4) mr_vae_causal_attn_bf16(
         if (c < c_dim) out[q_base + c] = f32_to_bf16(acc[r] * inv_l);
     }
 }
+
+TENSA_KERNEL_BOUNDS(256, 4) mr_vae_im2col_causal_3d_vec8_bf16(
+    TENSA_GRID_PARAM,
+    const uint4* x,
+    const uint4* cache,
+    uint4* cols,
+    uint t_in,
+    uint h_in,
+    uint w_in,
+    uint c_in,
+    uint cache_t,
+    uint row_start,
+    uint tile_rows
+) {
+    const uint c8 = c_in >> 3;
+    const ulong row_stride8 = static_cast<ulong>(27u) * c8;
+    const ulong total8 = static_cast<ulong>(tile_rows) * row_stride8;
+    const ulong gid = static_cast<ulong>(thread_position_in_grid().x);
+    if (gid >= total8) return;
+
+    const ulong local_row = gid / row_stride8;
+    const ulong out_row = static_cast<ulong>(row_start) + local_row;
+    const uint col8 = static_cast<uint>(gid - local_row * row_stride8);
+    const uint c = col8 % c8;
+    const uint k_idx = col8 / c8;
+    const uint kw = k_idx % 3u;
+    const uint kh = (k_idx / 3u) % 3u;
+    const uint kt = k_idx / 9u;
+
+    const uint ow = static_cast<uint>(out_row % w_in);
+    const ulong rem = out_row / w_in;
+    const uint oh = static_cast<uint>(rem % h_in);
+    const uint ot = static_cast<uint>(rem / h_in);
+
+    int ih = static_cast<int>(oh) + static_cast<int>(kh) - 1;
+    if (ih < 0) ih = 0;
+    if (ih >= static_cast<int>(h_in)) ih = static_cast<int>(h_in) - 1;
+    int iw = static_cast<int>(ow) + static_cast<int>(kw) - 1;
+    if (iw < 0) iw = 0;
+    if (iw >= static_cast<int>(w_in)) iw = static_cast<int>(w_in) - 1;
+    const int it = static_cast<int>(ot) + static_cast<int>(kt) - 2;
+
+    if (it < 0) {
+        if (cache_t > 0u) {
+            int ct = static_cast<int>(cache_t) + it;
+            if (ct < 0) ct = 0;
+            if (ct >= static_cast<int>(cache_t)) ct = static_cast<int>(cache_t) - 1;
+            const ulong idx8 = ((static_cast<ulong>(ct) * h_in + ih) * w_in + iw) * c8 + c;
+            cols[gid] = cache[idx8];
+        } else {
+            const ulong idx8 = (static_cast<ulong>(ih) * w_in + iw) * c8 + c;
+            cols[gid] = x[idx8];
+        }
+    } else {
+        const uint ut = (static_cast<uint>(it) < t_in) ? static_cast<uint>(it) : (t_in - 1u);
+        const ulong idx8 = ((static_cast<ulong>(ut) * h_in + ih) * w_in + iw) * c8 + c;
+        cols[gid] = x[idx8];
+    }
+}
+
+TENSA_KERNEL_BOUNDS(256, 4) mr_layernorm_affine_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const bf16_t* weight,
+    const bf16_t* bias,
+    bf16_t* out,
+    uint dim,
+    float eps
+) {
+    __shared__ float s_sum[8];
+    __shared__ float s_sq[8];
+    const uint row = threadgroup_position_in_grid().x;
+    const uint tid = threadIdx.x;
+    const uint warp = tid >> 5;
+    const uint lane = tid & 31u;
+    const ulong base = static_cast<ulong>(row) * dim;
+
+    float lsum = 0.0f;
+    float lsq = 0.0f;
+    for (uint c = tid; c < dim; c += 256u) {
+        float v = bf16_to_f32(x[base + c]);
+        lsum += v;
+        lsq = fmaf(v, v, lsq);
+    }
+    lsum = simd_sum(lsum);
+    lsq = simd_sum(lsq);
+    if (lane == 0u) {
+        s_sum[warp] = lsum;
+        s_sq[warp] = lsq;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float mean = 0.0f;
+        float sq = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) {
+            mean += s_sum[i];
+            sq += s_sq[i];
+        }
+        mean /= static_cast<float>(dim);
+        const float var = fmaxf(sq / static_cast<float>(dim) - mean * mean, 0.0f);
+        s_sum[0] = mean;
+        s_sq[0] = rsqrtf(var + eps);
+    }
+    __syncthreads();
+    const float mean = s_sum[0];
+    const float inv_std = s_sq[0];
+    for (uint c = tid; c < dim; c += 256u) {
+        const float n = (bf16_to_f32(x[base + c]) - mean) * inv_std;
+        const float w = bf16_to_f32(weight[c]);
+        const float b = bf16_to_f32(bias[c]);
+        out[base + c] = f32_to_bf16(fmaf(n, w, b));
+    }
+}
+
+TENSA_KERNEL_BOUNDS(256, 4) mr_add_row_bias_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const bf16_t* row_bias,
+    bf16_t* out,
+    uint total,
+    uint dim
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= total) return;
+    const uint col = gid % dim;
+    out[gid] = f32_to_bf16(bf16_to_f32(x[gid]) + bf16_to_f32(row_bias[col]));
+}

@@ -8,6 +8,8 @@ pub mod block;
 pub mod gpu_block;
 #[cfg(any(target_os = "macos", feature = "cuda"))]
 pub mod gpu_dit;
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+pub mod gpu_refiner;
 pub mod refiner;
 pub mod weights;
 

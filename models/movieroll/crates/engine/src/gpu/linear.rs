@@ -194,41 +194,57 @@ impl GpuLinear {
                 weight_i8,
                 scales_f32,
             } => {
-                #[cfg(feature = "cuda")]
-                if gpu.try_linear_int8_w8a8_cuda(
-                    batch,
-                    x,
-                    weight_i8,
-                    scales_f32,
-                    bias,
-                    y,
-                    m,
-                    self.in_features,
-                    self.out_features,
-                )? {
-                    return Ok(());
-                }
-                let bytes = self.out_features * self.in_features * 2;
-                gpu.with_dequant_scratch(bytes, |scratch| {
-                    gpu.dequant_i8_rowwise_bf16(
-                        batch,
-                        BufferSlice::whole(weight_i8),
-                        BufferSlice::whole(scales_f32),
-                        BufferSlice::whole(scratch),
-                        self.out_features,
-                        self.in_features,
-                    )?;
-                    gpu.linear_bf16(
+                #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+                {
+                    gpu.linear_int8_rowwise_metal(
                         batch,
                         x,
-                        scratch,
+                        weight_i8,
+                        scales_f32,
                         bias,
                         y,
                         m,
                         self.in_features,
                         self.out_features,
                     )
-                })
+                }
+                #[cfg(feature = "cuda")]
+                {
+                    if gpu.try_linear_int8_w8a8_cuda(
+                        batch,
+                        x,
+                        weight_i8,
+                        scales_f32,
+                        bias,
+                        y,
+                        m,
+                        self.in_features,
+                        self.out_features,
+                    )? {
+                        return Ok(());
+                    }
+                    let bytes = self.out_features * self.in_features * 2;
+                    gpu.with_dequant_scratch(bytes, |scratch| {
+                        gpu.dequant_i8_rowwise_bf16(
+                            batch,
+                            BufferSlice::whole(weight_i8),
+                            BufferSlice::whole(scales_f32),
+                            BufferSlice::whole(scratch),
+                            self.out_features,
+                            self.in_features,
+                        )?;
+                        gpu.linear_bf16(
+                            batch,
+                            x,
+                            scratch,
+                            bias,
+                            y,
+                            m,
+                            self.in_features,
+                            self.out_features,
+                        )
+                    })
+                }
             }
         }
     }
