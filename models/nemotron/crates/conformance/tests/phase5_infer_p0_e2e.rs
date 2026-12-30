@@ -469,12 +469,13 @@ fn e2e_ssm_state_precision_fp32_fp16_int8_16step_parity_and_memory() {
     let cfg =
         NemotronConfig::from_json_bytes(small_hybrid_config_json("").as_bytes()).expect("cfg");
     let mut ref_model = NemotronRefModel::synthetic(cfg.clone(), 0x55A4_2026);
-    // Give synthetic MoE routers deterministic bias separation so BF16 vs FP32 rounding never
-    // flips an artificial near-tie between top-2 experts across 16 decode steps x 2 MoE layers.
+    // Give synthetic MoE routers deterministic bias separation (> 1.0, exceeding the full (0, 1)
+    // sigmoid span) so BF16 Tensor Core vs CPU FP32 rounding never flips an artificial near-tie
+    // between top-2 experts across prefill and 16 decode steps x 2 MoE layers.
     for layer in &mut ref_model.layers {
         if let NemotronRefLayer::Moe(moel) = layer {
             for (ei, b) in moel.router_bias.iter_mut().enumerate() {
-                *b += (ei as f32) * 0.08;
+                *b += (ei as f32) * 1.2;
             }
         }
     }
