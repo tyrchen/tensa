@@ -1116,6 +1116,22 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
         let repo = Arc::new(SafetensorsRepo::open(model_dir)?);
         let tc = &config.text_config;
         let ple_disk = opts.ple_disk || ple_disk_from_env();
+        let estimated_weight_bytes = {
+            let total = repo.total_payload_bytes();
+            if ple_disk {
+                // Layer-1 PLE n-gram hash table (~12.23 GiB) is streamed from disk when `ple_disk`.
+                let ple_bytes = repo
+                    .tensor_names()
+                    .filter(|n| n.contains("ple") || n.contains("ngram"))
+                    .filter_map(|n| repo.meta(n).map(|m| m.len_bytes as u64))
+                    .fold(0_u64, u64::saturating_add);
+                total.saturating_sub(ple_bytes)
+            } else {
+                total
+            }
+        };
+        let _load_reservation =
+            SafetensorsRepo::preflight_bytes(ctx.as_ref(), estimated_weight_bytes, "qwen4")?;
 
         // Detect weight prefix & HF/mlx-vlm offset-norm (`1 + w`) convention.
         let (root_pfx, lm_head_key, fold_one) = detect_prefix_and_fold(&repo)?;

@@ -962,6 +962,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
     /// are missing, have unexpected dtypes/shapes, or fail GPU allocation.
     pub fn load_from_dir(dev: &B, dir: &Path, cfg: &Inkling2TextConfig) -> Result<Self> {
         let repo = SafetensorsRepo::open(dir)?;
+        let _load_reservation = repo.preflight_memory_check(dev, 0, "inkling2")?;
         let dense = SharedDenseWeights::load_from_repo(dev, &repo, cfg)?;
         let mut experts = Vec::with_capacity(cfg.num_hidden_layers);
         let mut exp_total = 0u64;

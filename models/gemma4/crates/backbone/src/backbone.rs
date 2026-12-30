@@ -344,6 +344,14 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         let config = Gemma4ModelConfig::load_from_dir(model_dir)?;
         let kernels = Gemma4Kernels::load(dev.as_ref())?;
         let repo = SafetensorsRepo::open(model_dir)?;
+        let raw_bytes = repo.total_payload_bytes();
+        let estimated_weight_bytes = match options.quant_mode {
+            BaseQuantMode::Q4 { .. } => raw_bytes.saturating_mul(35) / 100,
+            BaseQuantMode::Q8 { .. } => raw_bytes.saturating_mul(60) / 100,
+            BaseQuantMode::Bf16 => raw_bytes,
+        };
+        let _load_reservation =
+            SafetensorsRepo::preflight_bytes(dev.as_ref(), estimated_weight_bytes, "gemma4")?;
 
         let mut tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))
             .map_err(|e| Gemma4Error::Tokenizer(e.to_string()))?;

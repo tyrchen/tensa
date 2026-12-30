@@ -195,6 +195,9 @@ impl MetalBuffer {
         // in place; updates use write-temp + atomic rename). Mapping is read-only (`PROT_READ`).
         #[allow(unsafe_code)]
         let mmap = unsafe { MmapOptions::new().offset(offset).len(map_len).map(&file)? };
+        // Hint the OS to prefetch pages asynchronously so the first GPU kernel dispatch avoids
+        // demand-paging TTFT stalls (`clade:DES-577` Scheme B).
+        let _ = mmap.advise(memmap2::Advice::WillNeed);
         let Some(ptr) = NonNull::new(mmap.as_ptr().cast_mut().cast::<c_void>()) else {
             return Err(BackendError::Allocation(
                 "mmap returned null pointer".to_owned(),

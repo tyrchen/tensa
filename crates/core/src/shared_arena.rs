@@ -25,6 +25,16 @@ pub const SHARED_ARENA_PAGE_BYTES: usize = 16 * 1024;
 /// Environment variable overriding the shared arena cache directory.
 pub const SHARED_ARENA_DIR_ENV: &str = "TENSA_SHARED_ARENA_DIR";
 
+/// Environment variable toggling shared `.arena` mapping (`"0"` / `"off"` disables; default on).
+pub const SHARED_ARENA_ENABLED_ENV: &str = "TENSA_SHARED_ARENA";
+
+/// Environment variable overriding the LRU disk quota for cached `.arena` files in GiB (default
+/// `80`).
+pub const SHARED_ARENA_MAX_GIB_ENV: &str = "TENSA_SHARED_ARENA_MAX_GIB";
+
+/// Default maximum total size of cached `.arena` files on disk (`80 GiB`).
+pub const DEFAULT_SHARED_ARENA_MAX_BYTES: u64 = 80 * 1024 * 1024 * 1024;
+
 /// Current metadata schema version for `.meta.json` sidecar files.
 const SCHEMA_VERSION: u32 = 1;
 
@@ -216,6 +226,30 @@ impl SharedArenaCache {
             .join("arenas")
     }
 
+    /// Returns `true` unless `TENSA_SHARED_ARENA` is explicitly disabled (`"0"` / `"off"`).
+    #[must_use]
+    pub fn is_enabled() -> bool {
+        !matches!(
+            std::env::var(SHARED_ARENA_ENABLED_ENV)
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "disabled")
+        )
+    }
+
+    /// Resolves the configured disk quota in bytes (`TENSA_SHARED_ARENA_MAX_GIB`, default `80
+    /// GiB`).
+    #[must_use]
+    pub fn max_quota_bytes() -> u64 {
+        std::env::var(SHARED_ARENA_MAX_GIB_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(DEFAULT_SHARED_ARENA_MAX_BYTES, |gib| {
+                gib.saturating_mul(1024 * 1024 * 1024)
+            })
+    }
+
     /// Creates a cache rooted at `dir`.
     #[must_use]
     pub const fn new(dir: PathBuf) -> Self {
@@ -362,6 +396,7 @@ impl SharedArenaCache {
                     path = %arena_path.display(),
                     "materialized 16 KiB-aligned shared weight arena cache"
                 );
+                let _ = self.prune_to_quota(Self::max_quota_bytes(), Some(key));
                 Ok((arena_path, meta))
             }
             Err(err) => {
@@ -370,6 +405,85 @@ impl SharedArenaCache {
                 Err(err)
             }
         }
+    }
+
+    /// Prunes the oldest `.arena` cache entries (by modification time) until total disk usage
+    /// in `self.dir` is at or below `max_bytes`, returning bytes reclaimed.
+    ///
+    /// Never removes `protect_key` or any entry whose `.build.lock` is actively held by another
+    /// process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Io`] if the cache directory cannot be read.
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    pub fn prune_to_quota(&self, max_bytes: u64, protect_key: Option<&str>) -> Result<u64> {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return Ok(0);
+        };
+        let mut items: Vec<(String, PathBuf, u64, SystemTime)> = Vec::new();
+        let mut total_bytes = 0_u64;
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(key) = name.strip_suffix(".arena") else {
+                continue;
+            };
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let len = meta.len();
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            total_bytes = total_bytes.saturating_add(len);
+            items.push((key.to_owned(), path, len, mtime));
+        }
+
+        if total_bytes <= max_bytes {
+            return Ok(0);
+        }
+
+        // Evict oldest-modified arenas first.
+        items.sort_by_key(|(_, _, _, mtime)| *mtime);
+
+        let mut reclaimed = 0_u64;
+        for (key, arena_path, len, _) in items {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            if protect_key == Some(key.as_str()) {
+                continue;
+            }
+            let lock_path = self.dir.join(format!("{key}.build.lock"));
+            if let Ok(lock_file) = OpenOptions::new().read(true).write(true).open(&lock_path) {
+                match lock_file.try_lock() {
+                    Ok(()) => {
+                        let _ = lock_file.unlock();
+                    }
+                    Err(_) => {
+                        // Actively being materialized by another process; skip safely.
+                        continue;
+                    }
+                }
+            }
+            if std::fs::remove_file(&arena_path).is_ok() {
+                let _ = std::fs::remove_file(self.dir.join(format!("{key}.meta.json")));
+                let _ = std::fs::remove_file(&lock_path);
+                total_bytes = total_bytes.saturating_sub(len);
+                reclaimed = reclaimed.saturating_add(len);
+            }
+        }
+        if reclaimed > 0 {
+            tracing::info!(
+                dir = %self.dir.display(),
+                reclaimed_mib = reclaimed / (1024 * 1024),
+                remaining_mib = total_bytes / (1024 * 1024),
+                "pruned LRU shared weight arenas to disk quota"
+            );
+        }
+        Ok(reclaimed)
     }
 
     #[allow(clippy::disallowed_methods)]
@@ -446,5 +560,34 @@ mod tests {
         assert!(!called, "cache hit must not re-run writer");
         assert_eq!(path1, path2);
         assert_eq!(meta1, meta2);
+    }
+
+    #[test]
+    fn test_shared_arena_prune_to_quota_evicts_oldest_and_protects_target() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache = SharedArenaCache::new(tmp.path().to_path_buf());
+        let data = vec![0xCD_u8; 4096];
+
+        let (p1, _) = cache
+            .get_or_materialize("oldest_v1", data.len(), |w| w.write_bytes(&data))
+            .expect("materialize 1");
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let (p2, _) = cache
+            .get_or_materialize("middle_v1", data.len(), |w| w.write_bytes(&data))
+            .expect("materialize 2");
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let (p3, _) = cache
+            .get_or_materialize("newest_v1", data.len(), |w| w.write_bytes(&data))
+            .expect("materialize 3");
+
+        // Quota of 1 page (16 KiB) with `newest_v1` protected must evict `oldest_v1` and
+        // `middle_v1`.
+        let reclaimed = cache
+            .prune_to_quota(SHARED_ARENA_PAGE_BYTES as u64, Some("newest_v1"))
+            .expect("prune");
+        assert_eq!(reclaimed, (SHARED_ARENA_PAGE_BYTES * 2) as u64);
+        assert!(!p1.exists());
+        assert!(!p2.exists());
+        assert!(p3.exists());
     }
 }

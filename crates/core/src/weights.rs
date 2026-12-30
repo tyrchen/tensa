@@ -74,6 +74,7 @@ impl ShardTensorMeta {
 pub struct SafetensorsRepo {
     #[allow(clippy::disallowed_types)]
     shards: Vec<File>,
+    shard_fingerprints: Vec<(u64, u64)>,
     tensors: HashMap<String, ShardTensorMeta>,
     metadata: HashMap<String, serde_json::Value>,
 }
@@ -209,12 +210,21 @@ impl SafetensorsRepo {
     #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn open_shards(shard_paths: &[PathBuf], label: &Path) -> Result<Self> {
         let mut shards = Vec::with_capacity(shard_paths.len());
+        let mut shard_fingerprints = Vec::with_capacity(shard_paths.len());
         let mut tensors = HashMap::new();
         let mut metadata = HashMap::new();
 
         for (shard_idx, path) in shard_paths.iter().enumerate() {
             let file = File::open(path)?;
-            let file_len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+            let meta = file.metadata()?;
+            let file_len_u64 = meta.len();
+            let mtime_s = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            shard_fingerprints.push((file_len_u64, mtime_s));
+            let file_len = usize::try_from(file_len_u64).unwrap_or(usize::MAX);
             let mut len_buf = [0_u8; 8];
             file.read_exact_at(&mut len_buf, 0)?;
             let header_len = usize::try_from(u64::from_le_bytes(len_buf)).map_err(|_| {
@@ -315,6 +325,7 @@ impl SafetensorsRepo {
         );
         Ok(Self {
             shards,
+            shard_fingerprints,
             tensors,
             metadata,
         })
@@ -678,6 +689,55 @@ impl SafetensorsRepo {
             .fold(0_u64, |acc, meta| acc.saturating_add(meta.len_bytes as u64))
     }
 
+    /// Computes a deterministic, allowlist-valid cache key for [`crate::SharedArenaCache`] from
+    /// shard file lengths, modification timestamps, tensor count, and a caller `tag` (e.g.
+    /// `"qwen3_f16"`).
+    #[must_use]
+    pub fn cache_fingerprint(&self, tag: &str) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(tag.as_bytes());
+        hasher.update(&(self.shards.len() as u64).to_le_bytes());
+        hasher.update(&(self.tensors.len() as u64).to_le_bytes());
+        for &(len, mtime) in &self.shard_fingerprints {
+            hasher.update(&len.to_le_bytes());
+            hasher.update(&mtime.to_le_bytes());
+        }
+        let hex = hasher.finalize().to_hex();
+        let clean_tag: String = tag
+            .bytes()
+            .filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            .take(32)
+            .map(char::from)
+            .collect();
+        if clean_tag.is_empty() {
+            format!("arena_{}", &hex[..32])
+        } else {
+            format!("{clean_tag}_{}", &hex[..32])
+        }
+    }
+
+    /// Pre-flight check ensuring `needed_bytes` fits safely within live OS/GPU memory and
+    /// cross-process reservations (`clade:RFC-169`, `clade:DES-577`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InsufficientMemory`] when safe available memory or wired headroom
+    /// is insufficient.
+    pub fn preflight_bytes<B: Backend>(
+        dev: &B,
+        needed_bytes: u64,
+        label: &str,
+    ) -> Result<Option<crate::memory_guard::MemoryReservation>> {
+        let res = crate::memory_guard::CrossProcessMemoryGuard::default().reserve(
+            dev.memory_telemetry().as_ref(),
+            needed_bytes,
+            label,
+            None,
+        )?;
+        dev.check_memory_available(needed_bytes, label)?;
+        Ok(res)
+    }
+
     /// Pre-flight check ensuring the indexed tensors plus `extra_overhead_bytes` (KV cache,
     /// scratch, dequantization headroom) fit safely within live OS/GPU memory and cross-process
     /// reservations (`clade:RFC-169`, `clade:DES-577`).
@@ -695,13 +755,6 @@ impl SafetensorsRepo {
         let needed = self
             .total_payload_bytes()
             .saturating_add(extra_overhead_bytes);
-        let res = crate::memory_guard::CrossProcessMemoryGuard::default().reserve(
-            dev.memory_telemetry().as_ref(),
-            needed,
-            label,
-            None,
-        )?;
-        dev.check_memory_available(needed, label)?;
-        Ok(res)
+        Self::preflight_bytes(dev, needed, label)
     }
 }

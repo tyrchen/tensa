@@ -74,7 +74,8 @@ pub use profiler::{
 };
 pub use quant::{QuantView, QuantWeight, dequantize_mlx_affine_f32, quantize_bf16_mlx_affine};
 pub use shared_arena::{
-    HashingArenaWriter, SHARED_ARENA_DIR_ENV, SHARED_ARENA_PAGE_BYTES, SharedArenaCache,
+    DEFAULT_SHARED_ARENA_MAX_BYTES, HashingArenaWriter, SHARED_ARENA_DIR_ENV,
+    SHARED_ARENA_ENABLED_ENV, SHARED_ARENA_MAX_GIB_ENV, SHARED_ARENA_PAGE_BYTES, SharedArenaCache,
     SharedArenaMeta, align_arena_file_len, validate_arena_key,
 };
 pub use sleep_pool::{

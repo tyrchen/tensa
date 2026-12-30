@@ -7,8 +7,7 @@
 use anyhow::{Result, ensure};
 use tensa_core::{
     Backend, BackendError, CommandList, DeviceBuffer, KernelEncoder, KernelLibrary, MemoryPolicy,
-    MemoryPressure, Placement, ResidencySet, SHARED_ARENA_PAGE_BYTES, SharedArenaCache,
-    UnifiedArenaBuilder,
+    Placement, ResidencySet, SHARED_ARENA_PAGE_BYTES, SharedArenaCache, UnifiedArenaBuilder,
 };
 use tensa_metal::MetalContext;
 
@@ -137,10 +136,133 @@ fn test_wire_buffers_succeeds_for_small_allocations() -> Result<()> {
     let res = ctx.wire_buffers(&[&b1, &b2])?;
     if ctx.supports_residency_sets() {
         let tel = ctx.memory_telemetry();
-        let pressure_ok = tel.is_none_or(|t| t.pressure < MemoryPressure::Warning);
-        if pressure_ok {
+        let wiring_allowed = tel
+            .as_ref()
+            .is_none_or(|t| MemoryPolicy::default().check_wiring(t, 8192).is_ok());
+        if wiring_allowed {
             ensure!(res.allocated_bytes() > 0 || res.buffer_count() == 2);
         }
     }
+    Ok(())
+}
+
+const BANDWIDTH_SHADER: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void sum_vec4_bandwidth(
+    device const float4* src [[buffer(0)]],
+    device float* partial_out [[buffer(1)]],
+    constant uint& total_vec4 [[buffer(2)]],
+    uint tid [[thread_position_in_grid]],
+    uint grid_size [[threads_per_grid]]
+) {
+    float4 acc = float4(0.0f);
+    for (uint i = tid; i < total_vec4; i += grid_size) {
+        acc += src[i];
+    }
+    partial_out[tid] = acc.x + acc.y + acc.z + acc.w;
+}
+"#;
+
+#[test]
+fn test_ab_benchmark_pread_vs_shared_mmap_madv_willneed_256mib() -> Result<()> {
+    use std::time::Instant;
+
+    const ARENA_BYTES: usize = 256 * 1024 * 1024; // 256 MiB
+    const THREADS: usize = 16_384;
+    const ITERS: usize = 8;
+    let total_vec4 = (ARENA_BYTES / 16) as u32;
+
+    let ctx = MetalContext::new()?;
+    let lib = ctx.compile_source("bw_bench", BANDWIDTH_SHADER)?;
+    let kernel = lib.kernel("sum_vec4_bandwidth")?;
+    let out_buf = ctx.alloc_zeroed_buffer(THREADS * 4, Placement::Host)?;
+
+    let tmp = tempfile::tempdir()?;
+    let cache = SharedArenaCache::new(tmp.path().to_path_buf());
+    let payload = vec![0x3F_u8; ARENA_BYTES]; // non-zero valid float pattern
+
+    let run_bw = |buf: &tensa_metal::MetalBuffer| -> Result<(f64, f64)> {
+        // First dispatch (TTFT proxy)
+        let t_first = Instant::now();
+        {
+            let mut batch = ctx.begin_batch()?;
+            batch.set_kernel(&kernel)?;
+            batch.set_buffer(0, buf.view())?;
+            batch.set_buffer(1, out_buf.view())?;
+            batch.set_bytes(2, &total_vec4)?;
+            batch.dispatch_threads((THREADS, 1, 1), (256, 1, 1))?;
+            batch.commit_and_wait()?;
+        }
+        let first_ms = t_first.elapsed().as_secs_f64() * 1_000.0;
+
+        // Steady-state GPU read bandwidth across ITERS passes.
+        let t_steady = Instant::now();
+        for _ in 0..ITERS {
+            let mut batch = ctx.begin_batch()?;
+            batch.set_kernel(&kernel)?;
+            batch.set_buffer(0, buf.view())?;
+            batch.set_buffer(1, out_buf.view())?;
+            batch.set_bytes(2, &total_vec4)?;
+            batch.dispatch_threads((THREADS, 1, 1), (256, 1, 1))?;
+            batch.commit_and_wait()?;
+        }
+        let steady_s = t_steady.elapsed().as_secs_f64();
+        let gb_per_s = ((ARENA_BYTES * ITERS) as f64 / 1e9) / steady_s;
+        Ok((first_ms, gb_per_s))
+    };
+
+    // Path A: Anonymous `Placement::Host` (`UnifiedArenaBuilder::build`).
+    let t_a_load = Instant::now();
+    let mut b_a = UnifiedArenaBuilder::new();
+    let _ = b_a.push_owned_bytes(payload.clone())?;
+    let (buf_a, _) = b_a.build(&ctx, None)?;
+    let a_load_ms = t_a_load.elapsed().as_secs_f64() * 1_000.0;
+    let (a_first_ms, a_bw) = run_bw(&buf_a)?;
+    let a_sum: Vec<f32> = out_buf.to_vec()?;
+    drop(buf_a);
+
+    // Path B1: Cold `build_shared` (writes 16 KiB-aligned .arena + mmap + MADV_WILLNEED + NoCopy).
+    let t_b_cold = Instant::now();
+    let mut b_b1 = UnifiedArenaBuilder::new();
+    let _ = b_b1.push_owned_bytes(payload.clone())?;
+    let (buf_b1, _, res_b1) = b_b1.build_shared(&ctx, None, &cache, "ab_bench_256m")?;
+    let b_cold_ms = t_b_cold.elapsed().as_secs_f64() * 1_000.0;
+    let (b1_first_ms, b1_bw) = run_bw(&buf_b1)?;
+    let b1_sum: Vec<f32> = out_buf.to_vec()?;
+    ensure!(
+        a_sum == b1_sum,
+        "shared mmap GPU output must match anonymous buffer bit-for-bit"
+    );
+    drop(res_b1);
+    drop(buf_b1);
+
+    // Path B2: Warm reload / second process mapping the exact same `.arena` file.
+    let t_b_warm = Instant::now();
+    let mut b_b2 = UnifiedArenaBuilder::new();
+    let _ = b_b2.push_owned_bytes(payload)?;
+    let (buf_b2, _, res_b2) = b_b2.build_shared(&ctx, None, &cache, "ab_bench_256m")?;
+    let b_warm_ms = t_b_warm.elapsed().as_secs_f64() * 1_000.0;
+    let (b2_first_ms, b2_bw) = run_bw(&buf_b2)?;
+    let b2_sum: Vec<f32> = out_buf.to_vec()?;
+    ensure!(a_sum == b2_sum);
+    drop(res_b2);
+    drop(buf_b2);
+
+    eprintln!(
+        "\n=== Apple Silicon 256 MiB A/B Benchmark (pread anon vs shared \
+         mmap+MADV_WILLNEED+NoCopy) ===\n[A] Anonymous build : load={a_load_ms:6.2} ms | \
+         first_dispatch={a_first_ms:5.2} ms | steady_bw={a_bw:6.1} GB/s\n[B] Shared cold     : \
+         load={b_cold_ms:6.2} ms | first_dispatch={b1_first_ms:5.2} ms | steady_bw={b1_bw:6.1} \
+         GB/s\n[B] Shared warm hit : load={b_warm_ms:6.2} ms | first_dispatch={b2_first_ms:5.2} \
+         ms | steady_bw={b2_bw:6.1} GB/s\n"
+    );
+
+    // Shared mmap steady-state bandwidth must stay within 15% of anonymous StorageModeShared.
+    ensure!(
+        b2_bw >= a_bw * 0.85,
+        "shared mmap bandwidth ({b2_bw:.1} GB/s) regressed >15% vs anonymous ({a_bw:.1} GB/s)"
+    );
     Ok(())
 }
