@@ -1,7 +1,6 @@
 [package]
 name = "tensa-pocketpy-sys"
 description = "Thin C11 FFI and safe single-thread VM wrapper for PocketPy v2.2.1 (isolated unsafe boundary for tensa-script)"
-publish = false
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -9,6 +8,7 @@ license-file.workspace = true
 documentation.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+readme.workspace = true
 
 [dependencies]
 thiserror.workspace = true
