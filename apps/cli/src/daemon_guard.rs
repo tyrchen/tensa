@@ -12,11 +12,12 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use anyhow::{Result, bail};
+use futures_util::future::join_all;
 use reqwest::Client;
 use tensa_core::{
     Backend, CrossProcessMemoryGuard, MemoryPolicy, MemoryPressure, MemoryTelemetry, format_gib,
@@ -62,40 +63,70 @@ impl LiveDaemonInfo {
     }
 }
 
-fn build_probe_client() -> Result<Client> {
-    Client::builder()
-        .connect_timeout(PROBE_CONNECT_TIMEOUT)
-        .timeout(PROBE_REQUEST_TIMEOUT)
-        .build()
-        .map_err(Into::into)
+/// Resolved daemon transport target (preferring UDS when available to bypass TCP port conflicts
+/// and local proxy environment variables).
+#[derive(Debug, Clone)]
+pub struct DaemonTarget {
+    /// HTTP base URL (used for TCP transport or as the logical host over UDS).
+    pub base_url: String,
+    /// Optional reachable Unix Domain Socket path (`~/.tensa/daemon.sock`).
+    pub uds_path: Option<PathBuf>,
 }
 
-/// Probes all registered `tensa-*.json` endpoints in `endpoints_dir`, pruning stale files whose
-/// HTTP endpoint is unreachable.
+fn build_probe_client(uds_path: Option<&Path>) -> Result<Client> {
+    let mut builder = Client::builder()
+        .no_proxy()
+        .connect_timeout(PROBE_CONNECT_TIMEOUT)
+        .timeout(PROBE_REQUEST_TIMEOUT);
+    #[cfg(unix)]
+    if let Some(sock) = uds_path {
+        builder = builder.unix_socket(sock);
+    }
+    #[cfg(not(unix))]
+    let _ = uds_path;
+    builder.build().map_err(Into::into)
+}
+
+fn daemon_client_and_base(record: &EndpointRecord) -> Result<(Client, String)> {
+    #[cfg(unix)]
+    if let Some(ref raw_uds) = record.uds_path {
+        let p = Path::new(raw_uds);
+        if p.exists()
+            && let Ok(client) = build_probe_client(Some(p))
+        {
+            return Ok((client, "http://localhost".to_owned()));
+        }
+    }
+    Ok((
+        build_probe_client(None)?,
+        record.url.trim_end_matches('/').to_owned(),
+    ))
+}
+
+/// Concurrently probes all registered `tensa-*.json` endpoints in `endpoints_dir`, pruning stale
+/// files whose UDS/HTTP endpoint is unreachable (`clade:RFC-169`).
 #[allow(clippy::disallowed_methods)]
 pub async fn discover_live_daemons_in(endpoints_dir: &Path) -> Vec<LiveDaemonInfo> {
     let candidates = discover_endpoints_in(endpoints_dir, "tensa");
     if candidates.is_empty() {
         return Vec::new();
     }
-    let Ok(client) = build_probe_client() else {
-        return Vec::new();
-    };
 
-    let mut live = Vec::new();
-    for (path, record) in candidates {
-        let base = record.url.trim_end_matches('/');
+    let probes = candidates.into_iter().map(|(path, record)| async move {
+        let Ok((client, base)) = daemon_client_and_base(&record) else {
+            return None;
+        };
         let status_url = format!("{base}/v1/runtime/status");
         let Ok(status_resp) = client.get(&status_url).send().await else {
             // Unreachable daemon (likely SIGKILLed before Drop ran): clean up stale registry entry.
             let _ = std::fs::remove_file(&path);
-            continue;
+            return None;
         };
         if !status_resp.status().is_success() {
-            continue;
+            return None;
         }
         let Ok(status) = status_resp.json::<RuntimeStatus>().await else {
-            continue;
+            return None;
         };
 
         let models_url = format!("{base}/v1/runtime/models");
@@ -111,13 +142,14 @@ pub async fn discover_live_daemons_in(endpoints_dir: &Path) -> Vec<LiveDaemonInf
             _ => Vec::new(),
         };
 
-        live.push(LiveDaemonInfo {
+        Some(LiveDaemonInfo {
             record,
             status,
             models,
-        });
-    }
-    live
+        })
+    });
+
+    join_all(probes).await.into_iter().flatten().collect()
 }
 
 /// Discovers live `tensa serve` daemons from the default registry directory.
@@ -125,27 +157,45 @@ pub async fn discover_live_daemons() -> Vec<LiveDaemonInfo> {
     discover_live_daemons_in(&EndpointRegistryGuard::default_dir()).await
 }
 
-/// Resolves the target daemon URL: if the user left `--url` at `default_url` and a live
-/// registered daemon is running at a different local address, automatically targets it.
-pub async fn resolve_daemon_url(configured_url: &str, default_url: &str) -> String {
+/// Resolves the target daemon transport: when `--url` is left at `default_url`, prefers a live
+/// registered daemon's Unix Domain Socket (immune to proxy env vars and port conflicts) or its
+/// registered loopback URL.
+pub async fn resolve_daemon_target(configured_url: &str, default_url: &str) -> DaemonTarget {
     if configured_url.trim_end_matches('/') != default_url.trim_end_matches('/') {
-        return configured_url.to_owned();
-    }
-    // Check if default_url itself responds quickly; if not, fall back to any live registered
-    // daemon.
-    if let Ok(client) = build_probe_client() {
-        let health = format!("{}/health", default_url.trim_end_matches('/'));
-        if let Ok(resp) = client.get(&health).send().await
-            && resp.status().is_success()
-        {
-            return configured_url.to_owned();
-        }
+        return DaemonTarget {
+            base_url: configured_url.to_owned(),
+            uds_path: None,
+        };
     }
     let live = discover_live_daemons().await;
     if let Some(first) = live.first() {
-        return first.record.url.clone();
+        let uds_path = first
+            .record
+            .uds_path
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.exists());
+        return DaemonTarget {
+            base_url: first.record.url.clone(),
+            uds_path,
+        };
     }
-    configured_url.to_owned()
+    // Check default UDS socket even if registry file is absent.
+    let default_uds = EndpointRegistryGuard::default_uds_path();
+    if default_uds.exists()
+        && let Ok(client) = build_probe_client(Some(&default_uds))
+        && let Ok(resp) = client.get("http://localhost/health").send().await
+        && resp.status().is_success()
+    {
+        return DaemonTarget {
+            base_url: configured_url.to_owned(),
+            uds_path: Some(default_uds),
+        };
+    }
+    DaemonTarget {
+        base_url: configured_url.to_owned(),
+        uds_path: None,
+    }
 }
 
 /// Prevents accidentally launching a second `tensa serve` daemon on the same machine unless
@@ -319,12 +369,9 @@ where
         .collect();
 
     if policy.evict_daemon && !evictable_daemons.is_empty() {
-        if let Ok(client) = build_probe_client() {
-            for daemon in &evictable_daemons {
-                let unload_url = format!(
-                    "{}/v1/runtime/models/unload",
-                    daemon.record.url.trim_end_matches('/')
-                );
+        for daemon in &evictable_daemons {
+            if let Ok((client, base)) = daemon_client_and_base(&daemon.record) {
+                let unload_url = format!("{base}/v1/runtime/models/unload");
                 tracing::info!(
                     operation,
                     daemon_pid = daemon.record.pid,
@@ -677,6 +724,106 @@ mod tests {
         .await
         .expect("--evict-daemon should unload idle daemon models and allow local load");
         assert!(evicted.load(Ordering::SeqCst));
+
+        task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_uds_transport_discovery_and_concurrent_stale_pruning() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Plant 16 stale unreachable endpoint files to verify concurrent pruning.
+        for i in 0..16_u32 {
+            let pid = 800_000 + i;
+            let stale = EndpointRecord {
+                schema_version: 1,
+                service: "tensa".to_owned(),
+                pid,
+                url: "http://127.0.0.1:1".to_owned(),
+                model: "stale".to_owned(),
+                variant: "native".to_owned(),
+                capabilities: vec![],
+                managed_by: "test".to_owned(),
+                started_at_unix_s: u64::from(i),
+                uds_path: None,
+            };
+            std::fs::write(
+                tmp.path().join(format!("tensa-{pid}.json")),
+                serde_json::to_vec(&stale).expect("json"),
+            )
+            .expect("write");
+        }
+
+        // Serve a mock daemon strictly over a Unix Domain Socket (with an unreachable TCP URL!).
+        let sock_path = tmp.path().join("daemon.sock");
+        let uds_listener = tokio::net::UnixListener::bind(&sock_path).expect("bind uds");
+        let app = Router::new()
+            .route(
+                "/v1/runtime/status",
+                get(|| async {
+                    Json(RuntimeStatus {
+                        device_name: "UDS Mock Metal".to_owned(),
+                        backend: "metal".to_owned(),
+                        metal_tier: Some("metal4".to_owned()),
+                        recommended_max_working_set_bytes: 48 * GIB,
+                        memory_budget_bytes: 37 * GIB,
+                        device_allocated_bytes: 0,
+                        tracked_model_bytes: 0,
+                        loaded_models: 0,
+                        registered_models: 0,
+                        system_available_bytes: None,
+                        system_wired_bytes: None,
+                        memory_pressure: Some("normal".to_owned()),
+                        effective_budget_bytes: None,
+                    })
+                }),
+            )
+            .route(
+                "/v1/runtime/models",
+                get(|| async { Json(serde_json::json!({ "models": [] })) }),
+            );
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(uds_listener, app).await;
+        });
+
+        let uds_pid = std::process::id().wrapping_add(200_000);
+        let uds_rec = EndpointRecord {
+            schema_version: 1,
+            service: "tensa".to_owned(),
+            pid: uds_pid,
+            url: "http://127.0.0.1:1".to_owned(),
+            model: "uds-only".to_owned(),
+            variant: "native".to_owned(),
+            capabilities: vec!["chat".to_owned()],
+            managed_by: "test".to_owned(),
+            started_at_unix_s: 1_800_000_000,
+            uds_path: Some(sock_path.display().to_string()),
+        };
+        std::fs::write(
+            tmp.path().join(format!("tensa-{uds_pid}.json")),
+            serde_json::to_vec(&uds_rec).expect("json"),
+        )
+        .expect("write uds rec");
+
+        let live = discover_live_daemons_in(tmp.path()).await;
+        assert_eq!(live.len(), 1, "only UDS daemon should be discovered");
+        assert_eq!(live[0].status.device_name, "UDS Mock Metal");
+        for i in 0..16_u32 {
+            assert!(
+                !tmp.path()
+                    .join(format!("tensa-{}.json", 800_000 + i))
+                    .exists(),
+                "stale endpoint {i} must be pruned concurrently"
+            );
+        }
+
+        // Verify `TensaClient::new_with_uds` talks directly to the UDS daemon.
+        let client =
+            crate::client::TensaClient::new_with_uds("http://127.0.0.1:1", Some(&sock_path))
+                .expect("uds client");
+        let st = client.status().await.expect("status over uds");
+        assert_eq!(st.device_name, "UDS Mock Metal");
 
         task.abort();
     }

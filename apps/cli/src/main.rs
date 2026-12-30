@@ -40,8 +40,8 @@ use crate::{
     chat::{ChatCliOptions, run_chat},
     client::TensaClient,
     daemon_guard::{
-        DaemonGuardPolicy, ensure_no_duplicate_serve_in, estimate_local_model_bytes,
-        guard_local_gpu_load, resolve_daemon_url,
+        DaemonGuardPolicy, DaemonTarget, ensure_no_duplicate_serve_in, estimate_local_model_bytes,
+        guard_local_gpu_load, resolve_daemon_target,
     },
     hub::{DEFAULT_MODEL_PRESET, HubOptions, resolve_or_download_model},
 };
@@ -1076,7 +1076,7 @@ async fn main() -> Result<()> {
         evict_daemon: cli.evict_daemon,
         strict_no_local: cli.strict_no_local,
     };
-    let effective_url = if matches!(
+    let daemon_target = if matches!(
         cli.command,
         Command::Ps
             | Command::Models
@@ -1094,10 +1094,14 @@ async fn main() -> Result<()> {
             | Command::Decide(_)
             | Command::Embed(_)
     ) {
-        resolve_daemon_url(&cli.url, DEFAULT_URL).await
+        resolve_daemon_target(&cli.url, DEFAULT_URL).await
     } else {
-        cli.url.clone()
+        DaemonTarget {
+            base_url: cli.url.clone(),
+            uds_path: None,
+        }
     };
+    let effective_url = daemon_target.base_url.clone();
 
     match cli.command {
         Command::Hardware => cmd_hardware(),
@@ -1136,17 +1140,17 @@ async fn main() -> Result<()> {
             .await
         }
         Command::Serve(args) => cmd_serve(*args).await,
-        Command::Ps => cmd_ps(&effective_url).await,
-        Command::Models => cmd_models(&effective_url).await,
+        Command::Ps => cmd_ps(&daemon_target).await,
+        Command::Models => cmd_models(&daemon_target).await,
         Command::Load {
             model_id,
             pin,
             keep_alive_s,
-        } => cmd_load(&effective_url, &model_id, pin, keep_alive_s).await,
+        } => cmd_load(&daemon_target, &model_id, pin, keep_alive_s).await,
         Command::Unload { model_id, all } => {
-            cmd_unload(&effective_url, model_id.as_deref(), all).await
+            cmd_unload(&daemon_target, model_id.as_deref(), all).await
         }
-        Command::Jobs { cancel } => cmd_jobs(&effective_url, cancel.as_deref()).await,
+        Command::Jobs { cancel } => cmd_jobs(&daemon_target, cancel.as_deref()).await,
         Command::Pull {
             model,
             list,
@@ -1961,8 +1965,8 @@ async fn studio_router(studio_dir: Option<PathBuf>) -> Option<axum::Router> {
     tensa_studio::router(studio_dir.as_deref()).await
 }
 
-async fn cmd_ps(url: &str) -> Result<()> {
-    let client = TensaClient::new(url)?;
+async fn cmd_ps(target: &DaemonTarget) -> Result<()> {
+    let client = TensaClient::new_with_uds(&target.base_url, target.uds_path.as_deref())?;
     let status = client.status().await?;
     let models = client.models().await?;
     let mut out = io::stdout().lock();
@@ -2009,8 +2013,8 @@ async fn cmd_ps(url: &str) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_models(url: &str) -> Result<()> {
-    let client = TensaClient::new(url)?;
+async fn cmd_models(target: &DaemonTarget) -> Result<()> {
+    let client = TensaClient::new_with_uds(&target.base_url, target.uds_path.as_deref())?;
     let models = client.models().await?;
     let mut out = io::stdout().lock();
     writeln!(
@@ -2035,8 +2039,13 @@ async fn cmd_models(url: &str) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_load(url: &str, model_id: &str, pin: bool, keep_alive_s: Option<u64>) -> Result<()> {
-    let client = TensaClient::new(url)?;
+async fn cmd_load(
+    target: &DaemonTarget,
+    model_id: &str,
+    pin: bool,
+    keep_alive_s: Option<u64>,
+) -> Result<()> {
+    let client = TensaClient::new_with_uds(&target.base_url, target.uds_path.as_deref())?;
     let snap = client.load_model(model_id, pin, keep_alive_s).await?;
     let mut out = io::stdout().lock();
     writeln!(
@@ -2050,16 +2059,16 @@ async fn cmd_load(url: &str, model_id: &str, pin: bool, keep_alive_s: Option<u64
     Ok(())
 }
 
-async fn cmd_unload(url: &str, model_id: Option<&str>, all: bool) -> Result<()> {
-    let client = TensaClient::new(url)?;
+async fn cmd_unload(target: &DaemonTarget, model_id: Option<&str>, all: bool) -> Result<()> {
+    let client = TensaClient::new_with_uds(&target.base_url, target.uds_path.as_deref())?;
     let val = client.unload_model(model_id, all).await?;
     let mut out = io::stdout().lock();
     writeln!(out, "{}", serde_json::to_string_pretty(&val)?)?;
     Ok(())
 }
 
-async fn cmd_jobs(url: &str, cancel: Option<&str>) -> Result<()> {
-    let client = TensaClient::new(url)?;
+async fn cmd_jobs(target: &DaemonTarget, cancel: Option<&str>) -> Result<()> {
+    let client = TensaClient::new_with_uds(&target.base_url, target.uds_path.as_deref())?;
     let mut out = io::stdout().lock();
     if let Some(id) = cancel {
         let rec = client.cancel_job(id).await?;

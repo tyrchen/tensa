@@ -146,6 +146,22 @@ impl MetalBuffer {
 
         let file = File::open(path)?;
         let file_len = file.metadata()?.len();
+        let logical_end =
+            offset
+                .checked_add(len_bytes as u64)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "MetalBuffer::from_readonly_file",
+                    reason: "offset + len_bytes overflow".to_owned(),
+                })?;
+        if logical_end > file_len {
+            return Err(BackendError::InvalidArgs {
+                kernel: "MetalBuffer::from_readonly_file",
+                reason: format!(
+                    "range {offset}..{logical_end} exceeds file length {file_len} for {}",
+                    path.display()
+                ),
+            });
+        }
         let min_len = len_bytes.max(1);
         let rem = min_len % page_size;
         let map_len = if rem == 0 {
@@ -155,21 +171,13 @@ impl MetalBuffer {
                 .checked_add(page_size - rem)
                 .ok_or_else(|| BackendError::Allocation("mmap length alignment overflow".into()))?
         };
-        let end = offset
-            .checked_add(map_len as u64)
-            .ok_or_else(|| BackendError::InvalidArgs {
-                kernel: "MetalBuffer::from_readonly_file",
-                reason: "offset + aligned length overflow".to_owned(),
-            })?;
-        if end > file_len {
-            return Err(BackendError::InvalidArgs {
-                kernel: "MetalBuffer::from_readonly_file",
-                reason: format!(
-                    "page-aligned range {offset}..{end} exceeds file length {file_len} for {}",
-                    path.display()
-                ),
-            });
-        }
+        // XNU `mmap` maps full `page_size` pages covering `0..map_len`, zero-filling trailing
+        // bytes beyond `file_len` when an unpadded `.safetensors` shard is mapped directly.
+        let mmap_request_len = if offset.saturating_add(map_len as u64) <= file_len {
+            map_len
+        } else {
+            len_bytes.max(1)
+        };
 
         let policy = MemoryPolicy::default();
         if (map_len as u64) >= policy.large_alloc_guard_bytes
@@ -191,10 +199,15 @@ impl MetalBuffer {
             )));
         }
 
-        // SAFETY: `file` is an immutable content-addressed arena file (never truncated or mutated
-        // in place; updates use write-temp + atomic rename). Mapping is read-only (`PROT_READ`).
+        // SAFETY: `file` is an immutable content-addressed arena or `.safetensors` shard file
+        // (never truncated or mutated in place). Mapping is read-only (`PROT_READ`).
         #[allow(unsafe_code)]
-        let mmap = unsafe { MmapOptions::new().offset(offset).len(map_len).map(&file)? };
+        let mmap = unsafe {
+            MmapOptions::new()
+                .offset(offset)
+                .len(mmap_request_len)
+                .map(&file)?
+        };
         // Hint the OS to prefetch pages asynchronously so the first GPU kernel dispatch avoids
         // demand-paging TTFT stalls (`clade:DES-577` Scheme B).
         let _ = mmap.advise(memmap2::Advice::WillNeed);

@@ -774,6 +774,7 @@ pub struct CudaContext {
     total_mem: usize,
     async_mem_pool: bool,
     allocated: Arc<AtomicUsize>,
+    alloc_check_accum: AtomicUsize,
 }
 
 impl fmt::Debug for CudaContext {
@@ -913,6 +914,7 @@ impl CudaContext {
             total_mem,
             async_mem_pool,
             allocated: Arc::new(AtomicUsize::new(0)),
+            alloc_check_accum: AtomicUsize::new(0),
         })
     }
 
@@ -1586,10 +1588,25 @@ impl Backend for CudaContext {
     }
 
     fn alloc_buffer(&self, len_bytes: usize, placement: Placement) -> Result<CudaBuffer> {
+        const CUMULATIVE_STEP: usize = 128 * 1024 * 1024;
         let policy = tensa_core::MemoryPolicy::default();
-        if (len_bytes as u64) >= policy.large_alloc_guard_bytes
-            && let Some(telemetry) = self.memory_telemetry()
-        {
+        let should_check = if (len_bytes as u64) >= policy.large_alloc_guard_bytes {
+            true
+        } else if len_bytes > 0 {
+            let prev = self
+                .alloc_check_accum
+                .fetch_add(len_bytes, std::sync::atomic::Ordering::Relaxed);
+            if prev.saturating_add(len_bytes) >= CUMULATIVE_STEP {
+                self.alloc_check_accum
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_check && let Some(telemetry) = self.memory_telemetry() {
             policy.check_alloc(&telemetry, len_bytes as u64, 0, "CudaContext::alloc_buffer")?;
         }
         let async_stream = self.async_mem_pool.then_some(&self.stream);

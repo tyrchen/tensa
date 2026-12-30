@@ -543,6 +543,12 @@ impl Backend for CpuContext {
     }
 
     fn alloc_buffer(&self, len_bytes: usize, placement: Placement) -> Result<Self::Buffer> {
+        let alloc_len = len_bytes.max(16);
+        std::alloc::Layout::from_size_align(alloc_len, 256).map_err(|err| {
+            BackendError::Allocation(format!(
+                "invalid CPU buffer layout ({alloc_len} bytes): {err}"
+            ))
+        })?;
         let policy = tensa_core::MemoryPolicy::default();
         if (len_bytes as u64) >= policy.large_alloc_guard_bytes
             && let Some(telemetry) = self.memory_telemetry()
@@ -553,6 +559,12 @@ impl Backend for CpuContext {
     }
 
     fn alloc_zeroed_buffer(&self, len_bytes: usize, placement: Placement) -> Result<Self::Buffer> {
+        let alloc_len = len_bytes.max(16);
+        std::alloc::Layout::from_size_align(alloc_len, 256).map_err(|err| {
+            BackendError::Allocation(format!(
+                "invalid CPU buffer layout ({alloc_len} bytes): {err}"
+            ))
+        })?;
         let policy = tensa_core::MemoryPolicy::default();
         if (len_bytes as u64) >= policy.large_alloc_guard_bytes
             && let Some(telemetry) = self.memory_telemetry()

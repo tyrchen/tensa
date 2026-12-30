@@ -1071,7 +1071,62 @@ impl ModelManager {
         count
     }
 
-    /// Spawns the background idle-TTL watchdog loop on the current Tokio runtime.
+    /// Proactively evicts idle, unpinned models (oldest-used first) when live OS memory pressure
+    /// reaches `Warning`/`Critical` or safe available memory drops below `2 GiB`, releasing RAM
+    /// back to macOS / host applications without waiting for the idle TTL (`clade:RFC-169`).
+    pub async fn sweep_under_memory_pressure(&self) -> usize {
+        const LOW_HEADROOM_FLOOR_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+        const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
+
+        if !MemoryPolicy::is_enabled() {
+            return 0;
+        }
+        let Some(tel) = self.inner.driver.memory_telemetry() else {
+            return 0;
+        };
+        let policy = MemoryPolicy::default();
+        let safe_avail = policy.safe_available_bytes(&tel, 0);
+        let low_headroom = tel.total_bytes >= FOUR_GIB && safe_avail < LOW_HEADROOM_FLOOR_BYTES;
+        if tel.pressure < tensa_core::MemoryPressure::Warning && !low_headroom {
+            return 0;
+        }
+
+        let victims: Vec<(String, Instant)> = {
+            let guard = lock_or_recover(&self.inner.slots);
+            let mut list: Vec<(String, Instant)> = guard
+                .iter()
+                .filter(|(_, s)| s.state == ModelState::Ready && s.active_leases == 0 && !s.pinned)
+                .map(|(id, s)| (id.clone(), s.last_used_at))
+                .collect();
+            list.sort_by_key(|(_, last_used)| *last_used);
+            list
+        };
+
+        let mut evicted = 0_usize;
+        for (id, _) in victims {
+            tracing::warn!(
+                model_id = %id,
+                pressure = %tel.pressure,
+                safe_available_mib = safe_avail / (1024 * 1024),
+                "proactively unloading idle model due to host memory pressure"
+            );
+            if matches!(self.unload_internal(&id, "memory_pressure").await, Ok(true)) {
+                evicted = evicted.saturating_add(1);
+                if let Some(updated) = self.inner.driver.memory_telemetry() {
+                    let updated_safe = policy.safe_available_bytes(&updated, 0);
+                    let still_low =
+                        updated.total_bytes >= FOUR_GIB && updated_safe < LOW_HEADROOM_FLOOR_BYTES;
+                    if updated.pressure < tensa_core::MemoryPressure::Warning && !still_low {
+                        break;
+                    }
+                }
+            }
+        }
+        evicted
+    }
+
+    /// Spawns the background idle-TTL and memory-pressure watchdog loop on the current Tokio
+    /// runtime.
     #[must_use]
     pub fn spawn_watchdog(&self) -> WatchdogHandle {
         let manager = self.clone();
@@ -1087,6 +1142,7 @@ impl ModelManager {
                     _ = ticker.tick() => {}
                 }
                 let _ = manager.sweep_expired().await;
+                let _ = manager.sweep_under_memory_pressure().await;
             }
         });
         WatchdogHandle { shutdown, task }
@@ -1683,6 +1739,25 @@ mod tests {
             warn_err,
             Err(RuntimeError::MemoryBudgetExceeded { .. })
         ));
+
+        // Proactively evicts idle model under Warning pressure even with long TTL.
+        tel_state.lock().expect("lock").pressure = tensa_core::MemoryPressure::Normal;
+        let lease_idle = manager
+            .acquire(
+                "small_8g",
+                AcquireOptions {
+                    keep_alive: Some(Duration::from_secs(3600)),
+                    pin: false,
+                },
+            )
+            .await?;
+        drop(lease_idle);
+
+        assert_eq!(manager.sweep_under_memory_pressure().await, 0);
+
+        tel_state.lock().expect("lock").pressure = tensa_core::MemoryPressure::Warning;
+        assert_eq!(manager.sweep_under_memory_pressure().await, 1);
+        assert_eq!(allocated.load(Ordering::Relaxed), 0);
         Ok(())
     }
 }

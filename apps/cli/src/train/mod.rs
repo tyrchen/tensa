@@ -213,6 +213,23 @@ fn maybe_print_plan(
     plan_json_flag: bool,
 ) -> Result<bool> {
     if !plan_flag && !plan_json_flag {
+        // Preflight exact peak training VRAM (weights + AdamW optimizer + activations + CCE)
+        // before opening the model or allocating optimizer states (`clade:RFC-169`).
+        if let Ok(cfg) = CausalLmConfig::from_file(&model_dir.join("config.json")) {
+            let mut plan_req = req.clone();
+            if plan_req.num_examples == 0 {
+                plan_req.num_examples = count_jsonl_examples(data_path).unwrap_or(1);
+            }
+            if let Ok(plan) = estimate_training_plan(&cfg, &plan_req)
+                && let Ok(dev) = <tensa::DefaultBackend as tensa_core::Backend>::open()
+            {
+                tensa_core::SafetensorsRepo::preflight_bytes(
+                    &dev,
+                    plan.peak_vram_bytes as u64,
+                    "tensa train (estimated peak VRAM)",
+                )?;
+            }
+        }
         return Ok(false);
     }
 
