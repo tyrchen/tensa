@@ -244,6 +244,9 @@ mod metal_impl {
             assert_eq!(lib.tier(), MetalTier::Metal3);
             assert!(lib.has_function("qmm_tiled_4b"));
             assert!(lib.has_function("moe_grouped_gate_up_swiglu_4b"));
+            assert!(lib.has_function("gdn_step_norm_gated_solo_native"));
+            assert!(lib.has_function("gdn_step_norm_gated_solo_int8_native"));
+            assert!(lib.has_function("moe_router_matvec_bf16_wide_native"));
         }
     }
 }

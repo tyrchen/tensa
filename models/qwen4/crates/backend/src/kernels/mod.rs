@@ -4236,17 +4236,10 @@ impl<B: Backend> Qwen4Kernels<B> {
             params,
         )?;
         batch.barrier()?;
-        if self.gdn_step_norm_gated_solo_typed(
-            batch, q_buf, k_buf, v_buf, g_buf, beta_buf, state_in, state_out, proj_all, norm_w,
-            gated_out, params, 0,
-        )? {
-            return Ok(());
-        }
-        self.gdn_step_only(
-            batch, q_buf, k_buf, v_buf, g_buf, beta_buf, state_in, y_buf, state_out, params,
-        )?;
-        batch.barrier()?;
-        self.gdn_norm_gated(batch, y_buf, proj_all, norm_w, gated_out, params)
+        self.gdn_step_and_norm_gated_typed(
+            batch, q_buf, k_buf, v_buf, g_buf, beta_buf, state_in, y_buf, state_out, proj_all,
+            norm_w, gated_out, params, 0,
+        )
     }
 
     /// Encodes ONLY the parallel BF16 MoE router matvec (`logits[S, E] = x @ gate_w^T`), so callers
@@ -6552,7 +6545,13 @@ impl<B: Backend> Qwen4Kernels<B> {
         params: GdnParams,
         state_mode: u8,
     ) -> Result<bool> {
-        if params.s == 0 || params.s > 4 || params.d != 128 {
+        if params.s == 0
+            || params.s > 4
+            || params.d != 128
+            || params.hv == 0
+            || params.hk == 0
+            || !params.hv.is_multiple_of(params.hk)
+        {
             return Ok(false);
         }
         let kern = match state_mode {
@@ -6577,6 +6576,56 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_bytes(10, &params)?;
         batch.dispatch_threadgroups((1, params.hv as usize, 1), (32, 16, 1))?;
         Ok(true)
+    }
+
+    /// Encodes DeltaNet recurrence + gated RMSNorm for any `state_mode` (`0=FP32`, `1=FP16`,
+    /// `2=INT8`), dispatching the single-kernel fused solo/MTP path when supported and falling
+    /// back to `gdn_step_only_typed + barrier + gdn_norm_gated` otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_step_and_norm_gated_typed(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_buf: B::View<'_>,
+        v_buf: B::View<'_>,
+        g_buf: B::View<'_>,
+        beta_buf: B::View<'_>,
+        state_in: B::View<'_>,
+        y_buf: B::View<'_>,
+        state_out: B::View<'_>,
+        proj_all: B::View<'_>,
+        norm_w: B::View<'_>,
+        gated_out: B::View<'_>,
+        params: GdnParams,
+        state_mode: u8,
+    ) -> Result<()> {
+        if self.gdn_step_norm_gated_solo_typed(
+            batch,
+            B::reborrow(q_buf),
+            B::reborrow(k_buf),
+            B::reborrow(v_buf),
+            B::reborrow(g_buf),
+            B::reborrow(beta_buf),
+            B::reborrow(state_in),
+            B::reborrow(state_out),
+            B::reborrow(proj_all),
+            B::reborrow(norm_w),
+            B::reborrow(gated_out),
+            params,
+            state_mode,
+        )? {
+            return Ok(());
+        }
+        self.gdn_step_only_typed(
+            batch, q_buf, k_buf, v_buf, g_buf, beta_buf, state_in, y_buf, state_out, params,
+            state_mode,
+        )?;
+        batch.barrier()?;
+        self.gdn_norm_gated(batch, y_buf, proj_all, norm_w, gated_out, params)
     }
 
     /// Encodes Gated DeltaNet Conv1d state rollback after partial speculative accept.

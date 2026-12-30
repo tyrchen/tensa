@@ -51,7 +51,10 @@ fn gpu_addr<B: Backend>(buf: &B::Buffer) -> Result<u64, Box<dyn std::error::Erro
         .ok_or_else(|| "backend does not expose gpu_address".into())
 }
 
-fn run_gdn_int8_parity<B: Qwen4Backend>(ctx: B) -> Result<(), Box<dyn std::error::Error>> {
+fn run_gdn_int8_parity<B: Qwen4Backend>(
+    ctx: B,
+    require_fused_solo: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let pipes = Qwen4Kernels::load(&ctx)?;
     assert!(
         pipes.has_gdn_int8_state(),
@@ -592,6 +595,13 @@ fn run_gdn_int8_parity<B: Qwen4Backend>(ctx: B) -> Result<(), Box<dyn std::error
                 )?;
                 batch.commit_and_wait()?;
 
+                if require_fused_solo {
+                    assert!(
+                        ran_fused,
+                        "expected fused solo GDN kernel to run on this backend \
+                         (mode={state_mode}, s={s}, in_place={in_place})"
+                    );
+                }
                 if ran_fused {
                     let mut o_ref = vec![bf16::ZERO; (s * hv_d) as usize];
                     let mut o_fus = vec![bf16::ZERO; (s * hv_d) as usize];
@@ -622,6 +632,74 @@ fn run_gdn_int8_parity<B: Qwen4Backend>(ctx: B) -> Result<(), Box<dyn std::error
         }
     }
 
+    // Verify unsupported storage modes / sequence lengths cleanly return `Ok(false)`.
+    {
+        let mut batch = ctx.begin_batch()?;
+        let dummy = ctx.alloc_zeroed_buffer(4096, Placement::Device)?;
+        let fp16_unsupported = pipes.gdn_step_norm_gated_solo_typed(
+            &mut batch,
+            dummy.view(),
+            dummy.view(),
+            dummy.view(),
+            dummy.view(),
+            dummy.view(),
+            dummy.view(),
+            dummy.view(),
+            dummy.view(),
+            dummy.view(),
+            dummy.view(),
+            GdnParams {
+                s: 1,
+                hk,
+                hv,
+                d,
+                conv_k,
+                in_stride,
+                z_off: conv_dim,
+                b_off: conv_dim + hv_d,
+                a_off: conv_dim + hv_d + hv,
+                use_sigmoid: 0,
+                eps: 1e-6,
+            },
+            1,
+        )?;
+        assert!(
+            !fp16_unsupported,
+            "FP16 state_mode=1 must fall back from fused solo GDN"
+        );
+        let long_s_unsupported = pipes.gdn_step_norm_gated_solo_typed(
+            &mut batch,
+            dummy.view(),
+            dummy.view(),
+            dummy.view(),
+            dummy.view(),
+            dummy.view(),
+            dummy.view(),
+            dummy.view(),
+            dummy.view(),
+            dummy.view(),
+            dummy.view(),
+            GdnParams {
+                s: 5,
+                hk,
+                hv,
+                d,
+                conv_k,
+                in_stride,
+                z_off: conv_dim,
+                b_off: conv_dim + hv_d,
+                a_off: conv_dim + hv_d + hv,
+                use_sigmoid: 0,
+                eps: 1e-6,
+            },
+            0,
+        )?;
+        assert!(
+            !long_s_unsupported,
+            "S > 4 must fall back from fused solo GDN"
+        );
+    }
+
     Ok(())
 }
 
@@ -629,7 +707,7 @@ fn run_gdn_int8_parity<B: Qwen4Backend>(ctx: B) -> Result<(), Box<dyn std::error
 #[test]
 fn test_should_match_fp32_gdn_int8_per_row_metal() -> Result<(), Box<dyn std::error::Error>> {
     let ctx = tensa_metal::MetalContext::open()?;
-    run_gdn_int8_parity(ctx)
+    run_gdn_int8_parity(ctx, true)
 }
 
 #[cfg(feature = "cuda")]
@@ -637,5 +715,5 @@ fn test_should_match_fp32_gdn_int8_per_row_metal() -> Result<(), Box<dyn std::er
 #[ignore = "requires an NVIDIA GPU with CUDA driver"]
 fn test_should_match_fp32_gdn_int8_per_row_cuda() -> Result<(), Box<dyn std::error::Error>> {
     let ctx = tensa_cuda::CudaContext::open()?;
-    run_gdn_int8_parity(ctx)
+    run_gdn_int8_parity(ctx, false)
 }
