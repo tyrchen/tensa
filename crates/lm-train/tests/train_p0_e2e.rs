@@ -819,3 +819,77 @@ fn test_train_p0_e2e_metal() {
     verify_checkpointing_modes(Arc::clone(&dev), "metal");
     verify_batched_dpo_and_grpo_with_gpu_sampler(dev, "metal");
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn test_train_p0_e2e_cuda() {
+    let cuda = match tensa_cuda::CudaContext::with_ordinal(0) {
+        Ok(ctx) => ctx,
+        Err(tensa_core::BackendError::NoDevice) => return,
+        Err(err) => panic!("unexpected CUDA init error: {err}"),
+    };
+    let dev = Arc::new(cuda);
+    verify_varlen_packed_vs_unpacked(Arc::clone(&dev), "cuda");
+    verify_checkpointing_modes(Arc::clone(&dev), "cuda");
+    verify_batched_dpo_and_grpo_with_gpu_sampler(Arc::clone(&dev), "cuda");
+
+    // Verify Whole-Step CUDA Graph captures once and hits across varying `seg_lens` in bucket 64.
+    let cfg = synthetic_cfg(2, 4, 2, 16);
+    let model = Arc::new(build_synthetic_model(dev, cfg, 777));
+    let mut trainer = CausalLoraTrainer::new(
+        model,
+        CausalLoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            checkpointing: CheckpointingMode::Full,
+            ..CausalLoraConfig::default()
+        },
+    )
+    .expect("lora graph trainer");
+    let step1 = [
+        make_example(11, 1, 3),
+        make_example(23, 2, 5),
+        make_example(19, 3, 4),
+    ];
+    let step2 = [make_example(5, 4, 1), make_example(48, 5, 10)];
+    let step3 = [
+        make_example(17, 6, 3),
+        make_example(17, 7, 3),
+        make_example(17, 8, 3),
+    ];
+    let step4 = [
+        make_example(10, 9, 2),
+        make_example(12, 10, 2),
+        make_example(14, 11, 2),
+        make_example(15, 12, 2),
+    ];
+    for batch in [
+        step1.as_slice(),
+        step2.as_slice(),
+        step3.as_slice(),
+        step4.as_slice(),
+    ] {
+        let refs: Vec<&CausalExample> = batch.iter().collect();
+        trainer.zero_grad().expect("zg");
+        let inv = 1.0
+            / (batch
+                .iter()
+                .map(CausalExample::supervised_tokens)
+                .sum::<usize>() as f32);
+        let stats = trainer
+            .forward_backward_sft_batch(&refs, inv)
+            .expect("step graph batch");
+        assert!(stats.iter().all(|s| s.mean_nll.is_finite()));
+    }
+    let sg = trainer.step_graph_stats();
+    if sg.enabled {
+        assert_eq!(
+            sg.captures, 1,
+            "expected exactly 1 capture across 4 varying seg_lens in bucket 64, got {sg:?}"
+        );
+        assert!(
+            sg.hits >= 2,
+            "expected >= 2 CUDA Graph replay hits across varying seg_lens in bucket 64, got {sg:?}"
+        );
+    }
+}

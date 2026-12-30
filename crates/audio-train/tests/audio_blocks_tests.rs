@@ -606,3 +606,15 @@ fn test_convnext_fused_dw_parity_and_gradcheck_metal() {
     .expect("metal dev");
     verify_convnext_fused_dw_parity_and_gradcheck(&dev, "metal");
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn test_convnext_fused_dw_parity_and_gradcheck_cuda() {
+    let cuda = match tensa_cuda::CudaContext::with_ordinal(0) {
+        Ok(ctx) => ctx,
+        Err(tensa_core::BackendError::NoDevice) => return,
+        Err(err) => panic!("unexpected CUDA init error: {err}"),
+    };
+    let dev = tensa_tensor::Device::new(std::sync::Arc::new(cuda)).expect("cuda dev");
+    verify_convnext_fused_dw_parity_and_gradcheck(&dev, "cuda");
+}

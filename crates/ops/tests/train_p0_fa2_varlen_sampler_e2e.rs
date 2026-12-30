@@ -67,6 +67,7 @@ fn read_u32<B: Backend>(buf: &B::Buffer, len: usize) -> Vec<u32> {
 }
 
 /// Exact FP64 reference causal GQA SDPA forward for a single sequence `[T, H, D]`.
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 fn ref_causal_sdpa_fwd_f64(
     q: &[bf16],
     k: &[bf16],
@@ -114,6 +115,7 @@ fn ref_causal_sdpa_fwd_f64(
     (out, lse)
 }
 
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 fn verify_sdpa_fwd_and_bwd_matrix<B: TrainBackend>(dev: &Arc<B>, label: &str) {
     let ops = dev.load_train_ops().expect("load_train_ops");
 
@@ -641,4 +643,18 @@ fn test_train_p0_ops_fa2_varlen_and_sampler_metal() {
     verify_sdpa_fwd_and_bwd_matrix(&dev, "metal");
     verify_varlen_zero_leakage_and_grad_parity(&dev, "metal");
     verify_gpu_top_k_top_p_sampler(&dev, "metal");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn test_train_p0_ops_fa2_varlen_and_sampler_cuda() {
+    let cuda = match tensa_cuda::CudaContext::with_ordinal(0) {
+        Ok(ctx) => ctx,
+        Err(tensa_core::BackendError::NoDevice) => return,
+        Err(err) => panic!("unexpected CUDA init error: {err}"),
+    };
+    let dev = Arc::new(cuda);
+    verify_sdpa_fwd_and_bwd_matrix(&dev, "cuda");
+    verify_varlen_zero_leakage_and_grad_parity(&dev, "cuda");
+    verify_gpu_top_k_top_p_sampler(&dev, "cuda");
 }
