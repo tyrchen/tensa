@@ -172,8 +172,21 @@ impl GpuStreamingCausalVae3d {
         let num_res = config.block_out_channels.len();
         let num_temporal_steps = config.ffactor_temporal.trailing_zeros() as usize;
         let mut stages = Vec::with_capacity(num_res);
-        // Upstream `AutoencoderKLConv3D` runs `for i_level in reversed(range(num_resolutions))`.
-        for i_level in (0..num_res).rev() {
+        // Auto-detect `decoder.up` indexing order: upstream `tencent/HunyuanVideo-1.5` stores
+        // `decoder.up.0` (deepest / `conv_in.c_out` channels) -> `decoder.up.{num_res-1}`
+        // (shallowest / RGB channels), while diffusers-converted checkpoints index in reverse.
+        let up0_in_ch = [
+            "decoder.up.0.block.0.conv1.conv.weight",
+            "decoder.up.0.block.0.conv1.weight",
+        ]
+        .iter()
+        .find_map(|k| repo.meta(k).and_then(|m| m.shape.get(1).copied()));
+        let up_levels: Vec<usize> = if up0_in_ch == Some(conv_in.c_out) {
+            (0..num_res).collect()
+        } else {
+            (0..num_res).rev().collect()
+        };
+        for (stage_idx, i_level) in up_levels.into_iter().enumerate() {
             let up_prefix = format!("decoder.up.{i_level}");
             let mut blocks = Vec::with_capacity(config.layers_per_block + 1);
             for b in 0..=config.layers_per_block {
@@ -189,7 +202,7 @@ impl GpuStreamingCausalVae3d {
                     &format!("{up_prefix}.upsample.conv"),
                     next_cache(),
                 )?;
-                let temporal_up = (num_res - 1 - i_level) < num_temporal_steps;
+                let temporal_up = stage_idx < num_temporal_steps;
                 let ft = if temporal_up { 2 } else { 1 };
                 let factor = ft * 4;
                 if !conv.c_out.is_multiple_of(factor) {

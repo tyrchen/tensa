@@ -423,15 +423,25 @@ impl GpuByT5Mapper {
             .get(0..tokens * in_dim)
             .ok_or_else(|| MovieRollError::Invariant("byt5_states slice OOB".to_owned()))?;
         let x_raw = gpu.buffer_from_f32_as_bf16(valid_slice)?;
+        let normed = gpu.alloc_buffer(tokens * in_dim * 2)?;
         let h1 = gpu.alloc_buffer(tokens * self.fc1.out_features * 2)?;
         let h2 = gpu.alloc_buffer(tokens * self.fc2.out_features * 2)?;
         let h3 = gpu.alloc_buffer(tokens * self.fc3.out_features * 2)?;
-        let normed = gpu.alloc_buffer(tokens * self.fc3.out_features * 2)?;
 
+        gpu.layernorm_affine_bf16(
+            batch,
+            BufferSlice::whole(&x_raw),
+            BufferSlice::whole(&self.norm_w),
+            BufferSlice::whole(&self.norm_b),
+            BufferSlice::whole(&normed),
+            tokens,
+            in_dim,
+            1e-6,
+        )?;
         self.fc1.forward(
             gpu,
             batch,
-            BufferSlice::whole(&x_raw),
+            BufferSlice::whole(&normed),
             BufferSlice::whole(&h1),
             tokens,
         )?;
@@ -461,26 +471,16 @@ impl GpuByT5Mapper {
             BufferSlice::whole(&h3),
             tokens,
         )?;
-        gpu.layernorm_affine_bf16(
-            batch,
-            BufferSlice::whole(&h3),
-            BufferSlice::whole(&self.norm_w),
-            BufferSlice::whole(&self.norm_b),
-            BufferSlice::whole(&normed),
-            tokens,
-            self.fc3.out_features,
-            1e-6,
-        )?;
         gpu.add_row_bias_bf16(
             batch,
-            BufferSlice::whole(&normed),
+            BufferSlice::whole(&h3),
             BufferSlice::whole(cond_type_emb),
             out_slice,
             tokens,
             self.fc3.out_features,
         )?;
 
-        keep_alive.extend([x_raw, h1, h2, h3, normed]);
+        keep_alive.extend([x_raw, normed, h1, h2, h3]);
         Ok(())
     }
 }

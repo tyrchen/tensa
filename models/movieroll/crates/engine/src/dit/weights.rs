@@ -501,8 +501,8 @@ fn load_optional_byt5_mapper<R: Read + Seek>(
         fc1: load_linear(st, "byt5_in.fc1", h1, in_dim, false)?,
         fc2: load_linear(st, "byt5_in.fc2", h2, h1, false)?,
         fc3: load_linear(st, "byt5_in.fc3", hidden, h2, false)?,
-        norm_w: load_vec_or_ones(st, "byt5_in.layernorm.weight", hidden)?,
-        norm_b: load_vec_or_zeros(st, "byt5_in.layernorm.bias", hidden)?,
+        norm_w: load_vec_or_ones(st, "byt5_in.layernorm.weight", in_dim)?,
+        norm_b: load_vec_or_zeros(st, "byt5_in.layernorm.bias", in_dim)?,
     }))
 }
 

@@ -251,7 +251,9 @@ pub struct ByT5Mapper {
 }
 
 impl ByT5Mapper {
-    /// Maps `[tokens, in_dim]` ByT5 hidden states into `[tokens, hidden_size]`.
+    /// Maps `[tokens, in_dim]` ByT5 hidden states into `[tokens, hidden_size]`, applying input
+    /// `LayerNorm(in_dim)` before `fc1 -> GELU -> fc2 -> GELU -> fc3` (matching HunyuanVideo-1.5 /
+    /// MovieRoll `ByT5Mapper`).
     ///
     /// # Errors
     /// Propagates linear/norm errors.
@@ -259,7 +261,15 @@ impl ByT5Mapper {
         if tokens == 0 {
             return Ok(Vec::new());
         }
-        let mut h = self.fc1.forward(x, tokens)?;
+        let normed = layer_norm_affine(
+            x,
+            tokens,
+            self.fc1.in_features,
+            &self.norm_w,
+            Some(&self.norm_b),
+            1e-6,
+        )?;
+        let mut h = self.fc1.forward(&normed, tokens)?;
         for v in &mut h {
             *v = gelu_tanh(*v);
         }
@@ -267,15 +277,7 @@ impl ByT5Mapper {
         for v in &mut mid {
             *v = gelu_tanh(*v);
         }
-        let proj = self.fc3.forward(&mid, tokens)?;
-        layer_norm_affine(
-            &proj,
-            tokens,
-            self.fc3.out_features,
-            &self.norm_w,
-            Some(&self.norm_b),
-            1e-6,
-        )
+        self.fc3.forward(&mid, tokens)
     }
 }
 
