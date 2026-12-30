@@ -3,45 +3,8 @@
 
 #include "common.cuh"
 
-struct DepthwiseConv1dParams {
-    uint batch;
-    uint seq_len;
-    uint channels;
-    uint kernel_size;
-    uint left_pad;
-    uint has_bias;
-    uint _pad0;
-    uint _pad1;
-};
-
-struct SwooshParams {
-    uint count;
-    uint mode;
-    uint _pad0;
-    uint _pad1;
-};
-
-struct BiasNormParams {
-    uint rows;
-    uint dim;
-    float eps;
-    uint _pad0;
-};
-
-struct RelPosSdpaParams {
-    uint batch;
-    uint heads;
-    uint seq_len;
-    uint q_dim;
-    uint v_dim;
-    uint p_dim;
-    uint chunk_size;
-    uint left_chunks;
-    float scale;
-    uint _pad0;
-    uint _pad1;
-    uint _pad2;
-};
+// Parameter structs (`DepthwiseConv1dParams`, `SwooshParams`, `BiasNormParams`, `RelPosSdpaParams`)
+// are defined in `seq_block.cu`, which precedes this file in `TENSA_OPS_CUDA_BUNDLE`.
 
 static __device__ __forceinline__ float sb_bwd_sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
