@@ -23,6 +23,7 @@ const CUDA_FILES: &[&str] = &[
     "cuda/dense_f32.cu",
     "cuda/infer_quant_common.cu",
     "cuda/infer_attn_lora.cu",
+    "cuda/paged_infer.cu",
     "cuda/audio_infer.cu",
     "cuda/train_bf16.cu",
     "cuda/qat_ste.cu",
