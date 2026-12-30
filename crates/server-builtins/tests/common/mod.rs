@@ -2,9 +2,9 @@
 //! (`UMEM-01MAXGKZGYNA6VBAJ1MS0VGEPH`).
 #![allow(dead_code, clippy::expect_used, clippy::unwrap_used)]
 
-#[cfg(feature = "train")]
-use std::path::Path;
 use std::sync::Arc;
+#[cfg(feature = "train")]
+use std::{fs, path::Path};
 
 use axum::{
     Router,
@@ -14,6 +14,10 @@ use axum::{
 use serde_json::Value;
 use tensa::{Backend as _, BackendError, DefaultBackend};
 use tensa_core::{DeviceKind, MetalTier};
+#[cfg(feature = "train")]
+use tensa_lm_train::{
+    ArtifactEvalSummary, ArtifactKind, ChatTemplate, SealArtifactParams, seal_artifact_dir,
+};
 use tensa_runtime::MemoryDriver;
 #[cfg(feature = "train")]
 use tensa_runtime::{ArtifactStore, JobManager, ModelManager, RuntimeConfig};
@@ -93,4 +97,36 @@ pub async fn send_json(
         .expect("body");
     let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, json)
+}
+
+/// Seals a minimal synthetic `tensa.artifact/1` directory for deterministic E2E tests.
+#[cfg(feature = "train")]
+#[allow(clippy::disallowed_methods)]
+pub fn create_sealed_test_artifact(
+    dir: &Path,
+    kind: ArtifactKind,
+    model_type: &str,
+    payload_file: &str,
+    payload_bytes: &[u8],
+    eval_summary: Option<ArtifactEvalSummary>,
+) {
+    fs::create_dir_all(dir).expect("mkdir artifact dir");
+    fs::write(dir.join(payload_file), payload_bytes).expect("write payload");
+    let tmpl = ChatTemplate::fallback_chatml();
+    seal_artifact_dir(
+        dir,
+        &SealArtifactParams {
+            kind,
+            model_type,
+            base_model_id: Some("Qwen/Qwen3-0.6B"),
+            base_model_revision: Some("rev-test-001"),
+            chat_template: &tmpl,
+            tokenizer: None,
+            tokenizer_json_path: None,
+            step: 42,
+            trainable_params: Some(1024),
+            eval_summary,
+        },
+    )
+    .expect("seal artifact");
 }

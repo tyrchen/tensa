@@ -15,10 +15,14 @@ import {
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { formatBytes } from "../runtimeApi";
 import { QuickTrainWizard } from "../components/QuickTrainWizard";
+import { ArtifactRegistryPanel } from "../components/train/ArtifactRegistryPanel";
+import { CartridgeRouterWorkbench } from "../components/train/CartridgeRouterWorkbench";
 import { FlywheelPanel } from "../components/train/FlywheelPanel";
+import { ScriptWorkbenchPanel } from "../components/train/ScriptWorkbenchPanel";
 import { SdkQuickstartPanel } from "../components/train/SdkQuickstartPanel";
 import { SessionPrimitivesPanel } from "../components/train/SessionPrimitivesPanel";
 import { SessionRenderInspector } from "../components/train/SessionRenderInspector";
+import { SweepParetoPanel } from "../components/train/SweepParetoPanel";
 import { WorkerQueuePanel } from "../components/train/WorkerQueuePanel";
 import type { PromotedTrainDataset } from "./DecidePage";
 import {
@@ -240,9 +244,17 @@ export function TrainPage({
   onOpenChat?: (modelId?: string) => void;
   promotedDataset?: PromotedTrainDataset | null;
 }) {
-  const [viewMode, setViewMode] = useState<"wizard" | "flywheel" | "workers" | "lab" | "sdk">(
-    "wizard",
-  );
+  const [viewMode, setViewMode] = useState<
+    | "wizard"
+    | "artifacts"
+    | "workbench"
+    | "sweep"
+    | "script"
+    | "flywheel"
+    | "workers"
+    | "lab"
+    | "sdk"
+  >("wizard");
   const [externalDataset, setExternalDataset] = useState<PromotedTrainDataset | null>(null);
 
   useEffect(() => {
@@ -526,6 +538,10 @@ export function TrainPage({
               {(
                 [
                   ["wizard", "Guided Fine-Tuning"],
+                  ["artifacts", "Artifacts & Gates"],
+                  ["workbench", "Cartridges & Router"],
+                  ["sweep", "Sweep & Pareto"],
+                  ["script", "Script Workbench"],
                   ["flywheel", "Data & Eval Flywheel"],
                   [
                     "workers",
@@ -806,6 +822,33 @@ export function TrainPage({
             )}
           </div>
         )}
+
+        {viewMode === "artifacts" && (
+          <ArtifactRegistryPanel
+            onNotice={setNotice}
+            onError={setError}
+            onOpenChat={onOpenChat}
+            onModelActivity={onModelActivity}
+          />
+        )}
+
+        {viewMode === "workbench" && (
+          <CartridgeRouterWorkbench
+            onNotice={setNotice}
+            onError={setError}
+            onOpenWorkers={() => setViewMode("workers")}
+          />
+        )}
+
+        {viewMode === "sweep" && (
+          <SweepParetoPanel
+            onNotice={setNotice}
+            onError={setError}
+            onOpenArtifacts={() => setViewMode("artifacts")}
+          />
+        )}
+
+        {viewMode === "script" && <ScriptWorkbenchPanel onError={setError} />}
 
         {viewMode === "lab" && (
           <>

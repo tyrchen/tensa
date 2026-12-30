@@ -1499,3 +1499,484 @@ export async function promoteFlywheelFeedback(payload: {
   if (!resp.ok) throw new Error(await readErrorMessage(resp));
   return (await resp.json()) as PromoteFeedbackResponse;
 }
+
+// ---------------------------------------------------------------------------
+// Studio Phase 3: Unified Artifact Registry, Cartridges/Router Workbench,
+// Shared-Base Sweep + Pareto Frontier, and Sandboxed PocketPy Script Workbench
+// ---------------------------------------------------------------------------
+
+export type ArtifactIntegrityStatus = "verified" | "tampered" | "missing_files";
+export type EvalGateStatus = "passed" | "failed" | "unscored";
+
+export interface ArtifactFileDigest {
+  path: string;
+  sha256: string;
+  bytes: number;
+  status: string;
+}
+
+export interface ArtifactEvalGateSummary {
+  status: EvalGateStatus;
+  passRate?: number;
+  regressions?: number;
+  valNll?: number;
+  beforeValNll?: number;
+  judgeWinRate?: number;
+  metrics?: Record<string, number>;
+  reason?: string;
+}
+
+export interface ArtifactRegistryEntry {
+  id: string;
+  name: string;
+  artifactDir: string;
+  schema: string;
+  kind: string;
+  displayCategory: string;
+  modelType: string;
+  baseModelId?: string;
+  step: number;
+  trainableParams?: number;
+  createdUnixSecs: number;
+  integrityStatus: ArtifactIntegrityStatus;
+  integrityError?: string;
+  filesChecked: number;
+  files: ArtifactFileDigest[];
+  chatTemplateSourceSha256: string;
+  promptSha256: string;
+  renderSha256: string;
+  tokenizerSha256?: string;
+  evalGate: ArtifactEvalGateSummary;
+  promoted: boolean;
+  activeRevision?: number;
+  mountedModelId?: string;
+}
+
+export interface PromotionRecord {
+  revision: number;
+  target: string;
+  name: string;
+  artifactDir: string;
+  kind: string;
+  modelType: string;
+  baseModelId?: string;
+  mountedModelId: string;
+  evalGateStatus: EvalGateStatus;
+  forced: boolean;
+  promotedAtUnixS: number;
+  isRollback: boolean;
+}
+
+export interface ArtifactsListResponse {
+  artifacts: ArtifactRegistryEntry[];
+  promotions: PromotionRecord[];
+  history: PromotionRecord[];
+}
+
+export interface PromoteArtifactResponse {
+  promoted: boolean;
+  revision: number;
+  previousRevision?: number;
+  active: PromotionRecord;
+  historyCount: number;
+  warnings: string[];
+}
+
+export interface RollbackArtifactResponse {
+  rolledBack: boolean;
+  previousRevision: number;
+  restoredFromRevision: number;
+  revision: number;
+  active: PromotionRecord;
+  historyCount: number;
+}
+
+export async function fetchTrainArtifacts(params?: {
+  root?: string;
+  kind?: string;
+  search?: string;
+}): Promise<ArtifactsListResponse> {
+  const qs = new URLSearchParams();
+  if (params?.root?.trim()) qs.set("root", params.root.trim());
+  if (params?.kind?.trim() && params.kind !== "all") qs.set("kind", params.kind.trim());
+  if (params?.search?.trim()) qs.set("search", params.search.trim());
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const resp = await fetch(`/v1/train/artifacts${suffix}`);
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as ArtifactsListResponse;
+}
+
+export async function promoteTrainArtifact(payload: {
+  artifactDir: string;
+  name?: string;
+  target?: "auto" | "lora" | "cartridge" | "router" | "model";
+  force?: boolean;
+  mountLive?: boolean;
+}): Promise<PromoteArtifactResponse> {
+  const resp = await fetch("/v1/train/artifacts/promote", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as PromoteArtifactResponse;
+}
+
+export async function rollbackTrainArtifact(payload?: {
+  target?: string;
+  name?: string;
+  toRevision?: number;
+}): Promise<RollbackArtifactResponse> {
+  const resp = await fetch("/v1/train/artifacts/rollback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload ?? {}),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as RollbackArtifactResponse;
+}
+
+// --- Context Cartridge & Model Router Workbench ---
+
+export interface CartridgeInfo {
+  name: string;
+  num_slots?: number;
+  numSlots?: number;
+  hidden_size?: number;
+  hiddenSize?: number;
+  memory_bytes?: number;
+  memoryBytes?: number;
+}
+
+export interface WorkbenchCartridgeRecord {
+  name: string;
+  numPrefixTokens: number;
+  hiddenSize: number;
+  path: string;
+  description?: string;
+  registeredAtUnixS: number;
+}
+
+export interface RouterCandidateSpec {
+  modelId: string;
+  cost: number;
+  qualityPrior: number;
+  keywords: string[];
+}
+
+export interface WorkbenchRouterRecord {
+  name: string;
+  truncateLayers: number;
+  temperature: number;
+  candidates: RouterCandidateSpec[];
+  artifactDir?: string;
+  registeredAtUnixS: number;
+}
+
+export interface LmModelsResponse {
+  modelId: string;
+  modelType: string;
+  quant: string;
+  adapters: Array<{ name: string; [k: string]: unknown }>;
+  cartridges: CartridgeInfo[];
+  routers: Array<{
+    name: string;
+    truncateLayers: number;
+    candidates: string[];
+    temperature: number;
+  }>;
+  mode?: string;
+}
+
+export interface RouteEvalResponse {
+  router: string;
+  selectedModel: string;
+  probabilities: number[];
+  utilities: number[];
+  confidence?: number;
+  candidates?: string[];
+  latencyMs: number;
+}
+
+async function fetchWithWorkbenchFallback(
+  primaryUrl: string,
+  fallbackUrl: string,
+  init?: RequestInit,
+): Promise<Response> {
+  const resp = await fetch(primaryUrl, init);
+  if (resp.status === 404 && fallbackUrl !== primaryUrl) {
+    return fetch(fallbackUrl, init);
+  }
+  return resp;
+}
+
+export async function fetchLmModels(): Promise<LmModelsResponse> {
+  const resp = await fetchWithWorkbenchFallback("/v1/lm/models", "/v1/train/workbench/models");
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as LmModelsResponse;
+}
+
+export async function fetchCartridges(): Promise<{
+  cartridges: CartridgeInfo[];
+  records?: WorkbenchCartridgeRecord[];
+}> {
+  const resp = await fetchWithWorkbenchFallback(
+    "/v1/lm/cartridges",
+    "/v1/train/workbench/cartridges",
+  );
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as {
+    cartridges: CartridgeInfo[];
+    records?: WorkbenchCartridgeRecord[];
+  };
+}
+
+export async function registerCartridge(payload: {
+  name: string;
+  path: string;
+  description?: string;
+}): Promise<CartridgeInfo> {
+  const init: RequestInit = {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  };
+  const resp = await fetchWithWorkbenchFallback(
+    "/v1/lm/cartridges",
+    "/v1/train/workbench/cartridges",
+    init,
+  );
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as CartridgeInfo;
+}
+
+export async function deleteCartridge(name: string): Promise<{ deleted: boolean; name: string }> {
+  const enc = encodeURIComponent(name);
+  const resp = await fetchWithWorkbenchFallback(
+    `/v1/lm/cartridges/${enc}`,
+    `/v1/train/workbench/cartridges/${enc}`,
+    { method: "DELETE" },
+  );
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as { deleted: boolean; name: string };
+}
+
+export async function fetchWorkbenchRouters(): Promise<{ routers: WorkbenchRouterRecord[] }> {
+  const resp = await fetch("/v1/train/workbench/routers");
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as { routers: WorkbenchRouterRecord[] };
+}
+
+export async function upsertWorkbenchRouter(payload: {
+  name: string;
+  truncateLayers: number;
+  temperature: number;
+  candidates: RouterCandidateSpec[];
+  artifactDir?: string;
+}): Promise<WorkbenchRouterRecord> {
+  const resp = await fetch("/v1/train/workbench/routers", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as WorkbenchRouterRecord;
+}
+
+export async function deleteWorkbenchRouter(
+  name: string,
+): Promise<{ deleted: boolean; name: string }> {
+  const resp = await fetch(`/v1/train/workbench/routers/${encodeURIComponent(name)}`, {
+    method: "DELETE",
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as { deleted: boolean; name: string };
+}
+
+export async function evaluateRoutePrompt(payload: {
+  prompt: string;
+  router?: string;
+  lambda: number;
+}): Promise<RouteEvalResponse> {
+  const init: RequestInit = {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  };
+  const resp = await fetchWithWorkbenchFallback("/v1/route", "/v1/train/workbench/route", init);
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as RouteEvalResponse;
+}
+
+export async function launchCartridgeTrainJob(payload: {
+  model: string;
+  dataPath: string;
+  outDir: string;
+  numPrefixTokens?: number;
+  epochs?: number;
+  lr?: number;
+}): Promise<WorkerTaskRecord> {
+  const resp = await fetch("/v1/train/workbench/cartridge/train", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as WorkerTaskRecord;
+}
+
+export async function launchRouterTrainJob(payload: {
+  model: string;
+  dataPath: string;
+  outDir: string;
+  truncateLayers?: number;
+  candidates: string[];
+  epochs?: number;
+}): Promise<WorkerTaskRecord> {
+  const resp = await fetch("/v1/train/workbench/router/train", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as WorkerTaskRecord;
+}
+
+// --- Single-GPU Shared-Base Sweep + Pareto Frontier ---
+
+export interface SweepTrial {
+  trialId: string;
+  index: number;
+  rank: number;
+  lr: number;
+  batchSize: number;
+  quant: string;
+  status: string;
+  valNll: number;
+  valLoss: number;
+  trainNll?: number;
+  vramMb: number;
+  tokensPerSec: number;
+  latencyMs: number;
+  paretoOptimal: boolean;
+  paretoOptimalLatency: boolean;
+  dominatedBy?: string;
+  artifactDir: string;
+}
+
+export interface SweepRecord {
+  sweepId: string;
+  name: string;
+  model: string;
+  outDir: string;
+  sharedBase: boolean;
+  status: string;
+  totalTrials: number;
+  completedTrials: number;
+  bestValLoss?: number;
+  bestTrialId?: string;
+  paretoFrontierIds: string[];
+  paretoLatencyFrontierIds: string[];
+  createdAtUnixS: number;
+  trials: SweepTrial[];
+}
+
+export interface SweepsListResponse {
+  sweeps: SweepRecord[];
+  maxTrialsPerSweep: number;
+}
+
+export async function fetchTrainSweeps(): Promise<SweepsListResponse> {
+  const resp = await fetch("/v1/train/sweeps");
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as SweepsListResponse;
+}
+
+export async function fetchTrainSweep(id: string): Promise<SweepRecord> {
+  const resp = await fetch(`/v1/train/sweeps/${encodeURIComponent(id)}`);
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as SweepRecord;
+}
+
+export async function createTrainSweep(payload: {
+  name?: string;
+  model: string;
+  outDir: string;
+  dataPath?: string;
+  ranks: number[];
+  learningRates: number[];
+  batchSizes?: number[];
+  quants?: string[];
+  epochs?: number;
+  maxSeqLen?: number;
+  sharedBase?: boolean;
+}): Promise<SweepRecord> {
+  const resp = await fetch("/v1/train/sweeps", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as SweepRecord;
+}
+
+// --- Sandboxed PocketPy Script Workbench ---
+
+export interface ScriptExampleTemplate {
+  id: string;
+  title: string;
+  category: string;
+  description: string;
+  recommendedDevice: string;
+  source: string;
+}
+
+export interface ScriptExamplesResponse {
+  examples: ScriptExampleTemplate[];
+  limits: {
+    maxScriptBytes: number;
+    minTimeoutMs: number;
+    defaultTimeoutMs: number;
+    maxTimeoutMs: number;
+    maxVramMb: number;
+    maxHeapMb: number;
+  };
+}
+
+export interface RunScriptResponse {
+  status: "ok" | "timeout" | "error";
+  exitCode: number;
+  device: string;
+  durationMs: number;
+  stdout: string;
+  stderr: string;
+  stdoutTruncated: boolean;
+  metrics: Record<string, number>;
+  allocatorLiveBytes: number;
+  allocatorPeakBytes: number;
+}
+
+export async function fetchScriptExamples(): Promise<ScriptExamplesResponse> {
+  const resp = await fetch("/v1/train/script/examples");
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as ScriptExamplesResponse;
+}
+
+export async function runPocketPyScript(payload: {
+  source: string;
+  filename?: string;
+  device?: "auto" | "cpu" | "metal" | "cuda";
+  timeoutMs?: number;
+  maxVramMb?: number;
+  maxHeapMb?: number;
+  readOnlyDirs?: string[];
+  argv?: string[];
+}): Promise<RunScriptResponse> {
+  const resp = await fetch("/v1/train/script/run", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as RunScriptResponse;
+}

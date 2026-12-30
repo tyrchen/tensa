@@ -362,6 +362,10 @@ fn apply_builtin_extensions(
             extensions
                 .v1_routers
                 .push(causal_lm::build_causal_lm_v1_router(state.clone(), false));
+        } else {
+            extensions
+                .v1_routers
+                .push(train::workbench::build_standalone_lm_router(state.clone()));
         }
     }
 

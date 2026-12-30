@@ -8848,6 +8848,7 @@ dependencies = [
  "tensa-ops",
  "tensa-qwen4",
  "tensa-runtime",
+ "tensa-script",
  "tensa-server",
  "tensa-strands-decider",
  "tensa-studio",

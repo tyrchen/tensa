@@ -114,6 +114,7 @@ train = [
     "dep:tensa-audio-train",
     "dep:tensa-lm-train",
     "dep:tensa-ops",
+    "dep:tensa-script",
     "dep:uuid",
 ]
 cuda = [
@@ -121,6 +122,7 @@ cuda = [
     "tensa-server/cuda",
     "tensa-lm-train?/cuda",
     "tensa-ops?/cuda",
+    "tensa-script?/cuda",
     "tensa-qwen4?/cuda",
     "tensa-gemma4?/cuda",
     "tensa-inkling2?/cuda",
@@ -182,6 +184,7 @@ tensa-ltx = { workspace = true, optional = true }
 tensa-ops = { workspace = true, optional = true }
 tensa-qwen4 = { workspace = true, optional = true }
 tensa-runtime.workspace = true
+tensa-script = { workspace = true, optional = true }
 tensa-server.workspace = true
 tensa-strands-decider = { workspace = true, optional = true }
 tensa-tensor = { workspace = true, optional = true }
@@ -278,6 +281,14 @@ required-features = ["qwen4", "asr", "tts", "music", "video", "image", "svg", "r
 [[test]]
 name = "extensible_host_e2e"
 required-features = ["qwen4"]
+
+[[test]]
+name = "startup_laziness_e2e"
+required-features = ["qwen4"]
+
+[[test]]
+name = "studio_phase3_platform_e2e"
+required-features = ["train"]
 
 [[example]]
 name = "multi_agent_bench"
