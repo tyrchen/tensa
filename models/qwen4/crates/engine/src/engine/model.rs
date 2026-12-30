@@ -2243,6 +2243,15 @@ impl<B: Backend> Qwen4Model<B> {
         self.prefill_accelerated_chunks.load(Ordering::Relaxed)
     }
 
+    /// Returns the preferred solo cooperative prefill window budget (in 512-token chunks) for the
+    /// attached external prefill accelerator, defaulting to `4` when none is attached.
+    #[must_use]
+    pub fn prefill_accelerator_solo_window_chunks(&self) -> usize {
+        self.prefill_accelerator
+            .as_deref()
+            .map_or(4, |a| a.preferred_solo_window_chunks().max(1))
+    }
+
     pub(crate) fn prefill_context(&self) -> Qwen4PrefillContext<'_, B> {
         Qwen4PrefillContext::new(self)
     }

@@ -73,6 +73,17 @@ pub trait PrefillAccelerator<B: Backend>: Send + Sync + Debug {
         1
     }
 
+    /// Preferred cooperative prefill window budget (in 512-token chunks) when executing solo
+    /// prefill without concurrent peer sessions.
+    ///
+    /// Defaults to `4` (`2,048` tokens). Heterogeneous accelerators that unlock deeper zero-bubble
+    /// cross-layer pipelines on larger windows (e.g., `4 × S=1024 = 8` chunks = `4,096` tokens)
+    /// can override this while still yielding at `1`-chunk granularity whenever concurrent
+    /// sessions arrive.
+    fn preferred_solo_window_chunks(&self) -> usize {
+        4
+    }
+
     /// Validates compatibility against the fully loaded [`Qwen4Model`] (e.g., layer layout,
     /// routed MoE weight format, or hidden dimensions). Returning `Err` causes [`Qwen4Model`] to
     /// log a warning and fall back to standard GPU prefill.
@@ -474,6 +485,9 @@ impl<'a, B: Backend> Qwen4PrefillContext<'a, B> {
     /// from `scratch.in_proj_all` and writing gated mixer outputs to `scratch.attn_gated` (skipping
     /// both `in_proj` and `out_proj` / `o_proj`, which the external accelerator computes).
     ///
+    /// Terminates with a compute barrier on both GDN and QSA branches so callers may read
+    /// `scratch.attn_gated` immediately in the same command batch.
+    ///
     /// # Errors
     ///
     /// Propagates GPU encoding or cache-type mismatch errors.
@@ -593,7 +607,17 @@ impl<'a, B: Backend> Qwen4PrefillContext<'a, B> {
                 Ok(())
             }
             (Mixer::Qsa(qsa), qcache) => {
-                encode_qsa_core_from_in_proj(batch, &self.model.pipes, tc, qsa, qcache, scratch, s)
+                encode_qsa_core_from_in_proj(
+                    batch,
+                    &self.model.pipes,
+                    tc,
+                    qsa,
+                    qcache,
+                    scratch,
+                    s,
+                )?;
+                batch.barrier()?;
+                Ok(())
             }
             _ => Err(EngineError::InvalidInput(format!(
                 "layer {layer_idx} mixer/cache type mismatch"
@@ -861,6 +885,7 @@ mod tests {
     struct MockAccelerator {
         name: &'static str,
         min_chunks: usize,
+        solo_chunks: Option<usize>,
         reject_validate: bool,
         calls: Arc<AtomicUsize>,
     }
@@ -872,6 +897,10 @@ mod tests {
 
         fn min_window_chunks(&self) -> usize {
             self.min_chunks
+        }
+
+        fn preferred_solo_window_chunks(&self) -> usize {
+            self.solo_chunks.unwrap_or(4)
         }
 
         fn validate_model(&self, _ctx: &Qwen4PrefillContext<'_, DefaultBackend>) -> Result<()> {
@@ -926,6 +955,7 @@ mod tests {
                 Ok(Box::new(MockAccelerator {
                     name: "mock-reject",
                     min_chunks: 2,
+                    solo_chunks: None,
                     reject_validate: true,
                     calls: calls_c,
                 })
@@ -942,6 +972,7 @@ mod tests {
             Ok(Box::new(MockAccelerator {
                 name: "mock-ok",
                 min_chunks: 2,
+                solo_chunks: Some(8),
                 reject_validate: false,
                 calls,
             })
@@ -958,6 +989,12 @@ mod tests {
                 .map(PrefillAccelerator::min_window_chunks),
             Some(2)
         );
+        assert_eq!(
+            attached
+                .as_deref()
+                .map(PrefillAccelerator::preferred_solo_window_chunks),
+            Some(8)
+        );
     }
 
     #[test]
@@ -968,5 +1005,36 @@ mod tests {
 
         cache.rope_delta = 12;
         assert!(!cache_allows_prefill_accelerator(&cache, 512));
+    }
+
+    #[test]
+    fn test_should_default_preferred_solo_window_chunks_to_four() {
+        #[derive(Debug)]
+        struct DefaultOnlyAccel;
+
+        impl PrefillAccelerator<DefaultBackend> for DefaultOnlyAccel {
+            fn name(&self) -> &str {
+                "default-only"
+            }
+
+            fn prefill_window(
+                &self,
+                _ctx: &Qwen4PrefillContext<'_, DefaultBackend>,
+                _token_ids: &[i32],
+                _cache: &mut ModelCache<DefaultBackend>,
+                _scratch: &Scratch<DefaultBackend>,
+                _ids_buf: &mut <DefaultBackend as Backend>::Buffer,
+                _prefill_h_buf: Option<&<DefaultBackend as Backend>::Buffer>,
+                _prev_chunk_last_h: Option<&<DefaultBackend as Backend>::Buffer>,
+                _had_prev_chunk_h: &mut bool,
+                _cancel: &AtomicBool,
+            ) -> Result<usize> {
+                Ok(0)
+            }
+        }
+
+        let accel = DefaultOnlyAccel;
+        assert_eq!(accel.min_window_chunks(), 1);
+        assert_eq!(accel.preferred_solo_window_chunks(), 4);
     }
 }
