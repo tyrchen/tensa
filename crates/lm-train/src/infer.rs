@@ -901,6 +901,7 @@ impl<B: Backend> CausalLmInferenceEngine<B> {
             mlp_act: &self.mlp_act,
             down_out: &self.down_out,
             post_ffn_tmp: &self.x_norm,
+            dequant_w_scratch: None,
         };
         let mut use_a_as_in = true;
         for (l, layer) in self.model.layers.iter().enumerate() {

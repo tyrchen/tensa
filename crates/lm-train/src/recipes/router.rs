@@ -312,6 +312,7 @@ pub fn extract_truncated_hidden<B: Backend>(
             mlp_act: &mlp_act,
             down_out: &down_out,
             post_ffn_tmp: &x_norm,
+            dequant_w_scratch: None,
         };
         let segs = [PackedSeq { offset: 0, len: s }];
         for (l, layer) in model.layers.iter().enumerate().take(truncate_layers) {

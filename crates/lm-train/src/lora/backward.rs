@@ -116,6 +116,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
             mlp_act: &ts.mlp_act,
             down_out: &ts.down_out,
             post_ffn_tmp: &ts.d_mlp_norm,
+            dequant_w_scratch: ts.dequant_w_scratch.as_ref(),
         };
         let lora_add = apply_lora.then(|| {
             self.layers[l].as_layer_lora_add(self.config.scale(), &ts.lora_u, &ts.lora_delta)
@@ -155,6 +156,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
         let kv_dim = cfg.kv_dim();
         let inter = cfg.intermediate_size;
         let scale = self.config.scale();
+        let dq_scratch = ts.dequant_w_scratch.as_ref().map(DeviceBuffer::view);
 
         // 1. Recompute layer `l` forward activations up to `mlp_act` (`h_out = None` skips unused
         //    `down_proj` + residual add).
@@ -189,11 +191,12 @@ impl<B: Backend> CausalLoraTrainer<B> {
         } else {
             ts.dh.view()
         };
-        layer.down_proj.backward_dx(
+        layer.down_proj.backward_dx_with_scratch(
             ops,
             batch,
             B::reborrow(dy_down),
             ts.d_mlp_act.view(),
+            dq_scratch.map(B::reborrow),
             s,
             d,
             inter,
@@ -235,22 +238,24 @@ impl<B: Backend> CausalLoraTrainer<B> {
         }
         batch.barrier()?;
 
-        layer.gate_proj.backward_dx(
+        layer.gate_proj.backward_dx_with_scratch(
             ops,
             batch,
             ts.d_gate.view(),
             ts.d_mlp_norm.view(),
+            dq_scratch.map(B::reborrow),
             s,
             inter,
             d,
             0.0,
         )?;
         batch.barrier()?;
-        layer.up_proj.backward_dx(
+        layer.up_proj.backward_dx_with_scratch(
             ops,
             batch,
             ts.d_up.view(),
             ts.d_mlp_norm.view(),
+            dq_scratch.map(B::reborrow),
             s,
             inter,
             d,
@@ -316,11 +321,12 @@ impl<B: Backend> CausalLoraTrainer<B> {
         } else {
             ts.dh.view()
         };
-        layer.o_proj.backward_dx(
+        layer.o_proj.backward_dx_with_scratch(
             ops,
             batch,
             B::reborrow(dy_o),
             ts.d_attn_out.view(),
+            dq_scratch.map(B::reborrow),
             s,
             d,
             q_dim,
@@ -452,33 +458,36 @@ impl<B: Backend> CausalLoraTrainer<B> {
 
         // Accumulate d_x_norm from Q, K, V base + LoRA
         if propagate_dh {
-            layer.q_proj.backward_dx(
+            layer.q_proj.backward_dx_with_scratch(
                 ops,
                 batch,
                 B::reborrow(d_q_view),
                 ts.d_x_norm.view(),
+                dq_scratch.map(B::reborrow),
                 s,
                 q_dim,
                 d,
                 0.0,
             )?;
             batch.barrier()?;
-            layer.k_proj.backward_dx(
+            layer.k_proj.backward_dx_with_scratch(
                 ops,
                 batch,
                 B::reborrow(d_k_view),
                 ts.d_x_norm.view(),
+                dq_scratch.map(B::reborrow),
                 s,
                 kv_dim,
                 d,
                 1.0,
             )?;
             batch.barrier()?;
-            layer.v_proj.backward_dx(
+            layer.v_proj.backward_dx_with_scratch(
                 ops,
                 batch,
                 ts.d_v_bf16.view(),
                 ts.d_x_norm.view(),
+                dq_scratch,
                 s,
                 kv_dim,
                 d,

@@ -593,6 +593,7 @@ impl<B: Backend> CausalSampler<B> {
             mlp_act: &self.mlp_act,
             down_out: &self.down_out,
             post_ffn_tmp: &self.x_norm,
+            dequant_w_scratch: trainer.scratch.dequant_w_scratch.as_ref(),
         };
         let mut use_a_as_in = true;
         for (l, (layer, lora)) in trainer
