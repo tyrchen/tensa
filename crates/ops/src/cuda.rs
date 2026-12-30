@@ -44,6 +44,7 @@ pub const TENSA_OPS_CUDA_BUNDLE: CudaSourceBundle = CudaSourceBundle {
         ),
         ("audio_infer.cu", include_str!("../cuda/audio_infer.cu")),
         ("train_bf16.cu", include_str!("../cuda/train_bf16.cu")),
+        ("paged_infer.cu", include_str!("../cuda/paged_infer.cu")),
         ("qat_ste.cu", include_str!("../cuda/qat_ste.cu")),
         ("seq_loss.cu", include_str!("../cuda/seq_loss.cu")),
         ("seq_block.cu", include_str!("../cuda/seq_block.cu")),

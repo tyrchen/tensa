@@ -32,6 +32,8 @@ pub enum CausalLmFamily {
     /// Gemma 4 text/multimodal backbone (heterogeneous sliding/global layers with `head_dim <=
     /// 512`, partial RoPE, KV-sharing, `k_eq_v`, PLE, `final_logit_softcapping`, double-wide MLP).
     Gemma4,
+    /// Hunyuan dense (`hunyuan_v1_dense` / `hunyuan`, SwiGLU, GQA, optional QK-norm).
+    Hunyuan,
 }
 
 /// Attention window topology of one decoder layer (`clade:DES-545` §4.4).
@@ -87,9 +89,10 @@ impl CausalLmFamily {
             "gemma2" => Ok(Self::Gemma2),
             "gemma3" | "gemma3_text" => Ok(Self::Gemma3),
             "gemma4" | "gemma4_text" => Ok(Self::Gemma4),
+            "hunyuan" | "hunyuan_v1_dense" | "hunyuan_dense" => Ok(Self::Hunyuan),
             other => Err(LmTrainError::Config(format!(
                 "unsupported Causal LM model_type `{other}` (supported: qwen2, qwen3, llama, \
-                 mistral, gemma, gemma2, gemma3, gemma4)"
+                 mistral, gemma, gemma2, gemma3, gemma4, hunyuan)"
             ))),
         }
     }
@@ -182,6 +185,8 @@ struct RawHfConfig {
     tie_word_embeddings: Option<bool>,
     #[serde(default)]
     attention_bias: Option<bool>,
+    #[serde(default)]
+    use_qk_norm: Option<bool>,
     #[serde(default)]
     query_pre_attn_scalar: Option<f32>,
     #[serde(default)]
@@ -366,10 +371,13 @@ impl CausalLmConfig {
         let attention_bias = raw
             .attention_bias
             .unwrap_or(matches!(family, CausalLmFamily::Qwen2));
-        let has_qk_norm = matches!(
+        let has_qk_norm = raw.use_qk_norm.unwrap_or(matches!(
             family,
-            CausalLmFamily::Qwen3 | CausalLmFamily::Gemma3 | CausalLmFamily::Gemma4
-        );
+            CausalLmFamily::Qwen3
+                | CausalLmFamily::Gemma3
+                | CausalLmFamily::Gemma4
+                | CausalLmFamily::Hunyuan
+        ));
         let tie_word_embeddings = raw.tie_word_embeddings.or(top_tie).unwrap_or(is_gemma);
         let bos_token_id = parse_first_u32(raw.bos_token_id.as_ref().or(top_bos));
         let eos_token_ids = {
@@ -650,5 +658,28 @@ mod tests {
         assert!(g3.rmsnorm_unit_offset());
         assert_eq!(g3.bos_token_id, Some(2));
         assert_eq!(g3.eos_token_ids, vec![1, 106]);
+    }
+
+    #[test]
+    fn test_should_parse_hunyuan_dense_config() {
+        let hy = CausalLmConfig::from_json_str(
+            r#"{
+                "model_type": "hunyuan_v1_dense",
+                "hidden_size": 4096,
+                "intermediate_size": 14336,
+                "num_hidden_layers": 32,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "vocab_size": 128167,
+                "use_qk_norm": true,
+                "eos_token_id": [127960, 127957]
+            }"#,
+        )
+        .expect("hunyuan config");
+        assert_eq!(hy.family, CausalLmFamily::Hunyuan);
+        assert!(hy.has_qk_norm);
+        assert!(!hy.attention_bias);
+        assert_eq!(hy.eos_token_ids, vec![127_960, 127_957]);
     }
 }

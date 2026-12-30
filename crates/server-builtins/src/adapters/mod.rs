@@ -39,7 +39,7 @@ use std::sync::Arc;
     feature = "embed"
 ))]
 use tensa_server::checkpoint;
-#[cfg(any(feature = "qwen4", feature = "train"))]
+#[cfg(feature = "qwen4")]
 use tensa_server::host::RegistrationMode;
 #[cfg(any(
     feature = "qwen4",

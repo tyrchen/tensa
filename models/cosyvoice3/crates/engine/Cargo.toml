@@ -1,7 +1,7 @@
 [package]
 name = "tensa-cosyvoice3"
 description = "Backend-generic Fun-CosyVoice 3.0 native GPU TTS and bi-streaming synthesis engine on tensa-core and tensa-ops"
-version = "0.20.0"
+version = "0.20.1"
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true

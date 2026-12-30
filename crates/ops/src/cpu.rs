@@ -50,6 +50,10 @@ impl CpuOpsLibrary {
     }
 }
 
+pub(crate) fn shared_cpu_library() -> &'static CpuLibrary {
+    shared_cpu_train_library()
+}
+
 fn shared_cpu_train_library() -> &'static CpuLibrary {
     static LIB: std::sync::OnceLock<CpuLibrary> = std::sync::OnceLock::new();
     LIB.get_or_init(build_cpu_train_library)
@@ -1569,6 +1573,7 @@ pub fn build_cpu_train_library() -> CpuLibrary {
     crate::cpu_mamba2_bwd::register_mamba2_bwd_kernels(&mut b);
     crate::cpu_gdn_bwd::register_gdn_bwd_kernels(&mut b);
     crate::cpu_fp8_train::register_cpu_fp8_train_kernels(&mut b);
+    crate::cpu_paged_infer::register_cpu_paged_infer_kernels(&mut b);
 
     b.build()
 }

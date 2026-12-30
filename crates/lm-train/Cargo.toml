@@ -1,7 +1,7 @@
 [package]
 name = "tensa-lm-train"
 description = "Zero-PyTorch native GPU Causal LM training engine (Qwen2/Qwen3/Llama/Mistral SFT with 1.00 MiB Apple CCE, Q4/Q8 QLoRA, 8-bit AdamW, generative GRPO/RLOO/DPO, and atomic checkpointing)"
-version = "0.20.0"
+version = "0.21.0"
 authors.workspace = true
 edition.workspace = true
 license-file.workspace = true

@@ -137,6 +137,7 @@ fn build_synthetic_lm<B: TrainBackend>(
             CausalLmFamily::Gemma2 => "gemma2".to_owned(),
             CausalLmFamily::Gemma3 => "gemma3".to_owned(),
             CausalLmFamily::Gemma4 => "gemma4".to_owned(),
+            CausalLmFamily::Hunyuan => "hunyuan_v1_dense".to_owned(),
         },
         family,
         hidden_size: d,

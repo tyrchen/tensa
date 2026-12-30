@@ -33,6 +33,8 @@ mod cpu_moe_train;
 #[cfg(feature = "cpu")]
 mod cpu_optim_fused;
 #[cfg(feature = "cpu")]
+mod cpu_paged_infer;
+#[cfg(feature = "cpu")]
 mod cpu_qat;
 #[cfg(feature = "cpu")]
 mod cpu_seq_block;
@@ -58,6 +60,7 @@ pub mod moe_train;
 pub mod nvfp;
 mod nvfp_moe_grouped;
 pub mod optim_fused;
+pub mod paged_infer;
 pub mod qat;
 pub mod quant_ops;
 pub mod seq_block;
@@ -160,6 +163,11 @@ pub use nvfp_moe_grouped::{NVFP_MOE_GROUPED_MAX_EXPERTS, NVFP_MOE_TILE_BYTES};
 pub use optim_fused::{
     OPTIM_Q8_BLOCK_SIZE, OptimAdamWGuardedParams, OptimGuardParams, OptimNormParams,
     OptimScaleParams, OptimStepParams, SharedOptimFusedOps,
+};
+pub use paged_infer::{
+    ArgmaxRowsParams, GatherRowsParams, GumbelMaxRowsParams, PAGED_INFER_MAX_HEAD_DIM,
+    PAGED_KV_BLOCK_SIZE, PAGED_SCATTER_SKIP_SLOT, PagedGqaDecodeParams, PagedInferBackend,
+    PagedKvScatterParams, SharedPagedInferOps, recommended_argmax_blocks,
 };
 pub use qat::{
     GroupQatParams, QatScheme, QatSteBwdParams, SharedQatOps, VQ4D_MAX_CODEBOOK_SIZE,

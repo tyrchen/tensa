@@ -4,10 +4,14 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use axum::{
-    http::HeaderMap,
-    response::{IntoResponse, Response},
-};
+#[cfg(any(
+    feature = "qwen4",
+    feature = "gemma4",
+    feature = "inkling2",
+    feature = "nemotron"
+))]
+use axum::response::IntoResponse;
+use axum::{http::HeaderMap, response::Response};
 use serde_json::Value;
 #[cfg(any(
     feature = "qwen4",
