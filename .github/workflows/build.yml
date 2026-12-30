@@ -152,6 +152,7 @@ jobs:
           -p tensa-cli
           -p tensa-inkling2
           -p tensa-wan
+          -p tensa-movieroll
           --features cuda
           --all-targets
           -- -D warnings

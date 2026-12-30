@@ -396,7 +396,7 @@ mod tests {
         assert_eq!(cfg.decoded_pixel_frames(4, false), 16);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn test_gpu_causal_3d_vae_streaming_matches_full_sequence_and_i2v_encodes() {

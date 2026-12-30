@@ -366,7 +366,7 @@ mod tests {
         assert!(cache.get(&k1).is_some());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn test_gpu_qwen25_vl_and_lazy_byt5_encoders_with_eviction() {
