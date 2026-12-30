@@ -1,0 +1,178 @@
+//! Incremental H.264 MP4 & Fragmented MP4 (`fMP4`) muxer for streaming playback
+//! (`clade:DES-578` §6).
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
+use std::{
+    io::Write as _,
+    path::Path,
+    process::{Child, ChildStdin, Command, Stdio},
+};
+
+use crate::{
+    core::error::{MovieRollError, Result},
+    vae::RgbFrame,
+};
+
+/// MP4 container packaging strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MuxMode {
+    /// Standard `+faststart` MP4 (optimal once all chunks have finished).
+    FastStartMp4,
+    /// Fragmented MP4 (`frag_keyframe+empty_moov+default_base_moof`) playable while chunks
+    /// are still streaming out of MovieRoll.
+    FragmentedMp4,
+}
+
+/// Incremental piped `ffmpeg` muxer accepting decoded [`RgbFrame`] chunks as they arrive.
+#[derive(Debug)]
+pub struct StreamingMp4Muxer {
+    width: usize,
+    height: usize,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    frames_written: usize,
+}
+
+impl StreamingMp4Muxer {
+    /// Spawns an incremental H.264 muxer writing to `output_mp4`.
+    ///
+    /// Uses Apple Silicon `h264_videotoolbox` on macOS when available and `libx264` elsewhere.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError::Io`] or [`MovieRollError::Invariant`] if `ffmpeg` cannot start.
+    pub fn start(
+        output_mp4: &Path,
+        width: usize,
+        height: usize,
+        fps: f32,
+        mode: MuxMode,
+    ) -> Result<Self> {
+        if width == 0 || height == 0 {
+            return Err(MovieRollError::InvalidConfig(
+                "muxer width and height must be positive".to_owned(),
+            ));
+        }
+        if let Some(parent) = output_mp4.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|source| MovieRollError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let child = spawn_ffmpeg(
+            output_mp4,
+            width,
+            height,
+            fps,
+            mode,
+            cfg!(target_os = "macos"),
+        )
+        .or_else(|_| spawn_ffmpeg(output_mp4, width, height, fps, mode, false))?;
+        let mut child = child;
+        let stdin = child.stdin.take();
+        Ok(Self {
+            width,
+            height,
+            child,
+            stdin,
+            frames_written: 0,
+        })
+    }
+
+    /// Writes one decoded chunk of RGB24 frames into the active `ffmpeg` pipe and flushes.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError::Invariant`] on frame dimension mismatch or pipe failure.
+    pub fn push_frames(&mut self, frames: &[RgbFrame]) -> Result<()> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| MovieRollError::Invariant("muxer already finalized".to_owned()))?;
+        for frame in frames {
+            if frame.width != self.width || frame.height != self.height {
+                return Err(MovieRollError::Invariant(format!(
+                    "muxer expected {}x{} frame, got {}x{}",
+                    self.width, self.height, frame.width, frame.height
+                )));
+            }
+            stdin.write_all(&frame.rgb).map_err(|e| {
+                MovieRollError::Invariant(format!("failed writing RGB frame to ffmpeg: {e}"))
+            })?;
+            self.frames_written += 1;
+        }
+        stdin
+            .flush()
+            .map_err(|e| MovieRollError::Invariant(format!("failed flushing ffmpeg stdin: {e}")))?;
+        Ok(())
+    }
+
+    /// Number of video frames pushed so far.
+    #[must_use]
+    pub const fn frames_written(&self) -> usize {
+        self.frames_written
+    }
+
+    /// Closes the pipe and waits for `ffmpeg` to finalize the container cleanly.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError::Invariant`] if `ffmpeg` exits with a non-zero status.
+    pub fn finish(mut self) -> Result<usize> {
+        drop(self.stdin.take());
+        let out = self
+            .child
+            .wait_with_output()
+            .map_err(|e| MovieRollError::Invariant(format!("ffmpeg wait failed: {e}")))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(MovieRollError::Invariant(format!(
+                "ffmpeg muxing failed: {stderr}"
+            )));
+        }
+        Ok(self.frames_written)
+    }
+}
+
+fn spawn_ffmpeg(
+    output_mp4: &Path,
+    width: usize,
+    height: usize,
+    fps: f32,
+    mode: MuxMode,
+    use_videotoolbox: bool,
+) -> Result<Child> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        &format!("{width}x{height}"),
+        "-r",
+        &format!("{fps:.3}"),
+        "-i",
+        "pipe:0",
+    ]);
+    if use_videotoolbox {
+        cmd.args(["-c:v", "h264_videotoolbox", "-q:v", "65"]);
+    } else {
+        cmd.args(["-c:v", "libx264", "-crf", "18", "-preset", "fast"]);
+    }
+    let movflags = match mode {
+        MuxMode::FastStartMp4 => "+faststart",
+        MuxMode::FragmentedMp4 => "frag_keyframe+empty_moov+default_base_moof",
+    };
+    cmd.args(["-pix_fmt", "yuv420p", "-movflags", movflags])
+        .arg(output_mp4)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    cmd.spawn().map_err(|e| {
+        MovieRollError::Invariant(format!("failed to spawn ffmpeg ({use_videotoolbox}): {e}"))
+    })
+}
