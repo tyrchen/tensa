@@ -29,7 +29,7 @@
             </svg>
             <span>tensa</span>
           </a>
-          <a class="ver-chip" href="https://github.com/tyrchen/tensa/releases/latest" target="_blank" rel="noreferrer">v0.18.0</a>
+          <a class="ver-chip" href="https://github.com/tyrchen/tensa/releases/latest" target="_blank" rel="noreferrer">v0.19.0</a>
         </div>
         <nav class="nav-links" aria-label="Primary">
           <a href="index.html" data-i18n="nav_overview">Overview</a>
@@ -118,7 +118,12 @@ tensa jobs</code></pre>
                 <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span data-i18n="cli_trn_lbl">Zero-PyTorch Training Commands</span></span>
                 <button class="copy-btn" type="button" data-copy="code-api-cli-trn" data-i18n="copy">Copy</button>
               </div>
-              <pre><code id="code-api-cli-trn"># Zero-GPU dataset prep: synth, inspect (lengths + leakage + cleaner), and mmap pack
+              <pre><code id="code-api-cli-trn"># Embedded PocketPy v2.2.1 zero-compile Python 3 training &amp; scripting (zero CPython / PyTorch / rustc)
+tensa run --device auto --stats crates/script/examples/amp_checkpoint_module.py
+tensa run --read-dir ./models --write-dir ./runs --max-vram-mb 8192 --audit-sync train.py
+tensa run --emit-stubs tensa.pyi
+
+# Zero-GPU dataset prep: synth, inspect (lengths + leakage + cleaner), and mmap pack
 tensa data synth --idea "Classify tickets into JSON {category, priority}" --count 50 --out tickets.jsonl
 tensa data inspect --data tickets.jsonl --eval-data val.jsonl --model qwen3-1.7b --fix-out clean.jsonl --drop-truncated
 tensa data pack --data hf:tatsu-lab/alpaca --model qwen3-1.7b --out ./alpaca.tok.safetensors

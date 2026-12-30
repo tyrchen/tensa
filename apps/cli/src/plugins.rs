@@ -514,11 +514,15 @@ fn resolve_music() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    if let Some(hf_dir) = crate::hub::find_cached_hf_snapshot_with_files(
-        serve::MUSIC_REPO,
+    for req_files in [
         crate::hub::ACE_MUSIC_REQUIRED_FILES,
-    ) {
-        return Some(hf_dir);
+        crate::hub::ACE_MUSIC_BF16_REQUIRED_FILES,
+    ] {
+        if let Some(hf_dir) =
+            crate::hub::find_cached_hf_snapshot_with_files(serve::MUSIC_REPO, req_files)
+        {
+            return Some(hf_dir);
+        }
     }
     let mut legacy_candidates = vec![serve::music_dir()];
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
@@ -528,12 +532,17 @@ fn resolve_music() -> Option<PathBuf> {
         legacy_candidates.push(home.join("models/ACE-Music-V1-Flash"));
     }
     for legacy in &legacy_candidates {
-        if let Some(migrated) = crate::hub::migrate_legacy_model_dir_to_hf_cache(
-            legacy,
-            serve::MUSIC_REPO,
+        for req_files in [
             crate::hub::ACE_MUSIC_REQUIRED_FILES,
-        ) {
-            return Some(migrated);
+            crate::hub::ACE_MUSIC_BF16_REQUIRED_FILES,
+        ] {
+            if let Some(migrated) = crate::hub::migrate_legacy_model_dir_to_hf_cache(
+                legacy,
+                serve::MUSIC_REPO,
+                req_files,
+            ) {
+                return Some(migrated);
+            }
         }
     }
     legacy_candidates

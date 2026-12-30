@@ -129,6 +129,7 @@ fn run_vq4d_fwd_bwd<B: Backend + TrainBackend>(
     Ok((wq, sc, idx1, idx2, dc1, dc2))
 }
 
+#[cfg(target_os = "macos")]
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
     a.iter()

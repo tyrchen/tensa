@@ -28,9 +28,29 @@ pub const DEFAULT_MODEL_PRESET: &str = "oq4e-mtp";
 /// Companion repo providing `tokenizer.json` + `chat_template.jinja` for weights-only MTP repos.
 pub const DEFAULT_TOKENIZER_REPO: &str = "mlx-community/Qwen4-35B-A3B-4bit-text";
 
-/// Exact minimal file set required from `ACE-Music/ACE-Music-V1-Flash` (~10.5 GB total instead of
-/// the 23 GB multi-quant repo; Metal quantizes `lm/model.safetensors` on load).
+/// Exact minimal pre-quantized 4-bit file set from `ACE-Music/ACE-Music-V1-Flash` (~7.5 GB total
+/// using official `lm-mlx-4bit/model.safetensors` 1.05 GB instead of 3.6 GB BF16 `lm/`).
 pub const ACE_MUSIC_REQUIRED_FILES: &[&str] = &[
+    "config.json",
+    "decoder/config.json",
+    "decoder/weights.safetensors",
+    "dit/config.json",
+    "dit/tokenizer/tokenizer.json",
+    "dit/tokenizer/tokenizer_config.json",
+    "dit/tokenizer/vocab.json",
+    "dit/tokenizer/merges.txt",
+    "dit/weights.safetensors",
+    "lm-mlx-4bit/config.json",
+    "lm-mlx-4bit/tokenizer.json",
+    "lm-mlx-4bit/tokenizer_config.json",
+    "lm-mlx-4bit/loop/config.json",
+    "lm-mlx-4bit/loop/weights.safetensors",
+    "lm-mlx-4bit/model.safetensors",
+];
+
+/// Legacy BF16 file set from `ACE-Music/ACE-Music-V1-Flash` (~10.5 GB) retained for existing
+/// local snapshots.
+pub const ACE_MUSIC_BF16_REQUIRED_FILES: &[&str] = &[
     "config.json",
     "decoder/config.json",
     "decoder/weights.safetensors",

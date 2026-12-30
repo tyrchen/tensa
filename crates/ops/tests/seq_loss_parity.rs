@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, SyncAuditGuard, SyncAuditMode};
 use tensa_cpu::CpuContext;
-use tensa_ops::{CtcLossParams, SharedSeqLossOps, TdtLossParams, TrainBackend};
+#[cfg(target_os = "macos")]
+use tensa_ops::TdtLossParams;
+use tensa_ops::{CtcLossParams, SharedSeqLossOps, TrainBackend};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -77,6 +79,7 @@ fn run_ctc<B: Backend + TrainBackend>(
     Ok((losses, grads))
 }
 
+#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn run_tdt<B: Backend + TrainBackend>(
     backend: &Arc<B>,
@@ -138,6 +141,7 @@ fn run_tdt<B: Backend + TrainBackend>(
     Ok((losses, gtok, gdur))
 }
 
+#[cfg(target_os = "macos")]
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
     a.iter()

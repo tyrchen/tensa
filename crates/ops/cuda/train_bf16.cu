@@ -4085,6 +4085,120 @@ TENSA_KERNEL_BOUNDS(256, 2) qmm_nn_8b_tc128_bf16(
     qmm_nn_tc128_impl<8>(dy, w_q, scales, biases, dx, p, threadgroup_position_in_grid());
 }
 
+// ============================================================================
+// 10c. SM80+ Streaming Vectorized Q4/Q8 -> BF16 Dequantization (`clade:DES-574`)
+//      1 thread = 16 contiguous weights (`LDG.64` Q4 / `LDG.128` Q8 -> 2x `STG.128`),
+//      reusing zero-I2F shift+mask Q4 (SM90+ native bf16x2) and PRMT+FADD Q8 unpackers
+//      to saturate A100/H100 HBM bandwidth (~40 us for 11008x2048) before cuBLASLt GEMM.
+// ============================================================================
+
+template <int BITS>
+__device__ __forceinline__ void qdequant_to_bf16_vec_impl(
+    const uchar* w_q,
+    const bf16_t* scales,
+    const bf16_t* biases,
+    bf16_t* dst_bf16,
+    const QuantTrainParams& p,
+    const ulong idx
+) {
+    const uint k16 = p.k >> 4;
+    const ulong total = static_cast<ulong>(p.n) * static_cast<ulong>(k16);
+    if (idx >= total) return;
+
+    const ulong row = idx / static_cast<ulong>(k16);
+    const uint col16 = static_cast<uint>(idx - row * static_cast<ulong>(k16));
+    const uint col = col16 << 4;
+    const uint g_shift = qtrain_group_shift(p.group_size);
+    const uint n_groups = p.k >> g_shift;
+    const uint g = col >> g_shift;
+    const ulong sz_off = row * static_cast<ulong>(n_groups) + static_cast<ulong>(g);
+    const ushort sc_bits = __ldg(scales + sz_off);
+    const ushort zr_bits = __ldg(biases + sz_off);
+
+    uint4 out0, out1;
+    if constexpr (BITS == 4) {
+        const ulong byte_off = row * static_cast<ulong>(p.k >> 1) + static_cast<ulong>(col >> 1);
+        const uchar* wp = w_q + byte_off;
+        uint w0, w1;
+        if ((reinterpret_cast<size_t>(w_q) & 7u) == 0u) {
+            const uint2 v = __ldg(reinterpret_cast<const uint2*>(wp));
+            w0 = v.x; w1 = v.y;
+        } else {
+            w0 = __ldg(reinterpret_cast<const uint*>(wp));
+            w1 = __ldg(reinterpret_cast<const uint*>(wp + 4u));
+        }
+        const QTrainQ4Scale d = qtrain_make_q4_scale(sc_bits, zr_bits);
+        const uint2 lo0 = qtrain_dequant_q4_u32_lo(w0, d);
+        const uint2 hi0 = qtrain_dequant_q4_u32_hi(w0, d);
+        const uint2 lo1 = qtrain_dequant_q4_u32_lo(w1, d);
+        const uint2 hi1 = qtrain_dequant_q4_u32_hi(w1, d);
+        out0 = make_uint4(lo0.x, lo0.y, hi0.x, hi0.y);
+        out1 = make_uint4(lo1.x, lo1.y, hi1.x, hi1.y);
+    } else {
+        const ulong byte_off = row * static_cast<ulong>(p.k) + static_cast<ulong>(col);
+        const uchar* wp = w_q + byte_off;
+        uint4 pk;
+        if ((reinterpret_cast<size_t>(w_q) & 15u) == 0u) {
+            pk = __ldg(reinterpret_cast<const uint4*>(wp));
+        } else {
+            pk.x = __ldg(reinterpret_cast<const uint*>(wp));
+            pk.y = __ldg(reinterpret_cast<const uint*>(wp + 4u));
+            pk.z = __ldg(reinterpret_cast<const uint*>(wp + 8u));
+            pk.w = __ldg(reinterpret_cast<const uint*>(wp + 12u));
+        }
+        const float sc = bf16_to_f32(sc_bits);
+        const float bi = bf16_to_f32(zr_bits);
+        const uint2 lo0 = qtrain_dequant_q8_u32_to_u2(pk.x, sc, bi);
+        const uint2 hi0 = qtrain_dequant_q8_u32_to_u2(pk.y, sc, bi);
+        const uint2 lo1 = qtrain_dequant_q8_u32_to_u2(pk.z, sc, bi);
+        const uint2 hi1 = qtrain_dequant_q8_u32_to_u2(pk.w, sc, bi);
+        out0 = make_uint4(lo0.x, lo0.y, hi0.x, hi0.y);
+        out1 = make_uint4(lo1.x, lo1.y, hi1.x, hi1.y);
+    }
+
+    if ((reinterpret_cast<size_t>(dst_bf16) & 15u) == 0u) {
+        uint4* dst4 = reinterpret_cast<uint4*>(dst_bf16) + (idx << 1);
+        dst4[0] = out0;
+        dst4[1] = out1;
+    } else {
+        bf16_t* dst = dst_bf16 + (idx << 4);
+        const uint words[8] = { out0.x, out0.y, out0.z, out0.w, out1.x, out1.y, out1.z, out1.w };
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            dst[i * 2u] = static_cast<ushort>(words[i] & 0xFFFFu);
+            dst[i * 2u + 1u] = static_cast<ushort>(words[i] >> 16);
+        }
+    }
+}
+
+TENSA_KERNEL_BOUNDS(256, 4) qdequant_4b_to_bf16_vec(
+    TENSA_GRID_PARAM,
+    const uchar* w_q,
+    const bf16_t* scales,
+    const bf16_t* biases,
+    bf16_t* dst_bf16,
+    const QuantTrainParams p
+) {
+    const ulong idx =
+        static_cast<ulong>(threadgroup_position_in_grid().x) * 256ull
+        + static_cast<ulong>(thread_index_in_threadgroup());
+    qdequant_to_bf16_vec_impl<4>(w_q, scales, biases, dst_bf16, p, idx);
+}
+
+TENSA_KERNEL_BOUNDS(256, 4) qdequant_8b_to_bf16_vec(
+    TENSA_GRID_PARAM,
+    const uchar* w_q,
+    const bf16_t* scales,
+    const bf16_t* biases,
+    bf16_t* dst_bf16,
+    const QuantTrainParams p
+) {
+    const ulong idx =
+        static_cast<ulong>(threadgroup_position_in_grid().x) * 256ull
+        + static_cast<ulong>(thread_index_in_threadgroup());
+    qdequant_to_bf16_vec_impl<8>(w_q, scales, biases, dst_bf16, p, idx);
+}
+
 #endif  // __CUDA_ARCH__ >= 800
 
 // ============================================================================

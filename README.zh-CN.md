@@ -11,7 +11,7 @@
 [![NVIDIA CUDA](https://img.shields.io/badge/NVIDIA%20CUDA-SM75–SM90%2B-76B900)](https://tyrchen.github.io/tensa/?lang=zh)
 [![Rust 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](rust-toolchain.toml)
 
-**一个纯 Rust、零 Python、零 PyTorch 的原生 GPU 推理与后训练平台——单个 `tensa` 二进制同时覆盖 19 个多模态模型家族推理与通用 Causal LM 零 PyTorch 原生后训练（SFT、DPO、生成式 GRPO、Model Router、Context Cartridge 以及 7 原语 HTTP/SSE Trainer API），原生运行在 Apple Silicon（macOS Metal 2/3/4 NAX 与 iOS Metal 3.1）与 NVIDIA GPU（CUDA SM75–SM90+ Tensor Cores）。**
+**一个纯 Rust、零 PyTorch 的原生 GPU 推理与后训练平台——单个 `tensa` 二进制同时覆盖 19 个多模态模型家族推理、通用 Causal LM 零 PyTorch 原生后训练（SFT、DPO、生成式 GRPO、Model Router、Context Cartridge 以及 7 原语 HTTP/SSE Trainer API），并内置 PocketPy v2.2.1 零编译 Python 3 脚本训练运行时（`tensa run`），原生运行在 Apple Silicon（macOS Metal 2/3/4 NAX 与 iOS Metal 3.1）与 NVIDIA GPU（CUDA SM75–SM90+ Tensor Cores）。**
 
 `tensa` 启动时 **0.00 GiB 显存空载**，首次请求自动按需加载模型并在空闲 TTL 或内存预算 LRU 时自动回收显存至 `0.00 GiB`；通过统一端口 `http://127.0.0.1:8420` 暴露 OpenAI / Anthropic / Realtime / Decide / Trainer API 与内置 10 标签页 React 19 Studio UI，全部模型、训练、运行时、服务与 CLI crate 强制 `#![forbid(unsafe_code)]`。
 
@@ -22,7 +22,7 @@
 | 场景 | 支持范围 | 实测硬件关键指标 | 详细文档 |
 | :--- | :--- | :--- | :--- |
 | **多模态推理** | **19 个模型家族**：LLM（`Qwen4-35B-A3B`，集成 **原生多模态视觉**（Metal 4 NAX 512×512 ViT **`61.7 ms`**、多模态 MTP **`80.7–91.8 tok/s`**）、**DFlash2 `W<=8` 树验证**、**Metal 4.1 NAX FlashAttention 与 W4A8/MXFP4/3-bit MoE**、**Split-KV FlashDecoding**、**三级 L1→L3 NVMe Q8 PrefixCache**、**`--ple-disk` 零显存驻留**、**动态 LoRA 热挂载**与**多 Agent 服务治理**；**原生 `Nemotron-H`（`Cascade-3-30B-A3B`）混合 Mamba-2 + ReLU² MoE + NoPE GQA 引擎**（`tensa-nemotron`，支持 BF16/MLX-4bit/ModelOpt NVFP4、Metal 4.1 NAX 与 CUDA SM75–SM90+ Tensor Core / CUDA Graphs、零重放 Mamba-2 投机解码与对话轮边界 `PrefixCache`）；**独立 `Qwen3` 量化因果/双向推理引擎**（`tensa-qwen3`，支持 Multi-LoRA、线性 KV 前缀缓存与 PLD `argmax`）；**原生 `Gemma 4` Dense `E2B`/`E4B`/`12B`/`31B` + 视觉塔**，支持 BF16/Q8/Q4、真环形滑窗 KV、原生思考/工具调用、**跨 Qwen4/Gemma 4 共享的 `tensa-guidance` (`llguidance`) 严格 JSON Schema 约束解码**与统一多模型 Chat 路由；**原生 `Inkling-2` 循环 MoE + 视觉 + MTP**）、多模态向量嵌入（`EmbeddingGemma 2` + `POST /v1/embeddings`）、全双工实时语音（`Fish Realtime1-Mini`）、系统-1 图文路由决策（`Strands Decider v2`）、ASR（`Cohere Transcribe 2.0` + 词级 CTC 置信度；`Qwen3-ASR` 独立引擎 `tensa-qwen3-asr`，含 L1/L2 音频增量缓存、双路 LoRA 与稀疏偏置）、TTS（`VoxCPM2`、`IndexTTS-2.5`、**`Fun-CosyVoice 3.0`** 双向流式、**`F5-TTS v1`** + 热插拔 LoRA 音色）、立体声音乐（`ACE-Music`）、音视频生成（`LTX-2.5`、`Wan 2.2 FP8`）、文生图（`FLUX.1-schnell`）、图像矢量化（`Unlimited-SVG`），并向外部端侧应用提供可裁剪的 **iOS/macOS/CUDA FP16/BF16 通用推理与音频前端算子**（`tensa-ops` `SharedInferOps` / `SharedAudioInferOps`，iOS 裁剪后仅 1.0 MB `.metallib`，`cpu` 后端可选从而在纯 GPU 端侧应用零 `faer`/`libc++` 依赖，配合 `UnifiedArenaBuilder`） | A100-80GB `Qwen4` HTTP/SSE 单路 **`265.9 tok/s`**（`2.10×` vLLM）、`B=32` 异构并发 **`2,431.6 tok/s`**（`1.23×` vLLM）；M5 Pro 采样 DFlash2 **`159–162 tok/s`**（`1.74×–2.08×`）、**`Nemotron-H` Cascade-3-30B-A3B** 预填充 **`1,351.5 tok/s`** / NAX + 零重放投机解码 **`82.5–91.0 tok/s`** / 预热 TTFT **`138.9 ms`**、**Qwen4 视觉** 512×512 **`61.7 ms`** / 1024×1024 **`441.1 ms`** + 预热 TTFT **`446 ms`** / MTP **`91.8 tok/s`**、W4A8 NAX **`36.0 TOPS`**（TTFT 降 `19%`）、`--ple-disk` + SLRU 仅占 **`8.54 GiB`** 内存（`-73.2%`），**`Gemma 4` E2B** BF16 预填充 **`6,596.7 tok/s`**、Q4 解码 **`85.9 tok/s`**；**1M 长上下文**恒定 **`456.2 MiB`** KV + **`291.7 ms`** 冷重载（`9,268×`） | [推理指南](docs/guides/inference.md) · [在线文档 ↗](https://tyrchen.github.io/tensa/inference.html?lang=zh) |
-| **原生通用训练与后训练** | **纯 Rust 通用单卡/CPU 训练平台（`cargo add tensa`）**：8D 跨步 `Tensor`、任意阶 `Variable` 自动微分（`create_graph = true`）、形状多态 `tensa-graph` JIT 融合、`tensa-nn` / `tensa-optim`（9 种优化器、16+ 损失含 CTC 与 WGAN-GP）、`tensa-data`（Parquet、JSONL 与可选 **Lance** 后端）、`tensa-audio-train`（Mel/MultiRes-STFT 损失、HiFi-GAN MPD+MRD 判别器、原生融合 GPU CTC 与 Pruned/Full RNN-T/TDT 序列损失、4D-VQ/4D-RVQ STE QAT、UTMOS22 MOS 与 `audio-verify`）、`tensa-vision-train`（2D DiT/UNet 流匹配、VAE+GAN、Audio CTC ASR、二阶 PDE PINN、MAML）、`tensa-import`（PyTorch `torch.export` ATen IR 导入）及 **Causal LM 后训练**（`tensa-lm-train`：`train auto`、SFT/DPO/GRPO、`train sweep`、`tensa eval`、4 步 Studio 向导与 HTTP 训练接口） | **NVIDIA H100 80GB HBM3 CUDA (`sm_90a`)**：Hopper WGMMA 隐式 3×3 Conv2d（**1.55×–1.97×**）、FA3 前向（**1.40×**）、全步 CUDA Graph 零同步 BF16 NHWC UNet LoRA（`B=16–64` 达 **`81.4–84.5 samples/s`**）、16 块 128×128 UNet LoRA **`21.61 ms`**（`46.28 step/s`，**11.46×** 提速，反超 PyTorch 2.14.1 + cuDNN **1.25×–1.60×**）且 PTX 磁盘缓存冷启动 `<1s`；**Apple M5 Pro Metal 4 NAX BF16 NHWC 视觉训练**：`Conv3x3` 前反向 **`1.335 ms`（`14.48 TF`，`4.39×`）**、`GEMM NT` **`0.544 ms`（`15.78 TF`，`2.47×`）**、`SDPA FA2` **`2.433 ms`（`1.85×`）**；**Apple M5 Pro FP32 vs PyTorch 2.16.0**：**Metal 9/9 全胜**（快 `1.09×–18.0×`：冷启动 **`32.2 ms`** `18.0×`、8 算子 JIT **`112.2 GB/s`** `3.27×`、PINN **`0.45 ms`** `2.34×`、Audio CTC **`1.04 ms`** `2.08×`、2D DiT 4L **`3.10 ms`** `1.72×`、GEMM 1024³ **`6.20 TF`** `1.52×`、Transformer 4L **`3.69 / 16.74 ms`** `1.33×/1.24×`、GEMM 2048³ **`7.31 TF`** `1.09×`、长序列 NAX FA2 **`1.69×`**）；**GPU 音频 5/5 全胜**（融合 AdaIN1d+LeakyReLU **`0.60 ms`** `5.74×`、MultiRes-STFT **`3.06 ms`** `2.17×`、MPD+MRD 判别步 `1.45×`、音频 GEMM **`7.40 TF`** `1.11×`）；**CPU 6/6 训练与 JIT 全胜**（`1.06×–1.84×`）；峰值内存降 **43%–57%**；1.5B Q4 QLoRA + `1.00 MiB` Apple CCE 最高达 **`1,189 tok/s`** | [训练指南](docs/guides/training.md) · [性能基准 ↗](https://tyrchen.github.io/tensa/benchmarks.html?lang=zh) |
+| **原生通用训练与后训练** | **纯 Rust 通用单卡/CPU 训练平台（`cargo add tensa`）+ 内置零编译 Python 3 脚本引擎（`tensa run`）**：8D 跨步 `Tensor`、任意阶 `Variable` 自动微分（`create_graph = true`）、形状多态 `tensa-graph` JIT 融合、`tensa-nn` / `tensa-optim`（9 种优化器、16+ 损失含 CTC 与 WGAN-GP）、`tensa-data`（Parquet、JSONL 与可选 **Lance** 后端）、`tensa-audio-train`（Mel/MultiRes-STFT 损失、HiFi-GAN MPD+MRD 判别器、原生融合 GPU CTC 与 Pruned/Full RNN-T/TDT 序列损失、4D-VQ/4D-RVQ STE QAT、UTMOS22 MOS 与 `audio-verify`）、`tensa-vision-train`（2D DiT/UNet 流匹配、VAE+GAN、Audio CTC ASR、二阶 PDE PINN、MAML）、`tensa-import`（PyTorch `torch.export` ATen IR 导入）、**内置 PocketPy v2.2.1 零编译 Python 脚本训练**（`tensa-script` + `tensa run`：零 CPython/NumPy/PyTorch 依赖，`tensa.Module`、`autocast("bf16"\|"fp16"\|"fp8")`、`tensa.checkpoint`、`tensa.StepRunner` 全步零同步 CUDA Graph、`@tensa.compile`、进程内 7 原语 `tensa.Session`、沙箱 `py:`/`py-expr:` GRPO 奖励函数、`--emit-stubs tensa.pyi` 类型补全、读写分离 `--read-dir`/`--write-dir`/`--max-vram-mb` 沙箱）及 **Causal LM 后训练**（`tensa-lm-train`：`train auto`、SFT/DPO/GRPO、`train sweep`、`tensa eval`、4 步 Studio 向导与 HTTP 训练接口） | **NVIDIA A100/H100 CUDA**：A100-40GB 流式 Q4/Q8 反量化 + L2 驻留 `cuBLASLt` Tensor Core QLoRA 与零缓冲融合 LoRA（`Qwen2.5-3B`）：Q4 QLoRA **`8,568.2 tok/s`**（快于 PyTorch Eager `1.41×`，超越 `torch.compile` + FA2 `1.04×` 且峰值显存仅 `29%`）、BF16 LoRA **`8,854.8 tok/s`**；Hopper H100 `sm_90a` WGMMA 隐式 3×3 Conv2d（**1.55×–1.97×**）、FA3 前向（**1.40×**）、全步 CUDA Graph 零同步 BF16 NHWC UNet LoRA（`B=16–64` 达 **`81.4–84.5 samples/s`**）、16 块 128×128 UNet LoRA **`21.61 ms`**（`46.28 step/s`，**11.46×**，反超 PyTorch 2.14.1 + cuDNN **1.25×–1.60×**）；**Apple M5 Pro Metal 4 NAX BF16 NHWC 视觉训练**：`Conv3x3` 前反向 **`1.335 ms`（`14.48 TF`，`4.39×`）**、`GEMM NT` **`0.544 ms`（`15.78 TF`，`2.47×`）**、`SDPA FA2` **`2.433 ms`（`1.85×`）**；**Apple M5 Pro FP32 vs PyTorch 2.16.0**：**Metal 9/9 全胜**（快 `1.09×–18.0×`：冷启动 **`32.2 ms`** `18.0×`、8 算子 JIT **`112.2 GB/s`** `3.27×`、PINN **`0.45 ms`** `2.34×`、Audio CTC **`1.04 ms`** `2.08×`、2D DiT 4L **`3.10 ms`** `1.72×`、GEMM 1024³ **`6.20 TF`** `1.52×`、Transformer 4L **`3.69 / 16.74 ms`** `1.33×/1.24×`、GEMM 2048³ **`7.31 TF`** `1.09×`、长序列 NAX FA2 **`1.69×`**）；**GPU 音频 5/5 全胜**、**CPU 6/6 全胜**、峰值内存降 **43%–57%** | [训练指南](docs/guides/training.md) · [性能基准 ↗](https://tyrchen.github.io/tensa/benchmarks.html?lang=zh) |
 
 ---
 
@@ -71,6 +71,24 @@ tensa eval --model qwen3-1.7b --data test.parquet --adapter v1=./alpaca-lora --m
 
 也可以直接运行 `tensa serve --open` 打开 **Fine-Tune Studio**，按 4 步向导完成数据上传/AI 造数/一键清洗 → 训练与实时曲线监控 → 零重启热挂载多轮试聊 → 离线合并或一键推送 HuggingFace Hub。
 
+### 4. 零编译 Python 3 脚本训练（`tensa run`，内置 PocketPy v2.2.1）
+
+直接用 Python 3 语法编写自定义训练循环、`tensa.Module` 网络、混合精度（`bf16`/`fp16`/`fp8`）+ 激活重计算 + 全步零同步 CUDA Graph（`tensa.StepRunner`）、`@tensa.compile` JIT 融合核函数、进程内 7 原语 `tensa.Session` RL 闭环以及沙箱 `py:` GRPO 奖励函数——**无需安装 CPython / NumPy / PyTorch，也无需重新编译 Rust**。
+
+```bash
+# 直接在 Metal / CUDA 上运行零同步 BF16 + 激活重计算 tensa.Module 训练脚本
+tensa run --device auto --stats crates/script/examples/amp_checkpoint_module.py
+
+# 读写分离沙箱（模型数据只读、输出目录可写）+ 显存硬上限 + GPU-CPU 同步审计
+tensa run --read-dir ./models --write-dir ./runs --max-vram-mb 8192 --audit-sync train.py
+
+# 一键导出内置 tensa 模块的完整 IDE 类型存根（Pyright / Pylance / mypy 零红线补全）
+tensa run --emit-stubs tensa.pyi
+
+# 在 GRPO 中直接使用进程内沙箱 Python 奖励验证器（零子进程 fork 开销）
+tensa train grpo --model qwen3-1.7b --data prompts.jsonl --out ./peft_grpo --reward py:./reward.py
+```
+
 ---
 
 ## 详细文档
@@ -89,7 +107,7 @@ tensa eval --model qwen3-1.7b --data test.parquet --adapter v1=./alpaca-lora --m
 
 ```text
 tensa/
-├── crates/   # core, hub, guidance, cpu, metal, metal-build, cuda, ops, tensor, autograd, graph, nn, optim, data, audio-train, lm-train, vision-train, import, runtime, server (纯宿主内核), server-builtins, tensa
+├── crates/   # core, hub, guidance, cpu, metal, metal-build, cuda, ops, tensor, autograd, graph, nn, optim, data, audio-train, lm-train, vision-train, import, pocketpy-sys, script, runtime, server (纯宿主内核), server-builtins, studio, tensa
 ├── models/   # qwen4, qwen3, qwen3-asr, gemma4, inkling2, nemotron, embedding-gemma2, fish-realtime, strands-decider, cohere-asr, voxcpm, index-tts, cosyvoice3, f5-tts, ace-music, ltx, wan, flux-schnell, unlimited-svg（全部统一为 tensa-* 单包）
 ├── apps/     # cli (`tensa` 单二进制), studio (内置 React 19 UI)
 └── docs/     # 专题指南与在线文档站点

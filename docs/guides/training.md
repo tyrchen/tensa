@@ -17,6 +17,7 @@
 | **Model Router** | `tensa train router` | Any Causal LM backbone | Truncated-depth (`N <= L`, e.g., 14/28 layers) GPU hidden extraction + temperature-calibrated utility head $\arg\max_m (p_m(x) - \lambda c_m)$, ~770 KiB BLAKE3 artifact |
 | **Context Cartridge** | `tensa train cartridge` | Any Causal LM backbone | Trains `K` learnable soft-prefix embedding slots on a frozen LLM (backpropagating through all `L` layers), supports SFT & exact full-vocab **Top-K KL distillation** (`48 KiB` for 1.5B `K=16`) |
 | **Strands Decider LoRA / Head / RL** | `tensa train decider {lora\|head\|rl}` | Gemma 4 Strands Decider (`--features decide`) | BF16 / Q8 / Q4 QLoRA, calibrated residual heads, exact-KL RL, and zero-overhead PEFT hot-registration into `tensa serve` |
+| **Zero-Compile Python 3 Scripting (`tensa run`)** | `tensa run <script.py>` | Custom `tensa.Module` networks + all Causal LM backbones | Embedded PocketPy v2.2.1 (zero CPython/NumPy/PyTorch/rustc), `autocast("bf16"\|"fp16"\|"fp8")`, `tensa.checkpoint`, `tensa.StepRunner` whole-step zero-sync CUDA Graph, `@tensa.compile`, in-process 7-primitive `tensa.Session`, `py:`/`py-expr:` GRPO rewards, `--emit-stubs tensa.pyi`, split `--read-dir`/`--write-dir`/`--max-vram-mb` sandbox |
 | **Interactive 7-Primitive HTTP/SSE API & Studio** | `tensa serve` → `/v1/train/sessions/*` + Studio `Train` tab | `qwen2`, `qwen3`, `llama`, `mistral`, `gemma`, `gemma2`, `gemma3` | Drives external multi-turn agent RL, GKD/SDFT distillation, live SSE loss/grad charts, Base vs LoRA A/B comparison, and SQLite run history (`/v1/train/runs`) |
 
 ---
@@ -165,6 +166,29 @@ tensa route --model deepseek-r1-1.5b --router ./router_out --lambda 0.2 "Write a
 
 # Inspect training runs recorded in SQLite (table or --json)
 tensa train runs --limit 20
+```
+
+### 5. Zero-Compile Embedded Python 3 Scripting (`tensa run`)
+
+When you want custom loss functions, custom `tensa.Module` architectures, or bespoke RL/distillation training loops without waiting for `cargo build` — and without installing CPython, NumPy, or PyTorch — run Python 3 scripts directly inside `tensa`'s embedded **PocketPy v2.2.1** runtime (`crates/pocketpy-sys` + `crates/script`):
+
+- **Zero-Copy Native GPU Execution**: Every `Tensor`, `Variable`, `Optimizer`, and `Session` is an opaque handle backed by native Rust Metal/CUDA buffers with deterministic RAII reclamation via `with tensa.scope():`.
+- **Hardware-Limit Primitives**: `with tensa.autocast("bf16" | "fp16" | "fp8"):`, `tensa.GradScaler`, `tensa.checkpoint(fn, *args)` activation recomputation, `with tensa.audit_sync("warn" | "error"):`, `@tensa.compile` JIT fusion, and `tensa.StepRunner.run_step_zero_sync(...)` (whole-step zero-sync CUDA Graph capture/replay with a 16-byte GPU `device_step` control buffer).
+- **PyTorch-Ergonomic `tensa.Module` & IDE Autocomplete**: Recursive `parameters()` / `named_parameters()`, `state_dict()`, `save_safetensors()` / `load_safetensors()`, sandboxed multi-file local `import`, in-process 7-primitive `tensa.Session`, and complete PEP 484 stubs via `--emit-stubs tensa.pyi`.
+- **Hardened Defense-in-Depth Sandbox**: No `os`/`subprocess`/`socket`/`ctypes`; split read-only (`--read-dir`) and read-write (`--write-dir`) canonicalized directory whitelists, VM heap cap (`--max-heap-mb`), VRAM budget cap (`--max-vram-mb`), and wall-clock timeout (`--timeout-ms`). The same isolated VM also powers in-process GRPO reward verifiers (`--reward py:./reward.py` and `--reward py-expr:...`).
+
+```bash
+# Run the bundled BF16 + activation checkpoint + zero-sync StepRunner showcase
+tensa run --device auto --stats crates/script/examples/amp_checkpoint_module.py
+
+# Sandboxed execution with split read/write directories, VRAM cap, and strict sync auditing
+tensa run --read-dir ./models --write-dir ./runs --max-vram-mb 8192 --audit-sync train.py
+
+# Export complete PEP 484 type stubs for Pyright / Pylance / mypy
+tensa run --emit-stubs tensa.pyi
+
+# Run GRPO with an in-process sandboxed Python reward script (zero subprocess fork overhead)
+tensa train grpo --model qwen3-1.7b --data prompts.jsonl --out ./peft_grpo --reward py:./reward.py
 ```
 
 ---

@@ -2667,21 +2667,33 @@ async fn test_backpressure_oversized_multipart_audio_upload_413() {
         "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
          filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n{huge}\r\n--{boundary}--\r\n"
     );
-    let (s, _, _) = send_req(
-        &bounded,
-        Method::POST,
+    for path in [
         "/v1/audio/transcriptions",
-        &[(
-            "content-type",
-            &format!("multipart/form-data; boundary={boundary}"),
-        )],
-        Some(body.into_bytes()),
-    )
-    .await;
-    assert!(
-        s == StatusCode::PAYLOAD_TOO_LARGE || s == StatusCode::BAD_REQUEST,
-        "expected 413/400 for oversized multipart upload, got {s}"
-    );
+        "/v1/audio/transcribe/dual",
+        "/v1/audio/align",
+    ] {
+        let (s, _, resp_bytes) = send_req(
+            &bounded,
+            Method::POST,
+            path,
+            &[(
+                "content-type",
+                &format!("multipart/form-data; boundary={boundary}"),
+            )],
+            Some(body.as_bytes().to_vec()),
+        )
+        .await;
+        let resp_body = String::from_utf8_lossy(&resp_bytes);
+        assert_eq!(
+            s,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "expected 413 for oversized multipart upload on {path}, got {s}: {resp_body}"
+        );
+        assert!(
+            !resp_body.contains("missing required multipart"),
+            "oversized upload on {path} must not be misreported as missing file: {resp_body}"
+        );
+    }
 }
 
 #[tokio::test]

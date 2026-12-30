@@ -29,7 +29,7 @@
             </svg>
             <span>tensa</span>
           </a>
-          <a class="ver-chip" href="https://github.com/tyrchen/tensa/releases/latest" target="_blank" rel="noreferrer">v0.18.0</a>
+          <a class="ver-chip" href="https://github.com/tyrchen/tensa/releases/latest" target="_blank" rel="noreferrer">v0.19.0</a>
         </div>
         <nav class="nav-links" aria-label="Primary">
           <a href="index.html" class="nav-active" data-i18n="nav_overview">Overview</a>
@@ -130,7 +130,7 @@
                 <li data-i18n="trn_li1"><strong>Low-Memory SFT, QLoRA &amp; Sweeps</strong>: 151k/262k vocab loss runs in <code>1.00 MiB</code> scratch; packed 1.5B Q4 QLoRA reaches <code>536 tok/s</code> on M5 Pro and <code>298 tok/s</code> on Tesla T4 in <code>1.84 GiB</code> VRAM; <code>train sweep</code> runs grid searches without reloading the base model.</li>
                 <li data-i18n="trn_li2"><strong>Multi-Stage DPO &amp; GRPO</strong>: Warm-start from SFT via <code>--init-adapter</code>; in-process KV-cached rollouts share live LoRA weights with zero-VRAM reference scoring and held-out early stopping.</li>
                 <li data-i18n="trn_li3"><strong>Data Hygiene &amp; Evaluation Flywheel</strong>: <code>data synth</code> generates starter pairs, <code>data inspect</code> checks truncation &amp; train/eval leakage across Parquet/CSV/JSONL, and <code>tensa eval</code> compares adapters with position-swapped LLM-as-a-Judge and <code>--export-failures</code>.</li>
-                <li data-i18n="trn_li4"><strong>4-Step Studio UI &amp; HTTP API</strong>: Fine-tune, mount live for multi-turn chat, merge offline, or push to HuggingFace Hub from Studio—or drive custom RL loops over <code>/v1/train/sessions/*</code>.</li>
+                <li data-i18n="trn_li4"><strong>Embedded Python 3 Scripting (<code>tensa run</code>) &amp; Studio/HTTP API</strong>: Write zero-compile custom loops with built-in PocketPy v2.2.1 (<code>tensa.Module</code>, <code>autocast("bf16")</code>, <code>checkpoint</code>, zero-sync <code>StepRunner</code> CUDA Graph, <code>py:</code> GRPO rewards, <code>--emit-stubs</code>)—or use the 4-step Studio UI and <code>/v1/train/sessions/*</code>.</li>
               </ul>
               <a class="btn-primary" href="training.html" data-i18n="trn_cta">Training guide &amp; benchmarks →</a>
             </div>
@@ -188,6 +188,7 @@
               <div class="tabs-bar" role="tablist">
                 <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="qs-inf" data-i18n="tab_qs_inf">Inference CLI</button>
                 <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="qs-trn" data-i18n="tab_qs_trn">Training CLI</button>
+                <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="qs-py" data-i18n="tab_qs_py">Python Script (tensa run)</button>
                 <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="qs-srv" data-i18n="tab_qs_srv">HTTP API &amp; Claude Code</button>
               </div>
             </div>
@@ -221,6 +222,26 @@ tensa train sweep --config train.yaml
 tensa train dpo --model qwen3-1.7b --data prefs.jsonl --init-adapter ./alpaca-lora --out ./dpo-lora
 tensa eval --model qwen3-1.7b --data test.parquet --adapter v1=./dpo-lora --judge gpt-4o-mini --export-failures ./failures.jsonl
 tensa train runs --limit 20</code></pre>
+              </div>
+            </div>
+
+            <div class="tab-panel" id="panel-qs-py">
+              <div class="code-card">
+                <div class="code-head">
+                  <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span>Embedded PocketPy v2.2.1 — Zero-Compile Python 3 GPU Training</span></span>
+                  <button class="copy-btn" type="button" data-copy="code-qs-py" data-i18n="copy">Copy</button>
+                </div>
+                <pre><code id="code-qs-py"># Run BF16 + activation checkpointing + zero-sync StepRunner script (zero CPython / PyTorch / rustc)
+tensa run --device auto --stats crates/script/examples/amp_checkpoint_module.py
+
+# Sandboxed execution: read-only weights/data, write-only outputs, hard VRAM cap &amp; sync audit
+tensa run --read-dir ./models --write-dir ./runs --max-vram-mb 8192 --audit-sync train.py
+
+# Export complete PEP 484 IDE type stubs (Pyright / Pylance / mypy)
+tensa run --emit-stubs tensa.pyi
+
+# In-process sandboxed Python GRPO reward verifier (zero subprocess fork overhead)
+tensa train grpo --model qwen3-1.7b --data prompts.jsonl --out ./peft_grpo --reward py:./reward.py</code></pre>
               </div>
             </div>
 
@@ -335,7 +356,7 @@ curl -sf -X POST http://127.0.0.1:8420/v1/train/sessions \
         trn_li1: "<strong>低显存 SFT、QLoRA 与超参搜索</strong>：151k/262k 大词表损失固定在 <code>1.00 MiB</code> 工作区内计算；1.5B Q4 QLoRA 在 M5 Pro 达 <code>536 tok/s</code>、Tesla T4 达 <code>298 tok/s</code>（总显存 <code>1.84 GiB</code>）；<code>train sweep</code> 共享基座零重载跑网格搜索。",
         trn_li2: "<strong>多阶段 DPO 与 GRPO</strong>：通过 <code>--init-adapter</code> 直接从 SFT 接力继续训练；单进程 KV-Cache 采样共享实时 LoRA 权重，参考策略零额外显存，内置验证集早停。",
         trn_li3: "<strong>数据体检与评测飞轮</strong>：<code>data synth</code> 合成起始数据，<code>data inspect</code> 在 Parquet/CSV/JSONL 上检测截断与训练/验证泄漏，<code>tensa eval</code> 支持多 Adapter 对比、去位置偏置 LLM-as-a-Judge 与 <code>--export-failures</code>。",
-        trn_li4: "<strong>4 步 Studio 向导与 HTTP 训练接口</strong>：在 Studio 里直接微调、热挂载多轮试聊、离线合并或一键推送 HuggingFace Hub，也可用 <code>/v1/train/sessions/*</code> 驱动自定义 RL 循环。",
+        trn_li4: "<strong>内置零编译 Python 3 脚本（<code>tensa run</code>）与 Studio/HTTP 接口</strong>：内置 PocketPy v2.2.1 直接编写 <code>tensa.Module</code>、<code>autocast(\"bf16\")</code>、<code>checkpoint</code>、零同步 <code>StepRunner</code> CUDA Graph、<code>py:</code> GRPO 奖励函数并导出 <code>--emit-stubs</code>，亦可配合 4 步 Studio 向导与 <code>/v1/train/sessions/*</code>。",
         trn_cta: "查看训练指南与实测 →",
         kpi_kicker: "真机实测",
         kpi_title: "全部数据来自真实硬件。",
@@ -352,6 +373,7 @@ curl -sf -X POST http://127.0.0.1:8420/v1/train/sessions \
         qs_title: "打开终端直接用。",
         tab_qs_inf: "推理 CLI",
         tab_qs_trn: "训练 CLI",
+        tab_qs_py: "Python 脚本 (tensa run)",
         tab_qs_srv: "HTTP 服务与 Claude Code",
         next_kicker: "继续了解",
         next_title: "选一个场景直接开始。",

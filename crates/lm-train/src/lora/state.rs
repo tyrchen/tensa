@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 
 use half::bf16;
 use serde::{Deserialize, Serialize};
-use tensa_core::{Backend, DeviceBuffer, Placement};
+use tensa_core::{
+    Backend, DType, DeviceBuffer, DeviceKind, GemmDescriptor, GemmLayout, KernelEncoder, Placement,
+};
 use tensa_ops::ADAMW_Q8_BLOCK_SIZE;
 
 use crate::{
@@ -609,6 +611,9 @@ pub(crate) struct TrainScratch<B: Backend> {
     pub(crate) lora_u: B::Buffer,
     pub(super) lora_du: B::Buffer,
     pub(crate) lora_delta: B::Buffer,
+    /// Optional reusable BF16 weight scratch (`<= 192 MiB`) for SM80+ CUDA Q4/Q8 streaming
+    /// dequant -> `cuBLASLt` Tensor Core GEMM (`clade:DES-574`).
+    pub(crate) dequant_w_scratch: Option<B::Buffer>,
     // Pre-allocated device input buffers (`max_seq * 4 B` each) for zero-alloc step graph replay
     pub(super) input_ids_dev: B::Buffer,
     pub(super) pos_ids_dev: B::Buffer,
@@ -626,11 +631,57 @@ pub(crate) struct TrainScratch<B: Backend> {
 }
 
 impl<B: Backend> TrainScratch<B> {
+    /// Maximum single-layer BF16 dequantization scratch (`192 MiB`, covers up to 14B dense layers;
+    /// larger models fall back automatically to zero-materialization `TC128`).
+    const MAX_DEQUANT_SCRATCH_BYTES: usize = 192 * 1024 * 1024;
+
+    /// Probes whether `dev` has a live `cuBLASLt` BF16 GEMM fast path at runtime (verifying both
+    /// `cublaslt_enabled` and `libcublasLt.so` loadability without committing GPU work).
+    fn probe_cublaslt_gemm_ready(dev: &B) -> bool {
+        let caps = dev.caps();
+        if caps.kind != DeviceKind::Cuda
+            || !caps.compute_capability.is_some_and(|(maj, _)| maj >= 8)
+        {
+            return false;
+        }
+        let Ok(a) = dev.alloc_buffer(16 * 32 * 2, Placement::Device) else {
+            return false;
+        };
+        let Ok(b) = dev.alloc_buffer(64 * 32 * 2, Placement::Device) else {
+            return false;
+        };
+        let Ok(c) = dev.alloc_buffer(16 * 64 * 2, Placement::Device) else {
+            return false;
+        };
+        let Ok(mut batch) = dev.begin_batch() else {
+            return false;
+        };
+        batch
+            .try_encode_gemm(
+                a.view(),
+                b.view(),
+                None,
+                c.view(),
+                GemmDescriptor {
+                    layout: GemmLayout::Nt,
+                    in_dtype: DType::BF16,
+                    out_dtype: DType::BF16,
+                    m: 16,
+                    n: 64,
+                    k: 32,
+                    alpha: 1.0,
+                    beta: 1.0,
+                },
+            )
+            .unwrap_or(false)
+    }
+
     pub(super) fn allocate(
         dev: &B,
         cfg: &CausalLmConfig,
         rank: usize,
         max_seq: usize,
+        has_quant_weights: bool,
     ) -> Result<Self> {
         let s = max_seq.max(16);
         let d = cfg.hidden_size;
@@ -638,6 +689,48 @@ impl<B: Backend> TrainScratch<B> {
         let kv_dim = cfg.kv_dim();
         let inter = cfg.intermediate_size;
         let max_proj = d.max(q_dim).max(kv_dim).max(inter);
+        let cublaslt_ready = Self::probe_cublaslt_gemm_ready(dev);
+        // On SM80+ CUDA with live `cuBLASLt` and 8-aligned LoRA dimensions, `encode_lora_proj_add`
+        // fuses `dst += scale * (u @ B^T)` directly into `cuBLASLt` for all `m >= 2` with
+        // `m * out_dim * rank >= 32_768`; keep only `min(s * max_proj, max(max_proj, 4096)) * 2`
+        // bytes (~22 KiB) for `m == 1` decode rollouts or tiny sub-threshold batches (saving
+        // ~86 MiB at s=4096).
+        let can_shrink_lora_delta = cublaslt_ready
+            && rank >= 8
+            && rank.is_multiple_of(8)
+            && d >= 8
+            && d.is_multiple_of(8)
+            && q_dim >= 8
+            && q_dim.is_multiple_of(8)
+            && kv_dim >= 8
+            && kv_dim.is_multiple_of(8)
+            && inter >= 8
+            && inter.is_multiple_of(8);
+        let full_lora_delta_elems = s.saturating_mul(max_proj);
+        let lora_delta_bytes = if can_shrink_lora_delta {
+            max_proj
+                .max(4096)
+                .min(full_lora_delta_elems)
+                .saturating_mul(2)
+        } else {
+            full_lora_delta_elems.saturating_mul(2)
+        };
+        let max_linear_bytes = q_dim
+            .saturating_mul(d)
+            .max(kv_dim.saturating_mul(d))
+            .max(d.saturating_mul(q_dim))
+            .max(inter.saturating_mul(d))
+            .max(d.saturating_mul(inter))
+            .saturating_mul(2);
+        let dequant_w_scratch = if has_quant_weights
+            && cublaslt_ready
+            && max_linear_bytes > 0
+            && max_linear_bytes <= Self::MAX_DEQUANT_SCRATCH_BYTES
+        {
+            Some(dev.alloc_buffer(max_linear_bytes, Placement::Device)?)
+        } else {
+            None
+        };
 
         let mut layer_inputs = Vec::with_capacity(cfg.num_hidden_layers);
         for _ in 0..cfg.num_hidden_layers {
@@ -691,7 +784,8 @@ impl<B: Backend> TrainScratch<B> {
             d_x_norm: dev.alloc_buffer(s * d * 2, Placement::Device)?,
             lora_u: dev.alloc_buffer(s * rank * 2, Placement::Device)?,
             lora_du: dev.alloc_buffer(s * rank * 2, Placement::Device)?,
-            lora_delta: dev.alloc_buffer(s * max_proj * 2, Placement::Device)?,
+            lora_delta: dev.alloc_buffer(lora_delta_bytes, Placement::Device)?,
+            dequant_w_scratch,
             input_ids_dev: dev.alloc_buffer(s * 4, input_placement)?,
             pos_ids_dev: dev.alloc_buffer(s * 4, input_placement)?,
             targets_dev: dev.alloc_buffer(s * 4, input_placement)?,
@@ -717,8 +811,12 @@ impl<B: Backend> TrainScratch<B> {
     ) -> Result<bool> {
         if needed > self.max_seq {
             let next = needed.next_power_of_two().max(64);
-            let mut next_scratch = Self::allocate(dev, cfg, rank, next)?;
+            let mut next_scratch = Self::allocate(dev, cfg, rank, next, false)?;
             std::mem::swap(&mut self.opt_step_dev, &mut next_scratch.opt_step_dev);
+            std::mem::swap(
+                &mut self.dequant_w_scratch,
+                &mut next_scratch.dequant_w_scratch,
+            );
             *self = next_scratch;
             return Ok(true);
         }
@@ -768,6 +866,10 @@ impl<B: Backend> TrainScratch<B> {
             + self.lora_u.len_bytes()
             + self.lora_du.len_bytes()
             + self.lora_delta.len_bytes()
+            + self
+                .dequant_w_scratch
+                .as_ref()
+                .map_or(0, DeviceBuffer::len_bytes)
             + self.input_ids_dev.len_bytes()
             + self.pos_ids_dev.len_bytes()
             + self.targets_dev.len_bytes()

@@ -18,11 +18,14 @@ cuda = ["dep:tensa-cuda", "tensa-ops/cuda"]
 
 [dependencies]
 arc-swap.workspace = true
+blake3.workspace = true
 config.workspace = true
 dashmap.workspace = true
 dirs.workspace = true
 half.workspace = true
+rayon.workspace = true
 realfft.workspace = true
+safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tensa-core.workspace = true
@@ -44,7 +47,6 @@ tensa-metal-build.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 rstest.workspace = true
-safetensors.workspace = true
 tempfile.workspace = true
 
 [lints]

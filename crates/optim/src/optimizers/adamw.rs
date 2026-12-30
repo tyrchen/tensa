@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use tensa_core::{CommandList, DType, DeviceBuffer};
+use tensa_core::{CommandList, DType, DeviceBuffer, PendingWork};
 use tensa_nn::StateDict;
 use tensa_ops::{OPTIM_Q8_BLOCK_SIZE, OptimAdamWGuardedParams, SharedOptimFusedOps};
 use tensa_tensor::{Device, PrimBackend, Tensor};
@@ -156,13 +156,13 @@ impl<B: PrimBackend> AdamW<B> {
         Ok(ops)
     }
 
-    fn step_impl(&mut self, ctrl: Option<&Tensor<B>>) -> Result<()> {
+    fn step_impl(&mut self, ctrl: Option<(&B::Buffer, usize)>) -> Result<()> {
         if let Some(dev) = first_group_device(&self.groups)
             && (self.quantized_8bit || ctrl.is_some())
         {
             let ops = self.ensure_fused_ops(&dev)?;
-            let use_device_step = ctrl.is_some_and(|c| c.numel() >= 4);
-            let (use_ctrl, bc1_inv, bc2_inv, step_buf) = if let Some(c) = ctrl {
+            let use_device_step = ctrl.as_ref().is_some_and(|(_, numel)| *numel >= 4);
+            let (use_ctrl, bc1_inv, bc2_inv, step_buf) = if ctrl.is_some() {
                 if use_device_step {
                     let sb = self.ensure_device_step(&dev)?;
                     self.device_step_dirty = true;
@@ -174,7 +174,6 @@ impl<B: PrimBackend> AdamW<B> {
                     let bc1 = 1.0 - self.beta1.powi(t);
                     let bc2 = 1.0 - self.beta2.powi(t);
                     self.device_step = None;
-                    let _ = c;
                     (1u32, 1.0 / bc1, 1.0 / bc2, None)
                 }
             } else {
@@ -192,9 +191,15 @@ impl<B: PrimBackend> AdamW<B> {
             } else {
                 None
             };
-            let ctrl_ref = ctrl
-                .or(dummy_ctrl.as_ref())
-                .ok_or_else(|| OptimError::InvalidConfig("missing ctrl buffer".to_owned()))?;
+            let ctrl_view = match ctrl {
+                Some((buf, _)) => buf.view(),
+                None => dummy_ctrl
+                    .as_ref()
+                    .ok_or_else(|| OptimError::InvalidConfig("missing ctrl buffer".to_owned()))?
+                    .storage()
+                    .buffer()
+                    .view(),
+            };
 
             // Phase A: prepare contiguous FP32 params/grads and lazily initialize device state.
             let mut prepared_groups: Vec<Vec<PreparedParam<B>>> =
@@ -271,7 +276,7 @@ impl<B: PrimBackend> AdamW<B> {
             if let Some(ref sb) = step_buf {
                 ops.advance_adamw_step_guarded_f32(
                     &mut batch,
-                    ctrl_ref.storage().buffer().view(),
+                    ctrl_view,
                     sb.storage().buffer().view(),
                     self.beta1,
                     self.beta2,
@@ -312,7 +317,7 @@ impl<B: PrimBackend> AdamW<B> {
                                 q8.m_scales.storage().buffer().view(),
                                 q8.v_sqrt_q.storage().buffer().view(),
                                 q8.v_scales.storage().buffer().view(),
-                                ctrl_ref.storage().buffer().view(),
+                                ctrl_view,
                                 &params,
                             )?;
                         }
@@ -323,7 +328,7 @@ impl<B: PrimBackend> AdamW<B> {
                                 g_f32.storage().buffer().view(),
                                 fp32.m.storage().buffer().view(),
                                 fp32.v.storage().buffer().view(),
-                                ctrl_ref.storage().buffer().view(),
+                                ctrl_view,
                                 &params,
                             )?;
                         }
@@ -331,7 +336,10 @@ impl<B: PrimBackend> AdamW<B> {
                     }
                 }
             }
-            batch.commit_and_wait()?;
+            let pending = batch.commit_async();
+            if !(ctrl.is_some() && backend.supports_whole_step_graph()) {
+                pending.wait()?;
+            }
 
             for (gi, items) in prepared_groups.into_iter().enumerate() {
                 for (pi, p_contig, _, orig_dtype) in items {
@@ -442,7 +450,26 @@ impl<B: PrimBackend> AdamW<B> {
                 "step_with_guard requires a zero-offset contiguous ctrl tensor".to_owned(),
             ));
         }
-        self.step_impl(Some(ctrl))
+        self.step_impl(Some((ctrl.storage().buffer(), ctrl.numel())))
+    }
+
+    /// Applies one optimizer update guarded directly by an 8- or 16-byte device `ctrl` buffer
+    /// (`[clip_coef_bits, skip_step]` or `[clip_coef_bits, skip_step, bc1_inv_bits, bc2_inv_bits]`)
+    /// such as [`tensa_graph::DeviceGradScaler::ctrl_buffer`], with zero extra gradient sweeps and
+    /// full CUDA Graph stream-capture compatibility (using GPU-resident `device_step` bias
+    /// correction whenever `ctrl.len_bytes() >= 16`).
+    ///
+    /// # Errors
+    /// Propagates device buffer validation or execution errors.
+    pub fn step_with_guard_buffer(&mut self, ctrl: &B::Buffer) -> Result<()> {
+        let numel = ctrl.len_bytes() / 4;
+        if numel < 2 {
+            return Err(OptimError::InvalidConfig(format!(
+                "step_with_guard_buffer expects >= 8 bytes (2 u32), got {} bytes",
+                ctrl.len_bytes()
+            )));
+        }
+        self.step_impl(Some((ctrl, numel)))
     }
 }
 

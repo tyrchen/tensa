@@ -85,6 +85,16 @@ where
                     if target_refs.is_empty() {
                         return Ok(vec![None; saved_inputs.len()]);
                     }
+                    if !create_graph {
+                        y.backward_with_grad(grad_out.data().clone())?;
+                        let mut out_grads = vec![None; saved_inputs.len()];
+                        for (i, &req) in req_flags.iter().enumerate() {
+                            if req {
+                                out_grads[i] = leaf_vars[i].grad().map(Variable::constant);
+                            }
+                        }
+                        return Ok(out_grads);
+                    }
                     let grads = grad(
                         &[&y],
                         &target_refs,

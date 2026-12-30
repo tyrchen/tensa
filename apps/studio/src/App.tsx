@@ -25,6 +25,7 @@ import {
   fetchStateCount,
   fetchStudioSettingsFromDb,
   forkState,
+  resolveCanonicalModelId,
   saveConversationToDb,
   saveStudioSettingsToDb,
   streamInference,
@@ -213,6 +214,7 @@ export function App({
     { id: "qwen4-reasoner", description: "Extended thinking alias" },
     { id: "qwen4-35b-a3b", description: "Balanced Qwen4-35B-A3B alias" },
   ]);
+  const modelsRef = useRef<ModelAliasInfo[]>([]);
   const [stateCount, setStateCount] = useState(0);
   const [sqliteEnabled, setSqliteEnabled] = useState(false);
   const dbHydratedRef = useRef(false);
@@ -445,11 +447,22 @@ export function App({
       if (dbConvs?.persistent) {
         setSqliteEnabled(true);
         if (dbConvs.conversations.length > 0) {
-          const loaded = dbConvs.conversations.map((c) => ({
-            ...c,
-            activeStateId: undefined,
-            stateEncodedMessageCount: undefined,
-          }));
+          const liveModels = modelsRef.current;
+          const loaded = dbConvs.conversations.map((c) => {
+            const canonicalModel =
+              liveModels.length > 0
+                ? resolveCanonicalModelId(c.model, liveModels)
+                : c.model;
+            if (canonicalModel !== c.model && c.messages.length > 0) {
+              dirtyConvIdsRef.current.add(c.id);
+            }
+            return {
+              ...c,
+              model: canonicalModel,
+              activeStateId: undefined,
+              stateEncodedMessageCount: undefined,
+            };
+          });
           if (abortByConvRef.current.size === 0) {
             setConversations(loaded);
             activeIdRef.current = loaded[0].id;
@@ -530,6 +543,7 @@ export function App({
     try {
       const list = await fetchModels(settings.apiKey);
       if (list.length > 0) {
+        modelsRef.current = list;
         setModels((prev) =>
           JSON.stringify(prev) === JSON.stringify(list) ? prev : list,
         );
@@ -538,9 +552,17 @@ export function App({
         setConversations((prev) => {
           let changed = false;
           const next = prev.map((c) => {
-            if (c.messages.length === 0 && !validIds.has(c.model)) {
+            const canonicalModel = resolveCanonicalModelId(c.model, list);
+            const resolvedModel =
+              c.messages.length === 0 && !validIds.has(canonicalModel)
+                ? fallbackId
+                : canonicalModel;
+            if (resolvedModel !== c.model) {
               changed = true;
-              return { ...c, model: fallbackId };
+              if (c.messages.length > 0) {
+                dirtyConvIdsRef.current.add(c.id);
+              }
+              return { ...c, model: resolvedModel };
             }
             return c;
           });
@@ -1575,29 +1597,46 @@ export function App({
                   </button>
                   {/* Model Alias Selector inside Composer (Claude.ai style) */}
                   <div className="relative">
-                    <select
-                      aria-label="Select model alias"
-                      value={activeConv?.model ?? "qwen4-instant"}
-                      disabled={isActiveGenerating}
-                      onChange={(e) =>
-                        activeConv &&
-                        mutateConv(activeConv.id, (c) => ({
-                          ...c,
-                          model: e.target.value,
-                        }))
-                      }
-                      className="cursor-pointer appearance-none rounded-lg border border-transparent py-1 pr-6 pl-2 text-xs font-medium text-[#57544C] outline-none transition hover:bg-[#F0EEE6] dark:text-[#C4C1B8] dark:hover:bg-[#3A3935]"
-                    >
-                      {models.map((m) => (
-                        <option
-                          key={m.id}
-                          value={m.id}
-                          className="bg-[#FAF9F5] text-[#141413] dark:bg-[#262624] dark:text-[#F4F3EE]"
+                    {(() => {
+                      const selectedModel =
+                        activeConv?.model ?? models[0]?.id ?? "qwen4-instant";
+                      const hasSelectedOption = models.some(
+                        (m) => m.id === selectedModel,
+                      );
+                      return (
+                        <select
+                          aria-label="Select model alias"
+                          value={selectedModel}
+                          disabled={isActiveGenerating}
+                          onChange={(e) =>
+                            activeConv &&
+                            mutateConv(activeConv.id, (c) => ({
+                              ...c,
+                              model: e.target.value,
+                            }))
+                          }
+                          className="cursor-pointer appearance-none rounded-lg border border-transparent py-1 pr-6 pl-2 text-xs font-medium text-[#57544C] outline-none transition hover:bg-[#F0EEE6] dark:text-[#C4C1B8] dark:hover:bg-[#3A3935]"
                         >
-                          {m.id}
-                        </option>
-                      ))}
-                    </select>
+                          {!hasSelectedOption && selectedModel && (
+                            <option
+                              value={selectedModel}
+                              className="bg-[#FAF9F5] text-[#141413] dark:bg-[#262624] dark:text-[#F4F3EE]"
+                            >
+                              {selectedModel} (legacy)
+                            </option>
+                          )}
+                          {models.map((m) => (
+                            <option
+                              key={m.id}
+                              value={m.id}
+                              className="bg-[#FAF9F5] text-[#141413] dark:bg-[#262624] dark:text-[#F4F3EE]"
+                            >
+                              {m.id}
+                            </option>
+                          ))}
+                        </select>
+                      );
+                    })()}
                     <ChevronDown className="pointer-events-none absolute top-1/2 right-1.5 h-3 w-3 -translate-y-1/2 opacity-60" />
                   </div>
 

@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use half::bf16;
+use rayon::prelude::*;
 
 use crate::{
     core::{LoopDepth, Stage, WeightPrecision},
@@ -15,8 +16,8 @@ use crate::{
         sampler::VocabLayout,
     },
     metal_runtime::{
-        LinearWeight, MetalBuffer, MetalContext, MetalResidencySet, SafetensorsReader,
-        ScratchArena,
+        LinearWeight, MetalBuffer, MetalContext, MetalResidencySet, QUANT_GROUP_SIZE,
+        SafetensorsReader, ScratchArena,
         gdn_attn::{
             CausalConv1dParams, GdnScanParams, SdpaParams, encode_causal_conv1d_silu_bf16,
             encode_gdn_chunkwise_wy_f32, encode_kv_cache_write_bf16, encode_partial_rope_bf16,
@@ -24,9 +25,10 @@ use crate::{
         },
         ops::{
             encode_add_bf16, encode_add_rmsnorm_offset_bf16, encode_bf16_to_f32,
-            encode_embed_lookup_bf16, encode_linear, encode_linear_bf16,
-            encode_loop_ortho_inject_bf16, encode_rmsnorm_gated_bf16, encode_rmsnorm_offset_bf16,
-            encode_scale_rows_bf16_by_f32, encode_swiglu_split_bf16,
+            encode_embed_lookup_bf16, encode_embed_lookup_int4_g32_bf16, encode_linear,
+            encode_linear_bf16, encode_loop_ortho_inject_bf16, encode_qmv_int4_g32_slices,
+            encode_rmsnorm_gated_bf16, encode_rmsnorm_offset_bf16, encode_scale_rows_bf16_by_f32,
+            encode_swiglu_split_bf16,
         },
     },
 };
@@ -330,12 +332,126 @@ impl LmState {
     }
 }
 
+/// Tied token embedding / LM-head table stored in either BF16 or group-32 affine INT4.
+#[derive(Debug)]
+enum EmbedTable {
+    Bf16(MetalBuffer),
+    Int4G32 {
+        packed: MetalBuffer,
+        scales: MetalBuffer,
+        q_biases: MetalBuffer,
+    },
+}
+
+impl EmbedTable {
+    fn add_to_residency(&self, residency: &mut MetalResidencySet) {
+        match self {
+            Self::Bf16(buf) => residency.add_buffer(buf),
+            Self::Int4G32 {
+                packed,
+                scales,
+                q_biases,
+            } => {
+                residency.add_buffer(packed);
+                residency.add_buffer(scales);
+                residency.add_buffer(q_biases);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_lookup(
+        &self,
+        ctx: &MetalContext,
+        batch: &crate::metal_runtime::CommandBatch,
+        tok_slice: crate::metal_runtime::BufferSlice<'_>,
+        out: crate::metal_runtime::BufferSlice<'_>,
+        seq_len: usize,
+        h_dim: usize,
+        vocab_size: usize,
+    ) -> LmResult<()> {
+        match self {
+            Self::Bf16(buf) => {
+                encode_embed_lookup_bf16(
+                    ctx,
+                    batch,
+                    buf.as_slice(),
+                    tok_slice,
+                    out,
+                    seq_len,
+                    h_dim,
+                    vocab_size,
+                )?;
+            }
+            Self::Int4G32 {
+                packed,
+                scales,
+                q_biases,
+            } => {
+                encode_embed_lookup_int4_g32_bf16(
+                    ctx,
+                    batch,
+                    packed.as_slice(),
+                    scales.as_slice(),
+                    q_biases.as_slice(),
+                    tok_slice,
+                    out,
+                    seq_len,
+                    h_dim,
+                    vocab_size,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_head_slice(
+        &self,
+        ctx: &MetalContext,
+        batch: &crate::metal_runtime::CommandBatch,
+        input: crate::metal_runtime::BufferSlice<'_>,
+        output: crate::metal_runtime::BufferSlice<'_>,
+        row_start: usize,
+        row_count: usize,
+        h_dim: usize,
+    ) -> LmResult<()> {
+        if row_count == 0 {
+            return Ok(());
+        }
+        match self {
+            Self::Bf16(buf) => {
+                let slice = buf.subslice(row_start * h_dim * 2, row_count * h_dim * 2)?;
+                encode_linear_bf16(ctx, batch, input, slice, None, output, 1, h_dim, row_count)?;
+            }
+            Self::Int4G32 {
+                packed,
+                scales,
+                q_biases,
+            } => {
+                let packed_row_bytes = (h_dim / 8) * 4;
+                let meta_row_bytes = (h_dim / QUANT_GROUP_SIZE) * 2;
+                let p_slice =
+                    packed.subslice(row_start * packed_row_bytes, row_count * packed_row_bytes)?;
+                let s_slice =
+                    scales.subslice(row_start * meta_row_bytes, row_count * meta_row_bytes)?;
+                let b_slice =
+                    q_biases.subslice(row_start * meta_row_bytes, row_count * meta_row_bytes)?;
+                encode_qmv_int4_g32_slices(
+                    ctx, batch, input, p_slice, s_slice, b_slice, output, h_dim, row_count,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Complete Looped Qwen3.5 language model resident on native Apple Metal.
 #[derive(Debug)]
 pub struct LoopedQwen35Model {
     ctx: Arc<MetalContext>,
     cfg: LoopedQwen35Config,
-    embed_tokens: MetalBuffer,
+    embed_tokens: EmbedTable,
     layers: Vec<PhysicalLayerWeights>,
     loop_boundary: LoopBoundaryWeights,
     final_norm: MetalBuffer,
@@ -356,6 +472,24 @@ impl LoopedQwen35Model {
         loop_boundary: LoopBoundaryWeights,
         final_norm: MetalBuffer,
     ) -> LmResult<Self> {
+        Self::from_parts_embed(
+            ctx,
+            cfg,
+            EmbedTable::Bf16(embed_tokens),
+            layers,
+            loop_boundary,
+            final_norm,
+        )
+    }
+
+    fn from_parts_embed(
+        ctx: Arc<MetalContext>,
+        cfg: LoopedQwen35Config,
+        embed_tokens: EmbedTable,
+        layers: Vec<PhysicalLayerWeights>,
+        loop_boundary: LoopBoundaryWeights,
+        final_norm: MetalBuffer,
+    ) -> LmResult<Self> {
         if layers.len() != cfg.num_physical_layers {
             return Err(LmError::Config(format!(
                 "expected {} physical layers, got {}",
@@ -364,7 +498,7 @@ impl LoopedQwen35Model {
             )));
         }
         let mut residency = ctx.new_residency_set(512)?;
-        residency.add_buffer(&embed_tokens);
+        embed_tokens.add_to_residency(&mut residency);
         residency.add_buffer(&final_norm);
         loop_boundary.projection.add_to_residency(&mut residency);
         residency.add_buffer(&loop_boundary.scale_f32);
@@ -433,12 +567,44 @@ impl LoopedQwen35Model {
     ) -> LmResult<Self> {
         let root = if lm_reader.contains("model.language_model.embed_tokens.weight") {
             "model.language_model"
+        } else if lm_reader.contains("language_model.model.embed_tokens.weight") {
+            "language_model.model"
         } else {
             "model"
         };
 
-        let embed_tokens =
-            lm_reader.load_bf16_buffer(&ctx, &format!("{root}.embed_tokens.weight"))?;
+        let embed_name = format!("{root}.embed_tokens.weight");
+        let embed_tokens = if lm_reader.is_mlx_int4(&embed_name)
+            || (precision == WeightPrecision::Int4
+                && cfg.hidden_size.is_multiple_of(QUANT_GROUP_SIZE))
+        {
+            match lm_reader.load_linear_flex(
+                &ctx,
+                &embed_name,
+                None,
+                false,
+                WeightPrecision::Int4,
+            )? {
+                LinearWeight::Int4G32 {
+                    packed,
+                    scales,
+                    q_biases,
+                    ..
+                } => EmbedTable::Int4G32 {
+                    packed,
+                    scales,
+                    q_biases,
+                },
+                LinearWeight::Bf16 { weight, .. } => EmbedTable::Bf16(weight),
+                other => {
+                    return Err(LmError::Config(format!(
+                        "unexpected embed_tokens weight format: {other:?}"
+                    )));
+                }
+            }
+        } else {
+            EmbedTable::Bf16(lm_reader.load_bf16_buffer(&ctx, &embed_name)?)
+        };
         let final_norm = lm_reader.load_bf16_buffer(&ctx, &format!("{root}.norm.weight"))?;
 
         let mut layers = Vec::with_capacity(cfg.num_physical_layers);
@@ -617,15 +783,12 @@ impl LoopedQwen35Model {
             init_reader.load_bf16_buffer(&ctx, "initial_state")?
         } else {
             // Deterministic seeded initial loop state `[max_seq_len, hidden_size]` ~ N(0,
-            // 1/sqrt(H))
+            // 1/sqrt(H)) computed in parallel via O(1) SplitMix64 state indexing (bit-identical).
             let total_init = cfg.max_seq_len.saturating_mul(cfg.hidden_size);
             #[allow(clippy::cast_precision_loss)]
             let inv_sqrt_h = 1.0f64 / (cfg.hidden_size as f64).sqrt();
-            let mut init_vals = Vec::with_capacity(total_init);
-            let mut rng_state: u64 = 42;
-            let next_u01 = |st: &mut u64| -> f64 {
-                *st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                let mut z = *st;
+            let mix_u01 = |step: u64| -> f64 {
+                let mut z = 42u64.wrapping_add(step.wrapping_mul(0x9E37_79B9_7F4A_7C15));
                 z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
                 z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
                 z ^= z >> 31;
@@ -633,21 +796,25 @@ impl LoopedQwen35Model {
                 let u = ((z >> 11) as f64 + 0.5) * (1.0 / ((1u64 << 53) as f64));
                 u
             };
-            let mut idx = 0usize;
-            while idx < total_init {
-                let u1 = next_u01(&mut rng_state).max(1e-12);
-                let u2 = next_u01(&mut rng_state);
-                let r = (-2.0 * u1.ln()).sqrt() * inv_sqrt_h;
-                let theta = 2.0 * std::f64::consts::PI * u2;
-                #[allow(clippy::cast_possible_truncation)]
-                init_vals.push(bf16::from_f32((r * theta.cos()) as f32));
-                idx += 1;
-                if idx < total_init {
+            let mut init_vals = vec![bf16::ZERO; total_init];
+            init_vals
+                .par_chunks_mut(2)
+                .enumerate()
+                .for_each(|(pair_idx, dst)| {
+                    let s0 = (pair_idx as u64) * 2 + 1;
+                    let u1 = mix_u01(s0).max(1e-12);
+                    let u2 = mix_u01(s0 + 1);
+                    let r = (-2.0 * u1.ln()).sqrt() * inv_sqrt_h;
+                    let theta = 2.0 * std::f64::consts::PI * u2;
                     #[allow(clippy::cast_possible_truncation)]
-                    init_vals.push(bf16::from_f32((r * theta.sin()) as f32));
-                    idx += 1;
-                }
-            }
+                    if let Some(first) = dst.first_mut() {
+                        *first = bf16::from_f32((r * theta.cos()) as f32);
+                    }
+                    #[allow(clippy::cast_possible_truncation)]
+                    if let Some(second) = dst.get_mut(1) {
+                        *second = bf16::from_f32((r * theta.sin()) as f32);
+                    }
+                });
             ctx.buffer_from_slice(&init_vals)?
         };
 
@@ -658,7 +825,7 @@ impl LoopedQwen35Model {
             initial_state,
             ortho_eps,
         };
-        Self::from_parts(ctx, cfg, embed_tokens, layers, loop_boundary, final_norm)
+        Self::from_parts_embed(ctx, cfg, embed_tokens, layers, loop_boundary, final_norm)
     }
 
     /// Returns the active model configuration.
@@ -715,6 +882,67 @@ impl LoopedQwen35Model {
         ))
     }
 
+    /// Runs one forward step for `Stage::Music`, returning only the active `32,768` music logits
+    /// plus `(eos_logit, im_end_logit)` without allocating a 280k-element full-vocabulary vector.
+    ///
+    /// # Errors
+    /// Returns [`LmError`] on context overflow, empty input, or GPU execution error.
+    pub fn forward_music_logits_sliced(
+        &self,
+        lm_state: &mut LmState,
+        token_ids: &[u32],
+        vocab: &VocabLayout,
+    ) -> LmResult<(Vec<f32>, f32, f32)> {
+        const PREFILL_CHUNK: usize = 256;
+        if token_ids.is_empty() {
+            return Err(LmError::Config("token_ids must not be empty".to_owned()));
+        }
+        let next_pos = lm_state.pos.saturating_add(token_ids.len());
+        if next_pos > lm_state.max_seq_len {
+            return Err(LmError::ContextOverflow {
+                current: next_pos,
+                limit: lm_state.max_seq_len,
+            });
+        }
+        let mut offset = 0usize;
+        while offset < token_ids.len() {
+            let end = (offset + PREFILL_CHUNK).min(token_ids.len());
+            let is_last_chunk = end == token_ids.len();
+            let chunk = token_ids
+                .get(offset..end)
+                .ok_or_else(|| LmError::Config("invalid prefill chunk bounds".to_owned()))?;
+            let maybe = self.forward_chunk_music_sliced(lm_state, chunk, vocab, is_last_chunk)?;
+            if let Some(res) = maybe {
+                return Ok(res);
+            }
+            offset = end;
+        }
+        Err(LmError::Config(
+            "prefill loop exited without music logits".to_owned(),
+        ))
+    }
+
+    fn forward_chunk_music_sliced(
+        &self,
+        lm_state: &mut LmState,
+        token_ids: &[u32],
+        vocab: &VocabLayout,
+        compute_logits: bool,
+    ) -> LmResult<Option<(Vec<f32>, f32, f32)>> {
+        self.forward_chunk_inner(
+            lm_state,
+            token_ids,
+            Stage::Music,
+            vocab,
+            compute_logits,
+            true,
+        )
+        .map(|opt| match opt {
+            Some(ChunkLogits::MusicSliced(v, e, i)) => Some((v, e, i)),
+            _ => None,
+        })
+    }
+
     #[allow(clippy::too_many_lines)]
     fn forward_chunk(
         &self,
@@ -724,6 +952,30 @@ impl LoopedQwen35Model {
         vocab: &VocabLayout,
         compute_logits: bool,
     ) -> LmResult<Option<Vec<f32>>> {
+        self.forward_chunk_inner(
+            lm_state,
+            token_ids,
+            active_stage,
+            vocab,
+            compute_logits,
+            false,
+        )
+        .map(|opt| match opt {
+            Some(ChunkLogits::Full(v)) => Some(v),
+            _ => None,
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn forward_chunk_inner(
+        &self,
+        lm_state: &mut LmState,
+        token_ids: &[u32],
+        active_stage: Stage,
+        vocab: &VocabLayout,
+        compute_logits: bool,
+        music_sliced_only: bool,
+    ) -> LmResult<Option<ChunkLogits>> {
         let seq_len = token_ids.len();
         let pos_offset = lm_state.pos;
         let next_pos = pos_offset.saturating_add(seq_len);
@@ -791,10 +1043,9 @@ impl LoopedQwen35Model {
 
         let batch = self.ctx.begin_unretained_batch()?;
 
-        encode_embed_lookup_bf16(
+        self.embed_tokens.encode_lookup(
             &self.ctx,
             &batch,
-            self.embed_tokens.as_slice(),
             tok_slice,
             hidden,
             seq_len,
@@ -1186,72 +1437,76 @@ impl LoopedQwen35Model {
         match active_stage {
             Stage::Music => {
                 // Project only `[first_music_id..=last_music_id]` plus the 2 stop tokens (~88%
-                // bandwidth cut).
+                // bandwidth cut; 4x further cut when `embed_tokens` is Int4G32).
                 let music_count =
                     (vocab.last_music_id.saturating_sub(vocab.first_music_id) as usize) + 1;
-                let music_head = self.embed_tokens.subslice(
-                    (vocab.first_music_id as usize) * h_dim * 2,
-                    music_count * h_dim * 2,
-                )?;
-                let eos_row = self
-                    .embed_tokens
-                    .subslice((vocab.eos_token_id as usize) * h_dim * 2, h_dim * 2)?;
-                let im_end_row = self
-                    .embed_tokens
-                    .subslice((vocab.im_end_token_id as usize) * h_dim * 2, h_dim * 2)?;
-
                 let logits_bf16 = state.arena.alloc_elems::<bf16>(music_count)?;
                 let logits_f32 = state.arena.alloc_elems::<f32>(music_count)?;
                 let eos_out = state.arena.alloc_elems::<bf16>(1)?;
                 let im_end_out = state.arena.alloc_elems::<bf16>(1)?;
 
-                encode_linear_bf16(
+                self.embed_tokens.encode_head_slice(
                     &self.ctx,
                     &batch,
                     last_norm,
-                    music_head,
-                    None,
                     logits_bf16,
+                    vocab.first_music_id as usize,
+                    music_count,
+                    h_dim,
+                )?;
+                self.embed_tokens.encode_head_slice(
+                    &self.ctx,
+                    &batch,
+                    last_norm,
+                    eos_out,
+                    vocab.eos_token_id as usize,
                     1,
                     h_dim,
-                    music_count,
                 )?;
-                encode_linear_bf16(
-                    &self.ctx, &batch, last_norm, eos_row, None, eos_out, 1, h_dim, 1,
-                )?;
-                encode_linear_bf16(
-                    &self.ctx, &batch, last_norm, im_end_row, None, im_end_out, 1, h_dim, 1,
+                self.embed_tokens.encode_head_slice(
+                    &self.ctx,
+                    &batch,
+                    last_norm,
+                    im_end_out,
+                    vocab.im_end_token_id as usize,
+                    1,
+                    h_dim,
                 )?;
                 encode_bf16_to_f32(&self.ctx, &batch, logits_bf16, logits_f32, music_count)?;
                 batch.commit_and_wait()?;
 
                 state.pos = next_pos;
                 let music_vals = logits_f32.read_vec::<f32>(music_count)?;
-                let eos_vals = eos_out.read_vec::<bf16>(1)?;
-                let im_end_vals = im_end_out.read_vec::<bf16>(1)?;
+                let eos_val = eos_out
+                    .read_vec::<bf16>(1)?
+                    .first()
+                    .map_or(f32::NEG_INFINITY, |v| v.to_f32());
+                let im_end_val = im_end_out
+                    .read_vec::<bf16>(1)?
+                    .first()
+                    .map_or(f32::NEG_INFINITY, |v| v.to_f32());
 
+                if music_sliced_only {
+                    return Ok(Some(ChunkLogits::MusicSliced(
+                        music_vals, eos_val, im_end_val,
+                    )));
+                }
                 let mut full = vec![f32::NEG_INFINITY; self.cfg.vocab_size];
                 if let Some(dst) = full.get_mut(
                     (vocab.first_music_id as usize)..(vocab.first_music_id as usize) + music_count,
                 ) {
                     dst.copy_from_slice(&music_vals);
                 }
-                if let (Some(slot), Some(val)) =
-                    (full.get_mut(vocab.eos_token_id as usize), eos_vals.first())
-                {
-                    *slot = val.to_f32();
+                if let Some(slot) = full.get_mut(vocab.eos_token_id as usize) {
+                    *slot = eos_val;
                 }
-                if let (Some(slot), Some(val)) = (
-                    full.get_mut(vocab.im_end_token_id as usize),
-                    im_end_vals.first(),
-                ) {
-                    *slot = val.to_f32();
+                if let Some(slot) = full.get_mut(vocab.im_end_token_id as usize) {
+                    *slot = im_end_val;
                 }
-                Ok(Some(full))
+                Ok(Some(ChunkLogits::Full(full)))
             }
             Stage::Plan => {
-                // Skip the 32,768 masked-out music rows `[first_music_id..=last_music_id]` (~134
-                // MB/tok).
+                // Skip the 32,768 masked-out music rows `[first_music_id..=last_music_id]`.
                 let v_sz = self.cfg.vocab_size;
                 let prefix_rows = (vocab.first_music_id as usize).min(v_sz);
                 let tail_start = (vocab.last_music_id as usize).saturating_add(1).min(v_sz);
@@ -1260,28 +1515,22 @@ impl LoopedQwen35Model {
                 let pref_bf16 = state.arena.alloc_elems::<bf16>(prefix_rows)?;
                 let pref_f32 = state.arena.alloc_elems::<f32>(prefix_rows)?;
                 if prefix_rows > 0 {
-                    let pref_head = self.embed_tokens.subslice(0, prefix_rows * h_dim * 2)?;
-                    encode_linear_bf16(
+                    self.embed_tokens.encode_head_slice(
                         &self.ctx,
                         &batch,
                         last_norm,
-                        pref_head,
-                        None,
                         pref_bf16,
-                        1,
-                        h_dim,
+                        0,
                         prefix_rows,
+                        h_dim,
                     )?;
                     encode_bf16_to_f32(&self.ctx, &batch, pref_bf16, pref_f32, prefix_rows)?;
                 }
                 let tail_f32 = if tail_rows > 0 {
                     let tb = state.arena.alloc_elems::<bf16>(tail_rows)?;
                     let tf = state.arena.alloc_elems::<f32>(tail_rows)?;
-                    let tail_head = self
-                        .embed_tokens
-                        .subslice(tail_start * h_dim * 2, tail_rows * h_dim * 2)?;
-                    encode_linear_bf16(
-                        &self.ctx, &batch, last_norm, tail_head, None, tb, 1, h_dim, tail_rows,
+                    self.embed_tokens.encode_head_slice(
+                        &self.ctx, &batch, last_norm, tb, tail_start, tail_rows, h_dim,
                     )?;
                     encode_bf16_to_f32(&self.ctx, &batch, tb, tf, tail_rows)?;
                     Some(tf)
@@ -1304,7 +1553,7 @@ impl LoopedQwen35Model {
                         dst.copy_from_slice(&t_vals);
                     }
                 }
-                Ok(Some(full))
+                Ok(Some(ChunkLogits::Full(full)))
             }
             Stage::Abc => {
                 // Skip all rows >= text_limit (`apply_stage_vocab_mask` masks them to -inf).
@@ -1313,17 +1562,14 @@ impl LoopedQwen35Model {
                 let logits_bf16 = state.arena.alloc_elems::<bf16>(text_rows)?;
                 let logits_f32 = state.arena.alloc_elems::<f32>(text_rows)?;
                 if text_rows > 0 {
-                    let head = self.embed_tokens.subslice(0, text_rows * h_dim * 2)?;
-                    encode_linear_bf16(
+                    self.embed_tokens.encode_head_slice(
                         &self.ctx,
                         &batch,
                         last_norm,
-                        head,
-                        None,
                         logits_bf16,
-                        1,
-                        h_dim,
+                        0,
                         text_rows,
+                        h_dim,
                     )?;
                     encode_bf16_to_f32(&self.ctx, &batch, logits_bf16, logits_f32, text_rows)?;
                 }
@@ -1337,10 +1583,15 @@ impl LoopedQwen35Model {
                         dst.copy_from_slice(&vals);
                     }
                 }
-                Ok(Some(full))
+                Ok(Some(ChunkLogits::Full(full)))
             }
         }
     }
+}
+
+enum ChunkLogits {
+    Full(Vec<f32>),
+    MusicSliced(Vec<f32>, f32, f32),
 }
 
 #[cfg(test)]

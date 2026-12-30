@@ -1213,3 +1213,35 @@ TENSA_KERNEL_BOUNDS(128, 4) qmm_int4_g32_tc_bf16(
     }
 #endif
 }
+
+TENSA_KERNEL embed_lookup_int4_g32_bf16(
+    TENSA_GRID_PARAM,
+    const uint* packed,
+    const bf16_t* scales,
+    const bf16_t* q_biases,
+    const uint* token_ids,
+    bf16_t* out,
+    uint seq_len,
+    uint hidden_size,
+    uint vocab_size
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint d = gid.x;
+    const uint l = gid.y;
+    if (d >= hidden_size || l >= seq_len) return;
+    const uint tok = token_ids[l];
+    bf16_t val = 0u;
+    if (tok < vocab_size) {
+        const uint packed_stride = hidden_size >> 3;
+        const uint num_groups = hidden_size >> 5;
+        const uint g = d >> 5;
+        const uint w_idx = d >> 3;
+        const uint shift = (d & 7u) << 2;
+        const uint q = (__ldg(packed + static_cast<ulong>(tok) * packed_stride + w_idx) >> shift) & 0xFu;
+        const ulong m_idx = static_cast<ulong>(tok) * num_groups + g;
+        const float sc = bf16_to_f32(__ldg(scales + m_idx));
+        const float qb = bf16_to_f32(__ldg(q_biases + m_idx));
+        val = f32_to_bf16(fmaf(static_cast<float>(q), sc, qb));
+    }
+    out[static_cast<ulong>(l) * hidden_size + d] = val;
+}

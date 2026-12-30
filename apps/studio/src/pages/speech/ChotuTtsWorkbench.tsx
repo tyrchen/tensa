@@ -1,4 +1,6 @@
 import { ChotuTTS, type SynthesisResult, VOICES, type VoiceId } from "chotu-tts-web";
+import chotuWasmJsUrl from "chotu-tts-web/wasm?url";
+import chotuWasmBinUrl from "chotu-tts-web/wasm/chotu_tts_core_bg.wasm?url";
 import {
   CheckCircle2,
   Download,
@@ -82,7 +84,11 @@ export function ChotuTtsWorkbench() {
     setEngineState("loading");
     setError(null);
     try {
-      const instance = await ChotuTTS.create({ precision: targetPrecision });
+      const instance = await ChotuTTS.create({
+        precision: targetPrecision,
+        wasmJsUrl: chotuWasmJsUrl,
+        wasmUrl: chotuWasmBinUrl,
+      });
       ttsRef.current = instance;
       loadedPrecisionRef.current = targetPrecision;
       setSimdEnabled(instance.simdEnabled);

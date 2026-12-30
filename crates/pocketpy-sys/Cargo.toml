@@ -1,0 +1,31 @@
+[package]
+name = "tensa-pocketpy-sys"
+description = "Thin C11 FFI and safe single-thread VM wrapper for PocketPy v2.2.1 (isolated unsafe boundary for tensa-script)"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[build-dependencies]
+cc = "1.13.0"
+
+[lints.rust]
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }
+
+[lints.clippy]
+dbg_macro = "warn"
+expect_used = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"

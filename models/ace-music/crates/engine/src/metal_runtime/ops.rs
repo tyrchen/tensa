@@ -198,12 +198,14 @@ fn encode_linear_int8(
     let m_u32 = checked_u32(rows, "rows")?;
     if rows >= 4 && input.offset().is_multiple_of(8) {
         #[cfg(feature = "cuda")]
-        let (kernel, bn) = ("qmm_int8_g32_tc_bf16", 64usize);
+        let (kernel, bm, bn) = ("qmm_int8_g32_tc_bf16", 32usize, 64usize);
         #[cfg(not(feature = "cuda"))]
-        let (kernel, bn) = if ctx.supports_nax() && rows >= 8 {
-            ("qmm_int8_g32_nax_bf16", 32usize)
+        let (kernel, bm, bn) = if ctx.supports_nax() && rows >= 32 && out_features >= 64 {
+            ("qmm_int8_g32_nax_64_bf16", 64usize, 64usize)
+        } else if ctx.supports_nax() && rows >= 8 {
+            ("qmm_int8_g32_nax_bf16", 32usize, 32usize)
         } else {
-            ("qmm_int8_g32_m3_bf16", 32usize)
+            ("qmm_int8_g32_m3_bf16", 32usize, 32usize)
         };
         let pso = ctx.pipeline(kernel)?;
         batch.set_pipeline(&pso);
@@ -217,7 +219,7 @@ fn encode_linear_int8(
         batch.set_bytes(7, &n_u32);
         batch.set_bytes(8, &has_bias);
         batch.dispatch_threadgroups(
-            (out_features.div_ceil(bn), rows.div_ceil(32), 1),
+            (out_features.div_ceil(bn), rows.div_ceil(bm), 1),
             (128, 1, 1),
         );
         return Ok(());
@@ -309,12 +311,14 @@ fn encode_linear_int4(
     let m_u32 = checked_u32(rows, "rows")?;
     if rows >= 4 && input.offset().is_multiple_of(8) {
         #[cfg(feature = "cuda")]
-        let (kernel, bn) = ("qmm_int4_g32_tc_bf16", 64usize);
+        let (kernel, bm, bn) = ("qmm_int4_g32_tc_bf16", 32usize, 64usize);
         #[cfg(not(feature = "cuda"))]
-        let (kernel, bn) = if ctx.supports_nax() && rows >= 8 {
-            ("qmm_int4_g32_nax_bf16", 32usize)
+        let (kernel, bm, bn) = if ctx.supports_nax() && rows >= 32 && out_features >= 64 {
+            ("qmm_int4_g32_nax_64_bf16", 64usize, 64usize)
+        } else if ctx.supports_nax() && rows >= 8 {
+            ("qmm_int4_g32_nax_bf16", 32usize, 32usize)
         } else {
-            ("qmm_int4_g32_m3_bf16", 32usize)
+            ("qmm_int4_g32_m3_bf16", 32usize, 32usize)
         };
         let pso = ctx.pipeline(kernel)?;
         batch.set_pipeline(&pso);
@@ -329,7 +333,7 @@ fn encode_linear_int4(
         batch.set_bytes(8, &n_u32);
         batch.set_bytes(9, &has_bias);
         batch.dispatch_threadgroups(
-            (out_features.div_ceil(bn), rows.div_ceil(32), 1),
+            (out_features.div_ceil(bn), rows.div_ceil(bm), 1),
             (128, 1, 1),
         );
         return Ok(());
@@ -452,6 +456,166 @@ pub fn encode_linear_bf16(
         (out_features.div_ceil(16), rows.div_ceil(16), 1),
         (16, 16, 1),
     );
+    Ok(())
+}
+
+/// Dispatches single-row (`M == 1`) group-32 affine INT4 projection from sliced GPU buffers
+/// (used by stage-sliced quantized LM heads).
+///
+/// # Errors
+/// Returns [`MetalError`] if dimensions or slices are invalid.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_qmv_int4_g32_slices(
+    ctx: &MetalContext,
+    batch: &CommandBatch,
+    input: BufferSlice<'_>,
+    packed: BufferSlice<'_>,
+    scales: BufferSlice<'_>,
+    q_biases: BufferSlice<'_>,
+    output: BufferSlice<'_>,
+    in_features: usize,
+    out_features: usize,
+) -> MetalResult<()> {
+    if out_features == 0 {
+        return Ok(());
+    }
+    if !in_features.is_multiple_of(QUANT_GROUP_SIZE) {
+        return Err(MetalError::Shape(format!(
+            "Int4G32 requires in_features={in_features} multiple of {QUANT_GROUP_SIZE}"
+        )));
+    }
+    let num_groups = in_features / QUANT_GROUP_SIZE;
+    check_slice_aligned(input, in_features.saturating_mul(2), 2, "input")?;
+    check_slice_aligned(
+        packed,
+        out_features
+            .saturating_mul(in_features / 8)
+            .saturating_mul(4),
+        4,
+        "int4_packed",
+    )?;
+    check_slice_aligned(
+        scales,
+        out_features.saturating_mul(num_groups).saturating_mul(2),
+        2,
+        "int4_scales",
+    )?;
+    check_slice_aligned(
+        q_biases,
+        out_features.saturating_mul(num_groups).saturating_mul(2),
+        2,
+        "int4_q_biases",
+    )?;
+    check_slice_aligned(output, out_features.saturating_mul(2), 2, "output")?;
+
+    let k_u32 = checked_u32(in_features, "in_features")?;
+    let n_u32 = checked_u32(out_features, "out_features")?;
+    let has_bias: u32 = 0;
+
+    if input.offset().is_multiple_of(16) {
+        let pso = ctx.pipeline("qmv_int4_g32_bf16")?;
+        batch.set_pipeline(&pso);
+        batch.set_slice(0, input);
+        batch.set_slice(1, packed);
+        batch.set_slice(2, scales);
+        batch.set_slice(3, q_biases);
+        batch.set_slice(4, input);
+        batch.set_slice(5, output);
+        batch.set_bytes(6, &k_u32);
+        batch.set_bytes(7, &n_u32);
+        batch.set_bytes(8, &has_bias);
+        #[cfg(feature = "cuda")]
+        let rows_per_tg = 8usize;
+        #[cfg(not(feature = "cuda"))]
+        let rows_per_tg = 16usize;
+        batch.dispatch_threadgroups((out_features.div_ceil(rows_per_tg), 1, 1), (128, 1, 1));
+    } else {
+        let m_u32: u32 = 1;
+        let pso = ctx.pipeline("qmm_int4_g32_bf16")?;
+        batch.set_pipeline(&pso);
+        batch.set_slice(0, input);
+        batch.set_slice(1, packed);
+        batch.set_slice(2, scales);
+        batch.set_slice(3, q_biases);
+        batch.set_slice(4, input);
+        batch.set_slice(5, output);
+        batch.set_bytes(6, &m_u32);
+        batch.set_bytes(7, &k_u32);
+        batch.set_bytes(8, &n_u32);
+        batch.set_bytes(9, &has_bias);
+        batch.dispatch_threadgroups((out_features.div_ceil(4), 1, 1), (128, 1, 1));
+    }
+    Ok(())
+}
+
+/// Dispatches group-32 affine INT4 embedding lookup `out[seq_len, hidden_size] =
+/// dequant(table[token_ids])`.
+///
+/// # Errors
+/// Returns [`MetalError`] if buffers are undersized or unaligned.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_embed_lookup_int4_g32_bf16(
+    ctx: &MetalContext,
+    batch: &CommandBatch,
+    packed: BufferSlice<'_>,
+    scales: BufferSlice<'_>,
+    q_biases: BufferSlice<'_>,
+    token_ids: BufferSlice<'_>,
+    out: BufferSlice<'_>,
+    seq_len: usize,
+    hidden_size: usize,
+    vocab_size: usize,
+) -> MetalResult<()> {
+    if seq_len == 0 || hidden_size == 0 {
+        return Ok(());
+    }
+    if !hidden_size.is_multiple_of(QUANT_GROUP_SIZE) {
+        return Err(MetalError::Shape(format!(
+            "Int4G32 embed requires hidden_size={hidden_size} multiple of {QUANT_GROUP_SIZE}"
+        )));
+    }
+    let num_groups = hidden_size / QUANT_GROUP_SIZE;
+    check_slice_aligned(
+        packed,
+        vocab_size.saturating_mul(hidden_size / 8).saturating_mul(4),
+        4,
+        "embed_packed",
+    )?;
+    check_slice_aligned(
+        scales,
+        vocab_size.saturating_mul(num_groups).saturating_mul(2),
+        2,
+        "embed_scales",
+    )?;
+    check_slice_aligned(
+        q_biases,
+        vocab_size.saturating_mul(num_groups).saturating_mul(2),
+        2,
+        "embed_q_biases",
+    )?;
+    check_slice_aligned(token_ids, seq_len.saturating_mul(4), 4, "token_ids")?;
+    check_slice_aligned(
+        out,
+        seq_len.saturating_mul(hidden_size).saturating_mul(2),
+        2,
+        "out",
+    )?;
+
+    let pso = ctx.pipeline("embed_lookup_int4_g32_bf16")?;
+    let s_u32 = checked_u32(seq_len, "seq_len")?;
+    let h_u32 = checked_u32(hidden_size, "hidden_size")?;
+    let v_u32 = checked_u32(vocab_size, "vocab_size")?;
+
+    batch.set_pipeline(&pso);
+    batch.set_slice(0, packed);
+    batch.set_slice(1, scales);
+    batch.set_slice(2, q_biases);
+    batch.set_slice(3, token_ids);
+    batch.set_slice(4, out);
+    batch.set_bytes(5, &s_u32);
+    batch.set_bytes(6, &h_u32);
+    batch.set_bytes(7, &v_u32);
+    batch.dispatch_threads((hidden_size, seq_len, 1), (hidden_size.min(256), 1, 1));
     Ok(())
 }
 

@@ -29,7 +29,7 @@
             </svg>
             <span>tensa</span>
           </a>
-          <a class="ver-chip" href="https://github.com/tyrchen/tensa/releases/latest" target="_blank" rel="noreferrer">v0.18.0</a>
+          <a class="ver-chip" href="https://github.com/tyrchen/tensa/releases/latest" target="_blank" rel="noreferrer">v0.19.0</a>
         </div>
         <nav class="nav-links" aria-label="Primary">
           <a href="index.html" data-i18n="nav_overview">Overview</a>
@@ -124,6 +124,7 @@
             <div class="tabs-wrap" data-tab-group>
               <div class="tabs-bar" role="tablist">
                 <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="t-overview" data-i18n="tt_overview">All Modes</button>
+                <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-py" data-i18n="tt_py">Python Scripting (tensa run)</button>
                 <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-sft" data-i18n="tt_sft">Causal LM SFT</button>
                 <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-rl" data-i18n="tt_rl">DPO &amp; Generative GRPO</button>
                 <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-recipes" data-i18n="tt_recipes">Router &amp; Cartridge</button>
@@ -194,6 +195,12 @@
                       <td data-i18n="r_dec">Full/range-scoped Q4/Q8 QLoRA, calibrated residual heads, exact-KL RL, and zero-overhead PEFT hot-registration into <code>tensa serve</code></td>
                     </tr>
                     <tr>
+                      <td><strong>Zero-Compile Python Scripting</strong></td>
+                      <td><code>tensa run &lt;script.py&gt;</code></td>
+                      <td>Any custom <code>tensa.Module</code> + all Causal LM backbones</td>
+                      <td data-i18n="r_py">Embedded PocketPy v2.2.1 (zero CPython/NumPy/PyTorch/rustc), <code>autocast("bf16"|"fp16"|"fp8")</code>, <code>checkpoint</code>, zero-sync <code>StepRunner</code> CUDA Graph, <code>@tensa.compile</code>, in-process <code>tensa.Session</code>, <code>py:</code>/<code>py-expr:</code> GRPO rewards, <code>--emit-stubs</code>, split <code>--read-dir</code>/<code>--write-dir</code>/<code>--max-vram-mb</code> sandbox</td>
+                    </tr>
+                    <tr>
                       <td><strong>HTTP Training API</strong></td>
                       <td><code>/v1/train/sessions/*</code></td>
                       <td><code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code></td>
@@ -201,6 +208,68 @@
                     </tr>
                   </tbody>
                 </table>
+              </div>
+            </div>
+
+            <!-- TAB 1B: EMBEDDED PYTHON SCRIPTING -->
+            <div class="tab-panel" id="panel-t-py">
+              <div class="grid-2">
+                <div class="card">
+                  <span class="badge badge-purple">EMBEDDED POCKETPY v2.2.1 · ZERO COMPILE</span>
+                  <h3 data-i18n="py_h">Python 3 Training Loops at Native Metal &amp; CUDA Speed</h3>
+                  <ul>
+                    <li data-i18n="py_li1"><strong>Zero External Runtime</strong>: PocketPy v2.2.1 is compiled into <code>tensa</code> itself—no CPython, virtualenv, NumPy, PyTorch, or <code>cargo build</code> wait. Every tensor op dispatches straight to native Rust Metal/CUDA kernels via opaque handles and RAII <code>tensa.scope()</code>.</li>
+                    <li data-i18n="py_li2"><strong>Hardware-Limit Primitives</strong>: Native <code>with t.autocast("bf16"|"fp16"|"fp8"):</code>, <code>t.checkpoint(fn, x)</code> activation recompute, <code>t.GradScaler</code>, <code>with t.audit_sync("error"):</code> zero-sync verifier, <code>@t.compile</code> JIT fusion, and <code>t.StepRunner</code> whole-step zero-sync CUDA Graph replay with 16-byte GPU step control.</li>
+                    <li data-i18n="py_li3"><strong>PyTorch-Ergonomic <code>tensa.Module</code> &amp; IDE Stubs</strong>: Recursive parameter discovery, <code>state_dict()</code>, <code>save_safetensors()</code>, sandboxed multi-file local <code>import</code>, in-process 7-primitive <code>t.Session</code>, and <code>tensa run --emit-stubs tensa.pyi</code> for full Pyright/Pylance autocomplete.</li>
+                    <li data-i18n="py_li4"><strong>Defense-in-Depth Sandbox &amp; GRPO Verifiers</strong>: No <code>os</code>/<code>subprocess</code>/network access; split <code>--read-dir</code> / <code>--write-dir</code> path containment, <code>--max-heap-mb</code>, <code>--max-vram-mb</code>, and <code>--timeout-ms</code>; reuse the same isolated VM for <code>tensa train grpo --reward py:./reward.py</code>.</li>
+                  </ul>
+                </div>
+
+                <div class="code-card">
+                  <div class="code-head">
+                    <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span>Zero-Sync BF16 + Checkpoint tensa.Module Script</span></span>
+                    <button class="copy-btn" type="button" data-copy="code-t-py" data-i18n="copy">Copy</button>
+                  </div>
+                  <pre><code id="code-t-py">import tensa as t
+
+class MiniNet(t.Module):
+    def __init__(self, d=32):
+        super().__init__()
+        self.fc1 = t.Linear(4, d)
+        self.norm = t.RmsNorm(d)
+        self.fc2 = t.Linear(d, 2)
+
+    def forward(self, x):
+        return self.fc2(t.checkpoint(lambda z: self.norm(self.fc1(z)).silu(), x))
+
+model = MiniNet(32)
+opt = t.AdamW(model.parameters(), lr=0.02)
+runner = t.StepRunner(amp="bf16", max_grad_norm=1.0, cuda_graph="auto")
+x, y = t.randn([32, 4]), t.randn([32, 2])
+
+for step in range(40):
+    with t.scope(), t.audit_sync("error"):
+        runner.run_step_zero_sync(
+            model.parameters(), lambda: model(x).mse_loss(y), opt, read_host_metrics=False
+        )</code></pre>
+                </div>
+              </div>
+              <div class="code-card" style="margin-top:20px;">
+                <div class="code-head">
+                  <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span>CLI Launch, Sandbox Caps, IDE Stubs &amp; GRPO Python Verifier</span></span>
+                  <button class="copy-btn" type="button" data-copy="code-t-py-cli" data-i18n="copy">Copy</button>
+                </div>
+                <pre><code id="code-t-py-cli"># Run bundled BF16 + checkpoint + StepRunner showcase on Metal or CUDA
+tensa run --device auto --stats crates/script/examples/amp_checkpoint_module.py
+
+# Sandboxed execution with split read/write directories, VRAM cap, and sync audit
+tensa run --read-dir ./models --write-dir ./runs --max-vram-mb 8192 --audit-sync train.py
+
+# Generate IDE type stubs (Pyright / Pylance / mypy)
+tensa run --emit-stubs tensa.pyi
+
+# Use an isolated in-process Python verifier inside GRPO (zero fork overhead)
+tensa train grpo --model qwen3-1.7b --data prompts.jsonl --out ./peft_grpo --reward py:./reward.py</code></pre>
               </div>
             </div>
 
@@ -481,6 +550,7 @@ tensa train runs --limit 20</code></pre>
         hub_title: "支持哪些训练任务。",
         hub_desc: "一套命令行即可完成有监督微调、偏好对齐、在线强化学习、轻量适配器与显存预估。",
         tt_overview: "全部模式",
+        tt_py: "Python 脚本 (tensa run)",
         tt_sft: "Causal LM SFT",
         tt_rl: "DPO 与生成式 GRPO",
         tt_recipes: "Router 与 Cartridge",
@@ -498,7 +568,13 @@ tensa train runs --limit 20</code></pre>
         r_router: "截断深度（<code>N &lt;= L</code>）GPU 隐藏态提取 + 温度标定多模型效用头 <code>argmax_m (p_m - λ c_m)</code> → ~770 KiB <code>router.safetensors</code>",
         r_cart: "K 个可学习软前缀槽位反向穿透全部 L 层冻结模型，支持 SFT 与精确全词表 Top-K KL 蒸馏 → <code>48 KiB</code> <code>cartridge.safetensors</code>",
         r_dec: "全层/区间 Q4/Q8 QLoRA、校准残差头、精确解析 KL RL，支持热注册进 <code>tensa serve</code>",
+        r_py: "内置 PocketPy v2.2.1（零 CPython/NumPy/PyTorch/rustc 编译），支持 <code>autocast(\"bf16\"|\"fp16\"|\"fp8\")</code>、<code>checkpoint</code>、全步零同步 <code>StepRunner</code> CUDA Graph、<code>@tensa.compile</code>、进程内 <code>tensa.Session</code>、<code>py:</code>/<code>py-expr:</code> GRPO 奖励函数、<code>--emit-stubs</code> 及读写分离 <code>--read-dir</code>/<code>--write-dir</code>/<code>--max-vram-mb</code> 沙箱",
         r_api: "每会话专属 GPU Worker Actor、自定义 <code>linear</code> 梯度注入、顺序 <code>seq</code> 幂等、主机快照与实时 SSE 事件流",
+        py_h: "原生 Metal / CUDA 硬件极速的 Python 3 训练脚本",
+        py_li1: "<strong>零外部运行时依赖</strong>：PocketPy v2.2.1 直接内嵌于 <code>tensa</code> 二进制，无需安装 CPython、virtualenv、NumPy 或 PyTorch，也无需等待 <code>cargo build</code>；所有张量操作通过不透明句柄与 RAII <code>tensa.scope()</code> 直达 Rust 原生 Metal/CUDA 核函数。",
+        py_li2: "<strong>贴近硬件极限的训练原语</strong>：内置 <code>with t.autocast(\"bf16\"|\"fp16\"|\"fp8\"):</code>、<code>t.checkpoint(fn, x)</code> 激活重计算、<code>t.GradScaler</code>、<code>with t.audit_sync(\"error\"):</code> 零同步审计、<code>@t.compile</code> JIT 融合以及支持 16 字节 GPU 步控的全步零同步 <code>t.StepRunner</code> CUDA Graph。",
+        py_li3: "<strong>PyTorch 风格 <code>tensa.Module</code> 与 IDE 补全</strong>：支持递归参数收集、<code>state_dict()</code>、<code>save_safetensors()</code>、沙箱化多文件本地 <code>import</code>、进程内 7 原语 <code>t.Session</code>，以及 <code>tensa run --emit-stubs tensa.pyi</code>（Pyright/Pylance 零红线）。",
+        py_li4: "<strong>纵深防御沙箱与 GRPO 奖励验证器</strong>：编译期剔除 <code>os</code>/<code>subprocess</code>/网络能力；支持读写分离目录白名单（<code>--read-dir</code>/<code>--write-dir</code>）、堆与显存硬上限（<code>--max-heap-mb</code>/<code>--max-vram-mb</code>）及超时中断；并复用同一隔离 VM 驱动 <code>tensa train grpo --reward py:./reward.py</code>。",
         sft_chart_h: "Packed Varlen 微批次实测加速",
         sft_chart_p: "真实 DeepSeek-R1-Distill-Qwen-1.5B（28L，Q4 QLoRA + 8-bit AdamW + LoRA+ 4.0× + 1.00 MiB Apple CCE）。块对角因果 SDPA + 独立 RoPE 复位 + 跳过反向重算无用 <code>down_proj</code>——梯度比特级一致，额外显存为 0。",
         rl_h: "单进程 KV-Cache 采样 + 零拷贝参考策略",

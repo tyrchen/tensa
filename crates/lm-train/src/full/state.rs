@@ -464,6 +464,7 @@ impl<B: Backend> FullTrainScratch<B> {
             mlp_act: &self.mlp_act,
             down_out: &self.down_out,
             post_ffn_tmp: &self.d_x_norm,
+            dequant_w_scratch: None,
         }
     }
 }

@@ -85,6 +85,7 @@ cuda = [
     "tensa/cuda",
     "tensa-audio-train/cuda",
     "tensa-lm-train/cuda",
+    "tensa-script/cuda",
     "tensa-server/cuda",
     "tensa-server-builtins/cuda",
     "tensa-cohere-asr?/cuda",
@@ -117,6 +118,7 @@ tensa-hub.workspace = true
 tensa-index-tts = { workspace = true, optional = true }
 tensa-lm-train.workspace = true
 tensa-runtime.workspace = true
+tensa-script.workspace = true
 tensa-server = { workspace = true, default-features = false }
 tensa-server-builtins = { workspace = true, default-features = false, features = ["hf_io"] }
 tensa-strands-decider = { workspace = true, optional = true }

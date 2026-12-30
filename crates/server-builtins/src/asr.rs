@@ -16,7 +16,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{FromRequest as _, Multipart, State},
+    extract::{FromRequest as _, Multipart, State, multipart::MultipartError},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
@@ -546,6 +546,17 @@ async fn save_asr_history(state: &TensaServerState, input: AsrHistoryInput<'_>) 
         .map(|m| m.id)
 }
 
+fn multipart_error_response(err: &MultipartError, context: &str) -> Response {
+    if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "audio upload exceeds 128 MiB limit",
+        );
+    }
+    api_error(err.status(), "multipart_error", format!("{context}: {err}"))
+}
+
 /// `POST /v1/audio/transcriptions` — OpenAI-compatible multipart speech-to-text endpoint.
 async fn handle_openai_transcriptions(
     catalog: tensa_server::chat_catalog::Catalog,
@@ -579,11 +590,7 @@ async fn handle_openai_transcriptions(
                             audio_bytes = Some(b.to_vec());
                         }
                         Err(err) => {
-                            return api_error(
-                                StatusCode::BAD_REQUEST,
-                                "multipart_error",
-                                format!("failed to read audio field: {err}"),
-                            );
+                            return multipart_error_response(&err, "failed to read audio field");
                         }
                     }
                 } else if let Ok(val) = field.text().await {
@@ -608,11 +615,7 @@ async fn handle_openai_transcriptions(
             }
             Ok(None) => break,
             Err(err) => {
-                return api_error(
-                    StatusCode::BAD_REQUEST,
-                    "multipart_error",
-                    format!("malformed multipart payload: {err}"),
-                );
+                return multipart_error_response(&err, "malformed multipart payload");
             }
         }
     }
@@ -788,20 +791,41 @@ async fn handle_transcribe_dual(
         let mut language_raw: Option<String> = None;
         let mut timestamps = true;
         let mut model: Option<String> = None;
-        while let Ok(Some(field)) = multipart.next_field().await {
-            let name = field.name().unwrap_or_default().to_owned();
-            if matches!(name.as_str(), "file" | "audio") {
-                filename = field.file_name().map(ToOwned::to_owned);
-                if let Ok(b) = field.bytes().await {
-                    bytes = Some(b.to_vec());
+        loop {
+            match multipart.next_field().await {
+                Ok(Some(field)) => {
+                    let name = field.name().unwrap_or_default().to_owned();
+                    if matches!(name.as_str(), "file" | "audio") {
+                        filename = field.file_name().map(ToOwned::to_owned);
+                        match field.bytes().await {
+                            Ok(b) => {
+                                if b.len() > MAX_AUDIO_UPLOAD_BYTES {
+                                    return api_error(
+                                        StatusCode::PAYLOAD_TOO_LARGE,
+                                        "payload_too_large",
+                                        "audio upload exceeds 128 MiB limit",
+                                    );
+                                }
+                                bytes = Some(b.to_vec());
+                            }
+                            Err(err) => {
+                                return multipart_error_response(
+                                    &err,
+                                    "failed to read audio field",
+                                );
+                            }
+                        }
+                    } else if let Ok(val) = field.text().await {
+                        match name.as_str() {
+                            "language" => language_raw = Some(val),
+                            "timestamps" => timestamps = parse_bool_field(&val),
+                            "model" => model = Some(val),
+                            _ => {}
+                        }
+                    }
                 }
-            } else if let Ok(val) = field.text().await {
-                match name.as_str() {
-                    "language" => language_raw = Some(val),
-                    "timestamps" => timestamps = parse_bool_field(&val),
-                    "model" => model = Some(val),
-                    _ => {}
-                }
+                Ok(None) => break,
+                Err(err) => return multipart_error_response(&err, "malformed multipart payload"),
             }
         }
         let Some(bytes) = bytes.filter(|b| !b.is_empty()) else {
@@ -922,20 +946,41 @@ async fn handle_align(
         let mut text = String::new();
         let mut language_raw: Option<String> = None;
         let mut model: Option<String> = None;
-        while let Ok(Some(field)) = multipart.next_field().await {
-            let name = field.name().unwrap_or_default().to_owned();
-            if matches!(name.as_str(), "file" | "audio") {
-                filename = field.file_name().map(ToOwned::to_owned);
-                if let Ok(b) = field.bytes().await {
-                    bytes = Some(b.to_vec());
+        loop {
+            match multipart.next_field().await {
+                Ok(Some(field)) => {
+                    let name = field.name().unwrap_or_default().to_owned();
+                    if matches!(name.as_str(), "file" | "audio") {
+                        filename = field.file_name().map(ToOwned::to_owned);
+                        match field.bytes().await {
+                            Ok(b) => {
+                                if b.len() > MAX_AUDIO_UPLOAD_BYTES {
+                                    return api_error(
+                                        StatusCode::PAYLOAD_TOO_LARGE,
+                                        "payload_too_large",
+                                        "audio upload exceeds 128 MiB limit",
+                                    );
+                                }
+                                bytes = Some(b.to_vec());
+                            }
+                            Err(err) => {
+                                return multipart_error_response(
+                                    &err,
+                                    "failed to read audio field",
+                                );
+                            }
+                        }
+                    } else if let Ok(val) = field.text().await {
+                        match name.as_str() {
+                            "text" | "script" | "reference_text" => text = val,
+                            "language" => language_raw = Some(val),
+                            "model" => model = Some(val),
+                            _ => {}
+                        }
+                    }
                 }
-            } else if let Ok(val) = field.text().await {
-                match name.as_str() {
-                    "text" | "script" | "reference_text" => text = val,
-                    "language" => language_raw = Some(val),
-                    "model" => model = Some(val),
-                    _ => {}
-                }
+                Ok(None) => break,
+                Err(err) => return multipart_error_response(&err, "malformed multipart payload"),
             }
         }
         let Some(bytes) = bytes.filter(|b| !b.is_empty()) else {

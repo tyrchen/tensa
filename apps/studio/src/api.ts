@@ -32,6 +32,32 @@ export async function fetchHealth(): Promise<EngineHealth | null> {
   }
 }
 
+const LEGACY_MODEL_ALIASES: Record<string, string> = {
+  cascade3: "nemotron",
+  "cascade-3": "nemotron",
+  "nemotron-h": "nemotron",
+  "gemma-4": "gemma4",
+  "inkling-2": "inkling2",
+};
+
+/**
+ * Resolves known legacy model aliases saved in older conversations (e.g. `cascade3` -> `nemotron`)
+ * to the canonical model ID advertised by `/v1/models`.
+ */
+export function resolveCanonicalModelId(
+  modelId: string,
+  availableModels: ModelAliasInfo[],
+): string {
+  const trimmed = modelId.trim();
+  if (!trimmed || availableModels.length === 0) return trimmed;
+  if (availableModels.some((m) => m.id === trimmed)) return trimmed;
+  const mapped = LEGACY_MODEL_ALIASES[trimmed.toLowerCase()];
+  if (mapped && availableModels.some((m) => m.id === mapped)) {
+    return mapped;
+  }
+  return trimmed;
+}
+
 export function isChatCapableModel(model: ModelAliasInfo): boolean {
   const family = model.tensa?.descriptor?.family ?? model.owned_by;
   if (family === "qwen4" || family === "gemma4" || family === "inkling2" || family === "nemotron") {

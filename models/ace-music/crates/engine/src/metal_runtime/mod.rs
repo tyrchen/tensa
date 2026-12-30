@@ -8,6 +8,7 @@ pub mod error;
 pub mod gdn_attn;
 pub mod loader;
 pub mod ops;
+pub mod quant_cache;
 
 pub use context::{
     BufferSlice, CommandBatch, DeviceContext, InflightBatch, MetalBuffer, MetalContext,
@@ -18,6 +19,7 @@ pub use loader::{
     CheckpointSummary, LinearWeight, QUANT_GROUP_SIZE, SafetensorsReader, TensorInfo,
     quantize_bf16_to_int4_g32, quantize_bf16_to_int8_g32,
 };
+pub use quant_cache::QuantCache;
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 include!(concat!(env!("OUT_DIR"), "/acemusic_metallib.rs"));

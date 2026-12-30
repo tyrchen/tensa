@@ -130,8 +130,9 @@ impl<B: Backend> CausalLoraTrainer<B> {
             });
         }
 
+        let has_quant_weights = model.layers.iter().any(|l| l.has_quant_weights());
         let rope = RopeCache::build(dev, cfg, 1024)?;
-        let scratch = TrainScratch::allocate(dev, cfg, rank, 256)?;
+        let scratch = TrainScratch::allocate(dev, cfg, rank, 256, has_quant_weights)?;
         let cce_scratch = if config.cce_chunk_s == CceScratch::<B>::DEFAULT_CHUNK_S
             && config.cce_chunk_v == CceScratch::<B>::DEFAULT_CHUNK_V
         {

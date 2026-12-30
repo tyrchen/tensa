@@ -921,6 +921,7 @@ impl<B: Backend> CartridgeTrainer<B> {
             mlp_act: &ts.mlp_act,
             down_out: &ts.down_out,
             post_ffn_tmp: &ts.d_mlp_norm,
+            dequant_w_scratch: None,
         };
         let segs = [PackedSeq { offset: 0, len: s }];
         encode_decoder_layer_forward(

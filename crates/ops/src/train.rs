@@ -19,8 +19,8 @@
 use std::fmt;
 
 use tensa_core::{
-    Backend, BackendError, CommandList, DType, DeviceBuffer, DeviceKind, GemmDescriptor,
-    GemmLayout, KernelEncoder, KernelLibrary, Placement, QuantView, Result,
+    Backend, BackendError, CommandList, DType, DeviceBuffer, DeviceKind, DeviceView,
+    GemmDescriptor, GemmLayout, KernelEncoder, KernelLibrary, Placement, QuantView, Result,
 };
 
 /// Block size (elements per FP32 absmax scale) for 8-bit quantized AdamW
@@ -583,6 +583,8 @@ pub struct SharedTrainOps<B: Backend> {
     qmm_nt_8b_tc128_bf16: Option<B::Kernel>,
     qmm_nn_4b_tc128_bf16: Option<B::Kernel>,
     qmm_nn_8b_tc128_bf16: Option<B::Kernel>,
+    qdequant_4b_to_bf16_vec: Option<B::Kernel>,
+    qdequant_8b_to_bf16_vec: Option<B::Kernel>,
     cce_lse_update_bf16: B::Kernel,
     cce_loss_finalize_f32: B::Kernel,
     cce_dlogits_tile_bf16: B::Kernel,
@@ -632,6 +634,7 @@ impl<B: Backend> fmt::Debug for SharedTrainOps<B> {
             .field("has_gemm_nn_nax", &self.bf16_gemm_nn_nax.is_some())
             .field("has_gemm_tn_nax", &self.bf16_gemm_tn_f32_nax.is_some())
             .field("has_qlora_tc128", &self.qmm_nt_4b_tc128_bf16.is_some())
+            .field("has_qdequant_vec", &self.qdequant_4b_to_bf16_vec.is_some())
             .field("bm64_min_m", &self.bm64_min_m)
             .finish_non_exhaustive()
     }
@@ -753,6 +756,12 @@ impl<B: Backend> SharedTrainOps<B> {
                 .flatten(),
             qmm_nn_8b_tc128_bf16: use_dense_nt_nax
                 .then(|| library.kernel("qmm_nn_8b_tc128_bf16").ok())
+                .flatten(),
+            qdequant_4b_to_bf16_vec: use_dense_nt_nax
+                .then(|| library.kernel("qdequant_4b_to_bf16_vec").ok())
+                .flatten(),
+            qdequant_8b_to_bf16_vec: use_dense_nt_nax
+                .then(|| library.kernel("qdequant_8b_to_bf16_vec").ok())
                 .flatten(),
             cce_lse_update_bf16: library.kernel("cce_lse_update_bf16")?,
             cce_loss_finalize_f32: library.kernel("cce_loss_finalize_f32")?,
@@ -2011,6 +2020,196 @@ impl<B: Backend> SharedTrainOps<B> {
         enc.dispatch_threadgroups((num_blocks, 1, 1), (256, 1, 1))
     }
 
+    /// Encodes streaming vectorized Q4/Q8 -> BF16 weight dequantization (`clade:DES-574`) into a
+    /// reusable device scratch buffer on CUDA SM80+. Returns `Ok(true)` if encoded, or `Ok(false)`
+    /// if the backend does not expose the streaming dequant kernel or `dst_bf16` is too small.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid `w` parameters.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn qdequant_to_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        w: QuantView<'_, B>,
+        dst_bf16: B::View<'_>,
+    ) -> Result<bool> {
+        validate_quant_view("qdequant_to_bf16", w)?;
+        let n = w.out_dim as usize;
+        let k = w.in_dim as usize;
+        let need_bytes = n.saturating_mul(k).saturating_mul(2);
+        if !k.is_multiple_of(16) || dst_bf16.len_bytes() < need_bytes {
+            return Ok(false);
+        }
+        let Some(kern) = (if w.bits == 4 {
+            self.qdequant_4b_to_bf16_vec.as_ref()
+        } else {
+            self.qdequant_8b_to_bf16_vec.as_ref()
+        }) else {
+            return Ok(false);
+        };
+        let total_chunks = n.saturating_mul(k / 16);
+        let grid_x = total_chunks.div_ceil(256);
+        if grid_x == 0 || grid_x > u32::MAX as usize {
+            return Ok(false);
+        }
+        let params = QuantTrainParams {
+            m: 0,
+            n: w.out_dim,
+            k: w.in_dim,
+            group_size: w.group_size,
+            alpha: 1.0,
+            beta: 0.0,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        enc.set_kernel(kern)?;
+        enc.set_buffer(0, w.w_q)?;
+        enc.set_buffer(1, w.scales)?;
+        enc.set_buffer(2, w.biases)?;
+        enc.set_buffer(3, dst_bf16)?;
+        enc.set_bytes(4, &params)?;
+        enc.dispatch_threadgroups((grid_x, 1, 1), (256, 1, 1))?;
+        Ok(true)
+    }
+
+    /// Encodes QLoRA forward `Y[M, N] = beta * Y + alpha * X[M, K] @ dequant(W[N, K])^T` (+
+    /// optional fused `bias`), streaming into a reusable `dequant_scratch` buffer and invoking
+    /// `cuBLASLt` BF16 Tensor Core GEMM when `M >= 128` on SM80+ CUDA (`clade:DES-574`), or
+    /// falling back transparently to zero-materialization [`Self::qmm_nt_bf16`] (`TC128` / `qmv`).
+    ///
+    /// Returns `Ok(true)` if `bias` was already fused into the GEMM epilogue (so the caller need
+    /// not launch a separate bias-add kernel), or `Ok(false)` if the caller must still apply
+    /// `bias` when `bias.is_some()`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or GPU command encoding errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qmm_nt_bf16_with_scratch<'a, E: CommandList + KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        w: QuantView<'_, B>,
+        bias: Option<B::View<'a>>,
+        y: B::View<'_>,
+        dequant_scratch: Option<B::View<'_>>,
+        m: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<bool> {
+        validate_quant_view("qmm_nt_bf16_with_scratch", w)?;
+        if m == 0 {
+            return Ok(true);
+        }
+        let n = w.out_dim as usize;
+        let k = w.in_dim as usize;
+        let need_bytes = n.saturating_mul(k).saturating_mul(2);
+        if qlora_dequant_gemm_enabled()
+            && m >= 128
+            && n >= 8
+            && k >= 8
+            && n.is_multiple_of(8)
+            && k.is_multiple_of(8)
+            && let Some(scratch) = dequant_scratch
+            && scratch.len_bytes() >= need_bytes
+            && let Ok(w_bf16) = scratch.subslice(0, need_bytes)
+        {
+            let fuse_bias = if beta == 0.0 {
+                bias.map(B::reborrow)
+            } else {
+                None
+            };
+            let bias_fused = fuse_bias.is_some();
+            if self.qdequant_to_bf16(enc, w, B::reborrow(w_bf16))? {
+                enc.barrier()?;
+                if enc.try_encode_gemm(
+                    B::reborrow(x),
+                    w_bf16,
+                    fuse_bias,
+                    B::reborrow(y),
+                    GemmDescriptor {
+                        layout: GemmLayout::Nt,
+                        in_dtype: DType::BF16,
+                        out_dtype: DType::BF16,
+                        m,
+                        n,
+                        k,
+                        alpha,
+                        beta,
+                    },
+                )? {
+                    enc.barrier()?;
+                    return Ok(bias_fused);
+                }
+            }
+        }
+        self.qmm_nt_bf16(enc, x, w, y, m, alpha, beta)?;
+        Ok(false)
+    }
+
+    /// Encodes QLoRA backward `dX[M, K] = beta * dX + alpha * dY[M, N] @ dequant(W[N, K])`,
+    /// streaming into a reusable `dequant_scratch` buffer and invoking `cuBLASLt` BF16 Tensor
+    /// Core GEMM when `M >= 128` on SM80+ CUDA (`clade:DES-574`), or falling back transparently to
+    /// zero-materialization [`Self::qmm_nn_bf16`] (`TC128` / `qmv`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or GPU command encoding errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qmm_nn_bf16_with_scratch<E: CommandList + KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        dy: B::View<'_>,
+        w: QuantView<'_, B>,
+        dx: B::View<'_>,
+        dequant_scratch: Option<B::View<'_>>,
+        m: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        validate_quant_view("qmm_nn_bf16_with_scratch", w)?;
+        if m == 0 {
+            return Ok(());
+        }
+        let n = w.out_dim as usize;
+        let k = w.in_dim as usize;
+        let need_bytes = n.saturating_mul(k).saturating_mul(2);
+        if qlora_dequant_gemm_enabled()
+            && m >= 128
+            && n >= 8
+            && k >= 8
+            && n.is_multiple_of(8)
+            && k.is_multiple_of(8)
+            && let Some(scratch) = dequant_scratch
+            && scratch.len_bytes() >= need_bytes
+            && let Ok(w_bf16) = scratch.subslice(0, need_bytes)
+            && self.qdequant_to_bf16(enc, w, B::reborrow(w_bf16))?
+        {
+            enc.barrier()?;
+            if enc.try_encode_gemm(
+                B::reborrow(dy),
+                w_bf16,
+                None,
+                B::reborrow(dx),
+                GemmDescriptor {
+                    layout: GemmLayout::Nn,
+                    in_dtype: DType::BF16,
+                    out_dtype: DType::BF16,
+                    m,
+                    n: k,
+                    k: n,
+                    alpha,
+                    beta,
+                },
+            )? {
+                enc.barrier()?;
+                return Ok(());
+            }
+        }
+        self.qmm_nn_bf16(enc, dy, w, dx, m, alpha, beta)
+    }
+
     /// Encodes zero-materialization fused QLoRA forward:
     /// `Y[M, N] = beta * Y + alpha * X[M, K] @ dequant(W[N, K])^T` (`bits` in `{4, 8}`,
     /// `group_size` in `{32, 64, 128}`).
@@ -2850,6 +3049,54 @@ impl<B: Backend> SharedTrainOps<B> {
         Ok(())
     }
 
+    /// Attempts to encode fused `out[m, n] = beta * out + alpha * x[m, k] @ w[n, k]^T` directly
+    /// via `cuBLASLt` BF16 Tensor Cores (`clade:DES-574`), eliminating intermediate buffers and
+    /// separate `add_scaled_bf16` passes (e.g. LoRA forward `dst += scale * (u @ B^T)`).
+    ///
+    /// Returns `Ok(true)` when fused directly into `out`, or `Ok(false)` when the caller should
+    /// fall back to `bf16_gemm_nt` + `add_scaled_bf16` (CPU/Metal or unaligned/small shapes).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU command encoding errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bf16_gemm_nt_accum<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        w: B::View<'_>,
+        out: B::View<'_>,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        beta: f32,
+        is_cuda: bool,
+    ) -> Result<bool> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(true);
+        }
+        if !is_cuda {
+            return Ok(false);
+        }
+        enc.try_encode_gemm(
+            x,
+            w,
+            None,
+            out,
+            GemmDescriptor {
+                layout: GemmLayout::Nt,
+                in_dtype: DType::BF16,
+                out_dtype: DType::BF16,
+                m,
+                n,
+                k,
+                alpha,
+                beta,
+            },
+        )
+    }
+
     /// Encodes BF16 forward linear projection `Y[M, N] = X[M, K] @ W[N, K]^T (+ optional bias)`.
     ///
     /// Automatically dispatches `bf16_gemv` for single-token decode (`M == 1`) and NAX / Tensor
@@ -3549,6 +3796,19 @@ fn qlora_tc128_enabled() -> bool {
                 .map(str::trim),
             Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
         )
+    })
+}
+
+fn qlora_dequant_gemm_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let off = |key: &str| {
+            matches!(
+                std::env::var(key).ok().as_deref().map(str::trim),
+                Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
+            )
+        };
+        !off("TENSA_QLORA_DEQUANT_GEMM") && !off("TENSA_CUDA_CUBLASLT")
     })
 }
 

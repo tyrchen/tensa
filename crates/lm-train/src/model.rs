@@ -100,6 +100,12 @@ impl<B: Backend> std::fmt::Debug for LinearWeight<B> {
 }
 
 impl<B: Backend> LinearWeight<B> {
+    /// Returns whether this linear projection stores quantized (`Q4`/`Q8`) weights.
+    #[must_use]
+    pub const fn is_quant(&self) -> bool {
+        matches!(self, Self::Quant(_))
+    }
+
     /// GPU bytes occupied by this weight.
     #[must_use]
     pub fn memory_bytes(&self) -> usize {
@@ -142,6 +148,33 @@ impl<B: Backend> LinearWeight<B> {
         in_dim: usize,
         is_cuda: bool,
     ) -> Result<()> {
+        self.forward_with_scratch(
+            ops, batch, x, bias, dummy_bias, out, None, m, out_dim, in_dim, is_cuda,
+        )
+    }
+
+    /// Encodes forward projection `out[m, out_dim] = x[m, in_dim] @ W^T (+ bias)` with an
+    /// optional reusable BF16 dequantization scratch buffer (`clade:DES-574`) so SM80+ CUDA
+    /// Q4/Q8 QLoRA routes through streaming dequant -> `cuBLASLt` BF16 Tensor Cores for `m >= 128`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU encoding errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_scratch<'a>(
+        &self,
+        ops: &SharedTrainOps<B>,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        bias: Option<B::View<'a>>,
+        dummy_bias: B::View<'a>,
+        out: B::View<'_>,
+        dequant_scratch: Option<B::View<'_>>,
+        m: usize,
+        out_dim: usize,
+        in_dim: usize,
+        is_cuda: bool,
+    ) -> Result<()> {
         match self {
             Self::Bf16(w) => {
                 ops.bf16_gemm_nt(
@@ -158,8 +191,18 @@ impl<B: Backend> LinearWeight<B> {
                 )?;
             }
             Self::Quant(qw) => {
-                ops.qmm_nt_bf16(batch, x, qw.as_view(), B::reborrow(out), m, 1.0, 0.0)?;
-                if let Some(b) = bias {
+                let bias_fused = ops.qmm_nt_bf16_with_scratch(
+                    batch,
+                    x,
+                    qw.as_view(),
+                    bias.map(B::reborrow),
+                    B::reborrow(out),
+                    dequant_scratch,
+                    m,
+                    1.0,
+                    0.0,
+                )?;
+                if !bias_fused && let Some(b) = bias {
                     batch.barrier()?;
                     ops.bias_add_rows_bf16(batch, out, b, m, out_dim)?;
                 }
@@ -185,6 +228,28 @@ impl<B: Backend> LinearWeight<B> {
         in_dim: usize,
         beta: f32,
     ) -> Result<()> {
+        self.backward_dx_with_scratch(ops, batch, dy, dx, None, m, out_dim, in_dim, beta)
+    }
+
+    /// Encodes backward input gradient `dx[m, in_dim] = beta * dx + dy[m, out_dim] @ W` with an
+    /// optional reusable BF16 dequantization scratch buffer (`clade:DES-574`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU encoding errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn backward_dx_with_scratch(
+        &self,
+        ops: &SharedTrainOps<B>,
+        batch: &mut B::Batch,
+        dy: B::View<'_>,
+        dx: B::View<'_>,
+        dequant_scratch: Option<B::View<'_>>,
+        m: usize,
+        out_dim: usize,
+        in_dim: usize,
+        beta: f32,
+    ) -> Result<()> {
         match self {
             Self::Bf16(w) => {
                 ops.bf16_gemm_nn(
@@ -201,7 +266,16 @@ impl<B: Backend> LinearWeight<B> {
                 )?;
             }
             Self::Quant(qw) => {
-                ops.qmm_nn_bf16(batch, dy, qw.as_view(), dx, m, 1.0, beta)?;
+                ops.qmm_nn_bf16_with_scratch(
+                    batch,
+                    dy,
+                    qw.as_view(),
+                    dx,
+                    dequant_scratch,
+                    m,
+                    1.0,
+                    beta,
+                )?;
             }
         }
         Ok(())
@@ -295,6 +369,18 @@ impl<B: Backend> CausalDecoderLayer<B> {
             + self.gate_proj.memory_bytes()
             + self.up_proj.memory_bytes()
             + self.down_proj.memory_bytes()
+    }
+
+    /// Returns whether any projection in this decoder layer uses quantized (`Q4`/`Q8`) weights.
+    #[must_use]
+    pub const fn has_quant_weights(&self) -> bool {
+        self.q_proj.is_quant()
+            || self.k_proj.is_quant()
+            || self.v_proj.is_quant()
+            || self.o_proj.is_quant()
+            || self.gate_proj.is_quant()
+            || self.up_proj.is_quant()
+            || self.down_proj.is_quant()
     }
 }
 

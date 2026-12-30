@@ -11,7 +11,7 @@ use tensa_core::{Backend, CommandList, DeviceBuffer};
 use tensa_ops::SdpaFwdParams;
 
 use crate::{
-    error::Result,
+    error::{LmTrainError, Result},
     lora::{PackedSeq, RopeCache},
     model::{CausalDecoderLayer, CausalLmModel},
 };
@@ -60,6 +60,9 @@ pub(crate) struct DecoderLayerBuffers<'a, B: Backend> {
     pub down_out: &'a B::Buffer,
     /// Temporary `[S, D]` scratch for optional Gemma 2/3 `post_feedforward_layernorm` output.
     pub post_ffn_tmp: &'a B::Buffer,
+    /// Optional reusable BF16 weight scratch (`<= 192 MiB`) for SM80+ CUDA Q4/Q8 streaming
+    /// dequant -> `cuBLASLt` Tensor Core GEMM (`clade:DES-574`).
+    pub dequant_w_scratch: Option<&'a B::Buffer>,
 }
 
 /// Attention execution mode for one decoder layer forward pass.
@@ -75,7 +78,12 @@ pub(crate) enum LayerAttnMode<'a, B: Backend> {
     },
 }
 
-/// Encodes `dst[m, out] += scale * (x[m, in] @ A^T @ B^T)` using BF16 GEMM + `add_scaled_bf16`.
+/// Encodes `dst[m, out] += scale * (x[m, in] @ A^T @ B^T)`.
+///
+/// On SM80+ CUDA, fuses the second projection directly into `dst` via `cuBLASLt`
+/// `alpha = scale, beta = 1.0` (`clade:DES-574`), eliminating the intermediate `lora_delta` write
+/// and separate `add_scaled_bf16` pass. Falls back to `lora_delta + add_scaled_bf16` on Metal/CPU
+/// or unaligned/single-token shapes.
 fn encode_lora_proj_add<B: Backend>(
     model: &CausalLmModel<B>,
     batch: &mut B::Batch,
@@ -101,6 +109,32 @@ fn encode_lora_proj_add<B: Backend>(
         is_cuda,
     )?;
     batch.barrier()?;
+    if ops.bf16_gemm_nt_accum(
+        batch,
+        la.lora_u.view(),
+        proj.b_bf16.view(),
+        B::reborrow(dst),
+        m,
+        proj.out_dim,
+        proj.rank,
+        la.scale,
+        1.0,
+        is_cuda,
+    )? {
+        batch.barrier()?;
+        return Ok(());
+    }
+    let need_delta_bytes = m.saturating_mul(proj.out_dim).saturating_mul(2);
+    if la.lora_delta.len_bytes() < need_delta_bytes {
+        return Err(LmTrainError::Config(format!(
+            "LoRA fallback scratch `lora_delta` too small: have {} bytes, need {} bytes (m={m}, \
+             out_dim={}, rank={})",
+            la.lora_delta.len_bytes(),
+            need_delta_bytes,
+            proj.out_dim,
+            proj.rank
+        )));
+    }
     ops.bf16_gemm_nt(
         batch,
         la.lora_u.view(),
@@ -158,6 +192,7 @@ pub(crate) fn encode_decoder_layer_forward<B: Backend>(
     let inter = cfg.intermediate_size;
     let is_cuda = model.is_cuda;
     let dummy = model.dummy_bias.view();
+    let dq_scratch = bufs.dequant_w_scratch.map(DeviceBuffer::view);
 
     // 1. Pre-attention RMSNorm
     ops.rmsnorm_bf16(
@@ -172,37 +207,40 @@ pub(crate) fn encode_decoder_layer_forward<B: Backend>(
     batch.barrier()?;
 
     // 2. Q / K / V projections + optional LoRA
-    layer.q_proj.forward(
+    layer.q_proj.forward_with_scratch(
         ops,
         batch,
         bufs.x_norm.view(),
         layer.q_bias.as_ref().map(DeviceBuffer::view),
         B::reborrow(dummy),
         bufs.q_raw.view(),
+        dq_scratch.map(B::reborrow),
         s,
         q_dim,
         d,
         is_cuda,
     )?;
-    layer.k_proj.forward(
+    layer.k_proj.forward_with_scratch(
         ops,
         batch,
         bufs.x_norm.view(),
         layer.k_bias.as_ref().map(DeviceBuffer::view),
         B::reborrow(dummy),
         bufs.k_raw.view(),
+        dq_scratch.map(B::reborrow),
         s,
         kv_dim,
         d,
         is_cuda,
     )?;
-    layer.v_proj.forward(
+    layer.v_proj.forward_with_scratch(
         ops,
         batch,
         bufs.x_norm.view(),
         layer.v_bias.as_ref().map(DeviceBuffer::view),
         B::reborrow(dummy),
         bufs.v.view(),
+        dq_scratch.map(B::reborrow),
         s,
         kv_dim,
         d,
@@ -378,13 +416,14 @@ pub(crate) fn encode_decoder_layer_forward<B: Backend>(
     }
 
     // 6. O-proj + optional LoRA + optional post-attention RMSNorm (Gemma 2/3) + residual add
-    layer.o_proj.forward(
+    layer.o_proj.forward_with_scratch(
         ops,
         batch,
         bufs.attn_out.view(),
         None,
         B::reborrow(dummy),
         bufs.o_out.view(),
+        dq_scratch.map(B::reborrow),
         s,
         d,
         q_dim,
@@ -435,25 +474,27 @@ pub(crate) fn encode_decoder_layer_forward<B: Backend>(
     batch.barrier()?;
 
     // 8. Gate + Up projections + optional LoRA + SwiGLU / GeGLU
-    layer.gate_proj.forward(
+    layer.gate_proj.forward_with_scratch(
         ops,
         batch,
         bufs.mlp_norm.view(),
         None,
         B::reborrow(dummy),
         bufs.gate.view(),
+        dq_scratch.map(B::reborrow),
         s,
         inter,
         d,
         is_cuda,
     )?;
-    layer.up_proj.forward(
+    layer.up_proj.forward_with_scratch(
         ops,
         batch,
         bufs.mlp_norm.view(),
         None,
         B::reborrow(dummy),
         bufs.up.view(),
+        dq_scratch.map(B::reborrow),
         s,
         inter,
         d,
@@ -497,13 +538,14 @@ pub(crate) fn encode_decoder_layer_forward<B: Backend>(
 
     // 9. Down projection + optional LoRA + optional post-FFN RMSNorm (Gemma 2/3) + residual add
     if h_out.is_some() || layer.post_feedforward_layernorm.is_some() {
-        layer.down_proj.forward(
+        layer.down_proj.forward_with_scratch(
             ops,
             batch,
             bufs.mlp_act.view(),
             None,
             dummy,
             bufs.down_out.view(),
+            dq_scratch,
             s,
             d,
             inter,

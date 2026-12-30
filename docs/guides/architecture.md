@@ -27,8 +27,10 @@ tensa/
 │   ├── metal-build/   # Build-time Metal 3.2 + Metal 4.0 NAX metallib compiler
 │   ├── cuda/          # NVIDIA CUDA backend (cudarc driver API, NVRTC JIT, stream-ordered MemPool, GraphCache)
 │   ├── ops/           # Shared BF16/FP32/Q8/Q4 inference + training kernels (Apple CCE, QLoRA, SDPA bwd, 8-bit AdamW)
-│   ├── lm-train/      # Zero-PyTorch dense Causal LM trainer (SFT, DPO, GRPO, Planner, Model Router, Context Cartridge)
-│   ├── runtime/         # On-demand ModelManager (singleflight load, TTL/LRU eviction, leases, Jobs, Artifacts)
+│   ├── lm-train/      # Zero-PyTorch dense Causal LM trainer (SFT, DPO, GRPO + py: verifiers, Planner, Model Router, Context Cartridge)
+│   ├── pocketpy-sys/  # Minimal isolated FFI crate bundling MIT PocketPy v2.2.1 C11 engine (hardened sandbox, heap budget, timeout)
+│   ├── script/        # Zero-compile Python 3 training & scripting runtime (`tensa run`, `tensa.Module`, AMP, checkpoint, StepRunner, stubs)
+│   ├── runtime/       # On-demand ModelManager (singleflight load, TTL/LRU eviction, leases, Jobs, Artifacts)
 │   ├── server/          # Zero-model pure-host kernel (TensaHost, ModelAdapter, CapabilityPlugin, kit, StudioPanelDescriptor)
 │   ├── server-builtins/ # Publishable opt-in (default = []) built-in adapters & discovery detectors for all model families + /v1/train/sessions/*
 │   ├── studio/          # Publishable embeddable Tensa Studio static asset router (tensa-studio)
@@ -113,12 +115,12 @@ Each model family is consolidated into a single `tensa-*` crate (preserving only
 
 ### Published Crates & Topological Publish Order
 
-Read each row left to right, then top to bottom. The [Makefile](../../Makefile) publishes all **46 public `tensa` crates** (core platform, pure-host `tensa-server`, embeddable `tensa-studio`, consolidated `tensa-*` model family crates, and opt-in `tensa-server-builtins`) to crates.io in strict topological order. The remaining workspace-only crates (`tensa-cli`, `tensa-conformance`, `qwen4-rs-conformance`, `qwen4-rs-reference`) are marked `publish = false`.
+Read each row left to right, then top to bottom. The [Makefile](../../Makefile) publishes all **48 public `tensa` crates** (core platform, embedded PocketPy scripting runtime, pure-host `tensa-server`, embeddable `tensa-studio`, consolidated `tensa-*` model family crates, and opt-in `tensa-server-builtins`) to crates.io in strict topological order. The remaining workspace-only crates (`tensa-cli`, `tensa-conformance`, `qwen4-rs-conformance`, `qwen4-rs-reference`) are marked `publish = false`.
 
 | Tier | Crates in publish order |
 | --- | --- |
-| Foundation | `tensa-core`, `tensa-hub`, `tensa-metal-build`, `tensa-cpu`, `tensa-cuda`, `tensa-metal`, `tensa-guidance`, `tensa-runtime`, `tensa-ops` |
-| Tensor, training, facade, host & Studio | `tensa-tensor`, `tensa-data`, `tensa-autograd`, `tensa-nn`, `tensa-graph`, `tensa-optim`, `tensa-dist`, `tensa-import`, `tensa-audio-train`, `tensa-vision-train`, `tensa-lm-train`, `tensa`, `tensa-server`, `tensa-studio` |
+| Foundation | `tensa-core`, `tensa-hub`, `tensa-metal-build`, `tensa-cpu`, `tensa-cuda`, `tensa-metal`, `tensa-guidance`, `tensa-runtime`, `tensa-ops`, `tensa-pocketpy-sys` |
+| Tensor, training, scripting, facade, host & Studio | `tensa-tensor`, `tensa-data`, `tensa-autograd`, `tensa-nn`, `tensa-graph`, `tensa-optim`, `tensa-dist`, `tensa-import`, `tensa-audio-train`, `tensa-vision-train`, `tensa-lm-train`, `tensa-script`, `tensa`, `tensa-server`, `tensa-studio` |
 | Shared model backbones & FFI | `tensa-qwen3`, `tensa-qwen3-asr`, `tensa-qwen4-backend`, `tensa-gemma4-backbone`, `tensa-voxcpm-au-timepitch` |
 | Model family engines | `tensa-qwen4`, `tensa-gemma4`, `tensa-inkling2`, `tensa-nemotron`, `tensa-strands-decider`, `tensa-embedding-gemma2`, `tensa-fish-realtime`, `tensa-cohere-asr`, `tensa-voxcpm`, `tensa-index-tts`, `tensa-cosyvoice3`, `tensa-f5-tts`, `tensa-ace-music`, `tensa-ltx`, `tensa-wan`, `tensa-flux-schnell`, `tensa-unlimited-svg` |
 | Opt-in built-in adapters | `tensa-server-builtins` (`default = []`) |
