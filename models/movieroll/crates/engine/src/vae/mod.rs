@@ -4,6 +4,8 @@
 #[cfg(any(target_os = "macos", feature = "cuda"))]
 pub mod causal_3d;
 pub mod tcache;
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+mod weights;
 
 use std::path::Path;
 

@@ -1778,3 +1778,16 @@ kernel void mr_add_row_bias_bf16(
     uint col = gid % dim;
     out[gid] = mr_f32_to_bf16(mr_bf16_to_f32(x[gid]) + mr_bf16_to_f32(row_bias[col]));
 }
+
+/// On-device BF16 `[-1, 1]` -> RGB24 `u8 [0, 255]` conversion.
+kernel void mr_bf16_to_rgb24_u8(
+    device const bf16_t* src [[buffer(0)]],
+    device uchar* dst [[buffer(1)]],
+    constant uint& total [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= total) return;
+    float v = clamp(mr_bf16_to_f32(src[gid]), -1.0f, 1.0f);
+    int u = int(rint((v * 0.5f + 0.5f) * 255.0f));
+    dst[gid] = uchar(clamp(u, 0, 255));
+}

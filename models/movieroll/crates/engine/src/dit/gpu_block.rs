@@ -74,8 +74,6 @@ pub(crate) struct DitStepScratch {
     pub(crate) txt_normed: SharedBuffer,
     pub(crate) txt_qkv: SharedBuffer,
     pub(crate) tq: SharedBuffer,
-    pub(crate) tk: SharedBuffer,
-    pub(crate) tv: SharedBuffer,
     pub(crate) k_all: SharedBuffer,
     pub(crate) v_all: SharedBuffer,
     pub(crate) img_attn_out: SharedBuffer,
@@ -150,8 +148,6 @@ impl DitStepScratch {
                 txt_normed: gpu.alloc_buffer(txt_cap)?,
                 txt_qkv: gpu.alloc_buffer(txt_qkv_cap)?,
                 tq: gpu.alloc_buffer(txt_cap)?,
-                tk: gpu.alloc_buffer(txt_cap)?,
-                tv: gpu.alloc_buffer(txt_cap)?,
                 k_all: gpu.alloc_buffer(kv_cap)?,
                 v_all: gpu.alloc_buffer(kv_cap)?,
                 img_attn_out: gpu.alloc_buffer(img_cap)?,
@@ -270,23 +266,54 @@ impl StreamWeights {
             tpf,
             mod_stride,
         )?;
-        gpu.adaln_modulate_strided_bf16(
+        #[cfg(feature = "cuda")]
+        let fused_fc1 = gpu.try_adaln_linear_int8_w8a8_cuda(
             batch,
             scratch_mid,
             sh_mlp,
             sc_mlp,
-            scratch_norm,
+            &self.fc1,
+            scratch_mlp,
             tokens,
             hidden,
             tpf,
             1e-6,
             mod_stride,
         )?;
-        self.fc1
-            .forward(gpu, batch, scratch_norm, scratch_mlp, tokens)?;
-        gpu.gelu_tanh_bf16(batch, scratch_mlp, scratch_mlp, tokens * mlp_hidden)?;
-        self.fc2
-            .forward(gpu, batch, scratch_mlp, scratch_proj, tokens)?;
+        #[cfg(not(feature = "cuda"))]
+        let fused_fc1 = false;
+        if !fused_fc1 {
+            gpu.adaln_modulate_strided_bf16(
+                batch,
+                scratch_mid,
+                sh_mlp,
+                sc_mlp,
+                scratch_norm,
+                tokens,
+                hidden,
+                tpf,
+                1e-6,
+                mod_stride,
+            )?;
+            self.fc1
+                .forward(gpu, batch, scratch_norm, scratch_mlp, tokens)?;
+        }
+
+        #[cfg(feature = "cuda")]
+        let fused_fc2 = gpu.try_gelu_linear_int8_w8a8_cuda(
+            batch,
+            scratch_mlp,
+            &self.fc2,
+            scratch_proj,
+            tokens,
+        )?;
+        #[cfg(not(feature = "cuda"))]
+        let fused_fc2 = false;
+        if !fused_fc2 {
+            gpu.gelu_tanh_bf16(batch, scratch_mlp, scratch_mlp, tokens * mlp_hidden)?;
+            self.fc2
+                .forward(gpu, batch, scratch_mlp, scratch_proj, tokens)?;
+        }
         gpu.gate_residual_strided_bf16(
             batch,
             scratch_mid,
@@ -383,12 +410,8 @@ impl GpuDoubleBlock {
 
         let img_normed = BufferSlice::whole(&s.img_normed).subslice(0, img_bytes)?;
         let iq = BufferSlice::whole(&s.iq).subslice(0, img_bytes)?;
-        let ik = BufferSlice::whole(&s.ik).subslice(0, img_bytes)?;
-        let iv = BufferSlice::whole(&s.iv).subslice(0, img_bytes)?;
         let txt_normed = BufferSlice::whole(&s.txt_normed).subslice(0, txt_bytes)?;
         let tq = BufferSlice::whole(&s.tq).subslice(0, txt_bytes)?;
-        let tk = BufferSlice::whole(&s.tk).subslice(0, txt_bytes)?;
-        let tv = BufferSlice::whole(&s.tv).subslice(0, txt_bytes)?;
         let k_all = BufferSlice::whole(&s.k_all).subslice(0, kv_bytes)?;
         let v_all = BufferSlice::whole(&s.v_all).subslice(0, kv_bytes)?;
         let img_attn_out = BufferSlice::whole(&s.img_attn_out).subslice(0, img_bytes)?;
@@ -409,36 +432,18 @@ impl GpuDoubleBlock {
 
         let img_qkv = BufferSlice::whole(&s.img_qkv).subslice(0, img_bytes * 3)?;
         let txt_qkv = BufferSlice::whole(&s.txt_qkv).subslice(0, txt_bytes * 3)?;
+        let _ = copy_history_kv(gpu, batch, history, &s.k_all, &s.v_all, h)?;
+        let img_k_dst = BufferSlice::whole(&s.k_all).subslice(past_tokens * h * 2, img_bytes)?;
+        let img_v_dst = BufferSlice::whole(&s.v_all).subslice(past_tokens * h * 2, img_bytes)?;
+        let txt_k_dst = BufferSlice::whole(&s.k_all).subslice(total_img_kv * h * 2, txt_bytes)?;
+        let txt_v_dst = BufferSlice::whole(&s.v_all).subslice(total_img_kv * h * 2, txt_bytes)?;
         self.encode_qkv(
-            gpu, batch, &self.img, img_in, &s.im, img_frames, img_normed, img_qkv, iq, ik, iv,
-            img_tokens, tpf,
+            gpu, batch, &self.img, img_in, &s.im, img_frames, img_normed, img_qkv, iq, img_k_dst,
+            img_v_dst, img_tokens, tpf,
         )?;
         self.encode_qkv(
-            gpu, batch, &self.txt, txt_in, &s.tm, 1, txt_normed, txt_qkv, tq, tk, tv, txt_tokens,
-            txt_tokens,
-        )?;
-
-        let mut cursor = copy_history_kv(gpu, batch, history, &s.k_all, &s.v_all, h)?;
-        copy_kv_pair_slices(
-            gpu,
-            batch,
-            ik,
-            iv,
-            &s.k_all,
-            &s.v_all,
-            cursor,
-            img_tokens * h,
-        )?;
-        cursor += img_tokens * h;
-        copy_kv_pair_slices(
-            gpu,
-            batch,
-            tk,
-            tv,
-            &s.k_all,
-            &s.v_all,
-            cursor,
-            txt_tokens * h,
+            gpu, batch, &self.txt, txt_in, &s.tm, 1, txt_normed, txt_qkv, tq, txt_k_dst, txt_v_dst,
+            txt_tokens, txt_tokens,
         )?;
 
         gpu.rope_3d_bf16(
@@ -810,19 +815,37 @@ impl GpuDoubleBlock {
         let h = self.hidden_size;
         let sh_msa = m.slot_slice(0, frames, h)?;
         let sc_msa = m.slot_slice(1, frames, h)?;
-        gpu.adaln_modulate_strided_bf16(
+        #[cfg(feature = "cuda")]
+        let fused_qkv = gpu.try_adaln_linear_int8_w8a8_cuda(
             batch,
             x,
             sh_msa,
             sc_msa,
-            normed,
+            &sw.qkv,
+            qkv_tmp,
             tokens,
             h,
             tpf,
             1e-6,
             6 * h,
         )?;
-        sw.qkv.forward(gpu, batch, normed, qkv_tmp, tokens)?;
+        #[cfg(not(feature = "cuda"))]
+        let fused_qkv = false;
+        if !fused_qkv {
+            gpu.adaln_modulate_strided_bf16(
+                batch,
+                x,
+                sh_msa,
+                sc_msa,
+                normed,
+                tokens,
+                h,
+                tpf,
+                1e-6,
+                6 * h,
+            )?;
+            sw.qkv.forward(gpu, batch, normed, qkv_tmp, tokens)?;
+        }
         gpu.split_qkv_qk_norm_bf16(
             batch,
             qkv_tmp,

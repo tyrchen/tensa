@@ -112,8 +112,15 @@ pub struct MovieRollGpu {
     pub(crate) copy_vec8_bf16: ActiveKernel,
     pub(crate) vae_repeat_add_bf16: ActiveKernel,
     pub(crate) vae_upsample_dcae_bf16: ActiveKernel,
+    #[cfg(feature = "cuda")]
+    pub(crate) vae_upsample_dcae_vec8_bf16: ActiveKernel,
     pub(crate) vae_downsample_2d_shortcut_bf16: ActiveKernel,
     pub(crate) vae_causal_attn_bf16: ActiveKernel,
+    pub(crate) bf16_to_rgb24_u8: ActiveKernel,
+    #[cfg(feature = "cuda")]
+    pub(crate) adaln_modulate_quantize_i8: ActiveKernel,
+    #[cfg(feature = "cuda")]
+    pub(crate) gelu_tanh_quantize_i8: ActiveKernel,
     /// Reusable BF16 scratch buffer for streaming rowwise INT8 -> BF16 fallback dequantization on
     /// CUDA GPUs below SM75 or when cuBLASLt is disabled (macOS Metal uses fused on-the-fly INT8).
     #[cfg(feature = "cuda")]
@@ -223,8 +230,15 @@ impl MovieRollGpu {
         let copy_vec8_bf16 = rt.pipeline("mr_copy_vec8_bf16")?;
         let vae_repeat_add_bf16 = rt.pipeline("mr_vae_repeat_add_bf16")?;
         let vae_upsample_dcae_bf16 = rt.pipeline("mr_vae_upsample_dcae_bf16")?;
+        #[cfg(feature = "cuda")]
+        let vae_upsample_dcae_vec8_bf16 = rt.pipeline("mr_vae_upsample_dcae_vec8_bf16")?;
         let vae_downsample_2d_shortcut_bf16 = rt.pipeline("mr_vae_downsample_2d_shortcut_bf16")?;
         let vae_causal_attn_bf16 = rt.pipeline("mr_vae_causal_attn_bf16")?;
+        let bf16_to_rgb24_u8 = rt.pipeline("mr_bf16_to_rgb24_u8")?;
+        #[cfg(feature = "cuda")]
+        let adaln_modulate_quantize_i8 = rt.pipeline("mr_adaln_modulate_quantize_i8")?;
+        #[cfg(feature = "cuda")]
+        let gelu_tanh_quantize_i8 = rt.pipeline("mr_gelu_tanh_quantize_i8")?;
 
         Ok(Self {
             rt,
@@ -291,8 +305,15 @@ impl MovieRollGpu {
             copy_vec8_bf16,
             vae_repeat_add_bf16,
             vae_upsample_dcae_bf16,
+            #[cfg(feature = "cuda")]
+            vae_upsample_dcae_vec8_bf16,
             vae_downsample_2d_shortcut_bf16,
             vae_causal_attn_bf16,
+            bf16_to_rgb24_u8,
+            #[cfg(feature = "cuda")]
+            adaln_modulate_quantize_i8,
+            #[cfg(feature = "cuda")]
+            gelu_tanh_quantize_i8,
             #[cfg(feature = "cuda")]
             dequant_scratch: Mutex::new(None),
             #[cfg(feature = "cuda")]
@@ -409,6 +430,19 @@ impl MovieRollGpu {
             .iter()
             .map(|&c| bf16::from_le_bytes(c).to_f32())
             .collect())
+    }
+
+    /// Reads `count` raw bytes from `buf` starting at offset 0 back to host `Vec<u8>`.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError::Backend`] on device readback failure.
+    pub fn read_u8(&self, buf: &SharedBuffer, count: usize) -> Result<Vec<u8>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut raw = vec![0u8; count];
+        self.rt.read_device_bytes_at(buf, 0, &mut raw)?;
+        Ok(raw)
     }
 
     /// Reads `count` BF16 elements from `buf` back to host `Vec<f32>`.

@@ -2073,3 +2073,279 @@ TENSA_KERNEL_BOUNDS(256, 4) mr_add_row_bias_bf16(
     const uint col = gid % dim;
     out[gid] = f32_to_bf16(bf16_to_f32(__ldg(x + gid)) + bf16_to_f32(__ldg(row_bias + col)));
 }
+
+// ============================================================================
+// 7. Ultra-Fused CUDA Kernels: AdaLN+Quant, GELU+Quant, UpsampleVec8, RGB24
+// ============================================================================
+
+// Single-pass 128-bit register-cached AdaLN + dynamic rowwise INT8 activation quantization
+// (`x[rows, dim] -> (out_i8, out_scales)`). Eliminates intermediate BF16 `normed` HBM traffic.
+// Grid: `(rows, 1, 1)`, Block: `(256, 1, 1)`. Requires `dim <= 2048`, `dim % 8 == 0`, 16B-aligned.
+TENSA_KERNEL_BOUNDS(256, 4) mr_adaln_modulate_quantize_i8(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ x,
+    const bf16_t* __restrict__ shift,
+    const bf16_t* __restrict__ scale,
+    signed char* __restrict__ out_i8,
+    float* __restrict__ out_scales,
+    uint dim,
+    uint tpf,
+    float eps,
+    uint mod_stride
+) {
+    __shared__ float s_sum[8];
+    __shared__ float s_sq[8];
+    const uint row = threadgroup_position_in_grid().x;
+    const uint tid = threadIdx.x;
+    const uint warp = tid >> 5;
+    const uint lane = tid & 31u;
+    const ulong base = static_cast<ulong>(row) * dim;
+    const ulong fbase = static_cast<ulong>(row / tpf) * mod_stride;
+    const uint d8 = dim >> 3;
+
+    float xv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float lsum = 0.0f;
+    float lsq = 0.0f;
+    if (tid < d8) {
+        mr_unpack_bf16x8(__ldg(reinterpret_cast<const uint4*>(x + base) + tid), xv);
+        lsum = ((xv[0] + xv[1]) + (xv[2] + xv[3])) + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
+        lsq = fmaf(xv[0], xv[0], fmaf(xv[1], xv[1], fmaf(xv[2], xv[2], fmaf(xv[3], xv[3],
+              fmaf(xv[4], xv[4], fmaf(xv[5], xv[5], fmaf(xv[6], xv[6], xv[7] * xv[7])))))));
+    }
+    lsum = simd_sum(lsum);
+    lsq = simd_sum(lsq);
+    if (lane == 0u) {
+        s_sum[warp] = lsum;
+        s_sq[warp] = lsq;
+    }
+    __syncthreads();
+    if (warp == 0u) {
+        const float m_tot = simd_sum((lane < 8u) ? s_sum[lane] : 0.0f);
+        const float sq_tot = simd_sum((lane < 8u) ? s_sq[lane] : 0.0f);
+        if (lane == 0u) {
+            const float inv_d = 1.0f / static_cast<float>(dim);
+            const float mean = m_tot * inv_d;
+            const float var = fmaxf(sq_tot * inv_d - mean * mean, 0.0f);
+            s_sum[0] = mean;
+            s_sq[0] = rsqrtf(var + eps);
+        }
+    }
+    __syncthreads();
+
+    float yv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float lmax = 0.0f;
+    if (tid < d8) {
+        const float mean = s_sum[0];
+        const float inv_std = s_sq[0];
+        float sc[8];
+        float sh[8];
+        mr_unpack_bf16x8(__ldg(reinterpret_cast<const uint4*>(scale + fbase) + tid), sc);
+        mr_unpack_bf16x8(__ldg(reinterpret_cast<const uint4*>(shift + fbase) + tid), sh);
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            const float v = fmaf((xv[i] - mean) * inv_std, 1.0f + sc[i], sh[i]);
+            yv[i] = v;
+            lmax = fmaxf(lmax, fabsf(v));
+        }
+    }
+    lmax = simd_max_f32(lmax);
+    if (lane == 0u) s_sum[warp] = lmax;
+    __syncthreads();
+    if (warp == 0u) {
+        const float m = simd_max_f32((lane < 8u) ? s_sum[lane] : 0.0f);
+        if (lane == 0u) {
+            const float qsc = (m <= 1e-12f) ? 0.0f : (m * (1.0f / 127.0f));
+            s_sum[0] = qsc;
+            out_scales[row] = qsc;
+        }
+    }
+    __syncthreads();
+    if (tid < d8) {
+        const float qsc = s_sum[0];
+        const float inv = (qsc > 0.0f) ? (1.0f / qsc) : 0.0f;
+        reinterpret_cast<uint2*>(out_i8 + base)[tid] = mr_pack_i8x8(yv, inv);
+    }
+}
+
+// Single-pass 128-bit register-cached `gelu_tanh(x) -> (out_i8, out_scales)` for MLP `fc2`
+// (`cols <= 8192`, `cols % 8 == 0`, 16B-aligned). Reads `img_mlp` ONCE, computes `tanhf` ONCE,
+// and eliminates ~25.7 GB/step of BF16 `gelu(img_mlp)` HBM traffic across 54 layers.
+TENSA_KERNEL_BOUNDS(256, 2) mr_gelu_tanh_quantize_i8(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ x,
+    signed char* __restrict__ out_i8,
+    float* __restrict__ out_scales,
+    uint cols
+) {
+    __shared__ float s_max[8];
+    const uint row = threadgroup_position_in_grid().x;
+    const uint tid = threadIdx.x;
+    const uint warp = tid >> 5;
+    const uint lane = tid & 31u;
+    const ulong base = static_cast<ulong>(row) * cols;
+    const uint c8 = cols >> 3;
+    const uint4* src4 = reinterpret_cast<const uint4*>(x + base);
+    uint2* dst2 = reinterpret_cast<uint2*>(out_i8 + base);
+
+    if (c8 <= 1024u) {
+        float gv[4][8];
+        float lmax = 0.0f;
+#pragma unroll
+        for (uint it = 0u; it < 4u; ++it) {
+            const uint i = tid + it * 256u;
+            if (i < c8) {
+                float xv[8];
+                mr_unpack_bf16x8(__ldg(src4 + i), xv);
+#pragma unroll
+                for (uint j = 0u; j < 8u; ++j) {
+                    const float g = mr_gelu_tanh_f32(xv[j]);
+                    gv[it][j] = g;
+                    lmax = fmaxf(lmax, fabsf(g));
+                }
+            }
+        }
+        lmax = simd_max_f32(lmax);
+        if (lane == 0u) s_max[warp] = lmax;
+        __syncthreads();
+        if (warp == 0u) {
+            const float m = simd_max_f32((lane < 8u) ? s_max[lane] : 0.0f);
+            if (lane == 0u) {
+                const float qsc = (m <= 1e-12f) ? 0.0f : (m * (1.0f / 127.0f));
+                s_max[0] = qsc;
+                out_scales[row] = qsc;
+            }
+        }
+        __syncthreads();
+        const float qsc = s_max[0];
+        const float inv = (qsc > 0.0f) ? (1.0f / qsc) : 0.0f;
+#pragma unroll
+        for (uint it = 0u; it < 4u; ++it) {
+            const uint i = tid + it * 256u;
+            if (i < c8) {
+                dst2[i] = mr_pack_i8x8(gv[it], inv);
+            }
+        }
+        return;
+    }
+
+    float lmax = 0.0f;
+    for (uint i = tid; i < c8; i += 256u) {
+        float xv[8];
+        mr_unpack_bf16x8(__ldg(src4 + i), xv);
+#pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            lmax = fmaxf(lmax, fabsf(mr_gelu_tanh_f32(xv[j])));
+        }
+    }
+    lmax = simd_max_f32(lmax);
+    if (lane == 0u) s_max[warp] = lmax;
+    __syncthreads();
+    if (warp == 0u) {
+        const float m = simd_max_f32((lane < 8u) ? s_max[lane] : 0.0f);
+        if (lane == 0u) {
+            const float qsc = (m <= 1e-12f) ? 0.0f : (m * (1.0f / 127.0f));
+            s_max[0] = qsc;
+            out_scales[row] = qsc;
+        }
+    }
+    __syncthreads();
+    const float qsc = s_max[0];
+    const float inv = (qsc > 0.0f) ? (1.0f / qsc) : 0.0f;
+    for (uint i = tid; i < c8; i += 256u) {
+        float xv[8];
+        mr_unpack_bf16x8(__ldg(src4 + i), xv);
+#pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            xv[j] = mr_gelu_tanh_f32(xv[j]);
+        }
+        dst2[i] = mr_pack_i8x8(xv, inv);
+    }
+}
+
+// 128-bit `uint4` vectorized UpsampleDCAE unshuffle + shortcut (`c_out % 8 == 0`, 16B-aligned).
+TENSA_KERNEL_BOUNDS(256, 4) mr_vae_upsample_dcae_vec8_bf16(
+    TENSA_GRID_PARAM,
+    const uint4* __restrict__ conv_out,
+    const bf16_t* __restrict__ x_in,
+    uint4* __restrict__ out,
+    uint t_in,
+    uint h_in,
+    uint w_in,
+    uint c_in,
+    uint c_out,
+    uint ft,
+    uint drop_first,
+    uint add_shortcut
+) {
+    const uint c_out8 = c_out >> 3;
+    const uint t_out = t_in * ft - drop_first;
+    const uint h_out = h_in * 2u;
+    const uint w_out = w_in * 2u;
+    const ulong total8 = static_cast<ulong>(t_out) * h_out * w_out * c_out8;
+    const ulong gid = static_cast<ulong>(thread_position_in_grid().x);
+    if (gid >= total8) return;
+
+    const uint oc8 = static_cast<uint>(gid % c_out8);
+    ulong rem = gid / c_out8;
+    const uint ow = static_cast<uint>(rem % w_out);
+    rem /= w_out;
+    const uint oh = static_cast<uint>(rem % h_out);
+    const uint ot = static_cast<uint>(rem / h_out);
+
+    uint it;
+    uint pt;
+    const bool first_frame_special = (drop_first != 0u) && (ot == 0u);
+    if (first_frame_special) {
+        it = 0u;
+        pt = 0u;
+    } else {
+        const uint raw_t = ot + drop_first;
+        it = raw_t / ft;
+        pt = raw_t % ft;
+    }
+    const uint ih = oh >> 1;
+    const uint ph = oh & 1u;
+    const uint iw = ow >> 1;
+    const uint pw = ow & 1u;
+
+    const uint conv_ch8 = c_out8 * ft * 4u;
+    const uint sub_idx = (pt * 2u + ph) * 2u + pw;
+    const uint flat_c8 = sub_idx * c_out8 + oc8;
+    const ulong in_pos = (static_cast<ulong>(it) * h_in + ih) * w_in + iw;
+    const uint4 cv_raw = __ldg(conv_out + in_pos * conv_ch8 + flat_c8);
+    if (add_shortcut == 0u) {
+        out[gid] = cv_raw;
+        return;
+    }
+
+    float cv[8];
+    mr_unpack_bf16x8(cv_raw, cv);
+    const uint eff_ft = first_frame_special ? 1u : ft;
+    const uint factor = eff_ft * 4u;
+    const uint sub_c = (c_in >= factor) ? (c_in / factor) : 1u;
+    const uint rep = (c_out >= sub_c) ? (c_out / sub_c) : 1u;
+    const uint oc0 = oc8 << 3;
+    const bf16_t* x_row = x_in + in_pos * c_in;
+#pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+        uint src_c = sub_idx * sub_c + ((oc0 + j) / rep);
+        if (src_c >= c_in) src_c = c_in - 1u;
+        cv[j] += bf16_to_f32(__ldg(x_row + src_c));
+    }
+    out[gid] = mr_pack_bf16x8_f32(cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7]);
+}
+
+// On-device BF16 `[-1, 1]` -> RGB24 `u8 [0, 255]` conversion (eliminates 40 MB D2H + 20M CPU loop).
+TENSA_KERNEL_BOUNDS(256, 4) mr_bf16_to_rgb24_u8(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ src,
+    uchar* __restrict__ dst,
+    uint total
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= total) return;
+    float v = bf16_to_f32(__ldg(src + gid));
+    v = fminf(fmaxf(v, -1.0f), 1.0f);
+    const int u = static_cast<int>(rintf((v * 0.5f + 0.5f) * 255.0f));
+    dst[gid] = static_cast<uchar>(u < 0 ? 0 : (u > 255 ? 255 : u));
+}

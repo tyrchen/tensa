@@ -137,6 +137,9 @@ pub struct DecoderStreamState {
     /// multi-GB PCIe D2H/H2D round-trips and CPU-GPU syncs across streaming chunks.
     #[cfg(any(target_os = "macos", feature = "cuda"))]
     pub(crate) gpu_conv_caches: Vec<Option<(Arc<SharedBuffer>, usize)>>,
+    /// GPU-resident BF16 bottleneck attention K/V cache `(k_buf, v_buf, num_frames)`.
+    #[cfg(any(target_os = "macos", feature = "cuda"))]
+    pub(crate) gpu_attn_cache: Option<(Arc<SharedBuffer>, Arc<SharedBuffer>, usize)>,
     /// Bottleneck attention K/V cache.
     pub attn_cache: AttentionTCache,
 }
@@ -150,6 +153,8 @@ impl DecoderStreamState {
             conv_caches: vec![ConvTCache::default(); num_conv_layers],
             #[cfg(any(target_os = "macos", feature = "cuda"))]
             gpu_conv_caches: vec![None; num_conv_layers],
+            #[cfg(any(target_os = "macos", feature = "cuda"))]
+            gpu_attn_cache: None,
             attn_cache: AttentionTCache::new(max_attn_frames),
         }
     }
@@ -163,6 +168,10 @@ impl DecoderStreamState {
         #[cfg(any(target_os = "macos", feature = "cuda"))]
         for g in &mut self.gpu_conv_caches {
             *g = None;
+        }
+        #[cfg(any(target_os = "macos", feature = "cuda"))]
+        {
+            self.gpu_attn_cache = None;
         }
         self.attn_cache.clear();
     }

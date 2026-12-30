@@ -31,6 +31,12 @@ use crate::{
     gpu::{BufferSlice, GpuLinear, MovieRollGpu, ScopedBatch, SharedBuffer},
 };
 
+/// Cached GPU RoPE cos/sin table pair `(full_window_rope, local_window_rope)`.
+type RopePair = (Arc<RopeGpuBufs>, Arc<RopeGpuBufs>);
+/// Cache keyed by `(tokens_per_frame, cache_frames, window_frames)` to avoid re-uploading
+/// deterministic RoPE tables on every denoising step.
+type RopeBufCache = HashMap<(usize, usize, usize), RopePair>;
+
 /// GPU-backed `MovieRoll-16164-MMDiT` with single-batch execution, reusable scratch arena, GPU
 /// text refiner, and optional suffix block offloading (`resident_blocks`).
 #[derive(Debug)]
@@ -49,6 +55,7 @@ pub struct GpuMovieRollDit {
     final_scale: GpuLinear,
     final_proj: GpuLinear,
     step_scratch: Mutex<Option<DitStepScratch>>,
+    rope_buf_cache: Mutex<RopeBufCache>,
 }
 
 impl GpuMovieRollDit {
@@ -126,6 +133,7 @@ impl GpuMovieRollDit {
             final_scale,
             final_proj,
             step_scratch: Mutex::new(None),
+            rope_buf_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -179,6 +187,7 @@ impl GpuMovieRollDit {
             final_scale,
             final_proj,
             step_scratch: Mutex::new(None),
+            rope_buf_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -272,18 +281,36 @@ impl GpuMovieRollDit {
         rope_table: &CompactRopeTable,
         cache_frames: usize,
         window_frames: usize,
-    ) -> Result<(RopeGpuBufs, RopeGpuBufs)> {
+    ) -> Result<(Arc<RopeGpuBufs>, Arc<RopeGpuBufs>)> {
+        let key = (rope_table.tokens_per_frame(), cache_frames, window_frames);
+        {
+            let guard = self.rope_buf_cache.lock().map_err(|_| {
+                MovieRollError::Invariant("rope_buf_cache mutex poisoned".to_owned())
+            })?;
+            if let Some((q, k)) = guard.get(&key) {
+                return Ok((Arc::clone(q), Arc::clone(k)));
+            }
+        }
         let (q_r, k_r) = rope_table.inference_window_slices(cache_frames, window_frames)?;
-        Ok((
-            RopeGpuBufs {
+        let pair = (
+            Arc::new(RopeGpuBufs {
                 cos: self.gpu.buffer_from_slice(q_r.cos)?,
                 sin: self.gpu.buffer_from_slice(q_r.sin)?,
-            },
-            RopeGpuBufs {
+            }),
+            Arc::new(RopeGpuBufs {
                 cos: self.gpu.buffer_from_slice(k_r.cos)?,
                 sin: self.gpu.buffer_from_slice(k_r.sin)?,
-            },
-        ))
+            }),
+        );
+        let mut guard = self
+            .rope_buf_cache
+            .lock()
+            .map_err(|_| MovieRollError::Invariant("rope_buf_cache mutex poisoned".to_owned()))?;
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(key, (Arc::clone(&pair.0), Arc::clone(&pair.1)));
+        Ok(pair)
     }
 
     fn mlp_hidden(&self) -> usize {
@@ -365,7 +392,7 @@ impl MovieRollDitEngine for GpuMovieRollDit {
         let valid_txt_len = byt5_len + text_cond.llm_valid_len;
 
         let mut max_past_tokens = 0usize;
-        let mut rope_cache: HashMap<usize, (RopeGpuBufs, RopeGpuBufs)> = HashMap::new();
+        let mut rope_cache: HashMap<usize, (Arc<RopeGpuBufs>, Arc<RopeGpuBufs>)> = HashMap::new();
         for layer_idx in 0..self.blocks.len() {
             let cf = kv_cache.layer_cached_frames(layer_idx)?;
             max_past_tokens = max_past_tokens.max(cf * tpf);
@@ -571,7 +598,7 @@ impl MovieRollDitEngine for GpuMovieRollDit {
         let img_bytes = img_tokens * h * 2;
 
         let mut max_pre_tokens = 0usize;
-        let mut rope_cache: HashMap<usize, (RopeGpuBufs, RopeGpuBufs)> = HashMap::new();
+        let mut rope_cache: HashMap<usize, (Arc<RopeGpuBufs>, Arc<RopeGpuBufs>)> = HashMap::new();
         for layer_idx in 0..self.blocks.len() {
             let pre_frames = if layer_idx >= self.full_history_block_num {
                 let ranges = kv_cache.layer_frame_ranges(layer_idx)?;
