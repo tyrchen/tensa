@@ -134,7 +134,9 @@ def _register_ckpt(fn, n_args):
 
 def _invoke_ckpt(cid, inputs):
     fn, n_args = _CKPT_FNS[cid]
-    return fn(*inputs[:n_args])
+    with scope():
+        out = fn(*inputs[:n_args])
+        return out.keep()
 
 def _drop_ckpt_ids(ids):
     for cid in ids:

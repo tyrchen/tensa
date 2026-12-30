@@ -211,6 +211,7 @@ fn single_shot_allocation_bombs_raise_memory_error_without_allocating() {
         "s = '1'.rjust(100000000)",
         "s = ('a' * 1000).replace('a', 'b' * 50000)",
         "s = ('x' * 10000).join([''] * 1000)",
+        "s = ''.join(['x' * 100000] * 1000)",
     ] {
         let before = vm.vm_heap_used_bytes();
         let err = vm.exec(code, "<bomb>").expect_err("expected MemoryError");
@@ -310,5 +311,38 @@ fn sandboxed_import_callback_dialect_hints_and_exception_preservation() {
         err2.to_string()
             .contains("Hint: PocketPy v2 does not concatenate adjacent f-strings"),
         "expected fstr hint, got: {err2}"
+    );
+}
+
+#[test]
+fn per_vm_interrupt_handle_cancels_only_target_slot() {
+    let vm1 = PyVm::new(VmConfig::default()).expect("vm1");
+    let vm2 = PyVm::new(VmConfig::default()).expect("vm2");
+    let m1 = vm1.new_module("m1").expect("m1");
+    let m2 = vm2.new_module("m2").expect("m2");
+    vm1.bind_func(m1, "ping()", |_| Ok(PyReturn::Int(1)))
+        .expect("bind m1");
+    vm2.bind_func(m2, "ping()", |_| Ok(PyReturn::Int(2)))
+        .expect("bind m2");
+
+    let h1 = vm1.interrupt_handle();
+    h1.interrupt();
+
+    // Only vm1 is interrupted; vm2 continues unaffected.
+    let err1 = vm1
+        .exec("import m1\nm1.ping()", "<vm1>")
+        .expect_err("vm1 must be interrupted");
+    assert!(
+        err1.to_string().contains("KeyboardInterrupt"),
+        "expected KeyboardInterrupt on vm1, got: {err1}"
+    );
+    assert_eq!(
+        vm2.eval("__import__('m2').ping()").expect("vm2 ok"),
+        PyVal::Int(2)
+    );
+    h1.clear();
+    assert_eq!(
+        vm1.eval("__import__('m1').ping()").expect("vm1 resumed"),
+        PyVal::Int(1)
     );
 }

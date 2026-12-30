@@ -122,7 +122,8 @@ pub struct DeviceGradScaler<B: Backend> {
     ops: SharedOptimFusedOps<B>,
     /// Device buffer `[norm_sq_bits: u32, found_inf: u32]`.
     stats_buf: B::Buffer,
-    /// Device buffer `[clip_coef_bits: u32, skip_step: u32]`.
+    /// Device buffer `[clip_coef_bits: u32, skip_step: u32, bc1_inv_bits: u32, bc2_inv_bits:
+    /// u32]`.
     ctrl_buf: B::Buffer,
     loss_scale: f32,
     growth_factor: f32,
@@ -152,7 +153,7 @@ impl<B: TrainBackend> DeviceGradScaler<B> {
     pub fn new(backend: Arc<B>, init_scale: f32, enabled: bool) -> Result<Self> {
         let ops = backend.load_optim_fused_ops()?;
         let stats_buf = backend.alloc_zeroed_buffer(8, Placement::Device)?;
-        let ctrl_buf = backend.alloc_zeroed_buffer(8, Placement::Device)?;
+        let ctrl_buf = backend.alloc_zeroed_buffer(16, Placement::Device)?;
         Ok(Self {
             backend,
             ops,
@@ -192,16 +193,18 @@ impl<B: TrainBackend> DeviceGradScaler<B> {
         if self.enabled { self.loss_scale } else { 1.0 }
     }
 
-    /// Borrowed device view over the 8-byte `ctrl: [clip_coef_bits, skip_step]` guard buffer
-    /// consumed by guarded optimizer kernels (`AdamW::step_with_guard`).
+    /// Borrowed device view over the 16-byte `ctrl: [clip_coef_bits, skip_step, bc1_inv_bits,
+    /// bc2_inv_bits]` guard buffer consumed by guarded optimizer kernels
+    /// (`AdamW::step_with_guard`).
     ///
     /// # Errors
     /// Propagates buffer view errors.
     pub fn ctrl_view(&self) -> Result<B::View<'_>> {
-        self.ctrl_buf.slice(0, 8).map_err(Into::into)
+        self.ctrl_buf.slice(0, 16).map_err(Into::into)
     }
 
-    /// Underlying device `ctrl` buffer (`[clip_coef_bits, skip_step]`).
+    /// Underlying 16-byte device `ctrl` buffer (`[clip_coef_bits, skip_step, bc1_inv_bits,
+    /// bc2_inv_bits]`).
     #[must_use]
     pub const fn ctrl_buffer(&self) -> &B::Buffer {
         &self.ctrl_buf
@@ -249,7 +252,7 @@ impl<B: TrainBackend> DeviceGradScaler<B> {
 
         let mut batch = self.backend.begin_batch()?;
         let stats_view = self.stats_buf.slice(0, 8)?;
-        let ctrl_view = self.ctrl_buf.slice(0, 8)?;
+        let ctrl_view = self.ctrl_buf.slice(0, 16)?;
         for g in &f32_grads {
             let view = g.storage().view()?;
             self.ops

@@ -104,6 +104,31 @@ impl Default for VmConfig {
     }
 }
 
+/// Thread-safe handle allowing another thread to request cooperative `KeyboardInterrupt`
+/// targeting strictly one specific [`PyVm`] slot without affecting sibling VMs.
+#[derive(Debug, Clone, Copy)]
+pub struct VmInterruptHandle {
+    slot: usize,
+}
+
+impl VmInterruptHandle {
+    /// Requests cooperative `KeyboardInterrupt` for this VM slot only.
+    pub fn interrupt(&self) {
+        // SAFETY: atomic store indexed by valid slot.
+        unsafe {
+            ffi::pkpy_request_vm_interrupt(self.slot as c_int);
+        }
+    }
+
+    /// Clears this VM slot's per-VM interrupt flag.
+    pub fn clear(&self) {
+        // SAFETY: atomic store indexed by valid slot.
+        unsafe {
+            ffi::pkpy_clear_vm_interrupt(self.slot as c_int);
+        }
+    }
+}
+
 /// Single-threaded PocketPy v2.2.1 Virtual Machine instance.
 ///
 /// `!Send` and `!Sync` by design: PocketPy VMs must only be accessed from their owning thread.
@@ -155,6 +180,7 @@ impl PyVm {
         // during VM construction, lock down dangerous built-in modules (`stdc`, `pkpy`,
         // `time.sleep`, `input`), then arm the caller's per-VM heap limit.
         let types = unsafe {
+            ffi::pkpy_clear_vm_interrupt(slot as c_int);
             ffi::pkpy_set_vm_heap_limit(slot as c_int, 0);
             ffi::py_switchvm(slot as c_int);
             ffi::py_resetvm();
@@ -217,6 +243,13 @@ impl PyVm {
         unsafe {
             ffi::pkpy_set_import_callback(Some(vm_import_trampoline));
         }
+    }
+
+    /// Returns a `Send + Sync` handle that can cooperatively interrupt this specific VM slot
+    /// without affecting other concurrent VMs in the same process.
+    #[must_use]
+    pub const fn interrupt_handle(&self) -> VmInterruptHandle {
+        VmInterruptHandle { slot: self.slot }
     }
 
     /// Requests cooperative interruption (`KeyboardInterrupt`) across active PocketPy VMs.
@@ -623,7 +656,7 @@ impl PyVm {
                 s
             };
             ffi::py_clearexc(unwind_to);
-            if ffi::pkpy_is_interrupted() {
+            if ffi::pkpy_is_vm_interrupted(self.slot as c_int) {
                 PySysError::PythonException("KeyboardInterrupt: interrupted by signal".to_owned())
             } else if was_oom {
                 PySysError::PythonException(format!(
@@ -716,6 +749,7 @@ impl Drop for PyVm {
         // SAFETY: Disable heap cap before reset, reset the VM while `host_state` is still alive
         // so any `py_Dtor` runs cleanly, then detach and drop `host_state`, then release the slot.
         unsafe {
+            ffi::pkpy_clear_vm_interrupt(self.slot as c_int);
             ffi::pkpy_set_vm_heap_limit(self.slot as c_int, 0);
             ffi::py_switchvm(self.slot as c_int);
             ffi::py_resetvm();

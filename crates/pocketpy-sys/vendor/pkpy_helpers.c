@@ -194,6 +194,7 @@ static _Atomic size_t g_vm_heap_used[PKPY_MAX_VMS];
 static _Atomic size_t g_vm_heap_limit[PKPY_MAX_VMS];
 static _Atomic size_t g_vm_oom_watermark[PKPY_MAX_VMS];
 static _Atomic int g_vm_oom[PKPY_MAX_VMS];
+static _Atomic int g_vm_interrupt[PKPY_MAX_VMS];
 static py_Type g_vm_tp_memory_error[PKPY_MAX_VMS];
 static _Atomic int g_pkpy_vm_ready = 0;
 static _Atomic int g_pkpy_interrupt = 0;
@@ -226,7 +227,36 @@ void pkpy_clear_interrupt(void) {
 }
 
 bool pkpy_is_interrupted(void) {
-    return atomic_load_explicit(&g_pkpy_interrupt, memory_order_acquire) != 0;
+    if (atomic_load_explicit(&g_pkpy_interrupt, memory_order_acquire) != 0) {
+        return true;
+    }
+    int slot = current_vm_slot();
+    if (slot >= 0 && slot < PKPY_MAX_VMS) {
+        return atomic_load_explicit(&g_vm_interrupt[slot], memory_order_acquire) != 0;
+    }
+    return false;
+}
+
+void pkpy_request_vm_interrupt(int slot) {
+    if (slot >= 0 && slot < PKPY_MAX_VMS) {
+        atomic_store_explicit(&g_vm_interrupt[slot], 1, memory_order_release);
+    }
+}
+
+void pkpy_clear_vm_interrupt(int slot) {
+    if (slot >= 0 && slot < PKPY_MAX_VMS) {
+        atomic_store_explicit(&g_vm_interrupt[slot], 0, memory_order_release);
+    }
+}
+
+bool pkpy_is_vm_interrupted(int slot) {
+    if (atomic_load_explicit(&g_pkpy_interrupt, memory_order_acquire) != 0) {
+        return true;
+    }
+    if (slot >= 0 && slot < PKPY_MAX_VMS) {
+        return atomic_load_explicit(&g_vm_interrupt[slot], memory_order_acquire) != 0;
+    }
+    return false;
 }
 
 /* Overflow-safe pre-check of a single-shot allocation (`item_count * item_bytes * repeat`)
@@ -375,11 +405,32 @@ static bool pkpy_guarded_str_join(int argc, py_StackRef argv) {
     if (argc == 2 && py_istype(&argv[0], tp_str) && (py_istype(&argv[1], tp_list) || py_istype(&argv[1], tp_tuple))) {
         int sep_len = 0;
         (void)py_tostrn(&argv[0], &sep_len);
-        int n = py_istype(&argv[1], tp_list) ? py_list_len(&argv[1]) : py_tuple_len(&argv[1]);
+        bool is_list = py_istype(&argv[1], tp_list);
+        int n = is_list ? py_list_len(&argv[1]) : py_tuple_len(&argv[1]);
+        size_t total = 0;
         if (n > 1 && sep_len > 0) {
             if (!pkpy_check_repeat_budget(1, (size_t)sep_len, (py_i64)(n - 1))) {
                 return false;
             }
+            total = (size_t)sep_len * (size_t)(n - 1);
+        }
+        /* Also accumulate every element's string length so `"".join(["x" * 100000] * 1000)`
+         * (zero-length separator over aliased string references) cannot bypass the heap cap. */
+        for (int i = 0; i < n; i++) {
+            py_Ref elem = is_list ? py_list_getitem(&argv[1], i) : py_tuple_getitem(&argv[1], i);
+            if (elem && py_istype(elem, tp_str)) {
+                int elen = 0;
+                (void)py_tostrn(elem, &elen);
+                if (elen > 0) {
+                    if ((size_t)elen > (size_t)INT_MAX - total) {
+                        return py_exception(pkpy_memory_error_type(), "str.join result exceeds VM heap budget");
+                    }
+                    total += (size_t)elen;
+                }
+            }
+        }
+        if (total > 0 && !pkpy_check_alloc_budget(total)) {
+            return false;
         }
     }
     py_Ref cur = py_inspect_currentfunction();
@@ -507,7 +558,7 @@ void pkpy_lockdown_sandbox(void) {
 
 static void note_vm_alloc(int vm_idx, size_t delta) {
     atomic_fetch_add_explicit(&g_pkpy_total_used, delta, memory_order_relaxed);
-    if (atomic_load_explicit(&g_pkpy_interrupt, memory_order_acquire) != 0 && vm_idx >= 0) {
+    if (vm_idx >= 0 && pkpy_is_vm_interrupted(vm_idx)) {
         if (!py_checkexc()) {
             py_watchdog_begin(0);
         }
@@ -590,6 +641,7 @@ void pkpy_install_tracked_allocator(void) {
         atomic_store_explicit(&g_vm_heap_limit[i], 0, memory_order_relaxed);
         atomic_store_explicit(&g_vm_oom_watermark[i], 0, memory_order_relaxed);
         atomic_store_explicit(&g_vm_oom[i], 0, memory_order_relaxed);
+        atomic_store_explicit(&g_vm_interrupt[i], 0, memory_order_relaxed);
     }
     py_AppCallbacks* cb = py_appcallbacks();
     cb->malloc = pkpy_tracked_malloc;

@@ -2160,6 +2160,79 @@ mod tests {
     }
 
     #[test]
+    fn test_should_parse_run_flags_and_emit_stubs_and_trailing_args() {
+        let cli = Cli::try_parse_from([
+            "tensa",
+            "run",
+            "--device",
+            "metal",
+            "--read-dir",
+            "./models",
+            "--write-dir",
+            "./runs",
+            "--max-heap-mb",
+            "128",
+            "--max-vram-mb",
+            "4096",
+            "--timeout-ms",
+            "15000",
+            "--audit-sync",
+            "--stats",
+            "train.py",
+            "--",
+            "--lr",
+            "0.001",
+        ])
+        .expect("tensa run parses");
+        match cli.command {
+            Command::Run {
+                script,
+                code,
+                device,
+                allow_dirs,
+                read_dirs,
+                max_heap_mb,
+                max_vram_mb,
+                timeout_ms,
+                audit_sync,
+                emit_stubs,
+                stats,
+                script_args,
+            } => {
+                assert_eq!(script, Some(PathBuf::from("train.py")));
+                assert!(code.is_none());
+                assert_eq!(device, "metal");
+                assert_eq!(read_dirs, vec![PathBuf::from("./models")]);
+                assert_eq!(allow_dirs, vec![PathBuf::from("./runs")]);
+                assert_eq!(max_heap_mb, 128);
+                assert_eq!(max_vram_mb, 4096);
+                assert_eq!(timeout_ms, 15_000);
+                assert!(audit_sync);
+                assert!(emit_stubs.is_none());
+                assert!(stats);
+                assert_eq!(script_args, vec!["--lr".to_owned(), "0.001".to_owned()]);
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        let stubs = Cli::try_parse_from(["tensa", "run", "--emit-stubs", "tensa.pyi"])
+            .expect("emit-stubs parses");
+        match stubs.command {
+            Command::Run {
+                script,
+                code,
+                emit_stubs,
+                ..
+            } => {
+                assert!(script.is_none());
+                assert!(code.is_none());
+                assert_eq!(emit_stubs, Some(PathBuf::from("tensa.pyi")));
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn test_should_format_browser_url_for_unspecified_bind_addresses() {
         let v4_any: SocketAddr = "0.0.0.0:8420".parse().expect("valid v4");
         assert_eq!(browser_url_for_bind(v4_any), "http://127.0.0.1:8420");

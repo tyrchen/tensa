@@ -175,6 +175,9 @@ unsafe extern "C" {
     pub fn pkpy_request_interrupt();
     pub fn pkpy_clear_interrupt();
     pub fn pkpy_is_interrupted() -> bool;
+    pub fn pkpy_request_vm_interrupt(slot: c_int);
+    pub fn pkpy_clear_vm_interrupt(slot: c_int);
+    pub fn pkpy_is_vm_interrupted(slot: c_int) -> bool;
     pub fn pkpy_lockdown_sandbox();
     pub fn pkpy_dict_iter(
         dict_ref: py_Ref,

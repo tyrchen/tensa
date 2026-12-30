@@ -453,14 +453,23 @@ impl<B: PrimBackend> AdamW<B> {
         self.step_impl(Some((ctrl.storage().buffer(), ctrl.numel())))
     }
 
-    /// Applies one optimizer update guarded directly by an 8-byte device `ctrl` buffer
-    /// (`[clip_coef_bits, skip_step]`) such as [`tensa_graph::DeviceGradScaler::ctrl_buffer`],
-    /// with zero extra gradient sweeps and full CUDA Graph stream-capture compatibility.
+    /// Applies one optimizer update guarded directly by an 8- or 16-byte device `ctrl` buffer
+    /// (`[clip_coef_bits, skip_step]` or `[clip_coef_bits, skip_step, bc1_inv_bits, bc2_inv_bits]`)
+    /// such as [`tensa_graph::DeviceGradScaler::ctrl_buffer`], with zero extra gradient sweeps and
+    /// full CUDA Graph stream-capture compatibility (using GPU-resident `device_step` bias
+    /// correction whenever `ctrl.len_bytes() >= 16`).
     ///
     /// # Errors
-    /// Propagates device buffer view or execution errors.
+    /// Propagates device buffer validation or execution errors.
     pub fn step_with_guard_buffer(&mut self, ctrl: &B::Buffer) -> Result<()> {
-        self.step_impl(Some((ctrl, 2)))
+        let numel = ctrl.len_bytes() / 4;
+        if numel < 2 {
+            return Err(OptimError::InvalidConfig(format!(
+                "step_with_guard_buffer expects >= 8 bytes (2 u32), got {} bytes",
+                ctrl.len_bytes()
+            )));
+        }
+        self.step_impl(Some((ctrl, numel)))
     }
 }
 
