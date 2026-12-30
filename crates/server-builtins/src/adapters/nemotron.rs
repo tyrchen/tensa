@@ -4,7 +4,7 @@
 
 use tensa_nemotron::{
     DEFAULT_PREFIX_CACHE_SLOTS, NemotronConfig, NemotronKvPrecision, NemotronWeightFormat,
-    detect_weight_format,
+    detect_weight_format_from_dir,
 };
 use tensa_runtime::ModelCapability;
 use tensa_server::host::ChatBackendRegistration;
@@ -146,11 +146,9 @@ fn estimate_nemotron_bytes(
 ) -> u64 {
     let sched = cfg.schedule();
     let d = cfg.hidden_size as u64;
-    // Detect actual checkpoint weight format (`MLX-Affine` / `ModelOpt NVFP4` / `BF16`) via
-    // `SafetensorsRepo` so ModelOpt NVFP4 checkpoints (~18 GiB) are not over-estimated as BF16.
-    let detected = tensa_core::SafetensorsRepo::open(dir)
-        .ok()
-        .and_then(|repo| detect_weight_format(&repo, cfg, &sched).ok());
+    // Detect actual checkpoint weight format (`MLX-Affine` / `ModelOpt NVFP4` / `BF16`) without
+    // opening sharded `.safetensors` files during startup registration.
+    let detected = detect_weight_format_from_dir(dir, cfg, &sched).ok();
     let (bytes_per_param_num, bytes_per_param_den): (u64, u64) = match detected {
         Some(NemotronWeightFormat::Nvfp4ModelOpt) => (11, 20),
         Some(NemotronWeightFormat::MlxAffine { bits, .. }) if bits <= 4 => (11, 20),

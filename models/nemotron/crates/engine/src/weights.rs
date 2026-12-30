@@ -433,6 +433,47 @@ pub fn detect_weight_format(
     cfg: &NemotronConfig,
     schedule: &NemotronSchedule,
 ) -> Result<NemotronWeightFormat> {
+    detect_weight_format_with(cfg, schedule, |name| repo.contains(name))
+}
+
+/// Lightweight control-plane weight-format detector for `dir` that avoids opening `.safetensors`
+/// shard files during on-demand registration.
+///
+/// - When `cfg.mlx_quant` is declared in `config.json`, returns immediately with **zero**
+///   safetensors I/O.
+/// - Otherwise probes tensor names via [`SafetensorsRepo::probe_tensor_names`] (reading only
+///   `model.safetensors.index.json` for sharded checkpoints).
+///
+/// # Errors
+///
+/// Returns [`NemotronError`] if quantization settings are unsupported or checkpoint headers cannot
+/// be probed.
+pub fn detect_weight_format_from_dir(
+    dir: &std::path::Path,
+    cfg: &NemotronConfig,
+    schedule: &NemotronSchedule,
+) -> Result<NemotronWeightFormat> {
+    if let Some(q) = cfg.mlx_quant.as_ref() {
+        let bits = q.bits;
+        let group_size = q.group_size;
+        if !matches!(bits, 4 | 8) || !matches!(group_size, 32 | 64 | 128) {
+            return Err(NemotronError::UnsupportedFeature(format!(
+                "unsupported MLX affine quantization bits={bits}, group_size={group_size}"
+            )));
+        }
+        return Ok(NemotronWeightFormat::MlxAffine { bits, group_size });
+    }
+    let names: std::collections::HashSet<String> = SafetensorsRepo::probe_tensor_names(dir)?
+        .into_iter()
+        .collect();
+    detect_weight_format_with(cfg, schedule, |name| names.contains(name))
+}
+
+fn detect_weight_format_with(
+    cfg: &NemotronConfig,
+    schedule: &NemotronSchedule,
+    mut contains: impl FnMut(&str) -> bool,
+) -> Result<NemotronWeightFormat> {
     if let Some(q) = cfg.mlx_quant.as_ref() {
         let bits = q.bits;
         let group_size = q.group_size;
@@ -447,7 +488,7 @@ pub fn detect_weight_format(
     for slot in &schedule.slots {
         if let LayerSlot::Moe { global, .. } = *slot {
             let sw = format!("backbone.layers.{}.mixer.switch_mlp.fc1.scales", global.0);
-            if repo.contains(&sw) {
+            if contains(&sw) {
                 return Ok(NemotronWeightFormat::MlxAffine {
                     bits: 4,
                     group_size: 64,
@@ -457,17 +498,17 @@ pub fn detect_weight_format(
                 "backbone.layers.{}.mixer.experts.0.up_proj.weight_scale_2",
                 global.0
             );
-            if repo.contains(&nv) {
+            if contains(&nv) {
                 return Ok(NemotronWeightFormat::Nvfp4ModelOpt);
             }
         }
         if let LayerSlot::Mamba { global, .. } = *slot {
             let nv = format!("backbone.layers.{}.mixer.in_proj.weight_scale_2", global.0);
-            if repo.contains(&nv) {
+            if contains(&nv) {
                 return Ok(NemotronWeightFormat::Nvfp4ModelOpt);
             }
             let mlx = format!("backbone.layers.{}.mixer.in_proj.scales", global.0);
-            if repo.contains(&mlx) {
+            if contains(&mlx) {
                 return Ok(NemotronWeightFormat::MlxAffine {
                     bits: 4,
                     group_size: 64,

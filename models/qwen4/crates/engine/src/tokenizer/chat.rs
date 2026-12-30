@@ -217,9 +217,8 @@ impl Qwen4Tokenizer {
     /// Returns [`TokenizerError`] if `tokenizer.json` cannot be loaded or the Jinja template
     /// fails to compile.
     pub fn from_files(tokenizer_path: &Path, chat_template_path: Option<&Path>) -> Result<Self> {
-        let tokenizer = Tokenizer::from_file(tokenizer_path)
+        let raw_bytes = std::fs::read(tokenizer_path)
             .map_err(|e| TokenizerError::Tokenizer(format!("{}: {e}", tokenizer_path.display())))?;
-
         let raw_template = match chat_template_path {
             Some(path) if path.is_file() => {
                 std::fs::read_to_string(path).map_err(|source| TokenizerError::Io {
@@ -229,8 +228,37 @@ impl Qwen4Tokenizer {
             }
             _ => FALLBACK_QWEN4_TEMPLATE.to_owned(),
         };
-
-        Self::from_parts(tokenizer, &raw_template)
+        let stripped = strip_added_tokens_json(&raw_bytes);
+        let (tok_res, literal_inner, env_res) = std::thread::scope(|scope| {
+            let literal_handle = stripped
+                .as_deref()
+                .map(|bytes| scope.spawn(move || Tokenizer::from_bytes(bytes).ok().map(Arc::new)));
+            let tok_handle = scope.spawn(|| {
+                Tokenizer::from_bytes(&raw_bytes).map_err(|e| {
+                    TokenizerError::Tokenizer(format!("{}: {e}", tokenizer_path.display()))
+                })
+            });
+            let env_res = compile_chat_template(&raw_template);
+            let tok_res = tok_handle.join().unwrap_or_else(|_| {
+                Err(TokenizerError::Tokenizer(format!(
+                    "{}: tokenizer builder thread panicked",
+                    tokenizer_path.display()
+                )))
+            });
+            let literal_inner = literal_handle.and_then(|h| h.join().ok()).flatten();
+            (tok_res, literal_inner, env_res)
+        });
+        let tokenizer = tok_res?;
+        let env = env_res?;
+        let vocab_size = tokenizer.get_vocab_size(true);
+        let is_byte_level = matches!(tokenizer.get_decoder(), Some(DecoderWrapper::ByteLevel(_)));
+        Ok(Self {
+            inner: Arc::new(tokenizer),
+            literal_inner,
+            jinja: Arc::new(env),
+            vocab_size,
+            is_byte_level,
+        })
     }
 
     /// Constructs a [`Qwen4Tokenizer`] from an already-loaded HF [`Tokenizer`] and Jinja source.
@@ -239,12 +267,7 @@ impl Qwen4Tokenizer {
     ///
     /// Returns [`TokenizerError::Template`] if the Jinja template fails to compile.
     pub fn from_parts(tokenizer: Tokenizer, raw_template: &str) -> Result<Self> {
-        let cleaned = strip_hf_generation_tags(raw_template);
-        let mut env = Environment::new();
-        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-        env.add_function("raise_exception", raise_exception);
-        env.add_template_owned("chat".to_owned(), cleaned)?;
-
+        let env = compile_chat_template(raw_template)?;
         let vocab_size = tokenizer.get_vocab_size(true);
         let is_byte_level = matches!(tokenizer.get_decoder(), Some(DecoderWrapper::ByteLevel(_)));
         let literal_inner = build_literal_tokenizer(&tokenizer).map(Arc::new);
@@ -815,18 +838,144 @@ impl IncrementalDecoder {
     }
 }
 
+fn compile_chat_template(raw_template: &str) -> Result<Environment<'static>> {
+    let cleaned = strip_hf_generation_tags(raw_template);
+    let mut env = Environment::new();
+    env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    env.add_function("raise_exception", raise_exception);
+    env.add_template_owned("chat".to_owned(), cleaned)?;
+    Ok(env)
+}
+
+fn skip_json_ws(raw: &[u8], mut i: usize) -> usize {
+    while let Some(&b) = raw.get(i) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn skip_json_string(raw: &[u8], start: usize) -> Option<usize> {
+    if raw.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while let Some(&b) = raw.get(i) {
+        match b {
+            b'\\' => i = i.checked_add(2)?,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_value(raw: &[u8], start: usize) -> Option<usize> {
+    let i = skip_json_ws(raw, start);
+    let &first = raw.get(i)?;
+    match first {
+        b'"' => skip_json_string(raw, i),
+        b'{' | b'[' => {
+            let mut depth = 0_usize;
+            let mut pos = i;
+            while let Some(&b) = raw.get(pos) {
+                match b {
+                    b'"' => pos = skip_json_string(raw, pos)?,
+                    b'{' | b'[' => {
+                        depth = depth.checked_add(1)?;
+                        pos += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.checked_sub(1)?;
+                        pos += 1;
+                        if depth == 0 {
+                            return Some(pos);
+                        }
+                    }
+                    _ => pos += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            let mut pos = i;
+            while let Some(&b) = raw.get(pos) {
+                if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                    break;
+                }
+                pos += 1;
+            }
+            (pos > i).then_some(pos)
+        }
+    }
+}
+
+fn is_added_tokens_key(raw: &[u8], start: usize, end: usize) -> bool {
+    let Some(slice) = raw.get(start..end) else {
+        return false;
+    };
+    if slice == br#""added_tokens""# {
+        return true;
+    }
+    if slice.contains(&b'\\') {
+        return serde_json::from_slice::<String>(slice)
+            .is_ok_and(|decoded| decoded == "added_tokens");
+    }
+    false
+}
+
+/// Zero-parse top-level JSON splicer that replaces a non-empty top-level `"added_tokens": [...]`
+/// array with `"added_tokens": []`, avoiding full `serde_json::Value` deserialization of the
+/// multi-megabyte `"model"` vocabulary/merges payload.
+///
+/// Returns `None` when `"added_tokens"` is absent, not an array, or already empty (`[]`).
+fn strip_added_tokens_json(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut i = skip_json_ws(raw, 0);
+    if raw.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = skip_json_ws(raw, i + 1);
+    while raw.get(i) == Some(&b'"') {
+        let key_start = i;
+        let key_end = skip_json_string(raw, key_start)?;
+        i = skip_json_ws(raw, key_end);
+        if raw.get(i) != Some(&b':') {
+            return None;
+        }
+        let val_start = skip_json_ws(raw, i + 1);
+        if is_added_tokens_key(raw, key_start, key_end) {
+            if raw.get(val_start) != Some(&b'[') {
+                return None;
+            }
+            let val_end = skip_json_value(raw, val_start)?;
+            let inner_first = skip_json_ws(raw, val_start + 1);
+            if inner_first + 1 == val_end && raw.get(inner_first) == Some(&b']') {
+                return None;
+            }
+            let mut out = Vec::with_capacity(raw.len().saturating_sub(val_end - val_start) + 2);
+            out.extend_from_slice(raw.get(..val_start)?);
+            out.extend_from_slice(b"[]");
+            out.extend_from_slice(raw.get(val_end..)?);
+            return Some(out);
+        }
+        i = skip_json_ws(raw, skip_json_value(raw, val_start)?);
+        match raw.get(i) {
+            Some(&b',') => i = skip_json_ws(raw, i + 1),
+            _ => break,
+        }
+    }
+    None
+}
+
 /// Builds a twin `Tokenizer` with `"added_tokens": []` so message payloads can be encoded strictly
 /// as literal BPE subwords without ever matching special control tokens (`clade:REV-57` H4).
 /// Returns `None` if the source tokenizer has no added tokens (nothing to strip).
 fn build_literal_tokenizer(tokenizer: &Tokenizer) -> Option<Tokenizer> {
     let raw_json = tokenizer.to_string(false).ok()?;
-    let mut parsed: serde_json::Value = serde_json::from_str(&raw_json).ok()?;
-    let added = parsed.get_mut("added_tokens")?.as_array_mut()?;
-    if added.is_empty() {
-        return None;
-    }
-    added.clear();
-    let stripped_bytes = serde_json::to_vec(&parsed).ok()?;
+    let stripped_bytes = strip_added_tokens_json(raw_json.as_bytes())?;
     Tokenizer::from_bytes(&stripped_bytes).ok()
 }
 
@@ -1129,5 +1278,52 @@ mod tests {
 
         // Mismatch must fail cleanly.
         assert!(expand_image_placeholders(&raw, &raw_cps, IMG_ID, &specs[..1]).is_err());
+    }
+
+    #[test]
+    fn test_should_strip_added_tokens_json_identically_to_serde_value() {
+        use super::strip_added_tokens_json;
+
+        // Complex JSON with escaped quotes, backslashes, brackets inside string literals, and a
+        // nested `"added_tokens"` key inside `"model"` that MUST remain untouched.
+        let sample = br#"{
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 100, "content": "<|im_start|>", "special": true},
+                {"id": 101, "content": "quote\"slash\\bracket[{}]end", "special": false}
+            ],
+            "model": {
+                "type": "BPE",
+                "added_tokens": ["nested-must-stay"],
+                "vocab": {"a": 0, "b": 1}
+            }
+        }"#;
+
+        let stripped = strip_added_tokens_json(sample).expect("must strip non-empty added_tokens");
+        let actual: serde_json::Value =
+            serde_json::from_slice(&stripped).expect("stripped output must be valid JSON");
+
+        let mut expected: serde_json::Value =
+            serde_json::from_slice(sample).expect("parse baseline");
+        expected
+            .get_mut("added_tokens")
+            .and_then(serde_json::Value::as_array_mut)
+            .expect("added_tokens array")
+            .clear();
+        assert_eq!(actual, expected);
+
+        // Empty array (including whitespace) -> None.
+        assert!(
+            strip_added_tokens_json(b"{\"version\":\"1.0\",\"added_tokens\": [ \n\t ]}").is_none()
+        );
+        // Missing or null -> None.
+        assert!(strip_added_tokens_json(br#"{"version":"1.0","model":{}}"#).is_none());
+        assert!(strip_added_tokens_json(br#"{"version":"1.0","added_tokens":null}"#).is_none());
+        // Unicode-escaped key -> stripped.
+        let escaped_key = br#"{"\u0061dded_tokens":[{"id":1,"content":"x"}],"version":"1.0"}"#;
+        let escaped_out = strip_added_tokens_json(escaped_key).expect("unicode key stripped");
+        let escaped_val: serde_json::Value =
+            serde_json::from_slice(&escaped_out).expect("valid json");
+        assert_eq!(escaped_val["added_tokens"], serde_json::json!([]));
     }
 }

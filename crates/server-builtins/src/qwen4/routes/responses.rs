@@ -272,11 +272,7 @@ pub(crate) async fn create_response(
     } else {
         alias.reasoning_effort
     };
-    let matcher_activate_after = if constraint.is_some() && effort.thinking_enabled() {
-        state.tokenizer.token_id("</think>")
-    } else {
-        None
-    };
+    let matcher_activate_after_thinking = constraint.is_some() && effort.thinking_enabled();
 
     let stop_sequences = match req.stop {
         Some(ResponsesStopSpec::Single(s)) => vec![s],
@@ -324,6 +320,10 @@ pub(crate) async fn create_response(
     let cache_drop = super::parse_cache_drop(req.cache.as_deref())?;
     let (actor, lease) = state.acquire_actor(keep_alive).await?;
     guard.attach_lease(lease);
+    let tokenizer = state.tokenizer().await?;
+    let matcher_activate_after = matcher_activate_after_thinking
+        .then(|| tokenizer.token_id("</think>"))
+        .flatten();
 
     let use_native_vision = has_raw_images && actor.info().supports_vision && !is_continuation;
     let (
@@ -356,8 +356,8 @@ pub(crate) async fn create_response(
         let starts_in_thinking =
             effort.thinking_enabled() && !assistant_prefill_has_content(&plain_for_tc);
         let prep = super::multimodal::prepare_multimodal_prompt_and_guidance(
-            &state.tokenizer,
-            state.guidance.as_ref(),
+            &tokenizer,
+            Some(&state.guidance),
             actor.info().vision_config.as_ref(),
             actor.info().image_token_id,
             mm_messages,
@@ -395,8 +395,8 @@ pub(crate) async fn create_response(
         let starts_in_thinking =
             effort.thinking_enabled() && !assistant_prefill_has_content(&chat_messages);
         let (encoded, matcher) = prepare_prompt_and_guidance(
-            &state.tokenizer,
-            state.guidance.as_ref(),
+            &tokenizer,
+            Some(&state.guidance),
             chat_messages,
             tools,
             effort,
@@ -462,7 +462,7 @@ pub(crate) async fn create_response(
         let sse = build_responses_sse(
             rx,
             guard,
-            state.tokenizer.clone(),
+            tokenizer,
             response_id,
             created_at,
             model_name,
@@ -479,7 +479,7 @@ pub(crate) async fn create_response(
             collect_responses_json(
                 rx,
                 guard,
-                state.tokenizer.clone(),
+                tokenizer,
                 response_id,
                 created_at,
                 model_name,

@@ -8,11 +8,11 @@ use tensa_qwen4::{
         ReasoningEffort, ResponseConstraint, ToolDefinition,
     },
     engine::{PreparedQwen4Image, VisionConfig, decode_and_prepare_qwen4_image},
-    tokenizer::{GuidanceFactory, GuidanceMatcher, ImagePlaceholderSpec, Qwen4Tokenizer},
+    tokenizer::{GuidanceMatcher, ImagePlaceholderSpec, Qwen4Tokenizer},
 };
 use tokio::task;
 
-use super::super::middleware::ApiError;
+use super::super::{LazyGuidanceFactory, middleware::ApiError};
 
 /// Prepared multimodal prompt ready for [`crate::qwen4::actor::GenerateCommand`].
 pub(crate) struct PreparedMultimodalPrompt {
@@ -80,7 +80,7 @@ pub(crate) fn validate_anthropic_base64_image(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_multimodal_prompt_and_guidance(
     tokenizer: &Qwen4Tokenizer,
-    guidance: Option<&GuidanceFactory>,
+    guidance: Option<&LazyGuidanceFactory>,
     vision_config: Option<&VisionConfig>,
     image_token_id: u32,
     messages: Vec<MultimodalChatMessage>,
@@ -132,9 +132,12 @@ pub(crate) async fn prepare_multimodal_prompt_and_guidance(
     task::spawn_blocking(move || {
         let matcher = match constraint {
             Some(ref c) => {
-                let factory = gf.as_ref().ok_or_else(|| {
-                    ApiError::bad_request("structured output guidance engine is unavailable")
-                })?;
+                let factory = gf
+                    .as_ref()
+                    .and_then(LazyGuidanceFactory::get_or_init)
+                    .ok_or_else(|| {
+                        ApiError::bad_request("structured output guidance engine is unavailable")
+                    })?;
                 Some(
                     factory
                         .create_matcher(c)

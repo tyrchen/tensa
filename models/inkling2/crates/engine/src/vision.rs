@@ -44,8 +44,9 @@ pub fn checkpoint_has_vision_weights(dir: &Path) -> Result<bool> {
     if dir.join("vision.safetensors").is_file() {
         return Ok(true);
     }
-    let repo = SafetensorsRepo::open(dir)?;
-    Ok(repo_has_vision_weights(&repo))
+    Ok(SafetensorsRepo::any_tensor_name(dir, |name| {
+        name.starts_with("model.visual.") || name.starts_with("visual.")
+    })?)
 }
 
 /// Maximum padded image dimension accepted at the preprocessing boundary (`8192` pixels).

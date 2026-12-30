@@ -258,8 +258,8 @@ fn build_qwen_router(cfg: ServerConfig) -> Router {
     let state = AppState {
         config: Arc::new(ArcSwap::from_pointee(cfg)),
         backend: ChatBackend::Fixed(actor),
-        tokenizer,
-        guidance: None,
+        tokenizer: tokenizer.into(),
+        guidance: None.into(),
         metrics,
         concurrency: Arc::new(Semaphore::new(32)),
         rate_limiter,
@@ -326,8 +326,8 @@ fn build_platform_with_plugins(plugins: PluginRegistry, with_chat: bool) -> Bare
         state = state.with_chat(AppState {
             config: Arc::new(ArcSwap::from_pointee(cfg)),
             backend: ChatBackend::Fixed(actor),
-            tokenizer,
-            guidance: None,
+            tokenizer: tokenizer.into(),
+            guidance: None.into(),
             metrics,
             concurrency: Arc::new(Semaphore::new(32)),
             rate_limiter,

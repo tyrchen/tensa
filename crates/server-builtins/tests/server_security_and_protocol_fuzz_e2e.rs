@@ -473,8 +473,8 @@ fn build_sec_harness(cfg: ServerConfig, supports_vision: bool, with_store: bool)
     let qwen_state = AppState {
         config: Arc::new(ArcSwap::from_pointee(cfg)),
         backend: ChatBackend::Fixed(actor),
-        tokenizer: build_sec_tokenizer(),
-        guidance: None,
+        tokenizer: build_sec_tokenizer().into(),
+        guidance: None.into(),
         metrics,
         concurrency: Arc::new(Semaphore::new(32)),
         rate_limiter,

@@ -7,7 +7,6 @@ use secrecy::ExposeSecret;
 use tensa_qwen4::{
     core::{DenseBits as CoreBits, PagedKvPolicy, ServerConfig},
     engine::{DefaultBackend, PrefillAcceleratorFactory},
-    tokenizer::{GuidanceFactory, Qwen4Tokenizer},
 };
 use tensa_runtime::ModelCapability;
 use tensa_server::host::{ChatBackendRegistration, Conversations};
@@ -19,8 +18,9 @@ use crate::{
         CountersMetricsSource, Qwen4ChatBackend, Qwen4HealthContributor, Qwen4RequestGuard,
     },
     qwen4::{
-        AppState, ChatBackend as QwenInnerBackend, actor::Qwen4EngineLoader,
-        metrics::ServerMetrics, middleware::build_rate_limiter, store::ConversationStore,
+        AppState, ChatBackend as QwenInnerBackend, LazyGuidanceFactory, LazyQwen4Tokenizer,
+        actor::Qwen4EngineLoader, metrics::ServerMetrics, middleware::build_rate_limiter,
+        store::ConversationStore,
     },
 };
 
@@ -318,25 +318,15 @@ impl Qwen4 {
         let mode = ctx.mode;
         let cfg = self.settings(mode)?;
         let tok_path = cfg.resolved_tokenizer_path();
-        let tokenizer = Qwen4Tokenizer::from_files(&tok_path, cfg.chat_template_path.as_deref())
-            .map_err(|err| {
-                self.source.invalid(format!(
-                    "failed to load tokenizer {}: {err}",
-                    tok_path.display()
-                ))
-            })?;
-        let guidance = GuidanceFactory::from_tokenizer_file(&tok_path, None)
-            .inspect_err(|err| tracing::warn!(error = %err, "structured output guidance factory unavailable"))
-            .ok();
-        let message_end_tokens = tokenizer
-            .encode("<|im_end|>\n")
-            .unwrap_or_else(|_| vec![248_046]);
+        let tokenizer =
+            LazyQwen4Tokenizer::from_files(tok_path.clone(), cfg.chat_template_path.clone());
+        let guidance = LazyGuidanceFactory::from_tokenizer_path(tok_path);
         let metrics = Arc::new(ServerMetrics::new());
-        let mut loader = Qwen4EngineLoader::new(
+        let mut loader = Qwen4EngineLoader::with_lazy_tokenizer(
             ctx.backend.device(),
             cfg.clone(),
             Arc::clone(&metrics),
-            message_end_tokens,
+            tokenizer.clone(),
         );
         if let Some(factory) = &self.prefill_accelerator {
             loader = loader.with_prefill_accelerator(Arc::clone(factory));

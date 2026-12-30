@@ -787,6 +787,12 @@ impl LoadedModel for LoadedQwen4Engine {
     }
 }
 
+#[derive(Debug)]
+enum MessageEndTokensSource {
+    Fixed(Vec<u32>),
+    Lazy(super::LazyQwen4Tokenizer),
+}
+
 /// [`tensa_runtime::ModelLoader`] that lazily spawns a Qwen4 GPU actor onto a shared backend
 /// context on first request and unloads it cleanly when evicted or idle.
 #[derive(Debug)]
@@ -794,7 +800,7 @@ pub struct Qwen4EngineLoader {
     backend: Arc<DefaultBackend>,
     config: ServerConfig,
     metrics: Arc<ServerMetrics>,
-    message_end_tokens: Vec<u32>,
+    message_end_tokens: MessageEndTokensSource,
     prefill_accelerator: Option<Arc<dyn PrefillAcceleratorFactory<DefaultBackend>>>,
 }
 
@@ -811,7 +817,25 @@ impl Qwen4EngineLoader {
             backend,
             config,
             metrics,
-            message_end_tokens,
+            message_end_tokens: MessageEndTokensSource::Fixed(message_end_tokens),
+            prefill_accelerator: None,
+        }
+    }
+
+    /// Creates a new on-demand Qwen4 loader that resolves `message_end_tokens` lazily from the
+    /// shared [`super::LazyQwen4Tokenizer`] only when the model is actually loaded.
+    #[must_use]
+    pub fn with_lazy_tokenizer(
+        backend: Arc<DefaultBackend>,
+        config: ServerConfig,
+        metrics: Arc<ServerMetrics>,
+        tokenizer: super::LazyQwen4Tokenizer,
+    ) -> Self {
+        Self {
+            backend,
+            config,
+            metrics,
+            message_end_tokens: MessageEndTokensSource::Lazy(tokenizer),
             prefill_accelerator: None,
         }
     }
@@ -833,11 +857,23 @@ impl ModelLoader for Qwen4EngineLoader {
         if let Some(ref dir) = desc.source_path {
             cfg.model_dir.clone_from(dir);
         }
+        let message_end_tokens = match &self.message_end_tokens {
+            MessageEndTokensSource::Fixed(tokens) => tokens.clone(),
+            MessageEndTokensSource::Lazy(lazy_tok) => {
+                let tok = lazy_tok
+                    .get_or_init()
+                    .map_err(|reason| RuntimeError::LoadFailed {
+                        id: desc.id.clone(),
+                        reason,
+                    })?;
+                tok.encode("<|im_end|>\n").unwrap_or_else(|_| vec![248_046])
+            }
+        };
         let actor = EngineActor::spawn_on_with_accelerator(
             Arc::clone(&self.backend),
             cfg,
             Arc::clone(&self.metrics),
-            self.message_end_tokens.clone(),
+            message_end_tokens,
             self.prefill_accelerator.clone(),
         )
         .map_err(|err| RuntimeError::LoadFailed {

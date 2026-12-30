@@ -515,8 +515,8 @@ fn build_qwen_app(
     let state = AppState {
         config: Arc::new(ArcSwap::from_pointee(cfg)),
         backend: ChatBackend::Fixed(actor),
-        tokenizer,
-        guidance: None,
+        tokenizer: tokenizer.into(),
+        guidance: None.into(),
         metrics,
         concurrency: Arc::new(Semaphore::new(8)),
         rate_limiter,
@@ -615,8 +615,8 @@ fn build_full_platform_harness(cfg: ServerConfig) -> PlatformHarness {
     let chat_state = AppState {
         config: Arc::new(ArcSwap::from_pointee(cfg)),
         backend: ChatBackend::Fixed(actor),
-        tokenizer,
-        guidance: None,
+        tokenizer: tokenizer.into(),
+        guidance: None.into(),
         metrics,
         concurrency: Arc::new(Semaphore::new(8)),
         rate_limiter,

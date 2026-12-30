@@ -915,8 +915,8 @@ fn build_qwen_state(cfg: ServerConfig, reply_tokens: Vec<u32>) -> AppState {
     AppState {
         config: Arc::new(ArcSwap::from_pointee(cfg)),
         backend: ChatBackend::Fixed(spawn_qwen_mock_actor(reply_tokens, Arc::clone(&metrics))),
-        tokenizer,
-        guidance: None,
+        tokenizer: tokenizer.into(),
+        guidance: None.into(),
         metrics,
         concurrency: Arc::new(Semaphore::new(4)),
         rate_limiter,

@@ -57,7 +57,8 @@ pub use template::{
 };
 pub use weights::{
     MambaSideWeights, MoeRouterSideWeights, NemotronLinearTag, NemotronSideWeights,
-    NemotronWeightBackend, NemotronWeightFormat, detect_weight_format, load_nemotron_weights,
+    NemotronWeightBackend, NemotronWeightFormat, detect_weight_format,
+    detect_weight_format_from_dir, load_nemotron_weights,
 };
 pub use weights_bf16::Bf16Weights;
 pub use weights_mlx::MlxAffineWeights;

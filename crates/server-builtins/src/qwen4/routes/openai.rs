@@ -296,11 +296,7 @@ pub(crate) async fn chat_completions(
     } else {
         resolve_effort(alias, req.reasoning_effort, req.enable_thinking)?
     };
-    let matcher_activate_after = if constraint.is_some() && effort.thinking_enabled() {
-        state.tokenizer.token_id("</think>")
-    } else {
-        None
-    };
+    let matcher_activate_after_thinking = constraint.is_some() && effort.thinking_enabled();
 
     let stop_sequences = match req.stop {
         Some(StopSpec::Single(s)) => vec![s],
@@ -351,6 +347,10 @@ pub(crate) async fn chat_completions(
     let cache_drop = super::parse_cache_drop(req.cache.as_deref())?;
     let (actor, lease) = state.acquire_actor(keep_alive).await?;
     guard.attach_lease(lease);
+    let tokenizer = state.tokenizer().await?;
+    let matcher_activate_after = matcher_activate_after_thinking
+        .then(|| tokenizer.token_id("</think>"))
+        .flatten();
 
     let mut tools = req.tools;
     let use_native_vision =
@@ -380,8 +380,8 @@ pub(crate) async fn chat_completions(
         let starts_in_thinking =
             effort.thinking_enabled() && !assistant_prefill_has_content(&plain_for_tc);
         let prep = super::multimodal::prepare_multimodal_prompt_and_guidance(
-            &state.tokenizer,
-            state.guidance.as_ref(),
+            &tokenizer,
+            Some(&state.guidance),
             actor.info().vision_config.as_ref(),
             actor.info().image_token_id,
             mm_messages,
@@ -413,8 +413,8 @@ pub(crate) async fn chat_completions(
         let starts_in_thinking =
             effort.thinking_enabled() && !assistant_prefill_has_content(&chat_messages);
         let (encoded, matcher) = prepare_prompt_and_guidance(
-            &state.tokenizer,
-            state.guidance.as_ref(),
+            &tokenizer,
+            Some(&state.guidance),
             chat_messages,
             tools,
             effort,
@@ -478,7 +478,7 @@ pub(crate) async fn chat_completions(
         let sse = build_openai_sse(
             rx,
             guard,
-            state.tokenizer.clone(),
+            tokenizer,
             completion_id,
             created,
             model_name,
@@ -495,7 +495,7 @@ pub(crate) async fn chat_completions(
             collect_openai_json(
                 rx,
                 guard,
-                state.tokenizer.clone(),
+                tokenizer,
                 completion_id,
                 created,
                 model_name,
@@ -1331,14 +1331,14 @@ pub(crate) async fn completions(
     let cancel = Arc::new(AtomicBool::new(false));
     let mut guard = RequestGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics), permit);
 
+    let tokenizer = state.tokenizer().await?;
     let prompt_for_tok = prompt_text.clone();
     let token_ids = if prompt_for_tok.len() <= 2048 {
-        state
-            .tokenizer
+        tokenizer
             .encode(&prompt_for_tok)
             .map_err(|e| ApiError::bad_request(e.to_string()))?
     } else {
-        let tok = state.tokenizer.clone();
+        let tok = tokenizer.clone();
         task::spawn_blocking(move || tok.encode(&prompt_for_tok))
             .await
             .map_err(|e| ApiError::internal(format!("completion tokenization failed: {e}")))?
@@ -1394,7 +1394,7 @@ pub(crate) async fn completions(
         let sse = build_completion_sse(
             rx,
             guard,
-            state.tokenizer.clone(),
+            tokenizer,
             completion_id,
             created,
             model_name,
@@ -1410,7 +1410,7 @@ pub(crate) async fn completions(
             collect_completion_json(
                 rx,
                 guard,
-                state.tokenizer.clone(),
+                tokenizer,
                 completion_id,
                 created,
                 model_name,

@@ -123,17 +123,17 @@ pub(crate) async fn snapshot_state(
     let mut _guard = RequestGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics), permit);
 
     let cfg = state.config.load();
+    let tokenizer = state.tokenizer().await?;
     let token_ids = if let Some(raw_prompt) = req.prompt {
         if raw_prompt.is_empty() {
             return Err(ApiError::bad_request("prompt must be non-empty"));
         }
         if raw_prompt.len() <= 2048 {
-            state
-                .tokenizer
+            tokenizer
                 .encode(&raw_prompt)
                 .map_err(|e| ApiError::bad_request(e.to_string()))?
         } else {
-            let tok = state.tokenizer.clone();
+            let tok = tokenizer.clone();
             task::spawn_blocking(move || tok.encode(&raw_prompt))
                 .await
                 .map_err(|e| ApiError::internal(format!("snapshot tokenization task failed: {e}")))?
@@ -147,7 +147,7 @@ pub(crate) async fn snapshot_state(
                 .map_or(ReasoningEffort::Low, |a| a.reasoning_effort)
         });
         let (encoded, _) = prepare_prompt_and_guidance(
-            &state.tokenizer,
+            &tokenizer,
             None,
             req.messages,
             req.tools,

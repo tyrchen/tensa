@@ -26,12 +26,12 @@ use axum::{
 use serde_json::json;
 use tensa_qwen4::{
     core::{ChatMessage, ReasoningEffort, ResponseConstraint, ToolDefinition, VERSION},
-    tokenizer::{EncodedChatPrompt, GuidanceFactory, GuidanceMatcher, Qwen4Tokenizer},
+    tokenizer::{EncodedChatPrompt, GuidanceMatcher, Qwen4Tokenizer},
 };
 use tensa_runtime::ModelLease;
 use tokio::{sync::OwnedSemaphorePermit, task};
 
-use super::{AppState, metrics::ServerMetrics, middleware::ApiError};
+use super::{AppState, LazyGuidanceFactory, metrics::ServerMetrics, middleware::ApiError};
 
 /// Validates the optional request `cache` directive (`"auto"` / `"drop"`).
 ///
@@ -232,7 +232,7 @@ fn estimate_chat_bytes(messages: &[ChatMessage], tools: &[ToolDefinition]) -> us
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_prompt_and_guidance(
     tokenizer: &Qwen4Tokenizer,
-    guidance: Option<&GuidanceFactory>,
+    guidance: Option<&LazyGuidanceFactory>,
     messages: Vec<ChatMessage>,
     tools: Vec<ToolDefinition>,
     effort: ReasoningEffort,
@@ -269,9 +269,12 @@ pub(crate) async fn prepare_prompt_and_guidance(
     task::spawn_blocking(move || {
         let matcher = match constraint {
             Some(ref c) => {
-                let factory = gf.as_ref().ok_or_else(|| {
-                    ApiError::bad_request("structured output guidance engine is unavailable")
-                })?;
+                let factory = gf
+                    .as_ref()
+                    .and_then(LazyGuidanceFactory::get_or_init)
+                    .ok_or_else(|| {
+                        ApiError::bad_request("structured output guidance engine is unavailable")
+                    })?;
                 Some(
                     factory
                         .create_matcher(c)

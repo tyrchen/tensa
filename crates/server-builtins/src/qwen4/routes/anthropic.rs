@@ -242,8 +242,9 @@ pub(crate) async fn count_tokens(
     let mut tools = convert_anthropic_tools(req.tools)?;
     apply_tool_choice(&tool_choice, &mut tools, &mut chat_messages, false)?;
 
+    let tokenizer = state.tokenizer().await?;
     let (encoded, _) = prepare_prompt_and_guidance(
-        &state.tokenizer,
+        &tokenizer,
         None,
         chat_messages,
         tools,
@@ -287,11 +288,7 @@ pub(crate) async fn create_message(
     } else {
         resolve_anthropic_effort(alias, req.thinking.as_ref())?
     };
-    let matcher_activate_after = if constraint.is_some() && effort.thinking_enabled() {
-        state.tokenizer.token_id("</think>")
-    } else {
-        None
-    };
+    let matcher_activate_after_thinking = constraint.is_some() && effort.thinking_enabled();
 
     let mut params = SamplingParams::default();
     params.temperature = req.temperature.unwrap_or(alias.default_temperature);
@@ -325,6 +322,10 @@ pub(crate) async fn create_message(
     let cache_drop = super::parse_cache_drop(req.cache.as_deref())?;
     let (actor, lease) = state.acquire_actor(keep_alive).await?;
     guard.attach_lease(lease);
+    let tokenizer = state.tokenizer().await?;
+    let matcher_activate_after = matcher_activate_after_thinking
+        .then(|| tokenizer.token_id("</think>"))
+        .flatten();
 
     let mut tools = convert_anthropic_tools(req.tools)?;
     let use_native_vision =
@@ -354,8 +355,8 @@ pub(crate) async fn create_message(
         let starts_in_thinking =
             effort.thinking_enabled() && !assistant_prefill_has_content(&plain_for_tc);
         let prep = super::multimodal::prepare_multimodal_prompt_and_guidance(
-            &state.tokenizer,
-            state.guidance.as_ref(),
+            &tokenizer,
+            Some(&state.guidance),
             actor.info().vision_config.as_ref(),
             actor.info().image_token_id,
             mm_messages,
@@ -387,8 +388,8 @@ pub(crate) async fn create_message(
         let starts_in_thinking =
             effort.thinking_enabled() && !assistant_prefill_has_content(&chat_messages);
         let (encoded, matcher) = prepare_prompt_and_guidance(
-            &state.tokenizer,
-            state.guidance.as_ref(),
+            &tokenizer,
+            Some(&state.guidance),
             chat_messages,
             tools,
             effort,
@@ -445,7 +446,7 @@ pub(crate) async fn create_message(
         let sse = build_anthropic_sse(
             rx,
             guard,
-            state.tokenizer.clone(),
+            tokenizer,
             msg_id,
             model_name,
             input_tokens_est,
@@ -461,7 +462,7 @@ pub(crate) async fn create_message(
             collect_anthropic_json(
                 rx,
                 guard,
-                state.tokenizer.clone(),
+                tokenizer,
                 msg_id,
                 model_name,
                 starts_in_thinking,

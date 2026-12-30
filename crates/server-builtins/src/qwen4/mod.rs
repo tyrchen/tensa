@@ -12,7 +12,12 @@ pub(crate) mod routes;
 pub mod store;
 pub mod telemetry;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    fmt,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
 
 use arc_swap::ArcSwap;
 use axum::{
@@ -71,6 +76,270 @@ pub enum ChatBackend {
     },
 }
 
+/// Lock-free-once-initialized lazy holder for [`Qwen4Tokenizer`] so on-demand `Qwen4`
+/// registration incurs zero startup parsing cost and zero idle tokenizer RAM until the first
+/// Qwen4 request or model load arrives.
+#[derive(Clone)]
+pub struct LazyQwen4Tokenizer {
+    inner: Arc<LazyQwen4TokenizerInner>,
+}
+
+enum LazyQwen4TokenizerInner {
+    Ready(Qwen4Tokenizer),
+    Deferred {
+        tokenizer_path: PathBuf,
+        chat_template_path: Option<PathBuf>,
+        ready: OnceLock<Qwen4Tokenizer>,
+        init_lock: Mutex<()>,
+    },
+}
+
+impl fmt::Debug for LazyQwen4Tokenizer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.inner.as_ref() {
+            LazyQwen4TokenizerInner::Ready(tok) => f
+                .debug_struct("LazyQwen4Tokenizer")
+                .field("loaded", &true)
+                .field("vocab_size", &tok.vocab_size())
+                .finish(),
+            LazyQwen4TokenizerInner::Deferred {
+                tokenizer_path,
+                ready,
+                ..
+            } => f
+                .debug_struct("LazyQwen4Tokenizer")
+                .field("loaded", &ready.get().is_some())
+                .field("tokenizer_path", tokenizer_path)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl LazyQwen4Tokenizer {
+    /// Wraps an already-loaded [`Qwen4Tokenizer`].
+    #[must_use]
+    pub fn ready(tokenizer: Qwen4Tokenizer) -> Self {
+        Self {
+            inner: Arc::new(LazyQwen4TokenizerInner::Ready(tokenizer)),
+        }
+    }
+
+    /// Defers loading `tokenizer.json` and optional `chat_template.jinja` until first use.
+    #[must_use]
+    pub fn from_files(tokenizer_path: PathBuf, chat_template_path: Option<PathBuf>) -> Self {
+        Self {
+            inner: Arc::new(LazyQwen4TokenizerInner::Deferred {
+                tokenizer_path,
+                chat_template_path,
+                ready: OnceLock::new(),
+                init_lock: Mutex::new(()),
+            }),
+        }
+    }
+
+    /// Returns `true` when the underlying [`Qwen4Tokenizer`] has already been initialized.
+    #[must_use]
+    pub fn is_loaded(&self) -> bool {
+        match self.inner.as_ref() {
+            LazyQwen4TokenizerInner::Ready(_) => true,
+            LazyQwen4TokenizerInner::Deferred { ready, .. } => ready.get().is_some(),
+        }
+    }
+
+    /// Lock-free fast-path borrow returning the tokenizer only if already initialized.
+    #[must_use]
+    pub fn try_get(&self) -> Option<Qwen4Tokenizer> {
+        match self.inner.as_ref() {
+            LazyQwen4TokenizerInner::Ready(tok) => Some(tok.clone()),
+            LazyQwen4TokenizerInner::Deferred { ready, .. } => ready.get().cloned(),
+        }
+    }
+
+    /// Returns the initialized [`Qwen4Tokenizer`], loading it synchronously at most once across
+    /// concurrent callers. Transient load errors are not cached so subsequent calls can recover.
+    ///
+    /// # Errors
+    ///
+    /// Returns a formatted error message if `tokenizer.json` or `chat_template.jinja` fails to
+    /// load.
+    pub fn get_or_init(&self) -> Result<Qwen4Tokenizer, String> {
+        match self.inner.as_ref() {
+            LazyQwen4TokenizerInner::Ready(tok) => Ok(tok.clone()),
+            LazyQwen4TokenizerInner::Deferred {
+                tokenizer_path,
+                chat_template_path,
+                ready,
+                init_lock,
+            } => {
+                if let Some(tok) = ready.get() {
+                    return Ok(tok.clone());
+                }
+                let _guard = init_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(tok) = ready.get() {
+                    return Ok(tok.clone());
+                }
+                let tok = Qwen4Tokenizer::from_files(tokenizer_path, chat_template_path.as_deref())
+                    .map_err(|err| {
+                        format!(
+                            "failed to load tokenizer {}: {err}",
+                            tokenizer_path.display()
+                        )
+                    })?;
+                let _ = ready.set(tok.clone());
+                Ok(tok)
+            }
+        }
+    }
+
+    /// Async wrapper that returns immediately on the lock-free fast path or offloads cold
+    /// initialization to [`tokio::task::spawn_blocking`] so Tokio workers never stall.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError`] if tokenizer loading fails.
+    pub async fn get_or_init_async(&self) -> Result<Qwen4Tokenizer, ApiError> {
+        if let Some(tok) = self.try_get() {
+            return Ok(tok);
+        }
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.get_or_init())
+            .await
+            .map_err(|err| {
+                ApiError::internal(format!("tokenizer initialization task failed: {err}"))
+            })?
+            .map_err(ApiError::internal)
+    }
+}
+
+impl From<Qwen4Tokenizer> for LazyQwen4Tokenizer {
+    fn from(tokenizer: Qwen4Tokenizer) -> Self {
+        Self::ready(tokenizer)
+    }
+}
+
+/// Lock-free-once-initialized lazy holder for [`GuidanceFactory`] so building the 248k-token
+/// `llguidance` `TokTrie` is skipped at `tensa serve` startup and on all unconstrained requests,
+/// running only on the first request that actually requires structured output constraints.
+#[derive(Clone)]
+pub struct LazyGuidanceFactory {
+    inner: Arc<LazyGuidanceFactoryInner>,
+}
+
+enum LazyGuidanceFactoryInner {
+    Disabled,
+    Ready(GuidanceFactory),
+    Deferred {
+        tokenizer_path: PathBuf,
+        ready: OnceLock<Option<GuidanceFactory>>,
+    },
+}
+
+impl fmt::Debug for LazyGuidanceFactory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.inner.as_ref() {
+            LazyGuidanceFactoryInner::Disabled => f
+                .debug_struct("LazyGuidanceFactory")
+                .field("enabled", &false)
+                .finish(),
+            LazyGuidanceFactoryInner::Ready(_) => f
+                .debug_struct("LazyGuidanceFactory")
+                .field("loaded", &true)
+                .finish(),
+            LazyGuidanceFactoryInner::Deferred {
+                tokenizer_path,
+                ready,
+            } => f
+                .debug_struct("LazyGuidanceFactory")
+                .field("loaded", &ready.get().is_some())
+                .field("tokenizer_path", tokenizer_path)
+                .finish(),
+        }
+    }
+}
+
+impl LazyGuidanceFactory {
+    /// Creates a permanently disabled guidance slot (used by tests without structured output).
+    #[must_use]
+    pub fn disabled() -> Self {
+        Self {
+            inner: Arc::new(LazyGuidanceFactoryInner::Disabled),
+        }
+    }
+
+    /// Wraps an already-built [`GuidanceFactory`].
+    #[must_use]
+    pub fn ready(factory: GuidanceFactory) -> Self {
+        Self {
+            inner: Arc::new(LazyGuidanceFactoryInner::Ready(factory)),
+        }
+    }
+
+    /// Defers reading `tokenizer_path` and building `TokTrie` until the first structured-output
+    /// request arrives.
+    #[must_use]
+    pub fn from_tokenizer_path(tokenizer_path: PathBuf) -> Self {
+        Self {
+            inner: Arc::new(LazyGuidanceFactoryInner::Deferred {
+                tokenizer_path,
+                ready: OnceLock::new(),
+            }),
+        }
+    }
+
+    /// Returns `true` when guidance initialization has already been attempted/completed.
+    #[must_use]
+    pub fn is_loaded(&self) -> bool {
+        match self.inner.as_ref() {
+            LazyGuidanceFactoryInner::Disabled => false,
+            LazyGuidanceFactoryInner::Ready(_) => true,
+            LazyGuidanceFactoryInner::Deferred { ready, .. } => ready.get().is_some(),
+        }
+    }
+
+    /// Returns the initialized [`GuidanceFactory`], constructing it at most once across
+    /// concurrent callers. Call only from a blocking thread (`spawn_blocking`).
+    #[must_use]
+    pub fn get_or_init(&self) -> Option<GuidanceFactory> {
+        match self.inner.as_ref() {
+            LazyGuidanceFactoryInner::Disabled => None,
+            LazyGuidanceFactoryInner::Ready(factory) => Some(factory.clone()),
+            LazyGuidanceFactoryInner::Deferred {
+                tokenizer_path,
+                ready,
+            } => ready
+                .get_or_init(|| {
+                    GuidanceFactory::from_tokenizer_file(tokenizer_path, None)
+                        .inspect_err(|err| {
+                            tracing::warn!(
+                                path = %tokenizer_path.display(),
+                                error = %err,
+                                "structured output guidance factory unavailable"
+                            );
+                        })
+                        .ok()
+                })
+                .clone(),
+        }
+    }
+}
+
+impl From<Option<GuidanceFactory>> for LazyGuidanceFactory {
+    fn from(opt: Option<GuidanceFactory>) -> Self {
+        match opt {
+            Some(factory) => Self::ready(factory),
+            None => Self::disabled(),
+        }
+    }
+}
+
+impl From<GuidanceFactory> for LazyGuidanceFactory {
+    fn from(factory: GuidanceFactory) -> Self {
+        Self::ready(factory)
+    }
+}
+
 /// Shared lock-free state cloned into every Qwen4 chat/state/conversation route handler.
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -78,10 +347,12 @@ pub struct AppState {
     pub config: Arc<ArcSwap<ServerConfig>>,
     /// Backing inference actor source (fixed handle or on-demand `ModelManager`).
     pub backend: ChatBackend,
-    /// Pure Rust Qwen4 BPE tokenizer + Jinja chat template renderer.
-    pub tokenizer: Qwen4Tokenizer,
-    /// Optional in-process `llguidance` structured output factory.
-    pub guidance: Option<GuidanceFactory>,
+    /// Pure Rust Qwen4 BPE tokenizer + Jinja chat template renderer (lazily initialized on first
+    /// Qwen4 request or model load).
+    pub tokenizer: LazyQwen4Tokenizer,
+    /// Optional in-process `llguidance` structured output factory (lazily initialized on first
+    /// structured-output request).
+    pub guidance: LazyGuidanceFactory,
     /// Atomic Prometheus telemetry counters and latency sums.
     pub metrics: Arc<ServerMetrics>,
     /// Bounded in-flight concurrency gate protecting the single GPU queue.
@@ -93,6 +364,15 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Resolves the shared [`Qwen4Tokenizer`], initializing it once off the Tokio worker pool on
+    /// first use.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError`] if lazy tokenizer initialization fails.
+    pub async fn tokenizer(&self) -> Result<Qwen4Tokenizer, ApiError> {
+        self.tokenizer.get_or_init_async().await
+    }
     /// Acquires a live [`ActorHandle`] and an optional RAII [`ModelLease`] (which must be attached
     /// to [`routes::RequestGuard`] so the model stays resident for the entire request/stream).
     ///

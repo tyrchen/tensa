@@ -205,6 +205,103 @@ impl SafetensorsRepo {
         Self::open_shards(&shard_paths, model_dir)
     }
 
+    /// Probes all tensor names in `model_dir` with minimal I/O, suitable for control-plane
+    /// checkpoint inspection during on-demand registration.
+    ///
+    /// - For sharded checkpoints (`model.safetensors.index.json`), reads **only** the shard index
+    ///   without opening any `.safetensors` shard files.
+    /// - For single-file checkpoints (`model.safetensors`), parses **only** the JSON header keys
+    ///   without allocating tensor metadata or emitting device-upload indexing logs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] on missing index/weights, symlink escapes, or corrupt headers.
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    pub fn probe_tensor_names(model_dir: &Path) -> Result<Vec<String>> {
+        const KERNEL: &str = "SafetensorsRepo::probe_tensor_names";
+        let root = CheckpointRoot::open(model_dir)?;
+        if let Some((idx, _)) = ShardIndex::load_with_bytes_in_kernel(&root, KERNEL)? {
+            return Ok(idx.weight_map.into_keys().collect());
+        }
+        let single_name = FileName::parse(ShardIndex::SINGLE_FILE_NAME).map_err(|e| {
+            BackendError::InvalidArgs {
+                kernel: KERNEL,
+                reason: e.to_string(),
+            }
+        })?;
+        let Some(canonical_single) = root.resolve_optional_file_with_kernel(
+            &single_name,
+            ShardIndex::SINGLE_FILE_NAME,
+            KERNEL,
+        )?
+        else {
+            return Err(BackendError::InvalidArgs {
+                kernel: KERNEL,
+                reason: format!("no safetensors files found in {}", model_dir.display()),
+            });
+        };
+        let file = File::open(&canonical_single)?;
+        let file_len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+        let mut len_buf = [0_u8; 8];
+        file.read_exact_at(&mut len_buf, 0)?;
+        let header_len = usize::try_from(u64::from_le_bytes(len_buf)).map_err(|_| {
+            BackendError::InvalidArgs {
+                kernel: KERNEL,
+                reason: format!("corrupt header length in {}", canonical_single.display()),
+            }
+        })?;
+        if header_len == 0 || header_len > 256 * 1024 * 1024 {
+            return Err(BackendError::InvalidArgs {
+                kernel: KERNEL,
+                reason: format!(
+                    "invalid header length {header_len} in {}",
+                    canonical_single.display()
+                ),
+            });
+        }
+        let data_base =
+            8_usize
+                .checked_add(header_len)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: KERNEL,
+                    reason: format!("header offset overflow in {}", canonical_single.display()),
+                })?;
+        if data_base > file_len {
+            return Err(BackendError::InvalidArgs {
+                kernel: KERNEL,
+                reason: format!(
+                    "header end {data_base} exceeds file length {file_len} in {}",
+                    canonical_single.display()
+                ),
+            });
+        }
+        let mut header_bytes = vec![0_u8; header_len];
+        file.read_exact_at(&mut header_bytes, 8)?;
+        let parsed: HashMap<String, serde::de::IgnoredAny> = serde_json::from_slice(&header_bytes)
+            .map_err(|e| BackendError::InvalidArgs {
+                kernel: KERNEL,
+                reason: format!(
+                    "failed to parse header JSON of {}: {e}",
+                    canonical_single.display()
+                ),
+            })?;
+        Ok(parsed
+            .into_keys()
+            .filter(|name| name != "__metadata__")
+            .collect())
+    }
+
+    /// Returns `true` if any tensor name in `model_dir` matches `pred`, using
+    /// [`Self::probe_tensor_names`] without opening sharded `.safetensors` files.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`Self::probe_tensor_names`] errors.
+    pub fn any_tensor_name(model_dir: &Path, mut pred: impl FnMut(&str) -> bool) -> Result<bool> {
+        let names = Self::probe_tensor_names(model_dir)?;
+        Ok(names.iter().any(|name| pred(name)))
+    }
+
     /// Opens a single explicit `.safetensors` file for direct-`pread` loading.
     ///
     /// # Errors
@@ -845,5 +942,82 @@ impl SafetensorsRepo {
             .total_payload_bytes()
             .saturating_add(extra_overhead_bytes);
         Self::preflight_bytes(dev, needed, label)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod probe_tests {
+    use super::*;
+
+    fn write_minimal_safetensors(path: &Path, header: &str, payload: &[u8]) {
+        let header_bytes = header.as_bytes();
+        let mut buf = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+        buf.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(header_bytes);
+        buf.extend_from_slice(payload);
+        std::fs::write(path, buf).expect("write safetensors");
+    }
+
+    #[test]
+    fn test_should_probe_sharded_tensor_names_without_opening_shard_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Intentionally omit the referenced shard files on disk: `probe_tensor_names` must read
+        // only `model.safetensors.index.json` and never open `.safetensors` shard files.
+        let index = serde_json::json!({
+            "metadata": { "total_size": 128 },
+            "weight_map": {
+                "model.visual.patch_embed.weight": "model-00001-of-00002.safetensors",
+                "backbone.layers.0.mixer.in_proj.weight_scale_2": "model-00002-of-00002.safetensors"
+            }
+        });
+        std::fs::write(
+            dir.path().join("model.safetensors.index.json"),
+            serde_json::to_vec(&index).expect("serialize index"),
+        )
+        .expect("write index");
+
+        let mut names = SafetensorsRepo::probe_tensor_names(dir.path()).expect("probe index");
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "backbone.layers.0.mixer.in_proj.weight_scale_2",
+                "model.visual.patch_embed.weight",
+            ]
+        );
+        assert!(
+            SafetensorsRepo::any_tensor_name(dir.path(), |n| n.starts_with("model.visual."))
+                .expect("any_tensor_name")
+        );
+        assert!(
+            !SafetensorsRepo::any_tensor_name(dir.path(), |n| n.starts_with("nonexistent."))
+                .expect("any_tensor_name negative")
+        );
+        // Full `SafetensorsRepo::open` must still fail because shard files are absent.
+        assert!(SafetensorsRepo::open(dir.path()).is_err());
+    }
+
+    #[test]
+    fn test_should_probe_single_file_header_keys_and_exclude_metadata() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let header = r#"{"__metadata__":{"format":"pt"},"a.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"b.bias":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}}"#;
+        write_minimal_safetensors(&dir.path().join("model.safetensors"), header, &[0_u8; 8]);
+
+        let mut names = SafetensorsRepo::probe_tensor_names(dir.path()).expect("probe single file");
+        names.sort();
+        assert_eq!(names, vec!["a.weight", "b.bias"]);
+    }
+
+    #[test]
+    fn test_should_reject_corrupt_single_file_header_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Header claims 4096 bytes in a 16-byte file.
+        let mut corrupt = Vec::new();
+        corrupt.extend_from_slice(&4096_u64.to_le_bytes());
+        corrupt.extend_from_slice(b"short");
+        std::fs::write(dir.path().join("model.safetensors"), corrupt).expect("write corrupt");
+
+        assert!(SafetensorsRepo::probe_tensor_names(dir.path()).is_err());
     }
 }
