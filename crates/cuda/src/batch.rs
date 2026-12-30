@@ -1490,6 +1490,22 @@ impl KernelEncoder<CudaContext> for CommandBatch {
                 // Keep `m == 1` on `f32_gemv` for optimal memory-bound matvec bandwidth.
                 desc.m >= 2 && macs >= CUBLASLT_F32_MIN_MACS
             }
+            (DType::I8, DType::I32) => {
+                // SM75+ INT8 Tensor Cores (`CUDA_R_8I x CUDA_R_8I -> CUDA_R_32I`, `Nt` layout,
+                // alpha=1.0, beta=0.0, no bias epilogue; rowwise rescaling + bias runs in a
+                // separate epilogue kernel).
+                self.compute_capability >= (7, 5)
+                    && desc.layout == GemmLayout::Nt
+                    && bias.is_none()
+                    && (desc.alpha - 1.0).abs() == 0.0
+                    && desc.beta == 0.0
+                    && macs >= CUBLASLT_MIN_MACS
+                    && desc.m >= 4
+                    && desc.n >= 4
+                    && desc.k >= 4
+                    && desc.n.is_multiple_of(4)
+                    && desc.k.is_multiple_of(4)
+            }
             _ => false,
         };
         if !dtype_ok {

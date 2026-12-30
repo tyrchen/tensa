@@ -826,6 +826,32 @@ impl<B: Backend> ScopedBatch<B> {
         let _ = self.inner.borrow_mut().barrier();
     }
 
+    /// Attempts to encode a hardware-accelerated GEMM (`cuBLASLt` on CUDA) directly into this
+    /// command batch, returning `Ok(true)` if handled or `Ok(false)` when callers should fall
+    /// back to compute shader kernels.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] on invalid buffer extents or backend failure.
+    pub fn try_encode_gemm(
+        &self,
+        a: BufferSlice<'_, B>,
+        b: BufferSlice<'_, B>,
+        bias: Option<BufferSlice<'_, B>>,
+        c: BufferSlice<'_, B>,
+        desc: crate::GemmDescriptor,
+    ) -> Result<bool> {
+        let av = a.buffer.inner().slice(a.offset, a.len)?;
+        let bv = b.buffer.inner().slice(b.offset, b.len)?;
+        let bias_v = match bias {
+            Some(s) => Some(s.buffer.inner().slice(s.offset, s.len)?),
+            None => None,
+        };
+        let cv = c.buffer.inner().slice(c.offset, c.len)?;
+        self.inner
+            .borrow_mut()
+            .try_encode_gemm(av, bv, bias_v, cv, desc)
+    }
+
     /// Ends encoding and commits the command batch asynchronously without blocking the host CPU.
     #[must_use]
     pub fn commit_async(self) -> ScopedInflightBatch<B> {

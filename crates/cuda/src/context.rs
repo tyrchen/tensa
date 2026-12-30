@@ -1145,6 +1145,92 @@ impl CudaContext {
         Ok(true)
     }
 
+    /// Whether `cuBLASLt` Tensor Core GEMM routing is enabled on this context.
+    #[must_use]
+    pub const fn cublaslt_enabled(&self) -> bool {
+        self.cublaslt_enabled
+    }
+
+    /// Executes SM75+ `cublasLtMatmul` with `CUDA_R_8I` inputs and `CUDA_R_32I` output on the
+    /// context's in-order stream (`Y[M, N] = X[M, K] @ W[N, K]^T`, `clade:DES-578` §4).
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] on bounds violation or cuBLASLt execution failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_cublaslt_int8_gemm_i32(
+        &self,
+        x_i8: CudaView<'_>,
+        w_i8: CudaView<'_>,
+        out_i32: CudaView<'_>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<bool> {
+        if !self.cublaslt_enabled
+            || self.compute_capability < (7, 5)
+            || !k.is_multiple_of(4)
+            || !n.is_multiple_of(4)
+            || m == 0
+            || n == 0
+            || k == 0
+        {
+            return Ok(false);
+        }
+        let x_need = m.checked_mul(k).ok_or_else(|| BackendError::InvalidArgs {
+            kernel: "cublaslt_int8_gemm_i32",
+            reason: "x_i8 size overflow".to_owned(),
+        })?;
+        let w_need = n.checked_mul(k).ok_or_else(|| BackendError::InvalidArgs {
+            kernel: "cublaslt_int8_gemm_i32",
+            reason: "w_i8 size overflow".to_owned(),
+        })?;
+        let y_need = m
+            .checked_mul(n)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "cublaslt_int8_gemm_i32",
+                reason: "out_i32 size overflow".to_owned(),
+            })?;
+        if x_i8.len_bytes() < x_need || w_i8.len_bytes() < w_need || out_i32.len_bytes() < y_need {
+            return Err(BackendError::InvalidArgs {
+                kernel: "cublaslt_int8_gemm_i32",
+                reason: "device buffer too small for INT8 GEMM dimensions".to_owned(),
+            });
+        }
+
+        self.ctx
+            .bind_to_thread()
+            .map_err(|e| BackendError::Execution(format!("cuCtxSetCurrent failed: {e}")))?;
+        self.dirty_mirrors
+            .flush_all(self.stream.cu_stream(), None)?;
+
+        let mut guard = self
+            .cublaslt
+            .lock()
+            .map_err(|_| BackendError::Execution("cublasLt handle mutex poisoned".to_owned()))?;
+        if guard.is_none() {
+            match CublasLtFp8::try_new(self.compute_capability)? {
+                Some(h) => *guard = Some(h),
+                None => return Ok(false),
+            }
+        }
+        let Some(handle) = guard.as_mut() else {
+            return Ok(false);
+        };
+        handle.int8_gemm_i32(
+            &self.stream,
+            0,
+            x_i8.device_ptr(),
+            w_i8.device_ptr(),
+            out_i32.device_ptr(),
+            m,
+            n,
+            k,
+        )?;
+        out_i32.allocation().mark_device_dirty();
+        Ok(true)
+    }
+
     /// Executes a general row-major `cuBLASLt` training/inference GEMM (`NT`, `NN`, or `TN`) on
     /// the compute stream (`BF16`, `F16`, or `F32` inputs; `BF16`, `F16`, or `F32` output).
     ///
