@@ -669,4 +669,39 @@ impl SafetensorsRepo {
     pub fn is_empty(&self) -> bool {
         self.tensors.is_empty()
     }
+
+    /// Sum of raw payload bytes across all indexed tensors.
+    #[must_use]
+    pub fn total_payload_bytes(&self) -> u64 {
+        self.tensors
+            .values()
+            .fold(0_u64, |acc, meta| acc.saturating_add(meta.len_bytes as u64))
+    }
+
+    /// Pre-flight check ensuring the indexed tensors plus `extra_overhead_bytes` (KV cache,
+    /// scratch, dequantization headroom) fit safely within live OS/GPU memory and cross-process
+    /// reservations (`clade:RFC-169`, `clade:DES-577`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InsufficientMemory`] when safe available memory or wired headroom
+    /// is insufficient.
+    pub fn preflight_memory_check<B: Backend>(
+        &self,
+        dev: &B,
+        extra_overhead_bytes: u64,
+        label: &str,
+    ) -> Result<Option<crate::memory_guard::MemoryReservation>> {
+        let needed = self
+            .total_payload_bytes()
+            .saturating_add(extra_overhead_bytes);
+        let res = crate::memory_guard::CrossProcessMemoryGuard::default().reserve(
+            dev.memory_telemetry().as_ref(),
+            needed,
+            label,
+            None,
+        )?;
+        dev.check_memory_available(needed, label)?;
+        Ok(res)
+    }
 }

@@ -15,6 +15,7 @@
 pub mod buffer;
 pub mod context;
 pub mod encoder;
+mod memory;
 pub mod model_runtime;
 mod mtl4;
 

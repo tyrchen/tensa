@@ -937,6 +937,20 @@ impl Backend for MetalContext {
         self.device.recommendedMaxWorkingSetSize()
     }
 
+    fn memory_telemetry(&self) -> Option<tensa_core::MemoryTelemetry> {
+        crate::memory::sample_macos_memory_telemetry(&self.device)
+    }
+
+    fn map_readonly_file(
+        &self,
+        path: &std::path::Path,
+        offset: u64,
+        len_bytes: usize,
+    ) -> Result<MetalBuffer> {
+        let tracker = self.mtl4.as_ref().map(|rt| rt.tracker());
+        MetalBuffer::from_readonly_file(&self.device, path, offset, len_bytes, tracker)
+    }
+
     fn alloc_buffer(&self, len_bytes: usize, placement: Placement) -> Result<MetalBuffer> {
         let tracker = self.mtl4.as_ref().map(|rt| rt.tracker());
         MetalBuffer::alloc(&self.device, len_bytes, placement, tracker)
@@ -1224,6 +1238,24 @@ impl Backend for MetalContext {
                 mtl4_queue: None,
                 allocated_bytes: total_bytes,
                 buffer_count: buffers.len(),
+            });
+        }
+        if let Some(telemetry) = self.memory_telemetry()
+            && let Err(err) =
+                tensa_core::MemoryPolicy::default().check_wiring(&telemetry, total_bytes)
+        {
+            tracing::warn!(
+                buffers = buffers.len(),
+                requested_mib = total_bytes / (1024 * 1024),
+                error = %err,
+                "skipping MTLResidencySet hard wiring to protect macOS wired memory headroom"
+            );
+            return Ok(MetalResidencySet {
+                raw: None,
+                queue: self.queue.clone(),
+                mtl4_queue: None,
+                allocated_bytes: 0,
+                buffer_count: 0,
             });
         }
 

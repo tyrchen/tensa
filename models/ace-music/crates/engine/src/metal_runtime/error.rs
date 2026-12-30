@@ -50,6 +50,7 @@ impl From<tensa_core::BackendError> for MetalError {
             tensa_core::BackendError::NoDevice => Self::NoDevice,
             tensa_core::BackendError::CreationFailed(msg)
             | tensa_core::BackendError::Allocation(msg) => Self::Init(msg),
+            tensa_core::BackendError::InsufficientMemory(info) => Self::Init(info.to_string()),
             tensa_core::BackendError::Pipeline { name, reason } => {
                 Self::MissingKernel(format!("{name}: {reason}"))
             }

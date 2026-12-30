@@ -440,9 +440,11 @@ pub async fn serve_listener_with_shutdown(
     let local_addr = tcp_listener.local_addr()?;
     tracing::info!(addr = %local_addr, "tensa HTTP server listening");
 
-    let _registry = EndpointRegistryGuard::register(
+    let _registry = EndpointRegistryGuard::register_with_uds(
+        &EndpointRegistryGuard::default_dir(),
         "tensa",
         local_addr,
+        uds_path.as_deref(),
         &model_summary,
         "native",
         capabilities,

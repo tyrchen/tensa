@@ -5,6 +5,44 @@ use thiserror::Error;
 /// Result alias for GPU backend operations.
 pub type Result<T> = std::result::Result<T, BackendError>;
 
+/// Detailed telemetry payload for [`BackendError::InsufficientMemory`], boxed inside the enum to
+/// keep `size_of::<BackendError>()` small on hot paths (`clade:RFC-169`, `clade:DES-577`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsufficientMemoryError {
+    /// Bytes requested by the caller.
+    pub needed_bytes: u64,
+    /// Safe available bytes remaining after OS/wired reserves and peer reservations.
+    pub available_bytes: u64,
+    /// Total physical RAM (unified memory) or GPU VRAM in bytes.
+    pub total_bytes: u64,
+    /// Global wired memory bytes (`0` on non-unified backends).
+    pub wired_bytes: u64,
+    /// Effective wired memory ceiling in bytes (`0` when not applicable).
+    pub wired_limit_bytes: u64,
+    /// Human-readable OS memory pressure tier (`normal`, `warning`, `critical`).
+    pub pressure: String,
+    /// Caller operation or model identifier.
+    pub reason: String,
+}
+
+impl std::fmt::Display for InsufficientMemoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const GIB: f64 = 1_073_741_824.0;
+        write!(
+            f,
+            "insufficient memory for '{}': need {:.2} GiB, safe available {:.2} GiB (total {:.2} \
+             GiB, wired {:.2}/{:.2} GiB, pressure={})",
+            self.reason,
+            (self.needed_bytes as f64) / GIB,
+            (self.available_bytes as f64) / GIB,
+            (self.total_bytes as f64) / GIB,
+            (self.wired_bytes as f64) / GIB,
+            (self.wired_limit_bytes as f64) / GIB,
+            self.pressure,
+        )
+    }
+}
+
 /// Errors returned by device initialization, kernel library loading, memory allocation,
 /// checkpoint loading, or kernel dispatch on any GPU backend.
 #[derive(Debug, Error)]
@@ -29,6 +67,11 @@ pub enum BackendError {
     /// Buffer allocation or arena reservation failed or overflowed.
     #[error("GPU buffer allocation failed: {0}")]
     Allocation(String),
+
+    /// Host or device available memory / wired headroom / memory pressure cannot safely satisfy
+    /// the requested allocation (`clade:RFC-169`, `clade:DES-577`).
+    #[error("{0}")]
+    InsufficientMemory(Box<InsufficientMemoryError>),
 
     /// Invalid tensor shape, alignment, quantization spec, or dispatch parameter.
     #[error("invalid GPU kernel argument ({kernel}): {reason}")]

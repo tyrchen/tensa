@@ -14,7 +14,9 @@ readme.workspace = true
 
 [dependencies]
 blake3.workspace = true
+block2.workspace = true
 dispatch2.workspace = true
+memmap2.workspace = true
 objc2.workspace = true
 objc2-foundation.workspace = true
 objc2-metal.workspace = true
@@ -23,6 +25,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+tempfile.workspace = true
 tensa-conformance.workspace = true
 
 # Isolated unsafe FFI boundary crate for objc2-metal (`clade:RFC-109`).

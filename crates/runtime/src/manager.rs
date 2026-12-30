@@ -9,7 +9,9 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use tensa_core::{Backend, DeviceKind, MetalTier};
+use tensa_core::{
+    Backend, CrossProcessMemoryGuard, DeviceKind, MemoryPolicy, MemoryTelemetry, MetalTier,
+};
 use tokio::sync::{Notify, broadcast, oneshot};
 
 use crate::{
@@ -45,6 +47,12 @@ pub trait MemoryDriver: fmt::Debug + Send + Sync + 'static {
 
     /// Hardware recommended maximum GPU working set in bytes.
     fn recommended_max_working_set_bytes(&self) -> u64;
+
+    /// Live host/device memory telemetry (available RAM/VRAM, wired bytes, OS pressure) when
+    /// supported by the backend (`clade:RFC-169`, `clade:DES-577`).
+    fn memory_telemetry(&self) -> Option<MemoryTelemetry> {
+        None
+    }
 
     /// Runs `f` inside the backend's memory-reclamation scope (e.g. Objective-C
     /// `@autoreleasepool` on Apple Metal) to drop GPU buffers cleanly.
@@ -90,6 +98,10 @@ impl<B: Backend> MemoryDriver for BackendMemoryDriver<B> {
 
     fn recommended_max_working_set_bytes(&self) -> u64 {
         self.backend.recommended_max_working_set_bytes()
+    }
+
+    fn memory_telemetry(&self) -> Option<MemoryTelemetry> {
+        self.backend.memory_telemetry()
     }
 
     fn reclaim(&self, f: Box<dyn FnOnce() + Send>) {
@@ -152,6 +164,19 @@ pub struct RuntimeStatus {
     pub loaded_models: usize,
     /// Total number of registered models in the catalog.
     pub registered_models: usize,
+    /// Live safe available system/GPU memory bytes (after OS/wired reserves and peer
+    /// reservations).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_available_bytes: Option<u64>,
+    /// Live global wired memory bytes on unified-memory hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_wired_bytes: Option<u64>,
+    /// Live OS memory pressure tier (`"normal"`, `"warning"`, `"critical"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_pressure: Option<String>,
+    /// Effective dynamic budget (`min(configured budget, tracked + live safe available)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_budget_bytes: Option<u64>,
 }
 
 /// Live events emitted over `/v1/runtime/events` (SSE) to drive Studio's top resource bar.
@@ -460,6 +485,26 @@ impl ModelManager {
             DeviceKind::Cuda => "cuda",
             DeviceKind::Cpu => "cpu",
         };
+        let telemetry = self.inner.driver.memory_telemetry();
+        let (system_available_bytes, system_wired_bytes, memory_pressure, effective_budget_bytes) =
+            if let Some(tel) = telemetry {
+                let policy = MemoryPolicy::default();
+                let peers = CrossProcessMemoryGuard::default().inspect_peers();
+                let safe_avail = policy.safe_available_bytes(&tel, peers.total_peer_reserved_bytes);
+                let eff_budget = self
+                    .inner
+                    .memory_budget_bytes
+                    .min(tracked_model_bytes.saturating_add(safe_avail));
+                (
+                    Some(safe_avail),
+                    Some(tel.wired_bytes),
+                    Some(tel.pressure.as_str().to_owned()),
+                    Some(eff_budget),
+                )
+            } else {
+                (None, None, None, None)
+            };
+
         RuntimeStatus {
             device_name: self.inner.driver.device_name(),
             backend: backend.to_owned(),
@@ -477,7 +522,26 @@ impl ModelManager {
             tracked_model_bytes,
             loaded_models,
             registered_models,
+            system_available_bytes,
+            system_wired_bytes,
+            memory_pressure,
+            effective_budget_bytes,
         }
+    }
+
+    fn effective_budget_for_tracked(&self, tracked_used: u64) -> u64 {
+        if !MemoryPolicy::is_enabled() {
+            return self.inner.memory_budget_bytes;
+        }
+        let Some(tel) = self.inner.driver.memory_telemetry() else {
+            return self.inner.memory_budget_bytes;
+        };
+        let peers = CrossProcessMemoryGuard::default().inspect_peers();
+        let safe_avail =
+            MemoryPolicy::default().safe_available_bytes(&tel, peers.total_peer_reserved_bytes);
+        self.inner
+            .memory_budget_bytes
+            .min(tracked_used.saturating_add(safe_avail))
     }
 
     /// Returns a sorted snapshot of every registered model and its live state.
@@ -583,7 +647,8 @@ impl ModelManager {
                     ModelState::Unloaded => {
                         let needed = target.descriptor.estimated_bytes;
                         let used = compute_tracked_bytes(&guard);
-                        if used.saturating_add(needed) > self.inner.memory_budget_bytes {
+                        let effective_budget = self.effective_budget_for_tracked(used);
+                        if used.saturating_add(needed) > effective_budget {
                             // Collect idle, unpinned LRU victims until we have room.
                             let mut victims: Vec<(String, Instant, u64)> = guard
                                 .iter()
@@ -600,20 +665,18 @@ impl ModelManager {
                             let mut projected = used;
                             let mut to_evict = Vec::new();
                             for (vid, _, bytes) in victims {
-                                if projected.saturating_add(needed)
-                                    <= self.inner.memory_budget_bytes
-                                {
+                                if projected.saturating_add(needed) <= effective_budget {
                                     break;
                                 }
                                 projected = projected.saturating_sub(bytes);
                                 to_evict.push(vid);
                             }
 
-                            if projected.saturating_add(needed) > self.inner.memory_budget_bytes {
+                            if projected.saturating_add(needed) > effective_budget {
                                 return Err(RuntimeError::MemoryBudgetExceeded {
                                     needed_bytes: needed,
                                     used_bytes: used,
-                                    budget_bytes: self.inner.memory_budget_bytes,
+                                    budget_bytes: effective_budget,
                                     retry_after_s: 5,
                                 });
                             }
@@ -723,8 +786,22 @@ impl ModelManager {
                     });
 
                     let desc_for_task = descriptor.clone();
-                    let load_res =
-                        tokio::task::spawn_blocking(move || loader.load(&desc_for_task)).await;
+                    let driver_for_task = Arc::clone(&self.inner.driver);
+                    let load_res = tokio::task::spawn_blocking(move || {
+                        let tel = driver_for_task.memory_telemetry();
+                        let _reservation = if tel.is_some() {
+                            CrossProcessMemoryGuard::default().reserve(
+                                tel.as_ref(),
+                                desc_for_task.estimated_bytes,
+                                &desc_for_task.id,
+                                None,
+                            )?
+                        } else {
+                            None
+                        };
+                        loader.load(&desc_for_task)
+                    })
+                    .await;
                     cancel_guard.active = false;
                     let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(0);
 
@@ -780,6 +857,21 @@ impl ModelManager {
                                 elapsed_ms,
                             });
                             notify.notify_waiters();
+                            if let RuntimeError::Backend(
+                                tensa_core::BackendError::InsufficientMemory(info),
+                            ) = err
+                            {
+                                let tracked_now = {
+                                    let guard = lock_or_recover(&self.inner.slots);
+                                    compute_tracked_bytes(&guard)
+                                };
+                                return Err(RuntimeError::MemoryBudgetExceeded {
+                                    needed_bytes: info.needed_bytes,
+                                    used_bytes: tracked_now,
+                                    budget_bytes: tracked_now.saturating_add(info.available_bytes),
+                                    retry_after_s: 5,
+                                });
+                            }
                             return Err(RuntimeError::LoadFailed {
                                 id: model_id.to_owned(),
                                 reason,
@@ -864,11 +956,13 @@ impl ModelManager {
                     non_evictable = non_evictable.saturating_add(bytes);
                 }
             }
-            if non_evictable.saturating_add(extra_needed) > self.inner.memory_budget_bytes {
+            let total_tracked = compute_tracked_bytes(&guard);
+            let effective_budget = self.effective_budget_for_tracked(total_tracked);
+            if non_evictable.saturating_add(extra_needed) > effective_budget {
                 return Err(RuntimeError::MemoryBudgetExceeded {
                     needed_bytes: extra_needed,
                     used_bytes: non_evictable,
-                    budget_bytes: self.inner.memory_budget_bytes,
+                    budget_bytes: effective_budget,
                     retry_after_s: 5,
                 });
             }
@@ -1492,6 +1586,101 @@ mod tests {
             .await;
         assert!(matches!(
             err,
+            Err(RuntimeError::MemoryBudgetExceeded { .. })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_live_telemetry_caps_effective_budget_and_blocks_under_pressure()
+    -> anyhow::Result<()> {
+        #[derive(Debug)]
+        struct TelemetryMockDriver {
+            allocated: Arc<AtomicU64>,
+            telemetry: Arc<std::sync::Mutex<tensa_core::MemoryTelemetry>>,
+        }
+        impl MemoryDriver for TelemetryMockDriver {
+            fn device_name(&self) -> String {
+                "TelemetryMock".to_owned()
+            }
+            fn device_kind(&self) -> DeviceKind {
+                DeviceKind::Metal
+            }
+            fn metal_tier(&self) -> Option<MetalTier> {
+                Some(MetalTier::Metal4)
+            }
+            fn current_allocated_bytes(&self) -> u64 {
+                self.allocated.load(Ordering::Relaxed)
+            }
+            fn recommended_max_working_set_bytes(&self) -> u64 {
+                48 * 1024 * 1024 * 1024
+            }
+            fn memory_telemetry(&self) -> Option<tensa_core::MemoryTelemetry> {
+                Some(*self.telemetry.lock().expect("lock telemetry"))
+            }
+            fn reclaim(&self, f: Box<dyn FnOnce() + Send>) {
+                f();
+            }
+        }
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let tel_state = Arc::new(std::sync::Mutex::new(tensa_core::MemoryTelemetry {
+            total_bytes: 64 * GIB,
+            // 18 GiB available - 7.68 GiB OS reserve = ~10.32 GiB safe available.
+            available_bytes: 18 * GIB,
+            wired_bytes: 6 * GIB,
+            wired_limit_bytes: 48 * GIB,
+            device_allocated_bytes: 0,
+            recommended_working_set_bytes: 48 * GIB,
+            pressure: tensa_core::MemoryPressure::Normal,
+            unified_memory: true,
+        }));
+        let allocated = Arc::new(AtomicU64::new(0));
+        let driver = Arc::new(TelemetryMockDriver {
+            allocated: Arc::clone(&allocated),
+            telemetry: Arc::clone(&tel_state),
+        });
+        let loader = Arc::new(FakeLoader {
+            allocated: Arc::clone(&allocated),
+            load_calls: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
+        });
+
+        // Static budget is 37 GiB, but live OS safe available is only ~10.3 GiB.
+        let manager = ModelManager::new(
+            driver,
+            RuntimeConfig {
+                memory_budget_bytes: Some(37 * GIB),
+                ..RuntimeConfig::default()
+            },
+        );
+        manager.register_model(desc("small_8g", 8 * GIB), loader.clone());
+        manager.register_model(desc("big_20g", 20 * GIB), loader);
+
+        let status = manager.status();
+        assert!(status.system_available_bytes.is_some());
+        assert_eq!(status.memory_pressure.as_deref(), Some("normal"));
+        assert!(status.effective_budget_bytes.expect("eff") < 11 * GIB);
+
+        // 20 GiB exceeds live safe available (~10.3 GiB) -> gracefully rejected!
+        let err = manager.acquire("big_20g", AcquireOptions::default()).await;
+        assert!(matches!(
+            err,
+            Err(RuntimeError::MemoryBudgetExceeded { .. })
+        ));
+
+        // 8 GiB fits within ~10.3 GiB safe available -> succeeds.
+        let lease = manager
+            .acquire("small_8g", AcquireOptions::default())
+            .await?;
+        drop(lease);
+        let _ = manager.unload("small_8g").await?;
+
+        // Under Warning pressure, even 8 GiB is rejected immediately.
+        tel_state.lock().expect("lock").pressure = tensa_core::MemoryPressure::Warning;
+        let warn_err = manager.acquire("small_8g", AcquireOptions::default()).await;
+        assert!(matches!(
+            warn_err,
             Err(RuntimeError::MemoryBudgetExceeded { .. })
         ));
         Ok(())

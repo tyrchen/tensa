@@ -55,6 +55,9 @@ impl From<tensa_core::BackendError> for MetalError {
             tensa_core::BackendError::NoDevice => Self::NoDevice,
             tensa_core::BackendError::CreationFailed(msg) => Self::CreationFailed(msg),
             tensa_core::BackendError::Allocation(msg) => Self::Allocation(msg),
+            tensa_core::BackendError::InsufficientMemory(info) => {
+                Self::Allocation(info.to_string())
+            }
             tensa_core::BackendError::Pipeline { name, reason } => Self::Pipeline { name, reason },
             tensa_core::BackendError::InvalidArgs { kernel, reason } => {
                 Self::InvalidArgs { kernel, reason }
