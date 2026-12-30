@@ -5,19 +5,23 @@
 
 use std::{
     any::Any,
+    collections::HashMap,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use axum::{
     Json,
-    http::{HeaderMap, StatusCode},
+    body::{Body, Bytes},
+    extract::{Path as AxumPath, State},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use futures_util::stream;
 use tensa_core::Backend;
 use tensa_movieroll::{
     DEFAULT_PROMPT_CACHE_CAPACITY, DEFAULT_QWEN_HIDDEN_STATE_SKIP, DeviceMemorySnapshot,
@@ -33,8 +37,93 @@ use tensa_server::{
     TensaServerState,
     routes::{api_error, parse_keep_alive_header},
 };
+use tokio::{
+    io::{AsyncReadExt as _, AsyncSeekExt as _},
+    sync::Notify,
+};
 
 use crate::video::{VideoGenerationApiRequest, decode_base64_frame};
+
+/// Maximum concurrent live fMP4 stream handles retained in [`LIVE_STREAMS`].
+const MAX_LIVE_STREAMS: usize = 64;
+
+/// Live fragmented MP4 stream handle shared between the rolling MovieRoll worker and
+/// `GET /v1/videos/generations/{id}/stream` subscribers.
+///
+/// Holds `Arc<tempfile::TempDir>` so the backing file remains readable until every active HTTP
+/// subscriber finishes draining, then automatically cleans up on drop.
+#[derive(Debug)]
+struct LiveMp4Stream {
+    _temp_dir: Arc<tempfile::TempDir>,
+    path: PathBuf,
+    notify: Notify,
+    done: AtomicBool,
+    failed: AtomicBool,
+    created_at: Instant,
+}
+
+impl LiveMp4Stream {
+    fn new(temp_dir: tempfile::TempDir, path: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            _temp_dir: Arc::new(temp_dir),
+            path,
+            notify: Notify::new(),
+            done: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            created_at: Instant::now(),
+        })
+    }
+
+    fn notify_chunk(&self) {
+        self.notify.notify_waiters();
+    }
+
+    fn mark_done(&self) {
+        self.done.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    fn mark_failed(&self) {
+        self.failed.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+}
+
+fn live_streams() -> &'static Mutex<HashMap<String, Arc<LiveMp4Stream>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<LiveMp4Stream>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_live_stream(job_id: &str, stream_handle: Arc<LiveMp4Stream>) {
+    if let Ok(mut guard) = live_streams().lock() {
+        if guard.len() >= MAX_LIVE_STREAMS {
+            // Evict the oldest finished entry (or oldest entry overall) to stay strictly bounded.
+            let victim = guard
+                .iter()
+                .filter(|(_, s)| s.done.load(Ordering::Acquire) || s.failed.load(Ordering::Acquire))
+                .min_by_key(|(_, s)| s.created_at)
+                .or_else(|| guard.iter().min_by_key(|(_, s)| s.created_at))
+                .map(|(k, _)| k.clone());
+            if let Some(k) = victim {
+                guard.remove(&k);
+            }
+        }
+        guard.insert(job_id.to_owned(), stream_handle);
+    }
+}
+
+fn lookup_live_stream(job_id: &str) -> Option<Arc<LiveMp4Stream>> {
+    live_streams()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(job_id).cloned())
+}
+
+fn unregister_live_stream(job_id: &str) {
+    if let Ok(mut guard) = live_streams().lock() {
+        guard.remove(job_id);
+    }
+}
 
 /// Resident MovieRoll streaming video pipeline registered inside [`tensa_runtime::ModelManager`].
 #[derive(Debug)]
@@ -464,24 +553,33 @@ pub(crate) fn handle_create_movieroll_video_job(
         };
         let out_mp4 = tmp_dir.path().join("output.mp4");
         let out_mp4_bg = out_mp4.clone();
+        let live_stream = if mr_req.stream_playback {
+            let handle = LiveMp4Stream::new(tmp_dir, out_mp4.clone());
+            register_live_stream(&bg_job_id, Arc::clone(&handle));
+            Some(handle)
+        } else {
+            // Keep tmp_dir alive via `LiveMp4Stream` only while rolling finishes.
+            Some(LiveMp4Stream::new(tmp_dir, out_mp4.clone()))
+        };
+        let live_for_bg = live_stream.as_ref().map(Arc::clone);
         let jobs_handle = bg_state.jobs.clone();
         let progress_job_id = bg_job_id.clone();
 
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let cancel_flag_watcher = Arc::clone(&cancel_flag);
-        let cancel_token_watcher = cancel_token.clone();
+        // Zero-polling cancellation bridge: `CancelToken::as_atomic()` is flipped immediately by
+        // `JobManager::cancel`, and `ShutdownSignal::wait()` bridges daemon shutdown into the
+        // exact same `AtomicBool`.
+        let cancel_flag = cancel_token.as_atomic();
+        let cancel_flag_shutdown = Arc::clone(&cancel_flag);
         let shutdown_watcher = bg_state.shutdown.clone();
-        let watcher = tokio::spawn(async move {
-            loop {
-                if cancel_token_watcher.is_cancelled() || shutdown_watcher.is_triggered() {
-                    cancel_flag_watcher.store(true, Ordering::Relaxed);
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            }
+        let shutdown_bridge = tokio::spawn(async move {
+            shutdown_watcher.wait().await;
+            cancel_flag_shutdown.store(true, Ordering::Relaxed);
         });
 
         let req_for_bg = mr_req.clone();
+        let stream_url_for_meta = req_for_bg
+            .stream_playback
+            .then(|| format!("/v1/videos/generations/{progress_job_id}/stream"));
         let run_res = tokio::task::spawn_blocking(move || {
             let mux_mode = if req_for_bg.stream_playback {
                 MuxMode::FragmentedMp4
@@ -501,7 +599,13 @@ pub(crate) fn handle_create_movieroll_video_job(
                 memory_snapshot,
                 VramTier::Auto,
                 Some(&cancel_flag),
-                |chunk| muxer.push_frames(&chunk.frames),
+                |chunk| {
+                    muxer.push_frames(&chunk.frames)?;
+                    if let Some(ref ls) = live_for_bg {
+                        ls.notify_chunk();
+                    }
+                    Ok(())
+                },
                 |ev| {
                     let frac = ev.fraction.clamp(0.03, 0.99);
                     let _ = jobs_handle.update_progress_with_meta(
@@ -519,79 +623,104 @@ pub(crate) fn handle_create_movieroll_video_job(
                             "framesEmitted": ev.frames_emitted,
                             "progressPct": frac * 100.0,
                             "elapsedSecs": started.elapsed().as_secs_f32(),
+                            "streamUrl": stream_url_for_meta,
                         })),
                     );
                 },
             )?;
             let _ = muxer.finish()?;
+            if let Some(ref ls) = live_for_bg {
+                ls.mark_done();
+            }
             Ok::<_, tensa_movieroll::MovieRollError>(stats)
         })
         .await;
 
-        watcher.abort();
+        shutdown_bridge.abort();
         drop(lease);
         if cancel_token.is_cancelled() {
+            if let Some(ref ls) = live_stream {
+                ls.mark_failed();
+            }
+            unregister_live_stream(&bg_job_id);
             return;
         }
 
         match run_res {
-            Ok(Ok(stats)) => match tokio::fs::read(&out_mp4).await {
-                Ok(mp4_bytes) => {
-                    let video_meta = serde_json::json!({
-                        "modelFamily": "movieroll",
-                        "samplingMode": format!("{:?}", stats.sampling_mode),
-                        "prompt": display_prompt,
-                        "eventsCount": mr_req.events.len(),
-                        "width": mr_req.width,
-                        "height": mr_req.height,
-                        "numFrames": stats.total_frames,
-                        "chunksEmitted": stats.chunks_emitted,
-                        "kvRecomputeCount": stats.kv_recompute_count,
-                        "promptCacheHits": stats.prompt_cache_hits,
-                        "frameRate": mr_req.fps,
-                        "seed": mr_req.seed,
-                        "streamPlayback": mr_req.stream_playback,
-                        "generationSecs": (stats.total_ms as f64) / 1000.0,
-                        "textEncodeMs": stats.text_encode_ms,
-                        "rolloutMs": stats.rollout_ms,
-                    });
-                    match bg_state
-                        .artifacts
-                        .put_bytes_with_metadata(
-                            ModelCapability::Video,
-                            &bg_model_id,
-                            "video/mp4",
-                            "mp4",
-                            &title,
-                            &mp4_bytes,
-                            Some(video_meta.clone()),
-                        )
-                        .await
-                    {
-                        Ok(meta) => {
-                            let _ = bg_state.jobs.complete_with_meta(
-                                &bg_job_id,
-                                Some(meta.id),
-                                Some(serde_json::json!({ "result": video_meta })),
-                            );
-                        }
-                        Err(err) => {
-                            let _ = bg_state
-                                .jobs
-                                .fail(&bg_job_id, format!("failed to persist MP4 artifact: {err}"));
+            Ok(Ok(stats)) => {
+                if let Some(ref ls) = live_stream {
+                    ls.mark_done();
+                }
+                match tokio::fs::read(&out_mp4).await {
+                    Ok(mp4_bytes) => {
+                        let video_meta = serde_json::json!({
+                            "modelFamily": "movieroll",
+                            "samplingMode": format!("{:?}", stats.sampling_mode),
+                            "prompt": display_prompt,
+                            "eventsCount": mr_req.events.len(),
+                            "width": mr_req.width,
+                            "height": mr_req.height,
+                            "numFrames": stats.total_frames,
+                            "chunksEmitted": stats.chunks_emitted,
+                            "kvRecomputeCount": stats.kv_recompute_count,
+                            "promptCacheHits": stats.prompt_cache_hits,
+                            "frameRate": mr_req.fps,
+                            "seed": mr_req.seed,
+                            "streamPlayback": mr_req.stream_playback,
+                            "generationSecs": (stats.total_ms as f64) / 1000.0,
+                            "textEncodeMs": stats.text_encode_ms,
+                            "rolloutMs": stats.rollout_ms,
+                        });
+                        match bg_state
+                            .artifacts
+                            .put_bytes_with_metadata(
+                                ModelCapability::Video,
+                                &bg_model_id,
+                                "video/mp4",
+                                "mp4",
+                                &title,
+                                &mp4_bytes,
+                                Some(video_meta.clone()),
+                            )
+                            .await
+                        {
+                            Ok(meta) => {
+                                let _ = bg_state.jobs.complete_with_meta(
+                                    &bg_job_id,
+                                    Some(meta.id),
+                                    Some(serde_json::json!({ "result": video_meta })),
+                                );
+                            }
+                            Err(err) => {
+                                let _ = bg_state.jobs.fail(
+                                    &bg_job_id,
+                                    format!("failed to persist MP4 artifact: {err}"),
+                                );
+                            }
                         }
                     }
+                    Err(err) => {
+                        let _ = bg_state
+                            .jobs
+                            .fail(&bg_job_id, format!("failed reading output MP4: {err}"));
+                    }
                 }
-                Err(err) => {
-                    let _ = bg_state
-                        .jobs
-                        .fail(&bg_job_id, format!("failed reading output MP4: {err}"));
-                }
-            },
+                // Once persisted to ArtifactStore, remove from live registry (active HTTP
+                // subscribers keep their `Arc<LiveMp4Stream>` until EOF).
+                unregister_live_stream(&bg_job_id);
+            }
             Ok(Err(err)) => {
+                if let Some(ref ls) = live_stream {
+                    ls.mark_failed();
+                }
+                unregister_live_stream(&bg_job_id);
                 let _ = bg_state.jobs.fail(&bg_job_id, err.to_string());
             }
             Err(join_err) => {
+                if let Some(ref ls) = live_stream {
+                    ls.mark_failed();
+                }
+                unregister_live_stream(&bg_job_id);
                 let _ = bg_state.jobs.fail(
                     &bg_job_id,
                     format!("MovieRoll video worker panicked: {join_err}"),
@@ -601,4 +730,196 @@ pub(crate) fn handle_create_movieroll_video_job(
     });
 
     (StatusCode::ACCEPTED, Json(record)).into_response()
+}
+
+/// Live incremental fragmented MP4 endpoint (`GET /v1/videos/generations/{id}/stream`).
+///
+/// Streams newly muxed `ftyp+moov` and `moof+mdat` fragments as each MovieRoll chunk completes
+/// when `stream_playback = true`, and seamlessly falls back to the finalized artifact once the
+/// job completes.
+pub(crate) async fn handle_stream_movieroll_video(
+    State(state): State<TensaServerState>,
+    AxumPath(job_id): AxumPath<String>,
+) -> Response {
+    if let Some(live) = lookup_live_stream(&job_id) {
+        let shutdown = state.shutdown.clone();
+        let body_stream = stream::unfold(
+            (live, shutdown, 0u64, false),
+            |(live, shutdown, mut offset, finished)| async move {
+                if finished {
+                    return None;
+                }
+                loop {
+                    // Register waiter BEFORE inspecting file/state so we never miss a wakeup.
+                    let notified = live.notify.notified();
+                    match read_next_mp4_chunk(&live.path, offset).await {
+                        Ok(Some(chunk)) => {
+                            drop(notified);
+                            offset = offset.saturating_add(chunk.len() as u64);
+                            return Some((
+                                Ok::<Bytes, std::io::Error>(chunk),
+                                (live, shutdown, offset, false),
+                            ));
+                        }
+                        Ok(None) => {
+                            if live.done.load(Ordering::Acquire)
+                                || live.failed.load(Ordering::Acquire)
+                                || shutdown.is_triggered()
+                            {
+                                drop(notified);
+                                // Final drain check after `done` to guarantee no trailing moof/mdat
+                                // bytes are dropped.
+                                if let Ok(Some(tail)) =
+                                    read_next_mp4_chunk(&live.path, offset).await
+                                {
+                                    offset = offset.saturating_add(tail.len() as u64);
+                                    return Some((Ok(tail), (live, shutdown, offset, false)));
+                                }
+                                return None;
+                            }
+                            tokio::select! {
+                                () = notified => {}
+                                () = shutdown.wait() => return None,
+                                () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                            }
+                        }
+                        Err(err) => {
+                            if live.failed.load(Ordering::Acquire) {
+                                return None;
+                            }
+                            // File may not have been created by ffmpeg yet; wait briefly.
+                            if err.kind() == std::io::ErrorKind::NotFound
+                                && !live.done.load(Ordering::Acquire)
+                            {
+                                tokio::select! {
+                                    () = notified => {}
+                                    () = shutdown.wait() => return None,
+                                    () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                                }
+                            } else {
+                                drop(notified);
+                                return Some((Err(err), (live, shutdown, offset, true)));
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "video/mp4")
+            .header(header::CACHE_CONTROL, "no-cache, no-store")
+            .header("x-content-type-options", "nosniff")
+            .body(Body::from_stream(body_stream))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    // Fallback: if job already completed, serve the persisted MP4 artifact directly.
+    let Ok(job) = state.jobs.get(&job_id) else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "job_not_found",
+            format!("video job `{job_id}` not found"),
+        );
+    };
+    if let Some(artifact_id) = job.artifact_id.as_deref()
+        && let Ok((_meta, blob_path)) = state.artifacts.get_async(artifact_id).await
+        && let Ok(bytes) = tokio::fs::read(&blob_path).await
+    {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "video/mp4")
+            .header(header::CACHE_CONTROL, "private, max-age=3600")
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    api_error(
+        StatusCode::CONFLICT,
+        "stream_not_ready",
+        format!(
+            "video job `{job_id}` is in state `{:?}` without an active fMP4 stream",
+            job.state
+        ),
+    )
+}
+
+async fn read_next_mp4_chunk(path: &PathBuf, offset: u64) -> std::io::Result<Option<Bytes>> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let len = file.metadata().await?.len();
+    if len <= offset {
+        return Ok(None);
+    }
+    let to_read = usize::try_from((len - offset).min(64 * 1024)).unwrap_or(64 * 1024);
+    file.seek(std::io::SeekFrom::Start(offset)).await?;
+    let mut buf = vec![0u8; to_read];
+    let n = file.read(&mut buf).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    buf.truncate(n);
+    Ok(Some(Bytes::from(buf)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_live_mp4_stream_incremental_tail_and_cleanup() {
+        let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+        let path = dir.path().join("live.mp4");
+        let dir_path = dir.path().to_path_buf();
+        let stream_handle = LiveMp4Stream::new(dir, path.clone());
+        let job_id = "test-live-fmp4-stream-job";
+        register_live_stream(job_id, Arc::clone(&stream_handle));
+        assert!(lookup_live_stream(job_id).is_some());
+
+        // Simulate chunk 0 and chunk 1 arriving asynchronously.
+        let writer_handle = Arc::clone(&stream_handle);
+        let writer_path = path.clone();
+        let writer = tokio::spawn(async move {
+            tokio::fs::write(&writer_path, b"ftypmoov_chunk0")
+                .await
+                .unwrap_or_else(|_| unreachable!());
+            writer_handle.notify_chunk();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let mut f = tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(&writer_path)
+                .await
+                .unwrap_or_else(|_| unreachable!());
+            tokio::io::AsyncWriteExt::write_all(&mut f, b"moofmdat_chunk1")
+                .await
+                .unwrap_or_else(|_| unreachable!());
+            writer_handle.mark_done();
+        });
+
+        let mut offset = 0u64;
+        let mut received = Vec::new();
+        loop {
+            let notified = stream_handle.notify.notified();
+            match read_next_mp4_chunk(&path, offset).await {
+                Ok(Some(chunk)) => {
+                    offset += chunk.len() as u64;
+                    received.extend_from_slice(&chunk);
+                }
+                Ok(None) | Err(_) => {
+                    if stream_handle.done.load(Ordering::Acquire) {
+                        if let Ok(Some(tail)) = read_next_mp4_chunk(&path, offset).await {
+                            received.extend_from_slice(&tail);
+                        }
+                        break;
+                    }
+                    notified.await;
+                }
+            }
+        }
+        writer.await.unwrap_or_else(|_| unreachable!());
+        assert_eq!(received, b"ftypmoov_chunk0moofmdat_chunk1");
+
+        unregister_live_stream(job_id);
+        drop(stream_handle);
+        // Once all subscribers and registry drop the handle, the TempDir is cleaned up.
+        assert!(!dir_path.exists());
+    }
 }

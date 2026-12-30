@@ -18,7 +18,7 @@ use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use base64::Engine as _;
 use serde::Deserialize;
@@ -319,10 +319,15 @@ impl ModelLoader for WanLoader {
     }
 }
 
-/// Builds the `/v1` video generation sub-router (`/videos/generations`).
+/// Builds the `/v1` video generation sub-router (`/videos/generations` and live fMP4
+/// `/videos/generations/{id}/stream`).
 pub fn build_video_v1_router(state: TensaServerState) -> Router {
     Router::new()
         .route("/videos/generations", post(handle_create_video_job))
+        .route(
+            "/videos/generations/{id}/stream",
+            get(crate::video_movieroll::handle_stream_movieroll_video),
+        )
         .with_state(state)
 }
 
