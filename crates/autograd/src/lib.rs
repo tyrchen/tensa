@@ -72,8 +72,8 @@ pub use seq_loss::{
 };
 pub use tensa_ops::{
     BiasNormParams, CtcLossParams, DepthwiseConv1dParams, QatScheme, RelPosSdpaParams,
-    SharedSeqBlockOps, SharedSeqLossOps, SwooshMode, SwooshParams, TdtLossParams, TrainBackend,
-    Vq4dQatParams,
+    SharedSeqBlockFwdOps, SharedSeqBlockOps, SharedSeqLossOps, SwooshMode, SwooshParams,
+    TdtLossParams, TrainBackend, Vq4dQatParams,
 };
 pub use variable::{GradHook, GradNode, VarId, Variable, grad, unbroadcast_var};
 pub use vq4d_qat::{FusedVq4dQatFn, Vq4dQatConfig, fake_quantize_vq4d_ste};

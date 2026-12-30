@@ -66,8 +66,8 @@ pub use tensa_autograd::{
     fake_quantize_vq4d_ste, linear_tdt_loss, rel_pos_sdpa, swash, swoosh_l, swoosh_r, tdt_loss,
 };
 pub use tensa_ops::{
-    BiasNormParams, CtcLossParams, DepthwiseConv1dParams, RelPosSdpaParams, SharedSeqBlockOps,
-    SharedSeqLossOps, SwooshMode, SwooshParams, TdtLossParams, Vq4dQatParams,
+    BiasNormParams, CtcLossParams, DepthwiseConv1dParams, RelPosSdpaParams, SharedSeqBlockFwdOps,
+    SharedSeqBlockOps, SharedSeqLossOps, SwooshMode, SwooshParams, TdtLossParams, Vq4dQatParams,
 };
 pub use vocos24k::{
     VOCOS_DIM, VOCOS_HOP, VOCOS_INTER, VOCOS_LAYERS, VOCOS_NBINS, VOCOS_NFFT, VOCOS_NMELS,

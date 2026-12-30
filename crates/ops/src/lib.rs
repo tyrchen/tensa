@@ -168,7 +168,8 @@ pub use qat::{
 pub use quant_ops::{LM_HEAD_ARGMAX_MAX_TGS, SharedQuantOps};
 pub use seq_block::{
     BiasNormParams, DepthwiseConv1dParams, REL_POS_SDPA_MAX_HEAD_DIM, REL_POS_SDPA_MAX_POS_DIM,
-    RelPosSdpaParams, SEQ_DWCONV_MAX_KERNEL, SharedSeqBlockOps, SwooshMode, SwooshParams,
+    RelPosSdpaParams, SEQ_DWCONV_MAX_KERNEL, SharedSeqBlockFwdOps, SharedSeqBlockOps, SwooshMode,
+    SwooshParams,
 };
 pub use seq_loss::{
     CTC_MAX_TARGET_LEN, CtcLossParams, SharedSeqLossOps, TDT_MAX_DURATIONS, TdtLossParams,

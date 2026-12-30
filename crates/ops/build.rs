@@ -36,11 +36,14 @@ fn main() {
     if infer_audio {
         include_files.push("audio_infer.metal".to_owned());
     }
+    if infer_bf16 || infer_f32 || infer_audio || train {
+        include_files.push("seq_block.metal".to_owned());
+    }
     if train {
         include_files.push("train_bf16.metal".to_owned());
         include_files.push("qat_ste.metal".to_owned());
         include_files.push("seq_loss.metal".to_owned());
-        include_files.push("seq_block.metal".to_owned());
+        include_files.push("seq_block_bwd.metal".to_owned());
         include_files.push("optim_fused.metal".to_owned());
         include_files.push("distill_kl.metal".to_owned());
         include_files.push("moe_train.metal".to_owned());

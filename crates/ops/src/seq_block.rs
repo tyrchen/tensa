@@ -207,48 +207,39 @@ fn validate_rel_pos_sdpa(kernel: &'static str, p: RelPosSdpaParams) -> Result<()
     Ok(())
 }
 
-/// Pre-compiled backend-neutral Conformer/Zipformer/Zapformer fused sequence kernels (`CPU` /
-/// `Metal` / `CUDA`).
-pub struct SharedSeqBlockOps<B: Backend> {
+/// Pre-compiled backend-neutral **shared forward** sequence-block kernels (`CPU` / `Metal` /
+/// `CUDA`).
+///
+/// Compiled under `infer-bf16`, `infer-f32`, `infer-audio`, and `train` so pure-inference engines
+/// and autograd training share the exact same forward kernel binaries with zero train-serve drift.
+pub struct SharedSeqBlockFwdOps<B: Backend> {
     dwconv1d_fwd: B::Kernel,
-    dwconv1d_bwd_x: B::Kernel,
-    dwconv1d_bwd_w: B::Kernel,
     swoosh_fwd: B::Kernel,
-    swoosh_bwd: B::Kernel,
     bias_norm_fwd: B::Kernel,
-    bias_norm_bwd_dx: B::Kernel,
-    bias_norm_bwd_param: B::Kernel,
     rel_pos_sdpa_fwd: B::Kernel,
-    rel_pos_sdpa_bwd_dq_dp: B::Kernel,
-    rel_pos_sdpa_bwd_dk_dv: B::Kernel,
-    rel_pos_sdpa_bwd_dr: B::Kernel,
 }
 
-impl<B: Backend> fmt::Debug for SharedSeqBlockOps<B> {
+impl<B: Backend> fmt::Debug for SharedSeqBlockFwdOps<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SharedSeqBlockOps").finish_non_exhaustive()
+        f.debug_struct("SharedSeqBlockFwdOps")
+            .finish_non_exhaustive()
     }
 }
 
-impl<B: Backend> SharedSeqBlockOps<B> {
-    /// Resolves all fused sequence-block kernels from `library`.
+impl<B: Backend> SharedSeqBlockFwdOps<B> {
+    /// Resolves the shared forward sequence-block kernels from `library`.
+    ///
+    /// Works identically on pure-inference libraries (`infer-audio`, `infer-f32`, `infer-bf16`)
+    /// and full training libraries (`train`).
     ///
     /// # Errors
-    /// Returns [`BackendError::Pipeline`] if any kernel symbol is missing.
+    /// Returns [`BackendError::Pipeline`] if any forward kernel symbol is missing.
     pub fn from_library(library: &B::Library) -> Result<Self> {
         Ok(Self {
             dwconv1d_fwd: library.kernel("seq_dwconv1d_fwd_f32")?,
-            dwconv1d_bwd_x: library.kernel("seq_dwconv1d_bwd_x_f32")?,
-            dwconv1d_bwd_w: library.kernel("seq_dwconv1d_bwd_w_f32")?,
             swoosh_fwd: library.kernel("seq_swoosh_fwd_f32")?,
-            swoosh_bwd: library.kernel("seq_swoosh_bwd_f32")?,
             bias_norm_fwd: library.kernel("seq_bias_norm_fwd_f32")?,
-            bias_norm_bwd_dx: library.kernel("seq_bias_norm_bwd_dx_f32")?,
-            bias_norm_bwd_param: library.kernel("seq_bias_norm_bwd_param_f32")?,
             rel_pos_sdpa_fwd: library.kernel("seq_rel_pos_sdpa_fwd_f32")?,
-            rel_pos_sdpa_bwd_dq_dp: library.kernel("seq_rel_pos_sdpa_bwd_dq_dp_f32")?,
-            rel_pos_sdpa_bwd_dk_dv: library.kernel("seq_rel_pos_sdpa_bwd_dk_dv_f32")?,
-            rel_pos_sdpa_bwd_dr: library.kernel("seq_rel_pos_sdpa_bwd_dr_f32")?,
         })
     }
 
@@ -298,6 +289,199 @@ impl<B: Backend> SharedSeqBlockOps<B> {
         enc.set_buffer(3, y)?;
         enc.set_bytes(4, &params)?;
         enc.dispatch_threadgroups((groups, 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes fused `SwooshR` / `SwooshL` / `Swash` forward pass.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on invalid mode or undersized buffers.
+    pub fn swoosh_fwd_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        y: B::View<'_>,
+        params: SwooshParams,
+    ) -> Result<()> {
+        const K: &str = "seq_swoosh_fwd_f32";
+        if params.mode > 2 {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!("invalid SwooshMode {}", params.mode),
+            });
+        }
+        let n = params.count as usize;
+        if n == 0 {
+            return Ok(());
+        }
+        check_buf::<B>(K, "x", &x, &[n])?;
+        check_buf::<B>(K, "y", &y, &[n])?;
+        enc.set_kernel(&self.swoosh_fwd)?;
+        enc.set_buffer(0, x)?;
+        enc.set_buffer(1, y)?;
+        enc.set_bytes(2, &params)?;
+        enc.dispatch_threadgroups((n.div_ceil(256), 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes fused `BiasNorm` forward pass, outputting `y [rows, dim]` and `inv_rms [rows]`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bias_norm_fwd_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        bias: B::View<'_>,
+        log_scale: B::View<'_>,
+        y: B::View<'_>,
+        inv_rms: B::View<'_>,
+        params: BiasNormParams,
+    ) -> Result<()> {
+        const K: &str = "seq_bias_norm_fwd_f32";
+        let (rows, dim) = (params.rows as usize, params.dim as usize);
+        if rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        check_buf::<B>(K, "x", &x, &[rows, dim])?;
+        check_buf::<B>(K, "bias", &bias, &[dim])?;
+        check_buf::<B>(K, "log_scale", &log_scale, &[1])?;
+        check_buf::<B>(K, "y", &y, &[rows, dim])?;
+        check_buf::<B>(K, "inv_rms", &inv_rms, &[rows])?;
+        enc.set_kernel(&self.bias_norm_fwd)?;
+        enc.set_buffer(0, x)?;
+        enc.set_buffer(1, bias)?;
+        enc.set_buffer(2, log_scale)?;
+        enc.set_buffer(3, y)?;
+        enc.set_buffer(4, inv_rms)?;
+        enc.set_bytes(5, &params)?;
+        enc.dispatch_threadgroups((rows, 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes $O(T)$-memory fused relative-position chunked-causal FlashAttention forward.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rel_pos_sdpa_fwd_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        q: B::View<'_>,
+        k: B::View<'_>,
+        v: B::View<'_>,
+        p: B::View<'_>,
+        r_proj: B::View<'_>,
+        out: B::View<'_>,
+        lse: B::View<'_>,
+        params: RelPosSdpaParams,
+    ) -> Result<()> {
+        const K: &str = "seq_rel_pos_sdpa_fwd_f32";
+        validate_rel_pos_sdpa(K, params)?;
+        let (b, h, t) = (
+            params.batch as usize,
+            params.heads as usize,
+            params.seq_len as usize,
+        );
+        let (dq, dv, dp) = (
+            params.q_dim as usize,
+            params.v_dim as usize,
+            params.p_dim as usize,
+        );
+        if b == 0 || h == 0 || t == 0 {
+            return Ok(());
+        }
+        check_buf::<B>(K, "q", &q, &[b, h, t, dq])?;
+        check_buf::<B>(K, "k", &k, &[b, h, t, dq])?;
+        check_buf::<B>(K, "v", &v, &[b, h, t, dv])?;
+        if dp > 0 {
+            check_buf::<B>(K, "p", &p, &[b, h, t, dp])?;
+            check_buf::<B>(K, "r_proj", &r_proj, &[h, 2 * t - 1, dp])?;
+        }
+        check_buf::<B>(K, "out", &out, &[b, h, t, dv])?;
+        check_buf::<B>(K, "lse", &lse, &[b, h, t])?;
+
+        let total_rows = b
+            .checked_mul(h)
+            .and_then(|v| v.checked_mul(t))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "B * H * T overflow".to_owned(),
+            })?;
+        let groups = total_rows.div_ceil(4);
+        enc.set_kernel(&self.rel_pos_sdpa_fwd)?;
+        enc.set_buffer(0, q)?;
+        enc.set_buffer(1, k)?;
+        enc.set_buffer(2, v)?;
+        enc.set_buffer(3, p)?;
+        enc.set_buffer(4, r_proj)?;
+        enc.set_buffer(5, out)?;
+        enc.set_buffer(6, lse)?;
+        enc.set_bytes(7, &params)?;
+        enc.dispatch_threadgroups((groups, 1, 1), (128, 1, 1))
+    }
+}
+
+/// Pre-compiled backend-neutral Conformer/Zipformer/Zapformer forward + backward sequence kernels
+/// (`CPU` / `Metal` / `CUDA`), composing [`SharedSeqBlockFwdOps`] so training executes the exact
+/// same forward binaries as pure inference.
+pub struct SharedSeqBlockOps<B: Backend> {
+    fwd: SharedSeqBlockFwdOps<B>,
+    dwconv1d_bwd_x: B::Kernel,
+    dwconv1d_bwd_w: B::Kernel,
+    swoosh_bwd: B::Kernel,
+    bias_norm_bwd_dx: B::Kernel,
+    bias_norm_bwd_param: B::Kernel,
+    rel_pos_sdpa_bwd_dq_dp: B::Kernel,
+    rel_pos_sdpa_bwd_dk_dv: B::Kernel,
+    rel_pos_sdpa_bwd_dr: B::Kernel,
+}
+
+impl<B: Backend> fmt::Debug for SharedSeqBlockOps<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedSeqBlockOps").finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend> SharedSeqBlockOps<B> {
+    /// Resolves all shared forward and training backward sequence-block kernels from `library`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Pipeline`] if any kernel symbol is missing.
+    pub fn from_library(library: &B::Library) -> Result<Self> {
+        Ok(Self {
+            fwd: SharedSeqBlockFwdOps::from_library(library)?,
+            dwconv1d_bwd_x: library.kernel("seq_dwconv1d_bwd_x_f32")?,
+            dwconv1d_bwd_w: library.kernel("seq_dwconv1d_bwd_w_f32")?,
+            swoosh_bwd: library.kernel("seq_swoosh_bwd_f32")?,
+            bias_norm_bwd_dx: library.kernel("seq_bias_norm_bwd_dx_f32")?,
+            bias_norm_bwd_param: library.kernel("seq_bias_norm_bwd_param_f32")?,
+            rel_pos_sdpa_bwd_dq_dp: library.kernel("seq_rel_pos_sdpa_bwd_dq_dp_f32")?,
+            rel_pos_sdpa_bwd_dk_dv: library.kernel("seq_rel_pos_sdpa_bwd_dk_dv_f32")?,
+            rel_pos_sdpa_bwd_dr: library.kernel("seq_rel_pos_sdpa_bwd_dr_f32")?,
+        })
+    }
+
+    /// Returns the underlying shared inference/training forward kernel handle.
+    #[must_use]
+    pub const fn fwd(&self) -> &SharedSeqBlockFwdOps<B> {
+        &self.fwd
+    }
+
+    /// Encodes channels-last `[B, T, C]` depthwise 1D convolution forward (delegates to
+    /// [`SharedSeqBlockFwdOps::depthwise_conv1d_fwd_f32`]).
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    pub fn depthwise_conv1d_fwd_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        weight: B::View<'_>,
+        bias: B::View<'_>,
+        y: B::View<'_>,
+        params: DepthwiseConv1dParams,
+    ) -> Result<()> {
+        self.fwd
+            .depthwise_conv1d_fwd_f32(enc, x, weight, bias, y, params)
     }
 
     /// Encodes channels-last `[B, T, C]` depthwise 1D convolution backward (`dX`, `dW`, optional
@@ -365,7 +549,8 @@ impl<B: Backend> SharedSeqBlockOps<B> {
         enc.dispatch_threadgroups((ck, 1, 1), (256, 1, 1))
     }
 
-    /// Encodes fused `SwooshR` / `SwooshL` / `Swash` forward pass.
+    /// Encodes fused `SwooshR` / `SwooshL` / `Swash` forward pass (delegates to
+    /// [`SharedSeqBlockFwdOps::swoosh_fwd_f32`]).
     ///
     /// # Errors
     /// Returns [`BackendError::InvalidArgs`] on invalid mode or undersized buffers.
@@ -376,24 +561,7 @@ impl<B: Backend> SharedSeqBlockOps<B> {
         y: B::View<'_>,
         params: SwooshParams,
     ) -> Result<()> {
-        const K: &str = "seq_swoosh_fwd_f32";
-        if params.mode > 2 {
-            return Err(BackendError::InvalidArgs {
-                kernel: K,
-                reason: format!("invalid SwooshMode {}", params.mode),
-            });
-        }
-        let n = params.count as usize;
-        if n == 0 {
-            return Ok(());
-        }
-        check_buf::<B>(K, "x", &x, &[n])?;
-        check_buf::<B>(K, "y", &y, &[n])?;
-        enc.set_kernel(&self.swoosh_fwd)?;
-        enc.set_buffer(0, x)?;
-        enc.set_buffer(1, y)?;
-        enc.set_bytes(2, &params)?;
-        enc.dispatch_threadgroups((n.div_ceil(256), 1, 1), (256, 1, 1))
+        self.fwd.swoosh_fwd_f32(enc, x, y, params)
     }
 
     /// Encodes fused `SwooshR` / `SwooshL` / `Swash` backward pass.
@@ -430,7 +598,8 @@ impl<B: Backend> SharedSeqBlockOps<B> {
         enc.dispatch_threadgroups((n.div_ceil(256), 1, 1), (256, 1, 1))
     }
 
-    /// Encodes fused `BiasNorm` forward pass, outputting `y [rows, dim]` and `inv_rms [rows]`.
+    /// Encodes fused `BiasNorm` forward pass (delegates to
+    /// [`SharedSeqBlockFwdOps::bias_norm_fwd_f32`]).
     ///
     /// # Errors
     /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
@@ -445,24 +614,8 @@ impl<B: Backend> SharedSeqBlockOps<B> {
         inv_rms: B::View<'_>,
         params: BiasNormParams,
     ) -> Result<()> {
-        const K: &str = "seq_bias_norm_fwd_f32";
-        let (rows, dim) = (params.rows as usize, params.dim as usize);
-        if rows == 0 || dim == 0 {
-            return Ok(());
-        }
-        check_buf::<B>(K, "x", &x, &[rows, dim])?;
-        check_buf::<B>(K, "bias", &bias, &[dim])?;
-        check_buf::<B>(K, "log_scale", &log_scale, &[1])?;
-        check_buf::<B>(K, "y", &y, &[rows, dim])?;
-        check_buf::<B>(K, "inv_rms", &inv_rms, &[rows])?;
-        enc.set_kernel(&self.bias_norm_fwd)?;
-        enc.set_buffer(0, x)?;
-        enc.set_buffer(1, bias)?;
-        enc.set_buffer(2, log_scale)?;
-        enc.set_buffer(3, y)?;
-        enc.set_buffer(4, inv_rms)?;
-        enc.set_bytes(5, &params)?;
-        enc.dispatch_threadgroups((rows, 1, 1), (256, 1, 1))
+        self.fwd
+            .bias_norm_fwd_f32(enc, x, bias, log_scale, y, inv_rms, params)
     }
 
     /// Encodes atomic-free 2-pass fused `BiasNorm` backward (`dX`, `dBias`, `dLogScale`).
@@ -525,7 +678,8 @@ impl<B: Backend> SharedSeqBlockOps<B> {
         enc.dispatch_threadgroups((dim + 1, 1, 1), (256, 1, 1))
     }
 
-    /// Encodes $O(T)$-memory fused relative-position chunked-causal FlashAttention forward.
+    /// Encodes $O(T)$-memory fused relative-position chunked-causal FlashAttention forward
+    /// (delegates to [`SharedSeqBlockFwdOps::rel_pos_sdpa_fwd_f32`]).
     ///
     /// # Errors
     /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
@@ -542,50 +696,8 @@ impl<B: Backend> SharedSeqBlockOps<B> {
         lse: B::View<'_>,
         params: RelPosSdpaParams,
     ) -> Result<()> {
-        const K: &str = "seq_rel_pos_sdpa_fwd_f32";
-        validate_rel_pos_sdpa(K, params)?;
-        let (b, h, t) = (
-            params.batch as usize,
-            params.heads as usize,
-            params.seq_len as usize,
-        );
-        let (dq, dv, dp) = (
-            params.q_dim as usize,
-            params.v_dim as usize,
-            params.p_dim as usize,
-        );
-        if b == 0 || h == 0 || t == 0 {
-            return Ok(());
-        }
-        check_buf::<B>(K, "q", &q, &[b, h, t, dq])?;
-        check_buf::<B>(K, "k", &k, &[b, h, t, dq])?;
-        check_buf::<B>(K, "v", &v, &[b, h, t, dv])?;
-        if dp > 0 {
-            check_buf::<B>(K, "p", &p, &[b, h, t, dp])?;
-            check_buf::<B>(K, "r_proj", &r_proj, &[h, 2 * t - 1, dp])?;
-        }
-        check_buf::<B>(K, "out", &out, &[b, h, t, dv])?;
-        check_buf::<B>(K, "lse", &lse, &[b, h, t])?;
-
-        // 4 warps (128 threads) per threadgroup; 1 warp per `(b, h, i)` query row.
-        let total_rows = b
-            .checked_mul(h)
-            .and_then(|v| v.checked_mul(t))
-            .ok_or_else(|| BackendError::InvalidArgs {
-                kernel: K,
-                reason: "B * H * T overflow".to_owned(),
-            })?;
-        let groups = total_rows.div_ceil(4);
-        enc.set_kernel(&self.rel_pos_sdpa_fwd)?;
-        enc.set_buffer(0, q)?;
-        enc.set_buffer(1, k)?;
-        enc.set_buffer(2, v)?;
-        enc.set_buffer(3, p)?;
-        enc.set_buffer(4, r_proj)?;
-        enc.set_buffer(5, out)?;
-        enc.set_buffer(6, lse)?;
-        enc.set_bytes(7, &params)?;
-        enc.dispatch_threadgroups((groups, 1, 1), (128, 1, 1))
+        self.fwd
+            .rel_pos_sdpa_fwd_f32(enc, q, k, v, p, r_proj, out, lse, params)
     }
 
     /// Encodes atomic-free 3-pass fused relative-position FlashAttention backward (`dQ/dP`,
