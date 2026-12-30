@@ -98,13 +98,32 @@ pub fn encode_causal_conv1d_silu_bf16(
         )?;
     }
 
-    let pso = ctx.pipeline("causal_depthwise_conv1d_silu_bf16")?;
     let seq_u32 = checked_u32(params.seq_len, "seq_len")?;
     let ch_u32 = checked_u32(params.channels, "channels")?;
     let k_u32 = checked_u32(params.kernel_size, "kernel_size")?;
     let has_s: u32 = u32::from(params.has_state);
     let upd_s: u32 = u32::from(params.update_state);
     let rev: u32 = u32::from(params.reverse);
+
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    if !params.has_state && !params.update_state && params.seq_len >= 16 {
+        let pso = ctx.pipeline("causal_depthwise_conv1d_silu_parallel_bf16")?;
+        batch.set_pipeline(&pso);
+        batch.set_slice(0, input);
+        batch.set_slice(1, weight);
+        batch.set_slice(2, output);
+        batch.set_bytes(3, &seq_u32);
+        batch.set_bytes(4, &ch_u32);
+        batch.set_bytes(5, &k_u32);
+        batch.set_bytes(6, &rev);
+        batch.dispatch_threads(
+            (params.channels, params.seq_len, 1),
+            (params.channels.min(64), params.seq_len.min(4), 1),
+        );
+        return Ok(());
+    }
+
+    let pso = ctx.pipeline("causal_depthwise_conv1d_silu_bf16")?;
 
     batch.set_pipeline(&pso);
     batch.set_slice(0, input);

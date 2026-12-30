@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use half::bf16;
 use tensa_core::{
-    Backend, CommandList, DeviceBuffer, QuantWeight, dequantize_mlx_affine_f32,
-    quantize_bf16_mlx_affine,
+    Backend, CommandList, DeviceBuffer, DeviceKind, Placement, QuantWeight,
+    dequantize_mlx_affine_f32, quantize_bf16_mlx_affine,
 };
 use tensa_ops::{
     AdamWStepParams, CCE_IGNORE_INDEX, CceParams, CceScratch, ReadoutCeBwdParams, ReadoutLossMode,
@@ -1595,6 +1595,309 @@ fn test_should_match_dequantized_reference_for_fused_qlora_q4_and_q8() {
             err_nn < 5e-3,
             "qmm_nn unaligned bits={bits}: rel_l2={err_nn:.6}"
         );
+    }
+
+    // Exercise streaming vectorized dequant -> cuBLASLt (`qmm_{nt,nn}_bf16_with_scratch`, M >= 128)
+    // including fused bias epilogue, non-zero beta + bias fallback, odd N fallback, back-to-back
+    // shared scratch reuse, and `bf16_gemm_nt_accum` (`clade:DES-574`).
+    for (bits, gs, with_bias, beta) in [
+        (4_u32, 64_u32, true, 0.0_f32),
+        (4, 64, true, 0.5),
+        (4, 32, false, 0.5),
+        (8, 64, true, 0.0),
+        (8, 128, false, 0.5),
+    ] {
+        let (m, n, k, alpha) = (137_usize, 192_usize, 256_usize, 0.85_f32);
+        let w_bf16 = rng.bf16_vec(n * k, 0.4);
+        let mut w_bytes = Vec::with_capacity(n * k * 2);
+        for &v in &w_bf16 {
+            w_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let (packed, scales, biases) =
+            quantize_bf16_mlx_affine(&w_bytes, n, k, bits, gs).expect("quantize");
+        let w_dq =
+            dequantize_mlx_affine_f32(&packed, &scales, &biases, n, k, bits, gs).expect("dequant");
+        let qw = QuantWeight::from_bf16_bytes(dev.as_ref(), &w_bytes, n, k, bits, gs)
+            .expect("upload QuantWeight");
+        let scratch = dev.alloc_buffer(n * k * 2, Placement::Device).unwrap();
+
+        let x = rng.bf16_vec(m * k, 0.8);
+        let y0 = if beta == 0.0 {
+            vec![bf16::NAN; m * n]
+        } else {
+            rng.bf16_vec(m * n, 0.5)
+        };
+        let bias_vec = rng.bf16_vec(n, 0.3);
+        let buf_x = dev.buffer_from_slice(&x).unwrap();
+        let buf_y = dev.buffer_from_slice(&y0).unwrap();
+        let buf_bias = dev.buffer_from_slice(&bias_vec).unwrap();
+
+        let mut batch = dev.begin_batch().unwrap();
+        let bias_fused = ops
+            .qmm_nt_bf16_with_scratch(
+                &mut batch,
+                buf_x.view(),
+                qw.as_view(),
+                with_bias.then(|| buf_bias.view()),
+                buf_y.view(),
+                Some(scratch.view()),
+                m,
+                alpha,
+                beta,
+            )
+            .unwrap();
+        if !bias_fused && with_bias {
+            batch.barrier().unwrap();
+            ops.bias_add_rows_bf16(&mut batch, buf_y.view(), buf_bias.view(), m, n)
+                .unwrap();
+        }
+        batch.commit_and_wait().unwrap();
+        let got_y = buf_y.to_vec::<bf16>().unwrap();
+        let mut exp_y = vec![0.0_f64; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut acc = 0.0_f64;
+                for kk in 0..k {
+                    acc += f64::from(x[i * k + kk].to_f32()) * f64::from(w_dq[j * k + kk]);
+                }
+                let mut out = f64::from(alpha) * acc;
+                if beta != 0.0 {
+                    out += f64::from(beta) * f64::from(y0[i * n + j].to_f32());
+                }
+                if with_bias {
+                    out += f64::from(bias_vec[j].to_f32());
+                }
+                exp_y[i * n + j] = out;
+            }
+        }
+        let err_nt = rel_l2_bf16(&got_y, &exp_y);
+        assert!(
+            err_nt < 5e-3,
+            "qmm_nt_with_scratch bits={bits} gs={gs} bias={with_bias} beta={beta}: \
+             rel_l2={err_nt:.6}"
+        );
+
+        let dy = rng.bf16_vec(m * n, 0.8);
+        let dx0 = if beta == 0.0 {
+            vec![bf16::NAN; m * k]
+        } else {
+            rng.bf16_vec(m * k, 0.5)
+        };
+        let buf_dy = dev.buffer_from_slice(&dy).unwrap();
+        let buf_dx = dev.buffer_from_slice(&dx0).unwrap();
+        let mut batch = dev.begin_batch().unwrap();
+        ops.qmm_nn_bf16_with_scratch(
+            &mut batch,
+            buf_dy.view(),
+            qw.as_view(),
+            buf_dx.view(),
+            Some(scratch.view()),
+            m,
+            alpha,
+            beta,
+        )
+        .unwrap();
+        batch.commit_and_wait().unwrap();
+        let got_dx = buf_dx.to_vec::<bf16>().unwrap();
+        let mut exp_dx = vec![0.0_f64; m * k];
+        for i in 0..m {
+            for kk in 0..k {
+                let mut acc = 0.0_f64;
+                for j in 0..n {
+                    acc += f64::from(dy[i * n + j].to_f32()) * f64::from(w_dq[j * k + kk]);
+                }
+                let mut out = f64::from(alpha) * acc;
+                if beta != 0.0 {
+                    out += f64::from(beta) * f64::from(dx0[i * k + kk].to_f32());
+                }
+                exp_dx[i * k + kk] = out;
+            }
+        }
+        let err_nn = rel_l2_bf16(&got_dx, &exp_dx);
+        assert!(
+            err_nn < 5e-3,
+            "qmm_nn_with_scratch bits={bits} gs={gs} beta={beta}: rel_l2={err_nn:.6}"
+        );
+        println!(
+            "[QLoRA Dequant+GEMM PASS] Q{bits} G={gs} bias={with_bias} beta={beta:.1} \
+             fused_bias={bias_fused}: nt={err_nt:.6}, nn={err_nn:.6}"
+        );
+    }
+
+    // Verify `bf16_gemm_nt_accum` (`dst = beta * dst + alpha * u @ B^T`) on CUDA when available.
+    {
+        let (m, n, k, alpha, beta) = (137_usize, 192_usize, 16_usize, 2.0_f32, 1.0_f32);
+        let u = rng.bf16_vec(m * k, 0.7);
+        let b = rng.bf16_vec(n * k, 0.5);
+        let dst0 = rng.bf16_vec(m * n, 0.6);
+        let buf_u = dev.buffer_from_slice(&u).unwrap();
+        let buf_b = dev.buffer_from_slice(&b).unwrap();
+        let buf_dst = dev.buffer_from_slice(&dst0).unwrap();
+        let is_cuda = dev.caps().kind == DeviceKind::Cuda;
+        let mut batch = dev.begin_batch().unwrap();
+        let fused = ops
+            .bf16_gemm_nt_accum(
+                &mut batch,
+                buf_u.view(),
+                buf_b.view(),
+                buf_dst.view(),
+                m,
+                n,
+                k,
+                alpha,
+                beta,
+                is_cuda,
+            )
+            .unwrap();
+        batch.commit_and_wait().unwrap();
+        if fused {
+            let got = buf_dst.to_vec::<bf16>().unwrap();
+            let mut exp = vec![0.0_f64; m * n];
+            for i in 0..m {
+                for j in 0..n {
+                    let mut acc = 0.0_f64;
+                    for kk in 0..k {
+                        acc +=
+                            f64::from(u[i * k + kk].to_f32()) * f64::from(b[j * k + kk].to_f32());
+                    }
+                    exp[i * n + j] = f64::from(alpha) * acc
+                        + f64::from(beta) * f64::from(dst0[i * n + j].to_f32());
+                }
+            }
+            let err = rel_l2_bf16(&got, &exp);
+            assert!(err < 5e-3, "bf16_gemm_nt_accum rel_l2={err:.6}");
+            println!("[LoRA Fused NT Accum PASS] M={m} N={n} K={k} rel_l2={err:.6}");
+        }
+    }
+
+    // Exercise back-to-back shared scratch reuse in ONE batch (matching q/k/v and gate/up),
+    // non-16B-aligned `dst_bf16` scalar store path in `qdequant_to_bf16`, and odd-N fallback.
+    {
+        let (m, n, k, gs) = (137_usize, 128_usize, 128_usize, 64_u32);
+        let w1_bf16 = rng.bf16_vec(n * k, 0.4);
+        let w2_bf16 = rng.bf16_vec(n * k, 0.4);
+        let to_bytes = |v: &[bf16]| {
+            let mut b = Vec::with_capacity(v.len() * 2);
+            for &x in v {
+                b.extend_from_slice(&x.to_le_bytes());
+            }
+            b
+        };
+        let b1 = to_bytes(&w1_bf16);
+        let b2 = to_bytes(&w2_bf16);
+        let (p1, s1, z1) = quantize_bf16_mlx_affine(&b1, n, k, 4, gs).unwrap();
+        let (p2, s2, z2) = quantize_bf16_mlx_affine(&b2, n, k, 8, gs).unwrap();
+        let dq1 = dequantize_mlx_affine_f32(&p1, &s1, &z1, n, k, 4, gs).unwrap();
+        let dq2 = dequantize_mlx_affine_f32(&p2, &s2, &z2, n, k, 8, gs).unwrap();
+        let qw1 = QuantWeight::from_bf16_bytes(dev.as_ref(), &b1, n, k, 4, gs).unwrap();
+        let qw2 = QuantWeight::from_bf16_bytes(dev.as_ref(), &b2, n, k, 8, gs).unwrap();
+        let scratch = dev.alloc_buffer(n * k * 2 + 16, Placement::Host).unwrap();
+
+        let x = rng.bf16_vec(m * k, 0.7);
+        let buf_x = dev.buffer_from_slice(&x).unwrap();
+        let buf_y1 = dev.alloc_zeroed_buffer(m * n * 2, Placement::Host).unwrap();
+        let buf_y2 = dev.alloc_zeroed_buffer(m * n * 2, Placement::Host).unwrap();
+
+        let mut batch = dev.begin_batch().unwrap();
+        ops.qmm_nt_bf16_with_scratch(
+            &mut batch,
+            buf_x.view(),
+            qw1.as_view(),
+            None,
+            buf_y1.view(),
+            Some(scratch.view()),
+            m,
+            1.0,
+            0.0,
+        )
+        .unwrap();
+        ops.qmm_nt_bf16_with_scratch(
+            &mut batch,
+            buf_x.view(),
+            qw2.as_view(),
+            None,
+            buf_y2.view(),
+            Some(scratch.view()),
+            m,
+            1.0,
+            0.0,
+        )
+        .unwrap();
+        batch.commit_and_wait().unwrap();
+
+        for (got_buf, w_ref, label) in [(&buf_y1, &dq1, "reuse_q4"), (&buf_y2, &dq2, "reuse_q8")] {
+            let got = got_buf.to_vec::<bf16>().unwrap();
+            let mut exp = vec![0.0_f64; m * n];
+            for i in 0..m {
+                for j in 0..n {
+                    let mut acc = 0.0_f64;
+                    for kk in 0..k {
+                        acc += f64::from(x[i * k + kk].to_f32()) * f64::from(w_ref[j * k + kk]);
+                    }
+                    exp[i * n + j] = acc;
+                }
+            }
+            let err = rel_l2_bf16(&got, &exp);
+            assert!(err < 5e-3, "{label} rel_l2={err:.6}");
+        }
+
+        // Non-16B-aligned `dst_bf16` (2-byte offset subslice) exercises scalar store path.
+        let mut batch = dev.begin_batch().unwrap();
+        let ok = ops
+            .qdequant_to_bf16(
+                &mut batch,
+                qw1.as_view(),
+                scratch.slice(2, n * k * 2).unwrap(),
+            )
+            .unwrap();
+        batch.commit_and_wait().unwrap();
+        if ok {
+            let got_all = scratch.to_vec::<bf16>().unwrap();
+            let got_w = &got_all[1..1 + n * k];
+            let exp_w: Vec<f64> = dq1.iter().map(|&v| f64::from(v)).collect();
+            let err = rel_l2_bf16(got_w, &exp_w);
+            assert!(err < 5e-3, "unaligned qdequant_to_bf16 rel_l2={err:.6}");
+        }
+
+        // Odd N=133 (`!n.is_multiple_of(8)`) with M >= 128 must cleanly fall back to TC128.
+        let n_odd = 133_usize;
+        let wo_bf16 = rng.bf16_vec(n_odd * k, 0.4);
+        let bo = to_bytes(&wo_bf16);
+        let (po, so, zo) = quantize_bf16_mlx_affine(&bo, n_odd, k, 4, gs).unwrap();
+        let dqo = dequantize_mlx_affine_f32(&po, &so, &zo, n_odd, k, 4, gs).unwrap();
+        let qwo = QuantWeight::from_bf16_bytes(dev.as_ref(), &bo, n_odd, k, 4, gs).unwrap();
+        let buf_yo = dev
+            .alloc_zeroed_buffer(m * n_odd * 2, Placement::Host)
+            .unwrap();
+        let mut batch = dev.begin_batch().unwrap();
+        let fused = ops
+            .qmm_nt_bf16_with_scratch(
+                &mut batch,
+                buf_x.view(),
+                qwo.as_view(),
+                None,
+                buf_yo.view(),
+                Some(scratch.view()),
+                m,
+                1.0,
+                0.0,
+            )
+            .unwrap();
+        batch.commit_and_wait().unwrap();
+        assert!(!fused);
+        let got_o = buf_yo.to_vec::<bf16>().unwrap();
+        let mut exp_o = vec![0.0_f64; m * n_odd];
+        for i in 0..m {
+            for j in 0..n_odd {
+                let mut acc = 0.0_f64;
+                for kk in 0..k {
+                    acc += f64::from(x[i * k + kk].to_f32()) * f64::from(dqo[j * k + kk]);
+                }
+                exp_o[i * n_odd + j] = acc;
+            }
+        }
+        let err_o = rel_l2_bf16(&got_o, &exp_o);
+        assert!(err_o < 5e-3, "odd_n fallback rel_l2={err_o:.6}");
     }
 }
 

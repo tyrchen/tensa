@@ -27,7 +27,7 @@ use crate::{
         MAX_PLAN_RETRIES, MAX_PLAN_TOKENS, PlanMetadata, PlanOverrides, VocabLayout,
         apply_plan_overrides, apply_stage_vocab_mask, apply_window_repetition_penalty,
         build_chat_prompt, build_music_stage_prefix, build_plan_prefix, completed_abc_prefix,
-        parse_plan_yaml, plan_retry_seed, sample_from_logits,
+        parse_plan_yaml, plan_retry_seed, sample_from_logits, sample_music_sliced,
     },
     metal_runtime::{MetalContext, SafetensorsReader},
     pipeline::{
@@ -295,20 +295,41 @@ impl MetalMusicEngine {
         staged_only: bool,
     ) -> PipelineResult<Self> {
         let lm_tok_path = manifest.lm_dir.join("tokenizer.json");
-        let lm_tokenizer = Tokenizer::from_file(&lm_tok_path).map_err(|e| {
-            PipelineError::Tokenizer(format!("failed loading '{}': {e}", lm_tok_path.display()))
-        })?;
         let dit_tok_path = manifest.dit_tokenizer_dir.join("tokenizer.json");
-        let dit_tokenizer = Tokenizer::from_file(&dit_tok_path).map_err(|e| {
-            PipelineError::Tokenizer(format!("failed loading '{}': {e}", dit_tok_path.display()))
+
+        // Load both tokenizers and (when resident) all three model stages concurrently so disk
+        // pread, JSON parsing, and CPU/Metal initialization overlap completely.
+        let (lm_tokenizer, dit_tokenizer, resident) = std::thread::scope(|s| {
+            let lm_tok_h = s.spawn(|| {
+                Tokenizer::from_file(&lm_tok_path).map_err(|e| {
+                    PipelineError::Tokenizer(format!(
+                        "failed loading '{}': {e}",
+                        lm_tok_path.display()
+                    ))
+                })
+            });
+            let dit_tok_h = s.spawn(|| {
+                Tokenizer::from_file(&dit_tok_path).map_err(|e| {
+                    PipelineError::Tokenizer(format!(
+                        "failed loading '{}': {e}",
+                        dit_tok_path.display()
+                    ))
+                })
+            });
+            let resident_res = if staged_only {
+                Ok(None)
+            } else {
+                Self::load_resident_models(&ctx, &manifest).map(Some)
+            };
+            let lm_tok = lm_tok_h
+                .join()
+                .map_err(|_| PipelineError::Tokenizer("lm tokenizer loader panicked".to_owned()))?;
+            let dit_tok = dit_tok_h.join().map_err(|_| {
+                PipelineError::Tokenizer("dit tokenizer loader panicked".to_owned())
+            })?;
+            Ok::<_, PipelineError>((lm_tok?, dit_tok?, resident_res?))
         })?;
         let vocab = resolve_vocab_layout(&lm_tokenizer)?;
-
-        let resident = if staged_only {
-            None
-        } else {
-            Some(Self::load_resident_models(&ctx, &manifest)?)
-        };
 
         Ok(Self {
             ctx,
@@ -320,11 +341,26 @@ impl MetalMusicEngine {
         })
     }
 
+    fn resolved_dit_tower_precision(_manifest: &ModelManifest) -> WeightPrecision {
+        if let Ok(raw) = std::env::var("TENSA_ACE_DIT_PRECISION") {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "bf16" => return WeightPrecision::Bf16,
+                "int8" | "q8" => return WeightPrecision::Int8,
+                "int4" | "q4" => return WeightPrecision::Int4,
+                _ => {}
+            }
+        }
+        // DiT runs compute-bound `[750+, K]` NAX/TC GEMMs where native BF16 beats software
+        // dequantized INT8 on Apple Silicon M5 Pro and loads via direct pread in ~215 ms.
+        WeightPrecision::Bf16
+    }
+
     fn load_lm(
         ctx: &Arc<MetalContext>,
         manifest: &ModelManifest,
     ) -> PipelineResult<(LoopedQwen35Model, LmState)> {
-        let lm_reader = SafetensorsReader::open(&manifest.lm_weights)?;
+        let lm_tag = format!("lm_{:?}_embed_q4", manifest.resolved_precision);
+        let lm_reader = SafetensorsReader::open_with_quant_cache(&manifest.lm_weights, &lm_tag)?;
         let loop_reader = SafetensorsReader::open(&manifest.loop_weights)?;
         let init_reader = match manifest.loop_initial_state.as_deref() {
             Some(p) => Some(SafetensorsReader::open(p)?),
@@ -345,6 +381,7 @@ impl MetalMusicEngine {
             manifest.resolved_precision,
             ortho_eps,
         )?;
+        lm_reader.commit_quant_cache();
         let lm_state = LmState::new(ctx, &cfg)?;
         Ok((lm, lm_state))
     }
@@ -353,7 +390,9 @@ impl MetalMusicEngine {
         ctx: &Arc<MetalContext>,
         manifest: &ModelManifest,
     ) -> PipelineResult<(DitConditionProjector, DitModel)> {
-        let dit_reader = SafetensorsReader::open(&manifest.dit_weights)?;
+        let tower_prec = Self::resolved_dit_tower_precision(manifest);
+        let dit_tag = format!("dit_cond_Int4_tower_{tower_prec:?}");
+        let dit_reader = SafetensorsReader::open_with_quant_cache(&manifest.dit_weights, &dit_tag)?;
         let text_cfg = TextEncoderConfig::default();
         let conditioner = DitConditionProjector::from_safetensors(
             Arc::clone(ctx),
@@ -365,8 +404,9 @@ impl MetalMusicEngine {
             Arc::clone(ctx),
             &dit_reader,
             DitTowerConfig::flash_2b(),
-            WeightPrecision::Bf16,
+            tower_prec,
         )?;
+        dit_reader.commit_quant_cache();
         Ok((conditioner, dit))
     }
 
@@ -390,15 +430,20 @@ impl MetalMusicEngine {
         ctx: &Arc<MetalContext>,
         manifest: &ModelManifest,
     ) -> PipelineResult<ResidentModels> {
-        let (lm, lm_state) = Self::load_lm(ctx, manifest)?;
-        let (conditioner, dit) = Self::load_dit(ctx, manifest)?;
-        let decoder = Self::load_decoder(ctx, manifest)?;
-        Ok(ResidentModels {
-            lm,
-            lm_state,
-            conditioner,
-            dit,
-            decoder,
+        std::thread::scope(|s| {
+            let lm_h = s.spawn(|| Self::load_lm(ctx, manifest));
+            let dit_h = s.spawn(|| Self::load_dit(ctx, manifest));
+            let dec_res = Self::load_decoder(ctx, manifest);
+            let (lm, lm_state) = lm_h.join().map_err(|_| PipelineError::ActorClosed)??;
+            let (conditioner, dit) = dit_h.join().map_err(|_| PipelineError::ActorClosed)??;
+            let decoder = dec_res?;
+            Ok(ResidentModels {
+                lm,
+                lm_state,
+                conditioner,
+                dit,
+                decoder,
+            })
         })
     }
 
@@ -527,7 +572,8 @@ impl MetalMusicEngine {
             .saturating_mul(MUSIC_TOKEN_RATE_HZ)
             .min(MAX_MUSIC_TOKENS);
         let mut rng = DeterministicRng::new(base_seed.wrapping_add(2));
-        let mut logits = lm.forward_logits(lm_state, &prompt_ids, Stage::Music, &self.vocab)?;
+        let (mut music_logits, mut eos_logit, mut im_end_logit) =
+            lm.forward_music_logits_sliced(lm_state, &prompt_ids, &self.vocab)?;
         let mut recent_ids: Vec<u32> = Vec::with_capacity(target_tokens);
         let mut music_tokens: Vec<u16> = Vec::with_capacity(target_tokens);
 
@@ -543,14 +589,15 @@ impl MetalMusicEngine {
 
         for step in 0..target_tokens {
             check_cancel(cancel)?;
-            apply_stage_vocab_mask(&mut logits, Stage::Music, &self.vocab);
-            apply_window_repetition_penalty(
-                &mut logits,
+            let next_id = sample_music_sliced(
+                &mut music_logits,
+                eos_logit,
+                im_end_logit,
+                &self.vocab,
                 &recent_ids,
-                request.music_sampling.penalty,
-                request.music_sampling.window,
-            );
-            let next_id = sample_from_logits(&logits, &request.music_sampling, &mut rng)?;
+                &request.music_sampling,
+                &mut rng,
+            )?;
             if self.vocab.is_stop_token(Stage::Music, next_id) {
                 break;
             }
@@ -573,7 +620,8 @@ impl MetalMusicEngine {
                 });
             }
             if step + 1 < target_tokens {
-                logits = lm.forward_logits(lm_state, &[next_id], Stage::Music, &self.vocab)?;
+                (music_logits, eos_logit, im_end_logit) =
+                    lm.forward_music_logits_sliced(lm_state, &[next_id], &self.vocab)?;
             }
         }
 

@@ -9,6 +9,16 @@ use tensa_server::host::{
     read_small_file, valid_tree_depth,
 };
 
+/// Core files required by `tensa_ace_music::core::ModelManifest::load` regardless of LM precision.
+const ACE_MUSIC_BASE_FILES: &[&str] = &[
+    "config.json",
+    "decoder/config.json",
+    "decoder/weights.safetensors",
+    "dit/config.json",
+    "dit/tokenizer/tokenizer.json",
+    "dit/weights.safetensors",
+];
+
 /// Files required by `tensa_ace_music::core::ModelManifest::load` and pipeline tokenizer loading.
 pub const ACE_MUSIC_REQUIRED_FILES: &[&str] = &[
     "config.json",
@@ -22,6 +32,15 @@ pub const ACE_MUSIC_REQUIRED_FILES: &[&str] = &[
     "lm/model.safetensors",
     "lm/tokenizer.json",
 ];
+
+fn has_ace_music_lm(has: impl Fn(&str) -> bool) -> bool {
+    ["lm", "lm-mlx-4bit"].into_iter().any(|dir| {
+        has(&format!("{dir}/loop/config.json"))
+            && has(&format!("{dir}/loop/weights.safetensors"))
+            && has(&format!("{dir}/model.safetensors"))
+            && has(&format!("{dir}/tokenizer.json"))
+    })
+}
 
 /// Creates an [`HfCache`] pre-wired with all compiled built-in family detectors.
 #[must_use]
@@ -190,7 +209,7 @@ fn family_complete(family: Family, dir: &Path) -> bool {
         | Family::CausalLm => {
             has("config.json") && has("tokenizer.json") && has_complete_safetensors(dir)
         }
-        Family::AceMusic => ACE_MUSIC_REQUIRED_FILES.iter().copied().all(has),
+        Family::AceMusic => ACE_MUSIC_BASE_FILES.iter().copied().all(&has) && has_ace_music_lm(has),
         Family::FluxSchnell => has("flux1-schnell.safetensors") && has("ae.safetensors"),
         Family::UnlimitedSvg => {
             has("config.json") && has("tokenizer.json") && has("model-00001-of-000001.safetensors")

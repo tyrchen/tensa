@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use rayon::prelude::*;
 #[cfg(test)]
 use realfft::RealToComplex;
 use realfft::{ComplexToReal, RealFftPlanner, num_complex::Complex32};
@@ -111,40 +112,52 @@ impl CenteredIstft {
         let mut out = vec![0.0f32; total_len];
         let mut win_sq = vec![0.0f32; total_len];
 
-        let mut spectrum = vec![Complex32::new(0.0, 0.0); full_bins];
-        let mut time_frame = vec![0.0f32; self.fft_size];
-        let mut scratch = self.c2r.make_scratch_vec();
         #[allow(clippy::cast_precision_loss)]
         let inv_n = 1.0f32 / (self.fft_size as f32);
+        let fft_size = self.fft_size;
+        let c2r = Arc::clone(&self.c2r);
 
-        for frame_idx in 0..stft_frames {
-            let base = frame_idx * n_bins * 2;
-            for (bin, dst) in spectrum.iter_mut().take(n_bins).enumerate() {
-                let re = spec_ri.get(base + bin * 2).copied().unwrap_or(0.0);
-                let im = spec_ri.get(base + bin * 2 + 1).copied().unwrap_or(0.0);
-                *dst = Complex32::new(re, im);
-            }
-            if n_bins == half_bins
-                && let Some(nyq) = spectrum.last_mut()
-            {
-                *nyq = Complex32::new(0.0, 0.0);
-            }
-            // Enforce real-valued DC and Nyquist imaginary components for `realfft`.
-            if let Some(dc) = spectrum.first_mut() {
-                dc.im = 0.0;
-            }
-            if let Some(nyq) = spectrum.last_mut() {
-                nyq.im = 0.0;
-            }
+        // Compute all per-frame inverse FFTs in parallel across CPU cores, then overlap-add.
+        let mut all_time_frames = vec![0.0f32; stft_frames * fft_size];
+        all_time_frames
+            .par_chunks_exact_mut(fft_size)
+            .enumerate()
+            .try_for_each_init(
+                || {
+                    (
+                        vec![Complex32::new(0.0, 0.0); full_bins],
+                        c2r.make_scratch_vec(),
+                    )
+                },
+                |(spectrum, scratch), (frame_idx, time_frame)| -> DecoderResult<()> {
+                    let base = frame_idx * n_bins * 2;
+                    for (bin, dst) in spectrum.iter_mut().take(n_bins).enumerate() {
+                        let re = spec_ri.get(base + bin * 2).copied().unwrap_or(0.0);
+                        let im = spec_ri.get(base + bin * 2 + 1).copied().unwrap_or(0.0);
+                        *dst = Complex32::new(re, im);
+                    }
+                    if n_bins == half_bins
+                        && let Some(nyq) = spectrum.last_mut()
+                    {
+                        *nyq = Complex32::new(0.0, 0.0);
+                    }
+                    if let Some(dc) = spectrum.first_mut() {
+                        dc.im = 0.0;
+                    }
+                    if let Some(nyq) = spectrum.last_mut() {
+                        nyq.im = 0.0;
+                    }
+                    c2r.process_with_scratch(spectrum, time_frame, scratch)
+                        .map_err(|e| DecoderError::Istft(e.to_string()))?;
+                    Ok(())
+                },
+            )?;
 
-            self.c2r
-                .process_with_scratch(&mut spectrum, &mut time_frame, &mut scratch)
-                .map_err(|e| DecoderError::Istft(e.to_string()))?;
-
+        for (frame_idx, time_frame) in all_time_frames.chunks_exact(fft_size).enumerate() {
             let dst_start = frame_idx * self.hop_size;
             if let (Some(o_slice), Some(w_slice)) = (
-                out.get_mut(dst_start..dst_start + self.fft_size),
-                win_sq.get_mut(dst_start..dst_start + self.fft_size),
+                out.get_mut(dst_start..dst_start + fft_size),
+                win_sq.get_mut(dst_start..dst_start + fft_size),
             ) {
                 for (((o, ws), &t), &w) in o_slice
                     .iter_mut()

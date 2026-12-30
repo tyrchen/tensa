@@ -659,6 +659,9 @@ fn run_suite<B: Backend + TrainBackend>(
             .unwrap();
         let n_groups = k / (gs as usize);
         let shape_tag = format!("{m}x{n}x{k}");
+        let dq_scratch = backend
+            .alloc_zeroed_buffer(n * k * 2, Placement::Device)
+            .unwrap();
         for (bits, tag) in [(4u32, "q4"), (8u32, "q8")] {
             let w_bytes = n * k * (bits as usize) / 8;
             let w_q = backend
@@ -702,6 +705,53 @@ fn run_suite<B: Backend + TrainBackend>(
                 tag,
                 iters,
                 us_nn,
+                0,
+                flops,
+            );
+            let us_nt_dq = measure_batch(backend, 3, iters, |b| {
+                train_ops
+                    .qmm_nt_bf16_with_scratch(
+                        b,
+                        x.view(),
+                        qv,
+                        None,
+                        y.view(),
+                        Some(dq_scratch.view()),
+                        m,
+                        1.0,
+                        0.0,
+                    )
+                    .map(|_| ())
+            });
+            push_entry(
+                &mut entries,
+                &format!("qlora_{tag}_nt_fwd_dequant_cublas_{shape_tag}"),
+                &format!("M={m},N={n},K={k},gs={gs}"),
+                tag,
+                iters,
+                us_nt_dq,
+                0,
+                flops,
+            );
+            let us_nn_dq = measure_batch(backend, 3, iters, |b| {
+                train_ops.qmm_nn_bf16_with_scratch(
+                    b,
+                    dy.view(),
+                    qv,
+                    dx.view(),
+                    Some(dq_scratch.view()),
+                    m,
+                    1.0,
+                    0.0,
+                )
+            });
+            push_entry(
+                &mut entries,
+                &format!("qlora_{tag}_nn_bwd_dequant_cublas_{shape_tag}"),
+                &format!("M={m},N={n},K={k},gs={gs}"),
+                tag,
+                iters,
+                us_nn_dq,
                 0,
                 flops,
             );

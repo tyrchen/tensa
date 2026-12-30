@@ -113,13 +113,37 @@ pub fn encode_conv1d_k1_f32(
         check_aligned(b, c_out.saturating_mul(4), 4, "bias")?;
     }
 
-    let pso = ctx.pipeline("conv1d_k1_f32")?;
     let s_u32 = checked_u32(seq_len, "seq_len")?;
     let cin_u32 = checked_u32(c_in, "c_in")?;
     let cout_u32 = checked_u32(c_out, "c_out")?;
     let has_bias: u32 = u32::from(bias.is_some());
     let bias_slice = bias.unwrap_or(input);
 
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    if seq_len >= 16 && c_in >= 32 && c_out >= 32 {
+        let (kernel, tile) = if ctx.supports_nax() {
+            ("conv1d_k1_nax_f32", 64usize)
+        } else {
+            ("conv1d_k1_m3_f32", 32usize)
+        };
+        let pso = ctx.pipeline(kernel)?;
+        batch.set_pipeline(&pso);
+        batch.set_slice(0, input);
+        batch.set_slice(1, weight);
+        batch.set_slice(2, bias_slice);
+        batch.set_slice(3, output);
+        batch.set_bytes(4, &s_u32);
+        batch.set_bytes(5, &cin_u32);
+        batch.set_bytes(6, &cout_u32);
+        batch.set_bytes(7, &has_bias);
+        batch.dispatch_threadgroups(
+            (c_out.div_ceil(tile), seq_len.div_ceil(tile), 1),
+            (128, 1, 1),
+        );
+        return Ok(());
+    }
+
+    let pso = ctx.pipeline("conv1d_k1_f32")?;
     batch.set_pipeline(&pso);
     batch.set_slice(0, input);
     batch.set_slice(1, weight);
@@ -285,11 +309,30 @@ pub fn encode_snake_beta_2d_f16(
     check_aligned(alpha_f32, freq_bins.saturating_mul(4), 4, "alpha_f32")?;
     check_aligned(inv_beta_f32, freq_bins.saturating_mul(4), 4, "inv_beta_f32")?;
 
-    let pso = ctx.pipeline("snake_beta_2d_f16")?;
     let t_u32 = checked_u32(time_len, "time_len")?;
     let f_u32 = checked_u32(freq_bins, "freq_bins")?;
     let c_u32 = checked_u32(channels, "channels")?;
 
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    if channels.is_multiple_of(4)
+        && input.offset().is_multiple_of(8)
+        && output.offset().is_multiple_of(8)
+    {
+        let c4 = channels / 4;
+        let pso = ctx.pipeline("snake_beta_2d_vec4_f16")?;
+        batch.set_pipeline(&pso);
+        batch.set_slice(0, input);
+        batch.set_slice(1, alpha_f32);
+        batch.set_slice(2, inv_beta_f32);
+        batch.set_slice(3, output);
+        batch.set_bytes(4, &t_u32);
+        batch.set_bytes(5, &f_u32);
+        batch.set_bytes(6, &c_u32);
+        batch.dispatch_threads((c4, freq_bins, time_len), (c4.min(32), freq_bins.min(8), 1));
+        return Ok(());
+    }
+
+    let pso = ctx.pipeline("snake_beta_2d_f16")?;
     batch.set_pipeline(&pso);
     batch.set_slice(0, input);
     batch.set_slice(1, alpha_f32);
@@ -406,7 +449,12 @@ pub fn encode_conv2d_direct_f16(
                     );
                     return Ok(());
                 }
-                let pso = ctx.pipeline("conv2d_im2col_nax_f16")?;
+                let (kernel, bm) = if m_dim >= 32 {
+                    ("conv2d_im2col_nax_64_f16", 64usize)
+                } else {
+                    ("conv2d_im2col_nax_f16", 32usize)
+                };
+                let pso = ctx.pipeline(kernel)?;
                 batch.set_pipeline(&pso);
                 batch.set_slice(0, input);
                 batch.set_slice(1, weight);
@@ -422,7 +470,7 @@ pub fn encode_conv2d_direct_f16(
                 batch.set_bytes(11, &pad_freq);
                 batch.set_bytes(12, &has_bias);
                 batch.dispatch_threadgroups(
-                    (params.c_out.div_ceil(64), m_dim.div_ceil(32), 1),
+                    (params.c_out.div_ceil(64), m_dim.div_ceil(bm), 1),
                     (128, 1, 1),
                 );
                 return Ok(());
@@ -471,6 +519,39 @@ pub fn encode_conv2d_direct_f16(
             );
             return Ok(());
         }
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    if params.c_out == 2
+        && params.c_in >= 4
+        && params.c_in <= 256
+        && params.c_in.is_multiple_of(4)
+        && input.offset().is_multiple_of(8)
+        && weight.offset().is_multiple_of(8)
+    {
+        let pso = ctx.pipeline("conv2d_output2_f16")?;
+        batch.set_pipeline(&pso);
+        batch.set_slice(0, input);
+        batch.set_slice(1, weight);
+        batch.set_slice(2, bias_slice);
+        batch.set_slice(3, output);
+        batch.set_bytes(4, &time_u32);
+        batch.set_bytes(5, &freq_u32);
+        batch.set_bytes(6, &cin_u32);
+        batch.set_bytes(7, &kernel_time);
+        batch.set_bytes(8, &kernel_freq);
+        batch.set_bytes(9, &pad_time);
+        batch.set_bytes(10, &pad_freq);
+        batch.set_bytes(11, &has_bias);
+        batch.dispatch_threadgroups(
+            (
+                params.freq_bins.div_ceil(32),
+                params.time_len.div_ceil(4),
+                1,
+            ),
+            (32, 4, 1),
+        );
+        return Ok(());
     }
 
     let pso = ctx.pipeline("conv2d_direct_f16")?;
@@ -617,13 +698,31 @@ pub fn encode_conv_transpose2d_phase_f16(
         let in_spatial = params.in_t.saturating_mul(params.in_f);
         let num_phases = params.stride_t.saturating_mul(params.stride_f);
         #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-        let (pso, bn) = if ctx.supports_nax() {
-            (ctx.pipeline("conv_transpose2d_phase_nax_f16")?, 64usize)
+        let (pso, bm, bn) = if ctx.supports_nax() && in_spatial >= 32 {
+            (
+                ctx.pipeline("conv_transpose2d_phase_nax_64_f16")?,
+                64usize,
+                64usize,
+            )
+        } else if ctx.supports_nax() {
+            (
+                ctx.pipeline("conv_transpose2d_phase_nax_f16")?,
+                32usize,
+                64usize,
+            )
         } else {
-            (ctx.pipeline("conv_transpose2d_phase_m3_f16")?, 32usize)
+            (
+                ctx.pipeline("conv_transpose2d_phase_m3_f16")?,
+                32usize,
+                32usize,
+            )
         };
         #[cfg(feature = "cuda")]
-        let (pso, bn) = (ctx.pipeline("conv_transpose2d_phase_tc_f16")?, 64usize);
+        let (pso, bm, bn) = (
+            ctx.pipeline("conv_transpose2d_phase_tc_f16")?,
+            32usize,
+            64usize,
+        );
 
         batch.set_pipeline(&pso);
         batch.set_slice(0, input);
@@ -646,7 +745,7 @@ pub fn encode_conv_transpose2d_phase_f16(
         batch.dispatch_threadgroups(
             (
                 params.c_out.div_ceil(bn),
-                in_spatial.div_ceil(32),
+                in_spatial.div_ceil(bm),
                 num_phases,
             ),
             (128, 1, 1),
@@ -1058,6 +1157,88 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_should_match_cpu_reference_for_conv2d_output2_and_nax64_tiles() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        // 1. Test conv2d_output2_f16 (c_out = 2, c_in = 128, k = 7x7, non-multiple-of-32 F = 35).
+        let (t, f, c_in, c_out, kt, kf) = (6usize, 35usize, 128usize, 2usize, 7usize, 7usize);
+        let pad_t = 3usize;
+        let pad_f = 3usize;
+        let x: Vec<f16> = (0..t * f * c_in)
+            .map(|i| f16::from_f32(((i % 23) as f32 - 11.0) * 0.03))
+            .collect();
+        let w: Vec<f16> = (0..c_out * kt * kf * c_in)
+            .map(|i| f16::from_f32(((i % 19) as f32 - 9.0) * 0.02))
+            .collect();
+        let b = vec![0.125f32, -0.25f32];
+        let (Ok(xb), Ok(wb), Ok(bb), Ok(ob)) = (
+            ctx.buffer_from_slice(&x),
+            ctx.buffer_from_slice(&w),
+            ctx.buffer_from_slice(&b),
+            ctx.alloc_buffer(t * f * c_out * 2),
+        ) else {
+            return;
+        };
+        let Ok(batch) = ctx.begin_batch() else {
+            return;
+        };
+        assert!(
+            encode_conv2d_direct_f16(
+                &ctx,
+                &batch,
+                xb.as_slice(),
+                wb.as_slice(),
+                Some(bb.as_slice()),
+                ob.as_slice(),
+                Conv2dParams {
+                    time_len: t,
+                    freq_bins: f,
+                    c_in,
+                    c_out,
+                    k_t: kt,
+                    k_f: kf,
+                    pad_t,
+                    pad_f,
+                },
+            )
+            .is_ok()
+        );
+        assert!(batch.commit_and_wait().is_ok());
+        if let Ok(got) = ob.read_vec::<f16>(0, t * f * c_out) {
+            let mut max_err = 0.0f32;
+            for ot in 0..t {
+                for of in 0..f {
+                    for co in 0..c_out {
+                        let mut acc = f64::from(b[co]);
+                        for dkt in 0..kt {
+                            let it = ot as isize + dkt as isize - pad_t as isize;
+                            if it < 0 || it >= t as isize {
+                                continue;
+                            }
+                            for dkf in 0..kf {
+                                let if_i = of as isize + dkf as isize - pad_f as isize;
+                                if if_i < 0 || if_i >= f as isize {
+                                    continue;
+                                }
+                                let xb_i = ((it as usize) * f + (if_i as usize)) * c_in;
+                                let wb_i = ((co * kt + dkt) * kf + dkf) * c_in;
+                                for ci in 0..c_in {
+                                    acc += f64::from(x[xb_i + ci].to_f32())
+                                        * f64::from(w[wb_i + ci].to_f32());
+                                }
+                            }
+                        }
+                        let actual = got[(ot * f + of) * c_out + co].to_f32();
+                        max_err = max_err.max((actual - acc as f32).abs());
+                    }
+                }
+            }
+            assert!(max_err < 1e-2, "conv2d_output2_f16 max_err={max_err}");
         }
     }
 }

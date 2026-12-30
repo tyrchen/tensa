@@ -56,6 +56,7 @@ pub mod recipe_v2;
 pub mod recipes;
 pub mod reranker;
 pub mod reward;
+pub mod reward_py;
 pub mod rl;
 pub mod rl_policy;
 pub mod sampler;
@@ -230,6 +231,7 @@ pub use reranker::{
     load_reranker_records_jsonl, tokenize_reranker_group,
 };
 pub use reward::{ExternalRewardVerifier, RewardVerifier};
+pub use reward_py::PyScriptReward;
 pub use rl::{
     AdvantageMode, DpoBatchStats, DpoEvalStats, DpoPairGrad, GenerativeGrpoConfig,
     GenerativeGrpoStats, GenerativeGrpoTrainer, GrpoEvalStats, GrpoSeqGrad, compute_advantages,

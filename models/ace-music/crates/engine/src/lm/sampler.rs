@@ -284,6 +284,152 @@ pub fn sample_from_logits(
         .ok_or_else(|| LmError::NumericalInstability("empty distribution".to_owned()))
 }
 
+/// Fast-path `Stage::Music` sampler operating strictly on the `32,768` active music logits plus
+/// `(eos_logit, im_end_logit)`, avoiding 280k-element allocation and full-vocab scans while
+/// producing bit-identical sampling distributions to `apply_stage_vocab_mask` +
+/// `apply_window_repetition_penalty` + `sample_from_logits`.
+///
+/// # Errors
+/// Returns [`LmError::NumericalInstability`] if any logit is NaN or all logits are non-finite.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_music_sliced(
+    music_logits: &mut [f32],
+    mut eos_logit: f32,
+    mut im_end_logit: f32,
+    vocab: &VocabLayout,
+    recent_ids: &[u32],
+    params: &SamplingParams,
+    rng: &mut DeterministicRng,
+) -> LmResult<u32> {
+    if params.window > 0 && params.penalty > 1.0 && !recent_ids.is_empty() {
+        let start = recent_ids.len().saturating_sub(params.window);
+        if let Some(tail) = recent_ids.get(start..) {
+            let mut counts: HashMap<u32, i32> = HashMap::new();
+            for &tok in tail {
+                let entry = counts.entry(tok).or_insert(0);
+                *entry = entry.saturating_add(1);
+            }
+            let base = f64::from(params.penalty);
+            for (tok, count) in counts {
+                #[allow(clippy::cast_possible_truncation)]
+                let factor = base.powi(count) as f32;
+                let apply = |slot: &mut f32| {
+                    if slot.is_finite() {
+                        if *slot < 0.0 {
+                            *slot *= factor;
+                        } else {
+                            *slot /= factor;
+                        }
+                    }
+                };
+                if tok >= vocab.first_music_id && tok <= vocab.last_music_id {
+                    if let Some(slot) = music_logits.get_mut((tok - vocab.first_music_id) as usize)
+                    {
+                        apply(slot);
+                    }
+                } else if tok == vocab.eos_token_id {
+                    apply(&mut eos_logit);
+                } else if tok == vocab.im_end_token_id {
+                    apply(&mut im_end_logit);
+                }
+            }
+        }
+    }
+
+    let inv_temp = 1.0f32 / params.temperature.max(1e-5);
+    let mut max_scaled = f32::NEG_INFINITY;
+    for &v in music_logits.iter().chain([&eos_logit, &im_end_logit]) {
+        if v.is_nan() {
+            return Err(LmError::NumericalInstability(
+                "NaN logit encountered".to_owned(),
+            ));
+        }
+        if v.is_finite() {
+            let s = v * inv_temp;
+            if s > max_scaled {
+                max_scaled = s;
+            }
+        }
+    }
+    if !max_scaled.is_finite() {
+        return Err(LmError::NumericalInstability(
+            "all music logits masked to -inf".to_owned(),
+        ));
+    }
+
+    let mut pairs: Vec<(u32, f32)> = Vec::with_capacity(music_logits.len() + 2);
+    let mut sum_exp = 0.0f64;
+    let first = vocab.first_music_id;
+    for (idx, &v) in music_logits.iter().enumerate() {
+        if v.is_finite() {
+            let e = (v * inv_temp - max_scaled).exp();
+            if e > 0.0 {
+                #[allow(clippy::cast_possible_truncation)]
+                let id = first + (idx as u32);
+                sum_exp += f64::from(e);
+                pairs.push((id, e));
+            }
+        }
+    }
+    for (id, v) in [
+        (vocab.eos_token_id, eos_logit),
+        (vocab.im_end_token_id, im_end_logit),
+    ] {
+        if (id < vocab.first_music_id || id > vocab.last_music_id) && v.is_finite() {
+            let e = (v * inv_temp - max_scaled).exp();
+            if e > 0.0 {
+                sum_exp += f64::from(e);
+                pairs.push((id, e));
+            }
+        }
+    }
+    if sum_exp <= 0.0 || pairs.is_empty() {
+        return Err(LmError::NumericalInstability(
+            "zero softmax partition sum".to_owned(),
+        ));
+    }
+
+    let cmp_pair = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    let keep_k = params.top_k.max(1).min(pairs.len());
+    if keep_k < pairs.len() {
+        pairs.select_nth_unstable_by(keep_k - 1, cmp_pair);
+        pairs.truncate(keep_k);
+    }
+    pairs.sort_unstable_by(cmp_pair);
+
+    let top_k_sum: f64 = pairs.iter().map(|&(_, e)| f64::from(e)).sum();
+    if top_k_sum <= 0.0 {
+        return Err(LmError::NumericalInstability("zero top-k mass".to_owned()));
+    }
+    let top_p_limit = f64::from(params.top_p.clamp(0.01, 1.0)) * top_k_sum;
+    let mut cum = 0.0f64;
+    let mut keep_p = 0usize;
+    for &(_, e) in &pairs {
+        keep_p += 1;
+        cum += f64::from(e);
+        if cum >= top_p_limit {
+            break;
+        }
+    }
+    pairs.truncate(keep_p.max(1));
+
+    let final_sum: f64 = pairs.iter().map(|&(_, e)| f64::from(e)).sum();
+    let u = f64::from(rng.next_f32());
+    let mut acc = 0.0f64;
+    for &(id, e) in &pairs {
+        #[allow(clippy::cast_possible_truncation)]
+        let prob = (f64::from(e) / final_sum) as f32;
+        acc += f64::from(prob);
+        if u < acc {
+            return Ok(id);
+        }
+    }
+    pairs
+        .last()
+        .map(|&(id, _)| id)
+        .ok_or_else(|| LmError::NumericalInstability("empty distribution".to_owned()))
+}
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing)]
 mod tests {
@@ -350,6 +496,45 @@ mod tests {
         apply_stage_vocab_mask(&mut plan_logits, Stage::Plan, &vocab);
         assert!(plan_logits[62].is_finite());
         assert!(plan_logits[65].is_infinite());
+    }
+
+    #[test]
+    fn test_should_match_full_vocab_sampling_in_sample_music_sliced() {
+        let vocab = test_vocab();
+        let params = SamplingParams::builder()
+            .temperature(0.85)
+            .top_k(12)
+            .top_p(0.92)
+            .penalty(1.15)
+            .window(8)
+            .build();
+        let recent = vec![65u32, 70, 65, 98, 72, 65];
+        let base_logits: Vec<f32> = (0..vocab.vocab_size)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.08)
+            .collect();
+
+        for seed in 0..32u64 {
+            let mut full = base_logits.clone();
+            apply_stage_vocab_mask(&mut full, Stage::Music, &vocab);
+            apply_window_repetition_penalty(&mut full, &recent, params.penalty, params.window);
+            let mut rng_full = DeterministicRng::new(seed);
+            let expected = sample_from_logits(&full, &params, &mut rng_full);
+
+            let mut sliced =
+                base_logits[vocab.first_music_id as usize..=vocab.last_music_id as usize].to_vec();
+            let mut rng_sliced = DeterministicRng::new(seed);
+            let got = sample_music_sliced(
+                &mut sliced,
+                base_logits[vocab.eos_token_id as usize],
+                base_logits[vocab.im_end_token_id as usize],
+                &vocab,
+                &recent,
+                &params,
+                &mut rng_sliced,
+            );
+            assert!(expected.is_ok() && got.is_ok(), "seed {seed} failed");
+            assert_eq!(got.ok(), expected.ok(), "seed {seed} mismatch");
+        }
     }
 
     proptest! {

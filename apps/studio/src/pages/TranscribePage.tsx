@@ -139,6 +139,75 @@ function wordsToSubtitles(words: WordTimestamp[], vtt: boolean): string {
   return `${header}${blocks.join("\n\n")}\n`;
 }
 
+const ASR_SAMPLE_RATE = 16000;
+const CLIENT_EXTRACT_THRESHOLD_BYTES = 16 * 1024 * 1024;
+const SERVER_MAX_UPLOAD_BYTES = 128 * 1024 * 1024;
+const VIDEO_EXT_RE = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
+
+function shouldExtractAudioInBrowser(file: File): boolean {
+  return (
+    file.type.startsWith("video/") ||
+    VIDEO_EXT_RE.test(file.name) ||
+    file.size > CLIENT_EXTRACT_THRESHOLD_BYTES
+  );
+}
+
+function encodeMonoPcm16Wav(samples: Float32Array, sampleRate: number): Blob {
+  const numBytes = samples.length * 2;
+  const buf = new ArrayBuffer(44 + numBytes);
+  const view = new DataView(buf);
+  const writeAscii = (offset: number, s: string) => {
+    for (let i = 0; i < s.length; i += 1) {
+      view.setUint8(offset + i, s.charCodeAt(i));
+    }
+  };
+  writeAscii(0, "RIFF");
+  view.setUint32(4, 36 + numBytes, true);
+  writeAscii(8, "WAVE");
+  writeAscii(12, "fmt ");
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true); // byte rate
+  view.setUint16(32, 2, true); // block align
+  view.setUint16(34, 16, true); // bits per sample
+  writeAscii(36, "data");
+  view.setUint32(40, numBytes, true);
+  for (let i = 0; i < samples.length; i += 1) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(44 + i * 2, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+  }
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+async function extractMono16kWav(file: File): Promise<File> {
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx || typeof OfflineAudioContext === "undefined") {
+    throw new Error("Web Audio API is unavailable in this browser");
+  }
+  const raw = await file.arrayBuffer();
+  const ctx = new AudioCtx();
+  let decoded: AudioBuffer;
+  try {
+    decoded = await ctx.decodeAudioData(raw);
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+  const targetFrames = Math.max(1, Math.ceil(decoded.duration * ASR_SAMPLE_RATE));
+  const offline = new OfflineAudioContext(1, targetFrames, ASR_SAMPLE_RATE);
+  const src = offline.createBufferSource();
+  src.buffer = decoded;
+  src.connect(offline.destination);
+  src.start(0);
+  const rendered = await offline.startRendering();
+  const wavBlob = encodeMonoPcm16Wav(rendered.getChannelData(0), ASR_SAMPLE_RATE);
+  const stem = file.name.replace(/\.[^.]+$/, "") || "audio";
+  return new File([wavBlob], `${stem}.wav`, { type: "audio/wav" });
+}
+
 function triggerDownload(content: string, filename: string, mime: string) {
   const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
@@ -160,8 +229,10 @@ export function TranscribePage({ onModelActivity }: TranscribePageProps) {
   const [referenceScript, setReferenceScript] = useState("");
 
   const [busy, setBusy] = useState(false);
+  const [busyStage, setBusyStage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const extractedCacheRef = useRef<{ source: File; prepared: File } | null>(null);
 
   const [dualResult, setDualResult] = useState<DualResult | null>(null);
   const [transcribeResult, setTranscribeResult] = useState<TranscribeResult | null>(null);
@@ -202,6 +273,7 @@ export function TranscribePage({ onModelActivity }: TranscribePageProps) {
     }
     setAudioFile(file);
     setAudioUrl(URL.createObjectURL(file));
+    extractedCacheRef.current = null;
     setError(null);
   };
 
@@ -226,10 +298,39 @@ export function TranscribePage({ onModelActivity }: TranscribePageProps) {
       return;
     }
     setBusy(true);
+    setBusyStage(null);
     setError(null);
     try {
+      let uploadFile = audioFile;
+      if (shouldExtractAudioInBrowser(audioFile)) {
+        if (extractedCacheRef.current?.source === audioFile) {
+          uploadFile = extractedCacheRef.current.prepared;
+        } else {
+          setBusyStage("Extracting 16 kHz audio…");
+          try {
+            const prepared = await extractMono16kWav(audioFile);
+            extractedCacheRef.current = { source: audioFile, prepared };
+            uploadFile = prepared;
+          } catch (extractErr) {
+            if (audioFile.size > SERVER_MAX_UPLOAD_BYTES) {
+              const mb = (audioFile.size / (1024 * 1024)).toFixed(1);
+              throw new Error(
+                `File is ${mb} MiB (server limit 128 MiB) and browser could not extract its audio track: ${
+                  extractErr instanceof Error ? extractErr.message : String(extractErr)
+                }`,
+              );
+            }
+          }
+        }
+      }
+      if (uploadFile.size > SERVER_MAX_UPLOAD_BYTES) {
+        const mb = (uploadFile.size / (1024 * 1024)).toFixed(1);
+        throw new Error(`Extracted audio (${mb} MiB) exceeds the 128 MiB upload limit.`);
+      }
+      setBusyStage(null);
+
       const form = new FormData();
-      form.append("file", audioFile, audioFile.name);
+      form.append("file", uploadFile, uploadFile.name);
       form.append("language", language);
 
       if (mode === "dual") {
@@ -277,6 +378,7 @@ export function TranscribePage({ onModelActivity }: TranscribePageProps) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+      setBusyStage(null);
     }
   };
 
@@ -575,7 +677,7 @@ export function TranscribePage({ onModelActivity }: TranscribePageProps) {
             <Sparkles className="h-4 w-4" />
           )}
           {busy
-            ? "Analyzing Audio…"
+            ? (busyStage ?? "Analyzing Audio…")
             : mode === "dual"
               ? "Run Dual CutDesk Diff"
               : mode === "transcribe"

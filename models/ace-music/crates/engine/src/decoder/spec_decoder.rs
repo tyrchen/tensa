@@ -302,6 +302,23 @@ pub struct DecoderProgress {
     pub decoded_frames: usize,
 }
 
+/// Reusable GPU scratch workspace allocated once per [`SpecDecoder::decode_latents_with_progress`]
+/// call so multi-chunk decoding avoids repeated ~1 GiB Metal buffer allocation and page-fault
+/// stalls.
+struct DecoderChunkWorkspace {
+    lat_buf: MetalBuffer,
+    pre_arena: ScratchArena,
+    left_in_buf: MetalBuffer,
+    right_in_buf: MetalBuffer,
+    ping: MetalBuffer,
+    pong: MetalBuffer,
+    stream_arena: ScratchArena,
+    left_spec_f16: MetalBuffer,
+    left_spec_f32: MetalBuffer,
+    right_spec_f16: MetalBuffer,
+    right_spec_f32: MetalBuffer,
+}
+
 /// Resident EAR-VAE2 2D `SpecDecoder` running on native Apple Metal 3/4.
 #[derive(Debug)]
 pub struct SpecDecoder {
@@ -567,6 +584,12 @@ impl SpecDecoder {
         let mut out_left = Vec::with_capacity(total_frames * samples_per_frame);
         let mut out_right = Vec::with_capacity(total_frames * samples_per_frame);
         let mut emitted_frames = 0usize;
+        let max_chunk_frames = chunks
+            .iter()
+            .map(|c| c.end.saturating_sub(c.start))
+            .max()
+            .unwrap_or(0);
+        let mut ws = self.alloc_chunk_workspace(max_chunk_frames)?;
 
         for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
             let chunk_len = chunk.end - chunk.start;
@@ -576,6 +599,7 @@ impl SpecDecoder {
                 return Err(DecoderError::Shape("chunk slice out of bounds".to_owned()));
             };
             let decoded = self.decode_single_chunk(
+                &mut ws,
                 chunk_latents,
                 chunk_len,
                 chunk_idx + 1,
@@ -602,9 +626,59 @@ impl SpecDecoder {
         })
     }
 
+    fn alloc_chunk_workspace(&self, max_frames: usize) -> DecoderResult<DecoderChunkWorkspace> {
+        let in_ch = self.bottleneck.in_channels;
+        let exp_ch = self.bottleneck.out_channels;
+        let init_freq = self.pre_split.spec.in_freq;
+        let pre_in_ch = self.pre_split.spec.c_in;
+        let split_ch = self.pre_split.spec.c_out / 2;
+        if pre_in_ch.saturating_mul(init_freq) != exp_ch {
+            return Err(DecoderError::Shape(format!(
+                "bottleneck out_channels {exp_ch} != pre_split c_in ({pre_in_ch}) * in_freq \
+                 ({init_freq})"
+            )));
+        }
+
+        let half_elems = max_frames * init_freq * split_ch;
+        let pre_arena_bytes = (max_frames
+            * (in_ch * 4 + exp_ch * 16 + init_freq * self.pre_split.spec.c_out * 10)
+            + 64 * 1024)
+            .max(4 * 1024 * 1024);
+
+        let mut max_io_bytes = half_elems * 2;
+        let mut max_arena_bytes = 1024 * 1024usize;
+        let mut final_t = max_frames;
+        let mut final_f = init_freq;
+        for blk in &self.stream {
+            let nt = final_t * blk.spec.stride_t;
+            let nf = final_f * blk.spec.stride_f;
+            max_io_bytes = max_io_bytes.max(nt * nf * blk.spec.c_out * 2);
+            max_arena_bytes = max_arena_bytes
+                .max(final_t * final_f * (blk.spec.c_in + blk.spec.c_out * 2) * 2 + 64 * 1024);
+            final_t = nt;
+            final_f = nf;
+        }
+        let max_spec_elems = (final_t * final_f * 2).max(1);
+
+        Ok(DecoderChunkWorkspace {
+            lat_buf: self.ctx.alloc_buffer((max_frames * in_ch * 4).max(4))?,
+            pre_arena: ScratchArena::new(&self.ctx, pre_arena_bytes)?,
+            left_in_buf: self.ctx.alloc_buffer((half_elems * 2).max(4))?,
+            right_in_buf: self.ctx.alloc_buffer((half_elems * 2).max(4))?,
+            ping: self.ctx.alloc_buffer(max_io_bytes.max(4))?,
+            pong: self.ctx.alloc_buffer(max_io_bytes.max(4))?,
+            stream_arena: ScratchArena::new(&self.ctx, max_arena_bytes)?,
+            left_spec_f16: self.ctx.alloc_buffer(max_spec_elems * 2)?,
+            left_spec_f32: self.ctx.alloc_buffer(max_spec_elems * 4)?,
+            right_spec_f16: self.ctx.alloc_buffer(max_spec_elems * 2)?,
+            right_spec_f32: self.ctx.alloc_buffer(max_spec_elems * 4)?,
+        })
+    }
+
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn decode_single_chunk<F>(
         &self,
+        ws: &mut DecoderChunkWorkspace,
         latents: &[f32],
         frames: usize,
         chunk_index: usize,
@@ -623,39 +697,23 @@ impl SpecDecoder {
         let init_freq = self.pre_split.spec.in_freq;
         let pre_in_ch = self.pre_split.spec.c_in;
         let split_ch = self.pre_split.spec.c_out / 2;
-        if pre_in_ch.saturating_mul(init_freq) != exp_ch {
-            return Err(DecoderError::Shape(format!(
-                "bottleneck out_channels {exp_ch} != pre_split c_in ({pre_in_ch}) * in_freq \
-                 ({init_freq})"
-            )));
-        }
-
-        // Size scratch strictly for bottleneck + pre_split + GPU L/R stereo split.
-        let half_elems = frames * init_freq * split_ch;
-        let left_in_buf = self.ctx.alloc_buffer(half_elems * 2)?;
-        let right_in_buf = self.ctx.alloc_buffer(half_elems * 2)?;
 
         {
+            ws.pre_arena.reset();
+            ws.lat_buf.write_slice(0, latents)?;
             let pre_out_elems = frames * init_freq * self.pre_split.spec.c_out;
-            let arena_bytes = (frames
-                * (in_ch * 4 + exp_ch * 16 + init_freq * self.pre_split.spec.c_out * 10)
-                + 64 * 1024)
-                .max(4 * 1024 * 1024);
-            let arena = ScratchArena::new(&self.ctx, arena_bytes)?;
-
-            let lat_buf = self.ctx.buffer_from_slice(latents)?;
-            let bn_act1 = arena.alloc_elems::<f32>(frames * in_ch)?;
-            let bn_h1 = arena.alloc_elems::<f32>(frames * exp_ch)?;
-            let bn_h2 = arena.alloc_elems::<f32>(frames * exp_ch)?;
-            let bn_sc = arena.alloc_elems::<f32>(frames * exp_ch)?;
-            let pre_in_f16 = arena.alloc_elems::<f16>(frames * exp_ch)?;
-            let pre_out = arena.alloc_elems::<f16>(pre_out_elems)?;
+            let bn_act1 = ws.pre_arena.alloc_elems::<f32>(frames * in_ch)?;
+            let bn_h1 = ws.pre_arena.alloc_elems::<f32>(frames * exp_ch)?;
+            let bn_h2 = ws.pre_arena.alloc_elems::<f32>(frames * exp_ch)?;
+            let bn_sc = ws.pre_arena.alloc_elems::<f32>(frames * exp_ch)?;
+            let pre_in_f16 = ws.pre_arena.alloc_elems::<f16>(frames * exp_ch)?;
+            let pre_out = ws.pre_arena.alloc_elems::<f16>(pre_out_elems)?;
 
             let batch = self.ctx.begin_unretained_batch()?;
             encode_snake_beta_1d_f32(
                 &self.ctx,
                 &batch,
-                lat_buf.as_slice(),
+                ws.lat_buf.as_slice(),
                 self.bottleneck.act1_alpha.as_slice(),
                 self.bottleneck.act1_inv_beta.as_slice(),
                 bn_act1,
@@ -676,7 +734,7 @@ impl SpecDecoder {
             encode_conv1d_k1_f32(
                 &self.ctx,
                 &batch,
-                lat_buf.as_slice(),
+                ws.lat_buf.as_slice(),
                 self.bottleneck.shortcut_weight.as_slice(),
                 Some(self.bottleneck.shortcut_bias.as_slice()),
                 bn_sc,
@@ -713,7 +771,7 @@ impl SpecDecoder {
 
             self.encode_decoder_block(
                 &batch,
-                &arena,
+                &ws.pre_arena,
                 &self.pre_split,
                 pre_in_f16,
                 pre_out,
@@ -723,8 +781,8 @@ impl SpecDecoder {
                 &self.ctx,
                 &batch,
                 pre_out,
-                left_in_buf.as_slice(),
-                right_in_buf.as_slice(),
+                ws.left_in_buf.as_slice(),
+                ws.right_in_buf.as_slice(),
                 frames * init_freq,
                 split_ch,
             )?;
@@ -749,49 +807,43 @@ impl SpecDecoder {
 
         report_stage(1, "pre", on_progress)?;
 
-        // Pre-size one reusable ping-pong pair + scratch arena shared across both L and R channels.
-        let mut max_io_bytes = half_elems * 2;
-        let mut max_arena_bytes = 1024 * 1024usize;
-        {
-            let mut st = frames;
-            let mut sf = init_freq;
-            for blk in &self.stream {
-                let nt = st * blk.spec.stride_t;
-                let nf = sf * blk.spec.stride_f;
-                max_io_bytes = max_io_bytes.max(nt * nf * blk.spec.c_out * 2);
-                max_arena_bytes = max_arena_bytes
-                    .max(st * sf * (blk.spec.c_in + blk.spec.c_out * 2) * 2 + 64 * 1024);
-                st = nt;
-                sf = nf;
-            }
-        }
-        let ping = self.ctx.alloc_buffer(max_io_bytes)?;
-        let pong = self.ctx.alloc_buffer(max_io_bytes)?;
-        let stream_arena = ScratchArena::new(&self.ctx, max_arena_bytes)?;
-
         let per_ch_stages = self.stream.len() + 1;
-        let left_pcm = self.decode_one_stereo_channel(
-            &left_in_buf,
-            &ping,
-            &pong,
-            &stream_arena,
+        // Pipeline GPU R-channel execution with CPU L-channel iSTFT using pre-faulted reusable
+        // workspace buffers:
+        // 1) Run L GPU decode and wait for its spectrogram buffer.
+        let (left_inflight, cur_t, cur_f) = self.submit_one_stereo_channel_gpu_async(
+            &ws.left_in_buf,
+            &ws.ping,
+            &ws.pong,
+            &ws.stream_arena,
+            &ws.left_spec_f16,
+            &ws.left_spec_f32,
             frames,
             init_freq,
-            "L",
-            1,
-            &mut |stage, ch| report_stage(stage, ch, on_progress),
         )?;
-        let right_pcm = self.decode_one_stereo_channel(
-            &right_in_buf,
-            &ping,
-            &pong,
-            &stream_arena,
+        left_inflight.wait()?;
+        // 2) Immediately launch R GPU decode asynchronously (reuses ping/pong/arena safely because
+        //    L finished; writes into separate right_spec_f16/right_spec_f32).
+        let (right_inflight, _rt, _rf) = self.submit_one_stereo_channel_gpu_async(
+            &ws.right_in_buf,
+            &ws.ping,
+            &ws.pong,
+            &ws.stream_arena,
+            &ws.right_spec_f16,
+            &ws.right_spec_f32,
             frames,
             init_freq,
-            "R",
-            1 + per_ch_stages,
-            &mut |stage, ch| report_stage(stage, ch, on_progress),
         )?;
+        // 3) Run L CPU iSTFT in parallel while GPU executes R channel!
+        let spec_elems = cur_t * cur_f * 2;
+        let left_host = ws.left_spec_f32.read_vec::<f32>(0, spec_elems)?;
+        let left_pcm = self.istft.inverse(&left_host, cur_t, cur_f)?;
+        report_stage(1 + per_ch_stages, "L", on_progress)?;
+        // 4) Wait for R GPU completion and run R CPU iSTFT.
+        right_inflight.wait()?;
+        let right_host = ws.right_spec_f32.read_vec::<f32>(0, spec_elems)?;
+        let right_pcm = self.istft.inverse(&right_host, cur_t, cur_f)?;
+        report_stage(1 + 2 * per_ch_stages, "R", on_progress)?;
         Ok(StereoPcm {
             left: left_pcm,
             right: right_pcm,
@@ -799,21 +851,17 @@ impl SpecDecoder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn decode_one_stereo_channel<F>(
+    fn submit_one_stereo_channel_gpu_async(
         &self,
         channel_in: &MetalBuffer,
         ping: &MetalBuffer,
         pong: &MetalBuffer,
         arena: &ScratchArena,
+        spec_f16: &MetalBuffer,
+        spec_f32: &MetalBuffer,
         init_t: usize,
         init_f: usize,
-        channel_label: &'static str,
-        stage_offset: usize,
-        on_stage: &mut F,
-    ) -> DecoderResult<Vec<f32>>
-    where
-        F: FnMut(usize, &'static str) -> DecoderResult<()>,
-    {
+    ) -> DecoderResult<(crate::metal_runtime::InflightBatch, usize, usize)> {
         let mut cur_t = init_t;
         let mut cur_f = init_f;
         let mut final_t = init_t;
@@ -823,8 +871,6 @@ impl SpecDecoder {
             final_f *= blk.spec.stride_f;
         }
         let spec_elems = final_t * final_f * 2;
-        let spec_f16 = self.ctx.alloc_buffer(spec_elems * 2)?;
-        let spec_f32 = self.ctx.alloc_buffer(spec_elems * 4)?;
         let last_c = self
             .stream
             .last()
@@ -888,12 +934,8 @@ impl SpecDecoder {
             spec_f32.as_slice(),
             spec_elems,
         )?;
-        batch.commit_and_wait()?;
-
-        let spec_host = spec_f32.read_vec::<f32>(0, spec_elems)?;
-        let pcm = self.istft.inverse(&spec_host, cur_t, cur_f)?;
-        on_stage(stage_offset + self.stream.len() + 1, channel_label)?;
-        Ok(pcm)
+        let inflight = batch.commit_async();
+        Ok((inflight, cur_t, cur_f))
     }
 
     fn encode_decoder_block(

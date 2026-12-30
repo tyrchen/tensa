@@ -310,14 +310,24 @@ fn resolve_lm_dir(
     root: &Path,
     preferred: WeightPrecision,
 ) -> CoreResult<(&'static str, WeightPrecision)> {
-    // Prefer the canonical BF16 `lm/` checkpoint on Apple Silicon so the native Metal runtime can
-    // quantize directly on load into its unified group-32 INT4/INT8 GPU layout without depending on
-    // vLLM compressed-tensors packing. Preserve `preferred` as the target runtime precision.
+    // Prefer pre-quantized MLX 4-bit (`lm-mlx-4bit/`, 1.05 GB) when Int4 is requested so load
+    // `pread`s packed nibbles directly with zero quantization overhead; fall back cleanly to the
+    // canonical BF16 `lm/` checkpoint (which the runtime quantizes in parallel and caches on disk).
+    if preferred == WeightPrecision::Int4
+        && root.join("lm-mlx-4bit").join("model.safetensors").is_file()
+    {
+        return Ok(("lm-mlx-4bit", WeightPrecision::Int4));
+    }
     if root.join("lm").join("model.safetensors").is_file() {
         return Ok(("lm", preferred));
     }
+    if root.join("lm-mlx-4bit").join("model.safetensors").is_file() {
+        return Ok(("lm-mlx-4bit", WeightPrecision::Int4));
+    }
     Err(CoreError::Manifest(
-        "required BF16 language model directory (lm/model.safetensors) not found".to_owned(),
+        "required language model directory (lm/model.safetensors or \
+         lm-mlx-4bit/model.safetensors) not found"
+            .to_owned(),
     ))
 }
 
@@ -435,6 +445,41 @@ mod tests {
             assert!(std::os::unix::fs::symlink("../../blobs/de/adbeef", &blob_file).is_ok());
             let manifest = ModelManifest::load(&snap_dir, WeightPrecision::Int4, LoopDepth::Two);
             assert!(manifest.is_ok());
+        }
+    }
+
+    #[test]
+    fn test_should_prefer_lm_mlx_4bit_for_int4_and_fallback_for_bf16() {
+        let Ok(dir) = tempdir() else {
+            return;
+        };
+        assert!(create_mock_model_tree(dir.path()).is_ok());
+        let mlx_dir = dir.path().join("lm-mlx-4bit");
+        assert!(fs::create_dir_all(mlx_dir.join("loop")).is_ok());
+        assert!(fs::write(mlx_dir.join("model.safetensors"), b"mlx4").is_ok());
+        assert!(fs::write(mlx_dir.join("tokenizer.json"), b"{}").is_ok());
+        assert!(fs::write(mlx_dir.join("config.json"), b"{}").is_ok());
+        assert!(fs::write(mlx_dir.join("loop/weights.safetensors"), b"loop").is_ok());
+        assert!(
+            fs::write(
+                mlx_dir.join("loop/config.json"),
+                br#"{"injection":"orthoinj","ortho_eps":1e-6}"#,
+            )
+            .is_ok()
+        );
+
+        let m_q4 = ModelManifest::load(dir.path(), WeightPrecision::Int4, LoopDepth::Two);
+        assert!(m_q4.is_ok());
+        if let Ok(m) = m_q4 {
+            assert_eq!(m.resolved_precision, WeightPrecision::Int4);
+            assert!(m.lm_weights.ends_with("lm-mlx-4bit/model.safetensors"));
+        }
+
+        let m_bf16 = ModelManifest::load(dir.path(), WeightPrecision::Bf16, LoopDepth::Two);
+        assert!(m_bf16.is_ok());
+        if let Ok(m) = m_bf16 {
+            assert_eq!(m.resolved_precision, WeightPrecision::Bf16);
+            assert!(m.lm_weights.ends_with("lm/model.safetensors"));
         }
     }
 }

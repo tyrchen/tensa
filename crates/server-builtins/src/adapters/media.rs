@@ -43,7 +43,34 @@ impl AceMusic {
     }
     fn check(&self) -> Result<(), HostError> {
         self.depth()?;
-        self.source.validate(crate::ACE_MUSIC_REQUIRED_FILES)
+        // Accept both BF16 `lm/` and pre-quantized `lm-mlx-4bit/` checkpoint layouts.
+        const BASE_FILES: &[&str] = &[
+            "config.json",
+            "decoder/config.json",
+            "decoder/weights.safetensors",
+            "dit/config.json",
+            "dit/tokenizer/tokenizer.json",
+            "dit/weights.safetensors",
+        ];
+        self.source.validate(BASE_FILES)?;
+        let has_lm = ["lm", "lm-mlx-4bit"].into_iter().any(|dir| {
+            self.source
+                .dir
+                .join(dir)
+                .join("model.safetensors")
+                .is_file()
+                && self.source.dir.join(dir).join("tokenizer.json").is_file()
+                && self
+                    .source
+                    .dir
+                    .join(dir)
+                    .join("loop/weights.safetensors")
+                    .is_file()
+        });
+        if !has_lm {
+            return self.source.validate(crate::ACE_MUSIC_REQUIRED_FILES);
+        }
+        Ok(())
     }
     fn install(
         &self,

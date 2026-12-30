@@ -290,6 +290,7 @@ impl<B: Backend> TeacherForwardScratch<B> {
             mlp_act: &self.mlp_act,
             down_out: &self.down_out,
             post_ffn_tmp: &self.post_ffn_tmp,
+            dequant_w_scratch: None,
         }
     }
 }

@@ -79,6 +79,7 @@ struct PoolInner<B: Backend> {
     capture_pinned: Vec<B::Buffer>,
     stats: AllocatorStats,
     max_cached_bytes: usize,
+    max_live_bytes: usize,
 }
 
 impl<B: Backend> PoolInner<B> {
@@ -142,8 +143,22 @@ impl<B: Backend> CachingAllocator<B> {
                 capture_pinned: Vec::new(),
                 stats: AllocatorStats::default(),
                 max_cached_bytes,
+                max_live_bytes: 0,
             })),
         }
+    }
+
+    /// Sets an optional hard cap on live allocated device bytes (`0` = unlimited).
+    ///
+    /// When non-zero, any [`Self::alloc`] call whose `live_bytes + bucket_bytes` would exceed
+    /// `limit` (after attempting non-blocking deferred reclamation) fails with
+    /// [`BackendError::Allocation`].
+    pub fn set_max_live_bytes(&self, limit: usize) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.max_live_bytes = limit;
     }
 
     /// Non-blocking reclamation of event-tagged deferred buffers whose GPU completion tokens are
@@ -306,6 +321,32 @@ impl<B: Backend> CachingAllocator<B> {
             placement_tag: placement_tag(placement),
             bucket_bytes: bucket,
         };
+
+        // Enforce optional hard live-bytes budget before reusing or allocating any device buffer.
+        let needs_reclaim = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.max_live_bytes > 0
+                && guard.stats.live_bytes.saturating_add(bucket) > guard.max_live_bytes
+        };
+        if needs_reclaim {
+            let _ = self.reclaim_completed();
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.max_live_bytes > 0
+                && guard.stats.live_bytes.saturating_add(bucket) > guard.max_live_bytes
+            {
+                return Err(tensa_core::BackendError::Allocation(format!(
+                    "device VRAM budget exceeded: live={}B + requested={}B > limit={}B",
+                    guard.stats.live_bytes, bucket, guard.max_live_bytes
+                ))
+                .into());
+            }
+        }
 
         let (mut cached_buf, has_deferred) = {
             let mut guard = self

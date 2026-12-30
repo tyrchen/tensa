@@ -20,7 +20,10 @@ use regex::{Regex, RegexBuilder};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::error::{LmTrainError, Result};
+use crate::{
+    error::{LmTrainError, Result},
+    reward_py::PyScriptReward,
+};
 
 const MAX_REWARD_STDOUT_BYTES: usize = 64 * 1024;
 const MAX_REGEX_PATTERN_BYTES: usize = 4096;
@@ -47,6 +50,9 @@ pub enum RewardVerifier {
     ExitCode(ExternalRewardVerifier),
     /// Strict-argv command reading JSON `{"prompt","completion","answer"}` and printing float/JSON.
     External(ExternalRewardVerifier),
+    /// Sandboxed in-process PocketPy v2 verifier (`py:<path.py>` or `py-expr:<expr>`,
+    /// `clade:DES-575`).
+    PyScript(PyScriptReward),
 }
 
 impl RewardVerifier {
@@ -59,6 +65,8 @@ impl RewardVerifier {
     /// - `"json-schema:<path>"` — valid JSON matching schema file
     /// - `"exit-code:<cmd>"` — subprocess exit code 0 => 1.0, else 0.0
     /// - `"cmd:<cmd>"` — external subprocess returning float or `{"reward": f64}`
+    /// - `"py:<path.py>"` — sandboxed PocketPy script defining `score(prompt, completion, answer)`
+    /// - `"py-expr:<expr>"` — sandboxed single-line PocketPy expression returning float/bool
     ///
     /// # Errors
     ///
@@ -130,9 +138,19 @@ impl RewardVerifier {
                 cmd, timeout_ms,
             )?));
         }
+        if let Some(py_path) = trimmed.strip_prefix("py:") {
+            let p = Path::new(py_path.trim());
+            return Ok(Self::PyScript(PyScriptReward::from_file(p, timeout_ms)?));
+        }
+        if let Some(py_expr) = trimmed.strip_prefix("py-expr:") {
+            return Ok(Self::PyScript(PyScriptReward::from_expr(
+                py_expr, timeout_ms,
+            )?));
+        }
         Err(LmTrainError::InvalidInput(format!(
             "unknown --reward spec `{trimmed}` (supported: exact, contains, regex:<pat>, json, \
-             json-keys:<k1,k2>, json-schema:<path>, exit-code:<cmd>, cmd:<cmd>)"
+             json-keys:<k1,k2>, json-schema:<path>, exit-code:<cmd>, cmd:<cmd>, py:<path.py>, \
+             py-expr:<expr>)"
         )))
     }
 
@@ -181,6 +199,7 @@ impl RewardVerifier {
             }
             Self::ExitCode(ext) => ext.score_exit_code(completion),
             Self::External(ext) => ext.score(prompt, completion, answer),
+            Self::PyScript(py) => py.score(prompt, completion, answer),
         }
     }
 }

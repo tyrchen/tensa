@@ -89,6 +89,35 @@ kernel void causal_depthwise_conv1d_silu_bf16(
     }
 }
 
+/// Parallel 2D causal depthwise Conv1d + SiLU for stateless multi-token sequences (DiT GDN layers,
+/// `has_state == 0 && update_state == 0`). Eliminates the `O(T)` serial loop per channel.
+/// Grid: `(C, T, 1)`.
+kernel void causal_depthwise_conv1d_silu_parallel_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* weight [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    constant uint& seq_len [[buffer(3)]],
+    constant uint& channels [[buffer(4)]],
+    constant uint& kernel_size [[buffer(5)]],
+    constant uint& reverse [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint t = gid.y;
+    if (c >= channels || t >= seq_len) return;
+    uint state_len = kernel_size - 1u;
+    ulong w_base = (ulong)c * (ulong)kernel_size;
+    float acc = 0.0f;
+    for (uint k = 0u; k < kernel_size; ++k) {
+        int logic_t = int(t) + int(k) - int(state_len);
+        if (logic_t >= 0) {
+            uint src_t = (reverse != 0u) ? (seq_len - 1u - uint(logic_t)) : uint(logic_t);
+            acc = fma(float(x[(ulong)src_t * (ulong)channels + (ulong)c]), float(weight[w_base + k]), acc);
+        }
+    }
+    out[(ulong)t * (ulong)channels + (ulong)c] = bfloat(safe_silu_gdn(acc));
+}
+
 /// Gated Delta Net (GDN) recurrent scan in strict FP32 (`clade:RES-186`).
 /// - `mixed[T, conv_dim]` (BF16): post-conv1d+SiLU `[q (H_k*D_k) | k (H_k*D_k) | v (H_v*D_v)]`.
 /// - `b_raw[T, H_v]`, `a_raw[T, H_v]` (BF16): raw gate projections (already in scan order if reversed).

@@ -3,6 +3,8 @@
 
 use std::io::Write;
 
+use rayon::prelude::*;
+
 use crate::{
     core::SAMPLE_RATE,
     decoder::error::{DecoderError, DecoderResult},
@@ -73,10 +75,16 @@ pub fn integrated_loudness_lufs(left: &[f32], right: &[f32]) -> Option<f64> {
         dr.copy_from_slice(sr);
     }
 
-    let l1 = apply_biquad_sos(&l_pad, K_WEIGHT_SOS[0]);
-    let l2 = apply_biquad_sos_f64(&l1, K_WEIGHT_SOS[1]);
-    let r1 = apply_biquad_sos(&r_pad, K_WEIGHT_SOS[0]);
-    let r2 = apply_biquad_sos_f64(&r1, K_WEIGHT_SOS[1]);
+    let (l2, r2) = rayon::join(
+        || {
+            let l1 = apply_biquad_sos(&l_pad, K_WEIGHT_SOS[0]);
+            apply_biquad_sos_f64(&l1, K_WEIGHT_SOS[1])
+        },
+        || {
+            let r1 = apply_biquad_sos(&r_pad, K_WEIGHT_SOS[0]);
+            apply_biquad_sos_f64(&r1, K_WEIGHT_SOS[1])
+        },
+    );
 
     let num_hops = padded_len / LOUDNESS_HOP;
     if num_hops < 4 {
@@ -175,66 +183,98 @@ pub fn soft_clip_channel_4x(input: &[f32], gain: f32) -> Vec<f32> {
         return Vec::new();
     }
     let fir = oversample_fir_271();
-    let half_fir = fir.len() / 2; // 135
+    let fir_len = fir.len(); // 271
+    let half_fir = fir_len / 2; // 135
     let n = input.len();
     let up_len = n * 4;
 
-    // 4x polyphase zero-stuffed upsample (factor 4 gain compensates zero insertion).
-    let mut up = vec![0.0f32; up_len];
-    for (u_idx, dst) in up.iter_mut().enumerate() {
-        let phase = (u_idx + half_fir) % 4;
-        let mut acc = 0.0f64;
+    // Pre-scale input once so all 4 polyphase convolutions read contiguous scaled samples.
+    let scaled: Vec<f32> = input.par_iter().map(|&s| s * gain).collect();
+
+    // Pre-pack the 4 contiguous polyphase FIR banks (ordered by increasing `src_idx` offset) so
+    // the interior loop is a branchless contiguous dot product that auto-vectorizes to NEON/AVX.
+    struct PolyBank {
+        offset_min: isize,
+        taps: Vec<f32>,
+    }
+    let banks: [PolyBank; 4] = std::array::from_fn(|r| {
+        let phase = (r + half_fir) % 4;
+        let mut pairs: Vec<(isize, f32)> = Vec::with_capacity(68);
         let mut k = phase;
-        while k < fir.len() {
-            if let Some(num) = (u_idx + half_fir).checked_sub(k) {
-                let src_idx = num / 4;
-                if src_idx < n {
-                    let s = f64::from(input.get(src_idx).copied().unwrap_or(0.0) * gain);
-                    let h = f64::from(fir.get(k).copied().unwrap_or(0.0));
-                    acc += s * h;
-                }
-            }
+        while k < fir_len {
+            let delta = ((r + half_fir) as isize - k as isize) / 4;
+            let h = fir.get(k).copied().unwrap_or(0.0) * 4.0;
+            pairs.push((delta, h));
             k += 4;
         }
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            *dst = (acc * 4.0) as f32;
-        }
-    }
+        pairs.sort_by_key(|&(delta, _)| delta);
+        let offset_min = pairs.first().map_or(0, |&(d, _)| d);
+        let taps = pairs.into_iter().map(|(_, h)| h).collect();
+        PolyBank { offset_min, taps }
+    });
+    let safe_margin = 35usize; // max |delta| <= 34
 
-    // Exponential-knee soft clipper
-    let threshold = 10.0f64.powf(-0.01 / 20.0);
-    let knee = 10.0f64.powf(-2.0 / 20.0);
+    // 4x polyphase upsample + fused exponential-knee soft clip in parallel chunks.
+    let threshold = 10.0f32.powf(-0.01 / 20.0);
+    let knee = 10.0f32.powf(-2.0 / 20.0);
     let room = threshold - knee;
-    for s in &mut up {
-        let x = f64::from(*s);
-        let ax = x.abs();
-        if ax > knee {
-            let clipped = threshold - room * (-(ax - knee) / room).exp();
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                *s = (x.signum() * clipped) as f32;
-            }
-        }
-    }
+    let inv_room = 1.0f32 / room;
 
-    // 4x anti-aliased downsample + hard clamp [-1.0, 1.0]
+    let mut up = vec![0.0f32; up_len];
+    up.par_chunks_exact_mut(4)
+        .enumerate()
+        .for_each(|(m, dst4)| {
+            let interior = m >= safe_margin && m + safe_margin < n;
+            for r in 0..4 {
+                let bank = &banks[r];
+                let mut acc = 0.0f32;
+                if interior {
+                    let start = (m as isize + bank.offset_min) as usize;
+                    if let Some(src_slice) = scaled.get(start..start + bank.taps.len()) {
+                        for (&s, &h) in src_slice.iter().zip(bank.taps.iter()) {
+                            acc = s.mul_add(h, acc);
+                        }
+                    }
+                } else {
+                    for (t, &h) in bank.taps.iter().enumerate() {
+                        let idx = m as isize + bank.offset_min + t as isize;
+                        if idx >= 0 && (idx as usize) < n {
+                            acc = scaled[idx as usize].mul_add(h, acc);
+                        }
+                    }
+                }
+                let ax = acc.abs();
+                if ax > knee {
+                    let clipped = threshold - room * (-(ax - knee) * inv_room).exp();
+                    acc = acc.signum() * clipped;
+                }
+                dst4[r] = acc;
+            }
+        });
+
+    // 4x anti-aliased downsample + hard clamp [-1.0, 1.0] in parallel chunks.
     let mut out = vec![0.0f32; n];
-    for (i, dst) in out.iter_mut().enumerate() {
+    out.par_iter_mut().enumerate().for_each(|(i, dst)| {
         let center = i * 4;
-        let mut acc = 0.0f64;
-        for (k, &h) in fir.iter().enumerate() {
-            if let Some(u_idx) = (center + k).checked_sub(half_fir)
-                && u_idx < up_len
-            {
-                acc += f64::from(up.get(u_idx).copied().unwrap_or(0.0)) * f64::from(h);
+        let mut acc = 0.0f32;
+        if center >= half_fir && center - half_fir + fir_len <= up_len {
+            let start = center - half_fir;
+            if let Some(src_slice) = up.get(start..start + fir_len) {
+                for (&s, &h) in src_slice.iter().zip(fir.iter()) {
+                    acc = s.mul_add(h, acc);
+                }
+            }
+        } else {
+            for (k, &h) in fir.iter().enumerate() {
+                if let Some(u_idx) = (center + k).checked_sub(half_fir)
+                    && let Some(&s) = up.get(u_idx)
+                {
+                    acc = s.mul_add(h, acc);
+                }
             }
         }
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            *dst = (acc as f32).clamp(-1.0, 1.0);
-        }
-    }
+        *dst = acc.clamp(-1.0, 1.0);
+    });
     out
 }
 
@@ -242,9 +282,9 @@ pub fn soft_clip_channel_4x(input: &[f32], gain: f32) -> Vec<f32> {
 #[must_use]
 pub fn master_stereo_pcm(left: &[f32], right: &[f32]) -> (Vec<f32>, Vec<f32>) {
     let gain = integrated_loudness_gain(left, right);
-    (
-        soft_clip_channel_4x(left, gain),
-        soft_clip_channel_4x(right, gain),
+    rayon::join(
+        || soft_clip_channel_4x(left, gain),
+        || soft_clip_channel_4x(right, gain),
     )
 }
 

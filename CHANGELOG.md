@@ -2,6 +2,34 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.19.0] - 2026-12-29
+
+Major training & scripting release introducing **embedded PocketPy v2.2.1 zero-compile Python 3 training & scripting (`tensa run`, `tensa-pocketpy-sys`, `tensa-script`)** with full P0 hardware performance (`autocast`, `checkpoint`, `StepRunner` whole-step zero-sync CUDA Graph, `tensa.Module`, IDE `tensa.pyi` stubs, and hardened multi-layer sandbox) alongside **Wave-7 streaming dequant + `cuBLASLt` Tensor Core QLoRA & zero-buffer fused LoRA forward** — publishing **48 public `tensa-*` crates**.
+
+### Added — Embedded PocketPy v2.2.1 Zero-Compile Python Training Runtime (`tensa-pocketpy-sys`, `tensa-script`, `tensa-lm-train`, `tensa-cli`, `#258`)
+- **`tensa-pocketpy-sys` (Vendored PocketPy v2.2.1 C11 Engine)**:
+  - Isolated, minimal `unsafe` FFI crate bundling MIT-licensed PocketPy v2.2.1 (no external CPython/NumPy/PyTorch installation), hardened sandbox build (`PK_ENABLE_OS=0`, `PK_ENABLE_THREADS=0`, disabled `os`/`sys`/`io`/`subprocess`/`socket`/`ctypes`), deterministic wall-clock/bytecode trace timeout guard, and custom heap-budgeted allocator (`--max-heap-mb`).
+- **`tensa-script` (`tensa` Embedded Python Module & `ScriptEngine`)**:
+  - **Opaque `Tensor` / `Variable` / `Optimizer` / `Session` Handles + RAII `tensa.scope()`**: Zero-copy native GPU execution on CPU, Apple Silicon Metal, and NVIDIA CUDA with automatic handle reclamation and strict `#![forbid(unsafe_code)]`.
+  - **P0 Hardware Performance & Ergonomics**:
+    - Native AMP (`with tensa.autocast("bf16" | "fp16" | "fp8"):`), `tensa.GradScaler`, activation checkpointing (`tensa.checkpoint(fn, *args)`), GPU-CPU sync auditing (`with tensa.audit_sync("warn" | "error"):`), and `tensa.StepRunner` with **whole-step zero-sync CUDA Graph capture/replay** (`run_step_zero_sync`) and 16-byte GPU `device_step` control buffer.
+    - Pure-Python `tensa.Module` base class (`parameters()`, `named_parameters()`, `state_dict()`, `load_state_dict()`, `save_safetensors()`/`load_safetensors()`, `train()`/`eval()`, `zero_grad()`, `num_parameters()`) plus built-in layers (`Linear`, `RmsNorm`, `LayerNorm`, `Embedding`, `Conv2d`, `MultiHeadAttention`), `AdamW` / `SGD`, `@tensa.compile` JIT fusion, and in-process 7-primitive `tensa.Session` (SFT/DPO/GRPO rollouts + analytical linear RL gradients).
+    - Complete PEP 484 type stubs via `tensa run --emit-stubs tensa.pyi` (Pyright / Pylance / mypy) and sandboxed multi-file local `import` loader.
+  - **Hardened Defense-in-Depth Sandbox**: Split `--read-dir` / `--write-dir` (`--allow-dir`) capabilities, canonicalized path containment rejecting `..`, NULs, and symlink escapes, VM heap cap (`--max-heap-mb`), VRAM budget enforcement via `PoolAllocator` (`--max-vram-mb`), execution timeout (`--timeout-ms`), and strict `--audit-sync` gate.
+- **In-Process Sandboxed Python GRPO Reward Verifiers (`tensa-lm-train`)**:
+  - Added `--reward py:<file.py>` and `--reward py-expr:<expr>` verifiers executing directly inside a fresh isolated PocketPy VM per evaluation (zero subprocess fork overhead, strict timeout + heap cap, zero filesystem/network access).
+- **CLI Subcommand (`tensa-cli`)**:
+  - Added `tensa run [<script.py> | -c <code> | --emit-stubs <path>]` with `--device`, `--read-dir`, `--write-dir`, `--max-heap-mb`, `--max-vram-mb`, `--timeout-ms`, `--audit-sync`, `--stats`, and `-- <script-args...>`.
+
+### Performance — Wave-7 Streaming Dequant + `cuBLASLt` QLoRA & Zero-Buffer Fused LoRA Forward (`tensa-ops`, `tensa-lm-train`, `#259`)
+- **Streaming Vectorized Q4/Q8 → BF16 Dequant + L2-Hot `cuBLASLt` Tensor Core QLoRA (`M >= 128`)**:
+  - Added `qdequant_{4b,8b}_to_bf16_vec` (30–32 regs, 0 barriers, 0 B spill on SM80/SM90) + `qmm_nt_bf16_with_scratch` / `qmm_nn_bf16_with_scratch` backed by a single fixed-address reusable `dequant_w_scratch` buffer (`<= 192 MiB`, Whole-Step CUDA Graph compatible).
+- **Zero-Buffer Fused LoRA Forward Accumulation (`bf16_gemm_nt_accum`)**:
+  - Eliminated `30.2 GiB/step` HBM traffic and 504 `add_scaled_bf16` launches/step in `decoder.rs`, shrinking `lora_delta` (`86 MiB → ~22 KiB`) for net `-60 MiB` (Q4 QLoRA) / `-90 MiB` (BF16 LoRA) VRAM savings.
+- **NVIDIA A100-SXM4-40GB Measured Results (`Qwen2.5-3B-Instruct`, `bs=4 × seq=1024`, `rank=16`)**:
+  - Q4 QLoRA: **`8,568.2 tok/s`** (`478.0 ms/step`, `3.85 / 4.56 GiB`) — **1.54×** over TC128, **1.41×** over PyTorch Eager BF16 LoRA, and **1.04×** over `torch.compile` + FA2 BF16 LoRA at **29% peak VRAM**.
+  - Q8 QLoRA: **`8,515.2 tok/s`** (`481.0 ms/step`, `5.14 / 5.87 GiB`); BF16 LoRA: **`8,854.8 tok/s`** (`462.6 ms/step`, `-90 MiB` VRAM).
+
 ## [0.18.0] - 2026-12-29
 
 Major platform release adding **native fused ASR sequence-transduction losses (CTC & unified unpruned/pruned RNN-T/TDT)**, **4D-VQ / 4D-RVQ STE QAT**, **pluggable `TensaHost` / standalone `tensa-studio`**, **Waves 1–4 single-GPU RL/QAT/MXFP8/NVFP4 training**, **Blackwell SM120a W4A4 FP4 Tensor Cores**, and **whole-step CUDA Graph capture** — publishing **46 public `tensa-*` crates**.

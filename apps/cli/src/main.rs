@@ -710,6 +710,46 @@ struct EmbedArgs {
 enum Command {
     /// Inspect local GPU hardware, backend tier, embedded Studio UI, and default memory budget.
     Hardware,
+    /// Run a zero-compile Python training or experiment script on the embedded PocketPy v2 VM.
+    Run {
+        /// Path to the `.py` script to execute (omit when using `-c/--code` or `--emit-stubs`).
+        script: Option<PathBuf>,
+        /// Inline Python snippet to execute instead of a file.
+        #[arg(short = 'c', long)]
+        code: Option<String>,
+        /// Compute backend (`auto`, `cpu`, `metal`, or `cuda`).
+        #[arg(long, default_value = "auto")]
+        device: String,
+        /// Additional directories authorized for both reading and writing (alias: `--write-dir`).
+        #[arg(long = "allow-dir", alias = "write-dir")]
+        allow_dirs: Vec<PathBuf>,
+        /// Additional read-only directories (models, datasets, local `.py` modules); writes are
+        /// rejected with `PermissionError`.
+        #[arg(long = "read-dir")]
+        read_dirs: Vec<PathBuf>,
+        /// Maximum PocketPy VM heap size in MiB (`0` = unlimited).
+        #[arg(long, default_value_t = 64)]
+        max_heap_mb: usize,
+        /// Maximum compute device VRAM / unified memory budget in MiB (`0` = unlimited).
+        #[arg(long, default_value_t = 0)]
+        max_vram_mb: usize,
+        /// Watchdog execution timeout in milliseconds (`0` = unlimited).
+        #[arg(long, default_value_t = 60_000)]
+        timeout_ms: u64,
+        /// Enforce strict zero-D2H host synchronization auditing (`SyncAuditMode::Error`).
+        #[arg(long)]
+        audit_sync: bool,
+        /// Write embedded `tensa.pyi` IDE type stubs to the given path (e.g. `tensa.pyi`) and
+        /// exit.
+        #[arg(long, value_name = "PATH")]
+        emit_stubs: Option<PathBuf>,
+        /// Print post-run device & allocator telemetry summary to stderr.
+        #[arg(long)]
+        stats: bool,
+        /// Trailing arguments passed to the Python script via `sys.argv` (after `--`).
+        #[arg(last = true)]
+        script_args: Vec<String>,
+    },
     /// Start the unified HTTP/SSE/UDS inference server and Tensa Studio UI.
     Serve(Box<ServeArgs>),
     /// Show live GPU memory usage and resident models on the running daemon.
@@ -1012,6 +1052,36 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Hardware => cmd_hardware(),
+        Command::Run {
+            script,
+            code,
+            device,
+            allow_dirs,
+            read_dirs,
+            max_heap_mb,
+            max_vram_mb,
+            timeout_ms,
+            audit_sync,
+            emit_stubs,
+            stats,
+            script_args,
+        } => {
+            cmd_run_script(
+                script,
+                code,
+                &device,
+                allow_dirs,
+                read_dirs,
+                max_heap_mb,
+                max_vram_mb,
+                timeout_ms,
+                audit_sync,
+                emit_stubs,
+                stats,
+                script_args,
+            )
+            .await
+        }
         Command::Serve(args) => cmd_serve(*args).await,
         Command::Ps => cmd_ps(&cli.url).await,
         Command::Models => cmd_models(&cli.url).await,
@@ -1533,6 +1603,110 @@ async fn main() -> Result<()> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn cmd_run_script(
+    script: Option<PathBuf>,
+    code: Option<String>,
+    device: &str,
+    allow_dirs: Vec<PathBuf>,
+    read_dirs: Vec<PathBuf>,
+    max_heap_mb: usize,
+    max_vram_mb: usize,
+    timeout_ms: u64,
+    audit_sync: bool,
+    emit_stubs: Option<PathBuf>,
+    stats: bool,
+    script_args: Vec<String>,
+) -> Result<()> {
+    if let Some(stub_path) = emit_stubs {
+        if script.is_some() || code.is_some() {
+            anyhow::bail!("`--emit-stubs` cannot be combined with a script path or `-c/--code`");
+        }
+        if let Some(parent) = stub_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::write(&stub_path, tensa_script::tensa_pyi_stub()).await?;
+        let mut out = io::stdout().lock();
+        writeln!(out, "Wrote tensa.pyi type stubs to {}", stub_path.display())?;
+        return Ok(());
+    }
+
+    let parsed_device: tensa_script::ScriptDevice =
+        device.parse().map_err(|e: String| anyhow::anyhow!("{e}"))?;
+    let max_heap_bytes = max_heap_mb.saturating_mul(1024 * 1024);
+    let max_vram_bytes = max_vram_mb.saturating_mul(1024 * 1024);
+    let mut argv = Vec::with_capacity(script_args.len() + 1);
+    if let Some(ref p) = script {
+        argv.push(p.display().to_string());
+    } else {
+        argv.push("<inline>".to_owned());
+    }
+    argv.extend(script_args);
+
+    let cfg = tensa_script::ScriptConfig {
+        device: parsed_device,
+        max_heap_bytes,
+        max_vram_bytes,
+        timeout_ms,
+        stream_stdout: true,
+        audit_sync,
+        allowed_dirs: allow_dirs,
+        read_only_dirs: read_dirs,
+        import_only_dirs: Vec::new(),
+        argv,
+    };
+
+    tensa_script::clear_interrupt();
+    let ctrl_c_task = tokio::spawn(async {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            tensa_script::request_interrupt();
+            {
+                let mut err = io::stderr().lock();
+                let _ = writeln!(
+                    err,
+                    "[tensa run] Ctrl-C received: requesting cooperative KeyboardInterrupt (press \
+                     Ctrl-C again to force exit)"
+                );
+            }
+            if tokio::signal::ctrl_c().await.is_ok() {
+                std::process::exit(130);
+            }
+        }
+    });
+
+    let run_res = tokio::task::spawn_blocking(move || match (script, code) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("specify either a script path or `-c/--code`, not both");
+        }
+        (None, None) => {
+            anyhow::bail!("provide a `.py` script path, `-c/--code '<python>'`, or `--emit-stubs`");
+        }
+        (Some(path), None) => Ok(tensa_script::run_file(&path, cfg)?),
+        (None, Some(src)) => Ok(tensa_script::run_script(&src, "<inline>", cfg)?),
+    })
+    .await;
+    ctrl_c_task.abort();
+    tensa_script::clear_interrupt();
+    let report = run_res.context("script execution task panicked")??;
+
+    if stats {
+        use std::io::Write as _;
+        let mut err = std::io::stderr().lock();
+        let _ = writeln!(
+            err,
+            "[tensa run] device={} elapsed={:.2}ms live_bytes={} peak_live_bytes={} cache_hits={} \
+             cache_misses={}",
+            report.device,
+            report.elapsed.as_secs_f64() * 1000.0,
+            report.allocator_stats.live_bytes,
+            report.allocator_stats.peak_live_bytes,
+            report.allocator_stats.cache_hits,
+            report.allocator_stats.cache_misses,
+        );
+    }
+    Ok(())
+}
+
 fn cmd_hardware() -> Result<()> {
     let mut out = io::stdout().lock();
     writeln!(out, "tensa hardware (v{VERSION})\n")?;
@@ -1983,6 +2157,79 @@ mod tests {
         let hw = Cli::try_parse_from(["tensa", "--verbose", "hardware"]).expect("--verbose parses");
         assert!(hw.verbose);
         assert!(matches!(hw.command, Command::Hardware));
+    }
+
+    #[test]
+    fn test_should_parse_run_flags_and_emit_stubs_and_trailing_args() {
+        let cli = Cli::try_parse_from([
+            "tensa",
+            "run",
+            "--device",
+            "metal",
+            "--read-dir",
+            "./models",
+            "--write-dir",
+            "./runs",
+            "--max-heap-mb",
+            "128",
+            "--max-vram-mb",
+            "4096",
+            "--timeout-ms",
+            "15000",
+            "--audit-sync",
+            "--stats",
+            "train.py",
+            "--",
+            "--lr",
+            "0.001",
+        ])
+        .expect("tensa run parses");
+        match cli.command {
+            Command::Run {
+                script,
+                code,
+                device,
+                allow_dirs,
+                read_dirs,
+                max_heap_mb,
+                max_vram_mb,
+                timeout_ms,
+                audit_sync,
+                emit_stubs,
+                stats,
+                script_args,
+            } => {
+                assert_eq!(script, Some(PathBuf::from("train.py")));
+                assert!(code.is_none());
+                assert_eq!(device, "metal");
+                assert_eq!(read_dirs, vec![PathBuf::from("./models")]);
+                assert_eq!(allow_dirs, vec![PathBuf::from("./runs")]);
+                assert_eq!(max_heap_mb, 128);
+                assert_eq!(max_vram_mb, 4096);
+                assert_eq!(timeout_ms, 15_000);
+                assert!(audit_sync);
+                assert!(emit_stubs.is_none());
+                assert!(stats);
+                assert_eq!(script_args, vec!["--lr".to_owned(), "0.001".to_owned()]);
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        let stubs = Cli::try_parse_from(["tensa", "run", "--emit-stubs", "tensa.pyi"])
+            .expect("emit-stubs parses");
+        match stubs.command {
+            Command::Run {
+                script,
+                code,
+                emit_stubs,
+                ..
+            } => {
+                assert!(script.is_none());
+                assert!(code.is_none());
+                assert_eq!(emit_stubs, Some(PathBuf::from("tensa.pyi")));
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
     }
 
     #[test]
