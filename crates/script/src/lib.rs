@@ -263,6 +263,10 @@ fn exec_with_device<B: JitBackend + TrainBackend + 'static>(
     config: &ScriptConfig,
 ) -> Result<ScriptReport> {
     let started_at = Instant::now();
+    // Always restore thread-local autograd mode when this script thread exits, even if a Python
+    // exception skipped `with tensa.no_grad():`'s `__exit__`.
+    let _grad_guard = tensa_autograd::GradModeGuard::enable_grad();
+    let sandbox = FsSandbox::new(&config.allowed_dirs).map_err(ScriptError::Backend)?;
     let vm = PyVm::new(VmConfig {
         max_heap_bytes: config.max_heap_bytes,
         timeout_ms: config.timeout_ms,
@@ -300,8 +304,8 @@ fn exec_with_device<B: JitBackend + TrainBackend + 'static>(
     let rt = Rc::new(ScriptRuntime {
         device: device.clone(),
         device_name,
-        scopes: ScopeTracker::new(),
-        sandbox: FsSandbox::new(&config.allowed_dirs),
+        scopes: Rc::new(ScopeTracker::new()),
+        sandbox,
         types,
         jit: JitCompiler::new(device.clone()),
         active_trace: RefCell::new(None),
@@ -530,6 +534,121 @@ print("SESSION_GUARD_OK")
         )
         .expect("run session_guard.py");
         assert_eq!(report.stdout.trim(), "SESSION_GUARD_OK");
+        assert_eq!(report.allocator_stats.live_bytes, 0);
+    }
+
+    #[test]
+    fn review_regression_guards_symlinks_cycles_jit_and_edge_cases() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside");
+        let secret = outside.path().join("secret.txt");
+        #[allow(clippy::disallowed_methods)]
+        std::fs::write(&secret, "do-not-overwrite").expect("write secret");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret, tmp.path().join("escape.json")).expect("symlink");
+        }
+
+        // H7: nonexistent --allow-dir must fail fast instead of falling back to CWD.
+        let bad_dir = tmp.path().join("does_not_exist");
+        let bad_res = run_script(
+            "print(1)",
+            "bad_dir.py",
+            ScriptConfig {
+                device: ScriptDevice::Cpu,
+                allowed_dirs: vec![bad_dir],
+                ..Default::default()
+            },
+        );
+        assert!(bad_res.is_err(), "nonexistent --allow-dir must fail");
+
+        let dir_str = tmp.path().display().to_string();
+        let script = format!(
+            r#"
+import tensa as t
+
+# C4: leaf symlink write escape must be rejected
+try:
+    t.save_json("{dir_str}/escape.json", {{"pwn": True}})
+    assert False, "expected symlink rejection"
+except ValueError:
+    pass
+
+# H3: mid-trace exception in @tensa.compile must clean up active_trace cleanly
+@t.compile
+def bad_trace(x):
+    raise ValueError("boom mid-trace")
+
+try:
+    bad_trace(t.ones([4]))
+    assert False, "expected ValueError"
+except ValueError:
+    pass
+
+# Subsequent @tensa.compile works cleanly after aborted trace
+@t.compile
+def good_trace(x):
+    return (x + 1.0).relu()
+
+assert good_trace(t.zeros([4])).sum().item() == 4.0
+
+# M5: @tensa.compile rejects requires_grad=True inputs under active grad mode
+w = t.param(t.ones([4]))
+try:
+    good_trace(w)
+    assert False, "expected RuntimeError for requires_grad input"
+except RuntimeError:
+    pass
+with t.no_grad():
+    assert good_trace(w).sum().item() == 8.0
+
+# H4: cyclic list in tensor() is rejected cleanly without stack overflow
+cyc = []
+cyc.append(cyc)
+try:
+    t.tensor(cyc)
+    assert False, "expected ValueError on cyclic list"
+except ValueError:
+    pass
+
+# M1: clip validates bounds and zeros([2, 0]).tolist() never panics
+try:
+    t.clip(1.0, 5.0, 2.0)
+    assert False, "expected ValueError on inverted clip bounds"
+except ValueError:
+    pass
+assert t.zeros([2, 0]).tolist() == [[], []]
+
+# M2: Parameter.keep() returns Parameter, and disposed Tensor error is not swallowed
+w_kept = w.keep()
+assert w_kept is not None and w_kept.shape == (4,)
+gone = None
+with t.scope():
+    tmp = t.ones([2])
+    gone = tmp
+try:
+    _ = t.ones([2]) + gone
+    assert False, "expected RuntimeError on disposed rhs"
+except RuntimeError:
+    pass
+
+print("REVIEW_GUARDS_OK")
+"#
+        );
+        let report = run_script(
+            &script,
+            "review_guards.py",
+            ScriptConfig {
+                device: ScriptDevice::Cpu,
+                allowed_dirs: vec![tmp.path().to_path_buf()],
+                ..Default::default()
+            },
+        )
+        .expect("run review_guards.py");
+        assert_eq!(report.stdout.trim(), "REVIEW_GUARDS_OK");
+        #[allow(clippy::disallowed_methods)]
+        let intact = std::fs::read_to_string(&secret).expect("read secret");
+        assert_eq!(intact, "do-not-overwrite");
         assert_eq!(report.allocator_stats.live_bytes, 0);
     }
 

@@ -21,6 +21,7 @@ use crate::runtime::{ScriptRuntime, map_err};
 struct SessionInner<B: TrainBackend> {
     trainer: CausalLoraTrainer<B>,
     sampler: Option<CausalSampler<B>>,
+    sampler_cap: usize,
     default_lr: f32,
     rng: SplitMix64,
 }
@@ -192,6 +193,7 @@ pub(crate) fn bind_session_api<B: JitBackend + TrainBackend + 'static>(
                     PySession(Rc::new(RefCell::new(Some(SessionInner {
                         trainer,
                         sampler: None,
+                        sampler_cap: 0,
                         default_lr,
                         rng: SplitMix64::new(seed),
                     })))),
@@ -353,7 +355,7 @@ pub(crate) fn bind_session_api<B: JitBackend + TrainBackend + 'static>(
             sess.with_mut(|inner| {
                 let max_prompt = parsed_prompts.iter().map(Vec::len).max().unwrap_or(1);
                 let cap = max_prompt.saturating_add(max_new_tokens).max(64);
-                if inner.sampler.is_none() {
+                if inner.sampler.is_none() || cap > inner.sampler_cap {
                     let s = CausalSampler::allocate(
                         inner.trainer.model().dev.as_ref(),
                         &inner.trainer.model().config,
@@ -361,6 +363,7 @@ pub(crate) fn bind_session_api<B: JitBackend + TrainBackend + 'static>(
                     )
                     .map_err(map_err)?;
                     inner.sampler = Some(s);
+                    inner.sampler_cap = cap;
                 }
                 let Some(ref mut sampler) = inner.sampler else {
                     return Err(PyCallbackError::runtime_error("sampler unavailable"));
@@ -572,17 +575,23 @@ pub(crate) fn bind_session_api<B: JitBackend + TrainBackend + 'static>(
     )?;
 
     // --- 5. optim_step(lr=0.0) & zero_grad() ---
-    vm.bind_method(ty, "optim_step(self, lr=0.0)", move |args| {
+    vm.bind_method(ty, "optim_step(self, lr=None)", move |args| {
         let sess = args[0]
             .downcast_ref::<PySession<B>>(ty)
             .ok_or_else(|| PyCallbackError::type_error("expected Session"))?;
-        let lr_arg = args[1].as_float()? as f32;
+        let lr_override = if args[1].is_none() {
+            None
+        } else {
+            let v = args[1].as_float()? as f32;
+            if !(v.is_finite() && v >= 0.0) {
+                return Err(PyCallbackError::value_error(format!(
+                    "optim_step lr must be finite and >= 0, got {v}"
+                )));
+            }
+            Some(v)
+        };
         sess.with_mut(|inner| {
-            let lr = if lr_arg > 0.0 {
-                lr_arg
-            } else {
-                inner.default_lr
-            };
+            let lr = lr_override.unwrap_or(inner.default_lr);
             let s = inner.trainer.optim_step(lr).map_err(map_err)?;
             Ok(PyReturn::Dict(vec![
                 ("step".to_owned(), PyReturn::Int(s.step as i64)),
@@ -618,13 +627,13 @@ pub(crate) fn bind_session_api<B: JitBackend + TrainBackend + 'static>(
                 let sess = args[0]
                     .downcast_ref::<PySession<B>>(ty)
                     .ok_or_else(|| PyCallbackError::type_error("expected Session"))?;
-                let out_dir = rt.sandbox.resolve_write(args[1].as_str()?)?;
+                let out_dir = rt.sandbox.resolve_write_dir(args[1].as_str()?)?;
                 let epoch = usize::try_from(args[2].as_int()?)
                     .map_err(|_| PyCallbackError::value_error("epoch must be >= 0"))?;
                 let cursor = usize::try_from(args[3].as_int()?)
                     .map_err(|_| PyCallbackError::value_error("cursor must be >= 0"))?;
                 sess.with_mut(|inner| {
-                    let rng_state = inner.rng.next_u64();
+                    let rng_state = inner.rng.state();
                     inner
                         .trainer
                         .save_state(&out_dir, epoch, cursor, rng_state)
@@ -643,6 +652,7 @@ pub(crate) fn bind_session_api<B: JitBackend + TrainBackend + 'static>(
             let ckpt_dir = rt.sandbox.resolve_read(args[1].as_str()?)?;
             sess.with_mut(|inner| {
                 let meta = inner.trainer.load_state(&ckpt_dir).map_err(map_err)?;
+                inner.rng = SplitMix64::from_state(meta.rng_state);
                 Ok(PyReturn::Dict(vec![
                     ("step".to_owned(), PyReturn::Int(meta.step as i64)),
                     ("epoch".to_owned(), PyReturn::Int(meta.epoch as i64)),
@@ -657,7 +667,7 @@ pub(crate) fn bind_session_api<B: JitBackend + TrainBackend + 'static>(
             let sess = args[0]
                 .downcast_ref::<PySession<B>>(ty)
                 .ok_or_else(|| PyCallbackError::type_error("expected Session"))?;
-            let out_dir = rt.sandbox.resolve_write(args[1].as_str()?)?;
+            let out_dir = rt.sandbox.resolve_write_dir(args[1].as_str()?)?;
             let digest = args[2].as_str()?.to_owned();
             sess.with_mut(|inner| {
                 inner

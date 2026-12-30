@@ -24,6 +24,14 @@ use value::{ud_cell_dtor, write_return_value};
 /// Maximum concurrent PocketPy VM slots supported by PocketPy v2.
 pub const MAX_VM_SLOTS: usize = 16;
 
+/// Upper bound on watchdog timeout (`1 hour`) to prevent signed `i64` overflow in PocketPy's
+/// `clock() + timeout * (CLOCKS_PER_SEC / 1000)` arithmetic.
+pub const MAX_WATCHDOG_TIMEOUT_MS: u64 = 3_600_000;
+
+/// Maximum bytes retained in `VmHostState::captured_stdout` (`4 MiB`) to prevent host RAM DoS
+/// from runaway `print(...)` loops.
+const MAX_CAPTURED_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+
 static INIT_ONCE: Once = Once::new();
 static VM_SLOTS: Mutex<[bool; MAX_VM_SLOTS]> = Mutex::new([false; MAX_VM_SLOTS]);
 
@@ -94,6 +102,7 @@ pub struct PyVm {
     slot: usize,
     types: ffi::PredefinedTypes,
     host_state: *mut VmHostState,
+    max_heap_bytes: usize,
     timeout_ms: u64,
     _not_send_sync: PhantomData<*mut ()>,
 }
@@ -116,16 +125,11 @@ impl PyVm {
         INIT_ONCE.call_once(|| {
             // SAFETY: called once before the first PocketPy allocation.
             unsafe {
-                ffi::pkpy_install_tracked_allocator(config.max_heap_bytes);
+                ffi::pkpy_install_tracked_allocator();
                 ffi::py_initialize();
+                ffi::pkpy_mark_initialized();
             }
         });
-        if config.max_heap_bytes > 0 {
-            // SAFETY: atomic store.
-            unsafe {
-                ffi::pkpy_set_heap_limit(config.max_heap_bytes);
-            }
-        }
 
         let slot = {
             let mut guard = VM_SLOTS
@@ -138,10 +142,14 @@ impl PyVm {
             idx
         };
 
-        // SAFETY: `slot` is exclusively owned by this `PyVm` on this thread.
+        // SAFETY: `slot` is exclusively owned by this `PyVm` on this thread. Reset with limit=0
+        // during VM construction, lock down dangerous built-in modules (`stdc`, `pkpy`,
+        // `time.sleep`, `input`), then arm the caller's per-VM heap limit.
         let types = unsafe {
+            ffi::pkpy_set_vm_heap_limit(slot as c_int, 0);
             ffi::py_switchvm(slot as c_int);
             ffi::py_resetvm();
+            ffi::pkpy_lockdown_sandbox();
             ffi::pkpy_get_predefined_types()
         };
 
@@ -152,17 +160,21 @@ impl PyVm {
             captured_stdout: RefCell::new(String::new()),
         }));
 
+        let clamped_timeout = config.timeout_ms.min(MAX_WATCHDOG_TIMEOUT_MS);
+
         // SAFETY: `host_state` outlives all VM operations until `Drop`.
         unsafe {
             ffi::py_setvmctx(host_state.cast::<c_void>());
             ffi::pkpy_set_print_callbacks(vm_print_trampoline, vm_flush_trampoline);
+            ffi::pkpy_set_vm_heap_limit(slot as c_int, config.max_heap_bytes);
         }
 
         Ok(Self {
             slot,
             types,
             host_state,
-            timeout_ms: config.timeout_ms,
+            max_heap_bytes: config.max_heap_bytes,
+            timeout_ms: clamped_timeout,
             _not_send_sync: PhantomData,
         })
     }
@@ -197,11 +209,18 @@ impl PyVm {
         state.captured_stdout.borrow_mut().clear();
     }
 
-    /// Current total bytes allocated through PocketPy's tracked heap allocator.
+    /// Current total bytes allocated through PocketPy's tracked heap allocator across all VMs.
     #[must_use]
     pub fn heap_used_bytes() -> usize {
         // SAFETY: atomic load.
         unsafe { ffi::pkpy_heap_used_bytes() }
+    }
+
+    /// Current bytes allocated by this specific VM slot.
+    #[must_use]
+    pub fn vm_heap_used_bytes(&self) -> usize {
+        // SAFETY: atomic load.
+        unsafe { ffi::pkpy_vm_heap_used_bytes(self.slot as c_int) }
     }
 
     /// Triggers a PocketPy garbage collection cycle and returns the number of freed objects.
@@ -249,6 +268,12 @@ impl PyVm {
             return Err(PySysError::Internal(format!(
                 "failed to create type `{name}`"
             )));
+        }
+        // Mark custom Rust userdata types as `final` so Python subclasses cannot allocate
+        // 0-byte userdata objects that trigger OOB drops in `ud_cell_dtor`.
+        // SAFETY: `tp` is a valid non-zero type registered in this active VM.
+        unsafe {
+            ffi::py_tpsetfinal(tp);
         }
         Ok(PyTypeHandle(tp))
     }
@@ -355,6 +380,8 @@ impl PyVm {
         self.activate();
         let c_src = CString::new(source).map_err(|_| PySysError::InteriorNul)?;
         let c_file = CString::new(filename).map_err(|_| PySysError::InteriorNul)?;
+        // SAFETY: VM is active; save stack watermark so exceptions unwind cleanly.
+        let p0 = unsafe { ffi::pkpy_peek0() };
         // SAFETY: VM is active; `module.0` is a valid module handle created in this VM.
         let ok = unsafe {
             ffi::py_exec(
@@ -367,7 +394,7 @@ impl PyVm {
         if ok {
             Ok(())
         } else {
-            Err(self.take_exception())
+            Err(self.take_exception(p0))
         }
     }
 
@@ -378,8 +405,11 @@ impl PyVm {
     pub fn eval(&self, expr: &str) -> Result<PyVal> {
         self.activate();
         let c_expr = CString::new(expr).map_err(|_| PySysError::InteriorNul)?;
+        // SAFETY: VM is active.
+        let p0 = unsafe { ffi::pkpy_peek0() };
+        let _ = unsafe { ffi::pkpy_vm_take_oom(self.slot as c_int) };
         if self.timeout_ms > 0 {
-            // SAFETY: VM is active.
+            // SAFETY: VM is active; `timeout_ms` is clamped <= `MAX_WATCHDOG_TIMEOUT_MS`.
             unsafe {
                 ffi::py_watchdog_begin(self.timeout_ms as ffi::py_i64);
             }
@@ -393,7 +423,13 @@ impl PyVm {
             }
         }
         if !ok {
-            return Err(self.take_exception());
+            return Err(self.take_exception(p0));
+        }
+        if unsafe { ffi::pkpy_vm_take_oom(self.slot as c_int) } {
+            return Err(PySysError::PythonException(format!(
+                "MemoryError: script exceeded heap budget of {} bytes",
+                self.max_heap_bytes
+            )));
         }
         // SAFETY: `py_retval()` holds the evaluation result.
         let ret = PyArg {
@@ -422,16 +458,18 @@ impl PyVm {
             )));
         }
 
+        // SAFETY: VM is active; save stack watermark before pushing arguments.
+        let p0 = unsafe { ffi::pkpy_peek0() };
+        let _ = unsafe { ffi::pkpy_vm_take_oom(self.slot as c_int) };
+
         let mut arg_refs = Vec::with_capacity(args.len());
         for val in args {
             // SAFETY: VM is active.
             let slot = unsafe { ffi::py_pushtmp() };
             // SAFETY: VM is active.
             if let Err(err) = unsafe { write_return_value(slot, PyReturn::from_val(val.clone())) } {
-                for _ in 0..=arg_refs.len() {
-                    // SAFETY: pop pushed temps on error.
-                    unsafe { ffi::py_pop() };
-                }
+                // SAFETY: clear any pending PocketPy exception and unwind stack to `p0`.
+                unsafe { ffi::py_clearexc(p0) };
                 return Err(PySysError::Internal(err.message));
             }
             arg_refs.push(slot);
@@ -453,14 +491,22 @@ impl PyVm {
             }
         }
 
+        if !ok {
+            return Err(self.take_exception(p0));
+        }
+
         for _ in 0..arg_refs.len() {
-            // SAFETY: pop all pushed argument slots.
+            // SAFETY: pop all pushed argument slots on the success path.
             unsafe { ffi::py_pop() };
         }
 
-        if !ok {
-            return Err(self.take_exception());
+        if unsafe { ffi::pkpy_vm_take_oom(self.slot as c_int) } {
+            return Err(PySysError::PythonException(format!(
+                "MemoryError: script exceeded heap budget of {} bytes",
+                self.max_heap_bytes
+            )));
         }
+
         // SAFETY: `py_retval()` holds the return value.
         let ret = PyArg {
             raw: unsafe { ffi::py_retval() },
@@ -479,6 +525,9 @@ impl PyVm {
         self.activate();
         let c_src = CString::new(source).map_err(|_| PySysError::InteriorNul)?;
         let c_file = CString::new(filename).map_err(|_| PySysError::InteriorNul)?;
+        // SAFETY: VM is active.
+        let p0 = unsafe { ffi::pkpy_peek0() };
+        let _ = unsafe { ffi::pkpy_vm_take_oom(self.slot as c_int) };
 
         if self.timeout_ms > 0 {
             // SAFETY: VM is active and compiled with `PK_ENABLE_WATCHDOG=1`.
@@ -504,16 +553,22 @@ impl PyVm {
             }
         }
 
-        if ok {
-            Ok(())
-        } else {
-            Err(self.take_exception())
+        if !ok {
+            return Err(self.take_exception(p0));
         }
+        if unsafe { ffi::pkpy_vm_take_oom(self.slot as c_int) } {
+            return Err(PySysError::PythonException(format!(
+                "MemoryError: script exceeded heap budget of {} bytes",
+                self.max_heap_bytes
+            )));
+        }
+        Ok(())
     }
 
-    fn take_exception(&self) -> PySysError {
+    fn take_exception(&self, unwind_to: ffi::py_Ref) -> PySysError {
         // SAFETY: VM is active; `py_formatexc` returns heap memory freed with `py_free`.
         unsafe {
+            let was_oom = ffi::pkpy_vm_take_oom(self.slot as c_int);
             let msg_ptr = ffi::py_formatexc();
             let text = if msg_ptr.is_null() {
                 "unhandled Python exception".to_owned()
@@ -522,17 +577,25 @@ impl PyVm {
                 ffi::py_free(msg_ptr.cast::<c_void>());
                 s
             };
-            ffi::py_clearexc(ptr::null_mut());
-            PySysError::PythonException(text)
+            ffi::py_clearexc(unwind_to);
+            if was_oom {
+                PySysError::PythonException(format!(
+                    "MemoryError: script exceeded heap budget of {} bytes",
+                    self.max_heap_bytes
+                ))
+            } else {
+                PySysError::PythonException(text)
+            }
         }
     }
 }
 
 impl Drop for PyVm {
     fn drop(&mut self) {
-        // SAFETY: Reset the VM while `host_state` is still alive so any `py_Dtor` runs cleanly,
-        // then detach and drop `host_state`, then release the slot.
+        // SAFETY: Disable heap cap before reset, reset the VM while `host_state` is still alive
+        // so any `py_Dtor` runs cleanly, then detach and drop `host_state`, then release the slot.
         unsafe {
+            ffi::pkpy_set_vm_heap_limit(self.slot as c_int, 0);
             ffi::py_switchvm(self.slot as c_int);
             ffi::py_resetvm();
             ffi::py_setvmctx(ptr::null_mut());
@@ -559,7 +622,21 @@ unsafe extern "C" fn vm_print_trampoline(s: *const c_char) {
         let state = unsafe { &*ctx.cast::<VmHostState>() };
         // SAFETY: PocketPy passes a NUL-terminated UTF-8 string.
         let text = unsafe { CStr::from_ptr(s) }.to_string_lossy();
-        state.captured_stdout.borrow_mut().push_str(&text);
+        {
+            let mut buf = state.captured_stdout.borrow_mut();
+            let remaining = MAX_CAPTURED_STDOUT_BYTES.saturating_sub(buf.len());
+            if remaining > 0 {
+                if text.len() <= remaining {
+                    buf.push_str(&text);
+                } else {
+                    let mut cut = remaining;
+                    while cut > 0 && !text.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    buf.push_str(&text[..cut]);
+                }
+            }
+        }
         if let Some(cb) = state.print_cb.borrow_mut().as_mut() {
             cb(&text);
         }
@@ -788,6 +865,58 @@ mod tests {
         assert!(
             msg.contains("TimeoutError"),
             "expected TimeoutError, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn sandbox_blocks_stdc_pkpy_sleep_input_and_subclassing() {
+        let vm = PyVm::new(VmConfig::default()).expect("create vm");
+        let m = vm.new_module("demo2").expect("module");
+        let _ty = vm.new_type(m, "Sealed").expect("type");
+
+        assert!(vm.exec("import stdc\nstdc.malloc(16)\n", "<stdc>").is_err());
+        assert!(
+            vm.exec("import pkpy\npkpy.watchdog_end()\n", "<pkpy>")
+                .is_err()
+        );
+        assert!(
+            vm.exec("import time\ntime.sleep(0.01)\n", "<sleep>")
+                .is_err()
+        );
+        assert!(vm.exec("input('x')\n", "<input>").is_err());
+        assert!(
+            vm.exec(
+                "import demo2\nclass Evil(demo2.Sealed):\n    pass\n",
+                "<subc>"
+            )
+            .is_err()
+        );
+        vm.exec("def f(a):\n    return a\n", "<f>").expect("def f");
+        for _ in 0..50 {
+            assert!(vm.call_global("f", &[]).is_err());
+        }
+        assert_eq!(
+            vm.call_global("f", &[PyVal::Int(9)]).expect("ok"),
+            PyVal::Int(9)
+        );
+    }
+
+    #[test]
+    fn per_vm_heap_limit_raises_memory_error_without_crashing() {
+        let vm = PyVm::new(VmConfig {
+            max_heap_bytes: 2 * 1024 * 1024,
+            timeout_ms: 5_000,
+        })
+        .expect("create vm");
+        let err = vm
+            .exec(
+                "xs = []\nfor i in range(100000):\n    xs.append('x' * 128)\n",
+                "<oom>",
+            )
+            .expect_err("expected MemoryError");
+        assert!(
+            err.to_string().contains("MemoryError"),
+            "expected MemoryError, got: {err}"
         );
     }
 }

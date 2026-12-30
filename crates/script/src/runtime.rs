@@ -4,13 +4,13 @@
 
 use std::{
     cell::{Cell, RefCell},
-    path::{Component, PathBuf},
+    path::{Component, Path, PathBuf},
     rc::Rc,
     time::Instant,
 };
 
 use serde_json::Value;
-use tensa_autograd::Variable;
+use tensa_autograd::{Variable, set_grad_enabled};
 use tensa_graph::{GraphBuilder, JitBackend, JitCompiler};
 use tensa_nn::Parameter;
 use tensa_ops::TrainBackend;
@@ -19,6 +19,12 @@ use tensa_tensor::{Device, PrimBackend};
 
 /// Maximum file size permitted by sandboxed script I/O (`64 MiB`).
 pub(crate) const MAX_IO_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum recursion depth for nested Python sequences in `tensor()` / `Embedding`.
+const MAX_NESTED_DEPTH: usize = 16;
+
+/// Maximum total elements accepted in a single Python list -> `Tensor` conversion (`16M`).
+const MAX_TENSOR_INIT_ELEMS: usize = 16 * 1024 * 1024;
 
 /// Shared handle to a live or scope-disposed [`Variable`].
 pub(crate) type VarSlot<B> = Rc<RefCell<Option<Variable<B>>>>;
@@ -35,32 +41,44 @@ pub(crate) struct PyParam<B: PrimBackend> {
 
 /// Deterministic tensor scope stack backing `with tensa.scope():`.
 ///
-/// Any non-kept temporary `Tensor` created inside a scope has its underlying GPU/CPU buffer
-/// released immediately when the scope exits, without waiting for PocketPy GC.
+/// Each pushed frame gets a unique `u64` ID so even abnormal exit paths (`break`, `continue`,
+/// `return`, or exception skipping PocketPy's `__exit__`) release their exact frame on [`Drop`].
 pub(crate) struct ScopeTracker<B: PrimBackend> {
-    frames: RefCell<Vec<Vec<ScopeEntry<B>>>>,
+    next_id: Cell<u64>,
+    frames: RefCell<Vec<(u64, Vec<ScopeEntry<B>>)>>,
 }
 
 impl<B: PrimBackend> ScopeTracker<B> {
     pub(crate) fn new() -> Self {
         Self {
+            next_id: Cell::new(1),
             frames: RefCell::new(Vec::new()),
         }
     }
 
-    pub(crate) fn push(&self) {
-        self.frames.borrow_mut().push(Vec::new());
+    pub(crate) fn push(&self) -> u64 {
+        let id = self.next_id.get();
+        self.next_id.set(id.wrapping_add(1));
+        self.frames.borrow_mut().push((id, Vec::new()));
+        id
     }
 
     pub(crate) fn track_tensor(&self, slot: &VarSlot<B>, kept: &Rc<Cell<bool>>) {
-        if let Some(frame) = self.frames.borrow_mut().last_mut() {
-            frame.push((Rc::clone(slot), Rc::clone(kept)));
+        if let Some((_, entries)) = self.frames.borrow_mut().last_mut() {
+            entries.push((Rc::clone(slot), Rc::clone(kept)));
         }
     }
 
-    pub(crate) fn pop_and_release(&self, device: &Device<B>) {
-        if let Some(frame) = self.frames.borrow_mut().pop() {
-            for (slot, kept) in frame {
+    pub(crate) fn release_frame(&self, frame_id: u64, device: &Device<B>) {
+        let removed = {
+            let mut frames = self.frames.borrow_mut();
+            frames
+                .iter()
+                .rposition(|(id, _)| *id == frame_id)
+                .map(|idx| frames.remove(idx).1)
+        };
+        if let Some(entries) = removed {
+            for (slot, kept) in entries {
                 if !kept.get() {
                     let _ = slot.borrow_mut().take();
                 }
@@ -104,38 +122,94 @@ impl<B: PrimBackend> TrackedTensor<B> {
     }
 }
 
-/// Context manager object returned by `tensa.scope()`.
-pub(crate) struct PyScopeCtx;
-
-/// Context manager object returned by `tensa.no_grad()`.
-pub(crate) struct PyNoGradCtx {
-    pub(crate) prev_enabled: Cell<bool>,
+/// Context manager object returned by `tensa.scope()` with [`Drop`] recovery.
+pub(crate) struct PyScopeCtx<B: PrimBackend> {
+    pub(crate) frame_id: Cell<Option<u64>>,
+    pub(crate) tracker: Rc<ScopeTracker<B>>,
+    pub(crate) device: Device<B>,
 }
 
-/// Path-traversal-safe filesystem allowlist for `tensa.load_*` / `tensa.save_*` / `Session`.
+impl<B: PrimBackend> Drop for PyScopeCtx<B> {
+    fn drop(&mut self) {
+        if let Some(id) = self.frame_id.take() {
+            self.tracker.release_frame(id, &self.device);
+        }
+    }
+}
+
+/// Context manager object returned by `tensa.no_grad()` with [`Drop`] recovery.
+pub(crate) struct PyNoGradCtx {
+    pub(crate) prev_enabled: Cell<bool>,
+    pub(crate) active: Cell<bool>,
+}
+
+impl Drop for PyNoGradCtx {
+    fn drop(&mut self) {
+        if self.active.replace(false) {
+            set_grad_enabled(self.prev_enabled.get());
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AllowedRoot {
+    raw: PathBuf,
+    canon: PathBuf,
+}
+
+/// Path-traversal and symlink-safe filesystem allowlist for `tensa.load_*` / `save_*` / `Session`.
 #[derive(Debug, Clone)]
 pub(crate) struct FsSandbox {
-    allowed_roots: Vec<PathBuf>,
+    allowed_roots: Vec<AllowedRoot>,
 }
 
 impl FsSandbox {
+    /// Builds a sandbox over `roots`. If `roots` is non-empty, every entry must exist and be a
+    /// directory (never silently falls back to CWD). If `roots` is empty, authorizes CWD only.
     #[allow(clippy::disallowed_methods)]
-    pub(crate) fn new(roots: &[PathBuf]) -> Self {
-        let mut canonical = Vec::new();
-        for r in roots {
-            if let Ok(c) = std::fs::canonicalize(r) {
-                canonical.push(c);
+    pub(crate) fn new(roots: &[PathBuf]) -> Result<Self, String> {
+        let mut allowed = Vec::new();
+        let cwd = std::env::current_dir()
+            .map_err(|e| format!("failed to resolve current working directory: {e}"))?;
+        if roots.is_empty() {
+            let canon = std::fs::canonicalize(&cwd)
+                .map_err(|e| format!("failed to canonicalize CWD `{}`: {e}", cwd.display()))?;
+            allowed.push(AllowedRoot { raw: cwd, canon });
+        } else {
+            for r in roots {
+                let raw = if r.is_absolute() {
+                    r.clone()
+                } else {
+                    cwd.join(r)
+                };
+                let canon = std::fs::canonicalize(&raw).map_err(|e| {
+                    format!("authorized directory `{}` is invalid: {e}", r.display())
+                })?;
+                if !canon.is_dir() {
+                    return Err(format!(
+                        "authorized path `{}` is not a directory",
+                        r.display()
+                    ));
+                }
+                allowed.push(AllowedRoot {
+                    raw: Self::normalize_lexical(&raw),
+                    canon,
+                });
             }
         }
-        if canonical.is_empty()
-            && let Ok(cwd) = std::env::current_dir()
-            && let Ok(c) = std::fs::canonicalize(cwd)
-        {
-            canonical.push(c);
+        Ok(Self {
+            allowed_roots: allowed,
+        })
+    }
+
+    fn normalize_lexical(p: &Path) -> PathBuf {
+        let mut norm = PathBuf::new();
+        for comp in p.components() {
+            if !matches!(comp, Component::CurDir) {
+                norm.push(comp);
+            }
         }
-        Self {
-            allowed_roots: canonical,
-        }
+        norm
     }
 
     fn validate_raw_path(raw: &str) -> Result<PathBuf, PyCallbackError> {
@@ -153,27 +227,95 @@ impl FsSandbox {
         Ok(p)
     }
 
-    /// Resolves an existing file or directory path for reading, enforcing allowlist containment.
-    #[allow(clippy::disallowed_methods)]
-    pub(crate) fn resolve_read(&self, raw: &str) -> Result<PathBuf, PyCallbackError> {
-        let p = Self::validate_raw_path(raw)?;
-        let candidate = if p.is_absolute() {
-            p
+    fn candidate_path(&self, validated: PathBuf) -> PathBuf {
+        if validated.is_absolute() {
+            validated
         } else {
             self.allowed_roots
                 .first()
-                .cloned()
+                .map(|r| r.canon.clone())
                 .unwrap_or_else(|| PathBuf::from("."))
-                .join(p)
-        };
-        let canon = std::fs::canonicalize(&candidate).map_err(|e| {
+                .join(validated)
+        }
+    }
+
+    fn is_within_roots(&self, canon: &Path) -> bool {
+        self.allowed_roots
+            .iter()
+            .any(|root| canon.starts_with(&root.canon))
+    }
+
+    /// Rebases `candidate` onto its matching canonical root (handling OS-level parent symlinks
+    /// like `/var` -> `/private/var` on macOS while still blocking all symlinks inside the root).
+    fn rebase_to_matching_root(&self, candidate: &Path) -> Option<(PathBuf, PathBuf)> {
+        let norm = Self::normalize_lexical(candidate);
+        for root in &self.allowed_roots {
+            if let Ok(rel) = norm.strip_prefix(&root.canon) {
+                return Some((root.canon.clone(), root.canon.join(rel)));
+            }
+            if let Ok(rel) = norm.strip_prefix(&root.raw) {
+                return Some((root.canon.clone(), root.canon.join(rel)));
+            }
+        }
+        None
+    }
+
+    /// Rejects any symlink along the path components starting from an authorized root (including
+    /// dangling symlinks and the target leaf itself).
+    #[allow(clippy::disallowed_methods)]
+    fn reject_symlinks_under_root(&self, root: &Path, full: &Path) -> Result<(), PyCallbackError> {
+        let rel = full
+            .strip_prefix(root)
+            .map_err(|_| PyCallbackError::value_error("path is outside authorized directories"))?;
+        let mut cur = root.to_path_buf();
+        for comp in rel.components() {
+            match comp {
+                Component::CurDir => continue,
+                Component::Normal(part) => {
+                    cur.push(part);
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                return Err(PyCallbackError::value_error(format!(
+                                    "symlink traversal is forbidden: `{}`",
+                                    cur.display()
+                                )));
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            break;
+                        }
+                        Err(e) => {
+                            return Err(PyCallbackError::runtime_error(format!(
+                                "failed to inspect path metadata: {e}"
+                            )));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(PyCallbackError::value_error("unsupported path component"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves an existing file or directory path for reading, enforcing allowlist containment
+    /// without acting as a file-existence oracle for unauthorized directories.
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn resolve_read(&self, raw: &str) -> Result<PathBuf, PyCallbackError> {
+        let p = Self::validate_raw_path(raw)?;
+        let candidate = self.candidate_path(p);
+        let (root, rebased) = self.rebase_to_matching_root(&candidate).ok_or_else(|| {
+            PyCallbackError::value_error(format!(
+                "path `{raw}` is outside authorized directories (pass --allow-dir to grant access)"
+            ))
+        })?;
+        self.reject_symlinks_under_root(&root, &rebased)?;
+        let canon = std::fs::canonicalize(&rebased).map_err(|e| {
             PyCallbackError::runtime_error(format!("cannot resolve path `{raw}`: {e}"))
         })?;
-        if !self
-            .allowed_roots
-            .iter()
-            .any(|root| canon.starts_with(root))
-        {
+        if !self.is_within_roots(&canon) {
             return Err(PyCallbackError::value_error(format!(
                 "path `{raw}` is outside authorized directories (pass --allow-dir to grant access)"
             )));
@@ -181,66 +323,73 @@ impl FsSandbox {
         Ok(canon)
     }
 
-    /// Resolves a target path for writing (creating missing parent directories inside the
-    /// authorized root if needed).
+    /// Resolves and validates a target file path for writing (creating missing parent directories
+    /// strictly inside an authorized root, rejecting any symlink including the target leaf).
     #[allow(clippy::disallowed_methods)]
-    pub(crate) fn resolve_write(&self, raw: &str) -> Result<PathBuf, PyCallbackError> {
+    pub(crate) fn resolve_write_file(&self, raw: &str) -> Result<PathBuf, PyCallbackError> {
         let p = Self::validate_raw_path(raw)?;
-        let candidate = if p.is_absolute() {
-            p
-        } else {
-            self.allowed_roots
-                .first()
-                .cloned()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(p)
-        };
-        let file_name = candidate
+        let candidate = self.candidate_path(p);
+        let (root, rebased) = self.rebase_to_matching_root(&candidate).ok_or_else(|| {
+            PyCallbackError::value_error(format!(
+                "write path `{raw}` is outside authorized directories (pass --allow-dir to grant \
+                 access)"
+            ))
+        })?;
+        self.reject_symlinks_under_root(&root, &rebased)?;
+        let file_name = rebased
             .file_name()
             .ok_or_else(|| PyCallbackError::value_error("write path must include a file name"))?
             .to_owned();
-        let parent = candidate
+        let parent = rebased
             .parent()
             .ok_or_else(|| PyCallbackError::value_error("write path must have a parent dir"))?;
-
-        // Find the deepest existing ancestor and verify it stays inside an authorized root.
-        let mut ancestor = parent.to_path_buf();
-        while !ancestor.exists() {
-            if !ancestor.pop() {
-                return Err(PyCallbackError::value_error(format!(
-                    "write path `{raw}` has no existing authorized ancestor"
-                )));
-            }
-        }
-        let canon_ancestor = std::fs::canonicalize(&ancestor).map_err(|e| {
-            PyCallbackError::runtime_error(format!("cannot resolve parent `{raw}`: {e}"))
-        })?;
-        if !self
-            .allowed_roots
-            .iter()
-            .any(|root| canon_ancestor.starts_with(root))
-        {
-            return Err(PyCallbackError::value_error(format!(
-                "write path `{raw}` is outside authorized directories (pass --allow-dir to grant \
-                 access)"
-            )));
-        }
         std::fs::create_dir_all(parent).map_err(|e| {
             PyCallbackError::runtime_error(format!("failed to create parent directory: {e}"))
         })?;
         let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
             PyCallbackError::runtime_error(format!("cannot canonicalize parent dir: {e}"))
         })?;
-        if !self
-            .allowed_roots
-            .iter()
-            .any(|root| canon_parent.starts_with(root))
-        {
+        if !self.is_within_roots(&canon_parent) {
             return Err(PyCallbackError::value_error(format!(
-                "write path `{raw}` escaped authorized directory via symlink"
+                "write path `{raw}` is outside authorized directories"
             )));
         }
-        Ok(canon_parent.join(file_name))
+        let target = canon_parent.join(file_name);
+        if let Ok(meta) = std::fs::symlink_metadata(&target)
+            && meta.file_type().is_symlink()
+        {
+            return Err(PyCallbackError::value_error(format!(
+                "refusing to write through symlink `{raw}`"
+            )));
+        }
+        Ok(target)
+    }
+
+    /// Resolves and validates a target directory path for writing (supports `.` and authorized
+    /// root directories directly, rejecting any symlinks).
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn resolve_write_dir(&self, raw: &str) -> Result<PathBuf, PyCallbackError> {
+        let p = Self::validate_raw_path(raw)?;
+        let candidate = self.candidate_path(p);
+        let (root, rebased) = self.rebase_to_matching_root(&candidate).ok_or_else(|| {
+            PyCallbackError::value_error(format!(
+                "output directory `{raw}` is outside authorized directories (pass --allow-dir to \
+                 grant access)"
+            ))
+        })?;
+        self.reject_symlinks_under_root(&root, &rebased)?;
+        std::fs::create_dir_all(&rebased).map_err(|e| {
+            PyCallbackError::runtime_error(format!("failed to create output directory: {e}"))
+        })?;
+        let canon = std::fs::canonicalize(&rebased).map_err(|e| {
+            PyCallbackError::runtime_error(format!("cannot canonicalize output directory: {e}"))
+        })?;
+        if !self.is_within_roots(&canon) {
+            return Err(PyCallbackError::value_error(format!(
+                "output directory `{raw}` escaped authorized directories"
+            )));
+        }
+        Ok(canon)
     }
 }
 
@@ -266,11 +415,11 @@ pub(crate) struct ScriptTypes {
 pub(crate) struct ScriptRuntime<B: JitBackend + TrainBackend + 'static> {
     pub(crate) device: Device<B>,
     pub(crate) device_name: &'static str,
-    pub(crate) scopes: ScopeTracker<B>,
+    pub(crate) scopes: Rc<ScopeTracker<B>>,
     pub(crate) sandbox: FsSandbox,
     pub(crate) types: ScriptTypes,
     pub(crate) jit: JitCompiler<B>,
-    pub(crate) active_trace: RefCell<Option<Rc<RefCell<GraphBuilder>>>>,
+    pub(crate) active_trace: RefCell<Option<Rc<RefCell<Option<GraphBuilder>>>>>,
     pub(crate) started_at: Instant,
 }
 
@@ -281,6 +430,10 @@ impl<B: JitBackend + TrainBackend + 'static> ScriptRuntime<B> {
 
     pub(crate) fn wrap_param(&self, param: Parameter<B>) -> PyReturn {
         PyReturn::userdata(self.types.param, PyParam { param })
+    }
+
+    pub(crate) fn is_tensor_like(&self, arg: &PyArg<'_>) -> bool {
+        arg.is_type(self.types.tensor) || arg.is_type(self.types.param)
     }
 
     pub(crate) fn extract_var(&self, arg: &PyArg<'_>) -> Result<Variable<B>, PyCallbackError> {
@@ -357,17 +510,27 @@ pub(crate) fn parse_reshape(arg: &PyArg<'_>, numel: usize) -> Result<Vec<usize>,
     Ok(raw)
 }
 
-/// Recursively parses a Python scalar or nested `list`/`tuple` of floats into `(flat_f32, shape)`.
+/// Recursively parses a Python scalar or nested `list`/`tuple` of floats into `(flat_f32, shape)`,
+/// bounded by recursion depth and element count against cyclic or aliased list DoS.
 pub(crate) fn parse_nested_f32(arg: &PyArg<'_>) -> Result<(Vec<f32>, Vec<usize>), PyCallbackError> {
     if arg.is_float() || arg.is_int() {
         return Ok((vec![arg.as_float()? as f32], vec![1]));
     }
     let mut flat = Vec::new();
-    let shape = parse_nested_rec(arg, &mut flat)?;
+    let shape = parse_nested_rec(arg, &mut flat, 0)?;
     Ok((flat, shape))
 }
 
-fn parse_nested_rec(arg: &PyArg<'_>, out: &mut Vec<f32>) -> Result<Vec<usize>, PyCallbackError> {
+fn parse_nested_rec(
+    arg: &PyArg<'_>,
+    out: &mut Vec<f32>,
+    depth: usize,
+) -> Result<Vec<usize>, PyCallbackError> {
+    if depth >= MAX_NESTED_DEPTH {
+        return Err(PyCallbackError::value_error(format!(
+            "tensor() nesting depth exceeds safety limit ({MAX_NESTED_DEPTH})"
+        )));
+    }
     let items = arg.as_seq()?;
     if items.is_empty() {
         return Err(PyCallbackError::value_error(
@@ -376,6 +539,11 @@ fn parse_nested_rec(arg: &PyArg<'_>, out: &mut Vec<f32>) -> Result<Vec<usize>, P
     }
     let first = &items[0];
     if first.is_float() || first.is_int() {
+        if out.len().saturating_add(items.len()) > MAX_TENSOR_INIT_ELEMS {
+            return Err(PyCallbackError::value_error(format!(
+                "tensor() element count exceeds safety limit ({MAX_TENSOR_INIT_ELEMS})"
+            )));
+        }
         for item in &items {
             out.push(item.as_float()? as f32);
         }
@@ -383,7 +551,7 @@ fn parse_nested_rec(arg: &PyArg<'_>, out: &mut Vec<f32>) -> Result<Vec<usize>, P
     } else {
         let mut expected_sub: Option<Vec<usize>> = None;
         for item in &items {
-            let sub = parse_nested_rec(item, out)?;
+            let sub = parse_nested_rec(item, out, depth + 1)?;
             if let Some(ref prev) = expected_sub {
                 if *prev != sub {
                     return Err(PyCallbackError::value_error(
@@ -402,7 +570,8 @@ fn parse_nested_rec(arg: &PyArg<'_>, out: &mut Vec<f32>) -> Result<Vec<usize>, P
     }
 }
 
-/// Recursively parses a Python nested `list`/`tuple` of integers into `(flat_i32, shape)`.
+/// Recursively parses a Python nested `list`/`tuple` of integers into `(flat_i32, shape)`,
+/// bounded by recursion depth and element count.
 pub(crate) fn parse_nested_i32(arg: &PyArg<'_>) -> Result<(Vec<i32>, Vec<usize>), PyCallbackError> {
     if arg.is_int() {
         let v = i32::try_from(arg.as_int()?)
@@ -410,19 +579,30 @@ pub(crate) fn parse_nested_i32(arg: &PyArg<'_>) -> Result<(Vec<i32>, Vec<usize>)
         return Ok((vec![v], vec![1]));
     }
     let mut flat = Vec::new();
-    let shape = parse_nested_i32_rec(arg, &mut flat)?;
+    let shape = parse_nested_i32_rec(arg, &mut flat, 0)?;
     Ok((flat, shape))
 }
 
 fn parse_nested_i32_rec(
     arg: &PyArg<'_>,
     out: &mut Vec<i32>,
+    depth: usize,
 ) -> Result<Vec<usize>, PyCallbackError> {
+    if depth >= MAX_NESTED_DEPTH {
+        return Err(PyCallbackError::value_error(format!(
+            "index nesting depth exceeds safety limit ({MAX_NESTED_DEPTH})"
+        )));
+    }
     let items = arg.as_seq()?;
     if items.is_empty() {
         return Err(PyCallbackError::value_error("empty index sequence"));
     }
     if items[0].is_int() {
+        if out.len().saturating_add(items.len()) > MAX_TENSOR_INIT_ELEMS {
+            return Err(PyCallbackError::value_error(format!(
+                "index element count exceeds safety limit ({MAX_TENSOR_INIT_ELEMS})"
+            )));
+        }
         for item in &items {
             let v = i32::try_from(item.as_int()?)
                 .map_err(|_| PyCallbackError::value_error("integer out of i32 range"))?;
@@ -432,7 +612,7 @@ fn parse_nested_i32_rec(
     } else {
         let mut expected_sub: Option<Vec<usize>> = None;
         for item in &items {
-            let sub = parse_nested_i32_rec(item, out)?;
+            let sub = parse_nested_i32_rec(item, out, depth + 1)?;
             if let Some(ref prev) = expected_sub {
                 if *prev != sub {
                     return Err(PyCallbackError::value_error("ragged index sequence"));
@@ -449,7 +629,7 @@ fn parse_nested_i32_rec(
     }
 }
 
-/// Converts a flat `f32` buffer and `dims` into nested Python `list`s.
+/// Converts a flat `f32` buffer and `dims` into nested Python `list`s (zero-dim safe).
 pub(crate) fn flat_to_py_list(data: &[f32], dims: &[usize]) -> PyReturn {
     if dims.is_empty() {
         return data.first().map_or(PyReturn::List(Vec::new()), |&v| {
@@ -464,6 +644,13 @@ pub(crate) fn flat_to_py_list(data: &[f32], dims: &[usize]) -> PyReturn {
         );
     }
     let stride: usize = dims[1..].iter().product();
+    if stride == 0 {
+        let mut rows = Vec::with_capacity(dims[0]);
+        for _ in 0..dims[0] {
+            rows.push(flat_to_py_list(&[], &dims[1..]));
+        }
+        return PyReturn::List(rows);
+    }
     let mut rows = Vec::with_capacity(dims[0]);
     for chunk in data.chunks(stride) {
         rows.push(flat_to_py_list(chunk, &dims[1..]));

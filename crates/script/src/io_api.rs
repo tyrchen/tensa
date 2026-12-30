@@ -62,7 +62,7 @@ pub(crate) fn bind_io_api<B: JitBackend + TrainBackend + 'static>(
     {
         let rt = Rc::clone(&rt);
         vm.bind_func(m, "save_json(path, obj, pretty=True)", move |args| {
-            let path = rt.sandbox.resolve_write(args[0].as_str()?)?;
+            let raw_path = args[0].as_str()?;
             let val = py_val_to_json(args[1].to_val()?)?;
             let pretty = args[2].as_bool()?;
             let bytes = if pretty {
@@ -70,6 +70,7 @@ pub(crate) fn bind_io_api<B: JitBackend + TrainBackend + 'static>(
             } else {
                 serde_json::to_vec(&val).map_err(map_err)?
             };
+            let path = rt.sandbox.resolve_write_file(raw_path)?;
             write_all_bytes(&path, &bytes)?;
             Ok(PyReturn::None)
         })?;
@@ -105,7 +106,7 @@ pub(crate) fn bind_io_api<B: JitBackend + TrainBackend + 'static>(
     {
         let rt = Rc::clone(&rt);
         vm.bind_func(m, "save_jsonl(path, rows)", move |args| {
-            let path = rt.sandbox.resolve_write(args[0].as_str()?)?;
+            let raw_path = args[0].as_str()?;
             let seq = args[1].as_seq()?;
             let mut out = String::new();
             for item in seq {
@@ -114,6 +115,7 @@ pub(crate) fn bind_io_api<B: JitBackend + TrainBackend + 'static>(
                 out.push_str(&line);
                 out.push('\n');
             }
+            let path = rt.sandbox.resolve_write_file(raw_path)?;
             write_all_bytes(&path, out.as_bytes())?;
             Ok(PyReturn::None)
         })?;
@@ -123,7 +125,7 @@ pub(crate) fn bind_io_api<B: JitBackend + TrainBackend + 'static>(
     {
         let rt = Rc::clone(&rt);
         vm.bind_func(m, "save_safetensors(path, state_dict)", move |args| {
-            let path = rt.sandbox.resolve_write(args[0].as_str()?)?;
+            let raw_path = args[0].as_str()?;
             let entries = args[1].as_dict_entries()?;
             let mut owned: BTreeMap<String, (Vec<usize>, Vec<u8>)> = BTreeMap::new();
             for (name, val) in entries {
@@ -145,6 +147,7 @@ pub(crate) fn bind_io_api<B: JitBackend + TrainBackend + 'static>(
                 })
                 .collect::<Result<_, _>>()?;
             let serialized = safetensors::serialize(views, None).map_err(map_err)?;
+            let path = rt.sandbox.resolve_write_file(raw_path)?;
             write_all_bytes(&path, &serialized)?;
             Ok(PyReturn::None)
         })?;

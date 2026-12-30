@@ -113,7 +113,14 @@ fn bind_module_functions<B: JitBackend + TrainBackend + 'static>(
     {
         let rt = Rc::clone(&rt);
         vm.bind_func(m, "scope()", move |_| {
-            Ok(PyReturn::userdata(rt.types.scope, PyScopeCtx))
+            Ok(PyReturn::userdata(
+                rt.types.scope,
+                PyScopeCtx {
+                    frame_id: Cell::new(None),
+                    tracker: Rc::clone(&rt.scopes),
+                    device: rt.device.clone(),
+                },
+            ))
         })?;
     }
     {
@@ -123,6 +130,7 @@ fn bind_module_functions<B: JitBackend + TrainBackend + 'static>(
                 rt.types.no_grad,
                 PyNoGradCtx {
                     prev_enabled: Cell::new(true),
+                    active: Cell::new(false),
                 },
             ))
         })?;
@@ -218,8 +226,8 @@ fn bind_module_functions<B: JitBackend + TrainBackend + 'static>(
         let rt = Rc::clone(&rt);
         vm.bind_func(m, "param(data, requires_grad=True)", move |args| {
             let req = args[1].as_bool()?;
-            let tensor = if let Ok(v) = rt.extract_var(&args[0]) {
-                v.data().clone()
+            let tensor = if rt.is_tensor_like(&args[0]) {
+                rt.extract_var(&args[0])?.data().clone()
             } else {
                 let (flat, shape) = parse_nested_f32(&args[0])?;
                 Tensor::from_slice_f32(&rt.device, &flat, shape).map_err(map_err)?
@@ -391,6 +399,11 @@ fn bind_module_functions<B: JitBackend + TrainBackend + 'static>(
         let v = args[0].as_float()?;
         let lo = args[1].as_float()?;
         let hi = args[2].as_float()?;
+        if !lo.is_finite() || !hi.is_finite() || lo > hi {
+            return Err(PyCallbackError::value_error(format!(
+                "clip() requires finite bounds with lo <= hi, got lo={lo}, hi={hi}"
+            )));
+        }
         Ok(PyReturn::Float(v.clamp(lo, hi)))
     })?;
 
@@ -410,7 +423,8 @@ fn bind_tensor_like_methods<B: JitBackend + TrainBackend + 'static>(
         let rt = Rc::clone(&rt);
         vm.bind_method(ty, "__add__(self, other)", move |args| {
             let a = rt.extract_var(&args[0])?;
-            let out = if let Ok(b) = rt.extract_var(&args[1]) {
+            let out = if rt.is_tensor_like(&args[1]) {
+                let b = rt.extract_var(&args[1])?;
                 a.add(&b)
             } else if let Ok(s) = args[1].as_float() {
                 a.add_scalar(s as f32)
@@ -436,7 +450,8 @@ fn bind_tensor_like_methods<B: JitBackend + TrainBackend + 'static>(
         let rt = Rc::clone(&rt);
         vm.bind_method(ty, "__sub__(self, other)", move |args| {
             let a = rt.extract_var(&args[0])?;
-            let out = if let Ok(b) = rt.extract_var(&args[1]) {
+            let out = if rt.is_tensor_like(&args[1]) {
+                let b = rt.extract_var(&args[1])?;
                 a.sub(&b)
             } else if let Ok(s) = args[1].as_float() {
                 a.sub_scalar(s as f32)
@@ -462,7 +477,8 @@ fn bind_tensor_like_methods<B: JitBackend + TrainBackend + 'static>(
         let rt = Rc::clone(&rt);
         vm.bind_method(ty, "__mul__(self, other)", move |args| {
             let a = rt.extract_var(&args[0])?;
-            let out = if let Ok(b) = rt.extract_var(&args[1]) {
+            let out = if rt.is_tensor_like(&args[1]) {
+                let b = rt.extract_var(&args[1])?;
                 a.mul(&b)
             } else if let Ok(s) = args[1].as_float() {
                 a.mul_scalar(s as f32)
@@ -488,7 +504,8 @@ fn bind_tensor_like_methods<B: JitBackend + TrainBackend + 'static>(
         let rt = Rc::clone(&rt);
         vm.bind_method(ty, "__truediv__(self, other)", move |args| {
             let a = rt.extract_var(&args[0])?;
-            let out = if let Ok(b) = rt.extract_var(&args[1]) {
+            let out = if rt.is_tensor_like(&args[1]) {
+                let b = rt.extract_var(&args[1])?;
                 a.div(&b)
             } else if let Ok(s) = args[1].as_float() {
                 a.div_scalar(s as f32)
@@ -526,7 +543,8 @@ fn bind_tensor_like_methods<B: JitBackend + TrainBackend + 'static>(
         let rt = Rc::clone(&rt);
         vm.bind_method(ty, "__pow__(self, exponent)", move |args| {
             let a = rt.extract_var(&args[0])?;
-            let out = if let Ok(b) = rt.extract_var(&args[1]) {
+            let out = if rt.is_tensor_like(&args[1]) {
+                let b = rt.extract_var(&args[1])?;
                 a.pow(&b)
             } else if let Ok(p) = args[1].as_float() {
                 a.pow_scalar(p as f32)
@@ -768,6 +786,29 @@ fn bind_tensor_like_methods<B: JitBackend + TrainBackend + 'static>(
             Ok(rt.wrap_var(a.triu(diag).map_err(map_err)?))
         })?;
     }
+    {
+        let rt = Rc::clone(&rt);
+        vm.bind_method(ty, "pad(self, pads, value=0.0)", move |args| {
+            let a = rt.extract_var(&args[0])?;
+            let seq = args[1].as_seq()?;
+            let mut pairs = Vec::with_capacity(seq.len());
+            for item in &seq {
+                let pair = item.as_seq()?;
+                if pair.len() != 2 {
+                    return Err(PyCallbackError::value_error(
+                        "pad() expects a list of (before, after) pairs per axis",
+                    ));
+                }
+                let before = usize::try_from(pair[0].as_int()?)
+                    .map_err(|_| PyCallbackError::value_error("pad widths must be >= 0"))?;
+                let after = usize::try_from(pair[1].as_int()?)
+                    .map_err(|_| PyCallbackError::value_error("pad widths must be >= 0"))?;
+                pairs.push((before, after));
+            }
+            let val = args[2].as_float()? as f32;
+            Ok(rt.wrap_var(a.pad(&pairs, val).map_err(map_err)?))
+        })?;
+    }
 
     // --- Autograd, scope retention & host extraction ---
     {
@@ -822,6 +863,9 @@ fn bind_tensor_like_methods<B: JitBackend + TrainBackend + 'static>(
                     rt.types.tensor,
                     TrackedTensor::untracked(var),
                 ));
+            }
+            if let Some(p) = args[0].downcast_ref::<PyParam<B>>(rt.types.param) {
+                return Ok(rt.wrap_param(p.param.clone()));
             }
             Ok(PyReturn::None)
         })?;
@@ -888,8 +932,12 @@ fn bind_context_managers<B: JitBackend + TrainBackend + 'static>(
 ) -> Result<(), tensa_pocketpy_sys::PySysError> {
     {
         let rt = Rc::clone(&rt);
-        vm.bind_method(rt.types.scope, "__enter__(self)", move |_| {
-            rt.scopes.push();
+        vm.bind_method(rt.types.scope, "__enter__(self)", move |args| {
+            let ctx = args[0]
+                .downcast_ref::<PyScopeCtx<B>>(rt.types.scope)
+                .ok_or_else(|| PyCallbackError::type_error("expected scope context"))?;
+            let id = rt.scopes.push();
+            ctx.frame_id.set(Some(id));
             Ok(PyReturn::None)
         })?;
     }
@@ -898,8 +946,13 @@ fn bind_context_managers<B: JitBackend + TrainBackend + 'static>(
         vm.bind_method(
             rt.types.scope,
             "__exit__(self, exc_type=None, exc_val=None, exc_tb=None)",
-            move |_| {
-                rt.scopes.pop_and_release(&rt.device);
+            move |args| {
+                let ctx = args[0]
+                    .downcast_ref::<PyScopeCtx<B>>(rt.types.scope)
+                    .ok_or_else(|| PyCallbackError::type_error("expected scope context"))?;
+                if let Some(id) = ctx.frame_id.take() {
+                    rt.scopes.release_frame(id, &rt.device);
+                }
                 Ok(PyReturn::Bool(false))
             },
         )?;
@@ -912,6 +965,7 @@ fn bind_context_managers<B: JitBackend + TrainBackend + 'static>(
                 .downcast_ref::<PyNoGradCtx>(rt.types.no_grad)
                 .ok_or_else(|| PyCallbackError::type_error("expected no_grad context"))?;
             ctx.prev_enabled.set(is_grad_enabled());
+            ctx.active.set(true);
             set_grad_enabled(false);
             Ok(PyReturn::None)
         })?;
@@ -925,7 +979,9 @@ fn bind_context_managers<B: JitBackend + TrainBackend + 'static>(
                 let ctx = args[0]
                     .downcast_ref::<PyNoGradCtx>(rt.types.no_grad)
                     .ok_or_else(|| PyCallbackError::type_error("expected no_grad context"))?;
-                set_grad_enabled(ctx.prev_enabled.get());
+                if ctx.active.replace(false) {
+                    set_grad_enabled(ctx.prev_enabled.get());
+                }
                 Ok(PyReturn::Bool(false))
             },
         )?;

@@ -281,6 +281,15 @@ fn bind_layers<B: JitBackend + TrainBackend + 'static>(
     }
     {
         let rt = Rc::clone(&rt);
+        vm.bind_property(rt.types.rms_norm, "weight", move |args| {
+            let norm = args[0]
+                .downcast_ref::<RmsNorm<B>>(rt.types.rms_norm)
+                .ok_or_else(|| PyCallbackError::type_error("expected RmsNorm"))?;
+            Ok(rt.wrap_param(norm.weight.clone()))
+        })?;
+    }
+    {
+        let rt = Rc::clone(&rt);
         vm.bind_method(rt.types.rms_norm, "parameters(self)", move |args| {
             let norm = args[0]
                 .downcast_ref::<RmsNorm<B>>(rt.types.rms_norm)
@@ -312,6 +321,24 @@ fn bind_layers<B: JitBackend + TrainBackend + 'static>(
     }
     {
         let rt = Rc::clone(&rt);
+        vm.bind_property(rt.types.layer_norm, "weight", move |args| {
+            let norm = args[0]
+                .downcast_ref::<LayerNorm<B>>(rt.types.layer_norm)
+                .ok_or_else(|| PyCallbackError::type_error("expected LayerNorm"))?;
+            Ok(rt.wrap_param(norm.weight.clone()))
+        })?;
+    }
+    {
+        let rt = Rc::clone(&rt);
+        vm.bind_property(rt.types.layer_norm, "bias", move |args| {
+            let norm = args[0]
+                .downcast_ref::<LayerNorm<B>>(rt.types.layer_norm)
+                .ok_or_else(|| PyCallbackError::type_error("expected LayerNorm"))?;
+            Ok(rt.wrap_param(norm.bias.clone()))
+        })?;
+    }
+    {
+        let rt = Rc::clone(&rt);
         vm.bind_method(rt.types.layer_norm, "parameters(self)", move |args| {
             let norm = args[0]
                 .downcast_ref::<LayerNorm<B>>(rt.types.layer_norm)
@@ -324,6 +351,24 @@ fn bind_layers<B: JitBackend + TrainBackend + 'static>(
     }
 
     Ok(())
+}
+
+fn validate_non_neg(name: &str, v: f32) -> Result<f32, PyCallbackError> {
+    if !(v.is_finite() && v >= 0.0) {
+        return Err(PyCallbackError::value_error(format!(
+            "{name} must be finite and >= 0, got {v}"
+        )));
+    }
+    Ok(v)
+}
+
+fn validate_beta(name: &str, v: f32) -> Result<f32, PyCallbackError> {
+    if !(v.is_finite() && (0.0..1.0).contains(&v)) {
+        return Err(PyCallbackError::value_error(format!(
+            "{name} must be in [0, 1), got {v}"
+        )));
+    }
+    Ok(v)
 }
 
 fn bind_optimizers<B: JitBackend + TrainBackend + 'static>(
@@ -339,11 +384,16 @@ fn bind_optimizers<B: JitBackend + TrainBackend + 'static>(
              quantized_8bit=False)",
             move |args| {
                 let params = extract_param_list(&rt, &args[0])?;
-                let lr = args[1].as_float()? as f32;
-                let wd = args[2].as_float()? as f32;
-                let beta1 = args[3].as_float()? as f32;
-                let beta2 = args[4].as_float()? as f32;
+                let lr = validate_non_neg("lr", args[1].as_float()? as f32)?;
+                let wd = validate_non_neg("weight_decay", args[2].as_float()? as f32)?;
+                let beta1 = validate_beta("beta1", args[3].as_float()? as f32)?;
+                let beta2 = validate_beta("beta2", args[4].as_float()? as f32)?;
                 let eps = args[5].as_float()? as f32;
+                if !(eps.is_finite() && eps > 0.0) {
+                    return Err(PyCallbackError::value_error(format!(
+                        "eps must be finite and > 0, got {eps}"
+                    )));
+                }
                 let q8 = args[6].as_bool()?;
                 let opt = AdamW::new(vec![ParamGroup::new(params, lr, wd)])
                     .with_betas(beta1, beta2)
@@ -365,9 +415,9 @@ fn bind_optimizers<B: JitBackend + TrainBackend + 'static>(
             "SGD(params, lr=0.01, momentum=0.0, weight_decay=0.0, nesterov=False)",
             move |args| {
                 let params = extract_param_list(&rt, &args[0])?;
-                let lr = args[1].as_float()? as f32;
-                let momentum = args[2].as_float()? as f32;
-                let wd = args[3].as_float()? as f32;
+                let lr = validate_non_neg("lr", args[1].as_float()? as f32)?;
+                let momentum = validate_non_neg("momentum", args[2].as_float()? as f32)?;
+                let wd = validate_non_neg("weight_decay", args[3].as_float()? as f32)?;
                 let nesterov = args[4].as_bool()?;
                 let opt = Sgd::new(vec![ParamGroup::new(params, lr, wd)], momentum, nesterov);
                 Ok(PyReturn::userdata(
@@ -386,8 +436,8 @@ fn bind_optimizers<B: JitBackend + TrainBackend + 'static>(
             "Lion(params, lr=0.0001, weight_decay=0.01)",
             move |args| {
                 let params = extract_param_list(&rt, &args[0])?;
-                let lr = args[1].as_float()? as f32;
-                let wd = args[2].as_float()? as f32;
+                let lr = validate_non_neg("lr", args[1].as_float()? as f32)?;
+                let wd = validate_non_neg("weight_decay", args[2].as_float()? as f32)?;
                 let opt = Lion::new(vec![ParamGroup::new(params, lr, wd)]);
                 Ok(PyReturn::userdata(
                     rt.types.optim,
@@ -402,8 +452,8 @@ fn bind_optimizers<B: JitBackend + TrainBackend + 'static>(
         let rt = Rc::clone(&rt);
         vm.bind_func(m, "Muon(params, lr=0.02, weight_decay=0.0)", move |args| {
             let params = extract_param_list(&rt, &args[0])?;
-            let lr = args[1].as_float()? as f32;
-            let wd = args[2].as_float()? as f32;
+            let lr = validate_non_neg("lr", args[1].as_float()? as f32)?;
+            let wd = validate_non_neg("weight_decay", args[2].as_float()? as f32)?;
             let opt = Muon::new(vec![ParamGroup::new(params, lr, wd)]);
             Ok(PyReturn::userdata(
                 rt.types.optim,

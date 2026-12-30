@@ -554,6 +554,20 @@ pub(crate) unsafe fn write_return_value(
     out: ffi::py_OutRef,
     val: PyReturn,
 ) -> Result<(), PyCallbackError> {
+    // SAFETY: delegates to depth-bounded helper.
+    unsafe { write_return_value_depth(out, val, 0) }
+}
+
+unsafe fn write_return_value_depth(
+    out: ffi::py_OutRef,
+    val: PyReturn,
+    depth: usize,
+) -> Result<(), PyCallbackError> {
+    if depth > MAX_VAL_DEPTH {
+        return Err(PyCallbackError::value_error(
+            "returned Python value nesting depth exceeds safety limit",
+        ));
+    }
     match val {
         PyReturn::None => unsafe { ffi::py_newnone(out) },
         PyReturn::NotImplemented => unsafe { ffi::py_newnotimplemented(out) },
@@ -571,7 +585,7 @@ pub(crate) unsafe fn write_return_value(
             unsafe { ffi::py_newlist(list_ref) };
             for item in items {
                 let elem_ref = unsafe { ffi::py_pushtmp() };
-                let res = unsafe { write_return_value(elem_ref, item) };
+                let res = unsafe { write_return_value_depth(elem_ref, item, depth + 1) };
                 if let Err(e) = res {
                     unsafe {
                         ffi::py_pop();
@@ -596,7 +610,7 @@ pub(crate) unsafe fn write_return_value(
             unsafe { ffi::py_newtuple(tup_ref, n) };
             for (i, item) in items.into_iter().enumerate() {
                 let elem_ref = unsafe { ffi::py_pushtmp() };
-                let res = unsafe { write_return_value(elem_ref, item) };
+                let res = unsafe { write_return_value_depth(elem_ref, item, depth + 1) };
                 if let Err(e) = res {
                     unsafe {
                         ffi::py_pop();
@@ -623,7 +637,7 @@ pub(crate) unsafe fn write_return_value(
                     PyCallbackError::value_error("dict key contains interior NUL")
                 })?;
                 let val_ref = unsafe { ffi::py_pushtmp() };
-                let res = unsafe { write_return_value(val_ref, v) };
+                let res = unsafe { write_return_value_depth(val_ref, v, depth + 1) };
                 if let Err(e) = res {
                     unsafe {
                         ffi::py_pop();

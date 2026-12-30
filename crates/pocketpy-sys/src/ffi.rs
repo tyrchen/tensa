@@ -88,6 +88,7 @@ unsafe extern "C" {
         module: py_GlobalRef,
         dtor: py_Dtor,
     ) -> py_Type;
+    pub fn py_tpsetfinal(tp: py_Type);
     pub fn py_newobject(out: py_OutRef, tp: py_Type, slots: c_int, udsize: c_int) -> *mut c_void;
 
     pub fn py_retval() -> py_GlobalRef;
@@ -161,12 +162,17 @@ unsafe extern "C" {
         flush_fn: unsafe extern "C" fn(),
     );
     pub fn pkpy_get_global_by_str(name: *const c_char) -> py_Ref;
+    pub fn pkpy_peek0() -> py_Ref;
+    pub fn pkpy_lockdown_sandbox();
     pub fn pkpy_dict_iter(
         dict_ref: py_Ref,
         cb: unsafe extern "C" fn(py_Ref, py_Ref, *mut c_void) -> bool,
         ctx: *mut c_void,
     ) -> bool;
-    pub fn pkpy_install_tracked_allocator(limit_bytes: usize);
-    pub fn pkpy_set_heap_limit(limit_bytes: usize);
+    pub fn pkpy_install_tracked_allocator();
+    pub fn pkpy_mark_initialized();
+    pub fn pkpy_set_vm_heap_limit(slot: c_int, limit_bytes: usize);
+    pub fn pkpy_vm_heap_used_bytes(slot: c_int) -> usize;
+    pub fn pkpy_vm_take_oom(slot: c_int) -> bool;
     pub fn pkpy_heap_used_bytes() -> usize;
 }

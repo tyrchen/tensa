@@ -10,9 +10,11 @@
 
 use std::{
     fmt,
+    io::Read as _,
     path::Path,
     sync::{Arc, Mutex},
     thread::JoinHandle,
+    time::Duration,
 };
 
 use tensa_pocketpy_sys::{PyVal, PyVm, VmConfig};
@@ -22,6 +24,7 @@ use crate::error::{LmTrainError, Result};
 const MAX_REWARD_SCRIPT_BYTES: u64 = 1024 * 1024;
 const MAX_REWARD_EXPR_BYTES: usize = 4096;
 const REWARD_VM_HEAP_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REWARD_TIMEOUT_MS: u64 = 600_000;
 
 struct ScoreRequest {
     prompt: String,
@@ -75,16 +78,18 @@ impl PyScriptReward {
     /// # Errors
     /// Returns [`LmTrainError::InvalidInput`] if the file is unreadable, exceeds 1 MiB, fails to
     /// compile, or does not define a `score` function.
-    #[allow(clippy::disallowed_methods)]
+    #[allow(clippy::disallowed_types)] // Synchronous bounded script reader without Tokio.
     pub fn from_file(path: &Path, timeout_ms: u64) -> Result<Self> {
-        let meta = std::fs::metadata(path)?;
-        if !meta.is_file() || meta.len() > MAX_REWARD_SCRIPT_BYTES {
+        let file = std::fs::File::open(path)?;
+        let mut source = String::new();
+        file.take(MAX_REWARD_SCRIPT_BYTES + 1)
+            .read_to_string(&mut source)?;
+        if source.len() as u64 > MAX_REWARD_SCRIPT_BYTES {
             return Err(LmTrainError::InvalidInput(format!(
-                "py reward script `{}` must be a regular file <= {MAX_REWARD_SCRIPT_BYTES} bytes",
+                "py reward script `{}` exceeds {MAX_REWARD_SCRIPT_BYTES}-byte limit",
                 path.display()
             )));
         }
-        let source = std::fs::read_to_string(path)?;
         Self::from_source(&source, &path.display().to_string(), timeout_ms)
     }
 
@@ -116,7 +121,12 @@ impl PyScriptReward {
     /// # Errors
     /// Returns [`LmTrainError::InvalidInput`] if compilation fails or `score` is missing.
     pub fn from_source(source: &str, label: &str, timeout_ms: u64) -> Result<Self> {
-        let effective_timeout = timeout_ms.max(1);
+        if timeout_ms == 0 || timeout_ms > MAX_REWARD_TIMEOUT_MS {
+            return Err(LmTrainError::InvalidInput(format!(
+                "py reward timeout_ms must be in 1..={MAX_REWARD_TIMEOUT_MS}, got {timeout_ms}"
+            )));
+        }
+        let effective_timeout = timeout_ms;
         let (tx, rx) = flume::bounded::<ScoreRequest>(64);
         let (init_tx, init_rx) = flume::bounded::<Result<()>>(1);
 
@@ -167,6 +177,7 @@ impl PyScriptReward {
 
                 while let Ok(req) = rx.recv() {
                     let outcome = eval_score(&vm, &req.prompt, &req.completion, &req.answer);
+                    vm.clear_captured_stdout();
                     let _ = req.reply.send(outcome);
                 }
             })
@@ -216,8 +227,9 @@ impl PyScriptReward {
         .map_err(|_| {
             LmTrainError::InvalidInput("Python reward worker channel closed".to_owned())
         })?;
-        reply_rx.recv().map_err(|_| {
-            LmTrainError::InvalidInput("Python reward worker terminated mid-call".to_owned())
+        let wait = Duration::from_millis(self.worker.timeout_ms.saturating_add(5_000));
+        reply_rx.recv_timeout(wait).map_err(|_| {
+            LmTrainError::InvalidInput("Python reward worker timed out or terminated".to_owned())
         })?
     }
 }
