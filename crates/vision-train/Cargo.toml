@@ -1,7 +1,7 @@
 [package]
 name = "tensa-vision-train"
 description = "Cross-modal single-device training recipes for 2D Diffusion (DiT/UNet Flow Matching & DDPM), VAE-GAN, CLIP/ResNet, VLM joint SFT, Audio CTC ASR & STFT Vocoder GAN, WGAN-GP, 2nd-order PINN, and MAML"
-version = "0.20.0"
+version = "0.20.1"
 authors.workspace = true
 edition.workspace = true
 license-file.workspace = true

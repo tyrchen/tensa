@@ -50,9 +50,14 @@ name = "nemotron-conformance"
 release = false
 
 # --- Platform-specific FFI / C-binding wrappers ---
-# `tensa-voxcpm-au-timepitch` compiles an empty stub on Linux (`cfg(target_os = "macos")`) and
+# `tensa-metal` unconditionally depends on Apple-only `objc2` / `objc2-metal`,
+# `tensa-voxcpm-au-timepitch` compiles an empty stub on Linux (`cfg(target_os = "macos")`), and
 # `tensa-pocketpy-sys` exposes minimal C11 FFI bindings; verify their APIs on macOS locally via
 # `make semver-check` rather than tripping Linux-only runner checks.
+
+[[package]]
+name = "tensa-metal"
+semver_check = false
 
 [[package]]
 name = "tensa-voxcpm-au-timepitch"

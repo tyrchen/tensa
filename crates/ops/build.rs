@@ -41,6 +41,7 @@ fn main() {
     }
     if train {
         include_files.push("train_bf16.metal".to_owned());
+        include_files.push("paged_infer.metal".to_owned());
         include_files.push("qat_ste.metal".to_owned());
         include_files.push("seq_loss.metal".to_owned());
         include_files.push("seq_block_bwd.metal".to_owned());

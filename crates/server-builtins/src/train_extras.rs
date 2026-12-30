@@ -449,53 +449,278 @@ pub async fn post_verify_artifact(
 
 /// `GET /v1/train/openapi.json` — OpenAPI 3.1.0 specification for Tensa Training Control Plane.
 pub async fn get_train_openapi() -> impl IntoResponse {
+    let mut paths = serde_json::Map::new();
+    for (route, summary) in [
+        (
+            "/v1/train/openapi.json",
+            ("get", "OpenAPI 3.1.0 specification"),
+        ),
+        (
+            "/v1/train/plan",
+            (
+                "post",
+                "Smart single-GPU method advisor & compute placement plan",
+            ),
+        ),
+        (
+            "/v1/train/synth-factory",
+            (
+                "post",
+                "Run inference-driven synthetic data factory (Best-of-N verification, semantic \
+                 dedup, SFT+DPO+GRPO+Eval split)",
+            ),
+        ),
+        (
+            "/v1/train/eval-gate",
+            (
+                "post",
+                "Run deterministic task-level evaluation & regression promotion gate \
+                 (JSON/Regex/Numeric/WER)",
+            ),
+        ),
+        (
+            "/v1/train/audio-flywheel",
+            (
+                "post",
+                "Run cross-modal TTS->ASR synthesis filtering or ASR+UTMOS+WeSpeaker->TTS DPO \
+                 mining",
+            ),
+        ),
+        (
+            "/v1/train/trace-import",
+            (
+                "post",
+                "Import OpenAI/tensa serve production traces into clean zero-leakage datasets",
+            ),
+        ),
+        (
+            "/v1/train/artifacts",
+            (
+                "get",
+                "List and cryptographically verify tensa.artifact/1 artifacts, eval gates, and \
+                 active promotions",
+            ),
+        ),
+        (
+            "/v1/train/artifacts/promote",
+            (
+                "post",
+                "Verify integrity and eval gate, promote/hot-mount artifact, and record revision \
+                 history",
+            ),
+        ),
+        (
+            "/v1/train/artifacts/rollback",
+            (
+                "post",
+                "Roll back promoted artifact slot to a previous verified revision",
+            ),
+        ),
+        (
+            "/v1/train/artifacts/verify",
+            (
+                "post",
+                "Verify tensa.artifact/1 SHA-256 integrity, safety, and chat-template probe",
+            ),
+        ),
+        (
+            "/v1/train/workbench/routers/{name}",
+            ("delete", "Remove a registered Model Router"),
+        ),
+        (
+            "/v1/train/workbench/cartridge/train",
+            ("post", "Enqueue a Context Cartridge training job"),
+        ),
+        (
+            "/v1/train/workbench/router/train",
+            (
+                "post",
+                "Enqueue a truncated-depth Model Router training job",
+            ),
+        ),
+        (
+            "/v1/train/sweeps/{id}",
+            (
+                "get",
+                "Inspect per-trial sweep metrics and Pareto-optimal flags",
+            ),
+        ),
+        (
+            "/v1/train/script/examples",
+            (
+                "get",
+                "List curated PocketPy training/eval/flywheel script templates",
+            ),
+        ),
+        (
+            "/v1/train/script/run",
+            (
+                "post",
+                "Execute a sandboxed PocketPy script with timeout, scratch dir, and VRAM limits",
+            ),
+        ),
+        (
+            "/v1/train/sessions/{id}/render",
+            (
+                "post",
+                "Render chat messages and return prompt_sha256 / render_sha256 / token_ids",
+            ),
+        ),
+        (
+            "/v1/train/sessions/{id}/agent_rollout",
+            (
+                "post",
+                "Run bounded multi-turn <tool_call> Agent RL episode with assistant-only loss mask",
+            ),
+        ),
+        (
+            "/v1/train/sessions/{id}/forward",
+            (
+                "post",
+                "Reference/teacher/current logprob scoring (weights = \
+                 current|base|snapshot:<name>)",
+            ),
+        ),
+        (
+            "/v1/train/sessions/{id}/forward_backward",
+            (
+                "post",
+                "Differentiable forward+backward (cross_entropy or linear per-token coefficients) \
+                 with seq idempotency",
+            ),
+        ),
+        (
+            "/v1/train/sessions/{id}/optim_step",
+            (
+                "post",
+                "Execute AdamW / 8-bit AdamW optimizer step (requires lr)",
+            ),
+        ),
+        (
+            "/v1/train/sessions/{id}/sample",
+            (
+                "post",
+                "Single-process zero-copy KV-cached rollout sampling returning completions",
+            ),
+        ),
+        (
+            "/v1/train/sessions/{id}/snapshot",
+            ("post", "Capture in-memory LoRA weight snapshot"),
+        ),
+        (
+            "/v1/train/sessions/{id}/restore",
+            ("post", "Restore in-memory LoRA weight snapshot"),
+        ),
+        (
+            "/v1/train/sessions/{id}/save_state",
+            (
+                "post",
+                "Write atomic resumable training state checkpoint (outDir)",
+            ),
+        ),
+        (
+            "/v1/train/sessions/{id}/load_state",
+            (
+                "post",
+                "Restore resumable training state checkpoint (checkpointDir)",
+            ),
+        ),
+        (
+            "/v1/train/sessions/{id}/export",
+            (
+                "post",
+                "Export PEFT adapter sealed with tensa.artifact/1 manifest",
+            ),
+        ),
+        (
+            "/v1/train/sessions/{id}/events",
+            ("get", "Server-Sent Events live telemetry stream"),
+        ),
+        (
+            "/v1/train/worker/register",
+            ("post", "Register a pull-based single-GPU worker"),
+        ),
+        (
+            "/v1/train/worker/enqueue",
+            (
+                "post",
+                "Enqueue a recipe task onto the pull-based worker queue",
+            ),
+        ),
+        (
+            "/v1/train/worker/lease",
+            ("post", "Lease the oldest fitting task for a worker"),
+        ),
+        (
+            "/v1/train/worker/heartbeat",
+            ("post", "Renew lease and report step/loss telemetry"),
+        ),
+        (
+            "/v1/train/worker/park",
+            (
+                "post",
+                "Gracefully park a preempted task with checkpoint path",
+            ),
+        ),
+        (
+            "/v1/train/worker/complete",
+            ("post", "Report task completion or failure"),
+        ),
+        (
+            "/v1/train/worker/status",
+            ("get", "Inspect registered workers and queued/active tasks"),
+        ),
+    ] {
+        let mut op = serde_json::Map::new();
+        op.insert(
+            summary.0.to_owned(),
+            serde_json::json!({ "summary": summary.1 }),
+        );
+        paths.insert(route.to_owned(), serde_json::Value::Object(op));
+    }
+    paths.insert(
+        "/v1/train/workbench/routers".to_owned(),
+        serde_json::json!({
+            "get": { "summary": "List registered Model Routers and candidate models" },
+            "post": { "summary": "Register or update a Model Router candidate set" }
+        }),
+    );
+    paths.insert(
+        "/v1/train/sweeps".to_owned(),
+        serde_json::json!({
+            "get": { "summary": "List single-GPU hyperparameter sweeps and Pareto frontiers" },
+            "post": { "summary": "Launch a bounded hyperparameter sweep and compute Pareto dominance" }
+        }),
+    );
+    paths.insert(
+        "/v1/train/sessions".to_owned(),
+        serde_json::json!({
+            "get": { "summary": "List active interactive training sessions" },
+            "post": { "summary": "Create a new interactive GPU training session" }
+        }),
+    );
+    paths.insert(
+        "/v1/train/sessions/{id}".to_owned(),
+        serde_json::json!({
+            "get": { "summary": "Get session status" },
+            "delete": { "summary": "Close session and free GPU VRAM" }
+        }),
+    );
+    paths.insert(
+        "/v1/train/jobs".to_owned(),
+        serde_json::json!({
+            "get": { "summary": "List managed single-GPU training jobs" },
+            "post": { "summary": "Launch a managed training job" }
+        }),
+    );
     let spec = serde_json::json!({
         "openapi": "3.1.0",
         "info": {
             "title": "Tensa Native Single-GPU Training & 7-Primitive Trainer API",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Zero-PyTorch single-GPU training control plane: 7-primitive interactive Trainer Sessions (forward, forward_backward, optim_step, sample, snapshot/restore, save_state/load_state, export + render), managed jobs, smart method advisor, production trace import, tensa.artifact/1 verification, and pull-based worker leases."
+            "description": "Zero-PyTorch single-GPU training control plane: 7-primitive interactive Trainer Sessions (forward, forward_backward, optim_step, sample, snapshot/restore, save_state/load_state, export + render), managed jobs, smart method advisor, production trace import, tensa.artifact/1 registry, Context Cartridge & Model Router workbench, shared-base sweeps, sandboxed PocketPy scripts, and pull-based worker leases."
         },
-        "paths": {
-            "/v1/train/openapi.json": { "get": { "summary": "OpenAPI 3.1.0 specification" } },
-            "/v1/train/plan": { "post": { "summary": "Smart single-GPU method advisor & compute placement plan" } },
-            "/v1/train/synth-factory": { "post": { "summary": "Run inference-driven synthetic data factory (Best-of-N verification, semantic dedup, SFT+DPO+GRPO+Eval split)" } },
-            "/v1/train/eval-gate": { "post": { "summary": "Run deterministic task-level evaluation & regression promotion gate (JSON/Regex/Numeric/WER)" } },
-            "/v1/train/audio-flywheel": { "post": { "summary": "Run cross-modal TTS->ASR synthesis filtering or ASR+UTMOS+WeSpeaker->TTS DPO mining" } },
-            "/v1/train/trace-import": { "post": { "summary": "Import OpenAI/tensa serve production traces into clean zero-leakage datasets" } },
-            "/v1/train/artifacts/verify": { "post": { "summary": "Verify tensa.artifact/1 SHA-256 integrity, safety, and chat-template probe" } },
-            "/v1/train/sessions": {
-                "get": { "summary": "List active interactive training sessions" },
-                "post": { "summary": "Create a new interactive GPU training session" }
-            },
-            "/v1/train/sessions/{id}": {
-                "get": { "summary": "Get session status" },
-                "delete": { "summary": "Close session and free GPU VRAM" }
-            },
-            "/v1/train/sessions/{id}/render": { "post": { "summary": "Render chat messages and return prompt_sha256 / render_sha256 / token_ids" } },
-            "/v1/train/sessions/{id}/agent_rollout": { "post": { "summary": "Run bounded multi-turn <tool_call> Agent RL episode with assistant-only loss mask" } },
-            "/v1/train/sessions/{id}/forward": { "post": { "summary": "Reference/teacher/current logprob scoring (weights = current|base|snapshot:<name>)" } },
-            "/v1/train/sessions/{id}/forward_backward": { "post": { "summary": "Differentiable forward+backward (cross_entropy or linear per-token coefficients) with seq idempotency" } },
-            "/v1/train/sessions/{id}/optim_step": { "post": { "summary": "Execute AdamW / 8-bit AdamW optimizer step (requires lr)" } },
-            "/v1/train/sessions/{id}/sample": { "post": { "summary": "Single-process zero-copy KV-cached rollout sampling returning completions" } },
-            "/v1/train/sessions/{id}/snapshot": { "post": { "summary": "Capture in-memory LoRA weight snapshot" } },
-            "/v1/train/sessions/{id}/restore": { "post": { "summary": "Restore in-memory LoRA weight snapshot" } },
-            "/v1/train/sessions/{id}/save_state": { "post": { "summary": "Write atomic resumable training state checkpoint (outDir)" } },
-            "/v1/train/sessions/{id}/load_state": { "post": { "summary": "Restore resumable training state checkpoint (checkpointDir)" } },
-            "/v1/train/sessions/{id}/export": { "post": { "summary": "Export PEFT adapter sealed with tensa.artifact/1 manifest" } },
-            "/v1/train/sessions/{id}/events": { "get": { "summary": "Server-Sent Events live telemetry stream" } },
-            "/v1/train/jobs": {
-                "get": { "summary": "List managed single-GPU training jobs" },
-                "post": { "summary": "Launch a managed training job" }
-            },
-            "/v1/train/worker/register": { "post": { "summary": "Register a pull-based single-GPU worker" } },
-            "/v1/train/worker/enqueue": { "post": { "summary": "Enqueue a recipe task onto the pull-based worker queue" } },
-            "/v1/train/worker/lease": { "post": { "summary": "Lease the oldest fitting task for a worker" } },
-            "/v1/train/worker/heartbeat": { "post": { "summary": "Renew lease and report step/loss telemetry" } },
-            "/v1/train/worker/park": { "post": { "summary": "Gracefully park a preempted task with checkpoint path" } },
-            "/v1/train/worker/complete": { "post": { "summary": "Report task completion or failure" } },
-            "/v1/train/worker/status": { "get": { "summary": "Inspect registered workers and queued/active tasks" } }
-        }
+        "paths": serde_json::Value::Object(paths)
     });
     (StatusCode::OK, Json(spec)).into_response()
 }

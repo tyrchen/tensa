@@ -1086,21 +1086,27 @@ impl<B: TrainBackend> CausalLmModel<B> {
                 None
             };
 
-            let q_norm_name = format!("{p}.self_attn.q_norm.weight");
-            let q_norm = if st.contains(&q_norm_name) {
+            let q_norm_candidates = [
+                format!("{p}.self_attn.q_norm.weight"),
+                format!("{p}.self_attn.query_layernorm.weight"),
+            ];
+            let q_norm = if let Some(name) = q_norm_candidates.iter().find(|n| st.contains(n)) {
                 Some(upload_norm_bf16(
                     dev.as_ref(),
-                    &st.load_bf16_bytes(&q_norm_name, &[hd])?,
+                    &st.load_bf16_bytes(name, &[hd])?,
                     unit_offset,
                 )?)
             } else {
                 None
             };
-            let k_norm_name = format!("{p}.self_attn.k_norm.weight");
-            let k_norm = if st.contains(&k_norm_name) {
+            let k_norm_candidates = [
+                format!("{p}.self_attn.k_norm.weight"),
+                format!("{p}.self_attn.key_layernorm.weight"),
+            ];
+            let k_norm = if let Some(name) = k_norm_candidates.iter().find(|n| st.contains(n)) {
                 Some(upload_norm_bf16(
                     dev.as_ref(),
-                    &st.load_bf16_bytes(&k_norm_name, &[hd])?,
+                    &st.load_bf16_bytes(name, &[hd])?,
                     unit_offset,
                 )?)
             } else {
