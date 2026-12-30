@@ -8055,6 +8055,7 @@ dependencies = [
  "tensa-index-tts",
  "tensa-lm-train",
  "tensa-runtime",
+ "tensa-script",
  "tensa-server",
  "tensa-server-builtins",
  "tensa-strands-decider",
@@ -8492,6 +8493,7 @@ version = "0.18.0"
 dependencies = [
  "blake3",
  "config",
+ "flume",
  "half",
  "memmap2",
  "minijinja",
@@ -8512,6 +8514,7 @@ dependencies = [
  "tensa-nn",
  "tensa-ops",
  "tensa-optim",
+ "tensa-pocketpy-sys",
  "tensa-tensor",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",
@@ -8632,6 +8635,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-pocketpy-sys"
+version = "0.17.1"
+dependencies = [
+ "cc",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "tensa-qwen3"
 version = "0.18.0"
 dependencies = [
@@ -8727,6 +8738,31 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "tensa-script"
+version = "0.17.1"
+dependencies = [
+ "half",
+ "safetensors",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tensa-autograd",
+ "tensa-core",
+ "tensa-cpu",
+ "tensa-cuda",
+ "tensa-graph",
+ "tensa-lm-train",
+ "tensa-metal",
+ "tensa-nn",
+ "tensa-ops",
+ "tensa-optim",
+ "tensa-pocketpy-sys",
+ "tensa-tensor",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

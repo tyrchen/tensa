@@ -1,5 +1,6 @@
 [default.extend-words]
 NAX = "NAX"
+arange = "arange"
 
 [files]
-extend-exclude = ["CHANGELOG.md", "vendors/"]
+extend-exclude = ["CHANGELOG.md", "vendors/", "crates/pocketpy-sys/vendor/"]

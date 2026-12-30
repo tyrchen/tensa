@@ -137,6 +137,8 @@ tensa-graph = { version = "0.18.0", path = "crates/graph" }
 tensa-import = { version = "0.18.0", path = "crates/import" }
 tensa-nn = { version = "0.18.0", path = "crates/nn" }
 tensa-optim = { version = "0.18.0", path = "crates/optim" }
+tensa-pocketpy-sys = { path = "crates/pocketpy-sys" }
+tensa-script = { path = "crates/script" }
 tensa-server = { version = "0.18.0", path = "crates/server", default-features = false }
 tensa-server-builtins = { version = "0.18.0", path = "crates/server-builtins", default-features = false }
 tensa-studio = { version = "0.18.0", path = "crates/studio" }

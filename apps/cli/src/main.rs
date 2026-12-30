@@ -710,6 +710,32 @@ struct EmbedArgs {
 enum Command {
     /// Inspect local GPU hardware, backend tier, embedded Studio UI, and default memory budget.
     Hardware,
+    /// Run a zero-compile Python training or experiment script on the embedded PocketPy v2 VM.
+    Run {
+        /// Path to the `.py` script to execute (omit when using `-c/--code`).
+        script: Option<PathBuf>,
+        /// Inline Python snippet to execute instead of a file.
+        #[arg(short = 'c', long)]
+        code: Option<String>,
+        /// Compute backend (`auto`, `cpu`, `metal`, or `cuda`).
+        #[arg(long, default_value = "auto")]
+        device: String,
+        /// Additional directories authorized for sandboxed `tensa.load_*` / `save_*` / `Session`.
+        #[arg(long = "allow-dir")]
+        allow_dirs: Vec<PathBuf>,
+        /// Maximum PocketPy VM heap size in MiB (`0` = unlimited).
+        #[arg(long, default_value_t = 64)]
+        max_heap_mb: usize,
+        /// Watchdog execution timeout in milliseconds (`0` = unlimited).
+        #[arg(long, default_value_t = 60_000)]
+        timeout_ms: u64,
+        /// Print post-run device & allocator telemetry summary to stderr.
+        #[arg(long)]
+        stats: bool,
+        /// Trailing arguments passed to the Python script via `sys.argv` (after `--`).
+        #[arg(last = true)]
+        script_args: Vec<String>,
+    },
     /// Start the unified HTTP/SSE/UDS inference server and Tensa Studio UI.
     Serve(Box<ServeArgs>),
     /// Show live GPU memory usage and resident models on the running daemon.
@@ -1012,6 +1038,25 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Hardware => cmd_hardware(),
+        Command::Run {
+            script,
+            code,
+            device,
+            allow_dirs,
+            max_heap_mb,
+            timeout_ms,
+            stats,
+            script_args,
+        } => cmd_run_script(
+            script,
+            code,
+            &device,
+            allow_dirs,
+            max_heap_mb,
+            timeout_ms,
+            stats,
+            script_args,
+        ),
         Command::Serve(args) => cmd_serve(*args).await,
         Command::Ps => cmd_ps(&cli.url).await,
         Command::Models => cmd_models(&cli.url).await,
@@ -1531,6 +1576,66 @@ async fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_run_script(
+    script: Option<PathBuf>,
+    code: Option<String>,
+    device: &str,
+    allow_dirs: Vec<PathBuf>,
+    max_heap_mb: usize,
+    timeout_ms: u64,
+    stats: bool,
+    script_args: Vec<String>,
+) -> Result<()> {
+    let parsed_device: tensa_script::ScriptDevice =
+        device.parse().map_err(|e: String| anyhow::anyhow!("{e}"))?;
+    let max_heap_bytes = max_heap_mb.saturating_mul(1024 * 1024);
+    let mut argv = Vec::with_capacity(script_args.len() + 1);
+    if let Some(ref p) = script {
+        argv.push(p.display().to_string());
+    } else {
+        argv.push("<inline>".to_owned());
+    }
+    argv.extend(script_args);
+
+    let cfg = tensa_script::ScriptConfig {
+        device: parsed_device,
+        max_heap_bytes,
+        timeout_ms,
+        stream_stdout: true,
+        allowed_dirs: allow_dirs,
+        argv,
+    };
+
+    let report = match (script, code) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("specify either a script path or `-c/--code`, not both");
+        }
+        (None, None) => {
+            anyhow::bail!("provide a `.py` script path or `-c/--code '<python>'`");
+        }
+        (Some(path), None) => tensa_script::run_file(&path, cfg)?,
+        (None, Some(src)) => tensa_script::run_script(&src, "<inline>", cfg)?,
+    };
+
+    if stats {
+        use std::io::Write as _;
+        let mut err = std::io::stderr().lock();
+        let _ = writeln!(
+            err,
+            "[tensa run] device={} elapsed={:.2}ms live_bytes={} peak_live_bytes={} cache_hits={} \
+             cache_misses={}",
+            report.device,
+            report.elapsed.as_secs_f64() * 1000.0,
+            report.allocator_stats.live_bytes,
+            report.allocator_stats.peak_live_bytes,
+            report.allocator_stats.cache_hits,
+            report.allocator_stats.cache_misses,
+        );
+    }
+    Ok(())
 }
 
 fn cmd_hardware() -> Result<()> {
