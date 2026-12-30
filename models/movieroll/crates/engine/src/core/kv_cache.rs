@@ -278,8 +278,13 @@ impl<T> HieraKvCache<T> {
     }
 
     /// Number of cached chunks currently stored in layer `0` (the reference full-history layer).
+    ///
+    /// Returns `0` when `full_history_block_num == 0` (all layers are `SinkRecent`).
     #[must_use]
     pub fn full_history_chunk_count(&self) -> usize {
+        if self.full_history_block_num == 0 {
+            return 0;
+        }
         self.layers.first().map_or(0, LayerKvSlot::chunk_count)
     }
 

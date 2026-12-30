@@ -5,6 +5,7 @@
 pub mod muxer;
 
 use std::{
+    collections::VecDeque,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -310,8 +311,8 @@ impl MovieRollPipeline {
             &event_spans,
         )?;
         let total_rounds = queue.total_rounds();
-        let mut active_latents: Vec<(Vec<f32>, usize)> =
-            Vec::with_capacity(self.config.window_size);
+        let mut active_latents: VecDeque<(Vec<f32>, usize)> =
+            VecDeque::with_capacity(self.config.window_size);
         let mut dense_transition_remaining = 0usize;
 
         while let Some(plan) = queue.next_round()? {
@@ -322,7 +323,7 @@ impl MovieRollPipeline {
             if let Some(pushed) = plan.pushed_chunk {
                 let mut noise = vec![0.0_f32; pushed.latent_frames * tpf * lat_c];
                 rng.fill_normal_f32(&mut noise);
-                active_latents.push((noise, pushed.latent_frames));
+                active_latents.push_back((noise, pushed.latent_frames));
             }
 
             let chunk_frames_and_ages: Vec<(usize, usize)> = plan
@@ -344,6 +345,9 @@ impl MovieRollPipeline {
             }
 
             for local_step in 0..sched_wrap.steps_per_window() {
+                if is_cancelled(cancel) {
+                    return Err(MovieRollError::Cancelled);
+                }
                 let step_spec = sched_wrap.window_step_spec(&chunk_frames_and_ages, local_step)?;
                 let mut velocity = self.dit.denoise_window(
                     &window_buf,
@@ -404,7 +408,9 @@ impl MovieRollPipeline {
 
             // Pop and emit clean chunk if completed this round.
             if let Some((popped, action)) = plan.popped_clean {
-                let (clean_latent, clean_frames) = active_latents.remove(0);
+                let (clean_latent, clean_frames) = active_latents.pop_front().ok_or_else(|| {
+                    MovieRollError::Invariant("active_latents empty on clean chunk pop".to_owned())
+                })?;
                 clean_history.push((clean_latent.clone(), clean_frames));
 
                 match action {
@@ -433,8 +439,9 @@ impl MovieRollPipeline {
                                 self.config.sampling_mode,
                             )?;
                             if sel.should_recompute {
-                                // Apply context noise once per kept chunk and atomically rebuild
-                                // both full-history and sink-recent caches.
+                                // Apply context noise once per kept chunk (preserving clean I2V
+                                // anchor chunk 0 under Base mode) and atomically rebuild both
+                                // full-history and sink-recent caches.
                                 let mut noised_storage: Vec<(Vec<f32>, usize)> =
                                     Vec::with_capacity(sel.kept_chunk_indices.len());
                                 for &idx in &sel.kept_chunk_indices {
@@ -444,15 +451,20 @@ impl MovieRollPipeline {
                                                 "recompute chunk index OOB".to_owned(),
                                             )
                                         })?;
-                                    let perturbed =
-                                        apply_context_noise(lat, context_noise, &mut rng)?;
+                                    let perturbed = if idx == 0
+                                        && req.task == TaskMode::I2v
+                                        && self.config.sampling_mode == SamplingMode::Base
+                                    {
+                                        lat.clone()
+                                    } else {
+                                        apply_context_noise(lat, context_noise, &mut rng)?
+                                    };
                                     noised_storage.push((perturbed, *frames));
                                 }
                                 let kept_refs: Vec<(&[f32], usize)> = noised_storage
                                     .iter()
                                     .map(|(v, f)| (v.as_slice(), *f))
                                     .collect();
-                                kv_cache.clear();
                                 self.dit.recompute_kv_cache(
                                     &kept_refs,
                                     &rope_table,
@@ -524,7 +536,11 @@ impl MovieRollPipeline {
     }
 
     fn encode_cached(&self, prompt: &str) -> Result<(EncodedPrompt, bool)> {
-        let key = PromptEmbedLruCache::cache_key(prompt, self.config.text_len, true);
+        let key = PromptEmbedLruCache::cache_key(
+            prompt,
+            self.config.text_len,
+            self.dit.byt5_in.is_some(),
+        );
         if let Ok(mut guard) = self.prompt_cache.lock()
             && let Some(hit) = guard.get(&key)
         {

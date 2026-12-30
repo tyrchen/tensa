@@ -93,6 +93,15 @@ pub struct MovieRollModelPaths {
     pub metadata: CheckpointMetadata,
 }
 
+/// Preferred variant subdirectories inside a `yunyangge/MovieRoll` HF snapshot root.
+pub const VARIANT_SUBDIRS: &[&str] = &[
+    "distilled/t2v-int8",
+    "distilled/i2v-int8",
+    "distilled/t2v",
+    "distilled/i2v",
+    "base",
+];
+
 /// Discovers and validates a local MovieRoll checkpoint directory and its shared components.
 #[derive(Debug, Clone)]
 pub struct MovieRollModelRegistry {
@@ -118,37 +127,51 @@ impl MovieRollModelRegistry {
         self
     }
 
+    /// Resolves the concrete directory holding `config.json` and `model.safetensors`, checking
+    /// `self.model_dir` directly first and then standard `yunyangge/MovieRoll` variant subdirs.
+    fn resolve_checkpoint_dir(&self) -> Option<PathBuf> {
+        if self.model_dir.join("config.json").is_file()
+            && self.model_dir.join("model.safetensors").is_file()
+        {
+            return Some(self.model_dir.clone());
+        }
+        for rel in VARIANT_SUBDIRS {
+            if let Ok(safe) = validate_safe_subpath(rel) {
+                let candidate = self.model_dir.join(safe);
+                if candidate.join("config.json").is_file()
+                    && candidate.join("model.safetensors").is_file()
+                {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
     /// Discovers and validates all required artifacts on disk.
     ///
     /// # Errors
     /// Returns [`MovieRollError::MissingArtifact`], [`MovieRollError::InvalidConfig`], or
     /// [`MovieRollError::Weight`] if any required file is missing or invalid.
     pub fn discover(&self) -> Result<MovieRollModelPaths> {
-        let config_path = self.model_dir.join("config.json");
-        if !config_path.is_file() {
-            return Err(MovieRollError::MissingArtifact {
-                artifact: "config.json",
-                root: self.model_dir.clone(),
-                hint: "expected a MovieRoll model directory containing `config.json` and \
-                       `model.safetensors`"
-                    .to_owned(),
-            });
-        }
-        let dit_weights_path = self.model_dir.join("model.safetensors");
-        if !dit_weights_path.is_file() {
-            return Err(MovieRollError::MissingArtifact {
-                artifact: "model.safetensors",
-                root: self.model_dir.clone(),
-                hint: "download weights from `yunyangge/MovieRoll` (e.g. `distilled/t2v-int8`) or \
-                       run `tensa pull movieroll-t2v-int8`"
-                    .to_owned(),
-            });
-        }
+        let resolved_dir =
+            self.resolve_checkpoint_dir()
+                .ok_or_else(|| MovieRollError::MissingArtifact {
+                    artifact: "config.json / model.safetensors",
+                    root: self.model_dir.clone(),
+                    hint: "expected a MovieRoll model directory (or HF snapshot containing \
+                           `distilled/t2v-int8/`, `distilled/i2v-int8/`, `distilled/t2v/`, \
+                           `distilled/i2v/`, or `base/`) with `config.json` and \
+                           `model.safetensors`"
+                        .to_owned(),
+                })?;
+        let config_path = resolved_dir.join("config.json");
+        let dit_weights_path = resolved_dir.join("model.safetensors");
 
         let config = MovieRollConfig::from_file(&config_path)?;
         let metadata = parse_safetensors_metadata(&dit_weights_path)?;
 
-        let search_roots = self.candidate_shared_roots();
+        let search_roots = self.candidate_shared_roots(&resolved_dir);
         let vae_dir =
             find_subdir(&search_roots, "vae").ok_or_else(|| MovieRollError::MissingArtifact {
                 artifact: "vae",
@@ -169,7 +192,7 @@ impl MovieRollModelRegistry {
         let glyph_dir = find_subdir(&search_roots, "text_encoder/Glyph-SDXL-v2");
 
         Ok(MovieRollModelPaths {
-            model_dir: self.model_dir.clone(),
+            model_dir: resolved_dir,
             config_path,
             dit_weights_path,
             vae_dir,
@@ -181,13 +204,16 @@ impl MovieRollModelRegistry {
         })
     }
 
-    fn candidate_shared_roots(&self) -> Vec<PathBuf> {
-        let mut roots = Vec::with_capacity(5);
+    fn candidate_shared_roots(&self, resolved_dir: &Path) -> Vec<PathBuf> {
+        let mut roots = Vec::with_capacity(6);
         if let Some(ref shared) = self.shared_root {
             roots.push(shared.clone());
         }
-        roots.push(self.model_dir.clone());
-        let mut cur = self.model_dir.as_path();
+        roots.push(resolved_dir.to_path_buf());
+        if resolved_dir != self.model_dir {
+            roots.push(self.model_dir.clone());
+        }
+        let mut cur = resolved_dir;
         for _ in 0..3 {
             if let Some(parent) = cur.parent() {
                 roots.push(parent.to_path_buf());

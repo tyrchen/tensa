@@ -141,9 +141,18 @@ impl MovieRollArchConfig {
                 self.rope_dim_list
             )));
         }
-        if self.mm_double_blocks_depth == 0 || self.in_channels == 0 || self.out_channels == 0 {
+        if self.mm_double_blocks_depth == 0
+            || self.in_channels == 0
+            || self.out_channels == 0
+            || self.mlp_width_ratio == 0
+            || self.rope_theta == 0
+            || self.text_states_dim == 0
+            || self.patch_size.contains(&0)
+        {
             return Err(MovieRollError::InvalidConfig(
-                "depth, in_channels, and out_channels must be positive".to_owned(),
+                "depth, channels, mlp_width_ratio, rope_theta, text_states_dim, and patch_size \
+                 must all be positive"
+                    .to_owned(),
             ));
         }
         Ok(())
@@ -555,9 +564,6 @@ pub fn validate_resolution(width: usize, height: usize) -> Result<()> {
 pub struct EventPrompt {
     /// Positive text prompt describing this scene / event.
     pub prompt: String,
-    /// Optional relative chunk weight (defaults to equal split when `None`).
-    #[serde(default)]
-    pub weight: Option<u32>,
 }
 
 impl EventPrompt {
@@ -575,7 +581,6 @@ impl EventPrompt {
         }
         Ok(Self {
             prompt: trimmed.to_owned(),
-            weight: None,
         })
     }
 }
@@ -696,10 +701,27 @@ impl MovieRollRequest {
             )));
         }
         if let Some(sigma) = self.context_noise_override
-            && (!sigma.is_finite() || !(0.0..1.0).contains(&sigma))
+            && (!sigma.is_finite() || !(0.0..=0.5).contains(&sigma))
         {
             return Err(MovieRollError::InvalidConfig(format!(
-                "context_noise_override ({sigma}) must be finite in [0.0, 1.0)"
+                "context_noise_override ({sigma}) must be finite in [0.0, 0.5]"
+            )));
+        }
+        if let Some(ref neg) = self.negative_prompt
+            && neg.len() > MAX_PROMPT_BYTES
+        {
+            return Err(MovieRollError::InvalidConfig(format!(
+                "negative_prompt exceeds {MAX_PROMPT_BYTES} bytes"
+            )));
+        }
+        if (!cfg.kv_recompute_enabled || cfg.kv_recompute_threshold == 0)
+            && self.latent_frames() > cfg.max_num_latent_frames
+        {
+            return Err(MovieRollError::InvalidConfig(format!(
+                "latent_frames ({}) exceeds max_num_latent_frames ({}) when KV recomputation is \
+                 disabled",
+                self.latent_frames(),
+                cfg.max_num_latent_frames
             )));
         }
         Ok(())
@@ -708,7 +730,11 @@ impl MovieRollRequest {
     /// Number of latent frames corresponding to `self.num_frames`.
     #[must_use]
     pub const fn latent_frames(&self) -> usize {
-        (self.num_frames - 1) / VAE_TEMPORAL_COMPRESSION + 1
+        if self.num_frames == 0 {
+            0
+        } else {
+            (self.num_frames - 1) / VAE_TEMPORAL_COMPRESSION + 1
+        }
     }
 
     /// Latent spatial height (`height / 16`).

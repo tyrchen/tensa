@@ -20,9 +20,9 @@ use axum::{
 };
 use tensa_core::Backend;
 use tensa_movieroll::{
-    DeterministicTextConditioner, DeviceMemorySnapshot, EventPrompt, MovieRollArchConfig,
-    MovieRollDit, MovieRollModelRegistry, MovieRollPipeline, MovieRollRequest, MuxMode, RgbFrame,
-    StreamingMp4Muxer, SyntheticStreamingVae, TaskMode, VaeConfig, VramTier,
+    DeviceMemorySnapshot, EventPrompt, MovieRollModelRegistry, MovieRollPipeline, MovieRollRequest,
+    MuxMode, RgbFrame, StreamingMp4Muxer, TaskMode, VaeConfig, VramTier, compute_chunk_sizes,
+    compute_event_chunk_spans,
 };
 use tensa_runtime::{
     AcquireOptions, JobState, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader,
@@ -47,17 +47,19 @@ pub struct LoadedMovieRoll {
 }
 
 impl LoadedMovieRoll {
-    /// Loads a MovieRoll checkpoint directory (`config.json` + `model.safetensors`) sharing
-    /// `backend`.
+    /// Loads and validates a MovieRoll checkpoint directory (`config.json` + `model.safetensors`,
+    /// shared `vae/`, and `text_encoder/llm`) sharing `backend`.
     ///
     /// # Errors
-    /// Returns [`RuntimeError::LoadFailed`] if discovery or weight deserialization fails.
+    /// Returns [`RuntimeError::LoadFailed`] if discovery or config validation fails, or because
+    /// Phase 2B real GPU DiT + `Qwen2.5-VL` + 3D Causal VAE weight loaders are not yet wired into
+    /// production `tensa serve` (never silently falls back to synthetic test encoders/VAEs).
     pub fn load_on(
-        backend: Arc<tensa::DefaultBackend>,
+        _backend: Arc<tensa::DefaultBackend>,
         model_id: String,
         model_dir: PathBuf,
         shared_root: Option<PathBuf>,
-        estimated_floor_bytes: u64,
+        _estimated_floor_bytes: u64,
     ) -> RuntimeResult<Self> {
         let mut reg = MovieRollModelRegistry::new(model_dir);
         if let Some(root) = shared_root {
@@ -67,48 +69,35 @@ impl LoadedMovieRoll {
             id: model_id.clone(),
             reason: err.to_string(),
         })?;
-        let arch = MovieRollArchConfig::default();
-        let dit = MovieRollDit::from_safetensors_file(
-            &paths.dit_weights_path,
-            arch.clone(),
-            paths.config.full_history_block_num,
-        )
-        .map_err(|err| RuntimeError::LoadFailed {
-            id: model_id.clone(),
-            reason: err.to_string(),
-        })?;
         let vae_cfg_path = paths.vae_dir.join("config.json");
-        let vae_cfg = if vae_cfg_path.is_file() {
-            VaeConfig::from_file(&vae_cfg_path).unwrap_or_default()
-        } else {
-            VaeConfig::default()
-        };
-        let text_cond = Arc::new(DeterministicTextConditioner::new(
-            arch.text_states_dim,
-            paths.byt5_dir.as_ref().map(|_| 1472),
-        ));
-        let vae = Arc::new(SyntheticStreamingVae::new(vae_cfg));
-        let sampling_label = format!("{:?}", paths.config.sampling_mode).to_ascii_lowercase();
-        let quant_label = format!("{:?}", paths.metadata.quant_format).to_ascii_lowercase();
-        let pipeline = MovieRollPipeline::new(
-            paths.config,
-            paths.metadata.quant_format,
-            Arc::new(dit),
-            text_cond,
-            vae,
-        );
-        let runtime_metadata = std::collections::BTreeMap::from([
-            ("samplingMode".to_owned(), sampling_label),
-            ("quantFormat".to_owned(), quant_label),
-        ]);
-        Ok(Self {
-            pipeline: Some(Arc::new(pipeline)),
-            backend,
-            model_id,
-            memory_bytes: estimated_floor_bytes,
-            capabilities: vec![ModelCapability::Video],
-            runtime_metadata,
+        if vae_cfg_path.is_file() {
+            let _ =
+                VaeConfig::from_file(&vae_cfg_path).map_err(|err| RuntimeError::LoadFailed {
+                    id: model_id.clone(),
+                    reason: format!("invalid VAE config `{}`: {err}", vae_cfg_path.display()),
+                })?;
+        }
+        Err(RuntimeError::LoadFailed {
+            id: model_id,
+            reason: format!(
+                "validated MovieRoll checkpoint (`{:?}`, `{:?}`), but Phase 2B GPU kernels \
+                 (Metal/CUDA MMDiT + Qwen2.5-VL + 3D Causal VAE weight loaders, clade:PLAN-143) \
+                 are required before serving real checkpoints",
+                paths.config.sampling_mode, paths.metadata.quant_format
+            ),
         })
+    }
+
+    /// Computes a live [`DeviceMemorySnapshot`] from the shared GPU backend.
+    #[must_use]
+    pub fn memory_snapshot(&self) -> DeviceMemorySnapshot {
+        let total_bytes = self.backend.recommended_max_working_set_bytes();
+        let allocated = self.backend.current_allocated_bytes() as u64;
+        DeviceMemorySnapshot {
+            total_bytes,
+            available_bytes: total_bytes.saturating_sub(allocated),
+            unified_memory: cfg!(target_os = "macos"),
+        }
     }
 
     /// Clones the thread-safe [`MovieRollPipeline`] handle.
@@ -216,7 +205,16 @@ pub(crate) fn handle_create_movieroll_video_job(
 ) -> Response {
     let raw_events = match req.events {
         Some(list) if !list.is_empty() => list,
-        _ => vec![prompt.clone()],
+        _ => {
+            if prompt.is_empty() {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_prompt",
+                    "either `prompt` or non-empty `events` must be provided",
+                );
+            }
+            vec![prompt.clone()]
+        }
     };
     let mut events = Vec::with_capacity(raw_events.len());
     for raw in raw_events {
@@ -227,6 +225,11 @@ pub(crate) fn handle_create_movieroll_video_job(
             }
         }
     }
+    let display_prompt = if prompt.is_empty() {
+        events.first().map(|e| e.prompt.clone()).unwrap_or_default()
+    } else {
+        prompt
+    };
 
     let anchor_image = match req.image.as_deref() {
         Some(raw) => match decode_base64_frame(raw) {
@@ -271,11 +274,22 @@ pub(crate) fn handle_create_movieroll_video_job(
             err.to_string(),
         );
     }
+    if let Ok(chunks) = compute_chunk_sizes(mr_req.latent_frames(), preview_cfg.chunk_size, task) {
+        let gen_chunks = match task {
+            TaskMode::T2v => chunks.len(),
+            TaskMode::I2v => chunks.len().saturating_sub(1),
+        };
+        if let Err(err) =
+            compute_event_chunk_spans(gen_chunks, mr_req.events.len(), preview_cfg.sampling_mode)
+        {
+            return api_error(StatusCode::BAD_REQUEST, "invalid_events", err.to_string());
+        }
+    }
 
     let keep_alive = parse_keep_alive_header(&headers);
     let (record, cancel_token) = state.jobs.create(ModelCapability::Video, &model_id);
     let job_id = record.id.clone();
-    let title: String = prompt.chars().take(120).collect();
+    let title: String = display_prompt.chars().take(120).collect();
 
     let bg_state = state.clone();
     let bg_job_id = job_id.clone();
@@ -319,16 +333,21 @@ pub(crate) fn handle_create_movieroll_video_job(
             drop(lease);
             return;
         }
-        let Some(pipeline) = lease
-            .downcast_ref::<LoadedMovieRoll>()
-            .and_then(LoadedMovieRoll::pipeline)
-        else {
+        let Some(loaded) = lease.downcast_ref::<LoadedMovieRoll>() else {
             let _ = bg_state.jobs.fail(
                 &bg_job_id,
                 format!("model `{bg_model_id}` is not a MovieRoll video pipeline"),
             );
             return;
         };
+        let Some(pipeline) = loaded.pipeline() else {
+            let _ = bg_state.jobs.fail(
+                &bg_job_id,
+                format!("model `{bg_model_id}` MovieRoll pipeline already evicted"),
+            );
+            return;
+        };
+        let memory_snapshot = loaded.memory_snapshot();
 
         let tmp_dir = match tempfile::Builder::new()
             .prefix("tensa-movieroll-")
@@ -350,21 +369,16 @@ pub(crate) fn handle_create_movieroll_video_job(
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_flag_watcher = Arc::clone(&cancel_flag);
         let cancel_token_watcher = cancel_token.clone();
+        let shutdown_watcher = bg_state.shutdown.clone();
         let watcher = tokio::spawn(async move {
             loop {
-                if cancel_token_watcher.is_cancelled() {
+                if cancel_token_watcher.is_cancelled() || shutdown_watcher.is_triggered() {
                     cancel_flag_watcher.store(true, Ordering::Relaxed);
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
         });
-
-        let memory_snapshot = DeviceMemorySnapshot {
-            total_bytes: 32 * 1024 * 1024 * 1024,
-            available_bytes: 24 * 1024 * 1024 * 1024,
-            unified_memory: cfg!(target_os = "macos"),
-        };
 
         let req_for_bg = mr_req.clone();
         let run_res = tokio::task::spawn_blocking(move || {
@@ -425,7 +439,7 @@ pub(crate) fn handle_create_movieroll_video_job(
                     let video_meta = serde_json::json!({
                         "modelFamily": "movieroll",
                         "samplingMode": format!("{:?}", stats.sampling_mode),
-                        "prompt": prompt,
+                        "prompt": display_prompt,
                         "eventsCount": mr_req.events.len(),
                         "width": mr_req.width,
                         "height": mr_req.height,

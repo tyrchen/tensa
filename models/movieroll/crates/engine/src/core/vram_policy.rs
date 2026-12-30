@@ -97,13 +97,14 @@ impl VramTierPlanner {
             explicit => explicit,
         };
 
-        // On Apple Silicon unified memory (>= 24 GiB total with INT8, or >= 32 GiB with BF16),
-        // avoid pointless host<->device block copying since CPU and GPU share physical DRAM.
-        if snapshot.unified_memory {
+        // On Apple Silicon unified memory (>= 24 GiB total with INT8, or >= 48 GiB with BF16),
+        // when tier is Auto, keep all blocks resident without host<->device copies.
+        if snapshot.unified_memory && requested_tier == VramTier::Auto {
             let total_gib = snapshot.total_bytes / GIB;
+            let avail_gib = snapshot.available_bytes / GIB;
             let fits_resident = match quant {
-                QuantFormat::Int8RowwiseW8A8 => total_gib >= 24,
-                QuantFormat::Bf16 | QuantFormat::Fp32 => total_gib >= 48,
+                QuantFormat::Int8RowwiseW8A8 => total_gib >= 24 && avail_gib >= 12,
+                QuantFormat::Bf16 | QuantFormat::Fp32 => total_gib >= 48 && avail_gib >= 24,
             };
             if fits_resident && tier != VramTier::Tier8Gb {
                 return Ok(VramPlan {
@@ -199,14 +200,15 @@ impl VramTierPlanner {
         Ok(plan)
     }
 
-    fn auto_tier(snapshot: DeviceMemorySnapshot, sampling_mode: SamplingMode) -> VramTier {
-        if sampling_mode == SamplingMode::Base && !snapshot.unified_memory {
-            let gib = snapshot.total_bytes / GIB;
-            if gib >= 48 {
-                return VramTier::FullResident;
-            }
-        }
-        let effective_gib = snapshot.total_bytes / GIB;
+    fn auto_tier(snapshot: DeviceMemorySnapshot, _sampling_mode: SamplingMode) -> VramTier {
+        let effective_bytes = if snapshot.available_bytes > 0 {
+            snapshot
+                .total_bytes
+                .min(snapshot.available_bytes.saturating_mul(2))
+        } else {
+            snapshot.total_bytes
+        };
+        let effective_gib = effective_bytes / GIB;
         if effective_gib < 10 {
             VramTier::Tier8Gb
         } else if effective_gib < 14 {
@@ -215,7 +217,7 @@ impl VramTierPlanner {
             VramTier::Tier16Gb
         } else if effective_gib < 28 {
             VramTier::Tier24Gb
-        } else if effective_gib < 36 {
+        } else if effective_gib < 48 {
             VramTier::Tier32Gb
         } else {
             VramTier::FullResident

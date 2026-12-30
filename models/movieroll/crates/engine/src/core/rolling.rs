@@ -103,9 +103,10 @@ impl RollingQueue {
                 "window_size must be positive".to_owned(),
             ));
         }
-        if gen_chunk_sizes.is_empty() {
+        if gen_chunk_sizes.is_empty() || gen_chunk_sizes.contains(&0) {
             return Err(MovieRollError::InvalidConfig(
-                "gen_chunk_sizes must not be empty".to_owned(),
+                "gen_chunk_sizes must be non-empty and contain only positive frame counts"
+                    .to_owned(),
             ));
         }
         let n = gen_chunk_sizes.len();

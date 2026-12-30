@@ -14,12 +14,12 @@ pub use refiner::{
 };
 
 use crate::{
-    backend::{AttentionPolicy, KvChunk, MovieRollLinear},
+    backend::{AttentionPolicy, KvChunk, MovieRollLinear, silu},
     core::{
         config::MovieRollArchConfig,
         error::{MovieRollError, Result},
         kv_cache::HieraKvCache,
-        quant::AdaLnBasis,
+        quant::{AdaLnBasis, compute_adaln_basis_svd},
         rope::CompactRopeTable,
     },
 };
@@ -186,6 +186,49 @@ impl MovieRollDit {
         })
     }
 
+    /// Performs load-time `AdaLN-128` SVD modulation folding (`DES-578` §4) over the canonical
+    /// timestep grid `linspace(0, 1000, 1025) ∪ {1000, 800, 600, 400, 200, 150, 0}`, compressing
+    /// all `img_mod` and `txt_mod` matrices from `[6*H, H]` to `[6*H, rank]`.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError::InvalidConfig`] if already folded or `rank` is out of range.
+    pub fn fold_adaln_in_place(&mut self, rank: usize) -> Result<()> {
+        if self.adaln_basis.is_some() {
+            return Err(MovieRollError::InvalidConfig(
+                "AdaLN modulation is already folded".to_owned(),
+            ));
+        }
+        let mut times = Vec::with_capacity(1032);
+        for i in 0..=1024 {
+            times.push((i as f32) * (1000.0 / 1024.0));
+        }
+        times.extend_from_slice(&[1000.0, 800.0, 600.0, 400.0, 200.0, 150.0, 0.0]);
+        let raw_emb = self.time_in.forward(&times)?;
+        let features: Vec<f32> = raw_emb.into_iter().map(silu).collect();
+        let basis = compute_adaln_basis_svd(&features, times.len(), self.arch.hidden_size, rank)?;
+        for block in &mut self.double_blocks {
+            block.fold_adaln(&basis)?;
+        }
+        self.adaln_basis = Some(basis);
+        Ok(())
+    }
+
+    fn validate_kv_cache(&self, kv_cache: &HieraKvCache<KvChunk>) -> Result<()> {
+        if kv_cache.num_layers() != self.double_blocks.len()
+            || kv_cache.full_history_block_num() != self.full_history_block_num
+        {
+            return Err(MovieRollError::Invariant(format!(
+                "HieraKvCache mismatch: cache has ({} layers, {} full), DiT has ({} layers, {} \
+                 full)",
+                kv_cache.num_layers(),
+                kv_cache.full_history_block_num(),
+                self.double_blocks.len(),
+                self.full_history_block_num
+            )));
+        }
+        Ok(())
+    }
+
     /// **Read-only denoising forward** over the active rolling window (`DenoisePass`).
     ///
     /// Guarantees the KV cache is **never** mutated (borrows `&HieraKvCache<KvChunk>`).
@@ -204,6 +247,7 @@ impl MovieRollDit {
         policy: AttentionPolicy,
         event_transition: bool,
     ) -> Result<Vec<f32>> {
+        self.validate_kv_cache(kv_cache)?;
         if frame_timesteps.len() != window_frames {
             return Err(MovieRollError::Invariant(format!(
                 "frame_timesteps len ({}) != window_frames ({window_frames})",
@@ -296,6 +340,7 @@ impl MovieRollDit {
         rope_table: &CompactRopeTable,
         kv_cache: &mut HieraKvCache<KvChunk>,
     ) -> Result<()> {
+        self.validate_kv_cache(kv_cache)?;
         let tpf = rope_table.tokens_per_frame();
         let img_tokens = chunk_frames * tpf;
         let h = self.arch.hidden_size;
@@ -356,6 +401,7 @@ impl MovieRollDit {
         rope_table: &CompactRopeTable,
         kv_cache: &mut HieraKvCache<KvChunk>,
     ) -> Result<()> {
+        self.validate_kv_cache(kv_cache)?;
         if kept_chunks.is_empty() {
             return Err(MovieRollError::Invariant(
                 "recompute_kv_cache requires at least 1 kept chunk".to_owned(),
@@ -380,6 +426,8 @@ impl MovieRollDit {
 
         let full_rope = rope_table.slice_frames(0, total_frames)?;
         let last_idx = self.double_blocks.len().saturating_sub(1);
+        let mut staged_layers: Vec<Vec<(usize, KvChunk)>> =
+            Vec::with_capacity(self.double_blocks.len());
 
         // 1. Rebuild full-history blocks [0, full_history_block_num).
         for layer_idx in 0..self.full_history_block_num {
@@ -395,73 +443,74 @@ impl MovieRollDit {
                 full_rope,
                 layer_idx == last_idx,
             )?;
-            let pairs: Vec<(usize, KvChunk)> = frame_counts.iter().copied().zip(saved).collect();
-            kv_cache.replace_recomputed(layer_idx, pairs)?;
+            staged_layers.push(frame_counts.iter().copied().zip(saved).collect());
             img = next_img;
         }
 
-        if self.full_history_block_num >= self.double_blocks.len() {
-            return Ok(());
+        if self.full_history_block_num < self.double_blocks.len() {
+            // 2. Slice `{chunk 0 (sink), last kept chunk (recent)}` out of post-full-history hidden
+            //    states so sink-recent blocks see the exact same context-noised trajectory.
+            let sink_frames = *frame_counts
+                .first()
+                .ok_or_else(|| MovieRollError::Invariant("missing sink chunk".to_owned()))?;
+            let sink_tokens = sink_frames * tpf;
+            let (sr_frame_counts, sr_img, sr_vec_ready) = if frame_counts.len() == 1 {
+                (vec![sink_frames], img, img_vec_ready)
+            } else {
+                let recent_frames = *frame_counts
+                    .last()
+                    .ok_or_else(|| MovieRollError::Invariant("missing recent chunk".to_owned()))?;
+                let recent_tokens = recent_frames * tpf;
+                let recent_tok_start = total_tokens - recent_tokens;
+                let mut sliced_img = Vec::with_capacity((sink_tokens + recent_tokens) * h);
+                let sink_slice = img
+                    .get(0..sink_tokens * h)
+                    .ok_or_else(|| MovieRollError::Invariant("sink hidden OOB".to_owned()))?;
+                let recent_slice = img
+                    .get(recent_tok_start * h..total_tokens * h)
+                    .ok_or_else(|| MovieRollError::Invariant("recent hidden OOB".to_owned()))?;
+                sliced_img.extend_from_slice(sink_slice);
+                sliced_img.extend_from_slice(recent_slice);
+
+                let vec_dim = self.adaln_basis.as_ref().map_or(h, |b| b.rank);
+                let recent_frame_start = total_frames - recent_frames;
+                let mut sliced_vec = Vec::with_capacity((sink_frames + recent_frames) * vec_dim);
+                let sink_v = img_vec_ready
+                    .get(0..sink_frames * vec_dim)
+                    .ok_or_else(|| MovieRollError::Invariant("sink vec OOB".to_owned()))?;
+                let recent_v = img_vec_ready
+                    .get(recent_frame_start * vec_dim..total_frames * vec_dim)
+                    .ok_or_else(|| MovieRollError::Invariant("recent vec OOB".to_owned()))?;
+                sliced_vec.extend_from_slice(sink_v);
+                sliced_vec.extend_from_slice(recent_v);
+
+                (vec![sink_frames, recent_frames], sliced_img, sliced_vec)
+            };
+
+            let sr_total_frames: usize = sr_frame_counts.iter().sum();
+            let sr_rope = rope_table.slice_frames(0, sr_total_frames)?;
+            let mut cur_sr_img = sr_img;
+            for layer_idx in self.full_history_block_num..self.double_blocks.len() {
+                let block = self
+                    .double_blocks
+                    .get(layer_idx)
+                    .ok_or_else(|| MovieRollError::Invariant("sink-recent block OOB".to_owned()))?;
+                let (next_img, saved) = block.forward_kv_recompute(
+                    &cur_sr_img,
+                    &sr_vec_ready,
+                    &sr_frame_counts,
+                    tpf,
+                    sr_rope,
+                    layer_idx == last_idx,
+                )?;
+                staged_layers.push(sr_frame_counts.iter().copied().zip(saved).collect());
+                cur_sr_img = next_img;
+            }
         }
 
-        // 2. Slice `{chunk 0 (sink), last kept chunk (recent)}` out of post-full-history hidden
-        //    states so sink-recent blocks see the exact same context-noised trajectory.
-        let sink_frames = *frame_counts
-            .first()
-            .ok_or_else(|| MovieRollError::Invariant("missing sink chunk".to_owned()))?;
-        let sink_tokens = sink_frames * tpf;
-        let (sr_frame_counts, sr_img, sr_vec_ready) = if frame_counts.len() == 1 {
-            (vec![sink_frames], img, img_vec_ready)
-        } else {
-            let recent_frames = *frame_counts
-                .last()
-                .ok_or_else(|| MovieRollError::Invariant("missing recent chunk".to_owned()))?;
-            let recent_tokens = recent_frames * tpf;
-            let recent_tok_start = total_tokens - recent_tokens;
-            let mut sliced_img = Vec::with_capacity((sink_tokens + recent_tokens) * h);
-            let sink_slice = img
-                .get(0..sink_tokens * h)
-                .ok_or_else(|| MovieRollError::Invariant("sink hidden OOB".to_owned()))?;
-            let recent_slice = img
-                .get(recent_tok_start * h..total_tokens * h)
-                .ok_or_else(|| MovieRollError::Invariant("recent hidden OOB".to_owned()))?;
-            sliced_img.extend_from_slice(sink_slice);
-            sliced_img.extend_from_slice(recent_slice);
-
-            let vec_dim = self.adaln_basis.as_ref().map_or(h, |b| b.rank);
-            let recent_frame_start = total_frames - recent_frames;
-            let mut sliced_vec = Vec::with_capacity((sink_frames + recent_frames) * vec_dim);
-            let sink_v = img_vec_ready
-                .get(0..sink_frames * vec_dim)
-                .ok_or_else(|| MovieRollError::Invariant("sink vec OOB".to_owned()))?;
-            let recent_v = img_vec_ready
-                .get(recent_frame_start * vec_dim..total_frames * vec_dim)
-                .ok_or_else(|| MovieRollError::Invariant("recent vec OOB".to_owned()))?;
-            sliced_vec.extend_from_slice(sink_v);
-            sliced_vec.extend_from_slice(recent_v);
-
-            (vec![sink_frames, recent_frames], sliced_img, sliced_vec)
-        };
-
-        let sr_total_frames: usize = sr_frame_counts.iter().sum();
-        let sr_rope = rope_table.slice_frames(0, sr_total_frames)?;
-        let mut cur_sr_img = sr_img;
-        for layer_idx in self.full_history_block_num..self.double_blocks.len() {
-            let block = self
-                .double_blocks
-                .get(layer_idx)
-                .ok_or_else(|| MovieRollError::Invariant("sink-recent block OOB".to_owned()))?;
-            let (next_img, saved) = block.forward_kv_recompute(
-                &cur_sr_img,
-                &sr_vec_ready,
-                &sr_frame_counts,
-                tpf,
-                sr_rope,
-                layer_idx == last_idx,
-            )?;
-            let pairs: Vec<(usize, KvChunk)> = sr_frame_counts.iter().copied().zip(saved).collect();
+        // 3. Commit all layers atomically only after the entire dual-group forward succeeded.
+        for (layer_idx, pairs) in staged_layers.into_iter().enumerate() {
             kv_cache.replace_recomputed(layer_idx, pairs)?;
-            cur_sr_img = next_img;
         }
         Ok(())
     }

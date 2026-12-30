@@ -1,17 +1,24 @@
 //! Incremental H.264 MP4 & Fragmented MP4 (`fMP4`) muxer for streaming playback
 //! (`clade:DES-578` §6).
+//!
+//! Guarantees zero zombie `ffmpeg` processes via [`Drop`] cleanup and zero stderr pipe deadlocks
+//! via a bounded background stderr drainer thread.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::{
-    io::Write as _,
+    io::{Read as _, Write as _},
     path::Path,
     process::{Child, ChildStdin, Command, Stdio},
+    thread::{self, JoinHandle},
 };
 
 use crate::{
     core::error::{MovieRollError, Result},
     vae::RgbFrame,
 };
+
+/// Maximum stderr bytes captured from `ffmpeg` for error diagnostics (`64 KiB`).
+const MAX_STDERR_BYTES: usize = 64 * 1024;
 
 /// MP4 container packaging strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,13 +31,18 @@ pub enum MuxMode {
 }
 
 /// Incremental piped `ffmpeg` muxer accepting decoded [`RgbFrame`] chunks as they arrive.
+///
+/// Dropping this handle before [`Self::finish`] closes stdin, terminates `ffmpeg`, and reaps the
+/// child process so errors or cooperative cancellations never leak zombie processes.
 #[derive(Debug)]
 pub struct StreamingMp4Muxer {
     width: usize,
     height: usize,
     child: Child,
     stdin: Option<ChildStdin>,
+    stderr_thread: Option<JoinHandle<String>>,
     frames_written: usize,
+    finished: bool,
 }
 
 impl StreamingMp4Muxer {
@@ -39,7 +51,8 @@ impl StreamingMp4Muxer {
     /// Uses Apple Silicon `h264_videotoolbox` on macOS when available and `libx264` elsewhere.
     ///
     /// # Errors
-    /// Returns [`MovieRollError::Io`] or [`MovieRollError::Invariant`] if `ffmpeg` cannot start.
+    /// Returns [`MovieRollError::InvalidConfig`], [`MovieRollError::Io`], or
+    /// [`MovieRollError::Invariant`] if parameters are invalid or `ffmpeg` cannot start.
     pub fn start(
         output_mp4: &Path,
         width: usize,
@@ -47,10 +60,11 @@ impl StreamingMp4Muxer {
         fps: f32,
         mode: MuxMode,
     ) -> Result<Self> {
-        if width == 0 || height == 0 {
-            return Err(MovieRollError::InvalidConfig(
-                "muxer width and height must be positive".to_owned(),
-            ));
+        if width == 0 || height == 0 || !fps.is_finite() || fps <= 0.0 {
+            return Err(MovieRollError::InvalidConfig(format!(
+                "muxer requires positive width/height and finite fps > 0 (got {width}x{height} @ \
+                 {fps})"
+            )));
         }
         if let Some(parent) = output_mp4.parent()
             && !parent.as_os_str().is_empty()
@@ -60,23 +74,36 @@ impl StreamingMp4Muxer {
                 source,
             })?;
         }
-        let child = spawn_ffmpeg(
-            output_mp4,
-            width,
-            height,
-            fps,
-            mode,
-            cfg!(target_os = "macos"),
-        )
-        .or_else(|_| spawn_ffmpeg(output_mp4, width, height, fps, mode, false))?;
-        let mut child = child;
+        let use_vt = cfg!(target_os = "macos") && probe_videotoolbox_available();
+        let mut child = spawn_ffmpeg(output_mp4, width, height, fps, mode, use_vt)?;
         let stdin = child.stdin.take();
+        let stderr_thread = child.stderr.take().map(|mut pipe| {
+            thread::spawn(move || {
+                let mut captured = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = pipe.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    let remaining = MAX_STDERR_BYTES.saturating_sub(captured.len());
+                    if remaining > 0 {
+                        let take = n.min(remaining);
+                        if let Some(slice) = chunk.get(..take) {
+                            captured.extend_from_slice(slice);
+                        }
+                    }
+                }
+                String::from_utf8_lossy(&captured).into_owned()
+            })
+        });
         Ok(Self {
             width,
             height,
             child,
             stdin,
+            stderr_thread,
             frames_written: 0,
+            finished: false,
         })
     }
 
@@ -119,18 +146,48 @@ impl StreamingMp4Muxer {
     /// Returns [`MovieRollError::Invariant`] if `ffmpeg` exits with a non-zero status.
     pub fn finish(mut self) -> Result<usize> {
         drop(self.stdin.take());
-        let out = self
+        let status = self
             .child
-            .wait_with_output()
+            .wait()
             .map_err(|e| MovieRollError::Invariant(format!("ffmpeg wait failed: {e}")))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
+        self.finished = true;
+        let stderr = self
+            .stderr_thread
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if !status.success() {
             return Err(MovieRollError::Invariant(format!(
-                "ffmpeg muxing failed: {stderr}"
+                "ffmpeg muxing failed ({status}): {stderr}"
             )));
         }
         Ok(self.frames_written)
     }
+}
+
+impl Drop for StreamingMp4Muxer {
+    fn drop(&mut self) {
+        if !self.finished {
+            drop(self.stdin.take());
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if let Some(handle) = self.stderr_thread.take() {
+                let _ = handle.join();
+            }
+            self.finished = true;
+        }
+    }
+}
+
+fn probe_videotoolbox_available() -> bool {
+    Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-encoders"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|o| {
+            o.status.success() && String::from_utf8_lossy(&o.stdout).contains("h264_videotoolbox")
+        })
 }
 
 fn spawn_ffmpeg(

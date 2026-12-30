@@ -4,10 +4,7 @@
 use std::collections::VecDeque;
 
 use crate::{
-    core::{
-        chunking::extract_glyph_texts,
-        error::{MovieRollError, Result},
-    },
+    core::{chunking::extract_glyph_texts, error::Result},
     dit::TextCondition,
 };
 
@@ -144,7 +141,7 @@ pub trait TextConditioner: std::fmt::Debug + Send + Sync {
     /// Encodes a single event prompt into [`EncodedPrompt`].
     ///
     /// # Errors
-    /// Returns [`MovieRollError`] on tokenization or encoder failure.
+    /// Returns [`crate::MovieRollError`] on tokenization or encoder failure.
     fn encode_prompt(&self, prompt: &str, max_len: usize) -> Result<EncodedPrompt>;
 }
 
@@ -175,12 +172,11 @@ impl DeterministicTextConditioner {
 impl TextConditioner for DeterministicTextConditioner {
     fn encode_prompt(&self, prompt: &str, max_len: usize) -> Result<EncodedPrompt> {
         let trimmed = prompt.trim();
-        if trimmed.is_empty() {
-            return Err(MovieRollError::InvalidConfig(
-                "cannot encode empty prompt".to_owned(),
-            ));
-        }
-        let words: Vec<&str> = trimmed.split_whitespace().collect();
+        let words: Vec<&str> = if trimmed.is_empty() {
+            vec![""]
+        } else {
+            trimmed.split_whitespace().collect()
+        };
         let llm_valid_len = words.len().clamp(1, max_len.max(1));
         let mut llm_states = Vec::with_capacity(llm_valid_len * self.llm_hidden_dim);
         for (tok_idx, word) in words.iter().take(llm_valid_len).enumerate() {

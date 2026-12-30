@@ -150,12 +150,17 @@ pub fn quantize_rowwise_i8(data: &[f32], rows: usize, cols: usize) -> Result<(Ve
                     0.0_f32,
                     |acc, &v| if v.is_finite() { acc.max(v.abs()) } else { acc },
                 );
-            let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
-            *scale_slot = if max_abs > 0.0 { scale } else { 0.0 };
-            let inv = 1.0 / scale;
-            for (&v, q) in src.iter().zip(dst.iter_mut()) {
-                let rounded = (v * inv).round().clamp(-127.0, 127.0);
-                *q = rounded as i8;
+            if max_abs <= 1e-12 {
+                *scale_slot = 0.0;
+                dst.fill(0);
+            } else {
+                let scale = max_abs / 127.0;
+                *scale_slot = scale;
+                let inv = 1.0 / scale;
+                for (&v, q) in src.iter().zip(dst.iter_mut()) {
+                    let rounded = (v * inv).round().clamp(-127.0, 127.0);
+                    *q = rounded as i8;
+                }
             }
         }
     }

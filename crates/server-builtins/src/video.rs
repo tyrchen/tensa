@@ -331,6 +331,7 @@ pub fn build_video_v1_router(state: TensaServerState) -> Router {
 pub(crate) struct VideoGenerationApiRequest {
     #[serde(default)]
     pub(crate) model: Option<String>,
+    #[serde(default)]
     pub(crate) prompt: String,
     /// Optional ordered sequence of multi-event prompts (MovieRoll).
     #[serde(default)]
@@ -462,7 +463,8 @@ fn resolve_video_model_id(
         ModelCapability::Video,
         "video_model_unavailable",
         "no video model is registered on this tensa daemon; run `tensa pull wan-2.2-fp8`, `tensa \
-         pull wan-2.2-5b`, or `tensa pull ltx`, or pass `--wan-model-dir` / `--video-model-dir`",
+         pull wan-2.2-5b`, `tensa pull ltx`, or `tensa pull movieroll-t2v-int8`, or pass \
+         `--wan-model-dir` / `--video-model-dir`",
     )
 }
 
@@ -486,13 +488,6 @@ async fn handle_create_video_job(
     Json(req): Json<VideoGenerationApiRequest>,
 ) -> Response {
     let prompt = req.prompt.trim().to_owned();
-    if prompt.is_empty() || prompt.len() > 8192 {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_prompt",
-            "`prompt` must be non-empty and <= 8192 bytes",
-        );
-    }
     if !(1.0..=60.0).contains(&req.frame_rate) {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -509,13 +504,22 @@ async fn handle_create_video_job(
         Err(resp) => return resp,
     };
 
-    if is_wan_video_model(&state, &model_id) {
-        return handle_create_wan_video_job(state, headers, model_id, prompt, req);
-    }
     if crate::video_movieroll::is_movieroll_video_model(&state, &model_id) {
         return crate::video_movieroll::handle_create_movieroll_video_job(
             state, headers, model_id, prompt, req,
         );
+    }
+
+    if prompt.is_empty() || prompt.len() > 8192 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_prompt",
+            "`prompt` must be non-empty and <= 8192 bytes",
+        );
+    }
+
+    if is_wan_video_model(&state, &model_id) {
+        return handle_create_wan_video_job(state, headers, model_id, prompt, req);
     }
 
     if req.num_frames < 9 || !(req.num_frames - 1).is_multiple_of(8) {

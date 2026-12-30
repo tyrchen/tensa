@@ -230,10 +230,17 @@ impl StreamingVae for SyntheticStreamingVae {
         target_height: usize,
     ) -> Result<Vec<f32>> {
         let s = self.config.ffactor_spatial;
-        if !target_width.is_multiple_of(s) || !target_height.is_multiple_of(s) {
+        if target_width == 0
+            || target_height == 0
+            || image.width == 0
+            || image.height == 0
+            || !target_width.is_multiple_of(s)
+            || !target_height.is_multiple_of(s)
+        {
             return Err(MovieRollError::InvalidConfig(format!(
-                "target resolution {target_width}x{target_height} not divisible by spatial factor \
-                 {s}"
+                "invalid image ({}x{}) or target resolution ({target_width}x{target_height}) for \
+                 spatial factor {s}",
+                image.width, image.height
             )));
         }
         let lh = target_height / s;

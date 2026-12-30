@@ -64,6 +64,7 @@ pub fn all_detectors() -> Vec<Arc<dyn CheckpointDetector>> {
         Family::AceMusic,
         Family::Ltx,
         Family::Wan,
+        Family::MovieRoll,
         Family::FluxSchnell,
         Family::UnlimitedSvg,
         Family::FishAtd,
@@ -258,7 +259,20 @@ fn family_complete(family: Family, dir: &Path) -> bool {
         #[cfg(not(feature = "video"))]
         Family::Ltx => false,
         Family::Wan => valid_tree_depth(dir, 8).unwrap_or(false),
-        Family::MovieRoll => has("config.json") && has("model.safetensors"),
+        Family::MovieRoll => {
+            (has("config.json") && has("model.safetensors"))
+                || [
+                    "distilled/t2v-int8",
+                    "distilled/i2v-int8",
+                    "distilled/t2v",
+                    "distilled/i2v",
+                    "base",
+                ]
+                .into_iter()
+                .any(|sub| {
+                    has(&format!("{sub}/config.json")) && has(&format!("{sub}/model.safetensors"))
+                })
+        }
         _ => false,
     }
 }

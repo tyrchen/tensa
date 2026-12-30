@@ -29,6 +29,7 @@ pub use crate::{
         MovieRollModelRegistry, MovieRollRequest, QuantFormat, RecomputeSelection,
         RecomputeTrigger, Result, RollingQueue, RoundPhase, RoundPlan, SamplingMode,
         StreamingSchedulerWrapper, TaskMode, VramPlan, VramTier, VramTierPlanner,
+        compute_chunk_sizes, compute_event_chunk_spans,
     },
     dit::{MMDoubleStreamBlock, MovieRollDit, TextCondition},
     pipeline::{
