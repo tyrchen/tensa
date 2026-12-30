@@ -9,6 +9,7 @@
 
 mod audio;
 mod audio_verify;
+mod batch_infer;
 mod chat;
 mod client;
 mod daemon_guard;
@@ -821,6 +822,9 @@ enum Command {
     /// Interactive or one-shot terminal chat backed by `tensa serve` (`/v1/chat/completions`),
     /// or direct local GPU inference when `--lm-model` is provided.
     Chat(Box<ChatArgs>),
+    /// High-concurrency resumable offline JSONL batch inference (PagedAttention + Continuous
+    /// Batching + Radix Prefix Cache, `clade:RFC-172`).
+    BatchInfer(Box<batch_infer::BatchInferArgs>),
     /// Run a trained truncated-depth Model Router to select the optimal candidate model.
     Route {
         /// Local HF base model directory or preset (`deepseek-r1-1.5b`, `qwen3-0.6b`).
@@ -1222,6 +1226,15 @@ async fn main() -> Result<()> {
                 })
                 .await
             }
+        }
+        Command::BatchInfer(args) => {
+            if !args.device.eq_ignore_ascii_case("cpu") {
+                let est = estimate_local_model_bytes(Some(&args.model), Some(&args.dtype), 2 * GIB);
+                guard_local_gpu_load("batch-infer", est, guard_policy).await?;
+            }
+            tokio::task::spawn_blocking(move || batch_infer::run_batch_infer(*args))
+                .await
+                .context("batch-infer worker panicked")?
         }
         Command::Route {
             model,
