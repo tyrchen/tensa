@@ -322,6 +322,14 @@ fn test_cli_train_full_parity_and_train_auto_flags_e2e() {
     );
     let full_stdout = String::from_utf8_lossy(&res_full.stdout);
     let full_stderr = String::from_utf8_lossy(&res_full.stderr);
+    // On headless Linux CI runners compiled with `--features cuda` but no physical NVIDIA GPU,
+    // `tensa train full` returns a clean NoDevice error after `train auto --dry-run` succeeds.
+    if !res_full.status.success()
+        && !cfg!(target_os = "macos")
+        && full_stderr.contains("failed to initialize default GPU backend")
+    {
+        return;
+    }
     assert!(
         res_full.status.success(),
         "train full failed:\nstdout={full_stdout}\nstderr={full_stderr}"
