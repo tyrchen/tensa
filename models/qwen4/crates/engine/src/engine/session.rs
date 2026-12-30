@@ -506,7 +506,7 @@ impl<B: Backend> StreamSession<B> {
             generated_ids: Vec::with_capacity(max_new_tokens.min(4096)),
             cached_generated_ids: Vec::with_capacity(max_new_tokens.min(4096)),
             ttft_secs: 0.0,
-            prefill_window_budget: 4,
+            prefill_window_budget: model.prefill_accelerator_solo_window_chunks(),
             loop_detector: DegenerateLoopDetector::new(),
             phase: StreamPhase::Prefill(Box::new(PrefillState {
                 prompt_i32,
@@ -591,7 +591,7 @@ impl<B: Backend> StreamSession<B> {
             generated_ids: Vec::with_capacity(max_new_tokens.min(4096)),
             cached_generated_ids: Vec::with_capacity(max_new_tokens.min(4096)),
             ttft_secs,
-            prefill_window_budget: 4,
+            prefill_window_budget: model.prefill_accelerator_solo_window_chunks(),
             loop_detector: DegenerateLoopDetector::new(),
             phase: StreamPhase::Finished,
         };

@@ -61,6 +61,11 @@ pub struct PrefetchedPleWindow {
     pub elems_per_token: usize,
 }
 
+/// Default cooperative solo prefill window budget (in 512-token chunks = 2,048 tokens) used when
+/// no external [`PrefillAccelerator`] overrides
+/// [`PrefillAccelerator::preferred_solo_window_chunks`].
+pub(crate) const DEFAULT_SOLO_PREFILL_WINDOW_CHUNKS: usize = 4;
+
 /// External prefill accelerator attached to a loaded [`Qwen4Model`].
 pub trait PrefillAccelerator<B: Backend>: Send + Sync + Debug {
     /// Human-readable accelerator identifier surfaced in logs and `runtime_metadata`.
@@ -81,7 +86,7 @@ pub trait PrefillAccelerator<B: Backend>: Send + Sync + Debug {
     /// can override this while still yielding at `1`-chunk granularity whenever concurrent
     /// sessions arrive.
     fn preferred_solo_window_chunks(&self) -> usize {
-        4
+        DEFAULT_SOLO_PREFILL_WINDOW_CHUNKS
     }
 
     /// Validates compatibility against the fully loaded [`Qwen4Model`] (e.g., layer layout,
@@ -866,6 +871,7 @@ pub(crate) fn finalize_pending_accelerator<B: Backend>(
     tracing::info!(
         accelerator = accel.name(),
         min_window_chunks = accel.min_window_chunks(),
+        preferred_solo_window_chunks = accel.preferred_solo_window_chunks().max(1),
         "attached external Qwen4 prefill accelerator"
     );
     Some(accel)
@@ -900,7 +906,8 @@ mod tests {
         }
 
         fn preferred_solo_window_chunks(&self) -> usize {
-            self.solo_chunks.unwrap_or(4)
+            self.solo_chunks
+                .unwrap_or(DEFAULT_SOLO_PREFILL_WINDOW_CHUNKS)
         }
 
         fn validate_model(&self, _ctx: &Qwen4PrefillContext<'_, DefaultBackend>) -> Result<()> {
