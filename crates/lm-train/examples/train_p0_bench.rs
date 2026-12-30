@@ -399,7 +399,6 @@ fn main() {
     {
         let cuda = Arc::new(tensa_cuda::CudaContext::with_ordinal(0).expect("cuda device 0"));
         run_bench(cuda, "cuda");
-        return;
     }
     #[cfg(all(not(feature = "cuda"), target_os = "macos"))]
     {
