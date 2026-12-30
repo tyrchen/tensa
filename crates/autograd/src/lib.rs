@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adaln;
+pub mod affine_scan;
 pub mod amp;
 pub mod anomaly;
 pub mod audio;
@@ -25,6 +26,7 @@ pub mod vq4d_qat;
 pub use adaln::{
     adaln_modulate, gate_residual_add, mish, rope_half_split_bshd, rope_interleaved_bshd, sdpa_bshd,
 };
+pub use affine_scan::affine_scan_1d;
 pub use amp::{autocast_compute_dtype, autocast_var, cached_autocast_tensor, clear_autocast_cache};
 pub use anomaly::{
     AnomalyDetectGuard, check_tensor_finite, detect_anomaly, is_anomaly_detection_enabled,

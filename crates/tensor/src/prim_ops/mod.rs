@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod adamw_foreach;
+mod affine_scan;
+mod cpu_affine_scan;
 mod cpu_ext;
 mod cpu_fused;
 mod cpu_kernels;
@@ -21,6 +23,7 @@ mod reduce;
 use std::sync::Arc;
 
 pub(crate) use adamw_foreach::{AdamWForeachEntry, AdamWForeachParams};
+pub(crate) use affine_scan::{AffineScan1dParams, AffineScanOps};
 pub use cpu_kernels::build_cpu_prim_library;
 pub(crate) use fused::{
     AdaLnParams, AdamWParams, CausalSoftmaxParams, FusedOps, GroupedConv1dParams, NormParams,
@@ -51,6 +54,7 @@ pub const TENSA_TENSOR_CUDA_BUNDLE: tensa_core::CudaSourceBundle = tensa_core::C
             "prim_ops_ext.cu",
             include_str!("../../cuda/prim_ops_ext.cu"),
         ),
+        ("affine_scan.cu", include_str!("../../cuda/affine_scan.cu")),
     ],
 };
 
@@ -233,6 +237,7 @@ pub struct PrimOps<B: Backend> {
     pub(crate) im2col_2d_f32: B::Kernel,
     pub(crate) col2im_2d_f32: B::Kernel,
     pub(crate) fused: FusedOps<B>,
+    pub(crate) affine_scan: AffineScanOps<B>,
     pub(crate) ext: ext::ExtPrimOps<B>,
 }
 
@@ -662,6 +667,22 @@ pub(crate) enum QueuedPrim<B: Backend> {
         bias: Arc<PooledBuffer<B>>,
         y: Arc<PooledBuffer<B>>,
         params: GroupedConv1dParams,
+    },
+    AffineScan1dFwd {
+        a: Arc<PooledBuffer<B>>,
+        u: Arc<PooledBuffer<B>>,
+        s: Arc<PooledBuffer<B>>,
+        dtype: DType,
+        params: AffineScan1dParams,
+    },
+    AffineScan1dBwd {
+        a: Arc<PooledBuffer<B>>,
+        s: Arc<PooledBuffer<B>>,
+        grad_s: Arc<PooledBuffer<B>>,
+        grad_a: Arc<PooledBuffer<B>>,
+        grad_u: Arc<PooledBuffer<B>>,
+        dtype: DType,
+        params: AffineScan1dParams,
     },
     Ext(ext::ExtQueuedPrim<B>),
 }

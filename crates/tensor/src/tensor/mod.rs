@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 mod adamw_foreach;
+mod affine_scan;
 mod creation;
 mod device;
 mod ext_ops;
