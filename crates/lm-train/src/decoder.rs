@@ -91,7 +91,7 @@ pub(crate) enum LayerAttnMode<'a, B: Backend> {
 /// `alpha = scale, beta = 1.0` (`clade:DES-574`), eliminating the intermediate `lora_delta` write
 /// and separate `add_scaled_bf16` pass. Falls back to `lora_delta + add_scaled_bf16` on Metal/CPU
 /// or unaligned/single-token shapes.
-fn encode_lora_proj_add<B: Backend>(
+pub(crate) fn encode_lora_proj_add<B: Backend>(
     model: &CausalLmModel<B>,
     batch: &mut B::Batch,
     x: B::View<'_>,

@@ -976,41 +976,15 @@ impl<B: Backend> CausalSampler<B> {
                 (&la.v, bufs.v.view()),
             ] {
                 if let Some(p) = proj {
-                    ops.bf16_gemm_nt(
+                    crate::decoder::encode_lora_proj_add(
+                        model,
                         batch,
                         bufs.x_norm.view(),
-                        p.a_bf16.view(),
-                        None,
-                        B::reborrow(dummy),
-                        la.lora_u.view(),
-                        g_sz,
-                        p.rank,
-                        p.in_dim,
-                        is_cuda,
-                    )?;
-                    batch.barrier()?;
-                    ops.bf16_gemm_nt(
-                        batch,
-                        la.lora_u.view(),
-                        p.b_bf16.view(),
-                        None,
-                        B::reborrow(dummy),
-                        la.lora_delta.view(),
-                        g_sz,
-                        p.out_dim,
-                        p.rank,
-                        is_cuda,
-                    )?;
-                    batch.barrier()?;
-                    ops.add_scaled_bf16(
-                        batch,
-                        B::reborrow(dst),
-                        la.lora_delta.view(),
+                        p,
                         dst,
-                        la.scale,
-                        g_sz * p.out_dim,
+                        la,
+                        g_sz,
                     )?;
-                    batch.barrier()?;
                 }
             }
         }
@@ -1137,41 +1111,15 @@ impl<B: Backend> CausalSampler<B> {
         if let Some(la) = lora
             && let Some(ref p) = la.o
         {
-            ops.bf16_gemm_nt(
+            crate::decoder::encode_lora_proj_add(
+                model,
                 batch,
                 bufs.attn_out.view(),
-                p.a_bf16.view(),
-                None,
-                B::reborrow(dummy),
-                la.lora_u.view(),
-                g_sz,
-                p.rank,
-                p.in_dim,
-                is_cuda,
-            )?;
-            batch.barrier()?;
-            ops.bf16_gemm_nt(
-                batch,
-                la.lora_u.view(),
-                p.b_bf16.view(),
-                None,
-                B::reborrow(dummy),
-                la.lora_delta.view(),
-                g_sz,
-                p.out_dim,
-                p.rank,
-                is_cuda,
-            )?;
-            batch.barrier()?;
-            ops.add_scaled_bf16(
-                batch,
+                p,
                 bufs.o_out.view(),
-                la.lora_delta.view(),
-                bufs.o_out.view(),
-                la.scale,
-                g_sz * d,
+                la,
+                g_sz,
             )?;
-            batch.barrier()?;
         }
         let o_post = if let Some(ref post_attn) = layer.post_attention_subnorm {
             ops.rmsnorm_bf16(

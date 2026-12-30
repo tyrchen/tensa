@@ -835,7 +835,7 @@ fn test_train_p0_e2e_cuda() {
 
     // Verify Whole-Step CUDA Graph captures once and hits across varying `seg_lens` in bucket 64.
     let cfg = synthetic_cfg(2, 4, 2, 16);
-    let model = Arc::new(build_synthetic_model(dev, cfg, 777));
+    let model = Arc::new(build_synthetic_model(Arc::clone(&dev), cfg, 777));
     let mut trainer = CausalLoraTrainer::new(
         model,
         CausalLoraConfig {
@@ -892,4 +892,42 @@ fn test_train_p0_e2e_cuda() {
             "expected >= 2 CUDA Graph replay hits across varying seg_lens in bucket 64, got {sg:?}"
         );
     }
+
+    // Regression: SM80+ CUDA shrinks `lora_delta` to `max(max_proj, 4096)` for 8-aligned rank>=8;
+    // batched rollout with G=8 and hidden=1024 (8*1024=8192 > 4096) must use fused cuBLASLt
+    // `encode_lora_proj_add` instead of overflowing `lora_delta`.
+    let cfg_big = synthetic_cfg(1, 16, 4, 64);
+    let model_big = Arc::new(build_synthetic_model(dev, cfg_big, 888));
+    let mut trainer_big = CausalLoraTrainer::new(
+        Arc::clone(&model_big),
+        CausalLoraConfig {
+            rank: 16,
+            alpha: 32.0,
+            checkpointing: CheckpointingMode::Full,
+            ..CausalLoraConfig::default()
+        },
+    )
+    .expect("lora big trainer");
+    let mut sampler_big =
+        CausalSampler::allocate(model_big.dev.as_ref(), &model_big.config, 32).expect("sampler");
+    let mut rng_big = SplitMix64::new(999);
+    let sp_big = SamplingParams {
+        max_new_tokens: 4,
+        temperature: 0.8,
+        top_k: 16,
+        top_p: 0.9,
+        stop_token_ids: vec![2],
+    };
+    let rollouts_big = sampler_big
+        .generate_rollout_group(
+            &mut trainer_big,
+            &[1, 5, 9, 13],
+            8,
+            &sp_big,
+            true,
+            &mut rng_big,
+        )
+        .expect("batched rollout with SM80 shrunk lora_delta must succeed");
+    assert_eq!(rollouts_big.len(), 8);
+    assert!(rollouts_big.iter().all(|r| !r.completion_ids.is_empty()));
 }
