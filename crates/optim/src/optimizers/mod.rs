@@ -482,7 +482,7 @@ pub fn clip_grad_norm<B: PrimBackend>(params: &[Parameter<B>], max_norm: f32) ->
         return Ok(0.0);
     };
     let dev = first.device().clone();
-    let ops = dev.backend().load_optim_fused_ops()?;
+    let ops = dev.optim_fused_ops()?;
     let stats = alloc_zero_raw_tensor(&dev, vec![2], DType::U32)?;
     let ctrl = alloc_zero_raw_tensor(&dev, vec![4], DType::U32)?;
 

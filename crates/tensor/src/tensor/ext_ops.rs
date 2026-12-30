@@ -31,6 +31,77 @@ impl<B: PrimBackend> Tensor<B> {
         self.scatter_nd_impl(dim, indices, src, true)
     }
 
+    /// Zero-sync N-D `scatter_add` into a fresh zero-initialized tensor of `shape` and `dtype`
+    /// along `dim` — exact single-allocation adjoint of [`Self::gather`] without an extra copy.
+    ///
+    /// # Errors
+    /// Propagates shape, dtype, or execution errors.
+    pub fn scatter_add_nd_zeros(
+        device: &super::Device<B>,
+        shape: impl Into<crate::layout::Shape>,
+        dtype: DType,
+        dim: i32,
+        indices: &Self,
+        src: &Self,
+    ) -> Result<Self> {
+        let shape = shape.into();
+        let ax = shape.normalize_dim(dim)?;
+        if indices.dtype() != DType::I32 {
+            return Err(TensorError::DType {
+                expected: "I32",
+                got: indices.dtype(),
+            });
+        }
+        if indices.dims() != src.dims() || indices.rank() != shape.rank() {
+            return Err(TensorError::Shape(format!(
+                "scatter_add_nd_zeros expects indices {:?} == src {:?} with rank {}",
+                indices.dims(),
+                src.dims(),
+                shape.rank()
+            )));
+        }
+        for d in 0..shape.rank() {
+            if d != ax && indices.dims()[d] != shape.dims()[d] {
+                return Err(TensorError::Shape(format!(
+                    "scatter_add_nd_zeros dim {d} mismatch: indices {} vs dst {}",
+                    indices.dims()[d],
+                    shape.dims()[d]
+                )));
+            }
+        }
+        let dst = Self::zeros(device, shape.clone(), DType::F32)?;
+        let src_c = if src.dtype() == DType::F32 {
+            src.contiguous()?
+        } else {
+            src.to_dtype(DType::F32)?.contiguous()?
+        };
+        let idx_c = indices.contiguous()?;
+        let outer: usize = shape.dims()[..ax].iter().product();
+        let dst_dim = shape.dims()[ax];
+        let idx_dim = indices.dims()[ax];
+        let inner: usize = shape.dims()[ax + 1..].iter().product();
+        device.enqueue(QueuedPrim::Ext(ExtQueuedPrim::ScatterNd {
+            src: Arc::clone(&src_c.storage),
+            indices: Arc::clone(&idx_c.storage),
+            dst: Arc::clone(&dst.storage),
+            params: ExtScatterNdParams {
+                outer: to_u32(outer, "scatter_nd outer")?,
+                dst_dim: to_u32(dst_dim, "scatter_nd dst_dim")?,
+                idx_dim: to_u32(idx_dim, "scatter_nd idx_dim")?,
+                inner: to_u32(inner, "scatter_nd inner")?,
+                accumulate: 1,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            },
+        }))?;
+        if dtype == DType::F32 {
+            Ok(dst)
+        } else {
+            dst.to_dtype(dtype)
+        }
+    }
+
     /// Zero-sync N-D `index_put` along `dim`: scatters `values` into `self` at `indices` (`I32`),
     /// either accumulating (`accumulate = true`) or overwriting (`accumulate = false`).
     ///

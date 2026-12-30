@@ -9,6 +9,7 @@ use std::{
 use tensa_core::{
     Backend, ByteSize, CommandList, DeviceKind, LiveResourceSnapshot, Placement, ResourceLifecycle,
 };
+use tensa_ops::SharedOptimFusedOps;
 
 use crate::{
     allocator::{AllocatorStats, CachingAllocator},
@@ -29,6 +30,7 @@ pub struct Device<B: Backend> {
     rng: Arc<Mutex<PhiloxState>>,
     queue: Arc<Mutex<Vec<QueuedPrim<B>>>>,
     flush_lock: Arc<Mutex<()>>,
+    optim_fused_ops: Arc<Mutex<Option<Arc<SharedOptimFusedOps<B>>>>>,
     use_batching: bool,
     pub(crate) placement: Placement,
 }
@@ -42,6 +44,7 @@ impl<B: Backend> Clone for Device<B> {
             rng: Arc::clone(&self.rng),
             queue: Arc::clone(&self.queue),
             flush_lock: Arc::clone(&self.flush_lock),
+            optim_fused_ops: Arc::clone(&self.optim_fused_ops),
             use_batching: self.use_batching,
             placement: self.placement,
         }
@@ -59,7 +62,8 @@ impl<B: Backend> fmt::Debug for Device<B> {
 }
 
 impl<B: PrimBackend> Device<B> {
-    /// Creates a [`Device`] bound to `backend` with a 512 MiB caching pool and seed `0`.
+    /// Creates a [`Device`] bound to `backend` with a backend-aware caching pool (`1 GiB` CPU,
+    /// `4 GiB` Metal, `8 GiB` CUDA; overridable via `TENSA_MAX_CACHE_MB`) and seed `0`.
     ///
     /// # Errors
     ///
@@ -80,9 +84,29 @@ impl<B: PrimBackend> Device<B> {
             rng: Arc::new(Mutex::new(PhiloxState::new(0))),
             queue: Arc::new(Mutex::new(Vec::with_capacity(MAX_QUEUED_GPU_OPS))),
             flush_lock: Arc::new(Mutex::new(())),
+            optim_fused_ops: Arc::new(Mutex::new(None)),
             use_batching,
             placement,
         })
+    }
+
+    /// Returns the cached [`SharedOptimFusedOps`] for this device, compiling and loading the
+    /// fused optimizer and gradient-clipping kernels at most once per [`Device`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates shader / kernel library loading errors.
+    pub fn optim_fused_ops(&self) -> Result<Arc<SharedOptimFusedOps<B>>> {
+        let mut guard = self
+            .optim_fused_ops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ops) = guard.as_ref() {
+            return Ok(Arc::clone(ops));
+        }
+        let loaded = Arc::new(self.backend.load_optim_fused_ops()?);
+        *guard = Some(Arc::clone(&loaded));
+        Ok(loaded)
     }
 
     /// Returns whether `self` and `other` share the same underlying lazy command queue.
@@ -257,6 +281,18 @@ impl<B: PrimBackend> Device<B> {
     #[must_use]
     pub fn allocator_stats(&self) -> AllocatorStats {
         self.allocator.stats()
+    }
+
+    /// Returns the current [`CachingAllocator`] idle free-list cap in bytes.
+    #[must_use]
+    pub fn max_cached_bytes(&self) -> usize {
+        self.allocator.max_cached_bytes()
+    }
+
+    /// Updates the [`CachingAllocator`] idle free-list cap in bytes, immediately evicting excess
+    /// idle buffers if the new cap is smaller than currently cached idle bytes.
+    pub fn set_max_cached_bytes(&self, max_cached_bytes: usize) {
+        self.allocator.set_max_cached_bytes(max_cached_bytes);
     }
 
     /// Releases all idle cached and event-tagged deferred device buffers back to the OS / driver.

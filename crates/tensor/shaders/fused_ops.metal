@@ -1272,6 +1272,31 @@ kernel void prim_rope_interleaved_bshd_f32(
     ((device float2*)y)[gid] = out;
 }
 
+kernel void prim_rope_half_split_bshd_f32(
+    device const float* x [[buffer(0)]],
+    device const float* cos_tbl [[buffer(1)]],
+    device const float* sin_tbl [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant RopeBshdParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total_pairs = ulong(p.batch) * ulong(p.seq) * ulong(p.heads) * ulong(p.half_dim);
+    if (ulong(gid) >= total_pairs) return;
+    uint k = gid % p.half_dim;
+    uint t = gid / p.half_dim;
+    uint s = (t / p.heads) % p.seq;
+    ulong cs_off = ulong(s) * ulong(p.half_dim) + ulong(k);
+    float c = cos_tbl[cs_off];
+    float sv = sin_tbl[cs_off] * p.sin_sign;
+    ulong head_base = ulong(t) * (ulong(p.half_dim) << 1);
+    ulong off0 = head_base + ulong(k);
+    ulong off1 = off0 + ulong(p.half_dim);
+    float x0 = x[off0];
+    float x1 = x[off1];
+    y[off0] = fma(-x1, sv, x0 * c);
+    y[off1] = fma(x0, sv, x1 * c);
+}
+
 /// Fused channel-last Grouped Conv1d (`[B, T, D]` with weight `[D, K, g_dim]` + `bias[D]` + optional
 /// fused Mish activation). Zero im2col allocation, vectorized float4 inner dot product.
 kernel void prim_grouped_conv1d_f32(

@@ -1140,27 +1140,30 @@ pub fn build_cpu_train_library() -> CpuLibrary {
     });
 
     b.register("cce_lse_update_bf16", |args| {
-        let p: CceTileParams = args.bytes_as(5)?;
+        let p: CceTileParams = args.bytes_as(6)?;
         let (rows, cv) = (p.rows as usize, p.chunk_v as usize);
         let z_tile = args.buffer_slice::<bf16>(0, rows * cv)?;
         let targets = args.buffer_slice::<u32>(1, rows)?;
         let row_max = args.buffer_mut_slice::<f32>(2, rows)?;
         let row_sum = args.buffer_mut_slice::<f32>(3, rows)?;
         let target_logit = args.buffer_mut_slice::<f32>(4, rows)?;
+        let row_logit_sum = args.buffer_mut_slice::<f32>(5, rows)?;
         let inv_t = 1.0_f32 / p.temperature;
 
         row_max
             .par_iter_mut()
             .zip(row_sum.par_iter_mut())
             .zip(target_logit.par_iter_mut())
+            .zip(row_logit_sum.par_iter_mut())
             .enumerate()
-            .for_each(|(r, ((rm, rs), tl))| {
+            .for_each(|(r, (((rm, rs), tl), rls))| {
                 let target = targets[r];
                 if target == CCE_IGNORE_INDEX {
                     if p.is_first != 0 {
                         *rm = 0.0;
                         *rs = 1.0;
                         *tl = 0.0;
+                        *rls = 0.0;
                     }
                     return;
                 }
@@ -1173,20 +1176,24 @@ pub fn build_cpu_train_library() -> CpuLibrary {
                     }
                 }
                 let mut tot_s = 0.0_f32;
+                let mut tot_logit = 0.0_f32;
                 for &z in row {
                     let s = apply_softcap(bf16_f32(z), p.softcap) * inv_t;
                     tot_s += (s - tm).exp();
+                    tot_logit += s;
                 }
                 if p.is_first != 0 {
                     *rm = tm;
                     *rs = tot_s;
                     *tl = 0.0;
+                    *rls = tot_logit;
                 } else {
                     let pm = *rm;
                     let ps = *rs;
                     let nm = pm.max(tm);
                     *rm = nm;
                     *rs = ps * (pm - nm).exp() + tot_s * (tm - nm).exp();
+                    *rls += tot_logit;
                 }
                 if target >= p.v_offset && target < p.v_offset + p.chunk_v {
                     let z_t = bf16_f32(row[(target - p.v_offset) as usize]);
@@ -1197,7 +1204,7 @@ pub fn build_cpu_train_library() -> CpuLibrary {
     });
 
     b.register("cce_loss_finalize_f32", |args| {
-        let p: CceTileParams = args.bytes_as(8)?;
+        let p: CceTileParams = args.bytes_as(9)?;
         let rows = p.rows as usize;
         let row_max = args.buffer_slice::<f32>(0, rows)?;
         let row_sum = args.buffer_slice::<f32>(1, rows)?;
@@ -1207,6 +1214,7 @@ pub fn build_cpu_train_library() -> CpuLibrary {
         let lse_out = args.buffer_mut_slice::<f32>(5, rows)?;
         let lp_out = args.buffer_mut_slice::<f32>(6, rows)?;
         let loss_out = args.buffer_mut_slice::<f32>(7, rows)?;
+        let row_logit_sum = args.buffer_slice::<f32>(8, rows)?;
 
         for r in 0..rows {
             if targets[r] == CCE_IGNORE_INDEX {
@@ -1221,6 +1229,11 @@ pub fn build_cpu_train_library() -> CpuLibrary {
                 lp_out[r] = lp;
                 let ce_loss = if p.mode == ReadoutLossMode::Linear as u32 {
                     rw * lp
+                } else if p.label_smoothing > 0.0 && p.total_vocab > 0 {
+                    let mean_s = row_logit_sum[r] / (p.total_vocab as f32);
+                    let lp_smooth =
+                        (1.0 - p.label_smoothing) * lp + p.label_smoothing * (mean_s - lse);
+                    rw * (-lp_smooth)
                 } else {
                     rw * (-lp)
                 };
@@ -1249,6 +1262,11 @@ pub fn build_cpu_train_library() -> CpuLibrary {
         } else {
             1.0_f32
         };
+        let eps = if p.mode == ReadoutLossMode::CrossEntropy as u32 {
+            p.label_smoothing
+        } else {
+            0.0_f32
+        };
 
         z_tile.par_chunks_mut(cv).enumerate().for_each(|(r, row)| {
             let target = targets[r];
@@ -1258,11 +1276,17 @@ pub fn build_cpu_train_library() -> CpuLibrary {
             }
             let lse_r = lse[r];
             let rw = row_weights[r];
-            let tgt_coeff = sign * rw * inv_t;
-            let prob_coeff = if p.log_z_scale != 0.0 {
-                tgt_coeff + 2.0 * p.log_z_scale * (lse_r - p.log_z_target) * inv_t
+            let base_coeff = sign * rw * inv_t;
+            let tgt_coeff = base_coeff * (1.0 - eps);
+            let smooth_term = if eps > 0.0 && p.total_vocab > 0 {
+                base_coeff * (eps / (p.total_vocab as f32))
             } else {
-                tgt_coeff
+                0.0_f32
+            };
+            let prob_coeff = if p.log_z_scale != 0.0 {
+                base_coeff + 2.0 * p.log_z_scale * (lse_r - p.log_z_target) * inv_t
+            } else {
+                base_coeff
             };
             for (j, cell) in row.iter_mut().enumerate() {
                 let z_raw = bf16_f32(*cell);
@@ -1273,7 +1297,8 @@ pub fn build_cpu_train_library() -> CpuLibrary {
                 } else {
                     0.0_f32
                 };
-                let d_z = (prob_coeff * prob - tgt_coeff * ind) * softcap_deriv(z_raw, p.softcap);
+                let d_z = (prob_coeff * prob - tgt_coeff * ind - smooth_term)
+                    * softcap_deriv(z_raw, p.softcap);
                 *cell = bf16::from_f32(d_z);
             }
         });

@@ -10,7 +10,10 @@ pub mod prim_ops;
 pub mod rng;
 pub mod tensor;
 
-pub use allocator::{AllocatorStats, CachingAllocator, PooledBuffer, size_class_bytes};
+pub use allocator::{
+    AllocatorStats, CachingAllocator, MAX_CACHE_MB_ENV, PooledBuffer, default_max_cached_bytes,
+    size_class_bytes,
+};
 pub use error::{Result, TensorError};
 pub use layout::{Layout, MAX_RANK, Shape};
 pub use prim_ops::{

@@ -623,6 +623,13 @@ pub(crate) enum QueuedPrim<B: Backend> {
         y: Arc<PooledBuffer<B>>,
         params: RopeBshdParams,
     },
+    RopeHalfSplitBshd {
+        x: Arc<PooledBuffer<B>>,
+        cos: Arc<PooledBuffer<B>>,
+        sin: Arc<PooledBuffer<B>>,
+        y: Arc<PooledBuffer<B>>,
+        params: RopeBshdParams,
+    },
     BmmNtBiasBf16 {
         a: Arc<PooledBuffer<B>>,
         b: Arc<PooledBuffer<B>>,

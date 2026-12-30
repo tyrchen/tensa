@@ -22,7 +22,9 @@ pub mod seq_loss;
 pub mod variable;
 pub mod vq4d_qat;
 
-pub use adaln::{adaln_modulate, gate_residual_add, mish, rope_interleaved_bshd, sdpa_bshd};
+pub use adaln::{
+    adaln_modulate, gate_residual_add, mish, rope_half_split_bshd, rope_interleaved_bshd, sdpa_bshd,
+};
 pub use amp::{autocast_compute_dtype, autocast_var, cached_autocast_tensor, clear_autocast_cache};
 pub use anomaly::{
     AnomalyDetectGuard, check_tensor_finite, detect_anomaly, is_anomaly_detection_enabled,
@@ -38,8 +40,8 @@ pub use conv_pool::{
     conv_transpose2d, conv1d, conv1d_gelu_btc, conv2d, conv3d, grid_sample_2d, max_pool2d,
 };
 pub use custom::{
-    CustomFunction, FunctionCtx, FusedAppleCceFn, FusedCausalSdpaFn, FusedRmsNormFn, FusedSwiGluFn,
-    apply_custom,
+    CustomFunction, FunctionCtx, FusedAppleCceFn, FusedAppleCceOptions, FusedCausalSdpaFn,
+    FusedRmsNormFn, FusedSwiGluFn, apply_custom,
 };
 pub use error::{AutogradError, Result};
 pub use families::{

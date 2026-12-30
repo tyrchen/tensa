@@ -8,12 +8,46 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use tensa_core::{ARENA_ALIGN, Backend, BackendError, DeviceBuffer, Placement};
+use tensa_core::{ARENA_ALIGN, Backend, BackendError, DeviceBuffer, DeviceKind, Placement};
 
 use crate::error::Result;
 
-/// Default maximum cached idle bytes retained in free lists (`1 GiB`).
-const DEFAULT_MAX_CACHED_BYTES: usize = 1024 * 1024 * 1024;
+/// Environment variable overriding the default [`CachingAllocator`] idle free-list cap in MiB
+/// (e.g. `TENSA_MAX_CACHE_MB=4096`; `0` disables idle caching).
+pub const MAX_CACHE_MB_ENV: &str = "TENSA_MAX_CACHE_MB";
+
+/// Default maximum cached idle bytes on CPU (`1 GiB`).
+const DEFAULT_CPU_MAX_CACHED_BYTES: usize = 1024 * 1024 * 1024;
+/// Default maximum cached idle bytes on Apple Metal (`4 GiB`).
+const DEFAULT_METAL_MAX_CACHED_BYTES: usize = 4 * 1024 * 1024 * 1024;
+/// Default maximum cached idle bytes on NVIDIA CUDA (`8 GiB`).
+const DEFAULT_CUDA_MAX_CACHED_BYTES: usize = 8 * 1024 * 1024 * 1024;
+
+/// Returns the default idle cache cap in bytes for backend `kind` (`1 GiB` CPU, `4 GiB` Metal,
+/// `8 GiB` CUDA).
+#[must_use]
+pub const fn default_max_cached_bytes(kind: DeviceKind) -> usize {
+    match kind {
+        DeviceKind::Cpu => DEFAULT_CPU_MAX_CACHED_BYTES,
+        DeviceKind::Metal => DEFAULT_METAL_MAX_CACHED_BYTES,
+        DeviceKind::Cuda => DEFAULT_CUDA_MAX_CACHED_BYTES,
+    }
+}
+
+/// Resolves the effective idle cache cap in bytes for `kind`, honoring an optional
+/// `TENSA_MAX_CACHE_MB` override string when valid.
+#[must_use]
+fn resolve_max_cached_bytes(kind: DeviceKind, env_override: Option<&str>) -> usize {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && let Ok(mb) = trimmed.parse::<usize>()
+        {
+            return mb.saturating_mul(1024 * 1024);
+        }
+    }
+    default_max_cached_bytes(kind)
+}
 
 /// Live allocation & cache hit telemetry for [`CachingAllocator`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -125,10 +159,13 @@ impl<B: Backend> fmt::Debug for CachingAllocator<B> {
 }
 
 impl<B: Backend> CachingAllocator<B> {
-    /// Creates a caching allocator backed by `backend` with a 512 MiB idle cache cap.
+    /// Creates a caching allocator backed by `backend` with a backend-aware idle cache cap
+    /// (`1 GiB` CPU, `4 GiB` Metal, `8 GiB` CUDA), overridable via `TENSA_MAX_CACHE_MB`.
     #[must_use]
     pub fn new(backend: Arc<B>) -> Self {
-        Self::with_max_cached_bytes(backend, DEFAULT_MAX_CACHED_BYTES)
+        let env_val = std::env::var(MAX_CACHE_MB_ENV).ok();
+        let cap = resolve_max_cached_bytes(backend.caps().kind, env_val.as_deref());
+        Self::with_max_cached_bytes(backend, cap)
     }
 
     /// Creates a caching allocator with a custom idle free-list cap in bytes.
@@ -146,6 +183,54 @@ impl<B: Backend> CachingAllocator<B> {
                 max_live_bytes: 0,
             })),
         }
+    }
+
+    /// Returns the current idle free-list cache cap in bytes.
+    #[must_use]
+    pub fn max_cached_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .max_cached_bytes
+    }
+
+    /// Updates the idle free-list cache cap in bytes.
+    ///
+    /// If the new cap is smaller than currently retained `cached_bytes`, excess idle buffers are
+    /// immediately evicted (largest size-class buckets first) until `cached_bytes <=
+    /// max_cached_bytes`.
+    pub fn set_max_cached_bytes(&self, max_cached_bytes: usize) {
+        self.backend.with_autoreleasepool(|| {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.max_cached_bytes = max_cached_bytes;
+            if guard.stats.cached_bytes <= max_cached_bytes {
+                return;
+            }
+            let mut empty_keys = Vec::new();
+            let mut cached = guard.stats.cached_bytes;
+            for (&key, list) in guard.free.iter_mut().rev() {
+                while cached > max_cached_bytes {
+                    if list.pop().is_some() {
+                        cached = cached.saturating_sub(key.bucket_bytes);
+                    } else {
+                        break;
+                    }
+                }
+                if list.is_empty() {
+                    empty_keys.push(key);
+                }
+                if cached <= max_cached_bytes {
+                    break;
+                }
+            }
+            for key in empty_keys {
+                guard.free.remove(&key);
+            }
+            guard.stats.cached_bytes = cached;
+        });
     }
 
     /// Sets an optional hard cap on live allocated device bytes (`0` = unlimited).
@@ -581,5 +666,105 @@ impl<B: Backend> Drop for PooledBuffer<B> {
                     guard.stats.cached_bytes.saturating_add(self.bucket_bytes);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tensa_core::{DeviceKind, Placement};
+    use tensa_cpu::CpuContext;
+
+    use super::*;
+    use crate::Device;
+
+    #[test]
+    fn test_should_select_backend_aware_default_cache_caps() {
+        assert_eq!(
+            default_max_cached_bytes(DeviceKind::Cpu),
+            1024 * 1024 * 1024
+        );
+        assert_eq!(
+            default_max_cached_bytes(DeviceKind::Metal),
+            4 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            default_max_cached_bytes(DeviceKind::Cuda),
+            8 * 1024 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn test_should_parse_tensa_max_cache_mb_override_and_fallback_on_invalid() {
+        let mib = 1024 * 1024;
+        assert_eq!(
+            resolve_max_cached_bytes(DeviceKind::Metal, Some("2048")),
+            2048 * mib
+        );
+        assert_eq!(
+            resolve_max_cached_bytes(DeviceKind::Cuda, Some("  512  ")),
+            512 * mib
+        );
+        assert_eq!(resolve_max_cached_bytes(DeviceKind::Cpu, Some("0")), 0);
+        // Invalid, negative, or empty values fall back cleanly to backend default.
+        assert_eq!(
+            resolve_max_cached_bytes(DeviceKind::Metal, Some("not-a-number")),
+            default_max_cached_bytes(DeviceKind::Metal)
+        );
+        assert_eq!(
+            resolve_max_cached_bytes(DeviceKind::Cuda, Some("-128")),
+            default_max_cached_bytes(DeviceKind::Cuda)
+        );
+        assert_eq!(
+            resolve_max_cached_bytes(DeviceKind::Cpu, Some("   ")),
+            default_max_cached_bytes(DeviceKind::Cpu)
+        );
+        assert_eq!(
+            resolve_max_cached_bytes(DeviceKind::Metal, None),
+            default_max_cached_bytes(DeviceKind::Metal)
+        );
+    }
+
+    #[test]
+    fn test_should_retain_or_evict_cache_when_max_cached_bytes_changes() -> Result<()> {
+        let dev = Device::new(Arc::new(CpuContext::new()))?;
+        let bucket = size_class_bytes(64 * 1024);
+
+        // Cap at 1 bucket: second dropped buffer is evicted instead of cached.
+        dev.set_max_cached_bytes(bucket);
+        assert_eq!(dev.max_cached_bytes(), bucket);
+        let b1 = dev.allocator().alloc(64 * 1024, Placement::Host)?;
+        let b2 = dev.allocator().alloc(64 * 1024, Placement::Host)?;
+        drop(b1);
+        drop(b2);
+        let s1 = dev.allocator_stats();
+        assert_eq!(s1.live_bytes, 0);
+        assert_eq!(s1.cached_bytes, bucket);
+
+        // Raise cap to 4 buckets: both buffers are retained and subsequent allocs hit cache.
+        dev.set_max_cached_bytes(bucket * 4);
+        assert_eq!(dev.max_cached_bytes(), bucket * 4);
+        let c1 = dev.allocator().alloc(64 * 1024, Placement::Host)?;
+        let c2 = dev.allocator().alloc(64 * 1024, Placement::Host)?;
+        let hits_before = dev.allocator_stats().cache_hits;
+        drop(c1);
+        drop(c2);
+        assert_eq!(dev.allocator_stats().cached_bytes, bucket * 2);
+
+        let d1 = dev.allocator().alloc(64 * 1024, Placement::Host)?;
+        let d2 = dev.allocator().alloc(64 * 1024, Placement::Host)?;
+        assert_eq!(dev.allocator_stats().cache_hits, hits_before + 2);
+        drop(d1);
+        drop(d2);
+        assert_eq!(dev.allocator_stats().cached_bytes, bucket * 2);
+
+        // Lower cap below cached_bytes: excess idle buffers are evicted immediately.
+        dev.set_max_cached_bytes(bucket);
+        assert_eq!(dev.allocator_stats().cached_bytes, bucket);
+        dev.set_max_cached_bytes(0);
+        assert_eq!(dev.allocator_stats().cached_bytes, 0);
+        assert_eq!(dev.allocator_stats().live_bytes, 0);
+        Ok(())
     }
 }

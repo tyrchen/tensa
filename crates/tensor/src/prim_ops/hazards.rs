@@ -355,7 +355,8 @@ impl<B: Backend> QueuedPrim<B> {
                 on_read(id(mod_all));
                 on_write(id(y));
             }
-            Self::RopeInterleavedBshd { x, cos, sin, y, .. } => {
+            Self::RopeInterleavedBshd { x, cos, sin, y, .. }
+            | Self::RopeHalfSplitBshd { x, cos, sin, y, .. } => {
                 on_read(id(x));
                 on_read(id(cos));
                 on_read(id(sin));
@@ -599,7 +600,8 @@ impl<B: Backend> QueuedPrim<B> {
             } => hit(q) + hit(k) + hit(v) + hit(d_o) + hit(lse) + hit(delta) + hit(dk) + hit(dv),
             Self::SoftmaxBwd { dp, probs, ds, .. } => hit(dp) + hit(probs) + hit(ds),
             Self::AdaLnModFwd { x, mod_all, y, .. } => hit(x) + hit(mod_all) + hit(y),
-            Self::RopeInterleavedBshd { x, cos, sin, y, .. } => {
+            Self::RopeInterleavedBshd { x, cos, sin, y, .. }
+            | Self::RopeHalfSplitBshd { x, cos, sin, y, .. } => {
                 hit(x) + hit(cos) + hit(sin) + hit(y)
             }
             Self::GroupedConv1d { x, w, bias, y, .. }

@@ -24,19 +24,21 @@ fn ensure_f32_contiguous<B: PrimBackend>(t: &Tensor<B>) -> Result<Tensor<B>> {
 }
 
 impl<B: PrimBackend> Tensor<B> {
-    /// Fused zero-transpose Interleaved Rotary Position Embedding operating directly on
-    /// `[B, S, H, D]` layout (`cos/sin: [S, D/2]`), rotating consecutive pairs `(x[2k], x[2k+1])`
-    /// in a single Metal/CUDA/CPU kernel (`backward = true` applies the exact inverse rotation).
-    /// `F16`/`BF16` inputs are upcast to `F32` before dispatch; non-floating dtypes are rejected.
-    ///
-    /// # Errors
-    /// Returns [`TensorError::Shape`] if `self` is not 4D with even last dim or `cos/sin` shapes
-    /// disagree, or [`TensorError::DType`] if any operand has a non-floating dtype.
-    pub fn rope_interleaved_bshd(&self, cos: &Self, sin: &Self, backward: bool) -> Result<Self> {
+    fn rope_bshd_impl(
+        &self,
+        cos: &Self,
+        sin: &Self,
+        backward: bool,
+        half_split: bool,
+    ) -> Result<Self> {
+        let op_name = if half_split {
+            "rope_half_split_bshd"
+        } else {
+            "rope_interleaved_bshd"
+        };
         if self.rank() != 4 || cos.rank() != 2 || sin.rank() != 2 {
             return Err(TensorError::Shape(format!(
-                "rope_interleaved_bshd expects x [B,S,H,D] and cos/sin [S,D/2], got x={:?}, \
-                 cos={:?}, sin={:?}",
+                "{op_name} expects x [B,S,H,D] and cos/sin [S,D/2], got x={:?}, cos={:?}, sin={:?}",
                 self.dims(),
                 cos.dims(),
                 sin.dims()
@@ -50,7 +52,7 @@ impl<B: PrimBackend> Tensor<B> {
         );
         if !d.is_multiple_of(2) || cos.dims() != [s, d / 2] || sin.dims() != [s, d / 2] {
             return Err(TensorError::Shape(format!(
-                "rope_interleaved_bshd incompatible dims x={:?}, cos={:?}, sin={:?}",
+                "{op_name} incompatible dims x={:?}, cos={:?}, sin={:?}",
                 self.dims(),
                 cos.dims(),
                 sin.dims()
@@ -70,14 +72,50 @@ impl<B: PrimBackend> Tensor<B> {
             _pad1: 0,
             _pad2: 0,
         };
-        self.device.enqueue(QueuedPrim::RopeInterleavedBshd {
-            x: Arc::clone(&x_c.storage),
-            cos: Arc::clone(&cos_c.storage),
-            sin: Arc::clone(&sin_c.storage),
-            y: Arc::clone(&y.storage),
-            params,
-        })?;
+        let queued = if half_split {
+            QueuedPrim::RopeHalfSplitBshd {
+                x: Arc::clone(&x_c.storage),
+                cos: Arc::clone(&cos_c.storage),
+                sin: Arc::clone(&sin_c.storage),
+                y: Arc::clone(&y.storage),
+                params,
+            }
+        } else {
+            QueuedPrim::RopeInterleavedBshd {
+                x: Arc::clone(&x_c.storage),
+                cos: Arc::clone(&cos_c.storage),
+                sin: Arc::clone(&sin_c.storage),
+                y: Arc::clone(&y.storage),
+                params,
+            }
+        };
+        self.device.enqueue(queued)?;
         Ok(y)
+    }
+
+    /// Fused zero-transpose Interleaved Rotary Position Embedding operating directly on
+    /// `[B, S, H, D]` layout (`cos/sin: [S, D/2]`), rotating consecutive pairs `(x[2k], x[2k+1])`
+    /// in a single Metal/CUDA/CPU kernel (`backward = true` applies the exact inverse rotation).
+    /// `F16`/`BF16` inputs are upcast to `F32` before dispatch; non-floating dtypes are rejected.
+    ///
+    /// # Errors
+    /// Returns [`TensorError::Shape`] if `self` is not 4D with even last dim or `cos/sin` shapes
+    /// disagree, or [`TensorError::DType`] if any operand has a non-floating dtype.
+    pub fn rope_interleaved_bshd(&self, cos: &Self, sin: &Self, backward: bool) -> Result<Self> {
+        self.rope_bshd_impl(cos, sin, backward, false)
+    }
+
+    /// Fused zero-transpose Half-Split (NeoX) Rotary Position Embedding operating directly on
+    /// `[B, S, H, D]` layout (`cos/sin: [S, D/2]`), rotating paired halves
+    /// `(x[k], x[k + D/2])` in a single Metal/CUDA/CPU kernel (`backward = true` applies the
+    /// exact inverse rotation with negated `sin`).
+    /// `F16`/`BF16` inputs are upcast to `F32` before dispatch; non-floating dtypes are rejected.
+    ///
+    /// # Errors
+    /// Returns [`TensorError::Shape`] if `self` is not 4D with even last dim or `cos/sin` shapes
+    /// disagree, or [`TensorError::DType`] if any operand has a non-floating dtype.
+    pub fn rope_half_split_bshd(&self, cos: &Self, sin: &Self, backward: bool) -> Result<Self> {
+        self.rope_bshd_impl(cos, sin, backward, true)
     }
 
     /// Fused channel-last Grouped 1D Convolution (`x: [B, T, D]`, `weight_dkg: [D, K, D/groups]`,
