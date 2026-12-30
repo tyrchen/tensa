@@ -58,6 +58,9 @@ pub struct PredefinedTypes {
     pub tp_key_error: py_Type,
     pub tp_timeout_error: py_Type,
     pub tp_zero_division_error: py_Type,
+    pub tp_memory_error: py_Type,
+    pub tp_permission_error: py_Type,
+    pub tp_keyboard_interrupt: py_Type,
 }
 
 unsafe extern "C" {
@@ -161,8 +164,17 @@ unsafe extern "C" {
         print_fn: unsafe extern "C" fn(*const c_char),
         flush_fn: unsafe extern "C" fn(),
     );
+    pub fn pkpy_set_import_callback(
+        import_fn: Option<unsafe extern "C" fn(*const c_char, *mut c_int) -> *mut c_char>,
+    );
+    pub fn pkpy_py_malloc(size: usize) -> *mut c_void;
     pub fn pkpy_get_global_by_str(name: *const c_char) -> py_Ref;
+    pub fn pkpy_get_dict_by_str(target: py_Ref, name: *const c_char) -> py_Ref;
     pub fn pkpy_peek0() -> py_Ref;
+    pub fn pkpy_match_exc_kind() -> c_int;
+    pub fn pkpy_request_interrupt();
+    pub fn pkpy_clear_interrupt();
+    pub fn pkpy_is_interrupted() -> bool;
     pub fn pkpy_lockdown_sandbox();
     pub fn pkpy_dict_iter(
         dict_ref: py_Ref,

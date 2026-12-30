@@ -5,6 +5,8 @@
 //! crates (including `tensa-script` and `tensa-lm-train`) keep `#![forbid(unsafe_code)]`.
 
 mod ffi;
+#[cfg(test)]
+mod tests;
 mod value;
 
 use std::{
@@ -19,7 +21,7 @@ use std::{
 
 use thiserror::Error;
 pub use value::{PyArg, PyCallbackError, PyExcKind, PyReturn, PySlice, PyVal};
-use value::{ud_cell_dtor, write_return_value};
+use value::{invoke_py_ref_with, ud_cell_dtor, write_return_value};
 
 /// Maximum concurrent PocketPy VM slots supported by PocketPy v2.
 pub const MAX_VM_SLOTS: usize = 16;
@@ -70,10 +72,17 @@ pub type NativeCallback =
 /// Print sink callback invoked whenever Python calls `print(...)`.
 pub type PrintCallback = Box<dyn FnMut(&str)>;
 
+/// Sandboxed source-loader callback invoked when Python executes `import <module>`.
+///
+/// Receives the relative module path requested by PocketPy (e.g. `"utils.py"` or
+/// `"pkg/__init__.py"`) and returns `Some(utf8_source)` if authorized, or `None` to decline.
+pub type ImportCallback = Box<dyn Fn(&str) -> Option<String>>;
+
 struct VmHostState {
     types: ffi::PredefinedTypes,
     handlers: RefCell<Vec<NativeCallback>>,
     print_cb: RefCell<Option<PrintCallback>>,
+    import_cb: RefCell<Option<ImportCallback>>,
     captured_stdout: RefCell<String>,
 }
 
@@ -157,6 +166,7 @@ impl PyVm {
             types,
             handlers: RefCell::new(Vec::new()),
             print_cb: RefCell::new(None),
+            import_cb: RefCell::new(None),
             captured_stdout: RefCell::new(String::new()),
         }));
 
@@ -192,6 +202,46 @@ impl PyVm {
         // SAFETY: `self.host_state` is valid for the lifetime of `self`.
         let state = unsafe { &*self.host_state };
         *state.print_cb.borrow_mut() = Some(Box::new(cb));
+    }
+
+    /// Installs a sandboxed `import` source-loader callback for this VM.
+    ///
+    /// By default (`pkpy_lockdown_sandbox`), filesystem imports are completely disabled. Only
+    /// `.py` UTF-8 source files are ever forwarded to `cb`; `.pyc` bytecode paths are rejected.
+    pub fn set_import_callback(&self, cb: impl Fn(&str) -> Option<String> + 'static) {
+        self.activate();
+        // SAFETY: `self.host_state` is valid for the lifetime of `self`.
+        let state = unsafe { &*self.host_state };
+        *state.import_cb.borrow_mut() = Some(Box::new(cb));
+        // SAFETY: VM is active; `vm_import_trampoline` reads `host_state.import_cb`.
+        unsafe {
+            ffi::pkpy_set_import_callback(Some(vm_import_trampoline));
+        }
+    }
+
+    /// Requests cooperative interruption (`KeyboardInterrupt`) across active PocketPy VMs.
+    ///
+    /// Safe to call from another thread or an async `SIGINT` (`Ctrl-C`) handler.
+    pub fn request_interrupt() {
+        // SAFETY: atomic store.
+        unsafe {
+            ffi::pkpy_request_interrupt();
+        }
+    }
+
+    /// Clears any pending cooperative interrupt flag before starting a new script run.
+    pub fn clear_interrupt() {
+        // SAFETY: atomic store.
+        unsafe {
+            ffi::pkpy_clear_interrupt();
+        }
+    }
+
+    /// Returns `true` if a cooperative interrupt has been requested.
+    #[must_use]
+    pub fn is_interrupted() -> bool {
+        // SAFETY: atomic load.
+        unsafe { ffi::pkpy_is_interrupted() }
     }
 
     /// Returns all stdout captured so far in this VM.
@@ -416,11 +466,10 @@ impl PyVm {
         }
         // SAFETY: VM is active.
         let ok = unsafe { ffi::py_eval(c_expr.as_ptr(), ptr::null_mut()) };
-        if self.timeout_ms > 0 {
-            // SAFETY: balances `py_watchdog_begin`.
-            unsafe {
-                ffi::py_watchdog_end();
-            }
+        // SAFETY: always disarm watchdog (even when `timeout_ms == 0` because OOM/interrupt
+        // may have armed `py_watchdog_begin(0)` mid-execution).
+        unsafe {
+            ffi::py_watchdog_end();
         }
         if !ok {
             return Err(self.take_exception(p0));
@@ -484,11 +533,9 @@ impl PyVm {
         }
         // SAFETY: `arg_refs` live contiguously on PocketPy's value stack until popped below.
         let ok = unsafe { ffi::py_call(fn_ref, arg_refs.len() as c_int, argv_ptr) };
-        if self.timeout_ms > 0 {
-            // SAFETY: balances `py_watchdog_begin`.
-            unsafe {
-                ffi::py_watchdog_end();
-            }
+        // SAFETY: always disarm watchdog unconditionally.
+        unsafe {
+            ffi::py_watchdog_end();
         }
 
         if !ok {
@@ -546,11 +593,9 @@ impl PyVm {
             )
         };
 
-        if self.timeout_ms > 0 {
-            // SAFETY: balances `py_watchdog_begin`.
-            unsafe {
-                ffi::py_watchdog_end();
-            }
+        // SAFETY: always disarm watchdog unconditionally.
+        unsafe {
+            ffi::py_watchdog_end();
         }
 
         if !ok {
@@ -578,16 +623,92 @@ impl PyVm {
                 s
             };
             ffi::py_clearexc(unwind_to);
-            if was_oom {
+            if ffi::pkpy_is_interrupted() {
+                PySysError::PythonException("KeyboardInterrupt: interrupted by signal".to_owned())
+            } else if was_oom {
                 PySysError::PythonException(format!(
                     "MemoryError: script exceeded heap budget of {} bytes",
                     self.max_heap_bytes
                 ))
             } else {
-                PySysError::PythonException(text)
+                PySysError::PythonException(enrich_dialect_hint(text))
             }
         }
     }
+}
+
+/// Re-entrantly invokes a function stored on module `module_name` (e.g. `"tensa"`) on the
+/// currently active VM thread.
+///
+/// Intended for same-thread reverse-mode callbacks (such as activation checkpointing during
+/// `loss.backward()`), requiring no non-`Send` module pointers in caller closures.
+///
+/// # Errors
+/// Returns [`PyCallbackError`] if no VM is active on this thread, the module or attribute is
+/// missing, or the Python callable raises an exception.
+pub fn call_active_module_fn<R>(
+    module_name: &str,
+    func_name: &str,
+    args: Vec<PyReturn>,
+    extract: impl FnOnce(&PyArg<'_>) -> std::result::Result<R, PyCallbackError>,
+) -> std::result::Result<R, PyCallbackError> {
+    // SAFETY: inspects the thread-local active VM context.
+    let ctx = unsafe { ffi::py_getvmctx() };
+    if ctx.is_null() {
+        return Err(PyCallbackError::runtime_error(
+            "no active PocketPy VM on this thread",
+        ));
+    }
+    // SAFETY: valid while the active `PyVm` is alive on this thread.
+    let types = unsafe { (&*ctx.cast::<VmHostState>()).types };
+    let c_mod = CString::new(module_name)
+        .map_err(|_| PyCallbackError::value_error("module name contains interior NUL"))?;
+    let c_name = CString::new(func_name)
+        .map_err(|_| PyCallbackError::value_error("function name contains interior NUL"))?;
+    // SAFETY: VM is active on this thread.
+    let mod_ref = unsafe { ffi::py_getmodule(c_mod.as_ptr()) };
+    if mod_ref.is_null() {
+        return Err(PyCallbackError::runtime_error(format!(
+            "module `{module_name}` not found on active VM"
+        )));
+    }
+    // SAFETY: `mod_ref` is a registered module handle on the active VM.
+    let fn_ref = unsafe { ffi::pkpy_get_dict_by_str(mod_ref, c_name.as_ptr()) };
+    if fn_ref.is_null() {
+        return Err(PyCallbackError::runtime_error(format!(
+            "module function `{module_name}.{func_name}` not found"
+        )));
+    }
+    // SAFETY: `fn_ref` is live in the active VM module dict.
+    unsafe { invoke_py_ref_with(fn_ref, types, args, extract) }
+}
+
+fn enrich_dialect_hint(mut msg: String) -> String {
+    if !msg.contains("SyntaxError") {
+        return msg;
+    }
+    if msg.contains("finally") {
+        msg.push_str(
+            "\nHint: PocketPy v2 does not support `finally:`; use `try/except` or a `with` \
+             context manager instead.",
+        );
+    } else if msg.contains("nonlocal") {
+        msg.push_str(
+            "\nHint: PocketPy v2 does not support `nonlocal`; capture mutable state in a 1-item \
+             list or small class attribute.",
+        );
+    } else if msg.contains("@fstr-begin") {
+        msg.push_str(
+            "\nHint: PocketPy v2 does not concatenate adjacent f-strings; combine them into a \
+             single f-string or join with `+`.",
+        );
+    } else if msg.contains("async ") || msg.contains("await ") {
+        msg.push_str(
+            "\nHint: PocketPy v2 is synchronous and does not support `async`/`await`; tensa \
+             executes GPU work asynchronously underneath regular calls.",
+        );
+    }
+    msg
 }
 
 impl Drop for PyVm {
@@ -645,8 +766,67 @@ unsafe extern "C" fn vm_print_trampoline(s: *const c_char) {
 
 unsafe extern "C" fn vm_flush_trampoline() {}
 
+unsafe extern "C" fn vm_import_trampoline(
+    path: *const c_char,
+    data_size: *mut c_int,
+) -> *mut c_char {
+    if path.is_null() {
+        return ptr::null_mut();
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `py_getvmctx()` points to `VmHostState` for the active VM.
+        let ctx = unsafe { ffi::py_getvmctx() };
+        if ctx.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: valid for the lifetime of `PyVm`.
+        let state = unsafe { &*ctx.cast::<VmHostState>() };
+        // SAFETY: PocketPy passes a NUL-terminated path string.
+        let Ok(rel_path) = unsafe { CStr::from_ptr(path) }.to_str() else {
+            return ptr::null_mut();
+        };
+        // Reject compiled bytecode imports (`.pyc`); only source `.py` files are permitted.
+        if !rel_path.ends_with(".py") {
+            return ptr::null_mut();
+        }
+        let cb_guard = state.import_cb.borrow();
+        let Some(cb) = cb_guard.as_ref() else {
+            return ptr::null_mut();
+        };
+        let Some(source) = cb(rel_path) else {
+            return ptr::null_mut();
+        };
+        let bytes = source.as_bytes();
+        if bytes.contains(&0) {
+            return ptr::null_mut();
+        }
+        let Ok(len_i32) = c_int::try_from(bytes.len()) else {
+            return ptr::null_mut();
+        };
+        // SAFETY: PocketPy frees the returned buffer via `py_free()`.
+        let buf = unsafe { ffi::pkpy_py_malloc(bytes.len() + 1) }.cast::<u8>();
+        if buf.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: `buf` has `bytes.len() + 1` writable bytes.
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+            *buf.add(bytes.len()) = 0;
+            if !data_size.is_null() {
+                *data_size = len_i32;
+            }
+        }
+        buf.cast::<c_char>()
+    }));
+    result.unwrap_or(ptr::null_mut())
+}
+
 unsafe extern "C" fn handler_trampoline(argc: c_int, argv: *mut ffi::PyTValue) -> bool {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: atomic flag check.
+        if unsafe { ffi::pkpy_is_interrupted() } {
+            return Err(PyCallbackError::keyboard_interrupt("interrupted by signal"));
+        }
         // SAFETY: `py_getvmctx()` is installed on every `PyVm`.
         let ctx = unsafe { ffi::py_getvmctx() };
         if ctx.is_null() {
@@ -729,194 +909,14 @@ unsafe fn raise_callback_error(err: &PyCallbackError) {
         PyExcKind::IndexError => types.tp_index_error,
         PyExcKind::KeyError => types.tp_key_error,
         PyExcKind::ZeroDivisionError => types.tp_zero_division_error,
+        PyExcKind::MemoryError => types.tp_memory_error,
+        PyExcKind::PermissionError => types.tp_permission_error,
+        PyExcKind::KeyboardInterrupt => types.tp_keyboard_interrupt,
     };
     let sanitized = err.message.replace('\0', " ");
     let c_msg = CString::new(sanitized).unwrap_or_else(|_| CString::default());
     // SAFETY: `pkpy_raise_str` passes `"%s"` so arbitrary characters cannot trigger format bugs.
     unsafe {
         ffi::pkpy_raise_str(tp, c_msg.as_ptr());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn basic_exec_and_print_capture() {
-        let vm = PyVm::new(VmConfig::default()).expect("create vm");
-        vm.exec("print('hello', 2 + 3)", "<test>").expect("exec");
-        assert_eq!(vm.captured_stdout(), "hello 5\n");
-    }
-
-    #[test]
-    fn custom_type_matmul_and_dtor() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-
-        struct Dummy {
-            val: f64,
-            drops: Arc<AtomicUsize>,
-        }
-        impl Drop for Dummy {
-            fn drop(&mut self) {
-                self.drops.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
-        let drops = Arc::new(AtomicUsize::new(0));
-        {
-            let vm = PyVm::new(VmConfig::default()).expect("create vm");
-            let m = vm.new_module("demo").expect("module");
-            let ty = vm.new_type(m, "Num").expect("type");
-            let drops_c = Arc::clone(&drops);
-            vm.bind_func(m, "num(v)", move |args| {
-                let v = args[0].as_float()?;
-                Ok(PyReturn::userdata(
-                    ty,
-                    Dummy {
-                        val: v,
-                        drops: Arc::clone(&drops_c),
-                    },
-                ))
-            })
-            .expect("bind num");
-            let drops_m = Arc::clone(&drops);
-            vm.bind_method(ty, "__matmul__(self, other)", move |args| {
-                let a = args[0]
-                    .downcast_ref::<Dummy>(ty)
-                    .ok_or_else(|| PyCallbackError::type_error("expected Num"))?;
-                let b = args[1]
-                    .downcast_ref::<Dummy>(ty)
-                    .ok_or_else(|| PyCallbackError::type_error("expected Num"))?;
-                Ok(PyReturn::userdata(
-                    ty,
-                    Dummy {
-                        val: a.val * b.val,
-                        drops: Arc::clone(&drops_m),
-                    },
-                ))
-            })
-            .expect("bind matmul");
-            vm.bind_property(ty, "val", move |args| {
-                let a = args[0]
-                    .downcast_ref::<Dummy>(ty)
-                    .ok_or_else(|| PyCallbackError::type_error("expected Num"))?;
-                Ok(PyReturn::Float(a.val))
-            })
-            .expect("bind val");
-
-            vm.exec(
-                "import demo\na = demo.num(6.0)\nb = demo.num(7.0)\nc = a @ b\nprint(c.val)\n",
-                "<test>",
-            )
-            .expect("exec");
-            assert_eq!(vm.captured_stdout().trim(), "42.0");
-        }
-        assert_eq!(drops.load(Ordering::SeqCst), 3);
-    }
-
-    #[test]
-    fn call_global_eval_dict_and_argv() {
-        let vm = PyVm::new(VmConfig::default()).expect("create vm");
-        vm.set_argv(&["train.py".to_owned(), "--lr".to_owned(), "0.01".to_owned()])
-            .expect("set_argv");
-        vm.exec(
-            "import sys\ndef score(p, c, a):\n    return {'ok': a in c, 'len': len(p), 'argv0': \
-             sys.argv[0]}\n",
-            "<test>",
-        )
-        .expect("exec");
-        let res = vm
-            .call_global(
-                "score",
-                &[
-                    PyVal::Str("hello".to_owned()),
-                    PyVal::Str("answer is 42".to_owned()),
-                    PyVal::Str("42".to_owned()),
-                ],
-            )
-            .expect("call_global");
-        assert_eq!(
-            res,
-            PyVal::Dict(vec![
-                ("ok".to_owned(), PyVal::Bool(true)),
-                ("len".to_owned(), PyVal::Int(5)),
-                ("argv0".to_owned(), PyVal::Str("train.py".to_owned())),
-            ])
-        );
-        let ev = vm.eval("1 + 2 * 3").expect("eval");
-        assert_eq!(ev, PyVal::Int(7));
-    }
-
-    #[test]
-    fn watchdog_aborts_infinite_loop() {
-        let vm = PyVm::new(VmConfig {
-            max_heap_bytes: 16 * 1024 * 1024,
-            timeout_ms: 50,
-        })
-        .expect("create vm");
-        let err = vm
-            .exec("while True:\n    pass\n", "<loop>")
-            .expect_err("expected timeout");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("TimeoutError"),
-            "expected TimeoutError, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn sandbox_blocks_stdc_pkpy_sleep_input_and_subclassing() {
-        let vm = PyVm::new(VmConfig::default()).expect("create vm");
-        let m = vm.new_module("demo2").expect("module");
-        let _ty = vm.new_type(m, "Sealed").expect("type");
-
-        assert!(vm.exec("import stdc\nstdc.malloc(16)\n", "<stdc>").is_err());
-        assert!(
-            vm.exec("import pkpy\npkpy.watchdog_end()\n", "<pkpy>")
-                .is_err()
-        );
-        assert!(
-            vm.exec("import time\ntime.sleep(0.01)\n", "<sleep>")
-                .is_err()
-        );
-        assert!(vm.exec("input('x')\n", "<input>").is_err());
-        assert!(
-            vm.exec(
-                "import demo2\nclass Evil(demo2.Sealed):\n    pass\n",
-                "<subc>"
-            )
-            .is_err()
-        );
-        vm.exec("def f(a):\n    return a\n", "<f>").expect("def f");
-        for _ in 0..50 {
-            assert!(vm.call_global("f", &[]).is_err());
-        }
-        assert_eq!(
-            vm.call_global("f", &[PyVal::Int(9)]).expect("ok"),
-            PyVal::Int(9)
-        );
-    }
-
-    #[test]
-    fn per_vm_heap_limit_raises_memory_error_without_crashing() {
-        let vm = PyVm::new(VmConfig {
-            max_heap_bytes: 2 * 1024 * 1024,
-            timeout_ms: 5_000,
-        })
-        .expect("create vm");
-        let err = vm
-            .exec(
-                "xs = []\nfor i in range(100000):\n    xs.append('x' * 128)\n",
-                "<oom>",
-            )
-            .expect_err("expected MemoryError");
-        assert!(
-            err.to_string().contains("MemoryError"),
-            "expected MemoryError, got: {err}"
-        );
     }
 }

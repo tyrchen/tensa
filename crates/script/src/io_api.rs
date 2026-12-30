@@ -5,6 +5,7 @@ use std::{
     collections::BTreeMap,
     io::{Read, Write},
     rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use half::{bf16, f16};
@@ -34,11 +35,35 @@ fn read_bounded_bytes(path: &std::path::Path) -> Result<Vec<u8>, PyCallbackError
     Ok(buf)
 }
 
-#[allow(clippy::disallowed_types)] // Synchronous script I/O without a Tokio runtime.
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Writes `bytes` atomically via a sibling hidden temporary file + `sync_all` + `rename` so an
+/// interruption or watchdog abort never leaves a truncated/corrupt checkpoint on disk.
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)] // Synchronous script I/O without Tokio.
 fn write_all_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<(), PyCallbackError> {
-    let mut file = std::fs::File::create(path).map_err(map_err)?;
-    file.write_all(bytes).map_err(map_err)?;
-    file.flush().map_err(map_err)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| PyCallbackError::value_error("target write path has no parent directory"))?;
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".tensa-tmp-{}-{seq}", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(map_err(err));
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(map_err(err));
+    }
     Ok(())
 }
 
@@ -126,6 +151,7 @@ pub(crate) fn bind_io_api<B: JitBackend + TrainBackend + 'static>(
         let rt = Rc::clone(&rt);
         vm.bind_func(m, "save_safetensors(path, state_dict)", move |args| {
             let raw_path = args[0].as_str()?;
+            rt.sandbox.check_write_path_authorized(raw_path)?;
             let entries = args[1].as_dict_entries()?;
             let mut owned: BTreeMap<String, (Vec<usize>, Vec<u8>)> = BTreeMap::new();
             for (name, val) in entries {
@@ -188,6 +214,7 @@ pub(crate) fn bind_io_api<B: JitBackend + TrainBackend + 'static>(
                         )));
                     }
                 };
+                rt.check_vram_budget(floats.len().saturating_mul(4))?;
                 let t = Tensor::from_slice_f32(&rt.device, &floats, shape).map_err(map_err)?;
                 entries.push((name.to_owned(), rt.wrap_var(Variable::constant(t))));
             }

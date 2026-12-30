@@ -10,19 +10,26 @@
 mod io_api;
 mod jit_api;
 mod nn_api;
+mod perf_api;
 mod runtime;
 mod session_api;
+mod stubs;
 mod tensor_api;
 
 use std::{
     cell::RefCell,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 
+pub use stubs::tensa_pyi_stub;
+use tensa_core::{
+    SyncAuditGuard, SyncAuditMode,
+    amp::{AutocastGuard, AutocastPolicy},
+};
 use tensa_cpu::CpuContext;
 use tensa_graph::{JitBackend, JitCompiler};
 use tensa_ops::TrainBackend;
@@ -34,10 +41,23 @@ use crate::{
     io_api::bind_io_api,
     jit_api::bind_jit_api,
     nn_api::bind_nn_and_optim_api,
+    perf_api::bind_perf_api,
     runtime::{FsSandbox, ScopeTracker, ScriptRuntime, ScriptTypes},
     session_api::bind_session_api,
     tensor_api::bind_tensor_api,
 };
+
+/// Requests cooperative interruption (`KeyboardInterrupt`) across any active `tensa-script` VM.
+///
+/// Safe to invoke from an async `Ctrl-C` / `SIGINT` handler.
+pub fn request_interrupt() {
+    PyVm::request_interrupt();
+}
+
+/// Clears any pending cooperative interrupt flag prior to launching a new script run.
+pub fn clear_interrupt() {
+    PyVm::clear_interrupt();
+}
 
 /// Compute backend selection for embedded Python scripts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -76,13 +96,23 @@ pub struct ScriptConfig {
     pub device: ScriptDevice,
     /// Maximum PocketPy VM heap memory in bytes (`0` = unlimited). Defaults to 64 MiB.
     pub max_heap_bytes: usize,
+    /// Maximum compute device VRAM / unified memory bytes (`0` = unlimited). Defaults to `0`.
+    pub max_vram_bytes: usize,
     /// Watchdog execution timeout in milliseconds (`0` = unlimited). Defaults to 60 seconds.
     pub timeout_ms: u64,
     /// Whether to stream Python `print(...)` live to process stdout.
     pub stream_stdout: bool,
-    /// Authorized filesystem directories for `tensa.load_*` / `tensa.save_*` / `tensa.Session`.
-    /// When empty, defaults to the current working directory.
+    /// Whether to enforce strict zero-D2H sync auditing (`SyncAuditMode::Error`) for the run.
+    pub audit_sync: bool,
+    /// Authorized read+write filesystem directories for `tensa.load_*` / `save_*` / `Session`.
+    /// When both `allowed_dirs` and `read_only_dirs` are empty, defaults to CWD (read+write).
     pub allowed_dirs: Vec<PathBuf>,
+    /// Additional read-only filesystem directories (e.g. model weights, datasets, local `.py`
+    /// modules). Writing to these directories is strictly rejected with `PermissionError`.
+    pub read_only_dirs: Vec<PathBuf>,
+    /// Additional `.py` module-import-only directories (never grants `load_*` / `Session` data
+    /// access). Automatically populated with a script's parent directory by [`run_file`].
+    pub import_only_dirs: Vec<PathBuf>,
     /// Arguments exposed via Python `sys.argv` (`argv[0]` is typically the script filename).
     pub argv: Vec<String>,
 }
@@ -92,9 +122,13 @@ impl Default for ScriptConfig {
         Self {
             device: ScriptDevice::Auto,
             max_heap_bytes: 64 * 1024 * 1024,
+            max_vram_bytes: 0,
             timeout_ms: 60_000,
             stream_stdout: false,
+            audit_sync: false,
             allowed_dirs: Vec::new(),
+            read_only_dirs: Vec::new(),
+            import_only_dirs: Vec::new(),
             argv: Vec::new(),
         }
     }
@@ -189,6 +223,14 @@ pub fn run_file(path: &Path, mut config: ScriptConfig) -> Result<ScriptReport> {
     if config.argv.is_empty() {
         config.argv.push(filename.clone());
     }
+    // Allow importing sibling `.py` modules from the script's parent directory WITHOUT granting
+    // `load_*` / `Session` data access to that directory (nor filesystem root `/`).
+    if let Some(parent) = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && p.parent().is_some())
+    {
+        config.import_only_dirs.push(parent.to_path_buf());
+    }
     run_script(&source, &filename, config)
 }
 
@@ -263,14 +305,41 @@ fn exec_with_device<B: JitBackend + TrainBackend + 'static>(
     config: &ScriptConfig,
 ) -> Result<ScriptReport> {
     let started_at = Instant::now();
-    // Always restore thread-local autograd mode when this script thread exits, even if a Python
-    // exception skipped `with tensa.no_grad():`'s `__exit__`.
     let _grad_guard = tensa_autograd::GradModeGuard::enable_grad();
-    let sandbox = FsSandbox::new(&config.allowed_dirs).map_err(ScriptError::Backend)?;
+    let _amp_guard = AutocastGuard::enter(AutocastPolicy::Off);
+    let _sync_guard = config
+        .audit_sync
+        .then(|| SyncAuditGuard::enter(SyncAuditMode::Error));
+    // Enforce hard VRAM cap at the PoolAllocator layer so EVERY tensor op, layer, backward,
+    // optimizer moment, and Session allocation respects `max_vram_bytes` with zero bypasses.
+    device.allocator().set_max_live_bytes(config.max_vram_bytes);
+    let sandbox = FsSandbox::new(
+        &config.read_only_dirs,
+        &config.allowed_dirs,
+        &config.import_only_dirs,
+    )
+    .map_err(ScriptError::Backend)?;
     let vm = PyVm::new(VmConfig {
         max_heap_bytes: config.max_heap_bytes,
         timeout_ms: config.timeout_ms,
     })?;
+
+    {
+        let import_sandbox = sandbox.clone();
+        #[allow(clippy::disallowed_types)]
+        vm.set_import_callback(move |rel_path| {
+            let resolved = import_sandbox.resolve_import_py(rel_path)?;
+            let file = std::fs::File::open(&resolved).ok()?;
+            let mut src = String::new();
+            file.take(MAX_SCRIPT_FILE_BYTES + 1)
+                .read_to_string(&mut src)
+                .ok()?;
+            if src.len() as u64 > MAX_SCRIPT_FILE_BYTES {
+                return None;
+            }
+            Some(src)
+        });
+    }
 
     if !config.argv.is_empty() {
         vm.set_argv(&config.argv)?;
@@ -299,6 +368,11 @@ fn exec_with_device<B: JitBackend + TrainBackend + 'static>(
         trace_tensor: vm.new_type(module, "TraceTensor")?,
         compiled_graph: vm.new_type(module, "CompiledGraph")?,
         session: vm.new_type(module, "Session")?,
+        autocast: vm.new_type(module, "Autocast")?,
+        audit_sync: vm.new_type(module, "SyncAudit")?,
+        audit_sync_view: vm.new_type(module, "SyncAuditView")?,
+        grad_scaler: vm.new_type(module, "GradScaler")?,
+        step_runner: vm.new_type(module, "StepRunner")?,
     };
 
     let rt = Rc::new(ScriptRuntime {
@@ -309,6 +383,7 @@ fn exec_with_device<B: JitBackend + TrainBackend + 'static>(
         types,
         jit: JitCompiler::new(device.clone()),
         active_trace: RefCell::new(None),
+        max_vram_bytes: config.max_vram_bytes,
         started_at,
     });
 
@@ -316,6 +391,7 @@ fn exec_with_device<B: JitBackend + TrainBackend + 'static>(
     bind_nn_and_optim_api(&vm, Rc::clone(&rt), module)?;
     bind_io_api(&vm, Rc::clone(&rt), module)?;
     bind_jit_api(&vm, Rc::clone(&rt), module)?;
+    bind_perf_api(&vm, Rc::clone(&rt), module)?;
     bind_session_api(&vm, rt, module)?;
 
     vm.exec(source, filename)?;
@@ -511,7 +587,7 @@ import tensa as t
 blocked = False
 try:
     t.Session("/etc/passwd")
-except (ValueError, RuntimeError):
+except PermissionError:
     blocked = True
 assert blocked, "Session must reject paths outside allowed_dirs"
 
@@ -713,5 +789,262 @@ print(f"METAL_OK {first:.4f} -> {last:.4f}")
             "expected zero leaked Metal VRAM bytes after VM drop, stats={:?}",
             report.allocator_stats
         );
+    }
+
+    #[test]
+    fn p0_hardware_perf_module_checkpoint_step_runner_and_stubs() {
+        let script = r#"
+import tensa as t
+
+t.manual_seed(7)
+
+# 1. Autocast + dtype + Module + state_dict / load_state_dict
+class TinyMlp(t.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc1 = t.Linear(4, 8)
+        self.norm = t.RmsNorm(8)
+        self.fc2 = t.Linear(8, 2)
+
+    def forward(self, x):
+        return self.fc2(self.norm(self.fc1(x).silu()))
+
+model = TinyMlp()
+assert model.num_parameters() == (4 * 8 + 8) + 8 + (8 * 2 + 2)
+assert len(model.parameters()) == 5
+sd = model.state_dict()
+assert "fc1.weight" in sd and "norm.weight" in sd and "fc2.bias" in sd
+
+x = t.randn([4, 4])
+y = t.randn([4, 2])
+assert x.dtype == "f32"
+assert x.to("bf16").dtype == "bf16"
+
+assert t.current_autocast() == "off"
+with t.autocast("bf16") as mode:
+    assert mode == "bf16"
+    assert t.current_autocast() == "bf16"
+    out_amp = model(x)
+assert t.current_autocast() == "off"
+
+# 2. Activation checkpointing gradient parity vs eager (both explicit args AND closed-over Module weights!)
+w = t.param([[0.5, -0.3], [0.2, 0.8]])
+inp = t.tensor([[1.0, 2.0], [-1.0, 0.5]], requires_grad=True)
+
+def block(a, weight):
+    return (a @ weight).silu().square().sum()
+
+loss_eager = block(inp, w)
+loss_eager.backward()
+g_inp_ref = inp.grad.tolist()
+g_w_ref = w.grad.tolist()
+inp.zero_grad()
+w.zero_grad()
+
+loss_ckpt = t.checkpoint(block, inp, w)
+loss_ckpt.backward()
+g_inp_ck = inp.grad.tolist()
+g_w_ck = w.grad.tolist()
+for r in range(2):
+    for c in range(2):
+        assert abs(g_inp_ref[r][c] - g_inp_ck[r][c]) < 1e-4
+        assert abs(g_w_ref[r][c] - g_w_ck[r][c]) < 1e-4
+
+# Closed-over Module checkpoint even when input has requires_grad=False must train every parameter!
+model.zero_grad()
+x_no_grad = t.randn([4, 4], requires_grad=False)
+loss_mod_ckpt = t.checkpoint(model, x_no_grad).mse_loss(y)
+loss_mod_ckpt.backward()
+for pname, p in model.named_parameters():
+    g = p.grad
+    assert g is not None, f"checkpointed Module param {pname} got grad=None"
+    assert g.abs().sum().item() > 0.0, f"checkpointed Module param {pname} got zero grad"
+model.zero_grad()
+
+# Manual `with t.autocast("bf16"):` loop must bump autocast epoch on opt.step() (no stale step-0 cache!)
+opt_amp = t.AdamW(model.parameters(), lr=0.05)
+with t.autocast("bf16"):
+    l0 = model(x).mse_loss(y)
+    v0 = l0.item()
+    l0.backward()
+    opt_amp.step()
+    opt_amp.zero_grad()
+    l1 = model(x).mse_loss(y)
+    v1 = l1.item()
+assert abs(v1 - v0) > 1e-5, f"autocast weight cache appears stale after opt.step(): {v0} vs {v1}"
+
+# Shared layer deduplication + cyclic ref safety + atomic load_state_dict on shape mismatch
+class SharedCyclic(t.Module):
+    def __init__(self):
+        super().__init__()
+        shared = t.Linear(4, 4)
+        self.a = shared
+        self.b = shared
+        self.meta = {1: "a", "two": 2}
+        self.self_ref = self
+
+sc = SharedCyclic()
+assert len(sc.parameters()) == 2, f"shared Linear should deduplicate to 2 params, got {len(sc.parameters())}"
+sc.eval()
+sc.train()
+bad_sd = sc.state_dict()
+orig_w = bad_sd["a.weight"].tolist()
+bad_sd["a.weight"] = t.zeros([4, 4])
+bad_sd["a.bias"] = t.zeros([99])
+mismatch_raised = False
+try:
+    sc.load_state_dict(bad_sd, strict=True)
+except ValueError:
+    mismatch_raised = True
+assert mismatch_raised, "shape mismatch in load_state_dict must raise ValueError"
+assert sc.a.weight.tolist() == orig_w, "load_state_dict must not partially mutate weights on failure"
+
+# Non-AdamW with amp="fp16" in run_step_zero_sync must raise ValueError
+sgd = t.SGD(model.parameters(), lr=0.01)
+fp16_runner = t.StepRunner(amp="fp16", max_grad_norm=1.0)
+fp16_sgd_blocked = False
+try:
+    fp16_runner.run_step_zero_sync(model.parameters(), lambda: model(x).mse_loss(y), sgd)
+except ValueError:
+    fp16_sgd_blocked = True
+assert fp16_sgd_blocked, "run_step_zero_sync(amp='fp16') must reject non-AdamW"
+
+# 3. GradScaler + StepRunner (both run_step and run_step_zero_sync) + audit_sync
+opt = t.AdamW(model.parameters(), lr=0.05)
+runner = t.StepRunner(amp="bf16", max_grad_norm=1.0, cuda_graph="auto")
+t0 = runner.run_step(model.parameters(), lambda: model(x).mse_loss(y), opt)
+assert t0["loss"] > 0.0 and not t0["skipped_overflow"]
+
+with t.audit_sync("count") as audit:
+    for _ in range(3):
+        t1 = runner.run_step_zero_sync(
+            model.parameters(), lambda: model(x).mse_loss(y), opt, micro_batch=4, seq_tokens=4
+        )
+    assert t1["loss"] == 0.0
+    assert audit.calls == 0
+
+st = runner.graph_stats()
+assert st["total_steps"] == 3
+
+scaler = t.GradScaler(init_scale=128.0, enabled=True)
+model.zero_grad()
+loss_s = scaler.scale_loss(model(x).mse_loss(y))
+loss_s.backward()
+stepped = scaler.step(opt, model.parameters())
+assert stepped is True and scaler.scale == 128.0
+
+# 4. Reload original state_dict in-place
+res = model.load_state_dict(sd, strict=True)
+assert res["missing"] == [] and res["unexpected"] == []
+
+# 5. Print public dir(tensa) for stub parity verification
+pub = sorted([name for name in dir(t) if not name.startswith("_")])
+print("PUBLIC_SYMBOLS=" + ",".join(pub))
+"#;
+        let report = run_script(
+            script,
+            "p0_perf.py",
+            ScriptConfig {
+                device: ScriptDevice::Cpu,
+                ..Default::default()
+            },
+        )
+        .expect("run p0_perf.py");
+        assert_eq!(report.allocator_stats.live_bytes, 0);
+
+        // Verify every public symbol bound onto `tensa` appears in `TENSA_PYI_STUB`.
+        let sym_line = report
+            .stdout
+            .lines()
+            .find(|l| l.starts_with("PUBLIC_SYMBOLS="))
+            .expect("missing PUBLIC_SYMBOLS line");
+        let stub = tensa_pyi_stub();
+        for sym in sym_line.trim_start_matches("PUBLIC_SYMBOLS=").split(',') {
+            let def_pat = format!("def {sym}(");
+            let cls_pat = format!("class {sym}");
+            assert!(
+                stub.contains(&def_pat) || stub.contains(&cls_pat),
+                "public tensa symbol `{sym}` is missing from TENSA_PYI_STUB"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn p0_security_rw_split_vram_quota_and_sandboxed_import() {
+        let ro_dir = tempfile::tempdir().expect("ro_dir");
+        let rw_dir = tempfile::tempdir().expect("rw_dir");
+
+        // Write a helper module and a read-only JSON fixture inside `ro_dir`.
+        std::fs::write(
+            ro_dir.path().join("my_helper.py"),
+            "FACTOR = 7\ndef scale_val(v): return v * FACTOR\n",
+        )
+        .expect("write helper");
+        std::fs::write(ro_dir.path().join("cfg.json"), r#"{"ok": true}"#).expect("write cfg");
+
+        let script = format!(
+            r#"
+import tensa as t
+import my_helper
+
+assert my_helper.scale_val(6) == 42
+# Relative read path resolves across `--read-dir` even when `--write-dir` is also specified!
+cfg_rel = t.load_json("cfg.json")
+assert cfg_rel["ok"] is True
+cfg = t.load_json("{ro}/cfg.json")
+assert cfg["ok"] is True
+
+# Writing into read-only dir must raise PermissionError.
+blocked = False
+try:
+    t.save_json("{ro}/evil.json", {{"x": 1}})
+except PermissionError:
+    blocked = True
+assert blocked, "write to --read-dir must raise PermissionError"
+
+# Writing into write dir must succeed atomically.
+t.save_json("{rw}/out.json", {{"v": my_helper.scale_val(6)}})
+assert t.load_json("{rw}/out.json")["v"] == 42
+
+# Allocator-level VRAM budget enforcement blocks constructors AND Embedding/ops with MemoryError.
+vram_blocked = False
+try:
+    _big = t.zeros([1024, 1024])
+except MemoryError:
+    vram_blocked = True
+assert vram_blocked, "allocation above max_vram_bytes must raise MemoryError"
+
+emb_blocked = False
+try:
+    _big_emb = t.Embedding(4096, 128)
+except MemoryError:
+    emb_blocked = True
+assert emb_blocked, "Embedding above max_vram_bytes must raise MemoryError"
+print("P0_SEC_OK")
+"#,
+            ro = ro_dir.path().display(),
+            rw = rw_dir.path().display(),
+        );
+        let report = run_script(
+            &script,
+            "p0_sec.py",
+            ScriptConfig {
+                device: ScriptDevice::Cpu,
+                read_only_dirs: vec![ro_dir.path().to_path_buf()],
+                allowed_dirs: vec![rw_dir.path().to_path_buf()],
+                max_vram_bytes: 64 * 1024,
+                ..Default::default()
+            },
+        )
+        .expect("run p0_sec.py");
+        assert!(
+            report.stdout.contains("P0_SEC_OK"),
+            "stdout={}",
+            report.stdout
+        );
+        assert!(!ro_dir.path().join("evil.json").exists());
+        assert!(rw_dir.path().join("out.json").exists());
+        assert_eq!(report.allocator_stats.live_bytes, 0);
     }
 }

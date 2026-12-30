@@ -7,7 +7,7 @@ use std::{cell::Cell, rc::Rc};
 use tensa_autograd::{
     Variable, is_grad_enabled, layer_norm, rms_norm, sdpa_general, set_grad_enabled,
 };
-use tensa_core::DType;
+use tensa_core::{DType, amp::bump_autocast_epoch};
 use tensa_graph::JitBackend;
 use tensa_nn::Parameter;
 use tensa_ops::TrainBackend;
@@ -16,8 +16,8 @@ use tensa_pocketpy_sys::{PyArg, PyCallbackError, PyModuleHandle, PyReturn, PyTyp
 use tensa_tensor::Tensor;
 
 use crate::runtime::{
-    PyNoGradCtx, PyParam, PyScopeCtx, ScriptRuntime, TrackedTensor, apply_getitem, flat_to_py_list,
-    map_err, parse_nested_f32, parse_reshape, parse_shape,
+    PyNoGradCtx, PyParam, PyScopeCtx, ScriptRuntime, TrackedTensor, apply_getitem, dtype_name,
+    flat_to_py_list, map_err, parse_dtype_str, parse_nested_f32, parse_reshape, parse_shape,
 };
 
 /// Registers core `tensa` module functions, `Tensor`/`Parameter` methods, and context managers.
@@ -142,6 +142,7 @@ fn bind_module_functions<B: JitBackend + TrainBackend + 'static>(
         vm.bind_func(m, "tensor(data, requires_grad=False)", move |args| {
             let (flat, shape) = parse_nested_f32(&args[0])?;
             let req = args[1].as_bool()?;
+            rt.check_vram_budget(flat.len().saturating_mul(4))?;
             let t = Tensor::from_slice_f32(&rt.device, &flat, shape).map_err(map_err)?;
             Ok(rt.wrap_var(Variable::new(t, req)))
         })?;
@@ -151,6 +152,7 @@ fn bind_module_functions<B: JitBackend + TrainBackend + 'static>(
         vm.bind_func(m, "zeros(shape, requires_grad=False)", move |args| {
             let shape = parse_shape(&args[0])?;
             let req = args[1].as_bool()?;
+            rt.check_shape_vram(&shape, 4)?;
             let t = Tensor::zeros(&rt.device, shape, DType::F32).map_err(map_err)?;
             Ok(rt.wrap_var(Variable::new(t, req)))
         })?;
@@ -160,6 +162,7 @@ fn bind_module_functions<B: JitBackend + TrainBackend + 'static>(
         vm.bind_func(m, "ones(shape, requires_grad=False)", move |args| {
             let shape = parse_shape(&args[0])?;
             let req = args[1].as_bool()?;
+            rt.check_shape_vram(&shape, 4)?;
             let t = Tensor::ones(&rt.device, shape, DType::F32).map_err(map_err)?;
             Ok(rt.wrap_var(Variable::new(t, req)))
         })?;
@@ -170,6 +173,7 @@ fn bind_module_functions<B: JitBackend + TrainBackend + 'static>(
             let shape = parse_shape(&args[0])?;
             let val = args[1].as_float()? as f32;
             let req = args[2].as_bool()?;
+            rt.check_shape_vram(&shape, 4)?;
             let t = Tensor::full(&rt.device, shape, val).map_err(map_err)?;
             Ok(rt.wrap_var(Variable::new(t, req)))
         })?;
@@ -179,6 +183,7 @@ fn bind_module_functions<B: JitBackend + TrainBackend + 'static>(
         vm.bind_func(m, "randn(shape, requires_grad=False)", move |args| {
             let shape = parse_shape(&args[0])?;
             let req = args[1].as_bool()?;
+            rt.check_shape_vram(&shape, 4)?;
             let t = Tensor::randn(&rt.device, shape).map_err(map_err)?;
             Ok(rt.wrap_var(Variable::new(t, req)))
         })?;
@@ -188,6 +193,7 @@ fn bind_module_functions<B: JitBackend + TrainBackend + 'static>(
         vm.bind_func(m, "rand(shape, requires_grad=False)", move |args| {
             let shape = parse_shape(&args[0])?;
             let req = args[1].as_bool()?;
+            rt.check_shape_vram(&shape, 4)?;
             let t = Tensor::rand(&rt.device, shape).map_err(map_err)?;
             Ok(rt.wrap_var(Variable::new(t, req)))
         })?;
@@ -198,6 +204,10 @@ fn bind_module_functions<B: JitBackend + TrainBackend + 'static>(
             let start = args[0].as_float()? as f32;
             let end = args[1].as_float()? as f32;
             let step = args[2].as_float()? as f32;
+            if step.is_finite() && step != 0.0 && ((end - start) / step) > 0.0 {
+                let n = (((end - start) / step).ceil() as usize).saturating_mul(4);
+                rt.check_vram_budget(n)?;
+            }
             let t = Tensor::arange(&rt.device, start, end, step).map_err(map_err)?;
             Ok(rt.wrap_var(Variable::constant(t)))
         })?;
@@ -209,6 +219,7 @@ fn bind_module_functions<B: JitBackend + TrainBackend + 'static>(
             let end = args[1].as_float()? as f32;
             let steps = usize::try_from(args[2].as_int()?)
                 .map_err(|_| PyCallbackError::value_error("steps must be >= 0"))?;
+            rt.check_vram_budget(steps.saturating_mul(4))?;
             let t = Tensor::linspace(&rt.device, start, end, steps).map_err(map_err)?;
             Ok(rt.wrap_var(Variable::constant(t)))
         })?;
@@ -218,6 +229,7 @@ fn bind_module_functions<B: JitBackend + TrainBackend + 'static>(
         vm.bind_func(m, "eye(n)", move |args| {
             let n = usize::try_from(args[0].as_int()?)
                 .map_err(|_| PyCallbackError::value_error("n must be >= 0"))?;
+            rt.check_shape_vram(&[n, n], 4)?;
             let t = Tensor::eye(&rt.device, n).map_err(map_err)?;
             Ok(rt.wrap_var(Variable::constant(t)))
         })?;
@@ -230,6 +242,7 @@ fn bind_module_functions<B: JitBackend + TrainBackend + 'static>(
                 rt.extract_var(&args[0])?.data().clone()
             } else {
                 let (flat, shape) = parse_nested_f32(&args[0])?;
+                rt.check_vram_budget(flat.len().saturating_mul(4))?;
                 Tensor::from_slice_f32(&rt.device, &flat, shape).map_err(map_err)?
             };
             Ok(rt.wrap_param(Parameter::with_requires_grad(tensor, req)))
@@ -907,6 +920,54 @@ fn bind_tensor_like_methods<B: JitBackend + TrainBackend + 'static>(
         vm.bind_property(ty, "requires_grad", move |args| {
             let a = rt.extract_var(&args[0])?;
             Ok(PyReturn::Bool(a.requires_grad()))
+        })?;
+    }
+    {
+        let rt = Rc::clone(&rt);
+        vm.bind_property(ty, "dtype", move |args| {
+            let a = rt.extract_var(&args[0])?;
+            Ok(PyReturn::Str(dtype_name(a.dtype()).to_owned()))
+        })?;
+    }
+    {
+        let rt = Rc::clone(&rt);
+        vm.bind_property(ty, "_var_id", move |args| {
+            let a = rt.extract_var(&args[0])?;
+            Ok(PyReturn::Int(a.id().as_u64() as i64))
+        })?;
+    }
+    {
+        let rt = Rc::clone(&rt);
+        vm.bind_method(ty, "to(self, dtype)", move |args| {
+            let a = rt.extract_var(&args[0])?;
+            let dt = parse_dtype_str(args[1].as_str()?)?;
+            let out = a.to_dtype(dt).map_err(map_err)?;
+            Ok(rt.wrap_var(out))
+        })?;
+    }
+    if !is_tensor {
+        let rt = Rc::clone(&rt);
+        vm.bind_method(ty, "copy_from_(self, src)", move |args| {
+            let p = args[0]
+                .downcast_ref::<PyParam<B>>(rt.types.param)
+                .ok_or_else(|| PyCallbackError::type_error("expected Parameter"))?;
+            let src = rt.extract_var(&args[1])?;
+            let dst_var = p.param.var();
+            if dst_var.dims() != src.dims() {
+                return Err(PyCallbackError::value_error(format!(
+                    "shape mismatch in copy_from_: parameter {:?} vs source {:?}",
+                    dst_var.dims(),
+                    src.dims()
+                )));
+            }
+            let new_data = if src.dtype() == dst_var.dtype() {
+                src.data().clone()
+            } else {
+                src.data().to_dtype(dst_var.dtype()).map_err(map_err)?
+            };
+            p.param.set_data(new_data);
+            bump_autocast_epoch();
+            Ok(PyReturn::None)
         })?;
     }
     {

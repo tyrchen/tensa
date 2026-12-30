@@ -11,6 +11,7 @@ use std::{
 
 use serde_json::Value;
 use tensa_autograd::{Variable, set_grad_enabled};
+use tensa_core::DType;
 use tensa_graph::{GraphBuilder, JitBackend, JitCompiler};
 use tensa_nn::Parameter;
 use tensa_ops::TrainBackend;
@@ -157,48 +158,94 @@ struct AllowedRoot {
     canon: PathBuf,
 }
 
-/// Path-traversal and symlink-safe filesystem allowlist for `tensa.load_*` / `save_*` / `Session`.
+/// Path-traversal and symlink-safe filesystem allowlist for `tensa.load_*` / `save_*` / `Session`
+/// / sandboxed `import`, enforcing strict separation between read-only, read-write, and
+/// import-only roots.
 #[derive(Debug, Clone)]
 pub(crate) struct FsSandbox {
-    allowed_roots: Vec<AllowedRoot>,
+    read_roots: Vec<AllowedRoot>,
+    write_roots: Vec<AllowedRoot>,
+    import_roots: Vec<AllowedRoot>,
 }
 
 impl FsSandbox {
-    /// Builds a sandbox over `roots`. If `roots` is non-empty, every entry must exist and be a
-    /// directory (never silently falls back to CWD). If `roots` is empty, authorizes CWD only.
+    /// Builds a sandbox over `read_only_dirs` (read-only), `write_dirs` (read + write), and
+    /// `import_only_dirs` (`.py` imports only; never grants `load_*`/`Session` data access).
+    ///
+    /// - If both `read_only_dirs` and `write_dirs` are empty, authorizes CWD for both reading and
+    ///   writing.
+    /// - If only `read_only_dirs` is non-empty, writing is completely disabled.
+    /// - Every explicitly listed directory must exist and be a directory.
     #[allow(clippy::disallowed_methods)]
-    pub(crate) fn new(roots: &[PathBuf]) -> Result<Self, String> {
-        let mut allowed = Vec::new();
+    pub(crate) fn new(
+        read_only_dirs: &[PathBuf],
+        write_dirs: &[PathBuf],
+        import_only_dirs: &[PathBuf],
+    ) -> Result<Self, String> {
         let cwd = std::env::current_dir()
             .map_err(|e| format!("failed to resolve current working directory: {e}"))?;
-        if roots.is_empty() {
-            let canon = std::fs::canonicalize(&cwd)
-                .map_err(|e| format!("failed to canonicalize CWD `{}`: {e}", cwd.display()))?;
-            allowed.push(AllowedRoot { raw: cwd, canon });
-        } else {
-            for r in roots {
-                let raw = if r.is_absolute() {
-                    r.clone()
-                } else {
-                    cwd.join(r)
-                };
-                let canon = std::fs::canonicalize(&raw).map_err(|e| {
-                    format!("authorized directory `{}` is invalid: {e}", r.display())
-                })?;
-                if !canon.is_dir() {
-                    return Err(format!(
-                        "authorized path `{}` is not a directory",
-                        r.display()
-                    ));
-                }
-                allowed.push(AllowedRoot {
-                    raw: Self::normalize_lexical(&raw),
-                    canon,
-                });
+        let resolve_dir = |r: &PathBuf| -> Result<AllowedRoot, String> {
+            let raw = if r.is_absolute() {
+                r.clone()
+            } else {
+                cwd.join(r)
+            };
+            let canon = std::fs::canonicalize(&raw)
+                .map_err(|e| format!("authorized directory `{}` is invalid: {e}", r.display()))?;
+            if !canon.is_dir() {
+                return Err(format!(
+                    "authorized path `{}` is not a directory",
+                    r.display()
+                ));
+            }
+            Ok(AllowedRoot {
+                raw: Self::normalize_lexical(&raw),
+                canon,
+            })
+        };
+
+        let mut import_roots = Vec::with_capacity(import_only_dirs.len());
+        for d in import_only_dirs {
+            if let Ok(root) = resolve_dir(d)
+                && root.canon.parent().is_some()
+            {
+                // Never auto-authorize filesystem root `/` for imports.
+                import_roots.push(root);
             }
         }
+
+        if read_only_dirs.is_empty() && write_dirs.is_empty() {
+            let canon = std::fs::canonicalize(&cwd)
+                .map_err(|e| format!("failed to canonicalize CWD `{}`: {e}", cwd.display()))?;
+            let root = AllowedRoot {
+                raw: Self::normalize_lexical(&cwd),
+                canon,
+            };
+            import_roots.push(root.clone());
+            return Ok(Self {
+                read_roots: vec![root.clone()],
+                write_roots: vec![root],
+                import_roots,
+            });
+        }
+
+        let mut write_roots = Vec::with_capacity(write_dirs.len());
+        let mut read_roots = Vec::with_capacity(write_dirs.len() + read_only_dirs.len());
+        for d in write_dirs {
+            let root = resolve_dir(d)?;
+            write_roots.push(root.clone());
+            read_roots.push(root.clone());
+            import_roots.push(root);
+        }
+        for d in read_only_dirs {
+            let root = resolve_dir(d)?;
+            read_roots.push(root.clone());
+            import_roots.push(root);
+        }
         Ok(Self {
-            allowed_roots: allowed,
+            read_roots,
+            write_roots,
+            import_roots,
         })
     }
 
@@ -227,34 +274,61 @@ impl FsSandbox {
         Ok(p)
     }
 
-    fn candidate_path(&self, validated: PathBuf) -> PathBuf {
+    fn candidate_in(roots: &[AllowedRoot], validated: PathBuf) -> Option<PathBuf> {
         if validated.is_absolute() {
-            validated
+            Some(validated)
         } else {
-            self.allowed_roots
-                .first()
-                .map(|r| r.canon.clone())
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(validated)
+            roots.first().map(|r| r.canon.join(validated))
         }
     }
 
-    fn is_within_roots(&self, canon: &Path) -> bool {
-        self.allowed_roots
-            .iter()
-            .any(|root| canon.starts_with(&root.canon))
+    fn is_within(roots: &[AllowedRoot], canon: &Path) -> bool {
+        roots.iter().any(|root| canon.starts_with(&root.canon))
     }
 
     /// Rebases `candidate` onto its matching canonical root (handling OS-level parent symlinks
     /// like `/var` -> `/private/var` on macOS while still blocking all symlinks inside the root).
-    fn rebase_to_matching_root(&self, candidate: &Path) -> Option<(PathBuf, PathBuf)> {
+    fn rebase_to_matching_root(
+        roots: &[AllowedRoot],
+        candidate: &Path,
+    ) -> Option<(PathBuf, PathBuf)> {
         let norm = Self::normalize_lexical(candidate);
-        for root in &self.allowed_roots {
+        for root in roots {
             if let Ok(rel) = norm.strip_prefix(&root.canon) {
                 return Some((root.canon.clone(), root.canon.join(rel)));
             }
             if let Ok(rel) = norm.strip_prefix(&root.raw) {
                 return Some((root.canon.clone(), root.canon.join(rel)));
+            }
+        }
+        None
+    }
+
+    /// Resolves a relative `.py` module path for sandboxed `import` across all authorized import
+    /// roots (`import_only_dirs ∪ read_roots`), rejecting symlinks, path traversal, absolute
+    /// paths, and non-`.py` files.
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn resolve_import_py(&self, rel_path: &str) -> Option<PathBuf> {
+        if !rel_path.ends_with(".py") {
+            return None;
+        }
+        let p = Self::validate_raw_path(rel_path).ok()?;
+        if p.is_absolute() {
+            return None;
+        }
+        for root in &self.import_roots {
+            let candidate = root.canon.join(&p);
+            if self
+                .reject_symlinks_under_root(&root.canon, &candidate)
+                .is_err()
+            {
+                continue;
+            }
+            if let Ok(canon) = std::fs::canonicalize(&candidate)
+                && canon.starts_with(&root.canon)
+                && canon.is_file()
+            {
+                return Some(canon);
             }
         }
         None
@@ -302,39 +376,106 @@ impl FsSandbox {
 
     /// Resolves an existing file or directory path for reading, enforcing allowlist containment
     /// without acting as a file-existence oracle for unauthorized directories.
+    ///
+    /// For relative paths, searches every authorized read root (`write_roots ∪ read_only_dirs`)
+    /// so `--read-dir ./data --write-dir ./out` resolves `load_json("train.json")` cleanly.
     #[allow(clippy::disallowed_methods)]
     pub(crate) fn resolve_read(&self, raw: &str) -> Result<PathBuf, PyCallbackError> {
         let p = Self::validate_raw_path(raw)?;
-        let candidate = self.candidate_path(p);
-        let (root, rebased) = self.rebase_to_matching_root(&candidate).ok_or_else(|| {
-            PyCallbackError::value_error(format!(
-                "path `{raw}` is outside authorized directories (pass --allow-dir to grant access)"
-            ))
-        })?;
+        if !p.is_absolute() {
+            if self.read_roots.is_empty() {
+                return Err(PyCallbackError::permission_error(format!(
+                    "path `{raw}` is outside authorized read directories (pass --read-dir or \
+                     --allow-dir)"
+                )));
+            }
+            let mut last_err: Option<PyCallbackError> = None;
+            for root in &self.read_roots {
+                let candidate = root.canon.join(&p);
+                self.reject_symlinks_under_root(&root.canon, &candidate)?;
+                match std::fs::canonicalize(&candidate) {
+                    Ok(canon) if canon.starts_with(&root.canon) => return Ok(canon),
+                    Ok(_) => {
+                        return Err(PyCallbackError::permission_error(format!(
+                            "path `{raw}` escaped authorized read directories"
+                        )));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        last_err = Some(PyCallbackError::runtime_error(format!(
+                            "cannot resolve path `{raw}`: {e}"
+                        )));
+                    }
+                    Err(e) => {
+                        return Err(PyCallbackError::runtime_error(format!(
+                            "cannot resolve path `{raw}`: {e}"
+                        )));
+                    }
+                }
+            }
+            return Err(last_err.unwrap_or_else(|| {
+                PyCallbackError::runtime_error(format!("cannot resolve path `{raw}`: not found"))
+            }));
+        }
+
+        let (root, rebased) =
+            Self::rebase_to_matching_root(&self.read_roots, &p).ok_or_else(|| {
+                PyCallbackError::permission_error(format!(
+                    "path `{raw}` is outside authorized read directories (pass --read-dir or \
+                     --allow-dir)"
+                ))
+            })?;
         self.reject_symlinks_under_root(&root, &rebased)?;
         let canon = std::fs::canonicalize(&rebased).map_err(|e| {
             PyCallbackError::runtime_error(format!("cannot resolve path `{raw}`: {e}"))
         })?;
-        if !self.is_within_roots(&canon) {
-            return Err(PyCallbackError::value_error(format!(
-                "path `{raw}` is outside authorized directories (pass --allow-dir to grant access)"
+        if !Self::is_within(&self.read_roots, &canon) {
+            return Err(PyCallbackError::permission_error(format!(
+                "path `{raw}` is outside authorized read directories (pass --read-dir or \
+                 --allow-dir)"
             )));
         }
         Ok(canon)
     }
 
+    /// Pre-checks that `raw` is a valid path inside an authorized write root (without creating any
+    /// directories yet), so expensive serialization/D2H work can fail fast on unauthorized paths.
+    pub(crate) fn check_write_path_authorized(&self, raw: &str) -> Result<(), PyCallbackError> {
+        let p = Self::validate_raw_path(raw)?;
+        let candidate = Self::candidate_in(&self.write_roots, p).ok_or_else(|| {
+            PyCallbackError::permission_error(format!(
+                "write path `{raw}` is forbidden (sandbox has no authorized write directories; \
+                 pass --write-dir or --allow-dir)"
+            ))
+        })?;
+        let (root, rebased) = Self::rebase_to_matching_root(&self.write_roots, &candidate)
+            .ok_or_else(|| {
+                PyCallbackError::permission_error(format!(
+                    "write path `{raw}` is outside authorized write directories (pass --write-dir \
+                     or --allow-dir to grant write access)"
+                ))
+            })?;
+        self.reject_symlinks_under_root(&root, &rebased)?;
+        Ok(())
+    }
+
     /// Resolves and validates a target file path for writing (creating missing parent directories
-    /// strictly inside an authorized root, rejecting any symlink including the target leaf).
+    /// strictly inside an authorized write root, rejecting read-only roots and symlinks).
     #[allow(clippy::disallowed_methods)]
     pub(crate) fn resolve_write_file(&self, raw: &str) -> Result<PathBuf, PyCallbackError> {
         let p = Self::validate_raw_path(raw)?;
-        let candidate = self.candidate_path(p);
-        let (root, rebased) = self.rebase_to_matching_root(&candidate).ok_or_else(|| {
-            PyCallbackError::value_error(format!(
-                "write path `{raw}` is outside authorized directories (pass --allow-dir to grant \
-                 access)"
+        let candidate = Self::candidate_in(&self.write_roots, p).ok_or_else(|| {
+            PyCallbackError::permission_error(format!(
+                "write path `{raw}` is forbidden (sandbox has no authorized write directories; \
+                 pass --write-dir or --allow-dir)"
             ))
         })?;
+        let (root, rebased) = Self::rebase_to_matching_root(&self.write_roots, &candidate)
+            .ok_or_else(|| {
+                PyCallbackError::permission_error(format!(
+                    "write path `{raw}` is outside authorized write directories (pass --write-dir \
+                     or --allow-dir to grant write access)"
+                ))
+            })?;
         self.reject_symlinks_under_root(&root, &rebased)?;
         let file_name = rebased
             .file_name()
@@ -349,9 +490,9 @@ impl FsSandbox {
         let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
             PyCallbackError::runtime_error(format!("cannot canonicalize parent dir: {e}"))
         })?;
-        if !self.is_within_roots(&canon_parent) {
-            return Err(PyCallbackError::value_error(format!(
-                "write path `{raw}` is outside authorized directories"
+        if !Self::is_within(&self.write_roots, &canon_parent) {
+            return Err(PyCallbackError::permission_error(format!(
+                "write path `{raw}` is outside authorized write directories"
             )));
         }
         let target = canon_parent.join(file_name);
@@ -366,17 +507,23 @@ impl FsSandbox {
     }
 
     /// Resolves and validates a target directory path for writing (supports `.` and authorized
-    /// root directories directly, rejecting any symlinks).
+    /// write root directories directly, rejecting read-only roots and symlinks).
     #[allow(clippy::disallowed_methods)]
     pub(crate) fn resolve_write_dir(&self, raw: &str) -> Result<PathBuf, PyCallbackError> {
         let p = Self::validate_raw_path(raw)?;
-        let candidate = self.candidate_path(p);
-        let (root, rebased) = self.rebase_to_matching_root(&candidate).ok_or_else(|| {
-            PyCallbackError::value_error(format!(
-                "output directory `{raw}` is outside authorized directories (pass --allow-dir to \
-                 grant access)"
+        let candidate = Self::candidate_in(&self.write_roots, p).ok_or_else(|| {
+            PyCallbackError::permission_error(format!(
+                "output directory `{raw}` is forbidden (sandbox has no authorized write \
+                 directories; pass --write-dir or --allow-dir)"
             ))
         })?;
+        let (root, rebased) = Self::rebase_to_matching_root(&self.write_roots, &candidate)
+            .ok_or_else(|| {
+                PyCallbackError::permission_error(format!(
+                    "output directory `{raw}` is outside authorized write directories (pass \
+                     --write-dir or --allow-dir to grant write access)"
+                ))
+            })?;
         self.reject_symlinks_under_root(&root, &rebased)?;
         std::fs::create_dir_all(&rebased).map_err(|e| {
             PyCallbackError::runtime_error(format!("failed to create output directory: {e}"))
@@ -384,9 +531,9 @@ impl FsSandbox {
         let canon = std::fs::canonicalize(&rebased).map_err(|e| {
             PyCallbackError::runtime_error(format!("cannot canonicalize output directory: {e}"))
         })?;
-        if !self.is_within_roots(&canon) {
-            return Err(PyCallbackError::value_error(format!(
-                "output directory `{raw}` escaped authorized directories"
+        if !Self::is_within(&self.write_roots, &canon) {
+            return Err(PyCallbackError::permission_error(format!(
+                "output directory `{raw}` escaped authorized write directories"
             )));
         }
         Ok(canon)
@@ -409,6 +556,11 @@ pub(crate) struct ScriptTypes {
     pub(crate) trace_tensor: PyTypeHandle,
     pub(crate) compiled_graph: PyTypeHandle,
     pub(crate) session: PyTypeHandle,
+    pub(crate) autocast: PyTypeHandle,
+    pub(crate) audit_sync: PyTypeHandle,
+    pub(crate) audit_sync_view: PyTypeHandle,
+    pub(crate) grad_scaler: PyTypeHandle,
+    pub(crate) step_runner: PyTypeHandle,
 }
 
 /// Shared single-thread runtime state held by all Python closures in one VM.
@@ -420,10 +572,51 @@ pub(crate) struct ScriptRuntime<B: JitBackend + TrainBackend + 'static> {
     pub(crate) types: ScriptTypes,
     pub(crate) jit: JitCompiler<B>,
     pub(crate) active_trace: RefCell<Option<Rc<RefCell<Option<GraphBuilder>>>>>,
+    pub(crate) max_vram_bytes: usize,
     pub(crate) started_at: Instant,
 }
 
 impl<B: JitBackend + TrainBackend + 'static> ScriptRuntime<B> {
+    /// Checks whether allocating `requested_bytes` on the compute device would exceed
+    /// `max_vram_bytes` (attempting deferred buffer reclamation first).
+    pub(crate) fn check_vram_budget(&self, requested_bytes: usize) -> Result<(), PyCallbackError> {
+        if self.max_vram_bytes == 0 {
+            return Ok(());
+        }
+        let live = self.device.allocator_stats().live_bytes;
+        if live.saturating_add(requested_bytes) > self.max_vram_bytes {
+            let _ = self.device.reclaim_deferred();
+            let live_after = self.device.allocator_stats().live_bytes;
+            if live_after.saturating_add(requested_bytes) > self.max_vram_bytes {
+                return Err(PyCallbackError::memory_error(format!(
+                    "device VRAM budget exceeded: live={live_after}B + \
+                     requested={requested_bytes}B > limit={}B (adjust --max-vram-mb)",
+                    self.max_vram_bytes
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_shape_vram(
+        &self,
+        shape: &[usize],
+        elem_bytes: usize,
+    ) -> Result<(), PyCallbackError> {
+        if self.max_vram_bytes == 0 {
+            return Ok(());
+        }
+        let mut numel = 1usize;
+        for &d in shape {
+            numel = numel
+                .checked_mul(d)
+                .ok_or_else(|| PyCallbackError::memory_error("tensor element count overflow"))?;
+        }
+        let bytes = numel
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| PyCallbackError::memory_error("tensor byte size overflow"))?;
+        self.check_vram_budget(bytes)
+    }
     pub(crate) fn wrap_var(&self, var: Variable<B>) -> PyReturn {
         PyReturn::userdata(self.types.tensor, TrackedTensor::new(var, &self.scopes))
     }
@@ -447,9 +640,41 @@ impl<B: JitBackend + TrainBackend + 'static> ScriptRuntime<B> {
     }
 }
 
-/// Converts any Display error into a Python `RuntimeError`.
+/// Converts any Display error into a Python `MemoryError` (for VRAM budget exhaustion) or
+/// `RuntimeError`.
 pub(crate) fn map_err(e: impl std::fmt::Display) -> PyCallbackError {
-    PyCallbackError::runtime_error(e.to_string())
+    let msg = e.to_string();
+    if msg.contains("device VRAM budget exceeded") {
+        PyCallbackError::memory_error(msg)
+    } else {
+        PyCallbackError::runtime_error(msg)
+    }
+}
+
+/// Parses a Python dtype string (`"f32"`, `"bf16"`, `"fp16"`, etc.) into [`DType`].
+pub(crate) fn parse_dtype_str(spec: &str) -> Result<DType, PyCallbackError> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "f32" | "fp32" | "float32" | "float" => Ok(DType::F32),
+        "bf16" | "bfloat16" => Ok(DType::BF16),
+        "fp16" | "f16" | "float16" | "half" => Ok(DType::F16),
+        other => Err(PyCallbackError::value_error(format!(
+            "unsupported dtype `{other}` (expected 'f32', 'bf16', or 'fp16')"
+        ))),
+    }
+}
+
+/// Formats a [`DType`] as a concise lowercase string matching `parse_dtype_str`.
+pub(crate) fn dtype_name(dt: DType) -> &'static str {
+    match dt {
+        DType::F32 => "f32",
+        DType::BF16 => "bf16",
+        DType::F16 => "fp16",
+        DType::F8E4M3 => "fp8",
+        DType::U32 => "u32",
+        DType::I32 => "i32",
+        DType::U8 => "u8",
+        _ => "other",
+    }
 }
 
 /// Parses a Python `int`, `list`, or `tuple` of non-negative dimension sizes.

@@ -712,7 +712,7 @@ enum Command {
     Hardware,
     /// Run a zero-compile Python training or experiment script on the embedded PocketPy v2 VM.
     Run {
-        /// Path to the `.py` script to execute (omit when using `-c/--code`).
+        /// Path to the `.py` script to execute (omit when using `-c/--code` or `--emit-stubs`).
         script: Option<PathBuf>,
         /// Inline Python snippet to execute instead of a file.
         #[arg(short = 'c', long)]
@@ -720,15 +720,29 @@ enum Command {
         /// Compute backend (`auto`, `cpu`, `metal`, or `cuda`).
         #[arg(long, default_value = "auto")]
         device: String,
-        /// Additional directories authorized for sandboxed `tensa.load_*` / `save_*` / `Session`.
-        #[arg(long = "allow-dir")]
+        /// Additional directories authorized for both reading and writing (alias: `--write-dir`).
+        #[arg(long = "allow-dir", alias = "write-dir")]
         allow_dirs: Vec<PathBuf>,
+        /// Additional read-only directories (models, datasets, local `.py` modules); writes are
+        /// rejected with `PermissionError`.
+        #[arg(long = "read-dir")]
+        read_dirs: Vec<PathBuf>,
         /// Maximum PocketPy VM heap size in MiB (`0` = unlimited).
         #[arg(long, default_value_t = 64)]
         max_heap_mb: usize,
+        /// Maximum compute device VRAM / unified memory budget in MiB (`0` = unlimited).
+        #[arg(long, default_value_t = 0)]
+        max_vram_mb: usize,
         /// Watchdog execution timeout in milliseconds (`0` = unlimited).
         #[arg(long, default_value_t = 60_000)]
         timeout_ms: u64,
+        /// Enforce strict zero-D2H host synchronization auditing (`SyncAuditMode::Error`).
+        #[arg(long)]
+        audit_sync: bool,
+        /// Write embedded `tensa.pyi` IDE type stubs to the given path (e.g. `tensa.pyi`) and
+        /// exit.
+        #[arg(long, value_name = "PATH")]
+        emit_stubs: Option<PathBuf>,
         /// Print post-run device & allocator telemetry summary to stderr.
         #[arg(long)]
         stats: bool,
@@ -1043,20 +1057,31 @@ async fn main() -> Result<()> {
             code,
             device,
             allow_dirs,
+            read_dirs,
             max_heap_mb,
+            max_vram_mb,
             timeout_ms,
+            audit_sync,
+            emit_stubs,
             stats,
             script_args,
-        } => cmd_run_script(
-            script,
-            code,
-            &device,
-            allow_dirs,
-            max_heap_mb,
-            timeout_ms,
-            stats,
-            script_args,
-        ),
+        } => {
+            cmd_run_script(
+                script,
+                code,
+                &device,
+                allow_dirs,
+                read_dirs,
+                max_heap_mb,
+                max_vram_mb,
+                timeout_ms,
+                audit_sync,
+                emit_stubs,
+                stats,
+                script_args,
+            )
+            .await
+        }
         Command::Serve(args) => cmd_serve(*args).await,
         Command::Ps => cmd_ps(&cli.url).await,
         Command::Models => cmd_models(&cli.url).await,
@@ -1579,19 +1604,37 @@ async fn main() -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cmd_run_script(
+async fn cmd_run_script(
     script: Option<PathBuf>,
     code: Option<String>,
     device: &str,
     allow_dirs: Vec<PathBuf>,
+    read_dirs: Vec<PathBuf>,
     max_heap_mb: usize,
+    max_vram_mb: usize,
     timeout_ms: u64,
+    audit_sync: bool,
+    emit_stubs: Option<PathBuf>,
     stats: bool,
     script_args: Vec<String>,
 ) -> Result<()> {
+    if let Some(stub_path) = emit_stubs {
+        if script.is_some() || code.is_some() {
+            anyhow::bail!("`--emit-stubs` cannot be combined with a script path or `-c/--code`");
+        }
+        if let Some(parent) = stub_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::write(&stub_path, tensa_script::tensa_pyi_stub()).await?;
+        let mut out = io::stdout().lock();
+        writeln!(out, "Wrote tensa.pyi type stubs to {}", stub_path.display())?;
+        return Ok(());
+    }
+
     let parsed_device: tensa_script::ScriptDevice =
         device.parse().map_err(|e: String| anyhow::anyhow!("{e}"))?;
     let max_heap_bytes = max_heap_mb.saturating_mul(1024 * 1024);
+    let max_vram_bytes = max_vram_mb.saturating_mul(1024 * 1024);
     let mut argv = Vec::with_capacity(script_args.len() + 1);
     if let Some(ref p) = script {
         argv.push(p.display().to_string());
@@ -1603,22 +1646,48 @@ fn cmd_run_script(
     let cfg = tensa_script::ScriptConfig {
         device: parsed_device,
         max_heap_bytes,
+        max_vram_bytes,
         timeout_ms,
         stream_stdout: true,
+        audit_sync,
         allowed_dirs: allow_dirs,
+        read_only_dirs: read_dirs,
+        import_only_dirs: Vec::new(),
         argv,
     };
 
-    let report = match (script, code) {
+    tensa_script::clear_interrupt();
+    let ctrl_c_task = tokio::spawn(async {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            tensa_script::request_interrupt();
+            {
+                let mut err = io::stderr().lock();
+                let _ = writeln!(
+                    err,
+                    "[tensa run] Ctrl-C received: requesting cooperative KeyboardInterrupt (press \
+                     Ctrl-C again to force exit)"
+                );
+            }
+            if tokio::signal::ctrl_c().await.is_ok() {
+                std::process::exit(130);
+            }
+        }
+    });
+
+    let run_res = tokio::task::spawn_blocking(move || match (script, code) {
         (Some(_), Some(_)) => {
             anyhow::bail!("specify either a script path or `-c/--code`, not both");
         }
         (None, None) => {
-            anyhow::bail!("provide a `.py` script path or `-c/--code '<python>'`");
+            anyhow::bail!("provide a `.py` script path, `-c/--code '<python>'`, or `--emit-stubs`");
         }
-        (Some(path), None) => tensa_script::run_file(&path, cfg)?,
-        (None, Some(src)) => tensa_script::run_script(&src, "<inline>", cfg)?,
-    };
+        (Some(path), None) => Ok(tensa_script::run_file(&path, cfg)?),
+        (None, Some(src)) => Ok(tensa_script::run_script(&src, "<inline>", cfg)?),
+    })
+    .await;
+    ctrl_c_task.abort();
+    tensa_script::clear_interrupt();
+    let report = run_res.context("script execution task panicked")??;
 
     if stats {
         use std::io::Write as _;

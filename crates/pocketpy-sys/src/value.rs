@@ -30,6 +30,12 @@ pub enum PyExcKind {
     KeyError,
     /// Python `ZeroDivisionError`.
     ZeroDivisionError,
+    /// Python `MemoryError`.
+    MemoryError,
+    /// Python `PermissionError`.
+    PermissionError,
+    /// Python `KeyboardInterrupt`.
+    KeyboardInterrupt,
 }
 
 /// Error returned by a Rust native function to raise a Python exception.
@@ -74,6 +80,33 @@ impl PyCallbackError {
     pub fn index_error(msg: impl Into<String>) -> Self {
         Self {
             kind: PyExcKind::IndexError,
+            message: msg.into(),
+        }
+    }
+
+    /// Creates a `MemoryError`.
+    #[must_use]
+    pub fn memory_error(msg: impl Into<String>) -> Self {
+        Self {
+            kind: PyExcKind::MemoryError,
+            message: msg.into(),
+        }
+    }
+
+    /// Creates a `PermissionError`.
+    #[must_use]
+    pub fn permission_error(msg: impl Into<String>) -> Self {
+        Self {
+            kind: PyExcKind::PermissionError,
+            message: msg.into(),
+        }
+    }
+
+    /// Creates a `KeyboardInterrupt`.
+    #[must_use]
+    pub fn keyboard_interrupt(msg: impl Into<String>) -> Self {
+        Self {
+            kind: PyExcKind::KeyboardInterrupt,
             message: msg.into(),
         }
     }
@@ -528,6 +561,85 @@ impl<'a> PyArg<'a> {
         }
         cell.boxed.as_deref()?.downcast_ref::<T>()
     }
+
+    /// Re-entrantly invokes this Python callable inside an active native callback and runs
+    /// `extract` on the returned [`PyArg`].
+    ///
+    /// Saves PocketPy's value stack watermark (`p0`), pushes `args`, invokes `py_call`, and
+    /// unwinds cleanly on error so Rust callers (such as `StepRunner` or `checkpoint`) can
+    /// propagate Python exceptions cleanly.
+    pub fn call_with<R>(
+        &self,
+        args: Vec<PyReturn>,
+        extract: impl FnOnce(&PyArg<'_>) -> Result<R, PyCallbackError>,
+    ) -> Result<R, PyCallbackError> {
+        // SAFETY: `self.raw` is a live Python object reference on the active VM thread.
+        unsafe { invoke_py_ref_with(self.raw, self.types, args, extract) }
+    }
+}
+
+pub(crate) unsafe fn invoke_py_ref_with<R>(
+    fn_ref: ffi::py_Ref,
+    types: ffi::PredefinedTypes,
+    args: Vec<PyReturn>,
+    extract: impl FnOnce(&PyArg<'_>) -> Result<R, PyCallbackError>,
+) -> Result<R, PyCallbackError> {
+    // SAFETY: VM is active on the current thread.
+    let p0 = unsafe { ffi::pkpy_peek0() };
+    let mut arg_refs = Vec::with_capacity(args.len());
+    for val in args {
+        // SAFETY: VM is active.
+        let slot = unsafe { ffi::py_pushtmp() };
+        // SAFETY: VM is active.
+        if let Err(err) = unsafe { write_return_value(slot, val) } {
+            // SAFETY: unwind any pushed temporaries.
+            unsafe { ffi::py_clearexc(p0) };
+            return Err(err);
+        }
+        arg_refs.push(slot);
+    }
+    let argv_ptr = arg_refs.first().copied().unwrap_or(ptr::null_mut());
+    // SAFETY: `fn_ref` and `arg_refs` are valid on the active VM stack.
+    let ok = unsafe { ffi::py_call(fn_ref, arg_refs.len() as c_int, argv_ptr) };
+    if !ok {
+        // Preserve the nested Python exception kind and format before clearing so outer Rust
+        // frames unwind cleanly without flattening KeyboardInterrupt/MemoryError/ValueError.
+        let (kind, msg) = unsafe {
+            let kind = match ffi::pkpy_match_exc_kind() {
+                1 => PyExcKind::TypeError,
+                2 => PyExcKind::ValueError,
+                3 => PyExcKind::IndexError,
+                4 => PyExcKind::KeyError,
+                5 => PyExcKind::ZeroDivisionError,
+                6 => PyExcKind::MemoryError,
+                7 => PyExcKind::PermissionError,
+                8 => PyExcKind::KeyboardInterrupt,
+                _ => PyExcKind::RuntimeError,
+            };
+            let ptr = ffi::py_formatexc();
+            let text = if ptr.is_null() {
+                "Python callback raised an exception".to_owned()
+            } else {
+                let s = std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned();
+                ffi::py_free(ptr.cast::<c_void>());
+                s
+            };
+            ffi::py_clearexc(p0);
+            (kind, text)
+        };
+        return Err(PyCallbackError { kind, message: msg });
+    }
+    for _ in 0..arg_refs.len() {
+        // SAFETY: balance `py_pushtmp` calls.
+        unsafe { ffi::py_pop() };
+    }
+    let ret_arg = PyArg {
+        // SAFETY: `py_retval()` holds the return value of `py_call`.
+        raw: unsafe { ffi::py_retval() },
+        types,
+        _lifetime: PhantomData,
+    };
+    extract(&ret_arg)
 }
 
 /// Inline userdata cell stored inside every PocketPy object registered through `PyVm`.

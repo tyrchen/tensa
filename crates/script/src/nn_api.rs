@@ -4,6 +4,7 @@
 
 use std::{cell::RefCell, rc::Rc};
 
+use tensa_core::amp::bump_autocast_epoch;
 use tensa_graph::JitBackend;
 use tensa_nn::{Embedding, LayerNorm, Linear, Parameter, RmsNorm};
 use tensa_ops::TrainBackend;
@@ -16,19 +17,26 @@ use tensa_tensor::{PrimBackend, Tensor};
 
 use crate::runtime::{PyParam, ScriptRuntime, map_err, parse_nested_i32};
 
-enum PyOptimKind<B: PrimBackend> {
+pub(crate) enum PyOptimKind<B: PrimBackend> {
     AdamW(AdamW<B>),
     Sgd(Sgd<B>),
     Lion(Lion<B>),
     Muon(Muon<B>),
 }
 
-struct PyOptim<B: PrimBackend> {
+pub(crate) struct PyOptim<B: PrimBackend> {
     inner: RefCell<PyOptimKind<B>>,
 }
 
 impl<B: PrimBackend> PyOptim<B> {
-    fn step(&self) -> Result<(), PyCallbackError> {
+    pub(crate) fn is_adamw(&self) -> bool {
+        self.inner
+            .try_borrow()
+            .map(|g| matches!(*g, PyOptimKind::AdamW(_)))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn step(&self) -> Result<(), PyCallbackError> {
         let mut g = self
             .inner
             .try_borrow_mut()
@@ -39,7 +47,26 @@ impl<B: PrimBackend> PyOptim<B> {
             PyOptimKind::Lion(o) => o.step(),
             PyOptimKind::Muon(o) => o.step(),
         }
-        .map_err(map_err)
+        .map_err(map_err)?;
+        bump_autocast_epoch();
+        Ok(())
+    }
+
+    pub(crate) fn step_with_guard_buffer(&self, ctrl: &B::Buffer) -> Result<(), PyCallbackError> {
+        let mut g = self
+            .inner
+            .try_borrow_mut()
+            .map_err(|_| PyCallbackError::runtime_error("optimizer is already borrowed"))?;
+        match &mut *g {
+            PyOptimKind::AdamW(o) => {
+                o.step_with_guard_buffer(ctrl).map_err(map_err)?;
+                bump_autocast_epoch();
+                Ok(())
+            }
+            _ => Err(PyCallbackError::type_error(
+                "step_with_guard_buffer is only supported on AdamW",
+            )),
+        }
     }
 
     fn zero_grad(&self) -> Result<(), PyCallbackError> {
@@ -107,7 +134,7 @@ impl PySched {
     }
 }
 
-fn extract_param_list<B: JitBackend + TrainBackend + 'static>(
+pub(crate) fn extract_param_list<B: JitBackend + TrainBackend + 'static>(
     rt: &ScriptRuntime<B>,
     arg: &PyArg<'_>,
 ) -> Result<Vec<Parameter<B>>, PyCallbackError> {
@@ -137,7 +164,138 @@ fn extract_param_list<B: JitBackend + TrainBackend + 'static>(
     Ok(params)
 }
 
-/// Registers NN layers, optimizers, gradient clipping, and LR schedulers onto `module`.
+const MODULE_BASE_PY: &str = r#"
+class Module:
+    def __init__(self):
+        self._training = True
+
+    def train(self, mode=True):
+        self._train_walk(bool(mode), {})
+        return self
+
+    def _train_walk(self, mode, seen):
+        oid = id(self)
+        if oid in seen:
+            return
+        seen[oid] = True
+        self._training = mode
+        def _walk_val(v):
+            vid = id(v)
+            if isinstance(v, Module):
+                v._train_walk(mode, seen)
+            elif isinstance(v, (list, tuple)):
+                if vid in seen:
+                    return
+                seen[vid] = True
+                for item in v:
+                    _walk_val(item)
+            elif isinstance(v, dict):
+                if vid in seen:
+                    return
+                seen[vid] = True
+                for item in v.values():
+                    _walk_val(item)
+        for _, v in self.__dict__.items():
+            _walk_val(v)
+
+    def eval(self):
+        return self.train(False)
+
+    def named_parameters(self, prefix=""):
+        out = []
+        self._collect_named_params(prefix, {}, {}, out)
+        return out
+
+    def _collect_named_params(self, prefix, seen_params, seen_objs, out):
+        oid = id(self)
+        if oid in seen_objs:
+            return
+        seen_objs[oid] = True
+        def _add(name, p):
+            pid = p._var_id
+            if pid not in seen_params:
+                seen_params[pid] = True
+                out.append((name, p))
+        def _collect(key, val):
+            full = (prefix + "." + key) if prefix else key
+            tname = type(val).__name__
+            if tname == "Parameter":
+                _add(full, val)
+            elif tname in ("Linear", "LayerNorm"):
+                _add(full + ".weight", val.weight)
+                b = val.bias
+                if b is not None:
+                    _add(full + ".bias", b)
+            elif tname in ("Embedding", "RmsNorm"):
+                _add(full + ".weight", val.weight)
+            elif isinstance(val, Module):
+                val._collect_named_params(full, seen_params, seen_objs, out)
+            elif isinstance(val, (list, tuple)):
+                vid = id(val)
+                if vid in seen_objs:
+                    return
+                seen_objs[vid] = True
+                for i, item in enumerate(val):
+                    _collect(key + "." + str(i), item)
+            elif isinstance(val, dict):
+                vid = id(val)
+                if vid in seen_objs:
+                    return
+                seen_objs[vid] = True
+                for dk in sorted(val.keys(), key=lambda x: str(x)):
+                    _collect(key + "." + str(dk), val[dk])
+        items = sorted(self.__dict__.items(), key=lambda kv: kv[0])
+        for k, v in items:
+            if k.startswith("_"):
+                continue
+            _collect(k, v)
+
+    def parameters(self):
+        return [p for _, p in self.named_parameters()]
+
+    def num_parameters(self):
+        total = 0
+        for p in self.parameters():
+            total += p.numel
+        return total
+
+    def zero_grad(self):
+        for p in self.parameters():
+            p.zero_grad()
+
+    def state_dict(self):
+        sd = {}
+        for k, p in self.named_parameters():
+            sd[k] = p.detach()
+        return sd
+
+    def load_state_dict(self, sd, strict=True):
+        params = dict(self.named_parameters())
+        missing = [k for k in params if k not in sd]
+        unexpected = [k for k in sd if k not in params]
+        if strict and (missing or unexpected):
+            raise KeyError(
+                "state_dict mismatch: missing=" + str(missing) + " unexpected=" + str(unexpected)
+            )
+        # Pre-validate all shapes before mutating any parameter (atomic state_dict load).
+        to_copy = []
+        for k, p in params.items():
+            if k in sd:
+                src = sd[k]
+                if p.shape != src.shape:
+                    raise ValueError(
+                        "shape mismatch for `" + k + "`: expected " + str(p.shape) + ", got " + str(src.shape)
+                    )
+                to_copy.append((p, src))
+        for p, src in to_copy:
+            p.copy_from_(src)
+        return {"missing": missing, "unexpected": unexpected}
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+"#;
+
+/// Registers NN layers, `Module` base class, optimizers, gradient clipping, and LR schedulers.
 pub(crate) fn bind_nn_and_optim_api<B: JitBackend + TrainBackend + 'static>(
     vm: &PyVm,
     rt: Rc<ScriptRuntime<B>>,
@@ -146,6 +304,7 @@ pub(crate) fn bind_nn_and_optim_api<B: JitBackend + TrainBackend + 'static>(
     bind_layers(vm, Rc::clone(&rt), m)?;
     bind_optimizers(vm, Rc::clone(&rt), m)?;
     bind_schedulers(vm, rt, m)?;
+    vm.exec_in_module(m, MODULE_BASE_PY, "<tensa.Module>")?;
     Ok(())
 }
 
@@ -166,6 +325,12 @@ fn bind_layers<B: JitBackend + TrainBackend + 'static>(
                 let out_f = usize::try_from(args[1].as_int()?)
                     .map_err(|_| PyCallbackError::value_error("out_features must be >= 1"))?;
                 let use_bias = args[2].as_bool()?;
+                let bias_elems = if use_bias { out_f } else { 0 };
+                let req = in_f
+                    .saturating_mul(out_f)
+                    .saturating_add(bias_elems)
+                    .saturating_mul(4);
+                rt.check_vram_budget(req)?;
                 let layer = Linear::new(&rt.device, in_f, out_f, use_bias).map_err(map_err)?;
                 Ok(PyReturn::userdata(rt.types.linear, layer))
             },
