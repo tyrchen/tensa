@@ -284,23 +284,41 @@ pub fn sample_from_logits(
         .ok_or_else(|| LmError::NumericalInstability("empty distribution".to_owned()))
 }
 
-/// Fast-path `Stage::Music` sampler operating strictly on the `32,768` active music logits plus
-/// `(eos_logit, im_end_logit)`, avoiding 280k-element allocation and full-vocab scans while
-/// producing bit-identical sampling distributions to `apply_stage_vocab_mask` +
-/// `apply_window_repetition_penalty` + `sample_from_logits`.
+/// Draws one token ID from a normalized truncated distribution `[(token_id, prob)]`.
+///
+/// # Errors
+/// Returns [`LmError::NumericalInstability`] if `dist` is empty.
+pub fn sample_from_distribution(dist: &[(u32, f32)], rng: &mut DeterministicRng) -> LmResult<u32> {
+    let u = f64::from(rng.next_f32());
+    let mut acc = 0.0f64;
+    for &(id, prob) in dist {
+        acc += f64::from(prob);
+        if u < acc {
+            return Ok(id);
+        }
+    }
+    dist.last()
+        .map(|&(id, _)| id)
+        .ok_or_else(|| LmError::NumericalInstability("empty distribution".to_owned()))
+}
+
+/// Computes the exact truncated FP32 probability distribution strictly over the `32,768` music
+/// tokens plus `(eos_logit, im_end_logit)`, applying windowed repetition penalty over `recent_ids`.
+///
+/// Produces bit-identical distributions to `apply_stage_vocab_mask` +
+/// `apply_window_repetition_penalty` + `truncated_distribution` without allocating a 280k vector.
 ///
 /// # Errors
 /// Returns [`LmError::NumericalInstability`] if any logit is NaN or all logits are non-finite.
 #[allow(clippy::too_many_arguments)]
-pub fn sample_music_sliced(
+pub fn truncated_music_distribution(
     music_logits: &mut [f32],
     mut eos_logit: f32,
     mut im_end_logit: f32,
     vocab: &VocabLayout,
     recent_ids: &[u32],
     params: &SamplingParams,
-    rng: &mut DeterministicRng,
-) -> LmResult<u32> {
+) -> LmResult<Vec<(u32, f32)>> {
     if params.window > 0 && params.penalty > 1.0 && !recent_ids.is_empty() {
         let start = recent_ids.len().saturating_sub(params.window);
         if let Some(tail) = recent_ids.get(start..) {
@@ -414,20 +432,41 @@ pub fn sample_music_sliced(
     pairs.truncate(keep_p.max(1));
 
     let final_sum: f64 = pairs.iter().map(|&(_, e)| f64::from(e)).sum();
-    let u = f64::from(rng.next_f32());
-    let mut acc = 0.0f64;
-    for &(id, e) in &pairs {
+    for (_, p) in &mut pairs {
         #[allow(clippy::cast_possible_truncation)]
-        let prob = (f64::from(e) / final_sum) as f32;
-        acc += f64::from(prob);
-        if u < acc {
-            return Ok(id);
+        {
+            *p = (f64::from(*p) / final_sum) as f32;
         }
     }
-    pairs
-        .last()
-        .map(|&(id, _)| id)
-        .ok_or_else(|| LmError::NumericalInstability("empty distribution".to_owned()))
+    Ok(pairs)
+}
+
+/// Fast-path `Stage::Music` sampler operating strictly on the `32,768` active music logits plus
+/// `(eos_logit, im_end_logit)`, avoiding 280k-element allocation and full-vocab scans while
+/// producing bit-identical sampling distributions to `apply_stage_vocab_mask` +
+/// `apply_window_repetition_penalty` + `sample_from_logits`.
+///
+/// # Errors
+/// Returns [`LmError::NumericalInstability`] if any logit is NaN or all logits are non-finite.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_music_sliced(
+    music_logits: &mut [f32],
+    eos_logit: f32,
+    im_end_logit: f32,
+    vocab: &VocabLayout,
+    recent_ids: &[u32],
+    params: &SamplingParams,
+    rng: &mut DeterministicRng,
+) -> LmResult<u32> {
+    let dist = truncated_music_distribution(
+        music_logits,
+        eos_logit,
+        im_end_logit,
+        vocab,
+        recent_ids,
+        params,
+    )?;
+    sample_from_distribution(&dist, rng)
 }
 
 #[cfg(test)]

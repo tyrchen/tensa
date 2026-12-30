@@ -138,13 +138,14 @@ impl LoopDepth {
         map
     }
 
-    /// Default 5 logical layer tap indices for the `DSpark` drafter (`clade:RES-186`).
+    /// Default 5 logical layer tap indices for the `DSpark` drafter (matching upstream
+    /// `ACE-Music-V1-Flash/drafter/config.json` `target_layer_ids_by_depth`).
     #[must_use]
     pub const fn default_drafter_taps(self) -> [usize; 5] {
         match self {
-            Self::One => [1, 6, 11, 16, 21],
-            Self::Two => [1, 8, 15, 22, 29],
-            Self::Three => [1, 10, 19, 28, 37],
+            Self::One => [1, 6, 15, 18, 21],
+            Self::Two => [1, 6, 23, 26, 29],
+            Self::Three => [1, 6, 31, 34, 37],
         }
     }
 }

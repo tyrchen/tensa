@@ -93,6 +93,8 @@ pub struct ModelManifest {
     pub loop_config: LoopBoundaryConfig,
     /// Optional `DSpark` drafter weights (`drafter/model.safetensors`).
     pub drafter_weights: Option<PathBuf>,
+    /// Optional `DSpark` drafter configuration (`drafter/config.json`).
+    pub drafter_config: Option<PathBuf>,
     /// `DiT` weights (`dit/weights.safetensors`).
     pub dit_weights: PathBuf,
     /// `DiT` tokenizer directory (`dit/tokenizer`).
@@ -249,6 +251,8 @@ impl ModelManifest {
 
         let drafter_weights =
             optional_safe_join_canonical(&root_canon, Path::new("drafter/model.safetensors"))?;
+        let drafter_config =
+            optional_safe_join_canonical(&root_canon, Path::new("drafter/config.json"))?;
 
         let dit_weights = safe_join_canonical(&root_canon, Path::new("dit/weights.safetensors"))?;
         let dit_tokenizer_dir = safe_join_canonical(&root_canon, Path::new("dit/tokenizer"))?;
@@ -295,6 +299,7 @@ impl ModelManifest {
             loop_initial_state,
             loop_config,
             drafter_weights,
+            drafter_config,
             dit_weights,
             dit_tokenizer_dir,
             dit_config,

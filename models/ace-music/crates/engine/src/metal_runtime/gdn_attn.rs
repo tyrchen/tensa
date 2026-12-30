@@ -643,8 +643,9 @@ pub fn encode_sdpa_gqa_gated_bf16(
     let has_gate: u32 = u32::from(gate.is_some());
     let gate_slice = gate.unwrap_or(query);
 
-    // 1) Decode fast path: 4-warp Split-KV with vectorized bfloat4 loads for head_dim == 256
-    if params.l_q == 1
+    // 1) Decode / speculative verify fast path (`l_q <= 16`): 4-warp Split-KV with vectorized
+    //    bfloat4 loads for head_dim == 256 (works for both causal verify and bidirectional draft).
+    if params.l_q <= 16
         && params.l_k >= 16
         && (params.head_dim != 256
             || (query.offset().is_multiple_of(8)

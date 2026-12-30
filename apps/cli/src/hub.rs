@@ -28,8 +28,9 @@ pub const DEFAULT_MODEL_PRESET: &str = "oq4e-mtp";
 /// Companion repo providing `tokenizer.json` + `chat_template.jinja` for weights-only MTP repos.
 pub const DEFAULT_TOKENIZER_REPO: &str = "mlx-community/Qwen4-35B-A3B-4bit-text";
 
-/// Exact minimal pre-quantized 4-bit file set from `ACE-Music/ACE-Music-V1-Flash` (~7.5 GB total
-/// using official `lm-mlx-4bit/model.safetensors` 1.05 GB instead of 3.6 GB BF16 `lm/`).
+/// Exact minimal pre-quantized 4-bit + `DSpark` drafter file set from
+/// `ACE-Music/ACE-Music-V1-Flash` (~10.5 GB total: `lm-mlx-4bit/` 1.05 GB + `drafter/` 2.9 GB +
+/// `dit/` + `decoder/`).
 pub const ACE_MUSIC_REQUIRED_FILES: &[&str] = &[
     "config.json",
     "decoder/config.json",
@@ -40,6 +41,8 @@ pub const ACE_MUSIC_REQUIRED_FILES: &[&str] = &[
     "dit/tokenizer/vocab.json",
     "dit/tokenizer/merges.txt",
     "dit/weights.safetensors",
+    "drafter/config.json",
+    "drafter/model.safetensors",
     "lm-mlx-4bit/config.json",
     "lm-mlx-4bit/tokenizer.json",
     "lm-mlx-4bit/tokenizer_config.json",

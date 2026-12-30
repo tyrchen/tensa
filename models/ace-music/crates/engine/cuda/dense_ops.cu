@@ -989,6 +989,184 @@ TENSA_KERNEL_BOUNDS(128, 4) qmv_int4_g32_bf16(
     }
 }
 
+/// Compile-time-M multi-row (`2 <= M <= 8`) Group-32 symmetric INT8 QMV (2 rows/warp = 8 rows/block).
+template <uint M_STATIC>
+__device__ __forceinline__ void qmv_multi_int8_impl(
+    const bf16_t* x,
+    const signed char* w,
+    const bf16_t* scales,
+    const bf16_t* bias,
+    bf16_t* y,
+    uint k_dim,
+    uint n_dim,
+    uint has_bias
+) {
+    const uint tgid = threadgroup_position_in_grid().x;
+    const uint sgitg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    const uint row0 = (tgid * 4u + sgitg) * 2u;
+    if (row0 >= n_dim) return;
+
+    const uint num_groups = k_dim >> 5;
+    const uint r0 = row0;
+    const uint r1 = min(row0 + 1u, n_dim - 1u);
+    const signed char* w0 = w + static_cast<ulong>(r0) * k_dim;
+    const signed char* w1 = w + static_cast<ulong>(r1) * k_dim;
+    const bf16_t* s0 = scales + static_cast<ulong>(r0) * num_groups;
+    const bf16_t* s1 = scales + static_cast<ulong>(r1) * num_groups;
+
+    float acc0[M_STATIC];
+    float acc1[M_STATIC];
+    #pragma unroll
+    for (uint m = 0u; m < M_STATIC; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+
+    const uint g_sub = lane >> 2;
+    const uint l_off = (lane & 3u) << 3;
+    for (uint g = g_sub; g < num_groups; g += 8u) {
+        const uint idx = (g << 5) + l_off;
+        const float sc0 = bf16_to_f32(__ldg(s0 + g));
+        const float sc1 = bf16_to_f32(__ldg(s1 + g));
+        const uint2 p0 = __ldg(reinterpret_cast<const uint2*>(w0 + idx));
+        const uint2 p1 = __ldg(reinterpret_cast<const uint2*>(w1 + idx));
+        const signed char* b0 = reinterpret_cast<const signed char*>(&p0);
+        const signed char* b1 = reinterpret_cast<const signed char*>(&p1);
+        const float w0_0 = float(b0[0]) * sc0, w0_1 = float(b0[1]) * sc0, w0_2 = float(b0[2]) * sc0, w0_3 = float(b0[3]) * sc0;
+        const float w0_4 = float(b0[4]) * sc0, w0_5 = float(b0[5]) * sc0, w0_6 = float(b0[6]) * sc0, w0_7 = float(b0[7]) * sc0;
+        const float w1_0 = float(b1[0]) * sc1, w1_1 = float(b1[1]) * sc1, w1_2 = float(b1[2]) * sc1, w1_3 = float(b1[3]) * sc1;
+        const float w1_4 = float(b1[4]) * sc1, w1_5 = float(b1[5]) * sc1, w1_6 = float(b1[6]) * sc1, w1_7 = float(b1[7]) * sc1;
+        #pragma unroll
+        for (uint m = 0u; m < M_STATIC; ++m) {
+            const uint4 xr = __ldg(reinterpret_cast<const uint4*>(x + static_cast<ulong>(m) * k_dim + idx));
+            const float x0 = bf16_to_f32(xr.x & 0xffffu), x1 = bf16_to_f32(xr.x >> 16);
+            const float x2 = bf16_to_f32(xr.y & 0xffffu), x3 = bf16_to_f32(xr.y >> 16);
+            const float x4 = bf16_to_f32(xr.z & 0xffffu), x5 = bf16_to_f32(xr.z >> 16);
+            const float x6 = bf16_to_f32(xr.w & 0xffffu), x7 = bf16_to_f32(xr.w >> 16);
+            acc0[m] += fmaf(x0, w0_0, fmaf(x1, w0_1, fmaf(x2, w0_2, fmaf(x3, w0_3, fmaf(x4, w0_4, fmaf(x5, w0_5, fmaf(x6, w0_6, x7 * w0_7)))))));
+            acc1[m] += fmaf(x0, w1_0, fmaf(x1, w1_1, fmaf(x2, w1_2, fmaf(x3, w1_3, fmaf(x4, w1_4, fmaf(x5, w1_5, fmaf(x6, w1_6, x7 * w1_7)))))));
+        }
+    }
+    const float bias0 = (has_bias != 0u) ? bf16_to_f32(bias[r0]) : 0.0f;
+    const float bias1 = (has_bias != 0u) ? bf16_to_f32(bias[r1]) : 0.0f;
+    #pragma unroll
+    for (uint m = 0u; m < M_STATIC; ++m) {
+        const float v0 = simd_sum(acc0[m]);
+        const float v1 = simd_sum(acc1[m]);
+        if (lane == 0u) {
+            const ulong yb = static_cast<ulong>(m) * n_dim;
+            y[yb + row0] = f32_to_bf16(v0 + bias0);
+            if (row0 + 1u < n_dim) y[yb + row0 + 1u] = f32_to_bf16(v1 + bias1);
+        }
+    }
+}
+
+/// Compile-time-M multi-row (`2 <= M <= 8`) Group-32 affine INT4 QMV (2 rows/warp = 8 rows/block).
+template <uint M_STATIC>
+__device__ __forceinline__ void qmv_multi_int4_impl(
+    const bf16_t* x,
+    const uint* packed,
+    const bf16_t* scales,
+    const bf16_t* q_biases,
+    const bf16_t* bias,
+    bf16_t* y,
+    uint k_dim,
+    uint n_dim,
+    uint has_bias
+) {
+    const uint tgid = threadgroup_position_in_grid().x;
+    const uint sgitg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    const uint row0 = (tgid * 4u + sgitg) * 2u;
+    if (row0 >= n_dim) return;
+
+    const uint num_groups = k_dim >> 5;
+    const uint packed_stride = k_dim >> 3;
+    const uint r0 = row0;
+    const uint r1 = min(row0 + 1u, n_dim - 1u);
+    const uint* p0 = packed + static_cast<ulong>(r0) * packed_stride;
+    const uint* p1 = packed + static_cast<ulong>(r1) * packed_stride;
+    const bf16_t* s0 = scales + static_cast<ulong>(r0) * num_groups;
+    const bf16_t* s1 = scales + static_cast<ulong>(r1) * num_groups;
+    const bf16_t* z0 = q_biases + static_cast<ulong>(r0) * num_groups;
+    const bf16_t* z1 = q_biases + static_cast<ulong>(r1) * num_groups;
+
+    float acc0[M_STATIC];
+    float acc1[M_STATIC];
+    #pragma unroll
+    for (uint m = 0u; m < M_STATIC; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+
+    const uint g_sub = lane >> 2;
+    const uint w_sub = lane & 3u;
+    for (uint g = g_sub; g < num_groups; g += 8u) {
+        const uint w_idx = (g << 2) + w_sub;
+        const uint k_idx = w_idx << 3;
+        const uint u0 = __ldg(p0 + w_idx);
+        const uint u1 = __ldg(p1 + w_idx);
+        const float sc0 = bf16_to_f32(__ldg(s0 + g)), zb0 = bf16_to_f32(__ldg(z0 + g));
+        const float sc1 = bf16_to_f32(__ldg(s1 + g)), zb1 = bf16_to_f32(__ldg(z1 + g));
+        const float w0_0 = fmaf(float(u0 & 0xFu), sc0, zb0), w0_1 = fmaf(float((u0 >> 4) & 0xFu), sc0, zb0);
+        const float w0_2 = fmaf(float((u0 >> 8) & 0xFu), sc0, zb0), w0_3 = fmaf(float((u0 >> 12) & 0xFu), sc0, zb0);
+        const float w0_4 = fmaf(float((u0 >> 16) & 0xFu), sc0, zb0), w0_5 = fmaf(float((u0 >> 20) & 0xFu), sc0, zb0);
+        const float w0_6 = fmaf(float((u0 >> 24) & 0xFu), sc0, zb0), w0_7 = fmaf(float(u0 >> 28), sc0, zb0);
+        const float w1_0 = fmaf(float(u1 & 0xFu), sc1, zb1), w1_1 = fmaf(float((u1 >> 4) & 0xFu), sc1, zb1);
+        const float w1_2 = fmaf(float((u1 >> 8) & 0xFu), sc1, zb1), w1_3 = fmaf(float((u1 >> 12) & 0xFu), sc1, zb1);
+        const float w1_4 = fmaf(float((u1 >> 16) & 0xFu), sc1, zb1), w1_5 = fmaf(float((u1 >> 20) & 0xFu), sc1, zb1);
+        const float w1_6 = fmaf(float((u1 >> 24) & 0xFu), sc1, zb1), w1_7 = fmaf(float(u1 >> 28), sc1, zb1);
+        #pragma unroll
+        for (uint m = 0u; m < M_STATIC; ++m) {
+            const uint4 xr = __ldg(reinterpret_cast<const uint4*>(x + static_cast<ulong>(m) * k_dim + k_idx));
+            const float x0 = bf16_to_f32(xr.x & 0xffffu), x1 = bf16_to_f32(xr.x >> 16);
+            const float x2 = bf16_to_f32(xr.y & 0xffffu), x3 = bf16_to_f32(xr.y >> 16);
+            const float x4 = bf16_to_f32(xr.z & 0xffffu), x5 = bf16_to_f32(xr.z >> 16);
+            const float x6 = bf16_to_f32(xr.w & 0xffffu), x7 = bf16_to_f32(xr.w >> 16);
+            acc0[m] += fmaf(x0, w0_0, fmaf(x1, w0_1, fmaf(x2, w0_2, fmaf(x3, w0_3, fmaf(x4, w0_4, fmaf(x5, w0_5, fmaf(x6, w0_6, x7 * w0_7)))))));
+            acc1[m] += fmaf(x0, w1_0, fmaf(x1, w1_1, fmaf(x2, w1_2, fmaf(x3, w1_3, fmaf(x4, w1_4, fmaf(x5, w1_5, fmaf(x6, w1_6, x7 * w1_7)))))));
+        }
+    }
+    const float bias0 = (has_bias != 0u) ? bf16_to_f32(bias[r0]) : 0.0f;
+    const float bias1 = (has_bias != 0u) ? bf16_to_f32(bias[r1]) : 0.0f;
+    #pragma unroll
+    for (uint m = 0u; m < M_STATIC; ++m) {
+        const float v0 = simd_sum(acc0[m]);
+        const float v1 = simd_sum(acc1[m]);
+        if (lane == 0u) {
+            const ulong yb = static_cast<ulong>(m) * n_dim;
+            y[yb + row0] = f32_to_bf16(v0 + bias0);
+            if (row0 + 1u < n_dim) y[yb + row0 + 1u] = f32_to_bf16(v1 + bias1);
+        }
+    }
+}
+
+#define DEFINE_QMV_MULTI_INT8(M) \
+TENSA_KERNEL_BOUNDS(128, 4) qmv_m##M##_int8_g32_bf16( \
+    TENSA_GRID_PARAM, const bf16_t* x, const signed char* w, const bf16_t* scales, \
+    const bf16_t* bias, bf16_t* y, uint k_dim, uint n_dim, uint has_bias \
+) { qmv_multi_int8_impl<M>(x, w, scales, bias, y, k_dim, n_dim, has_bias); }
+
+#define DEFINE_QMV_MULTI_INT4(M) \
+TENSA_KERNEL_BOUNDS(128, 4) qmv_m##M##_int4_g32_bf16( \
+    TENSA_GRID_PARAM, const bf16_t* x, const uint* packed, const bf16_t* scales, \
+    const bf16_t* q_biases, const bf16_t* bias, bf16_t* y, uint k_dim, uint n_dim, uint has_bias \
+) { qmv_multi_int4_impl<M>(x, packed, scales, q_biases, bias, y, k_dim, n_dim, has_bias); }
+
+DEFINE_QMV_MULTI_INT8(2)
+DEFINE_QMV_MULTI_INT8(3)
+DEFINE_QMV_MULTI_INT8(4)
+DEFINE_QMV_MULTI_INT8(5)
+DEFINE_QMV_MULTI_INT8(6)
+DEFINE_QMV_MULTI_INT8(7)
+DEFINE_QMV_MULTI_INT8(8)
+
+DEFINE_QMV_MULTI_INT4(2)
+DEFINE_QMV_MULTI_INT4(3)
+DEFINE_QMV_MULTI_INT4(4)
+DEFINE_QMV_MULTI_INT4(5)
+DEFINE_QMV_MULTI_INT4(6)
+DEFINE_QMV_MULTI_INT4(7)
+DEFINE_QMV_MULTI_INT4(8)
+
+#undef DEFINE_QMV_MULTI_INT8
+#undef DEFINE_QMV_MULTI_INT4
+
 /// SM80+ BF16 Tensor Core tiled `32x64x32` Group-32 symmetric INT8 QMM.
 /// Grid: `(ceil(N / 64), ceil(M / 32), 1)`, Block: `(128, 1, 1)`.
 TENSA_KERNEL_BOUNDS(128, 4) qmm_int8_g32_tc_bf16(
@@ -1244,4 +1422,112 @@ TENSA_KERNEL embed_lookup_int4_g32_bf16(
         val = f32_to_bf16(fmaf(static_cast<float>(q), sc, qb));
     }
     out[static_cast<ulong>(l) * hidden_size + d] = val;
+}
+
+// Plain Qwen3 RMSNorm (weight * x / sqrt(mean(x^2) + eps), no +1 offset) for DSpark.
+TENSA_KERNEL rmsnorm_plain_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const bf16_t* weight,
+    bf16_t* y,
+    uint num_rows,
+    uint dim,
+    float eps
+) {
+    const uint tgid = threadgroup_position_in_grid().x;
+    const uint tid = thread_index_in_threadgroup();
+    const uint tg_size = threads_per_threadgroup().x;
+    if (tgid >= num_rows) return;
+    __shared__ float shared_sum[8];
+
+    const ulong base = static_cast<ulong>(tgid) * static_cast<ulong>(dim);
+    float partial = 0.0f;
+    for (uint d = tid; d < dim; d += tg_size) {
+        float v = bf16_to_f32(x[base + d]);
+        partial = fmaf(v, v, partial);
+    }
+    const float sg = simd_sum(partial);
+    const uint simd_id = tid >> 5;
+    const uint lane = tid & 31u;
+    if (lane == 0u) shared_sum[simd_id] = sg;
+    __syncthreads();
+
+    const uint num_sg = (tg_size + 31u) >> 5;
+    if (simd_id == 0u) {
+        float v = (lane < num_sg) ? shared_sum[lane] : 0.0f;
+        float total = simd_sum(v);
+        if (lane == 0u) shared_sum[0] = 1.0f / sqrtf(total / static_cast<float>(dim) + eps);
+    }
+    __syncthreads();
+
+    const float inv_rms = shared_sum[0];
+    for (uint d = tid; d < dim; d += tg_size) {
+        y[base + d] = f32_to_bf16(bf16_to_f32(x[base + d]) * inv_rms * bf16_to_f32(weight[d]));
+    }
+}
+
+// Fused residual add + plain Qwen3 RMSNorm for DSpark layers.
+TENSA_KERNEL add_rmsnorm_plain_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* a,
+    const bf16_t* b,
+    const bf16_t* weight,
+    bf16_t* res_out,
+    bf16_t* norm_out,
+    uint num_rows,
+    uint dim,
+    float eps
+) {
+    const uint tgid = threadgroup_position_in_grid().x;
+    const uint tid = thread_index_in_threadgroup();
+    const uint tg_size = threads_per_threadgroup().x;
+    if (tgid >= num_rows) return;
+    __shared__ float shared_sum[8];
+
+    const ulong base = static_cast<ulong>(tgid) * static_cast<ulong>(dim);
+    float partial = 0.0f;
+    for (uint d = tid; d < dim; d += tg_size) {
+        bf16_t rv_bf = f32_to_bf16(bf16_to_f32(a[base + d]) + bf16_to_f32(b[base + d]));
+        res_out[base + d] = rv_bf;
+        float rv = bf16_to_f32(rv_bf);
+        partial = fmaf(rv, rv, partial);
+    }
+    const float sg = simd_sum(partial);
+    const uint simd_id = tid >> 5;
+    const uint lane = tid & 31u;
+    if (lane == 0u) shared_sum[simd_id] = sg;
+    __syncthreads();
+
+    const uint num_sg = (tg_size + 31u) >> 5;
+    if (simd_id == 0u) {
+        float v = (lane < num_sg) ? shared_sum[lane] : 0.0f;
+        float total = simd_sum(v);
+        if (lane == 0u) shared_sum[0] = 1.0f / sqrtf(total / static_cast<float>(dim) + eps);
+    }
+    __syncthreads();
+
+    const float inv_rms = shared_sum[0];
+    for (uint d = tid; d < dim; d += tg_size) {
+        norm_out[base + d] =
+            f32_to_bf16(bf16_to_f32(res_out[base + d]) * inv_rms * bf16_to_f32(weight[d]));
+    }
+}
+
+// Scatters src[num_rows, dim] into dst[num_rows, num_taps * dim] at column tap_slot * dim.
+TENSA_KERNEL scatter_tap_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* src,
+    bf16_t* dst,
+    uint num_rows,
+    uint dim,
+    uint tap_slot,
+    uint num_taps
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint d = gid.x;
+    const uint r = gid.y;
+    if (d >= dim || r >= num_rows) return;
+    const ulong dst_stride = static_cast<ulong>(num_taps) * static_cast<ulong>(dim);
+    dst[static_cast<ulong>(r) * dst_stride + static_cast<ulong>(tap_slot) * dim + d] =
+        src[static_cast<ulong>(r) * dim + d];
 }

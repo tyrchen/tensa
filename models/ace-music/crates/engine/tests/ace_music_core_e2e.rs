@@ -267,9 +267,9 @@ fn core_e2e_bpm_serde_ordering_and_conversions() {
 #[test]
 fn core_e2e_loop_depth_all_variants_layer_maps_and_serde() {
     let cases = [
-        (1u8, LoopDepth::One, 24usize, [1, 6, 11, 16, 21]),
-        (2u8, LoopDepth::Two, 32usize, [1, 8, 15, 22, 29]),
-        (3u8, LoopDepth::Three, 40usize, [1, 10, 19, 28, 37]),
+        (1u8, LoopDepth::One, 24usize, [1, 6, 15, 18, 21]),
+        (2u8, LoopDepth::Two, 32usize, [1, 6, 23, 26, 29]),
+        (3u8, LoopDepth::Three, 40usize, [1, 6, 31, 34, 37]),
     ];
     for (raw, depth, logical, taps) in cases {
         assert_eq!(LoopDepth::try_from(raw).expect("valid depth"), depth);

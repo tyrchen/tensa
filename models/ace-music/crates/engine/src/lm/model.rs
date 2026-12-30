@@ -20,15 +20,16 @@ use crate::{
         SafetensorsReader, ScratchArena,
         gdn_attn::{
             CausalConv1dParams, GdnScanParams, SdpaParams, encode_causal_conv1d_silu_bf16,
-            encode_gdn_chunkwise_wy_f32, encode_kv_cache_write_bf16, encode_partial_rope_bf16,
-            encode_sdpa_gqa_gated_bf16, encode_split_q_gate_bf16, gdn_wy_scratch_bytes,
+            encode_gdn_chunkwise_wy_f32, encode_gdn_recurrent_scan_f32, encode_kv_cache_write_bf16,
+            encode_partial_rope_bf16, encode_sdpa_gqa_gated_bf16, encode_split_q_gate_bf16,
+            gdn_wy_scratch_bytes,
         },
         ops::{
             encode_add_bf16, encode_add_rmsnorm_offset_bf16, encode_bf16_to_f32,
             encode_embed_lookup_bf16, encode_embed_lookup_int4_g32_bf16, encode_linear,
-            encode_linear_bf16, encode_loop_ortho_inject_bf16, encode_qmv_int4_g32_slices,
+            encode_linear_bf16, encode_linear_int4_g32_slices, encode_loop_ortho_inject_bf16,
             encode_rmsnorm_gated_bf16, encode_rmsnorm_offset_bf16, encode_scale_rows_bf16_by_f32,
-            encode_swiglu_split_bf16,
+            encode_scatter_tap_bf16, encode_swiglu_split_bf16,
         },
     },
 };
@@ -332,9 +333,122 @@ impl LmState {
     }
 }
 
+/// Reusable GPU scratch capturing per-GDN-visit inputs and target layer taps during
+/// non-destructive speculative verification so [`LoopedQwen35Model::commit_verified_prefix`]
+/// advances GDN recurrent & conv states by exact `keep_len` tokens with zero linear re-compute.
+#[derive(Debug)]
+pub struct SpecVerifyCapture {
+    max_width: usize,
+    gdn_qkv: Vec<MetalBuffer>,
+    gdn_mixed: Vec<MetalBuffer>,
+    gdn_b: Vec<MetalBuffer>,
+    gdn_a: Vec<MetalBuffer>,
+    dummy_conv_out: MetalBuffer,
+    dummy_gdn_y: MetalBuffer,
+    taps_cat: MetalBuffer,
+    num_taps: usize,
+    hidden_size: usize,
+    last_width: usize,
+}
+
+impl SpecVerifyCapture {
+    /// Allocates reusable speculative verification capture buffers for `cfg` up to `max_width`
+    /// tokens per round (`<= 8` for `ACE-Music-V1-Flash`).
+    ///
+    /// # Errors
+    /// Returns [`LmError::Metal`] if buffer allocation fails.
+    pub fn new(
+        ctx: &MetalContext,
+        cfg: &LoopedQwen35Config,
+        max_width: usize,
+        num_taps: usize,
+    ) -> LmResult<Self> {
+        let max_w = max_width.max(1);
+        let n_taps = num_taps.max(1);
+        let conv_dim = cfg.gdn_conv_dim();
+        let val_dim = cfg.gdn_num_v_heads * cfg.gdn_head_v_dim;
+        let gdn_visits = cfg
+            .logical_layer_map()
+            .into_iter()
+            .filter(|&p| !cfg.is_full_attention(p))
+            .count();
+
+        let mut gdn_qkv = Vec::with_capacity(gdn_visits);
+        let mut gdn_mixed = Vec::with_capacity(gdn_visits);
+        let mut gdn_b = Vec::with_capacity(gdn_visits);
+        let mut gdn_a = Vec::with_capacity(gdn_visits);
+        for _ in 0..gdn_visits {
+            gdn_qkv.push(ctx.alloc_buffer(max_w * conv_dim * 2)?);
+            gdn_mixed.push(ctx.alloc_buffer(max_w * conv_dim * 2)?);
+            gdn_b.push(ctx.alloc_buffer(max_w * cfg.gdn_num_v_heads * 2)?);
+            gdn_a.push(ctx.alloc_buffer(max_w * cfg.gdn_num_v_heads * 2)?);
+        }
+        let dummy_conv_out = ctx.alloc_buffer(max_w * conv_dim * 2)?;
+        let dummy_gdn_y = ctx.alloc_buffer(max_w * val_dim * 4)?;
+        let taps_cat = ctx.alloc_buffer(max_w * n_taps * cfg.hidden_size * 2)?;
+        Ok(Self {
+            max_width: max_w,
+            gdn_qkv,
+            gdn_mixed,
+            gdn_b,
+            gdn_a,
+            dummy_conv_out,
+            dummy_gdn_y,
+            taps_cat,
+            num_taps: n_taps,
+            hidden_size: cfg.hidden_size,
+            last_width: 0,
+        })
+    }
+
+    /// Returns a GPU slice covering the leading `keep_len` rows of captured concatenated target
+    /// taps (`[keep_len, num_taps * hidden_size]` BF16) for feeding
+    /// `DSparkDrafter::update_context`.
+    ///
+    /// # Errors
+    /// Returns [`LmError::Config`] if `keep_len > last_width`.
+    pub fn taps_slice(&self, keep_len: usize) -> LmResult<crate::metal_runtime::BufferSlice<'_>> {
+        if keep_len > self.last_width {
+            return Err(LmError::Config(format!(
+                "requested {keep_len} tap rows exceeds last verified width {}",
+                self.last_width
+            )));
+        }
+        let row_bytes = self.num_taps * self.hidden_size * 2;
+        Ok(self.taps_cat.subslice(0, keep_len * row_bytes)?)
+    }
+}
+
+/// Multi-row stage-sliced logits returned by speculative block verification and drafting.
+#[derive(Debug, Clone)]
+pub enum StageBlockLogits {
+    /// `Stage::Music` sliced logits (`[rows, music_count]` plus per-row `eos` and `im_end`).
+    Music {
+        /// Number of rows.
+        rows: usize,
+        /// Number of music vocabulary entries (`last_music_id - first_music_id + 1`).
+        music_count: usize,
+        /// Flattened `[rows, music_count]` FP32 music logits.
+        music: Vec<f32>,
+        /// Per-row `eos_token_id` FP32 logits (`[rows]`).
+        eos: Vec<f32>,
+        /// Per-row `im_end_token_id` FP32 logits (`[rows]`).
+        im_end: Vec<f32>,
+    },
+    /// Full-vocabulary `[rows, vocab_size]` FP32 logits (`Stage::Plan` / `Stage::Abc`).
+    Full {
+        /// Number of rows.
+        rows: usize,
+        /// Vocabulary size (`vocab.vocab_size`).
+        vocab_size: usize,
+        /// Flattened `[rows, vocab_size]` FP32 logits.
+        logits: Vec<f32>,
+    },
+}
+
 /// Tied token embedding / LM-head table stored in either BF16 or group-32 affine INT4.
 #[derive(Debug)]
-enum EmbedTable {
+pub(crate) enum EmbedTable {
     Bf16(MetalBuffer),
     Int4G32 {
         packed: MetalBuffer,
@@ -360,7 +474,7 @@ impl EmbedTable {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_lookup(
+    pub(crate) fn encode_lookup(
         &self,
         ctx: &MetalContext,
         batch: &crate::metal_runtime::CommandBatch,
@@ -406,23 +520,26 @@ impl EmbedTable {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_head_slice(
+    pub(crate) fn encode_head_slice_rows(
         &self,
         ctx: &MetalContext,
         batch: &crate::metal_runtime::CommandBatch,
         input: crate::metal_runtime::BufferSlice<'_>,
         output: crate::metal_runtime::BufferSlice<'_>,
+        rows: usize,
         row_start: usize,
         row_count: usize,
         h_dim: usize,
     ) -> LmResult<()> {
-        if row_count == 0 {
+        if rows == 0 || row_count == 0 {
             return Ok(());
         }
         match self {
             Self::Bf16(buf) => {
                 let slice = buf.subslice(row_start * h_dim * 2, row_count * h_dim * 2)?;
-                encode_linear_bf16(ctx, batch, input, slice, None, output, 1, h_dim, row_count)?;
+                encode_linear_bf16(
+                    ctx, batch, input, slice, None, output, rows, h_dim, row_count,
+                )?;
             }
             Self::Int4G32 {
                 packed,
@@ -437,12 +554,212 @@ impl EmbedTable {
                     scales.subslice(row_start * meta_row_bytes, row_count * meta_row_bytes)?;
                 let b_slice =
                     q_biases.subslice(row_start * meta_row_bytes, row_count * meta_row_bytes)?;
-                encode_qmv_int4_g32_slices(
-                    ctx, batch, input, p_slice, s_slice, b_slice, output, h_dim, row_count,
+                encode_linear_int4_g32_slices(
+                    ctx, batch, input, p_slice, s_slice, b_slice, output, rows, h_dim, row_count,
                 )?;
             }
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_head_slice(
+        &self,
+        ctx: &MetalContext,
+        batch: &crate::metal_runtime::CommandBatch,
+        input: crate::metal_runtime::BufferSlice<'_>,
+        output: crate::metal_runtime::BufferSlice<'_>,
+        row_start: usize,
+        row_count: usize,
+        h_dim: usize,
+    ) -> LmResult<()> {
+        self.encode_head_slice_rows(ctx, batch, input, output, 1, row_start, row_count, h_dim)
+    }
+
+    /// Projects `rows` normalized hidden states `[rows, h_dim]` through the stage-sliced LM head,
+    /// commits `batch`, and reads back [`StageBlockLogits`] in FP32.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(crate) fn project_stage_rows_and_commit(
+        &self,
+        ctx: &MetalContext,
+        batch: crate::metal_runtime::CommandBatch,
+        arena: &ScratchArena,
+        normed_hidden: crate::metal_runtime::BufferSlice<'_>,
+        rows: usize,
+        h_dim: usize,
+        vocab_size: usize,
+        active_stage: Stage,
+        vocab: &VocabLayout,
+    ) -> LmResult<StageBlockLogits> {
+        match active_stage {
+            Stage::Music => {
+                let music_count =
+                    (vocab.last_music_id.saturating_sub(vocab.first_music_id) as usize) + 1;
+                let total_music = rows * music_count;
+                let logits_bf16 = arena.alloc_elems::<bf16>(total_music)?;
+                let logits_f32 = arena.alloc_elems::<f32>(total_music)?;
+                let eos_bf16 = arena.alloc_elems::<bf16>(rows)?;
+                let im_end_bf16 = arena.alloc_elems::<bf16>(rows)?;
+
+                self.encode_head_slice_rows(
+                    ctx,
+                    &batch,
+                    normed_hidden,
+                    logits_bf16,
+                    rows,
+                    vocab.first_music_id as usize,
+                    music_count,
+                    h_dim,
+                )?;
+                self.encode_head_slice_rows(
+                    ctx,
+                    &batch,
+                    normed_hidden,
+                    eos_bf16,
+                    rows,
+                    vocab.eos_token_id as usize,
+                    1,
+                    h_dim,
+                )?;
+                self.encode_head_slice_rows(
+                    ctx,
+                    &batch,
+                    normed_hidden,
+                    im_end_bf16,
+                    rows,
+                    vocab.im_end_token_id as usize,
+                    1,
+                    h_dim,
+                )?;
+                encode_bf16_to_f32(ctx, &batch, logits_bf16, logits_f32, total_music)?;
+                batch.commit_and_wait()?;
+
+                let music = logits_f32.read_vec::<f32>(total_music)?;
+                let eos: Vec<f32> = eos_bf16
+                    .read_vec::<bf16>(rows)?
+                    .into_iter()
+                    .map(bf16::to_f32)
+                    .collect();
+                let im_end: Vec<f32> = im_end_bf16
+                    .read_vec::<bf16>(rows)?
+                    .into_iter()
+                    .map(bf16::to_f32)
+                    .collect();
+                Ok(StageBlockLogits::Music {
+                    rows,
+                    music_count,
+                    music,
+                    eos,
+                    im_end,
+                })
+            }
+            Stage::Plan => {
+                let prefix_rows = (vocab.first_music_id as usize).min(vocab_size);
+                let tail_start = (vocab.last_music_id as usize)
+                    .saturating_add(1)
+                    .min(vocab_size);
+                let tail_rows = vocab_size.saturating_sub(tail_start);
+
+                let pref_bf16 = if prefix_rows > 0 {
+                    let b = arena.alloc_elems::<bf16>(rows * prefix_rows)?;
+                    self.encode_head_slice_rows(
+                        ctx,
+                        &batch,
+                        normed_hidden,
+                        b,
+                        rows,
+                        0,
+                        prefix_rows,
+                        h_dim,
+                    )?;
+                    Some(b)
+                } else {
+                    None
+                };
+                let tail_bf16 = if tail_rows > 0 {
+                    let b = arena.alloc_elems::<bf16>(rows * tail_rows)?;
+                    self.encode_head_slice_rows(
+                        ctx,
+                        &batch,
+                        normed_hidden,
+                        b,
+                        rows,
+                        tail_start,
+                        tail_rows,
+                        h_dim,
+                    )?;
+                    Some(b)
+                } else {
+                    None
+                };
+                batch.commit_and_wait()?;
+
+                let mut full = vec![f32::NEG_INFINITY; rows * vocab_size];
+                if let Some(pb) = pref_bf16 {
+                    let p_vals = pb.read_vec::<bf16>(rows * prefix_rows)?;
+                    for r in 0..rows {
+                        let src = &p_vals[r * prefix_rows..(r + 1) * prefix_rows];
+                        let dst = &mut full[r * vocab_size..r * vocab_size + prefix_rows];
+                        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                            *d = s.to_f32();
+                        }
+                    }
+                }
+                if let Some(tb) = tail_bf16 {
+                    let t_vals = tb.read_vec::<bf16>(rows * tail_rows)?;
+                    for r in 0..rows {
+                        let src = &t_vals[r * tail_rows..(r + 1) * tail_rows];
+                        let dst = &mut full
+                            [r * vocab_size + tail_start..r * vocab_size + tail_start + tail_rows];
+                        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                            *d = s.to_f32();
+                        }
+                    }
+                }
+                Ok(StageBlockLogits::Full {
+                    rows,
+                    vocab_size,
+                    logits: full,
+                })
+            }
+            Stage::Abc => {
+                let text_rows = (vocab.text_limit as usize).min(vocab_size);
+                let text_bf16 = if text_rows > 0 {
+                    let b = arena.alloc_elems::<bf16>(rows * text_rows)?;
+                    self.encode_head_slice_rows(
+                        ctx,
+                        &batch,
+                        normed_hidden,
+                        b,
+                        rows,
+                        0,
+                        text_rows,
+                        h_dim,
+                    )?;
+                    Some(b)
+                } else {
+                    None
+                };
+                batch.commit_and_wait()?;
+
+                let mut full = vec![f32::NEG_INFINITY; rows * vocab_size];
+                if let Some(tb) = text_bf16 {
+                    let vals = tb.read_vec::<bf16>(rows * text_rows)?;
+                    for r in 0..rows {
+                        let src = &vals[r * text_rows..(r + 1) * text_rows];
+                        let dst = &mut full[r * vocab_size..r * vocab_size + text_rows];
+                        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                            *d = s.to_f32();
+                        }
+                    }
+                }
+                Ok(StageBlockLogits::Full {
+                    rows,
+                    vocab_size,
+                    logits: full,
+                })
+            }
+        }
     }
 }
 
@@ -922,6 +1239,264 @@ impl LoopedQwen35Model {
         ))
     }
 
+    /// Exposes the shared tied embedding / LM-head table for zero-copy reuse by `DSparkDrafter`.
+    pub(crate) const fn embed_table(&self) -> &EmbedTable {
+        &self.embed_tokens
+    }
+
+    /// Prefills `token_ids` while capturing the `tap_layers` hidden states for `DSparkDrafter`,
+    /// invoking `on_taps(taps_cat_slice, chunk_len)` after each chunk, and returns the final
+    /// prompt token's stage-sliced logits (`StageBlockLogits` with `rows == 1`).
+    ///
+    /// # Errors
+    /// Returns [`LmError`] on context overflow, empty input, or GPU execution error.
+    pub fn prefill_with_taps<F>(
+        &self,
+        lm_state: &mut LmState,
+        token_ids: &[u32],
+        active_stage: Stage,
+        vocab: &VocabLayout,
+        tap_layers: &[usize],
+        mut on_taps: F,
+    ) -> LmResult<StageBlockLogits>
+    where
+        F: FnMut(crate::metal_runtime::BufferSlice<'_>, usize) -> LmResult<()>,
+    {
+        const PREFILL_CHUNK: usize = 256;
+        if token_ids.is_empty() {
+            return Err(LmError::Config("token_ids must not be empty".to_owned()));
+        }
+        let next_pos = lm_state.pos.saturating_add(token_ids.len());
+        if next_pos > lm_state.max_seq_len {
+            return Err(LmError::ContextOverflow {
+                current: next_pos,
+                limit: lm_state.max_seq_len,
+            });
+        }
+        let max_chunk = token_ids.len().min(PREFILL_CHUNK);
+        let tap_row_bytes = tap_layers.len() * self.cfg.hidden_size * 2;
+        let taps_buf = self.ctx.alloc_buffer((max_chunk * tap_row_bytes).max(4))?;
+
+        let mut offset = 0usize;
+        while offset < token_ids.len() {
+            let end = (offset + PREFILL_CHUNK).min(token_ids.len());
+            let is_last_chunk = end == token_ids.len();
+            let chunk = token_ids
+                .get(offset..end)
+                .ok_or_else(|| LmError::Config("invalid prefill chunk bounds".to_owned()))?;
+            let taps_slice = taps_buf.subslice(0, chunk.len() * tap_row_bytes)?;
+            let maybe = self.forward_chunk_with_spec(
+                lm_state,
+                chunk,
+                active_stage,
+                vocab,
+                is_last_chunk,
+                active_stage == Stage::Music,
+                Some((tap_layers, taps_slice)),
+                None,
+            )?;
+            on_taps(taps_slice, chunk.len())?;
+            if let Some(res) = maybe {
+                return match res {
+                    ChunkLogits::Block(blk) => Ok(blk),
+                    ChunkLogits::MusicSliced(music, eos, im_end) => Ok(StageBlockLogits::Music {
+                        rows: 1,
+                        music_count: music.len(),
+                        music,
+                        eos: vec![eos],
+                        im_end: vec![im_end],
+                    }),
+                    ChunkLogits::Full(logits) => Ok(StageBlockLogits::Full {
+                        rows: 1,
+                        vocab_size: self.cfg.vocab_size,
+                        logits,
+                    }),
+                };
+            }
+            offset = end;
+        }
+        Err(LmError::Config(
+            "prefill_with_taps exited without logits".to_owned(),
+        ))
+    }
+
+    /// Runs a non-destructive speculative verification pass over `token_ids` (`[anchor, d_0, ..,
+    /// d_{k-1}]`, `1 <= W <= capture.max_width`):
+    ///
+    /// - Full-attention KV caches write positions `[pos..pos+W)` (rejected tail overwritten next
+    ///   round) and attend causally.
+    /// - GDN layers leave `conv_state` and `recurrent_state_f32` **untouched** (`update_state =
+    ///   false`, `commit_len = 0`) while recording per-visit `(qkv, mixed, b, a)` in `capture`.
+    /// - Captures `tap_layers` into `capture.taps_cat` (`[W, num_taps * H]`).
+    /// - Returns stage-sliced logits for ALL `W` rows without advancing `lm_state.pos`.
+    ///
+    /// Follow with [`Self::commit_verified_prefix`] once `accepted` is known.
+    ///
+    /// # Errors
+    /// Returns [`LmError`] on context overflow, oversized width, or GPU execution error.
+    pub fn verify_block_with_taps(
+        &self,
+        lm_state: &mut LmState,
+        capture: &mut SpecVerifyCapture,
+        token_ids: &[u32],
+        active_stage: Stage,
+        vocab: &VocabLayout,
+        tap_layers: &[usize],
+    ) -> LmResult<StageBlockLogits> {
+        let w = token_ids.len();
+        if w == 0 || w > capture.max_width {
+            return Err(LmError::Config(format!(
+                "verify block width {w} must be in 1..={}",
+                capture.max_width
+            )));
+        }
+        if tap_layers.len() != capture.num_taps {
+            return Err(LmError::Config(format!(
+                "tap_layers len {} != capture.num_taps {}",
+                tap_layers.len(),
+                capture.num_taps
+            )));
+        }
+        let next_pos = lm_state.pos.saturating_add(w);
+        if next_pos > lm_state.max_seq_len {
+            return Err(LmError::ContextOverflow {
+                current: next_pos,
+                limit: lm_state.max_seq_len,
+            });
+        }
+        capture.last_width = w;
+        let maybe = self.forward_chunk_with_spec(
+            lm_state,
+            token_ids,
+            active_stage,
+            vocab,
+            true,
+            active_stage == Stage::Music,
+            None,
+            Some((tap_layers, capture)),
+        )?;
+        match maybe {
+            Some(ChunkLogits::Block(blk)) => Ok(blk),
+            _ => Err(LmError::Config(
+                "verify_block_with_taps did not return block logits".to_owned(),
+            )),
+        }
+    }
+
+    /// Commits the leading `keep_len` tokens (`1..=capture.last_width`) of the last
+    /// [`Self::verify_block_with_taps`] call by advancing every GDN visit's `conv_state` and
+    /// FP32 `recurrent_state_f32` in one GPU batch and incrementing `lm_state.pos += keep_len`.
+    ///
+    /// # Errors
+    /// Returns [`LmError`] if `keep_len` is out of bounds or GPU dispatch fails.
+    pub fn commit_verified_prefix(
+        &self,
+        lm_state: &mut LmState,
+        capture: &SpecVerifyCapture,
+        keep_len: usize,
+    ) -> LmResult<()> {
+        if keep_len == 0 || keep_len > capture.last_width {
+            return Err(LmError::Config(format!(
+                "commit keep_len {keep_len} must be in 1..={}",
+                capture.last_width
+            )));
+        }
+        let conv_dim = self.cfg.gdn_conv_dim();
+        let val_dim = self.cfg.gdn_num_v_heads * self.cfg.gdn_head_v_dim;
+        let layer_map = self.cfg.logical_layer_map();
+        let batch = self.ctx.begin_unretained_batch()?;
+        let mut gdn_idx = 0usize;
+
+        for (logical_idx, &phys_idx) in layer_map.iter().enumerate() {
+            let Some(layer) = self.layers.get(phys_idx) else {
+                return Err(LmError::Config(format!(
+                    "physical layer index {phys_idx} out of bounds"
+                )));
+            };
+            let Some(vstate) = lm_state.visits.get_mut(logical_idx) else {
+                return Err(LmError::Config(format!(
+                    "logical visit index {logical_idx} out of bounds"
+                )));
+            };
+            if let (
+                PhysicalLayerWeights::Gdn(g),
+                VisitState::Gdn {
+                    conv_state,
+                    recurrent_state_f32,
+                    has_conv_state,
+                },
+            ) = (layer, vstate)
+            {
+                let qkv = capture
+                    .gdn_qkv
+                    .get(gdn_idx)
+                    .ok_or_else(|| LmError::Config("missing captured gdn_qkv".to_owned()))?
+                    .subslice(0, keep_len * conv_dim * 2)?;
+                let mixed = capture
+                    .gdn_mixed
+                    .get(gdn_idx)
+                    .ok_or_else(|| LmError::Config("missing captured gdn_mixed".to_owned()))?
+                    .subslice(0, keep_len * conv_dim * 2)?;
+                let b_buf = capture
+                    .gdn_b
+                    .get(gdn_idx)
+                    .ok_or_else(|| LmError::Config("missing captured gdn_b".to_owned()))?
+                    .subslice(0, keep_len * self.cfg.gdn_num_v_heads * 2)?;
+                let a_buf = capture
+                    .gdn_a
+                    .get(gdn_idx)
+                    .ok_or_else(|| LmError::Config("missing captured gdn_a".to_owned()))?
+                    .subslice(0, keep_len * self.cfg.gdn_num_v_heads * 2)?;
+                let dummy_conv = capture
+                    .dummy_conv_out
+                    .subslice(0, keep_len * conv_dim * 2)?;
+                let dummy_y = capture.dummy_gdn_y.subslice(0, keep_len * val_dim * 4)?;
+
+                encode_causal_conv1d_silu_bf16(
+                    &self.ctx,
+                    &batch,
+                    qkv,
+                    g.conv1d_weight.as_slice(),
+                    conv_state.as_slice(),
+                    dummy_conv,
+                    CausalConv1dParams {
+                        seq_len: keep_len,
+                        channels: conv_dim,
+                        kernel_size: self.cfg.gdn_conv_kernel,
+                        has_state: *has_conv_state,
+                        update_state: true,
+                        reverse: false,
+                    },
+                )?;
+                *has_conv_state = true;
+
+                encode_gdn_recurrent_scan_f32(
+                    &self.ctx,
+                    &batch,
+                    mixed,
+                    b_buf,
+                    a_buf,
+                    g.a_log_f32.as_slice(),
+                    g.dt_bias_f32.as_slice(),
+                    recurrent_state_f32.as_slice(),
+                    dummy_y,
+                    GdnScanParams {
+                        seq_len: keep_len,
+                        commit_len: keep_len,
+                        num_k_heads: self.cfg.gdn_num_k_heads,
+                        num_v_heads: self.cfg.gdn_num_v_heads,
+                        head_k_dim: self.cfg.gdn_head_k_dim,
+                        head_v_dim: self.cfg.gdn_head_v_dim,
+                    },
+                )?;
+                gdn_idx += 1;
+            }
+        }
+        batch.commit_and_wait()?;
+        lm_state.pos = lm_state.pos.saturating_add(keep_len);
+        Ok(())
+    }
+
     fn forward_chunk_music_sliced(
         &self,
         lm_state: &mut LmState,
@@ -976,6 +1551,31 @@ impl LoopedQwen35Model {
         compute_logits: bool,
         music_sliced_only: bool,
     ) -> LmResult<Option<ChunkLogits>> {
+        self.forward_chunk_with_spec(
+            lm_state,
+            token_ids,
+            active_stage,
+            vocab,
+            compute_logits,
+            music_sliced_only,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn forward_chunk_with_spec(
+        &self,
+        lm_state: &mut LmState,
+        token_ids: &[u32],
+        active_stage: Stage,
+        vocab: &VocabLayout,
+        compute_logits: bool,
+        music_sliced_only: bool,
+        prefill_taps: Option<(&[usize], crate::metal_runtime::BufferSlice<'_>)>,
+        verify_spec: Option<(&[usize], &SpecVerifyCapture)>,
+    ) -> LmResult<Option<ChunkLogits>> {
+        let is_verify = verify_spec.is_some();
         let seq_len = token_ids.len();
         let pos_offset = lm_state.pos;
         let next_pos = pos_offset.saturating_add(seq_len);
@@ -984,6 +1584,7 @@ impl LoopedQwen35Model {
             seq_len,
             pos_offset,
             compute_logits,
+            is_verify,
             logical_layers = self.cfg.loop_depth.logical_layers(),
             "dispatching Looped Qwen3.5 forward batch"
         );
@@ -1055,6 +1656,7 @@ impl LoopedQwen35Model {
 
         let layer_map = self.cfg.logical_layer_map();
         let mut core_visit_idx = 0usize;
+        let mut gdn_visit_idx = 0usize;
 
         for (logical_idx, &phys_idx) in layer_map.iter().enumerate() {
             // Loop boundary injection before every entry to physical layer `core_start`.
@@ -1139,56 +1741,107 @@ impl LoopedQwen35Model {
                         self.cfg.rms_norm_eps,
                     )?;
 
+                    let (cur_qkv, cur_mixed, cur_b, cur_a) = if let Some((_, cap)) = verify_spec {
+                        let qkv_s = cap
+                            .gdn_qkv
+                            .get(gdn_visit_idx)
+                            .ok_or_else(|| LmError::Config("missing capture gdn_qkv".to_owned()))?
+                            .subslice(0, seq_len * conv_dim * 2)?;
+                        let mix_s = cap
+                            .gdn_mixed
+                            .get(gdn_visit_idx)
+                            .ok_or_else(|| LmError::Config("missing capture gdn_mixed".to_owned()))?
+                            .subslice(0, seq_len * conv_dim * 2)?;
+                        let b_s = cap
+                            .gdn_b
+                            .get(gdn_visit_idx)
+                            .ok_or_else(|| LmError::Config("missing capture gdn_b".to_owned()))?
+                            .subslice(0, seq_len * self.cfg.gdn_num_v_heads * 2)?;
+                        let a_s = cap
+                            .gdn_a
+                            .get(gdn_visit_idx)
+                            .ok_or_else(|| LmError::Config("missing capture gdn_a".to_owned()))?
+                            .subslice(0, seq_len * self.cfg.gdn_num_v_heads * 2)?;
+                        (qkv_s, mix_s, b_s, a_s)
+                    } else {
+                        (qkv_buf, mixed_buf, b_buf, a_buf)
+                    };
+                    gdn_visit_idx += 1;
+
                     encode_linear(
                         &self.ctx,
                         &batch,
                         norm_buf,
                         &g.in_proj_qkv,
-                        qkv_buf,
+                        cur_qkv,
                         seq_len,
                     )?;
                     encode_linear(&self.ctx, &batch, norm_buf, &g.in_proj_z, z_buf, seq_len)?;
-                    encode_linear(&self.ctx, &batch, norm_buf, &g.in_proj_b, b_buf, seq_len)?;
-                    encode_linear(&self.ctx, &batch, norm_buf, &g.in_proj_a, a_buf, seq_len)?;
+                    encode_linear(&self.ctx, &batch, norm_buf, &g.in_proj_b, cur_b, seq_len)?;
+                    encode_linear(&self.ctx, &batch, norm_buf, &g.in_proj_a, cur_a, seq_len)?;
 
                     encode_causal_conv1d_silu_bf16(
                         &self.ctx,
                         &batch,
-                        qkv_buf,
+                        cur_qkv,
                         g.conv1d_weight.as_slice(),
                         conv_state.as_slice(),
-                        mixed_buf,
+                        cur_mixed,
                         CausalConv1dParams {
                             seq_len,
                             channels: conv_dim,
                             kernel_size: self.cfg.gdn_conv_kernel,
                             has_state: *has_conv_state,
-                            update_state: true,
+                            update_state: !is_verify,
                             reverse: false,
                         },
                     )?;
-                    *has_conv_state = true;
+                    if !is_verify {
+                        *has_conv_state = true;
+                    }
 
-                    encode_gdn_chunkwise_wy_f32(
-                        &self.ctx,
-                        &batch,
-                        mixed_buf,
-                        b_buf,
-                        a_buf,
-                        g.a_log_f32.as_slice(),
-                        g.dt_bias_f32.as_slice(),
-                        recurrent_state_f32.as_slice(),
-                        gdn_y_f32,
-                        wy_scratch,
-                        GdnScanParams {
-                            seq_len,
-                            commit_len: seq_len,
-                            num_k_heads: self.cfg.gdn_num_k_heads,
-                            num_v_heads: self.cfg.gdn_num_v_heads,
-                            head_k_dim: self.cfg.gdn_head_k_dim,
-                            head_v_dim: self.cfg.gdn_head_v_dim,
-                        },
-                    )?;
+                    if is_verify {
+                        encode_gdn_recurrent_scan_f32(
+                            &self.ctx,
+                            &batch,
+                            cur_mixed,
+                            cur_b,
+                            cur_a,
+                            g.a_log_f32.as_slice(),
+                            g.dt_bias_f32.as_slice(),
+                            recurrent_state_f32.as_slice(),
+                            gdn_y_f32,
+                            GdnScanParams {
+                                seq_len,
+                                commit_len: 0,
+                                num_k_heads: self.cfg.gdn_num_k_heads,
+                                num_v_heads: self.cfg.gdn_num_v_heads,
+                                head_k_dim: self.cfg.gdn_head_k_dim,
+                                head_v_dim: self.cfg.gdn_head_v_dim,
+                            },
+                        )?;
+                    } else {
+                        encode_gdn_chunkwise_wy_f32(
+                            &self.ctx,
+                            &batch,
+                            cur_mixed,
+                            cur_b,
+                            cur_a,
+                            g.a_log_f32.as_slice(),
+                            g.dt_bias_f32.as_slice(),
+                            recurrent_state_f32.as_slice(),
+                            gdn_y_f32,
+                            wy_scratch,
+                            GdnScanParams {
+                                seq_len,
+                                commit_len: seq_len,
+                                num_k_heads: self.cfg.gdn_num_k_heads,
+                                num_v_heads: self.cfg.gdn_num_v_heads,
+                                head_k_dim: self.cfg.gdn_head_k_dim,
+                                head_v_dim: self.cfg.gdn_head_v_dim,
+                            },
+                        )?;
+                    }
 
                     encode_rmsnorm_gated_bf16(
                         &self.ctx,
@@ -1411,12 +2064,73 @@ impl LoopedQwen35Model {
                     ));
                 }
             }
+
+            // Capture tapped residual stream immediately after logical layer `logical_idx`
+            // (matches upstream `nanovllm/model.py` and `mlx_dspark/target.py`).
+            if let Some((tap_layers, taps_dst)) = prefill_taps {
+                if let Some(slot) = tap_layers.iter().position(|&v| v == logical_idx) {
+                    encode_scatter_tap_bf16(
+                        &self.ctx,
+                        &batch,
+                        hidden,
+                        taps_dst,
+                        seq_len,
+                        h_dim,
+                        slot,
+                        tap_layers.len(),
+                    )?;
+                }
+            } else if let Some((tap_layers, cap)) = verify_spec
+                && let Some(slot) = tap_layers.iter().position(|&v| v == logical_idx)
+            {
+                let taps_dst = cap
+                    .taps_cat
+                    .subslice(0, seq_len * tap_layers.len() * h_dim * 2)?;
+                encode_scatter_tap_bf16(
+                    &self.ctx,
+                    &batch,
+                    hidden,
+                    taps_dst,
+                    seq_len,
+                    h_dim,
+                    slot,
+                    tap_layers.len(),
+                )?;
+            }
         }
 
         if !compute_logits {
             batch.commit_and_wait()?;
-            state.pos = next_pos;
+            if !is_verify {
+                state.pos = next_pos;
+            }
             return Ok(None);
+        }
+
+        if is_verify {
+            // Normalize ALL `seq_len` verified rows and project in one tiled stage-sliced matmul.
+            encode_rmsnorm_offset_bf16(
+                &self.ctx,
+                &batch,
+                hidden,
+                self.final_norm.as_slice(),
+                norm_buf,
+                seq_len,
+                h_dim,
+                self.cfg.rms_norm_eps,
+            )?;
+            let blk = self.embed_tokens.project_stage_rows_and_commit(
+                &self.ctx,
+                batch,
+                &state.arena,
+                norm_buf,
+                seq_len,
+                h_dim,
+                self.cfg.vocab_size,
+                active_stage,
+                vocab,
+            )?;
+            return Ok(Some(ChunkLogits::Block(blk)));
         }
 
         // Final zero-centered RMSNorm (`1 + w`) on the last token row only, then project a single
@@ -1592,6 +2306,7 @@ impl LoopedQwen35Model {
 enum ChunkLogits {
     Full(Vec<f32>),
     MusicSliced(Vec<f32>, f32, f32),
+    Block(StageBlockLogits),
 }
 
 #[cfg(test)]
@@ -1786,6 +2501,95 @@ mod tests {
                     }
                 }
                 assert_eq!(state.position(), 9);
+
+                // 3) Prove non-destructive verify + partial commit (keep = 1, 3, 5) matches plain
+                //    1-by-1 decode logits identically (zero GDN/conv/KV drift).
+                let tap_layers = [1usize, 4, 8, 12, 15];
+                for keep in [1usize, 3, 5] {
+                    let mut st_ref = LmState::new(&ctx, &cfg).unwrap_or_else(|_| unreachable!());
+                    let mut st_spec = LmState::new(&ctx, &cfg).unwrap_or_else(|_| unreachable!());
+                    let mut cap =
+                        SpecVerifyCapture::new(&ctx, &cfg, 6, 5).unwrap_or_else(|_| unreachable!());
+
+                    let _ = model
+                        .forward_logits(&mut st_ref, &[1, 2, 3, 4], Stage::Music, &vocab)
+                        .unwrap_or_else(|_| unreachable!());
+                    let _ = model
+                        .prefill_with_taps(
+                            &mut st_spec,
+                            &[1, 2, 3, 4],
+                            Stage::Music,
+                            &vocab,
+                            &tap_layers,
+                            |_, _| Ok(()),
+                        )
+                        .unwrap_or_else(|_| unreachable!());
+
+                    let block = [88u32, 91, 95, 102, 108];
+                    let blk = model
+                        .verify_block_with_taps(
+                            &mut st_spec,
+                            &mut cap,
+                            &block,
+                            Stage::Music,
+                            &vocab,
+                            &tap_layers,
+                        )
+                        .unwrap_or_else(|_| unreachable!());
+                    assert_eq!(st_spec.position(), 4, "verify must not advance position");
+                    model
+                        .commit_verified_prefix(&mut st_spec, &cap, keep)
+                        .unwrap_or_else(|_| unreachable!());
+                    assert_eq!(st_spec.position(), 4 + keep);
+
+                    let mut ref_last = None;
+                    for &tok in &block[..keep] {
+                        ref_last = Some(
+                            model
+                                .forward_music_logits_sliced(&mut st_ref, &[tok], &vocab)
+                                .unwrap_or_else(|_| unreachable!()),
+                        );
+                    }
+                    if let (
+                        StageBlockLogits::Music {
+                            music_count,
+                            music: blk_m,
+                            ..
+                        },
+                        Some((rm, _, _)),
+                    ) = (&blk, &ref_last)
+                    {
+                        let row = &blk_m[(keep - 1) * music_count..keep * music_count];
+                        let ver_err = row
+                            .iter()
+                            .zip(rm.iter())
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            ver_err < 1e-3,
+                            "keep={keep} verify row drifted from 1-by-1 decode: ver_err={ver_err}"
+                        );
+                    }
+
+                    // Next-token logits after partial commit must match plain decode identically.
+                    let (ref_m, ref_eos, ref_im) = model
+                        .forward_music_logits_sliced(&mut st_ref, &[111], &vocab)
+                        .unwrap_or_else(|_| unreachable!());
+                    let (spec_m, spec_eos, spec_im) = model
+                        .forward_music_logits_sliced(&mut st_spec, &[111], &vocab)
+                        .unwrap_or_else(|_| unreachable!());
+                    let max_err = ref_m
+                        .iter()
+                        .zip(spec_m.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max)
+                        .max((ref_eos - spec_eos).abs())
+                        .max((ref_im - spec_im).abs());
+                    assert!(
+                        max_err < 1e-3,
+                        "keep={keep} partial commit drifted from 1-by-1 decode: max_err={max_err}"
+                    );
+                }
             }
         }
     }
