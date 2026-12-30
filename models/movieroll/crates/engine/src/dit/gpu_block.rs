@@ -30,31 +30,29 @@ pub(crate) struct RopeGpuBufs {
     pub(crate) sin: SharedBuffer,
 }
 
-/// Reusable 6-tensor AdaLN modulation scratch buffers (`shift/scale/gate` for MSA and MLP).
+/// Reusable fused 6-slot AdaLN modulation buffer (`[frames, 6 * hidden]`).
 #[derive(Debug)]
 pub(crate) struct Mod6Scratch {
-    sh_msa: SharedBuffer,
-    sc_msa: SharedBuffer,
-    ga_msa: SharedBuffer,
-    sh_mlp: SharedBuffer,
-    sc_mlp: SharedBuffer,
-    ga_mlp: SharedBuffer,
+    buf: SharedBuffer,
 }
 
 impl Mod6Scratch {
     fn alloc(gpu: &MovieRollGpu, bytes: usize) -> Result<Self> {
         Ok(Self {
-            sh_msa: gpu.alloc_buffer(bytes)?,
-            sc_msa: gpu.alloc_buffer(bytes)?,
-            ga_msa: gpu.alloc_buffer(bytes)?,
-            sh_mlp: gpu.alloc_buffer(bytes)?,
-            sc_mlp: gpu.alloc_buffer(bytes)?,
-            ga_mlp: gpu.alloc_buffer(bytes)?,
+            buf: gpu.alloc_buffer(bytes)?,
         })
     }
 
     fn capacity_bytes(&self) -> usize {
-        self.sh_msa.byte_len()
+        self.buf.byte_len()
+    }
+
+    /// Returns a slice starting at slot `slot_idx` (`0..6`) of row 0 with sufficient length to
+    /// cover `frames` strided rows (`stride = 6 * hidden`).
+    fn slot_slice(&self, slot_idx: usize, frames: usize, hidden: usize) -> Result<BufferSlice<'_>> {
+        let start = slot_idx * hidden * 2;
+        let len = ((frames.saturating_sub(1)) * 6 * hidden + hidden) * 2;
+        Ok(BufferSlice::whole(&self.buf).subslice(start, len)?)
     }
 }
 
@@ -69,10 +67,12 @@ pub(crate) struct DitStepScratch {
     pub(crate) txt_a: SharedBuffer,
     pub(crate) txt_b: SharedBuffer,
     pub(crate) img_normed: SharedBuffer,
+    pub(crate) img_qkv: SharedBuffer,
     pub(crate) iq: SharedBuffer,
     pub(crate) ik: SharedBuffer,
     pub(crate) iv: SharedBuffer,
     pub(crate) txt_normed: SharedBuffer,
+    pub(crate) txt_qkv: SharedBuffer,
     pub(crate) tq: SharedBuffer,
     pub(crate) tk: SharedBuffer,
     pub(crate) tv: SharedBuffer,
@@ -104,16 +104,20 @@ impl DitStepScratch {
         mlp_hidden: usize,
     ) -> Result<&'a Self> {
         let img_bytes = (img_tokens * hidden * 2).max(16);
+        let img_qkv_bytes = (img_tokens * 3 * hidden * 2).max(16);
         let txt_bytes = (txt_tokens.max(1) * hidden * 2).max(16);
+        let txt_qkv_bytes = (txt_tokens.max(1) * 3 * hidden * 2).max(16);
         let kv_bytes = (max_total_kv.max(img_tokens) * hidden * 2).max(16);
         let img_mlp_bytes = (img_tokens * mlp_hidden * 2).max(16);
         let txt_mlp_bytes = (txt_tokens.max(1) * mlp_hidden * 2).max(16);
-        let im_bytes = (img_frames.max(1) * hidden * 2).max(16);
-        let tm_bytes = (hidden * 2).max(16);
+        let im_bytes = (img_frames.max(1) * 6 * hidden * 2).max(16);
+        let tm_bytes = (6 * hidden * 2).max(16);
 
         let needs_grow = slot.as_ref().is_none_or(|s| {
             s.img_a.byte_len() < img_bytes
+                || s.img_qkv.byte_len() < img_qkv_bytes
                 || s.txt_a.byte_len() < txt_bytes
+                || s.txt_qkv.byte_len() < txt_qkv_bytes
                 || s.k_all.byte_len() < kv_bytes
                 || s.img_mlp.byte_len() < img_mlp_bytes
                 || s.txt_mlp.byte_len() < txt_mlp_bytes
@@ -124,7 +128,9 @@ impl DitStepScratch {
         if needs_grow {
             let prev = slot.as_ref();
             let img_cap = img_bytes.max(prev.map_or(0, |s| s.img_a.byte_len()));
+            let img_qkv_cap = img_qkv_bytes.max(prev.map_or(0, |s| s.img_qkv.byte_len()));
             let txt_cap = txt_bytes.max(prev.map_or(0, |s| s.txt_a.byte_len()));
+            let txt_qkv_cap = txt_qkv_bytes.max(prev.map_or(0, |s| s.txt_qkv.byte_len()));
             let kv_cap = kv_bytes.max(prev.map_or(0, |s| s.k_all.byte_len()));
             let img_mlp_cap = img_mlp_bytes.max(prev.map_or(0, |s| s.img_mlp.byte_len()));
             let txt_mlp_cap = txt_mlp_bytes.max(prev.map_or(0, |s| s.txt_mlp.byte_len()));
@@ -137,10 +143,12 @@ impl DitStepScratch {
                 txt_a: gpu.alloc_buffer(txt_cap)?,
                 txt_b: gpu.alloc_buffer(txt_cap)?,
                 img_normed: gpu.alloc_buffer(img_cap)?,
+                img_qkv: gpu.alloc_buffer(img_qkv_cap)?,
                 iq: gpu.alloc_buffer(img_cap)?,
                 ik: gpu.alloc_buffer(img_cap)?,
                 iv: gpu.alloc_buffer(img_cap)?,
                 txt_normed: gpu.alloc_buffer(txt_cap)?,
+                txt_qkv: gpu.alloc_buffer(txt_qkv_cap)?,
                 tq: gpu.alloc_buffer(txt_cap)?,
                 tk: gpu.alloc_buffer(txt_cap)?,
                 tv: gpu.alloc_buffer(txt_cap)?,
@@ -164,25 +172,17 @@ impl DitStepScratch {
     }
 }
 
+/// Fused 6-modulation linear projection (`[6 * hidden, mod_in_dim]`), replacing 6 separate GEMMs
+/// per stream with 1 wide GEMM (648 -> 108 launches per denoising step).
 #[derive(Debug)]
 pub(crate) struct GpuMod6 {
-    shift_msa: GpuLinear,
-    scale_msa: GpuLinear,
-    gate_msa: GpuLinear,
-    shift_mlp: GpuLinear,
-    scale_mlp: GpuLinear,
-    gate_mlp: GpuLinear,
+    proj: GpuLinear,
 }
 
 impl GpuMod6 {
-    fn from_cpu(gpu: &MovieRollGpu, lin: &MovieRollLinear, hidden: usize) -> Result<Self> {
+    fn from_cpu(gpu: &MovieRollGpu, lin: &MovieRollLinear) -> Result<Self> {
         Ok(Self {
-            shift_msa: upload_linear_row_slice(gpu, lin, 0, hidden)?,
-            scale_msa: upload_linear_row_slice(gpu, lin, hidden, 2 * hidden)?,
-            gate_msa: upload_linear_row_slice(gpu, lin, 2 * hidden, 3 * hidden)?,
-            shift_mlp: upload_linear_row_slice(gpu, lin, 3 * hidden, 4 * hidden)?,
-            scale_mlp: upload_linear_row_slice(gpu, lin, 4 * hidden, 5 * hidden)?,
-            gate_mlp: upload_linear_row_slice(gpu, lin, 5 * hidden, 6 * hidden)?,
+            proj: upload_linear_full(gpu, lin)?,
         })
     }
 
@@ -195,68 +195,25 @@ impl GpuMod6 {
         frames: usize,
         hidden: usize,
     ) -> Result<()> {
-        let bytes = frames * hidden * 2;
-        let x = BufferSlice::whole(vec_ready);
-        self.shift_msa.forward(
+        let bytes = frames * 6 * hidden * 2;
+        self.proj.forward(
             gpu,
             batch,
-            x,
-            BufferSlice::whole(&bufs.sh_msa).subslice(0, bytes)?,
-            frames,
-        )?;
-        self.scale_msa.forward(
-            gpu,
-            batch,
-            x,
-            BufferSlice::whole(&bufs.sc_msa).subslice(0, bytes)?,
-            frames,
-        )?;
-        self.gate_msa.forward(
-            gpu,
-            batch,
-            x,
-            BufferSlice::whole(&bufs.ga_msa).subslice(0, bytes)?,
-            frames,
-        )?;
-        self.shift_mlp.forward(
-            gpu,
-            batch,
-            x,
-            BufferSlice::whole(&bufs.sh_mlp).subslice(0, bytes)?,
-            frames,
-        )?;
-        self.scale_mlp.forward(
-            gpu,
-            batch,
-            x,
-            BufferSlice::whole(&bufs.sc_mlp).subslice(0, bytes)?,
-            frames,
-        )?;
-        self.gate_mlp.forward(
-            gpu,
-            batch,
-            x,
-            BufferSlice::whole(&bufs.ga_mlp).subslice(0, bytes)?,
+            BufferSlice::whole(vec_ready),
+            BufferSlice::whole(&bufs.buf).subslice(0, bytes)?,
             frames,
         )
     }
 
     fn memory_bytes(&self) -> usize {
-        self.shift_msa.memory_bytes()
-            + self.scale_msa.memory_bytes()
-            + self.gate_msa.memory_bytes()
-            + self.shift_mlp.memory_bytes()
-            + self.scale_mlp.memory_bytes()
-            + self.gate_mlp.memory_bytes()
+        self.proj.memory_bytes()
     }
 }
 
 #[derive(Debug)]
 struct StreamWeights {
     mod6: GpuMod6,
-    q: GpuLinear,
-    k: GpuLinear,
-    v: GpuLinear,
+    qkv: GpuLinear,
     q_norm: SharedBuffer,
     k_norm: SharedBuffer,
     proj: GpuLinear,
@@ -267,9 +224,7 @@ struct StreamWeights {
 impl StreamWeights {
     fn memory_bytes(&self) -> usize {
         self.mod6.memory_bytes()
-            + self.q.memory_bytes()
-            + self.k.memory_bytes()
-            + self.v.memory_bytes()
+            + self.qkv.memory_bytes()
             + self.q_norm.byte_len()
             + self.k_norm.byte_len()
             + self.proj.memory_bytes()
@@ -296,15 +251,15 @@ impl StreamWeights {
         scratch_mlp: BufferSlice<'_>,
         out: BufferSlice<'_>,
     ) -> Result<()> {
-        let mod_bytes = frames * hidden * 2;
-        let ga_msa = BufferSlice::whole(&m.ga_msa).subslice(0, mod_bytes)?;
-        let sh_mlp = BufferSlice::whole(&m.sh_mlp).subslice(0, mod_bytes)?;
-        let sc_mlp = BufferSlice::whole(&m.sc_mlp).subslice(0, mod_bytes)?;
-        let ga_mlp = BufferSlice::whole(&m.ga_mlp).subslice(0, mod_bytes)?;
+        let mod_stride = 6 * hidden;
+        let ga_msa = m.slot_slice(2, frames, hidden)?;
+        let sh_mlp = m.slot_slice(3, frames, hidden)?;
+        let sc_mlp = m.slot_slice(4, frames, hidden)?;
+        let ga_mlp = m.slot_slice(5, frames, hidden)?;
 
         self.proj
             .forward(gpu, batch, attn_out, scratch_proj, tokens)?;
-        gpu.gate_residual_bf16(
+        gpu.gate_residual_strided_bf16(
             batch,
             res_in,
             scratch_proj,
@@ -313,8 +268,9 @@ impl StreamWeights {
             tokens,
             hidden,
             tpf,
+            mod_stride,
         )?;
-        gpu.adaln_modulate_bf16(
+        gpu.adaln_modulate_strided_bf16(
             batch,
             scratch_mid,
             sh_mlp,
@@ -324,13 +280,14 @@ impl StreamWeights {
             hidden,
             tpf,
             1e-6,
+            mod_stride,
         )?;
         self.fc1
             .forward(gpu, batch, scratch_norm, scratch_mlp, tokens)?;
         gpu.gelu_tanh_bf16(batch, scratch_mlp, scratch_mlp, tokens * mlp_hidden)?;
         self.fc2
             .forward(gpu, batch, scratch_mlp, scratch_proj, tokens)?;
-        gpu.gate_residual_bf16(
+        gpu.gate_residual_strided_bf16(
             batch,
             scratch_mid,
             scratch_proj,
@@ -339,6 +296,7 @@ impl StreamWeights {
             tokens,
             hidden,
             tpf,
+            mod_stride,
         )
     }
 }
@@ -357,10 +315,8 @@ impl GpuDoubleBlock {
     pub(crate) fn from_cpu(gpu: &MovieRollGpu, blk: &MMDoubleStreamBlock) -> Result<Self> {
         let h = blk.hidden_size;
         let img = StreamWeights {
-            mod6: GpuMod6::from_cpu(gpu, &blk.img_mod, h)?,
-            q: upload_linear_row_slice(gpu, &blk.img_attn_qkv, 0, h)?,
-            k: upload_linear_row_slice(gpu, &blk.img_attn_qkv, h, 2 * h)?,
-            v: upload_linear_row_slice(gpu, &blk.img_attn_qkv, 2 * h, 3 * h)?,
+            mod6: GpuMod6::from_cpu(gpu, &blk.img_mod)?,
+            qkv: upload_linear_full(gpu, &blk.img_attn_qkv)?,
             q_norm: gpu.buffer_from_f32_as_bf16(&blk.img_attn_q_norm)?,
             k_norm: gpu.buffer_from_f32_as_bf16(&blk.img_attn_k_norm)?,
             proj: upload_linear_full(gpu, &blk.img_attn_proj)?,
@@ -368,10 +324,8 @@ impl GpuDoubleBlock {
             fc2: upload_linear_full(gpu, &blk.img_mlp.fc2)?,
         };
         let txt = StreamWeights {
-            mod6: GpuMod6::from_cpu(gpu, &blk.txt_mod, h)?,
-            q: upload_linear_row_slice(gpu, &blk.txt_attn_qkv, 0, h)?,
-            k: upload_linear_row_slice(gpu, &blk.txt_attn_qkv, h, 2 * h)?,
-            v: upload_linear_row_slice(gpu, &blk.txt_attn_qkv, 2 * h, 3 * h)?,
+            mod6: GpuMod6::from_cpu(gpu, &blk.txt_mod)?,
+            qkv: upload_linear_full(gpu, &blk.txt_attn_qkv)?,
             q_norm: gpu.buffer_from_f32_as_bf16(&blk.txt_attn_q_norm)?,
             k_norm: gpu.buffer_from_f32_as_bf16(&blk.txt_attn_k_norm)?,
             proj: upload_linear_full(gpu, &blk.txt_attn_proj)?,
@@ -453,12 +407,15 @@ impl GpuDoubleBlock {
             .mod6
             .compute_into(gpu, batch, txt_vec_ready, &s.tm, 1, h)?;
 
+        let img_qkv = BufferSlice::whole(&s.img_qkv).subslice(0, img_bytes * 3)?;
+        let txt_qkv = BufferSlice::whole(&s.txt_qkv).subslice(0, txt_bytes * 3)?;
         self.encode_qkv(
-            gpu, batch, &self.img, img_in, &s.im, img_frames, img_normed, iq, ik, iv, img_tokens,
-            tpf,
+            gpu, batch, &self.img, img_in, &s.im, img_frames, img_normed, img_qkv, iq, ik, iv,
+            img_tokens, tpf,
         )?;
         self.encode_qkv(
-            gpu, batch, &self.txt, txt_in, &s.tm, 1, txt_normed, tq, tk, tv, txt_tokens, txt_tokens,
+            gpu, batch, &self.txt, txt_in, &s.tm, 1, txt_normed, txt_qkv, tq, tk, tv, txt_tokens,
+            txt_tokens,
         )?;
 
         let mut cursor = copy_history_kv(gpu, batch, history, &s.k_all, &s.v_all, h)?;
@@ -588,9 +545,9 @@ impl GpuDoubleBlock {
         let past_tokens: usize = history.iter().map(|c| c.num_tokens).sum();
         let total_kv = past_tokens + img_tokens;
         let img_bytes = img_tokens * h * 2;
-        let mod_bytes = img_frames * h * 2;
 
         let img_normed = BufferSlice::whole(&s.img_normed).subslice(0, img_bytes)?;
+        let img_qkv = BufferSlice::whole(&s.img_qkv).subslice(0, img_bytes * 3)?;
         let iq = BufferSlice::whole(&s.iq).subslice(0, img_bytes)?;
         let key_out = gpu.alloc_buffer(img_bytes)?;
         let val_out = gpu.alloc_buffer(img_bytes)?;
@@ -598,39 +555,20 @@ impl GpuDoubleBlock {
         self.img
             .mod6
             .compute_into(gpu, batch, img_vec_ready, &s.im, img_frames, h)?;
-        gpu.adaln_modulate_bf16(
+        self.encode_qkv(
+            gpu,
             batch,
+            &self.img,
             img_in,
-            BufferSlice::whole(&s.im.sh_msa).subslice(0, mod_bytes)?,
-            BufferSlice::whole(&s.im.sc_msa).subslice(0, mod_bytes)?,
+            &s.im,
+            img_frames,
             img_normed,
-            img_tokens,
-            h,
-            tpf,
-            1e-6,
-        )?;
-        self.img.k.forward(
-            gpu,
-            batch,
-            img_normed,
+            img_qkv,
+            iq,
             BufferSlice::whole(&key_out),
-            img_tokens,
-        )?;
-        self.img.v.forward(
-            gpu,
-            batch,
-            img_normed,
             BufferSlice::whole(&val_out),
             img_tokens,
-        )?;
-        gpu.rmsnorm_head_bf16(
-            batch,
-            BufferSlice::whole(&key_out),
-            BufferSlice::whole(&self.img.k_norm),
-            BufferSlice::whole(&key_out),
-            img_tokens * self.heads_num,
-            self.head_dim,
-            1e-6,
+            tpf,
         )?;
 
         if !is_last_layer {
@@ -643,16 +581,6 @@ impl GpuDoubleBlock {
             let mlp =
                 BufferSlice::whole(&s.img_mlp).subslice(0, img_tokens * self.mlp_hidden * 2)?;
 
-            self.img.q.forward(gpu, batch, img_normed, iq, img_tokens)?;
-            gpu.rmsnorm_head_bf16(
-                batch,
-                iq,
-                BufferSlice::whole(&self.img.q_norm),
-                iq,
-                img_tokens * self.heads_num,
-                self.head_dim,
-                1e-6,
-            )?;
             let cursor = copy_history_kv(gpu, batch, history, &s.k_all, &s.v_all, h)?;
             copy_kv_pair_slices(
                 gpu,
@@ -741,9 +669,9 @@ impl GpuDoubleBlock {
         let total_frames: usize = chunk_frame_counts.iter().sum();
         let total_tokens = total_frames * tpf;
         let img_bytes = total_tokens * h * 2;
-        let mod_bytes = total_frames * h * 2;
 
         let img_normed = BufferSlice::whole(&s.img_normed).subslice(0, img_bytes)?;
+        let img_qkv = BufferSlice::whole(&s.img_qkv).subslice(0, img_bytes * 3)?;
         let iq = BufferSlice::whole(&s.iq).subslice(0, img_bytes)?;
         let ik = BufferSlice::whole(&s.ik).subslice(0, img_bytes)?;
         let iv = BufferSlice::whole(&s.iv).subslice(0, img_bytes)?;
@@ -762,31 +690,20 @@ impl GpuDoubleBlock {
         self.img
             .mod6
             .compute_into(gpu, batch, img_vec_ready, &s.im, total_frames, h)?;
-        gpu.adaln_modulate_bf16(
+        self.encode_qkv(
+            gpu,
             batch,
+            &self.img,
             img_in,
-            BufferSlice::whole(&s.im.sh_msa).subslice(0, mod_bytes)?,
-            BufferSlice::whole(&s.im.sc_msa).subslice(0, mod_bytes)?,
+            &s.im,
+            total_frames,
             img_normed,
+            img_qkv,
+            iq,
+            ik,
+            iv,
             total_tokens,
-            h,
             tpf,
-            1e-6,
-        )?;
-        self.img
-            .k
-            .forward(gpu, batch, img_normed, ik, total_tokens)?;
-        self.img
-            .v
-            .forward(gpu, batch, img_normed, iv, total_tokens)?;
-        gpu.rmsnorm_head_bf16(
-            batch,
-            ik,
-            BufferSlice::whole(&self.img.k_norm),
-            ik,
-            total_tokens * self.heads_num,
-            self.head_dim,
-            1e-6,
         )?;
 
         let mut cursor = 0usize;
@@ -815,18 +732,6 @@ impl GpuDoubleBlock {
         let mid = BufferSlice::whole(&s.img_mid).subslice(0, img_bytes)?;
         let mlp = BufferSlice::whole(&s.img_mlp).subslice(0, total_tokens * self.mlp_hidden * 2)?;
 
-        self.img
-            .q
-            .forward(gpu, batch, img_normed, iq, total_tokens)?;
-        gpu.rmsnorm_head_bf16(
-            batch,
-            iq,
-            BufferSlice::whole(&self.img.q_norm),
-            iq,
-            total_tokens * self.heads_num,
-            self.head_dim,
-            1e-6,
-        )?;
         gpu.rope_3d_bf16(
             batch,
             iq,
@@ -895,42 +800,39 @@ impl GpuDoubleBlock {
         m: &Mod6Scratch,
         frames: usize,
         normed: BufferSlice<'_>,
+        qkv_tmp: BufferSlice<'_>,
         q: BufferSlice<'_>,
         k: BufferSlice<'_>,
         v: BufferSlice<'_>,
         tokens: usize,
         tpf: usize,
     ) -> Result<()> {
-        let mod_bytes = frames * self.hidden_size * 2;
-        gpu.adaln_modulate_bf16(
+        let h = self.hidden_size;
+        let sh_msa = m.slot_slice(0, frames, h)?;
+        let sc_msa = m.slot_slice(1, frames, h)?;
+        gpu.adaln_modulate_strided_bf16(
             batch,
             x,
-            BufferSlice::whole(&m.sh_msa).subslice(0, mod_bytes)?,
-            BufferSlice::whole(&m.sc_msa).subslice(0, mod_bytes)?,
+            sh_msa,
+            sc_msa,
             normed,
             tokens,
-            self.hidden_size,
+            h,
             tpf,
             1e-6,
+            6 * h,
         )?;
-        sw.q.forward(gpu, batch, normed, q, tokens)?;
-        sw.k.forward(gpu, batch, normed, k, tokens)?;
-        sw.v.forward(gpu, batch, normed, v, tokens)?;
-        gpu.rmsnorm_head_bf16(
+        sw.qkv.forward(gpu, batch, normed, qkv_tmp, tokens)?;
+        gpu.split_qkv_qk_norm_bf16(
             batch,
-            q,
+            qkv_tmp,
             BufferSlice::whole(&sw.q_norm),
-            q,
-            tokens * self.heads_num,
-            self.head_dim,
-            1e-6,
-        )?;
-        gpu.rmsnorm_head_bf16(
-            batch,
-            k,
             BufferSlice::whole(&sw.k_norm),
+            q,
             k,
-            tokens * self.heads_num,
+            v,
+            tokens,
+            self.heads_num,
             self.head_dim,
             1e-6,
         )

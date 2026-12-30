@@ -221,7 +221,7 @@ impl MovieRollGpu {
         Ok(())
     }
 
-    /// Dispatches elementwise BF16 add `out = a + b`.
+    /// Dispatches elementwise BF16 add `out = a + b` (128-bit `uint4` fast path on CUDA).
     ///
     /// # Errors
     /// Returns [`MovieRollError`] on dimension overflow.
@@ -236,6 +236,23 @@ impl MovieRollGpu {
         if total == 0 {
             return Ok(());
         }
+        #[cfg(feature = "cuda")]
+        if total.is_multiple_of(8)
+            && a.offset().is_multiple_of(16)
+            && b.offset().is_multiple_of(16)
+            && out.offset().is_multiple_of(16)
+        {
+            let total8 = total / 8;
+            let t8_u = u32::try_from(total8)
+                .map_err(|_| MovieRollError::Invariant("total8 overflows u32".to_owned()))?;
+            batch.set_pipeline(&self.add_vec8_bf16);
+            batch.set_slice(0, a);
+            batch.set_slice(1, b);
+            batch.set_slice(2, out);
+            batch.set_bytes(3, &t8_u);
+            batch.dispatch_threadgroups((total8.div_ceil(256), 1, 1), (256, 1, 1));
+            return Ok(());
+        }
         let t_u = u32::try_from(total)
             .map_err(|_| MovieRollError::Invariant("total overflows u32".to_owned()))?;
         batch.set_pipeline(&self.add_bf16);
@@ -247,7 +264,8 @@ impl MovieRollGpu {
         Ok(())
     }
 
-    /// Copies `total` BF16 elements from `src` to `dst` on device.
+    /// Copies `total` BF16 elements from `src` to `dst` on device (128-bit `uint4` fast path on
+    /// CUDA).
     ///
     /// # Errors
     /// Returns [`MovieRollError`] on dimension overflow.
@@ -261,6 +279,21 @@ impl MovieRollGpu {
         if total == 0 {
             return Ok(());
         }
+        #[cfg(feature = "cuda")]
+        if total.is_multiple_of(8)
+            && src.offset().is_multiple_of(16)
+            && dst.offset().is_multiple_of(16)
+        {
+            let total8 = total / 8;
+            let t8_u = u32::try_from(total8)
+                .map_err(|_| MovieRollError::Invariant("total8 overflows u32".to_owned()))?;
+            batch.set_pipeline(&self.copy_vec8_bf16);
+            batch.set_slice(0, src);
+            batch.set_slice(1, dst);
+            batch.set_bytes(2, &t8_u);
+            batch.dispatch_threadgroups((total8.div_ceil(256), 1, 1), (256, 1, 1));
+            return Ok(());
+        }
         let t_u = u32::try_from(total)
             .map_err(|_| MovieRollError::Invariant("total overflows u32".to_owned()))?;
         batch.set_pipeline(&self.copy_bf16);
@@ -269,6 +302,135 @@ impl MovieRollGpu {
         batch.set_bytes(2, &t_u);
         batch.dispatch_threadgroups((total.div_ceil(256), 1, 1), (256, 1, 1));
         Ok(())
+    }
+
+    /// Fused Split-QKV + per-head QK-RMSNorm from `[tokens, 3 * H]` into `(q_out, k_out, v_out)`
+    /// (`[tokens, H]` each), executing 1 warp per `(token, head)` with zero barriers.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError`] on dimension overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_qkv_qk_norm_bf16(
+        &self,
+        batch: &ScopedBatch,
+        qkv: BufferSlice<'_>,
+        q_norm: BufferSlice<'_>,
+        k_norm: BufferSlice<'_>,
+        q_out: BufferSlice<'_>,
+        k_out: BufferSlice<'_>,
+        v_out: BufferSlice<'_>,
+        tokens: usize,
+        heads_num: usize,
+        head_dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let total_heads = tokens * heads_num;
+        if total_heads == 0 || head_dim == 0 {
+            return Ok(());
+        }
+        let tok_u = u32::try_from(tokens)
+            .map_err(|_| MovieRollError::Invariant("tokens overflows u32".to_owned()))?;
+        let h_u = u32::try_from(heads_num)
+            .map_err(|_| MovieRollError::Invariant("heads_num overflows u32".to_owned()))?;
+        let d_u = u32::try_from(head_dim)
+            .map_err(|_| MovieRollError::Invariant("head_dim overflows u32".to_owned()))?;
+        batch.set_pipeline(&self.split_qkv_qk_norm_bf16);
+        batch.set_slice(0, qkv);
+        batch.set_slice(1, q_norm);
+        batch.set_slice(2, k_norm);
+        batch.set_slice(3, q_out);
+        batch.set_slice(4, k_out);
+        batch.set_slice(5, v_out);
+        batch.set_bytes(6, &tok_u);
+        batch.set_bytes(7, &h_u);
+        batch.set_bytes(8, &d_u);
+        batch.set_bytes(9, &eps);
+        batch.dispatch_threadgroups((total_heads.div_ceil(4), 1, 1), (128, 1, 1));
+        Ok(())
+    }
+
+    /// Attempts cuBLASLt BF16 Tensor Core frame-causal VAE `mid.attn_1` (`Q_f @ K^T -> softmax ->
+    /// P @ V`) on CUDA SM80+. Returns `Ok(true)` if encoded, or `Ok(false)` to fall back to scalar.
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_vae_causal_attn_tensorcore_cuda(
+        &self,
+        batch: &ScopedBatch,
+        q: BufferSlice<'_>,
+        k: BufferSlice<'_>,
+        v: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        scores_scratch: &SharedBuffer,
+        t_q: usize,
+        t_k: usize,
+        hw: usize,
+        c_dim: usize,
+    ) -> Result<bool> {
+        if !self.rt.shared_context().cublaslt_enabled()
+            || self.rt.compute_capability() < (8, 0)
+            || hw < 2
+            || !c_dim.is_multiple_of(8)
+            || c_dim < 8
+        {
+            return Ok(false);
+        }
+        let hist_t = t_k.saturating_sub(t_q);
+        let scale = 1.0_f32 / (c_dim as f32).sqrt();
+        for tq in 0..t_q {
+            let max_k_rows = ((hist_t + tq + 1) * hw).min(t_k * hw);
+            let k_pad = max_k_rows.next_multiple_of(8);
+            if k_pad * c_dim * 2 > k.len() || k_pad * c_dim * 2 > v.len() {
+                return Ok(false);
+            }
+            let q_f = q.subslice(tq * hw * c_dim * 2, hw * c_dim * 2)?;
+            let k_f = k.subslice(0, k_pad * c_dim * 2)?;
+            let v_f = v.subslice(0, k_pad * c_dim * 2)?;
+            let o_f = out.subslice(tq * hw * c_dim * 2, hw * c_dim * 2)?;
+            let s_f = BufferSlice::whole(scores_scratch).subslice(0, hw * k_pad * 2)?;
+
+            let nt_desc = tensa_core::GemmDescriptor {
+                layout: tensa_core::GemmLayout::Nt,
+                in_dtype: tensa_core::DType::BF16,
+                out_dtype: tensa_core::DType::BF16,
+                m: hw,
+                n: k_pad,
+                k: c_dim,
+                alpha: 1.0,
+                beta: 0.0,
+            };
+            if !batch.try_encode_gemm(q_f, k_f, None, s_f, nt_desc)? {
+                return Ok(false);
+            }
+
+            let rows_u = u32::try_from(hw)
+                .map_err(|_| MovieRollError::Invariant("hw overflows u32".to_owned()))?;
+            let stride_u = u32::try_from(k_pad)
+                .map_err(|_| MovieRollError::Invariant("k_pad overflows u32".to_owned()))?;
+            let valid_u = u32::try_from(max_k_rows)
+                .map_err(|_| MovieRollError::Invariant("max_k_rows overflows u32".to_owned()))?;
+            batch.set_pipeline(&self.row_softmax_scale_bf16);
+            batch.set_slice(0, s_f);
+            batch.set_bytes(1, &rows_u);
+            batch.set_bytes(2, &stride_u);
+            batch.set_bytes(3, &valid_u);
+            batch.set_bytes(4, &scale);
+            batch.dispatch_threadgroups((hw, 1, 1), (256, 1, 1));
+
+            let nn_desc = tensa_core::GemmDescriptor {
+                layout: tensa_core::GemmLayout::Nn,
+                in_dtype: tensa_core::DType::BF16,
+                out_dtype: tensa_core::DType::BF16,
+                m: hw,
+                n: c_dim,
+                k: k_pad,
+                alpha: 1.0,
+                beta: 0.0,
+            };
+            if !batch.try_encode_gemm(s_f, v_f, None, o_f, nn_desc)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Dispatches VAE `conv_in` channel-repeat residual add (`conv_out + repeat_interleave(x_in)`).
@@ -592,5 +754,152 @@ impl MovieRollGpu {
         batch.set_bytes(8, &has_bias);
         batch.dispatch_threadgroups(grid, (128, 1, 1));
         Ok(())
+    }
+
+    /// Borrows or grows the reusable BF16 dequantization scratch buffer (`bytes` minimum).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn with_dequant_scratch<F>(&self, min_bytes: usize, f: F) -> Result<()>
+    where
+        F: FnOnce(&SharedBuffer) -> Result<()>,
+    {
+        let mut guard = self
+            .dequant_scratch
+            .lock()
+            .map_err(|_| MovieRollError::Invariant("dequant_scratch mutex poisoned".to_owned()))?;
+        let need_alloc = guard.as_ref().is_none_or(|buf| buf.byte_len() < min_bytes);
+        if need_alloc {
+            *guard = Some(self.alloc_buffer(min_bytes)?);
+        }
+        let buf = guard
+            .as_ref()
+            .ok_or_else(|| MovieRollError::Invariant("dequant_scratch missing".to_owned()))?;
+        f(buf)
+    }
+
+    /// Attempts native CUDA SM75+ INT8 Tensor Core W8A8 GEMM (`mr_quantize_rowwise_i8` ->
+    /// `cuBLASLt INT8 GEMM -> INT32` -> `mr_dequant_i32_to_bf16_vec4_epilogue`). Returns
+    /// `Ok(true)` if encoded, or `Ok(false)` to fall back to BF16 dequant + Tensor Core GEMM.
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_linear_int8_w8a8_cuda(
+        &self,
+        batch: &ScopedBatch,
+        x_bf16: BufferSlice<'_>,
+        w_i8: &SharedBuffer,
+        w_scales_f32: &SharedBuffer,
+        bias_bf16: Option<&SharedBuffer>,
+        y_bf16: BufferSlice<'_>,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<bool> {
+        if !self.rt.shared_context().cublaslt_enabled()
+            || self.rt.compute_capability() < (7, 5)
+            || m < 4
+            || !k.is_multiple_of(4)
+            || !n.is_multiple_of(4)
+        {
+            return Ok(false);
+        }
+        let macs = (m as u64).saturating_mul(n as u64).saturating_mul(k as u64);
+        if macs < 32_768 {
+            return Ok(false);
+        }
+        let x_i8_bytes = m
+            .checked_mul(k)
+            .ok_or_else(|| MovieRollError::Invariant("INT8 x_i8 size overflow".to_owned()))?;
+        let x_sc_bytes = m
+            .checked_mul(4)
+            .ok_or_else(|| MovieRollError::Invariant("INT8 x_scales size overflow".to_owned()))?;
+        let acc_bytes = m
+            .checked_mul(n)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| MovieRollError::Invariant("INT8 acc_i32 size overflow".to_owned()))?;
+        let mut guard = self
+            .int8_w8a8_scratch
+            .lock()
+            .map_err(|_| MovieRollError::Invariant("int8_w8a8_scratch poisoned".to_owned()))?;
+        let need_alloc = guard.as_ref().is_none_or(|s| {
+            s.x_i8.byte_len() < x_i8_bytes
+                || s.x_scales.byte_len() < x_sc_bytes
+                || s.acc_i32.byte_len() < acc_bytes
+        });
+        if need_alloc {
+            *guard = Some(crate::gpu::Int8W8A8Scratch {
+                x_i8: self.alloc_buffer(x_i8_bytes)?,
+                x_scales: self.alloc_buffer(x_sc_bytes)?,
+                acc_i32: self.alloc_buffer(acc_bytes)?,
+            });
+        }
+        let scratch = guard
+            .as_ref()
+            .ok_or_else(|| MovieRollError::Invariant("int8_w8a8_scratch missing".to_owned()))?;
+        let x_i8_slice = BufferSlice::whole(&scratch.x_i8).subslice(0, x_i8_bytes)?;
+        let x_sc_slice = BufferSlice::whole(&scratch.x_scales).subslice(0, x_sc_bytes)?;
+        let acc_slice = BufferSlice::whole(&scratch.acc_i32).subslice(0, acc_bytes)?;
+
+        let k_u = u32::try_from(k)
+            .map_err(|_| MovieRollError::Invariant("k overflows u32".to_owned()))?;
+        batch.set_pipeline(&self.quantize_rowwise_i8);
+        batch.set_slice(0, x_bf16);
+        batch.set_slice(1, x_i8_slice);
+        batch.set_slice(2, x_sc_slice);
+        batch.set_bytes(3, &k_u);
+        batch.dispatch_threadgroups((m, 1, 1), (256, 1, 1));
+
+        let desc = tensa_core::GemmDescriptor {
+            layout: tensa_core::GemmLayout::Nt,
+            in_dtype: tensa_core::DType::I8,
+            out_dtype: tensa_core::DType::I32,
+            m,
+            n,
+            k,
+            alpha: 1.0,
+            beta: 0.0,
+        };
+        let encoded = batch.try_encode_gemm(
+            x_i8_slice,
+            BufferSlice::whole(w_i8).subslice(0, n * k)?,
+            None,
+            acc_slice,
+            desc,
+        )?;
+        if !encoded {
+            return Ok(false);
+        }
+
+        let rows_u = u32::try_from(m)
+            .map_err(|_| MovieRollError::Invariant("m overflows u32".to_owned()))?;
+        let has_bias = u32::from(bias_bf16.is_some());
+        let bias_buf = bias_bf16.unwrap_or(&self.dummy_buf);
+        if n.is_multiple_of(4) && y_bf16.offset().is_multiple_of(8) {
+            let cols4 = n / 4;
+            let cols4_u = u32::try_from(cols4)
+                .map_err(|_| MovieRollError::Invariant("cols4 overflows u32".to_owned()))?;
+            batch.set_pipeline(&self.dequant_i32_to_bf16_vec4_epilogue);
+            batch.set_slice(0, acc_slice);
+            batch.set_slice(1, x_sc_slice);
+            batch.set_buffer(2, w_scales_f32, 0);
+            batch.set_buffer(3, bias_buf, 0);
+            batch.set_slice(4, y_bf16);
+            batch.set_bytes(5, &rows_u);
+            batch.set_bytes(6, &cols4_u);
+            batch.set_bytes(7, &has_bias);
+            batch.dispatch_threadgroups((cols4.div_ceil(256), m, 1), (256, 1, 1));
+            return Ok(true);
+        }
+        let cols_u = u32::try_from(n)
+            .map_err(|_| MovieRollError::Invariant("n overflows u32".to_owned()))?;
+        batch.set_pipeline(&self.dequant_i32_to_bf16_epilogue);
+        batch.set_slice(0, acc_slice);
+        batch.set_slice(1, x_sc_slice);
+        batch.set_buffer(2, w_scales_f32, 0);
+        batch.set_buffer(3, bias_buf, 0);
+        batch.set_slice(4, y_bf16);
+        batch.set_bytes(5, &rows_u);
+        batch.set_bytes(6, &cols_u);
+        batch.set_bytes(7, &has_bias);
+        batch.dispatch_threadgroups(((m * n).div_ceil(256), 1, 1), (256, 1, 1));
+        Ok(true)
     }
 }

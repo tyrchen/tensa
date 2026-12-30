@@ -49,6 +49,7 @@ kernel void mr_adaln_modulate_bf16(
     constant uint& dim [[buffer(4)]],
     constant uint& tpf [[buffer(5)]],
     constant float& eps [[buffer(6)]],
+    constant uint& mod_stride [[buffer(7)]],
     uint row [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -58,7 +59,7 @@ kernel void mr_adaln_modulate_bf16(
     threadgroup float s_sq[8];
     ulong base = ulong(row) * ulong(dim);
     uint frame = row / tpf;
-    ulong fbase = ulong(frame) * ulong(dim);
+    ulong fbase = ulong(frame) * ulong(mod_stride);
 
     float lsum = 0.0f;
     float lsq = 0.0f;
@@ -107,6 +108,7 @@ kernel void mr_gate_residual_bf16(
     constant uint& total [[buffer(4)]],
     constant uint& dim [[buffer(5)]],
     constant uint& tpf [[buffer(6)]],
+    constant uint& mod_stride [[buffer(7)]],
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid >= total) return;
@@ -115,43 +117,82 @@ kernel void mr_gate_residual_bf16(
     uint frame = row / tpf;
     float r = mr_bf16_to_f32(res[gid]);
     float u = mr_bf16_to_f32(upd[gid]);
-    float g = mr_bf16_to_f32(gate[ulong(frame) * ulong(dim) + col]);
+    float g = mr_bf16_to_f32(gate[ulong(frame) * ulong(mod_stride) + col]);
     out[gid] = mr_f32_to_bf16(fma(u, g, r));
 }
 
-/// Per-head RMSNorm over `[rows, head_dim]` in FP32 accumulation.
-/// Grid: `(rows, 1, 1)`, Threadgroup: `(128, 1, 1)`.
+/// Per-head RMSNorm over `[rows, head_dim]` in FP32 accumulation (1 warp per head, zero barrier).
+/// Grid: `(ceil(rows / 4), 1, 1)`, Threadgroup: `(128, 1, 1)`.
 kernel void mr_rmsnorm_head_bf16(
     device const bf16_t* x [[buffer(0)]],
     device const bf16_t* weight [[buffer(1)]],
     device bf16_t* out [[buffer(2)]],
-    constant uint& head_dim [[buffer(3)]],
-    constant float& eps [[buffer(4)]],
-    uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
+    constant uint& rows [[buffer(3)]],
+    constant uint& head_dim [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float s_sq[4];
+    uint row = tgid * 4u + sg;
+    if (row >= rows) return;
     ulong base = ulong(row) * ulong(head_dim);
     float lsq = 0.0f;
-    for (uint c = tid; c < head_dim; c += 128u) {
+    for (uint c = lane; c < head_dim; c += 32u) {
         float v = mr_bf16_to_f32(x[base + c]);
         lsq = fma(v, v, lsq);
     }
-    lsq = simd_sum(lsq);
-    if (lane == 0u) s_sq[sg] = lsq;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        float tot = s_sq[0] + s_sq[1] + s_sq[2] + s_sq[3];
-        s_sq[0] = rsqrt(tot / float(head_dim) + eps);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inv_rms = s_sq[0];
-    for (uint c = tid; c < head_dim; c += 128u) {
+    float inv_rms = rsqrt(simd_sum(lsq) / float(head_dim) + eps);
+    for (uint c = lane; c < head_dim; c += 32u) {
         float v = mr_bf16_to_f32(x[base + c]);
         float w = mr_bf16_to_f32(weight[c]);
         out[base + c] = mr_f32_to_bf16(v * inv_rms * w);
+    }
+}
+
+/// Fused Split-QKV + per-head QK-RMSNorm from `[tokens, 3*H]` into `(Q, K, V)` `[tokens, H]`.
+/// Grid: `(ceil(tokens * heads_num / 4), 1, 1)`, Threadgroup: `(128, 1, 1)`.
+kernel void mr_split_qkv_qk_norm_bf16(
+    device const bf16_t* qkv [[buffer(0)]],
+    device const bf16_t* q_norm [[buffer(1)]],
+    device const bf16_t* k_norm [[buffer(2)]],
+    device bf16_t* q_out [[buffer(3)]],
+    device bf16_t* k_out [[buffer(4)]],
+    device bf16_t* v_out [[buffer(5)]],
+    constant uint& tokens [[buffer(6)]],
+    constant uint& heads_num [[buffer(7)]],
+    constant uint& head_dim [[buffer(8)]],
+    constant float& eps [[buffer(9)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint th = tgid * 4u + sg;
+    if (th >= tokens * heads_num) return;
+    uint tok = th / heads_num;
+    uint h = th - tok * heads_num;
+    ulong hidden = ulong(heads_num) * ulong(head_dim);
+    ulong in_tok = ulong(tok) * (3ul * hidden);
+    ulong h_off = ulong(h) * ulong(head_dim);
+    ulong out_base = ulong(tok) * hidden + h_off;
+    device const bf16_t* q_src = qkv + in_tok + h_off;
+    device const bf16_t* k_src = qkv + in_tok + hidden + h_off;
+    device const bf16_t* v_src = qkv + in_tok + 2ul * hidden + h_off;
+
+    float q_sq = 0.0f;
+    float k_sq = 0.0f;
+    for (uint d = lane; d < head_dim; d += 32u) {
+        float qf = mr_bf16_to_f32(q_src[d]);
+        float kf = mr_bf16_to_f32(k_src[d]);
+        q_sq = fma(qf, qf, q_sq);
+        k_sq = fma(kf, kf, k_sq);
+    }
+    float q_inv = rsqrt(simd_sum(q_sq) / float(head_dim) + eps);
+    float k_inv = rsqrt(simd_sum(k_sq) / float(head_dim) + eps);
+    for (uint d = lane; d < head_dim; d += 32u) {
+        q_out[out_base + d] = mr_f32_to_bf16(mr_bf16_to_f32(q_src[d]) * q_inv * mr_bf16_to_f32(q_norm[d]));
+        k_out[out_base + d] = mr_f32_to_bf16(mr_bf16_to_f32(k_src[d]) * k_inv * mr_bf16_to_f32(k_norm[d]));
+        v_out[out_base + d] = v_src[d];
     }
 }
 

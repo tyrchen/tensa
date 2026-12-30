@@ -308,48 +308,79 @@ impl GpuStreamingCausalVae3d {
         let rows = t * h * w;
         let elems_per_frame = h * w * conv.c_in;
 
-        let (cache_buf, cache_t) = if let (Some(idx), Some(st)) = (conv.cache_idx, state.as_deref())
-        {
-            if let Some(c) = st.conv_caches.get(idx)
-                && c.num_frames > 0
-            {
-                (
-                    Some(self.gpu.buffer_from_f32_as_bf16(&c.frames)?),
-                    c.num_frames,
-                )
+        let (prev_cache_buf, cache_t): (Option<Arc<SharedBuffer>>, usize) =
+            if let (Some(idx), Some(st)) = (conv.cache_idx, state.as_deref()) {
+                if let Some(Some((buf, nf))) = st.gpu_conv_caches.get(idx)
+                    && *nf > 0
+                {
+                    (Some(Arc::clone(buf)), *nf)
+                } else if let Some(c) = st.conv_caches.get(idx)
+                    && c.num_frames > 0
+                {
+                    (
+                        Some(Arc::new(self.gpu.buffer_from_f32_as_bf16(&c.frames)?)),
+                        c.num_frames,
+                    )
+                } else {
+                    (None, 0)
+                }
             } else {
                 (None, 0)
-            }
-        } else {
-            (None, 0)
-        };
+            };
 
-        // Snapshot ONLY the trailing `min(t, 2)` frames of `x` into `ConvTCache` (8x less D2H
-        // traffic than reading the full chunk).
-        if let (Some(idx), Some(st)) = (conv.cache_idx, state)
-            && let Some(c) = st.conv_caches.get_mut(idx)
-        {
-            let take = t.min(2);
-            let byte_off = (t - take) * elems_per_frame * 2;
-            let tail_host = self
-                .gpu
-                .read_bf16_as_f32_at(x, byte_off, take * elems_per_frame)?;
-            c.update(&tail_host, take, elems_per_frame, 2);
-        }
-
-        // Tile im2col + GEMM to keep temporary scratch `<= 64 MiB` and thread grid `<< u32::MAX`
-        // even at 720p `up.0` (`16 x 720 x 1280 x 128`).
+        // Tile im2col + GEMM to keep temporary scratch bounded (`256 MiB` on CUDA GPUs, `64 MiB`
+        // on Metal unified memory) and thread grid `<< u32::MAX` even at 720p `up.0`.
+        #[cfg(feature = "cuda")]
+        const MAX_IM2COL_BYTES: usize = 256 * 1024 * 1024;
+        #[cfg(not(feature = "cuda"))]
         const MAX_IM2COL_BYTES: usize = 64 * 1024 * 1024;
         let row_bytes = 27usize
             .checked_mul(conv.c_in)
             .and_then(|v| v.checked_mul(2))
             .ok_or_else(|| MovieRollError::Invariant("im2col row_bytes overflow".to_owned()))?;
-        let max_tile_rows = (MAX_IM2COL_BYTES / row_bytes.max(1)).clamp(1, 32_768);
+        let max_tile_rows = (MAX_IM2COL_BYTES / row_bytes.max(1)).clamp(1, 65_536);
         let tile_rows = rows.min(max_tile_rows).max(1);
 
         let cols = self.gpu.alloc_buffer(tile_rows * row_bytes)?;
         let out = self.gpu.alloc_buffer(rows * conv.c_out * 2)?;
         let batch = self.gpu.begin_batch()?;
+
+        // Update GPU-resident BF16 ConvTCache on-device (zero D2H readback, zero H2D re-upload).
+        if let (Some(idx), Some(st)) = (conv.cache_idx, state)
+            && idx < st.gpu_conv_caches.len()
+        {
+            let take = t.min(2);
+            let keep_old = if take < 2 { (2 - take).min(cache_t) } else { 0 };
+            let new_t = keep_old + take;
+            let new_buf = Arc::new(self.gpu.alloc_buffer(new_t * elems_per_frame * 2)?);
+            let mut dst_off = 0usize;
+            if keep_old > 0
+                && let Some(ref prev) = prev_cache_buf
+            {
+                let old_start = (cache_t - keep_old) * elems_per_frame;
+                let old_elems = keep_old * elems_per_frame;
+                self.gpu.copy_bf16(
+                    &batch,
+                    BufferSlice::whole(prev).subslice(old_start * 2, old_elems * 2)?,
+                    BufferSlice::whole(&new_buf).subslice(0, old_elems * 2)?,
+                    old_elems,
+                )?;
+                dst_off = old_elems;
+            }
+            let x_start = (t - take) * elems_per_frame;
+            let x_elems = take * elems_per_frame;
+            self.gpu.copy_bf16(
+                &batch,
+                BufferSlice::whole(x).subslice(x_start * 2, x_elems * 2)?,
+                BufferSlice::whole(&new_buf).subslice(dst_off * 2, x_elems * 2)?,
+                x_elems,
+            )?;
+            st.gpu_conv_caches[idx] = Some((new_buf, new_t));
+            if let Some(hc) = st.conv_caches.get_mut(idx) {
+                hc.num_frames = new_t;
+            }
+        }
+
         let mut row_start = 0usize;
         while row_start < rows {
             let cur_rows = (rows - row_start).min(tile_rows);
@@ -359,7 +390,7 @@ impl GpuStreamingCausalVae3d {
             self.gpu.vae_im2col_causal_3d_bf16(
                 &batch,
                 BufferSlice::whole(x),
-                cache_buf.as_ref().map(BufferSlice::whole),
+                prev_cache_buf.as_deref().map(BufferSlice::whole),
                 cols_slice,
                 t,
                 h,
@@ -504,28 +535,85 @@ impl GpuStreamingCausalVae3d {
             let k_host = self.gpu.read_bf16_as_f32(&k, rows * c)?;
             let v_host = self.gpu.read_bf16_as_f32(&v, rows * c)?;
             st.attn_cache.append(&k_host, &v_host, t, hw * c);
-            let ka = self.gpu.buffer_from_f32_as_bf16(&st.attn_cache.key)?;
-            let va = self.gpu.buffer_from_f32_as_bf16(&st.attn_cache.value)?;
+            let k_rows = st.attn_cache.num_frames * hw;
+            let k_pad = k_rows.next_multiple_of(8);
+            let ka = if k_pad > k_rows {
+                let mut padded = st.attn_cache.key.clone();
+                padded.resize(k_pad * c, 0.0);
+                self.gpu.buffer_from_f32_as_bf16(&padded)?
+            } else {
+                self.gpu.buffer_from_f32_as_bf16(&st.attn_cache.key)?
+            };
+            let va = if k_pad > k_rows {
+                let mut padded = st.attn_cache.value.clone();
+                padded.resize(k_pad * c, 0.0);
+                self.gpu.buffer_from_f32_as_bf16(&padded)?
+            } else {
+                self.gpu.buffer_from_f32_as_bf16(&st.attn_cache.value)?
+            };
             (ka, va, st.attn_cache.num_frames)
         } else {
-            (k, v, t)
+            let k_pad = rows.next_multiple_of(8);
+            if k_pad > rows {
+                let ka = self.gpu.alloc_zeroed_buffer(k_pad * c * 2)?;
+                let va = self.gpu.alloc_zeroed_buffer(k_pad * c * 2)?;
+                let b = self.gpu.begin_batch()?;
+                self.gpu.copy_bf16(
+                    &b,
+                    BufferSlice::whole(&k),
+                    BufferSlice::whole(&ka).subslice(0, rows * c * 2)?,
+                    rows * c,
+                )?;
+                self.gpu.copy_bf16(
+                    &b,
+                    BufferSlice::whole(&v),
+                    BufferSlice::whole(&va).subslice(0, rows * c * 2)?,
+                    rows * c,
+                )?;
+                b.commit_and_wait()?;
+                (ka, va, t)
+            } else {
+                (k, v, t)
+            }
         };
 
         let attn_out = self.gpu.alloc_buffer(rows * c * 2)?;
         let proj = self.gpu.alloc_buffer(rows * c * 2)?;
         let out = self.gpu.alloc_buffer(rows * c * 2)?;
+        #[cfg(feature = "cuda")]
+        let scores_scratch = {
+            let max_k_pad = (t_k * hw).next_multiple_of(8);
+            self.gpu.alloc_buffer(hw * max_k_pad * 2)?
+        };
         let batch = self.gpu.begin_batch()?;
-        self.gpu.vae_causal_attn_bf16(
+        #[cfg(feature = "cuda")]
+        let used_tc = self.gpu.try_vae_causal_attn_tensorcore_cuda(
             &batch,
             BufferSlice::whole(&q),
             BufferSlice::whole(&k_all),
             BufferSlice::whole(&v_all),
             BufferSlice::whole(&attn_out),
+            &scores_scratch,
             t,
             t_k,
             hw,
             c,
         )?;
+        #[cfg(not(feature = "cuda"))]
+        let used_tc = false;
+        if !used_tc {
+            self.gpu.vae_causal_attn_bf16(
+                &batch,
+                BufferSlice::whole(&q),
+                BufferSlice::whole(&k_all),
+                BufferSlice::whole(&v_all),
+                BufferSlice::whole(&attn_out),
+                t,
+                t_k,
+                hw,
+                c,
+            )?;
+        }
         attn.proj_out.linear.forward(
             &self.gpu,
             &batch,

@@ -184,6 +184,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut muxer = StreamingMp4Muxer::start(&out_path, width, height, fps, mux_mode)?;
     let t_gen = Instant::now();
+    let mut last_round_t = t_gen;
     let mut first_chunk_ms: Option<u128> = None;
 
     let stats = pipeline.generate(
@@ -199,6 +200,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             muxer.push_frames(&chunk.frames)
         },
         |prog| {
+            let now = Instant::now();
+            let round_ms = now.duration_since(last_round_t).as_millis();
+            last_round_t = now;
             println!(
                 "@@colt-metric {}",
                 serde_json::json!({
@@ -207,6 +211,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "total_rounds": prog.total_rounds,
                     "frames": prog.frames_emitted,
                     "progress": prog.fraction,
+                    "round_ms": round_ms,
+                    "elapsed_ms": now.duration_since(t_gen).as_millis(),
                 })
             );
         },

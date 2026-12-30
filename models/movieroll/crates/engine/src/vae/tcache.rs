@@ -2,6 +2,12 @@
 //! 16x16x4 32-channel Causal 3D VAE (`movieroll/models/autoencoders/streaming_vae.py`,
 //! `clade:DES-578` §5).
 
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+use std::sync::Arc;
+
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+use crate::gpu::SharedBuffer;
+
 /// Default exact bottleneck attention frame budget (`361` latent frames = 1 minute @ 24 fps).
 ///
 /// Beyond this budget, [`AttentionTCache`] drops the oldest frames into a sliding window.
@@ -125,8 +131,12 @@ pub struct DecoderStreamState {
     /// Whether the very first latent frame (which maps 1 -> 1 pixel frame before 4x temporal
     /// upsampling applies to subsequent frames) has already been decoded.
     pub first_chunk_decoded: bool,
-    /// Per-layer temporal convolution caches.
+    /// Per-layer temporal convolution caches (host fallback).
     pub conv_caches: Vec<ConvTCache>,
+    /// Per-layer GPU-resident BF16 temporal tail buffers `(buf, num_frames)`, eliminating
+    /// multi-GB PCIe D2H/H2D round-trips and CPU-GPU syncs across streaming chunks.
+    #[cfg(any(target_os = "macos", feature = "cuda"))]
+    pub(crate) gpu_conv_caches: Vec<Option<(Arc<SharedBuffer>, usize)>>,
     /// Bottleneck attention K/V cache.
     pub attn_cache: AttentionTCache,
 }
@@ -138,6 +148,8 @@ impl DecoderStreamState {
         Self {
             first_chunk_decoded: false,
             conv_caches: vec![ConvTCache::default(); num_conv_layers],
+            #[cfg(any(target_os = "macos", feature = "cuda"))]
+            gpu_conv_caches: vec![None; num_conv_layers],
             attn_cache: AttentionTCache::new(max_attn_frames),
         }
     }
@@ -147,6 +159,10 @@ impl DecoderStreamState {
         self.first_chunk_decoded = false;
         for c in &mut self.conv_caches {
             c.clear();
+        }
+        #[cfg(any(target_os = "macos", feature = "cuda"))]
+        for g in &mut self.gpu_conv_caches {
+            *g = None;
         }
         self.attn_cache.clear();
     }
