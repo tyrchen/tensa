@@ -8568,6 +8568,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-movieroll"
+version = "0.19.0"
+dependencies = [
+ "blake3",
+ "faer",
+ "half",
+ "proptest",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "tensa-nemotron"
 version = "0.19.0"
 dependencies = [
@@ -8835,6 +8852,7 @@ dependencies = [
  "tensa-inkling2",
  "tensa-lm-train",
  "tensa-ltx",
+ "tensa-movieroll",
  "tensa-nemotron",
  "tensa-ops",
  "tensa-qwen4",
