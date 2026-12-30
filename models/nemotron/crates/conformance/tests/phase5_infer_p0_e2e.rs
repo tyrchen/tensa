@@ -28,14 +28,18 @@ use tensa_nemotron::{
     SsmStatePrecision, load_nemotron_weights,
 };
 
-fn new_test_dev() -> Arc<TestBackend> {
+fn try_new_test_dev() -> Option<Arc<TestBackend>> {
     #[cfg(feature = "cuda")]
     {
-        Arc::new(TestBackend::with_ordinal(0).expect("CudaContext"))
+        match TestBackend::with_ordinal(0) {
+            Ok(ctx) => Some(Arc::new(ctx)),
+            Err(tensa_core::BackendError::NoDevice) => None,
+            Err(err) => panic!("unexpected CudaContext error: {err}"),
+        }
     }
     #[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
     {
-        Arc::new(TestBackend::new().expect("MetalContext"))
+        Some(Arc::new(TestBackend::new().expect("MetalContext")))
     }
 }
 
@@ -477,7 +481,9 @@ fn e2e_ssm_state_precision_fp32_fp16_int8_16step_parity_and_memory() {
     let tmp = tempfile::tempdir().expect("tempdir");
     export_synthetic_dir(tmp.path(), &ref_model, false);
 
-    let dev = new_test_dev();
+    let Some(dev) = try_new_test_dev() else {
+        return;
+    };
     let mut engine = NemotronEngine::load_from_dir(Arc::clone(&dev), tmp.path()).expect("load");
 
     let prompt = [1u32, 7, 15, 23, 31, 42, 55, 63];
@@ -568,7 +574,9 @@ fn e2e_ssm_state_precision_prefix_cache_gpu_and_host_roundtrip() {
     let tmp = tempfile::tempdir().expect("tempdir");
     export_synthetic_dir(tmp.path(), &ref_model, false);
 
-    let dev = new_test_dev();
+    let Some(dev) = try_new_test_dev() else {
+        return;
+    };
     let mut engine = NemotronEngine::load_from_dir(Arc::clone(&dev), tmp.path()).expect("load");
     let prefix = [1u32, 9, 18, 27, 36, 45, 54, 63];
     let suffix = [72u32, 81, 90, 99];
@@ -669,7 +677,9 @@ fn e2e_batched_decode_b32_all_ssm_precisions() {
     let tmp = tempfile::tempdir().expect("tempdir");
     export_synthetic_dir(tmp.path(), &ref_model, false);
 
-    let dev = new_test_dev();
+    let Some(dev) = try_new_test_dev() else {
+        return;
+    };
     let mut engine = NemotronEngine::load_from_dir(Arc::clone(&dev), tmp.path()).expect("load");
     let prompt = [1u32, 4, 9, 16];
 
@@ -738,7 +748,9 @@ fn e2e_load_time_lm_head_and_attn_proj_quant_parity() {
     for (label, nvfp4) in [("bf16", false), ("nvfp4", true)] {
         let tmp = tempfile::tempdir().expect("tempdir");
         export_synthetic_dir(tmp.path(), &ref_model, nvfp4);
-        let dev = new_test_dev();
+        let Some(dev) = try_new_test_dev() else {
+            return;
+        };
         let prompt = [1u32, 12, 24, 36, 48, 60];
 
         let mut base = load_engine_with_opts(
@@ -823,7 +835,9 @@ fn e2e_solo_async_overlap_greedy_and_topk_exact_parity() {
     let tmp = tempfile::tempdir().expect("tempdir");
     export_synthetic_dir(tmp.path(), &ref_model, false);
 
-    let dev = new_test_dev();
+    let Some(dev) = try_new_test_dev() else {
+        return;
+    };
     let mut engine = NemotronEngine::load_from_dir(Arc::clone(&dev), tmp.path()).expect("load");
     let prompt = [1u32, 5, 13, 29, 41];
 

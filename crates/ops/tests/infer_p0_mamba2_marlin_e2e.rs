@@ -39,14 +39,18 @@ use tensa_ops::{
     },
 };
 
-fn new_ctx() -> Arc<TestBackend> {
+fn try_new_ctx() -> Option<Arc<TestBackend>> {
     #[cfg(feature = "cuda")]
     {
-        Arc::new(TestBackend::with_ordinal(0).expect("cuda context"))
+        match TestBackend::with_ordinal(0) {
+            Ok(ctx) => Some(Arc::new(ctx)),
+            Err(tensa_core::BackendError::NoDevice) => None,
+            Err(err) => panic!("unexpected cuda context error: {err}"),
+        }
     }
     #[cfg(all(target_os = "macos", not(feature = "cuda")))]
     {
-        Arc::new(TestBackend::new().expect("metal context"))
+        Some(Arc::new(TestBackend::new().expect("metal context")))
     }
 }
 
@@ -134,7 +138,9 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 #[test]
 fn mamba2_ssm_precision_cpu_and_gpu_32_step_drift_and_batch32_parity() {
     assert_eq!(MAMBA2_MAX_BATCH, 32);
-    let dev = new_ctx();
+    let Some(dev) = try_new_ctx() else {
+        return;
+    };
     let lib = SharedOpsLibrary::load(Arc::clone(&dev)).expect("load ops lib");
     let m2 = SharedMamba2Ops::from_library(dev.as_ref(), lib.library()).expect("mamba2 ops");
 
@@ -633,7 +639,9 @@ fn mamba2_ssm_precision_cpu_and_gpu_32_step_drift_and_batch32_parity() {
 
 #[test]
 fn nope_attn_devpos_devlen_matches_scalar_across_16_decode_steps() {
-    let dev = new_ctx();
+    let Some(dev) = try_new_ctx() else {
+        return;
+    };
     let lib = SharedOpsLibrary::load(Arc::clone(&dev)).expect("ops lib");
     let nope = SharedNopeAttnOps::<TestBackend>::from_library(lib.library()).expect("nope ops");
 
@@ -775,7 +783,9 @@ fn nope_attn_devpos_devlen_matches_scalar_across_16_decode_steps() {
 
 #[test]
 fn fused_post_moe_routed_shared_add_matches_unfused_bf16_and_mlx4() {
-    let dev = new_ctx();
+    let Some(dev) = try_new_ctx() else {
+        return;
+    };
     let lib = SharedOpsLibrary::load(Arc::clone(&dev)).expect("ops lib");
     let moe = SharedRelu2MoeOps::<TestBackend>::from_library(lib.library()).expect("moe ops");
     let quant = SharedQuantOps::from_library(dev.as_ref(), lib.library()).expect("quant ops");
@@ -988,7 +998,9 @@ fn fused_post_moe_routed_shared_add_matches_unfused_bf16_and_mlx4() {
 
 #[test]
 fn marlin_affine_q4_and_q8_repack_and_matmul_parity_across_shapes_and_m() {
-    let dev = new_ctx();
+    let Some(dev) = try_new_ctx() else {
+        return;
+    };
     let lib = SharedOpsLibrary::load(Arc::clone(&dev)).expect("ops lib");
     let quant = SharedQuantOps::from_library(dev.as_ref(), lib.library()).expect("quant ops");
 

@@ -1969,7 +1969,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         write_tiny_nemotron_checkpoint(dir.path());
 
-        let backend = Arc::new(tensa::DefaultBackend::open().expect("gpu device"));
+        let backend = match tensa::DefaultBackend::open() {
+            Ok(dev) => Arc::new(dev),
+            Err(tensa_core::BackendError::NoDevice) if !cfg!(target_os = "macos") => return,
+            Err(err) => panic!("unexpected gpu device error: {err}"),
+        };
         let mut ref_chat = NemotronChatModel::load_with_prefix_slots(
             Arc::clone(&backend),
             dir.path(),
