@@ -124,6 +124,7 @@ fn detect_family(id: &str, dir: &Path) -> Option<Family> {
         ("acemusic", Family::AceMusic),
         ("ltx", Family::Ltx),
         ("wan22", Family::Wan),
+        ("movieroll", Family::MovieRoll),
         ("flux1schnell", Family::FluxSchnell),
         ("unlimitedsvg", Family::UnlimitedSvg),
     ] {
@@ -140,6 +141,7 @@ fn detect_family(id: &str, dir: &Path) -> Option<Family> {
         Some("qwen4" | "qwen4_moe" | "qwen4_text") => Some(Family::Qwen4),
         Some("qwen2" | "qwen3" | "llama") => Some(Family::CausalLm),
         Some("cosyvoice3") => Some(Family::CosyVoice3),
+        Some("MovieRoll-16164-MMDiT") => Some(Family::MovieRoll),
         None if name.starts_with("nemotron") || name.starts_with("cascade3") => {
             Some(Family::Nemotron)
         }
@@ -177,6 +179,7 @@ fn family_spec(family: Family, id: &str, dir: &Path) -> Option<ModelSpec> {
         Family::AceMusic => adapter!("music", AceMusic),
         Family::Ltx => adapter!("video", Ltx),
         Family::Wan => adapter!("video", Wan),
+        Family::MovieRoll => adapter!("video", MovieRoll),
         Family::FluxSchnell => adapter!("image", FluxSchnell),
         Family::UnlimitedSvg => adapter!("svg", UnlimitedSvg),
         Family::FishAtd => adapter!("realtime", FishAtd),
@@ -255,6 +258,7 @@ fn family_complete(family: Family, dir: &Path) -> bool {
         #[cfg(not(feature = "video"))]
         Family::Ltx => false,
         Family::Wan => valid_tree_depth(dir, 8).unwrap_or(false),
+        Family::MovieRoll => has("config.json") && has("model.safetensors"),
         _ => false,
     }
 }

@@ -607,6 +607,52 @@ pub struct MovieRollRequest {
 }
 
 impl MovieRollRequest {
+    /// Creates a new generation request with default optional fields.
+    #[must_use]
+    pub const fn new(
+        events: Vec<EventPrompt>,
+        task: TaskMode,
+        width: usize,
+        height: usize,
+        num_frames: usize,
+        fps: f32,
+        seed: u64,
+    ) -> Self {
+        Self {
+            events,
+            task,
+            width,
+            height,
+            num_frames,
+            fps,
+            seed,
+            context_noise_override: None,
+            negative_prompt: None,
+            stream_playback: false,
+        }
+    }
+
+    /// Overrides the checkpoint's default context noise sigma.
+    #[must_use]
+    pub const fn with_context_noise_override(mut self, sigma: Option<f32>) -> Self {
+        self.context_noise_override = sigma;
+        self
+    }
+
+    /// Sets an optional negative prompt (Base mode with CFG only).
+    #[must_use]
+    pub fn with_negative_prompt(mut self, prompt: Option<String>) -> Self {
+        self.negative_prompt = prompt;
+        self
+    }
+
+    /// Enables or disables incremental streaming playback (fMP4, requires >= 12 GiB VRAM).
+    #[must_use]
+    pub const fn with_stream_playback(mut self, enabled: bool) -> Self {
+        self.stream_playback = enabled;
+        self
+    }
+
     /// Validates all request boundaries against `cfg`.
     ///
     /// # Errors

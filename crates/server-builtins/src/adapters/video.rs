@@ -1,14 +1,20 @@
-//! Explicit LTX and Wan checkpoint registration.
+//! Explicit LTX, Wan, and MovieRoll checkpoint registration.
+
+use std::path::PathBuf;
 
 use tensa_ltx::pipeline::{
     ResidencyPolicy,
     models::{DIT_DISTILLED_REL, GEMMA_REL, VIDEO_VAE_CONV_REL},
 };
+use tensa_movieroll::{MovieRollModelRegistry, QuantFormat as MovieRollQuant};
 use tensa_runtime::ModelCapability;
 use tensa_wan::{core::WanVariant as Variant, pipeline::WanModelRegistry};
 
 use super::*;
-use crate::video::{LtxLoader, WanLoader};
+use crate::{
+    video::{LtxLoader, WanLoader},
+    video_movieroll::MovieRollLoader,
+};
 
 /// Residency of LTX stages between requests.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -138,6 +144,57 @@ impl Wan {
         let mut reg =
             self.source
                 .register(ctx, "wan", ModelCapability::Video, gib << 30, loader)?;
+        reg.v1_router = managed::mount_once(ctx, "video", crate::video::build_video_v1_router);
+        Ok(reg)
+    }
+}
+
+checkpoint! {
+    /// MovieRoll streaming long-form T2V / I2V / multi-event video generation (`clade:RFC-170`).
+    MovieRoll { shared_root: Option<PathBuf> = None } family "movieroll"
+}
+
+impl MovieRoll {
+    /// Supplies an explicit root directory holding shared `vae/` and `text_encoder/` artifacts.
+    pub fn shared_root(mut self, path: impl Into<PathBuf>) -> Self {
+        self.shared_root = Some(path.into());
+        self
+    }
+
+    fn discover_paths(&self) -> Result<tensa_movieroll::MovieRollModelPaths, HostError> {
+        let mut reg = MovieRollModelRegistry::new(self.source.dir.clone());
+        if let Some(ref shared) = self.shared_root {
+            reg = reg.with_shared_root(shared.clone());
+        }
+        reg.discover().map_err(|err| self.source.invalid(err))
+    }
+
+    fn check(&self) -> Result<(), HostError> {
+        self.source.validate(&[])?;
+        self.discover_paths().map(|_| ())
+    }
+
+    fn install(
+        &self,
+        ctx: &mut HostRegistrationContext<'_>,
+    ) -> Result<AdapterRegistration, HostError> {
+        let paths = self.discover_paths()?;
+        let estimated_gib: u64 = match paths.metadata.quant_format {
+            MovieRollQuant::Int8RowwiseW8A8 => 8,
+            MovieRollQuant::Bf16 | MovieRollQuant::Fp32 => 20,
+        };
+        let loader = MovieRollLoader::new(
+            ctx.backend.device(),
+            self.source.dir.clone(),
+            self.shared_root.clone(),
+        );
+        let mut reg = self.source.register(
+            ctx,
+            "movieroll",
+            ModelCapability::Video,
+            estimated_gib << 30,
+            loader,
+        )?;
         reg.v1_router = managed::mount_once(ctx, "video", crate::video::build_video_v1_router);
         Ok(reg)
     }

@@ -120,7 +120,7 @@ pub use media::{SvgPrecision, UnlimitedSvg};
 #[cfg(feature = "video")]
 mod video;
 #[cfg(feature = "video")]
-pub use video::{Ltx, LtxResidency, Wan, WanVariant};
+pub use video::{Ltx, LtxResidency, MovieRoll, Wan, WanVariant};
 #[cfg(feature = "realtime")]
 mod realtime;
 #[cfg(feature = "realtime")]
