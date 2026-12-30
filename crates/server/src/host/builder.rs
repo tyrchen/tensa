@@ -479,7 +479,7 @@ impl HostBuilder {
             }
             if let Some(chat_reg) = reg.chat_backend {
                 state.chat_backends.push(chat_reg.backend.clone());
-                if !self.compatibility {
+                if !self.compatibility && chat_reg.backend.is_fallback_eligible() {
                     catalog.record_backend(chat_reg, spec.aliases());
                 }
             } else if let Some(id) = spec.id()

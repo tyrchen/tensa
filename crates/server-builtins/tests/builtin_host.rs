@@ -255,3 +255,47 @@ async fn test_should_fail_fast_on_explicit_invalid_nemotron_gemma4_and_inkling2(
     );
     Ok(())
 }
+
+#[cfg(feature = "train")]
+#[tokio::test]
+async fn test_should_advertise_train_capability_in_serve_compatibility_mode() -> Result<()> {
+    let Some(backend) = common::open_backend_or_skip()? else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let host = TensaHost::builder()
+        .backend(backend)
+        .data_dir(dir.path().join("data"))
+        .serve_compatibility()
+        .register(tensa_server_builtins::Training::new())
+        .build()
+        .await?;
+
+    assert!(
+        host.capabilities().iter().any(|c| c == "train"),
+        "serve_compatibility() must advertise `train` capability for Studio Train tab, got {:?}",
+        host.capabilities()
+    );
+
+    let status_body: Value = serde_json::from_str(&request(&host, "/v1/runtime/status").await?)?;
+    let caps = status_body["capabilities"]
+        .as_array()
+        .expect("capabilities array");
+    assert!(
+        caps.iter().any(|v| v.as_str() == Some("train")),
+        "/v1/runtime/status must include `train` capability, got {status_body}"
+    );
+
+    // Unmounted LoRA overlay backend must not emit phantom cards in /v1/models.
+    let models_body: Value = serde_json::from_str(&request(&host, "/v1/models").await?)?;
+    let data = models_body["data"].as_array().expect("models data");
+    assert!(
+        !data
+            .iter()
+            .any(|m| m["owned_by"].as_str() == Some("tensa-lora")),
+        "unmounted LoRA overlay should not emit cards: {models_body}"
+    );
+
+    host.shutdown().await?;
+    Ok(())
+}

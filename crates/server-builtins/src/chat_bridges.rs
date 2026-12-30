@@ -747,6 +747,119 @@ mod train_bridge {
         }
     }
 
+    /// Dynamic overlay [`ChatBackend`] exposing hot-mounted fine-tuned LoRA adapters from
+    /// [`TrainSessionManager`] in `/v1/models` and `/v1/chat/completions` so Studio's main Chat
+    /// tab and OpenAI SDK clients can talk to freshly trained adapters with zero restart.
+    #[derive(Debug)]
+    pub struct MountedTrainChatBackend {
+        manager: Arc<TrainSessionManager>,
+    }
+
+    impl MountedTrainChatBackend {
+        /// Wraps a [`TrainSessionManager`].
+        #[must_use]
+        pub fn new(manager: Arc<TrainSessionManager>) -> Self {
+            Self { manager }
+        }
+
+        fn adapter_model_id(name: &str) -> String {
+            format!("lora:{name}")
+        }
+
+        fn base_model_id(name: &str) -> String {
+            format!("lora:{name}:base")
+        }
+    }
+
+    #[async_trait]
+    impl ChatBackend for MountedTrainChatBackend {
+        fn family(&self) -> &'static str {
+            "tensa-lora"
+        }
+
+        fn supported_endpoints(&self) -> ChatEndpoints {
+            ChatEndpoints::chat_completions_only()
+        }
+
+        fn is_fallback_eligible(&self) -> bool {
+            false
+        }
+
+        fn matches_legacy_model(&self, requested: &str) -> bool {
+            let Some(slot) = self.manager.mounted_slot() else {
+                return false;
+            };
+            requested == Self::adapter_model_id(&slot.name)
+                || requested == Self::base_model_id(&slot.name)
+        }
+
+        fn legacy_model_cards(
+            &self,
+            _runtime_models: &[tensa_runtime::ModelSnapshot],
+        ) -> Vec<tensa_server::host::OpenAiModelCard> {
+            let Some(slot) = self.manager.mounted_slot() else {
+                return Vec::new();
+            };
+            let mut adapter_card = tensa_server::host::OpenAiModelCard::new(
+                Self::adapter_model_id(&slot.name),
+                "tensa-lora",
+            );
+            adapter_card.description = Some(format!(
+                "Hot-mounted LoRA adapter (tensa.artifact/1) · {} · {}",
+                slot.quant.to_uppercase(),
+                slot.adapter_dir
+            ));
+            let mut base_card = tensa_server::host::OpenAiModelCard::new(
+                Self::base_model_id(&slot.name),
+                "tensa-lora",
+            );
+            base_card.description = Some(format!(
+                "Frozen base model for `{}` A/B comparison · {}",
+                slot.name,
+                slot.quant.to_uppercase()
+            ));
+            vec![adapter_card, base_card]
+        }
+
+        fn unsupported_endpoint_message(&self, endpoint: &str) -> String {
+            format!(
+                "Hot-mounted LoRA adapter backend only supports `/v1/chat/completions` (got \
+                 `{endpoint}`)"
+            )
+        }
+
+        async fn chat_completions(&self, _headers: HeaderMap, body: Value) -> Response {
+            let Some(slot) = self.manager.mounted_slot() else {
+                return json_bad_request(
+                    "no fine-tuned LoRA adapter is currently mounted — click Mount Live first",
+                );
+            };
+            let requested = body
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let use_base = requested == Self::base_model_id(&slot.name);
+            let resp_model = if use_base {
+                Self::base_model_id(&slot.name)
+            } else {
+                Self::adapter_model_id(&slot.name)
+            };
+            let forced_adapter = (!use_base).then(|| slot.name.clone());
+            let default_sys =
+                tensa_lm_train::read_peft_adapter_metadata(std::path::Path::new(&slot.adapter_dir))
+                    .1;
+            crate::causal_lm::chat_for_mounted_adapter(
+                &slot.service,
+                body,
+                resp_model,
+                forced_adapter,
+                default_sys,
+            )
+            .await
+        }
+    }
+
     /// [`ShutdownHook`] stopping all active training sessions on host shutdown.
     #[derive(Debug)]
     pub struct TrainShutdownHook {
@@ -774,4 +887,6 @@ mod train_bridge {
 }
 
 #[cfg(feature = "train")]
-pub use train_bridge::{CausalLmChatBackend, CausalLmShutdownHook, TrainShutdownHook};
+pub use train_bridge::{
+    CausalLmChatBackend, CausalLmShutdownHook, MountedTrainChatBackend, TrainShutdownHook,
+};

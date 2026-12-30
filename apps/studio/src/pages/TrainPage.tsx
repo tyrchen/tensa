@@ -17,6 +17,7 @@ import { formatBytes } from "../runtimeApi";
 import { QuickTrainWizard } from "../components/QuickTrainWizard";
 import { FlywheelPanel } from "../components/train/FlywheelPanel";
 import { SdkQuickstartPanel } from "../components/train/SdkQuickstartPanel";
+import { SessionPrimitivesPanel } from "../components/train/SessionPrimitivesPanel";
 import { SessionRenderInspector } from "../components/train/SessionRenderInspector";
 import { WorkerQueuePanel } from "../components/train/WorkerQueuePanel";
 import {
@@ -28,6 +29,7 @@ import {
   fetchTrainSessions,
   fetchWorkerStatus,
   runForwardBackward,
+  runForwardOnly,
   runOptimStep,
   runSessionSample,
   subscribeTrainEvents,
@@ -233,7 +235,7 @@ export function TrainPage({
   onOpenChat,
 }: {
   onModelActivity?: () => void;
-  onOpenChat?: () => void;
+  onOpenChat?: (modelId?: string) => void;
 }) {
   const [viewMode, setViewMode] = useState<"wizard" | "flywheel" | "workers" | "lab" | "sdk">(
     "wizard",
@@ -277,6 +279,7 @@ export function TrainPage({
   const [stepCompletion, setStepCompletion] = useState<string>(" The capital of France is Paris.");
   const [stepLr, setStepLr] = useState<string>("3e-4");
   const [stepping, setStepping] = useState<boolean>(false);
+  const [evalBusy, setEvalBusy] = useState<boolean>(false);
   const [exportDir, setExportDir] = useState<string>("./peft_studio_export");
   const [exporting, setExporting] = useState<boolean>(false);
 
@@ -403,6 +406,23 @@ export function TrainPage({
       onModelActivity?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleForwardEval = async () => {
+    if (!activeSession) return;
+    setEvalBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const fwd = await runForwardOnly(activeSession.sessionId, stepPrompt, stepCompletion);
+      setNotice(
+        `Forward-only eval: mean NLL=${fwd.meanNll.toFixed(4)} (${fwd.supervisedTokens} supervised tokens, weights unchanged).`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setEvalBusy(false);
     }
   };
 
@@ -554,6 +574,7 @@ export function TrainPage({
               onNotice={setNotice}
               onError={setError}
               onOpenChat={onOpenChat}
+              onModelActivity={onModelActivity}
               onOpenWorkers={() => setViewMode("workers")}
               onlineWorkersCount={onlineWorkersCount}
               externalDataset={externalDataset}
@@ -1095,6 +1116,15 @@ export function TrainPage({
                 )}
                 Run 1 Step (Fwd+Bwd+Optim)
               </button>
+              <button
+                type="button"
+                onClick={() => void handleForwardEval()}
+                disabled={!activeSession || evalBusy}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-black/12 bg-[#FAF9F5] px-3 py-1.5 text-xs font-medium text-[#141413] transition hover:border-[#D97757] disabled:opacity-40 dark:border-white/12 dark:bg-[#141413] dark:text-[#F4F3EE]"
+              >
+                {evalBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                Forward Eval
+              </button>
             </div>
             <div className="flex flex-wrap items-center gap-2 border-t border-black/8 pt-3 dark:border-white/10">
               <input
@@ -1195,6 +1225,17 @@ export function TrainPage({
             </div>
           </div>
         </div>
+
+        {/* Row 2.4: Snapshots, Disk State Checkpoints & Multi-Turn Agent Rollout Debugger */}
+        <SessionPrimitivesPanel
+          session={activeSession}
+          onSessionUpdated={() => {
+            void refreshAll();
+            onModelActivity?.();
+          }}
+          onNotice={setNotice}
+          onError={setError}
+        />
 
         {/* Row 2.5: /render Chat Template & SHA-256 Probe Inspector */}
         <SessionRenderInspector

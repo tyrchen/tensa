@@ -60,7 +60,14 @@ export function resolveCanonicalModelId(
 
 export function isChatCapableModel(model: ModelAliasInfo): boolean {
   const family = model.tensa?.descriptor?.family ?? model.owned_by;
-  if (family === "qwen4" || family === "gemma4" || family === "inkling2" || family === "nemotron") {
+  if (
+    family === "qwen4" ||
+    family === "gemma4" ||
+    family === "inkling2" ||
+    family === "nemotron" ||
+    family === "causal_lm" ||
+    family === "tensa-lora"
+  ) {
     return true;
   }
   const caps = model.tensa?.descriptor?.capabilities;

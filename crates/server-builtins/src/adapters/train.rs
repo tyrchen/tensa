@@ -10,7 +10,8 @@ use super::*;
 use crate::{
     causal_lm::{CausalLmService, CausalLmServiceConfig},
     chat_bridges::{
-        CausalLmChatBackend, CausalLmShutdownHook, CountersMetricsSource, TrainShutdownHook,
+        CausalLmChatBackend, CausalLmShutdownHook, CountersMetricsSource, MountedTrainChatBackend,
+        TrainShutdownHook,
     },
     train::{TrainManagerConfig, TrainSessionManager},
 };
@@ -120,9 +121,7 @@ impl ModelAdapter for CausalLm {
                 .map_err(|err| self.source.invalid(err))?,
         );
         let mut reg = AdapterRegistration::default();
-        if ctx.mode != RegistrationMode::Serve {
-            reg.advertised_capabilities.push("chat".into());
-        }
+        reg.advertised_capabilities.push("chat".into());
         reg.chat_backend = Some(ChatBackendRegistration {
             canonical_id: self.source.id.clone(),
             backend: Arc::new(CausalLmChatBackend::new(Arc::clone(&service))),
@@ -195,9 +194,12 @@ impl ModelAdapter for Training {
         let mgr = Arc::new(TrainSessionManager::new(self.config.clone()));
         ctx.server_state.insert_extension_arc(Arc::clone(&mgr));
         let mut reg = AdapterRegistration::default();
-        if ctx.mode != RegistrationMode::Serve {
-            reg.advertised_capabilities.push("train".into());
-        }
+        reg.advertised_capabilities.push("train".into());
+        reg.chat_backend = Some(ChatBackendRegistration {
+            canonical_id: "tensa-lora".into(),
+            backend: Arc::new(MountedTrainChatBackend::new(Arc::clone(&mgr))),
+            is_primary: false,
+        });
         reg.v1_router = managed::mount_once(ctx, "train", crate::train::build_train_v1_router);
         reg.shutdown_hook = Some(Box::new(TrainShutdownHook::new(mgr)));
         Ok(reg)

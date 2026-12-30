@@ -29,6 +29,10 @@ export interface RuntimeStatus {
   trackedModelBytes: number;
   loadedModels: number;
   registeredModels: number;
+  systemAvailableBytes?: number;
+  systemWiredBytes?: number;
+  memoryPressure?: "normal" | "warning" | "critical" | string;
+  effectiveBudgetBytes?: number;
   capabilities?: string[];
   studioPanels?: StudioPanelDescriptor[];
 }

@@ -2,8 +2,12 @@ import {
   Activity,
   Cpu,
   Database,
+  Flame,
   Loader2,
+  MessageSquare,
+  Pause,
   Pin,
+  Play,
   Power,
   RefreshCw,
   Trash2,
@@ -22,15 +26,40 @@ import {
   type RuntimeStatus,
   unloadRuntimeModel,
 } from "../runtimeApi";
+import {
+  cancelOrDeleteTrainJob,
+  deleteTrainSession,
+  pauseTrainJob,
+  resumeTrainJob,
+  unmountLiveAdapter,
+  type MountedAdapterStatus,
+  type TrainJobInfo,
+  type TrainSessionInfo,
+} from "../trainApi";
 
 interface RuntimePageProps {
   status: RuntimeStatus | null;
   models: ModelSnapshot[];
   jobs: JobRecord[];
+  trainJobs?: TrainJobInfo[];
+  trainSessions?: TrainSessionInfo[];
+  mountedAdapter?: MountedAdapterStatus | null;
+  onOpenTrain?: () => void;
+  onOpenChat?: (modelId?: string) => void;
   onRefresh: () => void;
 }
 
-export function RuntimePage({ status, models, jobs, onRefresh }: RuntimePageProps) {
+export function RuntimePage({
+  status,
+  models,
+  jobs,
+  trainJobs = [],
+  trainSessions = [],
+  mountedAdapter = null,
+  onOpenTrain,
+  onOpenChat,
+  onRefresh,
+}: RuntimePageProps) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [ttlByModel, setTtlByModel] = useState<Record<string, string>>({});
@@ -94,10 +123,78 @@ export function RuntimePage({ status, models, jobs, onRefresh }: RuntimePageProp
     await refreshStates();
   };
 
+  const effectiveBudgetBytes =
+    status?.effectiveBudgetBytes && status.effectiveBudgetBytes > 0
+      ? status.effectiveBudgetBytes
+      : (status?.memoryBudgetBytes ?? 0);
   const allocatedPct =
-    status && status.memoryBudgetBytes > 0
-      ? Math.min(100, Math.round((status.deviceAllocatedBytes / status.memoryBudgetBytes) * 100))
+    status && effectiveBudgetBytes > 0
+      ? Math.min(100, Math.round((status.deviceAllocatedBytes / effectiveBudgetBytes) * 100))
       : 0;
+  const pressureTier = status?.memoryPressure?.toLowerCase();
+  const activeTrainJobs = trainJobs.filter(
+    (j) => j.status === "running" || j.status === "paused",
+  );
+  const sessionVramBytes = trainSessions.reduce(
+    (acc, s) => acc + s.baseMemoryBytes + s.trainerMemoryBytes,
+    0,
+  );
+
+  const handleTogglePauseTrain = async (job: TrainJobInfo) => {
+    setBusyId(job.jobId);
+    setError(null);
+    try {
+      if (job.status === "paused") {
+        await resumeTrainJob(job.jobId);
+      } else {
+        await pauseTrainJob(job.jobId);
+      }
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleCancelTrain = async (jobId: string) => {
+    setBusyId(jobId);
+    setError(null);
+    try {
+      await cancelOrDeleteTrainJob(jobId);
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDeleteTrainSession = async (sessionId: string) => {
+    setBusyId(sessionId);
+    setError(null);
+    try {
+      await deleteTrainSession(sessionId);
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleUnmountAdapter = async () => {
+    setBusyId("__unmount_adapter__");
+    setError(null);
+    try {
+      await unmountLiveAdapter();
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   return (
     <div className="flex h-full w-full min-h-0 min-w-0 flex-col overflow-y-auto bg-[#FAF9F5] p-5 dark:bg-[#141413]">
@@ -165,20 +262,52 @@ export function RuntimePage({ status, models, jobs, onRefresh }: RuntimePageProp
             <div className="rounded-2xl border border-[#E5E2D9] bg-white p-4 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
               <div className="flex items-center justify-between text-[11px] font-medium text-[#8C8A82]">
                 <span>VRAM / Unified Memory</span>
-                <span className="font-mono text-[#D97757]">{allocatedPct}%</span>
+                <div className="flex items-center gap-1.5">
+                  {pressureTier && (
+                    <span
+                      className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] font-semibold uppercase ${
+                        pressureTier === "critical"
+                          ? "bg-red-500/15 text-red-700 dark:text-red-300"
+                          : pressureTier === "warning"
+                            ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                            : "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                      }`}
+                    >
+                      {pressureTier}
+                    </span>
+                  )}
+                  <span className="font-mono text-[#D97757]">{allocatedPct}%</span>
+                </div>
               </div>
               <div className="mt-1 font-mono text-lg font-semibold text-[#141413] dark:text-[#F4F3EE]">
                 {formatBytes(status.deviceAllocatedBytes)}{" "}
                 <span className="text-xs font-normal text-[#8C8A82]">
-                  / {formatBytes(status.memoryBudgetBytes)}
+                  / {formatBytes(effectiveBudgetBytes)}
                 </span>
               </div>
               <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#ECE9DF] dark:bg-[#262624]">
                 <div
-                  className="h-full rounded-full bg-[#D97757] transition-all"
+                  className={`h-full rounded-full transition-all ${
+                    pressureTier === "critical" || allocatedPct >= 85
+                      ? "bg-red-500"
+                      : pressureTier === "warning" || allocatedPct >= 65
+                        ? "bg-amber-500"
+                        : "bg-[#D97757]"
+                  }`}
                   style={{ width: `${allocatedPct}%` }}
                 />
               </div>
+              {(status.systemAvailableBytes !== undefined ||
+                status.systemWiredBytes !== undefined) && (
+                <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[10px] text-[#6B6A64] dark:text-[#9E9C94]">
+                  {status.systemAvailableBytes !== undefined && (
+                    <span>Safe Avail: {formatBytes(status.systemAvailableBytes)}</span>
+                  )}
+                  {status.systemWiredBytes !== undefined && (
+                    <span>Wired: {formatBytes(status.systemWiredBytes)}</span>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="rounded-2xl border border-[#E5E2D9] bg-white p-4 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
@@ -195,9 +324,13 @@ export function RuntimePage({ status, models, jobs, onRefresh }: RuntimePageProp
             </div>
 
             <div className="rounded-2xl border border-[#E5E2D9] bg-white p-4 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
-              <div className="text-[11px] font-medium text-[#8C8A82]">Async Jobs &amp; States</div>
+              <div className="text-[11px] font-medium text-[#8C8A82]">
+                Jobs, Training &amp; States
+              </div>
               <div className="mt-1 font-mono text-lg font-semibold text-[#141413] dark:text-[#F4F3EE]">
-                {jobs.filter((j) => j.state === "running" || j.state === "loading_model").length}{" "}
+                {jobs.filter((j) => j.state === "running" || j.state === "loading_model").length +
+                  activeTrainJobs.length +
+                  trainSessions.length}{" "}
                 active
                 <span className="text-xs font-normal text-[#8C8A82]">
                   {" "}
@@ -205,10 +338,147 @@ export function RuntimePage({ status, models, jobs, onRefresh }: RuntimePageProp
                 </span>
               </div>
               <div className="mt-0.5 font-mono text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
-                Total tracked jobs: {jobs.length}
+                Train: {activeTrainJobs.length} job · {trainSessions.length} lab
+                {sessionVramBytes > 0 ? ` (${formatBytes(sessionVramBytes)})` : ""}
               </div>
             </div>
           </div>
+        )}
+
+        {/* Active Training & Hot-Mounted Adapters (Single-GPU Co-Location Ledger) */}
+        {(activeTrainJobs.length > 0 || trainSessions.length > 0 || mountedAdapter) && (
+          <section className="rounded-2xl border border-[#D97757]/25 bg-white p-4 dark:border-[#D97757]/30 dark:bg-[#1C1C1A]">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <h2 className="flex items-center gap-2 text-xs font-semibold tracking-wider text-[#141413] uppercase dark:text-[#F4F3EE]">
+                <Flame className="h-3.5 w-3.5 text-[#D97757]" />
+                Single-GPU Training &amp; Hot-Mounted Adapters
+              </h2>
+              {onOpenTrain && (
+                <button
+                  type="button"
+                  onClick={onOpenTrain}
+                  className="rounded-lg border border-[#D97757]/35 bg-[#D97757]/10 px-2.5 py-1 text-[11px] font-semibold text-[#D97757] hover:bg-[#D97757]/20"
+                >
+                  Open Train Studio
+                </button>
+              )}
+            </div>
+            <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+              {activeTrainJobs.map((tj) => (
+                <div
+                  key={tj.jobId}
+                  className="flex flex-col gap-2 rounded-xl border border-[#ECE9DF] bg-[#FAF9F5] p-3 text-xs dark:border-[#2A2A27] dark:bg-[#141413]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="truncate font-mono font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                        {tj.jobId} · {tj.quant.toUpperCase()} {tj.rank > 0 ? `r=${tj.rank}` : "full"}
+                      </div>
+                      <div className="truncate text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                        {tj.phaseDetail ?? tj.phase}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={busyId === tj.jobId}
+                        onClick={() => void handleTogglePauseTrain(tj)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[#E5E2D9] bg-white px-2 py-1 text-[11px] font-medium hover:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#1C1C1A]"
+                      >
+                        {tj.status === "paused" ? (
+                          <>
+                            <Play className="h-3 w-3" /> Resume
+                          </>
+                        ) : (
+                          <>
+                            <Pause className="h-3 w-3" /> Pause
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyId === tj.jobId}
+                        onClick={() => void handleCancelTrain(tj.jobId)}
+                        className="rounded-lg p-1 text-[#7D7B74] hover:bg-red-500/15 hover:text-red-600"
+                        title="Cancel training job"
+                      >
+                        <XCircle className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#E5E2D9] dark:bg-[#262624]">
+                    <div
+                      className="h-full rounded-full bg-[#D97757] transition-all"
+                      style={{ width: `${Math.round(tj.progress * 100)}%` }}
+                    />
+                  </div>
+                </div>
+              ))}
+
+              {trainSessions.map((s) => (
+                <div
+                  key={s.sessionId}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-[#ECE9DF] bg-[#FAF9F5] p-3 text-xs dark:border-[#2A2A27] dark:bg-[#141413]"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate font-mono font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                      {s.sessionId} · {s.modelType} (step {s.step})
+                    </div>
+                    <div className="truncate font-mono text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                      VRAM: {formatBytes(s.baseMemoryBytes + s.trainerMemoryBytes)} ·{" "}
+                      {(s.trainableParams / 1e6).toFixed(2)}M LoRA
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busyId === s.sessionId}
+                    onClick={() => void handleDeleteTrainSession(s.sessionId)}
+                    title="Close session & release VRAM"
+                    className="rounded-lg p-1.5 text-[#7D7B74] hover:bg-red-500/15 hover:text-red-600"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+
+              {mountedAdapter && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/8 p-3 text-xs">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 font-mono font-semibold text-emerald-800 dark:text-emerald-200">
+                      <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                      {mountedAdapter.modelId ?? `lora:${mountedAdapter.name}`}
+                    </div>
+                    <div className="truncate font-mono text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                      {mountedAdapter.quant.toUpperCase()} · {mountedAdapter.adapterDir}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {onOpenChat && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenChat(mountedAdapter.modelId ?? `lora:${mountedAdapter.name}`)
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700"
+                      >
+                        <MessageSquare className="h-3 w-3" />
+                        Chat
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busyId === "__unmount_adapter__"}
+                      onClick={() => void handleUnmountAdapter()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-black/10 bg-white px-2.5 py-1 text-[11px] font-medium hover:text-red-600 dark:border-white/12 dark:bg-[#1C1C1A]"
+                    >
+                      <Power className="h-3 w-3" />
+                      Unmount
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </section>
         )}
 
         {/* Two-Column Full-Width Control Plane */}

@@ -158,11 +158,21 @@ pub(crate) async fn catalog_models(state: State<TensaServerState>, catalog: Cata
         return list_models(state).await.into_response();
     };
     let models = state.models.list_models();
-    let data: Vec<_> = catalog
+    let mut data: Vec<_> = catalog
         .names(&models)
         .into_iter()
         .filter_map(|id| catalog.card(id, &models))
         .collect();
+    let mut seen: std::collections::HashSet<String> = data.iter().map(|c| c.id.clone()).collect();
+    for backend in &state.chat_backends {
+        if !backend.is_fallback_eligible() {
+            for card in backend.legacy_model_cards(&models) {
+                if seen.insert(card.id.clone()) {
+                    data.push(card);
+                }
+            }
+        }
+    }
     Json(serde_json::json!({"object": "list", "data": data})).into_response()
 }
 
@@ -174,10 +184,21 @@ pub(crate) async fn catalog_model(
     let Some(catalog) = catalog else {
         return get_model(state, Path(id)).await;
     };
-    match catalog.card(&id, &state.models.list_models()) {
-        Some(card) => Json(card).into_response(),
-        None => error_response(RuntimeError::ModelNotFound(id)),
+    let models = state.models.list_models();
+    if let Some(card) = catalog.card(&id, &models) {
+        return Json(card).into_response();
     }
+    for backend in &state.chat_backends {
+        if !backend.is_fallback_eligible()
+            && let Some(card) = backend
+                .legacy_model_cards(&models)
+                .into_iter()
+                .find(|c| c.id == id)
+        {
+            return Json(card).into_response();
+        }
+    }
+    error_response(RuntimeError::ModelNotFound(id))
 }
 
 impl ChatCatalog {

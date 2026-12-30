@@ -193,6 +193,9 @@ export interface ChatAppProps {
   userAvatarColor?: string;
   runtimeStatus?: RuntimeStatus | null;
   onUsersChanged?: () => void;
+  preferredModelId?: string | null;
+  modelsRefreshNonce?: number;
+  onPreferredModelConsumed?: () => void;
 }
 
 export function App({
@@ -201,6 +204,9 @@ export function App({
   userAvatarColor = "#d97757",
   runtimeStatus = null,
   onUsersChanged,
+  preferredModelId = null,
+  modelsRefreshNonce = 0,
+  onPreferredModelConsumed,
 }: ChatAppProps = {}) {
   const [sidebarOpen, setSidebarOpen] = useState(
     () => typeof window === "undefined" || window.innerWidth >= 1024,
@@ -581,6 +587,42 @@ export function App({
     const timer = setInterval(() => void refreshServerInfo(), 10000);
     return () => clearInterval(timer);
   }, [refreshServerInfo]);
+
+  useEffect(() => {
+    if (modelsRefreshNonce > 0) {
+      void refreshServerInfo();
+    }
+  }, [modelsRefreshNonce, refreshServerInfo]);
+
+  useEffect(() => {
+    if (!preferredModelId) return;
+    let cancelled = false;
+    void refreshServerInfo().then(() => {
+      if (cancelled) return;
+      const targetId = preferredModelId;
+      const isLoraOrCausal =
+        targetId.startsWith("lora:") ||
+        modelsRef.current.some(
+          (m) =>
+            m.id === targetId &&
+            (m.owned_by === "tensa-lora" || m.owned_by === "causal_lm"),
+        );
+      setConversations((prev) =>
+        prev.map((c) => {
+          if (c.id !== activeIdRef.current) return c;
+          return {
+            ...c,
+            model: targetId,
+            apiMode: isLoraOrCausal ? "chat" : c.apiMode,
+          };
+        }),
+      );
+      onPreferredModelConsumed?.();
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [preferredModelId, refreshServerInfo, onPreferredModelConsumed]);
 
   useEffect(() => {
     const scroller = scrollContainerRef.current;
@@ -1608,13 +1650,23 @@ export function App({
                           aria-label="Select model alias"
                           value={selectedModel}
                           disabled={isActiveGenerating}
-                          onChange={(e) =>
-                            activeConv &&
-                            mutateConv(activeConv.id, (c) => ({
-                              ...c,
-                              model: e.target.value,
-                            }))
-                          }
+                          onChange={(e) => {
+                            const nextModel = e.target.value;
+                            const nextInfo = models.find((m) => m.id === nextModel);
+                            const nextFam =
+                              nextInfo?.tensa?.descriptor?.family ?? nextInfo?.owned_by;
+                            const forceOpenAiChat =
+                              nextModel.startsWith("lora:") ||
+                              nextFam === "tensa-lora" ||
+                              nextFam === "causal_lm";
+                            if (activeConv) {
+                              mutateConv(activeConv.id, (c) => ({
+                                ...c,
+                                model: nextModel,
+                                apiMode: forceOpenAiChat ? "chat" : c.apiMode,
+                              }));
+                            }
+                          }}
                           className="cursor-pointer appearance-none rounded-lg border border-transparent py-1 pr-6 pl-2 text-xs font-medium text-[#57544C] outline-none transition hover:bg-[#F0EEE6] dark:text-[#C4C1B8] dark:hover:bg-[#3A3935]"
                         >
                           {!hasSelectedOption && selectedModel && (
@@ -1641,8 +1693,16 @@ export function App({
                   </div>
 
                   {activeModelFamily && (
-                    <span className="rounded-full bg-[#F0EEE6] px-2 py-0.5 font-mono text-[10px] font-medium text-[#6B685E] dark:bg-[#3A3935] dark:text-[#A6A39A]">
-                      {activeModelFamily}
+                    <span
+                      className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-medium ${
+                        activeModelFamily === "tensa-lora"
+                          ? "border border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                          : "bg-[#F0EEE6] text-[#6B685E] dark:bg-[#3A3935] dark:text-[#A6A39A]"
+                      }`}
+                    >
+                      {activeModelFamily === "tensa-lora"
+                        ? "LoRA · tensa.artifact/1 ✓"
+                        : activeModelFamily}
                     </span>
                   )}
 

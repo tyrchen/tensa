@@ -61,6 +61,14 @@ import {
   unloadRuntimeModel,
   updateStudioUser,
 } from "./runtimeApi";
+import {
+  fetchMountedAdapter,
+  fetchTrainJobs,
+  fetchTrainSessions,
+  type MountedAdapterStatus,
+  type TrainJobInfo,
+  type TrainSessionInfo,
+} from "./trainApi";
 
 interface ModelLoadNotice {
   modelId: string;
@@ -107,7 +115,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: "chat", label: "Chat", icon: MessageSquare, capabilities: ["chat"] },
   { id: "realtime", label: "Realtime", icon: Radio, capabilities: ["realtime"] },
   { id: "decide", label: "Decide", icon: Scale, capabilities: ["decide"] },
-  { id: "tts", label: "Speech", icon: AudioLines, capabilities: ["tts"] },
+  { id: "tts", label: "Speech", icon: AudioLines, capabilities: null },
   { id: "asr", label: "Transcribe", icon: Mic, capabilities: ["asr"] },
   { id: "music", label: "Music", icon: Music, capabilities: ["music"] },
   { id: "video", label: "Video", icon: Film, capabilities: ["video", "image"] },
@@ -202,6 +210,11 @@ export function StudioShell() {
   const [status, setStatus] = useState<RuntimeStatus | null>(null);
   const [models, setModels] = useState<ModelSnapshot[]>([]);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
+  const [trainJobs, setTrainJobs] = useState<TrainJobInfo[]>([]);
+  const [trainSessions, setTrainSessions] = useState<TrainSessionInfo[]>([]);
+  const [mountedAdapter, setMountedAdapter] = useState<MountedAdapterStatus | null>(null);
+  const [preferredChatModel, setPreferredChatModel] = useState<string | null>(null);
+  const [chatModelsRefreshNonce, setChatModelsRefreshNonce] = useState<number>(0);
 
   // Live model-loading notifications & green-ready transition state for top bar pills.
   const [loadNotices, setLoadNotices] = useState<ModelLoadNotice[]>([]);
@@ -268,15 +281,32 @@ export function StudioShell() {
   }, []);
 
   const refresh = useCallback(async () => {
-    const [st, ms, js] = await Promise.all([
+    const [st, ms, js, tJobs, tSess, mounted] = await Promise.all([
       fetchRuntimeStatus(),
       fetchRuntimeModels(),
       fetchJobs(),
+      fetchTrainJobs().catch(() => []),
+      fetchTrainSessions().catch(() => ({ sessions: [], maxSessions: 2 })),
+      fetchMountedAdapter().catch(() => null),
     ]);
     setStatus(st);
     setModels(ms);
     setJobs(js);
+    setTrainJobs(tJobs);
+    setTrainSessions(tSess.sessions);
+    setMountedAdapter(mounted);
   }, []);
+
+  const openChatWithModel = useCallback(
+    (modelId?: string) => {
+      if (modelId) {
+        setPreferredChatModel(modelId);
+      }
+      setChatModelsRefreshNonce((n) => n + 1);
+      selectTab("chat");
+    },
+    [selectTab],
+  );
 
   const dismissNotice = useCallback((modelId: string) => {
     const existing = dismissTimersRef.current[modelId];
@@ -609,10 +639,20 @@ export function StudioShell() {
   const activeJobCount = jobs.filter(
     (j) => j.state === "queued" || j.state === "loading_model" || j.state === "running",
   ).length;
+  const activeTrainJobs = useMemo(
+    () => trainJobs.filter((j) => j.status === "running" || j.status === "paused"),
+    [trainJobs],
+  );
+  const activeTrainCount = activeTrainJobs.length + trainSessions.length;
+  const effectiveBudget =
+    status?.effectiveBudgetBytes && status.effectiveBudgetBytes > 0
+      ? status.effectiveBudgetBytes
+      : (status?.memoryBudgetBytes ?? 0);
   const memPct =
-    status && status.memoryBudgetBytes > 0
-      ? Math.min(100, Math.round((status.deviceAllocatedBytes / status.memoryBudgetBytes) * 100))
+    status && effectiveBudget > 0
+      ? Math.min(100, Math.round((status.deviceAllocatedBytes / effectiveBudget) * 100))
       : 0;
+  const pressureTier = status?.memoryPressure?.toLowerCase();
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[#FAF9F5] text-[#141413] dark:bg-[#141413] dark:text-[#F4F3EE]">
@@ -631,7 +671,9 @@ export function StudioShell() {
           {visibleNavItems.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
-            const showJobDot = item.id === "runtime" && activeJobCount > 0;
+            const showJobDot =
+              (item.id === "runtime" && activeJobCount > 0) ||
+              (item.id === "train" && activeTrainCount > 0);
             return (
               <button
                 key={item.id}
@@ -713,13 +755,28 @@ export function StudioShell() {
                 <span className="hidden rounded-md border border-[#E5E2D9] bg-[#F2EFE7] px-1.5 py-0.5 font-mono text-[10px] text-[#57564F] uppercase sm:inline dark:border-[#2E2E2B] dark:bg-[#222220] dark:text-[#A3A199]">
                   {status.metalTier ?? status.backend}
                 </span>
-                <div className="hidden items-center gap-2 md:flex">
+                <div
+                  className="hidden items-center gap-2 md:flex"
+                  title={[
+                    `Allocated: ${formatBytes(status.deviceAllocatedBytes)}`,
+                    `Budget: ${formatBytes(effectiveBudget)}`,
+                    status.systemAvailableBytes !== undefined
+                      ? `Safe Available: ${formatBytes(status.systemAvailableBytes)}`
+                      : null,
+                    status.systemWiredBytes !== undefined
+                      ? `System Wired: ${formatBytes(status.systemWiredBytes)}`
+                      : null,
+                    pressureTier ? `Memory Pressure: ${pressureTier}` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                >
                   <div className="h-1.5 w-24 overflow-hidden rounded-full bg-[#E5E2D9] dark:bg-[#2A2A27]">
                     <div
                       className={`h-full transition-all ${
-                        memPct >= 85
+                        pressureTier === "critical" || memPct >= 85
                           ? "bg-red-500"
-                          : memPct >= 65
+                          : pressureTier === "warning" || memPct >= 65
                             ? "bg-amber-500"
                             : "bg-[#D97757]"
                       }`}
@@ -727,9 +784,19 @@ export function StudioShell() {
                     />
                   </div>
                   <span className="font-mono text-[11px] text-[#6B6A64] dark:text-[#A3A199]">
-                    {formatBytes(status.deviceAllocatedBytes)} /{" "}
-                    {formatBytes(status.memoryBudgetBytes)}
+                    {formatBytes(status.deviceAllocatedBytes)} / {formatBytes(effectiveBudget)}
                   </span>
+                  {pressureTier && pressureTier !== "normal" && (
+                    <span
+                      className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+                        pressureTier === "critical"
+                          ? "bg-red-500/15 text-red-700 dark:text-red-300"
+                          : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                      }`}
+                    >
+                      {pressureTier}
+                    </span>
+                  )}
                 </div>
               </>
             ) : (
@@ -740,7 +807,49 @@ export function StudioShell() {
           {/* Center/Right: Resident & loading model pills + User switcher */}
           <div className="flex items-center gap-2.5">
             <div className="hidden max-w-[46vw] items-center gap-1.5 overflow-x-auto md:flex">
-              {headerModels.length === 0 ? (
+              {activeTrainJobs.map((tj) => (
+                <button
+                  key={tj.jobId}
+                  type="button"
+                  onClick={() => selectTab("train")}
+                  title={`Active training job (${tj.phase}) · Click to inspect`}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[#D97757]/45 bg-[#D97757]/12 px-2.5 py-0.5 text-[11px] font-medium text-[#C66545] transition hover:bg-[#D97757]/20 dark:text-[#E89174]"
+                >
+                  <Flame className="h-3 w-3 shrink-0 animate-pulse" />
+                  <span>
+                    {tj.status === "paused" ? "Paused" : "Train"}{" "}
+                    {Math.round(tj.progress * 100)}%
+                  </span>
+                </button>
+              ))}
+              {trainSessions.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => selectTab("train")}
+                  title="Active interactive training sessions"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[#D97757]/35 bg-[#D97757]/10 px-2 py-0.5 font-mono text-[10px] font-medium text-[#C66545] hover:bg-[#D97757]/20 dark:text-[#E89174]"
+                >
+                  <Flame className="h-3 w-3" />
+                  {trainSessions.length} lab
+                </button>
+              )}
+              {mountedAdapter && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    openChatWithModel(mountedAdapter.modelId ?? `lora:${mountedAdapter.name}`)
+                  }
+                  title={`Hot-mounted LoRA adapter (${mountedAdapter.adapterDir}) · Click to chat`}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-emerald-500/45 bg-emerald-500/12 px-2.5 py-0.5 font-mono text-[11px] font-medium text-emerald-700 transition hover:bg-emerald-500/20 dark:text-emerald-300"
+                >
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                  {mountedAdapter.modelId ?? `lora:${mountedAdapter.name}`}
+                </button>
+              )}
+              {headerModels.length === 0 &&
+              activeTrainJobs.length === 0 &&
+              trainSessions.length === 0 &&
+              !mountedAdapter ? (
                 <span className="text-[11px] text-[#8C8A82] dark:text-[#787670]">
                   On-demand · 0 resident
                 </span>
@@ -1106,6 +1215,9 @@ export function StudioShell() {
                 userAvatarColor={activeUser?.avatarColor ?? "#d97757"}
                 runtimeStatus={status}
                 onUsersChanged={() => void refreshUsers()}
+                preferredModelId={preferredChatModel}
+                modelsRefreshNonce={chatModelsRefreshNonce}
+                onPreferredModelConsumed={() => setPreferredChatModel(null)}
               />
             </div>
           )}
@@ -1147,8 +1259,11 @@ export function StudioShell() {
           {mountedTabs.train && (
             <div className={tab === "train" ? "h-full w-full min-h-0 min-w-0" : "hidden"}>
               <TrainPage
-                onModelActivity={() => void refresh()}
-                onOpenChat={() => selectTab("chat")}
+                onModelActivity={() => {
+                  setChatModelsRefreshNonce((n) => n + 1);
+                  void refresh();
+                }}
+                onOpenChat={openChatWithModel}
               />
             </div>
           )}
@@ -1158,7 +1273,15 @@ export function StudioShell() {
                 status={status}
                 models={models}
                 jobs={jobs}
-                onRefresh={() => void refresh()}
+                trainJobs={trainJobs}
+                trainSessions={trainSessions}
+                mountedAdapter={mountedAdapter}
+                onOpenTrain={() => selectTab("train")}
+                onOpenChat={openChatWithModel}
+                onRefresh={() => {
+                  setChatModelsRefreshNonce((n) => n + 1);
+                  void refresh();
+                }}
               />
             </div>
           )}

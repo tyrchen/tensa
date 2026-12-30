@@ -54,6 +54,7 @@ import {
   type WorkerTaskRecord,
 } from "../trainApi";
 import { ArtifactVerificationBadge } from "./train/ArtifactVerificationBadge";
+import { PreflightProbeCard } from "./train/PreflightProbeCard";
 import {
   estimateModelParams,
   SmartPlanBanner,
@@ -389,13 +390,15 @@ export function QuickTrainWizard({
   onError,
   onOpenChat,
   onOpenWorkers,
+  onModelActivity,
   onlineWorkersCount = 0,
   externalDataset = null,
 }: {
   onNotice: (msg: string | null) => void;
   onError: (msg: string | null) => void;
-  onOpenChat?: () => void;
+  onOpenChat?: (modelId?: string) => void;
   onOpenWorkers?: () => void;
+  onModelActivity?: () => void;
   onlineWorkersCount?: number;
   externalDataset?: { trainPath: string; evalPath?: string; nonce: number } | null;
 }) {
@@ -437,6 +440,7 @@ export function QuickTrainWizard({
   const [quantOverride, setQuantOverride] = useState<"" | "q4" | "dynamic_q4" | "q8" | "bf16">("");
   const [epochsOverride, setEpochsOverride] = useState("");
   const [rankOverride, setRankOverride] = useState("");
+  const [lrOverride, setLrOverride] = useState("");
   const [targetsOverride, setTargetsOverride] = useState<"all" | "attn" | "mlp">("all");
   const [neftuneAlpha, setNeftuneAlpha] = useState<number>(0);
   const [initAdapterPath, setInitAdapterPath] = useState("");
@@ -763,18 +767,6 @@ export function QuickTrainWizard({
         return;
       }
 
-      if (
-        wizardTrack === "asr" ||
-        wizardTrack === "reranker" ||
-        preview?.detectedKind === "asr" ||
-        preview?.detectedKind === "reranker"
-      ) {
-        onError(
-          `Track "${wizardTrack === "auto" ? preview?.detectedKind : wizardTrack}" runs via TrainRecipeV2. Switch Compute Target to "Remote Worker Queue" (with a dataset path) or run \`tensa train ${wizardTrack === "reranker" || preview?.detectedKind === "reranker" ? "reranker" : "asr"}\` on the CLI.`,
-        );
-        return;
-      }
-
       setLossPoints([]);
       setLiveComparisons([]);
       setLiveCompare(null);
@@ -786,6 +778,9 @@ export function QuickTrainWizard({
           ? { inlineData, inlineFormat }
           : { dataPath: dataPathInput.trim() };
       const rec = smartPlan?.recommendation;
+      const isAsrTrack = wizardTrack === "asr" || preview?.detectedKind === "asr";
+      const isRerankerTrack =
+        wizardTrack === "reranker" || preview?.detectedKind === "reranker";
       const localMethod:
         | "auto"
         | "sft_lora"
@@ -793,19 +788,45 @@ export function QuickTrainWizard({
         | "grpo"
         | "full_ft"
         | "full_qat"
-        | "distill" =
-        useDistill && (teacherModel.trim() || teacherCache.trim())
-          ? "distill"
-          : rec?.method === "full_bf16"
-            ? "full_ft"
-            : rec?.method === "full_qat_q4" || rec?.method === "full_qat_q8"
-              ? "full_qat"
-              : "auto";
+        | "distill"
+        | "asr"
+        | "reranker" = isAsrTrack
+        ? "asr"
+        : isRerankerTrack
+          ? "reranker"
+          : useDistill && (teacherModel.trim() || teacherCache.trim())
+            ? "distill"
+            : rec?.method === "full_bf16"
+              ? "full_ft"
+              : rec?.method === "full_qat_q4" || rec?.method === "full_qat_q8"
+                ? "full_qat"
+                : "auto";
+      const parsedRrLayers = rerankerNumLayers.trim() ? Number(rerankerNumLayers) : undefined;
+      const parsedLr = lrOverride.trim() ? Number(lrOverride) : undefined;
       const payload = {
         model: model.trim(),
         outDir: outDir.trim(),
         ...dataPart,
         ...(localMethod !== "auto" ? { method: localMethod } : {}),
+        ...(localMethod === "asr"
+          ? {
+              encoderPolicy: asrEncoderPolicy,
+              projectorPolicy: asrProjectorPolicy,
+              llmPolicy: asrLlmPolicy,
+              klCoef: asrKlCoef,
+            }
+          : {}),
+        ...(localMethod === "reranker"
+          ? {
+              ...(parsedRrLayers && Number.isFinite(parsedRrLayers) && parsedRrLayers > 0
+                ? { numLayers: parsedRrLayers }
+                : {}),
+              ...(rerankerQatBits ? { qatBits: Number(rerankerQatBits) as 4 | 8 } : {}),
+              teacherKlWeight: rerankerTeacherKl,
+              baseScoreWeight: rerankerBaseWeight,
+              maxSeqLen: rerankerMaxSeqLen,
+            }
+          : {}),
         ...(localMethod === "full_qat"
           ? {
               qatBits: (rec?.qatBits === 8 || deployment === "edge_q8" ? 8 : 4) as 4 | 8,
@@ -818,6 +839,7 @@ export function QuickTrainWizard({
         ...(localMethod === "distill" && teacherCache.trim()
           ? { teacherCache: teacherCache.trim() }
           : {}),
+        ...(parsedLr && Number.isFinite(parsedLr) && parsedLr > 0 ? { lr: parsedLr } : {}),
         ...(rec?.fp8 ? { fp8: true } : {}),
         varlenPacking: true,
         ...(preview?.detectedKind === "grpo" && rewardRule.trim()
@@ -945,7 +967,10 @@ export function QuickTrainWizard({
       setMountedLive(true);
       setMountedName(res.name);
       setChatHistory([]);
-      onNotice(`Mounted "${res.name}" live on GPU — chat directly below (zero server restart)!`);
+      onModelActivity?.();
+      onNotice(
+        `Mounted "${res.modelId ?? `lora:${res.name}`}" live on GPU — now available in Main Chat & OpenAI /v1/chat/completions (zero restart)!`,
+      );
     } catch (e) {
       onError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -960,6 +985,7 @@ export function QuickTrainWizard({
       setMountedLive(false);
       setMountedName(null);
       setChatHistory([]);
+      onModelActivity?.();
       onNotice("Unmounted live adapter and released GPU memory.");
     } catch (e) {
       onError(e instanceof Error ? e.message : String(e));
@@ -1864,6 +1890,29 @@ export function QuickTrainWizard({
               onApplyRecommendation={handleApplySmartPlan}
             />
 
+            {computeMode === "local" && wizardTrack === "auto" && (
+              <PreflightProbeCard
+                model={model}
+                dataMode={dataMode}
+                dataPath={dataPathInput}
+                inlineData={inlineData}
+                inlineFormat={inlineFormat}
+                quant={quantOverride || smartPlan?.recommendation.quant || "q4"}
+                rank={
+                  rankOverride.trim()
+                    ? Number(rankOverride)
+                    : (smartPlan?.recommendation.rank ?? 16)
+                }
+                onApplyRecommendedLr={(lr) => {
+                  setLrOverride(lr.toExponential(2));
+                  setShowOverrides(true);
+                  onNotice(`Applied probed learning rate ${lr.toExponential(2)} to tuning overrides.`);
+                }}
+                onNotice={(msg) => onNotice(msg)}
+                onError={(msg) => onError(msg)}
+              />
+            )}
+
             <button
               type="button"
               onClick={() => setShowOverrides((v) => !v)}
@@ -1968,6 +2017,17 @@ export function QuickTrainWizard({
                     <option value="5">Standard (5.0 · Small Data)</option>
                     <option value="10">Strong (10.0)</option>
                   </select>
+                </label>
+                <label className="flex flex-col gap-1 text-[11px]">
+                  <span className="inline-flex items-center text-[#6B6A64]">
+                    Learning Rate
+                  </span>
+                  <input
+                    value={lrOverride}
+                    onChange={(e) => setLrOverride(e.target.value)}
+                    placeholder="Auto (e.g. 2e-4)"
+                    className="rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-xs dark:border-white/12 dark:bg-[#1A1917]"
+                  />
                 </label>
                 <label className="flex flex-col gap-1 text-[11px]">
                   <span className="inline-flex items-center text-[#6B6A64]">
@@ -2303,7 +2363,7 @@ export function QuickTrainWizard({
                 {mountedLive && onOpenChat && (
                   <button
                     type="button"
-                    onClick={onOpenChat}
+                    onClick={() => onOpenChat(mountedName ? `lora:${mountedName}` : undefined)}
                     className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/30 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
                   >
                     Main Chat

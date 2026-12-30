@@ -1045,6 +1045,105 @@ async fn chat_completions(
     chat_for_service(&svc, req).await
 }
 
+/// OpenAI-compatible chat dispatch against a hot-mounted training adapter service, tolerating
+/// standard OpenAI optional parameters (`stream_options`, `reasoning_effort`, `stop`, etc.) sent
+/// by Studio Chat and third-party OpenAI SDKs.
+pub(crate) async fn chat_for_mounted_adapter(
+    svc: &CausalLmService,
+    body: serde_json::Value,
+    response_model: String,
+    forced_adapter: Option<String>,
+    default_system_prompt: Option<String>,
+) -> Response {
+    let Some(obj) = body.as_object() else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "chat completions body must be a JSON object",
+        );
+    };
+    let Some(raw_msgs) = obj.get("messages").and_then(serde_json::Value::as_array) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_messages",
+            "`messages` array is required",
+        );
+    };
+    let mut messages = Vec::with_capacity(raw_msgs.len() + 1);
+    for item in raw_msgs {
+        let role = item
+            .get("role")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("user")
+            .to_owned();
+        let content = match item.get("content") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Array(parts)) => parts
+                .iter()
+                .filter_map(|p| {
+                    p.get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| p.as_str())
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        messages.push(OpenAiMessage { role, content });
+    }
+    if !messages.iter().any(|m| m.role == "system")
+        && let Some(sys) = default_system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        messages.insert(
+            0,
+            OpenAiMessage {
+                role: "system".to_owned(),
+                content: sys.to_owned(),
+            },
+        );
+    }
+
+    let max_tokens = obj
+        .get("max_tokens")
+        .or_else(|| obj.get("max_completion_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok());
+    let temperature = obj
+        .get("temperature")
+        .and_then(serde_json::Value::as_f64)
+        .map(|v| v as f32);
+    let top_p = obj
+        .get("top_p")
+        .and_then(serde_json::Value::as_f64)
+        .map(|v| v as f32);
+    let top_k = obj
+        .get("top_k")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok());
+    let seed = obj.get("seed").and_then(serde_json::Value::as_u64);
+    let stream = obj
+        .get("stream")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+
+    let req = LmChatRequest {
+        model: Some(response_model),
+        messages,
+        max_tokens,
+        temperature,
+        top_p,
+        top_k,
+        seed,
+        stream,
+        adapter: forced_adapter,
+        cartridge: None,
+    };
+    chat_for_service(svc, req).await
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn chat_for_service(svc: &CausalLmService, req: LmChatRequest) -> Response {
     if req.messages.is_empty() || req.messages.len() > MAX_MESSAGES {

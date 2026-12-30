@@ -279,6 +279,14 @@ pub trait ChatBackend: fmt::Debug + Send + Sync {
         false
     }
 
+    /// Returns whether this backend may serve as the implicit fallback when no explicit `model`
+    /// matches in legacy compatibility mode (default `true`). Dynamic overlay backends such as
+    /// hot-mounted training adapters return `false` so they only handle explicit matches and
+    /// never disturb default single-backend routing when unmounted.
+    fn is_fallback_eligible(&self) -> bool {
+        true
+    }
+
     /// Determines the `"model"` string written into the JSON payload before dispatch.
     ///
     /// Defaults to `canonical_id`. Backends with virtual aliases or adapter suffixes may override

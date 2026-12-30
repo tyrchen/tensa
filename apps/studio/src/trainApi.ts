@@ -122,6 +122,147 @@ export async function deleteTrainSession(sessionId: string): Promise<void> {
   if (!resp.ok) throw new Error(await readErrorMessage(resp));
 }
 
+export async function runForwardOnly(
+  sessionId: string,
+  prompt: string,
+  completion: string,
+): Promise<{ totalLoss: number; meanNll: number; supervisedTokens: number }> {
+  const resp = await fetch(`/v1/train/sessions/${encodeURIComponent(sessionId)}/forward`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      examples: [{ prompt, completion }],
+      loss: { type: "cross_entropy" },
+    }),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as { totalLoss: number; meanNll: number; supervisedTokens: number };
+}
+
+export interface SessionSnapshotResponse {
+  name: string;
+  step: number;
+  snapshotCount: number;
+}
+
+export async function createSessionSnapshot(
+  sessionId: string,
+  name: string,
+): Promise<SessionSnapshotResponse> {
+  const resp = await fetch(`/v1/train/sessions/${encodeURIComponent(sessionId)}/snapshot`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name }),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as SessionSnapshotResponse;
+}
+
+export async function restoreSessionSnapshot(
+  sessionId: string,
+  name: string,
+): Promise<TrainSessionInfo> {
+  const resp = await fetch(`/v1/train/sessions/${encodeURIComponent(sessionId)}/restore`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name }),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as TrainSessionInfo;
+}
+
+export async function deleteSessionSnapshot(
+  sessionId: string,
+  name: string,
+): Promise<TrainSessionInfo> {
+  const resp = await fetch(
+    `/v1/train/sessions/${encodeURIComponent(sessionId)}/snapshots/${encodeURIComponent(name)}`,
+    { method: "DELETE" },
+  );
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as TrainSessionInfo;
+}
+
+export interface SaveSessionStateResponse {
+  outDir: string;
+  step: number;
+  epoch: number;
+  dataCursor: number;
+  stateBlake3: string;
+}
+
+export async function saveSessionState(
+  sessionId: string,
+  outDir: string,
+  epoch = 0,
+  dataCursor = 0,
+): Promise<SaveSessionStateResponse> {
+  const resp = await fetch(`/v1/train/sessions/${encodeURIComponent(sessionId)}/save_state`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ outDir, epoch, dataCursor }),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as SaveSessionStateResponse;
+}
+
+export async function loadSessionState(
+  sessionId: string,
+  checkpointDir: string,
+): Promise<TrainSessionInfo> {
+  const resp = await fetch(`/v1/train/sessions/${encodeURIComponent(sessionId)}/load_state`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ checkpointDir }),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as TrainSessionInfo;
+}
+
+export interface AgentRolloutResponse {
+  episode: {
+    prompt: string;
+    turns: Array<{
+      role: string;
+      content: string;
+      toolName?: string;
+      toolOutput?: string;
+    }>;
+    finalAnswer: string;
+    toolCallsExecuted: number;
+    terminatedReason: string;
+  };
+  maskSummary: {
+    totalTokens: number;
+    supervisedTokens: number;
+    maskedTokens: number;
+    supervisedRatio: number;
+  };
+  reward: number;
+  groupAdvantages: number[];
+}
+
+export async function runSessionAgentRollout(
+  sessionId: string,
+  payload: {
+    prompt: string;
+    turns: string[];
+    maxTurns?: number;
+    verifier?: string;
+    expected?: string;
+    peerRewards?: number[];
+    advantageKind?: "grpo" | "rloo" | "dr_grpo";
+  },
+): Promise<AgentRolloutResponse> {
+  const resp = await fetch(`/v1/train/sessions/${encodeURIComponent(sessionId)}/agent_rollout`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as AgentRolloutResponse;
+}
+
 export async function runForwardBackward(
   sessionId: string,
   prompt: string,
@@ -525,6 +666,13 @@ export interface StartTrainJobPayload {
   exportQuantized?: boolean;
   fp8?: boolean;
   varlenPacking?: boolean;
+  encoderPolicy?: SubmodulePolicy;
+  projectorPolicy?: SubmodulePolicy;
+  llmPolicy?: SubmodulePolicy;
+  klCoef?: number;
+  numLayers?: number;
+  teacherKlWeight?: number;
+  baseScoreWeight?: number;
 }
 
 export async function fetchTrainJobs(): Promise<TrainJobInfo[]> {
@@ -558,10 +706,32 @@ export async function cancelOrDeleteTrainJob(jobId: string): Promise<void> {
 export interface MountedAdapterResponse {
   mounted: boolean;
   name: string;
+  modelId?: string;
+  baseModelId?: string;
   model: string;
   adapterDir: string;
   quant: string;
   endpoint: string;
+}
+
+export interface MountedAdapterStatus {
+  name: string;
+  modelId?: string;
+  baseModelId?: string;
+  model: string;
+  adapterDir: string;
+  quant: string;
+}
+
+export async function fetchMountedAdapter(): Promise<MountedAdapterStatus | null> {
+  try {
+    const resp = await fetch("/v1/train/mounted");
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as { mounted?: MountedAdapterStatus | null };
+    return data.mounted ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export async function mountTrainJobAdapter(
@@ -1168,7 +1338,9 @@ export interface PreFlightProbeReport {
 
 export async function runPreflightProbe(payload: {
   modelDir: string;
-  dataPath: string;
+  dataPath?: string;
+  inlineData?: string;
+  inlineFormat?: string;
   quant?: string;
   rank?: number;
   microBatch?: number;

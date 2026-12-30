@@ -182,7 +182,17 @@ fn resolve_target(
         ));
     }
     let (id, backend) = if let Some(name) = requested {
-        catalog.lookup(name).ok_or_else(|| unknown_model(name))?
+        if let Some(found) = catalog.lookup(name) {
+            found
+        } else if let Some(overlay) = state.chat_backends.iter().find(|b| {
+            !b.is_fallback_eligible()
+                && b.matches_legacy_model(name)
+                && endpoint_eligible(b, allow_chat_only)
+        }) {
+            return Ok(Arc::clone(overlay));
+        } else {
+            return Err(unknown_model(name));
+        }
     } else if let Some(found) = catalog
         .default
         .as_deref()
@@ -251,7 +261,7 @@ fn legacy_target(
     let mut entries = state
         .chat_backends
         .iter()
-        .filter(|b| endpoint_eligible(b, allow_chat_only))
+        .filter(|b| b.is_fallback_eligible() && endpoint_eligible(b, allow_chat_only))
         .cloned();
     let first = entries.next();
     if let Some(model) = requested

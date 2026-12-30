@@ -112,12 +112,12 @@ impl Default for TrainManagerConfig {
 /// and chat multi-turn with any freshly trained adapter even when `tensa serve --open` was started
 /// without `--lm-model`.
 #[derive(Debug, Clone)]
-struct MountedAdapterSlot {
-    name: String,
-    model_dir: String,
-    adapter_dir: String,
-    quant: String,
-    service: crate::causal_lm::CausalLmService,
+pub(crate) struct MountedAdapterSlot {
+    pub(crate) name: String,
+    pub(crate) model_dir: String,
+    pub(crate) adapter_dir: String,
+    pub(crate) quant: String,
+    pub(crate) service: crate::causal_lm::CausalLmService,
 }
 
 /// Concurrent manager owning active per-session GPU training actors and end-to-end training jobs.
@@ -158,6 +158,12 @@ impl TrainSessionManager {
     #[must_use]
     pub fn active_session_count(&self) -> usize {
         self.sessions.len()
+    }
+
+    /// Returns a cloned snapshot of the currently hot-mounted LoRA adapter slot, if any.
+    #[must_use]
+    pub(crate) fn mounted_slot(&self) -> Option<MountedAdapterSlot> {
+        self.mounted.read().ok().and_then(|g| g.clone())
     }
 
     /// Returns the model path associated with an active training session.
@@ -394,6 +400,20 @@ pub struct StartTrainJobRequest {
     pub fp8: Option<bool>,
     /// Enable zero-cross-document-leakage BFD Varlen sequence packing.
     pub varlen_packing: Option<bool>,
+    /// ASR encoder submodule policy (`freeze`, `lora`, `full`, `qat`) when `method == "asr"`.
+    pub encoder_policy: Option<String>,
+    /// ASR projector submodule policy (`freeze`, `lora`, `full`, `qat`) when `method == "asr"`.
+    pub projector_policy: Option<String>,
+    /// ASR LLM submodule policy (`freeze`, `lora`, `full`, `qat`) when `method == "asr"`.
+    pub llm_policy: Option<String>,
+    /// ASR KL anchor regularization coefficient when `method == "asr"`.
+    pub kl_coef: Option<f32>,
+    /// Truncated transformer layer count when `method == "reranker"`.
+    pub num_layers: Option<usize>,
+    /// Teacher KL distillation weight when `method == "reranker"`.
+    pub teacher_kl_weight: Option<f32>,
+    /// Base score mixing weight when `method == "reranker"`.
+    pub base_score_weight: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -462,7 +482,7 @@ fn now_unix_ms() -> u64 {
 }
 
 #[derive(Debug)]
-struct TrainApiError {
+pub(crate) struct TrainApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
@@ -517,7 +537,7 @@ impl TrainApiError {
         }
     }
 
-    fn into_response(self) -> Response {
+    pub(crate) fn into_response(self) -> Response {
         api_error(self.status, self.code, self.message)
     }
 }
@@ -1078,7 +1098,7 @@ fn preset_repo_id(raw: &str) -> Option<&str> {
 }
 
 #[allow(clippy::disallowed_methods)]
-async fn resolve_model_path_async(
+pub(crate) async fn resolve_model_path_async(
     raw: &str,
     allowed_roots: &[PathBuf],
 ) -> Result<PathBuf, TrainApiError> {
@@ -2441,14 +2461,36 @@ async fn start_train_job(
         "grpo" => Some(DetectedDatasetKind::Grpo),
         _ => None,
     };
+    let mut local_track_method = match req_method_str.as_str() {
+        "asr" => Some(crate::train_local_tracks::LocalTrackMethod::Asr {
+            encoder_policy: req
+                .encoder_policy
+                .clone()
+                .unwrap_or_else(|| "lora".to_owned()),
+            projector_policy: req
+                .projector_policy
+                .clone()
+                .unwrap_or_else(|| "full".to_owned()),
+            llm_policy: req.llm_policy.clone().unwrap_or_else(|| "lora".to_owned()),
+            kl_coef: req.kl_coef.unwrap_or(0.05).clamp(0.0, 10.0),
+            rank: plan.rank,
+        }),
+        "reranker" => Some(crate::train_local_tracks::LocalTrackMethod::Reranker {
+            num_layers: req.num_layers,
+            qat_bits: req.qat_bits,
+            teacher_kl_weight: req.teacher_kl_weight.unwrap_or(0.0).clamp(0.0, 10.0),
+            base_score_weight: req.base_score_weight.unwrap_or(0.0).clamp(0.0, 10.0),
+        }),
+        _ => None,
+    };
     let unified_full_method = match req_method_str.as_str() {
-        "auto" | "sft_lora" | "dpo" | "grpo" => None,
-        "simpo" | "orpo" | "kto" | "asr" | "reranker" => {
+        "auto" | "sft_lora" | "dpo" | "grpo" | "asr" | "reranker" => None,
+        "simpo" | "orpo" | "kto" => {
             return TrainApiError::bad_request(format!(
                 "`method: \"{req_method_str}\"` executes via `TrainRecipeV2` on the Remote Worker \
-                 Queue (`POST /v1/train/worker/enqueue`) or `tensa train {req_method_str}` / \
-                 `tensa train run`; local Studio jobs currently support `auto`, `sft_lora`, \
-                 `dpo`, `grpo`, `full_ft`, `full_qat`, and `distill`"
+                 Queue (`POST /v1/train/worker/enqueue`) or `tensa train run`; local Studio jobs \
+                 support `auto`, `sft_lora`, `dpo`, `grpo`, `full_ft`, `full_qat`, `distill`, \
+                 `asr`, and `reranker`"
             ))
             .into_response();
         }
@@ -2568,6 +2610,13 @@ async fn start_train_job(
 
     if let Ok(mut g) = crate::train_manager(&state).mounted.write() {
         *g = None;
+    }
+    let reclaimed_inference = state.models.unload_all_idle().await;
+    if reclaimed_inference > 0 {
+        tracing::info!(
+            reclaimed_inference,
+            "unloaded idle inference models before launching local training job"
+        );
     }
 
     let quant_str = if unified_full_method.is_some() {
@@ -2694,6 +2743,46 @@ async fn start_train_job(
                         .map_err(|e| format!("GPU backend init failed: {e}"))?,
                 );
                 let job_started = Instant::now();
+
+                if local_track_method.is_none() && req_method_str == "auto" {
+                    if kind == DetectedDatasetKind::Asr {
+                        local_track_method =
+                            Some(crate::train_local_tracks::LocalTrackMethod::Asr {
+                                encoder_policy: "lora".to_owned(),
+                                projector_policy: "full".to_owned(),
+                                llm_policy: "lora".to_owned(),
+                                kl_coef: 0.05,
+                                rank: plan.rank,
+                            });
+                    } else if kind == DetectedDatasetKind::Reranker {
+                        local_track_method =
+                            Some(crate::train_local_tracks::LocalTrackMethod::Reranker {
+                                num_layers: req.num_layers,
+                                qat_bits: req.qat_bits,
+                                teacher_kl_weight: req.teacher_kl_weight.unwrap_or(0.0),
+                                base_score_weight: req.base_score_weight.unwrap_or(0.0),
+                            });
+                    }
+                }
+                if let Some(ref lt) = local_track_method {
+                    return crate::train_local_tracks::run_studio_local_track_job(
+                        backend,
+                        &model_dir,
+                        &req_model_label,
+                        &data_file,
+                        resolved_eval_path.as_deref(),
+                        &out_dir,
+                        lt,
+                        plan.epochs,
+                        plan.lr,
+                        plan.max_seq_len,
+                        job_started,
+                        &state_arc,
+                        &events_tx,
+                        cancel_flag.as_ref(),
+                        pause_ctrl.as_ref(),
+                    );
+                }
 
                 if let Some(ref um) = unified_full_method {
                     return crate::train_flywheel::run_studio_full_or_distill_job(
@@ -3198,6 +3287,13 @@ async fn create_session(
 
     let session_id = format!("trn_{}", Uuid::new_v4().simple());
     let created_at_unix_s = now_unix_s();
+    let reclaimed_inference = state.models.unload_all_idle().await;
+    if reclaimed_inference > 0 {
+        tracing::info!(
+            reclaimed_inference,
+            "unloaded idle inference models before creating interactive training session"
+        );
+    }
     let (cmd_tx, cmd_rx) = mpsc::channel(ACTOR_QUEUE_CAPACITY);
     let (event_tx, _event_rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
     let (init_tx, init_rx) = oneshot::channel();
@@ -5641,6 +5737,13 @@ async fn mount_train_job_adapter(
         if let Ok(mut g) = crate::train_manager(&state).mounted.write() {
             *g = None;
         }
+        let reclaimed_inference = state.models.unload_all_idle().await;
+        if reclaimed_inference > 0 {
+            tracing::info!(
+                reclaimed_inference,
+                "unloaded idle inference models before hot-mounting trained LoRA adapter"
+            );
+        }
         let cfg = crate::causal_lm::CausalLmServiceConfig {
             model_id: name.clone(),
             model_dir,
@@ -5680,10 +5783,12 @@ async fn mount_train_job_adapter(
             let resp = serde_json::json!({
                 "mounted": true,
                 "name": slot.name,
+                "modelId": format!("lora:{}", slot.name),
+                "baseModelId": format!("lora:{}:base", slot.name),
                 "model": slot.model_dir,
                 "adapterDir": slot.adapter_dir,
                 "quant": slot.quant,
-                "endpoint": "/v1/train/mounted/chat",
+                "endpoint": "/v1/chat/completions",
             });
             if let Ok(mut g) = crate::train_manager(&state).mounted.write() {
                 *g = Some(slot);
@@ -5704,6 +5809,8 @@ async fn get_mounted_adapter(State(state): State<TensaServerState>) -> Response 
             g.as_ref().map(|m| {
                 serde_json::json!({
                     "name": m.name,
+                    "modelId": format!("lora:{}", m.name),
+                    "baseModelId": format!("lora:{}:base", m.name),
                     "model": m.model_dir,
                     "adapterDir": m.adapter_dir,
                     "quant": m.quant,
@@ -5717,6 +5824,13 @@ async fn get_mounted_adapter(State(state): State<TensaServerState>) -> Response 
 async fn unmount_live_adapter(State(state): State<TensaServerState>) -> Response {
     if let Ok(mut g) = crate::train_manager(&state).mounted.write() {
         *g = None;
+    }
+    let reclaimed_inference = state.models.unload_all_idle().await;
+    if reclaimed_inference > 0 {
+        tracing::info!(
+            reclaimed_inference,
+            "unloaded idle inference models before launching local training job"
+        );
     }
     Json(serde_json::json!({ "unmounted": true })).into_response()
 }

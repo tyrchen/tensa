@@ -121,10 +121,17 @@ pub async fn post_inspect_tokens(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PreFlightProbeRequest {
-    /// Local model directory.
+    /// Local model directory or built-in preset slug (e.g. `qwen3-0.6b`).
     pub model_dir: String,
-    /// Local SFT JSONL/Parquet dataset path.
-    pub data_path: String,
+    /// Local SFT JSONL/Parquet dataset path (optional when `inlineData` is provided).
+    #[serde(default)]
+    pub data_path: Option<String>,
+    /// Optional inline dataset content uploaded directly from Studio (capped at 4 MiB).
+    #[serde(default)]
+    pub inline_data: Option<String>,
+    /// Optional format hint for `inlineData` (`jsonl`, `csv`, `tsv`, `md`; defaults to `jsonl`).
+    #[serde(default)]
+    pub inline_format: Option<String>,
     /// Quantization mode (`"q4"`, `"dynamic_q4"`, `"q8"`, `"bf16"`).
     #[serde(default = "default_quant")]
     pub quant: String,
@@ -198,26 +205,101 @@ pub async fn post_preflight_probe(
     };
     let allowed_roots = mgr.config().allowed_model_roots.clone();
     let raw_model_dir = req.model_dir.trim().to_owned();
-    let raw_data_path = req.data_path.trim().to_owned();
+    let model_dir =
+        match crate::train::resolve_model_path_async(&raw_model_dir, &allowed_roots).await {
+            Ok(p) => p,
+            Err(e) => return e.into_response(),
+        };
+    let raw_data_path = req
+        .data_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let inline_data = req.inline_data.filter(|s| !s.trim().is_empty());
+    if raw_data_path.is_none() && inline_data.is_none() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "missing_dataset",
+            "either `dataPath` or `inlineData` must be provided for preflight probe",
+        )
+        .into_response();
+    }
+    if let Some(ref raw) = inline_data
+        && raw.len() > 4 * 1024 * 1024
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "dataset_too_large",
+            "inlineData exceeds 4 MiB HTTP probe cap",
+        )
+        .into_response();
+    }
+    let inline_ext = match req
+        .inline_format
+        .as_deref()
+        .unwrap_or("jsonl")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "csv" => "csv",
+        "tsv" => "tsv",
+        "md" | "markdown" => "md",
+        _ => "jsonl",
+    };
+
+    let reclaimed_inference = state.models.unload_all_idle().await;
+    if reclaimed_inference > 0 {
+        tracing::info!(
+            reclaimed_inference,
+            "unloaded idle inference models before GPU preflight probe"
+        );
+    }
+
     let rank = req.rank;
     let mb = req.micro_batch;
     let max_seq_len = req.max_seq_len;
     let run_lr_finder = req.run_lr_finder;
 
     let res = tokio::task::spawn_blocking(move || {
+        struct TempFileGuard(PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
         let _permit = permit;
-        let model_dir = validate_scoped_path(
-            PathBuf::from(&raw_model_dir).as_path(),
-            "modelDir",
-            &allowed_roots,
-            true,
-        )?;
-        let data_path = validate_scoped_path(
-            PathBuf::from(&raw_data_path).as_path(),
-            "dataPath",
-            &allowed_roots,
-            true,
-        )?;
+        let _temp_guard: Option<TempFileGuard>;
+        let data_path = if let Some(ref raw_dp) = raw_data_path {
+            _temp_guard = None;
+            validate_scoped_path(
+                PathBuf::from(raw_dp).as_path(),
+                "dataPath",
+                &allowed_roots,
+                true,
+            )?
+        } else if let Some(ref raw_inline) = inline_data {
+            let p = std::env::temp_dir().join(format!(
+                "tensa_probe_{}.{inline_ext}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::write(&p, raw_inline).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "io_error",
+                    format!("failed to write inline probe dataset: {e}"),
+                )
+            })?;
+            _temp_guard = Some(TempFileGuard(p.clone()));
+            p
+        } else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "missing_dataset",
+                "either `dataPath` or `inlineData` must be provided".to_owned(),
+            ));
+        };
         if let Ok(meta) = std::fs::metadata(&data_path)
             && meta.is_file()
             && meta.len() > MAX_PROBE_DATA_BYTES

@@ -73,6 +73,8 @@ pub(crate) mod train_extras;
 #[cfg(feature = "train")]
 pub(crate) mod train_flywheel;
 #[cfg(feature = "train")]
+pub(crate) mod train_local_tracks;
+#[cfg(feature = "train")]
 pub(crate) mod train_worker;
 #[cfg(feature = "tts")]
 pub(crate) mod tts;
@@ -214,8 +216,11 @@ impl TensaServerStateExt for TensaServerState {
     }
 
     #[cfg(feature = "train")]
-    fn with_train(self, train: train::TrainSessionManager) -> Self {
-        self.insert_extension(train);
+    fn with_train(mut self, train: train::TrainSessionManager) -> Self {
+        let mgr = Arc::new(train);
+        self.insert_extension_arc(Arc::clone(&mgr));
+        self.chat_backends
+            .push(Arc::new(chat_bridges::MountedTrainChatBackend::new(mgr)));
         self
     }
 
