@@ -490,6 +490,14 @@ async fn handle_create_video_job(
     Json(req): Json<VideoGenerationApiRequest>,
 ) -> Response {
     let prompt = req.prompt.trim().to_owned();
+    let has_events = req.events.as_ref().is_some_and(|e| !e.is_empty());
+    if (!has_events && prompt.is_empty()) || prompt.len() > 8192 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_prompt",
+            "`prompt` (or non-empty `events`) must be provided and <= 8192 bytes",
+        );
+    }
     if let Some(fps) = req.frame_rate
         && !(1.0..=60.0).contains(&fps)
     {
@@ -514,7 +522,7 @@ async fn handle_create_video_job(
         );
     }
 
-    if prompt.is_empty() || prompt.len() > 8192 {
+    if prompt.is_empty() {
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_prompt",
