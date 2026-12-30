@@ -102,9 +102,10 @@ pub struct BatchInferArgs {
     /// Fraction of GPU memory allocated to model + paged KV pool (`0.05..=0.98`).
     #[arg(long, default_value_t = 0.88)]
     pub gpu_memory_utilization: f32,
-    /// Maximum concurrent sequences in continuous batching (`1..=256`).
-    #[arg(long, default_value_t = 256)]
-    pub max_num_seqs: usize,
+    /// Maximum concurrent sequences in continuous batching (`1..=1024`; auto-selects `512` on
+    /// `>= 64 GiB` GPUs, `256` on `>= 28 GiB` GPUs, and `128` otherwise when omitted).
+    #[arg(long)]
+    pub max_num_seqs: Option<usize>,
     /// Maximum packed tokens per Chunked Prefill step.
     #[arg(long, default_value_t = 4096)]
     pub max_num_batched_tokens: usize,
@@ -297,6 +298,19 @@ fn run_batch_infer_on_backend<B: TrainBackend + PagedInferBackend>(
 
     // 2. Load model & allocate ContinuousBatchEngine
     let model_dir = resolve_causal_lm_dir(&args.model)?;
+    let max_num_seqs = args.max_num_seqs.unwrap_or_else(|| {
+        let ws_gib = dev.recommended_max_working_set_bytes() / (1024 * 1024 * 1024);
+        if ws_gib >= 64 {
+            512
+        } else if ws_gib >= 28 {
+            256
+        } else {
+            128
+        }
+    });
+    let max_num_batched_tokens = args
+        .max_num_batched_tokens
+        .max(max_num_seqs.saturating_mul(8));
     let model = Arc::new(CausalLmModel::load_with_quant(dev, &model_dir, quant_mode)?);
     let max_model_len = args
         .max_model_len
@@ -305,8 +319,8 @@ fn run_batch_infer_on_backend<B: TrainBackend + PagedInferBackend>(
     let mut engine = ContinuousBatchEngine::new(
         Arc::clone(&model),
         ContinuousBatchConfig {
-            max_num_seqs: args.max_num_seqs,
-            max_num_batched_tokens: args.max_num_batched_tokens,
+            max_num_seqs,
+            max_num_batched_tokens,
             max_model_len,
             gpu_memory_utilization: args.gpu_memory_utilization,
             kv_dtype,
@@ -332,7 +346,7 @@ fn run_batch_infer_on_backend<B: TrainBackend + PagedInferBackend>(
 
     // 3. Stream submissions in bounded chunks so 300K+ prompt datasets stay low-RAM on CPU while
     //    keeping the GPU scheduler 100% saturated (`2 * max_num_seqs` in-flight horizon).
-    let submit_horizon = args.max_num_seqs.saturating_mul(2).max(16);
+    let submit_horizon = max_num_seqs.saturating_mul(2).max(16);
     let mut record_iter = pending_records.into_iter().enumerate();
     let mut id_map: HashMap<u64, String> = HashMap::with_capacity(submit_horizon);
 

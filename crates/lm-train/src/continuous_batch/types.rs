@@ -10,9 +10,10 @@ use crate::{
 };
 
 /// Power-of-2 decode batch buckets aligned with `tensa-cuda` `GraphCache` capture.
-pub const DECODE_BATCH_BUCKETS: [usize; 9] = [1, 2, 4, 8, 16, 32, 64, 128, 256];
+pub const DECODE_BATCH_BUCKETS: &[usize] = &[1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024];
 
-pub(super) const MAX_SUPPORTED_SEQS: usize = 256;
+/// Maximum concurrent sequences supported by [`super::ContinuousBatchEngine`].
+pub const MAX_SUPPORTED_SEQS: usize = 1024;
 pub(super) const MAX_DEQUANT_SCRATCH_BYTES: usize = 192 * 1024 * 1024;
 pub(super) const INVARIANT_AUDIT_INTERVAL: u64 = 1_000;
 
@@ -20,7 +21,7 @@ pub(super) const INVARIANT_AUDIT_INTERVAL: u64 = 1_000;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContinuousBatchConfig {
-    /// Maximum concurrent sequences in flight (`1..=256`, default `256`).
+    /// Maximum concurrent sequences in flight (`1..=1024`, default `256`).
     pub max_num_seqs: usize,
     /// Maximum packed tokens processed in a single Chunked Prefill step (default `4096`).
     pub max_num_batched_tokens: usize,
@@ -139,7 +140,7 @@ pub fn select_decode_bucket(active_b: usize, max_num_seqs: usize, bucketed: bool
     if !bucketed {
         return active_b.min(max_num_seqs);
     }
-    for &b in &DECODE_BATCH_BUCKETS {
+    for &b in DECODE_BATCH_BUCKETS {
         if b >= active_b && b <= max_num_seqs {
             return b;
         }

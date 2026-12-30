@@ -8,9 +8,9 @@
 //! - Cryptographic BLAKE3-128 [`crate::RadixPrefixCache`] for zero-recompute shared prefixes.
 //! - Chunked Prefill (`max_num_batched_tokens = 4096`) packing multiple prompts into single Tensor
 //!   Core (`cuBLASLt` / Metal 4 NAX) GEMM passes with `gather_rows_bf16` before `lm_head`.
-//! - Power-of-2 bucketed decode (`B ∈ {1, 2, 4, 8, 16, 32, 64, 128, 256}`) over fixed-address
-//!   device slot tables so `tensa-cuda`'s `GraphCache` captures and replays the entire layer loop
-//!   as a single CUDA Graph.
+//! - Power-of-2 bucketed decode (`B ∈ {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024}`) over
+//!   fixed-address device slot tables so `tensa-cuda`'s `GraphCache` captures and replays the
+//!   entire layer loop as a single CUDA Graph.
 //! - Zero-full-vocab-D2H GPU `argmax_rows_bf16` (greedy) and Philox4x32-10 `gumbel_max_rows_bf16`
 //!   (`temperature > 0`, `top_p = 1.0`, `top_k = 0`), transferring only `[B] u32` (`<= 1 KiB`).
 #![forbid(unsafe_code)]
@@ -1058,7 +1058,11 @@ mod tests {
         assert_eq!(select_decode_bucket(5, 256, true), 8);
         assert_eq!(select_decode_bucket(17, 256, true), 32);
         assert_eq!(select_decode_bucket(129, 256, true), 256);
+        assert_eq!(select_decode_bucket(257, 512, true), 512);
+        assert_eq!(select_decode_bucket(513, 1024, true), 1024);
+        assert_eq!(select_decode_bucket(600, 600, true), 600);
         assert_eq!(select_decode_bucket(5, 6, true), 6);
         assert_eq!(select_decode_bucket(5, 256, false), 5);
+        assert_eq!(MAX_SUPPORTED_SEQS, 1024);
     }
 }
