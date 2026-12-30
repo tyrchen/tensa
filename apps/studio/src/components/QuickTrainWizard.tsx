@@ -54,7 +54,9 @@ import {
   type WorkerTaskRecord,
 } from "../trainApi";
 import { ArtifactVerificationBadge } from "./train/ArtifactVerificationBadge";
+import { DatasetTableInspector } from "./train/DatasetTableInspector";
 import { PreflightProbeCard } from "./train/PreflightProbeCard";
+import type { PromotedTrainDataset } from "../pages/DecidePage";
 import {
   estimateModelParams,
   SmartPlanBanner,
@@ -400,7 +402,7 @@ export function QuickTrainWizard({
   onOpenWorkers?: () => void;
   onModelActivity?: () => void;
   onlineWorkersCount?: number;
-  externalDataset?: { trainPath: string; evalPath?: string; nonce: number } | null;
+  externalDataset?: PromotedTrainDataset | null;
 }) {
   // Step 1: Data source
   const [dataMode, setDataMode] = useState<"inline" | "hf" | "path" | "synth" | "traces">("inline");
@@ -629,9 +631,19 @@ export function QuickTrainWizard({
     return () => window.clearTimeout(t);
   }, [dataMode, inlineData, inlineFormat, runPreview]);
 
-  // Accept dataset handoff from Data & Eval Flywheel tab
+  // Accept dataset handoff from Data & Eval Flywheel or Inference Workbenches (Chat/ASR/Decide)
   useEffect(() => {
     if (!externalDataset) return;
+    if (externalDataset.track) {
+      setWizardTrack(externalDataset.track);
+    }
+    if (externalDataset.inlineJsonl && externalDataset.inlineJsonl.trim().length > 0) {
+      setDataMode("inline");
+      setInlineFormat("jsonl");
+      setInlineData(externalDataset.inlineJsonl);
+      setEvalLeakagePath(externalDataset.evalPath ?? "");
+      return;
+    }
     setDataMode("path");
     setDataPathInput(externalDataset.trainPath);
     setEvalLeakagePath(externalDataset.evalPath ?? "");
@@ -1403,11 +1415,13 @@ export function QuickTrainWizard({
                     <option value="txt">Plain Text</option>
                   </select>
                 </div>
-                <textarea
-                  value={inlineData}
-                  onChange={(e) => setInlineData(e.target.value)}
-                  rows={5}
-                  className="w-full rounded-xl border border-black/10 bg-[#FAF9F5] p-2.5 font-mono text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-white/12 dark:bg-[#141413] dark:text-[#F4F3EE]"
+                <DatasetTableInspector
+                  inlineData={inlineData}
+                  inlineFormat={inlineFormat}
+                  onInlineDataChange={setInlineData}
+                  modelDir={model}
+                  maxSeqLen={wizardTrack === "reranker" ? rerankerMaxSeqLen : 512}
+                  onError={(msg) => onError(msg)}
                 />
               </div>
             ) : (

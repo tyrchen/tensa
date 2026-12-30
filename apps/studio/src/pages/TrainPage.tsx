@@ -20,6 +20,7 @@ import { SdkQuickstartPanel } from "../components/train/SdkQuickstartPanel";
 import { SessionPrimitivesPanel } from "../components/train/SessionPrimitivesPanel";
 import { SessionRenderInspector } from "../components/train/SessionRenderInspector";
 import { WorkerQueuePanel } from "../components/train/WorkerQueuePanel";
+import type { PromotedTrainDataset } from "./DecidePage";
 import {
   createTrainSession,
   deleteTrainSession,
@@ -233,18 +234,23 @@ function MultiRunOverlaySvg({
 export function TrainPage({
   onModelActivity,
   onOpenChat,
+  promotedDataset = null,
 }: {
   onModelActivity?: () => void;
   onOpenChat?: (modelId?: string) => void;
+  promotedDataset?: PromotedTrainDataset | null;
 }) {
   const [viewMode, setViewMode] = useState<"wizard" | "flywheel" | "workers" | "lab" | "sdk">(
     "wizard",
   );
-  const [externalDataset, setExternalDataset] = useState<{
-    trainPath: string;
-    evalPath?: string;
-    nonce: number;
-  } | null>(null);
+  const [externalDataset, setExternalDataset] = useState<PromotedTrainDataset | null>(null);
+
+  useEffect(() => {
+    if (promotedDataset) {
+      setExternalDataset(promotedDataset);
+      setViewMode("wizard");
+    }
+  }, [promotedDataset]);
   const [onlineWorkersCount, setOnlineWorkersCount] = useState<number>(0);
   const [queuedTasksCount, setQueuedTasksCount] = useState<number>(0);
   const [selectedRunDetails, setSelectedRunDetails] = useState<TrainRunDetailsResponse | null>(

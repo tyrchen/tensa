@@ -71,6 +71,8 @@ pub(crate) mod train_dx;
 #[cfg(feature = "train")]
 pub(crate) mod train_extras;
 #[cfg(feature = "train")]
+pub(crate) mod train_feedback;
+#[cfg(feature = "train")]
 pub(crate) mod train_flywheel;
 #[cfg(feature = "train")]
 pub(crate) mod train_local_tracks;

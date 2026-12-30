@@ -1,10 +1,20 @@
-import { CheckCircle2, Gauge, ImagePlus, Play, Plus, Scale, Trash2, X } from "lucide-react";
+import { CheckCircle2, Flame, Gauge, ImagePlus, Play, Plus, Scale, Trash2, X } from "lucide-react";
 import { type ChangeEvent, useMemo, useRef, useState } from "react";
 import type { ModelSnapshot } from "../runtimeApi";
+import { promoteFlywheelFeedback, submitFlywheelFeedback } from "../trainApi";
+
+export interface PromotedTrainDataset {
+  trainPath: string;
+  evalPath?: string;
+  inlineJsonl?: string;
+  track?: "auto" | "asr" | "reranker";
+  nonce: number;
+}
 
 interface DecidePageProps {
   models: ModelSnapshot[];
   onModelActivity: () => void;
+  onPromoteToTrain?: (dataset: PromotedTrainDataset) => void;
 }
 
 type QuestionKind = "choice" | "noul" | "score";
@@ -69,7 +79,7 @@ const DEFAULT_QUESTIONS: DraftQuestion[] = [
   },
 ];
 
-export function DecidePage({ models, onModelActivity }: DecidePageProps) {
+export function DecidePage({ models, onModelActivity, onPromoteToTrain }: DecidePageProps) {
   const decideModels = useMemo(
     () =>
       models.filter(
@@ -87,7 +97,64 @@ export function DecidePage({ models, onModelActivity }: DecidePageProps) {
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<DecideResponse | null>(null);
+  const [feedbackByQuestion, setFeedbackByQuestion] = useState<Record<string, string>>({});
+  const [decideSavedCount, setDecideSavedCount] = useState<number>(0);
+  const [promoteBusy, setPromoteBusy] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const recordDecideFeedback = async (
+    qName: string,
+    ans: DecideAnswer,
+    chosenLabel: string,
+  ) => {
+    const qDef = questions.find((q) => (q.name.trim() || q.id) === qName);
+    const predicted =
+      ans.type === "noul"
+        ? (ans.noul ?? 0) >= 0.5
+          ? "true"
+          : "false"
+        : ans.type === "choice"
+          ? (ans.choice ?? "")
+          : String(ans.score ?? "");
+    const isCorrected = chosenLabel !== predicted;
+    try {
+      const prompt = `State:\n${stateText}\n\nQuestion (${qName}): ${qDef?.instructions ?? qName}`;
+      const res = await submitFlywheelFeedback({
+        source: "decide",
+        rating: isCorrected ? "corrected" : "positive",
+        modelId: result?.model ?? activeModelId,
+        prompt,
+        originalOutput: predicted,
+        ...(isCorrected ? { idealOutput: chosenLabel } : {}),
+        metadata: { questionName: qName, questionType: ans.type },
+      });
+      setFeedbackByQuestion((prev) => ({
+        ...prev,
+        [qName]: isCorrected ? `Corrected → ${chosenLabel}` : `Confirmed (${chosenLabel})`,
+      }));
+      setDecideSavedCount(res.summary.decide);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handlePromoteDecide = async () => {
+    setPromoteBusy(true);
+    setError(null);
+    try {
+      const promoted = await promoteFlywheelFeedback({ source: "decide", format: "sft" });
+      onPromoteToTrain?.({
+        trainPath: promoted.datasetPath,
+        inlineJsonl: promoted.inlineJsonl,
+        track: "auto",
+        nonce: Date.now(),
+      });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPromoteBusy(false);
+    }
+  };
 
   const onSelectImages = (e: ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
@@ -440,6 +507,17 @@ export function DecidePage({ models, onModelActivity }: DecidePageProps) {
                       KV hit
                     </span>
                   )}
+                  {decideSavedCount > 0 && onPromoteToTrain && (
+                    <button
+                      type="button"
+                      disabled={promoteBusy}
+                      onClick={() => void handlePromoteDecide()}
+                      className="inline-flex items-center gap-1 rounded-full bg-[#D97757] px-2.5 py-0.5 font-sans text-[10px] font-semibold text-white hover:bg-[#c56343] disabled:opacity-50"
+                    >
+                      <Flame className="h-3 w-3" />
+                      Train ({decideSavedCount})
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -494,6 +572,44 @@ export function DecidePage({ models, onModelActivity }: DecidePageProps) {
                         })}
                       </div>
                     )}
+
+                    {/* 1-Click Flywheel Label Confirmation / Override */}
+                    <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1.5 border-t border-[#E5E2D9] pt-2 dark:border-[#2E2E2B]">
+                      <span className="text-[10px] text-[#6B6A64] dark:text-[#9E9C94]">
+                        {feedbackByQuestion[name] ? (
+                          <span className="font-medium text-emerald-700 dark:text-emerald-300">
+                            ✓ {feedbackByQuestion[name]}
+                          </span>
+                        ) : (
+                          "Flywheel label:"
+                        )}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {ans.type === "noul" ? (
+                          (["true", "false"] as const).map((val) => (
+                            <button
+                              key={val}
+                              type="button"
+                              onClick={() => void recordDecideFeedback(name, ans, val)}
+                              className="rounded-md border border-[#E5E2D9] bg-white px-2 py-0.5 font-mono text-[10px] hover:border-[#D97757] hover:text-[#D97757] dark:border-[#2E2E2B] dark:bg-[#1C1C1A]"
+                            >
+                              {val}
+                            </button>
+                          ))
+                        ) : ans.probabilities ? (
+                          Object.keys(ans.probabilities).map((opt) => (
+                            <button
+                              key={opt}
+                              type="button"
+                              onClick={() => void recordDecideFeedback(name, ans, opt)}
+                              className="rounded-md border border-[#E5E2D9] bg-white px-2 py-0.5 font-mono text-[10px] hover:border-[#D97757] hover:text-[#D97757] dark:border-[#2E2E2B] dark:bg-[#1C1C1A]"
+                            >
+                              {opt}
+                            </button>
+                          ))
+                        ) : null}
+                      </div>
+                    </div>
                   </div>
                 ))}
               </div>

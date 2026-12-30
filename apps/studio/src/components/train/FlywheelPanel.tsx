@@ -28,14 +28,65 @@ export function FlywheelPanel({
   const [sfBusy, setSfBusy] = useState(false);
   const [sfReport, setSfReport] = useState<SynthFactoryReport | null>(null);
 
-  // 2. Audio Cross-Modal Flywheel state
+  // 2. Audio Cross-Modal Flywheel state (all 3 backend modes)
+  const [audioMode, setAudioMode] = useState<"plan_tts_synth" | "tts_to_asr" | "mine_tts_dpo">(
+    "plan_tts_synth",
+  );
   const [phrasesText, setPhrasesText] = useState(
     "myocardial infarction protocol\ntroponin elevation baseline\nelectrocardiogram ST elevation",
   );
   const [speakersText, setSpeakersText] = useState("spk_zh_01, spk_en_02");
   const [audioOutDir, setAudioOutDir] = useState("./datasets/audio_flywheel/wavs");
+  const [ttsToAsrJson, setTtsToAsrJson] = useState(
+    JSON.stringify(
+      [
+        {
+          audioPath: "./datasets/audio_flywheel/wavs/clip_001.wav",
+          text: "myocardial infarction protocol",
+          mos: 4.15,
+          durationS: 2.8,
+          speaker: "spk_en_02",
+        },
+        {
+          audioPath: "./datasets/audio_flywheel/wavs/clip_002.wav",
+          text: "troponin elevation baseline",
+          mos: 3.92,
+          durationS: 2.4,
+          speaker: "spk_zh_01",
+        },
+      ],
+      null,
+      2,
+    ),
+  );
+  const [ttsToAsrMinMos, setTtsToAsrMinMos] = useState("3.5");
+  const [mineDpoJson, setMineDpoJson] = useState(
+    JSON.stringify(
+      [
+        {
+          text: "Native GPU inference in pure Rust.",
+          candidates: [
+            {
+              audioPath: "./wavs/a.wav",
+              asrTranscript: "Native GPU inference in pure Rust.",
+              mos: 4.25,
+              speakerCosine: 0.91,
+            },
+            {
+              audioPath: "./wavs/b.wav",
+              asrTranscript: "Native GPU in France impure rust.",
+              mos: 3.1,
+              speakerCosine: 0.72,
+            },
+          ],
+        },
+      ],
+      null,
+      2,
+    ),
+  );
   const [audioBusy, setAudioBusy] = useState(false);
-  const [audioPlanCount, setAudioPlanCount] = useState<number | null>(null);
+  const [audioResult, setAudioResult] = useState<Record<string, unknown> | null>(null);
   const [ggufModelDir, setGgufModelDir] = useState("./merged_standalone");
   const [ggufOutFile, setGgufOutFile] = useState("./model-q8_0.gguf");
   const [ggufQuant, setGgufQuant] = useState<"f16" | "q8_0" | "q4_0">("q8_0");
@@ -106,33 +157,70 @@ export function FlywheelPanel({
     }
   };
 
-  const handlePlanAudioSynth = async () => {
-    const phrases = phrasesText
-      .split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const speakers = speakersText
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (phrases.length === 0 || speakers.length === 0) return;
+  const handleRunAudioFlywheel = async () => {
     const reqId = ++audioReqIdRef.current;
     onError(null);
     onNotice(null);
     setAudioBusy(true);
     try {
-      const res = await runAudioFlywheelApi({
-        mode: "plan_tts_synth",
-        phrases,
-        speakers,
-        speeds: [0.9, 1.0, 1.1],
-        audioOutDir: audioOutDir.trim() || "./datasets/audio_flywheel/wavs",
-      });
+      let res: Record<string, unknown>;
+      if (audioMode === "plan_tts_synth") {
+        const phrases = phrasesText
+          .split("\n")
+          .map((l) => l.trim())
+          .filter(Boolean);
+        const speakers = speakersText
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (phrases.length === 0 || speakers.length === 0) {
+          throw new Error("Provide at least one phrase and one speaker profile.");
+        }
+        res = await runAudioFlywheelApi({
+          mode: "plan_tts_synth",
+          phrases,
+          speakers,
+          speeds: [0.9, 1.0, 1.1],
+          audioOutDir: audioOutDir.trim() || "./datasets/audio_flywheel/wavs",
+        });
+      } else if (audioMode === "tts_to_asr") {
+        const candidates = JSON.parse(ttsToAsrJson) as Array<{
+          audioPath: string;
+          text: string;
+          mos: number;
+          durationS: number;
+          speaker?: string;
+        }>;
+        const minMos = Number(ttsToAsrMinMos);
+        res = await runAudioFlywheelApi({
+          mode: "tts_to_asr",
+          candidates,
+          outDir: audioOutDir.trim() || "./datasets/audio_flywheel/asr",
+          config: { minMos: Number.isFinite(minMos) ? minMos : 3.5, evalFraction: 0.1 },
+        });
+      } else {
+        const groups = JSON.parse(mineDpoJson) as Array<{
+          text: string;
+          candidates: Array<{
+            audioPath: string;
+            asrTranscript: string;
+            mos: number;
+            speakerCosine: number;
+          }>;
+        }>;
+        res = await runAudioFlywheelApi({
+          mode: "mine_tts_dpo",
+          groups,
+          outDir: audioOutDir.trim() || "./datasets/audio_flywheel/tts_dpo",
+        });
+      }
       if (reqId !== audioReqIdRef.current) return;
-      const jobs = Array.isArray(res.jobs) ? res.jobs : [];
-      setAudioPlanCount(jobs.length);
+      setAudioResult(res);
+      const count = Array.isArray(res.jobs) ? res.jobs.length : undefined;
       onNotice(
-        `Planned ${jobs.length} multi-speaker, multi-speed TTS->ASR synthesis clips (${phrases.length} phrases x ${speakers.length} speakers x 3 speeds).`,
+        count !== undefined
+          ? `Planned ${count} multi-speaker, multi-speed TTS->ASR synthesis clips.`
+          : `Audio Flywheel (${audioMode}) completed.`,
       );
     } catch (e) {
       if (reqId !== audioReqIdRef.current) return;
@@ -287,41 +375,125 @@ export function FlywheelPanel({
             filtering, or mine TTS DPO pairs from ASR WER + UTMOS + WeSpeaker speaker similarity.
           </p>
 
-          <label className="flex flex-col gap-1 text-xs">
-            <span className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
-              Domain Vocabulary / Phrases (one per line)
-            </span>
-            <textarea
-              rows={3}
-              value={phrasesText}
-              onChange={(e) => setPhrasesText(e.target.value)}
-              className="w-full rounded-xl border border-black/10 bg-[#FAF9F5] p-2.5 font-mono text-xs dark:border-white/12 dark:bg-[#141413]"
-            />
-          </label>
-          <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
-            <label className="flex flex-col gap-1">
-              <span className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
-                Speaker Profiles (comma-separated)
-              </span>
-              <input
-                value={speakersText}
-                onChange={(e) => setSpeakersText(e.target.value)}
-                className="rounded-xl border border-black/10 bg-[#FAF9F5] px-2.5 py-1.5 font-mono text-xs dark:border-white/12 dark:bg-[#141413]"
-              />
-            </label>
-            <label className="flex flex-col gap-1">
-              <span className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">WAV Output Dir</span>
-              <input
-                value={audioOutDir}
-                onChange={(e) => setAudioOutDir(e.target.value)}
-                className="rounded-xl border border-black/10 bg-[#FAF9F5] px-2.5 py-1.5 font-mono text-xs dark:border-white/12 dark:bg-[#141413]"
-              />
-            </label>
+          {/* Mode Switcher for all 3 Audio Flywheel pipelines */}
+          <div className="inline-flex w-fit rounded-xl border border-black/10 bg-[#FAF9F5] p-0.5 text-[11px] dark:border-white/12 dark:bg-[#141413]">
+            {(
+              [
+                ["plan_tts_synth", "1. Plan TTS"],
+                ["tts_to_asr", "2. TTS → ASR Gate"],
+                ["mine_tts_dpo", "3. Mine TTS DPO"],
+              ] as const
+            ).map(([m, label]) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => {
+                  setAudioMode(m);
+                  setAudioResult(null);
+                }}
+                className={`rounded-lg px-2.5 py-1 font-medium transition ${
+                  audioMode === m
+                    ? "bg-white text-emerald-700 shadow-2xs dark:bg-[#242320] dark:text-emerald-300"
+                    : "text-[#6B6A64]"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
           </div>
+
+          {audioMode === "plan_tts_synth" ? (
+            <>
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                  Domain Vocabulary / Phrases (one per line)
+                </span>
+                <textarea
+                  rows={3}
+                  value={phrasesText}
+                  onChange={(e) => setPhrasesText(e.target.value)}
+                  className="w-full rounded-xl border border-black/10 bg-[#FAF9F5] p-2.5 font-mono text-xs dark:border-white/12 dark:bg-[#141413]"
+                />
+              </label>
+              <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                    Speaker Profiles (comma-separated)
+                  </span>
+                  <input
+                    value={speakersText}
+                    onChange={(e) => setSpeakersText(e.target.value)}
+                    className="rounded-xl border border-black/10 bg-[#FAF9F5] px-2.5 py-1.5 font-mono text-xs dark:border-white/12 dark:bg-[#141413]"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                    Output Dir
+                  </span>
+                  <input
+                    value={audioOutDir}
+                    onChange={(e) => setAudioOutDir(e.target.value)}
+                    className="rounded-xl border border-black/10 bg-[#FAF9F5] px-2.5 py-1.5 font-mono text-xs dark:border-white/12 dark:bg-[#141413]"
+                  />
+                </label>
+              </div>
+            </>
+          ) : audioMode === "tts_to_asr" ? (
+            <>
+              <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                    Min UTMOS Gate
+                  </span>
+                  <input
+                    value={ttsToAsrMinMos}
+                    onChange={(e) => setTtsToAsrMinMos(e.target.value)}
+                    className="rounded-xl border border-black/10 bg-[#FAF9F5] px-2.5 py-1.5 font-mono text-xs dark:border-white/12 dark:bg-[#141413]"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                    ASR Dataset Output Dir
+                  </span>
+                  <input
+                    value={audioOutDir}
+                    onChange={(e) => setAudioOutDir(e.target.value)}
+                    className="rounded-xl border border-black/10 bg-[#FAF9F5] px-2.5 py-1.5 font-mono text-xs dark:border-white/12 dark:bg-[#141413]"
+                  />
+                </label>
+              </div>
+              <textarea
+                rows={4}
+                value={ttsToAsrJson}
+                onChange={(e) => setTtsToAsrJson(e.target.value)}
+                className="w-full rounded-xl border border-black/10 bg-[#FAF9F5] p-2 font-mono text-[11px] dark:border-white/12 dark:bg-[#141413]"
+              />
+            </>
+          ) : (
+            <>
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                  TTS DPO Output Dir
+                </span>
+                <input
+                  value={audioOutDir}
+                  onChange={(e) => setAudioOutDir(e.target.value)}
+                  className="rounded-xl border border-black/10 bg-[#FAF9F5] px-2.5 py-1.5 font-mono text-xs dark:border-white/12 dark:bg-[#141413]"
+                />
+              </label>
+              <textarea
+                rows={4}
+                value={mineDpoJson}
+                onChange={(e) => setMineDpoJson(e.target.value)}
+                className="w-full rounded-xl border border-black/10 bg-[#FAF9F5] p-2 font-mono text-[11px] dark:border-white/12 dark:bg-[#141413]"
+              />
+            </>
+          )}
+
           <button
             type="button"
             disabled={audioBusy}
-            onClick={() => void handlePlanAudioSynth()}
+            onClick={() => void handleRunAudioFlywheel()}
             className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
           >
             {audioBusy ? (
@@ -329,14 +501,54 @@ export function FlywheelPanel({
             ) : (
               <AudioWaveform className="h-3.5 w-3.5" />
             )}
-            Plan TTS → ASR Synthesis Matrix
+            {audioMode === "plan_tts_synth"
+              ? "Plan TTS → ASR Synthesis Matrix"
+              : audioMode === "tts_to_asr"
+                ? "Filter by UTMOS & Build ASR Dataset"
+                : "Mine Multi-Objective TTS SFT + DPO"}
           </button>
-          {audioPlanCount !== null && (
-            <div className="flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/[0.05] px-3 py-2 font-mono text-[11px] text-emerald-700 dark:text-emerald-300">
-              <ShieldCheck className="h-4 w-4 shrink-0" />
-              Scheduled {audioPlanCount} clips · run{" "}
-              <code>tensa train audio-flywheel --mode tts-to-asr</code> to filter with UTMOS &amp;
-              export.
+          {audioResult && (
+            <div className="space-y-2 rounded-xl border border-emerald-500/30 bg-emerald-500/[0.05] px-3 py-2 font-mono text-[11px] text-emerald-800 dark:text-emerald-200">
+              <div className="flex items-center gap-1.5">
+                <ShieldCheck className="h-4 w-4 shrink-0" />
+                <span className="truncate">
+                  {audioMode === "plan_tts_synth"
+                    ? `Scheduled ${String(Array.isArray(audioResult.jobs) ? audioResult.jobs.length : (audioResult.count ?? 0))} clips`
+                    : JSON.stringify(audioResult).slice(0, 160)}
+                </span>
+              </div>
+              {onSelectDataset &&
+                (typeof audioResult.trainPath === "string" ||
+                  typeof audioResult.dpoPath === "string" ||
+                  typeof audioResult.sftPath === "string") && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {typeof audioResult.trainPath === "string" && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onSelectDataset(
+                            audioResult.trainPath as string,
+                            typeof audioResult.evalPath === "string"
+                              ? (audioResult.evalPath as string)
+                              : undefined,
+                          )
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#D97757] px-2.5 py-1 font-sans text-[11px] font-semibold text-white hover:bg-[#c56343]"
+                      >
+                        Train on ASR Split <ArrowRight className="h-3 w-3" />
+                      </button>
+                    )}
+                    {typeof audioResult.dpoPath === "string" && (
+                      <button
+                        type="button"
+                        onClick={() => onSelectDataset(audioResult.dpoPath as string)}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#D97757] px-2.5 py-1 font-sans text-[11px] font-semibold text-white hover:bg-[#c56343]"
+                      >
+                        Train on TTS DPO <ArrowRight className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                )}
             </div>
           )}
         </div>

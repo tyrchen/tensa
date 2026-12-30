@@ -2163,6 +2163,18 @@ pub fn build_train_v1_router(state: TensaServerState) -> Router {
             "/train/curriculum-export",
             post(crate::train_dx::post_curriculum_export),
         )
+        .route(
+            "/train/feedback",
+            post(crate::train_feedback::post_feedback).get(crate::train_feedback::list_feedback),
+        )
+        .route(
+            "/train/feedback/{id}",
+            delete(crate::train_feedback::delete_feedback),
+        )
+        .route(
+            "/train/feedback/promote",
+            post(crate::train_feedback::promote_feedback),
+        )
         .route("/train/merge", post(merge_train_adapter))
         .route("/train/push", post(push_train_artifact))
         .route("/train/runs", get(list_train_runs))

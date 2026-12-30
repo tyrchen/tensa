@@ -1411,3 +1411,91 @@ export async function exportFailedCurriculum(payload: {
   if (!resp.ok) throw new Error(await readErrorMessage(resp));
   return (await resp.json()) as CurriculumExportReport;
 }
+
+export type FeedbackSource = "chat" | "asr" | "decide" | "speech";
+export type FeedbackRating = "positive" | "negative" | "corrected";
+
+export interface FeedbackItem {
+  id: string;
+  source: FeedbackSource;
+  rating: FeedbackRating;
+  modelId: string;
+  prompt: string;
+  originalOutput: string;
+  idealOutput?: string;
+  metadata: Record<string, unknown>;
+  createdAtUnixS: number;
+}
+
+export interface FeedbackSummary {
+  total: number;
+  chat: number;
+  asr: number;
+  decide: number;
+  speech: number;
+  sftReady: number;
+  dpoReady: number;
+}
+
+export interface PromoteFeedbackResponse {
+  datasetPath: string;
+  format: "sft" | "dpo" | "asr";
+  exportedCount: number;
+  skippedDuplicates: number;
+  inlineJsonl: string;
+}
+
+export async function submitFlywheelFeedback(payload: {
+  source: FeedbackSource;
+  rating: FeedbackRating;
+  modelId: string;
+  prompt: string;
+  originalOutput: string;
+  idealOutput?: string;
+  metadata?: Record<string, unknown>;
+}): Promise<{ item: FeedbackItem; summary: FeedbackSummary }> {
+  const resp = await fetch("/v1/train/feedback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as { item: FeedbackItem; summary: FeedbackSummary };
+}
+
+export async function fetchFlywheelFeedback(
+  source?: FeedbackSource,
+  limit = 100,
+): Promise<{ items: FeedbackItem[]; summary: FeedbackSummary }> {
+  const params = new URLSearchParams();
+  if (source) params.set("source", source);
+  params.set("limit", String(limit));
+  const resp = await fetch(`/v1/train/feedback?${params.toString()}`);
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as { items: FeedbackItem[]; summary: FeedbackSummary };
+}
+
+export async function deleteFlywheelFeedback(
+  id: string,
+): Promise<{ deleted: boolean; summary: FeedbackSummary }> {
+  const resp = await fetch(`/v1/train/feedback/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as { deleted: boolean; summary: FeedbackSummary };
+}
+
+export async function promoteFlywheelFeedback(payload: {
+  source?: FeedbackSource;
+  format?: "sft" | "dpo" | "asr";
+  outDir?: string;
+  maxItems?: number;
+}): Promise<PromoteFeedbackResponse> {
+  const resp = await fetch("/v1/train/feedback/promote", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as PromoteFeedbackResponse;
+}

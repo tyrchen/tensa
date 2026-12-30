@@ -3,9 +3,11 @@ import {
   Copy,
   Download,
   FileAudio,
+  Flame,
   History,
   Loader2,
   Mic,
+  Pencil,
   RefreshCw,
   Scissors,
   Sparkles,
@@ -23,9 +25,12 @@ import {
   formatTimeAgo,
   type HistoryEntry,
 } from "../runtimeApi";
+import { promoteFlywheelFeedback, submitFlywheelFeedback } from "../trainApi";
+import type { PromotedTrainDataset } from "./DecidePage";
 
 interface TranscribePageProps {
   onModelActivity: () => void;
+  onPromoteToTrain?: (dataset: PromotedTrainDataset) => void;
 }
 
 type AsrMode = "dual" | "transcribe" | "align";
@@ -218,7 +223,7 @@ function triggerDownload(content: string, filename: string, mime: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function TranscribePage({ onModelActivity }: TranscribePageProps) {
+export function TranscribePage({ onModelActivity, onPromoteToTrain }: TranscribePageProps) {
   const [mode, setMode] = useState<AsrMode>("dual");
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
@@ -232,6 +237,12 @@ export function TranscribePage({ onModelActivity }: TranscribePageProps) {
   const [busyStage, setBusyStage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [asrEditOpen, setAsrEditOpen] = useState(false);
+  const [asrCorrectionText, setAsrCorrectionText] = useState("");
+  const [asrAudioPathInput, setAsrAudioPathInput] = useState("");
+  const [asrFeedbackBusy, setAsrFeedbackBusy] = useState(false);
+  const [asrSavedCount, setAsrSavedCount] = useState(0);
+  const [asrSavedNotice, setAsrSavedNotice] = useState<string | null>(null);
   const extractedCacheRef = useRef<{ source: File; prepared: File } | null>(null);
 
   const [dualResult, setDualResult] = useState<DualResult | null>(null);
@@ -801,6 +812,133 @@ export function TranscribePage({ onModelActivity }: TranscribePageProps) {
                   <Download className="h-3 w-3" />
                   JSON
                 </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAsrEditOpen((v) => {
+                      const next = !v;
+                      if (next) {
+                        setAsrCorrectionText(activePlainText);
+                        setAsrAudioPathInput(audioFile?.name ?? `${stemName}.wav`);
+                      }
+                      return next;
+                    });
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition hover:bg-emerald-500/20 dark:text-emerald-300"
+                >
+                  <Pencil className="h-3 w-3" />
+                  Correct → ASR Flywheel
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Inline ASR Transcript Correction -> Flywheel */}
+          {asrEditOpen && activePlainText && (
+            <div className="space-y-2.5 rounded-2xl border border-emerald-600/30 bg-emerald-500/[0.04] p-4 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 font-semibold text-emerald-800 dark:text-emerald-200">
+                  <Flame className="h-3.5 w-3.5 text-[#D97757]" />
+                  Correct Transcript for ASR LoRA Fine-Tuning
+                </span>
+                <div className="flex items-center gap-2">
+                  {asrSavedNotice && (
+                    <span className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                      {asrSavedNotice}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setAsrEditOpen(false)}
+                    className="rounded p-0.5 text-[#6B6A64] hover:bg-black/8"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+              <input
+                value={asrAudioPathInput}
+                onChange={(e) => setAsrAudioPathInput(e.target.value)}
+                placeholder="Audio file path on disk (e.g. ./clips/sample.wav)"
+                className="w-full rounded-xl border border-[#E5E2D9] bg-white px-3 py-1.5 font-mono text-xs dark:border-[#2E2E2B] dark:bg-[#1C1C1A]"
+              />
+              <textarea
+                rows={3}
+                value={asrCorrectionText}
+                onChange={(e) => setAsrCorrectionText(e.target.value)}
+                className="w-full rounded-xl border border-[#E5E2D9] bg-white p-2.5 text-xs dark:border-[#2E2E2B] dark:bg-[#1C1C1A]"
+              />
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={asrFeedbackBusy || !asrCorrectionText.trim()}
+                  onClick={async () => {
+                    setAsrFeedbackBusy(true);
+                    setError(null);
+                    try {
+                      const trimmed = asrCorrectionText.trim();
+                      const changed = trimmed !== activePlainText.trim();
+                      const res = await submitFlywheelFeedback({
+                        source: "asr",
+                        rating: changed ? "corrected" : "positive",
+                        modelId: "cohere-asr",
+                        prompt: asrAudioPathInput.trim() || audioFile?.name || "audio.wav",
+                        originalOutput: activePlainText,
+                        ...(changed ? { idealOutput: trimmed } : {}),
+                        metadata: {
+                          audioPath: asrAudioPathInput.trim() || audioFile?.name || "audio.wav",
+                          language,
+                        },
+                      });
+                      setAsrSavedCount(res.summary.asr);
+                      setAsrSavedNotice(
+                        `Saved to ASR flywheel (${res.summary.asr} clip${res.summary.asr === 1 ? "" : "s"} curated).`,
+                      );
+                    } catch (e) {
+                      setError(e instanceof Error ? e.message : String(e));
+                    } finally {
+                      setAsrFeedbackBusy(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  {asrFeedbackBusy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Check className="h-3.5 w-3.5" />
+                  )}
+                  Save ASR Correction
+                </button>
+                {asrSavedCount > 0 && onPromoteToTrain && (
+                  <button
+                    type="button"
+                    disabled={asrFeedbackBusy}
+                    onClick={async () => {
+                      setAsrFeedbackBusy(true);
+                      setError(null);
+                      try {
+                        const promoted = await promoteFlywheelFeedback({
+                          source: "asr",
+                          format: "asr",
+                        });
+                        onPromoteToTrain({
+                          trainPath: promoted.datasetPath,
+                          inlineJsonl: promoted.inlineJsonl,
+                          track: "asr",
+                          nonce: Date.now(),
+                        });
+                      } catch (e) {
+                        setError(e instanceof Error ? e.message : String(e));
+                      } finally {
+                        setAsrFeedbackBusy(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#D97757] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#c56343] disabled:opacity-50"
+                  >
+                    <Flame className="h-3.5 w-3.5" />
+                    Train ASR LoRA ({asrSavedCount}) →
+                  </button>
+                )}
               </div>
             </div>
           )}

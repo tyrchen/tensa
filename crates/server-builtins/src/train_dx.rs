@@ -86,16 +86,15 @@ pub async fn post_inspect_tokens(
         .allowed_model_roots
         .clone();
     let raw_model_dir = req.model_dir.trim().to_owned();
+    let model_dir =
+        match crate::train::resolve_model_path_async(&raw_model_dir, &allowed_roots).await {
+            Ok(p) => p,
+            Err(e) => return e.into_response(),
+        };
     let messages = req.messages;
     let max_seq_len = req.max_seq_len;
 
     let res = tokio::task::spawn_blocking(move || {
-        let model_dir = validate_scoped_path(
-            PathBuf::from(&raw_model_dir).as_path(),
-            "modelDir",
-            &allowed_roots,
-            true,
-        )?;
         inspect_token_loss_mask_from_model_dir(&model_dir, &messages, max_seq_len).map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,

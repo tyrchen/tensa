@@ -35,7 +35,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { App as ChatPage } from "./App";
 import { TensaLogo } from "./components/TensaLogo";
-import { DecidePage } from "./pages/DecidePage";
+import { DecidePage, type PromotedTrainDataset } from "./pages/DecidePage";
 import { MusicPage } from "./pages/MusicPage";
 import { RealtimePage } from "./pages/RealtimePage";
 import { RuntimePage } from "./pages/RuntimePage";
@@ -215,6 +215,8 @@ export function StudioShell() {
   const [mountedAdapter, setMountedAdapter] = useState<MountedAdapterStatus | null>(null);
   const [preferredChatModel, setPreferredChatModel] = useState<string | null>(null);
   const [chatModelsRefreshNonce, setChatModelsRefreshNonce] = useState<number>(0);
+  const [promotedTrainDataset, setPromotedTrainDataset] =
+    useState<PromotedTrainDataset | null>(null);
 
   // Live model-loading notifications & green-ready transition state for top bar pills.
   const [loadNotices, setLoadNotices] = useState<ModelLoadNotice[]>([]);
@@ -304,6 +306,14 @@ export function StudioShell() {
       }
       setChatModelsRefreshNonce((n) => n + 1);
       selectTab("chat");
+    },
+    [selectTab],
+  );
+
+  const openTrainWithDataset = useCallback(
+    (dataset: PromotedTrainDataset) => {
+      setPromotedTrainDataset(dataset);
+      selectTab("train");
     },
     [selectTab],
   );
@@ -1218,6 +1228,7 @@ export function StudioShell() {
                 preferredModelId={preferredChatModel}
                 modelsRefreshNonce={chatModelsRefreshNonce}
                 onPreferredModelConsumed={() => setPreferredChatModel(null)}
+                onPromoteToTrain={openTrainWithDataset}
               />
             </div>
           )}
@@ -1228,7 +1239,11 @@ export function StudioShell() {
           )}
           {mountedTabs.decide && (
             <div className={tab === "decide" ? "h-full w-full min-h-0 min-w-0" : "hidden"}>
-              <DecidePage models={models} onModelActivity={() => void refresh()} />
+              <DecidePage
+                models={models}
+                onModelActivity={() => void refresh()}
+                onPromoteToTrain={openTrainWithDataset}
+              />
             </div>
           )}
           {mountedTabs.tts && (
@@ -1238,7 +1253,10 @@ export function StudioShell() {
           )}
           {mountedTabs.asr && (
             <div className={tab === "asr" ? "h-full w-full min-h-0 min-w-0" : "hidden"}>
-              <TranscribePage onModelActivity={() => void refresh()} />
+              <TranscribePage
+                onModelActivity={() => void refresh()}
+                onPromoteToTrain={openTrainWithDataset}
+              />
             </div>
           )}
           {mountedTabs.music && (
@@ -1264,6 +1282,7 @@ export function StudioShell() {
                   void refresh();
                 }}
                 onOpenChat={openChatWithModel}
+                promotedDataset={promotedTrainDataset}
               />
             </div>
           )}

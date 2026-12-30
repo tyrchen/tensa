@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Flame,
   GitFork,
   ImagePlus,
   MessageSquare,
@@ -12,6 +13,8 @@ import {
   RefreshCw,
   SlidersHorizontal,
   Square,
+  ThumbsDown,
+  ThumbsUp,
   Trash2,
   Wrench,
   X,
@@ -35,6 +38,13 @@ import { MarkdownView } from "./components/MarkdownView";
 import { SettingsDrawer } from "./components/SettingsDrawer";
 import { TensaLogo } from "./components/TensaLogo";
 import type { RuntimeStatus } from "./runtimeApi";
+import type { PromotedTrainDataset } from "./pages/DecidePage";
+import {
+  fetchFlywheelFeedback,
+  promoteFlywheelFeedback,
+  submitFlywheelFeedback,
+  type FeedbackSummary,
+} from "./trainApi";
 import {
   DEFAULT_SETTINGS,
   type ApiMode,
@@ -196,6 +206,7 @@ export interface ChatAppProps {
   preferredModelId?: string | null;
   modelsRefreshNonce?: number;
   onPreferredModelConsumed?: () => void;
+  onPromoteToTrain?: (dataset: PromotedTrainDataset) => void;
 }
 
 export function App({
@@ -207,6 +218,7 @@ export function App({
   preferredModelId = null,
   modelsRefreshNonce = 0,
   onPreferredModelConsumed,
+  onPromoteToTrain,
 }: ChatAppProps = {}) {
   const [sidebarOpen, setSidebarOpen] = useState(
     () => typeof window === "undefined" || window.innerWidth >= 1024,
@@ -277,6 +289,13 @@ export function App({
   >({});
   const [unreadDoneIds, setUnreadDoneIds] = useState<Record<string, true>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [ratedByMsgId, setRatedByMsgId] = useState<
+    Record<string, "positive" | "corrected">
+  >({});
+  const [editingFeedbackMsgId, setEditingFeedbackMsgId] = useState<string | null>(null);
+  const [idealReplyDraft, setIdealReplyDraft] = useState<string>("");
+  const [feedbackBusy, setFeedbackBusy] = useState<boolean>(false);
+  const [feedbackSummary, setFeedbackSummary] = useState<FeedbackSummary | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
 
   const abortByConvRef = useRef<Map<string, AbortController>>(new Map());
@@ -580,7 +599,89 @@ export function App({
     }
     const nextCount = await fetchStateCount(settings.apiKey);
     setStateCount((prev) => (prev === nextCount ? prev : nextCount));
+    fetchFlywheelFeedback("chat", 1)
+      .then((res) => setFeedbackSummary(res.summary))
+      .catch(() => {});
   }, [settings.apiKey]);
+
+  const findPrecedingUserPrompt = (msgIdx: number): string => {
+    const msgs = activeConv?.messages ?? [];
+    for (let i = msgIdx - 1; i >= 0; i -= 1) {
+      if (msgs[i]?.role === "user" && msgs[i].content.trim()) {
+        return msgs[i].content.trim();
+      }
+    }
+    return "";
+  };
+
+  const handleThumbUp = async (msg: ChatItem, msgIdx: number) => {
+    const prompt = findPrecedingUserPrompt(msgIdx);
+    if (!prompt || !msg.content.trim()) return;
+    setFeedbackBusy(true);
+    try {
+      const res = await submitFlywheelFeedback({
+        source: "chat",
+        rating: "positive",
+        modelId: activeConv?.model ?? "qwen4",
+        prompt,
+        originalOutput: msg.content,
+        metadata: settings.systemPrompt.trim()
+          ? { systemPrompt: settings.systemPrompt.trim() }
+          : undefined,
+      });
+      setRatedByMsgId((prev) => ({ ...prev, [msg.id]: "positive" }));
+      setFeedbackSummary(res.summary);
+    } catch (e) {
+      setBannerError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setFeedbackBusy(false);
+    }
+  };
+
+  const handleSubmitIdealReply = async (msg: ChatItem, msgIdx: number) => {
+    const prompt = findPrecedingUserPrompt(msgIdx);
+    const ideal = idealReplyDraft.trim();
+    if (!prompt || !ideal) return;
+    setFeedbackBusy(true);
+    try {
+      const res = await submitFlywheelFeedback({
+        source: "chat",
+        rating: "corrected",
+        modelId: activeConv?.model ?? "qwen4",
+        prompt,
+        originalOutput: msg.content,
+        idealOutput: ideal,
+        metadata: settings.systemPrompt.trim()
+          ? { systemPrompt: settings.systemPrompt.trim() }
+          : undefined,
+      });
+      setRatedByMsgId((prev) => ({ ...prev, [msg.id]: "corrected" }));
+      setEditingFeedbackMsgId(null);
+      setIdealReplyDraft("");
+      setFeedbackSummary(res.summary);
+    } catch (e) {
+      setBannerError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setFeedbackBusy(false);
+    }
+  };
+
+  const handlePromoteChatFeedback = async (format: "sft" | "dpo") => {
+    setFeedbackBusy(true);
+    try {
+      const promoted = await promoteFlywheelFeedback({ source: "chat", format });
+      onPromoteToTrain?.({
+        trainPath: promoted.datasetPath,
+        inlineJsonl: promoted.inlineJsonl,
+        track: "auto",
+        nonce: Date.now(),
+      });
+    } catch (e) {
+      setBannerError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setFeedbackBusy(false);
+    }
+  };
 
   useEffect(() => {
     void refreshServerInfo();
@@ -1327,7 +1428,37 @@ export function App({
             )}
           </div>
 
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1.5">
+            {onPromoteToTrain &&
+              feedbackSummary &&
+              (feedbackSummary.sftReady > 0 || feedbackSummary.dpoReady > 0) && (
+                <div className="inline-flex items-center gap-1 rounded-full border border-[#D97757]/35 bg-[#D97757]/10 px-2 py-0.5 text-[11px] font-medium text-[#C66545] dark:text-[#E89174]">
+                  <Flame className="h-3 w-3 shrink-0" />
+                  <button
+                    type="button"
+                    disabled={feedbackBusy}
+                    onClick={() => void handlePromoteChatFeedback("sft")}
+                    title="Promote thumbs-up & corrected turns as SFT dataset in Train Studio"
+                    className="hover:underline disabled:opacity-50"
+                  >
+                    SFT ({feedbackSummary.sftReady})
+                  </button>
+                  {feedbackSummary.dpoReady > 0 && (
+                    <>
+                      <span className="opacity-50">·</span>
+                      <button
+                        type="button"
+                        disabled={feedbackBusy}
+                        onClick={() => void handlePromoteChatFeedback("dpo")}
+                        title="Promote corrected turns as DPO chosen/rejected pairs in Train Studio"
+                        className="hover:underline disabled:opacity-50"
+                      >
+                        DPO ({feedbackSummary.dpoReady})
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
             <button
               type="button"
               onClick={() => setSettingsOpen((o) => !o)}
@@ -1497,6 +1628,46 @@ export function App({
                         </div>
                       )}
 
+                      {/* Inline Ideal-Reply Correction Box for Flywheel DPO + SFT */}
+                      {!isThisStreaming && editingFeedbackMsgId === msg.id && (
+                        <div className="mt-2 space-y-2 rounded-xl border border-[#D97757]/35 bg-[#FFF8F5] p-3 text-xs dark:bg-[#241B17]">
+                          <div className="flex items-center justify-between text-[11px] font-semibold text-[#C66545] dark:text-[#E89174]">
+                            <span>Edit Ideal Reply (saves DPO chosen/rejected + SFT pair)</span>
+                            <button
+                              type="button"
+                              onClick={() => setEditingFeedbackMsgId(null)}
+                              className="rounded p-0.5 hover:bg-black/10"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                          <textarea
+                            rows={3}
+                            value={idealReplyDraft}
+                            onChange={(e) => setIdealReplyDraft(e.target.value)}
+                            className="w-full rounded-lg border border-black/10 bg-white p-2 font-mono text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-white/12 dark:bg-[#141413] dark:text-[#F4F3EE]"
+                          />
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setEditingFeedbackMsgId(null)}
+                              className="rounded-lg px-2.5 py-1 text-[11px] text-[#6B6A64] hover:text-[#141413]"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              disabled={feedbackBusy || !idealReplyDraft.trim()}
+                              onClick={() => void handleSubmitIdealReply(msg, idx)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-[#D97757] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[#c56343] disabled:opacity-50"
+                            >
+                              <Flame className="h-3 w-3" />
+                              Save to Flywheel
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
                       {/* Subtle Action & Telemetry Strip */}
                       {!isThisStreaming && (
                         <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[#7A766B] dark:text-[#9A968C]">
@@ -1512,6 +1683,44 @@ export function App({
                               <Copy className="h-3.5 w-3.5" />
                             )}
                           </button>
+                          {msg.content.trim().length > 0 && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={feedbackBusy}
+                                onClick={() => void handleThumbUp(msg, idx)}
+                                title="Good reply — add to Training Flywheel SFT pool"
+                                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-1 transition ${
+                                  ratedByMsgId[msg.id] === "positive"
+                                    ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                    : "hover:bg-black/5 hover:text-emerald-700 dark:hover:bg-white/10 dark:hover:text-emerald-300"
+                                }`}
+                              >
+                                <ThumbsUp className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={feedbackBusy}
+                                onClick={() => {
+                                  if (editingFeedbackMsgId === msg.id) {
+                                    setEditingFeedbackMsgId(null);
+                                  } else {
+                                    setEditingFeedbackMsgId(msg.id);
+                                    setIdealReplyDraft(msg.content);
+                                  }
+                                }}
+                                title="Edit ideal reply — creates a DPO + SFT correction pair in the Training Flywheel"
+                                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-1 transition ${
+                                  ratedByMsgId[msg.id] === "corrected" ||
+                                  editingFeedbackMsgId === msg.id
+                                    ? "bg-[#D97757]/15 text-[#D97757]"
+                                    : "hover:bg-black/5 hover:text-[#D97757] dark:hover:bg-white/10"
+                                }`}
+                              >
+                                <ThumbsDown className="h-3.5 w-3.5" />
+                              </button>
+                            </>
+                          )}
                           {isLast && (
                             <button
                               type="button"
