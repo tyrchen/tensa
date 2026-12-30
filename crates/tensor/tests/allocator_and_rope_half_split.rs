@@ -111,15 +111,12 @@ fn test_should_match_half_split_rope_reference_on_metal() -> Result<()> {
     check_rope_half_split_backend(&dev)
 }
 
-#[cfg(target_os = "macos")]
-#[test]
-fn test_should_use_4gib_default_and_dynamic_cap_on_metal() -> Result<()> {
-    let dev = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
+fn check_allocator_cap_backend<B: tensa_tensor::PrimBackend>(
+    dev: &Device<B>,
+    kind: DeviceKind,
+) -> Result<()> {
     if std::env::var(MAX_CACHE_MB_ENV).is_err() {
-        assert_eq!(
-            dev.max_cached_bytes(),
-            default_max_cached_bytes(DeviceKind::Metal)
-        );
+        assert_eq!(dev.max_cached_bytes(), default_max_cached_bytes(kind));
     }
     // Simulate variable-length sequence buffer churn across 6 distinct buckets.
     let sizes = [
@@ -179,4 +176,17 @@ fn test_should_use_4gib_default_and_dynamic_cap_on_metal() -> Result<()> {
     assert_eq!(final_stats.cached_bytes, 0);
     assert_eq!(final_stats.live_bytes, 0);
     Ok(())
+}
+
+#[test]
+fn test_should_use_default_and_dynamic_cap_on_cpu() -> Result<()> {
+    let dev = Device::new(Arc::new(CpuContext::new()))?;
+    check_allocator_cap_backend(&dev, DeviceKind::Cpu)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_should_use_4gib_default_and_dynamic_cap_on_metal() -> Result<()> {
+    let dev = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
+    check_allocator_cap_backend(&dev, DeviceKind::Metal)
 }
