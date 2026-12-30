@@ -120,17 +120,17 @@ winnow = "1.0.4"
 # tensa foundation crates
 tensa = { version = "0.20", path = "crates/tensa" }
 tensa-audio-train = { version = "0.20", path = "crates/audio-train" }
-tensa-lm-train = { version = "0.20", path = "crates/lm-train" }
+tensa-lm-train = { version = "0.21", path = "crates/lm-train" }
 tensa-ops = { version = "0.20", path = "crates/ops" }
 tensa-conformance = { path = "crates/conformance" }
-tensa-core = { version = "0.20", path = "crates/core" }
-tensa-hub = { version = "0.20", path = "crates/hub" }
+tensa-core = { version = "0.21", path = "crates/core" }
+tensa-hub = { version = "0.21", path = "crates/hub" }
 tensa-cpu = { version = "0.20", path = "crates/cpu" }
 tensa-cuda = { version = "0.20", path = "crates/cuda" }
 tensa-metal = { version = "0.20", path = "crates/metal" }
 tensa-metal-build = { version = "0.20", path = "crates/metal-build" }
 tensa-guidance = { version = "0.20", path = "crates/guidance" }
-tensa-runtime = { version = "0.20", path = "crates/runtime" }
+tensa-runtime = { version = "0.21", path = "crates/runtime" }
 tensa-autograd = { version = "0.20", path = "crates/autograd" }
 tensa-data = { version = "0.20", path = "crates/data" }
 tensa-dist = { version = "0.20", path = "crates/dist" }
