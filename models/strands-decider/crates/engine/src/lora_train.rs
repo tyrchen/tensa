@@ -1877,7 +1877,9 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         ) -> Result<&'a B::Buffer> {
             match lw {
                 crate::model::LinearWeight::Bf16(buf) => Ok(buf),
-                crate::model::LinearWeight::Quant(_) | crate::model::LinearWeight::Mixed(_) => {
+                crate::model::LinearWeight::Quant(_)
+                | crate::model::LinearWeight::Mixed(_)
+                | crate::model::LinearWeight::Marlin(_) => {
                     Err(StrandsDeciderError::Config(format!(
                         "cannot merge LoRA in-place into quantized base weight '{name}'; load \
                          model with BaseQuantMode::Bf16 to merge"
@@ -4430,12 +4432,12 @@ fn expect_bf16_weight<'a, B: Backend>(
 ) -> Result<&'a B::Buffer> {
     match lw {
         crate::model::LinearWeight::Bf16(buf) => Ok(buf),
-        crate::model::LinearWeight::Quant(_) | crate::model::LinearWeight::Mixed(_) => {
-            Err(StrandsDeciderError::Config(format!(
-                "cannot merge LoRA in-place into quantized base weight '{name}'; load model with \
-                 BaseQuantMode::Bf16 to merge"
-            )))
-        }
+        crate::model::LinearWeight::Quant(_)
+        | crate::model::LinearWeight::Mixed(_)
+        | crate::model::LinearWeight::Marlin(_) => Err(StrandsDeciderError::Config(format!(
+            "cannot merge LoRA in-place into quantized base weight '{name}'; load model with \
+             BaseQuantMode::Bf16 to merge"
+        ))),
     }
 }
 
