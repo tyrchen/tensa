@@ -1981,28 +1981,41 @@ __device__ __forceinline__ void mamba2_ssm_step_i8_core(
             bf16_to_f32(cv2.y & 0xFFFFu), bf16_to_f32(cv2.y >> 16)
         );
         uint* st_u32 = reinterpret_cast<uint*>(st0);
-        for (uint r = 0u; r < p_cnt; ++r) {
-            uint packed = st_u32[r * 32u + lane];
-            signed char q0 = static_cast<signed char>(packed & 0xFFu);
-            signed char q1 = static_cast<signed char>((packed >> 8) & 0xFFu);
-            signed char q2 = static_cast<signed char>((packed >> 16) & 0xFFu);
-            signed char q3 = static_cast<signed char>((packed >> 24) & 0xFFu);
-            float sc = sc_old[r];
-            float v0 = fmaf(static_cast<float>(q0) * sc, da, dtx[r] * b4.x);
-            float v1 = fmaf(static_cast<float>(q1) * sc, da, dtx[r] * b4.y);
-            float v2 = fmaf(static_cast<float>(q2) * sc, da, dtx[r] * b4.z);
-            float v3 = fmaf(static_cast<float>(q3) * sc, da, dtx[r] * b4.w);
-            float acc = fmaf(v0, c4.x, fmaf(v1, c4.y, fmaf(v2, c4.z, v3 * c4.w)));
-            float local_max = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
-            float y = simd_sum(acc);
-            float amax = simd_max_f32(local_max);
-            float new_scale = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
-            float inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-            uint n0 = static_cast<uint>(static_cast<uchar>(mamba2_quant_i8_elem(v0, inv_scale)));
-            uint n1 = static_cast<uint>(static_cast<uchar>(mamba2_quant_i8_elem(v1, inv_scale)));
-            uint n2 = static_cast<uint>(static_cast<uchar>(mamba2_quant_i8_elem(v2, inv_scale)));
-            uint n3 = static_cast<uint>(static_cast<uchar>(mamba2_quant_i8_elem(v3, inv_scale)));
-            st_u32[r * 32u + lane] = n0 | (n1 << 8) | (n2 << 16) | (n3 << 24);
+        // Issue all 4 row loads upfront so HBM latency overlaps across rows.
+        uint packed_rows[4];
+#pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            packed_rows[r] = (r < p_cnt) ? st_u32[r * 32u + lane] : 0u;
+        }
+        const float inv127 = 1.0f / 127.0f;
+#pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            if (r >= p_cnt) break;
+            const uint packed = packed_rows[r];
+            const signed char q0 = static_cast<signed char>(packed & 0xFFu);
+            const signed char q1 = static_cast<signed char>((packed >> 8) & 0xFFu);
+            const signed char q2 = static_cast<signed char>((packed >> 16) & 0xFFu);
+            const signed char q3 = static_cast<signed char>((packed >> 24) & 0xFFu);
+            const float sc_da = sc_old[r] * da;
+            const float dtx_r = dtx[r];
+            const float v0 = fmaf(static_cast<float>(q0), sc_da, dtx_r * b4.x);
+            const float v1 = fmaf(static_cast<float>(q1), sc_da, dtx_r * b4.y);
+            const float v2 = fmaf(static_cast<float>(q2), sc_da, dtx_r * b4.z);
+            const float v3 = fmaf(static_cast<float>(q3), sc_da, dtx_r * b4.w);
+            const float acc = fmaf(v0, c4.x, fmaf(v1, c4.y, fmaf(v2, c4.z, v3 * c4.w)));
+            const float local_max = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+            const float y = simd_sum(acc);
+            const float amax = simd_max_f32(local_max);
+            const float new_scale = amax * inv127;
+            const float inv_scale = (amax > 0.0f) ? __fdividef(127.0f, amax) : 0.0f;
+            const int i0 = max(-127, min(127, __float2int_rn(v0 * inv_scale)));
+            const int i1 = max(-127, min(127, __float2int_rn(v1 * inv_scale)));
+            const int i2 = max(-127, min(127, __float2int_rn(v2 * inv_scale)));
+            const int i3 = max(-127, min(127, __float2int_rn(v3 * inv_scale)));
+            st_u32[r * 32u + lane] = (static_cast<uint>(i0) & 0xFFu)
+                | ((static_cast<uint>(i1) & 0xFFu) << 8)
+                | ((static_cast<uint>(i2) & 0xFFu) << 16)
+                | ((static_cast<uint>(i3) & 0xFFu) << 24);
             if (lane == 0u) {
                 SsmScales[static_cast<ulong>(h) * p.d_head + p0 + r] = new_scale;
                 YOut[x_base + r] = fmaf(d_val, x[r], y);

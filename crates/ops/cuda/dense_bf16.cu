@@ -5787,23 +5787,95 @@ __device__ __forceinline__ void gemv_b1_impl(
 
     float acc0 = 0.0f;
     float acc1 = 0.0f;
+    const bool x_vec = ((reinterpret_cast<size_t>(X) & 3u) == 0u);
     for (uint kt = warp_id; kt < num_kt; kt += 8u) {
         const ulong tile_idx = static_cast<ulong>(nt) * num_kt + kt;
         const uint4 sb = __ldg(SbMarlin + tile_idx * 8ull + gid);
         const uint k_base = kt << 6;
         if constexpr (!IS_Q8) {
             const uint4 q = __ldg(WMarlin + tile_idx * 32ull + lane);
-            acc0 += dot_q4_k32_vec(X, k_base, p.k_dim, tid4, q.x, sb.x);
-            acc0 += dot_q4_k32_vec(X, k_base + 32u, p.k_dim, tid4, q.y, sb.y);
-            acc1 += dot_q4_k32_vec(X, k_base, p.k_dim, tid4, q.z, sb.z);
-            acc1 += dot_q4_k32_vec(X, k_base + 32u, p.k_dim, tid4, q.w, sb.w);
+            if (x_vec && k_base + 64u <= p.k_dim) {
+                // Load X once per half-tile and reuse across both row 0 (`q.x/q.y`) and row 8 (`q.z/q.w`).
+                const uint* x2_0 = reinterpret_cast<const uint*>(X + k_base);
+                const uint* x2_1 = reinterpret_cast<const uint*>(X + k_base + 32u);
+                float d00 = 0.0f, d10 = 0.0f, xs0 = 0.0f;
+                float d01 = 0.0f, d11 = 0.0f, xs1 = 0.0f;
+#pragma unroll
+                for (uint sub = 0u; sub < 4u; ++sub) {
+                    const uint xv0 = __ldg(x2_0 + (sub << 2) + tid4);
+                    const float a0 = bf16_to_f32(static_cast<ushort>(xv0 & 0xFFFFu));
+                    const float a1 = bf16_to_f32(static_cast<ushort>(xv0 >> 16));
+                    xs0 += a0 + a1;
+                    const uint b0 = (q.x >> (sub << 3)) & 0xFFu;
+                    const uint b1 = (q.z >> (sub << 3)) & 0xFFu;
+                    d00 = fmaf(a0, static_cast<float>(b0 & 0xFu), fmaf(a1, static_cast<float>(b0 >> 4), d00));
+                    d10 = fmaf(a0, static_cast<float>(b1 & 0xFu), fmaf(a1, static_cast<float>(b1 >> 4), d10));
+
+                    const uint xv1 = __ldg(x2_1 + (sub << 2) + tid4);
+                    const float c0 = bf16_to_f32(static_cast<ushort>(xv1 & 0xFFFFu));
+                    const float c1 = bf16_to_f32(static_cast<ushort>(xv1 >> 16));
+                    xs1 += c0 + c1;
+                    const uint e0 = (q.y >> (sub << 3)) & 0xFFu;
+                    const uint e1 = (q.w >> (sub << 3)) & 0xFFu;
+                    d01 = fmaf(c0, static_cast<float>(e0 & 0xFu), fmaf(c1, static_cast<float>(e0 >> 4), d01));
+                    d11 = fmaf(c0, static_cast<float>(e1 & 0xFu), fmaf(c1, static_cast<float>(e1 >> 4), d11));
+                }
+                acc0 = fmaf(d00, bf16_to_f32(static_cast<ushort>(sb.x & 0xFFFFu)),
+                       fmaf(xs0, bf16_to_f32(static_cast<ushort>(sb.x >> 16)), acc0));
+                acc0 = fmaf(d01, bf16_to_f32(static_cast<ushort>(sb.y & 0xFFFFu)),
+                       fmaf(xs1, bf16_to_f32(static_cast<ushort>(sb.y >> 16)), acc0));
+                acc1 = fmaf(d10, bf16_to_f32(static_cast<ushort>(sb.z & 0xFFFFu)),
+                       fmaf(xs0, bf16_to_f32(static_cast<ushort>(sb.z >> 16)), acc1));
+                acc1 = fmaf(d11, bf16_to_f32(static_cast<ushort>(sb.w & 0xFFFFu)),
+                       fmaf(xs1, bf16_to_f32(static_cast<ushort>(sb.w >> 16)), acc1));
+            } else {
+                acc0 += dot_q4_k32_vec(X, k_base, p.k_dim, tid4, q.x, sb.x);
+                acc0 += dot_q4_k32_vec(X, k_base + 32u, p.k_dim, tid4, q.y, sb.y);
+                acc1 += dot_q4_k32_vec(X, k_base, p.k_dim, tid4, q.z, sb.z);
+                acc1 += dot_q4_k32_vec(X, k_base + 32u, p.k_dim, tid4, q.w, sb.w);
+            }
         } else {
             const uint4 q0 = __ldg(WMarlin + (tile_idx * 2ull) * 32ull + lane);
             const uint4 q1 = __ldg(WMarlin + (tile_idx * 2ull + 1ull) * 32ull + lane);
-            acc0 += dot_q8_k32_vec(X, k_base, p.k_dim, tid4, q0.x, q0.y, sb.x);
-            acc0 += dot_q8_k32_vec(X, k_base + 32u, p.k_dim, tid4, q1.x, q1.y, sb.y);
-            acc1 += dot_q8_k32_vec(X, k_base, p.k_dim, tid4, q0.z, q0.w, sb.z);
-            acc1 += dot_q8_k32_vec(X, k_base + 32u, p.k_dim, tid4, q1.z, q1.w, sb.w);
+            if (x_vec && k_base + 64u <= p.k_dim) {
+                const uint* x2_0 = reinterpret_cast<const uint*>(X + k_base);
+                const uint* x2_1 = reinterpret_cast<const uint*>(X + k_base + 32u);
+                const uint p00[4] = { q0.x & 0xFFFFu, q0.x >> 16, q0.y & 0xFFFFu, q0.y >> 16 };
+                const uint p10[4] = { q0.z & 0xFFFFu, q0.z >> 16, q0.w & 0xFFFFu, q0.w >> 16 };
+                const uint p01[4] = { q1.x & 0xFFFFu, q1.x >> 16, q1.y & 0xFFFFu, q1.y >> 16 };
+                const uint p11[4] = { q1.z & 0xFFFFu, q1.z >> 16, q1.w & 0xFFFFu, q1.w >> 16 };
+                float d00 = 0.0f, d10 = 0.0f, xs0 = 0.0f;
+                float d01 = 0.0f, d11 = 0.0f, xs1 = 0.0f;
+#pragma unroll
+                for (uint sub = 0u; sub < 4u; ++sub) {
+                    const uint xv0 = __ldg(x2_0 + (sub << 2) + tid4);
+                    const float a0 = bf16_to_f32(static_cast<ushort>(xv0 & 0xFFFFu));
+                    const float a1 = bf16_to_f32(static_cast<ushort>(xv0 >> 16));
+                    xs0 += a0 + a1;
+                    d00 = fmaf(a0, static_cast<float>(p00[sub] & 0xFFu), fmaf(a1, static_cast<float>(p00[sub] >> 8), d00));
+                    d10 = fmaf(a0, static_cast<float>(p10[sub] & 0xFFu), fmaf(a1, static_cast<float>(p10[sub] >> 8), d10));
+
+                    const uint xv1 = __ldg(x2_1 + (sub << 2) + tid4);
+                    const float c0 = bf16_to_f32(static_cast<ushort>(xv1 & 0xFFFFu));
+                    const float c1 = bf16_to_f32(static_cast<ushort>(xv1 >> 16));
+                    xs1 += c0 + c1;
+                    d01 = fmaf(c0, static_cast<float>(p01[sub] & 0xFFu), fmaf(c1, static_cast<float>(p01[sub] >> 8), d01));
+                    d11 = fmaf(c0, static_cast<float>(p11[sub] & 0xFFu), fmaf(c1, static_cast<float>(p11[sub] >> 8), d11));
+                }
+                acc0 = fmaf(d00, bf16_to_f32(static_cast<ushort>(sb.x & 0xFFFFu)),
+                       fmaf(xs0, bf16_to_f32(static_cast<ushort>(sb.x >> 16)), acc0));
+                acc0 = fmaf(d01, bf16_to_f32(static_cast<ushort>(sb.y & 0xFFFFu)),
+                       fmaf(xs1, bf16_to_f32(static_cast<ushort>(sb.y >> 16)), acc0));
+                acc1 = fmaf(d10, bf16_to_f32(static_cast<ushort>(sb.z & 0xFFFFu)),
+                       fmaf(xs0, bf16_to_f32(static_cast<ushort>(sb.z >> 16)), acc1));
+                acc1 = fmaf(d11, bf16_to_f32(static_cast<ushort>(sb.w & 0xFFFFu)),
+                       fmaf(xs1, bf16_to_f32(static_cast<ushort>(sb.w >> 16)), acc1));
+            } else {
+                acc0 += dot_q8_k32_vec(X, k_base, p.k_dim, tid4, q0.x, q0.y, sb.x);
+                acc0 += dot_q8_k32_vec(X, k_base + 32u, p.k_dim, tid4, q1.x, q1.y, sb.y);
+                acc1 += dot_q8_k32_vec(X, k_base, p.k_dim, tid4, q0.z, q0.w, sb.z);
+                acc1 += dot_q8_k32_vec(X, k_base + 32u, p.k_dim, tid4, q1.z, q1.w, sb.w);
+            }
         }
     }
 
@@ -5855,28 +5927,7 @@ __device__ __forceinline__ void gemm_tc_impl(
     const uint wn = warp_id % WARPS_N;
     const uint wk = warp_id / WARPS_N;
 
-    __shared__ uint4 sA[2][2][BM * 4u];
     const bool x_vec = ((p.k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(X) & 15u) == 0u);
-
-    auto load_a = [&](uint kt, uint st) {
-        const uint k0 = kt << 6;
-        for (uint e = tid; e < BM * 8u; e += 128u) {
-            const uint ar = e >> 3;
-            const uint ac8 = e & 7u;
-            const uint a_kh = ac8 >> 2;
-            const uint a_c4 = ac8 & 3u;
-            const uint a_off = ac8 << 3;
-            const uint gr = row0 + ar;
-            const bool r_ok = (gr < p.m_dim);
-            const bf16_t* x_row = X + static_cast<ulong>(r_ok ? gr : 0u) * p.k_dim;
-            const uint sw = tensa_swizzle_c4(ar, a_c4);
-            if (x_vec) {
-                tensa_cp_async_16_z(sA[st][a_kh] + sw, x_row + ((k0 + a_off < p.k_dim) ? (k0 + a_off) : 0u), r_ok && (k0 + a_off < p.k_dim));
-            } else {
-                tensa_bf16_detail::load_bf16_row_scalar_to_u4(sA[st][a_kh] + sw, x_row, k0 + a_off, p.k_dim, r_ok);
-            }
-        }
-    };
 
     float c[N_TILES_PER_WARP][MI][2][4];
 #pragma unroll
@@ -5895,35 +5946,93 @@ __device__ __forceinline__ void gemm_tc_impl(
     const uint num_nt = p.n_pad >> 4;
 
     if constexpr (WARPS_K == 1u) {
+        __shared__ uint4 sA[2][2][BM * 4u];
+        auto load_a = [&](uint kt, uint st) {
+            const uint k0 = kt << 6;
+            for (uint e = tid; e < BM * 8u; e += 128u) {
+                const uint ar = e >> 3;
+                const uint ac8 = e & 7u;
+                const uint a_kh = ac8 >> 2;
+                const uint a_c4 = ac8 & 3u;
+                const uint a_off = ac8 << 3;
+                const uint gr = row0 + ar;
+                const bool r_ok = (gr < p.m_dim);
+                const bf16_t* x_row = X + static_cast<ulong>(r_ok ? gr : 0u) * p.k_dim;
+                const uint sw = tensa_swizzle_c4(ar, a_c4);
+                if (x_vec) {
+                    tensa_cp_async_16_z(sA[st][a_kh] + sw, x_row + ((k0 + a_off < p.k_dim) ? (k0 + a_off) : 0u), r_ok && (k0 + a_off < p.k_dim));
+                } else {
+                    tensa_bf16_detail::load_bf16_row_scalar_to_u4(sA[st][a_kh] + sw, x_row, k0 + a_off, p.k_dim, r_ok);
+                }
+            }
+        };
         load_a(0u, 0u);
         tensa_cp_async_commit();
+        // Prefetch tile 0 weights into registers while sA[0] is in flight.
+        uint4 cur_sb[N_TILES_PER_WARP];
+        uint4 cur_q0[N_TILES_PER_WARP];
+        uint4 cur_q1[N_TILES_PER_WARP];
+#pragma unroll
+        for (uint nt_i = 0u; nt_i < N_TILES_PER_WARP; ++nt_i) {
+            const uint nt = nt_base + nt_i;
+            if (nt < num_nt) {
+                const ulong tile_idx = static_cast<ulong>(nt) * num_kt;
+                cur_sb[nt_i] = __ldg(SbMarlin + tile_idx * 8ull + gid);
+                if constexpr (!IS_Q8) {
+                    cur_q0[nt_i] = __ldg(WMarlin + tile_idx * 32ull + lane);
+                } else {
+                    cur_q0[nt_i] = __ldg(WMarlin + (tile_idx * 2ull) * 32ull + lane);
+                    cur_q1[nt_i] = __ldg(WMarlin + (tile_idx * 2ull + 1ull) * 32ull + lane);
+                }
+            }
+        }
         tensa_cp_async_wait<0>();
         __syncthreads();
 
         uint cur = 0u;
         for (uint kt = 0u; kt < num_kt; ++kt) {
             const uint nxt = cur ^ 1u;
+            uint4 nxt_sb[N_TILES_PER_WARP];
+            uint4 nxt_q0[N_TILES_PER_WARP];
+            uint4 nxt_q1[N_TILES_PER_WARP];
             if (kt + 1u < num_kt) {
                 load_a(kt + 1u, nxt);
                 tensa_cp_async_commit();
+#pragma unroll
+                for (uint nt_i = 0u; nt_i < N_TILES_PER_WARP; ++nt_i) {
+                    const uint nt = nt_base + nt_i;
+                    if (nt < num_nt) {
+                        const ulong tile_idx = static_cast<ulong>(nt) * num_kt + (kt + 1u);
+                        nxt_sb[nt_i] = __ldg(SbMarlin + tile_idx * 8ull + gid);
+                        if constexpr (!IS_Q8) {
+                            nxt_q0[nt_i] = __ldg(WMarlin + tile_idx * 32ull + lane);
+                        } else {
+                            nxt_q0[nt_i] = __ldg(WMarlin + (tile_idx * 2ull) * 32ull + lane);
+                            nxt_q1[nt_i] = __ldg(WMarlin + (tile_idx * 2ull + 1ull) * 32ull + lane);
+                        }
+                    }
+                }
             }
 #pragma unroll
             for (uint nt_i = 0u; nt_i < N_TILES_PER_WARP; ++nt_i) {
                 const uint nt = nt_base + nt_i;
                 if (nt < num_nt) {
-                    const ulong tile_idx = static_cast<ulong>(nt) * num_kt + kt;
-                    const uint4 sb = __ldg(SbMarlin + tile_idx * 8ull + gid);
                     if constexpr (!IS_Q8) {
-                        const uint4 q = __ldg(WMarlin + tile_idx * 32ull + lane);
-                        mma_q4_k64_n16<MI>(sA[cur][0], sA[cur][1], q, sb, 0u, lane, c[nt_i]);
+                        mma_q4_k64_n16<MI>(sA[cur][0], sA[cur][1], cur_q0[nt_i], cur_sb[nt_i], 0u, lane, c[nt_i]);
                     } else {
-                        const uint4 q0 = __ldg(WMarlin + (tile_idx * 2ull) * 32ull + lane);
-                        const uint4 q1 = __ldg(WMarlin + (tile_idx * 2ull + 1ull) * 32ull + lane);
-                        mma_q8_k64_n16<MI>(sA[cur][0], sA[cur][1], q0, q1, sb, 0u, lane, c[nt_i]);
+                        mma_q8_k64_n16<MI>(sA[cur][0], sA[cur][1], cur_q0[nt_i], cur_q1[nt_i], cur_sb[nt_i], 0u, lane, c[nt_i]);
                     }
                 }
             }
             if (kt + 1u < num_kt) {
+#pragma unroll
+                for (uint nt_i = 0u; nt_i < N_TILES_PER_WARP; ++nt_i) {
+                    cur_sb[nt_i] = nxt_sb[nt_i];
+                    cur_q0[nt_i] = nxt_q0[nt_i];
+                    if constexpr (IS_Q8) {
+                        cur_q1[nt_i] = nxt_q1[nt_i];
+                    }
+                }
                 tensa_cp_async_wait<0>();
                 __syncthreads();
             }
@@ -5953,31 +6062,92 @@ __device__ __forceinline__ void gemm_tc_impl(
             }
         }
     } else {
-        load_a(0u, 0u);
+        // WARPS_K == 2: both K-warps (wk=0 and wk=1) execute simultaneously on kt and kt+1,
+        // eliminating 50% idle warp waste and halving __syncthreads() barriers.
+        __shared__ uint4 sA2[2][2][2][BM * 4u];
+        auto load_a_pair = [&](uint kt_pair, uint st) {
+#pragma unroll
+            for (uint sub_k = 0u; sub_k < 2u; ++sub_k) {
+                const uint kt = kt_pair + sub_k;
+                if (kt < num_kt) {
+                    const uint k0 = kt << 6;
+                    for (uint e = tid; e < BM * 8u; e += 128u) {
+                        const uint ar = e >> 3;
+                        const uint ac8 = e & 7u;
+                        const uint a_kh = ac8 >> 2;
+                        const uint a_c4 = ac8 & 3u;
+                        const uint a_off = ac8 << 3;
+                        const uint gr = row0 + ar;
+                        const bool r_ok = (gr < p.m_dim);
+                        const bf16_t* x_row = X + static_cast<ulong>(r_ok ? gr : 0u) * p.k_dim;
+                        const uint sw = tensa_swizzle_c4(ar, a_c4);
+                        if (x_vec) {
+                            tensa_cp_async_16_z(
+                                sA2[st][sub_k][a_kh] + sw,
+                                x_row + ((k0 + a_off < p.k_dim) ? (k0 + a_off) : 0u),
+                                r_ok && (k0 + a_off < p.k_dim)
+                            );
+                        } else {
+                            tensa_bf16_detail::load_bf16_row_scalar_to_u4(
+                                sA2[st][sub_k][a_kh] + sw, x_row, k0 + a_off, p.k_dim, r_ok
+                            );
+                        }
+                    }
+                }
+            }
+        };
+
+        load_a_pair(0u, 0u);
         tensa_cp_async_commit();
+        uint4 cur_sb = make_uint4(0u, 0u, 0u, 0u);
+        uint4 cur_q0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 cur_q1 = make_uint4(0u, 0u, 0u, 0u);
+        if (wk < num_kt && nt_base < num_nt) {
+            const ulong tile_idx = static_cast<ulong>(nt_base) * num_kt + wk;
+            cur_sb = __ldg(SbMarlin + tile_idx * 8ull + gid);
+            if constexpr (!IS_Q8) {
+                cur_q0 = __ldg(WMarlin + tile_idx * 32ull + lane);
+            } else {
+                cur_q0 = __ldg(WMarlin + (tile_idx * 2ull) * 32ull + lane);
+                cur_q1 = __ldg(WMarlin + (tile_idx * 2ull + 1ull) * 32ull + lane);
+            }
+        }
         tensa_cp_async_wait<0>();
         __syncthreads();
 
         uint cur = 0u;
-        for (uint kt = 0u; kt < num_kt; ++kt) {
+        for (uint kt_pair = 0u; kt_pair < num_kt; kt_pair += 2u) {
             const uint nxt = cur ^ 1u;
-            if (kt + 1u < num_kt) {
-                load_a(kt + 1u, nxt);
+            const uint nxt_pair = kt_pair + 2u;
+            uint4 nxt_sb = make_uint4(0u, 0u, 0u, 0u);
+            uint4 nxt_q0 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 nxt_q1 = make_uint4(0u, 0u, 0u, 0u);
+            if (nxt_pair < num_kt) {
+                load_a_pair(nxt_pair, nxt);
                 tensa_cp_async_commit();
-            }
-            if ((kt & 1u) == wk && nt_base < num_nt) {
-                const ulong tile_idx = static_cast<ulong>(nt_base) * num_kt + kt;
-                const uint4 sb = __ldg(SbMarlin + tile_idx * 8ull + gid);
-                if constexpr (!IS_Q8) {
-                    const uint4 q = __ldg(WMarlin + tile_idx * 32ull + lane);
-                    mma_q4_k64_n16<1u>(sA[cur][0], sA[cur][1], q, sb, 0u, lane, c[0]);
-                } else {
-                    const uint4 q0 = __ldg(WMarlin + (tile_idx * 2ull) * 32ull + lane);
-                    const uint4 q1 = __ldg(WMarlin + (tile_idx * 2ull + 1ull) * 32ull + lane);
-                    mma_q8_k64_n16<1u>(sA[cur][0], sA[cur][1], q0, q1, sb, 0u, lane, c[0]);
+                const uint kt_n = nxt_pair + wk;
+                if (kt_n < num_kt && nt_base < num_nt) {
+                    const ulong tile_idx = static_cast<ulong>(nt_base) * num_kt + kt_n;
+                    nxt_sb = __ldg(SbMarlin + tile_idx * 8ull + gid);
+                    if constexpr (!IS_Q8) {
+                        nxt_q0 = __ldg(WMarlin + tile_idx * 32ull + lane);
+                    } else {
+                        nxt_q0 = __ldg(WMarlin + (tile_idx * 2ull) * 32ull + lane);
+                        nxt_q1 = __ldg(WMarlin + (tile_idx * 2ull + 1ull) * 32ull + lane);
+                    }
                 }
             }
-            if (kt + 1u < num_kt) {
+            if (kt_pair + wk < num_kt && nt_base < num_nt) {
+                if constexpr (!IS_Q8) {
+                    mma_q4_k64_n16<1u>(sA2[cur][wk][0], sA2[cur][wk][1], cur_q0, cur_sb, 0u, lane, c[0]);
+                } else {
+                    mma_q8_k64_n16<1u>(sA2[cur][wk][0], sA2[cur][wk][1], cur_q0, cur_q1, cur_sb, 0u, lane, c[0]);
+                }
+            }
+            if (nxt_pair < num_kt) {
+                cur_sb = nxt_sb;
+                cur_q0 = nxt_q0;
+                cur_q1 = nxt_q1;
                 tensa_cp_async_wait<0>();
                 __syncthreads();
             }

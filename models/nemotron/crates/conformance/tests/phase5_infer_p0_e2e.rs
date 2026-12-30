@@ -517,10 +517,23 @@ fn e2e_ssm_state_precision_fp32_fp16_int8_16step_parity_and_memory() {
             .expect("prefill");
         assert!(prefill_logits.iter().all(|v| v.is_finite()));
         let cos0 = cosine(&prefill_logits, &ref_logits_seq[0]);
-        assert!(
-            cos0 >= min_oracle_cos,
-            "prefill cos={cos0} < {min_oracle_cos} for {prec:?}"
-        );
+        if cos0 < min_oracle_cos {
+            let mut seq_c = engine
+                .new_cache_with_ssm_precision(128, NemotronKvPrecision::Bf16, prec)
+                .expect("seq cache");
+            let mut seq_last = Vec::new();
+            for &tok in &prompt {
+                seq_last = engine
+                    .forward_last_logits_f32(&[tok], &mut seq_c)
+                    .expect("seq step");
+            }
+            let cos_seq_oracle = cosine(&seq_last, &ref_logits_seq[0]);
+            let cos_prefill_seq = cosine(&prefill_logits, &seq_last);
+            panic!(
+                "prefill cos={cos0} < {min_oracle_cos} for {prec:?} \
+                 (seq_vs_oracle={cos_seq_oracle}, prefill_vs_seq={cos_prefill_seq})"
+            );
+        }
         if prec == SsmStatePrecision::Fp32 {
             gpu_fp32_seq.push(prefill_logits);
         } else {
