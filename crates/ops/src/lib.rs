@@ -35,6 +35,8 @@ mod cpu_optim_fused;
 #[cfg(feature = "cpu")]
 mod cpu_qat;
 #[cfg(feature = "cpu")]
+mod cpu_seq_block;
+#[cfg(feature = "cpu")]
 mod cpu_seq_loss;
 #[cfg(feature = "cuda")]
 pub mod cuda;
@@ -58,6 +60,7 @@ mod nvfp_moe_grouped;
 pub mod optim_fused;
 pub mod qat;
 pub mod quant_ops;
+pub mod seq_block;
 pub mod seq_loss;
 pub mod train;
 pub mod vision;
@@ -163,6 +166,10 @@ pub use qat::{
     Vq4dQatParams, qat_clip_mask_words, validate_group_qat_spec, validate_vq4d_qat_params,
 };
 pub use quant_ops::{LM_HEAD_ARGMAX_MAX_TGS, SharedQuantOps};
+pub use seq_block::{
+    BiasNormParams, DepthwiseConv1dParams, REL_POS_SDPA_MAX_HEAD_DIM, REL_POS_SDPA_MAX_POS_DIM,
+    RelPosSdpaParams, SEQ_DWCONV_MAX_KERNEL, SharedSeqBlockOps, SwooshMode, SwooshParams,
+};
 pub use seq_loss::{
     CTC_MAX_TARGET_LEN, CtcLossParams, SharedSeqLossOps, TDT_MAX_DURATIONS, TdtLossParams,
 };
@@ -282,6 +289,22 @@ pub trait TrainBackend: tensa_core::Backend {
     /// Propagates shader library compilation or kernel lookup errors.
     fn load_seq_loss_ops(self: &std::sync::Arc<Self>)
     -> tensa_core::Result<SharedSeqLossOps<Self>>;
+
+    /// Loads [`SharedSeqBlockOps`] (fused Conformer/Zipformer/Zapformer Depthwise Conv1d,
+    /// `SwooshR/L/Swash`, `BiasNorm`, and $O(T)$-memory Relative-Position FlashAttention kernels)
+    /// bound to this device.
+    ///
+    /// # Errors
+    ///
+    /// Propagates shader library compilation or kernel lookup errors.
+    fn load_seq_block_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<SharedSeqBlockOps<Self>> {
+        Err(tensa_core::BackendError::Pipeline {
+            name: "seq_block_ops".into(),
+            reason: "seq_block_ops not implemented for this backend".into(),
+        })
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -359,6 +382,13 @@ impl TrainBackend for tensa_metal::MetalContext {
         let lib = metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
         SharedSeqLossOps::from_library(lib.library())
     }
+
+    fn load_seq_block_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<SharedSeqBlockOps<Self>> {
+        let lib = metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedSeqBlockOps::from_library(lib.library())
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -435,5 +465,12 @@ impl TrainBackend for tensa_cuda::CudaContext {
     ) -> tensa_core::Result<SharedSeqLossOps<Self>> {
         let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
         SharedSeqLossOps::from_library(lib.library())
+    }
+
+    fn load_seq_block_ops(
+        self: &std::sync::Arc<Self>,
+    ) -> tensa_core::Result<SharedSeqBlockOps<Self>> {
+        let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedSeqBlockOps::from_library(lib.library())
     }
 }

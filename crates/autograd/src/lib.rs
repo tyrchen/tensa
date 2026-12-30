@@ -15,10 +15,12 @@ pub mod error;
 pub mod families;
 pub mod fp8;
 pub mod fused_blocks;
+pub mod linear_tdt;
 pub mod moe;
 pub mod norm_seq;
 pub mod pool_grid;
 pub mod qat;
+pub mod seq_block;
 pub mod seq_loss;
 pub mod variable;
 pub mod vq4d_qat;
@@ -52,6 +54,7 @@ pub use families::{
 };
 pub use fp8::{Fp8LinearConfig, Fp8LinearState, Fp8ScaleSnapshot, LinearFp8Fn, linear_fp8};
 pub use fused_blocks::{gelu_mlp_bias, mha_qkv_sdpa, swiglu_mlp};
+pub use linear_tdt::{FusedLinearTdtLossFn, linear_tdt_loss};
 pub use moe::{GroupedMoeOutput, MoeActivation, grouped_moe_ffn};
 pub use norm_seq::{
     MoeOutput, batch_norm, dora_linear, group_norm, gru_forward, layer_norm, lstm_forward,
@@ -59,12 +62,18 @@ pub use norm_seq::{
     spectral_norm, stft_diff, swiglu, weight_norm,
 };
 pub use qat::{FusedGroupQatSteFn, fake_quantize_group_ste, fake_quantize_ste};
+pub use seq_block::{
+    FusedBiasNormFn, FusedDepthwiseConv1dFn, FusedRelPosSdpaFn, FusedSwooshFn, RelPosSdpaConfig,
+    bias_norm, depthwise_conv1d_btc, rel_pos_sdpa, swash, swoosh_l, swoosh_r,
+};
 pub use seq_loss::{
     CtcLossConfig, FusedCtcLossFn, FusedTdtLossFn, SeqLossReduction, TdtLossConfig, ctc_loss,
     tdt_loss,
 };
 pub use tensa_ops::{
-    CtcLossParams, QatScheme, SharedSeqLossOps, TdtLossParams, TrainBackend, Vq4dQatParams,
+    BiasNormParams, CtcLossParams, DepthwiseConv1dParams, QatScheme, RelPosSdpaParams,
+    SharedSeqBlockOps, SharedSeqLossOps, SwooshMode, SwooshParams, TdtLossParams, TrainBackend,
+    Vq4dQatParams,
 };
 pub use variable::{GradHook, GradNode, VarId, Variable, grad, unbroadcast_var};
 pub use vq4d_qat::{FusedVq4dQatFn, Vq4dQatConfig, fake_quantize_vq4d_ste};

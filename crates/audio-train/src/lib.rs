@@ -17,6 +17,7 @@
 //! - [`GpuParam`] & [`DeviceAdamWWorkspace`]: GPU parameter and zero-sync AdamW wrappers
 #![forbid(unsafe_code)]
 
+pub mod augment;
 pub mod autograd_loss;
 pub mod cfm;
 pub mod data;
@@ -30,6 +31,10 @@ pub mod verify;
 pub mod vocos24k;
 pub mod wespeaker;
 
+pub use augment::{
+    KALDI_FBANK_FLOOR, RealMicAugConfig, SpecAugmentConfig, real_mic_augment_fbank,
+    spec_augment_fbank,
+};
 pub use autograd_loss::{
     AutogradSpecMelConfig, AutogradSpecMelLoss, DiscGenBridgeFn, delta_std_loss,
     make_unnormalized_mel_fb, masked_bce_logits, masked_l1, masked_mse,
@@ -55,10 +60,15 @@ pub use spectral::{
     MultiResSpecConfig, N_MEL, SR, SpecLossWorkspace, StftResConfig, hann_window, make_mel_fb,
 };
 pub use tensa_autograd::{
-    CtcLossConfig, FusedCtcLossFn, FusedTdtLossFn, FusedVq4dQatFn, SeqLossReduction, TdtLossConfig,
-    Vq4dQatConfig, ctc_loss, fake_quantize_vq4d_ste, tdt_loss,
+    CtcLossConfig, FusedBiasNormFn, FusedCtcLossFn, FusedDepthwiseConv1dFn, FusedLinearTdtLossFn,
+    FusedRelPosSdpaFn, FusedSwooshFn, FusedTdtLossFn, FusedVq4dQatFn, RelPosSdpaConfig,
+    SeqLossReduction, TdtLossConfig, Vq4dQatConfig, bias_norm, ctc_loss, depthwise_conv1d_btc,
+    fake_quantize_vq4d_ste, linear_tdt_loss, rel_pos_sdpa, swash, swoosh_l, swoosh_r, tdt_loss,
 };
-pub use tensa_ops::{CtcLossParams, SharedSeqLossOps, TdtLossParams, Vq4dQatParams};
+pub use tensa_ops::{
+    BiasNormParams, CtcLossParams, DepthwiseConv1dParams, RelPosSdpaParams, SharedSeqBlockOps,
+    SharedSeqLossOps, SwooshMode, SwooshParams, TdtLossParams, Vq4dQatParams,
+};
 pub use vocos24k::{
     VOCOS_DIM, VOCOS_HOP, VOCOS_INTER, VOCOS_LAYERS, VOCOS_NBINS, VOCOS_NFFT, VOCOS_NMELS,
     Vocos24k, VocosConvNeXtBlock, verify_vocos_golden,
