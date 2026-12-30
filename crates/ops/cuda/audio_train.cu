@@ -586,9 +586,10 @@ extern "C" __global__ void audio_conv1d_dw_fwd_f32(
     if (c >= p.channels || t >= p.t_len || b >= p.batch) return;
     unsigned long long base = (unsigned long long)b * p.t_len * p.channels;
     const float* wc = w + (unsigned long long)c * p.kernel_size;
+    uint dil = (p._pad0 > 0u) ? p._pad0 : 1u;
     float acc = (p.has_bias != 0) ? bias[c] : 0.0f;
     for (uint k = 0; k < p.kernel_size; ++k) {
-        int ti = (int)t + (int)k - (int)p.pad;
+        int ti = (int)t + (int)(k * dil) - (int)p.pad;
         if (ti >= 0 && ti < (int)p.t_len) acc = fmaf(x[base + (unsigned long long)ti * p.channels + c], wc[k], acc);
     }
     y[base + (unsigned long long)t * p.channels + c] = acc;
@@ -604,9 +605,10 @@ extern "C" __global__ void audio_conv1d_dw_bwd_dx_f32(
     if (c >= p.channels || t >= p.t_len || b >= p.batch) return;
     unsigned long long base = (unsigned long long)b * p.t_len * p.channels;
     const float* wc = w + (unsigned long long)c * p.kernel_size;
+    uint dil = (p._pad0 > 0u) ? p._pad0 : 1u;
     float acc = 0.0f;
     for (uint k = 0; k < p.kernel_size; ++k) {
-        int to = (int)t + (int)p.pad - (int)k;
+        int to = (int)t + (int)p.pad - (int)(k * dil);
         if (to >= 0 && to < (int)p.t_len) acc = fmaf(dy[base + (unsigned long long)to * p.channels + c], wc[k], acc);
     }
     unsigned long long dst = base + (unsigned long long)t * p.channels + c;
@@ -621,13 +623,14 @@ extern "C" __global__ void audio_conv1d_dw_bwd_dw_f32(
     if (c >= p.channels || k >= p.kernel_size) return;
     uint tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     uint total = p.batch * p.t_len;
+    uint dil = (p._pad0 > 0u) ? p._pad0 : 1u;
     float acc_w = 0.0f, acc_b = 0.0f;
     for (uint bt = tid; bt < total; bt += 256) {
         uint b = bt / p.t_len, t = bt % p.t_len;
         unsigned long long base = (unsigned long long)b * p.t_len * p.channels;
         float g = dy[base + (unsigned long long)t * p.channels + c];
         if (k == 0 && p.has_bias != 0) acc_b += g;
-        int ti = (int)t + (int)k - (int)p.pad;
+        int ti = (int)t + (int)(k * dil) - (int)p.pad;
         if (ti >= 0 && ti < (int)p.t_len) acc_w = fmaf(x[base + (unsigned long long)ti * p.channels + c], g, acc_w);
     }
     acc_w = audio_warp_sum(acc_w); acc_b = audio_warp_sum(acc_b);

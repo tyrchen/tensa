@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use tensa_core::{SyncAuditGuard, SyncAuditMode};
+use tensa_core::{DType, SyncAuditGuard, SyncAuditMode};
 use tensa_cpu::CpuContext;
 use tensa_nn::Parameter;
 use tensa_optim::{
@@ -414,17 +414,77 @@ fn verify_all_optim_v2_contracts<B: PrimBackend>(dev: &Device<B>) -> Result<()> 
     Ok(())
 }
 
+/// Verifies BF16/FP16 master-weight accumulation prevents small-update underflow in both
+/// FP32-moment and 8-bit AdamW, and roundtrips the FP32 master weights cleanly through
+/// `state_dict`.
+fn verify_bf16_master_weight_convergence<B: PrimBackend>(dev: &Device<B>) -> Result<()> {
+    for quantized_8bit in [false, true] {
+        // Naive BF16 update at w=1.0 with lr=1e-4, grad=1.0 rounds 0.9999 back to 1.0 every step
+        // (half-ULP at 1.0 in BF16 is ~0.0039). With FP32 master weights, 100 steps must move
+        // w by ~ -0.01 (well beyond 1 BF16 ULP of 0.0078125).
+        let init_bf16 = Tensor::from_slice_f32(dev, &[1.0_f32; 8], [8])?.to_dtype(DType::BF16)?;
+        let p = Parameter::new(init_bf16);
+        let mut opt = AdamW::new(vec![ParamGroup::new(vec![p.clone()], 1e-4, 0.0)])
+            .with_8bit_state(quantized_8bit);
+        let const_grad = Tensor::from_slice_f32(dev, &[1.0_f32; 8], [8])?.to_dtype(DType::BF16)?;
+
+        for _ in 0..50 {
+            p.var().set_grad(Some(const_grad.clone()));
+            opt.step()?;
+        }
+
+        // Checkpoint state_dict mid-run and verify master weight key exists and resumes
+        // identically.
+        let sd = opt.state_dict()?;
+        assert!(
+            sd.contains_key("g0.p0.master"),
+            "BF16 AdamW (q8={quantized_8bit}) must persist FP32 master weight in state_dict"
+        );
+        let p_resumed = Parameter::new(p.data().deep_copy()?);
+        let mut opt_resumed = AdamW::new(vec![ParamGroup::new(vec![p_resumed.clone()], 1e-4, 0.0)])
+            .with_8bit_state(quantized_8bit);
+        opt_resumed.load_state_dict(&sd)?;
+
+        for _ in 0..50 {
+            p.var().set_grad(Some(const_grad.clone()));
+            opt.step()?;
+            p_resumed.var().set_grad(Some(const_grad.clone()));
+            opt_resumed.step()?;
+        }
+
+        let vals = p.data().to_dtype(DType::F32)?.to_vec_f32()?;
+        let vals_resumed = p_resumed.data().to_dtype(DType::F32)?.to_vec_f32()?;
+        assert_eq!(p.data().dtype(), DType::BF16);
+        for (&v, &vr) in vals.iter().zip(&vals_resumed) {
+            // Expected FP32 master after 100 steps of AdamW(lr=1e-4, wd=0, g=1.0) is ~0.9900;
+            // rounded to BF16 -> 0.98828125 or 0.9921875 (delta ~ -0.01, definitely < 0.995).
+            assert!(
+                v < 0.995 && v > 0.980,
+                "BF16 master-weight AdamW (q8={quantized_8bit}) failed to accumulate tiny \
+                 updates: expected ~0.990, got {v}"
+            );
+            assert!(
+                (v - vr).abs() < 1e-5,
+                "BF16 master-weight resume mismatch (q8={quantized_8bit}): {v} vs {vr}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn test_should_verify_optim_v2_zero_sync_and_resume_on_cpu() -> Result<()> {
     let dev = Device::new(Arc::new(CpuContext::new()))?;
-    verify_all_optim_v2_contracts(&dev)
+    verify_all_optim_v2_contracts(&dev)?;
+    verify_bf16_master_weight_convergence(&dev)
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn test_should_verify_optim_v2_zero_sync_and_resume_on_metal() -> Result<()> {
     let dev = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
-    verify_all_optim_v2_contracts(&dev)
+    verify_all_optim_v2_contracts(&dev)?;
+    verify_bf16_master_weight_convergence(&dev)
 }
 
 #[cfg(feature = "cuda")]
@@ -436,5 +496,6 @@ fn test_should_verify_optim_v2_zero_sync_and_resume_on_cuda() -> Result<()> {
         Err(err) => return Err(err.into()),
     };
     let dev = Device::new(Arc::new(cuda))?;
-    verify_all_optim_v2_contracts(&dev)
+    verify_all_optim_v2_contracts(&dev)?;
+    verify_bf16_master_weight_convergence(&dev)
 }

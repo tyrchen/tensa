@@ -10,6 +10,7 @@ use tensa_core::{Backend, DeviceBuffer, Placement};
 
 use super::block_quant::BlockPrecisionMode;
 use crate::{
+    checkpointing::{CheckpointingMode, LayerSavedActivations},
     composable::{ParamGroupRule, QatRecipe, ResolvedParamGroupPolicy},
     config::CausalLmConfig,
     decoder::DecoderLayerBuffers,
@@ -47,9 +48,13 @@ pub struct CausalFullConfig {
     /// Optional ordered glob rules overriding per-module `lr_scale`, `weight_decay`, or `freeze`.
     pub param_groups: Vec<ParamGroupRule>,
     /// Optional activation VRAM budget in bytes driving selective rematerialization (`None`
-    /// uses default per-layer activation checkpointing).
+    /// probes available GPU VRAM automatically when `checkpointing == CheckpointingMode::Auto`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remat_budget_bytes: Option<usize>,
+    /// VRAM-adaptive activation checkpointing policy (`Auto`, `Off`, `Selective`, `EveryK(k)`,
+    /// `Full`).
+    #[serde(default)]
+    pub checkpointing: CheckpointingMode,
     /// Microscaling compute precision mode (`bf16`, `mxfp8`, or `nvfp4`, `clade:DES-561` §1).
     pub precision_mode: BlockPrecisionMode,
     /// Enable deterministic stochastic rounding for `nvfp4` block-16 STE projections.
@@ -76,6 +81,7 @@ impl Default for CausalFullConfig {
             qat: None,
             param_groups: Vec::new(),
             remat_budget_bytes: None,
+            checkpointing: CheckpointingMode::Auto,
             precision_mode: BlockPrecisionMode::Bf16,
             stochastic_rounding: false,
             log_z_target: 0.0,
@@ -318,9 +324,6 @@ pub(super) struct FullTrainScratch<B: Backend> {
     pub(super) d_mlp_norm: B::Buffer,
     pub(super) d_attn_out: B::Buffer,
     pub(super) d_qr: B::Buffer,
-    /// Opaque FP32 scratch (`[q_len, n_heads, head_dim]` elements) for single-pass 5-GEMM FA2
-    /// backward (`sdpa_bwd_bf16`, `clade:DES-567`).
-    pub(super) d_qr_f32: B::Buffer,
     pub(super) d_kr_f32: B::Buffer,
     pub(super) d_v_f32: B::Buffer,
     pub(super) d_kr_bf16: B::Buffer,
@@ -336,6 +339,12 @@ pub(super) struct FullTrainScratch<B: Backend> {
     pub(super) pos_ids_dev: B::Buffer,
     pub(super) targets_dev: B::Buffer,
     pub(super) row_weights_dev: B::Buffer,
+    pub(super) cu_seqlens_dev: B::Buffer,
+    /// Per-layer saved activation caches controlled by `CheckpointingMode`.
+    pub(super) checkpointing: CheckpointingMode,
+    pub(super) resolved_checkpointing: CheckpointingMode,
+    pub(super) remat_budget_bytes: Option<usize>,
+    pub(super) layer_caches: Vec<LayerSavedActivations<B>>,
     pub(super) loss_host: B::Buffer,
     pub(super) logprob_host: B::Buffer,
     pub(super) norm_partial: B::Buffer,
@@ -354,6 +363,8 @@ impl<B: Backend> FullTrainScratch<B> {
         cfg: &CausalLmConfig,
         max_seq: usize,
         max_norm_blocks: usize,
+        checkpointing: CheckpointingMode,
+        remat_budget_bytes: Option<usize>,
     ) -> Result<Self> {
         let s = max_seq.max(16);
         let d = cfg.hidden_size;
@@ -371,6 +382,10 @@ impl<B: Backend> FullTrainScratch<B> {
         } else {
             Placement::Host
         };
+        let resolved_checkpointing =
+            checkpointing.resolve_for_device(dev, cfg, s, remat_budget_bytes);
+        let layer_caches =
+            LayerSavedActivations::allocate_layers(dev, cfg, s, resolved_checkpointing)?;
         Ok(Self {
             max_seq: s,
             layer_inputs,
@@ -402,7 +417,6 @@ impl<B: Backend> FullTrainScratch<B> {
             d_mlp_norm: dev.alloc_buffer(s * d * 2, Placement::Device)?,
             d_attn_out: dev.alloc_buffer(s * q_dim * 2, Placement::Device)?,
             d_qr: dev.alloc_buffer(s * q_dim * 2, Placement::Device)?,
-            d_qr_f32: dev.alloc_buffer(s * q_dim * 4, Placement::Device)?,
             d_kr_f32: dev.alloc_buffer(s * kv_dim * 4, Placement::Device)?,
             d_v_f32: dev.alloc_buffer(s * kv_dim * 4, Placement::Device)?,
             d_kr_bf16: dev.alloc_buffer(s * kv_dim * 2, Placement::Device)?,
@@ -417,6 +431,11 @@ impl<B: Backend> FullTrainScratch<B> {
             pos_ids_dev: dev.alloc_buffer(s * 4, input_placement)?,
             targets_dev: dev.alloc_buffer(s * 4, input_placement)?,
             row_weights_dev: dev.alloc_buffer(s * 4, input_placement)?,
+            cu_seqlens_dev: dev.alloc_buffer((s + 1) * 4, input_placement)?,
+            checkpointing,
+            resolved_checkpointing,
+            remat_budget_bytes,
+            layer_caches,
             loss_host: dev.alloc_buffer(s * 4, Placement::Host)?,
             logprob_host: dev.alloc_buffer(s * 4, Placement::Host)?,
             norm_partial: dev.alloc_buffer(max_norm_blocks.max(64) * 4, Placement::Host)?,
@@ -436,12 +455,30 @@ impl<B: Backend> FullTrainScratch<B> {
     ) -> Result<bool> {
         if needed_seq > self.max_seq {
             let next = needed_seq.next_power_of_two().max(64);
-            let mut next_scratch = Self::allocate(dev, cfg, next, max_norm_blocks)?;
+            let mut next_scratch = Self::allocate(
+                dev,
+                cfg,
+                next,
+                max_norm_blocks,
+                self.checkpointing,
+                self.remat_budget_bytes,
+            )?;
             std::mem::swap(&mut self.opt_step_dev, &mut next_scratch.opt_step_dev);
             *self = next_scratch;
             return Ok(true);
         }
         Ok(false)
+    }
+
+    pub(super) fn layer_decoder_bufs(&self, l: usize) -> DecoderLayerBuffers<'_, B> {
+        self.layer_caches[l].bind_buffers(self.as_decoder_bufs())
+    }
+
+    pub(super) fn layer_cache_memory_bytes(&self) -> usize {
+        self.layer_caches
+            .iter()
+            .map(LayerSavedActivations::memory_bytes)
+            .sum()
     }
 
     pub(super) fn as_decoder_bufs(&self) -> DecoderLayerBuffers<'_, B> {

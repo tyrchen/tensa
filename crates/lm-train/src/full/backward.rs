@@ -3,17 +3,21 @@
 #![forbid(unsafe_code)]
 
 use tensa_core::{Backend, CommandList, DeviceBuffer};
-use tensa_ops::{CCE_IGNORE_INDEX, CceParams, ReadoutLossMode, SdpaBwdParams, SdpaMaskMode};
+use tensa_ops::{CCE_IGNORE_INDEX, CceParams, ReadoutLossMode, SdpaVarlenParams};
 
 use super::CausalFullTrainer;
 use crate::{
+    checkpointing::LayerSavedActivations,
     data::CausalExample,
-    decoder::{LayerAttnMode, encode_decoder_layer_forward},
+    decoder::{LayerAttnMode, encode_decoder_layer_forward, encode_decoder_mlp_forward},
     error::{LmTrainError, Result},
     lora::{
         CausalForwardOutput, CausalStepStats, PackedSeq, read_f32_host, validate_causal_example,
     },
-    step_graph::{StepGraphKey, collect_step_stats, write_packed_inputs_dev},
+    step_graph::{
+        StepGraphKey, build_padded_cu_seqlens, collect_step_stats, prepare_bucketed_packed_inputs,
+        write_packed_inputs_dev,
+    },
 };
 
 impl<B: Backend> CausalFullTrainer<B> {
@@ -32,25 +36,29 @@ impl<B: Backend> CausalFullTrainer<B> {
         let ids_i32: Vec<i32> = ex.input_ids.iter().map(|&id| id as i32).collect();
         let pos_ids: Vec<u32> = (0..s as u32).collect();
         let ones = vec![1.0_f32; s];
+        let segs = [PackedSeq { offset: 0, len: s }];
+        let cu = build_padded_cu_seqlens(&segs, s);
         write_packed_inputs_dev(
             dev,
             &mut self.scratch.input_ids_dev,
             &mut self.scratch.pos_ids_dev,
             &mut self.scratch.targets_dev,
             &mut self.scratch.row_weights_dev,
+            Some(&mut self.scratch.cu_seqlens_dev),
             &ids_i32,
             &pos_ids,
             &ex.targets,
             &ones,
+            Some(&cu),
         )?;
-        let segs = [PackedSeq { offset: 0, len: s }];
         let mut batch = dev.begin_batch()?;
         self.encode_full_forward(
             &mut batch,
             self.scratch.input_ids_dev.view(),
             self.scratch.pos_ids_dev.view(),
-            &segs,
+            self.scratch.cu_seqlens_dev.view(),
             s,
+            false,
         )?;
         let cce_params = CceParams {
             seq_len: s,
@@ -227,55 +235,33 @@ impl<B: Backend> CausalFullTrainer<B> {
         mode: ReadoutLossMode,
         readback_metrics: bool,
     ) -> Result<Vec<CausalStepStats>> {
-        let mut total_s = 0_usize;
-        let mut max_seq_len = 0_usize;
-        let mut segs = Vec::with_capacity(examples.len());
-        for &ex in examples {
-            validate_causal_example(ex)?;
-            let len = ex.seq_len();
-            segs.push(PackedSeq {
-                offset: total_s,
-                len,
-            });
-            total_s += len;
-            max_seq_len = max_seq_len.max(len);
-        }
-        if row_weights.len() != total_s {
-            return Err(LmTrainError::InvalidInput(format!(
-                "row_weights len ({}) != packed total_s ({total_s})",
-                row_weights.len()
-            )));
-        }
+        let use_bucketing = self.step_graphs.as_ref().is_some_and(|g| g.is_enabled());
+        let packed = prepare_bucketed_packed_inputs(examples, row_weights, use_bucketing)?;
+        let bucket_s = packed.bucket_s;
 
-        self.ensure_step_capacity(max_seq_len, total_s)?;
+        self.ensure_step_capacity(packed.max_seq_len, bucket_s)?;
 
-        let mut ids_i32 = Vec::with_capacity(total_s);
-        let mut pos_ids = Vec::with_capacity(total_s);
-        let mut targets = Vec::with_capacity(total_s);
-        for &ex in examples {
-            ids_i32.extend(ex.input_ids.iter().map(|&id| id as i32));
-            pos_ids.extend(0..ex.seq_len() as u32);
-            targets.extend_from_slice(&ex.targets);
-        }
         write_packed_inputs_dev(
             self.model.dev.as_ref(),
             &mut self.scratch.input_ids_dev,
             &mut self.scratch.pos_ids_dev,
             &mut self.scratch.targets_dev,
             &mut self.scratch.row_weights_dev,
-            &ids_i32,
-            &pos_ids,
-            &targets,
-            row_weights,
+            Some(&mut self.scratch.cu_seqlens_dev),
+            &packed.ids_i32,
+            &packed.pos_ids,
+            &packed.targets,
+            &packed.row_weights,
+            Some(&packed.cu_seqlens),
         )?;
 
         let log_z_scale = self.config.effective_log_z_scale(
-            &targets,
-            row_weights,
+            &packed.targets,
+            &packed.row_weights,
             matches!(mode, ReadoutLossMode::CrossEntropy),
         );
         let graph_key = StepGraphKey {
-            seg_lens: segs.iter().map(|s| s.len).collect(),
+            bucket_tokens: bucket_s,
             mode: mode as u8,
             log_z_bits: log_z_scale.to_bits(),
         };
@@ -289,7 +275,7 @@ impl<B: Backend> CausalFullTrainer<B> {
                 _ => None,
             };
             let cce_params = CceParams {
-                seq_len: total_s,
+                seq_len: bucket_s,
                 vocab: cfg.vocab_size,
                 hidden_dim: d,
                 mode,
@@ -299,12 +285,14 @@ impl<B: Backend> CausalFullTrainer<B> {
             let encode = |batch: &mut B::Batch| -> Result<()> {
                 let ids_v = self.scratch.input_ids_dev.view();
                 let pos_v = self.scratch.pos_ids_dev.view();
+                let cu_v = self.scratch.cu_seqlens_dev.view();
                 self.encode_full_forward(
                     batch,
                     B::reborrow(ids_v),
                     B::reborrow(pos_v),
-                    &segs,
-                    total_s,
+                    B::reborrow(cu_v),
+                    bucket_s,
+                    true,
                 )?;
                 self.model.ops.chunked_ce_bwd_bf16_with_log_z(
                     batch,
@@ -322,7 +310,7 @@ impl<B: Backend> CausalFullTrainer<B> {
                     self.config.log_z_target,
                     log_z_scale,
                 )?;
-                self.encode_post_readout_backward(batch, ids_v, pos_v, &segs, total_s)
+                self.encode_post_readout_backward(batch, ids_v, pos_v, cu_v, bucket_s)
             };
             if let Some(ref mut sg) = cache {
                 sg.execute(graph_key, true, readback_metrics, encode)
@@ -340,9 +328,14 @@ impl<B: Backend> CausalFullTrainer<B> {
             return Ok(Vec::new());
         }
 
-        let losses = read_f32_host::<B>(&self.scratch.loss_host, total_s)?;
-        let logprobs = read_f32_host::<B>(&self.scratch.logprob_host, total_s)?;
-        Ok(collect_step_stats(examples, &segs, &losses, &logprobs))
+        let losses = read_f32_host::<B>(&self.scratch.loss_host, bucket_s)?;
+        let logprobs = read_f32_host::<B>(&self.scratch.logprob_host, bucket_s)?;
+        Ok(collect_step_stats(
+            examples,
+            &packed.segs,
+            &losses,
+            &logprobs,
+        ))
     }
 
     pub(in crate::full) fn encode_post_readout_backward(
@@ -350,7 +343,7 @@ impl<B: Backend> CausalFullTrainer<B> {
         batch: &mut B::Batch,
         ids_buf: B::View<'_>,
         pos_buf: B::View<'_>,
-        segs: &[PackedSeq],
+        cu_seqlens: B::View<'_>,
         total_s: usize,
     ) -> Result<()> {
         let cfg = &self.model.config;
@@ -393,7 +386,14 @@ impl<B: Backend> CausalFullTrainer<B> {
 
         for l in (0..num_layers).rev() {
             let need_dx = l > 0 || self.embed.is_some();
-            self.encode_layer_backward(batch, l, pos_buf, segs, total_s, need_dx)?;
+            self.encode_layer_backward(
+                batch,
+                l,
+                B::reborrow(pos_buf),
+                B::reborrow(cu_seqlens),
+                total_s,
+                need_dx,
+            )?;
         }
 
         if let Some(ref emb) = self.embed
@@ -418,8 +418,9 @@ impl<B: Backend> CausalFullTrainer<B> {
         batch: &mut B::Batch,
         ids_buf: B::View<'_>,
         pos_buf: B::View<'_>,
-        segs: &[PackedSeq],
+        cu_seqlens: B::View<'_>,
         s: usize,
+        save_activations: bool,
     ) -> Result<()> {
         let cfg = &self.model.config;
         let ops = &self.model.ops;
@@ -438,8 +439,12 @@ impl<B: Backend> CausalFullTrainer<B> {
         )?;
         batch.barrier()?;
 
-        let bufs = self.scratch.as_decoder_bufs();
         for l in 0..num_layers {
+            let bufs = if save_activations {
+                self.scratch.layer_decoder_bufs(l)
+            } else {
+                self.scratch.as_decoder_bufs()
+            };
             let h_in = self.scratch.layer_inputs[l].view();
             let h_out = if l + 1 < num_layers {
                 self.scratch.layer_inputs[l + 1].view()
@@ -452,11 +457,15 @@ impl<B: Backend> CausalFullTrainer<B> {
                 &self.rope,
                 &bufs,
                 None,
-                LayerAttnMode::Packed { segs },
+                LayerAttnMode::PackedVarlen {
+                    cu_seqlens: B::reborrow(cu_seqlens),
+                    num_seqs: 0,
+                    max_seqlen: s,
+                },
                 batch,
                 h_in,
                 Some(h_out),
-                pos_buf,
+                B::reborrow(pos_buf),
                 s,
             )?;
         }
@@ -480,7 +489,7 @@ impl<B: Backend> CausalFullTrainer<B> {
         batch: &mut B::Batch,
         l: usize,
         pos_buf: B::View<'_>,
-        segs: &[PackedSeq],
+        cu_seqlens: B::View<'_>,
         s: usize,
         propagate_dh: bool,
     ) -> Result<()> {
@@ -494,21 +503,33 @@ impl<B: Backend> CausalFullTrainer<B> {
         let inter = cfg.intermediate_size;
         let hd = cfg.head_dim;
 
-        // 1. Recompute layer `l` forward intermediates from checkpointed `layer_inputs[l]`
-        let bufs = self.scratch.as_decoder_bufs();
-        encode_decoder_layer_forward(
-            &self.model,
-            layer,
-            &self.rope,
-            &bufs,
-            None,
-            LayerAttnMode::Packed { segs },
-            batch,
-            self.scratch.layer_inputs[l].view(),
-            None,
-            pos_buf,
-            s,
-        )?;
+        // 1. Recompute only what is not saved by `CheckpointingMode`
+        let bufs = self.scratch.layer_decoder_bufs(l);
+        match &self.scratch.layer_caches[l] {
+            LayerSavedActivations::None => {
+                encode_decoder_layer_forward(
+                    &self.model,
+                    layer,
+                    &self.rope,
+                    &bufs,
+                    None,
+                    LayerAttnMode::PackedVarlen {
+                        cu_seqlens: B::reborrow(cu_seqlens),
+                        num_seqs: 0,
+                        max_seqlen: s,
+                    },
+                    batch,
+                    self.scratch.layer_inputs[l].view(),
+                    None,
+                    B::reborrow(pos_buf),
+                    s,
+                )?;
+            }
+            LayerSavedActivations::AttnOnly(_) => {
+                encode_decoder_mlp_forward(&self.model, layer, &bufs, None, batch, None, s)?;
+            }
+            LayerSavedActivations::Full(_) => {}
+        }
 
         // 2. Optional Gemma 2/3 post-feedforward RMSNorm backward
         let dh_for_down: B::View<'_> = if let (Some(post_ffn_w), Some(post_ffn_st)) = (
@@ -517,7 +538,7 @@ impl<B: Backend> CausalFullTrainer<B> {
         ) {
             ops.rmsnorm_inv_rms_bf16(
                 batch,
-                self.scratch.down_out.view(),
+                bufs.down_out.view(),
                 self.scratch.inv_rms.view(),
                 s,
                 d,
@@ -526,7 +547,7 @@ impl<B: Backend> CausalFullTrainer<B> {
             batch.barrier()?;
             ops.rmsnorm_bwd_dw_bf16(
                 batch,
-                self.scratch.down_out.view(),
+                bufs.down_out.view(),
                 self.scratch.dh.view(),
                 self.scratch.inv_rms.view(),
                 post_ffn_st.grad_f32.view(),
@@ -537,7 +558,7 @@ impl<B: Backend> CausalFullTrainer<B> {
             )?;
             ops.rmsnorm_bwd_bf16(
                 batch,
-                self.scratch.down_out.view(),
+                bufs.down_out.view(),
                 post_ffn_w.view(),
                 self.scratch.dh.view(),
                 self.scratch.d_x_norm.view(),
@@ -557,7 +578,7 @@ impl<B: Backend> CausalFullTrainer<B> {
         ops.bf16_gemm_tn_f32(
             batch,
             B::reborrow(dh_for_down),
-            self.scratch.mlp_act.view(),
+            bufs.mlp_act.view(),
             st.down_proj.grad_f32.view(),
             d,
             s,
@@ -582,8 +603,8 @@ impl<B: Backend> CausalFullTrainer<B> {
         if cfg.use_geglu() {
             ops.geglu_bwd_bf16(
                 batch,
-                self.scratch.gate.view(),
-                self.scratch.up.view(),
+                bufs.gate.view(),
+                bufs.up.view(),
                 self.scratch.d_mlp_act.view(),
                 self.scratch.d_gate.view(),
                 self.scratch.d_up.view(),
@@ -592,8 +613,8 @@ impl<B: Backend> CausalFullTrainer<B> {
         } else {
             ops.swiglu_bwd_bf16(
                 batch,
-                self.scratch.gate.view(),
-                self.scratch.up.view(),
+                bufs.gate.view(),
+                bufs.up.view(),
                 self.scratch.d_mlp_act.view(),
                 self.scratch.d_gate.view(),
                 self.scratch.d_up.view(),
@@ -606,7 +627,7 @@ impl<B: Backend> CausalFullTrainer<B> {
         ops.bf16_gemm_tn_f32(
             batch,
             self.scratch.d_gate.view(),
-            self.scratch.mlp_norm.view(),
+            bufs.mlp_norm.view(),
             st.gate_proj.grad_f32.view(),
             inter,
             s,
@@ -618,7 +639,7 @@ impl<B: Backend> CausalFullTrainer<B> {
         ops.bf16_gemm_tn_f32(
             batch,
             self.scratch.d_up.view(),
-            self.scratch.mlp_norm.view(),
+            bufs.mlp_norm.view(),
             st.up_proj.grad_f32.view(),
             inter,
             s,
@@ -653,7 +674,7 @@ impl<B: Backend> CausalFullTrainer<B> {
         // 6. Pre-MLP RMSNorm backward
         ops.rmsnorm_inv_rms_bf16(
             batch,
-            self.scratch.h_mid.view(),
+            bufs.h_mid.view(),
             self.scratch.inv_rms.view(),
             s,
             d,
@@ -662,7 +683,7 @@ impl<B: Backend> CausalFullTrainer<B> {
         batch.barrier()?;
         ops.rmsnorm_bwd_dw_bf16(
             batch,
-            self.scratch.h_mid.view(),
+            bufs.h_mid.view(),
             self.scratch.d_mlp_norm.view(),
             self.scratch.inv_rms.view(),
             st.post_attention_layernorm.grad_f32.view(),
@@ -673,7 +694,7 @@ impl<B: Backend> CausalFullTrainer<B> {
         )?;
         ops.rmsnorm_bwd_bf16(
             batch,
-            self.scratch.h_mid.view(),
+            bufs.h_mid.view(),
             layer.post_attention_layernorm.view(),
             self.scratch.d_mlp_norm.view(),
             self.scratch.dh.view(),
@@ -692,7 +713,7 @@ impl<B: Backend> CausalFullTrainer<B> {
         ) {
             ops.rmsnorm_inv_rms_bf16(
                 batch,
-                self.scratch.o_out.view(),
+                bufs.o_out.view(),
                 self.scratch.inv_rms.view(),
                 s,
                 d,
@@ -701,7 +722,7 @@ impl<B: Backend> CausalFullTrainer<B> {
             batch.barrier()?;
             ops.rmsnorm_bwd_dw_bf16(
                 batch,
-                self.scratch.o_out.view(),
+                bufs.o_out.view(),
                 self.scratch.dh.view(),
                 self.scratch.inv_rms.view(),
                 post_attn_st.grad_f32.view(),
@@ -712,7 +733,7 @@ impl<B: Backend> CausalFullTrainer<B> {
             )?;
             ops.rmsnorm_bwd_bf16(
                 batch,
-                self.scratch.o_out.view(),
+                bufs.o_out.view(),
                 post_attn_w.view(),
                 self.scratch.dh.view(),
                 self.scratch.d_x_norm.view(),
@@ -732,7 +753,7 @@ impl<B: Backend> CausalFullTrainer<B> {
         ops.bf16_gemm_tn_f32(
             batch,
             B::reborrow(dh_for_o),
-            self.scratch.attn_out.view(),
+            bufs.attn_out.view(),
             st.o_proj.grad_f32.view(),
             d,
             s,
@@ -753,50 +774,32 @@ impl<B: Backend> CausalFullTrainer<B> {
         )?;
         batch.barrier()?;
 
-        // 9. Packed block-diagonal Causal GQA SDPA backward (reuses recomputed `lse` via single-
-        // pass 5-GEMM fused FA2 on SM80+ CUDA, falling back to 2-pass on CPU/Metal/hd>128).
-        for seg in segs {
-            let off_q = seg.offset * q_dim * 2;
-            let len_q = seg.len * q_dim * 2;
-            let off_q_f32 = seg.offset * q_dim * 4;
-            let len_q_f32 = seg.len * q_dim * 4;
-            let off_kv = seg.offset * kv_dim * 2;
-            let len_kv = seg.len * kv_dim * 2;
-            let off_kv_f32 = seg.offset * kv_dim * 4;
-            let len_kv_f32 = seg.len * kv_dim * 4;
-            let off_stat = seg.offset * cfg.num_attention_heads * 4;
-            let len_stat = seg.len * cfg.num_attention_heads * 4;
-
-            let sdpa_bwd = SdpaBwdParams {
-                q_len: seg.len as u32,
-                kv_len: seg.len as u32,
-                n_heads: cfg.num_attention_heads as u32,
-                kv_heads: cfg.num_key_value_heads as u32,
-                head_dim: hd as u32,
-                mask_mode: SdpaMaskMode::Causal as u32,
-                split_or_window: 0,
-                accumulate_kv: 0,
-                scale: cfg.attn_scale(),
-                _pad0: 1,
-                _pad1: 0,
-                _pad2: 0,
-            };
-            ops.sdpa_bwd_bf16(
-                batch,
-                self.scratch.q_rot.slice(off_q, len_q)?,
-                self.scratch.k_rot.slice(off_kv, len_kv)?,
-                self.scratch.v.slice(off_kv, len_kv)?,
-                self.scratch.attn_out.slice(off_q, len_q)?,
-                self.scratch.d_attn_out.slice(off_q, len_q)?,
-                self.scratch.d_qr.slice(off_q, len_q)?,
-                Some(self.scratch.d_qr_f32.slice(off_q_f32, len_q_f32)?),
-                self.scratch.lse.slice(off_stat, len_stat)?,
-                self.scratch.sdpa_delta.slice(off_stat, len_stat)?,
-                self.scratch.d_kr_f32.slice(off_kv_f32, len_kv_f32)?,
-                self.scratch.d_v_f32.slice(off_kv_f32, len_kv_f32)?,
-                &sdpa_bwd,
-            )?;
-        }
+        // 9. Single-launch varlen `cu_seqlens` Causal GQA SDPA backward
+        let vp = SdpaVarlenParams {
+            total_tokens: s as u32,
+            n_heads: cfg.num_attention_heads as u32,
+            kv_heads: cfg.num_key_value_heads as u32,
+            head_dim: hd as u32,
+            num_seqs: 0,
+            max_seqlen: s as u32,
+            scale: cfg.attn_scale(),
+            accumulate_kv: 0,
+        };
+        ops.sdpa_bwd_varlen_bf16(
+            batch,
+            bufs.q_rot.view(),
+            bufs.k_rot.view(),
+            bufs.v.view(),
+            bufs.attn_out.view(),
+            self.scratch.d_attn_out.view(),
+            cu_seqlens,
+            self.scratch.d_qr.view(),
+            bufs.lse.view(),
+            self.scratch.sdpa_delta.view(),
+            self.scratch.d_kr_f32.view(),
+            self.scratch.d_v_f32.view(),
+            &vp,
+        )?;
         batch.barrier()?;
 
         ops.f32_to_bf16(
@@ -849,7 +852,7 @@ impl<B: Backend> CausalFullTrainer<B> {
             let s_kh = s * cfg.num_key_value_heads;
             ops.rmsnorm_inv_rms_bf16(
                 batch,
-                self.scratch.q_raw.view(),
+                bufs.q_raw.view(),
                 self.scratch.inv_rms.view(),
                 s_qh,
                 hd,
@@ -858,7 +861,7 @@ impl<B: Backend> CausalFullTrainer<B> {
             batch.barrier()?;
             ops.rmsnorm_bwd_dw_bf16(
                 batch,
-                self.scratch.q_raw.view(),
+                bufs.q_raw.view(),
                 self.scratch.d_qn.view(),
                 self.scratch.inv_rms.view(),
                 qn_st.grad_f32.view(),
@@ -869,7 +872,7 @@ impl<B: Backend> CausalFullTrainer<B> {
             )?;
             ops.rmsnorm_bwd_bf16(
                 batch,
-                self.scratch.q_raw.view(),
+                bufs.q_raw.view(),
                 qn_w.view(),
                 self.scratch.d_qn.view(),
                 self.scratch.d_q.view(),
@@ -882,7 +885,7 @@ impl<B: Backend> CausalFullTrainer<B> {
             batch.barrier()?;
             ops.rmsnorm_inv_rms_bf16(
                 batch,
-                self.scratch.k_raw.view(),
+                bufs.k_raw.view(),
                 self.scratch.inv_rms.view(),
                 s_kh,
                 hd,
@@ -891,7 +894,7 @@ impl<B: Backend> CausalFullTrainer<B> {
             batch.barrier()?;
             ops.rmsnorm_bwd_dw_bf16(
                 batch,
-                self.scratch.k_raw.view(),
+                bufs.k_raw.view(),
                 self.scratch.d_kn.view(),
                 self.scratch.inv_rms.view(),
                 kn_st.grad_f32.view(),
@@ -902,7 +905,7 @@ impl<B: Backend> CausalFullTrainer<B> {
             )?;
             ops.rmsnorm_bwd_bf16(
                 batch,
-                self.scratch.k_raw.view(),
+                bufs.k_raw.view(),
                 kn_w.view(),
                 self.scratch.d_kn.view(),
                 self.scratch.d_k.view(),
@@ -954,7 +957,7 @@ impl<B: Backend> CausalFullTrainer<B> {
         ops.bf16_gemm_tn_f32(
             batch,
             B::reborrow(dq_view),
-            self.scratch.x_norm.view(),
+            bufs.x_norm.view(),
             st.q_proj.grad_f32.view(),
             q_dim,
             s,
@@ -966,7 +969,7 @@ impl<B: Backend> CausalFullTrainer<B> {
         ops.bf16_gemm_tn_f32(
             batch,
             B::reborrow(dk_view),
-            self.scratch.x_norm.view(),
+            bufs.x_norm.view(),
             st.k_proj.grad_f32.view(),
             kv_dim,
             s,
@@ -978,7 +981,7 @@ impl<B: Backend> CausalFullTrainer<B> {
         ops.bf16_gemm_tn_f32(
             batch,
             self.scratch.d_v_bf16.view(),
-            self.scratch.x_norm.view(),
+            bufs.x_norm.view(),
             st.v_proj.grad_f32.view(),
             kv_dim,
             s,

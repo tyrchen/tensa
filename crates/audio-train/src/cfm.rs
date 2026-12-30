@@ -7,12 +7,14 @@
 //! noise onto the sharp, on-manifold Log-Mel distribution.
 #![forbid(unsafe_code)]
 
-use std::{collections::BTreeMap, f32::consts::PI};
+use std::{collections::BTreeMap, f32::consts::PI, sync::Arc};
 
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use tensa_autograd::Variable;
+use tensa_autograd::{CustomFunction, FunctionCtx, Variable, apply_custom};
+use tensa_core::{CommandList, DType};
 use tensa_nn::{LayerNorm, Linear, Module, Parameter, init, join_prefix};
-use tensa_tensor::{Device, PrimBackend, Tensor};
+use tensa_ops::{Conv1dDwParams, SharedAudioOps};
+use tensa_tensor::{Device, Layout, PrimBackend, Tensor};
 
 use crate::{
     error::{AudioTrainError, Result},
@@ -32,9 +34,272 @@ const CFM_DIM: usize = 512;
 const CFM_MID: usize = 1536;
 const CFM_DILATIONS: [usize; 8] = [1, 2, 1, 2, 1, 2, 1, 1];
 
+fn alloc_contig_f32<B: PrimBackend>(
+    device: &Device<B>,
+    dims: &[usize],
+) -> tensa_autograd::Result<Tensor<B>> {
+    let numel: usize = dims.iter().product();
+    let pb = Arc::new(
+        device
+            .allocator()
+            .alloc_zeroed(numel.max(1) * DType::F32.byte_size(), device.placement())?,
+    );
+    Ok(Tensor::from_storage(
+        device.clone(),
+        pb,
+        Layout::contiguous(dims.to_vec()),
+        DType::F32,
+    )?)
+}
+
+/// Fused channel-last dilated depthwise Conv1d autograd op (`[B, T, C]`, weight `[K, C]`,
+/// bias `[C]`) backed by `SharedAudioOps::conv1d_dw_{fwd,bwd_dx,bwd_dw}` on Metal/CUDA with
+/// an exact single-op CPU fallback.
+#[derive(Debug)]
+struct FusedConv1dDwFn<B: PrimBackend> {
+    audio: Option<Arc<SharedAudioOps<B>>>,
+    pad_left: usize,
+    dilation: usize,
+}
+
+impl<B: PrimBackend> CustomFunction<B> for FusedConv1dDwFn<B> {
+    fn name(&self) -> &'static str {
+        "AudioTrainConv1dDw"
+    }
+
+    fn forward(
+        &self,
+        ctx: &mut FunctionCtx<B>,
+        inputs: &[Tensor<B>],
+    ) -> tensa_autograd::Result<Tensor<B>> {
+        let x = inputs[0].contiguous()?;
+        let w_kc = inputs[1].contiguous()?;
+        let bias = inputs[2].contiguous()?;
+        let x_dims = x.dims();
+        let w_dims = w_kc.dims();
+        if x_dims.len() != 3 || w_dims.len() != 2 || w_dims[1] != x_dims[2] {
+            return Err(tensa_autograd::AutogradError::InvalidGrad(format!(
+                "Conv1dDw shape mismatch: x={x_dims:?}, w={w_dims:?}"
+            )));
+        }
+        let (bsz, t_len, ch) = (x_dims[0], x_dims[1], x_dims[2]);
+        let k_sz = w_dims[0];
+        let dev = x.device();
+
+        if let Some(ref audio) = self.audio {
+            let w_ck = w_kc.transpose(0, 1)?.contiguous()?;
+            let y = alloc_contig_f32(dev, &[bsz, t_len, ch])?;
+            let params = Conv1dDwParams {
+                batch: u32::try_from(bsz).map_err(|_| {
+                    tensa_autograd::AutogradError::InvalidGrad("batch exceeds u32::MAX".to_owned())
+                })?,
+                t_len: u32::try_from(t_len).map_err(|_| {
+                    tensa_autograd::AutogradError::InvalidGrad("t_len exceeds u32::MAX".to_owned())
+                })?,
+                channels: u32::try_from(ch).map_err(|_| {
+                    tensa_autograd::AutogradError::InvalidGrad(
+                        "channels exceeds u32::MAX".to_owned(),
+                    )
+                })?,
+                kernel_size: u32::try_from(k_sz).map_err(|_| {
+                    tensa_autograd::AutogradError::InvalidGrad(
+                        "kernel_size exceeds u32::MAX".to_owned(),
+                    )
+                })?,
+                pad: u32::try_from(self.pad_left).map_err(|_| {
+                    tensa_autograd::AutogradError::InvalidGrad(
+                        "pad_left exceeds u32::MAX".to_owned(),
+                    )
+                })?,
+                has_bias: 1,
+                beta: 0.0,
+                _pad0: u32::try_from(self.dilation).map_err(|_| {
+                    tensa_autograd::AutogradError::InvalidGrad(
+                        "dilation exceeds u32::MAX".to_owned(),
+                    )
+                })?,
+            };
+            dev.flush()?;
+            let mut enc = dev.backend().begin_batch()?;
+            audio.conv1d_dw_fwd(
+                &mut enc,
+                x.storage().view()?,
+                w_ck.storage().view()?,
+                bias.storage().view()?,
+                y.storage().view()?,
+                params,
+            )?;
+            enc.commit_and_wait()?;
+            ctx.save_for_backward(vec![x, w_ck]);
+            return Ok(y);
+        }
+
+        // Exact fused CPU path (when backend does not provide GPU SharedAudioOps).
+        let x_s = x.to_vec_f32()?;
+        let w_s = w_kc.to_vec_f32()?;
+        let b_s = bias.to_vec_f32()?;
+        let mut y_s = vec![0.0_f32; bsz * t_len * ch];
+        let pad_i = self.pad_left as isize;
+        let dil_i = self.dilation as isize;
+        let t_i = t_len as isize;
+        for b in 0..bsz {
+            let base = b * t_len * ch;
+            for t in 0..t_len {
+                let dst = base + t * ch;
+                y_s[dst..dst + ch].copy_from_slice(&b_s);
+                for k in 0..k_sz {
+                    let ti = (t as isize) + (k as isize) * dil_i - pad_i;
+                    if ti >= 0 && ti < t_i {
+                        let src = base + (ti as usize) * ch;
+                        let w_row = k * ch;
+                        for c in 0..ch {
+                            y_s[dst + c] = x_s[src + c].mul_add(w_s[w_row + c], y_s[dst + c]);
+                        }
+                    }
+                }
+            }
+        }
+        let out = Tensor::from_slice_f32(dev, &y_s, [bsz, t_len, ch])?;
+        ctx.save_for_backward(vec![x, w_kc]);
+        Ok(out)
+    }
+
+    fn backward(
+        &self,
+        ctx: &FunctionCtx<B>,
+        grad_output: &Variable<B>,
+    ) -> tensa_autograd::Result<Vec<Option<Variable<B>>>> {
+        let saved = ctx.saved_tensors();
+        let x = &saved[0];
+        let w_saved = &saved[1];
+        let dy = grad_output.data().contiguous()?;
+        let x_dims = x.dims();
+        let (bsz, t_len, ch) = (x_dims[0], x_dims[1], x_dims[2]);
+        let dev = x.device();
+
+        if let Some(ref audio) = self.audio {
+            let k_sz = w_saved.dims()[1];
+            let dx = alloc_contig_f32(dev, &[bsz, t_len, ch])?;
+            let dw_ck = alloc_contig_f32(dev, &[ch, k_sz])?;
+            let db = alloc_contig_f32(dev, &[ch])?;
+            let params = Conv1dDwParams {
+                batch: u32::try_from(bsz).map_err(|_| {
+                    tensa_autograd::AutogradError::InvalidGrad("batch exceeds u32::MAX".to_owned())
+                })?,
+                t_len: u32::try_from(t_len).map_err(|_| {
+                    tensa_autograd::AutogradError::InvalidGrad("t_len exceeds u32::MAX".to_owned())
+                })?,
+                channels: u32::try_from(ch).map_err(|_| {
+                    tensa_autograd::AutogradError::InvalidGrad(
+                        "channels exceeds u32::MAX".to_owned(),
+                    )
+                })?,
+                kernel_size: u32::try_from(k_sz).map_err(|_| {
+                    tensa_autograd::AutogradError::InvalidGrad(
+                        "kernel_size exceeds u32::MAX".to_owned(),
+                    )
+                })?,
+                pad: u32::try_from(self.pad_left).map_err(|_| {
+                    tensa_autograd::AutogradError::InvalidGrad(
+                        "pad_left exceeds u32::MAX".to_owned(),
+                    )
+                })?,
+                has_bias: 1,
+                beta: 0.0,
+                _pad0: u32::try_from(self.dilation).map_err(|_| {
+                    tensa_autograd::AutogradError::InvalidGrad(
+                        "dilation exceeds u32::MAX".to_owned(),
+                    )
+                })?,
+            };
+            dev.flush()?;
+            let mut enc = dev.backend().begin_batch()?;
+            audio.conv1d_dw_bwd_dx(
+                &mut enc,
+                dy.storage().view()?,
+                w_saved.storage().view()?,
+                dx.storage().view()?,
+                params,
+            )?;
+            audio.conv1d_dw_bwd_dw(
+                &mut enc,
+                x.storage().view()?,
+                dy.storage().view()?,
+                dw_ck.storage().view()?,
+                db.storage().view()?,
+                params,
+            )?;
+            enc.commit_and_wait()?;
+            let dw_kc = dw_ck.transpose(0, 1)?.contiguous()?;
+            return Ok(vec![
+                Some(Variable::constant(dx)),
+                Some(Variable::constant(dw_kc)),
+                Some(Variable::constant(db)),
+            ]);
+        }
+
+        // Exact fused CPU backward.
+        let k_sz = w_saved.dims()[0];
+        let x_s = x.to_vec_f32()?;
+        let w_s = w_saved.to_vec_f32()?;
+        let dy_s = dy.to_vec_f32()?;
+        let mut dx_s = vec![0.0_f32; bsz * t_len * ch];
+        let mut dw_s = vec![0.0_f32; k_sz * ch];
+        let mut db_s = vec![0.0_f32; ch];
+        let pad_i = self.pad_left as isize;
+        let dil_i = self.dilation as isize;
+        let t_i = t_len as isize;
+        for b in 0..bsz {
+            let base = b * t_len * ch;
+            for t in 0..t_len {
+                let row = base + t * ch;
+                for c in 0..ch {
+                    db_s[c] += dy_s[row + c];
+                }
+                for k in 0..k_sz {
+                    let to = (t as isize) + pad_i - (k as isize) * dil_i;
+                    if to >= 0 && to < t_i {
+                        let dy_row = base + (to as usize) * ch;
+                        let w_row = k * ch;
+                        for c in 0..ch {
+                            dx_s[row + c] = dy_s[dy_row + c].mul_add(w_s[w_row + c], dx_s[row + c]);
+                        }
+                    }
+                    let ti = (t as isize) + (k as isize) * dil_i - pad_i;
+                    if ti >= 0 && ti < t_i {
+                        let x_row = base + (ti as usize) * ch;
+                        let dw_row = k * ch;
+                        for c in 0..ch {
+                            dw_s[dw_row + c] =
+                                x_s[x_row + c].mul_add(dy_s[row + c], dw_s[dw_row + c]);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(vec![
+            Some(Variable::constant(Tensor::from_slice_f32(
+                dev,
+                &dx_s,
+                [bsz, t_len, ch],
+            )?)),
+            Some(Variable::constant(Tensor::from_slice_f32(
+                dev,
+                &dw_s,
+                [k_sz, ch],
+            )?)),
+            Some(Variable::constant(Tensor::from_slice_f32(
+                dev,
+                &db_s,
+                [ch],
+            )?)),
+        ])
+    }
+}
+
 /// Dilated 1D ConvNeXt block with FiLM conditioning operating natively in channel-last `[B, T, C]`.
 /// Supports both causal (`symmetric = false`) and non-causal symmetric (`symmetric = true`)
-/// depthwise convolutions lowered to vectorized GPU shifted-slice multiply-adds.
+/// depthwise convolutions via a single fused GPU `audio_conv1d_dw` autograd kernel.
 #[derive(Debug, Clone)]
 pub struct ConvNeXtBlockFilm<B: PrimBackend> {
     /// Channel dimension.
@@ -57,6 +322,7 @@ pub struct ConvNeXtBlockFilm<B: PrimBackend> {
     pub pw1: Linear<B>,
     /// Pointwise FFN projection (`mid_dim -> dim`).
     pub pw2: Linear<B>,
+    audio_ops: Option<Arc<SharedAudioOps<B>>>,
 }
 
 impl<B: PrimBackend> ConvNeXtBlockFilm<B> {
@@ -72,6 +338,27 @@ impl<B: PrimBackend> ConvNeXtBlockFilm<B> {
         kernel_size: usize,
         dilation: usize,
         symmetric: bool,
+    ) -> Result<Self> {
+        let audio_ops = dev.backend().load_audio_ops().ok().map(Arc::new);
+        Self::new_with_audio_ops(
+            dev,
+            dim,
+            mid_dim,
+            kernel_size,
+            dilation,
+            symmetric,
+            audio_ops,
+        )
+    }
+
+    fn new_with_audio_ops(
+        dev: &Device<B>,
+        dim: usize,
+        mid_dim: usize,
+        kernel_size: usize,
+        dilation: usize,
+        symmetric: bool,
+        audio_ops: Option<Arc<SharedAudioOps<B>>>,
     ) -> Result<Self> {
         if kernel_size == 0 || dilation == 0 {
             return Err(AudioTrainError::InvalidArg(format!(
@@ -97,6 +384,7 @@ impl<B: PrimBackend> ConvNeXtBlockFilm<B> {
             norm: LayerNorm::new(dev, dim, 1e-5)?,
             pw1: Linear::new(dev, dim, mid_dim, true)?,
             pw2: Linear::new(dev, mid_dim, dim, true)?,
+            audio_ops,
         })
     }
 
@@ -110,22 +398,16 @@ impl<B: PrimBackend> ConvNeXtBlockFilm<B> {
         scale: &Variable<B>,
         shift: &Variable<B>,
     ) -> Result<Variable<B>> {
-        let t_len = x.dims()[1];
-        let x_pad = x.pad(&[(0, 0), (self.pad_left, self.pad_right), (0, 0)], 0.0)?;
         let dw_w = self.dw_weight.var();
-        let mut acc: Option<Variable<B>> = None;
-        for j in 0..self.kernel_size {
-            let slice = x_pad.narrow(1, j * self.dilation, t_len)?;
-            let wj = dw_w.narrow(0, j, 1)?.reshape([1, 1, self.dim])?;
-            let term = slice.mul(&wj)?;
-            acc = Some(match acc {
-                Some(a) => a.add(&term)?,
-                None => term,
-            });
-        }
-        let h = acc
-            .unwrap_or_else(|| x.clone())
-            .add(&self.dw_bias.var().reshape([1, 1, self.dim])?)?;
+        let dw_b = self.dw_bias.var();
+        let h = apply_custom(
+            FusedConv1dDwFn {
+                audio: self.audio_ops.clone(),
+                pad_left: self.pad_left,
+                dilation: self.dilation,
+            },
+            &[x, &dw_w, &dw_b],
+        )?;
         let h = self
             .norm
             .forward(&h)?
@@ -291,9 +573,18 @@ impl<B: PrimBackend> CfmMelNet<B> {
                  spk_dim={spk_dim}"
             )));
         }
+        let audio_ops = dev.backend().load_audio_ops().ok().map(Arc::new);
         let mut blocks = Vec::with_capacity(CFM_DILATIONS.len());
         for &d in &CFM_DILATIONS {
-            blocks.push(ConvNeXtBlockFilm::new(dev, CFM_DIM, CFM_MID, 7, d, true)?);
+            blocks.push(ConvNeXtBlockFilm::new_with_audio_ops(
+                dev,
+                CFM_DIM,
+                CFM_MID,
+                7,
+                d,
+                true,
+                audio_ops.clone(),
+            )?);
         }
         Ok(Self {
             in_proj: Linear::new(dev, 2 * n_mel + h_dim, CFM_DIM, true)?,

@@ -259,6 +259,52 @@ pub struct SdpaFwdParams {
     pub _pad: u32,
 }
 
+/// `#[repr(C)]` parameters for single-launch varlen `cu_seqlens` causal SDPA forward & backward.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SdpaVarlenParams {
+    /// Total packed tokens across all segments (including any bucket padding).
+    pub total_tokens: u32,
+    /// Number of query heads.
+    pub n_heads: u32,
+    /// Number of KV heads (`n_heads % kv_heads == 0`).
+    pub kv_heads: u32,
+    /// Per-head dimension (`<= 256`).
+    pub head_dim: u32,
+    /// Number of packed segments in `cu_seqlens` (`0` means `cu_seqlens` is padded with
+    /// `total_tokens` up to index `total_tokens`, enabling fixed-param whole-step CUDA Graphs).
+    pub num_seqs: u32,
+    /// Maximum single sequence length hint (or `total_tokens` when `num_seqs == 0`).
+    pub max_seqlen: u32,
+    /// Attention scale (`1 / sqrt(head_dim)`).
+    pub scale: f32,
+    /// `0` = overwrite `dk_f32`/`dv_f32`, `1` = accumulate into existing `dk_f32`/`dv_f32`.
+    pub accumulate_kv: u32,
+}
+
+/// `#[repr(C)]` parameters for on-GPU batched Top-K / Top-P categorical sampling
+/// ([`SharedTrainOps::sample_top_k_top_p_bf16`]).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SampleTopKTopPParams {
+    /// Batch size `B` (number of sequences sampled in parallel).
+    pub batch: u32,
+    /// Vocabulary size `V`.
+    pub vocab: u32,
+    /// Top-K truncation (`0` disables top-k).
+    pub top_k: u32,
+    /// Alignment padding.
+    pub _pad0: u32,
+    /// Softmax temperature (`0.0` = greedy argmax).
+    pub temperature: f32,
+    /// Nucleus Top-P cumulative probability cutoff (`<= 0.0` or `>= 1.0` disables top-p).
+    pub top_p: f32,
+    /// Alignment padding.
+    pub _pad1: u32,
+    /// Alignment padding.
+    pub _pad2: u32,
+}
+
 /// `#[repr(C)]` parameters for [`SharedTrainOps::copy_rows_bf16`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -568,6 +614,14 @@ pub struct SharedTrainOps<B: Backend> {
     sdpa_fwd_causal_fa2_d64_bf16: Option<B::Kernel>,
     sdpa_fwd_causal_fa2_d128_bf16: Option<B::Kernel>,
     sdpa_fwd_causal_fa2_d128_64k_bf16: Option<B::Kernel>,
+    sdpa_fwd_causal_varlen_bf16: B::Kernel,
+    sdpa_fwd_causal_varlen_fa2_d64_bf16: Option<B::Kernel>,
+    sdpa_fwd_causal_varlen_fa2_d128_bf16: Option<B::Kernel>,
+    sdpa_bwd_dq_varlen_bf16: B::Kernel,
+    sdpa_bwd_dq_varlen_nax_bf16: Option<B::Kernel>,
+    sdpa_bwd_dkv_varlen_bf16: B::Kernel,
+    sdpa_bwd_dkv_varlen_nax_bf16: Option<B::Kernel>,
+    sample_top_k_top_p_bf16: B::Kernel,
     bias_add_rows_bf16: B::Kernel,
     zero_u32: B::Kernel,
     copy_rows_bf16: B::Kernel,
@@ -719,15 +773,31 @@ impl<B: Backend> SharedTrainOps<B> {
             add_scaled_vec8_bf16: library.kernel("add_scaled_vec8_bf16").ok(),
             rope_fwd_bf16: library.kernel("rope_fwd_bf16")?,
             sdpa_fwd_causal_bf16: library.kernel("sdpa_fwd_causal_bf16")?,
-            sdpa_fwd_causal_fa2_d64_bf16: use_dense_nt_nax
+            sdpa_fwd_causal_fa2_d64_bf16: (use_dense_nt_nax || B::NAME == "Metal")
                 .then(|| library.kernel("sdpa_fwd_causal_fa2_d64_bf16").ok())
                 .flatten(),
-            sdpa_fwd_causal_fa2_d128_bf16: use_dense_nt_nax
+            sdpa_fwd_causal_fa2_d128_bf16: (use_dense_nt_nax || B::NAME == "Metal")
                 .then(|| library.kernel("sdpa_fwd_causal_fa2_d128_bf16").ok())
                 .flatten(),
             sdpa_fwd_causal_fa2_d128_64k_bf16: use_dense_nt_nax
                 .then(|| library.kernel("sdpa_fwd_causal_fa2_d128_64k_bf16").ok())
                 .flatten(),
+            sdpa_fwd_causal_varlen_bf16: library.kernel("sdpa_fwd_causal_varlen_bf16")?,
+            sdpa_fwd_causal_varlen_fa2_d64_bf16: use_dense_nt_nax
+                .then(|| library.kernel("sdpa_fwd_causal_varlen_fa2_d64_bf16").ok())
+                .flatten(),
+            sdpa_fwd_causal_varlen_fa2_d128_bf16: use_dense_nt_nax
+                .then(|| library.kernel("sdpa_fwd_causal_varlen_fa2_d128_bf16").ok())
+                .flatten(),
+            sdpa_bwd_dq_varlen_bf16: library.kernel("sdpa_bwd_dq_varlen_bf16")?,
+            sdpa_bwd_dq_varlen_nax_bf16: use_dense_nt_nax
+                .then(|| library.kernel("sdpa_bwd_dq_varlen_nax_bf16").ok())
+                .flatten(),
+            sdpa_bwd_dkv_varlen_bf16: library.kernel("sdpa_bwd_dkv_varlen_bf16")?,
+            sdpa_bwd_dkv_varlen_nax_bf16: use_dense_nt_nax
+                .then(|| library.kernel("sdpa_bwd_dkv_varlen_nax_bf16").ok())
+                .flatten(),
+            sample_top_k_top_p_bf16: library.kernel("sample_top_k_top_p_bf16")?,
             bias_add_rows_bf16: library.kernel("bias_add_rows_bf16")?,
             zero_u32: library.kernel("zero_u32")?,
             copy_rows_bf16: library.kernel("copy_rows_bf16")?,
@@ -3763,53 +3833,82 @@ impl<B: Backend> SharedTrainOps<B> {
         if params.q_len == 0 || params.kv_len == 0 {
             return Ok(());
         }
-        const FA2_FWD_80K_SMEM: usize = 81_920;
-        static NO_80K_FWD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let no_80k =
-            *NO_80K_FWD.get_or_init(|| std::env::var_os("TENSA_SDPA_FWD_NO_64K").is_some());
-        let use_80k_fwd = !no_80k
-            && params.head_dim > 64
-            && params.head_dim <= 128
-            && self.max_dynamic_smem_bytes >= FA2_FWD_80K_SMEM
-            && self.sdpa_fwd_causal_fa2_d128_64k_bf16.is_some();
-        let fa2_kernel = if params.head_dim <= 64 {
-            self.sdpa_fwd_causal_fa2_d64_bf16.as_ref()
-        } else if use_80k_fwd {
-            self.sdpa_fwd_causal_fa2_d128_64k_bf16.as_ref()
-        } else if params.head_dim <= 128 {
-            self.sdpa_fwd_causal_fa2_d128_bf16.as_ref()
-        } else {
-            None
-        };
-        if let Some(k_fa2) = fa2_kernel {
-            let gqa = (params.n_heads / params.kv_heads) as usize;
-            let heads_per_cta = if gqa.is_multiple_of(4) {
-                4
-            } else if gqa.is_multiple_of(2) {
-                2
+        if B::NAME == "Metal" {
+            let fa2_metal = if params.q_len < 8 {
+                None
+            } else if params.head_dim <= 64 {
+                self.sdpa_fwd_causal_fa2_d64_bf16.as_ref()
+            } else if params.head_dim <= 128 {
+                self.sdpa_fwd_causal_fa2_d128_bf16.as_ref()
             } else {
-                1
+                None
             };
-            let bq_rows = if use_80k_fwd { 128 } else { 64 };
-            let q_toks_per_cta = bq_rows / heads_per_cta;
-            enc.set_kernel(k_fa2)?;
-            if use_80k_fwd {
-                enc.set_dynamic_smem_bytes(FA2_FWD_80K_SMEM)?;
+            if let Some(k_fa2) = fa2_metal {
+                enc.set_kernel(k_fa2)?;
+                enc.set_buffer(0, q)?;
+                enc.set_buffer(1, k)?;
+                enc.set_buffer(2, v)?;
+                enc.set_buffer(3, out)?;
+                enc.set_buffer(4, lse_out)?;
+                enc.set_bytes(5, params)?;
+                return enc.dispatch_threadgroups(
+                    (
+                        params.n_heads as usize,
+                        (params.q_len as usize).div_ceil(64),
+                        1,
+                    ),
+                    (128, 1, 1),
+                );
             }
-            enc.set_buffer(0, q)?;
-            enc.set_buffer(1, k)?;
-            enc.set_buffer(2, v)?;
-            enc.set_buffer(3, out)?;
-            enc.set_buffer(4, lse_out)?;
-            enc.set_bytes(5, params)?;
-            return enc.dispatch_threadgroups(
-                (
-                    (params.n_heads as usize) / heads_per_cta,
-                    (params.q_len as usize).div_ceil(q_toks_per_cta),
-                    1,
-                ),
-                (128, 1, 1),
-            );
+        } else {
+            const FA2_FWD_80K_SMEM: usize = 81_920;
+            static NO_80K_FWD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let no_80k =
+                *NO_80K_FWD.get_or_init(|| std::env::var_os("TENSA_SDPA_FWD_NO_64K").is_some());
+            let use_80k_fwd = !no_80k
+                && params.head_dim > 64
+                && params.head_dim <= 128
+                && self.max_dynamic_smem_bytes >= FA2_FWD_80K_SMEM
+                && self.sdpa_fwd_causal_fa2_d128_64k_bf16.is_some();
+            let fa2_kernel = if params.head_dim <= 64 {
+                self.sdpa_fwd_causal_fa2_d64_bf16.as_ref()
+            } else if use_80k_fwd {
+                self.sdpa_fwd_causal_fa2_d128_64k_bf16.as_ref()
+            } else if params.head_dim <= 128 {
+                self.sdpa_fwd_causal_fa2_d128_bf16.as_ref()
+            } else {
+                None
+            };
+            if let Some(k_fa2) = fa2_kernel {
+                let gqa = (params.n_heads / params.kv_heads) as usize;
+                let heads_per_cta = if gqa.is_multiple_of(4) {
+                    4
+                } else if gqa.is_multiple_of(2) {
+                    2
+                } else {
+                    1
+                };
+                let bq_rows = if use_80k_fwd { 128 } else { 64 };
+                let q_toks_per_cta = bq_rows / heads_per_cta;
+                enc.set_kernel(k_fa2)?;
+                if use_80k_fwd {
+                    enc.set_dynamic_smem_bytes(FA2_FWD_80K_SMEM)?;
+                }
+                enc.set_buffer(0, q)?;
+                enc.set_buffer(1, k)?;
+                enc.set_buffer(2, v)?;
+                enc.set_buffer(3, out)?;
+                enc.set_buffer(4, lse_out)?;
+                enc.set_bytes(5, params)?;
+                return enc.dispatch_threadgroups(
+                    (
+                        (params.n_heads as usize) / heads_per_cta,
+                        (params.q_len as usize).div_ceil(q_toks_per_cta),
+                        1,
+                    ),
+                    (128, 1, 1),
+                );
+            }
         }
         enc.set_kernel(&self.sdpa_fwd_causal_bf16)?;
         enc.set_buffer(0, q)?;
@@ -3822,6 +3921,230 @@ impl<B: Backend> SharedTrainOps<B> {
             (params.n_heads as usize, params.q_len as usize, 1),
             (32, 1, 1),
         )
+    }
+
+    /// Encodes single-launch varlen `cu_seqlens` causal GQA SDPA forward across all packed
+    /// sequences (`Q/O: [T, H, D]`, `K/V: [T, H_kv, D]`, `cu_seqlens: [num_seqs + 1]` or padded
+    /// `[T + 1]` when `params.num_seqs == 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if `head_dim == 0`, `head_dim > 256`, or
+    /// `n_heads % kv_heads != 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sdpa_fwd_causal_varlen_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        q: B::View<'_>,
+        k: B::View<'_>,
+        v: B::View<'_>,
+        cu_seqlens: B::View<'_>,
+        out: B::View<'_>,
+        lse_out: B::View<'_>,
+        params: &SdpaVarlenParams,
+    ) -> Result<()> {
+        validate_sdpa_varlen_params(params, "sdpa_fwd_causal_varlen_bf16")?;
+        if params.total_tokens == 0 || params.n_heads == 0 {
+            return Ok(());
+        }
+        if B::NAME == "Metal" && params.total_tokens >= 8 {
+            let fa2 = if params.head_dim <= 64 {
+                self.sdpa_fwd_causal_varlen_fa2_d64_bf16.as_ref()
+            } else if params.head_dim <= 128 {
+                self.sdpa_fwd_causal_varlen_fa2_d128_bf16.as_ref()
+            } else {
+                None
+            };
+            if let Some(k_fa2) = fa2 {
+                enc.set_kernel(k_fa2)?;
+                enc.set_buffer(0, q)?;
+                enc.set_buffer(1, k)?;
+                enc.set_buffer(2, v)?;
+                enc.set_buffer(3, cu_seqlens)?;
+                enc.set_buffer(4, out)?;
+                enc.set_buffer(5, lse_out)?;
+                enc.set_bytes(6, params)?;
+                return enc.dispatch_threadgroups(
+                    (
+                        params.n_heads as usize,
+                        (params.total_tokens as usize).div_ceil(64),
+                        1,
+                    ),
+                    (128, 1, 1),
+                );
+            }
+        }
+        enc.set_kernel(&self.sdpa_fwd_causal_varlen_bf16)?;
+        enc.set_buffer(0, q)?;
+        enc.set_buffer(1, k)?;
+        enc.set_buffer(2, v)?;
+        enc.set_buffer(3, cu_seqlens)?;
+        enc.set_buffer(4, out)?;
+        enc.set_buffer(5, lse_out)?;
+        enc.set_bytes(6, params)?;
+        enc.dispatch_threadgroups(
+            (params.n_heads as usize, params.total_tokens as usize, 1),
+            (32, 1, 1),
+        )
+    }
+
+    /// Encodes single-launch varlen `cu_seqlens` causal GQA SDPA backward (Pass A: `dQ + lse +
+    /// delta`, Pass B: atomic-free FP32 `dK + dV`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid head dims or GQA ratio.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sdpa_bwd_varlen_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        q: B::View<'_>,
+        k: B::View<'_>,
+        v: B::View<'_>,
+        o: B::View<'_>,
+        do_in: B::View<'_>,
+        cu_seqlens: B::View<'_>,
+        dq: B::View<'_>,
+        lse_buf: B::View<'_>,
+        delta_buf: B::View<'_>,
+        dk_f32: B::View<'_>,
+        dv_f32: B::View<'_>,
+        params: &SdpaVarlenParams,
+    ) -> Result<()> {
+        validate_sdpa_varlen_params(params, "sdpa_bwd_varlen_bf16")?;
+        if params.total_tokens == 0 || params.n_heads == 0 {
+            return Ok(());
+        }
+        let use_nax = B::NAME == "Metal"
+            && params.total_tokens >= 16
+            && params.head_dim.is_multiple_of(64)
+            && params.head_dim <= 256;
+        if use_nax
+            && let (Some(k_dq), Some(k_dkv)) = (
+                self.sdpa_bwd_dq_varlen_nax_bf16.as_ref(),
+                self.sdpa_bwd_dkv_varlen_nax_bf16.as_ref(),
+            )
+        {
+            let d_chunks = (params.head_dim as usize).div_ceil(256);
+            enc.set_kernel(k_dq)?;
+            enc.set_buffer(0, B::reborrow(q))?;
+            enc.set_buffer(1, B::reborrow(k))?;
+            enc.set_buffer(2, B::reborrow(v))?;
+            enc.set_buffer(3, o)?;
+            enc.set_buffer(4, B::reborrow(do_in))?;
+            enc.set_buffer(5, B::reborrow(cu_seqlens))?;
+            enc.set_buffer(6, dq)?;
+            enc.set_buffer(7, B::reborrow(lse_buf))?;
+            enc.set_buffer(8, B::reborrow(delta_buf))?;
+            enc.set_bytes(9, params)?;
+            enc.dispatch_threadgroups(
+                (
+                    d_chunks,
+                    (params.total_tokens as usize).div_ceil(32),
+                    params.n_heads as usize,
+                ),
+                (128, 1, 1),
+            )?;
+            enc.encoder_barrier()?;
+
+            enc.set_kernel(k_dkv)?;
+            enc.set_buffer(0, q)?;
+            enc.set_buffer(1, k)?;
+            enc.set_buffer(2, v)?;
+            enc.set_buffer(3, do_in)?;
+            enc.set_buffer(4, lse_buf)?;
+            enc.set_buffer(5, delta_buf)?;
+            enc.set_buffer(6, cu_seqlens)?;
+            enc.set_buffer(7, dk_f32)?;
+            enc.set_buffer(8, dv_f32)?;
+            enc.set_bytes(9, params)?;
+            return enc.dispatch_threadgroups(
+                (
+                    d_chunks,
+                    (params.total_tokens as usize).div_ceil(16),
+                    params.kv_heads as usize,
+                ),
+                (128, 1, 1),
+            );
+        }
+
+        enc.set_kernel(&self.sdpa_bwd_dq_varlen_bf16)?;
+        enc.set_buffer(0, B::reborrow(q))?;
+        enc.set_buffer(1, B::reborrow(k))?;
+        enc.set_buffer(2, B::reborrow(v))?;
+        enc.set_buffer(3, o)?;
+        enc.set_buffer(4, B::reborrow(do_in))?;
+        enc.set_buffer(5, B::reborrow(cu_seqlens))?;
+        enc.set_buffer(6, dq)?;
+        enc.set_buffer(7, B::reborrow(lse_buf))?;
+        enc.set_buffer(8, B::reborrow(delta_buf))?;
+        enc.set_bytes(9, params)?;
+        enc.dispatch_threadgroups(
+            (params.n_heads as usize, params.total_tokens as usize, 1),
+            (32, 1, 1),
+        )?;
+        enc.encoder_barrier()?;
+
+        enc.set_kernel(&self.sdpa_bwd_dkv_varlen_bf16)?;
+        enc.set_buffer(0, q)?;
+        enc.set_buffer(1, k)?;
+        enc.set_buffer(2, v)?;
+        enc.set_buffer(3, do_in)?;
+        enc.set_buffer(4, lse_buf)?;
+        enc.set_buffer(5, delta_buf)?;
+        enc.set_buffer(6, cu_seqlens)?;
+        enc.set_buffer(7, dk_f32)?;
+        enc.set_buffer(8, dv_f32)?;
+        enc.set_bytes(9, params)?;
+        enc.dispatch_threadgroups(
+            (params.kv_heads as usize, params.total_tokens as usize, 1),
+            (32, 1, 1),
+        )
+    }
+
+    /// Encodes on-GPU batched Top-K / Top-P categorical sampling over BF16 logits `[batch, vocab]`,
+    /// writing compact `(token_id, logprob, entropy)` per sequence with zero `[B, V]` logits D2H.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if `vocab == 0` or `temperature < 0` or non-finite.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_top_k_top_p_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        logits: B::View<'_>,
+        u_vals: B::View<'_>,
+        out_tokens: B::View<'_>,
+        out_logprobs: B::View<'_>,
+        out_entropies: B::View<'_>,
+        params: &SampleTopKTopPParams,
+    ) -> Result<()> {
+        if params.vocab == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "sample_top_k_top_p_bf16",
+                reason: "vocab must be >= 1".to_owned(),
+            });
+        }
+        if !params.temperature.is_finite() || params.temperature < 0.0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "sample_top_k_top_p_bf16",
+                reason: format!(
+                    "temperature must be finite >= 0, got {}",
+                    params.temperature
+                ),
+            });
+        }
+        if params.batch == 0 {
+            return Ok(());
+        }
+        enc.set_kernel(&self.sample_top_k_top_p_bf16)?;
+        enc.set_buffer(0, logits)?;
+        enc.set_buffer(1, u_vals)?;
+        enc.set_buffer(2, out_tokens)?;
+        enc.set_buffer(3, out_logprobs)?;
+        enc.set_buffer(4, out_entropies)?;
+        enc.set_bytes(5, params)?;
+        enc.dispatch_threadgroups((params.batch as usize, 1, 1), (256, 1, 1))
     }
 
     /// Encodes in-place row-wise BF16 bias addition `y[r, c] += bias[c]`.
@@ -3954,6 +4277,25 @@ fn validate_quant_view<B: Backend>(kernel: &'static str, w: QuantView<'_, B>) ->
             reason: format!(
                 "invalid quantized weight dims [{}, {}] for group_size={}",
                 w.out_dim, w.in_dim, w.group_size
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_sdpa_varlen_params(p: &SdpaVarlenParams, kernel: &'static str) -> Result<()> {
+    if p.head_dim == 0 || p.head_dim > 256 {
+        return Err(BackendError::InvalidArgs {
+            kernel,
+            reason: format!("requires 1 <= head_dim <= 256, got {}", p.head_dim),
+        });
+    }
+    if p.kv_heads == 0 || !p.n_heads.is_multiple_of(p.kv_heads) {
+        return Err(BackendError::InvalidArgs {
+            kernel,
+            reason: format!(
+                "requires n_heads ({}) divisible by kv_heads ({})",
+                p.n_heads, p.kv_heads
             ),
         });
     }

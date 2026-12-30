@@ -117,6 +117,17 @@ pub(super) fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
             epochs: Some(recipe.train.epochs),
             rank: Some(recipe.model.rank),
             max_seq_len: Some(recipe.data.max_seq_len),
+            micro_batch: if recipe.train.micro_batch > 0 {
+                recipe.train.micro_batch.to_string()
+            } else {
+                "auto".to_owned()
+            },
+            pack_tokens: if recipe.data.pack_tokens > 0 {
+                recipe.data.pack_tokens.to_string()
+            } else {
+                "auto".to_owned()
+            },
+            checkpointing: "auto".to_owned(),
             targets: recipe.model.targets,
             neftune: recipe.train.neftune_alpha,
             eval_every_steps: (recipe.train.eval_every_steps > 0)
@@ -165,6 +176,7 @@ pub(super) fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                 batch: recipe.train.batch,
                 micro_batch: recipe.train.micro_batch,
                 pack_tokens: recipe.data.pack_tokens,
+                checkpointing: "auto".to_owned(),
                 max_seq_len: recipe.data.max_seq_len,
                 raw_prompt: false,
                 system: recipe.data.system,
@@ -203,6 +215,7 @@ pub(super) fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                 TrainFullArgs {
                     model: effective_model,
                     data: PathBuf::from(recipe.data.train_path),
+                    eval_data: recipe.data.eval_path.map(PathBuf::from),
                     out: recipe.train.out,
                     checkpoint_dir: recipe.train.checkpoint_dir,
                     resume: recipe.train.resume,
@@ -211,6 +224,11 @@ pub(super) fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                     freeze_embeddings: false,
                     epochs: recipe.train.epochs,
                     batch: recipe.train.batch,
+                    micro_batch: recipe.train.micro_batch,
+                    pack_tokens: recipe.data.pack_tokens,
+                    checkpointing: "auto".to_owned(),
+                    early_stop_patience: recipe.train.early_stop_patience,
+                    eval_every_steps: recipe.train.eval_every_steps,
                     max_seq_len: recipe.data.max_seq_len,
                     system: recipe.data.system,
                     lr: recipe.optimizer.lr,
@@ -511,6 +529,7 @@ pub(super) fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                 TrainFullArgs {
                     model: chosen_model,
                     data: PathBuf::from(recipe.data.train_path),
+                    eval_data: recipe.data.eval_path.map(PathBuf::from),
                     out: recipe.train.out,
                     checkpoint_dir: recipe.train.checkpoint_dir,
                     save_every: recipe.train.save_every_steps as u64,
@@ -519,6 +538,11 @@ pub(super) fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                     freeze_embeddings: matches!(mm_cfg.llm_policy, SubmodulePolicy::Freeze),
                     epochs: recipe.train.epochs,
                     batch: recipe.train.batch,
+                    micro_batch: recipe.train.micro_batch,
+                    pack_tokens: recipe.data.pack_tokens,
+                    checkpointing: "auto".to_owned(),
+                    early_stop_patience: recipe.train.early_stop_patience,
+                    eval_every_steps: recipe.train.eval_every_steps,
                     max_seq_len: recipe.data.max_seq_len,
                     system: recipe.data.system,
                     lr: recipe.optimizer.lr,
@@ -717,6 +741,7 @@ pub(super) fn run_train_sweep(args: TrainSweepArgs) -> Result<()> {
             batch_size: cfg.batch,
             micro_batch: cfg.micro_batch,
             pack_tokens: cfg.pack_tokens,
+            checkpointing: tensa_lm_train::CheckpointingMode::Auto,
             val_ratio: if eval_examples.is_some() { 0.0 } else { 0.1 },
             early_stop_patience: cfg.early_stop_patience,
             compare_samples: 0,

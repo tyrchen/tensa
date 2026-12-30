@@ -271,6 +271,64 @@ pub struct DpoEvalStats {
     pub num_pairs: usize,
 }
 
+/// Maximum packed tokens per batched logprob / linear-backward GPU launch in RL/DPO.
+const RL_MAX_PACK_TOKENS: usize = 4096;
+
+/// Evaluates per-token target logprobs for `examples` using packed varlen batches (chunked at
+/// `RL_MAX_PACK_TOKENS` to cap peak activation VRAM).
+fn forward_logprobs_chunked<B: Backend>(
+    trainer: &mut CausalLoraTrainer<B>,
+    examples: &[&CausalExample],
+    apply_lora: bool,
+) -> Result<Vec<Vec<f32>>> {
+    let mut out = Vec::with_capacity(examples.len());
+    let mut start = 0_usize;
+    while start < examples.len() {
+        let mut end = start;
+        let mut tok_acc = 0_usize;
+        while end < examples.len() {
+            let next_len = examples[end].seq_len();
+            if end > start && tok_acc + next_len > RL_MAX_PACK_TOKENS {
+                break;
+            }
+            tok_acc += next_len;
+            end += 1;
+        }
+        let batch_out = trainer.forward_logprobs_batch(&examples[start..end], apply_lora)?;
+        for item in batch_out {
+            out.push(item.logprobs);
+        }
+        start = end;
+    }
+    Ok(out)
+}
+
+/// Runs packed varlen linear backward passes for `(examples, coeffs)` chunked at
+/// `RL_MAX_PACK_TOKENS` to maximize GPU utilization while bounding activation VRAM.
+fn forward_backward_linear_chunked<B: Backend>(
+    trainer: &mut CausalLoraTrainer<B>,
+    examples: &[&CausalExample],
+    coeffs: &[&[f32]],
+) -> Result<()> {
+    let mut start = 0_usize;
+    while start < examples.len() {
+        let mut end = start;
+        let mut tok_acc = 0_usize;
+        while end < examples.len() {
+            let next_len = examples[end].seq_len();
+            if end > start && tok_acc + next_len > RL_MAX_PACK_TOKENS {
+                break;
+            }
+            tok_acc += next_len;
+            end += 1;
+        }
+        let _ =
+            trainer.forward_backward_linear_batch(&examples[start..end], &coeffs[start..end])?;
+        start = end;
+    }
+    Ok(())
+}
+
 /// Evaluates reference-policy logprobs for a slice of examples with zero extra GPU VRAM:
 /// - When `ref_snapshot` is `None`, runs `apply_lora = false` (frozen base model).
 /// - When `ref_snapshot` is `Some(snap)` (multi-stage `SFT -> DPO/GRPO` via `--init-adapter`),
@@ -283,21 +341,13 @@ fn eval_ref_logprobs_batch<B: Backend>(
     ref_snapshot: Option<&LoraAdapterSnapshot>,
 ) -> Result<Vec<Vec<f32>>> {
     let Some(ref_snap) = ref_snapshot else {
-        let mut out = Vec::with_capacity(examples.len());
-        for ex in examples {
-            out.push(trainer.forward_logprobs(ex, false)?.logprobs);
-        }
-        return Ok(out);
+        return forward_logprobs_chunked(trainer, examples, false);
     };
 
     let active_snap = trainer.snapshot()?;
     let eval_res = (|| -> Result<Vec<Vec<f32>>> {
         trainer.restore_snapshot(ref_snap)?;
-        let mut out = Vec::with_capacity(examples.len());
-        for ex in examples {
-            out.push(trainer.forward_logprobs(ex, true)?.logprobs);
-        }
-        Ok(out)
+        forward_logprobs_chunked(trainer, examples, true)
     })();
     let restore_res = trainer.restore_snapshot(&active_snap);
     let logprobs = eval_res?;
@@ -346,6 +396,7 @@ pub fn eval_dpo_dataset_with_ref<B: Backend>(
         ref_examples.push(&pair.rejected);
     }
     let ref_lps = eval_ref_logprobs_batch(trainer, &ref_examples, ref_snapshot)?;
+    let cur_lps = forward_logprobs_chunked(trainer, &ref_examples, true)?;
 
     let mut loss_sum = 0.0_f64;
     let mut margin_sum = 0.0_f64;
@@ -353,13 +404,13 @@ pub fn eval_dpo_dataset_with_ref<B: Backend>(
     for (idx, pair) in pairs.iter().enumerate() {
         let ref_c = &ref_lps[idx * 2];
         let ref_r = &ref_lps[idx * 2 + 1];
-        let cur_c = trainer.forward_logprobs(&pair.chosen, true)?;
-        let cur_r = trainer.forward_logprobs(&pair.rejected, true)?;
+        let cur_c = &cur_lps[idx * 2];
+        let cur_r = &cur_lps[idx * 2 + 1];
         let g = compute_dpo_token_coeffs(
-            &cur_c.logprobs,
+            cur_c,
             ref_c,
             &pair.chosen.targets,
-            &cur_r.logprobs,
+            cur_r,
             ref_r,
             &pair.rejected.targets,
             beta,
@@ -428,31 +479,32 @@ pub fn dpo_step_batch_with_ref<B: Backend>(
             "DPO batch must be non-empty".to_owned(),
         ));
     }
-    let mut ref_examples: Vec<&CausalExample> = Vec::with_capacity(batch.len() * 2);
+    let mut all_examples: Vec<&CausalExample> = Vec::with_capacity(batch.len() * 2);
     for &pair in batch {
-        ref_examples.push(&pair.chosen);
-        ref_examples.push(&pair.rejected);
+        all_examples.push(&pair.chosen);
+        all_examples.push(&pair.rejected);
     }
-    let ref_lps = eval_ref_logprobs_batch(trainer, &ref_examples, ref_snapshot)?;
+    let ref_lps = eval_ref_logprobs_batch(trainer, &all_examples, ref_snapshot)?;
+    let cur_lps = forward_logprobs_chunked(trainer, &all_examples, true)?;
 
     trainer.zero_grad()?;
     let inv_b = 1.0_f32 / (batch.len() as f32);
     let mut loss_sum = 0.0_f64;
     let mut margin_sum = 0.0_f64;
     let mut correct = 0_usize;
+    let mut all_coeffs: Vec<Vec<f32>> = Vec::with_capacity(batch.len() * 2);
 
     for (idx, &pair) in batch.iter().enumerate() {
         let ref_c = &ref_lps[idx * 2];
         let ref_r = &ref_lps[idx * 2 + 1];
-        // Current policy logprobs
-        let cur_c = trainer.forward_logprobs(&pair.chosen, true)?;
-        let cur_r = trainer.forward_logprobs(&pair.rejected, true)?;
+        let cur_c = &cur_lps[idx * 2];
+        let cur_r = &cur_lps[idx * 2 + 1];
 
         let dpo = compute_dpo_token_coeffs(
-            &cur_c.logprobs,
+            cur_c,
             ref_c,
             &pair.chosen.targets,
-            &cur_r.logprobs,
+            cur_r,
             ref_r,
             &pair.rejected.targets,
             beta,
@@ -463,11 +515,13 @@ pub fn dpo_step_batch_with_ref<B: Backend>(
         if dpo.margin_correct {
             correct += 1;
         }
-
-        // Exact per-token backward through 1.00 MiB Apple CCE
-        let _ = trainer.forward_backward_linear(&pair.chosen, &dpo.coeffs_chosen)?;
-        let _ = trainer.forward_backward_linear(&pair.rejected, &dpo.coeffs_rejected)?;
+        all_coeffs.push(dpo.coeffs_chosen);
+        all_coeffs.push(dpo.coeffs_rejected);
     }
+
+    // Batched packed linear backward through 1.00 MiB Apple CCE
+    let coeff_slices: Vec<&[f32]> = all_coeffs.iter().map(Vec::as_slice).collect();
+    forward_backward_linear_chunked(trainer, &all_examples, &coeff_slices)?;
 
     let optim = trainer.optim_step(lr)?;
     let n = batch.len() as f64;
@@ -857,17 +911,19 @@ impl<B: Backend> GenerativeGrpoTrainer<B> {
         let mut first_ep_diff_sum = 0.0_f64;
         let mut first_ep_diff_max = 0.0_f64;
 
+        let active_ex_refs: Vec<&CausalExample> = collected.iter().map(|c| &c.example).collect();
         for ppo_ep in 0..self.config.ppo_epochs {
             self.trainer.zero_grad()?;
+            let cur_lps = forward_logprobs_chunked(&mut self.trainer, &active_ex_refs, true)?;
             let mut loss_sum = 0.0_f64;
             let mut kl_sum = 0.0_f64;
             let mut clip_sum = 0.0_f64;
+            let mut token_coeffs_owned: Vec<Vec<f32>> = Vec::with_capacity(collected.len());
 
-            for item in &collected {
-                let cur_fwd = self.trainer.forward_logprobs(&item.example, true)?;
+            for (item, cur_lp) in collected.iter().zip(&cur_lps) {
                 let seq_grad = compute_policy_token_coeffs(
                     self.config.policy_loss,
-                    &cur_fwd.logprobs,
+                    cur_lp,
                     &item.rollout.sampling_logprobs,
                     &item.ref_logprobs,
                     &item.example.targets,
@@ -886,10 +942,10 @@ impl<B: Backend> GenerativeGrpoTrainer<B> {
                         first_ep_diff_max = seq_grad.max_sample_train_diff;
                     }
                 }
-                let _ = self
-                    .trainer
-                    .forward_backward_linear(&item.example, &seq_grad.token_coeffs)?;
+                token_coeffs_owned.push(seq_grad.token_coeffs);
             }
+            let coeff_slices: Vec<&[f32]> = token_coeffs_owned.iter().map(Vec::as_slice).collect();
+            forward_backward_linear_chunked(&mut self.trainer, &active_ex_refs, &coeff_slices)?;
             last_optim = self.trainer.optim_step(lr)?;
             let count_f = collected.len().max(1) as f64;
             last_loss = loss_sum;
