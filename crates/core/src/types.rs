@@ -13,6 +13,7 @@ use thiserror::Error;
 
 /// Error returned when constructing a strongly-typed domain primitive from an out-of-domain value.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum DomainValidationError {
     /// Value violated a numeric domain constraint.
     #[error("invalid {name}: {reason}")]

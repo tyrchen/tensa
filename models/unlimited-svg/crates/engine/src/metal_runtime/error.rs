@@ -67,6 +67,7 @@ impl From<tensa_core::BackendError> for MetalError {
                 Self::Execution(other.to_string())
             }
             tensa_core::BackendError::Io(io) => Self::Io(io),
+            other => Self::Execution(other.to_string()),
         }
     }
 }

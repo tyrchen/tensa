@@ -7,6 +7,7 @@ pub type Result<T> = std::result::Result<T, RuntimeError>;
 
 /// Errors produced by model scheduling, memory budgeting, job tracking, or artifact storage.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum RuntimeError {
     /// Requested model ID is not registered in the runtime catalog.
     #[error("model '{0}' is not registered")]

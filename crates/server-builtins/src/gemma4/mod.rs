@@ -164,12 +164,7 @@ fn map_runtime_err(err: RuntimeError) -> Gemma4ApiError {
         }
         RuntimeError::ModelBusy { .. } => Gemma4ApiError::overloaded(err.to_string()),
         RuntimeError::InvalidArgument(_) => Gemma4ApiError::bad_request(err.to_string()),
-        RuntimeError::LoadFailed { .. }
-        | RuntimeError::JobNotFound(_)
-        | RuntimeError::ArtifactNotFound(_)
-        | RuntimeError::Backend(_)
-        | RuntimeError::Sqlite(_)
-        | RuntimeError::Io(_) => Gemma4ApiError::internal(err.to_string()),
+        _ => Gemma4ApiError::internal(err.to_string()),
     }
 }
 

@@ -294,11 +294,12 @@ import re
 import subprocess
 import sys
 import time
+import tomllib
 import urllib.request
 from pathlib import Path
 
 # Publish all 48 public tensa crates in strict topological order
-# (`clade:RFC-157`, `clade:RFC-159`, `clade:DES-566`, `clade:DES-575`).
+# (`clade:RFC-157`, `clade:RFC-159`, `clade:DES-566`, `clade:DES-575`, `clade:RFC-171`).
 crates = [
     # Foundation & core compute
     "tensa-core", "tensa-hub", "tensa-metal-build", "tensa-pocketpy-sys", "tensa-cpu", "tensa-cuda",
@@ -319,6 +320,32 @@ crates = [
     "tensa-server-builtins",
 ]
 
+def parse_ver(s: str) -> tuple[int, int, int]:
+    base = s.split("-", 1)[0].split("+", 1)[0]
+    parts = [int(p) for p in base.split(".")]
+    while len(parts) < 3:
+        parts.append(0)
+    return parts[0], parts[1], parts[2]
+
+def caret_matches(req: str, ver: str) -> bool:
+    req = req.strip()
+    if req.startswith("^"):
+        req = req[1:]
+    if any(op in req for op in (",", "<", ">", "=", "~", "*")):
+        return True
+    r = [int(p) for p in req.split(".")]
+    v = parse_ver(ver)
+    r_pad = (r + [0, 0, 0])[:3]
+    if v < tuple(r_pad):
+        return False
+    if r[0] > 0:
+        return v[0] == r[0]
+    if len(r) >= 2 and r[1] > 0:
+        return v[0] == 0 and v[1] == r[1]
+    if len(r) >= 3:
+        return v == tuple(r_pad)
+    return v[0] == 0 and v[1] == 0
+
 metadata = json.loads(subprocess.check_output(
     ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]
 ))
@@ -328,7 +355,15 @@ for crate in crates:
     if crate not in packages or crate in versions:
         sys.exit(f"Unknown or duplicate release crate: {crate}")
     pkg = packages[crate]
-    root = Path(pkg["manifest_path"]).parent
+    manifest = Path(pkg["manifest_path"])
+    root = manifest.parent
+    manifest_toml = tomllib.loads(manifest.read_text())
+    pkg_ver = manifest_toml.get("package", {}).get("version")
+    if not isinstance(pkg_ver, str):
+        sys.exit(
+            f"{crate}: published crates must declare an explicit `version = \"X.Y.Z\"` "
+            f"(not `version.workspace = true`, clade:RFC-171)"
+        )
     if pkg["publish"] is not None and "crates-io" not in pkg["publish"]:
         sys.exit(f"{crate}: publishing to crates.io is disabled")
     for key in ("description", "repository", "readme"):
@@ -349,9 +384,30 @@ for crate in crates:
             sys.exit(f"{crate}: publish {name} first")
         if dep["req"] == "*":
             sys.exit(f"{crate}: missing registry version for {name}")
+        if not caret_matches(dep["req"], versions[name]):
+            sys.exit(
+                f"{crate}: dependency `{name} = \"{dep['req']}\"` is not SemVer-compatible "
+                f"with workspace version {versions[name]}"
+            )
     versions[crate] = pkg["version"]
 
-print(f"crates.io metadata and publish order OK for {len(crates)} crates")
+# Validate release-plz.toml aligns with workspace members (clade:RFC-171).
+release_plz_path = Path("release-plz.toml")
+if not release_plz_path.is_file():
+    sys.exit("Missing release-plz.toml at workspace root (clade:RFC-171)")
+rp_cfg = tomllib.loads(release_plz_path.read_text())
+if rp_cfg.get("workspace", {}).get("features_always_increment_minor", False) is not False:
+    sys.exit("release-plz.toml: [workspace].features_always_increment_minor must be false")
+rp_pkgs = {p["name"]: p for p in rp_cfg.get("package", []) if "name" in p}
+unpublished = sorted(set(packages) - set(crates))
+for name in unpublished:
+    if rp_pkgs.get(name, {}).get("release") is not False:
+        sys.exit(f"release-plz.toml: unpublished crate `{name}` must set `release = false`")
+
+print(
+    f"crates.io metadata, independent SemVer, release-plz.toml, and publish order OK "
+    f"for {len(crates)} crates ({len(unpublished)} unpublished excluded)"
+)
 if sys.argv[1:] != ["--publish"]:
     sys.exit(0)
 
@@ -380,9 +436,12 @@ def is_published(crate: str, version: str) -> bool:
     except Exception:
         return False
 
+published_count = 0
+skipped_count = 0
 for crate, version in versions.items():
     if is_published(crate, version):
         print(f"SKIP {crate}@{version} (already on crates.io)", flush=True)
+        skipped_count += 1
         continue
     attempt = 0
     while True:
@@ -394,6 +453,7 @@ for crate, version in versions.items():
         out = (p.stdout or "") + "\n" + (p.stderr or "")
         if p.returncode == 0 or "already exists" in out:
             print(f"OK {crate}@{version}", flush=True)
+            published_count += 1
             break
         m = re.search(
             r"try again after ([A-Za-z]{3}, [0-9]{2} [A-Za-z]{3} [0-9]{4} [0-9:]{8} GMT)",
@@ -430,12 +490,25 @@ for crate, version in versions.items():
             break
         time.sleep(5)
 
-print(f"All {len(crates)} tensa crates processed.", flush=True)
+print(
+    f"Done: {published_count} published, {skipped_count} skipped (unchanged), {len(crates)} total.",
+    flush=True,
+)
 endef
 export PUBLISH_CRATES_PY
 
 check-crate-metadata:
 	@python3 -c "$$PUBLISH_CRATES_PY"
+
+# Preview incremental per-crate version bumps and SemVer checks locally (clade:RFC-171).
+release-plan:
+	@command -v release-plz >/dev/null 2>&1 || { echo "release-plz not installed: run 'cargo install --locked release-plz'" >&2; exit 1; }
+	@release-plz update --dry-run
+
+# Run cargo-semver-checks against crates.io for Tier-1/facade crates (or CRATE=<name>).
+semver-check:
+	@command -v cargo-semver-checks >/dev/null 2>&1 || { echo "cargo-semver-checks not installed: run 'cargo install --locked cargo-semver-checks'" >&2; exit 1; }
+	@cargo semver-checks check-release $(if $(CRATE),-p $(CRATE),-p tensa-core -p tensa-hub -p tensa-runtime -p tensa-server -p tensa)
 
 # Publish locally with idempotency, index propagation waits and RFC2822 backoff.
 # Pass DRY_RUN=1 to package the entire graph and check sizes without uploading.
@@ -465,4 +538,4 @@ cosyvoice3-golden-synthetic:
 	python3 models/cosyvoice3/scripts/convert_weights.py \
 		--export-synthetic-golden "$(or $(COSYVOICE3_GOLDEN_OUT),target/cosyvoice3-golden)"
 
-.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp bench-inkling2 bench-nemotron golden-check golden-record web-install web-dev web-build build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-hub-safety check-boundaries-static check-lifecycle check-crate-metadata publish-crates release update-submodule cosyvoice3-convert cosyvoice3-golden-synthetic
+.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp bench-inkling2 bench-nemotron golden-check golden-record web-install web-dev web-build build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-hub-safety check-boundaries-static check-lifecycle check-crate-metadata release-plan semver-check publish-crates release update-submodule cosyvoice3-convert cosyvoice3-golden-synthetic

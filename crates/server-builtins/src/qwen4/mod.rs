@@ -171,12 +171,7 @@ fn map_runtime_err(err: RuntimeError) -> ApiError {
         }
         RuntimeError::ModelBusy { .. } => ApiError::overloaded(err.to_string()),
         RuntimeError::InvalidArgument(_) => ApiError::bad_request(err.to_string()),
-        RuntimeError::LoadFailed { .. }
-        | RuntimeError::JobNotFound(_)
-        | RuntimeError::ArtifactNotFound(_)
-        | RuntimeError::Backend(_)
-        | RuntimeError::Sqlite(_)
-        | RuntimeError::Io(_) => ApiError::internal(err.to_string()),
+        _ => ApiError::internal(err.to_string()),
     }
 }
 

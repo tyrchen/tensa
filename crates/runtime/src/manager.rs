@@ -181,6 +181,7 @@ pub struct RuntimeStatus {
 
 /// Live events emitted over `/v1/runtime/events` (SSE) to drive Studio's top resource bar.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(
     tag = "type",
     rename_all = "camelCase",

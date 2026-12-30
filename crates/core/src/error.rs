@@ -46,6 +46,7 @@ impl std::fmt::Display for InsufficientMemoryError {
 /// Errors returned by device initialization, kernel library loading, memory allocation,
 /// checkpoint loading, or kernel dispatch on any GPU backend.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum BackendError {
     /// No usable GPU device was detected on the host.
     #[error("no GPU device available on this host")]

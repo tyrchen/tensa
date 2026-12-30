@@ -65,6 +65,7 @@ impl From<tensa_core::BackendError> for MetalError {
                 path: PathBuf::new(),
                 source,
             },
+            other => Self::Execution(other.to_string()),
         }
     }
 }

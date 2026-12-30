@@ -155,12 +155,7 @@ fn map_runtime_err(err: RuntimeError) -> NemotronApiError {
         }
         RuntimeError::ModelBusy { .. } => NemotronApiError::overloaded(err.to_string()),
         RuntimeError::InvalidArgument(_) => NemotronApiError::bad_request(err.to_string()),
-        RuntimeError::LoadFailed { .. }
-        | RuntimeError::JobNotFound(_)
-        | RuntimeError::ArtifactNotFound(_)
-        | RuntimeError::Backend(_)
-        | RuntimeError::Sqlite(_)
-        | RuntimeError::Io(_) => NemotronApiError::internal(err.to_string()),
+        _ => NemotronApiError::internal(err.to_string()),
     }
 }
 

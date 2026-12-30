@@ -108,10 +108,7 @@ pub fn error_response(err: RuntimeError) -> Response {
             }),
         )
             .into_response(),
-        RuntimeError::LoadFailed { .. }
-        | RuntimeError::Backend(_)
-        | RuntimeError::Sqlite(_)
-        | RuntimeError::Io(_) => (
+        _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorBody {
                 error: err.to_string(),

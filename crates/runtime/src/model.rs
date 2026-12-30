@@ -8,6 +8,7 @@ use crate::error::Result;
 
 /// High-level user-facing capability served by a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "camelCase")]
 pub enum ModelCapability {
     /// Text generation / chat completions / responses.
