@@ -339,7 +339,7 @@ fn align_up(offset: u64, align: u64) -> u64 {
 
 fn gguf_arch_name(cfg: &CausalLmConfig) -> &'static str {
     match cfg.family {
-        CausalLmFamily::Llama | CausalLmFamily::Mistral => "llama",
+        CausalLmFamily::Llama | CausalLmFamily::Mistral | CausalLmFamily::Hunyuan => "llama",
         CausalLmFamily::Qwen2 => "qwen2",
         CausalLmFamily::Qwen3 => "qwen3",
         CausalLmFamily::Gemma => "gemma",

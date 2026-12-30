@@ -175,6 +175,7 @@ fn build_tiny_lm<B: TrainBackend>(
             CausalLmFamily::Gemma2 => "gemma2",
             CausalLmFamily::Gemma3 => "gemma3",
             CausalLmFamily::Gemma4 => "gemma4",
+            CausalLmFamily::Hunyuan => "hunyuan_v1_dense",
         }
         .to_owned(),
         vocab_size: vocab,

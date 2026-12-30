@@ -22,10 +22,12 @@ pub mod artifact;
 pub mod asr_train;
 pub mod backbone_dispatch;
 pub mod backbone_registry;
+pub mod batch_jsonl;
 pub mod checkpoint;
 pub mod composable;
 pub mod compute;
 pub mod config;
+pub mod continuous_batch;
 pub mod data;
 pub mod decision;
 mod decoder;
@@ -48,7 +50,9 @@ pub mod moe_recipes;
 pub mod multimodal;
 pub mod nemotron_train;
 pub mod packing;
+pub mod paged_kv;
 pub mod plan;
+pub mod prefix_cache;
 pub mod probe;
 pub mod qwen4_train;
 pub mod recipe_config;
@@ -101,6 +105,11 @@ pub use backbone_dispatch::{
 pub use backbone_registry::{
     BackboneCapabilities, BackboneFamily, BackboneRegistry, TrainableBackbone,
 };
+pub use batch_jsonl::{
+    BatchInferColtMetric, BatchJsonlInputRecord, BatchJsonlOutputRecord, ResumableJsonlWriter,
+    ResumeRecoveryReport, format_batch_infer_colt_metric, load_batch_jsonl_inputs,
+    prepare_resumable_jsonl_output,
+};
 pub use checkpoint::{
     AsyncCheckpointStats, AsyncCheckpointWriter, TrainingResumeMeta, run_with_oom_backoff,
     write_atomic_dir, write_atomic_dir_with,
@@ -118,6 +127,10 @@ pub use compute::{
     resolve_compute_target,
 };
 pub use config::{CausalLmConfig, CausalLmFamily, LayerAttnKind, LayerAttnSpec};
+pub use continuous_batch::{
+    BatchRequest, CompletedRequest, ContinuousBatchConfig, ContinuousBatchEngine,
+    ContinuousBatchStats, DECODE_BATCH_BUCKETS, FinishReason, select_decode_bucket,
+};
 pub use data::{
     CausalExample, ChatMessage, DatasetSamplePreview, DetectedDatasetKind, DpoExample,
     GrpoPromptExample, count_parquet_rows, detect_dataset_kind, load_dpo_dataset, load_dpo_jsonl,
@@ -199,10 +212,14 @@ pub use packing::{
     PackedVarlenBin, VarlenPackConfig, VarlenPackSummary, build_block_diagonal_causal_mask,
     pack_varlen_sequences, verify_zero_cross_doc_leakage,
 };
+pub use paged_kv::{
+    BlockId, BlockLease, KvCacheDType, PagedKvCache, PagedKvStats, compute_auto_kv_blocks,
+};
 pub use plan::{
     RecommendedTarget, TrainPlanMode, TrainPlanRequest, TrainingPlan, count_jsonl_examples,
     estimate_training_plan,
 };
+pub use prefix_cache::{BlockHash, RadixPrefixCache};
 pub use probe::{
     LrFinderPoint, PreFlightProbeConfig, PreFlightProbeReport, recommend_lr_from_curve,
     run_preflight_probe,
