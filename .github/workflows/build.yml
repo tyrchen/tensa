@@ -46,6 +46,7 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'Makefile'
+              - 'release-plz.toml'
               - 'rust-toolchain.toml'
               - 'deny.toml'
               - 'crates/**'

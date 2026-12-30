@@ -1,14 +1,27 @@
 //! Managed Metal GPU buffers implementing [`DeviceBuffer`] and lightweight zero-allocation
 //! [`BufferView`] slices implementing [`DeviceView`] (`clade:DES-398` Phase M0, `clade:DES-439`).
 
-use std::{fmt, marker::PhantomData, sync::Arc};
+use std::{
+    ffi::c_void,
+    fmt,
+    fs::File,
+    marker::PhantomData,
+    path::Path,
+    ptr::NonNull,
+    sync::{Arc, Mutex},
+};
 
+use block2::RcBlock;
+use memmap2::MmapOptions;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResource, MTLResourceOptions, MTLStorageMode};
-use tensa_core::{BackendError, DeviceBuffer, DeviceView, Placement, PodElement, Result};
+use tensa_core::{
+    BackendError, DeviceBuffer, DeviceView, MemoryPolicy, Placement, PodElement, Result,
+};
 
 use crate::{
     context::MetalContext,
+    memory::{host_page_size, sample_macos_memory_telemetry},
     mtl4::{Mtl4ResidencyTracker, Mtl4TrackedAllocation},
 };
 
@@ -34,6 +47,7 @@ pub struct MetalBuffer {
     base_offset: usize,
     len_bytes: usize,
     placement: Placement,
+    read_only: bool,
     mtl4_tracked: Option<Arc<Mtl4TrackedAllocation>>,
 }
 
@@ -43,6 +57,7 @@ impl fmt::Debug for MetalBuffer {
             .field("base_offset", &self.base_offset)
             .field("len_bytes", &self.len_bytes)
             .field("placement", &self.placement)
+            .field("read_only", &self.read_only)
             .finish()
     }
 }
@@ -67,6 +82,19 @@ impl MetalBuffer {
         mtl4_tracker: Option<&Arc<Mtl4ResidencyTracker>>,
     ) -> Result<Self> {
         let alloc_len = len_bytes.max(16);
+        let policy = MemoryPolicy::default();
+        if (alloc_len as u64) >= policy.large_alloc_guard_bytes
+            && let Some(telemetry) = sample_macos_memory_telemetry(device)
+        {
+            policy.check_alloc(&telemetry, alloc_len as u64, 0, "MetalBuffer::alloc")?;
+        }
+        let max_len = device.maxBufferLength();
+        if max_len > 0 && alloc_len > max_len {
+            return Err(BackendError::Allocation(format!(
+                "requested {alloc_len} bytes exceeds Metal device maxBufferLength ({max_len} \
+                 bytes)"
+            )));
+        }
         let raw = device
             .newBufferWithLength_options(alloc_len, mtl_options(placement))
             .ok_or_else(|| {
@@ -81,6 +109,156 @@ impl MetalBuffer {
             base_offset: 0,
             len_bytes,
             placement,
+            read_only: false,
+            mtl4_tracked,
+        })
+    }
+
+    /// Maps an immutable page-aligned file range via `mmap(PROT_READ, MAP_SHARED)` and wraps it
+    /// zero-copy into a read-only `MTLStorageModeShared` buffer (`clade:RFC-169`, `clade:DES-577`
+    /// Scheme B).
+    ///
+    /// Ownership of the underlying `Mmap` is transferred to the Metal deallocator block (`block2`),
+    /// guaranteeing the mapping remains valid until Metal releases the very last GPU reference
+    /// (including any in-flight command buffer or residency set).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] on memory pressure/exhaustion, page-alignment or bounds error,
+    /// `maxBufferLength` violation, or I/O error.
+    #[allow(clippy::disallowed_types)]
+    pub(crate) fn from_readonly_file(
+        device: &ProtocolObject<dyn MTLDevice>,
+        path: &Path,
+        offset: u64,
+        len_bytes: usize,
+        mtl4_tracker: Option<&Arc<Mtl4ResidencyTracker>>,
+    ) -> Result<Self> {
+        let page_size = host_page_size();
+        if !offset.is_multiple_of(page_size as u64) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "MetalBuffer::from_readonly_file",
+                reason: format!(
+                    "offset {offset} must be aligned to VM page size ({page_size} bytes)"
+                ),
+            });
+        }
+
+        let file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        let logical_end =
+            offset
+                .checked_add(len_bytes as u64)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "MetalBuffer::from_readonly_file",
+                    reason: "offset + len_bytes overflow".to_owned(),
+                })?;
+        if logical_end > file_len {
+            return Err(BackendError::InvalidArgs {
+                kernel: "MetalBuffer::from_readonly_file",
+                reason: format!(
+                    "range {offset}..{logical_end} exceeds file length {file_len} for {}",
+                    path.display()
+                ),
+            });
+        }
+        let min_len = len_bytes.max(1);
+        let rem = min_len % page_size;
+        let map_len = if rem == 0 {
+            min_len
+        } else {
+            min_len
+                .checked_add(page_size - rem)
+                .ok_or_else(|| BackendError::Allocation("mmap length alignment overflow".into()))?
+        };
+        // XNU `mmap` maps full `page_size` pages covering `0..map_len`, zero-filling trailing
+        // bytes beyond `file_len` when an unpadded `.safetensors` shard is mapped directly.
+        let mmap_request_len = if offset.saturating_add(map_len as u64) <= file_len {
+            map_len
+        } else {
+            len_bytes.max(1)
+        };
+
+        let policy = MemoryPolicy::default();
+        if (map_len as u64) >= policy.large_alloc_guard_bytes
+            && let Some(telemetry) = sample_macos_memory_telemetry(device)
+        {
+            policy.check_alloc(
+                &telemetry,
+                map_len as u64,
+                0,
+                "MetalBuffer::from_readonly_file",
+            )?;
+        }
+
+        let max_len = device.maxBufferLength();
+        if max_len > 0 && map_len > max_len {
+            return Err(BackendError::Allocation(format!(
+                "shared arena length {map_len} bytes exceeds Metal maxBufferLength ({max_len} \
+                 bytes)"
+            )));
+        }
+
+        // SAFETY: `file` is an immutable content-addressed arena or `.safetensors` shard file
+        // (never truncated or mutated in place). Mapping is read-only (`PROT_READ`).
+        #[allow(unsafe_code)]
+        let mmap = unsafe {
+            MmapOptions::new()
+                .offset(offset)
+                .len(mmap_request_len)
+                .map(&file)?
+        };
+        // Hint the OS to prefetch pages asynchronously so the first GPU kernel dispatch avoids
+        // demand-paging TTFT stalls (`clade:DES-577` Scheme B).
+        let _ = mmap.advise(memmap2::Advice::WillNeed);
+        let Some(ptr) = NonNull::new(mmap.as_ptr().cast_mut().cast::<c_void>()) else {
+            return Err(BackendError::Allocation(
+                "mmap returned null pointer".to_owned(),
+            ));
+        };
+        if !(ptr.as_ptr() as usize).is_multiple_of(page_size) {
+            return Err(BackendError::Allocation(format!(
+                "mmap pointer {:p} is not aligned to VM page size {page_size}",
+                ptr.as_ptr()
+            )));
+        }
+
+        // Transfer `Mmap` ownership to Metal's deallocator block so `munmap` only runs once Metal
+        // releases all GPU references to this `MTLBuffer`.
+        let mmap_holder = Arc::new(Mutex::new(Some(mmap)));
+        let holder_for_block = Arc::clone(&mmap_holder);
+        let deallocator = RcBlock::new(move |_buf_ptr: NonNull<c_void>, _buf_len: usize| {
+            if let Ok(mut guard) = holder_for_block.lock() {
+                let _ = guard.take();
+            }
+        });
+
+        // SAFETY: `ptr` is page-aligned (`host_page_size()`), `map_len` is a non-zero multiple of
+        // `host_page_size()`, `mmap_holder` keeps the mapping alive until `deallocator` executes,
+        // and `read_only = true` prevents any host mutable slice creation.
+        #[allow(unsafe_code)]
+        let Some(raw) = (unsafe {
+            device.newBufferWithBytesNoCopy_length_options_deallocator(
+                ptr,
+                map_len,
+                MTLResourceOptions::StorageModeShared,
+                Some(&deallocator),
+            )
+        }) else {
+            return Err(BackendError::Allocation(format!(
+                "newBufferWithBytesNoCopy returned nil for {} ({map_len} bytes)",
+                path.display()
+            )));
+        };
+
+        let mtl4_tracked = mtl4_tracker
+            .map(|tracker| Arc::new(Mtl4TrackedAllocation::new(raw.clone(), Arc::clone(tracker))));
+        Ok(Self {
+            raw,
+            base_offset: 0,
+            len_bytes,
+            placement: Placement::Host,
+            read_only: true,
             mtl4_tracked,
         })
     }
@@ -175,6 +353,7 @@ impl MetalBuffer {
             base_offset: 0,
             len_bytes,
             placement: Placement::Host,
+            read_only: false,
             mtl4_tracked,
         })
     }
@@ -222,6 +401,10 @@ impl DeviceBuffer<MetalContext> for MetalBuffer {
         self.placement
     }
 
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// Returns a zero-offset [`BufferView`] covering the entire buffer.
     fn view(&self) -> BufferView<'_> {
         BufferView {
@@ -265,6 +448,7 @@ impl DeviceBuffer<MetalContext> for MetalBuffer {
             base_offset,
             len_bytes,
             placement: self.placement,
+            read_only: self.read_only,
             mtl4_tracked: self.mtl4_tracked.clone(),
         })
     }
@@ -344,6 +528,13 @@ impl DeviceBuffer<MetalContext> for MetalBuffer {
             return Err(BackendError::InvalidArgs {
                 kernel: "MetalBuffer::as_mut_bytes",
                 reason: "mutable host access requires owned Placement::Host buffer".to_owned(),
+            });
+        }
+        if self.read_only {
+            return Err(BackendError::InvalidArgs {
+                kernel: "MetalBuffer::as_mut_bytes",
+                reason: "cannot obtain mutable host slice on read-only shared mmap MetalBuffer"
+                    .to_owned(),
             });
         }
         if self.len_bytes == 0 {

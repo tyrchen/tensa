@@ -24,7 +24,9 @@ use super::*;
 use crate::hf_hub_io::resolve_dataset_input;
 
 #[allow(clippy::disallowed_methods)]
-fn load_offline_topk_map(path: &std::path::Path) -> Result<HashMap<Vec<u32>, OfflineTopkRecord>> {
+pub(super) fn load_offline_topk_map(
+    path: &std::path::Path,
+) -> Result<HashMap<Vec<u32>, OfflineTopkRecord>> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read offline teacher cache `{}`", path.display()))?;
     let mut map = HashMap::new();
@@ -45,7 +47,7 @@ fn load_offline_topk_map(path: &std::path::Path) -> Result<HashMap<Vec<u32>, Off
     Ok(map)
 }
 
-fn pack_offline_teacher_batch<B: Backend>(
+pub(super) fn pack_offline_teacher_batch<B: Backend>(
     dev: &B,
     cache: &HashMap<Vec<u32>, OfflineTopkRecord>,
     examples: &[&CausalExample],
@@ -74,9 +76,15 @@ fn pack_offline_teacher_batch<B: Backend>(
             for m in 0..top_k {
                 if m < rec.top_k {
                     let raw_id = rec.topk_ids[r * rec.top_k + m];
-                    let mapped = match &t2s {
-                        Some(tbl) => tbl.get(raw_id as usize).copied().unwrap_or(u32::MAX),
-                        None => raw_id,
+                    let mapped = if raw_id == u32::MAX {
+                        u32::MAX
+                    } else if rec.topk_ids_in_student_vocab {
+                        raw_id
+                    } else {
+                        match &t2s {
+                            Some(tbl) => tbl.get(raw_id as usize).copied().unwrap_or(u32::MAX),
+                            None => raw_id,
+                        }
                     };
                     ids_u32.push(mapped);
                     probs_f32.push(if mapped == u32::MAX {
@@ -151,16 +159,26 @@ pub(super) fn run_train_distill_v2(recipe: &TrainRecipeV2, dry_run: bool) -> Res
     }
     distill_cfg.validate()?;
 
+    let teacher_quant_str = teacher_spec
+        .quant
+        .as_deref()
+        .unwrap_or(recipe.model.quant.as_str());
+    let teacher_group_size = teacher_spec.group_size.unwrap_or(recipe.model.group_size);
+    let teacher_quant = parse_lm_quant(teacher_quant_str, teacher_group_size)?;
+
     if dry_run {
         let mut out = io::stdout().lock();
         writeln!(
             out,
-            "Dry-run 1 MiB Chunked KD: student={} | teacher={} (offline={}) | dus={} | qat={} | \
-             top_k={} | T={} | kl_w={} | sft_w={} | anchor_w={} (T_a={}) | log_z_w={} (c={}) | \
-             out={}",
+            "Dry-run 1 MiB Chunked KD: student={} (quant={}) | teacher={} (offline={}, quant={}, \
+             g={}) | dus={} | qat={} | top_k={} | T={} | kl_w={} | sft_w={} | anchor_w={} \
+             (T_a={}) | log_z_w={} (c={}) | out={}",
             recipe.model.path,
+            recipe.model.quant,
             teacher_spec.source,
             teacher_spec.offline_cache,
+            teacher_quant_str,
+            teacher_group_size,
             recipe.model.dus.is_some(),
             recipe.precision.qat.is_some(),
             distill_cfg.top_k,
@@ -225,7 +243,6 @@ pub(super) fn run_train_distill_v2(recipe: &TrainRecipeV2, dry_run: bool) -> Res
         );
     }
 
-    let teacher_quant = parse_lm_quant(&recipe.model.quant, recipe.model.group_size)?;
     let (online_teacher, mut teacher_scratch, offline_cache) = if teacher_spec.offline_cache {
         let cache_path = PathBuf::from(&teacher_spec.source);
         (None, None, Some(load_offline_topk_map(&cache_path)?))

@@ -535,11 +535,47 @@ impl Backend for CpuContext {
         self.recommended_working_set_bytes
     }
 
+    fn memory_telemetry(&self) -> Option<tensa_core::MemoryTelemetry> {
+        sample_cpu_memory_telemetry(
+            self.current_allocated_bytes() as u64,
+            self.recommended_working_set_bytes,
+        )
+    }
+
     fn alloc_buffer(&self, len_bytes: usize, placement: Placement) -> Result<Self::Buffer> {
+        let alloc_len = len_bytes.max(16);
+        std::alloc::Layout::from_size_align(alloc_len, 256).map_err(|err| {
+            BackendError::Allocation(format!(
+                "invalid CPU buffer layout ({alloc_len} bytes): {err}"
+            ))
+        })?;
+        let policy = tensa_core::MemoryPolicy::default();
+        if (len_bytes as u64) >= policy.large_alloc_guard_bytes
+            && let Some(telemetry) = self.memory_telemetry()
+        {
+            policy.check_alloc(&telemetry, len_bytes as u64, 0, "CpuContext::alloc_buffer")?;
+        }
         CpuBuffer::alloc(len_bytes, placement, false, Arc::clone(&self.allocated))
     }
 
     fn alloc_zeroed_buffer(&self, len_bytes: usize, placement: Placement) -> Result<Self::Buffer> {
+        let alloc_len = len_bytes.max(16);
+        std::alloc::Layout::from_size_align(alloc_len, 256).map_err(|err| {
+            BackendError::Allocation(format!(
+                "invalid CPU buffer layout ({alloc_len} bytes): {err}"
+            ))
+        })?;
+        let policy = tensa_core::MemoryPolicy::default();
+        if (len_bytes as u64) >= policy.large_alloc_guard_bytes
+            && let Some(telemetry) = self.memory_telemetry()
+        {
+            policy.check_alloc(
+                &telemetry,
+                len_bytes as u64,
+                0,
+                "CpuContext::alloc_zeroed_buffer",
+            )?;
+        }
         CpuBuffer::alloc(len_bytes, placement, true, Arc::clone(&self.allocated))
     }
 
@@ -821,4 +857,121 @@ fn detect_recommended_working_set_bytes() -> u64 {
         }
     }
     16_u64 * 1024 * 1024 * 1024
+}
+
+fn sample_cpu_memory_telemetry(
+    device_allocated_bytes: u64,
+    recommended_working_set_bytes: u64,
+) -> Option<tensa_core::MemoryTelemetry> {
+    #[cfg(target_os = "macos")]
+    {
+        const HOST_VM_INFO64: std::ffi::c_int = 4;
+        const KERN_SUCCESS: std::ffi::c_int = 0;
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct VmStat64Rev1 {
+            free_count: u32,
+            active_count: u32,
+            inactive_count: u32,
+            wire_count: u32,
+            _counters: [u64; 9],
+            purgeable_count: u32,
+            speculative_count: u32,
+            _comp_counters: [u64; 4],
+            compressor_page_count: u32,
+            throttled_count: u32,
+            external_page_count: u32,
+            internal_page_count: u32,
+            _uncompressed: u64,
+        }
+        #[allow(unsafe_code)]
+        unsafe extern "C" {
+            fn mach_host_self() -> u32;
+            fn host_statistics64(
+                host_priv: u32,
+                flavor: std::ffi::c_int,
+                host_info64_out: *mut std::ffi::c_int,
+                host_info64_out_cnt: *mut u32,
+            ) -> std::ffi::c_int;
+        }
+        let total_bytes = macos_sysctl::read_u64(c"hw.memsize")?;
+        let page_size = macos_sysctl::read_u64(c"hw.pagesize")
+            .or_else(|| macos_sysctl::read_u32(c"hw.pagesize").map(u64::from))
+            .filter(|&v| v >= 4096)
+            .unwrap_or(16_384);
+        let mut stat = VmStat64Rev1::default();
+        let mut count = (std::mem::size_of::<VmStat64Rev1>() / std::mem::size_of::<u32>()) as u32;
+        // SAFETY: `stat` matches `HOST_VM_INFO64_REV1_COUNT` (38 32-bit words).
+        #[allow(unsafe_code)]
+        let rc = unsafe {
+            host_statistics64(
+                mach_host_self(),
+                HOST_VM_INFO64,
+                (&raw mut stat).cast::<std::ffi::c_int>(),
+                &raw mut count,
+            )
+        };
+        if rc != KERN_SUCCESS {
+            return None;
+        }
+        let wired_bytes = u64::from(stat.wire_count).saturating_mul(page_size);
+        let internal_bytes = u64::from(stat.internal_page_count).saturating_mul(page_size);
+        let compressor_bytes = u64::from(stat.compressor_page_count).saturating_mul(page_size);
+        let free_bytes = u64::from(stat.free_count).saturating_mul(page_size);
+        let purgeable_bytes = u64::from(stat.purgeable_count).saturating_mul(page_size);
+        let external_bytes = u64::from(stat.external_page_count).saturating_mul(page_size);
+        let avail_sub = total_bytes.saturating_sub(
+            wired_bytes
+                .saturating_add(internal_bytes)
+                .saturating_add(compressor_bytes),
+        );
+        let avail_rec = free_bytes
+            .saturating_add(purgeable_bytes)
+            .saturating_add(external_bytes);
+        let pressure = tensa_core::MemoryPressure::from_macos_level(
+            macos_sysctl::read_u32(c"kern.memorystatus_vm_pressure_level").unwrap_or(1),
+        );
+        Some(tensa_core::MemoryTelemetry {
+            total_bytes,
+            available_bytes: avail_sub.min(avail_rec),
+            wired_bytes,
+            wired_limit_bytes: 0,
+            device_allocated_bytes,
+            recommended_working_set_bytes,
+            pressure,
+            unified_memory: false,
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        #[allow(clippy::disallowed_methods)]
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let mut total_kb = None;
+        let mut avail_kb = None;
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                total_kb = rest.split_whitespace().next()?.parse::<u64>().ok();
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                avail_kb = rest.split_whitespace().next()?.parse::<u64>().ok();
+            }
+        }
+        let total_bytes = total_kb?.saturating_mul(1024);
+        let available_bytes = avail_kb?.saturating_mul(1024);
+        Some(tensa_core::MemoryTelemetry {
+            total_bytes,
+            available_bytes,
+            wired_bytes: 0,
+            wired_limit_bytes: 0,
+            device_allocated_bytes,
+            recommended_working_set_bytes,
+            pressure: tensa_core::MemoryPressure::Normal,
+            unified_memory: false,
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (device_allocated_bytes, recommended_working_set_bytes);
+        None
+    }
 }

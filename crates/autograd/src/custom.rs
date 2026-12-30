@@ -401,16 +401,50 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedSwiGluFn<B> {
     }
 }
 
+/// Extended configuration options for [`FusedAppleCceFn::apply_with_options`].
+#[derive(Debug, Clone, Copy)]
+pub struct FusedAppleCceOptions<'a, B: Backend> {
+    /// Optional logit softcap (`<= 0.0` disables softcapping).
+    pub softcap: f32,
+    /// Softmax temperature divisor (`> 0.0`, default `1.0`).
+    pub temperature: f32,
+    /// Label smoothing factor in `[0.0, 1.0)` (`0.0` disables).
+    pub label_smoothing: f32,
+    /// Optional differentiable output projection bias `[V]`.
+    pub bias: Option<&'a Variable<B>>,
+    /// Optional per-position loss/mask weights `[S]`.
+    ///
+    /// When `None`, every position receives uniform weight `1.0 / S` (mean cross-entropy over
+    /// `S`). When `Some(w)`, the scalar loss is `sum_r w[r] * ce_r` (so passing `mask /
+    /// mask.sum()` yields masked mean and `mask` yields masked sum without extra passes).
+    pub token_weights: Option<&'a Tensor<B>>,
+}
+
+impl<B: Backend> Default for FusedAppleCceOptions<'_, B> {
+    fn default() -> Self {
+        Self {
+            softcap: 0.0,
+            temperature: 1.0,
+            label_smoothing: 0.0,
+            bias: None,
+            token_weights: None,
+        }
+    }
+}
+
 /// Fused Apple 1.00 MiB Cut Cross-Entropy (CCE) [`CustomFunction`] wrapping
-/// `SharedTrainOps::chunked_ce_bwd_bf16` — computes exact mean cross-entropy loss AND exact
-/// `d_hidden` + `d_lm_head` without ever materializing `[S, V]` logits in HBM.
+/// `SharedTrainOps::chunked_ce_bwd_bf16_full` — computes exact cross-entropy loss AND exact
+/// `d_hidden` + `d_lm_head` (+ optional `d_bias`) without ever materializing `[S, V]` logits in
+/// HBM, with optional `label_smoothing`, output `bias`, and per-token `token_weights`.
 ///
-/// Inputs: `[hidden: [S, D], lm_head_w: [V, D]]`.
+/// Inputs: `[hidden: [S, D], lm_head_w: [V, D]]` (or `[hidden, lm_head_w, bias: [V]]`).
 pub struct FusedAppleCceFn<B: Backend> {
     train_ops: Arc<SharedTrainOps<B>>,
     targets: Tensor<B>,
+    token_weights: Option<Tensor<B>>,
     softcap: f32,
     temperature: f32,
+    label_smoothing: f32,
 }
 
 impl<B: Backend> fmt::Debug for FusedAppleCceFn<B> {
@@ -418,6 +452,8 @@ impl<B: Backend> fmt::Debug for FusedAppleCceFn<B> {
         f.debug_struct("FusedAppleCceFn")
             .field("softcap", &self.softcap)
             .field("temperature", &self.temperature)
+            .field("label_smoothing", &self.label_smoothing)
+            .field("has_token_weights", &self.token_weights.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -437,15 +473,51 @@ impl<B: PrimBackend + TrainBackend> FusedAppleCceFn<B> {
         softcap: f32,
         temperature: f32,
     ) -> Result<Variable<B>> {
-        apply_custom(
-            Self {
-                train_ops,
-                targets: targets.clone(),
+        Self::apply_with_options(
+            train_ops,
+            hidden,
+            lm_head_w,
+            targets,
+            FusedAppleCceOptions {
                 softcap,
                 temperature,
+                ..FusedAppleCceOptions::default()
             },
-            &[hidden, lm_head_w],
         )
+    }
+
+    /// Applies extended Apple Cut Cross-Entropy supporting optional `label_smoothing`,
+    /// differentiable output `bias: [V]`, and per-token `token_weights: [S]` inside a single ~1 MiB
+    /// tiled pass without materializing `[S, V]` logits.
+    ///
+    /// # Errors
+    /// Propagates shape, dtype, parameter validation, or backend execution errors.
+    #[track_caller]
+    pub fn apply_with_options(
+        train_ops: Arc<SharedTrainOps<B>>,
+        hidden: &Variable<B>,
+        lm_head_w: &Variable<B>,
+        targets: &Tensor<B>,
+        opts: FusedAppleCceOptions<'_, B>,
+    ) -> Result<Variable<B>> {
+        if !opts.label_smoothing.is_finite() || !(0.0..1.0).contains(&opts.label_smoothing) {
+            return Err(AutogradError::InvalidGrad(format!(
+                "FusedAppleCCE label_smoothing must be finite in [0.0, 1.0), got {}",
+                opts.label_smoothing
+            )));
+        }
+        let func = Self {
+            train_ops,
+            targets: targets.clone(),
+            token_weights: opts.token_weights.cloned(),
+            softcap: opts.softcap,
+            temperature: opts.temperature,
+            label_smoothing: opts.label_smoothing,
+        };
+        match opts.bias {
+            Some(bias) => apply_custom(func, &[hidden, lm_head_w, bias]),
+            None => apply_custom(func, &[hidden, lm_head_w]),
+        }
     }
 }
 
@@ -455,13 +527,18 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedAppleCceFn<B> {
     }
 
     fn forward(&self, ctx: &mut FunctionCtx<B>, inputs: &[Tensor<B>]) -> Result<Tensor<B>> {
-        if inputs.len() != 2 || inputs[0].rank() != 2 || inputs[1].rank() != 2 {
+        if (inputs.len() != 2 && inputs.len() != 3)
+            || inputs[0].rank() != 2
+            || inputs[1].rank() != 2
+        {
             return Err(AutogradError::InvalidGrad(
-                "FusedAppleCCE expects hidden [S, D] and lm_head_w [V, D]".to_owned(),
+                "FusedAppleCCE expects hidden [S, D], lm_head_w [V, D], and optional bias [V]"
+                    .to_owned(),
             ));
         }
         let h_orig = &inputs[0];
         let w_orig = &inputs[1];
+        let b_orig = inputs.get(2);
         let s = h_orig.dims()[0];
         let d = h_orig.dims()[1];
         let v = w_orig.dims()[0];
@@ -473,16 +550,57 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedAppleCceFn<B> {
                 self.targets.dims()
             )));
         }
+        if !matches!(self.targets.dtype(), DType::U32 | DType::I32) {
+            return Err(AutogradError::InvalidGrad(format!(
+                "FusedAppleCCE expects U32 or I32 targets, got {:?}",
+                self.targets.dtype()
+            )));
+        }
+        if let Some(b) = b_orig
+            && b.dims() != [v]
+        {
+            return Err(AutogradError::InvalidGrad(format!(
+                "FusedAppleCCE bias shape mismatch: expected [{v}], got {:?}",
+                b.dims()
+            )));
+        }
+        if let Some(tw) = &self.token_weights
+            && tw.dims() != [s]
+        {
+            return Err(AutogradError::InvalidGrad(format!(
+                "FusedAppleCCE token_weights shape mismatch: expected [{s}], got {:?}",
+                tw.dims()
+            )));
+        }
         let dev = h_orig.device();
         let backend = dev.backend();
         let h_bf16 = h_orig.to_dtype(DType::BF16)?.contiguous()?;
         let w_bf16 = w_orig.to_dtype(DType::BF16)?.contiguous()?;
+        let b_bf16 = match b_orig {
+            Some(b) => Some(b.to_dtype(DType::BF16)?.contiguous()?),
+            None => None,
+        };
         let tgt_c = self.targets.contiguous()?;
 
-        let inv_s = 1.0_f32 / (s.max(1) as f32);
-        let row_weights = Tensor::full(dev, [s], inv_s)?;
+        let row_weights = match &self.token_weights {
+            Some(tw) => {
+                if tw.dtype() == DType::F32 {
+                    tw.contiguous()?
+                } else {
+                    tw.to_dtype(DType::F32)?.contiguous()?
+                }
+            }
+            None => {
+                let inv_s = 1.0_f32 / (s.max(1) as f32);
+                Tensor::full(dev, [s], inv_s)?
+            }
+        };
         let d_hidden_bf16 = alloc_tensor_buf(dev, &[s, d], DType::BF16)?;
         let d_lm_head_f32 = alloc_tensor_buf(dev, &[v, d], DType::F32)?;
+        let d_bias_f32 = match b_orig {
+            Some(_) => Some(alloc_tensor_buf(dev, &[v], DType::F32)?),
+            None => None,
+        };
         let loss_out = alloc_tensor_buf(dev, &[s], DType::F32)?;
         let logprob_out = alloc_tensor_buf(dev, &[s], DType::F32)?;
         let scratch = CceScratch::with_defaults(backend.as_ref())?;
@@ -497,18 +615,24 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedAppleCceFn<B> {
         };
         dev.flush()?;
         let mut batch = backend.begin_batch()?;
-        self.train_ops.chunked_ce_bwd_bf16(
+        self.train_ops.chunked_ce_bwd_bf16_full(
             &mut batch,
             h_bf16.storage().buffer(),
             w_bf16.storage().buffer(),
+            b_bf16.as_ref().map(|b| b.storage().buffer()),
             tgt_c.storage().buffer(),
             row_weights.storage().buffer(),
             d_hidden_bf16.storage().buffer(),
             Some(d_lm_head_f32.storage().buffer()),
+            d_bias_f32.as_ref().map(|db| db.storage().buffer()),
             loss_out.storage().buffer(),
             logprob_out.storage().buffer(),
             &scratch,
             &params,
+            false,
+            0.0,
+            0.0,
+            self.label_smoothing,
         )?;
         batch.commit_and_wait()?;
 
@@ -522,7 +646,16 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedAppleCceFn<B> {
         } else {
             d_lm_head_f32.to_dtype(w_orig.dtype())?
         };
-        ctx.save_for_backward(vec![d_hidden, d_lm_head]);
+        let mut saved = vec![d_hidden, d_lm_head];
+        if let (Some(b), Some(db_f32)) = (b_orig, d_bias_f32) {
+            let d_bias = if b.dtype() == DType::F32 {
+                db_f32
+            } else {
+                db_f32.to_dtype(b.dtype())?
+            };
+            saved.push(d_bias);
+        }
+        ctx.save_for_backward(saved);
         Ok(loss_out.sum_all()?)
     }
 
@@ -531,9 +664,15 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedAppleCceFn<B> {
         ctx: &FunctionCtx<B>,
         grad_output: &Variable<B>,
     ) -> Result<Vec<Option<Variable<B>>>> {
-        let dh = Variable::constant(ctx.saved_tensors()[0].clone());
-        let dw = Variable::constant(ctx.saved_tensors()[1].clone());
-        Ok(vec![Some(dh.mul(grad_output)?), Some(dw.mul(grad_output)?)])
+        let saved = ctx.saved_tensors();
+        let dh = Variable::constant(saved[0].clone());
+        let dw = Variable::constant(saved[1].clone());
+        let mut grads = vec![Some(dh.mul(grad_output)?), Some(dw.mul(grad_output)?)];
+        if let Some(db_t) = saved.get(2) {
+            let db = Variable::constant(db_t.clone());
+            grads.push(Some(db.mul(grad_output)?));
+        }
+        Ok(grads)
     }
 }
 

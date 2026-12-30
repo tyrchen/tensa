@@ -774,6 +774,7 @@ pub struct CudaContext {
     total_mem: usize,
     async_mem_pool: bool,
     allocated: Arc<AtomicUsize>,
+    alloc_check_accum: AtomicUsize,
 }
 
 impl fmt::Debug for CudaContext {
@@ -913,6 +914,7 @@ impl CudaContext {
             total_mem,
             async_mem_pool,
             allocated: Arc::new(AtomicUsize::new(0)),
+            alloc_check_accum: AtomicUsize::new(0),
         })
     }
 
@@ -1651,11 +1653,48 @@ impl Backend for CudaContext {
         self.total_mem as u64
     }
 
+    fn memory_telemetry(&self) -> Option<tensa_core::MemoryTelemetry> {
+        let (free, total) = self.ctx.mem_get_info().ok()?;
+        let total_bytes = total as u64;
+        let available_bytes = free as u64;
+        Some(tensa_core::MemoryTelemetry {
+            total_bytes,
+            available_bytes,
+            wired_bytes: 0,
+            wired_limit_bytes: 0,
+            device_allocated_bytes: self.current_allocated_bytes() as u64,
+            recommended_working_set_bytes: total_bytes,
+            pressure: tensa_core::MemoryPressure::Normal,
+            unified_memory: false,
+        })
+    }
+
     fn max_dynamic_smem_bytes(&self) -> usize {
         self.max_optin_smem_bytes
     }
 
     fn alloc_buffer(&self, len_bytes: usize, placement: Placement) -> Result<CudaBuffer> {
+        const CUMULATIVE_STEP: usize = 128 * 1024 * 1024;
+        let policy = tensa_core::MemoryPolicy::default();
+        let should_check = if (len_bytes as u64) >= policy.large_alloc_guard_bytes {
+            true
+        } else if len_bytes > 0 {
+            let prev = self
+                .alloc_check_accum
+                .fetch_add(len_bytes, std::sync::atomic::Ordering::Relaxed);
+            if prev.saturating_add(len_bytes) >= CUMULATIVE_STEP {
+                self.alloc_check_accum
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_check && let Some(telemetry) = self.memory_telemetry() {
+            policy.check_alloc(&telemetry, len_bytes as u64, 0, "CudaContext::alloc_buffer")?;
+        }
         let async_stream = self.async_mem_pool.then_some(&self.stream);
         let alloc = Allocation::new(
             &self.ctx,

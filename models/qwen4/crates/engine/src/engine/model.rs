@@ -18,6 +18,7 @@ use std::{
     time::Instant,
 };
 
+use half::bf16;
 use tensa_qwen4_backend::{
     Backend, BackendError, BatchOptions, BatchedMtpSampleParams, BatchedSampleSlotDesc,
     CommandList, DFlashCaptureParams, DeviceBuffer, DeviceCaps, DeviceView, EmbedParams, GdnParams,
@@ -33,8 +34,8 @@ use tensa_qwen4_backend::{
 use crate::{
     core::{DenseBits, PagedKvPolicy, PleBits, SamplingParams, VocabFilter},
     engine::accelerator::{
-        PrefillAccelerator, PrefillAcceleratorFactory, Qwen4PrefillContext,
-        cache_allows_prefill_accelerator, finalize_pending_accelerator,
+        DEFAULT_SOLO_PREFILL_WINDOW_CHUNKS, PrefillAccelerator, PrefillAcceleratorFactory,
+        Qwen4PrefillContext, cache_allows_prefill_accelerator, finalize_pending_accelerator,
     },
 };
 
@@ -1116,6 +1117,22 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
         let repo = Arc::new(SafetensorsRepo::open(model_dir)?);
         let tc = &config.text_config;
         let ple_disk = opts.ple_disk || ple_disk_from_env();
+        let estimated_weight_bytes = {
+            let total = repo.total_payload_bytes();
+            if ple_disk {
+                // Layer-1 PLE n-gram hash table (~12.23 GiB) is streamed from disk when `ple_disk`.
+                let ple_bytes = repo
+                    .tensor_names()
+                    .filter(|n| n.contains("ple") || n.contains("ngram"))
+                    .filter_map(|n| repo.meta(n).map(|m| m.len_bytes as u64))
+                    .fold(0_u64, u64::saturating_add);
+                total.saturating_sub(ple_bytes)
+            } else {
+                total
+            }
+        };
+        let _load_reservation =
+            SafetensorsRepo::preflight_bytes(ctx.as_ref(), estimated_weight_bytes, "qwen4")?;
 
         // Detect weight prefix & HF/mlx-vlm offset-norm (`1 + w`) convention.
         let (root_pfx, lm_head_key, fold_one) = detect_prefix_and_fold(&repo)?;
@@ -2241,6 +2258,17 @@ impl<B: Backend> Qwen4Model<B> {
     #[must_use]
     pub fn prefill_accelerated_chunks(&self) -> usize {
         self.prefill_accelerated_chunks.load(Ordering::Relaxed)
+    }
+
+    /// Returns the preferred solo cooperative prefill window budget (in 512-token chunks) for the
+    /// attached external prefill accelerator, defaulting to `4` when none is attached.
+    #[must_use]
+    pub fn prefill_accelerator_solo_window_chunks(&self) -> usize {
+        self.prefill_accelerator
+            .as_deref()
+            .map_or(DEFAULT_SOLO_PREFILL_WINDOW_CHUNKS, |a| {
+                a.preferred_solo_window_chunks().max(1)
+            })
     }
 
     pub(crate) fn prefill_context(&self) -> Qwen4PrefillContext<'_, B> {
@@ -12039,8 +12067,47 @@ impl<B: Backend> Qwen4Model<B> {
         let attn_gated_v = a.view(scratch.attn_gated)?;
         let logits_v = a.view(scratch.logits)?;
 
+        struct PendingBatchGuard<P: PendingWork>(Option<P>);
+        impl<P: PendingWork> PendingBatchGuard<P> {
+            fn wait(mut self) -> Result<()> {
+                if let Some(p) = self.0.take() {
+                    p.wait()?;
+                }
+                Ok(())
+            }
+        }
+        impl<P: PendingWork> Drop for PendingBatchGuard<P> {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = p.wait();
+                }
+            }
+        }
+
         // 1. Quantized Embedding Lookup + 4-Stream HC Tile -> h_stream[S, HC*D]
         let entered_with_prior_dispatches = batch.dispatch_count() > 0;
+        // Overlap Layer-0 GPU execution with CPU Layer-1 Disk PLE `pread` lookup on standalone
+        // solo/short passes (`!entered_with_prior_dispatches && s <= 4`): commit Layer 0
+        // asynchronously right before `disk.encode_lookup_solo` so GPU runs Layer 0 concurrently
+        // while CPU hashes/reads Layer-1 PLE and encodes Layers 1..39. Skip for:
+        // - prior GPU dispatches (e.g. MTP draft+verify) to avoid extra sync round-trips,
+        // - prefill chunks (`s > 4`) where Layer-0 GPU time >> CPU encode time (waiting on
+        //   `pending_l0` before returning `batch` would introduce a GPU idle bubble),
+        // - paged MoE / paged KV sessions where mid-pass flushes would contend for the 2 Metal 4
+        //   command slots while `pending_l0` holds one slot.
+        let overlap_disk_ple_l1 = !entered_with_prior_dispatches
+            && s <= 4
+            && spec_tree.is_none()
+            && !self.has_expert_cache()
+            && !cache.is_paged()
+            && self.layers.first().is_some_and(|l| l.ple.is_none())
+            && self
+                .layers
+                .get(1)
+                .and_then(|l| l.ple.as_ref())
+                .is_some_and(|p| matches!(p.table.active_ref(), PleTableRef::Disk(_)));
+        let mut pending_l0: PendingBatchGuard<<B::Batch as CommandList>::Pending> =
+            PendingBatchGuard(None);
         self.pipes.embedding_tile(
             batch,
             token_ids,
@@ -12215,6 +12282,15 @@ impl<B: Backend> Qwen4Model<B> {
                                 entered_with_prior_dispatches,
                             )?;
                         } else {
+                            let flush_here = if overlap_disk_ple_l1 && li == 1 {
+                                pending_l0.0 = Some(
+                                    std::mem::replace(batch, self.begin_decode_batch()?)
+                                        .commit_async(),
+                                );
+                                false
+                            } else {
+                                entered_with_prior_dispatches
+                            };
                             disk.encode_lookup_solo(
                                 &*self.ctx,
                                 batch,
@@ -12225,7 +12301,7 @@ impl<B: Backend> Qwen4Model<B> {
                                 s,
                                 i64::from(self.eos_token_id),
                                 ple_emb_v,
-                                entered_with_prior_dispatches,
+                                flush_here,
                             )?;
                         }
                     }
@@ -12431,7 +12507,7 @@ impl<B: Backend> Qwen4Model<B> {
                             gdn_p,
                         )?;
                         batch.barrier()?;
-                        self.pipes.gdn_step_only_typed(
+                        self.pipes.gdn_step_and_norm_gated_typed(
                             batch,
                             q_dst,
                             k_dst,
@@ -12441,17 +12517,11 @@ impl<B: Backend> Qwen4Model<B> {
                             recurrent_state.view(),
                             gdn_y_v,
                             rec_out,
-                            gdn_p,
-                            self.gdn_state_dtype.storage_mode(),
-                        )?;
-                        batch.barrier()?;
-                        self.pipes.gdn_norm_gated(
-                            batch,
-                            gdn_y_v,
                             ip_dst,
                             gdn.norm_w.view(),
                             attn_gated_v,
                             gdn_p,
+                            self.gdn_state_dtype.storage_mode(),
                         )?;
                         *conv_active = nxt_c;
                     } else {
@@ -12643,6 +12713,7 @@ impl<B: Backend> Qwen4Model<B> {
                     self.pipes
                         .copy_bf16_slice(batch, h_view, h_dst, 0, 0, s_hc_d)?;
                 }
+                pending_l0.wait()?;
                 return Ok(());
             }
             if let Some(h_dst) = save_h_out {
@@ -12666,6 +12737,7 @@ impl<B: Backend> Qwen4Model<B> {
                     .copy_bf16_slice(batch, h_view, h_dst, 0, 0, s_hc_d)?;
                 batch.barrier()?;
             }
+            pending_l0.wait()?;
             return Ok(());
         }
 
@@ -12810,7 +12882,9 @@ impl<B: Backend> Qwen4Model<B> {
             && dflash_leviathan.is_none()
             && dflash_tree_sample.is_none()
             && let LinearWeight::Raw(q) = &self.lm_head
-            && self.pipes.can_fuse_lm_head_argmax(proj_s, q.bits, active_v)
+            && self
+                .pipes
+                .prefer_fused_lm_head_argmax(proj_s, q.bits, active_v)
         {
             self.pipes.lm_head_argmax_affine(
                 batch,
@@ -12821,6 +12895,7 @@ impl<B: Backend> Qwen4Model<B> {
                 proj_s,
             )?;
             batch.barrier()?;
+            pending_l0.wait()?;
             return Ok(());
         }
 
@@ -13022,6 +13097,7 @@ impl<B: Backend> Qwen4Model<B> {
             )?;
         }
         batch.barrier()?;
+        pending_l0.wait()?;
         Ok(())
     }
 
@@ -13125,6 +13201,192 @@ impl<B: Backend> Qwen4Model<B> {
             predictions.push(tok_out.read_scalar::<u32>(0)?);
         }
         Ok(predictions)
+    }
+
+    /// Returns the full output vocabulary size from `config.json`.
+    #[must_use]
+    pub const fn vocab_size(&self) -> u32 {
+        self.config.text_config.vocab_size
+    }
+
+    /// Allocates a [`Scratch`] workspace configured to retain full `[max_s, active_vocab]` BF16
+    /// logits across every token position in a prefill chunk (for teacher Top-K extraction).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU allocation errors.
+    pub fn new_logits_scratch(&self, max_s: u32, max_ctx: u32) -> Result<Scratch<B>> {
+        Scratch::for_batched_decode(
+            &self.ctx,
+            &self.config.text_config,
+            max_s.max(1),
+            max_ctx,
+            self.active_vocab(),
+        )
+    }
+
+    /// Runs causal prefill over `token_ids` in chunks of at most `max_chunk` tokens using
+    /// pre-allocated `cache` and `scratch` (from [`Self::new_logits_scratch`]), returning exact
+    /// temperature-scaled Top-K `(ids, logprobs)` flattened row-major `[S * top_k]` for every
+    /// token position `0..token_ids.len()`.
+    ///
+    /// `topk_logprobs` are exact `log_softmax(logits / temperature)` values (`<= 0.0`) so
+    /// `sum_k exp(logprob_k) <= 1.0`. Handles compacted output vocabularies (`c2o`) transparently.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidInput`] on empty input or invalid `top_k`/`temperature`, or
+    /// propagates GPU execution errors.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn prefill_topk_logprobs_with_cache(
+        &self,
+        token_ids: &[u32],
+        top_k: usize,
+        temperature: f32,
+        cache: &mut ModelCache<B>,
+        scratch: &Scratch<B>,
+        max_chunk: usize,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
+        if token_ids.is_empty() {
+            return Err(EngineError::InvalidInput(
+                "prefill_topk_logprobs requires non-empty token_ids".to_owned(),
+            ));
+        }
+        if top_k == 0 {
+            return Err(EngineError::InvalidInput(
+                "prefill_topk_logprobs requires top_k >= 1".to_owned(),
+            ));
+        }
+        if !temperature.is_finite() || temperature <= 0.0 {
+            return Err(EngineError::InvalidInput(format!(
+                "prefill_topk_logprobs requires finite temperature > 0, got {temperature}"
+            )));
+        }
+
+        let required_ctx = u32::try_from(token_ids.len().saturating_add(16))
+            .map_err(|_| EngineError::InvalidInput("sequence length exceeds u32".to_owned()))?;
+        self.reset_cache(cache, required_ctx)?;
+
+        let active_v = self.active_vocab() as usize;
+        if active_v == 0 {
+            return Err(EngineError::InvalidInput(
+                "model active_vocab must be >= 1".to_owned(),
+            ));
+        }
+        let max_s_scratch = (scratch.logits.len_bytes / (active_v * 2)).max(1);
+        let chunk_cap = max_chunk.max(1).min(max_s_scratch);
+
+        let c2o_host: Option<Vec<u32>> = if let Some(vm) = self.vocab_map.as_ref() {
+            let mut raw = vec![0_u8; active_v * 4];
+            self.ctx
+                .read_device_bytes_at(&vm.compact_to_orig, 0, &mut raw)?;
+            Some(
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&b| u32::from_le_bytes(b))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
+        let mut ids_buf = self
+            .ctx
+            .alloc_buffer(chunk_cap.saturating_mul(4).max(16), Placement::Host)?;
+        let out_tok_dummy = self
+            .ctx
+            .alloc_buffer(chunk_cap.saturating_mul(4).max(16), Placement::Host)?;
+        let mut raw_logits = vec![0_u8; chunk_cap * active_v * 2];
+        let mut all_ids = Vec::with_capacity(token_ids.len().saturating_mul(top_k));
+        let mut all_lps = Vec::with_capacity(token_ids.len().saturating_mul(top_k));
+
+        // Non-greedy SamplingConfig ensures `encode_forward_core` always runs the full
+        // `lm_head` matmul into `scratch.logits` for all `s` chunk rows instead of taking the
+        // fused greedy-argmax shortcut.
+        let logits_sampling = SamplingConfig {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            ..SamplingConfig::default()
+        };
+
+        for chunk in token_ids.chunks(chunk_cap) {
+            let chunk_i32: Vec<i32> = chunk
+                .iter()
+                .map(|&id| i32::try_from(id).unwrap_or(0))
+                .collect();
+            ids_buf.write_slice(&chunk_i32)?;
+
+            let mut batch = self.ctx.begin_concurrent_batch(true)?;
+            self.encode_forward_impl(
+                &mut batch,
+                ids_buf.view(),
+                chunk.len() as u32,
+                cache,
+                scratch,
+                None,
+                None,
+                out_tok_dummy.view(),
+                None,
+                logits_sampling,
+                0,
+                None,
+                None,
+                false,
+                true,
+                None,
+            )?;
+            batch.commit_and_wait()?;
+
+            let n_bytes = chunk.len() * active_v * 2;
+            self.ctx.read_device_bytes_at(
+                scratch.arena.buffer(),
+                scratch.logits.offset,
+                &mut raw_logits[..n_bytes],
+            )?;
+
+            for r in 0..chunk.len() {
+                let row_bytes = &raw_logits[r * active_v * 2..(r + 1) * active_v * 2];
+                qwen4_extract_bf16_row_topk_logprobs(
+                    row_bytes,
+                    top_k,
+                    temperature,
+                    c2o_host.as_deref(),
+                    &mut all_ids,
+                    &mut all_lps,
+                );
+            }
+        }
+
+        Ok((all_ids, all_lps))
+    }
+
+    /// Convenience wrapper around [`Self::prefill_topk_logprobs_with_cache`] that allocates a
+    /// temporary KV cache and 16-token logits scratchpad for a single sequence.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or GPU execution errors.
+    pub fn prefill_topk_logprobs(
+        &self,
+        token_ids: &[u32],
+        top_k: usize,
+        temperature: f32,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
+        const DEFAULT_LOGITS_CHUNK: usize = 16;
+        let max_ctx = u32::try_from(token_ids.len().saturating_add(16)).unwrap_or(4096);
+        let chunk_s = u32::try_from(token_ids.len().clamp(1, DEFAULT_LOGITS_CHUNK)).unwrap_or(1);
+        let mut cache = self.new_cache(max_ctx)?;
+        let scratch = self.new_logits_scratch(chunk_s, max_ctx)?;
+        self.prefill_topk_logprobs_with_cache(
+            token_ids,
+            top_k,
+            temperature,
+            &mut cache,
+            &scratch,
+            DEFAULT_LOGITS_CHUNK,
+        )
     }
 
     /// Runs greedy decoding with chunked prompt prefill and **true double-buffered asynchronous
@@ -15435,7 +15697,7 @@ impl<B: Backend> Qwen4Model<B> {
                             prof_gdn_p,
                         )?;
                         b.barrier()?;
-                        self.pipes.gdn_step_only_typed(
+                        self.pipes.gdn_step_and_norm_gated_typed(
                             b,
                             q_v,
                             k_v,
@@ -15445,17 +15707,11 @@ impl<B: Backend> Qwen4Model<B> {
                             recurrent_state.view(),
                             gdn_y_v,
                             recurrent_state.view(),
-                            prof_gdn_p,
-                            self.gdn_state_dtype.storage_mode(),
-                        )?;
-                        b.barrier()?;
-                        self.pipes.gdn_norm_gated(
-                            b,
-                            gdn_y_v,
                             in_proj_v,
                             gdn.norm_w.view(),
                             attn_gated_v,
                             prof_gdn_p,
+                            self.gdn_state_dtype.storage_mode(),
                         )?;
                     } else {
                         self.pipes.gdn_core(
@@ -19115,4 +19371,65 @@ fn extract_quant_embed_row_into<B: Backend>(
         *slot = half::bf16::from_bits(bits).to_f32();
     }
     Ok(())
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn qwen4_extract_bf16_row_topk_logprobs(
+    row_bytes: &[u8],
+    top_k: usize,
+    temperature: f32,
+    c2o: Option<&[u32]>,
+    out_ids: &mut Vec<u32>,
+    out_lps: &mut Vec<f32>,
+) {
+    let chunks = row_bytes.as_chunks::<2>().0;
+    let inv_t = 1.0_f32 / temperature;
+    let k = top_k.min(chunks.len());
+    let mut row_max = f32::NEG_INFINITY;
+    let mut top: Vec<(f32, u32)> = Vec::with_capacity(k + 1);
+    let mut min_top = f32::NEG_INFINITY;
+
+    for (idx, &b) in chunks.iter().enumerate() {
+        let v = bf16::from_le_bytes(b).to_f32() * inv_t;
+        if v > row_max {
+            row_max = v;
+        }
+        if top.len() < k {
+            top.push((v, idx as u32));
+            if top.len() == k {
+                top.sort_by(|a, b| b.0.total_cmp(&a.0));
+                min_top = top[k - 1].0;
+            }
+        } else if v > min_top {
+            let pos = top.partition_point(|&(x, _)| x >= v);
+            if pos < k {
+                top.insert(pos, (v, idx as u32));
+                top.truncate(k);
+                min_top = top[k - 1].0;
+            }
+        }
+    }
+    if top.len() < k {
+        top.sort_by(|a, b| b.0.total_cmp(&a.0));
+    }
+
+    let mut sum_exp = 0.0_f64;
+    for &b in chunks {
+        let v = bf16::from_le_bytes(b).to_f32() * inv_t;
+        sum_exp += f64::from(v - row_max).exp();
+    }
+    let lse = f64::from(row_max) + sum_exp.max(1e-30).ln();
+
+    for &(v, compact_id) in &top {
+        let orig_id = match c2o {
+            Some(tbl) => tbl.get(compact_id as usize).copied().unwrap_or(compact_id),
+            None => compact_id,
+        };
+        out_ids.push(orig_id);
+        out_lps.push((f64::from(v) - lse).min(0.0) as f32);
+    }
+    for _ in top.len()..top_k {
+        out_ids.push(u32::MAX);
+        out_lps.push(-1e9_f32);
+    }
 }

@@ -21,6 +21,7 @@ path = "src/main.rs"
 [features]
 default = ["qwen4", "gemma4", "inkling2", "nemotron", "asr", "tts", "indextts", "cosyvoice3", "f5tts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
 gemma4 = [
+    "dep:tensa-gemma4-backbone",
     "tensa-server-builtins/gemma4",
 ]
 inkling2 = [
@@ -30,6 +31,8 @@ nemotron = [
     "tensa-server-builtins/nemotron",
 ]
 qwen4 = [
+    "dep:tensa-qwen4",
+    "dep:tensa-qwen4-backend",
     "tensa-server-builtins/qwen4",
 ]
 asr = [
@@ -89,7 +92,10 @@ cuda = [
     "tensa-server/cuda",
     "tensa-server-builtins/cuda",
     "tensa-cohere-asr?/cuda",
+    "tensa-gemma4-backbone?/cuda",
     "tensa-index-tts?/cuda",
+    "tensa-qwen4?/cuda",
+    "tensa-qwen4-backend?/cuda",
     "tensa-strands-decider?/cuda",
 ]
 
@@ -114,15 +120,19 @@ tensa.workspace = true
 tensa-audio-train.workspace = true
 tensa-cohere-asr = { workspace = true, optional = true }
 tensa-core.workspace = true
+tensa-gemma4-backbone = { workspace = true, optional = true }
 tensa-hub.workspace = true
 tensa-index-tts = { workspace = true, optional = true }
 tensa-lm-train.workspace = true
+tensa-qwen4 = { workspace = true, optional = true }
+tensa-qwen4-backend = { workspace = true, optional = true }
 tensa-runtime.workspace = true
 tensa-script.workspace = true
 tensa-server = { workspace = true, default-features = false }
 tensa-server-builtins = { workspace = true, default-features = false, features = ["hf_io"] }
 tensa-strands-decider = { workspace = true, optional = true }
 tensa-studio.workspace = true
+tokenizers.workspace = true
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "process", "signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -130,6 +140,7 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+half.workspace = true
 tempfile.workspace = true
 
 [lints]

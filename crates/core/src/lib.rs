@@ -9,18 +9,21 @@
 
 pub mod amp;
 pub mod arena;
+pub mod bundles;
 pub mod cuda_abi;
 pub mod device;
 pub mod error;
 pub mod fp8;
 pub mod gemm;
 pub mod lifecycle;
+pub mod memory_guard;
 pub mod model_runtime;
 pub mod names;
 pub mod pinned;
 pub mod pod;
 pub mod profiler;
 pub mod quant;
+pub mod shared_arena;
 pub mod sleep_pool;
 pub mod sync_audit;
 pub mod types;
@@ -38,7 +41,7 @@ pub use device::{
     DeviceView, Fp8GemmDescriptor, GemmDescriptor, GemmLayout, KernelEncoder, KernelLibrary,
     MetalTier, PendingWork, Placement, ResidencySet, StridedBmmDescriptor, TieredMetallib,
 };
-pub use error::{BackendError, Result};
+pub use error::{BackendError, InsufficientMemoryError, Result};
 pub use fp8::{
     DType, F8E4M3_MAX, F8E4M3_MIN_SUBNORMAL, F8E5M2_MAX, F8E5M2_MIN_SUBNORMAL, FP4_E2M1_MAX,
     FP4_E2M1_TO_F32_LUT, Fp8ScaleGranularity, Fp8Weight, dequantize_f8e4m3_to_f32,
@@ -48,6 +51,11 @@ pub use fp8::{
     quantize_f32_to_f8e4m3_per_tensor, quantize_f32_to_f8e5m2_per_tensor, ue8m0_to_f32,
 };
 pub use lifecycle::{LifecycleState, LiveResourceSnapshot, ResourceLifecycle};
+pub use memory_guard::{
+    CrossProcessMemoryGuard, DEFAULT_LARGE_ALLOC_GUARD_BYTES, MEMORY_GUARD_ENV, MemoryPolicy,
+    MemoryPressure, MemoryReservation, MemoryTelemetry, PeerReservationSummary, RUNTIME_DIR_ENV,
+    ReservationRecord, format_gib,
+};
 pub use model_runtime::{
     AtomicScratchArena, BufferSlice, ModelRuntime, ResidencyBuilder, ScopedBatch,
     ScopedInflightBatch, SharedBuffer,
@@ -65,6 +73,11 @@ pub use profiler::{
     profiler_start, profiler_start_with_capacity, profiler_stop, trace_span, trace_span_cat,
 };
 pub use quant::{QuantView, QuantWeight, dequantize_mlx_affine_f32, quantize_bf16_mlx_affine};
+pub use shared_arena::{
+    DEFAULT_SHARED_ARENA_MAX_BYTES, HashingArenaWriter, SHARED_ARENA_DIR_ENV,
+    SHARED_ARENA_ENABLED_ENV, SHARED_ARENA_MAX_GIB_ENV, SHARED_ARENA_PAGE_BYTES, SharedArenaCache,
+    SharedArenaMeta, align_arena_file_len, validate_arena_key,
+};
 pub use sleep_pool::{
     PoolTag, SleepLevel, SleepPool, SleepPoolState, SleepReport, WakeReport, fnv1a_64,
 };

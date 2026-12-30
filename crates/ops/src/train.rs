@@ -327,6 +327,10 @@ pub struct CceTileParams {
     /// Per-valid-token quadratic `log Z` anchor scale (`weight * loss_scale / n_valid`; `0.0`
     /// disables).
     pub log_z_scale: f32,
+    /// Optional label smoothing factor in `[0.0, 1.0)` (`0.0` disables).
+    pub label_smoothing: f32,
+    /// Full vocabulary size `V` (used to divide `label_smoothing / V` across tiles).
+    pub total_vocab: u32,
 }
 
 /// High-level configuration for [`SharedTrainOps::chunked_ce_bwd_bf16`] (Apple Cut Cross-Entropy).
@@ -362,6 +366,7 @@ pub struct CceScratch<B: Backend> {
     split_max: B::Buffer,
     split_sum: B::Buffer,
     target_logit: B::Buffer,
+    row_logit_sum: B::Buffer,
     lse: B::Buffer,
     dummy_bias: B::Buffer,
 }
@@ -420,6 +425,7 @@ impl<B: Backend> CceScratch<B> {
             split_max: dev.alloc_buffer(split_bytes, Placement::Device)?,
             split_sum: dev.alloc_buffer(split_bytes, Placement::Device)?,
             target_logit: dev.alloc_buffer((stat_rows * 4).max(16), Placement::Device)?,
+            row_logit_sum: dev.alloc_buffer((stat_rows * 4).max(16), Placement::Device)?,
             lse: dev.alloc_buffer((stat_rows * 4).max(16), Placement::Device)?,
             dummy_bias: dev.alloc_zeroed_buffer(64, Placement::Device)?,
         })
@@ -488,6 +494,7 @@ impl<B: Backend> CceScratch<B> {
             + self.split_max.len_bytes()
             + self.split_sum.len_bytes()
             + self.target_logit.len_bytes()
+            + self.row_logit_sum.len_bytes()
             + self.lse.len_bytes()
             + self.dummy_bias.len_bytes()
     }
@@ -2467,11 +2474,7 @@ impl<B: Backend> SharedTrainOps<B> {
     /// # Errors
     ///
     /// Returns [`BackendError::InvalidArgs`] on invalid parameters or buffer slicing errors.
-    #[allow(
-        clippy::too_many_arguments,
-        clippy::cast_possible_truncation,
-        clippy::too_many_lines
-    )]
+    #[allow(clippy::too_many_arguments)]
     pub fn chunked_ce_bwd_bf16_with_log_z(
         &self,
         batch: &mut B::Batch,
@@ -2489,6 +2492,61 @@ impl<B: Backend> SharedTrainOps<B> {
         log_z_target: f32,
         log_z_scale: f32,
     ) -> Result<()> {
+        self.chunked_ce_bwd_bf16_full(
+            batch,
+            hidden,
+            lm_head_w,
+            None,
+            targets,
+            row_weights,
+            d_hidden,
+            d_lm_head_f32,
+            None,
+            loss_out,
+            logprob_out,
+            scratch,
+            params,
+            accumulate_d_lm_head,
+            log_z_target,
+            log_z_scale,
+            0.0,
+        )
+    }
+
+    /// Full-featured Apple Cut Cross-Entropy (CCE) forward + backward supporting optional output
+    /// projection `bias: [V]` (with exact `d_bias_f32: [V]` gradient accumulation), optional
+    /// `label_smoothing` in `[0.0, 1.0)`, arbitrary per-token `row_weights: [S]`, and optional
+    /// quadratic `log Z` regularizer — all inside the same ~1 MiB tiled loop without materializing
+    /// `[S, V]` logits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid parameters or buffer slicing errors.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::cast_possible_truncation,
+        clippy::too_many_lines
+    )]
+    pub fn chunked_ce_bwd_bf16_full(
+        &self,
+        batch: &mut B::Batch,
+        hidden: &B::Buffer,
+        lm_head_w: &B::Buffer,
+        bias: Option<&B::Buffer>,
+        targets: &B::Buffer,
+        row_weights: &B::Buffer,
+        d_hidden: &B::Buffer,
+        d_lm_head_f32: Option<&B::Buffer>,
+        d_bias_f32: Option<&B::Buffer>,
+        loss_out: &B::Buffer,
+        logprob_out: &B::Buffer,
+        scratch: &CceScratch<B>,
+        params: &CceParams,
+        accumulate_d_lm_head: bool,
+        log_z_target: f32,
+        log_z_scale: f32,
+        label_smoothing: f32,
+    ) -> Result<()> {
         if !params.temperature.is_finite() || params.temperature <= 0.0 {
             return Err(BackendError::InvalidArgs {
                 kernel: "chunked_ce_bwd_bf16",
@@ -2505,6 +2563,18 @@ impl<B: Backend> SharedTrainOps<B> {
             return Err(BackendError::InvalidArgs {
                 kernel: "chunked_ce_bwd_bf16",
                 reason: "requires finite log_z_scale >= 0".to_owned(),
+            });
+        }
+        if !label_smoothing.is_finite() || !(0.0..1.0).contains(&label_smoothing) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "chunked_ce_bwd_bf16",
+                reason: "requires finite label_smoothing in [0.0, 1.0)".to_owned(),
+            });
+        }
+        if label_smoothing > 0.0 && matches!(params.mode, ReadoutLossMode::Linear) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "chunked_ce_bwd_bf16",
+                reason: "label_smoothing is only supported in CrossEntropy mode".to_owned(),
             });
         }
         if matches!(params.mode, ReadoutLossMode::ScoreEmd) {
@@ -2572,6 +2642,7 @@ impl<B: Backend> SharedTrainOps<B> {
                     .is_some_and(|v| v.trim() == "1")
             });
             let pass1_n_streams = if !force_1stream
+                && label_smoothing == 0.0
                 && scratch.is_cuda
                 && !multi_s_chunk
                 && cap_elems >= 524_288
@@ -2622,12 +2693,16 @@ impl<B: Backend> SharedTrainOps<B> {
                         let v0 = t * pass1_slot_cv;
                         let cv = (v_total - v0).min(pass1_slot_cv);
                         let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
+                        let b_tile = match bias {
+                            Some(b) => Some(b.slice(v0 * 2, cv * 2)?),
+                            None => None,
+                        };
                         let z_view = scratch.z_tile.slice(st * slot_bytes, grp_len * cv * 2)?;
                         self.bf16_gemm_nt(
                             batch,
                             B::reborrow(h_grp),
                             w_tile,
-                            None,
+                            b_tile,
                             scratch.dummy_bias.view(),
                             B::reborrow(z_view),
                             grp_len,
@@ -2646,6 +2721,8 @@ impl<B: Backend> SharedTrainOps<B> {
                             _pad: 1, // Split-stream mode: target_logit pre-zeroed
                             log_z_target: 0.0,
                             log_z_scale: 0.0,
+                            label_smoothing: 0.0,
+                            total_vocab: v_total as u32,
                         };
                         batch.set_kernel(&self.cce_lse_update_bf16)?;
                         batch.set_buffer(0, z_view)?;
@@ -2653,7 +2730,8 @@ impl<B: Backend> SharedTrainOps<B> {
                         batch.set_buffer(2, B::reborrow(rmax_v))?;
                         batch.set_buffer(3, B::reborrow(rsum_v))?;
                         batch.set_buffer(4, B::reborrow(tlog_grp))?;
-                        batch.set_bytes(5, &tp)?;
+                        batch.set_buffer(5, scratch.row_logit_sum.slice(0, grp_len * 4)?)?;
+                        batch.set_bytes(6, &tp)?;
                         batch.dispatch_threadgroups((1, grp_len, 1), (256, 1, 1))?;
                     }
                 }
@@ -2683,6 +2761,10 @@ impl<B: Backend> SharedTrainOps<B> {
                 while v0 < v_total {
                     let cv = (v_total - v0).min(eff_cv);
                     let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
+                    let b_tile = match bias {
+                        Some(b) => Some(b.slice(v0 * 2, cv * 2)?),
+                        None => None,
+                    };
 
                     let mut s_rel = 0_usize;
                     while s_rel < grp_len {
@@ -2694,12 +2776,13 @@ impl<B: Backend> SharedTrainOps<B> {
                         let rmax_v = scratch.row_max.slice(s_rel * 4, cs * 4)?;
                         let rsum_v = scratch.row_sum.slice(s_rel * 4, cs * 4)?;
                         let tlog_v = scratch.target_logit.slice(s_rel * 4, cs * 4)?;
+                        let lsum_v = scratch.row_logit_sum.slice(s_rel * 4, cs * 4)?;
 
                         self.bf16_gemm_nt(
                             batch,
                             B::reborrow(h_chunk),
                             B::reborrow(w_tile),
-                            None,
+                            b_tile.map(B::reborrow),
                             scratch.dummy_bias.view(),
                             B::reborrow(z_view),
                             cs,
@@ -2720,6 +2803,8 @@ impl<B: Backend> SharedTrainOps<B> {
                             _pad: 0,
                             log_z_target: 0.0,
                             log_z_scale: 0.0,
+                            label_smoothing,
+                            total_vocab: v_total as u32,
                         };
                         batch.set_kernel(&self.cce_lse_update_bf16)?;
                         batch.set_buffer(0, z_view)?;
@@ -2727,7 +2812,8 @@ impl<B: Backend> SharedTrainOps<B> {
                         batch.set_buffer(2, rmax_v)?;
                         batch.set_buffer(3, rsum_v)?;
                         batch.set_buffer(4, tlog_v)?;
-                        batch.set_bytes(5, &tp)?;
+                        batch.set_buffer(5, lsum_v)?;
+                        batch.set_bytes(6, &tp)?;
                         let lse_threads = if scratch.is_cuda && params.softcap <= 0.0 && cv <= 1024
                         {
                             128
@@ -2759,6 +2845,8 @@ impl<B: Backend> SharedTrainOps<B> {
                 _pad: 0,
                 log_z_target,
                 log_z_scale,
+                label_smoothing,
+                total_vocab: v_total as u32,
             };
             batch.set_kernel(&self.cce_loss_finalize_f32)?;
             batch.set_buffer(0, scratch.row_max.slice(0, grp_len * 4)?)?;
@@ -2769,7 +2857,8 @@ impl<B: Backend> SharedTrainOps<B> {
             batch.set_buffer(5, scratch.lse.slice(0, grp_len * 4)?)?;
             batch.set_buffer(6, lp_grp)?;
             batch.set_buffer(7, loss_grp)?;
-            batch.set_bytes(8, &fin_p)?;
+            batch.set_buffer(8, scratch.row_logit_sum.slice(0, grp_len * 4)?)?;
+            batch.set_bytes(9, &fin_p)?;
             batch.dispatch_threads((grp_len, 1, 1), (grp_len.min(256), 1, 1))?;
             batch.barrier()?;
 
@@ -2780,8 +2869,16 @@ impl<B: Backend> SharedTrainOps<B> {
             while v0 < v_total {
                 let cv = (v_total - v0).min(eff_cv);
                 let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
+                let b_tile = match bias {
+                    Some(b) => Some(b.slice(v0 * 2, cv * 2)?),
+                    None => None,
+                };
                 let dw_tile_opt = match d_lm_head_f32 {
                     Some(dw_buf) => Some(dw_buf.slice(v0 * d * 4, cv * d * 4)?),
+                    None => None,
+                };
+                let db_tile_opt = match d_bias_f32 {
+                    Some(db_buf) => Some(db_buf.slice(v0 * 4, cv * 4)?),
                     None => None,
                 };
                 let dlogits_vec_mode: u32 = if scratch.is_cuda && cv.is_multiple_of(8) {
@@ -2808,7 +2905,7 @@ impl<B: Backend> SharedTrainOps<B> {
                             batch,
                             B::reborrow(h_chunk),
                             B::reborrow(w_tile),
-                            None,
+                            b_tile.map(B::reborrow),
                             scratch.dummy_bias.view(),
                             B::reborrow(z_view),
                             cs,
@@ -2830,6 +2927,8 @@ impl<B: Backend> SharedTrainOps<B> {
                         _pad: dlogits_vec_mode,
                         log_z_target,
                         log_z_scale,
+                        label_smoothing,
+                        total_vocab: v_total as u32,
                     };
                     batch.set_kernel(&self.cce_dlogits_tile_bf16)?;
                     batch.set_buffer(0, B::reborrow(z_view))?;
@@ -2851,14 +2950,14 @@ impl<B: Backend> SharedTrainOps<B> {
                     batch.barrier()?;
 
                     let dh_beta = if v0 == 0 { 0.0 } else { 1.0 };
+                    let acc_beta = if !accumulate_d_lm_head && s_grp == 0 && s_rel == 0 {
+                        0.0
+                    } else {
+                        1.0
+                    };
                     if scratch.is_cuda
                         && let Some(dw_tile) = dw_tile_opt
                     {
-                        let dw_beta = if !accumulate_d_lm_head && s_grp == 0 && s_rel == 0 {
-                            0.0
-                        } else {
-                            1.0
-                        };
                         batch.parallel_branch_begin()?;
                         self.bf16_gemm_nn(
                             batch,
@@ -2875,16 +2974,26 @@ impl<B: Backend> SharedTrainOps<B> {
                         batch.parallel_branch_next()?;
                         self.bf16_gemm_tn_f32(
                             batch,
-                            z_view,
+                            B::reborrow(z_view),
                             h_chunk,
                             B::reborrow(dw_tile),
                             cv,
                             cs,
                             d,
                             1.0,
-                            dw_beta,
+                            acc_beta,
                             false,
                         )?;
+                        if let Some(db_tile) = db_tile_opt {
+                            self.bias_bwd_f32(
+                                batch,
+                                B::reborrow(z_view),
+                                B::reborrow(db_tile),
+                                cs,
+                                cv,
+                                acc_beta,
+                            )?;
+                        }
                         batch.parallel_branch_join()?;
                     } else {
                         self.bf16_gemm_nn(
@@ -2900,22 +3009,27 @@ impl<B: Backend> SharedTrainOps<B> {
                             false,
                         )?;
                         if let Some(dw_tile) = dw_tile_opt {
-                            let dw_beta = if !accumulate_d_lm_head && s_grp == 0 && s_rel == 0 {
-                                0.0
-                            } else {
-                                1.0
-                            };
                             self.bf16_gemm_tn_f32(
                                 batch,
-                                z_view,
+                                B::reborrow(z_view),
                                 h_chunk,
                                 B::reborrow(dw_tile),
                                 cv,
                                 cs,
                                 d,
                                 1.0,
-                                dw_beta,
+                                acc_beta,
                                 false,
+                            )?;
+                        }
+                        if let Some(db_tile) = db_tile_opt {
+                            self.bias_bwd_f32(
+                                batch,
+                                B::reborrow(z_view),
+                                B::reborrow(db_tile),
+                                cs,
+                                cv,
+                                acc_beta,
                             )?;
                         }
                         batch.barrier()?;
@@ -3005,6 +3119,8 @@ impl<B: Backend> SharedTrainOps<B> {
                     _pad: 0,
                     log_z_target: 0.0,
                     log_z_scale: 0.0,
+                    label_smoothing: 0.0,
+                    total_vocab: v_total as u32,
                 };
                 batch.set_kernel(&self.cce_lse_update_bf16)?;
                 batch.set_buffer(0, z_view)?;
@@ -3012,7 +3128,8 @@ impl<B: Backend> SharedTrainOps<B> {
                 batch.set_buffer(2, scratch.row_max.view())?;
                 batch.set_buffer(3, scratch.row_sum.view())?;
                 batch.set_buffer(4, scratch.target_logit.view())?;
-                batch.set_bytes(5, &tp)?;
+                batch.set_buffer(5, scratch.row_logit_sum.view())?;
+                batch.set_bytes(6, &tp)?;
                 batch.dispatch_threadgroups((1, cs, 1), (256, 1, 1))?;
                 batch.barrier()?;
 
@@ -3030,6 +3147,8 @@ impl<B: Backend> SharedTrainOps<B> {
                 _pad: 0,
                 log_z_target: 0.0,
                 log_z_scale: 0.0,
+                label_smoothing: 0.0,
+                total_vocab: v_total as u32,
             };
             batch.set_kernel(&self.cce_loss_finalize_f32)?;
             batch.set_buffer(0, scratch.row_max.view())?;
@@ -3040,7 +3159,8 @@ impl<B: Backend> SharedTrainOps<B> {
             batch.set_buffer(5, scratch.lse.view())?;
             batch.set_buffer(6, lp_chunk)?;
             batch.set_buffer(7, loss_chunk)?;
-            batch.set_bytes(8, &fin_p)?;
+            batch.set_buffer(8, scratch.row_logit_sum.view())?;
+            batch.set_bytes(9, &fin_p)?;
             batch.dispatch_threads((cs, 1, 1), (cs.min(256), 1, 1))?;
             batch.barrier()?;
 

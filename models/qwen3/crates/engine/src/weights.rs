@@ -844,7 +844,19 @@ pub fn load_qwen3_weights<B: Backend>(
         None
     };
 
-    let (weight_arena, weight_bytes) = builder.build(dev, Some(&repo))?;
+    let (weight_arena, weight_bytes) = if tensa_core::SharedArenaCache::is_enabled()
+        && dev.memory_telemetry().is_some_and(|t| t.unified_memory)
+    {
+        let cache = tensa_core::SharedArenaCache::default();
+        let key = repo.cache_fingerprint(&format!(
+            "qwen3_b{}_eb{}_g{}",
+            linear_bits, embed_bits, qcfg.group_size
+        ));
+        let (buf, bytes, _res) = builder.build_shared(dev, Some(&repo), &cache, &key)?;
+        (buf, bytes)
+    } else {
+        builder.build(dev, Some(&repo))?
+    };
     Ok(LoadedQwen3Weights {
         config,
         weight_arena,

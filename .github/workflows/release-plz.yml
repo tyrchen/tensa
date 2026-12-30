@@ -1,0 +1,90 @@
+name: release-plz
+
+# Tiered per-crate SemVer Release PR & incremental crates.io publishing (clade:RFC-171).
+#
+# - Opens/updates a single Release PR on pushes to `master` (or manual `workflow_dispatch`)
+#   with exact per-crate bumps verified by `cargo-semver-checks`.
+# - Product CLI GitHub Releases (`vX.Y.Z`) remain governed by `.github/workflows/release.yml`.
+# - Publishing from CI only runs when `CARGO_REGISTRY_TOKEN` is configured; otherwise
+#   maintainers run `make publish-crates` locally (which skips all unchanged crates).
+
+on:
+  push:
+    branches:
+      - master
+    paths-ignore:
+      - "docs/**"
+      - "benchmarks/results/**"
+      - "**.md"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run mode: release-pr (open/update PR) or release (tag & publish merged versions)"
+        required: true
+        default: "release-pr"
+        type: choice
+        options:
+          - release-pr
+          - release
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release-plz-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-pr:
+    name: Update Release PR (SemVer + per-crate bumps)
+    if: github.event_name == 'push' || inputs.mode == 'release-pr'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust (pinned in rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - name: Run release-plz release-pr
+        uses: release-plz/action@v0.5
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+  release:
+    name: Publish changed crates to crates.io
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'release'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust (pinned in rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - name: Verify CARGO_REGISTRY_TOKEN is configured
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "CARGO_REGISTRY_TOKEN secret is not set; run 'make publish-crates' locally instead." >&2
+            exit 1
+          fi
+
+      - name: Run release-plz release
+        uses: release-plz/action@v0.5
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

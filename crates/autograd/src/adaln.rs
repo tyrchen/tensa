@@ -408,6 +408,44 @@ pub fn rope_interleaved_bshd<B: PrimBackend>(
     Ok(Variable::from_op(y, gnode))
 }
 
+fn rope_half_split_bshd_dir<B: PrimBackend>(
+    x: &Variable<B>,
+    cos: &Tensor<B>,
+    sin: &Tensor<B>,
+    backward: bool,
+) -> Result<Variable<B>> {
+    let y = x.data().rope_half_split_bshd(cos, sin, backward)?;
+    let needs_grad = is_grad_enabled() && x.requires_grad();
+    let gnode = needs_grad.then(|| {
+        let cos_s = cos.clone();
+        let sin_s = sin.clone();
+        Arc::new(GradNode::new(
+            "rope_half_split_bshd",
+            vec![x.clone()],
+            move |dy| {
+                let dx = rope_half_split_bshd_dir(dy, &cos_s, &sin_s, !backward)?;
+                Ok(vec![Some(dx)])
+            },
+        ))
+    });
+    Ok(Variable::from_op(y, gnode))
+}
+
+/// Differentiable zero-transpose fused Half-Split (NeoX) Rotary Position Embedding operating
+/// directly on `[B, S, H, D]` layout (`cos/sin: [S, D/2]`), rotating paired halves
+/// `(x[k], x[k + D/2])` in a single Metal/CUDA/CPU kernel and single autograd node (higher-order
+/// safe).
+///
+/// # Errors
+/// Propagates shape or execution errors.
+pub fn rope_half_split_bshd<B: PrimBackend>(
+    x: &Variable<B>,
+    cos: &Tensor<B>,
+    sin: &Tensor<B>,
+) -> Result<Variable<B>> {
+    rope_half_split_bshd_dir(x, cos, sin, false)
+}
+
 /// Differentiable Mish activation `x * tanh(softplus(x))` using the overflow-safe softplus form
 /// `min(relu(x) + ln(1 + exp(-|x|)), 20.0)` so `tanh` never overflows to `NaN` on Metal/CUDA.
 ///

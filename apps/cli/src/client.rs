@@ -1,11 +1,14 @@
 //! HTTP client talking to a running `tensa serve` daemon for `ps`, `models`, `load`, `unload`,
 //! and `jobs` subcommands.
 
+use std::path::Path;
+
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use tensa_runtime::{JobRecord, ModelSnapshot, RuntimeStatus};
 
-/// Lightweight client targeting a local or remote `tensa` server.
+/// Lightweight client targeting a local or remote `tensa` server (supports direct Unix Domain
+/// Socket transport to bypass local proxy env vars and TCP port conflicts).
 #[derive(Debug, Clone)]
 pub struct TensaClient {
     base_url: String,
@@ -13,14 +16,35 @@ pub struct TensaClient {
 }
 
 impl TensaClient {
-    /// Creates a client pointing at `base_url` (e.g. `http://127.0.0.1:8420`).
+    /// Creates a client targeting `uds_path` directly when present (falling back to `base_url`).
     ///
     /// # Errors
     ///
     /// Returns an error if the HTTP client fails to initialize.
-    pub fn new(base_url: &str) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(600))
+    pub fn new_with_uds(base_url: &str, uds_path: Option<&Path>) -> Result<Self> {
+        let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(600));
+        #[cfg(unix)]
+        if let Some(sock) = uds_path
+            && sock.exists()
+        {
+            builder = builder.no_proxy().unix_socket(sock);
+            let http = builder
+                .build()
+                .context("failed to initialize UDS HTTP client")?;
+            return Ok(Self {
+                base_url: "http://localhost".to_owned(),
+                http,
+            });
+        }
+        #[cfg(not(unix))]
+        let _ = uds_path;
+        if base_url.contains("127.0.0.1")
+            || base_url.contains("localhost")
+            || base_url.contains("[::1]")
+        {
+            builder = builder.no_proxy();
+        }
+        let http = builder
             .build()
             .context("failed to initialize HTTP client")?;
         Ok(Self {

@@ -104,6 +104,8 @@ struct CceTileParams {
     uint _pad;
     float log_z_target;
     float log_z_scale;
+    float label_smoothing;
+    uint total_vocab;
 };
 
 struct SdpaFwdParams {
@@ -4222,6 +4224,7 @@ TENSA_KERNEL_BOUNDS(256, 4) cce_lse_update_bf16(
     float* __restrict__ row_max,
     float* __restrict__ row_sum,
     float* __restrict__ target_logit,
+    float* __restrict__ row_logit_sum,
     const CceTileParams p
 ) {
     const uint r = threadgroup_position_in_grid().y;
@@ -4232,7 +4235,10 @@ TENSA_KERNEL_BOUNDS(256, 4) cce_lse_update_bf16(
         if (tid == 0u && p.is_first != 0u) {
             row_max[r] = 0.0f;
             row_sum[r] = 1.0f;
-            if (p._pad == 0u) target_logit[r] = 0.0f;
+            if (p._pad == 0u) {
+                target_logit[r] = 0.0f;
+                row_logit_sum[r] = 0.0f;
+            }
         }
         return;
     }
@@ -4256,7 +4262,7 @@ TENSA_KERNEL_BOUNDS(256, 4) cce_lse_update_bf16(
     // Single-pass register-cached path: for `chunk_v <= 16 * blockDim.x` (up to 2 `uint4` = 16
     // BF16s per thread, e.g. `cv <= 4096` at 256 threads), load each `uint4` ONCE into registers,
     // reduce tile max, and compute `ex2.approx` directly from registers with ZERO second L2 read!
-    if (vec8 && p.softcap <= 0.0f && (p.chunk_v >> 3) <= (nthreads << 1)) {
+    if (vec8 && p.softcap <= 0.0f && p.label_smoothing <= 0.0f && (p.chunk_v >> 3) <= (nthreads << 1)) {
         const uint cv8 = p.chunk_v >> 3;
         const uint4* z8 = reinterpret_cast<const uint4*>(z_tile + base);
         float a0 = -1e30f, a1 = -1e30f, a2 = -1e30f, a3 = -1e30f;
@@ -4401,34 +4407,55 @@ TENSA_KERNEL_BOUNDS(256, 4) cce_lse_update_bf16(
     const float tm_log2e = tm * LOG2E;
 
     float lsum = 0.0f;
+    float lsum_logit = 0.0f;
+    const bool track_sum = p.label_smoothing > 0.0f;
     if (vec8 && p.softcap <= 0.0f) {
         const uint cv8 = p.chunk_v >> 3;
         const uint4* z8 = reinterpret_cast<const uint4*>(z_tile + base);
         for (uint j = tid; j < cv8; j += nthreads) {
             const uint4 pk = __ldg(z8 + j);
-            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu)), inv_t_log2e, -tm_log2e));
-            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.x >> 16)), inv_t_log2e, -tm_log2e));
-            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.y & 0xFFFFu)), inv_t_log2e, -tm_log2e));
-            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.y >> 16)), inv_t_log2e, -tm_log2e));
-            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.z & 0xFFFFu)), inv_t_log2e, -tm_log2e));
-            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.z >> 16)), inv_t_log2e, -tm_log2e));
-            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.w & 0xFFFFu)), inv_t_log2e, -tm_log2e));
-            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.w >> 16)), inv_t_log2e, -tm_log2e));
+            const float f0 = bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu));
+            const float f1 = bf16_to_f32(static_cast<ushort>(pk.x >> 16));
+            const float f2 = bf16_to_f32(static_cast<ushort>(pk.y & 0xFFFFu));
+            const float f3 = bf16_to_f32(static_cast<ushort>(pk.y >> 16));
+            const float f4 = bf16_to_f32(static_cast<ushort>(pk.z & 0xFFFFu));
+            const float f5 = bf16_to_f32(static_cast<ushort>(pk.z >> 16));
+            const float f6 = bf16_to_f32(static_cast<ushort>(pk.w & 0xFFFFu));
+            const float f7 = bf16_to_f32(static_cast<ushort>(pk.w >> 16));
+            lsum += tensa_fast_exp2f(fmaf(f0, inv_t_log2e, -tm_log2e));
+            lsum += tensa_fast_exp2f(fmaf(f1, inv_t_log2e, -tm_log2e));
+            lsum += tensa_fast_exp2f(fmaf(f2, inv_t_log2e, -tm_log2e));
+            lsum += tensa_fast_exp2f(fmaf(f3, inv_t_log2e, -tm_log2e));
+            lsum += tensa_fast_exp2f(fmaf(f4, inv_t_log2e, -tm_log2e));
+            lsum += tensa_fast_exp2f(fmaf(f5, inv_t_log2e, -tm_log2e));
+            lsum += tensa_fast_exp2f(fmaf(f6, inv_t_log2e, -tm_log2e));
+            lsum += tensa_fast_exp2f(fmaf(f7, inv_t_log2e, -tm_log2e));
+            if (track_sum) {
+                lsum_logit += (f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7) * inv_t;
+            }
         }
     } else if (vec4 && p.softcap <= 0.0f) {
         const uint cv4 = p.chunk_v >> 2;
         const uint2* z4 = reinterpret_cast<const uint2*>(z_tile + base);
         for (uint j = tid; j < cv4; j += nthreads) {
             uint2 pk = __ldg(z4 + j);
-            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu)), inv_t_log2e, -tm_log2e));
-            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.x >> 16)), inv_t_log2e, -tm_log2e));
-            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.y & 0xFFFFu)), inv_t_log2e, -tm_log2e));
-            lsum += tensa_fast_exp2f(fmaf(bf16_to_f32(static_cast<ushort>(pk.y >> 16)), inv_t_log2e, -tm_log2e));
+            const float f0 = bf16_to_f32(static_cast<ushort>(pk.x & 0xFFFFu));
+            const float f1 = bf16_to_f32(static_cast<ushort>(pk.x >> 16));
+            const float f2 = bf16_to_f32(static_cast<ushort>(pk.y & 0xFFFFu));
+            const float f3 = bf16_to_f32(static_cast<ushort>(pk.y >> 16));
+            lsum += tensa_fast_exp2f(fmaf(f0, inv_t_log2e, -tm_log2e));
+            lsum += tensa_fast_exp2f(fmaf(f1, inv_t_log2e, -tm_log2e));
+            lsum += tensa_fast_exp2f(fmaf(f2, inv_t_log2e, -tm_log2e));
+            lsum += tensa_fast_exp2f(fmaf(f3, inv_t_log2e, -tm_log2e));
+            if (track_sum) {
+                lsum_logit += (f0 + f1 + f2 + f3) * inv_t;
+            }
         }
     } else {
         for (uint j = tid; j < p.chunk_v; j += nthreads) {
             float s = tensa_apply_softcap(bf16_to_f32(__ldg(z_tile + base + j)), p.softcap) * inv_t;
             lsum += __expf(s - tm);
+            if (track_sum) lsum_logit += s;
         }
     }
     float ss = simd_sum(lsum);
@@ -4454,6 +4481,24 @@ TENSA_KERNEL_BOUNDS(256, 4) cce_lse_update_bf16(
             }
         }
     }
+    if (track_sum) {
+        __syncthreads();
+        float sl = simd_sum(lsum_logit);
+        if (lane == 0u) sg_buf[sg] = sl;
+        __syncthreads();
+        if (sg == 0u) {
+            float tot_l = simd_sum((lane < nwarps) ? sg_buf[lane] : 0.0f);
+            if (lane == 0u) {
+                if (p.is_first != 0u) {
+                    row_logit_sum[r] = tot_l;
+                } else {
+                    row_logit_sum[r] += tot_l;
+                }
+            }
+        }
+    } else if (tid == 0u && p.is_first != 0u && p._pad == 0u) {
+        row_logit_sum[r] = 0.0f;
+    }
 }
 
 TENSA_KERNEL cce_loss_finalize_f32(
@@ -4466,6 +4511,7 @@ TENSA_KERNEL cce_loss_finalize_f32(
     float* lse_out,
     float* logprob_out,
     float* loss_out,
+    const float* row_logit_sum,
     const CceTileParams p
 ) {
     const uint r = thread_position_in_grid().x;
@@ -4481,7 +4527,16 @@ TENSA_KERNEL cce_loss_finalize_f32(
     float rw = row_weights[r];
     lse_out[r] = lse;
     logprob_out[r] = lp;
-    float ce_loss = (p.mode == 1u) ? (rw * lp) : (rw * (-lp));
+    float ce_loss;
+    if (p.mode == 1u) {
+        ce_loss = rw * lp;
+    } else if (p.label_smoothing > 0.0f && p.total_vocab > 0u) {
+        float mean_s = row_logit_sum[r] / static_cast<float>(p.total_vocab);
+        float lp_smooth = (1.0f - p.label_smoothing) * lp + p.label_smoothing * (mean_s - lse);
+        ce_loss = rw * (-lp_smooth);
+    } else {
+        ce_loss = rw * (-lp);
+    }
     float logz_loss = 0.0f;
     if (p.log_z_scale != 0.0f) {
         float diff = lse - p.log_z_target;
@@ -4519,9 +4574,14 @@ TENSA_KERNEL_BOUNDS(256, 4) cce_dlogits_tile_bf16(
         constexpr float LOG2E = 1.4426950408889634f;
         const float inv_t = 1.0f / p.temperature;
         const float sign = (p.mode == 1u) ? -1.0f : 1.0f;
-        const float tgt_coeff = sign * __ldg(row_weights + r) * inv_t;
+        const float eps = (p.mode == 0u) ? p.label_smoothing : 0.0f;
+        const float base_coeff = sign * __ldg(row_weights + r) * inv_t;
+        const float tgt_coeff = base_coeff * (1.0f - eps);
+        const float smooth_term = (eps > 0.0f && p.total_vocab > 0u)
+            ? (base_coeff * (eps / static_cast<float>(p.total_vocab)))
+            : 0.0f;
         const float lse_r = __ldg(lse + r);
-        const float prob_coeff = tgt_coeff + ((p.log_z_scale != 0.0f)
+        const float prob_coeff = base_coeff + ((p.log_z_scale != 0.0f)
             ? (2.0f * p.log_z_scale * (lse_r - p.log_z_target) * inv_t)
             : 0.0f);
         const uint4 pk = z8[j8];
@@ -4534,8 +4594,8 @@ TENSA_KERNEL_BOUNDS(256, 4) cce_dlogits_tile_bf16(
                 auto proc2_fast = [&](uint u) -> uint {
                     const float z0 = bf16_to_f32(static_cast<ushort>(u & 0xFFFFu));
                     const float z1 = bf16_to_f32(static_cast<ushort>(u >> 16));
-                    const float d0 = prob_coeff * tensa_fast_exp2f(fmaf(z0, inv_t_log2e, neg_lse_log2e));
-                    const float d1 = prob_coeff * tensa_fast_exp2f(fmaf(z1, inv_t_log2e, neg_lse_log2e));
+                    const float d0 = prob_coeff * tensa_fast_exp2f(fmaf(z0, inv_t_log2e, neg_lse_log2e)) - smooth_term;
+                    const float d1 = prob_coeff * tensa_fast_exp2f(fmaf(z1, inv_t_log2e, neg_lse_log2e)) - smooth_term;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     return tensa_f32x2_to_bf16x2(d0, d1);
 #else
@@ -4553,8 +4613,8 @@ TENSA_KERNEL_BOUNDS(256, 4) cce_dlogits_tile_bf16(
             auto proc2_tgt = [&](uint u, uint off) -> uint {
                 const float z0 = bf16_to_f32(static_cast<ushort>(u & 0xFFFFu));
                 const float z1 = bf16_to_f32(static_cast<ushort>(u >> 16));
-                const float d0 = prob_coeff * tensa_fast_exp2f(fmaf(z0, inv_t_log2e, neg_lse_log2e)) - ((v0 + off == target) ? tgt_coeff : 0.0f);
-                const float d1 = prob_coeff * tensa_fast_exp2f(fmaf(z1, inv_t_log2e, neg_lse_log2e)) - ((v0 + off + 1u == target) ? tgt_coeff : 0.0f);
+                const float d0 = prob_coeff * tensa_fast_exp2f(fmaf(z0, inv_t_log2e, neg_lse_log2e)) - ((v0 + off == target) ? tgt_coeff : 0.0f) - smooth_term;
+                const float d1 = prob_coeff * tensa_fast_exp2f(fmaf(z1, inv_t_log2e, neg_lse_log2e)) - ((v0 + off + 1u == target) ? tgt_coeff : 0.0f) - smooth_term;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 return tensa_f32x2_to_bf16x2(d0, d1);
 #else
@@ -4572,8 +4632,8 @@ TENSA_KERNEL_BOUNDS(256, 4) cce_dlogits_tile_bf16(
         auto proc2_sc = [&](uint u, uint off) -> uint {
             const float z0 = bf16_to_f32(static_cast<ushort>(u & 0xFFFFu));
             const float z1 = bf16_to_f32(static_cast<ushort>(u >> 16));
-            const float d0 = (prob_coeff * __expf(tensa_apply_softcap(z0, p.softcap) * inv_t - lse_r) - ((v0 + off == target) ? tgt_coeff : 0.0f)) * tensa_softcap_deriv(z0, p.softcap);
-            const float d1 = (prob_coeff * __expf(tensa_apply_softcap(z1, p.softcap) * inv_t - lse_r) - ((v0 + off + 1u == target) ? tgt_coeff : 0.0f)) * tensa_softcap_deriv(z1, p.softcap);
+            const float d0 = (prob_coeff * __expf(tensa_apply_softcap(z0, p.softcap) * inv_t - lse_r) - ((v0 + off == target) ? tgt_coeff : 0.0f) - smooth_term) * tensa_softcap_deriv(z0, p.softcap);
+            const float d1 = (prob_coeff * __expf(tensa_apply_softcap(z1, p.softcap) * inv_t - lse_r) - ((v0 + off + 1u == target) ? tgt_coeff : 0.0f) - smooth_term) * tensa_softcap_deriv(z1, p.softcap);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             return tensa_f32x2_to_bf16x2(d0, d1);
 #else
@@ -4602,9 +4662,14 @@ TENSA_KERNEL_BOUNDS(256, 4) cce_dlogits_tile_bf16(
         }
         const float inv_t = 1.0f / p.temperature;
         const float sign = (p.mode == 1u) ? -1.0f : 1.0f;
-        const float tgt_coeff = sign * __ldg(row_weights + r) * inv_t;
+        const float eps = (p.mode == 0u) ? p.label_smoothing : 0.0f;
+        const float base_coeff = sign * __ldg(row_weights + r) * inv_t;
+        const float tgt_coeff = base_coeff * (1.0f - eps);
+        const float smooth_term = (eps > 0.0f && p.total_vocab > 0u)
+            ? (base_coeff * (eps / static_cast<float>(p.total_vocab)))
+            : 0.0f;
         const float lse_r = __ldg(lse + r);
-        const float prob_coeff = tgt_coeff + ((p.log_z_scale != 0.0f)
+        const float prob_coeff = base_coeff + ((p.log_z_scale != 0.0f)
             ? (2.0f * p.log_z_scale * (lse_r - p.log_z_target) * inv_t)
             : 0.0f);
         const uint2 pk = z4[j4];
@@ -4615,15 +4680,15 @@ TENSA_KERNEL_BOUNDS(256, 4) cce_dlogits_tile_bf16(
         const uint v0 = p.v_offset + j0;
         float d0, d1, d2, d3;
         if (p.softcap <= 0.0f) {
-            d0 = prob_coeff * __expf(z0 * inv_t - lse_r) - ((v0 + 0u == target) ? tgt_coeff : 0.0f);
-            d1 = prob_coeff * __expf(z1 * inv_t - lse_r) - ((v0 + 1u == target) ? tgt_coeff : 0.0f);
-            d2 = prob_coeff * __expf(z2 * inv_t - lse_r) - ((v0 + 2u == target) ? tgt_coeff : 0.0f);
-            d3 = prob_coeff * __expf(z3 * inv_t - lse_r) - ((v0 + 3u == target) ? tgt_coeff : 0.0f);
+            d0 = prob_coeff * __expf(z0 * inv_t - lse_r) - ((v0 + 0u == target) ? tgt_coeff : 0.0f) - smooth_term;
+            d1 = prob_coeff * __expf(z1 * inv_t - lse_r) - ((v0 + 1u == target) ? tgt_coeff : 0.0f) - smooth_term;
+            d2 = prob_coeff * __expf(z2 * inv_t - lse_r) - ((v0 + 2u == target) ? tgt_coeff : 0.0f) - smooth_term;
+            d3 = prob_coeff * __expf(z3 * inv_t - lse_r) - ((v0 + 3u == target) ? tgt_coeff : 0.0f) - smooth_term;
         } else {
-            d0 = (prob_coeff * __expf(tensa_apply_softcap(z0, p.softcap) * inv_t - lse_r) - ((v0 + 0u == target) ? tgt_coeff : 0.0f)) * tensa_softcap_deriv(z0, p.softcap);
-            d1 = (prob_coeff * __expf(tensa_apply_softcap(z1, p.softcap) * inv_t - lse_r) - ((v0 + 1u == target) ? tgt_coeff : 0.0f)) * tensa_softcap_deriv(z1, p.softcap);
-            d2 = (prob_coeff * __expf(tensa_apply_softcap(z2, p.softcap) * inv_t - lse_r) - ((v0 + 2u == target) ? tgt_coeff : 0.0f)) * tensa_softcap_deriv(z2, p.softcap);
-            d3 = (prob_coeff * __expf(tensa_apply_softcap(z3, p.softcap) * inv_t - lse_r) - ((v0 + 3u == target) ? tgt_coeff : 0.0f)) * tensa_softcap_deriv(z3, p.softcap);
+            d0 = (prob_coeff * __expf(tensa_apply_softcap(z0, p.softcap) * inv_t - lse_r) - ((v0 + 0u == target) ? tgt_coeff : 0.0f) - smooth_term) * tensa_softcap_deriv(z0, p.softcap);
+            d1 = (prob_coeff * __expf(tensa_apply_softcap(z1, p.softcap) * inv_t - lse_r) - ((v0 + 1u == target) ? tgt_coeff : 0.0f) - smooth_term) * tensa_softcap_deriv(z1, p.softcap);
+            d2 = (prob_coeff * __expf(tensa_apply_softcap(z2, p.softcap) * inv_t - lse_r) - ((v0 + 2u == target) ? tgt_coeff : 0.0f) - smooth_term) * tensa_softcap_deriv(z2, p.softcap);
+            d3 = (prob_coeff * __expf(tensa_apply_softcap(z3, p.softcap) * inv_t - lse_r) - ((v0 + 3u == target) ? tgt_coeff : 0.0f) - smooth_term) * tensa_softcap_deriv(z3, p.softcap);
         }
         uint2 out;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -4651,11 +4716,17 @@ TENSA_KERNEL_BOUNDS(256, 4) cce_dlogits_tile_bf16(
     const float prob = __expf(s - lse_r);
     const float ind = ((p.v_offset + j) == target) ? 1.0f : 0.0f;
     const float sign = (p.mode == 1u) ? -1.0f : 1.0f;
-    const float tgt_coeff = sign * __ldg(row_weights + r) * inv_t;
-    const float prob_coeff = tgt_coeff + ((p.log_z_scale != 0.0f)
+    const float eps = (p.mode == 0u) ? p.label_smoothing : 0.0f;
+    const float base_coeff = sign * __ldg(row_weights + r) * inv_t;
+    const float tgt_coeff = base_coeff * (1.0f - eps);
+    const float smooth_term = (eps > 0.0f && p.total_vocab > 0u)
+        ? (base_coeff * (eps / static_cast<float>(p.total_vocab)))
+        : 0.0f;
+    const float prob_coeff = base_coeff + ((p.log_z_scale != 0.0f)
         ? (2.0f * p.log_z_scale * (lse_r - p.log_z_target) * inv_t)
         : 0.0f);
-    const float d_z = (prob_coeff * prob - tgt_coeff * ind) * tensa_softcap_deriv(z_raw, p.softcap);
+    const float d_z = (prob_coeff * prob - tgt_coeff * ind - smooth_term)
+        * tensa_softcap_deriv(z_raw, p.softcap);
     z_tile[idx] = f32_to_bf16(d_z);
 }
 

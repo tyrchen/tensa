@@ -1,7 +1,7 @@
 [package]
 name = "tensa-import"
 description = "Zero-Python PyTorch torch.export (ATen Core IR) importer & trainable native Module<B> runtime for CPU, Apple Metal, and NVIDIA CUDA"
-version.workspace = true
+version = "0.20.0"
 authors.workspace = true
 edition.workspace = true
 license-file.workspace = true

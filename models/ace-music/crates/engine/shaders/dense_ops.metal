@@ -726,6 +726,208 @@ kernel void qmv_int4_g32_bf16(
     }
 }
 
+/// Compile-time-M multi-row (`2 <= M <= 8`) Group-32 symmetric INT8 QMV.
+/// Static `M` guarantees full loop unrolling and 100% scalar register allocation for `acc0`/`acc1`
+/// (zero thread-local stack spills), reading weights ONCE from HBM while looping across
+/// L1-resident input rows in exact FP32.
+/// Grid: `(ceil(N / 8), 1, 1)`, Threadgroup: `(128, 1, 1)` (2 output rows/simdgroup = 8 rows/TG).
+template <uint M_STATIC>
+static inline void qmv_multi_int8_impl(
+    device const bfloat* x,
+    device const int8_t* w,
+    device const bfloat* scales,
+    device const bfloat* bias,
+    device bfloat* y,
+    uint k_dim,
+    uint n_dim,
+    uint has_bias,
+    uint tgid,
+    uint sgitg,
+    uint lane
+) {
+    uint row0 = (tgid * 4u + sgitg) * 2u;
+    if (row0 >= n_dim) return;
+
+    uint num_groups = k_dim >> 5;
+    uint r0 = row0;
+    uint r1 = min(row0 + 1u, n_dim - 1u);
+    device const int8_t* w0 = w + (ulong)r0 * (ulong)k_dim;
+    device const int8_t* w1 = w + (ulong)r1 * (ulong)k_dim;
+    device const bfloat* s0 = scales + (ulong)r0 * (ulong)num_groups;
+    device const bfloat* s1 = scales + (ulong)r1 * (ulong)num_groups;
+
+    uint g_sub = lane >> 2;
+    uint l_off = (lane & 3u) << 3;
+    float acc0[M_STATIC];
+    float acc1[M_STATIC];
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < M_STATIC; ++m) {
+        acc0[m] = 0.0f;
+        acc1[m] = 0.0f;
+    }
+
+    for (uint g = g_sub; g < num_groups; g += 8u) {
+        uint idx = (g << 5) + l_off;
+        float sc0 = float(s0[g]);
+        float sc1 = float(s1[g]);
+        float4 w0a = float4(*reinterpret_cast<device const char4*>(w0 + idx)) * sc0;
+        float4 w0b = float4(*reinterpret_cast<device const char4*>(w0 + idx + 4u)) * sc0;
+        float4 w1a = float4(*reinterpret_cast<device const char4*>(w1 + idx)) * sc1;
+        float4 w1b = float4(*reinterpret_cast<device const char4*>(w1 + idx + 4u)) * sc1;
+
+        #pragma clang loop unroll(full)
+        for (uint m = 0u; m < M_STATIC; ++m) {
+            device const bfloat* xm = x + (ulong)m * (ulong)k_dim + idx;
+            float4 xa = float4(*reinterpret_cast<device const bfloat4*>(xm));
+            float4 xb = float4(*reinterpret_cast<device const bfloat4*>(xm + 4u));
+            acc0[m] += dot(xa, w0a) + dot(xb, w0b);
+            acc1[m] += dot(xa, w1a) + dot(xb, w1b);
+        }
+    }
+
+    float b0 = (has_bias != 0u) ? float(bias[r0]) : 0.0f;
+    float b1 = (has_bias != 0u) ? float(bias[r1]) : 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < M_STATIC; ++m) {
+        float v0 = simd_sum(acc0[m]);
+        float v1 = simd_sum(acc1[m]);
+        if (lane == 0u) {
+            ulong y_base = (ulong)m * (ulong)n_dim;
+            y[y_base + row0] = bfloat(v0 + b0);
+            if (row0 + 1u < n_dim) y[y_base + row0 + 1u] = bfloat(v1 + b1);
+        }
+    }
+}
+
+/// Compile-time-M multi-row (`2 <= M <= 8`) Group-32 affine INT4 QMV.
+/// Pre-scales unpacked nibbles ONCE per group (`w = q * sc + zb`) and fully unrolls `0..M_STATIC`
+/// so all accumulators live in scalar registers with ZERO thread-local stack spills.
+/// Grid: `(ceil(N / 8), 1, 1)`, Threadgroup: `(128, 1, 1)` (2 output rows/simdgroup = 8 rows/TG).
+template <uint M_STATIC>
+static inline void qmv_multi_int4_impl(
+    device const bfloat* x,
+    device const uint32_t* packed,
+    device const bfloat* scales,
+    device const bfloat* q_biases,
+    device const bfloat* bias,
+    device bfloat* y,
+    uint k_dim,
+    uint n_dim,
+    uint has_bias,
+    uint tgid,
+    uint sgitg,
+    uint lane
+) {
+    uint row0 = (tgid * 4u + sgitg) * 2u;
+    if (row0 >= n_dim) return;
+
+    uint num_groups = k_dim >> 5;
+    uint packed_stride = k_dim >> 3;
+    uint r0 = row0;
+    uint r1 = min(row0 + 1u, n_dim - 1u);
+    device const uint32_t* p0 = packed + (ulong)r0 * (ulong)packed_stride;
+    device const uint32_t* p1 = packed + (ulong)r1 * (ulong)packed_stride;
+    device const bfloat* s0 = scales + (ulong)r0 * (ulong)num_groups;
+    device const bfloat* s1 = scales + (ulong)r1 * (ulong)num_groups;
+    device const bfloat* z0 = q_biases + (ulong)r0 * (ulong)num_groups;
+    device const bfloat* z1 = q_biases + (ulong)r1 * (ulong)num_groups;
+
+    uint g_sub = lane >> 2;
+    uint w_sub = lane & 3u;
+    float acc0[M_STATIC];
+    float acc1[M_STATIC];
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < M_STATIC; ++m) {
+        acc0[m] = 0.0f;
+        acc1[m] = 0.0f;
+    }
+
+    for (uint g = g_sub; g < num_groups; g += 8u) {
+        uint w_idx = (g << 2) + w_sub;
+        uint k_idx = w_idx << 3;
+        uint u0 = p0[w_idx];
+        uint u1 = p1[w_idx];
+        float sc0 = float(s0[g]), zb0 = float(z0[g]);
+        float sc1 = float(s1[g]), zb1 = float(z1[g]);
+        float4 w0a = fma(float4(float(u0 & 0xFu), float((u0 >> 4) & 0xFu), float((u0 >> 8) & 0xFu), float((u0 >> 12) & 0xFu)), sc0, zb0);
+        float4 w0b = fma(float4(float((u0 >> 16) & 0xFu), float((u0 >> 20) & 0xFu), float((u0 >> 24) & 0xFu), float(u0 >> 28)), sc0, zb0);
+        float4 w1a = fma(float4(float(u1 & 0xFu), float((u1 >> 4) & 0xFu), float((u1 >> 8) & 0xFu), float((u1 >> 12) & 0xFu)), sc1, zb1);
+        float4 w1b = fma(float4(float((u1 >> 16) & 0xFu), float((u1 >> 20) & 0xFu), float((u1 >> 24) & 0xFu), float(u1 >> 28)), sc1, zb1);
+
+        #pragma clang loop unroll(full)
+        for (uint m = 0u; m < M_STATIC; ++m) {
+            device const bfloat* xm = x + (ulong)m * (ulong)k_dim + k_idx;
+            float4 xa = float4(*reinterpret_cast<device const bfloat4*>(xm));
+            float4 xb = float4(*reinterpret_cast<device const bfloat4*>(xm + 4u));
+            acc0[m] += dot(xa, w0a) + dot(xb, w0b);
+            acc1[m] += dot(xa, w1a) + dot(xb, w1b);
+        }
+    }
+
+    float b0 = (has_bias != 0u) ? float(bias[r0]) : 0.0f;
+    float b1 = (has_bias != 0u) ? float(bias[r1]) : 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < M_STATIC; ++m) {
+        float v0 = simd_sum(acc0[m]);
+        float v1 = simd_sum(acc1[m]);
+        if (lane == 0u) {
+            ulong y_base = (ulong)m * (ulong)n_dim;
+            y[y_base + row0] = bfloat(v0 + b0);
+            if (row0 + 1u < n_dim) y[y_base + row0 + 1u] = bfloat(v1 + b1);
+        }
+    }
+}
+
+#define DEFINE_QMV_MULTI_INT8(M) \
+kernel void qmv_m##M##_int8_g32_bf16( \
+    device const bfloat* x [[buffer(0)]], \
+    device const int8_t* w [[buffer(1)]], \
+    device const bfloat* scales [[buffer(2)]], \
+    device const bfloat* bias [[buffer(3)]], \
+    device bfloat* y [[buffer(4)]], \
+    constant uint& k_dim [[buffer(5)]], \
+    constant uint& n_dim [[buffer(6)]], \
+    constant uint& has_bias [[buffer(7)]], \
+    uint tgid [[threadgroup_position_in_grid]], \
+    uint sgitg [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]] \
+) { qmv_multi_int8_impl<M>(x, w, scales, bias, y, k_dim, n_dim, has_bias, tgid, sgitg, lane); }
+
+#define DEFINE_QMV_MULTI_INT4(M) \
+kernel void qmv_m##M##_int4_g32_bf16( \
+    device const bfloat* x [[buffer(0)]], \
+    device const uint32_t* packed [[buffer(1)]], \
+    device const bfloat* scales [[buffer(2)]], \
+    device const bfloat* q_biases [[buffer(3)]], \
+    device const bfloat* bias [[buffer(4)]], \
+    device bfloat* y [[buffer(5)]], \
+    constant uint& k_dim [[buffer(6)]], \
+    constant uint& n_dim [[buffer(7)]], \
+    constant uint& has_bias [[buffer(8)]], \
+    uint tgid [[threadgroup_position_in_grid]], \
+    uint sgitg [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]] \
+) { qmv_multi_int4_impl<M>(x, packed, scales, q_biases, bias, y, k_dim, n_dim, has_bias, tgid, sgitg, lane); }
+
+DEFINE_QMV_MULTI_INT8(2)
+DEFINE_QMV_MULTI_INT8(3)
+DEFINE_QMV_MULTI_INT8(4)
+DEFINE_QMV_MULTI_INT8(5)
+DEFINE_QMV_MULTI_INT8(6)
+DEFINE_QMV_MULTI_INT8(7)
+DEFINE_QMV_MULTI_INT8(8)
+
+DEFINE_QMV_MULTI_INT4(2)
+DEFINE_QMV_MULTI_INT4(3)
+DEFINE_QMV_MULTI_INT4(4)
+DEFINE_QMV_MULTI_INT4(5)
+DEFINE_QMV_MULTI_INT4(6)
+DEFINE_QMV_MULTI_INT4(7)
+DEFINE_QMV_MULTI_INT4(8)
+
+#undef DEFINE_QMV_MULTI_INT8
+#undef DEFINE_QMV_MULTI_INT4
+
 /// Portable Metal 3 tiled `32x32x32` `simdgroup_float8x8` Group-32 INT8 QMM (`BK == 32 == group_size`).
 /// Grid: `(ceil(N / 32), ceil(M / 32), 1)`, Threadgroup: `(128, 1, 1)`.
 kernel void qmm_int8_g32_m3_bf16(
@@ -1257,3 +1459,156 @@ kernel void qmm_int4_g32_nax_64_bf16(
     }
 }
 #endif
+
+/// Plain Qwen3 RMSNorm (`weight * x / sqrt(mean(x^2) + eps)`, NO `+ 1.0` offset) for DSpark.
+/// Safe in-place (`x == y`).
+/// Grid: `(num_rows, 1, 1)`, Threadgroup: `(256, 1, 1)`.
+kernel void rmsnorm_plain_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* weight [[buffer(1)]],
+    device bfloat* y [[buffer(2)]],
+    constant uint& num_rows [[buffer(3)]],
+    constant uint& dim [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    if (tgid >= num_rows) return;
+    threadgroup float shared_sum[8];
+
+    ulong base = (ulong)tgid * (ulong)dim;
+    float partial = 0.0f;
+    if ((dim & 3u) == 0u) {
+        uint d4 = dim >> 2;
+        for (uint i = tid; i < d4; i += tg_size) {
+            float4 xv = float4(*reinterpret_cast<device const bfloat4*>(x + base + (i << 2)));
+            partial += dot(xv, xv);
+        }
+    } else {
+        for (uint d = tid; d < dim; d += tg_size) {
+            float v = float(x[base + d]);
+            partial = fma(v, v, partial);
+        }
+    }
+
+    float sg = simd_sum(partial);
+    uint simd_id = tid >> 5;
+    uint lane = tid & 31u;
+    if (lane == 0u) shared_sum[simd_id] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint num_sg = (tg_size + 31u) >> 5;
+    if (simd_id == 0u) {
+        float v = (lane < num_sg) ? shared_sum[lane] : 0.0f;
+        float total = simd_sum(v);
+        if (lane == 0u) shared_sum[0] = 1.0f / sqrt(total / float(dim) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inv_rms = shared_sum[0];
+    if ((dim & 3u) == 0u) {
+        uint d4 = dim >> 2;
+        for (uint i = tid; i < d4; i += tg_size) {
+            uint off = i << 2;
+            float4 xv = float4(*reinterpret_cast<device const bfloat4*>(x + base + off));
+            float4 wv = float4(*reinterpret_cast<device const bfloat4*>(weight + off));
+            *reinterpret_cast<device bfloat4*>(y + base + off) = bfloat4(xv * inv_rms * wv);
+        }
+    } else {
+        for (uint d = tid; d < dim; d += tg_size) {
+            y[base + d] = bfloat(float(x[base + d]) * inv_rms * float(weight[d]));
+        }
+    }
+}
+
+/// Fused residual add + plain Qwen3 RMSNorm (`res_out = a + b`, `norm_out = w * res_out / rms`).
+/// Safe when `res_out == a`.
+/// Grid: `(num_rows, 1, 1)`, Threadgroup: `(256, 1, 1)`.
+kernel void add_rmsnorm_plain_bf16(
+    device const bfloat* a [[buffer(0)]],
+    device const bfloat* b [[buffer(1)]],
+    device const bfloat* weight [[buffer(2)]],
+    device bfloat* res_out [[buffer(3)]],
+    device bfloat* norm_out [[buffer(4)]],
+    constant uint& num_rows [[buffer(5)]],
+    constant uint& dim [[buffer(6)]],
+    constant float& eps [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    if (tgid >= num_rows) return;
+    threadgroup float shared_sum[8];
+
+    ulong base = (ulong)tgid * (ulong)dim;
+    float partial = 0.0f;
+    if ((dim & 3u) == 0u) {
+        uint d4 = dim >> 2;
+        for (uint i = tid; i < d4; i += tg_size) {
+            uint off = i << 2;
+            float4 av = float4(*reinterpret_cast<device const bfloat4*>(a + base + off));
+            float4 bv = float4(*reinterpret_cast<device const bfloat4*>(b + base + off));
+            bfloat4 rv_bf = bfloat4(av + bv);
+            *reinterpret_cast<device bfloat4*>(res_out + base + off) = rv_bf;
+            float4 rv = float4(rv_bf);
+            partial += dot(rv, rv);
+        }
+    } else {
+        for (uint d = tid; d < dim; d += tg_size) {
+            bfloat rv_bf = bfloat(float(a[base + d]) + float(b[base + d]));
+            res_out[base + d] = rv_bf;
+            float rv = float(rv_bf);
+            partial = fma(rv, rv, partial);
+        }
+    }
+
+    float sg = simd_sum(partial);
+    uint simd_id = tid >> 5;
+    uint lane = tid & 31u;
+    if (lane == 0u) shared_sum[simd_id] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint num_sg = (tg_size + 31u) >> 5;
+    if (simd_id == 0u) {
+        float v = (lane < num_sg) ? shared_sum[lane] : 0.0f;
+        float total = simd_sum(v);
+        if (lane == 0u) shared_sum[0] = 1.0f / sqrt(total / float(dim) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inv_rms = shared_sum[0];
+    if ((dim & 3u) == 0u) {
+        uint d4 = dim >> 2;
+        for (uint i = tid; i < d4; i += tg_size) {
+            uint off = i << 2;
+            float4 rv = float4(*reinterpret_cast<device const bfloat4*>(res_out + base + off));
+            float4 wv = float4(*reinterpret_cast<device const bfloat4*>(weight + off));
+            *reinterpret_cast<device bfloat4*>(norm_out + base + off) = bfloat4(rv * inv_rms * wv);
+        }
+    } else {
+        for (uint d = tid; d < dim; d += tg_size) {
+            norm_out[base + d] = bfloat(float(res_out[base + d]) * inv_rms * float(weight[d]));
+        }
+    }
+}
+
+/// Scatters one tapped hidden state `src[num_rows, dim]` into concatenated buffer
+/// `dst[num_rows, num_taps * dim]` at column slot `tap_slot * dim`.
+/// Grid: `(dim, num_rows, 1)`.
+kernel void scatter_tap_bf16(
+    device const bfloat* src [[buffer(0)]],
+    device bfloat* dst [[buffer(1)]],
+    constant uint& num_rows [[buffer(2)]],
+    constant uint& dim [[buffer(3)]],
+    constant uint& tap_slot [[buffer(4)]],
+    constant uint& num_taps [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint r = gid.y;
+    if (d >= dim || r >= num_rows) return;
+    ulong dst_stride = (ulong)num_taps * (ulong)dim;
+    dst[(ulong)r * dst_stride + (ulong)tap_slot * (ulong)dim + (ulong)d] =
+        src[(ulong)r * (ulong)dim + (ulong)d];
+}

@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -20,7 +20,7 @@ use objc2::{
 use objc2_foundation::{NSArray, NSObjectProtocol, NSRange, NSString, NSURL};
 use objc2_metal::{
     MTL4CommandQueue, MTLAllocation, MTLBinaryArchive, MTLBinaryArchiveDescriptor,
-    MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
     MTLCommandQueue, MTLComputePipelineDescriptor, MTLComputePipelineState,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily, MTLLibrary, MTLPipelineOption,
     MTLResidencySet, MTLResidencySetDescriptor,
@@ -586,6 +586,10 @@ impl KernelLibrary<MetalContext> for MetalLibrary {
     }
 }
 
+/// Cumulative small-allocation byte stride that triggers a live memory telemetry check even when
+/// individual buffers are below the `16 MiB` single-allocation guard (`clade:RFC-169`).
+const CUMULATIVE_ALLOC_GUARD_STEP_BYTES: usize = 128 * 1024 * 1024;
+
 /// Shared native Apple Metal execution context owning the GPU device and command queue.
 ///
 /// One `MetalContext` can host any number of model-specific [`MetalLibrary`] instances and
@@ -597,6 +601,7 @@ pub struct MetalContext {
     device_name: String,
     gpu_profile: GpuProfile,
     supports_residency_sets: bool,
+    alloc_check_accum: AtomicUsize,
 }
 
 impl fmt::Debug for MetalContext {
@@ -721,7 +726,31 @@ impl MetalContext {
             device_name,
             gpu_profile,
             supports_residency_sets,
+            alloc_check_accum: AtomicUsize::new(0),
         })
+    }
+
+    fn maybe_guard_cumulative_alloc(&self, len_bytes: usize) -> Result<()> {
+        let policy = tensa_core::MemoryPolicy::default();
+        if len_bytes == 0 || (len_bytes as u64) >= policy.large_alloc_guard_bytes {
+            // Single large allocations are checked directly inside `MetalBuffer::alloc`.
+            return Ok(());
+        }
+        let prev = self
+            .alloc_check_accum
+            .fetch_add(len_bytes, Ordering::Relaxed);
+        if prev.saturating_add(len_bytes) >= CUMULATIVE_ALLOC_GUARD_STEP_BYTES {
+            self.alloc_check_accum.store(0, Ordering::Relaxed);
+            if let Some(telemetry) = self.memory_telemetry() {
+                policy.check_alloc(
+                    &telemetry,
+                    len_bytes as u64,
+                    0,
+                    "MetalContext::alloc_buffer (cumulative 128 MiB stride)",
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether the native Metal 4 command queue (`MTL4CommandQueue` + `MTL4ArgumentTable` +
@@ -937,18 +966,35 @@ impl Backend for MetalContext {
         self.device.recommendedMaxWorkingSetSize()
     }
 
+    fn memory_telemetry(&self) -> Option<tensa_core::MemoryTelemetry> {
+        crate::memory::sample_macos_memory_telemetry(&self.device)
+    }
+
+    fn map_readonly_file(
+        &self,
+        path: &std::path::Path,
+        offset: u64,
+        len_bytes: usize,
+    ) -> Result<MetalBuffer> {
+        let tracker = self.mtl4.as_ref().map(|rt| rt.tracker());
+        MetalBuffer::from_readonly_file(&self.device, path, offset, len_bytes, tracker)
+    }
+
     fn alloc_buffer(&self, len_bytes: usize, placement: Placement) -> Result<MetalBuffer> {
+        self.maybe_guard_cumulative_alloc(len_bytes)?;
         let tracker = self.mtl4.as_ref().map(|rt| rt.tracker());
         MetalBuffer::alloc(&self.device, len_bytes, placement, tracker)
     }
 
     fn alloc_zeroed_buffer(&self, len_bytes: usize, placement: Placement) -> Result<MetalBuffer> {
+        self.maybe_guard_cumulative_alloc(len_bytes)?;
         // Metal zero-initializes every new `MTLBuffer` allocation.
         let tracker = self.mtl4.as_ref().map(|rt| rt.tracker());
         MetalBuffer::alloc(&self.device, len_bytes, placement, tracker)
     }
 
     fn buffer_from_slice<T: Copy>(&self, data: &[T]) -> Result<MetalBuffer> {
+        self.maybe_guard_cumulative_alloc(std::mem::size_of_val(data))?;
         let tracker = self.mtl4.as_ref().map(|rt| rt.tracker());
         MetalBuffer::from_slice(&self.device, data, tracker)
     }
@@ -1210,12 +1256,19 @@ impl Backend for MetalContext {
     }
 
     fn wire_buffers(&self, buffers: &[&MetalBuffer]) -> Result<MetalResidencySet> {
-        let total_bytes: u64 = buffers
-            .iter()
-            .fold(0_u64, |acc, b| acc.saturating_add(b.len_bytes() as u64));
+        let mut seen_raw = std::collections::HashSet::with_capacity(buffers.len());
+        let mut unique_bufs: Vec<&MetalBuffer> = Vec::with_capacity(buffers.len());
+        let mut total_bytes = 0_u64;
+        for &buf in buffers {
+            let key = std::ptr::from_ref(buf.raw()) as usize;
+            if seen_raw.insert(key) {
+                unique_bufs.push(buf);
+                total_bytes = total_bytes.saturating_add(buf.raw().length() as u64);
+            }
+        }
         if !self.supports_residency_sets {
             tracing::debug!(
-                buffers = buffers.len(),
+                buffers = unique_bufs.len(),
                 "MTLResidencySet unavailable on this macOS version; skipping residency wiring"
             );
             return Ok(MetalResidencySet {
@@ -1223,17 +1276,35 @@ impl Backend for MetalContext {
                 queue: self.queue.clone(),
                 mtl4_queue: None,
                 allocated_bytes: total_bytes,
-                buffer_count: buffers.len(),
+                buffer_count: unique_bufs.len(),
+            });
+        }
+        if let Some(telemetry) = self.memory_telemetry()
+            && let Err(err) =
+                tensa_core::MemoryPolicy::default().check_wiring(&telemetry, total_bytes)
+        {
+            tracing::warn!(
+                buffers = unique_bufs.len(),
+                requested_mib = total_bytes / (1024 * 1024),
+                error = %err,
+                "skipping MTLResidencySet hard wiring to protect macOS wired memory headroom"
+            );
+            return Ok(MetalResidencySet {
+                raw: None,
+                queue: self.queue.clone(),
+                mtl4_queue: None,
+                allocated_bytes: 0,
+                buffer_count: 0,
             });
         }
 
         let desc = MTLResidencySetDescriptor::new();
         let label = NSString::from_str("tensa_metal_weights");
         desc.setLabel(Some(&label));
-        // SAFETY: `buffers.len()` is a valid non-negative `NSUInteger` initial capacity hint.
+        // SAFETY: `unique_bufs.len()` is a valid non-negative `NSUInteger` initial capacity hint.
         #[allow(unsafe_code)]
         unsafe {
-            desc.setInitialCapacity(buffers.len());
+            desc.setInitialCapacity(unique_bufs.len());
         }
         let set = self
             .device
@@ -1244,7 +1315,7 @@ impl Backend for MetalContext {
                     err.localizedDescription()
                 ))
             })?;
-        for buf in buffers {
+        for buf in &unique_bufs {
             let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(buf.raw());
             set.addAllocation(alloc);
         }
@@ -1260,7 +1331,7 @@ impl Backend for MetalContext {
         };
         let allocated_bytes = set.allocatedSize();
         tracing::info!(
-            buffers = buffers.len(),
+            buffers = unique_bufs.len(),
             wired_mib = allocated_bytes / (1024 * 1024),
             mtl4_attached = mtl4_queue.is_some(),
             "committed native Metal MTLResidencySet to command queue"
@@ -1270,7 +1341,7 @@ impl Backend for MetalContext {
             queue: self.queue.clone(),
             mtl4_queue,
             allocated_bytes,
-            buffer_count: buffers.len(),
+            buffer_count: unique_bufs.len(),
         })
     }
 

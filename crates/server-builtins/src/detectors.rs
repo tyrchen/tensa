@@ -10,7 +10,7 @@ use tensa_server::host::{
 };
 
 /// Core files required by `tensa_ace_music::core::ModelManifest::load` regardless of LM precision.
-const ACE_MUSIC_BASE_FILES: &[&str] = &[
+pub(crate) const ACE_MUSIC_BASE_FILES: &[&str] = &[
     "config.json",
     "decoder/config.json",
     "decoder/weights.safetensors",
@@ -33,7 +33,7 @@ pub const ACE_MUSIC_REQUIRED_FILES: &[&str] = &[
     "lm/tokenizer.json",
 ];
 
-fn has_ace_music_lm(has: impl Fn(&str) -> bool) -> bool {
+pub(crate) fn has_ace_music_lm(has: impl Fn(&str) -> bool) -> bool {
     ["lm", "lm-mlx-4bit"].into_iter().any(|dir| {
         has(&format!("{dir}/loop/config.json"))
             && has(&format!("{dir}/loop/weights.safetensors"))

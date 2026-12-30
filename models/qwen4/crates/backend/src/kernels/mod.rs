@@ -460,6 +460,11 @@ pub struct Qwen4Kernels<B: Backend> {
     /// Per-Row INT8-storage / FP32-compute DeltaNet recurrent step (prefill & solo decode, RFC-129
     /// M0).
     gdn_step_int8: B::Kernel,
+    /// Optional fused solo/MTP (`S = 1..=4`, `D == 128`) FP32 DeltaNet step + gated RMSNorm.
+    gdn_step_norm_gated_solo: Option<B::Kernel>,
+    /// Optional fused solo/MTP (`S = 1..=4`, `D == 128`) Per-Row INT8 DeltaNet step + gated
+    /// RMSNorm.
+    gdn_step_norm_gated_solo_int8: Option<B::Kernel>,
     /// Optional fused MoE `down_combine + shared_down` (`[8b/6b/4b]`), loaded when
     /// `LaunchTuning::fuse_moe_shared_down` is set.
     pub moe_down_shared_combine: Option<[B::Kernel; 3]>,
@@ -875,7 +880,12 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             gdn_pre_gbeta: lib.kernel("gdn_conv_silu_qknorm_gbeta_native")?,
             gdn_step: lib.kernel("gdn_gated_delta_step_native")?,
             gdn_norm_gated: lib.kernel("gdn_rms_norm_gated_native")?,
-            moe_router_mv: lib.kernel("moe_router_matvec_bf16_native")?,
+            moe_router_mv: if tuning.rows.moe_router == 1 {
+                lib.kernel("moe_router_matvec_bf16_wide_native")
+                    .or_else(|_| lib.kernel("moe_router_matvec_bf16_native"))?
+            } else {
+                lib.kernel("moe_router_matvec_bf16_native")?
+            },
             moe_router_gemm: lib.kernel("moe_router_gemm_bf16_tiled")?,
             moe_topk8: lib.kernel("moe_topk8_softmax_native")?,
             moe_topk8_bucket_sort: lib.kernel("moe_topk8_bucket_sort_native").ok(),
@@ -938,6 +948,8 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             hc_inject_add_f32,
             gdn_step_fp16,
             gdn_step_int8: lib.kernel("gdn_gated_delta_step_int8_native")?,
+            gdn_step_norm_gated_solo: lib.kernel("gdn_step_norm_gated_solo_native").ok(),
+            gdn_step_norm_gated_solo_int8: lib.kernel("gdn_step_norm_gated_solo_int8_native").ok(),
             moe_down_shared_combine,
             argmax_bf16_multiblock,
             argmax_bf16_two_stage,
@@ -4224,11 +4236,10 @@ impl<B: Backend> Qwen4Kernels<B> {
             params,
         )?;
         batch.barrier()?;
-        self.gdn_step_only(
-            batch, q_buf, k_buf, v_buf, g_buf, beta_buf, state_in, y_buf, state_out, params,
-        )?;
-        batch.barrier()?;
-        self.gdn_norm_gated(batch, y_buf, proj_all, norm_w, gated_out, params)
+        self.gdn_step_and_norm_gated_typed(
+            batch, q_buf, k_buf, v_buf, g_buf, beta_buf, state_in, y_buf, state_out, proj_all,
+            norm_w, gated_out, params, 0,
+        )
     }
 
     /// Encodes ONLY the parallel BF16 MoE router matvec (`logits[S, E] = x @ gate_w^T`), so callers
@@ -5700,6 +5711,13 @@ impl<B: Backend> Qwen4Kernels<B> {
             && vocab >= 4096
     }
 
+    /// Returns `true` when fused `lm_head + Stage-1 Tile-Argmax` is both supported and preferred
+    /// by this device's [`LaunchTuning::fuse_lm_head_argmax`] heuristic.
+    #[must_use]
+    pub const fn prefer_fused_lm_head_argmax(&self, s: u32, bits: u32, vocab: u32) -> bool {
+        self.quant.tuning().fuse_lm_head_argmax && self.can_fuse_lm_head_argmax(s, bits, vocab)
+    }
+
     /// Encodes fused affine `lm_head + Stage-1 Tile-Argmax` -> explicit `batch.barrier()` ->
     /// `gpu_argmax_bf16_stage2_native`, eliminating the `[S, V]` BF16 logits DRAM round-trip
     /// (`clade:DES-476` P2, portable M1–M5+, zero cross-TG atomics).
@@ -6499,6 +6517,115 @@ impl<B: Backend> Qwen4Kernels<B> {
                 batch, q_buf, k_buf, v_buf, g_buf, beta_buf, state_in, y_buf, state_out, params,
             ),
         }
+    }
+
+    /// Encodes fused solo/MTP (`S = 1..=4`, `D == 128`) DeltaNet recurrence + gated RMSNorm in
+    /// one dispatch (`state_mode`: `0=FP32`, `2=INT8`), eliminating 30 full-chip barriers and
+    /// `gdn_y` DRAM round-trips per decode step. Returns `Ok(false)` when unsupported for the
+    /// shape, storage mode, or backend so callers fall back to `gdn_step_only_typed + barrier +
+    /// gdn_norm_gated`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_step_norm_gated_solo_typed(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_buf: B::View<'_>,
+        v_buf: B::View<'_>,
+        g_buf: B::View<'_>,
+        beta_buf: B::View<'_>,
+        state_in: B::View<'_>,
+        state_out: B::View<'_>,
+        proj_all: B::View<'_>,
+        norm_w: B::View<'_>,
+        gated_out: B::View<'_>,
+        params: GdnParams,
+        state_mode: u8,
+    ) -> Result<bool> {
+        if params.s == 0
+            || params.s > 4
+            || params.d != 128
+            || params.hv == 0
+            || params.hk == 0
+            || !params.hv.is_multiple_of(params.hk)
+        {
+            return Ok(false);
+        }
+        let kern = match state_mode {
+            0 => self.gdn_step_norm_gated_solo.as_ref(),
+            2 => self.gdn_step_norm_gated_solo_int8.as_ref(),
+            _ => None,
+        };
+        let Some(k) = kern else {
+            return Ok(false);
+        };
+        batch.set_kernel(k)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_buf)?;
+        batch.set_buffer(2, v_buf)?;
+        batch.set_buffer(3, g_buf)?;
+        batch.set_buffer(4, beta_buf)?;
+        batch.set_buffer(5, state_in)?;
+        batch.set_buffer(6, state_out)?;
+        batch.set_buffer(7, proj_all)?;
+        batch.set_buffer(8, norm_w)?;
+        batch.set_buffer(9, gated_out)?;
+        batch.set_bytes(10, &params)?;
+        batch.dispatch_threadgroups((1, params.hv as usize, 1), (32, 16, 1))?;
+        Ok(true)
+    }
+
+    /// Encodes DeltaNet recurrence + gated RMSNorm for any `state_mode` (`0=FP32`, `1=FP16`,
+    /// `2=INT8`), dispatching the single-kernel fused solo/MTP path when supported and falling
+    /// back to `gdn_step_only_typed + barrier + gdn_norm_gated` otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_step_and_norm_gated_typed(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_buf: B::View<'_>,
+        v_buf: B::View<'_>,
+        g_buf: B::View<'_>,
+        beta_buf: B::View<'_>,
+        state_in: B::View<'_>,
+        y_buf: B::View<'_>,
+        state_out: B::View<'_>,
+        proj_all: B::View<'_>,
+        norm_w: B::View<'_>,
+        gated_out: B::View<'_>,
+        params: GdnParams,
+        state_mode: u8,
+    ) -> Result<()> {
+        if self.gdn_step_norm_gated_solo_typed(
+            batch,
+            B::reborrow(q_buf),
+            B::reborrow(k_buf),
+            B::reborrow(v_buf),
+            B::reborrow(g_buf),
+            B::reborrow(beta_buf),
+            B::reborrow(state_in),
+            B::reborrow(state_out),
+            B::reborrow(proj_all),
+            B::reborrow(norm_w),
+            B::reborrow(gated_out),
+            params,
+            state_mode,
+        )? {
+            return Ok(());
+        }
+        self.gdn_step_only_typed(
+            batch, q_buf, k_buf, v_buf, g_buf, beta_buf, state_in, y_buf, state_out, params,
+            state_mode,
+        )?;
+        batch.barrier()?;
+        self.gdn_norm_gated(batch, y_buf, proj_all, norm_w, gated_out, params)
     }
 
     /// Encodes Gated DeltaNet Conv1d state rollback after partial speculative accept.

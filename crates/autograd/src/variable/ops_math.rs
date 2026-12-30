@@ -739,14 +739,15 @@ impl<B: PrimBackend> Variable<B> {
             let orig_dims = self.dims().to_vec();
             let orig_dtype = self.dtype();
             Arc::new(GradNode::new("gather", vec![self.clone()], move |g| {
-                let zeros = Tensor::zeros(g.device(), orig_dims.clone(), DType::F32)?;
-                let scattered = zeros.scatter_add_nd(ax as i32, &idx, g.data())?;
-                let t = if orig_dtype == DType::F32 {
-                    scattered
-                } else {
-                    scattered.to_dtype(orig_dtype)?
-                };
-                Ok(vec![Some(Self::constant(t))])
+                let scattered = Tensor::scatter_add_nd_zeros(
+                    g.device(),
+                    orig_dims.clone(),
+                    orig_dtype,
+                    ax as i32,
+                    &idx,
+                    g.data(),
+                )?;
+                Ok(vec![Some(Self::constant(scattered))])
             }))
         });
         Ok(Self::from_op(out, gnode))

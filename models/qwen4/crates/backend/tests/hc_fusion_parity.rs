@@ -480,6 +480,66 @@ fn test_should_match_metal_2launch_hc_and_fused_lm_head_argmax()
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn test_should_match_wide_gpu_moe_router_matvec_bit_exact_metal()
+-> Result<(), Box<dyn std::error::Error>> {
+    use tensa_qwen4_backend::{Backend, KernelEncoder, KernelLibrary, MoeParams};
+
+    let ctx = tensa_metal::MetalContext::open()?;
+    let lib = ctx.load_qwen4_library()?;
+    let k_ref = lib.kernel("moe_router_matvec_bf16_native")?;
+    let k_wide = lib.kernel("moe_router_matvec_bf16_wide_native")?;
+
+    let mut seed = 0x51a7_cafe_babe_0261_u64;
+    for &(e, d) in &[(256_u32, 2048_u32), (32_u32, 512_u32)] {
+        let gate_w = ctx.buffer_from_slice(&make_bf16((e * d) as usize, &mut seed, 0.25))?;
+        for s in 1_u32..=4 {
+            let x = ctx.buffer_from_slice(&make_bf16((s * d) as usize, &mut seed, 0.75))?;
+            let out_ref = ctx.alloc_zeroed_buffer((s * e) as usize * 4, Placement::Host)?;
+            let out_wide = ctx.alloc_zeroed_buffer((s * e) as usize * 4, Placement::Host)?;
+            let params = MoeParams {
+                s,
+                d,
+                i: 512,
+                e,
+                top_k: 8,
+                g: 64,
+            };
+
+            let mut batch = ctx.begin_concurrent_batch(true)?;
+            batch.set_kernel(&k_ref)?;
+            batch.set_buffer(0, x.view())?;
+            batch.set_buffer(1, gate_w.view())?;
+            batch.set_buffer(2, out_ref.view())?;
+            batch.set_bytes(3, &params)?;
+            let ref_grid_y = (e as usize).div_ceil(4).div_ceil(4) * 4;
+            batch.dispatch_threads((32, ref_grid_y, s as usize), (32, 4, 1))?;
+
+            batch.set_kernel(&k_wide)?;
+            batch.set_buffer(0, x.view())?;
+            batch.set_buffer(1, gate_w.view())?;
+            batch.set_buffer(2, out_wide.view())?;
+            batch.set_bytes(3, &params)?;
+            let wide_grid_y = (e as usize).div_ceil(4) * 4;
+            batch.dispatch_threads((32, wide_grid_y, s as usize), (32, 4, 1))?;
+            batch.commit_and_wait()?;
+
+            let mut r = vec![0.0_f32; (s * e) as usize];
+            let mut w = vec![0.0_f32; (s * e) as usize];
+            out_ref.read_into(&mut r)?;
+            out_wide.read_into(&mut w)?;
+            let r_bits: Vec<u32> = r.iter().map(|v| v.to_bits()).collect();
+            let w_bits: Vec<u32> = w.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                r_bits, w_bits,
+                "wide-GPU router matvec bit-exact mismatch for e={e} d={d} s={s}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires an NVIDIA GPU with CUDA driver"]

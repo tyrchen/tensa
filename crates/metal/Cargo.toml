@@ -3,7 +3,7 @@ name = "tensa-metal"
 description = "Shared native Apple Metal 2/3/4 runtime for tensa: multi-library pipeline caches, unified-memory buffers, residency sets, and command batches"
 categories = ["science"]
 keywords = ["tensa", "metal", "gpu", "apple-silicon", "inference"]
-version.workspace = true
+version = "0.20.0"
 authors.workspace = true
 edition.workspace = true
 license-file.workspace = true
@@ -14,7 +14,9 @@ readme.workspace = true
 
 [dependencies]
 blake3.workspace = true
+block2.workspace = true
 dispatch2.workspace = true
+memmap2.workspace = true
 objc2.workspace = true
 objc2-foundation.workspace = true
 objc2-metal.workspace = true
@@ -23,6 +25,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+tempfile.workspace = true
 tensa-conformance.workspace = true
 
 # Isolated unsafe FFI boundary crate for objc2-metal (`clade:RFC-109`).

@@ -836,6 +836,169 @@ kernel void gdn_gated_delta_step_int8_native(
     }
 }
 
+// 8b. Fused Solo / MTP (`S = 1..=4`, `D == 128`) DeltaNet Recurrence + Gated RMSNorm in ONE
+//     dispatch! Eliminates 30 full-chip Metal barriers, 30 dispatches, and 30 `gdn_y` DRAM
+//     write+read round-trips per decode / verify cycle while staying bit-identical to
+//     `gdn_gated_delta_step[_int8]_native` + `gdn_rms_norm_gated_native`.
+//     Supports both in-place (`state_in == state_out`) and out-of-place (`state_in != state_out`,
+//     MTP speculative verify) cleanly because each warp owns disjoint Dv rows (`warp * 8 + 0..7`).
+//     Grid (threadgroups): (1, HV, 1), Threadgroup: (32, 16, 1) (512 threads = 16 warps/head).
+template <bool IS_INT8>
+inline void gdn_step_norm_gated_solo_impl(
+    const device bfloat* q,
+    const device bfloat* k,
+    const device bfloat* v,
+    const device float* g,
+    const device float* beta,
+    const device uchar* state_in,
+    device uchar* state_out,
+    const device bfloat* proj_all,
+    const device bfloat* norm_w,
+    device bfloat* out,
+    constant GdnParams& p,
+    uint lane,
+    uint warp,
+    uint3 tgid,
+    threadgroup float* s_y
+) {
+    uint hv = tgid.y;
+    if (hv >= p.HV || p.S == 0u || p.S > 4u || p.D != 128u) {
+        return;
+    }
+
+    uint hk = hv / (p.HV / p.HK);
+    constexpr uint dk = 128u;
+    uint k_stride = p.HK * dk;
+    uint v_stride = p.HV * dk;
+    size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
+
+    uint dv_warp_base = warp * 8u;
+    for (uint ch = 0u; ch < 2u; ++ch) {
+        uint dv0 = dv_warp_base + ch * 4u;
+        float4 st[4];
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+            size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+            if (IS_INT8) {
+                st[r] = gdn_load_state4_int8(state_in, row_off, hv, dv0 + r, p.HV, dk);
+            } else {
+                st[r] = *reinterpret_cast<const device float4*>(
+                    reinterpret_cast<const device float*>(state_in) + row_off
+                );
+            }
+        }
+
+        for (uint t = 0u; t < p.S; ++t) {
+            float gt = g[size_t(t) * size_t(p.HV) + hv];
+            float bt = beta[size_t(t) * size_t(p.HV) + hv];
+            size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + lane * 4u;
+            float4 qv = float4(*reinterpret_cast<const device bfloat4*>(q + qk_off));
+            float4 kv = float4(*reinterpret_cast<const device bfloat4*>(k + qk_off));
+            size_t v_base = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv0;
+
+            float kv_p[4];
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 4u; ++r) {
+                st[r] *= gt;
+                kv_p[r] = fma(st[r].x, kv.x, fma(st[r].y, kv.y, fma(st[r].z, kv.z, st[r].w * kv.w)));
+            }
+            float kv_m = gdn_tree4(kv_p[0], kv_p[1], kv_p[2], kv_p[3], lane);
+            float y_p[4];
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 4u; ++r) {
+                float kv_mem = simd_shuffle(kv_m, GDN_TREE_LANE(r));
+                float delta = (float(v[v_base + r]) - kv_mem) * bt;
+                st[r] = fma(kv, float4(delta), st[r]);
+                y_p[r] = fma(st[r].x, qv.x, fma(st[r].y, qv.y, fma(st[r].z, qv.z, st[r].w * qv.w)));
+            }
+            float y_m = gdn_tree4(y_p[0], y_p[1], y_p[2], y_p[3], lane);
+            if (lane < 4u) {
+                uint r_out = ((lane & 1u) << 1u) | ((lane >> 1u) & 1u);
+                s_y[t * 128u + dv0 + r_out] = float(bfloat(y_m));
+            }
+        }
+
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+            size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+            if (IS_INT8) {
+                gdn_store_state4_int8(state_out, row_off, hv, dv0 + r, p.HV, dk, lane, st[r]);
+            } else {
+                *reinterpret_cast<device float4*>(
+                    reinterpret_cast<device float*>(state_out) + row_off
+                ) = st[r];
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (warp < p.S) {
+        uint t = warp;
+        uint d_off = lane * 4u;
+        const threadgroup float* sy = s_y + t * 128u;
+        float4 xv = float4(
+            sy[d_off + 0u], sy[d_off + 1u], sy[d_off + 2u], sy[d_off + 3u]
+        );
+        float sq = fma(xv.x, xv.x, fma(xv.y, xv.y, fma(xv.z, xv.z, xv.w * xv.w)));
+        float inv_rms = rsqrt(simd_sum(sq) / float(dk) + p.eps);
+
+        size_t y_base = (size_t(t) * size_t(p.HV) + size_t(hv)) * size_t(dk);
+        size_t z_base = size_t(t) * size_t(p.in_stride) + size_t(p.z_off) + size_t(hv) * size_t(dk);
+        float4 gv = float4(*reinterpret_cast<const device bfloat4*>(proj_all + z_base + d_off));
+        float4 nw = float4(*reinterpret_cast<const device bfloat4*>(norm_w + d_off));
+        float4 sig = 1.0f / (1.0f + exp(-gv));
+        float4 act = (p.use_sigmoid != 0u) ? sig : (gv * sig);
+        float4 res = (xv * inv_rms * nw) * act;
+        *reinterpret_cast<device bfloat4*>(out + y_base + d_off) =
+            bfloat4(bfloat(res.x), bfloat(res.y), bfloat(res.z), bfloat(res.w));
+    }
+}
+
+kernel void gdn_step_norm_gated_solo_native(
+    const device bfloat* q [[buffer(0)]],
+    const device bfloat* k [[buffer(1)]],
+    const device bfloat* v [[buffer(2)]],
+    const device float* g [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    const device uchar* state_in [[buffer(5)]],
+    device uchar* state_out [[buffer(6)]],
+    const device bfloat* proj_all [[buffer(7)]],
+    const device bfloat* norm_w [[buffer(8)]],
+    device bfloat* out [[buffer(9)]],
+    constant GdnParams& p [[buffer(10)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint warp [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    threadgroup float s_y[4u * 128u];
+    gdn_step_norm_gated_solo_impl<false>(
+        q, k, v, g, beta, state_in, state_out, proj_all, norm_w, out, p, lane, warp, tgid, s_y
+    );
+}
+
+kernel void gdn_step_norm_gated_solo_int8_native(
+    const device bfloat* q [[buffer(0)]],
+    const device bfloat* k [[buffer(1)]],
+    const device bfloat* v [[buffer(2)]],
+    const device float* g [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    const device uchar* state_in [[buffer(5)]],
+    device uchar* state_out [[buffer(6)]],
+    const device bfloat* proj_all [[buffer(7)]],
+    const device bfloat* norm_w [[buffer(8)]],
+    device bfloat* out [[buffer(9)]],
+    constant GdnParams& p [[buffer(10)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint warp [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    threadgroup float s_y[4u * 128u];
+    gdn_step_norm_gated_solo_impl<true>(
+        q, k, v, g, beta, state_in, state_out, proj_all, norm_w, out, p, lane, warp, tgid, s_y
+    );
+}
+
 kernel void gdn_step_norm_gated_batched_int8_native(
     const device bfloat* q [[buffer(0)]],
     const device bfloat* k [[buffer(1)]],

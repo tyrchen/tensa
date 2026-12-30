@@ -11,6 +11,7 @@ mod audio;
 mod audio_verify;
 mod chat;
 mod client;
+mod daemon_guard;
 mod hf_hub_io;
 mod hub;
 mod plugins;
@@ -38,6 +39,10 @@ use crate::{
     },
     chat::{ChatCliOptions, run_chat},
     client::TensaClient,
+    daemon_guard::{
+        DaemonGuardPolicy, DaemonTarget, ensure_no_duplicate_serve_in, estimate_local_model_bytes,
+        guard_local_gpu_load, resolve_daemon_target,
+    },
     hub::{DEFAULT_MODEL_PRESET, HubOptions, resolve_or_download_model},
 };
 
@@ -60,6 +65,16 @@ struct Cli {
     /// Enable verbose (`info`-level) diagnostic logging on CLI commands.
     #[arg(long, global = true)]
     verbose: bool,
+
+    /// Automatically unload idle models on a running local `tensa serve` daemon before a direct
+    /// local GPU load when available memory is insufficient (`clade:RFC-169`).
+    #[arg(long, env = "TENSA_EVICT_DAEMON", global = true)]
+    evict_daemon: bool,
+
+    /// Unconditionally forbid direct local GPU loads whenever a local `tensa serve` daemon is
+    /// already running (`clade:RFC-169`).
+    #[arg(long, env = "TENSA_FORBID_LOCAL_WITH_DAEMON", global = true)]
+    strict_no_local: bool,
 
     #[command(subcommand)]
     command: Command,
@@ -104,9 +119,16 @@ struct ServeArgs {
     /// Local data directory for SQLite history, conversations, and generated artifacts.
     #[arg(long)]
     data_dir: Option<PathBuf>,
-    /// Optional Unix Domain Socket path for zero-port local CLI access.
+    /// Optional Unix Domain Socket path for zero-port local CLI access (defaults to
+    /// `~/.tensa/daemon.sock` unless `--no-uds` is set).
     #[arg(long)]
     uds: Option<PathBuf>,
+    /// Disable the default local Unix Domain Socket listener.
+    #[arg(long)]
+    no_uds: bool,
+    /// Allow launching a second `tensa serve` daemon alongside an already-running local instance.
+    #[arg(long)]
+    allow_multiple: bool,
     /// Optional Studio static frontend directory (falls back to embedded Studio UI).
     #[arg(long)]
     studio_dir: Option<PathBuf>,
@@ -1072,6 +1094,37 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    let guard_policy = DaemonGuardPolicy {
+        evict_daemon: cli.evict_daemon,
+        strict_no_local: cli.strict_no_local,
+    };
+    let daemon_target = if matches!(
+        cli.command,
+        Command::Ps
+            | Command::Models
+            | Command::Load { .. }
+            | Command::Unload { .. }
+            | Command::Jobs { .. }
+            | Command::Chat(_)
+            | Command::Tts(_)
+            | Command::Asr(_)
+            | Command::Music(_)
+            | Command::Video(_)
+            | Command::Svg(_)
+            | Command::Image(_)
+            | Command::Realtime { .. }
+            | Command::Decide(_)
+            | Command::Embed(_)
+    ) {
+        resolve_daemon_target(&cli.url, DEFAULT_URL).await
+    } else {
+        DaemonTarget {
+            base_url: cli.url.clone(),
+            uds_path: None,
+        }
+    };
+    let effective_url = daemon_target.base_url.clone();
+
     match cli.command {
         Command::Hardware => cmd_hardware(),
         Command::Run {
@@ -1088,6 +1141,10 @@ async fn main() -> Result<()> {
             stats,
             script_args,
         } => {
+            if !device.eq_ignore_ascii_case("cpu") {
+                let floor = (max_vram_mb as u64).saturating_mul(1024 * 1024).max(GIB);
+                guard_local_gpu_load("run", floor, guard_policy).await?;
+            }
             cmd_run_script(
                 script,
                 code,
@@ -1105,15 +1162,17 @@ async fn main() -> Result<()> {
             .await
         }
         Command::Serve(args) => cmd_serve(*args).await,
-        Command::Ps => cmd_ps(&cli.url).await,
-        Command::Models => cmd_models(&cli.url).await,
+        Command::Ps => cmd_ps(&daemon_target).await,
+        Command::Models => cmd_models(&daemon_target).await,
         Command::Load {
             model_id,
             pin,
             keep_alive_s,
-        } => cmd_load(&cli.url, &model_id, pin, keep_alive_s).await,
-        Command::Unload { model_id, all } => cmd_unload(&cli.url, model_id.as_deref(), all).await,
-        Command::Jobs { cancel } => cmd_jobs(&cli.url, cancel.as_deref()).await,
+        } => cmd_load(&daemon_target, &model_id, pin, keep_alive_s).await,
+        Command::Unload { model_id, all } => {
+            cmd_unload(&daemon_target, model_id.as_deref(), all).await
+        }
+        Command::Jobs { cancel } => cmd_jobs(&daemon_target, cancel.as_deref()).await,
         Command::Pull {
             model,
             list,
@@ -1156,6 +1215,8 @@ async fn main() -> Result<()> {
                 None
             };
             if let Some(local_model) = resolved_local_model {
+                let est = estimate_local_model_bytes(Some(&local_model), Some(&quant), 2 * GIB);
+                guard_local_gpu_load("chat --lm-model", est, guard_policy).await?;
                 tokio::task::spawn_blocking(move || {
                     train::run_local_lm_chat(train::LocalLmChatOptions {
                         model: local_model,
@@ -1172,7 +1233,7 @@ async fn main() -> Result<()> {
                 .context("local chat worker panicked")?
             } else {
                 run_chat(ChatCliOptions {
-                    url: cli.url,
+                    url: effective_url,
                     model,
                     system,
                     temperature,
@@ -1191,11 +1252,15 @@ async fn main() -> Result<()> {
             lambda,
             json,
             prompt,
-        } => tokio::task::spawn_blocking(move || {
-            train::run_route(&model, &router, &quant, lambda, json, &prompt)
-        })
-        .await
-        .context("router worker panicked")?,
+        } => {
+            let est = estimate_local_model_bytes(Some(&model), Some(&quant), GIB);
+            guard_local_gpu_load("route", est, guard_policy).await?;
+            tokio::task::spawn_blocking(move || {
+                train::run_route(&model, &router, &quant, lambda, json, &prompt)
+            })
+            .await
+            .context("router worker panicked")?
+        }
         Command::Tts(args) => {
             let TtsArgs {
                 text,
@@ -1218,7 +1283,7 @@ async fn main() -> Result<()> {
                 output,
             } = *args;
             run_tts(TtsCliOptions {
-                url: cli.url,
+                url: effective_url,
                 text,
                 list_voices,
                 model,
@@ -1254,7 +1319,7 @@ async fn main() -> Result<()> {
                 output,
             } = *args;
             run_asr(AsrCliOptions {
-                url: cli.url,
+                url: effective_url,
                 audio,
                 model,
                 language,
@@ -1282,7 +1347,7 @@ async fn main() -> Result<()> {
                 output,
             } = *args;
             run_music(MusicCliOptions {
-                url: cli.url,
+                url: effective_url,
                 prompt,
                 preset,
                 list_presets,
@@ -1322,7 +1387,7 @@ async fn main() -> Result<()> {
                 output,
             } = *args;
             run_video(VideoCliOptions {
-                url: cli.url,
+                url: effective_url,
                 prompt,
                 quality,
                 frames,
@@ -1360,7 +1425,7 @@ async fn main() -> Result<()> {
                 output,
             } = *args;
             run_svg(SvgCliOptions {
-                url: cli.url,
+                url: effective_url,
                 image,
                 max_tokens,
                 temperature,
@@ -1384,7 +1449,7 @@ async fn main() -> Result<()> {
                 output,
             } = *args;
             run_image(ImageCliOptions {
-                url: cli.url,
+                url: effective_url,
                 prompt,
                 size,
                 steps,
@@ -1405,7 +1470,7 @@ async fn main() -> Result<()> {
             keep_alive,
         } => {
             run_realtime(RealtimeCliOptions {
-                url: cli.url,
+                url: effective_url,
                 wav,
                 prompt,
                 system,
@@ -1428,7 +1493,7 @@ async fn main() -> Result<()> {
                 raw,
             } = *args;
             run_decide(DecideCliOptions {
-                url: cli.url,
+                url: effective_url,
                 state,
                 images,
                 nouls,
@@ -1456,7 +1521,7 @@ async fn main() -> Result<()> {
                 raw,
             } = *args;
             run_embed(EmbedCliOptions {
-                url: cli.url,
+                url: effective_url,
                 inputs,
                 images,
                 model,
@@ -1471,10 +1536,14 @@ async fn main() -> Result<()> {
             })
             .await
         }
-        Command::Train(args) => tokio::task::spawn_blocking(move || train::run_train(args))
-            .await
-            .context("training worker panicked")?,
+        Command::Train(args) => {
+            guard_local_gpu_load("train", 2 * GIB, guard_policy).await?;
+            tokio::task::spawn_blocking(move || train::run_train(args))
+                .await
+                .context("training worker panicked")?
+        }
         Command::AudioVerify(args) => {
+            guard_local_gpu_load("audio-verify", 2 * GIB, guard_policy).await?;
             tokio::task::spawn_blocking(move || audio_verify::run_audio_verify(args))
                 .await
                 .context("audio-verify worker panicked")?
@@ -1507,6 +1576,14 @@ async fn main() -> Result<()> {
                     "unknown --device '{other}': expected one of auto, cpu, metal, cuda"
                 ),
             };
+            if !matches!(dev_kind, ComputeDeviceKind::Cpu) {
+                let est = estimate_local_model_bytes(
+                    weights.as_ref().and_then(|p| p.to_str()),
+                    None,
+                    GIB,
+                );
+                guard_local_gpu_load("import-train", est, guard_policy).await?;
+            }
             let opt_kind = match optimizer.to_ascii_lowercase().as_str() {
                 "sgd" => UniversalOptimizerKind::Sgd,
                 "muon" => UniversalOptimizerKind::Muon,
@@ -1557,6 +1634,10 @@ async fn main() -> Result<()> {
                     "unknown --device '{other}': expected one of auto, cpu, metal, cuda"
                 ),
             };
+            if !matches!(dev_kind, ComputeDeviceKind::Cpu) {
+                let est = estimate_local_model_bytes(weights.to_str(), None, GIB);
+                guard_local_gpu_load("import-verify", est, guard_policy).await?;
+            }
             let req = UniversalImportVerifyRequest {
                 ir_path: ir,
                 weights_path: weights,
@@ -1584,9 +1665,12 @@ async fn main() -> Result<()> {
         Command::Data(args) => tokio::task::spawn_blocking(move || train::run_data(args))
             .await
             .context("data worker panicked")?,
-        Command::Eval(args) => tokio::task::spawn_blocking(move || train::run_eval(args))
-            .await
-            .context("eval worker panicked")?,
+        Command::Eval(args) => {
+            guard_local_gpu_load("eval", 2 * GIB, guard_policy).await?;
+            tokio::task::spawn_blocking(move || train::run_eval(args))
+                .await
+                .context("eval worker panicked")?
+        }
         Command::Push {
             path,
             repo,
@@ -1770,6 +1854,28 @@ fn cmd_hardware() -> Result<()> {
         "  Allocated now : {:.2} MiB",
         dev.current_allocated_bytes() as f64 / (1024.0 * 1024.0)
     )?;
+    if let Some(tel) = dev.memory_telemetry() {
+        let policy = tensa_core::MemoryPolicy::default();
+        let peers = tensa_core::CrossProcessMemoryGuard::default().inspect_peers();
+        let safe_avail = policy.safe_available_bytes(&tel, peers.total_peer_reserved_bytes);
+        writeln!(
+            out,
+            "  System memory : {:.2} GiB total, {:.2} GiB available, {:.2} GiB safe (pressure={})",
+            tel.total_bytes as f64 / GIB as f64,
+            tel.available_bytes as f64 / GIB as f64,
+            safe_avail as f64 / GIB as f64,
+            tel.pressure,
+        )?;
+        if tel.unified_memory && tel.wired_limit_bytes > 0 {
+            writeln!(
+                out,
+                "  Wired memory  : {:.2} / {:.2} GiB (headroom: {:.2} GiB)",
+                tel.wired_bytes as f64 / GIB as f64,
+                tel.wired_limit_bytes as f64 / GIB as f64,
+                policy.wired_headroom_bytes(&tel) as f64 / GIB as f64,
+            )?;
+        }
+    }
     writeln!(
         out,
         "  Studio UI     : embedded={}",
@@ -1825,7 +1931,19 @@ async fn cmd_pull(
 }
 
 async fn cmd_serve(args: ServeArgs) -> Result<()> {
+    ensure_no_duplicate_serve_in(
+        &tensa_server::registry::EndpointRegistryGuard::default_dir(),
+        args.allow_multiple,
+    )
+    .await?;
     let bind_addr = args.resolved_bind();
+    let uds_path = if args.no_uds {
+        None
+    } else {
+        args.uds
+            .clone()
+            .or_else(|| Some(tensa_server::registry::EndpointRegistryGuard::default_uds_path()))
+    };
     let models = plugins::resolve_serve_models(&args).await?;
     let studio = studio_router(args.studio_dir).await;
     let host = TensaHost::builder()
@@ -1857,7 +1975,7 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
     let result = tensa_server::serve_with_shutdown(
         host.router(),
         bind_addr,
-        args.uds,
+        uds_path,
         host.capabilities().to_vec(),
         model_summary,
         host.shutdown_signal(),
@@ -1875,8 +1993,8 @@ async fn studio_router(studio_dir: Option<PathBuf>) -> Option<axum::Router> {
     tensa_studio::router(studio_dir.as_deref()).await
 }
 
-async fn cmd_ps(url: &str) -> Result<()> {
-    let client = TensaClient::new(url)?;
+async fn cmd_ps(target: &DaemonTarget) -> Result<()> {
+    let client = TensaClient::new_with_uds(&target.base_url, target.uds_path.as_deref())?;
     let status = client.status().await?;
     let models = client.models().await?;
     let mut out = io::stdout().lock();
@@ -1890,6 +2008,15 @@ async fn cmd_ps(url: &str) -> Result<()> {
         status.loaded_models,
         status.registered_models
     )?;
+    if let Some(sys_avail) = status.system_available_bytes {
+        writeln!(
+            out,
+            "System: Safe Available {:.2} GiB  Wired {:.2} GiB  Pressure: {}",
+            sys_avail as f64 / GIB as f64,
+            status.system_wired_bytes.unwrap_or(0) as f64 / GIB as f64,
+            status.memory_pressure.as_deref().unwrap_or("unknown"),
+        )?;
+    }
     writeln!(
         out,
         "\n{:<28} {:<10} {:>10} {:>7} {:>6} {:>10}",
@@ -1914,8 +2041,8 @@ async fn cmd_ps(url: &str) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_models(url: &str) -> Result<()> {
-    let client = TensaClient::new(url)?;
+async fn cmd_models(target: &DaemonTarget) -> Result<()> {
+    let client = TensaClient::new_with_uds(&target.base_url, target.uds_path.as_deref())?;
     let models = client.models().await?;
     let mut out = io::stdout().lock();
     writeln!(
@@ -1940,8 +2067,13 @@ async fn cmd_models(url: &str) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_load(url: &str, model_id: &str, pin: bool, keep_alive_s: Option<u64>) -> Result<()> {
-    let client = TensaClient::new(url)?;
+async fn cmd_load(
+    target: &DaemonTarget,
+    model_id: &str,
+    pin: bool,
+    keep_alive_s: Option<u64>,
+) -> Result<()> {
+    let client = TensaClient::new_with_uds(&target.base_url, target.uds_path.as_deref())?;
     let snap = client.load_model(model_id, pin, keep_alive_s).await?;
     let mut out = io::stdout().lock();
     writeln!(
@@ -1955,16 +2087,16 @@ async fn cmd_load(url: &str, model_id: &str, pin: bool, keep_alive_s: Option<u64
     Ok(())
 }
 
-async fn cmd_unload(url: &str, model_id: Option<&str>, all: bool) -> Result<()> {
-    let client = TensaClient::new(url)?;
+async fn cmd_unload(target: &DaemonTarget, model_id: Option<&str>, all: bool) -> Result<()> {
+    let client = TensaClient::new_with_uds(&target.base_url, target.uds_path.as_deref())?;
     let val = client.unload_model(model_id, all).await?;
     let mut out = io::stdout().lock();
     writeln!(out, "{}", serde_json::to_string_pretty(&val)?)?;
     Ok(())
 }
 
-async fn cmd_jobs(url: &str, cancel: Option<&str>) -> Result<()> {
-    let client = TensaClient::new(url)?;
+async fn cmd_jobs(target: &DaemonTarget, cancel: Option<&str>) -> Result<()> {
+    let client = TensaClient::new_with_uds(&target.base_url, target.uds_path.as_deref())?;
     let mut out = io::stdout().lock();
     if let Some(id) = cancel {
         let rec = client.cancel_job(id).await?;

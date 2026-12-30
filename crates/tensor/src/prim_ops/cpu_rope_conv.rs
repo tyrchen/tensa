@@ -12,6 +12,10 @@ pub(crate) fn register_cpu_rope_conv_kernels(b: &mut CpuLibraryBuilder) {
         "prim_rope_interleaved_bshd_f32",
         cpu_rope_interleaved_bshd_f32,
     )
+    .register(
+        "prim_rope_half_split_bshd_f32",
+        cpu_rope_half_split_bshd_f32,
+    )
     .register("prim_grouped_conv1d_f32", cpu_grouped_conv1d_f32);
 }
 
@@ -48,6 +52,48 @@ pub(crate) fn cpu_rope_interleaved_bshd_f32(args: &CpuDispatchArgs<'_>) -> tensa
                 let sv = s_row[k] * sign;
                 yr[2 * k] = (-x1).mul_add(sv, x0 * cv);
                 yr[2 * k + 1] = x0.mul_add(sv, x1 * cv);
+            }
+        }
+    };
+    if total < CPU_PAR_ELEMS {
+        y.chunks_mut(row_stride).enumerate().for_each(run);
+    } else {
+        par_install(|| y.par_chunks_mut(row_stride).enumerate().for_each(run));
+    }
+    Ok(())
+}
+
+pub(crate) fn cpu_rope_half_split_bshd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: RopeBshdParams = args.bytes_as(4)?;
+    let (b, s, h, half) = (
+        p.batch as usize,
+        p.seq as usize,
+        p.heads as usize,
+        p.half_dim as usize,
+    );
+    let d = half * 2;
+    let total = b * s * h * d;
+    let x = args.buffer_slice::<f32>(0, total)?;
+    let cos = args.buffer_slice::<f32>(1, s * half)?;
+    let sin = args.buffer_slice::<f32>(2, s * half)?;
+    let y = args.buffer_mut_slice::<f32>(3, total)?;
+    let sign = p.sin_sign;
+    let row_stride = h * d;
+    let run = |(bs, y_row): (usize, &mut [f32])| {
+        let seq_idx = bs % s;
+        let x_row = &x[bs * row_stride..(bs + 1) * row_stride];
+        let c_row = &cos[seq_idx * half..(seq_idx + 1) * half];
+        let s_row = &sin[seq_idx * half..(seq_idx + 1) * half];
+        for hi in 0..h {
+            let xr = &x_row[hi * d..(hi + 1) * d];
+            let yr = &mut y_row[hi * d..(hi + 1) * d];
+            for k in 0..half {
+                let x0 = xr[k];
+                let x1 = xr[k + half];
+                let cv = c_row[k];
+                let sv = s_row[k] * sign;
+                yr[k] = (-x1).mul_add(sv, x0 * cv);
+                yr[k + half] = x0.mul_add(sv, x1 * cv);
             }
         }
     };

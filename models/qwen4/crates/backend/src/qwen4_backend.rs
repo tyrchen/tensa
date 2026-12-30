@@ -27,6 +27,11 @@ pub struct LaunchTuning {
     pub fuse_moe_shared_down: bool,
     /// Use multi-block argmax over large vocabularies (`S <= 16`).
     pub multiblock_argmax: bool,
+    /// Fuse `S == 1` affine `lm_head` projection + Stage-1 Tile-Argmax into 256 persistent
+    /// threadgroups (`true` on narrow 10–20 core Apple Silicon dies; `false` on wide 30–80 core
+    /// Max/Ultra GPUs where full-grid `qmv_affine + 2-stage argmax` reaches higher DRAM bandwidth
+    /// without wave-tail imbalance).
+    pub fuse_lm_head_argmax: bool,
     /// Minimum batch/sequence length `S` where `encode_moe_block` switches from direct per-slot
     /// MoE kernels to expert-grouped sorted prefill MoE (`8` on Metal NAX, `64` on CUDA where
     /// direct MoE is much faster for `batch = 1..=32` continuous batching).
@@ -145,7 +150,7 @@ mod metal_impl {
             narrow_qmv_min_k: if profile.is_wide_gpu { 0 } else { 4096 },
             qmv_split_k_warps: 1,
             rows: SimdgroupRows {
-                moe_router: 4,
+                moe_router: if profile.is_wide_gpu { 1 } else { 4 },
                 moe_gate_up: 2,
                 moe_down: 4,
                 moe_shared: 2,
@@ -154,9 +159,10 @@ mod metal_impl {
             concurrent_decode: true,
             fuse_hc_inject_norm_down: false,
             fuse_moe_router_topk: false,
-            fuse_moe_shared_down: false,
+            fuse_moe_shared_down: !profile.has_nax,
             multiblock_argmax: true,
-            grouped_moe_min_s: 4,
+            fuse_lm_head_argmax: !profile.is_wide_gpu,
+            grouped_moe_min_s: if profile.has_nax { 4 } else { 17 },
             tiled_qmm_min_m: 9,
             tiled_qmm_min_n: 1024,
             small_m_nr: 2,
@@ -200,6 +206,10 @@ mod metal_impl {
             assert_eq!(t1.narrow_qmv_max_n, 2048);
             assert!(t1.prefer_narrow_qmv(2048, 2048));
             assert!(!t1.prefer_narrow_qmv(4096, 2048));
+            assert_eq!(t1.rows.moe_router, 1);
+            assert!(t1.fuse_moe_shared_down);
+            assert!(!t1.fuse_lm_head_argmax);
+            assert_eq!(t1.grouped_moe_min_s, 17);
 
             let m2_max = GpuProfile::from_device_caps("Apple M2 Max", true, false);
             let t2 = metal_launch_tuning(m2_max);
@@ -207,12 +217,20 @@ mod metal_impl {
             assert!(t2.grouped_moe_m_tile_splits);
             assert!(t2.prefer_narrow_qmv(1024, 2048));
             assert!(!t2.prefer_narrow_qmv(2048, 2048));
+            assert_eq!(t2.rows.moe_router, 1);
+            assert!(t2.fuse_moe_shared_down);
+            assert!(!t2.fuse_lm_head_argmax);
+            assert_eq!(t2.grouped_moe_min_s, 17);
 
             let m5_pro = GpuProfile::from_device_caps("Apple M5 Pro", true, true);
             let t5 = metal_launch_tuning(m5_pro);
             assert_eq!(t5.narrow_qmv_max_n, 512);
             assert!(t5.prefer_narrow_qmv(260, 8192));
             assert!(!t5.prefer_narrow_qmv(512, 2048));
+            assert_eq!(t5.rows.moe_router, 4);
+            assert!(!t5.fuse_moe_shared_down);
+            assert!(t5.fuse_lm_head_argmax);
+            assert_eq!(t5.grouped_moe_min_s, 4);
         }
 
         #[test]
@@ -226,6 +244,9 @@ mod metal_impl {
             assert_eq!(lib.tier(), MetalTier::Metal3);
             assert!(lib.has_function("qmm_tiled_4b"));
             assert!(lib.has_function("moe_grouped_gate_up_swiglu_4b"));
+            assert!(lib.has_function("gdn_step_norm_gated_solo_native"));
+            assert!(lib.has_function("gdn_step_norm_gated_solo_int8_native"));
+            assert!(lib.has_function("moe_router_matvec_bf16_wide_native"));
         }
     }
 }
@@ -293,6 +314,7 @@ mod cuda_impl {
                 fuse_moe_router_topk: true,
                 fuse_moe_shared_down: true,
                 multiblock_argmax: true,
+                fuse_lm_head_argmax: false,
                 grouped_moe_min_s: 8,
                 tiled_qmm_min_m: 5,
                 tiled_qmm_min_n: 4096,

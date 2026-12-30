@@ -116,6 +116,8 @@ struct CceTileParams {
     uint _pad;
     float log_z_target;
     float log_z_scale;
+    float label_smoothing;
+    uint total_vocab;
 };
 
 struct SdpaFwdParams {
@@ -2641,7 +2643,8 @@ kernel void cce_lse_update_bf16(
     device float* row_max [[buffer(2)]],
     device float* row_sum [[buffer(3)]],
     device float* target_logit [[buffer(4)]],
-    constant CceTileParams& p [[buffer(5)]],
+    device float* row_logit_sum [[buffer(5)]],
+    constant CceTileParams& p [[buffer(6)]],
     uint tid [[thread_index_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]]
 ) {
@@ -2653,6 +2656,7 @@ kernel void cce_lse_update_bf16(
             row_max[r] = 0.0f;
             row_sum[r] = 1.0f;
             target_logit[r] = 0.0f;
+            row_logit_sum[r] = 0.0f;
         }
         return;
     }
@@ -2680,9 +2684,12 @@ kernel void cce_lse_update_bf16(
     float tm = tile_max_s;
 
     float lsum = 0.0f;
+    float lsum_logit = 0.0f;
+    bool track_sum = p.label_smoothing > 0.0f;
     for (uint j = tid; j < p.chunk_v; j += 256u) {
         float s = apply_softcap(bf16_to_f32(z_tile[base + j]), p.softcap) * inv_t;
         lsum += exp(s - tm);
+        if (track_sum) lsum_logit += s;
     }
     float ss = simd_sum(lsum);
     if (lane == 0u) sg_buf[sg] = ss;
@@ -2707,6 +2714,24 @@ kernel void cce_lse_update_bf16(
             }
         }
     }
+    if (track_sum) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sl = simd_sum(lsum_logit);
+        if (lane == 0u) sg_buf[sg] = sl;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float tot_l = simd_sum((lane < 8u) ? sg_buf[lane] : 0.0f);
+            if (lane == 0u) {
+                if (p.is_first != 0u) {
+                    row_logit_sum[r] = tot_l;
+                } else {
+                    row_logit_sum[r] += tot_l;
+                }
+            }
+        }
+    } else if (tid == 0u && p.is_first != 0u) {
+        row_logit_sum[r] = 0.0f;
+    }
 }
 
 /// Finalizes per-row LSE, log-prob, and scalar loss after sweeping all vocab tiles.
@@ -2720,7 +2745,8 @@ kernel void cce_loss_finalize_f32(
     device float* lse_out [[buffer(5)]],
     device float* logprob_out [[buffer(6)]],
     device float* loss_out [[buffer(7)]],
-    constant CceTileParams& p [[buffer(8)]],
+    device const float* row_logit_sum [[buffer(8)]],
+    constant CceTileParams& p [[buffer(9)]],
     uint r [[thread_position_in_grid]]
 ) {
     if (r >= p.rows) return;
@@ -2735,7 +2761,16 @@ kernel void cce_loss_finalize_f32(
     float rw = row_weights[r];
     lse_out[r] = lse;
     logprob_out[r] = lp;
-    float ce_loss = (p.mode == 1u) ? (rw * lp) : (rw * (-lp));
+    float ce_loss;
+    if (p.mode == 1u) {
+        ce_loss = rw * lp;
+    } else if (p.label_smoothing > 0.0f && p.total_vocab > 0u) {
+        float mean_s = row_logit_sum[r] / float(p.total_vocab);
+        float lp_smooth = (1.0f - p.label_smoothing) * lp + p.label_smoothing * (mean_s - lse);
+        ce_loss = rw * (-lp_smooth);
+    } else {
+        ce_loss = rw * (-lp);
+    }
     float logz_loss = 0.0f;
     if (p.log_z_scale != 0.0f) {
         float diff = lse - p.log_z_target;
@@ -2770,11 +2805,17 @@ kernel void cce_dlogits_tile_bf16(
     float prob = exp(s - lse_r);
     float ind = ((p.v_offset + j) == target) ? 1.0f : 0.0f;
     float sign = (p.mode == 1u) ? -1.0f : 1.0f;
-    float tgt_coeff = sign * row_weights[r] * inv_t;
-    float prob_coeff = tgt_coeff + ((p.log_z_scale != 0.0f)
+    float eps = (p.mode == 0u) ? p.label_smoothing : 0.0f;
+    float base_coeff = sign * row_weights[r] * inv_t;
+    float tgt_coeff = base_coeff * (1.0f - eps);
+    float smooth_term = (eps > 0.0f && p.total_vocab > 0u)
+        ? (base_coeff * (eps / float(p.total_vocab)))
+        : 0.0f;
+    float prob_coeff = base_coeff + ((p.log_z_scale != 0.0f)
         ? (2.0f * p.log_z_scale * (lse_r - p.log_z_target) * inv_t)
         : 0.0f);
-    float d_z = (prob_coeff * prob - tgt_coeff * ind) * softcap_deriv(z_raw, p.softcap);
+    float d_z = (prob_coeff * prob - tgt_coeff * ind - smooth_term)
+        * softcap_deriv(z_raw, p.softcap);
     z_tile[idx] = f32_to_bf16(d_z);
 }
 

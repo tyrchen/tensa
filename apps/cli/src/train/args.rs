@@ -44,6 +44,9 @@ pub enum TrainMode {
     Full(TrainFullArgs),
     /// [Distillation] 1 MiB chunked online/offline Top-K KL distillation (117x lower logits VRAM).
     Distill(super::dispatch::TrainDistillArgs),
+    /// [Teacher Cache] Extract offline sparse Top-K teacher logprobs JSONL from any supported
+    /// model (`CausalLmModel`, `Qwen4`, `Gemma4`) for zero-VRAM-overhead offline distillation.
+    CacheTopk(super::cache_topk::TrainCacheTopkArgs),
     /// [Depth Up-Scaling] Zero-Init DUS layer interpolation with Step-0 identity verification.
     Dus(TrainDusArgs),
     /// [Preference / DPO] Align the model using `(prompt, chosen, rejected)` preference pairs with

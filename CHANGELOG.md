@@ -2,6 +2,34 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.20.0] - 2026-12-30
+
+Major reliability, cross-process sharing, distillation, and inference/training performance release adding **unified OS/GPU memory protection & dual-track cross-process model sharing** (preventing Apple Silicon unified-memory hard reboots and CUDA OOM across `serve`, CLI, training, and tests), **independent `teacher.quant` + offline `cache-topk` distillation + batched BF16 reranker/ASR training**, **ACE-Music 15× faster loading & DSpark 5-layer speculative decoding**, **5 core training engine optimizations**, and **lossless Qwen4 Metal 3 decode / wide-GPU optimizations** — publishing **48 public `tensa-*` crates**.
+
+### Added — Unified Memory Protection, Cross-Process `flock` Ledger & Dual-Track Model Sharing (`tensa-core`, `tensa-metal`, `tensa-cuda`, `tensa-cpu`, `tensa-runtime`, `tensa-server`, `tensa-lm-train`, `tensa-cli`, `#265`)
+- **Live OS/GPU Memory Telemetry & Anti-Reboot Guardrails (`tensa-core`, `tensa-metal`, `tensa-cuda`, `tensa-cpu`)**:
+  - Added live macOS `host_statistics64` / `sysctl` telemetry + `MTLResidencySet` wired-headroom enforcement in `tensa-metal`, live `cuMemGetInfo_v2` headroom enforcement in `tensa-cuda`, and OS RAM availability checks in `tensa-cpu`.
+  - Added safety-reserve policy (`MemoryPolicy`), zero-unsafe cross-process `flock` reservation ledger (`ReservationLedger`, auto-released on crash/exit), 128 MiB cumulative small-allocation guard stride on Metal/CUDA, upfront full-model preflight reservations across `tensa-qwen4` (`--ple-disk`-aware), `tensa-gemma4` (quant-aware), `tensa-nemotron`, and `tensa-inkling2`, plus exact `TrainingPlan::peak_vram_bytes` preflight in `tensa-lm-train` and CLI `train`.
+- **Dual-Track Cross-Process Model Sharing**:
+  - **Scheme A (Singleton Daemon + Default UDS & CLI Conflict Guard)**: `tensa serve` binds `~/.tensa/daemon.sock` by default and rejects duplicate launches unless `--allow-multiple` is passed; `EndpointRegistryGuard` performs concurrent endpoint discovery + stale pruning; CLI uses direct UDS transport (`reqwest` `.no_proxy().unix_socket()`) and guards local GPU loads when a daemon holds models (`--evict-daemon`, `--strict-no-local`); `ModelManager::sweep_under_memory_pressure` proactively evicts idle unpinned models under OS memory pressure.
+  - **Scheme B (Zero-Copy Shared Weight `mmap`)**: Added 16 KiB page-aligned content-addressed `SharedArenaCache` (with 80 GiB LRU disk quota / `TENSA_SHARED_ARENA_MAX_GIB`), `UnifiedArenaBuilder::build_shared` (wired into `tensa-qwen3`), `mmap(PROT_READ, MAP_SHARED)` + `madvise(MADV_WILLNEED)` + `MTLDevice::newBufferWithBytesNoCopy` (with `block2::RcBlock` deallocator), and direct zero-copy unpadded `.safetensors` shard `mmap` in `SafetensorsRepo::load_buffer` with `wire_buffers` pointer deduplication.
+  - **Apple M5 Pro 256 MiB A/B Benchmark**: Warm shared `mmap` + `MADV_WILLNEED` hits **`4.94 ms`** vs `pread` **`38.17 ms`** and sustains **`201.3 GB/s`** vs **`162.5 GB/s`** with bit-exact GPU outputs.
+
+### Added — Independent Teacher Quantization, Offline `cache-topk` Distillation & Batched BF16 Reranker/ASR (`tensa-lm-train`, `tensa-cli`, `tensa-qwen4`, `tensa-gemma4`, `#251`)
+- Added independent `teacher.quant` configuration and offline `tensa train cache-topk` teacher logit extractor (supporting `Qwen4` and `Gemma4` teacher backbones) so students can distill from precomputed Top-K teacher distributions without co-locating teacher + student weights.
+- Upgraded `tensa-lm-train` bidirectional reranker and AuT ASR training loops with batched BF16 execution and reduced per-step synchronization overhead.
+
+### Performance — ACE-Music 15× Faster Loading & DSpark 5-Layer Speculative Decoding (`tensa-ace-music`, `#264`, `eb5c3561`)
+- **DSpark 5-Layer Speculative Drafter (`lm/dspark_model.rs`)**: Integrated official ACE-Music-V1-Flash 5-layer speculative drafter on native Metal and CUDA, reusing the target LM's INT4 `embed_tokens`/`lm_head` (saving 2.3 GiB), caching quantized drafter weights in `QuantCache`, with non-destructive GDN verification (`0.00000` drift vs 1-by-1) and compile-time static-M `qmv_m2..m8` kernels keeping 5-token verify at `1.20×` single-token decode latency.
+- **15× Faster Loading & End-to-End Metal/CUDA Acceleration**: Added native MLX 4-bit safetensors loader, atomic BLAKE3-keyed on-disk `QuantCache`, concurrent component loading (**`9.19s → 0.49–0.65s`** warm, **`1.44s`** cold), Metal 4 NAX 64×64×32 double-buffered conv2d/conv_transpose2d, async GPU/CPU iSTFT overlap, and branchless polyphase SIMD mastering (**`1.71s → 0.07s`**).
+
+### Performance — 5 Core Training Engine Optimizations & Qwen4 Metal 3 / Wide-GPU Decode (`tensa-tensor`, `tensa-autograd`, `tensa-optim`, `tensa-ops`, `tensa-qwen4`, `#260`, `#261`, `#262`)
+- **Core Training Engine (`#262`)**: Backend-aware `CachingAllocator` caps (`1 GiB` CPU / `4 GiB` Metal / `8 GiB` CUDA, overridable via `TENSA_MAX_CACHE_MB`), single-allocation zero-sync `Variable::gather` backward (`scatter_add_nd_zeros`), cached single-sync `clip_grad_norm`, fused half-split (NeoX) RoPE kernel & single-node autograd (`rope_1d` 9 nodes → 1), and extended `FusedAppleCceFn` with optional `label_smoothing`, differentiable output bias `[V]`, and per-position `token_weights [S]`.
+- **Qwen4 Metal 3 & Wide-GPU Optimizations (`#260`, `#261`)**: Lossless Metal 3 decode & wide-GPU launch tuning (`moe_router_matvec_bf16_wide_native`, `fuse_moe_shared_down`, non-NAX `grouped_moe_min_s=17`), bit-exact fused solo/MTP DeltaNet step + gated RMSNorm eliminating 30 barriers/dispatches per decode step, Layer-0/Layer-1 async Disk PLE overlap, QSA barrier fix in `encode_mixer_core`, and `PrefillAccelerator::preferred_solo_window_chunks()`.
+
+### Fixed & Docs — Studio, ASR, Server Builtins & Community Extensions (`2ad26dac`, `d1104ac7`, `#263`)
+- Fixed Studio chat model desync, Chotu-TTS WASM bundling, large ASR video multipart uploads, and AceMusic `loop/config.json` validation via shared detector helper; featured `tensa-ane` community extension for pre-M5 Apple Silicon Macs in README.
+
 ## [0.19.0] - 2026-12-29
 
 Major training & scripting release introducing **embedded PocketPy v2.2.1 zero-compile Python 3 training & scripting (`tensa run`, `tensa-pocketpy-sys`, `tensa-script`)** with full P0 hardware performance (`autocast`, `checkpoint`, `StepRunner` whole-step zero-sync CUDA Graph, `tensa.Module`, IDE `tensa.pyi` stubs, and hardened multi-layer sandbox) alongside **Wave-7 streaming dequant + `cuBLASLt` Tensor Core QLoRA & zero-buffer fused LoRA forward** — publishing **48 public `tensa-*` crates**.

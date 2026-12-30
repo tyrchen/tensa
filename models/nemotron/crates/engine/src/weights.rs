@@ -404,6 +404,7 @@ pub fn load_nemotron_weights<B: Backend>(
     cfg: &NemotronConfig,
 ) -> Result<Arc<dyn NemotronWeightBackend<B>>> {
     let repo = SafetensorsRepo::open(dir)?;
+    let _load_reservation = repo.preflight_memory_check(dev, 0, "nemotron")?;
     let schedule = cfg.schedule();
     let format = detect_weight_format(&repo, cfg, &schedule)?;
     let side = load_side_weights(dev, &repo, cfg, &schedule)?;

@@ -12,6 +12,8 @@ use crate::{
     arena::ARENA_ALIGN,
     device::{Backend, DeviceBuffer, Placement},
     error::{BackendError, Result},
+    memory_guard::{CrossProcessMemoryGuard, MemoryReservation},
+    shared_arena::{HashingArenaWriter, SharedArenaCache},
     weights::SafetensorsRepo,
 };
 
@@ -249,10 +251,133 @@ impl UnifiedArenaBuilder {
     ) -> Result<(B::Buffer, usize)> {
         let total = self.cursor;
         let alloc_bytes = total.max(16);
+        let _reservation = CrossProcessMemoryGuard::default().reserve(
+            dev.memory_telemetry().as_ref(),
+            alloc_bytes as u64,
+            "UnifiedArenaBuilder::build",
+            None,
+        )?;
+        dev.check_memory_available(alloc_bytes as u64, "UnifiedArenaBuilder::build")?;
         let mut buf = dev.alloc_buffer(alloc_bytes, Placement::Host)?;
         let dst = buf.as_mut_bytes()?;
         self.write_into_slice(&mut dst[..total], repo)?;
         Ok((buf, total))
+    }
+
+    /// Materializes (or reuses) the planned arena as a 16 KiB page-aligned immutable file in
+    /// `cache` keyed by `cache_key`, then maps it zero-copy via [`Backend::map_readonly_file`]
+    /// (`clade:RFC-169`, `clade:DES-577` Scheme B).
+    ///
+    /// Multiple processes passing the same `cache_key` share the exact same physical DRAM pages
+    /// on Apple Silicon unified memory, and cross-process memory reservations deduplicate by
+    /// `cache_key` so peers are not double-charged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] on invalid key, insufficient memory, missing `repo`, I/O error,
+    /// or FP16 conversion overflow.
+    pub fn build_shared<B: Backend>(
+        self,
+        dev: &B,
+        repo: Option<&SafetensorsRepo>,
+        cache: &SharedArenaCache,
+        cache_key: &str,
+    ) -> Result<(B::Buffer, usize, Option<MemoryReservation>)> {
+        let total = self.cursor;
+        let reservation = CrossProcessMemoryGuard::default().reserve(
+            dev.memory_telemetry().as_ref(),
+            total as u64,
+            cache_key,
+            Some(cache_key),
+        )?;
+        let (arena_path, _meta) = cache.get_or_materialize(cache_key, total, |writer| {
+            self.write_into_writer(writer, repo)
+        })?;
+        let buf = dev.map_readonly_file(&arena_path, 0, total)?;
+        Ok((buf, total, reservation))
+    }
+
+    fn write_into_writer(
+        self,
+        writer: &mut HashingArenaWriter<'_>,
+        repo: Option<&SafetensorsRepo>,
+    ) -> Result<()> {
+        let mut raw_scratch = Vec::new();
+        let mut conv_scratch = Vec::new();
+        for (offset, chunks) in self.entries {
+            let cur = writer.written();
+            if offset > cur {
+                writer.write_zeros(offset - cur)?;
+            }
+            for chunk in chunks {
+                let out_len = chunk.out_len();
+                if chunk.needs_repo() && repo.is_none() {
+                    return Err(BackendError::InvalidArgs {
+                        kernel: "UnifiedArenaBuilder::build_shared",
+                        reason: "SafetensorsRepo is required to materialize pread tensor entries"
+                            .to_owned(),
+                    });
+                }
+                match chunk {
+                    ArenaChunk::Owned(bytes) => {
+                        writer.write_bytes(&bytes)?;
+                    }
+                    ArenaChunk::PreadRaw {
+                        shard_idx,
+                        file_offset,
+                        len_bytes,
+                    } => {
+                        if len_bytes > 0 {
+                            let repo = repo.ok_or_else(|| BackendError::InvalidArgs {
+                                kernel: "UnifiedArenaBuilder::build_shared",
+                                reason: "missing SafetensorsRepo".to_owned(),
+                            })?;
+                            raw_scratch.resize(len_bytes, 0);
+                            repo.read_slice_at(shard_idx, file_offset, &mut raw_scratch)?;
+                            writer.write_bytes(&raw_scratch)?;
+                        }
+                    }
+                    ArenaChunk::PreadToF16 {
+                        shard_idx,
+                        file_offset,
+                        src_len,
+                        src_dtype,
+                        name,
+                    } => {
+                        let repo = repo.ok_or_else(|| BackendError::InvalidArgs {
+                            kernel: "UnifiedArenaBuilder::build_shared",
+                            reason: "missing SafetensorsRepo".to_owned(),
+                        })?;
+                        raw_scratch.resize(src_len, 0);
+                        repo.read_slice_at(shard_idx, file_offset, &mut raw_scratch)?;
+                        conv_scratch.resize(out_len, 0);
+                        convert_to_f16(&name, src_dtype, &raw_scratch, &mut conv_scratch)?;
+                        writer.write_bytes(&conv_scratch)?;
+                    }
+                    ArenaChunk::PreadToBf16 {
+                        shard_idx,
+                        file_offset,
+                        src_len,
+                        src_dtype,
+                    } => {
+                        let repo = repo.ok_or_else(|| BackendError::InvalidArgs {
+                            kernel: "UnifiedArenaBuilder::build_shared",
+                            reason: "missing SafetensorsRepo".to_owned(),
+                        })?;
+                        raw_scratch.resize(src_len, 0);
+                        repo.read_slice_at(shard_idx, file_offset, &mut raw_scratch)?;
+                        conv_scratch.resize(out_len, 0);
+                        convert_to_bf16(src_dtype, &raw_scratch, &mut conv_scratch)?;
+                        writer.write_bytes(&conv_scratch)?;
+                    }
+                }
+            }
+        }
+        let cur = writer.written();
+        if self.cursor > cur {
+            writer.write_zeros(self.cursor - cur)?;
+        }
+        Ok(())
     }
 
     /// Materializes the planned arena into a host `Vec<u8>` (useful for CPU testing or

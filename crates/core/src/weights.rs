@@ -6,10 +6,13 @@
 //! (`pread`) directly into a [`Placement::Host`] buffer of any [`Backend`].
 
 use std::{
+    any::{Any, TypeId},
     collections::HashMap,
+    fmt,
     fs::File,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 use half::{bf16, f16};
@@ -69,11 +72,34 @@ impl ShardTensorMeta {
     }
 }
 
-/// Direct-`pread` multi-shard safetensors repository for zero-`mmap` GPU checkpoint loading.
+/// Per-shard cached zero-copy read-only backend mapping (`clade:RFC-169`, `clade:DES-577`).
+struct ShardZeroCopySlot {
+    cached: Mutex<Option<(TypeId, Box<dyn Any + Send + Sync>)>>,
+}
+
+impl ShardZeroCopySlot {
+    const fn new() -> Self {
+        Self {
+            cached: Mutex::new(None),
+        }
+    }
+}
+
+impl fmt::Debug for ShardZeroCopySlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShardZeroCopySlot").finish_non_exhaustive()
+    }
+}
+
+/// Direct-`pread` & zero-copy shard-`mmap` multi-shard safetensors repository.
 #[derive(Debug)]
 pub struct SafetensorsRepo {
     #[allow(clippy::disallowed_types)]
     shards: Vec<File>,
+    shard_paths: Vec<PathBuf>,
+    shard_lens: Vec<usize>,
+    shard_fingerprints: Vec<(u64, u64)>,
+    shard_mappings: Vec<ShardZeroCopySlot>,
     tensors: HashMap<String, ShardTensorMeta>,
     metadata: HashMap<String, serde_json::Value>,
 }
@@ -209,12 +235,27 @@ impl SafetensorsRepo {
     #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn open_shards(shard_paths: &[PathBuf], label: &Path) -> Result<Self> {
         let mut shards = Vec::with_capacity(shard_paths.len());
+        let mut kept_paths = Vec::with_capacity(shard_paths.len());
+        let mut shard_lens = Vec::with_capacity(shard_paths.len());
+        let mut shard_fingerprints = Vec::with_capacity(shard_paths.len());
+        let mut shard_mappings = Vec::with_capacity(shard_paths.len());
         let mut tensors = HashMap::new();
         let mut metadata = HashMap::new();
 
         for (shard_idx, path) in shard_paths.iter().enumerate() {
             let file = File::open(path)?;
-            let file_len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+            let meta = file.metadata()?;
+            let file_len_u64 = meta.len();
+            let mtime_s = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            shard_fingerprints.push((file_len_u64, mtime_s));
+            let file_len = usize::try_from(file_len_u64).unwrap_or(usize::MAX);
+            kept_paths.push(path.clone());
+            shard_lens.push(file_len);
+            shard_mappings.push(ShardZeroCopySlot::new());
             let mut len_buf = [0_u8; 8];
             file.read_exact_at(&mut len_buf, 0)?;
             let header_len = usize::try_from(u64::from_le_bytes(len_buf)).map_err(|_| {
@@ -315,6 +356,10 @@ impl SafetensorsRepo {
         );
         Ok(Self {
             shards,
+            shard_paths: kept_paths,
+            shard_lens,
+            shard_fingerprints,
+            shard_mappings,
             tensors,
             metadata,
         })
@@ -410,7 +455,15 @@ impl SafetensorsRepo {
         Ok((meta, buf))
     }
 
-    /// Loads tensor `name` via direct `pread` into a fresh [`Placement::Host`] device buffer.
+    /// Loads tensor `name` into a [`Placement::Host`] device buffer.
+    ///
+    /// On unified-memory backends (Apple Silicon Metal) when shared zero-copy mapping is enabled
+    /// (`TENSA_SHARED_ARENA != 0`) and the tensor offset inside its `.safetensors` shard is
+    /// 16-byte aligned, maps the shard file once via [`Backend::map_readonly_file`]
+    /// (`mmap(PROT_READ, MAP_SHARED)` + `newBufferWithBytesNoCopy`) and returns a zero-copy
+    /// `slice_owned` sub-buffer—sharing physical DRAM pages across processes with zero extra disk
+    /// space (`clade:RFC-169`, `clade:DES-577`). Otherwise falls back transparently to direct
+    /// `pread`.
     ///
     /// # Errors
     ///
@@ -427,12 +480,59 @@ impl SafetensorsRepo {
                 kernel: "SafetensorsRepo::load_buffer",
                 reason: format!("missing tensor '{name}'"),
             })?;
+        if meta.len_bytes > 0
+            && meta.file_offset.is_multiple_of(16)
+            && crate::shared_arena::SharedArenaCache::is_enabled()
+            && dev.memory_telemetry().is_some_and(|t| t.unified_memory)
+            && let Some(buf) = self.try_load_zero_copy_slice(dev, meta)?
+        {
+            return Ok((meta.clone(), buf));
+        }
         let mut buf = dev.alloc_buffer(meta.len_bytes, Placement::Host)?;
         if meta.len_bytes > 0 {
             self.shards[meta.shard_idx]
                 .read_exact_at(buf.as_mut_bytes()?, meta.file_offset as u64)?;
         }
         Ok((meta.clone(), buf))
+    }
+
+    fn try_load_zero_copy_slice<B: Backend>(
+        &self,
+        dev: &B,
+        meta: &ShardTensorMeta,
+    ) -> Result<Option<B::Buffer>> {
+        let slot = &self.shard_mappings[meta.shard_idx];
+        let mut guard = slot
+            .cached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let target_tid = TypeId::of::<B>();
+        if let Some((tid, boxed)) = guard.as_ref()
+            && *tid == target_tid
+            && let Some(shard_buf) = boxed.downcast_ref::<B::Buffer>()
+        {
+            return Ok(Some(
+                shard_buf.slice_owned(meta.file_offset, meta.len_bytes)?,
+            ));
+        }
+        let shard_path = &self.shard_paths[meta.shard_idx];
+        let shard_len = self.shard_lens[meta.shard_idx];
+        match dev.map_readonly_file(shard_path, 0, shard_len) {
+            Ok(shard_buf) => {
+                let slice = shard_buf.slice_owned(meta.file_offset, meta.len_bytes)?;
+                *guard = Some((target_tid, Box::new(shard_buf)));
+                Ok(Some(slice))
+            }
+            Err(err @ BackendError::InsufficientMemory(_)) => Err(err),
+            Err(err) => {
+                tracing::debug!(
+                    shard = %shard_path.display(),
+                    error = %err,
+                    "direct shard zero-copy mmap unavailable; falling back to pread"
+                );
+                Ok(None)
+            }
+        }
     }
 
     /// Allocates one contiguous host-visible device buffer and reads all `names` directly into
@@ -668,5 +768,82 @@ impl SafetensorsRepo {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.tensors.is_empty()
+    }
+
+    /// Sum of raw payload bytes across all indexed tensors.
+    #[must_use]
+    pub fn total_payload_bytes(&self) -> u64 {
+        self.tensors
+            .values()
+            .fold(0_u64, |acc, meta| acc.saturating_add(meta.len_bytes as u64))
+    }
+
+    /// Computes a deterministic, allowlist-valid cache key for [`crate::SharedArenaCache`] from
+    /// shard file lengths, modification timestamps, tensor count, and a caller `tag` (e.g.
+    /// `"qwen3_f16"`).
+    #[must_use]
+    pub fn cache_fingerprint(&self, tag: &str) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(tag.as_bytes());
+        hasher.update(&(self.shards.len() as u64).to_le_bytes());
+        hasher.update(&(self.tensors.len() as u64).to_le_bytes());
+        for &(len, mtime) in &self.shard_fingerprints {
+            hasher.update(&len.to_le_bytes());
+            hasher.update(&mtime.to_le_bytes());
+        }
+        let hex = hasher.finalize().to_hex();
+        let clean_tag: String = tag
+            .bytes()
+            .filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            .take(32)
+            .map(char::from)
+            .collect();
+        if clean_tag.is_empty() {
+            format!("arena_{}", &hex[..32])
+        } else {
+            format!("{clean_tag}_{}", &hex[..32])
+        }
+    }
+
+    /// Pre-flight check ensuring `needed_bytes` fits safely within live OS/GPU memory and
+    /// cross-process reservations (`clade:RFC-169`, `clade:DES-577`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InsufficientMemory`] when safe available memory or wired headroom
+    /// is insufficient.
+    pub fn preflight_bytes<B: Backend>(
+        dev: &B,
+        needed_bytes: u64,
+        label: &str,
+    ) -> Result<Option<crate::memory_guard::MemoryReservation>> {
+        let res = crate::memory_guard::CrossProcessMemoryGuard::default().reserve(
+            dev.memory_telemetry().as_ref(),
+            needed_bytes,
+            label,
+            None,
+        )?;
+        dev.check_memory_available(needed_bytes, label)?;
+        Ok(res)
+    }
+
+    /// Pre-flight check ensuring the indexed tensors plus `extra_overhead_bytes` (KV cache,
+    /// scratch, dequantization headroom) fit safely within live OS/GPU memory and cross-process
+    /// reservations (`clade:RFC-169`, `clade:DES-577`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InsufficientMemory`] when safe available memory or wired headroom
+    /// is insufficient.
+    pub fn preflight_memory_check<B: Backend>(
+        &self,
+        dev: &B,
+        extra_overhead_bytes: u64,
+        label: &str,
+    ) -> Result<Option<crate::memory_guard::MemoryReservation>> {
+        let needed = self
+            .total_payload_bytes()
+            .saturating_add(extra_overhead_bytes);
+        Self::preflight_bytes(dev, needed, label)
     }
 }

@@ -11,16 +11,19 @@
 //! - Strict Safetensors export & round-trip reload (`model.safetensors` + `reranker_config.json`).
 #![forbid(unsafe_code)]
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use safetensors::{Dtype as StDtype, SafeTensors, tensor::TensorView};
 use serde::{Deserialize, Serialize};
 use tensa_autograd::{
-    Variable, fake_quantize_group_ste, no_grad, rms_norm, rope_1d, sdpa_general, swiglu,
+    FusedGroupQatSteFn, Variable, no_grad, rms_norm, rope_1d, sdpa_general, swiglu,
 };
-use tensa_core::DType;
+use tensa_core::{
+    DType, DeviceKind,
+    amp::{AutocastGuard, AutocastPolicy, bump_autocast_epoch},
+};
 use tensa_nn::{Embedding, Parameter};
-use tensa_ops::{QatScheme, TrainBackend};
+use tensa_ops::{QatScheme, SharedQatOps, TrainBackend};
 use tensa_optim::{AdamW, Optimizer, ParamGroup, clip_grad_norm};
 use tensa_tensor::{Device, PrimBackend, Tensor};
 use tokenizers::Tokenizer;
@@ -436,8 +439,8 @@ struct BidirectionalEncoderBlock<B: PrimBackend> {
 }
 
 /// Generic Bidirectional Cross-Encoder Listwise Reranker built on Qwen3-compatible Transformer
-/// blocks with unmasked bidirectional SDPA, candidate-slot marker pooling, optional Group-STE QAT,
-/// and a scalar linear head.
+/// blocks with batched unmasked bidirectional SDPA, BF16 autocast on GPU, cached QAT/RoPE state,
+/// single-op candidate-slot marker pooling, and a scalar FP32 linear head.
 #[derive(Debug)]
 pub struct BidirectionalRerankerModel<B: PrimBackend + TrainBackend> {
     cfg: RerankerConfig,
@@ -446,6 +449,11 @@ pub struct BidirectionalRerankerModel<B: PrimBackend + TrainBackend> {
     final_norm: Parameter<B>,
     score_head_w: Parameter<B>,
     score_head_b: Parameter<B>,
+    qat_ops: Option<Arc<SharedQatOps<B>>>,
+    rope_cos_f32: Tensor<B>,
+    rope_sin_f32: Tensor<B>,
+    rope_cos_bf16: Option<Tensor<B>>,
+    rope_sin_bf16: Option<Tensor<B>>,
 }
 
 impl<B: PrimBackend + TrainBackend> BidirectionalRerankerModel<B> {
@@ -495,6 +503,22 @@ impl<B: PrimBackend + TrainBackend> BidirectionalRerankerModel<B> {
         let final_norm = mk_ones(d)?;
         let score_head_w = mk_linear(1, d)?;
         let score_head_b = Parameter::new(Tensor::zeros(dev, [1], DType::F32).map_err(map_t)?);
+        let qat_ops = if cfg.qat_bits.is_some() {
+            Some(Arc::new(dev.backend().load_qat_ops()?))
+        } else {
+            None
+        };
+        let (rope_cos_f32, rope_sin_f32) =
+            build_rope_cos_sin(dev, cfg.max_seq_len.max(16), cfg.head_dim, cfg.rope_theta)?;
+        let use_bf16 = dev.backend().caps().kind != DeviceKind::Cpu;
+        let (rope_cos_bf16, rope_sin_bf16) = if use_bf16 {
+            (
+                Some(rope_cos_f32.to_dtype(DType::BF16).map_err(map_t)?),
+                Some(rope_sin_f32.to_dtype(DType::BF16).map_err(map_t)?),
+            )
+        } else {
+            (None, None)
+        };
 
         Ok(Self {
             cfg,
@@ -503,6 +527,11 @@ impl<B: PrimBackend + TrainBackend> BidirectionalRerankerModel<B> {
             final_norm,
             score_head_w,
             score_head_b,
+            qat_ops,
+            rope_cos_f32,
+            rope_sin_f32,
+            rope_cos_bf16,
+            rope_sin_bf16,
         })
     }
 
@@ -513,8 +542,10 @@ impl<B: PrimBackend + TrainBackend> BidirectionalRerankerModel<B> {
     }
 
     fn apply_linear(&self, x: &Variable<B>, w: &Parameter<B>) -> Result<Variable<B>> {
-        let w_var = if let Some(bits) = self.cfg.qat_bits {
-            fake_quantize_group_ste(
+        let w_var = if let (Some(bits), Some(qat_ops)) = (self.cfg.qat_bits, self.qat_ops.as_ref())
+        {
+            FusedGroupQatSteFn::apply(
+                Arc::clone(qat_ops),
                 &w.var(),
                 bits,
                 self.cfg.qat_group_size,
@@ -526,6 +557,36 @@ impl<B: PrimBackend + TrainBackend> BidirectionalRerankerModel<B> {
             w.var()
         };
         x.linear(&w_var, None).map_err(map_ag)
+    }
+
+    fn rope_slice(
+        &self,
+        dev: &Device<B>,
+        seq_len: usize,
+        use_bf16: bool,
+    ) -> Result<(Tensor<B>, Tensor<B>)> {
+        let cached_len = self.rope_cos_f32.dims()[2];
+        if seq_len <= cached_len {
+            if use_bf16 && let (Some(cb), Some(sb)) = (&self.rope_cos_bf16, &self.rope_sin_bf16) {
+                return Ok((
+                    cb.narrow(2, 0, seq_len).map_err(map_t)?,
+                    sb.narrow(2, 0, seq_len).map_err(map_t)?,
+                ));
+            }
+            return Ok((
+                self.rope_cos_f32.narrow(2, 0, seq_len).map_err(map_t)?,
+                self.rope_sin_f32.narrow(2, 0, seq_len).map_err(map_t)?,
+            ));
+        }
+        let (c, s) = build_rope_cos_sin(dev, seq_len, self.cfg.head_dim, self.cfg.rope_theta)?;
+        if use_bf16 {
+            Ok((
+                c.to_dtype(DType::BF16).map_err(map_t)?,
+                s.to_dtype(DType::BF16).map_err(map_t)?,
+            ))
+        } else {
+            Ok((c, s))
+        }
     }
 
     /// Collects all named [`Parameter`]s using canonical HuggingFace/Qwen3 keys plus
@@ -573,7 +634,8 @@ impl<B: PrimBackend + TrainBackend> BidirectionalRerankerModel<B> {
         self.named_parameters().values().map(Parameter::numel).sum()
     }
 
-    /// Scores one packed bidirectional candidate group, returning `[K]` scalar candidate logits.
+    /// Scores one packed bidirectional candidate group, returning `[K]` scalar FP32 candidate
+    /// logits.
     ///
     /// # Errors
     /// Returns [`LmTrainError::InvalidInput`] on empty sequence or out-of-bounds slot positions.
@@ -582,124 +644,193 @@ impl<B: PrimBackend + TrainBackend> BidirectionalRerankerModel<B> {
         group: &TokenizedRerankerGroup,
         base_score_weight: f32,
     ) -> Result<Variable<B>> {
-        let s = group.token_ids.len();
         let k = group.slot_positions.len();
-        if s == 0 || k < 2 {
+        self.forward_batch(&[group], base_score_weight)?
+            .reshape([k])
+            .map_err(map_ag)
+    }
+
+    /// Scores a batch of `B` packed bidirectional candidate groups in a single GPU forward pass,
+    /// returning `[B, k_max]` FP32 candidate logits.
+    ///
+    /// Runs the transformer encoder stack in BF16 autocast on GPU backends (keeping master
+    /// weights, RMSNorm, SDPA softmax, and the scalar scoring head in FP32), caches RoPE/QAT
+    /// state across batches, and gathers all `[B * k_max]` candidate marker slots in a single
+    /// `index_select` op with zero per-sample CPU readbacks.
+    ///
+    /// # Errors
+    /// Returns [`LmTrainError::InvalidInput`] on empty batch, empty sequences, or out-of-bounds
+    /// candidate slot positions.
+    pub fn forward_batch(
+        &self,
+        groups: &[&TokenizedRerankerGroup],
+        base_score_weight: f32,
+    ) -> Result<Variable<B>> {
+        if groups.is_empty() {
             return Err(LmTrainError::InvalidInput(
-                "reranker group requires non-empty token_ids and >= 2 candidate slots".to_owned(),
+                "reranker forward_batch requires at least 1 group".to_owned(),
             ));
         }
-        for &pos in &group.slot_positions {
-            if pos >= s {
-                return Err(LmTrainError::InvalidInput(format!(
-                    "reranker slot_position {pos} >= seq_len {s}"
-                )));
+        let b = groups.len();
+        let mut s_max = 0_usize;
+        let mut s_min = usize::MAX;
+        let mut k_max = 0_usize;
+        for g in groups {
+            let s = g.token_ids.len();
+            let k = g.slot_positions.len();
+            if s == 0 || k < 2 {
+                return Err(LmTrainError::InvalidInput(
+                    "reranker group requires non-empty token_ids and >= 2 candidate slots"
+                        .to_owned(),
+                ));
             }
+            for &pos in &g.slot_positions {
+                if pos >= s {
+                    return Err(LmTrainError::InvalidInput(format!(
+                        "reranker slot_position {pos} >= seq_len {s}"
+                    )));
+                }
+            }
+            s_max = s_max.max(s);
+            s_min = s_min.min(s);
+            k_max = k_max.max(k);
         }
 
         let dev = self.embed_tokens.weight.data().device().clone();
-        let ids_i32: Vec<i32> = group
-            .token_ids
-            .iter()
-            .map(|&id| id.min((self.cfg.vocab_size - 1) as u32) as i32)
-            .collect();
-        let ids_t = Tensor::from_slice_i32(&dev, &ids_i32, [1, s]).map_err(map_t)?;
-        let mut h = self.embed_tokens.forward(&ids_t).map_err(map_nn)?; // [1, S, D]
+        let use_bf16 = dev.backend().caps().kind != DeviceKind::Cpu;
+        let max_tok_id = (self.cfg.vocab_size - 1) as u32;
+        let mut ids_i32 = vec![0_i32; b * s_max];
+        let mut flat_slots = vec![0_i32; b * k_max];
+        for (bi, g) in groups.iter().enumerate() {
+            let row_off = bi * s_max;
+            for (ti, &id) in g.token_ids.iter().enumerate() {
+                ids_i32[row_off + ti] = id.min(max_tok_id) as i32;
+            }
+            let slot_off = bi * k_max;
+            for (ci, &pos) in g.slot_positions.iter().enumerate() {
+                flat_slots[slot_off + ci] = (row_off + pos) as i32;
+            }
+            for ci in g.slot_positions.len()..k_max {
+                flat_slots[slot_off + ci] = row_off as i32;
+            }
+        }
 
-        let (cos, sin) = build_rope_cos_sin(&dev, s, self.cfg.head_dim, self.cfg.rope_theta)?;
+        let attn_bias = if s_min < s_max {
+            let mut mask = vec![0.0_f32; b * s_max];
+            for (bi, g) in groups.iter().enumerate() {
+                let row_off = bi * s_max;
+                for ti in g.token_ids.len()..s_max {
+                    mask[row_off + ti] = -1e9_f32;
+                }
+            }
+            let mask_t = Tensor::from_slice_f32(&dev, &mask, [b, 1, 1, s_max]).map_err(map_t)?;
+            Some(Variable::constant(mask_t))
+        } else {
+            None
+        };
+
+        let ids_t = Tensor::from_slice_i32(&dev, &ids_i32, [b, s_max]).map_err(map_t)?;
+        let (cos, sin) = self.rope_slice(&dev, s_max, use_bf16)?;
         let hq = self.cfg.num_attention_heads;
         let hkv = self.cfg.num_key_value_heads;
         let hd = self.cfg.head_dim;
-        let gqa_rep = hq / hkv;
 
-        for blk in &self.layers {
-            let norm1 = rms_norm(&h, Some(&blk.input_layernorm.var()), self.cfg.rms_norm_eps)
-                .map_err(map_ag)?;
-            let q = self
-                .apply_linear(&norm1, &blk.q_proj)?
-                .reshape([1, s, hq, hd])
-                .map_err(map_ag)?;
-            let k_raw = self
-                .apply_linear(&norm1, &blk.k_proj)?
-                .reshape([1, s, hkv, hd])
-                .map_err(map_ag)?;
-            let v_raw = self
-                .apply_linear(&norm1, &blk.v_proj)?
-                .reshape([1, s, hkv, hd])
-                .map_err(map_ag)?;
+        let final_h_f32 = {
+            let _amp_guard = use_bf16.then(|| AutocastGuard::enter(AutocastPolicy::Bf16));
+            let mut h = self.embed_tokens.forward(&ids_t).map_err(map_nn)?; // [B, S_max, D]
+            if use_bf16 && h.dtype() != DType::BF16 {
+                h = h.to_dtype(DType::BF16).map_err(map_ag)?;
+            }
 
-            let q = if let Some(ref qn) = blk.q_norm {
-                rms_norm(&q, Some(&qn.var()), self.cfg.rms_norm_eps).map_err(map_ag)?
-            } else {
-                q
-            };
-            let k_raw = if let Some(ref kn) = blk.k_norm {
-                rms_norm(&k_raw, Some(&kn.var()), self.cfg.rms_norm_eps).map_err(map_ag)?
-            } else {
-                k_raw
-            };
+            for blk in &self.layers {
+                let norm1 = rms_norm(&h, Some(&blk.input_layernorm.var()), self.cfg.rms_norm_eps)
+                    .map_err(map_ag)?;
+                let q = self
+                    .apply_linear(&norm1, &blk.q_proj)?
+                    .reshape([b, s_max, hq, hd])
+                    .map_err(map_ag)?;
+                let k_raw = self
+                    .apply_linear(&norm1, &blk.k_proj)?
+                    .reshape([b, s_max, hkv, hd])
+                    .map_err(map_ag)?;
+                let v_raw = self
+                    .apply_linear(&norm1, &blk.v_proj)?
+                    .reshape([b, s_max, hkv, hd])
+                    .map_err(map_ag)?;
 
-            let q_bhsd =
-                rope_1d(&q.permute(&[0, 2, 1, 3]).map_err(map_ag)?, &cos, &sin).map_err(map_ag)?;
-            let k_bhsd = rope_1d(&k_raw.permute(&[0, 2, 1, 3]).map_err(map_ag)?, &cos, &sin)
-                .map_err(map_ag)?;
-            let v_bhsd = v_raw.permute(&[0, 2, 1, 3]).map_err(map_ag)?;
+                let q = if let Some(ref qn) = blk.q_norm {
+                    rms_norm(&q, Some(&qn.var()), self.cfg.rms_norm_eps).map_err(map_ag)?
+                } else {
+                    q
+                };
+                let k_raw = if let Some(ref kn) = blk.k_norm {
+                    rms_norm(&k_raw, Some(&kn.var()), self.cfg.rms_norm_eps).map_err(map_ag)?
+                } else {
+                    k_raw
+                };
 
-            let (k_attn, v_attn) = if gqa_rep > 1 {
-                (
-                    repeat_kv_heads(&k_bhsd, hkv, gqa_rep, s, hd)?,
-                    repeat_kv_heads(&v_bhsd, hkv, gqa_rep, s, hd)?,
+                let q_bhsd = rope_1d(&q.permute(&[0, 2, 1, 3]).map_err(map_ag)?, &cos, &sin)
+                    .map_err(map_ag)?;
+                let k_bhsd = rope_1d(&k_raw.permute(&[0, 2, 1, 3]).map_err(map_ag)?, &cos, &sin)
+                    .map_err(map_ag)?;
+                let v_bhsd = v_raw.permute(&[0, 2, 1, 3]).map_err(map_ag)?;
+
+                // Batched unmasked bidirectional self-attention (`is_causal = false`, native GQA).
+                let ctx = sdpa_general(&q_bhsd, &k_bhsd, &v_bhsd, attn_bias.as_ref(), false, None)
+                    .map_err(map_ag)?
+                    .permute(&[0, 2, 1, 3])
+                    .map_err(map_ag)?
+                    .reshape([b, s_max, hq * hd])
+                    .map_err(map_ag)?;
+                let attn_out = self.apply_linear(&ctx, &blk.o_proj)?;
+                h = h.add(&attn_out).map_err(map_ag)?;
+
+                let norm2 = rms_norm(
+                    &h,
+                    Some(&blk.post_attention_layernorm.var()),
+                    self.cfg.rms_norm_eps,
                 )
-            } else {
-                (k_bhsd, v_bhsd)
-            };
-
-            // Unmasked bidirectional self-attention (`is_causal = false`)
-            let ctx = sdpa_general(&q_bhsd, &k_attn, &v_attn, None, false, None)
-                .map_err(map_ag)?
-                .permute(&[0, 2, 1, 3])
-                .map_err(map_ag)?
-                .reshape([1, s, hq * hd])
                 .map_err(map_ag)?;
-            let attn_out = self.apply_linear(&ctx, &blk.o_proj)?;
-            h = h.add(&attn_out).map_err(map_ag)?;
+                let gate = self.apply_linear(&norm2, &blk.gate_proj)?;
+                let up = self.apply_linear(&norm2, &blk.up_proj)?;
+                let mlp =
+                    self.apply_linear(&swiglu(&gate, &up).map_err(map_ag)?, &blk.down_proj)?;
+                h = h.add(&mlp).map_err(map_ag)?;
+            }
 
-            let norm2 = rms_norm(
-                &h,
-                Some(&blk.post_attention_layernorm.var()),
-                self.cfg.rms_norm_eps,
-            )
+            let normed = rms_norm(&h, Some(&self.final_norm.var()), self.cfg.rms_norm_eps)
+                .map_err(map_ag)?;
+            if normed.dtype() != DType::F32 {
+                normed.to_dtype(DType::F32).map_err(map_ag)?
+            } else {
+                normed
+            }
+        };
+
+        // Single-op batched candidate-slot marker pooling: `[B * S_max, D] -> [B * k_max, D]`.
+        let flat_h = final_h_f32
+            .reshape([b * s_max, self.cfg.hidden_size])
             .map_err(map_ag)?;
-            let gate = self.apply_linear(&norm2, &blk.gate_proj)?;
-            let up = self.apply_linear(&norm2, &blk.up_proj)?;
-            let mlp = self.apply_linear(&swiglu(&gate, &up).map_err(map_ag)?, &blk.down_proj)?;
-            h = h.add(&mlp).map_err(map_ag)?;
-        }
-
-        let final_h = rms_norm(&h, Some(&self.final_norm.var()), self.cfg.rms_norm_eps)
-            .map_err(map_ag)?
-            .reshape([s, self.cfg.hidden_size])
-            .map_err(map_ag)?;
-
-        // Candidate-slot marker pooling: gather exact marker rows -> `[K, D]`.
-        let mut slot_rows = Vec::with_capacity(k);
-        for &pos in &group.slot_positions {
-            slot_rows.push(final_h.narrow(0, pos, 1).map_err(map_ag)?);
-        }
-        let slot_refs: Vec<&Variable<B>> = slot_rows.iter().collect();
-        let pooled = Variable::cat(&slot_refs, 0).map_err(map_ag)?; // [K, D]
+        let slot_idx_t = Tensor::from_slice_i32(&dev, &flat_slots, [b * k_max]).map_err(map_t)?;
+        let pooled = flat_h.index_select(0, &slot_idx_t).map_err(map_ag)?;
 
         let raw_scores = pooled
             .linear(&self.score_head_w.var(), Some(&self.score_head_b.var()))
             .map_err(map_ag)?
-            .reshape([k])
+            .reshape([b, k_max])
             .map_err(map_ag)?;
 
-        if base_score_weight != 0.0
-            && let Some(ref bs) = group.base_scores
-        {
-            let scaled: Vec<f32> = bs.iter().map(|&v| v * base_score_weight).collect();
-            let bs_t = Tensor::from_slice_f32(&dev, &scaled, [k]).map_err(map_t)?;
+        let has_base = base_score_weight != 0.0 && groups.iter().any(|g| g.base_scores.is_some());
+        if has_base {
+            let mut scaled = vec![0.0_f32; b * k_max];
+            for (bi, g) in groups.iter().enumerate() {
+                if let Some(ref bs) = g.base_scores {
+                    for (ci, &v) in bs.iter().take(k_max).enumerate() {
+                        scaled[bi * k_max + ci] = v * base_score_weight;
+                    }
+                }
+            }
+            let bs_t = Tensor::from_slice_f32(&dev, &scaled, [b, k_max]).map_err(map_t)?;
             raw_scores.add(&Variable::constant(bs_t)).map_err(map_ag)
         } else {
             Ok(raw_scores)
@@ -996,17 +1127,25 @@ impl<B: PrimBackend + TrainBackend> RerankerTrainer<B> {
         let mut loss_sum = 0.0_f64;
         let mut top1_hits = 0_usize;
         let mut mrr_sum = 0.0_f64;
-        for g in groups {
-            let scores = no_grad(|| {
-                let s = self.model.forward_group(g, self.config.base_score_weight)?;
-                s.data().to_vec_f32().map_err(map_t)
+        for chunk in groups.chunks(self.config.batch_size.max(1)) {
+            let refs: Vec<&TokenizedRerankerGroup> = chunk.iter().collect();
+            let (scores_host, k_max) = no_grad(|| -> Result<(Vec<f32>, usize)> {
+                let s = self
+                    .model
+                    .forward_batch(&refs, self.config.base_score_weight)?;
+                let km = s.dims()[1];
+                Ok((s.data().to_vec_f32().map_err(map_t)?, km))
             })?;
-            let (ce, top1, rr) = score_group_metrics(&scores, g.gold_idx);
-            loss_sum += ce;
-            if top1 {
-                top1_hits += 1;
+            for (bi, g) in chunk.iter().enumerate() {
+                let k = g.slot_positions.len();
+                let row = &scores_host[bi * k_max..bi * k_max + k];
+                let (ce, top1, rr) = score_group_metrics(row, g.gold_idx);
+                loss_sum += ce;
+                if top1 {
+                    top1_hits += 1;
+                }
+                mrr_sum += rr;
             }
-            mrr_sum += rr;
         }
         let n = groups.len() as f64;
         Ok(RerankerEvalMetrics {
@@ -1017,7 +1156,8 @@ impl<B: PrimBackend + TrainBackend> RerankerTrainer<B> {
     }
 
     /// Trains `model` across `epochs` over `train_groups` with optional per-epoch `eval_groups`
-    /// evaluation.
+    /// evaluation using batched GPU forward/backward and deferred epoch-end metric readbacks
+    /// (zero per-sample CPU readbacks during training steps).
     ///
     /// # Errors
     /// Returns [`LmTrainError::InvalidInput`] if `train_groups` is empty or propagates tensor
@@ -1062,36 +1202,61 @@ impl<B: PrimBackend + TrainBackend> RerankerTrainer<B> {
             let mut ep_hits = 0_usize;
             let mut ep_mrr = 0.0_f64;
 
+            struct DetachedRerankerBatch<B: PrimBackend> {
+                scores: Tensor<B>,
+                loss: Tensor<B>,
+                meta: Vec<(usize, usize)>,
+            }
+            // Collect detached tiny `[B, k_max]` score tensors & `[1]` loss scalars so zero
+            // D2H CPU readbacks stall GPU execution during the epoch's forward/backward loop.
+            let mut detached_batches: Vec<DetachedRerankerBatch<B>> = Vec::new();
+
             for chunk in train_groups.chunks(self.config.batch_size) {
                 opt.zero_grad();
-                let inv_batch = 1.0_f32 / (chunk.len() as f32);
-                for g in chunk {
-                    let scores = self.model.forward_group(g, self.config.base_score_weight)?;
-                    let loss = compute_listwise_loss(
-                        &scores,
-                        g.gold_idx,
-                        g.teacher_scores.as_deref(),
-                        self.config.ce_weight,
-                        self.config.teacher_kl_weight,
-                        self.config.teacher_temperature,
-                    )?;
-                    let loss_val = loss.data().to_vec_f32().map_err(map_t)?[0];
-                    let scaled = loss.mul_scalar(inv_batch).map_err(map_ag)?;
-                    scaled.backward().map_err(map_ag)?;
-
-                    let host_scores = scores.data().to_vec_f32().map_err(map_t)?;
-                    let (_, hit, rr) = score_group_metrics(&host_scores, g.gold_idx);
-                    ep_loss += f64::from(loss_val);
-                    if hit {
-                        ep_hits += 1;
-                    }
-                    ep_mrr += rr;
-                }
+                let refs: Vec<&TokenizedRerankerGroup> = chunk.iter().collect();
+                let scores = self
+                    .model
+                    .forward_batch(&refs, self.config.base_score_weight)?;
+                let loss = compute_batched_listwise_loss(
+                    &scores,
+                    &refs,
+                    self.config.ce_weight,
+                    self.config.teacher_kl_weight,
+                    self.config.teacher_temperature,
+                )?;
+                loss.backward().map_err(map_ag)?;
                 if self.config.max_grad_norm > 0.0 {
                     let _ =
                         clip_grad_norm(&all_params, self.config.max_grad_norm).map_err(map_opt)?;
                 }
                 opt.step().map_err(map_opt)?;
+                bump_autocast_epoch();
+
+                let meta: Vec<(usize, usize)> = chunk
+                    .iter()
+                    .map(|g| (g.slot_positions.len(), g.gold_idx))
+                    .collect();
+                detached_batches.push(DetachedRerankerBatch {
+                    scores: scores.data().clone(),
+                    loss: loss.data().clone(),
+                    meta,
+                });
+            }
+
+            for batch in detached_batches {
+                let k_max = batch.scores.dims()[1];
+                let batch_len = batch.meta.len();
+                let loss_val = batch.loss.to_vec_f32().map_err(map_t)?[0];
+                let host_scores = batch.scores.to_vec_f32().map_err(map_t)?;
+                ep_loss += f64::from(loss_val) * (batch_len as f64);
+                for (bi, &(k, gold_idx)) in batch.meta.iter().enumerate() {
+                    let row = &host_scores[bi * k_max..bi * k_max + k];
+                    let (_, hit, rr) = score_group_metrics(row, gold_idx);
+                    if hit {
+                        ep_hits += 1;
+                    }
+                    ep_mrr += rr;
+                }
             }
 
             let val = match eval_groups {
@@ -1118,43 +1283,76 @@ impl<B: PrimBackend + TrainBackend> RerankerTrainer<B> {
     }
 }
 
-fn compute_listwise_loss<B: PrimBackend + TrainBackend>(
+#[allow(clippy::cast_precision_loss)]
+fn compute_batched_listwise_loss<B: PrimBackend + TrainBackend>(
     scores: &Variable<B>,
-    gold_idx: usize,
-    teacher_scores: Option<&[f32]>,
+    groups: &[&TokenizedRerankerGroup],
     ce_weight: f32,
     teacher_kl_weight: f32,
     temperature: f32,
 ) -> Result<Variable<B>> {
     let dev = scores.data().device().clone();
-    let k = scores.dims()[0];
-    let logits_2d = scores.reshape([1, k]).map_err(map_ag)?;
-    let tgt = Tensor::from_slice_i32(&dev, &[gold_idx as i32], [1]).map_err(map_t)?;
-    let ce = logits_2d.cross_entropy_logits(&tgt).map_err(map_ag)?;
+    let b = groups.len();
+    let k_max = scores.dims()[1];
+
+    let needs_cand_mask = groups.iter().any(|g| g.slot_positions.len() < k_max);
+    let masked_scores = if needs_cand_mask {
+        let mut mask = vec![0.0_f32; b * k_max];
+        for (bi, g) in groups.iter().enumerate() {
+            for ci in g.slot_positions.len()..k_max {
+                mask[bi * k_max + ci] = -1e9_f32;
+            }
+        }
+        let mask_t = Tensor::from_slice_f32(&dev, &mask, [b, k_max]).map_err(map_t)?;
+        scores.add(&Variable::constant(mask_t)).map_err(map_ag)?
+    } else {
+        scores.clone()
+    };
+
+    let targets: Vec<i32> = groups.iter().map(|g| g.gold_idx as i32).collect();
+    let tgt = Tensor::from_slice_i32(&dev, &targets, [b]).map_err(map_t)?;
+    let ce = masked_scores.cross_entropy_logits(&tgt).map_err(map_ag)?;
     let mut total = if (ce_weight - 1.0).abs() > 1e-6 {
         ce.mul_scalar(ce_weight).map_err(map_ag)?
     } else {
         ce
     };
 
-    if teacher_kl_weight > 0.0
-        && let Some(t_scores) = teacher_scores
-        && t_scores.len() == k
-    {
+    let has_teacher = teacher_kl_weight > 0.0
+        && groups.iter().any(|g| {
+            g.teacher_scores
+                .as_ref()
+                .is_some_and(|ts| ts.len() == g.slot_positions.len())
+        });
+    if has_teacher {
         let inv_t = 1.0_f32 / temperature;
-        let max_t = t_scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let exps: Vec<f32> = t_scores
-            .iter()
-            .map(|&v| ((v - max_t) * inv_t).exp())
-            .collect();
-        let sum_e: f32 = exps.iter().sum::<f32>().max(1e-12);
-        let p_t: Vec<f32> = exps.iter().map(|&e| e / sum_e).collect();
-        let log_p_t: Vec<f32> = p_t.iter().map(|&p| p.max(1e-12).ln()).collect();
-
-        let p_t_v = Variable::constant(Tensor::from_slice_f32(&dev, &p_t, [k]).map_err(map_t)?);
+        let mut p_t = vec![0.0_f32; b * k_max];
+        let mut log_p_t = vec![0.0_f32; b * k_max];
+        for (bi, g) in groups.iter().enumerate() {
+            let k = g.slot_positions.len();
+            let Some(t_scores) = g.teacher_scores.as_deref() else {
+                continue;
+            };
+            if t_scores.len() != k {
+                continue;
+            }
+            let max_t = t_scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = t_scores
+                .iter()
+                .map(|&v| ((v - max_t) * inv_t).exp())
+                .collect();
+            let sum_e: f32 = exps.iter().sum::<f32>().max(1e-12);
+            for (ci, &e) in exps.iter().enumerate() {
+                let p = e / sum_e;
+                p_t[bi * k_max + ci] = p;
+                log_p_t[bi * k_max + ci] = p.max(1e-12).ln();
+            }
+        }
+        let p_t_v =
+            Variable::constant(Tensor::from_slice_f32(&dev, &p_t, [b, k_max]).map_err(map_t)?);
         let log_p_t_v =
-            Variable::constant(Tensor::from_slice_f32(&dev, &log_p_t, [k]).map_err(map_t)?);
-        let log_p_s = scores
+            Variable::constant(Tensor::from_slice_f32(&dev, &log_p_t, [b, k_max]).map_err(map_t)?);
+        let log_p_s = masked_scores
             .mul_scalar(inv_t)
             .map_err(map_ag)?
             .log_softmax(-1)
@@ -1164,7 +1362,9 @@ fn compute_listwise_loss<B: PrimBackend + TrainBackend>(
             .map_err(map_ag)?
             .sum_dim(-1, false)
             .map_err(map_ag)?
-            .mul_scalar(temperature * temperature * teacher_kl_weight)
+            .sum_all()
+            .map_err(map_ag)?
+            .mul_scalar((temperature * temperature * teacher_kl_weight) / (b as f32))
             .map_err(map_ag)?;
         total = total.add(&kl).map_err(map_ag)?;
     }
@@ -1189,27 +1389,6 @@ fn score_group_metrics(scores: &[f32], gold_idx: usize) -> (f64, bool, f64) {
         }
     }
     (ce, rank == 1, 1.0 / (rank as f64))
-}
-
-fn repeat_kv_heads<B: PrimBackend>(
-    x: &Variable<B>,
-    hkv: usize,
-    rep: usize,
-    seq_len: usize,
-    hd: usize,
-) -> Result<Variable<B>> {
-    let mut parts = Vec::with_capacity(hkv * rep);
-    for h in 0..hkv {
-        let head = x.narrow(1, h, 1).map_err(map_ag)?;
-        for _ in 0..rep {
-            parts.push(head.clone());
-        }
-    }
-    let refs: Vec<&Variable<B>> = parts.iter().collect();
-    Variable::cat(&refs, 1)
-        .map_err(map_ag)?
-        .reshape([1, hkv * rep, seq_len, hd])
-        .map_err(map_ag)
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -1394,5 +1573,150 @@ mod tests {
         for (a, b) in orig_scores.iter().zip(&new_scores) {
             assert!((a - b).abs() < 1e-5, "reload score mismatch: {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn test_should_match_batched_and_unbatched_scores_across_variable_lengths_and_candidate_counts()
+    {
+        let dev = Device::new(Arc::new(CpuContext::new())).expect("cpu");
+        let cfg = tiny_cfg(None);
+        let model = BidirectionalRerankerModel::new(&dev, cfg.clone()).expect("model");
+
+        let recs = [
+            RerankerGroupRecord {
+                context: "short".to_owned(),
+                query: "a".to_owned(),
+                candidates: vec!["x".to_owned(), "yy".to_owned()],
+                gold_idx: 0,
+                base_scores: Some(vec![0.1, -0.2]),
+                teacher_scores: Some(vec![1.5, 0.2]),
+            },
+            RerankerGroupRecord {
+                context: "a much longer context sequence to exercise padding mask".to_owned(),
+                query: "query text".to_owned(),
+                candidates: vec![
+                    "first".to_owned(),
+                    "second".to_owned(),
+                    "third".to_owned(),
+                    "fourth".to_owned(),
+                ],
+                gold_idx: 2,
+                base_scores: Some(vec![0.0, 0.2, 0.5, -0.1]),
+                teacher_scores: Some(vec![0.1, 0.3, 2.2, -0.4]),
+            },
+        ];
+        let groups: Vec<TokenizedRerankerGroup> = recs
+            .iter()
+            .map(|r| {
+                tokenize_reranker_group(r, None, cfg.vocab_size, cfg.max_seq_len, Some(1))
+                    .expect("tok")
+            })
+            .collect();
+        assert_ne!(groups[0].token_ids.len(), groups[1].token_ids.len());
+        assert_ne!(
+            groups[0].slot_positions.len(),
+            groups[1].slot_positions.len()
+        );
+
+        let refs: Vec<&TokenizedRerankerGroup> = groups.iter().collect();
+        let batched = no_grad(|| {
+            model
+                .forward_batch(&refs, 0.25)
+                .expect("batched")
+                .data()
+                .to_vec_f32()
+                .expect("vec")
+        });
+        let k_max = 4_usize;
+        for (bi, g) in groups.iter().enumerate() {
+            let single = no_grad(|| {
+                model
+                    .forward_group(g, 0.25)
+                    .expect("single")
+                    .data()
+                    .to_vec_f32()
+                    .expect("vec")
+            });
+            for (ci, &s_val) in single.iter().enumerate() {
+                let b_val = batched[bi * k_max + ci];
+                assert!(
+                    (s_val - b_val).abs() < 1e-4,
+                    "batched vs single mismatch at group={bi} cand={ci}: {b_val} vs {s_val}"
+                );
+            }
+        }
+
+        // Verify batched backward produces finite gradients across variable-K groups
+        let scores = model.forward_batch(&refs, 0.25).expect("fwd");
+        let loss =
+            compute_batched_listwise_loss(&scores, &refs, 1.0, 0.5, 1.5).expect("batched loss");
+        loss.backward().expect("bwd");
+        for (name, p) in model.named_parameters() {
+            let grad = p
+                .grad()
+                .unwrap_or_else(|| panic!("missing grad for {name}"));
+            let vals = grad.to_vec_f32().expect("grad vec");
+            assert!(
+                vals.iter().all(|v| v.is_finite()),
+                "non-finite grad in {name}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_should_train_batched_bf16_reranker_with_qat_on_metal_gpu() {
+        let Ok(metal) = tensa_metal::MetalContext::new() else {
+            return;
+        };
+        let dev = Device::new(Arc::new(metal)).expect("metal device");
+        let cfg = tiny_cfg(Some(4));
+        let model = BidirectionalRerankerModel::new(&dev, cfg.clone()).expect("model");
+        let recs = [
+            RerankerGroupRecord {
+                context: "math".to_owned(),
+                query: "2+2".to_owned(),
+                candidates: vec!["4".to_owned(), "5".to_owned(), "9".to_owned()],
+                gold_idx: 0,
+                base_scores: Some(vec![0.2, 0.1, -0.3]),
+                teacher_scores: Some(vec![3.0, 0.2, -1.0]),
+            },
+            RerankerGroupRecord {
+                context: "color context longer".to_owned(),
+                query: "sky".to_owned(),
+                candidates: vec!["green".to_owned(), "blue".to_owned()],
+                gold_idx: 1,
+                base_scores: Some(vec![0.0, 0.3]),
+                teacher_scores: Some(vec![-0.5, 2.8]),
+            },
+        ];
+        let groups: Vec<TokenizedRerankerGroup> = recs
+            .iter()
+            .map(|r| {
+                tokenize_reranker_group(r, None, cfg.vocab_size, cfg.max_seq_len, Some(1))
+                    .expect("tok")
+            })
+            .collect();
+        let train_cfg = RerankerTrainConfig {
+            epochs: 6,
+            batch_size: 2,
+            lr: 1.5e-2,
+            weight_decay: 0.0,
+            max_grad_norm: 1.0,
+            ce_weight: 1.0,
+            teacher_kl_weight: 0.25,
+            teacher_temperature: 1.5,
+            base_score_weight: 0.1,
+        };
+        let trainer = RerankerTrainer::new(model, train_cfg).expect("trainer");
+        let history = trainer.fit(&groups, Some(&groups), |_| {}).expect("fit");
+        assert_eq!(history.len(), 6);
+        let first = history.first().expect("first");
+        let last = history.last().expect("last");
+        assert!(first.train_loss.is_finite() && last.train_loss.is_finite());
+        assert!(
+            last.train_loss < first.train_loss,
+            "Metal BF16 batched reranker loss must decrease: first={first:?} last={last:?}"
+        );
     }
 }

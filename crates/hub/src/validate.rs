@@ -26,6 +26,7 @@ pub type Result<T> = std::result::Result<T, HubError>;
 
 /// Errors returned by [`crate`] validation, cache lookup, or HTTP transfer operations.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum HubError {
     /// Repository ID was not a valid `<owner>/<name>` identifier.
     #[error("invalid Hugging Face repo ID {repo_id:?}: {reason}")]

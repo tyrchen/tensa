@@ -153,12 +153,7 @@ fn map_runtime_err(err: RuntimeError) -> Inkling2ApiError {
         }
         RuntimeError::ModelBusy { .. } => Inkling2ApiError::overloaded(err.to_string()),
         RuntimeError::InvalidArgument(_) => Inkling2ApiError::bad_request(err.to_string()),
-        RuntimeError::LoadFailed { .. }
-        | RuntimeError::JobNotFound(_)
-        | RuntimeError::ArtifactNotFound(_)
-        | RuntimeError::Backend(_)
-        | RuntimeError::Sqlite(_)
-        | RuntimeError::Io(_) => Inkling2ApiError::internal(err.to_string()),
+        _ => Inkling2ApiError::internal(err.to_string()),
     }
 }
 

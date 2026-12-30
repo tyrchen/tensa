@@ -936,6 +936,32 @@ impl<B: TrainBackend> CausalLmModel<B> {
         quant_mode: BaseQuantMode,
     ) -> Result<Self> {
         let config = CausalLmConfig::from_file(&model_dir.join("config.json"))?;
+        let base_est = crate::plan::estimate_training_plan(
+            &config,
+            &crate::plan::TrainPlanRequest {
+                mode: crate::plan::TrainPlanMode::Sft,
+                quant: quant_mode,
+                rank: 0,
+                targets: Vec::new(),
+                layer_range: None,
+                optim_8bit: false,
+                num_examples: 1,
+                epochs: 1,
+                batch_size: 1,
+                micro_batch: 1,
+                max_seq_len: 128,
+                group_size: 1,
+                cartridge_slots: 0,
+                router_layers: 0,
+                local_vram_budget_bytes: 0,
+            },
+        )
+        .map_or(0, |p| p.base_model_bytes as u64);
+        let _load_reservation = tensa_core::SafetensorsRepo::preflight_bytes(
+            dev.as_ref(),
+            base_est,
+            "lm-train::CausalLmModel::load_with_quant",
+        )?;
         let tok_path = model_dir.join("tokenizer.json");
         let tokenizer =
             Tokenizer::from_file(&tok_path).map_err(|e| LmTrainError::Tokenizer(e.to_string()))?;

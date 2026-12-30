@@ -253,12 +253,13 @@ pub fn rms_norm<B: PrimBackend>(
     eps: f32,
 ) -> Result<Variable<B>> {
     if x.dtype() != DType::F32 {
-        let inv_rms = x.square()?.mean_dim(-1, true)?.add_scalar(eps)?.rsqrt()?;
-        let y = x.mul(&inv_rms)?;
-        return match weight {
-            Some(w) => y.mul(w),
-            None => Ok(y),
-        };
+        // Compute RMSNorm in F32 via the fused single-pass kernel (matching `layer_norm` for
+        // numerical stability under BF16/F16 autocast and F32 master norm weights) and cast back.
+        let orig_dtype = x.dtype();
+        let x32 = x.to_dtype(DType::F32)?;
+        let w32 = weight.map(|w| w.to_dtype(DType::F32)).transpose()?;
+        let y32 = rms_norm(&x32, w32.as_ref(), eps)?;
+        return y32.to_dtype(orig_dtype);
     }
     let w_data = weight.map(Variable::data);
     let (y, rstd) = x.data().rms_norm_fwd(w_data, eps)?;
@@ -609,7 +610,41 @@ fn sdpa_general_f32<B: PrimBackend>(
     probs.matmul(&v_exp)
 }
 
+fn rope_1d_fused_dir<B: PrimBackend>(
+    x: &Variable<B>,
+    cos_2d: &Tensor<B>,
+    sin_2d: &Tensor<B>,
+    bshd_shape: [usize; 4],
+    orig_dims: Vec<usize>,
+    backward: bool,
+) -> Result<Variable<B>> {
+    let orig_dtype = x.dtype();
+    let x4 = x.data().contiguous()?.reshape(bshd_shape)?;
+    let y4 = x4.rope_half_split_bshd(cos_2d, sin_2d, backward)?;
+    let y_cast = if orig_dtype == DType::F32 {
+        y4
+    } else {
+        y4.to_dtype(orig_dtype)?
+    };
+    let y = y_cast.reshape(orig_dims.clone())?;
+    let needs_grad = is_grad_enabled() && x.requires_grad();
+    let gnode = needs_grad.then(|| {
+        let cos_s = cos_2d.clone();
+        let sin_s = sin_2d.clone();
+        Arc::new(GradNode::new("rope_1d", vec![x.clone()], move |dy| {
+            let dx =
+                rope_1d_fused_dir(dy, &cos_s, &sin_s, bshd_shape, orig_dims.clone(), !backward)?;
+            Ok(vec![Some(dx)])
+        }))
+    });
+    Ok(Variable::from_op(y, gnode))
+}
+
 /// Differentiable half-split 1D Rotary Position Embedding (`x: [..., S, D]`, `cos/sin: [S, D/2]`).
+///
+/// Automatically dispatches the single-kernel, single-node fused `rope_half_split_bshd` fast path
+/// for `[..., S, D]` with `[S, D/2]` tables and `[B, S, H, D]` with `[S, 1, D/2]` /
+/// `[1, S, 1, D/2]` tables, falling back to broadcasted elementwise ops for arbitrary shapes.
 ///
 /// # Errors
 /// Propagates shape or execution errors.
@@ -618,8 +653,8 @@ pub fn rope_1d<B: PrimBackend>(
     cos: &Tensor<B>,
     sin: &Tensor<B>,
 ) -> Result<Variable<B>> {
-    let d = *x
-        .dims()
+    let dims = x.dims();
+    let d = *dims
         .last()
         .ok_or_else(|| AutogradError::InvalidGrad("rope_1d requires rank >= 1".to_owned()))?;
     if !d.is_multiple_of(2) {
@@ -628,6 +663,27 @@ pub fn rope_1d<B: PrimBackend>(
         )));
     }
     let half = d / 2;
+    let rank = dims.len();
+    if rank >= 2 && cos.dims() == sin.dims() {
+        let seq_last = dims[rank - 2];
+        if cos.dims() == [seq_last, half] {
+            let outer: usize = dims[..rank - 2].iter().product();
+            return rope_1d_fused_dir(x, cos, sin, [outer, seq_last, 1, d], dims.to_vec(), false);
+        }
+        if rank == 4 && (cos.dims() == [dims[1], 1, half] || cos.dims() == [1, dims[1], 1, half]) {
+            let s = dims[1];
+            let cos_2d = cos.contiguous()?.reshape([s, half])?;
+            let sin_2d = sin.contiguous()?.reshape([s, half])?;
+            return rope_1d_fused_dir(
+                x,
+                &cos_2d,
+                &sin_2d,
+                [dims[0], s, dims[2], d],
+                dims.to_vec(),
+                false,
+            );
+        }
+    }
     let x1 = x.narrow(-1, 0, half)?;
     let x2 = x.narrow(-1, half, half)?;
     let c = Variable::constant(cos.clone());

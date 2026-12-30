@@ -140,6 +140,7 @@ pub(crate) struct FusedOps<B: Backend> {
     pub(crate) gate_add_bwd_dx_f32: B::Kernel,
     pub(crate) gate_add_bwd_dmod_f32: B::Kernel,
     pub(crate) rope_interleaved_bshd_f32: B::Kernel,
+    pub(crate) rope_half_split_bshd_f32: B::Kernel,
     pub(crate) grouped_conv1d_f32: B::Kernel,
     pub(crate) grouped_conv1d_nax64_bf16_f32: Option<B::Kernel>,
 }
@@ -172,6 +173,7 @@ impl<B: Backend> FusedOps<B> {
             gate_add_bwd_dx_f32: lib.kernel("prim_gate_add_bwd_dx_f32")?,
             gate_add_bwd_dmod_f32: lib.kernel("prim_gate_add_bwd_dmod_f32")?,
             rope_interleaved_bshd_f32: lib.kernel("prim_rope_interleaved_bshd_f32")?,
+            rope_half_split_bshd_f32: lib.kernel("prim_rope_half_split_bshd_f32")?,
             grouped_conv1d_f32: lib.kernel("prim_grouped_conv1d_f32")?,
             grouped_conv1d_nax64_bf16_f32: lib.kernel("prim_grouped_conv1d_nax64_bf16_f32").ok(),
         })
@@ -612,8 +614,24 @@ impl<B: Backend> PrimOps<B> {
                 sin,
                 y,
                 params,
-            } => self.encode_rope_interleaved_bshd_f32(
+            } => self.encode_rope_bshd_f32(
                 cmd,
+                &self.fused.rope_interleaved_bshd_f32,
+                x.view()?,
+                cos.view()?,
+                sin.view()?,
+                y.view()?,
+                *params,
+            ),
+            QueuedPrim::RopeHalfSplitBshd {
+                x,
+                cos,
+                sin,
+                y,
+                params,
+            } => self.encode_rope_bshd_f32(
+                cmd,
+                &self.fused.rope_half_split_bshd_f32,
                 x.view()?,
                 cos.view()?,
                 sin.view()?,
@@ -1018,9 +1036,11 @@ impl<B: Backend> PrimOps<B> {
         Ok(())
     }
 
-    pub(crate) fn encode_rope_interleaved_bshd_f32(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_rope_bshd_f32(
         &self,
         cmd: &mut B::Batch,
+        kernel: &B::Kernel,
         x: B::View<'_>,
         cos: B::View<'_>,
         sin: B::View<'_>,
@@ -1034,7 +1054,7 @@ impl<B: Backend> PrimOps<B> {
         if total_pairs == 0 {
             return Ok(());
         }
-        cmd.set_kernel(&self.fused.rope_interleaved_bshd_f32)?;
+        cmd.set_kernel(kernel)?;
         cmd.set_buffer(0, x)?;
         cmd.set_buffer(1, cos)?;
         cmd.set_buffer(2, sin)?;

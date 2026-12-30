@@ -23,11 +23,13 @@ use crate::{
         OverlapContinuation, TextEncoderConfig, format_dit_lyrics_text, format_dit_prompt_text,
     },
     lm::{
-        DeterministicRng, LmState, LoopedQwen35Config, LoopedQwen35Model, MAX_ABC_TOKENS,
-        MAX_PLAN_RETRIES, MAX_PLAN_TOKENS, PlanMetadata, PlanOverrides, VocabLayout,
-        apply_plan_overrides, apply_stage_vocab_mask, apply_window_repetition_penalty,
-        build_chat_prompt, build_music_stage_prefix, build_plan_prefix, completed_abc_prefix,
-        parse_plan_yaml, plan_retry_seed, sample_from_logits, sample_music_sliced,
+        DSparkConfig, DSparkDrafter, DSparkState, DeterministicRng, LmState, LoopedQwen35Config,
+        LoopedQwen35Model, MAX_ABC_TOKENS, MAX_PLAN_RETRIES, MAX_PLAN_TOKENS, PlanMetadata,
+        PlanOverrides, SpecVerifyCapture, StageBlockLogits, VocabLayout, apply_plan_overrides,
+        apply_stage_vocab_mask, apply_window_repetition_penalty, build_chat_prompt,
+        build_music_stage_prefix, build_plan_prefix, completed_abc_prefix, parse_plan_yaml,
+        plan_retry_seed, sample_from_logits, sample_music_sliced, truncated_distribution,
+        truncated_music_distribution, verify_speculative_block,
     },
     metal_runtime::{MetalContext, SafetensorsReader},
     pipeline::{
@@ -275,9 +277,16 @@ impl std::fmt::Debug for MetalMusicEngine {
     }
 }
 
+struct DSparkBundle {
+    model: DSparkDrafter,
+    state: DSparkState,
+    capture: SpecVerifyCapture,
+}
+
 struct ResidentModels {
     lm: LoopedQwen35Model,
     lm_state: LmState,
+    drafter: Option<DSparkBundle>,
     conditioner: DitConditionProjector,
     dit: DitModel,
     decoder: SpecDecoder,
@@ -426,20 +435,60 @@ impl MetalMusicEngine {
         )?)
     }
 
+    fn load_drafter(
+        ctx: &Arc<MetalContext>,
+        manifest: &ModelManifest,
+    ) -> PipelineResult<Option<DSparkBundle>> {
+        if std::env::var("TENSA_ACE_DSPARK").as_deref() == Ok("0") {
+            return Ok(None);
+        }
+        let Some(ref weights_path) = manifest.drafter_weights else {
+            return Ok(None);
+        };
+        let cfg = match manifest.drafter_config.as_deref() {
+            Some(cfg_path) => DSparkConfig::from_json_file(cfg_path, manifest.loop_depth)?,
+            None => DSparkConfig::for_loop_depth(manifest.loop_depth),
+        };
+        let drafter_prec = match std::env::var("TENSA_ACE_DSPARK_PREC")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("bf16") => WeightPrecision::Bf16,
+            Some("int4") => WeightPrecision::Int4,
+            _ => WeightPrecision::Int8,
+        };
+        let tag = format!("drafter_{drafter_prec:?}");
+        let reader = SafetensorsReader::open_with_quant_cache(weights_path, &tag)?;
+        let model = DSparkDrafter::from_safetensors(Arc::clone(ctx), &reader, cfg, drafter_prec)?;
+        reader.commit_quant_cache();
+        let state = DSparkState::new(ctx, &cfg)?;
+        let lm_cfg = LoopedQwen35Config::flash_2b(manifest.loop_depth);
+        let capture = SpecVerifyCapture::new(ctx, &lm_cfg, cfg.block_size.saturating_add(1), 5)?;
+        Ok(Some(DSparkBundle {
+            model,
+            state,
+            capture,
+        }))
+    }
+
     fn load_resident_models(
         ctx: &Arc<MetalContext>,
         manifest: &ModelManifest,
     ) -> PipelineResult<ResidentModels> {
         std::thread::scope(|s| {
             let lm_h = s.spawn(|| Self::load_lm(ctx, manifest));
+            let drafter_h = s.spawn(|| Self::load_drafter(ctx, manifest));
             let dit_h = s.spawn(|| Self::load_dit(ctx, manifest));
             let dec_res = Self::load_decoder(ctx, manifest);
             let (lm, lm_state) = lm_h.join().map_err(|_| PipelineError::ActorClosed)??;
+            let drafter = drafter_h.join().map_err(|_| PipelineError::ActorClosed)??;
             let (conditioner, dit) = dit_h.join().map_err(|_| PipelineError::ActorClosed)??;
             let decoder = dec_res?;
             Ok(ResidentModels {
                 lm,
                 lm_state,
+                drafter,
                 conditioner,
                 dit,
                 decoder,
@@ -447,11 +496,309 @@ impl MetalMusicEngine {
         })
     }
 
+    /// Runs lossless `DSpark` speculative decoding for any stage (`Plan`, `Abc`, or `Music`).
+    ///
+    /// Returns `(generated_tokens, hit_stop_token)`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn run_speculative_stage<F>(
+        &self,
+        lm: &LoopedQwen35Model,
+        lm_state: &mut LmState,
+        bundle: &mut DSparkBundle,
+        prompt_ids: &[u32],
+        active_stage: Stage,
+        max_tokens: usize,
+        params: &crate::core::SamplingParams,
+        rng: &mut DeterministicRng,
+        cancel: &AtomicBool,
+        mut on_tokens: F,
+    ) -> PipelineResult<(Vec<u32>, bool)>
+    where
+        F: FnMut(&[u32]) -> PipelineResult<bool>,
+    {
+        lm_state.reset()?;
+        bundle.state.reset();
+        let tap_layers = bundle.model.config().target_taps;
+        let first_blk = lm.prefill_with_taps(
+            lm_state,
+            prompt_ids,
+            active_stage,
+            &self.vocab,
+            &tap_layers,
+            |taps_slice, rows| {
+                bundle
+                    .model
+                    .update_context(&mut bundle.state, taps_slice, rows)
+            },
+        )?;
+
+        let mut generated: Vec<u32> = Vec::with_capacity(max_tokens.min(1024));
+        let first_tok = match first_blk {
+            StageBlockLogits::Music {
+                mut music,
+                eos,
+                im_end,
+                ..
+            } => sample_music_sliced(
+                &mut music,
+                eos.first().copied().unwrap_or(f32::NEG_INFINITY),
+                im_end.first().copied().unwrap_or(f32::NEG_INFINITY),
+                &self.vocab,
+                &[],
+                params,
+                rng,
+            )?,
+            StageBlockLogits::Full { mut logits, .. } => {
+                apply_stage_vocab_mask(&mut logits, active_stage, &self.vocab);
+                sample_from_logits(&logits, params, rng)?
+            }
+        };
+
+        if self.vocab.is_stop_token(active_stage, first_tok) {
+            return Ok((generated, true));
+        }
+        generated.push(first_tok);
+        if on_tokens(&generated)? || generated.len() >= max_tokens {
+            return Ok((generated, false));
+        }
+
+        let mut anchor = first_tok;
+        let mut rounds = 0usize;
+        let mut t_draft_ms = 0.0f64;
+        let mut t_verify_ms = 0.0f64;
+        let mut t_dist_ms = 0.0f64;
+        let mut t_commit_ms = 0.0f64;
+        let mut t_ctx_ms = 0.0f64;
+        let mut verify_ids = Vec::with_capacity(bundle.model.config().block_size + 1);
+        let stage_draft_cap = bundle.model.config().draft_count_for_stage(active_stage);
+
+        while generated.len() < max_tokens {
+            check_cancel(cancel)?;
+            let remaining = max_tokens - generated.len();
+            let draft_count = stage_draft_cap.min(remaining);
+            if draft_count == 0 {
+                // Fallback single-token step when stage draft cap is explicitly 0.
+                let next_id = if active_stage == Stage::Music {
+                    let (mut m, e, im) =
+                        lm.forward_music_logits_sliced(lm_state, &[anchor], &self.vocab)?;
+                    sample_music_sliced(&mut m, e, im, &self.vocab, &generated, params, rng)?
+                } else {
+                    let mut logits =
+                        lm.forward_logits(lm_state, &[anchor], active_stage, &self.vocab)?;
+                    apply_stage_vocab_mask(&mut logits, active_stage, &self.vocab);
+                    apply_window_repetition_penalty(
+                        &mut logits,
+                        &generated,
+                        params.penalty,
+                        params.window,
+                    );
+                    sample_from_logits(&logits, params, rng)?
+                };
+                if self.vocab.is_stop_token(active_stage, next_id) {
+                    return Ok((generated, true));
+                }
+                generated.push(next_id);
+                if on_tokens(&generated)? {
+                    return Ok((generated, false));
+                }
+                anchor = next_id;
+                continue;
+            }
+
+            // 1. Draft `draft_count` tokens with parallel 5-layer backbone + sequential Markov.
+            let t0 = Instant::now();
+            let (draft_tokens, draft_dists) = bundle.model.draft_and_sample_block(
+                &mut bundle.state,
+                lm,
+                anchor,
+                draft_count,
+                active_stage,
+                &self.vocab,
+                &generated,
+                params,
+                rng,
+            )?;
+            t_draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
+
+            // 2. Non-destructive target verification over `[anchor, d_0, .., d_{k-1}]`.
+            let t1 = Instant::now();
+            verify_ids.clear();
+            verify_ids.push(anchor);
+            verify_ids.extend_from_slice(&draft_tokens);
+            let target_blk = lm.verify_block_with_taps(
+                lm_state,
+                &mut bundle.capture,
+                &verify_ids,
+                active_stage,
+                &self.vocab,
+                &tap_layers,
+            )?;
+            t_verify_ms += t1.elapsed().as_secs_f64() * 1000.0;
+
+            // 3. Build per-row truncated target distributions matching exact rolling window.
+            let t2 = Instant::now();
+            let mut rolling_history: Vec<u32> = if params.window > 0 && params.penalty > 1.0 {
+                let start = generated.len().saturating_sub(params.window);
+                let mut h = Vec::with_capacity(params.window + draft_count);
+                if let Some(tail) = generated.get(start..) {
+                    h.extend_from_slice(tail);
+                }
+                h
+            } else {
+                Vec::new()
+            };
+            let mut target_dists: Vec<Vec<(u32, f32)>> = Vec::with_capacity(draft_count + 1);
+            match target_blk {
+                StageBlockLogits::Music {
+                    rows,
+                    music_count,
+                    mut music,
+                    eos,
+                    im_end,
+                } => {
+                    for i in 0..rows {
+                        let row_slice = music
+                            .get_mut(i * music_count..(i + 1) * music_count)
+                            .ok_or_else(|| {
+                                PipelineError::Lm(crate::lm::LmError::Config(
+                                    "verify music row out of bounds".to_owned(),
+                                ))
+                            })?;
+                        let p_dist = truncated_music_distribution(
+                            row_slice,
+                            eos.get(i).copied().unwrap_or(f32::NEG_INFINITY),
+                            im_end.get(i).copied().unwrap_or(f32::NEG_INFINITY),
+                            &self.vocab,
+                            &rolling_history,
+                            params,
+                        )?;
+                        target_dists.push(p_dist);
+                        if params.window > 0
+                            && params.penalty > 1.0
+                            && let Some(&dtok) = draft_tokens.get(i)
+                        {
+                            rolling_history.push(dtok);
+                        }
+                    }
+                }
+                StageBlockLogits::Full {
+                    rows,
+                    vocab_size,
+                    mut logits,
+                } => {
+                    for i in 0..rows {
+                        let row_slice = logits
+                            .get_mut(i * vocab_size..(i + 1) * vocab_size)
+                            .ok_or_else(|| {
+                                PipelineError::Lm(crate::lm::LmError::Config(
+                                    "verify full row out of bounds".to_owned(),
+                                ))
+                            })?;
+                        apply_stage_vocab_mask(row_slice, active_stage, &self.vocab);
+                        if params.window > 0 && params.penalty > 1.0 {
+                            apply_window_repetition_penalty(
+                                row_slice,
+                                &rolling_history,
+                                params.penalty,
+                                params.window,
+                            );
+                        }
+                        let p_dist = truncated_distribution(row_slice, params)?;
+                        target_dists.push(p_dist);
+                        if params.window > 0
+                            && params.penalty > 1.0
+                            && let Some(&dtok) = draft_tokens.get(i)
+                        {
+                            rolling_history.push(dtok);
+                        }
+                    }
+                }
+            }
+
+            // 4. Exact lossless rejection sampling + non-destructive GDN & drafter commit.
+            let outcome =
+                verify_speculative_block(&draft_tokens, &draft_dists, &target_dists, rng)?;
+            t_dist_ms += t2.elapsed().as_secs_f64() * 1000.0;
+            let keep = outcome.accepted_count + 1;
+            let t3 = Instant::now();
+            lm.commit_verified_prefix(lm_state, &bundle.capture, keep)?;
+            t_commit_ms += t3.elapsed().as_secs_f64() * 1000.0;
+            let t4 = Instant::now();
+            let taps_slice = bundle.capture.taps_slice(keep)?;
+            bundle
+                .model
+                .update_context(&mut bundle.state, taps_slice, keep)?;
+            t_ctx_ms += t4.elapsed().as_secs_f64() * 1000.0;
+            rounds += 1;
+
+            // Emit accepted draft tokens + replacement/bonus token in exact order.
+            let mut hit_stop = false;
+            let mut early_done = false;
+            for &tok in draft_tokens
+                .iter()
+                .take(outcome.accepted_count)
+                .chain(std::iter::once(&outcome.next_anchor))
+            {
+                if self.vocab.is_stop_token(active_stage, tok) {
+                    hit_stop = true;
+                    break;
+                }
+                generated.push(tok);
+                if on_tokens(&generated)? {
+                    early_done = true;
+                    break;
+                }
+                if generated.len() >= max_tokens {
+                    early_done = true;
+                    break;
+                }
+            }
+            if hit_stop {
+                #[allow(clippy::cast_precision_loss)]
+                let mean_accept = generated.len() as f64 / rounds.max(1) as f64;
+                tracing::info!(
+                    stage = %active_stage,
+                    tokens = generated.len(),
+                    rounds,
+                    mean_tokens_per_round = format!("{mean_accept:.2}"),
+                    draft_ms = format!("{t_draft_ms:.1}"),
+                    verify_ms = format!("{t_verify_ms:.1}"),
+                    dist_ms = format!("{t_dist_ms:.1}"),
+                    commit_ms = format!("{t_commit_ms:.1}"),
+                    ctx_ms = format!("{t_ctx_ms:.1}"),
+                    "DSpark speculative stage finished"
+                );
+                return Ok((generated, true));
+            }
+            if early_done {
+                break;
+            }
+            anchor = outcome.next_anchor;
+        }
+
+        #[allow(clippy::cast_precision_loss)]
+        let mean_accept = generated.len() as f64 / rounds.max(1) as f64;
+        tracing::info!(
+            stage = %active_stage,
+            tokens = generated.len(),
+            rounds,
+            mean_tokens_per_round = format!("{mean_accept:.2}"),
+            draft_ms = format!("{t_draft_ms:.1}"),
+            verify_ms = format!("{t_verify_ms:.1}"),
+            dist_ms = format!("{t_dist_ms:.1}"),
+            commit_ms = format!("{t_commit_ms:.1}"),
+            ctx_ms = format!("{t_ctx_ms:.1}"),
+            "DSpark speculative stage finished"
+        );
+        Ok((generated, false))
+    }
+
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn run_lm_stages(
         &self,
         lm: &LoopedQwen35Model,
         lm_state: &mut LmState,
+        mut drafter: Option<&mut DSparkBundle>,
         request: &GenerationRequest,
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(SessionEvent),
@@ -471,26 +818,44 @@ impl MetalMusicEngine {
         let mut parsed_plan = None;
         for attempt in 0..MAX_PLAN_RETRIES {
             check_cancel(cancel)?;
-            lm_state.reset()?;
             let mut rng = DeterministicRng::new(plan_retry_seed(base_seed, attempt));
             let init_text = format!("{chat_prompt}{plan_prefix}");
             let prompt_ids = encode_text(&self.lm_tokenizer, &init_text)?;
-            let mut logits = lm.forward_logits(lm_state, &prompt_ids, Stage::Plan, &self.vocab)?;
-            let mut generated: Vec<u32> = Vec::new();
-            let mut closed_think = false;
-            for step in 0..MAX_PLAN_TOKENS {
-                check_cancel(cancel)?;
-                apply_stage_vocab_mask(&mut logits, Stage::Plan, &self.vocab);
-                let next_id = sample_from_logits(&logits, &request.plan_sampling, &mut rng)?;
-                if self.vocab.is_stop_token(Stage::Plan, next_id) {
-                    closed_think = true;
-                    break;
+            let (generated, closed_think) = if let Some(bundle) = drafter.as_deref_mut() {
+                self.run_speculative_stage(
+                    lm,
+                    lm_state,
+                    bundle,
+                    &prompt_ids,
+                    Stage::Plan,
+                    MAX_PLAN_TOKENS,
+                    &request.plan_sampling,
+                    &mut rng,
+                    cancel,
+                    |_| Ok(false),
+                )?
+            } else {
+                lm_state.reset()?;
+                let mut logits =
+                    lm.forward_logits(lm_state, &prompt_ids, Stage::Plan, &self.vocab)?;
+                let mut out_ids: Vec<u32> = Vec::new();
+                let mut closed = false;
+                for step in 0..MAX_PLAN_TOKENS {
+                    check_cancel(cancel)?;
+                    apply_stage_vocab_mask(&mut logits, Stage::Plan, &self.vocab);
+                    let next_id = sample_from_logits(&logits, &request.plan_sampling, &mut rng)?;
+                    if self.vocab.is_stop_token(Stage::Plan, next_id) {
+                        closed = true;
+                        break;
+                    }
+                    out_ids.push(next_id);
+                    if step + 1 < MAX_PLAN_TOKENS {
+                        logits =
+                            lm.forward_logits(lm_state, &[next_id], Stage::Plan, &self.vocab)?;
+                    }
                 }
-                generated.push(next_id);
-                if step + 1 < MAX_PLAN_TOKENS {
-                    logits = lm.forward_logits(lm_state, &[next_id], Stage::Plan, &self.vocab)?;
-                }
-            }
+                (out_ids, closed)
+            };
             if !closed_think {
                 continue;
             }
@@ -519,37 +884,63 @@ impl MetalMusicEngine {
         // Stage 2: Optional ABC symbolic score
         let abc_opt = if request.use_abc {
             on_event(SessionEvent::StageChanged { stage: Stage::Abc });
-            lm_state.reset()?;
             let mut rng = DeterministicRng::new(base_seed.wrapping_add(1));
             let abc_prompt = format!("{chat_prompt}{}\n<abc>\n", plan.raw_think_block);
             let prompt_ids = encode_text(&self.lm_tokenizer, &abc_prompt)?;
-            let mut logits = lm.forward_logits(lm_state, &prompt_ids, Stage::Abc, &self.vocab)?;
-            let mut generated: Vec<u32> = Vec::new();
-            for step in 0..MAX_ABC_TOKENS {
-                check_cancel(cancel)?;
-                apply_stage_vocab_mask(&mut logits, Stage::Abc, &self.vocab);
-                apply_window_repetition_penalty(
-                    &mut logits,
-                    &generated,
-                    request.abc_sampling.penalty,
-                    request.abc_sampling.window,
-                );
-                let next_id = sample_from_logits(&logits, &request.abc_sampling, &mut rng)?;
-                if self.vocab.is_stop_token(Stage::Abc, next_id) {
-                    break;
+            let generated = if let Some(bundle) = drafter.as_deref_mut() {
+                let (out_ids, _) = self.run_speculative_stage(
+                    lm,
+                    lm_state,
+                    bundle,
+                    &prompt_ids,
+                    Stage::Abc,
+                    MAX_ABC_TOKENS,
+                    &request.abc_sampling,
+                    &mut rng,
+                    cancel,
+                    |cur| {
+                        let tail_start = cur.len().saturating_sub(12);
+                        if let Some(tail) = cur.get(tail_start..) {
+                            Ok(decode_text(&self.lm_tokenizer, tail)?.contains("</abc>"))
+                        } else {
+                            Ok(false)
+                        }
+                    },
+                )?;
+                out_ids
+            } else {
+                lm_state.reset()?;
+                let mut logits =
+                    lm.forward_logits(lm_state, &prompt_ids, Stage::Abc, &self.vocab)?;
+                let mut out_ids: Vec<u32> = Vec::new();
+                for step in 0..MAX_ABC_TOKENS {
+                    check_cancel(cancel)?;
+                    apply_stage_vocab_mask(&mut logits, Stage::Abc, &self.vocab);
+                    apply_window_repetition_penalty(
+                        &mut logits,
+                        &out_ids,
+                        request.abc_sampling.penalty,
+                        request.abc_sampling.window,
+                    );
+                    let next_id = sample_from_logits(&logits, &request.abc_sampling, &mut rng)?;
+                    if self.vocab.is_stop_token(Stage::Abc, next_id) {
+                        break;
+                    }
+                    out_ids.push(next_id);
+                    // Decode only the trailing window to detect `</abc>` in O(1) per token.
+                    let tail_start = out_ids.len().saturating_sub(8);
+                    if let Some(tail) = out_ids.get(tail_start..)
+                        && decode_text(&self.lm_tokenizer, tail)?.contains("</abc>")
+                    {
+                        break;
+                    }
+                    if step + 1 < MAX_ABC_TOKENS {
+                        logits =
+                            lm.forward_logits(lm_state, &[next_id], Stage::Abc, &self.vocab)?;
+                    }
                 }
-                generated.push(next_id);
-                // Decode only the trailing window to detect `</abc>` in O(1) per token.
-                let tail_start = generated.len().saturating_sub(8);
-                if let Some(tail) = generated.get(tail_start..)
-                    && decode_text(&self.lm_tokenizer, tail)?.contains("</abc>")
-                {
-                    break;
-                }
-                if step + 1 < MAX_ABC_TOKENS {
-                    logits = lm.forward_logits(lm_state, &[next_id], Stage::Abc, &self.vocab)?;
-                }
-            }
+                out_ids
+            };
             let raw_abc = decode_text(&self.lm_tokenizer, &generated)?;
             let completed = completed_abc_prefix(&raw_abc);
             on_event(SessionEvent::AbcReady {
@@ -564,7 +955,6 @@ impl MetalMusicEngine {
         on_event(SessionEvent::StageChanged {
             stage: Stage::Music,
         });
-        lm_state.reset()?;
         let music_prompt =
             build_music_stage_prefix(&request.caption, &request.lyrics, &plan, abc_opt.as_deref());
         let prompt_ids = encode_text(&self.lm_tokenizer, &music_prompt)?;
@@ -572,10 +962,6 @@ impl MetalMusicEngine {
             .saturating_mul(MUSIC_TOKEN_RATE_HZ)
             .min(MAX_MUSIC_TOKENS);
         let mut rng = DeterministicRng::new(base_seed.wrapping_add(2));
-        let (mut music_logits, mut eos_logit, mut im_end_logit) =
-            lm.forward_music_logits_sliced(lm_state, &prompt_ids, &self.vocab)?;
-        let mut recent_ids: Vec<u32> = Vec::with_capacity(target_tokens);
-        let mut music_tokens: Vec<u16> = Vec::with_capacity(target_tokens);
 
         on_event(SessionEvent::Progress {
             phase: "lm".to_owned(),
@@ -587,43 +973,87 @@ impl MetalMusicEngine {
             window_index: 0,
         });
 
-        for step in 0..target_tokens {
-            check_cancel(cancel)?;
-            let next_id = sample_music_sliced(
-                &mut music_logits,
-                eos_logit,
-                im_end_logit,
-                &self.vocab,
-                &recent_ids,
+        let music_tokens: Vec<u16> = if let Some(bundle) = drafter {
+            let mut last_reported = 0usize;
+            let (gen_ids, _) = self.run_speculative_stage(
+                lm,
+                lm_state,
+                bundle,
+                &prompt_ids,
+                Stage::Music,
+                target_tokens,
                 &request.music_sampling,
                 &mut rng,
+                cancel,
+                |cur| {
+                    let count = cur.len();
+                    if count.saturating_sub(last_reported) >= 10 || count >= target_tokens {
+                        last_reported = count;
+                        #[allow(clippy::cast_possible_truncation)]
+                        let pct =
+                            (10 + (count.saturating_mul(36)) / target_tokens.max(1)).min(46) as u8;
+                        on_event(SessionEvent::Progress {
+                            phase: "lm".to_owned(),
+                            detail: format!("LM {count}/{target_tokens} tokens"),
+                            percent: pct,
+                            generated_tokens: count,
+                            target_tokens,
+                            decoded_frames: 0,
+                            window_index: 0,
+                        });
+                    }
+                    Ok(false)
+                },
             )?;
-            if self.vocab.is_stop_token(Stage::Music, next_id) {
-                break;
+            gen_ids
+                .into_iter()
+                .filter_map(|id| self.vocab.decode_music_token(id))
+                .collect()
+        } else {
+            lm_state.reset()?;
+            let (mut music_logits, mut eos_logit, mut im_end_logit) =
+                lm.forward_music_logits_sliced(lm_state, &prompt_ids, &self.vocab)?;
+            let mut recent_ids: Vec<u32> = Vec::with_capacity(target_tokens);
+            let mut tokens: Vec<u16> = Vec::with_capacity(target_tokens);
+            for step in 0..target_tokens {
+                check_cancel(cancel)?;
+                let next_id = sample_music_sliced(
+                    &mut music_logits,
+                    eos_logit,
+                    im_end_logit,
+                    &self.vocab,
+                    &recent_ids,
+                    &request.music_sampling,
+                    &mut rng,
+                )?;
+                if self.vocab.is_stop_token(Stage::Music, next_id) {
+                    break;
+                }
+                if let Some(code) = self.vocab.decode_music_token(next_id) {
+                    recent_ids.push(next_id);
+                    tokens.push(code);
+                }
+                if step % 10 == 0 || step + 1 == target_tokens {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let pct = (10 + (tokens.len().saturating_mul(36)) / target_tokens.max(1))
+                        .min(46) as u8;
+                    on_event(SessionEvent::Progress {
+                        phase: "lm".to_owned(),
+                        detail: format!("LM {}/{target_tokens} tokens", tokens.len()),
+                        percent: pct,
+                        generated_tokens: tokens.len(),
+                        target_tokens,
+                        decoded_frames: 0,
+                        window_index: 0,
+                    });
+                }
+                if step + 1 < target_tokens {
+                    (music_logits, eos_logit, im_end_logit) =
+                        lm.forward_music_logits_sliced(lm_state, &[next_id], &self.vocab)?;
+                }
             }
-            if let Some(code) = self.vocab.decode_music_token(next_id) {
-                recent_ids.push(next_id);
-                music_tokens.push(code);
-            }
-            if step % 10 == 0 || step + 1 == target_tokens {
-                #[allow(clippy::cast_possible_truncation)]
-                let pct = (10 + (music_tokens.len().saturating_mul(36)) / target_tokens.max(1))
-                    .min(46) as u8;
-                on_event(SessionEvent::Progress {
-                    phase: "lm".to_owned(),
-                    detail: format!("LM {}/{target_tokens} tokens", music_tokens.len()),
-                    percent: pct,
-                    generated_tokens: music_tokens.len(),
-                    target_tokens,
-                    decoded_frames: 0,
-                    window_index: 0,
-                });
-            }
-            if step + 1 < target_tokens {
-                (music_logits, eos_logit, im_end_logit) =
-                    lm.forward_music_logits_sliced(lm_state, &[next_id], &self.vocab)?;
-            }
-        }
+            tokens
+        };
 
         on_event(SessionEvent::Progress {
             phase: "dit".to_owned(),
@@ -997,7 +1427,15 @@ impl GenerationBackend for MetalMusicEngine {
             // 16 GB staged path: drop each stage before loading the next.
             let (plan, abc, music_tokens) = {
                 let (lm, mut lm_state) = Self::load_lm(&self.ctx, &self.manifest)?;
-                self.run_lm_stages(&lm, &mut lm_state, request, cancel, on_event)?
+                let mut drafter = Self::load_drafter(&self.ctx, &self.manifest)?;
+                self.run_lm_stages(
+                    &lm,
+                    &mut lm_state,
+                    drafter.as_mut(),
+                    request,
+                    cancel,
+                    on_event,
+                )?
             };
             check_cancel(cancel)?;
             let (mut conditioner, dit) = Self::load_dit(&self.ctx, &self.manifest)?;
@@ -1023,8 +1461,14 @@ impl GenerationBackend for MetalMusicEngine {
                 *guard = Some(Self::load_resident_models(&self.ctx, &self.manifest)?);
             }
             let models = guard.as_mut().ok_or(PipelineError::ActorClosed)?;
-            let (plan, abc, music_tokens) =
-                self.run_lm_stages(&models.lm, &mut models.lm_state, request, cancel, on_event)?;
+            let (plan, abc, music_tokens) = self.run_lm_stages(
+                &models.lm,
+                &mut models.lm_state,
+                models.drafter.as_mut(),
+                request,
+                cancel,
+                on_event,
+            )?;
             check_cancel(cancel)?;
             let (raw_pcm, ttfa_ms) = self.render_audio_from_tokens(
                 &mut models.conditioner,

@@ -4,7 +4,11 @@
 //! ```bash
 //! ACEMUSIC_MODELS_DIR=... cargo run --release -p tensa-ace-music --example ace_music_bench
 //! ```
-#![allow(clippy::print_stdout, clippy::cast_precision_loss)]
+#![allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    clippy::cast_precision_loss
+)]
 
 use std::{
     path::PathBuf,
@@ -24,7 +28,42 @@ use tensa_ace_music::{
     pipeline::{GenerationBackend, MetalMusicEngine, PipelineResult, SessionEvent},
 };
 
+fn init_bench_trace() {
+    if std::env::var("ACE_BENCH_TRACE").as_deref() != Ok("1") {
+        return;
+    }
+    struct BenchSub;
+    struct BenchVisitor(String);
+    impl tracing::field::Visit for BenchVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(&format!("{}={:?}", field.name(), value));
+        }
+    }
+    impl tracing::Subscriber for BenchSub {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            *meta.level() <= tracing::Level::INFO
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut v = BenchVisitor(String::new());
+            event.record(&mut v);
+            eprintln!("[{}] {}", event.metadata().level(), v.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+    let _ = tracing::subscriber::set_global_default(BenchSub);
+}
+
 fn main() -> PipelineResult<()> {
+    init_bench_trace();
     let dir = std::env::var_os("ACEMUSIC_MODELS_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {

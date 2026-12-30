@@ -58,6 +58,7 @@ impl fmt::Display for PathNameKind {
 
 /// Specific validation rule violated when constructing [`FileName`] or [`RepoPath`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum PathNameErrorKind {
     /// Input string was empty.
     #[error("must not be empty")]

@@ -1,0 +1,63 @@
+# Tiered Semantic Versioning & On-Demand Publishing configuration (clade:RFC-171).
+#
+# - Product CLI binary (`tensa-cli`) tracks `[workspace.package].version` and GitHub Releases
+#   `vX.Y.Z` via `.github/workflows/release.yml` (completely decoupled from crates.io library bumps).
+# - All 48 published library crates declare explicit `version = "X.Y.Z"` in their own `Cargo.toml`
+#   and release incrementally via per-crate `<crate>-vX.Y.Z` tags.
+# - Under `0.x`, `features_always_increment_minor = false` ensures backward-compatible `feat:` and
+#   `fix:` commits bump patch (`0.20.0 -> 0.20.1`) without cascading across unchanged dependents;
+#   `semver_check = true` (`cargo-semver-checks`) and `feat!:` / `BREAKING CHANGE:` automatically
+#   escalate breaking API changes to minor (`0.20.0 -> 0.21.0`) and cascade to dependent crates.
+
+[workspace]
+allow_dirty = false
+changelog_update = false
+dependencies_update = false
+features_always_increment_minor = false
+git_release_enable = false
+git_tag_enable = true
+pr_branch_prefix = "release-plz-"
+pr_labels = ["release"]
+publish_no_verify = true
+publish_timeout = "30m"
+release_always = false
+semver_check = true
+
+# --- Unpublished product binary & internal conformance/reference crates ---
+
+[[package]]
+name = "tensa-cli"
+release = false
+
+[[package]]
+name = "tensa-conformance"
+release = false
+
+[[package]]
+name = "qwen4-rs-conformance"
+release = false
+
+[[package]]
+name = "qwen4-rs-reference"
+release = false
+
+[[package]]
+name = "inkling2-conformance"
+release = false
+
+[[package]]
+name = "nemotron-conformance"
+release = false
+
+# --- Platform-specific FFI / C-binding wrappers ---
+# `tensa-voxcpm-au-timepitch` compiles an empty stub on Linux (`cfg(target_os = "macos")`) and
+# `tensa-pocketpy-sys` exposes minimal C11 FFI bindings; verify their APIs on macOS locally via
+# `make semver-check` rather than tripping Linux-only runner checks.
+
+[[package]]
+name = "tensa-voxcpm-au-timepitch"
+semver_check = false
+
+[[package]]
+name = "tensa-pocketpy-sys"
+semver_check = false

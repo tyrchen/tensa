@@ -13,7 +13,7 @@
 
 **One pure-Rust, zero-PyTorch native GPU platform for both multimodal inference (19 model families) and post-training (SFT, DPO, generative GRPO, Model Router, Context Cartridge, an embedded PocketPy v2.2.1 zero-compile Python 3 scripting runtime via `tensa run`, and a 7-primitive HTTP/SSE Trainer API) — running natively on Apple Silicon (macOS Metal 2/3/4 NAX & iOS Metal 3.1) and NVIDIA GPUs (CUDA SM75–SM90+ Tensor Cores) behind a single `tensa` binary.**
 
-`tensa` boots at **0.00 GiB GPU memory**, loads models on demand with automatic TTL/LRU reclamation back to `0.00 GiB`, serves drop-in OpenAI / Anthropic / Realtime / Decide / Trainer APIs (`http://127.0.0.1:8420`) with an embedded 10-tab React 19 Studio UI, and compiles with `#![forbid(unsafe_code)]` across every model, training, runtime, server, and CLI crate.
+`tensa` boots at **0.00 GiB GPU memory**, enforces live OS/GPU memory guardrails with a cross-process `flock` reservation ledger, default Unix-socket singleton daemon & zero-copy `mmap` weight sharing (preventing unified-memory hard reboots and CUDA OOM), loads models on demand with automatic TTL/LRU/pressure reclamation back to `0.00 GiB`, serves drop-in OpenAI / Anthropic / Realtime / Decide / Trainer APIs (`http://127.0.0.1:8420`) with an embedded 10-tab React 19 Studio UI, and compiles with `#![forbid(unsafe_code)]` across every model, training, runtime, server, and CLI crate.
 
 ---
 
@@ -88,6 +88,26 @@ tensa run --emit-stubs tensa.pyi
 # Use in-process sandboxed Python reward verifiers directly inside GRPO (no subprocess fork overhead)
 tensa train grpo --model qwen3-1.7b --data prompts.jsonl --out ./peft_grpo --reward py:./reward.py
 ```
+
+---
+
+## Ecosystem & Community Extensions
+
+`tensa` exposes stable, zero-fork Rust extension contracts (`PrefillAccelerator` / `PrefillAcceleratorFactory`, `TensaHost`, `ModelAdapter`, and `StudioPanelDescriptor`) so hardware accelerators, custom model backends, and Studio panels can be built and shipped independently out-of-tree.
+
+| Extension | Maintainer | Target Hardware / Use Case | Highlights |
+| :--- | :--- | :--- | :--- |
+| [**`tensa-ane`**](https://github.com/hubertshelley/tensa-ane) | [@hubertshelley](https://github.com/hubertshelley) (Hubert Shelley) | **Pre-M5 Apple Silicon Macs (M1 / M2 / M3 / M4)** · `Qwen4-35B-A3B` long-prompt prefill & concurrent serving | Direct ANE (`_ANEInMemoryModel`) + zero-copy `IOSurface` ↔ `MTLBuffer` prefill (**`~1,030–1,141 tok/s`** at 4K, **`2.15×`** native Metal, **`~984 tok/s`** at 8K on M2 Max, `cos = 0.998`), dual-lane ANE∥GPU scheduler, Lightning MTP `K=3`, and live `/studio/ext/ane` Studio panel |
+
+> [!TIP]
+> **On an M1–M4 Mac and want extreme `Qwen4-35B-A3B` prefill performance?**
+> While M5+ Apple Silicon unlocks native Metal 4 NAX tensor acceleration in upstream `tensa`, earlier M-series Macs without NAX can use [**`tensa-ane`**](https://github.com/hubertshelley/tensa-ane) to offload `S=1024` prefill super-windows directly onto the Apple Neural Engine while keeping GPU lanes free for low-latency short prompts and streaming decodes.
+
+### Spotlight: `tensa-ane` by [@hubertshelley](https://github.com/hubertshelley)
+
+Special thanks to **Hubert Shelley ([@hubertshelley](https://github.com/hubertshelley))** for pioneering the zero-copy `IOSurface` Direct ANE + Metal prefill architecture ([#249](https://github.com/tyrchen/tensa/pull/249)), helping shape `tensa`'s pluggable `PrefillAccelerator` and `TensaHost` extension contracts ([#252](https://github.com/tyrchen/tensa/pull/252), [#260](https://github.com/tyrchen/tensa/pull/260)), and maintaining [`tensa-ane`](https://github.com/hubertshelley/tensa-ane) cleanly out-of-tree against unmodified upstream `tensa`. Because `tensa-ane` directly targets private `AppleNeuralEngine.framework` SPIs, keeping it as an independent community plugin lets pre-M5 Mac users opt into maximum ANE throughput while upstream `tensa` stays 100% public-API and `#![forbid(unsafe_code)]`.
+
+*Building a hardware plugin, custom `ModelAdapter`, or Studio extension on top of `tensa`? Open a PR to add it to this table.*
 
 ---
 

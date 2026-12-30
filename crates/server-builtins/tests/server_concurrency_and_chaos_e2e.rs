@@ -2672,7 +2672,7 @@ async fn test_backpressure_oversized_multipart_audio_upload_413() {
         "/v1/audio/transcribe/dual",
         "/v1/audio/align",
     ] {
-        let (s, _, resp_body) = send_req(
+        let (s, _, resp_bytes) = send_req(
             &bounded,
             Method::POST,
             path,
@@ -2683,6 +2683,7 @@ async fn test_backpressure_oversized_multipart_audio_upload_413() {
             Some(body.as_bytes().to_vec()),
         )
         .await;
+        let resp_body = String::from_utf8_lossy(&resp_bytes);
         assert_eq!(
             s,
             StatusCode::PAYLOAD_TOO_LARGE,

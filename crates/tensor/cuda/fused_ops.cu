@@ -1043,6 +1043,32 @@ TENSA_KERNEL prim_rope_interleaved_bshd_f32(
     y[x_off + 1u] = fmaf(x0, sv, x1 * c);
 }
 
+TENSA_KERNEL prim_rope_half_split_bshd_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* cos_tbl,
+    const float* sin_tbl,
+    float* y,
+    const RopeBshdParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    const ulong total_pairs = static_cast<ulong>(p.batch) * p.seq * p.heads * p.half_dim;
+    if (static_cast<ulong>(gid) >= total_pairs) return;
+    const uint k = gid % p.half_dim;
+    const uint t = gid / p.half_dim;
+    const uint s = (t / p.heads) % p.seq;
+    const ulong cs_off = static_cast<ulong>(s) * p.half_dim + k;
+    const float c = __ldg(cos_tbl + cs_off);
+    const float sv = __ldg(sin_tbl + cs_off) * p.sin_sign;
+    const ulong head_base = static_cast<ulong>(t) * (static_cast<ulong>(p.half_dim) << 1);
+    const ulong off0 = head_base + k;
+    const ulong off1 = off0 + p.half_dim;
+    const float x0 = __ldg(x + off0);
+    const float x1 = __ldg(x + off1);
+    y[off0] = fmaf(-x1, sv, x0 * c);
+    y[off1] = fmaf(x0, sv, x1 * c);
+}
+
 TENSA_KERNEL prim_grouped_conv1d_f32(
     TENSA_GRID_PARAM,
     const float* x,

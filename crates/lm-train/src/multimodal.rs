@@ -7,15 +7,13 @@
 //! multimodal model with zero domain-specific hardcoding.
 #![forbid(unsafe_code)]
 
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use serde::{Deserialize, Serialize};
-use tensa_autograd::{
-    Conv2dConfig, Variable, conv2d, dora_linear, fake_quantize_group_ste, layer_norm,
-};
+use tensa_autograd::{Conv2dConfig, FusedGroupQatSteFn, Variable, conv2d, dora_linear, layer_norm};
 use tensa_core::DType;
 use tensa_nn::Parameter;
-use tensa_ops::{QatScheme, TrainBackend};
+use tensa_ops::{QatScheme, SharedQatOps, TrainBackend};
 use tensa_tensor::{Device, PrimBackend, Tensor};
 
 use crate::{
@@ -142,6 +140,7 @@ pub struct PolicyLinear<B: PrimBackend> {
     lora_scale: f32,
     qat_bits: u32,
     qat_group_size: u32,
+    qat_ops: Option<Arc<SharedQatOps<B>>>,
 }
 
 impl<B: PrimBackend + TrainBackend> PolicyLinear<B> {
@@ -212,6 +211,12 @@ impl<B: PrimBackend + TrainBackend> PolicyLinear<B> {
             }
         };
 
+        let qat_ops = if matches!(policy, SubmodulePolicy::Qat) {
+            Some(Arc::new(dev.backend().load_qat_ops()?))
+        } else {
+            None
+        };
+
         Ok(Self {
             name,
             policy,
@@ -223,6 +228,7 @@ impl<B: PrimBackend + TrainBackend> PolicyLinear<B> {
             lora_scale: alpha / (rank.max(1) as f32),
             qat_bits,
             qat_group_size,
+            qat_ops,
         })
     }
 
@@ -244,7 +250,11 @@ impl<B: PrimBackend + TrainBackend> PolicyLinear<B> {
                 x.linear(&w, b.as_ref()).map_err(map_ag)
             }
             SubmodulePolicy::Qat => {
-                let w_eff = fake_quantize_group_ste(
+                let qat_ops = self.qat_ops.as_ref().ok_or_else(|| {
+                    LmTrainError::Config("PolicyLinear QAT ops not initialized".to_owned())
+                })?;
+                let w_eff = FusedGroupQatSteFn::apply(
+                    Arc::clone(qat_ops),
                     &w,
                     self.qat_bits,
                     self.qat_group_size,

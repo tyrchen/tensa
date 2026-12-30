@@ -2530,9 +2530,10 @@ fn run_gpu_thread(
             let was_short_prefill = active_sessions[idx].session.is_short_prefill();
             let has_other_sessions = active_sessions.len() > 1 || !pending_gens.is_empty();
             let mut active = active_sessions.remove(idx);
+            let solo_budget = model.prefill_accelerator_solo_window_chunks();
             active
                 .session
-                .set_prefill_window_budget(if has_other_sessions { 1 } else { 4 });
+                .set_prefill_window_budget(if has_other_sessions { 1 } else { solo_budget });
             let outcome = step_solo_session(
                 &model,
                 &mut active,

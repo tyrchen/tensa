@@ -355,7 +355,8 @@ impl<B: Backend> QueuedPrim<B> {
                 on_read(id(mod_all));
                 on_write(id(y));
             }
-            Self::RopeInterleavedBshd { x, cos, sin, y, .. } => {
+            Self::RopeInterleavedBshd { x, cos, sin, y, .. }
+            | Self::RopeHalfSplitBshd { x, cos, sin, y, .. } => {
                 on_read(id(x));
                 on_read(id(cos));
                 on_read(id(sin));
@@ -400,6 +401,25 @@ impl<B: Backend> QueuedPrim<B> {
                 on_read(id(x));
                 on_read(id(mod_all));
                 on_write(id(out));
+            }
+            Self::AffineScan1dFwd { a, u, s, .. } => {
+                on_read(id(a));
+                on_read(id(u));
+                on_write(id(s));
+            }
+            Self::AffineScan1dBwd {
+                a,
+                s,
+                grad_s,
+                grad_a,
+                grad_u,
+                ..
+            } => {
+                on_read(id(a));
+                on_read(id(s));
+                on_read(id(grad_s));
+                on_write(id(grad_a));
+                on_write(id(grad_u));
             }
             Self::Ext(ext_op) => ext_op.visit_hazards(on_read, on_write),
         }
@@ -599,7 +619,8 @@ impl<B: Backend> QueuedPrim<B> {
             } => hit(q) + hit(k) + hit(v) + hit(d_o) + hit(lse) + hit(delta) + hit(dk) + hit(dv),
             Self::SoftmaxBwd { dp, probs, ds, .. } => hit(dp) + hit(probs) + hit(ds),
             Self::AdaLnModFwd { x, mod_all, y, .. } => hit(x) + hit(mod_all) + hit(y),
-            Self::RopeInterleavedBshd { x, cos, sin, y, .. } => {
+            Self::RopeInterleavedBshd { x, cos, sin, y, .. }
+            | Self::RopeHalfSplitBshd { x, cos, sin, y, .. } => {
                 hit(x) + hit(cos) + hit(sin) + hit(y)
             }
             Self::GroupedConv1d { x, w, bias, y, .. }
@@ -625,6 +646,15 @@ impl<B: Backend> QueuedPrim<B> {
                 out,
                 ..
             } => hit(res) + hit(x) + hit(mod_all) + hit(out),
+            Self::AffineScan1dFwd { a, u, s, .. } => hit(a) + hit(u) + hit(s),
+            Self::AffineScan1dBwd {
+                a,
+                s,
+                grad_s,
+                grad_a,
+                grad_u,
+                ..
+            } => hit(a) + hit(s) + hit(grad_s) + hit(grad_a) + hit(grad_u),
             Self::Ext(ext_op) => ext_op.count_storage_refs(target_id),
         }
     }

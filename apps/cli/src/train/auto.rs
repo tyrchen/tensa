@@ -128,6 +128,8 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
         return super::dispatch::run_train_distill_cli(super::dispatch::TrainDistillArgs {
             model: chosen_model,
             teacher: args.teacher,
+            teacher_quant: None,
+            teacher_group_size: None,
             teacher_cache: args.teacher_cache,
             data: data_path,
             out: args.out,
