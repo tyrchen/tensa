@@ -91,6 +91,26 @@ tensa train grpo --model qwen3-1.7b --data prompts.jsonl --out ./peft_grpo --rew
 
 ---
 
+## 社区生态与扩展插件
+
+`tensa` 提供稳定的零 Fork Rust 扩展契约（`PrefillAccelerator` / `PrefillAcceleratorFactory`、`TensaHost`、`ModelAdapter` 与 `StudioPanelDescriptor`），支持社区在仓库外独立开发并发布硬件加速器、自定义模型后端与 Studio 监控面板。
+
+| 扩展项目 | 维护者 | 适用硬件 / 场景 | 核心亮点 |
+| :--- | :--- | :--- | :--- |
+| [**`tensa-ane`**](https://github.com/hubertshelley/tensa-ane) | [@hubertshelley](https://github.com/hubertshelley)（Hubert Shelley） | **M5 之前的旧款 Apple Silicon Mac（M1 / M2 / M3 / M4）** · `Qwen4-35B-A3B` 长上下文预填充与并发服务 | 直连 ANE（`_ANEInMemoryModel`）+ 零拷贝 `IOSurface` ↔ `MTLBuffer` 预填充（M2 Max 实测 4K **`~1,030–1,141 tok/s`**，达原生 Metal 的 **`2.15×`**；8K **`~984 tok/s`**，`cos = 0.998`），双通道 ANE∥GPU 并发调度、兼容 Lightning MTP `K=3` 与实时 `/studio/ext/ane` Studio 面板 |
+
+> [!TIP]
+> **M1–M4 旧款 Mac 用户想要压榨 `Qwen4-35B-A3B` 的极致预填充性能？**
+> M5 及更新机型可在上游 `tensa` 中直接享受原生 Metal 4 NAX 矩阵加速；对于没有 NAX 硬件单元的 M1–M4 机型，强烈推荐试试社区插件 [**`tensa-ane`**](https://github.com/hubertshelley/tensa-ane)——它将 `S=1024` 长提示词预填充直接卸载到 Apple Neural Engine，同时把 GPU 通道留给低延迟短请求与流式解码，在旧款 Mac 上也能跑出接近硬件极限的吞吐。
+
+### 社区贡献致谢：`tensa-ane`（[@hubertshelley](https://github.com/hubertshelley)）
+
+特别感谢 **Hubert Shelley（[@hubertshelley](https://github.com/hubertshelley)）** 率先探索了零拷贝 `IOSurface` 直连 ANE + Metal 协同预填充架构（[#249](https://github.com/tyrchen/tensa/pull/249)），直接推动了上游 `tensa` 落地可插拔的 `PrefillAccelerator` 与 `TensaHost` 扩展体系（[#252](https://github.com/tyrchen/tensa/pull/252)、[#260](https://github.com/tyrchen/tensa/pull/260)），并基于未修改的上游 `tensa` 独立维护了 [`tensa-ane`](https://github.com/hubertshelley/tensa-ane)。由于直连 ANE 依赖苹果私有框架 `AppleNeuralEngine.framework` SPI，将其作为独立社区插件维护既保证了上游 `tensa` 100% 仅依赖公开 API 与 `#![forbid(unsafe_code)]`，又让旧款 Mac 用户可以按需解锁极致性能。
+
+*如果你也基于 `tensa` 构建了硬件加速插件、自定义 `ModelAdapter` 或 Studio 扩展面板，欢迎提 PR 加入此列表。*
+
+---
+
 ## 详细文档
 
 | 主题 | Markdown 文档 | 在线文档 |
