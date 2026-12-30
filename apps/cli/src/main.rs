@@ -289,6 +289,16 @@ struct ServeMediaArgs {
     /// Model ID exposed for explicit `--wan-model-dir`.
     #[arg(long, default_value = "wan-2.2-fp8")]
     wan_model_id: String,
+    /// Optional MovieRoll local checkpoint directory (auto-detects `MOVIEROLL_MODELS_DIR` and
+    /// cached `yunyangge/MovieRoll`).
+    #[arg(long, env = "MOVIEROLL_MODELS_DIR")]
+    movieroll_model_dir: Option<PathBuf>,
+    /// Model ID exposed for explicit `--movieroll-model-dir`.
+    #[arg(long, default_value = "movieroll-t2v-int8")]
+    movieroll_model_id: String,
+    /// Optional shared root holding MovieRoll's `vae/` and `text_encoder/` artifacts.
+    #[arg(long, env = "MOVIEROLL_SHARED_ROOT")]
+    movieroll_shared_root: Option<PathBuf>,
     /// Optional FLUX.1-schnell local checkpoint directory (auto-detects `FLUX_MODELS_DIR`).
     #[arg(long, env = "FLUX_MODELS_DIR")]
     image_model_dir: Option<PathBuf>,
@@ -534,12 +544,23 @@ struct VideoArgs {
     /// Output pixel height (Wan 2.2: multiple of 16 for A14B or 32 for 5B).
     #[arg(long)]
     height: Option<usize>,
-    /// Number of pixel video frames (`8*k+1` for LTX-2.5; `4*k+1` for Wan 2.2).
+    /// Number of pixel video frames (`8*k+1` for LTX-2.5; `4*k+1` for Wan 2.2; `16*k+1` for
+    /// MovieRoll).
     #[arg(long, default_value_t = 49)]
     frames: usize,
-    /// Output frame rate in Hz.
-    #[arg(long, default_value_t = 24.0)]
-    fps: f32,
+    /// Output frame rate in Hz (defaults to model native: 24 for LTX/Wan 5B, 16 for MovieRoll/Wan
+    /// A14B).
+    #[arg(long)]
+    fps: Option<f32>,
+    /// Optional repeatable multi-event prompts for MovieRoll long-form scene transitions.
+    #[arg(long = "event")]
+    events: Vec<String>,
+    /// Enable live incremental fragmented MP4 streaming during MovieRoll rollout.
+    #[arg(long)]
+    stream_playback: bool,
+    /// Optional override for MovieRoll clean-history context noise sigma (`[0.0, 1.0)`).
+    #[arg(long)]
+    context_noise: Option<f32>,
     /// Denoising steps for Wan 2.2 (`4..=100`, default `8` for FP8 LoRA / `20` for 5B).
     #[arg(long)]
     steps: Option<usize>,
@@ -570,7 +591,8 @@ struct VideoArgs {
     /// Keyframe conditioning strength in `(0.0, 1.0]` (default `0.95`).
     #[arg(long)]
     conditioning_strength: Option<f32>,
-    /// Model ID override (`wan-2.2-fp8`, `wan-2.2-5b`, `ltx-2.5`).
+    /// Model ID override (`movieroll-t2v-int8`, `movieroll-i2v-int8`, `wan-2.2-fp8`,
+    /// `wan-2.2-5b`, `ltx-2.5`).
     #[arg(long, short)]
     model: Option<String>,
     /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
@@ -1282,6 +1304,9 @@ async fn main() -> Result<()> {
                 height,
                 frames,
                 fps,
+                events,
+                stream_playback,
+                context_noise,
                 steps,
                 guidance_scale,
                 negative_prompt,
@@ -1302,6 +1327,9 @@ async fn main() -> Result<()> {
                 quality,
                 frames,
                 fps,
+                events,
+                stream_playback,
+                context_noise,
                 seed,
                 no_audio,
                 image,

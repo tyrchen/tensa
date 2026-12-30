@@ -102,14 +102,17 @@ pub const WAN_22_5B_REQUIRED_FILES: &[&str] = &[
     "split_files/vae/wan2.2_vae.safetensors",
 ];
 
+/// Hugging Face repository hosting MovieRoll checkpoints (`yunyangge/MovieRoll`).
+pub const MOVIEROLL_HF_REPO: &str = "yunyangge/MovieRoll";
+
 /// Exact file set required from `yunyangge/MovieRoll` for distilled T2V INT8 + AdaLN-128 (~6.1 GB).
-const MOVIEROLL_T2V_INT8_REQUIRED_FILES: &[&str] = &[
+pub const MOVIEROLL_T2V_INT8_REQUIRED_FILES: &[&str] = &[
     "distilled/t2v-int8/config.json",
     "distilled/t2v-int8/model.safetensors",
 ];
 
 /// Exact file set required from `yunyangge/MovieRoll` for distilled I2V INT8 + AdaLN-128 (~6.1 GB).
-const MOVIEROLL_I2V_INT8_REQUIRED_FILES: &[&str] = &[
+pub const MOVIEROLL_I2V_INT8_REQUIRED_FILES: &[&str] = &[
     "distilled/i2v-int8/config.json",
     "distilled/i2v-int8/model.safetensors",
 ];

@@ -131,6 +131,8 @@ pub struct LoadedMovieRoll {
     pipeline: Option<Arc<MovieRollPipeline>>,
     backend: Arc<tensa::DefaultBackend>,
     model_id: String,
+    device_name: String,
+    metal4_nax: bool,
     memory_bytes: u64,
     resident_weight_bytes: u64,
     capabilities: Vec<ModelCapability>,
@@ -244,6 +246,8 @@ impl LoadedMovieRoll {
         let delta_bytes = allocated_after.saturating_sub(allocated_before);
         let memory_bytes = delta_bytes.max(dit_vram).max(estimated_floor_bytes);
 
+        let device_name = gpu.device_name();
+        let metal4_nax = gpu.supports_metal4_nax();
         let mut runtime_metadata = std::collections::BTreeMap::new();
         runtime_metadata.insert("sampling_mode".to_owned(), format!("{sampling_mode:?}"));
         runtime_metadata.insert("quant_format".to_owned(), format!("{quant_format:?}"));
@@ -255,7 +259,8 @@ impl LoadedMovieRoll {
             "stage_text_encoder_release".to_owned(),
             vram_plan.stage_text_encoder_release.to_string(),
         );
-        runtime_metadata.insert("device".to_owned(), gpu.device_name());
+        runtime_metadata.insert("device".to_owned(), device_name.clone());
+        runtime_metadata.insert("metal4_nax".to_owned(), metal4_nax.to_string());
 
         tracing::info!(
             model_id = %model_id,
@@ -263,6 +268,7 @@ impl LoadedMovieRoll {
             quant_format = ?quant_format,
             resident_blocks = vram_plan.resident_blocks,
             stage_text_encoder_release = vram_plan.stage_text_encoder_release,
+            metal4_nax = metal4_nax,
             memory_mib = memory_bytes / (1024 * 1024),
             "loaded MovieRoll GPU pipeline"
         );
@@ -271,6 +277,8 @@ impl LoadedMovieRoll {
             pipeline: Some(pipeline),
             backend,
             model_id,
+            device_name,
+            metal4_nax,
             memory_bytes,
             resident_weight_bytes: delta_bytes.max(dit_vram),
             capabilities: vec![ModelCapability::Video],
@@ -296,6 +304,24 @@ impl LoadedMovieRoll {
     #[must_use]
     pub fn pipeline(&self) -> Option<Arc<MovieRollPipeline>> {
         self.pipeline.as_ref().map(Arc::clone)
+    }
+
+    /// Clones the shared GPU backend handle for live progress memory reporting.
+    #[must_use]
+    pub fn shared_backend(&self) -> Arc<tensa::DefaultBackend> {
+        Arc::clone(&self.backend)
+    }
+
+    /// Human-readable GPU device name.
+    #[must_use]
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    /// Whether Metal 4 NAX tensor-op acceleration is active.
+    #[must_use]
+    pub const fn metal4_nax(&self) -> bool {
+        self.metal4_nax
     }
 }
 
@@ -443,20 +469,14 @@ pub(crate) fn handle_create_movieroll_video_job(
     };
     let width = req.width.unwrap_or(864);
     let height = req.height.unwrap_or(480);
+    let fps = req.frame_rate.unwrap_or(16.0);
     let stream_playback = req.stream_playback.unwrap_or(false);
+    let has_first_frame = anchor_image.is_some();
 
-    let mr_req = MovieRollRequest::new(
-        events,
-        task,
-        width,
-        height,
-        req.num_frames,
-        req.frame_rate,
-        req.seed,
-    )
-    .with_context_noise_override(req.context_noise)
-    .with_negative_prompt(req.negative_prompt)
-    .with_stream_playback(stream_playback);
+    let mr_req = MovieRollRequest::new(events, task, width, height, req.num_frames, fps, req.seed)
+        .with_context_noise_override(req.context_noise)
+        .with_negative_prompt(req.negative_prompt)
+        .with_stream_playback(stream_playback);
     // Perform model-agnostic resolution/frame sanity checks up front (leaving sampling_mode and
     // chunk_size constraints to the loaded model's exact config).
     if width == 0
@@ -538,6 +558,9 @@ pub(crate) fn handle_create_movieroll_video_job(
             return;
         };
         let memory_snapshot = loaded.memory_snapshot();
+        let progress_backend = loaded.shared_backend();
+        let device_name = loaded.device_name().to_owned();
+        let metal4_nax = loaded.metal4_nax();
 
         let tmp_dir = match tempfile::Builder::new()
             .prefix("tensa-movieroll-")
@@ -608,20 +631,26 @@ pub(crate) fn handle_create_movieroll_video_job(
                 },
                 |ev| {
                     let frac = ev.fraction.clamp(0.03, 0.99);
+                    let msg = format!(
+                        "MovieRoll rolling round {}/{} ({} frames)",
+                        ev.round, ev.total_rounds, ev.frames_emitted
+                    );
+                    let gpu_mib =
+                        (progress_backend.current_allocated_bytes() as f64) / (1024.0 * 1024.0);
                     let _ = jobs_handle.update_progress_with_meta(
                         &progress_job_id,
                         JobState::Running,
                         frac,
-                        format!(
-                            "MovieRoll rolling round {}/{} ({} frames)",
-                            ev.round, ev.total_rounds, ev.frames_emitted
-                        ),
+                        msg.clone(),
                         Some(serde_json::json!({
                             "stageKey": ev.stage,
+                            "message": msg,
+                            "modelFamily": "movieroll",
                             "round": ev.round,
                             "totalRounds": ev.total_rounds,
                             "framesEmitted": ev.frames_emitted,
                             "progressPct": frac * 100.0,
+                            "gpuAllocatedMib": gpu_mib,
                             "elapsedSecs": started.elapsed().as_secs_f32(),
                             "streamUrl": stream_url_for_meta,
                         })),
@@ -653,10 +682,13 @@ pub(crate) fn handle_create_movieroll_video_job(
                 }
                 match tokio::fs::read(&out_mp4).await {
                     Ok(mp4_bytes) => {
+                        let event_prompts: Vec<&str> =
+                            mr_req.events.iter().map(|e| e.prompt.as_str()).collect();
                         let video_meta = serde_json::json!({
                             "modelFamily": "movieroll",
                             "samplingMode": format!("{:?}", stats.sampling_mode),
                             "prompt": display_prompt,
+                            "events": event_prompts,
                             "eventsCount": mr_req.events.len(),
                             "width": mr_req.width,
                             "height": mr_req.height,
@@ -666,10 +698,13 @@ pub(crate) fn handle_create_movieroll_video_job(
                             "promptCacheHits": stats.prompt_cache_hits,
                             "frameRate": mr_req.fps,
                             "seed": mr_req.seed,
+                            "hasFirstFrame": has_first_frame,
                             "streamPlayback": mr_req.stream_playback,
                             "generationSecs": (stats.total_ms as f64) / 1000.0,
                             "textEncodeMs": stats.text_encode_ms,
                             "rolloutMs": stats.rollout_ms,
+                            "deviceName": device_name,
+                            "metal4Nax": metal4_nax,
                         });
                         match bg_state
                             .artifacts

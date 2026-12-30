@@ -240,6 +240,7 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
             models.push(spec);
         }
         models.extend(resolve_wan(args));
+        models.extend(resolve_movieroll(args));
     }
     #[cfg(feature = "image")]
     if let Some(spec) = resolve_explicit_or_discovered(
@@ -647,6 +648,71 @@ fn resolve_wan(args: &ServeArgs) -> Vec<ModelSpec> {
         registered.push(
             ModelSpec::from(resolve("wan-2.2-5b", hf_dir, host::WanVariant::Ti2v5b))
                 .auto_discovered(),
+        );
+    }
+
+    registered
+}
+
+#[cfg(feature = "video")]
+fn resolve_movieroll(args: &ServeArgs) -> Vec<ModelSpec> {
+    let shared_root = args.media.movieroll_shared_root.clone().or_else(|| {
+        std::env::var_os("MOVIEROLL_SHARED_ROOT")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    let build_spec = |id: &str, dir: PathBuf| {
+        let mut spec = host::MovieRoll::new(id, dir);
+        if let Some(ref root) = shared_root {
+            spec = spec.shared_root(root);
+        }
+        spec
+    };
+
+    let mut registered: Vec<ModelSpec> = Vec::new();
+
+    // 1. Explicit `--movieroll-model-dir` or `MOVIEROLL_MODELS_DIR` override.
+    if let Some(dir) = args.media.movieroll_model_dir.clone().or_else(|| {
+        std::env::var_os("MOVIEROLL_MODELS_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }) {
+        registered.push(build_spec(&args.media.movieroll_model_id, dir).into());
+    }
+
+    // 2. Auto-discover cached `movieroll-t2v-int8` from Hugging Face Hub cache.
+    if !registered
+        .iter()
+        .any(|spec| spec.id() == Some("movieroll-t2v-int8"))
+        && let Some(hf_dir) = crate::hub::find_cached_hf_snapshot_with_files(
+            crate::hub::MOVIEROLL_HF_REPO,
+            crate::hub::MOVIEROLL_T2V_INT8_REQUIRED_FILES,
+        )
+    {
+        registered.push(
+            ModelSpec::from(build_spec(
+                "movieroll-t2v-int8",
+                hf_dir.join("distilled/t2v-int8"),
+            ))
+            .auto_discovered(),
+        );
+    }
+
+    // 3. Auto-discover cached `movieroll-i2v-int8` from Hugging Face Hub cache.
+    if !registered
+        .iter()
+        .any(|spec| spec.id() == Some("movieroll-i2v-int8"))
+        && let Some(hf_dir) = crate::hub::find_cached_hf_snapshot_with_files(
+            crate::hub::MOVIEROLL_HF_REPO,
+            crate::hub::MOVIEROLL_I2V_INT8_REQUIRED_FILES,
+        )
+    {
+        registered.push(
+            ModelSpec::from(build_spec(
+                "movieroll-i2v-int8",
+                hf_dir.join("distilled/i2v-int8"),
+            ))
+            .auto_discovered(),
         );
     }
 

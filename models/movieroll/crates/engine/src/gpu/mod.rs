@@ -254,6 +254,19 @@ impl MovieRollGpu {
         self.rt.shared_context().device_name().to_owned()
     }
 
+    /// Returns `true` when Apple Silicon Metal 4 NAX tensor-op kernels are active.
+    #[must_use]
+    pub const fn supports_metal4_nax(&self) -> bool {
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        {
+            self.ops.supports_nax()
+        }
+        #[cfg(feature = "cuda")]
+        {
+            false
+        }
+    }
+
     /// Live device memory allocated by this process in bytes.
     #[must_use]
     pub fn current_allocated_bytes(&self) -> usize {

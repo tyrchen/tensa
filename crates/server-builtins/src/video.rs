@@ -361,9 +361,10 @@ pub(crate) struct VideoGenerationApiRequest {
     /// MovieRoll).
     #[serde(default = "default_frames", alias = "num_frames")]
     pub(crate) num_frames: usize,
-    /// Output frame rate in Hz (default `24.0`).
-    #[serde(default = "default_fps", alias = "frame_rate")]
-    pub(crate) frame_rate: f32,
+    /// Output frame rate in Hz (defaults to `24.0` for LTX / Wan 5B, `16.0` for MovieRoll / Wan
+    /// A14B).
+    #[serde(default, alias = "frame_rate")]
+    pub(crate) frame_rate: Option<f32>,
     /// Random seed (default `10`).
     #[serde(default = "default_seed")]
     pub(crate) seed: u64,
@@ -446,10 +447,6 @@ const fn default_frames() -> usize {
     49
 }
 
-const fn default_fps() -> f32 {
-    24.0
-}
-
 const fn default_seed() -> u64 {
     10
 }
@@ -467,9 +464,9 @@ fn resolve_video_model_id(
         requested,
         ModelCapability::Video,
         "video_model_unavailable",
-        "no video model is registered on this tensa daemon; run `tensa pull wan-2.2-fp8`, `tensa \
-         pull wan-2.2-5b`, `tensa pull ltx`, or `tensa pull movieroll-t2v-int8`, or pass \
-         `--wan-model-dir` / `--video-model-dir`",
+        "no video model is registered on this tensa daemon; run `tensa pull movieroll-t2v-int8`, \
+         `tensa pull wan-2.2-fp8`, `tensa pull wan-2.2-5b`, or `tensa pull ltx`, or pass \
+         `--movieroll-model-dir` / `--wan-model-dir` / `--video-model-dir`",
     )
 }
 
@@ -493,7 +490,9 @@ async fn handle_create_video_job(
     Json(req): Json<VideoGenerationApiRequest>,
 ) -> Response {
     let prompt = req.prompt.trim().to_owned();
-    if !(1.0..=60.0).contains(&req.frame_rate) {
+    if let Some(fps) = req.frame_rate
+        && !(1.0..=60.0).contains(&fps)
+    {
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_frame_rate",
@@ -540,7 +539,12 @@ async fn handle_create_video_job(
         "cinema" | "high" => QualityPreset::Cinema,
         _ => QualityPreset::Balanced,
     };
-    let mut gen_cfg = preset.to_config(req.seed, req.num_frames, req.frame_rate, req.enable_audio);
+    let mut gen_cfg = preset.to_config(
+        req.seed,
+        req.num_frames,
+        req.frame_rate.unwrap_or(24.0),
+        req.enable_audio,
+    );
     if let Some(w) = req.stage1_width {
         if !(128..=1024).contains(&w) || !w.is_multiple_of(64) {
             return api_error(
@@ -856,7 +860,7 @@ fn handle_create_wan_video_job(
         width,
         height,
         num_frames: req.num_frames,
-        frame_rate: req.frame_rate,
+        frame_rate: req.frame_rate.unwrap_or(if is_5b { 24.0 } else { 16.0 }),
         steps,
         guidance_scale,
         guidance_scale_low: None,
