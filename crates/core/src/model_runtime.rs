@@ -852,6 +852,37 @@ impl<B: Backend> ScopedBatch<B> {
             .try_encode_gemm(av, bv, bias_v, cv, desc)
     }
 
+    /// Attempts to encode a hardware-accelerated FP8 Tensor Core GEMM (`cuBLASLt` on SM89+ CUDA)
+    /// directly into this command batch, returning `Ok(true)` if handled or `Ok(false)` when
+    /// callers should fall back to other GEMM paths.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] on invalid buffer extents or backend failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_encode_fp8_gemm(
+        &self,
+        a: BufferSlice<'_, B>,
+        b: BufferSlice<'_, B>,
+        a_scale: BufferSlice<'_, B>,
+        b_scale: BufferSlice<'_, B>,
+        bias: Option<BufferSlice<'_, B>>,
+        c: BufferSlice<'_, B>,
+        desc: crate::GemmDescriptor,
+    ) -> Result<bool> {
+        let av = a.buffer.inner().slice(a.offset, a.len)?;
+        let bv = b.buffer.inner().slice(b.offset, b.len)?;
+        let asv = a_scale.buffer.inner().slice(a_scale.offset, a_scale.len)?;
+        let bsv = b_scale.buffer.inner().slice(b_scale.offset, b_scale.len)?;
+        let bias_v = match bias {
+            Some(s) => Some(s.buffer.inner().slice(s.offset, s.len)?),
+            None => None,
+        };
+        let cv = c.buffer.inner().slice(c.offset, c.len)?;
+        self.inner
+            .borrow_mut()
+            .try_encode_fp8_gemm(av, bv, asv, bsv, bias_v, cv, desc)
+    }
+
     /// Ends encoding and commits the command batch asynchronously without blocking the host CPU.
     #[must_use]
     pub fn commit_async(self) -> ScopedInflightBatch<B> {

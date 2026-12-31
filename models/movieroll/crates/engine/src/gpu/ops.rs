@@ -966,6 +966,141 @@ impl MovieRollGpu {
         Ok(true)
     }
 
+    /// Fallback rowwise FP8 E4M3 -> BF16 weight dequantization on CUDA (when cuBLASLt is off).
+    #[cfg(feature = "cuda")]
+    pub fn dequant_fp8_rowwise_bf16(
+        &self,
+        batch: &ScopedBatch,
+        w_fp8: BufferSlice<'_>,
+        scales_f32: BufferSlice<'_>,
+        out_bf16: BufferSlice<'_>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        let total = rows * cols;
+        if total == 0 {
+            return Ok(());
+        }
+        let r_u = u32::try_from(rows)
+            .map_err(|_| MovieRollError::Invariant("rows overflows u32".to_owned()))?;
+        let c_u = u32::try_from(cols)
+            .map_err(|_| MovieRollError::Invariant("cols overflows u32".to_owned()))?;
+        batch.set_pipeline(&self.dequant_fp8_rowwise_bf16);
+        batch.set_slice(0, w_fp8);
+        batch.set_slice(1, scales_f32);
+        batch.set_slice(2, out_bf16);
+        batch.set_bytes(3, &r_u);
+        batch.set_bytes(4, &c_u);
+        batch.dispatch_threadgroups((total.div_ceil(256), 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn can_run_fp8_w8a8(&self, m: usize, k: usize, n: usize) -> bool {
+        let m_pad = m.next_multiple_of(16);
+        self.supports_cuda_fp8_tensor_cores()
+            && self.rt.shared_context().cublaslt_enabled()
+            && m > 0
+            && k >= 16
+            && n >= 16
+            && k.is_multiple_of(16)
+            && n.is_multiple_of(16)
+            && (m_pad as u64)
+                .saturating_mul(n as u64)
+                .saturating_mul(k as u64)
+                >= 32_768
+    }
+
+    /// Executes SM89+/SM120 native rowwise FP8 E4M3 W8A8 GEMM (`cuBLASLt` `FAST_ACCUM=1`,
+    /// `BF16` intermediate accumulator) + vectorized rowwise dequant/bias epilogue
+    /// (`clade:DES-592`).
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_linear_fp8_w8a8_cuda(
+        &self,
+        batch: &ScopedBatch,
+        x_bf16: BufferSlice<'_>,
+        w_fp8: &SharedBuffer,
+        w_scales_f32: &SharedBuffer,
+        bias_bf16: Option<&SharedBuffer>,
+        y_bf16: BufferSlice<'_>,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<bool> {
+        if !self.can_run_fp8_w8a8(m, k, n)
+            || !x_bf16.offset().is_multiple_of(8)
+            || !y_bf16.offset().is_multiple_of(8)
+        {
+            return Ok(false);
+        }
+        let m_pad = m.next_multiple_of(16);
+        let x_fp8_bytes = m_pad * k;
+        let x_sc_bytes = m * 4;
+        let acc_bytes = m_pad * n * 2;
+        let mut guard = self
+            .int8_w8a8_scratch
+            .lock()
+            .map_err(|_| MovieRollError::Invariant("int8_w8a8_scratch poisoned".to_owned()))?;
+        let scratch =
+            self.ensure_int8_w8a8_scratch(&mut guard, x_fp8_bytes, x_sc_bytes, acc_bytes)?;
+        let x_fp8_s = BufferSlice::whole(&scratch.x_i8).subslice(0, x_fp8_bytes)?;
+        let x_sc_s = BufferSlice::whole(&scratch.x_scales).subslice(0, x_sc_bytes)?;
+        let acc_s = BufferSlice::whole(&scratch.acc_i32).subslice(0, acc_bytes)?;
+
+        let m_u = u32::try_from(m)
+            .map_err(|_| MovieRollError::Invariant("m overflows u32".to_owned()))?;
+        let k4_u = u32::try_from(k / 4)
+            .map_err(|_| MovieRollError::Invariant("k4 overflows u32".to_owned()))?;
+        batch.set_pipeline(&self.quantize_rowwise_fp8);
+        batch.set_slice(0, x_bf16);
+        batch.set_slice(1, x_fp8_s);
+        batch.set_slice(2, x_sc_s);
+        batch.set_bytes(3, &m_u);
+        batch.set_bytes(4, &k4_u);
+        batch.dispatch_threadgroups((m_pad, 1, 1), (256, 1, 1));
+
+        let desc = tensa_core::GemmDescriptor {
+            layout: tensa_core::GemmLayout::Nt,
+            in_dtype: tensa_core::DType::F8E4M3,
+            out_dtype: tensa_core::DType::BF16,
+            m: m_pad,
+            n,
+            k,
+            alpha: 1.0,
+            beta: 0.0,
+        };
+        let one_s = BufferSlice::whole(&self.one_f32).subslice(0, 4)?;
+        if !batch.try_encode_fp8_gemm(
+            x_fp8_s,
+            BufferSlice::whole(w_fp8).subslice(0, n * k)?,
+            one_s,
+            one_s,
+            None,
+            acc_s,
+            desc,
+        )? {
+            return Ok(false);
+        }
+
+        let cols4 = n / 4;
+        let cols4_u = u32::try_from(cols4)
+            .map_err(|_| MovieRollError::Invariant("cols4 overflows u32".to_owned()))?;
+        let has_bias = u32::from(bias_bf16.is_some());
+        let bias_buf = bias_bf16.unwrap_or(&self.dummy_buf);
+        batch.set_pipeline(&self.dequant_bf16_to_bf16_vec4_epilogue);
+        batch.set_slice(0, acc_s);
+        batch.set_slice(1, x_sc_s);
+        batch.set_buffer(2, w_scales_f32, 0);
+        batch.set_buffer(3, bias_buf, 0);
+        batch.set_slice(4, y_bf16);
+        batch.set_bytes(5, &m_u);
+        batch.set_bytes(6, &cols4_u);
+        batch.set_bytes(7, &has_bias);
+        batch.dispatch_threadgroups((cols4.div_ceil(256), m, 1), (256, 1, 1));
+        Ok(true)
+    }
+
     /// Attempts native CUDA SM75+ INT8 Tensor Core W8A8 GEMM (`mr_quantize_rowwise_i8` ->
     /// `cuBLASLt INT8 GEMM -> INT32` -> `mr_dequant_i32_to_bf16_vec4_epilogue`).
     #[cfg(feature = "cuda")]
@@ -1142,19 +1277,24 @@ impl MovieRollGpu {
         eps: f32,
         mod_stride: usize,
     ) -> Result<bool> {
-        let crate::gpu::GpuWeightStorage::Int8Rowwise {
-            weight_i8,
-            scales_f32,
-        } = &qkv_lin.storage
-        else {
-            return Ok(false);
+        let (weight_buf, scales_f32, is_fp8) = match &qkv_lin.storage {
+            crate::gpu::GpuWeightStorage::Fp8Rowwise {
+                weight_fp8,
+                scales_f32,
+            } => (weight_fp8, scales_f32, true),
+            crate::gpu::GpuWeightStorage::Int8Rowwise {
+                weight_i8,
+                scales_f32,
+            } => (weight_i8, scales_f32, false),
+            crate::gpu::GpuWeightStorage::Bf16(_) => return Ok(false),
         };
         let hidden = heads_num * head_dim;
         if head_dim != 128
             || hidden > 2048
             || qkv_lin.in_features != hidden
             || qkv_lin.out_features != 3 * hidden
-            || !self.can_run_int8_w8a8(num_tokens, hidden, 3 * hidden)
+            || (is_fp8 && !self.can_run_fp8_w8a8(num_tokens, hidden, 3 * hidden))
+            || (!is_fp8 && !self.can_run_int8_w8a8(num_tokens, hidden, 3 * hidden))
             || !mod_stride.is_multiple_of(8)
             || !x_bf16.offset().is_multiple_of(16)
             || !shift.offset().is_multiple_of(16)
@@ -1165,19 +1305,26 @@ impl MovieRollGpu {
         {
             return Ok(false);
         }
-        let x_i8_bytes = num_tokens * hidden;
+        let m_pad = if is_fp8 {
+            num_tokens.next_multiple_of(16)
+        } else {
+            num_tokens
+        };
+        let x_q_bytes = m_pad * hidden;
         let x_sc_bytes = num_tokens * 4;
-        let acc_bytes = num_tokens * 3 * hidden * 4;
+        let acc_bytes = m_pad * 3 * hidden * if is_fp8 { 2 } else { 4 };
         let mut guard = self
             .int8_w8a8_scratch
             .lock()
             .map_err(|_| MovieRollError::Invariant("int8_w8a8_scratch poisoned".to_owned()))?;
         let scratch =
-            self.ensure_int8_w8a8_scratch(&mut guard, x_i8_bytes, x_sc_bytes, acc_bytes)?;
-        let x_i8_slice = BufferSlice::whole(&scratch.x_i8).subslice(0, x_i8_bytes)?;
+            self.ensure_int8_w8a8_scratch(&mut guard, x_q_bytes, x_sc_bytes, acc_bytes)?;
+        let x_q_slice = BufferSlice::whole(&scratch.x_i8).subslice(0, x_q_bytes)?;
         let x_sc_slice = BufferSlice::whole(&scratch.x_scales).subslice(0, x_sc_bytes)?;
         let acc_slice = BufferSlice::whole(&scratch.acc_i32).subslice(0, acc_bytes)?;
 
+        let n_u = u32::try_from(num_tokens)
+            .map_err(|_| MovieRollError::Invariant("num_tokens overflows u32".to_owned()))?;
         let d_u = u32::try_from(hidden)
             .map_err(|_| MovieRollError::Invariant("hidden overflows u32".to_owned()))?;
         let tpf_u = u32::try_from(tpf.max(1))
@@ -1185,40 +1332,76 @@ impl MovieRollGpu {
         let ms_u = u32::try_from(mod_stride)
             .map_err(|_| MovieRollError::Invariant("mod_stride overflows u32".to_owned()))?;
 
-        batch.set_pipeline(&self.adaln_modulate_quantize_i8);
-        batch.set_slice(0, x_bf16);
-        batch.set_slice(1, shift);
-        batch.set_slice(2, scale);
-        batch.set_slice(3, x_i8_slice);
-        batch.set_slice(4, x_sc_slice);
-        batch.set_bytes(5, &d_u);
-        batch.set_bytes(6, &tpf_u);
-        batch.set_bytes(7, &eps);
-        batch.set_bytes(8, &ms_u);
-        batch.dispatch_threadgroups((num_tokens, 1, 1), (256, 1, 1));
+        if is_fp8 {
+            batch.set_pipeline(&self.adaln_modulate_quantize_fp8);
+            batch.set_slice(0, x_bf16);
+            batch.set_slice(1, shift);
+            batch.set_slice(2, scale);
+            batch.set_slice(3, x_q_slice);
+            batch.set_slice(4, x_sc_slice);
+            batch.set_bytes(5, &n_u);
+            batch.set_bytes(6, &d_u);
+            batch.set_bytes(7, &tpf_u);
+            batch.set_bytes(8, &eps);
+            batch.set_bytes(9, &ms_u);
+            batch.dispatch_threadgroups((m_pad, 1, 1), (256, 1, 1));
 
-        let desc = tensa_core::GemmDescriptor {
-            layout: tensa_core::GemmLayout::Nt,
-            in_dtype: tensa_core::DType::I8,
-            out_dtype: tensa_core::DType::I32,
-            m: num_tokens,
-            n: 3 * hidden,
-            k: hidden,
-            alpha: 1.0,
-            beta: 0.0,
-        };
-        if !batch.try_encode_gemm(
-            x_i8_slice,
-            BufferSlice::whole(weight_i8).subslice(0, 3 * hidden * hidden)?,
-            None,
-            acc_slice,
-            desc,
-        )? {
-            return Ok(false);
+            let desc = tensa_core::GemmDescriptor {
+                layout: tensa_core::GemmLayout::Nt,
+                in_dtype: tensa_core::DType::F8E4M3,
+                out_dtype: tensa_core::DType::BF16,
+                m: m_pad,
+                n: 3 * hidden,
+                k: hidden,
+                alpha: 1.0,
+                beta: 0.0,
+            };
+            let one_s = BufferSlice::whole(&self.one_f32).subslice(0, 4)?;
+            if !batch.try_encode_fp8_gemm(
+                x_q_slice,
+                BufferSlice::whole(weight_buf).subslice(0, 3 * hidden * hidden)?,
+                one_s,
+                one_s,
+                None,
+                acc_slice,
+                desc,
+            )? {
+                return Ok(false);
+            }
+        } else {
+            batch.set_pipeline(&self.adaln_modulate_quantize_i8);
+            batch.set_slice(0, x_bf16);
+            batch.set_slice(1, shift);
+            batch.set_slice(2, scale);
+            batch.set_slice(3, x_q_slice);
+            batch.set_slice(4, x_sc_slice);
+            batch.set_bytes(5, &d_u);
+            batch.set_bytes(6, &tpf_u);
+            batch.set_bytes(7, &eps);
+            batch.set_bytes(8, &ms_u);
+            batch.dispatch_threadgroups((num_tokens, 1, 1), (256, 1, 1));
+
+            let desc = tensa_core::GemmDescriptor {
+                layout: tensa_core::GemmLayout::Nt,
+                in_dtype: tensa_core::DType::I8,
+                out_dtype: tensa_core::DType::I32,
+                m: num_tokens,
+                n: 3 * hidden,
+                k: hidden,
+                alpha: 1.0,
+                beta: 0.0,
+            };
+            if !batch.try_encode_gemm(
+                x_q_slice,
+                BufferSlice::whole(weight_buf).subslice(0, 3 * hidden * hidden)?,
+                None,
+                acc_slice,
+                desc,
+            )? {
+                return Ok(false);
+            }
         }
 
-        let n_u = u32::try_from(num_tokens)
-            .map_err(|_| MovieRollError::Invariant("num_tokens overflows u32".to_owned()))?;
         let h_u = u32::try_from(heads_num)
             .map_err(|_| MovieRollError::Invariant("heads_num overflows u32".to_owned()))?;
         let has_bias = u32::from(qkv_lin.bias.is_some());
@@ -1233,7 +1416,11 @@ impl MovieRollGpu {
             ),
         };
 
-        batch.set_pipeline(&self.qkv_i32_split_qknorm_rope_bf16);
+        batch.set_pipeline(if is_fp8 {
+            &self.qkv_bf16_split_qknorm_rope_bf16
+        } else {
+            &self.qkv_i32_split_qknorm_rope_bf16
+        });
         batch.set_slice(0, acc_slice);
         batch.set_slice(1, x_sc_slice);
         batch.set_buffer(2, scales_f32, 0);
@@ -1271,68 +1458,114 @@ impl MovieRollGpu {
         tpf: usize,
         mod_stride: usize,
     ) -> Result<bool> {
-        let crate::gpu::GpuWeightStorage::Int8Rowwise {
-            weight_i8,
-            scales_f32,
-        } = &lin.storage
-        else {
-            return Ok(false);
+        let (weight_buf, scales_f32, is_fp8) = match &lin.storage {
+            crate::gpu::GpuWeightStorage::Fp8Rowwise {
+                weight_fp8,
+                scales_f32,
+            } => (weight_fp8, scales_f32, true),
+            crate::gpu::GpuWeightStorage::Int8Rowwise {
+                weight_i8,
+                scales_f32,
+            } => (weight_i8, scales_f32, false),
+            crate::gpu::GpuWeightStorage::Bf16(_) => return Ok(false),
         };
         let k = lin.in_features;
         let n = lin.out_features;
-        if !self.can_run_int8_w8a8(rows, k, n)
+        if (is_fp8 && !self.can_run_fp8_w8a8(rows, k, n))
+            || (!is_fp8 && !self.can_run_int8_w8a8(rows, k, n))
             || !n.is_multiple_of(4)
             || !mod_stride.is_multiple_of(4)
+            || !x_bf16.offset().is_multiple_of(8)
             || !res_in.offset().is_multiple_of(8)
             || !gate.offset().is_multiple_of(8)
             || !out_bf16.offset().is_multiple_of(8)
         {
             return Ok(false);
         }
-        let x_i8_bytes = rows * k;
+        let m_pad = if is_fp8 {
+            rows.next_multiple_of(16)
+        } else {
+            rows
+        };
+        let x_q_bytes = m_pad * k;
         let x_sc_bytes = rows * 4;
-        let acc_bytes = rows * n * 4;
+        let acc_bytes = m_pad * n * if is_fp8 { 2 } else { 4 };
         let mut guard = self
             .int8_w8a8_scratch
             .lock()
             .map_err(|_| MovieRollError::Invariant("int8_w8a8_scratch poisoned".to_owned()))?;
         let scratch =
-            self.ensure_int8_w8a8_scratch(&mut guard, x_i8_bytes, x_sc_bytes, acc_bytes)?;
-        let x_i8_slice = BufferSlice::whole(&scratch.x_i8).subslice(0, x_i8_bytes)?;
+            self.ensure_int8_w8a8_scratch(&mut guard, x_q_bytes, x_sc_bytes, acc_bytes)?;
+        let x_q_slice = BufferSlice::whole(&scratch.x_i8).subslice(0, x_q_bytes)?;
         let x_sc_slice = BufferSlice::whole(&scratch.x_scales).subslice(0, x_sc_bytes)?;
         let acc_slice = BufferSlice::whole(&scratch.acc_i32).subslice(0, acc_bytes)?;
 
-        let k_u = u32::try_from(k)
-            .map_err(|_| MovieRollError::Invariant("k overflows u32".to_owned()))?;
-        batch.set_pipeline(&self.quantize_rowwise_i8);
-        batch.set_slice(0, x_bf16);
-        batch.set_slice(1, x_i8_slice);
-        batch.set_slice(2, x_sc_slice);
-        batch.set_bytes(3, &k_u);
-        batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
-
-        let desc = tensa_core::GemmDescriptor {
-            layout: tensa_core::GemmLayout::Nt,
-            in_dtype: tensa_core::DType::I8,
-            out_dtype: tensa_core::DType::I32,
-            m: rows,
-            n,
-            k,
-            alpha: 1.0,
-            beta: 0.0,
-        };
-        if !batch.try_encode_gemm(
-            x_i8_slice,
-            BufferSlice::whole(weight_i8).subslice(0, n * k)?,
-            None,
-            acc_slice,
-            desc,
-        )? {
-            return Ok(false);
-        }
-
         let rows_u = u32::try_from(rows)
             .map_err(|_| MovieRollError::Invariant("rows overflows u32".to_owned()))?;
+        if is_fp8 {
+            let k4_u = u32::try_from(k / 4)
+                .map_err(|_| MovieRollError::Invariant("k4 overflows u32".to_owned()))?;
+            batch.set_pipeline(&self.quantize_rowwise_fp8);
+            batch.set_slice(0, x_bf16);
+            batch.set_slice(1, x_q_slice);
+            batch.set_slice(2, x_sc_slice);
+            batch.set_bytes(3, &rows_u);
+            batch.set_bytes(4, &k4_u);
+            batch.dispatch_threadgroups((m_pad, 1, 1), (256, 1, 1));
+
+            let desc = tensa_core::GemmDescriptor {
+                layout: tensa_core::GemmLayout::Nt,
+                in_dtype: tensa_core::DType::F8E4M3,
+                out_dtype: tensa_core::DType::BF16,
+                m: m_pad,
+                n,
+                k,
+                alpha: 1.0,
+                beta: 0.0,
+            };
+            let one_s = BufferSlice::whole(&self.one_f32).subslice(0, 4)?;
+            if !batch.try_encode_fp8_gemm(
+                x_q_slice,
+                BufferSlice::whole(weight_buf).subslice(0, n * k)?,
+                one_s,
+                one_s,
+                None,
+                acc_slice,
+                desc,
+            )? {
+                return Ok(false);
+            }
+        } else {
+            let k_u = u32::try_from(k)
+                .map_err(|_| MovieRollError::Invariant("k overflows u32".to_owned()))?;
+            batch.set_pipeline(&self.quantize_rowwise_i8);
+            batch.set_slice(0, x_bf16);
+            batch.set_slice(1, x_q_slice);
+            batch.set_slice(2, x_sc_slice);
+            batch.set_bytes(3, &k_u);
+            batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
+
+            let desc = tensa_core::GemmDescriptor {
+                layout: tensa_core::GemmLayout::Nt,
+                in_dtype: tensa_core::DType::I8,
+                out_dtype: tensa_core::DType::I32,
+                m: rows,
+                n,
+                k,
+                alpha: 1.0,
+                beta: 0.0,
+            };
+            if !batch.try_encode_gemm(
+                x_q_slice,
+                BufferSlice::whole(weight_buf).subslice(0, n * k)?,
+                None,
+                acc_slice,
+                desc,
+            )? {
+                return Ok(false);
+            }
+        }
+
         let cols4 = n / 4;
         let cols4_u = u32::try_from(cols4)
             .map_err(|_| MovieRollError::Invariant("cols4 overflows u32".to_owned()))?;
@@ -1343,7 +1576,11 @@ impl MovieRollGpu {
         let has_bias = u32::from(lin.bias.is_some());
         let bias_buf = lin.bias.as_ref().unwrap_or(&self.dummy_buf);
 
-        batch.set_pipeline(&self.dequant_i32_gate_residual_bf16);
+        batch.set_pipeline(if is_fp8 {
+            &self.dequant_bf16_gate_residual_bf16
+        } else {
+            &self.dequant_i32_gate_residual_bf16
+        });
         batch.set_slice(0, acc_slice);
         batch.set_slice(1, x_sc_slice);
         batch.set_buffer(2, scales_f32, 0);
@@ -1380,18 +1617,28 @@ impl MovieRollGpu {
         eps: f32,
         mod_stride: usize,
     ) -> Result<bool> {
-        let (
-            crate::gpu::GpuWeightStorage::Int8Rowwise {
-                weight_i8: w1_i8,
-                scales_f32: w1_sc,
-            },
-            crate::gpu::GpuWeightStorage::Int8Rowwise {
-                weight_i8: w2_i8,
-                scales_f32: w2_sc,
-            },
-        ) = (&fc1.storage, &fc2.storage)
-        else {
-            return Ok(false);
+        let (w1_buf, w1_sc, w2_buf, w2_sc, is_fp8) = match (&fc1.storage, &fc2.storage) {
+            (
+                crate::gpu::GpuWeightStorage::Fp8Rowwise {
+                    weight_fp8: w1,
+                    scales_f32: s1,
+                },
+                crate::gpu::GpuWeightStorage::Fp8Rowwise {
+                    weight_fp8: w2,
+                    scales_f32: s2,
+                },
+            ) => (w1, s1, w2, s2, true),
+            (
+                crate::gpu::GpuWeightStorage::Int8Rowwise {
+                    weight_i8: w1,
+                    scales_f32: s1,
+                },
+                crate::gpu::GpuWeightStorage::Int8Rowwise {
+                    weight_i8: w2,
+                    scales_f32: s2,
+                },
+            ) => (w1, s1, w2, s2, false),
+            _ => return Ok(false),
         };
         let h = fc1.in_features;
         let mlp_h = fc1.out_features;
@@ -1401,8 +1648,12 @@ impl MovieRollGpu {
             || !h.is_multiple_of(8)
             || !mlp_h.is_multiple_of(4)
             || !mod_stride.is_multiple_of(8)
-            || !self.can_run_int8_w8a8(rows, h, mlp_h)
-            || !self.can_run_int8_w8a8(rows, mlp_h, h)
+            || (is_fp8
+                && (!self.can_run_fp8_w8a8(rows, h, mlp_h)
+                    || !self.can_run_fp8_w8a8(rows, mlp_h, h)))
+            || (!is_fp8
+                && (!self.can_run_int8_w8a8(rows, h, mlp_h)
+                    || !self.can_run_int8_w8a8(rows, mlp_h, h)))
             || !res_in.offset().is_multiple_of(16)
             || !shift.offset().is_multiple_of(16)
             || !scale.offset().is_multiple_of(16)
@@ -1412,103 +1663,188 @@ impl MovieRollGpu {
             return Ok(false);
         }
 
-        let max_x_i8 = rows * h.max(mlp_h);
+        let m_pad = if is_fp8 {
+            rows.next_multiple_of(16)
+        } else {
+            rows
+        };
+        let acc_elem_bytes = if is_fp8 { 2 } else { 4 };
+        let max_x_q = m_pad * h.max(mlp_h);
         let x_sc_bytes = rows * 4;
-        let max_acc = rows * mlp_h.max(h) * 4;
+        let max_acc = m_pad * mlp_h.max(h) * acc_elem_bytes;
         let mut guard = self
             .int8_w8a8_scratch
             .lock()
             .map_err(|_| MovieRollError::Invariant("int8_w8a8_scratch poisoned".to_owned()))?;
-        let scratch = self.ensure_int8_w8a8_scratch(&mut guard, max_x_i8, x_sc_bytes, max_acc)?;
+        let scratch = self.ensure_int8_w8a8_scratch(&mut guard, max_x_q, x_sc_bytes, max_acc)?;
 
-        let x1_i8 = BufferSlice::whole(&scratch.x_i8).subslice(0, rows * h)?;
+        let x1_q = BufferSlice::whole(&scratch.x_i8).subslice(0, m_pad * h)?;
         let x1_sc = BufferSlice::whole(&scratch.x_scales).subslice(0, x_sc_bytes)?;
-        let acc1 = BufferSlice::whole(&scratch.acc_i32).subslice(0, rows * mlp_h * 4)?;
-        let x2_i8 = BufferSlice::whole(&scratch.x_i8).subslice(0, rows * mlp_h)?;
+        let acc1 =
+            BufferSlice::whole(&scratch.acc_i32).subslice(0, m_pad * mlp_h * acc_elem_bytes)?;
+        let x2_q = BufferSlice::whole(&scratch.x_i8).subslice(0, m_pad * mlp_h)?;
         let x2_sc = BufferSlice::whole(&scratch.x_scales_alt).subslice(0, x_sc_bytes)?;
-        let acc2 = BufferSlice::whole(&scratch.acc_i32).subslice(0, rows * h * 4)?;
+        let acc2 = BufferSlice::whole(&scratch.acc_i32).subslice(0, m_pad * h * acc_elem_bytes)?;
 
+        let rows_u = u32::try_from(rows)
+            .map_err(|_| MovieRollError::Invariant("rows overflows u32".to_owned()))?;
         let h_u = u32::try_from(h)
             .map_err(|_| MovieRollError::Invariant("h overflows u32".to_owned()))?;
-        let mlp_u = u32::try_from(mlp_h)
-            .map_err(|_| MovieRollError::Invariant("mlp_h overflows u32".to_owned()))?;
         let tpf_u = u32::try_from(tpf.max(1))
             .map_err(|_| MovieRollError::Invariant("tpf overflows u32".to_owned()))?;
         let ms_u = u32::try_from(mod_stride)
             .map_err(|_| MovieRollError::Invariant("mod_stride overflows u32".to_owned()))?;
-
-        // 1. AdaLN + quantize -> x1_i8, x1_sc
-        batch.set_pipeline(&self.adaln_modulate_quantize_i8);
-        batch.set_slice(0, res_in);
-        batch.set_slice(1, shift);
-        batch.set_slice(2, scale);
-        batch.set_slice(3, x1_i8);
-        batch.set_slice(4, x1_sc);
-        batch.set_bytes(5, &h_u);
-        batch.set_bytes(6, &tpf_u);
-        batch.set_bytes(7, &eps);
-        batch.set_bytes(8, &ms_u);
-        batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
-
-        // 2. FC1 INT8 GEMM -> acc1 (i32)
-        let desc1 = tensa_core::GemmDescriptor {
-            layout: tensa_core::GemmLayout::Nt,
-            in_dtype: tensa_core::DType::I8,
-            out_dtype: tensa_core::DType::I32,
-            m: rows,
-            n: mlp_h,
-            k: h,
-            alpha: 1.0,
-            beta: 0.0,
-        };
-        if !batch.try_encode_gemm(
-            x1_i8,
-            BufferSlice::whole(w1_i8).subslice(0, mlp_h * h)?,
-            None,
-            acc1,
-            desc1,
-        )? {
-            return Ok(false);
-        }
-
-        // 3. Fused i32 dequant + bias + GELU + rowwise INT8 quantize -> x2_i8, x2_sc
         let has_b1 = u32::from(fc1.bias.is_some());
         let b1_buf = fc1.bias.as_ref().unwrap_or(&self.dummy_buf);
-        batch.set_pipeline(&self.dequant_i32_gelu_quantize_i8);
-        batch.set_slice(0, acc1);
-        batch.set_slice(1, x1_sc);
-        batch.set_buffer(2, w1_sc, 0);
-        batch.set_buffer(3, b1_buf, 0);
-        batch.set_slice(4, x2_i8);
-        batch.set_slice(5, x2_sc);
-        batch.set_bytes(6, &mlp_u);
-        batch.set_bytes(7, &has_b1);
-        batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
 
-        // 4. FC2 INT8 GEMM -> acc2 (i32)
-        let desc2 = tensa_core::GemmDescriptor {
-            layout: tensa_core::GemmLayout::Nt,
-            in_dtype: tensa_core::DType::I8,
-            out_dtype: tensa_core::DType::I32,
-            m: rows,
-            n: h,
-            k: mlp_h,
-            alpha: 1.0,
-            beta: 0.0,
-        };
-        if !batch.try_encode_gemm(
-            x2_i8,
-            BufferSlice::whole(w2_i8).subslice(0, h * mlp_h)?,
-            None,
-            acc2,
-            desc2,
-        )? {
-            return Ok(false);
+        if is_fp8 {
+            let one_s = BufferSlice::whole(&self.one_f32).subslice(0, 4)?;
+            // 1. AdaLN + quantize -> x1_fp8, x1_sc
+            batch.set_pipeline(&self.adaln_modulate_quantize_fp8);
+            batch.set_slice(0, res_in);
+            batch.set_slice(1, shift);
+            batch.set_slice(2, scale);
+            batch.set_slice(3, x1_q);
+            batch.set_slice(4, x1_sc);
+            batch.set_bytes(5, &rows_u);
+            batch.set_bytes(6, &h_u);
+            batch.set_bytes(7, &tpf_u);
+            batch.set_bytes(8, &eps);
+            batch.set_bytes(9, &ms_u);
+            batch.dispatch_threadgroups((m_pad, 1, 1), (256, 1, 1));
+
+            // 2. FC1 FP8 GEMM -> acc1 (bf16)
+            let desc1 = tensa_core::GemmDescriptor {
+                layout: tensa_core::GemmLayout::Nt,
+                in_dtype: tensa_core::DType::F8E4M3,
+                out_dtype: tensa_core::DType::BF16,
+                m: m_pad,
+                n: mlp_h,
+                k: h,
+                alpha: 1.0,
+                beta: 0.0,
+            };
+            if !batch.try_encode_fp8_gemm(
+                x1_q,
+                BufferSlice::whole(w1_buf).subslice(0, mlp_h * h)?,
+                one_s,
+                one_s,
+                None,
+                acc1,
+                desc1,
+            )? {
+                return Ok(false);
+            }
+
+            // 3. Fused BF16 dequant + bias + GELU + rowwise FP8 quantize -> x2_fp8, x2_sc
+            let mlp4_u = u32::try_from(mlp_h / 4)
+                .map_err(|_| MovieRollError::Invariant("mlp4 overflows u32".to_owned()))?;
+            batch.set_pipeline(&self.dequant_bf16_gelu_quantize_fp8);
+            batch.set_slice(0, acc1);
+            batch.set_slice(1, x1_sc);
+            batch.set_buffer(2, w1_sc, 0);
+            batch.set_buffer(3, b1_buf, 0);
+            batch.set_slice(4, x2_q);
+            batch.set_slice(5, x2_sc);
+            batch.set_bytes(6, &rows_u);
+            batch.set_bytes(7, &mlp4_u);
+            batch.set_bytes(8, &has_b1);
+            batch.dispatch_threadgroups((m_pad, 1, 1), (256, 1, 1));
+
+            // 4. FC2 FP8 GEMM -> acc2 (bf16)
+            let desc2 = tensa_core::GemmDescriptor {
+                layout: tensa_core::GemmLayout::Nt,
+                in_dtype: tensa_core::DType::F8E4M3,
+                out_dtype: tensa_core::DType::BF16,
+                m: m_pad,
+                n: h,
+                k: mlp_h,
+                alpha: 1.0,
+                beta: 0.0,
+            };
+            if !batch.try_encode_fp8_gemm(
+                x2_q,
+                BufferSlice::whole(w2_buf).subslice(0, h * mlp_h)?,
+                one_s,
+                one_s,
+                None,
+                acc2,
+                desc2,
+            )? {
+                return Ok(false);
+            }
+        } else {
+            let mlp_u = u32::try_from(mlp_h)
+                .map_err(|_| MovieRollError::Invariant("mlp_h overflows u32".to_owned()))?;
+            // 1. AdaLN + quantize -> x1_i8, x1_sc
+            batch.set_pipeline(&self.adaln_modulate_quantize_i8);
+            batch.set_slice(0, res_in);
+            batch.set_slice(1, shift);
+            batch.set_slice(2, scale);
+            batch.set_slice(3, x1_q);
+            batch.set_slice(4, x1_sc);
+            batch.set_bytes(5, &h_u);
+            batch.set_bytes(6, &tpf_u);
+            batch.set_bytes(7, &eps);
+            batch.set_bytes(8, &ms_u);
+            batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
+
+            // 2. FC1 INT8 GEMM -> acc1 (i32)
+            let desc1 = tensa_core::GemmDescriptor {
+                layout: tensa_core::GemmLayout::Nt,
+                in_dtype: tensa_core::DType::I8,
+                out_dtype: tensa_core::DType::I32,
+                m: rows,
+                n: mlp_h,
+                k: h,
+                alpha: 1.0,
+                beta: 0.0,
+            };
+            if !batch.try_encode_gemm(
+                x1_q,
+                BufferSlice::whole(w1_buf).subslice(0, mlp_h * h)?,
+                None,
+                acc1,
+                desc1,
+            )? {
+                return Ok(false);
+            }
+
+            // 3. Fused i32 dequant + bias + GELU + rowwise INT8 quantize -> x2_i8, x2_sc
+            batch.set_pipeline(&self.dequant_i32_gelu_quantize_i8);
+            batch.set_slice(0, acc1);
+            batch.set_slice(1, x1_sc);
+            batch.set_buffer(2, w1_sc, 0);
+            batch.set_buffer(3, b1_buf, 0);
+            batch.set_slice(4, x2_q);
+            batch.set_slice(5, x2_sc);
+            batch.set_bytes(6, &mlp_u);
+            batch.set_bytes(7, &has_b1);
+            batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
+
+            // 4. FC2 INT8 GEMM -> acc2 (i32)
+            let desc2 = tensa_core::GemmDescriptor {
+                layout: tensa_core::GemmLayout::Nt,
+                in_dtype: tensa_core::DType::I8,
+                out_dtype: tensa_core::DType::I32,
+                m: rows,
+                n: h,
+                k: mlp_h,
+                alpha: 1.0,
+                beta: 0.0,
+            };
+            if !batch.try_encode_gemm(
+                x2_q,
+                BufferSlice::whole(w2_buf).subslice(0, h * mlp_h)?,
+                None,
+                acc2,
+                desc2,
+            )? {
+                return Ok(false);
+            }
         }
 
-        // 5. Fused i32 dequant + bias + strided gate residual -> out_bf16
-        let rows_u = u32::try_from(rows)
-            .map_err(|_| MovieRollError::Invariant("rows overflows u32".to_owned()))?;
+        // 5. Fused dequant + bias + strided gate residual -> out_bf16
         let cols4 = h / 4;
         let cols4_u = u32::try_from(cols4)
             .map_err(|_| MovieRollError::Invariant("cols4 overflows u32".to_owned()))?;
@@ -1517,7 +1853,11 @@ impl MovieRollGpu {
         let has_b2 = u32::from(fc2.bias.is_some());
         let b2_buf = fc2.bias.as_ref().unwrap_or(&self.dummy_buf);
 
-        batch.set_pipeline(&self.dequant_i32_gate_residual_bf16);
+        batch.set_pipeline(if is_fp8 {
+            &self.dequant_bf16_gate_residual_bf16
+        } else {
+            &self.dequant_i32_gate_residual_bf16
+        });
         batch.set_slice(0, acc2);
         batch.set_slice(1, x2_sc);
         batch.set_buffer(2, w2_sc, 0);

@@ -151,6 +151,24 @@ pub struct MovieRollGpu {
     pub(crate) sage_quant_pack_v_fp8: ActiveKernel,
     #[cfg(feature = "cuda")]
     pub(crate) sdpa_sage2_fp8_d128_bf16: ActiveKernel,
+    #[cfg(feature = "cuda")]
+    pub(crate) dequant_fp8_rowwise_bf16: ActiveKernel,
+    #[cfg(feature = "cuda")]
+    pub(crate) quantize_rowwise_fp8: ActiveKernel,
+    #[cfg(feature = "cuda")]
+    pub(crate) adaln_modulate_quantize_fp8: ActiveKernel,
+    #[cfg(feature = "cuda")]
+    pub(crate) dequant_bf16_to_bf16_vec4_epilogue: ActiveKernel,
+    #[cfg(feature = "cuda")]
+    pub(crate) dequant_bf16_gelu_quantize_fp8: ActiveKernel,
+    #[cfg(feature = "cuda")]
+    pub(crate) dequant_bf16_gate_residual_bf16: ActiveKernel,
+    #[cfg(feature = "cuda")]
+    pub(crate) qkv_bf16_split_qknorm_rope_bf16: ActiveKernel,
+    /// Constant `[1.0_f32]` device scalar used as unity per-tensor scale for cuBLASLt FP8 GEMMs
+    /// (rowwise scaling is applied in our fused BF16 epilogues).
+    #[cfg(feature = "cuda")]
+    pub(crate) one_f32: SharedBuffer,
     /// Reusable BF16 scratch buffer for streaming rowwise INT8 -> BF16 fallback dequantization on
     /// CUDA GPUs below SM75 or when cuBLASLt is disabled (macOS Metal uses fused on-the-fly INT8).
     #[cfg(feature = "cuda")]
@@ -318,6 +336,23 @@ impl MovieRollGpu {
         let sage_quant_pack_v_fp8 = rt.pipeline("mr_sage_quant_pack_v_fp8")?;
         #[cfg(feature = "cuda")]
         let sdpa_sage2_fp8_d128_bf16 = rt.pipeline("mr_sdpa_sage2_fp8_d128_bf16")?;
+        #[cfg(feature = "cuda")]
+        let dequant_fp8_rowwise_bf16 = rt.pipeline("mr_dequant_fp8_rowwise_bf16")?;
+        #[cfg(feature = "cuda")]
+        let quantize_rowwise_fp8 = rt.pipeline("mr_quantize_rowwise_fp8")?;
+        #[cfg(feature = "cuda")]
+        let adaln_modulate_quantize_fp8 = rt.pipeline("mr_adaln_modulate_quantize_fp8")?;
+        #[cfg(feature = "cuda")]
+        let dequant_bf16_to_bf16_vec4_epilogue =
+            rt.pipeline("mr_dequant_bf16_to_bf16_vec4_epilogue")?;
+        #[cfg(feature = "cuda")]
+        let dequant_bf16_gelu_quantize_fp8 = rt.pipeline("mr_dequant_bf16_gelu_quantize_fp8")?;
+        #[cfg(feature = "cuda")]
+        let dequant_bf16_gate_residual_bf16 = rt.pipeline("mr_dequant_bf16_gate_residual_bf16")?;
+        #[cfg(feature = "cuda")]
+        let qkv_bf16_split_qknorm_rope_bf16 = rt.pipeline("mr_qkv_bf16_split_qknorm_rope_bf16")?;
+        #[cfg(feature = "cuda")]
+        let one_f32 = rt.device_buffer_from_slice(&[1.0_f32; 4])?;
 
         Ok(Self {
             rt,
@@ -423,6 +458,22 @@ impl MovieRollGpu {
             sage_quant_pack_v_fp8,
             #[cfg(feature = "cuda")]
             sdpa_sage2_fp8_d128_bf16,
+            #[cfg(feature = "cuda")]
+            dequant_fp8_rowwise_bf16,
+            #[cfg(feature = "cuda")]
+            quantize_rowwise_fp8,
+            #[cfg(feature = "cuda")]
+            adaln_modulate_quantize_fp8,
+            #[cfg(feature = "cuda")]
+            dequant_bf16_to_bf16_vec4_epilogue,
+            #[cfg(feature = "cuda")]
+            dequant_bf16_gelu_quantize_fp8,
+            #[cfg(feature = "cuda")]
+            dequant_bf16_gate_residual_bf16,
+            #[cfg(feature = "cuda")]
+            qkv_bf16_split_qknorm_rope_bf16,
+            #[cfg(feature = "cuda")]
+            one_f32,
             #[cfg(feature = "cuda")]
             dequant_scratch: Mutex::new(None),
             #[cfg(feature = "cuda")]

@@ -24,6 +24,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::{path::PathBuf, sync::Arc, time::Instant};
 
     use tensa_core::Backend;
+    #[cfg(feature = "cuda")]
+    use tensa_movieroll::MovieRollDitEngine;
     use tensa_movieroll::{
         AttentionPolicy, DEFAULT_PROMPT_CACHE_CAPACITY, DEFAULT_QWEN_HIDDEN_STATE_SKIP,
         DeviceMemorySnapshot, DualTextEncoder, EventPrompt, GpuMovieRollDit,
@@ -47,6 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut sparge_topk: f32 = 0.25;
     let mut dense_transition: Option<usize> = None;
     let mut steps_override: Option<usize> = None;
+    let mut async_vae = true;
 
     let mut i = 0;
     while i < args.len() {
@@ -75,6 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 dense_transition = Some(next_val(&mut i, "--dense-transition")?.parse()?);
             }
             "--steps" => steps_override = Some(next_val(&mut i, "--steps")?.parse()?),
+            "--no-async-vae" => async_vae = false,
             other => return Err(format!("unknown argument `{other}`").into()),
         }
         i += 1;
@@ -152,10 +156,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         byt5,
         DEFAULT_PROMPT_CACHE_CAPACITY,
     ));
-    let vae = Arc::new(GpuStreamingCausalVae3d::load(
-        Arc::clone(&gpu),
-        &paths.vae_dir,
-    )?);
+    // On full-residency CUDA GPUs (>= 36 GiB), bind the 3D Causal VAE onto its own dedicated
+    // non-blocking CUDA stream & cuBLASLt handle so VAE decoding overlaps concurrently with the
+    // next round's DiT denoising (`clade:DES-592` Round 3).
+    #[cfg(feature = "cuda")]
+    let vae_gpu = if async_vae
+        && vram_plan.resident_blocks == dit.num_blocks()
+        && total_bytes >= 36 * 1024 * 1024 * 1024
+    {
+        let vae_backend = Arc::new(ActiveBackend::open()?);
+        Arc::new(MovieRollGpu::from_shared(vae_backend)?)
+    } else {
+        Arc::clone(&gpu)
+    };
+    #[cfg(not(feature = "cuda"))]
+    let vae_gpu = Arc::clone(&gpu);
+    let vae = Arc::new(GpuStreamingCausalVae3d::load(vae_gpu, &paths.vae_dir)?);
 
     let load_ms = t0.elapsed().as_millis();
     let alloc_loaded = backend.current_allocated_bytes() as u64;
@@ -199,7 +215,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let pipeline =
         MovieRollPipeline::from_engine(mr_cfg, paths.metadata.quant_format, dit, text, vae)
-            .with_attention_policy(attn_policy);
+            .with_attention_policy(attn_policy)
+            .with_async_vae(async_vae);
     let ev_prompts: Vec<EventPrompt> = events
         .into_iter()
         .map(EventPrompt::new)

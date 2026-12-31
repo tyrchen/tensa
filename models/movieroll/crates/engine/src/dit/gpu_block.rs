@@ -628,6 +628,7 @@ impl GpuDoubleBlock {
         q_rope: &RopeGpuBufs,
         history: &[&GpuKvChunk],
         is_last_layer: bool,
+        use_sage_dense: bool,
     ) -> Result<GpuKvChunk> {
         let h = self.hidden_size;
         let tpf = img_tokens / img_frames.max(1);
@@ -682,17 +683,44 @@ impl GpuDoubleBlock {
                 cursor,
                 img_tokens * h,
             )?;
-            gpu.sdpa_bf16(
-                batch,
-                iq,
-                k_all,
-                v_all,
-                attn_out,
-                img_tokens,
-                total_kv,
-                self.heads_num,
-                self.head_dim,
-            )?;
+            #[cfg(feature = "cuda")]
+            let used_sage = if use_sage_dense {
+                gpu.try_sdpa_sage_sparge_d128_cuda(
+                    batch,
+                    iq,
+                    k_all,
+                    v_all,
+                    attn_out,
+                    img_tokens,
+                    total_kv,
+                    total_kv,
+                    past_tokens,
+                    tpf,
+                    self.heads_num,
+                    self.head_dim,
+                    1.0,
+                )?
+            } else {
+                false
+            };
+            #[cfg(not(feature = "cuda"))]
+            let used_sage = {
+                let _ = use_sage_dense;
+                false
+            };
+            if !used_sage {
+                gpu.sdpa_bf16(
+                    batch,
+                    iq,
+                    k_all,
+                    v_all,
+                    attn_out,
+                    img_tokens,
+                    total_kv,
+                    self.heads_num,
+                    self.head_dim,
+                )?;
+            }
             self.img.finish_stream(
                 gpu,
                 batch,
@@ -734,6 +762,7 @@ impl GpuDoubleBlock {
         tpf: usize,
         full_rope: &RopeGpuBufs,
         is_last_layer: bool,
+        use_sage_dense: bool,
     ) -> Result<Vec<GpuKvChunk>> {
         let h = self.hidden_size;
         let total_frames: usize = chunk_frame_counts.iter().sum();
@@ -807,17 +836,49 @@ impl GpuDoubleBlock {
         for &f in chunk_frame_counts {
             let ct = f * tpf;
             let tok_end = tok_start + ct;
-            gpu.sdpa_bf16(
-                batch,
-                BufferSlice::whole(&s.iq).subslice(tok_start * h * 2, ct * h * 2)?,
-                BufferSlice::whole(&s.ik).subslice(0, tok_end * h * 2)?,
-                BufferSlice::whole(&s.iv).subslice(0, tok_end * h * 2)?,
-                BufferSlice::whole(&s.img_attn_out).subslice(tok_start * h * 2, ct * h * 2)?,
-                ct,
-                tok_end,
-                self.heads_num,
-                self.head_dim,
-            )?;
+            let q_sl = BufferSlice::whole(&s.iq).subslice(tok_start * h * 2, ct * h * 2)?;
+            let k_sl = BufferSlice::whole(&s.ik).subslice(0, tok_end * h * 2)?;
+            let v_sl = BufferSlice::whole(&s.iv).subslice(0, tok_end * h * 2)?;
+            let o_sl =
+                BufferSlice::whole(&s.img_attn_out).subslice(tok_start * h * 2, ct * h * 2)?;
+            #[cfg(feature = "cuda")]
+            let used_sage = if use_sage_dense {
+                gpu.try_sdpa_sage_sparge_d128_cuda(
+                    batch,
+                    q_sl,
+                    k_sl,
+                    v_sl,
+                    o_sl,
+                    ct,
+                    tok_end,
+                    tok_end,
+                    tok_start,
+                    tpf,
+                    self.heads_num,
+                    self.head_dim,
+                    1.0,
+                )?
+            } else {
+                false
+            };
+            #[cfg(not(feature = "cuda"))]
+            let used_sage = {
+                let _ = use_sage_dense;
+                false
+            };
+            if !used_sage {
+                gpu.sdpa_bf16(
+                    batch,
+                    q_sl,
+                    k_sl,
+                    v_sl,
+                    o_sl,
+                    ct,
+                    tok_end,
+                    self.heads_num,
+                    self.head_dim,
+                )?;
+            }
             tok_start = tok_end;
         }
         self.img.finish_stream(

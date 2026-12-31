@@ -6,7 +6,10 @@
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::{
@@ -56,6 +59,7 @@ pub struct GpuMovieRollDit {
     final_proj: GpuLinear,
     step_scratch: Mutex<Option<DitStepScratch>>,
     rope_buf_cache: Mutex<RopeBufCache>,
+    last_sage_active: AtomicBool,
 }
 
 impl GpuMovieRollDit {
@@ -134,6 +138,7 @@ impl GpuMovieRollDit {
             final_proj,
             step_scratch: Mutex::new(None),
             rope_buf_cache: Mutex::new(HashMap::new()),
+            last_sage_active: AtomicBool::new(false),
         })
     }
 
@@ -188,6 +193,7 @@ impl GpuMovieRollDit {
             final_proj,
             step_scratch: Mutex::new(None),
             rope_buf_cache: Mutex::new(HashMap::new()),
+            last_sage_active: AtomicBool::new(false),
         })
     }
 
@@ -474,8 +480,12 @@ impl MovieRollDitEngine for GpuMovieRollDit {
         )?;
 
         let sage_sparge_topk = match policy {
-            AttentionPolicy::Dense => None,
+            AttentionPolicy::Dense => {
+                self.last_sage_active.store(false, Ordering::Relaxed);
+                None
+            }
             AttentionPolicy::ProtectedBlockSparse { topk_ratio, .. } => {
+                self.last_sage_active.store(true, Ordering::Relaxed);
                 if event_transition {
                     // Run dense SageAttention2 (`topk = 1.0`) rather than slow BF16 Dense on
                     // event transitions: pixel-indistinguishable PSNR while cutting transition
@@ -665,6 +675,7 @@ impl MovieRollDitEngine for GpuMovieRollDit {
         )?;
 
         let last_idx = self.blocks.len().saturating_sub(1);
+        let use_sage_dense = self.last_sage_active.load(Ordering::Relaxed);
         let mut new_chunks = Vec::with_capacity(self.blocks.len());
         let mut cur_is_a = true;
         for (layer_idx, slot) in self.blocks.iter().enumerate() {
@@ -708,6 +719,7 @@ impl MovieRollDitEngine for GpuMovieRollDit {
                     q_rope,
                     &visible_history,
                     layer_idx == last_idx,
+                    use_sage_dense,
                 )?,
                 GpuBlockSlot::HostStaged(host) => {
                     batch.commit_and_wait()?;
@@ -725,6 +737,7 @@ impl MovieRollDitEngine for GpuMovieRollDit {
                         q_rope,
                         &visible_history,
                         layer_idx == last_idx,
+                        use_sage_dense,
                     )?;
                     off_batch.commit_and_wait()?;
                     batch = self.gpu.begin_batch()?;
@@ -824,6 +837,7 @@ impl MovieRollDitEngine for GpuMovieRollDit {
         )?;
 
         let last_idx = self.blocks.len().saturating_sub(1);
+        let use_sage_dense = self.last_sage_active.load(Ordering::Relaxed);
         let mut staged_layers: Vec<Vec<(usize, GpuKvChunk)>> =
             Vec::with_capacity(self.blocks.len());
         let mut keep_alive: Vec<SharedBuffer> = Vec::new();
@@ -866,6 +880,7 @@ impl MovieRollDitEngine for GpuMovieRollDit {
                     tpf,
                     &full_rope,
                     layer_idx == last_idx,
+                    use_sage_dense,
                 )?,
                 GpuBlockSlot::HostStaged(host) => {
                     batch.commit_and_wait()?;
@@ -882,6 +897,7 @@ impl MovieRollDitEngine for GpuMovieRollDit {
                         tpf,
                         &full_rope,
                         layer_idx == last_idx,
+                        use_sage_dense,
                     )?;
                     off_batch.commit_and_wait()?;
                     batch = self.gpu.begin_batch()?;
@@ -982,6 +998,7 @@ impl MovieRollDitEngine for GpuMovieRollDit {
                         tpf,
                         &sr_rope,
                         layer_idx == last_idx,
+                        use_sage_dense,
                     )?,
                     GpuBlockSlot::HostStaged(host) => {
                         batch.commit_and_wait()?;
@@ -998,6 +1015,7 @@ impl MovieRollDitEngine for GpuMovieRollDit {
                             tpf,
                             &sr_rope,
                             layer_idx == last_idx,
+                            use_sage_dense,
                         )?;
                         off_batch.commit_and_wait()?;
                         batch = self.gpu.begin_batch()?;
@@ -1021,7 +1039,7 @@ impl MovieRollDitEngine for GpuMovieRollDit {
         // (up to ~30 frames / ~5.3 GiB across 4 events), whereas normal `denoise_window` only
         // needs 12 frames (~2.4 GiB). Release the oversized scratch immediately so subsequent
         // VAE decoding and denoising steps do not retain ~2.9 GiB of permanent bloat.
-        if total_frames > 12 {
+        if total_frames > 24 {
             use tensa_core::Backend as _;
             self.gpu
                 .shared_backend()

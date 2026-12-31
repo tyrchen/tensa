@@ -19,6 +19,16 @@ pub enum GpuWeightStorage {
         /// Per-row `f32` scales on device.
         scales_f32: SharedBuffer,
     },
+    /// Rowwise FP8 E4M3 weights (`[out_features, in_features]` `u8`) + per-row `f32` scales
+    /// (`[out_features]`) for SM89+/SM120 native `cuBLASLt` FP8 Tensor Core GEMMs
+    /// (`clade:DES-592`).
+    #[cfg(feature = "cuda")]
+    Fp8Rowwise {
+        /// FP8 E4M3 weight matrix on device (1 byte/param, zero extra VRAM vs INT8).
+        weight_fp8: SharedBuffer,
+        /// Per-row `f32` scales on device.
+        scales_f32: SharedBuffer,
+    },
 }
 
 /// GPU-resident linear layer (`Y[M, N] = X[M, K] @ W[N, K]^T + bias`).
@@ -141,8 +151,6 @@ impl GpuLinear {
                 scales_f32.len()
             )));
         }
-        let weight_i8 = gpu.buffer_from_slice(weight_i8_bytes)?;
-        let scales_buf = gpu.buffer_from_slice(scales_f32)?;
         let b_buf = match bias_f32 {
             Some(b) => {
                 if b.len() != out_features {
@@ -155,6 +163,36 @@ impl GpuLinear {
             }
             None => None,
         };
+        #[cfg(feature = "cuda")]
+        if gpu.supports_cuda_fp8_tensor_cores()
+            && std::env::var_os("MOVIEROLL_DISABLE_FP8_DIT").is_none()
+            && out_features >= 16
+            && in_features >= 16
+            && out_features.is_multiple_of(16)
+            && in_features.is_multiple_of(16)
+            && expected >= 262_144
+        {
+            const I8_TO_E4M3_GAIN: f32 = tensa_core::F8E4M3_MAX / 127.0;
+            const E4M3_TO_I8_INV: f32 = 127.0 / tensa_core::F8E4M3_MAX;
+            let w_fp8: Vec<u8> = weight_i8_bytes
+                .iter()
+                .map(|&b| tensa_core::f32_to_f8e4m3(f32::from(b as i8) * I8_TO_E4M3_GAIN))
+                .collect();
+            let s_fp8: Vec<f32> = scales_f32.iter().map(|&s| s * E4M3_TO_I8_INV).collect();
+            let weight_fp8 = gpu.buffer_from_slice(&w_fp8)?;
+            let scales_buf = gpu.buffer_from_slice(&s_fp8)?;
+            return Ok(Self {
+                out_features,
+                in_features,
+                storage: GpuWeightStorage::Fp8Rowwise {
+                    weight_fp8,
+                    scales_f32: scales_buf,
+                },
+                bias: b_buf,
+            });
+        }
+        let weight_i8 = gpu.buffer_from_slice(weight_i8_bytes)?;
+        let scales_buf = gpu.buffer_from_slice(scales_f32)?;
         Ok(Self {
             out_features,
             in_features,
@@ -246,6 +284,46 @@ impl GpuLinear {
                     })
                 }
             }
+            #[cfg(feature = "cuda")]
+            GpuWeightStorage::Fp8Rowwise {
+                weight_fp8,
+                scales_f32,
+            } => {
+                if gpu.try_linear_fp8_w8a8_cuda(
+                    batch,
+                    x,
+                    weight_fp8,
+                    scales_f32,
+                    bias,
+                    y,
+                    m,
+                    self.in_features,
+                    self.out_features,
+                )? {
+                    return Ok(());
+                }
+                let bytes = self.out_features * self.in_features * 2;
+                gpu.with_dequant_scratch(bytes, |scratch| {
+                    gpu.dequant_fp8_rowwise_bf16(
+                        batch,
+                        BufferSlice::whole(weight_fp8),
+                        BufferSlice::whole(scales_f32),
+                        BufferSlice::whole(scratch),
+                        self.out_features,
+                        self.in_features,
+                    )?;
+                    gpu.linear_bf16(
+                        batch,
+                        x,
+                        scratch,
+                        bias,
+                        y,
+                        m,
+                        self.in_features,
+                        self.out_features,
+                    )
+                })
+            }
         }
     }
 
@@ -258,6 +336,11 @@ impl GpuLinear {
                 weight_i8,
                 scales_f32,
             } => weight_i8.byte_len() + scales_f32.byte_len(),
+            #[cfg(feature = "cuda")]
+            GpuWeightStorage::Fp8Rowwise {
+                weight_fp8,
+                scales_f32,
+            } => weight_fp8.byte_len() + scales_f32.byte_len(),
         };
         let b = self.bias.as_ref().map_or(0, SharedBuffer::byte_len);
         w + b

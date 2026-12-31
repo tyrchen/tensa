@@ -9,6 +9,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     time::Instant,
 };
@@ -27,7 +28,7 @@ use crate::{
     },
     dit::{MovieRollDit, MovieRollDitEngine},
     text::{DEFAULT_PROMPT_CACHE_CAPACITY, EncodedPrompt, PromptEmbedLruCache, TextConditioner},
-    vae::{RgbFrame, StreamingVae},
+    vae::{DecoderStreamState, RgbFrame, StreamingVae},
 };
 
 /// Progress event emitted after each stage or decoded chunk.
@@ -98,6 +99,7 @@ pub struct MovieRollPipeline {
     vae: Arc<dyn StreamingVae>,
     prompt_cache: Mutex<PromptEmbedLruCache>,
     attention_policy: AttentionPolicy,
+    async_vae: bool,
 }
 
 impl MovieRollPipeline {
@@ -131,6 +133,7 @@ impl MovieRollPipeline {
             vae,
             prompt_cache: Mutex::new(PromptEmbedLruCache::new(DEFAULT_PROMPT_CACHE_CAPACITY)),
             attention_policy: AttentionPolicy::Dense,
+            async_vae: true,
         }
     }
 
@@ -138,6 +141,14 @@ impl MovieRollPipeline {
     #[must_use]
     pub const fn with_attention_policy(mut self, policy: AttentionPolicy) -> Self {
         self.attention_policy = policy;
+        self
+    }
+
+    /// Enables or disables asynchronous multi-stream VAE decode overlap on full-residency GPUs
+    /// (`clade:DES-592` Round 3; enabled by default).
+    #[must_use]
+    pub const fn with_async_vae(mut self, enabled: bool) -> Self {
+        self.async_vae = enabled;
         self
     }
 
@@ -326,7 +337,8 @@ impl MovieRollPipeline {
             .map(|s| (s.start_chunk + global_offset, s.end_chunk + global_offset))
             .collect();
 
-        // 4. Rolling denoising loop.
+        // 4. Rolling denoising loop (with optional async multi-stream VAE overlap on full-residency
+        //    GPUs so 3D Causal VAE decoding runs concurrently with the next round's DiT denoising).
         let mut queue = RollingQueue::new(
             self.config.window_size,
             global_offset,
@@ -337,248 +349,365 @@ impl MovieRollPipeline {
         let mut active_latents: VecDeque<(Vec<f32>, usize)> =
             VecDeque::with_capacity(self.config.window_size);
         let mut dense_transition_remaining = 0usize;
+        let use_async_vae = self.async_vae
+            && vram_plan.resident_blocks == self.dit.num_blocks()
+            && !vram_plan.stage_text_encoder_release;
+        let max_vae_chunk = self.config.vae_stream_decode_max_chunk_size.max(1);
+        let elems_per_frame = tpf * lat_c;
 
-        while let Some(plan) = queue.next_round()? {
-            if is_cancelled(cancel) {
-                return Err(MovieRollError::Cancelled);
-            }
-
-            if let Some(pushed) = plan.pushed_chunk {
-                let mut noise = vec![0.0_f32; pushed.latent_frames * tpf * lat_c];
-                rng.fill_normal_f32(&mut noise);
-                active_latents.push_back((noise, pushed.latent_frames));
-            }
-
-            let chunk_frames_and_ages: Vec<(usize, usize)> = plan
-                .active_window
-                .iter()
-                .map(|c| (c.latent_frames, c.age_slots))
-                .collect();
-            let window_frames: usize = chunk_frames_and_ages.iter().map(|&(f, _)| f).sum();
-            let event_cond = encoded_events
-                .get(plan.active_event_index)
-                .ok_or_else(|| MovieRollError::Invariant("active event index OOB".to_owned()))?;
-            let text_cond = event_cond.as_text_condition();
-            let in_transition = dense_transition_remaining > 0;
-
-            // Concatenate active window latents into contiguous `[window_frames * tpf * lat_c]`.
-            let t_dit = Instant::now();
-            let mut window_buf = Vec::with_capacity(window_frames * tpf * lat_c);
-            for (buf, _) in &active_latents {
-                window_buf.extend_from_slice(buf);
-            }
-
-            for local_step in 0..sched_wrap.steps_per_window() {
-                if is_cancelled(cancel) {
-                    return Err(MovieRollError::Cancelled);
-                }
-                let step_spec = sched_wrap.window_step_spec(&chunk_frames_and_ages, local_step)?;
-                let mut velocity = self.dit.denoise_window(
-                    &window_buf,
-                    window_frames,
-                    &step_spec.frame_timesteps,
-                    &text_cond,
-                    &rope_table,
-                    &kv_cache,
-                    self.attention_policy,
-                    in_transition,
-                )?;
-
-                if let (Some(cfg), Some(neg)) = (anneal_cfg, neg_encoded.as_ref()) {
-                    let neg_cond = neg.as_text_condition();
-                    let uncond_vel = self.dit.denoise_window(
-                        &window_buf,
-                        window_frames,
-                        &step_spec.frame_timesteps,
-                        &neg_cond,
-                        &rope_table,
-                        &kv_cache,
-                        self.attention_policy,
-                        in_transition,
-                    )?;
-                    let elems_per_frame = tpf * lat_c;
-                    for (f, &t_val) in step_spec.frame_timesteps.iter().enumerate() {
-                        let scale = cfg.scale_for_timestep(t_val);
-                        let start = f * elems_per_frame;
-                        let end = start + elems_per_frame;
-                        if let (Some(vc), Some(vu)) =
-                            (velocity.get_mut(start..end), uncond_vel.get(start..end))
-                        {
-                            for (c_val, &u_val) in vc.iter_mut().zip(vu.iter()) {
-                                *c_val = u_val + scale * (*c_val - u_val);
-                            }
+        std::thread::scope(|scope| -> Result<()> {
+            let (mut tx_job, rx_done, vae_worker, mut sync_vae_state) = if use_async_vae {
+                let (tx_j, rx_j) = mpsc::sync_channel::<VaeDecodeJob>(1);
+                let (tx_d, rx_d) = mpsc::channel::<Result<(DecodedChunk, u64)>>();
+                let vae_ref = Arc::clone(&self.vae);
+                let worker = scope.spawn(move || {
+                    let mut worker_vae_state = vae_state;
+                    while let Ok(job) = rx_j.recv() {
+                        if is_cancelled(cancel) {
+                            let _ = tx_d.send(Err(MovieRollError::Cancelled));
+                            break;
+                        }
+                        let t_v = Instant::now();
+                        let res = decode_chunk_subsplit(
+                            vae_ref.as_ref(),
+                            &job.clean_latent,
+                            job.clean_frames,
+                            max_vae_chunk,
+                            elems_per_frame,
+                            lh,
+                            lw,
+                            &mut worker_vae_state,
+                        )
+                        .map(|frames| {
+                            (
+                                DecodedChunk {
+                                    global_chunk_index: job.global_chunk_index,
+                                    event_index: job.event_index,
+                                    frames,
+                                },
+                                t_v.elapsed().as_millis() as u64,
+                            )
+                        });
+                        let is_err = res.is_err();
+                        if tx_d.send(res).is_err() || is_err {
+                            break;
                         }
                     }
-                }
+                });
+                (Some(tx_j), Some(rx_d), Some(worker), None)
+            } else {
+                (None, None, None, Some(vae_state))
+            };
 
-                sched_wrap.scheduler().euler_step_in_place(
-                    &mut window_buf,
-                    &velocity,
-                    &step_spec.frame_step_indices,
-                )?;
-            }
-
-            // Scatter updated window latents back into per-chunk buffers.
-            let mut cursor = 0usize;
-            for (buf, frames) in &mut active_latents {
-                let len = *frames * tpf * lat_c;
-                if let Some(slice) = window_buf.get(cursor..cursor + len) {
-                    buf.copy_from_slice(slice);
-                }
-                cursor += len;
-            }
-
-            let dit_ms = t_dit.elapsed().as_millis() as u64;
-            let mut kv_ms = 0u64;
-            let mut vae_ms = 0u64;
-            let mut chunk_cb_ms = 0u64;
-
-            dense_transition_remaining = dense_transition_remaining.saturating_sub(1);
-
-            // Pop and emit clean chunk if completed this round.
-            if let Some((popped, action)) = plan.popped_clean {
-                let (clean_latent, clean_frames) = active_latents.pop_front().ok_or_else(|| {
-                    MovieRollError::Invariant("active_latents empty on clean chunk pop".to_owned())
-                })?;
-                clean_history.push((clean_latent.clone(), clean_frames));
-
-                let t_kv = Instant::now();
-                match action {
-                    ChunkAction::EncodeToKvCache { event_transition } => {
-                        if event_transition {
-                            dense_transition_remaining = match self.attention_policy {
-                                AttentionPolicy::Dense => self.config.window_size,
-                                AttentionPolicy::ProtectedBlockSparse {
-                                    dense_transition_windows,
-                                    ..
-                                } => dense_transition_windows,
-                            };
-                        }
-                        let trigger = if event_transition {
-                            Some(RecomputeTrigger::EventTransition)
-                        } else if self.config.kv_recompute_enabled
-                            && kv_cache.should_recompute_on_threshold()
-                        {
-                            Some(RecomputeTrigger::ThresholdReached)
-                        } else {
-                            None
-                        };
-
-                        let did_recompute = if let Some(trig) = trigger
-                            && self.config.kv_recompute_enabled
-                        {
-                            let sel = select_recompute_chunks(
-                                clean_history.len(),
-                                &event_boundaries,
-                                self.config.kv_recompute_recent_k,
-                                trig,
-                                self.config.sampling_mode,
-                            )?;
-                            if sel.should_recompute {
-                                // Apply context noise once per kept chunk (preserving clean I2V
-                                // anchor chunk 0 under Base mode) and atomically rebuild both
-                                // full-history and sink-recent caches.
-                                let mut noised_storage: Vec<(Vec<f32>, usize)> =
-                                    Vec::with_capacity(sel.kept_chunk_indices.len());
-                                for &idx in &sel.kept_chunk_indices {
-                                    let (lat, frames) =
-                                        clean_history.get(idx).ok_or_else(|| {
-                                            MovieRollError::Invariant(
-                                                "recompute chunk index OOB".to_owned(),
-                                            )
-                                        })?;
-                                    let perturbed = if idx == 0
-                                        && req.task == TaskMode::I2v
-                                        && self.config.sampling_mode == SamplingMode::Base
-                                    {
-                                        lat.clone()
-                                    } else {
-                                        apply_context_noise(lat, context_noise, &mut rng)?
-                                    };
-                                    noised_storage.push((perturbed, *frames));
-                                }
-                                let kept_refs: Vec<(&[f32], usize)> = noised_storage
-                                    .iter()
-                                    .map(|(v, f)| (v.as_slice(), *f))
-                                    .collect();
-                                self.dit.recompute_kv_cache(
-                                    &kept_refs,
-                                    &rope_table,
-                                    &mut kv_cache,
-                                )?;
-                                kv_recompute_count += 1;
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-
-                        if !did_recompute {
-                            let kv_input =
-                                apply_context_noise(&clean_latent, context_noise, &mut rng)?;
-                            self.dit.encode_clean_chunk_to_kv(
-                                &kv_input,
-                                clean_frames,
-                                &rope_table,
-                                &mut kv_cache,
-                            )?;
-                        }
+            let loop_res: Result<()> = (|| {
+                while let Some(plan) = queue.next_round()? {
+                    if is_cancelled(cancel) {
+                        return Err(MovieRollError::Cancelled);
                     }
-                    ChunkAction::EmitFinalSkipKv => {}
-                }
-                kv_ms = t_kv.elapsed().as_millis() as u64;
 
-                // Split large clean chunks by `vae_stream_decode_max_chunk_size` to cap peak VAE
-                // activation VRAM (e.g. T2V chunk 0 of 5 latent frames -> `[4, 1]`).
-                let t_vae = Instant::now();
-                let max_vae_chunk = self.config.vae_stream_decode_max_chunk_size.max(1);
-                let elems_per_frame = tpf * lat_c;
-                let mut decoded = Vec::new();
-                let mut f_off = 0usize;
-                while f_off < clean_frames {
-                    let sub_frames = (clean_frames - f_off).min(max_vae_chunk);
-                    let sub_slice = clean_latent
-                        .get(f_off * elems_per_frame..(f_off + sub_frames) * elems_per_frame)
-                        .ok_or_else(|| {
-                            MovieRollError::Invariant("VAE sub-chunk latent slice OOB".to_owned())
+                    if let Some(pushed) = plan.pushed_chunk {
+                        let mut noise = vec![0.0_f32; pushed.latent_frames * tpf * lat_c];
+                        rng.fill_normal_f32(&mut noise);
+                        active_latents.push_back((noise, pushed.latent_frames));
+                    }
+
+                    let chunk_frames_and_ages: Vec<(usize, usize)> = plan
+                        .active_window
+                        .iter()
+                        .map(|c| (c.latent_frames, c.age_slots))
+                        .collect();
+                    let window_frames: usize = chunk_frames_and_ages.iter().map(|&(f, _)| f).sum();
+                    let event_cond =
+                        encoded_events.get(plan.active_event_index).ok_or_else(|| {
+                            MovieRollError::Invariant("active event index OOB".to_owned())
                         })?;
-                    let mut sub_frames_rgb = self.vae.decode_chunk_streaming(
-                        sub_slice,
-                        sub_frames,
-                        lh,
-                        lw,
-                        &mut vae_state,
-                    )?;
-                    decoded.append(&mut sub_frames_rgb);
-                    f_off += sub_frames;
-                }
-                vae_ms = t_vae.elapsed().as_millis() as u64;
-                total_frames += decoded.len();
-                chunks_emitted += 1;
-                let t_cb = Instant::now();
-                on_chunk(DecodedChunk {
-                    global_chunk_index: popped.global_chunk_index,
-                    event_index: popped.event_index,
-                    frames: decoded,
-                })?;
-                chunk_cb_ms = t_cb.elapsed().as_millis() as u64;
-            }
+                    let text_cond = event_cond.as_text_condition();
+                    let in_transition = dense_transition_remaining > 0;
 
-            let done_rounds = plan.round_index + 1;
-            on_progress(MovieRollProgress {
-                stage: "rolling".to_owned(),
-                round: done_rounds,
-                total_rounds,
-                frames_emitted: total_frames,
-                fraction: (done_rounds as f32) / (total_rounds.max(1) as f32),
-                dit_ms,
-                kv_ms,
-                vae_ms,
-                chunk_cb_ms,
-            });
-        }
+                    // Concatenate active window latents into contiguous
+                    // `[window_frames * tpf * lat_c]`.
+                    let t_dit = Instant::now();
+                    let mut window_buf = Vec::with_capacity(window_frames * tpf * lat_c);
+                    for (buf, _) in &active_latents {
+                        window_buf.extend_from_slice(buf);
+                    }
+
+                    for local_step in 0..sched_wrap.steps_per_window() {
+                        if is_cancelled(cancel) {
+                            return Err(MovieRollError::Cancelled);
+                        }
+                        let step_spec =
+                            sched_wrap.window_step_spec(&chunk_frames_and_ages, local_step)?;
+                        let mut velocity = self.dit.denoise_window(
+                            &window_buf,
+                            window_frames,
+                            &step_spec.frame_timesteps,
+                            &text_cond,
+                            &rope_table,
+                            &kv_cache,
+                            self.attention_policy,
+                            in_transition,
+                        )?;
+
+                        if let (Some(cfg), Some(neg)) = (anneal_cfg, neg_encoded.as_ref()) {
+                            let neg_cond = neg.as_text_condition();
+                            let uncond_vel = self.dit.denoise_window(
+                                &window_buf,
+                                window_frames,
+                                &step_spec.frame_timesteps,
+                                &neg_cond,
+                                &rope_table,
+                                &kv_cache,
+                                self.attention_policy,
+                                in_transition,
+                            )?;
+                            for (f, &t_val) in step_spec.frame_timesteps.iter().enumerate() {
+                                let scale = cfg.scale_for_timestep(t_val);
+                                let start = f * elems_per_frame;
+                                let end = start + elems_per_frame;
+                                if let (Some(vc), Some(vu)) =
+                                    (velocity.get_mut(start..end), uncond_vel.get(start..end))
+                                {
+                                    for (c_val, &u_val) in vc.iter_mut().zip(vu.iter()) {
+                                        *c_val = u_val + scale * (*c_val - u_val);
+                                    }
+                                }
+                            }
+                        }
+
+                        sched_wrap.scheduler().euler_step_in_place(
+                            &mut window_buf,
+                            &velocity,
+                            &step_spec.frame_step_indices,
+                        )?;
+                    }
+
+                    // Scatter updated window latents back into per-chunk buffers.
+                    let mut cursor = 0usize;
+                    for (buf, frames) in &mut active_latents {
+                        let len = *frames * tpf * lat_c;
+                        if let Some(slice) = window_buf.get(cursor..cursor + len) {
+                            buf.copy_from_slice(slice);
+                        }
+                        cursor += len;
+                    }
+
+                    let dit_ms = t_dit.elapsed().as_millis() as u64;
+                    let mut kv_ms = 0u64;
+                    let mut vae_ms = 0u64;
+                    let mut chunk_cb_ms = 0u64;
+
+                    dense_transition_remaining = dense_transition_remaining.saturating_sub(1);
+
+                    // Drain any async VAE chunks that finished during this round's DiT step.
+                    if let Some(ref rx) = rx_done {
+                        while let Ok(item) = rx.try_recv() {
+                            let (chunk, v_ms) = item?;
+                            vae_ms = vae_ms.saturating_add(v_ms);
+                            total_frames += chunk.frames.len();
+                            chunks_emitted += 1;
+                            let t_cb = Instant::now();
+                            on_chunk(chunk)?;
+                            chunk_cb_ms =
+                                chunk_cb_ms.saturating_add(t_cb.elapsed().as_millis() as u64);
+                        }
+                    }
+
+                    // Pop and emit clean chunk if completed this round.
+                    if let Some((popped, action)) = plan.popped_clean {
+                        let (clean_latent, clean_frames) =
+                            active_latents.pop_front().ok_or_else(|| {
+                                MovieRollError::Invariant(
+                                    "active_latents empty on clean chunk pop".to_owned(),
+                                )
+                            })?;
+                        clean_history.push((clean_latent.clone(), clean_frames));
+
+                        let t_kv = Instant::now();
+                        match action {
+                            ChunkAction::EncodeToKvCache { event_transition } => {
+                                if event_transition {
+                                    dense_transition_remaining = match self.attention_policy {
+                                        AttentionPolicy::Dense => self.config.window_size,
+                                        AttentionPolicy::ProtectedBlockSparse {
+                                            dense_transition_windows,
+                                            ..
+                                        } => dense_transition_windows,
+                                    };
+                                }
+                                let trigger = if event_transition {
+                                    Some(RecomputeTrigger::EventTransition)
+                                } else if self.config.kv_recompute_enabled
+                                    && kv_cache.should_recompute_on_threshold()
+                                {
+                                    Some(RecomputeTrigger::ThresholdReached)
+                                } else {
+                                    None
+                                };
+
+                                let did_recompute = if let Some(trig) = trigger
+                                    && self.config.kv_recompute_enabled
+                                {
+                                    let sel = select_recompute_chunks(
+                                        clean_history.len(),
+                                        &event_boundaries,
+                                        self.config.kv_recompute_recent_k,
+                                        trig,
+                                        self.config.sampling_mode,
+                                    )?;
+                                    if sel.should_recompute {
+                                        let mut noised_storage: Vec<(Vec<f32>, usize)> =
+                                            Vec::with_capacity(sel.kept_chunk_indices.len());
+                                        for &idx in &sel.kept_chunk_indices {
+                                            let (lat, frames) =
+                                                clean_history.get(idx).ok_or_else(|| {
+                                                    MovieRollError::Invariant(
+                                                        "recompute chunk index OOB".to_owned(),
+                                                    )
+                                                })?;
+                                            let perturbed = if idx == 0
+                                                && req.task == TaskMode::I2v
+                                                && self.config.sampling_mode == SamplingMode::Base
+                                            {
+                                                lat.clone()
+                                            } else {
+                                                apply_context_noise(lat, context_noise, &mut rng)?
+                                            };
+                                            noised_storage.push((perturbed, *frames));
+                                        }
+                                        let kept_refs: Vec<(&[f32], usize)> = noised_storage
+                                            .iter()
+                                            .map(|(v, f)| (v.as_slice(), *f))
+                                            .collect();
+                                        self.dit.recompute_kv_cache(
+                                            &kept_refs,
+                                            &rope_table,
+                                            &mut kv_cache,
+                                        )?;
+                                        kv_recompute_count += 1;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+
+                                if !did_recompute {
+                                    let kv_input = apply_context_noise(
+                                        &clean_latent,
+                                        context_noise,
+                                        &mut rng,
+                                    )?;
+                                    self.dit.encode_clean_chunk_to_kv(
+                                        &kv_input,
+                                        clean_frames,
+                                        &rope_table,
+                                        &mut kv_cache,
+                                    )?;
+                                }
+                            }
+                            ChunkAction::EmitFinalSkipKv => {}
+                        }
+                        kv_ms = t_kv.elapsed().as_millis() as u64;
+
+                        if let Some(ref tx) = tx_job {
+                            if tx
+                                .send(VaeDecodeJob {
+                                    clean_latent,
+                                    clean_frames,
+                                    global_chunk_index: popped.global_chunk_index,
+                                    event_index: popped.event_index,
+                                })
+                                .is_err()
+                            {
+                                // Surface the underlying worker error from `rx_done`.
+                                if let Some(ref rx) = rx_done
+                                    && let Ok(res) = rx.recv()
+                                {
+                                    let _ = res?;
+                                }
+                                return Err(MovieRollError::Invariant(
+                                    "async VAE worker channel closed unexpectedly".to_owned(),
+                                ));
+                            }
+                        } else if let Some(ref mut st) = sync_vae_state {
+                            let t_vae = Instant::now();
+                            let decoded = decode_chunk_subsplit(
+                                self.vae.as_ref(),
+                                &clean_latent,
+                                clean_frames,
+                                max_vae_chunk,
+                                elems_per_frame,
+                                lh,
+                                lw,
+                                st,
+                            )?;
+                            vae_ms = t_vae.elapsed().as_millis() as u64;
+                            total_frames += decoded.len();
+                            chunks_emitted += 1;
+                            let t_cb = Instant::now();
+                            on_chunk(DecodedChunk {
+                                global_chunk_index: popped.global_chunk_index,
+                                event_index: popped.event_index,
+                                frames: decoded,
+                            })?;
+                            chunk_cb_ms = t_cb.elapsed().as_millis() as u64;
+                        }
+                    }
+
+                    let done_rounds = plan.round_index + 1;
+                    // On the final round, close the VAE queue and drain remaining decoded chunks so
+                    // the final progress event reports the exact final frame count.
+                    if done_rounds == total_rounds {
+                        drop(tx_job.take());
+                        if let Some(ref rx) = rx_done {
+                            while let Ok(item) = rx.recv() {
+                                let (chunk, v_ms) = item?;
+                                vae_ms = vae_ms.saturating_add(v_ms);
+                                total_frames += chunk.frames.len();
+                                chunks_emitted += 1;
+                                let t_cb = Instant::now();
+                                on_chunk(chunk)?;
+                                chunk_cb_ms =
+                                    chunk_cb_ms.saturating_add(t_cb.elapsed().as_millis() as u64);
+                            }
+                        }
+                    }
+
+                    on_progress(MovieRollProgress {
+                        stage: "rolling".to_owned(),
+                        round: done_rounds,
+                        total_rounds,
+                        frames_emitted: total_frames,
+                        fraction: (done_rounds as f32) / (total_rounds.max(1) as f32),
+                        dit_ms,
+                        kv_ms,
+                        vae_ms,
+                        chunk_cb_ms,
+                    });
+                }
+                Ok(())
+            })();
+
+            drop(tx_job);
+            if loop_res.is_ok()
+                && let Some(ref rx) = rx_done
+            {
+                while let Ok(item) = rx.recv() {
+                    let (chunk, _) = item?;
+                    total_frames += chunk.frames.len();
+                    chunks_emitted += 1;
+                    on_chunk(chunk)?;
+                }
+            }
+            if let Some(worker) = vae_worker {
+                worker.join().map_err(|_| {
+                    MovieRollError::Invariant("async VAE worker thread panicked".to_owned())
+                })?;
+            }
+            loop_res
+        })?;
 
         self.dit.clear_scratch();
         let rollout_ms = t_rollout.elapsed().as_millis() as u64;
@@ -612,6 +741,41 @@ impl MovieRollPipeline {
         }
         Ok((encoded, false))
     }
+}
+
+struct VaeDecodeJob {
+    clean_latent: Vec<f32>,
+    clean_frames: usize,
+    global_chunk_index: usize,
+    event_index: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_chunk_subsplit(
+    vae: &dyn StreamingVae,
+    clean_latent: &[f32],
+    clean_frames: usize,
+    max_vae_chunk: usize,
+    elems_per_frame: usize,
+    lh: usize,
+    lw: usize,
+    vae_state: &mut DecoderStreamState,
+) -> Result<Vec<RgbFrame>> {
+    let mut decoded = Vec::new();
+    let mut f_off = 0usize;
+    while f_off < clean_frames {
+        let sub_frames = (clean_frames - f_off).min(max_vae_chunk);
+        let sub_slice = clean_latent
+            .get(f_off * elems_per_frame..(f_off + sub_frames) * elems_per_frame)
+            .ok_or_else(|| {
+                MovieRollError::Invariant("VAE sub-chunk latent slice OOB".to_owned())
+            })?;
+        let mut sub_frames_rgb =
+            vae.decode_chunk_streaming(sub_slice, sub_frames, lh, lw, vae_state)?;
+        decoded.append(&mut sub_frames_rgb);
+        f_off += sub_frames;
+    }
+    Ok(decoded)
 }
 
 fn is_cancelled(flag: Option<&AtomicBool>) -> bool {
