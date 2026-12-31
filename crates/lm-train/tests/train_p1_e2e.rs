@@ -835,29 +835,48 @@ fn test_train_p1_shared_weight_bridge_metal() {
 }
 
 #[cfg(feature = "cuda")]
+fn try_cuda_context() -> Option<Arc<tensa_cuda::CudaContext>> {
+    match tensa_cuda::CudaContext::with_ordinal(0) {
+        Ok(ctx) => Some(Arc::new(ctx)),
+        Err(err) => {
+            eprintln!("skipping CUDA test (no CUDA device available): {err}");
+            None
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
 #[test]
 fn test_train_p1_full_step_graph_and_invalidation_cuda() {
-    let cuda = Arc::new(tensa_cuda::CudaContext::with_ordinal(0).expect("cuda 0"));
+    let Some(cuda) = try_cuda_context() else {
+        return;
+    };
     verify_full_step_graph_equivalence_and_invalidation(cuda, "cuda");
 }
 
 #[cfg(feature = "cuda")]
 #[test]
 fn test_train_p1_varlen_zero_leakage_and_telemetry_cuda() {
-    let cuda = Arc::new(tensa_cuda::CudaContext::with_ordinal(0).expect("cuda 0"));
+    let Some(cuda) = try_cuda_context() else {
+        return;
+    };
     verify_varlen_zero_cross_doc_leakage_and_telemetry(cuda, "cuda");
 }
 
 #[cfg(feature = "cuda")]
 #[test]
 fn test_train_p1_fp8_linear_parity_and_fallback_cuda() {
-    let cuda = Arc::new(tensa_cuda::CudaContext::with_ordinal(0).expect("cuda 0"));
+    let Some(cuda) = try_cuda_context() else {
+        return;
+    };
     verify_fp8_linear_parity_and_fallback(cuda, "cuda");
 }
 
 #[cfg(feature = "cuda")]
 #[test]
 fn test_train_p1_shared_weight_bridge_cuda() {
-    let cuda = Arc::new(tensa_cuda::CudaContext::with_ordinal(0).expect("cuda 0"));
+    let Some(cuda) = try_cuda_context() else {
+        return;
+    };
     verify_shared_base_model_bridge(cuda, "cuda");
 }
