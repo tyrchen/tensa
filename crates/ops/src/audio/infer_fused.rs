@@ -96,6 +96,44 @@ pub struct AudioInferSnakeParams {
     pub seq_len: u32,
 }
 
+/// Parameters for `audio_infer_snake_beta_f32` (`clade:RFC-175`, `clade:DES-598`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioInferSnakeBetaParams {
+    /// Channel count (`C`).
+    pub channels: u32,
+    /// Sequence length (`T`).
+    pub seq_len: u32,
+    /// `1` if `alpha` and `beta` are stored in log-scale (`exp(alpha)`, `exp(beta)`), `0` linear.
+    pub log_scale: u32,
+    /// Alignment padding (`0`).
+    pub pad0: u32,
+}
+const _: () = assert!(size_of::<AudioInferSnakeBetaParams>() == 16);
+
+/// Parameters for `audio_infer_causal_transconv1d_step_f32` (`clade:RFC-175`, `clade:DES-598`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioInferCausalTransConv1dParams {
+    /// Input channels (`C_in`).
+    pub c_in: u32,
+    /// Output channels (`C_out`).
+    pub c_out: u32,
+    /// Input temporal length (`T_in`).
+    pub t_in: u32,
+    /// Transposed convolution kernel width (`K`).
+    pub kernel_size: u32,
+    /// Temporal upsampling stride (`S`).
+    pub stride: u32,
+    /// Right causal overlap length (`K - S`).
+    pub right_pad: u32,
+    /// `1` to add `bias[c_out]` to emitted outputs, `0` otherwise.
+    pub has_bias: u32,
+    /// Alignment padding (`0`).
+    pub pad0: u32,
+}
+const _: () = assert!(size_of::<AudioInferCausalTransConv1dParams>() == 32);
+
 /// Parameters for `audio_infer_nearest_upsample_ct_f32`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -885,6 +923,83 @@ impl<B: Backend> SharedAudioInferOps<B> {
             ),
             (32, 1, 1),
         )
+    }
+
+    /// Applies SnakeBeta activation in FP32: `y = x + sin^2(a * x) / (b + 1e-9)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel dispatch errors.
+    pub fn snake_beta_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        alpha: B::View<'_>,
+        beta: B::View<'_>,
+        y: B::View<'_>,
+        params: AudioInferSnakeBetaParams,
+    ) -> Result<()> {
+        if params.channels == 0 || params.seq_len == 0 {
+            return Ok(());
+        }
+        enc.set_kernel(&self.snake_beta_f32)?;
+        enc.set_buffer(0, x)?;
+        enc.set_buffer(1, alpha)?;
+        enc.set_buffer(2, beta)?;
+        enc.set_buffer(3, y)?;
+        enc.set_bytes(4, &params)?;
+        enc.dispatch_threadgroups(
+            (
+                (params.seq_len as usize).div_ceil(64),
+                params.channels as usize,
+                1,
+            ),
+            (64, 1, 1),
+        )
+    }
+
+    /// Streaming causal transposed 1D convolution with overlap-add state update.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if `stride == 0` or `kernel_size < stride`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn causal_transconv1d_step_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        weight: B::View<'_>,
+        bias: B::View<'_>,
+        overlap_in: B::View<'_>,
+        y: B::View<'_>,
+        overlap_out: B::View<'_>,
+        params: AudioInferCausalTransConv1dParams,
+    ) -> Result<()> {
+        if params.c_in == 0 || params.c_out == 0 || params.t_in == 0 {
+            return Ok(());
+        }
+        if params.stride == 0 || params.kernel_size < params.stride {
+            return Err(BackendError::InvalidArgs {
+                kernel: "SharedAudioInferOps::causal_transconv1d_step_f32",
+                reason: "stride must be > 0 and kernel_size >= stride".to_owned(),
+            });
+        }
+        let raw_len = (params.t_in as usize)
+            .checked_mul(params.stride as usize)
+            .and_then(|v| v.checked_add(params.right_pad as usize))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "SharedAudioInferOps::causal_transconv1d_step_f32",
+                reason: "output length overflow".to_owned(),
+            })?;
+        enc.set_kernel(&self.causal_transconv1d_step_f32)?;
+        enc.set_buffer(0, x)?;
+        enc.set_buffer(1, weight)?;
+        enc.set_buffer(2, bias)?;
+        enc.set_buffer(3, overlap_in)?;
+        enc.set_buffer(4, y)?;
+        enc.set_buffer(5, overlap_out)?;
+        enc.set_bytes(6, &params)?;
+        enc.dispatch_threadgroups((raw_len.div_ceil(64), params.c_out as usize, 1), (64, 1, 1))
     }
 }
 

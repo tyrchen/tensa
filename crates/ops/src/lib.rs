@@ -42,6 +42,7 @@ mod cpu_seq_block;
 mod cpu_seq_loss;
 #[cfg(feature = "cuda")]
 pub mod cuda;
+pub mod delta_attn;
 pub mod devpos;
 pub mod distill;
 pub mod fa4;
@@ -56,6 +57,7 @@ pub mod mamba2;
 pub mod mamba2_bwd;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod metal;
+pub mod mla;
 pub mod moe_relu2;
 pub mod moe_router;
 pub mod moe_train;
@@ -65,6 +67,7 @@ pub mod optim_fused;
 pub mod paged_infer;
 pub mod qat;
 pub mod quant_ops;
+pub mod rope_shift;
 pub mod seq_block;
 pub mod seq_loss;
 pub mod train;
@@ -81,12 +84,13 @@ pub use attn_nope::{
 pub use audio::{
     AudioAdamWParams, AudioConvReorderBwdParams, AudioGemmParams, AudioInferAdaLnZeroParams,
     AudioInferAddCtParams, AudioInferBiasActParams, AudioInferBtdBctParams,
-    AudioInferCacheExtractParams, AudioInferCausalConv1dParams, AudioInferCfgEulerParams,
-    AudioInferChunkCausalSdpaParams, AudioInferConv1dIm2ColParams, AudioInferConvReorderParams,
-    AudioInferDitPackParams, AudioInferDitQkvCacheParams, AudioInferDitQkvRopeParams,
-    AudioInferElemActParams, AudioInferFlashChunkSdpaParams, AudioInferGemmOutToCtParams,
-    AudioInferGemmParams, AudioInferIm2ColParams, AudioInferNormParams, AudioInferNsfSineParams,
-    AudioInferPosEmbChunkParams, AudioInferReflectPad1Params, AudioInferSnakeParams,
+    AudioInferCacheExtractParams, AudioInferCausalConv1dParams, AudioInferCausalTransConv1dParams,
+    AudioInferCfgEulerParams, AudioInferChunkCausalSdpaParams, AudioInferConv1dIm2ColParams,
+    AudioInferConvReorderParams, AudioInferDitPackParams, AudioInferDitQkvCacheParams,
+    AudioInferDitQkvRopeParams, AudioInferElemActParams, AudioInferFlashChunkSdpaParams,
+    AudioInferGemmOutToCtParams, AudioInferGemmParams, AudioInferIm2ColParams,
+    AudioInferNormParams, AudioInferNsfSineParams, AudioInferPosEmbChunkParams,
+    AudioInferReflectPad1Params, AudioInferSnakeBetaParams, AudioInferSnakeParams,
     AudioInferStridedConv1dParams, AudioInferUpsampleParams, AudioInferWindowedMhaParams,
     AudioRopeParams, AudioSdpaParams, AudioTowerBwdOps, CAMP_EMB_DIM, CAMP_FEAT_DIM, CampPlus,
     CampPlusFbank, CampTensor, Conv1dDwParams, ElemParams, EmbedDomParams, GradScaleParams,
@@ -102,6 +106,10 @@ pub use cpu::{CpuOpsLibrary, build_cpu_train_library};
 pub use cuda::{
     SharedBf16Ops, SharedCudaOps, SharedF32Ops, SharedOpsLibrary, TENSA_CUDA_PRELUDE,
     TENSA_OPS_CUDA_BUNDLE,
+};
+pub use delta_attn::{
+    KDA_MAX_HEAD_DIM, KdaCommitParams, KdaConvParams, KdaGatedNormParams, KdaRecurrentParams,
+    SharedDeltaAttnOps,
 };
 pub use devpos::{
     DecodeStepGraph, DecodeStepGraphStats, DevicePosTable, PendingDecodeStep, decode_graph_key,
@@ -148,6 +156,10 @@ pub use mamba2_bwd::{
 pub use metal::TENSA_OPS_METALLIB;
 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
 pub use metal::{SharedBf16Ops, SharedF32Ops, SharedOpsLibrary, TENSA_OPS_METALLIB};
+pub use mla::{
+    MLA_MAX_KV_LORA_RANK, MLA_MAX_ROPE_DIM, MlaAttnParams, MlaHeadGateParams, MlaKvAppendParams,
+    MlaRopeLayout, MlaRopeParams, SharedMlaOps,
+};
 pub use moe_relu2::{
     Add3RmsNormParams, Nvfp4QuantRowsParams, Relu2ElemParams, Relu2MoeParams, SharedRelu2MoeOps,
     nvfp4_moe_preq_scratch_bytes,
@@ -187,6 +199,7 @@ pub use quant_ops::{
     RepackedMarlinAffine, SharedQuantOps, repack_affine_marlin_2d, repack_affine_marlin_3d,
     should_repack_affine_marlin,
 };
+pub use rope_shift::{RopeShiftParams, SharedRopeShiftOps};
 pub use seq_block::{
     BiasNormParams, DepthwiseConv1dParams, REL_POS_SDPA_MAX_HEAD_DIM, REL_POS_SDPA_MAX_POS_DIM,
     RelPosSdpaParams, SEQ_DWCONV_MAX_KERNEL, SharedSeqBlockFwdOps, SharedSeqBlockOps, SwooshMode,

@@ -1664,3 +1664,91 @@ DEFINE_AUDIO_INFER_PERF_KERNELS(f16, half)
 #if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
 DEFINE_AUDIO_INFER_PERF_KERNELS(bf16, bf16_t)
 #endif
+
+// ============================================================================
+// Code2Wav / Qwen3-TTS Streaming Vocoder Extensions (`clade:RFC-175`, `clade:DES-598`)
+// ============================================================================
+
+struct AudioInferSnakeBetaParams {
+    uint channels;
+    uint seq_len;
+    uint log_scale; // 1: alpha/beta stored in log space (exp(alpha), exp(beta)); 0: linear
+    uint pad0;
+};
+
+struct AudioInferCausalTransConv1dParams {
+    uint c_in;
+    uint c_out;
+    uint t_in;
+    uint kernel_size;
+    uint stride;
+    uint right_pad; // kernel_size - stride
+    uint has_bias;
+    uint pad0;
+};
+
+// Grid: (ceil(seq_len / 64), channels, 1), TG: (64, 1, 1)
+kernel void audio_infer_snake_beta_f32(
+    const device float* x [[buffer(0)]],
+    const device float* alpha [[buffer(1)]],
+    const device float* beta [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant AudioInferSnakeBetaParams& p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint t = gid.x;
+    uint c = gid.y;
+    if (t >= p.seq_len || c >= p.channels) return;
+    ulong idx = ulong(c) * p.seq_len + t;
+    float xv = x[idx];
+    float a = (p.log_scale != 0u) ? exp(alpha[c]) : alpha[c];
+    float b = (p.log_scale != 0u) ? exp(beta[c]) : beta[c];
+    float s = sin(xv * a);
+    y[idx] = xv + (s * s) / (b + 1e-9f);
+}
+
+// Streaming causal transposed 1D conv with overlap-add state (`[C_in, T_in]` -> `[C_out, T_in * S]`).
+// Weight layout: `[C_in, C_out, K]`. Output length `t_out = t_in * stride`, total raw length `t_out + right_pad`.
+// Grid: (ceil((t_in * stride + right_pad) / 64), c_out, 1), TG: (64, 1, 1)
+kernel void audio_infer_causal_transconv1d_step_f32(
+    const device float* x [[buffer(0)]],          // [c_in, t_in]
+    const device float* w [[buffer(1)]],          // [c_in, c_out, k]
+    const device float* bias [[buffer(2)]],       // [c_out]
+    const device float* overlap_in [[buffer(3)]], // [c_out, right_pad] (unused if right_pad == 0)
+    device float* y [[buffer(4)]],                // [c_out, t_in * stride]
+    device float* overlap_out [[buffer(5)]],      // [c_out, right_pad] (unused if right_pad == 0)
+    constant AudioInferCausalTransConv1dParams& p [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint out_pos = gid.x;
+    uint oc = gid.y;
+    uint t_out = p.t_in * p.stride;
+    uint raw_len = t_out + p.right_pad;
+    if (out_pos >= raw_len || oc >= p.c_out) return;
+
+    float acc = 0.0f;
+    // out_pos = ti * stride + k  =>  ti = (out_pos - k) / stride, k in [0, K)
+    uint k_end = min(p.kernel_size, out_pos + 1u);
+    for (uint k = 0u; k < k_end; ++k) {
+        uint diff = out_pos - k;
+        uint ti = diff / p.stride;
+        if (ti * p.stride == diff && ti < p.t_in) {
+            for (uint ic = 0u; ic < p.c_in; ++ic) {
+                float xv = x[ulong(ic) * p.t_in + ti];
+                float wv = w[(ulong(ic) * p.c_out + oc) * p.kernel_size + k];
+                acc = fma(xv, wv, acc);
+            }
+        }
+    }
+
+    if (out_pos < t_out) {
+        if (p.has_bias != 0u) acc += bias[oc];
+        if (out_pos < p.right_pad) {
+            acc += overlap_in[ulong(oc) * p.right_pad + out_pos];
+        }
+        y[ulong(oc) * t_out + out_pos] = acc;
+    } else if (p.right_pad > 0u) {
+        // Overlap tail excludes bias (matches upstream `_streaming_causal_transconv`).
+        overlap_out[ulong(oc) * p.right_pad + (out_pos - t_out)] = acc;
+    }
+}

@@ -1463,3 +1463,87 @@ __device__ __forceinline__ void audio_infer_chunk_causal_flash_sdpa_act_impl(
 
 DEFINE_CUDA_AUDIO_INFER_PERF_KERNELS(f16, half)
 DEFINE_CUDA_AUDIO_INFER_PERF_KERNELS(bf16, bfloat)
+
+// ============================================================================
+// Code2Wav / Qwen3-TTS Streaming Vocoder Extensions (`clade:RFC-175`, `clade:DES-598`)
+// ============================================================================
+
+struct AudioInferSnakeBetaParams {
+    uint channels;
+    uint seq_len;
+    uint log_scale;
+    uint pad0;
+};
+
+struct AudioInferCausalTransConv1dParams {
+    uint c_in;
+    uint c_out;
+    uint t_in;
+    uint kernel_size;
+    uint stride;
+    uint right_pad;
+    uint has_bias;
+    uint pad0;
+};
+
+TENSA_KERNEL audio_infer_snake_beta_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* alpha,
+    const float* beta,
+    float* y,
+    AudioInferSnakeBetaParams p
+) {
+    uint3 gid = thread_position_in_grid();
+    uint t = gid.x;
+    uint c = gid.y;
+    if (t >= p.seq_len || c >= p.channels) return;
+    ulong idx = static_cast<ulong>(c) * p.seq_len + t;
+    float xv = x[idx];
+    float a = (p.log_scale != 0u) ? expf(alpha[c]) : alpha[c];
+    float b = (p.log_scale != 0u) ? expf(beta[c]) : beta[c];
+    float s = sinf(xv * a);
+    y[idx] = xv + (s * s) / (b + 1e-9f);
+}
+
+TENSA_KERNEL audio_infer_causal_transconv1d_step_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* w,
+    const float* bias,
+    const float* overlap_in,
+    float* y,
+    float* overlap_out,
+    AudioInferCausalTransConv1dParams p
+) {
+    uint3 gid = thread_position_in_grid();
+    uint out_pos = gid.x;
+    uint oc = gid.y;
+    uint t_out = p.t_in * p.stride;
+    uint raw_len = t_out + p.right_pad;
+    if (out_pos >= raw_len || oc >= p.c_out) return;
+
+    float acc = 0.0f;
+    uint k_end = (p.kernel_size < out_pos + 1u) ? p.kernel_size : (out_pos + 1u);
+    for (uint k = 0u; k < k_end; ++k) {
+        uint diff = out_pos - k;
+        uint ti = diff / p.stride;
+        if (ti * p.stride == diff && ti < p.t_in) {
+            for (uint ic = 0u; ic < p.c_in; ++ic) {
+                float xv = x[static_cast<ulong>(ic) * p.t_in + ti];
+                float wv = w[(static_cast<ulong>(ic) * p.c_out + oc) * p.kernel_size + k];
+                acc = fmaf(xv, wv, acc);
+            }
+        }
+    }
+
+    if (out_pos < t_out) {
+        if (p.has_bias != 0u) acc += bias[oc];
+        if (out_pos < p.right_pad) {
+            acc += overlap_in[static_cast<ulong>(oc) * p.right_pad + out_pos];
+        }
+        y[static_cast<ulong>(oc) * t_out + out_pos] = acc;
+    } else if (p.right_pad > 0u) {
+        overlap_out[static_cast<ulong>(oc) * p.right_pad + (out_pos - t_out)] = acc;
+    }
+}

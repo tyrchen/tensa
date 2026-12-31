@@ -25,6 +25,9 @@ fn main() {
         include_files.push("mamba2.metal".to_owned());
         include_files.push("moe_relu2_router.metal".to_owned());
         include_files.push("attn_nope.metal".to_owned());
+        include_files.push("mla.metal".to_owned());
+        include_files.push("delta_attn.metal".to_owned());
+        include_files.push("rope_shift.metal".to_owned());
     }
     if infer_f32 {
         include_files.push("dense_f32.metal".to_owned());

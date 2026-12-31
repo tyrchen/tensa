@@ -29,10 +29,11 @@ pub use infer::{
 };
 pub use infer_fused::{
     AudioInferAddCtParams, AudioInferBtdBctParams, AudioInferCacheExtractParams,
-    AudioInferCfgEulerParams, AudioInferConv1dIm2ColParams, AudioInferDitPackParams,
-    AudioInferDitQkvCacheParams, AudioInferDitQkvRopeParams, AudioInferElemActParams,
-    AudioInferFlashChunkSdpaParams, AudioInferGemmOutToCtParams, AudioInferReflectPad1Params,
-    AudioInferSnakeParams, AudioInferStridedConv1dParams, AudioInferUpsampleParams,
+    AudioInferCausalTransConv1dParams, AudioInferCfgEulerParams, AudioInferConv1dIm2ColParams,
+    AudioInferDitPackParams, AudioInferDitQkvCacheParams, AudioInferDitQkvRopeParams,
+    AudioInferElemActParams, AudioInferFlashChunkSdpaParams, AudioInferGemmOutToCtParams,
+    AudioInferReflectPad1Params, AudioInferSnakeBetaParams, AudioInferSnakeParams,
+    AudioInferStridedConv1dParams, AudioInferUpsampleParams,
 };
 pub use params::*;
 use tensa_core::{Backend, KernelLibrary, Result};
