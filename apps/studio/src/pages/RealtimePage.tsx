@@ -1,6 +1,7 @@
 import {
   Activity,
   Brain,
+  Cpu,
   Mic,
   Phone,
   PhoneOff,
@@ -12,11 +13,14 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ModelSnapshot } from "../runtimeApi";
+import { Llada3LiveWorkbench } from "./realtime/Llada3LiveWorkbench";
 
 interface RealtimePageProps {
   models: ModelSnapshot[];
   onModelActivity: () => void;
 }
+
+type RealtimeEngine = "llada3-live" | "fish-trio";
 
 type CallState = "disconnected" | "connecting" | "idle" | "user_speaking" | "assistant_speaking";
 
@@ -95,6 +99,7 @@ export function RealtimePage({ models, onModelActivity }: RealtimePageProps) {
   const procRef = useRef<ScriptProcessorNode | null>(null);
   const nextPlayTimeRef = useRef<number>(0);
 
+  const llada3Model = models.find((m) => m.descriptor.family === "llada3-live");
   const atdModel = models.find((m) => m.descriptor.family === "fish-atd");
   const thinkerModel = models.find((m) => m.descriptor.family === "fish-thinker");
   const ttsModel =
@@ -105,6 +110,17 @@ export function RealtimePage({ models, onModelActivity }: RealtimePageProps) {
     ) ??
     models.find((m) => m.descriptor.family === "cosyvoice3" || m.descriptor.family === "voxcpm");
   const isCosyVoice3Talker = ttsModel?.descriptor.family === "cosyvoice3";
+  const hasFishTrio = Boolean(atdModel || thinkerModel);
+  const [engine, setEngine] = useState<RealtimeEngine>(() =>
+    llada3Model ? "llada3-live" : "fish-trio",
+  );
+  const userPickedEngineRef = useRef(false);
+
+  useEffect(() => {
+    if (!userPickedEngineRef.current && llada3Model && !hasFishTrio) {
+      setEngine("llada3-live");
+    }
+  }, [hasFishTrio, llada3Model]);
 
   useEffect(() => {
     let active = true;
@@ -396,15 +412,59 @@ export function RealtimePage({ models, onModelActivity }: RealtimePageProps) {
               <h1 className="text-xl font-semibold tracking-tight">Realtime Voice (Full-Duplex)</h1>
             </div>
             <p className="mt-1 text-sm opacity-65">
-              Fish Realtime1-Mini ATD (320 ms) + Thinker (35B-A3B Speech-In) +{" "}
-              {isCosyVoice3Talker ? "CosyVoice3 (24 kHz)" : "VoxCPM2"} Streaming TTS
+              {engine === "llada3-live"
+                ? "LLaDA3.0-Live · Unified Single-Model Full-Duplex S2S (AuT Left-8 + 7.9B-A1.3B KDA/MLA Thinker + 2.4B Talker/MTP + 24 kHz Code2Wav)"
+                : `Fish Realtime1-Mini ATD (320 ms) + Thinker (35B-A3B Speech-In) + ${
+                    isCosyVoice3Talker ? "CosyVoice3 (24 kHz)" : "VoxCPM2"
+                  } Streaming TTS`}
             </p>
           </div>
-          <div className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium ${badgeTone}`}>
-            <Activity className="h-3.5 w-3.5" />
-            <span>{callState.replace("_", " ").toUpperCase()}</span>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="inline-flex rounded-xl border border-black/10 bg-black/[0.03] p-0.5 dark:border-white/10 dark:bg-white/[0.04]">
+              <button
+                type="button"
+                onClick={() => {
+                  userPickedEngineRef.current = true;
+                  setEngine("llada3-live");
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium transition ${
+                  engine === "llada3-live"
+                    ? "bg-white text-[#141413] shadow-2xs dark:bg-[#262624] dark:text-[#F4F3EE]"
+                    : "opacity-65 hover:opacity-100"
+                }`}
+              >
+                <Cpu className="h-3.5 w-3.5" />
+                <span>LLaDA3.0-Live</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  userPickedEngineRef.current = true;
+                  setEngine("fish-trio");
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium transition ${
+                  engine === "fish-trio"
+                    ? "bg-white text-[#141413] shadow-2xs dark:bg-[#262624] dark:text-[#F4F3EE]"
+                    : "opacity-65 hover:opacity-100"
+                }`}
+              >
+                <Radio className="h-3.5 w-3.5" />
+                <span>Fish Trio</span>
+              </button>
+            </div>
+            {engine === "fish-trio" && (
+              <div className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium ${badgeTone}`}>
+                <Activity className="h-3.5 w-3.5" />
+                <span>{callState.replace("_", " ").toUpperCase()}</span>
+              </div>
+            )}
           </div>
         </div>
+
+        {engine === "llada3-live" ? (
+          <Llada3LiveWorkbench model={llada3Model} onModelActivity={onModelActivity} />
+        ) : (
+          <>
 
         {/* Resident trio status cards */}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -630,6 +690,8 @@ export function RealtimePage({ models, onModelActivity }: RealtimePageProps) {
             </div>
           )}
         </div>
+          </>
+        )}
       </div>
     </div>
   );
