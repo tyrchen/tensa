@@ -1708,28 +1708,28 @@ impl Backend for CudaContext {
         } else {
             false
         };
-        if should_check && let Some(telemetry) = self.memory_telemetry() {
-            if let Err(err) =
+        if should_check
+            && let Some(telemetry) = self.memory_telemetry()
+            && let Err(err) =
                 policy.check_alloc(&telemetry, len_bytes as u64, 0, "CudaContext::alloc_buffer")
-            {
-                if self.async_mem_pool {
-                    // `CU_MEMPOOL_ATTR_RELEASE_THRESHOLD = u64::MAX` retains freed buffers in the
-                    // stream-ordered pool, which `cuMemGetInfo` still reports as used. Trim the
-                    // pool once before rejecting the allocation as OOM.
-                    self.trim_async_mem_pool();
-                    if let Some(refreshed) = self.memory_telemetry() {
-                        policy.check_alloc(
-                            &refreshed,
-                            len_bytes as u64,
-                            0,
-                            "CudaContext::alloc_buffer",
-                        )?;
-                    } else {
-                        return Err(err);
-                    }
+        {
+            if self.async_mem_pool {
+                // `CU_MEMPOOL_ATTR_RELEASE_THRESHOLD = u64::MAX` retains freed buffers in the
+                // stream-ordered pool, which `cuMemGetInfo` still reports as used. Trim the
+                // pool once before rejecting the allocation as OOM.
+                self.trim_async_mem_pool();
+                if let Some(refreshed) = self.memory_telemetry() {
+                    policy.check_alloc(
+                        &refreshed,
+                        len_bytes as u64,
+                        0,
+                        "CudaContext::alloc_buffer",
+                    )?;
                 } else {
                     return Err(err);
                 }
+            } else {
+                return Err(err);
             }
         }
         let async_stream = self.async_mem_pool.then_some(&self.stream);
