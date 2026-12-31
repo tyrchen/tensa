@@ -1,5 +1,5 @@
 //! Shared chat serving protocol & runtime primitives for built-in chat model families
-//! (`nemotron`, `gemma4`, `causal_lm`, and future chat engines).
+//! (`nemotron`, `gemma4`, `inkling2`, `qwen4`, `causal_lm`, and future chat engines).
 #![forbid(unsafe_code)]
 
 pub mod anthropic;
@@ -51,11 +51,23 @@ pub fn unix_timestamp() -> u64 {
 /// Generates a unique wire identifier formatted as `"{prefix}{sep}{32-hex-chars}"`.
 #[must_use]
 pub fn new_wire_id(prefix: &str, sep: char) -> String {
-    #[cfg(any(feature = "gemma4", feature = "nemotron", feature = "train"))]
+    #[cfg(any(
+        feature = "gemma4",
+        feature = "nemotron",
+        feature = "train",
+        feature = "inkling2",
+        feature = "qwen4"
+    ))]
     {
         format!("{prefix}{sep}{}", uuid::Uuid::new_v4().simple())
     }
-    #[cfg(not(any(feature = "gemma4", feature = "nemotron", feature = "train")))]
+    #[cfg(not(any(
+        feature = "gemma4",
+        feature = "nemotron",
+        feature = "train",
+        feature = "inkling2",
+        feature = "qwen4"
+    )))]
     {
         static COUNTER: AtomicU64 = AtomicU64::new(1);
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -115,6 +127,18 @@ impl ChatApiError {
         Self::new(StatusCode::BAD_REQUEST, "invalid_request_error", msg, None)
     }
 
+    /// `401 Unauthorized`.
+    #[must_use]
+    pub fn unauthorized(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "authentication_error", msg, None)
+    }
+
+    /// `403 Forbidden`.
+    #[must_use]
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "permission_error", msg, None)
+    }
+
     /// `404 Not Found`.
     #[must_use]
     pub fn not_found(msg: impl Into<String>) -> Self {
@@ -140,6 +164,17 @@ impl ChatApiError {
             "overloaded_error",
             msg,
             Some(1),
+        )
+    }
+
+    /// `429 Too Many Requests` / rate limit exceeded with `Retry-After >= 1`.
+    #[must_use]
+    pub fn rate_limited(msg: impl Into<String>, retry_after_secs: u64) -> Self {
+        Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            msg,
+            Some(retry_after_secs.max(1)),
         )
     }
 
@@ -909,6 +944,12 @@ impl StopSequenceTracker {
     #[must_use]
     pub fn matched_stop(&self) -> Option<&str> {
         self.matched.as_deref()
+    }
+
+    /// Returns `true` once any configured stop sequence has matched.
+    #[must_use]
+    pub const fn hit_stop(&self) -> bool {
+        self.matched.is_some()
     }
 
     /// Appends a UTF-8 delta `piece` and returns `(safe_visible_text, hit_stop)`.

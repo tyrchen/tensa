@@ -268,11 +268,7 @@ impl SseEventEncoder for TextCompletionSseEncoder {
         {
             obj.insert(
                 "usage".to_owned(),
-                json!({
-                    "prompt_tokens": done.usage.prompt_tokens,
-                    "completion_tokens": done.usage.completion_tokens,
-                    "total_tokens": done.usage.total_tokens(),
-                }),
+                build_openai_usage_json(&done, done.usage.cached_tokens > 0),
             );
         }
         out.push_back(sse_data_event(&chunk));
@@ -380,6 +376,12 @@ impl SseEventEncoder for ResponsesSseEncoder {
     }
 
     fn on_done(&mut self, done: ChatCompletionOutput, out: &mut VecDeque<Event>) {
+        let is_incomplete = done.finish_reason == crate::chat_runtime::ChatFinishReason::Length;
+        let ev_name = if is_incomplete {
+            "response.incomplete"
+        } else {
+            "response.completed"
+        };
         let resp_obj = build_responses_json(
             &self.response_id,
             &self.model_id,
@@ -390,17 +392,26 @@ impl SseEventEncoder for ResponsesSseEncoder {
             true,
         );
         out.push_back(named_event(
-            "response.completed",
-            &json!({ "type": "response.completed", "response": resp_obj }),
+            ev_name,
+            &json!({ "type": ev_name, "response": resp_obj }),
         ));
     }
 
     fn on_error(&mut self, err: ChatApiError, out: &mut VecDeque<Event>) {
+        let err_obj = json!({ "type": err.kind, "message": err.message });
         out.push_back(named_event(
             "response.failed",
             &json!({
                 "type": "response.failed",
-                "error": { "type": err.kind, "message": err.message },
+                "response": {
+                    "id": self.response_id,
+                    "object": "response",
+                    "created_at": self.created,
+                    "status": "failed",
+                    "model": self.model_id,
+                    "error": err_obj,
+                },
+                "error": err_obj,
             }),
         ));
     }

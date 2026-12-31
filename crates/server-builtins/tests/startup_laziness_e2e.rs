@@ -5,6 +5,14 @@
 
 mod common;
 
+#[cfg(all(
+    feature = "qwen4",
+    feature = "gemma4",
+    feature = "inkling2",
+    feature = "nemotron",
+    feature = "asr"
+))]
+use std::time::{Duration, Instant};
 use std::{
     collections::HashMap,
     path::Path,
@@ -12,16 +20,39 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 use anyhow::Result;
 use arc_swap::ArcSwap;
+#[cfg(not(all(
+    feature = "qwen4",
+    feature = "gemma4",
+    feature = "inkling2",
+    feature = "nemotron",
+    feature = "asr"
+)))]
+#[cfg(feature = "qwen4")]
+use axum::http::StatusCode;
+#[cfg(all(
+    feature = "qwen4",
+    feature = "gemma4",
+    feature = "inkling2",
+    feature = "nemotron",
+    feature = "asr"
+))]
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
-use serde_json::{Value, json};
+#[cfg(all(
+    feature = "qwen4",
+    feature = "gemma4",
+    feature = "inkling2",
+    feature = "nemotron",
+    feature = "asr"
+))]
+use serde_json::Value;
+use serde_json::json;
 use tensa_server::{CapabilityPlugin, PluginContext, PluginRegistration, host::TensaHost};
 #[cfg(feature = "asr")]
 use tensa_server_builtins::CohereAsr;
@@ -33,6 +64,13 @@ use tensa_server_builtins::Inkling2;
 use tensa_server_builtins::Nemotron;
 #[cfg(feature = "qwen4")]
 use tensa_server_builtins::Qwen4;
+#[cfg(all(
+    feature = "qwen4",
+    feature = "gemma4",
+    feature = "inkling2",
+    feature = "nemotron",
+    feature = "asr"
+))]
 use tower::ServiceExt;
 
 #[cfg(feature = "qwen4")]

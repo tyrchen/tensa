@@ -421,18 +421,39 @@ pub fn anthropic_sse_event(event_name: &str, payload: &Value) -> Event {
 /// completed turn.
 #[must_use]
 pub fn build_anthropic_content_blocks(output: &ChatCompletionOutput) -> Vec<Value> {
+    build_anthropic_content_blocks_with_options(output, None, true)
+}
+
+/// Builds the ordered Anthropic `content` block array with optional thinking signature and
+/// configurable empty-text block omission.
+#[must_use]
+pub fn build_anthropic_content_blocks_with_options(
+    output: &ChatCompletionOutput,
+    thinking_signature: Option<&str>,
+    include_empty_text_when_no_tools: bool,
+) -> Vec<Value> {
     let mut blocks = Vec::new();
     if !output.reasoning.is_empty() {
-        blocks.push(json!({ "type": "thinking", "thinking": output.reasoning }));
+        let mut blk = json!({ "type": "thinking", "thinking": output.reasoning });
+        if let Some(sig) = thinking_signature
+            && let Some(obj) = blk.as_object_mut()
+        {
+            obj.insert("signature".to_owned(), Value::String(sig.to_owned()));
+        }
+        blocks.push(blk);
     }
-    if !output.text.is_empty() || output.tool_calls.is_empty() {
+    if !output.text.is_empty()
+        || (include_empty_text_when_no_tools
+            && output.reasoning.is_empty()
+            && output.tool_calls.is_empty())
+    {
         blocks.push(json!({ "type": "text", "text": output.text }));
     }
     for tc in &output.tool_calls {
         let id = if tc.id.is_empty() {
             new_wire_id("toolu", '_')
         } else {
-            tc.id.clone()
+            tc.id.replace("call_", "toolu_")
         };
         blocks.push(json!({
             "type": "tool_use",
@@ -451,12 +472,30 @@ pub fn build_anthropic_message_json(
     model_id: &str,
     output: &ChatCompletionOutput,
 ) -> Value {
-    json!({
+    build_anthropic_message_json_with_options(msg_id, model_id, output, None, true, None)
+}
+
+/// Builds a non-streaming Anthropic `/v1/messages` JSON response body with optional thinking
+/// signature, empty-text policy, and stateful `state_id` attachment.
+#[must_use]
+pub fn build_anthropic_message_json_with_options(
+    msg_id: &str,
+    model_id: &str,
+    output: &ChatCompletionOutput,
+    thinking_signature: Option<&str>,
+    include_empty_text_when_no_tools: bool,
+    saved_state_id: Option<&str>,
+) -> Value {
+    let mut body = json!({
         "id": msg_id,
         "type": "message",
         "role": "assistant",
         "model": model_id,
-        "content": build_anthropic_content_blocks(output),
+        "content": build_anthropic_content_blocks_with_options(
+            output,
+            thinking_signature,
+            include_empty_text_when_no_tools,
+        ),
         "stop_reason": output.finish_reason.as_anthropic_str(),
         "stop_sequence": output.matched_stop,
         "usage": {
@@ -464,7 +503,13 @@ pub fn build_anthropic_message_json(
             "cache_read_input_tokens": output.usage.cached_tokens,
             "output_tokens": output.usage.completion_tokens,
         }
-    })
+    });
+    if let Some(sid) = saved_state_id
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("state_id".to_owned(), json!(sid));
+    }
+    body
 }
 
 /// Builds the Anthropic `/v1/messages/count_tokens` JSON response.

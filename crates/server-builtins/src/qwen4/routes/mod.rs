@@ -9,12 +9,9 @@ pub mod responses;
 pub mod sandbox;
 pub mod state;
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{SystemTime, UNIX_EPOCH},
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 use axum::{
@@ -25,13 +22,177 @@ use axum::{
 };
 use serde_json::json;
 use tensa_qwen4::{
-    core::{ChatMessage, ReasoningEffort, ResponseConstraint, ToolDefinition, VERSION},
-    tokenizer::{EncodedChatPrompt, GuidanceMatcher, Qwen4Tokenizer},
+    core::{
+        ChatMessage, FinishReason, ReasoningEffort, ResponseConstraint, StateId, ToolDefinition,
+        VERSION,
+    },
+    tokenizer::{
+        EncodedChatPrompt, GuidanceMatcher, IncrementalDecoder, Qwen4Tokenizer, StreamDelta,
+        StreamEventParser, ToolParamSchemas,
+    },
 };
 use tensa_runtime::ModelLease;
-use tokio::{sync::OwnedSemaphorePermit, task};
+use tokio::{
+    sync::{OwnedSemaphorePermit, mpsc},
+    task,
+};
 
-use super::{AppState, LazyGuidanceFactory, metrics::ServerMetrics, middleware::ApiError};
+use super::{
+    AppState, LazyGuidanceFactory, actor::TokenEvent, metrics::ServerMetrics, middleware::ApiError,
+};
+pub(crate) use crate::chat_runtime::{
+    ChatCompletionOutput, ChatFinishReason, ChatToolCall, ChatUsage, ResolvedToolChoice,
+    openai::{DEFAULT_MAX_CONTENT_PARTS as MAX_CONTENT_PARTS, validate_and_normalize_openai_role},
+    unix_timestamp,
+};
+
+/// Maximum simultaneous MTP-burst tokens coalesced into a single SSE decode+frame pass.
+pub(crate) const MAX_SSE_COALESCE_TOKENS: usize = 16;
+
+/// Maps a Qwen4 [`FinishReason`] into the shared [`ChatFinishReason`].
+#[must_use]
+pub(crate) fn map_qwen4_finish_reason(reason: FinishReason) -> ChatFinishReason {
+    match reason {
+        FinishReason::Stop => ChatFinishReason::Stop,
+        FinishReason::StopSequence => ChatFinishReason::StopSequence,
+        FinishReason::ToolCalls => ChatFinishReason::ToolCalls,
+        FinishReason::Length => ChatFinishReason::Length,
+        FinishReason::Cancelled => ChatFinishReason::Cancelled,
+    }
+}
+
+/// Drains up to [`MAX_SSE_COALESCE_TOKENS`] consecutive `TokenEvent::Token` items into `batch`,
+/// stashing any trailing terminal event in `deferred_terminal` for the next poll iteration.
+pub(crate) fn drain_token_burst(
+    first_id: u32,
+    rx: &mut mpsc::UnboundedReceiver<TokenEvent>,
+    batch: &mut Vec<u32>,
+    deferred_terminal: &mut Option<TokenEvent>,
+) {
+    batch.clear();
+    batch.push(first_id);
+    while batch.len() < MAX_SSE_COALESCE_TOKENS {
+        match rx.try_recv() {
+            Ok(TokenEvent::Token(id)) => batch.push(id),
+            Ok(other) => {
+                *deferred_terminal = Some(other);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+/// Normalized non-streaming generation output shared across OpenAI Chat, Responses, and Anthropic
+/// Messages endpoints.
+pub(crate) struct CollectedGeneration {
+    pub(crate) output: ChatCompletionOutput,
+    pub(crate) saved_state_id: Option<StateId>,
+}
+
+/// Collects a non-streaming Qwen4 token stream through [`IncrementalDecoder`] / bulk decode and
+/// [`StreamEventParser`], cancelling the GPU actor immediately on stop-sequence match.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn collect_parsed_generation(
+    mut rx: mpsc::UnboundedReceiver<TokenEvent>,
+    guard: RequestGuard,
+    tokenizer: Qwen4Tokenizer,
+    starts_in_thinking: bool,
+    stop_sequences: Vec<String>,
+    tool_schemas: ToolParamSchemas,
+) -> Result<CollectedGeneration, ApiError> {
+    let has_stops = !stop_sequences.is_empty();
+    let mut decoder = has_stops.then(|| IncrementalDecoder::new(tokenizer.clone()));
+    let mut bulk_ids: Vec<u32> = if has_stops {
+        Vec::new()
+    } else {
+        Vec::with_capacity(256)
+    };
+    let mut parser =
+        StreamEventParser::new(starts_in_thinking, stop_sequences).with_tool_schemas(tool_schemas);
+    let mut reasoning = String::new();
+    let mut text = String::new();
+    let mut tool_calls: Vec<ChatToolCall> = Vec::new();
+
+    let mut apply = |deltas: Vec<StreamDelta>| {
+        for d in deltas {
+            match d {
+                StreamDelta::Thinking(t) => reasoning.push_str(&t),
+                StreamDelta::Text(t) => text.push_str(&t),
+                StreamDelta::ToolCall(tc) => tool_calls.push(ChatToolCall {
+                    id: tc.id,
+                    name: tc.name,
+                    arguments: tc.arguments,
+                }),
+            }
+        }
+    };
+
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            TokenEvent::Token(id) => {
+                if let Some(ref mut dec) = decoder {
+                    let s = dec
+                        .push(id)
+                        .map_err(|e| ApiError::internal(e.to_string()))?;
+                    let parsed = parser.push(&s);
+                    apply(parsed.deltas);
+                    if parsed.hit_stop_sequence {
+                        guard.cancel_now();
+                    }
+                } else {
+                    bulk_ids.push(id);
+                }
+            }
+            TokenEvent::Done {
+                stats,
+                saved_state_id,
+            } => {
+                if let Some(ref mut dec) = decoder {
+                    let tail = dec
+                        .finish()
+                        .map_err(|e| ApiError::internal(e.to_string()))?;
+                    apply(parser.push(&tail).deltas);
+                } else if !bulk_ids.is_empty() {
+                    let full = tokenizer
+                        .decode(&bulk_ids, false)
+                        .map_err(|e| ApiError::internal(e.to_string()))?;
+                    apply(parser.push(&full).deltas);
+                }
+                apply(parser.finish().deltas);
+
+                let matched_stop = parser.matched_stop_sequence().map(str::to_owned);
+                let finish_reason = if matched_stop.is_some() {
+                    ChatFinishReason::StopSequence
+                } else if !tool_calls.is_empty() {
+                    ChatFinishReason::ToolCalls
+                } else {
+                    map_qwen4_finish_reason(stats.finish_reason)
+                };
+                return Ok(CollectedGeneration {
+                    output: ChatCompletionOutput {
+                        text,
+                        reasoning,
+                        tool_calls,
+                        finish_reason,
+                        matched_stop,
+                        usage: ChatUsage {
+                            prompt_tokens: stats.prompt_tokens,
+                            completion_tokens: stats.generated_tokens,
+                            cached_tokens: stats.cached_prefix_tokens,
+                        },
+                    },
+                    saved_state_id,
+                });
+            }
+            TokenEvent::Error(err) => return Err(ApiError::from(err)),
+        }
+    }
+
+    Err(ApiError::internal(
+        "inference stream terminated unexpectedly",
+    ))
+}
 
 /// Validates the optional request `cache` directive (`"auto"` / `"drop"`).
 ///
@@ -52,47 +213,8 @@ pub(crate) fn system_fingerprint() -> String {
     format!("fp_qwen4_rs_{VERSION}")
 }
 
-/// Current UNIX epoch seconds.
-pub(crate) fn unix_timestamp() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-/// Canonical resolved tool-selection policy shared across OpenAI Chat, Responses, and Anthropic
-/// Messages endpoints.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ResolvedToolChoice {
-    /// Model may choose whether to call any provided tool (default).
-    Auto,
-    /// Suppresses all tool definitions so the model replies in plain text only.
-    None,
-    /// Model must invoke at least one provided tool.
-    Required,
-    /// Model must invoke the specific named tool.
-    Named(String),
-}
-
 /// Maximum tool definitions accepted per request.
 pub(crate) const MAX_TOOLS: usize = 256;
-
-/// Maximum content blocks/parts accepted inside a single message.
-pub(crate) const MAX_CONTENT_PARTS: usize = 128;
-
-/// Validates an OpenAI / Responses message role against the strict allowlist and normalizes
-/// `"developer"` -> `"system"` so Qwen4's chat template and prefix-cache system-header checkpoints
-/// stay injection-proof and consistent.
-pub(crate) fn validate_and_normalize_openai_role(role: &str) -> Result<String, ApiError> {
-    match role {
-        "system" | "developer" => Ok("system".to_owned()),
-        "user" | "assistant" | "tool" => Ok(role.to_owned()),
-        other => Err(ApiError::bad_request(format!(
-            "unsupported message role `{other}` (expected `system`, `developer`, `user`, \
-             `assistant`, or `tool`)"
-        ))),
-    }
-}
 
 /// Validates and applies `choice` against `tools` and `messages`:
 /// - `None`: clears `tools` so the chat template omits `<tools>`.

@@ -1,40 +1,26 @@
 //! OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`) protocol adapters for
-//! Inkling-2 (`clade:PLAN-121` Phase 3.4, `clade:DES-525`).
+//! Inkling-2 (`clade:PLAN-121` Phase 3.4, `clade:DES-525`), delegating shared wire envelopes,
+//! SSE framing, validation, and lifecycle guards to [`crate::chat_runtime`].
 #![forbid(unsafe_code)]
 
-use std::{
-    collections::VecDeque,
-    convert::Infallible,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
-use axum::{
-    Json,
-    http::HeaderMap,
-    response::{
-        IntoResponse, Response,
-        sse::{Event, KeepAlive, Sse},
-    },
-};
-use futures_util::stream;
+use axum::{http::HeaderMap, response::Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tensa_inkling2::{
-    ChatMessage, ChatRole, FinishReason, GenerationOptions, MAX_CHAT_MESSAGES, MAX_IMAGES,
-    MAX_STOP_BYTES, MAX_STOP_SEQUENCES, MAX_TOOLS, ReasoningEffort, SessionId, StreamDelta,
-    ToolCallRecord, ToolDefinition, is_valid_tool_name, validate_inline_image_uri,
+    ChatMessage, ChatRole, FinishReason, GenerationOptions, GenerationResult, MAX_CHAT_MESSAGES,
+    MAX_IMAGES, MAX_STOP_BYTES, MAX_STOP_SEQUENCES, MAX_TOOLS, ReasoningEffort, SessionId,
+    StreamDelta, ToolCallRecord, ToolDefinition, is_valid_tool_name, validate_inline_image_uri,
 };
-use tensa_server::routes::parse_keep_alive_header;
-use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use super::{
     Inkling2ApiError, Inkling2AppState, Inkling2ChatInput, Inkling2CompletionInput,
-    Inkling2RequestGuard, Inkling2StreamEvent,
+    Inkling2StreamEvent,
 };
 pub use super::{
     protocol_anthropic::{
@@ -42,22 +28,25 @@ pub use super::{
     },
     protocol_responses::{OpenAiResponsesRequest, handle_responses},
 };
+pub use crate::chat_runtime::openai::StopSpec;
+use crate::chat_runtime::{
+    ChatCompletionOutput, ChatFinishReason, ChatStreamDelta, ChatStreamEvent, ChatToolCall,
+    ChatUsage, RequestLifecycleGuard, keep_alive_from_headers, new_wire_id,
+    openai::{
+        ChatSseConfig, ChatSseUsageMode, DEFAULT_MAX_CONTENT_PARTS, TextCompletionSseConfig,
+        build_chat_completion_json, build_chat_completion_sse,
+        build_text_completion_json_with_details, build_text_completion_sse,
+        extract_completion_prompt, extract_image_url, json_ok, validate_message_count,
+        validate_stop_spec,
+    },
+    unix_timestamp,
+};
 
 const MAX_COMPLETION_PROMPT_BYTES: usize = 2 * 1024 * 1024;
-pub(super) const MAX_CONTENT_PARTS: usize = 128;
+pub(super) const MAX_CONTENT_PARTS: usize = DEFAULT_MAX_CONTENT_PARTS;
 pub(super) const DEFAULT_CHAT_MAX_TOKENS: usize = 2048;
 const DEFAULT_COMPLETION_MAX_TOKENS: usize = 512;
-
-pub(super) fn unix_timestamp() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-pub(super) fn new_id(prefix: &str) -> String {
-    format!("{prefix}_{}", Uuid::new_v4().simple())
-}
+pub(super) const INKLING2_SSE_KEEP_ALIVE_SECS: u64 = 15;
 
 pub(super) fn session_from_headers(headers: &HeaderMap) -> SessionId {
     headers
@@ -67,39 +56,8 @@ pub(super) fn session_from_headers(headers: &HeaderMap) -> SessionId {
         .map_or_else(SessionId::new, SessionId)
 }
 
-pub(super) fn keep_alive_from_headers(headers: &HeaderMap) -> Option<Duration> {
-    parse_keep_alive_header(headers)
-}
-
-/// Stop-sequence parameter accepting either a single string or a list of strings.
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub enum StopSpec {
-    /// Single stop string.
-    Single(String),
-    /// Multiple stop strings.
-    Multiple(Vec<String>),
-}
-
 pub(super) fn parse_stop_spec(spec: Option<StopSpec>) -> Result<Vec<String>, Inkling2ApiError> {
-    let stops = match spec {
-        None => Vec::new(),
-        Some(StopSpec::Single(s)) => vec![s],
-        Some(StopSpec::Multiple(v)) => v,
-    };
-    if stops.len() > MAX_STOP_SEQUENCES {
-        return Err(Inkling2ApiError::bad_request(format!(
-            "at most {MAX_STOP_SEQUENCES} stop sequences are accepted"
-        )));
-    }
-    for s in &stops {
-        if s.is_empty() || s.len() > MAX_STOP_BYTES {
-            return Err(Inkling2ApiError::bad_request(format!(
-                "each stop sequence must be 1..={MAX_STOP_BYTES} bytes"
-            )));
-        }
-    }
-    Ok(stops)
+    validate_stop_spec(spec, MAX_STOP_SEQUENCES, MAX_STOP_BYTES)
 }
 
 pub(super) fn parse_reasoning_effort(
@@ -139,15 +97,6 @@ pub(super) fn validate_and_count_image(
         )));
     }
     Ok(raw.trim().to_owned())
-}
-
-fn openai_finish_reason(reason: FinishReason) -> &'static str {
-    match reason {
-        FinishReason::Stop | FinishReason::LoopDetected => "stop",
-        FinishReason::Length => "length",
-        FinishReason::ToolCalls => "tool_calls",
-        _ => "stop",
-    }
 }
 
 pub(super) fn extract_text_content(val: &Value) -> String {
@@ -192,7 +141,7 @@ pub(super) fn extract_content_and_images(
             "image_url" | "input_image" => {
                 let raw_url = p
                     .get("image_url")
-                    .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
+                    .and_then(extract_image_url)
                     .or_else(|| p.get("url").and_then(Value::as_str))
                     .ok_or_else(|| {
                         Inkling2ApiError::bad_request(format!(
@@ -235,20 +184,55 @@ pub(super) fn build_options(
     Ok(opts)
 }
 
-fn openai_tool_calls_json(calls: &[ToolCallRecord]) -> Vec<Value> {
-    calls
-        .iter()
-        .map(|tc| {
-            json!({
-                "id": tc.id,
-                "type": "function",
-                "function": {
-                    "name": tc.name,
-                    "arguments": tc.arguments,
-                }
-            })
-        })
-        .collect()
+fn parse_tool_arguments(raw: &str) -> Value {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(val @ Value::Object(_)) => val,
+        _ => json!({ "raw": raw }),
+    }
+}
+
+pub(super) fn map_inkling2_tool_call(tc: &ToolCallRecord) -> ChatToolCall {
+    ChatToolCall {
+        id: tc.id.clone(),
+        name: tc.name.clone(),
+        arguments: parse_tool_arguments(&tc.arguments),
+    }
+}
+
+pub(super) fn map_inkling2_output(res: &GenerationResult) -> ChatCompletionOutput {
+    let finish_reason = match res.finish_reason {
+        FinishReason::Stop | FinishReason::LoopDetected => ChatFinishReason::Stop,
+        FinishReason::Length => ChatFinishReason::Length,
+        FinishReason::ToolCalls => ChatFinishReason::ToolCalls,
+        _ => ChatFinishReason::Stop,
+    };
+    ChatCompletionOutput {
+        text: res.text.clone(),
+        reasoning: res.thinking.clone(),
+        tool_calls: res.tool_calls.iter().map(map_inkling2_tool_call).collect(),
+        finish_reason,
+        matched_stop: None,
+        usage: ChatUsage {
+            prompt_tokens: res.prompt_tokens,
+            completion_tokens: res.completion_tokens,
+            cached_tokens: res.cached_prefix_tokens,
+        },
+    }
+}
+
+pub(super) fn map_inkling2_stream_event(ev: Inkling2StreamEvent) -> Option<ChatStreamEvent> {
+    match ev {
+        Inkling2StreamEvent::Delta(delta) => match delta {
+            StreamDelta::Thinking(t) => Some(ChatStreamEvent::Delta(ChatStreamDelta::Reasoning(t))),
+            StreamDelta::Text(t) => Some(ChatStreamEvent::Delta(ChatStreamDelta::Text(t))),
+            StreamDelta::ToolCall(tc) => Some(ChatStreamEvent::Delta(ChatStreamDelta::ToolCall(
+                map_inkling2_tool_call(&tc),
+            ))),
+            _ => None,
+        },
+        Inkling2StreamEvent::Done(done) => Some(ChatStreamEvent::Done(map_inkling2_output(&done))),
+        Inkling2StreamEvent::Error(err) => Some(ChatStreamEvent::Error(err)),
+    }
 }
 
 // ============================================================================
@@ -364,12 +348,7 @@ pub struct OpenAiToolFunction {
 }
 
 fn convert_openai_messages(raw: &[OpenAiMessage]) -> Result<Vec<ChatMessage>, Inkling2ApiError> {
-    if raw.is_empty() || raw.len() > MAX_CHAT_MESSAGES {
-        return Err(Inkling2ApiError::bad_request(format!(
-            "messages count {} must be in 1..={MAX_CHAT_MESSAGES}",
-            raw.len()
-        )));
-    }
+    validate_message_count(raw.len(), MAX_CHAT_MESSAGES)?;
     let mut out = Vec::with_capacity(raw.len());
     let mut image_count = 0usize;
     for m in raw {
@@ -485,7 +464,10 @@ pub async fn handle_chat_completions(
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let mut shutdown_rx = state.shutdown.subscribe();
-    let mut guard = Inkling2RequestGuard::new(Arc::clone(&state.metrics), Arc::clone(&cancel));
+    let mut guard = RequestLifecycleGuard::new_track_incomplete(
+        Arc::clone(&cancel),
+        Arc::clone(state.metrics.counters()),
+    );
 
     if req.stream {
         let rx = tokio::select! {
@@ -502,15 +484,21 @@ pub async fn handle_chat_completions(
                 }
             }
         };
-        let resp_id = new_id("chatcmpl");
-        let created = unix_timestamp();
-        return Ok(build_openai_chat_sse(
+        return Ok(build_chat_completion_sse(
+            ChatSseConfig {
+                id: new_wire_id("chatcmpl", '_'),
+                model: model_name,
+                created: unix_timestamp(),
+                emit_initial_role: true,
+                usage_mode: ChatSseUsageMode::InlineFinalChunk,
+                include_cached_details: true,
+                emit_done_on_error: true,
+                keep_alive_secs: Some(INKLING2_SSE_KEEP_ALIVE_SECS),
+            },
             rx,
-            shutdown_rx,
-            resp_id,
-            model_name,
-            created,
-            guard,
+            Some(shutdown_rx),
+            Some(guard),
+            map_inkling2_stream_event,
         ));
     }
 
@@ -529,189 +517,18 @@ pub async fn handle_chat_completions(
         }
     };
     guard.mark_completed();
-    let mut message = json!({
-        "role": "assistant",
-        "content": res.text,
-    });
-    if !res.thinking.is_empty()
-        && let Some(obj) = message.as_object_mut()
-    {
-        obj.insert("reasoning_content".into(), Value::String(res.thinking));
-    }
-    if !res.tool_calls.is_empty()
-        && let Some(obj) = message.as_object_mut()
-    {
-        obj.insert(
-            "tool_calls".into(),
-            Value::Array(openai_tool_calls_json(&res.tool_calls)),
-        );
-    }
-    Ok(Json(json!({
-        "id": new_id("chatcmpl"),
-        "object": "chat.completion",
-        "created": unix_timestamp(),
-        "model": model_name,
-        "choices": [{
-            "index": 0,
-            "message": message,
-            "finish_reason": openai_finish_reason(res.finish_reason),
-        }],
-        "usage": {
-            "prompt_tokens": res.prompt_tokens,
-            "completion_tokens": res.completion_tokens,
-            "total_tokens": res.prompt_tokens + res.completion_tokens,
-            "prompt_tokens_details": {
-                "cached_tokens": res.cached_prefix_tokens,
-            },
-        }
-    }))
-    .into_response())
-}
-
-fn build_openai_chat_sse(
-    rx: mpsc::Receiver<Inkling2StreamEvent>,
-    shutdown_rx: watch::Receiver<bool>,
-    resp_id: String,
-    model_name: String,
-    created: u64,
-    guard: Inkling2RequestGuard,
-) -> Response {
-    struct State {
-        rx: mpsc::Receiver<Inkling2StreamEvent>,
-        shutdown_rx: watch::Receiver<bool>,
-        resp_id: String,
-        model_name: String,
-        created: u64,
-        guard: Inkling2RequestGuard,
-        sent_role: bool,
-        tool_idx: usize,
-        pending: VecDeque<Event>,
-        done: bool,
-    }
-
-    let st = State {
-        rx,
-        shutdown_rx,
-        resp_id,
-        model_name,
-        created,
-        guard,
-        sent_role: false,
-        tool_idx: 0,
-        pending: VecDeque::new(),
-        done: false,
-    };
-
-    let s = stream::unfold(st, |mut st| async move {
-        if let Some(ev) = st.pending.pop_front() {
-            return Some((Ok::<Event, Infallible>(ev), st));
-        }
-        if st.done {
-            return None;
-        }
-        if !st.sent_role {
-            st.sent_role = true;
-            let chunk = json!({
-                "id": st.resp_id,
-                "object": "chat.completion.chunk",
-                "created": st.created,
-                "model": st.model_name,
-                "choices": [{
-                    "index": 0,
-                    "delta": { "role": "assistant" },
-                    "finish_reason": Value::Null,
-                }],
-            });
-            return Some((Ok(Event::default().data(chunk.to_string())), st));
-        }
-        let next_ev = tokio::select! {
-            biased;
-            () = tensa_server::wait_shutdown_rx(&mut st.shutdown_rx) => {
-                return None;
-            }
-            ev = st.rx.recv() => ev,
-        };
-        match next_ev {
-            Some(Inkling2StreamEvent::Delta(delta)) => {
-                let delta_json = match delta {
-                    StreamDelta::Thinking(t) => json!({ "reasoning_content": t }),
-                    StreamDelta::Text(t) => json!({ "content": t }),
-                    StreamDelta::ToolCall(tc) => {
-                        let idx = st.tool_idx;
-                        st.tool_idx += 1;
-                        json!({
-                            "tool_calls": [{
-                                "index": idx,
-                                "id": tc.id,
-                                "type": "function",
-                                "function": {
-                                    "name": tc.name,
-                                    "arguments": tc.arguments,
-                                }
-                            }]
-                        })
-                    }
-                    _ => json!({}),
-                };
-                let chunk = json!({
-                    "id": st.resp_id,
-                    "object": "chat.completion.chunk",
-                    "created": st.created,
-                    "model": st.model_name,
-                    "choices": [{
-                        "index": 0,
-                        "delta": delta_json,
-                        "finish_reason": Value::Null,
-                    }],
-                });
-                Some((Ok(Event::default().data(chunk.to_string())), st))
-            }
-            Some(Inkling2StreamEvent::Done(res)) => {
-                st.guard.mark_completed();
-                st.done = true;
-                let final_chunk = json!({
-                    "id": st.resp_id,
-                    "object": "chat.completion.chunk",
-                    "created": st.created,
-                    "model": st.model_name,
-                    "choices": [{
-                        "index": 0,
-                        "delta": {},
-                        "finish_reason": openai_finish_reason(res.finish_reason),
-                    }],
-                    "usage": {
-                        "prompt_tokens": res.prompt_tokens,
-                        "completion_tokens": res.completion_tokens,
-                        "total_tokens": res.prompt_tokens + res.completion_tokens,
-                        "prompt_tokens_details": {
-                            "cached_tokens": res.cached_prefix_tokens,
-                        },
-                    }
-                });
-                st.pending.push_back(Event::default().data("[DONE]"));
-                Some((Ok(Event::default().data(final_chunk.to_string())), st))
-            }
-            Some(Inkling2StreamEvent::Error(err)) => {
-                st.guard.mark_failed();
-                st.done = true;
-                let payload = json!({ "error": { "type": err.kind, "message": err.message } });
-                st.pending.push_back(Event::default().data("[DONE]"));
-                Some((Ok(Event::default().data(payload.to_string())), st))
-            }
-            None => {
-                st.guard.mark_failed();
-                st.done = true;
-                Some((Ok(Event::default().data("[DONE]")), st))
-            }
-        }
-    });
-    Sse::new(s)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-        .into_response()
+    Ok(json_ok(build_chat_completion_json(
+        &new_wire_id("chatcmpl", '_'),
+        unix_timestamp(),
+        &model_name,
+        &map_inkling2_output(&res),
+        false,
+        true,
+    )))
 }
 
 // ============================================================================
-// 2. OpenAI POST /v1/completions & POST /v1/responses
+// 2. OpenAI POST /v1/completions
 // ============================================================================
 
 /// OpenAI legacy text completion request.
@@ -720,8 +537,8 @@ pub struct OpenAiCompletionRequest {
     /// Target model ID.
     #[serde(default)]
     pub model: Option<String>,
-    /// Raw text prompt.
-    pub prompt: String,
+    /// Raw text prompt (string or single-element string array).
+    pub prompt: Value,
     /// Max tokens.
     #[serde(default)]
     pub max_tokens: Option<usize>,
@@ -748,11 +565,7 @@ pub async fn handle_completions(
     headers: HeaderMap,
     req: OpenAiCompletionRequest,
 ) -> Result<Response, Inkling2ApiError> {
-    if req.prompt.is_empty() || req.prompt.len() > MAX_COMPLETION_PROMPT_BYTES {
-        return Err(Inkling2ApiError::bad_request(
-            "prompt must be non-empty and within 2 MiB",
-        ));
-    }
+    let prompt = extract_completion_prompt(req.prompt, true, Some(MAX_COMPLETION_PROMPT_BYTES))?;
     let keep_alive = keep_alive_from_headers(&headers);
     let session_id = session_from_headers(&headers);
     let stops = parse_stop_spec(req.stop)?;
@@ -769,13 +582,17 @@ pub async fn handle_completions(
     let model_name = state.resolve_model_id(req.model.as_deref())?;
     let input = Inkling2CompletionInput {
         session_id,
-        prompt: req.prompt,
+        prompt,
         options,
         keep_alive,
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let mut shutdown_rx = state.shutdown.subscribe();
-    let mut guard = Inkling2RequestGuard::new(Arc::clone(&state.metrics), Arc::clone(&cancel));
+    let mut guard = RequestLifecycleGuard::new_track_incomplete(
+        Arc::clone(&cancel),
+        Arc::clone(state.metrics.counters()),
+    );
+
     if req.stream {
         let rx = tokio::select! {
             biased;
@@ -791,15 +608,22 @@ pub async fn handle_completions(
                 }
             }
         };
-        return Ok(build_openai_completion_sse(
+        return Ok(build_text_completion_sse(
+            TextCompletionSseConfig {
+                id: new_wire_id("cmpl", '_'),
+                model: model_name,
+                created: unix_timestamp(),
+                include_final_usage: true,
+                emit_done_on_error: true,
+                keep_alive_secs: Some(INKLING2_SSE_KEEP_ALIVE_SECS),
+            },
             rx,
-            shutdown_rx,
-            new_id("cmpl"),
-            model_name,
-            unix_timestamp(),
-            guard,
+            Some(shutdown_rx),
+            Some(guard),
+            map_inkling2_stream_event,
         ));
     }
+
     let res = tokio::select! {
         biased;
         () = tensa_server::wait_shutdown_rx(&mut shutdown_rx) => {
@@ -815,124 +639,11 @@ pub async fn handle_completions(
         }
     };
     guard.mark_completed();
-    Ok(Json(json!({
-        "id": new_id("cmpl"),
-        "object": "text_completion",
-        "created": unix_timestamp(),
-        "model": model_name,
-        "choices": [{
-            "index": 0,
-            "text": res.text,
-            "finish_reason": openai_finish_reason(res.finish_reason),
-        }],
-        "usage": {
-            "prompt_tokens": res.prompt_tokens,
-            "completion_tokens": res.completion_tokens,
-            "total_tokens": res.prompt_tokens + res.completion_tokens,
-            "prompt_tokens_details": {
-                "cached_tokens": res.cached_prefix_tokens,
-            },
-        }
-    }))
-    .into_response())
-}
-
-fn build_openai_completion_sse(
-    rx: mpsc::Receiver<Inkling2StreamEvent>,
-    shutdown_rx: watch::Receiver<bool>,
-    resp_id: String,
-    model_name: String,
-    created: u64,
-    guard: Inkling2RequestGuard,
-) -> Response {
-    struct State {
-        rx: mpsc::Receiver<Inkling2StreamEvent>,
-        shutdown_rx: watch::Receiver<bool>,
-        resp_id: String,
-        model_name: String,
-        created: u64,
-        guard: Inkling2RequestGuard,
-        pending: VecDeque<Event>,
-        done: bool,
-    }
-
-    let st = State {
-        rx,
-        shutdown_rx,
-        resp_id,
-        model_name,
-        created,
-        guard,
-        pending: VecDeque::new(),
-        done: false,
-    };
-
-    let s = stream::unfold(st, |mut st| async move {
-        if let Some(ev) = st.pending.pop_front() {
-            return Some((Ok::<Event, Infallible>(ev), st));
-        }
-        if st.done {
-            return None;
-        }
-        let next_ev = tokio::select! {
-            biased;
-            () = tensa_server::wait_shutdown_rx(&mut st.shutdown_rx) => {
-                return None;
-            }
-            ev = st.rx.recv() => ev,
-        };
-        match next_ev {
-            Some(Inkling2StreamEvent::Delta(StreamDelta::Text(text))) => {
-                let chunk = json!({
-                    "id": st.resp_id,
-                    "object": "text_completion",
-                    "created": st.created,
-                    "model": st.model_name,
-                    "choices": [{ "index": 0, "text": text, "finish_reason": Value::Null }],
-                });
-                Some((Ok(Event::default().data(chunk.to_string())), st))
-            }
-            Some(Inkling2StreamEvent::Delta(_)) => Some((Ok(Event::default().comment("skip")), st)),
-            Some(Inkling2StreamEvent::Done(res)) => {
-                st.guard.mark_completed();
-                st.done = true;
-                let final_chunk = json!({
-                    "id": st.resp_id,
-                    "object": "text_completion",
-                    "created": st.created,
-                    "model": st.model_name,
-                    "choices": [{
-                        "index": 0,
-                        "text": "",
-                        "finish_reason": openai_finish_reason(res.finish_reason),
-                    }],
-                    "usage": {
-                        "prompt_tokens": res.prompt_tokens,
-                        "completion_tokens": res.completion_tokens,
-                        "total_tokens": res.prompt_tokens + res.completion_tokens,
-                        "prompt_tokens_details": {
-                            "cached_tokens": res.cached_prefix_tokens,
-                        },
-                    }
-                });
-                st.pending.push_back(Event::default().data("[DONE]"));
-                Some((Ok(Event::default().data(final_chunk.to_string())), st))
-            }
-            Some(Inkling2StreamEvent::Error(err)) => {
-                st.guard.mark_failed();
-                st.done = true;
-                let payload = json!({ "error": { "type": err.kind, "message": err.message } });
-                st.pending.push_back(Event::default().data("[DONE]"));
-                Some((Ok(Event::default().data(payload.to_string())), st))
-            }
-            None => {
-                st.guard.mark_failed();
-                st.done = true;
-                Some((Ok(Event::default().data("[DONE]")), st))
-            }
-        }
-    });
-    Sse::new(s)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-        .into_response()
+    Ok(json_ok(build_text_completion_json_with_details(
+        &new_wire_id("cmpl", '_'),
+        unix_timestamp(),
+        &model_name,
+        &map_inkling2_output(&res),
+        true,
+    )))
 }
