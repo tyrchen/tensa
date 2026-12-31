@@ -13,7 +13,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use half::bf16;
 use tensa_lm_train::{
-    CausalExample, CausalLmConfig, CausalLmFamily, SplitMix64,
+    CausalExample, CausalLmConfig, CausalLmFamily, FullWeightSnapshot, SplitMix64,
     model::{CausalDecoderLayer, CausalLmModel, LinearWeight},
     template::ChatTemplate,
 };
@@ -160,6 +160,52 @@ pub fn max_grad_map_diff(a: &BTreeMap<String, Vec<f32>>, b: &BTreeMap<String, Ve
     let mut max_d = 0.0_f32;
     for (k, va) in a {
         let vb = b.get(k).expect("missing grad key");
+        max_d = max_d.max(max_slice_diff(va, vb));
+    }
+    max_d
+}
+
+/// Generates 5 fixed-bucket (`bucket_tokens = 64`, `active_tokens = 40`) packed batches with
+/// varying per-document segment layouts for whole-step CUDA Graph tests.
+#[must_use]
+pub fn make_varlen_step_batches(vocab_size: usize) -> Vec<Vec<CausalExample>> {
+    vec![
+        vec![
+            make_causal_example(16, vocab_size, 11, 3),
+            make_causal_example(24, vocab_size, 12, 4),
+        ],
+        vec![
+            make_causal_example(12, vocab_size, 13, 2),
+            make_causal_example(28, vocab_size, 14, 5),
+        ],
+        vec![
+            make_causal_example(20, vocab_size, 15, 3),
+            make_causal_example(20, vocab_size, 16, 3),
+        ],
+        vec![
+            make_causal_example(14, vocab_size, 17, 2),
+            make_causal_example(26, vocab_size, 18, 4),
+        ],
+        vec![
+            make_causal_example(18, vocab_size, 19, 3),
+            make_causal_example(22, vocab_size, 20, 3),
+        ],
+    ]
+}
+
+/// Maximum absolute parameter difference across two [`FullWeightSnapshot`]s (panics on missing
+/// keys, shape mismatch, or non-finite values).
+#[must_use]
+pub fn max_full_weight_snapshot_diff(a: &FullWeightSnapshot, b: &FullWeightSnapshot) -> f32 {
+    assert_eq!(
+        a.weights.len(),
+        b.weights.len(),
+        "snapshot key count mismatch"
+    );
+    let mut max_d = 0.0_f32;
+    for (k, (sa, va)) in &a.weights {
+        let (sb, vb) = b.weights.get(k).expect("missing snapshot param key");
+        assert_eq!(sa, sb, "snapshot shape mismatch for {k}");
         max_d = max_d.max(max_slice_diff(va, vb));
     }
     max_d

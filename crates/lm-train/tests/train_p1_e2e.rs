@@ -31,8 +31,8 @@ mod common;
 use std::sync::Arc;
 
 use common::{
-    build_synthetic_lm, cosine_sim_f32, make_causal_example, max_grad_map_diff, max_slice_diff,
-    synthetic_lm_cfg,
+    build_synthetic_lm, cosine_sim_f32, make_causal_example, make_varlen_step_batches,
+    max_full_weight_snapshot_diff, max_grad_map_diff, max_slice_diff, synthetic_lm_cfg,
 };
 use tensa_autograd::{Fp8ExecutionPath, Fp8LinearConfig, Fp8LinearState, Variable, linear_fp8};
 use tensa_core::DType;
@@ -56,28 +56,7 @@ fn verify_full_step_graph_equivalence_and_invalidation<B: TrainBackend>(dev: Arc
     let model = Arc::new(build_synthetic_lm(Arc::clone(&dev), cfg.clone(), 101));
 
     // Varying segment layouts in the same fixed token bucket (64), plus dynamic cosine LR schedule.
-    let step_batches: Vec<Vec<CausalExample>> = vec![
-        vec![
-            make_causal_example(16, 48, 11, 3),
-            make_causal_example(24, 48, 12, 4),
-        ],
-        vec![
-            make_causal_example(12, 48, 13, 2),
-            make_causal_example(28, 48, 14, 5),
-        ],
-        vec![
-            make_causal_example(20, 48, 15, 3),
-            make_causal_example(20, 48, 16, 3),
-        ],
-        vec![
-            make_causal_example(14, 48, 17, 2),
-            make_causal_example(26, 48, 18, 4),
-        ],
-        vec![
-            make_causal_example(18, 48, 19, 3),
-            make_causal_example(22, 48, 20, 3),
-        ],
-    ];
+    let step_batches = make_varlen_step_batches(48);
     let lrs = [8e-3_f32, 6e-3, 4e-3, 2e-3, 1e-3];
 
     for optimizer_8bit in [false, true] {
@@ -205,45 +184,202 @@ fn verify_full_step_graph_equivalence_and_invalidation<B: TrainBackend>(dev: Arc
         assert_eq!(st_off.cached_graphs, 0);
         assert_eq!(st_off.state, TrainStepGraphState::Fallback);
     }
+}
 
-    // Full-FT full-step equivalence check (3 steps with dynamic LR).
-    let model_a = build_synthetic_lm(Arc::clone(&dev), cfg.clone(), 202);
-    let model_b = build_synthetic_lm(Arc::clone(&dev), cfg, 202);
-    let mut full_g = CausalFullTrainer::new(
-        model_a,
-        CausalFullConfig {
-            checkpointing: CheckpointingMode::Full,
-            cuda_graph: true,
-            ..CausalFullConfig::default()
-        },
-    )
-    .expect("full graph");
-    let mut full_e = CausalFullTrainer::new(
-        model_b,
-        CausalFullConfig {
-            checkpointing: CheckpointingMode::Full,
-            cuda_graph: false,
-            ..CausalFullConfig::default()
-        },
-    )
-    .expect("full eager");
+/// Orthogonal E2E verification for [`CausalFullTrainer::train_step_sft_batch`]:
+/// - Multi-step loss & full-parameter weight parity (graphed vs eager) across cosine-varying LRs
+///   (`use_ctrl = 3`) for both FP32 AdamW and Q8 AdamW.
+/// - CUDA Graph capture/replay counts (`captures >= 1`, `replays >= 1`).
+/// - Shape/arena growth invalidation + re-capture (`160 > initial max_seq 128`).
+/// - Checkpoint `save_state` -> `load_state` invalidation + re-capture & post-reload parity.
+/// - Dynamic disable cleanup & zero leaked graph handles.
+fn verify_full_trainer_step_graph_and_invalidation<B: TrainBackend>(dev: Arc<B>, label: &str) {
+    let cfg = synthetic_lm_cfg(2, 4, 2, 16, 48);
+    let step_batches = make_varlen_step_batches(48);
+    let lrs = [6e-3_f32, 5e-3, 3.5e-3, 2e-3, 8e-4];
 
-    for (step_idx, (batch, &lr)) in step_batches.iter().take(3).zip(&lrs[..3]).enumerate() {
-        let refs: Vec<&CausalExample> = batch.iter().collect();
-        let og = full_g
-            .train_step_sft_batch(&refs, 1.0, lr, true)
-            .expect("full graph step");
-        let oe = full_e
-            .train_step_sft_batch(&refs, 1.0, lr, true)
-            .expect("full eager step");
-        for (a, b) in og.example_stats.iter().zip(&oe.example_stats) {
-            assert!(
-                (a.mean_nll - b.mean_nll).abs() < 2e-3,
-                "[{label}] Full-FT step {step_idx} NLL mismatch: {} vs {}",
-                a.mean_nll,
-                b.mean_nll
+    for optimizer_8bit in [false, true] {
+        let model_g = build_synthetic_lm(Arc::clone(&dev), cfg.clone(), 202);
+        let model_e = build_synthetic_lm(Arc::clone(&dev), cfg.clone(), 202);
+        let mut full_g = CausalFullTrainer::new(
+            model_g,
+            CausalFullConfig {
+                optimizer_8bit,
+                checkpointing: CheckpointingMode::Full,
+                cuda_graph: true,
+                ..CausalFullConfig::default()
+            },
+        )
+        .expect("full graph trainer");
+        let mut full_e = CausalFullTrainer::new(
+            model_e,
+            CausalFullConfig {
+                optimizer_8bit,
+                checkpointing: CheckpointingMode::Full,
+                cuda_graph: false,
+                ..CausalFullConfig::default()
+            },
+        )
+        .expect("full eager trainer");
+
+        assert!(!full_e.step_graph_stats().enabled);
+        assert_eq!(
+            full_e.step_graph_stats().state,
+            TrainStepGraphState::Fallback
+        );
+        if dev.supports_whole_step_graph() {
+            assert_eq!(
+                full_g.step_graph_stats().state,
+                TrainStepGraphState::Uncaptured
             );
         }
+
+        // 1. Five fixed-bucket steps with changing cosine-decay LRs (`use_ctrl = 3`).
+        for (step_idx, (batch, &lr)) in step_batches.iter().zip(&lrs).enumerate() {
+            let refs: Vec<&CausalExample> = batch.iter().collect();
+            let og = full_g
+                .train_step_sft_batch(&refs, 1.0, lr, true)
+                .expect("full graph step");
+            let oe = full_e
+                .train_step_sft_batch(&refs, 1.0, lr, true)
+                .expect("full eager step");
+
+            assert_eq!(og.step, (step_idx + 1) as u64);
+            assert_eq!(oe.step, (step_idx + 1) as u64);
+            assert_eq!(og.active_tokens, 40);
+            assert!(og.effective_token_ratio() > 0.5 && og.effective_token_ratio() <= 1.0);
+
+            for (a, b) in og.example_stats.iter().zip(&oe.example_stats) {
+                let diff = (a.mean_nll - b.mean_nll).abs();
+                assert!(
+                    diff < 2e-3,
+                    "[{label}] Full-FT opt8={optimizer_8bit} step={step_idx} NLL mismatch: \
+                     graph={} vs eager={} (diff={diff})",
+                    a.mean_nll,
+                    b.mean_nll
+                );
+            }
+        }
+
+        // Compare every trainable full-parameter tensor after 5 cosine-LR steps.
+        let snap_g = full_g.snapshot().expect("full snap graph");
+        let snap_e = full_e.snapshot().expect("full snap eager");
+        let max_param_diff = max_full_weight_snapshot_diff(&snap_g, &snap_e);
+        assert!(
+            max_param_diff < 2e-3,
+            "[{label}] Full-FT opt8={optimizer_8bit} parameter parity failed: \
+             max_diff={max_param_diff}"
+        );
+
+        if dev.supports_whole_step_graph() {
+            let st_before = full_g.step_graph_stats();
+            assert_eq!(st_before.state, TrainStepGraphState::Captured);
+            assert!(
+                st_before.captures >= 1,
+                "[{label}] Full-FT expected >= 1 CUDA Graph capture, got {}",
+                st_before.captures
+            );
+            assert!(
+                st_before.replays() >= 4,
+                "[{label}] Full-FT expected >= 4 CUDA Graph replays across 5 steps, got {}",
+                st_before.replays()
+            );
+        }
+
+        // 2. Shape / arena growth invalidation (`160 > initial FullTrainScratch max_seq 128`)
+        //    followed by clean re-capture and eager parity.
+        let big_ex = make_causal_example(160, 48, 888, 12);
+        let og_big1 = full_g
+            .train_step_sft_batch(&[&big_ex], 1.0, 1.5e-3, true)
+            .expect("full resize warmup");
+        let oe_big1 = full_e
+            .train_step_sft_batch(&[&big_ex], 1.0, 1.5e-3, true)
+            .expect("full eager resize 1");
+        assert!(
+            (og_big1.example_stats[0].mean_nll - oe_big1.example_stats[0].mean_nll).abs() < 2e-3,
+            "[{label}] Full-FT resize step 1 NLL mismatch"
+        );
+        if dev.supports_whole_step_graph() {
+            assert!(
+                full_g.step_graph_stats().invalidations >= 1,
+                "[{label}] Full-FT arena growth must invalidate cached graphs"
+            );
+        }
+
+        let og_big2 = full_g
+            .train_step_sft_batch(&[&big_ex], 1.0, 1.2e-3, true)
+            .expect("full resize recapture");
+        let oe_big2 = full_e
+            .train_step_sft_batch(&[&big_ex], 1.0, 1.2e-3, true)
+            .expect("full eager resize 2");
+        assert!(
+            (og_big2.example_stats[0].mean_nll - oe_big2.example_stats[0].mean_nll).abs() < 2e-3,
+            "[{label}] Full-FT resize step 2 NLL mismatch"
+        );
+        if dev.supports_whole_step_graph() {
+            assert!(
+                og_big2.graph_replayed,
+                "[{label}] Full-FT 2nd sighting after arena growth must capture & replay"
+            );
+            assert_eq!(og_big2.graph_stats.state, TrainStepGraphState::Captured);
+        }
+
+        // 3. Checkpoint save -> mutate weights -> reload invalidation + clean re-capture & parity.
+        let ckpt_dir = tempfile::tempdir().expect("tempdir");
+        let _ = full_g
+            .save_state(ckpt_dir.path(), 1, 7, 1234)
+            .expect("full save_state");
+        // Advance `full_g` by one aggressive step so `load_state` must truly roll back weights,
+        // optimizer moments, and step counter back to step 7 (matching `full_e`).
+        let _ = full_g
+            .train_step_sft_batch(&[&big_ex], 1.0, 2.5e-2, false)
+            .expect("full mutate before reload");
+        let inv_before_reload = full_g.step_graph_stats().invalidations;
+        let _ = full_g.load_state(ckpt_dir.path()).expect("full load_state");
+        assert_eq!(full_g.step(), full_e.step());
+
+        if dev.supports_whole_step_graph() {
+            let st_reload = full_g.step_graph_stats();
+            assert!(
+                st_reload.invalidations > inv_before_reload,
+                "[{label}] Full-FT load_state must invalidate cached graphs"
+            );
+            assert_eq!(st_reload.cached_graphs, 0);
+            assert_eq!(st_reload.state, TrainStepGraphState::Invalidated);
+        }
+
+        // Two post-reload steps re-warm, re-capture, and stay numerically aligned with eager.
+        let reload_refs: Vec<&CausalExample> = step_batches[0].iter().collect();
+        for (idx, &lr) in [1.0e-3_f32, 7.5e-4].iter().enumerate() {
+            let og_r = full_g
+                .train_step_sft_batch(&reload_refs, 1.0, lr, true)
+                .expect("full post-reload graph step");
+            let oe_r = full_e
+                .train_step_sft_batch(&reload_refs, 1.0, lr, true)
+                .expect("full post-reload eager step");
+            for (a, b) in og_r.example_stats.iter().zip(&oe_r.example_stats) {
+                assert!(
+                    (a.mean_nll - b.mean_nll).abs() < 2e-3,
+                    "[{label}] Full-FT post-reload step {idx} NLL mismatch: {} vs {}",
+                    a.mean_nll,
+                    b.mean_nll
+                );
+            }
+            if dev.supports_whole_step_graph() && idx == 1 {
+                assert!(
+                    og_r.graph_replayed,
+                    "[{label}] Full-FT 2nd post-reload step must re-capture & replay"
+                );
+                assert_eq!(og_r.graph_stats.state, TrainStepGraphState::Captured);
+            }
+        }
+
+        // 4. Dynamic disable cleanly destroys all resident graphs with zero leaks.
+        full_g.set_cuda_graph_enabled(false);
+        let st_off = full_g.step_graph_stats();
+        assert!(!st_off.enabled);
+        assert_eq!(st_off.cached_graphs, 0);
+        assert_eq!(st_off.state, TrainStepGraphState::Fallback);
     }
 }
 
@@ -792,6 +928,11 @@ fn test_train_p1_full_step_graph_and_invalidation_cpu() {
 }
 
 #[test]
+fn test_train_p1_full_trainer_step_graph_and_invalidation_cpu() {
+    verify_full_trainer_step_graph_and_invalidation(Arc::new(CpuContext::new()), "cpu");
+}
+
+#[test]
 fn test_train_p1_varlen_zero_leakage_and_telemetry_cpu() {
     verify_varlen_zero_cross_doc_leakage_and_telemetry(Arc::new(CpuContext::new()), "cpu");
 }
@@ -811,6 +952,13 @@ fn test_train_p1_shared_weight_bridge_cpu() {
 fn test_train_p1_full_step_graph_and_invalidation_metal() {
     let metal = Arc::new(tensa_metal::MetalContext::new().expect("metal"));
     verify_full_step_graph_equivalence_and_invalidation(metal, "metal");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_train_p1_full_trainer_step_graph_and_invalidation_metal() {
+    let metal = Arc::new(tensa_metal::MetalContext::new().expect("metal"));
+    verify_full_trainer_step_graph_and_invalidation(metal, "metal");
 }
 
 #[cfg(target_os = "macos")]
@@ -846,6 +994,15 @@ fn test_train_p1_full_step_graph_and_invalidation_cuda() {
         return;
     };
     verify_full_step_graph_equivalence_and_invalidation(cuda, "cuda");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn test_train_p1_full_trainer_step_graph_and_invalidation_cuda() {
+    let Some(cuda) = try_cuda_context() else {
+        return;
+    };
+    verify_full_trainer_step_graph_and_invalidation(cuda, "cuda");
 }
 
 #[cfg(feature = "cuda")]
