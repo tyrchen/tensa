@@ -1894,12 +1894,25 @@ async fn test_rst_chaos_20_cycles_drop_after_0_bytes_openai_sse() {
     }
 
     wait_in_flight_zero(&h.metrics).await;
-    let clean = raw_http_request(addr, &raw).await;
+    // The 20 zero-byte drops complete on the client side before the loopback accept loop finishes
+    // draining the kernel listen backlog, so `qwen4_in_flight_requests` can momentarily read 0
+    // while queued connections are still acquiring and releasing the 4 concurrency permits.
+    // Poll until the backlog drains and confirm all permits are recovered (leaked permits still
+    // fail loudly with 429 once the deadline expires).
+    let drain_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut clean = raw_http_request(addr, &raw).await;
+    while clean.starts_with("HTTP/1.1 429 ") && std::time::Instant::now() < drain_deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        wait_in_flight_zero(&h.metrics).await;
+        clean = raw_http_request(addr, &raw).await;
+    }
     assert!(
         clean.starts_with("HTTP/1.1 200 OK"),
         "clean req failed: {clean}"
     );
     assert!(clean.contains("data: [DONE]"), "clean req missing [DONE]");
+    wait_in_flight_zero(&h.metrics).await;
+    assert_eq!(h.qwen_state.concurrency.available_permits(), 4);
 
     shutdown.trigger();
     let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
