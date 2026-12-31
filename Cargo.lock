@@ -8161,7 +8161,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-cpu"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "anyhow",
  "faer",
@@ -8554,7 +8554,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-metal"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "anyhow",
  "blake3",
