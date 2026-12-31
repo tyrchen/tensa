@@ -55,6 +55,8 @@ pub(crate) mod music;
 #[cfg(feature = "nemotron")]
 #[doc(hidden)]
 pub mod nemotron;
+#[cfg(any(feature = "nemotron", feature = "gemma4", test))]
+pub mod prefix_cache;
 #[cfg(feature = "qwen4")]
 #[doc(hidden)]
 pub mod qwen4;

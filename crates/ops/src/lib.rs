@@ -67,6 +67,7 @@ pub mod qat;
 pub mod quant_ops;
 pub mod seq_block;
 pub mod seq_loss;
+pub mod speculative;
 pub mod train;
 pub mod vision;
 mod vision_bf16;
@@ -194,6 +195,13 @@ pub use seq_block::{
 };
 pub use seq_loss::{
     CTC_MAX_TARGET_LEN, CtcLossParams, SharedSeqLossOps, TDT_MAX_DURATIONS, TdtLossParams,
+};
+pub use speculative::{
+    DEFAULT_MAX_SPEC_DRAFTS, MAX_SPEC_DRAFTS, NgramSpecDrafter, SpeculativeDecoderConfig,
+    SpeculativeError, SpeculativeRng, SpeculativeSamplingMode, SpeculativeStats,
+    SpeculativeVerifyOutcome, sample_from_probs, topk_distribution_from_logits,
+    verify_draft_tokens, verify_draft_tokens_full_logits, verify_draft_tokens_with_draft_probs,
+    verify_draft_tokens_with_provider,
 };
 pub use train::{
     ADAMW_Q8_BLOCK_SIZE, AdamWStepParams, BiasBwdParams, CCE_IGNORE_INDEX, CceParams, CceScratch,
