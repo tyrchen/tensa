@@ -16,6 +16,7 @@
 pub mod attn_nope;
 pub mod audio;
 pub mod autotune;
+pub mod awq_gptq;
 #[cfg(feature = "cpu")]
 pub mod cpu;
 #[cfg(feature = "cpu")]
@@ -26,6 +27,8 @@ mod cpu_fp8_train;
 mod cpu_gdn_bwd;
 #[cfg(feature = "cpu")]
 mod cpu_gemma4_bwd;
+#[cfg(feature = "cpu")]
+mod cpu_gguf;
 #[cfg(feature = "cpu")]
 mod cpu_mamba2_bwd;
 #[cfg(feature = "cpu")]
@@ -49,6 +52,7 @@ pub mod fa4;
 pub mod fp8_train;
 pub mod gdn_bwd;
 pub mod gemma4_bwd;
+pub mod gguf_quant;
 pub mod infer;
 pub mod kv_rot;
 pub mod linear_weight;
@@ -98,6 +102,10 @@ pub use audio::{
     VocosHeadParams, WeightNormParams, campplus_fbank,
 };
 pub use autotune::{DEFAULT_BM64_MIN_M, TrainAutotuneProfile};
+pub use awq_gptq::{
+    AwqPackedRef, GptqPackedRef, GptqZeroOffset, RepackedAffine4, repack_awq_to_affine4,
+    repack_gptq_to_affine4,
+};
 #[cfg(feature = "cpu")]
 pub use cpu::{CpuOpsLibrary, build_cpu_train_library};
 #[cfg(feature = "cuda")]
@@ -122,6 +130,9 @@ pub use gdn_bwd::{
 };
 pub use gemma4_bwd::{
     AxialRope2dParams, ClampActParams, GEMMA4_MAX_HEAD_DIM, PartialRopeParams, SharedGemma4BwdOps,
+};
+pub use gguf_quant::{
+    BlockFp8MatParams, GgufEmbedParams, GgufMatParams, GgufView, GgufWeight, SharedGgufOps,
 };
 pub use infer::{
     ActivationDType, InferArgmaxParams, InferCausalAttnParams, InferEmbedParams,

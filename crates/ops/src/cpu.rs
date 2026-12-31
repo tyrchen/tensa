@@ -1921,6 +1921,7 @@ pub fn build_cpu_train_library() -> CpuLibrary {
     crate::cpu_gdn_bwd::register_gdn_bwd_kernels(&mut b);
     crate::cpu_fp8_train::register_cpu_fp8_train_kernels(&mut b);
     crate::cpu_paged_infer::register_cpu_paged_infer_kernels(&mut b);
+    crate::cpu_gguf::register_cpu_gguf_kernels(&mut b);
 
     b.build()
 }
