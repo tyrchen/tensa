@@ -2,16 +2,16 @@
 //! and 15-codebook FeedbackRouter (`clade:RFC-175`, `clade:DES-598`, `clade:PLAN-147`).
 #![forbid(unsafe_code)]
 
-use std::{fs, path::Path};
+use std::path::Path;
 
 use safetensors::SafeTensors;
-use tensa_core::{Backend, DeviceBuffer};
+use tensa_core::{Backend, DeviceBuffer, SafetensorsRepo};
 use tensa_ops::{LoadTimeQuantBits, SharedLinearWeight};
 
 use crate::{
     config::{Llada3TalkerRootConfig, TalkerBackboneConfig, TemporalMtpConfig, WeightPrecision},
-    error::{Llada3Error, Result},
-    weights::{DetRng, ones_bf16, precision_policy, read_bf16},
+    error::Result,
+    weights::{DetRng, TensorSource, ones_bf16, precision_policy, read_bf16},
 };
 
 /// 2-layer SwiGLU/SiLU text resize MLP (`talker.text_projection`).
@@ -191,24 +191,16 @@ impl<B: Backend> TalkerWeights<B> {
         total
     }
 
-    /// Loads `talker/model.safetensors` from `talker_dir` under `precision`.
+    /// Loads single-file or sharded `talker/` safetensors from `talker_dir` under `precision`
+    /// via `SafetensorsRepo`.
     ///
     /// # Errors
     ///
     /// Propagates I/O, safetensors, validation, or GPU allocation errors.
-    #[allow(clippy::disallowed_methods)]
     pub fn load_from_dir(dev: &B, talker_dir: &Path, precision: WeightPrecision) -> Result<Self> {
         let cfg = Llada3TalkerRootConfig::load_from_dir(talker_dir)?;
-        let st_path = talker_dir.join("model.safetensors");
-        let bytes = fs::read(&st_path).map_err(|source| Llada3Error::Io {
-            path: st_path,
-            source,
-        })?;
-        let st = SafeTensors::deserialize(&bytes).map_err(|e| Llada3Error::Safetensors {
-            name: "talker/model.safetensors".to_owned(),
-            reason: e.to_string(),
-        })?;
-        Self::from_safetensors(dev, cfg, &st, precision)
+        let repo = SafetensorsRepo::open(talker_dir)?;
+        Self::from_source(dev, cfg, &repo, precision)
     }
 
     /// Parses Talker, MTP, and FeedbackRouter weights from an already-mapped safetensors view.
@@ -220,6 +212,15 @@ impl<B: Backend> TalkerWeights<B> {
         dev: &B,
         cfg: Llada3TalkerRootConfig,
         st: &SafeTensors<'_>,
+        precision: WeightPrecision,
+    ) -> Result<Self> {
+        Self::from_source(dev, cfg, st, precision)
+    }
+
+    fn from_source<S: TensorSource>(
+        dev: &B,
+        cfg: Llada3TalkerRootConfig,
+        st: &S,
         precision: WeightPrecision,
     ) -> Result<Self> {
         cfg.validate()?;
@@ -527,9 +528,9 @@ impl<B: Backend> TalkerWeights<B> {
     }
 }
 
-fn load_mtp_layer<B: Backend>(
+fn load_mtp_layer<B: Backend, S: TensorSource>(
     dev: &B,
-    st: &SafeTensors<'_>,
+    st: &S,
     p: &str,
     mc: &TemporalMtpConfig,
     has_final_norm: bool,

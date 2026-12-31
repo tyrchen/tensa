@@ -7,7 +7,7 @@
 
 use std::mem::{align_of, size_of};
 
-use tensa_core::{Backend, BackendError, KernelEncoder, Result};
+use tensa_core::{Backend, BackendError, DeviceView, KernelEncoder, Result};
 
 use super::infer::{AudioInferAdaLnZeroParams, SharedAudioInferOps};
 
@@ -929,7 +929,7 @@ impl<B: Backend> SharedAudioInferOps<B> {
     ///
     /// # Errors
     ///
-    /// Propagates kernel dispatch errors.
+    /// Returns [`BackendError::InvalidArgs`] on undersized buffers or propagates dispatch errors.
     pub fn snake_beta_f32<E: KernelEncoder<B>>(
         &self,
         enc: &mut E,
@@ -939,8 +939,36 @@ impl<B: Backend> SharedAudioInferOps<B> {
         y: B::View<'_>,
         params: AudioInferSnakeBetaParams,
     ) -> Result<()> {
+        const K: &str = "SharedAudioInferOps::snake_beta_f32";
         if params.channels == 0 || params.seq_len == 0 {
             return Ok(());
+        }
+        let ct_bytes = (params.channels as usize)
+            .checked_mul(params.seq_len as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "buffer byte length overflow".to_owned(),
+            })?;
+        let c_bytes =
+            (params.channels as usize)
+                .checked_mul(4)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: "channel byte length overflow".to_owned(),
+                })?;
+        for (name, actual, req) in [
+            ("x", x.len_bytes(), ct_bytes),
+            ("alpha", alpha.len_bytes(), c_bytes),
+            ("beta", beta.len_bytes(), c_bytes),
+            ("y", y.len_bytes(), ct_bytes),
+        ] {
+            if actual < req {
+                return Err(BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: format!("buffer `{name}` too small: {actual} < required {req} bytes"),
+                });
+            }
         }
         enc.set_kernel(&self.snake_beta_f32)?;
         enc.set_buffer(0, x)?;
@@ -960,9 +988,12 @@ impl<B: Backend> SharedAudioInferOps<B> {
 
     /// Streaming causal transposed 1D convolution with overlap-add state update.
     ///
+    /// Callers must pass non-aliasing `overlap_in` and `overlap_out` views when `right_pad > 0`.
+    ///
     /// # Errors
     ///
-    /// Returns [`BackendError::InvalidArgs`] if `stride == 0` or `kernel_size < stride`.
+    /// Returns [`BackendError::InvalidArgs`] if `stride == 0`, `kernel_size < stride`, or any
+    /// buffer is undersized.
     #[allow(clippy::too_many_arguments)]
     pub fn causal_transconv1d_step_f32<E: KernelEncoder<B>>(
         &self,
@@ -975,22 +1006,77 @@ impl<B: Backend> SharedAudioInferOps<B> {
         overlap_out: B::View<'_>,
         params: AudioInferCausalTransConv1dParams,
     ) -> Result<()> {
+        const K: &str = "SharedAudioInferOps::causal_transconv1d_step_f32";
         if params.c_in == 0 || params.c_out == 0 || params.t_in == 0 {
             return Ok(());
         }
         if params.stride == 0 || params.kernel_size < params.stride {
             return Err(BackendError::InvalidArgs {
-                kernel: "SharedAudioInferOps::causal_transconv1d_step_f32",
+                kernel: K,
                 reason: "stride must be > 0 and kernel_size >= stride".to_owned(),
             });
         }
-        let raw_len = (params.t_in as usize)
+        let t_out = (params.t_in as usize)
             .checked_mul(params.stride as usize)
-            .and_then(|v| v.checked_add(params.right_pad as usize))
             .ok_or_else(|| BackendError::InvalidArgs {
-                kernel: "SharedAudioInferOps::causal_transconv1d_step_f32",
+                kernel: K,
                 reason: "output length overflow".to_owned(),
             })?;
+        let raw_len = t_out
+            .checked_add(params.right_pad as usize)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "output length overflow".to_owned(),
+            })?;
+        let x_bytes = (params.c_in as usize)
+            .checked_mul(params.t_in as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "x byte length overflow".to_owned(),
+            })?;
+        let w_bytes = (params.c_in as usize)
+            .checked_mul(params.c_out as usize)
+            .and_then(|n| n.checked_mul(params.kernel_size as usize))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "weight byte length overflow".to_owned(),
+            })?;
+        let y_bytes = (params.c_out as usize)
+            .checked_mul(t_out)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "y byte length overflow".to_owned(),
+            })?;
+        let ov_bytes = (params.c_out as usize)
+            .checked_mul(params.right_pad as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "overlap byte length overflow".to_owned(),
+            })?;
+        let b_bytes = if params.has_bias != 0 {
+            (params.c_out as usize) * 4
+        } else {
+            0
+        };
+        for (name, actual, req) in [
+            ("x", x.len_bytes(), x_bytes),
+            ("weight", weight.len_bytes(), w_bytes),
+            ("bias", bias.len_bytes(), b_bytes),
+            ("overlap_in", overlap_in.len_bytes(), ov_bytes),
+            ("y", y.len_bytes(), y_bytes),
+            ("overlap_out", overlap_out.len_bytes(), ov_bytes),
+        ] {
+            if actual < req {
+                return Err(BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: format!("buffer `{name}` too small: {actual} < required {req} bytes"),
+                });
+            }
+        }
         enc.set_kernel(&self.causal_transconv1d_step_f32)?;
         enc.set_buffer(0, x)?;
         enc.set_buffer(1, weight)?;
@@ -1005,9 +1091,12 @@ impl<B: Backend> SharedAudioInferOps<B> {
     /// Overlap-add col2im scatter after GEMM `Z[t_in, k * c_out] = X[t_in, c_in] @ W^T` for
     /// Tensor Core / NAX-accelerated causal transposed 1D convolution.
     ///
+    /// Callers must pass non-aliasing `overlap_in` and `overlap_out` views when `right_pad > 0`.
+    ///
     /// # Errors
     ///
-    /// Returns [`BackendError::InvalidArgs`] if `stride == 0` or `kernel_size < stride`.
+    /// Returns [`BackendError::InvalidArgs`] if `stride == 0`, `kernel_size < stride`, or any
+    /// buffer is undersized.
     #[allow(clippy::too_many_arguments)]
     pub fn transconv1d_col2im<E: KernelEncoder<B>>(
         &self,
@@ -1019,22 +1108,69 @@ impl<B: Backend> SharedAudioInferOps<B> {
         overlap_out: B::View<'_>,
         params: AudioInferCausalTransConv1dParams,
     ) -> Result<()> {
+        const K: &str = "SharedAudioInferOps::transconv1d_col2im";
         if params.c_out == 0 || params.t_in == 0 {
             return Ok(());
         }
         if params.stride == 0 || params.kernel_size < params.stride {
             return Err(BackendError::InvalidArgs {
-                kernel: "SharedAudioInferOps::transconv1d_col2im",
+                kernel: K,
                 reason: "stride must be > 0 and kernel_size >= stride".to_owned(),
             });
         }
-        let raw_len = (params.t_in as usize)
+        let t_out = (params.t_in as usize)
             .checked_mul(params.stride as usize)
-            .and_then(|v| v.checked_add(params.right_pad as usize))
             .ok_or_else(|| BackendError::InvalidArgs {
-                kernel: "SharedAudioInferOps::transconv1d_col2im",
+                kernel: K,
                 reason: "output length overflow".to_owned(),
             })?;
+        let raw_len = t_out
+            .checked_add(params.right_pad as usize)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "output length overflow".to_owned(),
+            })?;
+        let z_bytes = (params.t_in as usize)
+            .checked_mul(params.kernel_size as usize)
+            .and_then(|n| n.checked_mul(params.c_out as usize))
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "z_act byte length overflow".to_owned(),
+            })?;
+        let y_bytes = (params.c_out as usize)
+            .checked_mul(t_out)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "y byte length overflow".to_owned(),
+            })?;
+        let ov_bytes = (params.c_out as usize)
+            .checked_mul(params.right_pad as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "overlap byte length overflow".to_owned(),
+            })?;
+        let b_bytes = if params.has_bias != 0 {
+            (params.c_out as usize) * 4
+        } else {
+            0
+        };
+        for (name, actual, req) in [
+            ("z_act", z_act.len_bytes(), z_bytes),
+            ("bias", bias.len_bytes(), b_bytes),
+            ("overlap_in", overlap_in.len_bytes(), ov_bytes),
+            ("y", y.len_bytes(), y_bytes),
+            ("overlap_out", overlap_out.len_bytes(), ov_bytes),
+        ] {
+            if actual < req {
+                return Err(BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: format!("buffer `{name}` too small: {actual} < required {req} bytes"),
+                });
+            }
+        }
         enc.set_kernel(&self.transconv1d_col2im)?;
         enc.set_buffer(0, z_act)?;
         enc.set_buffer(1, bias)?;

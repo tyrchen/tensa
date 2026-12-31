@@ -7,11 +7,11 @@
 //! `final_conv(k=7)` in a single GPU submission with exact streaming-vs-batch parity (`< 1e-4`).
 #![forbid(unsafe_code)]
 
-use std::{fmt, fs, path::Path, sync::Arc};
+use std::{fmt, path::Path, sync::Arc};
 
 use half::bf16;
 use safetensors::SafeTensors;
-use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
+use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, SafetensorsRepo};
 use tensa_ops::{
     AudioInferAdaLnZeroParams, AudioInferAddCtParams, AudioInferBiasActParams,
     AudioInferBtdBctParams, AudioInferCacheExtractParams, AudioInferCausalConv1dParams,
@@ -23,7 +23,7 @@ use crate::{
     config::{Code2WavConfig, Llada3TalkerRootConfig},
     error::{Llada3Error, Result},
     ops::Llada3Ops,
-    weights::{DetRng, read_f32_bytes},
+    weights::{DetRng, TensorSource, read_f32_bytes, read_f32_bytes_shape},
 };
 
 /// FP32 CausalConv1d weights (`[c_out, c_in / groups, k]` + optional `[c_out]` bias).
@@ -347,35 +347,36 @@ impl<B: Backend> Code2WavWeights<B> {
         total
     }
 
-    /// Loads `speech_decoder.*` FP32 weights from `talker_dir/model.safetensors`.
+    /// Loads `speech_decoder.*` FP32 weights from a single-file or sharded `talker/` checkpoint
+    /// directory via `SafetensorsRepo`.
     ///
     /// # Errors
     ///
-    /// Propagates I/O, safetensors, validation, or GPU upload errors.
-    #[allow(clippy::disallowed_methods)]
+    /// Propagates I/O, safetensors, shape, validation, or GPU upload errors.
     pub fn load_from_dir(dev: &B, talker_dir: &Path) -> Result<Self> {
         let root = Llada3TalkerRootConfig::load_from_dir(talker_dir)?;
-        let st_path = talker_dir.join("model.safetensors");
-        let bytes = fs::read(&st_path).map_err(|source| Llada3Error::Io {
-            path: st_path,
-            source,
-        })?;
-        let st = SafeTensors::deserialize(&bytes).map_err(|e| Llada3Error::Safetensors {
-            name: "talker/model.safetensors".to_owned(),
-            reason: e.to_string(),
-        })?;
-        Self::from_safetensors(dev, root.decoder_config, &st, "speech_decoder")
+        let repo = SafetensorsRepo::open(talker_dir)?;
+        Self::from_source(dev, root.decoder_config, &repo, "speech_decoder")
     }
 
     /// Parses Code2Wav weights from an already-mapped safetensors view under `prefix`.
     ///
     /// # Errors
     ///
-    /// Propagates missing tensor or GPU upload errors.
+    /// Propagates missing tensor, shape, or GPU upload errors.
     pub fn from_safetensors(
         dev: &B,
         cfg: Code2WavConfig,
         st: &SafeTensors<'_>,
+        prefix: &str,
+    ) -> Result<Self> {
+        Self::from_source(dev, cfg, st, prefix)
+    }
+
+    fn from_source<S: TensorSource>(
+        dev: &B,
+        cfg: Code2WavConfig,
+        st: &S,
         prefix: &str,
     ) -> Result<Self> {
         cfg.validate()?;
@@ -389,6 +390,25 @@ impl<B: Backend> Code2WavWeights<B> {
                 st,
                 &format!("{p}._codebook.cluster_usage"),
             )?);
+            let expected_sum =
+                usage
+                    .len()
+                    .checked_mul(vq_dim)
+                    .ok_or_else(|| Llada3Error::Safetensors {
+                        name: format!("{p}._codebook.embedding_sum"),
+                        reason: "codebook element count overflow".to_owned(),
+                    })?;
+            if sum.len() != expected_sum {
+                return Err(Llada3Error::Safetensors {
+                    name: format!("{p}._codebook.embedding_sum"),
+                    reason: format!(
+                        "codebook shape mismatch: embedding_sum len {} != usage.len() {} * vq_dim \
+                         {vq_dim}",
+                        sum.len(),
+                        usage.len()
+                    ),
+                });
+            }
             let mut emb = Vec::with_capacity(sum.len());
             for (row_idx, &u) in usage.iter().enumerate() {
                 let denom = u.max(1e-5);
@@ -1067,7 +1087,7 @@ impl<B: Backend> Code2WavScratch<B> {
 pub struct Code2WavDecoder<B: Backend> {
     dev: Arc<B>,
     ops: Arc<Llada3Ops<B>>,
-    weights: Code2WavWeights<B>,
+    weights: Arc<Code2WavWeights<B>>,
     scratch: Code2WavScratch<B>,
 }
 
@@ -1089,9 +1109,10 @@ impl<B: Backend> Code2WavDecoder<B> {
     pub fn new(
         dev: Arc<B>,
         ops: Arc<Llada3Ops<B>>,
-        weights: Code2WavWeights<B>,
+        weights: impl Into<Arc<Code2WavWeights<B>>>,
         max_step_frames: usize,
     ) -> Result<Self> {
+        let weights = weights.into();
         let max_f = max_step_frames.max(1);
         let scratch = Code2WavScratch::new(dev.as_ref(), &weights.cfg, max_f)?;
         Ok(Self {
@@ -1104,13 +1125,13 @@ impl<B: Backend> Code2WavDecoder<B> {
 
     /// Returns the Code2Wav configuration.
     #[must_use]
-    pub const fn config(&self) -> &Code2WavConfig {
+    pub fn config(&self) -> &Code2WavConfig {
         &self.weights.cfg
     }
 
     /// Returns the underlying Code2Wav weights.
     #[must_use]
-    pub const fn weights(&self) -> &Code2WavWeights<B> {
+    pub fn weights(&self) -> &Code2WavWeights<B> {
         &self.weights
     }
 
@@ -1602,7 +1623,6 @@ impl<B: Backend> Code2WavDecoder<B> {
                     )?;
                 }
             }
-            state.transconv_overlaps[blk_idx].swap();
             batch.barrier()?;
             cur_t = next_t;
 
@@ -1769,6 +1789,17 @@ impl<B: Backend> Code2WavDecoder<B> {
         )?;
         batch.commit_and_wait()?;
 
+        // Commit double-buffered state flips atomically ONLY after GPU execution succeeds.
+        for c in &mut state.conv_caches {
+            if c.elems > 0 {
+                c.swap();
+            }
+        }
+        for o in &mut state.transconv_overlaps {
+            if o.elems > 0 {
+                o.swap();
+            }
+        }
         state.frame_index += num_frames;
 
         // Read back waveform & clamp to [-1.0, 1.0]
@@ -1893,9 +1924,6 @@ impl<B: Backend> Code2WavDecoder<B> {
                     },
                 )?;
             }
-        }
-        if pad > 0 {
-            cache_slot.swap();
         }
         batch.barrier()?;
         Ok(())
@@ -2177,9 +2205,9 @@ fn bytes_to_f32(raw: &[u8]) -> Vec<f32> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn load_conv1d<B: Backend>(
+fn load_conv1d<B: Backend, S: TensorSource>(
     dev: &B,
-    st: &SafeTensors<'_>,
+    st: &S,
     prefix: &str,
     c_in: usize,
     c_out: usize,
@@ -2187,14 +2215,18 @@ fn load_conv1d<B: Backend>(
     dilation: usize,
     groups: usize,
 ) -> Result<CausalConv1dWeights<B>> {
-    let w_f32_bytes = read_f32_bytes(st, &format!("{prefix}.weight"))?;
+    let w_f32_bytes = read_f32_bytes_shape(
+        st,
+        &format!("{prefix}.weight"),
+        &[c_out, c_in / groups, kernel_size],
+    )?;
     let weight = dev.device_buffer_from_slice(&w_f32_bytes)?;
     let weight_bf16 = if groups == 1 && c_out >= 16 && c_in * kernel_size >= 32 {
         Some(dev.device_buffer_from_slice(&f32_bytes_to_bf16(&w_f32_bytes))?)
     } else {
         None
     };
-    let bias = read_f32_bytes(st, &format!("{prefix}.bias"))
+    let bias = read_f32_bytes_shape(st, &format!("{prefix}.bias"), &[c_out])
         .ok()
         .map(|b| dev.device_buffer_from_slice(&b))
         .transpose()?;
@@ -2210,16 +2242,17 @@ fn load_conv1d<B: Backend>(
     })
 }
 
-fn load_transconv1d<B: Backend>(
+fn load_transconv1d<B: Backend, S: TensorSource>(
     dev: &B,
-    st: &SafeTensors<'_>,
+    st: &S,
     prefix: &str,
     c_in: usize,
     c_out: usize,
     kernel_size: usize,
     stride: usize,
 ) -> Result<CausalTransConv1dWeights<B>> {
-    let w_f32_bytes = read_f32_bytes(st, &format!("{prefix}.weight"))?;
+    let w_f32_bytes =
+        read_f32_bytes_shape(st, &format!("{prefix}.weight"), &[c_in, c_out, kernel_size])?;
     let weight = dev.device_buffer_from_slice(&w_f32_bytes)?;
     let weight_bf16 = if c_in >= 16 && c_out >= 16 {
         Some(dev.device_buffer_from_slice(&reshape_transconv_to_bf16(
@@ -2231,7 +2264,7 @@ fn load_transconv1d<B: Backend>(
     } else {
         None
     };
-    let bias = read_f32_bytes(st, &format!("{prefix}.bias"))
+    let bias = read_f32_bytes_shape(st, &format!("{prefix}.bias"), &[c_out])
         .ok()
         .map(|b| dev.device_buffer_from_slice(&b))
         .transpose()?;
@@ -2246,16 +2279,24 @@ fn load_transconv1d<B: Backend>(
     })
 }
 
-fn load_snake<B: Backend>(
+fn load_snake<B: Backend, S: TensorSource>(
     dev: &B,
-    st: &SafeTensors<'_>,
+    st: &S,
     prefix: &str,
     channels: usize,
 ) -> Result<SnakeBetaWeights<B>> {
     Ok(SnakeBetaWeights {
         channels,
-        alpha: dev.device_buffer_from_slice(&read_f32_bytes(st, &format!("{prefix}.alpha"))?)?,
-        beta: dev.device_buffer_from_slice(&read_f32_bytes(st, &format!("{prefix}.beta"))?)?,
+        alpha: dev.device_buffer_from_slice(&read_f32_bytes_shape(
+            st,
+            &format!("{prefix}.alpha"),
+            &[channels],
+        )?)?,
+        beta: dev.device_buffer_from_slice(&read_f32_bytes_shape(
+            st,
+            &format!("{prefix}.beta"),
+            &[channels],
+        )?)?,
     })
 }
 

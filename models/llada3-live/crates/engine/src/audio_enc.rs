@@ -5,12 +5,11 @@
 //! `layer_norm`, `add_bias_act`, `windowed_mha`) for zero-copy Metal & CUDA acceleration.
 #![forbid(unsafe_code)]
 
-use std::{collections::VecDeque, f32::consts::PI, fs, path::Path, sync::Arc};
+use std::{collections::VecDeque, f32::consts::PI, path::Path, sync::Arc};
 
 use half::bf16;
 use realfft::{RealFftPlanner, RealToComplex};
-use safetensors::SafeTensors;
-use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
+use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, SafetensorsRepo};
 use tensa_ops::{
     AudioInferBiasActParams, AudioInferConvReorderParams, AudioInferGemmParams,
     AudioInferIm2ColParams, AudioInferNormParams, AudioInferWindowedMhaParams, LoadTimeQuantBits,
@@ -21,7 +20,7 @@ use crate::{
     config::{AudioEncoderConfig, DUPLEX_CHUNK_SAMPLES, WeightPrecision},
     error::{Llada3Error, Result},
     ops::Llada3Ops,
-    weights::read_bf16,
+    weights::{TensorSource, read_bf16, read_bf16_shape},
 };
 
 /// Whisper-compatible 128-bin Log-Mel extractor (`sr=16000, n_fft=400, hop=160`).
@@ -258,14 +257,16 @@ pub struct AudioEncoderWeights<B: Backend> {
 }
 
 impl<B: Backend> AudioEncoderWeights<B> {
-    /// Loads AuT Left-8 audio encoder & multimodal projector weights from `thinker_dir`.
+    /// Loads AuT Left-8 audio encoder & multimodal projector weights from a single-file or sharded
+    /// `thinker/` checkpoint directory via `SafetensorsRepo`.
     ///
-    /// Supports both single-file `model.safetensors` and `thinker.` / unprefixed tensor keys.
+    /// Resolves upstream `thinker.audio_encoder.*` / `audio_encoder.*` keys first (falling back to
+    /// `audio_tower.*` if present) and transposes PyTorch OIHW `[C_out, C_in, 3, 3]` convolution
+    /// kernels into OHWI `[C_out, 3, 3, C_in]` required by `audio_infer_im2col_3x3_s2_p1`.
     ///
     /// # Errors
     ///
-    /// Propagates I/O, safetensors, validation, or GPU upload errors.
-    #[allow(clippy::disallowed_methods)]
+    /// Propagates I/O, safetensors, shape, validation, or GPU upload errors.
     pub fn load_from_dir(
         dev: &B,
         thinker_dir: &Path,
@@ -273,19 +274,15 @@ impl<B: Backend> AudioEncoderWeights<B> {
         precision: WeightPrecision,
     ) -> Result<Self> {
         cfg.validate()?;
-        let st_path = thinker_dir.join("model.safetensors");
-        let bytes = fs::read(&st_path).map_err(|source| Llada3Error::Io {
-            path: st_path,
-            source,
-        })?;
-        let st = SafeTensors::deserialize(&bytes).map_err(|e| Llada3Error::Safetensors {
-            name: "thinker/model.safetensors".to_owned(),
-            reason: e.to_string(),
-        })?;
-        let prefix = if st.tensor("thinker.audio_tower.conv1.weight").is_ok() {
-            "thinker."
+        let st = SafetensorsRepo::open(thinker_dir)?;
+        let (prefix, at) = if st.contains_tensor("thinker.audio_encoder.conv1.weight") {
+            ("thinker.", "thinker.audio_encoder".to_owned())
+        } else if st.contains_tensor("audio_encoder.conv1.weight") {
+            ("", "audio_encoder".to_owned())
+        } else if st.contains_tensor("thinker.audio_tower.conv1.weight") {
+            ("thinker.", "thinker.audio_tower".to_owned())
         } else {
-            ""
+            ("", "audio_tower".to_owned())
         };
         let qbits = match precision {
             WeightPrecision::Bf16 => LoadTimeQuantBits::None,
@@ -296,12 +293,14 @@ impl<B: Backend> AudioEncoderWeights<B> {
         let dm = cfg.d_model;
         let ffn = cfg.encoder_ffn_dim;
         let f3 = cfg.num_mel_bins.div_ceil(8);
-        let at = format!("{prefix}audio_tower");
 
+        let c1_oihw = read_bf16_shape(&st, &format!("{at}.conv1.weight"), &[dh, 1, 3, 3])?;
+        let c2_oihw = read_bf16_shape(&st, &format!("{at}.conv2.weight"), &[dh, dh, 3, 3])?;
+        let c3_oihw = read_bf16_shape(&st, &format!("{at}.conv3.weight"), &[dh, dh, 3, 3])?;
         let conv_w = [
-            dev.device_buffer_from_slice(&read_bf16(&st, &format!("{at}.conv1.weight"))?)?,
-            dev.device_buffer_from_slice(&read_bf16(&st, &format!("{at}.conv2.weight"))?)?,
-            dev.device_buffer_from_slice(&read_bf16(&st, &format!("{at}.conv3.weight"))?)?,
+            dev.device_buffer_from_slice(&transpose_oihw_to_ohwi_bf16(&c1_oihw, dh, 1, 3, 3))?,
+            dev.device_buffer_from_slice(&transpose_oihw_to_ohwi_bf16(&c2_oihw, dh, dh, 3, 3))?,
+            dev.device_buffer_from_slice(&transpose_oihw_to_ohwi_bf16(&c3_oihw, dh, dh, 3, 3))?,
         ];
         let conv_b = [
             dev.device_buffer_from_slice(&read_bf16(&st, &format!("{at}.conv1.bias"))?)?,
@@ -588,6 +587,31 @@ impl<B: Backend> AudioEncoderWeights<B> {
     }
 }
 
+/// Transposes a PyTorch OIHW `[c_out, c_in, kh, kw]` BF16 Conv2d kernel into OHWI
+/// `[c_out, kh, kw, c_in]` required by `SharedAudioInferOps::im2col_3x3_s2_p1`.
+#[must_use]
+pub fn transpose_oihw_to_ohwi_bf16(
+    oihw: &[u8],
+    c_out: usize,
+    c_in: usize,
+    kh: usize,
+    kw: usize,
+) -> Vec<u8> {
+    let mut ohwi = vec![0u8; c_out * kh * kw * c_in * 2];
+    for co in 0..c_out {
+        for ci in 0..c_in {
+            for r in 0..kh {
+                for c in 0..kw {
+                    let src = (((co * c_in + ci) * kh + r) * kw + c) * 2;
+                    let dst = (((co * kh + r) * kw + c) * c_in + ci) * 2;
+                    ohwi[dst..dst + 2].copy_from_slice(&oihw[src..src + 2]);
+                }
+            }
+        }
+    }
+    ohwi
+}
+
 fn build_sinusoidal_pos_bf16(steps: usize, d_model: usize) -> Vec<bf16> {
     let half = d_model / 2;
     let mut out = vec![bf16::ZERO; steps * d_model];
@@ -639,7 +663,7 @@ impl AuTLeft8State {
 pub struct AudioEncoder<B: Backend> {
     dev: Arc<B>,
     ops: Arc<Llada3Ops<B>>,
-    weights: AudioEncoderWeights<B>,
+    weights: Arc<AudioEncoderWeights<B>>,
     mel: WhisperLogMel,
     // Pre-allocated scratch buffers (zero allocation in the 400ms hot path)
     mel_in: B::Buffer,
@@ -679,9 +703,10 @@ impl<B: Backend> AudioEncoder<B> {
     pub fn new(
         dev: Arc<B>,
         ops: Arc<Llada3Ops<B>>,
-        weights: AudioEncoderWeights<B>,
+        weights: impl Into<Arc<AudioEncoderWeights<B>>>,
         max_left_chunks: usize,
     ) -> Result<Self> {
+        let weights = weights.into();
         let c = &weights.cfg;
         let mel_t = c.n_window * 2;
         let dh = c.downsample_hidden_size;
@@ -723,7 +748,7 @@ impl<B: Backend> AudioEncoder<B> {
 
     /// Underlying weights reference.
     #[must_use]
-    pub const fn weights(&self) -> &AudioEncoderWeights<B> {
+    pub fn weights(&self) -> &AudioEncoderWeights<B> {
         &self.weights
     }
 

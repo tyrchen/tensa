@@ -1,19 +1,26 @@
 //! Native full-duplex `LLaDA3.0-Live` server runtime loader and HTTP/WebSocket routes
 //! (`WS /v1/realtime/llada3` and `POST /v1/realtime/llada3/chunk`) (`clade:RFC-175`,
 //! `clade:DES-598`, `clade:PLAN-147`).
+//!
+//! [`LoadedLlada3Live`] stores immutable GPU weights inside an [`Arc<Llada3LiveBundle>`] so each
+//! WebSocket connection or HTTP call instantiates an isolated [`FullDuplexSession`] with its own
+//! KV/KDA/Code2Wav caches (zero cross-client state leakage, zero permanent cache poisoning).
 #![forbid(unsafe_code)]
 
 use std::{
     any::Any,
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use axum::{
     Json, Router,
     extract::{
-        State,
+        DefaultBodyLimit, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::StatusCode,
@@ -25,16 +32,23 @@ use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use tensa_llada3_live::{
     DUPLEX_CHUNK_SAMPLES, DecodeMode, DuplexChunkTelemetry, DuplexTurnEvent, FullDuplexConfig,
-    FullDuplexSession, Llada3LiveBundle, WeightPrecision,
+    Llada3LiveBundle, WeightPrecision,
 };
 use tensa_runtime::{
     AcquireOptions, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, ModelManager,
     Result as RuntimeResult, RuntimeError,
 };
+use tokio::sync::mpsc;
 use tracing::warn;
 
 /// Default model catalog ID for `inclusionAI/LLaDA3.0-Live`.
 pub const DEFAULT_LLADA3_LIVE_MODEL_ID: &str = "llada3-live";
+
+/// Maximum accepted HTTP request body size for `/v1/realtime/llada3/chunk` (96 KiB).
+const MAX_HTTP_BODY_BYTES: usize = 96 * 1024;
+
+/// Maximum accepted WebSocket text frame size before JSON parsing (128 KiB).
+const MAX_WS_FRAME_BYTES: usize = 128 * 1024;
 
 /// Maximum accepted base64 PCM payload per 400 ms chunk (`6400 * 4` bytes raw -> ~35 KiB b64).
 const MAX_PCM_B64_BYTES: usize = 64 * 1024;
@@ -42,10 +56,10 @@ const MAX_PCM_B64_BYTES: usize = 64 * 1024;
 /// Maximum delegation result token count accepted per message.
 const MAX_DELEGATION_TOKENS: usize = 2048;
 
-/// Resident GPU-loaded `LLaDA3.0-Live` full-duplex session hosted inside [`ModelManager`].
+/// Resident GPU-loaded `LLaDA3.0-Live` immutable weight bundle hosted inside [`ModelManager`].
 #[derive(Debug)]
 pub struct LoadedLlada3Live {
-    session: Arc<Mutex<FullDuplexSession<tensa::DefaultBackend>>>,
+    bundle: Arc<Llada3LiveBundle<tensa::DefaultBackend>>,
     memory_bytes: u64,
     capabilities: Vec<ModelCapability>,
     precision: WeightPrecision,
@@ -53,10 +67,16 @@ pub struct LoadedLlada3Live {
 }
 
 impl LoadedLlada3Live {
-    /// Returns a cloned handle to the GPU-resident full-duplex session.
+    /// Returns a cloned handle to the immutable GPU-resident weight bundle.
     #[must_use]
-    pub fn session(&self) -> Arc<Mutex<FullDuplexSession<tensa::DefaultBackend>>> {
-        Arc::clone(&self.session)
+    pub fn bundle(&self) -> Arc<Llada3LiveBundle<tensa::DefaultBackend>> {
+        Arc::clone(&self.bundle)
+    }
+
+    /// Returns the configured default decode mode.
+    #[must_use]
+    pub const fn decode_mode(&self) -> DecodeMode {
+        self.decode_mode
     }
 }
 
@@ -121,16 +141,8 @@ impl ModelLoader for Llada3LiveLoader {
             reason: e.to_string(),
         })?;
         let memory_bytes = bundle.memory_bytes() as u64;
-        let mut cfg = FullDuplexConfig::default();
-        cfg.decode_mode = self.decode_mode;
-        let session = bundle
-            .into_session(cfg)
-            .map_err(|e| RuntimeError::LoadFailed {
-                id: desc.id.clone(),
-                reason: e.to_string(),
-            })?;
         Ok(Box::new(LoadedLlada3Live {
-            session: Arc::new(Mutex::new(session)),
+            bundle: Arc::new(bundle),
             memory_bytes,
             capabilities: desc.capabilities.clone(),
             precision: self.precision,
@@ -148,16 +160,19 @@ pub struct Llada3LiveRouterState {
     pub model_id: String,
 }
 
-/// Builds the `LLaDA3.0-Live` `/v1/realtime/llada3` sub-router.
+/// Builds the `LLaDA3.0-Live` `/v1/realtime/llada3` sub-router with strict request body limits.
 pub fn llada3_live_v1_router(state: Llada3LiveRouterState) -> Router {
     Router::new()
         .route("/v1/realtime/llada3", get(ws_llada3_realtime))
-        .route("/v1/realtime/llada3/chunk", post(http_llada3_chunk))
+        .route(
+            "/v1/realtime/llada3/chunk",
+            post(http_llada3_chunk).layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES)),
+        )
         .with_state(state)
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum ClientWsMessage {
     AudioChunk { pcm_f32_b64: String },
     BargeIn,
@@ -195,6 +210,7 @@ enum ServerWsMessage {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ChunkHttpRequest {
     pcm_f32_b64: String,
 }
@@ -202,6 +218,12 @@ struct ChunkHttpRequest {
 #[derive(Debug, Serialize)]
 struct ChunkHttpResponse {
     events: Vec<ServerWsMessage>,
+}
+
+enum WorkerCmd {
+    AudioChunk(Vec<f32>),
+    BargeIn,
+    DelegationResult(Vec<u32>),
 }
 
 fn decode_pcm_f32_chunk(b64: &str) -> Result<Vec<f32>, String> {
@@ -317,12 +339,17 @@ async fn http_llada3_chunk(
         )
             .into_response();
     };
-    let session = loaded.session();
+    let bundle = loaded.bundle();
+    let decode_mode = loaded.decode_mode();
     let res = tokio::task::spawn_blocking(move || {
-        let mut s = session
-            .lock()
-            .map_err(|_| "llada3-live session lock poisoned".to_owned())?;
-        s.step_audio_chunk_400ms(&pcm).map_err(|e| e.to_string())
+        let mut cfg = FullDuplexConfig::default();
+        cfg.decode_mode = decode_mode;
+        cfg.max_thinker_seq = 128;
+        cfg.max_talker_seq = 64;
+        let mut session = bundle.create_session(cfg).map_err(|e| e.to_string())?;
+        session
+            .step_audio_chunk_400ms(&pcm)
+            .map_err(|e| e.to_string())
     })
     .await;
 
@@ -384,109 +411,188 @@ async fn handle_ws_session(mut socket: WebSocket, state: Llada3LiveRouterState) 
         .await;
         return;
     };
-    let session = loaded.session();
 
-    while let Some(Ok(msg)) = socket.next().await {
-        let Message::Text(text) = msg else {
-            continue;
-        };
-        let parsed: ClientWsMessage = match serde_json::from_str(&text) {
-            Ok(m) => m,
-            Err(e) => {
-                let _ = send_ws_json(
-                    &mut socket,
-                    &ServerWsMessage::Error {
-                        message: format!("invalid JSON message: {e}"),
-                    },
-                )
-                .await;
-                continue;
-            }
-        };
+    // Instantiate a fresh, isolated per-connection FullDuplexSession sharing immutable weights.
+    let bundle = loaded.bundle();
+    let decode_mode = loaded.decode_mode();
+    let vocab_limit = bundle.thinker_config().vocab_size as u32;
+    let init_res = tokio::task::spawn_blocking(move || {
+        let mut cfg = FullDuplexConfig::default();
+        cfg.decode_mode = decode_mode;
+        bundle.create_session(cfg)
+    })
+    .await;
+    let mut session = match init_res {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            let _ = send_ws_json(
+                &mut socket,
+                &ServerWsMessage::Error {
+                    message: e.to_string(),
+                },
+            )
+            .await;
+            return;
+        }
+        Err(e) => {
+            warn!(error = %e, "llada3-live session init task panicked");
+            return;
+        }
+    };
 
-        match parsed {
-            ClientWsMessage::AudioChunk { pcm_f32_b64 } => {
-                let pcm = match decode_pcm_f32_chunk(&pcm_f32_b64) {
-                    Ok(p) => p,
-                    Err(message) => {
-                        let _ =
-                            send_ws_json(&mut socket, &ServerWsMessage::Error { message }).await;
-                        continue;
-                    }
-                };
-                let sess = Arc::clone(&session);
-                let step = tokio::task::spawn_blocking(move || {
-                    let mut s = sess
-                        .lock()
-                        .map_err(|_| "llada3-live session lock poisoned".to_owned())?;
-                    s.step_audio_chunk_400ms(&pcm).map_err(|e| e.to_string())
-                })
-                .await;
-                match step {
-                    Ok(Ok(events)) => {
+    let cancel_flag: Arc<AtomicBool> = session.cancel_handle();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<WorkerCmd>(8);
+    let (ev_tx, mut ev_rx) = mpsc::channel::<ServerWsMessage>(32);
+
+    // Dedicated blocking GPU worker owns this connection's isolated session exclusively.
+    let worker = tokio::task::spawn_blocking(move || {
+        while let Some(cmd) = cmd_rx.blocking_recv() {
+            match cmd {
+                WorkerCmd::AudioChunk(pcm) => match session.step_audio_chunk_400ms(&pcm) {
+                    Ok(events) => {
                         for ev in events {
-                            if send_ws_json(&mut socket, &map_event(ev)).await.is_err() {
+                            if ev_tx.blocking_send(map_event(ev)).is_err() {
                                 return;
                             }
                         }
                     }
-                    Ok(Err(message)) => {
-                        let _ =
-                            send_ws_json(&mut socket, &ServerWsMessage::Error { message }).await;
-                    }
                     Err(e) => {
-                        warn!(error = %e, "llada3-live worker task panicked");
-                        return;
+                        let _ = ev_tx.blocking_send(ServerWsMessage::Error {
+                            message: e.to_string(),
+                        });
+                    }
+                },
+                WorkerCmd::BargeIn => {
+                    let old_ep = session.utterance_epoch();
+                    match session.trigger_barge_in() {
+                        Ok(new_ep) => {
+                            let _ = ev_tx.blocking_send(ServerWsMessage::BargeInCancelled {
+                                cancelled_epoch: old_ep,
+                                new_epoch: new_ep,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = ev_tx.blocking_send(ServerWsMessage::Error {
+                                message: e.to_string(),
+                            });
+                        }
+                    }
+                }
+                WorkerCmd::DelegationResult(tokens) => {
+                    if let Err(e) = session.inject_delegation_result(&tokens) {
+                        let _ = ev_tx.blocking_send(ServerWsMessage::Error {
+                            message: e.to_string(),
+                        });
                     }
                 }
             }
-            ClientWsMessage::BargeIn => {
-                let sess = Arc::clone(&session);
-                let res = tokio::task::spawn_blocking(move || {
-                    let mut s = sess
-                        .lock()
-                        .map_err(|_| "llada3-live session lock poisoned".to_owned())?;
-                    let old_ep = s.utterance_epoch();
-                    let new_ep = s.trigger_barge_in().map_err(|e| e.to_string())?;
-                    Ok::<(u64, u64), String>((old_ep, new_ep))
-                })
-                .await;
-                if let Ok(Ok((cancelled_epoch, new_epoch))) = res {
-                    let _ = send_ws_json(
-                        &mut socket,
-                        &ServerWsMessage::BargeInCancelled {
-                            cancelled_epoch,
-                            new_epoch,
-                        },
-                    )
-                    .await;
+        }
+    });
+
+    // Full-duplex async loop: immediately signals `cancel_flag` on BargeIn even while GPU worker
+    // is mid-chunk!
+    loop {
+        tokio::select! {
+            maybe_out = ev_rx.recv() => {
+                let Some(out_msg) = maybe_out else {
+                    break;
+                };
+                if send_ws_json(&mut socket, &out_msg).await.is_err() {
+                    break;
                 }
             }
-            ClientWsMessage::DelegationResult { token_ids } => {
-                if token_ids.len() > MAX_DELEGATION_TOKENS {
+            maybe_in = socket.next() => {
+                let Some(Ok(msg)) = maybe_in else {
+                    break;
+                };
+                let Message::Text(text) = msg else {
+                    continue;
+                };
+                if text.len() > MAX_WS_FRAME_BYTES {
                     let _ = send_ws_json(
                         &mut socket,
                         &ServerWsMessage::Error {
                             message: format!(
-                                "delegation token_ids length {} exceeds max \
-                                 {MAX_DELEGATION_TOKENS}",
-                                token_ids.len()
+                                "WebSocket frame size {} exceeds max {MAX_WS_FRAME_BYTES} bytes",
+                                text.len()
                             ),
                         },
                     )
                     .await;
                     continue;
                 }
-                let sess = Arc::clone(&session);
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(mut s) = sess.lock() {
-                        let _ = s.inject_delegation_result(&token_ids);
+                let parsed: ClientWsMessage = match serde_json::from_str(&text) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = send_ws_json(
+                            &mut socket,
+                            &ServerWsMessage::Error {
+                                message: format!("invalid JSON message: {e}"),
+                            },
+                        )
+                        .await;
+                        continue;
                     }
-                })
-                .await;
+                };
+                match parsed {
+                    ClientWsMessage::AudioChunk { pcm_f32_b64 } => {
+                        match decode_pcm_f32_chunk(&pcm_f32_b64) {
+                            Ok(pcm) => {
+                                if cmd_tx.send(WorkerCmd::AudioChunk(pcm)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(message) => {
+                                let _ = send_ws_json(&mut socket, &ServerWsMessage::Error { message }).await;
+                            }
+                        }
+                    }
+                    ClientWsMessage::BargeIn => {
+                        // Signal cooperative cancellation immediately before queueing state reset.
+                        cancel_flag.store(true, Ordering::Release);
+                        if cmd_tx.send(WorkerCmd::BargeIn).await.is_err() {
+                            break;
+                        }
+                    }
+                    ClientWsMessage::DelegationResult { token_ids } => {
+                        if token_ids.len() > MAX_DELEGATION_TOKENS {
+                            let _ = send_ws_json(
+                                &mut socket,
+                                &ServerWsMessage::Error {
+                                    message: format!(
+                                        "delegation token_ids length {} exceeds max {MAX_DELEGATION_TOKENS}",
+                                        token_ids.len()
+                                    ),
+                                },
+                            )
+                            .await;
+                            continue;
+                        }
+                        if let Some(&bad) = token_ids.iter().find(|&&id| id >= vocab_limit) {
+                            let _ = send_ws_json(
+                                &mut socket,
+                                &ServerWsMessage::Error {
+                                    message: format!(
+                                        "delegation token_id {bad} exceeds vocab_size {vocab_limit}"
+                                    ),
+                                },
+                            )
+                            .await;
+                            continue;
+                        }
+                        if cmd_tx.send(WorkerCmd::DelegationResult(token_ids)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
+
+    cancel_flag.store(true, Ordering::Release);
+    drop(cmd_tx);
+    let _ = worker.await;
+    drop(guard);
 }
 
 async fn send_ws_json(socket: &mut WebSocket, msg: &ServerWsMessage) -> Result<(), ()> {

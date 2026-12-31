@@ -3,11 +3,11 @@
 //! (`clade:RFC-175`, `clade:DES-598`).
 #![forbid(unsafe_code)]
 
-use std::{fs, path::Path};
+use std::path::Path;
 
 use half::bf16;
 use safetensors::{Dtype, SafeTensors};
-use tensa_core::{Backend, DeviceBuffer, quantize_bf16_mlx_affine};
+use tensa_core::{Backend, DeviceBuffer, SafetensorsRepo, quantize_bf16_mlx_affine};
 use tensa_ops::{LoadTimeQuantBits, SharedLinearWeight, SwiGluMoeQ4Bank};
 
 use crate::{
@@ -302,10 +302,12 @@ impl<B: Backend> ThinkerWeights<B> {
 
     /// Loads `thinker/model.safetensors` from `thinker_dir` into GPU memory using `precision`.
     ///
+    /// Loads BF16 Thinker weights from a single-file or sharded `thinker/` checkpoint directory
+    /// via `SafetensorsRepo` (direct `pread`, zero full-file heap copy).
+    ///
     /// # Errors
     ///
     /// Returns I/O, safetensors, shape, or GPU upload errors.
-    #[allow(clippy::disallowed_methods)]
     pub fn load_from_dir(
         dev: &B,
         thinker_dir: &Path,
@@ -313,15 +315,7 @@ impl<B: Backend> ThinkerWeights<B> {
         precision: WeightPrecision,
     ) -> Result<Self> {
         cfg.validate()?;
-        let st_path = thinker_dir.join("model.safetensors");
-        let raw = fs::read(&st_path).map_err(|source| Llada3Error::Io {
-            path: st_path.clone(),
-            source,
-        })?;
-        let st = SafeTensors::deserialize(&raw).map_err(|e| Llada3Error::Safetensors {
-            name: st_path.display().to_string(),
-            reason: e.to_string(),
-        })?;
+        let st = SafetensorsRepo::open(thinker_dir)?;
 
         let (dense_q, expert_q4, lm_q) = precision_policy(precision);
         let prefix = "thinker.language_model.model";
@@ -901,9 +895,9 @@ fn build_expert_bank<B: Backend>(
     })
 }
 
-fn load_mlp<B: Backend>(
+fn load_mlp<B: Backend, S: TensorSource>(
     dev: &B,
-    st: &SafeTensors<'_>,
+    st: &S,
     prefix: &str,
     hidden: usize,
     inter: usize,
@@ -937,24 +931,116 @@ fn load_mlp<B: Backend>(
     })
 }
 
-pub(crate) fn read_bf16(st: &SafeTensors<'_>, name: &str) -> Result<Vec<u8>> {
-    let view = st.tensor(name).map_err(|e| Llada3Error::Safetensors {
-        name: name.to_owned(),
-        reason: e.to_string(),
-    })?;
-    match view.dtype() {
-        Dtype::BF16 => Ok(view.data().to_vec()),
-        Dtype::F32 => {
-            let mut out = Vec::with_capacity(view.data().len() / 2);
-            for &chunk in view.data().as_chunks::<4>().0 {
+/// Unified tensor reader supporting both sharded `SafetensorsRepo` (mmap/pread) and in-memory
+/// `SafeTensors<'_>` archives with shape validation.
+pub(crate) trait TensorSource {
+    fn contains_tensor(&self, name: &str) -> bool;
+    fn read_raw_tensor(&self, name: &str) -> Result<(String, Vec<usize>, Vec<u8>)>;
+}
+
+impl TensorSource for SafetensorsRepo {
+    fn contains_tensor(&self, name: &str) -> bool {
+        self.contains(name)
+    }
+
+    fn read_raw_tensor(&self, name: &str) -> Result<(String, Vec<usize>, Vec<u8>)> {
+        let meta = self.meta(name).ok_or_else(|| Llada3Error::Safetensors {
+            name: name.to_owned(),
+            reason: "missing tensor".to_owned(),
+        })?;
+        let mut buf = vec![0u8; meta.len_bytes];
+        self.read_into(name, &mut buf)?;
+        Ok((
+            meta.dtype.to_string().to_ascii_uppercase(),
+            meta.shape.clone(),
+            buf,
+        ))
+    }
+}
+
+impl TensorSource for SafeTensors<'_> {
+    fn contains_tensor(&self, name: &str) -> bool {
+        self.tensor(name).is_ok()
+    }
+
+    fn read_raw_tensor(&self, name: &str) -> Result<(String, Vec<usize>, Vec<u8>)> {
+        let view = self.tensor(name).map_err(|e| Llada3Error::Safetensors {
+            name: name.to_owned(),
+            reason: e.to_string(),
+        })?;
+        let dtype = match view.dtype() {
+            Dtype::BF16 => "BF16",
+            Dtype::F32 => "F32",
+            Dtype::F16 => "F16",
+            other => {
+                return Err(Llada3Error::Safetensors {
+                    name: name.to_owned(),
+                    reason: format!("unsupported dtype {other:?}"),
+                });
+            }
+        };
+        Ok((
+            dtype.to_owned(),
+            view.shape().to_vec(),
+            view.data().to_vec(),
+        ))
+    }
+}
+
+pub(crate) fn read_bf16<S: TensorSource>(st: &S, name: &str) -> Result<Vec<u8>> {
+    let (dtype, _shape, data) = st.read_raw_tensor(name)?;
+    convert_to_bf16_bytes(name, &dtype, &data)
+}
+
+pub(crate) fn read_bf16_shape<S: TensorSource>(
+    st: &S,
+    name: &str,
+    expected_shape: &[usize],
+) -> Result<Vec<u8>> {
+    let (dtype, shape, data) = st.read_raw_tensor(name)?;
+    if shape != expected_shape {
+        return Err(Llada3Error::Safetensors {
+            name: name.to_owned(),
+            reason: format!("shape mismatch: expected {expected_shape:?}, got {shape:?}"),
+        });
+    }
+    convert_to_bf16_bytes(name, &dtype, &data)
+}
+
+pub(crate) fn read_f32_bytes<S: TensorSource>(st: &S, name: &str) -> Result<Vec<u8>> {
+    let (dtype, _shape, data) = st.read_raw_tensor(name)?;
+    convert_to_f32_bytes(name, &dtype, &data)
+}
+
+pub(crate) fn read_f32_bytes_shape<S: TensorSource>(
+    st: &S,
+    name: &str,
+    expected_shape: &[usize],
+) -> Result<Vec<u8>> {
+    let (dtype, shape, data) = st.read_raw_tensor(name)?;
+    if shape != expected_shape {
+        return Err(Llada3Error::Safetensors {
+            name: name.to_owned(),
+            reason: format!("shape mismatch: expected {expected_shape:?}, got {shape:?}"),
+        });
+    }
+    convert_to_f32_bytes(name, &dtype, &data)
+}
+
+fn convert_to_bf16_bytes(name: &str, dtype: &str, data: &[u8]) -> Result<Vec<u8>> {
+    match dtype {
+        "BF16" => Ok(data.to_vec()),
+        "F32" => {
+            let mut out = Vec::with_capacity(data.len() / 2);
+            for &chunk in data.as_chunks::<4>().0 {
                 let v = f32::from_le_bytes(chunk);
                 out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
             }
             Ok(out)
         }
-        Dtype::F16 => {
-            let mut out = Vec::with_capacity(view.data().len());
-            for &chunk in view.data().as_chunks::<2>().0 {
+        "F16" => {
+            let mut out = Vec::with_capacity(data.len());
+            for &chunk in data.as_chunks::<2>().0 {
                 let v = half::f16::from_le_bytes(chunk).to_f32();
                 out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
             }
@@ -962,29 +1048,25 @@ pub(crate) fn read_bf16(st: &SafeTensors<'_>, name: &str) -> Result<Vec<u8>> {
         }
         other => Err(Llada3Error::Safetensors {
             name: name.to_owned(),
-            reason: format!("unsupported dtype {other:?} for BF16 load"),
+            reason: format!("unsupported dtype {other} for BF16 load"),
         }),
     }
 }
 
-pub(crate) fn read_f32_bytes(st: &SafeTensors<'_>, name: &str) -> Result<Vec<u8>> {
-    let view = st.tensor(name).map_err(|e| Llada3Error::Safetensors {
-        name: name.to_owned(),
-        reason: e.to_string(),
-    })?;
-    match view.dtype() {
-        Dtype::F32 => Ok(view.data().to_vec()),
-        Dtype::BF16 => {
-            let mut out = Vec::with_capacity(view.data().len() * 2);
-            for &chunk in view.data().as_chunks::<2>().0 {
+fn convert_to_f32_bytes(name: &str, dtype: &str, data: &[u8]) -> Result<Vec<u8>> {
+    match dtype {
+        "F32" => Ok(data.to_vec()),
+        "BF16" => {
+            let mut out = Vec::with_capacity(data.len() * 2);
+            for &chunk in data.as_chunks::<2>().0 {
                 let v = bf16::from_le_bytes(chunk).to_f32();
                 out.extend_from_slice(&v.to_le_bytes());
             }
             Ok(out)
         }
-        Dtype::F16 => {
-            let mut out = Vec::with_capacity(view.data().len() * 2);
-            for &chunk in view.data().as_chunks::<2>().0 {
+        "F16" => {
+            let mut out = Vec::with_capacity(data.len() * 2);
+            for &chunk in data.as_chunks::<2>().0 {
                 let v = half::f16::from_le_bytes(chunk).to_f32();
                 out.extend_from_slice(&v.to_le_bytes());
             }
@@ -992,7 +1074,7 @@ pub(crate) fn read_f32_bytes(st: &SafeTensors<'_>, name: &str) -> Result<Vec<u8>
         }
         other => Err(Llada3Error::Safetensors {
             name: name.to_owned(),
-            reason: format!("unsupported dtype {other:?} for FP32 load"),
+            reason: format!("unsupported dtype {other} for FP32 load"),
         }),
     }
 }

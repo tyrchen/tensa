@@ -164,6 +164,35 @@ fn thinker_ar_and_bikda_self_spec_produce_identical_greedy_tokens() {
         assert_eq!(cache_ar.len(), cache_spec.len());
         assert_eq!(cache_ar.len(), prompt_ids.len() + res_ar.tokens.len());
 
+        // Turn 2 multi-turn continuity check (verifies P0-4 start_len prefix accounting!)
+        let turn2_ids = [11u32, 22, 33, 44];
+        let turn2_embeds = engine.embed_tokens(&turn2_ids).expect("turn2 embeds");
+        let res_ar2 = engine
+            .generate_from_embeds(
+                &mut cache_ar,
+                &turn2_embeds,
+                turn2_ids.len(),
+                7,
+                &[198],
+                DecodeMode::Ar,
+            )
+            .expect("AR turn 2");
+        let res_spec2 = engine
+            .generate_from_embeds(
+                &mut cache_spec,
+                &turn2_embeds,
+                turn2_ids.len(),
+                7,
+                &[198],
+                DecodeMode::SelfSpec,
+            )
+            .expect("SelfSpec turn 2");
+        assert_eq!(
+            res_ar2.tokens, res_spec2.tokens,
+            "AR vs BiKDA SelfSpec greedy mismatch on turn 2 under {precision:?}"
+        );
+        assert_eq!(cache_ar.len(), cache_spec.len());
+
         // Verify ContextExhausted & Poisoned lifecycle invariants
         let mut tiny_cache = engine.new_cache(4).expect("tiny cache");
         let err = engine
@@ -173,5 +202,36 @@ fn thinker_ar_and_bikda_self_spec_produce_identical_greedy_tokens() {
         tiny_cache.poison();
         let p_err = engine.decode_ar_step(&mut tiny_cache, 1).unwrap_err();
         assert!(matches!(p_err, Llada3Error::Poisoned(_)));
+    }
+}
+
+#[test]
+fn aut_oihw_to_ohwi_conv2d_transpose_matches_reference() {
+    use tensa_llada3_live::audio_enc::transpose_oihw_to_ohwi_bf16;
+
+    let (c_out, c_in, kh, kw) = (4usize, 3usize, 3usize, 3usize);
+    let mut oihw = Vec::with_capacity(c_out * c_in * kh * kw * 2);
+    for co in 0..c_out {
+        for ci in 0..c_in {
+            for r in 0..kh {
+                for c in 0..kw {
+                    let v = (co * 32 + ci * 9 + r * 3 + c) as f32;
+                    oihw.extend_from_slice(&half::bf16::from_f32(v).to_le_bytes());
+                }
+            }
+        }
+    }
+    let ohwi = transpose_oihw_to_ohwi_bf16(&oihw, c_out, c_in, kh, kw);
+    for co in 0..c_out {
+        for r in 0..kh {
+            for c in 0..kw {
+                for ci in 0..c_in {
+                    let dst = (((co * kh + r) * kw + c) * c_in + ci) * 2;
+                    let got = half::bf16::from_le_bytes([ohwi[dst], ohwi[dst + 1]]).to_f32();
+                    let expected = (co * 32 + ci * 9 + r * 3 + c) as f32;
+                    assert_eq!(got, expected);
+                }
+            }
+        }
     }
 }

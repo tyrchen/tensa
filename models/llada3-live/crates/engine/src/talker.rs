@@ -8,7 +8,11 @@
 //! KV eviction with FP32 RoPE delta rotation).
 #![forbid(unsafe_code)]
 
-use std::{collections::VecDeque, fmt, sync::Arc};
+use std::{
+    collections::{HashSet, VecDeque},
+    fmt,
+    sync::Arc,
+};
 
 use half::bf16;
 use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -522,7 +526,7 @@ impl<B: Backend> TalkerScratch<B> {
 pub struct TalkerEngine<B: Backend> {
     dev: Arc<B>,
     ops: Arc<Llada3Ops<B>>,
-    weights: TalkerWeights<B>,
+    weights: Arc<TalkerWeights<B>>,
     scratch: TalkerScratch<B>,
 }
 
@@ -545,9 +549,10 @@ impl<B: Backend> TalkerEngine<B> {
     pub fn new(
         dev: Arc<B>,
         ops: Arc<Llada3Ops<B>>,
-        weights: TalkerWeights<B>,
+        weights: impl Into<Arc<TalkerWeights<B>>>,
         max_prefill_tokens: usize,
     ) -> Result<Self> {
+        let weights = weights.into();
         let max_t = max_prefill_tokens.max(16);
         let scratch = TalkerScratch::new(dev.as_ref(), &weights.cfg, max_t)?;
         Ok(Self {
@@ -560,13 +565,13 @@ impl<B: Backend> TalkerEngine<B> {
 
     /// Returns the Talker configuration.
     #[must_use]
-    pub const fn config(&self) -> &Llada3TalkerRootConfig {
+    pub fn config(&self) -> &Llada3TalkerRootConfig {
         &self.weights.cfg
     }
 
     /// Returns the Talker GPU weights.
     #[must_use]
-    pub const fn weights(&self) -> &TalkerWeights<B> {
+    pub fn weights(&self) -> &TalkerWeights<B> {
         &self.weights
     }
 
@@ -583,6 +588,130 @@ impl<B: Backend> TalkerEngine<B> {
     /// Propagates allocation or validation errors.
     pub fn create_cache(&self, max_seq: usize) -> Result<TalkerCache<B>> {
         TalkerCache::new(self.dev.as_ref(), &self.weights.cfg, max_seq)
+    }
+
+    /// Prefills a composite Talker utterance header matching upstream
+    /// `[role_text..., (ctrl_codec + tts_pad)..., (speaker_codec + tts_pad), (codec_pad +
+    /// tts_bos)]` and seeds `feedback = embed_codec(codec_bos)` into `cache`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Llada3Error::InvalidArg`] on oversized header or propagates GPU errors.
+    pub fn prefill_composite_header(
+        &mut self,
+        role_text_ids: &[u32],
+        ctrl_codec_ids: &[u32],
+        speaker_codec_id: u32,
+        cache: &mut TalkerCache<B>,
+    ) -> Result<()> {
+        let tc = &self.weights.cfg.talker_config;
+        let plen = role_text_ids.len() + ctrl_codec_ids.len() + 2;
+        if plen == 0 || plen > self.scratch.max_t {
+            return Err(Llada3Error::invalid_arg(
+                "header",
+                format!(
+                    "composite header length {plen} must be in 1..={}",
+                    self.scratch.max_t
+                ),
+            ));
+        }
+        if plen + 2 > cache.max_seq {
+            return Err(Llada3Error::invalid_arg(
+                "header",
+                "composite header exceeds cache capacity",
+            ));
+        }
+        cache.reset();
+
+        // Build paired text token IDs for every header slot:
+        // [role..., tts_pad (for each ctrl), tts_pad (for speaker), tts_bos (for codec_pad)]
+        let mut text_ids = Vec::with_capacity(plen);
+        text_ids.extend_from_slice(role_text_ids);
+        for _ in 0..ctrl_codec_ids.len() + 1 {
+            text_ids.push(self.weights.cfg.tts_pad_token_id);
+        }
+        text_ids.push(self.weights.cfg.tts_bos_token_id);
+
+        // Codec IDs for the suffix slots `[role_len..plen)`: `[ctrl..., speaker, codec_pad]`
+        let codec_suffix_len = ctrl_codec_ids.len() + 2;
+        let mut codec_ids = Vec::with_capacity(codec_suffix_len);
+        codec_ids.extend_from_slice(ctrl_codec_ids);
+        codec_ids.push(speaker_codec_id);
+        codec_ids.push(tc.codec_pad_id);
+
+        let positions: Vec<u32> = (0..plen as u32).collect();
+        write_u32_buf(&mut self.scratch.id_in, &text_ids)?;
+        write_u32_buf(&mut self.scratch.rope_pos, &positions)?;
+        write_u32_buf(&mut self.scratch.write_slots, &positions)?;
+
+        {
+            let mut batch = self.dev.begin_batch()?;
+            Self::encode_embed_text(
+                &self.ops,
+                &self.weights,
+                &self.scratch,
+                &mut batch,
+                plen,
+                self.scratch.hidden.slice(0, plen * tc.hidden_size * 2)?,
+            )?;
+            batch.commit_and_wait()?;
+        }
+
+        // Add codec embeddings onto suffix positions `[role_len..plen)`
+        write_u32_buf(&mut self.scratch.id_in, &codec_ids)?;
+        {
+            let mut batch = self.dev.begin_batch()?;
+            self.ops.embed_bf16(
+                &mut batch,
+                self.scratch.id_in.slice(0, codec_suffix_len * 4)?,
+                self.weights.codec_embedding.view(),
+                self.scratch
+                    .text_add_buf
+                    .slice(0, codec_suffix_len * tc.hidden_size * 2)?,
+                codec_suffix_len,
+                tc.hidden_size,
+                tc.vocab_size,
+            )?;
+            batch.barrier()?;
+            let role_off = role_text_ids.len() * tc.hidden_size * 2;
+            self.ops.infer.residual_add(
+                &mut batch,
+                self.scratch
+                    .hidden
+                    .slice(role_off, codec_suffix_len * tc.hidden_size * 2)?,
+                self.scratch
+                    .text_add_buf
+                    .slice(0, codec_suffix_len * tc.hidden_size * 2)?,
+                (codec_suffix_len * tc.hidden_size) as u32,
+            )?;
+            batch.barrier()?;
+            Self::encode_backbone(
+                &self.ops,
+                &self.weights,
+                &self.scratch,
+                &mut batch,
+                0,
+                plen,
+                cache,
+                false,
+            )?;
+            Self::encode_mtp_prefill(
+                &self.ops,
+                &self.weights,
+                &self.scratch,
+                &mut batch,
+                plen,
+                cache,
+            )?;
+            batch.commit_and_wait()?;
+        }
+
+        self.set_feedback_codec(tc.codec_bos_id, cache)?;
+        cache.kv_len = plen;
+        cache.mtp_kv_len = plen;
+        cache.prefix_len = plen;
+        cache.anchor_end = plen;
+        Ok(())
     }
 
     /// Prefills a speaker/role header of `text_ids` and seeds `feedback = embed_codec(codec_bos)`
@@ -776,19 +905,21 @@ impl<B: Backend> TalkerEngine<B> {
         }
         if codec0 == tc.codec_seg_eos_id {
             cache.kv_len += 1;
+            cache.seen_ring.clear();
             self.set_feedback_codec(tc.codec_seg_eos_id, cache)?;
             return Ok(TalkerFrameResult::SegmentEos);
         }
 
-        // Update seen repetition window
-        if sampling.sliding_seen > 0 {
-            if cache.seen_ring.len() >= sampling.sliding_seen {
-                cache.seen_ring.pop_front();
-            }
-            cache.seen_ring.push_back(codec0);
+        // Update seen repetition window (bounded even when `sliding_seen == 0`)
+        let cap = if sampling.sliding_seen > 0 {
+            sampling.sliding_seen
         } else {
-            cache.seen_ring.push_back(codec0);
+            mc.vocab_size
+        };
+        if cache.seen_ring.len() >= cap {
+            cache.seen_ring.pop_front();
         }
+        cache.seen_ring.push_back(codec0);
 
         // Step 2: 19-layer Temporal MTP + FeedbackRouter
         let codes = if sampling.temperature <= 0.0 {
@@ -1790,8 +1921,10 @@ fn sample_codec0(
     rng: &mut StdRng,
 ) -> u32 {
     let mut x = logits.to_vec();
-    if cfg.repetition_penalty != 1.0 && cfg.repetition_penalty > 0.0 {
-        for &id in seen {
+    if cfg.repetition_penalty != 1.0 && cfg.repetition_penalty > 0.0 && !seen.is_empty() {
+        // Penalize each unique seen token at most once (matches upstream boolean `seen_mask`).
+        let unique: HashSet<u32> = seen.iter().copied().collect();
+        for id in unique {
             if let Some(slot) = x.get_mut(id as usize) {
                 if *slot < 0.0 {
                     *slot *= cfg.repetition_penalty;

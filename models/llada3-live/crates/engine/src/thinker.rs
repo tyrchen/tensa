@@ -302,7 +302,7 @@ impl<B: Backend> ThinkerScratch<B> {
 pub struct ThinkerEngine<B: Backend> {
     dev: Arc<B>,
     ops: Arc<Llada3Ops<B>>,
-    weights: ThinkerWeights<B>,
+    weights: Arc<ThinkerWeights<B>>,
     scratch: ThinkerScratch<B>,
 }
 
@@ -324,9 +324,10 @@ impl<B: Backend> ThinkerEngine<B> {
     pub fn new(
         dev: Arc<B>,
         ops: Arc<Llada3Ops<B>>,
-        weights: ThinkerWeights<B>,
+        weights: impl Into<Arc<ThinkerWeights<B>>>,
         max_batch_tokens: usize,
     ) -> Result<Self> {
+        let weights = weights.into();
         let max_seq = max_batch_tokens
             .max(weights.cfg.self_spec_config.block_size)
             .max(32);
@@ -341,13 +342,13 @@ impl<B: Backend> ThinkerEngine<B> {
 
     /// Backbone configuration.
     #[must_use]
-    pub const fn config(&self) -> &ThinkerTextConfig {
+    pub fn config(&self) -> &ThinkerTextConfig {
         &self.weights.cfg
     }
 
     /// Underlying weights reference.
     #[must_use]
-    pub const fn weights(&self) -> &ThinkerWeights<B> {
+    pub fn weights(&self) -> &ThinkerWeights<B> {
         &self.weights
     }
 
@@ -518,6 +519,7 @@ impl<B: Backend> ThinkerEngine<B> {
                 spec_accepted: 0,
             });
         }
+        let start_len = cache.committed_len;
         let mut pending = self.prefill_embeds(cache, embeds_bf16, num_prompt_tokens)?;
         let mut emitted = Vec::with_capacity(max_new_tokens);
         emitted.push(pending);
@@ -607,7 +609,10 @@ impl<B: Backend> ThinkerEngine<B> {
 
                     // Atomic GPU commit of snapshot index `used` (commits 1 + used tokens: anchor +
                     // used drafts)
-                    self.commit_verify_snapshot(cache, used)?;
+                    if let Err(err) = self.commit_verify_snapshot(cache, used) {
+                        cache.poison();
+                        return Err(err);
+                    }
                     cache.committed_len += 1 + used;
                     spec_accepted += used;
                     pending = bonus;
@@ -616,8 +621,8 @@ impl<B: Backend> ThinkerEngine<B> {
                         break;
                     }
                 }
-                // Ensure final emitted token is committed into clean cache
-                let expected = num_prompt_tokens + emitted.len();
+                // Ensure final emitted token is committed into clean cache across multi-turn calls
+                let expected = start_len + num_prompt_tokens + emitted.len();
                 if cache.committed_len < expected {
                     let _ = self.decode_ar_step(cache, *emitted.last().unwrap_or(&pending))?;
                     forward_passes += 1;

@@ -406,7 +406,7 @@ impl<B: Backend> Llada3Ops<B> {
             enc.set_bytes(5, &k_u)?;
             enc.set_bytes(6, &n_u)?;
             enc.set_bytes(7, &has_bias)?;
-            enc.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1))
+            enc.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(64), 1), (128, 1, 1))
         } else {
             enc.set_kernel(&self.f32_gemm)?;
             enc.set_buffer(0, x_f32)?;

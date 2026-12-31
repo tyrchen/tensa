@@ -1537,11 +1537,11 @@ TENSA_KERNEL audio_infer_causal_transconv1d_step_f32(
         }
     }
 
+    if (out_pos < p.right_pad) {
+        acc += overlap_in[static_cast<ulong>(oc) * p.right_pad + out_pos];
+    }
     if (out_pos < t_out) {
         if (p.has_bias != 0u) acc += bias[oc];
-        if (out_pos < p.right_pad) {
-            acc += overlap_in[static_cast<ulong>(oc) * p.right_pad + out_pos];
-        }
         y[static_cast<ulong>(oc) * t_out + out_pos] = acc;
     } else if (p.right_pad > 0u) {
         overlap_out[static_cast<ulong>(oc) * p.right_pad + (out_pos - t_out)] = acc;
@@ -1575,11 +1575,11 @@ __device__ inline void audio_infer_transconv1d_col2im_impl(
         }
     }
 
+    if (out_pos < p.right_pad) {
+        acc += overlap_in[static_cast<ulong>(oc) * p.right_pad + out_pos];
+    }
     if (out_pos < t_out) {
         if (p.has_bias != 0u) acc += bias[oc];
-        if (out_pos < p.right_pad) {
-            acc += overlap_in[static_cast<ulong>(oc) * p.right_pad + out_pos];
-        }
         y[static_cast<ulong>(oc) * t_out + out_pos] = acc;
     } else if (p.right_pad > 0u) {
         overlap_out[static_cast<ulong>(oc) * p.right_pad + (out_pos - t_out)] = acc;
@@ -1603,4 +1603,4 @@ __device__ inline void audio_infer_transconv1d_col2im_impl(
     }
 
 DEFINE_CUDA_AUDIO_INFER_TRANSCONV_COL2IM(f16, half)
-DEFINE_CUDA_AUDIO_INFER_TRANSCONV_COL2IM(bf16, bf16_t)
+DEFINE_CUDA_AUDIO_INFER_TRANSCONV_COL2IM(bf16, bfloat)

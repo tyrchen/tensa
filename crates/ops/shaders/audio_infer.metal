@@ -1741,11 +1741,11 @@ kernel void audio_infer_causal_transconv1d_step_f32(
         }
     }
 
+    if (out_pos < p.right_pad) {
+        acc += overlap_in[ulong(oc) * p.right_pad + out_pos];
+    }
     if (out_pos < t_out) {
         if (p.has_bias != 0u) acc += bias[oc];
-        if (out_pos < p.right_pad) {
-            acc += overlap_in[ulong(oc) * p.right_pad + out_pos];
-        }
         y[ulong(oc) * t_out + out_pos] = acc;
     } else if (p.right_pad > 0u) {
         // Overlap tail excludes bias (matches upstream `_streaming_causal_transconv`).
@@ -1782,11 +1782,11 @@ inline void audio_infer_transconv1d_col2im_impl(
         }
     }
 
+    if (out_pos < p.right_pad) {
+        acc += overlap_in[ulong(oc) * p.right_pad + out_pos];
+    }
     if (out_pos < t_out) {
         if (p.has_bias != 0u) acc += bias[oc];
-        if (out_pos < p.right_pad) {
-            acc += overlap_in[ulong(oc) * p.right_pad + out_pos];
-        }
         y[ulong(oc) * t_out + out_pos] = acc;
     } else if (p.right_pad > 0u) {
         overlap_out[ulong(oc) * p.right_pad + (out_pos - t_out)] = acc;

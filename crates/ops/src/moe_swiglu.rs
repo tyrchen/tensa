@@ -8,9 +8,32 @@
 use std::{fmt, mem::size_of};
 
 use tensa_core::{
-    Backend, BackendError, CommandList, DeviceBuffer, KernelEncoder, KernelLibrary, Placement,
-    Result,
+    Backend, BackendError, CommandList, DeviceBuffer, DeviceView, KernelEncoder, KernelLibrary,
+    Placement, Result,
 };
+
+fn check_len(kernel: &'static str, name: &'static str, actual: usize, min: usize) -> Result<()> {
+    if actual < min {
+        return Err(BackendError::InvalidArgs {
+            kernel,
+            reason: format!("buffer `{name}` too small: {actual} < required {min} bytes"),
+        });
+    }
+    Ok(())
+}
+
+fn checked_bytes(kernel: &'static str, dims: &[usize], elem_bytes: usize) -> Result<usize> {
+    let mut acc = elem_bytes;
+    for &d in dims {
+        acc = acc
+            .checked_mul(d)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel,
+                reason: "buffer byte length overflow".to_owned(),
+            })?;
+    }
+    Ok(acc)
+}
 
 /// Uniform parameters for `moe_swiglu_{gate_up,down_reduce}_{bf16,q4}`.
 #[repr(C)]
@@ -119,6 +142,67 @@ impl<B: Backend> SharedSwiGluMoeOps<B> {
                 reason: "SwiGLU MoE dimensions must be non-zero".to_owned(),
             });
         }
+        let t = p.num_tokens as usize;
+        let d = p.hidden_dim as usize;
+        let i = p.inter_dim as usize;
+        let e = p.num_experts as usize;
+        let k = p.top_k as usize;
+        check_len(
+            K,
+            "x_bf16",
+            x_bf16.len_bytes(),
+            checked_bytes(K, &[t, d], 2)?,
+        )?;
+        check_len(
+            K,
+            "topk_idx_u32",
+            topk_idx_u32.len_bytes(),
+            checked_bytes(K, &[t, k], 4)?,
+        )?;
+        check_len(
+            K,
+            "topk_w_f32",
+            topk_w_f32.len_bytes(),
+            checked_bytes(K, &[t, k], 4)?,
+        )?;
+        check_len(
+            K,
+            "w_gate_bf16",
+            w_gate_bf16.len_bytes(),
+            checked_bytes(K, &[e, i, d], 2)?,
+        )?;
+        check_len(
+            K,
+            "w_up_bf16",
+            w_up_bf16.len_bytes(),
+            checked_bytes(K, &[e, i, d], 2)?,
+        )?;
+        check_len(
+            K,
+            "w_down_bf16",
+            w_down_bf16.len_bytes(),
+            checked_bytes(K, &[e, d, i], 2)?,
+        )?;
+        check_len(
+            K,
+            "act_scratch_bf16",
+            act_scratch_bf16.len_bytes(),
+            checked_bytes(K, &[t, k, i], 2)?,
+        )?;
+        if let Some(ref s) = shared_out_bf16 {
+            check_len(
+                K,
+                "shared_out_bf16",
+                s.len_bytes(),
+                checked_bytes(K, &[t, d], 2)?,
+            )?;
+        }
+        check_len(
+            K,
+            "out_bf16",
+            out_bf16.len_bytes(),
+            checked_bytes(K, &[t, d], 2)?,
+        )?;
         p.add_shared = u32::from(shared_out_bf16.is_some());
         enc.set_kernel(&self.gate_up_bf16)?;
         enc.set_buffer(0, x_bf16)?;
@@ -195,6 +279,67 @@ impl<B: Backend> SharedSwiGluMoeOps<B> {
                 reason: "invalid Q4 SwiGLU MoE geometry or group_size".to_owned(),
             });
         }
+        let t = p.num_tokens as usize;
+        let d = p.hidden_dim as usize;
+        let i = p.inter_dim as usize;
+        let e = p.num_experts as usize;
+        let k = p.top_k as usize;
+        check_len(
+            K,
+            "x_bf16",
+            x_bf16.len_bytes(),
+            checked_bytes(K, &[t, d], 2)?,
+        )?;
+        check_len(
+            K,
+            "topk_idx_u32",
+            topk_idx_u32.len_bytes(),
+            checked_bytes(K, &[t, k], 4)?,
+        )?;
+        check_len(
+            K,
+            "topk_w_f32",
+            topk_w_f32.len_bytes(),
+            checked_bytes(K, &[t, k], 4)?,
+        )?;
+        check_len(
+            K,
+            "w_gate.w_q",
+            w_gate.w_q.len_bytes(),
+            checked_bytes(K, &[e, i, d / 8], 4)?,
+        )?;
+        check_len(
+            K,
+            "w_up.w_q",
+            w_up.w_q.len_bytes(),
+            checked_bytes(K, &[e, i, d / 8], 4)?,
+        )?;
+        check_len(
+            K,
+            "w_down.w_q",
+            w_down.w_q.len_bytes(),
+            checked_bytes(K, &[e, d, i / 8], 4)?,
+        )?;
+        check_len(
+            K,
+            "act_scratch_bf16",
+            act_scratch_bf16.len_bytes(),
+            checked_bytes(K, &[t, k, i], 2)?,
+        )?;
+        if let Some(ref s) = shared_out_bf16 {
+            check_len(
+                K,
+                "shared_out_bf16",
+                s.len_bytes(),
+                checked_bytes(K, &[t, d], 2)?,
+            )?;
+        }
+        check_len(
+            K,
+            "out_bf16",
+            out_bf16.len_bytes(),
+            checked_bytes(K, &[t, d], 2)?,
+        )?;
         p.group_size = w_gate.group_size;
         p.add_shared = u32::from(shared_out_bf16.is_some());
         enc.set_kernel(&self.gate_up_q4)?;
