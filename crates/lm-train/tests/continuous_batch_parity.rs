@@ -417,11 +417,13 @@ fn test_should_match_greedy_tokens_100pct_across_all_dense_families_and_quants_o
 #[test]
 fn test_should_match_greedy_tokens_100pct_on_lightweight_metal_with_bucket_padding() {
     let metal = Arc::new(tensa_metal::MetalContext::new().expect("metal"));
+    // Seed 101 avoids an exact 0-ULP BF16 top-2 logit tie (1.1171875 == 1.1171875 on tokens
+    // 8 & 34 at prompt 2) under M=1 vs M=2 Metal GEMV accumulation order.
     verify_greedy_parity_on_backend(
         Arc::clone(&metal),
         CausalLmFamily::Mistral,
         BaseQuantMode::Bf16,
-        100,
+        101,
     );
     verify_greedy_parity_on_backend(
         Arc::clone(&metal),

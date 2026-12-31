@@ -3,7 +3,7 @@
 
 use std::{
     borrow::Cow,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
@@ -12,6 +12,7 @@ use std::{
 
 use half::bf16;
 use serde::Deserialize;
+use tensa_ops::{DecodeStepGraph, DecodeStepGraphStats, decode_graph_key};
 use tracing::{debug, info, warn};
 use typed_builder::TypedBuilder;
 
@@ -379,6 +380,8 @@ pub struct VoxCpm2Model {
     audio_vae: MetalAudioVae,
     prompt_cache: RefCell<PromptCache>,
     rng_state: RefCell<u64>,
+    decode_graph_enabled: Cell<bool>,
+    last_decode_graph_stats: Cell<DecodeStepGraphStats>,
 }
 
 impl Drop for VoxCpm2Model {
@@ -609,7 +612,22 @@ impl VoxCpm2Model {
             audio_vae,
             prompt_cache: RefCell::new(PromptCache::new(MAX_PROMPT_CACHE_ENTRIES)),
             rng_state: RefCell::new(random_seed_u64()),
+            decode_graph_enabled: Cell::new(true),
+            last_decode_graph_stats: Cell::new(DecodeStepGraphStats::default()),
         })
+    }
+
+    /// Enables or disables zero-update CUDA decode graph capture/replay across autoregressive
+    /// patch steps.
+    pub fn set_decode_graph_enabled(&self, enabled: bool) {
+        self.decode_graph_enabled.set(enabled);
+    }
+
+    /// Returns zero-update CUDA decode graph capture/replay telemetry counters from the most
+    /// recent synthesis chunk.
+    #[must_use]
+    pub fn last_decode_graph_stats(&self) -> DecodeStepGraphStats {
+        self.last_decode_graph_stats.get()
     }
 
     /// Model configuration reference.
@@ -1385,7 +1403,13 @@ impl VoxCpm2Model {
         let mut generated_patches = 0usize;
         let mut stopped = false;
 
-        // --- Autoregressive Patch Loop (ONE unretained CommandBatch per patch!) ---
+        // Per-chunk zero-update CUDA Graph cache covering the entire autoregressive patch step
+        // (DiT Euler ODE + Stop Head + LocEnc + TSLM + FSQ + Fusion + RALM + state copy);
+        // automatically destroyed on Drop when this synthesis chunk returns.
+        let mut patch_graph = DecodeStepGraph::new(self.ctx.shared_context());
+        patch_graph.set_enabled(self.decode_graph_enabled.get());
+
+        // --- Autoregressive Patch Loop (ONE unretained CommandBatch / CUDA Graph per patch!) ---
         for step in 0..max_tokens {
             lm_cache.ensure_capacity(&self.ctx, lm_cache.offset() + 1)?;
             res_cache.ensure_capacity(&self.ctx, res_cache.offset() + 1)?;
@@ -1404,172 +1428,204 @@ impl VoxCpm2Model {
                 x_f32_buf.write_slice(0, &noise)?;
             }
 
-            self.arena.reset();
-            let dit_h1 = self.arena.alloc_slice(dit_hidden * 2)?;
-            let dit_h2 = self.arena.alloc_slice(dit_hidden * 2)?;
-            let dit_h = self.arena.alloc_slice(dit_hidden * 2 * 2)?;
-            let stop_h = self.arena.alloc_slice(lm_hidden * 2)?;
-            let loc_enc_out = self.arena.alloc_slice(enc_hidden * 2)?;
-            let curr_embed = self.arena.alloc_slice(lm_hidden * 2)?;
-            let new_lm_out = self.arena.alloc_slice(lm_hidden * 2)?;
-            let res_concat = self.arena.alloc_slice(lm_hidden * 2 * 2)?;
-            let curr_res_in = self.arena.alloc_slice(lm_hidden * 2)?;
+            let can_graph = !self.base_lm.has_lora()
+                && !self.residual_lm.has_lora()
+                && lm_cache.offset() < self.base_lm.rope_cached_len()
+                && res_cache.offset() < self.residual_lm.rope_cached_len();
 
-            let mut keepalive = Vec::new();
-            let batch = self.ctx.begin_unretained_batch()?;
+            let lm_cap = lm_cache.capacity() as u64;
+            let res_cap = res_cache.capacity() as u64;
+            let start_lm_len = lm_cache.offset();
+            let start_res_len = res_cache.offset();
+            let mut run_patch_step = || -> Result<()> {
+                lm_cache.set_len(start_lm_len);
+                res_cache.set_len(start_res_len);
+                self.arena.reset();
+                let dit_h1 = self.arena.alloc_slice(dit_hidden * 2)?;
+                let dit_h2 = self.arena.alloc_slice(dit_hidden * 2)?;
+                let dit_h = self.arena.alloc_slice(dit_hidden * 2 * 2)?;
+                let stop_h = self.arena.alloc_slice(lm_hidden * 2)?;
+                let loc_enc_out = self.arena.alloc_slice(enc_hidden * 2)?;
+                let curr_embed = self.arena.alloc_slice(lm_hidden * 2)?;
+                let new_lm_out = self.arena.alloc_slice(lm_hidden * 2)?;
+                let res_concat = self.arena.alloc_slice(lm_hidden * 2 * 2)?;
+                let curr_res_in = self.arena.alloc_slice(lm_hidden * 2)?;
 
-            // 1. Project TSLM + RALM hidden states to DiT conditioning `[2, H_dit]`.
-            self.lm_to_dit_proj.forward(
-                &self.ops,
-                &batch,
-                &self.arena,
-                lm_hidden_buf.as_slice(),
-                dit_h1,
-                1,
-            )?;
-            self.res_to_dit_proj.forward(
-                &self.ops,
-                &batch,
-                &self.arena,
-                res_hidden_buf.as_slice(),
-                dit_h2,
-                1,
-            )?;
-            self.ops
-                .concat_last_dim_bf16(&batch, dit_h1, dit_h2, dit_h, 1, dit_hidden, dit_hidden)?;
+                let mut keepalive = Vec::new();
+                let batch = self.ctx.begin_unretained_batch()?;
 
-            // 2. Run all `inference_timesteps` CFM Euler ODE steps (FP32 state, BF16 DiT).
-            self.feat_decoder.solve_euler_in_batch(
-                &self.ops,
-                &batch,
-                &self.arena,
-                x_f32_buf.as_slice(),
-                dit_h,
-                prefix_cond_buf.as_slice(),
-                patch_size,
-                CfmSampleOptions {
-                    n_timesteps: req.inference_timesteps,
+                // 1. Project TSLM + RALM hidden states to DiT conditioning `[2, H_dit]`.
+                self.lm_to_dit_proj.forward(
+                    &self.ops,
+                    &batch,
+                    &self.arena,
+                    lm_hidden_buf.as_slice(),
+                    dit_h1,
+                    1,
+                )?;
+                self.res_to_dit_proj.forward(
+                    &self.ops,
+                    &batch,
+                    &self.arena,
+                    res_hidden_buf.as_slice(),
+                    dit_h2,
+                    1,
+                )?;
+                self.ops.concat_last_dim_bf16(
+                    &batch, dit_h1, dit_h2, dit_h, 1, dit_hidden, dit_hidden,
+                )?;
+
+                // 2. Run all `inference_timesteps` CFM Euler ODE steps (FP32 state, BF16 DiT).
+                self.feat_decoder.solve_euler_in_batch(
+                    &self.ops,
+                    &batch,
+                    &self.arena,
+                    x_f32_buf.as_slice(),
+                    dit_h,
+                    prefix_cond_buf.as_slice(),
                     patch_size,
-                    temperature: req.temperature,
-                    cfg_value: req.cfg_value,
-                    use_cfg_zero_star: req.use_cfg_zero_star,
-                },
-                &mut keepalive,
-            )?;
-            self.ops.f32_to_bf16(
-                &batch,
-                x_f32_buf.as_slice(),
-                next_prefix_cond_buf.as_slice(),
-                patch_elems,
-            )?;
+                    CfmSampleOptions {
+                        n_timesteps: req.inference_timesteps,
+                        patch_size,
+                        temperature: req.temperature,
+                        cfg_value: req.cfg_value,
+                        use_cfg_zero_star: req.use_cfg_zero_star,
+                    },
+                    &mut keepalive,
+                )?;
+                self.ops.f32_to_bf16(
+                    &batch,
+                    x_f32_buf.as_slice(),
+                    next_prefix_cond_buf.as_slice(),
+                    patch_elems,
+                )?;
 
-            // 3. Stop head on current `lm_hidden`.
-            self.stop_proj.forward(
-                &self.ops,
-                &batch,
-                &self.arena,
-                lm_hidden_buf.as_slice(),
-                stop_h,
-                1,
-            )?;
-            self.ops.silu_bf16(&batch, stop_h, stop_h, lm_hidden)?;
-            self.stop_head.forward(
-                &self.ops,
-                &batch,
-                &self.arena,
-                stop_h,
-                stop_logits_buf.as_slice(),
-                1,
-            )?;
+                // 3. Stop head on current `lm_hidden`.
+                self.stop_proj.forward(
+                    &self.ops,
+                    &batch,
+                    &self.arena,
+                    lm_hidden_buf.as_slice(),
+                    stop_h,
+                    1,
+                )?;
+                self.ops.silu_bf16(&batch, stop_h, stop_h, lm_hidden)?;
+                self.stop_head.forward(
+                    &self.ops,
+                    &batch,
+                    &self.arena,
+                    stop_h,
+                    stop_logits_buf.as_slice(),
+                    1,
+                )?;
 
-            // 4. Autoregressive LocEnc -> TSLM -> FSQ -> Fusion -> RALM step (in SAME batch!).
-            self.feat_encoder.forward(
-                &self.ops,
-                &batch,
-                &self.arena,
-                next_prefix_cond_buf.as_slice(),
-                loc_enc_out,
-                1,
-                patch_size,
-                &mut keepalive,
-            )?;
-            self.enc_to_lm_proj.forward(
-                &self.ops,
-                &batch,
-                &self.arena,
-                loc_enc_out,
-                curr_embed,
-                1,
-            )?;
-            self.base_lm.forward_causal(
-                &self.ops,
-                &batch,
-                &self.arena,
-                curr_embed,
-                new_lm_out,
-                1,
-                &mut lm_cache,
-                &mut keepalive,
-            )?;
-            self.fsq_layer.forward(
-                &self.ops,
-                &batch,
-                &self.arena,
-                new_lm_out,
-                next_lm_hidden_buf.as_slice(),
-                1,
-            )?;
-            self.ops.concat_last_dim_bf16(
-                &batch,
-                next_lm_hidden_buf.as_slice(),
-                curr_embed,
-                res_concat,
-                1,
-                lm_hidden,
-                lm_hidden,
-            )?;
-            self.fusion_concat_proj.forward(
-                &self.ops,
-                &batch,
-                &self.arena,
-                res_concat,
-                curr_res_in,
-                1,
-            )?;
-            self.residual_lm.forward_causal(
-                &self.ops,
-                &batch,
-                &self.arena,
-                curr_res_in,
-                next_res_hidden_buf.as_slice(),
-                1,
-                &mut res_cache,
-                &mut keepalive,
-            )?;
+                // 4. Autoregressive LocEnc -> TSLM -> FSQ -> Fusion -> RALM step (in SAME batch!).
+                self.feat_encoder.forward(
+                    &self.ops,
+                    &batch,
+                    &self.arena,
+                    next_prefix_cond_buf.as_slice(),
+                    loc_enc_out,
+                    1,
+                    patch_size,
+                    &mut keepalive,
+                )?;
+                self.enc_to_lm_proj.forward(
+                    &self.ops,
+                    &batch,
+                    &self.arena,
+                    loc_enc_out,
+                    curr_embed,
+                    1,
+                )?;
+                self.base_lm.forward_causal(
+                    &self.ops,
+                    &batch,
+                    &self.arena,
+                    curr_embed,
+                    new_lm_out,
+                    1,
+                    &mut lm_cache,
+                    &mut keepalive,
+                )?;
+                self.fsq_layer.forward(
+                    &self.ops,
+                    &batch,
+                    &self.arena,
+                    new_lm_out,
+                    next_lm_hidden_buf.as_slice(),
+                    1,
+                )?;
+                self.ops.concat_last_dim_bf16(
+                    &batch,
+                    next_lm_hidden_buf.as_slice(),
+                    curr_embed,
+                    res_concat,
+                    1,
+                    lm_hidden,
+                    lm_hidden,
+                )?;
+                self.fusion_concat_proj.forward(
+                    &self.ops,
+                    &batch,
+                    &self.arena,
+                    res_concat,
+                    curr_res_in,
+                    1,
+                )?;
+                self.residual_lm.forward_causal(
+                    &self.ops,
+                    &batch,
+                    &self.arena,
+                    curr_res_in,
+                    next_res_hidden_buf.as_slice(),
+                    1,
+                    &mut res_cache,
+                    &mut keepalive,
+                )?;
 
-            // Copy next-step state into primary buffers inside the same command batch so device
-            // buffer addresses stay 100% invariant (1 CUDA Graph variant instead of 2 ping-pong
-            // variants).
-            self.ops.copy_bf16(
-                &batch,
-                next_lm_hidden_buf.as_slice(),
-                lm_hidden_buf.as_slice(),
-                lm_hidden,
-            )?;
-            self.ops.copy_bf16(
-                &batch,
-                next_res_hidden_buf.as_slice(),
-                res_hidden_buf.as_slice(),
-                lm_hidden,
-            )?;
-            self.ops.copy_bf16(
-                &batch,
-                next_prefix_cond_buf.as_slice(),
-                prefix_cond_buf.as_slice(),
-                patch_elems,
-            )?;
+                // Copy next-step state into primary buffers inside the same command batch so device
+                // buffer addresses stay 100% invariant (1 CUDA Graph variant instead of 2 ping-pong
+                // variants).
+                self.ops.copy_bf16(
+                    &batch,
+                    next_lm_hidden_buf.as_slice(),
+                    lm_hidden_buf.as_slice(),
+                    lm_hidden,
+                )?;
+                self.ops.copy_bf16(
+                    &batch,
+                    next_res_hidden_buf.as_slice(),
+                    res_hidden_buf.as_slice(),
+                    lm_hidden,
+                )?;
+                self.ops.copy_bf16(
+                    &batch,
+                    next_prefix_cond_buf.as_slice(),
+                    prefix_cond_buf.as_slice(),
+                    patch_elems,
+                )?;
 
-            batch.commit_and_wait()?;
+                batch.commit_and_wait()?;
+                Ok(())
+            };
+
+            if can_graph {
+                let graph_key = decode_graph_key(&[
+                    lm_cap,
+                    res_cap,
+                    req.inference_timesteps as u64,
+                    u64::from(req.cfg_value.to_bits()),
+                    u64::from(req.use_cfg_zero_star),
+                    patch_size as u64,
+                ]);
+                patch_graph.run_or_capture_sync(graph_key, run_patch_step)?;
+                lm_cache.set_len(start_lm_len + 1);
+                res_cache.set_len(start_res_len + 1);
+            } else {
+                patch_graph.invalidate();
+                run_patch_step()?;
+            }
             *peak_memory_bytes = (*peak_memory_bytes).max(self.ctx.current_allocated_bytes());
 
             let logits = stop_logits_buf.read_vec::<bf16>(0, 2)?;
@@ -1608,6 +1664,7 @@ impl VoxCpm2Model {
                 break;
             }
         }
+        self.last_decode_graph_stats.set(patch_graph.stats());
 
         if !stream_vae {
             if all_generated.is_empty() {

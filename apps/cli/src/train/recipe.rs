@@ -368,6 +368,8 @@ pub(super) fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                 reward: recipe.train.rl_reward,
                 reward_cmd: None,
                 reward_timeout_ms: 5000,
+                shared_bridge: true,
+                kv_blocks: None,
                 seed: recipe.train.seed,
                 plan: args.dry_run,
                 plan_json: false,

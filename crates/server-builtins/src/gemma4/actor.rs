@@ -14,18 +14,27 @@ use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, atomic::Ordering},
     thread::{self, JoinHandle},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::Instant,
 };
 
 use tensa_core::Backend;
 use tensa_gemma4::{
-    ChannelDecoder, CompiledGrammar, Error as Gemma4Error, Gemma4ChatModel, GenerationOptions,
-    GenerationProgress, GenerationResult, KvCache, MAX_BATCH_DECODE, MAX_CONTEXT_TOKENS,
-    PreparedPrompt, SamplingParams, StopMatcher, StreamDelta, ToolCallRecord, TruncateOutcome,
+    CacheToken, ChannelDecoder, CompiledGrammar, Error as Gemma4Error, Gemma4ChatModel,
+    Gemma4KvSnapshot, GenerationOptions, GenerationProgress, GenerationResult, KvCache,
+    MAX_BATCH_DECODE, MAX_CONTEXT_TOKENS, NgramSpecDrafter, PreparedPrompt, SamplingParams,
+    SpeculativeRng, SpeculativeSamplingMode, StopMatcher, StreamDelta, ToolCallRecord,
+    TruncateOutcome,
 };
 use tokio::sync::mpsc;
 
-use super::{Gemma4ApiError, Gemma4Metrics, Gemma4StreamEvent, QueueSlotGuard, map_gemma_err};
+use super::{
+    Gemma4ApiError, Gemma4Metrics, Gemma4StreamEvent, QueueSlotGuard,
+    actor_helpers::{
+        OwnedIncrementalDecoder, SlotRng, gemma4_prefix_root_seed, pick_gemma4_snapshot_prefix_len,
+    },
+    map_gemma_err,
+};
+use crate::prefix_cache::{PrefixCacheConfig, SharedPrefixCache};
 
 const ACTOR_CMD_CAP: usize = 128;
 const BATCH_DECODE_QUANTUM: usize = 8;
@@ -39,119 +48,6 @@ fn max_batch_from_env() -> usize {
 
 fn is_eos(tok: u32, eos_ids: &[u32]) -> bool {
     eos_ids.contains(&tok)
-}
-
-/// Lightweight SplitMix64 PRNG for per-slot stochastic sampling `draw in [0, 1)`.
-struct SlotRng(u64);
-
-impl SlotRng {
-    fn new(seed: Option<u64>, slot_id: u64) -> Self {
-        let base = seed.unwrap_or_else(|| {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos() as u64);
-            nanos ^ slot_id.wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        });
-        Self(base.wrapping_add(0x9E37_79B9_7F4A_7C15))
-    }
-
-    fn next_f32(&mut self) -> f32 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        ((z >> 40) as f32) * (1.0_f32 / ((1u32 << 24) as f32))
-    }
-}
-
-/// Owned O(1)-amortized incremental UTF-8 token decoder avoiding `U+FFFD` split corruption.
-struct OwnedIncrementalDecoder {
-    anchor: Option<u32>,
-    anchor_text: String,
-    pending: Vec<u32>,
-}
-
-impl OwnedIncrementalDecoder {
-    fn new() -> Self {
-        Self {
-            anchor: None,
-            anchor_text: String::new(),
-            pending: Vec::new(),
-        }
-    }
-
-    fn push(
-        &mut self,
-        model: &Gemma4ChatModel<tensa::DefaultBackend>,
-        tok: u32,
-    ) -> Result<String, Gemma4Error> {
-        self.pending.push(tok);
-        let mut win = Vec::with_capacity(self.pending.len() + 1);
-        if let Some(a) = self.anchor {
-            win.push(a);
-        }
-        win.extend_from_slice(&self.pending);
-        let full = model
-            .tokenizer()
-            .decode(&win, false)
-            .map_err(|e| Gemma4Error::Tokenizer(e.to_string()))?;
-        if full.ends_with('\u{FFFD}') {
-            return Ok(String::new());
-        }
-        let delta = if let Some(d) = full.strip_prefix(self.anchor_text.as_str()) {
-            d.to_owned()
-        } else {
-            model
-                .tokenizer()
-                .decode(&self.pending, false)
-                .map_err(|e| Gemma4Error::Tokenizer(e.to_string()))?
-        };
-        let last = self.pending.last().copied();
-        self.pending.clear();
-        if let Some(t) = last {
-            let single = model
-                .tokenizer()
-                .decode(&[t], false)
-                .map_err(|e| Gemma4Error::Tokenizer(e.to_string()))?;
-            if !single.contains('\u{FFFD}') {
-                self.anchor = Some(t);
-                self.anchor_text = single;
-            } else {
-                self.anchor = None;
-                self.anchor_text.clear();
-            }
-        }
-        Ok(delta)
-    }
-
-    fn flush(
-        &mut self,
-        model: &Gemma4ChatModel<tensa::DefaultBackend>,
-    ) -> Result<String, Gemma4Error> {
-        if self.pending.is_empty() {
-            return Ok(String::new());
-        }
-        let mut win = Vec::with_capacity(self.pending.len() + 1);
-        if let Some(a) = self.anchor {
-            win.push(a);
-        }
-        win.extend_from_slice(&self.pending);
-        let full = model
-            .tokenizer()
-            .decode(&win, false)
-            .map_err(|e| Gemma4Error::Tokenizer(e.to_string()))?;
-        let delta = if let Some(d) = full.strip_prefix(self.anchor_text.as_str()) {
-            d.to_owned()
-        } else {
-            model
-                .tokenizer()
-                .decode(&self.pending, false)
-                .map_err(|e| Gemma4Error::Tokenizer(e.to_string()))?
-        };
-        self.pending.clear();
-        Ok(delta)
-    }
 }
 
 /// Incoming generation request submitted to [`Gemma4BatchActor`].
@@ -225,6 +121,9 @@ struct ActiveBatchSlot {
     cached_prefix_tokens: usize,
     prompt_tokens: usize,
     rng: SlotRng,
+    spec_rng: SpeculativeRng,
+    drafter: NgramSpecDrafter,
+    full_history: Vec<u32>,
     decoder: OwnedIncrementalDecoder,
     stop_matcher: StopMatcher,
     channel: ChannelDecoder,
@@ -411,12 +310,16 @@ struct Gemma4BatchActor {
     max_batch: usize,
     max_ctx: usize,
     eos_ids: Vec<u32>,
+    turn_end_id: Option<u32>,
     next_slot_id: u64,
     rx: flume::Receiver<ActorCmd>,
     pending: VecDeque<Gemma4ActorRequest>,
     active: Vec<ActiveBatchSlot>,
     /// Reusable KV cache pool storing `(kv, dirty_from_graph_pad)`.
     kv_pool: Vec<(KvCache<tensa::DefaultBackend>, bool)>,
+    /// Shared SHA-256 keyed bounded LRU prefix KV snapshot cache for concurrent & multi-turn
+    /// reuse.
+    prefix_cache: SharedPrefixCache<Gemma4KvSnapshot<tensa::DefaultBackend>>,
 }
 
 impl Gemma4BatchActor {
@@ -433,6 +336,14 @@ impl Gemma4BatchActor {
             .max_position_embeddings
             .min(MAX_CONTEXT_TOKENS);
         let eos_ids = model.config().eos_token_ids.clone();
+        let turn_end_id = model
+            .tokenizer()
+            .token_to_id("<turn|>")
+            .or_else(|| model.tokenizer().token_to_id("<end_of_turn>"));
+        let prefix_cache = SharedPrefixCache::new(
+            gemma4_prefix_root_seed(model.config()),
+            PrefixCacheConfig::default(),
+        );
         let max_batch = max_batch.clamp(1, MAX_BATCH_DECODE);
         #[allow(unused_mut)]
         let mut kv_pool: Vec<(KvCache<tensa::DefaultBackend>, bool)> =
@@ -500,11 +411,13 @@ impl Gemma4BatchActor {
             max_batch,
             max_ctx,
             eos_ids,
+            turn_end_id,
             next_slot_id: 1,
             rx,
             pending: VecDeque::new(),
             active: Vec::new(),
             kv_pool,
+            prefix_cache,
         }
     }
 
@@ -615,6 +528,7 @@ impl Gemma4BatchActor {
                         slot.finish_and_send(model, "cancelled".to_owned(), None, &self.metrics);
                 }
             }
+            self.prefix_cache.invalidate_all(None);
             self.kv_pool.clear();
             let _ = self.model.take();
         });
@@ -662,8 +576,12 @@ impl Gemma4BatchActor {
     }
 
     fn return_kv(&mut self, kv: KvCache<tensa::DefaultBackend>) {
+        self.return_kv_with_dirty(kv, false);
+    }
+
+    fn return_kv_with_dirty(&mut self, kv: KvCache<tensa::DefaultBackend>, dirty: bool) {
         if self.kv_pool.len() < self.max_batch {
-            self.kv_pool.push((kv, false));
+            self.kv_pool.push((kv, dirty));
         }
     }
 
@@ -699,10 +617,11 @@ impl Gemma4BatchActor {
         let started = Instant::now();
         let prompt_tokens = req.prepared.token_count();
 
+        let prompt_ids = req.prepared.token_ids();
         // Pick the pooled KV cache with the longest clean matching prefix for maximum prefix
         // reuse; fall back to `pop()` order when all pooled entries match zero prefix so live
         // bursts align with startup-pre-captured CUDA Graph cache pointers!
-        let best_kv_idx = self
+        let best_pool_match = self
             .kv_pool
             .iter()
             .enumerate()
@@ -714,10 +633,11 @@ impl Gemma4BatchActor {
                     (m > 0).then_some((i, m))
                 }
             })
-            .max_by_key(|&(_, m)| m)
-            .map(|(i, _)| i);
-        let mut kv = match best_kv_idx {
-            Some(i) => self.kv_pool.swap_remove(i).0,
+            .max_by_key(|&(_, m)| m);
+        let pool_match_len = best_pool_match.map_or(0, |(_, m)| m);
+
+        let mut kv = match best_pool_match {
+            Some((i, _)) => self.kv_pool.swap_remove(i).0,
             None => match self.kv_pool.pop() {
                 Some((mut c, dirty)) => {
                     if dirty {
@@ -741,6 +661,17 @@ impl Gemma4BatchActor {
         let mut prefix_len = kv.common_prefix_len(req.prepared.cache_tokens());
         if prefix_len == prompt_tokens && prefix_len > 0 {
             prefix_len -= 1;
+        }
+        // Check shared immutable SHA-256 prefix snapshot cache: wins whenever concurrent requests
+        // share a system prompt or when a prior solo overlap step dirtied the pooled slot.
+        if let Some((snap_len, snap)) = self.prefix_cache.lookup_longest_prefix(prompt_ids)
+            && snap_len > pool_match_len
+            && model.backbone().restore_kv_snapshot(&mut kv, snap).is_ok()
+        {
+            prefix_len = snap_len;
+        }
+        if prefix_len > 0 {
+            self.metrics.record_prefix_cache_hit(prefix_len);
         }
         if matches!(
             kv.truncate(prefix_len),
@@ -774,9 +705,22 @@ impl Gemma4BatchActor {
             return;
         }
 
+        // Capture a reusable immutable KV prefix snapshot when a qualifying prefix boundary is not
+        // yet cached so subsequent concurrent/multi-turn requests skip redundant prefill tokens.
+        if let Some(cap_len) = pick_gemma4_snapshot_prefix_len(prompt_ids, self.turn_end_id)
+            && !self.prefix_cache.contains_exact(&prompt_ids[..cap_len])
+            && let Ok(snap) = model.backbone().snapshot_kv_prefix(&kv, cap_len)
+        {
+            let snap_bytes = snap.memory_bytes() as u64;
+            let _ = self
+                .prefix_cache
+                .insert(prompt_ids[..cap_len].to_vec(), snap, snap_bytes);
+        }
+
         let slot_id = self.next_slot_id;
         self.next_slot_id = self.next_slot_id.wrapping_add(1);
         let mut rng = SlotRng::new(req.prepared.seed(), slot_id);
+        let spec_rng = SpeculativeRng::new(rng.seed_u64());
         let first_sampling = if req.options.temperature <= 0.0 {
             SamplingParams::greedy()
         } else {
@@ -802,6 +746,9 @@ impl Gemma4BatchActor {
             }
         };
 
+        let mut full_history = Vec::with_capacity(prompt_tokens + 64);
+        full_history.extend_from_slice(prompt_ids);
+        full_history.push(first_tok);
         let stop_matcher = StopMatcher::new(req.options.stop_sequences.clone());
         let mut slot = ActiveBatchSlot {
             req,
@@ -809,6 +756,9 @@ impl Gemma4BatchActor {
             cached_prefix_tokens: prefix_len,
             prompt_tokens,
             rng,
+            spec_rng,
+            drafter: NgramSpecDrafter::default(),
+            full_history,
             decoder: OwnedIncrementalDecoder::new(),
             stop_matcher,
             channel: ChannelDecoder::new(),
@@ -839,7 +789,206 @@ impl Gemma4BatchActor {
         }
     }
 
+    /// Attempts a solo (`B == 1`) zero-extra-weight N-gram speculative multi-token verify step
+    /// via [`tensa_gemma4::Gemma4Backbone::verify_speculative_step`] when history matches an
+    /// N-gram, rolling KV back cleanly in O(1) on rejection and draining accepted tokens over SSE.
+    fn try_step_solo_speculative(&mut self) -> bool {
+        if self.active.len() != 1 {
+            return false;
+        }
+        let Some(model) = self.model.as_ref().map(Arc::clone) else {
+            return false;
+        };
+
+        let (cur_tok, drafts, mode) = {
+            let slot = &mut self.active[0];
+            if slot.is_cancelled() || !slot.first_tok_emitted {
+                return false;
+            }
+            let rem_tokens = slot
+                .req
+                .options
+                .max_tokens
+                .saturating_sub(slot.generated_tokens);
+            let rem_ctx = self.max_ctx.saturating_sub(slot.kv.seq_len() + 2);
+            let draft_limit = rem_tokens.saturating_sub(1).min(rem_ctx);
+            if draft_limit == 0 {
+                return false;
+            }
+            let drafts = slot.drafter.propose(&slot.full_history, draft_limit);
+            if drafts.is_empty() {
+                return false;
+            }
+            let mode = SpeculativeSamplingMode::from_sampling(
+                slot.req.options.temperature,
+                slot.req.options.top_p,
+                slot.req.options.top_k,
+            );
+            (slot.pending_tok, drafts, mode)
+        };
+
+        let verify_res = {
+            let slot = &mut self.active[0];
+            model.backbone().verify_speculative_step(
+                &mut slot.kv,
+                cur_tok,
+                &drafts,
+                mode,
+                &mut slot.spec_rng,
+            )
+        };
+        match verify_res {
+            Ok(outcome) => {
+                self.active[0]
+                    .drafter
+                    .record_outcome(drafts.len(), outcome.accepted_drafts);
+                self.metrics
+                    .record_speculative(drafts.len(), outcome.accepted_drafts);
+                let total_emitted = outcome.emitted_tokens.len();
+                for (idx, &tok) in outcome.emitted_tokens.iter().enumerate() {
+                    self.active[0].full_history.push(tok);
+                    match self.active[0].consume_token(&model, tok, &self.eos_ids, self.max_ctx) {
+                        Ok(Some((reason, matched))) => {
+                            let stopped_early = idx + 1 < total_emitted;
+                            let slot = self.active.remove(0);
+                            let kv = slot.finish_and_send(&model, reason, matched, &self.metrics);
+                            self.return_kv_with_dirty(kv, stopped_early);
+                            return true;
+                        }
+                        Err(err) => {
+                            let slot = self.active.remove(0);
+                            let kv = slot.fail_and_send(err, &self.metrics);
+                            self.return_kv_with_dirty(kv, true);
+                            return true;
+                        }
+                        Ok(None) => {
+                            self.active[0].pending_tok = tok;
+                            self.active[0].first_tok_emitted = true;
+                        }
+                    }
+                }
+                true
+            }
+            Err(err) => {
+                let slot = self.active.remove(0);
+                let kv = slot.fail_and_send(Gemma4Error::Backbone(err), &self.metrics);
+                self.return_kv_with_dirty(kv, true);
+                true
+            }
+        }
+    }
+
+    /// Executes a 1-step CPU/GPU overlapped solo (`B == 1`) decode round using the shared
+    /// [`crate::decode_overlap::run_solo_overlap_step`] state machine: submits GPU step `t + 1`
+    /// asynchronously while host detokenization, stop matching, and SSE streaming run for step
+    /// `t`, then unconditionally drains the GPU handle before committing or recycling the KV slot.
+    fn try_step_solo_overlap(&mut self) -> bool {
+        if self.active.len() != 1 {
+            return false;
+        }
+        let (tok, pos) = {
+            let slot = &self.active[0];
+            if slot.is_cancelled() {
+                return false;
+            }
+            let tok = slot.pending_tok;
+            if !slot.first_tok_emitted
+                && (is_eos(tok, &self.eos_ids)
+                    || slot.generated_tokens + 1 >= slot.req.options.max_tokens)
+            {
+                return false;
+            }
+            let pos = slot.kv.seq_len();
+            if pos + 1 >= self.max_ctx {
+                return false;
+            }
+            (tok, pos)
+        };
+
+        let Some(model) = self.model.as_ref().map(Arc::clone) else {
+            return false;
+        };
+        if let Err(err) = model
+            .backbone()
+            .ensure_decode_capacity(&mut self.active[0].kv, pos + 1)
+        {
+            let slot = self.active.remove(0);
+            let kv = slot.fail_and_send(Gemma4Error::Backbone(err), &self.metrics);
+            self.return_kv_with_dirty(kv, true);
+            return true;
+        }
+
+        let sampling = self.active[0].next_sampling();
+        let eos_ids = &self.eos_ids;
+        let max_ctx = self.max_ctx;
+        let outcome = {
+            let slot = &mut self.active[0];
+            crate::decode_overlap::run_solo_overlap_step(
+                slot,
+                |s| {
+                    model
+                        .backbone()
+                        .decode_step_async_from_id(&s.kv, pos, tok, 0, sampling)
+                        .map_err(Gemma4Error::Backbone)
+                },
+                |s| {
+                    if std::mem::take(&mut s.first_tok_emitted) {
+                        if s.is_cancelled() {
+                            crate::decode_overlap::OverlapHostDecision::Finish((
+                                "cancelled".to_owned(),
+                                None,
+                            ))
+                        } else {
+                            crate::decode_overlap::OverlapHostDecision::Continue
+                        }
+                    } else {
+                        match s.consume_token(&model, tok, eos_ids, max_ctx) {
+                            Ok(Some(done)) => {
+                                crate::decode_overlap::OverlapHostDecision::Finish(done)
+                            }
+                            Err(err) => crate::decode_overlap::OverlapHostDecision::Fail(err),
+                            Ok(None) => crate::decode_overlap::OverlapHostDecision::Continue,
+                        }
+                    }
+                },
+                |_s, pending| {
+                    model
+                        .backbone()
+                        .finish_decode_async_slot(pending, 0)
+                        .map_err(Gemma4Error::Backbone)
+                },
+            )
+        };
+
+        match outcome {
+            crate::decode_overlap::OverlapStepOutcome::NextToken(next_tok) => {
+                let slot = &mut self.active[0];
+                slot.kv.commit_single_token(CacheToken::Text(tok));
+                slot.pending_tok = next_tok;
+                slot.full_history.push(next_tok);
+            }
+            crate::decode_overlap::OverlapStepOutcome::Finished((reason, matched)) => {
+                let slot = self.active.remove(0);
+                let kv = slot.finish_and_send(&model, reason, matched, &self.metrics);
+                // Speculative GPU write at `pos` may have overwritten a sliding-window ring row;
+                // mark dirty so the next request clears the cache cleanly (zero ghost state).
+                self.return_kv_with_dirty(kv, true);
+            }
+            crate::decode_overlap::OverlapStepOutcome::Failed(err) => {
+                let slot = self.active.remove(0);
+                let kv = slot.fail_and_send(err, &self.metrics);
+                self.return_kv_with_dirty(kv, true);
+            }
+        }
+        true
+    }
+
     fn step_decode_round(&mut self) {
+        if self.active.len() == 1
+            && (self.try_step_solo_speculative() || self.try_step_solo_overlap())
+        {
+            return;
+        }
         let Some(model) = self.model.as_ref().map(Arc::clone) else {
             return;
         };
@@ -927,6 +1076,7 @@ impl Gemma4BatchActor {
             Ok(next_tokens) => {
                 for (slot, next_tok) in self.active.iter_mut().zip(next_tokens) {
                     slot.pending_tok = next_tok;
+                    slot.full_history.push(next_tok);
                 }
             }
             Err(err) => {

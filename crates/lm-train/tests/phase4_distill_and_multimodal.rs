@@ -356,6 +356,7 @@ fn run_phase4_suite<B: PrimBackend + TrainBackend>(backend: &Arc<B>) -> TestResu
         softcap: 0.0,
         scale_by_t2: true,
         subspace_weights: Some(subspace_tbl),
+        include_rest_bucket: true,
     }));
     comp.push(Box::new(AnchorSelfKlLoss {
         weight: 0.1,

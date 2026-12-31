@@ -1,5 +1,6 @@
-//! Streaming multi-checkpoint weight merging (`Model Soup`, `TIES`, `DARE`) (`clade:DES-545`
-//! §4.2, `clade:PLAN-125` PR-2.1).
+//! Streaming multi-checkpoint weight merging (`Model Soup`, `TIES`, `DARE`, and
+//! `Nullspace Orthogonal Grafting`) (`clade:DES-545` §4.2, `clade:PLAN-125` PR-2.1,
+//! `clade:RES-316`).
 //!
 //! Operates shard-by-shard in FP32 with zero GPU VRAM requirement, preserving original tensor
 //! dtypes (`BF16`/`F16`/`F32`) and writing output directories atomically via [`write_atomic_dir`].
@@ -10,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use faer::Mat;
 use half::{bf16, f16};
 use safetensors::{Dtype as StDtype, SafeTensors, tensor::TensorView};
 use serde::{Deserialize, Serialize};
@@ -30,11 +32,12 @@ const METADATA_FILES: &[&str] = &[
     "chat_template.jinja",
 ];
 
-/// Report returned by [`merge_model_soup`], [`merge_ties`], and [`merge_dare`].
+/// Report returned by [`merge_model_soup`], [`merge_ties`], [`merge_dare`], and
+/// [`merge_nullspace_graft`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnsembleMergeReport {
-    /// Merge algorithm (`soup` | `ties` | `dare`).
+    /// Merge algorithm (`soup` | `ties` | `dare` | `nullspace-graft`).
     pub method: String,
     /// Number of input checkpoints merged.
     pub checkpoints_merged: usize,
@@ -69,6 +72,51 @@ pub struct DareConfig {
     pub weights: Vec<f32>,
     /// Deterministic PRNG seed for reproducible Bernoulli drop masks.
     pub seed: u64,
+}
+
+/// Configuration for **Nullspace-Protected Orthogonal Grafting** (`clade:RES-316`).
+///
+/// Merges two specialist checkpoints (`primary` and `secondary`) trained from a common `base`
+/// without destructive interference on the primary specialist's dominant input subspace:
+/// - For 2D `[m, n]` and 3D `[b, m, n]` weight matrices, computes the top-`rank_k` right singular
+///   vectors `V_k` of `delta_primary = primary - base` via deterministic randomized SVD (or exact
+///   thin SVD for small matrices), projects `delta_secondary = secondary - base` onto the
+///   orthogonal complement `I - V_k V_k^T`, and combines `base + primary_scale * delta_primary +
+///   secondary_scale * delta_secondary_orth`.
+/// - For 1D tensors and sensitive bus/router/norm/adapter parameters, applies Polyak EMA
+///   `bus_ema_weight * primary + (1 - bus_ema_weight) * secondary`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NullspaceGraftConfig {
+    /// Number of top right singular vectors of the primary delta protected (`>= 1`, default `16`).
+    pub rank_k: usize,
+    /// Randomized-SVD oversampling width (default `4`).
+    pub oversample: usize,
+    /// Number of subspace power iterations for randomized SVD (default `2`).
+    pub niter: usize,
+    /// Scale multiplier on the primary specialist delta (default `1.0`).
+    pub primary_scale: f32,
+    /// Scale multiplier on the nullspace-projected secondary specialist delta (default `1.0`).
+    pub secondary_scale: f32,
+    /// Polyak EMA primary weight for 1D / norm / router / adapter bus tensors in `[0.0, 1.0]`
+    /// (default `0.75`).
+    pub bus_ema_weight: f32,
+    /// Deterministic PRNG seed for randomized-SVD Gaussian sketching (default `42`).
+    pub seed: u64,
+}
+
+impl Default for NullspaceGraftConfig {
+    fn default() -> Self {
+        Self {
+            rank_k: 16,
+            oversample: 4,
+            niter: 2,
+            primary_scale: 1.0,
+            secondary_scale: 1.0,
+            bus_ema_weight: 0.75,
+            seed: 42,
+        }
+    }
 }
 
 fn discover_shards(dir: &Path) -> Result<(Vec<String>, Option<Vec<u8>>)> {
@@ -197,7 +245,7 @@ fn stream_merge_checkpoints(
     template_dir: &Path,
     checkpoints: &[&Path],
     out_dir: &Path,
-    mut merge_fn: impl FnMut(&str, &[f32], &[Vec<f32>]) -> Result<Vec<f32>>,
+    mut merge_fn: impl FnMut(&str, &[usize], &[f32], &[Vec<f32>]) -> Result<Vec<f32>>,
 ) -> Result<EnsembleMergeReport> {
     if checkpoints.is_empty() {
         return Err(LmTrainError::Config(
@@ -240,7 +288,7 @@ fn stream_merge_checkpoints(
                             &shape,
                         )?);
                     }
-                    let merged = merge_fn(&name, &base_vals, &ckpt_vals)?;
+                    let merged = merge_fn(&name, &shape, &base_vals, &ckpt_vals)?;
                     encode_f32(&merged, dtype, &name)?
                 } else {
                     view.data().to_vec()
@@ -326,7 +374,7 @@ pub fn merge_model_soup(
         checkpoints[0],
         checkpoints,
         out_dir,
-        |_, _, ckpts| {
+        |_, _, _, ckpts| {
             let n = ckpts[0].len();
             let mut acc = vec![0.0_f32; n];
             for (ci, vals) in ckpts.iter().enumerate() {
@@ -371,52 +419,60 @@ pub fn merge_ties(
             "merge_ties requires finite non-negative weights".to_owned(),
         ));
     }
-    stream_merge_checkpoints("ties", base_dir, checkpoints, out_dir, |_, base, ckpts| {
-        let n = base.len();
-        let mut trimmed: Vec<Vec<f32>> = Vec::with_capacity(ckpts.len());
-        for vals in ckpts {
-            let mut tau: Vec<f32> = vals.iter().zip(base.iter()).map(|(&c, &b)| c - b).collect();
-            if cfg.density < 1.0 && n > 0 {
-                let mut mags: Vec<f32> = tau.iter().map(|v| v.abs()).collect();
-                let keep = ((n as f64) * f64::from(cfg.density)).ceil() as usize;
-                let drop_idx = n.saturating_sub(keep.clamp(1, n));
-                let (_, thresh, _) = mags.select_nth_unstable_by(drop_idx, |a, b| a.total_cmp(b));
-                let t_val = *thresh;
-                for v in &mut tau {
-                    if v.abs() < t_val {
-                        *v = 0.0;
+    stream_merge_checkpoints(
+        "ties",
+        base_dir,
+        checkpoints,
+        out_dir,
+        |_, _, base, ckpts| {
+            let n = base.len();
+            let mut trimmed: Vec<Vec<f32>> = Vec::with_capacity(ckpts.len());
+            for vals in ckpts {
+                let mut tau: Vec<f32> =
+                    vals.iter().zip(base.iter()).map(|(&c, &b)| c - b).collect();
+                if cfg.density < 1.0 && n > 0 {
+                    let mut mags: Vec<f32> = tau.iter().map(|v| v.abs()).collect();
+                    let keep = ((n as f64) * f64::from(cfg.density)).ceil() as usize;
+                    let drop_idx = n.saturating_sub(keep.clamp(1, n));
+                    let (_, thresh, _) =
+                        mags.select_nth_unstable_by(drop_idx, |a, b| a.total_cmp(b));
+                    let t_val = *thresh;
+                    for v in &mut tau {
+                        if v.abs() < t_val {
+                            *v = 0.0;
+                        }
                     }
                 }
+                trimmed.push(tau);
             }
-            trimmed.push(tau);
-        }
 
-        let mut out = base.to_vec();
-        for i in 0..n {
-            let mut signed_mass = 0.0_f32;
-            for (k, tau) in trimmed.iter().enumerate() {
-                signed_mass += cfg.weights[k] * tau[i];
-            }
-            if signed_mass == 0.0 {
-                continue;
-            }
-            let elected_pos = signed_mass > 0.0;
-            let mut num = 0.0_f32;
-            let mut den = 0.0_f32;
-            for (k, tau) in trimmed.iter().enumerate() {
-                let v = tau[i];
-                if (elected_pos && v > 0.0) || (!elected_pos && v < 0.0) {
-                    let w = cfg.weights[k].abs();
-                    num += w * v;
-                    den += w;
+            let mut out = base.to_vec();
+            for i in 0..n {
+                let mut signed_mass = 0.0_f32;
+                for (k, tau) in trimmed.iter().enumerate() {
+                    signed_mass += cfg.weights[k] * tau[i];
+                }
+                if signed_mass == 0.0 {
+                    continue;
+                }
+                let elected_pos = signed_mass > 0.0;
+                let mut num = 0.0_f32;
+                let mut den = 0.0_f32;
+                for (k, tau) in trimmed.iter().enumerate() {
+                    let v = tau[i];
+                    if (elected_pos && v > 0.0) || (!elected_pos && v < 0.0) {
+                        let w = cfg.weights[k].abs();
+                        num += w * v;
+                        den += w;
+                    }
+                }
+                if den > 0.0 {
+                    out[i] += cfg.lambda * (num / den);
                 }
             }
-            if den > 0.0 {
-                out[i] += cfg.lambda * (num / den);
-            }
-        }
-        Ok(out)
-    })
+            Ok(out)
+        },
+    )
 }
 
 /// **DARE** (Drop And REscale) merging relative to `base_dir`:
@@ -456,7 +512,7 @@ pub fn merge_dare(
         base_dir,
         checkpoints,
         out_dir,
-        |name, base, ckpts| {
+        |name, _, base, ckpts| {
             let n = base.len();
             let mut out = base.to_vec();
             let name_hash = blake3::hash(name.as_bytes());
@@ -489,6 +545,261 @@ pub fn merge_dare(
                 }
             }
             Ok(out)
+        },
+    )
+}
+
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Deterministic Box-Muller standard normal sample in FP32 driven by SplitMix64.
+fn splitmix64_normal_f32(state: &mut u64) -> f32 {
+    // Map u64 to (0, 1] using top 53 bits so ln(u1) is always finite.
+    let u1_raw = (splitmix64_next(state) >> 11) as f64 / ((1_u64 << 53) as f64);
+    let u2_raw = (splitmix64_next(state) >> 11) as f64 / ((1_u64 << 53) as f64);
+    let u1 = u1_raw.max(1e-15);
+    let r = (-2.0 * u1.ln()).sqrt();
+    let theta = std::f64::consts::TAU * u2_raw;
+    (r * theta.cos()) as f32
+}
+
+/// Computes the top-`k` right singular vectors `V_k` (`[n, k_eff]`) of an `[m, n]` FP32 matrix
+/// via exact thin SVD (when `k + oversample >= min(m, n)`) or Halko-Martinsson-Tropp randomized
+/// SVD with `niter` subspace power iterations.
+fn top_right_singular_vectors_2d(
+    a: &Mat<f32>,
+    k: usize,
+    oversample: usize,
+    niter: usize,
+    seed: u64,
+) -> Result<Option<Mat<f32>>> {
+    let m = a.nrows();
+    let n = a.ncols();
+    let min_dim = m.min(n);
+    if min_dim == 0 || k == 0 {
+        return Ok(None);
+    }
+    let mut frob_sq = 0.0_f64;
+    for r in 0..m {
+        for c in 0..n {
+            let v = f64::from(a[(r, c)]);
+            frob_sq += v * v;
+        }
+    }
+    if frob_sq.sqrt() <= 1e-10 {
+        return Ok(None);
+    }
+
+    let q_dim = k.saturating_add(oversample).min(min_dim);
+    let k_eff = k.min(q_dim);
+    if q_dim >= min_dim {
+        let svd = a.thin_svd().map_err(|err| LmTrainError::Weight {
+            name: "nullspace_graft".to_owned(),
+            reason: format!("thin SVD failed to converge: {err:?}"),
+        })?;
+        let v = svd.V();
+        return Ok(Some(Mat::<f32>::from_fn(n, k_eff, |r, c| v[(r, c)])));
+    }
+
+    let mut rng = seed;
+    let omega = Mat::<f32>::from_fn(m, q_dim, |_, _| splitmix64_normal_f32(&mut rng));
+    let y0 = a.transpose() * &omega;
+    let mut q_mat = y0.qr().compute_thin_Q();
+    for _ in 0..niter {
+        let z = a * &q_mat;
+        let qz = z.qr().compute_thin_Q();
+        let y = a.transpose() * &qz;
+        q_mat = y.qr().compute_thin_Q();
+    }
+    let b_mat = a * &q_mat; // [m, q_dim]
+    let svd = b_mat.thin_svd().map_err(|err| LmTrainError::Weight {
+        name: "nullspace_graft".to_owned(),
+        reason: format!("randomized thin SVD failed to converge: {err:?}"),
+    })?;
+    let v_b = svd.V(); // [q_dim, q_dim]
+    let v_b_k = Mat::<f32>::from_fn(q_dim, k_eff, |r, c| v_b[(r, c)]);
+    Ok(Some(&q_mat * &v_b_k))
+}
+
+/// Applies nullspace-protected orthogonal grafting to a single row-major 2D `[m, n]` matrix.
+///
+/// Computes `base + primary_scale * d_pri + secondary_scale * (d_sec - (d_sec @ V_k) @ V_k^T)`,
+/// where `V_k` spans the top-`cfg.rank_k` right singular input subspace of `d_pri = pri - base`.
+///
+/// # Errors
+/// Returns [`LmTrainError::Config`] on dimension mismatch or [`LmTrainError::Weight`] if SVD
+/// fails to converge.
+pub fn nullspace_orthogonal_graft_matrix(
+    base: &[f32],
+    primary: &[f32],
+    secondary: &[f32],
+    rows: usize,
+    cols: usize,
+    cfg: &NullspaceGraftConfig,
+    seed: u64,
+) -> Result<Vec<f32>> {
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or_else(|| LmTrainError::Config(format!("matrix dimensions {rows}x{cols} overflow")))?;
+    if base.len() != expected || primary.len() != expected || secondary.len() != expected {
+        return Err(LmTrainError::Config(format!(
+            "nullspace_orthogonal_graft_matrix length mismatch for {rows}x{cols}: base={}, \
+             primary={}, secondary={}",
+            base.len(),
+            primary.len(),
+            secondary.len()
+        )));
+    }
+    let d_pri = Mat::<f32>::from_fn(rows, cols, |r, c| {
+        let idx = r * cols + c;
+        primary[idx] - base[idx]
+    });
+    let d_sec = Mat::<f32>::from_fn(rows, cols, |r, c| {
+        let idx = r * cols + c;
+        secondary[idx] - base[idx]
+    });
+
+    let d_sec_orth = if let Some(v_k) =
+        top_right_singular_vectors_2d(&d_pri, cfg.rank_k, cfg.oversample, cfg.niter, seed)?
+    {
+        let coeff = &d_sec * &v_k; // [rows, k_eff]
+        let proj = &coeff * v_k.transpose(); // [rows, cols]
+        Mat::<f32>::from_fn(rows, cols, |r, c| d_sec[(r, c)] - proj[(r, c)])
+    } else {
+        d_sec
+    };
+
+    let mut out = Vec::with_capacity(expected);
+    for r in 0..rows {
+        for c in 0..cols {
+            let idx = r * cols + c;
+            out.push(
+                base[idx]
+                    + cfg.primary_scale * d_pri[(r, c)]
+                    + cfg.secondary_scale * d_sec_orth[(r, c)],
+            );
+        }
+    }
+    Ok(out)
+}
+
+fn is_bus_or_sensitive_tensor(name: &str, shape: &[usize]) -> bool {
+    if shape.len() < 2 {
+        return true;
+    }
+    let lname = name.to_ascii_lowercase();
+    lname.contains("norm")
+        || lname.contains("router")
+        || lname.contains(".gate.")
+        || lname.ends_with("gate.weight")
+        || lname.contains("shared_expert_gate")
+        || lname.contains("linear_attn")
+        || lname.contains("adapter.")
+        || lname.contains("blend_params")
+}
+
+/// **Nullspace-Protected Orthogonal Grafting** (`clade:RES-316`): merges a `primary` and
+/// `secondary` specialist checkpoint trained from a common `base_dir` while projecting
+/// `secondary`'s weight deltas onto the orthogonal complement of `primary`'s top-`rank_k` right
+/// singular subspace, and blending 1D/norm/router/bus tensors via Polyak EMA.
+///
+/// # Errors
+/// Propagates validation, SVD, or I/O errors.
+pub fn merge_nullspace_graft(
+    base_dir: &Path,
+    primary_dir: &Path,
+    secondary_dir: &Path,
+    cfg: &NullspaceGraftConfig,
+    out_dir: &Path,
+) -> Result<EnsembleMergeReport> {
+    if cfg.rank_k == 0 {
+        return Err(LmTrainError::Config(
+            "merge_nullspace_graft requires rank_k >= 1".to_owned(),
+        ));
+    }
+    if !cfg.primary_scale.is_finite() || !cfg.secondary_scale.is_finite() {
+        return Err(LmTrainError::Config(
+            "merge_nullspace_graft requires finite primary_scale and secondary_scale".to_owned(),
+        ));
+    }
+    if !cfg.bus_ema_weight.is_finite() || !(0.0..=1.0).contains(&cfg.bus_ema_weight) {
+        return Err(LmTrainError::Config(format!(
+            "merge_nullspace_graft requires bus_ema_weight in [0, 1], got {}",
+            cfg.bus_ema_weight
+        )));
+    }
+
+    let checkpoints = [primary_dir, secondary_dir];
+    stream_merge_checkpoints(
+        "nullspace-graft",
+        base_dir,
+        &checkpoints,
+        out_dir,
+        |name, shape, base, ckpts| {
+            let pri = &ckpts[0];
+            let sec = &ckpts[1];
+            if is_bus_or_sensitive_tensor(name, shape) {
+                let w_p = cfg.bus_ema_weight;
+                let w_s = 1.0 - w_p;
+                return Ok(pri
+                    .iter()
+                    .zip(sec.iter())
+                    .map(|(&p, &s)| w_p.mul_add(p, w_s * s))
+                    .collect());
+            }
+
+            let name_hash = blake3::hash(name.as_bytes());
+            let name_seed = u64::from_le_bytes([
+                name_hash.as_bytes()[0],
+                name_hash.as_bytes()[1],
+                name_hash.as_bytes()[2],
+                name_hash.as_bytes()[3],
+                name_hash.as_bytes()[4],
+                name_hash.as_bytes()[5],
+                name_hash.as_bytes()[6],
+                name_hash.as_bytes()[7],
+            ]);
+            let base_seed = cfg.seed.wrapping_add(name_seed);
+
+            match *shape {
+                [m, n] => nullspace_orthogonal_graft_matrix(base, pri, sec, m, n, cfg, base_seed),
+                [b, m, n] => {
+                    let stride = m.checked_mul(n).ok_or_else(|| {
+                        LmTrainError::Config(format!("3D tensor {name} shape {shape:?} overflow"))
+                    })?;
+                    let mut out = Vec::with_capacity(base.len());
+                    for bi in 0..b {
+                        let start = bi * stride;
+                        let end = start + stride;
+                        let slice_seed =
+                            base_seed.wrapping_add((bi as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                        let grafted = nullspace_orthogonal_graft_matrix(
+                            &base[start..end],
+                            &pri[start..end],
+                            &sec[start..end],
+                            m,
+                            n,
+                            cfg,
+                            slice_seed,
+                        )?;
+                        out.extend_from_slice(&grafted);
+                    }
+                    Ok(out)
+                }
+                _ => Ok(base
+                    .iter()
+                    .zip(pri.iter())
+                    .zip(sec.iter())
+                    .map(|((&b, &p), &s)| {
+                        b + cfg.primary_scale * (p - b) + cfg.secondary_scale * (s - b)
+                    })
+                    .collect()),
+            }
         },
     )
 }
@@ -576,6 +887,170 @@ mod tests {
         assert_eq!(rep_d.method, "dare");
         let dw = read_w(&dare_out)?;
         assert!((dw[0] - 3.0).abs() < 1e-5);
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_nullspace_graft_protect_primary_subspace_and_ema_bus() -> Result<()> {
+        // Construct a 4x4 weight where primary delta acts strictly on input basis e_0 (rank-1)
+        // and secondary delta has both a conflicting component along e_0 and an orthogonal
+        // component along e_2.
+        let base = vec![0.0_f32; 16];
+        let mut pri = vec![0.0_f32; 16];
+        let mut sec = vec![0.0_f32; 16];
+        // d_pri = [[2, 0, 0, 0], [1, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]] => V_1 = e_0
+        pri[0] = 2.0;
+        pri[4] = 1.0;
+        // d_sec = [[-5, 0, 3, 0], [4, 0, 2, 0], [0, 0, 1, 0], [0, 0, 0, 0]]
+        sec[0] = -5.0;
+        sec[2] = 3.0;
+        sec[4] = 4.0;
+        sec[6] = 2.0;
+        sec[10] = 1.0;
+
+        let cfg = NullspaceGraftConfig {
+            rank_k: 1,
+            oversample: 0,
+            niter: 2,
+            primary_scale: 1.0,
+            secondary_scale: 1.0,
+            bus_ema_weight: 0.75,
+            seed: 42,
+        };
+        let merged = nullspace_orthogonal_graft_matrix(&base, &pri, &sec, 4, 4, &cfg, 42)?;
+        // Column 0 (protected primary input subspace) must keep primary untouched (sec col 0
+        // zeroed)
+        assert!((merged[0] - 2.0).abs() < 1e-4, "col0 row0={}", merged[0]);
+        assert!((merged[4] - 1.0).abs() < 1e-4, "col0 row1={}", merged[4]);
+        // Column 2 (orthogonal to e_0) must retain secondary delta in full
+        assert!((merged[2] - 3.0).abs() < 1e-4, "col2 row0={}", merged[2]);
+        assert!((merged[6] - 2.0).abs() < 1e-4, "col2 row1={}", merged[6]);
+        assert!((merged[10] - 1.0).abs() < 1e-4, "col2 row2={}", merged[10]);
+
+        // Exercise randomized SVD path (q_dim = 2 + 2 = 4 < min(12, 12) = 12)
+        let (m, n) = (12, 12);
+        let b12 = vec![0.0_f32; m * n];
+        let mut p12 = vec![0.0_f32; m * n];
+        let mut s12 = vec![0.0_f32; m * n];
+        for r in 0..m {
+            // Primary modifies columns 0 and 1
+            p12[r * n] = (r + 1) as f32;
+            p12[r * n + 1] = ((r % 3) as f32) - 1.0;
+            // Secondary modifies column 0 (conflict) and column 7 (orthogonal)
+            s12[r * n] = -10.0;
+            s12[r * n + 7] = 2.5;
+        }
+        let rcfg = NullspaceGraftConfig {
+            rank_k: 2,
+            oversample: 2,
+            niter: 2,
+            ..NullspaceGraftConfig::default()
+        };
+        let m12 = nullspace_orthogonal_graft_matrix(&b12, &p12, &s12, m, n, &rcfg, 7)?;
+        for r in 0..m {
+            assert!(
+                (m12[r * n] - p12[r * n]).abs() < 1e-3,
+                "randomized SVD failed to protect col0 at row {r}: got {}, expected {}",
+                m12[r * n],
+                p12[r * n]
+            );
+            assert!(
+                (m12[r * n + 7] - 2.5).abs() < 1e-3,
+                "randomized SVD disturbed orthogonal col7 at row {r}: got {}",
+                m12[r * n + 7]
+            );
+        }
+
+        // End-to-end checkpoint merge with 2D linear + 3D MoE experts + 1D norm + router bus
+        let tmp = tempfile::tempdir()?;
+        let write_multi =
+            |dir: &Path, w2d: &[f32], w3d: &[f32], norm: &[f32], gate: &[f32]| -> Result<()> {
+                std::fs::create_dir_all(dir)?;
+                let raw_2d: Vec<u8> = w2d.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let raw_3d: Vec<u8> = w3d.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let raw_n: Vec<u8> = norm.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let raw_g: Vec<u8> = gate.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let mut views = BTreeMap::new();
+                views.insert(
+                    "model.layers.0.mlp.down_proj.weight".to_owned(),
+                    TensorView::new(StDtype::F32, vec![4, 4], &raw_2d)
+                        .map_err(|e| LmTrainError::Config(e.to_string()))?,
+                );
+                views.insert(
+                    "model.layers.0.mlp.experts.w_down".to_owned(),
+                    TensorView::new(StDtype::F32, vec![2, 4, 4], &raw_3d)
+                        .map_err(|e| LmTrainError::Config(e.to_string()))?,
+                );
+                views.insert(
+                    "model.layers.0.input_layernorm.weight".to_owned(),
+                    TensorView::new(StDtype::F32, vec![4], &raw_n)
+                        .map_err(|e| LmTrainError::Config(e.to_string()))?,
+                );
+                views.insert(
+                    "model.layers.0.mlp.gate.weight".to_owned(),
+                    TensorView::new(StDtype::F32, vec![2, 4], &raw_g)
+                        .map_err(|e| LmTrainError::Config(e.to_string()))?,
+                );
+                let ser = safetensors::serialize(&views, None)
+                    .map_err(|e| LmTrainError::Config(e.to_string()))?;
+                std::fs::write(dir.join("model.safetensors"), ser)?;
+                std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen2"}"#)?;
+                Ok(())
+            };
+
+        let mut base3 = vec![0.0_f32; 32];
+        base3[0] = 0.0;
+        let mut pri3 = pri.clone();
+        pri3.extend_from_slice(&pri);
+        let mut sec3 = sec.clone();
+        sec3.extend_from_slice(&sec);
+
+        let b_dir = tmp.path().join("ns_base");
+        let p_dir = tmp.path().join("ns_pri");
+        let s_dir = tmp.path().join("ns_sec");
+        let o_dir = tmp.path().join("ns_out");
+        write_multi(&b_dir, &base, &base3, &[1.0; 4], &[0.0; 8])?;
+        write_multi(&p_dir, &pri, &pri3, &[2.0; 4], &[4.0; 8])?;
+        write_multi(&s_dir, &sec, &sec3, &[6.0; 4], &[0.0; 8])?;
+
+        let rep = merge_nullspace_graft(&b_dir, &p_dir, &s_dir, &cfg, &o_dir)?;
+        assert_eq!(rep.method, "nullspace-graft");
+        assert_eq!(rep.checkpoints_merged, 2);
+
+        let out_bytes = std::fs::read(o_dir.join("model.safetensors"))?;
+        let out_st = SafeTensors::deserialize(&out_bytes)
+            .map_err(|e| LmTrainError::Config(e.to_string()))?;
+        let out_2d = decode_view_f32(
+            &out_st
+                .tensor("model.layers.0.mlp.down_proj.weight")
+                .map_err(|e| LmTrainError::Config(e.to_string()))?,
+            "w2d",
+        )?;
+        assert!((out_2d[0] - 2.0).abs() < 1e-4);
+        assert!((out_2d[2] - 3.0).abs() < 1e-4);
+        let out_3d = decode_view_f32(
+            &out_st
+                .tensor("model.layers.0.mlp.experts.w_down")
+                .map_err(|e| LmTrainError::Config(e.to_string()))?,
+            "w3d",
+        )?;
+        assert!((out_3d[16] - 2.0).abs() < 1e-4);
+        assert!((out_3d[18] - 3.0).abs() < 1e-4);
+        // Norm & router gate must use Polyak EMA (0.75 * pri + 0.25 * sec)
+        let out_norm = decode_view_f32(
+            &out_st
+                .tensor("model.layers.0.input_layernorm.weight")
+                .map_err(|e| LmTrainError::Config(e.to_string()))?,
+            "norm",
+        )?;
+        assert!((out_norm[0] - 3.0).abs() < 1e-5);
+        let out_gate = decode_view_f32(
+            &out_st
+                .tensor("model.layers.0.mlp.gate.weight")
+                .map_err(|e| LmTrainError::Config(e.to_string()))?,
+            "gate",
+        )?;
+        assert!((out_gate[0] - 3.0).abs() < 1e-5);
         Ok(())
     }
 }

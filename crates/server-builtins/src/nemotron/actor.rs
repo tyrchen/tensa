@@ -426,7 +426,9 @@ impl NemotronBatchActor {
                 &mut cache,
             ) {
                 Ok(n) => {
-                    if n == 0 && cache.seq_len() > 0 {
+                    if n > 0 {
+                        self.metrics.record_prefix_cache_hit(n);
+                    } else if cache.seq_len() > 0 {
                         let _ = cache.reset(dev.as_ref());
                     }
                     n
@@ -1445,6 +1447,8 @@ impl NemotronBatchActor {
                         } = slot.phase
                         {
                             drafter.record_outcome(drafts.len(), outcome.accepted_drafts);
+                            self.metrics
+                                .record_speculative(drafts.len(), outcome.accepted_drafts);
                             for tok in outcome.emitted_tokens {
                                 pending_tokens.push_back(tok);
                             }

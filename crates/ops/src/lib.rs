@@ -67,6 +67,7 @@ pub mod qat;
 pub mod quant_ops;
 pub mod seq_block;
 pub mod seq_loss;
+pub mod speculative;
 pub mod train;
 pub mod vision;
 mod vision_bf16;
@@ -103,7 +104,9 @@ pub use cuda::{
     SharedBf16Ops, SharedCudaOps, SharedF32Ops, SharedOpsLibrary, TENSA_CUDA_PRELUDE,
     TENSA_OPS_CUDA_BUNDLE,
 };
-pub use devpos::DevicePosTable;
+pub use devpos::{
+    DecodeStepGraph, DecodeStepGraphStats, DevicePosTable, PendingDecodeStep, decode_graph_key,
+};
 pub use distill::{
     ChunkedKlParams, DISTILL_IGNORE_ID, DISTILL_MAX_TOP_K, DistillKlTileParams, DistillScratch,
     SharedDistillOps,
@@ -173,8 +176,9 @@ pub use optim_fused::{
 pub use paged_infer::{
     ArgmaxRowsParams, GatherRowsParams, GumbelMaxRowsParams, PAGED_INFER_MAX_HEAD_DIM,
     PAGED_KV_BLOCK_SIZE, PAGED_SCATTER_SKIP_SLOT, PAGED_SPLITKV_MAX_SPLITS, PagedGqaDecodeParams,
-    PagedGqaSplitKvParams, PagedInferBackend, PagedKvScatterParams, SharedPagedInferOps,
-    recommended_argmax_blocks, recommended_splitkv_splits,
+    PagedGqaPrefillParams, PagedGqaSplitKvParams, PagedInferBackend, PagedKvScatterParams,
+    PagedQkvNormRopeScatterParams, SharedPagedInferOps, recommended_argmax_blocks,
+    recommended_splitkv_splits,
 };
 pub use qat::{
     GroupQatParams, QatScheme, QatSteBwdParams, SharedQatOps, VQ4D_MAX_CODEBOOK_SIZE,
@@ -182,7 +186,8 @@ pub use qat::{
 };
 pub use quant_ops::{
     LM_HEAD_ARGMAX_MAX_TGS, MarlinAffineParams, MarlinAffineView, MarlinAffineWeight,
-    RepackedMarlinAffine, SharedQuantOps, should_repack_affine_marlin,
+    RepackedMarlinAffine, SharedQuantOps, repack_affine_marlin_2d, repack_affine_marlin_3d,
+    should_repack_affine_marlin,
 };
 pub use seq_block::{
     BiasNormParams, DepthwiseConv1dParams, REL_POS_SDPA_MAX_HEAD_DIM, REL_POS_SDPA_MAX_POS_DIM,
@@ -191,6 +196,13 @@ pub use seq_block::{
 };
 pub use seq_loss::{
     CTC_MAX_TARGET_LEN, CtcLossParams, SharedSeqLossOps, TDT_MAX_DURATIONS, TdtLossParams,
+};
+pub use speculative::{
+    DEFAULT_MAX_SPEC_DRAFTS, MAX_SPEC_DRAFTS, NgramSpecDrafter, SpeculativeDecoderConfig,
+    SpeculativeError, SpeculativeRng, SpeculativeSamplingMode, SpeculativeStats,
+    SpeculativeVerifyOutcome, sample_from_probs, topk_distribution_from_logits,
+    verify_draft_tokens, verify_draft_tokens_full_logits, verify_draft_tokens_with_draft_probs,
+    verify_draft_tokens_with_provider,
 };
 pub use train::{
     ADAMW_Q8_BLOCK_SIZE, AdamWStepParams, BiasBwdParams, CCE_IGNORE_INDEX, CceParams, CceScratch,

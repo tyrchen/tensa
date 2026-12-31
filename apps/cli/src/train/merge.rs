@@ -1,4 +1,5 @@
-//! Offline zero-VRAM PEFT LoRA/DoRA and Model Soup / TIES / DARE merge CLI runner.
+//! Offline zero-VRAM PEFT LoRA/DoRA and Model Soup / TIES / DARE / Nullspace-Graft merge CLI
+//! runner.
 #![forbid(unsafe_code)]
 
 use std::{
@@ -8,7 +9,8 @@ use std::{
 
 use anyhow::{Result, bail};
 use tensa_lm_train::{
-    DareConfig, TiesConfig, merge_dare, merge_model_soup, merge_peft_to_safetensors, merge_ties,
+    DareConfig, NullspaceGraftConfig, TiesConfig, merge_dare, merge_model_soup,
+    merge_nullspace_graft, merge_peft_to_safetensors, merge_ties,
 };
 
 use super::{MIB_F64, TrainMergeArgs, resolve_causal_lm_dir};
@@ -106,7 +108,50 @@ pub(super) fn run_train_merge(args: TrainMergeArgs) -> Result<()> {
             let report = merge_dare(&base_dir, &inputs, &cfg, &args.out)?;
             print_ensemble_report(&mut out, &report, &args.out, t0.elapsed().as_secs_f64())?;
         }
-        other => bail!("invalid `--method {other}`: expected `peft`, `soup`, `ties`, or `dare`"),
+        "nullspace-graft" | "nullspace" | "graft" => {
+            let base_spec = args.model.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("`--model` (base) is required for `--method nullspace-graft`")
+            })?;
+            if args.inputs.len() != 2 {
+                bail!(
+                    "`--inputs` requires exactly 2 checkpoints (`primary,secondary`) for \
+                     `--method nullspace-graft`, got {}",
+                    args.inputs.len()
+                );
+            }
+            let base_dir = resolve_causal_lm_dir(base_spec)?;
+            let (primary_scale, secondary_scale) = if args.weights.is_empty() {
+                (1.0_f32, 1.0_f32)
+            } else if args.weights.len() == 2 {
+                (args.weights[0], args.weights[1])
+            } else {
+                bail!(
+                    "`--weights` for `--method nullspace-graft` must be empty or have length 2 \
+                     (`primary_scale,secondary_scale`), got {}",
+                    args.weights.len()
+                );
+            };
+            let cfg = NullspaceGraftConfig {
+                rank_k: args.rank_k,
+                primary_scale,
+                secondary_scale,
+                bus_ema_weight: args.bus_ema_weight,
+                seed: args.seed,
+                ..NullspaceGraftConfig::default()
+            };
+            let report = merge_nullspace_graft(
+                &base_dir,
+                &args.inputs[0],
+                &args.inputs[1],
+                &cfg,
+                &args.out,
+            )?;
+            print_ensemble_report(&mut out, &report, &args.out, t0.elapsed().as_secs_f64())?;
+        }
+        other => bail!(
+            "invalid `--method {other}`: expected `peft`, `soup`, `ties`, `dare`, or \
+             `nullspace-graft`"
+        ),
     }
     Ok(())
 }

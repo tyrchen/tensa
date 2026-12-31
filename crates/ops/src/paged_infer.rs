@@ -97,6 +97,59 @@ pub struct PagedGqaSplitKvParams {
     pub num_splits: u32,
 }
 
+/// `#[repr(C)]` parameters for SM80+ Tensor Core paged prefill FA2
+/// (`paged_gqa_prefill_fa2_d*_bf16`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PagedGqaPrefillParams {
+    /// Starting token row offset of this sequence inside packed `q` and `out`.
+    pub q_offset: u32,
+    /// Number of query rows for this sequence in the current chunk.
+    pub q_len: u32,
+    /// Total KV length (prefix + current chunk, `kv_len >= q_len`).
+    pub kv_len: u32,
+    /// Number of query attention heads.
+    pub n_heads: u32,
+    /// Number of KV attention heads (`n_heads % n_kv_heads == 0`).
+    pub n_kv_heads: u32,
+    /// Per-head dimension (`<= 128`).
+    pub head_dim: u32,
+    /// Sequence row index inside `block_tables`.
+    pub seq_idx: u32,
+    /// Row stride of `block_tables` in block IDs (`max_blocks_per_seq`).
+    pub max_blocks_per_seq: u32,
+    /// Physical KV block size (`16`).
+    pub block_size: u32,
+    /// Attention scale (`1.0 / sqrt(query_pre_attn_scalar)`).
+    pub scale: f32,
+}
+
+/// `#[repr(C)]` parameters for fused `paged_qkv_norm_rope_scatter_bf16`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PagedQkvNormRopeScatterParams {
+    /// Number of tokens in the batch.
+    pub num_tokens: u32,
+    /// Number of query attention heads.
+    pub n_heads: u32,
+    /// Number of KV attention heads.
+    pub n_kv_heads: u32,
+    /// Per-head dimension (even, `<= 256`).
+    pub head_dim: u32,
+    /// Physical KV block size (`16`).
+    pub block_size: u32,
+    /// Non-zero applies per-head Q RMSNorm using `q_norm_w`.
+    pub has_q_norm: u32,
+    /// Non-zero applies per-head K RMSNorm using `k_norm_w`.
+    pub has_k_norm: u32,
+    /// Non-zero also writes contiguous rotated K to `k_rot_out` (for cold FA2 prefill).
+    pub write_k_rot: u32,
+    /// RMSNorm epsilon.
+    pub eps: f32,
+    /// Alignment padding.
+    pub _pad: u32,
+}
+
 /// `#[repr(C)]` parameters for `paged_gather_rows_bf16`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +204,11 @@ const _: () = {
     assert!(size_of::<PagedKvScatterParams>() == 16 && align_of::<PagedKvScatterParams>() == 4);
     assert!(size_of::<PagedGqaDecodeParams>() == 32 && align_of::<PagedGqaDecodeParams>() == 4);
     assert!(size_of::<PagedGqaSplitKvParams>() == 32 && align_of::<PagedGqaSplitKvParams>() == 4);
+    assert!(size_of::<PagedGqaPrefillParams>() == 40 && align_of::<PagedGqaPrefillParams>() == 4);
+    assert!(
+        size_of::<PagedQkvNormRopeScatterParams>() == 40
+            && align_of::<PagedQkvNormRopeScatterParams>() == 4
+    );
     assert!(size_of::<GatherRowsParams>() == 16 && align_of::<GatherRowsParams>() == 4);
     assert!(size_of::<ArgmaxRowsParams>() == 16 && align_of::<ArgmaxRowsParams>() == 4);
     assert!(size_of::<GumbelMaxRowsParams>() == 32 && align_of::<GumbelMaxRowsParams>() == 4);
@@ -188,9 +246,12 @@ pub fn recommended_argmax_blocks(vocab_size: usize) -> u32 {
 pub struct SharedPagedInferOps<B: Backend> {
     paged_kv_scatter_bf16: B::Kernel,
     paged_kv_scatter_fp8: B::Kernel,
+    paged_qkv_norm_rope_scatter_bf16: Option<B::Kernel>,
     paged_gqa_decode_bf16: B::Kernel,
     paged_gqa_decode_splitkv_pass1_bf16: Option<B::Kernel>,
     paged_gqa_decode_splitkv_reduce_bf16: Option<B::Kernel>,
+    paged_gqa_prefill_fa2_d64_bf16: Option<B::Kernel>,
+    paged_gqa_prefill_fa2_d128_bf16: Option<B::Kernel>,
     paged_gqa_decode_fp8: B::Kernel,
     gather_rows_bf16: B::Kernel,
     argmax_stage1_bf16: B::Kernel,
@@ -212,9 +273,20 @@ impl<B: Backend> SharedPagedInferOps<B> {
     ///
     /// Returns [`BackendError`] if any required kernel is missing or fails pipeline compilation.
     pub fn from_library(lib: &B::Library) -> Result<Self> {
+        Self::from_library_for_device(lib, false)
+    }
+
+    /// Resolves and caches all paged-inference kernels with explicit SM80+ Tensor Core FA2
+    /// prefill gating (`enable_sm80_fa2` must be `true` only on SM80+ CUDA GPUs).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] if any required kernel is missing or fails pipeline compilation.
+    pub fn from_library_for_device(lib: &B::Library, enable_sm80_fa2: bool) -> Result<Self> {
         Ok(Self {
             paged_kv_scatter_bf16: lib.kernel("paged_kv_scatter_bf16")?,
             paged_kv_scatter_fp8: lib.kernel("paged_kv_scatter_fp8")?,
+            paged_qkv_norm_rope_scatter_bf16: lib.kernel("paged_qkv_norm_rope_scatter_bf16").ok(),
             paged_gqa_decode_bf16: lib.kernel("paged_gqa_decode_bf16")?,
             paged_gqa_decode_splitkv_pass1_bf16: lib
                 .kernel("paged_gqa_decode_splitkv_pass1_bf16")
@@ -222,6 +294,12 @@ impl<B: Backend> SharedPagedInferOps<B> {
             paged_gqa_decode_splitkv_reduce_bf16: lib
                 .kernel("paged_gqa_decode_splitkv_reduce_bf16")
                 .ok(),
+            paged_gqa_prefill_fa2_d64_bf16: enable_sm80_fa2
+                .then(|| lib.kernel("paged_gqa_prefill_fa2_d64_bf16").ok())
+                .flatten(),
+            paged_gqa_prefill_fa2_d128_bf16: enable_sm80_fa2
+                .then(|| lib.kernel("paged_gqa_prefill_fa2_d128_bf16").ok())
+                .flatten(),
             paged_gqa_decode_fp8: lib.kernel("paged_gqa_decode_fp8")?,
             gather_rows_bf16: lib.kernel("paged_gather_rows_bf16")?,
             argmax_stage1_bf16: lib.kernel("paged_argmax_rows_stage1_bf16")?,
@@ -236,6 +314,20 @@ impl<B: Backend> SharedPagedInferOps<B> {
     pub const fn has_splitkv_bf16(&self) -> bool {
         self.paged_gqa_decode_splitkv_pass1_bf16.is_some()
             && self.paged_gqa_decode_splitkv_reduce_bf16.is_some()
+    }
+
+    /// Returns whether the fused Q/K RMSNorm + RoPE + paged BF16 KV scatter kernel is available.
+    #[must_use]
+    pub const fn has_fused_qkv_norm_rope_scatter_bf16(&self) -> bool {
+        self.paged_qkv_norm_rope_scatter_bf16.is_some()
+    }
+
+    /// Returns whether SM80+ Tensor Core paged FA2 prefill kernels (`head_dim <= 128`) are
+    /// available on this device.
+    #[must_use]
+    pub const fn has_prefill_fa2_bf16(&self) -> bool {
+        self.paged_gqa_prefill_fa2_d64_bf16.is_some()
+            && self.paged_gqa_prefill_fa2_d128_bf16.is_some()
     }
 
     /// Scatters BF16 K/V rows `[num_tokens, n_kv_heads, head_dim]` into block-paged layer pools
@@ -325,6 +417,159 @@ impl<B: Backend> SharedPagedInferOps<B> {
         enc.dispatch_threadgroups(
             (params.n_kv_heads as usize, params.num_tokens as usize, 1),
             (32, 1, 1),
+        )
+    }
+
+    /// Fused optional per-head Q/K RMSNorm + RoPE + BF16 paged KV scatter in a single warp-level
+    /// launch (`clade:RES-312` Wave 3A).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid head geometry or if the fused kernel is
+    /// unavailable on this backend.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paged_qkv_norm_rope_scatter_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        q_raw: B::View<'_>,
+        k_raw: B::View<'_>,
+        v_src: B::View<'_>,
+        q_norm_w: B::View<'_>,
+        k_norm_w: B::View<'_>,
+        pos_ids: B::View<'_>,
+        cos_tbl: B::View<'_>,
+        sin_tbl: B::View<'_>,
+        slot_mapping: B::View<'_>,
+        q_rot_out: B::View<'_>,
+        k_rot_out: B::View<'_>,
+        k_pool: B::View<'_>,
+        v_pool: B::View<'_>,
+        params: PagedQkvNormRopeScatterParams,
+    ) -> Result<()> {
+        if params.num_tokens == 0 || (params.n_heads == 0 && params.n_kv_heads == 0) {
+            return Ok(());
+        }
+        if params.block_size == 0
+            || params.head_dim == 0
+            || !params.head_dim.is_multiple_of(2)
+            || (params.head_dim as usize) > PAGED_INFER_MAX_HEAD_DIM
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: "paged_qkv_norm_rope_scatter_bf16",
+                reason: format!(
+                    "invalid block_size={} or head_dim={} (must be even in \
+                     2..={PAGED_INFER_MAX_HEAD_DIM})",
+                    params.block_size, params.head_dim
+                ),
+            });
+        }
+        let Some(kernel) = self.paged_qkv_norm_rope_scatter_bf16.as_ref() else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "paged_qkv_norm_rope_scatter_bf16",
+                reason: "fused QKV norm+RoPE+scatter kernel is not available on this backend"
+                    .to_owned(),
+            });
+        };
+        let total_heads = (params.n_heads as usize).saturating_add(params.n_kv_heads as usize);
+        enc.set_kernel(kernel)?;
+        enc.set_buffer(0, q_raw)?;
+        enc.set_buffer(1, k_raw)?;
+        enc.set_buffer(2, v_src)?;
+        enc.set_buffer(3, q_norm_w)?;
+        enc.set_buffer(4, k_norm_w)?;
+        enc.set_buffer(5, pos_ids)?;
+        enc.set_buffer(6, cos_tbl)?;
+        enc.set_buffer(7, sin_tbl)?;
+        enc.set_buffer(8, slot_mapping)?;
+        enc.set_buffer(9, q_rot_out)?;
+        enc.set_buffer(10, k_rot_out)?;
+        enc.set_buffer(11, k_pool)?;
+        enc.set_buffer(12, v_pool)?;
+        enc.set_bytes(13, &params)?;
+        enc.dispatch_threadgroups((total_heads, params.num_tokens as usize, 1), (32, 1, 1))
+    }
+
+    /// Runs SM80+ BF16 Tensor Core Paged GQA Prefill FA2 over block-paged KV pools for a single
+    /// contiguous sequence span `[q_offset .. q_offset + q_len)` attending causally to
+    /// `0 .. kv_len` (`clade:RES-312` Wave 3A).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid head geometry, `kv_len < q_len`, or if
+    /// SM80+ Tensor Core paged prefill FA2 is unavailable on this device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paged_gqa_prefill_fa2_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        q: B::View<'_>,
+        k_pool: B::View<'_>,
+        v_pool: B::View<'_>,
+        block_tables: B::View<'_>,
+        out: B::View<'_>,
+        params: PagedGqaPrefillParams,
+    ) -> Result<()> {
+        if params.q_len == 0 || params.n_heads == 0 {
+            return Ok(());
+        }
+        if params.n_kv_heads == 0 || !params.n_heads.is_multiple_of(params.n_kv_heads) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "paged_gqa_prefill_fa2_bf16",
+                reason: format!(
+                    "n_heads ({}) must be divisible by n_kv_heads ({})",
+                    params.n_heads, params.n_kv_heads
+                ),
+            });
+        }
+        if params.head_dim == 0 || params.head_dim > 128 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "paged_gqa_prefill_fa2_bf16",
+                reason: format!("head_dim ({}) must be in 1..=128", params.head_dim),
+            });
+        }
+        if params.kv_len < params.q_len || params.block_size == 0 || params.max_blocks_per_seq == 0
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: "paged_gqa_prefill_fa2_bf16",
+                reason: format!(
+                    "invalid kv_len={} < q_len={} or block_size={} or max_blocks_per_seq={}",
+                    params.kv_len, params.q_len, params.block_size, params.max_blocks_per_seq
+                ),
+            });
+        }
+        let kernel = if params.head_dim <= 64 {
+            self.paged_gqa_prefill_fa2_d64_bf16.as_ref()
+        } else {
+            self.paged_gqa_prefill_fa2_d128_bf16.as_ref()
+        };
+        let Some(kernel) = kernel else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "paged_gqa_prefill_fa2_bf16",
+                reason: "SM80+ paged FA2 prefill kernel is not available on this device".to_owned(),
+            });
+        };
+        let gqa = (params.n_heads / params.n_kv_heads) as usize;
+        let heads_per_cta = if gqa.is_multiple_of(4) {
+            4
+        } else if gqa.is_multiple_of(2) {
+            2
+        } else {
+            1
+        };
+        let q_toks_per_cta = 64 / heads_per_cta;
+        enc.set_kernel(kernel)?;
+        enc.set_buffer(0, q)?;
+        enc.set_buffer(1, k_pool)?;
+        enc.set_buffer(2, v_pool)?;
+        enc.set_buffer(3, block_tables)?;
+        enc.set_buffer(4, out)?;
+        enc.set_bytes(5, &params)?;
+        enc.dispatch_threadgroups(
+            (
+                (params.n_heads as usize) / heads_per_cta,
+                (params.q_len as usize).div_ceil(q_toks_per_cta),
+                1,
+            ),
+            (128, 1, 1),
         )
     }
 
@@ -723,7 +968,7 @@ impl PagedInferBackend for tensa_metal::MetalContext {
 impl PagedInferBackend for tensa_cuda::CudaContext {
     fn load_paged_infer_ops(self: &Arc<Self>) -> Result<SharedPagedInferOps<Self>> {
         let lib = crate::cuda::SharedOpsLibrary::load(Arc::clone(self))?;
-        SharedPagedInferOps::from_library(lib.library())
+        SharedPagedInferOps::from_library_for_device(lib.library(), self.caps().has_matrix_units)
     }
 }
 
@@ -747,6 +992,28 @@ mod tests {
         assert_eq!(offset_of!(PagedGqaDecodeParams, max_blocks_per_seq), 16);
         assert_eq!(offset_of!(PagedGqaDecodeParams, block_size), 20);
         assert_eq!(offset_of!(PagedGqaDecodeParams, scale), 24);
+
+        assert_eq!(offset_of!(PagedGqaPrefillParams, q_offset), 0);
+        assert_eq!(offset_of!(PagedGqaPrefillParams, q_len), 4);
+        assert_eq!(offset_of!(PagedGqaPrefillParams, kv_len), 8);
+        assert_eq!(offset_of!(PagedGqaPrefillParams, n_heads), 12);
+        assert_eq!(offset_of!(PagedGqaPrefillParams, n_kv_heads), 16);
+        assert_eq!(offset_of!(PagedGqaPrefillParams, head_dim), 20);
+        assert_eq!(offset_of!(PagedGqaPrefillParams, seq_idx), 24);
+        assert_eq!(offset_of!(PagedGqaPrefillParams, max_blocks_per_seq), 28);
+        assert_eq!(offset_of!(PagedGqaPrefillParams, block_size), 32);
+        assert_eq!(offset_of!(PagedGqaPrefillParams, scale), 36);
+
+        assert_eq!(offset_of!(PagedQkvNormRopeScatterParams, num_tokens), 0);
+        assert_eq!(offset_of!(PagedQkvNormRopeScatterParams, n_heads), 4);
+        assert_eq!(offset_of!(PagedQkvNormRopeScatterParams, n_kv_heads), 8);
+        assert_eq!(offset_of!(PagedQkvNormRopeScatterParams, head_dim), 12);
+        assert_eq!(offset_of!(PagedQkvNormRopeScatterParams, block_size), 16);
+        assert_eq!(offset_of!(PagedQkvNormRopeScatterParams, has_q_norm), 20);
+        assert_eq!(offset_of!(PagedQkvNormRopeScatterParams, has_k_norm), 24);
+        assert_eq!(offset_of!(PagedQkvNormRopeScatterParams, write_k_rot), 28);
+        assert_eq!(offset_of!(PagedQkvNormRopeScatterParams, eps), 32);
+        assert_eq!(offset_of!(PagedQkvNormRopeScatterParams, _pad), 36);
 
         assert_eq!(offset_of!(GatherRowsParams, out_rows), 0);
         assert_eq!(offset_of!(GatherRowsParams, cols), 4);

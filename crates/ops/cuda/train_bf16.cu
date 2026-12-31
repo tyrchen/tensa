@@ -4854,10 +4854,12 @@ TENSA_KERNEL_BOUNDS(32, 8) sdpa_fwd_causal_bf16(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 static __device__ __forceinline__ float train_fa2_exp2f(float x) {
-#if defined(TENSA_FA4_FAST_EXP2) || __CUDA_ARCH__ >= 1000
-    // FlashAttention-4 Blackwell SM100/SM120 software-emulated exp2 on FMA ALU pipes (`clade:DES-561`
-    // §2): endpoint-matched degree-3 minimax polynomial on [0, 1) with exact p(0)=1.0, p(1)=2.0,
-    // <1.1e-4 max relative error across [-126, 127].
+#if defined(TENSA_FA4_FAST_EXP2) || (__CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200)
+    // FlashAttention-4 Blackwell datacenter SM100 (B200/GB200 UMMA) software-emulated exp2 on FMA
+    // ALU pipes (`clade:DES-561` §2): endpoint-matched degree-3 minimax polynomial on [0, 1) with
+    // exact p(0)=1.0, p(1)=2.0, <1.1e-4 max relative error across [-126, 127].
+    // SM120 (RTX PRO 6000 / 50-series) uses standard warp-level `mma.m16n8k16` where the 1-cycle
+    // hardware SFU `ex2.approx.ftz.f32` outperforms the 3-branch FMA polynomial (`clade:RES-312`).
     if (isnan(x)) {
         return x;
     }

@@ -17,6 +17,10 @@
 #![forbid(unsafe_code)]
 
 use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
+pub use tensa_ops::speculative::{
+    NgramSpecDrafter, SpeculativeDecoderConfig, SpeculativeError, SpeculativeRng,
+    SpeculativeSamplingMode, SpeculativeStats, SpeculativeVerifyOutcome,
+};
 
 use crate::{
     cache::{NemotronCache, SsmStateBuffer},
@@ -26,6 +30,9 @@ use crate::{
     model_scratch::MAX_SPEC_VERIFY_TOKENS,
     sampler::TokenSampler,
 };
+
+/// Backwards-compatible alias for the shared [`SpeculativeVerifyOutcome`].
+pub type SpecVerifyOutcome = SpeculativeVerifyOutcome;
 
 /// Maximum intermediate speculative state slots (`MAX_SPEC_VERIFY_TOKENS - 1 = 3`).
 pub const SPEC_STAGE_SLOTS: usize = MAX_SPEC_VERIFY_TOKENS - 1;
@@ -99,121 +106,9 @@ impl<B: Backend> SpeculativeMambaStage<B> {
     }
 }
 
-/// Telemetry counters for speculative decoding within one generation turn.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SpeculativeStats {
-    /// Total speculative verification passes executed.
-    pub verify_steps: usize,
-    /// Total draft tokens proposed across all verification passes.
-    pub drafted_tokens: usize,
-    /// Total draft tokens accepted without rejection.
-    pub accepted_tokens: usize,
-}
-
-/// Zero-extra-weight history/prompt-lookup N-gram drafter with adaptive cooldown.
-#[derive(Debug, Clone)]
-pub struct NgramSpecDrafter {
-    min_ngram: usize,
-    max_ngram: usize,
-    max_draft: usize,
-    cooldown: usize,
-    consecutive_misses: usize,
-    stats: SpeculativeStats,
-}
-
-impl Default for NgramSpecDrafter {
-    fn default() -> Self {
-        Self::new(3, 5, SPEC_STAGE_SLOTS)
-    }
-}
-
-impl NgramSpecDrafter {
-    /// Creates a new N-gram drafter matching suffix lengths in `min_ngram..=max_ngram` and
-    /// proposing up to `max_draft` (`<= SPEC_STAGE_SLOTS`) continuation tokens.
-    #[must_use]
-    pub fn new(min_ngram: usize, max_ngram: usize, max_draft: usize) -> Self {
-        Self {
-            min_ngram: min_ngram.max(2),
-            max_ngram: max_ngram.max(min_ngram.max(2)),
-            max_draft: max_draft.clamp(1, SPEC_STAGE_SLOTS),
-            cooldown: 0,
-            consecutive_misses: 0,
-            stats: SpeculativeStats::default(),
-        }
-    }
-
-    /// Proposes up to `limit.min(self.max_draft)` draft continuation tokens by finding the most
-    /// recent longest matching N-gram in `history` (prompt + generated tokens).
-    #[must_use]
-    pub fn propose(&mut self, history: &[u32], limit: usize) -> Vec<u32> {
-        let cap = limit.min(self.max_draft);
-        if cap == 0 || history.len() < self.min_ngram + 1 {
-            return Vec::new();
-        }
-        if self.cooldown > 0 {
-            self.cooldown -= 1;
-            return Vec::new();
-        }
-        let max_n = self.max_ngram.min(history.len() - 1);
-        for n in (self.min_ngram..=max_n).rev() {
-            let suffix = &history[history.len() - n..];
-            // Search backward from the most recent valid match position (bounded window of 8192
-            // tokens keeps lookup < 5 us even on 32K contexts).
-            let last_start = history.len() - n - 1;
-            let first_start = last_start.saturating_sub(8192);
-            let mut pos = last_start;
-            loop {
-                if &history[pos..pos + n] == suffix {
-                    let cont_start = pos + n;
-                    let avail = (history.len() - cont_start).min(cap);
-                    if avail > 0 {
-                        return history[cont_start..cont_start + avail].to_vec();
-                    }
-                }
-                if pos == first_start {
-                    break;
-                }
-                pos -= 1;
-            }
-        }
-        Vec::new()
-    }
-
-    /// Updates adaptive cooldown & telemetry after one verification step.
-    pub fn record_outcome(&mut self, drafted: usize, accepted: usize) {
-        self.stats.verify_steps += 1;
-        self.stats.drafted_tokens += drafted;
-        self.stats.accepted_tokens += accepted;
-        if accepted == 0 {
-            self.consecutive_misses += 1;
-            if self.consecutive_misses >= 2 {
-                self.cooldown = (self.consecutive_misses * 2).min(8);
-            }
-        } else {
-            self.consecutive_misses = 0;
-            self.cooldown = 0;
-        }
-    }
-
-    /// Cumulative speculative telemetry for this turn.
-    #[must_use]
-    pub const fn stats(&self) -> SpeculativeStats {
-        self.stats
-    }
-}
-
-/// Outcome of one speculative verification step over `[cur_tok, d_0, ..., d_{K-1}]`.
-#[derive(Debug, Clone)]
-pub struct SpecVerifyOutcome {
-    /// Accepted draft tokens (`0..=K`) followed by the final bonus or correction token
-    /// (`len == accepted_drafts + 1`).
-    pub emitted_tokens: Vec<u32>,
-    /// Number of draft tokens accepted (`0..=K`).
-    pub accepted_drafts: usize,
-}
-
 /// Exact lossless verification of deterministic draft tokens `[d_0, ..., d_{K-1}]` against
-/// per-position top-K candidate tables `(row_ids[0..K+1], row_vals[0..K+1])`.
+/// per-position top-K candidate tables `(row_ids[0..K+1], row_vals[0..K+1])`, delegating to
+/// [`tensa_ops::verify_draft_tokens_with_provider`].
 ///
 /// - When `pure_greedy`: exact argmax equality check (`ids[0] == d_i`).
 /// - Otherwise: exact Leviathan rejection sampling for point-mass draft `q(d_i) = 1`: accept `d_i`
@@ -230,90 +125,20 @@ pub fn verify_drafts_lossless(
     pure_greedy: bool,
     sampler: &mut TokenSampler,
 ) -> Result<SpecVerifyOutcome> {
-    let num_drafts = drafts.len();
-    let mut emitted = Vec::with_capacity(num_drafts + 1);
-    let mut accepted = 0usize;
-
-    for (i, &draft_tok) in drafts.iter().enumerate() {
-        let ids = &row_ids[i * k_eff..(i + 1) * k_eff];
-        let vals = &row_vals[i * k_eff..(i + 1) * k_eff];
-        if pure_greedy {
-            if !vals[0].is_finite() {
-                return Err(NemotronError::Numerical(
-                    "non-finite logit during greedy speculative verify".to_owned(),
-                ));
-            }
-            let target_tok = ids[0];
-            if target_tok == draft_tok {
-                emitted.push(draft_tok);
-                accepted += 1;
-            } else {
-                emitted.push(target_tok);
-                return Ok(SpecVerifyOutcome {
-                    emitted_tokens: emitted,
-                    accepted_drafts: accepted,
-                });
-            }
-        } else {
-            let probs = sampler.topk_distribution(ids, vals)?;
-            let p_draft = probs
-                .iter()
-                .find_map(|&(id, p)| (id == draft_tok).then_some(p))
-                .unwrap_or(0.0);
-            let u = sampler.next_uniform_f32();
-            if u < p_draft {
-                emitted.push(draft_tok);
-                accepted += 1;
-            } else {
-                // Sample from exact residual distribution excluding `draft_tok`.
-                let residual_mass = (1.0 - p_draft).max(0.0);
-                let chosen = if residual_mass > 1e-7 {
-                    let mut residual: Vec<(u32, f32)> = probs
-                        .into_iter()
-                        .filter(|&(id, _)| id != draft_tok)
-                        .map(|(id, p)| (id, p / residual_mass))
-                        .collect();
-                    if residual.is_empty() {
-                        ids[0]
-                    } else {
-                        let sum: f32 = residual.iter().map(|&(_, p)| p).sum();
-                        if sum > 0.0 {
-                            for (_, p) in &mut residual {
-                                *p /= sum;
-                            }
-                        }
-                        sampler.sample_from_probs(&residual)
-                    }
-                } else {
-                    draft_tok
-                };
-                emitted.push(chosen);
-                return Ok(SpecVerifyOutcome {
-                    emitted_tokens: emitted,
-                    accepted_drafts: accepted,
-                });
-            }
-        }
-    }
-
-    // All `num_drafts` accepted -> sample bonus token from row `num_drafts`.
-    let b_ids = &row_ids[num_drafts * k_eff..(num_drafts + 1) * k_eff];
-    let b_vals = &row_vals[num_drafts * k_eff..(num_drafts + 1) * k_eff];
-    let bonus = if pure_greedy {
-        if !b_vals[0].is_finite() {
-            return Err(NemotronError::Numerical(
-                "non-finite bonus logit during greedy speculative verify".to_owned(),
-            ));
-        }
-        b_ids[0]
-    } else {
-        sampler.sample_gpu_topk(b_ids, b_vals)?
-    };
-    emitted.push(bonus);
-    Ok(SpecVerifyOutcome {
-        emitted_tokens: emitted,
-        accepted_drafts: accepted,
-    })
+    let sampler_cell = std::cell::RefCell::new(sampler);
+    tensa_ops::verify_draft_tokens_with_provider(
+        drafts,
+        row_ids,
+        row_vals,
+        k_eff,
+        pure_greedy,
+        |_row, ids, vals| sampler_cell.borrow().topk_distribution(ids, vals),
+        || sampler_cell.borrow_mut().next_uniform_f32(),
+        |err| match err {
+            SpeculativeError::NonFiniteLogit { .. } => NemotronError::Numerical(err.to_string()),
+            _ => NemotronError::InvalidArgument(err.to_string()),
+        },
+    )
 }
 
 impl<B: Backend> NemotronEngine<B> {

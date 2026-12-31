@@ -51,7 +51,9 @@ pub use prefix_cache::{
 pub use sampler::{SamplingParams, TokenSampler};
 pub use session::{NemotronSessionId, SessionState};
 pub use speculative::{
-    NgramSpecDrafter, SPEC_STAGE_SLOTS, SpecVerifyOutcome, SpeculativeMambaStage, SpeculativeStats,
+    NgramSpecDrafter, SPEC_STAGE_SLOTS, SpecVerifyOutcome, SpeculativeDecoderConfig,
+    SpeculativeMambaStage, SpeculativeRng, SpeculativeSamplingMode, SpeculativeStats,
+    SpeculativeVerifyOutcome,
 };
 pub use template::{
     ChatMessage, ChatRole, NemotronChatTemplate, TemplateRenderOptions, ToolCallRecord,

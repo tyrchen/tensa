@@ -275,19 +275,57 @@ impl StreamWeights {
         let sc_mlp = m.slot_slice(4, frames, hidden)?;
         let ga_mlp = m.slot_slice(5, frames, hidden)?;
 
-        self.proj
-            .forward(gpu, batch, attn_out, scratch_proj, tokens)?;
-        gpu.gate_residual_strided_bf16(
+        #[cfg(feature = "cuda")]
+        let fused_proj = gpu.try_linear_gate_residual_int8_w8a8_cuda(
             batch,
+            attn_out,
+            &self.proj,
             res_in,
-            scratch_proj,
             ga_msa,
             scratch_mid,
             tokens,
-            hidden,
             tpf,
             mod_stride,
         )?;
+        #[cfg(not(feature = "cuda"))]
+        let fused_proj = false;
+        if !fused_proj {
+            self.proj
+                .forward(gpu, batch, attn_out, scratch_proj, tokens)?;
+            gpu.gate_residual_strided_bf16(
+                batch,
+                res_in,
+                scratch_proj,
+                ga_msa,
+                scratch_mid,
+                tokens,
+                hidden,
+                tpf,
+                mod_stride,
+            )?;
+        }
+
+        #[cfg(feature = "cuda")]
+        let fused_mlp = gpu.try_adaln_mlp_fused_gate_residual_int8_cuda(
+            batch,
+            scratch_mid,
+            sh_mlp,
+            sc_mlp,
+            ga_mlp,
+            &self.fc1,
+            &self.fc2,
+            out,
+            tokens,
+            tpf,
+            1e-6,
+            mod_stride,
+        )?;
+        #[cfg(not(feature = "cuda"))]
+        let fused_mlp = false;
+        if fused_mlp {
+            return Ok(());
+        }
+
         #[cfg(feature = "cuda")]
         let fused_fc1 = gpu.try_adaln_linear_int8_w8a8_cuda(
             batch,
@@ -397,6 +435,9 @@ impl GpuDoubleBlock {
 
     /// Encodes one read-only denoising block (`DenoisePass`) directly into `batch` using `s`
     /// with zero buffer allocations and zero inter-layer CPU-GPU syncs.
+    ///
+    /// Historical KV chunks in `history` are already 3D-RoPE rotated at their compact frame
+    /// offsets (`clade:DES-592` §4.1), so only the active window's Q and K require RoPE.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_denoise(
         &self,
@@ -413,8 +454,8 @@ impl GpuDoubleBlock {
         img_frames: usize,
         txt_tokens: usize,
         q_rope: &RopeGpuBufs,
-        k_rope: &RopeGpuBufs,
         history: &[&GpuKvChunk],
+        sage_sparge_topk: Option<f32>,
     ) -> Result<()> {
         let h = self.hidden_size;
         let tpf = img_tokens
@@ -460,46 +501,65 @@ impl GpuDoubleBlock {
         let txt_k_dst = BufferSlice::whole(&s.k_all).subslice(total_img_kv * h * 2, txt_bytes)?;
         let txt_v_dst = BufferSlice::whole(&s.v_all).subslice(total_img_kv * h * 2, txt_bytes)?;
         self.encode_qkv(
-            gpu, batch, &self.img, img_in, &s.im, img_frames, img_normed, img_qkv, iq, img_k_dst,
-            img_v_dst, img_tokens, tpf,
+            gpu,
+            batch,
+            &self.img,
+            img_in,
+            &s.im,
+            img_frames,
+            img_normed,
+            img_qkv,
+            iq,
+            img_k_dst,
+            img_v_dst,
+            img_tokens,
+            tpf,
+            Some((q_rope, true, true)),
         )?;
         self.encode_qkv(
             gpu, batch, &self.txt, txt_in, &s.tm, 1, txt_normed, txt_qkv, tq, txt_k_dst, txt_v_dst,
-            txt_tokens, txt_tokens,
+            txt_tokens, txt_tokens, None,
         )?;
 
-        gpu.rope_3d_bf16(
-            batch,
-            iq,
-            BufferSlice::whole(&q_rope.cos),
-            BufferSlice::whole(&q_rope.sin),
-            iq,
-            img_tokens,
-            self.heads_num,
-            self.head_dim,
-        )?;
-        gpu.rope_3d_bf16(
-            batch,
-            BufferSlice::whole(&s.k_all).subslice(0, total_img_kv * h * 2)?,
-            BufferSlice::whole(&k_rope.cos),
-            BufferSlice::whole(&k_rope.sin),
-            BufferSlice::whole(&s.k_all).subslice(0, total_img_kv * h * 2)?,
-            total_img_kv,
-            self.heads_num,
-            self.head_dim,
-        )?;
-
-        gpu.sdpa_bf16(
-            batch,
-            iq,
-            k_all,
-            v_all,
-            img_attn_out,
-            img_tokens,
-            total_kv,
-            self.heads_num,
-            self.head_dim,
-        )?;
+        #[cfg(feature = "cuda")]
+        let used_sage_sparge = if let Some(topk) = sage_sparge_topk {
+            gpu.try_sdpa_sage_sparge_d128_cuda(
+                batch,
+                iq,
+                k_all,
+                v_all,
+                img_attn_out,
+                img_tokens,
+                total_kv,
+                total_img_kv,
+                past_tokens,
+                tpf,
+                self.heads_num,
+                self.head_dim,
+                topk,
+            )?
+        } else {
+            false
+        };
+        #[cfg(not(feature = "cuda"))]
+        let used_sage_sparge = {
+            let _ = sage_sparge_topk;
+            false
+        };
+        if !used_sage_sparge {
+            gpu.sdpa_bf16(
+                batch,
+                iq,
+                k_all,
+                v_all,
+                img_attn_out,
+                img_tokens,
+                total_kv,
+                self.heads_num,
+                self.head_dim,
+            )?;
+        }
+        // Text-stream queries always attend densely (`DenseReason::TextQuery`).
         let txt_kv_off = past_tokens * h * 2;
         let txt_kv_len = img_tokens + txt_tokens;
         gpu.sdpa_bf16(
@@ -551,6 +611,9 @@ impl GpuDoubleBlock {
     }
 
     /// Encodes `t = 0` image-only clean-chunk KV pass (`EncodeCleanPass`) into `batch`.
+    ///
+    /// Stores `key_out` already 3D-RoPE rotated at its compact frame offset (`q_rope`) so
+    /// subsequent denoising steps never redundantly re-rotate cached history (`clade:DES-592`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_clean(
         &self,
@@ -563,7 +626,6 @@ impl GpuDoubleBlock {
         img_tokens: usize,
         img_frames: usize,
         q_rope: &RopeGpuBufs,
-        k_rope: &RopeGpuBufs,
         history: &[&GpuKvChunk],
         is_last_layer: bool,
     ) -> Result<GpuKvChunk> {
@@ -596,6 +658,7 @@ impl GpuDoubleBlock {
             BufferSlice::whole(&val_out),
             img_tokens,
             tpf,
+            Some((q_rope, !is_last_layer, true)),
         )?;
 
         if !is_last_layer {
@@ -618,26 +681,6 @@ impl GpuDoubleBlock {
                 &s.v_all,
                 cursor,
                 img_tokens * h,
-            )?;
-            gpu.rope_3d_bf16(
-                batch,
-                iq,
-                BufferSlice::whole(&q_rope.cos),
-                BufferSlice::whole(&q_rope.sin),
-                iq,
-                img_tokens,
-                self.heads_num,
-                self.head_dim,
-            )?;
-            gpu.rope_3d_bf16(
-                batch,
-                k_all,
-                BufferSlice::whole(&k_rope.cos),
-                BufferSlice::whole(&k_rope.sin),
-                k_all,
-                total_kv,
-                self.heads_num,
-                self.head_dim,
             )?;
             gpu.sdpa_bf16(
                 batch,
@@ -731,6 +774,7 @@ impl GpuDoubleBlock {
             iv,
             total_tokens,
             tpf,
+            Some((full_rope, !is_last_layer, true)),
         )?;
 
         let mut cursor = 0usize;
@@ -758,27 +802,6 @@ impl GpuDoubleBlock {
         let proj = BufferSlice::whole(&s.img_proj).subslice(0, img_bytes)?;
         let mid = BufferSlice::whole(&s.img_mid).subslice(0, img_bytes)?;
         let mlp = BufferSlice::whole(&s.img_mlp).subslice(0, total_tokens * self.mlp_hidden * 2)?;
-
-        gpu.rope_3d_bf16(
-            batch,
-            iq,
-            BufferSlice::whole(&full_rope.cos),
-            BufferSlice::whole(&full_rope.sin),
-            iq,
-            total_tokens,
-            self.heads_num,
-            self.head_dim,
-        )?;
-        gpu.rope_3d_bf16(
-            batch,
-            ik,
-            BufferSlice::whole(&full_rope.cos),
-            BufferSlice::whole(&full_rope.sin),
-            ik,
-            total_tokens,
-            self.heads_num,
-            self.head_dim,
-        )?;
 
         let mut tok_start = 0usize;
         for &f in chunk_frame_counts {
@@ -833,10 +856,43 @@ impl GpuDoubleBlock {
         v: BufferSlice<'_>,
         tokens: usize,
         tpf: usize,
+        rope: Option<(&RopeGpuBufs, bool, bool)>,
     ) -> Result<()> {
         let h = self.hidden_size;
         let sh_msa = m.slot_slice(0, frames, h)?;
         let sc_msa = m.slot_slice(1, frames, h)?;
+        #[cfg(feature = "cuda")]
+        let fused_qkv_all = gpu.try_adaln_qkv_split_qknorm_rope_int8_cuda(
+            batch,
+            x,
+            sh_msa,
+            sc_msa,
+            &sw.qkv,
+            BufferSlice::whole(&sw.q_norm),
+            BufferSlice::whole(&sw.k_norm),
+            rope.map(|(r, aq, ak)| {
+                (
+                    BufferSlice::whole(&r.cos),
+                    BufferSlice::whole(&r.sin),
+                    aq,
+                    ak,
+                )
+            }),
+            q,
+            k,
+            v,
+            tokens,
+            self.heads_num,
+            self.head_dim,
+            tpf,
+            1e-6,
+            6 * h,
+        )?;
+        #[cfg(not(feature = "cuda"))]
+        let fused_qkv_all = false;
+        if fused_qkv_all {
+            return Ok(());
+        }
         #[cfg(feature = "cuda")]
         let fused_qkv = gpu.try_adaln_linear_int8_w8a8_cuda(
             batch,
@@ -880,7 +936,34 @@ impl GpuDoubleBlock {
             self.heads_num,
             self.head_dim,
             1e-6,
-        )
+        )?;
+        if let Some((r, apply_q, apply_k)) = rope {
+            if apply_q {
+                gpu.rope_3d_bf16(
+                    batch,
+                    q,
+                    BufferSlice::whole(&r.cos),
+                    BufferSlice::whole(&r.sin),
+                    q,
+                    tokens,
+                    self.heads_num,
+                    self.head_dim,
+                )?;
+            }
+            if apply_k {
+                gpu.rope_3d_bf16(
+                    batch,
+                    k,
+                    BufferSlice::whole(&r.cos),
+                    BufferSlice::whole(&r.sin),
+                    k,
+                    tokens,
+                    self.heads_num,
+                    self.head_dim,
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 

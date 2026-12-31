@@ -457,7 +457,11 @@ mod tests {
         assert!(cfg.resolve_alias("local").is_some());
         assert_eq!(cfg.resolve_alias("fast"), cfg.resolve_alias("local"));
         let daemon = model.settings(RegistrationMode::Serve)?;
-        assert_eq!(daemon.aliases, ServerConfig::default().aliases);
+        let mut expected_daemon_aliases = ServerConfig::default().aliases;
+        if let Some(default_alias) = expected_daemon_aliases.get("qwen4-35b-a3b").cloned() {
+            expected_daemon_aliases.insert("local".to_owned(), default_alias);
+        }
+        assert_eq!(daemon.aliases, expected_daemon_aliases);
         assert!(matches!(
             model.max_concurrency(0).check(),
             Err(HostError::InvalidConfiguration(_))

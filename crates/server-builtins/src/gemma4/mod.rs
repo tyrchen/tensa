@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod actor;
+mod actor_helpers;
 pub mod protocol;
 
 use std::{
@@ -218,6 +219,10 @@ impl Gemma4Config {
 pub struct Gemma4Metrics {
     pub(crate) counters: Arc<ChatCounters>,
     last_active_gpu_bytes: AtomicU64,
+    prefix_cache_hits: AtomicU64,
+    prefix_cache_hit_tokens: AtomicU64,
+    speculative_draft_tokens: AtomicU64,
+    speculative_accepted_tokens: AtomicU64,
 }
 
 impl Gemma4Metrics {
@@ -259,6 +264,51 @@ impl Gemma4Metrics {
         );
     }
 
+    /// Records a prefix cache hit skipping `hit_tokens` prefill tokens.
+    pub fn record_prefix_cache_hit(&self, hit_tokens: usize) {
+        if hit_tokens > 0 {
+            self.prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
+            self.prefix_cache_hit_tokens
+                .fetch_add(hit_tokens as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Records speculative verification draft/accept counts.
+    pub fn record_speculative(&self, drafted: usize, accepted: usize) {
+        self.speculative_draft_tokens
+            .fetch_add(drafted as u64, Ordering::Relaxed);
+        self.speculative_accepted_tokens
+            .fetch_add(accepted.min(drafted) as u64, Ordering::Relaxed);
+    }
+
+    /// Cumulative prefix cache hits recorded across pool + snapshot cache.
+    #[must_use]
+    pub fn prefix_cache_hits(&self) -> u64 {
+        self.prefix_cache_hits
+            .load(Ordering::Relaxed)
+            .max(self.counters.snapshot().prefix_cache_hits_total)
+    }
+
+    /// Cumulative prompt tokens skipped via prefix cache hits.
+    #[must_use]
+    pub fn prefix_cache_hit_tokens(&self) -> u64 {
+        self.prefix_cache_hit_tokens
+            .load(Ordering::Relaxed)
+            .max(self.counters.snapshot().cached_prefix_tokens_total)
+    }
+
+    /// Cumulative speculative draft tokens proposed.
+    #[must_use]
+    pub fn speculative_draft_tokens(&self) -> u64 {
+        self.speculative_draft_tokens.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative speculative draft tokens accepted.
+    #[must_use]
+    pub fn speculative_accepted_tokens(&self) -> u64 {
+        self.speculative_accepted_tokens.load(Ordering::Relaxed)
+    }
+
     /// Updates the latest resident GPU memory footprint gauge.
     pub fn set_active_gpu_bytes(&self, bytes: u64) {
         self.last_active_gpu_bytes.store(bytes, Ordering::Relaxed);
@@ -280,6 +330,18 @@ impl Gemma4Metrics {
                     .load(Ordering::Relaxed)
                     .to_string(),
             ),
+        ));
+        samples.push((
+            "prefix_cache_hit_tokens_total",
+            Counter(self.prefix_cache_hit_tokens()),
+        ));
+        samples.push((
+            "speculative_draft_tokens_total",
+            Counter(self.speculative_draft_tokens()),
+        ));
+        samples.push((
+            "speculative_accepted_tokens_total",
+            Counter(self.speculative_accepted_tokens()),
         ));
         samples
     }
@@ -845,10 +907,16 @@ mod tests {
             finish_reason: "stop".to_owned(),
             matched_stop: None,
         });
+        m.record_prefix_cache_hit(80);
+        m.record_speculative(9, 6);
         m.record_cancelled();
         m.record_failure();
         m.dec_in_flight();
 
+        assert_eq!(m.prefix_cache_hits(), 1);
+        assert_eq!(m.prefix_cache_hit_tokens(), 80);
+        assert_eq!(m.speculative_draft_tokens(), 9);
+        assert_eq!(m.speculative_accepted_tokens(), 6);
         let snapshot = m.counters.snapshot();
         assert_eq!(snapshot.ttft_micros_total, 50_000);
         assert_eq!(snapshot.decode_micros_total, 500_000);
@@ -862,6 +930,9 @@ mod tests {
         assert!(text.contains("gemma4_prompt_tokens_total 120\n"));
         assert!(text.contains("gemma4_cached_prefix_tokens_total 80\n"));
         assert!(text.contains("gemma4_prefix_cache_hits_total 1\n"));
+        assert!(text.contains("gemma4_prefix_cache_hit_tokens_total 80\n"));
+        assert!(text.contains("gemma4_speculative_draft_tokens_total 9\n"));
+        assert!(text.contains("gemma4_speculative_accepted_tokens_total 6\n"));
         assert!(text.contains("gemma4_tokens_generated_total 40\n"));
         assert!(text.contains("gemma4_decode_tok_per_sec 80.00\n"));
         assert!(text.contains("gemma4_active_gpu_bytes 4294967296\n"));

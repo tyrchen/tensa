@@ -386,7 +386,9 @@ impl GpuStreamingCausalVae3d {
             &mut max_cols,
         );
         let mid_bytes = t * h * w * self.decoder.mid_attn_1.c_dim * 2;
-        let max_attn_t = (prev_attn_frames + t).min(DEFAULT_STREAMING_EXACT_ATTENTION_FRAMES);
+        // Pre-allocate `mid_scores` for the full sliding attention window on chunk 0 (~100 MiB)
+        // so chunks 2..7 never trigger repeated pool reallocations / sync stalls (`clade:DES-592`).
+        let max_attn_t = DEFAULT_STREAMING_EXACT_ATTENTION_FRAMES.max(prev_attn_frames + t);
         let scores_bytes = (h * w) * (max_attn_t * h * w).next_multiple_of(8) * 2;
 
         for stage in &self.decoder.stages {
@@ -560,20 +562,46 @@ impl GpuStreamingCausalVae3d {
             self.read_conv_tcache(conv, state.as_deref(), keep_alive)?;
 
         #[cfg(feature = "cuda")]
-        let used_tc = self.gpu.try_vae_conv3d_tc_cuda(
-            batch,
-            x,
-            prev_cache_buf.as_deref().map(BufferSlice::whole),
-            &conv.linear,
-            residual,
-            out,
-            t,
-            h,
-            w,
-            conv.c_in,
-            conv.c_out,
-            cache_t,
-        )?;
+        let used_tc = {
+            let used_fp8 = if let Some((ref w_fp8, ref w_sc)) = conv.fp8_weights {
+                self.gpu.try_vae_conv3d_tc_fp8_cuda(
+                    batch,
+                    x,
+                    prev_cache_buf.as_deref().map(BufferSlice::whole),
+                    w_fp8,
+                    w_sc,
+                    conv.linear.bias.as_ref(),
+                    residual,
+                    out,
+                    t,
+                    h,
+                    w,
+                    conv.c_in,
+                    conv.c_out,
+                    cache_t,
+                )?
+            } else {
+                false
+            };
+            if used_fp8 {
+                true
+            } else {
+                self.gpu.try_vae_conv3d_tc_cuda(
+                    batch,
+                    x,
+                    prev_cache_buf.as_deref().map(BufferSlice::whole),
+                    &conv.linear,
+                    residual,
+                    out,
+                    t,
+                    h,
+                    w,
+                    conv.c_in,
+                    conv.c_out,
+                    cache_t,
+                )?
+            }
+        };
         #[cfg(not(feature = "cuda"))]
         let used_tc = false;
 
@@ -773,8 +801,15 @@ impl GpuStreamingCausalVae3d {
             total_t
         };
         let keep_old = new_t_k.saturating_sub(t).min(prev_t);
-        let new_k_rows = new_t_k * hw;
-        let k_pad = new_k_rows.next_multiple_of(8);
+        // Pre-pad `k_all`/`v_all` to the full sliding window capacity (`max_frames`, e.g. 32)
+        // so `try_vae_causal_attn_tensorcore_cuda` uses a single fixed cuBLASLt GEMM shape across
+        // all chunks and never triggers per-chunk heuristic autotune stalls (`clade:DES-592`).
+        let cap_t = if max_frames > 0 {
+            max_frames.max(new_t_k)
+        } else {
+            new_t_k
+        };
+        let k_pad = (cap_t * hw).next_multiple_of(8);
         let k_all = Arc::new(self.gpu.alloc_zeroed_buffer(k_pad * c * 2)?);
         let v_all = Arc::new(self.gpu.alloc_zeroed_buffer(k_pad * c * 2)?);
 

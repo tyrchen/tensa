@@ -20,7 +20,9 @@ use std::{
 };
 
 use half::bf16;
-use tensa_core::{Backend, CommandList, DeviceBuffer, DeviceView, Placement, SafetensorsRepo};
+use tensa_core::{
+    Backend, CommandList, DeviceBuffer, DeviceView, PendingWork, Placement, SafetensorsRepo,
+};
 use tensa_ops::LM_HEAD_ARGMAX_MAX_TGS;
 use tokenizers::Tokenizer;
 
@@ -982,6 +984,95 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         Ok(batch.commit_async())
     }
 
+    /// Launches an asynchronous single-token decode step at position `pos` for an explicit host
+    /// `token_id`, writing the next sampled token ID into `token_id_slots[out_slot]`.
+    ///
+    /// Designed for continuous-batching actors executing overlapped solo (`B == 1`) decode where
+    /// the prior step may have come from either a solo or batched round. Caller must ensure
+    /// `ensure_decode_capacity(kv, pos + 1)` succeeded beforehand and must call
+    /// [`Self::finish_decode_async_slot`] before mutating or reusing `kv`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Gemma4Error`] on invalid slot index, capacity overflow, or GPU encoding error.
+    pub fn decode_step_async_from_id(
+        &self,
+        kv: &KvCache<B>,
+        pos: usize,
+        token_id: u32,
+        out_slot: usize,
+        sampling: SamplingParams,
+    ) -> Result<<B::Batch as CommandList>::Pending> {
+        if out_slot >= 2 {
+            return Err(Gemma4Error::InvalidRequest(
+                "decode slot index must be 0 or 1".to_owned(),
+            ));
+        }
+        let dev = self.dev.as_ref();
+        let tc = &self.config.text;
+        let next_len = pos
+            .checked_add(1)
+            .ok_or_else(|| Gemma4Error::InvalidRequest("sequence length overflow".to_owned()))?;
+        if next_len > kv.full_capacity() {
+            return Err(Gemma4Error::InvalidRequest(
+                "KV cache capacity insufficient for async decode step".to_owned(),
+            ));
+        }
+
+        let mut sc = self
+            .scratch
+            .lock()
+            .map_err(|_| Gemma4Error::Config("backbone scratch lock poisoned".to_owned()))?;
+        if next_len > sc.rope.capacity {
+            return Err(Gemma4Error::InvalidRequest(
+                "RoPE cache capacity insufficient for async decode step".to_owned(),
+            ));
+        }
+        if sampling.temperature > 0.0 {
+            sc.readout.ensure_sampling_buffers(dev, tc.vocab_size)?;
+        }
+
+        let BackboneScratch {
+            rope,
+            chunk: ts,
+            readout,
+            ..
+        } = &mut *sc;
+
+        dev.write_device_slice(&mut readout.decode_id_buf, &[token_id])?;
+
+        let mut batch = dev.begin_concurrent_batch(true)?;
+        self.encode_single_decode_step(
+            &mut batch,
+            rope,
+            ts,
+            readout,
+            kv,
+            readout.decode_id_buf.view(),
+            readout.token_id_slots[out_slot].view(),
+            pos,
+            sampling,
+            false,
+        )?;
+        Ok(batch.commit_async())
+    }
+
+    /// Awaits an in-flight asynchronous decode step returned by
+    /// [`Self::decode_step_async_from_id`] or [`Self::decode_step_async_from_slot`] and reads
+    /// back the sampled token ID from `token_id_slots[slot]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU execution or host-readback errors.
+    pub fn finish_decode_async_slot(
+        &self,
+        pending: <B::Batch as CommandList>::Pending,
+        slot: usize,
+    ) -> Result<u32> {
+        pending.wait()?;
+        self.read_sampled_slot(slot)
+    }
+
     /// Reads the sampled token ID from `token_id_slots[slot]` after the corresponding pending
     /// GPU batch has completed.
     ///
@@ -1125,6 +1216,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
             1,
             pos,
             true,
+            None,
         )?;
 
         self.encode_readout_sample(batch, readout, out_tok_view, sampling, masked)
@@ -1275,6 +1367,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
                 1,
                 pos,
                 true,
+                None,
             )?;
 
             let logits_buf = readout
@@ -1335,6 +1428,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
             chunk_len,
             chunk_start_pos,
             compute_final_hidden,
+            None,
         )
     }
 
@@ -1343,18 +1437,19 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         clippy::cast_possible_truncation,
         clippy::cast_precision_loss
     )]
-    fn encode_ple_and_layers_inner(
+    pub(crate) fn encode_ple_and_layers_inner<'a>(
         &self,
         batch: &mut B::Batch,
         rope: &RopeCache<B>,
         ts: &mut ChunkScratch<B>,
-        readout: &ReadoutScratch<B>,
+        readout: &'a ReadoutScratch<B>,
         kv: &KvCache<B>,
         ple_ids: Option<B::View<'_>>,
         preloaded_ple_tok: bool,
         chunk_len: usize,
         chunk_start_pos: usize,
         compute_final_hidden: bool,
+        all_rows_final_norm_out: Option<B::View<'a>>,
     ) -> Result<()> {
         let tc = &self.config.text;
         let d = tc.hidden_size;
@@ -1446,13 +1541,14 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
                 )),
                 _ => None,
             };
+            let all_rows = all_rows_final_norm_out.is_some();
             let input_norm_ready = l > 0 || layer0_norm_ready;
             let next_norm = if l + 1 < first_shared {
                 Some((
                     self.weights.layers[l + 1].input_layernorm.view(),
                     ts.norm.view(),
                 ))
-            } else if chunk_len == 1 && compute_final_hidden {
+            } else if (chunk_len == 1 || all_rows) && compute_final_hidden {
                 if first_shared < num_layers {
                     Some((
                         self.weights.layers[first_shared].input_layernorm.view(),
@@ -1460,10 +1556,11 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
                     ))
                 } else {
                     final_norm_fused = true;
-                    Some((
-                        self.weights.final_norm.view(),
-                        readout.last_hidden_norm.view(),
-                    ))
+                    let dst = match all_rows_final_norm_out.as_ref() {
+                        Some(v) => B::reborrow(*v),
+                        None => readout.last_hidden_norm.view(),
+                    };
+                    Some((self.weights.final_norm.view(), dst))
                 }
             } else {
                 None
@@ -1498,10 +1595,16 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
             return Ok(());
         }
 
-        // 3. Exact last-token slice ahead of KV-shared layers: KV-shared layers never produce KV,
-        //    so only row `chunk_len - 1` is needed for logits/hidden output (~2x prefill speedup!).
-        let last_pos = chunk_start_pos + chunk_len - 1;
-        let hidden_for_shared = if chunk_len == 1 {
+        // 3. Exact last-token slice ahead of KV-shared layers (for normal prefill) OR full
+        //    multi-row pass (`all_rows_final_norm_out.is_some()`, used by speculative verify).
+        let all_rows = all_rows_final_norm_out.is_some();
+        let shared_len = if all_rows { chunk_len } else { 1 };
+        let shared_start_pos = if all_rows {
+            chunk_start_pos
+        } else {
+            chunk_start_pos + chunk_len - 1
+        };
+        let hidden_for_shared = if chunk_len == 1 || all_rows {
             ts.hidden.view()
         } else {
             self.dev
@@ -1534,7 +1637,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
             ts.hidden_last.view()
         };
 
-        // 4. KV-shared layers (`first_shared..num_layers`) on `S = 1` ONLY!
+        // 4. KV-shared layers (`first_shared..num_layers`) on `shared_len` rows!
         for (l, layer) in self.weights.layers.iter().enumerate().skip(first_shared) {
             let (cos_v, sin_v, src_layer, sw, ring_cap) = match layer.attn_type {
                 LayerAttentionType::SlidingAttention => {
@@ -1556,16 +1659,20 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
                     (rope.fl_cos.view(), rope.fl_sin.view(), src, 0, 0)
                 }
             };
-            let ple_buf = if chunk_len == 1 {
+            let ple_buf = if chunk_len == 1 || all_rows {
                 ts.ple_layer_major.as_ref()
             } else {
                 ts.ple_last.as_ref()
             };
             let ple_view = match (ple_buf, ts.ple_gate.as_ref()) {
-                (Some(lp), Some(pg)) => Some((lp.slice(l * ple_dim * 2, ple_dim * 2)?, pg.view())),
+                (Some(lp), Some(pg)) => Some((
+                    lp.slice(l * shared_len * ple_dim * 2, shared_len * ple_dim * 2)?,
+                    pg.view(),
+                )),
                 _ => None,
             };
-            let input_norm_ready = l > first_shared || (chunk_len == 1 && first_shared > 0);
+            let input_norm_ready =
+                l > first_shared || ((chunk_len == 1 || all_rows) && first_shared > 0);
             let next_norm = if l + 1 < num_layers {
                 Some((
                     self.weights.layers[l + 1].input_layernorm.view(),
@@ -1573,10 +1680,11 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
                 ))
             } else {
                 final_norm_fused = true;
-                Some((
-                    self.weights.final_norm.view(),
-                    readout.last_hidden_norm.view(),
-                ))
+                let dst = match all_rows_final_norm_out.as_ref() {
+                    Some(v) => B::reborrow(*v),
+                    None => readout.last_hidden_norm.view(),
+                };
+                Some((self.weights.final_norm.view(), dst))
             };
             self.encode_shared_layer(
                 batch,
@@ -1596,21 +1704,26 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
                 ple_view,
                 input_norm_ready,
                 next_norm,
-                last_pos as u32,
+                shared_len as u32,
+                shared_start_pos as u32,
                 sw,
                 ring_cap,
             )?;
         }
 
-        // 5. Final RMSNorm directly into `readout.last_hidden_norm` (when not already fused into
-        //    the last layer's tail residual norm).
+        // 5. Final RMSNorm directly into `readout.last_hidden_norm` (or `all_rows_final_norm_out`)
+        //    when not already fused into the last layer's tail residual norm.
         if !final_norm_fused {
+            let dst = match all_rows_final_norm_out {
+                Some(v) => v,
+                None => readout.last_hidden_norm.view(),
+            };
             self.kernels.rmsnorm(
                 batch,
                 hidden_for_shared,
                 Some(self.weights.final_norm.view()),
-                readout.last_hidden_norm.view(),
-                1,
+                dst,
+                shared_len as u32,
                 d as u32,
                 eps,
             )?;
@@ -1757,7 +1870,8 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         ple_view: Option<(B::View<'_>, B::View<'_>)>,
         input_norm_ready: bool,
         next_norm: Option<(B::View<'_>, B::View<'_>)>,
-        pos: u32,
+        seq_len: u32,
+        start_pos: u32,
         sliding_window: u32,
         ring_capacity: u32,
     ) -> Result<()> {
@@ -1781,7 +1895,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
                 B::reborrow(hidden),
                 Some(layer.input_layernorm.view()),
                 B::reborrow(norm_buf),
-                1,
+                seq_len,
                 d,
                 eps,
             )?;
@@ -1793,7 +1907,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
             B::reborrow(norm_buf),
             q_proj,
             B::reborrow(q_buf),
-            1,
+            seq_len,
             q_dim,
             d,
         )?;
@@ -1807,10 +1921,10 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
             sin_tbl,
             B::reborrow(q_buf),
             QNormRopeParams {
-                s: 1,
+                s: seq_len,
                 n_heads,
                 head_dim: hd,
-                start_pos: pos,
+                start_pos,
                 eps,
                 _pad0: 0,
                 _pad1: 0,
@@ -1827,11 +1941,11 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
             B::reborrow(attn_out),
             Some(sdpa_partials),
             CausalRingSdpaParams {
-                q_len: 1,
+                q_len: seq_len,
                 n_heads,
                 kv_heads,
                 head_dim: hd,
-                query_start_pos: pos,
+                query_start_pos: start_pos,
                 sliding_window,
                 ring_capacity,
                 scale: 1.0,
@@ -1841,7 +1955,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
 
         self.encode_post_attn_mlp_ple(
             batch, layer, hidden, norm_buf, attn_out, o_out, gate_up, ff_mid, ple_view, next_norm,
-            1,
+            seq_len,
         )
     }
 

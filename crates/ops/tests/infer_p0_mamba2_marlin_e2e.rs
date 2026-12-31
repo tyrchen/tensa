@@ -10,21 +10,19 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+mod common;
+
 use std::sync::Arc;
 
+use common::{
+    Rng, SharedOpsLibrary, TestBackend, cosine, f32_bytes, f32_to_bf16_bytes, max_abs_diff,
+    read_bf16, read_f32, try_new_ctx, u32_bytes,
+};
 use half::bf16;
 use tensa_core::{
     Backend, CommandList, DeviceBuffer, Placement, dequantize_mlx_affine_f32,
     quantize_bf16_mlx_affine,
 };
-#[cfg(feature = "cuda")]
-use tensa_cuda::CudaContext as TestBackend;
-#[cfg(all(target_os = "macos", not(feature = "cuda")))]
-use tensa_metal::MetalContext as TestBackend;
-#[cfg(feature = "cuda")]
-use tensa_ops::cuda::SharedOpsLibrary;
-#[cfg(all(target_os = "macos", not(feature = "cuda")))]
-use tensa_ops::metal::SharedOpsLibrary;
 use tensa_ops::{
     Mamba2ConvParams, Mamba2SsmParams, NopeAttnParams, NopeKvAppendParams, Relu2MoeParams,
     SharedMamba2Ops, SharedNopeAttnOps, SharedQuantOps, SharedRelu2MoeOps,
@@ -38,102 +36,6 @@ use tensa_ops::{
         repack_affine_marlin_2d,
     },
 };
-
-fn try_new_ctx() -> Option<Arc<TestBackend>> {
-    #[cfg(feature = "cuda")]
-    {
-        match TestBackend::with_ordinal(0) {
-            Ok(ctx) => Some(Arc::new(ctx)),
-            Err(tensa_core::BackendError::NoDevice) => None,
-            Err(err) => panic!("unexpected cuda context error: {err}"),
-        }
-    }
-    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-    {
-        Some(Arc::new(TestBackend::new().expect("metal context")))
-    }
-}
-
-struct Rng(u64);
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-    fn f32(&mut self, scale: f32) -> f32 {
-        let u = (self.next_u64() >> 40) as f32 / ((1u32 << 24) as f32);
-        (u * 2.0 - 1.0) * scale
-    }
-    fn vec(&mut self, n: usize, scale: f32) -> Vec<f32> {
-        (0..n).map(|_| self.f32(scale)).collect()
-    }
-}
-
-fn f32_to_bf16_bytes(xs: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(xs.len() * 2);
-    for &x in xs {
-        out.extend_from_slice(&bf16::from_f32(x).to_le_bytes());
-    }
-    out
-}
-
-fn f32_bytes(xs: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(xs.len() * 4);
-    for &x in xs {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
-    out
-}
-
-fn u32_bytes(xs: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(xs.len() * 4);
-    for &x in xs {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
-    out
-}
-
-fn read_f32<B: Backend>(buf: &B::Buffer) -> Vec<f32> {
-    let raw = buf.to_vec().expect("read_f32");
-    raw.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| f32::from_le_bytes(c))
-        .collect()
-}
-
-fn read_bf16<B: Backend>(buf: &B::Buffer) -> Vec<f32> {
-    let raw = buf.to_vec().expect("read_bf16");
-    raw.as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| bf16::from_le_bytes(c).to_f32())
-        .collect()
-}
-
-fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len());
-    a.iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| (x - y).abs())
-        .fold(0.0_f32, f32::max)
-}
-
-fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        dot += f64::from(x) * f64::from(y);
-        na += f64::from(x) * f64::from(x);
-        nb += f64::from(y) * f64::from(y);
-    }
-    (dot / (na.sqrt() * nb.sqrt()).max(1e-12)) as f32
-}
 
 #[test]
 fn mamba2_ssm_precision_cpu_and_gpu_32_step_drift_and_batch32_parity() {

@@ -9,6 +9,7 @@ pub mod error;
 pub mod kernels;
 pub mod kv_cache;
 pub mod params;
+pub mod speculative;
 pub mod vision;
 pub mod weights;
 
@@ -23,6 +24,11 @@ pub use kernels::{
     Gemma4Backend, Gemma4Kernels, HISTOGRAM_BYTES, MAX_SDPA_SPLITS, sdpa_split_partial_bytes,
 };
 pub use kv_cache::{CacheToken, KvCache, TruncateOutcome};
+pub use speculative::{
+    Gemma4KvSnapshot, MAX_GEMMA4_SPEC_DRAFTS, NgramSpecDrafter, SpeculativeDecoderConfig,
+    SpeculativeError, SpeculativeRng, SpeculativeSamplingMode, SpeculativeStats,
+    SpeculativeVerifyOutcome,
+};
 pub use vision::{
     MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, PreparedImage, VisionScratch, VisionTower,
     decode_and_prepare_image, resized_size, soft_tokens,
