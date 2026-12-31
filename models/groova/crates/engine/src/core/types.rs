@@ -299,6 +299,38 @@ pub struct StreamAudioChunk {
     pub is_final: bool,
 }
 
+/// Real-time stage and patch progress events emitted during [`crate::GroovaEngine`] synthesis.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum ProgressEvent {
+    /// Generating internal ABC symbolic score CoT tokens.
+    AbcToken {
+        /// ABC tokens generated so far.
+        tokens_generated: usize,
+        /// Configured upper bound (`abc_max_tokens`).
+        max_tokens: usize,
+    },
+    /// Prefilling style, lyrics, and optional ABC score across `base_lm` + `residual_lm`.
+    Prefill {
+        /// Number of prefix tokens being prefilled.
+        prefix_tokens: usize,
+    },
+    /// Completed one autoregressive acoustic patch (`patch_size` latent frames).
+    PatchGenerated {
+        /// Number of patches generated so far (`1..=target_patches`).
+        patches_generated: usize,
+        /// Configured maximum patch budget (`max_len`).
+        target_patches: usize,
+        /// Cumulative 25 Hz latent frames generated (`patches_generated * patch_size`).
+        decoded_frames: usize,
+    },
+    /// Decoding full-song 48 kHz stereo waveform through MSVAE BigVGAN v2.
+    DecodingAudio {
+        /// Total 25 Hz latent frames being decoded.
+        total_frames: usize,
+    },
+}
+
 /// Complete non-streaming generation output.
 #[derive(Debug, Clone)]
 pub struct GenerationOutput {

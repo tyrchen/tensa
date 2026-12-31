@@ -19,8 +19,8 @@ use crate::{
         error::{GroovaError, Result},
         tokenizer::GroovaTokenizer,
         types::{
-            GenerationOutput, GenerationRequest, MAX_INFERENCE_TIMESTEPS, Precision, StageTimings,
-            StreamAudioChunk,
+            GenerationOutput, GenerationRequest, MAX_INFERENCE_TIMESTEPS, Precision, ProgressEvent,
+            StageTimings, StreamAudioChunk,
         },
     },
     gpu::{
@@ -336,6 +336,24 @@ impl GroovaEngine {
         req: &GenerationRequest,
         cancel: &AtomicBool,
     ) -> Result<GenerationOutput> {
+        self.generate_with_progress(req, cancel, |_| {})
+    }
+
+    /// Generates a complete 48 kHz stereo song synchronously with cooperative cancellation and
+    /// fine-grained [`ProgressEvent`] callbacks for SSE/Studio progress bars.
+    ///
+    /// # Errors
+    /// Returns [`GroovaError::Cancelled`] if `cancel` is set, or another [`GroovaError`] on
+    /// validation, budget, numerical, or GPU failure.
+    pub fn generate_with_progress<F>(
+        &self,
+        req: &GenerationRequest,
+        cancel: &AtomicBool,
+        mut on_progress: F,
+    ) -> Result<GenerationOutput>
+    where
+        F: FnMut(ProgressEvent),
+    {
         req.validate(self.config.max_length, self.config.abc_max_tokens)?;
         if cancel.load(Ordering::Relaxed) {
             return Err(GroovaError::Cancelled);
@@ -348,11 +366,14 @@ impl GroovaEngine {
 
         let mut rng = StdRng::seed_from_u64(req.seed);
         let (prefix_ids, abc_tokens, abc_truncated, abc_cot_ms) =
-            self.prepare_prefix_and_abc(&mut ws, req, &mut rng, cancel)?;
+            self.prepare_prefix_and_abc(&mut ws, req, &mut rng, cancel, &mut on_progress)?;
         if cancel.load(Ordering::Relaxed) {
             return Err(GroovaError::Cancelled);
         }
 
+        on_progress(ProgressEvent::Prefill {
+            prefix_tokens: prefix_ids.len(),
+        });
         let t_prefill = Instant::now();
         self.prefill_both_lms(&mut ws, &prefix_ids)?;
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
@@ -377,6 +398,11 @@ impl GroovaEngine {
                 self.run_single_ar_patch(&mut ws, req, &t_span, step, &mut rng)?;
             all_latents.extend_from_slice(&patch_f32);
             patches_generated += 1;
+            on_progress(ProgressEvent::PatchGenerated {
+                patches_generated,
+                target_patches: req.max_len,
+                decoded_frames: patches_generated * self.config.patch_size,
+            });
             if step > req.min_len && should_stop {
                 break;
             }
@@ -387,6 +413,7 @@ impl GroovaEngine {
         }
 
         let total_frames = patches_generated * self.config.patch_size;
+        on_progress(ProgressEvent::DecodingAudio { total_frames });
         let t_msvae = Instant::now();
         let stereo_f32 = self
             .msvae
@@ -434,7 +461,7 @@ impl GroovaEngine {
         let mut rng = StdRng::seed_from_u64(req.seed);
         let never_cancel = AtomicBool::new(false);
         let (prefix_ids, _abc, _trunc, abc_cot_ms) =
-            self.prepare_prefix_and_abc(&mut ws, req, &mut rng, &never_cancel)?;
+            self.prepare_prefix_and_abc(&mut ws, req, &mut rng, &never_cancel, &mut |_| {})?;
 
         let t_prefill = Instant::now();
         self.prefill_both_lms(&mut ws, &prefix_ids)?;
@@ -505,13 +532,17 @@ impl GroovaEngine {
         })
     }
 
-    fn prepare_prefix_and_abc(
+    fn prepare_prefix_and_abc<F>(
         &self,
         ws: &mut EngineWorkspace,
         req: &GenerationRequest,
         rng: &mut StdRng,
         cancel: &AtomicBool,
-    ) -> Result<(Vec<u32>, Vec<u32>, bool, f64)> {
+        on_progress: &mut F,
+    ) -> Result<(Vec<u32>, Vec<u32>, bool, f64)>
+    where
+        F: FnMut(ProgressEvent),
+    {
         let style_ids = self.tokenizer.encode_style_prompt(&req.style_prompt)?;
         let lyrics_ids = self.tokenizer.encode_lyrics(&req.lyrics)?;
 
@@ -530,7 +561,8 @@ impl GroovaEngine {
                     max_length: self.config.max_length,
                 });
             }
-            let (toks, trunc) = self.generate_abc_tokens(ws, &abc_prefix, req, rng, cancel)?;
+            let (toks, trunc) =
+                self.generate_abc_tokens(ws, &abc_prefix, req, rng, cancel, on_progress)?;
             (toks, trunc, t0.elapsed().as_secs_f64() * 1000.0)
         } else {
             (Vec::new(), false, 0.0)
@@ -551,14 +583,18 @@ impl GroovaEngine {
         Ok((prefix_ids, abc_tokens, abc_truncated, abc_cot_ms))
     }
 
-    fn generate_abc_tokens(
+    fn generate_abc_tokens<F>(
         &self,
         ws: &mut EngineWorkspace,
         abc_prefix: &[u32],
         req: &GenerationRequest,
         rng: &mut StdRng,
         cancel: &AtomicBool,
-    ) -> Result<(Vec<u32>, bool)> {
+        on_progress: &mut F,
+    ) -> Result<(Vec<u32>, bool)>
+    where
+        F: FnMut(ProgressEvent),
+    {
         let abc_end = self
             .tokenizer
             .special_tokens()
@@ -604,6 +640,12 @@ impl GroovaEngine {
                 return Ok((tokens, false));
             }
             tokens.push(next_tok);
+            if tokens.len() == 1 || tokens.len().is_multiple_of(16) {
+                on_progress(ProgressEvent::AbcToken {
+                    tokens_generated: tokens.len(),
+                    max_tokens: req.abc_max_tokens,
+                });
+            }
 
             if step + 1 < req.abc_max_tokens {
                 self.gpu.write_slice(&mut ws.single_tok_id, &[next_tok])?;

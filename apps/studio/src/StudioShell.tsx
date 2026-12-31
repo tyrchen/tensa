@@ -1261,7 +1261,7 @@ export function StudioShell() {
           )}
           {mountedTabs.music && (
             <div className={tab === "music" ? "h-full w-full min-h-0 min-w-0" : "hidden"}>
-              <MusicPage onModelActivity={() => void refresh()} />
+              <MusicPage models={models} onModelActivity={() => void refresh()} />
             </div>
           )}
           {mountedTabs.video && (

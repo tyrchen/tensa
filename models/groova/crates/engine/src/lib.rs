@@ -23,8 +23,8 @@ pub use crate::{
     core::{
         GROOVA_AUDIO_CHANNELS, GROOVA_FRAME_RATE, GROOVA_SAMPLE_RATE, GROOVA_SAMPLES_PER_FRAME,
         GenerationOutput, GenerationRequest, GroovaConfig, GroovaError, GroovaTokenizer,
-        MsvaeConfig, Precision, ResolvedCheckpoint, Result, StageTimings, StreamAudioChunk,
-        encode_stereo_pcm16, encode_stereo_wav_bytes, pcm16_to_wav_bytes,
+        MsvaeConfig, Precision, ProgressEvent, ResolvedCheckpoint, Result, StageTimings,
+        StreamAudioChunk, encode_stereo_pcm16, encode_stereo_wav_bytes, pcm16_to_wav_bytes,
         types::MAX_INFERENCE_TIMESTEPS, write_stereo_wav_file,
     },
     gpu::{ActiveBackend, GroovaGpu, QuantCache},

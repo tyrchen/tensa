@@ -8,7 +8,7 @@ use std::{any::Any, path::PathBuf, sync::Arc};
 use tensa_core::Backend;
 use tensa_groova::{
     GenerationRequest as GroovaGenRequest, GroovaEngine, Precision as GroovaPrecision,
-    encode_stereo_wav_bytes,
+    ProgressEvent as GroovaProgressEvent, encode_stereo_wav_bytes,
 };
 use tensa_runtime::{
     JobState, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, Result as RuntimeResult,
@@ -204,8 +204,86 @@ pub(crate) async fn run_groova_music_job(
         .build();
 
     let cancel_flag = cancel_token.as_atomic();
+    let jobs_handle = state.jobs.clone();
+    let progress_job_id = job_id.clone();
     let run_res = tokio::task::spawn_blocking(move || {
-        let out = engine.generate_with_cancel(&req, &cancel_flag)?;
+        let out = engine.generate_with_progress(&req, &cancel_flag, |ev| match ev {
+            GroovaProgressEvent::AbcToken {
+                tokens_generated,
+                max_tokens,
+            } => {
+                let frac = 0.05 + 0.10 * (tokens_generated as f32 / (max_tokens.max(1) as f32));
+                let _ = jobs_handle.update_progress_with_meta(
+                    &progress_job_id,
+                    JobState::Running,
+                    frac.clamp(0.05, 0.15),
+                    format!("ABC CoT: {tokens_generated} tokens"),
+                    Some(serde_json::json!({
+                        "engine": "groova-music",
+                        "stage": "plan",
+                        "phase": "ABC CoT",
+                        "detail": format!("Generating ABC symbolic score ({tokens_generated} tokens)..."),
+                    })),
+                );
+            }
+            GroovaProgressEvent::Prefill { prefix_tokens } => {
+                let _ = jobs_handle.update_progress_with_meta(
+                    &progress_job_id,
+                    JobState::Running,
+                    0.16,
+                    format!("prefilling {prefix_tokens} tokens"),
+                    Some(serde_json::json!({
+                        "engine": "groova-music",
+                        "stage": "plan",
+                        "phase": "Prefill",
+                        "detail": format!("Prefilling {prefix_tokens} prompt & lyric tokens..."),
+                    })),
+                );
+            }
+            GroovaProgressEvent::PatchGenerated {
+                patches_generated,
+                target_patches,
+                decoded_frames,
+            } => {
+                let ratio = (patches_generated as f32) / (target_patches.max(1) as f32);
+                let frac = (0.18 + 0.72 * ratio).clamp(0.18, 0.90);
+                let secs = (decoded_frames as f32) / 25.0;
+                let _ = jobs_handle.update_progress_with_meta(
+                    &progress_job_id,
+                    JobState::Running,
+                    frac,
+                    format!("FlowHead DiT: patch {patches_generated}/{target_patches}"),
+                    Some(serde_json::json!({
+                        "engine": "groova-music",
+                        "stage": "lm",
+                        "phase": "FlowHead DiT",
+                        "detail": format!(
+                            "Synthesizing patch {patches_generated} / {target_patches} ({secs:.1}s audio)..."
+                        ),
+                        "generatedTokens": patches_generated,
+                        "targetTokens": target_patches,
+                        "decodedFrames": decoded_frames,
+                    })),
+                );
+            }
+            GroovaProgressEvent::DecodingAudio { total_frames } => {
+                let secs = (total_frames as f32) / 25.0;
+                let _ = jobs_handle.update_progress_with_meta(
+                    &progress_job_id,
+                    JobState::Running,
+                    0.92,
+                    format!("MSVAE BigVGAN decoding {secs:.1}s stereo audio"),
+                    Some(serde_json::json!({
+                        "engine": "groova-music",
+                        "stage": "decode",
+                        "phase": "MSVAE 48kHz",
+                        "detail": format!("Decoding {total_frames} frames ({secs:.1}s) at 48 kHz stereo..."),
+                        "decodedFrames": total_frames,
+                    })),
+                );
+            }
+            _ => {}
+        })?;
         let wav = encode_stereo_wav_bytes(&out.stereo_f32, true)?;
         let abc_text = if out.abc_tokens.is_empty() {
             None
