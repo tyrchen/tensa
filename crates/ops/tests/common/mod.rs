@@ -110,8 +110,7 @@ pub fn alloc_sentinel_bf16<B: Backend>(dev: &B, elems: usize, sentinel: f32) -> 
     for _ in 0..elems {
         bytes.extend_from_slice(&pat);
     }
-    dev.device_buffer_from_slice(&bytes)
-        .expect("alloc_sentinel_bf16")
+    dev.buffer_from_slice(&bytes).expect("alloc_sentinel_bf16")
 }
 
 pub fn alloc_sentinel_f32<B: Backend>(dev: &B, elems: usize, sentinel: f32) -> B::Buffer {
@@ -120,8 +119,7 @@ pub fn alloc_sentinel_f32<B: Backend>(dev: &B, elems: usize, sentinel: f32) -> B
     for _ in 0..elems {
         bytes.extend_from_slice(&pat);
     }
-    dev.device_buffer_from_slice(&bytes)
-        .expect("alloc_sentinel_f32")
+    dev.buffer_from_slice(&bytes).expect("alloc_sentinel_f32")
 }
 
 pub fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
