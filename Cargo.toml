@@ -192,7 +192,7 @@ tensa-fish-realtime = { version = "0.20", path = "models/fish-realtime/crates/en
 tensa-strands-decider = { version = "0.20", path = "models/strands-decider/crates/engine" }
 
 # gemma4 model crates (clade:DES-479, clade:RFC-137)
-tensa-gemma4-backbone = { version = "0.20", path = "models/gemma4/crates/backbone" }
+tensa-gemma4-backbone = { version = "0.21", path = "models/gemma4/crates/backbone" }
 tensa-gemma4 = { version = "0.20", path = "models/gemma4/crates/engine" }
 
 # qwen3 quantized inference engines (clade:DES-509)
@@ -205,7 +205,7 @@ tensa-embedding-gemma2 = { version = "0.20", path = "models/embedding-gemma2/cra
 tensa-inkling2 = { version = "0.20", path = "models/inkling2/crates/engine" }
 
 # nemotron hybrid Mamba-2 + ReLU^2 MoE model crate (clade:RFC-160, clade:PLAN-122)
-tensa-nemotron = { version = "0.20", path = "models/nemotron/crates/engine" }
+tensa-nemotron = { version = "0.21", path = "models/nemotron/crates/engine" }
 
 [profile.release]
 opt-level = 3

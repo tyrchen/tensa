@@ -7958,7 +7958,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-ace-music"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -8076,7 +8076,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-cohere-asr"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "axum",
  "blake3",
@@ -8226,7 +8226,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-embedding-gemma2"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "base64 0.22.1",
  "half",
@@ -8317,7 +8317,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-gemma4"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -8340,7 +8340,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-gemma4-backbone"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -8578,7 +8578,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-nemotron"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "blake3",
  "half",
@@ -8869,7 +8869,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-strands-decider"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -8924,7 +8924,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-unlimited-svg"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "half",
  "image",
@@ -8965,7 +8965,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-voxcpm"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "axum",
  "dirs",
