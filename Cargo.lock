@@ -7989,7 +7989,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-audio-train"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "hound",
  "rand 0.9.5",
@@ -8247,7 +8247,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-f5-tts"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "clap",
  "dirs",
@@ -8497,7 +8497,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-lm-train"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "blake3",
  "config",
@@ -8614,7 +8614,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-ops"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "half",
  "rayon",
@@ -8629,7 +8629,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-optim"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "anyhow",
  "rayon",
@@ -8753,7 +8753,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-script"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "half",
  "safetensors",
@@ -8804,7 +8804,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-server-builtins"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "anyhow",
  "arc-swap",

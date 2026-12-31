@@ -119,8 +119,8 @@ winnow = "1.0.4"
 
 # tensa foundation crates
 tensa = { version = "0.20", path = "crates/tensa" }
-tensa-audio-train = { version = "0.20", path = "crates/audio-train" }
-tensa-lm-train = { version = "0.21", path = "crates/lm-train" }
+tensa-audio-train = { version = "0.21", path = "crates/audio-train" }
+tensa-lm-train = { version = "0.22", path = "crates/lm-train" }
 tensa-ops = { version = "0.20", path = "crates/ops" }
 tensa-conformance = { path = "crates/conformance" }
 tensa-core = { version = "0.21", path = "crates/core" }

@@ -1,7 +1,7 @@
 [package]
 name = "tensa-script"
 description = "Zero-compile embedded Python 3 scripting & training orchestration runtime (PocketPy v2.2.1) over Tensa autograd, nn, optim, graph JIT, and 7-primitive LLM Session"
-version = "0.20.1"
+version = "0.20.2"
 authors.workspace = true
 edition.workspace = true
 license-file.workspace = true
