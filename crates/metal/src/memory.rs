@@ -1,9 +1,9 @@
 //! Live macOS unified-memory & GPU wired-memory telemetry probe (`clade:RFC-169`,
 //! `clade:DES-577`).
 //!
-//! Queries XNU `host_statistics64(HOST_VM_INFO64)` and `sysctlbyname` (`hw.memsize`,
-//! `hw.pagesize`, `kern.memorystatus_vm_pressure_level`, `iogpu.wired_limit_mb`) with zero
-//! external C crate dependencies.
+//! Queries XNU `host_statistics64(HOST_VM_INFO64)` (rev 2) and `sysctlbyname` (`hw.memsize`,
+//! `hw.pagesize`, `kern.memorystatus_vm_pressure_level`, `kern.memorystatus_level`,
+//! `iogpu.wired_limit_mb`) with zero external C crate dependencies.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 
@@ -12,14 +12,16 @@ use objc2_metal::MTLDevice;
 use tensa_core::{MacosVmCounters, MemoryPressure, MemoryTelemetry};
 
 const HOST_VM_INFO64: c_int = 4;
+const HOST_VM_INFO64_REV1_COUNT: u32 = 38;
+const HOST_VM_INFO64_REV2_COUNT: u32 = 40;
 const KERN_SUCCESS: c_int = 0;
 const MIB: u64 = 1024 * 1024;
 
-/// Exact C ABI layout of macOS `struct vm_statistics64` up through revision 1
-/// (`HOST_VM_INFO64_REV1_COUNT = 38` `natural_t` words, 152 bytes, universal on macOS 12–27+).
+/// Exact C ABI layout of macOS `struct vm_statistics64` up through revision 2
+/// (`HOST_VM_INFO64_REV2_COUNT = 40` `natural_t` words, 160 bytes, universal on macOS 10.12+).
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
-struct VmStatistics64Rev1 {
+struct VmStatistics64Rev2 {
     free_count: u32,
     active_count: u32,
     inactive_count: u32,
@@ -44,9 +46,13 @@ struct VmStatistics64Rev1 {
     external_page_count: u32,
     internal_page_count: u32,
     total_uncompressed_pages_in_compressor: u64,
+    swapped_count: u64,
 }
 
-const _: () = assert!(std::mem::size_of::<VmStatistics64Rev1>() == 38 * std::mem::size_of::<u32>());
+const _: () = assert!(
+    std::mem::size_of::<VmStatistics64Rev2>()
+        == (HOST_VM_INFO64_REV2_COUNT as usize) * std::mem::size_of::<u32>()
+);
 
 #[allow(unsafe_code)]
 unsafe extern "C" {
@@ -119,9 +125,9 @@ pub(crate) fn sample_macos_memory_telemetry(
     let total_bytes = sysctl_u64(c"hw.memsize")?;
     let page_size = host_page_size() as u64;
 
-    let mut stat = VmStatistics64Rev1::default();
-    let mut count = (std::mem::size_of::<VmStatistics64Rev1>() / std::mem::size_of::<u32>()) as u32;
-    // SAFETY: `stat` matches `HOST_VM_INFO64_REV1_COUNT` (`38` `natural_t` words) and `count`
+    let mut stat = VmStatistics64Rev2::default();
+    let mut count = HOST_VM_INFO64_REV2_COUNT;
+    // SAFETY: `stat` matches `HOST_VM_INFO64_REV2_COUNT` (`40` `natural_t` words) and `count`
     // specifies its exact capacity in 32-bit words.
     #[allow(unsafe_code)]
     let rc = unsafe {
@@ -133,31 +139,36 @@ pub(crate) fn sample_macos_memory_telemetry(
             &raw mut count,
         )
     };
-    if rc != KERN_SUCCESS {
+    if rc != KERN_SUCCESS || count < HOST_VM_INFO64_REV1_COUNT {
         return None;
     }
 
     let pressure_level = sysctl_u32(c"kern.memorystatus_vm_pressure_level").unwrap_or(1);
     let pressure = MemoryPressure::from_macos_level(pressure_level);
     let memorystatus_level_pct = sysctl_u32(c"kern.memorystatus_level");
+    let swapped_pages = if count >= HOST_VM_INFO64_REV2_COUNT {
+        stat.swapped_count
+    } else {
+        0
+    };
 
     let wired_bytes = u64::from(stat.wire_count).saturating_mul(page_size);
-    let counters = MacosVmCounters {
-        total_bytes,
-        free_bytes: u64::from(stat.free_count).saturating_mul(page_size),
-        active_bytes: u64::from(stat.active_count).saturating_mul(page_size),
-        inactive_bytes: u64::from(stat.inactive_count).saturating_mul(page_size),
-        wired_bytes,
-        purgeable_bytes: u64::from(stat.purgeable_count).saturating_mul(page_size),
-        external_bytes: u64::from(stat.external_page_count).saturating_mul(page_size),
-        internal_bytes: u64::from(stat.internal_page_count).saturating_mul(page_size),
-        compressor_bytes: u64::from(stat.compressor_page_count).saturating_mul(page_size),
-        compressor_uncompressed_bytes: stat
-            .total_uncompressed_pages_in_compressor
-            .saturating_mul(page_size),
-        memorystatus_level_pct,
-        pressure,
-    };
+    let mut counters = MacosVmCounters::new(total_bytes);
+    counters.free_bytes = u64::from(stat.free_count).saturating_mul(page_size);
+    counters.speculative_bytes = u64::from(stat.speculative_count).saturating_mul(page_size);
+    counters.active_bytes = u64::from(stat.active_count).saturating_mul(page_size);
+    counters.inactive_bytes = u64::from(stat.inactive_count).saturating_mul(page_size);
+    counters.wired_bytes = wired_bytes;
+    counters.purgeable_bytes = u64::from(stat.purgeable_count).saturating_mul(page_size);
+    counters.external_bytes = u64::from(stat.external_page_count).saturating_mul(page_size);
+    counters.internal_bytes = u64::from(stat.internal_page_count).saturating_mul(page_size);
+    counters.compressor_bytes = u64::from(stat.compressor_page_count).saturating_mul(page_size);
+    counters.compressor_uncompressed_bytes = stat
+        .total_uncompressed_pages_in_compressor
+        .saturating_mul(page_size);
+    counters.compressor_swapped_bytes = swapped_pages.saturating_mul(page_size);
+    counters.memorystatus_level_pct = memorystatus_level_pct;
+    counters.pressure = pressure;
     let available_bytes = counters.estimate_available_bytes();
 
     let recommended_working_set_bytes = device.recommendedMaxWorkingSetSize();

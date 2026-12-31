@@ -1718,3 +1718,30 @@ fn test_core_fp8_per_channel_and_subnormal_edge_values_roundtrip() -> Result<()>
     ensure!(w.memory_bytes() == out_features * in_features + out_features * 4 + out_features * 2);
     Ok(())
 }
+
+#[test]
+fn test_cpu_live_memory_telemetry_invariants() -> Result<()> {
+    let ctx = CpuContext::new();
+    let Some(tel) = ctx.memory_telemetry() else {
+        // Non-macOS/non-Linux hosts do not report system memory telemetry.
+        ensure!(!cfg!(any(target_os = "macos", target_os = "linux")));
+        return Ok(());
+    };
+    ensure!(tel.total_bytes > 0, "total_bytes must be positive");
+    ensure!(
+        tel.available_bytes <= tel.total_bytes.saturating_sub(tel.wired_bytes),
+        "available_bytes ({}) must not exceed total_bytes - wired_bytes",
+        tel.available_bytes
+    );
+    if tel.pressure == tensa_core::MemoryPressure::Normal {
+        ensure!(
+            tel.available_bytes > 0,
+            "normal-pressure host should report non-zero available_bytes"
+        );
+    }
+    ensure!(
+        !tel.unified_memory,
+        "CPU backend reports unified_memory=false"
+    );
+    Ok(())
+}
