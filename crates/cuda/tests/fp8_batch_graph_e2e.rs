@@ -73,11 +73,15 @@ __device__ __forceinline__ u16 f32_to_bf16_bits(float v) {
 #include "fp8_batch_prelude.cuh"
 
 extern "C" __global__ void quantize_f32_to_fp8_e4m3(
+    const uint3 tensa_threads_per_grid,
+    const uint3 tensa_block_offset,
     const float* src,
     u8* dst,
     u32 count,
     float quant_scale
 ) {
+    (void)tensa_threads_per_grid;
+    (void)tensa_block_offset;
     u32 i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
         dst[i] = f32_to_fp8_e4m3fn(src[i] * quant_scale);
@@ -85,10 +89,14 @@ extern "C" __global__ void quantize_f32_to_fp8_e4m3(
 }
 
 extern "C" __global__ void f32_to_bf16_buf(
+    const uint3 tensa_threads_per_grid,
+    const uint3 tensa_block_offset,
     const float* src,
     u16* dst,
     u32 count
 ) {
+    (void)tensa_threads_per_grid;
+    (void)tensa_block_offset;
     u32 i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
         dst[i] = f32_to_bf16_bits(src[i]);
@@ -96,12 +104,16 @@ extern "C" __global__ void f32_to_bf16_buf(
 }
 
 extern "C" __global__ void bf16_affine_to_f32(
+    const uint3 tensa_threads_per_grid,
+    const uint3 tensa_block_offset,
     const u16* src,
     float* dst,
     u32 count,
     float scale,
     float shift
 ) {
+    (void)tensa_threads_per_grid;
+    (void)tensa_block_offset;
     u32 i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
         dst[i] = bf16_bits_to_f32(src[i]) * scale + shift;
@@ -109,10 +121,14 @@ extern "C" __global__ void bf16_affine_to_f32(
 }
 
 extern "C" __global__ void f32_scale_inplace(
+    const uint3 tensa_threads_per_grid,
+    const uint3 tensa_block_offset,
     float* buf,
     u32 count,
     float factor
 ) {
+    (void)tensa_threads_per_grid;
+    (void)tensa_block_offset;
     u32 i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
         buf[i] = buf[i] * factor;
@@ -120,10 +136,14 @@ extern "C" __global__ void f32_scale_inplace(
 }
 
 extern "C" __global__ void f32_add_bias_inplace(
+    const uint3 tensa_threads_per_grid,
+    const uint3 tensa_block_offset,
     float* buf,
     u32 count,
     float delta
 ) {
+    (void)tensa_threads_per_grid;
+    (void)tensa_block_offset;
     u32 i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
         buf[i] = buf[i] + delta;
@@ -479,7 +499,13 @@ fn fp8_multi_op_command_batch_and_hybrid_graph_replay_e2e() {
             assert!(batch.set_bytes(2, &zero).is_ok());
             assert!(batch.dispatch_threadgroups(grid_c, block).is_ok());
 
-            assert!(batch.commit_and_wait().is_ok());
+            if let Err(err) = batch.commit_and_wait() {
+                panic!(
+                    "batch.commit_and_wait failed (concurrent={concurrent}, iter={iter}, \
+                     cc={:?}): {err}",
+                    ctx.compute_capability()
+                );
+            }
 
             let got = read_f32_buf(&ctx, &y_f32, M * N);
             let want = cpu_ref_nt_gemm_post(
@@ -690,7 +716,9 @@ fn fp8_multi_op_step_graph_capture_and_replay_e2e() {
     };
 
     // Warm up cuBLASLt handle & kernel plans outside stream capture (mirrors production warmup).
-    assert!(encode_step(&a_f32, &b_f32).commit_and_wait().is_ok());
+    if let Err(err) = encode_step(&a_f32, &b_f32).commit_and_wait() {
+        panic!("warmup encode_step failed: {err}");
+    }
 
     // Capture whole-step CUDA Graph containing leading kernel -> FP8 GEMM -> trailing kernel.
     let guard = match ctx.begin_step_capture() {
