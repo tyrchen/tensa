@@ -6,17 +6,18 @@ use half::bf16;
 use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
 use tensa_ops::{
     ArgmaxRowsParams, GumbelMaxRowsParams, PAGED_KV_BLOCK_SIZE, PAGED_SPLITKV_MAX_SPLITS,
-    PagedGqaDecodeParams, PagedKvScatterParams, SharedPagedInferOps, recommended_argmax_blocks,
-    recommended_splitkv_splits,
+    SharedPagedInferOps, recommended_argmax_blocks,
 };
 
-use super::types::MAX_DEQUANT_SCRATCH_BYTES;
+use super::{
+    layer::encode_paged_decoder_layer, staging::LayerAttentionMode,
+    types::MAX_DEQUANT_SCRATCH_BYTES,
+};
 use crate::{
     config::CausalLmConfig,
-    decoder::{LayerLoraAdd, encode_lora_proj_add},
     error::{LmTrainError, Result},
     lora::RopeCache,
-    model::{CausalDecoderLayer, CausalLmModel},
+    model::CausalLmModel,
     paged_kv::{KvCacheDType, PagedKvCache},
     shared_bridge::SharedLoraOverlay,
 };
@@ -31,6 +32,9 @@ pub(super) struct BatchWorkspace<B: Backend> {
     pub(super) splitkv_m: B::Buffer,
     pub(super) splitkv_l: B::Buffer,
     pub(super) splitkv_o: B::Buffer,
+    // Cold prefill FA2 / Varlen FA2 scratch (`[scratch_cap, n_heads]` LSE + `cu_seqlens`)
+    pub(super) prefill_lse: B::Buffer,
+    pub(super) prefill_cu_seqlens: B::Buffer,
     // Activation scratch sized to `scratch_cap` rows (fixed GPU addresses)
     pub(super) h_a: B::Buffer,
     pub(super) h_b: B::Buffer,
@@ -128,6 +132,9 @@ impl<B: Backend> BatchWorkspace<B> {
             splitkv_m: dev.alloc_buffer((splitkv_slots * 4).max(16), Placement::Device)?,
             splitkv_l: dev.alloc_buffer((splitkv_slots * 4).max(16), Placement::Device)?,
             splitkv_o: dev.alloc_buffer((splitkv_slots * hd * 4).max(16), Placement::Device)?,
+            prefill_lse: dev
+                .alloc_buffer((scratch_cap * n_heads * 4).max(16), Placement::Device)?,
+            prefill_cu_seqlens: dev.alloc_buffer((max_seqs + 1) * 4, Placement::Host)?,
             h_a: dev.alloc_buffer(scratch_cap * d * 2, Placement::Device)?,
             h_b: dev.alloc_buffer(scratch_cap * d * 2, Placement::Device)?,
             x_norm: dev.alloc_buffer(scratch_cap * d * 2, Placement::Device)?,
@@ -210,6 +217,7 @@ impl<B: Backend> BatchWorkspace<B> {
             + self.splitkv_m.len_bytes()
             + self.splitkv_l.len_bytes()
             + self.splitkv_o.len_bytes()
+            + self.prefill_lse.len_bytes()
     }
 
     /// Lazily allocates tiny LoRA activation scratch (`lora_u`, `lora_delta`) sized to
@@ -312,6 +320,24 @@ pub(super) fn eval_prompt_last_logits<B: Backend>(
     )?;
     batch.barrier()?;
 
+    let attn_mode = if kv_cache.kv_dtype() == KvCacheDType::Bf16 && s >= 8 {
+        LayerAttentionMode::ColdFa2Single { q_len: s }
+    } else {
+        LayerAttentionMode::PagedDecode
+    };
+    if let Some(first_layer) = model.layers.first() {
+        model.ops.rmsnorm_bf16(
+            &mut batch,
+            ws.h_a.view(),
+            first_layer.input_layernorm.view(),
+            ws.x_norm.view(),
+            s,
+            d,
+            cfg.rms_norm_eps,
+        )?;
+        batch.barrier()?;
+    }
+
     let mut use_a = true;
     for (l, layer) in model.layers.iter().enumerate() {
         let (h_in, h_out) = if use_a {
@@ -325,6 +351,10 @@ pub(super) fn eval_prompt_last_logits<B: Backend>(
                 .zip(ws.lora_delta.as_ref())
                 .and_then(|(u, dl)| ov.layer_lora_add(l, u, dl))
         });
+        let next_norm = model
+            .layers
+            .get(l + 1)
+            .map(|next| (next.input_layernorm.view(), ws.x_norm.view()));
         encode_paged_decoder_layer(
             model,
             paged_ops,
@@ -343,6 +373,9 @@ pub(super) fn eval_prompt_last_logits<B: Backend>(
             ws.prefill_query_seq_idx.view(),
             ws.prefill_query_kv_len.view(),
             s,
+            true,
+            next_norm,
+            attn_mode,
         )?;
         use_a = !use_a;
     }
@@ -444,7 +477,7 @@ impl<B: Backend> super::ContinuousBatchEngine<B> {
                 ov.max_rank,
             )?;
         }
-        let fp = super::model_radix_fingerprint(&self.model);
+        let fp = super::staging::model_radix_fingerprint(&self.model);
         let tag = new_rev.map_or_else(|| "base".to_owned(), |r| format!("lora-rev-{r}"));
         let _ = self.kv_cache.invalidate_for_revision(&fp, &tag)?;
         self.lora_overlay = overlay;
@@ -543,417 +576,5 @@ pub(super) fn encode_gpu_sampling<B: Backend>(
         }
         SamplingFastPath::HostGeneral => {}
     }
-    Ok(())
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    clippy::cast_possible_truncation
-)]
-pub(super) fn encode_paged_decoder_layer<B: Backend>(
-    model: &CausalLmModel<B>,
-    paged_ops: &SharedPagedInferOps<B>,
-    layer: &CausalDecoderLayer<B>,
-    rope: &RopeCache<B>,
-    kv_cache: &PagedKvCache<B>,
-    ws: &BatchWorkspace<B>,
-    lora: Option<&LayerLoraAdd<'_, B>>,
-    layer_idx: usize,
-    batch: &mut B::Batch,
-    h_in: B::View<'_>,
-    h_out: B::View<'_>,
-    pos_ids: B::View<'_>,
-    slot_mapping: B::View<'_>,
-    block_tables: B::View<'_>,
-    query_seq_idx: B::View<'_>,
-    query_kv_len: B::View<'_>,
-    s: usize,
-) -> Result<()> {
-    let cfg = &model.config;
-    let ops = &model.ops;
-    let d = cfg.hidden_size;
-    let q_dim = cfg.q_dim();
-    let kv_dim = cfg.kv_dim();
-    let inter = cfg.intermediate_size;
-    let is_cuda = model.is_cuda;
-    let dummy = model.dummy_bias.view();
-    let dq = ws.dequant_w_scratch.as_ref().map(DeviceBuffer::view);
-
-    // 1. Pre-attention RMSNorm
-    ops.rmsnorm_bf16(
-        batch,
-        B::reborrow(h_in),
-        layer.input_layernorm.view(),
-        ws.x_norm.view(),
-        s,
-        d,
-        cfg.rms_norm_eps,
-    )?;
-    batch.barrier()?;
-
-    // 2. Q / K / V projections
-    layer.q_proj.forward_with_scratch(
-        ops,
-        batch,
-        ws.x_norm.view(),
-        layer.q_bias.as_ref().map(DeviceBuffer::view),
-        B::reborrow(dummy),
-        ws.q_raw.view(),
-        dq.map(B::reborrow),
-        s,
-        q_dim,
-        d,
-        is_cuda,
-    )?;
-    layer.k_proj.forward_with_scratch(
-        ops,
-        batch,
-        ws.x_norm.view(),
-        layer.k_bias.as_ref().map(DeviceBuffer::view),
-        B::reborrow(dummy),
-        ws.k_raw.view(),
-        dq.map(B::reborrow),
-        s,
-        kv_dim,
-        d,
-        is_cuda,
-    )?;
-    layer.v_proj.forward_with_scratch(
-        ops,
-        batch,
-        ws.x_norm.view(),
-        layer.v_bias.as_ref().map(DeviceBuffer::view),
-        B::reborrow(dummy),
-        ws.v_tmp.view(),
-        dq.map(B::reborrow),
-        s,
-        kv_dim,
-        d,
-        is_cuda,
-    )?;
-    batch.barrier()?;
-    if let Some(la) = lora {
-        if let Some(ref p) = la.q {
-            encode_lora_proj_add(model, batch, ws.x_norm.view(), p, ws.q_raw.view(), la, s)?;
-        }
-        if let Some(ref p) = la.k {
-            encode_lora_proj_add(model, batch, ws.x_norm.view(), p, ws.k_raw.view(), la, s)?;
-        }
-        if let Some(ref p) = la.v {
-            encode_lora_proj_add(model, batch, ws.x_norm.view(), p, ws.v_tmp.view(), la, s)?;
-        }
-    }
-
-    // 3. Optional per-head QK RMSNorm (Qwen3 / Gemma 3 / Hunyuan)
-    let q_for_rope = if let Some(ref qn) = layer.q_norm {
-        ops.rmsnorm_bf16(
-            batch,
-            ws.q_raw.view(),
-            qn.view(),
-            ws.q_normed.view(),
-            s * cfg.num_attention_heads,
-            cfg.head_dim,
-            cfg.rms_norm_eps,
-        )?;
-        ws.q_normed.view()
-    } else {
-        ws.q_raw.view()
-    };
-    let k_for_rope = if let Some(ref kn) = layer.k_norm {
-        ops.rmsnorm_bf16(
-            batch,
-            ws.k_raw.view(),
-            kn.view(),
-            ws.k_normed.view(),
-            s * cfg.num_key_value_heads,
-            cfg.head_dim,
-            cfg.rms_norm_eps,
-        )?;
-        ws.k_normed.view()
-    } else {
-        ws.k_raw.view()
-    };
-    if layer.q_norm.is_some() || layer.k_norm.is_some() {
-        batch.barrier()?;
-    }
-
-    // 4. RoPE forward
-    ops.rope_fwd_bf16(
-        batch,
-        q_for_rope,
-        B::reborrow(pos_ids),
-        rope.cos.view(),
-        rope.sin.view(),
-        ws.q_rot.view(),
-        s,
-        cfg.num_attention_heads,
-        cfg.head_dim,
-    )?;
-    ops.rope_fwd_bf16(
-        batch,
-        k_for_rope,
-        pos_ids,
-        rope.cos.view(),
-        rope.sin.view(),
-        ws.k_rot.view(),
-        s,
-        cfg.num_key_value_heads,
-        cfg.head_dim,
-    )?;
-    batch.barrier()?;
-
-    // 5. Scatter K/V into paged block pools + Fused Paged GQA Attention
-    let scatter_p = PagedKvScatterParams {
-        num_tokens: s as u32,
-        n_kv_heads: cfg.num_key_value_heads as u32,
-        head_dim: cfg.head_dim as u32,
-        block_size: PAGED_KV_BLOCK_SIZE as u32,
-    };
-    let attn_p = PagedGqaDecodeParams {
-        num_queries: s as u32,
-        n_heads: cfg.num_attention_heads as u32,
-        n_kv_heads: cfg.num_key_value_heads as u32,
-        head_dim: cfg.head_dim as u32,
-        max_blocks_per_seq: ws.max_blocks_per_seq as u32,
-        block_size: PAGED_KV_BLOCK_SIZE as u32,
-        scale: cfg.attn_scale(),
-        _pad: 0,
-    };
-
-    match kv_cache.kv_dtype() {
-        KvCacheDType::Bf16 => {
-            paged_ops.paged_kv_scatter_bf16(
-                batch,
-                ws.k_rot.view(),
-                ws.v_tmp.view(),
-                slot_mapping,
-                kv_cache.k_pool(layer_idx).view(),
-                kv_cache.v_pool(layer_idx).view(),
-                scatter_p,
-            )?;
-            batch.barrier()?;
-            let num_splits = if s <= ws.splitkv_max_queries && paged_ops.has_splitkv_bf16() {
-                recommended_splitkv_splits(s, cfg.num_attention_heads)
-            } else {
-                1
-            };
-            if num_splits > 1 {
-                paged_ops.paged_gqa_decode_splitkv_bf16(
-                    batch,
-                    ws.q_rot.view(),
-                    kv_cache.k_pool(layer_idx).view(),
-                    kv_cache.v_pool(layer_idx).view(),
-                    block_tables,
-                    query_seq_idx,
-                    query_kv_len,
-                    ws.splitkv_m.view(),
-                    ws.splitkv_l.view(),
-                    ws.splitkv_o.view(),
-                    ws.attn_out.view(),
-                    attn_p,
-                    num_splits,
-                )?;
-            } else {
-                paged_ops.paged_gqa_decode_bf16(
-                    batch,
-                    ws.q_rot.view(),
-                    kv_cache.k_pool(layer_idx).view(),
-                    kv_cache.v_pool(layer_idx).view(),
-                    block_tables,
-                    query_seq_idx,
-                    query_kv_len,
-                    ws.attn_out.view(),
-                    attn_p,
-                )?;
-            }
-            batch.barrier()?;
-        }
-        KvCacheDType::Fp8E4M3 => {
-            let ks = kv_cache
-                .k_scales(layer_idx)
-                .ok_or_else(|| LmTrainError::Config("missing FP8 k_scales".to_owned()))?;
-            let vs = kv_cache
-                .v_scales(layer_idx)
-                .ok_or_else(|| LmTrainError::Config("missing FP8 v_scales".to_owned()))?;
-            paged_ops.paged_kv_scatter_fp8(
-                batch,
-                ws.k_rot.view(),
-                ws.v_tmp.view(),
-                slot_mapping,
-                kv_cache.k_pool(layer_idx).view(),
-                kv_cache.v_pool(layer_idx).view(),
-                ks.view(),
-                vs.view(),
-                scatter_p,
-            )?;
-            batch.barrier()?;
-            paged_ops.paged_gqa_decode_fp8(
-                batch,
-                ws.q_rot.view(),
-                kv_cache.k_pool(layer_idx).view(),
-                kv_cache.v_pool(layer_idx).view(),
-                ks.view(),
-                vs.view(),
-                block_tables,
-                query_seq_idx,
-                query_kv_len,
-                ws.attn_out.view(),
-                attn_p,
-            )?;
-            batch.barrier()?;
-        }
-    }
-
-    // 6. O-proj + optional Gemma 2/3 post-attention RMSNorm + residual add
-    layer.o_proj.forward_with_scratch(
-        ops,
-        batch,
-        ws.attn_out.view(),
-        None,
-        B::reborrow(dummy),
-        ws.o_out.view(),
-        dq.map(B::reborrow),
-        s,
-        d,
-        q_dim,
-        is_cuda,
-    )?;
-    batch.barrier()?;
-    if let Some(la) = lora
-        && let Some(ref p) = la.o
-    {
-        encode_lora_proj_add(model, batch, ws.attn_out.view(), p, ws.o_out.view(), la, s)?;
-    }
-    let o_post = if let Some(ref post_attn) = layer.post_attention_subnorm {
-        ops.rmsnorm_bf16(
-            batch,
-            ws.o_out.view(),
-            post_attn.view(),
-            ws.mlp_norm.view(),
-            s,
-            d,
-            cfg.rms_norm_eps,
-        )?;
-        batch.barrier()?;
-        ws.mlp_norm.view()
-    } else {
-        ws.o_out.view()
-    };
-    ops.add_scaled_bf16(batch, h_in, o_post, ws.h_mid.view(), 1.0, s * d)?;
-    batch.barrier()?;
-
-    // 7. Pre-MLP RMSNorm
-    ops.rmsnorm_bf16(
-        batch,
-        ws.h_mid.view(),
-        layer.post_attention_layernorm.view(),
-        ws.mlp_norm.view(),
-        s,
-        d,
-        cfg.rms_norm_eps,
-    )?;
-    batch.barrier()?;
-
-    // 8. Gate + Up projections + SwiGLU / GeGLU
-    layer.gate_proj.forward_with_scratch(
-        ops,
-        batch,
-        ws.mlp_norm.view(),
-        None,
-        B::reborrow(dummy),
-        ws.gate.view(),
-        dq.map(B::reborrow),
-        s,
-        inter,
-        d,
-        is_cuda,
-    )?;
-    layer.up_proj.forward_with_scratch(
-        ops,
-        batch,
-        ws.mlp_norm.view(),
-        None,
-        B::reborrow(dummy),
-        ws.up.view(),
-        dq.map(B::reborrow),
-        s,
-        inter,
-        d,
-        is_cuda,
-    )?;
-    batch.barrier()?;
-    if let Some(la) = lora {
-        if let Some(ref p) = la.gate {
-            encode_lora_proj_add(model, batch, ws.mlp_norm.view(), p, ws.gate.view(), la, s)?;
-        }
-        if let Some(ref p) = la.up {
-            encode_lora_proj_add(model, batch, ws.mlp_norm.view(), p, ws.up.view(), la, s)?;
-        }
-    }
-    if cfg.use_geglu() {
-        ops.geglu_bf16(
-            batch,
-            ws.gate.view(),
-            ws.up.view(),
-            ws.mlp_act.view(),
-            s * inter,
-        )?;
-    } else {
-        ops.swiglu_bf16(
-            batch,
-            ws.gate.view(),
-            ws.up.view(),
-            ws.mlp_act.view(),
-            s * inter,
-        )?;
-    }
-    batch.barrier()?;
-
-    // 9. Down projection + optional Gemma 2/3 post-FFN RMSNorm + residual add
-    layer.down_proj.forward_with_scratch(
-        ops,
-        batch,
-        ws.mlp_act.view(),
-        None,
-        dummy,
-        ws.down_out.view(),
-        dq,
-        s,
-        d,
-        inter,
-        is_cuda,
-    )?;
-    batch.barrier()?;
-    if let Some(la) = lora
-        && let Some(ref p) = la.down
-    {
-        encode_lora_proj_add(
-            model,
-            batch,
-            ws.mlp_act.view(),
-            p,
-            ws.down_out.view(),
-            la,
-            s,
-        )?;
-    }
-    let down_post = if let Some(ref post_ffn) = layer.post_feedforward_layernorm {
-        ops.rmsnorm_bf16(
-            batch,
-            ws.down_out.view(),
-            post_ffn.view(),
-            ws.x_norm.view(),
-            s,
-            d,
-            cfg.rms_norm_eps,
-        )?;
-        batch.barrier()?;
-        ws.x_norm.view()
-    } else {
-        ws.down_out.view()
-    };
-    ops.add_scaled_bf16(batch, ws.h_mid.view(), down_post, h_out, 1.0, s * d)?;
-    batch.barrier()?;
     Ok(())
 }

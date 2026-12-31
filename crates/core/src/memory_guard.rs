@@ -43,10 +43,13 @@ fn process_mutex() -> &'static Mutex<()> {
 }
 
 /// Live OS memory pressure level (maps macOS `kern.memorystatus_vm_pressure_level`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryPressure {
     /// Normal memory availability (`level <= 1`).
+    #[default]
     Normal,
     /// Elevated memory pressure (`level == 2`): reject new large model loads/allocations.
     Warning,
