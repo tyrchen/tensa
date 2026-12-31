@@ -12,7 +12,7 @@ mod metal_kv_rot_tests {
     use tensa_metal::MetalContext;
     use tensa_ops::{
         KvHadamardParams, KvRotDequant4bParams, KvRotQuant4bParams, SharedKvRotOps,
-        SharedOpsLibrary, fwht_f32_inplace, kv_rot_4b_group_size,
+        fwht_f32_inplace, kv_rot_4b_group_size, metal::SharedOpsLibrary,
     };
 
     #[test]

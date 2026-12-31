@@ -32,8 +32,9 @@ use tensa_ops::{
 #[cfg(target_os = "macos")]
 use tensa_ops::{
     Conv1dDwParams, Conv2dSpec, Im2Col1dParams, Im2Col2dParams, LM_HEAD_ARGMAX_MAX_TGS,
-    SharedAudioOps, SharedBf16Ops, SharedOpsLibrary, SharedQuantOps, SharedVisionOps,
-    SharedVisionTrainOps, TENSA_OPS_METALLIB, VisionActivation, VisionBackend, VisionTrainBackend,
+    SharedAudioOps, SharedQuantOps, SharedVisionOps, SharedVisionTrainOps, TENSA_OPS_METALLIB,
+    VisionActivation, VisionBackend, VisionTrainBackend,
+    metal::{SharedBf16Ops, SharedOpsLibrary},
 };
 
 // ================================================================================================

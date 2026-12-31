@@ -72,6 +72,8 @@ pub mod quant_ops;
 pub mod rope_shift;
 pub mod seq_block;
 pub mod seq_loss;
+#[cfg(any(feature = "cuda", target_os = "macos", target_os = "ios"))]
+mod shared_gpu_ops;
 pub mod speculative;
 pub mod train;
 pub mod vision;

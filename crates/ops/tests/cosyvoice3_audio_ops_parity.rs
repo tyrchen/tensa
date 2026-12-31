@@ -398,7 +398,7 @@ mod metal_parity {
         AudioInferChunkCausalSdpaParams, AudioInferConv1dIm2ColParams, AudioInferDitQkvCacheParams,
         AudioInferFlashChunkSdpaParams, AudioInferGemmOutToCtParams, AudioInferGemmParams,
         AudioInferNsfSineParams, AudioInferReflectPad1Params, SharedAudioInferOps,
-        SharedOpsLibrary,
+        metal::SharedOpsLibrary,
     };
 
     fn make_ops() -> Result<(Arc<MetalContext>, SharedAudioInferOps<MetalContext>)> {

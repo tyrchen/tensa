@@ -507,9 +507,9 @@ mod metal_e2e {
         InferPagedAttnParams, InferQuantParams, InferSparseBiasEntry, InferSparseBiasParams,
         InferSwiGluParams, LM_HEAD_ARGMAX_MAX_TGS, ReadoutCeBwdParams, ReadoutLossMode,
         SdpaBwdParams, SdpaFwdParams, SdpaMaskMode, SharedAudioInferOps, SharedAudioOps,
-        SharedBf16Ops, SharedInferOps, SharedOpsLibrary, SharedQuantOps, SharedTrainOps,
-        SharedVisionOps, SharedVisionTrainOps, TENSA_OPS_METALLIB, VisionActivation, VisionBackend,
-        VisionTrainBackend,
+        SharedInferOps, SharedQuantOps, SharedTrainOps, SharedVisionOps, SharedVisionTrainOps,
+        TENSA_OPS_METALLIB, VisionActivation, VisionBackend, VisionTrainBackend,
+        metal::{SharedBf16Ops, SharedOpsLibrary},
     };
 
     const CANARY_BYTES: [u8; 4] = 0xDEAD_BEEF_u32.to_ne_bytes();
