@@ -4989,12 +4989,32 @@ static __device__ __forceinline__ void train_fa2_load_swz_async(
     }
 }
 
+// Binary search segment bounds `[seq_start, seq_end)` for packed `cu_seqlens` token `tok`.
+static __device__ __forceinline__ uint2 train_find_varlen_bounds(
+    const uint* cu_seqlens,
+    uint tok,
+    uint hi_bound
+) {
+    uint lo = 0u;
+    uint hi = hi_bound;
+    while (lo + 1u < hi) {
+        uint mid = (lo + hi) >> 1;
+        if (__ldg(cu_seqlens + mid) <= tok) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return make_uint2(__ldg(cu_seqlens + lo), __ldg(cu_seqlens + lo + 1u));
+}
+
 // SM80+ BF16 Tensor Core Causal GQA-Packed FlashAttention-2 Forward + LSE
 // (`BQ=64, BK=64, 4 warps = 128 threads`, `TENSA_KERNEL_BOUNDS(128, 2)` -> 2 CTAs/SM = 8 warps/SM,
 // 0 register spill, `Swizzle<3,3,3>` double-buffered `sV[2]` = 48 KiB static SMEM cutting
 // `__syncthreads()` from 3 -> 2 per K-tile, 4-head GQA packing, reverse K-loop with branchless
 // unmasked main body + FA4 conditional rescaling, `clade:DES-563` Round 5).
-template <uint MAX_D, uint BK>
+// Supports both contiguous (`VARLEN=false`) and single-launch packed `cu_seqlens` (`VARLEN=true`).
+template <uint MAX_D, uint BK, bool VARLEN = false>
 static __device__ __forceinline__ void train_sdpa_fwd_causal_fa2_impl(
     const bf16_t* __restrict__ q,
     const bf16_t* __restrict__ k,
@@ -5002,7 +5022,9 @@ static __device__ __forceinline__ void train_sdpa_fwd_causal_fa2_impl(
     bf16_t* __restrict__ out,
     float* __restrict__ lse_out,
     SdpaFwdParams p,
-    uint3 tgid
+    uint3 tgid,
+    const uint* __restrict__ cu_seqlens = nullptr,
+    uint hi_bound = 0u
 ) {
     constexpr uint BQ = 64u;
     constexpr uint K_D_STEPS = MAX_D / 16u;
@@ -5093,22 +5115,39 @@ static __device__ __forceinline__ void train_sdpa_fwd_causal_fa2_impl(
     float l1 = 0.0f;
 
     const uint q_hi = min(p.q_len, q_start + q_toks_per_cta) - 1u;
-    const uint k_end = min(p.kv_len, p.q_pos_offset + q_hi + 1u);
-    const uint n_k_blocks = (k_end + BK - 1u) / BK;
-    const uint k_lim0 = min(p.kv_len, p.q_pos_offset + gr0 + 1u);
-    const uint k_lim1 = min(p.kv_len, p.q_pos_offset + gr1 + 1u);
+    uint k_lo_blk = 0u;
+    uint k_end = 0u;
+    uint k_start0 = 0u;
+    uint k_start1 = 0u;
+    uint k_lim0 = 0u;
+    uint k_lim1 = 0u;
+    if constexpr (VARLEN) {
+        k_lo_blk = train_find_varlen_bounds(cu_seqlens, q_start, hi_bound).x;
+        k_end = q_hi + 1u;
+        const uint2 b0 = (gr0 < p.q_len) ? train_find_varlen_bounds(cu_seqlens, gr0, hi_bound) : make_uint2(0u, 0u);
+        const uint2 b1 = (gr1 < p.q_len) ? train_find_varlen_bounds(cu_seqlens, gr1, hi_bound) : make_uint2(0u, 0u);
+        k_start0 = b0.x;
+        k_start1 = b1.x;
+        k_lim0 = (gr0 < p.q_len && gr0 >= b0.x) ? (gr0 + 1u) : b0.x;
+        k_lim1 = (gr1 < p.q_len && gr1 >= b1.x) ? (gr1 + 1u) : b1.x;
+    } else {
+        k_end = min(p.kv_len, p.q_pos_offset + q_hi + 1u);
+        k_lim0 = min(p.kv_len, p.q_pos_offset + gr0 + 1u);
+        k_lim1 = min(p.kv_len, p.q_pos_offset + gr1 + 1u);
+    }
+    const uint n_k_blocks = (k_end > k_lo_blk) ? ((k_end - k_lo_blk + BK - 1u) / BK) : 0u;
 
     // Reverse K-block schedule: first (diagonal) block initializes `m0`/`m1` to local-recency peak
     // so FA4 conditional rescaling skips nearly all `o_acc *= alpha` on the remaining unmasked loop.
     if (n_k_blocks > 0u) {
         train_fa2_load_swz_async<BK, MAX_D, 128u>(
-            sK, k + kv_head_off, (n_k_blocks - 1u) * BK, k_end, hd, kv_inner, tid, vec8_kv);
+            sK, k + kv_head_off, k_lo_blk + (n_k_blocks - 1u) * BK, k_end, hd, kv_inner, tid, vec8_kv);
         tensa_cp_async_commit();
     }
 
     for (uint step = 0u; step < n_k_blocks; ++step) {
         const uint kb = n_k_blocks - 1u - step;
-        const uint k0 = kb * BK;
+        const uint k0 = k_lo_blk + kb * BK;
         const uint cur_v = step & 1u;
         train_fa2_load_swz_async<BK, MAX_D, 128u>(
             sV[cur_v], v + kv_head_off, k0, k_end, hd, kv_inner, tid, vec8_kv);
@@ -5138,7 +5177,9 @@ static __device__ __forceinline__ void train_sdpa_fwd_causal_fa2_impl(
             }
         }
 
-        const bool full_causal = (k0 + BK <= k_lim0) && (k0 + BK <= k_lim1);
+        const bool full_causal = VARLEN
+            ? ((k0 >= k_start0) && (k0 >= k_start1) && (k0 + BK <= k_lim0) && (k0 + BK <= k_lim1))
+            : ((k0 + BK <= k_lim0) && (k0 + BK <= k_lim1));
         float m0_blk = -INFINITY;
         float m1_blk = -INFINITY;
 #pragma unroll
@@ -5151,10 +5192,17 @@ static __device__ __forceinline__ void train_sdpa_fwd_causal_fa2_impl(
             } else {
                 const uint c0 = k0 + ni * 8u + tid4 * 2u;
                 const uint c1 = c0 + 1u;
-                s_acc[ni][0] = (c0 < k_lim0) ? (s_acc[ni][0] * scale_log2e) : -INFINITY;
-                s_acc[ni][1] = (c1 < k_lim0) ? (s_acc[ni][1] * scale_log2e) : -INFINITY;
-                s_acc[ni][2] = (c0 < k_lim1) ? (s_acc[ni][2] * scale_log2e) : -INFINITY;
-                s_acc[ni][3] = (c1 < k_lim1) ? (s_acc[ni][3] * scale_log2e) : -INFINITY;
+                if constexpr (VARLEN) {
+                    s_acc[ni][0] = (c0 >= k_start0 && c0 < k_lim0) ? (s_acc[ni][0] * scale_log2e) : -INFINITY;
+                    s_acc[ni][1] = (c1 >= k_start0 && c1 < k_lim0) ? (s_acc[ni][1] * scale_log2e) : -INFINITY;
+                    s_acc[ni][2] = (c0 >= k_start1 && c0 < k_lim1) ? (s_acc[ni][2] * scale_log2e) : -INFINITY;
+                    s_acc[ni][3] = (c1 >= k_start1 && c1 < k_lim1) ? (s_acc[ni][3] * scale_log2e) : -INFINITY;
+                } else {
+                    s_acc[ni][0] = (c0 < k_lim0) ? (s_acc[ni][0] * scale_log2e) : -INFINITY;
+                    s_acc[ni][1] = (c1 < k_lim0) ? (s_acc[ni][1] * scale_log2e) : -INFINITY;
+                    s_acc[ni][2] = (c0 < k_lim1) ? (s_acc[ni][2] * scale_log2e) : -INFINITY;
+                    s_acc[ni][3] = (c1 < k_lim1) ? (s_acc[ni][3] * scale_log2e) : -INFINITY;
+                }
             }
             m0_blk = fmaxf(m0_blk, fmaxf(s_acc[ni][0], s_acc[ni][1]));
             m1_blk = fmaxf(m1_blk, fmaxf(s_acc[ni][2], s_acc[ni][3]));
@@ -5230,7 +5278,7 @@ static __device__ __forceinline__ void train_sdpa_fwd_causal_fa2_impl(
         // Overlap next K-tile HBM->SMEM DMA with P@V Tensor Core MMA (sK is completely consumed).
         if (kb > 0u) {
             train_fa2_load_swz_async<BK, MAX_D, 128u>(
-                sK, k + kv_head_off, (kb - 1u) * BK, k_end, hd, kv_inner, tid, vec8_kv);
+                sK, k + kv_head_off, k_lo_blk + (kb - 1u) * BK, k_end, hd, kv_inner, tid, vec8_kv);
             tensa_cp_async_commit();
         }
 
@@ -5295,7 +5343,7 @@ static __device__ __forceinline__ void train_sdpa_fwd_causal_fa2_impl(
 // Supports all 4 mask modes (FullBidir / Causal / SlidingCausal / PrefixBidir), GQA, and optional
 // precomputed `lse` (`p._pad0 != 0` skips LSE recomputation; `p._pad0 == 0` computes exact LSE via
 // fast Tensor Core online pass so backward-only callers remain 100% compatible).
-template <uint MAX_D>
+template <uint MAX_D, bool VARLEN = false>
 static __device__ __forceinline__ void train_sdpa_bwd_dq_fa2_impl(
     const bf16_t* __restrict__ q,
     const bf16_t* __restrict__ k,
@@ -5306,7 +5354,9 @@ static __device__ __forceinline__ void train_sdpa_bwd_dq_fa2_impl(
     float* __restrict__ lse_buf,
     float* __restrict__ delta_out,
     const SdpaBwdParams p,
-    uint3 tgid
+    uint3 tgid,
+    const uint* __restrict__ cu_seqlens = nullptr,
+    uint hi_bound = 0u
 ) {
     constexpr uint BQ = 64u;
     constexpr uint BK = 32u;
@@ -5404,15 +5454,31 @@ static __device__ __forceinline__ void train_sdpa_bwd_dq_fa2_impl(
     uint k_lo_blk = p.kv_len;
     uint k_hi_blk = 0u;
     const uint q_end_blk = min(p.q_len, q_start + BQ);
-    for (uint qi = q_start; qi < q_end_blk; ++qi) {
-        uint2 kr = tensa_sdpa_k_range(qi, p);
-        k_lo_blk = min(k_lo_blk, kr.x);
-        k_hi_blk = max(k_hi_blk, kr.y);
+    uint k_begin = 0u;
+    uint2 kr0 = make_uint2(0u, 0u);
+    uint2 kr1 = make_uint2(0u, 0u);
+    if constexpr (VARLEN) {
+        k_lo_blk = train_find_varlen_bounds(cu_seqlens, q_start, hi_bound).x;
+        k_hi_blk = q_end_blk;
+        k_begin = (k_lo_blk < k_hi_blk) ? k_lo_blk : k_hi_blk;
+        if (gr0 < p.q_len) {
+            const uint2 b0 = train_find_varlen_bounds(cu_seqlens, gr0, hi_bound);
+            kr0 = (gr0 >= b0.x) ? make_uint2(b0.x, gr0 + 1u) : make_uint2(0u, 0u);
+        }
+        if (gr1 < p.q_len) {
+            const uint2 b1 = train_find_varlen_bounds(cu_seqlens, gr1, hi_bound);
+            kr1 = (gr1 >= b1.x) ? make_uint2(b1.x, gr1 + 1u) : make_uint2(0u, 0u);
+        }
+    } else {
+        for (uint qi = q_start; qi < q_end_blk; ++qi) {
+            uint2 kr = tensa_sdpa_k_range(qi, p);
+            k_lo_blk = min(k_lo_blk, kr.x);
+            k_hi_blk = max(k_hi_blk, kr.y);
+        }
+        k_begin = (k_lo_blk < k_hi_blk) ? ((k_lo_blk / BK) * BK) : 0u;
+        kr0 = (gr0 < p.q_len) ? tensa_sdpa_k_range(gr0, p) : make_uint2(0u, 0u);
+        kr1 = (gr1 < p.q_len) ? tensa_sdpa_k_range(gr1, p) : make_uint2(0u, 0u);
     }
-    const uint k_begin = (k_lo_blk < k_hi_blk) ? ((k_lo_blk / BK) * BK) : 0u;
-
-    const uint2 kr0 = (gr0 < p.q_len) ? tensa_sdpa_k_range(gr0, p) : make_uint2(0u, 0u);
-    const uint2 kr1 = (gr1 < p.q_len) ? tensa_sdpa_k_range(gr1, p) : make_uint2(0u, 0u);
 
     __shared__ __align__(16) ushort sK[2][BK * D_PAD];
     __shared__ __align__(16) ushort sV[2][BK * D_PAD];
@@ -5661,7 +5727,7 @@ static __device__ __forceinline__ void train_sdpa_bwd_dq_fa2_impl(
 // - `SPLIT_H == false`: Grid `(1, ceil(kv_len / 64), kv_heads)`, zero atomics (loops over `gqa`).
 // - `SPLIT_H == true`:  Grid `(1, ceil(kv_len / 64), n_heads)`, 1 query head per CTA (cuts GQA
 //   causal critical path by `gqa`x on 188-SM Blackwell, 1 coalesced `atomicAdd` at epilogue).
-template <uint MAX_D, bool SPLIT_H>
+template <uint MAX_D, bool SPLIT_H, bool VARLEN = false>
 static __device__ __forceinline__ void train_sdpa_bwd_dkv_fa2_impl(
     const bf16_t* __restrict__ q,
     const bf16_t* __restrict__ k,
@@ -5672,7 +5738,9 @@ static __device__ __forceinline__ void train_sdpa_bwd_dkv_fa2_impl(
     float* __restrict__ dk_f32,
     float* __restrict__ dv_f32,
     const SdpaBwdParams p,
-    uint3 tgid
+    uint3 tgid,
+    const uint* __restrict__ cu_seqlens = nullptr,
+    uint hi_bound = 0u
 ) {
     constexpr uint BK = 64u;
     constexpr uint BQ = 32u;
@@ -5707,18 +5775,36 @@ static __device__ __forceinline__ void train_sdpa_bwd_dkv_fa2_impl(
     const uint wk_base = k_start + warp_id * 16u;
     const uint gk0 = wk_base + gid;
     const uint gk1 = gk0 + 8u;
-    const uint2 qr0 = (gk0 < p.kv_len) ? tensa_sdpa_q_range(gk0, p) : make_uint2(0u, 0u);
-    const uint2 qr1 = (gk1 < p.kv_len) ? tensa_sdpa_q_range(gk1, p) : make_uint2(0u, 0u);
-
+    uint2 qr0 = make_uint2(0u, 0u);
+    uint2 qr1 = make_uint2(0u, 0u);
     uint q_lo_blk = p.q_len;
     uint q_hi_blk = 0u;
+    uint q_begin = 0u;
     const uint k_end_blk = min(p.kv_len, k_start + BK);
-    for (uint kj = k_start; kj < k_end_blk; ++kj) {
-        uint2 qr = tensa_sdpa_q_range(kj, p);
-        q_lo_blk = min(q_lo_blk, qr.x);
-        q_hi_blk = max(q_hi_blk, qr.y);
+    if constexpr (VARLEN) {
+        if (gk0 < p.kv_len) {
+            const uint2 b0 = train_find_varlen_bounds(cu_seqlens, gk0, hi_bound);
+            qr0 = (gk0 < b0.y) ? make_uint2(gk0, b0.y) : make_uint2(0u, 0u);
+        }
+        if (gk1 < p.kv_len) {
+            const uint2 b1 = train_find_varlen_bounds(cu_seqlens, gk1, hi_bound);
+            qr1 = (gk1 < b1.y) ? make_uint2(gk1, b1.y) : make_uint2(0u, 0u);
+        }
+        if (k_end_blk > k_start) {
+            q_lo_blk = k_start;
+            q_hi_blk = train_find_varlen_bounds(cu_seqlens, k_end_blk - 1u, hi_bound).y;
+            q_begin = (q_lo_blk < q_hi_blk) ? q_lo_blk : q_hi_blk;
+        }
+    } else {
+        qr0 = (gk0 < p.kv_len) ? tensa_sdpa_q_range(gk0, p) : make_uint2(0u, 0u);
+        qr1 = (gk1 < p.kv_len) ? tensa_sdpa_q_range(gk1, p) : make_uint2(0u, 0u);
+        for (uint kj = k_start; kj < k_end_blk; ++kj) {
+            uint2 qr = tensa_sdpa_q_range(kj, p);
+            q_lo_blk = min(q_lo_blk, qr.x);
+            q_hi_blk = max(q_hi_blk, qr.y);
+        }
+        q_begin = (q_lo_blk < q_hi_blk) ? ((q_lo_blk / BQ) * BQ) : 0u;
     }
-    const uint q_begin = (q_lo_blk < q_hi_blk) ? ((q_lo_blk / BQ) * BQ) : 0u;
 
     // 35,072 bytes total SMEM for d128 (<= 48 KiB, 2 CTAs/SM): sK stays constant in SMEM!
     __shared__ __align__(16) ushort sK[BK * D_PAD];
@@ -8594,22 +8680,228 @@ TENSA_KERNEL embed_bwd_scatter_add_f32(
 // 11. Single-Launch Varlen `cu_seqlens` Causal GQA SDPA Forward + Backward
 // ============================================================================
 
-static __device__ __forceinline__ uint2 train_find_varlen_bounds(
-    const uint* cu_seqlens,
-    uint tok,
-    uint hi_bound
+TENSA_KERNEL_BOUNDS(128, 4) sdpa_fwd_causal_varlen_fa2_d64_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k,
+    const bf16_t* __restrict__ v,
+    const uint* __restrict__ cu_seqlens,
+    bf16_t* __restrict__ out,
+    float* __restrict__ lse_out,
+    const SdpaVarlenParams p
 ) {
-    uint lo = 0u;
-    uint hi = hi_bound;
-    while (lo + 1u < hi) {
-        uint mid = (lo + hi) >> 1;
-        if (__ldg(cu_seqlens + mid) <= tok) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    return make_uint2(__ldg(cu_seqlens + lo), __ldg(cu_seqlens + lo + 1u));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const SdpaFwdParams fp = { p.total_tokens, p.total_tokens, p.n_heads, p.kv_heads, p.head_dim, 0u, p.scale, 0u };
+    const uint hi_bound = (p.num_seqs > 0u) ? p.num_seqs : p.total_tokens;
+    train_sdpa_fwd_causal_fa2_impl<64u, 64u, true>(
+        q, k, v, out, lse_out, fp, threadgroup_position_in_grid(), cu_seqlens, hi_bound);
+#else
+    (void)q; (void)k; (void)v; (void)cu_seqlens; (void)out; (void)lse_out; (void)p;
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 2) sdpa_fwd_causal_varlen_fa2_d128_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k,
+    const bf16_t* __restrict__ v,
+    const uint* __restrict__ cu_seqlens,
+    bf16_t* __restrict__ out,
+    float* __restrict__ lse_out,
+    const SdpaVarlenParams p
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const SdpaFwdParams fp = { p.total_tokens, p.total_tokens, p.n_heads, p.kv_heads, p.head_dim, 0u, p.scale, 0u };
+    const uint hi_bound = (p.num_seqs > 0u) ? p.num_seqs : p.total_tokens;
+    train_sdpa_fwd_causal_fa2_impl<128u, 64u, true>(
+        q, k, v, out, lse_out, fp, threadgroup_position_in_grid(), cu_seqlens, hi_bound);
+#else
+    (void)q; (void)k; (void)v; (void)cu_seqlens; (void)out; (void)lse_out; (void)p;
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) sdpa_bwd_dq_varlen_fa2_d64_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k,
+    const bf16_t* __restrict__ v,
+    const bf16_t* __restrict__ o,
+    const bf16_t* __restrict__ do_in,
+    const uint* __restrict__ cu_seqlens,
+    bf16_t* __restrict__ dq,
+    float* __restrict__ lse_buf,
+    float* __restrict__ delta_out,
+    const SdpaVarlenParams p
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const SdpaBwdParams bp = { p.total_tokens, p.total_tokens, p.n_heads, p.kv_heads, p.head_dim, 1u, 0u, p.accumulate_kv, p.scale, 0u, 0u, 0u };
+    const uint hi_bound = (p.num_seqs > 0u) ? p.num_seqs : p.total_tokens;
+    train_sdpa_bwd_dq_fa2_impl<64u, true>(
+        q, k, v, o, do_in, dq, lse_buf, delta_out, bp, threadgroup_position_in_grid(), cu_seqlens, hi_bound);
+#else
+    (void)q; (void)k; (void)v; (void)o; (void)do_in; (void)cu_seqlens; (void)dq; (void)lse_buf; (void)delta_out; (void)p;
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dq_varlen_fa2_d128_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k,
+    const bf16_t* __restrict__ v,
+    const bf16_t* __restrict__ o,
+    const bf16_t* __restrict__ do_in,
+    const uint* __restrict__ cu_seqlens,
+    bf16_t* __restrict__ dq,
+    float* __restrict__ lse_buf,
+    float* __restrict__ delta_out,
+    const SdpaVarlenParams p
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const SdpaBwdParams bp = { p.total_tokens, p.total_tokens, p.n_heads, p.kv_heads, p.head_dim, 1u, 0u, p.accumulate_kv, p.scale, 0u, 0u, 0u };
+    const uint hi_bound = (p.num_seqs > 0u) ? p.num_seqs : p.total_tokens;
+    train_sdpa_bwd_dq_fa2_impl<128u, true>(
+        q, k, v, o, do_in, dq, lse_buf, delta_out, bp, threadgroup_position_in_grid(), cu_seqlens, hi_bound);
+#else
+    (void)q; (void)k; (void)v; (void)o; (void)do_in; (void)cu_seqlens; (void)dq; (void)lse_buf; (void)delta_out; (void)p;
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) sdpa_bwd_dq_varlen_fa2_d64_with_lse_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k,
+    const bf16_t* __restrict__ v,
+    const bf16_t* __restrict__ o,
+    const bf16_t* __restrict__ do_in,
+    const uint* __restrict__ cu_seqlens,
+    bf16_t* __restrict__ dq,
+    float* __restrict__ lse_buf,
+    float* __restrict__ delta_out,
+    const SdpaVarlenParams p
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const SdpaBwdParams bp = { p.total_tokens, p.total_tokens, p.n_heads, p.kv_heads, p.head_dim, 1u, 0u, p.accumulate_kv, p.scale, 1u, 0u, 0u };
+    const uint hi_bound = (p.num_seqs > 0u) ? p.num_seqs : p.total_tokens;
+    train_sdpa_bwd_dq_fa2_impl<64u, true>(
+        q, k, v, o, do_in, dq, lse_buf, delta_out, bp, threadgroup_position_in_grid(), cu_seqlens, hi_bound);
+#else
+    (void)q; (void)k; (void)v; (void)o; (void)do_in; (void)cu_seqlens; (void)dq; (void)lse_buf; (void)delta_out; (void)p;
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dq_varlen_fa2_d128_with_lse_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k,
+    const bf16_t* __restrict__ v,
+    const bf16_t* __restrict__ o,
+    const bf16_t* __restrict__ do_in,
+    const uint* __restrict__ cu_seqlens,
+    bf16_t* __restrict__ dq,
+    float* __restrict__ lse_buf,
+    float* __restrict__ delta_out,
+    const SdpaVarlenParams p
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const SdpaBwdParams bp = { p.total_tokens, p.total_tokens, p.n_heads, p.kv_heads, p.head_dim, 1u, 0u, p.accumulate_kv, p.scale, 1u, 0u, 0u };
+    const uint hi_bound = (p.num_seqs > 0u) ? p.num_seqs : p.total_tokens;
+    train_sdpa_bwd_dq_fa2_impl<128u, true>(
+        q, k, v, o, do_in, dq, lse_buf, delta_out, bp, threadgroup_position_in_grid(), cu_seqlens, hi_bound);
+#else
+    (void)q; (void)k; (void)v; (void)o; (void)do_in; (void)cu_seqlens; (void)dq; (void)lse_buf; (void)delta_out; (void)p;
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dkv_varlen_fa2_d64_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k,
+    const bf16_t* __restrict__ v,
+    const bf16_t* __restrict__ do_in,
+    const float* __restrict__ lse_in,
+    const float* __restrict__ delta_in,
+    const uint* __restrict__ cu_seqlens,
+    float* __restrict__ dk_f32,
+    float* __restrict__ dv_f32,
+    const SdpaVarlenParams p
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const SdpaBwdParams bp = { p.total_tokens, p.total_tokens, p.n_heads, p.kv_heads, p.head_dim, 1u, 0u, p.accumulate_kv, p.scale, 0u, 0u, 0u };
+    const uint hi_bound = (p.num_seqs > 0u) ? p.num_seqs : p.total_tokens;
+    train_sdpa_bwd_dkv_fa2_impl<64u, false, true>(
+        q, k, v, do_in, lse_in, delta_in, dk_f32, dv_f32, bp, threadgroup_position_in_grid(), cu_seqlens, hi_bound);
+#else
+    (void)q; (void)k; (void)v; (void)do_in; (void)lse_in; (void)delta_in; (void)cu_seqlens; (void)dk_f32; (void)dv_f32; (void)p;
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dkv_varlen_fa2_d128_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k,
+    const bf16_t* __restrict__ v,
+    const bf16_t* __restrict__ do_in,
+    const float* __restrict__ lse_in,
+    const float* __restrict__ delta_in,
+    const uint* __restrict__ cu_seqlens,
+    float* __restrict__ dk_f32,
+    float* __restrict__ dv_f32,
+    const SdpaVarlenParams p
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const SdpaBwdParams bp = { p.total_tokens, p.total_tokens, p.n_heads, p.kv_heads, p.head_dim, 1u, 0u, p.accumulate_kv, p.scale, 0u, 0u, 0u };
+    const uint hi_bound = (p.num_seqs > 0u) ? p.num_seqs : p.total_tokens;
+    train_sdpa_bwd_dkv_fa2_impl<128u, false, true>(
+        q, k, v, do_in, lse_in, delta_in, dk_f32, dv_f32, bp, threadgroup_position_in_grid(), cu_seqlens, hi_bound);
+#else
+    (void)q; (void)k; (void)v; (void)do_in; (void)lse_in; (void)delta_in; (void)cu_seqlens; (void)dk_f32; (void)dv_f32; (void)p;
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dkv_varlen_fa2_d64_splith_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k,
+    const bf16_t* __restrict__ v,
+    const bf16_t* __restrict__ do_in,
+    const float* __restrict__ lse_in,
+    const float* __restrict__ delta_in,
+    const uint* __restrict__ cu_seqlens,
+    float* __restrict__ dk_f32,
+    float* __restrict__ dv_f32,
+    const SdpaVarlenParams p
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const SdpaBwdParams bp = { p.total_tokens, p.total_tokens, p.n_heads, p.kv_heads, p.head_dim, 1u, 0u, p.accumulate_kv, p.scale, 0u, 0u, 0u };
+    const uint hi_bound = (p.num_seqs > 0u) ? p.num_seqs : p.total_tokens;
+    train_sdpa_bwd_dkv_fa2_impl<64u, true, true>(
+        q, k, v, do_in, lse_in, delta_in, dk_f32, dv_f32, bp, threadgroup_position_in_grid(), cu_seqlens, hi_bound);
+#else
+    (void)q; (void)k; (void)v; (void)do_in; (void)lse_in; (void)delta_in; (void)cu_seqlens; (void)dk_f32; (void)dv_f32; (void)p;
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dkv_varlen_fa2_d128_splith_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k,
+    const bf16_t* __restrict__ v,
+    const bf16_t* __restrict__ do_in,
+    const float* __restrict__ lse_in,
+    const float* __restrict__ delta_in,
+    const uint* __restrict__ cu_seqlens,
+    float* __restrict__ dk_f32,
+    float* __restrict__ dv_f32,
+    const SdpaVarlenParams p
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const SdpaBwdParams bp = { p.total_tokens, p.total_tokens, p.n_heads, p.kv_heads, p.head_dim, 1u, 0u, p.accumulate_kv, p.scale, 0u, 0u, 0u };
+    const uint hi_bound = (p.num_seqs > 0u) ? p.num_seqs : p.total_tokens;
+    train_sdpa_bwd_dkv_fa2_impl<128u, true, true>(
+        q, k, v, do_in, lse_in, delta_in, dk_f32, dv_f32, bp, threadgroup_position_in_grid(), cu_seqlens, hi_bound);
+#else
+    (void)q; (void)k; (void)v; (void)do_in; (void)lse_in; (void)delta_in; (void)cu_seqlens; (void)dk_f32; (void)dv_f32; (void)p;
+#endif
 }
 
 TENSA_KERNEL_BOUNDS(32, 8) sdpa_fwd_causal_varlen_bf16(
