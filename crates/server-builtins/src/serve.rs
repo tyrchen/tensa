@@ -44,10 +44,20 @@ pub fn f5_tts_vocos_file(explicit: Option<&std::path::Path>) -> Option<std::path
     crate::f5tts::resolve_vocos_file(explicit)
 }
 
-#[cfg(any(feature = "realtime", feature = "decide", feature = "embed"))]
+#[cfg(any(
+    feature = "realtime",
+    feature = "decide",
+    feature = "embed",
+    feature = "rerank"
+))]
 pub use legacy::DaemonPlugin;
 
-#[cfg(any(feature = "realtime", feature = "decide", feature = "embed"))]
+#[cfg(any(
+    feature = "realtime",
+    feature = "decide",
+    feature = "embed",
+    feature = "rerank"
+))]
 mod legacy {
     use std::path::PathBuf;
 
@@ -74,6 +84,8 @@ mod legacy {
         ),
         #[cfg(feature = "embed")]
         Embed(Option<PathBuf>, String, bool),
+        #[cfg(feature = "rerank")]
+        Rerank(Option<PathBuf>, String),
     }
 
     fn plugin_to_adapter(reg: PluginRegistration) -> AdapterRegistration {
@@ -97,6 +109,8 @@ mod legacy {
                 Self::Decide(..) => CapabilityGroup::DECIDE,
                 #[cfg(feature = "embed")]
                 Self::Embed(..) => CapabilityGroup::EMBED,
+                #[cfg(feature = "rerank")]
+                Self::Rerank(..) => "rerank",
             };
             CapabilityGroup::new(slug).ok()
         }
@@ -162,6 +176,11 @@ mod legacy {
                     *vision,
                 )
                 .register_with(&mut pctx, ctx.mode)?,
+                #[cfg(feature = "rerank")]
+                Self::Rerank(dir, id) => {
+                    crate::rerank::RerankPlugin::new(ctx.backend.device(), dir.clone(), id.clone())
+                        .register_with(&mut pctx, ctx.mode)?
+                }
             };
             Ok(plugin_to_adapter(reg))
         }

@@ -11,6 +11,7 @@
 pub mod bidir;
 pub mod causal;
 pub mod dispatch;
+pub mod embed_rerank;
 pub mod error;
 pub mod lora;
 pub mod weights;
@@ -20,6 +21,12 @@ use std::{path::Path, sync::Arc};
 pub use bidir::BidirQwen3;
 pub use causal::CausalQwen3;
 pub use dispatch::{compute_scratch_bytes, encode_lora_pair, encode_quant_matmul};
+pub use embed_rerank::{
+    DEFAULT_RERANK_INSTRUCTION, QWEN3_RERANK_SUFFIX, Qwen3EmbedBackbone, Qwen3EmbedOptions,
+    Qwen3Embedder, Qwen3Pooling, Qwen3Reranker, RerankHit, format_qwen3_embed_instruction,
+    format_qwen3_rerank_prefix, format_qwen3_rerank_prompt, pool_hidden_states,
+    postprocess_embedding, rank_scores, yes_no_log_odds_score,
+};
 pub use error::{Qwen3Error, Result};
 pub use lora::{LoraAdapter, LoraLayer, LoraPair, load_lora_adapter};
 pub use weights::{
@@ -61,6 +68,19 @@ impl CausalQwen3<tensa_metal::MetalContext> {
     /// Returns [`Qwen3Error`] if Metal initialization or weight loading fails.
     pub fn load_metal(model_dir: &Path, max_kv_slots: usize) -> Result<Self> {
         let ctx = Arc::new(tensa_metal::MetalContext::new()?);
+        Self::load_with_metal_context(ctx, model_dir, max_kv_slots)
+    }
+
+    /// Loads a causal quantized Qwen3 model onto an existing shared Apple Metal context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Qwen3Error`] if pipeline compilation or weight loading fails.
+    pub fn load_with_metal_context(
+        ctx: Arc<tensa_metal::MetalContext>,
+        model_dir: &Path,
+        max_kv_slots: usize,
+    ) -> Result<Self> {
         let ops_lib = tensa_ops::metal::SharedOpsLibrary::load(Arc::clone(&ctx))?;
         let ops = tensa_ops::SharedInferOps::from_library(
             ops_lib.library(),
@@ -103,6 +123,19 @@ impl CausalQwen3<tensa_cuda::CudaContext> {
     /// Returns [`Qwen3Error`] if CUDA initialization or weight loading fails.
     pub fn load_cuda(model_dir: &Path, max_kv_slots: usize) -> Result<Self> {
         let ctx = Arc::new(<tensa_cuda::CudaContext as tensa_core::Backend>::open()?);
+        Self::load_with_cuda_context(ctx, model_dir, max_kv_slots)
+    }
+
+    /// Loads a causal quantized Qwen3 model onto an existing shared NVIDIA CUDA context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Qwen3Error`] if NVRTC compilation or weight loading fails.
+    pub fn load_with_cuda_context(
+        ctx: Arc<tensa_cuda::CudaContext>,
+        model_dir: &Path,
+        max_kv_slots: usize,
+    ) -> Result<Self> {
         let ops_lib = tensa_ops::cuda::SharedOpsLibrary::load(Arc::clone(&ctx))?;
         let ops = tensa_ops::SharedInferOps::from_library(
             ops_lib.library(),

@@ -45,6 +45,7 @@ pub struct CausalQwen3<B: Backend> {
     rope_offsets_buf: B::Buffer,
     write_slots_buf: B::Buffer,
     last_logits_buf: B::Buffer,
+    chunk_hidden_buf: B::Buffer,
     argmax_out_buf: B::Buffer,
     cached_prefix: Vec<u32>,
     cached_prefix_last_logits: Vec<f32>,
@@ -76,6 +77,8 @@ impl<B: Backend> CausalQwen3<B> {
         let rope_offsets_buf = ctx.alloc_buffer(PREFILL_CHUNK * 4, Placement::Host)?;
         let write_slots_buf = ctx.alloc_buffer(PREFILL_CHUNK * 4, Placement::Host)?;
         let last_logits_buf = ctx.alloc_buffer(cfg.vocab_size * 2, Placement::Host)?;
+        let chunk_hidden_buf =
+            ctx.alloc_buffer(PREFILL_CHUNK * cfg.hidden_size * 2, Placement::Host)?;
         let argmax_out_buf = ctx.alloc_buffer(PREFILL_CHUNK * 4, Placement::Host)?;
 
         Ok(Self {
@@ -93,6 +96,7 @@ impl<B: Backend> CausalQwen3<B> {
             rope_offsets_buf,
             write_slots_buf,
             last_logits_buf,
+            chunk_hidden_buf,
             argmax_out_buf,
             cached_prefix: Vec::new(),
             cached_prefix_last_logits: Vec::new(),
@@ -243,17 +247,15 @@ impl<B: Backend> CausalQwen3<B> {
         Ok(&self.cached_prefix_last_logits)
     }
 
-    /// Runs chunked causal forward over `tokens` starting at linear KV position `start_pos`,
-    /// writing K/V into slots `start_pos..start_pos + tokens.len()`, and returns FP32 logits
-    /// (`[vocab_size]`) for the final token only.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::Qwen3Error`] if `tokens` is empty, overflows `max_kv_slots`, or GPU fails.
-    pub fn forward_last_logits(&mut self, tokens: &[u32], start_pos: usize) -> Result<Vec<f32>> {
+    fn prepare_token_span(
+        &mut self,
+        kernel: &'static str,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<()> {
         if tokens.is_empty() {
             return Err(BackendError::InvalidArgs {
-                kernel: "CausalQwen3::forward_last_logits",
+                kernel,
                 reason: "empty token slice".to_owned(),
             }
             .into());
@@ -262,47 +264,110 @@ impl<B: Backend> CausalQwen3<B> {
             start_pos
                 .checked_add(tokens.len())
                 .ok_or_else(|| BackendError::InvalidArgs {
-                    kernel: "CausalQwen3::forward_last_logits",
-                    reason: format!(
-                        "start_pos ({start_pos}) + tokens.len() ({}) overflowed usize",
-                        tokens.len()
-                    ),
+                    kernel,
+                    reason: format!("start_pos ({start_pos}) + {} overflowed", tokens.len()),
                 })?;
         if end_pos > self.max_kv_slots {
             return Err(BackendError::InvalidArgs {
-                kernel: "CausalQwen3::forward_last_logits",
+                kernel,
                 reason: format!(
-                    "sequence end {end_pos} exceeds max_kv_slots {}",
+                    "sequence end {end_pos} > max_kv_slots {}",
                     self.max_kv_slots
                 ),
             }
             .into());
         }
-
         if start_pos < self.cached_prefix.len() {
             self.cached_prefix.truncate(start_pos);
             self.cached_prefix_last_logits.clear();
         }
+        Ok(())
+    }
 
+    fn run_causal_prefill_to_last(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        final_output: ChunkOutput,
+    ) -> Result<()> {
         let mut offset = 0usize;
         while offset < tokens.len() {
             let chunk_len = (tokens.len() - offset).min(PREFILL_CHUNK);
-            let is_last = offset + chunk_len == tokens.len();
+            let mode = if offset + chunk_len == tokens.len() {
+                final_output
+            } else {
+                ChunkOutput::KvOnly
+            };
             self.run_causal_chunk(
                 &tokens[offset..offset + chunk_len],
                 start_pos + offset,
-                if is_last {
-                    ChunkOutput::LastLogits
-                } else {
-                    ChunkOutput::KvOnly
-                },
+                mode,
             )?;
             offset += chunk_len;
         }
+        Ok(())
+    }
 
+    /// Runs chunked causal forward over `tokens` starting at linear KV position `start_pos`,
+    /// writing K/V into slots `start_pos..start_pos + tokens.len()`, and returns FP32 logits
+    /// (`[vocab_size]`) for the final token only.
+    ///
+    /// # Errors
+    /// Returns [`crate::Qwen3Error`] if `tokens` is empty, overflows `max_kv_slots`, or GPU fails.
+    pub fn forward_last_logits(&mut self, tokens: &[u32], start_pos: usize) -> Result<Vec<f32>> {
+        self.prepare_token_span("CausalQwen3::forward_last_logits", tokens, start_pos)?;
+        self.run_causal_prefill_to_last(tokens, start_pos, ChunkOutput::LastLogits)?;
         let out_f16 =
             read_host_vec::<B, f16>(&self.last_logits_buf, self.weights.config.vocab_size)?;
         Ok(out_f16.into_iter().map(f16::to_f32).collect())
+    }
+
+    /// Runs chunked causal forward over `tokens` starting at `start_pos` and returns the
+    /// post-`final_norm` FP32 hidden state (`[hidden_size]`) for the final token only.
+    ///
+    /// # Errors
+    /// Returns [`crate::Qwen3Error`] if `tokens` is empty, overflows `max_kv_slots`, or GPU fails.
+    pub fn forward_last_hidden_f32(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<Vec<f32>> {
+        self.prepare_token_span("CausalQwen3::forward_last_hidden_f32", tokens, start_pos)?;
+        self.run_causal_prefill_to_last(tokens, start_pos, ChunkOutput::LastHidden)?;
+        let out_f16 =
+            read_host_vec::<B, f16>(&self.chunk_hidden_buf, self.weights.config.hidden_size)?;
+        Ok(out_f16.into_iter().map(f16::to_f32).collect())
+    }
+
+    /// Runs chunked causal forward over `tokens` starting at `start_pos` and returns row-major
+    /// post-`final_norm` FP32 hidden states (`[tokens.len(), hidden_size]`).
+    ///
+    /// # Errors
+    /// Returns [`crate::Qwen3Error`] if `tokens` is empty, overflows `max_kv_slots`, or GPU fails.
+    pub fn forward_hidden_f32(&mut self, tokens: &[u32], start_pos: usize) -> Result<Vec<f32>> {
+        self.prepare_token_span("CausalQwen3::forward_hidden_f32", tokens, start_pos)?;
+        let h = self.weights.config.hidden_size;
+        let total = tokens
+            .len()
+            .checked_mul(h)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "CausalQwen3::forward_hidden_f32",
+                reason: "tokens.len() * hidden_size overflowed usize".to_owned(),
+            })?;
+        let mut out = Vec::with_capacity(total);
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let chunk_len = (tokens.len() - offset).min(PREFILL_CHUNK);
+            self.run_causal_chunk(
+                &tokens[offset..offset + chunk_len],
+                start_pos + offset,
+                ChunkOutput::AllHidden,
+            )?;
+            let chunk = read_host_vec::<B, f16>(&self.chunk_hidden_buf, chunk_len * h)?;
+            out.extend(chunk.into_iter().map(f16::to_f32));
+            offset += chunk_len;
+        }
+        Ok(out)
     }
 
     /// Runs causal forward over `tokens` starting at `start_pos` and returns the GPU-computed
@@ -310,37 +375,12 @@ impl<B: Backend> CausalQwen3<B> {
     /// GPU->CPU transfer; ideal for `k=8` PLD speculative verification).
     ///
     /// # Errors
-    ///
     /// Returns [`crate::Qwen3Error`] if sequence overflows `max_kv_slots` or GPU execution fails.
     pub fn forward_argmax_seq(&mut self, tokens: &[u32], start_pos: usize) -> Result<Vec<u32>> {
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
-        let end_pos =
-            start_pos
-                .checked_add(tokens.len())
-                .ok_or_else(|| BackendError::InvalidArgs {
-                    kernel: "CausalQwen3::forward_argmax_seq",
-                    reason: format!(
-                        "start_pos ({start_pos}) + tokens.len() ({}) overflowed usize",
-                        tokens.len()
-                    ),
-                })?;
-        if end_pos > self.max_kv_slots {
-            return Err(BackendError::InvalidArgs {
-                kernel: "CausalQwen3::forward_argmax_seq",
-                reason: format!(
-                    "sequence end {end_pos} exceeds max_kv_slots {}",
-                    self.max_kv_slots
-                ),
-            }
-            .into());
-        }
-
-        if start_pos < self.cached_prefix.len() {
-            self.cached_prefix.truncate(start_pos);
-            self.cached_prefix_last_logits.clear();
-        }
+        self.prepare_token_span("CausalQwen3::forward_argmax_seq", tokens, start_pos)?;
 
         let mut results = Vec::with_capacity(tokens.len());
         let mut offset = 0usize;
@@ -805,13 +845,13 @@ impl<B: Backend> CausalQwen3<B> {
         Ok(())
     }
 
-    fn encode_causal_output(
-        &self,
+    fn encode_causal_output<'a>(
+        &'a self,
         batch: &mut B::Batch,
         m: usize,
         output_mode: ChunkOutput,
         hidden_slot: ArenaSlot,
-        v: &CausalScratchViews<'_, B>,
+        v: &CausalScratchViews<'a, B>,
     ) -> Result<()> {
         let cfg = &self.weights.config;
         let wa = &self.weights.weight_arena;
@@ -825,37 +865,55 @@ impl<B: Backend> CausalQwen3<B> {
         };
         match output_mode {
             ChunkOutput::KvOnly => Ok(()),
-            ChunkOutput::LastLogits => {
+            ChunkOutput::LastLogits | ChunkOutput::LastHidden => {
                 let arena = self.arena.as_ref().ok_or_else(|| {
                     BackendError::Execution("causal scratch arena not initialized".to_owned())
                 })?;
-                let last_row_off = (m - 1) * cfg.hidden_size * 2;
+                let row_bytes = cfg.hidden_size * 2;
                 let last_h = arena.view(ArenaSlot {
-                    offset: hidden_slot.offset + last_row_off,
-                    len_bytes: cfg.hidden_size * 2,
+                    offset: hidden_slot.offset + (m - 1) * row_bytes,
+                    len_bytes: row_bytes,
                 })?;
+                let norm_out = if output_mode == ChunkOutput::LastHidden {
+                    self.chunk_hidden_buf.slice(0, row_bytes)?
+                } else {
+                    v.normed
+                };
                 self.ops.rms_norm(
                     batch,
                     last_h,
                     self.weights.final_norm.view::<B>(wa)?,
-                    v.normed,
+                    norm_out,
                     InferNormParams {
                         m: 1,
                         d: h_u32,
                         eps: cfg.rms_norm_eps,
                     },
                 )?;
-                encode_quant_matmul(
-                    &self.ops,
+                if output_mode == ChunkOutput::LastLogits {
+                    encode_quant_matmul(
+                        &self.ops,
+                        batch,
+                        v.normed,
+                        wa,
+                        self.weights.lm_head_weights(),
+                        self.last_logits_buf.view(),
+                        1,
+                        false,
+                        false,
+                    )?;
+                }
+                Ok(())
+            }
+            ChunkOutput::AllHidden => {
+                self.ops.rms_norm(
                     batch,
-                    v.normed,
-                    wa,
-                    self.weights.lm_head_weights(),
-                    self.last_logits_buf.view(),
-                    1,
-                    false,
-                    false,
-                )
+                    v.hidden,
+                    self.weights.final_norm.view::<B>(wa)?,
+                    self.chunk_hidden_buf.slice(0, m * cfg.hidden_size * 2)?,
+                    norm_p,
+                )?;
+                Ok(())
             }
             ChunkOutput::ArgmaxAll => {
                 let (Some(logits_v), Some(pvals_v), Some(pidxs_v)) =
@@ -985,6 +1043,8 @@ struct CausalScratchViews<'a, B: Backend> {
 enum ChunkOutput {
     KvOnly,
     LastLogits,
+    LastHidden,
+    AllHidden,
     ArgmaxAll,
 }
 

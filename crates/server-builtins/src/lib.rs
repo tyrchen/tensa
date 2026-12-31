@@ -85,6 +85,9 @@ pub mod qwen4;
 #[cfg(feature = "realtime")]
 #[doc(hidden)]
 pub mod realtime;
+#[cfg(any(feature = "rerank", test))]
+#[doc(hidden)]
+pub mod rerank;
 #[doc(hidden)]
 pub mod serve;
 #[cfg(feature = "svg")]

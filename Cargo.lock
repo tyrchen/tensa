@@ -8946,6 +8946,7 @@ dependencies = [
  "tensa-movieroll",
  "tensa-nemotron",
  "tensa-ops",
+ "tensa-qwen3",
  "tensa-qwen4",
  "tensa-runtime",
  "tensa-script",

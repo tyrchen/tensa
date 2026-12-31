@@ -103,6 +103,10 @@ embed = [
     "dep:base64",
     "dep:tensa-embedding-gemma2",
 ]
+rerank = [
+    "dep:tensa-qwen3",
+    "dep:tokenizers",
+]
 hf_io = [
     "dep:anyhow",
     "dep:base64",
@@ -150,6 +154,7 @@ cuda = [
     "tensa-llada3-live?/cuda",
     "tensa-strands-decider?/cuda",
     "tensa-embedding-gemma2?/cuda",
+    "tensa-qwen3?/cuda",
     "tensa-wan?/cuda",
     "tensa-movieroll?/cuda",
 ]
@@ -195,6 +200,7 @@ tensa-lm-train = { workspace = true, optional = true }
 tensa-ltx = { workspace = true, optional = true }
 tensa-movieroll = { workspace = true, optional = true }
 tensa-ops = { workspace = true, optional = true }
+tensa-qwen3 = { workspace = true, optional = true }
 tensa-qwen4 = { workspace = true, optional = true }
 tensa-runtime.workspace = true
 tensa-script = { workspace = true, optional = true }
@@ -206,6 +212,7 @@ tensa-voxcpm = { workspace = true, optional = true }
 tensa-wan = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
+tokenizers = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "signal"] }
 tower-http.workspace = true
 tracing.workspace = true
