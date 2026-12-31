@@ -160,6 +160,61 @@ impl MetalBuildConfig {
         self.const_name = name.into();
         self
     }
+
+    /// Sets a crate-specific environment variable checked before `TENSA_METAL_BIN`.
+    #[must_use]
+    pub fn metal_bin_env(mut self, env_var: impl Into<String>) -> Self {
+        self.metal_bin_env = Some(env_var.into());
+        self
+    }
+
+    /// Sets a crate-specific environment variable checked before `TENSA_METALLIB_BIN`.
+    #[must_use]
+    pub fn metallib_bin_env(mut self, env_var: impl Into<String>) -> Self {
+        self.metallib_bin_env = Some(env_var.into());
+        self
+    }
+
+    /// Sets both crate-specific compiler override environment variables from a common uppercase
+    /// prefix: `<prefix>_METAL_BIN` and `<prefix>_METALLIB_BIN`.
+    #[must_use]
+    pub fn tool_env_prefix(self, prefix: &str) -> Self {
+        self.metal_bin_env(format!("{prefix}_METAL_BIN"))
+            .metallib_bin_env(format!("{prefix}_METALLIB_BIN"))
+    }
+
+    /// Compiles shaders according to `self`, exiting the build script with a Cargo error
+    /// diagnostic if compilation fails.
+    pub fn compile_or_exit(&self) {
+        if let Err(err) = compile_shaders(self) {
+            println!(
+                "cargo::error=failed to compile `{}` Metal shaders: {err}",
+                self.library_name
+            );
+            std::process::exit(1);
+        }
+    }
+
+    /// Same as [`Self::compile_or_exit`], but returns immediately as a no-op whenever
+    /// `CARGO_CFG_TARGET_OS` is not `"macos"` (for macOS-only model shader crates).
+    pub fn compile_macos_only_or_exit(&self) {
+        if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+            return;
+        }
+        self.compile_or_exit();
+    }
+}
+
+/// Declarative one-liner for standard model crate `build.rs` scripts compiling
+/// `<CARGO_MANIFEST_DIR>/shaders` across macOS and iOS targets.
+pub fn compile_model_shaders(library_name: &str, tiers: ShaderTiers) {
+    MetalBuildConfig::new(library_name, tiers).compile_or_exit();
+}
+
+/// Declarative one-liner for macOS-only model crate `build.rs` scripts compiling
+/// `<CARGO_MANIFEST_DIR>/shaders` (no-op when cross-compiling to non-macOS targets).
+pub fn compile_macos_model_shaders(library_name: &str, tiers: ShaderTiers) {
+    MetalBuildConfig::new(library_name, tiers).compile_macos_only_or_exit();
 }
 
 /// Compiles all `.metal` shaders described by `config` into `.metallib` files in `OUT_DIR` and
@@ -858,6 +913,21 @@ fn compile_metal_to_air(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builder_configures_tool_env_prefix_and_default_const_name() {
+        let cfg = MetalBuildConfig::new("cohere_transcribe", ShaderTiers::Metal3And4)
+            .tool_env_prefix("COHERE_TRANSCRIBE");
+        assert_eq!(cfg.const_name, "COHERE_TRANSCRIBE_METALLIB");
+        assert_eq!(
+            cfg.metal_bin_env.as_deref(),
+            Some("COHERE_TRANSCRIBE_METAL_BIN")
+        );
+        assert_eq!(
+            cfg.metallib_bin_env.as_deref(),
+            Some("COHERE_TRANSCRIBE_METALLIB_BIN")
+        );
+    }
 
     #[test]
     fn apple_target_maps_macos_ios_device_and_simulator() {

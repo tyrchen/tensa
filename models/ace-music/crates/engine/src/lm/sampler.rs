@@ -1,7 +1,15 @@
 //! Exact float32 stage-masked sampling pipeline with frequency-powered window repetition penalty,
-//! exact Top-K (lowest-ID tie-break), and Top-P nucleus truncation (`clade:RES-186`).
+//! exact Top-K (lowest-ID tie-break), and Top-P nucleus truncation backed by
+//! `tensa-model-kit::sampler` (`clade:RES-186`).
 
 use std::collections::HashMap;
+
+use tensa_model_kit::{
+    SamplerConfig, SamplingRng, apply_window_frequency_repetition_penalty,
+    sample_from_distribution as kit_sample_from_distribution,
+    truncated_candidates as kit_truncated_candidates,
+    truncated_distribution as kit_truncated_distribution,
+};
 
 use crate::{
     core::{SamplingParams, Stage},
@@ -91,76 +99,49 @@ pub fn apply_stage_vocab_mask(logits: &mut [f32], stage: Stage, vocab: &VocabLay
 
 /// Applies frequency-powered window repetition penalty strictly in FP32 over the trailing `window`
 /// tokens generated in the **current stage** (`clade:RES-186` §1.3).
-///
-/// For each distinct token `t` appearing `c` times in the trailing window:
-/// - `factor = (penalty as f64).powi(c) as f32`
-/// - `logit[t] < 0.0 => logit[t] *= factor`
-/// - `logit[t] >= 0.0 => logit[t] /= factor`
 pub fn apply_window_repetition_penalty(
     logits: &mut [f32],
     recent_stage_tokens: &[u32],
     penalty: f32,
     window: usize,
 ) {
-    if window == 0 || penalty <= 1.0 || recent_stage_tokens.is_empty() {
-        return;
-    }
-    let start = recent_stage_tokens.len().saturating_sub(window);
-    let Some(tail) = recent_stage_tokens.get(start..) else {
-        return;
-    };
-
-    let mut counts: HashMap<u32, i32> = HashMap::new();
-    for &tok in tail {
-        let entry = counts.entry(tok).or_insert(0);
-        *entry = entry.saturating_add(1);
-    }
-
-    let base = f64::from(penalty);
-    for (tok, count) in counts {
-        if let Some(logit) = logits.get_mut(tok as usize)
-            && logit.is_finite()
-        {
-            #[allow(clippy::cast_possible_truncation)]
-            let factor = base.powi(count) as f32;
-            if *logit < 0.0 {
-                *logit *= factor;
-            } else {
-                *logit /= factor;
-            }
-        }
-    }
+    apply_window_frequency_repetition_penalty(logits, recent_stage_tokens, penalty, window);
 }
 
 /// Deterministic `SplitMix64` PRNG for reproducible token sampling without external state drift.
 #[derive(Debug, Clone)]
 pub struct DeterministicRng {
-    state: u64,
+    inner: SamplingRng,
 }
 
 impl DeterministicRng {
     /// Initializes RNG from a 64-bit seed.
     #[must_use]
     pub const fn new(seed: u64) -> Self {
-        Self { state: seed }
+        Self {
+            inner: SamplingRng::from_raw_state(seed),
+        }
     }
 
     /// Generates the next 64-bit pseudorandom integer.
-    pub fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+    pub const fn next_u64(&mut self) -> u64 {
+        self.inner.next_u64()
     }
 
     /// Uniform `f32` in `[0.0, 1.0)`.
     pub fn next_f32(&mut self) -> f32 {
-        // 24 bits of mantissa precision
-        let bits = (self.next_u64() >> 40) as u32;
-        #[allow(clippy::cast_precision_loss)]
-        let u = (bits as f32) * (1.0 / 16_777_216.0);
-        u
+        self.inner.next_f32()
+    }
+}
+
+fn to_kit_config(params: &SamplingParams) -> SamplerConfig {
+    SamplerConfig {
+        temperature: params.temperature.max(1e-5),
+        top_k: params.top_k.max(1),
+        top_p: params.top_p.clamp(0.01, 1.0),
+        min_p: 0.0,
+        repetition_penalty: 1.0,
+        seed: 0,
     }
 }
 
@@ -176,89 +157,9 @@ pub fn truncated_distribution(
     logits: &[f32],
     params: &SamplingParams,
 ) -> LmResult<Vec<(u32, f32)>> {
-    if logits.is_empty() {
-        return Err(LmError::NumericalInstability(
-            "empty logits slice".to_owned(),
-        ));
-    }
-
-    let inv_temp = 1.0f32 / params.temperature.max(1e-5);
-    let mut max_scaled = f32::NEG_INFINITY;
-    for &v in logits {
-        if v.is_nan() {
-            return Err(LmError::NumericalInstability(
-                "NaN logit encountered".to_owned(),
-            ));
-        }
-        if v.is_finite() {
-            let s = v * inv_temp;
-            if s > max_scaled {
-                max_scaled = s;
-            }
-        }
-    }
-    if !max_scaled.is_finite() {
-        return Err(LmError::NumericalInstability(
-            "all logits masked to -inf".to_owned(),
-        ));
-    }
-
-    let mut pairs: Vec<(u32, f32)> = Vec::with_capacity(logits.len());
-    let mut sum_exp = 0.0f64;
-    for (idx, &v) in logits.iter().enumerate() {
-        if v.is_finite() {
-            let e = (v * inv_temp - max_scaled).exp();
-            if e > 0.0 {
-                let id = u32::try_from(idx).map_err(|_| {
-                    LmError::NumericalInstability(format!("vocab index {idx} exceeds u32"))
-                })?;
-                sum_exp += f64::from(e);
-                pairs.push((id, e));
-            }
-        }
-    }
-    if sum_exp <= 0.0 || pairs.is_empty() {
-        return Err(LmError::NumericalInstability(
-            "zero softmax partition sum".to_owned(),
-        ));
-    }
-
-    // Exact Top-K with deterministic lowest-ID tie-breaking in O(V + K log K) instead of O(V log
-    // V).
-    let cmp_pair = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
-    let keep_k = params.top_k.max(1).min(pairs.len());
-    if keep_k < pairs.len() {
-        pairs.select_nth_unstable_by(keep_k - 1, cmp_pair);
-        pairs.truncate(keep_k);
-    }
-    pairs.sort_unstable_by(cmp_pair);
-
-    let top_k_sum: f64 = pairs.iter().map(|&(_, e)| f64::from(e)).sum();
-    if top_k_sum <= 0.0 {
-        return Err(LmError::NumericalInstability("zero top-k mass".to_owned()));
-    }
-
-    // Exact Top-P over renormalized Top-K probabilities (inclusive of crossing token).
-    let top_p_limit = f64::from(params.top_p.clamp(0.01, 1.0)) * top_k_sum;
-    let mut cum = 0.0f64;
-    let mut keep_p = 0usize;
-    for &(_, e) in &pairs {
-        keep_p += 1;
-        cum += f64::from(e);
-        if cum >= top_p_limit {
-            break;
-        }
-    }
-    pairs.truncate(keep_p.max(1));
-
-    let final_sum: f64 = pairs.iter().map(|&(_, e)| f64::from(e)).sum();
-    for (_, p) in &mut pairs {
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            *p = (f64::from(*p) / final_sum) as f32;
-        }
-    }
-    Ok(pairs)
+    let cfg = to_kit_config(params);
+    kit_truncated_distribution(logits, &cfg)
+        .map_err(|e| LmError::NumericalInstability(e.to_string()))
 }
 
 /// Samples a single token ID from `logits` using the exact truncated FP32 distribution.
@@ -271,17 +172,7 @@ pub fn sample_from_logits(
     rng: &mut DeterministicRng,
 ) -> LmResult<u32> {
     let dist = truncated_distribution(logits, params)?;
-    let u = f64::from(rng.next_f32());
-    let mut acc = 0.0f64;
-    for &(id, prob) in &dist {
-        acc += f64::from(prob);
-        if u < acc {
-            return Ok(id);
-        }
-    }
-    dist.last()
-        .map(|&(id, _)| id)
-        .ok_or_else(|| LmError::NumericalInstability("empty distribution".to_owned()))
+    sample_from_distribution(&dist, rng)
 }
 
 /// Draws one token ID from a normalized truncated distribution `[(token_id, prob)]`.
@@ -289,17 +180,8 @@ pub fn sample_from_logits(
 /// # Errors
 /// Returns [`LmError::NumericalInstability`] if `dist` is empty.
 pub fn sample_from_distribution(dist: &[(u32, f32)], rng: &mut DeterministicRng) -> LmResult<u32> {
-    let u = f64::from(rng.next_f32());
-    let mut acc = 0.0f64;
-    for &(id, prob) in dist {
-        acc += f64::from(prob);
-        if u < acc {
-            return Ok(id);
-        }
-    }
-    dist.last()
-        .map(|&(id, _)| id)
-        .ok_or_else(|| LmError::NumericalInstability("empty distribution".to_owned()))
+    kit_sample_from_distribution(dist, &mut rng.inner)
+        .map_err(|e| LmError::NumericalInstability(e.to_string()))
 }
 
 /// Computes the exact truncated FP32 probability distribution strictly over the `32,768` music
@@ -354,91 +236,24 @@ pub fn truncated_music_distribution(
         }
     }
 
-    let inv_temp = 1.0f32 / params.temperature.max(1e-5);
-    let mut max_scaled = f32::NEG_INFINITY;
-    for &v in music_logits.iter().chain([&eos_logit, &im_end_logit]) {
-        if v.is_nan() {
-            return Err(LmError::NumericalInstability(
-                "NaN logit encountered".to_owned(),
-            ));
-        }
-        if v.is_finite() {
-            let s = v * inv_temp;
-            if s > max_scaled {
-                max_scaled = s;
-            }
-        }
-    }
-    if !max_scaled.is_finite() {
-        return Err(LmError::NumericalInstability(
-            "all music logits masked to -inf".to_owned(),
-        ));
-    }
-
-    let mut pairs: Vec<(u32, f32)> = Vec::with_capacity(music_logits.len() + 2);
-    let mut sum_exp = 0.0f64;
+    let mut candidates: Vec<(u32, f32)> = Vec::with_capacity(music_logits.len() + 2);
     let first = vocab.first_music_id;
     for (idx, &v) in music_logits.iter().enumerate() {
-        if v.is_finite() {
-            let e = (v * inv_temp - max_scaled).exp();
-            if e > 0.0 {
-                #[allow(clippy::cast_possible_truncation)]
-                let id = first + (idx as u32);
-                sum_exp += f64::from(e);
-                pairs.push((id, e));
-            }
-        }
+        #[allow(clippy::cast_possible_truncation)]
+        candidates.push((first + (idx as u32), v));
     }
     for (id, v) in [
         (vocab.eos_token_id, eos_logit),
         (vocab.im_end_token_id, im_end_logit),
     ] {
-        if (id < vocab.first_music_id || id > vocab.last_music_id) && v.is_finite() {
-            let e = (v * inv_temp - max_scaled).exp();
-            if e > 0.0 {
-                sum_exp += f64::from(e);
-                pairs.push((id, e));
-            }
+        if id < vocab.first_music_id || id > vocab.last_music_id {
+            candidates.push((id, v));
         }
     }
-    if sum_exp <= 0.0 || pairs.is_empty() {
-        return Err(LmError::NumericalInstability(
-            "zero softmax partition sum".to_owned(),
-        ));
-    }
 
-    let cmp_pair = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
-    let keep_k = params.top_k.max(1).min(pairs.len());
-    if keep_k < pairs.len() {
-        pairs.select_nth_unstable_by(keep_k - 1, cmp_pair);
-        pairs.truncate(keep_k);
-    }
-    pairs.sort_unstable_by(cmp_pair);
-
-    let top_k_sum: f64 = pairs.iter().map(|&(_, e)| f64::from(e)).sum();
-    if top_k_sum <= 0.0 {
-        return Err(LmError::NumericalInstability("zero top-k mass".to_owned()));
-    }
-    let top_p_limit = f64::from(params.top_p.clamp(0.01, 1.0)) * top_k_sum;
-    let mut cum = 0.0f64;
-    let mut keep_p = 0usize;
-    for &(_, e) in &pairs {
-        keep_p += 1;
-        cum += f64::from(e);
-        if cum >= top_p_limit {
-            break;
-        }
-    }
-    pairs.truncate(keep_p.max(1));
-
-    let final_sum: f64 = pairs.iter().map(|&(_, e)| f64::from(e)).sum();
-    for (_, p) in &mut pairs {
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            *p = (f64::from(*p) / final_sum) as f32;
-        }
-    }
-    Ok(pairs)
+    let cfg = to_kit_config(params);
+    kit_truncated_candidates(&candidates, &cfg)
+        .map_err(|e| LmError::NumericalInstability(e.to_string()))
 }
 
 /// Fast-path `Stage::Music` sampler operating strictly on the `32,768` active music logits plus

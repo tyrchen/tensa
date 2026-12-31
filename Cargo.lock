@@ -7978,6 +7978,7 @@ dependencies = [
  "tensa-cuda",
  "tensa-metal",
  "tensa-metal-build",
+ "tensa-model-kit",
  "tensa-ops",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",
@@ -8094,6 +8095,7 @@ dependencies = [
  "tensa-hub",
  "tensa-metal",
  "tensa-metal-build",
+ "tensa-model-kit",
  "tensa-ops",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",
@@ -8462,6 +8464,7 @@ dependencies = [
  "tensa-cuda",
  "tensa-metal",
  "tensa-metal-build",
+ "tensa-model-kit",
  "tensa-ops",
  "thiserror 2.0.21",
  "tokio",
@@ -8578,6 +8581,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-model-kit"
+version = "0.20.0"
+dependencies = [
+ "half",
+ "proptest",
+ "safetensors",
+ "serde",
+ "tempfile",
+ "tensa-core",
+ "tensa-cpu",
+ "tensa-cuda",
+ "tensa-hub",
+ "tensa-metal",
+ "tensa-ops",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "tensa-movieroll"
 version = "0.20.0"
 dependencies = [
@@ -8615,6 +8637,7 @@ dependencies = [
  "tensa-core",
  "tensa-cuda",
  "tensa-metal",
+ "tensa-model-kit",
  "tensa-ops",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",
@@ -8972,6 +8995,7 @@ dependencies = [
  "tensa-hub",
  "tensa-metal",
  "tensa-metal-build",
+ "tensa-model-kit",
  "tensa-ops",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",
@@ -9015,6 +9039,7 @@ dependencies = [
  "tensa-hub",
  "tensa-metal",
  "tensa-metal-build",
+ "tensa-model-kit",
  "tensa-ops",
  "tensa-voxcpm-au-timepitch",
  "thiserror 2.0.21",

@@ -1,8 +1,8 @@
 //! Stage 1 autoregressive GPT token sampler (`SeenTokenBitSet`, `RepetitionPenalty`,
-//! `Temperature`, $O(V)$ `TopK` via `select_nth_unstable_by`, `TopP` nucleus filtering, and
-//! `greedy` argmax decoding).
+//! `Temperature`, $O(V)$ `TopK`, `TopP` nucleus filtering, and `greedy` argmax decoding) backed by
+//! `tensa-model-kit::sampler`.
 
-use std::cmp::Ordering;
+use tensa_model_kit::{SamplerConfig, SamplingRng, sample_next_token_lenient};
 
 use crate::core::{
     config::SamplingParams,
@@ -20,10 +20,10 @@ use crate::core::{
 pub const BITSET_WORDS: usize = 129;
 
 /// Lightweight, deterministic `SplitMix64` pseudo-random number generator for multinomial token
-/// sampling without external crate dependencies.
+/// sampling backed by [`tensa_model_kit::SamplingRng`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SamplerRng {
-    state: u64,
+    inner: SamplingRng,
 }
 
 impl SamplerRng {
@@ -41,24 +41,18 @@ impl SamplerRng {
     #[must_use]
     pub const fn new(seed: u64) -> Self {
         Self {
-            state: seed ^ 0x9E37_79B9_7F4A_7C15,
+            inner: SamplingRng::new(seed),
         }
     }
 
     /// Generates the next pseudo-random `u64`.
     pub const fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        self.inner.next_u64()
     }
 
     /// Generates a uniform `f32` in `[0.0, 1.0)`.
-    #[allow(clippy::cast_precision_loss)]
     pub fn next_f32(&mut self) -> f32 {
-        let upper_24 = (self.next_u64() >> 40) as u32;
-        (upper_24 as f32) * (1.0_f32 / ((1_u32 << 24) as f32))
+        self.inner.next_f32()
     }
 }
 
@@ -204,84 +198,21 @@ pub fn sample_next_token(
 
     seen.apply_repetition_penalty(logits, params.repetition_penalty.get());
 
-    if params.greedy {
-        return Ok(argmax_finite(logits));
-    }
-
-    let inv_temp = 1.0_f32 / params.temperature.get();
-    let mut candidates: Vec<(i32, f32)> = Vec::with_capacity(logits.len());
-    for (idx, &val) in logits.iter().enumerate() {
-        let scaled = if val.is_finite() {
-            val * inv_temp
+    let cfg = SamplerConfig {
+        temperature: if params.greedy {
+            0.0
         } else {
-            f32::NEG_INFINITY
-        };
-        candidates.push((idx as i32, scaled));
-    }
-
-    let raw_k = params.top_k.get() as usize;
-    let k = if raw_k == 0 {
-        candidates.len()
-    } else {
-        raw_k.min(candidates.len())
+            params.temperature.get()
+        },
+        top_k: params.top_k.get() as usize,
+        top_p: params.top_p.get(),
+        min_p: 0.0,
+        repetition_penalty: 1.0,
+        seed: 0,
     };
-    if k < candidates.len() {
-        candidates.select_nth_unstable_by(k - 1, |a, b| desc_f32_cmp(a.1, b.1));
-        candidates.truncate(k);
-    }
-    candidates.sort_unstable_by(|a, b| desc_f32_cmp(a.1, b.1));
-
-    let max_logit = candidates
-        .first()
-        .map_or(0.0_f32, |&(_, v)| if v.is_finite() { v } else { 0.0_f32 });
-
-    // First softmax over Top-K candidates for Top-P cumulative sum
-    let mut probs: Vec<f32> = Vec::with_capacity(candidates.len());
-    let mut prob_sum = 0.0_f32;
-    for &(_, logit) in &candidates {
-        let p = if logit.is_finite() {
-            (logit - max_logit).exp()
-        } else {
-            0.0_f32
-        };
-        probs.push(p);
-        prob_sum += p;
-    }
-
-    if prob_sum <= 0.0_f32 || !prob_sum.is_finite() {
-        return Ok(candidates.first().map_or(0, |&(id, _)| id));
-    }
-
-    let top_p = params.top_p.get();
-    let mut cum_prob = 0.0_f32;
-    let mut active_len = candidates.len();
-    for (idx, &p) in probs.iter().enumerate() {
-        let norm_p = p / prob_sum;
-        if idx > 0 && cum_prob > top_p {
-            active_len = idx;
-            break;
-        }
-        cum_prob += norm_p;
-    }
-
-    candidates.truncate(active_len);
-    probs.truncate(active_len);
-
-    let active_sum: f32 = probs.iter().copied().sum();
-    if active_sum <= 0.0_f32 || !active_sum.is_finite() {
-        return Ok(candidates.first().map_or(0, |&(id, _)| id));
-    }
-
-    let draw: f32 = rng.next_f32() * active_sum;
-    let mut acc = 0.0_f32;
-    for (&(id, _), &p) in candidates.iter().zip(probs.iter()) {
-        acc += p;
-        if draw <= acc {
-            return Ok(id);
-        }
-    }
-
-    Ok(candidates.last().map_or(0, |&(id, _)| id))
+    let tok = sample_next_token_lenient(logits, &cfg, &mut rng.inner)
+        .map_err(|e| IndexTtsError::validation("logits", e.to_string()))?;
+    Ok(tok as i32)
 }
 
 /// Inputs that condition one run of Mel code generation.
@@ -390,28 +321,6 @@ pub fn generate_codes_after(
     }
 
     Ok(codes)
-}
-
-#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-fn argmax_finite(logits: &[f32]) -> i32 {
-    let mut best_idx = 0_i32;
-    let mut best_val = f32::NEG_INFINITY;
-    for (idx, &val) in logits.iter().enumerate() {
-        if val.is_finite() && val > best_val {
-            best_val = val;
-            best_idx = idx as i32;
-        }
-    }
-    best_idx
-}
-
-fn desc_f32_cmp(a: f32, b: f32) -> Ordering {
-    match (a.is_nan(), b.is_nan()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        (false, false) => b.partial_cmp(&a).unwrap_or(Ordering::Equal),
-    }
 }
 
 #[cfg(test)]

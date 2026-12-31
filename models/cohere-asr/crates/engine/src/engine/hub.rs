@@ -5,11 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
-use tensa_hub::{
-    HubOptions, default_hf_cache_dir, download_sharded_model_files,
-    find_cached_snapshot_with_legacy, has_complete_weights, is_complete_exact_files,
-    validate_repo_id,
-};
+use tensa_hub::{HubOptions, default_hf_cache_dir, has_complete_weights, is_complete_exact_files};
+use tensa_model_kit::hub::{ensure_sharded_model, find_local_model_dir};
 
 use crate::engine::EngineError;
 
@@ -19,6 +16,8 @@ const BASE_FILES: [&str; 4] = [
     "tokenizer.json",
     "alignment_tokenizer/tokenizer.json",
 ];
+
+const LEGACY_SUBDIRS: [&str; 1] = ["local"];
 
 /// Returns the standard Hugging Face Hub cache directory (`HF_HUB_CACHE` / `HF_HOME/hub` or
 /// `~/.cache/huggingface/hub`).
@@ -38,15 +37,11 @@ pub fn find_local_snapshot(model_id: &str) -> Option<PathBuf> {
 
 #[must_use]
 fn find_local_snapshot_in(model_id: &str, cache_dir: &Path) -> Option<PathBuf> {
-    let as_path = Path::new(model_id);
-    if as_path.is_dir() && is_complete_snapshot(as_path) {
-        return Some(as_path.to_path_buf());
-    }
-    find_cached_snapshot_with_legacy(
-        cache_dir,
+    find_local_model_dir(
         model_id,
+        cache_dir,
         "main",
-        &["local"],
+        &LEGACY_SUBDIRS,
         is_complete_snapshot,
     )
 }
@@ -77,17 +72,9 @@ pub async fn ensure_model_with_options(
     model_id: &str,
     opts: &HubOptions,
 ) -> Result<PathBuf, EngineError> {
-    let cache_dir = opts.resolved_cache_dir();
-    if let Some(dir) = find_local_snapshot_in(model_id, &cache_dir) {
-        return Ok(dir);
-    }
-
-    validate_repo_id(model_id).map_err(|e| EngineError::Hub(e.to_string()))?;
-
-    let downloaded = download_sharded_model_files(model_id, &BASE_FILES, opts)
+    ensure_sharded_model(model_id, &BASE_FILES, &LEGACY_SUBDIRS, opts)
         .await
-        .map_err(|e| EngineError::Hub(e.to_string()))?;
-    Ok(downloaded.model_dir)
+        .map_err(|e| EngineError::Hub(e.to_string()))
 }
 
 #[cfg(test)]

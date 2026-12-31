@@ -38,6 +38,7 @@ serde_json.workspace = true
 symphonia = { version = "0.6.1", default-features = false, features = ["wav", "mp3", "flac", "pcm", "isomp4", "opt-simd"] }
 tensa-core.workspace = true
 tensa-cuda = { workspace = true, optional = true }
+tensa-model-kit.workspace = true
 tensa-ops.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

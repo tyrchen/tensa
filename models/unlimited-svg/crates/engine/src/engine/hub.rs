@@ -4,11 +4,9 @@
 
 use std::path::{Path, PathBuf};
 
-use tensa_core::{CheckpointRoot, FileName, RepoPath};
-use tensa_hub::{
-    DownloadFilter, HubOptions, default_hf_cache_dir, download_exact_files_to_dir,
-    download_repo_files, find_cached_snapshot_with_legacy, repo_cache_dirname, validate_repo_id,
-};
+use tensa_core::CheckpointRoot;
+use tensa_hub::{HubOptions, default_hf_cache_dir};
+use tensa_model_kit::hub::{ensure_exact_files_model, find_local_model_dir, resolve_required_file};
 
 use crate::{
     core::DEFAULT_MODEL_REPO,
@@ -21,6 +19,8 @@ const REQUIRED_FILES: [&str; 3] = [
     "tokenizer.json",
     "model-00001-of-000001.safetensors",
 ];
+
+const LEGACY_SUBDIRS: [&str; 1] = ["snapshots/main"];
 
 /// Resolved local paths to model artifacts.
 #[derive(Debug, Clone)]
@@ -44,26 +44,14 @@ impl ModelFiles {
     /// Returns [`EngineError::Hub`] if any required artifact is missing or escapes allowed roots.
     pub fn from_dir(dir: &Path) -> Result<Self> {
         let root = CheckpointRoot::open(dir).map_err(|e| EngineError::Hub(e.to_string()))?;
-        let resolve = |label: &str| -> Result<PathBuf> {
-            let fname = FileName::parse(label).map_err(|e| EngineError::Hub(e.to_string()))?;
-            root.resolve_optional_file(&fname)
-                .map_err(|e| EngineError::Hub(e.to_string()))?
-                .filter(|p| p.is_file())
-                .ok_or_else(|| {
-                    EngineError::Hub(format!(
-                        "missing required model file '{label}' in {}",
-                        dir.display()
-                    ))
-                })
+        let resolve = |label: &str| {
+            resolve_required_file(&root, dir, label).map_err(|e| EngineError::Hub(e.to_string()))
         };
-        let config_path = resolve("config.json")?;
-        let tokenizer_path = resolve("tokenizer.json")?;
-        let weights_path = resolve("model-00001-of-000001.safetensors")?;
         Ok(Self {
             root_dir: dir.to_path_buf(),
-            config_path,
-            tokenizer_path,
-            weights_path,
+            config_path: resolve("config.json")?,
+            tokenizer_path: resolve("tokenizer.json")?,
+            weights_path: resolve("model-00001-of-000001.safetensors")?,
         })
     }
 }
@@ -79,11 +67,11 @@ pub fn default_hf_hub_cache_dir() -> PathBuf {
 /// read-only compatibility with legacy `snapshots/main` layouts.
 #[must_use]
 pub fn find_cached_snapshot(repo_id: &str) -> Option<ModelFiles> {
-    let dir = find_cached_snapshot_with_legacy(
-        &default_hf_hub_cache_dir(),
+    let dir = find_local_model_dir(
         repo_id,
+        &default_hf_hub_cache_dir(),
         "main",
-        &["snapshots/main"],
+        &LEGACY_SUBDIRS,
         |candidate| ModelFiles::from_dir(candidate).is_ok(),
     )?;
     ModelFiles::from_dir(&dir).ok()
@@ -98,15 +86,12 @@ pub fn find_cached_snapshot(repo_id: &str) -> Option<ModelFiles> {
 /// Returns [`EngineError::Hub`] on network or filesystem failures.
 pub async fn resolve_or_download(model_ref: Option<&str>) -> Result<ModelFiles> {
     let spec = model_ref.unwrap_or(DEFAULT_MODEL_REPO);
-    let as_path = Path::new(spec);
-    if as_path.is_dir() {
-        return ModelFiles::from_dir(as_path);
-    }
-    if let Some(cached) = find_cached_snapshot(spec) {
-        tracing::info!(dir = %cached.root_dir.display(), "using cached Hugging Face model snapshot");
-        return Ok(cached);
-    }
-    download_from_hub(spec).await
+    let mut opts = HubOptions::from_env(None, false);
+    opts.user_agent = format!("unlimited-svg-rs/{}", env!("CARGO_PKG_VERSION"));
+    let dir = ensure_exact_files_model(spec, &REQUIRED_FILES, &LEGACY_SUBDIRS, &opts)
+        .await
+        .map_err(|e| EngineError::Hub(e.to_string()))?;
+    ModelFiles::from_dir(&dir)
 }
 
 /// Resolves a model synchronously from a local directory or existing Hugging Face cache (no
@@ -128,41 +113,4 @@ pub fn resolve_local_only(model_ref: Option<&str>) -> Result<ModelFiles> {
             default_hf_hub_cache_dir().display()
         ))
     })
-}
-
-async fn download_from_hub(repo_id: &str) -> Result<ModelFiles> {
-    validate_repo_id(repo_id).map_err(|e| EngineError::Hub(e.to_string()))?;
-    let mut opts = HubOptions::from_env(None, false);
-    opts.user_agent = format!("unlimited-svg-rs/{}", env!("CARGO_PKG_VERSION"));
-    let cache_dir = opts.resolved_cache_dir();
-
-    // Prefer canonical `snapshots/<sha>` + `blobs/` download via HF API; fall back to direct
-    // `/resolve/main/` download into `snapshots/main` for minimal mirrors without `/api/models/`.
-    if let Ok(downloaded) = download_repo_files(
-        repo_id,
-        &cache_dir,
-        &opts,
-        DownloadFilter::ExactFiles(&REQUIRED_FILES),
-    )
-    .await
-    {
-        return ModelFiles::from_dir(&downloaded.snapshot_dir);
-    }
-
-    let target_dir = cache_dir
-        .join(repo_cache_dirname(repo_id))
-        .join("snapshots")
-        .join("main");
-    let specs: Vec<(&str, RepoPath, u64)> = REQUIRED_FILES
-        .iter()
-        .map(|f| {
-            let rp = RepoPath::parse(f).map_err(|e| EngineError::Hub(e.to_string()))?;
-            Ok((*f, rp, 0))
-        })
-        .collect::<Result<_>>()?;
-    download_exact_files_to_dir(repo_id, &specs, &target_dir, &opts, |_, _, _| {})
-        .await
-        .map_err(|e| EngineError::Hub(e.to_string()))?;
-
-    ModelFiles::from_dir(&target_dir)
 }
