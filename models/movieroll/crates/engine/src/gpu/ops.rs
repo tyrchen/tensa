@@ -1087,4 +1087,168 @@ impl MovieRollGpu {
             },
         )
     }
+
+    /// Returns `true` when SM80+ CUDA Tensor Core direct implicit-GEMM 3D Conv is available.
+    #[must_use]
+    pub fn supports_cuda_vae_tc_conv(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.rt.compute_capability() >= (8, 0)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    /// Attempts SM80+ Tensor Core direct implicit-GEMM 3x3x3 causal Conv3D with fused bias and
+    /// optional residual add (eliminating `im2col` HBM traffic).
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_vae_conv3d_tc_cuda(
+        &self,
+        batch: &ScopedBatch,
+        x: BufferSlice<'_>,
+        cache: Option<BufferSlice<'_>>,
+        linear: &GpuLinear,
+        residual: Option<BufferSlice<'_>>,
+        out: BufferSlice<'_>,
+        t_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_in: usize,
+        c_out: usize,
+        cache_t: usize,
+    ) -> Result<bool> {
+        let crate::gpu::GpuWeightStorage::Bf16(w_buf) = &linear.storage else {
+            return Ok(false);
+        };
+        if self.rt.compute_capability() < (8, 0)
+            || t_in == 0
+            || h_in == 0
+            || w_in == 0
+            || c_in == 0
+            || !c_in.is_multiple_of(32)
+            || c_out == 0
+            || !c_out.is_multiple_of(2)
+            || !x.offset().is_multiple_of(16)
+            || !out.offset().is_multiple_of(16)
+            || cache.is_some_and(|c| !c.offset().is_multiple_of(16))
+            || residual.is_some_and(|r| !r.offset().is_multiple_of(16))
+        {
+            return Ok(false);
+        }
+        let n_tiles = c_out.div_ceil(128);
+        let grid_z = t_in.saturating_mul(n_tiles);
+        if grid_z == 0 || grid_z > 65_535 {
+            return Ok(false);
+        }
+        let t_u = u32::try_from(t_in)
+            .map_err(|_| MovieRollError::Invariant("t_in overflows u32".to_owned()))?;
+        let h_u = u32::try_from(h_in)
+            .map_err(|_| MovieRollError::Invariant("h_in overflows u32".to_owned()))?;
+        let w_u = u32::try_from(w_in)
+            .map_err(|_| MovieRollError::Invariant("w_in overflows u32".to_owned()))?;
+        let ci_u = u32::try_from(c_in)
+            .map_err(|_| MovieRollError::Invariant("c_in overflows u32".to_owned()))?;
+        let co_u = u32::try_from(c_out)
+            .map_err(|_| MovieRollError::Invariant("c_out overflows u32".to_owned()))?;
+        let ct_u = u32::try_from(cache_t)
+            .map_err(|_| MovieRollError::Invariant("cache_t overflows u32".to_owned()))?;
+        let has_bias = u32::from(linear.bias.is_some());
+        let has_res = u32::from(residual.is_some());
+
+        batch.set_pipeline(&self.vae_conv3d_tc_bf16);
+        batch.set_slice(0, x);
+        match cache {
+            Some(c) => batch.set_slice(1, c),
+            None => batch.set_buffer(1, &self.dummy_buf, 0),
+        }
+        batch.set_buffer(2, w_buf, 0);
+        match linear.bias.as_ref() {
+            Some(b) => batch.set_buffer(3, b, 0),
+            None => batch.set_buffer(3, &self.dummy_buf, 0),
+        }
+        match residual {
+            Some(r) => batch.set_slice(4, r),
+            None => batch.set_buffer(4, &self.dummy_buf, 0),
+        }
+        batch.set_slice(5, out);
+        batch.set_bytes(6, &t_u);
+        batch.set_bytes(7, &h_u);
+        batch.set_bytes(8, &w_u);
+        batch.set_bytes(9, &ci_u);
+        batch.set_bytes(10, &co_u);
+        batch.set_bytes(11, &ct_u);
+        batch.set_bytes(12, &has_bias);
+        batch.set_bytes(13, &has_res);
+        batch.dispatch_threadgroups((w_in.div_ceil(16), h_in.div_ceil(4), grid_z), (256, 1, 1));
+        Ok(true)
+    }
+
+    /// Attempts direct fused `conv_out (c_in -> 3)` + RGB24 `u8` conversion on CUDA.
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_vae_conv3d_out3_rgb24_u8_cuda(
+        &self,
+        batch: &ScopedBatch,
+        x: BufferSlice<'_>,
+        cache: Option<BufferSlice<'_>>,
+        linear: &GpuLinear,
+        rgb_u8: BufferSlice<'_>,
+        t_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_in: usize,
+        cache_t: usize,
+    ) -> Result<bool> {
+        let crate::gpu::GpuWeightStorage::Bf16(w_buf) = &linear.storage else {
+            return Ok(false);
+        };
+        if linear.out_features != 3
+            || t_in == 0
+            || t_in > 65_535
+            || h_in == 0
+            || w_in == 0
+            || c_in == 0
+            || c_in > 128
+            || !c_in.is_multiple_of(8)
+            || !x.offset().is_multiple_of(16)
+            || cache.is_some_and(|c| !c.offset().is_multiple_of(16))
+        {
+            return Ok(false);
+        }
+        let t_u = u32::try_from(t_in)
+            .map_err(|_| MovieRollError::Invariant("t_in overflows u32".to_owned()))?;
+        let h_u = u32::try_from(h_in)
+            .map_err(|_| MovieRollError::Invariant("h_in overflows u32".to_owned()))?;
+        let w_u = u32::try_from(w_in)
+            .map_err(|_| MovieRollError::Invariant("w_in overflows u32".to_owned()))?;
+        let ci_u = u32::try_from(c_in)
+            .map_err(|_| MovieRollError::Invariant("c_in overflows u32".to_owned()))?;
+        let ct_u = u32::try_from(cache_t)
+            .map_err(|_| MovieRollError::Invariant("cache_t overflows u32".to_owned()))?;
+        let has_bias = u32::from(linear.bias.is_some());
+
+        batch.set_pipeline(&self.vae_conv3d_out3_rgb24_u8);
+        batch.set_slice(0, x);
+        match cache {
+            Some(c) => batch.set_slice(1, c),
+            None => batch.set_buffer(1, &self.dummy_buf, 0),
+        }
+        batch.set_buffer(2, w_buf, 0);
+        match linear.bias.as_ref() {
+            Some(b) => batch.set_buffer(3, b, 0),
+            None => batch.set_buffer(3, &self.dummy_buf, 0),
+        }
+        batch.set_slice(4, rgb_u8);
+        batch.set_bytes(5, &t_u);
+        batch.set_bytes(6, &h_u);
+        batch.set_bytes(7, &w_u);
+        batch.set_bytes(8, &ci_u);
+        batch.set_bytes(9, &ct_u);
+        batch.set_bytes(10, &has_bias);
+        batch.dispatch_threadgroups((w_in.div_ceil(16), h_in.div_ceil(4), t_in), (256, 1, 1));
+        Ok(true)
+    }
 }

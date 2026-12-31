@@ -355,14 +355,33 @@ impl GpuStreamingCausalVae3d {
         let mut w = latent_width;
         let mut max_act = t * h * w * self.decoder.conv_in.c_out * 2;
         let mut max_cols = 0usize;
-        let track_cols = |rows: usize, c_in: usize, cur: &mut usize| {
+        let use_tc_conv = self.gpu.supports_cuda_vae_tc_conv();
+        let track_cols = |rows: usize, c_in: usize, c_out: usize, cur: &mut usize| {
+            if use_tc_conv && c_in.is_multiple_of(32) && c_out.is_multiple_of(2) {
+                return;
+            }
             let row_b = 27 * c_in * 2;
             let max_rows = (MAX_IM2COL_BYTES / row_b.max(1)).clamp(1, 131_072);
             *cur = (*cur).max(rows.min(max_rows).max(1) * row_b);
         };
-        track_cols(t * h * w, self.decoder.conv_in.c_in, &mut max_cols);
-        track_cols(t * h * w, self.decoder.mid_block_1.c_in, &mut max_cols);
-        track_cols(t * h * w, self.decoder.mid_block_2.c_in, &mut max_cols);
+        track_cols(
+            t * h * w,
+            self.decoder.conv_in.c_in,
+            self.decoder.conv_in.c_out,
+            &mut max_cols,
+        );
+        track_cols(
+            t * h * w,
+            self.decoder.mid_block_1.c_in,
+            self.decoder.mid_block_1.c_out,
+            &mut max_cols,
+        );
+        track_cols(
+            t * h * w,
+            self.decoder.mid_block_2.c_in,
+            self.decoder.mid_block_2.c_out,
+            &mut max_cols,
+        );
         let mid_bytes = t * h * w * self.decoder.mid_attn_1.c_dim * 2;
         let max_attn_t = (prev_attn_frames + t).min(DEFAULT_STREAMING_EXACT_ATTENTION_FRAMES);
         let scores_bytes = (h * w) * (max_attn_t * h * w).next_multiple_of(8) * 2;
@@ -370,12 +389,12 @@ impl GpuStreamingCausalVae3d {
         for stage in &self.decoder.stages {
             for blk in &stage.blocks {
                 max_act = max_act.max(t * h * w * blk.c_in.max(blk.c_out) * 2);
-                track_cols(t * h * w, blk.conv1.c_in, &mut max_cols);
-                track_cols(t * h * w, blk.conv2.c_in, &mut max_cols);
+                track_cols(t * h * w, blk.conv1.c_in, blk.conv1.c_out, &mut max_cols);
+                track_cols(t * h * w, blk.conv2.c_in, blk.conv2.c_out, &mut max_cols);
             }
             if let Some(ref up) = stage.upsample {
                 max_act = max_act.max(t * h * w * up.conv.c_out * 2);
-                track_cols(t * h * w, up.conv.c_in, &mut max_cols);
+                track_cols(t * h * w, up.conv.c_in, up.conv.c_out, &mut max_cols);
                 let drop_first = usize::from(is_first && up.ft > 1);
                 t = t * up.ft - drop_first;
                 h *= 2;
@@ -383,8 +402,19 @@ impl GpuStreamingCausalVae3d {
                 max_act = max_act.max(t * h * w * up.c_out * 2);
             }
         }
-        track_cols(t * h * w, self.decoder.conv_out.c_in, &mut max_cols);
-        let rgb_bf16_bytes = t * h * w * 3 * 2;
+        let fused_out3 = use_tc_conv
+            && self.decoder.conv_out.c_out == 3
+            && self.decoder.conv_out.c_in <= 128
+            && self.decoder.conv_out.c_in.is_multiple_of(8);
+        if !fused_out3 {
+            track_cols(
+                t * h * w,
+                self.decoder.conv_out.c_in,
+                self.decoder.conv_out.c_out,
+                &mut max_cols,
+            );
+        }
+        let rgb_bf16_bytes = if fused_out3 { 16 } else { t * h * w * 3 * 2 };
         let rgb_u8_bytes = t * h * w * 3;
         (
             max_act.max(16),
@@ -396,23 +426,21 @@ impl GpuStreamingCausalVae3d {
         )
     }
 
+    /// Fetches and updates GPU-resident BF16 `ConvTCache` on-device inside `batch`, returning
+    /// `(prev_cache_buf, prev_cache_frames)` kept alive in `keep_alive`.
     #[allow(clippy::too_many_arguments)]
-    fn encode_causal_conv3d(
+    fn fetch_and_update_conv_tcache(
         &self,
         batch: &ScopedBatch,
         conv: &GpuCausalConv3d,
         x: BufferSlice<'_>,
-        out: BufferSlice<'_>,
-        cols: &SharedBuffer,
         t: usize,
         h: usize,
         w: usize,
         state: Option<&mut DecoderStreamState>,
         keep_alive: &mut Vec<Arc<SharedBuffer>>,
-    ) -> Result<()> {
-        let rows = t * h * w;
+    ) -> Result<(Option<Arc<SharedBuffer>>, usize)> {
         let elems_per_frame = h * w * conv.c_in;
-
         let (prev_cache_buf, cache_t): (Option<Arc<SharedBuffer>>, usize) =
             if let (Some(idx), Some(st)) = (conv.cache_idx, state.as_deref()) {
                 if let Some(Some((buf, nf))) = st.gpu_conv_caches.get(idx)
@@ -435,8 +463,6 @@ impl GpuStreamingCausalVae3d {
             keep_alive.push(Arc::clone(prev));
         }
 
-        // Update GPU-resident BF16 ConvTCache on-device inside the same batch (zero sync, zero
-        // D2H).
         if let (Some(idx), Some(st)) = (conv.cache_idx, state)
             && idx < st.gpu_conv_caches.len()
         {
@@ -472,6 +498,45 @@ impl GpuStreamingCausalVae3d {
                 hc.num_frames = new_t;
             }
         }
+        Ok((prev_cache_buf, cache_t))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_causal_conv3d(
+        &self,
+        batch: &ScopedBatch,
+        conv: &GpuCausalConv3d,
+        x: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        residual: Option<BufferSlice<'_>>,
+        cols: &SharedBuffer,
+        t: usize,
+        h: usize,
+        w: usize,
+        state: Option<&mut DecoderStreamState>,
+        keep_alive: &mut Vec<Arc<SharedBuffer>>,
+    ) -> Result<()> {
+        let rows = t * h * w;
+        let (prev_cache_buf, cache_t) =
+            self.fetch_and_update_conv_tcache(batch, conv, x, t, h, w, state, keep_alive)?;
+
+        #[cfg(feature = "cuda")]
+        if self.gpu.try_vae_conv3d_tc_cuda(
+            batch,
+            x,
+            prev_cache_buf.as_deref().map(BufferSlice::whole),
+            &conv.linear,
+            residual,
+            out,
+            t,
+            h,
+            w,
+            conv.c_in,
+            conv.c_out,
+            cache_t,
+        )? {
+            return Ok(());
+        }
 
         let row_bytes = 27usize
             .checked_mul(conv.c_in)
@@ -501,6 +566,9 @@ impl GpuStreamingCausalVae3d {
             conv.linear
                 .forward(&self.gpu, batch, cols_slice, out_slice, cur_rows)?;
             row_start += cur_rows;
+        }
+        if let Some(res) = residual {
+            self.gpu.add_bf16(batch, out, res, out, rows * conv.c_out)?;
         }
         Ok(())
     }
@@ -544,6 +612,7 @@ impl GpuStreamingCausalVae3d {
             &blk.conv1,
             tmp_in,
             out_s,
+            None,
             cols,
             t,
             h,
@@ -560,16 +629,27 @@ impl GpuStreamingCausalVae3d {
             blk.c_out,
             true,
         )?;
-        self.encode_causal_conv3d(
-            batch, &blk.conv2, tmp_out, out_s, cols, t, h, w, state, keep_alive,
-        )?;
         if let Some(ref sc) = blk.nin_shortcut {
+            self.encode_causal_conv3d(
+                batch, &blk.conv2, tmp_out, out_s, None, cols, t, h, w, state, keep_alive,
+            )?;
             sc.linear.forward(&self.gpu, batch, x_s, tmp_out, rows)?;
             self.gpu
                 .add_bf16(batch, out_s, tmp_out, out_s, rows * blk.c_out)
         } else {
-            self.gpu
-                .add_bf16(batch, out_s, x_s, out_s, rows * blk.c_out)
+            self.encode_causal_conv3d(
+                batch,
+                &blk.conv2,
+                tmp_out,
+                out_s,
+                Some(x_s),
+                cols,
+                t,
+                h,
+                w,
+                state,
+                keep_alive,
+            )
         }
     }
 
@@ -741,6 +821,7 @@ impl GpuStreamingCausalVae3d {
             conv,
             BufferSlice::whole(x),
             BufferSlice::whole(&out),
+            None,
             &cols,
             t,
             h,
@@ -1084,6 +1165,7 @@ impl StreamingVae for GpuStreamingCausalVae3d {
             &self.decoder.conv_in,
             BufferSlice::whole(&z_buf),
             BufferSlice::whole(&arena.tmp).subslice(0, in_out_bytes)?,
+            None,
             &arena.cols,
             t,
             h,
@@ -1185,6 +1267,7 @@ impl StreamingVae for GpuStreamingCausalVae3d {
                     &up.conv,
                     BufferSlice::whole(cur).subslice(0, t * h * w * up.c_in * 2)?,
                     BufferSlice::whole(&arena.tmp).subslice(0, up_conv_bytes)?,
+                    None,
                     &arena.cols,
                     t,
                     h,
@@ -1230,24 +1313,72 @@ impl StreamingVae for GpuStreamingCausalVae3d {
             c_last,
             true,
         )?;
-        self.encode_causal_conv3d(
-            &batch,
-            &self.decoder.conv_out,
-            BufferSlice::whole(&arena.tmp).subslice(0, last_bytes)?,
-            BufferSlice::whole(&arena.rgb_bf16).subslice(0, rows * 3 * 2)?,
-            &arena.cols,
-            t,
-            h,
-            w,
-            Some(state),
-            &mut keep_alive,
-        )?;
-        self.gpu.bf16_to_rgb24_u8(
-            &batch,
-            BufferSlice::whole(&arena.rgb_bf16).subslice(0, rows * 3 * 2)?,
-            BufferSlice::whole(&arena.rgb_u8).subslice(0, rows * 3)?,
-            rows * 3,
-        )?;
+        let conv_out_in = BufferSlice::whole(&arena.tmp).subslice(0, last_bytes)?;
+        let rgb_u8_slice = BufferSlice::whole(&arena.rgb_u8).subslice(0, rows * 3)?;
+        #[cfg(feature = "cuda")]
+        let fused_out3_done = {
+            if self.decoder.conv_out.c_out == 3
+                && t > 0
+                && t <= 65_535
+                && c_last > 0
+                && c_last <= 128
+                && c_last.is_multiple_of(8)
+                && conv_out_in.offset().is_multiple_of(16)
+                && matches!(
+                    self.decoder.conv_out.linear.storage,
+                    crate::gpu::GpuWeightStorage::Bf16(_)
+                )
+            {
+                let (prev_cache_buf, cache_t) = self.fetch_and_update_conv_tcache(
+                    &batch,
+                    &self.decoder.conv_out,
+                    conv_out_in,
+                    t,
+                    h,
+                    w,
+                    Some(state),
+                    &mut keep_alive,
+                )?;
+                self.gpu.try_vae_conv3d_out3_rgb24_u8_cuda(
+                    &batch,
+                    conv_out_in,
+                    prev_cache_buf.as_deref().map(BufferSlice::whole),
+                    &self.decoder.conv_out.linear,
+                    rgb_u8_slice,
+                    t,
+                    h,
+                    w,
+                    c_last,
+                    cache_t,
+                )?
+            } else {
+                false
+            }
+        };
+        #[cfg(not(feature = "cuda"))]
+        let fused_out3_done = false;
+
+        if !fused_out3_done {
+            self.encode_causal_conv3d(
+                &batch,
+                &self.decoder.conv_out,
+                conv_out_in,
+                BufferSlice::whole(&arena.rgb_bf16).subslice(0, rows * 3 * 2)?,
+                None,
+                &arena.cols,
+                t,
+                h,
+                w,
+                Some(state),
+                &mut keep_alive,
+            )?;
+            self.gpu.bf16_to_rgb24_u8(
+                &batch,
+                BufferSlice::whole(&arena.rgb_bf16).subslice(0, rows * 3 * 2)?,
+                rgb_u8_slice,
+                rows * 3,
+            )?;
+        }
         batch.commit_and_wait()?;
         drop(keep_alive);
         state.first_chunk_decoded = true;

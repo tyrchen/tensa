@@ -43,6 +43,14 @@ pub struct MovieRollProgress {
     pub frames_emitted: usize,
     /// Overall completion fraction in `[0.0, 1.0]`.
     pub fraction: f32,
+    /// Milliseconds spent in DiT denoising during this round.
+    pub dit_ms: u64,
+    /// Milliseconds spent encoding clean chunks into HieraKV during this round.
+    pub kv_ms: u64,
+    /// Milliseconds spent in 3D Causal VAE decoding during this round.
+    pub vae_ms: u64,
+    /// Milliseconds spent in `on_chunk` callback (e.g., H.264 muxing) during this round.
+    pub chunk_cb_ms: u64,
 }
 
 /// One cleanly denoised and VAE-decoded video chunk emitted during streaming rollout.
@@ -354,6 +362,7 @@ impl MovieRollPipeline {
             let in_transition = dense_transition_remaining > 0;
 
             // Concatenate active window latents into contiguous `[window_frames * tpf * lat_c]`.
+            let t_dit = Instant::now();
             let mut window_buf = Vec::with_capacity(window_frames * tpf * lat_c);
             for (buf, _) in &active_latents {
                 window_buf.extend_from_slice(buf);
@@ -419,6 +428,11 @@ impl MovieRollPipeline {
                 cursor += len;
             }
 
+            let dit_ms = t_dit.elapsed().as_millis() as u64;
+            let mut kv_ms = 0u64;
+            let mut vae_ms = 0u64;
+            let mut chunk_cb_ms = 0u64;
+
             dense_transition_remaining = dense_transition_remaining.saturating_sub(1);
 
             // Pop and emit clean chunk if completed this round.
@@ -428,6 +442,7 @@ impl MovieRollPipeline {
                 })?;
                 clean_history.push((clean_latent.clone(), clean_frames));
 
+                let t_kv = Instant::now();
                 match action {
                     ChunkAction::EncodeToKvCache { event_transition } => {
                         if event_transition {
@@ -507,9 +522,11 @@ impl MovieRollPipeline {
                     }
                     ChunkAction::EmitFinalSkipKv => {}
                 }
+                kv_ms = t_kv.elapsed().as_millis() as u64;
 
                 // Split large clean chunks by `vae_stream_decode_max_chunk_size` to cap peak VAE
                 // activation VRAM (e.g. T2V chunk 0 of 5 latent frames -> `[4, 1]`).
+                let t_vae = Instant::now();
                 let max_vae_chunk = self.config.vae_stream_decode_max_chunk_size.max(1);
                 let elems_per_frame = tpf * lat_c;
                 let mut decoded = Vec::new();
@@ -531,13 +548,16 @@ impl MovieRollPipeline {
                     decoded.append(&mut sub_frames_rgb);
                     f_off += sub_frames;
                 }
+                vae_ms = t_vae.elapsed().as_millis() as u64;
                 total_frames += decoded.len();
                 chunks_emitted += 1;
+                let t_cb = Instant::now();
                 on_chunk(DecodedChunk {
                     global_chunk_index: popped.global_chunk_index,
                     event_index: popped.event_index,
                     frames: decoded,
                 })?;
+                chunk_cb_ms = t_cb.elapsed().as_millis() as u64;
             }
 
             let done_rounds = plan.round_index + 1;
@@ -547,6 +567,10 @@ impl MovieRollPipeline {
                 total_rounds,
                 frames_emitted: total_frames,
                 fraction: (done_rounds as f32) / (total_rounds.max(1) as f32),
+                dit_ms,
+                kv_ms,
+                vae_ms,
+                chunk_cb_ms,
             });
         }
 

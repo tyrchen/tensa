@@ -709,9 +709,9 @@ static __device__ __forceinline__ void mr_fa2_load_swz_async(
     }
 }
 
-// Bidirectional Multi-Head BF16 Tensor Core FlashAttention-2 (`BQ=64, BK=64, 4 warps = 128 thr`).
-// Grid: `(heads_num, ceil(q_len / 64), 1)`, Block: `(128, 1, 1)`.
-template <uint MAX_D, uint BK>
+// Bidirectional Multi-Head BF16 Tensor Core FlashAttention-2 (`BQ=128/64, BK=64`).
+// Grid: `(heads_num, ceil(q_len / BQ), 1)`, Block: `(THREADS, 1, 1)`.
+template <uint MAX_D, uint BK, uint BQ, uint THREADS>
 static __device__ __forceinline__ void mr_sdpa_fa2_impl(
     const bf16_t* __restrict__ q,
     const bf16_t* __restrict__ k,
@@ -724,7 +724,6 @@ static __device__ __forceinline__ void mr_sdpa_fa2_impl(
     float scale,
     uint3 tgid
 ) {
-    constexpr uint BQ = 64u;
     constexpr uint K_D_STEPS = MAX_D / 16u;
     constexpr uint D_TILES = MAX_D / 8u;
     constexpr uint N_TILES = BK / 8u;
@@ -797,13 +796,13 @@ static __device__ __forceinline__ void mr_sdpa_fa2_impl(
     float l1 = 0.0f;
 
     const uint n_k_blocks = (k_len + BK - 1u) / BK;
-    mr_fa2_load_swz_async<BK, MAX_D, 128u>(sK, k + head_off, 0u, k_len, hd, hidden, tid, vec8_kv);
+    mr_fa2_load_swz_async<BK, MAX_D, THREADS>(sK, k + head_off, 0u, k_len, hd, hidden, tid, vec8_kv);
     tensa_cp_async_commit();
 
     for (uint kb = 0u; kb < n_k_blocks; ++kb) {
         const uint k0 = kb * BK;
         const uint cur_v = kb & 1u;
-        mr_fa2_load_swz_async<BK, MAX_D, 128u>(sV[cur_v], v + head_off, k0, k_len, hd, hidden, tid, vec8_kv);
+        mr_fa2_load_swz_async<BK, MAX_D, THREADS>(sV[cur_v], v + head_off, k0, k_len, hd, hidden, tid, vec8_kv);
         tensa_cp_async_commit();
         tensa_cp_async_wait<1>();
         __syncthreads();
@@ -913,7 +912,7 @@ static __device__ __forceinline__ void mr_sdpa_fa2_impl(
         __syncthreads();
 
         if (kb + 1u < n_k_blocks) {
-            mr_fa2_load_swz_async<BK, MAX_D, 128u>(
+            mr_fa2_load_swz_async<BK, MAX_D, THREADS>(
                 sK, k + head_off, (kb + 1u) * BK, k_len, hd, hidden, tid, vec8_kv);
             tensa_cp_async_commit();
         }
@@ -1230,7 +1229,7 @@ static __device__ __forceinline__ void mr_causal_gqa_fa2_impl(
 }
 #endif
 
-TENSA_KERNEL_BOUNDS(128, 2) mr_sdpa_fa2_d128_bf16(
+TENSA_KERNEL_BOUNDS(256, 1) mr_sdpa_fa2_d128_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* __restrict__ q,
     const bf16_t* __restrict__ k,
@@ -1243,7 +1242,7 @@ TENSA_KERNEL_BOUNDS(128, 2) mr_sdpa_fa2_d128_bf16(
     float scale
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    mr_sdpa_fa2_impl<128u, 64u>(
+    mr_sdpa_fa2_impl<128u, 64u, 128u, 256u>(
         q, k, v, out, q_len, k_len, heads_num, head_dim, scale, threadgroup_position_in_grid());
 #endif
 }
@@ -1261,7 +1260,7 @@ TENSA_KERNEL_BOUNDS(128, 2) mr_sdpa_fa2_d64_bf16(
     float scale
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    mr_sdpa_fa2_impl<64u, 64u>(
+    mr_sdpa_fa2_impl<64u, 64u, 64u, 128u>(
         q, k, v, out, q_len, k_len, heads_num, head_dim, scale, threadgroup_position_in_grid());
 #endif
 }
@@ -2348,4 +2347,450 @@ TENSA_KERNEL_BOUNDS(256, 4) mr_bf16_to_rgb24_u8(
     v = fminf(fmaxf(v, -1.0f), 1.0f);
     const int u = static_cast<int>(rintf((v * 0.5f + 0.5f) * 255.0f));
     dst[gid] = static_cast<uchar>(u < 0 ? 0 : (u > 255 ? 255 : u));
+}
+
+// ============================================================================
+// 8. Round 3 Extreme 3D Causal VAE Kernels:
+//    - Warp-per-pixel zero-barrier RMSNorm+SiLU (100% active lanes for C=128/256/512/1024)
+//    - SM80+/SM120 Tensor Core Implicit-GEMM 3x3x3 Causal Conv3D (ZERO im2col HBM traffic!)
+//    - Direct Fused conv_out (C_in -> 3) + RGB24 u8
+// ============================================================================
+
+// Warp-per-pixel zero-barrier VAE RMSNorm + optional SiLU.
+// Grid: `(ceil(rows / 8), 1, 1)`, Block: `(256, 1, 1)`.
+// Supports `c_dim in {128, 256, 512, 1024}` with 16-byte aligned pointers.
+TENSA_KERNEL_BOUNDS(256, 4) mr_vae_rmsnorm_warp_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ x,
+    const bf16_t* __restrict__ gamma,
+    bf16_t* __restrict__ out,
+    uint rows,
+    uint c_dim,
+    uint apply_swish
+) {
+    const uint tid = threadIdx.x;
+    const uint warp = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint row = threadgroup_position_in_grid().x * 8u + warp;
+    if (row >= rows) return;
+    const ulong base = static_cast<ulong>(row) * c_dim;
+
+    if (c_dim == 128u) {
+        const uint2 xv = __ldg(reinterpret_cast<const uint2*>(x + base) + lane);
+        const uint2 gv = __ldg(reinterpret_cast<const uint2*>(gamma) + lane);
+        const float x0 = bf16_to_f32(static_cast<ushort>(xv.x & 0xFFFFu));
+        const float x1 = bf16_to_f32(static_cast<ushort>(xv.x >> 16));
+        const float x2 = bf16_to_f32(static_cast<ushort>(xv.y & 0xFFFFu));
+        const float x3 = bf16_to_f32(static_cast<ushort>(xv.y >> 16));
+        const float sq = simd_sum(fmaf(x0, x0, fmaf(x1, x1, fmaf(x2, x2, x3 * x3))));
+        const float inv_rms = rsqrtf(fmaxf(sq * (1.0f / 128.0f), 1e-12f));
+        float o0 = x0 * inv_rms * bf16_to_f32(static_cast<ushort>(gv.x & 0xFFFFu));
+        float o1 = x1 * inv_rms * bf16_to_f32(static_cast<ushort>(gv.x >> 16));
+        float o2 = x2 * inv_rms * bf16_to_f32(static_cast<ushort>(gv.y & 0xFFFFu));
+        float o3 = x3 * inv_rms * bf16_to_f32(static_cast<ushort>(gv.y >> 16));
+        if (apply_swish != 0u) {
+            o0 = mr_silu_f32(o0);
+            o1 = mr_silu_f32(o1);
+            o2 = mr_silu_f32(o2);
+            o3 = mr_silu_f32(o3);
+        }
+        reinterpret_cast<uint2*>(out + base)[lane] =
+            make_uint2(mr_pack_bf16x2_f32(o0, o1), mr_pack_bf16x2_f32(o2, o3));
+        return;
+    }
+
+    const uint chunks = c_dim >> 8;  // 1 (256), 2 (512), 4 (1024)
+    const uint4* src4 = reinterpret_cast<const uint4*>(x + base);
+    const uint4* gam4 = reinterpret_cast<const uint4*>(gamma);
+    uint4* dst4 = reinterpret_cast<uint4*>(out + base);
+    float xv[4][8];
+    float lsq = 0.0f;
+#pragma unroll
+    for (uint k = 0u; k < 4u; ++k) {
+        if (k < chunks) {
+            mr_unpack_bf16x8(__ldg(src4 + k * 32u + lane), xv[k]);
+            lsq = fmaf(xv[k][0], xv[k][0], fmaf(xv[k][1], xv[k][1],
+                  fmaf(xv[k][2], xv[k][2], fmaf(xv[k][3], xv[k][3],
+                  fmaf(xv[k][4], xv[k][4], fmaf(xv[k][5], xv[k][5],
+                  fmaf(xv[k][6], xv[k][6], fmaf(xv[k][7], xv[k][7], lsq))))))));
+        }
+    }
+    const float tot = simd_sum(lsq);
+    const float inv_rms = rsqrtf(fmaxf(tot / static_cast<float>(c_dim), 1e-12f));
+#pragma unroll
+    for (uint k = 0u; k < 4u; ++k) {
+        if (k < chunks) {
+            float gv[8];
+            mr_unpack_bf16x8(__ldg(gam4 + k * 32u + lane), gv);
+            float o[8];
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                float v = xv[k][i] * inv_rms * gv[i];
+                if (apply_swish != 0u) v = mr_silu_f32(v);
+                o[i] = v;
+            }
+            dst4[k * 32u + lane] =
+                mr_pack_bf16x8_f32(o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]);
+        }
+    }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// Strictly 0-way bank-conflict-free swizzle for BK=32 BF16 rows across arbitrary row_base.
+__device__ __forceinline__ uint mr_swz32(uint row, uint col) {
+    return (row << 5) | (col ^ (((row & 3u) ^ ((row >> 2) & 1u)) << 3));
+}
+#endif
+
+// SM80+/SM120 Tensor Core Direct Implicit-GEMM 3x3x3 Causal Conv3D (`BM=64 (4x16)`, `BN=128`,
+// `BK=32`, 8 warps = 256 threads). Loads each 6x18 spatial halo patch ONCE into SMEM for all 9
+// spatial taps `(kh, kw)` with double-buffered `cp.async`, eliminating 832 GB/chunk of `im2col`
+// HBM traffic, and fuses `+ bias` + optional `+ residual` directly into the register epilogue.
+//
+// Grid: `(ceil(W / 16), ceil(H / 4), T * ceil(C_out / 128))`, Block: `(256, 1, 1)`.
+// Requires `c_in > 0 && c_in % 32 == 0`, `c_out > 0 && c_out % 2 == 0`, 16B-aligned buffers.
+TENSA_KERNEL_BOUNDS(256, 2) mr_vae_conv3d_tc_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ x,
+    const bf16_t* __restrict__ cache,
+    const bf16_t* __restrict__ weight,
+    const bf16_t* __restrict__ bias,
+    const bf16_t* __restrict__ residual,
+    bf16_t* __restrict__ out,
+    uint t_in,
+    uint h_in,
+    uint w_in,
+    uint c_in,
+    uint c_out,
+    uint cache_t,
+    uint has_bias,
+    uint has_residual
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint n_tiles = (c_out + 127u) >> 7;
+    const uint ot = tgid.z / n_tiles;
+    const uint nb = tgid.z - ot * n_tiles;
+    const uint h0 = tgid.y * 4u;
+    const uint w0 = tgid.x * 16u;
+    const uint oc_base = nb * 128u;
+    if (ot >= t_in || h0 >= h_in || w0 >= w_in || oc_base >= c_out) return;
+
+    const uint tid = threadIdx.x;
+    const uint warp_id = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint wm = warp_id >> 2;  // 0..1 (2 rows of 16 pixels each)
+    const uint wn = warp_id & 3u;  // 0..3 (32 output channels each)
+    const uint gid = lane >> 2;
+    const uint tid4 = lane & 3u;
+    const uint ldm_r16 = lane & 15u;
+    const uint ldm4_c8 = (lane >> 4) * 8u;
+    const uint ldm_b_row = ((lane >> 4) * 8u) + (lane & 7u);
+    const uint ldm_b_col = ((lane >> 3) & 1u) * 8u;
+
+    __shared__ __align__(16) ushort sX[2][108u * 32u];
+    __shared__ __align__(16) ushort sW[2][128u * 32u];
+
+    const ulong frame_stride = static_cast<ulong>(h_in) * w_in * c_in;
+    const ulong w_row_stride = static_cast<ulong>(27u) * c_in;
+    const uint c_blocks = c_in >> 5;
+    const uint n_outer = 3u * c_blocks;
+
+    auto select_frame = [&](uint kt) -> const bf16_t* {
+        const int it = static_cast<int>(ot) + static_cast<int>(kt) - 2;
+        if (it < 0) {
+            if (cache_t > 0u) {
+                int ct = static_cast<int>(cache_t) + it;
+                if (ct < 0) ct = 0;
+                if (ct >= static_cast<int>(cache_t)) ct = static_cast<int>(cache_t) - 1;
+                return cache + static_cast<ulong>(ct) * frame_stride;
+            }
+            return x;
+        }
+        const uint ut = (static_cast<uint>(it) < t_in) ? static_cast<uint>(it) : (t_in - 1u);
+        return x + static_cast<ulong>(ut) * frame_stride;
+    };
+
+    auto load_x_async = [&](ushort* smem_x, uint kt, uint cb) {
+        const bf16_t* frame_ptr = select_frame(kt);
+        const uint c_off = cb << 5;
+        for (uint idx = tid; idx < 108u * 4u; idx += 256u) {
+            const uint pix = idx >> 2;
+            const uint c8 = idx & 3u;
+            const uint hy = pix / 18u;
+            const uint hx = pix - hy * 18u;
+            int ih = static_cast<int>(h0) + static_cast<int>(hy) - 1;
+            if (ih < 0) ih = 0;
+            if (ih >= static_cast<int>(h_in)) ih = static_cast<int>(h_in) - 1;
+            int iw = static_cast<int>(w0) + static_cast<int>(hx) - 1;
+            if (iw < 0) iw = 0;
+            if (iw >= static_cast<int>(w_in)) iw = static_cast<int>(w_in) - 1;
+            const bf16_t* src = frame_ptr
+                + (static_cast<ulong>(ih) * w_in + static_cast<ulong>(iw)) * c_in
+                + c_off + (c8 << 3);
+            ushort* dst = smem_x + mr_swz32(pix, c8 << 3);
+            tensa_cp_async_16(dst, src);
+        }
+    };
+
+    auto load_w_async = [&](ushort* smem_w, uint k_idx, uint cb) {
+        const ulong w_tap_off = static_cast<ulong>(k_idx) * c_in + (cb << 5);
+#pragma unroll
+        for (uint it_w = 0u; it_w < 2u; ++it_w) {
+            const uint idx = tid + it_w * 256u;
+            const uint n_local = idx >> 2;
+            const uint c8 = idx & 3u;
+            const uint oc = oc_base + n_local;
+            ushort* dst = smem_w + mr_swz32(n_local, c8 << 3);
+            if (oc < c_out) {
+                const bf16_t* src = weight + static_cast<ulong>(oc) * w_row_stride
+                    + w_tap_off + (c8 << 3);
+                tensa_cp_async_16(dst, src);
+            } else {
+                *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    };
+
+    float acc[2][4][4];
+#pragma unroll
+    for (uint mi = 0u; mi < 2u; ++mi) {
+#pragma unroll
+        for (uint ni = 0u; ni < 4u; ++ni) {
+            acc[mi][ni][0] = 0.0f;
+            acc[mi][ni][1] = 0.0f;
+            acc[mi][ni][2] = 0.0f;
+            acc[mi][ni][3] = 0.0f;
+        }
+    }
+
+    // Prologue: prefetch outer=0 (kt=0, cb=0) halo and s_tap=0 weight tile.
+    load_x_async(sX[0], 0u, 0u);
+    load_w_async(sW[0], 0u, 0u);
+    tensa_cp_async_commit();
+
+    uint step_idx = 0u;
+    for (uint outer = 0u; outer < n_outer; ++outer) {
+        const uint cur_x = outer & 1u;
+        const uint kt = outer / c_blocks;
+        const uint cb = outer - kt * c_blocks;
+
+        for (uint s_tap = 0u; s_tap < 9u; ++s_tap) {
+            const uint cur_w = step_idx & 1u;
+            const uint nxt_w = cur_w ^ 1u;
+            const uint kh = s_tap / 3u;
+            const uint kw = s_tap - kh * 3u;
+
+            tensa_cp_async_wait<0>();
+            __syncthreads();
+
+            if (s_tap + 1u < 9u) {
+                load_w_async(sW[nxt_w], kt * 9u + (s_tap + 1u), cb);
+                tensa_cp_async_commit();
+            } else if (outer + 1u < n_outer) {
+                const uint nxt_outer = outer + 1u;
+                const uint nxt_kt = nxt_outer / c_blocks;
+                const uint nxt_cb = nxt_outer - nxt_kt * c_blocks;
+                load_x_async(sX[cur_x ^ 1u], nxt_kt, nxt_cb);
+                load_w_async(sW[nxt_w], nxt_kt * 9u, nxt_cb);
+                tensa_cp_async_commit();
+            }
+
+            const uint n_warp_base = wn * 32u;
+#pragma unroll
+            for (uint kk = 0u; kk < 2u; ++kk) {
+                const uint k_sub = kk * 16u;
+                uint bf0[4];
+                uint bf1[4];
+                tensa_ldmatrix_x4(bf0, sW[cur_w] + mr_swz32(n_warp_base + ldm_b_row, k_sub + ldm_b_col));
+                tensa_ldmatrix_x4(bf1, sW[cur_w] + mr_swz32(n_warp_base + 16u + ldm_b_row, k_sub + ldm_b_col));
+                const uint b0[2] = {bf0[0], bf0[1]};
+                const uint b1[2] = {bf0[2], bf0[3]};
+                const uint b2[2] = {bf1[0], bf1[1]};
+                const uint b3[2] = {bf1[2], bf1[3]};
+#pragma unroll
+                for (uint mi = 0u; mi < 2u; ++mi) {
+                    const uint x_row = (wm * 2u + mi + kh) * 18u + kw + ldm_r16;
+                    uint a_frag[4];
+                    tensa_ldmatrix_x4(a_frag, sX[cur_x] + mr_swz32(x_row, k_sub + ldm4_c8));
+                    tensa_mma_m16n8k16_bf16(acc[mi][0], a_frag, b0, acc[mi][0]);
+                    tensa_mma_m16n8k16_bf16(acc[mi][1], a_frag, b1, acc[mi][1]);
+                    tensa_mma_m16n8k16_bf16(acc[mi][2], a_frag, b2, acc[mi][2]);
+                    tensa_mma_m16n8k16_bf16(acc[mi][3], a_frag, b3, acc[mi][3]);
+                }
+            }
+            ++step_idx;
+        }
+    }
+
+    // Epilogue: fuse `+ bias` and optional `+ residual`, write BF16 pairs directly.
+    const uint iw0 = w0 + gid;
+    const uint iw1 = w0 + gid + 8u;
+    const ulong out_frame_off = static_cast<ulong>(ot) * h_in * w_in * c_out;
+#pragma unroll
+    for (uint ni = 0u; ni < 4u; ++ni) {
+        const uint oc0 = oc_base + wn * 32u + ni * 8u + tid4 * 2u;
+        const uint oc1 = oc0 + 1u;
+        if (oc0 >= c_out) continue;
+        float b_lo = 0.0f;
+        float b_hi = 0.0f;
+        if (has_bias != 0u) {
+            b_lo = bf16_to_f32(__ldg(bias + oc0));
+            b_hi = (oc1 < c_out) ? bf16_to_f32(__ldg(bias + oc1)) : 0.0f;
+        }
+#pragma unroll
+        for (uint mi = 0u; mi < 2u; ++mi) {
+            const uint ih = h0 + wm * 2u + mi;
+            if (ih >= h_in) continue;
+            const ulong row_base = out_frame_off + static_cast<ulong>(ih) * w_in * c_out;
+            if (iw0 < w_in) {
+                const ulong p0 = row_base + static_cast<ulong>(iw0) * c_out + oc0;
+                float v0 = acc[mi][ni][0] + b_lo;
+                float v1 = acc[mi][ni][1] + b_hi;
+                if (has_residual != 0u) {
+                    const uint rpair = __ldg(reinterpret_cast<const uint*>(residual + p0));
+                    v0 += bf16_to_f32(static_cast<ushort>(rpair & 0xFFFFu));
+                    v1 += bf16_to_f32(static_cast<ushort>(rpair >> 16));
+                }
+                *reinterpret_cast<uint*>(out + p0) = mr_pack_bf16x2_f32(v0, v1);
+            }
+            if (iw1 < w_in) {
+                const ulong p1 = row_base + static_cast<ulong>(iw1) * c_out + oc0;
+                float v2 = acc[mi][ni][2] + b_lo;
+                float v3 = acc[mi][ni][3] + b_hi;
+                if (has_residual != 0u) {
+                    const uint rpair = __ldg(reinterpret_cast<const uint*>(residual + p1));
+                    v2 += bf16_to_f32(static_cast<ushort>(rpair & 0xFFFFu));
+                    v3 += bf16_to_f32(static_cast<ushort>(rpair >> 16));
+                }
+                *reinterpret_cast<uint*>(out + p1) = mr_pack_bf16x2_f32(v2, v3);
+            }
+        }
+    }
+#endif
+}
+
+// Direct Fused `conv_out (c_in -> 3)` + RGB24 `u8` with 6x18 SMEM spatial halo.
+// Eliminates 45.9 GB `im2col`, unaligned `N=3` GEMM, `rgb_bf16` buffer, and RGB conversion pass.
+// Grid: `(ceil(W / 16), ceil(H / 4), T)`, Block: `(256, 1, 1)`.
+// Requires `c_in > 0 && c_in <= 128 && c_in % 8 == 0`, 16B-aligned `x`, `cache`, `weight`.
+TENSA_KERNEL_BOUNDS(256, 2) mr_vae_conv3d_out3_rgb24_u8(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ x,
+    const bf16_t* __restrict__ cache,
+    const bf16_t* __restrict__ weight,
+    const bf16_t* __restrict__ bias,
+    uchar* __restrict__ rgb_u8,
+    uint t_in,
+    uint h_in,
+    uint w_in,
+    uint c_in,
+    uint cache_t,
+    uint has_bias
+) {
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint ot = tgid.z;
+    const uint h0 = tgid.y * 4u;
+    const uint w0 = tgid.x * 16u;
+    if (ot >= t_in || h0 >= h_in || w0 >= w_in) return;
+
+    const uint tid = threadIdx.x;
+    const uint pix = tid >> 2;   // 0..63 (4x16 patch)
+    const uint sub = tid & 3u;   // 0..3 (4 threads cooperate per pixel)
+    const uint ph = pix >> 4;    // 0..3
+    const uint pw = pix & 15u;   // 0..15
+    const uint c8 = c_in >> 3;   // <= 16
+    const ulong frame_stride8 = static_cast<ulong>(h_in) * w_in * c8;
+    const ulong w_oc_stride8 = static_cast<ulong>(27u) * c8;
+    const uint4* x4 = reinterpret_cast<const uint4*>(x);
+    const uint4* cache4 = reinterpret_cast<const uint4*>(cache);
+    const uint4* w4 = reinterpret_cast<const uint4*>(weight);
+
+    __shared__ __align__(16) uint4 sX[108u * 16u];
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+
+    for (uint kt = 0u; kt < 3u; ++kt) {
+        const int it = static_cast<int>(ot) + static_cast<int>(kt) - 2;
+        const uint4* frame4;
+        if (it < 0) {
+            if (cache_t > 0u) {
+                int ct = static_cast<int>(cache_t) + it;
+                if (ct < 0) ct = 0;
+                if (ct >= static_cast<int>(cache_t)) ct = static_cast<int>(cache_t) - 1;
+                frame4 = cache4 + static_cast<ulong>(ct) * frame_stride8;
+            } else {
+                frame4 = x4;
+            }
+        } else {
+            const uint ut = (static_cast<uint>(it) < t_in) ? static_cast<uint>(it) : (t_in - 1u);
+            frame4 = x4 + static_cast<ulong>(ut) * frame_stride8;
+        }
+
+        const uint total_halo = 108u * c8;
+        for (uint idx = tid; idx < total_halo; idx += 256u) {
+            const uint hpix = idx / c8;
+            const uint c = idx - hpix * c8;
+            const uint hy = hpix / 18u;
+            const uint hx = hpix - hy * 18u;
+            int ih = static_cast<int>(h0) + static_cast<int>(hy) - 1;
+            if (ih < 0) ih = 0;
+            if (ih >= static_cast<int>(h_in)) ih = static_cast<int>(h_in) - 1;
+            int iw = static_cast<int>(w0) + static_cast<int>(hx) - 1;
+            if (iw < 0) iw = 0;
+            if (iw >= static_cast<int>(w_in)) iw = static_cast<int>(w_in) - 1;
+            sX[idx] = __ldg(frame4 + (static_cast<ulong>(ih) * w_in + iw) * c8 + c);
+        }
+        __syncthreads();
+
+        for (uint kh = 0u; kh < 3u; ++kh) {
+            for (uint kw = 0u; kw < 3u; ++kw) {
+                const uint k_idx = kt * 9u + kh * 3u + kw;
+                const uint s_row = (ph + kh) * 18u + (pw + kw);
+                const ulong k_off = static_cast<ulong>(k_idx) * c8;
+                for (uint c = sub; c < c8; c += 4u) {
+                    float xv[8], wv0[8], wv1[8], wv2[8];
+                    mr_unpack_bf16x8(sX[s_row * c8 + c], xv);
+                    mr_unpack_bf16x8(__ldg(w4 + k_off + c), wv0);
+                    mr_unpack_bf16x8(__ldg(w4 + w_oc_stride8 + k_off + c), wv1);
+                    mr_unpack_bf16x8(__ldg(w4 + 2ull * w_oc_stride8 + k_off + c), wv2);
+#pragma unroll
+                    for (uint j = 0u; j < 8u; ++j) {
+                        acc0 = fmaf(xv[j], wv0[j], acc0);
+                        acc1 = fmaf(xv[j], wv1[j], acc1);
+                        acc2 = fmaf(xv[j], wv2[j], acc2);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    acc0 += __shfl_xor_sync(TENSA_FULL_MASK, acc0, 1);
+    acc0 += __shfl_xor_sync(TENSA_FULL_MASK, acc0, 2);
+    acc1 += __shfl_xor_sync(TENSA_FULL_MASK, acc1, 1);
+    acc1 += __shfl_xor_sync(TENSA_FULL_MASK, acc1, 2);
+    acc2 += __shfl_xor_sync(TENSA_FULL_MASK, acc2, 1);
+    acc2 += __shfl_xor_sync(TENSA_FULL_MASK, acc2, 2);
+
+    const uint ih_out = h0 + ph;
+    const uint iw_out = w0 + pw;
+    if (sub == 0u && ih_out < h_in && iw_out < w_in) {
+        if (has_bias != 0u) {
+            acc0 += bf16_to_f32(__ldg(bias + 0u));
+            acc1 += bf16_to_f32(__ldg(bias + 1u));
+            acc2 += bf16_to_f32(__ldg(bias + 2u));
+        }
+        auto to_u8 = [](float v) -> uchar {
+            v = fminf(fmaxf(v, -1.0f), 1.0f);
+            const int u = static_cast<int>(rintf((v * 0.5f + 0.5f) * 255.0f));
+            return static_cast<uchar>(u < 0 ? 0 : (u > 255 ? 255 : u));
+        };
+        const ulong dst = ((static_cast<ulong>(ot) * h_in + ih_out) * w_in + iw_out) * 3ull;
+        rgb_u8[dst + 0ull] = to_u8(acc0);
+        rgb_u8[dst + 1ull] = to_u8(acc1);
+        rgb_u8[dst + 2ull] = to_u8(acc2);
+    }
 }

@@ -8,7 +8,8 @@
 use std::{
     io::{Read as _, Write as _},
     path::Path,
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, SyncSender},
     thread::{self, JoinHandle},
 };
 
@@ -32,6 +33,8 @@ pub enum MuxMode {
 
 /// Incremental piped `ffmpeg` muxer accepting decoded [`RgbFrame`] chunks as they arrive.
 ///
+/// Frame writes run asynchronously on a dedicated background writer thread (bounded channel) so
+/// H.264 encoding overlaps with the next GPU DiT/VAE round instead of stalling the pipeline.
 /// Dropping this handle before [`Self::finish`] closes stdin, terminates `ffmpeg`, and reaps the
 /// child process so errors or cooperative cancellations never leak zombie processes.
 #[derive(Debug)]
@@ -39,7 +42,8 @@ pub struct StreamingMp4Muxer {
     width: usize,
     height: usize,
     child: Child,
-    stdin: Option<ChildStdin>,
+    tx: Option<SyncSender<Vec<RgbFrame>>>,
+    writer_thread: Option<JoinHandle<Result<()>>>,
     stderr_thread: Option<JoinHandle<String>>,
     frames_written: usize,
     finished: bool,
@@ -76,7 +80,26 @@ impl StreamingMp4Muxer {
         }
         let use_vt = cfg!(target_os = "macos") && probe_videotoolbox_available();
         let mut child = spawn_ffmpeg(output_mp4, width, height, fps, mode, use_vt)?;
-        let stdin = child.stdin.take();
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| MovieRollError::Invariant("ffmpeg stdin missing".to_owned()))?;
+        let (tx, rx) = mpsc::sync_channel::<Vec<RgbFrame>>(4);
+        let writer_thread = thread::spawn(move || -> Result<()> {
+            while let Ok(frames) = rx.recv() {
+                for frame in frames {
+                    stdin.write_all(&frame.rgb).map_err(|e| {
+                        MovieRollError::Invariant(format!(
+                            "failed writing RGB frame to ffmpeg: {e}"
+                        ))
+                    })?;
+                }
+                stdin.flush().map_err(|e| {
+                    MovieRollError::Invariant(format!("failed flushing ffmpeg stdin: {e}"))
+                })?;
+            }
+            Ok(())
+        });
         let stderr_thread = child.stderr.take().map(|mut pipe| {
             thread::spawn(move || {
                 let mut captured = Vec::new();
@@ -100,37 +123,44 @@ impl StreamingMp4Muxer {
             width,
             height,
             child,
-            stdin,
+            tx: Some(tx),
+            writer_thread: Some(writer_thread),
             stderr_thread,
             frames_written: 0,
             finished: false,
         })
     }
 
-    /// Writes one decoded chunk of RGB24 frames into the active `ffmpeg` pipe and flushes.
+    /// Queues one decoded chunk of RGB24 frames into the asynchronous `ffmpeg` writer.
     ///
     /// # Errors
-    /// Returns [`MovieRollError::Invariant`] on frame dimension mismatch or pipe failure.
+    /// Returns [`MovieRollError::Invariant`] on frame dimension mismatch or closed writer channel.
     pub fn push_frames(&mut self, frames: &[RgbFrame]) -> Result<()> {
-        let stdin = self
-            .stdin
-            .as_mut()
+        self.push_frames_owned(frames.to_vec())
+    }
+
+    /// Zero-copy variant of [`Self::push_frames`] moving `frames` directly to the async writer.
+    ///
+    /// # Errors
+    /// Returns [`MovieRollError::Invariant`] on frame dimension mismatch or closed writer channel.
+    pub fn push_frames_owned(&mut self, frames: Vec<RgbFrame>) -> Result<()> {
+        let tx = self
+            .tx
+            .as_ref()
             .ok_or_else(|| MovieRollError::Invariant("muxer already finalized".to_owned()))?;
-        for frame in frames {
+        for frame in &frames {
             if frame.width != self.width || frame.height != self.height {
                 return Err(MovieRollError::Invariant(format!(
                     "muxer expected {}x{} frame, got {}x{}",
                     self.width, self.height, frame.width, frame.height
                 )));
             }
-            stdin.write_all(&frame.rgb).map_err(|e| {
-                MovieRollError::Invariant(format!("failed writing RGB frame to ffmpeg: {e}"))
-            })?;
-            self.frames_written += 1;
         }
-        stdin
-            .flush()
-            .map_err(|e| MovieRollError::Invariant(format!("failed flushing ffmpeg stdin: {e}")))?;
+        let n = frames.len();
+        tx.send(frames).map_err(|e| {
+            MovieRollError::Invariant(format!("failed queuing RGB frames to ffmpeg writer: {e}"))
+        })?;
+        self.frames_written += n;
         Ok(())
     }
 
@@ -143,9 +173,18 @@ impl StreamingMp4Muxer {
     /// Closes the pipe and waits for `ffmpeg` to finalize the container cleanly.
     ///
     /// # Errors
-    /// Returns [`MovieRollError::Invariant`] if `ffmpeg` exits with a non-zero status.
+    /// Returns [`MovieRollError::Invariant`] if writing fails or `ffmpeg` exits non-zero.
     pub fn finish(mut self) -> Result<usize> {
-        drop(self.stdin.take());
+        drop(self.tx.take());
+        let write_res = self
+            .writer_thread
+            .take()
+            .map_or(Ok(()), |h| match h.join() {
+                Ok(res) => res,
+                Err(_) => Err(MovieRollError::Invariant(
+                    "ffmpeg writer thread panicked".to_owned(),
+                )),
+            });
         let status = self
             .child
             .wait()
@@ -156,6 +195,7 @@ impl StreamingMp4Muxer {
             .take()
             .and_then(|h| h.join().ok())
             .unwrap_or_default();
+        write_res?;
         if !status.success() {
             return Err(MovieRollError::Invariant(format!(
                 "ffmpeg muxing failed ({status}): {stderr}"
@@ -168,9 +208,12 @@ impl StreamingMp4Muxer {
 impl Drop for StreamingMp4Muxer {
     fn drop(&mut self) {
         if !self.finished {
-            drop(self.stdin.take());
+            drop(self.tx.take());
             let _ = self.child.kill();
             let _ = self.child.wait();
+            if let Some(handle) = self.writer_thread.take() {
+                let _ = handle.join();
+            }
             if let Some(handle) = self.stderr_thread.take() {
                 let _ = handle.join();
             }
@@ -217,7 +260,16 @@ fn spawn_ffmpeg(
     if use_videotoolbox {
         cmd.args(["-c:v", "h264_videotoolbox", "-q:v", "65"]);
     } else {
-        cmd.args(["-c:v", "libx264", "-crf", "18", "-preset", "fast"]);
+        cmd.args([
+            "-c:v",
+            "libx264",
+            "-crf",
+            "18",
+            "-preset",
+            "veryfast",
+            "-tune",
+            "zerolatency",
+        ]);
     }
     let movflags = match mode {
         MuxMode::FastStartMp4 => "+faststart",

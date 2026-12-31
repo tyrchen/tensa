@@ -96,6 +96,12 @@ pub struct MovieRollGpu {
     #[cfg(all(target_os = "macos", not(feature = "cuda")))]
     pub(crate) qmm_i8_rowwise_nax_bm64_bf16: Option<ActiveKernel>,
     vae_rmsnorm_bf16: ActiveKernel,
+    #[cfg(feature = "cuda")]
+    vae_rmsnorm_warp_bf16: ActiveKernel,
+    #[cfg(feature = "cuda")]
+    pub(crate) vae_conv3d_tc_bf16: ActiveKernel,
+    #[cfg(feature = "cuda")]
+    pub(crate) vae_conv3d_out3_rgb24_u8: ActiveKernel,
     vae_im2col_causal_3d_bf16: ActiveKernel,
     vae_im2col_causal_3d_vec8_bf16: ActiveKernel,
     #[cfg(feature = "cuda")]
@@ -214,6 +220,12 @@ impl MovieRollGpu {
             (None, None, None, None)
         };
         let vae_rmsnorm_bf16 = rt.pipeline("mr_vae_rmsnorm_bf16")?;
+        #[cfg(feature = "cuda")]
+        let vae_rmsnorm_warp_bf16 = rt.pipeline("mr_vae_rmsnorm_warp_bf16")?;
+        #[cfg(feature = "cuda")]
+        let vae_conv3d_tc_bf16 = rt.pipeline("mr_vae_conv3d_tc_bf16")?;
+        #[cfg(feature = "cuda")]
+        let vae_conv3d_out3_rgb24_u8 = rt.pipeline("mr_vae_conv3d_out3_rgb24_u8")?;
         let vae_im2col_causal_3d_bf16 = rt.pipeline("mr_vae_im2col_causal_3d_bf16")?;
         let vae_im2col_causal_3d_vec8_bf16 = rt.pipeline("mr_vae_im2col_causal_3d_vec8_bf16")?;
         #[cfg(feature = "cuda")]
@@ -289,6 +301,12 @@ impl MovieRollGpu {
             #[cfg(all(target_os = "macos", not(feature = "cuda")))]
             qmm_i8_rowwise_nax_bm64_bf16,
             vae_rmsnorm_bf16,
+            #[cfg(feature = "cuda")]
+            vae_rmsnorm_warp_bf16,
+            #[cfg(feature = "cuda")]
+            vae_conv3d_tc_bf16,
+            #[cfg(feature = "cuda")]
+            vae_conv3d_out3_rgb24_u8,
             vae_im2col_causal_3d_bf16,
             vae_im2col_causal_3d_vec8_bf16,
             #[cfg(feature = "cuda")]
@@ -793,10 +811,10 @@ impl MovieRollGpu {
         let scale = 1.0_f32 / (head_dim as f32).sqrt();
         #[cfg(feature = "cuda")]
         if self.rt.compute_capability() >= (8, 0) && q_len >= 16 && k_len >= 16 {
-            let pipe = if head_dim <= 64 {
-                &self.sdpa_fa2_d64_bf16
+            let (pipe, bq, threads) = if head_dim <= 64 {
+                (&self.sdpa_fa2_d64_bf16, 64usize, 128usize)
             } else {
-                &self.sdpa_fa2_d128_bf16
+                (&self.sdpa_fa2_d128_bf16, 128usize, 256usize)
             };
             batch.set_pipeline(pipe);
             batch.set_slice(0, q);
@@ -808,7 +826,7 @@ impl MovieRollGpu {
             batch.set_bytes(6, &h_u);
             batch.set_bytes(7, &d_u);
             batch.set_bytes(8, &scale);
-            batch.dispatch_threadgroups((heads_num, q_len.div_ceil(64), 1), (128, 1, 1));
+            batch.dispatch_threadgroups((heads_num, q_len.div_ceil(bq), 1), (threads, 1, 1));
             return Ok(());
         }
         #[cfg(all(target_os = "macos", not(feature = "cuda")))]
@@ -1010,6 +1028,23 @@ impl MovieRollGpu {
         let c_u = u32::try_from(c_dim)
             .map_err(|_| MovieRollError::Invariant("c_dim overflows u32".to_owned()))?;
         let sw_u = u32::from(apply_swish);
+        #[cfg(feature = "cuda")]
+        if matches!(c_dim, 128 | 256 | 512 | 1024)
+            && x.offset().is_multiple_of(16)
+            && gamma.offset().is_multiple_of(16)
+            && out.offset().is_multiple_of(16)
+            && let Ok(r_u) = u32::try_from(rows)
+        {
+            batch.set_pipeline(&self.vae_rmsnorm_warp_bf16);
+            batch.set_slice(0, x);
+            batch.set_slice(1, gamma);
+            batch.set_slice(2, out);
+            batch.set_bytes(3, &r_u);
+            batch.set_bytes(4, &c_u);
+            batch.set_bytes(5, &sw_u);
+            batch.dispatch_threadgroups((rows.div_ceil(8), 1, 1), (256, 1, 1));
+            return Ok(());
+        }
         batch.set_pipeline(&self.vae_rmsnorm_bf16);
         batch.set_slice(0, x);
         batch.set_slice(1, gamma);

@@ -197,7 +197,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if first_chunk_ms.is_none() {
                 first_chunk_ms = Some(t_gen.elapsed().as_millis());
             }
-            muxer.push_frames(&chunk.frames)
+            muxer.push_frames_owned(chunk.frames)
         },
         |prog| {
             let now = Instant::now();
@@ -212,6 +212,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "frames": prog.frames_emitted,
                     "progress": prog.fraction,
                     "round_ms": round_ms,
+                    "dit_ms": prog.dit_ms,
+                    "kv_ms": prog.kv_ms,
+                    "vae_ms": prog.vae_ms,
+                    "mux_ms": prog.chunk_cb_ms,
                     "elapsed_ms": now.duration_since(t_gen).as_millis(),
                 })
             );
