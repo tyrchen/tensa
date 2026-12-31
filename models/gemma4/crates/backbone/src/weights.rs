@@ -96,14 +96,8 @@ impl<B: Backend> LinearWeight<B> {
         bits: u32,
         group_size: u32,
     ) -> Result<Self> {
-        let bf16_vals: Vec<bf16> = bf16_bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| bf16::from_le_bytes(b))
-            .collect();
-        Ok(Self::Marlin(MarlinAffineWeight::from_bf16_slice(
-            dev, &bf16_vals, out_dim, in_dim, bits, group_size,
+        Ok(Self::Marlin(MarlinAffineWeight::from_bf16_bytes(
+            dev, bf16_bytes, out_dim, in_dim, bits, group_size,
         )?))
     }
 }
@@ -760,21 +754,9 @@ fn load_linear_weight_with_marlin<B: Backend>(
             let (b_meta, b_raw) = repo.read_vec(&b_name)?;
             let s_bf16 = convert_raw_to_bf16_bytes(&s_name, s_meta.dtype, s_raw)?;
             let b_bf16 = convert_raw_to_bf16_bytes(&b_name, b_meta.dtype, b_raw)?;
-            let s_u16: Vec<u16> = s_bf16
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&b| u16::from_le_bytes(b))
-                .collect();
-            let b_u16: Vec<u16> = b_bf16
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&b| u16::from_le_bytes(b))
-                .collect();
             return Ok(LinearWeight::Marlin(
-                MarlinAffineWeight::from_mlx_quant_bytes(
-                    dev, &w_raw, &s_u16, &b_u16, out_dim, in_dim, bits, group_size,
+                MarlinAffineWeight::from_mlx_quant_bf16_bytes(
+                    dev, &w_raw, &s_bf16, &b_bf16, out_dim, in_dim, bits, group_size,
                 )?,
             ));
         }
@@ -869,21 +851,9 @@ fn load_concat_linear_weight<B: Backend>(
             b_all.extend_from_slice(&convert_raw_to_bf16_bytes(&b_name, b_meta.dtype, b_raw)?);
         }
         if should_repack_affine_marlin(dev) && matches!(bits0, 4 | 8) {
-            let s_u16: Vec<u16> = s_all
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&b| u16::from_le_bytes(b))
-                .collect();
-            let b_u16: Vec<u16> = b_all
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&b| u16::from_le_bytes(b))
-                .collect();
             return Ok(LinearWeight::Marlin(
-                MarlinAffineWeight::from_mlx_quant_bytes(
-                    dev, &w_all, &s_u16, &b_u16, total_out, in_dim0, bits0, gs0,
+                MarlinAffineWeight::from_mlx_quant_bf16_bytes(
+                    dev, &w_all, &s_all, &b_all, total_out, in_dim0, bits0, gs0,
                 )?,
             ));
         }

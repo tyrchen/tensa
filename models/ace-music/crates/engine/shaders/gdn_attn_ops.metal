@@ -226,6 +226,35 @@ kernel void gdn_recurrent_scan_f32(
     }
 }
 
+static inline void partial_rope_bf16_core(
+    device bfloat* x,
+    uint seq_len,
+    uint num_heads,
+    uint head_dim,
+    uint rotary_dim,
+    uint pos_offset,
+    float rope_theta,
+    uint3 gid
+) {
+    uint half_r = rotary_dim >> 1;
+    uint k = gid.x;
+    uint h = gid.y;
+    uint t = gid.z;
+    if (k >= half_r || h >= num_heads || t >= seq_len) return;
+
+    float exp_arg = -float(2u * k) / float(rotary_dim);
+    float inv_freq = pow(rope_theta, exp_arg);
+    float angle = float(pos_offset + t) * inv_freq;
+    float c = cos(angle);
+    float s = sin(angle);
+
+    ulong base = ((ulong)t * (ulong)num_heads + (ulong)h) * (ulong)head_dim;
+    float x0 = float(x[base + k]);
+    float x1 = float(x[base + k + half_r]);
+    x[base + k] = bfloat(fma(x0, c, -x1 * s));
+    x[base + k + half_r] = bfloat(fma(x1, c, x0 * s));
+}
+
 /// Partial NeoX (half-split) RoPE in-place on `x[seq_len, num_heads, head_dim]` (BF16).
 /// Rotates leading `rotary_dim` dimensions (`64` for Qwen3.5, `256` for DSpark), leaves the rest
 /// unchanged. Computes frequencies in FP32 (`theta = 1e7`).
@@ -240,23 +269,7 @@ kernel void partial_rope_bf16(
     constant float& rope_theta [[buffer(6)]],
     uint3 gid [[thread_position_in_grid]]
 ) {
-    uint half_r = rotary_dim >> 1;
-    uint k = gid.x;
-    uint h = gid.y;
-    uint t = gid.z;
-    if (k >= half_r || h >= num_heads || t >= seq_len) return;
-
-    float exp_arg = -float(2u * k) / float(rotary_dim);
-    float inv_freq = pow(rope_theta, exp_arg);
-    float angle = float(pos_offset + t) * inv_freq;
-    float c = cos(angle);
-    float s = sin(angle);
-
-    ulong base = ((ulong)t * (ulong)num_heads + (ulong)h) * (ulong)head_dim;
-    float x0 = float(x[base + k]);
-    float x1 = float(x[base + k + half_r]);
-    x[base + k] = bfloat(fma(x0, c, -x1 * s));
-    x[base + k + half_r] = bfloat(fma(x1, c, x0 * s));
+    partial_rope_bf16_core(x, seq_len, num_heads, head_dim, rotary_dim, pos_offset, rope_theta, gid);
 }
 
 /// Graph-invariant Partial NeoX RoPE reading `pos_offset` from device buffer `pos_dev[0]`.
@@ -270,24 +283,24 @@ kernel void partial_rope_devpos_bf16(
     constant float& rope_theta [[buffer(6)]],
     uint3 gid [[thread_position_in_grid]]
 ) {
-    uint half_r = rotary_dim >> 1;
-    uint k = gid.x;
-    uint h = gid.y;
-    uint t = gid.z;
-    if (k >= half_r || h >= num_heads || t >= seq_len) return;
+    partial_rope_bf16_core(x, seq_len, num_heads, head_dim, rotary_dim, pos_dev[0], rope_theta, gid);
+}
 
-    uint pos_offset = pos_dev[0];
-    float exp_arg = -float(2u * k) / float(rotary_dim);
-    float inv_freq = pow(rope_theta, exp_arg);
-    float angle = float(pos_offset + t) * inv_freq;
-    float c = cos(angle);
-    float s = sin(angle);
-
-    ulong base = ((ulong)t * (ulong)num_heads + (ulong)h) * (ulong)head_dim;
-    float x0 = float(x[base + k]);
-    float x1 = float(x[base + k + half_r]);
-    x[base + k] = bfloat(fma(x0, c, -x1 * s));
-    x[base + k + half_r] = bfloat(fma(x1, c, x0 * s));
+static inline void kv_cache_write_bf16_core(
+    device const bfloat* src,
+    device bfloat* cache,
+    uint seq_len,
+    uint row_elems,
+    uint pos_offset,
+    uint max_seq,
+    uint2 gid
+) {
+    uint d = gid.x;
+    uint t = gid.y;
+    if (d >= row_elems || t >= seq_len) return;
+    uint dst_pos = pos_offset + t;
+    if (dst_pos >= max_seq) return;
+    cache[(ulong)dst_pos * (ulong)row_elems + (ulong)d] = src[(ulong)t * (ulong)row_elems + (ulong)d];
 }
 
 /// Copies `src[seq_len, num_kv_heads, head_dim]` into preallocated KV cache
@@ -302,12 +315,7 @@ kernel void kv_cache_write_bf16(
     constant uint& max_seq [[buffer(5)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
-    uint d = gid.x;
-    uint t = gid.y;
-    if (d >= row_elems || t >= seq_len) return;
-    uint dst_pos = pos_offset + t;
-    if (dst_pos >= max_seq) return;
-    cache[(ulong)dst_pos * (ulong)row_elems + (ulong)d] = src[(ulong)t * (ulong)row_elems + (ulong)d];
+    kv_cache_write_bf16_core(src, cache, seq_len, row_elems, pos_offset, max_seq, gid);
 }
 
 /// Graph-invariant KV-cache write reading `pos_offset` from device buffer `pos_dev[0]`.
@@ -320,12 +328,7 @@ kernel void kv_cache_write_devpos_bf16(
     constant uint& max_seq [[buffer(5)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
-    uint d = gid.x;
-    uint t = gid.y;
-    if (d >= row_elems || t >= seq_len) return;
-    uint dst_pos = pos_dev[0] + t;
-    if (dst_pos >= max_seq) return;
-    cache[(ulong)dst_pos * (ulong)row_elems + (ulong)d] = src[(ulong)t * (ulong)row_elems + (ulong)d];
+    kv_cache_write_bf16_core(src, cache, seq_len, row_elems, pos_dev[0], max_seq, gid);
 }
 
 /// Online-softmax GQA FlashAttention (FP32 accumulation, `head_dim <= 256`) with optional

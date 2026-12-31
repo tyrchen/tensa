@@ -511,6 +511,68 @@ mod gpu_parity {
         Ok(())
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn test_should_match_cpu_for_linear_bf16_cuda_all_small_and_medium_m() -> Result<()> {
+        let (dev, ops) = load_ops()?;
+        // Regression test covering every `m` in `1..=16` across:
+        // - `(k=128, n=8)`  : small-N MoE router shape (`n < 64`, exercises `bf16_gemv_smallm` for
+        //   `2..=8` and `bf16_gemv_medm` for `9..=16`; previously `m=7,8` hit `bf16_gemv_medm`
+        //   which only handles `9..=16` and was a no-op!).
+        // - `(k=128, n=128)`: `bf16_gemm_m16n8_tc` path (`4..=16`).
+        // - `(k=96,  n=128)`: non-64-aligned K fallback to `smallm` (`2..=8`) / `medm` (`9..=16`).
+        for &(k, n) in &[(128_usize, 8_usize), (128, 128), (96, 128)] {
+            let max_m = 16_usize;
+            let x_vals = pseudo_bf16(max_m * k, 0x1001 + (k as u64) * 31 + n as u64, 0.5);
+            let w_vals = pseudo_bf16(n * k, 0x2002 + (k as u64) * 17 + n as u64, 0.5);
+            let x_buf = dev.device_buffer_from_slice(&bf16_to_bytes(&x_vals))?;
+            let w_buf = dev.device_buffer_from_slice(&bf16_to_bytes(&w_vals))?;
+
+            let mut ref_y = Vec::with_capacity(max_m * n);
+            for r in 0..max_m {
+                for c in 0..n {
+                    let mut acc = 0.0f32;
+                    for j in 0..k {
+                        acc += x_vals[r * k + j].to_f32() * w_vals[c * k + j].to_f32();
+                    }
+                    ref_y.push(acc);
+                }
+            }
+
+            // Initialize output with non-zero sentinel so any silent no-op kernel fails loudly.
+            let sentinel = vec![bf16::from_f32(123.5); max_m * n];
+            let sentinel_bytes = bf16_to_bytes(&sentinel);
+            for m in 1..=max_m {
+                let mut y_buf = dev.alloc_buffer(m * n * 2, Placement::Host)?;
+                y_buf
+                    .as_mut_bytes()?
+                    .copy_from_slice(&sentinel_bytes[..m * n * 2]);
+                let mut batch = dev.begin_batch()?;
+                let dispatched = ops.linear_bf16_cuda(
+                    &mut batch,
+                    x_buf.view(),
+                    w_buf.view(),
+                    y_buf.view(),
+                    m,
+                    k,
+                    n,
+                )?;
+                assert!(dispatched);
+                batch.commit_and_wait()?;
+                let got = bytes_to_bf16(y_buf.as_bytes()?);
+                for (i, (&g, &e)) in got.iter().zip(ref_y[..m * n].iter()).enumerate() {
+                    let diff = (g.to_f32() - e).abs();
+                    assert!(
+                        diff <= 3e-2 * e.abs().max(1.0),
+                        "linear_bf16_cuda k={k} n={n} m={m} i={i}: got={g} expected={e} \
+                         diff={diff}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_should_reject_invalid_quant_ops_arguments() -> Result<()> {
         let (dev, ops) = load_ops()?;

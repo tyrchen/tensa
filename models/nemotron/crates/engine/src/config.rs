@@ -9,56 +9,13 @@
 //! - ModelOpt NVFP4 (`layers_block_type` with `"linear_attention"` / `"full_attention"` aliases)
 #![forbid(unsafe_code)]
 
-use std::{fs::File, io::Read, path::Path, str::FromStr};
+use std::{fs::File, io::Read, path::Path};
 
 use serde::{Deserialize, Serialize};
 use tensa_core::{CheckpointRoot, FileName};
-pub use tensa_ops::mamba2::SsmStatePrecision;
+pub use tensa_ops::{LoadTimeQuantBits, mamba2::SsmStatePrecision};
 
 use crate::error::{NemotronError, Result};
-
-/// Optional load-time quantization policy for BF16 `lm_head` or Attention projections
-/// (reclaims ~350-700 MB/tok of memory bandwidth on ModelOpt NVFP4 checkpoints where
-/// `lm_head` or Attention projections were left in BF16).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum LoadTimeQuantBits {
-    /// Keep native checkpoint precision (default).
-    #[default]
-    None,
-    /// Quantize BF16 weights to MLX-compatible affine Q8 (`group_size = 64`) at load time.
-    Q8,
-    /// Quantize BF16 weights to MLX-compatible affine Q4 (`group_size = 64`) at load time.
-    Q4,
-}
-
-impl LoadTimeQuantBits {
-    /// Bit width when enabled (`Some(8)` or `Some(4)`), or `None` when disabled.
-    #[must_use]
-    pub const fn bits(self) -> Option<u32> {
-        match self {
-            Self::None => None,
-            Self::Q8 => Some(8),
-            Self::Q4 => Some(4),
-        }
-    }
-}
-
-impl FromStr for LoadTimeQuantBits {
-    type Err = NemotronError;
-
-    fn from_str(s: &str) -> Result<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "" | "none" | "bf16" | "off" | "0" => Ok(Self::None),
-            "q8" | "int8" | "8" => Ok(Self::Q8),
-            "q4" | "int4" | "4" => Ok(Self::Q4),
-            other => Err(NemotronError::InvalidConfig(format!(
-                "unsupported load-time quant mode `{other}` (expected none, q8, or q4)"
-            ))),
-        }
-    }
-}
 
 const MAX_CONFIG_BYTES: usize = 2 * 1024 * 1024;
 

@@ -192,19 +192,16 @@ TENSA_KERNEL gdn_recurrent_scan_f32(
     }
 }
 
-// Partial NeoX (half-split) RoPE in-place on x[seq_len, num_heads, head_dim] (BF16).
-// Grid: (rotary_dim / 2, num_heads, seq_len).
-TENSA_KERNEL partial_rope_bf16(
-    TENSA_GRID_PARAM,
+static __device__ __forceinline__ void partial_rope_bf16_core(
     bf16_t* x,
     uint seq_len,
     uint num_heads,
     uint head_dim,
     uint rotary_dim,
     uint pos_offset,
-    float rope_theta
+    float rope_theta,
+    uint3 gid
 ) {
-    const uint3 gid = thread_position_in_grid();
     const uint half_r = rotary_dim >> 1;
     const uint k = gid.x;
     const uint h = gid.y;
@@ -225,6 +222,24 @@ TENSA_KERNEL partial_rope_bf16(
     x[base + k + half_r] = f32_to_bf16(fmaf(x1, c,  x0 * s));
 }
 
+// Partial NeoX (half-split) RoPE in-place on x[seq_len, num_heads, head_dim] (BF16).
+// Grid: (rotary_dim / 2, num_heads, seq_len).
+TENSA_KERNEL partial_rope_bf16(
+    TENSA_GRID_PARAM,
+    bf16_t* x,
+    uint seq_len,
+    uint num_heads,
+    uint head_dim,
+    uint rotary_dim,
+    uint pos_offset,
+    float rope_theta
+) {
+    partial_rope_bf16_core(
+        x, seq_len, num_heads, head_dim, rotary_dim, pos_offset, rope_theta,
+        thread_position_in_grid()
+    );
+}
+
 TENSA_KERNEL partial_rope_devpos_bf16(
     TENSA_GRID_PARAM,
     bf16_t* x,
@@ -235,26 +250,28 @@ TENSA_KERNEL partial_rope_devpos_bf16(
     const uint* pos_dev,
     float rope_theta
 ) {
-    const uint3 gid = thread_position_in_grid();
-    const uint half_r = rotary_dim >> 1;
-    const uint k = gid.x;
-    const uint h = gid.y;
-    const uint t = gid.z;
-    if (k >= half_r || h >= num_heads || t >= seq_len) return;
+    partial_rope_bf16_core(
+        x, seq_len, num_heads, head_dim, rotary_dim, pos_dev[0], rope_theta,
+        thread_position_in_grid()
+    );
+}
 
-    const uint pos_offset = pos_dev[0];
-    const float exp_arg = -static_cast<float>(2u * k) / static_cast<float>(rotary_dim);
-    const float inv_freq = powf(rope_theta, exp_arg);
-    const float angle = static_cast<float>(pos_offset + t) * inv_freq;
-    const float c = cosf(angle);
-    const float s = sinf(angle);
-
-    const ulong base = (static_cast<ulong>(t) * static_cast<ulong>(num_heads)
-        + static_cast<ulong>(h)) * static_cast<ulong>(head_dim);
-    const float x0 = bf16_to_f32(x[base + k]);
-    const float x1 = bf16_to_f32(x[base + k + half_r]);
-    x[base + k]          = f32_to_bf16(fmaf(x0, c, -x1 * s));
-    x[base + k + half_r] = f32_to_bf16(fmaf(x1, c,  x0 * s));
+static __device__ __forceinline__ void kv_cache_write_bf16_core(
+    const bf16_t* src,
+    bf16_t* cache,
+    uint seq_len,
+    uint row_elems,
+    uint pos_offset,
+    uint max_seq,
+    uint3 gid
+) {
+    const uint d = gid.x;
+    const uint t = gid.y;
+    if (d >= row_elems || t >= seq_len) return;
+    const uint dst_pos = pos_offset + t;
+    if (dst_pos >= max_seq) return;
+    cache[static_cast<ulong>(dst_pos) * static_cast<ulong>(row_elems) + static_cast<ulong>(d)] =
+        src[static_cast<ulong>(t) * static_cast<ulong>(row_elems) + static_cast<ulong>(d)];
 }
 
 // Copies src[seq_len, num_kv_heads, head_dim] into preallocated KV cache at pos_offset.
@@ -268,14 +285,9 @@ TENSA_KERNEL kv_cache_write_bf16(
     uint pos_offset,
     uint max_seq
 ) {
-    const uint3 gid = thread_position_in_grid();
-    const uint d = gid.x;
-    const uint t = gid.y;
-    if (d >= row_elems || t >= seq_len) return;
-    const uint dst_pos = pos_offset + t;
-    if (dst_pos >= max_seq) return;
-    cache[static_cast<ulong>(dst_pos) * static_cast<ulong>(row_elems) + static_cast<ulong>(d)] =
-        src[static_cast<ulong>(t) * static_cast<ulong>(row_elems) + static_cast<ulong>(d)];
+    kv_cache_write_bf16_core(
+        src, cache, seq_len, row_elems, pos_offset, max_seq, thread_position_in_grid()
+    );
 }
 
 TENSA_KERNEL kv_cache_write_devpos_bf16(
@@ -287,14 +299,9 @@ TENSA_KERNEL kv_cache_write_devpos_bf16(
     const uint* pos_dev,
     uint max_seq
 ) {
-    const uint3 gid = thread_position_in_grid();
-    const uint d = gid.x;
-    const uint t = gid.y;
-    if (d >= row_elems || t >= seq_len) return;
-    const uint dst_pos = pos_dev[0] + t;
-    if (dst_pos >= max_seq) return;
-    cache[static_cast<ulong>(dst_pos) * static_cast<ulong>(row_elems) + static_cast<ulong>(d)] =
-        src[static_cast<ulong>(t) * static_cast<ulong>(row_elems) + static_cast<ulong>(d)];
+    kv_cache_write_bf16_core(
+        src, cache, seq_len, row_elems, pos_dev[0], max_seq, thread_position_in_grid()
+    );
 }
 
 // Online-softmax GQA FlashAttention (FP32 accumulation, head_dim <= 256) with optional sigmoid gate.

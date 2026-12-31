@@ -28,6 +28,8 @@ pub mod cosyvoice3;
 #[cfg(feature = "decide")]
 #[doc(hidden)]
 pub mod decide;
+#[cfg(any(feature = "nemotron", feature = "gemma4", feature = "qwen4"))]
+pub(crate) mod decode_overlap;
 pub mod detectors;
 #[cfg(feature = "embed")]
 #[doc(hidden)]
@@ -88,9 +90,10 @@ pub(crate) mod video;
 
 pub mod adapters;
 
-/// Fixed CUDA Graph batch buckets (`{2, 4, 8, 16}`) shared across continuous-batching serving
-/// actors (Nemotron, Gemma 4, etc.): padding transient staggered batch sizes (`3, 5..7, 9..15`)
-/// up to the nearest startup-pre-captured bucket eliminates mid-burst `cuGraphInstantiate` stalls.
+/// Fixed CUDA Graph batch buckets (`{2, 4, 8, 16, 32}`) shared across continuous-batching serving
+/// actors (Nemotron, Gemma 4, etc.): padding transient staggered batch sizes (`3, 5..7, 9..15,
+/// 17..31`) up to the nearest startup-pre-captured bucket (clamped to `self.max_batch`) eliminates
+/// mid-burst `cuGraphInstantiate` stalls.
 #[cfg(all(feature = "cuda", any(feature = "nemotron", feature = "gemma4")))]
 pub(crate) const fn cuda_graph_bucket(b: usize) -> usize {
     if b <= 2 {
@@ -99,8 +102,10 @@ pub(crate) const fn cuda_graph_bucket(b: usize) -> usize {
         4
     } else if b <= 8 {
         8
-    } else {
+    } else if b <= 16 {
         16
+    } else {
+        32
     }
 }
 

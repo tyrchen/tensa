@@ -517,11 +517,9 @@ impl<B: Backend> NemotronEngine<B> {
     /// Writes single-sequence `[start_pos]` and `[kv_len]` into device scratch buffers for
     /// zero-graph-update `B == 1` attention decode.
     pub(crate) fn prepare_solo_attn_devpos(&mut self, cache: &NemotronCache<B>) -> Result<()> {
-        let sp = cache.seq_len() as u32;
-        self.dev
-            .write_device_slice(&mut self.scratch.attn_start_pos_host, &[sp])?;
-        self.dev
-            .write_device_slice(&mut self.scratch.attn_kv_lens_host, &[sp + 1])?;
+        self.scratch
+            .attn_devpos
+            .set_solo_decode(self.dev.as_ref(), cache.seq_len() as u32)?;
         Ok(())
     }
 

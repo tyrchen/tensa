@@ -207,17 +207,17 @@ TENSA_KERNEL nope_gqa_attn_bf16(
     }
 }
 
-TENSA_KERNEL nope_gqa_decode_splitkv_pass1_bf16(
-    TENSA_GRID_PARAM,
+static __device__ __forceinline__ void nope_gqa_decode_splitkv_pass1_bf16_core(
     const bf16_t* Q,
     const bf16_t* KCache,
     const bf16_t* VCache,
     float* PartialO,
     float* PartialLse,
-    NopeAttnParams p
+    NopeAttnParams p,
+    uint kv_len,
+    uint3 tgid,
+    uint lane
 ) {
-    uint3 tgid = threadgroup_position_in_grid();
-    uint lane = threadIdx.x & 31u;
     uint h = tgid.x;
     uint sp = tgid.y;
     if (h >= p.n_heads || sp >= p.num_splits || p.head_dim > 256u) return;
@@ -226,9 +226,9 @@ TENSA_KERNEL nope_gqa_decode_splitkv_pass1_bf16(
     uint kvh = h / (p.n_heads / p.n_kv_heads);
     uint kv_stride = p.n_kv_heads * hd;
 
-    uint chunk = (p.kv_len + p.num_splits - 1u) / p.num_splits;
+    uint chunk = (kv_len + p.num_splits - 1u) / p.num_splits;
     uint k0 = sp * chunk;
-    uint k1 = (k0 + chunk < p.kv_len) ? (k0 + chunk) : p.kv_len;
+    uint k1 = (k0 + chunk < kv_len) ? (k0 + chunk) : kv_len;
     ulong po_base = (static_cast<ulong>(h) * p.num_splits + sp) * hd;
     ulong lse_base = (static_cast<ulong>(h) * p.num_splits + sp) * 2ull;
 
@@ -321,6 +321,21 @@ TENSA_KERNEL nope_gqa_decode_splitkv_pass1_bf16(
         uint d = lane + (it << 5);
         if (d < hd) PartialO[po_base + d] = o_reg[it];
     }
+}
+
+TENSA_KERNEL nope_gqa_decode_splitkv_pass1_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* Q,
+    const bf16_t* KCache,
+    const bf16_t* VCache,
+    float* PartialO,
+    float* PartialLse,
+    NopeAttnParams p
+) {
+    nope_gqa_decode_splitkv_pass1_bf16_core(
+        Q, KCache, VCache, PartialO, PartialLse, p, p.kv_len,
+        threadgroup_position_in_grid(), threadIdx.x & 31u
+    );
 }
 
 TENSA_KERNEL nope_gqa_decode_splitkv_pass2_bf16(
@@ -1197,112 +1212,8 @@ TENSA_KERNEL nope_gqa_decode_splitkv_devlen_pass1_bf16(
     const uint* KvLenDev,
     NopeAttnParams p
 ) {
-    uint3 tgid = threadgroup_position_in_grid();
-    uint lane = threadIdx.x & 31u;
-    uint h = tgid.x;
-    uint sp = tgid.y;
-    if (h >= p.n_heads || sp >= p.num_splits || p.head_dim > 256u) return;
-
-    uint hd = p.head_dim;
-    uint kvh = h / (p.n_heads / p.n_kv_heads);
-    uint kv_stride = p.n_kv_heads * hd;
-    uint kv_len = __ldg(KvLenDev);
-
-    uint chunk = (kv_len + p.num_splits - 1u) / p.num_splits;
-    uint k0 = sp * chunk;
-    uint k1 = (k0 + chunk < kv_len) ? (k0 + chunk) : kv_len;
-
-    ulong po_base = (static_cast<ulong>(h) * p.num_splits + sp) * hd;
-    ulong lse_base = (static_cast<ulong>(h) * p.num_splits + sp) * 2ull;
-
-    if (k0 >= k1) {
-        if (lane == 0u) {
-            PartialLse[lse_base] = -INFINITY;
-            PartialLse[lse_base + 1ull] = 0.0f;
-        }
-        for (uint d = lane; d < hd; d += 32u) PartialO[po_base + d] = 0.0f;
-        return;
-    }
-
-    const bf16_t* q_row = Q + static_cast<ulong>(h) * hd;
-    if (hd == 128u) {
-        const uint2 qv = __ldg(reinterpret_cast<const uint2*>(q_row) + lane);
-        const float q0 = bf16_to_f32(qv.x & 0xffffu);
-        const float q1 = bf16_to_f32(qv.x >> 16);
-        const float q2 = bf16_to_f32(qv.y & 0xffffu);
-        const float q3 = bf16_to_f32(qv.y >> 16);
-        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-        float m_run = -INFINITY;
-        float l_run = 0.0f;
-        constexpr float LOG2E = 1.4426950408889634f;
-        constexpr float LN2 = 0.6931471805599453f;
-        const float scale_log2e = p.scale * LOG2E;
-        for (uint ki = k0; ki < k1; ++ki) {
-            const ulong kv_base = static_cast<ulong>(ki) * kv_stride + static_cast<ulong>(kvh) * 128ull;
-            const uint2 kv = __ldg(reinterpret_cast<const uint2*>(KCache + kv_base) + lane);
-            const uint2 vv = __ldg(reinterpret_cast<const uint2*>(VCache + kv_base) + lane);
-            const float dot_qk = fmaf(q0, bf16_to_f32(kv.x & 0xffffu),
-                                 fmaf(q1, bf16_to_f32(kv.x >> 16),
-                                 fmaf(q2, bf16_to_f32(kv.y & 0xffffu),
-                                      q3 * bf16_to_f32(kv.y >> 16))));
-            const float score = simd_sum(dot_qk) * scale_log2e;
-            const float m_new = fmaxf(m_run, score);
-            const float alpha = (m_run == -INFINITY) ? 0.0f : tensa_exp2f(m_run - m_new);
-            const float beta = tensa_exp2f(score - m_new);
-            l_run = l_run * alpha + beta;
-            m_run = m_new;
-            o0 = fmaf(o0, alpha, beta * bf16_to_f32(vv.x & 0xffffu));
-            o1 = fmaf(o1, alpha, beta * bf16_to_f32(vv.x >> 16));
-            o2 = fmaf(o2, alpha, beta * bf16_to_f32(vv.y & 0xffffu));
-            o3 = fmaf(o3, alpha, beta * bf16_to_f32(vv.y >> 16));
-        }
-        if (lane == 0u) {
-            PartialLse[lse_base] = (m_run == -INFINITY) ? -INFINITY : (m_run * LN2);
-            PartialLse[lse_base + 1ull] = l_run;
-        }
-        *reinterpret_cast<float4*>(PartialO + po_base + lane * 4u) = make_float4(o0, o1, o2, o3);
-        return;
-    }
-
-    float q_reg[8];
-    float o_reg[8];
-#pragma unroll
-    for (uint it = 0u; it < 8u; ++it) {
-        uint d = lane + (it << 5);
-        q_reg[it] = (d < hd) ? bf16_to_f32(q_row[d]) : 0.0f;
-        o_reg[it] = 0.0f;
-    }
-    float m_run = -INFINITY;
-    float l_run = 0.0f;
-    for (uint ki = k0; ki < k1; ++ki) {
-        ulong kv_base = static_cast<ulong>(ki) * kv_stride + static_cast<ulong>(kvh) * hd;
-        const bf16_t* k_row = KCache + kv_base;
-        const bf16_t* v_row = VCache + kv_base;
-        float dot_qk = 0.0f;
-#pragma unroll
-        for (uint it = 0u; it < 8u; ++it) {
-            uint d = lane + (it << 5);
-            if (d < hd) dot_qk = fmaf(q_reg[it], bf16_to_f32(k_row[d]), dot_qk);
-        }
-        float score = simd_sum(dot_qk) * p.scale;
-        float m_new = fmaxf(m_run, score);
-        float alpha = (m_run == -INFINITY) ? 0.0f : expf(m_run - m_new);
-        float beta = expf(score - m_new);
-        l_run = l_run * alpha + beta;
-        m_run = m_new;
-#pragma unroll
-        for (uint it = 0u; it < 8u; ++it) {
-            uint d = lane + (it << 5);
-            if (d < hd) o_reg[it] = fmaf(o_reg[it], alpha, beta * bf16_to_f32(v_row[d]));
-        }
-    }
-    if (lane == 0u) {
-        PartialLse[lse_base] = m_run;
-        PartialLse[lse_base + 1ull] = l_run;
-    }
-#pragma unroll
-    for (uint it = 0u; it < 8u; ++it) {
-        uint d = lane + (it << 5);
-        if (d < hd) PartialO[po_base + d] = o_reg[it];
-    }
+    nope_gqa_decode_splitkv_pass1_bf16_core(
+        Q, KCache, VCache, PartialO, PartialLse, p, __ldg(KvLenDev),
+        threadgroup_position_in_grid(), threadIdx.x & 31u
+    );
 }

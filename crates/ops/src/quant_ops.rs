@@ -145,6 +145,99 @@ impl<B: Backend> MarlinAffineWeight<B> {
         })
     }
 
+    /// Repacks raw row-major MLX affine Q4/Q8 bytes where `scales_bf16_bytes` and
+    /// `biases_bf16_bytes` are little-endian BF16 byte slices, uploading tiles to `dev`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on odd/mismatched byte lengths or propagates GPU
+    /// upload errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_mlx_quant_bf16_bytes(
+        dev: &B,
+        w_q: &[u8],
+        scales_bf16_bytes: &[u8],
+        biases_bf16_bytes: &[u8],
+        out_dim: usize,
+        in_dim: usize,
+        bits: u32,
+        group_size: u32,
+    ) -> Result<Self> {
+        const K: &str = "MarlinAffineWeight::from_mlx_quant_bf16_bytes";
+        if !scales_bf16_bytes.len().is_multiple_of(2) || !biases_bf16_bytes.len().is_multiple_of(2)
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "scales/biases BF16 byte slices must have even length".to_owned(),
+            });
+        }
+        let scales_u16: Vec<u16> = scales_bf16_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        let biases_u16: Vec<u16> = biases_bf16_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        Self::from_mlx_quant_bytes(
+            dev,
+            w_q,
+            &scales_u16,
+            &biases_u16,
+            out_dim,
+            in_dim,
+            bits,
+            group_size,
+        )
+    }
+
+    /// Quantizes row-major BF16 weight bytes (`[out_dim, in_dim]`) into affine Q4/Q8 and repacks
+    /// them into Marlin tile layout on `dev`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on odd/mismatched byte length or propagates GPU
+    /// upload errors.
+    pub fn from_bf16_bytes(
+        dev: &B,
+        bf16_bytes: &[u8],
+        out_dim: usize,
+        in_dim: usize,
+        bits: u32,
+        group_size: u32,
+    ) -> Result<Self> {
+        const K: &str = "MarlinAffineWeight::from_bf16_bytes";
+        let expected = out_dim.saturating_mul(in_dim).saturating_mul(2);
+        if bf16_bytes.len() != expected {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!(
+                    "BF16 byte len {} != expected {} ({out_dim}x{in_dim})",
+                    bf16_bytes.len(),
+                    expected
+                ),
+            });
+        }
+        let (w_q, scales_bf, biases_bf) =
+            tensa_core::quantize_bf16_mlx_affine(bf16_bytes, out_dim, in_dim, bits, group_size)?;
+        let scales_u16: Vec<u16> = scales_bf.into_iter().map(bf16::to_bits).collect();
+        let biases_u16: Vec<u16> = biases_bf.into_iter().map(bf16::to_bits).collect();
+        Self::from_mlx_quant_bytes(
+            dev,
+            &w_q,
+            &scales_u16,
+            &biases_u16,
+            out_dim,
+            in_dim,
+            bits,
+            group_size,
+        )
+    }
+
     /// Quantizes row-major BF16 weights (`[out_dim, in_dim]`) into affine Q4/Q8 and immediately
     /// repacks them into Marlin tile layout on `dev`.
     ///
@@ -1020,7 +1113,21 @@ impl<B: Backend> SharedQuantOps<B> {
             return Ok(true);
         }
 
-        if (7..=16).contains(&m)
+        if (4..=8).contains(&m) && n < 16_384 {
+            enc.set_kernel(&self.bf16_gemv_smallm)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, y_bf16)?;
+            enc.set_bytes(4, &m_u)?;
+            enc.set_bytes(5, &k_u)?;
+            enc.set_bytes(6, &n_u)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(8), 1, 1), (128, 1, 1))?;
+            return Ok(true);
+        }
+
+        if (9..=16).contains(&m)
             && n < 16_384
             && let Some(ref medm) = self.bf16_gemv_medm
         {

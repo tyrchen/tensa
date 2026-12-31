@@ -42,6 +42,7 @@ mod cpu_seq_block;
 mod cpu_seq_loss;
 #[cfg(feature = "cuda")]
 pub mod cuda;
+pub mod devpos;
 pub mod distill;
 pub mod fa4;
 pub mod fp8_train;
@@ -49,6 +50,7 @@ pub mod gdn_bwd;
 pub mod gemma4_bwd;
 pub mod infer;
 pub mod kv_rot;
+pub mod linear_weight;
 pub mod lowbit;
 pub mod mamba2;
 pub mod mamba2_bwd;
@@ -101,6 +103,7 @@ pub use cuda::{
     SharedBf16Ops, SharedCudaOps, SharedF32Ops, SharedOpsLibrary, TENSA_CUDA_PRELUDE,
     TENSA_OPS_CUDA_BUNDLE,
 };
+pub use devpos::DevicePosTable;
 pub use distill::{
     ChunkedKlParams, DISTILL_IGNORE_ID, DISTILL_MAX_TOP_K, DistillKlTileParams, DistillScratch,
     SharedDistillOps,
@@ -125,6 +128,7 @@ pub use kv_rot::{
     KvHadamardParams, KvRotDequant4bParams, KvRotQuant4bParams, SharedKvRotOps, fwht_f32_inplace,
     is_valid_kv_rot_head_dim, kv_rot_4b_group_size,
 };
+pub use linear_weight::{LoadTimeQuantBits, SharedLinearWeight};
 pub use lowbit::{
     BlockHadamardParams, LowBitMode, Q2EoraMatParams, Q2EoraMoeParams, Q2EoraQuantizedMatrix,
     SharedLowBitOps, block_hadamard_ortho_rot_f32_inplace, is_valid_hadamard_block_size,
@@ -173,7 +177,10 @@ pub use qat::{
     GroupQatParams, QatScheme, QatSteBwdParams, SharedQatOps, VQ4D_MAX_CODEBOOK_SIZE,
     Vq4dQatParams, qat_clip_mask_words, validate_group_qat_spec, validate_vq4d_qat_params,
 };
-pub use quant_ops::{LM_HEAD_ARGMAX_MAX_TGS, SharedQuantOps};
+pub use quant_ops::{
+    LM_HEAD_ARGMAX_MAX_TGS, MarlinAffineParams, MarlinAffineView, MarlinAffineWeight,
+    RepackedMarlinAffine, SharedQuantOps, should_repack_affine_marlin,
+};
 pub use seq_block::{
     BiasNormParams, DepthwiseConv1dParams, REL_POS_SDPA_MAX_HEAD_DIM, REL_POS_SDPA_MAX_POS_DIM,
     RelPosSdpaParams, SEQ_DWCONV_MAX_KERNEL, SharedSeqBlockFwdOps, SharedSeqBlockOps, SwooshMode,

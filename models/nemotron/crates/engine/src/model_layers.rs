@@ -1246,8 +1246,8 @@ impl<B: Backend> NemotronEngine<B> {
                     // Single-token decode reads `start_pos` and `kv_len` from device scratch
                     // buffers with a fixed Split-KV partition count so CUDA Graph replay needs
                     // ZERO `cuGraphExecKernelNodeSetParams` calls across every decode step.
-                    let pos_dev = self.scratch.attn_start_pos_host.slice(0, 4)?;
-                    let kv_len_dev = self.scratch.attn_kv_lens_host.slice(0, 4)?;
+                    let pos_dev = self.scratch.attn_devpos.pos_view(1)?;
+                    let kv_len_dev = self.scratch.attn_devpos.kv_len_view(1)?;
                     self.ops.nope_attn.kv_append_devpos_bf16(
                         enc,
                         k,

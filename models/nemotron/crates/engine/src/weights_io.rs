@@ -5,12 +5,9 @@
 use half::{bf16, f16};
 use safetensors::Dtype as StDtype;
 use tensa_core::{Backend, QuantWeight, SafetensorsRepo};
-use tensa_ops::quant_ops::{MarlinAffineWeight, quantize_bf16_to_affine_parts};
+use tensa_ops::{LoadTimeQuantBits, SharedLinearWeight};
 
-use crate::{
-    config::LoadTimeQuantBits,
-    error::{NemotronError, Result},
-};
+use crate::error::{NemotronError, Result};
 
 /// Reads raw bytes for `name` from `repo`, validating exact byte length.
 pub(crate) fn read_raw_bytes(
@@ -159,9 +156,41 @@ pub(crate) fn load_mlx_quant_weight<B: Backend>(
     })
 }
 
-/// Loads an MLX-Affine Q4/Q8 linear projection directly into a Marlin tile-repacked
-/// [`MarlinAffineWeight`] for CUDA SM80+ Tensor Core execution.
-pub(crate) fn load_mlx_marlin_weight<B: Backend>(
+/// Loads a dense BF16/F16/F32 weight tensor into a [`SharedLinearWeight`], optionally quantizing
+/// at load time (`Q8` or `Q4`, with automatic Marlin repacking on CUDA SM80+ when `allow_marlin`
+/// is `true`).
+pub(crate) fn load_shared_bf16_or_quant<B: Backend>(
+    dev: &B,
+    repo: &SafetensorsRepo,
+    name: &str,
+    out_dim: usize,
+    in_dim: usize,
+    quant_bits: LoadTimeQuantBits,
+    allow_marlin: bool,
+) -> Result<SharedLinearWeight<B>> {
+    let (dtype, shape, bytes) = read_raw_bytes(repo, name)?;
+    let elems: usize = shape.iter().product();
+    if elems != out_dim * in_dim {
+        return Err(NemotronError::Weights(format!(
+            "tensor `{name}` element count {elems} != expected {} (shape={shape:?})",
+            out_dim * in_dim
+        )));
+    }
+    let bf16_bytes = to_bf16_bytes(name, dtype, &bytes)?;
+    Ok(SharedLinearWeight::from_bf16_bytes(
+        dev,
+        &bf16_bytes,
+        out_dim,
+        in_dim,
+        quant_bits,
+        allow_marlin,
+    )?)
+}
+
+/// Loads an MLX-Affine Q4/Q8 projection (automatically Marlin-repacked on CUDA SM80+ when
+/// `allow_marlin` is `true`), falling back to dense BF16 when `{prefix}.scales` is absent.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_shared_mlx_or_bf16<B: Backend>(
     dev: &B,
     repo: &SafetensorsRepo,
     prefix: &str,
@@ -169,11 +198,22 @@ pub(crate) fn load_mlx_marlin_weight<B: Backend>(
     in_dim: usize,
     bits: u32,
     group_size: u32,
-) -> Result<MarlinAffineWeight<B>> {
-    let w_name = format!("{prefix}.weight");
+    allow_marlin: bool,
+) -> Result<SharedLinearWeight<B>> {
     let s_name = format!("{prefix}.scales");
+    if !repo.contains(&s_name) {
+        return load_shared_bf16_or_quant(
+            dev,
+            repo,
+            &format!("{prefix}.weight"),
+            out_dim,
+            in_dim,
+            LoadTimeQuantBits::None,
+            false,
+        );
+    }
+    let w_name = format!("{prefix}.weight");
     let b_name = format!("{prefix}.biases");
-
     let (_, w_shape, w_bytes) = read_raw_bytes(repo, &w_name)?;
     let expected_w_bytes = out_dim * in_dim * (bits as usize) / 8;
     if w_bytes.len() != expected_w_bytes {
@@ -194,85 +234,17 @@ pub(crate) fn load_mlx_marlin_weight<B: Backend>(
     }
     let s_bf16_bytes = to_bf16_bytes(&s_name, s_dt, &s_raw)?;
     let b_bf16_bytes = to_bf16_bytes(&b_name, b_dt, &b_raw)?;
-    let scales_u16: Vec<u16> = s_bf16_bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| u16::from_le_bytes(c))
-        .collect();
-    let biases_u16: Vec<u16> = b_bf16_bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| u16::from_le_bytes(c))
-        .collect();
-    Ok(MarlinAffineWeight::from_mlx_quant_bytes(
+    Ok(SharedLinearWeight::from_mlx_quant_bf16_bytes(
         dev,
         &w_bytes,
-        &scales_u16,
-        &biases_u16,
+        &s_bf16_bytes,
+        &b_bf16_bytes,
         out_dim,
         in_dim,
         bits,
         group_size,
+        allow_marlin,
     )?)
-}
-
-/// Quantizes a BF16/F16/F32 weight tensor at load time into an MLX-compatible affine Q8/Q4
-/// [`QuantWeight`] when `quant_bits` is enabled and `in_dim` is divisible by 32.
-/// Returns `Ok(None)` when `quant_bits == LoadTimeQuantBits::None` or `in_dim % 32 != 0`.
-pub(crate) fn try_load_bf16_as_quant<B: Backend>(
-    dev: &B,
-    repo: &SafetensorsRepo,
-    name: &str,
-    out_dim: usize,
-    in_dim: usize,
-    quant_bits: LoadTimeQuantBits,
-) -> Result<Option<QuantWeight<B>>> {
-    let Some(bits) = quant_bits.bits() else {
-        return Ok(None);
-    };
-    let group_size = if in_dim.is_multiple_of(64) {
-        64u32
-    } else if in_dim.is_multiple_of(32) {
-        32u32
-    } else {
-        return Ok(None);
-    };
-    let (dtype, shape, bytes) = read_raw_bytes(repo, name)?;
-    let elems: usize = shape.iter().product();
-    if elems != out_dim * in_dim {
-        return Err(NemotronError::Weights(format!(
-            "tensor `{name}` element count {elems} != expected {} (shape={shape:?})",
-            out_dim * in_dim
-        )));
-    }
-    let bf16_bytes = to_bf16_bytes(name, dtype, &bytes)?;
-    let bf16_vals: Vec<bf16> = bf16_bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| bf16::from_le_bytes(c))
-        .collect();
-    let (w_q, scales, biases) =
-        quantize_bf16_to_affine_parts(&bf16_vals, out_dim, in_dim, bits, group_size)?;
-    let mut s_bytes = Vec::with_capacity(scales.len() * 2);
-    for s in scales {
-        s_bytes.extend_from_slice(&s.to_le_bytes());
-    }
-    let mut b_bytes = Vec::with_capacity(biases.len() * 2);
-    for b in biases {
-        b_bytes.extend_from_slice(&b.to_le_bytes());
-    }
-    Ok(Some(QuantWeight {
-        w_q: dev.device_buffer_from_slice(&w_q)?,
-        scales: dev.device_buffer_from_slice(&s_bytes)?,
-        biases: dev.device_buffer_from_slice(&b_bytes)?,
-        out_dim: out_dim as u32,
-        in_dim: in_dim as u32,
-        bits,
-        group_size,
-    }))
 }
 
 /// Loads a single scalar `f32` tensor (e.g. ModelOpt NVFP4 `weight_scale_2`).

@@ -139,10 +139,11 @@ impl<B: Backend> NemotronEngine<B> {
 
         self.dev
             .write_device_slice(&mut self.scratch.token_ids_host, tokens)?;
-        self.dev
-            .write_device_slice(&mut self.scratch.attn_start_pos_host, &start_positions[..b])?;
-        self.dev
-            .write_device_slice(&mut self.scratch.attn_kv_lens_host, &kv_lens[..b])?;
+        self.scratch.attn_devpos.set_batch(
+            self.dev.as_ref(),
+            &start_positions[..b],
+            &kv_lens[..b],
+        )?;
 
         let mut enc = self.begin_exec_batch()?;
         let inplace_conv = self.encode_backbone_batched(&mut enc, b, caches)?;
@@ -730,8 +731,8 @@ impl<B: Backend> NemotronEngine<B> {
         }
         let mut handled_batched_bf16 = false;
         if all_bf16 {
-            let start_pos_dev = self.scratch.attn_start_pos_host.slice(0, b * 4)?;
-            let kv_lens_dev = self.scratch.attn_kv_lens_host.slice(0, b * 4)?;
+            let start_pos_dev = self.scratch.attn_devpos.pos_view(b)?;
+            let kv_lens_dev = self.scratch.attn_devpos.kv_len_view(b)?;
             let appended = self.ops.nope_attn.try_kv_append_batched_devpos_bf16(
                 enc,
                 k_all,

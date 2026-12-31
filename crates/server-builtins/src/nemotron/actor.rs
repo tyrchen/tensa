@@ -49,21 +49,6 @@ fn max_batch_from_env() -> usize {
         .map_or(MAX_BATCH_DECODE, |v| v.clamp(1, MAX_BATCH_DECODE))
 }
 
-#[cfg(feature = "cuda")]
-const fn nemotron_cuda_graph_bucket(active_count: usize) -> usize {
-    if active_count <= 2 {
-        2
-    } else if active_count <= 4 {
-        4
-    } else if active_count <= 8 {
-        8
-    } else if active_count <= 16 {
-        16
-    } else {
-        MAX_BATCH_DECODE
-    }
-}
-
 /// Incoming generation request submitted to [`NemotronBatchActor`].
 pub(super) struct ActorRequest {
     pub prompt_tokens: Vec<u32>,
@@ -1089,7 +1074,7 @@ impl NemotronBatchActor {
             };
             #[cfg(feature = "cuda")]
             let pad_cnt = {
-                let target = nemotron_cuda_graph_bucket(active_count).min(self.max_batch);
+                let target = crate::cuda_graph_bucket(active_count).min(self.max_batch);
                 if target > active_count && self.cache_pool.len() >= target - active_count {
                     target - active_count
                 } else {
@@ -1308,90 +1293,79 @@ impl NemotronBatchActor {
             (tok, *pure_greedy, *gpu_topk_k)
         };
 
-        let submit_res = {
+        let outcome = {
             let Some(model) = self.model.as_mut() else {
                 return false;
             };
-            let cache = &self.active[slot_idx].cache;
-            if pure_greedy {
-                model.engine_mut().submit_decode_greedy_async(tok, cache)
-            } else {
-                let k = gpu_topk_k.unwrap_or(1);
-                model.engine_mut().submit_decode_topk_async(tok, cache, k)
-            }
-        };
-
-        let pending = match submit_res {
-            Ok(p) => p,
-            Err(err) => {
-                let slot = self.active.remove(slot_idx);
-                let cache = slot.fail_and_send(err, &self.metrics);
-                self.return_cache(cache);
-                return true;
-            }
-        };
-
-        // GPU is now executing step `t+1` concurrently! Process step `t` on the host CPU.
-        let host_outcome: Option<Result<FinishReason, NemotronError>> = {
             let slot = &mut self.active[slot_idx];
-            let already_emitted = if let SlotPhase::Decoding {
-                pending_tokens,
-                first_tok_emitted,
-                ..
-            } = &mut slot.phase
-            {
-                let _ = pending_tokens.pop_front();
-                std::mem::take(first_tok_emitted)
-            } else {
-                false
-            };
-            if already_emitted {
-                None
-            } else {
-                match slot.consume_token(tok, &self.eos_ids) {
-                    Ok(Some(reason)) => Some(Ok(reason)),
-                    Err(err) => Some(Err(err)),
-                    Ok(None) => None,
-                }
-            }
+            let eos_ids = &self.eos_ids;
+            let mut ctx = (model, slot);
+            crate::decode_overlap::run_solo_overlap_step(
+                &mut ctx,
+                |(model, slot)| {
+                    if pure_greedy {
+                        model
+                            .engine_mut()
+                            .submit_decode_greedy_async(tok, &slot.cache)
+                    } else {
+                        let k = gpu_topk_k.unwrap_or(1);
+                        model
+                            .engine_mut()
+                            .submit_decode_topk_async(tok, &slot.cache, k)
+                    }
+                },
+                |(_, slot)| {
+                    let already_emitted = if let SlotPhase::Decoding {
+                        pending_tokens,
+                        first_tok_emitted,
+                        ..
+                    } = &mut slot.phase
+                    {
+                        let _ = pending_tokens.pop_front();
+                        std::mem::take(first_tok_emitted)
+                    } else {
+                        false
+                    };
+                    if already_emitted {
+                        crate::decode_overlap::OverlapHostDecision::Continue
+                    } else {
+                        match slot.consume_token(tok, eos_ids) {
+                            Ok(Some(reason)) => {
+                                crate::decode_overlap::OverlapHostDecision::Finish(reason)
+                            }
+                            Err(err) => crate::decode_overlap::OverlapHostDecision::Fail(err),
+                            Ok(None) => crate::decode_overlap::OverlapHostDecision::Continue,
+                        }
+                    }
+                },
+                |(model, slot), pending| {
+                    if pure_greedy {
+                        model
+                            .engine_mut()
+                            .finish_decode_greedy(pending, &mut slot.cache)
+                    } else {
+                        model
+                            .engine_mut()
+                            .finish_decode_topk(pending, &mut slot.cache)
+                            .and_then(|(ids, vals)| slot.sampler.sample_gpu_topk(&ids, &vals))
+                    }
+                },
+            )
         };
 
-        // ALWAYS drain the in-flight GPU command batch before returning or mutating the cache!
-        let gpu_res: Result<u32, NemotronError> = {
-            let Some(model) = self.model.as_mut() else {
-                return true;
-            };
-            let slot = &mut self.active[slot_idx];
-            if pure_greedy {
-                model
-                    .engine_mut()
-                    .finish_decode_greedy(pending, &mut slot.cache)
-            } else {
-                model
-                    .engine_mut()
-                    .finish_decode_topk(pending, &mut slot.cache)
-                    .and_then(|(ids, vals)| slot.sampler.sample_gpu_topk(&ids, &vals))
-            }
-        };
-
-        if let Some(outcome) = host_outcome {
-            let slot = self.active.remove(slot_idx);
-            let cache = match outcome {
-                Ok(reason) => slot.finish_and_send(reason, &self.metrics),
-                Err(err) => slot.fail_and_send(err, &self.metrics),
-            };
-            self.return_cache(cache);
-            return true;
-        }
-
-        match gpu_res {
-            Ok(next_tok) => {
+        match outcome {
+            crate::decode_overlap::OverlapStepOutcome::NextToken(next_tok) => {
                 if let SlotPhase::Decoding { pending_tokens, .. } = &mut self.active[slot_idx].phase
                 {
                     pending_tokens.push_back(next_tok);
                 }
             }
-            Err(err) => {
+            crate::decode_overlap::OverlapStepOutcome::Finished(reason) => {
+                let slot = self.active.remove(slot_idx);
+                let cache = slot.finish_and_send(reason, &self.metrics);
+                self.return_cache(cache);
+            }
+            crate::decode_overlap::OverlapStepOutcome::Failed(err) => {
                 let slot = self.active.remove(slot_idx);
                 let cache = slot.fail_and_send(err, &self.metrics);
                 self.return_cache(cache);
@@ -1535,7 +1509,7 @@ impl NemotronBatchActor {
         }
         #[cfg(feature = "cuda")]
         let pad_cnt = {
-            let target = nemotron_cuda_graph_bucket(active_count).min(self.max_batch);
+            let target = crate::cuda_graph_bucket(active_count).min(self.max_batch);
             if target > active_count && self.cache_pool.len() >= target - active_count {
                 target - active_count
             } else {

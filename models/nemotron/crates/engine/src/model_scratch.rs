@@ -4,8 +4,9 @@
 
 use tensa_core::{Backend, DeviceBuffer, DeviceKind, Placement};
 use tensa_ops::{
-    LM_HEAD_ARGMAX_MAX_TGS, LOGITS_TOPK_CHUNK_SIZE, LOGITS_TOPK_MAX_K, MAMBA2_MAX_CHUNK_SIZE,
-    NVFP_MOE_TILE_BYTES, nvfp4_dense_preq_scratch_bytes, nvfp4_moe_preq_scratch_bytes,
+    DevicePosTable, LM_HEAD_ARGMAX_MAX_TGS, LOGITS_TOPK_CHUNK_SIZE, LOGITS_TOPK_MAX_K,
+    MAMBA2_MAX_CHUNK_SIZE, NVFP_MOE_TILE_BYTES, nvfp4_dense_preq_scratch_bytes,
+    nvfp4_moe_preq_scratch_bytes,
 };
 
 use crate::{
@@ -71,8 +72,7 @@ pub(crate) struct NemotronScratch<B: Backend> {
     pub attn_out_bf16: B::Buffer,
     pub attn_split_o_f32: B::Buffer,
     pub attn_split_lse_f32: B::Buffer,
-    pub attn_start_pos_host: B::Buffer,
-    pub attn_kv_lens_host: B::Buffer,
+    pub attn_devpos: DevicePosTable<B>,
     // Dense MLP scratch (optional `-` blocks)
     pub mlp_inter_bf16: B::Buffer,
     // LM-head, argmax & GPU Top-K readout scratch (sized for up to MAX_SPEC_VERIFY_TOKENS rows)
@@ -287,8 +287,7 @@ impl<B: Backend> NemotronScratch<B> {
             attn_out_bf16,
             attn_split_o_f32,
             attn_split_lse_f32,
-            attn_start_pos_host: alloc_host(MAX_BATCH_DECODE_TOKENS * 4)?,
-            attn_kv_lens_host: alloc_host(MAX_BATCH_DECODE_TOKENS * 4)?,
+            attn_devpos: DevicePosTable::new(dev, MAX_BATCH_DECODE_TOKENS)?,
             mlp_inter_bf16,
             logits_bf16: alloc_dev(max_rows * cfg.vocab_size * 2)?,
             logits_f32_host: alloc_host(cfg.vocab_size * 4)?,
@@ -303,7 +302,7 @@ impl<B: Backend> NemotronScratch<B> {
     }
 
     pub(crate) fn memory_bytes(&self) -> u64 {
-        let bufs: [&B::Buffer; 43] = [
+        let bufs: [&B::Buffer; 41] = [
             &self.token_ids_host,
             &self.hidden_bf16,
             &self.norm_bf16,
@@ -335,8 +334,6 @@ impl<B: Backend> NemotronScratch<B> {
             &self.attn_out_bf16,
             &self.attn_split_o_f32,
             &self.attn_split_lse_f32,
-            &self.attn_start_pos_host,
-            &self.attn_kv_lens_host,
             &self.mlp_inter_bf16,
             &self.logits_bf16,
             &self.logits_f32_host,
@@ -348,6 +345,7 @@ impl<B: Backend> NemotronScratch<B> {
             &self.topk_out_vals_host,
             &self.topk_out_idxs_host,
         ];
-        bufs.iter().map(|b| b.len_bytes() as u64).sum()
+        bufs.iter().map(|b| b.len_bytes() as u64).sum::<u64>()
+            + self.attn_devpos.memory_bytes() as u64
     }
 }

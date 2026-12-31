@@ -288,24 +288,24 @@ kernel void logits_bf16_to_f32(
 /// Input: `qkv` [B * T, (H_q + 2 * H_kv) * D].
 /// Writes `q_out` [B * T, H_q, D], `k_cache` & `v_cache` at slot `(b + batch_slot_offset) * kv_cache_stride + pos_offset + t`.
 /// Grid: (H_q + 2 * H_kv, B * T, 1), Threadgroup: (32, 1, 1).
-kernel void dec_qkv_split_norm_rope_kv_bf16(
-    device const bfloat* qkv [[buffer(0)]],
-    device const bfloat* q_norm_w [[buffer(1)]],
-    device const bfloat* k_norm_w [[buffer(2)]],
-    device bfloat* q_out [[buffer(3)]],
-    device bfloat* k_cache [[buffer(4)]],
-    device bfloat* v_cache [[buffer(5)]],
-    constant uint& seq_len [[buffer(6)]],
-    constant uint& num_q_heads [[buffer(7)]],
-    constant uint& num_kv_heads [[buffer(8)]],
-    constant uint& head_dim [[buffer(9)]],
-    constant uint& pos_offset [[buffer(10)]],
-    constant uint& kv_cache_stride [[buffer(11)]],
-    constant uint& batch_slot_offset [[buffer(12)]],
-    constant float& rope_theta [[buffer(13)]],
-    constant float& eps [[buffer(14)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]
+static inline void dec_qkv_split_norm_rope_kv_bf16_core(
+    device const bfloat* qkv,
+    device const bfloat* q_norm_w,
+    device const bfloat* k_norm_w,
+    device bfloat* q_out,
+    device bfloat* k_cache,
+    device bfloat* v_cache,
+    uint seq_len,
+    uint num_q_heads,
+    uint num_kv_heads,
+    uint head_dim,
+    uint pos_offset,
+    uint kv_cache_stride,
+    uint batch_slot_offset,
+    float rope_theta,
+    float eps,
+    uint2 tgid,
+    uint lane
 ) {
     uint h_all = tgid.x;
     uint row = tgid.y;
@@ -361,6 +361,31 @@ kernel void dec_qkv_split_norm_rope_kv_bf16(
         dst[i] = bfloat(x1 * c - x2 * s);
         dst[i + half_d] = bfloat(x2 * c + x1 * s);
     }
+}
+
+kernel void dec_qkv_split_norm_rope_kv_bf16(
+    device const bfloat* qkv [[buffer(0)]],
+    device const bfloat* q_norm_w [[buffer(1)]],
+    device const bfloat* k_norm_w [[buffer(2)]],
+    device bfloat* q_out [[buffer(3)]],
+    device bfloat* k_cache [[buffer(4)]],
+    device bfloat* v_cache [[buffer(5)]],
+    constant uint& seq_len [[buffer(6)]],
+    constant uint& num_q_heads [[buffer(7)]],
+    constant uint& num_kv_heads [[buffer(8)]],
+    constant uint& head_dim [[buffer(9)]],
+    constant uint& pos_offset [[buffer(10)]],
+    constant uint& kv_cache_stride [[buffer(11)]],
+    constant uint& batch_slot_offset [[buffer(12)]],
+    constant float& rope_theta [[buffer(13)]],
+    constant float& eps [[buffer(14)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    dec_qkv_split_norm_rope_kv_bf16_core(
+        qkv, q_norm_w, k_norm_w, q_out, k_cache, v_cache, seq_len, num_q_heads, num_kv_heads,
+        head_dim, pos_offset, kv_cache_stride, batch_slot_offset, rope_theta, eps, tgid, lane
+    );
 }
 
 /// Graph-invariant fused QKV split + QK-Norm + RoPE + KV write reading `pos_offset` from device
@@ -384,60 +409,140 @@ kernel void dec_qkv_split_norm_rope_kv_devpos_bf16(
     uint2 tgid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    uint pos_offset = pos_offset_dev[0];
-    uint h_all = tgid.x;
+    dec_qkv_split_norm_rope_kv_bf16_core(
+        qkv, q_norm_w, k_norm_w, q_out, k_cache, v_cache, seq_len, num_q_heads, num_kv_heads,
+        head_dim, pos_offset_dev[0], kv_cache_stride, batch_slot_offset, rope_theta, eps, tgid, lane
+    );
+}
+
+static inline void decoder_causal_gqa_batched_bf16_core(
+    device const bfloat* q,
+    device const bfloat* k_cache,
+    device const bfloat* v_cache,
+    device bfloat* out,
+    uint t_q,
+    uint pos_offset,
+    uint kv_cache_stride,
+    uint batch_slot_offset,
+    uint num_q_heads,
+    uint num_kv_heads,
+    uint head_dim,
+    uint2 tgid,
+    uint sg,
+    uint lane,
+    threadgroup float* s_m,
+    threadgroup float* s_l,
+    threadgroup float* s_acc
+) {
+    uint hq = tgid.x;
     uint row = tgid.y;
-    uint b = row / seq_len;
-    uint t = row % seq_len;
+    if (hq >= num_q_heads) return;
 
-    uint q_dim = num_q_heads * head_dim;
-    uint kv_dim = num_kv_heads * head_dim;
-    uint qkv_dim = q_dim + 2u * kv_dim;
-    device const bfloat* qkv_row = qkv + (ulong)row * (ulong)qkv_dim;
+    uint b = row / t_q;
+    uint tq = row % t_q;
+    uint group_size = num_q_heads / num_kv_heads;
+    uint hkv = hq / group_size;
 
-    if (h_all >= num_q_heads + num_kv_heads) {
-        uint hkv = h_all - num_q_heads - num_kv_heads;
-        if (hkv >= num_kv_heads) return;
-        ulong cache_pos = (ulong)(b + batch_slot_offset) * (ulong)kv_cache_stride + (ulong)(pos_offset + t);
-        device const bfloat* src = qkv_row + q_dim + kv_dim + hkv * head_dim;
-        device bfloat* dst = v_cache + (cache_pos * (ulong)num_kv_heads + (ulong)hkv) * (ulong)head_dim;
-        for (uint d = lane; d < head_dim; d += 32u) {
-            dst[d] = src[d];
+    device const bfloat* q_ptr = q + ((ulong)row * (ulong)num_q_heads + (ulong)hq) * (ulong)head_dim;
+    device bfloat* o_ptr = out + ((ulong)row * (ulong)num_q_heads + (ulong)hq) * (ulong)head_dim;
+    ulong batch_base = (ulong)(b + batch_slot_offset) * (ulong)kv_cache_stride;
+
+    float scale = rsqrt(float(head_dim));
+    float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint kv_len = pos_offset + tq + 1u;
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+
+    if (head_dim == 128u) {
+        bfloat4 qv = *reinterpret_cast<device const bfloat4*>(q_ptr + lane * 4u);
+        float4 qf = float4(qv);
+        float4 accf = float4(0.0f);
+        for (uint tk = sg; tk < kv_len; tk += 4u) {
+            ulong off = ((batch_base + (ulong)tk) * (ulong)num_kv_heads + (ulong)hkv) * 128ul + lane * 4u;
+            float4 kf = float4(*reinterpret_cast<device const bfloat4*>(k_cache + off));
+            float4 vf = float4(*reinterpret_cast<device const bfloat4*>(v_cache + off));
+            float dot_qk = simd_sum(dot(qf, kf)) * scale;
+            float m_new = max(m_max, dot_qk);
+            float alpha = exp(m_max - m_new);
+            float beta = exp(dot_qk - m_new);
+            l_sum = fma(l_sum, alpha, beta);
+            m_max = m_new;
+            accf = fma(accf, alpha, beta * vf);
         }
-        return;
-    }
-
-    bool is_q = (h_all < num_q_heads);
-    uint h = is_q ? h_all : (h_all - num_q_heads);
-    device const bfloat* src = qkv_row + (is_q ? (h * head_dim) : (q_dim + h * head_dim));
-    device const bfloat* norm_w = is_q ? q_norm_w : k_norm_w;
-    device bfloat* dst;
-    if (is_q) {
-        dst = q_out + ((ulong)row * (ulong)num_q_heads + (ulong)h) * (ulong)head_dim;
+        acc[0] = accf.x; acc[1] = accf.y; acc[2] = accf.z; acc[3] = accf.w;
     } else {
-        ulong cache_pos = (ulong)(b + batch_slot_offset) * (ulong)kv_cache_stride + (ulong)(pos_offset + t);
-        dst = k_cache + (cache_pos * (ulong)num_kv_heads + (ulong)h) * (ulong)head_dim;
+        uint n_el = (head_dim + 31u) / 32u;
+        for (uint j = 0u; j < n_el; ++j) {
+            uint d = lane + j * 32u;
+            q_reg[j] = (d < head_dim) ? float(q_ptr[d]) : 0.0f;
+        }
+        for (uint tk = sg; tk < kv_len; tk += 4u) {
+            ulong base = ((batch_base + (ulong)tk) * (ulong)num_kv_heads + (ulong)hkv) * (ulong)head_dim;
+            device const bfloat* k_ptr = k_cache + base;
+            device const bfloat* v_ptr = v_cache + base;
+            float dot_qk = 0.0f;
+            for (uint j = 0u; j < n_el; ++j) {
+                uint d = lane + j * 32u;
+                if (d < head_dim) dot_qk = fma(q_reg[j], float(k_ptr[d]), dot_qk);
+            }
+            dot_qk = simd_sum(dot_qk) * scale;
+            float m_new = max(m_max, dot_qk);
+            float alpha = exp(m_max - m_new);
+            float beta = exp(dot_qk - m_new);
+            l_sum = fma(l_sum, alpha, beta);
+            m_max = m_new;
+            for (uint j = 0u; j < n_el; ++j) {
+                uint d = lane + j * 32u;
+                if (d < head_dim) acc[j] = fma(acc[j], alpha, beta * float(v_ptr[d]));
+            }
+        }
     }
 
-    float sum_sq = 0.0f;
-    for (uint d = lane; d < head_dim; d += 32u) {
-        float v = float(src[d]);
-        sum_sq += v * v;
+    if (lane == 0u) {
+        s_m[sg] = m_max;
+        s_l[sg] = l_sum;
     }
-    sum_sq = simd_sum(sum_sq);
-    float inv_rms = rsqrt(sum_sq / float(head_dim) + eps);
+    if (head_dim == 128u) {
+        *reinterpret_cast<threadgroup float4*>(s_acc + sg * 128u + lane * 4u) =
+            float4(acc[0], acc[1], acc[2], acc[3]);
+    } else {
+        uint n_el = (head_dim + 31u) / 32u;
+        for (uint j = 0u; j < n_el; ++j) {
+            uint d = lane + j * 32u;
+            if (d < head_dim) s_acc[sg * 128u + d] = acc[j];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint half_d = head_dim >> 1;
-    float pos = float(pos_offset + t);
-    for (uint i = lane; i < half_d; i += 32u) {
-        float x1 = float(bfloat(float(src[i]) * inv_rms)) * float(norm_w[i]);
-        float x2 = float(bfloat(float(src[i + half_d]) * inv_rms)) * float(norm_w[i + half_d]);
-        float inv_freq = pow(rope_theta, -float(2u * i) / float(head_dim));
-        float angle = pos * inv_freq;
-        float c = cos(angle);
-        float s = sin(angle);
-        dst[i] = bfloat(x1 * c - x2 * s);
-        dst[i + half_d] = bfloat(x2 * c + x1 * s);
+    if (sg != 0u) return;
+    float gm = max(max(s_m[0], s_m[1]), max(s_m[2], s_m[3]));
+    float w0 = (s_l[0] > 0.0f) ? exp(s_m[0] - gm) : 0.0f;
+    float w1 = (s_l[1] > 0.0f) ? exp(s_m[1] - gm) : 0.0f;
+    float w2 = (s_l[2] > 0.0f) ? exp(s_m[2] - gm) : 0.0f;
+    float w3 = (s_l[3] > 0.0f) ? exp(s_m[3] - gm) : 0.0f;
+    float gl = w0 * s_l[0] + w1 * s_l[1] + w2 * s_l[2] + w3 * s_l[3];
+    float inv_l = (gl > 1e-20f) ? (1.0f / gl) : 0.0f;
+
+    if (head_dim == 128u) {
+        float4 o = w0 * (*reinterpret_cast<threadgroup float4*>(s_acc + 0u * 128u + lane * 4u))
+                 + w1 * (*reinterpret_cast<threadgroup float4*>(s_acc + 1u * 128u + lane * 4u))
+                 + w2 * (*reinterpret_cast<threadgroup float4*>(s_acc + 2u * 128u + lane * 4u))
+                 + w3 * (*reinterpret_cast<threadgroup float4*>(s_acc + 3u * 128u + lane * 4u));
+        *reinterpret_cast<device bfloat4*>(o_ptr + lane * 4u) = bfloat4(o * inv_l);
+    } else {
+        uint n_el = (head_dim + 31u) / 32u;
+        for (uint j = 0u; j < n_el; ++j) {
+            uint d = lane + j * 32u;
+            if (d < head_dim) {
+                float o = w0 * s_acc[0u * 128u + d]
+                        + w1 * s_acc[1u * 128u + d]
+                        + w2 * s_acc[2u * 128u + d]
+                        + w3 * s_acc[3u * 128u + d];
+                o_ptr[d] = bfloat(o * inv_l);
+            }
+        }
     }
 }
 
@@ -459,119 +564,13 @@ kernel void decoder_causal_gqa_batched_bf16(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    uint hq = tgid.x;
-    uint row = tgid.y;
-    if (hq >= num_q_heads) return;
-
-    uint b = row / t_q;
-    uint tq = row % t_q;
-    uint group_size = num_q_heads / num_kv_heads;
-    uint hkv = hq / group_size;
-
-    device const bfloat* q_ptr = q + ((ulong)row * (ulong)num_q_heads + (ulong)hq) * (ulong)head_dim;
-    device bfloat* o_ptr = out + ((ulong)row * (ulong)num_q_heads + (ulong)hq) * (ulong)head_dim;
-    ulong batch_base = (ulong)(b + batch_slot_offset) * (ulong)kv_cache_stride;
-
-    float scale = rsqrt(float(head_dim));
-    float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    uint kv_len = pos_offset + tq + 1u;
-
-    float m_max = -1e30f;
-    float l_sum = 0.0f;
-
-    if (head_dim == 128u) {
-        bfloat4 qv = *reinterpret_cast<device const bfloat4*>(q_ptr + lane * 4u);
-        float4 qf = float4(qv);
-        float4 accf = float4(0.0f);
-        for (uint tk = sg; tk < kv_len; tk += 4u) {
-            ulong off = ((batch_base + (ulong)tk) * (ulong)num_kv_heads + (ulong)hkv) * 128ul + lane * 4u;
-            float4 kf = float4(*reinterpret_cast<device const bfloat4*>(k_cache + off));
-            float4 vf = float4(*reinterpret_cast<device const bfloat4*>(v_cache + off));
-            float dot_qk = simd_sum(dot(qf, kf)) * scale;
-            float m_new = max(m_max, dot_qk);
-            float alpha = exp(m_max - m_new);
-            float beta = exp(dot_qk - m_new);
-            l_sum = fma(l_sum, alpha, beta);
-            m_max = m_new;
-            accf = fma(accf, alpha, beta * vf);
-        }
-        acc[0] = accf.x; acc[1] = accf.y; acc[2] = accf.z; acc[3] = accf.w;
-    } else {
-        uint n_el = (head_dim + 31u) / 32u;
-        for (uint j = 0u; j < n_el; ++j) {
-            uint d = lane + j * 32u;
-            q_reg[j] = (d < head_dim) ? float(q_ptr[d]) : 0.0f;
-        }
-        for (uint tk = sg; tk < kv_len; tk += 4u) {
-            ulong base = ((batch_base + (ulong)tk) * (ulong)num_kv_heads + (ulong)hkv) * (ulong)head_dim;
-            device const bfloat* k_ptr = k_cache + base;
-            device const bfloat* v_ptr = v_cache + base;
-            float dot_qk = 0.0f;
-            for (uint j = 0u; j < n_el; ++j) {
-                uint d = lane + j * 32u;
-                if (d < head_dim) dot_qk = fma(q_reg[j], float(k_ptr[d]), dot_qk);
-            }
-            dot_qk = simd_sum(dot_qk) * scale;
-            float m_new = max(m_max, dot_qk);
-            float alpha = exp(m_max - m_new);
-            float beta = exp(dot_qk - m_new);
-            l_sum = fma(l_sum, alpha, beta);
-            m_max = m_new;
-            for (uint j = 0u; j < n_el; ++j) {
-                uint d = lane + j * 32u;
-                if (d < head_dim) acc[j] = fma(acc[j], alpha, beta * float(v_ptr[d]));
-            }
-        }
-    }
-
     threadgroup float s_m[4];
     threadgroup float s_l[4];
     threadgroup float s_acc[4 * 128];
-    if (lane == 0u) {
-        s_m[sg] = m_max;
-        s_l[sg] = l_sum;
-    }
-    if (head_dim == 128u) {
-        *reinterpret_cast<threadgroup float4*>(s_acc + sg * 128u + lane * 4u) =
-            float4(acc[0], acc[1], acc[2], acc[3]);
-    } else {
-        uint n_el = (head_dim + 31u) / 32u;
-        for (uint j = 0u; j < n_el; ++j) {
-            uint d = lane + j * 32u;
-            if (d < head_dim) s_acc[sg * 128u + d] = acc[j];
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sg != 0u) return;
-    float gm = max(max(s_m[0], s_m[1]), max(s_m[2], s_m[3]));
-    float w0 = (s_l[0] > 0.0f) ? exp(s_m[0] - gm) : 0.0f;
-    float w1 = (s_l[1] > 0.0f) ? exp(s_m[1] - gm) : 0.0f;
-    float w2 = (s_l[2] > 0.0f) ? exp(s_m[2] - gm) : 0.0f;
-    float w3 = (s_l[3] > 0.0f) ? exp(s_m[3] - gm) : 0.0f;
-    float gl = w0 * s_l[0] + w1 * s_l[1] + w2 * s_l[2] + w3 * s_l[3];
-    float inv_l = (gl > 1e-20f) ? (1.0f / gl) : 0.0f;
-
-    if (head_dim == 128u) {
-        float4 o = w0 * (*reinterpret_cast<threadgroup float4*>(s_acc + 0u * 128u + lane * 4u))
-                 + w1 * (*reinterpret_cast<threadgroup float4*>(s_acc + 1u * 128u + lane * 4u))
-                 + w2 * (*reinterpret_cast<threadgroup float4*>(s_acc + 2u * 128u + lane * 4u))
-                 + w3 * (*reinterpret_cast<threadgroup float4*>(s_acc + 3u * 128u + lane * 4u));
-        *reinterpret_cast<device bfloat4*>(o_ptr + lane * 4u) = bfloat4(o * inv_l);
-    } else {
-        uint n_el = (head_dim + 31u) / 32u;
-        for (uint j = 0u; j < n_el; ++j) {
-            uint d = lane + j * 32u;
-            if (d < head_dim) {
-                float o = w0 * s_acc[0u * 128u + d]
-                        + w1 * s_acc[1u * 128u + d]
-                        + w2 * s_acc[2u * 128u + d]
-                        + w3 * s_acc[3u * 128u + d];
-                o_ptr[d] = bfloat(o * inv_l);
-            }
-        }
-    }
+    decoder_causal_gqa_batched_bf16_core(
+        q, k_cache, v_cache, out, t_q, pos_offset, kv_cache_stride, batch_slot_offset,
+        num_q_heads, num_kv_heads, head_dim, tgid, sg, lane, s_m, s_l, s_acc
+    );
 }
 
 /// Graph-invariant 4-warp Split-KV Batched Causal GQA Self-Attention reading `pos_offset` from
@@ -592,120 +591,13 @@ kernel void decoder_causal_gqa_batched_devpos_bf16(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    uint hq = tgid.x;
-    uint row = tgid.y;
-    if (hq >= num_q_heads) return;
-
-    uint pos_offset = pos_offset_dev[0];
-    uint b = row / t_q;
-    uint tq = row % t_q;
-    uint group_size = num_q_heads / num_kv_heads;
-    uint hkv = hq / group_size;
-
-    device const bfloat* q_ptr = q + ((ulong)row * (ulong)num_q_heads + (ulong)hq) * (ulong)head_dim;
-    device bfloat* o_ptr = out + ((ulong)row * (ulong)num_q_heads + (ulong)hq) * (ulong)head_dim;
-    ulong batch_base = (ulong)(b + batch_slot_offset) * (ulong)kv_cache_stride;
-
-    float scale = rsqrt(float(head_dim));
-    float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    uint kv_len = pos_offset + tq + 1u;
-
-    float m_max = -1e30f;
-    float l_sum = 0.0f;
-
-    if (head_dim == 128u) {
-        bfloat4 qv = *reinterpret_cast<device const bfloat4*>(q_ptr + lane * 4u);
-        float4 qf = float4(qv);
-        float4 accf = float4(0.0f);
-        for (uint tk = sg; tk < kv_len; tk += 4u) {
-            ulong off = ((batch_base + (ulong)tk) * (ulong)num_kv_heads + (ulong)hkv) * 128ul + lane * 4u;
-            float4 kf = float4(*reinterpret_cast<device const bfloat4*>(k_cache + off));
-            float4 vf = float4(*reinterpret_cast<device const bfloat4*>(v_cache + off));
-            float dot_qk = simd_sum(dot(qf, kf)) * scale;
-            float m_new = max(m_max, dot_qk);
-            float alpha = exp(m_max - m_new);
-            float beta = exp(dot_qk - m_new);
-            l_sum = fma(l_sum, alpha, beta);
-            m_max = m_new;
-            accf = fma(accf, alpha, beta * vf);
-        }
-        acc[0] = accf.x; acc[1] = accf.y; acc[2] = accf.z; acc[3] = accf.w;
-    } else {
-        uint n_el = (head_dim + 31u) / 32u;
-        for (uint j = 0u; j < n_el; ++j) {
-            uint d = lane + j * 32u;
-            q_reg[j] = (d < head_dim) ? float(q_ptr[d]) : 0.0f;
-        }
-        for (uint tk = sg; tk < kv_len; tk += 4u) {
-            ulong base = ((batch_base + (ulong)tk) * (ulong)num_kv_heads + (ulong)hkv) * (ulong)head_dim;
-            device const bfloat* k_ptr = k_cache + base;
-            device const bfloat* v_ptr = v_cache + base;
-            float dot_qk = 0.0f;
-            for (uint j = 0u; j < n_el; ++j) {
-                uint d = lane + j * 32u;
-                if (d < head_dim) dot_qk = fma(q_reg[j], float(k_ptr[d]), dot_qk);
-            }
-            dot_qk = simd_sum(dot_qk) * scale;
-            float m_new = max(m_max, dot_qk);
-            float alpha = exp(m_max - m_new);
-            float beta = exp(dot_qk - m_new);
-            l_sum = fma(l_sum, alpha, beta);
-            m_max = m_new;
-            for (uint j = 0u; j < n_el; ++j) {
-                uint d = lane + j * 32u;
-                if (d < head_dim) acc[j] = fma(acc[j], alpha, beta * float(v_ptr[d]));
-            }
-        }
-    }
-
     threadgroup float s_m[4];
     threadgroup float s_l[4];
     threadgroup float s_acc[4 * 128];
-    if (lane == 0u) {
-        s_m[sg] = m_max;
-        s_l[sg] = l_sum;
-    }
-    if (head_dim == 128u) {
-        *reinterpret_cast<threadgroup float4*>(s_acc + sg * 128u + lane * 4u) =
-            float4(acc[0], acc[1], acc[2], acc[3]);
-    } else {
-        uint n_el = (head_dim + 31u) / 32u;
-        for (uint j = 0u; j < n_el; ++j) {
-            uint d = lane + j * 32u;
-            if (d < head_dim) s_acc[sg * 128u + d] = acc[j];
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sg != 0u) return;
-    float gm = max(max(s_m[0], s_m[1]), max(s_m[2], s_m[3]));
-    float w0 = (s_l[0] > 0.0f) ? exp(s_m[0] - gm) : 0.0f;
-    float w1 = (s_l[1] > 0.0f) ? exp(s_m[1] - gm) : 0.0f;
-    float w2 = (s_l[2] > 0.0f) ? exp(s_m[2] - gm) : 0.0f;
-    float w3 = (s_l[3] > 0.0f) ? exp(s_m[3] - gm) : 0.0f;
-    float gl = w0 * s_l[0] + w1 * s_l[1] + w2 * s_l[2] + w3 * s_l[3];
-    float inv_l = (gl > 1e-20f) ? (1.0f / gl) : 0.0f;
-
-    if (head_dim == 128u) {
-        float4 o = w0 * (*reinterpret_cast<threadgroup float4*>(s_acc + 0u * 128u + lane * 4u))
-                 + w1 * (*reinterpret_cast<threadgroup float4*>(s_acc + 1u * 128u + lane * 4u))
-                 + w2 * (*reinterpret_cast<threadgroup float4*>(s_acc + 2u * 128u + lane * 4u))
-                 + w3 * (*reinterpret_cast<threadgroup float4*>(s_acc + 3u * 128u + lane * 4u));
-        *reinterpret_cast<device bfloat4*>(o_ptr + lane * 4u) = bfloat4(o * inv_l);
-    } else {
-        uint n_el = (head_dim + 31u) / 32u;
-        for (uint j = 0u; j < n_el; ++j) {
-            uint d = lane + j * 32u;
-            if (d < head_dim) {
-                float o = w0 * s_acc[0u * 128u + d]
-                        + w1 * s_acc[1u * 128u + d]
-                        + w2 * s_acc[2u * 128u + d]
-                        + w3 * s_acc[3u * 128u + d];
-                o_ptr[d] = bfloat(o * inv_l);
-            }
-        }
-    }
+    decoder_causal_gqa_batched_bf16_core(
+        q, k_cache, v_cache, out, t_q, pos_offset_dev[0], kv_cache_stride, batch_slot_offset,
+        num_q_heads, num_kv_heads, head_dim, tgid, sg, lane, s_m, s_l, s_acc
+    );
 }
 
 /// 4-warp Split-KV Cross-Attention over static Encoder KV cache (works for any t_q = B * T).
