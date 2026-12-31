@@ -924,6 +924,22 @@ impl CudaContext {
         self.compute_capability
     }
 
+    /// Synchronizes the compute stream and trims cached unused allocations in CUDA's default
+    /// async memory pool back to the driver so `cuMemGetInfo` reflects real free VRAM.
+    fn trim_async_mem_pool(&self) {
+        if self.async_mem_pool && self.ctx.bind_to_thread().is_ok() {
+            let _ = self.stream.synchronize();
+            // SAFETY: `ctx` is bound, `stream` is drained, and `cuMemPoolTrimTo(pool, 0)` safely
+            // releases cached unused pool memory back to the CUDA driver.
+            #[allow(unsafe_code)]
+            unsafe {
+                if let Ok(pool) = result::device::get_default_mem_pool(self.ctx.cu_device()) {
+                    let _ = result::mem_pool::trim_to(pool, 0);
+                }
+            }
+        }
+    }
+
     /// Number of streaming multiprocessors.
     #[must_use]
     pub const fn sm_count(&self) -> u32 {
@@ -1693,7 +1709,28 @@ impl Backend for CudaContext {
             false
         };
         if should_check && let Some(telemetry) = self.memory_telemetry() {
-            policy.check_alloc(&telemetry, len_bytes as u64, 0, "CudaContext::alloc_buffer")?;
+            if let Err(err) =
+                policy.check_alloc(&telemetry, len_bytes as u64, 0, "CudaContext::alloc_buffer")
+            {
+                if self.async_mem_pool {
+                    // `CU_MEMPOOL_ATTR_RELEASE_THRESHOLD = u64::MAX` retains freed buffers in the
+                    // stream-ordered pool, which `cuMemGetInfo` still reports as used. Trim the
+                    // pool once before rejecting the allocation as OOM.
+                    self.trim_async_mem_pool();
+                    if let Some(refreshed) = self.memory_telemetry() {
+                        policy.check_alloc(
+                            &refreshed,
+                            len_bytes as u64,
+                            0,
+                            "CudaContext::alloc_buffer",
+                        )?;
+                    } else {
+                        return Err(err);
+                    }
+                } else {
+                    return Err(err);
+                }
+            }
         }
         let async_stream = self.async_mem_pool.then_some(&self.stream);
         let alloc = Allocation::new(
@@ -2470,17 +2507,7 @@ impl Backend for CudaContext {
 
     fn with_autoreleasepool<R>(&self, f: impl FnOnce() -> R) -> R {
         let out = f();
-        if self.async_mem_pool && self.ctx.bind_to_thread().is_ok() {
-            let _ = self.stream.synchronize();
-            // SAFETY: `ctx` is bound, `stream` is drained, and `cuMemPoolTrimTo(pool, 0)` safely
-            // releases cached unused pool memory back to the CUDA driver so unload reaches 0 GiB.
-            #[allow(unsafe_code)]
-            unsafe {
-                if let Ok(pool) = result::device::get_default_mem_pool(self.ctx.cu_device()) {
-                    let _ = result::mem_pool::trim_to(pool, 0);
-                }
-            }
-        }
+        self.trim_async_mem_pool();
         out
     }
 

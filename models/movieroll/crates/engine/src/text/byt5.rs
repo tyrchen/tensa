@@ -536,9 +536,12 @@ impl LazyByT5GlyphEncoder {
 
     /// Releases GPU-resident ByT5 weights.
     pub fn evict(&self) {
-        if let Ok(mut guard) = self.loaded.lock() {
-            *guard = None;
-        }
+        use tensa_core::Backend as _;
+        self.gpu.shared_backend().with_autoreleasepool(|| {
+            if let Ok(mut guard) = self.loaded.lock() {
+                *guard = None;
+            }
+        });
     }
 
     /// Encodes quoted glyph substrings in `prompt`. Returns `(Vec::new(), 0, Vec::new())` with

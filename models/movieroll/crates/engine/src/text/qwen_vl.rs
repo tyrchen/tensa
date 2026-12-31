@@ -492,9 +492,12 @@ impl Qwen25VlTextEncoder {
 
     /// Releases GPU-resident Qwen2.5-VL weights to reclaim ~14 GB VRAM for DiT / VAE execution.
     pub fn evict(&self) {
-        if let Ok(mut guard) = self.weights.write() {
-            *guard = None;
-        }
+        use tensa_core::Backend as _;
+        self.gpu.shared_backend().with_autoreleasepool(|| {
+            if let Ok(mut guard) = self.weights.write() {
+                *guard = None;
+            }
+        });
     }
 
     /// Tokenizes `user_prompt` with the upstream video prompt template, runs GPU prefill, and
