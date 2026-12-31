@@ -1736,6 +1736,104 @@ impl MovieRollGpu {
         Ok(true)
     }
 
+    /// Returns `true` when SM89+/SM120 native FP8 E4M3 Tensor Core kernels are supported.
+    #[must_use]
+    pub fn supports_cuda_fp8_tensor_cores(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.rt.shared_context().supports_fp8_tensor_cores()
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    /// Attempts SM89+/SM120 FP8 E4M3 Tensor Core direct implicit-GEMM 3x3x3 causal Conv3D
+    /// (`BK=64`, 2x TC throughput vs BF16, `clade:DES-592` §5).
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_vae_conv3d_tc_fp8_cuda(
+        &self,
+        batch: &ScopedBatch,
+        x: BufferSlice<'_>,
+        cache: Option<BufferSlice<'_>>,
+        w_fp8: &SharedBuffer,
+        w_scales: &SharedBuffer,
+        bias: Option<&SharedBuffer>,
+        residual: Option<BufferSlice<'_>>,
+        out: BufferSlice<'_>,
+        t_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_in: usize,
+        c_out: usize,
+        cache_t: usize,
+    ) -> Result<bool> {
+        if !self.supports_cuda_fp8_tensor_cores()
+            || t_in == 0
+            || h_in == 0
+            || w_in == 0
+            || c_in == 0
+            || !c_in.is_multiple_of(64)
+            || c_out == 0
+            || !c_out.is_multiple_of(2)
+            || !x.offset().is_multiple_of(16)
+            || !out.offset().is_multiple_of(16)
+            || cache.is_some_and(|c| !c.offset().is_multiple_of(16))
+            || residual.is_some_and(|r| !r.offset().is_multiple_of(16))
+        {
+            return Ok(false);
+        }
+        let n_tiles = c_out.div_ceil(128);
+        let grid_z = t_in.saturating_mul(n_tiles);
+        if grid_z == 0 || grid_z > 65_535 {
+            return Ok(false);
+        }
+        let t_u = u32::try_from(t_in)
+            .map_err(|_| MovieRollError::Invariant("t_in overflows u32".to_owned()))?;
+        let h_u = u32::try_from(h_in)
+            .map_err(|_| MovieRollError::Invariant("h_in overflows u32".to_owned()))?;
+        let w_u = u32::try_from(w_in)
+            .map_err(|_| MovieRollError::Invariant("w_in overflows u32".to_owned()))?;
+        let ci_u = u32::try_from(c_in)
+            .map_err(|_| MovieRollError::Invariant("c_in overflows u32".to_owned()))?;
+        let co_u = u32::try_from(c_out)
+            .map_err(|_| MovieRollError::Invariant("c_out overflows u32".to_owned()))?;
+        let ct_u = u32::try_from(cache_t)
+            .map_err(|_| MovieRollError::Invariant("cache_t overflows u32".to_owned()))?;
+        let has_bias = u32::from(bias.is_some());
+        let has_res = u32::from(residual.is_some());
+
+        batch.set_pipeline(&self.vae_conv3d_tc_fp8);
+        batch.set_slice(0, x);
+        match cache {
+            Some(c) => batch.set_slice(1, c),
+            None => batch.set_buffer(1, &self.dummy_buf, 0),
+        }
+        batch.set_buffer(2, w_fp8, 0);
+        batch.set_buffer(3, w_scales, 0);
+        match bias {
+            Some(b) => batch.set_buffer(4, b, 0),
+            None => batch.set_buffer(4, &self.dummy_buf, 0),
+        }
+        match residual {
+            Some(r) => batch.set_slice(5, r),
+            None => batch.set_buffer(5, &self.dummy_buf, 0),
+        }
+        batch.set_slice(6, out);
+        batch.set_bytes(7, &t_u);
+        batch.set_bytes(8, &h_u);
+        batch.set_bytes(9, &w_u);
+        batch.set_bytes(10, &ci_u);
+        batch.set_bytes(11, &co_u);
+        batch.set_bytes(12, &ct_u);
+        batch.set_bytes(13, &has_bias);
+        batch.set_bytes(14, &has_res);
+        batch.dispatch_threadgroups((w_in.div_ceil(16), h_in.div_ceil(4), grid_z), (256, 1, 1));
+        Ok(true)
+    }
+
     /// Returns `true` when SM80+ CUDA Tensor Core direct implicit-GEMM 3D Conv is available.
     #[must_use]
     pub fn supports_cuda_vae_tc_conv(&self) -> bool {

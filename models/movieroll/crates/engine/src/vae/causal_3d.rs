@@ -562,20 +562,46 @@ impl GpuStreamingCausalVae3d {
             self.read_conv_tcache(conv, state.as_deref(), keep_alive)?;
 
         #[cfg(feature = "cuda")]
-        let used_tc = self.gpu.try_vae_conv3d_tc_cuda(
-            batch,
-            x,
-            prev_cache_buf.as_deref().map(BufferSlice::whole),
-            &conv.linear,
-            residual,
-            out,
-            t,
-            h,
-            w,
-            conv.c_in,
-            conv.c_out,
-            cache_t,
-        )?;
+        let used_tc = {
+            let used_fp8 = if let Some((ref w_fp8, ref w_sc)) = conv.fp8_weights {
+                self.gpu.try_vae_conv3d_tc_fp8_cuda(
+                    batch,
+                    x,
+                    prev_cache_buf.as_deref().map(BufferSlice::whole),
+                    w_fp8,
+                    w_sc,
+                    conv.linear.bias.as_ref(),
+                    residual,
+                    out,
+                    t,
+                    h,
+                    w,
+                    conv.c_in,
+                    conv.c_out,
+                    cache_t,
+                )?
+            } else {
+                false
+            };
+            if used_fp8 {
+                true
+            } else {
+                self.gpu.try_vae_conv3d_tc_cuda(
+                    batch,
+                    x,
+                    prev_cache_buf.as_deref().map(BufferSlice::whole),
+                    &conv.linear,
+                    residual,
+                    out,
+                    t,
+                    h,
+                    w,
+                    conv.c_in,
+                    conv.c_out,
+                    cache_t,
+                )?
+            }
+        };
         #[cfg(not(feature = "cuda"))]
         let used_tc = false;
 

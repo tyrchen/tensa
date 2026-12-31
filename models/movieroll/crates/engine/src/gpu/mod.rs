@@ -101,6 +101,8 @@ pub struct MovieRollGpu {
     #[cfg(feature = "cuda")]
     pub(crate) vae_conv3d_tc_bf16: ActiveKernel,
     #[cfg(feature = "cuda")]
+    pub(crate) vae_conv3d_tc_fp8: ActiveKernel,
+    #[cfg(feature = "cuda")]
     pub(crate) vae_conv3d_out3_rgb24_u8: ActiveKernel,
     vae_im2col_causal_3d_bf16: ActiveKernel,
     vae_im2col_causal_3d_vec8_bf16: ActiveKernel,
@@ -258,6 +260,8 @@ impl MovieRollGpu {
         #[cfg(feature = "cuda")]
         let vae_conv3d_tc_bf16 = rt.pipeline("mr_vae_conv3d_tc_bf16")?;
         #[cfg(feature = "cuda")]
+        let vae_conv3d_tc_fp8 = rt.pipeline("mr_vae_conv3d_tc_fp8")?;
+        #[cfg(feature = "cuda")]
         let vae_conv3d_out3_rgb24_u8 = rt.pipeline("mr_vae_conv3d_out3_rgb24_u8")?;
         let vae_im2col_causal_3d_bf16 = rt.pipeline("mr_vae_im2col_causal_3d_bf16")?;
         let vae_im2col_causal_3d_vec8_bf16 = rt.pipeline("mr_vae_im2col_causal_3d_vec8_bf16")?;
@@ -354,6 +358,8 @@ impl MovieRollGpu {
             vae_rmsnorm_warp_bf16,
             #[cfg(feature = "cuda")]
             vae_conv3d_tc_bf16,
+            #[cfg(feature = "cuda")]
+            vae_conv3d_tc_fp8,
             #[cfg(feature = "cuda")]
             vae_conv3d_out3_rgb24_u8,
             vae_im2col_causal_3d_bf16,
