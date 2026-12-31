@@ -7,25 +7,34 @@
 //! - `hidden_size = 1280`, `num_attention_heads = 10`, `head_dim = 128`, `rope_theta = 10000.0`
 //! - `vocab_size = 129280`, `bos_token_id = 0`, `eos_token_id = 1`
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use tensa_core::PendingWork;
+use tensa_ops::{DecodeStepGraph, DecodeStepGraphStats, PendingDecodeStep, decode_graph_key};
 
 use crate::{
     core::Precision,
     engine::error::{EngineError, Result},
     metal_runtime::{
-        ArenaSlot, CommandBatch, CommandList, DeviceBuffer, MetalBuffer, MetalContext,
-        SafetensorsReader, ScratchArena, StorageMode, WeightMatrix, ops,
+        ArenaSlot, CommandBatch, CommandList, DeviceBuffer, DeviceContext, MetalBuffer,
+        MetalContext, SafetensorsReader, ScratchArena, StorageMode, WeightMatrix, ops,
     },
 };
+
+static NEXT_KV_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// In-flight single-token GPU decode submitted via [`DeepseekDecoder::submit_decode_step_async`].
 ///
 /// Allows callers to overlap step-`t` host detokenization and streaming callbacks with step-`t+1`
-/// GPU execution.
+/// GPU execution, backed by either an eager batch or an asynchronous zero-update CUDA Graph
+/// replay.
 #[derive(Debug)]
 pub struct PendingSvgDecode {
-    pending: <CommandBatch as CommandList>::Pending,
+    pending: PendingDecodeStep<DeviceContext, <CommandBatch as CommandList>::Pending>,
     next_kv_len: usize,
 }
 
@@ -106,6 +115,7 @@ pub struct DeepseekDecoder {
 /// Preallocated static KV cache (`12 layers x [K, V] x [max_seq, 1280] BF16`).
 #[derive(Debug)]
 pub struct KvCache {
+    id: u64,
     k_caches: Vec<MetalBuffer>,
     v_caches: Vec<MetalBuffer>,
     max_seq: usize,
@@ -127,6 +137,7 @@ impl KvCache {
             v_caches.push(ctx.alloc_buffer(per_layer_bytes, StorageMode::Private)?);
         }
         Ok(Self {
+            id: NEXT_KV_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             k_caches,
             v_caches,
             max_seq,
@@ -203,6 +214,7 @@ pub struct DecodeScratch {
     kv_len_dev: MetalBuffer,
     token_out: MetalBuffer,
     logits_f32: MetalBuffer,
+    decode_graph: DecodeStepGraph<DeviceContext>,
 }
 
 impl DecodeScratch {
@@ -267,7 +279,19 @@ impl DecodeScratch {
             kv_len_dev,
             token_out,
             logits_f32,
+            decode_graph: DecodeStepGraph::new(Arc::clone(ctx.shared())),
         })
+    }
+
+    /// Returns zero-update CUDA Graph capture/replay counters for this decode scratchpad.
+    #[must_use]
+    pub const fn decode_graph_stats(&self) -> DecodeStepGraphStats {
+        self.decode_graph.stats()
+    }
+
+    /// Invalidates any captured CUDA decode graph (e.g. before swapping KV caches).
+    pub fn invalidate_decode_graph(&mut self) {
+        self.decode_graph.invalidate();
     }
 }
 
@@ -832,25 +856,200 @@ impl DeepseekDecoder {
         scratch.pos_dev.write_slice(&[pos as u32])?;
         scratch.kv_len_dev.write_slice(&[kv_len as u32])?;
 
-        let mut batch = ctx.begin_unretained_batch()?;
+        let encode_and_submit = |scratch_ref: &DecodeScratch,
+                                 rand_u_opt: Option<f32>|
+         -> Result<<CommandBatch as CommandList>::Pending> {
+            let mut batch = ctx.begin_unretained_batch()?;
 
-        ops::embed_lookup(
-            ctx,
-            &mut batch,
-            scratch.token_in.view(),
-            self.embed_tokens.view(),
-            scratch.arena.view(scratch.hidden)?,
-            1,
-            LLM_DIM,
-        )?;
+            ops::embed_lookup(
+                ctx,
+                &mut batch,
+                scratch_ref.token_in.view(),
+                self.embed_tokens.view(),
+                scratch_ref.arena.view(scratch_ref.hidden)?,
+                1,
+                LLM_DIM,
+            )?;
 
-        for (l_idx, layer) in self.layers.iter().enumerate() {
+            for (l_idx, layer) in self.layers.iter().enumerate() {
+                ops::rms_norm_bf16(
+                    ctx,
+                    &mut batch,
+                    scratch_ref.arena.view(scratch_ref.hidden)?,
+                    layer.input_ln.view(),
+                    scratch_ref.arena.view(scratch_ref.normed)?,
+                    1,
+                    LLM_DIM,
+                    LLM_RMS_EPS,
+                )?;
+                ops::linear_weight(
+                    ctx,
+                    &mut batch,
+                    scratch_ref.arena.view(scratch_ref.normed)?,
+                    &layer.qkv_proj,
+                    scratch_ref.arena.view(scratch_ref.qkv)?,
+                    1,
+                )?;
+                ops::rope_and_kv_write_qkv_devpos(
+                    ctx,
+                    &mut batch,
+                    scratch_ref.arena.view(scratch_ref.qkv)?,
+                    scratch_ref.arena.view(scratch_ref.q)?,
+                    kv.k_caches[l_idx].view(),
+                    kv.v_caches[l_idx].view(),
+                    scratch_ref.pos_dev.view(),
+                    1,
+                    LLM_HEADS,
+                    LLM_HEAD_DIM,
+                    LLM_ROPE_THETA,
+                )?;
+                ops::decode_flash_attn_split_kv_devlen(
+                    ctx,
+                    &mut batch,
+                    scratch_ref.arena.view(scratch_ref.q)?,
+                    kv.k_caches[l_idx].view(),
+                    kv.v_caches[l_idx].view(),
+                    scratch_ref.arena.view(scratch_ref.partial_o)?,
+                    scratch_ref.arena.view(scratch_ref.partial_m)?,
+                    scratch_ref.arena.view(scratch_ref.partial_l)?,
+                    scratch_ref.kv_len_dev.view(),
+                    scratch_ref.arena.view(scratch_ref.attn_out)?,
+                    LLM_HEADS,
+                    LLM_HEAD_DIM,
+                    SPLIT_KV_PARTITIONS,
+                )?;
+                ops::linear_weight(
+                    ctx,
+                    &mut batch,
+                    scratch_ref.arena.view(scratch_ref.attn_out)?,
+                    &layer.o_proj,
+                    scratch_ref.arena.view(scratch_ref.o_out)?,
+                    1,
+                )?;
+                ops::add_rms_norm_bf16(
+                    ctx,
+                    &mut batch,
+                    scratch_ref.arena.view(scratch_ref.hidden)?,
+                    scratch_ref.arena.view(scratch_ref.o_out)?,
+                    layer.post_attn_ln.view(),
+                    scratch_ref.arena.view(scratch_ref.normed)?,
+                    1,
+                    LLM_DIM,
+                    LLM_RMS_EPS,
+                )?;
+
+                match &layer.mlp {
+                    LayerMlp::Dense(d) => {
+                        ops::linear_weight(
+                            ctx,
+                            &mut batch,
+                            scratch_ref.arena.view(scratch_ref.normed)?,
+                            &d.gate_up,
+                            scratch_ref.arena.view(scratch_ref.dense_gate_up)?,
+                            1,
+                        )?;
+                        ops::swiglu_split_bf16(
+                            ctx,
+                            &mut batch,
+                            scratch_ref.arena.view(scratch_ref.dense_gate_up)?,
+                            scratch_ref.arena.view(scratch_ref.dense_inter)?,
+                            1,
+                            LLM_DENSE_INTER,
+                        )?;
+                        ops::linear_weight(
+                            ctx,
+                            &mut batch,
+                            scratch_ref.arena.view(scratch_ref.dense_inter)?,
+                            &d.down_w,
+                            scratch_ref.arena.view(scratch_ref.o_out)?,
+                            1,
+                        )?;
+                        ops::residual_add_bf16(
+                            ctx,
+                            &mut batch,
+                            scratch_ref.arena.view(scratch_ref.hidden)?,
+                            scratch_ref.arena.view(scratch_ref.o_out)?,
+                            LLM_DIM,
+                        )?;
+                    }
+                    LayerMlp::Moe(m) => {
+                        ops::linear_weight(
+                            ctx,
+                            &mut batch,
+                            scratch_ref.arena.view(scratch_ref.normed)?,
+                            &m.shared_gate_up,
+                            scratch_ref.arena.view(scratch_ref.shared_gate_up)?,
+                            1,
+                        )?;
+                        ops::swiglu_split_bf16(
+                            ctx,
+                            &mut batch,
+                            scratch_ref.arena.view(scratch_ref.shared_gate_up)?,
+                            scratch_ref.arena.view(scratch_ref.shared_inter)?,
+                            1,
+                            LLM_SHARED_INTER,
+                        )?;
+                        ops::linear_weight(
+                            ctx,
+                            &mut batch,
+                            scratch_ref.arena.view(scratch_ref.shared_inter)?,
+                            &m.shared_down,
+                            scratch_ref.arena.view(scratch_ref.shared_out)?,
+                            1,
+                        )?;
+
+                        ops::moe_router_topk6(
+                            ctx,
+                            &mut batch,
+                            scratch_ref.arena.view(scratch_ref.normed)?,
+                            m.router_w.view(),
+                            scratch_ref.arena.view(scratch_ref.topk_idx)?,
+                            scratch_ref.arena.view(scratch_ref.topk_w)?,
+                            1,
+                            LLM_DIM,
+                            LLM_NUM_EXPERTS,
+                            LLM_TOP_K,
+                        )?;
+                        ops::moe_gate_up_swiglu(
+                            ctx,
+                            &mut batch,
+                            scratch_ref.arena.view(scratch_ref.normed)?,
+                            &m.experts_gate,
+                            &m.experts_up,
+                            scratch_ref.arena.view(scratch_ref.topk_idx)?,
+                            scratch_ref.arena.view(scratch_ref.moe_inter)?,
+                            1,
+                            LLM_DIM,
+                            LLM_MOE_INTER,
+                            LLM_NUM_EXPERTS,
+                            LLM_TOP_K,
+                        )?;
+                        ops::moe_down_combine(
+                            ctx,
+                            &mut batch,
+                            scratch_ref.arena.view(scratch_ref.moe_inter)?,
+                            &m.experts_down,
+                            scratch_ref.arena.view(scratch_ref.topk_idx)?,
+                            scratch_ref.arena.view(scratch_ref.topk_w)?,
+                            scratch_ref.arena.view(scratch_ref.shared_out)?,
+                            scratch_ref.arena.view(scratch_ref.hidden)?,
+                            1,
+                            LLM_DIM,
+                            LLM_MOE_INTER,
+                            LLM_NUM_EXPERTS,
+                            LLM_TOP_K,
+                        )?;
+                    }
+                }
+            }
+
+            // Final norm + lm_head + GPU sampler in the exact same single CommandBuffer!
             ops::rms_norm_bf16(
                 ctx,
                 &mut batch,
-                scratch.arena.view(scratch.hidden)?,
-                layer.input_ln.view(),
-                scratch.arena.view(scratch.normed)?,
+                scratch_ref.arena.view(scratch_ref.hidden)?,
+                self.final_norm.view(),
+                scratch_ref.arena.view(scratch_ref.normed)?,
                 1,
                 LLM_DIM,
                 LLM_RMS_EPS,
@@ -858,210 +1057,56 @@ impl DeepseekDecoder {
             ops::linear_weight(
                 ctx,
                 &mut batch,
-                scratch.arena.view(scratch.normed)?,
-                &layer.qkv_proj,
-                scratch.arena.view(scratch.qkv)?,
+                scratch_ref.arena.view(scratch_ref.normed)?,
+                &self.lm_head,
+                scratch_ref.arena.view(scratch_ref.logits_bf16)?,
                 1,
-            )?;
-            ops::rope_and_kv_write_qkv_devpos(
-                ctx,
-                &mut batch,
-                scratch.arena.view(scratch.qkv)?,
-                scratch.arena.view(scratch.q)?,
-                kv.k_caches[l_idx].view(),
-                kv.v_caches[l_idx].view(),
-                scratch.pos_dev.view(),
-                1,
-                LLM_HEADS,
-                LLM_HEAD_DIM,
-                LLM_ROPE_THETA,
-            )?;
-            ops::decode_flash_attn_split_kv_devlen(
-                ctx,
-                &mut batch,
-                scratch.arena.view(scratch.q)?,
-                kv.k_caches[l_idx].view(),
-                kv.v_caches[l_idx].view(),
-                scratch.arena.view(scratch.partial_o)?,
-                scratch.arena.view(scratch.partial_m)?,
-                scratch.arena.view(scratch.partial_l)?,
-                scratch.kv_len_dev.view(),
-                scratch.arena.view(scratch.attn_out)?,
-                LLM_HEADS,
-                LLM_HEAD_DIM,
-                SPLIT_KV_PARTITIONS,
-            )?;
-            ops::linear_weight(
-                ctx,
-                &mut batch,
-                scratch.arena.view(scratch.attn_out)?,
-                &layer.o_proj,
-                scratch.arena.view(scratch.o_out)?,
-                1,
-            )?;
-            ops::add_rms_norm_bf16(
-                ctx,
-                &mut batch,
-                scratch.arena.view(scratch.hidden)?,
-                scratch.arena.view(scratch.o_out)?,
-                layer.post_attn_ln.view(),
-                scratch.arena.view(scratch.normed)?,
-                1,
-                LLM_DIM,
-                LLM_RMS_EPS,
             )?;
 
-            match &layer.mlp {
-                LayerMlp::Dense(d) => {
-                    ops::linear_weight(
-                        ctx,
-                        &mut batch,
-                        scratch.arena.view(scratch.normed)?,
-                        &d.gate_up,
-                        scratch.arena.view(scratch.dense_gate_up)?,
-                        1,
-                    )?;
-                    ops::swiglu_split_bf16(
-                        ctx,
-                        &mut batch,
-                        scratch.arena.view(scratch.dense_gate_up)?,
-                        scratch.arena.view(scratch.dense_inter)?,
-                        1,
-                        LLM_DENSE_INTER,
-                    )?;
-                    ops::linear_weight(
-                        ctx,
-                        &mut batch,
-                        scratch.arena.view(scratch.dense_inter)?,
-                        &d.down_w,
-                        scratch.arena.view(scratch.o_out)?,
-                        1,
-                    )?;
-                    ops::residual_add_bf16(
-                        ctx,
-                        &mut batch,
-                        scratch.arena.view(scratch.hidden)?,
-                        scratch.arena.view(scratch.o_out)?,
-                        LLM_DIM,
-                    )?;
-                }
-                LayerMlp::Moe(m) => {
-                    ops::linear_weight(
-                        ctx,
-                        &mut batch,
-                        scratch.arena.view(scratch.normed)?,
-                        &m.shared_gate_up,
-                        scratch.arena.view(scratch.shared_gate_up)?,
-                        1,
-                    )?;
-                    ops::swiglu_split_bf16(
-                        ctx,
-                        &mut batch,
-                        scratch.arena.view(scratch.shared_gate_up)?,
-                        scratch.arena.view(scratch.shared_inter)?,
-                        1,
-                        LLM_SHARED_INTER,
-                    )?;
-                    ops::linear_weight(
-                        ctx,
-                        &mut batch,
-                        scratch.arena.view(scratch.shared_inter)?,
-                        &m.shared_down,
-                        scratch.arena.view(scratch.shared_out)?,
-                        1,
-                    )?;
-
-                    ops::moe_router_topk6(
-                        ctx,
-                        &mut batch,
-                        scratch.arena.view(scratch.normed)?,
-                        m.router_w.view(),
-                        scratch.arena.view(scratch.topk_idx)?,
-                        scratch.arena.view(scratch.topk_w)?,
-                        1,
-                        LLM_DIM,
-                        LLM_NUM_EXPERTS,
-                        LLM_TOP_K,
-                    )?;
-                    ops::moe_gate_up_swiglu(
-                        ctx,
-                        &mut batch,
-                        scratch.arena.view(scratch.normed)?,
-                        &m.experts_gate,
-                        &m.experts_up,
-                        scratch.arena.view(scratch.topk_idx)?,
-                        scratch.arena.view(scratch.moe_inter)?,
-                        1,
-                        LLM_DIM,
-                        LLM_MOE_INTER,
-                        LLM_NUM_EXPERTS,
-                        LLM_TOP_K,
-                    )?;
-                    ops::moe_down_combine(
-                        ctx,
-                        &mut batch,
-                        scratch.arena.view(scratch.moe_inter)?,
-                        &m.experts_down,
-                        scratch.arena.view(scratch.topk_idx)?,
-                        scratch.arena.view(scratch.topk_w)?,
-                        scratch.arena.view(scratch.shared_out)?,
-                        scratch.arena.view(scratch.hidden)?,
-                        1,
-                        LLM_DIM,
-                        LLM_MOE_INTER,
-                        LLM_NUM_EXPERTS,
-                        LLM_TOP_K,
-                    )?;
-                }
+            if let Some(rand_u) = rand_u_opt {
+                ops::sample_top_p_bf16(
+                    ctx,
+                    &mut batch,
+                    scratch_ref.arena.view(scratch_ref.logits_bf16)?,
+                    scratch_ref.arena.view(scratch_ref.argmax_vals)?,
+                    scratch_ref.arena.view(scratch_ref.argmax_ids)?,
+                    scratch_ref.token_out.view(),
+                    LLM_VOCAB_SIZE,
+                    temperature,
+                    top_p,
+                    rand_u,
+                )?;
+            } else {
+                ops::argmax_bf16(
+                    ctx,
+                    &mut batch,
+                    scratch_ref.arena.view(scratch_ref.logits_bf16)?,
+                    scratch_ref.arena.view(scratch_ref.argmax_vals)?,
+                    scratch_ref.arena.view(scratch_ref.argmax_ids)?,
+                    scratch_ref.token_out.view(),
+                    LLM_VOCAB_SIZE,
+                )?;
             }
-        }
+            Ok(batch.commit_async())
+        };
 
-        // Final norm + lm_head + GPU sampler in the exact same single CommandBuffer!
-        ops::rms_norm_bf16(
-            ctx,
-            &mut batch,
-            scratch.arena.view(scratch.hidden)?,
-            self.final_norm.view(),
-            scratch.arena.view(scratch.normed)?,
-            1,
-            LLM_DIM,
-            LLM_RMS_EPS,
-        )?;
-        ops::linear_weight(
-            ctx,
-            &mut batch,
-            scratch.arena.view(scratch.normed)?,
-            &self.lm_head,
-            scratch.arena.view(scratch.logits_bf16)?,
-            1,
-        )?;
-
-        if temperature <= 0.0 {
-            ops::argmax_bf16(
-                ctx,
-                &mut batch,
-                scratch.arena.view(scratch.logits_bf16)?,
-                scratch.arena.view(scratch.argmax_vals)?,
-                scratch.arena.view(scratch.argmax_ids)?,
-                scratch.token_out.view(),
-                LLM_VOCAB_SIZE,
-            )?;
+        // Greedy decode (`temperature <= 0.0`) has 100% invariant kernel params across steps,
+        // enabling zero-update whole-step CUDA Graph capture/replay via shared `DecodeStepGraph`.
+        // Stochastic top-p passes a fresh `rand_u` each step and runs cleanly on the eager path.
+        let pending = if temperature <= 0.0 {
+            let graph_key =
+                decode_graph_key(&[kv.id, kv.capacity() as u64, self.layers.len() as u64]);
+            let mut graph = std::mem::replace(
+                &mut scratch.decode_graph,
+                DecodeStepGraph::new(Arc::clone(ctx.shared())),
+            );
+            let res = graph.run_or_capture_async(graph_key, || encode_and_submit(scratch, None));
+            scratch.decode_graph = graph;
+            res?
         } else {
             let rand_u: f32 = rng.random();
-            ops::sample_top_p_bf16(
-                ctx,
-                &mut batch,
-                scratch.arena.view(scratch.logits_bf16)?,
-                scratch.arena.view(scratch.argmax_vals)?,
-                scratch.arena.view(scratch.argmax_ids)?,
-                scratch.token_out.view(),
-                LLM_VOCAB_SIZE,
-                temperature,
-                top_p,
-                rand_u,
-            )?;
-        }
-        let pending = batch.commit_async();
+            PendingDecodeStep::Eager(Some(encode_and_submit(scratch, Some(rand_u))?))
+        };
         Ok(PendingSvgDecode {
             pending,
             next_kv_len: kv_len,

@@ -3,7 +3,10 @@
 #![forbid(unsafe_code)]
 
 use tensa_core::{Backend, DeviceBuffer, SafetensorsRepo};
-use tensa_ops::{Relu2MoeParams, SharedLinearWeight, moe_relu2::MoeDownSharedAddParams};
+use tensa_ops::{
+    Relu2MoeParams, SharedLinearWeight, moe_relu2::MoeDownSharedAddParams, repack_affine_marlin_3d,
+    should_repack_affine_marlin,
+};
 
 use crate::{
     config::{LayerSlot, MoeSlotIdx, NemotronConfig, NemotronSchedule},
@@ -13,19 +16,92 @@ use crate::{
         NemotronLinearTag, NemotronSideWeights, NemotronWeightBackend, NemotronWeightFormat,
         side_weights_bytes,
     },
-    weights_io::{load_mlx_quant_weight, load_shared_mlx_or_bf16},
+    weights_io::{load_mlx_quant_weight, load_shared_mlx_or_bf16, read_raw_bytes, to_bf16_bytes},
 };
 
 #[derive(Debug)]
+enum MlxRoutedStorage<B: Backend> {
+    Raw {
+        w1_q: B::Buffer,
+        s1: B::Buffer,
+        z1: B::Buffer,
+        w2_q: B::Buffer,
+        s2: B::Buffer,
+        z2: B::Buffer,
+    },
+    MarlinQ4 {
+        w1m: B::Buffer,
+        sb1m: B::Buffer,
+        w2m: B::Buffer,
+        sb2m: B::Buffer,
+    },
+}
+
+impl<B: Backend> MlxRoutedStorage<B> {
+    fn memory_bytes(&self) -> usize {
+        match self {
+            Self::Raw {
+                w1_q,
+                s1,
+                z1,
+                w2_q,
+                s2,
+                z2,
+            } => {
+                w1_q.len_bytes()
+                    + s1.len_bytes()
+                    + z1.len_bytes()
+                    + w2_q.len_bytes()
+                    + s2.len_bytes()
+                    + z2.len_bytes()
+            }
+            Self::MarlinQ4 {
+                w1m,
+                sb1m,
+                w2m,
+                sb2m,
+            } => w1m.len_bytes() + sb1m.len_bytes() + w2m.len_bytes() + sb2m.len_bytes(),
+        }
+    }
+}
+
+#[derive(Debug)]
 struct MlxStackedExperts<B: Backend> {
-    w1_q: B::Buffer,
-    s1: B::Buffer,
-    z1: B::Buffer,
-    w2_q: B::Buffer,
-    s2: B::Buffer,
-    z2: B::Buffer,
+    routed: MlxRoutedStorage<B>,
     shared_up: Option<SharedLinearWeight<B>>,
     shared_down: Option<SharedLinearWeight<B>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_mlx_marlin_3d_bufs<B: Backend>(
+    dev: &B,
+    repo: &SafetensorsRepo,
+    prefix: &str,
+    num_experts: usize,
+    out_dim: usize,
+    in_dim: usize,
+    bits: u32,
+    group_size: u32,
+) -> Result<(B::Buffer, B::Buffer)> {
+    let (_, _, w_bytes) = read_raw_bytes(repo, &format!("{prefix}.weight"))?;
+    let (s_dt, _, s_raw) = read_raw_bytes(repo, &format!("{prefix}.scales"))?;
+    let (z_dt, _, z_raw) = read_raw_bytes(repo, &format!("{prefix}.biases"))?;
+    let s_bf16 = to_bf16_bytes(&format!("{prefix}.scales"), s_dt, &s_raw)?;
+    let z_bf16 = to_bf16_bytes(&format!("{prefix}.biases"), z_dt, &z_raw)?;
+    let rep = repack_affine_marlin_3d(
+        &w_bytes,
+        &s_bf16,
+        &z_bf16,
+        num_experts,
+        out_dim,
+        in_dim,
+        bits,
+        group_size,
+    )?;
+    Ok((
+        dev.device_buffer_from_slice(&rep.w_marlin)?,
+        dev.device_buffer_from_slice(&rep.sb_marlin)?,
+    ))
 }
 
 /// MLX-Affine Q4/Q8 weight backend (`mlx-community/Nemotron-Labs-Cascade-3-30B-A3B-MLX-4bit`).
@@ -170,24 +246,65 @@ impl<B: Backend> MlxAffineWeights<B> {
                 }
                 LayerSlot::Moe { global, .. } => {
                     let pfx = format!("backbone.layers.{}.mixer", global.0);
-                    let fc1 = load_mlx_quant_weight(
-                        dev,
-                        repo,
-                        &format!("{pfx}.switch_mlp.fc1"),
-                        e * inter,
-                        d,
-                        bits,
-                        group_size,
-                    )?;
-                    let fc2 = load_mlx_quant_weight(
-                        dev,
-                        repo,
-                        &format!("{pfx}.switch_mlp.fc2"),
-                        e * d,
-                        inter,
-                        bits,
-                        group_size,
-                    )?;
+                    let use_marlin = bits == 4
+                        && should_repack_affine_marlin(dev)
+                        && d.is_multiple_of(64)
+                        && inter.is_multiple_of(64);
+                    let routed = if use_marlin {
+                        let (w1m, sb1m) = load_mlx_marlin_3d_bufs(
+                            dev,
+                            repo,
+                            &format!("{pfx}.switch_mlp.fc1"),
+                            e,
+                            inter,
+                            d,
+                            bits,
+                            group_size,
+                        )?;
+                        let (w2m, sb2m) = load_mlx_marlin_3d_bufs(
+                            dev,
+                            repo,
+                            &format!("{pfx}.switch_mlp.fc2"),
+                            e,
+                            d,
+                            inter,
+                            bits,
+                            group_size,
+                        )?;
+                        MlxRoutedStorage::MarlinQ4 {
+                            w1m,
+                            sb1m,
+                            w2m,
+                            sb2m,
+                        }
+                    } else {
+                        let fc1 = load_mlx_quant_weight(
+                            dev,
+                            repo,
+                            &format!("{pfx}.switch_mlp.fc1"),
+                            e * inter,
+                            d,
+                            bits,
+                            group_size,
+                        )?;
+                        let fc2 = load_mlx_quant_weight(
+                            dev,
+                            repo,
+                            &format!("{pfx}.switch_mlp.fc2"),
+                            e * d,
+                            inter,
+                            bits,
+                            group_size,
+                        )?;
+                        MlxRoutedStorage::Raw {
+                            w1_q: fc1.w_q,
+                            s1: fc1.scales,
+                            z1: fc1.biases,
+                            w2_q: fc2.w_q,
+                            s2: fc2.scales,
+                            z2: fc2.biases,
+                        }
+                    };
                     let (shared_up, shared_down) = if cfg.n_shared_experts == 1 {
                         let i_sh = cfg.moe_shared_expert_intermediate_size;
                         (
@@ -216,12 +333,7 @@ impl<B: Backend> MlxAffineWeights<B> {
                         (None, None)
                     };
                     moe.push(MlxStackedExperts {
-                        w1_q: fc1.w_q,
-                        s1: fc1.scales,
-                        z1: fc1.biases,
-                        w2_q: fc2.w_q,
-                        s2: fc2.scales,
-                        z2: fc2.biases,
+                        routed,
                         shared_up,
                         shared_down,
                     });
@@ -263,12 +375,7 @@ impl<B: Backend> MlxAffineWeights<B> {
             }
         }
         for m in &moe {
-            bytes += (m.w1_q.len_bytes()
-                + m.s1.len_bytes()
-                + m.z1.len_bytes()
-                + m.w2_q.len_bytes()
-                + m.s2.len_bytes()
-                + m.z2.len_bytes()) as u64
+            bytes += m.routed.memory_bytes() as u64
                 + m.shared_up.as_ref().map_or(0, |w| w.memory_bytes() as u64)
                 + m.shared_down
                     .as_ref()
@@ -411,28 +518,62 @@ impl<B: Backend> NemotronWeightBackend<B> for MlxAffineWeights<B> {
             outer_denom: 1.0,
             pad0: 0,
         };
-        ops.relu2_moe.mlx_moe_relu2_forward_f32(
-            enc,
-            self.bits,
-            x_bf16,
-            m.w1_q.view(),
-            m.s1.view(),
-            m.z1.view(),
-            m.w2_q.view(),
-            m.s2.view(),
-            m.z2.view(),
-            topk_idx_u32,
-            topk_w_f32,
-            inter_bf16,
-            out_f32,
-            grouped_scratch,
-            p,
-        )?;
+        match &m.routed {
+            MlxRoutedStorage::MarlinQ4 {
+                w1m,
+                sb1m,
+                w2m,
+                sb2m,
+            } => {
+                ops.relu2_moe.mlx_moe_marlin_forward_f32(
+                    enc,
+                    x_bf16,
+                    w1m.view(),
+                    sb1m.view(),
+                    w2m.view(),
+                    sb2m.view(),
+                    topk_idx_u32,
+                    topk_w_f32,
+                    inter_bf16,
+                    out_f32,
+                    grouped_scratch,
+                    p,
+                )?;
+            }
+            MlxRoutedStorage::Raw {
+                w1_q,
+                s1,
+                z1,
+                w2_q,
+                s2,
+                z2,
+            } => {
+                ops.relu2_moe.mlx_moe_relu2_forward_f32(
+                    enc,
+                    self.bits,
+                    x_bf16,
+                    w1_q.view(),
+                    s1.view(),
+                    z1.view(),
+                    w2_q.view(),
+                    s2.view(),
+                    z2.view(),
+                    topk_idx_u32,
+                    topk_w_f32,
+                    inter_bf16,
+                    out_f32,
+                    grouped_scratch,
+                    p,
+                )?;
+            }
+        }
         Ok(())
     }
 
     fn supports_split_moe_small(&self) -> bool {
-        true
+        self.moe
+            .first()
+            .is_some_and(|m| matches!(m.routed, MlxRoutedStorage::Raw { .. }))
     }
 
     fn moe_routed_up_small_bf16(
@@ -449,6 +590,11 @@ impl<B: Backend> NemotronWeightBackend<B> for MlxAffineWeights<B> {
             .moe
             .get(slot.0)
             .ok_or_else(|| NemotronError::InvalidArgument(format!("invalid MoE slot {slot:?}")))?;
+        let MlxRoutedStorage::Raw { w1_q, s1, z1, .. } = &m.routed else {
+            return Err(NemotronError::InvalidArgument(
+                "split small MoE called on Marlin-repacked experts".to_owned(),
+            ));
+        };
         let p = Relu2MoeParams {
             num_tokens: num_tokens as u32,
             top_k: self.cfg.num_experts_per_tok as u32,
@@ -463,9 +609,9 @@ impl<B: Backend> NemotronWeightBackend<B> for MlxAffineWeights<B> {
             enc,
             self.bits,
             x_bf16,
-            m.w1_q.view(),
-            m.s1.view(),
-            m.z1.view(),
+            w1_q.view(),
+            s1.view(),
+            z1.view(),
             topk_idx_u32,
             inter_bf16,
             p,
@@ -488,6 +634,11 @@ impl<B: Backend> NemotronWeightBackend<B> for MlxAffineWeights<B> {
             .moe
             .get(slot.0)
             .ok_or_else(|| NemotronError::InvalidArgument(format!("invalid MoE slot {slot:?}")))?;
+        let MlxRoutedStorage::Raw { w2_q, s2, z2, .. } = &m.routed else {
+            return Err(NemotronError::InvalidArgument(
+                "split small MoE called on Marlin-repacked experts".to_owned(),
+            ));
+        };
         let p = Relu2MoeParams {
             num_tokens: num_tokens as u32,
             top_k: self.cfg.num_experts_per_tok as u32,
@@ -502,9 +653,9 @@ impl<B: Backend> NemotronWeightBackend<B> for MlxAffineWeights<B> {
             enc,
             self.bits,
             inter_bf16,
-            m.w2_q.view(),
-            m.s2.view(),
-            m.z2.view(),
+            w2_q.view(),
+            s2.view(),
+            z2.view(),
             topk_idx_u32,
             topk_w_f32,
             out_f32,
@@ -531,6 +682,9 @@ impl<B: Backend> NemotronWeightBackend<B> for MlxAffineWeights<B> {
         let Some(m) = self.moe.get(slot.0) else {
             return Ok(false);
         };
+        let MlxRoutedStorage::Raw { w2_q, s2, z2, .. } = &m.routed else {
+            return Ok(false);
+        };
         let Some(SharedLinearWeight::Quant(sh_q)) = m.shared_down.as_ref() else {
             return Ok(false);
         };
@@ -550,9 +704,9 @@ impl<B: Backend> NemotronWeightBackend<B> for MlxAffineWeights<B> {
         Ok(ops.relu2_moe.try_mlx_moe_down_shared_add_4b_bf16(
             enc,
             inter_bf16,
-            m.w2_q.view(),
-            m.s2.view(),
-            m.z2.view(),
+            w2_q.view(),
+            s2.view(),
+            z2.view(),
             topk_idx_u32,
             topk_w_f32,
             shared_inter_bf16,

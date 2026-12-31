@@ -1508,11 +1508,12 @@ kernel void mlx_moe_down_combine_4b_f32(
     }
 }
 
-// CSR expert tile builder for MLX-Affine Q4 grouped MoE (supports E <= 256).
-// - When `p.pad0 != 0` (Metal 4 NAX): splits per-expert counts into 32-token NAX tiles
-//   (`cnt in 3..=32` at `Tiles[TileCount[0] .. TileCount[0] + TileCount[1])`) and at most one
-//   lean SIMT remainder tile (`cnt in 1..=2` at `Tiles[0 .. TileCount[0])`).
-// - When `p.pad0 == 0` (portable SIMT): packs all tiles of `cnt in 1..=8` into `Tiles[0..TileCount[2])`.
+// CSR expert tile builder for MLX-Affine Q4 & BF16 grouped MoE (supports E <= 256).
+// Mode encoding in `p.pad0` (matches CUDA `mlx_moe_build_tiles_u32`):
+//   - `0`:      pure SIMT 8-row tiles into `Tiles[0..TileCount[2])`.
+//   - `1`:      NAX mode with `simt_max = 2`, 32-token NAX tiles.
+//   - `2..=8`:  NAX mode with `simt_max = p.pad0`, 32-token NAX tiles.
+//   - `32`:     NAX mode with `simt_max = 0` (all active experts routed to 32-token NAX tiles).
 // Grid: (1, 1, 1), TG: (128, 1, 1)
 kernel void mlx_moe_build_tiles_u32(
     const device uint* TopKIdx [[buffer(0)]],
@@ -1542,6 +1543,12 @@ kernel void mlx_moe_build_tiles_u32(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    const uint simt_max = (p.pad0 == 0u) ? 0u
+        : (p.pad0 == 1u) ? 2u
+        : (p.pad0 <= 8u) ? p.pad0
+        : (p.pad0 == 32u) ? 0u
+        : 8u;
+
     if (tid == 0u) {
         uint pair_running = 0u;
         uint simt_running = 0u;
@@ -1555,8 +1562,8 @@ kernel void mlx_moe_build_tiles_u32(
             if (p.pad0 != 0u) {
                 uint full32 = c >> 5u;
                 uint rem = c & 31u;
-                nax_running += full32 + ((rem >= 3u) ? 1u : 0u);
-                simt_running += (rem == 1u || rem == 2u) ? 1u : 0u;
+                nax_running += full32 + ((rem > simt_max) ? 1u : 0u);
+                simt_running += (rem > 0u && rem <= simt_max) ? 1u : 0u;
             } else {
                 simt_running += (c + 7u) >> 3u;
             }
@@ -1581,7 +1588,7 @@ kernel void mlx_moe_build_tiles_u32(
                 Tiles[nax_base + k] = { e, base + (k << 5u), 32u, 0u };
             }
             uint tail_start = base + (full32 << 5u);
-            if (rem >= 3u) {
+            if (rem > simt_max) {
                 Tiles[nax_base + full32] = { e, tail_start, rem, 0u };
             } else if (rem > 0u) {
                 Tiles[tg_simt_off[e]] = { e, tail_start, rem, 0u };

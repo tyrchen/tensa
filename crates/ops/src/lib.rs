@@ -103,7 +103,9 @@ pub use cuda::{
     SharedBf16Ops, SharedCudaOps, SharedF32Ops, SharedOpsLibrary, TENSA_CUDA_PRELUDE,
     TENSA_OPS_CUDA_BUNDLE,
 };
-pub use devpos::DevicePosTable;
+pub use devpos::{
+    DecodeStepGraph, DecodeStepGraphStats, DevicePosTable, PendingDecodeStep, decode_graph_key,
+};
 pub use distill::{
     ChunkedKlParams, DISTILL_IGNORE_ID, DISTILL_MAX_TOP_K, DistillKlTileParams, DistillScratch,
     SharedDistillOps,
@@ -179,7 +181,8 @@ pub use qat::{
 };
 pub use quant_ops::{
     LM_HEAD_ARGMAX_MAX_TGS, MarlinAffineParams, MarlinAffineView, MarlinAffineWeight,
-    RepackedMarlinAffine, SharedQuantOps, should_repack_affine_marlin,
+    RepackedMarlinAffine, SharedQuantOps, repack_affine_marlin_2d, repack_affine_marlin_3d,
+    should_repack_affine_marlin,
 };
 pub use seq_block::{
     BiasNormParams, DepthwiseConv1dParams, REL_POS_SDPA_MAX_HEAD_DIM, REL_POS_SDPA_MAX_POS_DIM,

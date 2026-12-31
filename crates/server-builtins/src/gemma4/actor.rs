@@ -19,9 +19,10 @@ use std::{
 
 use tensa_core::Backend;
 use tensa_gemma4::{
-    ChannelDecoder, CompiledGrammar, Error as Gemma4Error, Gemma4ChatModel, GenerationOptions,
-    GenerationProgress, GenerationResult, KvCache, MAX_BATCH_DECODE, MAX_CONTEXT_TOKENS,
-    PreparedPrompt, SamplingParams, StopMatcher, StreamDelta, ToolCallRecord, TruncateOutcome,
+    CacheToken, ChannelDecoder, CompiledGrammar, Error as Gemma4Error, Gemma4ChatModel,
+    GenerationOptions, GenerationProgress, GenerationResult, KvCache, MAX_BATCH_DECODE,
+    MAX_CONTEXT_TOKENS, PreparedPrompt, SamplingParams, StopMatcher, StreamDelta, ToolCallRecord,
+    TruncateOutcome,
 };
 use tokio::sync::mpsc;
 
@@ -662,8 +663,12 @@ impl Gemma4BatchActor {
     }
 
     fn return_kv(&mut self, kv: KvCache<tensa::DefaultBackend>) {
+        self.return_kv_with_dirty(kv, false);
+    }
+
+    fn return_kv_with_dirty(&mut self, kv: KvCache<tensa::DefaultBackend>, dirty: bool) {
         if self.kv_pool.len() < self.max_batch {
-            self.kv_pool.push((kv, false));
+            self.kv_pool.push((kv, dirty));
         }
     }
 
@@ -839,7 +844,114 @@ impl Gemma4BatchActor {
         }
     }
 
+    /// Executes a 1-step CPU/GPU overlapped solo (`B == 1`) decode round using the shared
+    /// [`crate::decode_overlap::run_solo_overlap_step`] state machine: submits GPU step `t + 1`
+    /// asynchronously while host detokenization, stop matching, and SSE streaming run for step
+    /// `t`, then unconditionally drains the GPU handle before committing or recycling the KV slot.
+    fn try_step_solo_overlap(&mut self) -> bool {
+        if self.active.len() != 1 {
+            return false;
+        }
+        let (tok, pos) = {
+            let slot = &self.active[0];
+            if slot.is_cancelled() {
+                return false;
+            }
+            let tok = slot.pending_tok;
+            if !slot.first_tok_emitted
+                && (is_eos(tok, &self.eos_ids)
+                    || slot.generated_tokens + 1 >= slot.req.options.max_tokens)
+            {
+                return false;
+            }
+            let pos = slot.kv.seq_len();
+            if pos + 1 >= self.max_ctx {
+                return false;
+            }
+            (tok, pos)
+        };
+
+        let Some(model) = self.model.as_ref().map(Arc::clone) else {
+            return false;
+        };
+        if let Err(err) = model
+            .backbone()
+            .ensure_decode_capacity(&mut self.active[0].kv, pos + 1)
+        {
+            let slot = self.active.remove(0);
+            let kv = slot.fail_and_send(Gemma4Error::Backbone(err), &self.metrics);
+            self.return_kv_with_dirty(kv, true);
+            return true;
+        }
+
+        let sampling = self.active[0].next_sampling();
+        let eos_ids = &self.eos_ids;
+        let max_ctx = self.max_ctx;
+        let outcome = {
+            let slot = &mut self.active[0];
+            crate::decode_overlap::run_solo_overlap_step(
+                slot,
+                |s| {
+                    model
+                        .backbone()
+                        .decode_step_async_from_id(&s.kv, pos, tok, 0, sampling)
+                        .map_err(Gemma4Error::Backbone)
+                },
+                |s| {
+                    if std::mem::take(&mut s.first_tok_emitted) {
+                        if s.is_cancelled() {
+                            crate::decode_overlap::OverlapHostDecision::Finish((
+                                "cancelled".to_owned(),
+                                None,
+                            ))
+                        } else {
+                            crate::decode_overlap::OverlapHostDecision::Continue
+                        }
+                    } else {
+                        match s.consume_token(&model, tok, eos_ids, max_ctx) {
+                            Ok(Some(done)) => {
+                                crate::decode_overlap::OverlapHostDecision::Finish(done)
+                            }
+                            Err(err) => crate::decode_overlap::OverlapHostDecision::Fail(err),
+                            Ok(None) => crate::decode_overlap::OverlapHostDecision::Continue,
+                        }
+                    }
+                },
+                |_s, pending| {
+                    model
+                        .backbone()
+                        .finish_decode_async_slot(pending, 0)
+                        .map_err(Gemma4Error::Backbone)
+                },
+            )
+        };
+
+        match outcome {
+            crate::decode_overlap::OverlapStepOutcome::NextToken(next_tok) => {
+                let slot = &mut self.active[0];
+                slot.kv.commit_single_token(CacheToken::Text(tok));
+                slot.pending_tok = next_tok;
+            }
+            crate::decode_overlap::OverlapStepOutcome::Finished((reason, matched)) => {
+                let slot = self.active.remove(0);
+                let kv = slot.finish_and_send(&model, reason, matched, &self.metrics);
+                // Speculative GPU write at `pos` may have overwritten a sliding-window ring row;
+                // mark dirty so the next request clears the cache cleanly (zero ghost state).
+                self.return_kv_with_dirty(kv, true);
+            }
+            crate::decode_overlap::OverlapStepOutcome::Failed(err) => {
+                let slot = self.active.remove(0);
+                let kv = slot.fail_and_send(err, &self.metrics);
+                self.return_kv_with_dirty(kv, true);
+            }
+        }
+        true
+    }
+
     fn step_decode_round(&mut self) {
+        if self.active.len() == 1 && self.try_step_solo_overlap() {
+            return;
+        }
         let Some(model) = self.model.as_ref().map(Arc::clone) else {
             return;
         };

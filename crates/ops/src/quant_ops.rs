@@ -516,6 +516,91 @@ pub fn repack_affine_marlin_2d(
     })
 }
 
+/// Repacks 3D stacked row-major MLX affine Q4/Q8 expert weights (`[num_experts, out_dim, in_dim]`)
+/// into contiguous per-expert Marlin tile layout by reusing [`repack_affine_marlin_2d`] for each
+/// expert slice.
+///
+/// Requires `out_dim % 16 == 0` and `in_dim % 64 == 0` so every expert occupies identical unpadded
+/// tile strides `[E, out_dim/16, in_dim/64, ...]`.
+///
+/// # Errors
+///
+/// Returns [`BackendError::InvalidArgs`] on unsupported `bits`/`group_size`, non-multiple
+/// dimensions, or undersized slices.
+#[allow(clippy::too_many_arguments)]
+pub fn repack_affine_marlin_3d(
+    w_q: &[u8],
+    scales_bf16_bytes: &[u8],
+    biases_bf16_bytes: &[u8],
+    num_experts: usize,
+    out_dim: usize,
+    in_dim: usize,
+    bits: u32,
+    group_size: u32,
+) -> Result<RepackedMarlinAffine> {
+    const K: &str = "repack_affine_marlin_3d";
+    if num_experts == 0
+        || out_dim == 0
+        || in_dim == 0
+        || !out_dim.is_multiple_of(16)
+        || !in_dim.is_multiple_of(64)
+        || !matches!(bits, 4 | 8)
+        || !matches!(group_size, 32 | 64 | 128)
+        || !in_dim.is_multiple_of(group_size as usize)
+    {
+        return Err(BackendError::InvalidArgs {
+            kernel: K,
+            reason: format!(
+                "invalid 3D Marlin repack dims: E={num_experts}, out={out_dim}, in={in_dim}, \
+                 bits={bits}, group_size={group_size}"
+            ),
+        });
+    }
+    let gs = group_size as usize;
+    let w_expert_bytes = out_dim * in_dim * (bits as usize) / 8;
+    let sb_expert_elems = out_dim * (in_dim / gs);
+    let sb_expert_bytes = sb_expert_elems * 2;
+    if w_q.len() < num_experts * w_expert_bytes
+        || scales_bf16_bytes.len() < num_experts * sb_expert_bytes
+        || biases_bf16_bytes.len() < num_experts * sb_expert_bytes
+    {
+        return Err(BackendError::InvalidArgs {
+            kernel: K,
+            reason: "3D input quant slices smaller than declared expert dimensions".to_owned(),
+        });
+    }
+
+    let num_tiles_per_exp = (out_dim / 16) * (in_dim / 64);
+    let w_per_exp = num_tiles_per_exp * 32 * 16 * if bits == 8 { 2 } else { 1 };
+    let sb_per_exp = num_tiles_per_exp * 8 * 16;
+    let mut w_all = Vec::with_capacity(num_experts * w_per_exp);
+    let mut sb_all = Vec::with_capacity(num_experts * sb_per_exp);
+    let mut s_u16 = vec![0u16; sb_expert_elems];
+    let mut z_u16 = vec![0u16; sb_expert_elems];
+
+    for ei in 0..num_experts {
+        let w_sl = &w_q[ei * w_expert_bytes..(ei + 1) * w_expert_bytes];
+        let s_sl = &scales_bf16_bytes[ei * sb_expert_bytes..(ei + 1) * sb_expert_bytes];
+        let z_sl = &biases_bf16_bytes[ei * sb_expert_bytes..(ei + 1) * sb_expert_bytes];
+        for (dst, &c) in s_u16.iter_mut().zip(s_sl.as_chunks::<2>().0) {
+            *dst = u16::from_le_bytes(c);
+        }
+        for (dst, &c) in z_u16.iter_mut().zip(z_sl.as_chunks::<2>().0) {
+            *dst = u16::from_le_bytes(c);
+        }
+        let rep = repack_affine_marlin_2d(w_sl, &s_u16, &z_u16, out_dim, in_dim, bits, group_size)?;
+        w_all.extend_from_slice(&rep.w_marlin);
+        sb_all.extend_from_slice(&rep.sb_marlin);
+    }
+
+    Ok(RepackedMarlinAffine {
+        w_marlin: w_all,
+        sb_marlin: sb_all,
+        n_pad: out_dim,
+        k_pad: in_dim,
+    })
+}
+
 /// Pure-Rust CPU reference matmul executing directly on [`RepackedMarlinAffine`] tile buffers
 /// (`out[m, out_dim] = x[m, in_dim] @ dequant(repacked)^T`).
 ///
@@ -693,6 +778,8 @@ pub struct SharedQuantOps<B: Backend> {
     marlin_q8_gemv_b1: Option<B::Kernel>,
     marlin_q4_m16_tc: Option<B::Kernel>,
     marlin_q8_m16_tc: Option<B::Kernel>,
+    marlin_q4_32x64_tc: Option<B::Kernel>,
+    marlin_q8_32x64_tc: Option<B::Kernel>,
     marlin_q4_64x128_tc: Option<B::Kernel>,
     marlin_q8_64x128_tc: Option<B::Kernel>,
     marlin_q4_metal: Option<B::Kernel>,
@@ -791,6 +878,12 @@ impl<B: Backend> SharedQuantOps<B> {
                 .flatten(),
             marlin_q8_m16_tc: is_cuda
                 .then(|| lib.kernel("marlin_affine_q8_m16_tc").ok())
+                .flatten(),
+            marlin_q4_32x64_tc: is_cuda
+                .then(|| lib.kernel("marlin_affine_q4_32x64_tc").ok())
+                .flatten(),
+            marlin_q8_32x64_tc: is_cuda
+                .then(|| lib.kernel("marlin_affine_q8_32x64_tc").ok())
                 .flatten(),
             marlin_q4_64x128_tc: is_cuda
                 .then(|| lib.kernel("marlin_affine_q4_64x128_tc").ok())
@@ -891,18 +984,18 @@ impl<B: Backend> SharedQuantOps<B> {
                 batch.set_buffer(2, w.sb_marlin)?;
                 batch.set_buffer(3, out)?;
                 batch.set_bytes(4, &p)?;
-                return batch.dispatch_threadgroups((num_nt, 1, 1), (256, 1, 1));
+                return batch.dispatch_threadgroups((num_nt, 1, 1), (128, 1, 1));
             }
-            if m <= 32 {
-                let kern = if is_q8 {
-                    self.marlin_q8_m16_tc.as_ref()
+            let ctas_64x128 = n_s.div_ceil(128).saturating_mul(m_s.div_ceil(64));
+            let ctas_32x64 = n_s.div_ceil(64).saturating_mul(m_s.div_ceil(32));
+            if m >= 48
+                && ctas_64x128 >= 96
+                && let Some(kern) = if is_q8 {
+                    self.marlin_q8_64x128_tc.as_ref()
                 } else {
-                    self.marlin_q4_m16_tc.as_ref()
+                    self.marlin_q4_64x128_tc.as_ref()
                 }
-                .ok_or_else(|| BackendError::InvalidArgs {
-                    kernel: KERNEL,
-                    reason: "Marlin Q4/Q8 m16 TC CUDA kernel unavailable".to_owned(),
-                })?;
+            {
                 batch.set_kernel(kern)?;
                 batch.set_buffer(0, x)?;
                 batch.set_buffer(1, w.w_marlin)?;
@@ -910,16 +1003,33 @@ impl<B: Backend> SharedQuantOps<B> {
                 batch.set_buffer(3, out)?;
                 batch.set_bytes(4, &p)?;
                 return batch
-                    .dispatch_threadgroups((n_s.div_ceil(32), m_s.div_ceil(16), 1), (128, 1, 1));
+                    .dispatch_threadgroups((n_s.div_ceil(128), m_s.div_ceil(64), 1), (256, 1, 1));
+            }
+            if m >= 24
+                && ctas_32x64 >= 80
+                && let Some(kern) = if is_q8 {
+                    self.marlin_q8_32x64_tc.as_ref()
+                } else {
+                    self.marlin_q4_32x64_tc.as_ref()
+                }
+            {
+                batch.set_kernel(kern)?;
+                batch.set_buffer(0, x)?;
+                batch.set_buffer(1, w.w_marlin)?;
+                batch.set_buffer(2, w.sb_marlin)?;
+                batch.set_buffer(3, out)?;
+                batch.set_bytes(4, &p)?;
+                return batch
+                    .dispatch_threadgroups((n_s.div_ceil(64), m_s.div_ceil(32), 1), (128, 1, 1));
             }
             let kern = if is_q8 {
-                self.marlin_q8_64x128_tc.as_ref()
+                self.marlin_q8_m16_tc.as_ref()
             } else {
-                self.marlin_q4_64x128_tc.as_ref()
+                self.marlin_q4_m16_tc.as_ref()
             }
             .ok_or_else(|| BackendError::InvalidArgs {
                 kernel: KERNEL,
-                reason: "Marlin Q4/Q8 64x128 TC CUDA kernel unavailable".to_owned(),
+                reason: "Marlin Q4/Q8 m16 TC CUDA kernel unavailable".to_owned(),
             })?;
             batch.set_kernel(kern)?;
             batch.set_buffer(0, x)?;
@@ -928,7 +1038,7 @@ impl<B: Backend> SharedQuantOps<B> {
             batch.set_buffer(3, out)?;
             batch.set_bytes(4, &p)?;
             return batch
-                .dispatch_threadgroups((n_s.div_ceil(128), m_s.div_ceil(64), 1), (128, 1, 1));
+                .dispatch_threadgroups((n_s.div_ceil(32), m_s.div_ceil(16), 1), (128, 1, 1));
         }
 
         let kern = if w.bits == 8 {

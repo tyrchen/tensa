@@ -543,6 +543,24 @@ impl MetalModelKvCache {
         Ok(())
     }
 
+    /// Current allocated token capacity across layers.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.layers.first().map_or(0, |l| l.capacity)
+    }
+
+    /// Explicitly sets logical sequence lengths across all layers (keeping host metadata
+    /// idempotent across CUDA Graph capture, replay, and fallback).
+    pub fn set_len(&mut self, new_len: usize) {
+        let changed = self.layers.first().is_some_and(|l| l.len != new_len);
+        for layer in &mut self.layers {
+            layer.len = new_len;
+        }
+        if changed {
+            self.devpos_ready = None;
+        }
+    }
+
     /// Resets logical sequence lengths to 0 without deallocating GPU buffers.
     pub fn reset(&mut self) {
         for layer in &mut self.layers {
@@ -1410,6 +1428,25 @@ impl MetalMiniCpmModel {
     #[must_use]
     pub const fn hidden_size(&self) -> usize {
         self.hidden_size
+    }
+
+    /// Precomputed RoPE table length (`usize::MAX` when RoPE is disabled); steps strictly within
+    /// this bound never allocate temporary RoPE buffers.
+    #[must_use]
+    pub fn rope_cached_len(&self) -> usize {
+        self.rope.as_ref().map_or(usize::MAX, |r| r.cached_len)
+    }
+
+    /// Returns `true` if any layer currently has LoRA weights attached.
+    #[must_use]
+    pub fn has_lora(&self) -> bool {
+        self.layers.iter().any(|l| {
+            l.self_attn.has_qkv_lora()
+                || l.self_attn.o_proj.lora.is_some()
+                || l.mlp.gate_lora.is_some()
+                || l.mlp.up_lora.is_some()
+                || l.mlp.down_proj.lora.is_some()
+        })
     }
 
     /// Creates a pre-allocated KV cache for this stack.
