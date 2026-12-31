@@ -8277,7 +8277,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-fish-realtime"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "approx",
  "base64 0.22.1",
@@ -8435,7 +8435,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-index-tts"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "approx",
  "base64 0.22.1",
@@ -8535,7 +8535,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-ltx"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "dirs",
  "half",
@@ -8575,7 +8575,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-metal-build"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "tempfile",
 ]
@@ -8764,7 +8764,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-qwen4-backend"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "anyhow",
  "half",
@@ -9060,7 +9060,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-wan"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "half",
  "safetensors",
