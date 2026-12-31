@@ -8013,7 +8013,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-autograd"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -8118,7 +8118,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-core"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "blake3",
  "half",
@@ -8175,7 +8175,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-cuda"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "anyhow",
  "cudarc",
@@ -8891,7 +8891,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-studio"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "axum",
  "dirs",
@@ -8913,7 +8913,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-tensor"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "anyhow",
  "half",
