@@ -351,7 +351,7 @@ impl MovieRollPipeline {
         let mut dense_transition_remaining = 0usize;
         let use_async_vae = self.async_vae
             && vram_plan.resident_blocks == self.dit.num_blocks()
-            && !vram_plan.stage_text_encoder_release;
+            && !vram_plan.low_memory_vae;
         let max_vae_chunk = self.config.vae_stream_decode_max_chunk_size.max(1);
         let elems_per_frame = tpf * lat_c;
 

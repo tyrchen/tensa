@@ -165,7 +165,7 @@ impl GpuLinear {
         };
         #[cfg(feature = "cuda")]
         if gpu.supports_cuda_fp8_tensor_cores()
-            && std::env::var_os("MOVIEROLL_DISABLE_FP8_DIT").is_none()
+            && std::env::var_os("MOVIEROLL_ENABLE_FP8_DIT").is_some()
             && out_features >= 16
             && in_features >= 16
             && out_features.is_multiple_of(16)
