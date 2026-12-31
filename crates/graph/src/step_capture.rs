@@ -919,7 +919,40 @@ impl<B: PrimBackend> StepRunner<B> {
                 if let Err(err) = self.driver.replay(handle) {
                     self.driver.destroy(handle);
                     drop(pinned);
-                    return Err(err.into());
+                    self.graph_stats.capture_failures =
+                        self.graph_stats.capture_failures.saturating_add(1);
+                    if self.graph_mode == CudaGraphMode::ForceOn {
+                        return Err(err.into());
+                    }
+                    if let Some(entry) = self.buckets.iter_mut().find(|e| e.key == bucket) {
+                        entry.blocked = true;
+                    }
+                    let loss_var = run_body(
+                        &mut forward_loss,
+                        &mut guarded_optim_step,
+                        dev_scaler,
+                        &self.device,
+                        self.amp_policy,
+                        self.max_grad_norm,
+                    )?;
+                    crate::amp::bump_autocast_epoch();
+                    self.graph_stats.eager_steps = self.graph_stats.eager_steps.saturating_add(1);
+                    let (loss, grad_norm, skipped_overflow) = if read_host_metrics {
+                        let l = loss_var.data().item_f32()?;
+                        let (gn, sk) = dev_scaler.read_stats_host()?;
+                        dev_scaler.update_scale_from_host(sk);
+                        (l, gn, sk)
+                    } else {
+                        (0.0, 0.0, false)
+                    };
+                    return Ok(StepTelemetry {
+                        loss,
+                        grad_norm,
+                        skipped_overflow,
+                        peak_live_bytes: self.device.allocator_stats().peak_live_bytes,
+                        loss_scale: dev_scaler.scale(),
+                        graph_replayed: false,
+                    });
                 }
                 let static_loss = loss_var.data().clone();
                 if let Some(idx) = self.buckets.iter().position(|e| e.key == bucket) {

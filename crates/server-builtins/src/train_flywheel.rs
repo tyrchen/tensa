@@ -713,6 +713,8 @@ pub(crate) fn run_studio_full_or_distill_job(
                 cancelled = true;
                 break;
             }
+            let step_started = Instant::now();
+            let batch_tokens: usize = batch_docs.iter().map(CausalExample::seq_len).sum();
             trainer.zero_grad().map_err(|e| e.to_string())?;
             if is_qat {
                 // Activate Group-STE fake quantization before forward/backward so QAT gradients
@@ -806,6 +808,8 @@ pub(crate) fn run_studio_full_or_distill_job(
             let _ = trainer
                 .optim_step(lr)
                 .map_err(|e| format!("optim_step failed: {e}"))?;
+            let step_secs = step_started.elapsed().as_secs_f64().max(1e-6);
+            let tok_per_sec = (batch_tokens as f64) / step_secs;
             step += 1;
             if step == 1 {
                 initial_train_nll = nll;
@@ -817,6 +821,7 @@ pub(crate) fn run_studio_full_or_distill_job(
                 g.current_epoch = ep;
                 g.progress = progress;
                 g.train_nll = Some(nll);
+                g.tokens_per_sec = Some(tok_per_sec);
                 g.elapsed_secs = Some(started.elapsed().as_secs_f64());
             }
             let _ = events_tx.send(TrainJobEvent::Step {
@@ -828,7 +833,7 @@ pub(crate) fn run_studio_full_or_distill_job(
                 lr,
                 train_nll: nll,
                 grad_norm: 0.0,
-                tok_per_sec: 0.0,
+                tok_per_sec,
             });
         }
         if cancelled {

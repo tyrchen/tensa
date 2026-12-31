@@ -64,6 +64,14 @@ pub struct CausalFullConfig {
     pub log_z_target: f32,
     /// Weight on optional `log Z` anchor regularizer (`0.0` disables).
     pub log_z_weight: f32,
+    /// Enable whole-step CUDA Graph capture/replay on static-bucket CUDA runs (default `true`;
+    /// set `false` or pass `--no-cuda-graph` to force eager kernel submission).
+    #[serde(default = "default_cuda_graph_enabled")]
+    pub cuda_graph: bool,
+}
+
+const fn default_cuda_graph_enabled() -> bool {
+    true
 }
 
 impl Default for CausalFullConfig {
@@ -86,6 +94,7 @@ impl Default for CausalFullConfig {
             stochastic_rounding: false,
             log_z_target: 0.0,
             log_z_weight: 0.0,
+            cuda_graph: true,
         }
     }
 }
@@ -440,7 +449,7 @@ impl<B: Backend> FullTrainScratch<B> {
             logprob_host: dev.alloc_buffer(s * 4, Placement::Host)?,
             norm_partial: dev.alloc_buffer(max_norm_blocks.max(64) * 4, Placement::Host)?,
             opt_stats_dev: dev.alloc_zeroed_buffer(8, Placement::Device)?,
-            opt_ctrl_dev: dev.alloc_zeroed_buffer(16, Placement::Device)?,
+            opt_ctrl_dev: dev.alloc_zeroed_buffer(20, Placement::Device)?,
             opt_step_dev: dev.alloc_zeroed_buffer(4, Placement::Device)?,
             qat_dummy_mask: dev.alloc_zeroed_buffer(4, Placement::Device)?,
         })

@@ -785,7 +785,7 @@ impl<B: Backend> CausalFullTrainer<B> {
             scale: cfg.attn_scale(),
             accumulate_kv: 0,
         };
-        ops.sdpa_bwd_varlen_bf16(
+        ops.sdpa_bwd_varlen_with_lse_bf16(
             batch,
             bufs.q_rot.view(),
             bufs.k_rot.view(),

@@ -11,7 +11,14 @@
 //! - Strict Safetensors export & round-trip reload (`model.safetensors` + `reranker_config.json`).
 #![forbid(unsafe_code)]
 
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use safetensors::{Dtype as StDtype, SafeTensors, tensor::TensorView};
 use serde::{Deserialize, Serialize};
@@ -450,6 +457,7 @@ pub struct BidirectionalRerankerModel<B: PrimBackend + TrainBackend> {
     score_head_w: Parameter<B>,
     score_head_b: Parameter<B>,
     qat_ops: Option<Arc<SharedQatOps<B>>>,
+    qat_active: AtomicBool,
     rope_cos_f32: Tensor<B>,
     rope_sin_f32: Tensor<B>,
     rope_cos_bf16: Option<Tensor<B>>,
@@ -528,6 +536,7 @@ impl<B: PrimBackend + TrainBackend> BidirectionalRerankerModel<B> {
             score_head_w,
             score_head_b,
             qat_ops,
+            qat_active: AtomicBool::new(true),
             rope_cos_f32,
             rope_sin_f32,
             rope_cos_bf16,
@@ -541,8 +550,14 @@ impl<B: PrimBackend + TrainBackend> BidirectionalRerankerModel<B> {
         &self.cfg
     }
 
+    /// Toggles whether Group-STE QAT fake-quantization is active during forward/backward passes.
+    pub fn set_qat_active(&self, active: bool) {
+        self.qat_active.store(active, Ordering::Relaxed);
+    }
+
     fn apply_linear(&self, x: &Variable<B>, w: &Parameter<B>) -> Result<Variable<B>> {
-        let w_var = if let (Some(bits), Some(qat_ops)) = (self.cfg.qat_bits, self.qat_ops.as_ref())
+        let w_var = if self.qat_active.load(Ordering::Relaxed)
+            && let (Some(bits), Some(qat_ops)) = (self.cfg.qat_bits, self.qat_ops.as_ref())
         {
             FusedGroupQatSteFn::apply(
                 Arc::clone(qat_ops),
@@ -1014,6 +1029,24 @@ pub struct RerankerTrainConfig {
     pub teacher_temperature: f32,
     /// Residual weight for optional input `base_scores`.
     pub base_score_weight: f32,
+    /// Learning-rate multiplier applied to the fresh scalar `score_head.*` parameters (`>= 1.0`).
+    #[serde(default = "default_head_lr_mult")]
+    pub head_lr_mult: f32,
+    /// Fraction of total training steps (`0.0..=1.0`) to train in full BF16 before enabling
+    /// Group-STE QAT fake-quantization (`0.0` enables QAT from step 0).
+    #[serde(default)]
+    pub qat_start_frac: f32,
+    /// Fraction of total training steps (`0.0..=0.5`) used for linear LR warmup.
+    #[serde(default = "default_warmup_frac")]
+    pub warmup_frac: f32,
+}
+
+const fn default_head_lr_mult() -> f32 {
+    1.0
+}
+
+const fn default_warmup_frac() -> f32 {
+    0.05
 }
 
 impl Default for RerankerTrainConfig {
@@ -1028,6 +1061,9 @@ impl Default for RerankerTrainConfig {
             teacher_kl_weight: 0.0,
             teacher_temperature: 1.0,
             base_score_weight: 0.0,
+            head_lr_mult: default_head_lr_mult(),
+            qat_start_frac: 0.0,
+            warmup_frac: default_warmup_frac(),
         }
     }
 }
@@ -1180,27 +1216,52 @@ impl<B: PrimBackend + TrainBackend> RerankerTrainer<B> {
         let named = self.model.named_parameters();
         let mut decay_params = Vec::new();
         let mut no_decay_params = Vec::new();
+        let mut head_params = Vec::new();
         for (name, param) in &named {
-            if param.data().rank() >= 2 && !name.contains("norm") && !name.ends_with(".bias") {
+            if name.starts_with("score_head.") {
+                head_params.push(param.clone());
+            } else if param.data().rank() >= 2 && !name.contains("norm") && !name.ends_with(".bias")
+            {
                 decay_params.push(param.clone());
             } else {
                 no_decay_params.push(param.clone());
             }
         }
-        let g_decay = ParamGroup::new(decay_params, self.config.lr, self.config.weight_decay);
-        let g_nodecay = ParamGroup::new(no_decay_params, self.config.lr, 0.0);
+        let head_scale = if self.config.head_lr_mult.is_finite() && self.config.head_lr_mult > 0.0 {
+            self.config.head_lr_mult
+        } else {
+            1.0
+        };
+        let mut groups = vec![
+            ParamGroup::new(decay_params, self.config.lr, self.config.weight_decay),
+            ParamGroup::new(no_decay_params, self.config.lr, 0.0),
+        ];
+        if !head_params.is_empty() {
+            groups
+                .push(ParamGroup::new(head_params, self.config.lr, 0.0).with_lr_scale(head_scale));
+        }
 
         let all_params: Vec<Parameter<B>> = named.values().cloned().collect();
-        let mut opt = AdamW::new(vec![g_decay, g_nodecay]);
+        let mut opt = AdamW::new(groups);
         let epochs = self.config.epochs;
+        let steps_per_epoch = train_groups.len().div_ceil(self.config.batch_size).max(1);
+        let total_steps = (epochs * steps_per_epoch).max(1);
+        let warmup_steps =
+            ((total_steps as f32) * self.config.warmup_frac.clamp(0.0, 0.5)).round() as usize;
+        let qat_start_step =
+            ((total_steps as f32) * self.config.qat_start_frac.clamp(0.0, 1.0)).floor() as usize;
+        let mut global_step = 0_usize;
         let mut history = Vec::with_capacity(epochs);
+        let track_best = eval_groups.is_some_and(|ev| !ev.is_empty()) && epochs > 1;
+        let mut best_val_loss = f32::INFINITY;
+        type ParamSnapshot = BTreeMap<String, (Vec<usize>, Vec<f32>)>;
+        let mut best_snapshot: Option<ParamSnapshot> = None;
 
         for ep in 0..epochs {
-            let lr_now = cosine_epoch_lr(ep, epochs, self.config.lr);
-            opt.set_lr(lr_now);
             let mut ep_loss = 0.0_f64;
             let mut ep_hits = 0_usize;
             let mut ep_mrr = 0.0_f64;
+            let mut lr_now = self.config.lr;
 
             struct DetachedRerankerBatch<B: PrimBackend> {
                 scores: Tensor<B>,
@@ -1212,6 +1273,9 @@ impl<B: PrimBackend + TrainBackend> RerankerTrainer<B> {
             let mut detached_batches: Vec<DetachedRerankerBatch<B>> = Vec::new();
 
             for chunk in train_groups.chunks(self.config.batch_size) {
+                lr_now = step_cosine_lr(global_step, total_steps, warmup_steps, self.config.lr);
+                opt.set_lr(lr_now);
+                self.model.set_qat_active(global_step >= qat_start_step);
                 opt.zero_grad();
                 let refs: Vec<&TokenizedRerankerGroup> = chunk.iter().collect();
                 let scores = self
@@ -1231,6 +1295,7 @@ impl<B: PrimBackend + TrainBackend> RerankerTrainer<B> {
                 }
                 opt.step().map_err(map_opt)?;
                 bump_autocast_epoch();
+                global_step += 1;
 
                 let meta: Vec<(usize, usize)> = chunk
                     .iter()
@@ -1259,10 +1324,28 @@ impl<B: PrimBackend + TrainBackend> RerankerTrainer<B> {
                 }
             }
 
+            // Always evaluate with final deployment QAT setting enabled when configured.
+            self.model.set_qat_active(true);
             let val = match eval_groups {
                 Some(ev) if !ev.is_empty() => Some(self.evaluate(ev)?),
                 _ => None,
             };
+            if track_best
+                && let Some(v) = val
+                && v.mean_loss.is_finite()
+                && v.mean_loss < best_val_loss
+            {
+                best_val_loss = v.mean_loss;
+                let mut snap = BTreeMap::new();
+                for (name, param) in &named {
+                    let t = param.data();
+                    snap.insert(
+                        name.clone(),
+                        (t.dims().to_vec(), t.to_vec_f32().map_err(map_t)?),
+                    );
+                }
+                best_snapshot = Some(snap);
+            }
             let n = train_groups.len() as f64;
             let metrics = RerankerEpochMetrics {
                 epoch: ep + 1,
@@ -1278,6 +1361,18 @@ impl<B: PrimBackend + TrainBackend> RerankerTrainer<B> {
             on_epoch(&metrics);
             history.push(metrics);
         }
+
+        if let Some(snap) = best_snapshot {
+            for (name, param) in &named {
+                if let Some((shape, vals)) = snap.get(name) {
+                    let dev = param.data().device().clone();
+                    let restored =
+                        Tensor::from_slice_f32(&dev, vals, shape.clone()).map_err(map_t)?;
+                    param.set_data(restored);
+                }
+            }
+        }
+        self.model.set_qat_active(true);
 
         Ok(history)
     }
@@ -1415,12 +1510,18 @@ fn build_rope_cos_sin<B: PrimBackend>(
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn cosine_epoch_lr(epoch: usize, total_epochs: usize, peak_lr: f32) -> f32 {
-    if total_epochs <= 1 {
+fn step_cosine_lr(step: usize, total_steps: usize, warmup_steps: usize, peak_lr: f32) -> f32 {
+    if total_steps <= 1 {
         return peak_lr;
     }
-    let progress = (epoch as f32) / ((total_epochs - 1) as f32);
     let min_lr = peak_lr * 0.1;
+    if warmup_steps > 0 && step < warmup_steps {
+        let frac = ((step + 1) as f32) / (warmup_steps as f32);
+        return (peak_lr * frac).max(min_lr);
+    }
+    let decay_steps = total_steps.saturating_sub(warmup_steps).max(1);
+    let decay_pos = step.saturating_sub(warmup_steps).min(decay_steps);
+    let progress = (decay_pos as f32) / (decay_steps as f32);
     min_lr + 0.5 * (peak_lr - min_lr) * (1.0 + (std::f32::consts::PI * progress).cos())
 }
 
@@ -1522,6 +1623,9 @@ mod tests {
             teacher_kl_weight: 0.25,
             teacher_temperature: 1.5,
             base_score_weight: 0.1,
+            head_lr_mult: 3.0,
+            qat_start_frac: 0.5,
+            warmup_frac: 0.1,
         };
         let trainer = RerankerTrainer::new(model, train_cfg).expect("trainer");
         let history = trainer.fit(&groups, Some(&groups), |_| {}).expect("fit");
@@ -1707,6 +1811,9 @@ mod tests {
             teacher_kl_weight: 0.25,
             teacher_temperature: 1.5,
             base_score_weight: 0.1,
+            head_lr_mult: 5.0,
+            qat_start_frac: 0.5,
+            warmup_frac: 0.1,
         };
         let trainer = RerankerTrainer::new(model, train_cfg).expect("trainer");
         let history = trainer.fit(&groups, Some(&groups), |_| {}).expect("fit");

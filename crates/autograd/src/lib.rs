@@ -20,6 +20,7 @@ pub mod moe;
 pub mod norm_seq;
 pub mod pool_grid;
 pub mod qat;
+mod sdpa_bf16;
 pub mod seq_block;
 pub mod seq_loss;
 pub mod variable;
@@ -52,14 +53,17 @@ pub use families::{
     axial_rope_2d, clamp_act, gdn_chunked, hc_mix, mamba2_chunked_ssd, mamba2_conv1d_silu,
     mamba2_grouped_rmsnorm_gated, partial_rope, qsa_sparse_attn,
 };
-pub use fp8::{Fp8LinearConfig, Fp8LinearState, Fp8ScaleSnapshot, LinearFp8Fn, linear_fp8};
+pub use fp8::{
+    Fp8ExecutionPath, Fp8LinearConfig, Fp8LinearState, Fp8LinearStats, Fp8ScaleSnapshot,
+    LinearFp8Fn, linear_fp8,
+};
 pub use fused_blocks::{gelu_mlp_bias, mha_qkv_sdpa, swiglu_mlp};
 pub use linear_tdt::{FusedLinearTdtLossFn, linear_tdt_loss};
 pub use moe::{GroupedMoeOutput, MoeActivation, grouped_moe_ffn};
 pub use norm_seq::{
     MoeOutput, batch_norm, dora_linear, group_norm, gru_forward, layer_norm, lstm_forward,
-    moe_grouped_ffn, rms_norm, rope_1d, rope_2d, rope_3d, sdpa_general, selective_scan_ssm,
-    spectral_norm, stft_diff, swiglu, weight_norm,
+    moe_grouped_ffn, rms_norm, rope_1d, rope_2d, rope_3d, scaled_dot_product_attention,
+    sdpa_general, selective_scan_ssm, spectral_norm, stft_diff, swiglu, weight_norm,
 };
 pub use qat::{FusedGroupQatSteFn, fake_quantize_group_ste, fake_quantize_ste};
 pub use seq_block::{

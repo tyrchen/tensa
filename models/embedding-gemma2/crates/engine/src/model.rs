@@ -237,14 +237,22 @@ impl<B: Backend> EncoderScratch<B> {
         dev: &B,
         cfg: &EmbeddingGemma2Config,
         has_vision: bool,
-        seq_len: usize,
+        total_tokens: usize,
+        max_pos_len: usize,
     ) -> Result<()> {
-        if seq_len <= self.cap_seq {
-            self.rope.ensure_capacity(dev, &cfg.text_config, seq_len)?;
+        const MAX_PACKED_TOKENS: usize = 4096;
+        if total_tokens <= self.cap_seq {
+            self.rope
+                .ensure_capacity(dev, &cfg.text_config, max_pos_len)?;
             return Ok(());
         }
-        let next = seq_len.next_power_of_two().min(MAX_SEQ_LEN).max(seq_len);
+        let next = total_tokens
+            .next_power_of_two()
+            .min(MAX_PACKED_TOKENS)
+            .max(total_tokens);
         *self = Self::allocate(dev, cfg, has_vision, next)?;
+        self.rope
+            .ensure_capacity(dev, &cfg.text_config, max_pos_len)?;
         Ok(())
     }
 }
@@ -358,19 +366,42 @@ impl<B: Gemma4Backend> EmbeddingGemma2Model<B> {
         inputs: &[EmbedInput],
         opts: &EmbedOptions,
     ) -> Result<EmbedBatchOutput> {
+        const PACK_TOKEN_BUDGET: usize = 4096;
         if inputs.is_empty() {
             return Err(EmbeddingGemma2Error::InvalidInput(
                 "input batch must contain at least one item".to_owned(),
             ));
         }
         let target_dim = self.resolve_target_dim(opts.dimensions)?;
-        let mut embeddings = Vec::with_capacity(inputs.len());
+        let mut prepared = Vec::with_capacity(inputs.len());
         let mut prompt_tokens = 0_usize;
-
         for input in inputs {
-            let (vec, toks) = self.embed_one(input, opts, target_dim)?;
-            prompt_tokens = prompt_tokens.saturating_add(toks);
-            embeddings.push(vec);
+            let item = self.prepare_item(input, opts)?;
+            prompt_tokens = prompt_tokens.saturating_add(item.0.len());
+            prepared.push(item);
+        }
+
+        // Pack contiguous items up to `PACK_TOKEN_BUDGET` tokens into a single GPU command batch
+        // (`clade:RES-312`): shared GEMMs/norms/RoPE/GeGLU/PLE over `M = total_s` with per-item
+        // sliced bidirectional SDPA (bit-exact parity with `embed_one`, 5–10x higher GPU
+        // utilization).
+        let mut embeddings = Vec::with_capacity(inputs.len());
+        let mut idx = 0_usize;
+        while idx < prepared.len() {
+            let mut chunk_end = idx + 1;
+            let mut chunk_toks = prepared[idx].0.len();
+            while chunk_end < prepared.len() {
+                let next_len = prepared[chunk_end].0.len();
+                if chunk_toks + next_len > PACK_TOKEN_BUDGET {
+                    break;
+                }
+                chunk_toks += next_len;
+                chunk_end += 1;
+            }
+            let chunk_embs =
+                self.embed_packed_items(&prepared[idx..chunk_end], opts, target_dim)?;
+            embeddings.extend(chunk_embs);
+            idx = chunk_end;
         }
 
         Ok(EmbedBatchOutput {
@@ -521,14 +552,21 @@ impl<B: Gemma4Backend> EmbeddingGemma2Model<B> {
         clippy::cast_precision_loss,
         clippy::too_many_lines
     )]
-    fn embed_one(
+    fn embed_packed_items(
         &self,
-        input: &EmbedInput,
+        items: &[(Vec<u32>, Vec<PreparedImage>)],
         opts: &EmbedOptions,
         target_dim: usize,
-    ) -> Result<(Vec<f32>, usize)> {
-        let (token_ids, images) = self.prepare_item(input, opts)?;
-        let seq_len = token_ids.len();
+    ) -> Result<Vec<Vec<f32>>> {
+        let mut total_s = 0_usize;
+        let mut max_pos_len = 0_usize;
+        let mut segs: Vec<(usize, usize)> = Vec::with_capacity(items.len());
+        for (ids, _) in items {
+            let len = ids.len();
+            segs.push((total_s, len));
+            total_s += len;
+            max_pos_len = max_pos_len.max(len);
+        }
         let tc = &self.config.text_config;
         let d = tc.hidden_size;
         let emb_dim = tc.embedding_dim;
@@ -543,36 +581,48 @@ impl<B: Gemma4Backend> EmbeddingGemma2Model<B> {
             self.dev.as_ref(),
             &self.config,
             self.weights.vision.is_some(),
-            seq_len,
+            total_s,
+            max_pos_len,
         )?;
 
-        // Upload token_ids and sequential position_ids [0..seq_len).
-        scratch.token_ids.write_slice(&token_ids)?;
-        let pos_ids: Vec<u32> = (0..seq_len as u32).collect();
-        scratch.pos_ids.write_slice(&pos_ids)?;
+        // Upload packed token_ids and per-segment position_ids (`0..len_i` per item).
+        let mut packed_ids = Vec::with_capacity(total_s);
+        let mut packed_pos = Vec::with_capacity(total_s);
+        for (ids, _) in items {
+            packed_ids.extend_from_slice(ids);
+            packed_pos.extend(0..ids.len() as u32);
+        }
+        scratch.token_ids.write_slice(&packed_ids)?;
+        scratch.pos_ids.write_slice(&packed_pos)?;
 
         // Prepare per-image patch upload buffers before starting the GPU command batch.
-        let mut patch_bufs = Vec::with_capacity(images.len());
-        if !images.is_empty() {
-            let vcfg = self
-                .config
-                .vision_config
-                .as_ref()
-                .ok_or(EmbeddingGemma2Error::VisionDisabled)?;
-            for img in &images {
-                let patches = img.patch_w * img.patch_h;
-                if let Some(ref mut vs) = scratch.vision_scratch {
-                    vs.ensure_capacity(self.dev.as_ref(), vcfg, patches)?;
+        let mut image_uploads: Vec<(usize, &PreparedImage, B::Buffer)> = Vec::new();
+        for ((_, images), &(seg_off, _)) in items.iter().zip(&segs) {
+            if !images.is_empty() {
+                let vcfg = self
+                    .config
+                    .vision_config
+                    .as_ref()
+                    .ok_or(EmbeddingGemma2Error::VisionDisabled)?;
+                for img in images {
+                    let patches = img.patch_w * img.patch_h;
+                    if let Some(ref mut vs) = scratch.vision_scratch {
+                        vs.ensure_capacity(self.dev.as_ref(), vcfg, patches)?;
+                    }
+                    let mut raw = Vec::with_capacity(img.patches_bf16.len() * 2);
+                    for &v in &img.patches_bf16 {
+                        raw.extend_from_slice(&v.to_le_bytes());
+                    }
+                    image_uploads.push((
+                        seg_off + img.span_start,
+                        img,
+                        self.dev.device_buffer_from_slice(&raw)?,
+                    ));
                 }
-                let mut raw = Vec::with_capacity(img.patches_bf16.len() * 2);
-                for &v in &img.patches_bf16 {
-                    raw.extend_from_slice(&v.to_le_bytes());
-                }
-                patch_bufs.push(self.dev.device_buffer_from_slice(&raw)?);
             }
         }
 
-        let s_u32 = seq_len as u32;
+        let s_u32 = total_s as u32;
         let d_u32 = d as u32;
         let inter_u32 = tc.intermediate_size as u32;
         let n_heads_u32 = tc.num_attention_heads as u32;
@@ -602,7 +652,7 @@ impl<B: Gemma4Backend> EmbeddingGemma2Model<B> {
             scratch.vision_scratch.as_ref(),
             scratch.vision_embeds.as_ref(),
         ) {
-            for (img, patch_buf) in images.iter().zip(patch_bufs.iter()) {
+            for (dst_row, img, patch_buf) in &image_uploads {
                 vt.encode_image(
                     &self.kernels,
                     &mut batch,
@@ -619,7 +669,7 @@ impl<B: Gemma4Backend> EmbeddingGemma2Model<B> {
                     scratch.hidden.view(),
                     img.num_soft_tokens as u32,
                     d_u32,
-                    img.span_start as u32,
+                    *dst_row as u32,
                 )?;
                 batch.barrier()?;
             }
@@ -657,7 +707,8 @@ impl<B: Gemma4Backend> EmbeddingGemma2Model<B> {
             let hd = layer.head_dim;
             let kvh = layer.kv_heads;
             let q_dim = tc.num_attention_heads * hd;
-            let qkv_out_dim = q_dim + 2 * kvh * hd;
+            let kv_dim = kvh * hd;
+            let qkv_out_dim = q_dim + 2 * kv_dim;
             let (cos_buf, sin_buf, sliding_window) = match layer.layer_type {
                 LayerAttentionType::SlidingAttention => {
                     debug_assert_eq!(hd, scratch.rope.sl_head_dim);
@@ -724,23 +775,30 @@ impl<B: Gemma4Backend> EmbeddingGemma2Model<B> {
             )?;
             batch.barrier()?;
 
-            self.kernels.bidir_window_sdpa(
-                &mut batch,
-                scratch.q.view(),
-                scratch.k.view(),
-                scratch.v.view(),
-                scratch.attn_out.view(),
-                BidirWindowSdpaParams {
-                    q_len: s_u32,
-                    kv_len: s_u32,
-                    n_heads: n_heads_u32,
-                    kv_heads: kvh as u32,
-                    head_dim: hd as u32,
-                    sliding_window,
-                    scale: 1.0,
-                    _pad: 0,
-                },
-            )?;
+            // Block-diagonal bidirectional attention per packed item (zero cross-item leakage!).
+            for &(seg_off, seg_len) in &segs {
+                let q_off = seg_off * q_dim * 2;
+                let q_bytes = seg_len * q_dim * 2;
+                let kv_off = seg_off * kv_dim * 2;
+                let kv_bytes = seg_len * kv_dim * 2;
+                self.kernels.bidir_window_sdpa(
+                    &mut batch,
+                    scratch.q.slice(q_off, q_bytes)?,
+                    scratch.k.slice(kv_off, kv_bytes)?,
+                    scratch.v.slice(kv_off, kv_bytes)?,
+                    scratch.attn_out.slice(q_off, q_bytes)?,
+                    BidirWindowSdpaParams {
+                        q_len: seg_len as u32,
+                        kv_len: seg_len as u32,
+                        n_heads: n_heads_u32,
+                        kv_heads: kvh as u32,
+                        head_dim: hd as u32,
+                        sliding_window,
+                        scale: 1.0,
+                        _pad: 0,
+                    },
+                )?;
+            }
             batch.barrier()?;
 
             self.kernels.linear_bf16(
@@ -815,7 +873,7 @@ impl<B: Gemma4Backend> EmbeddingGemma2Model<B> {
 
             // 4c. PLE gating sub-block + layer_scalar
             if ple_dim > 0 {
-                let ple_layer_bytes = seq_len * ple_dim * 2;
+                let ple_layer_bytes = total_s * ple_dim * 2;
                 let ple_layer_off = l * ple_layer_bytes;
                 let ple_slice = scratch
                     .ple_layer_major
@@ -837,7 +895,7 @@ impl<B: Gemma4Backend> EmbeddingGemma2Model<B> {
                     scratch.ple_gate.view(),
                     ple_slice,
                     scratch.ple_mid.view(),
-                    (seq_len * ple_dim) as u32,
+                    (total_s * ple_dim) as u32,
                 )?;
                 batch.barrier()?;
 
@@ -867,7 +925,7 @@ impl<B: Gemma4Backend> EmbeddingGemma2Model<B> {
                 self.kernels.scale_inplace(
                     &mut batch,
                     scratch.hidden.view(),
-                    (seq_len * d) as u32,
+                    (total_s * d) as u32,
                     layer.layer_scalar,
                 )?;
                 batch.barrier()?;
@@ -897,12 +955,23 @@ impl<B: Gemma4Backend> EmbeddingGemma2Model<B> {
         )?;
         batch.commit_and_wait()?;
 
-        // 6. Mean pooling over all valid tokens -> MRL truncation -> optional L2 normalization.
-        let raw_bytes = &scratch.embed_out_host.as_bytes()?[..seq_len * emb_dim * 2];
-        let pooled =
-            mean_pool_truncate_normalize(raw_bytes, seq_len, emb_dim, target_dim, opts.normalize);
+        // 6. Mean pooling over each item's valid token span -> MRL truncation -> L2 normalization.
+        let all_bytes = scratch.embed_out_host.as_bytes()?;
+        let row_bytes = emb_dim * 2;
+        let mut out = Vec::with_capacity(segs.len());
+        for &(seg_off, seg_len) in &segs {
+            let start = seg_off * row_bytes;
+            let end = (seg_off + seg_len) * row_bytes;
+            out.push(mean_pool_truncate_normalize(
+                &all_bytes[start..end],
+                seg_len,
+                emb_dim,
+                target_dim,
+                opts.normalize,
+            ));
+        }
 
-        Ok((pooled, seq_len))
+        Ok(out)
     }
 }
 

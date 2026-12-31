@@ -10,7 +10,10 @@ use tensa_core::{
     Backend, BackendError, CommandList, DeviceBuffer, DeviceView, KernelEncoder, KernelLibrary,
     Placement, QuantView, Result as CoreResult,
 };
-use tensa_ops::{SharedQuantOps, SharedTrainOps};
+use tensa_ops::{
+    ArgmaxRowsParams, SharedPagedInferOps, SharedQuantOps, SharedTrainOps,
+    recommended_argmax_blocks,
+};
 
 use crate::{
     params::{
@@ -179,6 +182,7 @@ pub struct Gemma4Kernels<B: Backend> {
     gemma_hist_max: B::Kernel,
     gemma_hist_count: B::Kernel,
     gemma_hist_sample: B::Kernel,
+    paged_ops: Option<SharedPagedInferOps<B>>,
     // Gemma 4 Vision Tower kernels
     vision_patch_pos_add_bf16: B::Kernel,
     vision_qkv_clamp_norm_rope_split_bf16: B::Kernel,
@@ -312,6 +316,7 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
             gemma_hist_max: lib.kernel("gemma_hist_max")?,
             gemma_hist_count: lib.kernel("gemma_hist_count")?,
             gemma_hist_sample: lib.kernel("gemma_hist_sample")?,
+            paged_ops: SharedPagedInferOps::from_library(&ops).ok(),
             vision_patch_pos_add_bf16: lib.kernel("vision_patch_pos_add_bf16")?,
             vision_qkv_clamp_norm_rope_split_bf16: lib
                 .kernel("vision_qkv_clamp_norm_rope_split_bf16")?,
@@ -2268,6 +2273,48 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         batch.set_buffer(1, hist)?;
         batch.set_bytes(2, &params)?;
         batch.dispatch_threads(((params.vocab as usize).div_ceil(4), 1, 1), (256, 1, 1))
+    }
+
+    /// Returns `true` when batched 2-stage parallel GPU row argmax is available from `tensa-ops`.
+    #[must_use]
+    pub const fn has_batched_argmax(&self) -> bool {
+        self.paged_ops.is_some()
+    }
+
+    /// Encodes 2-stage parallel GPU greedy argmax over `[rows, vocab]` BF16 logits into
+    /// `out_tokens[rows]` (`u32`), reusing caller-provided scratch (`partial_vals`, `partial_idxs`)
+    /// with zero extra VRAM allocation (`clade:RES-312`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn argmax_rows_bf16(
+        &self,
+        batch: &mut B::Batch,
+        logits: B::View<'_>,
+        partial_vals: B::View<'_>,
+        partial_idxs: B::View<'_>,
+        out_tokens: B::View<'_>,
+        rows: u32,
+        vocab: u32,
+    ) -> CoreResult<bool> {
+        let Some(ref paged) = self.paged_ops else {
+            return Ok(false);
+        };
+        let num_blocks = recommended_argmax_blocks(vocab as usize);
+        let params = ArgmaxRowsParams {
+            rows,
+            vocab_size: vocab,
+            num_blocks,
+            softcap: 0.0,
+        };
+        paged.argmax_rows_stage1_bf16(
+            batch,
+            logits,
+            B::reborrow(partial_vals),
+            B::reborrow(partial_idxs),
+            params,
+        )?;
+        batch.barrier()?;
+        paged.argmax_rows_stage2_f32(batch, partial_vals, partial_idxs, out_tokens, params)?;
+        Ok(true)
     }
 
     /// Encodes Wave 3 of GPU histogram sampling (`gemma_hist_sample`: select final token ID).

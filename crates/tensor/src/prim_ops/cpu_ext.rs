@@ -85,6 +85,23 @@ pub(crate) fn register_cpu_ext_kernels(lib: &mut CpuLibraryBuilder) {
         Ok(())
     });
 
+    lib.register("prim_cat_slice_u16", |args| {
+        let p = args.bytes_as::<ExtCatSliceParams>(2)?;
+        let outer = p.outer as usize;
+        let src_dim = p.src_dim as usize;
+        let dst_dim = p.dst_dim as usize;
+        let dst_off = p.dst_offset as usize;
+        let inner = p.inner as usize;
+        let src = args.buffer_slice::<u16>(0, outer * src_dim * inner)?;
+        let dst = args.buffer_mut_slice::<u16>(1, outer * dst_dim * inner)?;
+        for o in 0..outer {
+            let s0 = o * src_dim * inner;
+            let d0 = (o * dst_dim + dst_off) * inner;
+            dst[d0..d0 + src_dim * inner].copy_from_slice(&src[s0..s0 + src_dim * inner]);
+        }
+        Ok(())
+    });
+
     lib.register("prim_triangular_mask_f32", |args| {
         let p = args.bytes_as::<ExtTriMaskParams>(2)?;
         let (batches, rows, cols) = (p.batches as usize, p.rows as usize, p.cols as usize);

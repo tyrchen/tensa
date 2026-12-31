@@ -212,6 +212,7 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
             micro_batch: micro_batch_override.unwrap_or(smart_rec.micro_batch),
             pack_tokens: pack_tokens_override.unwrap_or(0),
             checkpointing: checkpointing.to_string(),
+            no_cuda_graph: args.no_cuda_graph,
             early_stop_patience: 2,
             eval_every_steps: args.eval_every_steps.unwrap_or(0),
             max_seq_len: args.max_seq_len.unwrap_or(smart_rec.max_seq_len),
@@ -295,9 +296,17 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
                 lr: smart_rec.lr,
                 weight_decay: 1e-2,
                 grad_clip: 1.0,
+                ce_weight: 1.0,
                 teacher_kl_coef: 0.0,
                 teacher_temperature: 1.0,
+                teacher: None,
+                teacher_quant: "q4".to_owned(),
+                teacher_cache: None,
+                teacher_base_blend: 0.0,
                 base_score_weight: 0.0,
+                head_lr_mult: 1.0,
+                qat_start_frac: 0.0,
+                warmup_frac: 0.05,
                 qat_bits: smart_rec.qat_bits,
                 qat_group_size: 64,
                 seed: args.seed,
@@ -532,6 +541,7 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
     job_cfg.targets = args.targets;
     job_cfg.neftune_alpha = args.neftune;
     job_cfg.checkpointing = checkpointing;
+    job_cfg.cuda_graph = !args.no_cuda_graph;
     if let Some(ev_steps) = args.eval_every_steps {
         job_cfg.eval_every_steps = ev_steps;
     }

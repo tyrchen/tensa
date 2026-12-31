@@ -11,8 +11,239 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use tensa_core::{Backend, DeviceKind};
 
-use crate::{error::Result, job::BeforeAfterSample};
+use crate::{config::CausalLmConfig, error::Result, job::BeforeAfterSample};
+
+/// Device peak hardware compute and memory-bandwidth envelope used to compute MFU % and HBM
+/// bandwidth utilization %.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareComputeEnvelope {
+    /// Peak dense BF16 Tensor Core / Matrix throughput in TFLOP/s.
+    pub peak_bf16_tflops: f64,
+    /// Peak device HBM / unified memory bandwidth in GB/s.
+    pub peak_hbm_gbps: f64,
+}
+
+impl HardwareComputeEnvelope {
+    /// Infers a realistic peak BF16 TFLOP/s and memory bandwidth envelope from `backend`'s
+    /// reported device capabilities (`DeviceKind`, compute capability, compute units, wide die).
+    #[must_use]
+    pub fn from_backend<B: Backend>(backend: &B) -> Self {
+        let caps = backend.caps();
+        let cus = caps.compute_units;
+        match caps.kind {
+            DeviceKind::Cuda => match caps.compute_capability {
+                Some((major, _)) if major >= 10 => {
+                    // Blackwell: B200/B100 (>= 140 SMs) vs RTX 5090 / RTX PRO 6000 / G4
+                    if cus >= 140 {
+                        Self {
+                            peak_bf16_tflops: 2250.0,
+                            peak_hbm_gbps: 8000.0,
+                        }
+                    } else if cus >= 100 {
+                        Self {
+                            peak_bf16_tflops: 500.0,
+                            peak_hbm_gbps: 1792.0,
+                        }
+                    } else {
+                        Self {
+                            peak_bf16_tflops: 360.0,
+                            peak_hbm_gbps: 1200.0,
+                        }
+                    }
+                }
+                Some((9, _)) => Self {
+                    // Hopper H100 / H200
+                    peak_bf16_tflops: 989.0,
+                    peak_hbm_gbps: 3350.0,
+                },
+                Some((8, 9)) => {
+                    // Ada Lovelace: RTX 4090 / L40S (>= 120 SMs) vs L4 (~58 SMs)
+                    if cus >= 120 {
+                        Self {
+                            peak_bf16_tflops: 330.0,
+                            peak_hbm_gbps: 1008.0,
+                        }
+                    } else {
+                        Self {
+                            peak_bf16_tflops: 121.0,
+                            peak_hbm_gbps: 300.0,
+                        }
+                    }
+                }
+                Some((8, 0)) => Self {
+                    // Ampere A100
+                    peak_bf16_tflops: 312.0,
+                    peak_hbm_gbps: 2039.0,
+                },
+                Some((7, 5)) => Self {
+                    // Turing T4
+                    peak_bf16_tflops: 65.0,
+                    peak_hbm_gbps: 300.0,
+                },
+                _ => {
+                    if caps.is_wide_gpu {
+                        Self {
+                            peak_bf16_tflops: 312.0,
+                            peak_hbm_gbps: 1555.0,
+                        }
+                    } else {
+                        Self {
+                            peak_bf16_tflops: 121.0,
+                            peak_hbm_gbps: 360.0,
+                        }
+                    }
+                }
+            },
+            DeviceKind::Metal => {
+                if cus >= 60 {
+                    Self {
+                        peak_bf16_tflops: 54.0,
+                        peak_hbm_gbps: 800.0,
+                    }
+                } else if caps.is_wide_gpu || cus >= 30 {
+                    Self {
+                        peak_bf16_tflops: 27.0,
+                        peak_hbm_gbps: 400.0,
+                    }
+                } else if cus >= 14 {
+                    Self {
+                        peak_bf16_tflops: 14.0,
+                        peak_hbm_gbps: 200.0,
+                    }
+                } else {
+                    Self {
+                        peak_bf16_tflops: 8.0,
+                        peak_hbm_gbps: 100.0,
+                    }
+                }
+            }
+            DeviceKind::Cpu => Self {
+                peak_bf16_tflops: 1.0,
+                peak_hbm_gbps: 80.0,
+            },
+        }
+    }
+}
+
+/// Real per-step efficiency telemetry derived from actual packed tokens, sequence lengths, model
+/// geometry, and measured wall-clock step duration.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepComputeTelemetry {
+    /// Real non-padding tokens processed in this step.
+    pub active_tokens: usize,
+    /// Total allocated token slots (including bin/bucket padding) processed in this step.
+    pub allocated_tokens: usize,
+    /// Fraction of non-padding tokens (`active_tokens / allocated_tokens`) in `[0.0, 1.0]`.
+    pub effective_token_ratio: f64,
+    /// Estimated achieved compute throughput in TFLOP/s.
+    pub achieved_tflops: f64,
+    /// Estimated Model FLOPs Utilization (MFU %) against the hardware BF16 peak.
+    pub estimated_mfu_pct: f64,
+    /// Estimated achieved memory bandwidth in GB/s.
+    pub achieved_hbm_gbps: f64,
+    /// Estimated HBM / unified memory bandwidth utilization (%) against peak.
+    pub estimated_hbm_bw_pct: f64,
+}
+
+/// Computes exact per-step packing efficiency (`effective_token_ratio`), estimated MFU %, and
+/// estimated HBM bandwidth utilization % for a dense Causal LM training step.
+///
+/// Accounts for:
+/// - Exact non-embedding transformer projection FLOPs (`6 * N * T` for Full-FT, `4 * N_base * T + 6
+///   * N_lora * T` for LoRA where base weights skip dW GEMMs) plus exact varlen attention quadratic
+///   FLOPs `12 * L * H * D_h * sum(s_i^2)` (with optional activation-checkpointing recomputation
+///   overhead when `activation_checkpointing == true`).
+/// - HBM byte traffic covering weight reads (fwd + bwd + optional remat), activation traffic, and
+///   trainable-parameter optimizer update traffic.
+#[must_use]
+#[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
+pub fn estimate_step_compute_telemetry(
+    cfg: &CausalLmConfig,
+    seg_lens: &[usize],
+    allocated_tokens: usize,
+    step_secs: f64,
+    envelope: HardwareComputeEnvelope,
+    is_lora: bool,
+    trainable_params: usize,
+    base_weight_bytes: usize,
+    activation_checkpointing: bool,
+) -> StepComputeTelemetry {
+    let active_tokens: usize = seg_lens.iter().sum();
+    let alloc = allocated_tokens.max(active_tokens);
+    let effective_token_ratio = if alloc == 0 {
+        0.0
+    } else {
+        ((active_tokens as f64) / (alloc as f64)).clamp(0.0, 1.0)
+    };
+    let secs = step_secs.max(1e-9);
+
+    let d = cfg.hidden_size as f64;
+    let q_dim = cfg.q_dim() as f64;
+    let kv_dim = cfg.kv_dim() as f64;
+    let inter = cfg.intermediate_size as f64;
+    let l = cfg.num_hidden_layers as f64;
+    let v = cfg.vocab_size as f64;
+
+    // Non-embedding dense projection parameter count per layer + lm_head.
+    let layer_proj_params = d * q_dim + 2.0 * d * kv_dim + q_dim * d + 3.0 * d * inter;
+    let non_embed_params = l * layer_proj_params + v * d;
+
+    // Forward = 2*N*T, backward dX = 2*N*T, backward dW = 2*N*T (+ 2*N*T if rematerialized).
+    let base_flop_mult = match (is_lora, activation_checkpointing) {
+        (true, true) => 6.0,  // fwd + remat + dX (base skips dW)
+        (true, false) => 4.0, // fwd + dX
+        (false, true) => 8.0, // fwd + remat + dX + dW
+        (false, false) => 6.0,
+    };
+    let t = active_tokens as f64;
+    let proj_flops = base_flop_mult * non_embed_params * t
+        + if is_lora {
+            6.0 * (trainable_params as f64) * t
+        } else {
+            0.0
+        };
+    // Exact varlen causal attention FLOPs: ~2*s_i^2*H*D_h per pass (fwd + bwd ~3x, remat ~4x).
+    let sum_sq: f64 = seg_lens.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    let attn_mult = if activation_checkpointing { 8.0 } else { 6.0 };
+    let attn_flops =
+        attn_mult * l * (cfg.num_attention_heads as f64) * (cfg.head_dim as f64) * sum_sq;
+    let total_flops = proj_flops + attn_flops;
+
+    let achieved_tflops = (total_flops / secs) / 1.0e12;
+    let estimated_mfu_pct = if envelope.peak_bf16_tflops > 0.0 {
+        ((achieved_tflops / envelope.peak_bf16_tflops) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+
+    // HBM traffic: weight reads (fwd + bwd + optional remat), activation R/W (~16*L*D*T*2 B),
+    // and optimizer state update (~16 B/param for FP32 AdamW read+write).
+    let weight_passes = if activation_checkpointing { 3.0 } else { 2.0 };
+    let weight_bytes = weight_passes * (base_weight_bytes as f64);
+    let act_bytes = 32.0 * l * d * (alloc as f64);
+    let optim_bytes = 16.0 * (trainable_params as f64);
+    let total_bytes = weight_bytes + act_bytes + optim_bytes;
+    let achieved_hbm_gbps = (total_bytes / secs) / 1.0e9;
+    let estimated_hbm_bw_pct = if envelope.peak_hbm_gbps > 0.0 {
+        ((achieved_hbm_gbps / envelope.peak_hbm_gbps) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+
+    StepComputeTelemetry {
+        active_tokens,
+        allocated_tokens: alloc,
+        effective_token_ratio,
+        achieved_tflops,
+        estimated_mfu_pct,
+        achieved_hbm_gbps,
+        estimated_hbm_bw_pct,
+    }
+}
 
 /// One structured telemetry record appended to `<out_dir>/metrics.jsonl`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +284,21 @@ pub struct MetricRecord {
     /// Mean generated completion length in tokens (GRPO).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mean_gen_len: Option<f64>,
+    /// Effective non-padding token ratio (`active_tokens / allocated_tokens`, `[0.0, 1.0]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_token_ratio: Option<f64>,
+    /// Estimated Model FLOPs Utilization (`0.0..=100.0` %).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_mfu_pct: Option<f64>,
+    /// Estimated HBM / unified memory bandwidth utilization (`0.0..=100.0` %).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_hbm_bw_pct: Option<f64>,
+    /// Cumulative whole-step CUDA Graph captures as of this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_graph_captures: Option<u64>,
+    /// Cumulative whole-step CUDA Graph replays as of this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_graph_replays: Option<u64>,
     /// Any health warnings triggered on this step.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -79,6 +325,11 @@ impl MetricRecord {
             kl: None,
             entropy: None,
             mean_gen_len: None,
+            effective_token_ratio: None,
+            estimated_mfu_pct: None,
+            estimated_hbm_bw_pct: None,
+            cuda_graph_captures: None,
+            cuda_graph_replays: None,
             warnings: Vec::new(),
         }
     }

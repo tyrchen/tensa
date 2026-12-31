@@ -885,3 +885,99 @@ fn test_should_match_cpu_for_cuda_tc_sdpa_bshd_fwd_bwd_causal_and_gqa() -> Resul
     }
     Ok(())
 }
+
+#[test]
+fn test_native_bf16_f16_cat_pad_and_parallel_atomic_scatter_add_parity() -> Result<()> {
+    fn check_on<B: PrimBackend>(dev: &Device<B>, cpu: &Device<CpuContext>) -> Result<()> {
+        for dt in [DType::F32, DType::BF16, DType::F16] {
+            let a_vals: Vec<f32> = (0..24).map(|i| (i as f32 - 10.0) * 0.25).collect();
+            let b_vals: Vec<f32> = (0..36).map(|i| (i as f32 - 15.0) * 0.5).collect();
+            let a_d = Tensor::from_slice_f32(dev, &a_vals, [2, 3, 4])?.to_dtype(dt)?;
+            let b_d = Tensor::from_slice_f32(dev, &b_vals, [2, 3, 6])?.to_dtype(dt)?;
+            let cat_d = Tensor::cat(&[&a_d, &b_d], 2)?;
+            assert_eq!(cat_d.dtype(), dt);
+            assert_eq!(cat_d.dims(), &[2, 3, 10]);
+
+            let a_c = Tensor::from_slice_f32(cpu, &a_vals, [2, 3, 4])?.to_dtype(dt)?;
+            let b_c = Tensor::from_slice_f32(cpu, &b_vals, [2, 3, 6])?.to_dtype(dt)?;
+            let cat_c = Tensor::cat(&[&a_c, &b_c], 2)?;
+            assert_eq!(
+                cat_d.to_dtype(DType::F32)?.to_vec_f32()?,
+                cat_c.to_dtype(DType::F32)?.to_vec_f32()?,
+                "cat parity mismatch for {dt:?}"
+            );
+
+            let pad0_d = a_d.pad(&[(0, 0), (1, 2), (2, 1)], 0.0)?;
+            assert_eq!(pad0_d.dtype(), dt);
+            let pad0_c = a_c.pad(&[(0, 0), (1, 2), (2, 1)], 0.0)?;
+            assert_eq!(
+                pad0_d.to_dtype(DType::F32)?.to_vec_f32()?,
+                pad0_c.to_dtype(DType::F32)?.to_vec_f32()?,
+                "zero pad parity mismatch for {dt:?}"
+            );
+
+            let padv_d = a_d.pad(&[(0, 0), (0, 0), (1, 1)], -2.5)?;
+            assert_eq!(padv_d.dtype(), dt);
+            let padv_c = a_c.pad(&[(0, 0), (0, 0), (1, 1)], -2.5)?;
+            assert_eq!(
+                padv_d.to_dtype(DType::F32)?.to_vec_f32()?,
+                padv_c.to_dtype(DType::F32)?.to_vec_f32()?,
+                "const pad parity mismatch for {dt:?}"
+            );
+        }
+
+        // Narrow-lane deep scatter-add (`outer=1, inner=64, idx_len=512` with duplicate collisions)
+        // exercises `prim_scatter_add_atomic_f32` on Metal/CUDA and must match CPU within 1e-4.
+        let dst_dim = 32usize;
+        let idx_len = 512usize;
+        let inner = 64usize;
+        let idx_vals: Vec<i32> = (0..idx_len)
+            .map(|i| ((i * 7 + 3) % dst_dim) as i32)
+            .collect();
+        let src_vals: Vec<f32> = (0..idx_len * inner)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.5)
+            .collect();
+        let dst_c = Tensor::zeros(cpu, [dst_dim, inner], DType::F32)?;
+        let idx_c = Tensor::from_slice_i32(cpu, &idx_vals, [idx_len])?;
+        let src_c = Tensor::from_slice_f32(cpu, &src_vals, [idx_len, inner])?;
+        let ref_out = dst_c.index_add(0, &idx_c, &src_c)?.to_vec_f32()?;
+
+        let dst_d = Tensor::zeros(dev, [dst_dim, inner], DType::F32)?;
+        let idx_d = Tensor::from_slice_i32(dev, &idx_vals, [idx_len])?;
+        let src_d = Tensor::from_slice_f32(dev, &src_vals, [idx_len, inner])?;
+        let got_out = dst_d.index_add(0, &idx_d, &src_d)?.to_vec_f32()?;
+        let max_err = got_out
+            .iter()
+            .zip(ref_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_err < 1e-4,
+            "parallel atomic scatter_add parity mismatch: max_err={max_err}"
+        );
+
+        // U32 narrow + contiguous must succeed (regression for FusedLinearTdtLossFn).
+        let u32_t = Tensor::zeros(dev, [4, 8], DType::U32)?;
+        let u32_c = u32_t.narrow(0, 1, 2)?.contiguous()?;
+        assert_eq!(u32_c.dtype(), DType::U32);
+        assert_eq!(u32_c.dims(), &[2, 8]);
+        Ok(())
+    }
+
+    let cpu = Device::new(Arc::new(CpuContext::new()))?;
+    check_on(&cpu, &cpu)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let metal = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
+        check_on(&metal, &cpu)?;
+    }
+    #[cfg(feature = "cuda")]
+    {
+        if let Ok(ctx) = tensa_cuda::CudaContext::with_ordinal(0) {
+            let cuda = Device::new(Arc::new(ctx))?;
+            check_on(&cuda, &cpu)?;
+        }
+    }
+    Ok(())
+}

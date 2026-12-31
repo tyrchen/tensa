@@ -439,7 +439,10 @@ pub struct VideoCliOptions {
     pub prompt: String,
     pub quality: String,
     pub frames: usize,
-    pub fps: f32,
+    pub fps: Option<f32>,
+    pub events: Vec<String>,
+    pub stream_playback: bool,
+    pub context_noise: Option<f32>,
     pub seed: u64,
     pub no_audio: bool,
     pub image: Option<PathBuf>,
@@ -484,11 +487,22 @@ pub async fn run_video(opts: VideoCliOptions) -> Result<()> {
         "prompt": opts.prompt,
         "quality": opts.quality,
         "numFrames": opts.frames,
-        "frameRate": opts.fps,
         "seed": opts.seed,
         "enableAudio": !opts.no_audio,
     });
     if let Some(obj) = payload.as_object_mut() {
+        if let Some(fps) = opts.fps {
+            obj.insert("frameRate".to_owned(), serde_json::json!(fps));
+        }
+        if !opts.events.is_empty() {
+            obj.insert("events".to_owned(), serde_json::json!(opts.events));
+        }
+        if opts.stream_playback {
+            obj.insert("streamPlayback".to_owned(), serde_json::Value::Bool(true));
+        }
+        if let Some(cn) = opts.context_noise {
+            obj.insert("contextNoise".to_owned(), serde_json::json!(cn));
+        }
         if let Some(img) = image_b64 {
             obj.insert("image".to_owned(), serde_json::Value::String(img));
         }

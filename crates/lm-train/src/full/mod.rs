@@ -15,6 +15,7 @@ mod backward;
 mod block_quant;
 mod distill;
 mod export;
+mod full_step;
 mod multimodal;
 mod qat;
 mod state;
@@ -374,7 +375,10 @@ impl<B: Backend> CausalFullTrainer<B> {
         };
         let distill_scratch = DistillScratch::for_cce(dev, &cce_scratch)?;
 
-        let step_graphs = Some(StepGraphCache::new(Arc::clone(&model.dev)));
+        let step_graphs = Some(StepGraphCache::with_enabled(
+            Arc::clone(&model.dev),
+            config.cuda_graph,
+        ));
         Ok(Self {
             model,
             config,

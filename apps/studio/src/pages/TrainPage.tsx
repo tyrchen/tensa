@@ -17,7 +17,10 @@ import { formatBytes } from "../runtimeApi";
 import { QuickTrainWizard } from "../components/QuickTrainWizard";
 import { ArtifactRegistryPanel } from "../components/train/ArtifactRegistryPanel";
 import { CartridgeRouterWorkbench } from "../components/train/CartridgeRouterWorkbench";
+import { ClosedLoopFlywheelPanel } from "../components/train/ClosedLoopFlywheelPanel";
+import { EvalArenaPanel } from "../components/train/EvalArenaPanel";
 import { FlywheelPanel } from "../components/train/FlywheelPanel";
+import { HardwareTelemetryPanel } from "../components/train/HardwareTelemetryPanel";
 import { ScriptWorkbenchPanel } from "../components/train/ScriptWorkbenchPanel";
 import { SdkQuickstartPanel } from "../components/train/SdkQuickstartPanel";
 import { SessionPrimitivesPanel } from "../components/train/SessionPrimitivesPanel";
@@ -251,6 +254,8 @@ export function TrainPage({
     | "sweep"
     | "script"
     | "flywheel"
+    | "arena"
+    | "telemetry"
     | "workers"
     | "lab"
     | "sdk"
@@ -543,6 +548,8 @@ export function TrainPage({
                   ["sweep", "Sweep & Pareto"],
                   ["script", "Script Workbench"],
                   ["flywheel", "Data & Eval Flywheel"],
+                  ["arena", "Eval Diff & Arena"],
+                  ["telemetry", "Hardware Telemetry"],
                   [
                     "workers",
                     `Workers & Queue${onlineWorkersCount > 0 || queuedTasksCount > 0 ? ` (${onlineWorkersCount}/${queuedTasksCount})` : ""}`,
@@ -1375,14 +1382,23 @@ export function TrainPage({
         )}
 
         {viewMode === "flywheel" && (
-          <FlywheelPanel
-            onNotice={setNotice}
-            onError={setError}
-            onSelectDataset={(trainPath, evalPath) => {
-              setExternalDataset({ trainPath, evalPath, nonce: Date.now() });
-              setViewMode("wizard");
-            }}
-          />
+          <div className="w-full min-w-0 space-y-6">
+            <ClosedLoopFlywheelPanel onNotice={setNotice} onError={setError} />
+            <FlywheelPanel
+              onNotice={setNotice}
+              onError={setError}
+              onSelectDataset={(trainPath, evalPath) => {
+                setExternalDataset({ trainPath, evalPath, nonce: Date.now() });
+                setViewMode("wizard");
+              }}
+            />
+          </div>
+        )}
+
+        {viewMode === "arena" && <EvalArenaPanel onNotice={setNotice} onError={setError} />}
+
+        {viewMode === "telemetry" && (
+          <HardwareTelemetryPanel onNotice={setNotice} onError={setError} />
         )}
 
         {viewMode === "workers" && (

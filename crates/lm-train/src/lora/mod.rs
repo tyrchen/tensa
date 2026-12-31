@@ -5,6 +5,7 @@
 
 mod backward;
 mod export;
+mod full_step;
 mod state;
 
 use std::{
@@ -51,6 +52,7 @@ pub struct CausalLoraTrainer<B: Backend> {
     pub(super) optim_ops: Option<SharedOptimFusedOps<B>>,
     pub(super) step_graphs: Option<StepGraphCache<B>>,
     pub(super) step: u64,
+    pub(super) adapter_revision: u64,
 }
 
 impl<B: Backend> std::fmt::Debug for CausalLoraTrainer<B> {
@@ -144,7 +146,10 @@ impl<B: Backend> CausalLoraTrainer<B> {
             CceScratch::allocate(dev, config.cce_chunk_s, config.cce_chunk_v)?
         };
 
-        let step_graphs = Some(StepGraphCache::new(Arc::clone(&model.dev)));
+        let step_graphs = Some(StepGraphCache::with_enabled(
+            Arc::clone(&model.dev),
+            config.cuda_graph,
+        ));
         Ok(Self {
             model,
             config,
@@ -155,6 +160,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
             optim_ops: None,
             step_graphs,
             step: 0,
+            adapter_revision: 0,
         })
     }
 
@@ -243,6 +249,12 @@ impl<B: Backend> CausalLoraTrainer<B> {
             .map(LoraParam::memory_bytes)
             .sum();
         lora_b + self.scratch.memory_bytes() + self.cce_scratch.memory_bytes()
+    }
+
+    /// GPU memory occupied by the Apple CCE workspace in bytes.
+    #[must_use]
+    pub fn cce_memory_bytes(&self) -> usize {
+        self.cce_scratch.memory_bytes()
     }
 
     /// Completed optimizer steps.
@@ -842,6 +854,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
             }
         }
         batch.commit_and_wait()?;
+        self.bump_adapter_revision();
 
         Ok(OptimStepStats {
             step: self.step,
@@ -1038,6 +1051,7 @@ impl<B: Backend + TrainBackend> CausalLoraTrainer<B> {
         }
         batch.commit_and_wait()?;
         self.step += 1;
+        self.bump_adapter_revision();
         Ok(self.step)
     }
 }

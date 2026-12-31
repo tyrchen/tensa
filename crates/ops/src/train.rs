@@ -619,8 +619,16 @@ pub struct SharedTrainOps<B: Backend> {
     sdpa_fwd_causal_varlen_fa2_d128_bf16: Option<B::Kernel>,
     sdpa_bwd_dq_varlen_bf16: B::Kernel,
     sdpa_bwd_dq_varlen_nax_bf16: Option<B::Kernel>,
+    sdpa_bwd_dq_varlen_fa2_d64_bf16: Option<B::Kernel>,
+    sdpa_bwd_dq_varlen_fa2_d128_bf16: Option<B::Kernel>,
+    sdpa_bwd_dq_varlen_fa2_d64_with_lse_bf16: Option<B::Kernel>,
+    sdpa_bwd_dq_varlen_fa2_d128_with_lse_bf16: Option<B::Kernel>,
     sdpa_bwd_dkv_varlen_bf16: B::Kernel,
     sdpa_bwd_dkv_varlen_nax_bf16: Option<B::Kernel>,
+    sdpa_bwd_dkv_varlen_fa2_d64_bf16: Option<B::Kernel>,
+    sdpa_bwd_dkv_varlen_fa2_d128_bf16: Option<B::Kernel>,
+    sdpa_bwd_dkv_varlen_fa2_d64_splith_bf16: Option<B::Kernel>,
+    sdpa_bwd_dkv_varlen_fa2_d128_splith_bf16: Option<B::Kernel>,
     sample_top_k_top_p_bf16: B::Kernel,
     bias_add_rows_bf16: B::Kernel,
     zero_u32: B::Kernel,
@@ -684,6 +692,7 @@ pub struct SharedTrainOps<B: Backend> {
     readout_ce_bwd_bf16: B::Kernel,
     adamw_step_f32: B::Kernel,
     adamw_step_q8_f32: B::Kernel,
+    multi_tensor_adamw_f32: Option<B::Kernel>,
     grad_norm_sq_f32: B::Kernel,
     bm64_min_m: usize,
     max_dynamic_smem_bytes: usize,
@@ -793,9 +802,49 @@ impl<B: Backend> SharedTrainOps<B> {
             sdpa_bwd_dq_varlen_nax_bf16: use_dense_nt_nax
                 .then(|| library.kernel("sdpa_bwd_dq_varlen_nax_bf16").ok())
                 .flatten(),
+            sdpa_bwd_dq_varlen_fa2_d64_bf16: use_dense_nt_nax
+                .then(|| library.kernel("sdpa_bwd_dq_varlen_fa2_d64_bf16").ok())
+                .flatten(),
+            sdpa_bwd_dq_varlen_fa2_d128_bf16: use_dense_nt_nax
+                .then(|| library.kernel("sdpa_bwd_dq_varlen_fa2_d128_bf16").ok())
+                .flatten(),
+            sdpa_bwd_dq_varlen_fa2_d64_with_lse_bf16: use_dense_nt_nax
+                .then(|| {
+                    library
+                        .kernel("sdpa_bwd_dq_varlen_fa2_d64_with_lse_bf16")
+                        .ok()
+                })
+                .flatten(),
+            sdpa_bwd_dq_varlen_fa2_d128_with_lse_bf16: use_dense_nt_nax
+                .then(|| {
+                    library
+                        .kernel("sdpa_bwd_dq_varlen_fa2_d128_with_lse_bf16")
+                        .ok()
+                })
+                .flatten(),
             sdpa_bwd_dkv_varlen_bf16: library.kernel("sdpa_bwd_dkv_varlen_bf16")?,
             sdpa_bwd_dkv_varlen_nax_bf16: use_dense_nt_nax
                 .then(|| library.kernel("sdpa_bwd_dkv_varlen_nax_bf16").ok())
+                .flatten(),
+            sdpa_bwd_dkv_varlen_fa2_d64_bf16: use_dense_nt_nax
+                .then(|| library.kernel("sdpa_bwd_dkv_varlen_fa2_d64_bf16").ok())
+                .flatten(),
+            sdpa_bwd_dkv_varlen_fa2_d128_bf16: use_dense_nt_nax
+                .then(|| library.kernel("sdpa_bwd_dkv_varlen_fa2_d128_bf16").ok())
+                .flatten(),
+            sdpa_bwd_dkv_varlen_fa2_d64_splith_bf16: use_dense_nt_nax
+                .then(|| {
+                    library
+                        .kernel("sdpa_bwd_dkv_varlen_fa2_d64_splith_bf16")
+                        .ok()
+                })
+                .flatten(),
+            sdpa_bwd_dkv_varlen_fa2_d128_splith_bf16: use_dense_nt_nax
+                .then(|| {
+                    library
+                        .kernel("sdpa_bwd_dkv_varlen_fa2_d128_splith_bf16")
+                        .ok()
+                })
                 .flatten(),
             sample_top_k_top_p_bf16: library.kernel("sample_top_k_top_p_bf16")?,
             bias_add_rows_bf16: library.kernel("bias_add_rows_bf16")?,
@@ -920,6 +969,7 @@ impl<B: Backend> SharedTrainOps<B> {
             readout_ce_bwd_bf16: library.kernel("readout_ce_bwd_bf16")?,
             adamw_step_f32: library.kernel("adamw_step_f32")?,
             adamw_step_q8_f32: library.kernel("adamw_step_q8_f32")?,
+            multi_tensor_adamw_f32: library.kernel("multi_tensor_adamw_f32").ok(),
             grad_norm_sq_f32: library.kernel("grad_norm_sq_f32")?,
             bm64_min_m: crate::autotune::DEFAULT_BM64_MIN_M,
             max_dynamic_smem_bytes: 0,
@@ -2071,6 +2121,73 @@ impl<B: Backend> SharedTrainOps<B> {
         enc.set_buffer(6, param_bf16)?;
         enc.set_bytes(7, params)?;
         enc.dispatch_threadgroups((blocks, 1, 1), (256, 1, 1))
+    }
+
+    /// Returns `true` when the single-launch multi-tensor fused AdamW kernel is available on this
+    /// backend (Metal & CUDA; `false` on CPU).
+    #[must_use]
+    pub const fn has_multi_tensor_adamw(&self) -> bool {
+        self.multi_tensor_adamw_f32.is_some()
+    }
+
+    /// Encodes a single-launch multi-tensor fused AdamW update across an entire parameter group or
+    /// optimizer using a packed [`crate::MultiTensorAdamWEntry`] pointer table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if the kernel is unavailable or buffers are too small.
+    pub fn multi_tensor_adamw_step<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        entries_table: B::View<'_>,
+        ctrl: B::View<'_>,
+        resident_rw_views: &[B::View<'_>],
+        params: &crate::MultiTensorAdamWParams,
+    ) -> Result<()> {
+        if params.num_tensors == 0 || params.total_blocks == 0 {
+            return Ok(());
+        }
+        let Some(ref kernel) = self.multi_tensor_adamw_f32 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "multi_tensor_adamw_f32",
+                reason: "multi_tensor_adamw_f32 unavailable on this backend".to_owned(),
+            });
+        };
+        let need_table = (params.num_tensors as usize)
+            .checked_mul(std::mem::size_of::<crate::MultiTensorAdamWEntry>())
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "multi_tensor_adamw_f32",
+                reason: "entries_table byte length overflow".to_owned(),
+            })?;
+        if entries_table.len_bytes() < need_table {
+            return Err(BackendError::InvalidArgs {
+                kernel: "multi_tensor_adamw_f32",
+                reason: format!(
+                    "entries_table too small ({} < {need_table} bytes)",
+                    entries_table.len_bytes()
+                ),
+            });
+        }
+        if params.use_ctrl != 0 {
+            let min_ctrl = if params.use_ctrl == 2 { 16 } else { 8 };
+            if ctrl.len_bytes() < min_ctrl {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "multi_tensor_adamw_f32",
+                    reason: format!(
+                        "ctrl buffer too small ({} < {min_ctrl} bytes)",
+                        ctrl.len_bytes()
+                    ),
+                });
+            }
+        }
+        for v in resident_rw_views {
+            enc.use_buffer_rw(B::reborrow(*v))?;
+        }
+        enc.set_kernel(kernel)?;
+        enc.set_buffer(0, entries_table)?;
+        enc.set_buffer(1, ctrl)?;
+        enc.set_bytes(2, params)?;
+        enc.dispatch_threadgroups((params.total_blocks as usize, 1, 1), (256, 1, 1))
     }
 
     /// Encodes partial sum-of-squares reduction of `grad_f32` into `partial_sq[num_blocks]`.
@@ -3865,10 +3982,13 @@ impl<B: Backend> SharedTrainOps<B> {
             static NO_80K_FWD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let no_80k =
                 *NO_80K_FWD.get_or_init(|| std::env::var_os("TENSA_SDPA_FWD_NO_64K").is_some());
+            // Require >= 2x 80 KiB SMEM per SM (A100 164 KiB / H100 228 KiB) so the 80 KiB kernel
+            // keeps 2 CTAs/SM; 100 KiB SMEM GPUs (Blackwell SM 12.0 / Ada SM 8.9) run the 48 KiB
+            // kernel for 2 CTAs/SM occupancy and 2x grid parallelism (`clade:RES-312`).
             let use_80k_fwd = !no_80k
                 && params.head_dim > 64
                 && params.head_dim <= 128
-                && self.max_dynamic_smem_bytes >= FA2_FWD_80K_SMEM
+                && self.max_dynamic_smem_bytes >= 2 * FA2_FWD_80K_SMEM
                 && self.sdpa_fwd_causal_fa2_d128_64k_bf16.is_some();
             let fa2_kernel = if params.head_dim <= 64 {
                 self.sdpa_fwd_causal_fa2_d64_bf16.as_ref()
@@ -3947,7 +4067,7 @@ impl<B: Backend> SharedTrainOps<B> {
         if params.total_tokens == 0 || params.n_heads == 0 {
             return Ok(());
         }
-        if B::NAME == "Metal" && params.total_tokens >= 8 {
+        if params.total_tokens >= 8 {
             let fa2 = if params.head_dim <= 64 {
                 self.sdpa_fwd_causal_varlen_fa2_d64_bf16.as_ref()
             } else if params.head_dim <= 128 {
@@ -3964,10 +4084,29 @@ impl<B: Backend> SharedTrainOps<B> {
                 enc.set_buffer(4, out)?;
                 enc.set_buffer(5, lse_out)?;
                 enc.set_bytes(6, params)?;
+                if B::NAME == "Metal" {
+                    return enc.dispatch_threadgroups(
+                        (
+                            params.n_heads as usize,
+                            (params.total_tokens as usize).div_ceil(64),
+                            1,
+                        ),
+                        (128, 1, 1),
+                    );
+                }
+                let gqa = (params.n_heads / params.kv_heads) as usize;
+                let heads_per_cta = if gqa.is_multiple_of(4) {
+                    4
+                } else if gqa.is_multiple_of(2) {
+                    2
+                } else {
+                    1
+                };
+                let q_toks_per_cta = 64 / heads_per_cta;
                 return enc.dispatch_threadgroups(
                     (
-                        params.n_heads as usize,
-                        (params.total_tokens as usize).div_ceil(64),
+                        (params.n_heads as usize) / heads_per_cta,
+                        (params.total_tokens as usize).div_ceil(q_toks_per_cta),
                         1,
                     ),
                     (128, 1, 1),
@@ -4011,9 +4150,148 @@ impl<B: Backend> SharedTrainOps<B> {
         dv_f32: B::View<'_>,
         params: &SdpaVarlenParams,
     ) -> Result<()> {
+        self.sdpa_bwd_varlen_bf16_impl(
+            enc, q, k, v, o, do_in, cu_seqlens, dq, lse_buf, delta_buf, dk_f32, dv_f32, params,
+            false,
+        )
+    }
+
+    /// Encodes single-launch varlen `cu_seqlens` causal GQA SDPA backward reusing precomputed
+    /// `lse_buf` from [`Self::sdpa_fwd_causal_varlen_bf16`] (skips the redundant `Q @ K^T` LSE
+    /// pass on CUDA SM80+ Tensor Core FA2).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid head dims or GQA ratio.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sdpa_bwd_varlen_with_lse_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        q: B::View<'_>,
+        k: B::View<'_>,
+        v: B::View<'_>,
+        o: B::View<'_>,
+        do_in: B::View<'_>,
+        cu_seqlens: B::View<'_>,
+        dq: B::View<'_>,
+        lse_buf: B::View<'_>,
+        delta_buf: B::View<'_>,
+        dk_f32: B::View<'_>,
+        dv_f32: B::View<'_>,
+        params: &SdpaVarlenParams,
+    ) -> Result<()> {
+        self.sdpa_bwd_varlen_bf16_impl(
+            enc, q, k, v, o, do_in, cu_seqlens, dq, lse_buf, delta_buf, dk_f32, dv_f32, params,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sdpa_bwd_varlen_bf16_impl<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        q: B::View<'_>,
+        k: B::View<'_>,
+        v: B::View<'_>,
+        o: B::View<'_>,
+        do_in: B::View<'_>,
+        cu_seqlens: B::View<'_>,
+        dq: B::View<'_>,
+        lse_buf: B::View<'_>,
+        delta_buf: B::View<'_>,
+        dk_f32: B::View<'_>,
+        dv_f32: B::View<'_>,
+        params: &SdpaVarlenParams,
+        precomputed_lse: bool,
+    ) -> Result<()> {
         validate_sdpa_varlen_params(params, "sdpa_bwd_varlen_bf16")?;
         if params.total_tokens == 0 || params.n_heads == 0 {
             return Ok(());
+        }
+        if B::NAME != "Metal" && params.total_tokens >= 8 && params.head_dim <= 128 {
+            let k_dq = match (params.head_dim <= 64, precomputed_lse) {
+                (true, true) => self
+                    .sdpa_bwd_dq_varlen_fa2_d64_with_lse_bf16
+                    .as_ref()
+                    .or(self.sdpa_bwd_dq_varlen_fa2_d64_bf16.as_ref()),
+                (true, false) => self.sdpa_bwd_dq_varlen_fa2_d64_bf16.as_ref(),
+                (false, true) => self
+                    .sdpa_bwd_dq_varlen_fa2_d128_with_lse_bf16
+                    .as_ref()
+                    .or(self.sdpa_bwd_dq_varlen_fa2_d128_bf16.as_ref()),
+                (false, false) => self.sdpa_bwd_dq_varlen_fa2_d128_bf16.as_ref(),
+            };
+            let gqa = params.n_heads / params.kv_heads;
+            let use_splith = gqa > 1 && params.total_tokens >= 256;
+            let k_dkv_splith = if use_splith {
+                if params.head_dim <= 64 {
+                    self.sdpa_bwd_dkv_varlen_fa2_d64_splith_bf16.as_ref()
+                } else {
+                    self.sdpa_bwd_dkv_varlen_fa2_d128_splith_bf16.as_ref()
+                }
+            } else {
+                None
+            };
+            let k_dkv_nosplith = if params.head_dim <= 64 {
+                self.sdpa_bwd_dkv_varlen_fa2_d64_bf16.as_ref()
+            } else {
+                self.sdpa_bwd_dkv_varlen_fa2_d128_bf16.as_ref()
+            };
+            if let (Some(k_dq), Some((k_dkv, is_splith))) = (
+                k_dq,
+                k_dkv_splith
+                    .map(|k| (k, true))
+                    .or_else(|| k_dkv_nosplith.map(|k| (k, false))),
+            ) {
+                enc.set_kernel(k_dq)?;
+                enc.set_buffer(0, B::reborrow(q))?;
+                enc.set_buffer(1, B::reborrow(k))?;
+                enc.set_buffer(2, B::reborrow(v))?;
+                enc.set_buffer(3, o)?;
+                enc.set_buffer(4, B::reborrow(do_in))?;
+                enc.set_buffer(5, B::reborrow(cu_seqlens))?;
+                enc.set_buffer(6, dq)?;
+                enc.set_buffer(7, B::reborrow(lse_buf))?;
+                enc.set_buffer(8, B::reborrow(delta_buf))?;
+                enc.set_bytes(9, params)?;
+                enc.dispatch_threadgroups(
+                    (
+                        params.n_heads as usize,
+                        (params.total_tokens as usize).div_ceil(64),
+                        1,
+                    ),
+                    (128, 1, 1),
+                )?;
+                if is_splith && params.accumulate_kv == 0 {
+                    let kv_elems = (params.total_tokens as usize)
+                        * (params.kv_heads as usize)
+                        * (params.head_dim as usize);
+                    self.zero_u32(enc, B::reborrow(dk_f32), kv_elems)?;
+                    self.zero_u32(enc, B::reborrow(dv_f32), kv_elems)?;
+                }
+                enc.encoder_barrier()?;
+
+                enc.set_kernel(k_dkv)?;
+                enc.set_buffer(0, q)?;
+                enc.set_buffer(1, k)?;
+                enc.set_buffer(2, v)?;
+                enc.set_buffer(3, do_in)?;
+                enc.set_buffer(4, lse_buf)?;
+                enc.set_buffer(5, delta_buf)?;
+                enc.set_buffer(6, cu_seqlens)?;
+                enc.set_buffer(7, dk_f32)?;
+                enc.set_buffer(8, dv_f32)?;
+                enc.set_bytes(9, params)?;
+                let grid_h = if is_splith {
+                    params.n_heads as usize
+                } else {
+                    params.kv_heads as usize
+                };
+                return enc.dispatch_threadgroups(
+                    (grid_h, (params.total_tokens as usize).div_ceil(64), 1),
+                    (128, 1, 1),
+                );
+            }
         }
         let use_nax = B::NAME == "Metal"
             && params.total_tokens >= 16

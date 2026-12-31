@@ -53,6 +53,8 @@ pub enum Family {
     Ltx,
     /// Wan video.
     Wan,
+    /// MovieRoll streaming long-form video (`clade:RFC-170`).
+    MovieRoll,
     /// FLUX.1 Schnell.
     FluxSchnell,
     /// Unlimited SVG.
@@ -86,6 +88,7 @@ impl Family {
             Self::AceMusic => "ace-music",
             Self::Ltx => "ltx",
             Self::Wan => "wan",
+            Self::MovieRoll => "movieroll",
             Self::FluxSchnell => "flux-schnell",
             Self::UnlimitedSvg => "unlimited-svg",
             Self::FishAtd => "fish-atd",

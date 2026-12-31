@@ -74,6 +74,7 @@ video = [
     "dep:image",
     "dep:tempfile",
     "dep:tensa-ltx",
+    "dep:tensa-movieroll",
     "dep:tensa-wan",
 ]
 image = [
@@ -142,6 +143,7 @@ cuda = [
     "tensa-strands-decider?/cuda",
     "tensa-embedding-gemma2?/cuda",
     "tensa-wan?/cuda",
+    "tensa-movieroll?/cuda",
 ]
 
 [dependencies]
@@ -181,6 +183,7 @@ tensa-inkling2 = { workspace = true, optional = true }
 tensa-nemotron = { workspace = true, optional = true }
 tensa-lm-train = { workspace = true, optional = true }
 tensa-ltx = { workspace = true, optional = true }
+tensa-movieroll = { workspace = true, optional = true }
 tensa-ops = { workspace = true, optional = true }
 tensa-qwen4 = { workspace = true, optional = true }
 tensa-runtime.workspace = true

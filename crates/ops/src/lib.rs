@@ -167,13 +167,16 @@ pub use nvfp::{
 };
 pub use nvfp_moe_grouped::{NVFP_MOE_GROUPED_MAX_EXPERTS, NVFP_MOE_TILE_BYTES};
 pub use optim_fused::{
+    MULTI_TENSOR_ADAMW_BLOCK_ELEMS, MULTI_TENSOR_ADAMW_FLAG_BF16_GRAD,
+    MULTI_TENSOR_ADAMW_FLAG_WRITE_BF16_PARAM, MultiTensorAdamWEntry, MultiTensorAdamWParams,
     OPTIM_Q8_BLOCK_SIZE, OptimAdamWGuardedParams, OptimGuardParams, OptimNormParams,
     OptimScaleParams, OptimStepParams, SharedOptimFusedOps,
 };
 pub use paged_infer::{
     ArgmaxRowsParams, GatherRowsParams, GumbelMaxRowsParams, PAGED_INFER_MAX_HEAD_DIM,
-    PAGED_KV_BLOCK_SIZE, PAGED_SCATTER_SKIP_SLOT, PagedGqaDecodeParams, PagedInferBackend,
-    PagedKvScatterParams, SharedPagedInferOps, recommended_argmax_blocks,
+    PAGED_KV_BLOCK_SIZE, PAGED_SCATTER_SKIP_SLOT, PAGED_SPLITKV_MAX_SPLITS, PagedGqaDecodeParams,
+    PagedGqaSplitKvParams, PagedInferBackend, PagedKvScatterParams, SharedPagedInferOps,
+    recommended_argmax_blocks, recommended_splitkv_splits,
 };
 pub use qat::{
     GroupQatParams, QatScheme, QatSteBwdParams, SharedQatOps, VQ4D_MAX_CODEBOOK_SIZE,

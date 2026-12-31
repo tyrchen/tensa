@@ -87,6 +87,8 @@ pub(crate) mod tts;
 pub mod universal_train;
 #[cfg(feature = "video")]
 pub(crate) mod video;
+#[cfg(feature = "video")]
+pub(crate) mod video_movieroll;
 
 pub mod adapters;
 

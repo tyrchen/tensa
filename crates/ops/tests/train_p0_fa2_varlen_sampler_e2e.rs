@@ -266,6 +266,9 @@ fn verify_varlen_zero_leakage_and_grad_parity<B: TrainBackend>(dev: &Arc<B>, lab
         (&[5, 48], 64, 8, 2, 64),
         (&[7, 19, 31, 9], 72, 4, 4, 128),
         (&[13, 21], 34, 6, 2, 64),
+        // Multi-tile packed batch >= 256 tokens (exercises CUDA FA2 varlen + GQA Split-H +
+        // 1-token edge sequence + mid-CTA boundaries + trailing bucket padding).
+        (&[1, 65, 130, 91], 320, 16, 4, 128),
     ];
 
     for &(seg_lens, bucket_total, n_heads, kv_heads, hd) in seg_configs {
@@ -513,6 +516,57 @@ fn verify_varlen_zero_leakage_and_grad_parity<B: TrainBackend>(dev: &Arc<B>, lab
         for &g in &got_dv[active_total * kv_heads * hd..] {
             assert!(g.abs() < 1e-6, "{label}: non-zero padding dV {g}");
         }
+
+        // Also verify `sdpa_bwd_varlen_with_lse_bf16` (reusing forward `lse_v`) matches
+        // `sdpa_bwd_varlen_bf16` bit-for-bit within BF16 tolerance.
+        let dq_lse = dev
+            .alloc_buffer(bucket_total * n_heads * hd * 2, Placement::Host)
+            .expect("dq_lse");
+        let dk_lse = dev
+            .alloc_buffer(bucket_total * kv_heads * hd * 4, Placement::Host)
+            .expect("dk_lse");
+        let dv_lse = dev
+            .alloc_buffer(bucket_total * kv_heads * hd * 4, Placement::Host)
+            .expect("dv_lse");
+        let mut batch_lse = dev.begin_batch().expect("batch_lse");
+        ops.sdpa_bwd_varlen_with_lse_bf16(
+            &mut batch_lse,
+            q_buf.view(),
+            k_buf.view(),
+            v_buf.view(),
+            out_v.view(),
+            do_buf.view(),
+            cu_buf.view(),
+            dq_lse.view(),
+            lse_v.view(),
+            delta_v.view(),
+            dk_lse.view(),
+            dv_lse.view(),
+            &vp,
+        )
+        .expect("varlen bwd with_lse");
+        batch_lse.commit_and_wait().expect("commit_lse");
+        let got_dq_lse = read_bf16::<B>(&dq_lse, bucket_total * n_heads * hd);
+        let got_dk_lse = read_f32::<B>(&dk_lse, bucket_total * kv_heads * hd);
+        let got_dv_lse = read_f32::<B>(&dv_lse, bucket_total * kv_heads * hd);
+        let max_err = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0_f32, f32::max)
+        };
+        assert!(
+            max_err(&got_dq_lse, &got_dq) < 2e-2,
+            "{label}: with_lse dQ mismatch seg={seg_lens:?}"
+        );
+        assert!(
+            max_err(&got_dk_lse, &got_dk) < 2e-2,
+            "{label}: with_lse dK mismatch seg={seg_lens:?}"
+        );
+        assert!(
+            max_err(&got_dv_lse, &got_dv) < 2e-2,
+            "{label}: with_lse dV mismatch seg={seg_lens:?}"
+        );
     }
 }
 

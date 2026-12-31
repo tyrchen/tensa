@@ -288,6 +288,7 @@ pub(crate) fn run_studio_local_track_job(
                     teacher_kl_weight: *teacher_kl_weight,
                     teacher_temperature: 2.0,
                     base_score_weight: *base_score_weight,
+                    ..RerankerTrainConfig::default()
                 },
             )
             .map_err(|e| format!("RerankerTrainer init failed: {e}"))?;

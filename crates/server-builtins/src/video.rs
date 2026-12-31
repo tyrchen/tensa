@@ -18,7 +18,7 @@ use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use base64::Engine as _;
 use serde::Deserialize;
@@ -319,89 +319,107 @@ impl ModelLoader for WanLoader {
     }
 }
 
-/// Builds the `/v1` video generation sub-router (`/videos/generations`).
+/// Builds the `/v1` video generation sub-router (`/videos/generations` and live fMP4
+/// `/videos/generations/{id}/stream`).
 pub fn build_video_v1_router(state: TensaServerState) -> Router {
     Router::new()
         .route("/videos/generations", post(handle_create_video_job))
+        .route(
+            "/videos/generations/{id}/stream",
+            get(crate::video_movieroll::handle_stream_movieroll_video),
+        )
         .with_state(state)
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct VideoGenerationApiRequest {
+pub(crate) struct VideoGenerationApiRequest {
     #[serde(default)]
-    model: Option<String>,
-    prompt: String,
+    pub(crate) model: Option<String>,
+    #[serde(default)]
+    pub(crate) prompt: String,
+    /// Optional ordered sequence of multi-event prompts (MovieRoll).
+    #[serde(default)]
+    pub(crate) events: Option<Vec<String>>,
+    /// Enable incremental fragmented MP4 streaming playback during rollout (MovieRoll, >=12 GB
+    /// VRAM).
+    #[serde(default, alias = "stream_playback")]
+    pub(crate) stream_playback: Option<bool>,
+    /// Optional override for clean-history context noise sigma in `[0.0, 1.0)` (MovieRoll).
+    #[serde(default, alias = "context_noise")]
+    pub(crate) context_noise: Option<f32>,
     /// Quality preset: `draft`, `balanced` (default), or `cinema`.
     #[serde(default = "default_balanced")]
-    quality: String,
+    pub(crate) quality: String,
     /// Optional explicit Stage-1 pixel width (multiple of 64; overrides preset).
     #[serde(default, alias = "stage1_width")]
-    stage1_width: Option<usize>,
+    pub(crate) stage1_width: Option<usize>,
     /// Optional explicit Stage-1 pixel height (multiple of 64; overrides preset).
     #[serde(default, alias = "stage1_height")]
-    stage1_height: Option<usize>,
-    /// Number of pixel video frames (`8*k + 1`, default `49` -> ~2s at 24 fps).
+    pub(crate) stage1_height: Option<usize>,
+    /// Number of pixel video frames (`8*k + 1` for LTX, `4*k + 1` for Wan, `16*k + 1` for
+    /// MovieRoll).
     #[serde(default = "default_frames", alias = "num_frames")]
-    num_frames: usize,
-    /// Output frame rate in Hz (default `24.0`).
-    #[serde(default = "default_fps", alias = "frame_rate")]
-    frame_rate: f32,
+    pub(crate) num_frames: usize,
+    /// Output frame rate in Hz (defaults to `24.0` for LTX / Wan 5B, `16.0` for MovieRoll / Wan
+    /// A14B).
+    #[serde(default, alias = "frame_rate")]
+    pub(crate) frame_rate: Option<f32>,
     /// Random seed (default `10`).
     #[serde(default = "default_seed")]
-    seed: u64,
+    pub(crate) seed: u64,
     /// Optional override for Stage-2 x2 spatial upscale + refinement.
     #[serde(default, alias = "two_stage")]
-    two_stage: Option<bool>,
+    pub(crate) two_stage: Option<bool>,
     /// Optional override for fast 2-step Stage-2 refinement schedule.
     #[serde(default, alias = "fast_stage2")]
-    fast_stage2: Option<bool>,
+    pub(crate) fast_stage2: Option<bool>,
     /// Optional override for Gemma text context length (128..=1024, multiple of 128).
     #[serde(default, alias = "text_context_len")]
-    text_context_len: Option<usize>,
+    pub(crate) text_context_len: Option<usize>,
     /// Generate synchronized 48 kHz stereo audio (default `true`).
     #[serde(default = "default_true", alias = "enable_audio")]
-    enable_audio: bool,
+    pub(crate) enable_audio: bool,
     /// Optional first-frame keyframe image (base64 or `data:image/...;base64,...`) for I2V.
     #[serde(default, alias = "first_image")]
-    image: Option<String>,
+    pub(crate) image: Option<String>,
     /// Optional last-frame keyframe image (base64 or data URI) for first-to-last interpolation.
     #[serde(default, alias = "last_image")]
-    last_image: Option<String>,
+    pub(crate) last_image: Option<String>,
     /// When `true` with `image`, anchors both first and last frames to `image` for a seamless
     /// loop.
     #[serde(default, alias = "loop_image")]
-    loop_image: bool,
+    pub(crate) loop_image: bool,
     /// Conditioning strength in `(0.0, 1.0]` (default `0.95`).
     #[serde(default, alias = "conditioning_strength")]
-    conditioning_strength: Option<f32>,
-    /// Explicit output pixel width (Wan 2.2: multiple of 16 for A14B or 32 for 5B).
+    pub(crate) conditioning_strength: Option<f32>,
+    /// Explicit output pixel width (Wan 2.2: multiple of 16/32; MovieRoll: multiple of 16).
     #[serde(default)]
-    width: Option<usize>,
-    /// Explicit output pixel height (Wan 2.2: multiple of 16 for A14B or 32 for 5B).
+    pub(crate) width: Option<usize>,
+    /// Explicit output pixel height (Wan 2.2: multiple of 16/32; MovieRoll: multiple of 16).
     #[serde(default)]
-    height: Option<usize>,
+    pub(crate) height: Option<usize>,
     /// Denoising step count (Wan 2.2: `4..=100`, default `8` with distilled LoRA or `20`).
     #[serde(default)]
-    steps: Option<usize>,
+    pub(crate) steps: Option<usize>,
     /// Classifier-free guidance scale (Wan 2.2: `1.0` for distilled LoRA, `3.5..=6.0` standard).
     #[serde(default, alias = "guidance_scale")]
-    guidance_scale: Option<f32>,
-    /// Negative prompt for classifier-free guidance (Wan 2.2).
+    pub(crate) guidance_scale: Option<f32>,
+    /// Negative prompt for classifier-free guidance (Wan 2.2 / MovieRoll-Base).
     #[serde(default, alias = "negative_prompt")]
-    negative_prompt: Option<String>,
+    pub(crate) negative_prompt: Option<String>,
     /// FlowMatch timestep shift (Wan 2.2: default `5.0`).
     #[serde(default)]
-    shift: Option<f32>,
+    pub(crate) shift: Option<f32>,
     /// Whether to use FlowMatch UniPC-BH2 (`true`, default) or Euler (`false`) on Wan 2.2.
     #[serde(default, alias = "use_unipc")]
-    use_unipc: Option<bool>,
+    pub(crate) use_unipc: Option<bool>,
 }
 
 /// Maximum allowed base64 image payload size (16 MiB) to bound request memory.
 const MAX_IMAGE_BASE64_BYTES: usize = 16 * 1024 * 1024;
 
-fn decode_base64_frame(raw: &str) -> Result<FrameImage, String> {
+pub(crate) fn decode_base64_frame(raw: &str) -> Result<FrameImage, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_IMAGE_BASE64_BYTES {
         return Err(format!(
@@ -429,10 +447,6 @@ const fn default_frames() -> usize {
     49
 }
 
-const fn default_fps() -> f32 {
-    24.0
-}
-
 const fn default_seed() -> u64 {
     10
 }
@@ -450,8 +464,9 @@ fn resolve_video_model_id(
         requested,
         ModelCapability::Video,
         "video_model_unavailable",
-        "no video model is registered on this tensa daemon; run `tensa pull wan-2.2-fp8`, `tensa \
-         pull wan-2.2-5b`, or `tensa pull ltx`, or pass `--wan-model-dir` / `--video-model-dir`",
+        "no video model is registered on this tensa daemon; run `tensa pull movieroll-t2v-int8`, \
+         `tensa pull wan-2.2-fp8`, `tensa pull wan-2.2-5b`, or `tensa pull ltx`, or pass \
+         `--movieroll-model-dir` / `--wan-model-dir` / `--video-model-dir`",
     )
 }
 
@@ -475,14 +490,17 @@ async fn handle_create_video_job(
     Json(req): Json<VideoGenerationApiRequest>,
 ) -> Response {
     let prompt = req.prompt.trim().to_owned();
-    if prompt.is_empty() || prompt.len() > 8192 {
+    let has_events = req.events.as_ref().is_some_and(|e| !e.is_empty());
+    if (!has_events && prompt.is_empty()) || prompt.len() > 8192 {
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_prompt",
-            "`prompt` must be non-empty and <= 8192 bytes",
+            "`prompt` (or non-empty `events`) must be provided and <= 8192 bytes",
         );
     }
-    if !(1.0..=60.0).contains(&req.frame_rate) {
+    if let Some(fps) = req.frame_rate
+        && !(1.0..=60.0).contains(&fps)
+    {
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_frame_rate",
@@ -497,6 +515,20 @@ async fn handle_create_video_job(
         Ok(id) => id,
         Err(resp) => return resp,
     };
+
+    if crate::video_movieroll::is_movieroll_video_model(&state, &model_id) {
+        return crate::video_movieroll::handle_create_movieroll_video_job(
+            state, headers, model_id, prompt, req,
+        );
+    }
+
+    if prompt.is_empty() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_prompt",
+            "`prompt` must be non-empty and <= 8192 bytes",
+        );
+    }
 
     if is_wan_video_model(&state, &model_id) {
         return handle_create_wan_video_job(state, headers, model_id, prompt, req);
@@ -515,7 +547,12 @@ async fn handle_create_video_job(
         "cinema" | "high" => QualityPreset::Cinema,
         _ => QualityPreset::Balanced,
     };
-    let mut gen_cfg = preset.to_config(req.seed, req.num_frames, req.frame_rate, req.enable_audio);
+    let mut gen_cfg = preset.to_config(
+        req.seed,
+        req.num_frames,
+        req.frame_rate.unwrap_or(24.0),
+        req.enable_audio,
+    );
     if let Some(w) = req.stage1_width {
         if !(128..=1024).contains(&w) || !w.is_multiple_of(64) {
             return api_error(
@@ -831,7 +868,7 @@ fn handle_create_wan_video_job(
         width,
         height,
         num_frames: req.num_frames,
-        frame_rate: req.frame_rate,
+        frame_rate: req.frame_rate.unwrap_or(if is_5b { 24.0 } else { 16.0 }),
         steps,
         guidance_scale,
         guidance_scale_low: None,

@@ -35,7 +35,11 @@ use crate::{
     lora::{CausalLoraConfig, CausalLoraTrainer, LoraTarget, SplitMix64},
     model::{BaseQuantMode, CausalLmModel},
     sampler::{CausalSampler, SamplingParams},
-    telemetry::{MetricRecord, MetricsWriter, ModelCardSpec, write_model_card},
+    step_graph::bucket_token_len,
+    telemetry::{
+        HardwareComputeEnvelope, MetricRecord, MetricsWriter, ModelCardSpec,
+        estimate_step_compute_telemetry, write_model_card,
+    },
     tok_cache::SftDataset,
 };
 
@@ -161,6 +165,10 @@ fn default_targets_spec() -> String {
     "all".to_owned()
 }
 
+const fn default_cuda_graph_true() -> bool {
+    true
+}
+
 /// Complete configuration for [`run_sft_job`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -224,6 +232,9 @@ pub struct SftJobConfig {
     /// Activation checkpointing policy (`Auto`, `Off`, `Selective`, `EveryK(k)`, `Full`).
     #[serde(default)]
     pub checkpointing: CheckpointingMode,
+    /// Enable whole-step CUDA Graph capture/replay on static-bucket CUDA runs (default `true`).
+    #[serde(default = "default_cuda_graph_true")]
+    pub cuda_graph: bool,
 }
 
 impl SftJobConfig {
@@ -255,6 +266,7 @@ impl SftJobConfig {
             eval_every_steps: plan.eval_every_steps,
             save_every_steps: 0,
             checkpointing: CheckpointingMode::Auto,
+            cuda_graph: true,
         }
     }
 }
@@ -555,6 +567,7 @@ where
         seed: cfg.seed,
         neftune_noise_alpha: cfg.neftune_alpha,
         checkpointing: cfg.checkpointing,
+        cuda_graph: cfg.cuda_graph,
         ..Default::default()
     };
     let mut trainer = CausalLoraTrainer::new(Arc::clone(&model), lora_cfg)?;
@@ -674,6 +687,7 @@ where
 
     let mut active_mb = cfg.micro_batch.max(1);
     let metrics_writer = MetricsWriter::create(&cfg.out_dir).ok();
+    let hw_envelope = HardwareComputeEnvelope::from_backend(model.dev.as_ref());
     let ckpt_save_dir = cfg.checkpoint_dir.as_ref().or(cfg.resume.as_ref());
     let mut last_eval_step: u64 = 0;
     let mut last_save_step: u64 = 0;
@@ -709,33 +723,42 @@ where
             #[allow(clippy::cast_precision_loss)]
             let grad_scale = 1.0_f32 / (total_sup.max(1) as f32);
 
-            let ((nll_sum, sup_sum), used_mb) = run_with_oom_backoff(active_mb, |mb| {
-                let packs: Vec<Vec<usize>> = if cfg.pack_tokens > 0 {
-                    pack_indices_by_token_budget(
-                        &local_indices,
-                        &batch_examples,
-                        cfg.pack_tokens,
-                        mb,
-                    )
-                } else {
-                    local_indices.chunks(mb).map(<[usize]>::to_vec).collect()
-                };
-                let mut acc_nll = 0.0_f64;
-                let mut acc_sup = 0_usize;
-                for pack in &packs {
-                    let refs: Vec<&CausalExample> =
-                        pack.iter().filter_map(|&i| batch_examples.get(i)).collect();
-                    let stats = trainer.forward_backward_sft_batch(&refs, grad_scale)?;
-                    for st in stats {
-                        #[allow(clippy::cast_precision_loss)]
-                        {
-                            acc_nll += st.mean_nll * (st.supervised_tokens as f64);
+            let ((nll_sum, sup_sum, alloc_toks), used_mb) =
+                run_with_oom_backoff(active_mb, |mb| {
+                    let packs: Vec<Vec<usize>> = if cfg.pack_tokens > 0 {
+                        pack_indices_by_token_budget(
+                            &local_indices,
+                            &batch_examples,
+                            cfg.pack_tokens,
+                            mb,
+                        )
+                    } else {
+                        local_indices.chunks(mb).map(<[usize]>::to_vec).collect()
+                    };
+                    let mut acc_nll = 0.0_f64;
+                    let mut acc_sup = 0_usize;
+                    let mut acc_alloc = 0_usize;
+                    let graph_on = trainer.step_graph_stats().enabled;
+                    for pack in &packs {
+                        let refs: Vec<&CausalExample> =
+                            pack.iter().filter_map(|&i| batch_examples.get(i)).collect();
+                        let pack_active: usize = refs.iter().map(|e| e.seq_len()).sum();
+                        acc_alloc += if graph_on {
+                            bucket_token_len(pack_active)
+                        } else {
+                            pack_active
+                        };
+                        let stats = trainer.forward_backward_sft_batch(&refs, grad_scale)?;
+                        for st in stats {
+                            #[allow(clippy::cast_precision_loss)]
+                            {
+                                acc_nll += st.mean_nll * (st.supervised_tokens as f64);
+                            }
+                            acc_sup += st.supervised_tokens;
                         }
-                        acc_sup += st.supervised_tokens;
                     }
-                }
-                Ok((acc_nll, acc_sup))
-            })?;
+                    Ok((acc_nll, acc_sup, acc_alloc))
+                })?;
             active_mb = used_mb;
 
             let step_idx = usize::try_from(trainer.step()).unwrap_or(usize::MAX);
@@ -759,11 +782,30 @@ where
             let progress = ((opt.step as f64) / (total_steps.max(1) as f64)).clamp(0.0, 1.0);
 
             if let Some(ref mw) = metrics_writer {
+                let seg_lens: Vec<usize> =
+                    batch_examples.iter().map(CausalExample::seq_len).collect();
+                let compute_tel = estimate_step_compute_telemetry(
+                    model.config(),
+                    &seg_lens,
+                    alloc_toks,
+                    step_secs,
+                    hw_envelope,
+                    true,
+                    trainer.trainable_param_count(),
+                    model.memory_bytes(),
+                    trainer.resolved_checkpointing() != CheckpointingMode::Off,
+                );
+                let sg = trainer.step_graph_stats();
                 let mut rec = MetricRecord::new(opt.step, epoch + 1, "train");
                 rec.nll = Some(mean_nll);
                 rec.lr = Some(opt.lr);
                 rec.grad_norm = Some(f64::from(opt.grad_norm));
                 rec.tok_per_sec = Some(tok_per_sec);
+                rec.effective_token_ratio = Some(compute_tel.effective_token_ratio);
+                rec.estimated_mfu_pct = Some(compute_tel.estimated_mfu_pct);
+                rec.estimated_hbm_bw_pct = Some(compute_tel.estimated_hbm_bw_pct);
+                rec.cuda_graph_captures = Some(sg.captures);
+                rec.cuda_graph_replays = Some(sg.replays());
                 let _ = mw.append(&rec);
             }
 

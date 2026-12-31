@@ -564,7 +564,8 @@ impl<B: Backend> Inkling2Kernels<B> {
             return enc.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
         }
         if self.is_cuda
-            && m >= 8
+            && m >= 2
+            && (m >= 8 || m.saturating_mul(n).saturating_mul(k) >= 65_536)
             && enc.try_encode_gemm(
                 B::reborrow(a),
                 B::reborrow(w),

@@ -401,6 +401,11 @@ crate = "tensa-wan"
 expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
 
+[[licenses.clarify]]
+crate = "tensa-movieroll"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
+
 # END MITNC-1.0 WORKSPACE CLARIFY
 
 [licenses.private]

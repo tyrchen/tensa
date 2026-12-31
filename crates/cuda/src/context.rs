@@ -924,6 +924,22 @@ impl CudaContext {
         self.compute_capability
     }
 
+    /// Synchronizes the compute stream and trims cached unused allocations in CUDA's default
+    /// async memory pool back to the driver so `cuMemGetInfo` reflects real free VRAM.
+    fn trim_async_mem_pool(&self) {
+        if self.async_mem_pool && self.ctx.bind_to_thread().is_ok() {
+            let _ = self.stream.synchronize();
+            // SAFETY: `ctx` is bound, `stream` is drained, and `cuMemPoolTrimTo(pool, 0)` safely
+            // releases cached unused pool memory back to the CUDA driver.
+            #[allow(unsafe_code)]
+            unsafe {
+                if let Ok(pool) = result::device::get_default_mem_pool(self.ctx.cu_device()) {
+                    let _ = result::mem_pool::trim_to(pool, 0);
+                }
+            }
+        }
+    }
+
     /// Number of streaming multiprocessors.
     #[must_use]
     pub const fn sm_count(&self) -> u32 {
@@ -1144,6 +1160,92 @@ impl CudaContext {
             k,
         )?;
         out_bf16.allocation().mark_device_dirty();
+        Ok(true)
+    }
+
+    /// Whether `cuBLASLt` Tensor Core GEMM routing is enabled on this context.
+    #[must_use]
+    pub const fn cublaslt_enabled(&self) -> bool {
+        self.cublaslt_enabled
+    }
+
+    /// Executes SM75+ `cublasLtMatmul` with `CUDA_R_8I` inputs and `CUDA_R_32I` output on the
+    /// context's in-order stream (`Y[M, N] = X[M, K] @ W[N, K]^T`, `clade:DES-578` §4).
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] on bounds violation or cuBLASLt execution failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_cublaslt_int8_gemm_i32(
+        &self,
+        x_i8: CudaView<'_>,
+        w_i8: CudaView<'_>,
+        out_i32: CudaView<'_>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<bool> {
+        if !self.cublaslt_enabled
+            || self.compute_capability < (7, 5)
+            || !k.is_multiple_of(4)
+            || !n.is_multiple_of(4)
+            || m == 0
+            || n == 0
+            || k == 0
+        {
+            return Ok(false);
+        }
+        let x_need = m.checked_mul(k).ok_or_else(|| BackendError::InvalidArgs {
+            kernel: "cublaslt_int8_gemm_i32",
+            reason: "x_i8 size overflow".to_owned(),
+        })?;
+        let w_need = n.checked_mul(k).ok_or_else(|| BackendError::InvalidArgs {
+            kernel: "cublaslt_int8_gemm_i32",
+            reason: "w_i8 size overflow".to_owned(),
+        })?;
+        let y_need = m
+            .checked_mul(n)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "cublaslt_int8_gemm_i32",
+                reason: "out_i32 size overflow".to_owned(),
+            })?;
+        if x_i8.len_bytes() < x_need || w_i8.len_bytes() < w_need || out_i32.len_bytes() < y_need {
+            return Err(BackendError::InvalidArgs {
+                kernel: "cublaslt_int8_gemm_i32",
+                reason: "device buffer too small for INT8 GEMM dimensions".to_owned(),
+            });
+        }
+
+        self.ctx
+            .bind_to_thread()
+            .map_err(|e| BackendError::Execution(format!("cuCtxSetCurrent failed: {e}")))?;
+        self.dirty_mirrors
+            .flush_all(self.stream.cu_stream(), None)?;
+
+        let mut guard = self
+            .cublaslt
+            .lock()
+            .map_err(|_| BackendError::Execution("cublasLt handle mutex poisoned".to_owned()))?;
+        if guard.is_none() {
+            match CublasLtFp8::try_new(self.compute_capability)? {
+                Some(h) => *guard = Some(h),
+                None => return Ok(false),
+            }
+        }
+        let Some(handle) = guard.as_mut() else {
+            return Ok(false);
+        };
+        handle.int8_gemm_i32(
+            &self.stream,
+            0,
+            x_i8.device_ptr(),
+            w_i8.device_ptr(),
+            out_i32.device_ptr(),
+            m,
+            n,
+            k,
+        )?;
+        out_i32.allocation().mark_device_dirty();
         Ok(true)
     }
 
@@ -1606,8 +1708,29 @@ impl Backend for CudaContext {
         } else {
             false
         };
-        if should_check && let Some(telemetry) = self.memory_telemetry() {
-            policy.check_alloc(&telemetry, len_bytes as u64, 0, "CudaContext::alloc_buffer")?;
+        if should_check
+            && let Some(telemetry) = self.memory_telemetry()
+            && let Err(err) =
+                policy.check_alloc(&telemetry, len_bytes as u64, 0, "CudaContext::alloc_buffer")
+        {
+            if self.async_mem_pool {
+                // `CU_MEMPOOL_ATTR_RELEASE_THRESHOLD = u64::MAX` retains freed buffers in the
+                // stream-ordered pool, which `cuMemGetInfo` still reports as used. Trim the
+                // pool once before rejecting the allocation as OOM.
+                self.trim_async_mem_pool();
+                if let Some(refreshed) = self.memory_telemetry() {
+                    policy.check_alloc(
+                        &refreshed,
+                        len_bytes as u64,
+                        0,
+                        "CudaContext::alloc_buffer",
+                    )?;
+                } else {
+                    return Err(err);
+                }
+            } else {
+                return Err(err);
+            }
         }
         let async_stream = self.async_mem_pool.then_some(&self.stream);
         let alloc = Allocation::new(
@@ -2384,17 +2507,7 @@ impl Backend for CudaContext {
 
     fn with_autoreleasepool<R>(&self, f: impl FnOnce() -> R) -> R {
         let out = f();
-        if self.async_mem_pool && self.ctx.bind_to_thread().is_ok() {
-            let _ = self.stream.synchronize();
-            // SAFETY: `ctx` is bound, `stream` is drained, and `cuMemPoolTrimTo(pool, 0)` safely
-            // releases cached unused pool memory back to the CUDA driver so unload reaches 0 GiB.
-            #[allow(unsafe_code)]
-            unsafe {
-                if let Ok(pool) = result::device::get_default_mem_pool(self.ctx.cu_device()) {
-                    let _ = result::mem_pool::trim_to(pool, 0);
-                }
-            }
-        }
+        self.trim_async_mem_pool();
         out
     }
 

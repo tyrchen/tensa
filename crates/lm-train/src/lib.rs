@@ -60,12 +60,14 @@ pub mod recipe_config;
 pub mod recipe_v2;
 pub mod recipes;
 pub mod reranker;
+pub mod reranker_teacher;
 pub mod reward;
 pub mod reward_py;
 pub mod rl;
 pub mod rl_policy;
 pub mod sampler;
-mod step_graph;
+pub mod shared_bridge;
+pub mod step_graph;
 pub mod synth_factory;
 pub mod telemetry;
 pub mod template;
@@ -253,6 +255,10 @@ pub use reranker::{
     TokenizedRerankerGroup, load_reranker_jsonl, load_reranker_jsonl_with_model_dir,
     load_reranker_records_jsonl, tokenize_reranker_group,
 };
+pub use reranker_teacher::{
+    TeacherScoreConfig, normalize_and_blend_teacher_scores, save_reranker_records_jsonl,
+    score_reranker_records_with_teacher,
+};
 pub use reward::{ExternalRewardVerifier, RewardVerifier};
 pub use reward_py::PyScriptReward;
 pub use rl::{
@@ -267,13 +273,21 @@ pub use rl_policy::{
 pub use sampler::{
     CausalSampler, GeneratedRollout, SampledToken, SamplingParams, sample_from_logits_f64,
 };
-pub use step_graph::StepGraphStats;
+pub use shared_bridge::{
+    RolloutPhase, SharedBaseModelBridge, SharedBridgeMemoryReport, SharedLayerLora,
+    SharedLoraOverlay, SharedLoraProj, TrainPhase,
+};
+pub use step_graph::{
+    FULL_STEP_SFT_GRAPH_MODE, StepGraphKey, StepGraphStats, TrainStepGraph, TrainStepGraphState,
+    TrainStepOutcome, bucket_token_len,
+};
 pub use synth_factory::{
     SynthCandidate, SynthFactoryConfig, SynthFactoryReport, SynthPromptBatch, cosine_similarity,
     deterministic_text_embedding, load_synth_batches_jsonl, run_synth_factory,
 };
 pub use telemetry::{
-    MetricRecord, MetricsWriter, ModelCardSpec, RlCollapseMonitor, write_model_card,
+    HardwareComputeEnvelope, MetricRecord, MetricsWriter, ModelCardSpec, RlCollapseMonitor,
+    StepComputeTelemetry, estimate_step_compute_telemetry, write_model_card,
 };
 pub use template::ChatTemplate;
 pub use tok_cache::{

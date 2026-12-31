@@ -105,6 +105,21 @@ pub const WAN_22_5B_REQUIRED_FILES: &[&str] = &[
     "split_files/vae/wan2.2_vae.safetensors",
 ];
 
+/// Hugging Face repository hosting MovieRoll checkpoints (`yunyangge/MovieRoll`).
+pub const MOVIEROLL_HF_REPO: &str = "yunyangge/MovieRoll";
+
+/// Exact file set required from `yunyangge/MovieRoll` for distilled T2V INT8 + AdaLN-128 (~6.1 GB).
+pub const MOVIEROLL_T2V_INT8_REQUIRED_FILES: &[&str] = &[
+    "distilled/t2v-int8/config.json",
+    "distilled/t2v-int8/model.safetensors",
+];
+
+/// Exact file set required from `yunyangge/MovieRoll` for distilled I2V INT8 + AdaLN-128 (~6.1 GB).
+pub const MOVIEROLL_I2V_INT8_REQUIRED_FILES: &[&str] = &[
+    "distilled/i2v-int8/config.json",
+    "distilled/i2v-int8/model.safetensors",
+];
+
 /// Exact file set required from `yunfengwang/IndexTTS-2.5-mlx` (~3.4 GB total).
 ///
 /// The repository also holds training leftovers (`raw/*`, `hf_cache/`); the loader reads only
@@ -305,6 +320,26 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         requires_root_tokenizer: true,
         approx_size: "~18.0 GB",
         description: "Video (Apache 2.0 Wan 2.2 TI2V-5B unified T2V+I2V + 48ch 16x 3D VAE)",
+    },
+    ModelPreset {
+        name: "movieroll-t2v-int8",
+        repo_id: "yunyangge/MovieRoll",
+        companion_tokenizer_repo: None,
+        required_files: Some(MOVIEROLL_T2V_INT8_REQUIRED_FILES),
+        requires_root_tokenizer: false,
+        approx_size: "~6.1 GB",
+        description: "Video (MovieRoll Distilled T2V 5-step INT8+AdaLN-128 long-form 10-60s, \
+                      gated Hunyuan License; requires shared HunyuanVideo-1.5 VAE + Qwen2.5-VL-7B)",
+    },
+    ModelPreset {
+        name: "movieroll-i2v-int8",
+        repo_id: "yunyangge/MovieRoll",
+        companion_tokenizer_repo: None,
+        required_files: Some(MOVIEROLL_I2V_INT8_REQUIRED_FILES),
+        requires_root_tokenizer: false,
+        approx_size: "~6.1 GB",
+        description: "Video (MovieRoll Distilled I2V 5-step INT8+AdaLN-128 long-form 10-60s, \
+                      gated Hunyuan License; requires shared HunyuanVideo-1.5 VAE + Qwen2.5-VL-7B)",
     },
     ModelPreset {
         name: "flux-schnell",

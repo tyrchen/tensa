@@ -16,6 +16,7 @@ pub(crate) mod ext_params;
 mod fused;
 mod fused_sdpa;
 mod hazards;
+mod matmul_bf16;
 mod matmul_conv;
 mod params;
 mod reduce;
@@ -198,6 +199,7 @@ pub struct PrimOps<B: Backend> {
     pub(crate) philox_rng_f32: B::Kernel,
     pub(crate) index_select_f32: B::Kernel,
     pub(crate) scatter_add_f32: B::Kernel,
+    pub(crate) scatter_add_atomic_f32: Option<B::Kernel>,
     pub(crate) gather_f32: B::Kernel,
     pub(crate) bmm_f32: B::Kernel,
     pub(crate) bmm_nax_nn_f32: Option<B::Kernel>,
@@ -236,6 +238,7 @@ pub struct PrimOps<B: Backend> {
     pub(crate) bmm_strided_nax64_tn_f32: Option<B::Kernel>,
     pub(crate) im2col_2d_f32: B::Kernel,
     pub(crate) col2im_2d_f32: B::Kernel,
+    pub(crate) bf16_mm: matmul_bf16::Bf16MatmulKernels<B>,
     pub(crate) fused: FusedOps<B>,
     pub(crate) affine_scan: AffineScanOps<B>,
     pub(crate) ext: ext::ExtPrimOps<B>,
@@ -346,6 +349,20 @@ pub(crate) enum QueuedPrim<B: Backend> {
         alpha: f32,
         beta: f32,
     },
+    BmmBf16 {
+        a: Arc<PooledBuffer<B>>,
+        b: Arc<PooledBuffer<B>>,
+        c: Arc<PooledBuffer<B>>,
+        out_dtype: DType,
+        batch_size: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        trans_a: bool,
+        trans_b: bool,
+        alpha: f32,
+        beta: f32,
+    },
     BmmNtBias {
         a: Arc<PooledBuffer<B>>,
         b: Arc<PooledBuffer<B>>,
@@ -369,6 +386,13 @@ pub(crate) enum QueuedPrim<B: Backend> {
         a: Arc<PooledBuffer<B>>,
         b: Arc<PooledBuffer<B>>,
         c: Arc<PooledBuffer<B>>,
+        params: StridedBmmParams,
+    },
+    BmmStridedBf16 {
+        a: Arc<PooledBuffer<B>>,
+        b: Arc<PooledBuffer<B>>,
+        c: Arc<PooledBuffer<B>>,
+        out_dtype: DType,
         params: StridedBmmParams,
     },
     Im2Col2d {
@@ -640,6 +664,7 @@ pub(crate) enum QueuedPrim<B: Backend> {
         b: Arc<PooledBuffer<B>>,
         bias: Arc<PooledBuffer<B>>,
         c: Arc<PooledBuffer<B>>,
+        out_dtype: DType,
         m: usize,
         n: usize,
         k: usize,

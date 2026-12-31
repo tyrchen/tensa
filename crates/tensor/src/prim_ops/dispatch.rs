@@ -42,6 +42,7 @@ impl<B: Backend> PrimOps<B> {
             philox_rng_f32: lib.kernel("prim_philox_rng_f32")?,
             index_select_f32: lib.kernel("prim_index_select_f32")?,
             scatter_add_f32: lib.kernel("prim_scatter_add_f32")?,
+            scatter_add_atomic_f32: lib.kernel("prim_scatter_add_atomic_f32").ok(),
             gather_f32: lib.kernel("prim_gather_f32")?,
             bmm_f32: lib.kernel("prim_bmm_f32")?,
             bmm_nax_nn_f32: lib.kernel("prim_bmm_nax_nn_f32").ok(),
@@ -82,6 +83,7 @@ impl<B: Backend> PrimOps<B> {
             bmm_strided_nax64_tn_f32: lib.kernel("prim_bmm_strided_nax64_tn_f32").ok(),
             im2col_2d_f32: lib.kernel("prim_im2col_2d_f32")?,
             col2im_2d_f32: lib.kernel("prim_col2im_2d_f32")?,
+            bf16_mm: super::matmul_bf16::Bf16MatmulKernels::from_library(lib)?,
             fused: FusedOps::from_library(lib)?,
             affine_scan: super::affine_scan::AffineScanOps::from_library(lib)?,
             ext: super::ext::ExtPrimOps::from_library(lib)?,
@@ -316,6 +318,9 @@ impl<B: Backend> PrimOps<B> {
                 *n,
                 *k,
             ),
+            QueuedPrim::BmmBf16 { .. }
+            | QueuedPrim::BmmNtBiasBf16 { .. }
+            | QueuedPrim::BmmStridedBf16 { .. } => self.encode_bf16_mm_queued(backend, cmd, op),
             QueuedPrim::BmmStrided { a, b, c, params } => {
                 self.encode_bmm_strided_f32(backend, cmd, a.view()?, b.view()?, c.view()?, *params)
             }
@@ -931,8 +936,8 @@ impl<B: Backend> PrimOps<B> {
         idx_len: usize,
         inner: usize,
     ) -> Result<()> {
-        let total = outer.saturating_mul(inner);
-        if total == 0 || idx_len == 0 {
+        let lanes = outer.saturating_mul(inner);
+        if lanes == 0 || idx_len == 0 {
             return Ok(());
         }
         let params = IndexSelectParams {
@@ -941,12 +946,26 @@ impl<B: Backend> PrimOps<B> {
             idx_len: to_u32(idx_len, "idx_len")?,
             inner: to_u32(inner, "inner")?,
         };
+        let total_work = lanes.saturating_mul(idx_len);
+        if let Some(ref atomic_k) = self.scatter_add_atomic_f32
+            && lanes < 16_384
+            && idx_len >= 16
+            && total_work <= u32::MAX as usize
+        {
+            batch.set_kernel(atomic_k)?;
+            batch.set_buffer(0, src)?;
+            batch.set_buffer(1, indices)?;
+            batch.set_buffer(2, dst)?;
+            batch.set_bytes(3, &params)?;
+            batch.dispatch_threads((total_work, 1, 1), (256.min(total_work), 1, 1))?;
+            return Ok(());
+        }
         batch.set_kernel(&self.scatter_add_f32)?;
         batch.set_buffer(0, src)?;
         batch.set_buffer(1, indices)?;
         batch.set_buffer(2, dst)?;
         batch.set_bytes(3, &params)?;
-        batch.dispatch_threads((total, 1, 1), (256.min(total), 1, 1))?;
+        batch.dispatch_threads((lanes, 1, 1), (256.min(lanes), 1, 1))?;
         Ok(())
     }
 

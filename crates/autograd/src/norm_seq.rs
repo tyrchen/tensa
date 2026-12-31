@@ -423,6 +423,23 @@ pub fn weight_norm<B: PrimBackend>(
 // Generalized SDPA (arbitrary additive bias / ALiBi / causal / GQA) & RoPE 1D / 2D / 3D
 // ================================================================================================
 
+/// Ergonomic alias for [`sdpa_general`] (`[B, H_q, Q, D] x [B, H_kv, K, D]`) supporting
+/// native BF16 Tensor Core / FlashAttention-2 dispatch, causal/non-causal masking, GQA, and
+/// arbitrary additive `attn_bias` (padding masks / ALiBi / cross-attention).
+///
+/// # Errors
+/// Propagates shape or execution errors.
+pub fn scaled_dot_product_attention<B: PrimBackend>(
+    q: &Variable<B>,
+    k: &Variable<B>,
+    v: &Variable<B>,
+    attn_bias: Option<&Variable<B>>,
+    is_causal: bool,
+    scale: Option<f32>,
+) -> Result<Variable<B>> {
+    sdpa_general(q, k, v, attn_bias, is_causal, scale)
+}
+
 /// Generalized differentiable Scaled Dot-Product Attention supporting GQA, causal masking, and
 /// arbitrary differentiable additive `attn_bias` (ALiBi, relative position bias, padding masks).
 ///
@@ -459,12 +476,18 @@ pub fn sdpa_general<B: PrimBackend>(
         let qc = crate::amp::autocast_var(q, target)?;
         let kc = crate::amp::autocast_var(k, target)?;
         let vc = crate::amp::autocast_var(v, target)?;
+        if target == DType::BF16 {
+            return crate::sdpa_bf16::sdpa_general_bf16(&qc, &kc, &vc, attn_bias, is_causal, sc);
+        }
         let q32 = qc.to_dtype(DType::F32)?;
         let k32 = kc.to_dtype(DType::F32)?;
         let v32 = vc.to_dtype(DType::F32)?;
         let b32 = attn_bias.map(|ab| ab.to_dtype(DType::F32)).transpose()?;
         let out32 = sdpa_general_f32(&q32, &k32, &v32, b32.as_ref(), is_causal, sc)?;
         return out32.to_dtype(target);
+    }
+    if orig_dtype == DType::BF16 && k.dtype() == DType::BF16 && v.dtype() == DType::BF16 {
+        return crate::sdpa_bf16::sdpa_general_bf16(q, k, v, attn_bias, is_causal, sc);
     }
     if orig_dtype != DType::F32 {
         let q32 = q.to_dtype(DType::F32)?;

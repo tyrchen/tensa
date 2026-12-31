@@ -215,7 +215,7 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedLinearTdtLossFn<B
         let tgt_len_u32 = check_idx("target_lengths", &self.target_lengths, &[b])?;
         let offsets_u32 = match &self.offsets {
             Some(off) => check_idx("offsets", off, &[b, max_t])?,
-            None => alloc_zeroed(dev, &[b, max_t], DType::U32)?,
+            None => alloc_zeroed(dev, &[b, max_t], DType::I32)?,
         };
 
         let joint_f32 = if joint_orig.dtype() == DType::F32 {
@@ -574,6 +574,32 @@ mod tests {
                 ) < 1e-5
             );
         }
+        // Regression test: `offsets = None` with `chunk_batch < B` must not allocate U32 offsets
+        // that fail `Tensor::contiguous()` on chunk slicing.
+        let j_unpruned =
+            Variable::new(Tensor::from_slice_f32(dev, &j_d, [b, t, s_range, d])?, true);
+        let w_unpruned = Variable::new(Tensor::from_slice_f32(dev, &w_d, [v, d])?, true);
+        let bi_unpruned = Variable::new(Tensor::from_slice_f32(dev, &bi_d, [v])?, true);
+        let dur_unpruned = Variable::new(
+            Tensor::from_slice_f32(dev, &dur_d, [b, t, s_range, nd])?,
+            true,
+        );
+        let loss_unpruned = FusedLinearTdtLossFn::apply(
+            Arc::clone(&seq_ops),
+            &j_unpruned,
+            &w_unpruned,
+            Some(&bi_unpruned),
+            Some(&dur_unpruned),
+            &targets,
+            &in_lens,
+            &tgt_lens,
+            None,
+            cfg,
+            1,
+        )?;
+        loss_unpruned.backward()?;
+        assert!(loss_unpruned.data().to_vec_f32()?[0].is_finite());
+        assert!(j_unpruned.grad().is_some());
         Ok(())
     }
 

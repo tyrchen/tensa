@@ -15,6 +15,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use serde::{Deserialize, Serialize};
 use tensa_core::{Backend, CommandList, PendingWork};
 use tensa_ops::CCE_IGNORE_INDEX;
 
@@ -27,6 +28,10 @@ use crate::{
 /// Maximum cached whole-step CUDA graphs per trainer (prevents unbounded graph VRAM on highly
 /// variable un-packed datasets).
 const MAX_STEP_GRAPHS: usize = 8;
+
+/// Graph mode tag identifying a full-step SFT CUDA Graph (Forward + 1 MiB CCE + Checkpointed
+/// Backward + GradNorm/Clip + Guarded Step Advance + AdamW + BF16 Sync + ZeroGrad).
+pub const FULL_STEP_SFT_GRAPH_MODE: u8 = 0x80;
 
 /// Rounds an active packed token count up to a fixed token bucket so variable-length packed
 /// batches reuse cached whole-step CUDA Graphs with high hit rates.
@@ -69,16 +74,36 @@ pub(crate) fn build_padded_cu_seqlens(segs: &[PackedSeq], bucket_tokens: usize) 
     cu
 }
 
-/// Exact structural key identifying a captured forward+backward command topology.
+/// Strongly-typed lifecycle state for [`TrainStepGraph`] (`clade:DES-569`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrainStepGraphState {
+    /// No graph has been warmed up or captured for the current shape/config yet.
+    #[default]
+    Uncaptured,
+    /// First sighting executed eagerly to warm lazy NVRTC JIT and cuBLASLt workspaces.
+    Warmup,
+    /// Executable CUDA Graph captured and ready for single-launch replay.
+    Captured,
+    /// Previously captured graph(s) invalidated after shape/arena reallocation or config change.
+    Invalidated,
+    /// Graph capture disabled by config/backend or safely fell back to eager execution.
+    Fallback,
+}
+
+/// Exact structural key identifying a captured forward+backward (or full-step) command topology.
 ///
-/// Keyed by fixed padded token bucket `bucket_tokens` (NOT exact `seg_lens`), readout loss mode,
+/// Keyed by fixed padded token bucket `bucket_tokens` (NOT exact `seg_lens`), readout/step mode,
 /// and `log Z` anchor scale so variable-length packed datasets achieve high graph cache hit rates
 /// via single-launch varlen `cu_seqlens` attention.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StepGraphKey {
-    pub(crate) bucket_tokens: usize,
-    pub(crate) mode: u8,
-    pub(crate) log_z_bits: u32,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StepGraphKey {
+    /// Padded token bucket capacity (`bucket_token_len(active_tokens)`).
+    pub bucket_tokens: usize,
+    /// Execution mode tag (`0` = CE fwd+bwd, `1` = Linear fwd+bwd, `0x80` = Full SFT step).
+    pub mode: u8,
+    /// Bit-encoded `log Z` anchor weight (`0` when unused).
+    pub log_z_bits: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -89,18 +114,63 @@ enum StepGraphSlot {
 }
 
 /// Telemetry counters for whole-step CUDA Graph execution.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StepGraphStats {
     /// Whether whole-step CUDA Graph capture is active on this backend.
     pub enabled: bool,
+    /// Aggregate lifecycle state of the step graph cache.
+    pub state: TrainStepGraphState,
     /// Number of successful whole-step graph captures.
     pub captures: u64,
     /// Number of steps executed via `replay_step_graph`.
     pub hits: u64,
     /// Number of keys that fell back to eager after capture failure.
     pub fallbacks: u64,
+    /// Number of cache invalidations triggered by arena resize or config changes.
+    pub invalidations: u64,
     /// Number of live captured graphs currently resident in the cache.
     pub cached_graphs: usize,
+}
+
+impl StepGraphStats {
+    /// Alias for [`Self::hits`] (total single-launch CUDA Graph replays).
+    #[must_use]
+    pub const fn replays(&self) -> u64 {
+        self.hits
+    }
+}
+
+/// Aggregate result returned by single-graph full-step training (`train_step_sft_batch`).
+#[derive(Debug, Clone)]
+pub struct TrainStepOutcome {
+    /// Completed optimizer step counter after this step.
+    pub step: u64,
+    /// Per-example loss/logprob statistics (empty when `readback_metrics == false`).
+    pub example_stats: Vec<CausalStepStats>,
+    /// Real non-padding tokens processed across all packed documents in this step.
+    pub active_tokens: usize,
+    /// Allocated fixed-bucket token capacity executed on device (`>= active_tokens`).
+    pub bucket_tokens: usize,
+    /// Supervised (non-ignored) tokens in this step.
+    pub supervised_tokens: usize,
+    /// `true` when this step executed via single-launch CUDA Graph replay.
+    pub graph_replayed: bool,
+    /// Updated step-graph telemetry snapshot after this step.
+    pub graph_stats: StepGraphStats,
+}
+
+impl TrainStepOutcome {
+    /// Effective non-padding token ratio (`active_tokens / bucket_tokens`) in `[0.0, 1.0]`.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn effective_token_ratio(&self) -> f64 {
+        if self.bucket_tokens == 0 {
+            0.0
+        } else {
+            ((self.active_tokens as f64) / (self.bucket_tokens as f64)).clamp(0.0, 1.0)
+        }
+    }
 }
 
 fn env_cuda_graph_enabled() -> bool {
@@ -138,46 +208,114 @@ impl<B: Backend> Drop for CaptureGuard<'_, B> {
     }
 }
 
-/// Bounded LRU cache of whole-step executable CUDA Graphs owned by a trainer.
-pub(crate) struct StepGraphCache<B: Backend> {
+/// Bounded LRU cache of whole-step executable CUDA Graphs with explicit lifecycle state
+/// (`Uncaptured -> Warmup -> Captured -> Invalidated / Fallback`) and deterministic `Drop`
+/// reclamation.
+pub struct TrainStepGraph<B: Backend> {
     dev: Arc<B>,
     enabled: bool,
+    state: TrainStepGraphState,
     entries: Vec<(StepGraphKey, StepGraphSlot)>,
     captures: u64,
     hits: u64,
     fallbacks: u64,
+    invalidations: u64,
 }
 
-impl<B: Backend> std::fmt::Debug for StepGraphCache<B> {
+/// Internal alias retained for existing trainer fields.
+pub(crate) type StepGraphCache<B> = TrainStepGraph<B>;
+
+impl<B: Backend> std::fmt::Debug for TrainStepGraph<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StepGraphCache")
+        f.debug_struct("TrainStepGraph")
             .field("enabled", &self.enabled)
+            .field("state", &self.state)
             .field("entries", &self.entries.len())
             .field("captures", &self.captures)
             .field("hits", &self.hits)
             .field("fallbacks", &self.fallbacks)
+            .field("invalidations", &self.invalidations)
             .finish()
     }
 }
 
-impl<B: Backend> StepGraphCache<B> {
-    pub(crate) fn new(dev: Arc<B>) -> Self {
-        let enabled = dev.supports_whole_step_graph() && env_cuda_graph_enabled();
+impl<B: Backend> TrainStepGraph<B> {
+    /// Creates a new [`TrainStepGraph`] with automatic backend & environment detection.
+    #[must_use]
+    pub fn new(dev: Arc<B>) -> Self {
+        Self::with_enabled(dev, true)
+    }
+
+    /// Creates a new [`TrainStepGraph`] honoring an explicit config toggle (`requested`).
+    #[must_use]
+    pub fn with_enabled(dev: Arc<B>, requested: bool) -> Self {
+        let enabled = requested && dev.supports_whole_step_graph() && env_cuda_graph_enabled();
+        let state = if enabled {
+            TrainStepGraphState::Uncaptured
+        } else {
+            TrainStepGraphState::Fallback
+        };
         Self {
             dev,
             enabled,
+            state,
             entries: Vec::with_capacity(MAX_STEP_GRAPHS),
             captures: 0,
             hits: 0,
             fallbacks: 0,
+            invalidations: 0,
         }
     }
 
-    pub(crate) const fn is_enabled(&self) -> bool {
+    /// Returns whether CUDA Graph capture/replay is enabled on this cache.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
         self.enabled
     }
 
-    pub(crate) fn stats(&self) -> StepGraphStats {
+    /// Returns the current aggregate [`TrainStepGraphState`].
+    #[must_use]
+    pub const fn state(&self) -> TrainStepGraphState {
+        self.state
+    }
+
+    /// Returns the lifecycle state of a specific [`StepGraphKey`].
+    #[must_use]
+    pub fn slot_state(&self, key: &StepGraphKey) -> TrainStepGraphState {
+        if !self.enabled {
+            return TrainStepGraphState::Fallback;
+        }
+        match self.entries.iter().find(|(k, _)| k == key) {
+            Some((_, StepGraphSlot::WarmingUp)) => TrainStepGraphState::Warmup,
+            Some((_, StepGraphSlot::Captured(_))) => TrainStepGraphState::Captured,
+            Some((_, StepGraphSlot::Disabled)) => TrainStepGraphState::Fallback,
+            None => {
+                if self.invalidations > 0 {
+                    TrainStepGraphState::Invalidated
+                } else {
+                    TrainStepGraphState::Uncaptured
+                }
+            }
+        }
+    }
+
+    /// Enables or disables CUDA Graph capture dynamically, cleanly destroying any resident
+    /// executable graphs on disable.
+    pub fn set_enabled(&mut self, requested: bool) {
+        let next = requested && self.dev.supports_whole_step_graph() && env_cuda_graph_enabled();
+        if self.enabled && !next {
+            self.invalidate_all();
+            self.enabled = false;
+            self.state = TrainStepGraphState::Fallback;
+        } else if !self.enabled && next {
+            self.enabled = true;
+            self.state = TrainStepGraphState::Uncaptured;
+        }
+    }
+
+    /// Current telemetry snapshot.
+    #[must_use]
+    pub fn stats(&self) -> StepGraphStats {
         let cached_graphs = self
             .entries
             .iter()
@@ -185,9 +323,11 @@ impl<B: Backend> StepGraphCache<B> {
             .count();
         StepGraphStats {
             enabled: self.enabled,
+            state: self.state,
             captures: self.captures,
             hits: self.hits,
             fallbacks: self.fallbacks,
+            invalidations: self.invalidations,
             cached_graphs,
         }
     }
@@ -196,10 +336,17 @@ impl<B: Backend> StepGraphCache<B> {
     ///
     /// MUST be called whenever any buffer referenced by captured kernels (scratch, RoPE, or
     /// parameter buffers) is reallocated.
-    pub(crate) fn invalidate_all(&mut self) {
+    pub fn invalidate_all(&mut self) {
+        let had_entries = !self.entries.is_empty();
         for (_, slot) in self.entries.drain(..) {
             if let StepGraphSlot::Captured(handle) = slot {
                 self.dev.destroy_step_graph(handle);
+            }
+        }
+        if had_entries {
+            self.invalidations = self.invalidations.saturating_add(1);
+            if self.enabled {
+                self.state = TrainStepGraphState::Invalidated;
             }
         }
     }
@@ -210,7 +357,11 @@ impl<B: Backend> StepGraphCache<B> {
     /// Returns `Ok(true)` when executed via `replay_step_graph`, or `Ok(false)` when executed
     /// eagerly. When `wait_for_host` is `true`, guarantees device completion before returning so
     /// host-mapped `Placement::Host` buffers (`loss_host`, `logprob_host`) can be read safely.
-    pub(crate) fn execute<F>(
+    ///
+    /// # Errors
+    ///
+    /// Propagates command encoding, submission, or replay errors.
+    pub fn execute<F>(
         &mut self,
         key: StepGraphKey,
         allow_capture: bool,
@@ -238,6 +389,7 @@ impl<B: Backend> StepGraphCache<B> {
                         self.dev.synchronize_device()?;
                     }
                     self.hits += 1;
+                    self.state = TrainStepGraphState::Captured;
                     return Ok(true);
                 }
                 StepGraphSlot::WarmingUp => {
@@ -268,6 +420,7 @@ impl<B: Backend> StepGraphCache<B> {
                                 }
                                 self.captures += 1;
                                 self.hits += 1;
+                                self.state = TrainStepGraphState::Captured;
                                 self.entries.push((k, StepGraphSlot::Captured(handle)));
                                 return Ok(true);
                             }
@@ -279,6 +432,7 @@ impl<B: Backend> StepGraphCache<B> {
                                 );
                                 self.dev.destroy_step_graph(handle);
                                 self.fallbacks += 1;
+                                self.state = TrainStepGraphState::Fallback;
                                 self.entries.push((k, StepGraphSlot::Disabled));
                             }
                         },
@@ -289,6 +443,7 @@ impl<B: Backend> StepGraphCache<B> {
                                 "whole-step CUDA graph capture failed; falling back to eager"
                             );
                             self.fallbacks += 1;
+                            self.state = TrainStepGraphState::Fallback;
                             self.entries.push((k, StepGraphSlot::Disabled));
                         }
                     }
@@ -306,6 +461,9 @@ impl<B: Backend> StepGraphCache<B> {
                 }
             }
             self.entries.push((key, StepGraphSlot::WarmingUp));
+            if self.state != TrainStepGraphState::Captured {
+                self.state = TrainStepGraphState::Warmup;
+            }
         }
 
         let mut batch = self.dev.begin_batch()?;
@@ -315,7 +473,7 @@ impl<B: Backend> StepGraphCache<B> {
     }
 }
 
-impl<B: Backend> Drop for StepGraphCache<B> {
+impl<B: Backend> Drop for TrainStepGraph<B> {
     fn drop(&mut self) {
         self.invalidate_all();
     }

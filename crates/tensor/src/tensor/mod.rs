@@ -22,6 +22,7 @@ mod fused_ops;
 mod fused_rope_conv;
 mod io;
 mod linalg;
+mod linalg_bf16;
 mod ops_elementwise;
 mod ops_reduce_index;
 mod spectral;

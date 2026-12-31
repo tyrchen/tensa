@@ -16,13 +16,15 @@ use tensa_core::Backend;
 use tensa_lm_train::{
     AsrArchKind, AutAsrModelSpec, AutAsrTrainConfig, AutAsrTrainer, BaseQuantMode as LmQuantMode,
     BidirectionalRerankerModel, CausalLmConfig, CausalLmFamily, MultimodalWrapperConfig,
-    RerankerConfig, RerankerTrainConfig, RerankerTrainer, TrainPlanMode, TrainPlanRequest,
-    count_jsonl_examples, detect_asr_arch, estimate_aut_asr_plan, estimate_training_plan,
-    format_colt_metric_line, load_asr_pairs_jsonl, load_asr_samples_for_model_dir,
-    load_reranker_jsonl_with_model_dir, parse_submodule_policy,
+    RerankerConfig, RerankerTrainConfig, RerankerTrainer, TeacherScoreConfig, TrainPlanMode,
+    TrainPlanRequest, count_jsonl_examples, detect_asr_arch, estimate_aut_asr_plan,
+    estimate_training_plan, format_colt_metric_line, load_asr_pairs_jsonl,
+    load_asr_samples_for_model_dir, load_reranker_jsonl_with_model_dir,
+    load_reranker_records_jsonl, parse_submodule_policy, save_reranker_records_jsonl,
+    score_reranker_records_with_teacher,
 };
 
-use super::{TrainAsrArgs, TrainRerankerArgs, resolve_causal_lm_dir};
+use super::{TrainAsrArgs, TrainRerankerArgs, parse_lm_quant, resolve_causal_lm_dir};
 use crate::train_ops::{TrainRunGuard, TrainRunStore, probe_local_vram_budget_bytes};
 
 /// Executes `tensa train asr`, auto-detecting `AuT` (`Qwen3-ASR` style) vs `Cohere` ASR
@@ -527,10 +529,65 @@ pub(super) fn run_train_reranker(args: TrainRerankerArgs) -> Result<()> {
         tensa::DefaultBackend::open()
             .context("failed to initialize compute backend for reranker")?,
     );
+    let train_data_path = if let Some(ref teacher_spec) = args.teacher {
+        if let Some(ref cache_path) = args.teacher_cache
+            && cache_path.is_file()
+        {
+            cache_path.clone()
+        } else {
+            let teacher_dir = resolve_causal_lm_dir(teacher_spec)?;
+            let teacher_quant = parse_lm_quant(&args.teacher_quant, 64)?;
+            let mut records = load_reranker_records_jsonl(&args.data)?;
+            let mut last_log = Instant::now();
+            let t_cfg = TeacherScoreConfig {
+                base_blend: args.teacher_base_blend,
+                ..TeacherScoreConfig::default()
+            };
+            let scored = score_reranker_records_with_teacher(
+                Arc::clone(&backend),
+                &teacher_dir,
+                teacher_quant,
+                &mut records,
+                &t_cfg,
+                |done, total| {
+                    if done == total || last_log.elapsed().as_secs_f64() >= 5.0 {
+                        last_log = Instant::now();
+                        let mut out = io::stdout().lock();
+                        let _ = writeln!(
+                            out,
+                            "{}",
+                            format_colt_metric_line("teacher_score", done, total, None, None, None)
+                        );
+                        let _ = out.flush();
+                    }
+                },
+            )?;
+            let out_cache = args
+                .teacher_cache
+                .clone()
+                .unwrap_or_else(|| args.out.join("teacher_scored_train.jsonl"));
+            save_reranker_records_jsonl(&out_cache, &records)?;
+            let mut out = io::stdout().lock();
+            let _ = writeln!(
+                out,
+                "tensa train reranker | teacher={} ({}) | scored_groups={scored}/{} -> {}",
+                teacher_spec,
+                args.teacher_quant,
+                records.len(),
+                out_cache.display()
+            );
+            let _ = out.flush();
+            out_cache
+        }
+    } else {
+        args.data.clone()
+    };
+
     let dev =
         Device::new(Arc::clone(&backend)).map_err(|e| anyhow::anyhow!("device init error: {e}"))?;
 
-    let train_groups = load_reranker_jsonl_with_model_dir(&args.data, Some(&model_dir), &rr_cfg)?;
+    let train_groups =
+        load_reranker_jsonl_with_model_dir(&train_data_path, Some(&model_dir), &rr_cfg)?;
     let eval_groups = match &args.eval_data {
         Some(p) => Some(load_reranker_jsonl_with_model_dir(
             p,
@@ -550,10 +607,13 @@ pub(super) fn run_train_reranker(args: TrainRerankerArgs) -> Result<()> {
             lr: args.lr,
             weight_decay: args.weight_decay,
             max_grad_norm: args.grad_clip,
-            ce_weight: 1.0,
+            ce_weight: args.ce_weight,
             teacher_kl_weight: args.teacher_kl_coef,
             teacher_temperature: args.teacher_temperature,
             base_score_weight: args.base_score_weight,
+            head_lr_mult: args.head_lr_mult,
+            qat_start_frac: args.qat_start_frac,
+            warmup_frac: args.warmup_frac,
         },
     )?;
 
@@ -692,9 +752,17 @@ mod tests {
             lr: 1e-4,
             weight_decay: 0.01,
             grad_clip: 1.0,
+            ce_weight: 1.0,
             teacher_kl_coef: 0.2,
             teacher_temperature: 1.5,
+            teacher: None,
+            teacher_quant: "q4".to_owned(),
+            teacher_cache: None,
+            teacher_base_blend: 0.0,
             base_score_weight: 0.1,
+            head_lr_mult: 5.0,
+            qat_start_frac: 0.5,
+            warmup_frac: 0.05,
             qat_bits: Some(4),
             qat_group_size: 64,
             seed: 42,

@@ -157,9 +157,11 @@ struct Fp8ExPlanKey {
     has_amax: bool,
 }
 
-/// Cache key for strided-batched FP32/TF32 GEMM plans (`clade:DES-539` §1A).
+/// Cache key for strided-batched FP32/TF32/BF16/F16 GEMM plans (`clade:DES-539` §1A).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct StridedBmmPlanKey {
+    in_dtype: DType,
+    out_dtype: DType,
     batch_count: usize,
     m: usize,
     n: usize,
@@ -219,6 +221,7 @@ pub(crate) struct CublasLtFp8 {
     disk_cache_dirty: bool,
     fp8_plan_cache: HashMap<AlgoKey, CachedGeneralPlan>,
     bf16_plan_cache: HashMap<AlgoKey, CachedGeneralPlan>,
+    int8_plan_cache: HashMap<(usize, usize, usize), CachedGeneralPlan>,
     general_plan_cache: HashMap<GeneralAlgoKey, CachedGeneralPlan>,
     strided_bmm_plan_cache: HashMap<StridedBmmPlanKey, CachedGeneralPlan>,
     fp8_ex_plan_cache: HashMap<Fp8ExPlanKey, CachedGeneralPlan>,
@@ -235,6 +238,7 @@ impl fmt::Debug for CublasLtFp8 {
             .field("workspace_mib", &(self.workspace_bytes / (1024 * 1024)))
             .field("cached_fp8_plans", &self.fp8_plan_cache.len())
             .field("cached_bf16_plans", &self.bf16_plan_cache.len())
+            .field("cached_int8_plans", &self.int8_plan_cache.len())
             .finish_non_exhaustive()
     }
 }
@@ -254,6 +258,7 @@ impl Drop for CublasLtFp8 {
         // Destroy cached descriptors before destroying the cuBLASLt handle.
         self.fp8_plan_cache.clear();
         self.bf16_plan_cache.clear();
+        self.int8_plan_cache.clear();
         self.general_plan_cache.clear();
         self.strided_bmm_plan_cache.clear();
         self.fp8_ex_plan_cache.clear();
@@ -377,6 +382,7 @@ impl CublasLtFp8 {
             disk_cache_dirty: false,
             fp8_plan_cache: HashMap::new(),
             bf16_plan_cache: HashMap::new(),
+            int8_plan_cache: HashMap::new(),
             general_plan_cache: HashMap::new(),
             strided_bmm_plan_cache: HashMap::new(),
             fp8_ex_plan_cache: HashMap::new(),
@@ -912,6 +918,201 @@ impl CublasLtFp8 {
         }
     }
 
+    /// Executes row-major `Y[M, N] = X[M, K] @ W[N, K]^T` on SM75+ INT8 Tensor Cores
+    /// (`CUDA_R_8I x CUDA_R_8I -> CUDA_R_32I`, `CUBLAS_COMPUTE_32I`, `clade:DES-578` §4).
+    ///
+    /// Column-major mapping: `Y_col[N, M] = W_col[K, N]^T @ X_col[K, M]` (`OP_T` on `A = W`,
+    /// `OP_N` on `B = X`). Requires `k % 4 == 0` and `n % 4 == 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn int8_gemm_i32(
+        &mut self,
+        stream: &CudaStream,
+        ws_slot: usize,
+        x_i8_ptr: cu_sys::CUdeviceptr,
+        w_i8_ptr: cu_sys::CUdeviceptr,
+        out_i32_ptr: cu_sys::CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        let m_i64 = i64::try_from(m).map_err(|_| BackendError::InvalidArgs {
+            kernel: "cublaslt_int8_gemm_i32",
+            reason: format!("m={m} overflows i64"),
+        })?;
+        let n_i64 = i64::try_from(n).map_err(|_| BackendError::InvalidArgs {
+            kernel: "cublaslt_int8_gemm_i32",
+            reason: format!("n={n} overflows i64"),
+        })?;
+        let k_i64 = i64::try_from(k).map_err(|_| BackendError::InvalidArgs {
+            kernel: "cublaslt_int8_gemm_i32",
+            reason: format!("k={k} overflows i64"),
+        })?;
+
+        let check = |op: &'static str, st: sys::cublasStatus_t| -> Result<()> {
+            if st == sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                Ok(())
+            } else {
+                Err(BackendError::Execution(format!(
+                    "cublasLt INT8 {op} failed with status {st:?} (m={m}, n={n}, k={k})"
+                )))
+            }
+        };
+
+        let key = (m, n, k);
+        let (ws_ptr, ws_bytes) = self.workspace_slice(ws_slot);
+
+        // SAFETY: All device pointers have been bounds-checked by the caller, cached descriptors
+        // are owned by `self.int8_plan_cache` and destroyed before `self.handle`, and `stream`
+        // belongs to the same CUDA context as `self.handle`.
+        #[allow(unsafe_code)]
+        unsafe {
+            if !self.int8_plan_cache.contains_key(&key) {
+                let mut matmul_desc: sys::cublasLtMatmulDesc_t = ptr::null_mut();
+                let mut a_desc: sys::cublasLtMatrixLayout_t = ptr::null_mut();
+                let mut b_desc: sys::cublasLtMatrixLayout_t = ptr::null_mut();
+                let mut d_desc: sys::cublasLtMatrixLayout_t = ptr::null_mut();
+
+                let build = (|| -> Result<CachedGeneralPlan> {
+                    check(
+                        "MatmulDescCreate",
+                        sys::cublasLtMatmulDescCreate(
+                            &raw mut matmul_desc,
+                            cublasComputeType_t::CUBLAS_COMPUTE_32I,
+                            cudaDataType_t::CUDA_R_32I,
+                        ),
+                    )?;
+                    let op_t: i32 = 1; // CUBLAS_OP_T
+                    let op_n: i32 = 0; // CUBLAS_OP_N
+                    check(
+                        "TRANSA",
+                        sys::cublasLtMatmulDescSetAttribute(
+                            matmul_desc,
+                            sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSA,
+                            (&raw const op_t).cast::<c_void>(),
+                            std::mem::size_of_val(&op_t),
+                        ),
+                    )?;
+                    check(
+                        "TRANSB",
+                        sys::cublasLtMatmulDescSetAttribute(
+                            matmul_desc,
+                            sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSB,
+                            (&raw const op_n).cast::<c_void>(),
+                            std::mem::size_of_val(&op_n),
+                        ),
+                    )?;
+                    check(
+                        "LayoutA",
+                        sys::cublasLtMatrixLayoutCreate(
+                            &raw mut a_desc,
+                            cudaDataType_t::CUDA_R_8I,
+                            k_i64 as u64,
+                            n_i64 as u64,
+                            k_i64,
+                        ),
+                    )?;
+                    check(
+                        "LayoutB",
+                        sys::cublasLtMatrixLayoutCreate(
+                            &raw mut b_desc,
+                            cudaDataType_t::CUDA_R_8I,
+                            k_i64 as u64,
+                            m_i64 as u64,
+                            k_i64,
+                        ),
+                    )?;
+                    check(
+                        "LayoutD",
+                        sys::cublasLtMatrixLayoutCreate(
+                            &raw mut d_desc,
+                            cudaDataType_t::CUDA_R_32I,
+                            n_i64 as u64,
+                            m_i64 as u64,
+                            n_i64,
+                        ),
+                    )?;
+                    let mut heur =
+                        std::mem::MaybeUninit::<sys::cublasLtMatmulHeuristicResult_t>::zeroed();
+                    let mut returned_results: i32 = 0;
+                    check(
+                        "AlgoGetHeuristic",
+                        sys::cublasLtMatmulAlgoGetHeuristic(
+                            self.handle,
+                            matmul_desc,
+                            a_desc,
+                            b_desc,
+                            d_desc,
+                            d_desc,
+                            self.pref,
+                            1,
+                            heur.as_mut_ptr(),
+                            &raw mut returned_results,
+                        ),
+                    )?;
+                    if returned_results <= 0 {
+                        return Err(BackendError::Execution(format!(
+                            "cublasLt found no INT8 algorithm for m={m}, n={n}, k={k}"
+                        )));
+                    }
+                    Ok(CachedGeneralPlan {
+                        matmul_desc,
+                        a_desc,
+                        b_desc,
+                        d_desc,
+                        algo: heur.assume_init().algo,
+                    })
+                })();
+                match build {
+                    Ok(plan) => {
+                        self.int8_plan_cache.insert(key, plan);
+                    }
+                    Err(err) => {
+                        if !d_desc.is_null() {
+                            let _ = sys::cublasLtMatrixLayoutDestroy(d_desc);
+                        }
+                        if !b_desc.is_null() {
+                            let _ = sys::cublasLtMatrixLayoutDestroy(b_desc);
+                        }
+                        if !a_desc.is_null() {
+                            let _ = sys::cublasLtMatrixLayoutDestroy(a_desc);
+                        }
+                        if !matmul_desc.is_null() {
+                            let _ = sys::cublasLtMatmulDescDestroy(matmul_desc);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+
+            let plan = self.int8_plan_cache.get(&key).ok_or_else(|| {
+                BackendError::Execution("missing cached cuBLASLt INT8 plan".to_owned())
+            })?;
+            let host_alpha: i32 = 1;
+            let host_beta: i32 = 0;
+            check(
+                "Matmul",
+                sys::cublasLtMatmul(
+                    self.handle,
+                    plan.matmul_desc,
+                    (&raw const host_alpha).cast::<c_void>(),
+                    w_i8_ptr as *const c_void,
+                    plan.a_desc,
+                    x_i8_ptr as *const c_void,
+                    plan.b_desc,
+                    (&raw const host_beta).cast::<c_void>(),
+                    out_i32_ptr as *const c_void,
+                    plan.d_desc,
+                    out_i32_ptr as *mut c_void,
+                    plan.d_desc,
+                    &raw const plan.algo,
+                    ws_ptr,
+                    ws_bytes,
+                    stream.cu_stream().cast(),
+                ),
+            )
+        }
+    }
+
     #[inline]
     const fn workspace_slice(&self, ws_slot: usize) -> (*mut c_void, usize) {
         let offset = (ws_slot % CUBLASLT_WORKSPACE_SLOTS) * self.workspace_bytes;
@@ -938,6 +1139,23 @@ impl CublasLtFp8 {
         desc: GemmDescriptor,
         allow_tf32: bool,
     ) -> Result<()> {
+        if desc.in_dtype == DType::I8
+            && desc.out_dtype == DType::I32
+            && desc.layout == GemmLayout::Nt
+            && bias_ptr.is_none()
+        {
+            if (desc.alpha - 1.0).abs() != 0.0 || desc.beta != 0.0 {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "cublaslt_int8_gemm_i32",
+                    reason: format!(
+                        "INT8 cuBLASLt GEMM requires alpha=1.0 and beta=0.0, got alpha={}, beta={}",
+                        desc.alpha, desc.beta
+                    ),
+                });
+            }
+            return self
+                .int8_gemm_i32(stream, ws_slot, a_ptr, b_ptr, c_ptr, desc.m, desc.n, desc.k);
+        }
         let to_cuda_dt = |dt: DType| -> Result<cudaDataType_t> {
             match dt {
                 DType::F32 => Ok(cudaDataType_t::CUDA_R_32F),
@@ -1543,14 +1761,15 @@ impl CublasLtFp8 {
         }
     }
 
-    /// Executes a strided 2D-batched (`[batch, heads]`) row-major FP32/TF32 GEMM via cached
-    /// `cublasLtMatmul` strided-batched descriptors (`clade:DES-539` §1A).
+    /// Executes a strided 2D-batched (`[batch, heads]`) row-major typed (`BF16`/`F16`/`F32`) GEMM
+    /// via cached `cublasLtMatmul` strided-batched descriptors with FP32 Tensor Core accumulation
+    /// (`clade:DES-539` §1A).
     ///
     /// Folds `[batch, heads]` into a single `cublasLtMatmul` when strides are 1D-foldable, and
     /// otherwise reuses the same cached `batch_count = heads` plan across `batch` outer iterations
     /// (covering `[B, S, H, D]` attention layouts with zero intermediate transposes).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn strided_bmm_f32(
+    pub(crate) fn strided_bmm_typed(
         &mut self,
         stream: &CudaStream,
         ws_slot: usize,
@@ -1558,11 +1777,28 @@ impl CublasLtFp8 {
         b_ptr: cu_sys::CUdeviceptr,
         c_ptr: cu_sys::CUdeviceptr,
         desc: StridedBmmDescriptor,
+        in_dtype: DType,
+        out_dtype: DType,
         allow_tf32: bool,
     ) -> Result<()> {
         if desc.batch == 0 || desc.heads == 0 || desc.m == 0 || desc.n == 0 || desc.k == 0 {
             return Ok(());
         }
+        let to_cuda_dt = |dt: DType| -> Result<cudaDataType_t> {
+            match dt {
+                DType::F32 => Ok(cudaDataType_t::CUDA_R_32F),
+                DType::BF16 => Ok(cudaDataType_t::CUDA_R_16BF),
+                DType::F16 => Ok(cudaDataType_t::CUDA_R_16F),
+                other => Err(BackendError::InvalidArgs {
+                    kernel: "CublasLtFp8::strided_bmm_typed",
+                    reason: format!("unsupported strided_bmm dtype {other:?}"),
+                }),
+            }
+        };
+        let in_cu_dt = to_cuda_dt(in_dtype)?;
+        let out_cu_dt = to_cuda_dt(out_dtype)?;
+        let use_tf32 = allow_tf32 && in_dtype == DType::F32 && out_dtype == DType::F32;
+
         let fold_1d = desc.batch == 1
             || desc.heads == 1
             || (desc.a_batch_stride == desc.heads.saturating_mul(desc.a_head_stride)
@@ -1598,6 +1834,8 @@ impl CublasLtFp8 {
         };
 
         let key = StridedBmmPlanKey {
+            in_dtype,
+            out_dtype,
             batch_count,
             m: desc.m,
             n: desc.n,
@@ -1610,7 +1848,7 @@ impl CublasLtFp8 {
             c_batch_offset: c_b_stride,
             trans_a: desc.trans_a,
             trans_b: desc.trans_b,
-            use_tf32: allow_tf32,
+            use_tf32,
         };
 
         let check = |what: &'static str, st: sys::cublasStatus_t| -> Result<()> {
@@ -1628,7 +1866,7 @@ impl CublasLtFp8 {
         #[allow(unsafe_code)]
         unsafe {
             if !self.strided_bmm_plan_cache.contains_key(&key) {
-                let compute_type = if allow_tf32 {
+                let compute_type = if use_tf32 {
                     cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_TF32
                 } else {
                     cublasComputeType_t::CUBLAS_COMPUTE_32F
@@ -1650,7 +1888,7 @@ impl CublasLtFp8 {
                 let b_ld = desc.a_row_stride as i64;
                 let d_ld = desc.c_row_stride as i64;
                 let bc_i32 = i32::try_from(batch_count).map_err(|_| BackendError::InvalidArgs {
-                    kernel: "CublasLtFp8::strided_bmm_f32",
+                    kernel: "CublasLtFp8::strided_bmm_typed",
                     reason: format!("batch_count overflow: {batch_count}"),
                 })?;
                 let a_off_i64 = b_b_stride as i64;
@@ -1694,7 +1932,7 @@ impl CublasLtFp8 {
                             "LayoutA",
                             sys::cublasLtMatrixLayoutCreate(
                                 &raw mut a_desc,
-                                cudaDataType_t::CUDA_R_32F,
+                                in_cu_dt,
                                 a_rows as u64,
                                 a_cols as u64,
                                 a_ld,
@@ -1704,7 +1942,7 @@ impl CublasLtFp8 {
                             "LayoutB",
                             sys::cublasLtMatrixLayoutCreate(
                                 &raw mut b_desc,
-                                cudaDataType_t::CUDA_R_32F,
+                                in_cu_dt,
                                 b_rows as u64,
                                 b_cols as u64,
                                 b_ld,
@@ -1714,7 +1952,7 @@ impl CublasLtFp8 {
                             "LayoutD",
                             sys::cublasLtMatrixLayoutCreate(
                                 &raw mut d_desc,
-                                cudaDataType_t::CUDA_R_32F,
+                                out_cu_dt,
                                 desc.n as u64,
                                 desc.m as u64,
                                 d_ld,
@@ -1796,15 +2034,17 @@ impl CublasLtFp8 {
 
                 let plan = match build_plan(compute_type)? {
                     Some(p) => p,
-                    None if allow_tf32 => build_plan(cublasComputeType_t::CUBLAS_COMPUTE_32F)?
+                    None if use_tf32 => build_plan(cublasComputeType_t::CUBLAS_COMPUTE_32F)?
                         .ok_or_else(|| {
                             BackendError::Execution(format!(
-                                "cublasLt found no strided_bmm algorithm for {desc:?}"
+                                "cublasLt found no strided_bmm algorithm for {desc:?} \
+                                 ({in_dtype:?}->{out_dtype:?})"
                             ))
                         })?,
                     None => {
                         return Err(BackendError::Execution(format!(
-                            "cublasLt found no strided_bmm algorithm for {desc:?}"
+                            "cublasLt found no strided_bmm algorithm for {desc:?} \
+                             ({in_dtype:?}->{out_dtype:?})"
                         )));
                     }
                 };
@@ -1816,9 +2056,11 @@ impl CublasLtFp8 {
             })?;
             let host_alpha: f32 = desc.alpha;
             let host_beta: f32 = desc.beta;
-            let a_outer_bytes = (desc.a_batch_stride as u64).saturating_mul(4);
-            let b_outer_bytes = (desc.b_batch_stride as u64).saturating_mul(4);
-            let c_outer_bytes = (desc.c_batch_stride as u64).saturating_mul(4);
+            let in_elem_bytes = in_dtype.byte_size() as u64;
+            let out_elem_bytes = out_dtype.byte_size() as u64;
+            let a_outer_bytes = (desc.a_batch_stride as u64).saturating_mul(in_elem_bytes);
+            let b_outer_bytes = (desc.b_batch_stride as u64).saturating_mul(in_elem_bytes);
+            let c_outer_bytes = (desc.c_batch_stride as u64).saturating_mul(out_elem_bytes);
 
             for bi in 0..outer_loops {
                 let bi_u64 = bi as u64;

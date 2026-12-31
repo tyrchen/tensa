@@ -120,6 +120,7 @@ impl<B: Backend> CausalFullTrainer<B> {
         if let Some(e) = err {
             return Err(e);
         }
+        self.invalidate_step_graphs();
         self.write_device_step(snap.step)?;
         Ok(())
     }
@@ -371,6 +372,7 @@ impl<B: Backend> CausalFullTrainer<B> {
             return Err(e);
         }
         batch.commit_and_wait()?;
+        self.invalidate_step_graphs();
         self.write_device_step(meta.step)?;
         self.zero_grad()?;
         Ok(meta)

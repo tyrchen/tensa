@@ -17,7 +17,7 @@ use std::{
     fmt,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -160,6 +160,30 @@ struct Fp8StateInner<B: Backend> {
     scratch_amax: B::Buffer,
 }
 
+/// Active execution backend path for [`Fp8LinearState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fp8ExecutionPath {
+    /// Native CUDA `sm_89+` hardware FP8 Tensor Core (`cuBLASLt` `F8E4M3`/`F8E5M2`).
+    HardwareTensorCore,
+    /// Numerically faithful FP8 quantize/dequantize fallback (`sm_80` / Apple Metal / CPU).
+    EmulatedDequant,
+    /// Circuit-breaker tripped to native BF16 (`nan_strikes >= max_nan_strikes` or forced).
+    Bf16CircuitBreaker,
+}
+
+/// Runtime execution telemetry counters for [`Fp8LinearState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Fp8LinearStats {
+    /// Whether the underlying device supports native `sm_89+` hardware FP8 Tensor Cores.
+    pub hardware_fp8_supported: bool,
+    /// Number of GEMM launches executed via native hardware FP8 Tensor Cores.
+    pub hw_fp8_gemms: u64,
+    /// Number of GEMM launches executed via exact FP8 dequantization fallback.
+    pub emulated_fp8_gemms: u64,
+    /// Number of `linear_fp8` calls routed through BF16 circuit-breaker fallback.
+    pub bf16_fallback_calls: u64,
+}
+
 /// Persistent per-layer FP8 delayed scaling state (`X` E4M3, `W` E4M3, `dY` E5M2) with automatic
 /// `max_nan_strikes` BF16 circuit-breaker fallback (`clade:PLAN-125` PR-6.2).
 pub struct Fp8LinearState<B: Backend> {
@@ -168,6 +192,9 @@ pub struct Fp8LinearState<B: Backend> {
     cfg: Fp8LinearConfig,
     inner: Mutex<Fp8StateInner<B>>,
     fallen_back_to_bf16: AtomicBool,
+    hw_fp8_gemms: AtomicU64,
+    emulated_fp8_gemms: AtomicU64,
+    bf16_fallback_calls: AtomicU64,
 }
 
 impl<B: Backend> fmt::Debug for Fp8LinearState<B> {
@@ -205,7 +232,41 @@ impl<B: TrainBackend> Fp8LinearState<B> {
                 scratch_amax,
             }),
             fallen_back_to_bf16: AtomicBool::new(false),
+            hw_fp8_gemms: AtomicU64::new(0),
+            emulated_fp8_gemms: AtomicU64::new(0),
+            bf16_fallback_calls: AtomicU64::new(0),
         }))
+    }
+
+    /// Returns `true` when the attached device supports native CUDA `sm_89+` FP8 Tensor Cores.
+    #[must_use]
+    pub fn is_hardware_fp8_supported(&self) -> bool {
+        let caps = self.backend.caps();
+        caps.kind == tensa_core::DeviceKind::Cuda
+            && caps.compute_capability.is_some_and(|cc| cc >= (8, 9))
+    }
+
+    /// Returns the active execution path that the next `linear_fp8` call will select.
+    #[must_use]
+    pub fn execution_path(&self) -> Fp8ExecutionPath {
+        if self.is_fallen_back_to_bf16() {
+            Fp8ExecutionPath::Bf16CircuitBreaker
+        } else if self.is_hardware_fp8_supported() {
+            Fp8ExecutionPath::HardwareTensorCore
+        } else {
+            Fp8ExecutionPath::EmulatedDequant
+        }
+    }
+
+    /// Snapshot of hardware vs emulated vs BF16 fallback execution counts.
+    #[must_use]
+    pub fn stats(&self) -> Fp8LinearStats {
+        Fp8LinearStats {
+            hardware_fp8_supported: self.is_hardware_fp8_supported(),
+            hw_fp8_gemms: self.hw_fp8_gemms.load(Ordering::Relaxed),
+            emulated_fp8_gemms: self.emulated_fp8_gemms.load(Ordering::Relaxed),
+            bf16_fallback_calls: self.bf16_fallback_calls.load(Ordering::Relaxed),
+        }
     }
 
     /// Returns `true` if the layer has tripped its `max_nan_strikes` circuit breaker and switched
@@ -256,7 +317,7 @@ impl<B: TrainBackend> Fp8LinearState<B> {
 #[allow(clippy::too_many_arguments)]
 fn fp8_nt_gemm_with_fallback<B: PrimBackend + TrainBackend>(
     device: &Device<B>,
-    ops: &SharedFp8TrainOps<B>,
+    state: &Fp8LinearState<B>,
     a_fp8: &B::Buffer,
     b_fp8: &B::Buffer,
     a_inv_scale: &B::Buffer,
@@ -270,6 +331,7 @@ fn fp8_nt_gemm_with_fallback<B: PrimBackend + TrainBackend>(
     out_dtype: DType,
     fast_accum: bool,
 ) -> Result<Tensor<B>> {
+    let ops = &state.ops;
     let backend = device.backend();
     let out_elem_b = out_dtype.byte_size();
     let out_buf = Arc::new(
@@ -333,6 +395,7 @@ fn fp8_nt_gemm_with_fallback<B: PrimBackend + TrainBackend>(
         false
     };
     if hw_ok {
+        state.hw_fp8_gemms.fetch_add(1, Ordering::Relaxed);
         return Ok(Tensor::from_storage(
             device.clone(),
             out_buf,
@@ -340,6 +403,8 @@ fn fp8_nt_gemm_with_fallback<B: PrimBackend + TrainBackend>(
             out_dtype,
         )?);
     }
+
+    state.emulated_fp8_gemms.fetch_add(1, Ordering::Relaxed);
 
     // Portable path (CPU / Apple Metal / pre-SM89): dequantize the exact FP8 operands with the
     // exact delayed inv_scales on device and multiply so FP8 numerical semantics are 100% faithful.
@@ -513,7 +578,7 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for LinearFp8Fn<B> {
 
         let y = fp8_nt_gemm_with_fallback(
             &device,
-            &self.state.ops,
+            self.state.as_ref(),
             x_fp8.buffer(),
             w_fp8.buffer(),
             &guard.x_slot.scale_buf,
@@ -708,7 +773,7 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for LinearFp8Fn<B> {
         // Mixed FP8 backward GEMMs (`F8E5M2 × F8E4M3` in TN layout!).
         let dx = fp8_nt_gemm_with_fallback(
             &device,
-            &self.state.ops,
+            self.state.as_ref(),
             dy_e5m2.buffer(),
             w_t_e4m3.buffer(),
             &guard.dy_slot.scale_buf,
@@ -724,7 +789,7 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for LinearFp8Fn<B> {
         )?;
         let dw = fp8_nt_gemm_with_fallback(
             &device,
-            &self.state.ops,
+            self.state.as_ref(),
             dy_t_e5m2.buffer(),
             x_t_e4m3.buffer(),
             &guard.dy_slot.scale_buf,
@@ -788,6 +853,7 @@ pub fn linear_fp8<B: PrimBackend + TrainBackend>(
     state: &Arc<Fp8LinearState<B>>,
 ) -> Result<Variable<B>> {
     if state.is_fallen_back_to_bf16() {
+        state.bf16_fallback_calls.fetch_add(1, Ordering::Relaxed);
         let xb = crate::amp::autocast_var(x, DType::BF16)?;
         let wb = crate::amp::autocast_var(weight, DType::BF16)?;
         let bb = bias
