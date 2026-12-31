@@ -7,8 +7,8 @@ use std::{any::Any, path::PathBuf, sync::Arc};
 
 use tensa_core::Backend;
 use tensa_groova::{
-    GenerationRequest as GroovaGenRequest, GroovaEngine, Precision as GroovaPrecision,
-    ProgressEvent as GroovaProgressEvent, encode_stereo_wav_bytes,
+    GenerationRequest as GroovaGenRequest, GroovaEngine, OdeSolver as GroovaOdeSolver,
+    Precision as GroovaPrecision, ProgressEvent as GroovaProgressEvent, encode_stereo_wav_bytes,
 };
 use tensa_runtime::{
     JobState, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, Result as RuntimeResult,
@@ -155,6 +155,9 @@ pub(crate) struct GroovaJobParams {
     pub cot: bool,
     pub inference_timesteps: Option<usize>,
     pub cfg_value: Option<f32>,
+    pub ode_solver: Option<GroovaOdeSolver>,
+    pub cfg_end_ratio: Option<f32>,
+    pub dit_cache_stride: Option<usize>,
     pub preset_id: Option<String>,
     pub title: String,
 }
@@ -199,6 +202,9 @@ pub(crate) async fn run_groova_music_job(
         .max_len(max_len)
         .inference_timesteps(params.inference_timesteps.unwrap_or(40))
         .cfg_value(params.cfg_value.unwrap_or(1.5))
+        .ode_solver(params.ode_solver.unwrap_or_default())
+        .cfg_end_ratio(params.cfg_end_ratio.unwrap_or(1.0))
+        .dit_cache_stride(params.dit_cache_stride.unwrap_or(1))
         .cot(params.cot)
         .seed(params.seed.unwrap_or(42))
         .build();

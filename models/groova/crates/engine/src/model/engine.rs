@@ -841,6 +841,9 @@ impl GroovaEngine {
             apg_eta: req.apg_eta,
             apg_momentum: req.apg_momentum,
             apg_norm_threshold: req.apg_norm_threshold,
+            ode_solver: req.ode_solver,
+            cfg_end_ratio: req.cfg_end_ratio,
+            dit_cache_stride: req.dit_cache_stride,
         };
 
         // Split long ODE schedules across async-chained batches of <= 20 steps so every batch

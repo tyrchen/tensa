@@ -81,8 +81,8 @@ describe("MusicPage multi-model GroovaMusic support", () => {
     expect(screen.getAllByText(/inclusionAI\/GroovaMusic/).length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText("2. FlowHead DiT")).toBeTruthy();
 
-    // Adjust GroovaMusic CFM steps to 40 and submit
-    fireEvent.click(screen.getByText("40 Official"));
+    // Select Fast AB2 preset (14 steps, AB2 solver, 70% CFG interval, cache=1) and submit
+    fireEvent.click(screen.getByText(/Fast AB2/));
     fireEvent.click(screen.getByText(/Compose Music/));
 
     await waitFor(() => {
@@ -90,7 +90,10 @@ describe("MusicPage multi-model GroovaMusic support", () => {
     });
     const submittedPayload = submittedPayloads[0];
     expect(submittedPayload.model).toBe("groova-music");
-    expect(submittedPayload.inferenceTimesteps).toBe(40);
+    expect(submittedPayload.inferenceTimesteps).toBe(14);
+    expect(submittedPayload.odeSolver).toBe("ab2");
+    expect(submittedPayload.cfgEndRatio).toBe(0.7);
+    expect(submittedPayload.ditCacheStride).toBe(1);
     expect(submittedPayload.cfgValue).toBe(1.5);
     expect(submittedPayload.bpm).toBeUndefined();
     expect(submittedPayload.mode).toBeUndefined();

@@ -408,6 +408,15 @@ struct MusicGenerationApiRequest {
     /// Optional Classifier-Free Guidance scale (GroovaMusic).
     #[serde(default, alias = "cfg_value")]
     cfg_value: Option<f32>,
+    /// Optional ODE solver (`euler` | `ab2`, GroovaMusic).
+    #[serde(default, alias = "ode_solver")]
+    ode_solver: Option<tensa_groova::OdeSolver>,
+    /// Optional late-step CFG cutoff ratio in `(0.0, 1.0]` (GroovaMusic).
+    #[serde(default, alias = "cfg_end_ratio")]
+    cfg_end_ratio: Option<f32>,
+    /// Optional DiT deep-layer residual cache stride in `1..=4` (GroovaMusic).
+    #[serde(default, alias = "dit_cache_stride")]
+    dit_cache_stride: Option<usize>,
 }
 
 fn resolve_music_model_id(
@@ -546,6 +555,24 @@ async fn handle_create_music_job(
             format!("cfg_value ({cfg}) must be finite and >= 0"),
         );
     }
+    if let Some(ratio) = req.cfg_end_ratio
+        && (!ratio.is_finite() || ratio <= 0.0 || ratio > 1.0)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_cfg_end_ratio",
+            format!("cfg_end_ratio ({ratio}) must be in (0.0, 1.0]"),
+        );
+    }
+    if let Some(stride) = req.dit_cache_stride
+        && (stride == 0 || stride > 4)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_dit_cache_stride",
+            format!("dit_cache_stride ({stride}) must be in 1..=4"),
+        );
+    }
 
     let exec_mode = req.mode.unwrap_or_default();
     let mode_label = match exec_mode {
@@ -629,6 +656,9 @@ async fn handle_create_music_job(
                     cot: req.use_abc,
                     inference_timesteps: req.inference_timesteps,
                     cfg_value: req.cfg_value,
+                    ode_solver: req.ode_solver,
+                    cfg_end_ratio: req.cfg_end_ratio,
+                    dit_cache_stride: req.dit_cache_stride,
                     preset_id: preset_id_opt,
                     title,
                 },

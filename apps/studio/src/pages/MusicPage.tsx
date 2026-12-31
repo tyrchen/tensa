@@ -145,6 +145,9 @@ export function MusicPage({ models, onModelActivity }: MusicPageProps) {
   const [useAbc, setUseAbc] = useState(false);
   const [inferenceTimesteps, setInferenceTimesteps] = useState(20);
   const [cfgValue, setCfgValue] = useState(1.5);
+  const [odeSolver, setOdeSolver] = useState<"euler" | "ab2">("euler");
+  const [cfgEndRatio, setCfgEndRatio] = useState(1.0);
+  const [ditCacheStride, setDitCacheStride] = useState(2);
 
   const maxDurationSecs = isGroovaModel ? 400 : 600;
   useEffect(() => {
@@ -251,6 +254,9 @@ export function MusicPage({ models, onModelActivity }: MusicPageProps) {
       if (isGroovaModel) {
         payload.inferenceTimesteps = clampedSteps;
         payload.cfgValue = clampedCfg;
+        payload.odeSolver = odeSolver;
+        payload.cfgEndRatio = cfgEndRatio;
+        payload.ditCacheStride = ditCacheStride;
       } else {
         payload.bpm =
           parsedBpm !== undefined && Number.isFinite(parsedBpm)
@@ -314,6 +320,9 @@ export function MusicPage({ models, onModelActivity }: MusicPageProps) {
     useAbc,
     inferenceTimesteps,
     cfgValue,
+    odeSolver,
+    cfgEndRatio,
+    ditCacheStride,
     onModelActivity,
     refreshHistory,
   ]);
@@ -442,6 +451,9 @@ export function MusicPage({ models, onModelActivity }: MusicPageProps) {
   const advancedSummary = isGroovaModel
     ? [
         `${inferenceTimesteps} steps`,
+        odeSolver === "ab2" ? "AB2" : "Euler",
+        cfgEndRatio < 1.0 ? `CFG≤${Math.round(cfgEndRatio * 100)}%` : null,
+        ditCacheStride > 1 ? `Cache×${ditCacheStride}` : null,
         `CFG ${cfgValue.toFixed(1)}`,
         seedInput ? `seed ${seedInput}` : null,
         useAbc ? "ABC CoT" : null,
@@ -465,6 +477,9 @@ export function MusicPage({ models, onModelActivity }: MusicPageProps) {
         durationSecs,
         inferenceTimesteps,
         cfgValue,
+        odeSolver,
+        cfgEndRatio,
+        ditCacheStride,
       };
       if (withLyrics && lyrics.trim()) body.lyrics = lyrics.trim();
       if (seedInput.trim()) body.seed = Number(seedInput.trim());
@@ -491,6 +506,9 @@ export function MusicPage({ models, onModelActivity }: MusicPageProps) {
     durationSecs,
     inferenceTimesteps,
     cfgValue,
+    odeSolver,
+    cfgEndRatio,
+    ditCacheStride,
     bpmInput,
     mode,
     seedInput,
@@ -808,24 +826,55 @@ export function MusicPage({ models, onModelActivity }: MusicPageProps) {
                           {inferenceTimesteps}
                         </span>
                       </div>
-                      <div className="flex gap-1.5">
+                      <div className="flex flex-wrap gap-1.5">
                         {[
-                          { steps: 20, label: "20 Fast (~1.03× RT)" },
-                          { steps: 40, label: "40 Official" },
-                        ].map((opt) => (
-                          <button
-                            key={opt.steps}
-                            type="button"
-                            onClick={() => setInferenceTimesteps(opt.steps)}
-                            className={`flex-1 rounded-lg border px-2 py-1 font-mono text-[10px] font-medium transition ${
-                              inferenceTimesteps === opt.steps
-                                ? "border-[#D97757] bg-[#D97757]/12 text-[#C66545] dark:text-[#E89174]"
-                                : "border-[#E5E2D9] bg-[#FAF9F5] text-[#6B6A64] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#9E9C94]"
-                            }`}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
+                          {
+                            label: "Fast AB2 (~1.9× RT)",
+                            steps: 14,
+                            solver: "ab2" as const,
+                            cfgEnd: 0.7,
+                            cache: 1,
+                          },
+                          {
+                            label: "Balanced (~1.7× RT)",
+                            steps: 20,
+                            solver: "euler" as const,
+                            cfgEnd: 1.0,
+                            cache: 2,
+                          },
+                          {
+                            label: "40 Official",
+                            steps: 40,
+                            solver: "euler" as const,
+                            cfgEnd: 1.0,
+                            cache: 1,
+                          },
+                        ].map((opt) => {
+                          const active =
+                            inferenceTimesteps === opt.steps &&
+                            odeSolver === opt.solver &&
+                            Math.abs(cfgEndRatio - opt.cfgEnd) < 0.01 &&
+                            ditCacheStride === opt.cache;
+                          return (
+                            <button
+                              key={opt.label}
+                              type="button"
+                              onClick={() => {
+                                setInferenceTimesteps(opt.steps);
+                                setOdeSolver(opt.solver);
+                                setCfgEndRatio(opt.cfgEnd);
+                                setDitCacheStride(opt.cache);
+                              }}
+                              className={`flex-1 rounded-lg border px-2 py-1 font-mono text-[10px] font-medium transition ${
+                                active
+                                  ? "border-[#D97757] bg-[#D97757]/12 text-[#C66545] dark:text-[#E89174]"
+                                  : "border-[#E5E2D9] bg-[#FAF9F5] text-[#6B6A64] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#9E9C94]"
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
                       </div>
                       <input
                         type="number"
@@ -835,6 +884,58 @@ export function MusicPage({ models, onModelActivity }: MusicPageProps) {
                         value={inferenceTimesteps}
                         onChange={(e) => setInferenceTimesteps(Number(e.target.value) || 20)}
                         className="w-full rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="space-y-1">
+                        <span className="block text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                          ODE Solver
+                        </span>
+                        <select
+                          aria-label="ODE Solver"
+                          value={odeSolver}
+                          onChange={(e) => setOdeSolver(e.target.value as "euler" | "ab2")}
+                          className="w-full rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-2.5 py-1.5 text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                        >
+                          <option value="euler">Euler (Official)</option>
+                          <option value="ab2">AB2 2nd-Order (Fast)</option>
+                        </select>
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                          DiT Layer Cache
+                        </span>
+                        <select
+                          aria-label="DiT Layer Cache"
+                          value={ditCacheStride}
+                          onChange={(e) => setDitCacheStride(Number(e.target.value))}
+                          className="w-full rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-2.5 py-1.5 text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                        >
+                          <option value={1}>Off (Full DiT)</option>
+                          <option value={2}>Stride 2 (+27% faster)</option>
+                        </select>
+                      </label>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-[#6B6A64] dark:text-[#9E9C94]">
+                          CFG Interval Cutoff
+                        </span>
+                        <span className="font-mono font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                          {Math.round(cfgEndRatio * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label="CFG Interval Cutoff"
+                        min={0.5}
+                        max={1.0}
+                        step={0.05}
+                        value={cfgEndRatio}
+                        onChange={(e) => setCfgEndRatio(Number(e.target.value))}
+                        className="w-full accent-[#D97757]"
                       />
                     </div>
 

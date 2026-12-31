@@ -3,7 +3,7 @@
 //! SnakeBeta` (`groova_kaiser_act1d_f32`), and tiled / streaming overlap-crop synthesis
 //! (`clade:DES-597` §5).
 
-use std::{collections::HashMap, f64::consts::PI, path::Path};
+use std::{collections::HashMap, f64::consts::PI, path::Path, sync::Mutex};
 
 use crate::{
     core::{
@@ -259,6 +259,20 @@ impl AmpBlock1 {
     }
 }
 
+#[derive(Debug)]
+struct MsvaeWorkspace {
+    max_frames: usize,
+    im2col_buf: SharedBuffer,
+    x_in: SharedBuffer,
+    cur_buf: SharedBuffer,
+    acc_buf: SharedBuffer,
+    up_out: SharedBuffer,
+    branch_x: SharedBuffer,
+    tmp_a: SharedBuffer,
+    tmp_b: SharedBuffer,
+    stereo_out: SharedBuffer,
+}
+
 /// 48 kHz 25 Hz stereo BigVGAN v2 (`MSVAE`) waveform synthesizer.
 #[derive(Debug)]
 pub struct MsvaeBigVganDecoder {
@@ -270,6 +284,7 @@ pub struct MsvaeBigVganDecoder {
     resblocks: Vec<AmpBlock1>,
     activation_post: Activation1dLayer,
     conv_post: Conv1dLayer,
+    workspace: Mutex<Option<MsvaeWorkspace>>,
 }
 
 impl MsvaeBigVganDecoder {
@@ -413,6 +428,7 @@ impl MsvaeBigVganDecoder {
             resblocks,
             activation_post,
             conv_post,
+            workspace: Mutex::new(None),
         })
     }
 
@@ -474,56 +490,74 @@ impl MsvaeBigVganDecoder {
                 .ok_or_else(|| GroovaError::Shape("MSVAE buffer byte size overflow".to_owned()))
         };
 
-        // Compute upper bounds for one reusable im2col buffer and one reusable set of 6 FP32
-        // stage ping-pong/scratch buffers across all upsample stages (cuts peak 30s VRAM by ~5x).
-        let mut max_im2col_elems = t_frames
-            .checked_mul(7)
-            .and_then(|v| v.checked_mul(self.cfg.num_mels))
-            .ok_or_else(|| GroovaError::Shape("MSVAE im2col size overflow".to_owned()))?;
-        let mut max_stage_elems = t_frames
-            .checked_mul(self.cfg.upsample_initial_channel)
-            .ok_or_else(|| GroovaError::Shape("MSVAE stage size overflow".to_owned()))?;
-        let mut cur_t = t_frames;
-        for (i, &u) in self.cfg.upsample_rates.iter().enumerate() {
-            cur_t = cur_t
-                .checked_mul(u)
-                .ok_or_else(|| GroovaError::Shape("MSVAE upsampled length overflow".to_owned()))?;
-            let ch = self.cfg.upsample_initial_channel >> (i + 1);
-            let stage_e = cur_t
-                .checked_mul(ch)
+        let mut ws_guard = self
+            .workspace
+            .lock()
+            .map_err(|_| GroovaError::Shape("MSVAE workspace mutex poisoned".to_owned()))?;
+        let needs_alloc = ws_guard.as_ref().is_none_or(|ws| ws.max_frames < t_frames);
+        if needs_alloc {
+            let mut max_im2col_elems = t_frames
+                .checked_mul(7)
+                .and_then(|v| v.checked_mul(self.cfg.num_mels))
+                .ok_or_else(|| GroovaError::Shape("MSVAE im2col size overflow".to_owned()))?;
+            let mut max_stage_elems = t_frames
+                .checked_mul(self.cfg.upsample_initial_channel)
                 .ok_or_else(|| GroovaError::Shape("MSVAE stage size overflow".to_owned()))?;
-            max_stage_elems = max_stage_elems.max(stage_e);
-            if ch >= IM2COL_GEMM_MIN_CHANNELS {
-                let im_e = cur_t
-                    .checked_mul(max_k)
-                    .and_then(|v| v.checked_mul(ch))
-                    .ok_or_else(|| GroovaError::Shape("MSVAE im2col size overflow".to_owned()))?;
-                max_im2col_elems = max_im2col_elems.max(im_e);
+            let mut cur_t = t_frames;
+            for (i, &u) in self.cfg.upsample_rates.iter().enumerate() {
+                cur_t = cur_t.checked_mul(u).ok_or_else(|| {
+                    GroovaError::Shape("MSVAE upsampled length overflow".to_owned())
+                })?;
+                let ch = self.cfg.upsample_initial_channel >> (i + 1);
+                let stage_e = cur_t
+                    .checked_mul(ch)
+                    .ok_or_else(|| GroovaError::Shape("MSVAE stage size overflow".to_owned()))?;
+                max_stage_elems = max_stage_elems.max(stage_e);
+                if ch >= IM2COL_GEMM_MIN_CHANNELS {
+                    let im_e = cur_t
+                        .checked_mul(max_k)
+                        .and_then(|v| v.checked_mul(ch))
+                        .ok_or_else(|| {
+                            GroovaError::Shape("MSVAE im2col size overflow".to_owned())
+                        })?;
+                    max_im2col_elems = max_im2col_elems.max(im_e);
+                }
             }
+            let max_stereo = cur_t.checked_mul(self.cfg.out_channels).ok_or_else(|| {
+                GroovaError::Shape("MSVAE stereo output size overflow".to_owned())
+            })?;
+            let stage_bytes = checked_bytes(max_stage_elems)?;
+            *ws_guard = Some(MsvaeWorkspace {
+                max_frames: t_frames,
+                im2col_buf: gpu.alloc_buffer(checked_bytes(max_im2col_elems)?)?,
+                x_in: gpu.alloc_buffer(checked_bytes(expected_in)?)?,
+                cur_buf: gpu.alloc_buffer(stage_bytes)?,
+                acc_buf: gpu.alloc_buffer(stage_bytes)?,
+                up_out: gpu.alloc_buffer(stage_bytes)?,
+                branch_x: gpu.alloc_buffer(stage_bytes)?,
+                tmp_a: gpu.alloc_buffer(stage_bytes)?,
+                tmp_b: gpu.alloc_buffer(stage_bytes)?,
+                stereo_out: gpu.alloc_buffer(checked_bytes(max_stereo)?)?,
+            });
         }
-        let stage_bytes = checked_bytes(max_stage_elems)?;
-        let im2col_buf = gpu.alloc_buffer(checked_bytes(max_im2col_elems)?)?;
-        let x_in = gpu.buffer_from_slice(latents_td)?;
-        let mut cur_buf = gpu.alloc_buffer(stage_bytes)?;
-        let mut acc_buf = gpu.alloc_buffer(stage_bytes)?;
-        let up_out = gpu.alloc_buffer(stage_bytes)?;
-        let branch_x = gpu.alloc_buffer(stage_bytes)?;
-        let tmp_a = gpu.alloc_buffer(stage_bytes)?;
-        let tmp_b = gpu.alloc_buffer(stage_bytes)?;
+        let Some(ws) = ws_guard.as_mut() else {
+            return Err(GroovaError::Shape("MSVAE workspace missing".to_owned()));
+        };
+        gpu.write_slice(&mut ws.x_in, latents_td)?;
         let mut cur_len = t_frames;
 
         let batch = gpu.begin_batch()?;
         self.conv_pre
-            .forward(gpu, &batch, &x_in, &cur_buf, &im2col_buf, cur_len)?;
+            .forward(gpu, &batch, &ws.x_in, &ws.cur_buf, &ws.im2col_buf, cur_len)?;
 
         for (stage_idx, up) in self.ups.iter().enumerate() {
             let next_len = cur_len * up.stride;
             gpu.conv_transpose1d_f32(
                 &batch,
-                cur_buf.as_slice(),
+                ws.cur_buf.as_slice(),
                 up.weight.as_slice(),
                 up.bias.as_ref().map(SharedBuffer::as_slice),
-                up_out.as_slice(),
+                ws.up_out.as_slice(),
                 cur_len,
                 next_len,
                 up.left_skip,
@@ -534,16 +568,15 @@ impl MsvaeBigVganDecoder {
             );
 
             let stage_elems = next_len * up.c_out;
-            gpu.zero_f32(&batch, acc_buf.as_slice(), stage_elems);
+            gpu.zero_f32(&batch, ws.acc_buf.as_slice(), stage_elems);
 
             for j in 0..num_kernels {
                 let rb = &self.resblocks[stage_idx * num_kernels + j];
-                // Copy up_out -> branch_x via zero + add_scaled(1.0)
-                gpu.zero_f32(&batch, branch_x.as_slice(), stage_elems);
+                gpu.zero_f32(&batch, ws.branch_x.as_slice(), stage_elems);
                 gpu.add_scaled_f32(
                     &batch,
-                    branch_x.as_slice(),
-                    up_out.as_slice(),
+                    ws.branch_x.as_slice(),
+                    ws.up_out.as_slice(),
                     stage_elems,
                     1.0,
                 );
@@ -551,88 +584,83 @@ impl MsvaeBigVganDecoder {
                 for (a1, c1, a2, c2) in &rb.branches {
                     gpu.kaiser_act1d_f32(
                         &batch,
-                        branch_x.as_slice(),
+                        ws.branch_x.as_slice(),
                         self.filters.w_up_even.as_slice(),
                         self.filters.w_up_odd.as_slice(),
                         self.filters.w_dn.as_slice(),
                         a1.exp_alpha.as_slice(),
                         a1.inv_beta.as_slice(),
-                        tmp_a.as_slice(),
+                        ws.tmp_a.as_slice(),
                         next_len,
                         a1.channels,
                     );
-                    c1.forward(gpu, &batch, &tmp_a, &tmp_b, &im2col_buf, next_len)?;
+                    c1.forward(gpu, &batch, &ws.tmp_a, &ws.tmp_b, &ws.im2col_buf, next_len)?;
                     gpu.kaiser_act1d_f32(
                         &batch,
-                        tmp_b.as_slice(),
+                        ws.tmp_b.as_slice(),
                         self.filters.w_up_even.as_slice(),
                         self.filters.w_up_odd.as_slice(),
                         self.filters.w_dn.as_slice(),
                         a2.exp_alpha.as_slice(),
                         a2.inv_beta.as_slice(),
-                        tmp_a.as_slice(),
+                        ws.tmp_a.as_slice(),
                         next_len,
                         a2.channels,
                     );
-                    c2.forward(gpu, &batch, &tmp_a, &tmp_b, &im2col_buf, next_len)?;
+                    c2.forward(gpu, &batch, &ws.tmp_a, &ws.tmp_b, &ws.im2col_buf, next_len)?;
                     gpu.add_scaled_f32(
                         &batch,
-                        branch_x.as_slice(),
-                        tmp_b.as_slice(),
+                        ws.branch_x.as_slice(),
+                        ws.tmp_b.as_slice(),
                         stage_elems,
                         1.0,
                     );
                 }
                 gpu.add_scaled_f32(
                     &batch,
-                    acc_buf.as_slice(),
-                    branch_x.as_slice(),
+                    ws.acc_buf.as_slice(),
+                    ws.branch_x.as_slice(),
                     stage_elems,
                     inv_k,
                 );
             }
 
-            std::mem::swap(&mut cur_buf, &mut acc_buf);
+            std::mem::swap(&mut ws.cur_buf, &mut ws.acc_buf);
             cur_len = next_len;
         }
 
-        // Post activation (reuses `tmp_a`, which is sized to `max_stage_elems`) + conv_post ->
-        // final clamp/tanh
         gpu.kaiser_act1d_f32(
             &batch,
-            cur_buf.as_slice(),
+            ws.cur_buf.as_slice(),
             self.filters.w_up_even.as_slice(),
             self.filters.w_up_odd.as_slice(),
             self.filters.w_dn.as_slice(),
             self.activation_post.exp_alpha.as_slice(),
             self.activation_post.inv_beta.as_slice(),
-            tmp_a.as_slice(),
+            ws.tmp_a.as_slice(),
             cur_len,
             self.activation_post.channels,
         );
         let stereo_elems = cur_len
             .checked_mul(self.cfg.out_channels)
             .ok_or_else(|| GroovaError::Shape("MSVAE stereo output size overflow".to_owned()))?;
-        let stereo_out = gpu.alloc_buffer(checked_bytes(stereo_elems)?)?;
-        self.conv_post
-            .forward(gpu, &batch, &tmp_a, &stereo_out, &im2col_buf, cur_len)?;
+        self.conv_post.forward(
+            gpu,
+            &batch,
+            &ws.tmp_a,
+            &ws.stereo_out,
+            &ws.im2col_buf,
+            cur_len,
+        )?;
         gpu.final_bound_f32(
             &batch,
-            stereo_out.as_slice(),
+            ws.stereo_out.as_slice(),
             stereo_elems,
             self.cfg.use_tanh_at_final,
         );
         batch.commit_and_wait()?;
-        drop(x_in);
-        drop(cur_buf);
-        drop(acc_buf);
-        drop(up_out);
-        drop(branch_x);
-        drop(tmp_a);
-        drop(tmp_b);
-        drop(im2col_buf);
 
-        let interleaved = gpu.read_f32(&stereo_out, 0, stereo_elems)?;
+        let interleaved = gpu.read_f32(&ws.stereo_out, 0, stereo_elems)?;
         let mut left = Vec::with_capacity(cur_len);
         let mut right = Vec::with_capacity(cur_len);
         for pair in interleaved.as_chunks::<2>().0 {

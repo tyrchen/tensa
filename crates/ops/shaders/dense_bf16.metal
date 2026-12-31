@@ -3150,6 +3150,98 @@ kernel void qmm_nax_8b_m48_splitk(
         shared_f32
     );
 }
+
+kernel void qmm_nax_4b_m32_sg(
+    device const bfloat* x [[buffer(0)]],
+    device const uchar* wq [[buffer(1)]],
+    device const bfloat* scales [[buffer(2)]],
+    device const bfloat* zeros [[buffer(3)]],
+    device const bfloat* bias [[buffer(4)]],
+    device bfloat* y [[buffer(5)]],
+    constant uint& m_dim [[buffer(6)]],
+    constant uint& k_dim [[buffer(7)]],
+    constant uint& n_dim [[buffer(8)]],
+    constant uint& group_size [[buffer(9)]],
+    constant uint& has_bias [[buffer(10)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup uint4 sB_all[4][16 * 64 / 8];
+    qmm_nax_sg_impl<4u, 32u>(
+        x, wq, scales, zeros, bias, y, m_dim, k_dim, n_dim, group_size, has_bias, tgid, sgitg, lane,
+        reinterpret_cast<threadgroup bfloat*>(sB_all[sgitg])
+    );
+}
+
+kernel void qmm_nax_8b_m32_sg(
+    device const bfloat* x [[buffer(0)]],
+    device const uchar* wq [[buffer(1)]],
+    device const bfloat* scales [[buffer(2)]],
+    device const bfloat* zeros [[buffer(3)]],
+    device const bfloat* bias [[buffer(4)]],
+    device bfloat* y [[buffer(5)]],
+    constant uint& m_dim [[buffer(6)]],
+    constant uint& k_dim [[buffer(7)]],
+    constant uint& n_dim [[buffer(8)]],
+    constant uint& group_size [[buffer(9)]],
+    constant uint& has_bias [[buffer(10)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup uint4 sB_all[4][16 * 64 / 8];
+    qmm_nax_sg_impl<8u, 32u>(
+        x, wq, scales, zeros, bias, y, m_dim, k_dim, n_dim, group_size, has_bias, tgid, sgitg, lane,
+        reinterpret_cast<threadgroup bfloat*>(sB_all[sgitg])
+    );
+}
+
+kernel void qmm_nax_4b_m32_splitk(
+    device const bfloat* x [[buffer(0)]],
+    device const uchar* wq [[buffer(1)]],
+    device const bfloat* scales [[buffer(2)]],
+    device const bfloat* zeros [[buffer(3)]],
+    device const bfloat* bias [[buffer(4)]],
+    device bfloat* y [[buffer(5)]],
+    constant uint& m_dim [[buffer(6)]],
+    constant uint& k_dim [[buffer(7)]],
+    constant uint& n_dim [[buffer(8)]],
+    constant uint& group_size [[buffer(9)]],
+    constant uint& has_bias [[buffer(10)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float shared_f32[4 * 32 * 16];
+    qmm_nax_splitk_impl<4u, 32u>(
+        x, wq, scales, zeros, bias, y, m_dim, k_dim, n_dim, group_size, has_bias, tgid, sgitg, lane,
+        shared_f32
+    );
+}
+
+kernel void qmm_nax_8b_m32_splitk(
+    device const bfloat* x [[buffer(0)]],
+    device const uchar* wq [[buffer(1)]],
+    device const bfloat* scales [[buffer(2)]],
+    device const bfloat* zeros [[buffer(3)]],
+    device const bfloat* bias [[buffer(4)]],
+    device bfloat* y [[buffer(5)]],
+    constant uint& m_dim [[buffer(6)]],
+    constant uint& k_dim [[buffer(7)]],
+    constant uint& n_dim [[buffer(8)]],
+    constant uint& group_size [[buffer(9)]],
+    constant uint& has_bias [[buffer(10)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float shared_f32[4 * 32 * 16];
+    qmm_nax_splitk_impl<8u, 32u>(
+        x, wq, scales, zeros, bias, y, m_dim, k_dim, n_dim, group_size, has_bias, tgid, sgitg, lane,
+        shared_f32
+    );
+}
 #endif
 
 // ============================================================================

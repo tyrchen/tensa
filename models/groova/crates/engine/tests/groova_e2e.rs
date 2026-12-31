@@ -301,6 +301,7 @@ fn test_gpu_cfm_step_cfg_zero_star_and_apg_match_fp64_oracle() {
     let x_f32 = gpu.buffer_from_slice(&x0).expect("x_f32");
     let x_bf16 = gpu.buffer_from_f32_as_bf16(&x0).expect("x_bf16");
     let apg_mom = gpu.alloc_zeroed(n_elem * 4).expect("mom");
+    let prev_v = gpu.alloc_zeroed(n_elem * 4).expect("prev_v");
     let p1_buf = gpu.buffer_from_f32_as_bf16(&pred1).expect("p1");
     let p2_buf = gpu.buffer_from_f32_as_bf16(&pred2).expect("p2");
 
@@ -311,6 +312,7 @@ fn test_gpu_cfm_step_cfg_zero_star_and_apg_match_fp64_oracle() {
         x_f32.as_slice(),
         x_bf16.as_slice(),
         apg_mom.as_slice(),
+        prev_v.as_slice(),
         n_elem,
         CfmStepMode::CfgZeroStar,
         dt as f32,
@@ -318,6 +320,7 @@ fn test_gpu_cfm_step_cfg_zero_star_and_apg_match_fp64_oracle() {
         -0.5,
         0.1,
         2.0,
+        0.0,
     );
     gpu.cfm_step_f32(
         &batch,
@@ -325,6 +328,7 @@ fn test_gpu_cfm_step_cfg_zero_star_and_apg_match_fp64_oracle() {
         x_f32.as_slice(),
         x_bf16.as_slice(),
         apg_mom.as_slice(),
+        prev_v.as_slice(),
         n_elem,
         CfmStepMode::Apg,
         dt as f32,
@@ -332,6 +336,7 @@ fn test_gpu_cfm_step_cfg_zero_star_and_apg_match_fp64_oracle() {
         -0.5,
         0.1,
         2.0,
+        0.0,
     );
     gpu.cfm_step_f32(
         &batch,
@@ -339,6 +344,7 @@ fn test_gpu_cfm_step_cfg_zero_star_and_apg_match_fp64_oracle() {
         x_f32.as_slice(),
         x_bf16.as_slice(),
         apg_mom.as_slice(),
+        prev_v.as_slice(),
         n_elem,
         CfmStepMode::Apg,
         dt as f32,
@@ -346,6 +352,7 @@ fn test_gpu_cfm_step_cfg_zero_star_and_apg_match_fp64_oracle() {
         -0.5,
         0.1,
         2.0,
+        0.0,
     );
     batch.commit_and_wait().expect("wait");
 
@@ -1430,6 +1437,48 @@ fn test_synthetic_groova_engine_e2e_all_precisions_streaming_and_cot() {
     assert!(
         matches!(res, Err(tensa_groova::GroovaError::Cancelled)),
         "expected Cancelled, got {res:?}"
+    );
+
+    // 5. Verify AB2 2nd-order ODE + Late-Step CFG Interval + DiT deep-layer residual cache E2E
+    let fast_req = GenerationRequest::builder()
+        .style_prompt("pop")
+        .lyrics("verse")
+        .min_len(2)
+        .max_len(3)
+        .inference_timesteps(10)
+        .ode_solver(tensa_groova::OdeSolver::Ab2)
+        .cfg_end_ratio(0.7)
+        .dit_cache_stride(2)
+        .seed(42)
+        .build();
+    let fast_out = engine
+        .generate(&fast_req)
+        .expect("generate fast ab2/cfg/cache");
+    assert!(fast_out.timings.patches_generated >= 2);
+    assert!(
+        fast_out.stereo_f32[0]
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= 1.0)
+    );
+
+    // 6. Verify validation rejects invalid cfg_end_ratio and dit_cache_stride
+    assert!(
+        GenerationRequest::builder()
+            .style_prompt("pop")
+            .lyrics("verse")
+            .cfg_end_ratio(0.0)
+            .build()
+            .validate(9000, 8192)
+            .is_err()
+    );
+    assert!(
+        GenerationRequest::builder()
+            .style_prompt("pop")
+            .lyrics("verse")
+            .dit_cache_stride(0)
+            .build()
+            .validate(9000, 8192)
+            .is_err()
     );
 }
 

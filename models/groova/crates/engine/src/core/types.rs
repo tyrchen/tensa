@@ -85,6 +85,19 @@ impl fmt::Display for Precision {
     }
 }
 
+/// ODE numerical integrator for the FlowHead CFM diffusion trajectory.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum OdeSolver {
+    /// Official 1st-order explicit Euler integrator (exact parity with `flow_matching.py`).
+    #[default]
+    Euler,
+    /// 2nd-order variable-step Adams-Bashforth multistep (`DPM-Solver-2M` equivalent for
+    /// Rectified Flow, zero extra DiT NFEs per step, enables 12–16 step fast synthesis).
+    Ab2,
+}
+
 /// Validated music generation request for `GroovaEngine`.
 #[derive(Debug, Clone, TypedBuilder)]
 pub struct GenerationRequest {
@@ -151,6 +164,20 @@ pub struct GenerationRequest {
     /// APG L2 norm clipping threshold (`0.0` disables clipping).
     #[builder(default = 0.0)]
     pub apg_norm_threshold: f32,
+
+    /// ODE numerical integrator (`Euler` official default, `Ab2` 2nd-order multistep).
+    #[builder(default)]
+    pub ode_solver: OdeSolver,
+
+    /// Fraction of ODE steps applying Classifier-Free Guidance before dropping the unconditional
+    /// branch (`1.0` = full CFG official default; `0.70` skips CFG on final 30% low-noise steps).
+    #[builder(default = 1.0)]
+    pub cfg_end_ratio: f32,
+
+    /// Deep-layer DiT residual cache stride (`1` = disabled official default; `2` = reuse deep
+    /// layers `cond_free_layers..num_layers-1` residual delta across alternating mid-ODE steps).
+    #[builder(default = 1)]
+    pub dit_cache_stride: usize,
 
     /// Streaming decoded chunk length in seconds (official default `10.0`).
     #[builder(default = 10.0)]
@@ -221,6 +248,19 @@ impl GenerationRequest {
             return Err(GroovaError::InvalidInput(
                 "APG hyperparameters must be finite with apg_norm_threshold >= 0".to_owned(),
             ));
+        }
+        if !self.cfg_end_ratio.is_finite() || self.cfg_end_ratio <= 0.0 || self.cfg_end_ratio > 1.0
+        {
+            return Err(GroovaError::InvalidInput(format!(
+                "cfg_end_ratio ({}) must be in (0.0, 1.0]",
+                self.cfg_end_ratio
+            )));
+        }
+        if self.dit_cache_stride == 0 || self.dit_cache_stride > 4 {
+            return Err(GroovaError::InvalidInput(format!(
+                "dit_cache_stride ({}) must be in 1..=4",
+                self.dit_cache_stride
+            )));
         }
         if self.cot {
             if self.abc_max_tokens == 0 || self.abc_max_tokens > max_abc_tokens {

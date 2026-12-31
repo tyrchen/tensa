@@ -408,11 +408,12 @@ TENSA_KERNEL groova_pack_dit_cfg_bf16(
     uint cond_len,
     uint patch_size,
     uint hidden,
-    uint step_idx
+    uint step_idx,
+    uint batch_size
 ) {
     const uint gid = thread_position_in_grid().x;
     const uint seq_len = mu_tokens + 1u + cond_len + patch_size;
-    if (gid >= 2u * seq_len * hidden) return;
+    if (gid >= batch_size * seq_len * hidden) return;
     const uint d = gid % hidden;
     const uint tmp = gid / hidden;
     const uint pos = tmp % seq_len;
@@ -439,10 +440,11 @@ TENSA_KERNEL groova_slice_dit_tail_bf16(
     bf16_t* __restrict__ dst,
     uint seq_len,
     uint patch_size,
-    uint hidden
+    uint hidden,
+    uint batch_size
 ) {
     const uint gid = thread_position_in_grid().x;
-    if (gid >= 2u * patch_size * hidden) return;
+    if (gid >= batch_size * patch_size * hidden) return;
     const uint d = gid % hidden;
     const uint tmp = gid / hidden;
     const uint p = tmp % patch_size;
@@ -457,13 +459,15 @@ TENSA_KERNEL groova_cfm_step_f32(
     float* __restrict__ x_f32,
     bf16_t* __restrict__ x_bf16,
     float* __restrict__ apg_mom,
+    float* __restrict__ prev_v,
     uint n_elem,
     uint mode,
     float dt,
     float cfg_scale,
     float apg_momentum,
     float apg_eta,
-    float apg_norm_threshold
+    float apg_norm_threshold,
+    float ab2_coef
 ) {
     const uint tid = threadIdx.x;
     const uint warp = tid >> 5;
@@ -498,7 +502,12 @@ TENSA_KERNEL groova_cfm_step_f32(
         for (uint i = tid; i < n_elem; i += 256u) {
             const float c = bf16_to_f32(pred_both[i]);
             const float u = bf16_to_f32(pred_both[n_elem + i]) * st_star;
-            const float xn = x_f32[i] - dt * (u + cfg_scale * (c - u));
+            const float dphi = u + cfg_scale * (c - u);
+            const float v_eff = (ab2_coef > 0.0f)
+                ? fmaf(1.0f + ab2_coef, dphi, -ab2_coef * prev_v[i])
+                : dphi;
+            prev_v[i] = dphi;
+            const float xn = x_f32[i] - dt * v_eff;
             x_f32[i] = xn;
             x_bf16[i] = f32_to_bf16(xn);
         }
@@ -546,15 +555,35 @@ TENSA_KERNEL groova_cfm_step_f32(
             const float c_dir = c * inv_cond;
             const float g_par = tot_proj * c_dir;
             const float dphi = c + (cfg_scale - 1.0f) * ((g_val - g_par) + apg_eta * g_par);
-            const float xn = x_f32[i] - dt * dphi;
+            const float v_eff = (ab2_coef > 0.0f)
+                ? fmaf(1.0f + ab2_coef, dphi, -ab2_coef * prev_v[i])
+                : dphi;
+            prev_v[i] = dphi;
+            const float xn = x_f32[i] - dt * v_eff;
+            x_f32[i] = xn;
+            x_bf16[i] = f32_to_bf16(xn);
+        }
+    } else if (mode == 2u) {
+        for (uint i = tid; i < n_elem; i += 256u) {
+            const float c = bf16_to_f32(pred_both[i]);
+            const float u = bf16_to_f32(pred_both[n_elem + i]);
+            const float dphi = u + cfg_scale * (c - u);
+            const float v_eff = (ab2_coef > 0.0f)
+                ? fmaf(1.0f + ab2_coef, dphi, -ab2_coef * prev_v[i])
+                : dphi;
+            prev_v[i] = dphi;
+            const float xn = x_f32[i] - dt * v_eff;
             x_f32[i] = xn;
             x_bf16[i] = f32_to_bf16(xn);
         }
     } else {
         for (uint i = tid; i < n_elem; i += 256u) {
-            const float c = bf16_to_f32(pred_both[i]);
-            const float u = bf16_to_f32(pred_both[n_elem + i]);
-            const float xn = x_f32[i] - dt * (u + cfg_scale * (c - u));
+            const float dphi = bf16_to_f32(pred_both[i]);
+            const float v_eff = (ab2_coef > 0.0f)
+                ? fmaf(1.0f + ab2_coef, dphi, -ab2_coef * prev_v[i])
+                : dphi;
+            prev_v[i] = dphi;
+            const float xn = x_f32[i] - dt * v_eff;
             x_f32[i] = xn;
             x_bf16[i] = f32_to_bf16(xn);
         }

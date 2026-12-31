@@ -13,7 +13,7 @@
 use std::time::Instant;
 
 use tensa_groova::{
-    GenerationRequest, GroovaEngine, GroovaGpu, Precision,
+    GenerationRequest, GroovaEngine, GroovaGpu, OdeSolver, Precision,
     core::config::{AudioEncoderConfig, CfmConfig, DiTConfig, GroovaConfig, Qwen25Config},
     gpu::{PackedLinear, quant_cache::f32_slice_to_bf16_bytes},
     model::{CfmSolveOptions, FlowDiTScratch, Qwen25KvCache, Qwen25Scratch, RopeTables},
@@ -435,6 +435,9 @@ fn bench_synthetic_full_dimensions() {
             apg_eta: 0.0,
             apg_momentum: -0.5,
             apg_norm_threshold: 0.0,
+            ode_solver: OdeSolver::Euler,
+            cfg_end_ratio: 1.0,
+            dit_cache_stride: 1,
         };
         println!(
             "{label:<31} | LM(36L)={lm_36_ms:5.2}ms | DiT(16L)={dit_one_ms:5.2}ms x {ode_steps:2} \
@@ -595,6 +598,82 @@ fn bench_profile_dit_breakdown() {
     }
 }
 
+#[allow(clippy::disallowed_methods)]
+fn bench_ab_fast_real(dir: &str, out_dir: &str) {
+    let style = "Mandarin folk ballad, warm acoustic guitar, expressive vocal";
+    let lyrics = "[verse]\n春风吹过山坡\n[chorus]\n歌声在夜空飘荡";
+    let _ = std::fs::create_dir_all(out_dir);
+
+    for (precision, configs) in [
+        (
+            Precision::HybridQ4Q8,
+            vec![
+                (
+                    "hyb_euler20_base",
+                    20usize,
+                    OdeSolver::Euler,
+                    1.0_f32,
+                    1usize,
+                ),
+                ("hyb_euler20_cfg070", 20, OdeSolver::Euler, 0.70, 1),
+                ("hyb_ab2_14", 14, OdeSolver::Ab2, 1.0, 1),
+                ("hyb_ab2_14_cfg070", 14, OdeSolver::Ab2, 0.70, 1),
+                ("hyb_ab2_14_cfg070_cache2", 14, OdeSolver::Ab2, 0.70, 2),
+                ("hyb_euler20_cache2", 20, OdeSolver::Euler, 1.0, 2),
+            ],
+        ),
+        (
+            Precision::Q4,
+            vec![
+                ("q4_ab2_14_cfg070", 14, OdeSolver::Ab2, 0.70, 1),
+                ("q4_ab2_12_cfg070", 12, OdeSolver::Ab2, 0.70, 1),
+                ("q4_ab2_14_cfg070_cache2", 14, OdeSolver::Ab2, 0.70, 2),
+            ],
+        ),
+    ] {
+        let engine = GroovaEngine::load(dir, precision).expect("load engine");
+        for (name, steps, solver, cfg_end, cache_stride) in configs {
+            let req = GenerationRequest::builder()
+                .style_prompt(style)
+                .lyrics(lyrics)
+                .min_len(20)
+                .max_len(64)
+                .inference_timesteps(steps)
+                .ode_solver(solver)
+                .cfg_end_ratio(cfg_end)
+                .dit_cache_stride(cache_stride)
+                .seed(42)
+                .build();
+            let out = engine.generate(&req).expect("generate");
+            let t = out.timings;
+            let peak = out.stereo_f32[0]
+                .iter()
+                .chain(out.stereo_f32[1].iter())
+                .fold(0.0_f32, |m, &v| m.max(v.abs()));
+            let rms = (out.stereo_f32[0]
+                .iter()
+                .chain(out.stereo_f32[1].iter())
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                / (out.stereo_f32[0].len() * 2).max(1) as f64)
+                .sqrt();
+            let wav_path = format!("{out_dir}/{name}.wav");
+            tensa_groova::write_stereo_wav_file(&wav_path, &out.stereo_f32, true)
+                .expect("write wav");
+            println!(
+                "{name:<26} | audio={:.2}s in {:.2}s ({:.2}x RT) | ar={:.1}ms ({:.1}ms/patch) \
+                 msvae={:.1}ms | peak={peak:.3} rms={rms:.3}",
+                t.audio_duration_secs,
+                t.total_ms / 1000.0,
+                t.realtime_factor_x(),
+                t.ar_loop_ms,
+                t.ar_loop_ms / (t.patches_generated.max(1) as f64),
+                t.msvae_ms,
+            );
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--profile") {
@@ -613,6 +692,13 @@ fn main() {
             .ok()
             .filter(|s| !s.is_empty())
     });
+    if let Some(ref dir) = model_dir
+        && args.iter().any(|a| a == "--ab-fast")
+    {
+        let out_dir = out_wav.unwrap_or_else(|| "/tmp/groova_ab".to_owned());
+        bench_ab_fast_real(dir, &out_dir);
+        return;
+    }
     if let Some(dir) = model_dir
         && !args.iter().any(|a| a == "--synthetic")
     {

@@ -482,10 +482,11 @@ kernel void groova_pack_dit_cfg_bf16(
     constant uint& patch_size [[buffer(7)]],
     constant uint& hidden [[buffer(8)]],
     constant uint& step_idx [[buffer(9)]],
+    constant uint& batch_size [[buffer(10)]],
     uint gid [[thread_position_in_grid]]
 ) {
     uint seq_len = mu_tokens + 1u + cond_len + patch_size;
-    uint total = 2u * seq_len * hidden;
+    uint total = batch_size * seq_len * hidden;
     if (gid >= total) return;
 
     uint d = gid % hidden;
@@ -519,9 +520,10 @@ kernel void groova_slice_dit_tail_bf16(
     constant uint& seq_len [[buffer(2)]],
     constant uint& patch_size [[buffer(3)]],
     constant uint& hidden [[buffer(4)]],
+    constant uint& batch_size [[buffer(5)]],
     uint gid [[thread_position_in_grid]]
 ) {
-    uint total = 2u * patch_size * hidden;
+    uint total = batch_size * patch_size * hidden;
     if (gid >= total) return;
     uint d = gid % hidden;
     uint tmp = gid / hidden;
@@ -532,26 +534,24 @@ kernel void groova_slice_dit_tail_bf16(
 }
 
 /// Single-threadgroup on-device CFM ODE step fusing CFG-Zero*, APG (momentum + orthogonal
-/// projection + optional norm threshold), Euler update `x -= dt * dphi`, and BF16 cast for
-/// the next DiT call (`clade:DES-597` §3).
-/// - `pred_both`: `[2, n_elem]` BF16 (`pred_cond` followed by `pred_uncond`)
-/// - `x_f32`: `[n_elem]` FP32 (updated in-place)
-/// - `x_bf16`: `[n_elem]` BF16 (updated in-place for next DiT `in_proj`)
-/// - `apg_mom`: `[n_elem]` FP32 (persistent momentum running average, initialized to 0 before loop)
-/// - `mode`: `0 = CFG-Zero*`, `1 = APG`, `2 = Standard CFG`
+/// projection + optional norm threshold), Late-Step CFG-free (`mode == 3`), optional 2nd-order
+/// Adams-Bashforth multistep (`ab2_coef > 0`), and BF16 cast for the next DiT call.
+/// - `mode`: `0 = CFG-Zero*`, `1 = APG`, `2 = Standard CFG`, `3 = Cond-only (CFG-free)`
 /// Grid: `(1, 1, 1)` threadgroup, Threadgroup: `(256, 1, 1)`.
 kernel void groova_cfm_step_f32(
     device const bf16_t* pred_both [[buffer(0)]],
     device float* x_f32 [[buffer(1)]],
     device bf16_t* x_bf16 [[buffer(2)]],
     device float* apg_mom [[buffer(3)]],
-    constant uint& n_elem [[buffer(4)]],
-    constant uint& mode [[buffer(5)]],
-    constant float& dt [[buffer(6)]],
-    constant float& cfg_scale [[buffer(7)]],
-    constant float& apg_momentum [[buffer(8)]],
-    constant float& apg_eta [[buffer(9)]],
-    constant float& apg_norm_threshold [[buffer(10)]],
+    device float* prev_v [[buffer(4)]],
+    constant uint& n_elem [[buffer(5)]],
+    constant uint& mode [[buffer(6)]],
+    constant float& dt [[buffer(7)]],
+    constant float& cfg_scale [[buffer(8)]],
+    constant float& apg_momentum [[buffer(9)]],
+    constant float& apg_eta [[buffer(10)]],
+    constant float& apg_norm_threshold [[buffer(11)]],
+    constant float& ab2_coef [[buffer(12)]],
     uint tid [[thread_position_in_threadgroup]],
     uint sgitg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
@@ -588,7 +588,9 @@ kernel void groova_cfm_step_f32(
             float c = bf16_to_f32(pred_both[i]);
             float u = bf16_to_f32(pred_both[n_elem + i]) * st_star;
             float dphi = u + cfg_scale * (c - u);
-            float xn = x_f32[i] - dt * dphi;
+            float v_eff = (ab2_coef > 0.0f) ? fma(1.0f + ab2_coef, dphi, -ab2_coef * prev_v[i]) : dphi;
+            prev_v[i] = dphi;
+            float xn = x_f32[i] - dt * v_eff;
             x_f32[i] = xn;
             x_bf16[i] = f32_to_bf16(xn);
         }
@@ -645,17 +647,31 @@ kernel void groova_cfm_step_f32(
             float g_orth = g_val - g_par;
             float upd = g_orth + apg_eta * g_par;
             float dphi = c + (cfg_scale - 1.0f) * upd;
-            float xn = x_f32[i] - dt * dphi;
+            float v_eff = (ab2_coef > 0.0f) ? fma(1.0f + ab2_coef, dphi, -ab2_coef * prev_v[i]) : dphi;
+            prev_v[i] = dphi;
+            float xn = x_f32[i] - dt * v_eff;
             x_f32[i] = xn;
             x_bf16[i] = f32_to_bf16(xn);
         }
-    } else {
+    } else if (mode == 2u) {
         // Standard CFG
         for (uint i = tid; i < n_elem; i += 256u) {
             float c = bf16_to_f32(pred_both[i]);
             float u = bf16_to_f32(pred_both[n_elem + i]);
             float dphi = u + cfg_scale * (c - u);
-            float xn = x_f32[i] - dt * dphi;
+            float v_eff = (ab2_coef > 0.0f) ? fma(1.0f + ab2_coef, dphi, -ab2_coef * prev_v[i]) : dphi;
+            prev_v[i] = dphi;
+            float xn = x_f32[i] - dt * v_eff;
+            x_f32[i] = xn;
+            x_bf16[i] = f32_to_bf16(xn);
+        }
+    } else {
+        // Late-Step CFG-free (`B = 1` conditional branch only)
+        for (uint i = tid; i < n_elem; i += 256u) {
+            float dphi = bf16_to_f32(pred_both[i]);
+            float v_eff = (ab2_coef > 0.0f) ? fma(1.0f + ab2_coef, dphi, -ab2_coef * prev_v[i]) : dphi;
+            prev_v[i] = dphi;
+            float xn = x_f32[i] - dt * v_eff;
             x_f32[i] = xn;
             x_bf16[i] = f32_to_bf16(xn);
         }

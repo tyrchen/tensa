@@ -5,7 +5,7 @@
 use std::f32::consts::FRAC_PI_2;
 
 use crate::{
-    core::{config::DiTConfig, error::Result},
+    core::{config::DiTConfig, error::Result, types::OdeSolver},
     gpu::{
         BufferSlice, GroovaGpu, PackedLinear, ScopedBatch, SharedBuffer, WeightLoader,
         ops::CfmStepMode,
@@ -138,6 +138,8 @@ pub struct FlowDiTScratch {
     pub cond_noisy_bf16: SharedBuffer,
     /// Persistent APG momentum running average `[patch_size, feat_dim]` FP32.
     pub apg_mom_f32: SharedBuffer,
+    /// Previous step guided velocity `[patch_size * feat_dim]` FP32 for 2nd-order AB2 ODE.
+    pub prev_v_f32: SharedBuffer,
     /// Projected `x` `[patch_size, hidden]` BF16.
     pub x_proj: SharedBuffer,
     /// Projected `cond` `[cond_len, hidden]` BF16.
@@ -160,6 +162,10 @@ pub struct FlowDiTScratch {
     pub attn_out: SharedBuffer,
     /// Residual delta `[2 * seq_len, hidden]` BF16.
     pub delta: SharedBuffer,
+    /// Saved post-early-layer hidden state `[2 * seq_len, hidden]` BF16 for DiT residual caching.
+    pub mid_save: SharedBuffer,
+    /// Cached deep-layer residual delta `[2 * seq_len, hidden]` BF16 for alternating-step reuse.
+    pub cached_deep_delta: SharedBuffer,
     /// Fused GateUp `[2 * seq_len, 2 * ffn_dim]` BF16.
     pub gate_up: SharedBuffer,
     /// SwiGLU `[2 * seq_len, ffn_dim]` BF16.
@@ -203,6 +209,7 @@ impl FlowDiTScratch {
             cond_mask_u8: gpu.alloc_zeroed(cond_len.max(16))?,
             cond_noisy_bf16: gpu.alloc_buffer(cond_elems * 2)?,
             apg_mom_f32: gpu.alloc_zeroed(patch_elems * 4)?,
+            prev_v_f32: gpu.alloc_zeroed(patch_elems * 4)?,
             x_proj: gpu.alloc_buffer(patch_size * h * 2)?,
             cond_proj: gpu.alloc_buffer(cond_len * h * 2)?,
             t_emb_table: gpu.alloc_buffer(max_steps.max(1) * h * 2)?,
@@ -214,6 +221,8 @@ impl FlowDiTScratch {
             v: gpu.alloc_buffer(rows * q_dim * 2)?,
             attn_out: gpu.alloc_buffer(rows * q_dim * 2)?,
             delta: gpu.alloc_buffer(rows * h * 2)?,
+            mid_save: gpu.alloc_buffer(rows * h * 2)?,
+            cached_deep_delta: gpu.alloc_buffer(rows * h * 2)?,
             gate_up: gpu.alloc_buffer(rows * 2 * ffn * 2)?,
             swiglu: gpu.alloc_buffer(rows * ffn * 2)?,
             tail_hidden: gpu.alloc_buffer(2 * patch_size * h * 2)?,
@@ -257,6 +266,13 @@ pub struct CfmSolveOptions {
     pub apg_momentum: f32,
     /// APG L2 norm clip threshold (`0.0` disables clipping).
     pub apg_norm_threshold: f32,
+    /// ODE numerical integrator (`Euler` official default, `Ab2` 2nd-order multistep).
+    pub ode_solver: OdeSolver,
+    /// Fraction of ODE steps running full `B=2` CFG before switching to `B=1` cond-only (`1.0`
+    /// default).
+    pub cfg_end_ratio: f32,
+    /// Deep-layer residual cache stride (`1` disabled default, `2` alternating step reuse).
+    pub dit_cache_stride: usize,
 }
 
 /// 16-layer MiniCPM4 `FlowHead` DiT estimator + precomputed history-noise statistics.
@@ -505,7 +521,6 @@ impl FlowHeadDiT {
         let cond_len = self.cfg.cond_history_patches * self.patch_size;
         let mu_tokens = 2usize;
         let seq_len = mu_tokens + 1 + cond_len + self.patch_size;
-        let cfg_rows = 2 * seq_len;
         let h = self.cfg.hidden_dim;
         let hd = self.cfg.resolved_head_dim();
         let ffn = self.cfg.ffn_dim;
@@ -520,8 +535,23 @@ impl FlowHeadDiT {
             let s = ((total_steps as f32) * opts.apg_switch_ratio) as usize;
             s
         };
+        let last_cfg_active_step = if opts.cfg_end_ratio >= 1.0 {
+            total_steps
+        } else {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let s = ((total_steps as f32) * opts.cfg_end_ratio).ceil() as usize;
+            s.clamp(1, total_steps)
+        };
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let zero_init_steps = (((t_span.len() as f32) * 0.04) as usize).max(1);
+        let first_active_step = if opts.use_cfg_zero_star {
+            zero_init_steps + 1
+        } else {
+            1
+        };
+        let cache_start = self.cfg.cond_free_layers;
+        let cache_end = self.layers.len().saturating_sub(1);
+        let cache_eligible = opts.dit_cache_stride > 1 && self.layers.len() >= cache_start + 3;
 
         if reset_apg_momentum && last_cfg_step < total_steps {
             gpu.zero_f32(batch, scratch.apg_mom_f32.as_slice(), patch_elems);
@@ -534,8 +564,21 @@ impl FlowHeadDiT {
             let step_idx = step - 1;
             let t_val = t_span[step_idx];
             let dt = t_span[step_idx] - t_span[step];
+            let cfg_active = step <= last_cfg_active_step;
+            let batch_size = if cfg_active { 2usize } else { 1usize };
+            let active_rows = batch_size * seq_len;
 
-            // 1. History conditioning noise + in_proj + cond_proj + CFG B=2 token pack
+            // Reuse cached deep layers (`cache_start..cache_end`) only in the smooth mid-ODE
+            // interior, never on the first 2 active steps, final 2 steps, or right after a
+            // `B=2 -> B=1` transition so cached shapes match 100%.
+            let use_cached_deep = cache_eligible
+                && step >= first_active_step + 2
+                && step + 2 <= total_steps
+                && step != last_cfg_active_step + 1
+                && !(step - first_active_step).is_multiple_of(opts.dit_cache_stride);
+            let record_cached_deep = cache_eligible && !use_cached_deep && step + 2 <= total_steps;
+
+            // 1. History conditioning noise + in_proj + cond_proj + token pack (`B=2` or `B=1`)
             gpu.history_noise_bf16(
                 batch,
                 scratch.cond_f32.as_slice(),
@@ -576,30 +619,83 @@ impl FlowHeadDiT {
                 self.patch_size,
                 h,
                 step_idx,
+                batch_size,
             );
 
-            // 2. 16 MiniCPM4 DiT Transformer layers (fused QKV + fused GateUp + inline cond_free)
+            // 2. 16 MiniCPM4 DiT Transformer layers (fused QKV + fused GateUp + fused RoPE+SDPA
+            //    + optional deep-layer residual reuse)
+            let active_elems = active_rows * h;
+            let mut use_cached_delta_next = false;
             for (layer_idx, layer) in self.layers.iter().enumerate() {
+                if use_cached_deep && layer_idx >= cache_start && layer_idx < cache_end {
+                    if layer_idx == cache_start {
+                        gpu.bf16().add_scaled_bf16(
+                            batch,
+                            scratch.hidden.as_slice(),
+                            scratch.delta.as_slice(),
+                            scratch.hidden.as_slice(),
+                            1.0,
+                            active_elems,
+                        )?;
+                        use_cached_delta_next = true;
+                    }
+                    continue;
+                }
+                if record_cached_deep && layer_idx == cache_start {
+                    gpu.bf16().add_scaled_bf16(
+                        batch,
+                        scratch.hidden.as_slice(),
+                        scratch.delta.as_slice(),
+                        scratch.mid_save.as_slice(),
+                        1.0,
+                        active_elems,
+                    )?;
+                }
+                if record_cached_deep && layer_idx == cache_end {
+                    gpu.bf16().add_scaled_bf16(
+                        batch,
+                        scratch.hidden.as_slice(),
+                        scratch.delta.as_slice(),
+                        scratch.cached_deep_delta.as_slice(),
+                        1.0,
+                        active_elems,
+                    )?;
+                    gpu.bf16().add_scaled_bf16(
+                        batch,
+                        scratch.cached_deep_delta.as_slice(),
+                        scratch.mid_save.as_slice(),
+                        scratch.cached_deep_delta.as_slice(),
+                        -1.0,
+                        active_elems,
+                    )?;
+                }
+
                 if layer_idx == 0 {
                     gpu.bf16().rmsnorm_bf16(
                         batch,
                         scratch.hidden.as_slice(),
                         &layer.input_norm,
                         scratch.norm_out.as_slice(),
-                        cfg_rows,
+                        active_rows,
                         h,
                         1e-6,
                     )?;
                 } else {
+                    let res_in = if use_cached_delta_next {
+                        use_cached_delta_next = false;
+                        scratch.cached_deep_delta.as_slice()
+                    } else {
+                        scratch.delta.as_slice()
+                    };
                     gpu.bf16().add_rmsnorm_bf16(
                         batch,
                         scratch.hidden.as_slice(),
-                        scratch.delta.as_slice(),
+                        res_in,
                         &layer.input_norm,
                         scratch.hidden.as_slice(),
                         scratch.norm_out.as_slice(),
                         1.0,
-                        cfg_rows,
+                        active_rows,
                         h,
                         1e-6,
                     )?;
@@ -610,7 +706,7 @@ impl FlowHeadDiT {
                     batch,
                     scratch.norm_out.as_slice(),
                     scratch.qkv.as_slice(),
-                    cfg_rows,
+                    active_rows,
                 )?;
                 let cond_free_range = if layer_idx < self.cfg.cond_free_layers {
                     Some((cond_start, cond_end))
@@ -624,7 +720,7 @@ impl FlowHeadDiT {
                         self.rope.cos.as_slice(),
                         self.rope.sin.as_slice(),
                         scratch.attn_out.as_slice(),
-                        2,
+                        batch_size,
                         seq_len,
                         self.cfg.num_heads,
                         hd,
@@ -640,7 +736,7 @@ impl FlowHeadDiT {
                         self.rope.cos.as_slice(),
                         self.rope.sin.as_slice(),
                         None,
-                        2,
+                        batch_size,
                         seq_len,
                         self.cfg.num_heads,
                         self.cfg.num_heads,
@@ -655,7 +751,7 @@ impl FlowHeadDiT {
                         scratch.k.as_slice(),
                         scratch.v.as_slice(),
                         scratch.attn_out.as_slice(),
-                        2,
+                        batch_size,
                         seq_len,
                         self.cfg.num_heads,
                         hd,
@@ -667,7 +763,7 @@ impl FlowHeadDiT {
                     batch,
                     scratch.attn_out.as_slice(),
                     scratch.delta.as_slice(),
-                    cfg_rows,
+                    active_rows,
                 )?;
                 gpu.bf16().add_rmsnorm_bf16(
                     batch,
@@ -677,7 +773,7 @@ impl FlowHeadDiT {
                     scratch.hidden.as_slice(),
                     scratch.norm_out.as_slice(),
                     1.0,
-                    cfg_rows,
+                    active_rows,
                     h,
                     1e-6,
                 )?;
@@ -686,13 +782,13 @@ impl FlowHeadDiT {
                     batch,
                     scratch.norm_out.as_slice(),
                     scratch.gate_up.as_slice(),
-                    cfg_rows,
+                    active_rows,
                 )?;
                 gpu.bf16().swiglu_split_bf16(
                     batch,
                     scratch.gate_up.as_slice(),
                     scratch.swiglu.as_slice(),
-                    cfg_rows,
+                    active_rows,
                     ffn,
                 )?;
                 layer.down_proj.forward(
@@ -700,11 +796,11 @@ impl FlowHeadDiT {
                     batch,
                     scratch.swiglu.as_slice(),
                     scratch.delta.as_slice(),
-                    cfg_rows,
+                    active_rows,
                 )?;
             }
 
-            // 3. Final norm -> slice tail patch_size tokens -> out_proj -> fused CFM/APG Euler step
+            // 3. Final norm -> slice tail patch_size tokens -> out_proj -> fused CFM/APG/AB2 step
             gpu.bf16().add_rmsnorm_bf16(
                 batch,
                 scratch.hidden.as_slice(),
@@ -713,7 +809,7 @@ impl FlowHeadDiT {
                 scratch.hidden.as_slice(),
                 scratch.norm_out.as_slice(),
                 1.0,
-                cfg_rows,
+                active_rows,
                 h,
                 1e-6,
             )?;
@@ -724,21 +820,30 @@ impl FlowHeadDiT {
                 seq_len,
                 self.patch_size,
                 h,
+                batch_size,
             );
             self.out_proj.forward(
                 gpu,
                 batch,
                 scratch.tail_hidden.as_slice(),
                 scratch.pred_both.as_slice(),
-                2 * self.patch_size,
+                batch_size * self.patch_size,
             )?;
 
-            let mode = if step > last_cfg_step {
+            let mode = if !cfg_active {
+                CfmStepMode::UncondFree
+            } else if step > last_cfg_step {
                 CfmStepMode::Apg
             } else if opts.use_cfg_zero_star {
                 CfmStepMode::CfgZeroStar
             } else {
                 CfmStepMode::StandardCfg
+            };
+            let ab2_coef = if opts.ode_solver == OdeSolver::Ab2 && step > first_active_step {
+                let prev_dt = (t_span[step - 2] - t_span[step - 1]).max(1e-6);
+                (dt / (2.0 * prev_dt)).clamp(0.0, 1.0)
+            } else {
+                0.0
             };
             gpu.cfm_step_f32(
                 batch,
@@ -746,6 +851,7 @@ impl FlowHeadDiT {
                 scratch.x_f32.as_slice(),
                 scratch.x_bf16.as_slice(),
                 scratch.apg_mom_f32.as_slice(),
+                scratch.prev_v_f32.as_slice(),
                 patch_elems,
                 mode,
                 dt,
@@ -753,6 +859,7 @@ impl FlowHeadDiT {
                 opts.apg_momentum,
                 opts.apg_eta,
                 opts.apg_norm_threshold,
+                ab2_coef,
             );
         }
         Ok(())

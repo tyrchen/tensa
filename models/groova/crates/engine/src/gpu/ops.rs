@@ -22,6 +22,8 @@ pub enum CfmStepMode {
     Apg = 1,
     /// Classic Classifier-Free Guidance (`uncond + cfg * (cond - uncond)`).
     StandardCfg = 2,
+    /// Late-step CFG-free update (`B = 1`, conditional velocity directly).
+    UncondFree = 3,
 }
 
 impl GroovaGpu {
@@ -229,7 +231,7 @@ impl GroovaGpu {
         batch.dispatch_threads((total, 1, 1), (total.min(256), 1, 1));
     }
 
-    /// Packs the CFG `B=2` DiT input `[mu/0, t_emb[step], cond_proj, x_proj]` into `dst`.
+    /// Packs the DiT input (`batch_size = 2` for CFG or `1` for late-step CFG-free) into `dst`.
     pub fn pack_dit_cfg_bf16(
         &self,
         batch: &ScopedBatch,
@@ -243,9 +245,10 @@ impl GroovaGpu {
         patch_size: usize,
         hidden: usize,
         step_idx: usize,
+        batch_size: usize,
     ) {
         let seq_len = mu_tokens + 1 + cond_len + patch_size;
-        let total = 2 * seq_len * hidden;
+        let total = batch_size * seq_len * hidden;
         if total == 0 {
             return;
         }
@@ -260,10 +263,11 @@ impl GroovaGpu {
         batch.set_bytes(7, &(patch_size as u32));
         batch.set_bytes(8, &(hidden as u32));
         batch.set_bytes(9, &(step_idx as u32));
+        batch.set_bytes(10, &(batch_size as u32));
         batch.dispatch_threads((total, 1, 1), (total.min(256), 1, 1));
     }
 
-    /// Extracts the last `patch_size` tokens of both CFG branches from `[2, seq_len, hidden]`.
+    /// Extracts the last `patch_size` tokens of `batch_size` branches from `[B, seq_len, hidden]`.
     pub fn slice_dit_tail_bf16(
         &self,
         batch: &ScopedBatch,
@@ -272,8 +276,9 @@ impl GroovaGpu {
         seq_len: usize,
         patch_size: usize,
         hidden: usize,
+        batch_size: usize,
     ) {
-        let total = 2 * patch_size * hidden;
+        let total = batch_size * patch_size * hidden;
         if total == 0 {
             return;
         }
@@ -283,11 +288,12 @@ impl GroovaGpu {
         batch.set_bytes(2, &(seq_len as u32));
         batch.set_bytes(3, &(patch_size as u32));
         batch.set_bytes(4, &(hidden as u32));
+        batch.set_bytes(5, &(batch_size as u32));
         batch.dispatch_threads((total, 1, 1), (total.min(256), 1, 1));
     }
 
-    /// Executes one full CFG-Zero* / APG / Standard-CFG Euler ODE step on-device in a single
-    /// 256-lane threadgroup with zero host synchronization.
+    /// Executes one full CFG-Zero* / APG / Standard-CFG / CFG-free Euler or 2nd-order AB2 ODE
+    /// step on-device in a single 256-lane threadgroup with zero host synchronization.
     pub fn cfm_step_f32(
         &self,
         batch: &ScopedBatch,
@@ -295,6 +301,7 @@ impl GroovaGpu {
         x_f32: BufferSlice<'_>,
         x_bf16: BufferSlice<'_>,
         apg_mom: BufferSlice<'_>,
+        prev_v: BufferSlice<'_>,
         n_elem: usize,
         mode: CfmStepMode,
         dt: f32,
@@ -302,6 +309,7 @@ impl GroovaGpu {
         apg_momentum: f32,
         apg_eta: f32,
         apg_norm_threshold: f32,
+        ab2_coef: f32,
     ) {
         if n_elem == 0 {
             return;
@@ -312,13 +320,15 @@ impl GroovaGpu {
         batch.set_slice(1, x_f32);
         batch.set_slice(2, x_bf16);
         batch.set_slice(3, apg_mom);
-        batch.set_bytes(4, &(n_elem as u32));
-        batch.set_bytes(5, &mode_u);
-        batch.set_bytes(6, &dt);
-        batch.set_bytes(7, &cfg_scale);
-        batch.set_bytes(8, &apg_momentum);
-        batch.set_bytes(9, &apg_eta);
-        batch.set_bytes(10, &apg_norm_threshold);
+        batch.set_slice(4, prev_v);
+        batch.set_bytes(5, &(n_elem as u32));
+        batch.set_bytes(6, &mode_u);
+        batch.set_bytes(7, &dt);
+        batch.set_bytes(8, &cfg_scale);
+        batch.set_bytes(9, &apg_momentum);
+        batch.set_bytes(10, &apg_eta);
+        batch.set_bytes(11, &apg_norm_threshold);
+        batch.set_bytes(12, &ab2_coef);
         batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1));
     }
 
