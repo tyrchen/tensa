@@ -134,13 +134,11 @@ pub struct WanGpu {
     layernorm_bf16: ActiveKernel,
     adaln_modulate_bf16: ActiveKernel,
     gate_residual_bf16: ActiveKernel,
-    rmsnorm_bf16: ActiveKernel,
     rope_3d_bf16: ActiveKernel,
     sdpa_bf16: ActiveKernel,
     sdpa_fa2_bf16: ActiveKernel,
     gelu_tanh_bf16: ActiveKernel,
     gated_gelu_bf16: ActiveKernel,
-    add_bf16: ActiveKernel,
     vae_rmsnorm_f32: ActiveKernel,
     vae_silu_f32: ActiveKernel,
     vae_add_f32: ActiveKernel,
@@ -189,13 +187,11 @@ impl WanGpu {
         let layernorm_bf16 = rt.pipeline("wan_layernorm_bf16")?;
         let adaln_modulate_bf16 = rt.pipeline("wan_adaln_modulate_bf16")?;
         let gate_residual_bf16 = rt.pipeline("wan_gate_residual_bf16")?;
-        let rmsnorm_bf16 = rt.pipeline("wan_rmsnorm_bf16")?;
         let rope_3d_bf16 = rt.pipeline("wan_rope_3d_bf16")?;
         let sdpa_bf16 = rt.pipeline("wan_sdpa_bf16")?;
         let sdpa_fa2_bf16 = rt.pipeline("wan_sdpa_fa2_bf16")?;
         let gelu_tanh_bf16 = rt.pipeline("wan_gelu_tanh_bf16")?;
         let gated_gelu_bf16 = rt.pipeline("wan_gated_gelu_bf16")?;
-        let add_bf16 = rt.pipeline("wan_add_bf16")?;
         let vae_rmsnorm_f32 = rt.pipeline("wan_vae_rmsnorm_f32")?;
         let vae_silu_f32 = rt.pipeline("wan_vae_silu_f32")?;
         let vae_add_f32 = rt.pipeline("wan_vae_add_f32")?;
@@ -219,13 +215,11 @@ impl WanGpu {
             layernorm_bf16,
             adaln_modulate_bf16,
             gate_residual_bf16,
-            rmsnorm_bf16,
             rope_3d_bf16,
             sdpa_bf16,
             sdpa_fa2_bf16,
             gelu_tanh_bf16,
             gated_gelu_bf16,
-            add_bf16,
             vae_rmsnorm_f32,
             vae_silu_f32,
             vae_add_f32,
@@ -656,15 +650,8 @@ impl WanGpu {
         if rows == 0 || d_dim == 0 {
             return Ok(());
         }
-        let d_u = u32::try_from(d_dim)
-            .map_err(|_| WanError::InvalidInput("d_dim overflows u32".to_owned()))?;
-        batch.set_pipeline(&self.rmsnorm_bf16);
-        batch.set_slice(0, x);
-        batch.set_buffer(1, weight, 0);
-        batch.set_slice(2, out);
-        batch.set_bytes(3, &d_u);
-        batch.set_bytes(4, &eps);
-        batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
+        self.ops
+            .rmsnorm_bf16(batch, x, weight, out, rows, d_dim, eps)?;
         Ok(())
     }
 
@@ -848,15 +835,7 @@ impl WanGpu {
         if count == 0 {
             return Ok(());
         }
-        let c_u = u32::try_from(count)
-            .map_err(|_| WanError::InvalidInput("count overflows u32".to_owned()))?;
-        let vec_threads = count.div_ceil(4);
-        batch.set_pipeline(&self.add_bf16);
-        batch.set_slice(0, a);
-        batch.set_slice(1, b);
-        batch.set_slice(2, dst);
-        batch.set_bytes(3, &c_u);
-        batch.dispatch_threads((vec_threads, 1, 1), (256.min(vec_threads), 1, 1));
+        self.ops.add_scaled_bf16(batch, a, b, dst, 1.0, count)?;
         Ok(())
     }
 

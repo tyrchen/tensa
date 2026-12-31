@@ -122,8 +122,9 @@ impl MetalOps {
     /// # Errors
     /// Returns [`MetalError`] if any kernel is missing or pipeline compilation fails.
     pub fn new(ctx: &MetalContext) -> Result<Self, MetalError> {
-        let shared = SharedF32Ops::for_runtime(ctx)?;
-        let shared_bf16 = SharedBf16Ops::for_runtime(ctx)?;
+        let shared = ctx.load_shared_f32_ops()?;
+        let shared_bf16 = ctx.load_shared_bf16_ops()?;
+        let shared_ops = ctx.load_shared_ops_library()?;
         Ok(Self {
             shared,
             shared_bf16,
@@ -160,7 +161,7 @@ impl MetalOps {
             wavenet_act_bf16: ctx.pipeline("wavenet_act_bf16")?,
             wavenet_rs_add_bf16: ctx.pipeline("wavenet_rs_add_bf16")?,
             im2col_1d_bf16: ctx.pipeline("im2col_1d_bf16")?,
-            copy_bf16: ctx.pipeline("copy_bf16")?,
+            copy_bf16: shared_ops.pipeline("infer_copy_bf16")?,
             split_qkv_rope_traditional_bf16: ctx.pipeline("split_qkv_rope_traditional_bf16")?,
             sdpa_full_d64_bf16: ctx.pipeline("sdpa_full_d64_bf16")?,
             dummy_buf: ctx.alloc_buffer(64)?,

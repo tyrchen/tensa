@@ -14,7 +14,7 @@ readme.workspace = true
 
 [features]
 default = []
-cuda = ["dep:tensa-cuda", "tensa-ops/cuda"]
+cuda = ["dep:tensa-cuda", "tensa-model-kit/cuda", "tensa-ops/cuda"]
 
 [dependencies]
 blake3.workspace = true

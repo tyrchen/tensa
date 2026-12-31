@@ -1,6 +1,6 @@
 //! Unified OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`) request schemas,
 //! boundary validators, JSON response builders, and SSE stream emitters shared across `nemotron`,
-//! `gemma4`, and `causal_lm`.
+//! `gemma4`, `inkling2`, `qwen4`, and `causal_lm`.
 #![forbid(unsafe_code)]
 
 mod sse;
@@ -198,6 +198,23 @@ pub struct OpenAiResponsesRequest {
     /// Stream Responses SSE events when `true`.
     #[serde(default)]
     pub stream: bool,
+}
+
+/// Validates an OpenAI / Responses message role against the strict allowlist and normalizes
+/// `"developer"` -> `"system"`.
+///
+/// # Errors
+///
+/// Returns `400 Bad Request` on unsupported roles.
+pub fn validate_and_normalize_openai_role(role: &str) -> Result<String, ChatApiError> {
+    match role {
+        "system" | "developer" => Ok("system".to_owned()),
+        "user" | "assistant" | "tool" => Ok(role.to_owned()),
+        other => Err(ChatApiError::bad_request(format!(
+            "unsupported message role `{other}` (expected `system`, `developer`, `user`, \
+             `assistant`, or `tool`)"
+        ))),
+    }
 }
 
 /// Validates and normalizes an OpenAI [`StopSpec`] with bounded count and byte length.
@@ -676,6 +693,19 @@ pub fn build_text_completion_json(
     model: &str,
     output: &ChatCompletionOutput,
 ) -> Value {
+    build_text_completion_json_with_details(id, created, model, output, false)
+}
+
+/// Builds a non-streaming OpenAI legacy `text_completion` JSON payload with optional
+/// `prompt_tokens_details.cached_tokens`.
+#[must_use]
+pub fn build_text_completion_json_with_details(
+    id: &str,
+    created: u64,
+    model: &str,
+    output: &ChatCompletionOutput,
+    include_cached_details: bool,
+) -> Value {
     json!({
         "id": id,
         "object": "text_completion",
@@ -686,11 +716,7 @@ pub fn build_text_completion_json(
             "text": output.text,
             "finish_reason": output.finish_reason.as_openai_str(),
         }],
-        "usage": {
-            "prompt_tokens": output.usage.prompt_tokens,
-            "completion_tokens": output.usage.completion_tokens,
-            "total_tokens": output.usage.total_tokens(),
-        }
+        "usage": build_openai_usage_json(output, include_cached_details),
     })
 }
 
@@ -766,16 +792,71 @@ pub fn build_responses_json(
             json!({ "cached_tokens": output.usage.cached_tokens }),
         );
     }
-    json!({
+    let is_incomplete = detailed && output.finish_reason == super::ChatFinishReason::Length;
+    let status_str = if is_incomplete {
+        "incomplete"
+    } else {
+        "completed"
+    };
+    let mut resp = json!({
         "id": response_id,
         "object": "response",
         "created_at": created,
-        "status": "completed",
+        "status": status_str,
         "model": model_id,
         "output": items,
         "output_text": output.text,
         "usage": usage,
-    })
+    });
+    if is_incomplete && let Some(obj) = resp.as_object_mut() {
+        obj.insert(
+            "incomplete_details".to_owned(),
+            json!({ "reason": "max_output_tokens" }),
+        );
+    }
+    resp
+}
+
+/// Builds a full OpenAI `/v1/responses` envelope (with optional `previous_response_id`,
+/// `incomplete_details`, `usage`, `state_id`, and `error`) for stateful engines such as Qwen4.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn build_responses_envelope(
+    id: &str,
+    created_at: u64,
+    model: &str,
+    status: &str,
+    incomplete_reason: Option<&str>,
+    previous_response_id: Option<&str>,
+    output: &[Value],
+    output_text: &str,
+    usage: Option<Value>,
+    saved_state_id: Option<&str>,
+    error: Option<Value>,
+) -> Value {
+    let mut obj = json!({
+        "id": id,
+        "object": "response",
+        "created_at": created_at,
+        "status": status,
+        "error": error,
+        "incomplete_details": incomplete_reason.map(|r| json!({ "reason": r })),
+        "model": model,
+        "output": output,
+        "output_text": output_text,
+        "previous_response_id": previous_response_id,
+    });
+    if let Some(u) = usage
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert("usage".to_owned(), u);
+    }
+    if let Some(sid) = saved_state_id
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert("state_id".to_owned(), json!(sid));
+    }
+    obj
 }
 
 /// Convenience helper converting an OpenAI JSON [`Value`] payload into an Axum `200 OK` response.

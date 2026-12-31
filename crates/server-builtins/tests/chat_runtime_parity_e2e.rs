@@ -7,7 +7,13 @@
 //! - `QueueGuard` drop safety on cancellation/error, `RequestLifecycleGuard` accounting, `SlotRng`
 //!   deterministic reproducibility, `StopSequenceTracker` edge cases, prefix boundary selection,
 //!   and `ChatMetricsCounters` Prometheus rendering.
-#![cfg(any(feature = "nemotron", feature = "gemma4", feature = "train"))]
+#![cfg(any(
+    feature = "nemotron",
+    feature = "gemma4",
+    feature = "train",
+    feature = "inkling2",
+    feature = "qwen4"
+))]
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -28,15 +34,17 @@ use tensa_server_builtins::{
         ChatStreamEvent, ChatToolCall, ChatUsage, OwnedIncrementalDecoder, QueueGuard,
         RequestLifecycleGuard, SlotRng, StopSequenceTracker,
         anthropic::{
-            AnthropicSseConfig, build_anthropic_message_json, build_anthropic_messages_sse,
+            AnthropicSseConfig, build_anthropic_message_json,
+            build_anthropic_message_json_with_options, build_anthropic_messages_sse,
             format_anthropic_sse_event, resolve_anthropic_thinking,
         },
         openai::{
             ChatSseConfig, ChatSseUsageMode, SSE_DONE_FRAME, StopSpec, build_chat_completion_json,
-            build_chat_completion_sse, build_responses_json, build_responses_sse,
-            build_text_completion_json, format_sse_data, resolve_enable_thinking,
-            validate_max_tokens, validate_message_count, validate_prompt_bytes,
-            validate_sampling_bounds, validate_stop_spec,
+            build_chat_completion_sse, build_responses_envelope, build_responses_json,
+            build_responses_sse, build_text_completion_json,
+            build_text_completion_json_with_details, format_sse_data, resolve_enable_thinking,
+            validate_and_normalize_openai_role, validate_max_tokens, validate_message_count,
+            validate_prompt_bytes, validate_sampling_bounds, validate_stop_spec,
         },
         prefix::{
             best_pool_prefix_match, lookup_better_prefix, model_geometry_root_seed,
@@ -592,4 +600,179 @@ async fn prefix_helpers_responses_sse_and_prometheus_rendering() {
     assert!(prom.contains("chat_test_speculative_draft_tokens_total 8\n"));
     assert!(prom.contains("chat_test_speculative_accepted_tokens_total 6\n"));
     assert!(prom.contains("chat_test_active_gpu_bytes 1024\n"));
+}
+
+#[tokio::test]
+async fn inkling2_and_qwen4_shared_chat_runtime_parity() {
+    // 1. Responses API Length -> `incomplete` JSON + `response.incomplete` SSE + `response.failed`
+    let length_output = ChatCompletionOutput {
+        text: "partial answer".to_owned(),
+        reasoning: "step 1".to_owned(),
+        tool_calls: Vec::new(),
+        finish_reason: ChatFinishReason::Length,
+        matched_stop: None,
+        usage: ChatUsage {
+            prompt_tokens: 20,
+            completion_tokens: 10,
+            cached_tokens: 8,
+        },
+    };
+    let inc_json = build_responses_json("resp_inc_1", "m", 200, &length_output, None, &[], true);
+    assert_eq!(inc_json["status"], "incomplete");
+    assert_eq!(
+        inc_json["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+    assert_eq!(
+        inc_json["usage"]["input_tokens_details"]["cached_tokens"],
+        8
+    );
+
+    let (tx, rx) = mpsc::channel::<ChatStreamEvent>(4);
+    tx.send(ChatStreamEvent::Delta(ChatStreamDelta::Text(
+        "partial answer".to_owned(),
+    )))
+    .await
+    .expect("send text");
+    tx.send(ChatStreamEvent::Done(length_output.clone()))
+        .await
+        .expect("send done");
+    drop(tx);
+    let sse_resp = build_responses_sse(
+        "resp_inc_sse".to_owned(),
+        "m".to_owned(),
+        200,
+        Some(15),
+        rx,
+        None,
+        None,
+        Some,
+    );
+    let sse_raw = String::from_utf8(
+        to_bytes(sse_resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body")
+            .to_vec(),
+    )
+    .expect("utf8");
+    assert!(sse_raw.contains("event: response.created"));
+    assert!(sse_raw.contains("event: response.incomplete"));
+    assert!(sse_raw.contains("\"max_output_tokens\""));
+
+    let (etx, erx) = mpsc::channel::<ChatStreamEvent>(4);
+    etx.send(ChatStreamEvent::Error(ChatApiError::internal("oom")))
+        .await
+        .expect("send err");
+    drop(etx);
+    let fail_resp = build_responses_sse(
+        "resp_fail_sse".to_owned(),
+        "m".to_owned(),
+        201,
+        None,
+        erx,
+        None,
+        None,
+        Some,
+    );
+    let fail_raw = String::from_utf8(
+        to_bytes(fail_resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body")
+            .to_vec(),
+    )
+    .expect("utf8");
+    assert!(fail_raw.contains("event: response.failed"));
+    assert!(fail_raw.contains("\"status\":\"failed\""));
+
+    // 2. Stateful Qwen4 Responses envelope + Anthropic thinking signature + state_id + toolu
+    //    rewrite
+    let env = build_responses_envelope(
+        "resp_q4_1",
+        300,
+        "qwen4",
+        "completed",
+        None,
+        Some("resp_q4_0"),
+        &[json!({"type": "message", "role": "assistant"})],
+        "hi",
+        Some(json!({"input_tokens": 5, "output_tokens": 2, "total_tokens": 7})),
+        Some("st_abc"),
+        None,
+    );
+    assert_eq!(env["previous_response_id"], "resp_q4_0");
+    assert_eq!(env["state_id"], "st_abc");
+    assert_eq!(env["status"], "completed");
+
+    let tc_output = ChatCompletionOutput {
+        text: String::new(),
+        reasoning: "think".to_owned(),
+        tool_calls: vec![ChatToolCall {
+            id: "call_42".to_owned(),
+            name: "search".to_owned(),
+            arguments: json!({"q": "tensa"}),
+        }],
+        finish_reason: ChatFinishReason::ToolCalls,
+        matched_stop: None,
+        usage: ChatUsage {
+            prompt_tokens: 12,
+            completion_tokens: 6,
+            cached_tokens: 4,
+        },
+    };
+    let anth_q4 = build_anthropic_message_json_with_options(
+        "msg_q4",
+        "qwen4",
+        &tc_output,
+        Some("qwen4_rs_local"),
+        false,
+        Some("st_xyz"),
+    );
+    assert_eq!(anth_q4["state_id"], "st_xyz");
+    assert_eq!(anth_q4["content"][0]["signature"], "qwen4_rs_local");
+    assert_eq!(anth_q4["content"][1]["id"], "toolu_42");
+
+    // 3. Detailed text_completion usage + role normalization + StopSequenceTracker::hit_stop()
+    let cmpl = build_text_completion_json_with_details("cmpl_1", 100, "m", &length_output, true);
+    assert_eq!(cmpl["usage"]["prompt_tokens_details"]["cached_tokens"], 8);
+    assert_eq!(
+        validate_and_normalize_openai_role("developer").expect("developer->system"),
+        "system"
+    );
+    assert!(validate_and_normalize_openai_role("bogus").is_err());
+
+    let mut stop_tracker = StopSequenceTracker::new(vec!["END".to_owned()]);
+    assert!(!stop_tracker.hit_stop());
+    let (v, hit) = stop_tracker.push("hello END world");
+    assert!(hit);
+    assert!(stop_tracker.hit_stop());
+    assert_eq!(v, "hello ");
+
+    // 4. Shared ChatApiError 401/403/429 parity (used by qwen4 middleware & inkling2)
+    let unauth = ChatApiError::unauthorized("missing key").into_response();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    let forb = ChatApiError::forbidden("bad host").into_response();
+    assert_eq!(forb.status(), StatusCode::FORBIDDEN);
+    let rl = ChatApiError::rate_limited("slow down", 5).into_response();
+    assert_eq!(rl.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        rl.headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("5")
+    );
+
+    // 5. Compile-time type parity for inkling2 and qwen4 error aliases
+    #[cfg(feature = "inkling2")]
+    {
+        let err: tensa_server_builtins::inkling2::Inkling2ApiError =
+            ChatApiError::bad_request("ink");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+    #[cfg(feature = "qwen4")]
+    {
+        let actor_nf = tensa_server_builtins::qwen4::actor::ActorError::not_found("missing");
+        let err: tensa_server_builtins::qwen4::middleware::ApiError = actor_nf.into();
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+        assert_eq!(err.kind, "not_found_error");
+    }
 }

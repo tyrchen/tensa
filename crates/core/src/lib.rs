@@ -9,12 +9,15 @@
 
 pub mod amp;
 pub mod arena;
+pub mod block_fp8;
 pub mod bundles;
 pub mod cuda_abi;
 pub mod device;
 pub mod error;
 pub mod fp8;
 pub mod gemm;
+pub mod gguf;
+pub mod gguf_dequant;
 pub mod lifecycle;
 pub mod macos_vm;
 pub mod memory_guard;
@@ -36,6 +39,10 @@ pub use amp::{
     current_autocast, current_autocast_epoch,
 };
 pub use arena::{ARENA_ALIGN, ArenaSlot, ScratchArena};
+pub use block_fp8::{
+    BlockFp8View, BlockFp8Weight, DEFAULT_FP8_BLOCK_SIZE, dequantize_block_fp8_e4m3_to_f32,
+    quantize_f32_to_block_fp8_e4m3,
+};
 pub use cuda_abi::{CUDA_LAUNCH_PARAMS, cuda_launch_args};
 pub use device::{
     Backend, BatchOptions, CommandList, CudaSourceBundle, DeviceBuffer, DeviceCaps, DeviceKind,
@@ -50,6 +57,12 @@ pub use fp8::{
     f8e4m3_to_bf16, f8e4m3_to_f32, f8e5m2_to_bf16, f8e5m2_to_f32, f32_to_f8e4m3, f32_to_f8e5m2,
     f32_to_f8e5m2_sat, f32_to_fp4_e2m1, f32_to_ue8m0_ceil, fp4_e2m1_to_f32,
     quantize_f32_to_f8e4m3_per_tensor, quantize_f32_to_f8e5m2_per_tensor, ue8m0_to_f32,
+};
+pub use gguf::{GgufRepo, GgufTensorInfo, GgufValue};
+pub use gguf_dequant::{
+    GgmlType, KVALUES_IQ4NL, dequantize_gguf_bytes_to_f32, dequantize_iq4_xs_block,
+    dequantize_q4_0_block, dequantize_q4_1_block, dequantize_q4_k_block, dequantize_q6_k_block,
+    dequantize_q8_0_block, unpack_q4_k_scale_min,
 };
 pub use lifecycle::{LifecycleState, LiveResourceSnapshot, ResourceLifecycle};
 pub use macos_vm::MacosVmCounters;

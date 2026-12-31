@@ -675,6 +675,14 @@ pub enum Fp8ScaleGranularity {
     PerTensor,
     /// One `f32` scale per output row (`shape: [out_features]` or `[out_features, 1]`).
     PerChannel,
+    /// 2D block-wise `f32` inverse scale grid (`shape: [ceil(out/block_n), ceil(in/block_k)]`),
+    /// matching DeepSeek / Qwen / ComfyUI `128×128` FP8 checkpoints (`clade:DES-602`).
+    Block2D {
+        /// Block height along `out_features`.
+        block_n: u32,
+        /// Block width along `in_features`.
+        block_k: u32,
+    },
 }
 
 /// Device-resident FP8 (`F8E4M3`) linear projection weight with `f32` dequantization scale(s) and

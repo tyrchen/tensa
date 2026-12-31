@@ -20,6 +20,7 @@ fn main() {
     if infer_bf16 {
         include_files.push("dense_bf16.metal".to_owned());
         include_files.push("nvfp_mxfp.metal".to_owned());
+        include_files.push("gguf_quant.metal".to_owned());
         include_files.push("kv_rot_4b.metal".to_owned());
         include_files.push("lowbit_ortho_moe.metal".to_owned());
         include_files.push("mamba2.metal".to_owned());

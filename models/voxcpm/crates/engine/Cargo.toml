@@ -18,7 +18,7 @@ targets = ["aarch64-apple-darwin"]
 
 [features]
 default = []
-cuda = ["dep:tensa-cuda", "tensa-ops/cuda"]
+cuda = ["dep:tensa-cuda", "tensa-model-kit/cuda", "tensa-ops/cuda"]
 
 [dependencies]
 dirs.workspace = true

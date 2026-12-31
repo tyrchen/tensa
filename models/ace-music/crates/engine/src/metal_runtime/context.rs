@@ -1,26 +1,13 @@
-//! Thin zero-`unsafe` GPU context wrapper reusing [`tensa_metal::model_runtime`] on macOS or
-//! [`tensa_cuda::model_runtime`] with `--features cuda`, paired with [`tensa_ops::SharedBf16Ops`]
-//! (`clade:RFC-109`).
+//! Thin zero-`unsafe` GPU context wrapper over [`tensa_model_kit::runtime`] (`clade:RFC-109`).
 
 use std::{ops::Deref, sync::Arc};
 
-#[cfg(feature = "cuda")]
-use tensa_core::Backend;
-pub use tensa_core::PodElement;
-#[cfg(feature = "cuda")]
-use tensa_cuda::{AtomicScratchArena, ModelCudaRuntime as ModelRuntimeImpl};
-#[cfg(feature = "cuda")]
-pub use tensa_cuda::{
-    BufferSlice, CudaKernel as ComputePipeline, ResidencyBuilder as MetalResidencySet,
-    ScopedBatch as CommandBatch, ScopedInflightBatch as InflightBatch, SharedBuffer as MetalBuffer,
+pub use tensa_model_kit::runtime::{
+    ActiveBatch as CommandBatch, ActiveBuffer as MetalBuffer, ActiveBufferSlice as BufferSlice,
+    ActiveDeviceContext as DeviceContext, ActiveInflightBatch as InflightBatch,
+    ActiveKernel as ComputePipeline, ActiveResidencySet as MetalResidencySet, PodElement,
 };
-#[cfg(all(target_os = "macos", not(feature = "cuda")))]
-use tensa_metal::{AtomicScratchArena, ModelMetalRuntime as ModelRuntimeImpl};
-#[cfg(all(target_os = "macos", not(feature = "cuda")))]
-pub use tensa_metal::{
-    BufferSlice, ComputePipeline, ResidencyBuilder as MetalResidencySet,
-    ScopedBatch as CommandBatch, ScopedInflightBatch as InflightBatch, SharedBuffer as MetalBuffer,
-};
+use tensa_model_kit::runtime::{GpuScratchArena, ModelGpuRuntime, ModelGpuRuntimeWithBf16};
 use tensa_ops::SharedBf16Ops;
 
 #[cfg(feature = "cuda")]
@@ -29,28 +16,16 @@ use crate::metal_runtime::ACEMUSIC_CUDA_BUNDLE;
 use crate::metal_runtime::ACEMUSIC_METALLIB;
 use crate::metal_runtime::MetalResult;
 
-/// Shared underlying GPU device context (`tensa_metal::MetalContext` on macOS,
-/// `tensa_cuda::CudaContext` with `--features cuda`).
-#[cfg(all(target_os = "macos", not(feature = "cuda")))]
-pub type DeviceContext = tensa_metal::MetalContext;
-
-/// Shared underlying GPU device context (`tensa_cuda::CudaContext`).
-#[cfg(feature = "cuda")]
-pub type DeviceContext = tensa_cuda::CudaContext;
-
 /// Shared GPU context paired with ACE-Music's namespace-isolated kernel library and pre-compiled
 /// [`SharedBf16Ops`] kernels.
 #[derive(Debug)]
-pub struct MetalContext {
-    rt: ModelRuntimeImpl,
-    shared_bf16: SharedBf16Ops,
-}
+pub struct MetalContext(ModelGpuRuntimeWithBf16);
 
 impl Deref for MetalContext {
-    type Target = ModelRuntimeImpl;
+    type Target = ModelGpuRuntimeWithBf16;
 
     fn deref(&self) -> &Self::Target {
-        &self.rt
+        &self.0
     }
 }
 
@@ -61,11 +36,10 @@ impl MetalContext {
     /// Returns [`crate::metal_runtime::MetalError`] if GPU initialization or library loading fails.
     pub fn new() -> MetalResult<Self> {
         #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-        let rt = ModelRuntimeImpl::open(&ACEMUSIC_METALLIB, "qmm_int4_g32_nax_bf16", None)?;
+        let rt = ModelGpuRuntime::open_metal(&ACEMUSIC_METALLIB, "qmm_int4_g32_nax_bf16", None)?;
         #[cfg(feature = "cuda")]
-        let rt = ModelRuntimeImpl::open(&ACEMUSIC_CUDA_BUNDLE)?;
-        let shared_bf16 = SharedBf16Ops::for_runtime(&rt)?;
-        Ok(Self { rt, shared_bf16 })
+        let rt = ModelGpuRuntime::open_cuda(&ACEMUSIC_CUDA_BUNDLE)?;
+        Ok(Self(ModelGpuRuntimeWithBf16::from_runtime(rt)?))
     }
 
     /// Initializes a standalone GPU context forcing portable Metal 3.1 on macOS (alias for
@@ -76,9 +50,8 @@ impl MetalContext {
     pub fn new_metal3() -> MetalResult<Self> {
         #[cfg(all(target_os = "macos", not(feature = "cuda")))]
         {
-            let rt = ModelRuntimeImpl::open_metal3(&ACEMUSIC_METALLIB, "qmm_int4_g32_nax_bf16")?;
-            let shared_bf16 = SharedBf16Ops::for_runtime(&rt)?;
-            Ok(Self { rt, shared_bf16 })
+            let rt = ModelGpuRuntime::open_metal3(&ACEMUSIC_METALLIB, "qmm_int4_g32_nax_bf16")?;
+            Ok(Self(ModelGpuRuntimeWithBf16::from_runtime(rt)?))
         }
         #[cfg(feature = "cuda")]
         {
@@ -92,32 +65,20 @@ impl MetalContext {
     /// Returns [`crate::metal_runtime::MetalError`] if shader library loading fails.
     pub fn from_shared(shared: Arc<DeviceContext>) -> MetalResult<Self> {
         #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-        let rt =
-            ModelRuntimeImpl::from_shared(shared, &ACEMUSIC_METALLIB, "qmm_int4_g32_nax_bf16")?;
+        let rt = ModelGpuRuntime::from_shared_metal(
+            shared,
+            &ACEMUSIC_METALLIB,
+            "qmm_int4_g32_nax_bf16",
+        )?;
         #[cfg(feature = "cuda")]
-        let rt = ModelRuntimeImpl::from_shared(shared, &ACEMUSIC_CUDA_BUNDLE)?;
-        let shared_bf16 = SharedBf16Ops::for_runtime(&rt)?;
-        Ok(Self { rt, shared_bf16 })
+        let rt = ModelGpuRuntime::from_shared_cuda(shared, &ACEMUSIC_CUDA_BUNDLE)?;
+        Ok(Self(ModelGpuRuntimeWithBf16::from_runtime(rt)?))
     }
 
     /// Shared pre-compiled BF16 compute ops from `tensa-ops`.
     #[must_use]
     pub const fn shared_bf16(&self) -> &SharedBf16Ops {
-        &self.shared_bf16
-    }
-
-    /// Whether hardware matrix units (SM80+ Tensor Cores) are available on CUDA.
-    #[cfg(feature = "cuda")]
-    #[must_use]
-    pub fn supports_nax(&self) -> bool {
-        self.rt.backend().caps().has_matrix_units
-    }
-
-    /// Embedded kernel library payload size in bytes.
-    #[cfg(feature = "cuda")]
-    #[must_use]
-    pub fn aot_metallib_bytes(&self) -> usize {
-        self.rt.library_bytes()
+        self.0.shared_bf16()
     }
 
     /// Creates a new incremental [`MetalResidencySet`] builder.
@@ -125,7 +86,7 @@ impl MetalContext {
     /// # Errors
     /// Never fails locally; wiring errors surface on commit.
     pub fn new_residency_set(&self, initial_capacity: usize) -> MetalResult<MetalResidencySet> {
-        Ok(self.rt.new_residency_set(initial_capacity))
+        Ok(self.0.new_residency_set(initial_capacity))
     }
 
     /// Commits and attaches `residency` to the shared command queue.
@@ -135,12 +96,9 @@ impl MetalContext {
     pub fn detach_residency_set(&self, _residency: &MetalResidencySet) {}
 }
 
-/// Lock-free atomic bump-reset scratch arena returning [`BufferSlice`] views (thin wrapper over
-/// [`AtomicScratchArena`]).
+/// Lock-free atomic bump-reset scratch arena returning [`BufferSlice`] views.
 #[derive(Debug)]
-pub struct ScratchArena {
-    inner: AtomicScratchArena,
-}
+pub struct ScratchArena(GpuScratchArena);
 
 impl ScratchArena {
     /// Allocates a static GPU scratch arena of `capacity_bytes` bytes on `ctx`.
@@ -148,14 +106,12 @@ impl ScratchArena {
     /// # Errors
     /// Returns [`crate::metal_runtime::MetalError`] if allocation fails.
     pub fn new(ctx: &MetalContext, capacity_bytes: usize) -> MetalResult<Self> {
-        Ok(Self {
-            inner: AtomicScratchArena::new(ctx, capacity_bytes)?,
-        })
+        Ok(Self(GpuScratchArena::new(ctx.inner(), capacity_bytes)?))
     }
 
     /// Resets the bump cursor to 0 without freeing or reallocating GPU memory.
     pub fn reset(&self) {
-        self.inner.reset();
+        self.0.reset();
     }
 
     /// Allocates a 256-byte-aligned [`BufferSlice`] of `byte_len` bytes.
@@ -163,7 +119,7 @@ impl ScratchArena {
     /// # Errors
     /// Returns [`crate::metal_runtime::MetalError::Shape`] if capacity would be exceeded.
     pub fn alloc(&self, byte_len: usize) -> MetalResult<BufferSlice<'_>> {
-        Ok(self.inner.alloc_slice(byte_len)?)
+        Ok(self.0.alloc(byte_len)?)
     }
 
     /// Allocates a 256-byte-aligned [`BufferSlice`] for `count` elements of `T: PodElement`.
@@ -171,18 +127,18 @@ impl ScratchArena {
     /// # Errors
     /// Returns [`crate::metal_runtime::MetalError::Shape`] on overflow or capacity exceeded.
     pub fn alloc_elems<T: PodElement>(&self, count: usize) -> MetalResult<BufferSlice<'_>> {
-        Ok(self.inner.alloc_elems::<T>(count)?)
+        Ok(self.0.alloc_elems::<T>(count)?)
     }
 
     /// Current allocated byte watermark since the last [`Self::reset`].
     #[must_use]
     pub fn used_bytes(&self) -> usize {
-        self.inner.used_bytes()
+        self.0.used_bytes()
     }
 
     /// Total byte capacity of the arena.
     #[must_use]
     pub fn capacity(&self) -> usize {
-        self.inner.capacity()
+        self.0.capacity()
     }
 }

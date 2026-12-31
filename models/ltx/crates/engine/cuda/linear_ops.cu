@@ -164,54 +164,11 @@ __device__ __forceinline__ void mma_tile_32x32x32(
         tensa_mma_m16n8k16_bf16(c1, a, b1, c1);
     }
 }
-
-__device__ __forceinline__ void mma_tile_64x64x32(
-    const ushort* sA,
-    const ushort* sB,
-    uint stride_k,
-    uint sg_m,
-    uint sg_n,
-    uint lane,
-    float (&c)[2][4][4]
-) {
-    const uint gid = lane >> 2;
-    const uint tid4 = lane & 3u;
-
-#pragma unroll
-    for (uint kk = 0u; kk < 32u; kk += 16u) {
-        const uint k0 = kk + tid4 * 2u;
-        const uint k1 = k0 + 8u;
-
-        uint a[2][4];
-#pragma unroll
-        for (uint im = 0u; im < 2u; ++im) {
-            const uint ar0 = sg_m * 32u + im * 16u + gid;
-            const uint ar1 = ar0 + 8u;
-            a[im][0] = tensa_pack_bf16x2(sA[ar0 * stride_k + k0], sA[ar0 * stride_k + k0 + 1u]);
-            a[im][1] = tensa_pack_bf16x2(sA[ar1 * stride_k + k0], sA[ar1 * stride_k + k0 + 1u]);
-            a[im][2] = tensa_pack_bf16x2(sA[ar0 * stride_k + k1], sA[ar0 * stride_k + k1 + 1u]);
-            a[im][3] = tensa_pack_bf16x2(sA[ar1 * stride_k + k1], sA[ar1 * stride_k + k1 + 1u]);
-        }
-
-#pragma unroll
-        for (uint in_ = 0u; in_ < 4u; ++in_) {
-            const uint br = sg_n * 32u + in_ * 8u + gid;
-            uint b[2];
-            b[0] = tensa_pack_bf16x2(sB[br * stride_k + k0], sB[br * stride_k + k0 + 1u]);
-            b[1] = tensa_pack_bf16x2(sB[br * stride_k + k1], sB[br * stride_k + k1 + 1u]);
-#pragma unroll
-            for (uint im = 0u; im < 2u; ++im) {
-                tensa_mma_m16n8k16_bf16(c[im][in_], a[im], b, c[im][in_]);
-            }
-        }
-    }
-}
 #endif
 
-template <bool IS_INT8>
-__device__ __forceinline__ void gemm_32x32_impl(
+__device__ __forceinline__ void int8_gemm_32x32_impl(
     const bf16_t* x,
-    const void* w_ptr,
+    const signed char* w,
     const float* scale,
     const bf16_t* bias,
     bf16_t* y,
@@ -247,9 +204,7 @@ __device__ __forceinline__ void gemm_32x32_impl(
 #endif
 
     const bool x_vec = ((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(x) & 15u) == 0u);
-    const bool w_vec = IS_INT8
-        ? (((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(w_ptr) & 7u) == 0u))
-        : (((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(w_ptr) & 15u) == 0u));
+    const bool w_vec = ((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(w) & 7u) == 0u);
 
     const uint r = tid >> 2;
     const uint c = (tid & 3u) << 3;
@@ -259,19 +214,7 @@ __device__ __forceinline__ void gemm_32x32_impl(
     for (uint k0 = 0u; k0 < k_dim; k0 += BK) {
         const bool full_k = (k0 + BK <= k_dim);
         load_bf16_8(sA + r * BK_PAD + c, x, gr, m_dim, k0, c, k_dim, full_k, x_vec);
-        if constexpr (IS_INT8) {
-            load_int8_8_as_bf16(
-                sB + r * BK_PAD + c,
-                static_cast<const signed char*>(w_ptr),
-                gc, n_dim, k0, c, k_dim, full_k, w_vec
-            );
-        } else {
-            load_bf16_8(
-                sB + r * BK_PAD + c,
-                static_cast<const bf16_t*>(w_ptr),
-                gc, n_dim, k0, c, k_dim, full_k, w_vec
-            );
-        }
+        load_int8_8_as_bf16(sB + r * BK_PAD + c, w, gc, n_dim, k0, c, k_dim, full_k, w_vec);
         __syncthreads();
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -296,9 +239,7 @@ __device__ __forceinline__ void gemm_32x32_impl(
 
     auto write_elem = [&](uint rr, uint cc, float v) {
         if (rr < m_dim && cc < n_dim) {
-            if constexpr (IS_INT8) {
-                v *= __ldg(scale + cc);
-            }
+            v *= __ldg(scale + cc);
             if (has_bias != 0u) {
                 v += bf16_to_f32(__ldg(bias + cc));
             }
@@ -333,10 +274,9 @@ __device__ __forceinline__ void gemm_32x32_impl(
 #endif
 }
 
-template <bool IS_INT8>
-__device__ __forceinline__ void gemm_64x64_impl(
+__device__ __forceinline__ void int8_gemm_64x64_impl(
     const bf16_t* x,
-    const void* w_ptr,
+    const signed char* w,
     const float* scale,
     const bf16_t* bias,
     bf16_t* y,
@@ -370,9 +310,7 @@ __device__ __forceinline__ void gemm_64x64_impl(
 
     const uint tid = thread_index_in_threadgroup();
     const bool x_vec = ((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(x) & 15u) == 0u);
-    const bool w_vec = IS_INT8
-        ? (((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(w_ptr) & 7u) == 0u))
-        : (((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(w_ptr) & 15u) == 0u));
+    const bool w_vec = ((k_dim & 7u) == 0u) && ((reinterpret_cast<size_t>(w) & 7u) == 0u);
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     auto swizzle_c4 = [](uint r, uint c4) -> uint { return (r << 2) | (c4 ^ ((r >> 1) & 3u)); };
@@ -449,22 +387,8 @@ __device__ __forceinline__ void gemm_64x64_impl(
             load_bf16_u4(sA[st] + sw_0, x_row0, k0 + c_off, gr0 < m_dim);
             load_bf16_u4(sA[st] + sw_1, x_row1, k0 + c_off, gr1 < m_dim);
         }
-        if constexpr (IS_INT8) {
-            const signed char* wp = static_cast<const signed char*>(w_ptr);
-            load_int8_u4(sB[st] + sw_0, wp, gc0, k0 + c_off, full_k);
-            load_int8_u4(sB[st] + sw_1, wp, gc1, k0 + c_off, full_k);
-        } else {
-            const bf16_t* wb = static_cast<const bf16_t*>(w_ptr);
-            const bf16_t* w_row0 = wb + static_cast<ulong>(min(gc0, n_dim - 1u)) * static_cast<ulong>(k_dim);
-            const bf16_t* w_row1 = wb + static_cast<ulong>(min(gc1, n_dim - 1u)) * static_cast<ulong>(k_dim);
-            if (w_vec) {
-                tensa_cp_async_16_z(sB[st] + sw_0, w_row0 + safe_kc, (gc0 < n_dim) && k_ok);
-                tensa_cp_async_16_z(sB[st] + sw_1, w_row1 + safe_kc, (gc1 < n_dim) && k_ok);
-            } else {
-                load_bf16_u4(sB[st] + sw_0, w_row0, k0 + c_off, gc0 < n_dim);
-                load_bf16_u4(sB[st] + sw_1, w_row1, k0 + c_off, gc1 < n_dim);
-            }
-        }
+        load_int8_u4(sB[st] + sw_0, w, gc0, k0 + c_off, full_k);
+        load_int8_u4(sB[st] + sw_1, w, gc1, k0 + c_off, full_k);
     };
 
     load_stage(0u, 0u);
@@ -526,8 +450,8 @@ __device__ __forceinline__ void gemm_64x64_impl(
         for (uint in_ = 0u; in_ < 4u; ++in_) {
             const uint cb = col0 + warp_n_row + in_ * 8u + tid4 * 2u;
             if (cb + 1u < n_dim) {
-                float sc0 = IS_INT8 ? __ldg(scale + cb) : 1.0f;
-                float sc1 = IS_INT8 ? __ldg(scale + cb + 1u) : 1.0f;
+                float sc0 = __ldg(scale + cb);
+                float sc1 = __ldg(scale + cb + 1u);
                 float bv0 = (has_bias != 0u) ? bf16_to_f32(__ldg(bias + cb)) : 0.0f;
                 float bv1 = (has_bias != 0u) ? bf16_to_f32(__ldg(bias + cb + 1u)) : 0.0f;
                 if (rr0 < m_dim) {
@@ -543,7 +467,7 @@ __device__ __forceinline__ void gemm_64x64_impl(
                     else { dst[0] = pk & 0xffffu; dst[1] = pk >> 16; }
                 }
             } else if (cb < n_dim) {
-                float sc0 = IS_INT8 ? __ldg(scale + cb) : 1.0f;
+                float sc0 = __ldg(scale + cb);
                 float bv0 = (has_bias != 0u) ? bf16_to_f32(__ldg(bias + cb)) : 0.0f;
                 if (rr0 < m_dim) y[static_cast<ulong>(rr0) * static_cast<ulong>(n_dim) + cb] = f32_to_bf16(fmaf(c[im][in_][0], sc0, bv0));
                 if (rr1 < m_dim) y[static_cast<ulong>(rr1) * static_cast<ulong>(n_dim) + cb] = f32_to_bf16(fmaf(c[im][in_][2], sc0, bv0));
@@ -570,19 +494,7 @@ __device__ __forceinline__ void gemm_64x64_impl(
             const uint r = idx >> 2;
             const uint cc = (idx & 3u) << 3;
             load_bf16_8(sA + r * BK_PAD + cc, x, row0 + r, m_dim, k0, cc, k_dim, full_k, x_vec);
-            if constexpr (IS_INT8) {
-                load_int8_8_as_bf16(
-                    sB + r * BK_PAD + cc,
-                    static_cast<const signed char*>(w_ptr),
-                    col0 + r, n_dim, k0, cc, k_dim, full_k, w_vec
-                );
-            } else {
-                load_bf16_8(
-                    sB + r * BK_PAD + cc,
-                    static_cast<const bf16_t*>(w_ptr),
-                    col0 + r, n_dim, k0, cc, k_dim, full_k, w_vec
-                );
-            }
+            load_int8_8_as_bf16(sB + r * BK_PAD + cc, w, col0 + r, n_dim, k0, cc, k_dim, full_k, w_vec);
         }
         __syncthreads();
 
@@ -608,7 +520,7 @@ __device__ __forceinline__ void gemm_64x64_impl(
 
     auto write_elem = [&](uint rr, uint cc, float v) {
         if (rr < m_dim && cc < n_dim) {
-            if constexpr (IS_INT8) v *= __ldg(scale + cc);
+            v *= __ldg(scale + cc);
             if (has_bias != 0u) v += bf16_to_f32(__ldg(bias + cc));
             y[static_cast<ulong>(rr) * static_cast<ulong>(n_dim) + static_cast<ulong>(cc)] = f32_to_bf16(v);
         }
@@ -768,7 +680,7 @@ TENSA_KERNEL int8_gemm_m3(
     uint n_dim,
     uint has_bias
 ) {
-    ltx_linear_detail::gemm_32x32_impl<true>(
+    ltx_linear_detail::int8_gemm_32x32_impl(
         x, w, scale, bias, y, m_dim, k_dim, n_dim, has_bias, threadgroup_position_in_grid()
     );
 }
@@ -785,7 +697,7 @@ TENSA_KERNEL int8_gemm_nax_32(
     uint n_dim,
     uint has_bias
 ) {
-    ltx_linear_detail::gemm_32x32_impl<true>(
+    ltx_linear_detail::int8_gemm_32x32_impl(
         x, w, scale, bias, y, m_dim, k_dim, n_dim, has_bias, threadgroup_position_in_grid()
     );
 }
@@ -802,59 +714,7 @@ TENSA_KERNEL int8_gemm_nax_64(
     uint n_dim,
     uint has_bias
 ) {
-    ltx_linear_detail::gemm_64x64_impl<true>(
+    ltx_linear_detail::int8_gemm_64x64_impl(
         x, w, scale, bias, y, m_dim, k_dim, n_dim, has_bias, threadgroup_position_in_grid()
-    );
-}
-
-// ---------------------------------------------------------------------------
-// 3. Dense BF16 GEMM (32x32 and 64x64)
-// ---------------------------------------------------------------------------
-
-TENSA_KERNEL bf16_gemm_m3(
-    TENSA_GRID_PARAM,
-    const bf16_t* x,
-    const bf16_t* w,
-    const bf16_t* bias,
-    bf16_t* y,
-    uint m_dim,
-    uint k_dim,
-    uint n_dim,
-    uint has_bias
-) {
-    ltx_linear_detail::gemm_32x32_impl<false>(
-        x, w, nullptr, bias, y, m_dim, k_dim, n_dim, has_bias, threadgroup_position_in_grid()
-    );
-}
-
-TENSA_KERNEL bf16_gemm_nax_32(
-    TENSA_GRID_PARAM,
-    const bf16_t* x,
-    const bf16_t* w,
-    const bf16_t* bias,
-    bf16_t* y,
-    uint m_dim,
-    uint k_dim,
-    uint n_dim,
-    uint has_bias
-) {
-    ltx_linear_detail::gemm_32x32_impl<false>(
-        x, w, nullptr, bias, y, m_dim, k_dim, n_dim, has_bias, threadgroup_position_in_grid()
-    );
-}
-
-TENSA_KERNEL bf16_gemm_nax_64(
-    TENSA_GRID_PARAM,
-    const bf16_t* x,
-    const bf16_t* w,
-    const bf16_t* bias,
-    bf16_t* y,
-    uint m_dim,
-    uint k_dim,
-    uint n_dim,
-    uint has_bias
-) {
-    ltx_linear_detail::gemm_64x64_impl<false>(
-        x, w, nullptr, bias, y, m_dim, k_dim, n_dim, has_bias, threadgroup_position_in_grid()
     );
 }

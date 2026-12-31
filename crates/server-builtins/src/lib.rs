@@ -22,7 +22,14 @@ pub mod causal_lm;
     feature = "train"
 ))]
 pub(crate) mod chat_bridges;
-#[cfg(any(feature = "nemotron", feature = "gemma4", feature = "train", test))]
+#[cfg(any(
+    feature = "nemotron",
+    feature = "gemma4",
+    feature = "train",
+    feature = "inkling2",
+    feature = "qwen4",
+    test
+))]
 #[doc(hidden)]
 pub mod chat_runtime;
 #[cfg(feature = "cosyvoice3")]
@@ -63,7 +70,14 @@ pub(crate) mod music_groova;
 #[cfg(feature = "nemotron")]
 #[doc(hidden)]
 pub mod nemotron;
-#[cfg(any(feature = "nemotron", feature = "gemma4", feature = "train", test))]
+#[cfg(any(
+    feature = "nemotron",
+    feature = "gemma4",
+    feature = "train",
+    feature = "inkling2",
+    feature = "qwen4",
+    test
+))]
 pub mod prefix_cache;
 #[cfg(feature = "qwen4")]
 #[doc(hidden)]

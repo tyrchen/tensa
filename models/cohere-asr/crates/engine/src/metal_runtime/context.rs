@@ -1,22 +1,13 @@
-//! Thin model-specific GPU context wrapper reusing [`tensa_metal::model_runtime`] on Apple Metal
-//! and [`tensa_cuda::model_runtime`] on NVIDIA CUDA (`clade:RFC-109`).
+//! Thin zero-`unsafe` GPU context wrapper over [`tensa_model_kit::runtime`] (`clade:RFC-109`).
 
 use std::{ops::Deref, sync::Arc};
 
-#[cfg(feature = "cuda")]
-pub use tensa_cuda::{
-    AtomicScratchArena as ScratchArena, BufferSlice, CudaContext as DeviceContext,
-    CudaKernel as ComputePipeline, ScopedBatch as CommandBatch, SharedBuffer as MetalBuffer,
+use tensa_model_kit::runtime::ModelGpuRuntime;
+pub use tensa_model_kit::runtime::{
+    ActiveBatch as CommandBatch, ActiveBuffer as MetalBuffer, ActiveBufferSlice as BufferSlice,
+    ActiveDeviceContext as DeviceContext, ActiveKernel as ComputePipeline,
+    ActiveResidencySet as MetalResidencySet, ActiveScratchArena as ScratchArena,
 };
-#[cfg(feature = "cuda")]
-use tensa_cuda::{ModelCudaRuntime as ModelRuntimeImpl, ResidencyBuilder};
-#[cfg(all(target_os = "macos", not(feature = "cuda")))]
-pub use tensa_metal::{
-    AtomicScratchArena as ScratchArena, BufferSlice, ComputePipeline,
-    MetalContext as DeviceContext, ScopedBatch as CommandBatch, SharedBuffer as MetalBuffer,
-};
-#[cfg(all(target_os = "macos", not(feature = "cuda")))]
-use tensa_metal::{ModelMetalRuntime as ModelRuntimeImpl, ResidencyBuilder};
 
 #[cfg(feature = "cuda")]
 use crate::metal_runtime::COHERE_TRANSCRIBE_CUDA_BUNDLE;
@@ -24,20 +15,15 @@ use crate::metal_runtime::COHERE_TRANSCRIBE_CUDA_BUNDLE;
 use crate::metal_runtime::COHERE_TRANSCRIBE_METALLIB;
 use crate::metal_runtime::MetalError;
 
-/// GPU residency set tracking persistent model weights on the shared command queue.
-pub type MetalResidencySet = ResidencyBuilder;
-
 /// Shared GPU context paired with Cohere Transcribe's namespace-isolated shader library.
 #[derive(Debug)]
-pub struct MetalContext {
-    rt: ModelRuntimeImpl,
-}
+pub struct MetalContext(ModelGpuRuntime);
 
 impl Deref for MetalContext {
-    type Target = ModelRuntimeImpl;
+    type Target = ModelGpuRuntime;
 
     fn deref(&self) -> &Self::Target {
-        &self.rt
+        &self.0
     }
 }
 
@@ -49,17 +35,11 @@ impl MetalContext {
     /// Returns [`MetalError`] if device initialization or shader library loading fails.
     pub fn new() -> Result<Self, MetalError> {
         #[cfg(feature = "cuda")]
-        {
-            Ok(Self {
-                rt: ModelRuntimeImpl::open(&COHERE_TRANSCRIBE_CUDA_BUNDLE)?,
-            })
-        }
+        let rt = ModelGpuRuntime::open_cuda(&COHERE_TRANSCRIBE_CUDA_BUNDLE)?;
         #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-        {
-            Ok(Self {
-                rt: ModelRuntimeImpl::open(&COHERE_TRANSCRIBE_METALLIB, "ctc_head_nax_f32", None)?,
-            })
-        }
+        let rt =
+            ModelGpuRuntime::open_metal(&COHERE_TRANSCRIBE_METALLIB, "ctc_head_nax_f32", None)?;
+        Ok(Self(rt))
     }
 
     /// Binds Cohere Transcribe's shader library onto a shared [`DeviceContext`].
@@ -68,28 +48,14 @@ impl MetalContext {
     /// Returns [`MetalError`] if shader library loading fails.
     pub fn from_shared(shared: Arc<DeviceContext>) -> Result<Self, MetalError> {
         #[cfg(feature = "cuda")]
-        {
-            Ok(Self {
-                rt: ModelRuntimeImpl::from_shared(shared, &COHERE_TRANSCRIBE_CUDA_BUNDLE)?,
-            })
-        }
+        let rt = ModelGpuRuntime::from_shared_cuda(shared, &COHERE_TRANSCRIBE_CUDA_BUNDLE)?;
         #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-        {
-            Ok(Self {
-                rt: ModelRuntimeImpl::from_shared(
-                    shared,
-                    &COHERE_TRANSCRIBE_METALLIB,
-                    "ctc_head_nax_f32",
-                )?,
-            })
-        }
-    }
-
-    /// Embedded shader library size in KiB (AOT `.metallib` on Metal, CUDA C++ bundle on CUDA).
-    #[cfg(feature = "cuda")]
-    #[must_use]
-    pub fn aot_metallib_kb(&self) -> usize {
-        self.rt.library_bytes() / 1024
+        let rt = ModelGpuRuntime::from_shared_metal(
+            shared,
+            &COHERE_TRANSCRIBE_METALLIB,
+            "ctc_head_nax_f32",
+        )?;
+        Ok(Self(rt))
     }
 
     /// Creates a new incremental [`MetalResidencySet`] builder.
@@ -100,17 +66,7 @@ impl MetalContext {
         &self,
         initial_capacity: usize,
     ) -> Result<MetalResidencySet, MetalError> {
-        Ok(self.rt.new_residency_set(initial_capacity))
-    }
-
-    /// Commits and attaches `residency` to the shared command queue.
-    pub fn attach_residency_set(&self, residency: &mut MetalResidencySet) {
-        residency.commit();
-    }
-
-    /// Detaches and releases `residency` from the shared command queue.
-    pub fn detach_residency_set(&self, residency: &mut MetalResidencySet) {
-        residency.end_residency();
+        Ok(self.0.new_residency_set(initial_capacity))
     }
 }
 

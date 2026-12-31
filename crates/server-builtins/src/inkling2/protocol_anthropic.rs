@@ -1,52 +1,38 @@
 //! Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) protocol adapter for Inkling-2
-//! (`clade:PLAN-121` Phase 3.4, `clade:DES-525`).
+//! (`clade:PLAN-121` Phase 3.4, `clade:DES-525`), delegating shared response builders,
+//! SSE block-lifecycle emission, and lifecycle guards to [`crate::chat_runtime::anthropic`].
 #![forbid(unsafe_code)]
 
-use std::{
-    collections::VecDeque,
-    convert::Infallible,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
-use axum::{
-    Json,
-    http::HeaderMap,
-    response::{
-        IntoResponse, Response,
-        sse::{Event, KeepAlive, Sse},
-    },
-};
-use futures_util::stream;
+use axum::{http::HeaderMap, response::Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tensa_inkling2::{
-    ChatMessage, ChatRole, FinishReason, GenerationResult, MAX_CHAT_MESSAGES, MAX_TOOLS,
-    ReasoningEffort, StreamDelta, ToolCallRecord, ToolDefinition, is_valid_tool_name,
+    ChatMessage, ChatRole, MAX_CHAT_MESSAGES, MAX_TOOLS, ReasoningEffort, ToolCallRecord,
+    ToolDefinition, is_valid_tool_name,
 };
-use tokio::sync::{mpsc, watch};
 
 use super::{
-    Inkling2ApiError, Inkling2AppState, Inkling2ChatInput, Inkling2RequestGuard,
-    Inkling2StreamEvent,
+    Inkling2ApiError, Inkling2AppState, Inkling2ChatInput,
     protocol::{
-        DEFAULT_CHAT_MAX_TOKENS, MAX_CONTENT_PARTS, StopSpec, build_options, extract_text_content,
-        keep_alive_from_headers, new_id, parse_stop_spec, session_from_headers,
-        validate_and_count_image,
+        DEFAULT_CHAT_MAX_TOKENS, INKLING2_SSE_KEEP_ALIVE_SECS, MAX_CONTENT_PARTS, StopSpec,
+        build_options, extract_text_content, map_inkling2_output, map_inkling2_stream_event,
+        parse_stop_spec, session_from_headers, validate_and_count_image,
     },
 };
-
-fn anthropic_stop_reason(reason: FinishReason) -> &'static str {
-    match reason {
-        FinishReason::Stop | FinishReason::LoopDetected => "end_turn",
-        FinishReason::Length => "max_tokens",
-        FinishReason::ToolCalls => "tool_use",
-        _ => "end_turn",
-    }
-}
+use crate::chat_runtime::{
+    RequestLifecycleGuard,
+    anthropic::{
+        AnthropicSseConfig, build_anthropic_count_tokens_response, build_anthropic_message_json,
+        build_anthropic_messages_sse,
+    },
+    keep_alive_from_headers, new_wire_id,
+    openai::{json_ok, validate_message_count},
+};
 
 /// Anthropic `/v1/messages` request payload.
 #[derive(Debug, Deserialize)]
@@ -88,7 +74,7 @@ pub struct AnthropicMessagesRequest {
 /// Anthropic thinking configuration.
 #[derive(Debug, Deserialize)]
 pub struct AnthropicThinkingConfig {
-    /// `"enabled"` or `"disabled"`.
+    /// `"enabled"`, `"adaptive"`, or `"disabled"`.
     #[serde(rename = "type")]
     pub kind: String,
     /// Optional thinking token budget.
@@ -123,12 +109,7 @@ fn convert_anthropic_input(
     messages: &[AnthropicMessage],
     tools: &[AnthropicTool],
 ) -> Result<(Vec<ChatMessage>, Vec<ToolDefinition>), Inkling2ApiError> {
-    if messages.is_empty() || messages.len() > MAX_CHAT_MESSAGES {
-        return Err(Inkling2ApiError::bad_request(format!(
-            "messages count {} must be in 1..={MAX_CHAT_MESSAGES}",
-            messages.len()
-        )));
-    }
+    validate_message_count(messages.len(), MAX_CHAT_MESSAGES)?;
     if tools.len() > MAX_TOOLS {
         return Err(Inkling2ApiError::bad_request(format!(
             "at most {MAX_TOOLS} tools supported"
@@ -362,11 +343,9 @@ pub async fn handle_anthropic_messages(
     let (messages, tools) =
         convert_anthropic_input(req.system.as_ref(), &req.messages, &req.tools)?;
     let (effort, budget) = parse_anthropic_thinking(req.thinking.as_ref())?;
-    let stops = parse_stop_spec(if req.stop_sequences.is_empty() {
-        None
-    } else {
-        Some(StopSpec::Multiple(req.stop_sequences))
-    })?;
+    let stops = parse_stop_spec(
+        (!req.stop_sequences.is_empty()).then_some(StopSpec::Multiple(req.stop_sequences)),
+    )?;
     let options = build_options(
         req.max_tokens,
         DEFAULT_CHAT_MAX_TOKENS,
@@ -387,7 +366,10 @@ pub async fn handle_anthropic_messages(
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let mut shutdown_rx = state.shutdown.subscribe();
-    let mut guard = Inkling2RequestGuard::new(Arc::clone(&state.metrics), Arc::clone(&cancel));
+    let mut guard = RequestLifecycleGuard::new_track_incomplete(
+        Arc::clone(&cancel),
+        Arc::clone(state.metrics.counters()),
+    );
 
     if req.stream {
         let rx = tokio::select! {
@@ -404,12 +386,16 @@ pub async fn handle_anthropic_messages(
                 }
             }
         };
-        return Ok(build_anthropic_sse(
+        return Ok(build_anthropic_messages_sse(
+            AnthropicSseConfig {
+                msg_id: new_wire_id("msg", '_'),
+                model_id: model_name,
+                keep_alive_secs: Some(INKLING2_SSE_KEEP_ALIVE_SECS),
+            },
             rx,
-            shutdown_rx,
-            new_id("msg"),
-            model_name,
-            guard,
+            Some(shutdown_rx),
+            Some(guard),
+            map_inkling2_stream_event,
         ));
     }
 
@@ -428,305 +414,11 @@ pub async fn handle_anthropic_messages(
         }
     };
     guard.mark_completed();
-    Ok(Json(build_anthropic_json_response(
-        new_id("msg"),
+    Ok(json_ok(build_anthropic_message_json(
+        &new_wire_id("msg", '_'),
         &model_name,
-        &res,
-    ))
-    .into_response())
-}
-
-fn build_anthropic_json_response(
-    msg_id: String,
-    model_name: &str,
-    res: &GenerationResult,
-) -> Value {
-    let mut content = Vec::new();
-    if !res.thinking.is_empty() {
-        content.push(json!({ "type": "thinking", "thinking": res.thinking }));
-    }
-    if !res.text.is_empty() || (res.thinking.is_empty() && res.tool_calls.is_empty()) {
-        content.push(json!({ "type": "text", "text": res.text }));
-    }
-    for tc in &res.tool_calls {
-        let input_val: Value = match serde_json::from_str::<Value>(&tc.arguments) {
-            Ok(val @ Value::Object(_)) => val,
-            _ => json!({ "raw": tc.arguments }),
-        };
-        content.push(json!({
-            "type": "tool_use",
-            "id": tc.id,
-            "name": tc.name,
-            "input": input_val,
-        }));
-    }
-    json!({
-        "id": msg_id,
-        "type": "message",
-        "role": "assistant",
-        "model": model_name,
-        "content": content,
-        "stop_reason": anthropic_stop_reason(res.finish_reason),
-        "stop_sequence": Value::Null,
-        "usage": {
-            "input_tokens": res.prompt_tokens,
-            "cache_read_input_tokens": res.cached_prefix_tokens,
-            "output_tokens": res.completion_tokens,
-        }
-    })
-}
-
-fn build_anthropic_sse(
-    rx: mpsc::Receiver<Inkling2StreamEvent>,
-    shutdown_rx: watch::Receiver<bool>,
-    msg_id: String,
-    model_name: String,
-    guard: Inkling2RequestGuard,
-) -> Response {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum OpenBlock {
-        None,
-        Thinking(usize),
-        Text(usize),
-    }
-
-    struct State {
-        rx: mpsc::Receiver<Inkling2StreamEvent>,
-        shutdown_rx: watch::Receiver<bool>,
-        msg_id: String,
-        model_name: String,
-        guard: Inkling2RequestGuard,
-        started: bool,
-        open: OpenBlock,
-        next_block_idx: usize,
-        pending: VecDeque<Event>,
-        done: bool,
-    }
-
-    let st = State {
-        rx,
-        shutdown_rx,
-        msg_id,
-        model_name,
-        guard,
-        started: false,
-        open: OpenBlock::None,
-        next_block_idx: 0,
-        pending: VecDeque::new(),
-        done: false,
-    };
-
-    let close_open = |st: &mut State| match st.open {
-        OpenBlock::Thinking(idx) | OpenBlock::Text(idx) => {
-            st.pending.push_back(
-                Event::default()
-                    .event("content_block_stop")
-                    .data(json!({ "type": "content_block_stop", "index": idx }).to_string()),
-            );
-            st.open = OpenBlock::None;
-        }
-        OpenBlock::None => {}
-    };
-
-    let s = stream::unfold(st, move |mut st| async move {
-        if let Some(ev) = st.pending.pop_front() {
-            return Some((Ok::<Event, Infallible>(ev), st));
-        }
-        if st.done {
-            return None;
-        }
-        if !st.started {
-            st.started = true;
-            let start = json!({
-                "type": "message_start",
-                "message": {
-                    "id": st.msg_id,
-                    "type": "message",
-                    "role": "assistant",
-                    "model": st.model_name,
-                    "content": [],
-                    "stop_reason": Value::Null,
-                    "usage": { "input_tokens": 0, "output_tokens": 0 },
-                }
-            });
-            return Some((
-                Ok(Event::default()
-                    .event("message_start")
-                    .data(start.to_string())),
-                st,
-            ));
-        }
-
-        let next_ev = tokio::select! {
-            biased;
-            () = tensa_server::wait_shutdown_rx(&mut st.shutdown_rx) => {
-                return None;
-            }
-            ev = st.rx.recv() => ev,
-        };
-        match next_ev {
-            Some(Inkling2StreamEvent::Delta(StreamDelta::Thinking(chunk))) => {
-                let idx = match st.open {
-                    OpenBlock::Thinking(i) => i,
-                    _ => {
-                        close_open(&mut st);
-                        let i = st.next_block_idx;
-                        st.next_block_idx += 1;
-                        st.open = OpenBlock::Thinking(i);
-                        st.pending.push_back(
-                            Event::default().event("content_block_start").data(
-                                json!({
-                                    "type": "content_block_start",
-                                    "index": i,
-                                    "content_block": { "type": "thinking", "thinking": "" },
-                                })
-                                .to_string(),
-                            ),
-                        );
-                        i
-                    }
-                };
-                st.pending.push_back(
-                    Event::default().event("content_block_delta").data(
-                        json!({
-                            "type": "content_block_delta",
-                            "index": idx,
-                            "delta": { "type": "thinking_delta", "thinking": chunk },
-                        })
-                        .to_string(),
-                    ),
-                );
-                st.pending
-                    .pop_front()
-                    .map(|ev| (Ok::<Event, Infallible>(ev), st))
-            }
-            Some(Inkling2StreamEvent::Delta(StreamDelta::Text(chunk))) => {
-                let idx = match st.open {
-                    OpenBlock::Text(i) => i,
-                    _ => {
-                        close_open(&mut st);
-                        let i = st.next_block_idx;
-                        st.next_block_idx += 1;
-                        st.open = OpenBlock::Text(i);
-                        st.pending.push_back(
-                            Event::default().event("content_block_start").data(
-                                json!({
-                                    "type": "content_block_start",
-                                    "index": i,
-                                    "content_block": { "type": "text", "text": "" },
-                                })
-                                .to_string(),
-                            ),
-                        );
-                        i
-                    }
-                };
-                st.pending.push_back(
-                    Event::default().event("content_block_delta").data(
-                        json!({
-                            "type": "content_block_delta",
-                            "index": idx,
-                            "delta": { "type": "text_delta", "text": chunk },
-                        })
-                        .to_string(),
-                    ),
-                );
-                st.pending
-                    .pop_front()
-                    .map(|ev| (Ok::<Event, Infallible>(ev), st))
-            }
-            Some(Inkling2StreamEvent::Delta(StreamDelta::ToolCall(tc))) => {
-                close_open(&mut st);
-                let i = st.next_block_idx;
-                st.next_block_idx += 1;
-                st.pending.push_back(
-                    Event::default().event("content_block_start").data(
-                        json!({
-                            "type": "content_block_start",
-                            "index": i,
-                            "content_block": {
-                                "type": "tool_use",
-                                "id": tc.id,
-                                "name": tc.name,
-                                "input": {},
-                            },
-                        })
-                        .to_string(),
-                    ),
-                );
-                st.pending.push_back(
-                    Event::default().event("content_block_delta").data(
-                        json!({
-                            "type": "content_block_delta",
-                            "index": i,
-                            "delta": { "type": "input_json_delta", "partial_json": tc.arguments },
-                        })
-                        .to_string(),
-                    ),
-                );
-                st.pending.push_back(
-                    Event::default()
-                        .event("content_block_stop")
-                        .data(json!({ "type": "content_block_stop", "index": i }).to_string()),
-                );
-                st.pending
-                    .pop_front()
-                    .map(|ev| (Ok::<Event, Infallible>(ev), st))
-            }
-            Some(Inkling2StreamEvent::Delta(_)) => Some((Ok(Event::default().comment("skip")), st)),
-            Some(Inkling2StreamEvent::Done(res)) => {
-                st.guard.mark_completed();
-                st.done = true;
-                close_open(&mut st);
-                st.pending.push_back(
-                    Event::default().event("message_delta").data(
-                        json!({
-                            "type": "message_delta",
-                            "delta": {
-                                "stop_reason": anthropic_stop_reason(res.finish_reason),
-                                "stop_sequence": Value::Null,
-                            },
-                            "usage": {
-                                "input_tokens": res.prompt_tokens,
-                                "cache_read_input_tokens": res.cached_prefix_tokens,
-                                "output_tokens": res.completion_tokens,
-                            },
-                        })
-                        .to_string(),
-                    ),
-                );
-                st.pending.push_back(
-                    Event::default()
-                        .event("message_stop")
-                        .data(json!({ "type": "message_stop" }).to_string()),
-                );
-                st.pending
-                    .pop_front()
-                    .map(|ev| (Ok::<Event, Infallible>(ev), st))
-            }
-            Some(Inkling2StreamEvent::Error(err)) => {
-                st.guard.mark_failed();
-                st.done = true;
-                Some((
-                    Ok(Event::default().event("error").data(
-                        json!({
-                            "type": "error",
-                            "error": { "type": err.kind, "message": err.message }
-                        })
-                        .to_string(),
-                    )),
-                    st,
-                ))
-            }
-            None => {
-                st.guard.mark_failed();
-                None
-            }
-        }
-    });
-    Sse::new(s)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-        .into_response()
+        &map_inkling2_output(&res),
+    )))
 }
 
 /// Handles `POST /v1/messages/count_tokens` for Inkling-2.
@@ -744,5 +436,5 @@ pub async fn handle_anthropic_count_tokens(
         .executor
         .count_chat_tokens(messages, tools, effort, keep_alive)
         .await?;
-    Ok(Json(json!({ "input_tokens": count })).into_response())
+    Ok(build_anthropic_count_tokens_response(count))
 }

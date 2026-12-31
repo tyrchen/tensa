@@ -37,23 +37,16 @@ pub enum MetalError {
 
 impl From<tensa_core::BackendError> for MetalError {
     fn from(err: tensa_core::BackendError) -> Self {
-        match err {
-            tensa_core::BackendError::NoDevice => Self::NoDevice,
-            tensa_core::BackendError::CreationFailed(msg)
-            | tensa_core::BackendError::Allocation(msg) => Self::Init(msg),
-            tensa_core::BackendError::InsufficientMemory(info) => Self::Init(info.to_string()),
-            tensa_core::BackendError::Pipeline { name, reason } => {
-                Self::MissingKernel(format!("{name}: {reason}"))
+        match tensa_model_kit::runtime::classify_backend_error(err, false) {
+            tensa_model_kit::runtime::BackendErrorClass::NoDevice => Self::NoDevice,
+            tensa_model_kit::runtime::BackendErrorClass::Init(msg) => Self::Init(msg),
+            tensa_model_kit::runtime::BackendErrorClass::MissingKernel(msg) => {
+                Self::MissingKernel(msg)
             }
-            tensa_core::BackendError::InvalidArgs { kernel, reason } => {
-                Self::Shape(format!("{kernel}: {reason}"))
-            }
-            tensa_core::BackendError::Execution(msg) => Self::Execution(msg),
-            other @ tensa_core::BackendError::UnexpectedHostSync { .. } => {
-                Self::Execution(other.to_string())
-            }
-            tensa_core::BackendError::Io(source) => Self::Io(source),
-            other => Self::Execution(other.to_string()),
+            tensa_model_kit::runtime::BackendErrorClass::Execution(msg) => Self::Execution(msg),
+            tensa_model_kit::runtime::BackendErrorClass::Shape(msg) => Self::Shape(msg),
+            tensa_model_kit::runtime::BackendErrorClass::Io(source) => Self::Io(source),
+            other => Self::Execution(format!("{other:?}")),
         }
     }
 }

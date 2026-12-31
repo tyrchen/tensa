@@ -262,16 +262,3 @@ kernel void slice_seq_tail_bf16(
     ulong dst_idx = ((ulong)b * (ulong)take_len + (ulong)p) * (ulong)hidden + (ulong)h;
     dst[dst_idx] = src[src_idx];
 }
-
-/// Elementwise BF16 buffer copy (`dst[i] = src[i]`) keeping host buffer pointers invariant for
-/// single-variant CUDA Graph capture (avoids period-2 ping-pong buffer swaps).
-/// Grid: `(count, 1, 1)`.
-kernel void copy_bf16(
-    device const bf16_t* src [[buffer(0)]],
-    device bf16_t* dst [[buffer(1)]],
-    constant uint& count [[buffer(2)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    if (gid >= count) return;
-    dst[gid] = src[gid];
-}

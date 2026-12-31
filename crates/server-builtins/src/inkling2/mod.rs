@@ -14,22 +14,15 @@ pub mod protocol_responses;
 use std::{
     any::Any,
     fmt,
-    future::Future,
+    ops::Deref,
     path::PathBuf,
-    pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
-use axum::{
-    Json,
-    http::{HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
-};
-use serde_json::json;
 use tensa_core::Backend;
 use tensa_inkling2::{
     ChatMessage, GenerationOptions, GenerationResult, Inkling2ChatModel, Inkling2Error,
@@ -40,8 +33,12 @@ use tensa_runtime::{
     AcquireOptions, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, ModelManager,
     Result as RuntimeResult, RuntimeError,
 };
-use tensa_server::{ShutdownSignal, chat_metrics::ChatCounters};
+use tensa_server::ShutdownSignal;
 use tokio::sync::{Semaphore, mpsc};
+
+use crate::chat_runtime::{
+    ChatApiError, ChatBoxFuture, ChatEngineBackend, ChatMetricsCounters, QueueGuard,
+};
 
 /// Default maximum HTTP request body size for Inkling-2 multimodal chat requests (64 MiB).
 pub const DEFAULT_INKLING2_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -53,109 +50,10 @@ const MAX_QUEUED_REQUESTS: usize = 16;
 const MAX_CONCURRENT_TOKEN_COUNTS: usize = 16;
 
 /// Boxed `Send` future returned by object-safe [`Inkling2Executor`] methods.
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type BoxFuture<'a, T> = ChatBoxFuture<'a, T>;
 
 /// Structured API error matching OpenAI and Anthropic JSON error envelopes.
-#[derive(Debug)]
-pub struct Inkling2ApiError {
-    /// HTTP status code.
-    pub status: StatusCode,
-    /// Machine-readable error category.
-    pub kind: &'static str,
-    /// Human-readable diagnostic message.
-    pub message: String,
-    /// Optional `Retry-After` delay in seconds.
-    pub retry_after_secs: Option<u64>,
-}
-
-impl Inkling2ApiError {
-    /// `400 Bad Request`.
-    #[must_use]
-    pub fn bad_request(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            kind: "invalid_request_error",
-            message: msg.into(),
-            retry_after_secs: None,
-        }
-    }
-
-    /// `404 Not Found`.
-    #[must_use]
-    pub fn not_found(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            kind: "not_found_error",
-            message: msg.into(),
-            retry_after_secs: None,
-        }
-    }
-
-    /// `429 Too Many Requests`.
-    #[must_use]
-    pub fn overloaded(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            kind: "overloaded_error",
-            message: msg.into(),
-            retry_after_secs: Some(1),
-        }
-    }
-
-    /// `503 Service Unavailable`.
-    #[must_use]
-    pub fn service_unavailable(msg: impl Into<String>, retry_after_secs: u64) -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            kind: "service_unavailable_error",
-            message: msg.into(),
-            retry_after_secs: Some(retry_after_secs.max(1)),
-        }
-    }
-
-    /// `500 Internal Server Error`.
-    #[must_use]
-    pub fn internal(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            kind: "internal_error",
-            message: msg.into(),
-            retry_after_secs: None,
-        }
-    }
-}
-
-impl IntoResponse for Inkling2ApiError {
-    fn into_response(self) -> Response {
-        let body = json!({
-            "type": "error",
-            "error": {
-                "type": self.kind,
-                "message": self.message,
-                "code": self.kind,
-            }
-        });
-        let mut resp = (self.status, Json(body)).into_response();
-        if let Some(secs) = self.retry_after_secs
-            && let Ok(val) = HeaderValue::from_str(&secs.to_string())
-        {
-            resp.headers_mut().insert(header::RETRY_AFTER, val);
-        }
-        resp
-    }
-}
-
-fn map_runtime_err(err: RuntimeError) -> Inkling2ApiError {
-    match err {
-        RuntimeError::ModelNotFound(_) => Inkling2ApiError::not_found(err.to_string()),
-        RuntimeError::MemoryBudgetExceeded { retry_after_s, .. } => {
-            Inkling2ApiError::service_unavailable(err.to_string(), retry_after_s)
-        }
-        RuntimeError::ModelBusy { .. } => Inkling2ApiError::overloaded(err.to_string()),
-        RuntimeError::InvalidArgument(_) => Inkling2ApiError::bad_request(err.to_string()),
-        _ => Inkling2ApiError::internal(err.to_string()),
-    }
-}
+pub type Inkling2ApiError = ChatApiError;
 
 fn map_inkling2_err(err: Inkling2Error) -> Inkling2ApiError {
     match err {
@@ -175,8 +73,15 @@ fn map_inkling2_err(err: Inkling2Error) -> Inkling2ApiError {
 /// Lock-free Prometheus telemetry registry for Inkling-2 inference.
 #[derive(Debug, Default)]
 pub struct Inkling2Metrics {
-    pub(crate) counters: Arc<ChatCounters>,
-    last_active_gpu_bytes: AtomicU64,
+    inner: ChatMetricsCounters,
+}
+
+impl Deref for Inkling2Metrics {
+    type Target = ChatMetricsCounters;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 impl Inkling2Metrics {
@@ -186,63 +91,22 @@ impl Inkling2Metrics {
         Self::default()
     }
 
-    /// Increments active in-flight HTTP requests.
-    pub fn inc_in_flight(&self) {
-        self.counters.inc_in_flight();
-    }
-
-    /// Decrements active in-flight HTTP requests.
-    pub fn dec_in_flight(&self) {
-        self.counters.dec_in_flight();
-    }
-
-    /// Records a failed inference request.
-    pub fn record_failure(&self) {
-        self.counters.record_failure();
-    }
-
-    /// Records a cancelled inference request.
-    pub fn record_cancelled(&self) {
-        self.counters.record_cancelled();
-    }
-
     /// Records telemetry from a completed generation run.
     pub fn record_generation(&self, res: &GenerationResult, elapsed: Duration) {
-        let secs = elapsed.as_secs_f64();
-        let cached_prefix = res.cached_prefix_tokens.min(res.prompt_tokens);
-        self.counters.record_generation(
+        self.inner.record_generation(
             res.prompt_tokens,
-            cached_prefix,
+            res.cached_prefix_tokens,
             res.completion_tokens,
             0.0,
-            secs,
+            elapsed.as_secs_f64(),
             false,
         );
-    }
-
-    /// Updates the latest resident GPU memory gauge.
-    pub fn set_active_gpu_bytes(&self, bytes: u64) {
-        self.last_active_gpu_bytes.store(bytes, Ordering::Relaxed);
     }
 
     /// Renders metrics in Prometheus exposition text format (`0.0.4`).
     #[must_use]
     pub fn render_prometheus(&self) -> String {
-        tensa_server::chat_metrics::single("inkling2", self.samples())
-    }
-
-    pub(crate) fn samples(&self) -> tensa_server::chat_metrics::Samples {
-        use tensa_server::chat_metrics::Sample::*;
-        let mut samples = self.counters.samples();
-        samples.push((
-            "active_gpu_bytes",
-            Observation(
-                self.last_active_gpu_bytes
-                    .load(Ordering::Relaxed)
-                    .to_string(),
-            ),
-        ));
-        samples
+        self.inner.render_prometheus("inkling2")
     }
 }
 
@@ -513,16 +377,11 @@ struct OnDemandInkling2Executor {
 
 impl OnDemandInkling2Executor {
     fn acquire_queue_slot(&self) -> Result<QueueGuard, Inkling2ApiError> {
-        let prev = self.queued.fetch_add(1, Ordering::AcqRel);
-        if prev >= MAX_QUEUED_REQUESTS {
-            self.queued.fetch_sub(1, Ordering::AcqRel);
-            return Err(Inkling2ApiError::overloaded(
-                "Inkling-2 request queue full; retry shortly",
-            ));
-        }
-        Ok(QueueGuard {
-            queued: Arc::clone(&self.queued),
-        })
+        QueueGuard::try_acquire(
+            &self.queued,
+            MAX_QUEUED_REQUESTS,
+            "Inkling-2 request queue full; retry shortly",
+        )
     }
 
     async fn acquire_model(
@@ -535,15 +394,17 @@ impl OnDemandInkling2Executor {
         ),
         Inkling2ApiError,
     > {
-        let opts = AcquireOptions {
-            keep_alive,
-            pin: false,
-        };
         let lease = self
             .models
-            .acquire(&self.model_id, opts)
+            .acquire(
+                &self.model_id,
+                AcquireOptions {
+                    keep_alive,
+                    pin: false,
+                },
+            )
             .await
-            .map_err(map_runtime_err)?;
+            .map_err(ChatApiError::from_runtime_error)?;
         let loaded = lease
             .downcast_ref::<LoadedInkling2Model>()
             .ok_or_else(|| Inkling2ApiError::internal("unexpected loaded model type"))?;
@@ -564,31 +425,23 @@ impl OnDemandInkling2Executor {
         ),
         Inkling2ApiError,
     > {
-        let opts = AcquireOptions {
-            keep_alive,
-            pin: false,
-        };
         let lease = self
             .models
-            .acquire(&self.model_id, opts)
+            .acquire(
+                &self.model_id,
+                AcquireOptions {
+                    keep_alive,
+                    pin: false,
+                },
+            )
             .await
-            .map_err(map_runtime_err)?;
+            .map_err(ChatApiError::from_runtime_error)?;
         let loaded = lease
             .downcast_ref::<LoadedInkling2Model>()
             .ok_or_else(|| Inkling2ApiError::internal("unexpected loaded model type"))?;
         let tok = loaded.tokenizer();
         let vcfg = loaded.vision_config();
         Ok((lease, tok, vcfg))
-    }
-}
-
-struct QueueGuard {
-    queued: Arc<AtomicUsize>,
-}
-
-impl Drop for QueueGuard {
-    fn drop(&mut self) {
-        self.queued.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -867,49 +720,24 @@ impl Inkling2AppState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GuardOutcome {
-    Active,
-    Completed,
-    Failed,
-}
-
-/// RAII request lifecycle guard updating in-flight gauges and firing cooperative cancellation on
-/// HTTP stream drop (client disconnect).
-pub(crate) struct Inkling2RequestGuard {
-    metrics: Arc<Inkling2Metrics>,
-    cancel: Arc<AtomicBool>,
-    outcome: GuardOutcome,
-}
-
-impl Inkling2RequestGuard {
-    pub(crate) fn new(metrics: Arc<Inkling2Metrics>, cancel: Arc<AtomicBool>) -> Self {
-        metrics.inc_in_flight();
-        Self {
-            metrics,
-            cancel,
-            outcome: GuardOutcome::Active,
-        }
+impl ChatEngineBackend for Inkling2AppState {
+    fn family(&self) -> &'static str {
+        "inkling2"
     }
 
-    pub(crate) fn mark_completed(&mut self) {
-        self.outcome = GuardOutcome::Completed;
+    fn default_model_id(&self) -> &str {
+        &self.model_id
     }
 
-    pub(crate) fn mark_failed(&mut self) {
-        if self.outcome == GuardOutcome::Active {
-            self.outcome = GuardOutcome::Failed;
-            self.metrics.record_failure();
-        }
+    fn matches_model(&self, requested: &str) -> bool {
+        Self::matches_model(self, requested)
     }
-}
 
-impl Drop for Inkling2RequestGuard {
-    fn drop(&mut self) {
-        if self.outcome == GuardOutcome::Active {
-            self.cancel.store(true, Ordering::Release);
-            self.metrics.record_cancelled();
-        }
-        self.metrics.dec_in_flight();
+    fn metrics(&self) -> &ChatMetricsCounters {
+        &self.metrics
+    }
+
+    fn shutdown_signal(&self) -> &ShutdownSignal {
+        &self.shutdown
     }
 }

@@ -673,14 +673,3 @@ TENSA_KERNEL im2col_1d_bf16(
     }
     col[(static_cast<ulong>(b) * static_cast<ulong>(t_out) + static_cast<ulong>(to)) * static_cast<ulong>(total_kc) + static_cast<ulong>(kc)] = v;
 }
-
-TENSA_KERNEL copy_bf16(
-    TENSA_GRID_PARAM,
-    const bf16_t* src,
-    bf16_t* dst,
-    uint count
-) {
-    const uint gid = thread_position_in_grid().x;
-    if (gid >= count) return;
-    dst[gid] = src[gid];
-}

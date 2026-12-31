@@ -283,94 +283,6 @@ TENSA_KERNEL wan_gate_residual_bf16(
     }
 }
 
-TENSA_KERNEL_BOUNDS(256, 4) wan_rmsnorm_bf16(
-    TENSA_GRID_PARAM,
-    const bf16_t* x,
-    const bf16_t* weight,
-    bf16_t* out,
-    uint d_dim,
-    float eps
-) {
-    const uint row = threadgroup_position_in_grid().x;
-    const uint tid = threadIdx.x;
-    const uint warp = tid >> 5;
-    const uint lane = tid & 31u;
-    const ulong base = static_cast<ulong>(row) * static_cast<ulong>(d_dim);
-    const bf16_t* x_row = x + base;
-    bf16_t* o_row = out + base;
-
-    const bool vec8 = ((d_dim & 7u) == 0u)
-        && ((reinterpret_cast<size_t>(x_row) & 15u) == 0u)
-        && ((reinterpret_cast<size_t>(o_row) & 15u) == 0u)
-        && ((reinterpret_cast<size_t>(weight) & 15u) == 0u);
-
-    float local_sq = 0.0f;
-    if (vec8) {
-        const uint d8 = d_dim >> 3;
-        const uint4* x4 = reinterpret_cast<const uint4*>(x_row);
-        for (uint i = tid; i < d8; i += 256u) {
-            const uint4 xr = __ldg(x4 + i);
-            const float v0 = bf16_to_f32(xr.x & 0xffffu), v1 = bf16_to_f32(xr.x >> 16);
-            const float v2 = bf16_to_f32(xr.y & 0xffffu), v3 = bf16_to_f32(xr.y >> 16);
-            const float v4 = bf16_to_f32(xr.z & 0xffffu), v5 = bf16_to_f32(xr.z >> 16);
-            const float v6 = bf16_to_f32(xr.w & 0xffffu), v7 = bf16_to_f32(xr.w >> 16);
-            local_sq = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3,
-                       fmaf(v4, v4, fmaf(v5, v5, fmaf(v6, v6, fmaf(v7, v7, local_sq))))))));
-        }
-    } else {
-        for (uint c = tid; c < d_dim; c += 256u) {
-            const float v = bf16_to_f32(__ldg(x_row + c));
-            local_sq = fmaf(v, v, local_sq);
-        }
-    }
-
-    local_sq = simd_sum(local_sq);
-    __shared__ float s_sq[8];
-    if (lane == 0u) s_sq[warp] = local_sq;
-    __syncthreads();
-    if (warp == 0u) {
-        float sq = (lane < 8u) ? s_sq[lane] : 0.0f;
-        sq = simd_sum(sq);
-        if (lane == 0u) s_sq[0] = sq;
-    }
-    __syncthreads();
-
-    const float inv_rms = rsqrtf(s_sq[0] / static_cast<float>(d_dim) + eps);
-    if (vec8) {
-        const uint d8 = d_dim >> 3;
-        const uint4* x4 = reinterpret_cast<const uint4*>(x_row);
-        const uint4* w4 = reinterpret_cast<const uint4*>(weight);
-        uint4* o4 = reinterpret_cast<uint4*>(o_row);
-        for (uint i = tid; i < d8; i += 256u) {
-            const uint4 xr = __ldg(x4 + i);
-            const uint4 wr = __ldg(w4 + i);
-            o4[i] = make_uint4(
-                wan_pack_bf16x2(
-                    bf16_to_f32(xr.x & 0xffffu) * inv_rms * bf16_to_f32(wr.x & 0xffffu),
-                    bf16_to_f32(xr.x >> 16)     * inv_rms * bf16_to_f32(wr.x >> 16)
-                ),
-                wan_pack_bf16x2(
-                    bf16_to_f32(xr.y & 0xffffu) * inv_rms * bf16_to_f32(wr.y & 0xffffu),
-                    bf16_to_f32(xr.y >> 16)     * inv_rms * bf16_to_f32(wr.y >> 16)
-                ),
-                wan_pack_bf16x2(
-                    bf16_to_f32(xr.z & 0xffffu) * inv_rms * bf16_to_f32(wr.z & 0xffffu),
-                    bf16_to_f32(xr.z >> 16)     * inv_rms * bf16_to_f32(wr.z >> 16)
-                ),
-                wan_pack_bf16x2(
-                    bf16_to_f32(xr.w & 0xffffu) * inv_rms * bf16_to_f32(wr.w & 0xffffu),
-                    bf16_to_f32(xr.w >> 16)     * inv_rms * bf16_to_f32(wr.w >> 16)
-                )
-            );
-        }
-    } else {
-        for (uint c = tid; c < d_dim; c += 256u) {
-            const float v = bf16_to_f32(__ldg(x_row + c)) * inv_rms * bf16_to_f32(__ldg(weight + c));
-            o_row[c] = f32_to_bf16(v);
-        }
-    }
-}
-
 TENSA_KERNEL wan_rope_3d_bf16(
     TENSA_GRID_PARAM,
     bf16_t* x,
@@ -977,39 +889,6 @@ TENSA_KERNEL wan_gated_gelu_bf16(
     }
     for (uint i = idx4; i < min(idx4 + 4u, count); ++i) {
         out[i] = f32_to_bf16(wan_gelu_tanh_f32(bf16_to_f32(__ldg(a + i))) * bf16_to_f32(__ldg(b + i)));
-    }
-}
-
-TENSA_KERNEL wan_add_bf16(
-    TENSA_GRID_PARAM,
-    const bf16_t* a,
-    const bf16_t* b,
-    bf16_t* dst,
-    uint count
-) {
-    const uint idx4 = thread_position_in_grid().x * 4u;
-    if (idx4 >= count) return;
-    const bool vec4 = ((reinterpret_cast<size_t>(a) & 7u) == 0u)
-        && ((reinterpret_cast<size_t>(b) & 7u) == 0u)
-        && ((reinterpret_cast<size_t>(dst) & 7u) == 0u)
-        && (idx4 + 4u <= count);
-    if (vec4) {
-        const uint2 ar = __ldg(reinterpret_cast<const uint2*>(a + idx4));
-        const uint2 br = __ldg(reinterpret_cast<const uint2*>(b + idx4));
-        *reinterpret_cast<uint2*>(dst + idx4) = make_uint2(
-            wan_pack_bf16x2(
-                bf16_to_f32(ar.x & 0xffffu) + bf16_to_f32(br.x & 0xffffu),
-                bf16_to_f32(ar.x >> 16)     + bf16_to_f32(br.x >> 16)
-            ),
-            wan_pack_bf16x2(
-                bf16_to_f32(ar.y & 0xffffu) + bf16_to_f32(br.y & 0xffffu),
-                bf16_to_f32(ar.y >> 16)     + bf16_to_f32(br.y >> 16)
-            )
-        );
-        return;
-    }
-    for (uint i = idx4; i < min(idx4 + 4u, count); ++i) {
-        dst[i] = f32_to_bf16(bf16_to_f32(__ldg(a + i)) + bf16_to_f32(__ldg(b + i)));
     }
 }
 
