@@ -3,10 +3,11 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use half::bf16;
 use tensa_qwen4_backend::{
-    Backend, CommandList, DeviceBuffer, Placement, Qwen4Kernels, SafetensorsRepo, VisionAttnParams,
-    VisionGemmEpilogue, VisionGemmParams, VisionNormParams, VisionPosInterpParams,
-    VisionRope2dParams,
+    Backend, CommandList, DeviceBuffer, GgufRepo, Placement, Qwen4Kernels, SafetensorsRepo,
+    VisionAttnParams, VisionGemmEpilogue, VisionGemmParams, VisionNormParams,
+    VisionPosInterpParams, VisionRope2dParams,
 };
 
 use super::{
@@ -153,6 +154,96 @@ impl<B: Backend> Qwen4VisionTower<B> {
                 &format!("{mp}.linear_fc2.bias"),
                 &mut memory_bytes,
             )?,
+        };
+
+        Ok(Self {
+            config: vcfg.clone(),
+            patch_embed_w,
+            patch_embed_b,
+            pos_embed,
+            inv_freq,
+            blocks,
+            merger,
+            memory_bytes,
+            cached_scratch: Mutex::new(None),
+        })
+    }
+
+    /// Loads `Qwen4VisionTower` weights directly from a companion `mmproj-*.gguf` [`GgufRepo`]
+    /// (`clade:RFC-176`, `clade:DES-604`).
+    ///
+    /// Supports both unified 2D/4D `v.patch_embd.weight` and `llama.cpp` Conv3d temporal-split
+    /// `v.patch_embd.weight` + `v.patch_embd.weight.1`, plus fused `attn_qkv` or split
+    /// `attn_{q,k,v}` projections.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if required tensors are missing, shapes mismatch `vcfg`, or GPU
+    /// allocation fails.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn load_from_gguf(ctx: &B, repo: &GgufRepo, vcfg: &VisionConfig) -> Result<Self> {
+        let mut memory_bytes = 0_usize;
+        let load_bf16 = |name: &str, mem: &mut usize| -> Result<B::Buffer> {
+            let (_, buf) = repo.load_bf16_buffer(ctx, name)?;
+            *mem = mem.saturating_add(buf.len_bytes());
+            Ok(buf)
+        };
+        let load_optional_bf16_zero =
+            |name: &str, elems: usize, mem: &mut usize| -> Result<B::Buffer> {
+                if repo.contains(name) {
+                    return load_bf16(name, mem);
+                }
+                let bytes = elems.checked_mul(2).ok_or_else(|| {
+                    EngineError::InvalidConfig("vision bias byte overflow".into())
+                })?;
+                let buf = ctx.alloc_zeroed_buffer(bytes.max(16), Placement::Device)?;
+                *mem = mem.saturating_add(buf.len_bytes());
+                Ok(buf)
+            };
+
+        let patch_embed_w = load_gguf_patch_embed_weight(ctx, repo, vcfg, &mut memory_bytes)?;
+        let patch_embed_b = load_optional_bf16_zero(
+            "v.patch_embd.bias",
+            vcfg.hidden_size as usize,
+            &mut memory_bytes,
+        )?;
+        let pos_embed = load_bf16("v.position_embd.weight", &mut memory_bytes)?;
+
+        let spatial_dim = (vcfg.head_dim() / 2) as usize;
+        let theta = vcfg.rope_theta();
+        let inv_freq_host: Vec<f32> = (0..spatial_dim / 2)
+            .map(|i| 1.0_f32 / theta.powf((2 * i) as f32 / (spatial_dim as f32)))
+            .collect();
+        let inv_freq = ctx.buffer_from_slice(&inv_freq_host)?;
+        memory_bytes = memory_bytes.saturating_add(inv_freq.len_bytes());
+
+        let mut blocks = Vec::with_capacity(vcfg.depth);
+        for l in 0..vcfg.depth {
+            let bp = format!("v.blk.{l}");
+            let (qkv_w, qkv_b) = load_gguf_qkv_pair(ctx, repo, &bp, &mut memory_bytes)?;
+            blocks.push(VisionBlock {
+                norm1_w: load_bf16(&format!("{bp}.ln1.weight"), &mut memory_bytes)?,
+                norm1_b: load_bf16(&format!("{bp}.ln1.bias"), &mut memory_bytes)?,
+                norm2_w: load_bf16(&format!("{bp}.ln2.weight"), &mut memory_bytes)?,
+                norm2_b: load_bf16(&format!("{bp}.ln2.bias"), &mut memory_bytes)?,
+                qkv_w,
+                qkv_b,
+                proj_w: load_bf16(&format!("{bp}.attn_out.weight"), &mut memory_bytes)?,
+                proj_b: load_bf16(&format!("{bp}.attn_out.bias"), &mut memory_bytes)?,
+                fc1_w: load_bf16(&format!("{bp}.ffn_up.weight"), &mut memory_bytes)?,
+                fc1_b: load_bf16(&format!("{bp}.ffn_up.bias"), &mut memory_bytes)?,
+                fc2_w: load_bf16(&format!("{bp}.ffn_down.weight"), &mut memory_bytes)?,
+                fc2_b: load_bf16(&format!("{bp}.ffn_down.bias"), &mut memory_bytes)?,
+            });
+        }
+
+        let merger = VisionMerger {
+            norm_w: load_bf16("v.post_ln.weight", &mut memory_bytes)?,
+            norm_b: load_bf16("v.post_ln.bias", &mut memory_bytes)?,
+            fc1_w: load_bf16("mm.0.weight", &mut memory_bytes)?,
+            fc1_b: load_bf16("mm.0.bias", &mut memory_bytes)?,
+            fc2_w: load_bf16("mm.2.weight", &mut memory_bytes)?,
+            fc2_b: load_bf16("mm.2.bias", &mut memory_bytes)?,
         };
 
         Ok(Self {
@@ -559,4 +650,97 @@ impl<B: Backend> Qwen4VisionTower<B> {
         }
         Ok(Some(out_buf))
     }
+}
+
+fn load_gguf_patch_embed_weight<B: Backend>(
+    ctx: &B,
+    repo: &GgufRepo,
+    vcfg: &VisionConfig,
+    memory_bytes: &mut usize,
+) -> Result<B::Buffer> {
+    let o = vcfg.hidden_size as usize;
+    let c = vcfg.in_channels as usize;
+    let t = vcfg.temporal_patch_size as usize;
+    let ph = vcfg.patch_size as usize;
+    let pw = vcfg.patch_size as usize;
+    let spatial = ph
+        .checked_mul(pw)
+        .ok_or_else(|| EngineError::InvalidConfig("vision patch_size^2 overflow".to_owned()))?;
+
+    let (info0, vals0_f32) = repo.load_f32_vec("v.patch_embd.weight")?;
+    let vals0: Vec<bf16> = vals0_f32.into_iter().map(bf16::from_f32).collect();
+
+    let norm_vals = if t == 2 && repo.contains("v.patch_embd.weight.1") {
+        let (_, vals1_f32) = repo.load_f32_vec("v.patch_embd.weight.1")?;
+        let vals1: Vec<bf16> = vals1_f32.into_iter().map(bf16::from_f32).collect();
+        let half_elems = o
+            .checked_mul(c)
+            .and_then(|v| v.checked_mul(spatial))
+            .ok_or_else(|| EngineError::InvalidConfig("patch_embed element overflow".to_owned()))?;
+        if vals0.len() != half_elems || vals1.len() != half_elems {
+            return Err(EngineError::InvalidConfig(format!(
+                "split GGUF v.patch_embd.weight lengths ({}, {}) != expected {half_elems}",
+                vals0.len(),
+                vals1.len()
+            )));
+        }
+        let total = half_elems
+            .checked_mul(2)
+            .ok_or_else(|| EngineError::InvalidConfig("patch_embed total overflow".to_owned()))?;
+        let mut combined = vec![bf16::ZERO; total];
+        for oc in 0..o {
+            for ci in 0..c {
+                let src_base = (oc * c + ci) * spatial;
+                let dst_base = (oc * c + ci) * 2 * spatial;
+                combined[dst_base..dst_base + spatial]
+                    .copy_from_slice(&vals0[src_base..src_base + spatial]);
+                combined[dst_base + spatial..dst_base + 2 * spatial]
+                    .copy_from_slice(&vals1[src_base..src_base + spatial]);
+            }
+        }
+        combined
+    } else {
+        let shape = info0.row_major_shape();
+        if t == 1 && shape == [o, c, ph, pw] {
+            vals0
+        } else {
+            normalize_patch_embed_weight(&shape, &vals0, vcfg)?
+        }
+    };
+
+    let buf = ctx.buffer_from_slice(&norm_vals)?;
+    *memory_bytes = memory_bytes.saturating_add(buf.len_bytes());
+    Ok(buf)
+}
+
+fn load_gguf_qkv_pair<B: Backend>(
+    ctx: &B,
+    repo: &GgufRepo,
+    bp: &str,
+    memory_bytes: &mut usize,
+) -> Result<(B::Buffer, B::Buffer)> {
+    let qkv_w_key = format!("{bp}.attn_qkv.weight");
+    let qkv_b_key = format!("{bp}.attn_qkv.bias");
+    if repo.contains(&qkv_w_key) {
+        let (_, w) = repo.load_bf16_buffer(ctx, &qkv_w_key)?;
+        let (_, b) = repo.load_bf16_buffer(ctx, &qkv_b_key)?;
+        *memory_bytes = memory_bytes
+            .saturating_add(w.len_bytes())
+            .saturating_add(b.len_bytes());
+        return Ok((w, b));
+    }
+    let concat_bf16 = |suffix: &str| -> Result<B::Buffer> {
+        let mut all = Vec::new();
+        for part in ["attn_q", "attn_k", "attn_v"] {
+            let (_, vals) = repo.load_f32_vec(&format!("{bp}.{part}.{suffix}"))?;
+            all.extend(vals.into_iter().map(bf16::from_f32));
+        }
+        Ok(ctx.buffer_from_slice(&all)?)
+    };
+    let w = concat_bf16("weight")?;
+    let b = concat_bf16("bias")?;
+    *memory_bytes = memory_bytes
+        .saturating_add(w.len_bytes())
+        .saturating_add(b.len_bytes());
+    Ok((w, b))
 }

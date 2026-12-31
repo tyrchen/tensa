@@ -6,7 +6,7 @@ use tensa_qwen4_backend::{
     Qwen4Kernels, Qwen4QuantExt, SafetensorsRepo,
 };
 
-use super::{config_from_gguf, discover_gguf_files};
+use super::{companions::load_gguf_embedded_mtp, config_from_gguf, discover_gguf_files};
 use crate::{
     core::DenseBits,
     engine::{
@@ -19,6 +19,7 @@ use crate::{
             GatedResidual, Gdn, Layer, LinearWeight, Mixer, Moe, MoeRoutedWeights, Ple, PleTable,
             Qsa, Qwen4Model,
         },
+        vision::LazyVisionTower,
         vocab::{ModelLoadOptions, VocabProjectionMap, build_zh_en_vocab_keep_ids},
     },
 };
@@ -47,7 +48,7 @@ pub(super) fn choose_dense_bits_and_gs(
     Ok((bits, gs))
 }
 
-fn f32_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
+pub(super) fn f32_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len().saturating_mul(2));
     for &v in vals {
         out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
@@ -55,7 +56,11 @@ fn f32_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
     out
 }
 
-fn load_gguf_bf16_buf<B: Backend>(ctx: &B, repo: &GgufRepo, name: &str) -> Result<B::Buffer> {
+pub(super) fn load_gguf_bf16_buf<B: Backend>(
+    ctx: &B,
+    repo: &GgufRepo,
+    name: &str,
+) -> Result<B::Buffer> {
     let (_, vals) = repo.load_f32_vec(name)?;
     let bytes = f32_to_bf16_bytes(&vals);
     Ok(ctx.device_buffer_from_slice(&bytes)?)
@@ -69,7 +74,7 @@ fn load_gguf_ssm_a_log<B: Backend>(ctx: &B, repo: &GgufRepo, name: &str) -> Resu
     Ok(ctx.device_buffer_from_slice(&a_log)?)
 }
 
-fn load_gguf_quant_linear<B: Backend>(
+pub(super) fn load_gguf_quant_linear<B: Backend>(
     ctx: &B,
     repo: &GgufRepo,
     name: &str,
@@ -150,7 +155,7 @@ fn load_gguf_quant_concat<B: Backend>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn load_gguf_hc<B: Backend>(
+pub(super) fn load_gguf_hc<B: Backend>(
     ctx: &B,
     repo: &GgufRepo,
     norm_key: &str,
@@ -236,7 +241,7 @@ fn load_gguf_gdn<B: Backend>(
     })
 }
 
-fn load_gguf_qsa<B: Backend>(
+pub(super) fn load_gguf_qsa<B: Backend>(
     ctx: &B,
     repo: &GgufRepo,
     layer_idx: usize,
@@ -291,7 +296,7 @@ fn load_gguf_qsa<B: Backend>(
     })
 }
 
-fn load_gguf_moe<B: Backend>(
+pub(super) fn load_gguf_moe<B: Backend>(
     ctx: &B,
     repo: &GgufRepo,
     layer_idx: usize,
@@ -622,6 +627,22 @@ pub(crate) fn load_qwen4_from_gguf<B: Qwen4Backend>(
         repack_lw(&mut final_hc.up)?;
     }
 
+    // Load optional embedded `blk.{num_layers}.nextn.*` Lightning MTP draft head BEFORE optional
+    // 4-bit `lm_head` requantization so shortlist drafting quantizes from higher precision.
+    let mtp = if opts.include_mtp {
+        load_gguf_embedded_mtp(
+            &*ctx,
+            &pipes,
+            &repo,
+            tc,
+            &lm_head,
+            dense_bits,
+            vocab_map.clone(),
+        )?
+    } else {
+        None
+    };
+
     let lm_head_target = opts
         .lm_head_bits
         .target_bits()
@@ -674,25 +695,32 @@ pub(crate) fn load_qwen4_from_gguf<B: Qwen4Backend>(
         None
     };
 
-    let has_embedded_mtp = repo.contains(&format!(
-        "blk.{}.nextn.eh_proj.weight",
-        tc.num_hidden_layers
-    ));
+    let vision = if let Some(ref mmproj_path) = companions.mmproj_path {
+        LazyVisionTower::init_gguf(&*ctx, mmproj_path, opts.vision_policy)?
+    } else {
+        LazyVisionTower::Disabled
+    };
+    let mut config = config;
+    if let Some(vcfg) = vision.config() {
+        config.vision_config = Some(vcfg.clone());
+    }
+
     if companions.mmproj_path.is_some()
         || companions.mtp_path.is_some()
         || companions.dflash_path.is_some()
-        || has_embedded_mtp
+        || mtp.is_some()
     {
         tracing::info!(
             mmproj = ?companions.mmproj_path,
             mtp = ?companions.mtp_path,
             dflash = ?companions.dflash_path,
-            has_embedded_mtp,
-            "detected optional Qwen4 GGUF companion / embedded MTP artifacts"
+            loaded_embedded_mtp = mtp.is_some(),
+            vision_available = vision.is_available(),
+            "attached optional Qwen4 GGUF companion / embedded MTP artifacts"
         );
     }
 
-    Qwen4Model::assemble_from_gguf_parts(
+    let mut model = Qwen4Model::assemble_from_gguf_parts(
         ctx,
         pipes,
         config,
@@ -708,5 +736,8 @@ pub(crate) fn load_qwen4_from_gguf<B: Qwen4Backend>(
         pending_accel,
         t0,
         &moe_type_tag,
-    )
+    )?;
+    model.mtp = mtp;
+    model.vision = vision;
+    Ok(model)
 }

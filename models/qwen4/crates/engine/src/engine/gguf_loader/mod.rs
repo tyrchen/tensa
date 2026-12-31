@@ -418,6 +418,7 @@ pub fn config_from_gguf(repo: &GgufRepo) -> Result<Qwen4Config> {
     })
 }
 
+mod companions;
 #[cfg(test)]
 #[allow(
     clippy::expect_used,
@@ -427,4 +428,5 @@ pub fn config_from_gguf(repo: &GgufRepo) -> Result<Qwen4Config> {
 mod tests;
 mod weights;
 
+pub use companions::load_gguf_mmproj_vision_config;
 pub(crate) use weights::load_qwen4_from_gguf;

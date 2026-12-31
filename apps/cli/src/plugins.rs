@@ -87,6 +87,10 @@ pub fn resolve_serve_preload(args: &ServeArgs) -> Preload {
     if extra.embed_model_dir.is_some() {
         managed_ids.push(extra.embed_model_id.clone());
     }
+    #[cfg(feature = "rerank")]
+    if extra.rerank_model_dir.is_some() {
+        managed_ids.push(extra.rerank_model_id.clone());
+    }
     if !managed_ids.is_empty() {
         Preload::Models(managed_ids)
     } else if extra.lm_model.is_some() {
@@ -397,6 +401,14 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
             extra.embed_model_dir.clone(),
             extra.embed_model_id.clone(),
             !extra.embed_no_vision,
+        )
+        .into(),
+    );
+    #[cfg(feature = "rerank")]
+    models.push(
+        serve::DaemonPlugin::Rerank(
+            extra.rerank_model_dir.clone(),
+            extra.rerank_model_id.clone(),
         )
         .into(),
     );

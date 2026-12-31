@@ -373,6 +373,13 @@ struct ServeExtraArgs {
     /// Skip loading the EmbeddingGemma 2 vision tower (text-only mode, ~600 MiB VRAM).
     #[arg(long)]
     embed_no_vision: bool,
+    /// Optional local `Qwen3-Reranker` checkpoint directory (auto-detects cached
+    /// `Qwen/Qwen3-Reranker-0.6B`).
+    #[arg(long, env = "RERANK_MODEL_DIR")]
+    rerank_model_dir: Option<PathBuf>,
+    /// Model ID exposed for `Qwen3-Reranker` on `POST /v1/rerank`.
+    #[arg(long, default_value = "qwen3-reranker")]
+    rerank_model_id: String,
     /// Optional dense Causal LM directory or preset served at `/v1/lm/*` (and
     /// `/v1/chat/completions` when Qwen4 is not configured).
     #[arg(long)]
@@ -751,6 +758,34 @@ struct EmbedArgs {
     raw: bool,
 }
 
+#[derive(Debug, Args)]
+struct RerankArgs {
+    /// Model ID override (defaults to the registered reranker model on the daemon).
+    #[arg(long, short)]
+    model: Option<String>,
+    /// Query text to score candidate documents against.
+    #[arg(long, short)]
+    query: String,
+    /// Candidate document text to score and rank (repeatable: `--doc A --doc B`).
+    #[arg(long = "doc", short = 'd', required = true)]
+    docs: Vec<String>,
+    /// Return only the top N highest-scoring documents.
+    #[arg(long)]
+    top_n: Option<usize>,
+    /// Echo matched document text inside each ranked result.
+    #[arg(long)]
+    return_documents: bool,
+    /// Optional custom task instruction overriding the default `Qwen3-Reranker` instruction.
+    #[arg(long)]
+    instruction: Option<String>,
+    /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
+    #[arg(long)]
+    keep_alive: Option<String>,
+    /// Print raw JSON response.
+    #[arg(long)]
+    raw: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Inspect local GPU hardware, backend tier, embedded Studio UI, and default memory budget.
@@ -905,6 +940,8 @@ enum Command {
     Decide(Box<DecideArgs>),
     /// Generate dense text or multimodal (text + image) embeddings (`POST /v1/embeddings`).
     Embed(Box<EmbedArgs>),
+    /// Score and rerank candidate documents against a query (`POST /v1/rerank`).
+    Rerank(Box<RerankArgs>),
     /// Native zero-PyTorch single-GPU training (`auto`, `sft`, `dpo`, `grpo`, `asr`, `router`,
     /// `cartridge`, `merge`, `runs`, `decider`).
     Train(train::TrainArgs),
@@ -1549,6 +1586,7 @@ async fn main() -> Result<()> {
             })
             .await
         }
+        Command::Rerank(args) => cmd_rerank(&daemon_target, *args).await,
         Command::Train(args) => {
             guard_local_gpu_load("train", 2 * GIB, guard_policy).await?;
             tokio::task::spawn_blocking(move || train::run_train(args))
@@ -2133,6 +2171,48 @@ async fn cmd_jobs(target: &DaemonTarget, cancel: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+async fn cmd_rerank(target: &DaemonTarget, args: RerankArgs) -> Result<()> {
+    let client = TensaClient::new_with_uds(&target.base_url, target.uds_path.as_deref())?;
+    let req = client::RerankCliRequest {
+        model: args.model,
+        query: args.query,
+        documents: args.docs.clone(),
+        top_n: args.top_n,
+        return_documents: args.return_documents,
+        instruction: args.instruction,
+    };
+    let resp = client.rerank(&req, args.keep_alive.as_deref()).await?;
+    let mut out = io::stdout().lock();
+    if args.raw {
+        writeln!(out, "{}", serde_json::to_string_pretty(&resp)?)?;
+        return Ok(());
+    }
+    for (rank, item) in resp.results.iter().enumerate() {
+        let preview = item
+            .document
+            .as_ref()
+            .map(|d| d.text.as_str())
+            .or_else(|| args.docs.get(item.index).map(String::as_str))
+            .unwrap_or("");
+        writeln!(
+            out,
+            "#{} [doc {}] score={:.4}  {}",
+            rank + 1,
+            item.index,
+            item.relevance_score,
+            preview
+        )?;
+    }
+    writeln!(
+        out,
+        "\n[{}] {} result(s), {} total tokens",
+        resp.model,
+        resp.results.len(),
+        resp.usage.total_tokens
+    )?;
+    Ok(())
+}
+
 fn default_data_dir() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
     PathBuf::from(home)
@@ -2327,6 +2407,71 @@ mod tests {
         let hw = Cli::try_parse_from(["tensa", "--verbose", "hardware"]).expect("--verbose parses");
         assert!(hw.verbose);
         assert!(matches!(hw.command, Command::Hardware));
+    }
+
+    #[test]
+    fn test_should_parse_rerank_subcommand_and_serve_rerank_flags() {
+        let cli = Cli::try_parse_from([
+            "tensa",
+            "rerank",
+            "--model",
+            "qwen3-reranker-0.6b",
+            "--query",
+            "rust gpu inference",
+            "--doc",
+            "python script",
+            "--doc",
+            "native rust metal and cuda kernels",
+            "--top-n",
+            "1",
+            "--return-documents",
+            "--instruction",
+            "Find systems docs",
+            "--raw",
+        ])
+        .expect("tensa rerank parses");
+        match cli.command {
+            Command::Rerank(args) => {
+                assert_eq!(args.model.as_deref(), Some("qwen3-reranker-0.6b"));
+                assert_eq!(args.query, "rust gpu inference");
+                assert_eq!(
+                    args.docs,
+                    vec![
+                        "python script".to_owned(),
+                        "native rust metal and cuda kernels".to_owned()
+                    ]
+                );
+                assert_eq!(args.top_n, Some(1));
+                assert!(args.return_documents);
+                assert_eq!(args.instruction.as_deref(), Some("Find systems docs"));
+                assert!(args.raw);
+            }
+            other => panic!("expected Rerank, got {other:?}"),
+        }
+
+        // Missing `--doc` must fail parsing
+        assert!(Cli::try_parse_from(["tensa", "rerank", "--query", "hello"]).is_err());
+
+        // `tensa serve --rerank-model-dir` parses cleanly
+        let serve = Cli::try_parse_from([
+            "tensa",
+            "serve",
+            "--rerank-model-dir",
+            "/tmp/qwen3-reranker",
+            "--rerank-model-id",
+            "qwen3-reranker-custom",
+        ])
+        .expect("serve rerank flags parse");
+        match serve.command {
+            Command::Serve(args) => {
+                assert_eq!(
+                    args.extra.rerank_model_dir,
+                    Some(PathBuf::from("/tmp/qwen3-reranker"))
+                );
+                assert_eq!(args.extra.rerank_model_id, "qwen3-reranker-custom");
+            }
+            other => panic!("expected Serve, got {other:?}"),
+        }
     }
 
     #[test]

@@ -19,7 +19,7 @@ use std::{
 };
 
 use half::{bf16, f16};
-use tensa_qwen4_backend::{Backend, DeviceBuffer, Placement, SafetensorsRepo};
+use tensa_qwen4_backend::{Backend, DeviceBuffer, GgufRepo, Placement, SafetensorsRepo};
 
 use crate::{
     core::VisionLoadPolicy,
@@ -252,13 +252,19 @@ pub fn normalize_patch_embed_weight(
     )))
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum VisionTowerSource {
+    Safetensors(PathBuf),
+    Gguf(PathBuf),
+}
+
 /// On-demand lazy wrapper around [`Qwen4VisionTower`] supporting `Lazy`, `Eager`, and `Off`
 /// policies (`clade:DES-508`). Text-only workloads incur 0 bytes of GPU vision memory in `Lazy`
 /// mode.
 pub(crate) enum LazyVisionTower<B: Backend> {
     Disabled,
     Available {
-        model_dir: PathBuf,
+        source: VisionTowerSource,
         config: VisionConfig,
         loaded: Mutex<Option<Arc<Qwen4VisionTower<B>>>>,
     },
@@ -306,8 +312,28 @@ impl<B: Backend> LazyVisionTower<B> {
             None
         };
         Ok(Self::Available {
-            model_dir: model_dir.to_path_buf(),
+            source: VisionTowerSource::Safetensors(model_dir.to_path_buf()),
             config: cfg.clone(),
+            loaded: Mutex::new(initial),
+        })
+    }
+
+    pub(crate) fn init_gguf(ctx: &B, mmproj_path: &Path, policy: VisionLoadPolicy) -> Result<Self> {
+        if policy == VisionLoadPolicy::Off {
+            return Ok(Self::Disabled);
+        }
+        let repo = GgufRepo::open_file(mmproj_path)?;
+        let cfg = crate::engine::gguf_loader::load_gguf_mmproj_vision_config(&repo)?;
+        let initial = if policy == VisionLoadPolicy::Eager {
+            Some(Arc::new(Qwen4VisionTower::load_from_gguf(
+                ctx, &repo, &cfg,
+            )?))
+        } else {
+            None
+        };
+        Ok(Self::Available {
+            source: VisionTowerSource::Gguf(mmproj_path.to_path_buf()),
+            config: cfg,
             loaded: Mutex::new(initial),
         })
     }
@@ -339,7 +365,7 @@ impl<B: Backend> LazyVisionTower<B> {
 
     pub(crate) fn get_or_load(&self, ctx: &B) -> Result<Arc<Qwen4VisionTower<B>>> {
         let Self::Available {
-            model_dir,
+            source,
             config,
             loaded,
         } = self
@@ -354,8 +380,16 @@ impl<B: Backend> LazyVisionTower<B> {
         if let Some(ref tower) = *guard {
             return Ok(Arc::clone(tower));
         }
-        let repo = SafetensorsRepo::open(model_dir)?;
-        let tower = Arc::new(Qwen4VisionTower::load(ctx, &repo, config)?);
+        let tower = match source {
+            VisionTowerSource::Safetensors(model_dir) => {
+                let repo = SafetensorsRepo::open(model_dir)?;
+                Arc::new(Qwen4VisionTower::load(ctx, &repo, config)?)
+            }
+            VisionTowerSource::Gguf(mmproj_path) => {
+                let repo = GgufRepo::open_file(mmproj_path)?;
+                Arc::new(Qwen4VisionTower::load_from_gguf(ctx, &repo, config)?)
+            }
+        };
         tracing::info!(
             vision_mib = format!("{:.2}", (tower.memory_bytes() as f64) / (1024.0 * 1024.0)),
             depth = config.depth,

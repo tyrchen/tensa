@@ -257,6 +257,82 @@ impl Qwen4Tokenizer {
         })
     }
 
+    /// Loads a [`Qwen4Tokenizer`] from a checkpoint directory or direct tokenizer/GGUF file path.
+    ///
+    /// Prefers `tokenizer.json` when present; when `tokenizer.json` is absent and a `.gguf`
+    /// checkpoint file is present (or `path` itself is a `.gguf` file), synthesizes the tokenizer
+    /// directly from GGUF `tokenizer.ggml.*` header metadata (`clade:RFC-176`, `clade:DES-604`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TokenizerError`] if neither `tokenizer.json` nor a valid GGUF tokenizer can be
+    /// loaded, or if the chat template fails to compile.
+    pub fn from_dir(path: &Path) -> Result<Self> {
+        if path.is_file() {
+            let sibling_tmpl = path
+                .parent()
+                .map(|p| p.join("chat_template.jinja"))
+                .filter(|p| p.is_file());
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+            {
+                let repo = tensa_qwen4_backend::GgufRepo::open_file(path)
+                    .map_err(|e| TokenizerError::Tokenizer(format!("{}: {e}", path.display())))?;
+                return Self::from_gguf_repo(&repo, sibling_tmpl.as_deref());
+            }
+            return Self::from_files(path, sibling_tmpl.as_deref());
+        }
+
+        let tmpl_path = path.join("chat_template.jinja");
+        let tmpl_opt = tmpl_path.is_file().then_some(tmpl_path);
+        let tok_json = path.join("tokenizer.json");
+        if tok_json.is_file() {
+            return Self::from_files(&tok_json, tmpl_opt.as_deref());
+        }
+
+        if let Ok(companions) = crate::engine::gguf_loader::discover_gguf_files(path)
+            && let Some(first_shard) = companions.main_shards.first()
+        {
+            let repo = tensa_qwen4_backend::GgufRepo::open_file(first_shard).map_err(|e| {
+                TokenizerError::Tokenizer(format!("{}: {e}", first_shard.display()))
+            })?;
+            return Self::from_gguf_repo(&repo, tmpl_opt.as_deref());
+        }
+
+        Err(TokenizerError::Tokenizer(format!(
+            "neither tokenizer.json nor a .gguf checkpoint found in {}",
+            path.display()
+        )))
+    }
+
+    /// Builds a [`Qwen4Tokenizer`] directly from an opened [`tensa_qwen4_backend::GgufRepo`],
+    /// resolving the chat template from `chat_template_path` -> `tokenizer.chat_template` GGUF
+    /// metadata -> [`FALLBACK_QWEN4_TEMPLATE`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TokenizerError`] if GGUF tokenizer synthesis or Jinja compilation fails.
+    pub fn from_gguf_repo(
+        repo: &tensa_qwen4_backend::GgufRepo,
+        chat_template_path: Option<&Path>,
+    ) -> Result<Self> {
+        let tokenizer = crate::tokenizer::gguf_tokenizer::tokenizer_from_gguf(repo)?;
+        let raw_template = match chat_template_path {
+            Some(path) if path.is_file() => {
+                std::fs::read_to_string(path).map_err(|source| TokenizerError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?
+            }
+            _ => repo
+                .get_str("tokenizer.chat_template")
+                .map_or_else(|| FALLBACK_QWEN4_TEMPLATE.to_owned(), str::to_owned),
+        };
+        Self::from_parts(tokenizer, &raw_template)
+    }
+
     /// Constructs a [`Qwen4Tokenizer`] from an already-loaded HF [`Tokenizer`] and Jinja source.
     ///
     /// # Errors

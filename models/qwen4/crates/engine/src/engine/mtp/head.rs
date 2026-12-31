@@ -13,7 +13,7 @@ use crate::{
         config::TextConfig,
         error::Result,
         model::{
-            GatedResidual, Layer, LinearWeight, Mixer, MoeRoutedWeights, PendingInject,
+            GatedResidual, Layer, LinearWeight, Mixer, Moe, MoeRoutedWeights, PendingInject, Qsa,
             encode_hc_block, encode_moe_block, encode_qsa_block, encode_qsa_block_nvme,
             encode_qsa_block_with_mrope, load_hc, load_moe, load_qsa, load_quant_linear,
         },
@@ -83,11 +83,11 @@ impl<B: Qwen4Backend> MtpHead<B> {
         )?;
         let pre_fc_norm_hidden =
             repo.load_bf16_norm_weight(ctx, &format!("{pfx}pre_fc_norm_hidden.weight"), fold_one)?;
-        let mut fc_embedding = load_quant_linear(ctx, repo, &format!("{pfx}fc_embedding"), d)?;
-        let mut fc_hidden = load_quant_linear(ctx, repo, &format!("{pfx}fc_hidden"), d)?;
+        let fc_embedding = load_quant_linear(ctx, repo, &format!("{pfx}fc_embedding"), d)?;
+        let fc_hidden = load_quant_linear(ctx, repo, &format!("{pfx}fc_hidden"), d)?;
 
         let lp = format!("{pfx}layers.0");
-        let mut attn_hc = load_hc(
+        let attn_hc = load_hc(
             ctx,
             repo,
             &format!("{lp}.attn_hyper_connection"),
@@ -95,8 +95,8 @@ impl<B: Qwen4Backend> MtpHead<B> {
             fold_one,
             true,
         )?;
-        let mut qsa = load_qsa(ctx, repo, &format!("{lp}.self_attn"), tc, fold_one)?;
-        let mut mlp_hc = load_hc(
+        let qsa = load_qsa(ctx, repo, &format!("{lp}.self_attn"), tc, fold_one)?;
+        let mlp_hc = load_hc(
             ctx,
             repo,
             &format!("{lp}.mlp_hyper_connection"),
@@ -104,9 +104,9 @@ impl<B: Qwen4Backend> MtpHead<B> {
             fold_one,
             true,
         )?;
-        let mut mlp = load_moe(ctx, repo, &format!("{lp}.mlp"), tc)?;
+        let mlp = load_moe(ctx, repo, &format!("{lp}.mlp"), tc)?;
 
-        let mut final_hc = load_hc(
+        let final_hc = load_hc(
             ctx,
             repo,
             &format!("{pfx}hyper_connection_mixer"),
@@ -115,6 +115,51 @@ impl<B: Qwen4Backend> MtpHead<B> {
             false,
         )?;
 
+        Self::from_loaded_parts(
+            ctx,
+            kernels,
+            tc,
+            pre_fc_norm_embedding,
+            pre_fc_norm_hidden,
+            fc_embedding,
+            fc_hidden,
+            attn_hc,
+            qsa,
+            mlp_hc,
+            mlp,
+            final_hc,
+            lm_head,
+            dense_bits,
+            vocab_map,
+        )
+        .map(Some)
+    }
+
+    /// Assembles an [`MtpHead`] from pre-loaded projection/layer weights (shared by both the
+    /// SafeTensors loader and the GGUF `blk.{num_layers}.nextn.*` loader, `clade:DES-604`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU dense compression, shortlist `draft_lm_head` requantization, or Marlin
+    /// repacking errors.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_loaded_parts(
+        ctx: &B,
+        kernels: &Qwen4Kernels<B>,
+        tc: &TextConfig,
+        pre_fc_norm_embedding: B::Buffer,
+        pre_fc_norm_hidden: B::Buffer,
+        mut fc_embedding: QuantWeight<B>,
+        mut fc_hidden: QuantWeight<B>,
+        mut attn_hc: GatedResidual<B>,
+        mut qsa: Qsa<B>,
+        mut mlp_hc: GatedResidual<B>,
+        mut mlp: Moe<B>,
+        mut final_hc: GatedResidual<B>,
+        lm_head: &QuantWeight<B>,
+        dense_bits: DenseBits,
+        vocab_map: Option<Arc<VocabProjectionMap<B>>>,
+    ) -> Result<Self> {
         // Lossless MTP draft-layer dense compression (`clade:DES-399`, batched in 1 B::Batch
         // via `clade:RFC-69`): the main model strictly verifies all drafted tokens, so compressing
         // MTP's dense projections matches `--dense-bits` with zero output drift.
@@ -347,7 +392,7 @@ impl<B: Qwen4Backend> MtpHead<B> {
             "loaded embedded Lightning MTP head + shortlist draft_lm_head"
         );
 
-        Ok(Some(Self {
+        Ok(Self {
             pre_fc_norm_embedding,
             pre_fc_norm_hidden,
             fc_embedding,
@@ -363,7 +408,7 @@ impl<B: Qwen4Backend> MtpHead<B> {
             draft_lm_head,
             shortlist_vocab,
             vocab_map,
-        }))
+        })
     }
 }
 

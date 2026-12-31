@@ -10,7 +10,7 @@ use tensa_qwen4_backend::{GgmlType, GgufRepo};
 use super::*;
 use crate::engine::{ModelLoadOptions, NgramLayout, Qwen4Model, disk_ple::DiskPleTable};
 
-enum TestKv<'a> {
+pub(super) enum TestKv<'a> {
     Str(&'a str),
     U32(u32),
     #[cfg(all(target_os = "macos", not(feature = "cuda")))]
@@ -18,14 +18,14 @@ enum TestKv<'a> {
     F32(f32),
 }
 
-struct TestTensor<'a> {
-    name: &'a str,
-    gguf_dims: Vec<u64>,
-    ggml_type: GgmlType,
-    bytes: Vec<u8>,
+pub(super) struct TestTensor<'a> {
+    pub(super) name: &'a str,
+    pub(super) gguf_dims: Vec<u64>,
+    pub(super) ggml_type: GgmlType,
+    pub(super) bytes: Vec<u8>,
 }
 
-fn write_gguf_file(path: &Path, kvs: &[(&str, TestKv<'_>)], tensors: &[TestTensor<'_>]) {
+pub(super) fn write_gguf_file(path: &Path, kvs: &[(&str, TestKv<'_>)], tensors: &[TestTensor<'_>]) {
     let mut hdr = Vec::new();
     hdr.extend_from_slice(b"GGUF");
     hdr.extend_from_slice(&3_u32.to_le_bytes());
@@ -91,7 +91,7 @@ fn write_gguf_file(path: &Path, kvs: &[(&str, TestKv<'_>)], tensors: &[TestTenso
     f.flush().expect("flush test gguf");
 }
 
-fn make_f32_bytes(vals: &[f32]) -> Vec<u8> {
+pub(super) fn make_f32_bytes(vals: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 4);
     for &v in vals {
         out.extend_from_slice(&v.to_le_bytes());
@@ -116,7 +116,7 @@ fn make_iq4_nl_row(seed: u32, cols: usize) -> Vec<u8> {
 }
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-fn make_q8_0_tensor(rows: usize, cols: usize, scale: f32, val: i8) -> Vec<u8> {
+pub(super) fn make_q8_0_tensor(rows: usize, cols: usize, scale: f32, val: i8) -> Vec<u8> {
     let nb = rows * (cols / 32);
     let mut out = Vec::with_capacity(nb * 34);
     let d = f16::from_f32(scale).to_le_bytes();
