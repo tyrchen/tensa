@@ -20,6 +20,7 @@ pub mod moe;
 pub mod norm_seq;
 pub mod pool_grid;
 pub mod qat;
+mod sdpa_bf16;
 pub mod seq_block;
 pub mod seq_loss;
 pub mod variable;
@@ -58,8 +59,8 @@ pub use linear_tdt::{FusedLinearTdtLossFn, linear_tdt_loss};
 pub use moe::{GroupedMoeOutput, MoeActivation, grouped_moe_ffn};
 pub use norm_seq::{
     MoeOutput, batch_norm, dora_linear, group_norm, gru_forward, layer_norm, lstm_forward,
-    moe_grouped_ffn, rms_norm, rope_1d, rope_2d, rope_3d, sdpa_general, selective_scan_ssm,
-    spectral_norm, stft_diff, swiglu, weight_norm,
+    moe_grouped_ffn, rms_norm, rope_1d, rope_2d, rope_3d, scaled_dot_product_attention,
+    sdpa_general, selective_scan_ssm, spectral_norm, stft_diff, swiglu, weight_norm,
 };
 pub use qat::{FusedGroupQatSteFn, fake_quantize_group_ste, fake_quantize_ste};
 pub use seq_block::{

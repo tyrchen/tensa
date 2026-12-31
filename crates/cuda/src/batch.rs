@@ -69,6 +69,8 @@ enum RecordedCublasKind {
     },
     StridedBmm {
         desc: StridedBmmDescriptor,
+        in_dtype: DType,
+        out_dtype: DType,
     },
     Fp8GemmEx {
         a_scale_ptr: sys::CUdeviceptr,
@@ -517,7 +519,11 @@ impl CommandBatch {
                         beta_bits: desc.beta.to_bits(),
                         extra_hash: 0,
                     },
-                    RecordedCublasKind::StridedBmm { desc } => {
+                    RecordedCublasKind::StridedBmm {
+                        desc,
+                        in_dtype,
+                        out_dtype,
+                    } => {
                         let mut h = DefaultHasher::new();
                         [
                             desc.batch,
@@ -544,8 +550,8 @@ impl CommandBatch {
                             bias_ptr: 0,
                             c_ptr: op.c_ptr,
                             layout_tag: 16 | (u8::from(desc.trans_a) << 1) | u8::from(desc.trans_b),
-                            in_dt_tag: DType::F32 as u8,
-                            out_dt_tag: DType::F32 as u8,
+                            in_dt_tag: in_dtype as u8,
+                            out_dt_tag: out_dtype as u8,
                             m: desc.m,
                             n: desc.n,
                             k: desc.k,
@@ -658,13 +664,19 @@ impl CommandBatch {
                                 desc,
                                 allow_tf32,
                             ),
-                            RecordedCublasKind::StridedBmm { desc } => handle.strided_bmm_f32(
+                            RecordedCublasKind::StridedBmm {
+                                desc,
+                                in_dtype,
+                                out_dtype,
+                            } => handle.strided_bmm_typed(
                                 cuda_stream,
                                 0,
                                 op.a_ptr,
                                 op.b_ptr,
                                 op.c_ptr,
                                 desc,
+                                in_dtype,
+                                out_dtype,
                                 allow_tf32,
                             ),
                             RecordedCublasKind::Fp8GemmEx {
@@ -1044,8 +1056,13 @@ impl CommandBatch {
                             desc,
                             allow_tf32,
                         )?,
-                        RecordedCublasKind::StridedBmm { desc } => handle.strided_bmm_f32(
-                            s_ref, *cur_slot, op.a_ptr, op.b_ptr, op.c_ptr, desc, allow_tf32,
+                        RecordedCublasKind::StridedBmm {
+                            desc,
+                            in_dtype,
+                            out_dtype,
+                        } => handle.strided_bmm_typed(
+                            s_ref, *cur_slot, op.a_ptr, op.b_ptr, op.c_ptr, desc, in_dtype,
+                            out_dtype, allow_tf32,
                         )?,
                         RecordedCublasKind::Fp8GemmEx {
                             a_scale_ptr,
@@ -1083,12 +1100,17 @@ impl CommandBatch {
                             ),
                             format!("cublasLt_ALL({:?})", desc.layout),
                         ),
-                        RecordedCublasKind::StridedBmm { desc } => (
+                        RecordedCublasKind::StridedBmm {
+                            desc,
+                            in_dtype,
+                            out_dtype,
+                        } => (
                             format!(
-                                "cublasLt_bmm(b={},h={},m={},n={},k={})",
+                                "cublasLt_bmm({in_dtype:?}->{out_dtype:?},b={},h={},m={},n={},\
+                                 k={})",
                                 desc.batch, desc.heads, desc.m, desc.n, desc.k
                             ),
-                            "cublasLt_ALL(StridedBmm)".to_owned(),
+                            format!("cublasLt_ALL(StridedBmm_{in_dtype:?}->{out_dtype:?})"),
                         ),
                         RecordedCublasKind::Fp8GemmEx { desc, .. } => (
                             format!(
@@ -1572,6 +1594,18 @@ impl KernelEncoder<CudaContext> for CommandBatch {
         c: CudaView<'_>,
         desc: StridedBmmDescriptor,
     ) -> Result<bool> {
+        self.try_encode_strided_bmm_typed(a, b, c, desc, DType::F32, DType::F32)
+    }
+
+    fn try_encode_strided_bmm_typed(
+        &mut self,
+        a: CudaView<'_>,
+        b: CudaView<'_>,
+        c: CudaView<'_>,
+        desc: StridedBmmDescriptor,
+        in_dtype: DType,
+        out_dtype: DType,
+    ) -> Result<bool> {
         if !self.cublaslt_enabled
             || desc.batch == 0
             || desc.heads == 0
@@ -1597,18 +1631,45 @@ impl KernelEncoder<CudaContext> for CommandBatch {
             .saturating_mul(desc.m as u64)
             .saturating_mul(desc.n as u64)
             .saturating_mul(desc.k as u64);
-        if total_macs < CUBLASLT_F32_MIN_MACS {
+        let dtype_ok = match (in_dtype, out_dtype) {
+            (DType::F32, DType::F32) => total_macs >= CUBLASLT_F32_MIN_MACS,
+            (DType::BF16, DType::BF16 | DType::F32) => {
+                self.compute_capability >= (8, 0)
+                    && total_macs >= CUBLASLT_MIN_MACS
+                    && desc.m >= 2
+                    && desc.n >= 2
+                    && desc.k >= 2
+                    && desc.a_row_stride.is_multiple_of(2)
+                    && desc.b_row_stride.is_multiple_of(2)
+                    && desc.c_row_stride.is_multiple_of(2)
+            }
+            (DType::F16, DType::F16 | DType::F32) => {
+                self.compute_capability >= (7, 5)
+                    && total_macs >= CUBLASLT_MIN_MACS
+                    && desc.m >= 2
+                    && desc.n >= 2
+                    && desc.k >= 2
+                    && desc.a_row_stride.is_multiple_of(2)
+                    && desc.b_row_stride.is_multiple_of(2)
+                    && desc.c_row_stride.is_multiple_of(2)
+            }
+            _ => false,
+        };
+        if !dtype_ok {
             return Ok(false);
         }
 
         // Exact element-span bounds verification.
+        let in_b = in_dtype.byte_size();
+        let out_b = out_dtype.byte_size();
         let span_bytes = |outer_b: usize,
                           outer_h: usize,
                           rows: usize,
                           cols: usize,
                           row_st: usize,
                           b_st: usize,
-                          h_st: usize|
+                          h_st: usize,
+                          elem_bytes: usize|
          -> Option<usize> {
             let max_elem = outer_b
                 .saturating_sub(1)
@@ -1616,7 +1677,7 @@ impl KernelEncoder<CudaContext> for CommandBatch {
                 .checked_add(outer_h.saturating_sub(1).checked_mul(h_st)?)?
                 .checked_add(rows.saturating_sub(1).checked_mul(row_st)?)?
                 .checked_add(cols)?;
-            max_elem.checked_mul(4)
+            max_elem.checked_mul(elem_bytes)
         };
         let a_rows = if desc.trans_a { desc.k } else { desc.m };
         let a_cols = if desc.trans_a { desc.m } else { desc.k };
@@ -1630,6 +1691,7 @@ impl KernelEncoder<CudaContext> for CommandBatch {
             desc.a_row_stride,
             desc.a_batch_stride,
             desc.a_head_stride,
+            in_b,
         ) else {
             return Ok(false);
         };
@@ -1641,6 +1703,7 @@ impl KernelEncoder<CudaContext> for CommandBatch {
             desc.b_row_stride,
             desc.b_batch_stride,
             desc.b_head_stride,
+            in_b,
         ) else {
             return Ok(false);
         };
@@ -1652,14 +1715,16 @@ impl KernelEncoder<CudaContext> for CommandBatch {
             desc.c_row_stride,
             desc.c_batch_stride,
             desc.c_head_stride,
+            out_b,
         ) else {
             return Ok(false);
         };
         if a.len_bytes() < a_need || b.len_bytes() < b_need || c.len_bytes() < c_need {
             return Err(BackendError::InvalidArgs {
-                kernel: "CommandBatch::try_encode_strided_bmm",
+                kernel: "CommandBatch::try_encode_strided_bmm_typed",
                 reason: format!(
-                    "buffer too small for {desc:?} (need a={a_need}, b={b_need}, c={c_need})"
+                    "buffer too small for {desc:?} ({in_dtype:?}->{out_dtype:?}, need a={a_need}, \
+                     b={b_need}, c={c_need})"
                 ),
             });
         }
@@ -1693,7 +1758,11 @@ impl KernelEncoder<CudaContext> for CommandBatch {
             a_ptr: a.device_ptr(),
             b_ptr: b.device_ptr(),
             c_ptr: c.device_ptr(),
-            kind: RecordedCublasKind::StridedBmm { desc },
+            kind: RecordedCublasKind::StridedBmm {
+                desc,
+                in_dtype,
+                out_dtype,
+            },
         });
         self.storage.op_order.push(OpOrder::CublasLt(blas_idx));
         self.dispatch_count = self.dispatch_count.saturating_add(1);

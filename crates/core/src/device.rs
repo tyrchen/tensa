@@ -1009,6 +1009,26 @@ pub trait KernelEncoder<B: Backend> {
         Ok(false)
     }
 
+    /// Optional backend fast path for a typed strided 2D-batched GEMM (`BF16`/`F16`/`F32` inputs
+    /// and output with FP32 Tensor Core accumulation). Defaults to [`Self::try_encode_strided_bmm`]
+    /// for `F32 -> F32` and `Ok(false)` otherwise.
+    /// # Errors
+    /// Returns an error on invalid buffer bounds or command encoding failure.
+    fn try_encode_strided_bmm_typed(
+        &mut self,
+        a: B::View<'_>,
+        b: B::View<'_>,
+        c: B::View<'_>,
+        desc: StridedBmmDescriptor,
+        in_dtype: crate::DType,
+        out_dtype: crate::DType,
+    ) -> Result<bool> {
+        if in_dtype == crate::DType::F32 && out_dtype == crate::DType::F32 {
+            return self.try_encode_strided_bmm(a, b, c, desc);
+        }
+        Ok(false)
+    }
+
     /// Optional backend fast path for a hardware scaled FP8 Tensor Core GEMM (`cuBLASLt`).
     /// `a_scale`/`b_scale` are single-element device FP32 dequantization scales.
     /// # Errors

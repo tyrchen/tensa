@@ -379,3 +379,144 @@ TENSA_KERNEL_BOUNDS(256, 4) adamw_q8_guarded_f32(
             static_cast<uint>(fminf(fmaxf(rintf(s_new * blk_v_scale), 0.0f), 255.0f)));
     }
 }
+
+// ============================================================================
+// Multi-Tensor Fused AdamW Single-Kernel Launch (`multi_tensor_adamw_f32`)
+//
+// Updates an entire optimizer (one or many ParamGroups with distinct lr/wd,
+// F32 or BF16 master+model weights, F32 or BF16 grads, optional device ctrl
+// clip/overflow guard and static grad_scale) in ONE GPU kernel launch.
+// ============================================================================
+
+struct MultiTensorAdamWEntry {
+    ulong param_ptr;
+    ulong grad_ptr;
+    ulong m_ptr;
+    ulong v_ptr;
+    ulong bf16_param_ptr;
+    uint count;
+    uint block_offset;
+    uint block_count;
+    uint flags;
+    float lr;
+    float weight_decay;
+};
+
+struct MultiTensorAdamWParams {
+    uint num_tensors;
+    uint total_blocks;
+    float beta1;
+    float beta2;
+    float eps;
+    float grad_scale;
+    float bc1_inv;
+    float bc2_inv;
+    uint use_ctrl;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+TENSA_KERNEL_BOUNDS(256, 4) multi_tensor_adamw_f32(
+    TENSA_GRID_PARAM,
+    const MultiTensorAdamWEntry* __restrict__ entries,
+    const uint* __restrict__ ctrl,
+    const MultiTensorAdamWParams p
+) {
+    float clip_coef = p.grad_scale;
+    float bc1_inv = p.bc1_inv;
+    float bc2_inv = p.bc2_inv;
+    if (p.use_ctrl != 0u) {
+        if (__ldg(ctrl + 1) != 0u) {
+            return;
+        }
+        clip_coef *= __uint_as_float(__ldg(ctrl));
+        if (p.use_ctrl == 2u) {
+            bc1_inv = __uint_as_float(__ldg(ctrl + 2));
+            bc2_inv = __uint_as_float(__ldg(ctrl + 3));
+        }
+    }
+
+    const uint bid = threadgroup_position_in_grid().x;
+    if (bid >= p.total_blocks || p.num_tensors == 0u) {
+        return;
+    }
+
+    // Binary search for the unique tensor descriptor owning `bid`.
+    uint lo = 0u;
+    uint hi = p.num_tensors - 1u;
+    while (lo < hi) {
+        const uint mid = (lo + hi + 1u) >> 1;
+        if (entries[mid].block_offset <= bid) {
+            lo = mid;
+        } else {
+            hi = mid - 1u;
+        }
+    }
+    const MultiTensorAdamWEntry e = entries[lo];
+    const uint local_block = bid - e.block_offset;
+    const uint base = (local_block * 256u + thread_index_in_threadgroup()) << 2;
+    if (base >= e.count) {
+        return;
+    }
+
+    const float one_minus_b1 = 1.0f - p.beta1;
+    const float one_minus_b2 = 1.0f - p.beta2;
+    const float decay_mul = 1.0f - e.lr * e.weight_decay;
+    const float step_size = e.lr * bc1_inv;
+    const float sqrt_bc2_inv = sqrtf(bc2_inv);
+
+    const bool grad_is_bf16 = (e.flags & 1u) != 0u;
+    const bool write_bf16 = (e.flags & 2u) != 0u && e.bf16_param_ptr != 0ull;
+
+    float* param = reinterpret_cast<float*>(e.param_ptr);
+    float* m = reinterpret_cast<float*>(e.m_ptr);
+    float* v = reinterpret_cast<float*>(e.v_ptr);
+    bf16_t* bf16_param = reinterpret_cast<bf16_t*>(e.bf16_param_ptr);
+
+    const bool f32_aligned16 = ((e.param_ptr | e.m_ptr | e.v_ptr) & 15ull) == 0ull;
+    const bool grad_aligned = grad_is_bf16
+        ? ((e.grad_ptr & 7ull) == 0ull)
+        : ((e.grad_ptr & 15ull) == 0ull);
+    const bool bf16_out_aligned = !write_bf16 || ((e.bf16_param_ptr & 7ull) == 0ull);
+
+    if (base + 4u <= e.count && f32_aligned16 && grad_aligned && bf16_out_aligned) {
+        float4 pv = *reinterpret_cast<const float4*>(param + base);
+        float4 gv = grad_is_bf16
+            ? bf16x4_to_f32x4(reinterpret_cast<const bf16_t*>(e.grad_ptr) + base)
+            : __ldg(reinterpret_cast<const float4*>(reinterpret_cast<const float*>(e.grad_ptr) + base));
+        float4 mv = *reinterpret_cast<const float4*>(m + base);
+        float4 vv = *reinterpret_cast<const float4*>(v + base);
+        optim_adamw_scalar_update(pv.x, gv.x, mv.x, vv.x, clip_coef, p.beta1, one_minus_b1, p.beta2, one_minus_b2, decay_mul, step_size, sqrt_bc2_inv, p.eps);
+        optim_adamw_scalar_update(pv.y, gv.y, mv.y, vv.y, clip_coef, p.beta1, one_minus_b1, p.beta2, one_minus_b2, decay_mul, step_size, sqrt_bc2_inv, p.eps);
+        optim_adamw_scalar_update(pv.z, gv.z, mv.z, vv.z, clip_coef, p.beta1, one_minus_b1, p.beta2, one_minus_b2, decay_mul, step_size, sqrt_bc2_inv, p.eps);
+        optim_adamw_scalar_update(pv.w, gv.w, mv.w, vv.w, clip_coef, p.beta1, one_minus_b1, p.beta2, one_minus_b2, decay_mul, step_size, sqrt_bc2_inv, p.eps);
+        *reinterpret_cast<float4*>(param + base) = pv;
+        *reinterpret_cast<float4*>(m + base) = mv;
+        *reinterpret_cast<float4*>(v + base) = vv;
+        if (write_bf16) {
+            uint2 packed = make_uint2(
+                tensa_pack_bf16x2(f32_to_bf16(pv.x), f32_to_bf16(pv.y)),
+                tensa_pack_bf16x2(f32_to_bf16(pv.z), f32_to_bf16(pv.w))
+            );
+            *reinterpret_cast<uint2*>(bf16_param + base) = packed;
+        }
+        return;
+    }
+
+    const float* grad_f32 = reinterpret_cast<const float*>(e.grad_ptr);
+    const bf16_t* grad_bf16 = reinterpret_cast<const bf16_t*>(e.grad_ptr);
+    for (uint i = base; i < min(base + 4u, e.count); ++i) {
+        float g_raw = grad_is_bf16 ? bf16_to_f32(__ldg(grad_bf16 + i)) : __ldg(grad_f32 + i);
+        float pv = param[i];
+        float mv = m[i];
+        float vv = v[i];
+        optim_adamw_scalar_update(pv, g_raw, mv, vv, clip_coef, p.beta1, one_minus_b1, p.beta2, one_minus_b2, decay_mul, step_size, sqrt_bc2_inv, p.eps);
+        param[i] = pv;
+        m[i] = mv;
+        v[i] = vv;
+        if (write_bf16) {
+            bf16_param[i] = f32_to_bf16(pv);
+        }
+    }
+}

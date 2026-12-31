@@ -157,9 +157,11 @@ struct Fp8ExPlanKey {
     has_amax: bool,
 }
 
-/// Cache key for strided-batched FP32/TF32 GEMM plans (`clade:DES-539` §1A).
+/// Cache key for strided-batched FP32/TF32/BF16/F16 GEMM plans (`clade:DES-539` §1A).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct StridedBmmPlanKey {
+    in_dtype: DType,
+    out_dtype: DType,
     batch_count: usize,
     m: usize,
     n: usize,
@@ -1543,14 +1545,15 @@ impl CublasLtFp8 {
         }
     }
 
-    /// Executes a strided 2D-batched (`[batch, heads]`) row-major FP32/TF32 GEMM via cached
-    /// `cublasLtMatmul` strided-batched descriptors (`clade:DES-539` §1A).
+    /// Executes a strided 2D-batched (`[batch, heads]`) row-major typed (`BF16`/`F16`/`F32`) GEMM
+    /// via cached `cublasLtMatmul` strided-batched descriptors with FP32 Tensor Core accumulation
+    /// (`clade:DES-539` §1A).
     ///
     /// Folds `[batch, heads]` into a single `cublasLtMatmul` when strides are 1D-foldable, and
     /// otherwise reuses the same cached `batch_count = heads` plan across `batch` outer iterations
     /// (covering `[B, S, H, D]` attention layouts with zero intermediate transposes).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn strided_bmm_f32(
+    pub(crate) fn strided_bmm_typed(
         &mut self,
         stream: &CudaStream,
         ws_slot: usize,
@@ -1558,11 +1561,28 @@ impl CublasLtFp8 {
         b_ptr: cu_sys::CUdeviceptr,
         c_ptr: cu_sys::CUdeviceptr,
         desc: StridedBmmDescriptor,
+        in_dtype: DType,
+        out_dtype: DType,
         allow_tf32: bool,
     ) -> Result<()> {
         if desc.batch == 0 || desc.heads == 0 || desc.m == 0 || desc.n == 0 || desc.k == 0 {
             return Ok(());
         }
+        let to_cuda_dt = |dt: DType| -> Result<cudaDataType_t> {
+            match dt {
+                DType::F32 => Ok(cudaDataType_t::CUDA_R_32F),
+                DType::BF16 => Ok(cudaDataType_t::CUDA_R_16BF),
+                DType::F16 => Ok(cudaDataType_t::CUDA_R_16F),
+                other => Err(BackendError::InvalidArgs {
+                    kernel: "CublasLtFp8::strided_bmm_typed",
+                    reason: format!("unsupported strided_bmm dtype {other:?}"),
+                }),
+            }
+        };
+        let in_cu_dt = to_cuda_dt(in_dtype)?;
+        let out_cu_dt = to_cuda_dt(out_dtype)?;
+        let use_tf32 = allow_tf32 && in_dtype == DType::F32 && out_dtype == DType::F32;
+
         let fold_1d = desc.batch == 1
             || desc.heads == 1
             || (desc.a_batch_stride == desc.heads.saturating_mul(desc.a_head_stride)
@@ -1598,6 +1618,8 @@ impl CublasLtFp8 {
         };
 
         let key = StridedBmmPlanKey {
+            in_dtype,
+            out_dtype,
             batch_count,
             m: desc.m,
             n: desc.n,
@@ -1610,7 +1632,7 @@ impl CublasLtFp8 {
             c_batch_offset: c_b_stride,
             trans_a: desc.trans_a,
             trans_b: desc.trans_b,
-            use_tf32: allow_tf32,
+            use_tf32,
         };
 
         let check = |what: &'static str, st: sys::cublasStatus_t| -> Result<()> {
@@ -1628,7 +1650,7 @@ impl CublasLtFp8 {
         #[allow(unsafe_code)]
         unsafe {
             if !self.strided_bmm_plan_cache.contains_key(&key) {
-                let compute_type = if allow_tf32 {
+                let compute_type = if use_tf32 {
                     cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_TF32
                 } else {
                     cublasComputeType_t::CUBLAS_COMPUTE_32F
@@ -1650,7 +1672,7 @@ impl CublasLtFp8 {
                 let b_ld = desc.a_row_stride as i64;
                 let d_ld = desc.c_row_stride as i64;
                 let bc_i32 = i32::try_from(batch_count).map_err(|_| BackendError::InvalidArgs {
-                    kernel: "CublasLtFp8::strided_bmm_f32",
+                    kernel: "CublasLtFp8::strided_bmm_typed",
                     reason: format!("batch_count overflow: {batch_count}"),
                 })?;
                 let a_off_i64 = b_b_stride as i64;
@@ -1694,7 +1716,7 @@ impl CublasLtFp8 {
                             "LayoutA",
                             sys::cublasLtMatrixLayoutCreate(
                                 &raw mut a_desc,
-                                cudaDataType_t::CUDA_R_32F,
+                                in_cu_dt,
                                 a_rows as u64,
                                 a_cols as u64,
                                 a_ld,
@@ -1704,7 +1726,7 @@ impl CublasLtFp8 {
                             "LayoutB",
                             sys::cublasLtMatrixLayoutCreate(
                                 &raw mut b_desc,
-                                cudaDataType_t::CUDA_R_32F,
+                                in_cu_dt,
                                 b_rows as u64,
                                 b_cols as u64,
                                 b_ld,
@@ -1714,7 +1736,7 @@ impl CublasLtFp8 {
                             "LayoutD",
                             sys::cublasLtMatrixLayoutCreate(
                                 &raw mut d_desc,
-                                cudaDataType_t::CUDA_R_32F,
+                                out_cu_dt,
                                 desc.n as u64,
                                 desc.m as u64,
                                 d_ld,
@@ -1796,15 +1818,17 @@ impl CublasLtFp8 {
 
                 let plan = match build_plan(compute_type)? {
                     Some(p) => p,
-                    None if allow_tf32 => build_plan(cublasComputeType_t::CUBLAS_COMPUTE_32F)?
+                    None if use_tf32 => build_plan(cublasComputeType_t::CUBLAS_COMPUTE_32F)?
                         .ok_or_else(|| {
                             BackendError::Execution(format!(
-                                "cublasLt found no strided_bmm algorithm for {desc:?}"
+                                "cublasLt found no strided_bmm algorithm for {desc:?} \
+                                 ({in_dtype:?}->{out_dtype:?})"
                             ))
                         })?,
                     None => {
                         return Err(BackendError::Execution(format!(
-                            "cublasLt found no strided_bmm algorithm for {desc:?}"
+                            "cublasLt found no strided_bmm algorithm for {desc:?} \
+                             ({in_dtype:?}->{out_dtype:?})"
                         )));
                     }
                 };
@@ -1816,9 +1840,11 @@ impl CublasLtFp8 {
             })?;
             let host_alpha: f32 = desc.alpha;
             let host_beta: f32 = desc.beta;
-            let a_outer_bytes = (desc.a_batch_stride as u64).saturating_mul(4);
-            let b_outer_bytes = (desc.b_batch_stride as u64).saturating_mul(4);
-            let c_outer_bytes = (desc.c_batch_stride as u64).saturating_mul(4);
+            let in_elem_bytes = in_dtype.byte_size() as u64;
+            let out_elem_bytes = out_dtype.byte_size() as u64;
+            let a_outer_bytes = (desc.a_batch_stride as u64).saturating_mul(in_elem_bytes);
+            let b_outer_bytes = (desc.b_batch_stride as u64).saturating_mul(in_elem_bytes);
+            let c_outer_bytes = (desc.c_batch_stride as u64).saturating_mul(out_elem_bytes);
 
             for bi in 0..outer_loops {
                 let bi_u64 = bi as u64;

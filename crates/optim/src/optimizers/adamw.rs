@@ -4,9 +4,13 @@
 
 use std::sync::Arc;
 
-use tensa_core::{CommandList, DType, DeviceBuffer, PendingWork};
+use tensa_core::{CommandList, DType, DeviceBuffer, DeviceView, PendingWork};
 use tensa_nn::StateDict;
-use tensa_ops::{OPTIM_Q8_BLOCK_SIZE, OptimAdamWGuardedParams, SharedOptimFusedOps};
+use tensa_ops::{
+    MULTI_TENSOR_ADAMW_BLOCK_ELEMS, MULTI_TENSOR_ADAMW_FLAG_BF16_GRAD,
+    MULTI_TENSOR_ADAMW_FLAG_WRITE_BF16_PARAM, MultiTensorAdamWEntry, MultiTensorAdamWParams,
+    OPTIM_Q8_BLOCK_SIZE, OptimAdamWGuardedParams, SharedOptimFusedOps,
+};
 use tensa_tensor::{Device, PrimBackend, Tensor};
 
 use super::{
@@ -47,7 +51,24 @@ struct AdamParamState<B: PrimBackend> {
     master: Option<Tensor<B>>,
 }
 
+struct MultiTensorItem<B: PrimBackend> {
+    group_idx: usize,
+    param_idx: usize,
+    p_master: Tensor<B>,
+    grad: Tensor<B>,
+    bf16_out: Option<Tensor<B>>,
+    orig_dtype: DType,
+}
+
 type PreparedParam<B> = (usize, Tensor<B>, Tensor<B>, DType);
+
+/// Heap-boxed multi-tensor AdamW device-side descriptor cache + zeroed dummy control buffer,
+/// kept out-of-line so `AdamW<B>` stays compact inside enum wrappers.
+#[derive(Debug)]
+struct MultiTensorRuntime<B: PrimBackend> {
+    table_cache: Option<(Vec<MultiTensorAdamWEntry>, Tensor<B>)>,
+    dummy_ctrl: Option<Tensor<B>>,
+}
 
 /// Decoupled Weight Decay AdamW optimizer supporting both exact FP32 moments and zero-sync
 /// GPU-native 8-bit blockwise quantized moments (`quantized_8bit = true`).
@@ -63,6 +84,7 @@ pub struct AdamW<B: PrimBackend> {
     device_step_dirty: bool,
     states: Vec<Vec<Option<AdamParamState<B>>>>,
     fused_ops: Option<Arc<SharedOptimFusedOps<B>>>,
+    multi_tensor: Option<Box<MultiTensorRuntime<B>>>,
 }
 
 impl<B: PrimBackend> AdamW<B> {
@@ -84,6 +106,7 @@ impl<B: PrimBackend> AdamW<B> {
             device_step_dirty: false,
             states,
             fused_ops: None,
+            multi_tensor: None,
         }
     }
 
@@ -159,9 +182,355 @@ impl<B: PrimBackend> AdamW<B> {
         if let Some(ops) = &self.fused_ops {
             return Ok(Arc::clone(ops));
         }
-        let ops = Arc::new(dev.backend().load_optim_fused_ops()?);
+        let ops = dev.optim_fused_ops()?;
         self.fused_ops = Some(Arc::clone(&ops));
         Ok(ops)
+    }
+
+    fn ensure_dummy_ctrl(&mut self, dev: &Device<B>) -> Result<Tensor<B>> {
+        let rt = self.multi_tensor.get_or_insert_with(|| {
+            Box::new(MultiTensorRuntime {
+                table_cache: None,
+                dummy_ctrl: None,
+            })
+        });
+        if let Some(ref t) = rt.dummy_ctrl {
+            return Ok(t.clone());
+        }
+        let t = alloc_zero_raw_tensor(dev, vec![4], DType::U32)?;
+        rt.dummy_ctrl = Some(t.clone());
+        Ok(t)
+    }
+
+    fn get_or_upload_multi_tensor_table(
+        &mut self,
+        dev: &Device<B>,
+        entries: Vec<MultiTensorAdamWEntry>,
+    ) -> Result<Tensor<B>> {
+        let rt = self.multi_tensor.get_or_insert_with(|| {
+            Box::new(MultiTensorRuntime {
+                table_cache: None,
+                dummy_ctrl: None,
+            })
+        });
+        if let Some((ref cached_entries, ref cached_buf)) = rt.table_cache
+            && *cached_entries == entries
+        {
+            return Ok(cached_buf.clone());
+        }
+        let bytes = MultiTensorAdamWEntry::pack_le_bytes(&entries);
+        let pb = dev.allocator().from_slice(&bytes, dev.placement())?;
+        let table = Tensor::from_storage(
+            dev.clone(),
+            Arc::new(pb),
+            tensa_tensor::Layout::contiguous(vec![bytes.len()]),
+            DType::U8,
+        )?;
+        rt.table_cache = Some((entries, table.clone()));
+        Ok(table)
+    }
+
+    fn try_multi_tensor_step(
+        &mut self,
+        dev: &Device<B>,
+        ops: &Arc<SharedOptimFusedOps<B>>,
+        ctrl: Option<(&B::Buffer, usize)>,
+    ) -> Result<bool> {
+        if !ops.has_multi_tensor_adamw() {
+            return Ok(false);
+        }
+        let dev_backend = dev.backend();
+        let mut active_count = 0usize;
+        for group in &self.groups {
+            for param in &group.params {
+                if !param.requires_grad() {
+                    continue;
+                }
+                let Some(grad) = param.grad() else {
+                    continue;
+                };
+                if param.shape().numel() == 0 {
+                    continue;
+                }
+                let p_data = param.data();
+                if !Arc::ptr_eq(p_data.device().backend(), dev_backend)
+                    || !Arc::ptr_eq(grad.device().backend(), dev_backend)
+                    || !matches!(p_data.dtype(), DType::F32 | DType::BF16)
+                    || !matches!(grad.dtype(), DType::F32 | DType::BF16)
+                    || p_data.storage().view()?.gpu_address().is_none()
+                    || grad.storage().view()?.gpu_address().is_none()
+                {
+                    return Ok(false);
+                }
+                active_count += 1;
+            }
+        }
+        if active_count < 2 {
+            return Ok(false);
+        }
+
+        // Prepare contiguous F32 master/param tensors, gradients (F32 or BF16), optional BF16
+        // model-weight writeback targets, and AdamW moments.
+        let mut items: Vec<MultiTensorItem<B>> = Vec::with_capacity(active_count);
+        let mut entries: Vec<MultiTensorAdamWEntry> = Vec::with_capacity(active_count);
+        let mut total_blocks: u32 = 0;
+
+        for (gi, group) in self.groups.iter().enumerate() {
+            let lr = group.lr;
+            let wd = group.weight_decay;
+            for (pi, param) in group.params.iter().enumerate() {
+                if !param.requires_grad() {
+                    continue;
+                }
+                let Some(grad) = param.grad() else {
+                    continue;
+                };
+                let count = param.shape().numel();
+                if count == 0 {
+                    continue;
+                }
+                let (p_master, orig_dtype) =
+                    Self::prepare_param_f32(param, &mut self.states[gi][pi], false)?;
+                let grad_c = grad.contiguous()?;
+                let bf16_out = if orig_dtype == DType::BF16 {
+                    let p_data = param.data();
+                    let allowed_refs = 1 + param.exclusive_storage_refs();
+                    let dst = if p_data.storage_external_strong_count() > allowed_refs {
+                        p_data.deep_copy()?
+                    } else {
+                        p_data.contiguous()?
+                    };
+                    Some(dst)
+                } else {
+                    None
+                };
+
+                let Some(AdamParamState {
+                    moment: AdamMoment::Fp32(fp32),
+                    ..
+                }) = &self.states[gi][pi]
+                else {
+                    return Ok(false);
+                };
+
+                let p_v = p_master.storage().view()?;
+                let g_v = grad_c.storage().view()?;
+                let m_v = fp32.m.storage().view()?;
+                let v_v = fp32.v.storage().view()?;
+                let (Some(pa), Some(ga), Some(ma), Some(va)) = (
+                    p_v.gpu_address(),
+                    g_v.gpu_address(),
+                    m_v.gpu_address(),
+                    v_v.gpu_address(),
+                ) else {
+                    return Ok(false);
+                };
+                let bf16_addr = if let Some(ref bf_t) = bf16_out {
+                    let Some(ba) = bf_t.storage().view()?.gpu_address() else {
+                        return Ok(false);
+                    };
+                    ba.wrapping_add((bf_t.layout().offset_elems() * 2) as u64)
+                } else {
+                    0u64
+                };
+
+                let count_u32 = u32::try_from(count).map_err(|_| {
+                    OptimError::InvalidConfig(format!("parameter numel {count} exceeds u32::MAX"))
+                })?;
+                let block_count = u32::try_from(count.div_ceil(MULTI_TENSOR_ADAMW_BLOCK_ELEMS))
+                    .map_err(|_| {
+                        OptimError::InvalidConfig(
+                            "multi-tensor AdamW block_count overflow".to_owned(),
+                        )
+                    })?;
+                let next_total = total_blocks.checked_add(block_count).ok_or_else(|| {
+                    OptimError::InvalidConfig("multi-tensor AdamW total_blocks overflow".to_owned())
+                })?;
+
+                let grad_elem_bytes = grad_c.dtype().byte_size();
+                let mut flags = 0u32;
+                if grad_c.dtype() == DType::BF16 {
+                    flags |= MULTI_TENSOR_ADAMW_FLAG_BF16_GRAD;
+                }
+                if bf16_out.is_some() {
+                    flags |= MULTI_TENSOR_ADAMW_FLAG_WRITE_BF16_PARAM;
+                }
+
+                entries.push(MultiTensorAdamWEntry {
+                    param_ptr: pa.wrapping_add((p_master.layout().offset_elems() * 4) as u64),
+                    grad_ptr: ga
+                        .wrapping_add((grad_c.layout().offset_elems() * grad_elem_bytes) as u64),
+                    m_ptr: ma.wrapping_add((fp32.m.layout().offset_elems() * 4) as u64),
+                    v_ptr: va.wrapping_add((fp32.v.layout().offset_elems() * 4) as u64),
+                    bf16_param_ptr: bf16_addr,
+                    count: count_u32,
+                    block_offset: total_blocks,
+                    block_count,
+                    flags,
+                    lr,
+                    weight_decay: wd,
+                });
+                total_blocks = next_total;
+                items.push(MultiTensorItem {
+                    group_idx: gi,
+                    param_idx: pi,
+                    p_master,
+                    grad: grad_c,
+                    bf16_out,
+                    orig_dtype,
+                });
+            }
+        }
+
+        if entries.len() < 2 {
+            return Ok(false);
+        }
+
+        let num_tensors = u32::try_from(entries.len()).map_err(|_| {
+            OptimError::InvalidConfig("multi-tensor AdamW num_tensors exceeds u32::MAX".to_owned())
+        })?;
+        let table = self.get_or_upload_multi_tensor_table(dev, entries)?;
+
+        if let Some((ctrl_buf, ctrl_numel)) = ctrl {
+            let use_device_step = ctrl_numel >= 4;
+            let (use_ctrl, bc1_inv, bc2_inv, step_buf) = if use_device_step {
+                let sb = self.ensure_device_step(dev)?;
+                self.device_step_dirty = true;
+                (2u32, 1.0_f32, 1.0_f32, Some(sb))
+            } else {
+                self.sync_step_count()?;
+                self.step_count += 1;
+                let t = self.step_count as i32;
+                let bc1 = 1.0 - self.beta1.powi(t);
+                let bc2 = 1.0 - self.beta2.powi(t);
+                self.device_step = None;
+                (1u32, 1.0 / bc1, 1.0 / bc2, None)
+            };
+
+            let params = MultiTensorAdamWParams {
+                num_tensors,
+                total_blocks,
+                beta1: self.beta1,
+                beta2: self.beta2,
+                eps: self.eps,
+                grad_scale: 1.0,
+                bc1_inv,
+                bc2_inv,
+                use_ctrl,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+
+            dev.flush()?;
+            let backend = dev.backend();
+            let mut batch = backend.begin_batch()?;
+            let ctrl_view = ctrl_buf.view();
+            if let Some(ref sb) = step_buf {
+                ops.advance_adamw_step_guarded_f32(
+                    &mut batch,
+                    ctrl_view,
+                    sb.storage().buffer().view(),
+                    self.beta1,
+                    self.beta2,
+                )?;
+                batch.barrier()?;
+            }
+            let mut resident_views = Vec::with_capacity(items.len() * 5);
+            for item in &items {
+                resident_views.push(item.p_master.storage().buffer().view());
+                resident_views.push(item.grad.storage().buffer().view());
+                if let Some(AdamParamState {
+                    moment: AdamMoment::Fp32(fp32),
+                    ..
+                }) = &self.states[item.group_idx][item.param_idx]
+                {
+                    resident_views.push(fp32.m.storage().buffer().view());
+                    resident_views.push(fp32.v.storage().buffer().view());
+                }
+                if let Some(ref bf_t) = item.bf16_out {
+                    resident_views.push(bf_t.storage().buffer().view());
+                }
+            }
+            ops.multi_tensor_adamw_step(
+                &mut batch,
+                table.storage().buffer().view(),
+                ctrl_view,
+                &resident_views,
+                &params,
+            )?;
+            let pending = batch.commit_async();
+            if !backend.supports_whole_step_graph() {
+                pending.wait()?;
+            }
+        } else {
+            self.sync_step_count()?;
+            self.step_count += 1;
+            self.device_step = None;
+            let t = self.step_count as i32;
+            let bc1 = 1.0 - self.beta1.powi(t);
+            let bc2 = 1.0 - self.beta2.powi(t);
+            let dummy_ctrl = self.ensure_dummy_ctrl(dev)?;
+            let params = MultiTensorAdamWParams {
+                num_tensors,
+                total_blocks,
+                beta1: self.beta1,
+                beta2: self.beta2,
+                eps: self.eps,
+                grad_scale: 1.0,
+                bc1_inv: 1.0 / bc1,
+                bc2_inv: 1.0 / bc2,
+                use_ctrl: 0,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+
+            let mut reads: Vec<&Tensor<B>> = Vec::with_capacity(2 + items.len());
+            let mut writes: Vec<&Tensor<B>> = Vec::with_capacity(items.len() * 4);
+            reads.push(&table);
+            reads.push(&dummy_ctrl);
+            for item in &items {
+                reads.push(&item.grad);
+                writes.push(&item.p_master);
+                if let Some(AdamParamState {
+                    moment: AdamMoment::Fp32(fp32),
+                    ..
+                }) = &self.states[item.group_idx][item.param_idx]
+                {
+                    writes.push(&fp32.m);
+                    writes.push(&fp32.v);
+                }
+                if let Some(ref bf_t) = item.bf16_out {
+                    writes.push(bf_t);
+                }
+            }
+            let ops_cl = Arc::clone(ops);
+            dev.enqueue_custom(&reads, &writes, move |batch, r, w| {
+                let mut resident = Vec::with_capacity(r.len().saturating_sub(2) + w.len());
+                for &rv in r.iter().skip(2) {
+                    resident.push(rv);
+                }
+                for &wv in w {
+                    resident.push(wv);
+                }
+                ops_cl.multi_tensor_adamw_step(batch, r[0], r[1], &resident, &params)?;
+                Ok(())
+            })?;
+        }
+
+        for item in items {
+            let param = &self.groups[item.group_idx].params[item.param_idx];
+            if item.orig_dtype == DType::F32 {
+                param.set_data(item.p_master);
+            } else if let Some(bf_t) = item.bf16_out {
+                if let Some(st) = self.states[item.group_idx][item.param_idx].as_mut() {
+                    st.master = Some(item.p_master);
+                }
+                param.set_data(bf_t);
+            }
+        }
+        Ok(true)
     }
 
     fn prepare_param_f32(
@@ -261,6 +630,15 @@ impl<B: PrimBackend> AdamW<B> {
     }
 
     fn step_impl(&mut self, ctrl: Option<(&B::Buffer, usize)>) -> Result<()> {
+        if !self.quantized_8bit
+            && let Some(dev) = first_group_device(&self.groups)
+        {
+            let ops = self.ensure_fused_ops(&dev)?;
+            if self.try_multi_tensor_step(&dev, &ops, ctrl)? {
+                return Ok(());
+            }
+        }
+
         if let Some(dev) = first_group_device(&self.groups)
             && (self.quantized_8bit || ctrl.is_some())
         {
@@ -700,6 +1078,7 @@ impl<B: PrimBackend> Optimizer<B> for AdamW<B> {
         self.step_count = new_step;
         self.device_step = None;
         self.device_step_dirty = false;
+        self.multi_tensor = None;
         self.states = new_states;
         Ok(())
     }

@@ -14,6 +14,108 @@ use tensa_core::{Backend, BackendError, DeviceView, KernelEncoder, KernelLibrary
 /// (`~3.94x` optimizer state memory compression matching `Q8State` / `Q8SqrtState`).
 pub const OPTIM_Q8_BLOCK_SIZE: usize = 256;
 
+/// Elements processed per 256-thread block in [`SharedOptimFusedOps::multi_tensor_adamw_step`]
+/// (4 elements per thread × 256 threads).
+pub const MULTI_TENSOR_ADAMW_BLOCK_ELEMS: usize = 1024;
+
+/// Flag bit in [`MultiTensorAdamWEntry::flags`] indicating `grad_ptr` points to contiguous `BF16`
+/// (`u16`) elements instead of `F32`.
+pub const MULTI_TENSOR_ADAMW_FLAG_BF16_GRAD: u32 = 1 << 0;
+
+/// Flag bit in [`MultiTensorAdamWEntry::flags`] indicating the updated `F32` master weight should
+/// also be rounded to `BF16` and written to `bf16_param_ptr`.
+pub const MULTI_TENSOR_ADAMW_FLAG_WRITE_BF16_PARAM: u32 = 1 << 1;
+
+/// Per-tensor 64-byte pointer-table entry for [`SharedOptimFusedOps::multi_tensor_adamw_step`]
+/// and [`crate::SharedTrainOps::multi_tensor_adamw_step`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MultiTensorAdamWEntry {
+    /// 64-bit device address of contiguous `F32` parameter (or `F32` master weight).
+    pub param_ptr: u64,
+    /// 64-bit device address of contiguous gradient (`F32`, or `BF16` when
+    /// [`MULTI_TENSOR_ADAMW_FLAG_BF16_GRAD`] is set).
+    pub grad_ptr: u64,
+    /// 64-bit device address of contiguous `F32` first-moment buffer `m`.
+    pub m_ptr: u64,
+    /// 64-bit device address of contiguous `F32` second-moment buffer `v`.
+    pub v_ptr: u64,
+    /// Optional 64-bit device address of contiguous `BF16` model weight copy (`0` when unused).
+    pub bf16_param_ptr: u64,
+    /// Number of scalar elements in this tensor.
+    pub count: u32,
+    /// Starting 256-thread block index in the flattened grid.
+    pub block_offset: u32,
+    /// Number of 256-thread blocks assigned to this tensor (`ceil(count / 1024)`).
+    pub block_count: u32,
+    /// Bitmask of [`MULTI_TENSOR_ADAMW_FLAG_BF16_GRAD`] /
+    /// [`MULTI_TENSOR_ADAMW_FLAG_WRITE_BF16_PARAM`].
+    pub flags: u32,
+    /// Per-group learning rate for this tensor.
+    pub lr: f32,
+    /// Per-group decoupled weight decay for this tensor.
+    pub weight_decay: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<MultiTensorAdamWEntry>() == 64);
+
+impl MultiTensorAdamWEntry {
+    /// Serializes a slice of entries into packed little-endian bytes for device upload without
+    /// `unsafe` pointer casts.
+    #[must_use]
+    pub fn pack_le_bytes(entries: &[Self]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(entries.len() * 64);
+        for e in entries {
+            out.extend_from_slice(&e.param_ptr.to_le_bytes());
+            out.extend_from_slice(&e.grad_ptr.to_le_bytes());
+            out.extend_from_slice(&e.m_ptr.to_le_bytes());
+            out.extend_from_slice(&e.v_ptr.to_le_bytes());
+            out.extend_from_slice(&e.bf16_param_ptr.to_le_bytes());
+            out.extend_from_slice(&e.count.to_le_bytes());
+            out.extend_from_slice(&e.block_offset.to_le_bytes());
+            out.extend_from_slice(&e.block_count.to_le_bytes());
+            out.extend_from_slice(&e.flags.to_le_bytes());
+            out.extend_from_slice(&e.lr.to_le_bytes());
+            out.extend_from_slice(&e.weight_decay.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// `#[repr(C)]` uniform parameters for [`SharedOptimFusedOps::multi_tensor_adamw_step`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MultiTensorAdamWParams {
+    /// Number of entries in the `entries` table.
+    pub num_tensors: u32,
+    /// Total 256-thread blocks across all entries (`gridDim.x`).
+    pub total_blocks: u32,
+    /// First-moment decay `beta1`.
+    pub beta1: f32,
+    /// Second-moment decay `beta2`.
+    pub beta2: f32,
+    /// AdamW denominator `eps`.
+    pub eps: f32,
+    /// Static gradient scale factor (multiplied with `ctrl[0]` when `use_ctrl != 0`; `1.0` when
+    /// unused).
+    pub grad_scale: f32,
+    /// Reciprocal bias correction `1 / (1 - beta1^t)` (used when `use_ctrl != 2`).
+    pub bc1_inv: f32,
+    /// Reciprocal bias correction `1 / (1 - beta2^t)` (used when `use_ctrl != 2`).
+    pub bc2_inv: f32,
+    /// `0`: unguarded; `1`: read `[clip_coef, skip_step]` from `ctrl[0..2]`;
+    /// `2`: also read device `[bc1_inv, bc2_inv]` from `ctrl[2..4]`.
+    pub use_ctrl: u32,
+    /// Alignment padding.
+    pub _pad0: u32,
+    /// Alignment padding.
+    pub _pad1: u32,
+    /// Alignment padding.
+    pub _pad2: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<MultiTensorAdamWParams>() == 48);
+
 /// `#[repr(C)]` parameters for [`SharedOptimFusedOps::grad_norm_sq_and_inf_f32`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +230,7 @@ pub struct SharedOptimFusedOps<B: Backend> {
     advance_adamw_step_guarded_f32: B::Kernel,
     adamw_fp32_guarded_f32: B::Kernel,
     adamw_q8_guarded_f32: B::Kernel,
+    multi_tensor_adamw_f32: Option<B::Kernel>,
 }
 
 impl<B: Backend> fmt::Debug for SharedOptimFusedOps<B> {
@@ -161,7 +264,15 @@ impl<B: Backend> SharedOptimFusedOps<B> {
             advance_adamw_step_guarded_f32: library.kernel("advance_adamw_step_guarded_f32")?,
             adamw_fp32_guarded_f32: library.kernel("adamw_fp32_guarded_f32")?,
             adamw_q8_guarded_f32: library.kernel("adamw_q8_guarded_f32")?,
+            multi_tensor_adamw_f32: library.kernel("multi_tensor_adamw_f32").ok(),
         })
+    }
+
+    /// Returns `true` when the single-launch multi-tensor fused AdamW kernel is available on this
+    /// backend (Metal & CUDA; `false` on CPU where callers use the per-tensor fallback).
+    #[must_use]
+    pub const fn has_multi_tensor_adamw(&self) -> bool {
+        self.multi_tensor_adamw_f32.is_some()
     }
 
     /// Accumulates `sum(g^2)` into `stats[0]` (`f32` bits) and sets `stats[1] = 1` if any gradient
@@ -425,5 +536,61 @@ impl<B: Backend> SharedOptimFusedOps<B> {
         enc.set_buffer(6, ctrl)?;
         enc.set_bytes(7, params)?;
         enc.dispatch_threadgroups((n_blocks, 1, 1), (OPTIM_Q8_BLOCK_SIZE, 1, 1))
+    }
+
+    /// Encodes a single-launch multi-tensor fused AdamW step across an arbitrary set of contiguous
+    /// `F32` / `BF16` parameter tensors (supporting per-tensor `lr`/`weight_decay`, decoupled
+    /// weight decay, bias correction, optional `ctrl` norm-clip/overflow guard, static
+    /// `grad_scale`, and fused `F32` master -> `BF16` parameter writeback).
+    ///
+    /// Callers MUST pass every indirect buffer view referenced by `entries_table` in
+    /// `resident_rw_views` so Metal residency sets and CUDA host-mirror dirty tracking cover all
+    /// pointer-table targets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on missing kernel, invalid table/control buffer
+    /// bounds, or dispatch failure.
+    pub fn multi_tensor_adamw_step<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        entries_table: B::View<'_>,
+        ctrl: B::View<'_>,
+        resident_rw_views: &[B::View<'_>],
+        params: &MultiTensorAdamWParams,
+    ) -> Result<()> {
+        if params.num_tensors == 0 || params.total_blocks == 0 {
+            return Ok(());
+        }
+        let Some(ref kernel) = self.multi_tensor_adamw_f32 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "multi_tensor_adamw_f32",
+                reason: "multi_tensor_adamw_f32 unavailable on this backend".to_owned(),
+            });
+        };
+        let need_table = (params.num_tensors as usize)
+            .checked_mul(std::mem::size_of::<MultiTensorAdamWEntry>())
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "multi_tensor_adamw_f32",
+                reason: "entries_table byte length overflow".to_owned(),
+            })?;
+        check_view_bytes::<B>(
+            "multi_tensor_adamw_f32",
+            "entries_table",
+            &entries_table,
+            need_table,
+        )?;
+        if params.use_ctrl != 0 {
+            let min_ctrl = if params.use_ctrl == 2 { 16 } else { 8 };
+            check_view_bytes::<B>("multi_tensor_adamw_f32", "ctrl", &ctrl, min_ctrl)?;
+        }
+        for v in resident_rw_views {
+            enc.use_buffer_rw(B::reborrow(*v))?;
+        }
+        enc.set_kernel(kernel)?;
+        enc.set_buffer(0, entries_table)?;
+        enc.set_buffer(1, ctrl)?;
+        enc.set_bytes(2, params)?;
+        enc.dispatch_threadgroups((params.total_blocks as usize, 1, 1), (256, 1, 1))
     }
 }

@@ -82,6 +82,7 @@ impl<B: Backend> PrimOps<B> {
             bmm_strided_nax64_tn_f32: lib.kernel("prim_bmm_strided_nax64_tn_f32").ok(),
             im2col_2d_f32: lib.kernel("prim_im2col_2d_f32")?,
             col2im_2d_f32: lib.kernel("prim_col2im_2d_f32")?,
+            bf16_mm: super::matmul_bf16::Bf16MatmulKernels::from_library(lib)?,
             fused: FusedOps::from_library(lib)?,
             affine_scan: super::affine_scan::AffineScanOps::from_library(lib)?,
             ext: super::ext::ExtPrimOps::from_library(lib)?,
@@ -316,6 +317,9 @@ impl<B: Backend> PrimOps<B> {
                 *n,
                 *k,
             ),
+            QueuedPrim::BmmBf16 { .. }
+            | QueuedPrim::BmmNtBiasBf16 { .. }
+            | QueuedPrim::BmmStridedBf16 { .. } => self.encode_bf16_mm_queued(backend, cmd, op),
             QueuedPrim::BmmStrided { a, b, c, params } => {
                 self.encode_bmm_strided_f32(backend, cmd, a.view()?, b.view()?, c.view()?, *params)
             }

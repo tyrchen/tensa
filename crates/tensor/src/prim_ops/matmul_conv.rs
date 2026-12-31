@@ -404,11 +404,11 @@ impl<B: Backend> PrimOps<B> {
             || self.bmm_nt_bias_gelu_f32.is_some()
     }
 
-    /// Returns `true` when this backend provides native BF16 NAX `Linear + Bias` (`BF16 x BF16 ->
-    /// F32`).
+    /// Returns `true` when this backend provides native BF16 `Linear + Bias`.
     #[must_use]
     pub const fn has_bmm_nt_bias_bf16(&self) -> bool {
-        self.bmm_nax_nt_bias_bf16_f32.is_some() || self.bmm_nax32_nt_bias_bf16_f32.is_some()
+        let _ = self;
+        true
     }
 
     /// Returns `true` when this backend provides native BF16 NAX `Linear + Bias + GeLU`.
@@ -416,57 +416,6 @@ impl<B: Backend> PrimOps<B> {
     pub const fn has_bmm_nt_bias_gelu_bf16(&self) -> bool {
         self.bmm_nax_nt_bias_gelu_bf16_f32.is_some()
             || self.bmm_nax32_nt_bias_gelu_bf16_f32.is_some()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn encode_bmm_nt_bias_bf16_f32(
-        &self,
-        cmd: &mut B::Batch,
-        a: B::View<'_>,
-        b: B::View<'_>,
-        bias: B::View<'_>,
-        c: B::View<'_>,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<()> {
-        if m == 0 || n == 0 {
-            return Ok(());
-        }
-        let params = BmmParams {
-            batch: 1,
-            m: to_u32(m, "m")?,
-            n: to_u32(n, "n")?,
-            k: to_u32(k, "k")?,
-            trans_a: 0,
-            trans_b: 1,
-            alpha: 1.0,
-            beta: 0.0,
-        };
-        let grid_64 = m.div_ceil(64).saturating_mul(n.div_ceil(64));
-        let prefer_nax32 = m <= 128 || n <= 128 || grid_64 < 64;
-        if prefer_nax32 && let Some(ref k32) = self.bmm_nax32_nt_bias_bf16_f32 {
-            cmd.set_kernel(k32)?;
-            cmd.set_buffer(0, a)?;
-            cmd.set_buffer(1, b)?;
-            cmd.set_buffer(2, bias)?;
-            cmd.set_buffer(3, c)?;
-            cmd.set_bytes(4, &params)?;
-            cmd.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1))?;
-        } else if let Some(ref k64) = self.bmm_nax_nt_bias_bf16_f32 {
-            cmd.set_kernel(k64)?;
-            cmd.set_buffer(0, a)?;
-            cmd.set_buffer(1, b)?;
-            cmd.set_buffer(2, bias)?;
-            cmd.set_buffer(3, c)?;
-            cmd.set_bytes(4, &params)?;
-            cmd.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(64), 1), (128, 1, 1))?;
-        } else {
-            return Err(crate::error::TensorError::InvalidArg(
-                "prim_bmm_nax_nt_bias_bf16_f32 unavailable on this backend".to_owned(),
-            ));
-        }
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

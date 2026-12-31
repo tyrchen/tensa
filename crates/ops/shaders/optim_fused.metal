@@ -296,3 +296,163 @@ kernel void adamw_q8_guarded_f32(
         v_sqrt_q[idx] = uchar(uint(clamp(round(s_new * inv_vs), 0.0f, 255.0f)));
     }
 }
+
+// ============================================================================
+// Multi-Tensor Fused AdamW Single-Kernel Launch (`multi_tensor_adamw_f32`)
+// Compiles cleanly across Metal 2.4 / 3.1 / 4.0 / 4.1.
+// ============================================================================
+
+static inline float optim_bf16_to_f32(ushort bits) {
+    return as_type<float>(uint(bits) << 16);
+}
+
+static inline ushort optim_f32_to_bf16(float f) {
+    uint u = as_type<uint>(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return ushort((u >> 16) | 0x0040u);
+    }
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return ushort(u >> 16);
+}
+
+struct MultiTensorAdamWEntry {
+    device float* param_ptr;
+    device const void* grad_ptr;
+    device float* m_ptr;
+    device float* v_ptr;
+    device ushort* bf16_param_ptr;
+    uint count;
+    uint block_offset;
+    uint block_count;
+    uint flags;
+    float lr;
+    float weight_decay;
+};
+
+struct MultiTensorAdamWParams {
+    uint num_tensors;
+    uint total_blocks;
+    float beta1;
+    float beta2;
+    float eps;
+    float grad_scale;
+    float bc1_inv;
+    float bc2_inv;
+    uint use_ctrl;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+static inline void optim_adamw_scalar_update_mtl(
+    thread float& pv,
+    float g_raw,
+    thread float& mv,
+    thread float& vv,
+    float clip_coef,
+    float beta1,
+    float one_minus_b1,
+    float beta2,
+    float one_minus_b2,
+    float decay_mul,
+    float step_size,
+    float sqrt_bc2_inv,
+    float eps
+) {
+    float g = g_raw * clip_coef;
+    float mn = fma(beta1, mv, one_minus_b1 * g);
+    float vn = fma(beta2, vv, one_minus_b2 * g * g);
+    mv = mn;
+    vv = vn;
+    pv = pv * decay_mul - step_size * mn / (precise::sqrt(vn) * sqrt_bc2_inv + eps);
+}
+
+kernel void multi_tensor_adamw_f32(
+    device const MultiTensorAdamWEntry* entries [[buffer(0)]],
+    device const uint* ctrl [[buffer(1)]],
+    constant MultiTensorAdamWParams& p [[buffer(2)]],
+    uint bid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    float clip_coef = p.grad_scale;
+    float bc1_inv = p.bc1_inv;
+    float bc2_inv = p.bc2_inv;
+    if (p.use_ctrl != 0u) {
+        if (ctrl[1] != 0u) {
+            return;
+        }
+        clip_coef *= as_type<float>(ctrl[0]);
+        if (p.use_ctrl == 2u) {
+            bc1_inv = as_type<float>(ctrl[2]);
+            bc2_inv = as_type<float>(ctrl[3]);
+        }
+    }
+
+    if (bid >= p.total_blocks || p.num_tensors == 0u) {
+        return;
+    }
+
+    uint lo = 0u;
+    uint hi = p.num_tensors - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi + 1u) >> 1;
+        if (entries[mid].block_offset <= bid) {
+            lo = mid;
+        } else {
+            hi = mid - 1u;
+        }
+    }
+    MultiTensorAdamWEntry e = entries[lo];
+    uint local_block = bid - e.block_offset;
+    uint base = (local_block * 256u + tid) << 2;
+    if (base >= e.count) {
+        return;
+    }
+
+    float one_minus_b1 = 1.0f - p.beta1;
+    float one_minus_b2 = 1.0f - p.beta2;
+    float decay_mul = 1.0f - e.lr * e.weight_decay;
+    float step_size = e.lr * bc1_inv;
+    float sqrt_bc2_inv = precise::sqrt(bc2_inv);
+
+    bool grad_is_bf16 = (e.flags & 1u) != 0u;
+    bool write_bf16 = (e.flags & 2u) != 0u;
+
+    device float* param = e.param_ptr;
+    device float* m = e.m_ptr;
+    device float* v = e.v_ptr;
+    device ushort* bf16_param = e.bf16_param_ptr;
+
+    if (base + 4u <= e.count && !grad_is_bf16 && !write_bf16) {
+        device const float* grad = (device const float*)e.grad_ptr;
+        float4 g4 = (*(device const float4*)(grad + base)) * clip_coef;
+        float4 m4 = fma(p.beta1, *(device float4*)(m + base), one_minus_b1 * g4);
+        float4 v4 = fma(p.beta2, *(device float4*)(v + base), one_minus_b2 * g4 * g4);
+        *(device float4*)(m + base) = m4;
+        *(device float4*)(v + base) = v4;
+        float4 denom = precise::sqrt(v4) * sqrt_bc2_inv + p.eps;
+        float4 p4 = *(device float4*)(param + base);
+        *(device float4*)(param + base) = p4 * decay_mul - step_size * (m4 / denom);
+        return;
+    }
+
+    device const float* grad_f32 = (device const float*)e.grad_ptr;
+    device const ushort* grad_bf16 = (device const ushort*)e.grad_ptr;
+    uint end = min(base + 4u, e.count);
+    for (uint i = base; i < end; ++i) {
+        float g_raw = grad_is_bf16 ? optim_bf16_to_f32(grad_bf16[i]) : grad_f32[i];
+        float pv = param[i];
+        float mv = m[i];
+        float vv = v[i];
+        optim_adamw_scalar_update_mtl(
+            pv, g_raw, mv, vv, clip_coef, p.beta1, one_minus_b1, p.beta2, one_minus_b2,
+            decay_mul, step_size, sqrt_bc2_inv, p.eps
+        );
+        param[i] = pv;
+        m[i] = mv;
+        v[i] = vv;
+        if (write_bf16) {
+            bf16_param[i] = optim_f32_to_bf16(pv);
+        }
+    }
+}

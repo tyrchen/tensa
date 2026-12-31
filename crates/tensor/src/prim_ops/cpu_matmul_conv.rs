@@ -2,9 +2,13 @@
 //! convolution `im2col`/`col2im` primitive kernels (`clade:DES-504`).
 #![forbid(unsafe_code)]
 
+use half::bf16;
 use rayon::prelude::*;
 use tensa_core::PodElement;
-use tensa_cpu::{CpuDispatchArgs, CpuLibraryBuilder, par_install, sgemm_f32, sgemm_strided_f32};
+use tensa_cpu::{
+    CpuDispatchArgs, CpuLibraryBuilder, par_install, sgemm_f32, sgemm_strided_f32,
+    simd::{bf16_to_f32_slice, f32_to_bf16_slice},
+};
 
 use super::{
     cpu_kernels::fast_tanh_f32,
@@ -359,12 +363,228 @@ fn cpu_col2im_2d_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
     Ok(())
 }
 
+fn cpu_bmm_bf16_impl(args: &CpuDispatchArgs<'_>, out_bf16: bool) -> tensa_core::Result<()> {
+    let p: BmmParams = args.bytes_as(3)?;
+    let batch = p.batch as usize;
+    let m = p.m as usize;
+    let n = p.n as usize;
+    let k = p.k as usize;
+    let trans_a = p.trans_a != 0;
+    let trans_b = p.trans_b != 0;
+    let a_stride = m * k;
+    let b_stride = k * n;
+    let c_stride = m * n;
+    let a_bf16 = args.buffer_slice::<bf16>(0, batch * a_stride)?;
+    let b_bf16 = args.buffer_slice::<bf16>(1, batch * b_stride)?;
+    let mut a = vec![0.0_f32; batch * a_stride];
+    let mut b = vec![0.0_f32; batch * b_stride];
+    bf16_to_f32_slice(a_bf16, &mut a);
+    bf16_to_f32_slice(b_bf16, &mut b);
+
+    if out_bf16 {
+        let c_bf16 = args.buffer_mut_slice::<bf16>(2, batch * c_stride)?;
+        let mut c = vec![0.0_f32; batch * c_stride];
+        if p.beta != 0.0 {
+            bf16_to_f32_slice(c_bf16, &mut c);
+        }
+        for bi in 0..batch {
+            sgemm_f32(
+                trans_a,
+                trans_b,
+                m,
+                n,
+                k,
+                p.alpha,
+                &a[bi * a_stride..(bi + 1) * a_stride],
+                &b[bi * b_stride..(bi + 1) * b_stride],
+                p.beta,
+                &mut c[bi * c_stride..(bi + 1) * c_stride],
+            );
+        }
+        f32_to_bf16_slice(&c, c_bf16);
+    } else {
+        let c = args.buffer_mut_slice::<f32>(2, batch * c_stride)?;
+        for bi in 0..batch {
+            sgemm_f32(
+                trans_a,
+                trans_b,
+                m,
+                n,
+                k,
+                p.alpha,
+                &a[bi * a_stride..(bi + 1) * a_stride],
+                &b[bi * b_stride..(bi + 1) * b_stride],
+                p.beta,
+                &mut c[bi * c_stride..(bi + 1) * c_stride],
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cpu_bmm_bf16(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    cpu_bmm_bf16_impl(args, true)
+}
+
+fn cpu_bmm_bf16_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    cpu_bmm_bf16_impl(args, false)
+}
+
+fn cpu_bmm_nt_bias_bf16_impl(args: &CpuDispatchArgs<'_>, out_bf16: bool) -> tensa_core::Result<()> {
+    let p: BmmParams = args.bytes_as(4)?;
+    let (m, n, k) = (p.m as usize, p.n as usize, p.k as usize);
+    let a_bf16 = args.buffer_slice::<bf16>(0, m * k)?;
+    let b_bf16 = args.buffer_slice::<bf16>(1, n * k)?;
+    let mut a = vec![0.0_f32; m * k];
+    let mut b = vec![0.0_f32; n * k];
+    bf16_to_f32_slice(a_bf16, &mut a);
+    bf16_to_f32_slice(b_bf16, &mut b);
+    if out_bf16 {
+        let bias_bf16 = args.buffer_slice::<bf16>(2, n)?;
+        let mut bias = vec![0.0_f32; n];
+        bf16_to_f32_slice(bias_bf16, &mut bias);
+        let c_bf16 = args.buffer_mut_slice::<bf16>(3, m * n)?;
+        let mut c = vec![0.0_f32; m * n];
+        sgemm_f32(false, true, m, n, k, p.alpha, &a, &b, 0.0, &mut c);
+        for row in c.chunks_mut(n) {
+            for (o, &bv) in row.iter_mut().zip(&bias) {
+                *o += bv;
+            }
+        }
+        f32_to_bf16_slice(&c, c_bf16);
+    } else {
+        let bias = args.buffer_slice::<f32>(2, n)?;
+        let c = args.buffer_mut_slice::<f32>(3, m * n)?;
+        sgemm_f32(false, true, m, n, k, p.alpha, &a, &b, 0.0, c);
+        for row in c.chunks_mut(n) {
+            for (o, &bv) in row.iter_mut().zip(bias) {
+                *o += bv;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cpu_bmm_nt_bias_bf16(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    cpu_bmm_nt_bias_bf16_impl(args, true)
+}
+
+fn cpu_bmm_nt_bias_bf16_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    cpu_bmm_nt_bias_bf16_impl(args, false)
+}
+
+fn cpu_bmm_strided_bf16_impl(args: &CpuDispatchArgs<'_>, out_bf16: bool) -> tensa_core::Result<()> {
+    let p: StridedBmmParams = args.bytes_as(3)?;
+    let (batch, heads, m, n, k) = (
+        p.batch as usize,
+        p.heads as usize,
+        p.m as usize,
+        p.n as usize,
+        p.k as usize,
+    );
+    let trans_a = p.trans_a != 0;
+    let trans_b = p.trans_b != 0;
+    let (a_bs, a_hs, a_rs) = (
+        p.a_batch_stride as usize,
+        p.a_head_stride as usize,
+        p.a_row_stride as usize,
+    );
+    let (b_bs, b_hs, b_rs) = (
+        p.b_batch_stride as usize,
+        p.b_head_stride as usize,
+        p.b_row_stride as usize,
+    );
+    let (c_bs, c_hs, c_rs) = (
+        p.c_batch_stride as usize,
+        p.c_head_stride as usize,
+        p.c_row_stride as usize,
+    );
+    let a_bf16 = full_slice::<bf16>(args, 0)?;
+    let b_bf16 = full_slice::<bf16>(args, 1)?;
+    let mut a = vec![0.0_f32; a_bf16.len()];
+    let mut b = vec![0.0_f32; b_bf16.len()];
+    bf16_to_f32_slice(a_bf16, &mut a);
+    bf16_to_f32_slice(b_bf16, &mut b);
+
+    if out_bf16 {
+        let c_len = args.buffer_bytes(2)?.len() / std::mem::size_of::<bf16>();
+        let c_bf16 = args.buffer_mut_slice::<bf16>(2, c_len)?;
+        let mut c = vec![0.0_f32; c_len];
+        if p.beta != 0.0 {
+            bf16_to_f32_slice(c_bf16, &mut c);
+        }
+        for bi in 0..batch {
+            for hi in 0..heads {
+                let a_off = bi * a_bs + hi * a_hs;
+                let b_off = bi * b_bs + hi * b_hs;
+                let c_off = bi * c_bs + hi * c_hs;
+                sgemm_strided_f32(
+                    trans_a,
+                    trans_b,
+                    m,
+                    n,
+                    k,
+                    p.alpha,
+                    &a[a_off..],
+                    a_rs,
+                    &b[b_off..],
+                    b_rs,
+                    p.beta,
+                    &mut c[c_off..],
+                    c_rs,
+                );
+            }
+        }
+        f32_to_bf16_slice(&c, c_bf16);
+    } else {
+        let c_len = args.buffer_bytes(2)?.len() / std::mem::size_of::<f32>();
+        let c = args.buffer_mut_slice::<f32>(2, c_len)?;
+        for bi in 0..batch {
+            for hi in 0..heads {
+                let a_off = bi * a_bs + hi * a_hs;
+                let b_off = bi * b_bs + hi * b_hs;
+                let c_off = bi * c_bs + hi * c_hs;
+                sgemm_strided_f32(
+                    trans_a,
+                    trans_b,
+                    m,
+                    n,
+                    k,
+                    p.alpha,
+                    &a[a_off..],
+                    a_rs,
+                    &b[b_off..],
+                    b_rs,
+                    p.beta,
+                    &mut c[c_off..],
+                    c_rs,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cpu_bmm_strided_bf16(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    cpu_bmm_strided_bf16_impl(args, true)
+}
+
+fn cpu_bmm_strided_bf16_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    cpu_bmm_strided_bf16_impl(args, false)
+}
+
 /// Registers CPU matmul/conv primitive kernels onto the `tensa-tensor` [`CpuLibraryBuilder`].
 pub(super) fn register_cpu_matmul_conv_kernels(b: &mut CpuLibraryBuilder) {
     b.register("prim_bmm_f32", cpu_bmm_f32)
         .register("prim_bmm_nt_bias_f32", cpu_bmm_nt_bias_f32)
         .register("prim_bmm_nt_bias_gelu_f32", cpu_bmm_nt_bias_gelu_f32)
         .register("prim_bmm_strided_f32", cpu_bmm_strided_f32)
+        .register("prim_bmm_bf16", cpu_bmm_bf16)
+        .register("prim_bmm_bf16_f32", cpu_bmm_bf16_f32)
+        .register("prim_bmm_nt_bias_bf16", cpu_bmm_nt_bias_bf16)
+        .register("prim_bmm_nt_bias_bf16_f32", cpu_bmm_nt_bias_bf16_f32)
+        .register("prim_bmm_strided_bf16", cpu_bmm_strided_bf16)
+        .register("prim_bmm_strided_bf16_f32", cpu_bmm_strided_bf16_f32)
         .register("prim_im2col_2d_f32", cpu_im2col_2d_f32)
         .register("prim_col2im_2d_f32", cpu_col2im_2d_f32);
 }

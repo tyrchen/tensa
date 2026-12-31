@@ -165,6 +165,8 @@ pub use nvfp::{
 };
 pub use nvfp_moe_grouped::{NVFP_MOE_GROUPED_MAX_EXPERTS, NVFP_MOE_TILE_BYTES};
 pub use optim_fused::{
+    MULTI_TENSOR_ADAMW_BLOCK_ELEMS, MULTI_TENSOR_ADAMW_FLAG_BF16_GRAD,
+    MULTI_TENSOR_ADAMW_FLAG_WRITE_BF16_PARAM, MultiTensorAdamWEntry, MultiTensorAdamWParams,
     OPTIM_Q8_BLOCK_SIZE, OptimAdamWGuardedParams, OptimGuardParams, OptimNormParams,
     OptimScaleParams, OptimStepParams, SharedOptimFusedOps,
 };

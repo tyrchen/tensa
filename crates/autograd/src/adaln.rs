@@ -184,6 +184,21 @@ pub fn sdpa_bshd<B: PrimBackend>(
         && ops.has_sdpa_bshd_tc(d)
         && s_q.saturating_mul(s_kv) >= 16_384;
     let use_fused_tc_or_nax = use_fused_nax || gqa_tc_ok;
+    let sc = scale.unwrap_or_else(|| 1.0 / (d as f32).sqrt());
+    // Native BF16 zero-transpose `[B, S, H, D]` paths (FlashAttention-2 TC/NAX or strided BF16
+    // Tensor Core BMM) without upcasting Q/K/V to F32.
+    if attn_bias.is_none()
+        && q.dtype() == DType::BF16
+        && k.dtype() == DType::BF16
+        && v.dtype() == DType::BF16
+    {
+        if use_fused_tc_or_nax && ops.has_sdpa_bshd_nax_bf16(d) {
+            return crate::sdpa_bf16::sdpa_bshd_bf16_flash(q, k, v, is_causal, sc);
+        }
+        if h_q == h_kv && s_q.saturating_mul(s_kv) <= 1_048_576 {
+            return crate::sdpa_bf16::sdpa_bshd_bf16_strided(q, k, v, is_causal, sc);
+        }
+    }
     if attn_bias.is_some()
         || (h_q != h_kv && !gqa_tc_ok)
         || (!has_fused_cpu && !use_fused_tc_or_nax && s_q.saturating_mul(s_kv) > 1_048_576)
@@ -197,7 +212,6 @@ pub fn sdpa_bshd<B: PrimBackend>(
         return crate::sdpa_general(&qt, &kt, &vt, attn_bias, is_causal, scale)?.transpose(1, 2);
     }
 
-    let sc = scale.unwrap_or_else(|| 1.0 / (d as f32).sqrt());
     let q_c = q.data().contiguous()?;
     let k_c = k.data().contiguous()?;
     let v_c = v.data().contiguous()?;

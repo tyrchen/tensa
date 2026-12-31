@@ -69,7 +69,7 @@ impl<B: Backend> QueuedPrim<B> {
                 on_read(id(dst));
                 on_write(id(dst));
             }
-            Self::Bmm { a, b, c, beta, .. } => {
+            Self::Bmm { a, b, c, beta, .. } | Self::BmmBf16 { a, b, c, beta, .. } => {
                 on_read(id(a));
                 on_read(id(b));
                 if *beta != 0.0 {
@@ -105,7 +105,10 @@ impl<B: Backend> QueuedPrim<B> {
                 on_write(id(pre));
                 on_write(id(act));
             }
-            Self::BmmStrided { a, b, c, params } => {
+            Self::BmmStrided { a, b, c, params }
+            | Self::BmmStridedBf16 {
+                a, b, c, params, ..
+            } => {
                 on_read(id(a));
                 on_read(id(b));
                 if params.beta != 0.0 {
@@ -455,9 +458,10 @@ impl<B: Backend> QueuedPrim<B> {
             | Self::ScatterAdd {
                 src, indices, dst, ..
             } => hit(src) + hit(indices) + hit(dst),
-            Self::Bmm { a, b, c, .. } | Self::BmmStrided { a, b, c, .. } => {
-                hit(a) + hit(b) + hit(c)
-            }
+            Self::Bmm { a, b, c, .. }
+            | Self::BmmBf16 { a, b, c, .. }
+            | Self::BmmStrided { a, b, c, .. }
+            | Self::BmmStridedBf16 { a, b, c, .. } => hit(a) + hit(b) + hit(c),
             Self::BmmNtBias { a, b, bias, c, .. } | Self::BmmNtBiasBf16 { a, b, bias, c, .. } => {
                 hit(a) + hit(b) + hit(bias) + hit(c)
             }

@@ -47,6 +47,16 @@ impl<B: PrimBackend> Tensor<B> {
                 rhs.dims()
             )));
         }
+        // Native BF16 Tensor Core GEMM / batched strided BMM path (zero BF16->F32->BF16 upcast).
+        if self.dtype == DType::BF16 && rhs.dtype == DType::BF16 {
+            return self.matmul_transposed_scaled_bf16_inner(
+                rhs,
+                trans_a,
+                trans_b,
+                alpha,
+                DType::BF16,
+            );
+        }
         let a_r = self.rank();
         let b_r = rhs.rank();
         let (m, ka) = if trans_a {
@@ -232,34 +242,10 @@ impl<B: PrimBackend> Tensor<B> {
             )));
         }
         let orig_dtype = self.dtype;
-        // Native BF16 hardware fast path (Metal 4 NAX BF16 Tensor Core GEMM with FP32 accumulation)
-        if weight.dtype == DType::BF16 && self.device.prim_ops().has_bmm_nt_bias_bf16() {
-            let a_bf16 = if self.dtype == DType::BF16 {
-                self.contiguous()?
-            } else {
-                self.to_dtype(DType::BF16)?.contiguous()?
-            };
-            let b_bf16 = weight.contiguous()?;
-            let bias_c = if bias.dtype == DType::F32 {
-                bias.contiguous()?
-            } else {
-                bias.to_dtype(DType::F32)?.contiguous()?
-            };
-            let c = Self::alloc_uninit(&self.device, [m, n], DType::F32)?;
-            self.device.enqueue(QueuedPrim::BmmNtBiasBf16 {
-                a: Arc::clone(&a_bf16.storage),
-                b: Arc::clone(&b_bf16.storage),
-                bias: Arc::clone(&bias_c.storage),
-                c: Arc::clone(&c.storage),
-                m,
-                n,
-                k,
-            })?;
-            return if orig_dtype == DType::F32 {
-                Ok(c)
-            } else {
-                c.to_dtype(orig_dtype)
-            };
+        // Native BF16 hardware fast path (CUDA cuBLASLt BF16 + fused bias epilogue, Metal 4 NAX
+        // BF16 Tensor Core GEMM, or portable BF16 tiled GEMM with FP32 accumulation).
+        if weight.dtype == DType::BF16 {
+            return self.linear_nt_bias_bf16_inner(weight, bias, m, n, k);
         }
         let a_c = if self.dtype == DType::F32 {
             self.contiguous()?
@@ -324,12 +310,21 @@ impl<B: PrimBackend> Tensor<B> {
         } else {
             (rhs.dims()[0], rhs.dims()[1])
         };
-        if ka != kb || out.dims() != [m, n] || out.dtype != DType::F32 {
+        if ka != kb || out.dims() != [m, n] || !matches!(out.dtype, DType::F32 | DType::BF16) {
             return Err(TensorError::Shape(format!(
                 "matmul_add_inplace dim/dtype mismatch: [{m},{ka}] @ [{kb},{n}] -> {:?} ({:?})",
                 out.dims(),
                 out.dtype
             )));
+        }
+        if self.dtype == DType::BF16 && rhs.dtype == DType::BF16 {
+            return self.matmul_add_inplace_bf16_inner(rhs, out, m, n, ka, trans_a, trans_b);
+        }
+        if out.dtype != DType::F32 {
+            return Err(TensorError::DType {
+                expected: "F32 output (or BF16 inputs with BF16/F32 output)",
+                got: out.dtype,
+            });
         }
         let a_c = if self.dtype == DType::F32 {
             self.contiguous()?
@@ -450,8 +445,34 @@ impl<B: PrimBackend> Tensor<B> {
         c_strides_bhr: (usize, usize, usize),
         alpha: f32,
     ) -> Result<Self> {
-        let a_c = self.contiguous()?;
-        let b_c = rhs.contiguous()?;
+        if self.dtype == DType::BF16 && rhs.dtype == DType::BF16 {
+            return self.bmm_strided_bf16_inner(
+                rhs,
+                out_dims,
+                DType::BF16,
+                batch,
+                heads,
+                m,
+                n,
+                k,
+                trans_a,
+                trans_b,
+                a_strides_bhr,
+                b_strides_bhr,
+                c_strides_bhr,
+                alpha,
+            );
+        }
+        let a_c = if self.dtype == DType::F32 {
+            self.contiguous()?
+        } else {
+            self.to_dtype(DType::F32)?.contiguous()?
+        };
+        let b_c = if rhs.dtype == DType::F32 {
+            rhs.contiguous()?
+        } else {
+            rhs.to_dtype(DType::F32)?.contiguous()?
+        };
         let c = Self::alloc_uninit(&self.device, out_dims, DType::F32)?;
         let params = StridedBmmParams {
             batch: to_u32(batch, "batch")?,
