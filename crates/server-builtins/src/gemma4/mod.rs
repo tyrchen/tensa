@@ -8,28 +8,21 @@
 #![forbid(unsafe_code)]
 
 mod actor;
-mod actor_helpers;
+pub mod anthropic;
 pub mod protocol;
 
 use std::{
     any::Any,
     fmt,
-    future::Future,
+    ops::Deref,
     path::PathBuf,
-    pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize},
     },
     time::Duration,
 };
 
-use axum::{
-    Json,
-    http::{HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
-};
-use serde_json::json;
 use tensa_core::Backend;
 use tensa_gemma4::{
     BaseQuantMode, ChatMessage, Error as Gemma4Error, Gemma4ChatModel, GenerationOptions,
@@ -40,8 +33,12 @@ use tensa_runtime::{
     AcquireOptions, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, ModelManager,
     Result as RuntimeResult, RuntimeError,
 };
-use tensa_server::{ShutdownSignal, chat_metrics::ChatCounters};
+use tensa_server::ShutdownSignal;
 use tokio::sync::mpsc;
+
+use crate::chat_runtime::{
+    ChatApiError, ChatBoxFuture, ChatEngineBackend, ChatMetricsCounters, QueueGuard,
+};
 
 /// Default maximum HTTP request body size for Gemma 4 multimodal requests (64 MiB).
 pub const DEFAULT_GEMMA4_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -54,120 +51,10 @@ const STREAM_CHANNEL_CAP: usize = 64;
 const MAX_QUEUED_REQUESTS: usize = 64;
 
 /// Boxed `Send` future returned by object-safe [`Gemma4Executor`] methods.
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type BoxFuture<'a, T> = ChatBoxFuture<'a, T>;
 
 /// Structured API error matching OpenAI and Anthropic JSON error envelopes.
-#[derive(Debug)]
-pub struct Gemma4ApiError {
-    /// HTTP status code.
-    pub status: StatusCode,
-    /// Machine-readable error category.
-    pub kind: &'static str,
-    /// Human-readable diagnostic message.
-    pub message: String,
-    /// Optional `Retry-After` delay in seconds.
-    pub retry_after_secs: Option<u64>,
-}
-
-impl Gemma4ApiError {
-    /// `400 Bad Request`.
-    #[must_use]
-    pub fn bad_request(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            kind: "invalid_request_error",
-            message: msg.into(),
-            retry_after_secs: None,
-        }
-    }
-
-    /// `404 Not Found`.
-    #[must_use]
-    pub fn not_found(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            kind: "not_found_error",
-            message: msg.into(),
-            retry_after_secs: None,
-        }
-    }
-
-    /// `422 Unprocessable Entity`.
-    #[must_use]
-    pub fn unprocessable_entity(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::UNPROCESSABLE_ENTITY,
-            kind: "length_limit_exceeded",
-            message: msg.into(),
-            retry_after_secs: None,
-        }
-    }
-
-    /// `429 Too Many Requests`.
-    #[must_use]
-    pub fn overloaded(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            kind: "overloaded_error",
-            message: msg.into(),
-            retry_after_secs: Some(1),
-        }
-    }
-
-    /// `503 Service Unavailable`.
-    #[must_use]
-    pub fn service_unavailable(msg: impl Into<String>, retry_after_secs: u64) -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            kind: "service_unavailable_error",
-            message: msg.into(),
-            retry_after_secs: Some(retry_after_secs.max(1)),
-        }
-    }
-
-    /// `500 Internal Server Error`.
-    #[must_use]
-    pub fn internal(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            kind: "internal_error",
-            message: msg.into(),
-            retry_after_secs: None,
-        }
-    }
-}
-
-impl IntoResponse for Gemma4ApiError {
-    fn into_response(self) -> Response {
-        let body = json!({
-            "type": "error",
-            "error": {
-                "type": self.kind,
-                "message": self.message,
-                "code": self.kind,
-            }
-        });
-        let mut resp = (self.status, Json(body)).into_response();
-        if let Some(secs) = self.retry_after_secs
-            && let Ok(val) = HeaderValue::from_str(&secs.to_string())
-        {
-            resp.headers_mut().insert(header::RETRY_AFTER, val);
-        }
-        resp
-    }
-}
-
-fn map_runtime_err(err: RuntimeError) -> Gemma4ApiError {
-    match err {
-        RuntimeError::ModelNotFound(_) => Gemma4ApiError::not_found(err.to_string()),
-        RuntimeError::MemoryBudgetExceeded { retry_after_s, .. } => {
-            Gemma4ApiError::service_unavailable(err.to_string(), retry_after_s)
-        }
-        RuntimeError::ModelBusy { .. } => Gemma4ApiError::overloaded(err.to_string()),
-        RuntimeError::InvalidArgument(_) => Gemma4ApiError::bad_request(err.to_string()),
-        _ => Gemma4ApiError::internal(err.to_string()),
-    }
-}
+pub type Gemma4ApiError = ChatApiError;
 
 fn map_gemma_err(err: Gemma4Error) -> Gemma4ApiError {
     match err {
@@ -217,12 +104,15 @@ impl Gemma4Config {
 /// Lock-free Prometheus telemetry registry for Gemma 4 chat and multimodal inference.
 #[derive(Debug, Default)]
 pub struct Gemma4Metrics {
-    pub(crate) counters: Arc<ChatCounters>,
-    last_active_gpu_bytes: AtomicU64,
-    prefix_cache_hits: AtomicU64,
-    prefix_cache_hit_tokens: AtomicU64,
-    speculative_draft_tokens: AtomicU64,
-    speculative_accepted_tokens: AtomicU64,
+    inner: ChatMetricsCounters,
+}
+
+impl Deref for Gemma4Metrics {
+    type Target = ChatMetricsCounters;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 impl Gemma4Metrics {
@@ -232,29 +122,9 @@ impl Gemma4Metrics {
         Self::default()
     }
 
-    /// Increments active in-flight HTTP requests.
-    pub fn inc_in_flight(&self) {
-        self.counters.inc_in_flight();
-    }
-
-    /// Decrements active in-flight HTTP requests.
-    pub fn dec_in_flight(&self) {
-        self.counters.dec_in_flight();
-    }
-
-    /// Records a failed inference request.
-    pub fn record_failure(&self) {
-        self.counters.record_failure();
-    }
-
-    /// Records a cancelled inference request.
-    pub fn record_cancelled(&self) {
-        self.counters.record_cancelled();
-    }
-
     /// Records telemetry from a completed generation run.
     pub fn record_generation(&self, res: &GenerationResult) {
-        self.counters.record_generation(
+        self.inner.record_generation(
             res.prompt_tokens,
             res.cached_prefix_tokens,
             res.generated_tokens,
@@ -264,86 +134,10 @@ impl Gemma4Metrics {
         );
     }
 
-    /// Records a prefix cache hit skipping `hit_tokens` prefill tokens.
-    pub fn record_prefix_cache_hit(&self, hit_tokens: usize) {
-        if hit_tokens > 0 {
-            self.prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
-            self.prefix_cache_hit_tokens
-                .fetch_add(hit_tokens as u64, Ordering::Relaxed);
-        }
-    }
-
-    /// Records speculative verification draft/accept counts.
-    pub fn record_speculative(&self, drafted: usize, accepted: usize) {
-        self.speculative_draft_tokens
-            .fetch_add(drafted as u64, Ordering::Relaxed);
-        self.speculative_accepted_tokens
-            .fetch_add(accepted.min(drafted) as u64, Ordering::Relaxed);
-    }
-
-    /// Cumulative prefix cache hits recorded across pool + snapshot cache.
-    #[must_use]
-    pub fn prefix_cache_hits(&self) -> u64 {
-        self.prefix_cache_hits
-            .load(Ordering::Relaxed)
-            .max(self.counters.snapshot().prefix_cache_hits_total)
-    }
-
-    /// Cumulative prompt tokens skipped via prefix cache hits.
-    #[must_use]
-    pub fn prefix_cache_hit_tokens(&self) -> u64 {
-        self.prefix_cache_hit_tokens
-            .load(Ordering::Relaxed)
-            .max(self.counters.snapshot().cached_prefix_tokens_total)
-    }
-
-    /// Cumulative speculative draft tokens proposed.
-    #[must_use]
-    pub fn speculative_draft_tokens(&self) -> u64 {
-        self.speculative_draft_tokens.load(Ordering::Relaxed)
-    }
-
-    /// Cumulative speculative draft tokens accepted.
-    #[must_use]
-    pub fn speculative_accepted_tokens(&self) -> u64 {
-        self.speculative_accepted_tokens.load(Ordering::Relaxed)
-    }
-
-    /// Updates the latest resident GPU memory footprint gauge.
-    pub fn set_active_gpu_bytes(&self, bytes: u64) {
-        self.last_active_gpu_bytes.store(bytes, Ordering::Relaxed);
-    }
-
     /// Renders all Gemma 4 metrics in Prometheus exposition text format (`0.0.4`).
     #[must_use]
     pub fn render_prometheus(&self) -> String {
-        tensa_server::chat_metrics::single("gemma4", self.samples())
-    }
-
-    pub(crate) fn samples(&self) -> tensa_server::chat_metrics::Samples {
-        use tensa_server::chat_metrics::Sample::*;
-        let mut samples = self.counters.samples();
-        samples.push((
-            "active_gpu_bytes",
-            Observation(
-                self.last_active_gpu_bytes
-                    .load(Ordering::Relaxed)
-                    .to_string(),
-            ),
-        ));
-        samples.push((
-            "prefix_cache_hit_tokens_total",
-            Counter(self.prefix_cache_hit_tokens()),
-        ));
-        samples.push((
-            "speculative_draft_tokens_total",
-            Counter(self.speculative_draft_tokens()),
-        ));
-        samples.push((
-            "speculative_accepted_tokens_total",
-            Counter(self.speculative_accepted_tokens()),
-        ));
-        samples
+        self.inner.render_prometheus("gemma4")
     }
 }
 
@@ -583,15 +377,6 @@ pub trait Gemma4Executor: fmt::Debug + Send + Sync {
     ) -> BoxFuture<'_, Result<mpsc::Receiver<Gemma4StreamEvent>, Gemma4ApiError>>;
 }
 
-/// RAII guard decrementing queued-request counter on drop (including early cancellation).
-pub(super) struct QueueSlotGuard(Arc<AtomicUsize>);
-
-impl Drop for QueueSlotGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// Production [`Gemma4Executor`] backed by [`ModelManager`] on-demand loading and a continuous-
 /// batching GPU actor (`1 <= B <= 16`).
 #[derive(Debug, Clone)]
@@ -618,15 +403,12 @@ impl OnDemandGemma4Executor {
         }
     }
 
-    fn try_enter_queue(&self) -> Result<QueueSlotGuard, Gemma4ApiError> {
-        let prev = self.queued.fetch_add(1, Ordering::AcqRel);
-        let guard = QueueSlotGuard(Arc::clone(&self.queued));
-        if prev >= MAX_QUEUED_REQUESTS {
-            return Err(Gemma4ApiError::overloaded(
-                "Gemma 4 inference queue is full; retry shortly",
-            ));
-        }
-        Ok(guard)
+    fn try_enter_queue(&self) -> Result<QueueGuard, Gemma4ApiError> {
+        QueueGuard::try_acquire(
+            &self.queued,
+            MAX_QUEUED_REQUESTS,
+            "Gemma 4 inference queue is full; retry shortly",
+        )
     }
 
     async fn acquire_model(
@@ -651,7 +433,7 @@ impl OnDemandGemma4Executor {
                 },
             )
             .await
-            .map_err(map_runtime_err)?;
+            .map_err(ChatApiError::from_runtime_error)?;
         let loaded = lease.downcast_ref::<LoadedGemma4Model>().ok_or_else(|| {
             Gemma4ApiError::internal(format!(
                 "loaded model `{model_id}` is not a Gemma 4 chat engine"
@@ -790,8 +572,7 @@ impl Gemma4Executor for OnDemandGemma4Executor {
     }
 }
 
-/// Shared state attached to [`tensa_server::TensaServerState::gemma_chat`] when Gemma 4 serving is
-/// enabled.
+/// Shared state attached to [`tensa_server::TensaServerState`] when Gemma 4 serving is enabled.
 #[derive(Debug, Clone)]
 pub struct Gemma4AppState {
     /// Execution backend (on-demand [`ModelManager`] or custom test executor).
@@ -802,6 +583,28 @@ pub struct Gemma4AppState {
     pub max_body_bytes: usize,
     /// Server shutdown signal so active SSE streams terminate promptly on `SIGINT`/`SIGTERM`.
     pub shutdown: ShutdownSignal,
+}
+
+impl ChatEngineBackend for Gemma4AppState {
+    fn family(&self) -> &'static str {
+        "gemma4"
+    }
+
+    fn default_model_id(&self) -> &str {
+        self.executor.default_model_id()
+    }
+
+    fn matches_model(&self, requested: &str) -> bool {
+        self.executor.matches_model(requested)
+    }
+
+    fn metrics(&self) -> &ChatMetricsCounters {
+        &self.metrics
+    }
+
+    fn shutdown_signal(&self) -> &ShutdownSignal {
+        &self.shutdown
+    }
 }
 
 impl Gemma4AppState {
@@ -863,26 +666,6 @@ impl Gemma4AppState {
                 "unknown Gemma 4 model `{id}`"
             ))),
         }
-    }
-}
-
-/// RAII request guard cancelling generation and decrementing in-flight metrics on drop.
-pub(crate) struct Gemma4RequestGuard {
-    cancel: Arc<AtomicBool>,
-    metrics: Arc<Gemma4Metrics>,
-}
-
-impl Gemma4RequestGuard {
-    pub(crate) fn new(cancel: Arc<AtomicBool>, metrics: Arc<Gemma4Metrics>) -> Self {
-        metrics.inc_in_flight();
-        Self { cancel, metrics }
-    }
-}
-
-impl Drop for Gemma4RequestGuard {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
-        self.metrics.dec_in_flight();
     }
 }
 

@@ -17,27 +17,22 @@
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    convert::Infallible,
     path::{Component, Path as FsPath, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::Instant,
 };
 
 use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode,
-    response::{
-        IntoResponse, Response,
-        sse::{Event, KeepAlive, Sse},
-    },
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
-use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use tensa_lm_train::{
     AdapterInfo, BaseQuantMode, BatchRequest, CartridgeInfo, CausalLmInferenceEngine,
@@ -47,7 +42,17 @@ use tensa_lm_train::{
 };
 use tensa_server::{TensaServerState, routes::api_error};
 use tokio::sync::{mpsc, oneshot, watch};
-use uuid::Uuid;
+
+use crate::chat_runtime::{
+    ChatCompletionOutput, ChatFinishReason, ChatStreamDelta, ChatStreamEvent, ChatUsage,
+    new_wire_id,
+    openai::{
+        ChatSseConfig, ChatSseUsageMode, OpenAiStreamOptions, build_chat_completion_json,
+        build_chat_completion_sse, json_ok, validate_max_tokens, validate_message_count,
+        validate_prompt_bytes, validate_sampling_bounds,
+    },
+    unix_timestamp,
+};
 
 const ACTOR_QUEUE_CAP: usize = 32;
 const MAX_MESSAGES: usize = 128;
@@ -929,13 +934,6 @@ struct OpenAiMessage {
     content: String,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LmStreamOptions {
-    #[serde(default)]
-    include_usage: bool,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LmChatRequest {
@@ -955,7 +953,7 @@ pub(crate) struct LmChatRequest {
     #[serde(default)]
     stream: bool,
     #[serde(default)]
-    stream_options: Option<LmStreamOptions>,
+    stream_options: Option<OpenAiStreamOptions>,
     #[serde(default)]
     adapter: Option<String>,
     #[serde(default)]
@@ -1034,26 +1032,35 @@ fn require_service(state: &TensaServerState) -> Result<Arc<CausalLmService>, Res
     })
 }
 
+async fn ask_actor<T>(
+    svc: &CausalLmService,
+    build: impl FnOnce(oneshot::Sender<T>) -> ActorCmd,
+) -> Result<T, Response> {
+    let (tx, rx) = oneshot::channel();
+    if svc.tx.send(build(tx)).await.is_err() {
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "actor_stopped",
+            "Causal LM worker exited",
+        ));
+    }
+    rx.await.map_err(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "actor_stopped",
+            "Causal LM worker dropped reply",
+        )
+    })
+}
+
 async fn get_lm_models(State(state): State<TensaServerState>) -> Response {
     let svc = match require_service(&state) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    let (tx, rx) = oneshot::channel();
-    if svc.tx.send(ActorCmd::Status { reply: tx }).await.is_err() {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "actor_stopped",
-            "Causal LM worker exited",
-        );
-    }
-    match rx.await {
+    match ask_actor(&svc, |reply| ActorCmd::Status { reply }).await {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
-        Err(_) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "actor_stopped",
-            "Causal LM worker dropped status reply",
-        ),
+        Err(resp) => resp,
     }
 }
 
@@ -1062,25 +1069,13 @@ async fn list_adapters(State(state): State<TensaServerState>) -> Response {
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    let (tx, rx) = oneshot::channel();
-    if svc.tx.send(ActorCmd::Status { reply: tx }).await.is_err() {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "actor_stopped",
-            "Causal LM worker exited",
-        );
-    }
-    match rx.await {
+    match ask_actor(&svc, |reply| ActorCmd::Status { reply }).await {
         Ok(status) => (
             StatusCode::OK,
             Json(serde_json::json!({ "adapters": status.adapters })),
         )
             .into_response(),
-        Err(_) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "actor_stopped",
-            "Causal LM worker dropped reply",
-        ),
+        Err(resp) => resp,
     }
 }
 
@@ -1099,31 +1094,16 @@ async fn register_adapter(
         Ok(d) => d,
         Err((code, msg)) => return api_error(code, "invalid_path", msg),
     };
-    let (tx, rx) = oneshot::channel();
-    if svc
-        .tx
-        .send(ActorCmd::RegisterAdapter {
-            name: req.name,
-            dir,
-            reply: tx,
-        })
-        .await
-        .is_err()
+    match ask_actor(&svc, |reply| ActorCmd::RegisterAdapter {
+        name: req.name,
+        dir,
+        reply,
+    })
+    .await
     {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "actor_stopped",
-            "Causal LM worker exited",
-        );
-    }
-    match rx.await {
         Ok(Ok(info)) => (StatusCode::CREATED, Json(info)).into_response(),
         Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, "adapter_load_failed", e),
-        Err(_) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "actor_stopped",
-            "Causal LM worker dropped reply",
-        ),
+        Err(resp) => resp,
     }
 }
 
@@ -1138,23 +1118,12 @@ async fn remove_adapter(
     if let Err(e) = validate_registry_name(&name) {
         return api_error(StatusCode::BAD_REQUEST, "invalid_name", e.to_string());
     }
-    let (tx, rx) = oneshot::channel();
-    if svc
-        .tx
-        .send(ActorCmd::RemoveAdapter {
-            name: name.clone(),
-            reply: tx,
-        })
-        .await
-        .is_err()
+    match ask_actor(&svc, |reply| ActorCmd::RemoveAdapter {
+        name: name.clone(),
+        reply,
+    })
+    .await
     {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "actor_stopped",
-            "Causal LM worker exited",
-        );
-    }
-    match rx.await {
         Ok(true) => (
             StatusCode::OK,
             Json(serde_json::json!({ "deleted": true, "name": name })),
@@ -1165,11 +1134,7 @@ async fn remove_adapter(
             "adapter_not_found",
             format!("adapter `{name}` is not registered"),
         ),
-        Err(_) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "actor_stopped",
-            "Causal LM worker dropped reply",
-        ),
+        Err(resp) => resp,
     }
 }
 
@@ -1178,25 +1143,13 @@ async fn list_cartridges(State(state): State<TensaServerState>) -> Response {
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    let (tx, rx) = oneshot::channel();
-    if svc.tx.send(ActorCmd::Status { reply: tx }).await.is_err() {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "actor_stopped",
-            "Causal LM worker exited",
-        );
-    }
-    match rx.await {
+    match ask_actor(&svc, |reply| ActorCmd::Status { reply }).await {
         Ok(status) => (
             StatusCode::OK,
             Json(serde_json::json!({ "cartridges": status.cartridges })),
         )
             .into_response(),
-        Err(_) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "actor_stopped",
-            "Causal LM worker dropped reply",
-        ),
+        Err(resp) => resp,
     }
 }
 
@@ -1215,31 +1168,16 @@ async fn register_cartridge(
         Ok(d) => d,
         Err((code, msg)) => return api_error(code, "invalid_path", msg),
     };
-    let (tx, rx) = oneshot::channel();
-    if svc
-        .tx
-        .send(ActorCmd::RegisterCartridge {
-            name: req.name,
-            dir,
-            reply: tx,
-        })
-        .await
-        .is_err()
+    match ask_actor(&svc, |reply| ActorCmd::RegisterCartridge {
+        name: req.name,
+        dir,
+        reply,
+    })
+    .await
     {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "actor_stopped",
-            "Causal LM worker exited",
-        );
-    }
-    match rx.await {
         Ok(Ok(info)) => (StatusCode::CREATED, Json(info)).into_response(),
         Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, "cartridge_load_failed", e),
-        Err(_) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "actor_stopped",
-            "Causal LM worker dropped reply",
-        ),
+        Err(resp) => resp,
     }
 }
 
@@ -1254,23 +1192,12 @@ async fn remove_cartridge(
     if let Err(e) = validate_registry_name(&name) {
         return api_error(StatusCode::BAD_REQUEST, "invalid_name", e.to_string());
     }
-    let (tx, rx) = oneshot::channel();
-    if svc
-        .tx
-        .send(ActorCmd::RemoveCartridge {
-            name: name.clone(),
-            reply: tx,
-        })
-        .await
-        .is_err()
+    match ask_actor(&svc, |reply| ActorCmd::RemoveCartridge {
+        name: name.clone(),
+        reply,
+    })
+    .await
     {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "actor_stopped",
-            "Causal LM worker exited",
-        );
-    }
-    match rx.await {
         Ok(true) => (
             StatusCode::OK,
             Json(serde_json::json!({ "deleted": true, "name": name })),
@@ -1281,11 +1208,7 @@ async fn remove_cartridge(
             "cartridge_not_found",
             format!("cartridge `{name}` is not registered"),
         ),
-        Err(_) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "actor_stopped",
-            "Causal LM worker dropped reply",
-        ),
+        Err(resp) => resp,
     }
 }
 
@@ -1320,32 +1243,17 @@ async fn route_query(
             e.to_string(),
         );
     }
-    let (tx, rx) = oneshot::channel();
-    if svc
-        .tx
-        .send(ActorCmd::Route {
-            router_name: req.router,
-            prompt: req.prompt,
-            lambda: req.lambda,
-            reply: tx,
-        })
-        .await
-        .is_err()
+    match ask_actor(&svc, |reply| ActorCmd::Route {
+        router_name: req.router,
+        prompt: req.prompt,
+        lambda: req.lambda,
+        reply,
+    })
+    .await
     {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "actor_stopped",
-            "Causal LM worker exited",
-        );
-    }
-    match rx.await {
         Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
         Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, "route_failed", e),
-        Err(_) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "actor_stopped",
-            "Causal LM worker dropped reply",
-        ),
+        Err(resp) => resp,
     }
 }
 
@@ -1445,7 +1353,7 @@ pub(crate) async fn chat_for_mounted_adapter(
         .unwrap_or(false);
     let stream_options = obj
         .get("stream_options")
-        .and_then(|v| serde_json::from_value::<LmStreamOptions>(v.clone()).ok());
+        .and_then(|v| serde_json::from_value::<OpenAiStreamOptions>(v.clone()).ok());
 
     let req = LmChatRequest {
         model: Some(response_model),
@@ -1469,46 +1377,53 @@ pub(crate) async fn chat_for_mounted_adapter(
     chat_for_service(svc, req).await
 }
 
-#[allow(clippy::too_many_lines)]
+fn map_lm_stream_event(ev: StreamTokenEvent) -> Option<ChatStreamEvent> {
+    if ev.finished {
+        let finish_reason = ev
+            .finish_reason
+            .as_deref()
+            .map_or(ChatFinishReason::Stop, |s| {
+                ChatFinishReason::from_wire_str(s, false)
+            });
+        Some(ChatStreamEvent::Done(ChatCompletionOutput {
+            text: String::new(),
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            finish_reason,
+            matched_stop: None,
+            usage: ChatUsage {
+                prompt_tokens: ev.prompt_tokens,
+                completion_tokens: ev.completion_tokens,
+                cached_tokens: 0,
+            },
+        }))
+    } else {
+        Some(ChatStreamEvent::Delta(ChatStreamDelta::Text(ev.delta)))
+    }
+}
+
 pub(crate) async fn chat_for_service(svc: &CausalLmService, req: LmChatRequest) -> Response {
-    if req.messages.is_empty() || req.messages.len() > MAX_MESSAGES {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_messages",
-            format!("messages must contain 1..={MAX_MESSAGES} entries"),
-        );
+    if let Err(err) = validate_message_count(req.messages.len(), MAX_MESSAGES) {
+        return api_error(err.status, "invalid_messages", err.message);
     }
     let total_bytes: usize = req.messages.iter().map(|m| m.content.len()).sum();
-    if total_bytes > MAX_PROMPT_BYTES {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "prompt_too_large",
-            "combined message content exceeds 256 KiB limit",
-        );
+    if let Err(err) = validate_prompt_bytes(total_bytes, MAX_PROMPT_BYTES) {
+        return api_error(err.status, "prompt_too_large", err.message);
     }
-    let max_new_tokens = req.max_tokens.unwrap_or(256);
-    if max_new_tokens == 0 || max_new_tokens > MAX_NEW_TOKENS_CAP {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_max_tokens",
-            format!("max_tokens must be in 1..={MAX_NEW_TOKENS_CAP}"),
-        );
-    }
+    let max_new_tokens =
+        match validate_max_tokens(req.max_tokens.unwrap_or(256), MAX_NEW_TOKENS_CAP) {
+            Ok(n) => n,
+            Err(err) => return api_error(err.status, "invalid_max_tokens", err.message),
+        };
     let temperature = req.temperature.unwrap_or(0.0);
-    if !temperature.is_finite() || !(0.0..=5.0).contains(&temperature) {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_temperature",
-            "temperature must be finite and in [0.0, 5.0]",
-        );
-    }
     let top_p = req.top_p.unwrap_or(1.0);
-    if !top_p.is_finite() || !(0.0..=1.0).contains(&top_p) || top_p == 0.0 {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_top_p",
-            "top_p must be finite and in (0.0, 1.0]",
-        );
+    if let Err(err) = validate_sampling_bounds(temperature, 5.0, top_p) {
+        let code = if err.message.contains("temperature") {
+            "invalid_temperature"
+        } else {
+            "invalid_top_p"
+        };
+        return api_error(err.status, code, err.message);
     }
 
     // Resolve optional adapter from either explicit `adapter` field or `model: "base:adapter"`.
@@ -1557,10 +1472,8 @@ pub(crate) async fn chat_for_service(svc: &CausalLmService, req: LmChatRequest) 
     };
     let seed = req.seed.unwrap_or(42);
     let resp_model = req.model.unwrap_or_else(|| svc.model_id.clone());
-    let completion_id = format!("chatcmpl-{}", &Uuid::new_v4().simple().to_string()[..16]);
-    let created = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let completion_id = new_wire_id("chatcmpl", '-');
+    let created = unix_timestamp();
 
     if req.stream {
         let (stx, srx) = mpsc::unbounded_channel::<StreamTokenEvent>();
@@ -1599,86 +1512,27 @@ pub(crate) async fn chat_for_service(svc: &CausalLmService, req: LmChatRequest) 
             }
         }
 
-        #[derive(Clone, Copy)]
-        enum SsePhase {
-            Streaming,
-            SendDone,
-            Closed,
-        }
-
-        let include_usage = req.stream_options.is_none_or(|s| s.include_usage);
-        let sse_stream = stream::unfold(
-            (
-                srx,
-                SsePhase::Streaming,
-                completion_id,
-                resp_model,
+        let usage_mode = if req.stream_options.is_none_or(|s| s.include_usage) {
+            ChatSseUsageMode::InlineFinalChunk
+        } else {
+            ChatSseUsageMode::None
+        };
+        return build_chat_completion_sse(
+            ChatSseConfig {
+                id: completion_id,
+                model: resp_model,
                 created,
-                include_usage,
-            ),
-            |(mut rx, phase, cid, model_name, ts, emit_usage)| async move {
-                match phase {
-                    SsePhase::Closed => None,
-                    SsePhase::SendDone => Some((
-                        Ok::<Event, Infallible>(Event::default().data("[DONE]")),
-                        (rx, SsePhase::Closed, cid, model_name, ts, emit_usage),
-                    )),
-                    SsePhase::Streaming => match rx.recv().await {
-                        Some(ev) if ev.finished => {
-                            let mut chunk = serde_json::json!({
-                                "id": cid,
-                                "object": "chat.completion.chunk",
-                                "created": ts,
-                                "model": model_name,
-                                "choices": [{
-                                    "index": 0,
-                                    "delta": {},
-                                    "finish_reason": ev.finish_reason,
-                                }],
-                            });
-                            if emit_usage && let Some(obj) = chunk.as_object_mut() {
-                                obj.insert(
-                                    "usage".to_owned(),
-                                    serde_json::json!({
-                                        "prompt_tokens": ev.prompt_tokens,
-                                        "completion_tokens": ev.completion_tokens,
-                                        "total_tokens": ev.prompt_tokens + ev.completion_tokens,
-                                    }),
-                                );
-                            }
-                            Some((
-                                Ok::<Event, Infallible>(Event::default().data(chunk.to_string())),
-                                (rx, SsePhase::SendDone, cid, model_name, ts, emit_usage),
-                            ))
-                        }
-                        Some(ev) => {
-                            let chunk = serde_json::json!({
-                                "id": cid,
-                                "object": "chat.completion.chunk",
-                                "created": ts,
-                                "model": model_name,
-                                "choices": [{
-                                    "index": 0,
-                                    "delta": { "content": ev.delta },
-                                    "finish_reason": serde_json::Value::Null,
-                                }]
-                            });
-                            Some((
-                                Ok::<Event, Infallible>(Event::default().data(chunk.to_string())),
-                                (rx, SsePhase::Streaming, cid, model_name, ts, emit_usage),
-                            ))
-                        }
-                        None => Some((
-                            Ok::<Event, Infallible>(Event::default().data("[DONE]")),
-                            (rx, SsePhase::Closed, cid, model_name, ts, emit_usage),
-                        )),
-                    },
-                }
+                emit_initial_role: false,
+                usage_mode,
+                include_cached_details: false,
+                emit_done_on_error: false,
+                keep_alive_secs: None,
             },
+            srx,
+            None,
+            None,
+            map_lm_stream_event,
         );
-        return Sse::new(sse_stream)
-            .keep_alive(KeepAlive::default())
-            .into_response();
     }
 
     let (reply_tx, reply_rx) = oneshot::channel();
@@ -1705,29 +1559,28 @@ pub(crate) async fn chat_for_service(svc: &CausalLmService, req: LmChatRequest) 
     }
 
     match reply_rx.await {
-        Ok(Ok(gen_res)) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "id": completion_id,
-                "object": "chat.completion",
-                "created": created,
-                "model": resp_model,
-                "choices": [{
-                    "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": gen_res.text,
-                    },
-                    "finish_reason": gen_res.finish_reason,
-                }],
-                "usage": {
-                    "prompt_tokens": gen_res.prompt_tokens,
-                    "completion_tokens": gen_res.completion_tokens,
-                    "total_tokens": gen_res.prompt_tokens + gen_res.completion_tokens,
-                }
-            })),
-        )
-            .into_response(),
+        Ok(Ok(gen_res)) => {
+            let output = ChatCompletionOutput {
+                text: gen_res.text,
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                finish_reason: ChatFinishReason::from_wire_str(&gen_res.finish_reason, false),
+                matched_stop: None,
+                usage: ChatUsage {
+                    prompt_tokens: gen_res.prompt_tokens,
+                    completion_tokens: gen_res.completion_tokens,
+                    cached_tokens: 0,
+                },
+            };
+            json_ok(build_chat_completion_json(
+                &completion_id,
+                created,
+                &resp_model,
+                &output,
+                false,
+                false,
+            ))
+        }
         Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, "generation_failed", e),
         Err(_) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1780,7 +1633,7 @@ mod tests {
         assert!(req.stream);
         assert_eq!(
             req.stream_options,
-            Some(LmStreamOptions {
+            Some(OpenAiStreamOptions {
                 include_usage: true
             })
         );

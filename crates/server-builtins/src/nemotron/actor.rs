@@ -24,14 +24,17 @@ use tensa_core::Backend;
 use tensa_nemotron::{
     FinishReason, GenerationOptions, IncrementalDecoder, MAX_BATCH_DECODE, NemotronCache,
     NemotronChannelParser, NemotronChatModel, NemotronError, NgramLoopBreaker,
-    SpeculativeMambaStage, StopSequenceFilter, TokenSampler,
+    SpeculativeMambaStage, TokenSampler,
 };
 use tokio::sync::mpsc;
 
 use super::{
-    NemotronApiError, NemotronMetrics, NemotronStreamEvent, QueueGuard,
+    NemotronApiError, NemotronMetrics, NemotronStreamEvent,
     actor_slot::{ActiveSlot, SlotPhase},
     map_nemotron_err,
+};
+use crate::chat_runtime::{
+    QueueGuard, StopSequenceTracker, prefix::select_turn_snapshot_boundaries,
 };
 
 const ACTOR_CMD_CAP: usize = 128;
@@ -443,48 +446,17 @@ impl NemotronBatchActor {
                 }
             };
 
-            let mut turn_boundaries = Vec::with_capacity(3);
-            if let Some(first) = req
-                .prompt_tokens
-                .iter()
-                .position(|&tok| tok == self.im_end_id)
-                .map(|idx| idx + 1)
-                .filter(|&b| {
-                    b >= MIN_PREFIX_BOUNDARY_TOKENS
-                        && b > cached_len
-                        && b + 16 <= req.prompt_tokens.len()
-                })
-            {
-                turn_boundaries.push(first);
-            }
-            if let Some(last) = req
-                .prompt_tokens
-                .iter()
-                .rposition(|&tok| tok == self.im_end_id)
-                .map(|idx| idx + 1)
-                .filter(|&b| {
-                    b >= MIN_PREFIX_BOUNDARY_TOKENS
-                        && b > cached_len
-                        && b + 16 <= req.prompt_tokens.len()
-                })
-                && !turn_boundaries.contains(&last)
-            {
-                turn_boundaries.push(last);
-            }
-            if req.prompt_tokens.len() >= 288 {
-                let aligned = ((req.prompt_tokens.len() - 33) / 256) * 256;
-                if aligned >= 256
-                    && aligned > cached_len
-                    && aligned < req.prompt_tokens.len()
-                    && !turn_boundaries.contains(&aligned)
-                {
-                    turn_boundaries.push(aligned);
-                }
-            }
-            turn_boundaries.sort_unstable();
+            let turn_boundaries = select_turn_snapshot_boundaries(
+                &req.prompt_tokens,
+                cached_len,
+                self.im_end_id,
+                MIN_PREFIX_BOUNDARY_TOKENS,
+                16,
+                256,
+            );
 
             let parser = NemotronChannelParser::new(req.options.enable_thinking);
-            let stop_filter = StopSequenceFilter::new(req.options.stop_sequences.clone());
+            let stop_filter = StopSequenceTracker::new(req.options.stop_sequences.clone());
             let loop_breaker = req
                 .options
                 .enable_loop_breaker
@@ -2017,9 +1989,7 @@ mod tests {
                 tx: tx1,
                 started: Instant::now(),
                 _lease: lease1,
-                _q_guard: QueueGuard {
-                    queued: Arc::clone(&queued),
-                },
+                _q_guard: QueueGuard::from_raw(Arc::clone(&queued)),
             })
             .expect("submit 1");
 
@@ -2062,9 +2032,7 @@ mod tests {
                 tx: tx2,
                 started: Instant::now(),
                 _lease: lease2,
-                _q_guard: QueueGuard {
-                    queued: Arc::clone(&queued),
-                },
+                _q_guard: QueueGuard::from_raw(Arc::clone(&queued)),
             })
             .expect("submit 2");
 
@@ -2107,9 +2075,7 @@ mod tests {
                 tx: tx3,
                 started: Instant::now(),
                 _lease: lease3,
-                _q_guard: QueueGuard {
-                    queued: Arc::clone(&queued),
-                },
+                _q_guard: QueueGuard::from_raw(Arc::clone(&queued)),
             })
             .expect("submit 3");
 

@@ -22,32 +22,43 @@ use tensa_gemma4::{
     CacheToken, ChannelDecoder, CompiledGrammar, Error as Gemma4Error, Gemma4ChatModel,
     Gemma4KvSnapshot, GenerationOptions, GenerationProgress, GenerationResult, KvCache,
     MAX_BATCH_DECODE, MAX_CONTEXT_TOKENS, NgramSpecDrafter, PreparedPrompt, SamplingParams,
-    SpeculativeRng, SpeculativeSamplingMode, StopMatcher, StreamDelta, ToolCallRecord,
-    TruncateOutcome,
+    SpeculativeRng, SpeculativeSamplingMode, StreamDelta, ToolCallRecord, TruncateOutcome,
 };
 use tokio::sync::mpsc;
 
-use super::{
-    Gemma4ApiError, Gemma4Metrics, Gemma4StreamEvent, QueueSlotGuard,
-    actor_helpers::{
-        OwnedIncrementalDecoder, SlotRng, gemma4_prefix_root_seed, pick_gemma4_snapshot_prefix_len,
+use super::{Gemma4ApiError, Gemma4Metrics, Gemma4StreamEvent, map_gemma_err};
+use crate::{
+    chat_runtime::{
+        OwnedIncrementalDecoder, QueueGuard, SlotRng, StopSequenceTracker,
+        prefix::{
+            best_pool_prefix_match, lookup_better_prefix, model_geometry_root_seed,
+            pick_default_snapshot_prefix_len,
+        },
     },
-    map_gemma_err,
+    prefix_cache::{PrefixCacheConfig, SharedPrefixCache},
 };
-use crate::prefix_cache::{PrefixCacheConfig, SharedPrefixCache};
 
 const ACTOR_CMD_CAP: usize = 128;
 const BATCH_DECODE_QUANTUM: usize = 8;
+
+fn sampling_from_options(options: &GenerationOptions, rng: &mut SlotRng) -> SamplingParams {
+    if options.temperature <= 0.0 {
+        SamplingParams::greedy()
+    } else {
+        SamplingParams {
+            temperature: options.temperature,
+            top_p: options.top_p,
+            top_k: u32::try_from(options.top_k).unwrap_or(u32::MAX),
+            draw: rng.next_f32(),
+        }
+    }
+}
 
 fn max_batch_from_env() -> usize {
     std::env::var("TENSA_GEMMA4_MAX_BATCH")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .map_or(MAX_BATCH_DECODE, |v| v.clamp(1, MAX_BATCH_DECODE))
-}
-
-fn is_eos(tok: u32, eos_ids: &[u32]) -> bool {
-    eos_ids.contains(&tok)
 }
 
 /// Incoming generation request submitted to [`Gemma4BatchActor`].
@@ -57,7 +68,7 @@ pub(super) struct Gemma4ActorRequest {
     pub grammar: Option<Arc<dyn CompiledGrammar>>,
     pub tx: mpsc::Sender<Gemma4StreamEvent>,
     pub _lease: tensa_runtime::ModelLease,
-    pub _queue_slot: QueueSlotGuard,
+    pub _queue_slot: QueueGuard,
 }
 
 impl Gemma4ActorRequest {
@@ -125,7 +136,7 @@ struct ActiveBatchSlot {
     drafter: NgramSpecDrafter,
     full_history: Vec<u32>,
     decoder: OwnedIncrementalDecoder,
-    stop_matcher: StopMatcher,
+    stop_matcher: StopSequenceTracker,
     channel: ChannelDecoder,
     text_out: String,
     thinking_out: String,
@@ -154,7 +165,7 @@ impl ActiveBatchSlot {
         }
         let now = Instant::now();
         let first_at = *self.first_token_at.get_or_insert(now);
-        if is_eos(tok, eos_ids) {
+        if eos_ids.contains(&tok) {
             return Ok(Some(("stop".to_owned(), None)));
         }
         self.generated_tokens += 1;
@@ -178,14 +189,16 @@ impl ActiveBatchSlot {
                 },
             }));
 
-        let piece = self.decoder.push(model, tok)?;
+        let piece = self.decoder.push(tok, |ids| {
+            model
+                .tokenizer()
+                .decode(ids, false)
+                .map_err(|e| Gemma4Error::Tokenizer(e.to_string()))
+        })?;
         if !piece.is_empty() {
             let (visible, hit_stop) = self.stop_matcher.push(&piece);
-            if !visible.is_empty() {
-                let deltas = self.channel.push(&visible);
-                if !self.emit_deltas(deltas) {
-                    return Ok(Some(("cancelled".to_owned(), None)));
-                }
+            if !visible.is_empty() && !self.emit_visible(&visible) {
+                return Ok(Some(("cancelled".to_owned(), None)));
             }
             if hit_stop {
                 let matched = self.stop_matcher.matched_stop().map(str::to_owned);
@@ -200,16 +213,12 @@ impl ActiveBatchSlot {
     }
 
     fn next_sampling(&mut self) -> SamplingParams {
-        if self.req.options.temperature <= 0.0 {
-            SamplingParams::greedy()
-        } else {
-            SamplingParams {
-                temperature: self.req.options.temperature,
-                top_p: self.req.options.top_p,
-                top_k: u32::try_from(self.req.options.top_k).unwrap_or(u32::MAX),
-                draw: self.rng.next_f32(),
-            }
-        }
+        sampling_from_options(&self.req.options, &mut self.rng)
+    }
+
+    fn emit_visible(&mut self, text: &str) -> bool {
+        let deltas = self.channel.push(text);
+        self.emit_deltas(deltas)
     }
 
     fn emit_deltas(&mut self, deltas: Vec<StreamDelta>) -> bool {
@@ -246,19 +255,21 @@ impl ActiveBatchSlot {
         metrics: &Gemma4Metrics,
     ) -> KvCache<tensa::DefaultBackend> {
         if finish_reason != "cancelled" {
-            if let Ok(tail) = self.decoder.flush(model)
-                && !tail.is_empty()
+            if let Ok(tail) = self.decoder.flush(|ids| {
+                model
+                    .tokenizer()
+                    .decode(ids, false)
+                    .map_err(|e| Gemma4Error::Tokenizer(e.to_string()))
+            }) && !tail.is_empty()
             {
                 let (vis, _) = self.stop_matcher.push(&tail);
                 if !vis.is_empty() {
-                    let deltas = self.channel.push(&vis);
-                    let _ = self.emit_deltas(deltas);
+                    let _ = self.emit_visible(&vis);
                 }
             }
             let tail_stop = self.stop_matcher.finish();
             if !tail_stop.is_empty() {
-                let deltas = self.channel.push(&tail_stop);
-                let _ = self.emit_deltas(deltas);
+                let _ = self.emit_visible(&tail_stop);
             }
             let tail_ch = self.channel.finish();
             let _ = self.emit_deltas(tail_ch);
@@ -340,8 +351,19 @@ impl Gemma4BatchActor {
             .tokenizer()
             .token_to_id("<turn|>")
             .or_else(|| model.tokenizer().token_to_id("<end_of_turn>"));
+        let tc = &model.config().text;
+        let fp = format!(
+            "gemma4:v={}:h={}:l={}:kv={}:hd={}:ghd={}:sw={}",
+            tc.vocab_size,
+            tc.hidden_size,
+            tc.num_hidden_layers,
+            tc.num_key_value_heads,
+            tc.head_dim,
+            tc.global_head_dim,
+            tc.effective_sliding_window(),
+        );
         let prefix_cache = SharedPrefixCache::new(
-            gemma4_prefix_root_seed(model.config()),
+            model_geometry_root_seed("gemma4", &fp),
             PrefixCacheConfig::default(),
         );
         let max_batch = max_batch.clamp(1, MAX_BATCH_DECODE);
@@ -585,6 +607,13 @@ impl Gemma4BatchActor {
         }
     }
 
+    fn fail_req(&self, req: Gemma4ActorRequest, err: Gemma4Error) {
+        self.metrics.record_failure();
+        let _ = req
+            .tx
+            .blocking_send(Gemma4StreamEvent::Error(map_gemma_err(err)));
+    }
+
     fn admit_one_batch_slot(&mut self) {
         let Some(pos) = self
             .pending
@@ -604,10 +633,7 @@ impl Gemma4BatchActor {
             return;
         }
         if let Err(err) = req.options.validate(req.prepared.token_count()) {
-            self.metrics.record_failure();
-            let _ = req
-                .tx
-                .blocking_send(Gemma4StreamEvent::Error(map_gemma_err(err)));
+            self.fail_req(req, err);
             return;
         }
 
@@ -621,19 +647,9 @@ impl Gemma4BatchActor {
         // Pick the pooled KV cache with the longest clean matching prefix for maximum prefix
         // reuse; fall back to `pop()` order when all pooled entries match zero prefix so live
         // bursts align with startup-pre-captured CUDA Graph cache pointers!
-        let best_pool_match = self
-            .kv_pool
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (kv, dirty))| {
-                if *dirty {
-                    None
-                } else {
-                    let m = kv.common_prefix_len(req.prepared.cache_tokens());
-                    (m > 0).then_some((i, m))
-                }
-            })
-            .max_by_key(|&(_, m)| m);
+        let best_pool_match = best_pool_prefix_match(&self.kv_pool, |kv| {
+            kv.common_prefix_len(req.prepared.cache_tokens())
+        });
         let pool_match_len = best_pool_match.map_or(0, |(_, m)| m);
 
         let mut kv = match best_pool_match {
@@ -648,10 +664,7 @@ impl Gemma4BatchActor {
                 None => match model.backbone().allocate_kv_cache(4096, self.max_ctx) {
                     Ok(c) => c,
                     Err(err) => {
-                        self.metrics.record_failure();
-                        let _ = req.tx.blocking_send(Gemma4StreamEvent::Error(map_gemma_err(
-                            Gemma4Error::Backbone(err),
-                        )));
+                        self.fail_req(req, Gemma4Error::Backbone(err));
                         return;
                     }
                 },
@@ -664,8 +677,8 @@ impl Gemma4BatchActor {
         }
         // Check shared immutable SHA-256 prefix snapshot cache: wins whenever concurrent requests
         // share a system prompt or when a prior solo overlap step dirtied the pooled slot.
-        if let Some((snap_len, snap)) = self.prefix_cache.lookup_longest_prefix(prompt_ids)
-            && snap_len > pool_match_len
+        if let Some((snap_len, snap)) =
+            lookup_better_prefix(&mut self.prefix_cache, prompt_ids, pool_match_len)
             && model.backbone().restore_kv_snapshot(&mut kv, snap).is_ok()
         {
             prefix_len = snap_len;
@@ -707,7 +720,7 @@ impl Gemma4BatchActor {
 
         // Capture a reusable immutable KV prefix snapshot when a qualifying prefix boundary is not
         // yet cached so subsequent concurrent/multi-turn requests skip redundant prefill tokens.
-        if let Some(cap_len) = pick_gemma4_snapshot_prefix_len(prompt_ids, self.turn_end_id)
+        if let Some(cap_len) = pick_default_snapshot_prefix_len(prompt_ids, self.turn_end_id)
             && !self.prefix_cache.contains_exact(&prompt_ids[..cap_len])
             && let Ok(snap) = model.backbone().snapshot_kv_prefix(&kv, cap_len)
         {
@@ -721,16 +734,7 @@ impl Gemma4BatchActor {
         self.next_slot_id = self.next_slot_id.wrapping_add(1);
         let mut rng = SlotRng::new(req.prepared.seed(), slot_id);
         let spec_rng = SpeculativeRng::new(rng.seed_u64());
-        let first_sampling = if req.options.temperature <= 0.0 {
-            SamplingParams::greedy()
-        } else {
-            SamplingParams {
-                temperature: req.options.temperature,
-                top_p: req.options.top_p,
-                top_k: u32::try_from(req.options.top_k).unwrap_or(u32::MAX),
-                draw: rng.next_f32(),
-            }
-        };
+        let first_sampling = sampling_from_options(&req.options, &mut rng);
         let first_tok = match model
             .backbone()
             .sample_from_last_hidden_into_slot(0, first_sampling)
@@ -738,10 +742,7 @@ impl Gemma4BatchActor {
             Ok(tok) => tok,
             Err(err) => {
                 self.return_kv(kv);
-                self.metrics.record_failure();
-                let _ = req.tx.blocking_send(Gemma4StreamEvent::Error(map_gemma_err(
-                    Gemma4Error::Backbone(err),
-                )));
+                self.fail_req(req, Gemma4Error::Backbone(err));
                 return;
             }
         };
@@ -749,7 +750,7 @@ impl Gemma4BatchActor {
         let mut full_history = Vec::with_capacity(prompt_tokens + 64);
         full_history.extend_from_slice(prompt_ids);
         full_history.push(first_tok);
-        let stop_matcher = StopMatcher::new(req.options.stop_sequences.clone());
+        let stop_matcher = StopSequenceTracker::new(req.options.stop_sequences.clone());
         let mut slot = ActiveBatchSlot {
             req,
             kv,
@@ -893,7 +894,7 @@ impl Gemma4BatchActor {
             }
             let tok = slot.pending_tok;
             if !slot.first_tok_emitted
-                && (is_eos(tok, &self.eos_ids)
+                && (self.eos_ids.contains(&tok)
                     || slot.generated_tokens + 1 >= slot.req.options.max_tokens)
             {
                 return false;
