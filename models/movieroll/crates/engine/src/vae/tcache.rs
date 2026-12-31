@@ -8,10 +8,11 @@ use std::sync::Arc;
 #[cfg(any(target_os = "macos", feature = "cuda"))]
 use crate::gpu::SharedBuffer;
 
-/// Default exact bottleneck attention frame budget (`361` latent frames = 1 minute @ 24 fps).
+/// Default exact bottleneck attention frame budget (`32` latent frames = 8 seconds @ 16 fps).
 ///
-/// Beyond this budget, [`AttentionTCache`] drops the oldest frames into a sliding window.
-pub const DEFAULT_STREAMING_EXACT_ATTENTION_FRAMES: usize = 361;
+/// Beyond this budget, [`AttentionTCache`] slides its causal window so 30s–60s streaming decodes
+/// maintain constant bottleneck latency and bounded attention scratch VRAM.
+pub const DEFAULT_STREAMING_EXACT_ATTENTION_FRAMES: usize = 32;
 
 /// Last `kernel_t - 1` input frames cached for one streaming `CausalConv3d` layer.
 #[derive(Debug, Clone, Default)]

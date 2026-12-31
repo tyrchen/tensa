@@ -1387,6 +1387,22 @@ impl StreamingVae for GpuStreamingCausalVae3d {
         state.first_chunk_decoded = true;
 
         let rgb_bytes = self.gpu.read_u8(&arena.rgb_u8, rows * 3)?;
+        // On <= 48 GiB GPUs (e.g. 40 GiB A100), release the ~5.1 GiB VAE activation arena back
+        // to the CUDA memory pool between chunks so DiT + HieraKV retain full headroom for
+        // 30s–60s multi-event rollouts; >= 48 GiB GPUs keep it permanently resident.
+        {
+            use tensa_core::Backend as _;
+            if self
+                .gpu
+                .shared_backend()
+                .recommended_max_working_set_bytes()
+                < 48 * 1024 * 1024 * 1024
+            {
+                self.gpu.shared_backend().with_autoreleasepool(|| {
+                    *arena_guard = None;
+                });
+            }
+        }
         let frame_elems = h * w * 3;
         let mut frames = Vec::with_capacity(t);
         for f in 0..t {

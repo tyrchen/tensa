@@ -752,6 +752,14 @@ impl MovieRollDitEngine for GpuMovieRollDit {
                 "recompute_kv_cache requires at least 1 chunk".to_owned(),
             ));
         }
+        // Release the superseded KV cache before allocating the recomputed chunks so long
+        // multi-event rollouts on 40 GiB GPUs never hold old + new KV caches simultaneously.
+        {
+            use tensa_core::Backend as _;
+            self.gpu
+                .shared_backend()
+                .with_autoreleasepool(|| kv_cache.clear());
+        }
         let tpf = rope_table.tokens_per_frame();
         let h = self.arch.hidden_size;
         let frame_counts: Vec<usize> = selected_chunks.iter().map(|&(_, f)| f).collect();
