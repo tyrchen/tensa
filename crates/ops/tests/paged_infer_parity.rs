@@ -428,7 +428,7 @@ fn test_should_match_cpu_and_metal_paged_infer_ops_across_head_dims() {
 fn test_should_match_cuda_paged_prefill_fa2_and_fused_qkv_norm_rope_scatter() {
     use tensa_ops::{PagedGqaPrefillParams, PagedQkvNormRopeScatterParams, TrainBackend};
 
-    let Ok(cuda) = tensa_cuda::CudaContext::new(0) else {
+    let Ok(cuda) = tensa_cuda::CudaContext::with_ordinal(0) else {
         return;
     };
     let cuda = Arc::new(cuda);
