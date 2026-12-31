@@ -577,41 +577,7 @@ impl<B: Backend> ThinkerWeights<B> {
     ) -> Result<Self> {
         cfg.validate()?;
         let (dense_q, expert_q4, lm_q) = precision_policy(precision);
-        struct DetRng(u64);
-        impl DetRng {
-            fn next_u(&mut self) -> f32 {
-                self.0 = self
-                    .0
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                ((self.0 >> 40) as f32) / ((1u32 << 24) as f32)
-            }
-            fn bf16(&mut self, n: usize, scale: f32) -> Vec<u8> {
-                let mut out = Vec::with_capacity(n * 2);
-                for _ in 0..n {
-                    let v = (self.next_u() * 2.0 - 1.0) * scale;
-                    out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
-                }
-                out
-            }
-            fn f32(&mut self, n: usize, scale: f32) -> Vec<u8> {
-                let mut out = Vec::with_capacity(n * 4);
-                for _ in 0..n {
-                    let v = (self.next_u() * 2.0 - 1.0) * scale;
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-                out
-            }
-        }
-        let mut rng = DetRng(seed.wrapping_add(0x7100_0001));
-        let ones_bf16 = |n: usize| -> Vec<u8> {
-            let one = bf16::from_f32(1.0).to_le_bytes();
-            let mut out = Vec::with_capacity(n * 2);
-            for _ in 0..n {
-                out.extend_from_slice(&one);
-            }
-            out
-        };
+        let mut rng = DetRng::new(seed.wrapping_add(0x7100_0001));
 
         let d = cfg.hidden_size;
         let word_embeddings = dev.device_buffer_from_slice(&rng.bf16(cfg.vocab_size * d, 0.04))?;
@@ -827,7 +793,58 @@ impl<B: Backend> ThinkerWeights<B> {
     }
 }
 
-fn precision_policy(p: WeightPrecision) -> (LoadTimeQuantBits, bool, LoadTimeQuantBits) {
+pub(crate) struct DetRng(u64);
+
+impl DetRng {
+    pub(crate) const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    pub(crate) fn next_u(&mut self) -> f32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 40) as f32) / ((1u32 << 24) as f32)
+    }
+
+    pub(crate) fn bf16(&mut self, n: usize, scale: f32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(n * 2);
+        for _ in 0..n {
+            let v = (self.next_u() * 2.0 - 1.0) * scale;
+            out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+        }
+        out
+    }
+
+    pub(crate) fn f32(&mut self, n: usize, scale: f32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(n * 4);
+        for _ in 0..n {
+            let v = (self.next_u() * 2.0 - 1.0) * scale;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    pub(crate) fn f32_vec(&mut self, n: usize, scale: f32) -> Vec<f32> {
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push((self.next_u() * 2.0 - 1.0) * scale);
+        }
+        out
+    }
+}
+
+pub(crate) fn ones_bf16(n: usize) -> Vec<u8> {
+    let one = bf16::from_f32(1.0).to_le_bytes();
+    let mut out = Vec::with_capacity(n * 2);
+    for _ in 0..n {
+        out.extend_from_slice(&one);
+    }
+    out
+}
+
+pub(crate) fn precision_policy(p: WeightPrecision) -> (LoadTimeQuantBits, bool, LoadTimeQuantBits) {
     match p {
         WeightPrecision::Bf16 => (LoadTimeQuantBits::None, false, LoadTimeQuantBits::None),
         WeightPrecision::MixedQ4Q8 => (LoadTimeQuantBits::Q8, true, LoadTimeQuantBits::Q8),

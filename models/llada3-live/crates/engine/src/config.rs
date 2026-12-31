@@ -496,6 +496,18 @@ pub struct Llada3TalkerRootConfig {
     pub feedback_codebooks: usize,
     /// Maximum cached past frames (`8192`).
     pub max_past: usize,
+    /// TTS text BOS token ID (`151672`).
+    #[serde(default = "default_tts_bos")]
+    pub tts_bos_token_id: u32,
+    /// TTS text EOS token ID (`151673`).
+    #[serde(default = "default_tts_eos")]
+    pub tts_eos_token_id: u32,
+    /// TTS text PAD token ID (`151671`).
+    #[serde(default = "default_tts_pad")]
+    pub tts_pad_token_id: u32,
+    /// Segment text EOS token ID (`151690`).
+    #[serde(default = "default_seg_text_eos")]
+    pub seg_text_eos_token_id: u32,
     /// Anchor frames preserved during KV Reindex (`64`).
     #[serde(default = "default_anchor")]
     pub default_anchor_frames: usize,
@@ -510,6 +522,18 @@ pub struct Llada3TalkerRootConfig {
     pub speakers: BTreeMap<String, SpeakerEntry>,
 }
 
+fn default_tts_bos() -> u32 {
+    151_672
+}
+fn default_tts_eos() -> u32 {
+    151_673
+}
+fn default_tts_pad() -> u32 {
+    151_671
+}
+fn default_seg_text_eos() -> u32 {
+    151_690
+}
 fn default_anchor() -> usize {
     64
 }
@@ -1004,6 +1028,10 @@ impl Llada3TalkerRootConfig {
             samples_per_frame: TALKER_FRAME_SAMPLES,
             feedback_codebooks: 16,
             max_past: 8192,
+            tts_bos_token_id: default_tts_bos(),
+            tts_eos_token_id: default_tts_eos(),
+            tts_pad_token_id: default_tts_pad(),
+            seg_text_eos_token_id: default_seg_text_eos(),
             default_anchor_frames: 64,
             default_keep_recent_frames: 256,
             default_mtp_keep_recent_frames: 32,
@@ -1020,9 +1048,9 @@ impl Llada3TalkerRootConfig {
             hidden_size: 128,
             intermediate_size: 256,
             num_hidden_layers: 2,
-            num_attention_heads: 4,
-            num_key_value_heads: 2,
-            head_dim: 32,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 64,
             rms_norm_eps: 1e-6,
             rope_theta: 1_000_000.0,
             text_vocab_size: 256,
@@ -1038,9 +1066,9 @@ impl Llada3TalkerRootConfig {
             backbone_dim: 128,
             dim: 64,
             intermediate_size: 128,
-            num_heads: 4,
-            num_kv_heads: 2,
-            head_dim: 32,
+            num_heads: 2,
+            num_kv_heads: 1,
+            head_dim: 64,
             shared_layers: 1,
             num_codebooks: 4,
             vocab_size: 64,
@@ -1072,6 +1100,10 @@ impl Llada3TalkerRootConfig {
         cfg.samples_per_frame = cfg.decoder_config.total_upsample();
         cfg.feedback_codebooks = 4;
         cfg.max_past = 128;
+        cfg.tts_bos_token_id = 250;
+        cfg.tts_eos_token_id = 251;
+        cfg.tts_pad_token_id = 252;
+        cfg.seg_text_eos_token_id = 253;
         cfg.default_anchor_frames = 4;
         cfg.default_keep_recent_frames = 8;
         cfg.default_mtp_keep_recent_frames = 4;

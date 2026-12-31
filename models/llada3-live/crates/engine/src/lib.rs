@@ -7,14 +7,19 @@
 #![forbid(unsafe_code)]
 
 pub mod audio_enc;
+pub mod code2wav;
 pub mod config;
 pub mod error;
 pub mod ops;
 pub mod protocol;
+pub mod router;
+pub mod talker;
+pub mod talker_weights;
 pub mod thinker;
 pub mod weights;
 
 pub use audio_enc::{AuTLeft8State, AudioEncoder, AudioEncoderWeights, WhisperLogMel};
+pub use code2wav::{Code2WavDecoder, Code2WavStreamState, Code2WavWeights};
 pub use config::{
     AudioEncoderConfig, Code2WavConfig, ComponentPaths, DUPLEX_CHUNK_SAMPLES, DecodeMode,
     DuplexConfig, DuplexProtocolConfig, DuplexSpecialIds, INPUT_SAMPLE_RATE, Llada3LiveRootConfig,
@@ -28,5 +33,10 @@ pub use protocol::{
     DelegationParser, DuplexProtocol, DuplexState, MAX_DUPLEX_CHUNK_TOKENS, ParsedDuplexChunk,
     SpeechPolicy,
 };
+pub use router::{RouterStreamConfig, ThinkerToTalkerRouter};
+pub use talker::{
+    TalkerCache, TalkerEngine, TalkerFrameResult, TalkerSamplingConfig, make_talker_rng,
+};
+pub use talker_weights::TalkerWeights;
 pub use thinker::{ThinkerCache, ThinkerEngine, ThinkerGenResult};
 pub use weights::ThinkerWeights;

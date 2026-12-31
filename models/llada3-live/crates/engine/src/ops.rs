@@ -64,6 +64,14 @@ pub struct Llada3Ops<B: Backend> {
     bf16_gemv_smallm: B::Kernel,
     bf16_gemm: B::Kernel,
     bf16_gemm_nax: Option<B::Kernel>,
+    f32_gemv: B::Kernel,
+    f32_gemm: B::Kernel,
+    f32_gemm_nax: Option<B::Kernel>,
+    layernorm_f32: B::Kernel,
+    rmsnorm_f32: B::Kernel,
+    swiglu_f32: B::Kernel,
+    f32_to_bf16: B::Kernel,
+    bf16_to_f32: B::Kernel,
     embed_lookup_bf16: B::Kernel,
     rmsnorm_bf16: B::Kernel,
     swiglu_bf16: B::Kernel,
@@ -113,6 +121,16 @@ impl<B: Backend> Llada3Ops<B> {
             bf16_gemm_nax: has_matrix
                 .then(|| lib.kernel("bf16_gemm_nax").ok())
                 .flatten(),
+            f32_gemv: lib.kernel("f32_gemv")?,
+            f32_gemm: lib.kernel("f32_gemm")?,
+            f32_gemm_nax: has_matrix
+                .then(|| lib.kernel("f32_gemm_nax").ok())
+                .flatten(),
+            layernorm_f32: lib.kernel("layernorm_f32")?,
+            rmsnorm_f32: lib.kernel("rmsnorm_f32")?,
+            swiglu_f32: lib.kernel("swiglu_f32")?,
+            f32_to_bf16: lib.kernel("f32_to_bf16")?,
+            bf16_to_f32: lib.kernel("bf16_to_f32")?,
             embed_lookup_bf16: lib.kernel("embed_lookup_bf16")?,
             rmsnorm_bf16: lib.kernel("rmsnorm_bf16")?,
             swiglu_bf16: lib.kernel("swiglu_bf16")?,
@@ -339,5 +357,212 @@ impl<B: Backend> Llada3Ops<B> {
         enc.set_bytes(3, &scale)?;
         enc.set_bytes(4, &n_u)?;
         enc.dispatch_threadgroups((count.div_ceil(256), 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes dense FP32 linear `y[m, n] = x[m, k] @ w[n, k]^T [+ bias[n]]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on dimension overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_f32<'a>(
+        &'a self,
+        enc: &mut B::Batch,
+        x_f32: B::View<'a>,
+        w_f32: B::View<'a>,
+        bias_f32: Option<B::View<'a>>,
+        y_f32: B::View<'a>,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> CoreResult<()> {
+        if m == 0 || k == 0 || n == 0 {
+            return Ok(());
+        }
+        let m_u = to_u32("linear_f32.m", m)?;
+        let k_u = to_u32("linear_f32.k", k)?;
+        let n_u = to_u32("linear_f32.n", n)?;
+        let (has_bias, bias_view) = match bias_f32 {
+            Some(b) => (1u32, b),
+            None => (0u32, self.dummy_buf.view()),
+        };
+        if m == 1 {
+            enc.set_kernel(&self.f32_gemv)?;
+            enc.set_buffer(0, x_f32)?;
+            enc.set_buffer(1, w_f32)?;
+            enc.set_buffer(2, bias_view)?;
+            enc.set_buffer(3, y_f32)?;
+            enc.set_bytes(4, &k_u)?;
+            enc.set_bytes(5, &n_u)?;
+            enc.set_bytes(6, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1))
+        } else if let Some(ref nax) = self.f32_gemm_nax {
+            enc.set_kernel(nax)?;
+            enc.set_buffer(0, x_f32)?;
+            enc.set_buffer(1, w_f32)?;
+            enc.set_buffer(2, bias_view)?;
+            enc.set_buffer(3, y_f32)?;
+            enc.set_bytes(4, &m_u)?;
+            enc.set_bytes(5, &k_u)?;
+            enc.set_bytes(6, &n_u)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1))
+        } else {
+            enc.set_kernel(&self.f32_gemm)?;
+            enc.set_buffer(0, x_f32)?;
+            enc.set_buffer(1, w_f32)?;
+            enc.set_buffer(2, bias_view)?;
+            enc.set_buffer(3, y_f32)?;
+            enc.set_bytes(4, &m_u)?;
+            enc.set_bytes(5, &k_u)?;
+            enc.set_bytes(6, &n_u)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1))
+        }
+    }
+
+    /// Encodes FP32 RMSNorm `y[rows, cols] = rmsnorm(x, eps) * w`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_f32(
+        &self,
+        enc: &mut B::Batch,
+        x_f32: B::View<'_>,
+        w_f32: B::View<'_>,
+        y_f32: B::View<'_>,
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    ) -> CoreResult<()> {
+        if rows == 0 || cols == 0 {
+            return Ok(());
+        }
+        let r_u = to_u32("rmsnorm_f32.rows", rows)?;
+        let c_u = to_u32("rmsnorm_f32.cols", cols)?;
+        let has_w = 1u32;
+        enc.set_kernel(&self.rmsnorm_f32)?;
+        enc.set_buffer(0, x_f32)?;
+        enc.set_buffer(1, w_f32)?;
+        enc.set_buffer(2, y_f32)?;
+        enc.set_bytes(3, &r_u)?;
+        enc.set_bytes(4, &c_u)?;
+        enc.set_bytes(5, &eps)?;
+        enc.set_bytes(6, &has_w)?;
+        enc.dispatch_threadgroups((rows, 1, 1), (128, 1, 1))
+    }
+
+    /// Encodes FP32 LayerNorm `y[rows, cols] = layernorm(x, eps) * w + b`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layernorm_f32(
+        &self,
+        enc: &mut B::Batch,
+        x_f32: B::View<'_>,
+        w_f32: B::View<'_>,
+        b_f32: B::View<'_>,
+        y_f32: B::View<'_>,
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    ) -> CoreResult<()> {
+        if rows == 0 || cols == 0 {
+            return Ok(());
+        }
+        let r_u = to_u32("layernorm_f32.rows", rows)?;
+        let c_u = to_u32("layernorm_f32.cols", cols)?;
+        let has_affine = 1u32;
+        enc.set_kernel(&self.layernorm_f32)?;
+        enc.set_buffer(0, x_f32)?;
+        enc.set_buffer(1, w_f32)?;
+        enc.set_buffer(2, b_f32)?;
+        enc.set_buffer(3, y_f32)?;
+        enc.set_bytes(4, &r_u)?;
+        enc.set_bytes(5, &c_u)?;
+        enc.set_bytes(6, &eps)?;
+        enc.set_bytes(7, &has_affine)?;
+        enc.dispatch_threadgroups((rows, 1, 1), (128, 1, 1))
+    }
+
+    /// Encodes FP32 split SwiGLU `out[i] = silu(gate[i]) * up[i]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel dispatch errors.
+    pub fn swiglu_f32(
+        &self,
+        enc: &mut B::Batch,
+        gate_f32: B::View<'_>,
+        up_f32: B::View<'_>,
+        out_f32: B::View<'_>,
+        count: usize,
+    ) -> CoreResult<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let n_u = to_u32("swiglu_f32.n", count)?;
+        enc.set_kernel(&self.swiglu_f32)?;
+        enc.set_buffer(0, gate_f32)?;
+        enc.set_buffer(1, up_f32)?;
+        enc.set_buffer(2, out_f32)?;
+        enc.set_bytes(3, &n_u)?;
+        enc.dispatch_threads((count, 1, 1), (count.min(256), 1, 1))
+    }
+
+    /// Encodes elementwise FP32 -> BF16 cast.
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel dispatch errors.
+    pub fn f32_to_bf16(
+        &self,
+        enc: &mut B::Batch,
+        src_f32: B::View<'_>,
+        dst_bf16: B::View<'_>,
+        count: usize,
+    ) -> CoreResult<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let n_u = to_u32("f32_to_bf16.n", count)?;
+        enc.set_kernel(&self.f32_to_bf16)?;
+        enc.set_buffer(0, src_f32)?;
+        enc.set_buffer(1, dst_bf16)?;
+        enc.set_bytes(2, &n_u)?;
+        enc.dispatch_threadgroups((count.div_ceil(256), 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes elementwise BF16 -> FP32 cast.
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel dispatch errors.
+    pub fn bf16_to_f32(
+        &self,
+        enc: &mut B::Batch,
+        src_bf16: B::View<'_>,
+        dst_f32: B::View<'_>,
+        count: usize,
+    ) -> CoreResult<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let n_u = to_u32("bf16_to_f32.n", count)?;
+        enc.set_kernel(&self.bf16_to_f32)?;
+        enc.set_buffer(0, src_bf16)?;
+        enc.set_buffer(1, dst_f32)?;
+        enc.set_bytes(2, &n_u)?;
+        enc.dispatch_threadgroups((count.div_ceil(256), 1, 1), (256, 1, 1))
+    }
+
+    /// Returns a 64-byte zeroed dummy GPU buffer view for unused optional kernel bindings.
+    #[must_use]
+    pub fn dummy_view(&self) -> B::View<'_> {
+        self.dummy_buf.view()
     }
 }
