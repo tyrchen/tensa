@@ -12,6 +12,85 @@ use crate::ServeArgs;
 #[cfg(feature = "qwen4")]
 use crate::hub::{HubOptions, resolve_or_download_model};
 
+/// Returns the explicit model IDs requested via CLI `--*-model-dir` / `--lm-model` / `--tts-model`
+/// flags so `tensa serve --preload` loads only the user's requested models rather than every
+/// auto-discovered checkpoint in `HF_HOME` (`clade:RES-312`).
+pub fn explicit_serve_model_ids(args: &ServeArgs) -> Vec<String> {
+    let llm = &args.llm;
+    let media = &args.media;
+    let extra = &args.extra;
+    let mut ids = Vec::new();
+    #[cfg(feature = "train")]
+    if let Some(lm) = &extra.lm_model {
+        ids.push(extra.lm_model_id.clone().unwrap_or_else(|| lm.clone()));
+    }
+    #[cfg(feature = "qwen4")]
+    if llm.qwen4_model_dir.is_some() {
+        ids.push(llm.qwen4_model_id.clone());
+    }
+    #[cfg(feature = "gemma4")]
+    if llm.gemma4_model_dir.is_some() {
+        ids.push(llm.gemma4_model_id.clone());
+    }
+    #[cfg(feature = "inkling2")]
+    if llm.inkling2_model_dir.is_some() {
+        ids.push(llm.inkling2_model_id.clone());
+    }
+    #[cfg(feature = "nemotron")]
+    if llm.nemotron_model_dir.is_some() {
+        ids.push(llm.nemotron_model_id.clone());
+    }
+    #[cfg(feature = "asr")]
+    if media.asr_model_dir.is_some() {
+        ids.push(media.asr_model_id.clone());
+    }
+    #[cfg(feature = "tts")]
+    if media.tts_model.is_some() {
+        ids.push(media.tts_model_id.clone());
+    }
+    #[cfg(feature = "indextts")]
+    if media.indextts_model_dir.is_some() {
+        ids.push(media.indextts_model_id.clone());
+    }
+    #[cfg(feature = "cosyvoice3")]
+    if media.cosyvoice3_model_dir.is_some() {
+        ids.push(media.cosyvoice3_model_id.clone());
+    }
+    #[cfg(feature = "f5tts")]
+    if media.f5tts_model_dir.is_some() {
+        ids.push(media.f5tts_model_id.clone());
+    }
+    #[cfg(feature = "music")]
+    if media.music_model_dir.is_some() {
+        ids.push(media.music_model_id.clone());
+    }
+    #[cfg(feature = "video")]
+    if media.video_model_dir.is_some() {
+        ids.push(media.video_model_id.clone());
+    }
+    #[cfg(feature = "video")]
+    if media.wan_model_dir.is_some() {
+        ids.push(media.wan_model_id.clone());
+    }
+    #[cfg(feature = "image")]
+    if media.image_model_dir.is_some() {
+        ids.push(media.image_model_id.clone());
+    }
+    #[cfg(feature = "svg")]
+    if media.svg_model_dir.is_some() {
+        ids.push(media.svg_model_id.clone());
+    }
+    #[cfg(feature = "decide")]
+    if extra.decider_model_dir.is_some() {
+        ids.push(extra.decider_model_id.clone());
+    }
+    #[cfg(feature = "embed")]
+    if extra.embed_model_dir.is_some() {
+        ids.push(extra.embed_model_id.clone());
+    }
+    ids
+}
+
 /// Resolve startup flags and offline cache candidates before opening the runtime.
 pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
     let llm = &args.llm;

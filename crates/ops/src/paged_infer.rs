@@ -72,6 +72,31 @@ pub struct PagedGqaDecodeParams {
     pub _pad: u32,
 }
 
+/// Maximum KV split partitions supported by [`SharedPagedInferOps::paged_gqa_decode_splitkv_bf16`].
+pub const PAGED_SPLITKV_MAX_SPLITS: usize = 32;
+
+/// `#[repr(C)]` parameters for two-pass Split-KV `paged_gqa_decode_splitkv_{pass1,reduce}_bf16`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PagedGqaSplitKvParams {
+    /// Number of query rows (`B_bucket` during decode).
+    pub num_queries: u32,
+    /// Number of query attention heads.
+    pub n_heads: u32,
+    /// Number of KV attention heads (`n_heads % n_kv_heads == 0`).
+    pub n_kv_heads: u32,
+    /// Per-head dimension (`<= 256`).
+    pub head_dim: u32,
+    /// Row stride of `block_tables` in block IDs (`max_blocks_per_seq`).
+    pub max_blocks_per_seq: u32,
+    /// Physical KV block size (`16`).
+    pub block_size: u32,
+    /// Attention scale (`1.0 / sqrt(query_pre_attn_scalar)`).
+    pub scale: f32,
+    /// Number of KV splits across the Z grid dimension (`1..=PAGED_SPLITKV_MAX_SPLITS`).
+    pub num_splits: u32,
+}
+
 /// `#[repr(C)]` parameters for `paged_gather_rows_bf16`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,10 +150,29 @@ pub struct GumbelMaxRowsParams {
 const _: () = {
     assert!(size_of::<PagedKvScatterParams>() == 16 && align_of::<PagedKvScatterParams>() == 4);
     assert!(size_of::<PagedGqaDecodeParams>() == 32 && align_of::<PagedGqaDecodeParams>() == 4);
+    assert!(size_of::<PagedGqaSplitKvParams>() == 32 && align_of::<PagedGqaSplitKvParams>() == 4);
     assert!(size_of::<GatherRowsParams>() == 16 && align_of::<GatherRowsParams>() == 4);
     assert!(size_of::<ArgmaxRowsParams>() == 16 && align_of::<ArgmaxRowsParams>() == 4);
     assert!(size_of::<GumbelMaxRowsParams>() == 32 && align_of::<GumbelMaxRowsParams>() == 4);
 };
+
+/// Recommended Split-KV partition count for bucketed decode (`num_queries`, `n_heads`),
+/// targeting `>= 256` active CTAs to saturate wide SM80/SM120 GPUs while remaining strictly
+/// invariant to runtime `kv_len` for CUDA Graph compatibility (`clade:RES-312`).
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn recommended_splitkv_splits(num_queries: usize, n_heads: usize) -> u32 {
+    let base_ctas = num_queries.saturating_mul(n_heads);
+    if base_ctas == 0 || base_ctas >= 256 {
+        return 1;
+    }
+    let raw = 512_usize
+        .div_ceil(base_ctas)
+        .clamp(1, PAGED_SPLITKV_MAX_SPLITS);
+    // Round down to a clean power of two (1, 2, 4, 8, 16, 32).
+    let pow2 = 1_usize << (usize::BITS - 1 - raw.leading_zeros());
+    pow2.clamp(1, PAGED_SPLITKV_MAX_SPLITS) as u32
+}
 
 /// Recommended stage-1 reduction block count per row for `[rows, vocab_size]` argmax / sampling.
 #[must_use]
@@ -145,6 +189,8 @@ pub struct SharedPagedInferOps<B: Backend> {
     paged_kv_scatter_bf16: B::Kernel,
     paged_kv_scatter_fp8: B::Kernel,
     paged_gqa_decode_bf16: B::Kernel,
+    paged_gqa_decode_splitkv_pass1_bf16: Option<B::Kernel>,
+    paged_gqa_decode_splitkv_reduce_bf16: Option<B::Kernel>,
     paged_gqa_decode_fp8: B::Kernel,
     gather_rows_bf16: B::Kernel,
     argmax_stage1_bf16: B::Kernel,
@@ -170,12 +216,26 @@ impl<B: Backend> SharedPagedInferOps<B> {
             paged_kv_scatter_bf16: lib.kernel("paged_kv_scatter_bf16")?,
             paged_kv_scatter_fp8: lib.kernel("paged_kv_scatter_fp8")?,
             paged_gqa_decode_bf16: lib.kernel("paged_gqa_decode_bf16")?,
+            paged_gqa_decode_splitkv_pass1_bf16: lib
+                .kernel("paged_gqa_decode_splitkv_pass1_bf16")
+                .ok(),
+            paged_gqa_decode_splitkv_reduce_bf16: lib
+                .kernel("paged_gqa_decode_splitkv_reduce_bf16")
+                .ok(),
             paged_gqa_decode_fp8: lib.kernel("paged_gqa_decode_fp8")?,
             gather_rows_bf16: lib.kernel("paged_gather_rows_bf16")?,
             argmax_stage1_bf16: lib.kernel("paged_argmax_rows_stage1_bf16")?,
             gumbel_max_stage1_bf16: lib.kernel("paged_gumbel_max_rows_stage1_bf16")?,
             argmax_stage2_f32: lib.kernel("paged_argmax_rows_stage2_f32")?,
         })
+    }
+
+    /// Returns whether two-pass Split-KV BF16 paged GQA decode kernels are available on this
+    /// backend.
+    #[must_use]
+    pub const fn has_splitkv_bf16(&self) -> bool {
+        self.paged_gqa_decode_splitkv_pass1_bf16.is_some()
+            && self.paged_gqa_decode_splitkv_reduce_bf16.is_some()
     }
 
     /// Scatters BF16 K/V rows `[num_tokens, n_kv_heads, head_dim]` into block-paged layer pools
@@ -306,6 +366,119 @@ impl<B: Backend> SharedPagedInferOps<B> {
         enc.dispatch_threadgroups(
             (params.n_heads as usize, params.num_queries as usize, 1),
             (128, 1, 1),
+        )
+    }
+
+    /// Runs two-pass Split-KV FlashDecoding over BF16 physical block pools (`clade:RES-312`).
+    ///
+    /// Falls back transparently to single-pass [`Self::paged_gqa_decode_bf16`] when `num_splits <=
+    /// 1` or when the backend does not provide dedicated Split-KV kernels (CPU / Metal).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid head geometry, block size, or split count.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paged_gqa_decode_splitkv_bf16<E: tensa_core::CommandList + KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        q: B::View<'_>,
+        k_pool: B::View<'_>,
+        v_pool: B::View<'_>,
+        block_tables: B::View<'_>,
+        query_seq_idx: B::View<'_>,
+        query_kv_len: B::View<'_>,
+        split_m: B::View<'_>,
+        split_l: B::View<'_>,
+        split_o: B::View<'_>,
+        out: B::View<'_>,
+        params: PagedGqaDecodeParams,
+        num_splits: u32,
+    ) -> Result<()> {
+        if params.num_queries == 0 || params.n_heads == 0 {
+            return Ok(());
+        }
+        validate_paged_gqa_params("paged_gqa_decode_splitkv_bf16", &params)?;
+        if num_splits <= 1
+            || (num_splits as usize) > PAGED_SPLITKV_MAX_SPLITS
+            || !self.has_splitkv_bf16()
+        {
+            return self.paged_gqa_decode_bf16(
+                enc,
+                q,
+                k_pool,
+                v_pool,
+                block_tables,
+                query_seq_idx,
+                query_kv_len,
+                out,
+                params,
+            );
+        }
+        let Some(pass1) = self.paged_gqa_decode_splitkv_pass1_bf16.as_ref() else {
+            return self.paged_gqa_decode_bf16(
+                enc,
+                q,
+                k_pool,
+                v_pool,
+                block_tables,
+                query_seq_idx,
+                query_kv_len,
+                out,
+                params,
+            );
+        };
+        let Some(reduce) = self.paged_gqa_decode_splitkv_reduce_bf16.as_ref() else {
+            return self.paged_gqa_decode_bf16(
+                enc,
+                q,
+                k_pool,
+                v_pool,
+                block_tables,
+                query_seq_idx,
+                query_kv_len,
+                out,
+                params,
+            );
+        };
+        let sp = PagedGqaSplitKvParams {
+            num_queries: params.num_queries,
+            n_heads: params.n_heads,
+            n_kv_heads: params.n_kv_heads,
+            head_dim: params.head_dim,
+            max_blocks_per_seq: params.max_blocks_per_seq,
+            block_size: params.block_size,
+            scale: params.scale,
+            num_splits,
+        };
+        enc.set_kernel(pass1)?;
+        enc.set_buffer(0, q)?;
+        enc.set_buffer(1, k_pool)?;
+        enc.set_buffer(2, v_pool)?;
+        enc.set_buffer(3, block_tables)?;
+        enc.set_buffer(4, query_seq_idx)?;
+        enc.set_buffer(5, query_kv_len)?;
+        enc.set_buffer(6, B::reborrow(split_m))?;
+        enc.set_buffer(7, B::reborrow(split_l))?;
+        enc.set_buffer(8, B::reborrow(split_o))?;
+        enc.set_bytes(9, &sp)?;
+        enc.dispatch_threadgroups(
+            (
+                params.n_heads as usize,
+                params.num_queries as usize,
+                num_splits as usize,
+            ),
+            (128, 1, 1),
+        )?;
+        enc.barrier()?;
+        enc.set_kernel(reduce)?;
+        enc.set_buffer(0, split_m)?;
+        enc.set_buffer(1, split_l)?;
+        enc.set_buffer(2, split_o)?;
+        enc.set_buffer(3, out)?;
+        enc.set_bytes(4, &sp)?;
+        enc.dispatch_threadgroups(
+            (params.n_heads as usize, params.num_queries as usize, 1),
+            (32, 1, 1),
         )
     }
 

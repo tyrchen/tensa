@@ -929,6 +929,13 @@ struct OpenAiMessage {
     content: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LmStreamOptions {
+    #[serde(default)]
+    include_usage: bool,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LmChatRequest {
@@ -948,9 +955,29 @@ pub(crate) struct LmChatRequest {
     #[serde(default)]
     stream: bool,
     #[serde(default)]
+    stream_options: Option<LmStreamOptions>,
+    #[serde(default)]
     adapter: Option<String>,
     #[serde(default)]
     cartridge: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    stop: Option<serde_json::Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    n: Option<usize>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    user: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1416,6 +1443,9 @@ pub(crate) async fn chat_for_mounted_adapter(
         .get("stream")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let stream_options = obj
+        .get("stream_options")
+        .and_then(|v| serde_json::from_value::<LmStreamOptions>(v.clone()).ok());
 
     let req = LmChatRequest {
         model: Some(response_model),
@@ -1426,6 +1456,13 @@ pub(crate) async fn chat_for_mounted_adapter(
         top_k,
         seed,
         stream,
+        stream_options,
+        reasoning_effort: None,
+        stop: None,
+        n: None,
+        frequency_penalty: None,
+        presence_penalty: None,
+        user: None,
         adapter: forced_adapter,
         cartridge: None,
     };
@@ -1569,18 +1606,26 @@ pub(crate) async fn chat_for_service(svc: &CausalLmService, req: LmChatRequest) 
             Closed,
         }
 
+        let include_usage = req.stream_options.is_none_or(|s| s.include_usage);
         let sse_stream = stream::unfold(
-            (srx, SsePhase::Streaming, completion_id, resp_model, created),
-            |(mut rx, phase, cid, model_name, ts)| async move {
+            (
+                srx,
+                SsePhase::Streaming,
+                completion_id,
+                resp_model,
+                created,
+                include_usage,
+            ),
+            |(mut rx, phase, cid, model_name, ts, emit_usage)| async move {
                 match phase {
                     SsePhase::Closed => None,
                     SsePhase::SendDone => Some((
                         Ok::<Event, Infallible>(Event::default().data("[DONE]")),
-                        (rx, SsePhase::Closed, cid, model_name, ts),
+                        (rx, SsePhase::Closed, cid, model_name, ts, emit_usage),
                     )),
                     SsePhase::Streaming => match rx.recv().await {
                         Some(ev) if ev.finished => {
-                            let chunk = serde_json::json!({
+                            let mut chunk = serde_json::json!({
                                 "id": cid,
                                 "object": "chat.completion.chunk",
                                 "created": ts,
@@ -1590,15 +1635,20 @@ pub(crate) async fn chat_for_service(svc: &CausalLmService, req: LmChatRequest) 
                                     "delta": {},
                                     "finish_reason": ev.finish_reason,
                                 }],
-                                "usage": {
-                                    "prompt_tokens": ev.prompt_tokens,
-                                    "completion_tokens": ev.completion_tokens,
-                                    "total_tokens": ev.prompt_tokens + ev.completion_tokens,
-                                }
                             });
+                            if emit_usage && let Some(obj) = chunk.as_object_mut() {
+                                obj.insert(
+                                    "usage".to_owned(),
+                                    serde_json::json!({
+                                        "prompt_tokens": ev.prompt_tokens,
+                                        "completion_tokens": ev.completion_tokens,
+                                        "total_tokens": ev.prompt_tokens + ev.completion_tokens,
+                                    }),
+                                );
+                            }
                             Some((
                                 Ok::<Event, Infallible>(Event::default().data(chunk.to_string())),
-                                (rx, SsePhase::SendDone, cid, model_name, ts),
+                                (rx, SsePhase::SendDone, cid, model_name, ts, emit_usage),
                             ))
                         }
                         Some(ev) => {
@@ -1615,12 +1665,12 @@ pub(crate) async fn chat_for_service(svc: &CausalLmService, req: LmChatRequest) 
                             });
                             Some((
                                 Ok::<Event, Infallible>(Event::default().data(chunk.to_string())),
-                                (rx, SsePhase::Streaming, cid, model_name, ts),
+                                (rx, SsePhase::Streaming, cid, model_name, ts, emit_usage),
                             ))
                         }
                         None => Some((
                             Ok::<Event, Infallible>(Event::default().data("[DONE]")),
-                            (rx, SsePhase::Closed, cid, model_name, ts),
+                            (rx, SsePhase::Closed, cid, model_name, ts, emit_usage),
                         )),
                     },
                 }
@@ -1708,5 +1758,31 @@ mod tests {
 
         let ok = validate_artifact_path(allowed.to_str().expect("utf8"), Some(&allowed));
         assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn test_should_deserialize_openai_stream_options_and_optional_fields() {
+        let payload = serde_json::json!({
+            "model": "qwen3-1.7b-bf16",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 32,
+            "temperature": 0.0,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "reasoning_effort": "low",
+            "stop": ["\n\n"],
+            "n": 1,
+            "frequency_penalty": 0.0,
+            "presence_penalty": 0.0,
+            "user": "bench"
+        });
+        let req: LmChatRequest = serde_json::from_value(payload).expect("deserialize");
+        assert!(req.stream);
+        assert_eq!(
+            req.stream_options,
+            Some(LmStreamOptions {
+                include_usage: true
+            })
+        );
     }
 }

@@ -3934,10 +3934,13 @@ impl<B: Backend> SharedTrainOps<B> {
             static NO_80K_FWD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let no_80k =
                 *NO_80K_FWD.get_or_init(|| std::env::var_os("TENSA_SDPA_FWD_NO_64K").is_some());
+            // Require >= 2x 80 KiB SMEM per SM (A100 164 KiB / H100 228 KiB) so the 80 KiB kernel
+            // keeps 2 CTAs/SM; 100 KiB SMEM GPUs (Blackwell SM 12.0 / Ada SM 8.9) run the 48 KiB
+            // kernel for 2 CTAs/SM occupancy and 2x grid parallelism (`clade:RES-312`).
             let use_80k_fwd = !no_80k
                 && params.head_dim > 64
                 && params.head_dim <= 128
-                && self.max_dynamic_smem_bytes >= FA2_FWD_80K_SMEM
+                && self.max_dynamic_smem_bytes >= 2 * FA2_FWD_80K_SMEM
                 && self.sdpa_fwd_causal_fa2_d128_64k_bf16.is_some();
             let fa2_kernel = if params.head_dim <= 64 {
                 self.sdpa_fwd_causal_fa2_d64_bf16.as_ref()
