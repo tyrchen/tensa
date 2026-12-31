@@ -867,10 +867,17 @@ impl MovieRollGpu {
                 || s.x_scales.byte_len() < x_sc_bytes
                 || s.acc_i32.byte_len() < acc_bytes
         }) {
+            // Grow each buffer monotonically (high-watermark) so alternating shapes within a
+            // single ScopedBatch (e.g. FC1 large N vs FC2 large K) never ping-pong reallocate
+            // and pin dozens of GB of stale scratch allocations until batch commit.
+            let prev = guard.as_ref();
+            let x_i8_cap = x_i8_bytes.max(prev.map_or(16, |s| s.x_i8.byte_len()));
+            let x_sc_cap = x_sc_bytes.max(prev.map_or(16, |s| s.x_scales.byte_len()));
+            let acc_cap = acc_bytes.max(prev.map_or(16, |s| s.acc_i32.byte_len()));
             *guard = Some(crate::gpu::Int8W8A8Scratch {
-                x_i8: self.alloc_buffer(x_i8_bytes)?,
-                x_scales: self.alloc_buffer(x_sc_bytes)?,
-                acc_i32: self.alloc_buffer(acc_bytes)?,
+                x_i8: self.alloc_buffer(x_i8_cap)?,
+                x_scales: self.alloc_buffer(x_sc_cap)?,
+                acc_i32: self.alloc_buffer(acc_cap)?,
             });
         }
         let scratch = guard

@@ -811,10 +811,10 @@ impl MovieRollGpu {
         let scale = 1.0_f32 / (head_dim as f32).sqrt();
         #[cfg(feature = "cuda")]
         if self.rt.compute_capability() >= (8, 0) && q_len >= 16 && k_len >= 16 {
-            let (pipe, bq, threads) = if head_dim <= 64 {
-                (&self.sdpa_fa2_d64_bf16, 64usize, 128usize)
+            let pipe = if head_dim <= 64 {
+                &self.sdpa_fa2_d64_bf16
             } else {
-                (&self.sdpa_fa2_d128_bf16, 128usize, 256usize)
+                &self.sdpa_fa2_d128_bf16
             };
             batch.set_pipeline(pipe);
             batch.set_slice(0, q);
@@ -826,7 +826,7 @@ impl MovieRollGpu {
             batch.set_bytes(6, &h_u);
             batch.set_bytes(7, &d_u);
             batch.set_bytes(8, &scale);
-            batch.dispatch_threadgroups((heads_num, q_len.div_ceil(bq), 1), (threads, 1, 1));
+            batch.dispatch_threadgroups((heads_num, q_len.div_ceil(64), 1), (128, 1, 1));
             return Ok(());
         }
         #[cfg(all(target_os = "macos", not(feature = "cuda")))]

@@ -1229,7 +1229,7 @@ static __device__ __forceinline__ void mr_causal_gqa_fa2_impl(
 }
 #endif
 
-TENSA_KERNEL_BOUNDS(256, 1) mr_sdpa_fa2_d128_bf16(
+TENSA_KERNEL_BOUNDS(128, 2) mr_sdpa_fa2_d128_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* __restrict__ q,
     const bf16_t* __restrict__ k,
@@ -1242,7 +1242,7 @@ TENSA_KERNEL_BOUNDS(256, 1) mr_sdpa_fa2_d128_bf16(
     float scale
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    mr_sdpa_fa2_impl<128u, 64u, 128u, 256u>(
+    mr_sdpa_fa2_impl<128u, 64u, 64u, 128u>(
         q, k, v, out, q_len, k_len, heads_num, head_dim, scale, threadgroup_position_in_grid());
 #endif
 }
