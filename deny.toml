@@ -307,6 +307,11 @@ expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
 
 [[licenses.clarify]]
+crate = "tensa-model-kit"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
 crate = "tensa-nn"
 expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
