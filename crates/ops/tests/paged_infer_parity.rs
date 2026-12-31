@@ -466,9 +466,9 @@ fn test_should_match_cuda_paged_prefill_fa2_and_fused_qkv_norm_rope_scatter() {
         let pos_ids_h: Vec<u32> = vec![0, 3, 17, 42, 0];
         let slot_map_h: Vec<u32> = vec![
             2 * (bs as u32) + 1,
-            0 * (bs as u32) + 7,
+            7,
             3 * (bs as u32) + 15,
-            1 * (bs as u32) + 0,
+            bs as u32,
             PAGED_SCATTER_SKIP_SLOT,
         ];
         let mut cos_h = vec![0.0_f32; max_pos * half_d];
