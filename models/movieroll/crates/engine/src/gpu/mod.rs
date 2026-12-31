@@ -145,6 +145,12 @@ pub struct MovieRollGpu {
     pub(crate) sparge_select_kblocks: ActiveKernel,
     #[cfg(feature = "cuda")]
     pub(crate) sdpa_sage_i8_d128_bf16: ActiveKernel,
+    #[cfg(feature = "cuda")]
+    pub(crate) sage_v_absmax_part_bf16: ActiveKernel,
+    #[cfg(feature = "cuda")]
+    pub(crate) sage_quant_pack_v_fp8: ActiveKernel,
+    #[cfg(feature = "cuda")]
+    pub(crate) sdpa_sage2_fp8_d128_bf16: ActiveKernel,
     /// Reusable BF16 scratch buffer for streaming rowwise INT8 -> BF16 fallback dequantization on
     /// CUDA GPUs below SM75 or when cuBLASLt is disabled (macOS Metal uses fused on-the-fly INT8).
     #[cfg(feature = "cuda")]
@@ -176,6 +182,8 @@ pub(crate) struct SageSpargeScratch {
     pub(crate) k_mean: SharedBuffer,
     pub(crate) active_k_blocks: SharedBuffer,
     pub(crate) active_k_counts: SharedBuffer,
+    pub(crate) v_fp8_t: SharedBuffer,
+    pub(crate) v_scales: SharedBuffer,
 }
 
 impl std::fmt::Debug for MovieRollGpu {
@@ -304,6 +312,12 @@ impl MovieRollGpu {
         let sparge_select_kblocks = rt.pipeline("mr_sparge_select_kblocks")?;
         #[cfg(feature = "cuda")]
         let sdpa_sage_i8_d128_bf16 = rt.pipeline("mr_sdpa_sage_i8_d128_bf16")?;
+        #[cfg(feature = "cuda")]
+        let sage_v_absmax_part_bf16 = rt.pipeline("mr_sage_v_absmax_part_bf16")?;
+        #[cfg(feature = "cuda")]
+        let sage_quant_pack_v_fp8 = rt.pipeline("mr_sage_quant_pack_v_fp8")?;
+        #[cfg(feature = "cuda")]
+        let sdpa_sage2_fp8_d128_bf16 = rt.pipeline("mr_sdpa_sage2_fp8_d128_bf16")?;
 
         Ok(Self {
             rt,
@@ -403,6 +417,12 @@ impl MovieRollGpu {
             sparge_select_kblocks,
             #[cfg(feature = "cuda")]
             sdpa_sage_i8_d128_bf16,
+            #[cfg(feature = "cuda")]
+            sage_v_absmax_part_bf16,
+            #[cfg(feature = "cuda")]
+            sage_quant_pack_v_fp8,
+            #[cfg(feature = "cuda")]
+            sdpa_sage2_fp8_d128_bf16,
             #[cfg(feature = "cuda")]
             dequant_scratch: Mutex::new(None),
             #[cfg(feature = "cuda")]

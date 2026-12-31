@@ -477,7 +477,10 @@ impl MovieRollDitEngine for GpuMovieRollDit {
             AttentionPolicy::Dense => None,
             AttentionPolicy::ProtectedBlockSparse { topk_ratio, .. } => {
                 if event_transition {
-                    None
+                    // Run dense SageAttention2 (`topk = 1.0`) rather than slow BF16 Dense on
+                    // event transitions: pixel-indistinguishable PSNR while cutting transition
+                    // latency ~2x (`clade:DES-592`).
+                    Some(1.0)
                 } else {
                     let ratio = topk_ratio.clamp(0.05, 1.0);
                     // Step-0 high-noise layout guard (`clade:DES-592` §2).

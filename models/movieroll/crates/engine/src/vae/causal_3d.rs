@@ -801,8 +801,15 @@ impl GpuStreamingCausalVae3d {
             total_t
         };
         let keep_old = new_t_k.saturating_sub(t).min(prev_t);
-        let new_k_rows = new_t_k * hw;
-        let k_pad = new_k_rows.next_multiple_of(8);
+        // Pre-pad `k_all`/`v_all` to the full sliding window capacity (`max_frames`, e.g. 32)
+        // so `try_vae_causal_attn_tensorcore_cuda` uses a single fixed cuBLASLt GEMM shape across
+        // all chunks and never triggers per-chunk heuristic autotune stalls (`clade:DES-592`).
+        let cap_t = if max_frames > 0 {
+            max_frames.max(new_t_k)
+        } else {
+            new_t_k
+        };
+        let k_pad = (cap_t * hw).next_multiple_of(8);
         let k_all = Arc::new(self.gpu.alloc_zeroed_buffer(k_pad * c * 2)?);
         let v_all = Arc::new(self.gpu.alloc_zeroed_buffer(k_pad * c * 2)?);
 

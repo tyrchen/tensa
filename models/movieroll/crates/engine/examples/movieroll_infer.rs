@@ -45,6 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut stream_fmp4 = false;
     let mut attention_mode = "dense".to_owned();
     let mut sparge_topk: f32 = 0.25;
+    let mut dense_transition: Option<usize> = None;
     let mut steps_override: Option<usize> = None;
 
     let mut i = 0;
@@ -70,6 +71,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--stream-fmp4" => stream_fmp4 = true,
             "--attention" => attention_mode = next_val(&mut i, "--attention")?,
             "--sparge-topk" => sparge_topk = next_val(&mut i, "--sparge-topk")?.parse()?,
+            "--dense-transition" => {
+                dense_transition = Some(next_val(&mut i, "--dense-transition")?.parse()?);
+            }
             "--steps" => steps_override = Some(next_val(&mut i, "--steps")?.parse()?),
             other => return Err(format!("unknown argument `{other}`").into()),
         }
@@ -168,6 +172,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut mr_cfg = paths.config;
     if let Some(steps) = steps_override {
+        mr_cfg.window_size = steps;
         if steps == 4 {
             mr_cfg.denoising_step_list = Some(vec![1000, 750, 500, 250]);
         } else if steps == 5 {
@@ -184,7 +189,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         "sparge" => AttentionPolicy::ProtectedBlockSparse {
             topk_ratio: sparge_topk.clamp(0.05, 1.0),
-            dense_transition_windows: mr_cfg.window_size,
+            dense_transition_windows: dense_transition.unwrap_or(1),
         },
         other => {
             return Err(

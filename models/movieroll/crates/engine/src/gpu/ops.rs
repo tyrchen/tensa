@@ -376,36 +376,51 @@ impl MovieRollGpu {
         }
         let hist_t = t_k.saturating_sub(t_q);
         let scale = 1.0_f32 / (c_dim as f32).sqrt();
+        // Use a single fixed `k_pad` matching the pre-padded `k`/`v` capacity (e.g. `32 * hw`)
+        // across all `tq` frames and chunks so `cuBLASLt` compiles only ONE `(NT, NN)` plan
+        // instead of autotuning 30+ distinct shapes across rounds 6..12 (`clade:DES-592`).
+        let min_k_pad = (t_k * hw).next_multiple_of(8);
+        let buf_k_rows = (k.len().min(v.len()) / (c_dim * 2)) & !7usize;
+        let scores_k_rows = (scores_scratch.byte_len() / (hw * 2)) & !7usize;
+        let fixed_k_pad = buf_k_rows.min(scores_k_rows);
+        if fixed_k_pad < min_k_pad {
+            return Ok(false);
+        }
+        let k_f = k.subslice(0, fixed_k_pad * c_dim * 2)?;
+        let v_f = v.subslice(0, fixed_k_pad * c_dim * 2)?;
+        let s_f = BufferSlice::whole(scores_scratch).subslice(0, hw * fixed_k_pad * 2)?;
+        let nt_desc = tensa_core::GemmDescriptor {
+            layout: tensa_core::GemmLayout::Nt,
+            in_dtype: tensa_core::DType::BF16,
+            out_dtype: tensa_core::DType::BF16,
+            m: hw,
+            n: fixed_k_pad,
+            k: c_dim,
+            alpha: 1.0,
+            beta: 0.0,
+        };
+        let nn_desc = tensa_core::GemmDescriptor {
+            layout: tensa_core::GemmLayout::Nn,
+            in_dtype: tensa_core::DType::BF16,
+            out_dtype: tensa_core::DType::BF16,
+            m: hw,
+            n: c_dim,
+            k: fixed_k_pad,
+            alpha: 1.0,
+            beta: 0.0,
+        };
+        let rows_u = u32::try_from(hw)
+            .map_err(|_| MovieRollError::Invariant("hw overflows u32".to_owned()))?;
+        let stride_u = u32::try_from(fixed_k_pad)
+            .map_err(|_| MovieRollError::Invariant("k_pad overflows u32".to_owned()))?;
         for tq in 0..t_q {
             let max_k_rows = ((hist_t + tq + 1) * hw).min(t_k * hw);
-            let k_pad = max_k_rows.next_multiple_of(8);
-            if k_pad * c_dim * 2 > k.len() || k_pad * c_dim * 2 > v.len() {
-                return Ok(false);
-            }
             let q_f = q.subslice(tq * hw * c_dim * 2, hw * c_dim * 2)?;
-            let k_f = k.subslice(0, k_pad * c_dim * 2)?;
-            let v_f = v.subslice(0, k_pad * c_dim * 2)?;
             let o_f = out.subslice(tq * hw * c_dim * 2, hw * c_dim * 2)?;
-            let s_f = BufferSlice::whole(scores_scratch).subslice(0, hw * k_pad * 2)?;
-
-            let nt_desc = tensa_core::GemmDescriptor {
-                layout: tensa_core::GemmLayout::Nt,
-                in_dtype: tensa_core::DType::BF16,
-                out_dtype: tensa_core::DType::BF16,
-                m: hw,
-                n: k_pad,
-                k: c_dim,
-                alpha: 1.0,
-                beta: 0.0,
-            };
             if !batch.try_encode_gemm(q_f, k_f, None, s_f, nt_desc)? {
                 return Ok(false);
             }
 
-            let rows_u = u32::try_from(hw)
-                .map_err(|_| MovieRollError::Invariant("hw overflows u32".to_owned()))?;
-            let stride_u = u32::try_from(k_pad)
-                .map_err(|_| MovieRollError::Invariant("k_pad overflows u32".to_owned()))?;
             let valid_u = u32::try_from(max_k_rows)
                 .map_err(|_| MovieRollError::Invariant("max_k_rows overflows u32".to_owned()))?;
             batch.set_pipeline(&self.row_softmax_scale_bf16);
@@ -416,16 +431,6 @@ impl MovieRollGpu {
             batch.set_bytes(4, &scale);
             batch.dispatch_threadgroups((hw, 1, 1), (256, 1, 1));
 
-            let nn_desc = tensa_core::GemmDescriptor {
-                layout: tensa_core::GemmLayout::Nn,
-                in_dtype: tensa_core::DType::BF16,
-                out_dtype: tensa_core::DType::BF16,
-                m: hw,
-                n: c_dim,
-                k: k_pad,
-                alpha: 1.0,
-                beta: 0.0,
-            };
             if !batch.try_encode_gemm(s_f, v_f, None, o_f, nn_desc)? {
                 return Ok(false);
             }
@@ -1566,7 +1571,8 @@ impl MovieRollGpu {
 
         let n_qb = q_len.div_ceil(64);
         let n_kb = k_len.div_ceil(64);
-        let use_sparse = topk_ratio < 0.999 && n_kb > 4 && n_kb <= 1024;
+        let use_sparse = topk_ratio < 0.999 && n_kb > 4 && n_kb <= 2048;
+        let use_sage2_fp8 = self.supports_cuda_fp8_tensor_cores();
         let max_k = n_kb;
 
         let k_mean_part_bytes = (heads_num * 16 * 128 * 4).max(16);
@@ -1583,6 +1589,16 @@ impl MovieRollGpu {
         };
         let act_counts_bytes = if use_sparse {
             (heads_num * n_qb * 2).max(16)
+        } else {
+            16
+        };
+        let v_fp8_bytes = if use_sage2_fp8 {
+            (heads_num * n_kb * 128 * 64).max(16)
+        } else {
+            16
+        };
+        let v_sc_bytes = if use_sage2_fp8 {
+            (heads_num * 128 * 4).max(16)
         } else {
             16
         };
@@ -1619,6 +1635,12 @@ impl MovieRollGpu {
             if s.active_k_counts.byte_len() < act_counts_bytes {
                 s.active_k_counts = self.alloc_buffer(act_counts_bytes)?;
             }
+            if s.v_fp8_t.byte_len() < v_fp8_bytes {
+                s.v_fp8_t = self.alloc_buffer(v_fp8_bytes)?;
+            }
+            if s.v_scales.byte_len() < v_sc_bytes {
+                s.v_scales = self.alloc_buffer(v_sc_bytes)?;
+            }
         } else {
             *guard = Some(crate::gpu::SageSpargeScratch {
                 k_mean_part: self.alloc_buffer(k_mean_part_bytes)?,
@@ -1630,6 +1652,8 @@ impl MovieRollGpu {
                 k_mean: self.alloc_buffer(k_mean_bytes)?,
                 active_k_blocks: self.alloc_buffer(act_blocks_bytes)?,
                 active_k_counts: self.alloc_buffer(act_counts_bytes)?,
+                v_fp8_t: self.alloc_buffer(v_fp8_bytes)?,
+                v_scales: self.alloc_buffer(v_sc_bytes)?,
             });
         }
         let s = guard
@@ -1714,25 +1738,64 @@ impl MovieRollGpu {
             batch.dispatch_threadgroups((heads_num, n_qb, 1), (128, 1, 1));
         }
 
-        // 5. INT8 QK^T + BF16 PV Tensor Core FlashAttention-2
+        // 5. SageAttention2 (SM89+/SM120: INT8 QK^T + FP8 E4M3 P@V, 4 CTAs/SM) or SageAttention
+        //    (SM80: INT8 QK^T + BF16 P@V).
         let scale = 1.0_f32 / (head_dim as f32).sqrt();
         let is_sparse_u = u32::from(use_sparse);
-        batch.set_pipeline(&self.sdpa_sage_i8_d128_bf16);
-        batch.set_buffer(0, &s.q_i8, 0);
-        batch.set_buffer(1, &s.q_scales, 0);
-        batch.set_buffer(2, &s.k_i8, 0);
-        batch.set_buffer(3, &s.k_scales, 0);
-        batch.set_slice(4, v);
-        batch.set_buffer(5, &s.active_k_blocks, 0);
-        batch.set_buffer(6, &s.active_k_counts, 0);
-        batch.set_slice(7, out);
-        batch.set_bytes(8, &q_u);
-        batch.set_bytes(9, &k_u);
-        batch.set_bytes(10, &h_u);
-        batch.set_bytes(11, &max_k_u);
-        batch.set_bytes(12, &scale);
-        batch.set_bytes(13, &is_sparse_u);
-        batch.dispatch_threadgroups((heads_num, n_qb, 1), (128, 1, 1));
+        if use_sage2_fp8 {
+            // Reuse `s.k_mean_part` (already consumed by `mr_sage_quant_pool_k_bf16` on the FIFO
+            // stream) as the 16-partition V absmax buffer.
+            batch.set_pipeline(&self.sage_v_absmax_part_bf16);
+            batch.set_slice(0, v);
+            batch.set_buffer(1, &s.k_mean_part, 0);
+            batch.set_bytes(2, &k_u);
+            batch.set_bytes(3, &h_u);
+            batch.dispatch_threadgroups((heads_num, 16, 1), (128, 1, 1));
+
+            batch.set_pipeline(&self.sage_quant_pack_v_fp8);
+            batch.set_slice(0, v);
+            batch.set_buffer(1, &s.k_mean_part, 0);
+            batch.set_buffer(2, &s.v_fp8_t, 0);
+            batch.set_buffer(3, &s.v_scales, 0);
+            batch.set_bytes(4, &k_u);
+            batch.set_bytes(5, &h_u);
+            batch.dispatch_threadgroups((heads_num, n_kb, 1), (128, 1, 1));
+
+            batch.set_pipeline(&self.sdpa_sage2_fp8_d128_bf16);
+            batch.set_buffer(0, &s.q_i8, 0);
+            batch.set_buffer(1, &s.q_scales, 0);
+            batch.set_buffer(2, &s.k_i8, 0);
+            batch.set_buffer(3, &s.k_scales, 0);
+            batch.set_buffer(4, &s.v_fp8_t, 0);
+            batch.set_buffer(5, &s.v_scales, 0);
+            batch.set_buffer(6, &s.active_k_blocks, 0);
+            batch.set_buffer(7, &s.active_k_counts, 0);
+            batch.set_slice(8, out);
+            batch.set_bytes(9, &q_u);
+            batch.set_bytes(10, &k_u);
+            batch.set_bytes(11, &h_u);
+            batch.set_bytes(12, &max_k_u);
+            batch.set_bytes(13, &scale);
+            batch.set_bytes(14, &is_sparse_u);
+            batch.dispatch_threadgroups((heads_num, n_qb, 1), (128, 1, 1));
+        } else {
+            batch.set_pipeline(&self.sdpa_sage_i8_d128_bf16);
+            batch.set_buffer(0, &s.q_i8, 0);
+            batch.set_buffer(1, &s.q_scales, 0);
+            batch.set_buffer(2, &s.k_i8, 0);
+            batch.set_buffer(3, &s.k_scales, 0);
+            batch.set_slice(4, v);
+            batch.set_buffer(5, &s.active_k_blocks, 0);
+            batch.set_buffer(6, &s.active_k_counts, 0);
+            batch.set_slice(7, out);
+            batch.set_bytes(8, &q_u);
+            batch.set_bytes(9, &k_u);
+            batch.set_bytes(10, &h_u);
+            batch.set_bytes(11, &max_k_u);
+            batch.set_bytes(12, &scale);
+            batch.set_bytes(13, &is_sparse_u);
+            batch.dispatch_threadgroups((heads_num, n_qb, 1), (128, 1, 1));
+        }
         Ok(true)
     }
 
