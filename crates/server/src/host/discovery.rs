@@ -63,6 +63,8 @@ pub enum Family {
     FishAtd,
     /// Fish thinker component.
     FishThinker,
+    /// LLaDA3.0-Live end-to-end full-duplex speech-to-speech (`clade:RFC-175`).
+    Llada3Live,
     /// Strands Decider base.
     StrandsDecider,
     /// EmbeddingGemma 2.
@@ -93,6 +95,7 @@ impl Family {
             Self::UnlimitedSvg => "unlimited-svg",
             Self::FishAtd => "fish-atd",
             Self::FishThinker => "fish-thinker",
+            Self::Llada3Live => "llada3-live",
             Self::StrandsDecider => "strands-decider",
             Self::EmbeddingGemma2 => "embedding-gemma2",
             Self::CausalLm => "causal-lm",

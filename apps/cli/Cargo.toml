@@ -19,7 +19,7 @@ name = "tensa"
 path = "src/main.rs"
 
 [features]
-default = ["qwen4", "gemma4", "inkling2", "nemotron", "asr", "tts", "indextts", "cosyvoice3", "f5tts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
+default = ["qwen4", "gemma4", "inkling2", "nemotron", "asr", "tts", "indextts", "cosyvoice3", "f5tts", "music", "video", "image", "svg", "realtime", "llada3-live", "decide", "embed", "train"]
 gemma4 = [
     "dep:tensa-gemma4-backbone",
     "tensa-server-builtins/gemma4",
@@ -70,6 +70,9 @@ svg = [
 realtime = [
     "tts",
     "tensa-server-builtins/realtime",
+]
+llada3-live = [
+    "tensa-server-builtins/llada3-live",
 ]
 decide = [
     "dep:tensa-strands-decider",

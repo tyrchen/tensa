@@ -1001,6 +1001,49 @@ impl<B: Backend> SharedAudioInferOps<B> {
         enc.set_bytes(6, &params)?;
         enc.dispatch_threadgroups((raw_len.div_ceil(64), params.c_out as usize, 1), (64, 1, 1))
     }
+
+    /// Overlap-add col2im scatter after GEMM `Z[t_in, k * c_out] = X[t_in, c_in] @ W^T` for
+    /// Tensor Core / NAX-accelerated causal transposed 1D convolution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if `stride == 0` or `kernel_size < stride`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transconv1d_col2im<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        z_act: B::View<'_>,
+        bias: B::View<'_>,
+        overlap_in: B::View<'_>,
+        y: B::View<'_>,
+        overlap_out: B::View<'_>,
+        params: AudioInferCausalTransConv1dParams,
+    ) -> Result<()> {
+        if params.c_out == 0 || params.t_in == 0 {
+            return Ok(());
+        }
+        if params.stride == 0 || params.kernel_size < params.stride {
+            return Err(BackendError::InvalidArgs {
+                kernel: "SharedAudioInferOps::transconv1d_col2im",
+                reason: "stride must be > 0 and kernel_size >= stride".to_owned(),
+            });
+        }
+        let raw_len = (params.t_in as usize)
+            .checked_mul(params.stride as usize)
+            .and_then(|v| v.checked_add(params.right_pad as usize))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "SharedAudioInferOps::transconv1d_col2im",
+                reason: "output length overflow".to_owned(),
+            })?;
+        enc.set_kernel(&self.transconv1d_col2im)?;
+        enc.set_buffer(0, z_act)?;
+        enc.set_buffer(1, bias)?;
+        enc.set_buffer(2, overlap_in)?;
+        enc.set_buffer(3, y)?;
+        enc.set_buffer(4, overlap_out)?;
+        enc.set_bytes(5, &params)?;
+        enc.dispatch_threadgroups((raw_len.div_ceil(64), params.c_out as usize, 1), (64, 1, 1))
+    }
 }
 
 #[cfg(test)]

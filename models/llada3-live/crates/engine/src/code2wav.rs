@@ -9,13 +9,14 @@
 
 use std::{fmt, fs, path::Path, sync::Arc};
 
+use half::bf16;
 use safetensors::SafeTensors;
 use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
 use tensa_ops::{
     AudioInferAdaLnZeroParams, AudioInferAddCtParams, AudioInferBiasActParams,
     AudioInferBtdBctParams, AudioInferCacheExtractParams, AudioInferCausalConv1dParams,
-    AudioInferCausalTransConv1dParams, AudioInferElemActParams, AudioInferSnakeBetaParams,
-    InferPagedAttnParams, MlaRopeLayout,
+    AudioInferCausalTransConv1dParams, AudioInferConv1dIm2ColParams, AudioInferElemActParams,
+    AudioInferGemmOutToCtParams, AudioInferSnakeBetaParams, InferPagedAttnParams, MlaRopeLayout,
 };
 
 use crate::{
@@ -40,6 +41,9 @@ pub struct CausalConv1dWeights<B: Backend> {
     pub groups: usize,
     /// Convolution kernel `[c_out, c_in / groups, kernel_size]` FP32.
     pub weight: B::Buffer,
+    /// Optional BF16 mirror `[c_out, c_in * kernel_size]` for Metal 4 NAX / CUDA Tensor Core
+    /// `im2col + GEMM` acceleration on heavy BigVGAN convolutions (`groups == 1`).
+    pub weight_bf16: Option<B::Buffer>,
     /// Optional bias `[c_out]` FP32.
     pub bias: Option<B::Buffer>,
 }
@@ -54,7 +58,9 @@ impl<B: Backend> CausalConv1dWeights<B> {
     /// Total GPU bytes held by this convolution.
     #[must_use]
     pub fn memory_bytes(&self) -> usize {
-        self.weight.len_bytes() + self.bias.as_ref().map_or(0, DeviceBuffer::len_bytes)
+        self.weight.len_bytes()
+            + self.weight_bf16.as_ref().map_or(0, DeviceBuffer::len_bytes)
+            + self.bias.as_ref().map_or(0, DeviceBuffer::len_bytes)
     }
 }
 
@@ -71,6 +77,9 @@ pub struct CausalTransConv1dWeights<B: Backend> {
     pub stride: usize,
     /// Transposed convolution kernel `[c_in, c_out, kernel_size]` FP32.
     pub weight: B::Buffer,
+    /// Optional reshaped BF16 mirror `[kernel_size * c_out, c_in]` for Metal 4 NAX / CUDA Tensor
+    /// Core `GEMM + col2im` acceleration.
+    pub weight_bf16: Option<B::Buffer>,
     /// Optional bias `[c_out]` FP32.
     pub bias: Option<B::Buffer>,
 }
@@ -85,7 +94,9 @@ impl<B: Backend> CausalTransConv1dWeights<B> {
     /// Total GPU bytes held by this transposed convolution.
     #[must_use]
     pub fn memory_bytes(&self) -> usize {
-        self.weight.len_bytes() + self.bias.as_ref().map_or(0, DeviceBuffer::len_bytes)
+        self.weight.len_bytes()
+            + self.weight_bf16.as_ref().map_or(0, DeviceBuffer::len_bytes)
+            + self.bias.as_ref().map_or(0, DeviceBuffer::len_bytes)
     }
 }
 
@@ -972,6 +983,8 @@ struct Code2WavScratch<B: Backend> {
     cn_pw2_f32: B::Buffer,
     cn_out_bf16: B::Buffer,
     zero_bf16: B::Buffer,
+    conv_col_bf16: B::Buffer,
+    conv_out_bf16: B::Buffer,
     wav_out: B::Buffer,
 }
 
@@ -981,14 +994,20 @@ impl<B: Backend> Code2WavScratch<B> {
         let kv_w = cfg.num_key_value_heads * cfg.head_dim;
         let up_mult: usize = cfg.upsampling_ratios.iter().product();
         let max_up_t = max_frames * up_mult;
-        // Max intermediate [C, T] across upsample & BigVGAN stages
+        // Max intermediate [C, T] and im2col [T, C * 7] across upsample & BigVGAN stages
         let mut max_ct_elems = (cfg.codebook_dim.max(cfg.latent_dim)) * max_up_t;
+        let mut max_col_elems = cfg.latent_dim * 7 * max_up_t;
         let mut cur_t = max_up_t;
+        let mut max_gemm_out_elems = max_ct_elems;
         max_ct_elems = max_ct_elems.max(cfg.decoder_dim * cur_t);
         for (i, &r) in cfg.upsample_rates.iter().enumerate() {
             let out_d = cfg.decoder_dim >> (i + 1);
+            // TransConv GEMM output `[cur_t, (2 * r) * out_d]`
+            max_gemm_out_elems = max_gemm_out_elems.max(cur_t * (2 * r) * out_d);
             cur_t *= r;
             max_ct_elems = max_ct_elems.max(out_d * cur_t);
+            max_gemm_out_elems = max_gemm_out_elems.max(out_d * cur_t);
+            max_col_elems = max_col_elems.max(out_d * 7 * cur_t);
         }
         let max_wav_samples = max_frames * cfg.total_upsample();
 
@@ -1036,6 +1055,9 @@ impl<B: Backend> Code2WavScratch<B> {
             cn_out_bf16: dev
                 .alloc_zeroed_buffer(max_up_t * cfg.latent_dim * 2, Placement::Device)?,
             zero_bf16: dev.alloc_zeroed_buffer(4 * cfg.latent_dim * 2, Placement::Device)?,
+            conv_col_bf16: dev.alloc_zeroed_buffer(max_col_elems.max(64) * 2, Placement::Device)?,
+            conv_out_bf16: dev
+                .alloc_zeroed_buffer(max_gemm_out_elems.max(64) * 2, Placement::Device)?,
             wav_out: dev.alloc_zeroed_buffer(max_wav_samples * 4, Placement::Host)?,
         })
     }
@@ -1165,6 +1187,7 @@ impl<B: Backend> Code2WavDecoder<B> {
         // 2a. pre_conv: rvq_in [codebook_dim, T] -> ct_a [latent_dim, T]
         Self::encode_causal_conv1d(
             &self.ops,
+            &self.scratch,
             &self.weights.pre_conv,
             self.scratch
                 .rvq_in
@@ -1287,6 +1310,7 @@ impl<B: Backend> Code2WavDecoder<B> {
             // gamma * x + inp -> ct_a
             Self::encode_causal_conv1d(
                 &self.ops,
+                &self.scratch,
                 &cn.dwconv,
                 self.scratch.ct_b.slice(0, cfg.latent_dim * next_t * 4)?,
                 self.scratch.ct_a.slice(0, cfg.latent_dim * next_t * 4)?,
@@ -1471,6 +1495,7 @@ impl<B: Backend> Code2WavDecoder<B> {
         // 2d. BigVGAN init_conv: ct_a [latent_dim, cur_t] -> ct_b [decoder_dim, cur_t]
         Self::encode_causal_conv1d(
             &self.ops,
+            &self.scratch,
             &self.weights.init_conv,
             self.scratch.ct_a.slice(0, cfg.latent_dim * cur_t * 4)?,
             self.scratch.ct_b.slice(0, cfg.decoder_dim * cur_t * 4)?,
@@ -1503,6 +1528,7 @@ impl<B: Backend> Code2WavDecoder<B> {
             batch.barrier()?;
 
             // CausalTransConv1d with double-buffered overlap-add: ct_a -> ct_b
+            // Uses Metal 4 NAX / CUDA Tensor Core GEMM + col2im when `weight_bf16` is present.
             let next_t = cur_t * blk.transconv.stride;
             let bias_v = blk
                 .transconv
@@ -1511,25 +1537,70 @@ impl<B: Backend> Code2WavDecoder<B> {
                 .map_or_else(|| self.ops.dummy_view(), DeviceBuffer::view);
             {
                 let (ov_in, ov_out) = state.transconv_overlaps[blk_idx].views();
-                self.ops.audio.causal_transconv1d_step_f32(
-                    &mut batch,
-                    self.scratch.ct_a.slice(0, in_c * cur_t * 4)?,
-                    blk.transconv.weight.view(),
-                    bias_v,
-                    ov_in,
-                    self.scratch.ct_b.slice(0, out_c * next_t * 4)?,
-                    ov_out,
-                    AudioInferCausalTransConv1dParams {
-                        c_in: in_c as u32,
-                        c_out: out_c as u32,
-                        t_in: cur_t as u32,
-                        kernel_size: blk.transconv.kernel_size as u32,
-                        stride: blk.transconv.stride as u32,
-                        right_pad: blk.transconv.right_pad() as u32,
-                        has_bias: u32::from(blk.transconv.bias.is_some()),
-                        pad0: 0,
-                    },
-                )?;
+                let tc_params = AudioInferCausalTransConv1dParams {
+                    c_in: in_c as u32,
+                    c_out: out_c as u32,
+                    t_in: cur_t as u32,
+                    kernel_size: blk.transconv.kernel_size as u32,
+                    stride: blk.transconv.stride as u32,
+                    right_pad: blk.transconv.right_pad() as u32,
+                    has_bias: u32::from(blk.transconv.bias.is_some()),
+                    pad0: 0,
+                };
+                if let Some(ref w_bf16) = blk.transconv.weight_bf16
+                    && cur_t >= 4
+                {
+                    let x_bf16_bytes = cur_t * in_c * 2;
+                    let z_cols = blk.transconv.kernel_size * out_c;
+                    let z_bytes = cur_t * z_cols * 2;
+                    self.ops.audio.conv1d_im2col_f32_to_act(
+                        &mut batch,
+                        self.scratch.ct_a.slice(0, in_c * cur_t * 4)?,
+                        self.ops.dummy_view(),
+                        self.scratch.conv_col_bf16.slice(0, x_bf16_bytes)?,
+                        AudioInferConv1dIm2ColParams {
+                            c_in: in_c as u32,
+                            seq_len: cur_t as u32,
+                            t_start: 0,
+                            t_count: cur_t as u32,
+                            cache_len: 0,
+                            kernel_size: 1,
+                            dilation: 1,
+                            right_pad: 0,
+                        },
+                    )?;
+                    batch.barrier()?;
+                    self.ops.linear_bf16(
+                        &mut batch,
+                        self.scratch.conv_col_bf16.slice(0, x_bf16_bytes)?,
+                        w_bf16.view(),
+                        self.scratch.conv_out_bf16.slice(0, z_bytes)?,
+                        cur_t,
+                        in_c,
+                        z_cols,
+                    )?;
+                    batch.barrier()?;
+                    self.ops.audio.transconv1d_col2im(
+                        &mut batch,
+                        self.scratch.conv_out_bf16.slice(0, z_bytes)?,
+                        bias_v,
+                        ov_in,
+                        self.scratch.ct_b.slice(0, out_c * next_t * 4)?,
+                        ov_out,
+                        tc_params,
+                    )?;
+                } else {
+                    self.ops.audio.causal_transconv1d_step_f32(
+                        &mut batch,
+                        self.scratch.ct_a.slice(0, in_c * cur_t * 4)?,
+                        blk.transconv.weight.view(),
+                        bias_v,
+                        ov_in,
+                        self.scratch.ct_b.slice(0, out_c * next_t * 4)?,
+                        ov_out,
+                        tc_params,
+                    )?;
+                }
             }
             state.transconv_overlaps[blk_idx].swap();
             batch.barrier()?;
@@ -1556,6 +1627,7 @@ impl<B: Backend> Code2WavDecoder<B> {
                 batch.barrier()?;
                 Self::encode_causal_conv1d(
                     &self.ops,
+                    &self.scratch,
                     &ru.conv1,
                     self.scratch.ct_a.slice(0, out_c * cur_t * 4)?,
                     self.scratch.ct_res.slice(0, out_c * cur_t * 4)?,
@@ -1579,31 +1651,79 @@ impl<B: Backend> Code2WavDecoder<B> {
                     },
                 )?;
                 batch.barrier()?;
-                // conv2 has k=1 (no state cache needed)
+                // conv2 has k=1 (use Metal 4 NAX / CUDA Tensor Core GEMM when weight_bf16 present)
                 let c2_bias = ru
                     .conv2
                     .bias
                     .as_ref()
                     .map_or_else(|| self.ops.dummy_view(), DeviceBuffer::view);
-                self.ops.audio.causal_conv1d_step_f32(
-                    &mut batch,
-                    self.scratch.ct_a.slice(0, out_c * cur_t * 4)?,
-                    self.ops.dummy_view(),
-                    ru.conv2.weight.view(),
-                    c2_bias,
-                    self.scratch.ct_res.slice(0, out_c * cur_t * 4)?,
-                    AudioInferCausalConv1dParams {
-                        c_in: out_c as u32,
-                        c_out: out_c as u32,
-                        seq_len: cur_t as u32,
-                        kernel_size: 1,
-                        dilation: 1,
-                        groups: 1,
-                        cache_len: 0,
-                        right_pad: 0,
-                        has_bias: u32::from(ru.conv2.bias.is_some()),
-                    },
-                )?;
+                if let Some(ref w_bf16) = ru.conv2.weight_bf16
+                    && cur_t >= 4
+                {
+                    let col_bytes = cur_t * out_c * 2;
+                    let out_bytes = cur_t * out_c * 2;
+                    self.ops.audio.conv1d_im2col_f32_to_act(
+                        &mut batch,
+                        self.scratch.ct_a.slice(0, out_c * cur_t * 4)?,
+                        self.ops.dummy_view(),
+                        self.scratch.conv_col_bf16.slice(0, col_bytes)?,
+                        AudioInferConv1dIm2ColParams {
+                            c_in: out_c as u32,
+                            seq_len: cur_t as u32,
+                            t_start: 0,
+                            t_count: cur_t as u32,
+                            cache_len: 0,
+                            kernel_size: 1,
+                            dilation: 1,
+                            right_pad: 0,
+                        },
+                    )?;
+                    batch.barrier()?;
+                    self.ops.linear_bf16(
+                        &mut batch,
+                        self.scratch.conv_col_bf16.slice(0, col_bytes)?,
+                        w_bf16.view(),
+                        self.scratch.conv_out_bf16.slice(0, out_bytes)?,
+                        cur_t,
+                        out_c,
+                        out_c,
+                    )?;
+                    batch.barrier()?;
+                    self.ops.audio.gemm_out_to_ct_f32(
+                        &mut batch,
+                        self.scratch.conv_out_bf16.slice(0, out_bytes)?,
+                        c2_bias,
+                        self.scratch.ct_res.slice(0, out_c * cur_t * 4)?,
+                        AudioInferGemmOutToCtParams {
+                            c_out: out_c as u32,
+                            seq_len: cur_t as u32,
+                            t_start: 0,
+                            t_count: cur_t as u32,
+                            has_bias: u32::from(ru.conv2.bias.is_some()),
+                            pad: 0,
+                        },
+                    )?;
+                } else {
+                    self.ops.audio.causal_conv1d_step_f32(
+                        &mut batch,
+                        self.scratch.ct_a.slice(0, out_c * cur_t * 4)?,
+                        self.ops.dummy_view(),
+                        ru.conv2.weight.view(),
+                        c2_bias,
+                        self.scratch.ct_res.slice(0, out_c * cur_t * 4)?,
+                        AudioInferCausalConv1dParams {
+                            c_in: out_c as u32,
+                            c_out: out_c as u32,
+                            seq_len: cur_t as u32,
+                            kernel_size: 1,
+                            dilation: 1,
+                            groups: 1,
+                            cache_len: 0,
+                            right_pad: 0,
+                            has_bias: u32::from(ru.conv2.bias.is_some()),
+                        },
+                    )?;
+                }
                 batch.barrier()?;
                 self.ops.audio.add_ct_f32(
                     &mut batch,
@@ -1638,6 +1758,7 @@ impl<B: Backend> Code2WavDecoder<B> {
         batch.barrier()?;
         Self::encode_causal_conv1d(
             &self.ops,
+            &self.scratch,
             &self.weights.final_conv,
             self.scratch.ct_a.slice(0, final_c * cur_t * 4)?,
             self.scratch.wav_out.slice(0, cur_t * 4)?,
@@ -1666,6 +1787,7 @@ impl<B: Backend> Code2WavDecoder<B> {
     #[allow(clippy::too_many_arguments)]
     fn encode_causal_conv1d(
         ops: &Llada3Ops<B>,
+        scratch: &Code2WavScratch<B>,
         conv: &CausalConv1dWeights<B>,
         x_view: B::View<'_>,
         y_view: B::View<'_>,
@@ -1681,29 +1803,80 @@ impl<B: Backend> Code2WavDecoder<B> {
             .map_or_else(|| ops.dummy_view(), DeviceBuffer::view);
         {
             let (prev_cache, next_cache) = cache_slot.views();
-            ops.audio.causal_conv1d_step_f32(
-                batch,
-                B::reborrow(x_view),
-                if pad > 0 {
-                    B::reborrow(prev_cache)
-                } else {
-                    ops.dummy_view()
-                },
-                conv.weight.view(),
-                bias_v,
-                y_view,
-                AudioInferCausalConv1dParams {
-                    c_in: conv.c_in as u32,
-                    c_out: conv.c_out as u32,
-                    seq_len: seq_len as u32,
-                    kernel_size: conv.kernel_size as u32,
-                    dilation: conv.dilation as u32,
-                    groups: conv.groups as u32,
-                    cache_len: pad as u32,
-                    right_pad: 0,
-                    has_bias: u32::from(conv.bias.is_some()),
-                },
-            )?;
+            let cache_v = if pad > 0 {
+                B::reborrow(prev_cache)
+            } else {
+                ops.dummy_view()
+            };
+            if let Some(ref w_bf16) = conv.weight_bf16
+                && conv.groups == 1
+                && seq_len >= 4
+            {
+                let k_eff = conv.c_in * conv.kernel_size;
+                let col_bytes = seq_len * k_eff * 2;
+                let out_bytes = seq_len * conv.c_out * 2;
+                ops.audio.conv1d_im2col_f32_to_act(
+                    batch,
+                    B::reborrow(x_view),
+                    cache_v,
+                    scratch.conv_col_bf16.slice(0, col_bytes)?,
+                    AudioInferConv1dIm2ColParams {
+                        c_in: conv.c_in as u32,
+                        seq_len: seq_len as u32,
+                        t_start: 0,
+                        t_count: seq_len as u32,
+                        cache_len: pad as u32,
+                        kernel_size: conv.kernel_size as u32,
+                        dilation: conv.dilation as u32,
+                        right_pad: 0,
+                    },
+                )?;
+                batch.barrier()?;
+                ops.linear_bf16(
+                    batch,
+                    scratch.conv_col_bf16.slice(0, col_bytes)?,
+                    w_bf16.view(),
+                    scratch.conv_out_bf16.slice(0, out_bytes)?,
+                    seq_len,
+                    k_eff,
+                    conv.c_out,
+                )?;
+                batch.barrier()?;
+                ops.audio.gemm_out_to_ct_f32(
+                    batch,
+                    scratch.conv_out_bf16.slice(0, out_bytes)?,
+                    bias_v,
+                    y_view,
+                    AudioInferGemmOutToCtParams {
+                        c_out: conv.c_out as u32,
+                        seq_len: seq_len as u32,
+                        t_start: 0,
+                        t_count: seq_len as u32,
+                        has_bias: u32::from(conv.bias.is_some()),
+                        pad: 0,
+                    },
+                )?;
+            } else {
+                ops.audio.causal_conv1d_step_f32(
+                    batch,
+                    B::reborrow(x_view),
+                    cache_v,
+                    conv.weight.view(),
+                    bias_v,
+                    y_view,
+                    AudioInferCausalConv1dParams {
+                        c_in: conv.c_in as u32,
+                        c_out: conv.c_out as u32,
+                        seq_len: seq_len as u32,
+                        kernel_size: conv.kernel_size as u32,
+                        dilation: conv.dilation as u32,
+                        groups: conv.groups as u32,
+                        cache_len: pad as u32,
+                        right_pad: 0,
+                        has_bias: u32::from(conv.bias.is_some()),
+                    },
+                )?;
+            }
             if pad > 0 {
                 ops.audio.extract_conv_cache_f32(
                     batch,
@@ -2014,7 +2187,13 @@ fn load_conv1d<B: Backend>(
     dilation: usize,
     groups: usize,
 ) -> Result<CausalConv1dWeights<B>> {
-    let weight = dev.device_buffer_from_slice(&read_f32_bytes(st, &format!("{prefix}.weight"))?)?;
+    let w_f32_bytes = read_f32_bytes(st, &format!("{prefix}.weight"))?;
+    let weight = dev.device_buffer_from_slice(&w_f32_bytes)?;
+    let weight_bf16 = if groups == 1 && c_out >= 16 && c_in * kernel_size >= 32 {
+        Some(dev.device_buffer_from_slice(&f32_bytes_to_bf16(&w_f32_bytes))?)
+    } else {
+        None
+    };
     let bias = read_f32_bytes(st, &format!("{prefix}.bias"))
         .ok()
         .map(|b| dev.device_buffer_from_slice(&b))
@@ -2026,6 +2205,7 @@ fn load_conv1d<B: Backend>(
         dilation,
         groups,
         weight,
+        weight_bf16,
         bias,
     })
 }
@@ -2039,7 +2219,18 @@ fn load_transconv1d<B: Backend>(
     kernel_size: usize,
     stride: usize,
 ) -> Result<CausalTransConv1dWeights<B>> {
-    let weight = dev.device_buffer_from_slice(&read_f32_bytes(st, &format!("{prefix}.weight"))?)?;
+    let w_f32_bytes = read_f32_bytes(st, &format!("{prefix}.weight"))?;
+    let weight = dev.device_buffer_from_slice(&w_f32_bytes)?;
+    let weight_bf16 = if c_in >= 16 && c_out >= 16 {
+        Some(dev.device_buffer_from_slice(&reshape_transconv_to_bf16(
+            &w_f32_bytes,
+            c_in,
+            c_out,
+            kernel_size,
+        ))?)
+    } else {
+        None
+    };
     let bias = read_f32_bytes(st, &format!("{prefix}.bias"))
         .ok()
         .map(|b| dev.device_buffer_from_slice(&b))
@@ -2050,6 +2241,7 @@ fn load_transconv1d<B: Backend>(
         kernel_size,
         stride,
         weight,
+        weight_bf16,
         bias,
     })
 }
@@ -2077,15 +2269,31 @@ fn synth_conv1d<B: Backend>(
     rng: &mut DetRng,
 ) -> Result<CausalConv1dWeights<B>> {
     let w_elems = c_out * (c_in / groups) * kernel_size;
+    let w_f32_bytes = rng.f32(w_elems, 0.03);
+    let weight_bf16 = if groups == 1 && c_out >= 16 && c_in * kernel_size >= 32 {
+        Some(dev.device_buffer_from_slice(&f32_bytes_to_bf16(&w_f32_bytes))?)
+    } else {
+        None
+    };
     Ok(CausalConv1dWeights {
         c_in,
         c_out,
         kernel_size,
         dilation,
         groups,
-        weight: dev.device_buffer_from_slice(&rng.f32(w_elems, 0.03))?,
+        weight: dev.device_buffer_from_slice(&w_f32_bytes)?,
+        weight_bf16,
         bias: Some(dev.device_buffer_from_slice(&rng.f32(c_out, 0.005))?),
     })
+}
+
+fn f32_bytes_to_bf16(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    for &b in raw.as_chunks::<4>().0 {
+        let v = f32::from_le_bytes(b);
+        out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+    }
+    out
 }
 
 fn synth_transconv1d<B: Backend>(
@@ -2097,14 +2305,49 @@ fn synth_transconv1d<B: Backend>(
     rng: &mut DetRng,
 ) -> Result<CausalTransConv1dWeights<B>> {
     let w_elems = c_in * c_out * kernel_size;
+    let w_f32_bytes = rng.f32(w_elems, 0.03);
+    let weight_bf16 = if c_in >= 16 && c_out >= 16 {
+        Some(dev.device_buffer_from_slice(&reshape_transconv_to_bf16(
+            &w_f32_bytes,
+            c_in,
+            c_out,
+            kernel_size,
+        ))?)
+    } else {
+        None
+    };
     Ok(CausalTransConv1dWeights {
         c_in,
         c_out,
         kernel_size,
         stride,
-        weight: dev.device_buffer_from_slice(&rng.f32(w_elems, 0.03))?,
+        weight: dev.device_buffer_from_slice(&w_f32_bytes)?,
+        weight_bf16,
         bias: Some(dev.device_buffer_from_slice(&rng.f32(c_out, 0.005))?),
     })
+}
+
+/// Reshapes transposed conv weight `[c_in, c_out, k]` FP32 into `[k * c_out, c_in]` BF16 for
+/// Tensor Core / NAX GEMM (`Z[t_in, k * c_out] = X[t_in, c_in] @ W_mat^T`).
+fn reshape_transconv_to_bf16(
+    raw_f32: &[u8],
+    c_in: usize,
+    c_out: usize,
+    kernel_size: usize,
+) -> Vec<u8> {
+    let src = bytes_to_f32(raw_f32);
+    let mut out = vec![0u8; kernel_size * c_out * c_in * 2];
+    for k in 0..kernel_size {
+        for oc in 0..c_out {
+            let dst_row = (k * c_out + oc) * c_in;
+            for ic in 0..c_in {
+                let v = src[(ic * c_out + oc) * kernel_size + k];
+                let off = (dst_row + ic) * 2;
+                out[off..off + 2].copy_from_slice(&bf16::from_f32(v).to_le_bytes());
+            }
+        }
+    }
+    out
 }
 
 fn synth_snake<B: Backend>(

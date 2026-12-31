@@ -181,7 +181,7 @@ TENSA_KERNEL kda_recurrent_step_f32(
         dt_b[r] = (dk < hd) ? DtBias[static_cast<ulong>(h) * hd + dk] : 0.0f;
     }
 
-    float fwd_o[32][4];
+    __shared__ float fwd_o[32][4];
     bool use_local_o = (p.preview_bidir != 0u && p.num_tokens <= 32u);
 
     for (uint t = 0u; t < p.num_tokens; ++t) {

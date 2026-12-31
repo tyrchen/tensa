@@ -82,6 +82,7 @@ kernel void moe_swiglu_gate_up_bf16(
 
 // ============================================================================
 // 1B. MLX-Affine Q4 SwiGLU MoE Gate + Up (group_size = 32 or 64)
+//     Vectorized ushort4 loads + per-group coalesced scale/bias reads.
 //     Grid: (ceil(inter_dim / 8), top_k, num_tokens), TG: (32, 8, 1)
 // ============================================================================
 kernel void moe_swiglu_gate_up_q4(
@@ -107,38 +108,47 @@ kernel void moe_swiglu_gate_up_q4(
     if (e >= p.num_experts) return;
 
     uint words_per_row = p.hidden_dim >> 3u;
+    uint words_per_group = p.group_size >> 3u;
     uint groups_per_row = p.hidden_dim / p.group_size;
     ulong x_off = ulong(t) * p.hidden_dim;
     ulong q_off = (ulong(e) * p.inter_dim + row) * words_per_row;
     ulong sb_off = (ulong(e) * p.inter_dim + row) * groups_per_row;
 
+    const device ushort4* x4 = reinterpret_cast<const device ushort4*>(X + x_off);
     float g_acc = 0.0f;
     float u_acc = 0.0f;
+    uint cached_g = 0xFFFFFFFFu;
+    float gs = 0.0f, gb = 0.0f, us = 0.0f, ub = 0.0f;
+
     for (uint w_idx = lid.x; w_idx < words_per_row; w_idx += 32u) {
-        uint d0 = w_idx << 3u;
-        uint g_idx = d0 / p.group_size;
+        uint g_idx = w_idx / words_per_group;
+        if (g_idx != cached_g) {
+            cached_g = g_idx;
+            gs = bf16_to_f32(WGateS[sb_off + g_idx]);
+            gb = bf16_to_f32(WGateB[sb_off + g_idx]);
+            us = bf16_to_f32(WUpS[sb_off + g_idx]);
+            ub = bf16_to_f32(WUpB[sb_off + g_idx]);
+        }
+        ushort4 xv0 = x4[w_idx * 2u];
+        ushort4 xv1 = x4[w_idx * 2u + 1u];
         float4 a0 = float4(
-            bf16_to_f32(X[x_off + d0]),
-            bf16_to_f32(X[x_off + d0 + 1u]),
-            bf16_to_f32(X[x_off + d0 + 2u]),
-            bf16_to_f32(X[x_off + d0 + 3u])
+            as_type<float>(uint(xv0.x) << 16u),
+            as_type<float>(uint(xv0.y) << 16u),
+            as_type<float>(uint(xv0.z) << 16u),
+            as_type<float>(uint(xv0.w) << 16u)
         );
         float4 a1 = float4(
-            bf16_to_f32(X[x_off + d0 + 4u]),
-            bf16_to_f32(X[x_off + d0 + 5u]),
-            bf16_to_f32(X[x_off + d0 + 6u]),
-            bf16_to_f32(X[x_off + d0 + 7u])
+            as_type<float>(uint(xv1.x) << 16u),
+            as_type<float>(uint(xv1.y) << 16u),
+            as_type<float>(uint(xv1.z) << 16u),
+            as_type<float>(uint(xv1.w) << 16u)
         );
         float xsum = (a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w);
 
         uint gpk = WGateQ[q_off + w_idx];
-        float gs = bf16_to_f32(WGateS[sb_off + g_idx]);
-        float gb = bf16_to_f32(WGateB[sb_off + g_idx]);
         g_acc = fma(swiglu_moe_q4_dot8(gpk, a0, a1), gs, fma(xsum, gb, g_acc));
 
         uint upk = WUpQ[q_off + w_idx];
-        float us = bf16_to_f32(WUpS[sb_off + g_idx]);
-        float ub = bf16_to_f32(WUpB[sb_off + g_idx]);
         u_acc = fma(swiglu_moe_q4_dot8(upk, a0, a1), us, fma(xsum, ub, u_acc));
     }
     float g = simd_sum(g_acc);
@@ -211,6 +221,7 @@ kernel void moe_swiglu_down_reduce_q4(
     if (row >= p.hidden_dim || t >= p.num_tokens) return;
 
     uint words_per_row = p.inter_dim >> 3u;
+    uint words_per_group = p.group_size >> 3u;
     uint groups_per_row = p.inter_dim / p.group_size;
 
     float total = 0.0f;
@@ -222,26 +233,33 @@ kernel void moe_swiglu_down_reduce_q4(
         ulong q_off = (ulong(e) * p.hidden_dim + row) * words_per_row;
         ulong sb_off = (ulong(e) * p.hidden_dim + row) * groups_per_row;
 
+        const device ushort4* act4 = reinterpret_cast<const device ushort4*>(Act + a_off);
         float acc = 0.0f;
+        uint cached_g = 0xFFFFFFFFu;
+        float ds = 0.0f, db = 0.0f;
         for (uint w_idx = lid.x; w_idx < words_per_row; w_idx += 32u) {
-            uint i0 = w_idx << 3u;
-            uint g_idx = i0 / p.group_size;
+            uint g_idx = w_idx / words_per_group;
+            if (g_idx != cached_g) {
+                cached_g = g_idx;
+                ds = bf16_to_f32(WDownS[sb_off + g_idx]);
+                db = bf16_to_f32(WDownB[sb_off + g_idx]);
+            }
+            ushort4 xv0 = act4[w_idx * 2u];
+            ushort4 xv1 = act4[w_idx * 2u + 1u];
             float4 a0 = float4(
-                bf16_to_f32(Act[a_off + i0]),
-                bf16_to_f32(Act[a_off + i0 + 1u]),
-                bf16_to_f32(Act[a_off + i0 + 2u]),
-                bf16_to_f32(Act[a_off + i0 + 3u])
+                as_type<float>(uint(xv0.x) << 16u),
+                as_type<float>(uint(xv0.y) << 16u),
+                as_type<float>(uint(xv0.z) << 16u),
+                as_type<float>(uint(xv0.w) << 16u)
             );
             float4 a1 = float4(
-                bf16_to_f32(Act[a_off + i0 + 4u]),
-                bf16_to_f32(Act[a_off + i0 + 5u]),
-                bf16_to_f32(Act[a_off + i0 + 6u]),
-                bf16_to_f32(Act[a_off + i0 + 7u])
+                as_type<float>(uint(xv1.x) << 16u),
+                as_type<float>(uint(xv1.y) << 16u),
+                as_type<float>(uint(xv1.z) << 16u),
+                as_type<float>(uint(xv1.w) << 16u)
             );
             float xsum = (a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w);
             uint pk = WDownQ[q_off + w_idx];
-            float ds = bf16_to_f32(WDownS[sb_off + g_idx]);
-            float db = bf16_to_f32(WDownB[sb_off + g_idx]);
             acc = fma(swiglu_moe_q4_dot8(pk, a0, a1), ds, fma(xsum, db, acc));
         }
         total = fma(weight, simd_sum(acc), total);

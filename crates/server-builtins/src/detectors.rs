@@ -69,6 +69,7 @@ pub fn all_detectors() -> Vec<Arc<dyn CheckpointDetector>> {
         Family::UnlimitedSvg,
         Family::FishAtd,
         Family::FishThinker,
+        Family::Llada3Live,
         Family::StrandsDecider,
         Family::EmbeddingGemma2,
         Family::CausalLm,
@@ -116,6 +117,8 @@ fn detect_family(id: &str, dir: &Path) -> Option<Family> {
         ("embeddinggemma2", Family::EmbeddingGemma2),
         ("realtime1miniatd", Family::FishAtd),
         ("realtime1minithinker", Family::FishThinker),
+        ("llada30live", Family::Llada3Live),
+        ("llada3live", Family::Llada3Live),
         ("coheretranscribe", Family::CohereAsr),
         ("voxcpm", Family::VoxCpm),
         ("indextts", Family::IndexTts),
@@ -132,6 +135,12 @@ fn detect_family(id: &str, dir: &Path) -> Option<Family> {
         if name.starts_with(prefix) {
             return Some(family);
         }
+    }
+    if let Some(thinker_cfg_bytes) = read_small_file(&dir.join("thinker/config.json"), 1 << 20)
+        && let Ok(tcfg) = serde_json::from_slice::<Config>(&thinker_cfg_bytes)
+        && tcfg.model_type.as_deref() == Some("llada3_live")
+    {
+        return Some(Family::Llada3Live);
     }
     let config: Config =
         serde_json::from_slice(&read_small_file(&dir.join("config.json"), 1 << 20)?).ok()?;
@@ -185,6 +194,7 @@ fn family_spec(family: Family, id: &str, dir: &Path) -> Option<ModelSpec> {
         Family::UnlimitedSvg => adapter!("svg", UnlimitedSvg),
         Family::FishAtd => adapter!("realtime", FishAtd),
         Family::FishThinker => adapter!("realtime", FishThinker),
+        Family::Llada3Live => adapter!("llada3-live", Llada3Live),
         Family::StrandsDecider => adapter!("decide", StrandsDecider),
         Family::EmbeddingGemma2 => adapter!("embed", EmbeddingGemma2),
         Family::CausalLm => adapter!("train", CausalLm),
@@ -272,6 +282,12 @@ fn family_complete(family: Family, dir: &Path) -> bool {
                 .any(|sub| {
                     has(&format!("{sub}/config.json")) && has(&format!("{sub}/model.safetensors"))
                 })
+        }
+        Family::Llada3Live => {
+            has("thinker/config.json")
+                && has("talker/config.json")
+                && has_complete_safetensors(&dir.join("thinker"))
+                && has_complete_safetensors(&dir.join("talker"))
         }
         _ => false,
     }

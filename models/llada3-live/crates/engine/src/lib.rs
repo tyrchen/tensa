@@ -13,6 +13,7 @@ pub mod error;
 pub mod ops;
 pub mod protocol;
 pub mod router;
+pub mod session;
 pub mod talker;
 pub mod talker_weights;
 pub mod thinker;
@@ -34,6 +35,9 @@ pub use protocol::{
     SpeechPolicy,
 };
 pub use router::{RouterStreamConfig, ThinkerToTalkerRouter};
+pub use session::{
+    DuplexChunkTelemetry, DuplexTurnEvent, FullDuplexConfig, FullDuplexSession, Llada3LiveBundle,
+};
 pub use talker::{
     TalkerCache, TalkerEngine, TalkerFrameResult, TalkerSamplingConfig, make_talker_rng,
 };

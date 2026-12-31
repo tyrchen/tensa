@@ -206,8 +206,8 @@ kernel void kda_recurrent_step_f32(
         dt_b[r] = (dk < hd) ? DtBias[ulong(h) * hd + dk] : 0.0f;
     }
 
-    // Store forward outputs in registers for preview mode (T <= 32), else write directly
-    float fwd_o[32][4];
+    // Store forward outputs in threadgroup SRAM (512 B total, lane 0 only) to avoid 128-reg/lane spill.
+    threadgroup float fwd_o[32][4];
     bool use_local_o = (p.preview_bidir != 0u && p.num_tokens <= 32u);
 
     for (uint t = 0u; t < p.num_tokens; ++t) {

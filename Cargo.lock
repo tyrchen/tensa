@@ -8883,6 +8883,7 @@ dependencies = [
  "tensa-hub",
  "tensa-index-tts",
  "tensa-inkling2",
+ "tensa-llada3-live",
  "tensa-lm-train",
  "tensa-ltx",
  "tensa-movieroll",

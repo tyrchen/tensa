@@ -1752,3 +1752,65 @@ kernel void audio_infer_causal_transconv1d_step_f32(
         overlap_out[ulong(oc) * p.right_pad + (out_pos - t_out)] = acc;
     }
 }
+
+// Overlap-add col2im scatter after GEMM `Z[t_in, k * c_out] = X[t_in, c_in] @ W[k * c_out, c_in]^T`.
+// Grid: (ceil((t_in * stride + right_pad) / 64), c_out, 1), TG: (64, 1, 1)
+template <typename ActT>
+inline void audio_infer_transconv1d_col2im_impl(
+    const device ActT* z_act,
+    const device float* bias,
+    const device float* overlap_in,
+    device float* y,
+    device float* overlap_out,
+    constant AudioInferCausalTransConv1dParams& p,
+    uint2 gid
+) {
+    uint out_pos = gid.x;
+    uint oc = gid.y;
+    uint t_out = p.t_in * p.stride;
+    uint raw_len = t_out + p.right_pad;
+    if (out_pos >= raw_len || oc >= p.c_out) return;
+
+    float acc = 0.0f;
+    uint k_end = min(p.kernel_size, out_pos + 1u);
+    for (uint k = 0u; k < k_end; ++k) {
+        uint diff = out_pos - k;
+        uint ti = diff / p.stride;
+        if (ti * p.stride == diff && ti < p.t_in) {
+            ulong idx = (ulong(ti) * p.kernel_size + k) * p.c_out + oc;
+            acc += infer_act_to_f32(z_act[idx]);
+        }
+    }
+
+    if (out_pos < t_out) {
+        if (p.has_bias != 0u) acc += bias[oc];
+        if (out_pos < p.right_pad) {
+            acc += overlap_in[ulong(oc) * p.right_pad + out_pos];
+        }
+        y[ulong(oc) * t_out + out_pos] = acc;
+    } else if (p.right_pad > 0u) {
+        overlap_out[ulong(oc) * p.right_pad + (out_pos - t_out)] = acc;
+    }
+}
+
+#define DEFINE_AUDIO_INFER_TRANSCONV_COL2IM(SUFFIX, ACT_T)                     \
+    kernel void audio_infer_transconv1d_col2im_##SUFFIX(                       \
+        const device ACT_T* z_act [[buffer(0)]],                               \
+        const device float* bias [[buffer(1)]],                                \
+        const device float* overlap_in [[buffer(2)]],                          \
+        device float* y [[buffer(3)]],                                         \
+        device float* overlap_out [[buffer(4)]],                               \
+        constant AudioInferCausalTransConv1dParams& p [[buffer(5)]],           \
+        uint2 gid [[thread_position_in_grid]]                                  \
+    ) {                                                                        \
+        audio_infer_transconv1d_col2im_impl<ACT_T>(                            \
+            z_act, bias, overlap_in, y, overlap_out, p, gid                    \
+        );                                                                     \
+    }
+
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_F16)
+DEFINE_AUDIO_INFER_TRANSCONV_COL2IM(f16, half)
+#endif
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
+DEFINE_AUDIO_INFER_TRANSCONV_COL2IM(bf16, bf16_t)
+#endif

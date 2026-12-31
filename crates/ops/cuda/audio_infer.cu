@@ -1547,3 +1547,60 @@ TENSA_KERNEL audio_infer_causal_transconv1d_step_f32(
         overlap_out[static_cast<ulong>(oc) * p.right_pad + (out_pos - t_out)] = acc;
     }
 }
+
+template <typename ActT>
+__device__ inline void audio_infer_transconv1d_col2im_impl(
+    const ActT* z_act,
+    const float* bias,
+    const float* overlap_in,
+    float* y,
+    float* overlap_out,
+    AudioInferCausalTransConv1dParams p,
+    uint3 gid
+) {
+    uint out_pos = gid.x;
+    uint oc = gid.y;
+    uint t_out = p.t_in * p.stride;
+    uint raw_len = t_out + p.right_pad;
+    if (out_pos >= raw_len || oc >= p.c_out) return;
+
+    float acc = 0.0f;
+    uint k_end = (p.kernel_size < out_pos + 1u) ? p.kernel_size : (out_pos + 1u);
+    for (uint k = 0u; k < k_end; ++k) {
+        uint diff = out_pos - k;
+        uint ti = diff / p.stride;
+        if (ti * p.stride == diff && ti < p.t_in) {
+            ulong idx = (static_cast<ulong>(ti) * p.kernel_size + k) * p.c_out + oc;
+            acc += infer_act_to_f32(z_act[idx]);
+        }
+    }
+
+    if (out_pos < t_out) {
+        if (p.has_bias != 0u) acc += bias[oc];
+        if (out_pos < p.right_pad) {
+            acc += overlap_in[static_cast<ulong>(oc) * p.right_pad + out_pos];
+        }
+        y[static_cast<ulong>(oc) * t_out + out_pos] = acc;
+    } else if (p.right_pad > 0u) {
+        overlap_out[static_cast<ulong>(oc) * p.right_pad + (out_pos - t_out)] = acc;
+    }
+}
+
+#define DEFINE_CUDA_AUDIO_INFER_TRANSCONV_COL2IM(SUFFIX, ACT_T)                \
+    TENSA_KERNEL audio_infer_transconv1d_col2im_##SUFFIX(                      \
+        TENSA_GRID_PARAM,                                                      \
+        const ACT_T* z_act,                                                    \
+        const float* bias,                                                     \
+        const float* overlap_in,                                               \
+        float* y,                                                              \
+        float* overlap_out,                                                    \
+        AudioInferCausalTransConv1dParams p                                    \
+    ) {                                                                        \
+        audio_infer_transconv1d_col2im_impl<ACT_T>(                            \
+            z_act, bias, overlap_in, y, overlap_out, p,                        \
+            thread_position_in_grid()                                          \
+        );                                                                     \
+    }
+
+DEFINE_CUDA_AUDIO_INFER_TRANSCONV_COL2IM(f16, half)
+DEFINE_CUDA_AUDIO_INFER_TRANSCONV_COL2IM(bf16, bf16_t)

@@ -35,6 +35,7 @@ use std::sync::Arc;
     feature = "svg",
     feature = "video",
     feature = "realtime",
+    feature = "llada3-live",
     feature = "decide",
     feature = "embed"
 ))]
@@ -53,6 +54,7 @@ use tensa_server::host::RegistrationMode;
     feature = "svg",
     feature = "video",
     feature = "realtime",
+    feature = "llada3-live",
     feature = "decide",
     feature = "embed",
     feature = "train"
@@ -125,6 +127,10 @@ pub use video::{Ltx, LtxResidency, MovieRoll, Wan, WanVariant};
 mod realtime;
 #[cfg(feature = "realtime")]
 pub use realtime::{FishAtd, FishThinker, Realtime};
+#[cfg(feature = "llada3-live")]
+mod llada3_live;
+#[cfg(feature = "llada3-live")]
+pub use llada3_live::Llada3Live;
 #[cfg(any(feature = "decide", feature = "embed"))]
 mod extensions;
 #[cfg(feature = "embed")]

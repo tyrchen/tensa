@@ -5,10 +5,11 @@
 //! `layer_norm`, `add_bias_act`, `windowed_mha`) for zero-copy Metal & CUDA acceleration.
 #![forbid(unsafe_code)]
 
-use std::{collections::VecDeque, f32::consts::PI, sync::Arc};
+use std::{collections::VecDeque, f32::consts::PI, fs, path::Path, sync::Arc};
 
 use half::bf16;
 use realfft::{RealFftPlanner, RealToComplex};
+use safetensors::SafeTensors;
 use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
 use tensa_ops::{
     AudioInferBiasActParams, AudioInferConvReorderParams, AudioInferGemmParams,
@@ -20,6 +21,7 @@ use crate::{
     config::{AudioEncoderConfig, DUPLEX_CHUNK_SAMPLES, WeightPrecision},
     error::{Llada3Error, Result},
     ops::Llada3Ops,
+    weights::read_bf16,
 };
 
 /// Whisper-compatible 128-bin Log-Mel extractor (`sr=16000, n_fft=400, hop=160`).
@@ -256,6 +258,168 @@ pub struct AudioEncoderWeights<B: Backend> {
 }
 
 impl<B: Backend> AudioEncoderWeights<B> {
+    /// Loads AuT Left-8 audio encoder & multimodal projector weights from `thinker_dir`.
+    ///
+    /// Supports both single-file `model.safetensors` and `thinker.` / unprefixed tensor keys.
+    ///
+    /// # Errors
+    ///
+    /// Propagates I/O, safetensors, validation, or GPU upload errors.
+    #[allow(clippy::disallowed_methods)]
+    pub fn load_from_dir(
+        dev: &B,
+        thinker_dir: &Path,
+        cfg: AudioEncoderConfig,
+        precision: WeightPrecision,
+    ) -> Result<Self> {
+        cfg.validate()?;
+        let st_path = thinker_dir.join("model.safetensors");
+        let bytes = fs::read(&st_path).map_err(|source| Llada3Error::Io {
+            path: st_path,
+            source,
+        })?;
+        let st = SafeTensors::deserialize(&bytes).map_err(|e| Llada3Error::Safetensors {
+            name: "thinker/model.safetensors".to_owned(),
+            reason: e.to_string(),
+        })?;
+        let prefix = if st.tensor("thinker.audio_tower.conv1.weight").is_ok() {
+            "thinker."
+        } else {
+            ""
+        };
+        let qbits = match precision {
+            WeightPrecision::Bf16 => LoadTimeQuantBits::None,
+            WeightPrecision::MixedQ4Q8 => LoadTimeQuantBits::Q8,
+            WeightPrecision::FullQ4 => LoadTimeQuantBits::Q4,
+        };
+        let dh = cfg.downsample_hidden_size;
+        let dm = cfg.d_model;
+        let ffn = cfg.encoder_ffn_dim;
+        let f3 = cfg.num_mel_bins.div_ceil(8);
+        let at = format!("{prefix}audio_tower");
+
+        let conv_w = [
+            dev.device_buffer_from_slice(&read_bf16(&st, &format!("{at}.conv1.weight"))?)?,
+            dev.device_buffer_from_slice(&read_bf16(&st, &format!("{at}.conv2.weight"))?)?,
+            dev.device_buffer_from_slice(&read_bf16(&st, &format!("{at}.conv3.weight"))?)?,
+        ];
+        let conv_b = [
+            dev.device_buffer_from_slice(&read_bf16(&st, &format!("{at}.conv1.bias"))?)?,
+            dev.device_buffer_from_slice(&read_bf16(&st, &format!("{at}.conv2.bias"))?)?,
+            dev.device_buffer_from_slice(&read_bf16(&st, &format!("{at}.conv3.bias"))?)?,
+        ];
+        let conv_out = SharedLinearWeight::from_bf16_bytes(
+            dev,
+            &read_bf16(&st, &format!("{at}.conv_out.weight"))?,
+            dm,
+            dh * f3,
+            qbits,
+            true,
+        )?;
+
+        let mut layers = Vec::with_capacity(cfg.encoder_layers);
+        for i in 0..cfg.encoder_layers {
+            let lp = format!("{at}.layers.{i}");
+            let mut qkv_w = read_bf16(&st, &format!("{lp}.self_attn.q_proj.weight"))?;
+            qkv_w.extend_from_slice(&read_bf16(&st, &format!("{lp}.self_attn.k_proj.weight"))?);
+            qkv_w.extend_from_slice(&read_bf16(&st, &format!("{lp}.self_attn.v_proj.weight"))?);
+            let mut qkv_b = read_bf16(&st, &format!("{lp}.self_attn.q_proj.bias"))?;
+            qkv_b.extend_from_slice(&read_bf16(&st, &format!("{lp}.self_attn.k_proj.bias"))?);
+            qkv_b.extend_from_slice(&read_bf16(&st, &format!("{lp}.self_attn.v_proj.bias"))?);
+            layers.push(AuTLayerWeights {
+                ln1_w: dev.device_buffer_from_slice(&read_bf16(
+                    &st,
+                    &format!("{lp}.self_attn_layer_norm.weight"),
+                )?)?,
+                ln1_b: dev.device_buffer_from_slice(&read_bf16(
+                    &st,
+                    &format!("{lp}.self_attn_layer_norm.bias"),
+                )?)?,
+                qkv_w: SharedLinearWeight::from_bf16_bytes(dev, &qkv_w, 3 * dm, dm, qbits, true)?,
+                qkv_b: dev.device_buffer_from_slice(&qkv_b)?,
+                out_w: SharedLinearWeight::from_bf16_bytes(
+                    dev,
+                    &read_bf16(&st, &format!("{lp}.self_attn.out_proj.weight"))?,
+                    dm,
+                    dm,
+                    qbits,
+                    true,
+                )?,
+                out_b: dev.device_buffer_from_slice(&read_bf16(
+                    &st,
+                    &format!("{lp}.self_attn.out_proj.bias"),
+                )?)?,
+                ln2_w: dev.device_buffer_from_slice(&read_bf16(
+                    &st,
+                    &format!("{lp}.final_layer_norm.weight"),
+                )?)?,
+                ln2_b: dev.device_buffer_from_slice(&read_bf16(
+                    &st,
+                    &format!("{lp}.final_layer_norm.bias"),
+                )?)?,
+                fc1_w: SharedLinearWeight::from_bf16_bytes(
+                    dev,
+                    &read_bf16(&st, &format!("{lp}.fc1.weight"))?,
+                    ffn,
+                    dm,
+                    qbits,
+                    true,
+                )?,
+                fc1_b: dev.device_buffer_from_slice(&read_bf16(&st, &format!("{lp}.fc1.bias"))?)?,
+                fc2_w: SharedLinearWeight::from_bf16_bytes(
+                    dev,
+                    &read_bf16(&st, &format!("{lp}.fc2.weight"))?,
+                    dm,
+                    ffn,
+                    qbits,
+                    true,
+                )?,
+                fc2_b: dev.device_buffer_from_slice(&read_bf16(&st, &format!("{lp}.fc2.bias"))?)?,
+            });
+        }
+
+        let final_ln_w =
+            dev.device_buffer_from_slice(&read_bf16(&st, &format!("{at}.layer_norm.weight"))?)?;
+        let final_ln_b =
+            dev.device_buffer_from_slice(&read_bf16(&st, &format!("{at}.layer_norm.bias"))?)?;
+        let mm = format!("{prefix}multi_modal_projector.projector");
+        let proj1_w = SharedLinearWeight::from_bf16_bytes(
+            dev,
+            &read_bf16(&st, &format!("{mm}.0.weight"))?,
+            cfg.adapter_hidden_dim,
+            dm,
+            qbits,
+            true,
+        )?;
+        let proj1_b = dev.device_buffer_from_slice(&read_bf16(&st, &format!("{mm}.0.bias"))?)?;
+        let proj2_w = SharedLinearWeight::from_bf16_bytes(
+            dev,
+            &read_bf16(&st, &format!("{mm}.2.weight"))?,
+            cfg.adapter_output_dim,
+            cfg.adapter_hidden_dim,
+            qbits,
+            true,
+        )?;
+        let proj2_b = dev.device_buffer_from_slice(&read_bf16(&st, &format!("{mm}.2.bias"))?)?;
+
+        let steps = (cfg.n_window * 2).div_ceil(8);
+        let pos_emb = build_sinusoidal_pos_bf16(steps, dm);
+        Ok(Self {
+            cfg,
+            conv_w,
+            conv_b,
+            conv_out,
+            layers,
+            final_ln_w,
+            final_ln_b,
+            proj1_w,
+            proj1_b,
+            proj2_w,
+            proj2_b,
+            pos_emb,
+        })
+    }
+
     /// Builds deterministic synthetic weights (full or scaled-down dimensions) for E2E testing
     /// and hardware benchmarking without requiring checkpoint downloads.
     ///

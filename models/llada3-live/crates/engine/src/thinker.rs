@@ -978,23 +978,7 @@ impl<B: Backend> ThinkerEngine<B> {
                 1,
             )?;
         } else {
-            // Project each token row into [T, 3*width] in ffn_gate (temporary), or project per
-            // stream Reuse ffn_gate as temporary [T, 3*width] only when large enough; safer:
-            // project token-by-token into [3, T, width] strided slices? Even simpler: qkv_proj is
-            // stacked [Q; K; V] of rows [0..width), [width..2*width), [2*width..3*width), so we can
-            // run qkv_proj into kda_q_f32 (since kda_q_f32 has T*width*4 >= T*width*2) — wait:
-            // let's project into kda_qkv_raw as [T, 3*width] and copy via 3 slices? Actually for
-            // BF16/Q4 weights, `qkv_proj` outputs [T, 3*width] row-major; to place stream s at
-            // `kda_qkv_raw[s * T * width + ti * width]`, we can run `linear_weight` for each token
-            // `ti` (since in Duplex/SelfSpec `T <= 8`, 8 tiny slice copies via infer::copy!).
-            // Project [T, 3*width] into ffn_gate/kda_f? Use `kda_o`? No,
-            // kda_q_f32+kda_k_f32+kda_v_f32 has 6*T*width BF16 capacity! Project into `kda_q_f32`
-            // (3*T*width BF16 fits in 3*T*width*2 <= T*width*4? No, 3*2=6 > 4!). Project
-            // token-by-token into `kda_g`? Even cleaner: `t` is small (<= 8 for duplex/self-spec),
-            // so run `linear_weight` into `kda_qkv_raw` for `ti = 0..t`? That writes [3*width] into
-            // contiguous slot, then 3 small `infer.copy` calls scatter to `[3, T, width]`! Let's
-            // use `kda_f`/`kda_g`/`kda_o`? Better: project into `logits`? `logits` is HUGE
-            // (`max_seq * vocab_size * 2`), always >= `3 * T * width * 2`!
+            // Project `[T, 3*width]` into scratch and scatter into stream-major `[3, T, width]`.
             self.ops.linear_weight(
                 batch,
                 &w.qkv_proj,
@@ -1076,7 +1060,6 @@ impl<B: Backend> ThinkerEngine<B> {
                 conv_hist.view(),
                 hist_elems as u32,
             )?;
-            batch.barrier()?;
         }
         self.ops.kda.recurrent_step_f32(
             batch,
