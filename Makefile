@@ -236,11 +236,11 @@ check-agent-sync:
 # boundaries (`clade:DES-504`), and single-source external path validation (`clade:RFC-159`).
 check-boundaries-static: check-hub-safety
 	@python3 -c 'import pathlib, sys; \
-	roots = ["crates/core/src", "crates/hub/src", "crates/cpu/src", "crates/model-kit/src", "crates/tensor/src", "crates/autograd/src", "crates/graph/src", "crates/nn/src", "crates/optim/src", "crates/data/src", "crates/dist/src", "crates/audio-train/src", "crates/vision-train/src", "crates/import/src", "crates/tensa/src", "crates/lm-train/src/full", "crates/lm-train/src/lora", "crates/lm-train/src/composable"]; \
+	roots = ["crates/core/src", "crates/hub/src", "crates/cpu/src", "crates/cuda/src", "crates/metal/src", "crates/metal-build/src", "crates/pocketpy-sys/src", "crates/ops/src", "crates/guidance/src", "crates/runtime/src", "crates/model-kit/src", "crates/tensor/src", "crates/autograd/src", "crates/graph/src", "crates/nn/src", "crates/optim/src", "crates/data/src", "crates/dist/src", "crates/audio-train/src", "crates/vision-train/src", "crates/import/src", "crates/lm-train/src", "crates/script/src", "crates/tensa/src", "crates/conformance/src", "crates/server/src", "crates/studio/src", "crates/server-builtins/src", "models/qwen4/crates/engine/src", "models/qwen4/crates/backend/src", "models/strands-decider/crates/engine/src"]; \
 	bad = []; \
 	[bad.append((str(p), len(p.read_text().splitlines()))) for r in roots for p in pathlib.Path(r).rglob("*.rs") if len(p.read_text().splitlines()) > 1100]; \
 	bad and (print("Boundary violation (>1100 lines):", bad, file=sys.stderr) or sys.exit(1)); \
-	print("Boundary gate OK: all core training & hub modules <= 1100 lines")'
+	print("Boundary gate OK: all crates/ and locked model engine modules <= 1100 lines")'
 
 # Reject unvalidated String `weight_map` / `rfilename` definitions or untyped `serde_json::Value`
 # reads of `weight_map` outside `tensa-core` (`clade:RFC-159`).
