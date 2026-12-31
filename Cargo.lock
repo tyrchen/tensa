@@ -8501,6 +8501,7 @@ version = "0.22.0"
 dependencies = [
  "blake3",
  "config",
+ "faer",
  "flume",
  "half",
  "memmap2",

@@ -25,6 +25,7 @@ cuda = [
 [dependencies]
 blake3.workspace = true
 config.workspace = true
+faer.workspace = true
 flume.workspace = true
 half.workspace = true
 memmap2.workspace = true

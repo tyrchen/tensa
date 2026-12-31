@@ -367,9 +367,10 @@ impl<B: PrimBackend + TrainBackend> TeacherProvider<B> for OnlineChunkedTeacher<
     }
 }
 
-/// Composable sparse Top-K KL divergence loss term (`clade:DES-545` §4.1) operating on
-/// `ctx.logits`, `ctx.teacher_topk_ids` (`I32 [N, K]`), and `ctx.teacher_topk_probs` (`F32 [N, K]`)
-/// with optional generic [`SubspaceWeightTable`] and Hinton `T^2` scaling.
+/// Composable sparse Top-K KL divergence loss term (`clade:DES-545` §4.1, `clade:RES-316`)
+/// operating on `ctx.logits`, `ctx.teacher_topk_ids` (`I32 [N, K]`), and `ctx.teacher_topk_probs`
+/// (`F32 [N, K]`) with optional `(K+1)`-bucket residual mass KL, generic [`SubspaceWeightTable`],
+/// and Hinton `T^2` scaling.
 #[derive(Debug, Clone)]
 pub struct ChunkedTopkKdLoss {
     /// Composite loss weight.
@@ -382,6 +383,11 @@ pub struct ChunkedTopkKdLoss {
     pub scale_by_t2: bool,
     /// Optional generic token subspace weights.
     pub subspace_weights: Option<SubspaceWeightTable>,
+    /// Include the `(K+1)`-th residual probability bucket (`p_rest = 1 - sum_k p_k`) when
+    /// computing forward KL over unnormalized Top-K teacher probabilities. When teacher Top-K
+    /// probabilities already sum to `1.0`, `p_t_rest = 0.0` and the residual term vanishes
+    /// cleanly.
+    pub include_rest_bucket: bool,
 }
 
 impl Default for ChunkedTopkKdLoss {
@@ -392,6 +398,7 @@ impl Default for ChunkedTopkKdLoss {
             softcap: 0.0,
             scale_by_t2: true,
             subspace_weights: None,
+            include_rest_bucket: true,
         }
     }
 }
@@ -451,7 +458,7 @@ impl<B: PrimBackend> LossTerm<B> for ChunkedTopkKdLoss {
             Some(tbl) => tbl.materialize_weights(vocab)?,
             None => vec![1.0_f32; vocab],
         };
-        let w_t = Tensor::from_slice_f32(dev, &w_vec, init_shape)
+        let w_t = Tensor::from_slice_f32(dev, &w_vec, init_shape.clone())
             .map_err(|e| LmTrainError::Config(e.to_string()))?
             .broadcast_to(&bcast_shape)
             .map_err(|e| LmTrainError::Config(e.to_string()))?;
@@ -469,11 +476,73 @@ impl<B: PrimBackend> LossTerm<B> for ChunkedTopkKdLoss {
                 .map_err(|e| LmTrainError::Config(e.to_string()))?,
         );
         let diff = log_pt.sub(&gathered_student_lp).map_err(map_ag)?;
-        let per_token = weighted_pt
+        let mut per_token = weighted_pt
             .mul(&diff)
             .map_err(map_ag)?
             .sum_dim(-1, false)
             .map_err(map_ag)?;
+
+        if self.include_rest_bucket {
+            // Exact (K+1)-bucket residual mass KL: p_t_rest * (log(p_t_rest) - log(p_s_rest)).
+            // Uses a pure validity mask (1 for in-vocab IDs, 0 for `-1`/OOB) so residual mass
+            // reflects true probability mass even when `subspace_weights` rescales top-K tokens.
+            let valid_mask = if self.subspace_weights.is_some() {
+                let ones_t = Tensor::ones(dev, init_shape.as_slice(), DType::F32)
+                    .map_err(|e| LmTrainError::Config(e.to_string()))?
+                    .broadcast_to(&bcast_shape)
+                    .map_err(|e| LmTrainError::Config(e.to_string()))?;
+                Variable::constant(
+                    ones_t
+                        .gather(-1, tids)
+                        .map_err(|e| LmTrainError::Config(e.to_string()))?,
+                )
+            } else {
+                gathered_w
+            };
+            let pt_sum = pt_var
+                .mul(&valid_mask)
+                .map_err(map_ag)?
+                .sum_dim(-1, false)
+                .map_err(map_ag)?;
+            let pt_rest = pt_sum
+                .mul_scalar(-1.0)
+                .map_err(map_ag)?
+                .add_scalar(1.0)
+                .map_err(map_ag)?
+                .clamp(0.0, 1.0)
+                .map_err(map_ag)?;
+            let log_pt_rest = pt_rest
+                .clamp(1e-12, 1.0)
+                .map_err(map_ag)?
+                .log()
+                .map_err(map_ag)?;
+
+            let ps_sum = gathered_student_lp
+                .exp()
+                .map_err(map_ag)?
+                .mul(&valid_mask)
+                .map_err(map_ag)?
+                .sum_dim(-1, false)
+                .map_err(map_ag)?;
+            let ps_rest = ps_sum
+                .mul_scalar(-1.0)
+                .map_err(map_ag)?
+                .add_scalar(1.0)
+                .map_err(map_ag)?
+                .clamp(1e-12, 1.0)
+                .map_err(map_ag)?;
+            let log_ps_rest = ps_rest.log().map_err(map_ag)?;
+
+            let mut rest_kl = pt_rest
+                .mul(&log_pt_rest.sub(&log_ps_rest).map_err(map_ag)?)
+                .map_err(map_ag)?;
+            if let Some(ref tbl) = self.subspace_weights
+                && (tbl.default_weight - 1.0).abs() > f32::EPSILON
+            {
+                rest_kl = rest_kl.mul_scalar(tbl.default_weight).map_err(map_ag)?;
+            }
+            per_token = per_token.add(&rest_kl).map_err(map_ag)?;
+        }
         let mean_kl = if let Some(sw) = ctx.sample_weights {
             let sw_v = Variable::constant(sw.clone());
             let denom = Variable::constant(
@@ -548,6 +617,7 @@ impl<B: PrimBackend> LossTerm<B> for AnchorSelfKlLoss {
                 softcap: 0.0,
                 scale_by_t2: false,
                 subspace_weights: None,
+                include_rest_bucket: true,
             };
             let sub_ctx = LossContext {
                 logits: Some(logits),
@@ -590,5 +660,224 @@ impl<B: PrimBackend> LossTerm<B> for AnchorSelfKlLoss {
             raw_loss,
             extras: BTreeMap::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tensa_cpu::CpuContext;
+
+    use super::*;
+
+    fn make_cpu_dev() -> Result<Device<CpuContext>> {
+        let backend = Arc::new(CpuContext::new());
+        Device::new(backend).map_err(|e| LmTrainError::Config(e.to_string()))
+    }
+
+    #[test]
+    fn test_should_compute_exact_k_plus_1_rest_bucket_kl_and_grad() -> Result<()> {
+        let dev = make_cpu_dev()?;
+        // V = 5, K = 2 unnormalized teacher distribution: [0.4, 0.3, 0.1, 0.1, 0.1]
+        // Top-2 are tokens 0 and 1 (sum = 0.7), residual bucket mass = 0.3.
+        let t_logits = [
+            0.4_f32.ln(),
+            0.3_f32.ln(),
+            0.1_f32.ln(),
+            0.1_f32.ln(),
+            0.1_f32.ln(),
+        ];
+        let tids = Tensor::from_slice_i32(&dev, &[0, 1], [1, 2])
+            .map_err(|e| LmTrainError::Config(e.to_string()))?;
+        let tprobs = Tensor::from_slice_f32(&dev, &[0.4, 0.3], [1, 2])
+            .map_err(|e| LmTrainError::Config(e.to_string()))?;
+
+        // 1. Exact minimum at P_s == P_t: (K+1)-bucket KL must be 0.0 with zero gradient
+        let logits_exact = Variable::param(
+            Tensor::from_slice_f32(&dev, &t_logits, [1, 5])
+                .map_err(|e| LmTrainError::Config(e.to_string()))?,
+        );
+        let loss_rest = ChunkedTopkKdLoss {
+            weight: 1.0,
+            temperature: 1.0,
+            softcap: 0.0,
+            scale_by_t2: false,
+            subspace_weights: None,
+            include_rest_bucket: true,
+        };
+        let ctx_exact = LossContext {
+            logits: Some(&logits_exact),
+            teacher_topk_ids: Some(&tids),
+            teacher_topk_probs: Some(&tprobs),
+            ..LossContext::default()
+        };
+        let out_exact = loss_rest.compute(&ctx_exact)?;
+        let val_exact = out_exact
+            .raw_loss
+            .data()
+            .to_vec_f32()
+            .map_err(|e| LmTrainError::Config(e.to_string()))?[0];
+        assert!(
+            val_exact.abs() < 1e-6,
+            "exact-match (K+1)-bucket KL should be 0, got {val_exact}"
+        );
+        out_exact.weighted_loss.backward().map_err(map_ag)?;
+        let grad_exact = logits_exact
+            .grad()
+            .ok_or_else(|| LmTrainError::Config("missing grad".into()))?
+            .to_vec_f32()
+            .map_err(|e| LmTrainError::Config(e.to_string()))?;
+        for (i, &g) in grad_exact.iter().enumerate() {
+            assert!(g.abs() < 1e-5, "exact-match grad[{i}] should be 0, got {g}");
+        }
+
+        // 2. Non-matching student logits: verify exact value & finite-difference gradient
+        let s_raw = [0.2_f32, -0.5, 0.8, -0.1, 0.4];
+        let logits_s = Variable::param(
+            Tensor::from_slice_f32(&dev, &s_raw, [1, 5])
+                .map_err(|e| LmTrainError::Config(e.to_string()))?,
+        );
+        let ctx_s = LossContext {
+            logits: Some(&logits_s),
+            teacher_topk_ids: Some(&tids),
+            teacher_topk_probs: Some(&tprobs),
+            ..LossContext::default()
+        };
+        let out_s = loss_rest.compute(&ctx_s)?;
+        let got_loss = out_s
+            .raw_loss
+            .data()
+            .to_vec_f32()
+            .map_err(|e| LmTrainError::Config(e.to_string()))?[0];
+
+        // Analytical (K+1)-bucket KL reference
+        let max_l = s_raw.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = s_raw.iter().map(|&x| (x - max_l).exp()).collect();
+        let sum_e: f32 = exps.iter().sum();
+        let ps: Vec<f32> = exps.iter().map(|&e| e / sum_e).collect();
+        let ps_rest = (1.0 - ps[0] - ps[1]).max(1e-12);
+        let expected_kl = 0.4 * (0.4_f32.ln() - ps[0].ln())
+            + 0.3 * (0.3_f32.ln() - ps[1].ln())
+            + 0.3 * (0.3_f32.ln() - ps_rest.ln());
+        assert!(
+            (got_loss - expected_kl).abs() < 1e-5,
+            "got {got_loss}, expected {expected_kl}"
+        );
+
+        out_s.weighted_loss.backward().map_err(map_ag)?;
+        let grad_s = logits_s
+            .grad()
+            .ok_or_else(|| LmTrainError::Config("missing grad".into()))?
+            .to_vec_f32()
+            .map_err(|e| LmTrainError::Config(e.to_string()))?;
+
+        let eps = 1e-3_f32;
+        for i in 0..5 {
+            let mut plus = s_raw;
+            let mut minus = s_raw;
+            plus[i] += eps;
+            minus[i] -= eps;
+            let lp = Variable::constant(
+                Tensor::from_slice_f32(&dev, &plus, [1, 5])
+                    .map_err(|e| LmTrainError::Config(e.to_string()))?,
+            );
+            let lm = Variable::constant(
+                Tensor::from_slice_f32(&dev, &minus, [1, 5])
+                    .map_err(|e| LmTrainError::Config(e.to_string()))?,
+            );
+            let vp = loss_rest
+                .compute(&LossContext {
+                    logits: Some(&lp),
+                    teacher_topk_ids: Some(&tids),
+                    teacher_topk_probs: Some(&tprobs),
+                    ..LossContext::default()
+                })?
+                .raw_loss
+                .data()
+                .to_vec_f32()
+                .map_err(|e| LmTrainError::Config(e.to_string()))?[0];
+            let vm = loss_rest
+                .compute(&LossContext {
+                    logits: Some(&lm),
+                    teacher_topk_ids: Some(&tids),
+                    teacher_topk_probs: Some(&tprobs),
+                    ..LossContext::default()
+                })?
+                .raw_loss
+                .data()
+                .to_vec_f32()
+                .map_err(|e| LmTrainError::Config(e.to_string()))?[0];
+            let fd = (vp - vm) / (2.0 * eps);
+            assert!(
+                (grad_s[i] - fd).abs() < 2e-3,
+                "grad mismatch at [{i}]: autograd={}, fd={fd}",
+                grad_s[i]
+            );
+        }
+
+        // 3. Normalized teacher probabilities (sum == 1.0) => identical to
+        //    include_rest_bucket=false
+        let tprobs_norm = Tensor::from_slice_f32(&dev, &[0.6, 0.4], [1, 2])
+            .map_err(|e| LmTrainError::Config(e.to_string()))?;
+        let logits_n = Variable::constant(
+            Tensor::from_slice_f32(&dev, &s_raw, [1, 5])
+                .map_err(|e| LmTrainError::Config(e.to_string()))?,
+        );
+        let loss_no_rest = ChunkedTopkKdLoss {
+            include_rest_bucket: false,
+            ..loss_rest.clone()
+        };
+        let v_with = loss_rest
+            .compute(&LossContext {
+                logits: Some(&logits_n),
+                teacher_topk_ids: Some(&tids),
+                teacher_topk_probs: Some(&tprobs_norm),
+                ..LossContext::default()
+            })?
+            .raw_loss
+            .data()
+            .to_vec_f32()
+            .map_err(|e| LmTrainError::Config(e.to_string()))?[0];
+        let v_without = loss_no_rest
+            .compute(&LossContext {
+                logits: Some(&logits_n),
+                teacher_topk_ids: Some(&tids),
+                teacher_topk_probs: Some(&tprobs_norm),
+                ..LossContext::default()
+            })?
+            .raw_loss
+            .data()
+            .to_vec_f32()
+            .map_err(|e| LmTrainError::Config(e.to_string()))?[0];
+        assert!(
+            (v_with - v_without).abs() < 1e-6,
+            "normalized top-K must match: with={v_with}, without={v_without}"
+        );
+
+        // 4. `-1` padded slot must not leak into residual mass or produce NaN
+        let tids_pad = Tensor::from_slice_i32(&dev, &[0, -1], [1, 2])
+            .map_err(|e| LmTrainError::Config(e.to_string()))?;
+        let tprobs_pad = Tensor::from_slice_f32(&dev, &[0.4, 0.0], [1, 2])
+            .map_err(|e| LmTrainError::Config(e.to_string()))?;
+        let v_pad = loss_rest
+            .compute(&LossContext {
+                logits: Some(&logits_n),
+                teacher_topk_ids: Some(&tids_pad),
+                teacher_topk_probs: Some(&tprobs_pad),
+                ..LossContext::default()
+            })?
+            .raw_loss
+            .data()
+            .to_vec_f32()
+            .map_err(|e| LmTrainError::Config(e.to_string()))?[0];
+        let ps_rest_pad = (1.0 - ps[0]).max(1e-12);
+        let expected_pad =
+            0.4 * (0.4_f32.ln() - ps[0].ln()) + 0.6 * (0.6_f32.ln() - ps_rest_pad.ln());
+        assert!(
+            v_pad.is_finite() && (v_pad - expected_pad).abs() < 1e-5,
+            "padded slot mismatch: got {v_pad}, expected {expected_pad}"
+        );
+        Ok(())
     }
 }

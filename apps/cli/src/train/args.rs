@@ -906,23 +906,26 @@ pub struct TrainDusArgs {
     pub max_identity_diff: f32,
 }
 
-/// Arguments for `tensa train merge` (offline zero-VRAM PEFT LoRA/DoRA or Model Soup/TIES/DARE).
+/// Arguments for `tensa train merge` (offline zero-VRAM PEFT LoRA/DoRA or Model
+/// Soup/TIES/DARE/Nullspace-Graft).
 #[derive(Debug, Args)]
 pub struct TrainMergeArgs {
-    /// Merge strategy (`peft`, `soup`, `ties`, `dare`).
+    /// Merge strategy (`peft`, `soup`, `ties`, `dare`, `nullspace-graft`).
     #[arg(long, default_value = "peft")]
     pub method: String,
-    /// Local HF base model directory or preset (required for `peft`, `ties`, `dare`).
+    /// Local HF base model directory or preset (required for `peft`, `ties`, `dare`,
+    /// `nullspace-graft`).
     #[arg(long)]
     pub model: Option<String>,
     /// Trained PEFT LoRA/DoRA adapter directory (required for `peft`).
     #[arg(long)]
     pub adapter: Option<PathBuf>,
-    /// Input checkpoint directories to merge (for `soup`, `ties`, `dare`; repeat or
-    /// comma-separate).
+    /// Input checkpoint directories to merge (for `soup`, `ties`, `dare`, `nullspace-graft`;
+    /// repeat or comma-separate). `nullspace-graft` expects `[primary, secondary]`.
     #[arg(long, value_delimiter = ',')]
     pub inputs: Vec<PathBuf>,
-    /// Optional per-input merge weights (defaults to equal weights).
+    /// Optional per-input merge weights (defaults to equal weights; for `nullspace-graft`,
+    /// defaults to `[1.0, 1.0]` as `[primary_scale, secondary_scale]`).
     #[arg(long, value_delimiter = ',')]
     pub weights: Vec<f32>,
     /// Fraction of largest-magnitude task-vector entries kept for `ties` (`0 < density <= 1`).
@@ -934,7 +937,14 @@ pub struct TrainMergeArgs {
     /// Global task-vector scale `lambda` for `ties`.
     #[arg(long, default_value_t = 1.0)]
     pub lambda: f32,
-    /// Deterministic PRNG seed for `dare`.
+    /// Top-k right singular subspace rank protected on the primary specialist for
+    /// `nullspace-graft` (`>= 1`).
+    #[arg(long, default_value_t = 16)]
+    pub rank_k: usize,
+    /// Polyak EMA primary weight for 1D/norm/router/bus tensors in `nullspace-graft` (`[0, 1]`).
+    #[arg(long, default_value_t = 0.75)]
+    pub bus_ema_weight: f32,
+    /// Deterministic PRNG seed for `dare` and `nullspace-graft`.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
     /// Output directory for the merged standalone HuggingFace model.

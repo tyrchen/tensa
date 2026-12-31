@@ -203,7 +203,8 @@ pub use lora::{
 };
 pub use merge::{MergeReport, merge_peft_to_safetensors};
 pub use merge_ensemble::{
-    DareConfig, EnsembleMergeReport, TiesConfig, merge_dare, merge_model_soup, merge_ties,
+    DareConfig, EnsembleMergeReport, NullspaceGraftConfig, TiesConfig, merge_dare,
+    merge_model_soup, merge_nullspace_graft, merge_ties, nullspace_orthogonal_graft_matrix,
 };
 pub use model::{
     BaseQuantMode, CausalDecoderLayer, CausalLmModel, LinearWeight, should_keep_bf16_for_dynamic_q4,
