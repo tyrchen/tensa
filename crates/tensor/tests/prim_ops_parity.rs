@@ -974,8 +974,10 @@ fn test_native_bf16_f16_cat_pad_and_parallel_atomic_scatter_add_parity() -> Resu
     }
     #[cfg(feature = "cuda")]
     {
-        let cuda = Device::new(Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?))?;
-        check_on(&cuda, &cpu)?;
+        if let Ok(ctx) = tensa_cuda::CudaContext::with_ordinal(0) {
+            let cuda = Device::new(Arc::new(ctx))?;
+            check_on(&cuda, &cpu)?;
+        }
     }
     Ok(())
 }
