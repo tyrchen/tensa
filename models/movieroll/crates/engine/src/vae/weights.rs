@@ -140,7 +140,7 @@ pub(crate) fn load_conv3d(
         let row_len = 27 * c_in;
         let mut w_fp8 = vec![0u8; c_out * row_len];
         let mut scales = vec![0.0_f32; c_out];
-        for oc in 0..c_out {
+        for (oc, scale_slot) in scales.iter_mut().enumerate() {
             let mut row_max = 0.0_f32;
             for ci in 0..c_in {
                 for k in 0..27 {
@@ -157,7 +157,7 @@ pub(crate) fn load_conv3d(
                 row_max / tensa_core::F8E4M3_MAX
             };
             let inv = if sc > 0.0 { 1.0 / sc } else { 0.0 };
-            scales[oc] = sc;
+            *scale_slot = sc;
             for ci in 0..c_in {
                 for k in 0..27 {
                     let src = ((oc * c_in + ci) * 27) + k;
