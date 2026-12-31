@@ -5,15 +5,17 @@
 
 use std::sync::Arc;
 
-use tensa_core::{
-    Backend, CommandList, DType, DeviceBuffer, DeviceView, SyncAuditGuard, SyncAuditMode,
-};
+#[cfg(target_os = "macos")]
+use tensa_core::Backend;
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+use tensa_core::{CommandList, DeviceBuffer, DeviceView};
+use tensa_core::{DType, SyncAuditGuard, SyncAuditMode};
 use tensa_cpu::CpuContext;
 use tensa_nn::Parameter;
-use tensa_ops::{
-    MULTI_TENSOR_ADAMW_BLOCK_ELEMS, MultiTensorAdamWEntry, MultiTensorAdamWParams,
-    OptimAdamWGuardedParams,
-};
+#[cfg(target_os = "macos")]
+use tensa_ops::OptimAdamWGuardedParams;
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+use tensa_ops::{MULTI_TENSOR_ADAMW_BLOCK_ELEMS, MultiTensorAdamWEntry, MultiTensorAdamWParams};
 use tensa_optim::{AdamW, Optimizer, ParamGroup, compute_grad_clip_guard};
 use tensa_tensor::{Device, PrimBackend, Tensor};
 
