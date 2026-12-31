@@ -131,6 +131,16 @@ impl<B: Backend> Fp8DeviceSlot<B> {
         }
     }
 
+    fn reset(&mut self, backend: &B) -> Result<()> {
+        let zero_u32 = [0_u32; 4];
+        let zero_hist = vec![0.0_f32; self.history_len];
+        backend.write_device_slice(&mut self.amax_cur_bits, &zero_u32[..1])?;
+        backend.write_device_slice(&mut self.amax_history, &zero_hist)?;
+        backend.write_device_slice(&mut self.scale_buf, &[1.0_f32, 1.0_f32])?;
+        backend.write_device_slice(&mut self.state_u32, &zero_u32)?;
+        Ok(())
+    }
+
     fn read_snapshot(&self, backend: &B) -> Result<Fp8ScaleSnapshot> {
         let mut sc_bytes = [0_u8; 8];
         backend.read_device_bytes_at(&self.scale_buf, 0, &mut sc_bytes)?;
@@ -304,6 +314,24 @@ impl<B: TrainBackend> Fp8LinearState<B> {
         self.fallen_back_to_bf16.store(true, Ordering::Release);
     }
 
+    /// Resets the device delayed-scaling slots (`amax_history`, `scale = 1.0`, `nan_strikes = 0`)
+    /// and clears the BF16 circuit breaker so FP8 execution can resume cleanly after recovering
+    /// from a transient `Inf`/`NaN` spike.
+    ///
+    /// # Errors
+    /// Propagates device write errors.
+    pub fn reset_circuit_breaker(&self) -> Result<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.x_slot.reset(self.backend.as_ref())?;
+        guard.w_slot.reset(self.backend.as_ref())?;
+        guard.dy_slot.reset(self.backend.as_ref())?;
+        self.fallen_back_to_bf16.store(false, Ordering::Release);
+        Ok(())
+    }
+
     /// Configuration active on this layer.
     #[must_use]
     pub const fn config(&self) -> Fp8LinearConfig {
@@ -366,6 +394,9 @@ fn fp8_nt_gemm_with_fallback<B: PrimBackend + TrainBackend>(
     // Fast path: hardware FP8 Tensor Core GEMM via `cuBLASLt` (SM89+ Ada/Hopper/Blackwell).
     // Only open a batch for `try_encode_fp8_gemm_ex` when the hardware actually supports native
     // FP8 Tensor Cores, and never drop an uncommitted Metal 4 command batch.
+    // Note: cuBLASLt FP8 `CUBLASLT_EPILOGUE_BIAS` requires BF16/F16 outputs; for F32 outputs with
+    // bias, execute the hardware FP8 GEMM without fused bias and add bias cleanly afterward.
+    let fuse_bias_in_hw = matches!(out_dtype, DType::BF16 | DType::F16);
     let supports_hw_fp8 = backend.caps().kind == tensa_core::DeviceKind::Cuda
         && backend
             .caps()
@@ -380,7 +411,11 @@ fn fp8_nt_gemm_with_fallback<B: PrimBackend + TrainBackend>(
         let a_sc_v = a_inv_scale.slice(4, 4)?;
         let b_sc_v = b_inv_scale.slice(4, 4)?;
         let c_v = out_buf.view()?;
-        let bias_v = bias_cont.as_ref().map(|b| b.storage().view()).transpose()?;
+        let bias_v = if fuse_bias_in_hw {
+            bias_cont.as_ref().map(|b| b.storage().view()).transpose()?
+        } else {
+            None
+        };
         let encoded =
             batch.try_encode_fp8_gemm_ex(a_v, b_v, a_sc_v, b_sc_v, bias_v, c_v, None, desc)?;
         if encoded {
@@ -396,12 +431,16 @@ fn fp8_nt_gemm_with_fallback<B: PrimBackend + TrainBackend>(
     };
     if hw_ok {
         state.hw_fp8_gemms.fetch_add(1, Ordering::Relaxed);
-        return Ok(Tensor::from_storage(
+        let mut y = Tensor::from_storage(
             device.clone(),
             out_buf,
             Layout::contiguous(Shape::new(vec![m, n])),
             out_dtype,
-        )?);
+        )?;
+        if !fuse_bias_in_hw && let Some(ref b) = bias_cont {
+            y = y.add(b)?;
+        }
+        return Ok(y);
     }
 
     state.emulated_fp8_gemms.fetch_add(1, Ordering::Relaxed);

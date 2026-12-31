@@ -664,6 +664,13 @@ pub struct TrainGrpoArgs {
     /// Hard wall-clock timeout in milliseconds per subprocess reward invocation.
     #[arg(long, default_value_t = 5000)]
     pub reward_timeout_ms: u64,
+    /// Use single-process `SharedBaseModelBridge` (`ContinuousBatchEngine` Paged KV + Radix Prefix
+    /// Cache + zero-copy `SharedLoraOverlay` + automatic KV revision invalidation) for rollouts.
+    #[arg(long)]
+    pub shared_bridge: bool,
+    /// Optional explicit physical KV-cache block count when `--shared-bridge` is enabled.
+    #[arg(long)]
+    pub kv_blocks: Option<usize>,
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,

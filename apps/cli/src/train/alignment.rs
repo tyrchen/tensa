@@ -483,7 +483,58 @@ pub(super) fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
     grpo_cfg.seed = args.seed;
     let effective_policy_loss = grpo_cfg.policy_loss;
     let effective_kl_coef = grpo_cfg.kl_coef;
-    let mut grpo = GenerativeGrpoTrainer::new(lora_tr, grpo_cfg)?;
+
+    enum GrpoRunner<B: Backend> {
+        Sampler(Box<GenerativeGrpoTrainer<B>>),
+        Shared(Box<SharedGrpoTrainer<B>>),
+    }
+    impl<B: Backend> GrpoRunner<B> {
+        fn trainer(&self) -> Result<&CausalLoraTrainer<B>> {
+            match self {
+                Self::Sampler(g) => Ok(g.trainer()),
+                Self::Shared(g) => Ok(g.trainer()?),
+            }
+        }
+        fn trainer_mut(&mut self) -> Result<&mut CausalLoraTrainer<B>> {
+            match self {
+                Self::Sampler(g) => Ok(g.trainer_mut()),
+                Self::Shared(g) => Ok(g.trainer_mut()?),
+            }
+        }
+        fn set_ref_snapshot(&mut self, snap: Option<LoraAdapterSnapshot>) {
+            match self {
+                Self::Sampler(g) => g.set_ref_snapshot(snap),
+                Self::Shared(g) => g.set_ref_snapshot(snap),
+            }
+        }
+        fn shared_memory_report(&self) -> Option<SharedBridgeMemoryReport> {
+            match self {
+                Self::Sampler(_) => None,
+                Self::Shared(g) => g.memory_report().ok(),
+            }
+        }
+    }
+
+    let mut grpo = if args.shared_bridge {
+        let max_model_len = args
+            .max_prompt_len
+            .saturating_add(args.max_new_tokens)
+            .saturating_add(16);
+        let max_num_seqs = args.batch.saturating_mul(args.group_size).clamp(2, 256);
+        let batch_cfg = ContinuousBatchConfig {
+            max_num_seqs,
+            max_num_batched_tokens: max_model_len.saturating_mul(max_num_seqs).min(4096),
+            max_model_len,
+            enable_prefix_cache: true,
+            explicit_num_blocks: args.kv_blocks,
+            ..ContinuousBatchConfig::default()
+        };
+        let rollout_engine = ContinuousBatchEngine::new(Arc::clone(&model), batch_cfg)?;
+        let bridge = SharedBaseModelBridge::from_parts(lora_tr, rollout_engine)?;
+        GrpoRunner::Shared(Box::new(SharedGrpoTrainer::from_bridge(bridge, grpo_cfg)?))
+    } else {
+        GrpoRunner::Sampler(Box::new(GenerativeGrpoTrainer::new(lora_tr, grpo_cfg)?))
+    };
     if let Some(snap) = ref_snap {
         grpo.set_ref_snapshot(Some(snap));
     }
@@ -503,10 +554,19 @@ pub(super) fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
         Vec::new()
     };
 
+    let bridge_tag = if let Some(rep) = grpo.shared_memory_report() {
+        format!(
+            " | shared_bridge=on vram_saved={:.1}MiB",
+            rep.shared_base_vram_saved_mb()
+        )
+    } else {
+        String::new()
+    };
     writeln!(
         out,
         "tensa train grpo | device={} | train_prompts={} val_prompts={} | algo={adv_mode:?} \
-         policy={:?} dapo={} G={} max_new={} kl={:.3} | quant={quant_mode:?} | optim={}",
+         policy={:?} dapo={} G={} max_new={} kl={:.3} | quant={quant_mode:?} | \
+         optim={}{bridge_tag}",
         backend.device_name(),
         prompts.len(),
         eval_prompts.len(),
@@ -561,11 +621,11 @@ pub(super) fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
                 .filter_map(|&i| prompts.get(i))
                 .map(|p| p.answer.as_str())
                 .collect();
-            let step_idx = usize::try_from(grpo.trainer().step()).unwrap_or(usize::MAX);
+            let step_idx = usize::try_from(grpo.trainer()?.step()).unwrap_or(usize::MAX);
             let lr = cosine_lr(step_idx, total_steps, warmup_steps, args.lr);
             let tok_ref = Arc::clone(&model);
             let verifier_ref = reward_verifier.as_ref();
-            let st = grpo.step_batch(&prompt_slices, lr, |pi, comp_ids| {
+            let mut score_cb = |pi: usize, comp_ids: &[u32]| {
                 let decoded = tok_ref
                     .tokenizer()
                     .decode(comp_ids, true)
@@ -584,7 +644,21 @@ pub(super) fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
                 } else {
                     score_grpo_completion(&decoded, ans)
                 }
-            })?;
+            };
+            let (st, shared_tel) = match &mut grpo {
+                GrpoRunner::Sampler(g) => (g.step_batch(&prompt_slices, lr, &mut score_cb)?, None),
+                GrpoRunner::Shared(g) => {
+                    let ss = g.step_batch(&prompt_slices, lr, &mut score_cb)?;
+                    (
+                        ss.grpo,
+                        Some((
+                            ss.shared_base_vram_saved_mb,
+                            ss.kv_invalidations,
+                            ss.rollout_train_cycles,
+                        )),
+                    )
+                }
+            };
             if initial_loss.is_none() && st.skipped_zero_variance_groups < prompt_slices.len() {
                 initial_loss = Some(st.mean_loss);
             }
@@ -601,6 +675,11 @@ pub(super) fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
                 rec.kl = Some(st.mean_kl);
                 rec.entropy = Some(st.mean_entropy);
                 rec.mean_gen_len = Some(st.mean_completion_len);
+                if let Some((saved_mb, kv_inv, cycles)) = shared_tel {
+                    rec.shared_base_vram_saved_mb = Some(saved_mb);
+                    rec.kv_invalidations = Some(kv_inv);
+                    rec.rollout_train_cycles = Some(cycles);
+                }
                 rec.warnings = warnings.clone();
                 let _ = mw.append(&rec);
             }
@@ -609,10 +688,15 @@ pub(super) fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
             } else {
                 String::new()
             };
+            let shared_tag = if let Some((saved_mb, kv_inv, cycles)) = shared_tel {
+                format!(" saved={saved_mb:.1}MiB kv_inv={kv_inv} cycles={cycles}")
+            } else {
+                String::new()
+            };
             writeln!(
                 out,
                 "  [epoch {}/{} step {}] lr={:.2e} reward={:.3} len={:.1} loss={:.4} kl={:.4} \
-                 ent={:.2} clip={:.1}% drift={:.5} gnorm={:.3}{skip_tag}",
+                 ent={:.2} clip={:.1}% drift={:.5} gnorm={:.3}{skip_tag}{shared_tag}",
                 epoch + 1,
                 args.epochs,
                 st.optim.step,
@@ -639,7 +723,7 @@ pub(super) fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
                 .collect();
             let tok_ref = Arc::clone(&model);
             let verifier_ref = reward_verifier.as_ref();
-            let ev = grpo.eval_prompts(&ev_slices, |pi, comp_ids| {
+            let mut eval_cb = |pi: usize, comp_ids: &[u32]| {
                 let decoded = tok_ref
                     .tokenizer()
                     .decode(comp_ids, true)
@@ -654,11 +738,15 @@ pub(super) fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
                 } else {
                     score_grpo_completion(&decoded, ans)
                 }
-            })?;
+            };
+            let ev = match &mut grpo {
+                GrpoRunner::Sampler(g) => g.eval_prompts(&ev_slices, &mut eval_cb)?,
+                GrpoRunner::Shared(g) => g.eval_prompts(&ev_slices, &mut eval_cb)?,
+            };
             let improved = best_val_reward.is_none_or(|b| ev.mean_reward > b + 1e-4);
             if improved {
                 best_val_reward = Some(ev.mean_reward);
-                best_snap = Some(grpo.trainer().snapshot()?);
+                best_snap = Some(grpo.trainer()?.snapshot()?);
                 stale_epochs = 0;
             } else {
                 stale_epochs += 1;
@@ -666,7 +754,7 @@ pub(super) fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
             let early_stop =
                 args.early_stop_patience > 0 && stale_epochs >= args.early_stop_patience;
             if let Some(ref mw) = metrics_writer {
-                let mut rec = MetricRecord::new(grpo.trainer().step(), epoch + 1, "eval");
+                let mut rec = MetricRecord::new(grpo.trainer()?.step(), epoch + 1, "eval");
                 rec.reward_mean = Some(ev.mean_reward);
                 let _ = mw.append(&rec);
             }
@@ -688,12 +776,12 @@ pub(super) fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
     }
 
     if let Some(ref snap) = best_snap {
-        grpo.trainer_mut().restore_snapshot(snap)?;
+        grpo.trainer_mut()?.restore_snapshot(snap)?;
     }
 
     if let Some(ref ckpt_dir) = args.checkpoint_dir {
         let _ = grpo
-            .trainer()
+            .trainer()?
             .save_state(ckpt_dir, args.epochs, 0, args.seed)?;
     }
     let digest = blake3::hash(args.data.to_string_lossy().as_bytes())
@@ -702,7 +790,7 @@ pub(super) fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
     let saved_metrics = metrics_writer
         .as_ref()
         .and_then(MetricsWriter::snapshot_bytes);
-    grpo.trainer().export_peft(&args.out, &digest)?;
+    grpo.trainer()?.export_peft(&args.out, &digest)?;
     if let (Some(mw), Some(bytes)) = (&metrics_writer, saved_metrics.as_deref()) {
         let _ = mw.restore_bytes(bytes);
     }
@@ -716,7 +804,7 @@ pub(super) fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
             rank: args.rank,
             alpha,
             epochs: args.epochs,
-            steps: grpo.trainer().step(),
+            steps: grpo.trainer()?.step(),
             lr: args.lr,
             train_examples: prompts.len(),
             val_examples: eval_prompts.len(),
@@ -727,10 +815,16 @@ pub(super) fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
             comparisons: Vec::new(),
         },
     );
-    run_guard.succeed(&serde_json::json!({
-        "steps": grpo.trainer().step(),
+    let mut guard_meta = serde_json::json!({
+        "steps": grpo.trainer()?.step(),
         "elapsedSec": elapsed_s,
-    }));
+    });
+    if let Some(rep) = grpo.shared_memory_report() {
+        guard_meta["sharedBaseVramSavedMb"] = serde_json::json!(rep.shared_base_vram_saved_mb());
+        guard_meta["kvInvalidations"] = serde_json::json!(rep.kv_invalidations);
+        guard_meta["rolloutTrainCycles"] = serde_json::json!(rep.rollout_train_cycles);
+    }
+    run_guard.succeed(&guard_meta);
     writeln!(
         out,
         "\nExported generative GRPO PEFT adapter to `{}` in {elapsed_s:.2}s total.",

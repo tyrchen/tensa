@@ -133,6 +133,13 @@ impl<B: Backend> ContinuousBatchEngine<B> {
         !self.waiting.is_empty() || !self.active.is_empty()
     }
 
+    /// Cancels all waiting and in-flight requests immediately, dropping every RAII [`BlockLease`]
+    /// so the paged KV pool returns cleanly to `active_blocks == 0`.
+    pub fn cancel_all(&mut self) {
+        self.waiting.clear();
+        self.active.clear();
+    }
+
     /// Current engine & KV pool telemetry snapshot.
     #[must_use]
     pub fn stats(&self) -> ContinuousBatchStats {

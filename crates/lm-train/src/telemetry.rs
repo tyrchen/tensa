@@ -13,7 +13,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tensa_core::{Backend, DeviceKind};
 
-use crate::{config::CausalLmConfig, error::Result, job::BeforeAfterSample};
+use crate::{
+    config::CausalLmConfig, error::Result, job::BeforeAfterSample, step_graph::StepGraphStats,
+};
 
 /// Device peak hardware compute and memory-bandwidth envelope used to compute MFU % and HBM
 /// bandwidth utilization %.
@@ -147,6 +149,32 @@ pub struct StepComputeTelemetry {
     pub achieved_hbm_gbps: f64,
     /// Estimated HBM / unified memory bandwidth utilization (%) against peak.
     pub estimated_hbm_bw_pct: f64,
+    /// Distinct live captured seqlen buckets resident in `TrainStepGraph`.
+    #[serde(default)]
+    pub cached_buckets: usize,
+    /// Cumulative steady-state cache hits on captured seqlen buckets.
+    #[serde(default)]
+    pub bucket_hits: u64,
+    /// Cumulative cache misses on seqlen buckets (warmup + capture).
+    #[serde(default)]
+    pub bucket_misses: u64,
+    /// Cumulative gradient-accumulation CUDA Graph replays (`AccumZeroGrad` / `AccumMicroStep` /
+    /// `AccumOptimizerStep`).
+    #[serde(default)]
+    pub accum_graph_replays: u64,
+}
+
+impl StepComputeTelemetry {
+    /// Attaches multi-bucket & gradient-accumulation [`StepGraphStats`] counters to this
+    /// telemetry snapshot.
+    #[must_use]
+    pub const fn with_step_graph_stats(mut self, stats: StepGraphStats) -> Self {
+        self.cached_buckets = stats.cached_buckets;
+        self.bucket_hits = stats.bucket_hits;
+        self.bucket_misses = stats.bucket_misses;
+        self.accum_graph_replays = stats.accum_graph_replays;
+        self
+    }
 }
 
 /// Computes exact per-step packing efficiency (`effective_token_ratio`), estimated MFU %, and
@@ -242,6 +270,10 @@ pub fn estimate_step_compute_telemetry(
         estimated_mfu_pct,
         achieved_hbm_gbps,
         estimated_hbm_bw_pct,
+        cached_buckets: 0,
+        bucket_hits: 0,
+        bucket_misses: 0,
+        accum_graph_replays: 0,
     }
 }
 
@@ -299,6 +331,27 @@ pub struct MetricRecord {
     /// Cumulative whole-step CUDA Graph replays as of this step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cuda_graph_replays: Option<u64>,
+    /// Distinct live captured seqlen buckets resident in `TrainStepGraph`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_graph_cached_buckets: Option<usize>,
+    /// Cumulative steady-state cache hits on captured seqlen buckets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_graph_bucket_hits: Option<u64>,
+    /// Cumulative cache misses on seqlen buckets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_graph_bucket_misses: Option<u64>,
+    /// Cumulative gradient-accumulation CUDA Graph replays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_graph_accum_replays: Option<u64>,
+    /// Exact base-model VRAM saved in MiB via `SharedBaseModelBridge` weight sharing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_base_vram_saved_mb: Option<f64>,
+    /// Cumulative automatic KV-cache revision invalidations across LoRA updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_invalidations: Option<u64>,
+    /// Completed `RolloutPhase -> TrainPhase` cycles on `SharedBaseModelBridge`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout_train_cycles: Option<u64>,
     /// Any health warnings triggered on this step.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -330,6 +383,13 @@ impl MetricRecord {
             estimated_hbm_bw_pct: None,
             cuda_graph_captures: None,
             cuda_graph_replays: None,
+            cuda_graph_cached_buckets: None,
+            cuda_graph_bucket_hits: None,
+            cuda_graph_bucket_misses: None,
+            cuda_graph_accum_replays: None,
+            shared_base_vram_saved_mb: None,
+            kv_invalidations: None,
+            rollout_train_cycles: None,
             warnings: Vec::new(),
         }
     }
