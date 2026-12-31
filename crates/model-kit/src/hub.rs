@@ -20,6 +20,179 @@ use tensa_hub::{
 
 use crate::error::{ModelKitError, Result};
 
+/// Returns `true` when `filename` is a companion `.gguf` artifact (`mmproj*`, `dflash*`, or
+/// `mtp*`) that should be excluded from main model shard discovery.
+#[must_use]
+pub fn is_companion_gguf_filename(filename: &str) -> bool {
+    let low = filename.to_ascii_lowercase();
+    low.ends_with(".gguf")
+        && (low.starts_with("mmproj") || low.starts_with("dflash") || low.starts_with("mtp"))
+}
+
+/// Splits a sharded GGUF filename (`Foo-00001-of-00002.gguf`) into `(prefix, shard_index, total)`.
+fn split_gguf_shard_stem(filename: &str) -> Option<(&str, u32, u32)> {
+    let stem = filename
+        .strip_suffix(".gguf")
+        .or_else(|| filename.strip_suffix(".GGUF"))?;
+    let (before_of, total_str) = stem.rsplit_once("-of-")?;
+    if total_str.len() != 5 || !total_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (prefix, idx_str) = before_of.rsplit_once('-')?;
+    if idx_str.len() != 5 || !idx_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let idx: u32 = idx_str.parse().ok()?;
+    let total: u32 = total_str.parse().ok()?;
+    if idx == 0 || total == 0 || idx > total {
+        return None;
+    }
+    Some((prefix, idx, total))
+}
+
+fn has_gguf_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+}
+
+/// Discovers main `.gguf` model shard paths from a single `.gguf` file or checkpoint directory,
+/// automatically excluding companion artifacts (`mmproj*`, `dflash*`, `mtp*`) and enforcing
+/// [`CheckpointRoot`] containment for directory scans.
+///
+/// When `path` is one shard of a split checkpoint (`*-00001-of-0000N.gguf`), sibling shards with
+/// the same prefix in the parent directory are discovered and returned in sorted order.
+///
+/// # Errors
+///
+/// Returns [`ModelKitError::InvalidInput`] if `path` does not exist, is not a `.gguf` file, or
+/// contains no main `.gguf` shards; returns [`ModelKitError::Hub`] on path traversal or
+/// containment failure.
+pub fn discover_gguf_shards(path: &Path) -> Result<Vec<PathBuf>> {
+    if path.is_file() {
+        if !has_gguf_extension(path) {
+            return Err(ModelKitError::InvalidInput(format!(
+                "expected .gguf file, got {}",
+                path.display()
+            )));
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            return Err(ModelKitError::InvalidInput(format!(
+                "invalid GGUF file path: {}",
+                path.display()
+            )));
+        };
+        if let Some((prefix, _, _)) = split_gguf_shard_stem(fname)
+            && let Some(parent) = path.parent()
+            && let Ok(root) = CheckpointRoot::open(parent)
+            && let Ok(rd) = std::fs::read_dir(root.root())
+        {
+            let mut names: Vec<FileName> = Vec::new();
+            for entry in rd.flatten() {
+                let os_name = entry.file_name();
+                let Some(name_str) = os_name.to_str() else {
+                    continue;
+                };
+                if split_gguf_shard_stem(name_str).is_some_and(|(pfx, _, _)| pfx == prefix)
+                    && let Ok(valid) = FileName::parse(name_str)
+                {
+                    names.push(valid);
+                }
+            }
+            names.sort();
+            let mut siblings = Vec::with_capacity(names.len());
+            for name in names {
+                if let Ok(Some(resolved)) = root.resolve_optional_file(&name)
+                    && resolved.is_file()
+                {
+                    siblings.push(resolved);
+                }
+            }
+            if !siblings.is_empty() {
+                return Ok(siblings);
+            }
+        }
+        return Ok(vec![path.to_path_buf()]);
+    }
+
+    if !path.is_dir() {
+        return Err(ModelKitError::InvalidInput(format!(
+            "GGUF path does not exist: {}",
+            path.display()
+        )));
+    }
+
+    let root = CheckpointRoot::open(path).map_err(|e| HubError::Download(e.to_string()))?;
+    let mut names: Vec<FileName> = Vec::new();
+    let entries = std::fs::read_dir(root.root()).map_err(|e| HubError::Download(e.to_string()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| HubError::Download(e.to_string()))?;
+        let os_name = entry.file_name();
+        let Some(name_str) = os_name.to_str() else {
+            continue;
+        };
+        if !name_str.to_ascii_lowercase().ends_with(".gguf") || is_companion_gguf_filename(name_str)
+        {
+            continue;
+        }
+        let fname = FileName::parse(name_str).map_err(|source| HubError::InvalidPathName {
+            context: "gguf shard",
+            source,
+        })?;
+        names.push(fname);
+    }
+    names.sort();
+
+    let mut shards = Vec::with_capacity(names.len());
+    for fname in names {
+        if let Some(resolved) = root
+            .resolve_optional_file(&fname)
+            .map_err(|e| HubError::Download(e.to_string()))?
+            .filter(|p| p.is_file())
+        {
+            shards.push(resolved);
+        }
+    }
+    if shards.is_empty() {
+        return Err(ModelKitError::InvalidInput(format!(
+            "no main .gguf shards found in {}",
+            path.display()
+        )));
+    }
+    Ok(shards)
+}
+
+/// Returns `true` when `path` is a `.gguf` file or a directory holding main `.gguf` shards
+/// (excluding `mmproj*`/`dflash*`/`mtp*`) without a primary SafeTensors checkpoint.
+#[must_use]
+pub fn is_gguf_checkpoint_path(path: &Path) -> bool {
+    if path.is_file() {
+        return has_gguf_extension(path);
+    }
+    if !path.is_dir() {
+        return false;
+    }
+    if path.join(ShardIndex::SINGLE_FILE_NAME).is_file()
+        || path.join(ShardIndex::INDEX_FILE_NAME).is_file()
+    {
+        return false;
+    }
+    if path.join("config.json").is_file()
+        && let Ok(rd) = std::fs::read_dir(path)
+    {
+        for entry in rd.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.ends_with(".safetensors"))
+            {
+                return false;
+            }
+        }
+    }
+    discover_gguf_shards(path).is_ok_and(|shards| !shards.is_empty())
+}
+
 /// Resolves a single required plain filename inside an already-opened [`CheckpointRoot`],
 /// rejecting path traversal, escapes outside allowed roots, or missing/non-file entries.
 ///

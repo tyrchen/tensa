@@ -5,12 +5,15 @@ use std::fmt;
 
 use half::{bf16, f16};
 use safetensors::Dtype as StDtype;
-use tensa_core::{Backend, QuantWeight, SafetensorsRepo, ShardTensorMeta};
-use tensa_ops::{LoadTimeQuantBits, SharedLinearWeight};
+use tensa_core::{Backend, BlockFp8Weight, QuantWeight, SafetensorsRepo, ShardTensorMeta};
+use tensa_ops::{
+    AwqPackedRef, GptqPackedRef, GptqZeroOffset, LoadTimeQuantBits, SharedLinearWeight,
+    repack_awq_to_affine4, repack_gptq_to_affine4,
+};
 
 use super::repo_io::{
-    read_bf16_bytes, read_f32_vec, require_meta, resolve_candidate, to_bf16_bytes, validate_elems,
-    validate_shape_any, validate_tensor,
+    read_bf16_bytes, read_f32_vec, read_i32_vec, read_u8_bytes, read_u32_words, require_meta,
+    resolve_candidate, to_bf16_bytes, validate_elems, validate_shape_any, validate_tensor,
 };
 use crate::error::{ModelKitError, Result};
 
@@ -608,9 +611,225 @@ impl<'a, B: Backend> WeightLoaderRef<'a, B> {
         )?)
     }
 
+    /// Loads a 2D dense linear weight `[out_dim, in_dim]` as a [`SharedLinearWeight::Bf16`]
+    /// without load-time re-quantization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError`] on missing tensor, shape/byte mismatch, unsupported dtype, or
+    /// GPU upload failure.
+    pub fn load_linear_bf16(
+        &self,
+        name: &str,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<SharedLinearWeight<B>> {
+        let bf16_bytes = self.read_as_bf16_bytes(name, &[out_dim, in_dim])?;
+        Ok(SharedLinearWeight::from_bf16_bytes(
+            self.dev,
+            &bf16_bytes,
+            out_dim,
+            in_dim,
+            LoadTimeQuantBits::None,
+            false,
+        )?)
+    }
+
+    /// Loads a 2D block-scaled FP8 (`F8_E4M3`, typically `128×128`) weight tensor and its
+    /// corresponding `scale_inv` grid `[ceil(out_dim / block_n), ceil(in_dim / block_k)]` into a
+    /// [`BlockFp8Weight<B>`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError`] on invalid dimensions/block sizes, missing tensors, shape/byte
+    /// mismatches, unsupported dtypes, or GPU upload failures.
+    pub fn load_block_fp8_weight(
+        &self,
+        weight_name: &str,
+        scale_name: &str,
+        out_dim: usize,
+        in_dim: usize,
+        block_n: usize,
+        block_k: usize,
+    ) -> Result<BlockFp8Weight<B>> {
+        if out_dim == 0 || in_dim == 0 || block_n == 0 || block_k == 0 {
+            return Err(ModelKitError::InvalidInput(format!(
+                "BlockFp8 dims and block sizes must be > 0 for '{weight_name}' \
+                 ({out_dim}x{in_dim}, block {block_n}x{block_k})"
+            )));
+        }
+        let block_n_u32 = u32::try_from(block_n)
+            .map_err(|_| ModelKitError::InvalidInput(format!("block_n ({block_n}) exceeds u32")))?;
+        let block_k_u32 = u32::try_from(block_k)
+            .map_err(|_| ModelKitError::InvalidInput(format!("block_k ({block_k}) exceeds u32")))?;
+        let expected_w_bytes = out_dim.checked_mul(in_dim).ok_or_else(|| {
+            ModelKitError::InvalidInput(format!(
+                "BlockFp8 weight size overflow for '{weight_name}'"
+            ))
+        })?;
+        let w_meta = self.validate_tensor(weight_name, &[out_dim, in_dim])?;
+        if !matches!(w_meta.dtype, StDtype::F8_E4M3 | StDtype::U8) {
+            return Err(ModelKitError::UnsupportedDtype {
+                name: weight_name.to_owned(),
+                dtype: w_meta.dtype_str().to_owned(),
+            });
+        }
+        let w_bytes = read_u8_bytes(self.repo, weight_name, expected_w_bytes)?;
+
+        let scale_rows = out_dim.div_ceil(block_n);
+        let scale_cols = in_dim.div_ceil(block_k);
+        let scale_elems = scale_rows.checked_mul(scale_cols).ok_or_else(|| {
+            ModelKitError::InvalidInput(format!("BlockFp8 scale size overflow for '{scale_name}'"))
+        })?;
+        self.validate_tensor(scale_name, &[scale_rows, scale_cols])?;
+        let scale_inv = read_f32_vec(self.repo, scale_name, scale_elems)?;
+
+        Ok(BlockFp8Weight::from_slices(
+            self.dev,
+            &w_bytes,
+            &scale_inv,
+            out_dim,
+            in_dim,
+            block_n_u32,
+            block_k_u32,
+        )?)
+    }
+
+    /// Loads an AutoAWQ 4-bit quantized linear projection (`qweight`, `scales`, `qzeros`),
+    /// repacking into Tensa's native affine Q4 (or CUDA SM80+ Marlin tiles when `allow_marlin` is
+    /// enabled).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError`] on invalid group geometry, missing tensors, shape/byte/dtype
+    /// mismatches, or GPU upload failures.
+    pub fn load_awq_linear(
+        &self,
+        qweight: &str,
+        scales: &str,
+        qzeros: &str,
+        out_dim: usize,
+        in_dim: usize,
+        group_size: usize,
+    ) -> Result<SharedLinearWeight<B>> {
+        let (num_groups, n_words, _) =
+            validate_4bit_group_geometry(qweight, out_dim, in_dim, group_size)?;
+        let scale_elems = num_groups.checked_mul(out_dim).ok_or_else(|| {
+            ModelKitError::InvalidInput(format!("AWQ scales overflow for '{scales}'"))
+        })?;
+
+        let qw = read_u32_words(self.repo, qweight, &[in_dim, n_words])?;
+        let qz = read_u32_words(self.repo, qzeros, &[num_groups, n_words])?;
+        self.validate_tensor(scales, &[num_groups, out_dim])?;
+        let sc = read_f32_vec(self.repo, scales, scale_elems)?;
+
+        let repacked = repack_awq_to_affine4(&AwqPackedRef {
+            qweight: &qw,
+            qzeros: &qz,
+            scales: &sc,
+            out_dim,
+            in_dim,
+            group_size,
+        })?;
+        Ok(repacked.into_shared_linear_weight(self.dev, self.allow_marlin)?)
+    }
+
+    /// Loads an AutoGPTQ / GPTQModel 4-bit quantized linear projection (`qweight`, `scales`,
+    /// optional `qzeros`, optional `g_idx`), repacking into Tensa's native affine Q4 (or CUDA SM80+
+    /// Marlin tiles when `allow_marlin` is enabled).
+    ///
+    /// When `qzeros` is `None` (symmetric 4-bit GPTQ), every group zero point defaults to `8`
+    /// respecting `zero_offset`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError`] on invalid group geometry, missing tensors, shape/byte/dtype
+    /// mismatches, out-of-range `g_idx`, or GPU upload failures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_gptq_linear(
+        &self,
+        qweight: &str,
+        scales: &str,
+        qzeros: Option<&str>,
+        g_idx: Option<&str>,
+        zero_offset: GptqZeroOffset,
+        out_dim: usize,
+        in_dim: usize,
+        group_size: usize,
+    ) -> Result<SharedLinearWeight<B>> {
+        let (num_groups, n_words, k_words) =
+            validate_4bit_group_geometry(qweight, out_dim, in_dim, group_size)?;
+        let scale_elems = num_groups.checked_mul(out_dim).ok_or_else(|| {
+            ModelKitError::InvalidInput(format!("GPTQ scales overflow for '{scales}'"))
+        })?;
+        let qz_words_len = num_groups.checked_mul(n_words).ok_or_else(|| {
+            ModelKitError::InvalidInput(format!("GPTQ qzeros overflow for '{qweight}'"))
+        })?;
+
+        let qw = read_u32_words(self.repo, qweight, &[k_words, out_dim])?;
+        self.validate_tensor(scales, &[num_groups, out_dim])?;
+        let sc = read_f32_vec(self.repo, scales, scale_elems)?;
+        let qz = match qzeros {
+            Some(qz_name) => read_u32_words(self.repo, qz_name, &[num_groups, n_words])?,
+            None => {
+                // Symmetric 4-bit GPTQ uses zero = 8 for every channel/group.
+                let sym_word = match zero_offset {
+                    GptqZeroOffset::PlusOne => 0x7777_7777_u32,
+                    GptqZeroOffset::Zero => 0x8888_8888_u32,
+                };
+                vec![sym_word; qz_words_len]
+            }
+        };
+        let g_idx_vec = match g_idx {
+            Some(g_name) => Some(read_i32_vec(self.repo, g_name, &[in_dim])?),
+            None => None,
+        };
+
+        let repacked = repack_gptq_to_affine4(&GptqPackedRef {
+            qweight: &qw,
+            qzeros: &qz,
+            scales: &sc,
+            g_idx: g_idx_vec.as_deref(),
+            out_dim,
+            in_dim,
+            group_size,
+            zero_offset,
+        })?;
+        Ok(repacked.into_shared_linear_weight(self.dev, self.allow_marlin)?)
+    }
+
     fn read_as_bf16_bytes(&self, name: &str, expected_shape: &[usize]) -> Result<Vec<u8>> {
         let meta = self.validate_tensor(name, expected_shape)?;
         let (_, raw) = self.repo.read_vec(name)?;
         to_bf16_bytes(name, meta.dtype, &raw)
     }
+}
+
+fn validate_4bit_group_geometry(
+    name: &str,
+    out_dim: usize,
+    in_dim: usize,
+    group_size: usize,
+) -> Result<(usize, usize, usize)> {
+    if !matches!(group_size, 32 | 64 | 128) {
+        return Err(ModelKitError::InvalidInput(format!(
+            "unsupported 4-bit group_size {group_size} for '{name}' (expected 32, 64, or 128)"
+        )));
+    }
+    if out_dim == 0 || in_dim == 0 {
+        return Err(ModelKitError::InvalidInput(format!(
+            "4-bit linear dims must be > 0 for '{name}' ({out_dim}x{in_dim})"
+        )));
+    }
+    if !out_dim.is_multiple_of(8) {
+        return Err(ModelKitError::InvalidInput(format!(
+            "out_dim ({out_dim}) must be a multiple of 8 for '{name}'"
+        )));
+    }
+    if !in_dim.is_multiple_of(group_size) {
+        return Err(ModelKitError::InvalidInput(format!(
+            "in_dim ({in_dim}) must be a multiple of group_size ({group_size}) for '{name}'"
+        )));
+    }
+    Ok((in_dim / group_size, out_dim / 8, in_dim / 8))
 }

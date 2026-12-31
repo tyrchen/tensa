@@ -262,6 +262,108 @@ pub fn read_u8_bytes(repo: &SafetensorsRepo, name: &str, expected_bytes: usize) 
     Ok(bytes)
 }
 
+/// Reads an `I32` or `U32` tensor into host `Vec<u32>` (preserving raw little-endian bit pattern,
+/// as used by AutoAWQ / AutoGPTQ packed 4-bit `qweight` and `qzeros` tensors) after verifying
+/// exact shape and byte length.
+///
+/// # Errors
+///
+/// Returns [`ModelKitError`] on missing tensor, shape/byte mismatch, unsupported dtype, or I/O
+/// failure.
+pub fn read_u32_words(
+    repo: &SafetensorsRepo,
+    name: &str,
+    expected_shape: &[usize],
+) -> Result<Vec<u32>> {
+    let meta = validate_tensor(repo, name, expected_shape)?;
+    if !matches!(meta.dtype, StDtype::I32 | StDtype::U32) {
+        return Err(ModelKitError::UnsupportedDtype {
+            name: name.to_owned(),
+            dtype: meta.dtype_str().to_owned(),
+        });
+    }
+    let (_, raw) = repo.read_vec(name)?;
+    if raw.len() != meta.len_bytes || !raw.len().is_multiple_of(4) {
+        return Err(ModelKitError::ByteSizeMismatch {
+            name: name.to_owned(),
+            expected: meta.len_bytes,
+            actual: raw.len(),
+        });
+    }
+    Ok(raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
+        .collect())
+}
+
+/// Reads an `I32` (or non-negative `U32` fitting in `i32`) tensor into host `Vec<i32>` (as used
+/// by GPTQ `g_idx` channel-to-group maps) after verifying exact shape and byte length.
+///
+/// # Errors
+///
+/// Returns [`ModelKitError`] on missing tensor, shape/byte mismatch, unsupported dtype, value
+/// overflow, or I/O failure.
+pub fn read_i32_vec(
+    repo: &SafetensorsRepo,
+    name: &str,
+    expected_shape: &[usize],
+) -> Result<Vec<i32>> {
+    let meta = validate_tensor(repo, name, expected_shape)?;
+    if !matches!(meta.dtype, StDtype::I32 | StDtype::U32) {
+        return Err(ModelKitError::UnsupportedDtype {
+            name: name.to_owned(),
+            dtype: meta.dtype_str().to_owned(),
+        });
+    }
+    let (_, raw) = repo.read_vec(name)?;
+    if raw.len() != meta.len_bytes || !raw.len().is_multiple_of(4) {
+        return Err(ModelKitError::ByteSizeMismatch {
+            name: name.to_owned(),
+            expected: meta.len_bytes,
+            actual: raw.len(),
+        });
+    }
+    if meta.dtype == StDtype::I32 {
+        return Ok(raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| i32::from_le_bytes(c))
+            .collect());
+    }
+    raw.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| {
+            let v = u32::from_le_bytes(c);
+            i32::try_from(v).map_err(|_| {
+                ModelKitError::InvalidInput(format!("u32 value {v} in '{name}' exceeds i32::MAX"))
+            })
+        })
+        .collect()
+}
+
+pub(super) fn checked_shape_elems(name: &str, shape: &[usize]) -> Result<usize> {
+    shape
+        .iter()
+        .try_fold(1_usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| {
+            ModelKitError::InvalidInput(format!(
+                "element count overflow for tensor '{name}' with shape {shape:?}"
+            ))
+        })
+}
+
+pub(super) fn f32_slice_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len().saturating_mul(2));
+    for &v in vals {
+        out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+    }
+    out
+}
+
 fn validate_meta_byte_len(name: &str, meta: &ShardTensorMeta) -> Result<()> {
     let elem_bytes =
         dtype_byte_size(meta.dtype).ok_or_else(|| ModelKitError::UnsupportedDtype {

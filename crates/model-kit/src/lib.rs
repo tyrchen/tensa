@@ -30,8 +30,9 @@ pub mod weight_loader;
 
 pub use error::{ModelKitError, Result};
 pub use hub::{
-    ensure_exact_files_model, ensure_sharded_model, ensure_sharded_model_blocking,
-    find_local_model_dir, resolve_required_file, resolve_weight_shards,
+    discover_gguf_shards, ensure_exact_files_model, ensure_sharded_model,
+    ensure_sharded_model_blocking, find_local_model_dir, is_companion_gguf_filename,
+    is_gguf_checkpoint_path, resolve_required_file, resolve_weight_shards,
 };
 pub use kv_cache::{KvCacheConfig, KvCacheSnapshot, KvDType, KvLayerLayout, UnifiedKvCache};
 #[cfg(any(feature = "cuda", target_os = "macos", target_os = "ios"))]
@@ -55,4 +56,4 @@ pub use transformer::{
     AutoregressiveDecodeSession, DecodeStepOutcome, MlpActivation, NormPlacement,
     SessionPrefixSnapshot, TransformerBlockConfig,
 };
-pub use weight_loader::{ModelWeightLoader, WeightLoaderRef};
+pub use weight_loader::{ModelWeightLoader, WeightLoaderRef, WeightSource};
