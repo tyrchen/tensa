@@ -6,6 +6,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rand::{SeedableRng as _, rngs::StdRng};
+use tensa_model_kit::sampler::{
+    SamplerConfig, SamplingRng, sample_from_distribution, sample_next_token_lenient,
+    truncated_distribution,
+};
 
 use crate::{
     config::{CosyVoice3Config, LlmConfig, Qwen2Config, SamplingConfig},
@@ -610,8 +614,9 @@ impl CosyVoice3Lm {
 
 /// Official Repetition-Aware Sampling (`cosyvoice/utils/common.py::ras_sampling`).
 ///
-/// Selects from top-p / top-k nucleus; if the selected token appears at least `win_size * tau_r`
-/// times in the trailing `win_size` tokens, masks it and falls back to full multinomial sampling.
+/// Delegates top-k / top-p nucleus truncation and softmax distribution sampling to
+/// [`tensa_model_kit::sampler`], preserving CosyVoice3's `ignore_eos` masking and RAS window
+/// repetition fallback rule.
 pub fn ras_sampling<R: rand::Rng + ?Sized>(
     logits: &mut [f32],
     decoded_tokens: &[u32],
@@ -625,7 +630,20 @@ pub fn ras_sampling<R: rand::Rng + ?Sized>(
             *slot = f32::NEG_INFINITY;
         }
     }
-    let candidate = nucleus_sample(logits, cfg.top_p, cfg.top_k, rng);
+    let top_p = if cfg.top_p.is_finite() {
+        cfg.top_p.clamp(f32::MIN_POSITIVE, 1.0)
+    } else {
+        1.0
+    };
+    let nucleus_cfg = SamplerConfig {
+        temperature: 1.0,
+        top_k: cfg.top_k.max(1),
+        top_p,
+        min_p: 0.0,
+        repetition_penalty: 1.0,
+        seed: 0,
+    };
+    let candidate = sample_with_model_kit(logits, &nucleus_cfg, rng);
     let win = cfg.win_size.max(1);
     let tail = if decoded_tokens.len() > win {
         &decoded_tokens[decoded_tokens.len() - win..]
@@ -638,70 +656,31 @@ pub fn ras_sampling<R: rand::Rng + ?Sized>(
         if let Some(slot) = logits.get_mut(candidate as usize) {
             *slot = f32::NEG_INFINITY;
         }
-        return random_softmax_sample(logits, rng);
+        let full_cfg = SamplerConfig {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            seed: 0,
+        };
+        return sample_with_model_kit(logits, &full_cfg, rng);
     }
     candidate
 }
 
-fn nucleus_sample<R: rand::Rng + ?Sized>(
+fn sample_with_model_kit<R: rand::Rng + ?Sized>(
     logits: &[f32],
-    top_p: f32,
-    top_k: usize,
+    cfg: &SamplerConfig,
     rng: &mut R,
 ) -> u32 {
-    let probs = softmax(logits);
-    let mut indexed: Vec<(usize, f32)> = probs.iter().copied().enumerate().collect();
-    indexed.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-    let k_limit = top_k.max(1).min(indexed.len());
-    let mut cum = 0.0_f32;
-    let mut keep = Vec::with_capacity(k_limit);
-    for (idx, p) in indexed.into_iter().take(k_limit) {
-        keep.push((idx, p));
-        cum += p;
-        if cum >= top_p {
-            break;
-        }
+    let mut kit_rng = SamplingRng::new(rng.random::<u64>());
+    if let Ok(dist) = truncated_distribution(logits, cfg)
+        && let Ok(tok) = sample_from_distribution(&dist, &mut kit_rng)
+    {
+        return tok;
     }
-    sample_weighted(&keep, rng)
-}
-
-fn random_softmax_sample<R: rand::Rng + ?Sized>(logits: &[f32], rng: &mut R) -> u32 {
-    let probs = softmax(logits);
-    let pairs: Vec<(usize, f32)> = probs.into_iter().enumerate().collect();
-    sample_weighted(&pairs, rng)
-}
-
-fn sample_weighted<R: rand::Rng + ?Sized>(items: &[(usize, f32)], rng: &mut R) -> u32 {
-    let total: f32 = items.iter().map(|&(_, p)| p.max(0.0)).sum();
-    if total <= 0.0 || !total.is_finite() {
-        return items.first().map_or(0, |&(i, _)| i as u32);
-    }
-    let mut target = rng.random::<f32>() * total;
-    for &(idx, p) in items {
-        let wp = p.max(0.0);
-        if target <= wp {
-            return idx as u32;
-        }
-        target -= wp;
-    }
-    items.last().map_or(0, |&(i, _)| i as u32)
-}
-
-fn softmax(logits: &[f32]) -> Vec<f32> {
-    let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    if !max_v.is_finite() {
-        return vec![0.0; logits.len()];
-    }
-    let mut out: Vec<f32> = logits.iter().map(|&v| (v - max_v).exp()).collect();
-    let sum: f32 = out.iter().sum();
-    if sum > 0.0 {
-        let inv = 1.0 / sum;
-        for p in &mut out {
-            *p *= inv;
-        }
-    }
-    out
+    sample_next_token_lenient(logits, cfg, &mut kit_rng).unwrap_or(0)
 }
 
 fn rms_norm(x: &[f32], w: &[f32], rows: usize, dim: usize, eps: f32) -> Vec<f32> {

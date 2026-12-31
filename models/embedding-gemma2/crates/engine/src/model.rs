@@ -7,12 +7,13 @@ use std::{
 };
 
 use half::bf16;
-use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, SafetensorsRepo};
+use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
 use tensa_gemma4_backbone::{
-    Gemma4Backend, Gemma4Kernels, LayerAttentionType, PreparedImage, VisionScratch,
+    Gemma4Backend, Gemma4Error, Gemma4Kernels, LayerAttentionType, PreparedImage, VisionScratch,
     decode_and_prepare_image,
     params::{BidirWindowSdpaParams, QkvNormRopeSplitParams},
 };
+use tensa_model_kit::{ModelKitError, ModelWeightLoader};
 use tokenizers::Tokenizer;
 
 use crate::{
@@ -302,9 +303,13 @@ impl<B: Gemma4Backend> EmbeddingGemma2Model<B> {
         let adds_bos = probe_ids.first().copied() == Some(config.text_config.bos_token_id);
         let adds_eos = probe_ids.last().copied() == Some(config.text_config.eos_token_id);
 
-        let repo = SafetensorsRepo::open(model_dir)?;
+        let loader =
+            ModelWeightLoader::open(Arc::clone(&dev), model_dir).map_err(|err| match err {
+                ModelKitError::Backend(be) => EmbeddingGemma2Error::Backend(be),
+                other => EmbeddingGemma2Error::Backbone(Gemma4Error::from(other)),
+            })?;
         let kernels = Gemma4Kernels::load(dev.as_ref())?;
-        let weights = EmbeddingGemma2Weights::load(dev.as_ref(), &repo, &config, opts.load_vision)?;
+        let weights = EmbeddingGemma2Weights::load(&loader, &config, opts.load_vision)?;
         let has_vision = weights.vision.is_some();
         let scratch = EncoderScratch::allocate(dev.as_ref(), &config, has_vision, 256)?;
 

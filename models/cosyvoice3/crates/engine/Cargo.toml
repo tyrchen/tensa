@@ -29,6 +29,7 @@ sha2.workspace = true
 symphonia.workspace = true
 tensa-core.workspace = true
 tensa-cuda = { workspace = true, optional = true }
+tensa-model-kit.workspace = true
 tensa-ops.workspace = true
 thiserror.workspace = true
 tokenizers.workspace = true

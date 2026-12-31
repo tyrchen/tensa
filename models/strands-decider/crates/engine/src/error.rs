@@ -55,3 +55,9 @@ impl From<tensa_gemma4_backbone::Gemma4Error> for StrandsDeciderError {
         }
     }
 }
+
+impl From<tensa_model_kit::ModelKitError> for StrandsDeciderError {
+    fn from(err: tensa_model_kit::ModelKitError) -> Self {
+        Self::from(tensa_gemma4_backbone::Gemma4Error::from(err))
+    }
+}

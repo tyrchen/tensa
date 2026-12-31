@@ -1,6 +1,8 @@
 //! High-level Gemma 4 chat and multimodal generation engine (`clade:DES-479`).
 
 use std::{
+    collections::hash_map::RandomState,
+    hash::{BuildHasher, Hasher},
     path::Path,
     sync::{
         Arc, Mutex, OnceLock,
@@ -9,7 +11,6 @@ use std::{
     time::Instant,
 };
 
-use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
 use tensa_core::{Backend, CommandList, PendingWork};
 use tensa_gemma4_backbone::{
@@ -19,6 +20,7 @@ use tensa_gemma4_backbone::{
 use tensa_guidance::{
     CompiledGrammar, GuidanceError, GuidanceFactory, HfTokenizer, LlgFactory, Mask, ResponseFormat,
 };
+use tensa_model_kit::SamplingRng;
 use tokenizers::Tokenizer;
 
 use crate::{
@@ -441,7 +443,8 @@ impl<B: Gemma4Backend> Gemma4ChatModel<B> {
         } = prompt;
         let mut constraint = grammar.as_ref().map(|g| g.start()).transpose()?;
         let prompt_tokens = token_ids.len();
-        let mut rng = seed.map_or_else(StdRng::from_os_rng, StdRng::seed_from_u64);
+        let effective_seed = seed.unwrap_or_else(|| RandomState::new().build_hasher().finish());
+        let mut rng = SamplingRng::new(effective_seed);
         let started = Instant::now();
 
         let mut kv = self
@@ -500,7 +503,7 @@ impl<B: Gemma4Backend> Gemma4ChatModel<B> {
 
         let eos_ids = &self.config().eos_token_ids;
         let top_k = u32::try_from(options.top_k).unwrap_or(u32::MAX);
-        let next_sampling = |rng: &mut StdRng| -> SamplingParams {
+        let next_sampling = |rng: &mut SamplingRng| -> SamplingParams {
             if options.temperature <= 0.0 {
                 SamplingParams::greedy()
             } else {
@@ -508,7 +511,7 @@ impl<B: Gemma4Backend> Gemma4ChatModel<B> {
                     temperature: options.temperature,
                     top_p: options.top_p,
                     top_k,
-                    draw: rng.random::<f32>(),
+                    draw: rng.next_f32(),
                 }
             }
         };

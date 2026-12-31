@@ -4,13 +4,11 @@
 
 use std::{
     collections::HashMap,
-    fs::File,
-    io::Read as _,
     path::{Path, PathBuf},
 };
 
-use half::{bf16, f16};
-use safetensors::{Dtype, SafeTensors};
+use safetensors::Dtype;
+use tensa_core::{BackendError, SafetensorsRepo};
 use tensa_ops::CampTensor;
 
 use crate::{
@@ -103,64 +101,20 @@ impl QuantizedMatrix {
     }
 }
 
-/// Pre-parsed Safetensors tensor location inside a loaded shard (O(1) slice lookup without
-/// re-parsing JSON headers on every tensor read).
-#[derive(Debug, Clone)]
-struct TensorEntry {
-    shard_idx: usize,
-    dtype: Dtype,
-    shape: Vec<usize>,
-    data_start: usize,
-    data_end: usize,
-}
-
-/// Multi-shard or single-file Fun-CosyVoice 3.0 weight store.
+/// Multi-shard or single-file Fun-CosyVoice 3.0 weight store backed by direct-`pread`
+/// [`SafetensorsRepo`] (zero full-file heap buffering).
 #[derive(Debug)]
 pub struct WeightStore {
     root: PathBuf,
-    shards: Vec<Vec<u8>>,
-    index: HashMap<String, TensorEntry>,
+    repo: SafetensorsRepo,
+    total_bytes: u64,
 }
 
-fn index_shard(
-    bytes: &[u8],
-    shard_name: &str,
-    shard_idx: usize,
-    index: &mut HashMap<String, TensorEntry>,
-) -> Result<()> {
-    let (header_size, meta) = SafeTensors::read_metadata(bytes)
-        .map_err(|e| CosyVoice3Error::weight(shard_name, format!("invalid safetensors: {e}")))?;
-    let data_base = 8usize
-        .checked_add(header_size)
-        .ok_or_else(|| CosyVoice3Error::weight(shard_name, "safetensors header overflow"))?;
-    for (name, info) in meta.tensors() {
-        let start = data_base
-            .checked_add(info.data_offsets.0)
-            .ok_or_else(|| CosyVoice3Error::weight(&name, "tensor start offset overflow"))?;
-        let end = data_base
-            .checked_add(info.data_offsets.1)
-            .ok_or_else(|| CosyVoice3Error::weight(&name, "tensor end offset overflow"))?;
-        if end < start || end > bytes.len() {
-            return Err(CosyVoice3Error::weight(
-                &name,
-                format!(
-                    "tensor byte range {start}..{end} out of shard bounds {}",
-                    bytes.len()
-                ),
-            ));
-        }
-        index.insert(
-            name,
-            TensorEntry {
-                shard_idx,
-                dtype: info.dtype,
-                shape: info.shape.clone(),
-                data_start: start,
-                data_end: end,
-            },
-        );
+fn map_repo_err(path: &Path, err: BackendError) -> CosyVoice3Error {
+    match err {
+        BackendError::Io(io) => CosyVoice3Error::io(path, io),
+        other => CosyVoice3Error::weight(path.display().to_string(), other.to_string()),
     }
-    Ok(())
 }
 
 impl WeightStore {
@@ -176,7 +130,7 @@ impl WeightStore {
     ///
     /// Returns [`CosyVoice3Error::Weight`] or [`CosyVoice3Error::Io`] if required shards are
     /// missing or corrupted.
-    #[allow(clippy::disallowed_types)]
+    #[allow(clippy::disallowed_methods)]
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let root = dir.as_ref().to_path_buf();
         let mut shard_paths: Vec<PathBuf> = Vec::new();
@@ -203,26 +157,19 @@ impl WeightStore {
             ));
         }
 
-        let mut shards = Vec::with_capacity(shard_paths.len());
-        let mut index = HashMap::new();
-        for path in shard_paths {
-            let mut f = File::open(&path).map_err(|e| CosyVoice3Error::io(&path, e))?;
-            let mut bytes = Vec::new();
-            f.read_to_end(&mut bytes)
-                .map_err(|e| CosyVoice3Error::io(&path, e))?;
-            let shard_idx = shards.len();
-            let display_name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("model.safetensors");
-            index_shard(&bytes, display_name, shard_idx, &mut index)?;
-            shards.push(bytes);
+        let mut total_bytes = 0_u64;
+        for path in &shard_paths {
+            let len = std::fs::metadata(path)
+                .map_err(|e| CosyVoice3Error::io(path, e))?
+                .len();
+            total_bytes = total_bytes.saturating_add(len);
         }
+        let repo = SafetensorsRepo::open_files(&shard_paths).map_err(|e| map_repo_err(&root, e))?;
 
         Ok(Self {
             root,
-            shards,
-            index,
+            repo,
+            total_bytes,
         })
     }
 
@@ -231,22 +178,20 @@ impl WeightStore {
     /// # Errors
     ///
     /// Returns [`CosyVoice3Error::Io`] or [`CosyVoice3Error::Weight`] on failure.
-    #[allow(clippy::disallowed_types)]
+    #[allow(clippy::disallowed_methods)]
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let mut f = File::open(path).map_err(|e| CosyVoice3Error::io(path, e))?;
-        let mut bytes = Vec::new();
-        f.read_to_end(&mut bytes)
-            .map_err(|e| CosyVoice3Error::io(path, e))?;
-        let mut index = HashMap::new();
-        index_shard(&bytes, &path.display().to_string(), 0, &mut index)?;
+        let total_bytes = std::fs::metadata(path)
+            .map_err(|e| CosyVoice3Error::io(path, e))?
+            .len();
+        let repo = SafetensorsRepo::open_file(path).map_err(|e| map_repo_err(path, e))?;
         Ok(Self {
             root: path
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
                 .to_path_buf(),
-            shards: vec![bytes],
-            index,
+            repo,
+            total_bytes,
         })
     }
 
@@ -256,73 +201,48 @@ impl WeightStore {
         &self.root
     }
 
-    /// Returns total bytes across all loaded weight shards.
+    /// Returns total bytes across all indexed weight shards.
     #[must_use]
-    pub fn total_bytes(&self) -> u64 {
-        self.shards.iter().map(|s| s.len() as u64).sum()
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_bytes
     }
 
     /// Returns `true` if `key` is indexed in any loaded shard.
     #[must_use]
     pub fn contains(&self, key: &str) -> bool {
-        self.index.contains_key(key)
+        self.repo.contains(key)
     }
 
     /// Returns all indexed tensor names.
     #[must_use]
     pub fn keys(&self) -> Vec<&str> {
-        self.index.keys().map(String::as_str).collect()
+        self.repo.tensor_names().collect()
     }
 
-    fn lookup_raw(&self, key: &str) -> Result<(&TensorEntry, &[u8])> {
-        let entry = self
-            .index
-            .get(key)
-            .ok_or_else(|| CosyVoice3Error::weight(key, "missing tensor"))?;
-        let shard = self
-            .shards
-            .get(entry.shard_idx)
-            .ok_or_else(|| CosyVoice3Error::weight(key, "invalid shard index"))?;
-        let raw = shard
-            .get(entry.data_start..entry.data_end)
-            .ok_or_else(|| CosyVoice3Error::weight(key, "tensor byte range out of bounds"))?;
-        Ok((entry, raw))
-    }
-
-    /// Loads any FP32/FP16/BF16 tensor as dense FP32.
+    /// Loads any FP32/FP16/BF16 tensor as dense FP32 via direct `pread`.
     ///
     /// # Errors
     ///
     /// Returns [`CosyVoice3Error::Weight`] if the key is missing or has an unsupported dtype.
     pub fn get_f32(&self, key: &str) -> Result<F32Tensor> {
-        let (entry, raw) = self.lookup_raw(key)?;
-        let shape = entry.shape.clone();
-        let data = match entry.dtype {
-            Dtype::F32 => raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&b| f32::from_le_bytes(b))
-                .collect(),
-            Dtype::F16 => raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&b| f16::from_le_bytes(b).to_f32())
-                .collect(),
-            Dtype::BF16 => raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&b| bf16::from_le_bytes(b).to_f32())
-                .collect(),
-            other => {
-                return Err(CosyVoice3Error::weight(
-                    key,
-                    format!("expected floating dtype (F32/F16/BF16), got {other:?}"),
-                ));
-            }
-        };
+        let meta = self
+            .repo
+            .meta(key)
+            .ok_or_else(|| CosyVoice3Error::weight(key, "missing tensor"))?;
+        if !matches!(meta.dtype, Dtype::F32 | Dtype::F16 | Dtype::BF16) {
+            return Err(CosyVoice3Error::weight(
+                key,
+                format!(
+                    "expected floating dtype (F32/F16/BF16), got {:?}",
+                    meta.dtype
+                ),
+            ));
+        }
+        let shape = meta.shape.clone();
+        let data = self
+            .repo
+            .load_f32_vec(key)
+            .map_err(|e| CosyVoice3Error::weight(key, e.to_string()))?;
         Ok(F32Tensor { shape, data })
     }
 
@@ -332,11 +252,14 @@ impl WeightStore {
     ///
     /// Returns [`CosyVoice3Error::Weight`] if missing or not `I32`.
     pub fn get_i32(&self, key: &str) -> Result<(Vec<usize>, Vec<i32>)> {
-        let (entry, raw) = self.lookup_raw(key)?;
-        if entry.dtype != Dtype::I32 {
+        let (meta, raw) = self
+            .repo
+            .read_vec(key)
+            .map_err(|e| CosyVoice3Error::weight(key, e.to_string()))?;
+        if meta.dtype != Dtype::I32 {
             return Err(CosyVoice3Error::weight(
                 key,
-                format!("expected I32, got {:?}", entry.dtype),
+                format!("expected I32, got {:?}", meta.dtype),
             ));
         }
         let data = raw
@@ -345,7 +268,7 @@ impl WeightStore {
             .iter()
             .map(|&b| i32::from_le_bytes(b))
             .collect();
-        Ok((entry.shape.clone(), data))
+        Ok((meta.shape.clone(), data))
     }
 
     /// Loads a `U32` packed quantization tensor.
@@ -354,11 +277,14 @@ impl WeightStore {
     ///
     /// Returns [`CosyVoice3Error::Weight`] if missing or not `U32`.
     pub fn get_u32(&self, key: &str) -> Result<(Vec<usize>, Vec<u32>)> {
-        let (entry, raw) = self.lookup_raw(key)?;
-        if entry.dtype != Dtype::U32 {
+        let (meta, raw) = self
+            .repo
+            .read_vec(key)
+            .map_err(|e| CosyVoice3Error::weight(key, e.to_string()))?;
+        if meta.dtype != Dtype::U32 {
             return Err(CosyVoice3Error::weight(
                 key,
-                format!("expected U32, got {:?}", entry.dtype),
+                format!("expected U32, got {:?}", meta.dtype),
             ));
         }
         let data = raw
@@ -367,7 +293,7 @@ impl WeightStore {
             .iter()
             .map(|&b| u32::from_le_bytes(b))
             .collect();
-        Ok((entry.shape.clone(), data))
+        Ok((meta.shape.clone(), data))
     }
 
     /// Loads a 2D linear matrix in its native dense or packed quantized representation without

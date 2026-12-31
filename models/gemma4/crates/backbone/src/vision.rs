@@ -1102,7 +1102,7 @@ fn load_clippable_weight<B: Backend>(
     prefix: &str,
 ) -> Result<B::Buffer> {
     let wname = resolve_clippable_weight_name(repo, prefix);
-    load_bf16_buf(dev, repo, &wname)
+    crate::weights::load_bf16_buf(dev, repo, &wname)
 }
 
 fn load_concat_clippable<B: Backend>(
@@ -1114,61 +1114,12 @@ fn load_concat_clippable<B: Backend>(
         .iter()
         .map(|p| resolve_clippable_weight_name(repo, p))
         .collect();
-    let mut total_bytes = 0_usize;
-    for name in &names {
-        let meta = repo.meta(name).ok_or_else(|| Gemma4Error::Weight {
-            name: name.clone(),
-            reason: "tensor not found".to_owned(),
-        })?;
-        let elems: usize = meta.shape.iter().product();
-        total_bytes += elems * 2;
-    }
-    let mut combined = Vec::with_capacity(total_bytes);
-    for name in &names {
-        let (meta, raw) = repo.read_vec(name)?;
-        match meta.dtype {
-            StDtype::BF16 => combined.extend_from_slice(&raw),
-            StDtype::F32 => {
-                for &b in raw.as_chunks::<4>().0 {
-                    let bits = bf16::from_f32(f32::from_le_bytes(b))
-                        .to_bits()
-                        .to_le_bytes();
-                    combined.extend_from_slice(&bits);
-                }
-            }
-            other => {
-                return Err(Gemma4Error::Weight {
-                    name: name.clone(),
-                    reason: format!("unsupported dtype {other:?} (expected BF16 or F32)"),
-                });
-            }
-        }
-    }
-    Ok(dev.buffer_from_slice(&combined)?)
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    crate::weights::load_concat_bf16_buf(dev, repo, &refs)
 }
 
 fn load_bf16_buf<B: Backend>(dev: &B, repo: &SafetensorsRepo, name: &str) -> Result<B::Buffer> {
-    let meta = repo.meta(name).ok_or_else(|| Gemma4Error::Weight {
-        name: name.to_owned(),
-        reason: "tensor not found".to_owned(),
-    })?;
-    match meta.dtype {
-        StDtype::BF16 => Ok(repo.load_buffer(dev, name)?.1),
-        StDtype::F32 => {
-            let (_, raw) = repo.read_vec(name)?;
-            let out: Vec<u16> = raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&b| bf16::from_f32(f32::from_le_bytes(b)).to_bits())
-                .collect();
-            Ok(dev.buffer_from_slice(&out)?)
-        }
-        other => Err(Gemma4Error::Weight {
-            name: name.to_owned(),
-            reason: format!("unsupported dtype {other:?} (expected BF16 or F32)"),
-        }),
-    }
+    crate::weights::load_bf16_buf(dev, repo, name)
 }
 
 pub(super) fn load_vision_projection<B: Backend>(
@@ -1187,7 +1138,7 @@ pub(super) fn load_vision_projection<B: Backend>(
     let Some((out_dim, in_dim, bits, group_size)) =
         crate::weights::infer_mlx_quant_spec(repo, name, group_hint)?
     else {
-        return load_bf16_buf(dev, repo, name).map(LinearWeight::Bf16);
+        return crate::weights::load_bf16_buf(dev, repo, name).map(LinearWeight::Bf16);
     };
     if (out_dim, in_dim) != (rows, cols) {
         return Err(Gemma4Error::Weight {
@@ -1200,53 +1151,21 @@ pub(super) fn load_vision_projection<B: Backend>(
 }
 
 fn load_f32_buf<B: Backend>(dev: &B, repo: &SafetensorsRepo, name: &str) -> Result<B::Buffer> {
-    let (meta, raw) = repo.read_vec(name)?;
-    let vals: Vec<f32> = match meta.dtype {
-        StDtype::F32 => raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&b| f32::from_le_bytes(b))
-            .collect(),
-        StDtype::BF16 => raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| bf16::from_le_bytes(b).to_f32())
-            .collect(),
-        other => {
-            return Err(Gemma4Error::Weight {
-                name: name.to_owned(),
-                reason: format!("unsupported dtype {other:?} (expected F32 or BF16)"),
-            });
-        }
-    };
-    Ok(dev.buffer_from_slice(&vals)?)
+    let meta = repo.meta(name).ok_or_else(|| Gemma4Error::Weight {
+        name: name.to_owned(),
+        reason: "tensor not found".to_owned(),
+    })?;
+    if !matches!(meta.dtype, StDtype::F32 | StDtype::BF16 | StDtype::F16) {
+        return Err(Gemma4Error::Weight {
+            name: name.to_owned(),
+            reason: format!("unsupported dtype {:?} (expected F32 or BF16)", meta.dtype),
+        });
+    }
+    Ok(repo.load_f32_buffer(dev, name)?)
 }
 
 fn load_scalar_f32(repo: &SafetensorsRepo, name: &str, default_val: f32) -> Result<f32> {
-    if !repo.contains(name) {
-        return Ok(default_val);
-    }
-    let (meta, raw) = repo.read_vec(name)?;
-    match meta.dtype {
-        StDtype::BF16 => {
-            if raw.len() < 2 {
-                return Ok(default_val);
-            }
-            Ok(bf16::from_le_bytes([raw[0], raw[1]]).to_f32())
-        }
-        StDtype::F32 => {
-            if raw.len() < 4 {
-                return Ok(default_val);
-            }
-            Ok(f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
-        }
-        other => Err(Gemma4Error::Weight {
-            name: name.to_owned(),
-            reason: format!("unsupported scalar dtype {other:?}"),
-        }),
-    }
+    Ok(crate::weights::load_scalar_f32_opt(repo, name)?.unwrap_or(default_val))
 }
 
 #[cfg(test)]

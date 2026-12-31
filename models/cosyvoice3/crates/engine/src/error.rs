@@ -59,6 +59,10 @@ pub enum CosyVoice3Error {
     #[error("cosyvoice3 backend error: {0}")]
     Backend(#[from] tensa_core::BackendError),
 
+    /// Shared `tensa-model-kit` sampling, weight, or KV cache error.
+    #[error("cosyvoice3 model-kit error: {0}")]
+    ModelKit(#[from] tensa_model_kit::ModelKitError),
+
     /// Filesystem I/O error with offending path.
     #[error("cosyvoice3 io error at {}: {source}", path.display())]
     Io {

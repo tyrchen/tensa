@@ -42,3 +42,37 @@ pub enum Gemma4Error {
     #[error("Gemma 4 request cancelled")]
     Cancelled,
 }
+
+impl From<tensa_model_kit::ModelKitError> for Gemma4Error {
+    fn from(err: tensa_model_kit::ModelKitError) -> Self {
+        match err {
+            tensa_model_kit::ModelKitError::Backend(e) => Self::Backend(e),
+            tensa_model_kit::ModelKitError::MissingTensor { name } => Self::Weight {
+                name,
+                reason: "tensor not found".to_owned(),
+            },
+            tensa_model_kit::ModelKitError::ShapeMismatch {
+                name,
+                expected,
+                actual,
+            } => Self::Weight {
+                name,
+                reason: format!("shape mismatch: expected {expected:?}, actual {actual:?}"),
+            },
+            tensa_model_kit::ModelKitError::ByteSizeMismatch {
+                name,
+                expected,
+                actual,
+            } => Self::Weight {
+                name,
+                reason: format!("byte size mismatch: expected {expected}, actual {actual}"),
+            },
+            tensa_model_kit::ModelKitError::UnsupportedDtype { name, dtype } => Self::Weight {
+                name,
+                reason: format!("unsupported tensor dtype {dtype}"),
+            },
+            tensa_model_kit::ModelKitError::InvalidConfig(s) => Self::Config(s),
+            other => Self::InvalidRequest(other.to_string()),
+        }
+    }
+}

@@ -345,7 +345,8 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
     pub fn load(dev: Arc<B>, model_dir: &Path, options: LoadOptions) -> Result<Self> {
         let config = Gemma4ModelConfig::load_from_dir(model_dir)?;
         let kernels = Gemma4Kernels::load(dev.as_ref())?;
-        let repo = SafetensorsRepo::open(model_dir)?;
+        let loader = tensa_model_kit::ModelWeightLoader::open(Arc::clone(&dev), model_dir)?;
+        let repo = loader.repo();
         let raw_bytes = repo.total_payload_bytes();
         let estimated_weight_bytes = match options.quant_mode {
             BaseQuantMode::Q4 { .. } => raw_bytes.saturating_mul(35) / 100,
@@ -359,7 +360,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
             .map_err(|e| Gemma4Error::Tokenizer(e.to_string()))?;
         tokenizer.set_encode_special_tokens(true);
 
-        let weights = Gemma4Weights::load(dev.as_ref(), &repo, &config, options.quant_mode)?;
+        let weights = Gemma4Weights::load(dev.as_ref(), repo, &config, options.quant_mode)?;
         let vision = if options.load_vision {
             if let Some(vcfg) = &config.vision {
                 if repo.contains("model.vision_tower.patch_embedder.input_proj.weight")
@@ -367,7 +368,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
                 {
                     Some(VisionTower::load(
                         dev.as_ref(),
-                        &repo,
+                        repo,
                         vcfg,
                         config.text.hidden_size,
                     )?)

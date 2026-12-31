@@ -17,6 +17,7 @@ use std::{
 use tensa_core::{
     ARENA_ALIGN, Backend, CommandList as _, DeviceBuffer as _, Placement, ScratchArena,
 };
+use tensa_model_kit::{KvCacheConfig, UnifiedKvCache};
 use tensa_ops::{InferCausalAttnParams, InferNormParams, InferQkRopeParams, InferSwiGluParams};
 
 use crate::{
@@ -40,25 +41,21 @@ struct GpuQwen2Layer<B: Backend> {
 }
 
 struct GpuLmKvPool<B: Backend> {
-    k_pools: Vec<B::Buffer>,
-    v_pools: Vec<B::Buffer>,
-    max_seq: usize,
-    seq_len: usize,
+    dev: Arc<B>,
+    cache: UnifiedKvCache<B>,
 }
 
 impl<B: Backend> fmt::Debug for GpuLmKvPool<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GpuLmKvPool")
-            .field("layers", &self.k_pools.len())
-            .field("max_seq", &self.max_seq)
-            .field("seq_len", &self.seq_len)
-            .finish_non_exhaustive()
+            .field("cache", &self.cache)
+            .finish()
     }
 }
 
 impl<B: Backend> GpuKvState for GpuLmKvPool<B> {
     fn reset(&mut self) {
-        self.seq_len = 0;
+        let _ = self.cache.clear(self.dev.as_ref());
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -303,7 +300,7 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
         let speech_rows = self.cfg.speech_token_size + self.cfg.extended_vocab_size;
 
         let start_pos = kv.seq_len;
-        let pool = self.ensure_gpu_kv_pool(kv, required_seq, hard_max_seq, kv_dim)?;
+        let pool = self.ensure_gpu_kv_pool(kv, required_seq, hard_max_seq, n_kv, hd)?;
 
         let x_buf = self.gpu.upload_bf16_from_f32(embeds)?;
         let need_arena = align_up(m * d * 2)
@@ -367,6 +364,8 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
                 false,
                 false,
             )?;
+            let k_view = pool.cache.layer_k(li)?.view();
+            let v_view = pool.cache.layer_v(li)?.view();
             self.gpu.infer().qk_norm_rope_scatter_kv(
                 &mut batch,
                 arena.view(qkv_slot)?,
@@ -375,8 +374,8 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
                 pos_buf.view(),
                 pos_buf.view(),
                 arena.view(q_slot)?,
-                pool.k_pools[li].view(),
-                pool.v_pools[li].view(),
+                k_view,
+                v_view,
                 InferQkRopeParams {
                     m: m as u32,
                     n_heads: n_heads as u32,
@@ -390,8 +389,8 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
             self.gpu.infer().causal_gqa_attn(
                 &mut batch,
                 arena.view(q_slot)?,
-                pool.k_pools[li].view(),
-                pool.v_pools[li].view(),
+                k_view,
+                v_view,
                 arena.view(attn_slot)?,
                 InferCausalAttnParams {
                     m: m as u32,
@@ -475,8 +474,11 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
         )?;
         batch.commit_and_wait()?;
 
-        pool.seq_len = start_pos + m;
-        kv.seq_len = start_pos + m;
+        let dummy_tokens = vec![0_u32; m];
+        let new_seq = pool
+            .cache
+            .advance(self.gpu.backend().as_ref(), &dummy_tokens)?;
+        kv.seq_len = new_seq;
 
         let hidden = self.gpu.read_bf16_as_f32(&last_norm_buf, d)?;
         let logits = self.gpu.read_bf16_as_f32(&logits_buf, speech_rows)?;
@@ -680,25 +682,21 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
         kv: &'a mut LmKvCache,
         required_seq: usize,
         hard_max_seq: usize,
-        kv_dim: usize,
+        n_kv: usize,
+        head_dim: usize,
     ) -> Result<&'a mut GpuLmKvPool<B>> {
+        let dev = self.gpu.backend();
         let needs_init = kv
             .gpu_kv_mut()
             .and_then(|s| s.as_any_mut().downcast_mut::<GpuLmKvPool<B>>())
             .is_none();
         if needs_init {
             let cap = self.initial_kv_cap.min(hard_max_seq).max(required_seq);
-            let mut k_pools = Vec::with_capacity(self.layers.len());
-            let mut v_pools = Vec::with_capacity(self.layers.len());
-            for _ in 0..self.layers.len() {
-                k_pools.push(self.gpu.alloc_device_bf16(cap * kv_dim)?);
-                v_pools.push(self.gpu.alloc_device_bf16(cap * kv_dim)?);
-            }
+            let cfg = KvCacheConfig::uniform_full(self.layers.len(), n_kv, head_dim, cap);
+            let cache = UnifiedKvCache::new(dev.as_ref(), cfg)?;
             kv.set_gpu_kv(Box::new(GpuLmKvPool::<B> {
-                k_pools,
-                v_pools,
-                max_seq: cap,
-                seq_len: kv.seq_len,
+                dev: Arc::clone(dev),
+                cache,
             }));
         }
 
@@ -707,46 +705,44 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
             .and_then(|s| s.as_any_mut().downcast_mut::<GpuLmKvPool<B>>())
             .ok_or_else(|| CosyVoice3Error::Audio("failed to initialize GPU KV pool".to_owned()))?;
 
-        if pool.max_seq < required_seq {
+        if pool.cache.max_seq_len() < required_seq {
             let new_cap = pool
-                .max_seq
+                .cache
+                .max_seq_len()
                 .saturating_mul(2)
                 .max(required_seq)
                 .min(hard_max_seq);
-            let mut new_k_pools = Vec::with_capacity(self.layers.len());
-            let mut new_v_pools = Vec::with_capacity(self.layers.len());
-            for _ in 0..self.layers.len() {
-                new_k_pools.push(self.gpu.alloc_device_bf16(new_cap * kv_dim)?);
-                new_v_pools.push(self.gpu.alloc_device_bf16(new_cap * kv_dim)?);
-            }
-            if pool.seq_len > 0 {
-                let used_elems = pool
-                    .seq_len
+            let new_cfg = KvCacheConfig::uniform_full(self.layers.len(), n_kv, head_dim, new_cap);
+            let mut new_cache = UnifiedKvCache::new(dev.as_ref(), new_cfg)?;
+            let cur_seq = pool.cache.seq_len();
+            if cur_seq > 0 {
+                let kv_dim = n_kv * head_dim;
+                let used_elems = cur_seq
                     .checked_mul(kv_dim)
                     .and_then(|n| u32::try_from(n).ok())
                     .ok_or_else(|| {
                         CosyVoice3Error::validation("embeds", "GPU KV pool element count overflow")
                     })?;
-                let mut batch = self.gpu.backend().begin_batch()?;
+                let mut batch = dev.begin_batch()?;
                 for li in 0..self.layers.len() {
                     self.gpu.infer().copy(
                         &mut batch,
-                        pool.k_pools[li].view(),
-                        new_k_pools[li].view(),
+                        pool.cache.layer_k(li)?.view(),
+                        new_cache.layer_k(li)?.view(),
                         used_elems,
                     )?;
                     self.gpu.infer().copy(
                         &mut batch,
-                        pool.v_pools[li].view(),
-                        new_v_pools[li].view(),
+                        pool.cache.layer_v(li)?.view(),
+                        new_cache.layer_v(li)?.view(),
                         used_elems,
                     )?;
                 }
                 batch.commit_and_wait()?;
+                let dummy = vec![0_u32; cur_seq];
+                new_cache.advance(dev.as_ref(), &dummy)?;
             }
-            pool.k_pools = new_k_pools;
-            pool.v_pools = new_v_pools;
-            pool.max_seq = new_cap;
+            pool.cache = new_cache;
         }
         Ok(pool)
     }

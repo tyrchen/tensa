@@ -4,10 +4,11 @@
 //! `gate_up_proj`), projection-only PLE weights, final RMSNorm, `embedding_projection`
 //! (`512 -> 768`), and optional Gemma 4 Vision Tower (`vision_tower` + `embed_vision`).
 
-use tensa_core::{Backend, DeviceBuffer, SafetensorsRepo};
+use tensa_core::{Backend, DeviceBuffer};
 use tensa_gemma4_backbone::{
-    Gemma4Backend, LayerAttentionType, VisionTower, load_bf16_buf, load_bf16_vec,
+    Gemma4Backend, Gemma4Error, LayerAttentionType, VisionTower, load_bf16_vec,
 };
+use tensa_model_kit::{ModelKitError, ModelWeightLoader};
 
 use crate::{
     config::EmbeddingGemma2Config,
@@ -113,110 +114,123 @@ pub struct EmbeddingGemma2Weights<B: Backend> {
     memory_bytes: usize,
 }
 
+fn map_kit_err(err: ModelKitError) -> EmbeddingGemma2Error {
+    match err {
+        ModelKitError::Backend(be) => EmbeddingGemma2Error::Backend(be),
+        other => EmbeddingGemma2Error::Backbone(Gemma4Error::from(other)),
+    }
+}
+
 impl<B: Gemma4Backend> EmbeddingGemma2Weights<B> {
-    /// Loads `google/embeddinggemma-2` weights from `repo` onto `dev`.
+    /// Loads `google/embeddinggemma-2` weights through [`ModelWeightLoader<B>`] with exact tensor
+    /// shape and byte-size validation.
     ///
     /// # Errors
     ///
-    /// Returns [`EmbeddingGemma2Error`] on missing tensors or GPU upload failures.
+    /// Returns [`EmbeddingGemma2Error`] on missing/mismatched tensors or GPU upload failures.
     pub fn load(
-        dev: &B,
-        repo: &SafetensorsRepo,
+        loader: &ModelWeightLoader<B>,
         cfg: &EmbeddingGemma2Config,
         load_vision: bool,
     ) -> Result<Self> {
+        let dev = loader.dev().as_ref();
+        let repo = loader.repo();
         let tc = &cfg.text_config;
+        let d = tc.hidden_size;
+        let inter = tc.intermediate_size;
+        let ple_dim = tc.hidden_size_per_layer_input.max(1);
         let pfx = if repo.contains("model.language_model.embed_tokens.weight") {
             "model.language_model"
         } else {
             "language_model"
         };
 
-        let embed_tokens = load_bf16_buf(dev, repo, &format!("{pfx}.embed_tokens.weight"))?;
-        let ple_model_projection = load_bf16_buf(
-            dev,
-            repo,
+        let load_bf16 = |name: &str, shape: &[usize]| -> Result<B::Buffer> {
+            loader.load_bf16(name, shape).map_err(map_kit_err)
+        };
+        let load_norm = |name: &str, dim: usize| -> Result<B::Buffer> {
+            loader.load_norm_bf16(name, dim, false).map_err(map_kit_err)
+        };
+
+        let embed_tokens = load_bf16(&format!("{pfx}.embed_tokens.weight"), &[tc.vocab_size, d])?;
+        let ple_model_projection = load_bf16(
             &format!("{pfx}.ple.per_layer_model_projection.weight"),
+            &[tc.num_hidden_layers * ple_dim, d],
         )?;
-        let ple_projection_norm = load_bf16_buf(
-            dev,
-            repo,
+        let ple_projection_norm = load_norm(
             &format!("{pfx}.ple.per_layer_projection_norm.weight"),
+            ple_dim,
         )?;
-        let final_norm = load_bf16_buf(dev, repo, &format!("{pfx}.norm.weight"))?;
-        let embedding_projection =
-            load_bf16_buf(dev, repo, &format!("{pfx}.embedding_projection.weight"))?;
+        let final_norm = load_norm(&format!("{pfx}.norm.weight"), d)?;
+        let embedding_projection = load_bf16(
+            &format!("{pfx}.embedding_projection.weight"),
+            &[tc.embedding_dim, d],
+        )?;
 
         let mut layers = Vec::with_capacity(tc.num_hidden_layers);
         for l in 0..tc.num_hidden_layers {
             let lp = format!("{pfx}.layers.{l}");
+            let hd = tc.layer_head_dim(l);
+            let kvh = tc.layer_kv_heads(l);
+            let q_dim = tc.num_attention_heads * hd;
+            let kv_dim = kvh * hd;
             let qkv_proj = load_concat_bf16(
-                dev,
-                repo,
+                loader,
                 &[
-                    &format!("{lp}.self_attn.q_proj.weight"),
-                    &format!("{lp}.self_attn.k_proj.weight"),
-                    &format!("{lp}.self_attn.v_proj.weight"),
+                    (&format!("{lp}.self_attn.q_proj.weight"), [q_dim, d]),
+                    (&format!("{lp}.self_attn.k_proj.weight"), [kv_dim, d]),
+                    (&format!("{lp}.self_attn.v_proj.weight"), [kv_dim, d]),
                 ],
             )?;
             let gate_up_proj = load_concat_bf16(
-                dev,
-                repo,
+                loader,
                 &[
-                    &format!("{lp}.mlp.gate_proj.weight"),
-                    &format!("{lp}.mlp.up_proj.weight"),
+                    (&format!("{lp}.mlp.gate_proj.weight"), [inter, d]),
+                    (&format!("{lp}.mlp.up_proj.weight"), [inter, d]),
                 ],
             )?;
 
             let scalar_name = format!("{lp}.layer_scalar");
-            let layer_scalar = if repo.contains(&scalar_name) {
-                load_bf16_vec(repo, &scalar_name)?
-                    .first()
-                    .map_or(1.0_f32, |v| v.to_f32())
+            let layer_scalar = if loader.contains(&scalar_name) {
+                repo.load_f32_scalar(&scalar_name)?
             } else {
                 1.0_f32
             };
 
             layers.push(EncoderLayerWeights {
                 layer_type: tc.layer_type(l),
-                head_dim: tc.layer_head_dim(l),
-                kv_heads: tc.layer_kv_heads(l),
-                input_layernorm: load_bf16_buf(dev, repo, &format!("{lp}.input_layernorm.weight"))?,
+                head_dim: hd,
+                kv_heads: kvh,
+                input_layernorm: load_norm(&format!("{lp}.input_layernorm.weight"), d)?,
                 qkv_proj,
-                o_proj: load_bf16_buf(dev, repo, &format!("{lp}.self_attn.o_proj.weight"))?,
-                q_norm: load_bf16_buf(dev, repo, &format!("{lp}.self_attn.q_norm.weight"))?,
-                k_norm: load_bf16_buf(dev, repo, &format!("{lp}.self_attn.k_norm.weight"))?,
-                post_attention_layernorm: load_bf16_buf(
-                    dev,
-                    repo,
+                o_proj: load_bf16(&format!("{lp}.self_attn.o_proj.weight"), &[d, q_dim])?,
+                q_norm: load_norm(&format!("{lp}.self_attn.q_norm.weight"), hd)?,
+                k_norm: load_norm(&format!("{lp}.self_attn.k_norm.weight"), hd)?,
+                post_attention_layernorm: load_norm(
                     &format!("{lp}.post_attention_layernorm.weight"),
+                    d,
                 )?,
-                pre_feedforward_layernorm: load_bf16_buf(
-                    dev,
-                    repo,
+                pre_feedforward_layernorm: load_norm(
                     &format!("{lp}.pre_feedforward_layernorm.weight"),
+                    d,
                 )?,
                 gate_up_proj,
-                down_proj: load_bf16_buf(dev, repo, &format!("{lp}.mlp.down_proj.weight"))?,
-                post_feedforward_layernorm: load_bf16_buf(
-                    dev,
-                    repo,
+                down_proj: load_bf16(&format!("{lp}.mlp.down_proj.weight"), &[d, inter])?,
+                post_feedforward_layernorm: load_norm(
                     &format!("{lp}.post_feedforward_layernorm.weight"),
+                    d,
                 )?,
-                ple_input_gate: load_bf16_buf(
-                    dev,
-                    repo,
+                ple_input_gate: load_bf16(
                     &format!("{lp}.ple_block.per_layer_input_gate.weight"),
+                    &[ple_dim, d],
                 )?,
-                ple_projection: load_bf16_buf(
-                    dev,
-                    repo,
+                ple_projection: load_bf16(
                     &format!("{lp}.ple_block.per_layer_projection.weight"),
+                    &[d, ple_dim],
                 )?,
-                post_ple_norm: load_bf16_buf(
-                    dev,
-                    repo,
+                post_ple_norm: load_norm(
                     &format!("{lp}.ple_block.post_per_layer_input_norm.weight"),
+                    d,
                 )?,
                 layer_scalar,
             });
@@ -224,10 +238,10 @@ impl<B: Gemma4Backend> EmbeddingGemma2Weights<B> {
 
         let vision = if load_vision
             && let Some(ref vcfg) = cfg.vision_config
-            && (repo.contains("vision_tower.patch_embedder.input_proj.weight")
-                || repo.contains("model.vision_tower.patch_embedder.input_proj.weight"))
+            && (loader.contains("vision_tower.patch_embedder.input_proj.weight")
+                || loader.contains("model.vision_tower.patch_embedder.input_proj.weight"))
         {
-            Some(VisionTower::load(dev, repo, vcfg, tc.hidden_size)?)
+            Some(VisionTower::load(dev, repo, vcfg, d)?)
         } else {
             None
         };
@@ -297,14 +311,16 @@ impl<B: Backend> EmbeddingGemma2Weights<B> {
 }
 
 fn load_concat_bf16<B: Backend>(
-    dev: &B,
-    repo: &SafetensorsRepo,
-    names: &[&str],
+    loader: &ModelWeightLoader<B>,
+    specs: &[(&str, [usize; 2])],
 ) -> Result<B::Buffer> {
-    let mut parts = Vec::with_capacity(names.len());
+    let mut parts = Vec::with_capacity(specs.len());
     let mut total_elems = 0_usize;
-    for &name in names {
-        let v = load_bf16_vec(repo, name)?;
+    for &(name, expected_shape) in specs {
+        loader
+            .validate_tensor(name, &expected_shape)
+            .map_err(map_kit_err)?;
+        let v = load_bf16_vec(loader.repo(), name)?;
         total_elems = total_elems.checked_add(v.len()).ok_or_else(|| {
             EmbeddingGemma2Error::InvalidConfig(format!("tensor overflow: {name}"))
         })?;
@@ -316,5 +332,5 @@ fn load_concat_bf16<B: Backend>(
             bytes.extend_from_slice(&elem.to_le_bytes());
         }
     }
-    Ok(dev.device_buffer_from_slice(&bytes)?)
+    Ok(loader.dev().device_buffer_from_slice(&bytes)?)
 }

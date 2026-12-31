@@ -19,8 +19,8 @@ use std::{
 };
 
 use half::bf16;
-use safetensors::Dtype as StDtype;
 use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, QuantWeight, SafetensorsRepo};
+use tensa_model_kit::ModelWeightLoader;
 use tokenizers::Tokenizer;
 
 use crate::{
@@ -45,7 +45,7 @@ const DEFAULT_STATE_KV_CACHE_MAX_ENTRIES: usize = 32;
 pub use tensa_gemma4_backbone::{
     AttnProj, BaseQuantMode, Gemma4Layer as DeciderLayer, LayerPleWeights, LinearWeight, RopeCache,
 };
-use tensa_gemma4_backbone::{load_bf16_buf, load_bf16_vec};
+use tensa_gemma4_backbone::{detect_text_prefix, load_bf16_buf, load_bf16_vec};
 
 pub(crate) struct PleWeights<B: Backend> {
     pub(crate) embed_tokens_per_layer: B::Buffer,
@@ -423,7 +423,8 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
     ) -> Result<Self> {
         let config = StrandsDeciderConfig::load_from_dir(model_dir)?;
         let kernels = Gemma4DeciderKernels::load(dev.as_ref())?;
-        let repo = SafetensorsRepo::open(model_dir)?;
+        let loader = ModelWeightLoader::open(Arc::clone(&dev), model_dir)?;
+        let repo = loader.repo();
 
         let mut tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))
             .map_err(|e| StrandsDeciderError::Tokenizer(e.to_string()))?;
@@ -443,33 +444,29 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             });
         }
 
-        let pfx = if repo.contains("model.language_model.embed_tokens.weight") {
-            "model.language_model"
-        } else if repo.contains("language_model.model.embed_tokens.weight") {
-            "language_model.model"
-        } else {
-            "model"
-        };
-
+        let pfx = detect_text_prefix(repo);
         let tc = &config.text;
+        let d = tc.hidden_size;
+        let ple_dim = tc.hidden_size_per_layer_input;
         let embed_tokens =
-            load_bf16_buf(dev.as_ref(), &repo, &format!("{pfx}.embed_tokens.weight"))?;
-        let ple: Option<PleWeights<B>> = if tc.hidden_size_per_layer_input > 0 {
+            loader.load_bf16(&format!("{pfx}.embed_tokens.weight"), &[tc.vocab_size, d])?;
+        let ple: Option<PleWeights<B>> = if ple_dim > 0 {
             Some(PleWeights {
-                embed_tokens_per_layer: load_bf16_buf(
-                    dev.as_ref(),
-                    &repo,
+                embed_tokens_per_layer: loader.load_bf16(
                     &format!("{pfx}.embed_tokens_per_layer.weight"),
+                    &[
+                        tc.vocab_size_per_layer_input,
+                        tc.num_hidden_layers * ple_dim,
+                    ],
                 )?,
-                per_layer_model_projection: load_bf16_buf(
-                    dev.as_ref(),
-                    &repo,
+                per_layer_model_projection: loader.load_bf16(
                     &format!("{pfx}.per_layer_model_projection.weight"),
+                    &[tc.num_hidden_layers * ple_dim, d],
                 )?,
-                per_layer_projection_norm: load_bf16_buf(
-                    dev.as_ref(),
-                    &repo,
+                per_layer_projection_norm: loader.load_norm_bf16(
                     &format!("{pfx}.per_layer_projection_norm.weight"),
+                    ple_dim,
+                    false,
                 )?,
             })
         } else {
@@ -477,15 +474,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         };
 
         let vision = if let Some(vcfg) = &config.vision
-            && (repo.contains("model.vision_tower.patch_embedder.input_proj.weight")
-                || repo.contains("vision_tower.patch_embedder.input_proj.weight"))
+            && (loader.contains("model.vision_tower.patch_embedder.input_proj.weight")
+                || loader.contains("vision_tower.patch_embedder.input_proj.weight"))
         {
-            Some(VisionTower::load(
-                dev.as_ref(),
-                &repo,
-                vcfg,
-                tc.hidden_size,
-            )?)
+            Some(VisionTower::load(dev.as_ref(), repo, vcfg, d)?)
         } else {
             None
         };
@@ -500,18 +492,15 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             let stores_shared_kv = tc.stores_shared_kv(l);
 
             let input_layernorm =
-                load_bf16_buf(dev.as_ref(), &repo, &format!("{lp}.input_layernorm.weight"))?;
-            let q_norm = load_bf16_buf(
-                dev.as_ref(),
-                &repo,
-                &format!("{lp}.self_attn.q_norm.weight"),
-            )?;
+                loader.load_norm_bf16(&format!("{lp}.input_layernorm.weight"), d, false)?;
+            let q_norm =
+                loader.load_norm_bf16(&format!("{lp}.self_attn.q_norm.weight"), head_dim, false)?;
 
             let attn_proj = if is_shared {
                 AttnProj::SharedQOnly {
                     q_proj: load_linear_weight(
                         dev.as_ref(),
-                        &repo,
+                        repo,
                         &format!("{lp}.self_attn.q_proj.weight"),
                         quant_mode,
                     )?,
@@ -521,19 +510,19 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 let k_name = format!("{lp}.self_attn.k_proj.weight");
                 let v_name = format!("{lp}.self_attn.v_proj.weight");
                 let qkv_proj = if k_eq_v {
-                    load_concat_linear_weight(dev.as_ref(), &repo, &[&q_name, &k_name], quant_mode)?
+                    load_concat_linear_weight(dev.as_ref(), repo, &[&q_name, &k_name], quant_mode)?
                 } else {
                     load_concat_linear_weight(
                         dev.as_ref(),
-                        &repo,
+                        repo,
                         &[&q_name, &k_name, &v_name],
                         quant_mode,
                     )?
                 };
-                let k_norm = load_bf16_buf(
-                    dev.as_ref(),
-                    &repo,
+                let k_norm = loader.load_norm_bf16(
                     &format!("{lp}.self_attn.k_norm.weight"),
+                    head_dim,
+                    false,
                 )?;
                 AttnProj::FusedQkv {
                     qkv_proj,
@@ -544,23 +533,23 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
 
             let o_proj = load_linear_weight(
                 dev.as_ref(),
-                &repo,
+                repo,
                 &format!("{lp}.self_attn.o_proj.weight"),
                 quant_mode,
             )?;
-            let post_attention_layernorm = load_bf16_buf(
-                dev.as_ref(),
-                &repo,
+            let post_attention_layernorm = loader.load_norm_bf16(
                 &format!("{lp}.post_attention_layernorm.weight"),
+                d,
+                false,
             )?;
-            let pre_feedforward_layernorm = load_bf16_buf(
-                dev.as_ref(),
-                &repo,
+            let pre_feedforward_layernorm = loader.load_norm_bf16(
                 &format!("{lp}.pre_feedforward_layernorm.weight"),
+                d,
+                false,
             )?;
             let gate_up_proj = load_concat_linear_weight(
                 dev.as_ref(),
-                &repo,
+                repo,
                 &[
                     &format!("{lp}.mlp.gate_proj.weight"),
                     &format!("{lp}.mlp.up_proj.weight"),
@@ -569,48 +558,45 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             )?;
             let down_proj = load_linear_weight(
                 dev.as_ref(),
-                &repo,
+                repo,
                 &format!("{lp}.mlp.down_proj.weight"),
                 quant_mode,
             )?;
-            let post_feedforward_layernorm = load_bf16_buf(
-                dev.as_ref(),
-                &repo,
+            let post_feedforward_layernorm = loader.load_norm_bf16(
                 &format!("{lp}.post_feedforward_layernorm.weight"),
+                d,
+                false,
             )?;
 
-            let layer_ple = if tc.hidden_size_per_layer_input > 0 {
+            let layer_ple = if ple_dim > 0 {
                 Some(LayerPleWeights {
                     input_gate: load_linear_weight(
                         dev.as_ref(),
-                        &repo,
+                        repo,
                         &format!("{lp}.per_layer_input_gate.weight"),
                         quant_mode,
                     )?,
                     projection: load_linear_weight(
                         dev.as_ref(),
-                        &repo,
+                        repo,
                         &format!("{lp}.per_layer_projection.weight"),
                         quant_mode,
                     )?,
-                    post_norm: load_bf16_buf(
-                        dev.as_ref(),
-                        &repo,
+                    post_norm: loader.load_norm_bf16(
                         &format!("{lp}.post_per_layer_input_norm.weight"),
+                        d,
+                        false,
                     )?,
                 })
             } else {
                 None
             };
 
-            let layer_scalar = {
-                let sname = format!("{lp}.layer_scalar");
-                if repo.contains(&sname) {
-                    let vals = load_bf16_vec(&repo, &sname)?;
-                    vals.first().map_or(1.0, |v| v.to_f32())
-                } else {
-                    1.0
-                }
+            let sname = format!("{lp}.layer_scalar");
+            let layer_scalar = if loader.contains(&sname) {
+                repo.load_f32_scalar(&sname)?
+            } else {
+                1.0
             };
 
             layers.push(DeciderLayer {
@@ -633,7 +619,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             });
         }
 
-        let final_norm = load_bf16_buf(dev.as_ref(), &repo, &format!("{pfx}.norm.weight"))?;
+        let final_norm = loader.load_norm_bf16(&format!("{pfx}.norm.weight"), d, false)?;
 
         let mut memory_bytes =
             embed_tokens.len_bytes() + final_norm.len_bytes() + readout_weight.len() * 2;
@@ -2672,35 +2658,22 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
 }
 
 fn read_bf16_matrix_bytes(repo: &SafetensorsRepo, name: &str) -> Result<(usize, usize, Vec<u8>)> {
-    let (meta, raw) = repo.read_vec(name)?;
+    let meta = repo.meta(name).ok_or_else(|| StrandsDeciderError::Weight {
+        name: name.to_owned(),
+        reason: "tensor not found".to_owned(),
+    })?;
     if meta.shape.len() != 2 {
         return Err(StrandsDeciderError::Weight {
             name: name.to_owned(),
             reason: format!("expected 2D matrix weight, got shape {:?}", meta.shape),
         });
     }
-    let (out_dim, in_dim) = (meta.shape[0], meta.shape[1]);
-    let bytes = match meta.dtype {
-        StDtype::BF16 => raw,
-        StDtype::F32 => {
-            let mut out = Vec::with_capacity(out_dim * in_dim * 2);
-            for &b in raw.as_chunks::<4>().0 {
-                out.extend_from_slice(
-                    &bf16::from_f32(f32::from_le_bytes(b))
-                        .to_bits()
-                        .to_le_bytes(),
-                );
-            }
-            out
-        }
-        other => {
-            return Err(StrandsDeciderError::Weight {
-                name: name.to_owned(),
-                reason: format!("unsupported tensor dtype {other:?} (expected BF16 or F32)"),
-            });
-        }
-    };
-    Ok((out_dim, in_dim, bytes))
+    let vals = load_bf16_vec(repo, name)?;
+    let mut bytes = Vec::with_capacity(vals.len() * 2);
+    for v in vals {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    Ok((meta.shape[0], meta.shape[1], bytes))
 }
 
 fn load_linear_weight<B: Backend>(
@@ -2735,30 +2708,30 @@ fn load_concat_linear_weight<B: Backend>(
     names: &[&str],
     quant_mode: BaseQuantMode,
 ) -> Result<LinearWeight<B>> {
+    let mut total_out = 0_usize;
+    let mut in_dim = 0_usize;
+    let mut combined = Vec::new();
+    for &name in names {
+        let (o, i, bytes) = read_bf16_matrix_bytes(repo, name)?;
+        if in_dim == 0 {
+            in_dim = i;
+        } else if i != in_dim {
+            return Err(StrandsDeciderError::Weight {
+                name: name.to_owned(),
+                reason: format!("mismatched concat in_dim ({i} != {in_dim})"),
+            });
+        }
+        total_out += o;
+        combined.extend_from_slice(&bytes);
+    }
     match quant_mode {
-        BaseQuantMode::Bf16 => Ok(LinearWeight::Bf16(load_concat_bf16_buf(dev, repo, names)?)),
+        BaseQuantMode::Bf16 => Ok(LinearWeight::Bf16(dev.buffer_from_slice(&combined)?)),
         BaseQuantMode::Q8 { group_size } | BaseQuantMode::Q4 { group_size } => {
             let bits = if matches!(quant_mode, BaseQuantMode::Q4 { .. }) {
                 4
             } else {
                 8
             };
-            let mut total_out = 0_usize;
-            let mut in_dim = 0_usize;
-            let mut combined = Vec::new();
-            for &name in names {
-                let (o, i, bytes) = read_bf16_matrix_bytes(repo, name)?;
-                if in_dim == 0 {
-                    in_dim = i;
-                } else if i != in_dim {
-                    return Err(StrandsDeciderError::Weight {
-                        name: name.to_owned(),
-                        reason: format!("mismatched concat in_dim ({i} != {in_dim})"),
-                    });
-                }
-                total_out += o;
-                combined.extend_from_slice(&bytes);
-            }
             if in_dim.is_multiple_of(group_size as usize) {
                 Ok(LinearWeight::Quant(QuantWeight::from_bf16_bytes(
                     dev, &combined, total_out, in_dim, bits, group_size,
@@ -2768,46 +2741,6 @@ fn load_concat_linear_weight<B: Backend>(
             }
         }
     }
-}
-
-/// Concatenates multiple row-major BF16/F32 weight matrices along axis 0 into a single contiguous
-/// GPU buffer at load time (zero extra VRAM; enables fused QKV & Gate+Up GEMM dispatches).
-fn load_concat_bf16_buf<B: Backend>(
-    dev: &B,
-    repo: &SafetensorsRepo,
-    names: &[&str],
-) -> Result<B::Buffer> {
-    let mut total_bytes = 0_usize;
-    for &name in names {
-        let meta = repo.meta(name).ok_or_else(|| StrandsDeciderError::Weight {
-            name: name.to_owned(),
-            reason: "tensor not found".to_owned(),
-        })?;
-        let elems: usize = meta.shape.iter().product();
-        total_bytes += elems * 2;
-    }
-    let mut combined = Vec::with_capacity(total_bytes);
-    for &name in names {
-        let (meta, raw) = repo.read_vec(name)?;
-        match meta.dtype {
-            StDtype::BF16 => combined.extend_from_slice(&raw),
-            StDtype::F32 => {
-                for &b in raw.as_chunks::<4>().0 {
-                    let bits = bf16::from_f32(f32::from_le_bytes(b))
-                        .to_bits()
-                        .to_le_bytes();
-                    combined.extend_from_slice(&bits);
-                }
-            }
-            other => {
-                return Err(StrandsDeciderError::Weight {
-                    name: name.to_owned(),
-                    reason: format!("unsupported tensor dtype {other:?} (expected BF16 or F32)"),
-                });
-            }
-        }
-    }
-    Ok(dev.buffer_from_slice(&combined)?)
 }
 
 #[cfg(test)]

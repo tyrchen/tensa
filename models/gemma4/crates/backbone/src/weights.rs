@@ -331,6 +331,10 @@ impl<B: Backend> Gemma4Weights<B> {
         let pfx = detect_text_prefix(repo);
         let tc = &config.text;
         let ckpt_q = config.quantization;
+        let load_buf = |key: &str| load_bf16_buf(dev, repo, key);
+        let load_lin = |key: &str| load_linear_weight(dev, repo, key, ckpt_q, quant_mode);
+        let load_cat =
+            |keys: &[&str]| load_concat_linear_weight(dev, repo, keys, ckpt_q, quant_mode);
 
         let embed_tokens = load_embed_weight(
             dev,
@@ -347,8 +351,7 @@ impl<B: Backend> Gemma4Weights<B> {
                 "language_model.lm_head.weight".to_owned(),
                 "lm_head.weight".to_owned(),
             ];
-            let found = candidates.iter().find(|k| repo.contains(k));
-            match found {
+            match candidates.iter().find(|k| repo.contains(k)) {
                 Some(key) => Some(load_linear_weight_with_marlin(
                     dev, repo, key, ckpt_q, quant_mode, false,
                 )?),
@@ -365,18 +368,12 @@ impl<B: Backend> Gemma4Weights<B> {
                     ckpt_q,
                     quant_mode,
                 )?,
-                per_layer_model_projection: load_linear_weight(
-                    dev,
-                    repo,
-                    &format!("{pfx}.per_layer_model_projection.weight"),
-                    ckpt_q,
-                    quant_mode,
-                )?,
-                per_layer_projection_norm: load_bf16_buf(
-                    dev,
-                    repo,
-                    &format!("{pfx}.per_layer_projection_norm.weight"),
-                )?,
+                per_layer_model_projection: load_lin(&format!(
+                    "{pfx}.per_layer_model_projection.weight"
+                ))?,
+                per_layer_projection_norm: load_buf(&format!(
+                    "{pfx}.per_layer_projection_norm.weight"
+                ))?,
             })
         } else {
             None
@@ -391,35 +388,22 @@ impl<B: Backend> Gemma4Weights<B> {
             let is_shared = tc.is_kv_shared_layer(l);
             let stores_shared_kv = tc.stores_shared_kv(l);
 
-            let input_layernorm =
-                load_bf16_buf(dev, repo, &format!("{lp}.input_layernorm.weight"))?;
-            let q_norm = load_bf16_buf(dev, repo, &format!("{lp}.self_attn.q_norm.weight"))?;
+            let input_layernorm = load_buf(&format!("{lp}.input_layernorm.weight"))?;
+            let q_norm = load_buf(&format!("{lp}.self_attn.q_norm.weight"))?;
             let attn_proj = if is_shared {
                 AttnProj::SharedQOnly {
-                    q_proj: load_linear_weight(
-                        dev,
-                        repo,
-                        &format!("{lp}.self_attn.q_proj.weight"),
-                        ckpt_q,
-                        quant_mode,
-                    )?,
+                    q_proj: load_lin(&format!("{lp}.self_attn.q_proj.weight"))?,
                 }
             } else {
                 let q_name = format!("{lp}.self_attn.q_proj.weight");
                 let k_name = format!("{lp}.self_attn.k_proj.weight");
                 let qkv_proj = if k_eq_v {
-                    load_concat_linear_weight(dev, repo, &[&q_name, &k_name], ckpt_q, quant_mode)?
+                    load_cat(&[&q_name, &k_name])?
                 } else {
                     let v_name = format!("{lp}.self_attn.v_proj.weight");
-                    load_concat_linear_weight(
-                        dev,
-                        repo,
-                        &[&q_name, &k_name, &v_name],
-                        ckpt_q,
-                        quant_mode,
-                    )?
+                    load_cat(&[&q_name, &k_name, &v_name])?
                 };
-                let k_norm = load_bf16_buf(dev, repo, &format!("{lp}.self_attn.k_norm.weight"))?;
+                let k_norm = load_buf(&format!("{lp}.self_attn.k_norm.weight"))?;
                 AttnProj::FusedQkv {
                     qkv_proj,
                     k_norm,
@@ -427,55 +411,23 @@ impl<B: Backend> Gemma4Weights<B> {
                 }
             };
 
-            let o_proj = load_linear_weight(
-                dev,
-                repo,
-                &format!("{lp}.self_attn.o_proj.weight"),
-                ckpt_q,
-                quant_mode,
-            )?;
+            let o_proj = load_lin(&format!("{lp}.self_attn.o_proj.weight"))?;
             let post_attention_layernorm =
-                load_bf16_buf(dev, repo, &format!("{lp}.post_attention_layernorm.weight"))?;
+                load_buf(&format!("{lp}.post_attention_layernorm.weight"))?;
             let pre_feedforward_layernorm =
-                load_bf16_buf(dev, repo, &format!("{lp}.pre_feedforward_layernorm.weight"))?;
+                load_buf(&format!("{lp}.pre_feedforward_layernorm.weight"))?;
             let gate_name = format!("{lp}.mlp.gate_proj.weight");
             let up_name = format!("{lp}.mlp.up_proj.weight");
-            let gate_up_proj =
-                load_concat_linear_weight(dev, repo, &[&gate_name, &up_name], ckpt_q, quant_mode)?;
-            let down_proj = load_linear_weight(
-                dev,
-                repo,
-                &format!("{lp}.mlp.down_proj.weight"),
-                ckpt_q,
-                quant_mode,
-            )?;
-            let post_feedforward_layernorm = load_bf16_buf(
-                dev,
-                repo,
-                &format!("{lp}.post_feedforward_layernorm.weight"),
-            )?;
+            let gate_up_proj = load_cat(&[&gate_name, &up_name])?;
+            let down_proj = load_lin(&format!("{lp}.mlp.down_proj.weight"))?;
+            let post_feedforward_layernorm =
+                load_buf(&format!("{lp}.post_feedforward_layernorm.weight"))?;
 
             let layer_ple = if tc.hidden_size_per_layer_input > 0 {
                 Some(LayerPleWeights {
-                    input_gate: load_linear_weight(
-                        dev,
-                        repo,
-                        &format!("{lp}.per_layer_input_gate.weight"),
-                        ckpt_q,
-                        quant_mode,
-                    )?,
-                    projection: load_linear_weight(
-                        dev,
-                        repo,
-                        &format!("{lp}.per_layer_projection.weight"),
-                        ckpt_q,
-                        quant_mode,
-                    )?,
-                    post_norm: load_bf16_buf(
-                        dev,
-                        repo,
-                        &format!("{lp}.post_per_layer_input_norm.weight"),
-                    )?,
+                    input_gate: load_lin(&format!("{lp}.per_layer_input_gate.weight"))?,
+                    projection: load_lin(&format!("{lp}.per_layer_projection.weight"))?,
+                    post_norm: load_buf(&format!("{lp}.post_per_layer_input_norm.weight"))?,
                 })
             } else {
                 None
@@ -504,7 +456,7 @@ impl<B: Backend> Gemma4Weights<B> {
             });
         }
 
-        let final_norm = load_bf16_buf(dev, repo, &format!("{pfx}.norm.weight"))?;
+        let final_norm = load_buf(&format!("{pfx}.norm.weight"))?;
         Ok(Self {
             embed_tokens,
             lm_head,
@@ -626,7 +578,10 @@ fn infer_bits_group_from_ratio(
 }
 
 fn read_bf16_matrix_bytes(repo: &SafetensorsRepo, name: &str) -> Result<(usize, usize, Vec<u8>)> {
-    let (meta, raw) = repo.read_vec(name)?;
+    let meta = repo.meta(name).ok_or_else(|| Gemma4Error::Weight {
+        name: name.to_owned(),
+        reason: "tensor not found".to_owned(),
+    })?;
     if meta.shape.len() != 2 {
         return Err(Gemma4Error::Weight {
             name: name.to_owned(),
@@ -634,32 +589,22 @@ fn read_bf16_matrix_bytes(repo: &SafetensorsRepo, name: &str) -> Result<(usize, 
         });
     }
     let (out_dim, in_dim) = (meta.shape[0], meta.shape[1]);
-    let bytes = convert_raw_to_bf16_bytes(name, meta.dtype, raw)?;
+    let bytes = read_bf16_bytes(repo, name)?;
     Ok((out_dim, in_dim, bytes))
 }
 
-fn convert_raw_to_bf16_bytes(name: &str, dtype: StDtype, raw: Vec<u8>) -> Result<Vec<u8>> {
-    match dtype {
-        StDtype::BF16 => Ok(raw),
-        StDtype::F16 => {
-            let mut out = Vec::with_capacity(raw.len());
-            for &b in raw.as_chunks::<2>().0 {
-                out.extend_from_slice(
-                    &bf16::from_f32(half::f16::from_le_bytes(b).to_f32())
-                        .to_bits()
-                        .to_le_bytes(),
-                );
-            }
-            Ok(out)
-        }
-        StDtype::F32 => {
-            let mut out = Vec::with_capacity(raw.len() / 2);
-            for &b in raw.as_chunks::<4>().0 {
-                out.extend_from_slice(
-                    &bf16::from_f32(f32::from_le_bytes(b))
-                        .to_bits()
-                        .to_le_bytes(),
-                );
+fn read_bf16_bytes(repo: &SafetensorsRepo, name: &str) -> Result<Vec<u8>> {
+    let meta = repo.meta(name).ok_or_else(|| Gemma4Error::Weight {
+        name: name.to_owned(),
+        reason: "tensor not found".to_owned(),
+    })?;
+    match meta.dtype {
+        StDtype::BF16 => Ok(repo.read_vec(name)?.1),
+        StDtype::F16 | StDtype::F32 => {
+            let vals = repo.load_f32_vec(name)?;
+            let mut out = Vec::with_capacity(vals.len() * 2);
+            for v in vals {
+                out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
             }
             Ok(out)
         }
@@ -667,6 +612,31 @@ fn convert_raw_to_bf16_bytes(name: &str, dtype: StDtype, raw: Vec<u8>) -> Result
             name: name.to_owned(),
             reason: format!("unsupported tensor dtype {other:?} (expected BF16, F16, or F32)"),
         }),
+    }
+}
+
+fn quantize_or_upload_bf16<B: Backend>(
+    dev: &B,
+    bytes: &[u8],
+    out_dim: usize,
+    in_dim: usize,
+    quant_mode: BaseQuantMode,
+    allow_marlin: bool,
+) -> Result<LinearWeight<B>> {
+    let (bits, group_size) = match quant_mode {
+        BaseQuantMode::Bf16 => return Ok(LinearWeight::Bf16(dev.device_buffer_from_slice(bytes)?)),
+        BaseQuantMode::Q4 { group_size } => (4, group_size),
+        BaseQuantMode::Q8 { group_size } => (8, group_size),
+    };
+    if !in_dim.is_multiple_of(group_size as usize) {
+        return Ok(LinearWeight::Bf16(dev.device_buffer_from_slice(bytes)?));
+    }
+    if allow_marlin && should_repack_affine_marlin(dev) {
+        LinearWeight::from_bf16_marlin(dev, bytes, out_dim, in_dim, bits, group_size)
+    } else {
+        Ok(LinearWeight::Quant(QuantWeight::from_bf16_bytes(
+            dev, bytes, out_dim, in_dim, bits, group_size,
+        )?))
     }
 }
 
@@ -750,10 +720,8 @@ fn load_linear_weight_with_marlin<B: Backend>(
                     reason: "missing `.weight` suffix".to_owned(),
                 })?;
             let (_, w_raw) = repo.read_vec(name)?;
-            let (s_meta, s_raw) = repo.read_vec(&s_name)?;
-            let (b_meta, b_raw) = repo.read_vec(&b_name)?;
-            let s_bf16 = convert_raw_to_bf16_bytes(&s_name, s_meta.dtype, s_raw)?;
-            let b_bf16 = convert_raw_to_bf16_bytes(&b_name, b_meta.dtype, b_raw)?;
+            let s_bf16 = read_bf16_bytes(repo, &s_name)?;
+            let b_bf16 = read_bf16_bytes(repo, &b_name)?;
             return Ok(LinearWeight::Marlin(
                 MarlinAffineWeight::from_mlx_quant_bf16_bytes(
                     dev, &w_raw, &s_bf16, &b_bf16, out_dim, in_dim, bits, group_size,
@@ -763,28 +731,11 @@ fn load_linear_weight_with_marlin<B: Backend>(
         return load_mlx_quant_single(dev, repo, name, out_dim, in_dim, bits, group_size)
             .map(LinearWeight::Quant);
     }
-    match quant_mode {
-        BaseQuantMode::Bf16 => Ok(LinearWeight::Bf16(load_bf16_buf(dev, repo, name)?)),
-        BaseQuantMode::Q8 { group_size } | BaseQuantMode::Q4 { group_size } => {
-            let bits = if matches!(quant_mode, BaseQuantMode::Q4 { .. }) {
-                4
-            } else {
-                8
-            };
-            let (out_dim, in_dim, bytes) = read_bf16_matrix_bytes(repo, name)?;
-            if in_dim.is_multiple_of(group_size as usize) {
-                if want_marlin {
-                    LinearWeight::from_bf16_marlin(dev, &bytes, out_dim, in_dim, bits, group_size)
-                } else {
-                    Ok(LinearWeight::Quant(QuantWeight::from_bf16_bytes(
-                        dev, &bytes, out_dim, in_dim, bits, group_size,
-                    )?))
-                }
-            } else {
-                Ok(LinearWeight::Bf16(dev.device_buffer_from_slice(&bytes)?))
-            }
-        }
+    if quant_mode == BaseQuantMode::Bf16 {
+        return Ok(LinearWeight::Bf16(load_bf16_buf(dev, repo, name)?));
     }
+    let (out_dim, in_dim, bytes) = read_bf16_matrix_bytes(repo, name)?;
+    quantize_or_upload_bf16(dev, &bytes, out_dim, in_dim, quant_mode, allow_marlin)
 }
 
 fn load_concat_linear_weight<B: Backend>(
@@ -844,11 +795,9 @@ fn load_concat_linear_weight<B: Backend>(
                     reason: "missing `.weight` suffix".to_owned(),
                 })?;
             w_all.extend(repo.read_vec(name)?.1);
-            let (s_meta, s_raw) = repo.read_vec(&s_name)?;
-            let (b_meta, b_raw) = repo.read_vec(&b_name)?;
             total_out += o;
-            s_all.extend_from_slice(&convert_raw_to_bf16_bytes(&s_name, s_meta.dtype, s_raw)?);
-            b_all.extend_from_slice(&convert_raw_to_bf16_bytes(&b_name, b_meta.dtype, b_raw)?);
+            s_all.extend_from_slice(&read_bf16_bytes(repo, &s_name)?);
+            b_all.extend_from_slice(&read_bf16_bytes(repo, &b_name)?);
         }
         if should_repack_affine_marlin(dev) && matches!(bits0, 4 | 8) {
             return Ok(LinearWeight::Marlin(
@@ -874,48 +823,30 @@ fn load_concat_linear_weight<B: Backend>(
         }));
     }
 
-    match quant_mode {
-        BaseQuantMode::Bf16 => Ok(LinearWeight::Bf16(load_concat_bf16_buf(dev, repo, names)?)),
-        BaseQuantMode::Q8 { group_size } | BaseQuantMode::Q4 { group_size } => {
-            let bits = if matches!(quant_mode, BaseQuantMode::Q4 { .. }) {
-                4
-            } else {
-                8
-            };
-            let mut total_out = 0_usize;
-            let mut in_dim = 0_usize;
-            let mut combined = Vec::new();
-            for &name in names {
-                let (o, i, bytes) = read_bf16_matrix_bytes(repo, name)?;
-                if in_dim == 0 {
-                    in_dim = i;
-                } else if i != in_dim {
-                    return Err(Gemma4Error::Weight {
-                        name: name.to_owned(),
-                        reason: format!("mismatched concat in_dim ({i} != {in_dim})"),
-                    });
-                }
-                total_out += o;
-                combined.extend_from_slice(&bytes);
-            }
-            if in_dim.is_multiple_of(group_size as usize) {
-                if should_repack_affine_marlin(dev) {
-                    LinearWeight::from_bf16_marlin(
-                        dev, &combined, total_out, in_dim, bits, group_size,
-                    )
-                } else {
-                    Ok(LinearWeight::Quant(QuantWeight::from_bf16_bytes(
-                        dev, &combined, total_out, in_dim, bits, group_size,
-                    )?))
-                }
-            } else {
-                Ok(LinearWeight::Bf16(dev.device_buffer_from_slice(&combined)?))
-            }
-        }
+    if quant_mode == BaseQuantMode::Bf16 {
+        return Ok(LinearWeight::Bf16(load_concat_bf16_buf(dev, repo, names)?));
     }
+    let mut total_out = 0_usize;
+    let mut in_dim = 0_usize;
+    let mut combined = Vec::new();
+    for &name in names {
+        let (o, i, bytes) = read_bf16_matrix_bytes(repo, name)?;
+        if in_dim == 0 {
+            in_dim = i;
+        } else if i != in_dim {
+            return Err(Gemma4Error::Weight {
+                name: name.to_owned(),
+                reason: format!("mismatched concat in_dim ({i} != {in_dim})"),
+            });
+        }
+        total_out += o;
+        combined.extend_from_slice(&bytes);
+    }
+    quantize_or_upload_bf16(dev, &combined, total_out, in_dim, quant_mode, true)
 }
 
-/// Loads a BF16 or F32 tensor from `repo` onto GPU memory as BF16.
+/// Loads a BF16, F16, or F32 tensor from `repo` onto GPU memory as BF16 via
+/// [`SafetensorsRepo::load_bf16_converting`].
 ///
 /// # Errors
 ///
@@ -925,36 +856,19 @@ pub fn load_bf16_buf<B: Backend>(dev: &B, repo: &SafetensorsRepo, name: &str) ->
         name: name.to_owned(),
         reason: "tensor not found".to_owned(),
     })?;
-    match meta.dtype {
-        StDtype::BF16 => Ok(repo.load_buffer(dev, name)?.1),
-        StDtype::F16 => {
-            let (_, raw) = repo.read_vec(name)?;
-            let out: Vec<u16> = raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&b| bf16::from_f32(half::f16::from_le_bytes(b).to_f32()).to_bits())
-                .collect();
-            Ok(dev.buffer_from_slice(&out)?)
-        }
-        StDtype::F32 => {
-            let (_, raw) = repo.read_vec(name)?;
-            let out: Vec<u16> = raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&b| bf16::from_f32(f32::from_le_bytes(b)).to_bits())
-                .collect();
-            Ok(dev.buffer_from_slice(&out)?)
-        }
-        other => Err(Gemma4Error::Weight {
+    if !matches!(meta.dtype, StDtype::BF16 | StDtype::F16 | StDtype::F32) {
+        return Err(Gemma4Error::Weight {
             name: name.to_owned(),
-            reason: format!("unsupported tensor dtype {other:?} (expected BF16, F16, or F32)"),
-        }),
+            reason: format!(
+                "unsupported tensor dtype {:?} (expected BF16, F16, or F32)",
+                meta.dtype
+            ),
+        });
     }
+    Ok(repo.load_bf16_converting(dev, name)?)
 }
 
-fn load_concat_bf16_buf<B: Backend>(
+pub(super) fn load_concat_bf16_buf<B: Backend>(
     dev: &B,
     repo: &SafetensorsRepo,
     names: &[&str],
@@ -970,37 +884,35 @@ fn load_concat_bf16_buf<B: Backend>(
     }
     let mut combined = Vec::with_capacity(total_bytes);
     for &name in names {
-        let (meta, raw) = repo.read_vec(name)?;
-        combined.extend_from_slice(&convert_raw_to_bf16_bytes(name, meta.dtype, raw)?);
+        combined.extend_from_slice(&read_bf16_bytes(repo, name)?);
     }
     Ok(dev.device_buffer_from_slice(&combined)?)
 }
 
-/// Loads a BF16/F32 tensor into host `Vec<bf16>`.
+/// Loads a BF16/F16/F32 tensor into host `Vec<bf16>`.
 ///
 /// # Errors
 ///
 /// Returns [`Gemma4Error::Weight`] if the tensor is missing or has an unsupported dtype.
 pub fn load_bf16_vec(repo: &SafetensorsRepo, name: &str) -> Result<Vec<bf16>> {
-    let (meta, raw) = repo.read_vec(name)?;
+    let meta = repo.meta(name).ok_or_else(|| Gemma4Error::Weight {
+        name: name.to_owned(),
+        reason: "tensor not found".to_owned(),
+    })?;
     match meta.dtype {
-        StDtype::BF16 => Ok(raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| bf16::from_le_bytes(b))
-            .collect()),
-        StDtype::F16 => Ok(raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| bf16::from_f32(half::f16::from_le_bytes(b).to_f32()))
-            .collect()),
-        StDtype::F32 => Ok(raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&b| bf16::from_f32(f32::from_le_bytes(b)))
+        StDtype::BF16 => {
+            let (_, raw) = repo.read_vec(name)?;
+            Ok(raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| bf16::from_le_bytes(b))
+                .collect())
+        }
+        StDtype::F16 | StDtype::F32 => Ok(repo
+            .load_f32_vec(name)?
+            .into_iter()
+            .map(bf16::from_f32)
             .collect()),
         other => Err(Gemma4Error::Weight {
             name: name.to_owned(),
@@ -1009,23 +921,17 @@ pub fn load_bf16_vec(repo: &SafetensorsRepo, name: &str) -> Result<Vec<bf16>> {
     }
 }
 
-fn load_scalar_f32_opt(repo: &SafetensorsRepo, name: &str) -> Result<Option<f32>> {
+pub(super) fn load_scalar_f32_opt(repo: &SafetensorsRepo, name: &str) -> Result<Option<f32>> {
     let Some(meta) = repo.meta(name) else {
         return Ok(None);
     };
-    let (_, raw) = repo.read_vec(name)?;
-    let val = match meta.dtype {
-        StDtype::BF16 if raw.len() >= 2 => bf16::from_le_bytes([raw[0], raw[1]]).to_f32(),
-        StDtype::F16 if raw.len() >= 2 => half::f16::from_le_bytes([raw[0], raw[1]]).to_f32(),
-        StDtype::F32 if raw.len() >= 4 => f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
-        other => {
-            return Err(Gemma4Error::Weight {
-                name: name.to_owned(),
-                reason: format!("unsupported scalar dtype {other:?}"),
-            });
-        }
-    };
-    Ok(Some(val))
+    if !matches!(meta.dtype, StDtype::BF16 | StDtype::F16 | StDtype::F32) {
+        return Err(Gemma4Error::Weight {
+            name: name.to_owned(),
+            reason: format!("unsupported scalar dtype {:?}", meta.dtype),
+        });
+    }
+    Ok(Some(repo.load_f32_scalar(name)?))
 }
 
 #[cfg(test)]

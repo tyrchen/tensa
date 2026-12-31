@@ -516,17 +516,23 @@ impl TrainedHead {
     pub fn load_bundle(dir: &Path, expected_prompt_sha256: Option<&str>) -> Result<Self> {
         let root = tensa_core::CheckpointRoot::open(dir)
             .map_err(|e| StrandsDeciderError::Config(e.to_string()))?;
-        let manifest_name = tensa_core::FileName::parse("manifest.json")
-            .map_err(|e| StrandsDeciderError::Config(e.to_string()))?;
-        let canonical_manifest = root
-            .resolve_file(&manifest_name)
-            .map_err(|e| StrandsDeciderError::Config(e.to_string()))?;
+        let canonical_manifest =
+            tensa_model_kit::resolve_required_file(&root, dir, "manifest.json")
+                .map_err(|e| StrandsDeciderError::Config(e.to_string()))?;
         let manifest_bytes = read_bounded(
             &canonical_manifest,
             MAX_JSON_BYTES,
             "head manifest exceeds 16 MiB safety cap",
         )?;
-        let manifest: HeadBundleManifest = serde_json::from_slice(&manifest_bytes)?;
+        let manifest: HeadBundleManifest =
+            serde_json::from_slice(&manifest_bytes).map_err(|e| {
+                let msg = e.to_string();
+                if e.is_data() && msg.contains("invalid file name") {
+                    StrandsDeciderError::Config(format!("unsafe weights_file: {msg}"))
+                } else {
+                    StrandsDeciderError::Json(e)
+                }
+            })?;
         if manifest.schema != "tensa.head/1" {
             return Err(StrandsDeciderError::Config(format!(
                 "unsupported head bundle schema `{}`",
@@ -543,7 +549,18 @@ impl TrainedHead {
         }
         let canonical_weights = root
             .resolve_file(&manifest.weights_file)
-            .map_err(|e| StrandsDeciderError::Config(e.to_string()))?;
+            .map_err(|e| match e {
+                tensa_core::BackendError::Io(io) => StrandsDeciderError::Io(io),
+                tensa_core::BackendError::InvalidArgs { ref reason, .. }
+                    if reason.contains("dangling symlink") =>
+                {
+                    StrandsDeciderError::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        reason.clone(),
+                    ))
+                }
+                other => StrandsDeciderError::Config(other.to_string()),
+            })?;
         let weights_bytes = read_bounded(
             &canonical_weights,
             MAX_WEIGHT_BYTES,
