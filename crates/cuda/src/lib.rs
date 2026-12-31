@@ -27,6 +27,7 @@ pub use buffer::{CudaBuffer, CudaView};
 pub use context::{
     CudaContext, CudaKernel, CudaLibrary, CudaResidencySet, CudaStreamEvent, StepCaptureGuard,
 };
+pub use library::{compile_bundle_offline, compile_source_offline, nvrtc_version};
 pub use model_runtime::{
     AtomicScratchArena, BufferSlice, ModelCudaRuntime, ResidencyBuilder, ScopedBatch,
     ScopedInflightBatch, SharedBuffer,

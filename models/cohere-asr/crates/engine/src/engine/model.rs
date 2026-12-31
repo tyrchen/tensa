@@ -5,6 +5,7 @@
 use std::{path::Path, sync::Arc, time::Instant};
 
 use rand::Rng as _;
+use tensa_ops::{DecodeStepGraph, DecodeStepGraphStats, decode_graph_key};
 
 use crate::{
     core::{MelSpectrogram, Precision},
@@ -231,6 +232,7 @@ pub struct CohereAsrModel {
 
     alignment: AlignmentHeadWeights,
     caches: StaticCaches,
+    decode_graph: DecodeStepGraph<DeviceContext>,
 }
 
 impl std::fmt::Debug for CohereAsrModel {
@@ -729,6 +731,7 @@ impl CohereAsrModel {
         ctx.attach_residency_set(&mut residency);
 
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let decode_graph = DecodeStepGraph::new(ctx.shared_context());
         Ok(Self {
             ctx,
             ops,
@@ -764,7 +767,19 @@ impl CohereAsrModel {
                 logits_f32,
                 valid_enc_frames: 0,
             },
+            decode_graph,
         })
+    }
+
+    /// Zero-update CUDA decode graph capture/replay telemetry counters.
+    #[must_use]
+    pub const fn decode_graph_stats(&self) -> DecodeStepGraphStats {
+        self.decode_graph.stats()
+    }
+
+    /// Enables or disables zero-update CUDA decode graph capture/replay.
+    pub fn set_decode_graph_enabled(&mut self, enabled: bool) {
+        self.decode_graph.set_enabled(enabled);
     }
 
     /// Model configuration.
@@ -1959,6 +1974,80 @@ impl CohereAsrModel {
         valid_enc: usize,
         temperature: f32,
     ) -> Result<Vec<u32>, EngineError> {
+        let dec_cfg = &self.config.decoder_config;
+        let vocab = dec_cfg.vocab_size;
+
+        self.caches.token_ids_u32.write_slice(0, input_ids)?;
+        if seq_len == 1 {
+            self.caches
+                .pos_offset_u32
+                .write_slice(0, &[pos_offset as u32])?;
+        }
+
+        let greedy = temperature <= 1e-4;
+        if seq_len == 1 {
+            let graph_key = decode_graph_key(&[
+                batch_size as u64,
+                batch_slot_offset as u64,
+                valid_enc as u64,
+                u64::from(greedy),
+            ]);
+            let mut graph = std::mem::replace(
+                &mut self.decode_graph,
+                DecodeStepGraph::new(self.ctx.shared_context()),
+            );
+            let res = graph.run_or_capture_sync(graph_key, || {
+                self.encode_decoder_step_batched(
+                    batch_size,
+                    1,
+                    pos_offset,
+                    batch_slot_offset,
+                    valid_enc,
+                    greedy,
+                )
+            });
+            self.decode_graph = graph;
+            res?;
+        } else {
+            self.encode_decoder_step_batched(
+                batch_size,
+                seq_len,
+                pos_offset,
+                batch_slot_offset,
+                valid_enc,
+                greedy,
+            )?;
+        }
+
+        if greedy {
+            let ids = self.caches.argmax_out.read_vec::<u32>(0, batch_size)?;
+            Ok(ids)
+        } else {
+            let logits = self
+                .caches
+                .logits_f32
+                .read_vec::<f32>(0, batch_size * vocab)?;
+            let mut out = Vec::with_capacity(batch_size);
+            for b in 0..batch_size {
+                out.push(sample_temperature(
+                    &logits[b * vocab..(b + 1) * vocab],
+                    temperature,
+                ));
+            }
+            Ok(out)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_decoder_step_batched(
+        &self,
+        batch_size: usize,
+        seq_len: usize,
+        pos_offset: usize,
+        batch_slot_offset: usize,
+        valid_enc: usize,
+        greedy: bool,
+    ) -> Result<(), EngineError> {
         let total_rows = batch_size * seq_len;
         let dec_cfg = &self.config.decoder_config;
         let d_dec = dec_cfg.hidden_size;
@@ -1971,13 +2060,6 @@ impl CohereAsrModel {
         let vocab = dec_cfg.vocab_size;
         let eps = dec_cfg.rms_norm_eps;
         let rope_theta = dec_cfg.rope_parameters.rope_theta;
-
-        self.caches.token_ids_u32.write_slice(0, input_ids)?;
-        if seq_len == 1 {
-            self.caches
-                .pos_offset_u32
-                .write_slice(0, &[pos_offset as u32])?;
-        }
 
         self.arena.reset();
         let h_a_off = self.arena.alloc(total_rows * d_dec * 2)?;
@@ -2319,7 +2401,7 @@ impl CohereAsrModel {
             batch_size,
         )?;
 
-        if temperature <= 1e-4 {
+        if greedy {
             if batch_size == 1 {
                 self.ops.argmax_bf16(
                     &batch,
@@ -2342,9 +2424,6 @@ impl CohereAsrModel {
                     vocab,
                 )?;
             }
-            batch.commit_and_wait()?;
-            let ids = self.caches.argmax_out.read_vec::<u32>(0, batch_size)?;
-            Ok(ids)
         } else {
             self.ops.logits_bf16_to_f32(
                 &batch,
@@ -2353,20 +2432,9 @@ impl CohereAsrModel {
                 &self.caches.logits_f32,
                 batch_size * vocab,
             )?;
-            batch.commit_and_wait()?;
-            let logits = self
-                .caches
-                .logits_f32
-                .read_vec::<f32>(0, batch_size * vocab)?;
-            let mut out = Vec::with_capacity(batch_size);
-            for b in 0..batch_size {
-                out.push(sample_temperature(
-                    &logits[b * vocab..(b + 1) * vocab],
-                    temperature,
-                ));
-            }
-            Ok(out)
         }
+        batch.commit_and_wait()?;
+        Ok(())
     }
 }
 

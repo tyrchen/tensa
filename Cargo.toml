@@ -141,7 +141,7 @@ tensa-nn = { version = "0.20", path = "crates/nn" }
 tensa-optim = { version = "0.20", path = "crates/optim" }
 tensa-pocketpy-sys = { version = "0.20", path = "crates/pocketpy-sys" }
 tensa-script = { version = "0.20", path = "crates/script" }
-tensa-server = { version = "0.20", path = "crates/server", default-features = false }
+tensa-server = { version = "0.21", path = "crates/server", default-features = false }
 tensa-server-builtins = { version = "0.20", path = "crates/server-builtins", default-features = false }
 tensa-studio = { version = "0.20", path = "crates/studio" }
 tensa-tensor = { version = "0.20", path = "crates/tensor" }

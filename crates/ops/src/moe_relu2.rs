@@ -165,8 +165,10 @@ pub struct SharedRelu2MoeOps<B: Backend> {
     bf16_down_combine: B::Kernel,
     bf16_up_relu2_grouped: Option<B::Kernel>,
     bf16_down_grouped: Option<B::Kernel>,
+    bf16_down_grouped_atomic: Option<B::Kernel>,
     bf16_up_relu2_grouped_nax: Option<B::Kernel>,
     bf16_down_grouped_nax: Option<B::Kernel>,
+    bf16_down_grouped_nax_atomic: Option<B::Kernel>,
     nvfp4_up_relu2: B::Kernel,
     nvfp4_up_relu2_nr2: Option<B::Kernel>,
     nvfp4_up_relu2_grouped: B::Kernel,
@@ -205,8 +207,14 @@ pub struct SharedRelu2MoeOps<B: Backend> {
     mlx_down_combine_4b: B::Kernel,
     mlx_up_relu2_grouped_4b: B::Kernel,
     mlx_down_grouped_4b: B::Kernel,
+    mlx_down_grouped_atomic_4b: Option<B::Kernel>,
     mlx_up_relu2_grouped_nax_4b: Option<B::Kernel>,
     mlx_down_grouped_nax_4b: Option<B::Kernel>,
+    mlx_down_grouped_nax_atomic_4b: Option<B::Kernel>,
+    mlx_marlin_up_relu2_b1: Option<B::Kernel>,
+    mlx_marlin_down_combine_b1: Option<B::Kernel>,
+    mlx_marlin_up_relu2_csr_32x64: Option<B::Kernel>,
+    mlx_marlin_down_csr_32x64_atomic: Option<B::Kernel>,
     mlx_up_relu2_8b: B::Kernel,
     mlx_down_combine_8b: B::Kernel,
     mlx_down_shared_add_4b: Option<B::Kernel>,
@@ -239,8 +247,10 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
             bf16_down_combine: lib.kernel("bf16_moe_down_combine_f32")?,
             bf16_up_relu2_grouped: lib.kernel("bf16_moe_up_relu2_grouped_bf16").ok(),
             bf16_down_grouped: lib.kernel("bf16_moe_down_grouped_f32").ok(),
+            bf16_down_grouped_atomic: lib.kernel("bf16_moe_down_grouped_atomic_f32").ok(),
             bf16_up_relu2_grouped_nax: lib.kernel("bf16_moe_up_relu2_grouped_nax_bf16").ok(),
             bf16_down_grouped_nax: lib.kernel("bf16_moe_down_grouped_nax_f32").ok(),
+            bf16_down_grouped_nax_atomic: lib.kernel("bf16_moe_down_grouped_nax_atomic_f32").ok(),
             nvfp4_up_relu2: lib.kernel("nvfp4_moe_up_relu2_bf16")?,
             nvfp4_up_relu2_nr2: lib.kernel("nvfp4_moe_up_relu2_nr2_bf16").ok(),
             nvfp4_up_relu2_grouped: lib.kernel("nvfp4_moe_up_relu2_grouped_bf16")?,
@@ -319,8 +329,20 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
             mlx_down_combine_4b: lib.kernel("mlx_moe_down_combine_4b_f32")?,
             mlx_up_relu2_grouped_4b: lib.kernel("mlx_moe_up_relu2_grouped_4b_bf16")?,
             mlx_down_grouped_4b: lib.kernel("mlx_moe_down_grouped_4b_f32")?,
+            mlx_down_grouped_atomic_4b: lib.kernel("mlx_moe_down_grouped_atomic_4b_f32").ok(),
             mlx_up_relu2_grouped_nax_4b: lib.kernel("mlx_moe_up_relu2_grouped_nax_4b_bf16").ok(),
             mlx_down_grouped_nax_4b: lib.kernel("mlx_moe_down_grouped_nax_4b_f32").ok(),
+            mlx_down_grouped_nax_atomic_4b: lib
+                .kernel("mlx_moe_down_grouped_nax_atomic_4b_f32")
+                .ok(),
+            mlx_marlin_up_relu2_b1: lib.kernel("mlx_moe_marlin_up_relu2_b1_bf16").ok(),
+            mlx_marlin_down_combine_b1: lib.kernel("mlx_moe_marlin_down_combine_b1_f32").ok(),
+            mlx_marlin_up_relu2_csr_32x64: lib
+                .kernel("mlx_moe_marlin_up_relu2_csr_32x64_bf16")
+                .ok(),
+            mlx_marlin_down_csr_32x64_atomic: lib
+                .kernel("mlx_moe_marlin_down_csr_32x64_atomic_f32")
+                .ok(),
             mlx_up_relu2_8b: lib.kernel("mlx_moe_up_relu2_8b_bf16")?,
             mlx_down_combine_8b: lib.kernel("mlx_moe_down_combine_8b_f32")?,
             mlx_down_shared_add_4b: lib.kernel("mlx_moe_down_shared_add_4b_bf16").ok(),
@@ -860,6 +882,10 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
             let tiles_v = tiles_buf.subslice(0, tiles_bytes)?;
             let sorted_v = tiles_buf.subslice(tiles_bytes, sorted_bytes)?;
 
+            let use_atomic_down = self.moe_zero_f32.is_some()
+                && self.bf16_down_grouped_atomic.is_some()
+                && (!use_nax || self.bf16_down_grouped_nax_atomic.is_some());
+
             enc.set_kernel(&self.mlx_build_tiles)?;
             enc.set_buffer(0, B::reborrow(topk_idx_u32))?;
             enc.set_buffer(1, B::reborrow(tiles_v))?;
@@ -867,6 +893,17 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
             enc.set_buffer(3, B::reborrow(tile_count_buf))?;
             enc.set_bytes(4, &p_grouped)?;
             enc.dispatch_threadgroups((1, 1, 1), (128, 1, 1))?;
+
+            if use_atomic_down && let Some(ref k_zero) = self.moe_zero_f32 {
+                let count_u32 = u32::try_from(t * d).map_err(|_| BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: "moe_zero_f32 count overflow".to_owned(),
+                })?;
+                enc.set_kernel(k_zero)?;
+                enc.set_buffer(0, B::reborrow(out_f32))?;
+                enc.set_bytes(1, &count_u32)?;
+                enc.dispatch_threadgroups(((t * d).div_ceil(4).div_ceil(256), 1, 1), (256, 1, 1))?;
+            }
             enc.barrier()?;
 
             let simt_tile_bound = if use_nax {
@@ -901,6 +938,36 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                 enc.dispatch_threadgroups((inter.div_ceil(64), nax_tile_bound, 1), (128, 1, 1))?;
             }
             enc.barrier()?;
+
+            if use_atomic_down && let Some(ref dn_simt_a) = self.bf16_down_grouped_atomic {
+                enc.set_kernel(dn_simt_a)?;
+                enc.set_buffer(0, B::reborrow(inter_bf16))?;
+                enc.set_buffer(1, B::reborrow(w2_bf16))?;
+                enc.set_buffer(2, B::reborrow(tiles_v))?;
+                enc.set_buffer(3, B::reborrow(sorted_v))?;
+                enc.set_buffer(4, B::reborrow(tile_count_buf))?;
+                enc.set_buffer(5, B::reborrow(topk_w_f32))?;
+                enc.set_buffer(6, B::reborrow(out_f32))?;
+                enc.set_bytes(7, &p_grouped)?;
+                enc.dispatch_threadgroups((d.div_ceil(4), simt_tile_bound, 1), (128, 1, 1))?;
+
+                if let Some(ref nax_dn_a) = self.bf16_down_grouped_nax_atomic
+                    && use_nax
+                    && nax_tile_bound > 0
+                {
+                    enc.set_kernel(nax_dn_a)?;
+                    enc.set_buffer(0, inter_bf16)?;
+                    enc.set_buffer(1, w2_bf16)?;
+                    enc.set_buffer(2, tiles_v)?;
+                    enc.set_buffer(3, sorted_v)?;
+                    enc.set_buffer(4, tile_count_buf)?;
+                    enc.set_buffer(5, topk_w_f32)?;
+                    enc.set_buffer(6, out_f32)?;
+                    enc.set_bytes(7, &p_grouped)?;
+                    enc.dispatch_threadgroups((d.div_ceil(64), nax_tile_bound, 1), (128, 1, 1))?;
+                }
+                return Ok(());
+            }
 
             enc.set_kernel(dn_simt)?;
             enc.set_buffer(0, B::reborrow(inter_bf16))?;
@@ -2286,6 +2353,10 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
             let tiles_v = tiles_buf.subslice(0, tiles_bytes)?;
             let sorted_v = tiles_buf.subslice(tiles_bytes, sorted_bytes)?;
 
+            let use_atomic_down = self.moe_zero_f32.is_some()
+                && self.mlx_down_grouped_atomic_4b.is_some()
+                && (!use_nax || self.mlx_down_grouped_nax_atomic_4b.is_some());
+
             enc.set_kernel(&self.mlx_build_tiles)?;
             enc.set_buffer(0, B::reborrow(topk_idx_u32))?;
             enc.set_buffer(1, B::reborrow(tiles_v))?;
@@ -2293,6 +2364,17 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
             enc.set_buffer(3, B::reborrow(tile_count_buf))?;
             enc.set_bytes(4, &p_grouped)?;
             enc.dispatch_threadgroups((1, 1, 1), (128, 1, 1))?;
+
+            if use_atomic_down && let Some(ref k_zero) = self.moe_zero_f32 {
+                let count_u32 = u32::try_from(t * d).map_err(|_| BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: "moe_zero_f32 count overflow".to_owned(),
+                })?;
+                enc.set_kernel(k_zero)?;
+                enc.set_buffer(0, B::reborrow(out_f32))?;
+                enc.set_bytes(1, &count_u32)?;
+                enc.dispatch_threadgroups(((t * d).div_ceil(4).div_ceil(256), 1, 1), (256, 1, 1))?;
+            }
             enc.barrier()?;
 
             // Tight guaranteed Y-grid bounds:
@@ -2336,6 +2418,40 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
                 enc.dispatch_threadgroups((inter.div_ceil(64), nax_tile_bound, 1), (128, 1, 1))?;
             }
             enc.barrier()?;
+
+            if use_atomic_down && let Some(ref dn_simt_a) = self.mlx_down_grouped_atomic_4b {
+                enc.set_kernel(dn_simt_a)?;
+                enc.set_buffer(0, B::reborrow(inter_bf16))?;
+                enc.set_buffer(1, B::reborrow(w2_q))?;
+                enc.set_buffer(2, B::reborrow(s2_bf16))?;
+                enc.set_buffer(3, B::reborrow(z2_bf16))?;
+                enc.set_buffer(4, B::reborrow(tiles_v))?;
+                enc.set_buffer(5, B::reborrow(sorted_v))?;
+                enc.set_buffer(6, B::reborrow(tile_count_buf))?;
+                enc.set_buffer(7, B::reborrow(topk_w_f32))?;
+                enc.set_buffer(8, B::reborrow(out_f32))?;
+                enc.set_bytes(9, &p_grouped)?;
+                enc.dispatch_threadgroups((d.div_ceil(16), simt_tile_bound, 1), (128, 1, 1))?;
+
+                if let Some(ref nax_dn_a) = self.mlx_down_grouped_nax_atomic_4b
+                    && use_nax
+                    && nax_tile_bound > 0
+                {
+                    enc.set_kernel(nax_dn_a)?;
+                    enc.set_buffer(0, inter_bf16)?;
+                    enc.set_buffer(1, w2_q)?;
+                    enc.set_buffer(2, s2_bf16)?;
+                    enc.set_buffer(3, z2_bf16)?;
+                    enc.set_buffer(4, tiles_v)?;
+                    enc.set_buffer(5, sorted_v)?;
+                    enc.set_buffer(6, tile_count_buf)?;
+                    enc.set_buffer(7, topk_w_f32)?;
+                    enc.set_buffer(8, out_f32)?;
+                    enc.set_bytes(9, &p_grouped)?;
+                    enc.dispatch_threadgroups((d.div_ceil(64), nax_tile_bound, 1), (128, 1, 1))?;
+                }
+                return Ok(());
+            }
 
             enc.set_kernel(&self.mlx_down_grouped_4b)?;
             enc.set_buffer(0, B::reborrow(inter_bf16))?;
@@ -2634,6 +2750,212 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
         enc.set_bytes(7, &p)?;
         enc.dispatch_threadgroups((d.div_ceil(4), t, 1), (128, 1, 1))?;
         Ok(true)
+    }
+
+    /// Returns `true` when this backend has the CUDA SM80+ Marlin MLX-Affine Q4 MoE kernels.
+    #[must_use]
+    pub const fn supports_mlx_marlin_moe(&self) -> bool {
+        self.mlx_marlin_up_relu2_b1.is_some()
+            && self.mlx_marlin_down_combine_b1.is_some()
+            && self.mlx_marlin_up_relu2_csr_32x64.is_some()
+            && self.mlx_marlin_down_csr_32x64_atomic.is_some()
+    }
+
+    /// Encodes Marlin tile-repacked MLX-Affine Q4 2-matrix ReLU² MoE on CUDA SM80+:
+    /// - `T == 1` (or without grouped scratch): 512-byte coalesced Marlin B=1 GEMV + direct atomic
+    ///   Down (`mlx_moe_marlin_{up_relu2,down_combine}_b1_*`).
+    /// - `T >= 2` (with grouped scratch): single CSR 32x64x64 SM80+ Tensor Core pass (`pad0 = 32`,
+    ///   zero `sB` SMEM, zero `PartialOut`, zero `reduce_pairs`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on unsupported device, non-multiple dims, or
+    /// undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_moe_marlin_forward_f32(
+        &self,
+        enc: &mut B::Batch,
+        x_bf16: B::View<'_>,
+        w1m: B::View<'_>,
+        sb1m: B::View<'_>,
+        w2m: B::View<'_>,
+        sb2m: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        inter_bf16: B::View<'_>,
+        out_f32: B::View<'_>,
+        grouped_scratch: Option<(B::View<'_>, B::View<'_>, B::View<'_>)>,
+        p: Relu2MoeParams,
+    ) -> Result<()> {
+        const K: &str = "SharedRelu2MoeOps::mlx_moe_marlin_forward_f32";
+        validate_moe_basic(K, &p)?;
+        let t = p.num_tokens as usize;
+        let k = p.top_k as usize;
+        let d = p.hidden_dim as usize;
+        let inter = p.inter_dim as usize;
+        let e = p.num_experts as usize;
+        let pairs = t * k;
+        if !d.is_multiple_of(64) || !inter.is_multiple_of(64) {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!(
+                    "Marlin MLX4 MoE requires hidden_dim % 64 == 0 and inter_dim % 64 == 0, got \
+                     ({d}, {inter})"
+                ),
+            });
+        }
+        check_len(K, "x", x_bf16.len_bytes(), checked_bytes(K, &[t, d], 2)?)?;
+        check_len(
+            K,
+            "w1m",
+            w1m.len_bytes(),
+            checked_bytes(K, &[e, inter / 16, d / 64, 32 * 16], 1)?,
+        )?;
+        check_len(
+            K,
+            "sb1m",
+            sb1m.len_bytes(),
+            checked_bytes(K, &[e, inter / 16, d / 64, 8 * 16], 1)?,
+        )?;
+        check_len(
+            K,
+            "w2m",
+            w2m.len_bytes(),
+            checked_bytes(K, &[e, d / 16, inter / 64, 32 * 16], 1)?,
+        )?;
+        check_len(
+            K,
+            "sb2m",
+            sb2m.len_bytes(),
+            checked_bytes(K, &[e, d / 16, inter / 64, 8 * 16], 1)?,
+        )?;
+        check_len(
+            K,
+            "topk_idx",
+            topk_idx_u32.len_bytes(),
+            checked_bytes(K, &[pairs], 4)?,
+        )?;
+        check_len(
+            K,
+            "topk_w",
+            topk_w_f32.len_bytes(),
+            checked_bytes(K, &[pairs], 4)?,
+        )?;
+        check_len(
+            K,
+            "inter",
+            inter_bf16.len_bytes(),
+            checked_bytes(K, &[pairs, inter], 2)?,
+        )?;
+        check_len(K, "out", out_f32.len_bytes(), checked_bytes(K, &[t, d], 4)?)?;
+
+        let Some(ref k_zero) = self.moe_zero_f32 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "moe_zero_f32 CUDA kernel unavailable".to_owned(),
+            });
+        };
+        let count_u32 = u32::try_from(t * d).map_err(|_| BackendError::InvalidArgs {
+            kernel: K,
+            reason: "moe_zero_f32 count overflow".to_owned(),
+        })?;
+
+        if t >= 2
+            && e <= NVFP_MOE_GROUPED_MAX_EXPERTS
+            && let Some((tiles_buf, tile_count_buf, _partial_out_f32)) = grouped_scratch
+            && let (Some(k_up), Some(k_dn)) = (
+                self.mlx_marlin_up_relu2_csr_32x64.as_ref(),
+                self.mlx_marlin_down_csr_32x64_atomic.as_ref(),
+            )
+        {
+            check_len(
+                K,
+                "tiles",
+                tiles_buf.len_bytes(),
+                checked_bytes(K, &[pairs], NVFP_MOE_TILE_BYTES)?,
+            )?;
+            check_len(K, "tile_count", tile_count_buf.len_bytes(), 12)?;
+            let mut p_grouped = p;
+            // Mode 32: simt_max = 0, tc_tile = 32 (all active experts in 1 TC dispatch).
+            p_grouped.pad0 = 32;
+            let tiles_bytes = pairs * 16;
+            let sorted_bytes = pairs * 4;
+            let tiles_v = tiles_buf.subslice(0, tiles_bytes)?;
+            let sorted_v = tiles_buf.subslice(tiles_bytes, sorted_bytes)?;
+            let nax_tile_bound = pairs.min(pairs / 32 + e).max(1);
+
+            enc.set_kernel(&self.mlx_build_tiles)?;
+            enc.set_buffer(0, B::reborrow(topk_idx_u32))?;
+            enc.set_buffer(1, B::reborrow(tiles_v))?;
+            enc.set_buffer(2, B::reborrow(sorted_v))?;
+            enc.set_buffer(3, B::reborrow(tile_count_buf))?;
+            enc.set_bytes(4, &p_grouped)?;
+            enc.dispatch_threadgroups((1, 1, 1), (128, 1, 1))?;
+
+            enc.set_kernel(k_zero)?;
+            enc.set_buffer(0, B::reborrow(out_f32))?;
+            enc.set_bytes(1, &count_u32)?;
+            enc.dispatch_threadgroups(((t * d).div_ceil(4).div_ceil(256), 1, 1), (256, 1, 1))?;
+            enc.barrier()?;
+
+            enc.set_kernel(k_up)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w1m)?;
+            enc.set_buffer(2, sb1m)?;
+            enc.set_buffer(3, B::reborrow(tiles_v))?;
+            enc.set_buffer(4, B::reborrow(sorted_v))?;
+            enc.set_buffer(5, B::reborrow(tile_count_buf))?;
+            enc.set_buffer(6, B::reborrow(inter_bf16))?;
+            enc.set_bytes(7, &p_grouped)?;
+            enc.dispatch_threadgroups((inter.div_ceil(64), nax_tile_bound, 1), (128, 1, 1))?;
+            enc.barrier()?;
+
+            enc.set_kernel(k_dn)?;
+            enc.set_buffer(0, inter_bf16)?;
+            enc.set_buffer(1, w2m)?;
+            enc.set_buffer(2, sb2m)?;
+            enc.set_buffer(3, tiles_v)?;
+            enc.set_buffer(4, sorted_v)?;
+            enc.set_buffer(5, tile_count_buf)?;
+            enc.set_buffer(6, topk_w_f32)?;
+            enc.set_buffer(7, out_f32)?;
+            enc.set_bytes(8, &p_grouped)?;
+            return enc.dispatch_threadgroups((d.div_ceil(64), nax_tile_bound, 1), (128, 1, 1));
+        }
+
+        let (Some(k_up), Some(k_dn)) = (
+            self.mlx_marlin_up_relu2_b1.as_ref(),
+            self.mlx_marlin_down_combine_b1.as_ref(),
+        ) else {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "Marlin MLX4 MoE CUDA kernels unavailable on this device".to_owned(),
+            });
+        };
+        enc.set_kernel(k_up)?;
+        enc.set_buffer(0, x_bf16)?;
+        enc.set_buffer(1, w1m)?;
+        enc.set_buffer(2, sb1m)?;
+        enc.set_buffer(3, B::reborrow(topk_idx_u32))?;
+        enc.set_buffer(4, B::reborrow(inter_bf16))?;
+        enc.set_bytes(5, &p)?;
+        enc.dispatch_threadgroups((inter / 16, pairs, 1), (128, 1, 1))?;
+
+        enc.set_kernel(k_zero)?;
+        enc.set_buffer(0, B::reborrow(out_f32))?;
+        enc.set_bytes(1, &count_u32)?;
+        enc.dispatch_threadgroups(((t * d).div_ceil(4).div_ceil(256), 1, 1), (256, 1, 1))?;
+        enc.barrier()?;
+
+        enc.set_kernel(k_dn)?;
+        enc.set_buffer(0, inter_bf16)?;
+        enc.set_buffer(1, w2m)?;
+        enc.set_buffer(2, sb2m)?;
+        enc.set_buffer(3, topk_idx_u32)?;
+        enc.set_buffer(4, topk_w_f32)?;
+        enc.set_buffer(5, out_f32)?;
+        enc.set_bytes(6, &p)?;
+        enc.dispatch_threadgroups((d / 16, pairs, 1), (128, 1, 1))
     }
 }
 

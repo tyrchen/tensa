@@ -20,7 +20,9 @@ use std::{
 };
 
 use half::bf16;
-use tensa_core::{Backend, CommandList, DeviceBuffer, DeviceView, Placement, SafetensorsRepo};
+use tensa_core::{
+    Backend, CommandList, DeviceBuffer, DeviceView, PendingWork, Placement, SafetensorsRepo,
+};
 use tensa_ops::LM_HEAD_ARGMAX_MAX_TGS;
 use tokenizers::Tokenizer;
 
@@ -980,6 +982,95 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
             false,
         )?;
         Ok(batch.commit_async())
+    }
+
+    /// Launches an asynchronous single-token decode step at position `pos` for an explicit host
+    /// `token_id`, writing the next sampled token ID into `token_id_slots[out_slot]`.
+    ///
+    /// Designed for continuous-batching actors executing overlapped solo (`B == 1`) decode where
+    /// the prior step may have come from either a solo or batched round. Caller must ensure
+    /// `ensure_decode_capacity(kv, pos + 1)` succeeded beforehand and must call
+    /// [`Self::finish_decode_async_slot`] before mutating or reusing `kv`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Gemma4Error`] on invalid slot index, capacity overflow, or GPU encoding error.
+    pub fn decode_step_async_from_id(
+        &self,
+        kv: &KvCache<B>,
+        pos: usize,
+        token_id: u32,
+        out_slot: usize,
+        sampling: SamplingParams,
+    ) -> Result<<B::Batch as CommandList>::Pending> {
+        if out_slot >= 2 {
+            return Err(Gemma4Error::InvalidRequest(
+                "decode slot index must be 0 or 1".to_owned(),
+            ));
+        }
+        let dev = self.dev.as_ref();
+        let tc = &self.config.text;
+        let next_len = pos
+            .checked_add(1)
+            .ok_or_else(|| Gemma4Error::InvalidRequest("sequence length overflow".to_owned()))?;
+        if next_len > kv.full_capacity() {
+            return Err(Gemma4Error::InvalidRequest(
+                "KV cache capacity insufficient for async decode step".to_owned(),
+            ));
+        }
+
+        let mut sc = self
+            .scratch
+            .lock()
+            .map_err(|_| Gemma4Error::Config("backbone scratch lock poisoned".to_owned()))?;
+        if next_len > sc.rope.capacity {
+            return Err(Gemma4Error::InvalidRequest(
+                "RoPE cache capacity insufficient for async decode step".to_owned(),
+            ));
+        }
+        if sampling.temperature > 0.0 {
+            sc.readout.ensure_sampling_buffers(dev, tc.vocab_size)?;
+        }
+
+        let BackboneScratch {
+            rope,
+            chunk: ts,
+            readout,
+            ..
+        } = &mut *sc;
+
+        dev.write_device_slice(&mut readout.decode_id_buf, &[token_id])?;
+
+        let mut batch = dev.begin_concurrent_batch(true)?;
+        self.encode_single_decode_step(
+            &mut batch,
+            rope,
+            ts,
+            readout,
+            kv,
+            readout.decode_id_buf.view(),
+            readout.token_id_slots[out_slot].view(),
+            pos,
+            sampling,
+            false,
+        )?;
+        Ok(batch.commit_async())
+    }
+
+    /// Awaits an in-flight asynchronous decode step returned by
+    /// [`Self::decode_step_async_from_id`] or [`Self::decode_step_async_from_slot`] and reads
+    /// back the sampled token ID from `token_id_slots[slot]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU execution or host-readback errors.
+    pub fn finish_decode_async_slot(
+        &self,
+        pending: <B::Batch as CommandList>::Pending,
+        slot: usize,
+    ) -> Result<u32> {
+        pending.wait()?;
+        self.read_sampled_slot(slot)
     }
 
     /// Reads the sampled token ID from `token_id_slots[slot]` after the corresponding pending

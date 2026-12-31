@@ -939,19 +939,27 @@ impl StepGraphPool {
                 "cuStreamEndCapture returned null CUgraph".to_owned(),
             ));
         }
-        // SAFETY: `graph` is a valid captured CUDA graph.
+        // SAFETY: `graph` is a valid captured CUDA graph. Pass
+        // `CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH` (`1`) so any stream-ordered
+        // `cuMemAllocAsync` node captured inside a whole-step graph (e.g. `StepRunner` / PocketPy
+        // intermediates) is automatically freed before every subsequent `cuGraphLaunch` instead of
+        // failing with `CUDA_ERROR_INVALID_VALUE` on the first replay (`clade:RES-312`).
         #[allow(unsafe_code)]
-        let exec =
-            match unsafe { result::graph::instantiate(graph, sys::CUgraphInstantiate_flags(0)) } {
-                Ok(e) => e,
-                Err(err) => {
-                    #[allow(unsafe_code)]
-                    unsafe {
-                        let _ = result::graph::destroy(graph);
-                    }
-                    return Err(driver("cuGraphInstantiate")(err));
+        let exec = match unsafe {
+            result::graph::instantiate(
+                graph,
+                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+            )
+        } {
+            Ok(e) => e,
+            Err(err) => {
+                #[allow(unsafe_code)]
+                unsafe {
+                    let _ = result::graph::destroy(graph);
                 }
-            };
+                return Err(driver("cuGraphInstantiate")(err));
+            }
+        };
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.entries.insert(

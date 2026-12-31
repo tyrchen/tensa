@@ -28,7 +28,7 @@ pub mod cosyvoice3;
 #[cfg(feature = "decide")]
 #[doc(hidden)]
 pub mod decide;
-#[cfg(any(feature = "nemotron", test))]
+#[cfg(any(feature = "nemotron", feature = "gemma4", test))]
 pub(crate) mod decode_overlap;
 pub mod detectors;
 #[cfg(feature = "embed")]

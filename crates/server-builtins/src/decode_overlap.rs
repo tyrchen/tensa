@@ -161,4 +161,111 @@ mod tests {
         );
         assert_eq!(out, OverlapStepOutcome::Failed("cuda_launch_failed"));
     }
+
+    #[test]
+    fn overlap_step_mid_stream_cancel_and_error_drain_leaves_zero_ghost_state_for_followup() {
+        struct PooledKvSim {
+            gpu_inflight: bool,
+            dirty_on_pool_return: bool,
+            committed_tokens: Vec<u32>,
+            speculative_gpu_slot_val: Option<u32>,
+        }
+
+        impl PooledKvSim {
+            fn acquire_from_pool(&mut self) {
+                assert!(
+                    !self.gpu_inflight,
+                    "cannot recycle KV slot while GPU work is still in flight"
+                );
+                if self.dirty_on_pool_return {
+                    self.committed_tokens.clear();
+                    self.speculative_gpu_slot_val = None;
+                    self.dirty_on_pool_return = false;
+                }
+            }
+        }
+
+        let mut kv = PooledKvSim {
+            gpu_inflight: false,
+            dirty_on_pool_return: false,
+            committed_tokens: Vec::new(),
+            speculative_gpu_slot_val: None,
+        };
+
+        // Request 1: normal step followed by mid-stream client cancellation on step 2.
+        kv.acquire_from_pool();
+        let step1 = run_solo_overlap_step(
+            &mut kv,
+            |c| {
+                c.gpu_inflight = true;
+                c.speculative_gpu_slot_val = Some(101);
+                Ok::<u32, &'static str>(1)
+            },
+            |_| OverlapHostDecision::<&'static str, &'static str>::Continue,
+            |c, _| {
+                c.gpu_inflight = false;
+                Ok(202u32)
+            },
+        );
+        assert_eq!(step1, OverlapStepOutcome::NextToken(202));
+        kv.committed_tokens.push(101);
+
+        let step2_cancel = run_solo_overlap_step(
+            &mut kv,
+            |c| {
+                c.gpu_inflight = true;
+                c.speculative_gpu_slot_val = Some(202);
+                Ok::<u32, &'static str>(2)
+            },
+            |_| OverlapHostDecision::Finish("cancelled"),
+            |c, _| {
+                c.gpu_inflight = false;
+                Ok(303u32)
+            },
+        );
+        assert_eq!(step2_cancel, OverlapStepOutcome::Finished("cancelled"));
+        assert!(!kv.gpu_inflight, "cancelled step must drain GPU handle");
+        kv.dirty_on_pool_return = true;
+
+        // Request 2: host error on step 1 still drains GPU and marks slot dirty.
+        kv.acquire_from_pool();
+        assert!(
+            kv.committed_tokens.is_empty() && kv.speculative_gpu_slot_val.is_none(),
+            "follow-up after cancel must see zero ghost state"
+        );
+        let req2_err = run_solo_overlap_step(
+            &mut kv,
+            |c| {
+                c.gpu_inflight = true;
+                c.speculative_gpu_slot_val = Some(404);
+                Ok::<u32, &'static str>(3)
+            },
+            |_| OverlapHostDecision::<&'static str, &'static str>::Fail("utf8_err"),
+            |c, _| {
+                c.gpu_inflight = false;
+                Ok(505u32)
+            },
+        );
+        assert_eq!(req2_err, OverlapStepOutcome::Failed("utf8_err"));
+        assert!(!kv.gpu_inflight, "host error must drain GPU handle");
+        kv.dirty_on_pool_return = true;
+
+        // Request 3: clean follow-up succeeds with zero ghost tokens from req 1 or req 2.
+        kv.acquire_from_pool();
+        assert!(kv.committed_tokens.is_empty());
+        let req3 = run_solo_overlap_step(
+            &mut kv,
+            |c| {
+                c.gpu_inflight = true;
+                Ok::<u32, &'static str>(4)
+            },
+            |_| OverlapHostDecision::<&'static str, &'static str>::Continue,
+            |c, _| {
+                c.gpu_inflight = false;
+                Ok(777u32)
+            },
+        );
+        assert_eq!(req3, OverlapStepOutcome::NextToken(777));
+        assert!(!kv.gpu_inflight);
+    }
 }

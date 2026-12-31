@@ -251,6 +251,12 @@ impl<B: Backend> CausalLoraTrainer<B> {
         lora_b + self.scratch.memory_bytes() + self.cce_scratch.memory_bytes()
     }
 
+    /// GPU memory occupied by the Apple CCE workspace in bytes.
+    #[must_use]
+    pub fn cce_memory_bytes(&self) -> usize {
+        self.cce_scratch.memory_bytes()
+    }
+
     /// Completed optimizer steps.
     #[must_use]
     pub const fn step(&self) -> u64 {

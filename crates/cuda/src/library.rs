@@ -54,18 +54,8 @@ fn ptx_cache_dir() -> Option<PathBuf> {
     .clone()
 }
 
-#[allow(clippy::disallowed_methods)] // Synchronous GPU module compile path (not an async runtime).
-fn compile_cached(name: &str, source: &str, major: i32, minor: i32) -> Result<Ptx> {
-    let cache_path = ptx_cache_dir().map(|d| d.join(ptx_cache_key(name, source, major, minor)));
-    if let Some(ref path) = cache_path
-        && let Ok(cached_ptx) = std::fs::read_to_string(path)
-        && !cached_ptx.is_empty()
-    {
-        tracing::debug!(library = name, path = %path.display(), "loaded cached CUDA PTX");
-        return Ok(Ptx::from_src(cached_ptx));
-    }
-
-    let arch_options = if (major, minor) == (9, 0) {
+fn compile_nvrtc_options(major: i32, minor: i32) -> Vec<String> {
+    if (major, minor) == (9, 0) {
         vec![
             "--gpu-architecture=compute_90a".to_owned(),
             "-DTENSA_CUDA_SM90A=1".to_owned(),
@@ -82,15 +72,24 @@ fn compile_cached(name: &str, source: &str, major: i32, minor: i32) -> Result<Pt
             format!("--gpu-architecture=compute_{major}{minor}"),
             "--std=c++17".to_owned(),
         ]
-    };
+    }
+}
+
+fn compile_uncached(
+    name: &str,
+    source: &str,
+    major: i32,
+    minor: i32,
+    allow_sm120_fallback: bool,
+) -> Result<Ptx> {
     let opts = CompileOptions {
-        options: arch_options,
+        options: compile_nvrtc_options(major, minor),
         name: Some(name.to_owned()),
         ..CompileOptions::default()
     };
-    let ptx = match compile_ptx_with_opts(source, opts) {
-        Ok(ptx) => ptx,
-        Err(first_err) if (major, minor) == (12, 0) => {
+    match compile_ptx_with_opts(source, opts) {
+        Ok(ptx) => Ok(ptx),
+        Err(first_err) if allow_sm120_fallback && (major, minor) == (12, 0) => {
             // Older NVRTC toolkits may reject `compute_120a`; gracefully fall back to
             // `compute_120`.
             tracing::warn!(
@@ -109,15 +108,27 @@ fn compile_cached(name: &str, source: &str, major: i32, minor: i32) -> Result<Pt
             compile_ptx_with_opts(source, fallback_opts).map_err(|err| BackendError::Pipeline {
                 name: name.to_owned(),
                 reason: format!("NVRTC compilation failed: {err}"),
-            })?
+            })
         }
-        Err(err) => {
-            return Err(BackendError::Pipeline {
-                name: name.to_owned(),
-                reason: format!("NVRTC compilation failed: {err}"),
-            });
-        }
-    };
+        Err(err) => Err(BackendError::Pipeline {
+            name: name.to_owned(),
+            reason: format!("NVRTC compilation failed: {err}"),
+        }),
+    }
+}
+
+#[allow(clippy::disallowed_methods)] // Synchronous GPU module compile path (not an async runtime).
+fn compile_cached(name: &str, source: &str, major: i32, minor: i32) -> Result<Ptx> {
+    let cache_path = ptx_cache_dir().map(|d| d.join(ptx_cache_key(name, source, major, minor)));
+    if let Some(ref path) = cache_path
+        && let Ok(cached_ptx) = std::fs::read_to_string(path)
+        && !cached_ptx.is_empty()
+    {
+        tracing::debug!(library = name, path = %path.display(), "loaded cached CUDA PTX");
+        return Ok(Ptx::from_src(cached_ptx));
+    }
+
+    let ptx = compile_uncached(name, source, major, minor, true)?;
 
     if let Some(ref path) = cache_path
         && let Some(ptx_bytes) = ptx.as_bytes()
@@ -131,6 +142,59 @@ fn compile_cached(name: &str, source: &str, major: i32, minor: i32) -> Result<Pt
         }
     }
     Ok(ptx)
+}
+
+/// Returns the dynamically loaded NVRTC `(major, minor)` version if `libnvrtc` is present on this
+/// host, or `None` when NVRTC is unavailable (e.g. macOS or Linux without CUDA Toolkit).
+///
+/// Requires zero physical NVIDIA GPUs and does not initialize the CUDA driver.
+#[must_use]
+#[allow(unsafe_code)]
+pub fn nvrtc_version() -> Option<(i32, i32)> {
+    // SAFETY: `is_culib_present` probes `libnvrtc` via `dlopen` without panicking; only when
+    // present do we invoke `nvrtcVersion` with valid stack pointers.
+    unsafe {
+        if !cudarc::nvrtc::sys::is_culib_present() {
+            return None;
+        }
+        let mut major: i32 = 0;
+        let mut minor: i32 = 0;
+        if cudarc::nvrtc::sys::nvrtcVersion(&raw mut major, &raw mut minor)
+            == cudarc::nvrtc::sys::nvrtcResult::NVRTC_SUCCESS
+        {
+            Some((major, minor))
+        } else {
+            None
+        }
+    }
+}
+
+/// Compiles `bundle` to PTX via NVRTC for compute capability `(major, minor)` without requiring a
+/// GPU or reading/writing the on-disk PTX cache.
+///
+/// Uses the exact same NVRTC compiler flags as runtime module loading (`--std=c++17`,
+/// `compute_90a` + `-DTENSA_CUDA_SM90A=1`, `compute_120a` + `-DTENSA_CUDA_SM120A=1`), without
+/// masking `compute_120a` compilation errors behind a fallback. Returns the compiled PTX byte
+/// count on success.
+///
+/// # Errors
+///
+/// Returns [`BackendError::Pipeline`] containing the NVRTC compiler log on compilation failure.
+pub fn compile_bundle_offline(bundle: &CudaSourceBundle, major: i32, minor: i32) -> Result<usize> {
+    compile_source_offline(bundle.name, &bundle.translation_unit(), major, minor)
+}
+
+/// Compiles a standalone CUDA C++ translation unit string to PTX via NVRTC for compute capability
+/// `(major, minor)` without requiring a GPU or touching the on-disk PTX cache.
+///
+/// Returns the compiled PTX byte count on success.
+///
+/// # Errors
+///
+/// Returns [`BackendError::Pipeline`] containing the NVRTC compiler log on compilation failure.
+pub fn compile_source_offline(name: &str, source: &str, major: i32, minor: i32) -> Result<usize> {
+    let ptx = compile_uncached(name, source, major, minor, false)?;
+    Ok(ptx.as_bytes().map_or(0, <[u8]>::len))
 }
 
 /// Compiles every kernel in `bundle` to PTX for compute capability `major.minor`.
