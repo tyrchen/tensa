@@ -7936,7 +7936,7 @@ dependencies = [
 
 [[package]]
 name = "tensa"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "tempfile",
  "tensa-autograd",
@@ -8120,7 +8120,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-core"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "blake3",
  "half",
@@ -8189,7 +8189,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-data"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -8213,7 +8213,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-dist"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "libloading",
  "serde",
@@ -8304,7 +8304,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-flux-schnell"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "half",
  "image",
@@ -8413,7 +8413,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-guidance"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "blake3",
  "jsonschema",
@@ -8426,7 +8426,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-hub"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "axum",
  "futures-util",
@@ -8445,7 +8445,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-import"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -8651,7 +8651,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-movieroll"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "blake3",
  "faer",
@@ -8696,7 +8696,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-nn"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "anyhow",
  "tempfile",
@@ -8743,7 +8743,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-pocketpy-sys"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "cc",
  "thiserror 2.0.21",
@@ -8767,7 +8767,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-qwen3-asr"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "half",
  "safetensors",
@@ -8834,7 +8834,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-runtime"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -9059,7 +9059,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-vision-train"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -9106,7 +9106,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-voxcpm-au-timepitch"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "objc2-audio-toolbox",
  "objc2-core-audio-types",

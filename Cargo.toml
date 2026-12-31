@@ -187,7 +187,7 @@ tensa-ltx = { version = "0.20", path = "models/ltx/crates/engine" }
 tensa-wan = { version = "0.20", path = "models/wan/crates/engine" }
 
 # movieroll streaming long-form video model crate (clade:RFC-170, clade:DES-578, clade:PLAN-143)
-tensa-movieroll = { version = "0.20", path = "models/movieroll/crates/engine" }
+tensa-movieroll = { version = "0.21", path = "models/movieroll/crates/engine" }
 
 # unlimited-svg model crate
 tensa-unlimited-svg = { version = "0.20", path = "models/unlimited-svg/crates/engine" }
