@@ -18,8 +18,11 @@
 //!   of [`tensa_hub`] and [`tensa_core::CheckpointRoot`].
 //! - [`runtime`]: shared backend-generic GPU runtime context, tier, residency, scratch-arena, and
 //!   `BackendError` classification helpers.
+//! - [`diffusion`]: Flow-Matching Euler scheduler (dynamic resolution shifting, CFG + rescale, I2I
+//!   noise injection), [`DiTConfig`], [`InProcessConditioner`], and 2D/3D rotary grid builders.
 #![forbid(unsafe_code)]
 
+pub mod diffusion;
 pub mod error;
 pub mod hub;
 pub mod hybrid_decoder;
@@ -30,6 +33,12 @@ pub mod state_cache;
 pub mod transformer;
 pub mod weight_loader;
 
+pub use diffusion::{
+    ConditioningEmbeddings, DiTConfig, DiffusionGuidanceConfig, FlowMatchConfig,
+    FlowMatchEulerScheduler, InProcessConditioner, add_noise, apply_cfg, apply_exp_time_shift,
+    apply_time_shift, build_2d_patch_positions, build_3d_video_positions, compute_flux_time_shift,
+    try_build_2d_patch_positions, try_build_3d_video_positions,
+};
 pub use error::{ModelKitError, Result};
 pub use hub::{
     discover_gguf_shards, ensure_exact_files_model, ensure_sharded_model,

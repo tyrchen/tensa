@@ -20,6 +20,8 @@ pub mod awq_gptq;
 #[cfg(feature = "cpu")]
 pub mod cpu;
 #[cfg(feature = "cpu")]
+mod cpu_diffusion;
+#[cfg(feature = "cpu")]
 mod cpu_distill;
 #[cfg(feature = "cpu")]
 mod cpu_fp8_train;
@@ -50,6 +52,7 @@ pub mod cuda;
 pub mod delta_attn;
 pub mod dense_bf16_ops;
 pub mod devpos;
+pub mod diffusion_ops;
 pub mod distill;
 pub mod fa4;
 pub mod fp8_train;
@@ -131,6 +134,10 @@ pub use delta_attn::{
 pub use dense_bf16_ops::SharedDenseBf16Ops;
 pub use devpos::{
     DecodeStepGraph, DecodeStepGraphStats, DevicePosTable, PendingDecodeStep, decode_graph_key,
+};
+pub use diffusion_ops::{
+    AdaLnModulateParams, GatedResidualAddParams, RopeNdParams, SharedDiffusionOps,
+    TimestepSinusoidalParams,
 };
 pub use distill::{
     ChunkedKlParams, DISTILL_IGNORE_ID, DISTILL_MAX_TOP_K, DistillKlTileParams, DistillScratch,

@@ -31,6 +31,7 @@ fn main() {
         include_files.push("delta_attn.metal".to_owned());
         include_files.push("rope_shift.metal".to_owned());
         include_files.push("moe_swiglu.metal".to_owned());
+        include_files.push("diffusion_ops.metal".to_owned());
     }
     if infer_f32 {
         include_files.push("dense_f32.metal".to_owned());
