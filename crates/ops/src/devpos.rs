@@ -237,6 +237,7 @@ pub struct DecodeStepGraph<B: Backend> {
     dev: Arc<B>,
     state: GraphState,
     stats: DecodeStepGraphStats,
+    enabled: bool,
 }
 
 impl<B: Backend> fmt::Debug for DecodeStepGraph<B> {
@@ -244,6 +245,7 @@ impl<B: Backend> fmt::Debug for DecodeStepGraph<B> {
         f.debug_struct("DecodeStepGraph")
             .field("state", &self.state)
             .field("stats", &self.stats)
+            .field("enabled", &self.enabled)
             .finish_non_exhaustive()
     }
 }
@@ -267,7 +269,23 @@ impl<B: Backend> DecodeStepGraph<B> {
                 eager_runs: 0,
                 capture_fallbacks: 0,
             },
+            enabled: true,
         }
+    }
+
+    /// Enables or disables whole-step graph capture/replay (disabling invalidates any currently
+    /// captured graph and forces direct eager execution).
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if !enabled {
+            self.invalidate();
+        }
+        self.enabled = enabled;
+    }
+
+    /// Returns `true` when whole-step graph capture/replay is enabled.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
     }
 
     /// Destroys any currently captured graph handle and resets the cache to `Idle`.
@@ -306,7 +324,7 @@ impl<B: Backend> DecodeStepGraph<B> {
         F: FnMut() -> std::result::Result<(), E>,
         E: From<BackendError>,
     {
-        if !self.dev.supports_whole_step_graph() {
+        if !self.enabled || !self.dev.supports_whole_step_graph() {
             self.stats.eager_runs += 1;
             return run_eager();
         }
@@ -388,7 +406,7 @@ impl<B: Backend> DecodeStepGraph<B> {
         F: FnMut() -> std::result::Result<P, E>,
         E: From<BackendError>,
     {
-        if !self.dev.supports_whole_step_graph() {
+        if !self.enabled || !self.dev.supports_whole_step_graph() {
             self.stats.eager_runs += 1;
             return Ok(PendingDecodeStep::Eager(Some(submit_eager()?)));
         }

@@ -777,6 +777,11 @@ impl CohereAsrModel {
         self.decode_graph.stats()
     }
 
+    /// Enables or disables zero-update CUDA decode graph capture/replay.
+    pub fn set_decode_graph_enabled(&mut self, enabled: bool) {
+        self.decode_graph.set_enabled(enabled);
+    }
+
     /// Model configuration.
     #[must_use]
     pub const fn config(&self) -> &ModelConfig {

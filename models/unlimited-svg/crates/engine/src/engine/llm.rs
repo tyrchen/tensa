@@ -293,9 +293,90 @@ impl DecodeScratch {
     pub fn invalidate_decode_graph(&mut self) {
         self.decode_graph.invalidate();
     }
+
+    /// Enables or disables zero-update CUDA decode graph capture/replay.
+    pub fn set_decode_graph_enabled(&mut self, enabled: bool) {
+        self.decode_graph.set_enabled(enabled);
+    }
 }
 
 impl DeepseekDecoder {
+    /// Constructs a compact 2-layer synthetic decoder (Layer 0 Dense + Layer 1 64-expert MoE)
+    /// directly on GPU with deterministic BF16 weights for real-GPU CUDA Graph E2E verification.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU allocation or weight-upload errors.
+    #[doc(hidden)]
+    pub fn new_synthetic_for_test(ctx: &MetalContext) -> Result<Self> {
+        let det_bf16 = |len: usize, seed: u64, scale: f32| -> Result<MetalBuffer> {
+            let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = s;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                #[allow(clippy::cast_precision_loss)]
+                let u = ((z >> 40) as f32) / ((1u32 << 24) as f32);
+                out.push(half::bf16::from_f32((u * 2.0 - 1.0) * scale));
+            }
+            Ok(ctx.buffer_from_slice(&out)?)
+        };
+        let ones_bf16 = |len: usize| -> Result<MetalBuffer> {
+            Ok(ctx.buffer_from_slice(&vec![half::bf16::ONE; len])?)
+        };
+        let det_weight =
+            |rows: usize, cols: usize, seed: u64, scale: f32| -> Result<WeightMatrix> {
+                let buf = det_bf16(rows * cols, seed, scale)?;
+                Ok(WeightMatrix::from_bf16_buffer(
+                    ctx,
+                    buf,
+                    rows,
+                    cols,
+                    Precision::Bf16,
+                )?)
+            };
+
+        let embed_tokens = det_bf16(LLM_VOCAB_SIZE * LLM_DIM, 1, 0.05)?;
+        let final_norm = ones_bf16(LLM_DIM)?;
+        let lm_head = det_weight(LLM_VOCAB_SIZE, LLM_DIM, 2, 0.03)?;
+
+        let layer0 = DecoderLayerWeights {
+            input_ln: ones_bf16(LLM_DIM)?,
+            qkv_proj: det_weight(3 * LLM_DIM, LLM_DIM, 10, 0.04)?,
+            o_proj: det_weight(LLM_DIM, LLM_DIM, 11, 0.04)?,
+            post_attn_ln: ones_bf16(LLM_DIM)?,
+            mlp: LayerMlp::Dense(Box::new(DenseMlpWeights {
+                gate_up: det_weight(2 * LLM_DENSE_INTER, LLM_DIM, 12, 0.03)?,
+                down_w: det_weight(LLM_DIM, LLM_DENSE_INTER, 13, 0.03)?,
+            })),
+        };
+        let layer1 = DecoderLayerWeights {
+            input_ln: ones_bf16(LLM_DIM)?,
+            qkv_proj: det_weight(3 * LLM_DIM, LLM_DIM, 20, 0.04)?,
+            o_proj: det_weight(LLM_DIM, LLM_DIM, 21, 0.04)?,
+            post_attn_ln: ones_bf16(LLM_DIM)?,
+            mlp: LayerMlp::Moe(Box::new(MoeMlpWeights {
+                router_w: det_bf16(LLM_NUM_EXPERTS * LLM_DIM, 22, 0.08)?,
+                experts_gate: det_weight(LLM_NUM_EXPERTS * LLM_MOE_INTER, LLM_DIM, 23, 0.03)?,
+                experts_up: det_weight(LLM_NUM_EXPERTS * LLM_MOE_INTER, LLM_DIM, 24, 0.03)?,
+                experts_down: det_weight(LLM_NUM_EXPERTS * LLM_DIM, LLM_MOE_INTER, 25, 0.03)?,
+                shared_gate_up: det_weight(2 * LLM_SHARED_INTER, LLM_DIM, 26, 0.03)?,
+                shared_down: det_weight(LLM_DIM, LLM_SHARED_INTER, 27, 0.03)?,
+            })),
+        };
+
+        Ok(Self {
+            embed_tokens,
+            layers: vec![layer0, layer1],
+            final_norm,
+            lm_head,
+            precision: Precision::Bf16,
+        })
+    }
+
     /// Loads all 12 decoder layers from `reader`, stacking the 64 routed experts per MoE layer
     /// into contiguous GPU buffers and optionally quantizing MoE + `lm_head` to `Q8` or `Q4`
     /// on GPU at load time.

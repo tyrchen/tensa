@@ -3,7 +3,7 @@
 
 use std::{
     borrow::Cow,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
@@ -12,7 +12,7 @@ use std::{
 
 use half::bf16;
 use serde::Deserialize;
-use tensa_ops::{DecodeStepGraph, decode_graph_key};
+use tensa_ops::{DecodeStepGraph, DecodeStepGraphStats, decode_graph_key};
 use tracing::{debug, info, warn};
 use typed_builder::TypedBuilder;
 
@@ -380,6 +380,8 @@ pub struct VoxCpm2Model {
     audio_vae: MetalAudioVae,
     prompt_cache: RefCell<PromptCache>,
     rng_state: RefCell<u64>,
+    decode_graph_enabled: Cell<bool>,
+    last_decode_graph_stats: Cell<DecodeStepGraphStats>,
 }
 
 impl Drop for VoxCpm2Model {
@@ -610,7 +612,22 @@ impl VoxCpm2Model {
             audio_vae,
             prompt_cache: RefCell::new(PromptCache::new(MAX_PROMPT_CACHE_ENTRIES)),
             rng_state: RefCell::new(random_seed_u64()),
+            decode_graph_enabled: Cell::new(true),
+            last_decode_graph_stats: Cell::new(DecodeStepGraphStats::default()),
         })
+    }
+
+    /// Enables or disables zero-update CUDA decode graph capture/replay across autoregressive
+    /// patch steps.
+    pub fn set_decode_graph_enabled(&self, enabled: bool) {
+        self.decode_graph_enabled.set(enabled);
+    }
+
+    /// Returns zero-update CUDA decode graph capture/replay telemetry counters from the most
+    /// recent synthesis chunk.
+    #[must_use]
+    pub fn last_decode_graph_stats(&self) -> DecodeStepGraphStats {
+        self.last_decode_graph_stats.get()
     }
 
     /// Model configuration reference.
@@ -1390,6 +1407,7 @@ impl VoxCpm2Model {
         // (DiT Euler ODE + Stop Head + LocEnc + TSLM + FSQ + Fusion + RALM + state copy);
         // automatically destroyed on Drop when this synthesis chunk returns.
         let mut patch_graph = DecodeStepGraph::new(self.ctx.shared_context());
+        patch_graph.set_enabled(self.decode_graph_enabled.get());
 
         // --- Autoregressive Patch Loop (ONE unretained CommandBatch / CUDA Graph per patch!) ---
         for step in 0..max_tokens {
@@ -1646,6 +1664,7 @@ impl VoxCpm2Model {
                 break;
             }
         }
+        self.last_decode_graph_stats.set(patch_graph.stats());
 
         if !stream_vae {
             if all_generated.is_empty() {

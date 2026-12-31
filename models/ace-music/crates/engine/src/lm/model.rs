@@ -319,6 +319,11 @@ impl LmState {
         self.decode_graph.stats()
     }
 
+    /// Enables or disables zero-update CUDA decode graph capture/replay for this session state.
+    pub fn set_decode_graph_enabled(&mut self, enabled: bool) {
+        self.decode_graph.set_enabled(enabled);
+    }
+
     /// Current cached sequence length in tokens.
     #[must_use]
     pub const fn position(&self) -> usize {
