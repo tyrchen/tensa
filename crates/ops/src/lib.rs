@@ -42,6 +42,7 @@ mod cpu_seq_block;
 mod cpu_seq_loss;
 #[cfg(feature = "cuda")]
 pub mod cuda;
+pub mod dense_bf16_ops;
 pub mod devpos;
 pub mod distill;
 pub mod fa4;
@@ -104,6 +105,7 @@ pub use cuda::{
     SharedBf16Ops, SharedCudaOps, SharedF32Ops, SharedOpsLibrary, TENSA_CUDA_PRELUDE,
     TENSA_OPS_CUDA_BUNDLE,
 };
+pub use dense_bf16_ops::SharedDenseBf16Ops;
 pub use devpos::{
     DecodeStepGraph, DecodeStepGraphStats, DevicePosTable, PendingDecodeStep, decode_graph_key,
 };

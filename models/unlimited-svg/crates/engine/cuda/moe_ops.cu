@@ -13,42 +13,6 @@ struct MoeParams {
     uint G;
 };
 
-TENSA_KERNEL swiglu_bf16(
-    TENSA_GRID_PARAM,
-    const bf16_t* gate,
-    const bf16_t* up,
-    bf16_t* out,
-    uint n
-) {
-    const uint gid = thread_position_in_grid().x;
-    if (gid >= n) return;
-    const float g = bf16_to_f32(gate[gid]);
-    const float silu = g / (1.0f + expf(-g));
-    out[gid] = f32_to_bf16(silu * bf16_to_f32(up[gid]));
-}
-
-struct SwigluSplitParams {
-    uint rows;
-    uint inter_dim;
-};
-
-TENSA_KERNEL swiglu_split_bf16(
-    TENSA_GRID_PARAM,
-    const bf16_t* gate_up,
-    bf16_t* out,
-    SwigluSplitParams p
-) {
-    const uint3 gid = thread_position_in_grid();
-    const uint i = gid.x;
-    const uint r = gid.y;
-    if (i >= p.inter_dim || r >= p.rows) return;
-    const ulong src_base = static_cast<ulong>(r) * static_cast<ulong>(2u * p.inter_dim);
-    const float g = bf16_to_f32(__ldg(gate_up + src_base + static_cast<ulong>(i)));
-    const float u = bf16_to_f32(__ldg(gate_up + src_base + static_cast<ulong>(p.inter_dim + i)));
-    const float silu = g / (1.0f + expf(-g));
-    out[static_cast<ulong>(r) * static_cast<ulong>(p.inter_dim) + static_cast<ulong>(i)] = f32_to_bf16(silu * u);
-}
-
 TENSA_KERNEL moe_router_topk6_softmax_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* x,

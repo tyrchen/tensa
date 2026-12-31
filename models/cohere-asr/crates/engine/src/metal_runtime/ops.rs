@@ -37,7 +37,6 @@ struct CachedPipelines {
     encoder_flash_attn_nax_d128: Option<ComputePipeline>,
     #[cfg(feature = "cuda")]
     encoder_flash_attn_fa2_bf16: ComputePipeline,
-    embed_lookup_bf16: ComputePipeline,
     qk_norm_only_bf16: ComputePipeline,
     kv_cache_write_bf16: ComputePipeline,
     dec_qkv_split_norm_rope_kv_bf16: ComputePipeline,
@@ -52,7 +51,6 @@ struct CachedPipelines {
     argmax_pass1_batched_bf16: ComputePipeline,
     argmax_pass2_batched: ComputePipeline,
     gather_last_rows_bf16: ComputePipeline,
-    logits_bf16_to_f32: ComputePipeline,
     ctc_head_bf16_to_f32: ComputePipeline,
     ctc_head_tiled_f32: ComputePipeline,
     #[cfg(all(target_os = "macos", not(feature = "cuda")))]
@@ -125,7 +123,6 @@ impl MetalOps {
             },
             #[cfg(feature = "cuda")]
             encoder_flash_attn_fa2_bf16: ctx.pipeline("encoder_flash_attn_fa2_bf16")?,
-            embed_lookup_bf16: ctx.pipeline("embed_lookup_bf16")?,
             qk_norm_only_bf16: ctx.pipeline("qk_norm_only_bf16")?,
             kv_cache_write_bf16: ctx.pipeline("kv_cache_write_bf16")?,
             dec_qkv_split_norm_rope_kv_bf16: ctx.pipeline("dec_qkv_split_norm_rope_kv_bf16")?,
@@ -142,7 +139,6 @@ impl MetalOps {
             argmax_pass1_batched_bf16: ctx.pipeline("argmax_pass1_batched_bf16")?,
             argmax_pass2_batched: ctx.pipeline("argmax_pass2_batched")?,
             gather_last_rows_bf16: ctx.pipeline("gather_last_rows_bf16")?,
-            logits_bf16_to_f32: ctx.pipeline("logits_bf16_to_f32")?,
             ctc_head_bf16_to_f32: ctx.pipeline("ctc_head_bf16_to_f32")?,
             ctc_head_tiled_f32: ctx.pipeline("ctc_head_tiled_f32")?,
             #[cfg(all(target_os = "macos", not(feature = "cuda")))]
@@ -818,16 +814,22 @@ impl MetalOps {
         seq_len: usize,
         hidden_size: usize,
     ) -> Result<(), MetalError> {
-        batch.set_pipeline(&self.psos.embed_lookup_bf16);
-        batch.set_buffer(0, ids, 0);
-        batch.set_buffer(1, table, 0);
-        batch.set_buffer(2, out_buf, out_off);
-        batch.set_bytes(3, &(seq_len as u32));
-        batch.set_bytes(4, &(hidden_size as u32));
-        batch.dispatch_threads(
-            (hidden_size, seq_len, 1),
-            (32.min(hidden_size), 8.min(seq_len), 1),
-        );
+        let out_slice = BufferSlice::from_offset(out_buf, out_off)?;
+        let vocab_size = if hidden_size == 0 {
+            0
+        } else {
+            table.byte_len() / (hidden_size * 2)
+        };
+        self.shared.embed_lookup_bf16(
+            batch,
+            ids.as_slice(),
+            table,
+            out_slice,
+            seq_len,
+            hidden_size,
+            vocab_size,
+            1.0,
+        )?;
         Ok(())
     }
 
@@ -1251,11 +1253,9 @@ impl MetalOps {
         dst: &MetalBuffer,
         count: usize,
     ) -> Result<(), MetalError> {
-        batch.set_pipeline(&self.psos.logits_bf16_to_f32);
-        batch.set_buffer(0, src, src_off);
-        batch.set_buffer(1, dst, 0);
-        batch.set_bytes(2, &(count as u32));
-        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
+        let src_slice = BufferSlice::from_offset(src, src_off)?;
+        self.shared
+            .bf16_to_f32(batch, src_slice, dst.as_slice(), count)?;
         Ok(())
     }
 

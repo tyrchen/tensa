@@ -61,7 +61,7 @@ impl MetalContext {
     /// Returns [`crate::metal_runtime::MetalError`] if GPU initialization or library loading fails.
     pub fn new() -> MetalResult<Self> {
         #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-        let rt = ModelRuntimeImpl::open(&ACEMUSIC_METALLIB, "bf16_gemm_nax_32", None)?;
+        let rt = ModelRuntimeImpl::open(&ACEMUSIC_METALLIB, "qmm_int4_g32_nax_bf16", None)?;
         #[cfg(feature = "cuda")]
         let rt = ModelRuntimeImpl::open(&ACEMUSIC_CUDA_BUNDLE)?;
         let shared_bf16 = SharedBf16Ops::for_runtime(&rt)?;
@@ -76,7 +76,7 @@ impl MetalContext {
     pub fn new_metal3() -> MetalResult<Self> {
         #[cfg(all(target_os = "macos", not(feature = "cuda")))]
         {
-            let rt = ModelRuntimeImpl::open_metal3(&ACEMUSIC_METALLIB, "bf16_gemm_nax_32")?;
+            let rt = ModelRuntimeImpl::open_metal3(&ACEMUSIC_METALLIB, "qmm_int4_g32_nax_bf16")?;
             let shared_bf16 = SharedBf16Ops::for_runtime(&rt)?;
             Ok(Self { rt, shared_bf16 })
         }
@@ -92,7 +92,8 @@ impl MetalContext {
     /// Returns [`crate::metal_runtime::MetalError`] if shader library loading fails.
     pub fn from_shared(shared: Arc<DeviceContext>) -> MetalResult<Self> {
         #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-        let rt = ModelRuntimeImpl::from_shared(shared, &ACEMUSIC_METALLIB, "bf16_gemm_nax_32")?;
+        let rt =
+            ModelRuntimeImpl::from_shared(shared, &ACEMUSIC_METALLIB, "qmm_int4_g32_nax_bf16")?;
         #[cfg(feature = "cuda")]
         let rt = ModelRuntimeImpl::from_shared(shared, &ACEMUSIC_CUDA_BUNDLE)?;
         let shared_bf16 = SharedBf16Ops::for_runtime(&rt)?;

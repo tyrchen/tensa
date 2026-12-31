@@ -12,6 +12,7 @@ use tensa_core::{MetalTier, TieredMetallib};
 pub use tensa_cuda::{CudaKernel as ComputePipeline, CudaResidencySet as MetalResidencySet};
 #[cfg(not(feature = "cuda"))]
 pub use tensa_metal::{ComputePipeline, MetalResidencySet};
+use tensa_ops::{SharedDenseBf16Ops, SharedOpsLibrary, SharedQuantOps};
 
 use crate::metal_runtime::{
     arena::ScratchArena,
@@ -59,6 +60,8 @@ type BackendLibrary = tensa_metal::MetalLibrary;
 pub struct MetalContext {
     inner: Arc<DeviceContext>,
     library: BackendLibrary,
+    shared_dense: SharedDenseBf16Ops<DeviceContext>,
+    shared_quant: SharedQuantOps<DeviceContext>,
     aot_metallib_bytes: usize,
 }
 
@@ -118,11 +121,29 @@ impl MetalContext {
             );
             (library, selected_bytes)
         };
+        let shared_ops_lib = SharedOpsLibrary::load(Arc::clone(&shared))?;
+        let shared_dense =
+            SharedDenseBf16Ops::from_library(shared.as_ref(), shared_ops_lib.library())?;
+        let shared_quant = SharedQuantOps::from_library(shared.as_ref(), shared_ops_lib.library())?;
         Ok(Self {
             inner: shared,
             library,
+            shared_dense,
+            shared_quant,
             aot_metallib_bytes: selected_bytes,
         })
+    }
+
+    /// Pre-compiled shared dense BF16 compute ops from `tensa-ops`.
+    #[must_use]
+    pub const fn shared_dense(&self) -> &SharedDenseBf16Ops<DeviceContext> {
+        &self.shared_dense
+    }
+
+    /// Pre-compiled shared MLX affine quantized compute ops from `tensa-ops`.
+    #[must_use]
+    pub const fn shared_quant(&self) -> &SharedQuantOps<DeviceContext> {
+        &self.shared_quant
     }
 
     /// Shared underlying [`DeviceContext`].

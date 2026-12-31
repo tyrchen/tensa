@@ -123,17 +123,6 @@ TENSA_KERNEL argmax_pass2_f32(
     }
 }
 
-TENSA_KERNEL logits_bf16_to_f32(
-    TENSA_GRID_PARAM,
-    const bf16_t* src,
-    float* dst,
-    uint n
-) {
-    const uint gid = thread_position_in_grid().x;
-    if (gid >= n) return;
-    dst[gid] = bf16_to_f32(src[gid]);
-}
-
 struct TopPParams {
     uint vocab_size;
     uint num_blocks;

@@ -23,51 +23,8 @@ struct MoeParams {
 };
 
 // ---------------------------------------------------------------------------
-// 1. SwiGLU elementwise: out[i] = silu(gate[i]) * up[i]
-// ---------------------------------------------------------------------------
-
-kernel void swiglu_bf16(
-    const device bfloat* gate [[buffer(0)]],
-    const device bfloat* up [[buffer(1)]],
-    device bfloat* out [[buffer(2)]],
-    constant uint& n [[buffer(3)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    if (gid >= n) {
-        return;
-    }
-    float g = float(gate[gid]);
-    float silu = g / (1.0f + exp(-g));
-    out[gid] = bfloat(silu * float(up[gid]));
-}
-
-struct SwigluSplitParams {
-    uint rows;
-    uint inter_dim;
-};
-
-/// Fused split SwiGLU: reads `gate_up[rows, 2 * inter_dim]` -> writes `silu(gate) * up` to `out[rows, inter_dim]`.
-/// Grid: `(inter_dim, rows, 1)`.
-kernel void swiglu_split_bf16(
-    const device bfloat* gate_up [[buffer(0)]],
-    device bfloat* out [[buffer(1)]],
-    constant SwigluSplitParams& p [[buffer(2)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    uint i = gid.x;
-    uint r = gid.y;
-    if (i >= p.inter_dim || r >= p.rows) {
-        return;
-    }
-    size_t src_base = size_t(r) * size_t(2u * p.inter_dim);
-    float g = float(gate_up[src_base + size_t(i)]);
-    float u = float(gate_up[src_base + size_t(p.inter_dim + i)]);
-    float silu = g / (1.0f + exp(-g));
-    out[size_t(r) * size_t(p.inter_dim) + size_t(i)] = bfloat(silu * u);
-}
-
-// ---------------------------------------------------------------------------
-// 2. Fused Router MatVec + FP32 Softmax + Greedy Top-6 Selection
+// Fused Router MatVec + FP32 Softmax + Greedy Top-6 Selection
+// (SwiGLU / split SwiGLU are shared via `tensa-ops` `SharedDenseBf16Ops`.)
 //    Single threadgroup per token (64 threads: 2 simdgroups, 1 thread per expert!).
 //    Grid (threadgroups): (S, 1, 1), Threadgroup: (64, 1, 1).
 // ---------------------------------------------------------------------------

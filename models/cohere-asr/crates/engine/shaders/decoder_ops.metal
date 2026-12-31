@@ -2,24 +2,9 @@
 using namespace metal;
 
 // ============================================================================
-// Transformer Decoder Ops: Embedding, QK-Norm, GQA Self-Attn, Cross-Attn, Argmax
+// Transformer Decoder Ops: QK-Norm, GQA Self-Attn, Cross-Attn, Argmax
+// (Embedding lookup and BF16->F32 logits cast are shared via `tensa-ops` `SharedBf16Ops`.)
 // ============================================================================
-
-/// Token embedding lookup: out[t, d] = table[ids[t], d].
-kernel void embed_lookup_bf16(
-    device const uint* ids [[buffer(0)]],
-    device const bfloat* table [[buffer(1)]],
-    device bfloat* out [[buffer(2)]],
-    constant uint& seq_len [[buffer(3)]],
-    constant uint& hidden_size [[buffer(4)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    uint d = gid.x;
-    uint t = gid.y;
-    if (d >= hidden_size || t >= seq_len) return;
-    uint id = ids[t];
-    out[(ulong)t * (ulong)hidden_size + (ulong)d] = table[(ulong)id * (ulong)hidden_size + (ulong)d];
-}
 
 /// Per-head RMSNorm (NO RoPE) in-place on [T, H, D] — used for Cross-Attention Q and K.
 /// Grid: (H, T, 1), Threadgroup: (32, 1, 1).
@@ -268,16 +253,6 @@ kernel void argmax_pass2(
         }
     }
     out_id[0] = best_i;
-}
-
-kernel void logits_bf16_to_f32(
-    device const bfloat* src [[buffer(0)]],
-    device float* dst [[buffer(1)]],
-    constant uint& count [[buffer(2)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    if (gid >= count) return;
-    dst[gid] = float(src[gid]);
 }
 
 // ============================================================================

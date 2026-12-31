@@ -1967,6 +1967,7 @@ impl KernelEncoder<CudaContext> for CommandBatch {
             self.track_host_mirror_rw(am.allocation());
         }
         let launch_index = self.storage.launches.len();
+        let blas_idx = self.storage.cublaslt_ops.len();
         self.storage.cublaslt_ops.push(RecordedCublasLt {
             launch_index,
             a_ptr: a.device_ptr(),
@@ -1980,6 +1981,7 @@ impl KernelEncoder<CudaContext> for CommandBatch {
                 desc,
             },
         });
+        self.storage.op_order.push(OpOrder::CublasLt(blas_idx));
         self.dispatch_count = self.dispatch_count.saturating_add(1);
         Ok(true)
     }
