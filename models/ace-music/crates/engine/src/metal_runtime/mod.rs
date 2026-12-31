@@ -9,6 +9,7 @@ pub mod gdn_attn;
 pub mod loader;
 pub mod ops;
 pub mod quant_cache;
+mod quant_pack;
 
 pub use context::{
     BufferSlice, CommandBatch, DeviceContext, InflightBatch, MetalBuffer, MetalContext,

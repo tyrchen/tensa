@@ -3,10 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
-use tensa_core::{DeviceBuffer, SafetensorsRepo, ShardTensorMeta};
+use tensa_core::{SafetensorsRepo, ShardTensorMeta};
 
 use crate::metal_runtime::{
-    buffer::{MetalBuffer, StorageMode},
+    buffer::MetalBuffer,
     context::MetalContext,
     error::{MetalError, Result},
 };
@@ -27,7 +27,7 @@ pub struct TensorInfo {
 impl From<&ShardTensorMeta> for TensorInfo {
     fn from(meta: &ShardTensorMeta) -> Self {
         Self {
-            dtype: format!("{:?}", meta.dtype).to_ascii_uppercase(),
+            dtype: meta.dtype_str().to_owned(),
             shape: meta.shape.clone(),
             file_offset: meta.file_offset as u64,
             byte_len: meta.len_bytes,
@@ -49,7 +49,7 @@ impl SafetensorsReader {
     ///
     /// Returns [`MetalError::Io`] or [`MetalError::WeightLoad`] if header parsing fails.
     pub fn open(path: &Path) -> Result<Self> {
-        let repo = SafetensorsRepo::open_files(&[path.to_path_buf()])
+        let repo = SafetensorsRepo::open_file(path)
             .map_err(|err| MetalError::WeightLoad(err.to_string()))?;
         Ok(Self {
             path: path.to_path_buf(),
@@ -101,36 +101,22 @@ impl SafetensorsReader {
         Ok((TensorInfo::from(meta), raw))
     }
 
-    /// Reads a `BF16` or `F32` tensor into host `Vec<f32>`.
+    /// Reads a float (`BF16`, `F16`, `F32`, or `F8_E4M3`) tensor into host `Vec<f32>`.
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::WeightLoad`] if dtype is not `BF16` or `F32`.
+    /// Returns [`MetalError::WeightLoad`] if missing or unsupported dtype.
     pub fn read_f32(&self, name: &str) -> Result<(TensorInfo, Vec<f32>)> {
-        let (info, raw) = self.read_raw_bytes(name)?;
-        let out = match info.dtype.as_str() {
-            "BF16" => raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| half::bf16::from_le_bytes(*c).to_f32())
-                .collect(),
-            "F32" => raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect(),
-            other => {
-                return Err(MetalError::WeightLoad(format!(
-                    "unsupported dtype '{other}' for read_f32 on '{name}'"
-                )));
-            }
-        };
+        let info = self.info(name)?;
+        let out = self
+            .repo
+            .load_f32_vec(name)
+            .map_err(|err| MetalError::WeightLoad(err.to_string()))?;
         Ok((info, out))
     }
 
-    /// Directly `pread`s a `BF16` tensor straight into a `StorageMode::Shared` Metal GPU buffer.
+    /// Directly `pread`s (or zero-copy maps on Apple Silicon) a `BF16` tensor straight into a
+    /// host-visible Metal/CUDA GPU buffer.
     ///
     /// # Errors
     ///
@@ -147,16 +133,15 @@ impl SafetensorsReader {
                 info.dtype
             )));
         }
-        let mut buf = ctx.alloc_buffer(info.byte_len, StorageMode::Shared)?;
-        let dst = buf.as_mut_bytes()?;
-        self.repo
-            .read_into(name, &mut dst[..info.byte_len])
+        let (_, buf) = self
+            .repo
+            .load_buffer(ctx.shared().as_ref(), name)
             .map_err(|err| MetalError::WeightLoad(err.to_string()))?;
         Ok((info, buf))
     }
 
-    /// Directly `pread`s `count` per-expert tensors into ONE contiguous stacked
-    /// `StorageMode::Shared` GPU buffer of shape `[count, rows, cols]`.
+    /// Directly `pread`s `count` per-expert tensors in parallel into ONE contiguous stacked
+    /// host-visible GPU buffer of shape `[count, rows, cols]`.
     ///
     /// # Errors
     ///
@@ -166,35 +151,29 @@ impl SafetensorsReader {
         ctx: &MetalContext,
         names: &[String],
     ) -> Result<(Vec<usize>, MetalBuffer)> {
-        if names.is_empty() {
-            return Err(MetalError::WeightLoad(
-                "empty expert tensor list".to_owned(),
-            ));
-        }
-        let first = self.info(&names[0])?;
+        let first_name = names
+            .first()
+            .ok_or_else(|| MetalError::WeightLoad("empty expert tensor list".to_owned()))?;
+        let first = self.info(first_name)?;
         if first.dtype != "BF16" {
             return Err(MetalError::WeightLoad(format!(
-                "expected BF16 for '{}', found {}",
-                names[0], first.dtype
+                "expected BF16 for '{first_name}', found {}",
+                first.dtype
             )));
         }
         let elem_bytes = first.byte_len;
-        let total_bytes = elem_bytes * names.len();
-        let mut buf = ctx.alloc_buffer(total_bytes, StorageMode::Shared)?;
-        let dst = buf.as_mut_bytes()?;
-
-        for (idx, name) in names.iter().enumerate() {
+        for name in names.iter().skip(1) {
             let info = self.info(name)?;
             if info.byte_len != elem_bytes || info.dtype != "BF16" {
                 return Err(MetalError::WeightLoad(format!(
                     "expert tensor '{name}' shape/dtype mismatch (expected {elem_bytes}B BF16)"
                 )));
             }
-            let off = idx * elem_bytes;
-            self.repo
-                .read_into(name, &mut dst[off..off + elem_bytes])
-                .map_err(|err| MetalError::WeightLoad(err.to_string()))?;
         }
+        let buf = self
+            .repo
+            .load_concat_parallel(ctx.shared().as_ref(), names)
+            .map_err(|err| MetalError::WeightLoad(err.to_string()))?;
 
         let mut stacked_shape = Vec::with_capacity(first.shape.len() + 1);
         stacked_shape.push(names.len());

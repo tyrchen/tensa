@@ -1,5 +1,6 @@
 //! Direct-`pread` `.safetensors` loader targeting unified-memory [`MetalBuffer`] allocations
-//! with native ComfyUI `.comfy_quant` (`int8_tensorwise` + `convrot`) parsing (`clade:DES-419`).
+//! via [`tensa_core::SafetensorsRepo`], with native ComfyUI `.comfy_quant` (`int8_tensorwise` +
+//! `convrot`) parsing (`clade:DES-419`).
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -8,7 +9,7 @@ use std::{
 
 use half::bf16;
 use serde::{Deserialize, Serialize};
-use tensa_core::SafetensorsRepo;
+use tensa_core::{SafetensorsRepo, ShardTensorMeta};
 
 use crate::{
     core::QuantFormat,
@@ -70,6 +71,16 @@ pub struct TensorInfo {
     pub shape: Vec<usize>,
     /// Raw byte length of the tensor payload.
     pub byte_len: usize,
+}
+
+impl From<&ShardTensorMeta> for TensorInfo {
+    fn from(meta: &ShardTensorMeta) -> Self {
+        Self {
+            dtype: meta.dtype_str().to_owned(),
+            shape: meta.shape.clone(),
+            byte_len: meta.len_bytes,
+        }
+    }
 }
 
 /// High-level inspection summary of a `.safetensors` checkpoint.
@@ -154,11 +165,7 @@ impl LinearWeight {
     pub fn byte_len(&self) -> usize {
         match self {
             Self::Bf16 { weight, bias, .. } => {
-                weight.byte_len()
-                    + match bias {
-                        Some(b) => b.byte_len(),
-                        None => 0,
-                    }
+                weight.byte_len() + bias.as_ref().map_or(0, MetalBuffer::byte_len)
             }
             Self::Int8 {
                 weight,
@@ -168,10 +175,7 @@ impl LinearWeight {
             } => {
                 weight.byte_len()
                     + scale.byte_len()
-                    + match bias {
-                        Some(b) => b.byte_len(),
-                        None => 0,
-                    }
+                    + bias.as_ref().map_or(0, MetalBuffer::byte_len)
             }
         }
     }
@@ -205,13 +209,12 @@ impl LinearWeight {
 /// backed by [`tensa_core::SafetensorsRepo`].
 pub struct SafetensorsReader {
     repo: SafetensorsRepo,
-    tensors: HashMap<String, TensorInfo>,
 }
 
 impl std::fmt::Debug for SafetensorsReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SafetensorsReader")
-            .field("num_tensors", &self.tensors.len())
+            .field("num_tensors", &self.repo.len())
             .finish()
     }
 }
@@ -222,7 +225,8 @@ impl SafetensorsReader {
     /// # Errors
     /// Returns [`MetalError`] if the file cannot be read or has an invalid header.
     pub fn open_file(path: &Path) -> Result<Self, MetalError> {
-        Self::open_files(&[path.to_path_buf()])
+        let repo = SafetensorsRepo::open_file(path)?;
+        Ok(Self { repo })
     }
 
     /// Opens one or more `.safetensors` files and parses their headers without loading payloads.
@@ -231,26 +235,13 @@ impl SafetensorsReader {
     /// Returns [`MetalError`] if any file cannot be opened or contains malformed metadata.
     pub fn open_files(paths: &[PathBuf]) -> Result<Self, MetalError> {
         let repo = SafetensorsRepo::open_files(paths)?;
-        let mut tensors = HashMap::with_capacity(repo.len());
-        for name in repo.tensor_names() {
-            if let Some(meta) = repo.meta(name) {
-                tensors.insert(
-                    name.to_owned(),
-                    TensorInfo {
-                        dtype: meta.dtype_str().to_owned(),
-                        shape: meta.shape.clone(),
-                        byte_len: meta.len_bytes,
-                    },
-                );
-            }
-        }
-        Ok(Self { repo, tensors })
+        Ok(Self { repo })
     }
 
     /// Returns metadata for tensor `name`, if present.
     #[must_use]
-    pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
-        self.tensors.get(name)
+    pub fn tensor_info(&self, name: &str) -> Option<TensorInfo> {
+        self.repo.meta(name).map(TensorInfo::from)
     }
 
     /// Returns all parsed `__metadata__` entries.
@@ -268,8 +259,8 @@ impl SafetensorsReader {
         Ok(bytes)
     }
 
-    /// Directly `pread`s tensor `name` into a freshly allocated unified-memory [`MetalBuffer`]
-    /// with zero intermediate heap copy.
+    /// Directly `pread`s (or zero-copy maps on Apple Silicon) tensor `name` into a unified-memory
+    /// [`MetalBuffer`] with zero intermediate heap copy.
     ///
     /// # Errors
     /// Returns [`MetalError`] if tensor is missing, allocation fails, or `pread` fails.
@@ -278,22 +269,8 @@ impl SafetensorsReader {
         ctx: &MetalContext,
         name: &str,
     ) -> Result<(MetalBuffer, TensorInfo), MetalError> {
-        let info = self
-            .tensors
-            .get(name)
-            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?
-            .clone();
-        let mut buf = ctx.alloc_buffer(info.byte_len)?;
-        if info.byte_len > 0 {
-            let dst = buf
-                .as_mut_bytes()?
-                .get_mut(..info.byte_len)
-                .ok_or_else(|| {
-                    MetalError::Shape("buffer shorter than tensor payload".to_owned())
-                })?;
-            self.repo.read_into(name, dst)?;
-        }
-        Ok((buf, info))
+        let (meta, raw) = self.repo.load_buffer(ctx.backend(), name)?;
+        Ok((MetalBuffer::from_inner(raw), TensorInfo::from(&meta)))
     }
 
     /// Parses a `.comfy_quant` descriptor for layer `prefix` (checking both `<prefix>.comfy_quant`
@@ -303,7 +280,7 @@ impl SafetensorsReader {
     /// Returns [`MetalError::Safetensors`] if a `.comfy_quant` payload exists but is invalid JSON.
     pub fn parse_comfy_quant(&self, prefix: &str) -> Result<Option<ComfyQuantConfig>, MetalError> {
         let tensor_key = format!("{prefix}.comfy_quant");
-        if self.tensors.contains_key(&tensor_key) {
+        if self.repo.contains(&tensor_key) {
             let bytes = self.read_raw_bytes(&tensor_key)?;
             let cfg: ComfyQuantConfig = serde_json::from_slice(&bytes).map_err(|e| {
                 MetalError::Safetensors(format!("invalid JSON in '{tensor_key}': {e}"))
@@ -357,7 +334,7 @@ impl SafetensorsReader {
         let out_features = w_info.shape[0];
         let in_features = w_info.shape[1];
 
-        let bias = if self.tensors.contains_key(&b_key) {
+        let bias = if self.repo.contains(&b_key) {
             Some(self.load_bf16_tensor(ctx, &b_key)?)
         } else {
             None
@@ -404,26 +381,18 @@ impl SafetensorsReader {
         ctx: &MetalContext,
         name: &str,
     ) -> Result<MetalBuffer, MetalError> {
-        let info = self
-            .tensors
-            .get(name)
+        let meta = self
+            .repo
+            .meta(name)
             .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
-        match info.dtype.as_str() {
-            "BF16" => Ok(self.load_buffer_raw(ctx, name)?.0),
-            "F32" => {
-                let raw = self.read_raw_bytes(name)?;
-                let vals: Vec<bf16> = raw
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&c| bf16::from_f32(f32::from_le_bytes(c)))
-                    .collect();
-                Ok(ctx.buffer_from_slice(&vals)?)
-            }
-            other => Err(MetalError::Safetensors(format!(
-                "cannot convert tensor '{name}' dtype '{other}' to BF16"
-            ))),
+        if !matches!(meta.dtype_str(), "BF16" | "F32") {
+            return Err(MetalError::Safetensors(format!(
+                "cannot convert tensor '{name}' dtype '{}' to BF16",
+                meta.dtype_str()
+            )));
         }
+        let raw = self.repo.load_bf16_converting(ctx.backend(), name)?;
+        Ok(MetalBuffer::from_inner(raw))
     }
 
     /// Loads a 3x3x3 5D Conv3D weight `[C_out, C_in, 3, 3, 3]` + optional bias `[C_out]` in BF16
@@ -439,37 +408,30 @@ impl SafetensorsReader {
     ) -> Result<LinearWeight, MetalError> {
         let w_key = format!("{prefix}.weight");
         let b_key = format!("{prefix}.bias");
-        let info = self
-            .tensors
-            .get(&w_key)
+        let meta = self
+            .repo
+            .meta(&w_key)
             .ok_or_else(|| MetalError::Safetensors(format!("missing conv3d weight '{w_key}'")))?;
-        if info.shape.len() != 5 || info.shape[2] != 3 || info.shape[3] != 3 || info.shape[4] != 3 {
+        if meta.shape.len() != 5 || meta.shape[2] != 3 || meta.shape[3] != 3 || meta.shape[4] != 3 {
             return Err(MetalError::Safetensors(format!(
                 "load_conv3d_nhwc_bf16 expects [C_out, C_in, 3, 3, 3] for '{w_key}', got {:?}",
-                info.shape
+                meta.shape
             )));
         }
-        let c_out = info.shape[0];
-        let c_in = info.shape[1];
-        let raw = self.read_raw_bytes(&w_key)?;
-        let src_bf16: Vec<bf16> = match info.dtype.as_str() {
-            "BF16" => raw
-                .as_chunks::<2>()
+        let c_out = meta.shape[0];
+        let c_in = meta.shape[1];
+        let src_bf16: Vec<bf16> = if meta.dtype_str() == "BF16" {
+            let raw = self.read_raw_bytes(&w_key)?;
+            raw.as_chunks::<2>()
                 .0
                 .iter()
-                .map(|&c| bf16::from_bits(u16::from_le_bytes(c)))
-                .collect(),
-            "F32" => raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&c| bf16::from_f32(f32::from_le_bytes(c)))
-                .collect(),
-            other => {
-                return Err(MetalError::Safetensors(format!(
-                    "unsupported conv3d dtype '{other}' for '{w_key}'"
-                )));
-            }
+                .map(|&c| bf16::from_le_bytes(c))
+                .collect()
+        } else {
+            self.read_f32_vec(&w_key)?
+                .into_iter()
+                .map(bf16::from_f32)
+                .collect()
         };
 
         // Permute [C_out, C_in, 27] -> [C_out, 27, C_in]
@@ -486,7 +448,7 @@ impl SafetensorsReader {
             }
         }
         let weight = ctx.buffer_from_slice(&perm)?;
-        let bias = if self.tensors.contains_key(&b_key) {
+        let bias = if self.repo.contains(&b_key) {
             Some(self.load_bf16_tensor(ctx, &b_key)?)
         } else {
             None
@@ -504,28 +466,17 @@ impl SafetensorsReader {
     /// # Errors
     /// Returns [`MetalError`] if missing or incompatible dtype.
     pub fn read_f32_vec(&self, name: &str) -> Result<Vec<f32>, MetalError> {
-        let info = self
-            .tensors
-            .get(name)
+        let meta = self
+            .repo
+            .meta(name)
             .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
-        let raw = self.read_raw_bytes(name)?;
-        match info.dtype.as_str() {
-            "F32" => Ok(raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&c| f32::from_le_bytes(c))
-                .collect()),
-            "BF16" => Ok(raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| bf16::from_bits(u16::from_le_bytes(c)).to_f32())
-                .collect()),
-            other => Err(MetalError::Safetensors(format!(
-                "cannot convert tensor '{name}' dtype '{other}' to F32"
-            ))),
+        if !matches!(meta.dtype_str(), "F32" | "BF16") {
+            return Err(MetalError::Safetensors(format!(
+                "cannot convert tensor '{name}' dtype '{}' to F32",
+                meta.dtype_str()
+            )));
         }
+        Ok(self.repo.load_f32_vec(name)?)
     }
 
     /// Loads an FP32 [`MetalBuffer`] from a tensor (auto-converting BF16 to F32 if needed).
@@ -537,21 +488,26 @@ impl SafetensorsReader {
         ctx: &MetalContext,
         name: &str,
     ) -> Result<MetalBuffer, MetalError> {
-        let info = self
-            .tensors
-            .get(name)
+        let meta = self
+            .repo
+            .meta(name)
             .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
-        if info.dtype == "F32" {
-            return Ok(self.load_buffer_raw(ctx, name)?.0);
+        match meta.dtype_str() {
+            "F32" => Ok(self.load_buffer_raw(ctx, name)?.0),
+            "BF16" => {
+                let raw = self.repo.load_f32_buffer(ctx.backend(), name)?;
+                Ok(MetalBuffer::from_inner(raw))
+            }
+            other => Err(MetalError::Safetensors(format!(
+                "cannot convert tensor '{name}' dtype '{other}' to F32"
+            ))),
         }
-        let vals = self.read_f32_vec(name)?;
-        Ok(ctx.buffer_from_slice(&vals)?)
     }
 
     /// Returns whether tensor `name` exists in the opened safetensors file(s).
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
-        self.tensors.contains_key(name)
+        self.repo.contains(name)
     }
 
     fn load_rowwise_scale_f32(
@@ -560,30 +516,7 @@ impl SafetensorsReader {
         scale_key: &str,
         out_features: usize,
     ) -> Result<MetalBuffer, MetalError> {
-        let info = self.tensors.get(scale_key).ok_or_else(|| {
-            MetalError::Safetensors(format!("missing scale tensor '{scale_key}'"))
-        })?;
-        let raw = self.read_raw_bytes(scale_key)?;
-        let raw_f32: Vec<f32> = match info.dtype.as_str() {
-            "F32" => raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&c| f32::from_le_bytes(c))
-                .collect(),
-            "BF16" => raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| bf16::from_bits(u16::from_le_bytes(c)).to_f32())
-                .collect(),
-            other => {
-                return Err(MetalError::Safetensors(format!(
-                    "unsupported scale dtype '{other}' for '{scale_key}'"
-                )));
-            }
-        };
-
+        let raw_f32 = self.read_f32_vec(scale_key)?;
         let normalized = if raw_f32.len() == 1 {
             vec![raw_f32[0]; out_features]
         } else if raw_f32.len() == out_features {
@@ -607,11 +540,16 @@ impl SafetensorsReader {
         let mut comfy_quant_layers = 0usize;
         let mut quant_formats: BTreeMap<String, usize> = BTreeMap::new();
 
-        for (name, info) in &self.tensors {
-            total_bytes = total_bytes.saturating_add(info.byte_len as u64);
-            let entry = dtype_breakdown.entry(info.dtype.clone()).or_insert((0, 0));
+        for name in self.repo.tensor_names() {
+            let Some(meta) = self.repo.meta(name) else {
+                continue;
+            };
+            total_bytes = total_bytes.saturating_add(meta.len_bytes as u64);
+            let entry = dtype_breakdown
+                .entry(meta.dtype_str().to_owned())
+                .or_insert((0, 0));
             entry.0 += 1;
-            entry.1 = entry.1.saturating_add(info.byte_len as u64);
+            entry.1 = entry.1.saturating_add(meta.len_bytes as u64);
 
             if let Some(prefix) = name.strip_suffix(".comfy_quant") {
                 comfy_quant_layers += 1;
@@ -634,7 +572,7 @@ impl SafetensorsReader {
         metadata_keys.sort();
 
         Ok(CheckpointSummary {
-            total_tensors: self.tensors.len(),
+            total_tensors: self.repo.len(),
             total_bytes,
             dtype_breakdown,
             comfy_quant_layers,

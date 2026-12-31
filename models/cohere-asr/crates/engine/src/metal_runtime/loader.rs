@@ -64,38 +64,17 @@ impl SafetensorsReader {
         Ok((buf, meta.dtype_str().to_owned(), meta.shape.clone()))
     }
 
-    /// Reads a tensor as `Vec<f32>` (supporting `BF16`, `F16`, and `F32` storage).
+    /// Reads a tensor as `Vec<f32>` (supporting `BF16`, `F16`, `F32`, and `F8_E4M3` storage).
     ///
     /// # Errors
     /// Returns [`MetalError`] on missing tensor or unsupported dtype.
     pub fn read_f32(&self, name: &str) -> Result<(Vec<f32>, Vec<usize>), MetalError> {
-        let (raw, dtype, shape) = self.read_raw(name)?;
-        let out = match dtype.as_str() {
-            "BF16" => raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| bf16::from_le_bytes(*c).to_f32())
-                .collect(),
-            "F16" => raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| half::f16::from_le_bytes(*c).to_f32())
-                .collect(),
-            "F32" => raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect(),
-            other => {
-                return Err(MetalError::Safetensors(format!(
-                    "unsupported dtype '{other}' for tensor '{name}'"
-                )));
-            }
-        };
-        Ok((out, shape))
+        let shape = self.shape(name)?.to_vec();
+        let vals = self
+            .repo
+            .load_f32_vec(name)
+            .map_err(|e| MetalError::Safetensors(e.to_string()))?;
+        Ok((vals, shape))
     }
 
     /// Uploads a tensor directly into a BF16 [`MetalBuffer`] (converting F32/F16 to BF16 if needed)
@@ -109,19 +88,38 @@ impl SafetensorsReader {
         residency: &mut MetalResidencySet,
         name: &str,
     ) -> Result<(MetalBuffer, Vec<usize>), MetalError> {
-        let (raw, dtype, shape) = self.read_raw(name)?;
-        let buf = if dtype == "BF16" {
-            ctx.buffer_from_bytes(&raw)?
-        } else {
-            let (vals, _) = self.read_f32(name)?;
-            let bf: Vec<u16> = vals
-                .into_iter()
-                .map(|v| bf16::from_f32(v).to_bits())
-                .collect();
-            ctx.buffer_from_slice(&bf)?
-        };
+        let shape = self.shape(name)?.to_vec();
+        let raw = self
+            .repo
+            .load_bf16_converting(ctx.backend(), name)
+            .map_err(|e| MetalError::Safetensors(e.to_string()))?;
+        let buf = MetalBuffer::from_inner(raw);
         residency.add_buffer(&buf);
         Ok((buf, shape))
+    }
+
+    fn append_bf16_bytes(&self, name: &str, out: &mut Vec<u8>) -> Result<(), MetalError> {
+        let meta = self
+            .repo
+            .meta(name)
+            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
+        if meta.dtype_str() == "BF16" {
+            let (_, raw) = self
+                .repo
+                .read_vec(name)
+                .map_err(|e| MetalError::Safetensors(e.to_string()))?;
+            out.extend_from_slice(&raw);
+        } else {
+            let vals = self
+                .repo
+                .load_f32_vec(name)
+                .map_err(|e| MetalError::Safetensors(e.to_string()))?;
+            out.reserve(vals.len() * 2);
+            for v in vals {
+                out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+            }
+        }
+        Ok(())
     }
 
     /// Loads a 2D weight matrix `[out_dim, in_dim]` in the requested [`Precision`] (performing
@@ -137,75 +135,21 @@ impl SafetensorsReader {
         name: &str,
         precision: Precision,
     ) -> Result<WeightMatrix, MetalError> {
-        let (raw, dtype, shape) = self.read_raw(name)?;
-        if shape.len() != 2 && !(shape.len() == 3 && shape[2] == 1) {
-            return Err(MetalError::Shape(format!(
-                "expected 2D (or [O,I,1]) matrix for '{name}', got {shape:?}"
-            )));
-        }
-        let out_dim = shape[0];
-        let in_dim = shape[1];
-
-        let bf16_buf = if dtype == "BF16" {
-            ctx.buffer_from_bytes(&raw)?
-        } else {
-            let (vals, _) = self.read_f32(name)?;
-            let bf: Vec<u16> = vals
-                .into_iter()
-                .map(|v| bf16::from_f32(v).to_bits())
-                .collect();
-            ctx.buffer_from_slice(&bf)?
-        };
-
-        if precision == Precision::Bf16 || !in_dim.is_multiple_of(64) {
-            residency.add_buffer(&bf16_buf);
-            return Ok(WeightMatrix::Bf16 {
-                weights: bf16_buf,
-                out_dim,
-                in_dim,
-            });
-        }
-
-        let num_groups = in_dim.div_ceil(64);
-        let scales = ctx.alloc_buffer(out_dim * num_groups * 2)?;
-        let zeros = ctx.alloc_buffer(out_dim * num_groups * 2)?;
-
-        match precision {
-            Precision::Q8 => {
-                let q_buf = ctx.alloc_buffer(out_dim * in_dim)?;
-                let batch = ctx.begin_batch()?;
-                ops.requantize_q8(&batch, &bf16_buf, &q_buf, &scales, &zeros, out_dim, in_dim)?;
-                batch.commit_and_wait()?;
-                residency.add_buffer(&q_buf);
-                residency.add_buffer(&scales);
-                residency.add_buffer(&zeros);
-                Ok(WeightMatrix::Q8 {
-                    weights: q_buf,
-                    scales,
-                    zeros,
-                    out_dim,
-                    in_dim,
-                })
-            }
-            Precision::Q4 => {
-                let packed_cols = in_dim.div_ceil(2);
-                let q_buf = ctx.alloc_buffer(out_dim * packed_cols)?;
-                let batch = ctx.begin_batch()?;
-                ops.requantize_q4(&batch, &bf16_buf, &q_buf, &scales, &zeros, out_dim, in_dim)?;
-                batch.commit_and_wait()?;
-                residency.add_buffer(&q_buf);
-                residency.add_buffer(&scales);
-                residency.add_buffer(&zeros);
-                Ok(WeightMatrix::Q4 {
-                    weights: q_buf,
-                    scales,
-                    zeros,
-                    out_dim,
-                    in_dim,
-                })
-            }
-            Precision::Bf16 => unreachable!(),
-        }
+        let shape = self.shape(name)?.to_vec();
+        let (out_dim, in_dim) = parse_matrix_dims(name, &shape)?;
+        let raw = self
+            .repo
+            .load_bf16_converting(ctx.backend(), name)
+            .map_err(|e| MetalError::Safetensors(e.to_string()))?;
+        finalize_weight_matrix(
+            ctx,
+            ops,
+            residency,
+            MetalBuffer::from_inner(raw),
+            out_dim,
+            in_dim,
+            precision,
+        )
     }
 
     /// Loads a Conformer depthwise Conv1d (`[C, 1, K]` + `[C]` bias) and folds its following
@@ -269,15 +213,7 @@ impl SafetensorsReader {
     ) -> Result<MetalBuffer, MetalError> {
         let mut bytes: Vec<u8> = Vec::new();
         for &name in names {
-            let (raw, dtype, _) = self.read_raw(name)?;
-            if dtype == "BF16" {
-                bytes.extend_from_slice(&raw);
-            } else {
-                let (vals, _) = self.read_f32(name)?;
-                for v in vals {
-                    bytes.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
-                }
-            }
+            self.append_bf16_bytes(name, &mut bytes)?;
         }
         let buf = ctx.buffer_from_bytes(&bytes)?;
         residency.add_buffer(&buf);
@@ -307,14 +243,7 @@ impl SafetensorsReader {
         let mut stacked_bytes: Vec<u8> = Vec::new();
 
         for &name in names {
-            let (raw, dtype, shape) = self.read_raw(name)?;
-            if shape.len() != 2 && !(shape.len() == 3 && shape[2] == 1) {
-                return Err(MetalError::Shape(format!(
-                    "expected 2D (or [O,I,1]) matrix for '{name}', got {shape:?}"
-                )));
-            }
-            let out_i = shape[0];
-            let in_i = shape[1];
+            let (out_i, in_i) = parse_matrix_dims(name, self.shape(name)?)?;
             match expected_in {
                 Some(k) if k != in_i => {
                     return Err(MetalError::Shape(format!(
@@ -325,71 +254,12 @@ impl SafetensorsReader {
                 _ => {}
             }
             total_out += out_i;
-            if dtype == "BF16" {
-                stacked_bytes.extend_from_slice(&raw);
-            } else {
-                let (vals, _) = self.read_f32(name)?;
-                for v in vals {
-                    stacked_bytes.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
-                }
-            }
+            self.append_bf16_bytes(name, &mut stacked_bytes)?;
         }
 
         let in_dim = expected_in.unwrap_or(0);
         let bf16_buf = ctx.buffer_from_bytes(&stacked_bytes)?;
-        if precision == Precision::Bf16 || !in_dim.is_multiple_of(64) {
-            residency.add_buffer(&bf16_buf);
-            return Ok(WeightMatrix::Bf16 {
-                weights: bf16_buf,
-                out_dim: total_out,
-                in_dim,
-            });
-        }
-
-        let num_groups = in_dim.div_ceil(64);
-        let scales = ctx.alloc_buffer(total_out * num_groups * 2)?;
-        let zeros = ctx.alloc_buffer(total_out * num_groups * 2)?;
-
-        match precision {
-            Precision::Q8 => {
-                let q_buf = ctx.alloc_buffer(total_out * in_dim)?;
-                let batch = ctx.begin_batch()?;
-                ops.requantize_q8(
-                    &batch, &bf16_buf, &q_buf, &scales, &zeros, total_out, in_dim,
-                )?;
-                batch.commit_and_wait()?;
-                residency.add_buffer(&q_buf);
-                residency.add_buffer(&scales);
-                residency.add_buffer(&zeros);
-                Ok(WeightMatrix::Q8 {
-                    weights: q_buf,
-                    scales,
-                    zeros,
-                    out_dim: total_out,
-                    in_dim,
-                })
-            }
-            Precision::Q4 => {
-                let packed_cols = in_dim.div_ceil(2);
-                let q_buf = ctx.alloc_buffer(total_out * packed_cols)?;
-                let batch = ctx.begin_batch()?;
-                ops.requantize_q4(
-                    &batch, &bf16_buf, &q_buf, &scales, &zeros, total_out, in_dim,
-                )?;
-                batch.commit_and_wait()?;
-                residency.add_buffer(&q_buf);
-                residency.add_buffer(&scales);
-                residency.add_buffer(&zeros);
-                Ok(WeightMatrix::Q4 {
-                    weights: q_buf,
-                    scales,
-                    zeros,
-                    out_dim: total_out,
-                    in_dim,
-                })
-            }
-            Precision::Bf16 => unreachable!(),
-        }
+        finalize_weight_matrix(ctx, ops, residency, bf16_buf, total_out, in_dim, precision)
     }
 
     /// Loads a 1D convolution weight `[C_out, C_in, K]` and transposes it at load time to
@@ -424,6 +294,75 @@ impl SafetensorsReader {
         let buf = ctx.buffer_from_slice(&transposed)?;
         residency.add_buffer(&buf);
         Ok(buf)
+    }
+}
+
+fn parse_matrix_dims(name: &str, shape: &[usize]) -> Result<(usize, usize), MetalError> {
+    match shape {
+        &[o, i] | &[o, i, 1] => Ok((o, i)),
+        _ => Err(MetalError::Shape(format!(
+            "expected 2D (or [O,I,1]) matrix for '{name}', got {shape:?}"
+        ))),
+    }
+}
+
+fn finalize_weight_matrix(
+    ctx: &MetalContext,
+    ops: &MetalOps,
+    residency: &mut MetalResidencySet,
+    bf16_buf: MetalBuffer,
+    out_dim: usize,
+    in_dim: usize,
+    precision: Precision,
+) -> Result<WeightMatrix, MetalError> {
+    if precision == Precision::Bf16 || !in_dim.is_multiple_of(64) {
+        residency.add_buffer(&bf16_buf);
+        return Ok(WeightMatrix::Bf16 {
+            weights: bf16_buf,
+            out_dim,
+            in_dim,
+        });
+    }
+
+    let num_groups = in_dim.div_ceil(64);
+    let scales = ctx.alloc_buffer(out_dim * num_groups * 2)?;
+    let zeros = ctx.alloc_buffer(out_dim * num_groups * 2)?;
+
+    match precision {
+        Precision::Q8 => {
+            let q_buf = ctx.alloc_buffer(out_dim * in_dim)?;
+            let batch = ctx.begin_batch()?;
+            ops.requantize_q8(&batch, &bf16_buf, &q_buf, &scales, &zeros, out_dim, in_dim)?;
+            batch.commit_and_wait()?;
+            residency.add_buffer(&q_buf);
+            residency.add_buffer(&scales);
+            residency.add_buffer(&zeros);
+            Ok(WeightMatrix::Q8 {
+                weights: q_buf,
+                scales,
+                zeros,
+                out_dim,
+                in_dim,
+            })
+        }
+        Precision::Q4 => {
+            let packed_cols = in_dim.div_ceil(2);
+            let q_buf = ctx.alloc_buffer(out_dim * packed_cols)?;
+            let batch = ctx.begin_batch()?;
+            ops.requantize_q4(&batch, &bf16_buf, &q_buf, &scales, &zeros, out_dim, in_dim)?;
+            batch.commit_and_wait()?;
+            residency.add_buffer(&q_buf);
+            residency.add_buffer(&scales);
+            residency.add_buffer(&zeros);
+            Ok(WeightMatrix::Q4 {
+                weights: q_buf,
+                scales,
+                zeros,
+                out_dim,
+                in_dim,
+            })
+        }
+        Precision::Bf16 => unreachable!(),
     }
 }
 

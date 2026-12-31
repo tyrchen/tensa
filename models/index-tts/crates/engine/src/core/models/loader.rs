@@ -537,39 +537,15 @@ pub fn resolve_model_dir(explicit_dir: Option<&Path>, repo_id: &str) -> Result<P
     } else {
         repo_id.trim()
     };
-    let folder_name = format!("models--{}", effective_repo.replace('/', "--"));
-
     for hub_root in candidate_hf_hub_roots() {
-        let repo_root = hub_root.join(&folder_name);
-        let snapshots_dir = repo_root.join("snapshots");
-        if !snapshots_dir.is_dir() {
-            continue;
-        }
-
-        // 1. Check `refs/main` first (validated as a single-segment FileName; `clade:RFC-159`)
-        let refs_main = repo_root.join("refs").join("main");
-        if let Ok(rev) = fs::read_to_string(&refs_main)
-            && let Ok(target) = tensa_core::FileName::parse(rev.trim())
-        {
-            let candidate = target.join_to(&snapshots_dir);
-            if verify_model_snapshot_dir(&candidate).is_ok() {
-                return Ok(candidate);
-            }
-        }
-
-        // 2. Fallback: scan subdirectories in `snapshots/`
-        if let Ok(entries) = fs::read_dir(&snapshots_dir) {
-            let mut subdirs: Vec<PathBuf> = entries
-                .filter_map(std::result::Result::ok)
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
-            subdirs.sort();
-            for candidate in subdirs.into_iter().rev() {
-                if verify_model_snapshot_dir(&candidate).is_ok() {
-                    return Ok(candidate);
-                }
-            }
+        if let Some(dir) = tensa_model_kit::hub::find_local_model_dir(
+            effective_repo,
+            &hub_root,
+            "main",
+            &[],
+            |candidate| verify_model_snapshot_dir(candidate).is_ok(),
+        ) {
+            return Ok(dir);
         }
     }
 

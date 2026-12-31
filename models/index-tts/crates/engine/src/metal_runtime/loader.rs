@@ -2,12 +2,8 @@
 //! unified-memory [`MetalBuffer`] allocations with zero intermediate full-tensor copies and
 //! FP32/FP16/8-bit affine linear weight helpers.
 
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
-use half::{bf16, f16};
 use tensa_core::{SafetensorsRepo, ShardTensorMeta};
 
 use crate::metal_runtime::{
@@ -41,7 +37,6 @@ impl From<&ShardTensorMeta> for TensorInfo {
 #[derive(Debug)]
 pub struct SafetensorsReader {
     repo: SafetensorsRepo,
-    infos: HashMap<String, TensorInfo>,
 }
 
 /// Dense `F32` linear weight (`[out_features, in_features]`) with optional `F32` bias.
@@ -115,13 +110,7 @@ impl SafetensorsReader {
     pub fn open_files(paths: &[PathBuf]) -> Result<Self, MetalError> {
         let repo = SafetensorsRepo::open_files(paths)
             .map_err(|e| MetalError::Safetensors(e.to_string()))?;
-        let mut infos = HashMap::with_capacity(repo.len());
-        for name in repo.tensor_names() {
-            if let Some(meta) = repo.meta(name) {
-                infos.insert(name.to_owned(), TensorInfo::from(meta));
-            }
-        }
-        Ok(Self { repo, infos })
+        Ok(Self { repo })
     }
 
     /// Opens a single `.safetensors` file.
@@ -129,7 +118,9 @@ impl SafetensorsReader {
     /// # Errors
     /// Returns [`MetalError`] if the file cannot be read or parsed.
     pub fn open_file(path: &Path) -> Result<Self, MetalError> {
-        Self::open_files(&[path.to_path_buf()])
+        let repo =
+            SafetensorsRepo::open_file(path).map_err(|e| MetalError::Safetensors(e.to_string()))?;
+        Ok(Self { repo })
     }
 
     /// Total number of tensors indexed across all shard files.
@@ -152,8 +143,8 @@ impl SafetensorsReader {
 
     /// Returns metadata for tensor `name` if present.
     #[must_use]
-    pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
-        self.infos.get(name)
+    pub fn tensor_info(&self, name: &str) -> Option<TensorInfo> {
+        self.repo.meta(name).map(TensorInfo::from)
     }
 
     /// Iterates over all tensor names.
@@ -174,8 +165,8 @@ impl SafetensorsReader {
         Ok((buf, TensorInfo::from(meta)))
     }
 
-    /// Directly `pread`s tensor `name` into a unified-memory [`MetalBuffer`] without any extra
-    /// host copy, registering it in `residency` when supplied.
+    /// Directly `pread`s (or zero-copy maps on Apple Silicon) tensor `name` into a unified-memory
+    /// [`MetalBuffer`] without any extra host copy, registering it in `residency` when supplied.
     ///
     /// # Errors
     /// Returns [`MetalError`] on missing key, I/O error, or allocation failure.
@@ -185,27 +176,15 @@ impl SafetensorsReader {
         ctx: &MetalContext,
         residency: Option<&mut MetalResidencySet>,
     ) -> Result<(MetalBuffer, TensorInfo), MetalError> {
-        let meta = self
+        let (meta, raw) = self
             .repo
-            .meta(name)
-            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
-        let info = TensorInfo::from(meta);
-        let mut buf = ctx.alloc_buffer(info.byte_len)?;
-        if info.byte_len > 0 {
-            let dst = buf
-                .as_mut_bytes()?
-                .get_mut(..info.byte_len)
-                .ok_or_else(|| {
-                    MetalError::Shape("buffer smaller than tensor byte_len".to_owned())
-                })?;
-            self.repo
-                .read_into(name, dst)
-                .map_err(|e| MetalError::Safetensors(e.to_string()))?;
-        }
+            .load_buffer(ctx.backend(), name)
+            .map_err(|e| MetalError::Safetensors(e.to_string()))?;
+        let buf = MetalBuffer::from_inner(raw);
         if let Some(res) = residency {
             res.add_buffer(&buf);
         }
-        Ok((buf, info))
+        Ok((buf, TensorInfo::from(&meta)))
     }
 
     /// Loads tensor `name` into an `F32` [`MetalBuffer`], converting from `BF16`/`F16` if needed.
@@ -218,17 +197,20 @@ impl SafetensorsReader {
         ctx: &MetalContext,
         residency: Option<&mut MetalResidencySet>,
     ) -> Result<(MetalBuffer, Vec<usize>), MetalError> {
-        let info = self
-            .infos
-            .get(name)
-            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?
-            .clone();
-        if info.dtype == "F32" {
+        let meta = self
+            .repo
+            .meta(name)
+            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
+        if meta.dtype_str() == "F32" {
             let (buf, info) = self.load_raw_buffer(name, ctx, residency)?;
             return Ok((buf, info.shape));
         }
-        let (vals, shape) = self.load_f32_vec(name)?;
-        let buf = ctx.buffer_from_slice(&vals)?;
+        let shape = meta.shape.clone();
+        let raw = self
+            .repo
+            .load_f32_buffer(ctx.backend(), name)
+            .map_err(|e| MetalError::Safetensors(e.to_string()))?;
+        let buf = MetalBuffer::from_inner(raw);
         if let Some(res) = residency {
             res.add_buffer(&buf);
         }
@@ -260,51 +242,17 @@ impl SafetensorsReader {
     /// # Errors
     /// Returns [`MetalError`] on missing key or unsupported dtype.
     pub fn load_f32_vec(&self, name: &str) -> Result<(Vec<f32>, Vec<usize>), MetalError> {
-        let (raw, info) = self.read_raw_bytes(name)?;
-        let vals: Vec<f32> = match info.dtype.as_str() {
-            "F32" => {
-                let (chunks, rem) = raw.as_chunks::<4>();
-                if !rem.is_empty() {
-                    return Err(MetalError::Safetensors(format!(
-                        "tensor '{name}' F32 payload length {} not divisible by 4",
-                        raw.len()
-                    )));
-                }
-                chunks.iter().map(|c| f32::from_le_bytes(*c)).collect()
-            }
-            "BF16" => {
-                let (chunks, rem) = raw.as_chunks::<2>();
-                if !rem.is_empty() {
-                    return Err(MetalError::Safetensors(format!(
-                        "tensor '{name}' BF16 payload length {} not divisible by 2",
-                        raw.len()
-                    )));
-                }
-                chunks
-                    .iter()
-                    .map(|c| bf16::from_le_bytes(*c).to_f32())
-                    .collect()
-            }
-            "F16" => {
-                let (chunks, rem) = raw.as_chunks::<2>();
-                if !rem.is_empty() {
-                    return Err(MetalError::Safetensors(format!(
-                        "tensor '{name}' F16 payload length {} not divisible by 2",
-                        raw.len()
-                    )));
-                }
-                chunks
-                    .iter()
-                    .map(|c| f16::from_le_bytes(*c).to_f32())
-                    .collect()
-            }
-            other => {
-                return Err(MetalError::Safetensors(format!(
-                    "tensor '{name}' has unsupported dtype '{other}' for F32 load"
-                )));
-            }
-        };
-        Ok((vals, info.shape))
+        let shape = self
+            .repo
+            .meta(name)
+            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?
+            .shape
+            .clone();
+        let vals = self
+            .repo
+            .load_f32_vec(name)
+            .map_err(|e| MetalError::Safetensors(e.to_string()))?;
+        Ok((vals, shape))
     }
 
     /// Loads a linear projection (`{prefix}.weight` + optional `{prefix}.bias`), automatically

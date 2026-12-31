@@ -2519,8 +2519,8 @@ fn metal_e2e_safetensors_reader_multi_dtype_quantized_and_layout_transposes() ->
     assert!(!reader.is_empty());
     assert!(reader.contains("dense.weight"));
     assert_eq!(
-        reader.tensor_info("vec_f16").map(|i| i.dtype.as_str()),
-        Some("F16")
+        reader.tensor_info("vec_f16").map(|i| i.dtype),
+        Some("F16".to_owned())
     );
 
     // Shape-checked F32 load succeeds on exact shape and rejects wrong shape.

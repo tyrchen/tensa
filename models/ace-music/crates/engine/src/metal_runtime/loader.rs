@@ -3,26 +3,29 @@
 //! (`clade:RFC-109`, `clade:DES-438`).
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
 use half::{bf16, f16};
-use rayon::prelude::*;
 use serde::Serialize;
-use tensa_core::SafetensorsRepo;
+use tensa_core::{SafetensorsRepo, ShardTensorMeta};
 
+pub use crate::metal_runtime::quant_pack::{
+    QUANT_GROUP_SIZE, quantize_bf16_to_int4_g32, quantize_bf16_to_int8_g32,
+};
 use crate::{
     core::WeightPrecision,
     metal_runtime::{
         MetalError, MetalResult,
         context::{MetalBuffer, MetalContext, MetalResidencySet},
         quant_cache::QuantCache,
+        quant_pack::{
+            bytes_to_bf16_vec, quantize_bf16_to_int4_g32_cached, quantize_bf16_to_int8_g32_cached,
+            with_bias,
+        },
     },
 };
-
-/// Fixed quantization group size matching upstream `ACE-Music-V1-Flash` checkpoints.
-pub const QUANT_GROUP_SIZE: usize = 32;
 
 /// Metadata for a tensor stored inside one of the opened `.safetensors` files.
 #[derive(Debug, Clone)]
@@ -33,6 +36,16 @@ pub struct TensorInfo {
     pub shape: Vec<usize>,
     /// Raw byte length of the tensor payload.
     pub byte_len: usize,
+}
+
+impl From<&ShardTensorMeta> for TensorInfo {
+    fn from(meta: &ShardTensorMeta) -> Self {
+        Self {
+            dtype: meta.dtype_str().to_owned(),
+            shape: meta.shape.clone(),
+            byte_len: meta.len_bytes,
+        }
+    }
 }
 
 /// High-level summary of an opened `.safetensors` checkpoint.
@@ -119,42 +132,23 @@ impl LinearWeight {
     /// Total GPU bytes occupied by this linear layer.
     #[must_use]
     pub fn byte_len(&self) -> usize {
+        let bias_bytes =
+            |bias: &Option<MetalBuffer>| bias.as_ref().map_or(0, MetalBuffer::byte_len);
         match self {
-            Self::Bf16 { weight, bias, .. } => {
-                weight.byte_len()
-                    + match bias {
-                        Some(b) => b.byte_len(),
-                        None => 0,
-                    }
-            }
+            Self::Bf16 { weight, bias, .. } => weight.byte_len() + bias_bytes(bias),
             Self::Int8G32 {
                 weight,
                 scales,
                 bias,
                 ..
-            } => {
-                weight.byte_len()
-                    + scales.byte_len()
-                    + match bias {
-                        Some(b) => b.byte_len(),
-                        None => 0,
-                    }
-            }
+            } => weight.byte_len() + scales.byte_len() + bias_bytes(bias),
             Self::Int4G32 {
                 packed,
                 scales,
                 q_biases,
                 bias,
                 ..
-            } => {
-                packed.byte_len()
-                    + scales.byte_len()
-                    + q_biases.byte_len()
-                    + match bias {
-                        Some(b) => b.byte_len(),
-                        None => 0,
-                    }
-            }
+            } => packed.byte_len() + scales.byte_len() + q_biases.byte_len() + bias_bytes(bias),
         }
     }
 
@@ -202,8 +196,6 @@ impl LinearWeight {
 #[derive(Debug)]
 pub struct SafetensorsReader {
     repo: SafetensorsRepo,
-    tensors: HashMap<String, TensorInfo>,
-    metadata_keys: Vec<String>,
     quant_cache: Option<QuantCache>,
 }
 
@@ -213,7 +205,11 @@ impl SafetensorsReader {
     /// # Errors
     /// Returns [`MetalError::Io`] or [`MetalError::Safetensors`].
     pub fn open(path: &Path) -> MetalResult<Self> {
-        Self::open_sharded(&[path.to_path_buf()])
+        let repo = SafetensorsRepo::open_file(path)?;
+        Ok(Self {
+            repo,
+            quant_cache: None,
+        })
     }
 
     /// Opens a single `.safetensors` file with an attached on-disk pre-quantized weight cache
@@ -240,23 +236,8 @@ impl SafetensorsReader {
     /// Returns [`MetalError::Io`] or [`MetalError::Safetensors`].
     pub fn open_sharded(paths: &[PathBuf]) -> MetalResult<Self> {
         let repo = SafetensorsRepo::open_files(paths)?;
-        let mut tensors = HashMap::with_capacity(repo.len());
-        for name in repo.tensor_names() {
-            if let Some(meta) = repo.meta(name) {
-                tensors.insert(
-                    name.to_owned(),
-                    TensorInfo {
-                        dtype: meta.dtype_str().to_owned(),
-                        shape: meta.shape.clone(),
-                        byte_len: meta.len_bytes,
-                    },
-                );
-            }
-        }
         Ok(Self {
             repo,
-            tensors,
-            metadata_keys: Vec::new(),
             quant_cache: None,
         })
     }
@@ -265,16 +246,22 @@ impl SafetensorsReader {
     /// sibling `.scales` and `.biases` tensors).
     #[must_use]
     pub fn is_mlx_int4(&self, weight_name: &str) -> bool {
-        let Some(info) = self.tensors.get(weight_name) else {
+        let Some(meta) = self.repo.meta(weight_name) else {
             return false;
         };
-        if info.dtype != "U32" || info.shape.len() != 2 {
+        if meta.dtype_str() != "U32" || meta.shape.len() != 2 {
             return false;
         }
         let Some(prefix) = weight_name.strip_suffix(".weight") else {
             return false;
         };
         self.contains(&format!("{prefix}.scales")) && self.contains(&format!("{prefix}.biases"))
+    }
+
+    fn require_meta(&self, name: &str) -> MetalResult<&ShardTensorMeta> {
+        self.repo
+            .meta(name)
+            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))
     }
 
     fn load_mlx_meta_as_g32(
@@ -284,14 +271,11 @@ impl SafetensorsReader {
         out_features: usize,
         in_features: usize,
     ) -> MetalResult<MetalBuffer> {
-        let info = self
-            .tensors
-            .get(name)
-            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
-        let &[rows, cols] = info.shape.as_slice() else {
+        let meta = self.require_meta(name)?;
+        let &[rows, cols] = meta.shape.as_slice() else {
             return Err(MetalError::Shape(format!(
                 "expected 2D MLX quant meta '{name}', got {:?}",
-                info.shape
+                meta.shape
             )));
         };
         if rows != out_features {
@@ -300,10 +284,10 @@ impl SafetensorsReader {
             )));
         }
         let g32_cols = in_features / QUANT_GROUP_SIZE;
-        if cols == g32_cols && info.dtype == "BF16" {
+        if cols == g32_cols && meta.dtype_str() == "BF16" {
             return self.load_buffer(ctx, name);
         }
-        let raw_bf16: Vec<bf16> = if info.dtype == "BF16" {
+        let raw_bf16: Vec<bf16> = if meta.dtype_str() == "BF16" {
             bytes_to_bf16_vec(&self.read_raw_bytes(name)?)?
         } else {
             self.load_f32_vec(name)?
@@ -333,14 +317,11 @@ impl SafetensorsReader {
         weight_name: &str,
         bias: Option<MetalBuffer>,
     ) -> MetalResult<LinearWeight> {
-        let info = self
-            .tensors
-            .get(weight_name)
-            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{weight_name}'")))?;
-        let &[out_features, packed_cols] = info.shape.as_slice() else {
+        let meta = self.require_meta(weight_name)?;
+        let &[out_features, packed_cols] = meta.shape.as_slice() else {
             return Err(MetalError::Shape(format!(
                 "expected 2D U32 weight '{weight_name}', got {:?}",
-                info.shape
+                meta.shape
             )));
         };
         let in_features = packed_cols.saturating_mul(8);
@@ -368,16 +349,10 @@ impl SafetensorsReader {
         first_weight: &str,
         second_weight: &str,
     ) -> MetalResult<LinearWeight> {
-        let info_a = self
-            .tensors
-            .get(first_weight)
-            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{first_weight}'")))?;
-        let info_b = self
-            .tensors
-            .get(second_weight)
-            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{second_weight}'")))?;
+        let meta_a = self.require_meta(first_weight)?;
+        let meta_b = self.require_meta(second_weight)?;
         let (&[out_a, cols_a], &[out_b, cols_b]) =
-            (info_a.shape.as_slice(), info_b.shape.as_slice())
+            (meta_a.shape.as_slice(), meta_b.shape.as_slice())
         else {
             return Err(MetalError::Shape(format!(
                 "expected 2D U32 weights for '{first_weight}'/'{second_weight}'"
@@ -391,12 +366,12 @@ impl SafetensorsReader {
         }
         let in_features = cols_a.saturating_mul(8);
         let out_features = out_a.saturating_add(out_b);
-        let total_packed_bytes = info_a.byte_len.saturating_add(info_b.byte_len);
+        let total_packed_bytes = meta_a.len_bytes.saturating_add(meta_b.len_bytes);
         let mut packed = ctx.alloc_buffer(total_packed_bytes)?;
         if total_packed_bytes > 0 {
             let dst = packed.as_mut_bytes()?;
-            let (dst_a, rest) = dst.split_at_mut(info_a.byte_len);
-            let dst_b = rest.get_mut(..info_b.byte_len).ok_or_else(|| {
+            let (dst_a, rest) = dst.split_at_mut(meta_a.len_bytes);
+            let dst_b = rest.get_mut(..meta_b.len_bytes).ok_or_else(|| {
                 MetalError::Shape("stacked MLX packed buffer shorter than payload".to_owned())
             })?;
             self.repo.read_into(first_weight, dst_a)?;
@@ -432,14 +407,14 @@ impl SafetensorsReader {
 
     /// Returns metadata for tensor `name`, if present.
     #[must_use]
-    pub fn info(&self, name: &str) -> Option<&TensorInfo> {
-        self.tensors.get(name)
+    pub fn info(&self, name: &str) -> Option<TensorInfo> {
+        self.repo.meta(name).map(TensorInfo::from)
     }
 
     /// Whether tensor `name` exists in the checkpoint.
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
-        self.tensors.contains_key(name)
+        self.repo.contains(name)
     }
 
     /// Produces a summary of tensor counts, dtypes, and payload sizes.
@@ -447,41 +422,36 @@ impl SafetensorsReader {
     pub fn summary(&self) -> CheckpointSummary {
         let mut dtype_breakdown: BTreeMap<String, (usize, u64)> = BTreeMap::new();
         let mut total_bytes = 0u64;
-        for info in self.tensors.values() {
-            let b = u64::try_from(info.byte_len).unwrap_or(u64::MAX);
+        for name in self.repo.tensor_names() {
+            let Some(meta) = self.repo.meta(name) else {
+                continue;
+            };
+            let b = u64::try_from(meta.len_bytes).unwrap_or(u64::MAX);
             total_bytes = total_bytes.saturating_add(b);
-            let entry = dtype_breakdown.entry(info.dtype.clone()).or_insert((0, 0));
+            let entry = dtype_breakdown
+                .entry(meta.dtype_str().to_owned())
+                .or_insert((0, 0));
             entry.0 += 1;
             entry.1 = entry.1.saturating_add(b);
         }
+        let mut metadata_keys: Vec<String> = self.repo.metadata().keys().cloned().collect();
+        metadata_keys.sort();
         CheckpointSummary {
-            total_tensors: self.tensors.len(),
+            total_tensors: self.repo.len(),
             total_bytes,
             dtype_breakdown,
-            metadata_keys: self.metadata_keys.clone(),
+            metadata_keys,
         }
     }
 
-    /// Directly `pread`s tensor `name` into a newly allocated unified-memory [`MetalBuffer`].
+    /// Directly `pread`s (or zero-copy maps on Apple Silicon) tensor `name` into a unified-memory
+    /// [`MetalBuffer`].
     ///
     /// # Errors
     /// Returns [`MetalError::Safetensors`] if missing or [`MetalError::Io`] on read failure.
     pub fn load_buffer(&self, ctx: &MetalContext, name: &str) -> MetalResult<MetalBuffer> {
-        let info = self
-            .tensors
-            .get(name)
-            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
-        let mut buf = ctx.alloc_buffer(info.byte_len)?;
-        if info.byte_len > 0 {
-            let dst = buf
-                .as_mut_bytes()?
-                .get_mut(..info.byte_len)
-                .ok_or_else(|| {
-                    MetalError::Shape("buffer shorter than tensor payload".to_owned())
-                })?;
-            self.repo.read_into(name, dst)?;
-        }
-        Ok(buf)
+        let (_, raw) = self.repo.load_buffer(ctx.backend(), name)?;
+        Ok(MetalBuffer::from_inner(raw))
     }
 
     /// Reads raw bytes of tensor `name` into host memory (useful for small vectors or
@@ -492,6 +462,60 @@ impl SafetensorsReader {
     pub fn read_raw_bytes(&self, name: &str) -> MetalResult<Vec<u8>> {
         let (_, bytes) = self.repo.read_vec(name)?;
         Ok(bytes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn quantize_cached_or_pack(
+        &self,
+        ctx: &MetalContext,
+        precision: WeightPrecision,
+        cache_key: &str,
+        out_features: usize,
+        in_features: usize,
+        bias: Option<MetalBuffer>,
+        load_bf16: impl FnOnce() -> MetalResult<Vec<bf16>>,
+    ) -> MetalResult<LinearWeight> {
+        if let Some(ref cache) = self.quant_cache {
+            let hit = match precision {
+                WeightPrecision::Int8 => {
+                    cache.try_load_int8(ctx, cache_key, out_features, in_features, None)?
+                }
+                WeightPrecision::Int4 => {
+                    cache.try_load_int4(ctx, cache_key, out_features, in_features, None)?
+                }
+                WeightPrecision::Bf16 => None,
+            };
+            if let Some(w) = hit {
+                return Ok(with_bias(w, bias));
+            }
+        }
+        let bf16_vals = load_bf16()?;
+        match precision {
+            WeightPrecision::Int8 => quantize_bf16_to_int8_g32_cached(
+                ctx,
+                &bf16_vals,
+                out_features,
+                in_features,
+                bias,
+                self.quant_cache.as_ref(),
+                cache_key,
+            ),
+            WeightPrecision::Int4 => quantize_bf16_to_int4_g32_cached(
+                ctx,
+                &bf16_vals,
+                out_features,
+                in_features,
+                bias,
+                self.quant_cache.as_ref(),
+                cache_key,
+            ),
+            WeightPrecision::Bf16 => Ok(LinearWeight::Bf16 {
+                weight: ctx.buffer_from_slice(&bf16_vals)?,
+                bias,
+                in_features,
+                out_features,
+            }),
+        }
     }
 
     /// Loads a 2D BF16 linear layer `[out_features, in_features]` into [`LinearWeight`], applying
@@ -507,40 +531,34 @@ impl SafetensorsReader {
         bias_name: Option<&str>,
         precision: WeightPrecision,
     ) -> MetalResult<LinearWeight> {
-        let info = self
-            .tensors
-            .get(weight_name)
-            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{weight_name}'")))?;
-        if info.dtype != "BF16" {
+        let meta = self.require_meta(weight_name)?;
+        if meta.dtype_str() != "BF16" {
             return Err(MetalError::Safetensors(format!(
                 "expected BF16 for '{weight_name}', got '{}'",
-                info.dtype
+                meta.dtype_str()
             )));
         }
-        let &[out_features, in_features] = info.shape.as_slice() else {
+        let &[out_features, in_features] = meta.shape.as_slice() else {
             return Err(MetalError::Shape(format!(
                 "expected 2D matrix for '{weight_name}', got {:?}",
-                info.shape
+                meta.shape
             )));
         };
 
         let bias = match bias_name {
             Some(bname) if self.contains(bname) => {
-                let binfo = self
-                    .tensors
-                    .get(bname)
-                    .ok_or_else(|| MetalError::Safetensors(format!("missing bias '{bname}'")))?;
-                if binfo.dtype != "BF16" {
+                let bmeta = self.require_meta(bname)?;
+                if bmeta.dtype_str() != "BF16" {
                     return Err(MetalError::Safetensors(format!(
                         "expected BF16 bias '{bname}', got '{}'",
-                        binfo.dtype
+                        bmeta.dtype_str()
                     )));
                 }
-                if binfo.shape.as_slice() != [out_features] || binfo.byte_len != out_features * 2 {
+                if bmeta.shape.as_slice() != [out_features] || bmeta.len_bytes != out_features * 2 {
                     return Err(MetalError::Shape(format!(
                         "bias '{bname}' shape {:?} ({}B) != [{out_features}] ({}B)",
-                        binfo.shape,
-                        binfo.byte_len,
+                        bmeta.shape,
+                        bmeta.len_bytes,
                         out_features * 2
                     )));
                 }
@@ -549,59 +567,25 @@ impl SafetensorsReader {
             _ => None,
         };
 
-        if self.is_mlx_int4(weight_name) {
-            return self.load_mlx_int4_linear(ctx, weight_name, bias);
+        if precision == WeightPrecision::Bf16 {
+            let weight = self.load_buffer(ctx, weight_name)?;
+            return Ok(LinearWeight::Bf16 {
+                weight,
+                bias,
+                in_features,
+                out_features,
+            });
         }
 
-        match precision {
-            WeightPrecision::Bf16 => {
-                let weight = self.load_buffer(ctx, weight_name)?;
-                Ok(LinearWeight::Bf16 {
-                    weight,
-                    bias,
-                    in_features,
-                    out_features,
-                })
-            }
-            WeightPrecision::Int8 => {
-                if let Some(ref cache) = self.quant_cache
-                    && let Some(hit) =
-                        cache.try_load_int8(ctx, weight_name, out_features, in_features, None)?
-                {
-                    return Ok(with_bias(hit, bias));
-                }
-                let raw = self.read_raw_bytes(weight_name)?;
-                let bf16_vals = bytes_to_bf16_vec(&raw)?;
-                quantize_bf16_to_int8_g32_cached(
-                    ctx,
-                    &bf16_vals,
-                    out_features,
-                    in_features,
-                    bias,
-                    self.quant_cache.as_ref(),
-                    weight_name,
-                )
-            }
-            WeightPrecision::Int4 => {
-                if let Some(ref cache) = self.quant_cache
-                    && let Some(hit) =
-                        cache.try_load_int4(ctx, weight_name, out_features, in_features, None)?
-                {
-                    return Ok(with_bias(hit, bias));
-                }
-                let raw = self.read_raw_bytes(weight_name)?;
-                let bf16_vals = bytes_to_bf16_vec(&raw)?;
-                quantize_bf16_to_int4_g32_cached(
-                    ctx,
-                    &bf16_vals,
-                    out_features,
-                    in_features,
-                    bias,
-                    self.quant_cache.as_ref(),
-                    weight_name,
-                )
-            }
-        }
+        self.quantize_cached_or_pack(
+            ctx,
+            precision,
+            weight_name,
+            out_features,
+            in_features,
+            bias,
+            || bytes_to_bf16_vec(&self.read_raw_bytes(weight_name)?),
+        )
     }
 
     /// Loads and vertically stacks two 2D BF16 linear weights `[n_a, K]` and `[n_b, K]` into a
@@ -617,25 +601,20 @@ impl SafetensorsReader {
         second_weight: &str,
         precision: WeightPrecision,
     ) -> MetalResult<LinearWeight> {
-        let info_a = self
-            .tensors
-            .get(first_weight)
-            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{first_weight}'")))?;
-        let info_b = self
-            .tensors
-            .get(second_weight)
-            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{second_weight}'")))?;
-        if info_a.dtype != "BF16" || info_b.dtype != "BF16" {
+        let meta_a = self.require_meta(first_weight)?;
+        let meta_b = self.require_meta(second_weight)?;
+        if meta_a.dtype_str() != "BF16" || meta_b.dtype_str() != "BF16" {
             return Err(MetalError::Safetensors(format!(
                 "expected BF16 for '{first_weight}'/'{second_weight}', got '{}'/'{}'",
-                info_a.dtype, info_b.dtype
+                meta_a.dtype_str(),
+                meta_b.dtype_str()
             )));
         }
-        let (&[out_a, in_a], &[out_b, in_b]) = (info_a.shape.as_slice(), info_b.shape.as_slice())
+        let (&[out_a, in_a], &[out_b, in_b]) = (meta_a.shape.as_slice(), meta_b.shape.as_slice())
         else {
             return Err(MetalError::Shape(format!(
                 "expected 2D matrices for '{first_weight}'/'{second_weight}', got {:?}/{:?}",
-                info_a.shape, info_b.shape
+                meta_a.shape, meta_b.shape
             )));
         };
         if in_a != in_b {
@@ -646,64 +625,40 @@ impl SafetensorsReader {
         let out_features = out_a.saturating_add(out_b);
         let in_features = in_a;
 
-        match precision {
-            WeightPrecision::Bf16 => {
-                let total_bytes = info_a.byte_len.saturating_add(info_b.byte_len);
-                let mut weight = ctx.alloc_buffer(total_bytes)?;
-                if total_bytes > 0 {
-                    let dst = weight.as_mut_bytes()?;
-                    let (dst_a, rest) = dst.split_at_mut(info_a.byte_len);
-                    let dst_b = rest.get_mut(..info_b.byte_len).ok_or_else(|| {
-                        MetalError::Shape("stacked weight buffer shorter than payload".to_owned())
-                    })?;
-                    self.repo.read_into(first_weight, dst_a)?;
-                    self.repo.read_into(second_weight, dst_b)?;
-                }
-                Ok(LinearWeight::Bf16 {
-                    weight,
-                    bias: None,
-                    in_features,
-                    out_features,
-                })
+        if precision == WeightPrecision::Bf16 {
+            let total_bytes = meta_a.len_bytes.saturating_add(meta_b.len_bytes);
+            let mut weight = ctx.alloc_buffer(total_bytes)?;
+            if total_bytes > 0 {
+                let dst = weight.as_mut_bytes()?;
+                let (dst_a, rest) = dst.split_at_mut(meta_a.len_bytes);
+                let dst_b = rest.get_mut(..meta_b.len_bytes).ok_or_else(|| {
+                    MetalError::Shape("stacked weight buffer shorter than payload".to_owned())
+                })?;
+                self.repo.read_into(first_weight, dst_a)?;
+                self.repo.read_into(second_weight, dst_b)?;
             }
-            WeightPrecision::Int8 | WeightPrecision::Int4 => {
-                let cache_key = format!("{first_weight}+{second_weight}");
-                if let Some(ref cache) = self.quant_cache {
-                    let hit = if matches!(precision, WeightPrecision::Int8) {
-                        cache.try_load_int8(ctx, &cache_key, out_features, in_features, None)?
-                    } else {
-                        cache.try_load_int4(ctx, &cache_key, out_features, in_features, None)?
-                    };
-                    if let Some(w) = hit {
-                        return Ok(w);
-                    }
-                }
+            return Ok(LinearWeight::Bf16 {
+                weight,
+                bias: None,
+                in_features,
+                out_features,
+            });
+        }
+
+        let cache_key = format!("{first_weight}+{second_weight}");
+        self.quantize_cached_or_pack(
+            ctx,
+            precision,
+            &cache_key,
+            out_features,
+            in_features,
+            None,
+            || {
                 let mut raw = self.read_raw_bytes(first_weight)?;
                 raw.extend_from_slice(&self.read_raw_bytes(second_weight)?);
-                let bf16_vals = bytes_to_bf16_vec(&raw)?;
-                if matches!(precision, WeightPrecision::Int8) {
-                    quantize_bf16_to_int8_g32_cached(
-                        ctx,
-                        &bf16_vals,
-                        out_features,
-                        in_features,
-                        None,
-                        self.quant_cache.as_ref(),
-                        &cache_key,
-                    )
-                } else {
-                    quantize_bf16_to_int4_g32_cached(
-                        ctx,
-                        &bf16_vals,
-                        out_features,
-                        in_features,
-                        None,
-                        self.quant_cache.as_ref(),
-                        &cache_key,
-                    )
-                }
-            }
-        }
+                bytes_to_bf16_vec(&raw)
+            },
+        )
     }
 
     /// Loads and vertically stacks two 2D (or `[R, C, 1]`) linear weights of any float dtype
@@ -718,32 +673,26 @@ impl SafetensorsReader {
         second_weight: &str,
         precision: WeightPrecision,
     ) -> MetalResult<LinearWeight> {
-        let info_a = self
-            .tensors
-            .get(first_weight)
-            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{first_weight}'")))?;
-        let info_b = self
-            .tensors
-            .get(second_weight)
-            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{second_weight}'")))?;
+        let meta_a = self.require_meta(first_weight)?;
+        let meta_b = self.require_meta(second_weight)?;
         if self.is_mlx_int4(first_weight) && self.is_mlx_int4(second_weight) {
             return self.load_stacked_mlx_int4_linear(ctx, first_weight, second_weight);
         }
-        if info_a.dtype == "BF16"
-            && info_b.dtype == "BF16"
-            && info_a.shape.len() == 2
-            && info_b.shape.len() == 2
+        if meta_a.dtype_str() == "BF16"
+            && meta_b.dtype_str() == "BF16"
+            && meta_a.shape.len() == 2
+            && meta_b.shape.len() == 2
         {
             return self.load_stacked_bf16_linear(ctx, first_weight, second_weight, precision);
         }
         let (&(out_a, in_a), &(out_b, in_b)) =
-            match (info_a.shape.as_slice(), info_b.shape.as_slice()) {
+            match (meta_a.shape.as_slice(), meta_b.shape.as_slice()) {
                 (&[ra, ca] | &[ra, ca, 1], &[rb, cb] | &[rb, cb, 1]) => (&(ra, ca), &(rb, cb)),
                 _ => {
                     return Err(MetalError::Shape(format!(
                         "expected 2D or [R, C, 1] tensors for '{first_weight}'/'{second_weight}', \
                          got {:?}/{:?}",
-                        info_a.shape, info_b.shape
+                        meta_a.shape, meta_b.shape
                     )));
                 }
             };
@@ -773,47 +722,13 @@ impl SafetensorsReader {
         }
     }
 
-    /// Reads tensor `name` into a host `Vec<f32>`, converting from `F32`, `BF16`, or `F16`.
+    /// Reads tensor `name` into a host `Vec<f32>`, converting from `F32`, `BF16`, `F16`, or
+    /// `F8_E4M3`.
     ///
     /// # Errors
     /// Returns [`MetalError`] if the tensor is missing or has an unsupported float dtype.
     pub fn load_f32_vec(&self, name: &str) -> MetalResult<Vec<f32>> {
-        let info = self
-            .tensors
-            .get(name)
-            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
-        let raw = self.read_raw_bytes(name)?;
-        match info.dtype.as_str() {
-            "F32" => {
-                let (chunks, rem) = raw.as_chunks::<4>();
-                if !rem.is_empty() {
-                    return Err(MetalError::Safetensors(format!(
-                        "F32 tensor '{name}' byte length not divisible by 4"
-                    )));
-                }
-                Ok(chunks.iter().copied().map(f32::from_le_bytes).collect())
-            }
-            "BF16" => {
-                let vals = bytes_to_bf16_vec(&raw)?;
-                Ok(vals.into_iter().map(bf16::to_f32).collect())
-            }
-            "F16" => {
-                let (chunks, rem) = raw.as_chunks::<2>();
-                if !rem.is_empty() {
-                    return Err(MetalError::Safetensors(format!(
-                        "F16 tensor '{name}' byte length not divisible by 2"
-                    )));
-                }
-                Ok(chunks
-                    .iter()
-                    .copied()
-                    .map(|b| f16::from_le_bytes(b).to_f32())
-                    .collect())
-            }
-            other => Err(MetalError::Safetensors(format!(
-                "expected float tensor for '{name}', got '{other}'"
-            ))),
-        }
+        Ok(self.repo.load_f32_vec(name)?)
     }
 
     /// Loads tensor `name` into a unified-memory `f32` [`MetalBuffer`].
@@ -821,15 +736,12 @@ impl SafetensorsReader {
     /// # Errors
     /// Returns [`MetalError`] on missing tensor, unsupported dtype, or allocation failure.
     pub fn load_f32_buffer(&self, ctx: &MetalContext, name: &str) -> MetalResult<MetalBuffer> {
-        let info = self
-            .tensors
-            .get(name)
-            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
-        if info.dtype == "F32" {
+        let meta = self.require_meta(name)?;
+        if meta.dtype_str() == "F32" {
             return self.load_buffer(ctx, name);
         }
-        let vals = self.load_f32_vec(name)?;
-        Ok(ctx.buffer_from_slice(&vals)?)
+        let raw = self.repo.load_f32_buffer(ctx.backend(), name)?;
+        Ok(MetalBuffer::from_inner(raw))
     }
 
     /// Loads tensor `name` into a unified-memory `bf16` [`MetalBuffer`].
@@ -837,19 +749,8 @@ impl SafetensorsReader {
     /// # Errors
     /// Returns [`MetalError`] on missing tensor, unsupported dtype, or allocation failure.
     pub fn load_bf16_buffer(&self, ctx: &MetalContext, name: &str) -> MetalResult<MetalBuffer> {
-        let info = self
-            .tensors
-            .get(name)
-            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
-        if info.dtype == "BF16" {
-            return self.load_buffer(ctx, name);
-        }
-        let vals: Vec<bf16> = self
-            .load_f32_vec(name)?
-            .into_iter()
-            .map(bf16::from_f32)
-            .collect();
-        Ok(ctx.buffer_from_slice(&vals)?)
+        let raw = self.repo.load_bf16_converting(ctx.backend(), name)?;
+        Ok(MetalBuffer::from_inner(raw))
     }
 
     /// Loads tensor `name` into a unified-memory `f16` [`MetalBuffer`].
@@ -857,11 +758,8 @@ impl SafetensorsReader {
     /// # Errors
     /// Returns [`MetalError`] on missing tensor, unsupported dtype, or allocation failure.
     pub fn load_f16_buffer(&self, ctx: &MetalContext, name: &str) -> MetalResult<MetalBuffer> {
-        let info = self
-            .tensors
-            .get(name)
-            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
-        if info.dtype == "F16" {
+        let meta = self.require_meta(name)?;
+        if meta.dtype_str() == "F16" {
             return self.load_buffer(ctx, name);
         }
         let vals: Vec<f16> = self
@@ -886,11 +784,8 @@ impl SafetensorsReader {
         transpose_2d: bool,
         precision: WeightPrecision,
     ) -> MetalResult<LinearWeight> {
-        let info = self
-            .tensors
-            .get(weight_name)
-            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{weight_name}'")))?;
-        let (raw_rows, raw_cols) = match info.shape.as_slice() {
+        let meta = self.require_meta(weight_name)?;
+        let (raw_rows, raw_cols) = match meta.shape.as_slice() {
             &[r, c] | &[r, c, 1] => (r, c),
             other => {
                 return Err(MetalError::Shape(format!(
@@ -912,20 +807,17 @@ impl SafetensorsReader {
             };
             return self.load_mlx_int4_linear(ctx, weight_name, bias);
         }
-        if !transpose_2d && info.dtype == "BF16" && info.shape.len() == 2 {
+        if !transpose_2d && meta.dtype_str() == "BF16" && meta.shape.len() == 2 {
             return self.load_bf16_linear(ctx, weight_name, bias_name, precision);
         }
 
         let bias = match bias_name {
             Some(bname) if self.contains(bname) => {
-                let binfo = self
-                    .tensors
-                    .get(bname)
-                    .ok_or_else(|| MetalError::Safetensors(format!("missing bias '{bname}'")))?;
-                if binfo.shape.as_slice() != [out_features] {
+                let bmeta = self.require_meta(bname)?;
+                if bmeta.shape.as_slice() != [out_features] {
                     return Err(MetalError::Shape(format!(
                         "bias '{bname}' shape {:?} != [{out_features}]",
-                        binfo.shape
+                        bmeta.shape
                     )));
                 }
                 Some(self.load_bf16_buffer(ctx, bname)?)
@@ -949,339 +841,24 @@ impl SafetensorsReader {
             bf16_vals.extend(vals_f32.into_iter().map(bf16::from_f32));
         }
 
-        match precision {
-            WeightPrecision::Bf16 => {
-                let weight = ctx.buffer_from_slice(&bf16_vals)?;
-                Ok(LinearWeight::Bf16 {
-                    weight,
-                    bias,
-                    in_features,
-                    out_features,
-                })
-            }
-            WeightPrecision::Int8 => quantize_bf16_to_int8_g32_cached(
-                ctx,
-                &bf16_vals,
-                out_features,
-                in_features,
+        if precision == WeightPrecision::Bf16 {
+            return Ok(LinearWeight::Bf16 {
+                weight: ctx.buffer_from_slice(&bf16_vals)?,
                 bias,
-                self.quant_cache.as_ref(),
-                weight_name,
-            ),
-            WeightPrecision::Int4 => quantize_bf16_to_int4_g32_cached(
-                ctx,
-                &bf16_vals,
-                out_features,
                 in_features,
-                bias,
-                self.quant_cache.as_ref(),
-                weight_name,
-            ),
+                out_features,
+            });
         }
-    }
-}
-
-fn with_bias(weight: LinearWeight, bias: Option<MetalBuffer>) -> LinearWeight {
-    match weight {
-        LinearWeight::Bf16 {
-            weight,
-            in_features,
+        self.quantize_cached_or_pack(
+            ctx,
+            precision,
+            weight_name,
             out_features,
-            ..
-        } => LinearWeight::Bf16 {
-            weight,
+            in_features,
             bias,
-            in_features,
-            out_features,
-        },
-        LinearWeight::Int8G32 {
-            weight,
-            scales,
-            in_features,
-            out_features,
-            ..
-        } => LinearWeight::Int8G32 {
-            weight,
-            scales,
-            bias,
-            in_features,
-            out_features,
-        },
-        LinearWeight::Int4G32 {
-            packed,
-            scales,
-            q_biases,
-            in_features,
-            out_features,
-            ..
-        } => LinearWeight::Int4G32 {
-            packed,
-            scales,
-            q_biases,
-            bias,
-            in_features,
-            out_features,
-        },
+            || Ok(bf16_vals),
+        )
     }
-}
-
-fn bytes_to_bf16_vec(bytes: &[u8]) -> MetalResult<Vec<bf16>> {
-    let (chunks, rem) = bytes.as_chunks::<2>();
-    if !rem.is_empty() {
-        return Err(MetalError::Safetensors(
-            "BF16 tensor byte length must be even".to_owned(),
-        ));
-    }
-    Ok(chunks.iter().copied().map(bf16::from_le_bytes).collect())
-}
-
-/// Quantizes a row-major BF16 weight matrix `[out_features, in_features]` into group-32 symmetric
-/// INT8 (`LinearWeight::Int8G32`) in parallel across rows via `rayon`.
-///
-/// # Errors
-/// Returns [`MetalError::Shape`] if `in_features` is not a multiple of 32 or slice length
-/// mismatches.
-pub fn quantize_bf16_to_int8_g32(
-    ctx: &MetalContext,
-    weights: &[bf16],
-    out_features: usize,
-    in_features: usize,
-    bias: Option<MetalBuffer>,
-) -> MetalResult<LinearWeight> {
-    quantize_bf16_to_int8_g32_cached(ctx, weights, out_features, in_features, bias, None, "")
-}
-
-fn quantize_bf16_to_int8_g32_cached(
-    ctx: &MetalContext,
-    weights: &[bf16],
-    out_features: usize,
-    in_features: usize,
-    bias: Option<MetalBuffer>,
-    cache: Option<&QuantCache>,
-    cache_key: &str,
-) -> MetalResult<LinearWeight> {
-    if !in_features.is_multiple_of(QUANT_GROUP_SIZE) {
-        return Err(MetalError::Shape(format!(
-            "in_features={in_features} must be a multiple of {QUANT_GROUP_SIZE}"
-        )));
-    }
-    if weights.len() != out_features.saturating_mul(in_features) {
-        return Err(MetalError::Shape(format!(
-            "weight len {} != {out_features} * {in_features}",
-            weights.len()
-        )));
-    }
-    if let Some(ref b) = bias
-        && b.byte_len() < out_features.saturating_mul(2)
-    {
-        return Err(MetalError::Shape(format!(
-            "bias buffer too small: {}B < {}B",
-            b.byte_len(),
-            out_features.saturating_mul(2)
-        )));
-    }
-    let groups_per_row = in_features / QUANT_GROUP_SIZE;
-    let mut q_weights = vec![0i8; weights.len()];
-    let mut scales = vec![bf16::ZERO; out_features.saturating_mul(groups_per_row)];
-
-    q_weights
-        .par_chunks_exact_mut(in_features)
-        .zip(scales.par_chunks_exact_mut(groups_per_row))
-        .zip(weights.par_chunks_exact(in_features))
-        .try_for_each(|((q_row, s_row), w_row)| -> MetalResult<()> {
-            for (g, (src_g, dst_g)) in w_row
-                .as_chunks::<QUANT_GROUP_SIZE>()
-                .0
-                .iter()
-                .zip(q_row.as_chunks_mut::<QUANT_GROUP_SIZE>().0.iter_mut())
-                .enumerate()
-            {
-                let mut max_abs = 0.0f32;
-                for &v in src_g {
-                    let f = v.to_f32();
-                    if !f.is_finite() {
-                        return Err(MetalError::Safetensors(
-                            "non-finite BF16 weight encountered during INT8 quantization"
-                                .to_owned(),
-                        ));
-                    }
-                    max_abs = max_abs.max(f.abs());
-                }
-                let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
-                let scale_bf16 = bf16::from_f32(scale);
-                let eff_scale = scale_bf16.to_f32();
-                let inv = if eff_scale > 0.0 {
-                    1.0 / eff_scale
-                } else {
-                    0.0
-                };
-                if let Some(slot) = s_row.get_mut(g) {
-                    *slot = scale_bf16;
-                }
-                for (&v, dst) in src_g.iter().zip(dst_g.iter_mut()) {
-                    #[allow(clippy::cast_possible_truncation)]
-                    {
-                        *dst = (v.to_f32() * inv).round().clamp(-127.0, 127.0) as i8;
-                    }
-                }
-            }
-            Ok(())
-        })?;
-
-    let weight_buf = ctx.buffer_from_slice(&q_weights)?;
-    let scales_buf = ctx.buffer_from_slice(&scales)?;
-    if let Some(c) = cache
-        && !c.is_hit()
-        && !cache_key.is_empty()
-    {
-        let w_bytes: Vec<u8> = q_weights.iter().map(|&v| v.to_le_bytes()[0]).collect();
-        let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
-        c.stage_int8(cache_key, w_bytes, s_bytes, out_features, in_features);
-    }
-    Ok(LinearWeight::Int8G32 {
-        weight: weight_buf,
-        scales: scales_buf,
-        bias,
-        in_features,
-        out_features,
-    })
-}
-
-/// Quantizes a row-major BF16 weight matrix `[out_features, in_features]` into group-32 affine
-/// INT4 (`LinearWeight::Int4G32`, `w = float(q) * scale + q_bias`, 8 unsigned nibbles per `u32`)
-/// in parallel across rows via `rayon`.
-///
-/// # Errors
-/// Returns [`MetalError::Shape`] if `in_features` is not a multiple of 32 or slice length
-/// mismatches.
-pub fn quantize_bf16_to_int4_g32(
-    ctx: &MetalContext,
-    weights: &[bf16],
-    out_features: usize,
-    in_features: usize,
-    bias: Option<MetalBuffer>,
-) -> MetalResult<LinearWeight> {
-    quantize_bf16_to_int4_g32_cached(ctx, weights, out_features, in_features, bias, None, "")
-}
-
-fn quantize_bf16_to_int4_g32_cached(
-    ctx: &MetalContext,
-    weights: &[bf16],
-    out_features: usize,
-    in_features: usize,
-    bias: Option<MetalBuffer>,
-    cache: Option<&QuantCache>,
-    cache_key: &str,
-) -> MetalResult<LinearWeight> {
-    if !in_features.is_multiple_of(QUANT_GROUP_SIZE) {
-        return Err(MetalError::Shape(format!(
-            "in_features={in_features} must be a multiple of {QUANT_GROUP_SIZE}"
-        )));
-    }
-    if weights.len() != out_features.saturating_mul(in_features) {
-        return Err(MetalError::Shape(format!(
-            "weight len {} != {out_features} * {in_features}",
-            weights.len()
-        )));
-    }
-    if let Some(ref b) = bias
-        && b.byte_len() < out_features.saturating_mul(2)
-    {
-        return Err(MetalError::Shape(format!(
-            "bias buffer too small: {}B < {}B",
-            b.byte_len(),
-            out_features.saturating_mul(2)
-        )));
-    }
-    let groups_per_row = in_features / QUANT_GROUP_SIZE;
-    let words_per_row = in_features / 8;
-    let mut packed = vec![0u32; out_features.saturating_mul(words_per_row)];
-    let mut scales = vec![bf16::ZERO; out_features.saturating_mul(groups_per_row)];
-    let mut q_biases = vec![bf16::ZERO; out_features.saturating_mul(groups_per_row)];
-
-    packed
-        .par_chunks_exact_mut(words_per_row)
-        .zip(scales.par_chunks_exact_mut(groups_per_row))
-        .zip(q_biases.par_chunks_exact_mut(groups_per_row))
-        .zip(weights.par_chunks_exact(in_features))
-        .try_for_each(|(((p_row, s_row), b_row), w_row)| -> MetalResult<()> {
-            for (g, (src_g, dst_words)) in w_row
-                .as_chunks::<QUANT_GROUP_SIZE>()
-                .0
-                .iter()
-                .zip(p_row.as_chunks_mut::<4>().0.iter_mut())
-                .enumerate()
-            {
-                let mut min_v = f32::INFINITY;
-                let mut max_v = f32::NEG_INFINITY;
-                for &v in src_g {
-                    let f = v.to_f32();
-                    if !f.is_finite() {
-                        return Err(MetalError::Safetensors(
-                            "non-finite BF16 weight encountered during INT4 quantization"
-                                .to_owned(),
-                        ));
-                    }
-                    min_v = min_v.min(f);
-                    max_v = max_v.max(f);
-                }
-                let span = max_v - min_v;
-                let scale_bf16 = bf16::from_f32(if span > 0.0 { span / 15.0 } else { 1.0 });
-                let bias_bf16 = bf16::from_f32(min_v);
-                let eff_scale = scale_bf16.to_f32();
-                let eff_bias = bias_bf16.to_f32();
-                let inv = if span > 0.0 && eff_scale > 0.0 {
-                    1.0 / eff_scale
-                } else {
-                    0.0
-                };
-                if let Some(slot) = s_row.get_mut(g) {
-                    *slot = scale_bf16;
-                }
-                if let Some(slot) = b_row.get_mut(g) {
-                    *slot = bias_bf16;
-                }
-                for (chunk, dst_word) in src_g.as_chunks::<8>().0.iter().zip(dst_words.iter_mut()) {
-                    let mut word = 0u32;
-                    for (nib, &val) in chunk.iter().enumerate() {
-                        let q = ((val.to_f32() - eff_bias) * inv).round().clamp(0.0, 15.0);
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                        let q_u32 = q as u32;
-                        word |= (q_u32 & 0xF) << (nib * 4);
-                    }
-                    *dst_word = word;
-                }
-            }
-            Ok(())
-        })?;
-
-    let packed_buf = ctx.buffer_from_slice(&packed)?;
-    let scales_buf = ctx.buffer_from_slice(&scales)?;
-    let biases_buf = ctx.buffer_from_slice(&q_biases)?;
-    if let Some(c) = cache
-        && !c.is_hit()
-        && !cache_key.is_empty()
-    {
-        let p_bytes: Vec<u8> = packed.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let b_bytes: Vec<u8> = q_biases.iter().flat_map(|v| v.to_le_bytes()).collect();
-        c.stage_int4(
-            cache_key,
-            p_bytes,
-            s_bytes,
-            b_bytes,
-            out_features,
-            in_features,
-        );
-    }
-    Ok(LinearWeight::Int4G32 {
-        packed: packed_buf,
-        scales: scales_buf,
-        q_biases: biases_buf,
-        bias,
-        in_features,
-        out_features,
-    })
 }
 
 #[cfg(test)]

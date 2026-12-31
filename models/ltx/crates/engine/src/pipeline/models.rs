@@ -8,7 +8,10 @@ use std::{
 
 use serde::Serialize;
 use tensa_core::RepoPath;
-use tensa_hub::{HubOptions, download_exact_files_to_dir};
+use tensa_hub::{
+    HubOptions, default_hf_cache_dir, download_exact_files_to_dir, read_hf_token_file,
+};
+use tensa_model_kit::hub::find_local_model_dir;
 
 use crate::pipeline::PipelineError;
 
@@ -61,7 +64,9 @@ pub struct ModelComponentStatus {
     pub ready: bool,
 }
 
-/// Returns the default local cache directory for LTX-2.5 weights (`~/.cache/ltx/models/LTX-2.5`).
+/// Returns the default local cache directory for LTX-2.5 weights (`~/.cache/ltx/models/LTX-2.5`),
+/// also discovering legacy `~/.cache/ltfx/models/LTX-2.5` or standard Hugging Face Hub cache
+/// snapshots via [`tensa_model_kit::hub::find_local_model_dir`].
 #[must_use]
 pub fn default_models_dir() -> PathBuf {
     if let Ok(env_dir) = std::env::var("LTX_MODELS_DIR")
@@ -77,6 +82,19 @@ pub fn default_models_dir() -> PathBuf {
     let legacy = home.join(".cache/ltfx/models/LTX-2.5");
     if legacy.exists() {
         return legacy;
+    }
+    if let Some(cached) = find_local_model_dir(
+        HF_REPO_ID,
+        &default_hf_cache_dir(),
+        "main",
+        &[],
+        |candidate| {
+            ModelRegistry::new(candidate.to_path_buf())
+                .ensure_ready(false, false)
+                .is_ok()
+        },
+    ) {
+        return cached;
     }
     primary
 }
@@ -210,22 +228,16 @@ impl ModelRegistry {
         Ok(self.paths())
     }
 
-    /// Resolves a Hugging Face bearer token from `HF_TOKEN` or `~/.cache/huggingface/token`.
+    /// Resolves a Hugging Face bearer token from `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, or
+    /// `~/.cache/huggingface/token` via `tensa-hub`.
     #[must_use]
     pub fn resolve_hf_token() -> Option<String> {
-        if let Ok(tok) = std::env::var("HF_TOKEN")
-            && !tok.trim().is_empty()
-        {
-            return Some(tok.trim().to_owned());
-        }
-        let path = dirs::home_dir()?.join(".cache/huggingface/token");
-        let text = fs::read_to_string(path).ok()?;
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_owned())
-        }
+        std::env::var("HF_TOKEN")
+            .or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(read_hf_token_file)
     }
 
     /// Downloads any missing or partially downloaded LTX-2.5 8-bit weights with HTTP Range resume
@@ -237,13 +249,12 @@ impl ModelRegistry {
     where
         F: FnMut(&str, u64, u64),
     {
-        let token = Self::resolve_hf_token().ok_or_else(|| {
-            PipelineError::Download(
-                "HF_TOKEN not set and ~/.cache/huggingface/token not found".to_owned(),
-            )
-        })?;
         let mut opts = HubOptions::from_env(None, false);
-        opts.token = Some(token.into());
+        if opts.token.is_none() {
+            return Err(PipelineError::Download(
+                "HF_TOKEN not set and ~/.cache/huggingface/token not found".to_owned(),
+            ));
+        }
         opts.show_progress = false;
 
         let statuses = self.status();
