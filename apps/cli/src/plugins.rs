@@ -5,90 +5,98 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use tensa_server::host::ModelSpec;
+use tensa_server::host::{ModelSpec, Preload};
 use tensa_server_builtins::{self as host, serve};
 
 use crate::ServeArgs;
 #[cfg(feature = "qwen4")]
 use crate::hub::{HubOptions, resolve_or_download_model};
 
-/// Returns the explicit model IDs requested via CLI `--*-model-dir` / `--lm-model` / `--tts-model`
-/// flags so `tensa serve --preload` loads only the user's requested models rather than every
-/// auto-discovered checkpoint in `HF_HOME` (`clade:RES-312`).
-pub fn explicit_serve_model_ids(args: &ServeArgs) -> Vec<String> {
+/// Resolves the [`Preload`] policy for `tensa serve` so `--preload` loads only explicitly
+/// requested `ModelManager`-managed models (and never tries to preload eager `--lm-model`
+/// routes or unrelated auto-discovered checkpoints in `HF_HOME`, `clade:RES-312`).
+pub fn resolve_serve_preload(args: &ServeArgs) -> Preload {
+    if !args.preload {
+        return Preload::None;
+    }
     let llm = &args.llm;
     let media = &args.media;
     let extra = &args.extra;
-    let mut ids = Vec::new();
-    #[cfg(feature = "train")]
-    if let Some(lm) = &extra.lm_model {
-        ids.push(extra.lm_model_id.clone().unwrap_or_else(|| lm.clone()));
-    }
+    let mut managed_ids = Vec::new();
     #[cfg(feature = "qwen4")]
     if llm.qwen4_model_dir.is_some() {
-        ids.push(llm.qwen4_model_id.clone());
+        managed_ids.push(llm.qwen4_model_id.clone());
     }
     #[cfg(feature = "gemma4")]
     if llm.gemma4_model_dir.is_some() {
-        ids.push(llm.gemma4_model_id.clone());
+        managed_ids.push(llm.gemma4_model_id.clone());
     }
     #[cfg(feature = "inkling2")]
     if llm.inkling2_model_dir.is_some() {
-        ids.push(llm.inkling2_model_id.clone());
+        managed_ids.push(llm.inkling2_model_id.clone());
     }
     #[cfg(feature = "nemotron")]
     if llm.nemotron_model_dir.is_some() {
-        ids.push(llm.nemotron_model_id.clone());
+        managed_ids.push(llm.nemotron_model_id.clone());
     }
     #[cfg(feature = "asr")]
     if media.asr_model_dir.is_some() {
-        ids.push(media.asr_model_id.clone());
+        managed_ids.push(media.asr_model_id.clone());
     }
     #[cfg(feature = "tts")]
     if media.tts_model.is_some() {
-        ids.push(media.tts_model_id.clone());
+        managed_ids.push(media.tts_model_id.clone());
     }
     #[cfg(feature = "indextts")]
     if media.indextts_model_dir.is_some() {
-        ids.push(media.indextts_model_id.clone());
+        managed_ids.push(media.indextts_model_id.clone());
     }
     #[cfg(feature = "cosyvoice3")]
     if media.cosyvoice3_model_dir.is_some() {
-        ids.push(media.cosyvoice3_model_id.clone());
+        managed_ids.push(media.cosyvoice3_model_id.clone());
     }
     #[cfg(feature = "f5tts")]
     if media.f5tts_model_dir.is_some() {
-        ids.push(media.f5tts_model_id.clone());
+        managed_ids.push(media.f5tts_model_id.clone());
     }
     #[cfg(feature = "music")]
     if media.music_model_dir.is_some() {
-        ids.push(media.music_model_id.clone());
+        managed_ids.push(media.music_model_id.clone());
     }
     #[cfg(feature = "video")]
     if media.video_model_dir.is_some() {
-        ids.push(media.video_model_id.clone());
+        managed_ids.push(media.video_model_id.clone());
     }
     #[cfg(feature = "video")]
     if media.wan_model_dir.is_some() {
-        ids.push(media.wan_model_id.clone());
+        managed_ids.push(media.wan_model_id.clone());
     }
     #[cfg(feature = "image")]
     if media.image_model_dir.is_some() {
-        ids.push(media.image_model_id.clone());
+        managed_ids.push(media.image_model_id.clone());
     }
     #[cfg(feature = "svg")]
     if media.svg_model_dir.is_some() {
-        ids.push(media.svg_model_id.clone());
+        managed_ids.push(media.svg_model_id.clone());
     }
     #[cfg(feature = "decide")]
     if extra.decider_model_dir.is_some() {
-        ids.push(extra.decider_model_id.clone());
+        managed_ids.push(extra.decider_model_id.clone());
     }
     #[cfg(feature = "embed")]
     if extra.embed_model_dir.is_some() {
-        ids.push(extra.embed_model_id.clone());
+        managed_ids.push(extra.embed_model_id.clone());
     }
-    ids
+    if !managed_ids.is_empty() {
+        Preload::Models(managed_ids)
+    } else if extra.lm_model.is_some() {
+        // `--lm-model` is mounted as an eager CausalLmService outside `ModelManager`; do not
+        // pass it to `Preload::Models` (which would fail lookup) and do not fall back to
+        // `Preload::Recommended` (which would load unrelated auto-discovered models).
+        Preload::None
+    } else {
+        Preload::Recommended
+    }
 }
 
 /// Resolve startup flags and offline cache candidates before opening the runtime.
@@ -846,5 +854,59 @@ mod tests {
         assert!(!explicit.is_auto_discovered());
         assert_eq!(explicit.path(), Some(incomplete.as_path()));
         Ok(())
+    }
+
+    #[test]
+    fn test_should_scope_preload_and_exclude_eager_lm_model() {
+        use clap::Parser;
+        use tensa_server::host::Preload;
+
+        let parse_serve = |argv: &[&str]| match crate::Cli::try_parse_from(argv).expect("cli") {
+            crate::Cli {
+                command: crate::Command::Serve(args),
+                ..
+            } => *args,
+            other => panic!("expected Serve, got {other:?}"),
+        };
+
+        // Bare `--preload` without explicit model flags preloads recommended models.
+        let bare = parse_serve(&["tensa", "serve", "--preload"]);
+        assert!(matches!(
+            super::resolve_serve_preload(&bare),
+            Preload::Recommended
+        ));
+
+        // `--preload` with only `--lm-model` must NOT pass the eager LM ID to ModelManager
+        // and must NOT fall back to Preload::Recommended.
+        let lm_only = parse_serve(&[
+            "tensa",
+            "serve",
+            "--preload",
+            "--lm-model",
+            "/tmp/qwen3",
+            "--lm-model-id",
+            "qwen3-1.7b-bf16",
+        ]);
+        assert!(matches!(
+            super::resolve_serve_preload(&lm_only),
+            Preload::None
+        ));
+
+        // `--preload` with both `--lm-model` and a managed model only preloads the managed model.
+        let mixed = parse_serve(&[
+            "tensa",
+            "serve",
+            "--preload",
+            "--lm-model",
+            "/tmp/qwen3",
+            "--gemma4-model-dir",
+            "/tmp/gemma4",
+            "--gemma4-model-id",
+            "gemma4-e2b",
+        ]);
+        match super::resolve_serve_preload(&mixed) {
+            Preload::Models(ids) => assert_eq!(ids, vec!["gemma4-e2b".to_owned()]),
+            other => panic!("expected Preload::Models([gemma4-e2b]), got {other:?}"),
+        }
     }
 }
