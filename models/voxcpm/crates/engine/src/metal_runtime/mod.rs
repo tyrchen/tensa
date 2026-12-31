@@ -60,20 +60,16 @@ pub enum MetalError {
 
 impl From<tensa_core::BackendError> for MetalError {
     fn from(err: tensa_core::BackendError) -> Self {
-        match err {
-            tensa_core::BackendError::NoDevice => Self::NoDevice,
-            tensa_core::BackendError::Pipeline { name, reason } => {
-                if reason.contains("not found") {
-                    Self::MissingKernel(name)
-                } else {
-                    Self::Init(format!("{name}: {reason}"))
-                }
+        match tensa_model_kit::runtime::classify_backend_error(err, true) {
+            tensa_model_kit::runtime::BackendErrorClass::NoDevice => Self::NoDevice,
+            tensa_model_kit::runtime::BackendErrorClass::MissingKernel(name) => {
+                Self::MissingKernel(name)
             }
-            tensa_core::BackendError::Execution(msg) => Self::CommandBuffer(msg),
-            tensa_core::BackendError::InvalidArgs { kernel, reason } => {
-                Self::Shape(format!("{kernel}: {reason}"))
-            }
-            other => Self::Init(other.to_string()),
+            tensa_model_kit::runtime::BackendErrorClass::Execution(msg) => Self::CommandBuffer(msg),
+            tensa_model_kit::runtime::BackendErrorClass::Shape(msg) => Self::Shape(msg),
+            tensa_model_kit::runtime::BackendErrorClass::Io(source) => Self::Io(source),
+            tensa_model_kit::runtime::BackendErrorClass::Init(msg) => Self::Init(msg),
+            other => Self::Init(format!("{other:?}")),
         }
     }
 }
@@ -169,7 +165,6 @@ mod cuda_tests {
             "pad_or_concat_left_f32",
             "slice_time_f32",
             "dw_conv1d_f32",
-            "conv1d_k1_f32",
             "conv1d_general_f32",
             "conv_transpose1d_f32",
             "snake1d_f32",

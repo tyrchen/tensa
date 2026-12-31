@@ -896,3 +896,156 @@ fn decode_session_and_rollback_cuda() {
     };
     verify_decode_session_and_speculative_rollback(cuda);
 }
+
+// ============================================================================
+// 5. Shared Runtime Context, Tier, Scratch Arena & Error Classification
+// ============================================================================
+
+#[test]
+fn runtime_tier_metallib_bytes_and_error_classification() {
+    use tensa_core::{BackendError, MetalTier, TieredMetallib};
+    use tensa_model_kit::runtime::{
+        BackendErrorClass, RuntimeTier, classify_backend_error, selected_metallib_bytes,
+    };
+
+    assert_eq!(
+        RuntimeTier::from(MetalTier::Metal41),
+        RuntimeTier::Metal4Nax
+    );
+    assert_eq!(RuntimeTier::from(MetalTier::Metal4), RuntimeTier::Metal4Nax);
+    assert_eq!(RuntimeTier::from(MetalTier::Metal3), RuntimeTier::Metal3);
+    assert_eq!(
+        RuntimeTier::from(MetalTier::Metal2),
+        RuntimeTier::Metal2Compat
+    );
+    assert_eq!(RuntimeTier::Cuda.to_string(), "NVIDIA CUDA (NVRTC)");
+
+    let m = TieredMetallib {
+        name: "test",
+        metal2: Some(&[1u8; 20]),
+        metal3: &[2u8; 30],
+        metal4: Some(&[3u8; 40]),
+        metal41: None,
+    };
+    assert_eq!(selected_metallib_bytes(&m, MetalTier::Metal2), 20);
+    assert_eq!(selected_metallib_bytes(&m, MetalTier::Metal3), 30);
+    assert_eq!(selected_metallib_bytes(&m, MetalTier::Metal4), 40);
+    assert_eq!(selected_metallib_bytes(&m, MetalTier::Metal41), 40);
+
+    assert!(matches!(
+        classify_backend_error(BackendError::NoDevice, true),
+        BackendErrorClass::NoDevice
+    ));
+    assert!(matches!(
+        classify_backend_error(
+            BackendError::Pipeline {
+                name: "k".to_owned(),
+                reason: "symbol not found".to_owned(),
+            },
+            true
+        ),
+        BackendErrorClass::MissingKernel(ref s) if s == "k"
+    ));
+    assert!(matches!(
+        classify_backend_error(
+            BackendError::Pipeline {
+                name: "k".to_owned(),
+                reason: "compile failed".to_owned(),
+            },
+            true
+        ),
+        BackendErrorClass::Init(ref s) if s == "k: compile failed"
+    ));
+    assert!(matches!(
+        classify_backend_error(
+            BackendError::Pipeline {
+                name: "k".to_owned(),
+                reason: "compile failed".to_owned(),
+            },
+            false
+        ),
+        BackendErrorClass::MissingKernel(ref s) if s == "k: compile failed"
+    ));
+    assert!(matches!(
+        classify_backend_error(
+            BackendError::InvalidArgs {
+                kernel: "op",
+                reason: "bad".to_owned(),
+            },
+            false
+        ),
+        BackendErrorClass::Shape(ref s) if s == "op: bad"
+    ));
+}
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
+#[test]
+fn runtime_gpu_context_and_scratch_arena_metal() {
+    use tensa_model_kit::runtime::{
+        BackendRuntime, GpuScratchArena, ModelGpuRuntime, ModelGpuRuntimeWithBf16, RuntimeTier,
+    };
+
+    let rt = ModelGpuRuntime::open_metal(&tensa_ops::TENSA_OPS_METALLIB, "bf16_gemm_nax", None)
+        .expect("open shared Metal GPU runtime");
+    assert!(rt.aot_metallib_bytes() > 0);
+    assert_eq!(rt.aot_metallib_kb(), rt.aot_metallib_bytes() / 1024);
+    assert_ne!(rt.tier(), RuntimeTier::Cuda);
+
+    let arena = GpuScratchArena::new(rt.inner(), 4096).expect("arena");
+    assert_eq!(arena.capacity(), 4096);
+    assert_eq!(arena.used_bytes(), 0);
+    let s1 = arena.alloc_elems::<f32>(32).expect("alloc f32");
+    assert_eq!(s1.byte_len(), 128);
+    assert!(arena.used_bytes() >= 128);
+    arena.reset();
+    assert_eq!(arena.used_bytes(), 0);
+
+    let with_bf16 = ModelGpuRuntimeWithBf16::from_runtime(rt).expect("with bf16");
+    assert!(
+        with_bf16
+            .shared_bf16()
+            .bf16_gemv_pipeline()
+            .max_threads_per_tg()
+            > 0
+    );
+
+    let dev = BackendRuntime::open_default_device().expect("default metal device");
+    let brt = BackendRuntime::from_shared_metallib(dev, &tensa_ops::TENSA_OPS_METALLIB, "test")
+        .expect("backend runtime");
+    assert!(brt.library_bytes() > 0);
+    let (dense, _quant) = brt
+        .load_shared_dense_and_quant_ops()
+        .expect("load dense+quant");
+    assert_eq!(dense.supports_nax(), brt.has_nax());
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn runtime_gpu_context_and_scratch_arena_cuda() {
+    use tensa_model_kit::runtime::{
+        BackendRuntime, GpuScratchArena, ModelGpuRuntime, ModelGpuRuntimeWithBf16, RuntimeTier,
+    };
+
+    let Some(cuda) = try_cuda_context() else {
+        return;
+    };
+    let rt =
+        ModelGpuRuntime::from_shared_cuda(Arc::clone(&cuda), &tensa_ops::TENSA_OPS_CUDA_BUNDLE)
+            .expect("open shared CUDA GPU runtime");
+    assert_eq!(rt.tier(), RuntimeTier::Cuda);
+    assert!(rt.aot_metallib_bytes() > 0);
+
+    let arena = GpuScratchArena::new(rt.inner(), 4096).expect("arena");
+    let _s1 = arena.alloc_elems::<f32>(32).expect("alloc f32");
+    arena.reset();
+    assert_eq!(arena.used_bytes(), 0);
+
+    let _with_bf16 = ModelGpuRuntimeWithBf16::from_runtime(rt).expect("with bf16");
+    let brt =
+        BackendRuntime::from_shared_cuda_bundle(cuda, &tensa_ops::TENSA_OPS_CUDA_BUNDLE, "test")
+            .expect("backend runtime");
+    assert!(brt.library_bytes() > 0);
+    let _ = brt
+        .load_shared_dense_and_quant_ops()
+        .expect("load dense+quant");
+}

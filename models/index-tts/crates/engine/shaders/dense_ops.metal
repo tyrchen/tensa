@@ -667,14 +667,3 @@ kernel void im2col_1d_bf16(
     }
     col[(ulong(b) * ulong(t_out) + ulong(to)) * ulong(total_kc) + ulong(kc)] = v;
 }
-
-/// Copies `count` bf16 elements from `src` to `dst`.
-kernel void copy_bf16(
-    device const itts_bf16_t* src [[buffer(0)]],
-    device itts_bf16_t* dst [[buffer(1)]],
-    constant uint& count [[buffer(2)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    if (gid >= count) return;
-    dst[gid] = src[gid];
-}

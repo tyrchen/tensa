@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use tensa_ops::SharedF32Ops;
+
 use crate::metal_runtime::{
     MetalError,
     context::{BufferSlice, CommandBatch, ComputePipeline, MetalBuffer, MetalContext},
@@ -13,13 +15,11 @@ type Pso = ComputePipeline;
 /// Snake1d, sample-rate FiLM conditioning).
 pub struct AudioVaeOps {
     ctx: Arc<MetalContext>,
+    shared_f32: SharedF32Ops,
     dummy_buf: MetalBuffer,
     pad_or_concat_left_f32: Pso,
     slice_time_f32: Pso,
     dw_conv1d_f32: Pso,
-    conv1d_k1_f32: Pso,
-    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-    conv1d_k1_sg_f32: Pso,
     conv1d_general_f32: Pso,
     conv_transpose1d_f32: Pso,
     #[cfg(all(target_os = "macos", not(feature = "cuda")))]
@@ -47,14 +47,12 @@ impl AudioVaeOps {
     /// # Errors
     /// Returns [`MetalError`] if any kernel fails to compile.
     pub fn new(ctx: Arc<MetalContext>) -> Result<Self, MetalError> {
+        let shared_f32 = ctx.load_shared_f32_ops()?;
         let dummy_buf = ctx.alloc_buffer(64)?;
         Ok(Self {
             pad_or_concat_left_f32: ctx.pipeline("pad_or_concat_left_f32")?,
             slice_time_f32: ctx.pipeline("slice_time_f32")?,
             dw_conv1d_f32: ctx.pipeline("dw_conv1d_f32")?,
-            conv1d_k1_f32: ctx.pipeline("conv1d_k1_f32")?,
-            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-            conv1d_k1_sg_f32: ctx.pipeline("conv1d_k1_sg_f32")?,
             conv1d_general_f32: ctx.pipeline("conv1d_general_f32")?,
             conv_transpose1d_f32: ctx.pipeline("conv_transpose1d_f32")?,
             #[cfg(all(target_os = "macos", not(feature = "cuda")))]
@@ -67,6 +65,7 @@ impl AudioVaeOps {
             tanh_f32: ctx.pipeline("tanh_f32")?,
             noise_block_f32: ctx.pipeline("noise_block_f32")?,
             ctx,
+            shared_f32,
             dummy_buf,
         })
     }
@@ -250,24 +249,27 @@ impl AudioVaeOps {
             batch.set_bytes(8, &has_bias);
             batch.dispatch_threads((c_out, t_out, 1), (32, 8, 1));
         } else if kernel_size == 1 && stride == 1 && dilation == 1 && groups == 1 {
-            // Fast pointwise tiled FP32 GEMM path
-            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-            if c_in >= 16 && c_out >= 16 && t_out >= 16 {
-                batch.set_pipeline(&self.conv1d_k1_sg_f32);
+            // Fast pointwise FP32 GEMV/GEMM delegated to `tensa-ops` (`SharedF32Ops`).
+            if t_out == 1 {
+                batch.set_pipeline(self.shared_f32.f32_gemv());
                 batch.set_slice(0, x);
                 batch.set_buffer(1, w, 0);
                 batch.set_buffer(2, bias_buf, 0);
                 batch.set_slice(3, y);
-                batch.set_bytes(4, &to_u);
-                batch.set_bytes(5, &ci_u);
-                batch.set_bytes(6, &co_u);
-                batch.set_bytes(7, &has_bias);
-                batch.dispatch_threadgroups(
-                    (c_out.div_ceil(32), t_out.div_ceil(32), 1),
-                    (128, 1, 1),
-                );
+                batch.set_bytes(4, &ci_u);
+                batch.set_bytes(5, &co_u);
+                batch.set_bytes(6, &has_bias);
+                batch.dispatch_threadgroups((c_out.div_ceil(4), 1, 1), (128, 1, 1));
             } else {
-                batch.set_pipeline(&self.conv1d_k1_f32);
+                let (pso, tile) = if let Some(nax) = self.shared_f32.f32_gemm_nax()
+                    && t_out >= 32
+                    && c_out >= 32
+                {
+                    (nax, 64usize)
+                } else {
+                    (self.shared_f32.f32_gemm(), 32usize)
+                };
+                batch.set_pipeline(pso);
                 batch.set_slice(0, x);
                 batch.set_buffer(1, w, 0);
                 batch.set_buffer(2, bias_buf, 0);
@@ -277,24 +279,8 @@ impl AudioVaeOps {
                 batch.set_bytes(6, &co_u);
                 batch.set_bytes(7, &has_bias);
                 batch.dispatch_threadgroups(
-                    (c_out.div_ceil(16), t_out.div_ceil(16), 1),
-                    (16, 16, 1),
-                );
-            }
-            #[cfg(feature = "cuda")]
-            {
-                batch.set_pipeline(&self.conv1d_k1_f32);
-                batch.set_slice(0, x);
-                batch.set_buffer(1, w, 0);
-                batch.set_buffer(2, bias_buf, 0);
-                batch.set_slice(3, y);
-                batch.set_bytes(4, &to_u);
-                batch.set_bytes(5, &ci_u);
-                batch.set_bytes(6, &co_u);
-                batch.set_bytes(7, &has_bias);
-                batch.dispatch_threadgroups(
-                    (c_out.div_ceil(16), t_out.div_ceil(16), 1),
-                    (16, 16, 1),
+                    (c_out.div_ceil(tile), t_out.div_ceil(tile), 1),
+                    (128, 1, 1),
                 );
             }
         } else {

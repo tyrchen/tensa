@@ -156,44 +156,6 @@ kernel void wan_gate_residual_bf16(
     }
 }
 
-/// RMSNorm over rows `[M, D]` with BF16 weight `[D]` (Wan QK-norm across full dim & UMT5 norm).
-/// Grid: (M, 1, 1), Threadgroup: (256, 1, 1).
-kernel void wan_rmsnorm_bf16(
-    device const bf16_t* x [[buffer(0)]],
-    device const bf16_t* weight [[buffer(1)]],
-    device bf16_t* out [[buffer(2)]],
-    constant uint& d_dim [[buffer(3)]],
-    constant float& eps [[buffer(4)]],
-    uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
-) {
-    threadgroup float s_sq[8];
-    ulong base = ulong(row) * ulong(d_dim);
-
-    float local_sq = 0.0f;
-    for (uint c = tid; c < d_dim; c += 256u) {
-        float v = bf16_to_f32(x[base + c]);
-        local_sq = fma(v, v, local_sq);
-    }
-    local_sq = simd_sum(local_sq);
-    if (lane == 0u) s_sq[sg] = local_sq;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float sq = (lane < 8u) ? s_sq[lane] : 0.0f;
-        sq = simd_sum(sq);
-        if (lane == 0u) s_sq[0] = sq;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float inv_rms = rsqrt(s_sq[0] / float(d_dim) + eps);
-    for (uint c = tid; c < d_dim; c += 256u) {
-        float v = bf16_to_f32(x[base + c]) * inv_rms * bf16_to_f32(weight[c]);
-        out[base + c] = f32_to_bf16(v);
-    }
-}
-
 /// In-place Wan 3D Factorized RoPE on `[L, H, D_h]` using `(cos, sin)` of shape `[L, D_h / 2]`.
 /// Grid: (L * H * (D_h / 2), 1, 1).
 kernel void wan_rope_3d_bf16(
@@ -498,22 +460,6 @@ kernel void wan_gated_gelu_bf16(
     uint end = min(idx4 + 4u, count);
     for (uint i = idx4; i < end; ++i) {
         out[i] = f32_to_bf16(gelu_tanh_f32(bf16_to_f32(a[i])) * bf16_to_f32(b[i]));
-    }
-}
-
-/// Elementwise BF16 add: `dst[i] = a[i] + b[i]` (4 elems/thread).
-kernel void wan_add_bf16(
-    device const bf16_t* a [[buffer(0)]],
-    device const bf16_t* b [[buffer(1)]],
-    device bf16_t* dst [[buffer(2)]],
-    constant uint& count [[buffer(3)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    uint idx4 = gid * 4u;
-    if (idx4 >= count) return;
-    uint end = min(idx4 + 4u, count);
-    for (uint i = idx4; i < end; ++i) {
-        dst[i] = f32_to_bf16(bf16_to_f32(a[i]) + bf16_to_f32(b[i]));
     }
 }
 

@@ -59,7 +59,8 @@ impl MetalOps {
     /// # Errors
     /// Returns [`MetalError`] if any shader pipeline fails to compile.
     pub fn new(ctx: Arc<MetalContext>) -> Result<Self, MetalError> {
-        let shared = SharedBf16Ops::for_runtime(&ctx)?;
+        let shared = ctx.load_shared_bf16_ops()?;
+        let shared_ops = ctx.load_shared_ops_library()?;
         Ok(Self {
             fsq_tanh_round_bf16: ctx.pipeline("fsq_tanh_round_bf16")?,
             masked_blend_bf16: ctx.pipeline("masked_blend_bf16")?,
@@ -72,7 +73,7 @@ impl MetalOps {
             cfm_cfg_euler_step: ctx.pipeline("cfm_cfg_euler_step")?,
             assemble_dit_tokens_bf16: ctx.pipeline("assemble_dit_tokens_bf16")?,
             slice_seq_tail_bf16: ctx.pipeline("slice_seq_tail_bf16")?,
-            copy_bf16: ctx.pipeline("copy_bf16")?,
+            copy_bf16: shared_ops.pipeline("infer_copy_bf16")?,
             apply_rope_bf16: ctx.pipeline("apply_rope_bf16")?,
             kv_cache_write_bf16: ctx.pipeline("kv_cache_write_bf16")?,
             split_qkv_rope_bf16: ctx.pipeline("split_qkv_rope_bf16")?,

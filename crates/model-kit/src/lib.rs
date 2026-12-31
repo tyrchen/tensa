@@ -16,11 +16,14 @@
 //!   [`sampler::SamplerConfig`].
 //! - [`hub`]: shared local/cached Hugging Face snapshot and weight-shard resolution helpers on top
 //!   of [`tensa_hub`] and [`tensa_core::CheckpointRoot`].
+//! - [`runtime`]: shared backend-generic GPU runtime context, tier, residency, scratch-arena, and
+//!   `BackendError` classification helpers.
 #![forbid(unsafe_code)]
 
 pub mod error;
 pub mod hub;
 pub mod kv_cache;
+pub mod runtime;
 pub mod sampler;
 pub mod transformer;
 pub mod weight_loader;
@@ -31,6 +34,17 @@ pub use hub::{
     find_local_model_dir, resolve_required_file, resolve_weight_shards,
 };
 pub use kv_cache::{KvCacheConfig, KvCacheSnapshot, KvDType, KvLayerLayout, UnifiedKvCache};
+#[cfg(any(feature = "cuda", target_os = "macos", target_os = "ios"))]
+pub use runtime::{
+    ActiveBackendResidencySet, ActiveBatch, ActiveBuffer, ActiveBufferSlice, ActiveDeviceContext,
+    ActiveInflightBatch, ActiveKernel, ActiveLibrary, ActiveModelRuntime, ActiveResidencySet,
+    ActiveScratchArena, GpuScratchArena, ModelGpuRuntime, ModelGpuRuntimeWithBf16,
+    with_autoreleasepool,
+};
+pub use runtime::{
+    BackendErrorClass, BackendRuntime, PodElement, RuntimeTier, classify_backend_error,
+    selected_metallib_bytes,
+};
 pub use sampler::{
     SamplerConfig, SamplingRng, apply_repetition_penalty,
     apply_window_frequency_repetition_penalty, argmax_logits, sample_from_distribution,

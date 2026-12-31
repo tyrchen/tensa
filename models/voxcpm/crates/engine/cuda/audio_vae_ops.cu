@@ -75,51 +75,6 @@ TENSA_KERNEL dw_conv1d_f32(
     y[static_cast<ulong>(t) * static_cast<ulong>(channels) + static_cast<ulong>(c)] = acc;
 }
 
-/// Pointwise 1D convolution (`K == 1, stride == 1, dilation == 1, groups == 1`):
-/// `Y[T, C_out] = X[T, C_in] @ W[C_out, C_in]^T + bias[C_out]`.
-/// Tiled 16x16x16 threadgroup GEMM in FP32.
-TENSA_KERNEL conv1d_k1_f32(
-    TENSA_GRID_PARAM,
-    const float* x,
-    const float* w,
-    const float* bias,
-    float* y,
-    uint t_len,
-    uint c_in,
-    uint c_out,
-    uint has_bias
-) {
-    constexpr uint TILE = 16;
-    __shared__ float sA[TILE][TILE];
-    __shared__ float sB[TILE][TILE];
-
-    const uint3 tgid = threadgroup_position_in_grid();
-    const uint3 lid = thread_position_in_threadgroup();
-
-    const uint row = tgid.y * TILE + lid.y;
-    const uint col = tgid.x * TILE + lid.x;
-
-    float acc = 0.0f;
-    for (uint k0 = 0; k0 < c_in; k0 += TILE) {
-        const uint ka = k0 + lid.x;
-        const uint kb = k0 + lid.y;
-        sA[lid.y][lid.x] = (row < t_len && ka < c_in) ? __ldg(x + static_cast<ulong>(row) * static_cast<ulong>(c_in) + static_cast<ulong>(ka)) : 0.0f;
-        // Load W[col_tile, kb]: thread (lid.x, lid.y) loads col = tgid.x*TILE + lid.x, k = k0 + lid.y
-        sB[lid.y][lid.x] = (col < c_out && kb < c_in) ? __ldg(w + static_cast<ulong>(col) * static_cast<ulong>(c_in) + static_cast<ulong>(kb)) : 0.0f;
-        __syncthreads();
-#pragma unroll
-        for (uint k = 0; k < TILE; ++k) {
-            acc = fmaf(sA[lid.y][k], sB[k][lid.x], acc);
-        }
-        __syncthreads();
-    }
-
-    if (row < t_len && col < c_out) {
-        if (has_bias != 0u) acc += bias[col];
-        y[static_cast<ulong>(row) * static_cast<ulong>(c_out) + static_cast<ulong>(col)] = acc;
-    }
-}
-
 /// General dense or grouped 1D convolution in MLX channel-last layout:
 /// - `x`: `[t_in, c_in]` (already padded)
 /// - `w`: `[c_out, K, c_in_per_group]`
