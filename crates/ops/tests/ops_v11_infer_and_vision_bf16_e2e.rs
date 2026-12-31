@@ -6937,11 +6937,28 @@ mod v11_e2e {
                 act,
             )?;
             cmd.commit_and_wait()?;
-            assert_eq!(
-                download_f32(&y_def, gemm_len)?,
-                download_f32(&y_std, gemm_len)?,
-                "zero-offset deform_conv2d must match conv2d bit-identically ({act:?})"
-            );
+            let got_def = download_f32(&y_def, gemm_len)?;
+            let got_std = download_f32(&y_std, gemm_len)?;
+            if fx.vision.has_conv2d_implicit_nax() {
+                // On Metal 4 NAX, `conv2d_nchw_bf16_w` runs the fused FP32-epilogue implicit-GEMM
+                // kernel (no intermediate BF16 truncation), whereas `deform_conv2d_3x3_nchw_bf16_w`
+                // materializes `gemm_bf16_scratch` before applying the activation.
+                let max_diff = got_def
+                    .iter()
+                    .zip(&got_std)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_diff <= 1e-2,
+                    "zero-offset deform_conv2d vs implicit-NAX conv2d max_diff={max_diff:.5} > \
+                     1e-2 ({act:?})"
+                );
+            } else {
+                assert_eq!(
+                    got_def, got_std,
+                    "zero-offset deform_conv2d must match conv2d bit-identically ({act:?})"
+                );
+            }
         }
         Ok(())
     }

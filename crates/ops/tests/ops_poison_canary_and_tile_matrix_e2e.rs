@@ -2723,12 +2723,8 @@ mod metal_e2e {
             &[bf16::NAN, bf16::from_f32(1e30)],
             "vec4 hd=128",
         )?;
-        // Metal 4 NAX path (s=19, hd=64): verify +1e30 isolation.
-        // NOTE: Production bug discovered in `sdpa_bwd_dq_lse_nax_bf16`
-        // (`train_bf16.metal:1350-1390`): multiplying masked `sDS` (0.0) against raw device `tK`
-        // leaks `0.0 * NaN = NaN` from future K positions into earlier causal rows; reported to
-        // coordinator for unified fix.
-        check_case(19, 9, 64, &[bf16::from_f32(1e30)], "nax hd=64")?;
+        // Metal 4 NAX path (s=19, hd=64): bit-exact isolation for both NaN and +1e30.
+        check_case(19, 9, 64, &[bf16::NAN, bf16::from_f32(1e30)], "nax hd=64")?;
         Ok(())
     }
 

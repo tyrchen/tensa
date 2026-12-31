@@ -328,6 +328,15 @@ impl<B: Backend> SharedVisionOps<B> {
         act: VisionActivation,
     ) -> Result<()> {
         let (h_out, w_out) = spec.output_hw()?;
+        if spec.batch == 0 || spec.c_in == 0 || spec.c_out == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "conv2d_nchw_bf16_w_residual",
+                reason: format!(
+                    "dimensions must be non-zero (batch={}, c_in={}, c_out={})",
+                    spec.batch, spec.c_in, spec.c_out
+                ),
+            });
+        }
         let m = spec.batch * h_out * w_out;
 
         if let Some(nax_k) = if spec.c_out <= 32 {
@@ -450,6 +459,15 @@ impl<B: Backend> SharedVisionOps<B> {
         act: VisionActivation,
     ) -> Result<()> {
         let (h_out, w_out) = spec.output_hw()?;
+        if spec.batch == 0 || spec.c_in == 0 || spec.c_out == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "conv2d_nhwc_bf16",
+                reason: format!(
+                    "dimensions must be non-zero (batch={}, c_in={}, c_out={})",
+                    spec.batch, spec.c_in, spec.c_out
+                ),
+            });
+        }
         let m = spec.batch * h_out * w_out;
         if let Some(nax_k) = &self.conv2d_implicit_nhwc_nax_bf16 {
             let params = ImplicitConvParams {
@@ -520,6 +538,15 @@ impl<B: Backend> SharedVisionOps<B> {
         act: VisionActivation,
     ) -> Result<()> {
         let (h_out, w_out) = spec.output_hw()?;
+        if spec.batch == 0 || spec.c_in == 0 || spec.c_out == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "conv2d_nchw_w8a16",
+                reason: format!(
+                    "dimensions must be non-zero (batch={}, c_in={}, c_out={})",
+                    spec.batch, spec.c_in, spec.c_out
+                ),
+            });
+        }
         let m = spec.batch * h_out * w_out;
 
         if let Some(nax_k) = if spec.c_out <= 32 {

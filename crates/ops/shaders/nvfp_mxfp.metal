@@ -1023,12 +1023,15 @@ kernel void nvfp_moe_build_tiles_u32(
     threadgroup atomic_uint tg_cnt[256];
     threadgroup uint tg_simt_off[256];
     threadgroup uint tg_nax_off[256];
-    threadgroup atomic_uint tg_cursor[256];
+    threadgroup uint tg_cursor[256];
+    threadgroup uint tg_e[128];
+    threadgroup uint tg_slot[128];
+    threadgroup uint tg_simt_total;
 
     atomic_store_explicit(&tg_cnt[tid], 0u, memory_order_relaxed);
     atomic_store_explicit(&tg_cnt[tid + 128u], 0u, memory_order_relaxed);
-    atomic_store_explicit(&tg_cursor[tid], 0u, memory_order_relaxed);
-    atomic_store_explicit(&tg_cursor[tid + 128u], 0u, memory_order_relaxed);
+    tg_cursor[tid] = 0u;
+    tg_cursor[tid + 128u] = 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint pairs = p.num_tokens * p.top_k;
@@ -1054,29 +1057,51 @@ kernel void nvfp_moe_build_tiles_u32(
             simt_running += n_simt;
             nax_running += n_nax;
         }
+        tg_simt_total = simt_running;
         TileCount[0] = simt_running;
         TileCount[1] = nax_running;
         TileCount[2] = simt_running + nax_running;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint simt_total = TileCount[0];
-    for (uint pair = tid; pair < pairs; pair += 128u) {
-        uint e = TopKIdx[pair];
-        if (e >= p.num_experts) continue;
-        uint slot = atomic_fetch_add_explicit(&tg_cursor[e], 1u, memory_order_relaxed);
-        uint c_tot = atomic_load_explicit(&tg_cnt[e], memory_order_relaxed);
-        uint block_idx = slot >> 3u;
-        uint lane8 = slot & 7u;
-        uint block_cnt = min(8u, c_tot - (slot & ~7u));
-        uint tile_idx = (block_cnt <= 2u)
-            ? tg_simt_off[e]
-            : (simt_total + tg_nax_off[e] + block_idx);
-        if (lane8 == 0u) {
-            Tiles[tile_idx].exp_id = e;
-            Tiles[tile_idx].cnt = block_cnt;
+    // Deterministic ascending-pair slot assignment via coalesced 128-wide chunks in TG SRAM so
+    // identical inputs always partition into identical SIMT vs NAX tiles (zero atomic race).
+    uint simt_total = tg_simt_total;
+    for (uint base = 0u; base < pairs; base += 128u) {
+        uint pair = base + tid;
+        uint e = (pair < pairs) ? TopKIdx[pair] : 0xffffffffu;
+        tg_e[tid] = e;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {
+            uint chunk = min(128u, pairs - base);
+            for (uint i = 0u; i < chunk; ++i) {
+                uint ei = tg_e[i];
+                if (ei < p.num_experts) {
+                    uint s = tg_cursor[ei];
+                    tg_cursor[ei] = s + 1u;
+                    tg_slot[i] = s;
+                }
+            }
         }
-        Tiles[tile_idx].p[lane8] = pair;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (pair < pairs && e < p.num_experts) {
+            uint slot = tg_slot[tid];
+            uint c_tot = atomic_load_explicit(&tg_cnt[e], memory_order_relaxed);
+            uint block_idx = slot >> 3u;
+            uint lane8 = slot & 7u;
+            uint block_cnt = min(8u, c_tot - (slot & ~7u));
+            uint tile_idx = (block_cnt <= 2u)
+                ? tg_simt_off[e]
+                : (simt_total + tg_nax_off[e] + block_idx);
+            if (lane8 == 0u) {
+                Tiles[tile_idx].exp_id = e;
+                Tiles[tile_idx].cnt = block_cnt;
+            }
+            Tiles[tile_idx].p[lane8] = pair;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
