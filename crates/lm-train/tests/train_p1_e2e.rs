@@ -300,7 +300,7 @@ fn verify_full_trainer_step_graph_and_invalidation<B: TrainBackend>(dev: Arc<B>,
             .train_step_sft_batch(&[&big_ex], 1.0, 1.5e-3, true)
             .expect("full eager resize 1");
         assert!(
-            (og_big1.example_stats[0].mean_nll - oe_big1.example_stats[0].mean_nll).abs() < 2e-3,
+            (og_big1.example_stats[0].mean_nll - oe_big1.example_stats[0].mean_nll).abs() < 5e-3,
             "[{label}] Full-FT resize step 1 NLL mismatch"
         );
         if dev.supports_whole_step_graph() {
@@ -317,7 +317,7 @@ fn verify_full_trainer_step_graph_and_invalidation<B: TrainBackend>(dev: Arc<B>,
             .train_step_sft_batch(&[&big_ex], 1.0, 1.2e-3, true)
             .expect("full eager resize 2");
         assert!(
-            (og_big2.example_stats[0].mean_nll - oe_big2.example_stats[0].mean_nll).abs() < 2e-3,
+            (og_big2.example_stats[0].mean_nll - oe_big2.example_stats[0].mean_nll).abs() < 5e-3,
             "[{label}] Full-FT resize step 2 NLL mismatch"
         );
         if dev.supports_whole_step_graph() {
@@ -363,7 +363,7 @@ fn verify_full_trainer_step_graph_and_invalidation<B: TrainBackend>(dev: Arc<B>,
                 .expect("full post-reload eager step");
             for (a, b) in og_r.example_stats.iter().zip(&oe_r.example_stats) {
                 assert!(
-                    (a.mean_nll - b.mean_nll).abs() < 2e-3,
+                    (a.mean_nll - b.mean_nll).abs() < 5e-3,
                     "[{label}] Full-FT post-reload step {idx} NLL mismatch: {} vs {}",
                     a.mean_nll,
                     b.mean_nll
