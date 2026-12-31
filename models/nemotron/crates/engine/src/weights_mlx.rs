@@ -16,7 +16,7 @@ use crate::{
         NemotronLinearTag, NemotronSideWeights, NemotronWeightBackend, NemotronWeightFormat,
         side_weights_bytes,
     },
-    weights_io::{load_mlx_quant_weight, load_shared_mlx_or_bf16, read_raw_bytes, to_bf16_bytes},
+    weights_io::{load_bf16_bytes, load_mlx_quant_weight, load_shared_mlx_or_bf16},
 };
 
 #[derive(Debug)]
@@ -83,11 +83,14 @@ fn load_mlx_marlin_3d_bufs<B: Backend>(
     bits: u32,
     group_size: u32,
 ) -> Result<(B::Buffer, B::Buffer)> {
-    let (_, _, w_bytes) = read_raw_bytes(repo, &format!("{prefix}.weight"))?;
-    let (s_dt, _, s_raw) = read_raw_bytes(repo, &format!("{prefix}.scales"))?;
-    let (z_dt, _, z_raw) = read_raw_bytes(repo, &format!("{prefix}.biases"))?;
-    let s_bf16 = to_bf16_bytes(&format!("{prefix}.scales"), s_dt, &s_raw)?;
-    let z_bf16 = to_bf16_bytes(&format!("{prefix}.biases"), z_dt, &z_raw)?;
+    let w_name = format!("{prefix}.weight");
+    let (_, w_bytes) = repo
+        .read_vec(&w_name)
+        .map_err(|e| NemotronError::Weights(format!("failed reading `{w_name}`: {e}")))?;
+    let groups = in_dim / (group_size as usize);
+    let sb_elems = num_experts * out_dim * groups;
+    let s_bf16 = load_bf16_bytes(repo, &format!("{prefix}.scales"), sb_elems)?;
+    let z_bf16 = load_bf16_bytes(repo, &format!("{prefix}.biases"), sb_elems)?;
     let rep = repack_affine_marlin_3d(
         &w_bytes,
         &s_bf16,
@@ -136,16 +139,8 @@ impl<B: Backend> MlxAffineWeights<B> {
         group_size: u32,
     ) -> Result<Self> {
         let d = cfg.hidden_size;
-        let embeddings = load_shared_mlx_or_bf16(
-            dev,
-            repo,
-            "backbone.embeddings",
-            cfg.vocab_size,
-            d,
-            bits,
-            group_size,
-            false,
-        )?;
+        let embeddings =
+            load_shared_mlx_or_bf16(dev, repo, "backbone.embeddings", cfg.vocab_size, d, false)?;
         let lm_head = if cfg.tie_word_embeddings {
             None
         } else {
@@ -155,8 +150,6 @@ impl<B: Backend> MlxAffineWeights<B> {
                 "lm_head",
                 cfg.vocab_size,
                 d,
-                bits,
-                group_size,
                 false,
             )?)
         };
@@ -184,8 +177,6 @@ impl<B: Backend> MlxAffineWeights<B> {
                         &format!("{pfx}.in_proj"),
                         cfg.mamba_in_proj_dim(),
                         d,
-                        bits,
-                        group_size,
                         true,
                     )?);
                     mamba_out.push(load_shared_mlx_or_bf16(
@@ -194,8 +185,6 @@ impl<B: Backend> MlxAffineWeights<B> {
                         &format!("{pfx}.out_proj"),
                         d,
                         cfg.mamba_d_inner(),
-                        bits,
-                        group_size,
                         true,
                     )?);
                 }
@@ -209,8 +198,6 @@ impl<B: Backend> MlxAffineWeights<B> {
                         &format!("{pfx}.q_proj"),
                         q_dim,
                         d,
-                        bits,
-                        group_size,
                         true,
                     )?);
                     attn_k.push(load_shared_mlx_or_bf16(
@@ -219,8 +206,6 @@ impl<B: Backend> MlxAffineWeights<B> {
                         &format!("{pfx}.k_proj"),
                         kv_dim,
                         d,
-                        bits,
-                        group_size,
                         true,
                     )?);
                     attn_v.push(load_shared_mlx_or_bf16(
@@ -229,8 +214,6 @@ impl<B: Backend> MlxAffineWeights<B> {
                         &format!("{pfx}.v_proj"),
                         kv_dim,
                         d,
-                        bits,
-                        group_size,
                         true,
                     )?);
                     attn_o.push(load_shared_mlx_or_bf16(
@@ -239,8 +222,6 @@ impl<B: Backend> MlxAffineWeights<B> {
                         &format!("{pfx}.o_proj"),
                         d,
                         q_dim,
-                        bits,
-                        group_size,
                         true,
                     )?);
                 }
@@ -314,8 +295,6 @@ impl<B: Backend> MlxAffineWeights<B> {
                                 &format!("{pfx}.shared_experts.up_proj"),
                                 i_sh,
                                 d,
-                                bits,
-                                group_size,
                                 true,
                             )?),
                             Some(load_shared_mlx_or_bf16(
@@ -324,8 +303,6 @@ impl<B: Backend> MlxAffineWeights<B> {
                                 &format!("{pfx}.shared_experts.down_proj"),
                                 d,
                                 i_sh,
-                                bits,
-                                group_size,
                                 true,
                             )?),
                         )
@@ -346,8 +323,6 @@ impl<B: Backend> MlxAffineWeights<B> {
                         &format!("{pfx}.up_proj"),
                         cfg.intermediate_size,
                         d,
-                        bits,
-                        group_size,
                         true,
                     )?);
                     mlp_down.push(load_shared_mlx_or_bf16(
@@ -356,8 +331,6 @@ impl<B: Backend> MlxAffineWeights<B> {
                         &format!("{pfx}.down_proj"),
                         d,
                         cfg.intermediate_size,
-                        bits,
-                        group_size,
                         true,
                     )?);
                 }

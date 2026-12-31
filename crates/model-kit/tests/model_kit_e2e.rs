@@ -16,9 +16,10 @@ use tensa_cpu::CpuContext;
 use tensa_model_kit::{
     AutoregressiveDecodeSession, KvCacheConfig, KvDType, KvLayerLayout, MlpActivation,
     ModelKitError, ModelWeightLoader, NormPlacement, SamplerConfig, SamplingRng,
-    TransformerBlockConfig, UnifiedKvCache, apply_repetition_penalty,
+    TransformerBlockConfig, UnifiedKvCache, WeightLoaderRef, apply_repetition_penalty,
     apply_window_frequency_repetition_penalty, argmax_logits, sample_from_distribution,
     sample_next_token, sample_next_token_lenient, truncated_candidates, truncated_distribution,
+    truncated_distribution_lenient, weight_loader,
 };
 use tensa_ops::{
     ActivationDType, LoadTimeQuantBits, SharedInferOps, SharedLinearWeight,
@@ -175,6 +176,97 @@ fn sampler_unique_and_window_frequency_repetition_penalties() {
     assert!((w_logits[2] - 3.0).abs() < 1e-6);
 }
 
+#[test]
+fn sampler_lenient_fast_distribution_parity_and_rng_state_roundtrip() {
+    let mut logits = vec![-12.0_f32; 2048];
+    for (i, v) in logits.iter_mut().enumerate() {
+        *v = -18.0 + ((i * 7919) % 100) as f32 * 0.05;
+    }
+    logits[10] = 9.5;
+    logits[42] = 9.1;
+    logits[100] = 8.4;
+    logits[500] = 7.2;
+    logits[999] = 6.0;
+
+    let recent = [10_u32, 42, 10];
+    for cfg in [
+        // Sharp top-p (hits fast 16-nat path).
+        SamplerConfig {
+            temperature: 0.7,
+            top_k: 0,
+            top_p: 0.95,
+            min_p: 0.0,
+            repetition_penalty: 1.15,
+            seed: 1,
+        },
+        // Top-k + top-p.
+        SamplerConfig {
+            temperature: 0.8,
+            top_k: 5,
+            top_p: 0.99,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            seed: 2,
+        },
+        // Min-p + top-p.
+        SamplerConfig {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 0.98,
+            min_p: 0.05,
+            repetition_penalty: 1.1,
+            seed: 3,
+        },
+        // Flat distribution (forces full-vocab fallback).
+        SamplerConfig {
+            temperature: 8.0,
+            top_k: 0,
+            top_p: 0.95,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            seed: 4,
+        },
+    ] {
+        let fast = truncated_distribution_lenient(&logits, &recent, &cfg).expect("lenient dist");
+        let mut penalized = logits.clone();
+        apply_repetition_penalty(&mut penalized, &recent, cfg.repetition_penalty);
+        let strict = truncated_distribution(&penalized, &cfg).expect("strict dist");
+        assert_eq!(fast.len(), strict.len());
+        for ((fi, fp), (si, sp)) in fast.iter().zip(strict.iter()) {
+            assert_eq!(fi, si);
+            assert!((fp - sp).abs() < 1e-5, "tok {fi}: fast={fp} strict={sp}");
+        }
+    }
+
+    // NaN / +/-inf ignored; all-non-finite falls back to [(0, 1.0)]; empty rejected.
+    let messy = [1.0_f32, f32::NAN, 4.0, f32::INFINITY, f32::NEG_INFINITY];
+    let greedy_dist =
+        truncated_distribution_lenient(&messy, &[], &SamplerConfig::greedy()).expect("messy");
+    assert_eq!(greedy_dist, vec![(2, 1.0_f32)]);
+
+    let all_nan = [f32::NAN, f32::NEG_INFINITY];
+    let fallback_dist =
+        truncated_distribution_lenient(&all_nan, &[], &SamplerConfig::default()).expect("all nan");
+    assert_eq!(fallback_dist, vec![(0, 1.0_f32)]);
+
+    assert!(matches!(
+        truncated_distribution_lenient(&[], &[], &SamplerConfig::default()),
+        Err(ModelKitError::InvalidInput(_))
+    ));
+
+    // SamplingRng::state() external state roundtrip matches continuous SamplingRng identically.
+    let mut continuous = SamplingRng::from_raw_state(0xDEAD_BEEF_CAFE_BABE);
+    let mut raw_state = continuous.state();
+    for _ in 0..16 {
+        let expected = continuous.next_f32();
+        let mut stepped = SamplingRng::from_raw_state(raw_state);
+        let actual = stepped.next_f32();
+        raw_state = stepped.state();
+        assert_eq!(actual.to_bits(), expected.to_bits());
+        assert_eq!(raw_state, continuous.state());
+    }
+}
+
 // ============================================================================
 // 2. ModelWeightLoader safetensors roundtrip + error guards (CPU/Metal/CUDA)
 // ============================================================================
@@ -213,6 +305,10 @@ fn verify_weight_loader_roundtrip<B: Backend>(dev: Arc<B>) {
     let s_bytes: Vec<u8> = scales.iter().flat_map(|s| s.to_le_bytes()).collect();
     let b_bytes: Vec<u8> = biases.iter().flat_map(|b| b.to_le_bytes()).collect();
 
+    // Synthesize 3D pre-stacked MLX affine Q4 triplet [2, 32, 64/8] (total out_dim = 64).
+    let raw_u8_bytes: Vec<u8> = (0..32_u8).collect();
+    let scalar_f32_bytes = 2.5_f32.to_le_bytes();
+
     let mut tensors = BTreeMap::new();
     tensors.insert(
         "proj.weight".to_owned(),
@@ -235,6 +331,14 @@ fn verify_weight_loader_roundtrip<B: Backend>(dev: Arc<B>) {
         TensorView::new(StDtype::U32, vec![4], &u32_bytes).expect("u32 view"),
     );
     tensors.insert(
+        "raw_u8".to_owned(),
+        TensorView::new(StDtype::U8, vec![2, 16], &raw_u8_bytes).expect("u8 view"),
+    );
+    tensors.insert(
+        "scalar_scale".to_owned(),
+        TensorView::new(StDtype::F32, vec![], &scalar_f32_bytes).expect("scalar view"),
+    );
+    tensors.insert(
         "qproj.weight".to_owned(),
         TensorView::new(StDtype::U32, vec![out_dim, in_dim / 8], &w_q_bytes).expect("wq view"),
     );
@@ -245,6 +349,19 @@ fn verify_weight_loader_roundtrip<B: Backend>(dev: Arc<B>) {
     tensors.insert(
         "qproj.biases".to_owned(),
         TensorView::new(StDtype::BF16, vec![out_dim, 1], &b_bytes).expect("b view"),
+    );
+    tensors.insert(
+        "qmoe3d.weight".to_owned(),
+        TensorView::new(StDtype::U32, vec![2, out_dim / 2, in_dim / 8], &w_q_bytes)
+            .expect("wq3d view"),
+    );
+    tensors.insert(
+        "qmoe3d.scales".to_owned(),
+        TensorView::new(StDtype::BF16, vec![2, out_dim / 2, 1], &s_bytes).expect("s3d view"),
+    );
+    tensors.insert(
+        "qmoe3d.biases".to_owned(),
+        TensorView::new(StDtype::BF16, vec![2, out_dim / 2, 1], &b_bytes).expect("b3d view"),
     );
 
     let serialized = safetensors::serialize(&tensors, None).expect("serialize");
@@ -326,6 +443,160 @@ fn verify_weight_loader_roundtrip<B: Backend>(dev: Arc<B>) {
     assert!(matches!(
         loader.load_bf16("meta_u32", &[4]),
         Err(ModelKitError::UnsupportedDtype { .. })
+    ));
+
+    // Candidate resolution, validate_shape_any, and load_raw.
+    assert_eq!(
+        loader
+            .resolve_candidate(&["missing.a", "proj.weight", "norm.weight"])
+            .expect("resolve second candidate"),
+        "proj.weight"
+    );
+    assert!(matches!(
+        loader.resolve_candidate(&["missing.a", "missing.b"]),
+        Err(ModelKitError::MissingTensor { .. })
+    ));
+    assert!(matches!(
+        loader.resolve_candidate(&[]),
+        Err(ModelKitError::MissingTensor { .. })
+    ));
+    assert_eq!(
+        loader
+            .validate_shape_any("small_f16", &[&[2, 8], &[4, 4]])
+            .expect("validate_shape_any")
+            .shape,
+        vec![4, 4]
+    );
+    assert!(matches!(
+        loader.validate_shape_any("small_f16", &[&[2, 8], &[16]]),
+        Err(ModelKitError::ShapeMismatch { .. })
+    ));
+    assert!(matches!(
+        loader.validate_shape_any("small_f16", &[]),
+        Err(ModelKitError::InvalidInput(_))
+    ));
+
+    let raw_buf = loader
+        .load_raw("raw_u8", StDtype::U8, &[2, 16])
+        .expect("load_raw u8");
+    assert_eq!(raw_buf.len_bytes(), 32);
+    assert!(matches!(
+        loader.load_raw("raw_u8", StDtype::F8_E4M3, &[2, 16]),
+        Err(ModelKitError::UnsupportedDtype { .. })
+    ));
+    assert!(matches!(
+        loader.load_raw("raw_u8", StDtype::U8, &[32]),
+        Err(ModelKitError::ShapeMismatch { .. })
+    ));
+
+    // Candidate-aware BF16 / F32 loaders.
+    let bf16_any = loader
+        .load_bf16_any(&["nope", "small_f16"], &[&[16], &[4, 4]])
+        .expect("load_bf16_any");
+    assert_eq!(bf16_any.len_bytes(), 32);
+    let f32_any = loader
+        .load_f32_any(&["nope", "proj.bias"], &[&[out_dim]])
+        .expect("load_f32_any");
+    assert_eq!(f32_any.len_bytes(), out_dim * 4);
+
+    // Element-count-validated host & device loaders.
+    let f32_vec = loader.load_f32_vec("small_f16", 16).expect("load_f32_vec");
+    assert_eq!(f32_vec.len(), 16);
+    assert!((f32_vec[8] - 2.0).abs() < 1e-4);
+    assert!(matches!(
+        loader.load_f32_vec("small_f16", 15),
+        Err(ModelKitError::ShapeMismatch { .. })
+    ));
+    assert!(matches!(
+        loader.load_f32_vec("meta_u32", 4),
+        Err(ModelKitError::UnsupportedDtype { .. })
+    ));
+
+    let bf16_host = loader
+        .load_bf16_bytes("proj.bias", out_dim)
+        .expect("load_bf16_bytes");
+    assert_eq!(bf16_host.len(), out_dim * 2);
+    assert!(matches!(
+        loader.load_bf16_bytes("meta_u32", 4),
+        Err(ModelKitError::UnsupportedDtype { .. })
+    ));
+
+    let f32_elem_buf = loader
+        .load_f32_by_elems("small_f16", 16)
+        .expect("load_f32_by_elems");
+    assert_eq!(f32_elem_buf.len_bytes(), 16 * 4);
+    let bf16_elem_buf = loader
+        .load_bf16_by_elems("proj.weight", out_dim * in_dim)
+        .expect("load_bf16_by_elems");
+    assert_eq!(bf16_elem_buf.len_bytes(), out_dim * in_dim * 2);
+
+    // MLX quant weight loading (both 2D and 3D pre-stacked MoE) + geometry error guards.
+    let q2d = loader
+        .load_mlx_quant_weight("qproj", out_dim, in_dim, 4, 64)
+        .expect("load_mlx_quant_weight 2d");
+    assert_eq!(q2d.out_dim as usize, out_dim);
+    assert_eq!(q2d.in_dim as usize, in_dim);
+    assert_eq!(q2d.bits, 4);
+    assert_eq!(q2d.group_size, 64);
+
+    let q3d = loader
+        .load_mlx_quant_weight("qmoe3d", out_dim, in_dim, 4, 64)
+        .expect("load_mlx_quant_weight 3d");
+    assert_eq!(q3d.w_q.len_bytes(), w_q_bytes.len());
+    assert_eq!(q3d.scales.len_bytes(), out_dim * 2);
+
+    assert!(matches!(
+        loader.load_mlx_quant_weight("qproj", out_dim, in_dim, 3, 64),
+        Err(ModelKitError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        loader.load_mlx_quant_weight("qproj", out_dim, in_dim, 4, 0),
+        Err(ModelKitError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        loader.load_mlx_quant_weight("qproj", out_dim, in_dim, 4, 48),
+        Err(ModelKitError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        loader.load_mlx_quant_weight("qproj", out_dim, in_dim, 8, 64),
+        Err(ModelKitError::ByteSizeMismatch { .. })
+    ));
+    assert!(matches!(
+        loader.load_mlx_quant_weight("missing_qproj", out_dim, in_dim, 4, 64),
+        Err(ModelKitError::MissingTensor { .. })
+    ));
+
+    // Borrowed WeightLoaderRef and standalone host repo helpers.
+    let borrowed = WeightLoaderRef::new(dev.as_ref(), loader.repo());
+    assert_eq!(
+        borrowed
+            .load_raw("raw_u8", StDtype::U8, &[2, 16])
+            .expect("borrowed load_raw")
+            .len_bytes(),
+        32
+    );
+    assert!(
+        (weight_loader::read_scalar_f32(loader.repo(), "scalar_scale").expect("scalar") - 2.5)
+            .abs()
+            < 1e-6
+    );
+    assert_eq!(
+        weight_loader::read_u8_bytes(loader.repo(), "raw_u8", 32)
+            .expect("u8 bytes")
+            .len(),
+        32
+    );
+    assert!(matches!(
+        weight_loader::read_u8_bytes(loader.repo(), "raw_u8", 31),
+        Err(ModelKitError::ByteSizeMismatch { .. })
+    ));
+    assert!(matches!(
+        weight_loader::read_u8_bytes(loader.repo(), "meta_u32", 16),
+        Err(ModelKitError::UnsupportedDtype { .. })
+    ));
+    assert!(matches!(
+        weight_loader::to_bf16_bytes("odd", StDtype::BF16, &[1, 2, 3]),
+        Err(ModelKitError::ByteSizeMismatch { .. })
     ));
 }
 

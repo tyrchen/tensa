@@ -1,36 +1,42 @@
-//! Unified safetensors weight loader (`ModelWeightLoader<B>`) with exact shape & byte-size
-//! validation and automatic MLX/Marlin Q4/Q8 linear weight repacking.
+//! Borrowed backend-generic weight loader (`WeightLoaderRef<'a, B>`).
 #![forbid(unsafe_code)]
 
-use std::{
-    fmt,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::fmt;
 
 use half::{bf16, f16};
 use safetensors::Dtype as StDtype;
-use tensa_core::{Backend, SafetensorsRepo, ShardTensorMeta};
+use tensa_core::{Backend, QuantWeight, SafetensorsRepo, ShardTensorMeta};
 use tensa_ops::{LoadTimeQuantBits, SharedLinearWeight};
 
+use super::repo_io::{
+    read_bf16_bytes, read_f32_vec, require_meta, resolve_candidate, to_bf16_bytes, validate_elems,
+    validate_shape_any, validate_tensor,
+};
 use crate::error::{ModelKitError, Result};
 
-/// Backend-generic typed model weight loader wrapping [`SafetensorsRepo`] and
-/// [`SharedLinearWeight<B>`].
+/// Borrowed view over a target compute backend `&B` and opened [`SafetensorsRepo`].
 ///
-/// Enforces exact tensor shape and payload byte-size checks before uploading to device memory,
-/// handles BF16 / F16 / F32 conversions transparently, and automatically repacks MLX affine or
-/// load-time quantized `Q4`/`Q8` linear weights into Marlin tiles on CUDA SM80+ when enabled.
-pub struct ModelWeightLoader<B: Backend> {
-    dev: Arc<B>,
-    repo: SafetensorsRepo,
-    default_quant: LoadTimeQuantBits,
-    allow_marlin: bool,
+/// Enables model loaders that receive `(&B, &SafetensorsRepo)` references to reuse every typed
+/// validation, conversion, and quantization helper in [`super::ModelWeightLoader<B>`] without
+/// cloning `Arc<B>` or reopening the checkpoint.
+pub struct WeightLoaderRef<'a, B: Backend> {
+    pub(super) dev: &'a B,
+    pub(super) repo: &'a SafetensorsRepo,
+    pub(super) default_quant: LoadTimeQuantBits,
+    pub(super) allow_marlin: bool,
 }
 
-impl<B: Backend> fmt::Debug for ModelWeightLoader<B> {
+impl<B: Backend> Clone for WeightLoaderRef<'_, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B: Backend> Copy for WeightLoaderRef<'_, B> {}
+
+impl<B: Backend> fmt::Debug for WeightLoaderRef<'_, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ModelWeightLoader")
+        f.debug_struct("WeightLoaderRef")
             .field("device", &self.dev.device_name())
             .field("tensors", &self.repo.len())
             .field("default_quant", &self.default_quant)
@@ -39,40 +45,10 @@ impl<B: Backend> fmt::Debug for ModelWeightLoader<B> {
     }
 }
 
-impl<B: Backend> ModelWeightLoader<B> {
-    /// Opens a single-file or sharded safetensors checkpoint directory.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ModelKitError::Backend`] if the checkpoint cannot be opened or validated.
-    pub fn open(dev: Arc<B>, model_dir: &Path) -> Result<Self> {
-        let repo = SafetensorsRepo::open(model_dir)?;
-        Ok(Self::from_repo(dev, repo))
-    }
-
-    /// Opens an explicit single `.safetensors` file.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ModelKitError::Backend`] if the file cannot be opened or has a corrupt header.
-    pub fn open_file(dev: Arc<B>, path: &Path) -> Result<Self> {
-        let repo = SafetensorsRepo::open_file(path)?;
-        Ok(Self::from_repo(dev, repo))
-    }
-
-    /// Opens an explicit list of `.safetensors` shard files.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ModelKitError::Backend`] if `paths` is empty or any shard header is invalid.
-    pub fn open_files(dev: Arc<B>, paths: &[PathBuf]) -> Result<Self> {
-        let repo = SafetensorsRepo::open_files(paths)?;
-        Ok(Self::from_repo(dev, repo))
-    }
-
-    /// Wraps an already-opened [`SafetensorsRepo`].
+impl<'a, B: Backend> WeightLoaderRef<'a, B> {
+    /// Creates a borrowed weight loader targeting `dev` and reading from `repo`.
     #[must_use]
-    pub const fn from_repo(dev: Arc<B>, repo: SafetensorsRepo) -> Self {
+    pub const fn new(dev: &'a B, repo: &'a SafetensorsRepo) -> Self {
         Self {
             dev,
             repo,
@@ -97,14 +73,14 @@ impl<B: Backend> ModelWeightLoader<B> {
 
     /// Borrows the target compute backend.
     #[must_use]
-    pub const fn dev(&self) -> &Arc<B> {
-        &self.dev
+    pub const fn dev(&self) -> &'a B {
+        self.dev
     }
 
     /// Borrows the underlying [`SafetensorsRepo`].
     #[must_use]
-    pub const fn repo(&self) -> &SafetensorsRepo {
-        &self.repo
+    pub const fn repo(&self) -> &'a SafetensorsRepo {
+        self.repo
     }
 
     /// Active default load-time quantization policy.
@@ -121,12 +97,29 @@ impl<B: Backend> ModelWeightLoader<B> {
 
     /// Returns safetensors metadata for `name`, if present.
     #[must_use]
-    pub fn meta(&self, name: &str) -> Option<&ShardTensorMeta> {
+    pub fn meta(&self, name: &str) -> Option<&'a ShardTensorMeta> {
         self.repo.meta(name)
     }
 
-    /// Validates that tensor `name` exists, matches `expected_shape` exactly, and has an exact
-    /// byte length equal to `product(expected_shape) * dtype_byte_size`.
+    /// Resolves the first tensor key in `candidates` that exists in the checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError::MissingTensor`] if none of `candidates` exist.
+    pub fn resolve_candidate<'b>(&self, candidates: &[&'b str]) -> Result<&'b str> {
+        resolve_candidate(self.repo, candidates)
+    }
+
+    /// Returns metadata for `name` or [`ModelKitError::MissingTensor`] if absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError::MissingTensor`] if `name` is absent.
+    pub fn require_meta(&self, name: &str) -> Result<&'a ShardTensorMeta> {
+        require_meta(self.repo, name)
+    }
+
+    /// Validates exact tensor shape and byte length.
     ///
     /// # Errors
     ///
@@ -136,41 +129,46 @@ impl<B: Backend> ModelWeightLoader<B> {
         &self,
         name: &str,
         expected_shape: &[usize],
-    ) -> Result<&ShardTensorMeta> {
-        let meta = self
-            .repo
-            .meta(name)
-            .ok_or_else(|| ModelKitError::MissingTensor {
-                name: name.to_owned(),
-            })?;
-        if meta.shape.as_slice() != expected_shape {
-            return Err(ModelKitError::ShapeMismatch {
-                name: name.to_owned(),
-                expected: expected_shape.to_vec(),
-                actual: meta.shape.clone(),
-            });
-        }
-        let elem_bytes =
-            dtype_byte_size(meta.dtype).ok_or_else(|| ModelKitError::UnsupportedDtype {
+    ) -> Result<&'a ShardTensorMeta> {
+        validate_tensor(self.repo, name, expected_shape)
+    }
+
+    /// Validates that `name` matches at least one shape in `allowed` and has an exact byte length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError::InvalidInput`], [`ModelKitError::MissingTensor`],
+    /// [`ModelKitError::ShapeMismatch`], [`ModelKitError::ByteSizeMismatch`], or
+    /// [`ModelKitError::UnsupportedDtype`].
+    pub fn validate_shape_any(
+        &self,
+        name: &str,
+        allowed: &[&[usize]],
+    ) -> Result<&'a ShardTensorMeta> {
+        validate_shape_any(self.repo, name, allowed)
+    }
+
+    /// Loads raw tensor bytes directly into a device buffer after validating exact
+    /// `expected_dtype`, `expected_shape`, and byte length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError`] on missing tensor, dtype/shape/byte mismatch, or upload failure.
+    pub fn load_raw(
+        &self,
+        name: &str,
+        expected_dtype: StDtype,
+        expected_shape: &[usize],
+    ) -> Result<B::Buffer> {
+        let meta = self.validate_tensor(name, expected_shape)?;
+        if meta.dtype != expected_dtype {
+            return Err(ModelKitError::UnsupportedDtype {
                 name: name.to_owned(),
                 dtype: meta.dtype_str().to_owned(),
-            })?;
-        let expected_bytes = expected_shape
-            .iter()
-            .try_fold(elem_bytes, |acc, &d| acc.checked_mul(d))
-            .ok_or_else(|| {
-                ModelKitError::InvalidInput(format!(
-                    "byte length overflow for tensor '{name}' with shape {expected_shape:?}"
-                ))
-            })?;
-        if meta.len_bytes != expected_bytes {
-            return Err(ModelKitError::ByteSizeMismatch {
-                name: name.to_owned(),
-                expected: expected_bytes,
-                actual: meta.len_bytes,
             });
         }
-        Ok(meta)
+        let (_, buf) = self.repo.load_buffer(self.dev, name)?;
+        Ok(buf)
     }
 
     /// Loads a `BF16` device buffer (accepting `BF16`, `F16`, `F32`, or `F8_E4M3` source tensors)
@@ -181,7 +179,23 @@ impl<B: Backend> ModelWeightLoader<B> {
     /// Returns [`ModelKitError`] on missing tensor, shape/byte mismatch, unsupported dtype, or
     /// upload failure.
     pub fn load_bf16(&self, name: &str, expected_shape: &[usize]) -> Result<B::Buffer> {
-        let meta = self.validate_tensor(name, expected_shape)?;
+        self.load_bf16_any(&[name], &[expected_shape])
+    }
+
+    /// Resolves the first candidate in `candidates`, validates its shape against `allowed_shapes`,
+    /// and loads it as a `BF16` device buffer (converting `F16`/`F32`/`F8_E4M3` when needed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError`] on missing candidate, shape/byte mismatch, unsupported dtype, or
+    /// upload failure.
+    pub fn load_bf16_any(
+        &self,
+        candidates: &[&str],
+        allowed_shapes: &[&[usize]],
+    ) -> Result<B::Buffer> {
+        let name = resolve_candidate(self.repo, candidates)?;
+        let meta = validate_shape_any(self.repo, name, allowed_shapes)?;
         if !matches!(
             meta.dtype,
             StDtype::BF16 | StDtype::F16 | StDtype::F32 | StDtype::F8_E4M3
@@ -191,7 +205,7 @@ impl<B: Backend> ModelWeightLoader<B> {
                 dtype: meta.dtype_str().to_owned(),
             });
         }
-        Ok(self.repo.load_bf16_converting(self.dev.as_ref(), name)?)
+        Ok(self.repo.load_bf16_converting(self.dev, name)?)
     }
 
     /// Loads an `F16` device buffer (accepting `F16`, `BF16`, or `F32` source tensors) after
@@ -204,7 +218,7 @@ impl<B: Backend> ModelWeightLoader<B> {
     pub fn load_f16(&self, name: &str, expected_shape: &[usize]) -> Result<B::Buffer> {
         let meta = self.validate_tensor(name, expected_shape)?;
         if meta.dtype == StDtype::F16 {
-            let (_, buf) = self.repo.load_buffer(self.dev.as_ref(), name)?;
+            let (_, buf) = self.repo.load_buffer(self.dev, name)?;
             return Ok(buf);
         }
         let (_, raw) = self.repo.read_vec(name)?;
@@ -228,7 +242,7 @@ impl<B: Backend> ModelWeightLoader<B> {
                 });
             }
         };
-        Ok(self.dev.buffer_from_slice(&out_u16)?)
+        Ok(self.dev.device_buffer_from_slice(&out_u16)?)
     }
 
     /// Loads an `F32` device buffer (accepting `F32`, `BF16`, `F16`, or `F8_E4M3` source tensors)
@@ -239,7 +253,23 @@ impl<B: Backend> ModelWeightLoader<B> {
     /// Returns [`ModelKitError`] on missing tensor, shape/byte mismatch, unsupported dtype, or
     /// upload failure.
     pub fn load_f32(&self, name: &str, expected_shape: &[usize]) -> Result<B::Buffer> {
-        let meta = self.validate_tensor(name, expected_shape)?;
+        self.load_f32_any(&[name], &[expected_shape])
+    }
+
+    /// Resolves the first candidate in `candidates`, validates its shape against `allowed_shapes`,
+    /// and loads it as an `F32` device buffer (converting `BF16`/`F16`/`F8_E4M3` when needed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError`] on missing candidate, shape/byte mismatch, unsupported dtype, or
+    /// upload failure.
+    pub fn load_f32_any(
+        &self,
+        candidates: &[&str],
+        allowed_shapes: &[&[usize]],
+    ) -> Result<B::Buffer> {
+        let name = resolve_candidate(self.repo, candidates)?;
+        let meta = validate_shape_any(self.repo, name, allowed_shapes)?;
         if !matches!(
             meta.dtype,
             StDtype::F32 | StDtype::BF16 | StDtype::F16 | StDtype::F8_E4M3
@@ -249,7 +279,63 @@ impl<B: Backend> ModelWeightLoader<B> {
                 dtype: meta.dtype_str().to_owned(),
             });
         }
-        Ok(self.repo.load_f32_buffer(self.dev.as_ref(), name)?)
+        Ok(self.repo.load_f32_buffer(self.dev, name)?)
+    }
+
+    /// Loads a floating-point tensor (`F32`, `BF16`, `F16`, or `F8_E4M3`) into host `Vec<f32>`
+    /// after verifying exact total element count and byte length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError`] on missing tensor, element-count/byte mismatch, unsupported
+    /// dtype, or I/O failure.
+    pub fn load_f32_vec(&self, name: &str, expected_elems: usize) -> Result<Vec<f32>> {
+        read_f32_vec(self.repo, name, expected_elems)
+    }
+
+    /// Loads a floating-point tensor (`BF16`, `F16`, or `F32`) into packed little-endian `BF16`
+    /// host bytes after verifying exact total element count and byte length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError`] on missing tensor, element-count/byte mismatch, unsupported
+    /// dtype, or I/O failure.
+    pub fn load_bf16_bytes(&self, name: &str, expected_elems: usize) -> Result<Vec<u8>> {
+        read_bf16_bytes(self.repo, name, expected_elems)
+    }
+
+    /// Loads a floating-point tensor (`F32`, `BF16`, `F16`, or `F8_E4M3`) into an `F32` device
+    /// buffer after verifying exact total element count and byte length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError`] on missing tensor, element-count/byte mismatch, unsupported
+    /// dtype, or upload failure.
+    pub fn load_f32_by_elems(&self, name: &str, expected_elems: usize) -> Result<B::Buffer> {
+        let meta = validate_elems(self.repo, name, expected_elems)?;
+        if meta.dtype == StDtype::F32 {
+            let (_, buf) = self.repo.load_buffer(self.dev, name)?;
+            return Ok(buf);
+        }
+        let vals = read_f32_vec(self.repo, name, expected_elems)?;
+        Ok(self.dev.device_buffer_from_slice(&vals)?)
+    }
+
+    /// Loads a floating-point tensor (`BF16`, `F16`, or `F32`) into a `BF16` device buffer after
+    /// verifying exact total element count and byte length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError`] on missing tensor, element-count/byte mismatch, unsupported
+    /// dtype, or upload failure.
+    pub fn load_bf16_by_elems(&self, name: &str, expected_elems: usize) -> Result<B::Buffer> {
+        let meta = validate_elems(self.repo, name, expected_elems)?;
+        if meta.dtype == StDtype::BF16 {
+            let (_, buf) = self.repo.load_buffer(self.dev, name)?;
+            return Ok(buf);
+        }
+        let bf16_bytes = read_bf16_bytes(self.repo, name, expected_elems)?;
+        Ok(self.dev.device_buffer_from_slice(&bf16_bytes)?)
     }
 
     /// Loads a 1D `[dim]` BF16 RMSNorm/LayerNorm weight vector, optionally folding `1.0 + w` on
@@ -266,7 +352,7 @@ impl<B: Backend> ModelWeightLoader<B> {
                 .into_iter()
                 .map(|v| bf16::from_f32(if add_one { v + 1.0 } else { v }).to_bits())
                 .collect();
-            return Ok(self.dev.buffer_from_slice(&out)?);
+            return Ok(self.dev.device_buffer_from_slice(&out)?);
         }
         if !matches!(meta.dtype, StDtype::BF16 | StDtype::F32) {
             return Err(ModelKitError::UnsupportedDtype {
@@ -274,9 +360,7 @@ impl<B: Backend> ModelWeightLoader<B> {
                 dtype: meta.dtype_str().to_owned(),
             });
         }
-        Ok(self
-            .repo
-            .load_bf16_norm_weight(self.dev.as_ref(), name, add_one)?)
+        Ok(self.repo.load_bf16_norm_weight(self.dev, name, add_one)?)
     }
 
     /// Loads an optional 1D `[dim]` BF16 bias vector, returning `Ok(None)` when `name` is absent.
@@ -301,6 +385,92 @@ impl<B: Backend> ModelWeightLoader<B> {
             return Ok(None);
         }
         self.load_f32(name, &[dim]).map(Some)
+    }
+
+    /// Loads an MLX affine quantized tensor triplet (`{prefix}.weight`, `{prefix}.scales`,
+    /// `{prefix}.biases`) into a [`QuantWeight<B>`].
+    ///
+    /// Supports both 2D projections (`[out_dim, packed_cols]`) and 3D pre-stacked expert tensors
+    /// (`[E, per_expert_out, packed_cols]` with `out_dim = E * per_expert_out`) by validating
+    /// quantization geometry, exact packed weight byte length, and exact BF16 scale/bias element
+    /// counts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError`] on invalid quantization geometry (`bits`, `group_size`, overflow),
+    /// missing tensors, byte-size/element mismatches, or GPU upload failures.
+    pub fn load_mlx_quant_weight(
+        &self,
+        prefix: &str,
+        out_dim: usize,
+        in_dim: usize,
+        bits: u32,
+        group_size: u32,
+    ) -> Result<QuantWeight<B>> {
+        if out_dim == 0 || in_dim == 0 {
+            return Err(ModelKitError::InvalidInput(format!(
+                "MLX quant dims must be > 0 for '{prefix}' (out_dim={out_dim}, in_dim={in_dim})"
+            )));
+        }
+        if !matches!(bits, 4 | 5 | 6 | 8) {
+            return Err(ModelKitError::InvalidInput(format!(
+                "unsupported MLX quant bit width {bits} for '{prefix}'"
+            )));
+        }
+        let gs = group_size as usize;
+        if gs == 0 || !in_dim.is_multiple_of(gs) {
+            return Err(ModelKitError::InvalidInput(format!(
+                "in_dim ({in_dim}) is not divisible by group_size ({group_size}) for '{prefix}'"
+            )));
+        }
+        let out_u32 = u32::try_from(out_dim).map_err(|_| {
+            ModelKitError::InvalidInput(format!("out_dim ({out_dim}) exceeds u32 for '{prefix}'"))
+        })?;
+        let in_u32 = u32::try_from(in_dim).map_err(|_| {
+            ModelKitError::InvalidInput(format!("in_dim ({in_dim}) exceeds u32 for '{prefix}'"))
+        })?;
+        let total_bits = out_dim
+            .checked_mul(in_dim)
+            .and_then(|n| n.checked_mul(bits as usize))
+            .ok_or_else(|| {
+                ModelKitError::InvalidInput(format!("MLX packed size overflow for '{prefix}'"))
+            })?;
+        if !total_bits.is_multiple_of(8) {
+            return Err(ModelKitError::InvalidInput(format!(
+                "MLX packed bit length ({total_bits}) is not byte-aligned for '{prefix}'"
+            )));
+        }
+        let expected_w_bytes = total_bits / 8;
+        let groups = in_dim / gs;
+        let sb_elems = out_dim.checked_mul(groups).ok_or_else(|| {
+            ModelKitError::InvalidInput(format!("MLX scales/biases overflow for '{prefix}'"))
+        })?;
+
+        let w_name = format!("{prefix}.weight");
+        let s_name = format!("{prefix}.scales");
+        let b_name = format!("{prefix}.biases");
+
+        let w_meta = require_meta(self.repo, &w_name)?;
+        if w_meta.len_bytes != expected_w_bytes {
+            return Err(ModelKitError::ByteSizeMismatch {
+                name: w_name,
+                expected: expected_w_bytes,
+                actual: w_meta.len_bytes,
+            });
+        }
+        let scales = self.load_bf16_by_elems(&s_name, sb_elems)?;
+        let biases = self.load_bf16_by_elems(&b_name, sb_elems)?;
+        let (_, w_q) = self.repo.load_buffer(self.dev, &w_name)?;
+
+        Ok(QuantWeight {
+            w_q,
+            scales,
+            biases,
+            out_dim: out_u32,
+            in_dim: in_u32,
+            bits,
+            group_size,
+        })
     }
 
     /// Loads a 2D linear projection `[out_dim, in_dim]` into [`SharedLinearWeight<B>`].
@@ -354,7 +524,7 @@ impl<B: Backend> ModelWeightLoader<B> {
         let bf16_bytes = self.read_as_bf16_bytes(&resolved_key, &[out_dim, in_dim])?;
         let quant_bits = quant_override.unwrap_or(self.default_quant);
         Ok(SharedLinearWeight::from_bf16_bytes(
-            self.dev.as_ref(),
+            self.dev,
             &bf16_bytes,
             out_dim,
             in_dim,
@@ -372,18 +542,8 @@ impl<B: Backend> ModelWeightLoader<B> {
         in_dim: usize,
         allow_marlin: bool,
     ) -> Result<SharedLinearWeight<B>> {
-        let w_meta = self
-            .repo
-            .meta(weight_key)
-            .ok_or_else(|| ModelKitError::MissingTensor {
-                name: weight_key.to_owned(),
-            })?;
-        let s_meta = self
-            .repo
-            .meta(scales_key)
-            .ok_or_else(|| ModelKitError::MissingTensor {
-                name: scales_key.to_owned(),
-            })?;
+        let w_meta = require_meta(self.repo, weight_key)?;
+        let s_meta = require_meta(self.repo, scales_key)?;
 
         if w_meta.shape.len() != 2 || w_meta.shape[0] != out_dim {
             return Err(ModelKitError::ShapeMismatch {
@@ -436,7 +596,7 @@ impl<B: Backend> ModelWeightLoader<B> {
         let (_, w_bytes) = self.repo.read_vec(weight_key)?;
 
         Ok(SharedLinearWeight::from_mlx_quant_bf16_bytes(
-            self.dev.as_ref(),
+            self.dev,
             &w_bytes,
             &scales_bf16,
             &biases_bf16,
@@ -451,38 +611,6 @@ impl<B: Backend> ModelWeightLoader<B> {
     fn read_as_bf16_bytes(&self, name: &str, expected_shape: &[usize]) -> Result<Vec<u8>> {
         let meta = self.validate_tensor(name, expected_shape)?;
         let (_, raw) = self.repo.read_vec(name)?;
-        match meta.dtype {
-            StDtype::BF16 => Ok(raw),
-            StDtype::F16 => {
-                let mut out = Vec::with_capacity(raw.len());
-                for &c in raw.as_chunks::<2>().0 {
-                    let b = bf16::from_f32(f16::from_le_bytes(c).to_f32());
-                    out.extend_from_slice(&b.to_le_bytes());
-                }
-                Ok(out)
-            }
-            StDtype::F32 => {
-                let mut out = Vec::with_capacity(raw.len() / 2);
-                for &c in raw.as_chunks::<4>().0 {
-                    let b = bf16::from_f32(f32::from_le_bytes(c));
-                    out.extend_from_slice(&b.to_le_bytes());
-                }
-                Ok(out)
-            }
-            _ => Err(ModelKitError::UnsupportedDtype {
-                name: name.to_owned(),
-                dtype: meta.dtype_str().to_owned(),
-            }),
-        }
-    }
-}
-
-const fn dtype_byte_size(dtype: StDtype) -> Option<usize> {
-    match dtype {
-        StDtype::BOOL | StDtype::U8 | StDtype::I8 | StDtype::F8_E5M2 | StDtype::F8_E4M3 => Some(1),
-        StDtype::I16 | StDtype::U16 | StDtype::F16 | StDtype::BF16 => Some(2),
-        StDtype::I32 | StDtype::U32 | StDtype::F32 => Some(4),
-        StDtype::I64 | StDtype::U64 | StDtype::F64 => Some(8),
-        _ => None,
+        to_bf16_bytes(name, meta.dtype, &raw)
     }
 }

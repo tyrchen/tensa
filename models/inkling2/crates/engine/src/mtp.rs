@@ -1018,12 +1018,10 @@ pub fn verify_and_commit_speculative_step_sampled<B: Backend>(
 }
 
 fn next_unit_f32(rng_state: &mut u64) -> f32 {
-    let mut x = *rng_state;
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    *rng_state = x;
-    ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32) / ((1u32 << 24) as f32)
+    let mut rng = tensa_model_kit::SamplingRng::from_raw_state(*rng_state);
+    let u = rng.next_f32();
+    *rng_state = rng.state();
+    u
 }
 
 fn sample_excluding(probs: &[(u32, f32)], excluded: u32, rng_state: &mut u64) -> u32 {

@@ -35,9 +35,10 @@ pub use sampler::{
     SamplerConfig, SamplingRng, apply_repetition_penalty,
     apply_window_frequency_repetition_penalty, argmax_logits, sample_from_distribution,
     sample_next_token, sample_next_token_lenient, truncated_candidates, truncated_distribution,
+    truncated_distribution_lenient,
 };
 pub use transformer::{
     AutoregressiveDecodeSession, DecodeStepOutcome, MlpActivation, NormPlacement,
     SessionPrefixSnapshot, TransformerBlockConfig,
 };
-pub use weight_loader::ModelWeightLoader;
+pub use weight_loader::{ModelWeightLoader, WeightLoaderRef};

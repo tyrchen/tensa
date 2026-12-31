@@ -40,6 +40,13 @@ impl SamplingRng {
         Self { state }
     }
 
+    /// Returns the raw internal SplitMix64 state word so callers persisting external `u64` RNG
+    /// state can round-trip seamlessly.
+    #[must_use]
+    pub const fn state(&self) -> u64 {
+        self.state
+    }
+
     /// Advances the generator and returns the next 64-bit unsigned integer.
     pub const fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(SPLITMIX_GAMMA);
@@ -482,6 +489,216 @@ pub fn sample_next_token(
     sample_from_distribution(&dist, rng)
 }
 
+/// Fast two-pass lenient variant of [`truncated_distribution`] with zero-copy repetition penalty
+/// overlay over `recent_tokens`.
+///
+/// Ignores non-finite (`NaN`, `±inf`) logits and returns `[(0, 1.0)]` if every entry is
+/// non-finite. Avoids copying or sorting large 100K–256K vocabularies when `top_k == 0` by
+/// collecting candidates within 16 nats of `max_logit / temperature` while accumulating the exact
+/// partition sum across 25 nats, automatically falling back to a full-vocabulary pass on flat
+/// distributions.
+///
+/// # Errors
+///
+/// Returns [`ModelKitError::InvalidConfig`] or [`ModelKitError::InvalidInput`] on invalid
+/// configuration or empty logits.
+pub fn truncated_distribution_lenient(
+    logits: &[f32],
+    recent_tokens: &[u32],
+    config: &SamplerConfig,
+) -> Result<Vec<(u32, f32)>> {
+    config.validate()?;
+    if logits.is_empty() {
+        return Err(ModelKitError::InvalidInput(
+            "logits must not be empty".to_owned(),
+        ));
+    }
+
+    let apply_rep = (config.repetition_penalty - 1.0).abs() >= 1e-6 && !recent_tokens.is_empty();
+    let mut rep_overrides: HashMap<u32, f32> = HashMap::new();
+    if apply_rep {
+        let mut seen = HashSet::with_capacity(recent_tokens.len());
+        for &tok in recent_tokens {
+            if seen.insert(tok)
+                && let Some(&v) = logits.get(tok as usize)
+                && v.is_finite()
+            {
+                let adj = if v < 0.0 {
+                    v * config.repetition_penalty
+                } else {
+                    v / config.repetition_penalty
+                };
+                rep_overrides.insert(tok, adj);
+            }
+        }
+    }
+
+    let effective_logit = |idx: usize, raw: f32| -> f32 {
+        if !rep_overrides.is_empty()
+            && let Ok(id) = u32::try_from(idx)
+            && let Some(&adj) = rep_overrides.get(&id)
+        {
+            return adj;
+        }
+        raw
+    };
+
+    if config.temperature <= 0.0 {
+        let mut best_id = 0_u32;
+        let mut best_val = f32::NEG_INFINITY;
+        for (idx, &raw) in logits.iter().enumerate() {
+            let v = effective_logit(idx, raw);
+            if v.is_finite() && v > best_val {
+                best_val = v;
+                best_id = u32::try_from(idx).map_err(|_| {
+                    ModelKitError::InvalidInput(format!("vocab index {idx} exceeds u32::MAX"))
+                })?;
+            }
+        }
+        return Ok(vec![(best_id, 1.0_f32)]);
+    }
+
+    // Pass 1: find exact maximum finite effective logit (O(V), zero allocations).
+    let mut max_logit = f32::NEG_INFINITY;
+    let mut finite_count = 0_usize;
+    for (idx, &raw) in logits.iter().enumerate() {
+        let v = effective_logit(idx, raw);
+        if v.is_finite() {
+            finite_count += 1;
+            if v > max_logit {
+                max_logit = v;
+            }
+        }
+    }
+    if finite_count == 0 || !max_logit.is_finite() {
+        return Ok(vec![(0, 1.0_f32)]);
+    }
+
+    // Pass 2: collect candidates within 16 nats of max while accumulating exact partition sum
+    // across 25 nats (subtracting max_logit BEFORE scaling prevents f32::MAX overflow).
+    let inv_temp = 1.0_f64 / f64::from(config.temperature.max(1e-5));
+    let max_f64 = f64::from(max_logit);
+    let mut cands: Vec<(u32, f32)> = Vec::with_capacity(256);
+    let mut total_sum = 0.0_f64;
+    let mut cand_sum = 0.0_f64;
+    for (idx, &raw) in logits.iter().enumerate() {
+        let v = effective_logit(idx, raw);
+        if !v.is_finite() {
+            continue;
+        }
+        let delta = (f64::from(v) - max_f64) * inv_temp;
+        if delta >= -25.0_f64 {
+            let e = delta.exp();
+            if e > 0.0 && e.is_finite() {
+                total_sum += e;
+                if delta >= -16.0_f64 {
+                    cand_sum += e;
+                    let id = u32::try_from(idx).map_err(|_| {
+                        ModelKitError::InvalidInput(format!("vocab index {idx} exceeds u32::MAX"))
+                    })?;
+                    cands.push((id, v));
+                }
+            }
+        }
+    }
+
+    let need_fallback = total_sum <= 0.0
+        || !total_sum.is_finite()
+        || cands.is_empty()
+        || (config.top_k > 0 && cands.len() < config.top_k && finite_count > cands.len())
+        || (config.min_p > 0.0 && f64::from(config.min_p) < 1e-6 && finite_count > cands.len())
+        || (config.top_p < 1.0
+            && (cand_sum / total_sum) < f64::from(config.top_p)
+            && finite_count > cands.len())
+        || (config.top_p >= 1.0
+            && config.top_k == 0
+            && config.min_p <= 0.0
+            && finite_count > cands.len());
+
+    if need_fallback {
+        let mut pairs: Vec<(u32, f32)> = Vec::with_capacity(finite_count);
+        for (idx, &raw) in logits.iter().enumerate() {
+            let v = effective_logit(idx, raw);
+            if v.is_finite() {
+                let id = u32::try_from(idx).map_err(|_| {
+                    ModelKitError::InvalidInput(format!("vocab index {idx} exceeds u32::MAX"))
+                })?;
+                pairs.push((id, v));
+            }
+        }
+        return truncate_raw_pairs(pairs, config);
+    }
+
+    let cmp_pair = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    let mut sum_is_exact_over_cands = false;
+    if config.top_k > 0 && cands.len() > config.top_k {
+        cands.select_nth_unstable_by(config.top_k - 1, cmp_pair);
+        cands.truncate(config.top_k);
+        sum_is_exact_over_cands = true;
+    }
+    cands.sort_unstable_by(cmp_pair);
+
+    let mut weights: Vec<(u32, f64)> = Vec::with_capacity(cands.len());
+    let mut local_sum = 0.0_f64;
+    for &(id, v) in &cands {
+        let e = ((f64::from(v) - max_f64) * inv_temp).exp();
+        if e > 0.0 && e.is_finite() {
+            local_sum += e;
+            weights.push((id, e));
+        }
+    }
+    if weights.is_empty() {
+        return Ok(vec![(cands.first().map_or(0, |&(id, _)| id), 1.0_f32)]);
+    }
+
+    let mut active_sum = if sum_is_exact_over_cands {
+        local_sum
+    } else {
+        total_sum
+    };
+
+    if config.min_p > 0.0 {
+        let top_w = weights[0].1;
+        let min_w = f64::from(config.min_p) * top_w;
+        let mut keep_min_p = 1_usize;
+        for &(_, w) in weights.iter().skip(1) {
+            if w >= min_w {
+                keep_min_p += 1;
+            } else {
+                break;
+            }
+        }
+        weights.truncate(keep_min_p);
+        active_sum = weights.iter().map(|&(_, w)| w).sum();
+    }
+
+    if config.top_p < 1.0 {
+        let threshold = f64::from(config.top_p) * active_sum;
+        let mut cum = 0.0_f64;
+        let mut keep_p = 0_usize;
+        for &(_, w) in &weights {
+            keep_p += 1;
+            cum += w;
+            if cum >= threshold {
+                break;
+            }
+        }
+        weights.truncate(keep_p.max(1));
+    }
+
+    let final_sum: f64 = weights.iter().map(|&(_, w)| w).sum();
+    if final_sum <= 0.0 || !final_sum.is_finite() {
+        return Ok(vec![(weights[0].0, 1.0_f32)]);
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    let out = weights
+        .into_iter()
+        .map(|(id, w)| (id, (w / final_sum) as f32))
+        .collect();
+    Ok(out)
+}
+
 /// Lenient variant of [`sample_next_token`] that treats non-finite (`NaN`, `±inf`) logits as
 /// `-inf` and returns token `0` if every entry is non-finite (for legacy model contracts whose
 /// callers require total functions over arbitrary `f32` logit buffers).
@@ -495,37 +712,6 @@ pub fn sample_next_token_lenient(
     config: &SamplerConfig,
     rng: &mut SamplingRng,
 ) -> Result<u32> {
-    config.validate()?;
-    if logits.is_empty() {
-        return Err(ModelKitError::InvalidInput(
-            "logits must not be empty".to_owned(),
-        ));
-    }
-    if config.temperature <= 0.0 {
-        let mut best_id = 0_u32;
-        let mut best_val = f32::NEG_INFINITY;
-        for (idx, &v) in logits.iter().enumerate() {
-            if v.is_finite() && v > best_val {
-                best_val = v;
-                best_id = u32::try_from(idx).map_err(|_| {
-                    ModelKitError::InvalidInput(format!("vocab index {idx} exceeds u32::MAX"))
-                })?;
-            }
-        }
-        return Ok(best_id);
-    }
-    let mut pairs: Vec<(u32, f32)> = Vec::with_capacity(logits.len());
-    for (idx, &v) in logits.iter().enumerate() {
-        if v.is_finite() {
-            let id = u32::try_from(idx).map_err(|_| {
-                ModelKitError::InvalidInput(format!("vocab index {idx} exceeds u32::MAX"))
-            })?;
-            pairs.push((id, v));
-        }
-    }
-    if pairs.is_empty() {
-        return Ok(0);
-    }
-    let dist = truncate_raw_pairs(pairs, config)?;
+    let dist = truncated_distribution_lenient(logits, &[], config)?;
     sample_from_distribution(&dist, rng)
 }

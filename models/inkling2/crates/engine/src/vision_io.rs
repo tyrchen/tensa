@@ -11,9 +11,7 @@ use tensa_core::{Backend, DeviceBuffer, SafetensorsRepo};
 use crate::{
     config::{Inkling2TextConfig, Inkling2VisionConfig},
     error::{Inkling2Error, Result},
-    weights_io::{
-        load_bf16_shaped, load_f32_shaped, require_meta, resolve_name, validate_shape_any,
-    },
+    weights_io::{load_bf16_shaped, load_f32_shaped, resolve_name, validate_shape_any},
 };
 
 #[derive(Debug)]
@@ -59,8 +57,7 @@ fn load_host_f32_vec(
     allowed_shapes: &[&[usize]],
 ) -> Result<Vec<f32>> {
     let resolved = resolve_name(repo, names)?;
-    let meta = require_meta(repo, resolved)?;
-    validate_shape_any(resolved, meta, allowed_shapes)?;
+    let meta = validate_shape_any(repo, resolved, allowed_shapes)?;
     let expected_len: usize = meta.shape.iter().try_fold(1usize, |acc, &d| {
         acc.checked_mul(d)
             .ok_or_else(|| Inkling2Error::WeightFormat {

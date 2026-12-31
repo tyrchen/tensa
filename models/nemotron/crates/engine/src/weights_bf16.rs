@@ -13,7 +13,7 @@ use crate::{
         NemotronLinearTag, NemotronSideWeights, NemotronWeightBackend, NemotronWeightFormat,
         side_weights_bytes,
     },
-    weights_io::{load_bf16_buf, load_shared_bf16_or_quant, read_raw_bytes, to_bf16_bytes},
+    weights_io::{load_bf16_buf, load_bf16_bytes, load_shared_bf16_or_quant},
 };
 
 #[derive(Debug)]
@@ -146,22 +146,10 @@ impl<B: Backend> Bf16Weights<B> {
                     let mut w2_all = Vec::with_capacity(e_cnt * d * inter * 2);
                     for ei in 0..e_cnt {
                         let up_name = format!("{pfx}.experts.{ei}.up_proj.weight");
-                        let (dt1, sh1, raw1) = read_raw_bytes(repo, &up_name)?;
-                        if sh1.iter().product::<usize>() != inter * d {
-                            return Err(NemotronError::Weights(format!(
-                                "bad shape for `{up_name}`: {sh1:?}"
-                            )));
-                        }
-                        w1_all.extend_from_slice(&to_bf16_bytes(&up_name, dt1, &raw1)?);
+                        w1_all.extend_from_slice(&load_bf16_bytes(repo, &up_name, inter * d)?);
 
                         let dn_name = format!("{pfx}.experts.{ei}.down_proj.weight");
-                        let (dt2, sh2, raw2) = read_raw_bytes(repo, &dn_name)?;
-                        if sh2.iter().product::<usize>() != d * inter {
-                            return Err(NemotronError::Weights(format!(
-                                "bad shape for `{dn_name}`: {sh2:?}"
-                            )));
-                        }
-                        w2_all.extend_from_slice(&to_bf16_bytes(&dn_name, dt2, &raw2)?);
+                        w2_all.extend_from_slice(&load_bf16_bytes(repo, &dn_name, d * inter)?);
                     }
                     let (shared_up, shared_down) = if cfg.n_shared_experts == 1 {
                         let i_sh = cfg.moe_shared_expert_intermediate_size;

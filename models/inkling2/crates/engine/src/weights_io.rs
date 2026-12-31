@@ -1,9 +1,12 @@
 //! Shape- and dtype-validated safetensors loading helpers for
-//! [`crate::weights::OfficialMixedWeights`] (`clade:DES-525` Failure Modes F4/F6).
+//! [`crate::weights::OfficialMixedWeights`] (`clade:DES-525` Failure Modes F4/F6), delegating
+//! candidate resolution, shape/dtype validation, and typed uploads to
+//! `tensa_model_kit::weight_loader`.
 
 use half::bf16;
 use safetensors::Dtype as StDtype;
 use tensa_core::{Backend, DeviceBuffer, SafetensorsRepo, ShardTensorMeta};
+use tensa_model_kit::{ModelKitError, WeightLoaderRef, weight_loader};
 
 use crate::{
     config::Inkling2TextConfig,
@@ -11,53 +14,58 @@ use crate::{
     weights::ExpertWeights,
 };
 
-pub(crate) fn resolve_name<'a>(repo: &SafetensorsRepo, candidates: &[&'a str]) -> Result<&'a str> {
-    for &name in candidates {
-        if repo.meta(name).is_some() {
-            return Ok(name);
-        }
+fn map_kit_err(fallback_name: &str, err: ModelKitError) -> Inkling2Error {
+    match err {
+        ModelKitError::Backend(b) => Inkling2Error::Backend(b),
+        ModelKitError::MissingTensor { name } => Inkling2Error::WeightFormat {
+            name,
+            reason: "tensor not found in safetensors repository".to_owned(),
+        },
+        ModelKitError::ShapeMismatch {
+            name,
+            expected,
+            actual,
+        } => Inkling2Error::WeightFormat {
+            name,
+            reason: format!("unexpected shape {actual:?} (expected {expected:?})"),
+        },
+        ModelKitError::UnsupportedDtype { name, dtype } => Inkling2Error::WeightFormat {
+            name,
+            reason: format!("unexpected dtype {dtype}"),
+        },
+        ModelKitError::ByteSizeMismatch {
+            name,
+            expected,
+            actual,
+        } => Inkling2Error::WeightFormat {
+            name,
+            reason: format!("byte size mismatch: expected {expected}, actual {actual}"),
+        },
+        other => Inkling2Error::WeightFormat {
+            name: fallback_name.to_owned(),
+            reason: other.to_string(),
+        },
     }
-    Err(Inkling2Error::WeightFormat {
-        name: candidates.join(" | "),
-        reason: "tensor not found in safetensors repository".to_owned(),
-    })
+}
+
+pub(crate) fn resolve_name<'a>(repo: &SafetensorsRepo, candidates: &[&'a str]) -> Result<&'a str> {
+    weight_loader::resolve_candidate(repo, candidates)
+        .map_err(|e| map_kit_err(&candidates.join(" | "), e))
 }
 
 pub(crate) fn require_meta<'a>(
     repo: &'a SafetensorsRepo,
     name: &str,
 ) -> Result<&'a ShardTensorMeta> {
-    repo.meta(name).ok_or_else(|| Inkling2Error::WeightFormat {
-        name: name.to_owned(),
-        reason: "missing tensor metadata".to_owned(),
-    })
+    weight_loader::require_meta(repo, name).map_err(|e| map_kit_err(name, e))
 }
 
-pub(crate) fn validate_shape_any(
+pub(crate) fn validate_shape_any<'a>(
+    repo: &'a SafetensorsRepo,
     name: &str,
-    meta: &ShardTensorMeta,
     allowed: &[&[usize]],
-) -> Result<()> {
-    if allowed.contains(&meta.shape.as_slice()) {
-        return Ok(());
-    }
-    Err(Inkling2Error::WeightFormat {
-        name: name.to_owned(),
-        reason: format!(
-            "unexpected shape {:?} (expected one of {:?})",
-            meta.shape, allowed
-        ),
-    })
-}
-
-fn validate_dtype(name: &str, meta: &ShardTensorMeta, expected: StDtype) -> Result<()> {
-    if meta.dtype == expected {
-        return Ok(());
-    }
-    Err(Inkling2Error::WeightFormat {
-        name: name.to_owned(),
-        reason: format!("unexpected dtype {:?} (expected {expected:?})", meta.dtype),
-    })
+) -> Result<&'a ShardTensorMeta> {
+    weight_loader::validate_shape_any(repo, name, allowed).map_err(|e| map_kit_err(name, e))
 }
 
 pub(crate) fn load_raw_shaped<B: Backend>(
@@ -67,11 +75,9 @@ pub(crate) fn load_raw_shaped<B: Backend>(
     expected_dtype: StDtype,
     expected_shape: &[usize],
 ) -> Result<B::Buffer> {
-    let meta = require_meta(repo, name)?;
-    validate_dtype(name, meta, expected_dtype)?;
-    validate_shape_any(name, meta, &[expected_shape])?;
-    let (_, buf) = repo.load_buffer(dev, name)?;
-    Ok(buf)
+    WeightLoaderRef::new(dev, repo)
+        .load_raw(name, expected_dtype, expected_shape)
+        .map_err(|e| map_kit_err(name, e))
 }
 
 pub(crate) fn load_f32_shaped<B: Backend>(
@@ -80,10 +86,9 @@ pub(crate) fn load_f32_shaped<B: Backend>(
     candidates: &[&str],
     allowed_shapes: &[&[usize]],
 ) -> Result<B::Buffer> {
-    let name = resolve_name(repo, candidates)?;
-    let meta = require_meta(repo, name)?;
-    validate_shape_any(name, meta, allowed_shapes)?;
-    Ok(repo.load_f32_buffer(dev, name)?)
+    WeightLoaderRef::new(dev, repo)
+        .load_f32_any(candidates, allowed_shapes)
+        .map_err(|e| map_kit_err(&candidates.join(" | "), e))
 }
 
 /// Loads a tensor as BF16 after validating exact allowed shapes.
@@ -97,10 +102,9 @@ pub(crate) fn load_bf16_shaped<B: Backend>(
     candidates: &[&str],
     allowed_shapes: &[&[usize]],
 ) -> Result<B::Buffer> {
-    let name = resolve_name(repo, candidates)?;
-    let meta = require_meta(repo, name)?;
-    validate_shape_any(name, meta, allowed_shapes)?;
-    Ok(repo.load_bf16_converting(dev, name)?)
+    WeightLoaderRef::new(dev, repo)
+        .load_bf16_any(candidates, allowed_shapes)
+        .map_err(|e| map_kit_err(&candidates.join(" | "), e))
 }
 
 /// Loads and transposes `rel_logits_proj.proj` (`[d_rel, src_extent] -> [active_extent, d_rel]`).
@@ -134,7 +138,6 @@ pub(crate) fn load_rel_proj_transposed_bf16<B: Backend>(
         });
     };
 
-    let vals = repo.load_f32_vec(name)?;
     let expected_len =
         d_rel
             .checked_mul(src_extent)
@@ -142,12 +145,8 @@ pub(crate) fn load_rel_proj_transposed_bf16<B: Backend>(
                 name: name.to_owned(),
                 reason: "rel_logits_proj size overflow".to_owned(),
             })?;
-    if vals.len() != expected_len {
-        return Err(Inkling2Error::WeightFormat {
-            name: name.to_owned(),
-            reason: format!("expected {expected_len} elements, got {}", vals.len()),
-        });
-    }
+    let vals =
+        weight_loader::read_f32_vec(repo, name, expected_len).map_err(|e| map_kit_err(name, e))?;
 
     // Transpose [d_rel, src_extent] -> [active_extent, d_rel] for contiguous distance lookups.
     let mut out = vec![bf16::ZERO; active_extent * d_rel];
@@ -179,8 +178,7 @@ pub(crate) fn load_message_queries<B: Backend>(
         repo,
         &["model.llm.message_input.query", "model.message_input.query"],
     ) {
-        let meta = require_meta(repo, name)?;
-        validate_shape_any(name, meta, &[&[core_len, 4, d]])?;
+        validate_shape_any(repo, name, &[&[core_len, 4, d]])?;
         let all = repo.load_f32_vec(name)?;
         for r in 0..core_len {
             let start = r * 4 * d;
@@ -201,16 +199,8 @@ pub(crate) fn load_message_queries<B: Backend>(
     //    -> (q, mlp) middle_cycle_cross_pass_kv_queries [2 * core_len, D] -> (k, v)
     let q_mlp_name = resolve_name(repo, &["model.llm.middle_cycle_cross_pass_queries"])?;
     let k_v_name = resolve_name(repo, &["model.llm.middle_cycle_cross_pass_kv_queries"])?;
-    validate_shape_any(
-        q_mlp_name,
-        require_meta(repo, q_mlp_name)?,
-        &[&[2 * core_len, d], &[core_len, 2, d]],
-    )?;
-    validate_shape_any(
-        k_v_name,
-        require_meta(repo, k_v_name)?,
-        &[&[2 * core_len, d], &[core_len, 2, d]],
-    )?;
+    validate_shape_any(repo, q_mlp_name, &[&[2 * core_len, d], &[core_len, 2, d]])?;
+    validate_shape_any(repo, k_v_name, &[&[2 * core_len, d], &[core_len, 2, d]])?;
     let q_mlp = repo.load_f32_vec(q_mlp_name)?;
     let k_v = repo.load_f32_vec(k_v_name)?;
     for r in 0..core_len {
@@ -252,7 +242,7 @@ pub(crate) fn load_message_queries<B: Backend>(
 }
 
 pub(crate) fn load_positive_f32_scalar(repo: &SafetensorsRepo, name: &str) -> Result<f32> {
-    let val = repo.load_f32_scalar(name)?;
+    let val = weight_loader::read_scalar_f32(repo, name).map_err(|e| map_kit_err(name, e))?;
     if !val.is_finite() || val <= 0.0 {
         return Err(Inkling2Error::WeightFormat {
             name: name.to_owned(),
