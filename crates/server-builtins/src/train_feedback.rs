@@ -20,6 +20,7 @@ use axum::{
 };
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tensa_server::{TensaServerState, routes::api_error};
 use uuid::Uuid;
 
@@ -30,11 +31,32 @@ const MAX_MODEL_ID_BYTES: usize = 256;
 const MAX_METADATA_BYTES: usize = 16 * 1024;
 const MAX_LIST_LIMIT: usize = 500;
 const MAX_INLINE_PROMOTE_BYTES: usize = 512 * 1024;
+const MAX_TAGS: usize = 24;
+const MAX_TAG_BYTES: usize = 48;
 
 /// Allowed inference workbench sources feeding the feedback flywheel.
-const VALID_SOURCES: [&str; 4] = ["chat", "asr", "decide", "speech"];
-/// Allowed feedback rating tiers.
-const VALID_RATINGS: [&str; 3] = ["positive", "negative", "corrected"];
+const VALID_SOURCES: [&str; 6] = ["chat", "asr", "decide", "speech", "serve", "arena"];
+
+fn normalize_rating(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "positive" | "good" => Some("positive"),
+        "negative" | "bad" => Some("negative"),
+        "corrected" | "edited" => Some("corrected"),
+        _ => None,
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
 
 /// One persisted feedback record captured from an inference workbench.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +79,18 @@ pub struct FeedbackItem {
     pub ideal_output: Option<String>,
     /// Optional structured workbench metadata (e.g. `audioPath`, `systemPrompt`, `questionName`).
     pub metadata: serde_json::Value,
+    /// Optional HTTP status code observed on production traffic.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    /// Optional serving latency in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<f64>,
+    /// Optional automated score (`0.0..=1.0`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+    /// Structured curation tags.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     /// Creation timestamp (Unix seconds).
     pub created_at_unix_s: u64,
 }
@@ -101,15 +135,48 @@ pub struct CreateFeedbackRequest {
     /// Optional structured metadata.
     #[serde(default)]
     pub metadata: Option<serde_json::Value>,
+    /// Optional HTTP status code (`100..=599`).
+    #[serde(default)]
+    pub status_code: Option<u16>,
+    /// Optional serving latency in milliseconds.
+    #[serde(default)]
+    pub latency_ms: Option<f64>,
+    /// Optional automated score (`0.0..=1.0`).
+    #[serde(default)]
+    pub score: Option<f64>,
+    /// Optional curation tags.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// Query parameters for `GET /v1/train/feedback`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListFeedbackQuery {
-    /// Optional source filter (`chat`, `asr`, `decide`, `speech`).
+    /// Optional source filter (`chat`, `asr`, `decide`, `speech`, `serve`, `arena`).
     #[serde(default)]
     pub source: Option<String>,
+    /// Optional model filter.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional rating/verdict filter (`positive`/`good`, `negative`/`bad`, `corrected`/`edited`).
+    #[serde(default)]
+    pub rating: Option<String>,
+    /// Optional tag filter.
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Optional keyword filter across prompt/output/idealOutput.
+    #[serde(default)]
+    pub q: Option<String>,
+    /// Optional minimum score filter.
+    #[serde(default)]
+    pub min_score: Option<f64>,
+    /// Optional maximum score filter.
+    #[serde(default)]
+    pub max_score: Option<f64>,
+    /// Optional exact status code filter.
+    #[serde(default)]
+    pub status_code: Option<u16>,
     /// Maximum items to return (`1..=500`, default `100`).
     #[serde(default)]
     pub limit: Option<usize>,
@@ -148,6 +215,10 @@ pub struct PromoteFeedbackResponse {
     /// Inline JSONL preview (full content when <= 512 KiB) ready for Studio Wizard Table
     /// Inspector.
     pub inline_jsonl: String,
+    /// Deterministic SHA-256 content digest of the promoted JSONL file.
+    pub sha256_digest: String,
+    /// Deterministic versioned snapshot identifier derived from `sha256_digest`.
+    pub snapshot_id: String,
 }
 
 fn default_feedback_db_path() -> PathBuf {
@@ -183,6 +254,33 @@ fn open_db(path: &FsPath) -> Result<Connection, String> {
             ON flywheel_feedback (source, created_at_unix_s DESC);",
     )
     .map_err(|e| format!("failed to initialize feedback schema: {e}"))?;
+    // Automatic silent forward schema migration for Phase 4 traffic/curation columns.
+    let mut existing_cols = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(flywheel_feedback)")
+            .map_err(|e| format!("table_info failed: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("table_info query failed: {e}"))?;
+        for r in rows {
+            existing_cols.insert(r.map_err(|e| format!("col decode failed: {e}"))?);
+        }
+    }
+    for (col, ddl) in [
+        ("status_code", "INTEGER"),
+        ("latency_ms", "REAL"),
+        ("score", "REAL"),
+        ("tags_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ] {
+        if !existing_cols.contains(col) {
+            conn.execute(
+                &format!("ALTER TABLE flywheel_feedback ADD COLUMN {col} {ddl}"),
+                [],
+            )
+            .map_err(|e| format!("silent migration for {col} failed: {e}"))?;
+        }
+    }
     Ok(conn)
 }
 
@@ -243,6 +341,9 @@ fn list_items_from_conn(
         let metadata: serde_json::Value =
             serde_json::from_str(&meta_str).unwrap_or_else(|_| serde_json::json!({}));
         let created_i64: i64 = row.get(8)?;
+        let status_i64: Option<i64> = row.get(9)?;
+        let tags_str: String = row.get(12)?;
+        let tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
         Ok(FeedbackItem {
             id: row.get(0)?,
             source: row.get(1)?,
@@ -252,6 +353,10 @@ fn list_items_from_conn(
             original_output: row.get(5)?,
             ideal_output: row.get(6)?,
             metadata,
+            status_code: status_i64.and_then(|v| u16::try_from(v).ok()),
+            latency_ms: row.get(10)?,
+            score: row.get(11)?,
+            tags,
             created_at_unix_s: u64::try_from(created_i64).unwrap_or(0),
         })
     };
@@ -260,7 +365,7 @@ fn list_items_from_conn(
         let mut stmt = conn
             .prepare(
                 "SELECT id, source, rating, model_id, prompt, original_output, ideal_output,
-                        metadata_json, created_at_unix_s
+                        metadata_json, created_at_unix_s, status_code, latency_ms, score, tags_json
                  FROM flywheel_feedback
                  WHERE source = ?1
                  ORDER BY created_at_unix_s DESC
@@ -277,7 +382,7 @@ fn list_items_from_conn(
         let mut stmt = conn
             .prepare(
                 "SELECT id, source, rating, model_id, prompt, original_output, ideal_output,
-                        metadata_json, created_at_unix_s
+                        metadata_json, created_at_unix_s, status_code, latency_ms, score, tags_json
                  FROM flywheel_feedback
                  ORDER BY created_at_unix_s DESC
                  LIMIT ?1",
@@ -305,13 +410,69 @@ fn insert_feedback_at(
             format!("source must be one of {:?}", VALID_SOURCES),
         ));
     }
-    let rating = req.rating.trim().to_ascii_lowercase();
-    if !VALID_RATINGS.contains(&rating.as_str()) {
+    let Some(norm_rating) = normalize_rating(&req.rating) else {
         return Err((
             StatusCode::BAD_REQUEST,
             "invalid_rating",
-            format!("rating must be one of {:?}", VALID_RATINGS),
+            "rating must be `positive`/`good`, `negative`/`bad`, or `corrected`/`edited`"
+                .to_owned(),
         ));
+    };
+    let rating = norm_rating.to_owned();
+    if let Some(sc) = req.status_code
+        && !(100..=599).contains(&sc)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_status_code",
+            "statusCode must be in 100..=599".to_owned(),
+        ));
+    }
+    if let Some(lat) = req.latency_ms
+        && (!lat.is_finite() || lat < 0.0 || lat > 3_600_000.0)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_latency_ms",
+            "latencyMs must be finite and in 0..=3600000".to_owned(),
+        ));
+    }
+    if let Some(sc) = req.score
+        && (!sc.is_finite() || !(0.0..=1.0).contains(&sc))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_score",
+            "score must be finite and in 0.0..=1.0".to_owned(),
+        ));
+    }
+    if req.tags.len() > MAX_TAGS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "too_many_tags",
+            format!("tags must contain <= {MAX_TAGS} items"),
+        ));
+    }
+    let mut tags = Vec::with_capacity(req.tags.len());
+    for raw_tag in req.tags {
+        let t = raw_tag.trim().to_ascii_lowercase();
+        if t.is_empty() {
+            continue;
+        }
+        if t.len() > MAX_TAG_BYTES
+            || !t
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_tag",
+                format!("tag `{t}` must be 1..={MAX_TAG_BYTES} ASCII chars"),
+            ));
+        }
+        if !tags.contains(&t) {
+            tags.push(t);
+        }
     }
     let model_id = req.model_id.trim().to_owned();
     if model_id.is_empty() || model_id.len() > MAX_MODEL_ID_BYTES {
@@ -375,12 +536,13 @@ fn insert_feedback_at(
     let created_at_unix_s = now_unix_s();
     let created_i64 = i64::try_from(created_at_unix_s).unwrap_or(0);
 
+    let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_owned());
     let conn = open_db(db_path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e))?;
     conn.execute(
         "INSERT INTO flywheel_feedback
-         (id, source, rating, model_id, prompt, original_output, ideal_output, metadata_json, \
-         created_at_unix_s)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         (id, source, rating, model_id, prompt, original_output, ideal_output, metadata_json,
+          created_at_unix_s, status_code, latency_ms, score, tags_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             &id,
             &source,
@@ -390,7 +552,11 @@ fn insert_feedback_at(
             &req.original_output,
             &ideal_output,
             &metadata_json,
-            created_i64
+            created_i64,
+            req.status_code.map(i64::from),
+            req.latency_ms,
+            req.score,
+            &tags_json,
         ],
     )
     .map_err(|e| {
@@ -413,6 +579,10 @@ fn insert_feedback_at(
             original_output: req.original_output,
             ideal_output,
             metadata,
+            status_code: req.status_code,
+            latency_ms: req.latency_ms,
+            score: req.score,
+            tags,
             created_at_unix_s,
         },
         summary,
@@ -566,6 +736,9 @@ fn promote_feedback_at(
         )
     })?;
 
+    let sha256_digest = sha256_hex(full_body.as_bytes());
+    let snapshot_id = format!("snap_{}", &sha256_digest[..16]);
+
     let inline_jsonl = if full_body.len() <= MAX_INLINE_PROMOTE_BYTES {
         full_body
     } else {
@@ -582,6 +755,8 @@ fn promote_feedback_at(
         exported_count: lines.len(),
         skipped_duplicates,
         inline_jsonl,
+        sha256_digest,
+        snapshot_id,
     })
 }
 
@@ -624,12 +799,54 @@ pub async fn list_feedback(
             .into_response();
         }
     }
+    let rating_filter = match q.rating {
+        Some(ref r) if !r.trim().is_empty() => match normalize_rating(r) {
+            Some(norm) => Some(norm.to_owned()),
+            None => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_rating",
+                    "rating must be `positive`/`good`, `negative`/`bad`, or `corrected`/`edited`",
+                )
+                .into_response();
+            }
+        },
+        _ => None,
+    };
     let db_path = default_feedback_db_path();
     let source = q.source.map(|s| s.trim().to_ascii_lowercase());
+    let model_f = q.model.map(|m| m.trim().to_ascii_lowercase());
+    let tag_f = q.tag.map(|t| t.trim().to_ascii_lowercase());
+    let kw_f = q.q.map(|s| s.trim().to_ascii_lowercase());
     let limit = q.limit.unwrap_or(100).clamp(1, MAX_LIST_LIMIT);
     let res = tokio::task::spawn_blocking(move || {
         let conn = open_db(&db_path)?;
-        let items = list_items_from_conn(&conn, source.as_deref(), limit)?;
+        let items = list_items_from_conn(&conn, source.as_deref(), MAX_LIST_LIMIT)?
+            .into_iter()
+            .filter(|i| {
+                model_f
+                    .as_deref()
+                    .is_none_or(|m| m.is_empty() || i.model_id.eq_ignore_ascii_case(m))
+                    && rating_filter.as_deref().is_none_or(|r| i.rating == r)
+                    && q.status_code.is_none_or(|sc| i.status_code == Some(sc))
+                    && q.min_score
+                        .is_none_or(|lo| i.score.is_some_and(|s| s >= lo))
+                    && q.max_score
+                        .is_none_or(|hi| i.score.is_some_and(|s| s <= hi))
+                    && tag_f
+                        .as_deref()
+                        .is_none_or(|t| t.is_empty() || i.tags.iter().any(|x| x == t))
+                    && kw_f.as_deref().is_none_or(|k| {
+                        k.is_empty()
+                            || i.prompt.to_ascii_lowercase().contains(k)
+                            || i.original_output.to_ascii_lowercase().contains(k)
+                            || i.ideal_output
+                                .as_deref()
+                                .is_some_and(|s| s.to_ascii_lowercase().contains(k))
+                    })
+            })
+            .take(limit)
+            .collect::<Vec<_>>();
         let summary = compute_summary(&conn)?;
         Ok::<_, String>((items, summary))
     })
@@ -784,6 +1001,10 @@ mod tests {
                 original_output: r#"{"category":"billing","priority":"high"}"#.into(),
                 ideal_output: None,
                 metadata: Some(serde_json::json!({ "systemPrompt": "Return JSON." })),
+                status_code: Some(200),
+                latency_ms: Some(42.5),
+                score: Some(0.95),
+                tags: vec!["billing".into()],
             },
         )
         .expect("insert positive");
@@ -801,6 +1022,10 @@ mod tests {
                 original_output: "Maybe contact support.".into(),
                 ideal_output: Some(r#"{"category":"account","priority":"normal"}"#.into()),
                 metadata: None,
+                status_code: Some(200),
+                latency_ms: Some(65.0),
+                score: Some(0.35),
+                tags: vec!["auth".into()],
             },
         )
         .expect("insert corrected");
@@ -817,6 +1042,10 @@ mod tests {
                 original_output: "tensa native rust".into(),
                 ideal_output: Some("Tensa native Rust".into()),
                 metadata: Some(serde_json::json!({ "audioPath": "/tmp/clip1.wav" })),
+                status_code: None,
+                latency_ms: None,
+                score: None,
+                tags: Vec::new(),
             },
         )
         .expect("insert asr");
@@ -825,6 +1054,8 @@ mod tests {
         let sft = promote_feedback_at(&db, &out, Some("chat"), "sft", 100).expect("promote sft");
         assert_eq!(sft.exported_count, 2);
         assert!(sft.inline_jsonl.contains("Return JSON."));
+        assert_eq!(sft.sha256_digest.len(), 64);
+        assert!(sft.snapshot_id.starts_with("snap_"));
 
         let dpo = promote_feedback_at(&db, &out, Some("chat"), "dpo", 100).expect("promote dpo");
         assert_eq!(dpo.exported_count, 1);

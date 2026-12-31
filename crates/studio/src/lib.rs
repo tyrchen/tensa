@@ -1,5 +1,5 @@
-//! Embeddable Tensa Studio web UI asset router for `tensa-server` and external `TensaHost`
-//! applications (`clade:DES-566`).
+//! Embeddable Tensa Studio web UI asset router and Phase 4 closed-loop Flywheel, Multi-Model
+//! Eval Diff / Arena, and Real-Time Hardware Telemetry control plane (`clade:DES-566`).
 //!
 //! # Resolution Precedence
 //!
@@ -9,21 +9,108 @@
 //!    workspace builds) via [`embedded_router`].
 //! 3. Local workspace development build at `apps/studio/dist/index.html` relative to CWD.
 //!
-//! When none of those sources is present, [`router`] returns `None` so headless API servers
-//! keep running cleanly without frontend assets.
+//! Whenever static assets are present, [`router`] and [`embedded_router`] automatically merge
+//! [`api_router`] so all `/v1/studio/*` endpoints are live in `tensa serve`. Headless hosts and
+//! integration tests can also mount [`api_router`] or [`api_router_with_db`] directly.
 #![forbid(unsafe_code)]
+
+pub mod arena;
+pub mod error;
+pub mod flywheel;
+pub mod store;
+pub mod telemetry;
 
 use std::path::{Component, Path, PathBuf};
 
-use axum::Router;
+use axum::{
+    Router,
+    routing::{get, patch, post},
+};
 #[cfg(not(any(tensa_embedded_studio_local, tensa_embedded_studio)))]
 use mime_guess as _;
 #[cfg(not(any(tensa_embedded_studio_local, tensa_embedded_studio)))]
 use rust_embed as _;
 use tower_http::services::{ServeDir, ServeFile};
 
+use crate::store::StudioStore;
+
 /// Maximum accepted relative asset path length in bytes.
 const MAX_ASSET_PATH_BYTES: usize = 256;
+
+/// Builds the Studio Phase 4 HTTP/SSE API router backed by the default SQLite database
+/// (`~/.tensa/studio_phase4.sqlite3`).
+pub fn api_router() -> Router {
+    api_router_with_store(StudioStore::default_store())
+}
+
+/// Builds the Studio Phase 4 HTTP/SSE API router backed by a custom SQLite file path.
+pub fn api_router_with_db(db_path: PathBuf) -> Router {
+    api_router_with_store(StudioStore::new(db_path))
+}
+
+/// Builds the Studio Phase 4 HTTP/SSE API router with an explicit [`StudioStore`].
+pub fn api_router_with_store(store: StudioStore) -> Router {
+    Router::new()
+        // Serve-to-Train Closed-Loop Flywheel Pipeline
+        .route(
+            "/v1/studio/flywheel/samples",
+            post(flywheel::post_sample).get(flywheel::list_samples),
+        )
+        .route(
+            "/v1/studio/flywheel/samples/{id}",
+            patch(flywheel::patch_sample).delete(flywheel::delete_sample),
+        )
+        .route(
+            "/v1/studio/flywheel/snapshots",
+            post(flywheel::post_snapshot).get(flywheel::list_snapshots),
+        )
+        .route("/v1/studio/flywheel/launch", post(flywheel::post_launch))
+        .route("/v1/studio/flywheel/lineage", get(flywheel::get_lineage))
+        .route(
+            "/v1/studio/flywheel/artifacts/{id}/eval-gate",
+            post(flywheel::post_bind_eval_gate),
+        )
+        .route(
+            "/v1/studio/flywheel/artifacts/{id}/promote",
+            post(flywheel::post_promote_artifact),
+        )
+        .route(
+            "/v1/studio/flywheel/artifacts/{id}/rollback",
+            post(flywheel::post_rollback_artifact),
+        )
+        // Multi-Model Eval Diff & Side-by-Side Arena Workbench
+        .route(
+            "/v1/studio/arena/runs",
+            post(arena::post_arena_run).get(arena::list_arena_runs),
+        )
+        .route("/v1/studio/arena/runs/{id}", get(arena::get_arena_run))
+        .route(
+            "/v1/studio/arena/runs/{id}/vote",
+            post(arena::post_arena_vote),
+        )
+        .route(
+            "/v1/studio/arena/runs/{id}/export-dpo",
+            post(arena::post_export_arena_dpo),
+        )
+        // Real-Time GPU & Training Hardware Bottleneck Telemetry
+        .route(
+            "/v1/studio/telemetry/runs",
+            get(telemetry::list_telemetry_runs),
+        )
+        .route(
+            "/v1/studio/telemetry/runs/{run_id}",
+            get(telemetry::get_telemetry_run),
+        )
+        .route(
+            "/v1/studio/telemetry/runs/{run_id}/points",
+            post(telemetry::post_telemetry_points),
+        )
+        .route(
+            "/v1/studio/telemetry/runs/{run_id}/stream",
+            get(telemetry::stream_telemetry_run),
+        )
+        .with_state(store)
+}
 
 /// Strict relative-path validator blocking traversal (`..`), NUL, backslashes, and
 /// percent-encoded escapes before serving embedded assets (which read from disk in debug
@@ -58,7 +145,7 @@ mod embedded {
     };
     use rust_embed::Embed;
 
-    use super::is_safe_asset_path;
+    use super::{api_router, is_safe_asset_path};
 
     #[cfg(tensa_embedded_studio_local)]
     #[derive(Embed)]
@@ -70,10 +157,11 @@ mod embedded {
     #[folder = "../../apps/studio/dist"]
     struct StudioAssets;
 
-    /// Returns an Axum fallback [`Router`] serving the compile-time embedded Studio bundle.
+    /// Returns an Axum fallback [`Router`] serving the compile-time embedded Studio bundle
+    /// merged with the Phase 4 Studio API router.
     pub fn router() -> Option<Router> {
         StudioAssets::get("index.html")?;
-        Some(Router::new().fallback(get(serve_embedded)))
+        Some(api_router().fallback(get(serve_embedded)))
     }
 
     async fn serve_embedded(uri: Uri) -> Response {
@@ -132,7 +220,8 @@ pub fn embedded_router() -> Option<Router> {
 }
 
 /// Resolves a Tensa Studio fallback [`Router`] from an optional disk override, the compile-time
-/// embedded bundle, or a local workspace `apps/studio/dist` build.
+/// embedded bundle, or a local workspace `apps/studio/dist` build, automatically merged with
+/// [`api_router`].
 ///
 /// Pass the returned router directly to `TensaHost::builder().optional_fallback(...)`.
 pub async fn router(override_dir: Option<&Path>) -> Option<Router> {
@@ -144,7 +233,7 @@ pub async fn router(override_dir: Option<&Path>) -> Option<Router> {
             tracing::info!(dir = %dir.display(), "serving Tensa Studio UI from disk");
             let index = dir.join("index.html");
             return Some(
-                Router::new().fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index))),
+                api_router().fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index))),
             );
         }
         return embedded_router();
@@ -163,7 +252,7 @@ pub async fn router(override_dir: Option<&Path>) -> Option<Router> {
         tracing::info!("serving Tensa Studio UI from apps/studio/dist");
         let index = local_dist.join("index.html");
         return Some(
-            Router::new()
+            api_router()
                 .fallback_service(ServeDir::new(local_dist).fallback(ServeFile::new(index))),
         );
     }

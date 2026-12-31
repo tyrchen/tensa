@@ -8894,12 +8894,21 @@ name = "tensa-studio"
 version = "0.20.1"
 dependencies = [
  "axum",
+ "dirs",
+ "futures-util",
  "mime_guess",
+ "rusqlite",
  "rust-embed",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
+ "tower",
  "tower-http 0.7.1",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
