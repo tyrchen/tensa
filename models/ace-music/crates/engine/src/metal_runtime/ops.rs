@@ -453,62 +453,17 @@ pub fn encode_linear_bf16(
         check_slice_aligned(b, out_features.saturating_mul(2), 2, "bias")?;
     }
 
-    let k_u32 = checked_u32(in_features, "in_features")?;
-    let n_u32 = checked_u32(out_features, "out_features")?;
-    let has_bias: u32 = u32::from(bias.is_some());
-    let bias_slice = bias.unwrap_or(input);
-
-    if rows == 1 {
-        batch.set_pipeline(ctx.shared_bf16().bf16_gemv_pipeline());
-        batch.set_slice(0, input);
-        batch.set_slice(1, weight);
-        batch.set_slice(2, bias_slice);
-        batch.set_slice(3, output);
-        batch.set_bytes(4, &k_u32);
-        batch.set_bytes(5, &n_u32);
-        batch.set_bytes(6, &has_bias);
-        batch.dispatch_threadgroups((out_features.div_ceil(4), 1, 1), (128, 1, 1));
-        return Ok(());
-    }
-
-    let m_u32 = checked_u32(rows, "rows")?;
-    if ctx.supports_nax() && rows >= 16 && out_features >= 16 {
-        let (kernel, tile) = if rows >= 64 && out_features >= 64 {
-            ("bf16_gemm_nax_64", 64usize)
-        } else {
-            ("bf16_gemm_nax_32", 32usize)
-        };
-        let pso = ctx.pipeline(kernel)?;
-        batch.set_pipeline(&pso);
-        batch.set_slice(0, input);
-        batch.set_slice(1, weight);
-        batch.set_slice(2, bias_slice);
-        batch.set_slice(3, output);
-        batch.set_bytes(4, &m_u32);
-        batch.set_bytes(5, &k_u32);
-        batch.set_bytes(6, &n_u32);
-        batch.set_bytes(7, &has_bias);
-        batch.dispatch_threadgroups(
-            (out_features.div_ceil(tile), rows.div_ceil(tile), 1),
-            (128, 1, 1),
-        );
-        return Ok(());
-    }
-
-    let pso = ctx.pipeline("bf16_gemm_m3")?;
-    batch.set_pipeline(&pso);
-    batch.set_slice(0, input);
-    batch.set_slice(1, weight);
-    batch.set_slice(2, bias_slice);
-    batch.set_slice(3, output);
-    batch.set_bytes(4, &m_u32);
-    batch.set_bytes(5, &k_u32);
-    batch.set_bytes(6, &n_u32);
-    batch.set_bytes(7, &has_bias);
-    batch.dispatch_threadgroups(
-        (out_features.div_ceil(16), rows.div_ceil(16), 1),
-        (16, 16, 1),
-    );
+    ctx.shared_bf16().linear_bf16_slices(
+        batch,
+        input,
+        weight,
+        bias,
+        output,
+        rows,
+        in_features,
+        out_features,
+        ctx.supports_nax(),
+    )?;
     Ok(())
 }
 
@@ -726,17 +681,8 @@ pub fn encode_rmsnorm_plain_bf16(
     check_slice_aligned(output, io_bytes, 2, "output")?;
     check_slice_aligned(weight, dim.saturating_mul(2), 2, "weight")?;
 
-    let pso = ctx.pipeline("rmsnorm_plain_bf16")?;
-    let rows_u32 = checked_u32(num_rows, "num_rows")?;
-    let dim_u32 = checked_u32(dim, "dim")?;
-    batch.set_pipeline(&pso);
-    batch.set_slice(0, input);
-    batch.set_slice(1, weight);
-    batch.set_slice(2, output);
-    batch.set_bytes(3, &rows_u32);
-    batch.set_bytes(4, &dim_u32);
-    batch.set_bytes(5, &eps);
-    batch.dispatch_threadgroups((num_rows, 1, 1), (256, 1, 1));
+    ctx.shared_bf16()
+        .rmsnorm_bf16_slices(batch, input, weight, output, num_rows, dim, eps)?;
     Ok(())
 }
 
@@ -769,19 +715,9 @@ pub fn encode_add_rmsnorm_plain_bf16(
     check_slice_aligned(norm_out, io_bytes, 2, "norm_out")?;
     check_slice_aligned(weight, dim.saturating_mul(2), 2, "weight")?;
 
-    let pso = ctx.pipeline("add_rmsnorm_plain_bf16")?;
-    let rows_u32 = checked_u32(num_rows, "num_rows")?;
-    let dim_u32 = checked_u32(dim, "dim")?;
-    batch.set_pipeline(&pso);
-    batch.set_slice(0, a);
-    batch.set_slice(1, b);
-    batch.set_slice(2, weight);
-    batch.set_slice(3, res_out);
-    batch.set_slice(4, norm_out);
-    batch.set_bytes(5, &rows_u32);
-    batch.set_bytes(6, &dim_u32);
-    batch.set_bytes(7, &eps);
-    batch.dispatch_threadgroups((num_rows, 1, 1), (256, 1, 1));
+    ctx.shared_bf16().add_rmsnorm_bf16_slices(
+        batch, a, b, weight, res_out, norm_out, 1.0, num_rows, dim, eps,
+    )?;
     Ok(())
 }
 
@@ -1167,14 +1103,8 @@ pub fn encode_add_bf16(
     check_slice_aligned(b, bytes, 2, "b")?;
     check_slice_aligned(out, bytes, 2, "out")?;
 
-    let pso = ctx.pipeline("add_bf16")?;
-    let c_u32 = checked_u32(count, "count")?;
-    batch.set_pipeline(&pso);
-    batch.set_slice(0, a);
-    batch.set_slice(1, b);
-    batch.set_slice(2, out);
-    batch.set_bytes(3, &c_u32);
-    batch.dispatch_threads((count, 1, 1), (count.min(256), 1, 1));
+    ctx.shared_bf16()
+        .add_scaled_bf16(batch, a, b, out, 1.0, count)?;
     Ok(())
 }
 

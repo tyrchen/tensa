@@ -278,380 +278,177 @@ mod qwen4_bridge {
 #[cfg(feature = "qwen4")]
 pub use qwen4_bridge::{Qwen4ChatBackend, Qwen4HealthContributor, Qwen4RequestGuard};
 
-#[cfg(feature = "gemma4")]
-mod gemma4_bridge {
-    use super::*;
-    use crate::gemma4::Gemma4AppState;
+#[cfg(any(feature = "gemma4", feature = "inkling2", feature = "nemotron"))]
+macro_rules! impl_standard_chat_bridge {
+    ($mod_name:ident, $backend:ident, $state:path, $proto:path, $family:literal, $label:literal, $doc:literal) => {
+        mod $mod_name {
+            use $proto as proto;
+            use $state as AppState;
 
-    /// [`ChatBackend`] bridge for Gemma 4 checkpoints.
-    #[derive(Debug)]
-    pub struct Gemma4ChatBackend {
-        app: Arc<Gemma4AppState>,
-    }
+            use super::*;
 
-    impl Gemma4ChatBackend {
-        /// Wraps a [`Gemma4AppState`].
-        #[must_use]
-        pub fn new(app: Arc<Gemma4AppState>) -> Self {
-            Self { app }
-        }
-    }
+            #[doc = $doc]
+            #[derive(Debug)]
+            pub struct $backend {
+                app: Arc<AppState>,
+            }
 
-    #[async_trait]
-    impl ChatBackend for Gemma4ChatBackend {
-        fn family(&self) -> &'static str {
-            "gemma4"
-        }
-
-        fn supported_endpoints(&self) -> ChatEndpoints {
-            ChatEndpoints::all()
-        }
-
-        fn matches_legacy_model(&self, requested: &str) -> bool {
-            self.app.matches_model(requested)
-        }
-
-        fn prometheus_samples(&self) -> Option<Samples> {
-            Some(self.app.metrics.samples())
-        }
-
-        fn render_prometheus(&self) -> Option<String> {
-            Some(self.app.metrics.render_prometheus())
-        }
-
-        async fn chat_completions(&self, headers: HeaderMap, body: Value) -> Response {
-            let gemma = self.app.as_ref().clone();
-            let req = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(err) => {
-                    return json_bad_request(format!(
-                        "invalid Gemma 4 chat completions request: {err}"
-                    ));
+            impl $backend {
+                /// Wraps the model family application state.
+                #[must_use]
+                pub fn new(app: Arc<AppState>) -> Self {
+                    Self { app }
                 }
-            };
-            match crate::gemma4::protocol::handle_chat_completions(gemma, headers, req).await {
-                Ok(resp) => resp,
-                Err(err) => err.into_response(),
+            }
+
+            #[async_trait]
+            impl ChatBackend for $backend {
+                fn family(&self) -> &'static str {
+                    $family
+                }
+
+                fn supported_endpoints(&self) -> ChatEndpoints {
+                    ChatEndpoints::all()
+                }
+
+                fn matches_legacy_model(&self, requested: &str) -> bool {
+                    self.app.matches_model(requested)
+                }
+
+                fn prometheus_samples(&self) -> Option<Samples> {
+                    Some(self.app.metrics.samples())
+                }
+
+                fn render_prometheus(&self) -> Option<String> {
+                    Some(self.app.metrics.render_prometheus())
+                }
+
+                async fn chat_completions(&self, headers: HeaderMap, body: Value) -> Response {
+                    let app = self.app.as_ref().clone();
+                    let req = match serde_json::from_value(body) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            return json_bad_request(format!(
+                                "invalid {} chat completions request: {err}",
+                                $label
+                            ));
+                        }
+                    };
+                    match proto::handle_chat_completions(app, headers, req).await {
+                        Ok(resp) => resp,
+                        Err(err) => err.into_response(),
+                    }
+                }
+
+                async fn completions(&self, headers: HeaderMap, body: Value) -> Response {
+                    let app = self.app.as_ref().clone();
+                    let req = match serde_json::from_value(body) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            return json_bad_request(format!(
+                                "invalid {} completions request: {err}",
+                                $label
+                            ));
+                        }
+                    };
+                    match proto::handle_completions(app, headers, req).await {
+                        Ok(resp) => resp,
+                        Err(err) => err.into_response(),
+                    }
+                }
+
+                async fn responses(&self, headers: HeaderMap, body: Value) -> Response {
+                    let app = self.app.as_ref().clone();
+                    let req = match serde_json::from_value(body) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            return json_bad_request(format!(
+                                "invalid {} responses request: {err}",
+                                $label
+                            ));
+                        }
+                    };
+                    match proto::handle_responses(app, headers, req).await {
+                        Ok(resp) => resp,
+                        Err(err) => err.into_response(),
+                    }
+                }
+
+                async fn anthropic_messages(&self, headers: HeaderMap, body: Value) -> Response {
+                    let app = self.app.as_ref().clone();
+                    let req = match serde_json::from_value(body) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            return json_bad_request(format!(
+                                "invalid {} Anthropic messages request: {err}",
+                                $label
+                            ));
+                        }
+                    };
+                    match proto::handle_anthropic_messages(app, headers, req).await {
+                        Ok(resp) => resp,
+                        Err(err) => err.into_response(),
+                    }
+                }
+
+                async fn anthropic_count_tokens(
+                    &self,
+                    headers: HeaderMap,
+                    body: Value,
+                ) -> Response {
+                    let app = self.app.as_ref().clone();
+                    let req = match serde_json::from_value(body) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            return json_bad_request(format!(
+                                "invalid {} Anthropic count_tokens request: {err}",
+                                $label
+                            ));
+                        }
+                    };
+                    match proto::handle_anthropic_count_tokens(app, headers, req).await {
+                        Ok(resp) => resp,
+                        Err(err) => err.into_response(),
+                    }
+                }
             }
         }
-
-        async fn completions(&self, headers: HeaderMap, body: Value) -> Response {
-            let gemma = self.app.as_ref().clone();
-            let req = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(err) => {
-                    return json_bad_request(format!("invalid Gemma 4 completions request: {err}"));
-                }
-            };
-            match crate::gemma4::protocol::handle_completions(gemma, headers, req).await {
-                Ok(resp) => resp,
-                Err(err) => err.into_response(),
-            }
-        }
-
-        async fn responses(&self, headers: HeaderMap, body: Value) -> Response {
-            let gemma = self.app.as_ref().clone();
-            let req = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(err) => {
-                    return json_bad_request(format!("invalid Gemma 4 responses request: {err}"));
-                }
-            };
-            match crate::gemma4::protocol::handle_responses(gemma, headers, req).await {
-                Ok(resp) => resp,
-                Err(err) => err.into_response(),
-            }
-        }
-
-        async fn anthropic_messages(&self, headers: HeaderMap, body: Value) -> Response {
-            let gemma = self.app.as_ref().clone();
-            let req = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(err) => {
-                    return json_bad_request(format!(
-                        "invalid Gemma 4 Anthropic messages request: {err}"
-                    ));
-                }
-            };
-            match crate::gemma4::protocol::handle_anthropic_messages(gemma, headers, req).await {
-                Ok(resp) => resp,
-                Err(err) => err.into_response(),
-            }
-        }
-
-        async fn anthropic_count_tokens(&self, headers: HeaderMap, body: Value) -> Response {
-            let gemma = self.app.as_ref().clone();
-            let req = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(err) => {
-                    return json_bad_request(format!(
-                        "invalid Gemma 4 Anthropic count_tokens request: {err}"
-                    ));
-                }
-            };
-            match crate::gemma4::protocol::handle_anthropic_count_tokens(gemma, headers, req).await
-            {
-                Ok(resp) => resp,
-                Err(err) => err.into_response(),
-            }
-        }
-    }
+        pub use $mod_name::$backend;
+    };
 }
 
 #[cfg(feature = "gemma4")]
-pub use gemma4_bridge::Gemma4ChatBackend;
+impl_standard_chat_bridge!(
+    gemma4_bridge,
+    Gemma4ChatBackend,
+    crate::gemma4::Gemma4AppState,
+    crate::gemma4::protocol,
+    "gemma4",
+    "Gemma 4",
+    "[`ChatBackend`] bridge for Gemma 4 checkpoints."
+);
 
 #[cfg(feature = "inkling2")]
-mod inkling2_bridge {
-    use super::*;
-    use crate::inkling2::Inkling2AppState;
-
-    /// [`ChatBackend`] bridge for Inkling-2 (`inkling2_loop`) checkpoints.
-    #[derive(Debug)]
-    pub struct Inkling2ChatBackend {
-        app: Arc<Inkling2AppState>,
-    }
-
-    impl Inkling2ChatBackend {
-        /// Wraps an [`Inkling2AppState`].
-        #[must_use]
-        pub fn new(app: Arc<Inkling2AppState>) -> Self {
-            Self { app }
-        }
-    }
-
-    #[async_trait]
-    impl ChatBackend for Inkling2ChatBackend {
-        fn family(&self) -> &'static str {
-            "inkling2"
-        }
-
-        fn supported_endpoints(&self) -> ChatEndpoints {
-            ChatEndpoints::all()
-        }
-
-        fn matches_legacy_model(&self, requested: &str) -> bool {
-            self.app.matches_model(requested)
-        }
-
-        fn prometheus_samples(&self) -> Option<Samples> {
-            Some(self.app.metrics.samples())
-        }
-
-        fn render_prometheus(&self) -> Option<String> {
-            Some(self.app.metrics.render_prometheus())
-        }
-
-        async fn chat_completions(&self, headers: HeaderMap, body: Value) -> Response {
-            let app = self.app.as_ref().clone();
-            let req = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(err) => {
-                    return json_bad_request(format!(
-                        "invalid Inkling-2 chat completions request: {err}"
-                    ));
-                }
-            };
-            match crate::inkling2::protocol::handle_chat_completions(app, headers, req).await {
-                Ok(resp) => resp,
-                Err(err) => err.into_response(),
-            }
-        }
-
-        async fn completions(&self, headers: HeaderMap, body: Value) -> Response {
-            let app = self.app.as_ref().clone();
-            let req = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(err) => {
-                    return json_bad_request(format!(
-                        "invalid Inkling-2 completions request: {err}"
-                    ));
-                }
-            };
-            match crate::inkling2::protocol::handle_completions(app, headers, req).await {
-                Ok(resp) => resp,
-                Err(err) => err.into_response(),
-            }
-        }
-
-        async fn responses(&self, headers: HeaderMap, body: Value) -> Response {
-            let app = self.app.as_ref().clone();
-            let req = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(err) => {
-                    return json_bad_request(format!("invalid Inkling-2 responses request: {err}"));
-                }
-            };
-            match crate::inkling2::protocol::handle_responses(app, headers, req).await {
-                Ok(resp) => resp,
-                Err(err) => err.into_response(),
-            }
-        }
-
-        async fn anthropic_messages(&self, headers: HeaderMap, body: Value) -> Response {
-            let app = self.app.as_ref().clone();
-            let req = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(err) => {
-                    return json_bad_request(format!(
-                        "invalid Inkling-2 Anthropic messages request: {err}"
-                    ));
-                }
-            };
-            match crate::inkling2::protocol::handle_anthropic_messages(app, headers, req).await {
-                Ok(resp) => resp,
-                Err(err) => err.into_response(),
-            }
-        }
-
-        async fn anthropic_count_tokens(&self, headers: HeaderMap, body: Value) -> Response {
-            let app = self.app.as_ref().clone();
-            let req = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(err) => {
-                    return json_bad_request(format!(
-                        "invalid Inkling-2 Anthropic count_tokens request: {err}"
-                    ));
-                }
-            };
-            match crate::inkling2::protocol::handle_anthropic_count_tokens(app, headers, req).await
-            {
-                Ok(resp) => resp,
-                Err(err) => err.into_response(),
-            }
-        }
-    }
-}
-
-#[cfg(feature = "inkling2")]
-pub use inkling2_bridge::Inkling2ChatBackend;
+impl_standard_chat_bridge!(
+    inkling2_bridge,
+    Inkling2ChatBackend,
+    crate::inkling2::Inkling2AppState,
+    crate::inkling2::protocol,
+    "inkling2",
+    "Inkling-2",
+    "[`ChatBackend`] bridge for Inkling-2 (`inkling2_loop`) checkpoints."
+);
 
 #[cfg(feature = "nemotron")]
-mod nemotron_bridge {
-    use super::*;
-    use crate::nemotron::NemotronAppState;
-
-    /// [`ChatBackend`] bridge for Nemotron-H (`nemotron_h`) checkpoints.
-    #[derive(Debug)]
-    pub struct NemotronChatBackend {
-        app: Arc<NemotronAppState>,
-    }
-
-    impl NemotronChatBackend {
-        /// Wraps a [`NemotronAppState`].
-        #[must_use]
-        pub fn new(app: Arc<NemotronAppState>) -> Self {
-            Self { app }
-        }
-    }
-
-    #[async_trait]
-    impl ChatBackend for NemotronChatBackend {
-        fn family(&self) -> &'static str {
-            "nemotron"
-        }
-
-        fn supported_endpoints(&self) -> ChatEndpoints {
-            ChatEndpoints::all()
-        }
-
-        fn matches_legacy_model(&self, requested: &str) -> bool {
-            self.app.matches_model(requested)
-        }
-
-        fn prometheus_samples(&self) -> Option<Samples> {
-            Some(self.app.metrics.samples())
-        }
-
-        fn render_prometheus(&self) -> Option<String> {
-            Some(self.app.metrics.render_prometheus())
-        }
-
-        async fn chat_completions(&self, headers: HeaderMap, body: Value) -> Response {
-            let app = self.app.as_ref().clone();
-            let req = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(err) => {
-                    return json_bad_request(format!(
-                        "invalid Nemotron-H chat completions request: {err}"
-                    ));
-                }
-            };
-            match crate::nemotron::protocol::handle_chat_completions(app, headers, req).await {
-                Ok(resp) => resp,
-                Err(err) => err.into_response(),
-            }
-        }
-
-        async fn completions(&self, headers: HeaderMap, body: Value) -> Response {
-            let app = self.app.as_ref().clone();
-            let req = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(err) => {
-                    return json_bad_request(format!(
-                        "invalid Nemotron-H completions request: {err}"
-                    ));
-                }
-            };
-            match crate::nemotron::protocol::handle_completions(app, headers, req).await {
-                Ok(resp) => resp,
-                Err(err) => err.into_response(),
-            }
-        }
-
-        async fn responses(&self, headers: HeaderMap, body: Value) -> Response {
-            let app = self.app.as_ref().clone();
-            let req = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(err) => {
-                    return json_bad_request(format!(
-                        "invalid Nemotron-H responses request: {err}"
-                    ));
-                }
-            };
-            match crate::nemotron::protocol::handle_responses(app, headers, req).await {
-                Ok(resp) => resp,
-                Err(err) => err.into_response(),
-            }
-        }
-
-        async fn anthropic_messages(&self, headers: HeaderMap, body: Value) -> Response {
-            let app = self.app.as_ref().clone();
-            let req = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(err) => {
-                    return json_bad_request(format!(
-                        "invalid Nemotron-H Anthropic messages request: {err}"
-                    ));
-                }
-            };
-            match crate::nemotron::protocol::handle_anthropic_messages(app, headers, req).await {
-                Ok(resp) => resp,
-                Err(err) => err.into_response(),
-            }
-        }
-
-        async fn anthropic_count_tokens(&self, headers: HeaderMap, body: Value) -> Response {
-            let app = self.app.as_ref().clone();
-            let req = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(err) => {
-                    return json_bad_request(format!(
-                        "invalid Nemotron-H Anthropic count_tokens request: {err}"
-                    ));
-                }
-            };
-            match crate::nemotron::protocol::handle_anthropic_count_tokens(app, headers, req).await
-            {
-                Ok(resp) => resp,
-                Err(err) => err.into_response(),
-            }
-        }
-    }
-}
-
-#[cfg(feature = "nemotron")]
-pub use nemotron_bridge::NemotronChatBackend;
+impl_standard_chat_bridge!(
+    nemotron_bridge,
+    NemotronChatBackend,
+    crate::nemotron::NemotronAppState,
+    crate::nemotron::protocol,
+    "nemotron",
+    "Nemotron-H",
+    "[`ChatBackend`] bridge for Nemotron-H (`nemotron_h`) checkpoints."
+);
 
 #[cfg(feature = "train")]
 mod train_bridge {

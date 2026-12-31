@@ -1,174 +1,75 @@
 //! Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) protocol handlers for `Nemotron-H`
-//! (`clade:RFC-160`, `clade:PLAN-122` Phase 3).
+//! (`clade:RFC-160`, `clade:PLAN-122` Phase 3), delegating request parsing, response formatting,
+//! and SSE streaming to [`crate::chat_runtime::anthropic`].
 #![forbid(unsafe_code)]
 
-use std::{
-    collections::VecDeque,
-    convert::Infallible,
-    sync::{Arc, atomic::AtomicBool},
-};
+use std::sync::{Arc, atomic::AtomicBool};
 
-use axum::{
-    Json,
-    http::HeaderMap,
-    response::{
-        IntoResponse, Response,
-        sse::{Event, KeepAlive, Sse},
-    },
-};
-use futures_util::stream;
-use serde::Deserialize;
-use serde_json::{Value, json};
-use tensa_nemotron::{
-    ChatMessage, ChatRole, FinishReason, GenerationOptions, SamplingParams, StreamDelta,
-    ToolCallRecord, ToolDefinition,
-};
-use tokio::sync::mpsc;
-use uuid::Uuid;
+use axum::{http::HeaderMap, response::Response};
+use serde_json::Value;
+use tensa_nemotron::{ChatMessage, ChatRole, GenerationOptions, SamplingParams, ToolCallRecord};
 
 use super::{
-    NemotronApiError, NemotronAppState, NemotronChatInput, NemotronStreamEvent,
+    NemotronApiError, NemotronAppState, NemotronChatInput,
     protocol::{
-        MAX_TOKENS_LIMIT, StreamLifecycleGuard, check_shutdown, extract_text_content,
-        keep_alive_from_headers, session_from_headers,
+        MAX_TOKENS_LIMIT, map_nemotron_output, map_nemotron_stream_event, session_from_headers,
+        to_nemotron_tools,
     },
 };
+pub use crate::chat_runtime::anthropic::{AnthropicCountTokensRequest, AnthropicMessagesRequest};
+use crate::chat_runtime::{
+    ChatEngineBackend, RequestLifecycleGuard,
+    anthropic::{
+        AnthropicSseConfig, NormalizedAnthropicBlock, build_anthropic_count_tokens_response,
+        build_anthropic_message_json, build_anthropic_messages_sse, extract_anthropic_system,
+        parse_anthropic_messages, parse_anthropic_tools, resolve_anthropic_thinking_value,
+    },
+    keep_alive_from_headers, new_wire_id,
+    openai::json_ok,
+};
 
-/// Anthropic `/v1/messages` request subset.
-#[derive(Debug, Deserialize)]
-pub struct AnthropicMessagesRequest {
-    /// Requested model ID.
-    pub model: Option<String>,
-    /// Optional system prompt (string or content blocks).
-    pub system: Option<Value>,
-    /// Conversation messages.
-    pub messages: Vec<Value>,
-    /// Optional Anthropic tool declarations.
-    #[serde(default)]
-    pub tools: Vec<Value>,
-    /// Maximum tokens to generate.
-    pub max_tokens: Option<usize>,
-    /// Sampling temperature.
-    pub temperature: Option<f32>,
-    /// Top-P.
-    pub top_p: Option<f32>,
-    /// Top-K.
-    pub top_k: Option<usize>,
-    /// Stop sequences.
-    #[serde(default)]
-    pub stop_sequences: Vec<String>,
-    /// Stream Anthropic SSE events when `true`.
-    #[serde(default)]
-    pub stream: bool,
-    /// Anthropic extended thinking config (`{"type": "enabled" | "disabled"}`).
-    pub thinking: Option<Value>,
-}
-
-/// Anthropic `/v1/messages/count_tokens` request subset.
-#[derive(Debug, Deserialize)]
-pub struct AnthropicCountTokensRequest {
-    /// Optional system prompt.
-    pub system: Option<Value>,
-    /// Messages.
-    pub messages: Vec<Value>,
-    /// Optional tools.
-    #[serde(default)]
-    pub tools: Vec<Value>,
-    /// Optional thinking config.
-    pub thinking: Option<Value>,
-}
-
-fn anthropic_stop_reason(r: FinishReason) -> &'static str {
-    match r {
-        FinishReason::Stop => "end_turn",
-        FinishReason::StopSequence => "stop_sequence",
-        FinishReason::ToolCalls => "tool_use",
-        FinishReason::Length | FinishReason::RepetitionLoop => "max_tokens",
-        FinishReason::Cancelled | _ => "end_turn",
-    }
-}
-
-fn parse_anthropic_messages(
+fn convert_anthropic_messages(
     system: Option<&Value>,
     raw: &[Value],
 ) -> Result<Vec<ChatMessage>, NemotronApiError> {
     let mut out = Vec::new();
-    if let Some(sys) = system {
-        let s = extract_text_content(sys);
-        if !s.is_empty() {
-            out.push(ChatMessage::text(ChatRole::System, s));
-        }
+    if let Some(sys) = extract_anthropic_system(system)? {
+        out.push(ChatMessage::text(ChatRole::System, sys));
     }
-    for m in raw {
-        let role = match m.get("role").and_then(Value::as_str) {
-            Some("user") => ChatRole::User,
-            Some("assistant") => ChatRole::Assistant,
-            other => {
-                return Err(NemotronApiError::bad_request(format!(
-                    "unsupported Anthropic role `{other:?}`"
-                )));
-            }
+    for m in parse_anthropic_messages(raw, false, None)? {
+        let role = if m.role == "assistant" {
+            ChatRole::Assistant
+        } else {
+            ChatRole::User
         };
         let mut text = String::new();
         let mut reasoning = None;
         let mut tool_calls = Vec::new();
-        match m.get("content") {
-            Some(Value::String(s)) => text.push_str(s),
-            Some(Value::Array(blocks)) => {
-                for b in blocks {
-                    match b.get("type").and_then(Value::as_str) {
-                        Some("text") => {
-                            if let Some(t) = b.get("text").and_then(Value::as_str) {
-                                text.push_str(t);
-                            }
-                        }
-                        Some("thinking") => {
-                            if let Some(t) = b.get("thinking").and_then(Value::as_str) {
-                                reasoning = Some(t.to_owned());
-                            }
-                        }
-                        Some("tool_use") => {
-                            let id = b
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("call_0")
-                                .to_owned();
-                            let name = b
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
-                            let input = b.get("input").cloned().unwrap_or_else(|| json!({}));
-                            if !name.is_empty() {
-                                tool_calls.push(ToolCallRecord {
-                                    id,
-                                    name,
-                                    arguments: input,
-                                });
-                            }
-                        }
-                        Some("tool_result") => {
-                            let call_id = b
-                                .get("tool_use_id")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned);
-                            let content = b
-                                .get("content")
-                                .map(extract_text_content)
-                                .unwrap_or_default();
-                            out.push(ChatMessage {
-                                role: ChatRole::Tool,
-                                content,
-                                reasoning_content: None,
-                                tool_calls: Vec::new(),
-                                tool_call_id: call_id,
-                            });
-                        }
-                        _ => {}
-                    }
+        for block in m.blocks {
+            match block {
+                NormalizedAnthropicBlock::Text(t) => text.push_str(&t),
+                NormalizedAnthropicBlock::Thinking(t) => reasoning = Some(t),
+                NormalizedAnthropicBlock::ToolUse { id, name, input } => {
+                    tool_calls.push(ToolCallRecord {
+                        id,
+                        name,
+                        arguments: input,
+                    });
                 }
+                NormalizedAnthropicBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                } => {
+                    out.push(ChatMessage {
+                        role: ChatRole::Tool,
+                        content,
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        tool_call_id: (!tool_use_id.is_empty()).then_some(tool_use_id),
+                    });
+                }
+                NormalizedAnthropicBlock::ImageDataUri(_) => {}
             }
-            _ => {}
         }
         if !text.is_empty() || reasoning.is_some() || !tool_calls.is_empty() {
             out.push(ChatMessage {
@@ -186,46 +87,6 @@ fn parse_anthropic_messages(
     Ok(out)
 }
 
-fn parse_anthropic_tools(raw: &[Value]) -> Vec<ToolDefinition> {
-    raw.iter()
-        .filter_map(|t| {
-            let name = t.get("name")?.as_str()?.to_owned();
-            let description = t
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let parameters = t
-                .get("input_schema")
-                .cloned()
-                .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-            Some(ToolDefinition {
-                name,
-                description,
-                parameters,
-            })
-        })
-        .collect()
-}
-
-fn anthropic_enable_thinking(thinking: Option<&Value>) -> bool {
-    match thinking.and_then(|v| v.get("type")).and_then(Value::as_str) {
-        Some("disabled") => false,
-        Some("enabled") | None => true,
-        _ => true,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveBlockKind {
-    Thinking,
-    Text,
-}
-
-fn sse_ev(name: &str, payload: &Value) -> Event {
-    Event::default().event(name).data(payload.to_string())
-}
-
 /// Handles `POST /v1/messages` (Anthropic Messages API) for Nemotron-H.
 ///
 /// # Errors
@@ -236,10 +97,10 @@ pub async fn handle_anthropic_messages(
     headers: HeaderMap,
     req: AnthropicMessagesRequest,
 ) -> Result<Response, NemotronApiError> {
-    check_shutdown(&state)?;
-    let messages = parse_anthropic_messages(req.system.as_ref(), &req.messages)?;
-    let tools = parse_anthropic_tools(&req.tools);
-    let enable_thinking = anthropic_enable_thinking(req.thinking.as_ref());
+    state.check_not_shutting_down()?;
+    let messages = convert_anthropic_messages(req.system.as_ref(), &req.messages)?;
+    let tools = to_nemotron_tools(parse_anthropic_tools(&req.tools, None, None)?);
+    let enable_thinking = resolve_anthropic_thinking_value(req.thinking.as_ref(), false)?;
     let mut sampling = SamplingParams::default();
     if let Some(t) = req.temperature {
         sampling.temperature = t;
@@ -258,255 +119,49 @@ pub async fn handle_anthropic_messages(
             max_tokens: req.max_tokens.unwrap_or(4096).min(MAX_TOKENS_LIMIT),
             sampling,
             enable_thinking,
-            stop_sequences: req.stop_sequences,
+            stop_sequences: req.stop_sequences.unwrap_or_default(),
             ..GenerationOptions::default()
         },
         keep_alive: keep_alive_from_headers(&headers),
     };
     let model = req.model.unwrap_or_else(|| state.model_id.clone());
     let cancel = Arc::new(AtomicBool::new(false));
-    state.metrics.inc_in_flight();
+    let mut guard = RequestLifecycleGuard::new_track_incomplete(
+        Arc::clone(&cancel),
+        Arc::clone(state.metrics.counters()),
+    );
+    let msg_id = new_wire_id("msg", '_');
 
     if !req.stream {
-        let mut guard = StreamLifecycleGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics));
-        let res = match state.executor.generate_chat(input, cancel).await {
-            Ok(res) => {
-                guard.mark_completed();
-                res
-            }
-            Err(err) => {
-                guard.mark_failed();
-                return Err(err);
-            }
-        };
-        let mut blocks = Vec::new();
-        if !res.reasoning.is_empty() {
-            blocks.push(json!({ "type": "thinking", "thinking": res.reasoning }));
-        }
-        if !res.text.is_empty() || res.tool_calls.is_empty() {
-            blocks.push(json!({ "type": "text", "text": res.text }));
-        }
-        for tc in &res.tool_calls {
-            blocks.push(json!({
-                "type": "tool_use",
-                "id": tc.id,
-                "name": tc.name,
-                "input": tc.arguments
-            }));
-        }
-        return Ok(Json(json!({
-            "id": format!("msg_{}", Uuid::new_v4().simple()),
-            "type": "message",
-            "role": "assistant",
-            "model": model,
-            "content": blocks,
-            "stop_reason": anthropic_stop_reason(res.finish_reason),
-            "stop_sequence": Value::Null,
-            "usage": {
-                "input_tokens": res.prompt_tokens,
-                "output_tokens": res.completion_tokens,
-                "cache_read_input_tokens": res.cached_prompt_tokens
-            }
-        }))
-        .into_response());
+        let res = state
+            .executor
+            .generate_chat(input, cancel)
+            .await
+            .inspect_err(|_| guard.mark_failed())?;
+        guard.mark_completed();
+        return Ok(json_ok(build_anthropic_message_json(
+            &msg_id,
+            &model,
+            &map_nemotron_output(&res),
+        )));
     }
 
     let rx = state
         .executor
-        .generate_chat_stream(input, Arc::clone(&cancel))
+        .generate_chat_stream(input, cancel)
         .await
-        .inspect_err(|_| {
-            state.metrics.record_failure();
-            state.metrics.dec_in_flight();
-        })?;
-    let guard = StreamLifecycleGuard::new(cancel, Arc::clone(&state.metrics));
-    Ok(build_anthropic_sse(model, rx, guard).into_response())
-}
-
-fn build_anthropic_sse(
-    model: String,
-    rx: mpsc::Receiver<NemotronStreamEvent>,
-    guard: StreamLifecycleGuard,
-) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
-    struct AnthSse {
-        rx: mpsc::Receiver<NemotronStreamEvent>,
-        guard: StreamLifecycleGuard,
-        pending: VecDeque<Event>,
-        active_block: Option<(usize, ActiveBlockKind)>,
-        next_block_idx: usize,
-        finished: bool,
-    }
-    impl AnthSse {
-        fn close_active_block(&mut self) {
-            if let Some((idx, _)) = self.active_block.take() {
-                self.pending.push_back(sse_ev(
-                    "content_block_stop",
-                    &json!({ "type": "content_block_stop", "index": idx }),
-                ));
-            }
-        }
-
-        fn ensure_block(&mut self, kind: ActiveBlockKind) -> usize {
-            if let Some((idx, cur)) = self.active_block {
-                if cur == kind {
-                    return idx;
-                }
-                self.close_active_block();
-            }
-            let idx = self.next_block_idx;
-            self.next_block_idx += 1;
-            let block = match kind {
-                ActiveBlockKind::Thinking => json!({ "type": "thinking", "thinking": "" }),
-                ActiveBlockKind::Text => json!({ "type": "text", "text": "" }),
-            };
-            self.pending.push_back(sse_ev(
-                "content_block_start",
-                &json!({
-                    "type": "content_block_start",
-                    "index": idx,
-                    "content_block": block,
-                }),
-            ));
-            self.active_block = Some((idx, kind));
-            idx
-        }
-    }
-
-    let mut pending = VecDeque::new();
-    pending.push_back(sse_ev(
-        "message_start",
-        &json!({
-            "type": "message_start",
-            "message": {
-                "id": format!("msg_{}", Uuid::new_v4().simple()),
-                "type": "message",
-                "role": "assistant",
-                "model": model,
-                "content": [],
-                "stop_reason": Value::Null,
-                "usage": { "input_tokens": 0, "output_tokens": 0 }
-            }
-        }),
-    ));
-    let st = AnthSse {
+        .inspect_err(|_| guard.mark_failed())?;
+    Ok(build_anthropic_messages_sse(
+        AnthropicSseConfig {
+            msg_id,
+            model_id: model,
+            keep_alive_secs: None,
+        },
         rx,
-        guard,
-        pending,
-        active_block: None,
-        next_block_idx: 0,
-        finished: false,
-    };
-
-    let s = stream::unfold(st, |mut st| async move {
-        loop {
-            if let Some(ev) = st.pending.pop_front() {
-                return Some((Ok(ev), st));
-            }
-            if st.finished {
-                return None;
-            }
-            match st.rx.recv().await {
-                Some(NemotronStreamEvent::Delta(delta)) => match delta {
-                    StreamDelta::Reasoning(r) => {
-                        let idx = st.ensure_block(ActiveBlockKind::Thinking);
-                        st.pending.push_back(sse_ev(
-                            "content_block_delta",
-                            &json!({
-                                "type": "content_block_delta",
-                                "index": idx,
-                                "delta": { "type": "thinking_delta", "thinking": r }
-                            }),
-                        ));
-                    }
-                    StreamDelta::Text(t) => {
-                        let idx = st.ensure_block(ActiveBlockKind::Text);
-                        st.pending.push_back(sse_ev(
-                            "content_block_delta",
-                            &json!({
-                                "type": "content_block_delta",
-                                "index": idx,
-                                "delta": { "type": "text_delta", "text": t }
-                            }),
-                        ));
-                    }
-                    StreamDelta::ToolCall(tc) => {
-                        st.close_active_block();
-                        let idx = st.next_block_idx;
-                        st.next_block_idx += 1;
-                        let args_str = serde_json::to_string(&tc.arguments)
-                            .unwrap_or_else(|_| "{}".to_owned());
-                        st.pending.push_back(sse_ev(
-                            "content_block_start",
-                            &json!({
-                                "type": "content_block_start",
-                                "index": idx,
-                                "content_block": {
-                                    "type": "tool_use",
-                                    "id": tc.id,
-                                    "name": tc.name,
-                                    "input": {}
-                                }
-                            }),
-                        ));
-                        st.pending.push_back(sse_ev(
-                            "content_block_delta",
-                            &json!({
-                                "type": "content_block_delta",
-                                "index": idx,
-                                "delta": {
-                                    "type": "input_json_delta",
-                                    "partial_json": args_str
-                                }
-                            }),
-                        ));
-                        st.pending.push_back(sse_ev(
-                            "content_block_stop",
-                            &json!({ "type": "content_block_stop", "index": idx }),
-                        ));
-                    }
-                    _ => {}
-                },
-                Some(NemotronStreamEvent::Done(done)) => {
-                    st.guard.mark_completed();
-                    st.finished = true;
-                    st.close_active_block();
-                    st.pending.push_back(sse_ev(
-                        "message_delta",
-                        &json!({
-                            "type": "message_delta",
-                            "delta": { "stop_reason": anthropic_stop_reason(done.finish_reason) },
-                            "usage": {
-                                "input_tokens": done.prompt_tokens,
-                                "output_tokens": done.completion_tokens,
-                                "cache_read_input_tokens": done.cached_prompt_tokens
-                            }
-                        }),
-                    ));
-                    st.pending
-                        .push_back(sse_ev("message_stop", &json!({ "type": "message_stop" })));
-                }
-                Some(NemotronStreamEvent::Error(err)) => {
-                    st.guard.mark_failed();
-                    st.finished = true;
-                    st.pending.push_back(sse_ev(
-                        "error",
-                        &json!({
-                            "type": "error",
-                            "error": { "type": err.kind, "message": err.message }
-                        }),
-                    ));
-                }
-                None => {
-                    st.guard.mark_completed();
-                    st.finished = true;
-                    st.close_active_block();
-                    st.pending
-                        .push_back(sse_ev("message_stop", &json!({ "type": "message_stop" })));
-                }
-            }
-        }
-    });
-    Sse::new(s).keep_alive(KeepAlive::default())
+        None,
+        Some(guard),
+        map_nemotron_stream_event,
+    ))
 }
 
 /// Handles `POST /v1/messages/count_tokens` for Nemotron-H.
@@ -519,10 +174,10 @@ pub async fn handle_anthropic_count_tokens(
     headers: HeaderMap,
     req: AnthropicCountTokensRequest,
 ) -> Result<Response, NemotronApiError> {
-    check_shutdown(&state)?;
-    let messages = parse_anthropic_messages(req.system.as_ref(), &req.messages)?;
-    let tools = parse_anthropic_tools(&req.tools);
-    let enable_thinking = anthropic_enable_thinking(req.thinking.as_ref());
+    state.check_not_shutting_down()?;
+    let messages = convert_anthropic_messages(req.system.as_ref(), &req.messages)?;
+    let tools = to_nemotron_tools(parse_anthropic_tools(&req.tools, None, None)?);
+    let enable_thinking = resolve_anthropic_thinking_value(req.thinking.as_ref(), false)?;
     let count = state
         .executor
         .count_chat_tokens(
@@ -532,5 +187,5 @@ pub async fn handle_anthropic_count_tokens(
             keep_alive_from_headers(&headers),
         )
         .await?;
-    Ok(Json(json!({ "input_tokens": count })).into_response())
+    Ok(build_anthropic_count_tokens_response(count))
 }

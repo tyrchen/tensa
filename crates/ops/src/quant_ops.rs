@@ -780,6 +780,8 @@ pub struct SharedQuantOps<B: Backend> {
     marlin_q8_m16_tc: Option<B::Kernel>,
     marlin_q4_32x64_tc: Option<B::Kernel>,
     marlin_q8_32x64_tc: Option<B::Kernel>,
+    marlin_q4_64x64_tc: Option<B::Kernel>,
+    marlin_q8_64x64_tc: Option<B::Kernel>,
     marlin_q4_64x128_tc: Option<B::Kernel>,
     marlin_q8_64x128_tc: Option<B::Kernel>,
     marlin_q4_metal: Option<B::Kernel>,
@@ -885,6 +887,12 @@ impl<B: Backend> SharedQuantOps<B> {
             marlin_q8_32x64_tc: is_cuda
                 .then(|| lib.kernel("marlin_affine_q8_32x64_tc").ok())
                 .flatten(),
+            marlin_q4_64x64_tc: is_cuda
+                .then(|| lib.kernel("marlin_affine_q4_64x64_tc").ok())
+                .flatten(),
+            marlin_q8_64x64_tc: is_cuda
+                .then(|| lib.kernel("marlin_affine_q8_64x64_tc").ok())
+                .flatten(),
             marlin_q4_64x128_tc: is_cuda
                 .then(|| lib.kernel("marlin_affine_q4_64x128_tc").ok())
                 .flatten(),
@@ -984,12 +992,13 @@ impl<B: Backend> SharedQuantOps<B> {
                 batch.set_buffer(2, w.sb_marlin)?;
                 batch.set_buffer(3, out)?;
                 batch.set_bytes(4, &p)?;
-                return batch.dispatch_threadgroups((num_nt, 1, 1), (128, 1, 1));
+                return batch.dispatch_threadgroups((num_nt, 1, 1), (256, 1, 1));
             }
             let ctas_64x128 = n_s.div_ceil(128).saturating_mul(m_s.div_ceil(64));
+            let ctas_64x64 = n_s.div_ceil(64).saturating_mul(m_s.div_ceil(64));
             let ctas_32x64 = n_s.div_ceil(64).saturating_mul(m_s.div_ceil(32));
-            if m >= 48
-                && ctas_64x128 >= 96
+            if m >= 192
+                && ctas_64x128 >= 324
                 && let Some(kern) = if is_q8 {
                     self.marlin_q8_64x128_tc.as_ref()
                 } else {
@@ -1004,6 +1013,23 @@ impl<B: Backend> SharedQuantOps<B> {
                 batch.set_bytes(4, &p)?;
                 return batch
                     .dispatch_threadgroups((n_s.div_ceil(128), m_s.div_ceil(64), 1), (256, 1, 1));
+            }
+            if m >= 48
+                && ctas_64x64 >= 216
+                && let Some(kern) = if is_q8 {
+                    self.marlin_q8_64x64_tc.as_ref()
+                } else {
+                    self.marlin_q4_64x64_tc.as_ref()
+                }
+            {
+                batch.set_kernel(kern)?;
+                batch.set_buffer(0, x)?;
+                batch.set_buffer(1, w.w_marlin)?;
+                batch.set_buffer(2, w.sb_marlin)?;
+                batch.set_buffer(3, out)?;
+                batch.set_bytes(4, &p)?;
+                return batch
+                    .dispatch_threadgroups((n_s.div_ceil(64), m_s.div_ceil(64), 1), (128, 1, 1));
             }
             if m >= 24
                 && ctas_32x64 >= 80

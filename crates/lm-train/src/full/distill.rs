@@ -172,10 +172,10 @@ pub struct DeviceTeacherTopK<B: Backend> {
 /// `CceScratch`/`DistillScratch` (zero `L`-layer activation checkpoints and zero backward gradient
 /// buffers — `~40x` smaller than `FullTrainScratch` on 14B teachers!).
 pub struct TeacherForwardScratch<B: Backend> {
-    cap_s: usize,
-    ping: B::Buffer,
-    pong: B::Buffer,
-    final_hidden: B::Buffer,
+    pub(crate) cap_s: usize,
+    pub(crate) ping: B::Buffer,
+    pub(crate) pong: B::Buffer,
+    pub(crate) final_hidden: B::Buffer,
     x_norm: B::Buffer,
     q_raw: B::Buffer,
     q_normed: B::Buffer,
@@ -194,8 +194,8 @@ pub struct TeacherForwardScratch<B: Backend> {
     mlp_act: B::Buffer,
     down_out: B::Buffer,
     post_ffn_tmp: B::Buffer,
-    rope: RopeCache<B>,
-    cce_scratch: CceScratch<B>,
+    pub(crate) rope: RopeCache<B>,
+    pub(crate) cce_scratch: CceScratch<B>,
     distill_scratch: DistillScratch<B>,
 }
 
@@ -270,7 +270,7 @@ impl<B: Backend> TeacherForwardScratch<B> {
         Ok(())
     }
 
-    fn as_decoder_bufs(&self) -> crate::decoder::DecoderLayerBuffers<'_, B> {
+    pub(crate) fn as_decoder_bufs(&self) -> crate::decoder::DecoderLayerBuffers<'_, B> {
         crate::decoder::DecoderLayerBuffers {
             x_norm: &self.x_norm,
             q_raw: &self.q_raw,

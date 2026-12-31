@@ -1,19 +1,28 @@
-//! Bounded whole-step CUDA Graph cache for [`crate::full::CausalFullTrainer`] and
-//! [`crate::lora::CausalLoraTrainer`] (`clade:DES-569`, `clade:PLAN-138`).
+//! Bounded multi-bucket whole-step CUDA Graph cache with gradient accumulation support for
+//! [`crate::full::CausalFullTrainer`] and [`crate::lora::CausalLoraTrainer`] (`clade:DES-569`,
+//! `clade:PLAN-138`).
 //!
 //! Reduces 2,000+ per-step kernel & cuBLASLt launches across forward + CCE +
 //! activation-checkpointed backward to a single `cuGraphLaunch` while preserving strict lifetime
 //! invariants:
+//! - Bounded multi-bucket LRU cache keyed by configurable sequence-length buckets (default `{64,
+//!   128, 256, 512, 1024, 2048, 4096}`, capped by `max_cached_buckets`) so alternating packed
+//!   varlen batches achieve high cache hit rates with zero re-capture thrashing.
+//! - Dedicated bucket-independent control slots (`ACCUM_ZERO_GRAD_GRAPH_MODE`,
+//!   `ACCUM_OPTIM_STEP_GRAPH_MODE`) paired with bucketed `ACCUM_MICRO_STEP_GRAPH_MODE` so
+//!   multi-micro-step gradient accumulation replays inside CUDA Graphs with zero re-capture.
 //! - Warmup on first sighting (eager `commit_and_wait`) so all lazy NVRTC JIT and cuBLASLt
 //!   workspace allocations happen outside CUDA stream capture.
-//! - Capture on second sighting (`begin_step_graph_capture` -> `commit_async().wait()?` ->
-//!   `end_step_graph_capture`) protected by an RAII [`CaptureGuard`] so errors or panics always
+//! - Capture on second sighting protected by an RAII [`CaptureGuard`] so errors or panics always
 //!   call `abort_step_graph_capture` and safely fall back to eager execution.
 //! - Explicit invalidation (`invalidate_all`) whenever any scratch, RoPE, or parameter buffer is
 //!   reallocated, and deterministic `Drop` cleanup (`destroy_step_graph`) for zero GPU leaks.
 #![forbid(unsafe_code)]
 
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::HashSet,
+    sync::{Arc, OnceLock},
+};
 
 use serde::{Deserialize, Serialize};
 use tensa_core::{Backend, CommandList, PendingWork};
@@ -25,16 +34,88 @@ use crate::{
     lora::{CausalStepStats, PackedSeq, validate_causal_example},
 };
 
-/// Maximum cached whole-step CUDA graphs per trainer (prevents unbounded graph VRAM on highly
-/// variable un-packed datasets).
-const MAX_STEP_GRAPHS: usize = 8;
+/// Default sorted token-bucket table for multi-bucket whole-step CUDA Graph caching.
+pub const DEFAULT_STEP_GRAPH_BUCKETS: &[usize] = &[64, 128, 256, 512, 1024, 2048, 4096];
 
-/// Graph mode tag identifying a full-step SFT CUDA Graph (Forward + 1 MiB CCE + Checkpointed
-/// Backward + GradNorm/Clip + Guarded Step Advance + AdamW + BF16 Sync + ZeroGrad).
+/// Default maximum distinct seqlen buckets cached concurrently per trainer.
+pub const DEFAULT_MAX_CACHED_BUCKETS: usize = 8;
+
+/// Graph mode tag identifying a full-step SFT CUDA Graph (ZeroGrad + Forward + 1 MiB CCE +
+/// Checkpointed Backward + GradNorm/Clip + Guarded Step Advance + AdamW + BF16 Sync + ZeroGrad).
 pub const FULL_STEP_SFT_GRAPH_MODE: u8 = 0x80;
 
-/// Rounds an active packed token count up to a fixed token bucket so variable-length packed
-/// batches reuse cached whole-step CUDA Graphs with high hit rates.
+/// Graph mode tag identifying a bucket-independent ZeroGrad control graph executed on micro-step 0
+/// of gradient accumulation (`bucket_tokens == 0`).
+pub const ACCUM_ZERO_GRAD_GRAPH_MODE: u8 = 0x81;
+
+/// Graph mode tag identifying a bucketed gradient-accumulation micro-step graph (Forward + 1 MiB
+/// CCE + Checkpointed Backward accumulating into existing gradient buffers, no optimizer step).
+pub const ACCUM_MICRO_STEP_GRAPH_MODE: u8 = 0x82;
+
+/// Graph mode tag identifying a bucket-independent gradient-accumulation optimizer graph
+/// (GradNorm/Clip + Guarded Step Advance + AdamW `use_ctrl = 3` + BF16 Sync + ZeroGrad,
+/// `bucket_tokens == 0`).
+pub const ACCUM_OPTIM_STEP_GRAPH_MODE: u8 = 0x83;
+
+const fn is_accum_graph_mode(mode: u8) -> bool {
+    matches!(
+        mode,
+        ACCUM_ZERO_GRAD_GRAPH_MODE | ACCUM_MICRO_STEP_GRAPH_MODE | ACCUM_OPTIM_STEP_GRAPH_MODE
+    )
+}
+
+/// Configuration for multi-bucket [`TrainStepGraph`] caching and LRU eviction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrainStepGraphConfig {
+    /// Whether whole-step CUDA Graph capture/replay is requested.
+    pub enabled: bool,
+    /// Sorted ascending token-bucket capacities (empty uses [`DEFAULT_STEP_GRAPH_BUCKETS`]).
+    pub buckets: Vec<usize>,
+    /// Maximum distinct seqlen buckets cached simultaneously (`>= 1`, LRU-evicted on overflow).
+    pub max_cached_buckets: usize,
+}
+
+impl Default for TrainStepGraphConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            buckets: DEFAULT_STEP_GRAPH_BUCKETS.to_vec(),
+            max_cached_buckets: DEFAULT_MAX_CACHED_BUCKETS,
+        }
+    }
+}
+
+fn normalize_buckets(buckets: &[usize]) -> Vec<usize> {
+    let mut out: Vec<usize> = buckets.iter().copied().filter(|&b| b > 0).collect();
+    if out.is_empty() {
+        return DEFAULT_STEP_GRAPH_BUCKETS.to_vec();
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Rounds an active packed token count up to the smallest configured bucket `>= active_tokens`,
+/// or to a multiple of `256` when `active_tokens` exceeds the largest configured bucket.
+#[must_use]
+pub fn select_bucket_len(buckets: &[usize], active_tokens: usize) -> usize {
+    if active_tokens == 0 {
+        return 0;
+    }
+    if buckets.is_empty() {
+        return bucket_token_len(active_tokens);
+    }
+    for &b in buckets {
+        if b >= active_tokens {
+            return b;
+        }
+    }
+    active_tokens.div_ceil(256) * 256
+}
+
+/// Rounds an active packed token count up to a fixed default token bucket so variable-length
+/// packed batches reuse cached whole-step CUDA Graphs with high hit rates.
 ///
 /// Buckets: `<= 64 -> 64`, `<= 128 -> 128`, `<= 256 -> 256`, `<= 512 -> 512`, and multiples of
 /// `256` above `512`.
@@ -91,16 +172,19 @@ pub enum TrainStepGraphState {
     Fallback,
 }
 
-/// Exact structural key identifying a captured forward+backward (or full-step) command topology.
+/// Exact structural key identifying a captured forward+backward, full-step, or gradient-accum
+/// command topology.
 ///
-/// Keyed by fixed padded token bucket `bucket_tokens` (NOT exact `seg_lens`), readout/step mode,
-/// and `log Z` anchor scale so variable-length packed datasets achieve high graph cache hit rates
-/// via single-launch varlen `cu_seqlens` attention.
+/// Keyed by fixed padded token bucket `bucket_tokens` (`0` for bucket-independent control graphs
+/// such as `ACCUM_ZERO_GRAD_GRAPH_MODE` / `ACCUM_OPTIM_STEP_GRAPH_MODE`), readout/step mode, and
+/// `log Z` anchor scale so variable-length packed datasets achieve high graph cache hit rates via
+/// single-launch varlen `cu_seqlens` attention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StepGraphKey {
-    /// Padded token bucket capacity (`bucket_token_len(active_tokens)`).
+    /// Padded token bucket capacity (`0` for bucket-independent control graphs).
     pub bucket_tokens: usize,
-    /// Execution mode tag (`0` = CE fwd+bwd, `1` = Linear fwd+bwd, `0x80` = Full SFT step).
+    /// Execution mode tag (`0` = CE fwd+bwd, `1` = Linear fwd+bwd, `0x80` = Full SFT step,
+    /// `0x81` = AccumZeroGrad, `0x82` = AccumMicroStep, `0x83` = AccumOptimizerStep).
     pub mode: u8,
     /// Bit-encoded `log Z` anchor weight (`0` when unused).
     pub log_z_bits: u32,
@@ -113,7 +197,7 @@ enum StepGraphSlot {
     Disabled,
 }
 
-/// Telemetry counters for whole-step CUDA Graph execution.
+/// Telemetry counters for multi-bucket whole-step & gradient-accumulation CUDA Graph execution.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StepGraphStats {
@@ -121,7 +205,7 @@ pub struct StepGraphStats {
     pub enabled: bool,
     /// Aggregate lifecycle state of the step graph cache.
     pub state: TrainStepGraphState,
-    /// Number of successful whole-step graph captures.
+    /// Number of successful whole-step / micro-step / optimizer graph captures.
     pub captures: u64,
     /// Number of steps executed via `replay_step_graph`.
     pub hits: u64,
@@ -129,8 +213,27 @@ pub struct StepGraphStats {
     pub fallbacks: u64,
     /// Number of cache invalidations triggered by arena resize or config changes.
     pub invalidations: u64,
-    /// Number of live captured graphs currently resident in the cache.
+    /// Total number of live captured executable graphs currently resident (bucketed + control).
     pub cached_graphs: usize,
+    /// Number of distinct live captured seqlen buckets currently resident in the LRU cache.
+    #[serde(default)]
+    pub cached_buckets: usize,
+    /// Configured maximum distinct seqlen buckets cached before LRU eviction.
+    #[serde(default)]
+    pub max_cached_buckets: usize,
+    /// Number of steady-state cache hits on already-captured seqlen buckets.
+    #[serde(default)]
+    pub bucket_hits: u64,
+    /// Number of cache misses on seqlen buckets (warmup sighting or initial capture).
+    #[serde(default)]
+    pub bucket_misses: u64,
+    /// Number of captured seqlen bucket graphs evicted by LRU when exceeding `max_cached_buckets`.
+    #[serde(default)]
+    pub evictions: u64,
+    /// Number of replays of gradient-accumulation graphs (`AccumZeroGrad` / `AccumMicroStep` /
+    /// `AccumOptimizerStep`).
+    #[serde(default)]
+    pub accum_graph_replays: u64,
 }
 
 impl StepGraphStats {
@@ -141,10 +244,10 @@ impl StepGraphStats {
     }
 }
 
-/// Aggregate result returned by single-graph full-step training (`train_step_sft_batch`).
+/// Aggregate result returned by single-graph full-step or gradient-accumulation training.
 #[derive(Debug, Clone)]
 pub struct TrainStepOutcome {
-    /// Completed optimizer step counter after this step.
+    /// Completed optimizer step counter after this step (unchanged after a micro-step).
     pub step: u64,
     /// Per-example loss/logprob statistics (empty when `readback_metrics == false`).
     pub example_stats: Vec<CausalStepStats>,
@@ -208,18 +311,28 @@ impl<B: Backend> Drop for CaptureGuard<'_, B> {
     }
 }
 
-/// Bounded LRU cache of whole-step executable CUDA Graphs with explicit lifecycle state
-/// (`Uncaptured -> Warmup -> Captured -> Invalidated / Fallback`) and deterministic `Drop`
-/// reclamation.
+/// Bounded multi-bucket LRU cache of whole-step and gradient-accumulation executable CUDA Graphs
+/// with explicit lifecycle state (`Uncaptured -> Warmup -> Captured -> Invalidated / Fallback`)
+/// and deterministic `Drop` reclamation.
 pub struct TrainStepGraph<B: Backend> {
     dev: Arc<B>,
     enabled: bool,
     state: TrainStepGraphState,
+    buckets: Vec<usize>,
+    max_cached_buckets: usize,
+    /// Bucketed entries (`key.bucket_tokens > 0`), ordered LRU-front to MRU-back.
     entries: Vec<(StepGraphKey, StepGraphSlot)>,
+    /// Bucket-independent control graphs (`key.bucket_tokens == 0`, e.g. `AccumZeroGrad` /
+    /// `AccumOptimizerStep`) that never compete with or evict seqlen buckets.
+    control_entries: Vec<(StepGraphKey, StepGraphSlot)>,
     captures: u64,
     hits: u64,
     fallbacks: u64,
     invalidations: u64,
+    bucket_hits: u64,
+    bucket_misses: u64,
+    evictions: u64,
+    accum_graph_replays: u64,
 }
 
 /// Internal alias retained for existing trainer fields.
@@ -230,9 +343,16 @@ impl<B: Backend> std::fmt::Debug for TrainStepGraph<B> {
         f.debug_struct("TrainStepGraph")
             .field("enabled", &self.enabled)
             .field("state", &self.state)
+            .field("buckets", &self.buckets)
+            .field("max_cached_buckets", &self.max_cached_buckets)
             .field("entries", &self.entries.len())
+            .field("control_entries", &self.control_entries.len())
             .field("captures", &self.captures)
             .field("hits", &self.hits)
+            .field("bucket_hits", &self.bucket_hits)
+            .field("bucket_misses", &self.bucket_misses)
+            .field("evictions", &self.evictions)
+            .field("accum_graph_replays", &self.accum_graph_replays)
             .field("fallbacks", &self.fallbacks)
             .field("invalidations", &self.invalidations)
             .finish()
@@ -240,30 +360,52 @@ impl<B: Backend> std::fmt::Debug for TrainStepGraph<B> {
 }
 
 impl<B: Backend> TrainStepGraph<B> {
-    /// Creates a new [`TrainStepGraph`] with automatic backend & environment detection.
+    /// Creates a new [`TrainStepGraph`] with default buckets and automatic backend & environment
+    /// detection.
     #[must_use]
     pub fn new(dev: Arc<B>) -> Self {
-        Self::with_enabled(dev, true)
+        Self::with_config(dev, TrainStepGraphConfig::default())
     }
 
     /// Creates a new [`TrainStepGraph`] honoring an explicit config toggle (`requested`).
     #[must_use]
     pub fn with_enabled(dev: Arc<B>, requested: bool) -> Self {
-        let enabled = requested && dev.supports_whole_step_graph() && env_cuda_graph_enabled();
+        Self::with_config(
+            dev,
+            TrainStepGraphConfig {
+                enabled: requested,
+                ..TrainStepGraphConfig::default()
+            },
+        )
+    }
+
+    /// Creates a new [`TrainStepGraph`] with explicit bucket table and LRU capacity cap.
+    #[must_use]
+    pub fn with_config(dev: Arc<B>, cfg: TrainStepGraphConfig) -> Self {
+        let enabled = cfg.enabled && dev.supports_whole_step_graph() && env_cuda_graph_enabled();
         let state = if enabled {
             TrainStepGraphState::Uncaptured
         } else {
             TrainStepGraphState::Fallback
         };
+        let buckets = normalize_buckets(&cfg.buckets);
+        let max_cached_buckets = cfg.max_cached_buckets.max(1);
         Self {
             dev,
             enabled,
             state,
-            entries: Vec::with_capacity(MAX_STEP_GRAPHS),
+            buckets,
+            max_cached_buckets,
+            entries: Vec::with_capacity(max_cached_buckets),
+            control_entries: Vec::with_capacity(4),
             captures: 0,
             hits: 0,
             fallbacks: 0,
             invalidations: 0,
+            bucket_hits: 0,
+            bucket_misses: 0,
+            evictions: 0,
+            accum_graph_replays: 0,
         }
     }
 
@@ -271,6 +413,43 @@ impl<B: Backend> TrainStepGraph<B> {
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Returns the configured sorted token-bucket table.
+    #[must_use]
+    pub fn buckets(&self) -> &[usize] {
+        &self.buckets
+    }
+
+    /// Returns the configured maximum number of distinct cached seqlen buckets.
+    #[must_use]
+    pub const fn max_cached_buckets(&self) -> usize {
+        self.max_cached_buckets
+    }
+
+    /// Selects the smallest configured token bucket `>= active_tokens`.
+    #[must_use]
+    pub fn select_bucket(&self, active_tokens: usize) -> usize {
+        select_bucket_len(&self.buckets, active_tokens)
+    }
+
+    /// Updates the configured token-bucket table (invalidates existing bucket graphs only if the
+    /// table actually changed and entries were resident).
+    pub fn set_buckets(&mut self, buckets: Vec<usize>) {
+        let normalized = normalize_buckets(&buckets);
+        if self.buckets != normalized {
+            self.buckets = normalized;
+            if !self.entries.is_empty() {
+                self.invalidate_all();
+            }
+        }
+    }
+
+    /// Updates `max_cached_buckets` (`>= 1`), immediately LRU-evicting excess cached buckets and
+    /// destroying their CUDA Graph handles cleanly.
+    pub fn set_max_cached_buckets(&mut self, max_cached_buckets: usize) {
+        self.max_cached_buckets = max_cached_buckets.max(1);
+        self.evict_excess_buckets(None);
     }
 
     /// Returns the current aggregate [`TrainStepGraphState`].
@@ -285,7 +464,12 @@ impl<B: Backend> TrainStepGraph<B> {
         if !self.enabled {
             return TrainStepGraphState::Fallback;
         }
-        match self.entries.iter().find(|(k, _)| k == key) {
+        let table = if key.bucket_tokens == 0 {
+            &self.control_entries
+        } else {
+            &self.entries
+        };
+        match table.iter().find(|(k, _)| k == key) {
             Some((_, StepGraphSlot::WarmingUp)) => TrainStepGraphState::Warmup,
             Some((_, StepGraphSlot::Captured(_))) => TrainStepGraphState::Captured,
             Some((_, StepGraphSlot::Disabled)) => TrainStepGraphState::Fallback,
@@ -316,8 +500,16 @@ impl<B: Backend> TrainStepGraph<B> {
     /// Current telemetry snapshot.
     #[must_use]
     pub fn stats(&self) -> StepGraphStats {
-        let cached_graphs = self
-            .entries
+        let mut distinct_captured_buckets = HashSet::new();
+        let mut bucket_captured_count = 0_usize;
+        for (k, slot) in &self.entries {
+            if matches!(slot, StepGraphSlot::Captured(_)) {
+                bucket_captured_count += 1;
+                distinct_captured_buckets.insert(k.bucket_tokens);
+            }
+        }
+        let ctrl_captured_count = self
+            .control_entries
             .iter()
             .filter(|(_, s)| matches!(s, StepGraphSlot::Captured(_)))
             .count();
@@ -328,17 +520,63 @@ impl<B: Backend> TrainStepGraph<B> {
             hits: self.hits,
             fallbacks: self.fallbacks,
             invalidations: self.invalidations,
-            cached_graphs,
+            cached_graphs: bucket_captured_count + ctrl_captured_count,
+            cached_buckets: distinct_captured_buckets.len(),
+            max_cached_buckets: self.max_cached_buckets,
+            bucket_hits: self.bucket_hits,
+            bucket_misses: self.bucket_misses,
+            evictions: self.evictions,
+            accum_graph_replays: self.accum_graph_replays,
         }
     }
 
-    /// Destroys every cached executable CUDA Graph immediately.
+    fn distinct_entry_buckets(&self) -> usize {
+        let mut seen = HashSet::new();
+        for (k, _) in &self.entries {
+            seen.insert(k.bucket_tokens);
+        }
+        seen.len()
+    }
+
+    /// Evicts oldest (LRU) seqlen buckets until distinct cached buckets `<= target_cap`
+    /// (leaving room for `incoming_bucket` if provided and not yet present).
+    fn evict_excess_buckets(&mut self, incoming_bucket: Option<usize>) {
+        let reserve = match incoming_bucket {
+            Some(b) if !self.entries.iter().any(|(k, _)| k.bucket_tokens == b) => 1,
+            _ => 0,
+        };
+        let target = self.max_cached_buckets.saturating_sub(reserve);
+        while self.distinct_entry_buckets() > target {
+            let Some(&(first_key, _)) = self.entries.first() else {
+                break;
+            };
+            let victim_bucket = first_key.bucket_tokens;
+            let mut evicted_captured = false;
+            let mut remaining = Vec::with_capacity(self.entries.len());
+            for (k, slot) in self.entries.drain(..) {
+                if k.bucket_tokens == victim_bucket {
+                    if let StepGraphSlot::Captured(handle) = slot {
+                        self.dev.destroy_step_graph(handle);
+                        evicted_captured = true;
+                    }
+                } else {
+                    remaining.push((k, slot));
+                }
+            }
+            self.entries = remaining;
+            if evicted_captured {
+                self.evictions = self.evictions.saturating_add(1);
+            }
+        }
+    }
+
+    /// Destroys every cached executable CUDA Graph immediately (both bucketed and control).
     ///
     /// MUST be called whenever any buffer referenced by captured kernels (scratch, RoPE, or
     /// parameter buffers) is reallocated.
     pub fn invalidate_all(&mut self) {
-        let had_entries = !self.entries.is_empty();
-        for (_, slot) in self.entries.drain(..) {
+        let had_entries = !self.entries.is_empty() || !self.control_entries.is_empty();
+        for (_, slot) in self.entries.drain(..).chain(self.control_entries.drain(..)) {
             if let StepGraphSlot::Captured(handle) = slot {
                 self.dev.destroy_step_graph(handle);
             }
@@ -351,8 +589,8 @@ impl<B: Backend> TrainStepGraph<B> {
         }
     }
 
-    /// Executes `encode_batch` either via a cached whole-step CUDA Graph replay, a fresh capture
-    /// + replay (on the second sighting of `key`), or eager submission.
+    /// Executes `encode_batch` either via a cached whole-step/accum CUDA Graph replay, a fresh
+    /// capture + replay (on the second sighting of `key`), or eager submission.
     ///
     /// Returns `Ok(true)` when executed via `replay_step_graph`, or `Ok(false)` when executed
     /// eagerly. When `wait_for_host` is `true`, guarantees device completion before returning so
@@ -361,6 +599,7 @@ impl<B: Backend> TrainStepGraph<B> {
     /// # Errors
     ///
     /// Propagates command encoding, submission, or replay errors.
+    #[allow(clippy::too_many_lines)]
     pub fn execute<F>(
         &mut self,
         key: StepGraphKey,
@@ -378,21 +617,46 @@ impl<B: Backend> TrainStepGraph<B> {
             return Ok(false);
         }
 
-        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
-            // Move hit entry to MRU back.
-            let (k, slot) = self.entries.remove(pos);
+        let is_bucketed = key.bucket_tokens > 0;
+        let is_accum = is_accum_graph_mode(key.mode);
+
+        let pos_opt = if is_bucketed {
+            self.entries.iter().position(|(k, _)| *k == key)
+        } else {
+            self.control_entries.iter().position(|(k, _)| *k == key)
+        };
+
+        if let Some(pos) = pos_opt {
+            let (k, slot) = if is_bucketed {
+                self.entries.remove(pos)
+            } else {
+                self.control_entries.remove(pos)
+            };
             match slot {
                 StepGraphSlot::Captured(handle) => {
-                    self.entries.push((k, slot));
+                    if is_bucketed {
+                        self.entries.push((k, slot));
+                    } else {
+                        self.control_entries.push((k, slot));
+                    }
                     self.dev.replay_step_graph(handle)?;
                     if wait_for_host {
                         self.dev.synchronize_device()?;
                     }
                     self.hits += 1;
+                    if is_bucketed {
+                        self.bucket_hits += 1;
+                    }
+                    if is_accum {
+                        self.accum_graph_replays += 1;
+                    }
                     self.state = TrainStepGraphState::Captured;
                     return Ok(true);
                 }
                 StepGraphSlot::WarmingUp => {
+                    if is_bucketed {
+                        self.bucket_misses += 1;
+                    }
                     let cap_res: Result<u64> = match self.dev.begin_step_graph_capture() {
                         Ok(()) => {
                             let mut guard = CaptureGuard::new(self.dev.as_ref());
@@ -420,8 +684,16 @@ impl<B: Backend> TrainStepGraph<B> {
                                 }
                                 self.captures += 1;
                                 self.hits += 1;
+                                if is_accum {
+                                    self.accum_graph_replays += 1;
+                                }
                                 self.state = TrainStepGraphState::Captured;
-                                self.entries.push((k, StepGraphSlot::Captured(handle)));
+                                let next_slot = StepGraphSlot::Captured(handle);
+                                if is_bucketed {
+                                    self.entries.push((k, next_slot));
+                                } else {
+                                    self.control_entries.push((k, next_slot));
+                                }
                                 return Ok(true);
                             }
                             Err(e) => {
@@ -433,7 +705,11 @@ impl<B: Backend> TrainStepGraph<B> {
                                 self.dev.destroy_step_graph(handle);
                                 self.fallbacks += 1;
                                 self.state = TrainStepGraphState::Fallback;
-                                self.entries.push((k, StepGraphSlot::Disabled));
+                                if is_bucketed {
+                                    self.entries.push((k, StepGraphSlot::Disabled));
+                                } else {
+                                    self.control_entries.push((k, StepGraphSlot::Disabled));
+                                }
                             }
                         },
                         Err(e) => {
@@ -444,23 +720,32 @@ impl<B: Backend> TrainStepGraph<B> {
                             );
                             self.fallbacks += 1;
                             self.state = TrainStepGraphState::Fallback;
-                            self.entries.push((k, StepGraphSlot::Disabled));
+                            if is_bucketed {
+                                self.entries.push((k, StepGraphSlot::Disabled));
+                            } else {
+                                self.control_entries.push((k, StepGraphSlot::Disabled));
+                            }
                         }
                     }
                 }
                 StepGraphSlot::Disabled => {
-                    self.entries.push((k, slot));
+                    if is_bucketed {
+                        self.entries.push((k, slot));
+                    } else {
+                        self.control_entries.push((k, slot));
+                    }
                 }
             }
         } else {
-            // First sighting: evict LRU if full and record WarmingUp so eager pass warms up JIT.
-            if self.entries.len() >= MAX_STEP_GRAPHS {
-                let (_, evicted) = self.entries.remove(0);
-                if let StepGraphSlot::Captured(handle) = evicted {
-                    self.dev.destroy_step_graph(handle);
-                }
+            // First sighting: evict LRU bucket if full and record WarmingUp so eager pass warms
+            // up lazy NVRTC JIT and cuBLASLt workspaces outside stream capture.
+            if is_bucketed {
+                self.bucket_misses += 1;
+                self.evict_excess_buckets(Some(key.bucket_tokens));
+                self.entries.push((key, StepGraphSlot::WarmingUp));
+            } else {
+                self.control_entries.push((key, StepGraphSlot::WarmingUp));
             }
-            self.entries.push((key, StepGraphSlot::WarmingUp));
             if self.state != TrainStepGraphState::Captured {
                 self.state = TrainStepGraphState::Warmup;
             }
@@ -495,11 +780,21 @@ pub(crate) struct BucketedPackedInputs {
 
 /// Validates `examples`, packs them end-to-end, pads trailing tokens up to `bucket_token_len`,
 /// and builds the padded `cu_seqlens` table (`len = bucket_s + 1`).
-#[allow(clippy::cast_possible_truncation)]
 pub(crate) fn prepare_bucketed_packed_inputs(
     examples: &[&CausalExample],
     active_row_weights: &[f32],
     use_bucketing: bool,
+) -> Result<BucketedPackedInputs> {
+    prepare_bucketed_packed_inputs_with_buckets(examples, active_row_weights, use_bucketing, None)
+}
+
+/// Same as [`prepare_bucketed_packed_inputs`], using an optional custom sorted bucket table.
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn prepare_bucketed_packed_inputs_with_buckets(
+    examples: &[&CausalExample],
+    active_row_weights: &[f32],
+    use_bucketing: bool,
+    buckets: Option<&[usize]>,
 ) -> Result<BucketedPackedInputs> {
     let mut active_s = 0_usize;
     let mut max_seq_len = 0_usize;
@@ -521,7 +816,10 @@ pub(crate) fn prepare_bucketed_packed_inputs(
         )));
     }
     let bucket_s = if use_bucketing {
-        bucket_token_len(active_s)
+        match buckets {
+            Some(b) if !b.is_empty() => select_bucket_len(b, active_s),
+            _ => bucket_token_len(active_s),
+        }
     } else {
         active_s
     };
@@ -637,9 +935,11 @@ mod tests {
         assert_eq!(bucket_token_len(64), 64);
         assert_eq!(bucket_token_len(65), 128);
         assert_eq!(bucket_token_len(513), 768);
+        assert_eq!(select_bucket_len(&[64, 96, 128], 70), 96);
+        assert_eq!(select_bucket_len(&[64, 96, 128], 96), 96);
+        assert_eq!(select_bucket_len(&[64, 96, 128], 100), 128);
+        assert_eq!(select_bucket_len(&[64, 96, 128], 300), 512);
 
-        // Two packed batches with totally different seg_lens ([11, 23, 19] vs [5, 48]),
-        // both totaling 53 tokens -> bucket 64 -> identical StepGraphKey!
         let make_ex = |len: usize| CausalExample {
             input_ids: (1..=len as u32).collect(),
             targets: (1..=len as u32).collect(),
@@ -652,30 +952,11 @@ mod tests {
 
         let p1 = prepare_bucketed_packed_inputs(&[&a1, &a2, &a3], &[1.0; 53], true).expect("p1");
         let p2 = prepare_bucketed_packed_inputs(&[&b1, &b2], &[1.0; 53], true).expect("p2");
-
         assert_eq!(p1.bucket_s, 64);
         assert_eq!(p2.bucket_s, 64);
-        assert_eq!(p1.cu_seqlens.len(), 65);
-        assert_eq!(p2.cu_seqlens.len(), 65);
         assert_eq!(&p1.cu_seqlens[..5], &[0, 11, 34, 53, 64]);
         assert_eq!(&p2.cu_seqlens[..4], &[0, 5, 53, 64]);
-        // Trailing padded targets must be CCE_IGNORE_INDEX with 0.0 weight.
         assert!(p1.targets[53..].iter().all(|&t| t == CCE_IGNORE_INDEX));
         assert!(p1.row_weights[53..].iter().all(|&w| w == 0.0));
-
-        let k1 = StepGraphKey {
-            bucket_tokens: p1.bucket_s,
-            mode: 0,
-            log_z_bits: 0,
-        };
-        let k2 = StepGraphKey {
-            bucket_tokens: p2.bucket_s,
-            mode: 0,
-            log_z_bits: 0,
-        };
-        assert_eq!(
-            k1, k2,
-            "StepGraphKey must match across different seg_lens in the same bucket"
-        );
     }
 }

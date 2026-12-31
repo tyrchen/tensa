@@ -252,6 +252,18 @@ pub struct SharedBridgeMemoryReport {
     pub synced_revision: Option<u64>,
     /// Number of automatic KV-cache revision invalidations executed so far.
     pub kv_invalidations: u64,
+    /// Number of completed `RolloutPhase -> TrainPhase` cycles executed on this bridge.
+    #[serde(default)]
+    pub rollout_train_cycles: u64,
+}
+
+impl SharedBridgeMemoryReport {
+    /// Exact frozen base-model VRAM saved in MiB by sharing weights between trainer & rollout.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn shared_base_vram_saved_mb(&self) -> f64 {
+        (self.vram_saved_bytes as f64) / (1024.0 * 1024.0)
+    }
 }
 
 /// Type-state single-process bridge coupling a [`CausalLoraTrainer`] and a
@@ -270,6 +282,7 @@ pub struct SharedBridgeMemoryReport {
 pub struct SharedBaseModelBridge<B: Backend, Phase = TrainPhase> {
     trainer: CausalLoraTrainer<B>,
     rollout: ContinuousBatchEngine<B>,
+    rollout_train_cycles: u64,
     _phase: PhantomData<Phase>,
 }
 
@@ -281,6 +294,7 @@ impl<B: Backend, Phase> fmt::Debug for SharedBaseModelBridge<B, Phase> {
             .field("adapter_revision", &self.adapter_revision())
             .field("synced_revision", &self.synced_revision())
             .field("kv_invalidations", &self.kv_invalidations())
+            .field("rollout_train_cycles", &self.rollout_train_cycles)
             .finish_non_exhaustive()
     }
 }
@@ -326,6 +340,7 @@ impl<B: Backend> SharedBaseModelBridge<B, TrainPhase> {
         Ok(Self {
             trainer,
             rollout,
+            rollout_train_cycles: 0,
             _phase: PhantomData,
         })
     }
@@ -354,8 +369,61 @@ impl<B: Backend> SharedBaseModelBridge<B, TrainPhase> {
         Ok(SharedBaseModelBridge {
             trainer: self.trainer,
             rollout: self.rollout,
+            rollout_train_cycles: self.rollout_train_cycles,
             _phase: PhantomData,
         })
+    }
+
+    /// Executes a complete `TrainPhase -> RolloutPhase -> TrainPhase` cycle safely:
+    /// 1. Transitions to [`RolloutPhase`] (syncing zero-copy LoRA buffers & invalidating stale KV
+    ///    blocks whenever `adapter_revision` advanced).
+    /// 2. Runs `f(&mut rollout_bridge)`.
+    /// 3. Guarantees cleanup of any lingering requests if `f` errors, transitions deterministically
+    ///    back to [`TrainPhase`] (incrementing `rollout_train_cycles` on success), and always
+    ///    returns ownership of the [`TrainPhase`] bridge alongside `Result<T>` so callers never
+    ///    lose or poison bridge state.
+    pub fn run_rollout_cycle<T, F>(self, f: F) -> (Self, Result<T>)
+    where
+        F: FnOnce(&mut SharedBaseModelBridge<B, RolloutPhase>) -> Result<T>,
+    {
+        let overlay = self.trainer.shared_lora_overlay();
+        let mut rollout = self.rollout;
+        if let Err(err) = rollout.sync_lora_overlay(Some(overlay)) {
+            let back = Self {
+                trainer: self.trainer,
+                rollout,
+                rollout_train_cycles: self.rollout_train_cycles,
+                _phase: PhantomData,
+            };
+            return (back, Err(err));
+        }
+        let mut ro_bridge = SharedBaseModelBridge {
+            trainer: self.trainer,
+            rollout,
+            rollout_train_cycles: self.rollout_train_cycles,
+            _phase: PhantomData,
+        };
+        let res = f(&mut ro_bridge);
+        if res.is_err() && ro_bridge.rollout.has_pending() {
+            ro_bridge.rollout.cancel_all();
+        }
+        let inv_check = ro_bridge.rollout.kv_cache().assert_invariants();
+        let next_cycles = if res.is_ok() && inv_check.is_ok() {
+            ro_bridge.rollout_train_cycles.saturating_add(1)
+        } else {
+            ro_bridge.rollout_train_cycles
+        };
+        let back = Self {
+            trainer: ro_bridge.trainer,
+            rollout: ro_bridge.rollout,
+            rollout_train_cycles: next_cycles,
+            _phase: PhantomData,
+        };
+        match (res, inv_check) {
+            (Ok(val), Ok(())) => (back, Ok(val)),
+            (Err(e), _) => (back, Err(e)),
+            (Ok(_), Err(e)) => (back, Err(e)),
+        }
     }
 }
 
@@ -399,6 +467,7 @@ impl<B: Backend> SharedBaseModelBridge<B, RolloutPhase> {
         Ok(SharedBaseModelBridge {
             trainer: self.trainer,
             rollout: self.rollout,
+            rollout_train_cycles: self.rollout_train_cycles.saturating_add(1),
             _phase: PhantomData,
         })
     }
@@ -459,6 +528,12 @@ impl<B: Backend, Phase> SharedBaseModelBridge<B, Phase> {
         self.rollout.kv_invalidations()
     }
 
+    /// Completed `RolloutPhase -> TrainPhase` cycles executed on this bridge.
+    #[must_use]
+    pub const fn rollout_train_cycles(&self) -> u64 {
+        self.rollout_train_cycles
+    }
+
     /// Returns exact shared vs standalone VRAM accounting telemetry.
     #[must_use]
     pub fn memory_report(&self) -> SharedBridgeMemoryReport {
@@ -480,6 +555,7 @@ impl<B: Backend, Phase> SharedBaseModelBridge<B, Phase> {
             adapter_revision: self.adapter_revision(),
             synced_revision: self.synced_revision(),
             kv_invalidations: self.kv_invalidations(),
+            rollout_train_cycles: self.rollout_train_cycles,
         }
     }
 

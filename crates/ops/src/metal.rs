@@ -276,26 +276,42 @@ impl SharedBf16Ops {
         n: usize,
         allow_nax: bool,
     ) -> Result<()> {
+        self.linear_bf16_slices(
+            batch,
+            x,
+            weight.as_slice(),
+            bias.map(SharedBuffer::as_slice),
+            y,
+            m,
+            k,
+            n,
+            allow_nax,
+        )
+    }
+
+    /// Encodes dense BF16 `y[m, n] = x[m, k] @ weight[n, k]^T (+ bias[n])` from arbitrary
+    /// [`BufferSlice`] views.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on dimension overflow or out-of-bounds slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_bf16_slices(
+        &self,
+        batch: &ScopedBatch,
+        x: BufferSlice<'_>,
+        weight: BufferSlice<'_>,
+        bias: Option<BufferSlice<'_>>,
+        y: BufferSlice<'_>,
+        m: usize,
+        k: usize,
+        n: usize,
+        allow_nax: bool,
+    ) -> Result<()> {
         check_bf16_bounds("linear_bf16.x", x, m, k)?;
+        check_bf16_bounds("linear_bf16.weight", weight, n, k)?;
         check_bf16_bounds("linear_bf16.y", y, m, n)?;
-        let w_need = checked_bf16_bytes("linear_bf16.weight", n, k)?;
-        if weight.byte_len() < w_need {
-            return Err(BackendError::InvalidArgs {
-                kernel: "linear_bf16",
-                reason: format!(
-                    "weight buffer too small ({} < {w_need} bytes for {n}x{k} bf16)",
-                    weight.byte_len()
-                ),
-            });
-        }
         if let Some(b) = bias {
-            let b_need = checked_bf16_bytes("linear_bf16.bias", 1, n)?;
-            if b.byte_len() < b_need {
-                return Err(BackendError::InvalidArgs {
-                    kernel: "linear_bf16",
-                    reason: format!("bias buffer too small ({} < {b_need} bytes)", b.byte_len()),
-                });
-            }
+            check_bf16_bounds("linear_bf16.bias", b, 1, n)?;
         }
         if m == 0 || k == 0 || n == 0 {
             return Ok(());
@@ -304,16 +320,16 @@ impl SharedBf16Ops {
         let m_u = to_u32("linear_bf16.m", m)?;
         let k_u = to_u32("linear_bf16.k", k)?;
         let n_u = to_u32("linear_bf16.n", n)?;
-        let (bias_buf, has_bias) = match bias {
+        let (bias_slice, has_bias) = match bias {
             Some(b) => (b, 1u32),
-            None => (&self.dummy_buf, 0u32),
+            None => (self.dummy_buf.as_slice(), 0u32),
         };
 
         if m == 1 {
             batch.set_pipeline(&self.bf16_gemv);
             batch.set_slice(0, x);
-            batch.set_buffer(1, weight, 0);
-            batch.set_buffer(2, bias_buf, 0);
+            batch.set_slice(1, weight);
+            batch.set_slice(2, bias_slice);
             batch.set_slice(3, y);
             batch.set_bytes(4, &k_u);
             batch.set_bytes(5, &n_u);
@@ -322,8 +338,8 @@ impl SharedBf16Ops {
         } else if (2..=4).contains(&m) {
             batch.set_pipeline(&self.bf16_gemv_smallm);
             batch.set_slice(0, x);
-            batch.set_buffer(1, weight, 0);
-            batch.set_buffer(2, bias_buf, 0);
+            batch.set_slice(1, weight);
+            batch.set_slice(2, bias_slice);
             batch.set_slice(3, y);
             batch.set_bytes(4, &m_u);
             batch.set_bytes(5, &k_u);
@@ -367,8 +383,8 @@ impl SharedBf16Ops {
             };
             batch.set_pipeline(pso);
             batch.set_slice(0, x);
-            batch.set_buffer(1, weight, 0);
-            batch.set_buffer(2, bias_buf, 0);
+            batch.set_slice(1, weight);
+            batch.set_slice(2, bias_slice);
             batch.set_slice(3, y);
             batch.set_bytes(4, &m_u);
             batch.set_bytes(5, &k_u);
@@ -388,8 +404,8 @@ impl SharedBf16Ops {
             };
             batch.set_pipeline(pso);
             batch.set_slice(0, x);
-            batch.set_buffer(1, weight, 0);
-            batch.set_buffer(2, bias_buf, 0);
+            batch.set_slice(1, weight);
+            batch.set_slice(2, bias_slice);
             batch.set_slice(3, y);
             batch.set_bytes(4, &m_u);
             batch.set_bytes(5, &k_u);
@@ -800,6 +816,24 @@ impl SharedBf16Ops {
         d_dim: usize,
         eps: f32,
     ) -> Result<()> {
+        self.rmsnorm_bf16_slices(batch, x, weight.as_slice(), y, rows, d_dim, eps)
+    }
+
+    /// Encodes per-row BF16 RMSNorm `y[rows, d_dim] = weight * rmsnorm(x, eps)` from slices.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on zero `d_dim` or bounds mismatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_bf16_slices(
+        &self,
+        batch: &ScopedBatch,
+        x: BufferSlice<'_>,
+        weight: BufferSlice<'_>,
+        y: BufferSlice<'_>,
+        rows: usize,
+        d_dim: usize,
+        eps: f32,
+    ) -> Result<()> {
         if d_dim == 0 {
             return Err(BackendError::InvalidArgs {
                 kernel: "rmsnorm_bf16",
@@ -807,24 +841,15 @@ impl SharedBf16Ops {
             });
         }
         check_bf16_bounds("rmsnorm.x", x, rows, d_dim)?;
+        check_bf16_bounds("rmsnorm.w", weight, 1, d_dim)?;
         check_bf16_bounds("rmsnorm.y", y, rows, d_dim)?;
-        let w_need = checked_bf16_bytes("rmsnorm.w", 1, d_dim)?;
-        if weight.byte_len() < w_need {
-            return Err(BackendError::InvalidArgs {
-                kernel: "rmsnorm_bf16",
-                reason: format!(
-                    "weight buffer too small ({} < {w_need} bytes)",
-                    weight.byte_len()
-                ),
-            });
-        }
         if rows == 0 {
             return Ok(());
         }
         let d_u = to_u32("rmsnorm.d", d_dim)?;
         batch.set_pipeline(&self.rmsnorm_bf16);
         batch.set_slice(0, x);
-        batch.set_buffer(1, weight, 0);
+        batch.set_slice(1, weight);
         batch.set_slice(2, y);
         batch.set_bytes(3, &d_u);
         batch.set_bytes(4, &eps);
@@ -851,6 +876,38 @@ impl SharedBf16Ops {
         d_dim: usize,
         eps: f32,
     ) -> Result<()> {
+        self.add_rmsnorm_bf16_slices(
+            batch,
+            a,
+            b,
+            weight.as_slice(),
+            res_out,
+            norm_out,
+            scale,
+            rows,
+            d_dim,
+            eps,
+        )
+    }
+
+    /// Encodes fused scaled residual add + RMSNorm from slices.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on zero `d_dim` or bounds mismatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_rmsnorm_bf16_slices(
+        &self,
+        batch: &ScopedBatch,
+        a: BufferSlice<'_>,
+        b: BufferSlice<'_>,
+        weight: BufferSlice<'_>,
+        res_out: BufferSlice<'_>,
+        norm_out: BufferSlice<'_>,
+        scale: f32,
+        rows: usize,
+        d_dim: usize,
+        eps: f32,
+    ) -> Result<()> {
         if d_dim == 0 {
             return Err(BackendError::InvalidArgs {
                 kernel: "add_rmsnorm_bf16",
@@ -859,18 +916,9 @@ impl SharedBf16Ops {
         }
         check_bf16_bounds("add_rmsnorm.a", a, rows, d_dim)?;
         check_bf16_bounds("add_rmsnorm.b", b, rows, d_dim)?;
+        check_bf16_bounds("add_rmsnorm.w", weight, 1, d_dim)?;
         check_bf16_bounds("add_rmsnorm.res_out", res_out, rows, d_dim)?;
         check_bf16_bounds("add_rmsnorm.norm_out", norm_out, rows, d_dim)?;
-        let w_need = checked_bf16_bytes("add_rmsnorm.w", 1, d_dim)?;
-        if weight.byte_len() < w_need {
-            return Err(BackendError::InvalidArgs {
-                kernel: "add_rmsnorm_bf16",
-                reason: format!(
-                    "weight buffer too small ({} < {w_need} bytes)",
-                    weight.byte_len()
-                ),
-            });
-        }
         if rows == 0 {
             return Ok(());
         }
@@ -878,7 +926,7 @@ impl SharedBf16Ops {
         batch.set_pipeline(&self.add_rmsnorm_bf16);
         batch.set_slice(0, a);
         batch.set_slice(1, b);
-        batch.set_buffer(2, weight, 0);
+        batch.set_slice(2, weight);
         batch.set_slice(3, res_out);
         batch.set_slice(4, norm_out);
         batch.set_bytes(5, &scale);

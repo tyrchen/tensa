@@ -446,7 +446,13 @@ impl MovieRollPipeline {
                 match action {
                     ChunkAction::EncodeToKvCache { event_transition } => {
                         if event_transition {
-                            dense_transition_remaining = self.config.window_size;
+                            dense_transition_remaining = match self.attention_policy {
+                                AttentionPolicy::Dense => self.config.window_size,
+                                AttentionPolicy::ProtectedBlockSparse {
+                                    dense_transition_windows,
+                                    ..
+                                } => dense_transition_windows,
+                            };
                         }
                         let trigger = if event_transition {
                             Some(RecomputeTrigger::EventTransition)

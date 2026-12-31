@@ -43,6 +43,7 @@ mod cpu_seq_loss;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 pub mod delta_attn;
+pub mod dense_bf16_ops;
 pub mod devpos;
 pub mod distill;
 pub mod fa4;
@@ -71,6 +72,7 @@ pub mod quant_ops;
 pub mod rope_shift;
 pub mod seq_block;
 pub mod seq_loss;
+pub mod speculative;
 pub mod train;
 pub mod vision;
 mod vision_bf16;
@@ -112,6 +114,7 @@ pub use delta_attn::{
     KDA_MAX_HEAD_DIM, KdaCommitParams, KdaConvParams, KdaGatedNormParams, KdaRecurrentParams,
     KdaSplitQkvfgParams, SharedDeltaAttnOps,
 };
+pub use dense_bf16_ops::SharedDenseBf16Ops;
 pub use devpos::{
     DecodeStepGraph, DecodeStepGraphStats, DevicePosTable, PendingDecodeStep, decode_graph_key,
 };
@@ -190,8 +193,9 @@ pub use optim_fused::{
 pub use paged_infer::{
     ArgmaxRowsParams, GatherRowsParams, GumbelMaxRowsParams, PAGED_INFER_MAX_HEAD_DIM,
     PAGED_KV_BLOCK_SIZE, PAGED_SCATTER_SKIP_SLOT, PAGED_SPLITKV_MAX_SPLITS, PagedGqaDecodeParams,
-    PagedGqaSplitKvParams, PagedInferBackend, PagedKvScatterParams, SharedPagedInferOps,
-    recommended_argmax_blocks, recommended_splitkv_splits,
+    PagedGqaPrefillParams, PagedGqaSplitKvParams, PagedInferBackend, PagedKvScatterParams,
+    PagedQkvNormRopeScatterParams, SharedPagedInferOps, recommended_argmax_blocks,
+    recommended_splitkv_splits,
 };
 pub use qat::{
     GroupQatParams, QatScheme, QatSteBwdParams, SharedQatOps, VQ4D_MAX_CODEBOOK_SIZE,
@@ -210,6 +214,13 @@ pub use seq_block::{
 };
 pub use seq_loss::{
     CTC_MAX_TARGET_LEN, CtcLossParams, SharedSeqLossOps, TDT_MAX_DURATIONS, TdtLossParams,
+};
+pub use speculative::{
+    DEFAULT_MAX_SPEC_DRAFTS, MAX_SPEC_DRAFTS, NgramSpecDrafter, SpeculativeDecoderConfig,
+    SpeculativeError, SpeculativeRng, SpeculativeSamplingMode, SpeculativeStats,
+    SpeculativeVerifyOutcome, sample_from_probs, topk_distribution_from_logits,
+    verify_draft_tokens, verify_draft_tokens_full_logits, verify_draft_tokens_with_draft_probs,
+    verify_draft_tokens_with_provider,
 };
 pub use train::{
     ADAMW_Q8_BLOCK_SIZE, AdamWStepParams, BiasBwdParams, CCE_IGNORE_INDEX, CceParams, CceScratch,

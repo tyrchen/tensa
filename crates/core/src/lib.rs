@@ -16,6 +16,7 @@ pub mod error;
 pub mod fp8;
 pub mod gemm;
 pub mod lifecycle;
+pub mod macos_vm;
 pub mod memory_guard;
 pub mod model_runtime;
 pub mod names;
@@ -51,6 +52,7 @@ pub use fp8::{
     quantize_f32_to_f8e4m3_per_tensor, quantize_f32_to_f8e5m2_per_tensor, ue8m0_to_f32,
 };
 pub use lifecycle::{LifecycleState, LiveResourceSnapshot, ResourceLifecycle};
+pub use macos_vm::MacosVmCounters;
 pub use memory_guard::{
     CrossProcessMemoryGuard, DEFAULT_LARGE_ALLOC_GUARD_BYTES, MEMORY_GUARD_ENV, MemoryPolicy,
     MemoryPressure, MemoryReservation, MemoryTelemetry, PeerReservationSummary, RUNTIME_DIR_ENV,

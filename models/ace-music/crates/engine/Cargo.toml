@@ -30,6 +30,7 @@ serde.workspace = true
 serde_json.workspace = true
 tensa-core.workspace = true
 tensa-cuda = { workspace = true, optional = true }
+tensa-model-kit.workspace = true
 tensa-ops.workspace = true
 thiserror.workspace = true
 tokenizers.workspace = true

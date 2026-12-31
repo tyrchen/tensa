@@ -95,7 +95,7 @@ fn e2e_metal_context_introspection_from_shared_and_pipeline_errors() -> TestResu
     assert_eq!(ctx2.aot_metallib_bytes(), ctx.aot_metallib_bytes());
 
     // Valid pipeline lookup succeeds; nonexistent kernel returns MetalError::Pipeline.
-    let _ok = ctx2.pipeline("rms_norm_bf16")?;
+    let _ok = ctx2.pipeline("rope_and_kv_write_bf16")?;
     let missing = ctx2.pipeline("nonexistent_svg_kernel_xyz");
     assert!(matches!(missing, Err(MetalError::Pipeline { .. })));
     Ok(())

@@ -25,11 +25,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     use tensa_core::Backend;
     use tensa_movieroll::{
-        DEFAULT_PROMPT_CACHE_CAPACITY, DEFAULT_QWEN_HIDDEN_STATE_SKIP, DeviceMemorySnapshot,
-        DualTextEncoder, EventPrompt, GpuMovieRollDit, GpuStreamingCausalVae3d,
-        LazyByT5GlyphEncoder, MovieRollArchConfig, MovieRollGpu, MovieRollModelRegistry,
-        MovieRollPipeline, MovieRollRequest, MuxMode, Qwen25VlTextEncoder, StreamingMp4Muxer,
-        TaskMode, VramTier, VramTierPlanner, gpu::ActiveBackend,
+        AttentionPolicy, DEFAULT_PROMPT_CACHE_CAPACITY, DEFAULT_QWEN_HIDDEN_STATE_SKIP,
+        DeviceMemorySnapshot, DualTextEncoder, EventPrompt, GpuMovieRollDit,
+        GpuStreamingCausalVae3d, LazyByT5GlyphEncoder, MovieRollArchConfig, MovieRollGpu,
+        MovieRollModelRegistry, MovieRollPipeline, MovieRollRequest, MuxMode, Qwen25VlTextEncoder,
+        StreamingMp4Muxer, TaskMode, VramTier, VramTierPlanner, gpu::ActiveBackend,
     };
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -43,6 +43,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut seed: u64 = 42;
     let mut out_path = PathBuf::from("movieroll_out.mp4");
     let mut stream_fmp4 = false;
+    let mut attention_mode = "dense".to_owned();
+    let mut sparge_topk: f32 = 0.25;
+    let mut dense_transition: Option<usize> = None;
+    let mut steps_override: Option<usize> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -65,6 +69,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--seed" => seed = next_val(&mut i, "--seed")?.parse()?,
             "--out" => out_path = PathBuf::from(next_val(&mut i, "--out")?),
             "--stream-fmp4" => stream_fmp4 = true,
+            "--attention" => attention_mode = next_val(&mut i, "--attention")?,
+            "--sparge-topk" => sparge_topk = next_val(&mut i, "--sparge-topk")?.parse()?,
+            "--dense-transition" => {
+                dense_transition = Some(next_val(&mut i, "--dense-transition")?.parse()?);
+            }
+            "--steps" => steps_override = Some(next_val(&mut i, "--steps")?.parse()?),
             other => return Err(format!("unknown argument `{other}`").into()),
         }
         i += 1;
@@ -160,8 +170,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     );
 
+    let mut mr_cfg = paths.config;
+    if let Some(steps) = steps_override {
+        mr_cfg.window_size = steps;
+        if steps == 4 {
+            mr_cfg.denoising_step_list = Some(vec![1000, 750, 500, 250]);
+        } else if steps == 5 {
+            mr_cfg.denoising_step_list = Some(vec![1000, 800, 600, 400, 200]);
+        } else if let Some(step_sz) = 1000usize.checked_div(steps) {
+            mr_cfg.denoising_step_list = Some((0..steps).map(|k| 1000 - k * step_sz).collect());
+        }
+    }
+    let attn_policy = match attention_mode.as_str() {
+        "dense" => AttentionPolicy::Dense,
+        "sage" => AttentionPolicy::ProtectedBlockSparse {
+            topk_ratio: 1.0,
+            dense_transition_windows: 0,
+        },
+        "sparge" => AttentionPolicy::ProtectedBlockSparse {
+            topk_ratio: sparge_topk.clamp(0.05, 1.0),
+            dense_transition_windows: dense_transition.unwrap_or(1),
+        },
+        other => {
+            return Err(
+                format!("unknown --attention `{other}` (expected dense|sage|sparge)").into(),
+            );
+        }
+    };
     let pipeline =
-        MovieRollPipeline::from_engine(paths.config, paths.metadata.quant_format, dit, text, vae);
+        MovieRollPipeline::from_engine(mr_cfg, paths.metadata.quant_format, dit, text, vae)
+            .with_attention_policy(attn_policy);
     let ev_prompts: Vec<EventPrompt> = events
         .into_iter()
         .map(EventPrompt::new)

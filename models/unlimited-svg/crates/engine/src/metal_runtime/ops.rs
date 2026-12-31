@@ -3,33 +3,15 @@
 //! Higher-level crates (`crates/unlimited-svg`) invoke exclusively these typed helpers and keep
 //! `#![forbid(unsafe_code)]`.
 
-use tensa_core::{DeviceBuffer, KernelEncoder};
+use tensa_core::{Backend, DeviceBuffer, DeviceView, KernelEncoder, QuantView};
 
 use crate::metal_runtime::{
     buffer::BufferView,
-    context::MetalContext,
+    context::{DeviceContext, MetalContext},
     encoder::CommandBatch,
     error::Result,
     quant::{QUANT_GROUP_SIZE, WeightMatrix},
 };
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct DenseParams {
-    m: u32,
-    n: u32,
-    k: u32,
-    has_bias: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct QuantParams {
-    m: u32,
-    n: u32,
-    k: u32,
-    g: u32,
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -109,21 +91,6 @@ struct PackVisParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct RmsNormParams {
-    rows: u32,
-    dim: u32,
-    eps: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct EmbedParams {
-    seq_len: u32,
-    dim: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
 struct ScatterVisParams {
     dst_offset: u32,
     num_vis: u32,
@@ -180,13 +147,6 @@ struct ArgmaxParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct SwigluSplitParams {
-    rows: u32,
-    inter_dim: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
 struct TopPParams {
     vocab_size: u32,
     num_blocks: u32,
@@ -213,69 +173,9 @@ pub fn linear_bf16(
     n: usize,
     k: usize,
 ) -> Result<()> {
-    let params = DenseParams {
-        m: m as u32,
-        n: n as u32,
-        k: k as u32,
-        has_bias: u32::from(bias.is_some()),
-    };
-    let bias_view = bias.unwrap_or(w);
-    if m <= 4 {
-        let pipe = ctx.pipeline("bf16_gemv")?;
-        batch.set_kernel(&pipe)?;
-        batch.set_buffer(0, x)?;
-        batch.set_buffer(1, w)?;
-        batch.set_buffer(2, bias_view)?;
-        batch.set_buffer(3, y)?;
-        batch.set_bytes(4, &params)?;
-        let rows_div4 = n.div_ceil(4);
-        batch.dispatch_threads((32, rows_div4, m), (32, 4.min(rows_div4.max(1)), 1))?;
-    } else {
-        #[cfg(feature = "cuda")]
-        {
-            if m >= 64 {
-                let pipe = ctx.pipeline("bf16_gemm")?;
-                batch.set_kernel(&pipe)?;
-                batch.set_buffer(0, x)?;
-                batch.set_buffer(1, w)?;
-                batch.set_buffer(2, bias_view)?;
-                batch.set_buffer(3, y)?;
-                batch.set_bytes(4, &params)?;
-                batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(128), 1), (256, 1, 1))?;
-            } else {
-                let pipe = ctx.pipeline("bf16_gemm_small")?;
-                batch.set_kernel(&pipe)?;
-                batch.set_buffer(0, x)?;
-                batch.set_buffer(1, w)?;
-                batch.set_buffer(2, bias_view)?;
-                batch.set_buffer(3, y)?;
-                batch.set_bytes(4, &params)?;
-                batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1))?;
-            }
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            if ctx.has_nax() && m >= 64 && n >= 64 {
-                let pipe = ctx.pipeline("bf16_gemm_nax64")?;
-                batch.set_kernel(&pipe)?;
-                batch.set_buffer(0, x)?;
-                batch.set_buffer(1, w)?;
-                batch.set_buffer(2, bias_view)?;
-                batch.set_buffer(3, y)?;
-                batch.set_bytes(4, &params)?;
-                batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(64), 1), (128, 1, 1))?;
-            } else {
-                let pipe = ctx.pipeline("bf16_gemm")?;
-                batch.set_kernel(&pipe)?;
-                batch.set_buffer(0, x)?;
-                batch.set_buffer(1, w)?;
-                batch.set_buffer(2, bias_view)?;
-                batch.set_buffer(3, y)?;
-                batch.set_bytes(4, &params)?;
-                batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1))?;
-            }
-        }
-    }
+    let allow_nax = ctx.shared_dense().supports_nax();
+    ctx.shared_dense()
+        .linear_bf16(batch, x, w, bias, y, m, k, n, allow_nax)?;
     Ok(())
 }
 
@@ -304,82 +204,21 @@ pub fn linear_weight(
             rows,
             cols,
         } => {
-            let params = QuantParams {
-                m: m as u32,
-                n: *rows as u32,
-                k: *cols as u32,
-                g: QUANT_GROUP_SIZE as u32,
-            };
-            #[cfg(feature = "cuda")]
-            if m > 4 {
-                let (kernel, tile_m, block_x) = if m >= 64 {
-                    (
-                        if *bits == 8 {
-                            "qmm_affine_8b"
-                        } else {
-                            "qmm_affine_4b"
-                        },
-                        128usize,
-                        256usize,
-                    )
-                } else {
-                    (
-                        if *bits == 8 {
-                            "qmm_affine_8b_small"
-                        } else {
-                            "qmm_affine_4b_small"
-                        },
-                        32usize,
-                        128usize,
-                    )
-                };
-                let pipe = ctx.pipeline(kernel)?;
-                batch.set_kernel(&pipe)?;
-                batch.set_buffer(0, x)?;
-                batch.set_buffer(1, q_buf.view())?;
-                batch.set_buffer(2, scales.view())?;
-                batch.set_buffer(3, biases.view())?;
-                batch.set_buffer(4, y)?;
-                batch.set_bytes(5, &params)?;
-                batch.dispatch_threadgroups(
-                    (rows.div_ceil(64), m.div_ceil(tile_m), 1),
-                    (block_x, 1, 1),
-                )?;
-                return Ok(());
-            }
-            #[cfg(not(feature = "cuda"))]
-            if m > 4 {
-                let kernel = if *bits == 8 {
-                    "qmm_affine_8b"
-                } else {
-                    "qmm_affine_4b"
-                };
-                let pipe = ctx.pipeline(kernel)?;
-                batch.set_kernel(&pipe)?;
-                batch.set_buffer(0, x)?;
-                batch.set_buffer(1, q_buf.view())?;
-                batch.set_buffer(2, scales.view())?;
-                batch.set_buffer(3, biases.view())?;
-                batch.set_buffer(4, y)?;
-                batch.set_bytes(5, &params)?;
-                batch.dispatch_threadgroups((rows.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1))?;
-                return Ok(());
-            }
-            let kernel = if *bits == 8 {
-                "qmv_affine_8b"
-            } else {
-                "qmv_affine_4b"
-            };
-            let pipe = ctx.pipeline(kernel)?;
-            batch.set_kernel(&pipe)?;
-            batch.set_buffer(0, x)?;
-            batch.set_buffer(1, q_buf.view())?;
-            batch.set_buffer(2, scales.view())?;
-            batch.set_buffer(3, biases.view())?;
-            batch.set_buffer(4, y)?;
-            batch.set_bytes(5, &params)?;
-            let rows_div4 = rows.div_ceil(4);
-            batch.dispatch_threads((32, rows_div4, m), (32, 4.min(rows_div4.max(1)), 1))?;
+            ctx.shared_quant().linear_affine_quantized(
+                batch,
+                x,
+                QuantView {
+                    w_q: q_buf.view(),
+                    scales: scales.view(),
+                    biases: biases.view(),
+                    out_dim: *rows as u32,
+                    in_dim: *cols as u32,
+                    bits: u32::from(*bits),
+                    group_size: QUANT_GROUP_SIZE as u32,
+                },
+                y,
+                m as u32,
+            )?;
             Ok(())
         }
     }
@@ -763,13 +602,8 @@ pub fn residual_add_bf16(
     src: BufferView<'_>,
     n: usize,
 ) -> Result<()> {
-    let pipe = ctx.pipeline("residual_add_bf16")?;
-    let count = n as u32;
-    batch.set_kernel(&pipe)?;
-    batch.set_buffer(0, dst)?;
-    batch.set_buffer(1, src)?;
-    batch.set_bytes(2, &count)?;
-    batch.dispatch_threads((n, 1, 1), (256, 1, 1))?;
+    ctx.shared_dense()
+        .add_scaled_bf16(batch, dst, src, DeviceContext::reborrow(dst), 1.0, n)?;
     Ok(())
 }
 
@@ -845,18 +679,8 @@ pub fn rms_norm_bf16(
     dim: usize,
     eps: f32,
 ) -> Result<()> {
-    let params = RmsNormParams {
-        rows: rows as u32,
-        dim: dim as u32,
-        eps,
-    };
-    let pipe = ctx.pipeline("rms_norm_bf16")?;
-    batch.set_kernel(&pipe)?;
-    batch.set_buffer(0, x)?;
-    batch.set_buffer(1, weight)?;
-    batch.set_buffer(2, out)?;
-    batch.set_bytes(3, &params)?;
-    batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1))?;
+    ctx.shared_dense()
+        .rmsnorm_bf16(batch, x, weight, out, rows, dim, eps)?;
     Ok(())
 }
 
@@ -877,19 +701,18 @@ pub fn add_rms_norm_bf16(
     dim: usize,
     eps: f32,
 ) -> Result<()> {
-    let params = RmsNormParams {
-        rows: rows as u32,
-        dim: dim as u32,
+    ctx.shared_dense().add_rmsnorm_bf16(
+        batch,
+        hidden,
+        delta,
+        weight,
+        DeviceContext::reborrow(hidden),
+        out,
+        1.0,
+        rows,
+        dim,
         eps,
-    };
-    let pipe = ctx.pipeline("add_rms_norm_bf16")?;
-    batch.set_kernel(&pipe)?;
-    batch.set_buffer(0, hidden)?;
-    batch.set_buffer(1, delta)?;
-    batch.set_buffer(2, weight)?;
-    batch.set_buffer(3, out)?;
-    batch.set_bytes(4, &params)?;
-    batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1))?;
+    )?;
     Ok(())
 }
 
@@ -907,17 +730,13 @@ pub fn embed_lookup(
     seq_len: usize,
     dim: usize,
 ) -> Result<()> {
-    let params = EmbedParams {
-        seq_len: seq_len as u32,
-        dim: dim as u32,
+    let vocab_size = if dim == 0 {
+        0
+    } else {
+        table.len_bytes() / (dim * 2)
     };
-    let pipe = ctx.pipeline("embed_lookup_bf16")?;
-    batch.set_kernel(&pipe)?;
-    batch.set_buffer(0, token_ids)?;
-    batch.set_buffer(1, table)?;
-    batch.set_buffer(2, out)?;
-    batch.set_bytes(3, &params)?;
-    batch.dispatch_threads((dim, seq_len, 1), (64, 1, 1))?;
+    ctx.shared_dense()
+        .embed_lookup_bf16(batch, token_ids, table, out, seq_len, dim, vocab_size, 1.0)?;
     Ok(())
 }
 
@@ -1215,14 +1034,7 @@ pub fn swiglu_bf16(
     out: BufferView<'_>,
     n: usize,
 ) -> Result<()> {
-    let pipe = ctx.pipeline("swiglu_bf16")?;
-    let count = n as u32;
-    batch.set_kernel(&pipe)?;
-    batch.set_buffer(0, gate)?;
-    batch.set_buffer(1, up)?;
-    batch.set_buffer(2, out)?;
-    batch.set_bytes(3, &count)?;
-    batch.dispatch_threads((n, 1, 1), (256, 1, 1))?;
+    ctx.shared_dense().swiglu_bf16(batch, gate, up, out, n)?;
     Ok(())
 }
 
@@ -1239,19 +1051,8 @@ pub fn swiglu_split_bf16(
     rows: usize,
     inter_dim: usize,
 ) -> Result<()> {
-    let params = SwigluSplitParams {
-        rows: rows as u32,
-        inter_dim: inter_dim as u32,
-    };
-    let pipe = ctx.pipeline("swiglu_split_bf16")?;
-    batch.set_kernel(&pipe)?;
-    batch.set_buffer(0, gate_up)?;
-    batch.set_buffer(1, out)?;
-    batch.set_bytes(2, &params)?;
-    batch.dispatch_threads(
-        (inter_dim, rows, 1),
-        (64.min(inter_dim.max(1)), 4.min(rows.max(1)), 1),
-    )?;
+    ctx.shared_dense()
+        .swiglu_split_bf16(batch, gate_up, out, rows, inter_dim)?;
     Ok(())
 }
 
@@ -1664,13 +1465,7 @@ pub fn logits_bf16_to_f32(
     dst: BufferView<'_>,
     n: usize,
 ) -> Result<()> {
-    let pipe = ctx.pipeline("logits_bf16_to_f32")?;
-    let count = n as u32;
-    batch.set_kernel(&pipe)?;
-    batch.set_buffer(0, src)?;
-    batch.set_buffer(1, dst)?;
-    batch.set_bytes(2, &count)?;
-    batch.dispatch_threads((n, 1, 1), (256, 1, 1))?;
+    ctx.shared_dense().bf16_to_f32(batch, src, dst, n)?;
     Ok(())
 }
 

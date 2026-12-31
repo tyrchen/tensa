@@ -2,11 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
-use tensa_core::{CheckpointRoot, FileName, ShardIndex};
-use tensa_hub::{
-    HubOptions, download_sharded_model_files_blocking, find_cached_snapshot, validate_repo_id,
+use tensa_core::CheckpointRoot;
+use tensa_hub::{HubOptions, validate_repo_id};
+use tensa_model_kit::hub::{
+    ensure_sharded_model_blocking, resolve_required_file, resolve_weight_shards,
 };
-use tracing::info;
 
 use crate::core::error::{Result, VoxCpmError};
 
@@ -61,96 +61,33 @@ pub fn resolve_model_files_with_options(
     opts: &HubOptions,
 ) -> Result<ResolvedModelFiles> {
     let expanded = expand_model_shorthand(model_spec);
-    let model_spec = expanded.as_str();
-    let candidate = Path::new(model_spec);
+    let spec = expanded.as_str();
+    let candidate = Path::new(spec);
     if candidate.is_dir() {
         return resolve_local_dir(candidate);
     }
 
-    validate_repo_id(model_spec).map_err(|_| {
+    validate_repo_id(spec).map_err(|_| {
         VoxCpmError::InvalidInput(format!(
-            "model path '{model_spec}' does not exist locally and is not a valid 'owner/name' \
+            "model path '{spec}' does not exist locally and is not a valid 'owner/name' \
              HuggingFace repo ID"
         ))
     })?;
 
-    let cache_dir = opts.resolved_cache_dir();
-    if !opts.check_updates
-        && let Some(cached_dir) =
-            find_cached_snapshot(&cache_dir, model_spec, &opts.revision, |dir| {
-                resolve_local_dir(dir).is_ok()
-            })
-    {
-        return resolve_local_dir(&cached_dir);
-    }
-
-    info!(
-        repo = model_spec,
-        "resolving model files from HuggingFace Hub"
-    );
-
-    let downloaded = download_sharded_model_files_blocking(model_spec, &REQUIRED_BASE_FILES, opts)
-        .map_err(|e| VoxCpmError::Hub(format!("failed to download model {model_spec}: {e}")))?;
-
-    resolve_local_dir(&downloaded.model_dir)
+    let dir = ensure_sharded_model_blocking(spec, &REQUIRED_BASE_FILES, &[], opts)
+        .map_err(|e| VoxCpmError::Hub(format!("failed to download model {spec}: {e}")))?;
+    resolve_local_dir(&dir)
 }
 
 #[allow(clippy::disallowed_methods)]
 fn resolve_local_dir(dir: &Path) -> Result<ResolvedModelFiles> {
     let root = CheckpointRoot::open(dir).map_err(|e| VoxCpmError::Config(e.to_string()))?;
-
-    let config_name =
-        FileName::parse("config.json").map_err(|e| VoxCpmError::Config(e.to_string()))?;
-    let config_path = root
-        .resolve_optional_file(&config_name)
-        .map_err(|e| VoxCpmError::Config(e.to_string()))?
-        .filter(|p| p.is_file())
-        .ok_or_else(|| VoxCpmError::Config(format!("missing config.json in {}", dir.display())))?;
-
-    let tok_name =
-        FileName::parse("tokenizer.json").map_err(|e| VoxCpmError::Tokenizer(e.to_string()))?;
-    let tokenizer_path = root
-        .resolve_optional_file(&tok_name)
-        .map_err(|e| VoxCpmError::Tokenizer(e.to_string()))?
-        .filter(|p| p.is_file())
-        .ok_or_else(|| {
-            VoxCpmError::Tokenizer(format!("missing tokenizer.json in {}", dir.display()))
-        })?;
-
-    let single_name = FileName::parse(ShardIndex::SINGLE_FILE_NAME)
+    let config_path = resolve_required_file(&root, dir, "config.json")
         .map_err(|e| VoxCpmError::Config(e.to_string()))?;
-    let single_opt = root
-        .resolve_optional_file(&single_name)
-        .map_err(|e| VoxCpmError::Config(e.to_string()))?
-        .filter(|p| p.is_file());
-
-    let weight_files = if let Some(single) = single_opt {
-        vec![single]
-    } else if let Some(index) =
-        ShardIndex::load_in(&root).map_err(|e| VoxCpmError::Config(e.to_string()))?
-    {
-        let unique_shards = index.into_unique_shards();
-        let mut paths = Vec::with_capacity(unique_shards.len());
-        for shard in unique_shards {
-            let resolved = root
-                .resolve_optional_file(&shard)
-                .map_err(|e| VoxCpmError::Config(e.to_string()))?
-                .filter(|p| p.is_file())
-                .ok_or_else(|| {
-                    VoxCpmError::Config(format!(
-                        "missing shard file {}",
-                        shard.join_to(dir).display()
-                    ))
-                })?;
-            paths.push(resolved);
-        }
-        paths
-    } else {
-        return Err(VoxCpmError::Config(format!(
-            "no model.safetensors or model.safetensors.index.json found in {}",
-            dir.display()
-        )));
-    };
+    let tokenizer_path = resolve_required_file(&root, dir, "tokenizer.json")
+        .map_err(|e| VoxCpmError::Tokenizer(e.to_string()))?;
+    let weight_files =
+        resolve_weight_shards(&root, dir).map_err(|e| VoxCpmError::Config(e.to_string()))?;
 
     Ok(ResolvedModelFiles {
         model_dir: dir.to_path_buf(),

@@ -2335,30 +2335,65 @@ impl CublasLtFp8 {
                         ),
                     )?;
 
-                    let mut heur =
-                        std::mem::MaybeUninit::<sys::cublasLtMatmulHeuristicResult_t>::zeroed();
-                    let mut returned: i32 = 0;
-                    check(
-                        "AlgoGetHeuristic",
-                        sys::cublasLtMatmulAlgoGetHeuristic(
-                            self.handle,
-                            matmul_desc,
-                            a_desc,
-                            b_desc,
-                            d_desc,
-                            d_desc,
-                            self.pref,
-                            1,
-                            heur.as_mut_ptr(),
-                            &raw mut returned,
-                        ),
-                    )?;
-                    if returned <= 0 {
-                        return Err(BackendError::Execution(format!(
-                            "cublasLt found no FP8 algorithm for {desc:?}"
-                        )));
+                    let mut heurs =
+                        [std::mem::MaybeUninit::<sys::cublasLtMatmulHeuristicResult_t>::zeroed();
+                            8];
+                    let query_heur =
+                        |h_buf: &mut [std::mem::MaybeUninit<sys::cublasLtMatmulHeuristicResult_t>;
+                                  8]|
+                         -> Result<Option<sys::cublasLtMatmulAlgo_t>> {
+                            let mut returned: i32 = 0;
+                            let st = sys::cublasLtMatmulAlgoGetHeuristic(
+                                self.handle,
+                                matmul_desc,
+                                a_desc,
+                                b_desc,
+                                d_desc,
+                                d_desc,
+                                self.pref,
+                                h_buf.len() as i32,
+                                h_buf.as_mut_ptr().cast(),
+                                &raw mut returned,
+                            );
+                            if st != sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS || returned <= 0 {
+                                return Ok(None);
+                            }
+                            let count = (returned as usize).min(h_buf.len());
+                            for slot in h_buf.iter().take(count) {
+                                let h = slot.assume_init();
+                                if h.state == sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                                    && h.workspaceSize <= self.workspace_bytes
+                                {
+                                    return Ok(Some(h.algo));
+                                }
+                            }
+                            Ok(None)
+                        };
+
+                    if let Some(algo) = query_heur(&mut heurs)? {
+                        return Ok(algo);
                     }
-                    Ok(heur.assume_init().algo)
+                    // On Ada/Hopper/Blackwell (sm_89/sm_90/sm_120), some mixed E4M3xE5M2 or
+                    // F32-output shapes reject FAST_ACCUM=1; automatically retry with
+                    // FAST_ACCUM=0 on hardware FP8 Tensor Cores before erroring.
+                    if desc.fast_accum {
+                        let no_fast_accum: i8 = 0;
+                        check(
+                            "FAST_ACCUM(fallback=0)",
+                            sys::cublasLtMatmulDescSetAttribute(
+                                matmul_desc,
+                                sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_FAST_ACCUM,
+                                (&raw const no_fast_accum).cast::<c_void>(),
+                                std::mem::size_of_val(&no_fast_accum),
+                            ),
+                        )?;
+                        if let Some(algo) = query_heur(&mut heurs)? {
+                            return Ok(algo);
+                        }
+                    }
+                    Err(BackendError::Execution(format!(
+                        "cublasLt found no FP8 algorithm for {desc:?}"
+                    )))
                 })();
 
                 match build_res {

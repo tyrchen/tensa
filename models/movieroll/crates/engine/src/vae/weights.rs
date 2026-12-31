@@ -9,12 +9,17 @@ use crate::{
     gpu::{GpuLinear, MovieRollGpu, SharedBuffer},
 };
 
-/// 3x3x3 causal convolution stored as a BF16 `[c_out, 27 * c_in]` [`GpuLinear`].
+/// 3x3x3 causal convolution stored as a BF16 `[c_out, 27 * c_in]` [`GpuLinear`], with optional
+/// per-output-channel OCP FP8 E4M3 weights + scales for SM89+/SM120 Tensor Core decoding
+/// (`clade:DES-592` §5).
 #[derive(Debug)]
 pub(crate) struct GpuCausalConv3d {
     pub(crate) c_in: usize,
     pub(crate) c_out: usize,
     pub(crate) linear: GpuLinear,
+    /// Optional `(w_fp8_u8, w_scales_f32)` on SM89+/SM120 when `c_in % 64 == 0 && c_out % 2 == 0`.
+    #[cfg(feature = "cuda")]
+    pub(crate) fp8_weights: Option<(SharedBuffer, SharedBuffer)>,
     /// Sequential index into [`crate::vae::DecoderStreamState::conv_caches`] (`None` for encoder).
     pub(crate) cache_idx: Option<usize>,
 }
@@ -127,10 +132,55 @@ pub(crate) fn load_conv3d(
     };
     let linear =
         GpuLinear::from_bf16_bytes(gpu, c_out, 27 * c_in, &w_bytes, bias_bytes.as_deref())?;
+    #[cfg(feature = "cuda")]
+    let fp8_weights = if gpu.supports_cuda_fp8_tensor_cores()
+        && c_in.is_multiple_of(64)
+        && c_out.is_multiple_of(2)
+    {
+        let row_len = 27 * c_in;
+        let mut w_fp8 = vec![0u8; c_out * row_len];
+        let mut scales = vec![0.0_f32; c_out];
+        for (oc, scale_slot) in scales.iter_mut().enumerate() {
+            let mut row_max = 0.0_f32;
+            for ci in 0..c_in {
+                for k in 0..27 {
+                    let src = ((oc * c_in + ci) * 27) + k;
+                    let v = w_f32.get(src).copied().unwrap_or(0.0).abs();
+                    if v > row_max {
+                        row_max = v;
+                    }
+                }
+            }
+            let sc = if row_max <= 1e-12 {
+                0.0_f32
+            } else {
+                row_max / tensa_core::F8E4M3_MAX
+            };
+            let inv = if sc > 0.0 { 1.0 / sc } else { 0.0 };
+            *scale_slot = sc;
+            for ci in 0..c_in {
+                for k in 0..27 {
+                    let src = ((oc * c_in + ci) * 27) + k;
+                    let dst = (oc * 27 + k) * c_in + ci;
+                    let v = w_f32.get(src).copied().unwrap_or(0.0);
+                    if let Some(slot) = w_fp8.get_mut(dst) {
+                        *slot = tensa_core::f32_to_f8e4m3(v * inv);
+                    }
+                }
+            }
+        }
+        let w_buf = gpu.buffer_from_slice(&w_fp8)?;
+        let s_buf = gpu.buffer_from_slice(&scales)?;
+        Some((w_buf, s_buf))
+    } else {
+        None
+    };
     Ok(GpuCausalConv3d {
         c_in,
         c_out,
         linear,
+        #[cfg(feature = "cuda")]
+        fp8_weights,
         cache_idx,
     })
 }

@@ -921,17 +921,6 @@ TENSA_KERNEL quick_gelu_bf16(
     x[gid] = f32_to_bf16(tensa_quick_gelu_f32(bf16_to_f32(x[gid])));
 }
 
-TENSA_KERNEL residual_add_bf16(
-    TENSA_GRID_PARAM,
-    bf16_t* dst,
-    const bf16_t* src,
-    uint n
-) {
-    const uint gid = thread_position_in_grid().x;
-    if (gid >= n) return;
-    dst[gid] = f32_to_bf16(bf16_to_f32(dst[gid]) + bf16_to_f32(src[gid]));
-}
-
 TENSA_KERNEL concat_clip_sam_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* clip_out,

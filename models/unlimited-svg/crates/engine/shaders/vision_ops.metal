@@ -932,18 +932,6 @@ kernel void quick_gelu_bf16(
     x[gid] = bfloat(v / (1.0f + exp(-1.702f * v)));
 }
 
-kernel void residual_add_bf16(
-    device bfloat* dst [[buffer(0)]],
-    const device bfloat* src [[buffer(1)]],
-    constant uint& n [[buffer(2)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    if (gid >= n) {
-        return;
-    }
-    dst[gid] = bfloat(float(dst[gid]) + float(src[gid]));
-}
-
 // Concatenates clip_out[1..1025, 1024] and sam_out[0..1024, 1024] -> [1024, 2048].
 kernel void concat_clip_sam_bf16(
     const device bfloat* clip_out [[buffer(0)]], // [1025, 1024]

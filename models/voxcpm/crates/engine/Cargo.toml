@@ -31,6 +31,7 @@ serde_json.workspace = true
 tensa-core.workspace = true
 tensa-cuda = { workspace = true, optional = true }
 tensa-hub.workspace = true
+tensa-model-kit.workspace = true
 tensa-ops.workspace = true
 tensa-voxcpm-au-timepitch.workspace = true
 thiserror.workspace = true

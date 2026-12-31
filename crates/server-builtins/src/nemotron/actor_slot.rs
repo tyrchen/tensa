@@ -5,11 +5,11 @@ use std::{collections::VecDeque, sync::atomic::Ordering, time::Instant};
 
 use tensa_nemotron::{
     FinishReason, GenerationResult, IncrementalDecoder, NemotronCache, NemotronChannelParser,
-    NemotronError, NgramLoopBreaker, NgramSpecDrafter, StopSequenceFilter, StreamDelta,
-    TokenSampler, ToolCallRecord,
+    NemotronError, NgramLoopBreaker, NgramSpecDrafter, StreamDelta, TokenSampler, ToolCallRecord,
 };
 
 use super::{NemotronMetrics, NemotronStreamEvent, actor::ActorRequest, map_nemotron_err};
+use crate::chat_runtime::StopSequenceTracker;
 
 pub(super) enum SlotPhase {
     Prefilling {
@@ -37,7 +37,7 @@ pub(super) struct ActiveSlot {
     pub cached_prompt_tokens: usize,
     pub sampler: TokenSampler,
     pub parser: NemotronChannelParser,
-    pub stop_filter: StopSequenceFilter,
+    pub stop_filter: StopSequenceTracker,
     pub loop_breaker: Option<NgramLoopBreaker>,
     pub decoder: IncrementalDecoder,
     pub reasoning: String,

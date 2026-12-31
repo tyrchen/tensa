@@ -67,6 +67,7 @@ pub mod rl;
 pub mod rl_policy;
 pub mod sampler;
 pub mod shared_bridge;
+pub mod shared_rl;
 pub mod step_graph;
 pub mod synth_factory;
 pub mod telemetry;
@@ -203,7 +204,8 @@ pub use lora::{
 };
 pub use merge::{MergeReport, merge_peft_to_safetensors};
 pub use merge_ensemble::{
-    DareConfig, EnsembleMergeReport, TiesConfig, merge_dare, merge_model_soup, merge_ties,
+    DareConfig, EnsembleMergeReport, NullspaceGraftConfig, TiesConfig, merge_dare,
+    merge_model_soup, merge_nullspace_graft, merge_ties, nullspace_orthogonal_graft_matrix,
 };
 pub use model::{
     BaseQuantMode, CausalDecoderLayer, CausalLmModel, LinearWeight, should_keep_bf16_for_dynamic_q4,
@@ -277,9 +279,15 @@ pub use shared_bridge::{
     RolloutPhase, SharedBaseModelBridge, SharedBridgeMemoryReport, SharedLayerLora,
     SharedLoraOverlay, SharedLoraProj, TrainPhase,
 };
+pub use shared_rl::{
+    OnPolicyDistillConfig, SharedGrpoStepStats, SharedGrpoTrainer, SharedOnPolicyDistillStats,
+    SharedOnPolicyDistillTrainer, eval_teacher_token_logprobs_1mib,
+};
 pub use step_graph::{
-    FULL_STEP_SFT_GRAPH_MODE, StepGraphKey, StepGraphStats, TrainStepGraph, TrainStepGraphState,
-    TrainStepOutcome, bucket_token_len,
+    ACCUM_MICRO_STEP_GRAPH_MODE, ACCUM_OPTIM_STEP_GRAPH_MODE, ACCUM_ZERO_GRAD_GRAPH_MODE,
+    DEFAULT_MAX_CACHED_BUCKETS, DEFAULT_STEP_GRAPH_BUCKETS, FULL_STEP_SFT_GRAPH_MODE, StepGraphKey,
+    StepGraphStats, TrainStepGraph, TrainStepGraphConfig, TrainStepGraphState, TrainStepOutcome,
+    bucket_token_len, select_bucket_len,
 };
 pub use synth_factory::{
     SynthCandidate, SynthFactoryConfig, SynthFactoryReport, SynthPromptBatch, cosine_similarity,

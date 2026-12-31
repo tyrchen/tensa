@@ -76,9 +76,6 @@ mod cuda_bundle_tests {
         let tu = ACEMUSIC_CUDA_BUNDLE.translation_unit();
         assert!(!tu.is_empty());
         for kernel in [
-            "bf16_gemm_m3",
-            "bf16_gemm_nax_32",
-            "bf16_gemm_nax_64",
             "add_rmsnorm_offset_bf16",
             "qmv_int8_g32_bf16",
             "qmv_int4_g32_bf16",

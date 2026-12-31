@@ -396,6 +396,8 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
                 reward: Some(args.reward.unwrap_or_else(|| "exact".to_owned())),
                 reward_cmd: None,
                 reward_timeout_ms: 5000,
+                shared_bridge: true,
+                kv_blocks: None,
                 seed: args.seed,
                 checkpoint_dir: args.checkpoint_dir,
                 resume: args.resume,

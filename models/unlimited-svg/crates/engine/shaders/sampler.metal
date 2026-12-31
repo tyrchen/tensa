@@ -118,18 +118,6 @@ kernel void argmax_pass2_f32(
     }
 }
 
-kernel void logits_bf16_to_f32(
-    const device bfloat* src [[buffer(0)]],
-    device float* dst [[buffer(1)]],
-    constant uint& n [[buffer(2)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    if (gid >= n) {
-        return;
-    }
-    dst[gid] = float(src[gid]);
-}
-
 struct TopPParams {
     uint vocab_size;
     uint num_blocks;
