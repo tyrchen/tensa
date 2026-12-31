@@ -41,6 +41,7 @@ pub const TENSA_OPS_CUDA_BUNDLE: CudaSourceBundle = CudaSourceBundle {
         ),
         ("attn_nope.cu", include_str!("../../cuda/attn_nope.cu")),
         ("mla.cu", include_str!("../../cuda/mla.cu")),
+        ("sparse_attn.cu", include_str!("../../cuda/sparse_attn.cu")),
         ("delta_attn.cu", include_str!("../../cuda/delta_attn.cu")),
         ("rope_shift.cu", include_str!("../../cuda/rope_shift.cu")),
         ("moe_swiglu.cu", include_str!("../../cuda/moe_swiglu.cu")),

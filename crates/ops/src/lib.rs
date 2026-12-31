@@ -43,6 +43,8 @@ mod cpu_qat;
 mod cpu_seq_block;
 #[cfg(feature = "cpu")]
 mod cpu_seq_loss;
+#[cfg(feature = "cpu")]
+mod cpu_sparse_attn;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 pub mod delta_attn;
@@ -79,6 +81,7 @@ pub mod seq_block;
 pub mod seq_loss;
 #[cfg(any(feature = "cuda", target_os = "macos", target_os = "ios"))]
 mod shared_gpu_ops;
+pub mod sparse_attn;
 pub mod speculative;
 pub mod train;
 pub mod vision;
@@ -229,6 +232,10 @@ pub use seq_block::{
 };
 pub use seq_loss::{
     CTC_MAX_TARGET_LEN, CtcLossParams, SharedSeqLossOps, TDT_MAX_DURATIONS, TdtLossParams,
+};
+pub use sparse_attn::{
+    SPARSE_ATTN_MAX_HEAD_DIM, SPARSE_ATTN_MAX_TOP_K, SharedSparseAttnOps, SparseBlockGqaParams,
+    SparsePoolBlockKeysParams, SparseScoreTopkParams,
 };
 pub use speculative::{
     DEFAULT_MAX_SPEC_DRAFTS, MAX_SPEC_DRAFTS, NgramSpecDrafter, SpeculativeDecoderConfig,

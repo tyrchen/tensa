@@ -27,6 +27,7 @@ fn main() {
         include_files.push("moe_relu2_router.metal".to_owned());
         include_files.push("attn_nope.metal".to_owned());
         include_files.push("mla.metal".to_owned());
+        include_files.push("sparse_attn.metal".to_owned());
         include_files.push("delta_attn.metal".to_owned());
         include_files.push("rope_shift.metal".to_owned());
         include_files.push("moe_swiglu.metal".to_owned());

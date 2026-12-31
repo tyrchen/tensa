@@ -22,9 +22,11 @@
 
 pub mod error;
 pub mod hub;
+pub mod hybrid_decoder;
 pub mod kv_cache;
 pub mod runtime;
 pub mod sampler;
+pub mod state_cache;
 pub mod transformer;
 pub mod weight_loader;
 
@@ -32,6 +34,11 @@ pub use error::{ModelKitError, Result};
 pub use hub::{
     ensure_exact_files_model, ensure_sharded_model, ensure_sharded_model_blocking,
     find_local_model_dir, resolve_required_file, resolve_weight_shards,
+};
+pub use hybrid_decoder::{
+    HybridDecodeStep, HybridDecoderConfig, HybridDecoderEngine, HybridDecoderSession,
+    HybridGenerateOutcome, HybridLayerKind, HybridModelRunner, HybridPrefixSnapshot, HybridStepFn,
+    MoeLayerMetadata,
 };
 pub use kv_cache::{KvCacheConfig, KvCacheSnapshot, KvDType, KvLayerLayout, UnifiedKvCache};
 #[cfg(any(feature = "cuda", target_os = "macos", target_os = "ios"))]
@@ -50,6 +57,11 @@ pub use sampler::{
     apply_window_frequency_repetition_penalty, argmax_logits, sample_from_distribution,
     sample_next_token, sample_next_token_lenient, truncated_candidates, truncated_distribution,
     truncated_distribution_lenient,
+};
+pub use state_cache::{
+    KvLayerState, KvLayerStateMut, KvLayerView, MlaLayerState, MlaLayerStateMut, MlaLayerView,
+    SparseKvLayerState, SparseKvLayerStateMut, SparseKvLayerView, SsmLayerState, SsmLayerStateMut,
+    SsmLayerView, StateCacheConfig, StateCacheSnapshot, StateLayerLayout, UnifiedStateCache,
 };
 pub use transformer::{
     AutoregressiveDecodeSession, DecodeStepOutcome, MlpActivation, NormPlacement,
