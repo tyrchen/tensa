@@ -24,10 +24,11 @@ use axum::{
 use futures_util::stream;
 use tensa_core::Backend;
 use tensa_movieroll::{
-    DEFAULT_PROMPT_CACHE_CAPACITY, DEFAULT_QWEN_HIDDEN_STATE_SKIP, DeviceMemorySnapshot,
-    DualTextEncoder, EventPrompt, GpuMovieRollDit, GpuStreamingCausalVae3d, LazyByT5GlyphEncoder,
-    MovieRollArchConfig, MovieRollGpu, MovieRollModelRegistry, MovieRollPipeline, MovieRollRequest,
-    MuxMode, Qwen25VlTextEncoder, RgbFrame, StreamingMp4Muxer, TaskMode, VramTier, VramTierPlanner,
+    AttentionPolicy, DEFAULT_PROMPT_CACHE_CAPACITY, DEFAULT_QWEN_HIDDEN_STATE_SKIP,
+    DeviceMemorySnapshot, DualTextEncoder, EventPrompt, GpuMovieRollDit, GpuStreamingCausalVae3d,
+    LazyByT5GlyphEncoder, MovieRollArchConfig, MovieRollDitEngine, MovieRollGpu,
+    MovieRollModelRegistry, MovieRollPipeline, MovieRollRequest, MuxMode, Qwen25VlTextEncoder,
+    RgbFrame, StreamingMp4Muxer, TaskMode, VramTier, VramTierPlanner,
 };
 use tensa_runtime::{
     AcquireOptions, JobState, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader,
@@ -227,24 +228,72 @@ impl LoadedMovieRoll {
             byt5,
             DEFAULT_PROMPT_CACHE_CAPACITY,
         ));
+        #[cfg(feature = "cuda")]
+        let vae_gpu = if vram_plan.resident_blocks == dit.num_blocks()
+            && total_bytes >= 36 * 1024 * 1024 * 1024
+        {
+            let vae_backend =
+                Arc::new(tensa_movieroll::gpu::ActiveBackend::open().map_err(|err| {
+                    RuntimeError::LoadFailed {
+                        id: model_id.clone(),
+                        reason: format!("failed opening dedicated VAE CUDA stream: {err}"),
+                    }
+                })?);
+            Arc::new(MovieRollGpu::from_shared(vae_backend).map_err(&map_err)?)
+        } else {
+            Arc::clone(&gpu)
+        };
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        let vae_gpu = if vram_plan.resident_blocks == dit.num_blocks()
+            && total_bytes >= 32 * 1024 * 1024 * 1024
+        {
+            let vae_backend =
+                Arc::new(tensa_movieroll::gpu::ActiveBackend::new().map_err(|err| {
+                    RuntimeError::LoadFailed {
+                        id: model_id.clone(),
+                        reason: format!("failed opening dedicated VAE Metal queue: {err}"),
+                    }
+                })?);
+            Arc::new(MovieRollGpu::from_shared(vae_backend).map_err(&map_err)?)
+        } else {
+            Arc::clone(&gpu)
+        };
+        #[cfg(not(any(feature = "cuda", target_os = "macos")))]
+        let vae_gpu = Arc::clone(&gpu);
+        let vae_shared = Arc::ptr_eq(&vae_gpu, &gpu);
         let vae = Arc::new(
-            GpuStreamingCausalVae3d::load(Arc::clone(&gpu), &paths.vae_dir).map_err(&map_err)?,
+            GpuStreamingCausalVae3d::load(Arc::clone(&vae_gpu), &paths.vae_dir)
+                .map_err(&map_err)?,
         );
 
         let quant_format = paths.metadata.quant_format;
         let sampling_mode = paths.config.sampling_mode;
         let dit_vram = dit.resident_vram_bytes() as u64;
-        let pipeline = Arc::new(MovieRollPipeline::from_engine(
-            paths.config,
-            quant_format,
-            dit,
-            text,
-            vae,
-        ));
+        let force_dense =
+            std::env::var("MOVIEROLL_ATTENTION").is_ok_and(|v| v.eq_ignore_ascii_case("dense"));
+        let attn_policy = if !force_dense && (gpu.supports_metal4_nax() || cfg!(feature = "cuda")) {
+            AttentionPolicy::ProtectedBlockSparse {
+                topk_ratio: 0.25,
+                dense_transition_windows: 1,
+            }
+        } else {
+            AttentionPolicy::Dense
+        };
+        let pipeline = Arc::new(
+            MovieRollPipeline::from_engine(paths.config, quant_format, dit, text, vae)
+                .with_attention_policy(attn_policy),
+        );
 
         let allocated_after = backend.current_allocated_bytes() as u64;
         let delta_bytes = allocated_after.saturating_sub(allocated_before);
-        let memory_bytes = delta_bytes.max(dit_vram).max(estimated_floor_bytes);
+        let vae_dedicated_bytes = if vae_shared {
+            0
+        } else {
+            vae_gpu.current_allocated_bytes() as u64
+        };
+        let memory_bytes = (delta_bytes.saturating_add(vae_dedicated_bytes))
+            .max(dit_vram)
+            .max(estimated_floor_bytes);
 
         let device_name = gpu.device_name();
         let metal4_nax = gpu.supports_metal4_nax();

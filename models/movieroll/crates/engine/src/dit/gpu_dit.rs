@@ -493,8 +493,9 @@ impl MovieRollDitEngine for GpuMovieRollDit {
                     Some(1.0)
                 } else {
                     let ratio = topk_ratio.clamp(0.05, 1.0);
-                    // Step-0 high-noise layout guard (`clade:DES-592` §2).
-                    let step0 = frame_timesteps.first().copied().unwrap_or(0.0) >= 0.98;
+                    // Step-0 high-noise layout guard (`clade:DES-592` §2): `frame_timesteps` are
+                    // physical FlowMatch timesteps in `[0, 1000]`, so `sigma >= 0.98` is `>= 980`.
+                    let step0 = frame_timesteps.first().copied().unwrap_or(0.0) >= 980.0;
                     if ratio < 0.999 && step0 {
                         Some((ratio * 1.6).clamp(0.40, 1.0))
                     } else {

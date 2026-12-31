@@ -24,14 +24,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::{path::PathBuf, sync::Arc, time::Instant};
 
     use tensa_core::Backend;
-    #[cfg(feature = "cuda")]
-    use tensa_movieroll::MovieRollDitEngine;
     use tensa_movieroll::{
         AttentionPolicy, DEFAULT_PROMPT_CACHE_CAPACITY, DEFAULT_QWEN_HIDDEN_STATE_SKIP,
         DeviceMemorySnapshot, DualTextEncoder, EventPrompt, GpuMovieRollDit,
-        GpuStreamingCausalVae3d, LazyByT5GlyphEncoder, MovieRollArchConfig, MovieRollGpu,
-        MovieRollModelRegistry, MovieRollPipeline, MovieRollRequest, MuxMode, Qwen25VlTextEncoder,
-        StreamingMp4Muxer, TaskMode, VramTier, VramTierPlanner, gpu::ActiveBackend,
+        GpuStreamingCausalVae3d, LazyByT5GlyphEncoder, MovieRollArchConfig, MovieRollDitEngine,
+        MovieRollGpu, MovieRollModelRegistry, MovieRollPipeline, MovieRollRequest, MuxMode,
+        Qwen25VlTextEncoder, StreamingMp4Muxer, TaskMode, VramTier, VramTierPlanner,
+        gpu::ActiveBackend,
     };
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -156,9 +155,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         byt5,
         DEFAULT_PROMPT_CACHE_CAPACITY,
     ));
-    // On full-residency CUDA GPUs (>= 36 GiB), bind the 3D Causal VAE onto its own dedicated
-    // non-blocking CUDA stream & cuBLASLt handle so VAE decoding overlaps concurrently with the
-    // next round's DiT denoising (`clade:DES-592` Round 3).
+    // On full-residency GPUs (CUDA >= 36 GiB or Apple Silicon unified >= 32 GiB), bind the 3D
+    // Causal VAE onto its own dedicated CUDA stream / Metal command queue so VAE decoding overlaps
+    // concurrently with the next round's DiT denoising (`clade:DES-592` Round 3).
     #[cfg(feature = "cuda")]
     let vae_gpu = if async_vae
         && vram_plan.resident_blocks == dit.num_blocks()
@@ -169,7 +168,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Arc::clone(&gpu)
     };
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    let vae_gpu = if async_vae
+        && vram_plan.resident_blocks == dit.num_blocks()
+        && total_bytes >= 32 * 1024 * 1024 * 1024
+    {
+        let vae_backend = Arc::new(ActiveBackend::new()?);
+        Arc::new(MovieRollGpu::from_shared(vae_backend)?)
+    } else {
+        Arc::clone(&gpu)
+    };
+    #[cfg(not(any(feature = "cuda", target_os = "macos")))]
     let vae_gpu = Arc::clone(&gpu);
     let vae = Arc::new(GpuStreamingCausalVae3d::load(vae_gpu, &paths.vae_dir)?);
 

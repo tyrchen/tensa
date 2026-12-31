@@ -8,9 +8,7 @@
 pub mod linear;
 pub mod ops;
 
-use std::sync::Arc;
-#[cfg(feature = "cuda")]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, atomic::AtomicUsize};
 
 use half::bf16;
 pub use linear::{GpuLinear, GpuWeightStorage};
@@ -53,15 +51,15 @@ pub struct MovieRollGpu {
     dummy_buf: SharedBuffer,
     adaln_modulate_bf16: ActiveKernel,
     gate_residual_bf16: ActiveKernel,
-    #[cfg(feature = "cuda")]
     gate_residual_vec8_bf16: ActiveKernel,
     rmsnorm_head_bf16: ActiveKernel,
     pub(crate) split_qkv_qk_norm_bf16: ActiveKernel,
     rope_3d_bf16: ActiveKernel,
     gelu_tanh_bf16: ActiveKernel,
-    #[cfg(feature = "cuda")]
     gelu_tanh_vec8_bf16: ActiveKernel,
     dequant_i8_rowwise_bf16: ActiveKernel,
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    pub(crate) dequant_i8_rowwise_vec4_bf16: ActiveKernel,
     #[cfg(feature = "cuda")]
     pub(crate) quantize_rowwise_i8: ActiveKernel,
     #[cfg(feature = "cuda")]
@@ -77,6 +75,14 @@ pub struct MovieRollGpu {
     pub(crate) sdpa_fa2_bf16: ActiveKernel,
     #[cfg(all(target_os = "macos", not(feature = "cuda")))]
     pub(crate) sdpa_fa2_nax_bf16: Option<ActiveKernel>,
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    pub(crate) sdpa_sparge_nax_bf16: Option<ActiveKernel>,
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    pub(crate) gemm_nn_bf16_nax: Option<ActiveKernel>,
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    pub(crate) vae_conv3d_nax_bf16: Option<ActiveKernel>,
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    pub(crate) sparge_pool_bf16: ActiveKernel,
     rope_1d_qwen_bf16: ActiveKernel,
     causal_gqa_bf16: ActiveKernel,
     #[cfg(feature = "cuda")]
@@ -96,31 +102,25 @@ pub struct MovieRollGpu {
     #[cfg(all(target_os = "macos", not(feature = "cuda")))]
     pub(crate) qmm_i8_rowwise_nax_bm64_bf16: Option<ActiveKernel>,
     vae_rmsnorm_bf16: ActiveKernel,
-    #[cfg(feature = "cuda")]
     vae_rmsnorm_warp_bf16: ActiveKernel,
     #[cfg(feature = "cuda")]
     pub(crate) vae_conv3d_tc_bf16: ActiveKernel,
     #[cfg(feature = "cuda")]
     pub(crate) vae_conv3d_tc_fp8: ActiveKernel,
-    #[cfg(feature = "cuda")]
     pub(crate) vae_conv3d_out3_rgb24_u8: ActiveKernel,
     vae_im2col_causal_3d_bf16: ActiveKernel,
     vae_im2col_causal_3d_vec8_bf16: ActiveKernel,
-    #[cfg(feature = "cuda")]
     pub(crate) row_softmax_scale_bf16: ActiveKernel,
     pub(crate) layernorm_affine_bf16: ActiveKernel,
     pub(crate) add_row_bias_bf16: ActiveKernel,
     pub(crate) sdpa_bias_bf16: ActiveKernel,
     pub(crate) geglu_bf16: ActiveKernel,
     pub(crate) add_bf16: ActiveKernel,
-    #[cfg(feature = "cuda")]
     pub(crate) add_vec8_bf16: ActiveKernel,
     pub(crate) copy_bf16: ActiveKernel,
-    #[cfg(feature = "cuda")]
     pub(crate) copy_vec8_bf16: ActiveKernel,
     pub(crate) vae_repeat_add_bf16: ActiveKernel,
     pub(crate) vae_upsample_dcae_bf16: ActiveKernel,
-    #[cfg(feature = "cuda")]
     pub(crate) vae_upsample_dcae_vec8_bf16: ActiveKernel,
     pub(crate) vae_downsample_2d_shortcut_bf16: ActiveKernel,
     pub(crate) vae_causal_attn_bf16: ActiveKernel,
@@ -141,7 +141,6 @@ pub struct MovieRollGpu {
     pub(crate) sage_quant_pool_q_bf16: ActiveKernel,
     #[cfg(feature = "cuda")]
     pub(crate) sage_quant_pool_k_bf16: ActiveKernel,
-    #[cfg(feature = "cuda")]
     pub(crate) sparge_select_kblocks: ActiveKernel,
     #[cfg(feature = "cuda")]
     pub(crate) sdpa_sage_i8_d128_bf16: ActiveKernel,
@@ -169,16 +168,27 @@ pub struct MovieRollGpu {
     /// (rowwise scaling is applied in our fused BF16 epilogues).
     #[cfg(feature = "cuda")]
     pub(crate) one_f32: SharedBuffer,
-    /// Reusable BF16 scratch buffer for streaming rowwise INT8 -> BF16 fallback dequantization on
-    /// CUDA GPUs below SM75 or when cuBLASLt is disabled (macOS Metal uses fused on-the-fly INT8).
-    #[cfg(feature = "cuda")]
-    pub(crate) dequant_scratch: Mutex<Option<SharedBuffer>>,
+    /// Reusable double-buffered BF16 scratch for streaming rowwise INT8 -> BF16 dequantization
+    /// (ping-ponged to avoid Metal command-encoder WAR hazard stalls across consecutive GEMMs).
+    pub(crate) dequant_scratch: Mutex<[Option<SharedBuffer>; 2]>,
+    pub(crate) dequant_slot: AtomicUsize,
     /// Reusable CUDA INT8 W8A8 dynamic activation + i32 accumulator scratch buffers.
     #[cfg(feature = "cuda")]
     pub(crate) int8_w8a8_scratch: Mutex<Option<Int8W8A8Scratch>>,
     /// Reusable CUDA Smooth-K SageAttention + SpargeAttn block-sparse scratch buffers.
     #[cfg(feature = "cuda")]
     pub(crate) sage_sparge_scratch: Mutex<Option<SageSpargeScratch>>,
+    /// Reusable Metal SpargeAttn block-pooling and K-block selection scratch buffers.
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    pub(crate) metal_sparge_scratch: Mutex<Option<MetalSpargeScratch>>,
+}
+
+#[cfg(all(target_os = "macos", not(feature = "cuda")))]
+pub(crate) struct MetalSpargeScratch {
+    pub(crate) q_mean: SharedBuffer,
+    pub(crate) k_mean: SharedBuffer,
+    pub(crate) active_k_blocks: SharedBuffer,
+    pub(crate) active_k_counts: SharedBuffer,
 }
 
 #[cfg(feature = "cuda")]
@@ -229,15 +239,15 @@ impl MovieRollGpu {
 
         let adaln_modulate_bf16 = rt.pipeline("mr_adaln_modulate_bf16")?;
         let gate_residual_bf16 = rt.pipeline("mr_gate_residual_bf16")?;
-        #[cfg(feature = "cuda")]
         let gate_residual_vec8_bf16 = rt.pipeline("mr_gate_residual_vec8_bf16")?;
         let rmsnorm_head_bf16 = rt.pipeline("mr_rmsnorm_head_bf16")?;
         let split_qkv_qk_norm_bf16 = rt.pipeline("mr_split_qkv_qk_norm_bf16")?;
         let rope_3d_bf16 = rt.pipeline("mr_rope_3d_bf16")?;
         let gelu_tanh_bf16 = rt.pipeline("mr_gelu_tanh_bf16")?;
-        #[cfg(feature = "cuda")]
         let gelu_tanh_vec8_bf16 = rt.pipeline("mr_gelu_tanh_vec8_bf16")?;
         let dequant_i8_rowwise_bf16 = rt.pipeline("mr_dequant_i8_rowwise_bf16")?;
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        let dequant_i8_rowwise_vec4_bf16 = rt.pipeline("mr_dequant_i8_rowwise_vec4_bf16")?;
         #[cfg(feature = "cuda")]
         let quantize_rowwise_i8 = rt.pipeline("mr_quantize_rowwise_i8")?;
         #[cfg(feature = "cuda")]
@@ -252,6 +262,8 @@ impl MovieRollGpu {
         let sdpa_fa2_d64_bf16 = rt.pipeline("mr_sdpa_fa2_d64_bf16")?;
         #[cfg(all(target_os = "macos", not(feature = "cuda")))]
         let sdpa_fa2_bf16 = rt.pipeline("mr_sdpa_fa2_bf16")?;
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        let sparge_pool_bf16 = rt.pipeline("mr_sparge_pool_bf16")?;
         let rope_1d_qwen_bf16 = rt.pipeline("mr_rope_1d_qwen_bf16")?;
         let causal_gqa_bf16 = rt.pipeline("mr_causal_gqa_bf16")?;
         #[cfg(feature = "cuda")]
@@ -267,45 +279,45 @@ impl MovieRollGpu {
         #[cfg(all(target_os = "macos", not(feature = "cuda")))]
         let (
             sdpa_fa2_nax_bf16,
+            sdpa_sparge_nax_bf16,
+            gemm_nn_bf16_nax,
+            vae_conv3d_nax_bf16,
             causal_gqa_fa2_nax_bf16,
             qmm_i8_rowwise_nax_bf16,
             qmm_i8_rowwise_nax_bm64_bf16,
         ) = if ops.supports_nax() {
             (
                 Some(rt.pipeline("mr_sdpa_fa2_nax_bf16")?),
+                Some(rt.pipeline("mr_sdpa_sparge_nax_bf16")?),
+                Some(rt.pipeline("mr_gemm_nn_bf16_nax")?),
+                Some(rt.pipeline("mr_vae_conv3d_nax_bf16")?),
                 Some(rt.pipeline("mr_causal_gqa_fa2_nax_bf16")?),
                 Some(rt.pipeline("mr_qmm_i8_rowwise_nax_bf16")?),
                 Some(rt.pipeline("mr_qmm_i8_rowwise_nax_bm64_bf16")?),
             )
         } else {
-            (None, None, None, None)
+            (None, None, None, None, None, None, None)
         };
         let vae_rmsnorm_bf16 = rt.pipeline("mr_vae_rmsnorm_bf16")?;
-        #[cfg(feature = "cuda")]
         let vae_rmsnorm_warp_bf16 = rt.pipeline("mr_vae_rmsnorm_warp_bf16")?;
         #[cfg(feature = "cuda")]
         let vae_conv3d_tc_bf16 = rt.pipeline("mr_vae_conv3d_tc_bf16")?;
         #[cfg(feature = "cuda")]
         let vae_conv3d_tc_fp8 = rt.pipeline("mr_vae_conv3d_tc_fp8")?;
-        #[cfg(feature = "cuda")]
         let vae_conv3d_out3_rgb24_u8 = rt.pipeline("mr_vae_conv3d_out3_rgb24_u8")?;
         let vae_im2col_causal_3d_bf16 = rt.pipeline("mr_vae_im2col_causal_3d_bf16")?;
         let vae_im2col_causal_3d_vec8_bf16 = rt.pipeline("mr_vae_im2col_causal_3d_vec8_bf16")?;
-        #[cfg(feature = "cuda")]
         let row_softmax_scale_bf16 = rt.pipeline("mr_row_softmax_scale_bf16")?;
         let layernorm_affine_bf16 = rt.pipeline("mr_layernorm_affine_bf16")?;
         let add_row_bias_bf16 = rt.pipeline("mr_add_row_bias_bf16")?;
         let sdpa_bias_bf16 = rt.pipeline("mr_sdpa_bias_bf16")?;
         let geglu_bf16 = rt.pipeline("mr_geglu_bf16")?;
         let add_bf16 = rt.pipeline("mr_add_bf16")?;
-        #[cfg(feature = "cuda")]
         let add_vec8_bf16 = rt.pipeline("mr_add_vec8_bf16")?;
         let copy_bf16 = rt.pipeline("mr_copy_bf16")?;
-        #[cfg(feature = "cuda")]
         let copy_vec8_bf16 = rt.pipeline("mr_copy_vec8_bf16")?;
         let vae_repeat_add_bf16 = rt.pipeline("mr_vae_repeat_add_bf16")?;
         let vae_upsample_dcae_bf16 = rt.pipeline("mr_vae_upsample_dcae_bf16")?;
-        #[cfg(feature = "cuda")]
         let vae_upsample_dcae_vec8_bf16 = rt.pipeline("mr_vae_upsample_dcae_vec8_bf16")?;
         let vae_downsample_2d_shortcut_bf16 = rt.pipeline("mr_vae_downsample_2d_shortcut_bf16")?;
         let vae_causal_attn_bf16 = rt.pipeline("mr_vae_causal_attn_bf16")?;
@@ -326,7 +338,6 @@ impl MovieRollGpu {
         let sage_quant_pool_q_bf16 = rt.pipeline("mr_sage_quant_pool_q_bf16")?;
         #[cfg(feature = "cuda")]
         let sage_quant_pool_k_bf16 = rt.pipeline("mr_sage_quant_pool_k_bf16")?;
-        #[cfg(feature = "cuda")]
         let sparge_select_kblocks = rt.pipeline("mr_sparge_select_kblocks")?;
         #[cfg(feature = "cuda")]
         let sdpa_sage_i8_d128_bf16 = rt.pipeline("mr_sdpa_sage_i8_d128_bf16")?;
@@ -360,15 +371,15 @@ impl MovieRollGpu {
             dummy_buf,
             adaln_modulate_bf16,
             gate_residual_bf16,
-            #[cfg(feature = "cuda")]
             gate_residual_vec8_bf16,
             rmsnorm_head_bf16,
             split_qkv_qk_norm_bf16,
             rope_3d_bf16,
             gelu_tanh_bf16,
-            #[cfg(feature = "cuda")]
             gelu_tanh_vec8_bf16,
             dequant_i8_rowwise_bf16,
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            dequant_i8_rowwise_vec4_bf16,
             #[cfg(feature = "cuda")]
             quantize_rowwise_i8,
             #[cfg(feature = "cuda")]
@@ -384,6 +395,14 @@ impl MovieRollGpu {
             sdpa_fa2_bf16,
             #[cfg(all(target_os = "macos", not(feature = "cuda")))]
             sdpa_fa2_nax_bf16,
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            sdpa_sparge_nax_bf16,
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            gemm_nn_bf16_nax,
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            vae_conv3d_nax_bf16,
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            sparge_pool_bf16,
             rope_1d_qwen_bf16,
             causal_gqa_bf16,
             #[cfg(feature = "cuda")]
@@ -403,31 +422,25 @@ impl MovieRollGpu {
             #[cfg(all(target_os = "macos", not(feature = "cuda")))]
             qmm_i8_rowwise_nax_bm64_bf16,
             vae_rmsnorm_bf16,
-            #[cfg(feature = "cuda")]
             vae_rmsnorm_warp_bf16,
             #[cfg(feature = "cuda")]
             vae_conv3d_tc_bf16,
             #[cfg(feature = "cuda")]
             vae_conv3d_tc_fp8,
-            #[cfg(feature = "cuda")]
             vae_conv3d_out3_rgb24_u8,
             vae_im2col_causal_3d_bf16,
             vae_im2col_causal_3d_vec8_bf16,
-            #[cfg(feature = "cuda")]
             row_softmax_scale_bf16,
             layernorm_affine_bf16,
             add_row_bias_bf16,
             sdpa_bias_bf16,
             geglu_bf16,
             add_bf16,
-            #[cfg(feature = "cuda")]
             add_vec8_bf16,
             copy_bf16,
-            #[cfg(feature = "cuda")]
             copy_vec8_bf16,
             vae_repeat_add_bf16,
             vae_upsample_dcae_bf16,
-            #[cfg(feature = "cuda")]
             vae_upsample_dcae_vec8_bf16,
             vae_downsample_2d_shortcut_bf16,
             vae_causal_attn_bf16,
@@ -448,7 +461,6 @@ impl MovieRollGpu {
             sage_quant_pool_q_bf16,
             #[cfg(feature = "cuda")]
             sage_quant_pool_k_bf16,
-            #[cfg(feature = "cuda")]
             sparge_select_kblocks,
             #[cfg(feature = "cuda")]
             sdpa_sage_i8_d128_bf16,
@@ -474,12 +486,14 @@ impl MovieRollGpu {
             qkv_bf16_split_qknorm_rope_bf16,
             #[cfg(feature = "cuda")]
             one_f32,
-            #[cfg(feature = "cuda")]
-            dequant_scratch: Mutex::new(None),
+            dequant_scratch: Mutex::new([None, None]),
+            dequant_slot: AtomicUsize::new(0),
             #[cfg(feature = "cuda")]
             int8_w8a8_scratch: Mutex::new(None),
             #[cfg(feature = "cuda")]
             sage_sparge_scratch: Mutex::new(None),
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            metal_sparge_scratch: Mutex::new(None),
         })
     }
 
@@ -522,9 +536,8 @@ impl MovieRollGpu {
 
     /// Releases reusable temporary scratch buffers to reclaim VRAM.
     pub fn clear_scratch(&self) {
-        #[cfg(feature = "cuda")]
         if let Ok(mut guard) = self.dequant_scratch.lock() {
-            *guard = None;
+            *guard = [None, None];
         }
         #[cfg(feature = "cuda")]
         if let Ok(mut guard) = self.int8_w8a8_scratch.lock() {
@@ -532,6 +545,10 @@ impl MovieRollGpu {
         }
         #[cfg(feature = "cuda")]
         if let Ok(mut guard) = self.sage_sparge_scratch.lock() {
+            *guard = None;
+        }
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        if let Ok(mut guard) = self.metal_sparge_scratch.lock() {
             *guard = None;
         }
     }
@@ -747,7 +764,6 @@ impl MovieRollGpu {
         if total == 0 {
             return Ok(());
         }
-        #[cfg(feature = "cuda")]
         if dim.is_multiple_of(8)
             && mod_stride.is_multiple_of(8)
             && res.offset().is_multiple_of(16)
@@ -873,7 +889,6 @@ impl MovieRollGpu {
         if total == 0 {
             return Ok(());
         }
-        #[cfg(feature = "cuda")]
         if total.is_multiple_of(8)
             && x.offset().is_multiple_of(16)
             && out.offset().is_multiple_of(16)
@@ -1176,7 +1191,6 @@ impl MovieRollGpu {
         let c_u = u32::try_from(c_dim)
             .map_err(|_| MovieRollError::Invariant("c_dim overflows u32".to_owned()))?;
         let sw_u = u32::from(apply_swish);
-        #[cfg(feature = "cuda")]
         if matches!(c_dim, 128 | 256 | 512 | 1024)
             && x.offset().is_multiple_of(16)
             && gamma.offset().is_multiple_of(16)

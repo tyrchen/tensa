@@ -97,7 +97,6 @@ struct VaeDecodeArena {
     mid_q: SharedBuffer,
     mid_k: SharedBuffer,
     mid_v: SharedBuffer,
-    #[cfg(feature = "cuda")]
     mid_scores: SharedBuffer,
     rgb_bf16: SharedBuffer,
     rgb_u8: SharedBuffer,
@@ -111,7 +110,7 @@ impl VaeDecodeArena {
         act_bytes: usize,
         cols_bytes: usize,
         mid_bytes: usize,
-        #[cfg(feature = "cuda")] scores_bytes: usize,
+        scores_bytes: usize,
         rgb_bf16_bytes: usize,
         rgb_u8_bytes: usize,
     ) -> Result<&'a Self> {
@@ -131,7 +130,6 @@ impl VaeDecodeArena {
                 a.mid_k = gpu.alloc_buffer(mid_bytes)?;
                 a.mid_v = gpu.alloc_buffer(mid_bytes)?;
             }
-            #[cfg(feature = "cuda")]
             if a.mid_scores.byte_len() < scores_bytes {
                 a.mid_scores = gpu.alloc_buffer(scores_bytes)?;
             }
@@ -150,7 +148,6 @@ impl VaeDecodeArena {
                 mid_q: gpu.alloc_buffer(mid_bytes.max(16))?,
                 mid_k: gpu.alloc_buffer(mid_bytes.max(16))?,
                 mid_v: gpu.alloc_buffer(mid_bytes.max(16))?,
-                #[cfg(feature = "cuda")]
                 mid_scores: gpu.alloc_buffer(scores_bytes.max(16))?,
                 rgb_bf16: gpu.alloc_buffer(rgb_bf16_bytes.max(16))?,
                 rgb_u8: gpu.alloc_buffer(rgb_u8_bytes.max(16))?,
@@ -358,9 +355,12 @@ impl GpuStreamingCausalVae3d {
         let mut w = latent_width;
         let mut max_act = t * h * w * self.decoder.conv_in.c_out * 2;
         let mut max_cols = 0usize;
-        let use_tc_conv = self.gpu.supports_cuda_vae_tc_conv();
+        let use_cuda_tc_conv = self.gpu.supports_cuda_vae_tc_conv();
+        let use_metal_nax_conv = self.gpu.supports_metal4_nax();
         let track_cols = |rows: usize, c_in: usize, c_out: usize, cur: &mut usize| {
-            if use_tc_conv && c_in.is_multiple_of(32) && c_out.is_multiple_of(2) {
+            if (use_cuda_tc_conv && c_in.is_multiple_of(32) && c_out.is_multiple_of(2))
+                || (use_metal_nax_conv && c_in.is_multiple_of(64))
+            {
                 return;
             }
             let row_b = 27 * c_in * 2;
@@ -407,8 +407,7 @@ impl GpuStreamingCausalVae3d {
                 max_act = max_act.max(t * h * w * up.c_out * 2);
             }
         }
-        let fused_out3 = use_tc_conv
-            && self.decoder.conv_out.c_out == 3
+        let fused_out3 = self.decoder.conv_out.c_out == 3
             && self.decoder.conv_out.c_in <= 128
             && self.decoder.conv_out.c_in.is_multiple_of(8);
         if !fused_out3 {
@@ -602,7 +601,22 @@ impl GpuStreamingCausalVae3d {
                 )?
             }
         };
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        let used_tc = self.gpu.try_vae_conv3d_nax_metal(
+            batch,
+            x,
+            prev_cache_buf.as_deref().map(BufferSlice::whole),
+            &conv.linear,
+            residual,
+            out,
+            t,
+            h,
+            w,
+            conv.c_in,
+            conv.c_out,
+            cache_t,
+        )?;
+        #[cfg(not(any(feature = "cuda", target_os = "macos")))]
         let used_tc = false;
 
         if !used_tc {
@@ -866,7 +880,20 @@ impl GpuStreamingCausalVae3d {
             hw,
             c,
         )?;
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        let used_tc = self.gpu.try_vae_causal_attn_nax_metal(
+            batch,
+            q_s,
+            BufferSlice::whole(&k_all),
+            BufferSlice::whole(&v_all),
+            tmp_s,
+            &arena.mid_scores,
+            t,
+            new_t_k,
+            hw,
+            c,
+        )?;
+        #[cfg(not(any(feature = "cuda", target_os = "macos")))]
         let used_tc = false;
         if !used_tc {
             self.gpu.vae_causal_attn_bf16(
@@ -964,7 +991,6 @@ impl GpuStreamingCausalVae3d {
         let attn_out = self.gpu.alloc_buffer(rows * c * 2)?;
         let proj = self.gpu.alloc_buffer(rows * c * 2)?;
         let out = self.gpu.alloc_buffer(rows * c * 2)?;
-        #[cfg(feature = "cuda")]
         let scores = self.gpu.alloc_buffer(hw * k_pad * 2)?;
         let batch = self.gpu.begin_batch()?;
         self.gpu.vae_rmsnorm_bf16(
@@ -1010,7 +1036,20 @@ impl GpuStreamingCausalVae3d {
             hw,
             c,
         )?;
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        let used_tc = self.gpu.try_vae_causal_attn_nax_metal(
+            &batch,
+            BufferSlice::whole(&q),
+            BufferSlice::whole(&k),
+            BufferSlice::whole(&v),
+            BufferSlice::whole(&attn_out),
+            &scores,
+            t,
+            t,
+            hw,
+            c,
+        )?;
+        #[cfg(not(any(feature = "cuda", target_os = "macos")))]
         let used_tc = false;
         if !used_tc {
             self.gpu.vae_causal_attn_bf16(
@@ -1216,7 +1255,7 @@ impl StreamingVae for GpuStreamingCausalVae3d {
             .gpu_attn_cache
             .as_ref()
             .map_or(state.attn_cache.num_frames, |c| c.2);
-        let (act_bytes, cols_bytes, mid_bytes, _scores_bytes, rgb_b_bytes, rgb_u_bytes) = self
+        let (act_bytes, cols_bytes, mid_bytes, scores_bytes, rgb_b_bytes, rgb_u_bytes) = self
             .compute_decode_arena_sizes(
                 chunk_frames,
                 latent_height,
@@ -1234,8 +1273,7 @@ impl StreamingVae for GpuStreamingCausalVae3d {
             act_bytes,
             cols_bytes,
             mid_bytes,
-            #[cfg(feature = "cuda")]
-            _scores_bytes,
+            scores_bytes,
             rgb_b_bytes,
             rgb_u_bytes,
         )?;
@@ -1403,7 +1441,6 @@ impl StreamingVae for GpuStreamingCausalVae3d {
         )?;
         let conv_out_in = BufferSlice::whole(&arena.tmp).subslice(0, last_bytes)?;
         let rgb_u8_slice = BufferSlice::whole(&arena.rgb_u8).subslice(0, rows * 3)?;
-        #[cfg(feature = "cuda")]
         let fused_out3_done = {
             if self.decoder.conv_out.c_out == 3
                 && t > 0
@@ -1419,7 +1456,7 @@ impl StreamingVae for GpuStreamingCausalVae3d {
             {
                 let (prev_cache_buf, cache_t) =
                     self.read_conv_tcache(&self.decoder.conv_out, Some(state), &mut keep_alive)?;
-                let done = self.gpu.try_vae_conv3d_out3_rgb24_u8_cuda(
+                let done = self.gpu.try_vae_conv3d_out3_rgb24_u8(
                     &batch,
                     conv_out_in,
                     prev_cache_buf.as_deref().map(BufferSlice::whole),
@@ -1450,8 +1487,6 @@ impl StreamingVae for GpuStreamingCausalVae3d {
                 false
             }
         };
-        #[cfg(not(feature = "cuda"))]
-        let fused_out3_done = false;
 
         if !fused_out3_done {
             self.encode_causal_conv3d(

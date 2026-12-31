@@ -541,7 +541,27 @@ impl GpuDoubleBlock {
         } else {
             false
         };
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        let used_sage_sparge = if let Some(topk) = sage_sparge_topk {
+            gpu.try_sdpa_sparge_d128_metal(
+                batch,
+                iq,
+                k_all,
+                v_all,
+                img_attn_out,
+                img_tokens,
+                total_kv,
+                total_img_kv,
+                past_tokens,
+                tpf,
+                self.heads_num,
+                self.head_dim,
+                topk,
+            )?
+        } else {
+            false
+        };
+        #[cfg(not(any(feature = "cuda", target_os = "macos")))]
         let used_sage_sparge = {
             let _ = sage_sparge_topk;
             false
