@@ -210,7 +210,7 @@ struct ThinkerScratch<B: Backend> {
     norm: B::Buffer,
     attn_out: B::Buffer,
     // KDA buffers
-    kda_qkv_tmp: B::Buffer,
+    kda_qkvfg_tmp: B::Buffer,
     kda_qkv_raw: B::Buffer,
     kda_conv_hist_tmp: B::Buffer,
     kda_q_f32: B::Buffer,
@@ -243,6 +243,9 @@ struct ThinkerScratch<B: Backend> {
     moe_topk_idx: B::Buffer,
     moe_topk_w: B::Buffer,
     moe_act: B::Buffer,
+    moe_expert_counts: B::Buffer,
+    moe_expert_slots: B::Buffer,
+    moe_down_slots: B::Buffer,
     // MLA Split-KV & LM head / argmax buffers
     mla_split_o_f32: B::Buffer,
     mla_split_lse_f32: B::Buffer,
@@ -270,7 +273,7 @@ impl<B: Backend> ThinkerScratch<B> {
             hidden: dev.alloc_zeroed_buffer((max_seq * d * 2).max(64), Placement::Host)?,
             norm: alloc_bf16(max_seq * d)?,
             attn_out: alloc_bf16(max_seq * d)?,
-            kda_qkv_tmp: alloc_bf16(3 * max_seq * w)?,
+            kda_qkvfg_tmp: alloc_bf16(5 * max_seq * w)?,
             kda_qkv_raw: alloc_bf16(3 * max_seq * w)?,
             kda_conv_hist_tmp: alloc_bf16(3 * (cfg.short_conv_kernel_size - 1) * w)?,
             kda_q_f32: alloc_f32(max_seq * w)?,
@@ -301,6 +304,9 @@ impl<B: Backend> ThinkerScratch<B> {
             moe_topk_idx: alloc_f32(max_seq * cfg.num_experts_per_tok)?,
             moe_topk_w: alloc_f32(max_seq * cfg.num_experts_per_tok)?,
             moe_act: alloc_bf16(max_seq * cfg.num_experts_per_tok * cfg.moe_intermediate_size)?,
+            moe_expert_counts: alloc_f32(cfg.num_experts)?,
+            moe_expert_slots: alloc_f32(cfg.num_experts * max_seq)?,
+            moe_down_slots: alloc_bf16(max_seq * cfg.num_experts_per_tok * d)?,
             mla_split_o_f32: alloc_f32(h * MLA_MAX_SPLITS * cfg.kv_lora_rank)?,
             mla_split_lse_f32: alloc_f32(h * MLA_MAX_SPLITS)?,
             logits: dev
@@ -1135,7 +1141,7 @@ impl<B: Backend> ThinkerEngine<B> {
                             w_up,
                             w_down,
                         } => {
-                            self.ops.swiglu_moe.forward_q4(
+                            self.ops.swiglu_moe.forward_q4_grouped(
                                 batch,
                                 self.scratch.norm.view(),
                                 self.scratch.moe_topk_idx.view(),
@@ -1144,6 +1150,9 @@ impl<B: Backend> ThinkerEngine<B> {
                                 w_up,
                                 w_down,
                                 self.scratch.moe_act.view(),
+                                self.scratch.moe_expert_counts.view(),
+                                self.scratch.moe_expert_slots.view(),
+                                self.scratch.moe_down_slots.view(),
                                 Some(self.scratch.ffn_out.view()),
                                 self.scratch.attn_out.view(),
                                 moe_p,
@@ -1250,54 +1259,16 @@ impl<B: Backend> ThinkerEngine<B> {
         let hd = cfg.head_dim;
         let width = h * hd;
 
-        // Compute raw Q, K, V stacked as [3, T, width] (note: qkv_proj outputs [T, 3*width], so
-        // for T == 1 it is already [3, 1, width]; for T > 1 we project into separate slices of
-        // kda_qkv_raw or transpose cleanly!).
-        if t == 1 {
-            self.ops.linear_weight(
-                batch,
-                &w.qkv_proj,
-                self.scratch.norm.view(),
-                self.scratch.kda_qkv_raw.view(),
-                1,
-            )?;
-        } else {
-            // Project `[T, 3*width]` into scratch and split into stream-major `[3, T, width]` in
-            // 2 fused dispatches instead of `3 * T` serial copy dispatches!
-            self.ops.linear_weight(
-                batch,
-                &w.qkv_proj,
-                self.scratch.norm.view(),
-                self.scratch.kda_qkv_tmp.view(),
-                t,
-            )?;
-            batch.barrier()?;
-            let tw_bytes = t * width * 2;
-            self.ops.mla.split_2d_bf16(
-                batch,
-                self.scratch.kda_qkv_tmp.view(),
-                self.scratch.kda_qkv_raw.slice(0, tw_bytes)?,
-                self.scratch.kda_q_f32.slice(0, tw_bytes * 2)?,
-                t,
-                width,
-                width * 2,
-            )?;
-            batch.barrier()?;
-            self.ops.mla.split_2d_bf16(
-                batch,
-                self.scratch.kda_q_f32.slice(0, tw_bytes * 2)?,
-                self.scratch.kda_qkv_raw.slice(tw_bytes, tw_bytes)?,
-                self.scratch.kda_qkv_raw.slice(tw_bytes * 2, tw_bytes)?,
-                t,
-                width,
-                width,
-            )?;
-        }
+        // Fused 5-way KDA projection `[Q; K; V; F; G]` + scalar `B` in parallel.
+        // For `t == 1`, `[5 * width]` is ALREADY laid out as contiguous `QKV[3, 1, W]`, `F[1, W]`,
+        // `G[1, W]` so zero split/copy kernels are required!
+        // For `t > 1`, a single `kda_split_qkvfg_bf16` dispatch splits `[T, 5 * W]` into
+        // `QKV[3, T, W]`, `F[T, W]`, and `G[T, W]`.
         self.ops.linear_weight(
             batch,
-            &w.f_proj,
+            &w.qkvfg_proj,
             self.scratch.norm.view(),
-            self.scratch.kda_f.view(),
+            self.scratch.kda_qkvfg_tmp.view(),
             t,
         )?;
         self.ops.linear_bf16(
@@ -1309,14 +1280,32 @@ impl<B: Backend> ThinkerEngine<B> {
             cfg.hidden_size,
             h,
         )?;
-        self.ops.linear_weight(
-            batch,
-            &w.g_proj,
-            self.scratch.norm.view(),
-            self.scratch.kda_g.view(),
-            t,
-        )?;
         batch.barrier()?;
+
+        let (qkv_raw_view, f_view, g_view) = if t == 1 {
+            let w_bytes = width * 2;
+            (
+                self.scratch.kda_qkvfg_tmp.slice(0, 3 * w_bytes)?,
+                self.scratch.kda_qkvfg_tmp.slice(3 * w_bytes, w_bytes)?,
+                self.scratch.kda_qkvfg_tmp.slice(4 * w_bytes, w_bytes)?,
+            )
+        } else {
+            self.ops.kda.split_qkvfg_bf16(
+                batch,
+                self.scratch.kda_qkvfg_tmp.view(),
+                self.scratch.kda_qkv_raw.view(),
+                self.scratch.kda_f.view(),
+                self.scratch.kda_g.view(),
+                t,
+                width,
+            )?;
+            batch.barrier()?;
+            (
+                self.scratch.kda_qkv_raw.view(),
+                self.scratch.kda_f.view(),
+                self.scratch.kda_g.view(),
+            )
+        };
 
         let preview = u32::from(mode == ForwardMode::Preview);
         let update = u32::from(mode == ForwardMode::Clean);
@@ -1324,7 +1313,7 @@ impl<B: Backend> ThinkerEngine<B> {
 
         self.ops.kda.conv_qkv_bf16(
             batch,
-            self.scratch.kda_qkv_raw.view(),
+            qkv_raw_view,
             conv_hist.view(),
             w.conv_w_f32.view(),
             w.conv_right_w_f32.view(),
@@ -1359,7 +1348,7 @@ impl<B: Backend> ThinkerEngine<B> {
             self.scratch.kda_q_f32.view(),
             self.scratch.kda_k_f32.view(),
             self.scratch.kda_v_f32.view(),
-            self.scratch.kda_f.view(),
+            f_view,
             self.scratch.kda_b.view(),
             w.a_log_f32.view(),
             w.dt_bias_f32.view(),
@@ -1381,7 +1370,7 @@ impl<B: Backend> ThinkerEngine<B> {
         self.ops.kda.gated_rmsnorm_bf16(
             batch,
             self.scratch.kda_o.view(),
-            self.scratch.kda_g.view(),
+            g_view,
             w.o_norm_w.view(),
             self.scratch.kda_o_norm.view(),
             t,

@@ -229,8 +229,34 @@ pub struct InferSampleTopKParams {
     pub pad0: u32,
 }
 
+/// Uniform parameters for `infer_sample_codec0_{f16,bf16}` (single-TG acoustic codec0 sampler
+/// with optional bitmask repetition penalty, exact Top-K, and nucleus Top-P).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InferSampleCodec0Params {
+    /// Acoustic vocabulary prefix length (`1..=4096`).
+    pub n_acoustic: u32,
+    /// Top-K truncation (`1..=64`; ignored when `inv_temperature <= 0.0`).
+    pub top_k: u32,
+    /// Inverse temperature (`1.0 / temperature`; `<= 0.0` selects greedy argmax).
+    pub inv_temperature: f32,
+    /// Nucleus sampling cutoff (`0.0..=1.0`; `>= 1.0` disables top-p truncation).
+    pub top_p: f32,
+    /// Repetition penalty (`1.0` disables penalty).
+    pub repetition_penalty: f32,
+    /// Lower 32 bits of stateless SplitMix64 seed.
+    pub seed_lo: u32,
+    /// Upper 32 bits of stateless SplitMix64 seed.
+    pub seed_hi: u32,
+    /// Non-zero to apply `seen_bits` repetition bitmask.
+    pub has_seen_mask: u32,
+}
+
 const _: () = {
     assert!(size_of::<InferSampleTopKParams>() == 24 && align_of::<InferSampleTopKParams>() == 4);
+    assert!(
+        size_of::<InferSampleCodec0Params>() == 32 && align_of::<InferSampleCodec0Params>() == 4
+    );
     assert!(size_of::<InferEmbedParams>() == 16 && align_of::<InferEmbedParams>() == 4);
     assert!(size_of::<InferNormParams>() == 12 && align_of::<InferNormParams>() == 4);
     assert!(size_of::<InferQuantParams>() == 20 && align_of::<InferQuantParams>() == 4);

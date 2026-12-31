@@ -334,3 +334,271 @@ kernel void moe_swiglu_down_reduce_q4(
         Out[ulong(t) * p.hidden_dim + row] = f32_to_bf16(total);
     }
 }
+
+// ============================================================================
+// 3. Expert-Grouped Q4 SwiGLU MoE (`T > 1`, eliminates duplicate expert weight reads)
+//    3A. `moe_swiglu_group_tokens`          — Grid: (E, 1, 1), TG: (32, 1, 1)
+//    3B. `moe_swiglu_gate_up_grouped_q4`    — Grid: (ceil(I/8), E, 1), TG: (32, 8, 1)
+//    3C. `moe_swiglu_down_grouped_q4`       — Grid: (ceil(D/8), E, 1), TG: (32, 8, 1)
+//    3D. `moe_swiglu_weighted_reduce_bf16`  — Grid: (ceil(D/64), T, 1), TG: (64, 1, 1)
+// ============================================================================
+kernel void moe_swiglu_group_tokens(
+    const device uint* TopkIdx [[buffer(0)]],   // [T, K]
+    device uint* ExpertCount [[buffer(1)]],     // [E]
+    device uint* ExpertSlots [[buffer(2)]],     // [E, T] packed `(t << 8) | k_slot`
+    constant SwiGluMoeParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint e = tgid;
+    if (e >= p.num_experts) return;
+
+    uint total = p.num_tokens * p.top_k;
+    uint count = 0u;
+    for (uint base = 0u; base < total; base += 32u) {
+        uint idx = base + lane;
+        bool match = (idx < total) && (TopkIdx[idx] == e);
+        uint m = match ? 1u : 0u;
+        uint off = simd_prefix_exclusive_sum(m);
+        uint step_cnt = simd_sum(m);
+        if (match) {
+            uint pos = count + off;
+            if (pos < p.num_tokens) {
+                uint t = idx / p.top_k;
+                uint k_slot = idx - t * p.top_k;
+                ExpertSlots[ulong(e) * p.num_tokens + pos] = (t << 8u) | (k_slot & 0xFFu);
+            }
+        }
+        count += step_cnt;
+    }
+    if (lane == 0u) {
+        ExpertCount[e] = min(count, p.num_tokens);
+    }
+}
+
+kernel void moe_swiglu_gate_up_grouped_q4(
+    const device bf16_t* X [[buffer(0)]],        // [T, D]
+    const device uint* ExpertCount [[buffer(1)]],// [E]
+    const device uint* ExpertSlots [[buffer(2)]],// [E, T]
+    const device uint* WGateQ [[buffer(3)]],     // [E, I, D/8]
+    const device bf16_t* WGateS [[buffer(4)]],   // [E, I, D/gs]
+    const device bf16_t* WGateB [[buffer(5)]],   // [E, I, D/gs]
+    const device uint* WUpQ [[buffer(6)]],       // [E, I, D/8]
+    const device bf16_t* WUpS [[buffer(7)]],     // [E, I, D/gs]
+    const device bf16_t* WUpB [[buffer(8)]],     // [E, I, D/gs]
+    device bf16_t* ActOut [[buffer(9)]],         // [T, K, I]
+    constant SwiGluMoeParams& p [[buffer(10)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 lid [[thread_position_in_threadgroup]]
+) {
+    uint e = tgid.y;
+    uint row = tgid.x * 8u + lid.y;
+    if (e >= p.num_experts || row >= p.inter_dim) return;
+
+    uint cnt = ExpertCount[e];
+    if (cnt == 0u) return;
+
+    uint words_per_row = p.hidden_dim >> 3u;
+    uint words_per_group = p.group_size >> 3u;
+    uint groups_per_row = p.hidden_dim / p.group_size;
+    bool pow2_g = (words_per_group == 4u || words_per_group == 8u);
+    uint g_shift = (words_per_group == 8u) ? 3u : 2u;
+
+    ulong q_off = (ulong(e) * p.inter_dim + row) * words_per_row;
+    ulong sb_off = (ulong(e) * p.inter_dim + row) * groups_per_row;
+    ulong slot_base = ulong(e) * p.num_tokens;
+
+    for (uint base = 0u; base < cnt; base += 4u) {
+        uint bm = min(4u, cnt - base);
+        uint ts[4];
+        uint ks[4];
+        const device ushort4* x4[4];
+        for (uint m = 0u; m < bm; ++m) {
+            uint packed = ExpertSlots[slot_base + base + m];
+            ts[m] = packed >> 8u;
+            ks[m] = packed & 0xFFu;
+            x4[m] = reinterpret_cast<const device ushort4*>(X + ulong(ts[m]) * p.hidden_dim);
+        }
+
+        float g_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float u_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        uint cached_g = 0xFFFFFFFFu;
+        float gs = 0.0f, gb = 0.0f, us = 0.0f, ub = 0.0f;
+
+        for (uint w_idx = lid.x; w_idx < words_per_row; w_idx += 32u) {
+            uint g_idx = pow2_g ? (w_idx >> g_shift) : (w_idx / words_per_group);
+            if (g_idx != cached_g) {
+                cached_g = g_idx;
+                gs = bf16_to_f32(WGateS[sb_off + g_idx]);
+                gb = bf16_to_f32(WGateB[sb_off + g_idx]);
+                us = bf16_to_f32(WUpS[sb_off + g_idx]);
+                ub = bf16_to_f32(WUpB[sb_off + g_idx]);
+            }
+            uint gpk = WGateQ[q_off + w_idx];
+            float4 gw0 = float4(
+                float(gpk & 15u), float((gpk >> 4u) & 15u),
+                float((gpk >> 8u) & 15u), float((gpk >> 12u) & 15u)
+            );
+            float4 gw1 = float4(
+                float((gpk >> 16u) & 15u), float((gpk >> 20u) & 15u),
+                float((gpk >> 24u) & 15u), float((gpk >> 28u) & 15u)
+            );
+            uint upk = WUpQ[q_off + w_idx];
+            float4 uw0 = float4(
+                float(upk & 15u), float((upk >> 4u) & 15u),
+                float((upk >> 8u) & 15u), float((upk >> 12u) & 15u)
+            );
+            float4 uw1 = float4(
+                float((upk >> 16u) & 15u), float((upk >> 20u) & 15u),
+                float((upk >> 24u) & 15u), float((upk >> 28u) & 15u)
+            );
+
+            for (uint m = 0u; m < bm; ++m) {
+                ushort4 xv0 = x4[m][w_idx * 2u];
+                ushort4 xv1 = x4[m][w_idx * 2u + 1u];
+                float4 a0 = float4(
+                    as_type<float>(uint(xv0.x) << 16u),
+                    as_type<float>(uint(xv0.y) << 16u),
+                    as_type<float>(uint(xv0.z) << 16u),
+                    as_type<float>(uint(xv0.w) << 16u)
+                );
+                float4 a1 = float4(
+                    as_type<float>(uint(xv1.x) << 16u),
+                    as_type<float>(uint(xv1.y) << 16u),
+                    as_type<float>(uint(xv1.z) << 16u),
+                    as_type<float>(uint(xv1.w) << 16u)
+                );
+                float xsum = (a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w);
+                g_acc[m] = fma(dot(a0, gw0) + dot(a1, gw1), gs, fma(xsum, gb, g_acc[m]));
+                u_acc[m] = fma(dot(a0, uw0) + dot(a1, uw1), us, fma(xsum, ub, u_acc[m]));
+            }
+        }
+
+        for (uint m = 0u; m < bm; ++m) {
+            float g = simd_sum(g_acc[m]);
+            float u = simd_sum(u_acc[m]);
+            if (lid.x == 0u) {
+                ActOut[(ulong(ts[m]) * p.top_k + ks[m]) * p.inter_dim + row] =
+                    f32_to_bf16(swiglu_silu_f32(g) * u);
+            }
+        }
+    }
+}
+
+kernel void moe_swiglu_down_grouped_q4(
+    const device bf16_t* Act [[buffer(0)]],      // [T, K, I]
+    const device uint* ExpertCount [[buffer(1)]],// [E]
+    const device uint* ExpertSlots [[buffer(2)]],// [E, T]
+    const device uint* WDownQ [[buffer(3)]],     // [E, D, I/8]
+    const device bf16_t* WDownS [[buffer(4)]],   // [E, D, I/gs]
+    const device bf16_t* WDownB [[buffer(5)]],   // [E, D, I/gs]
+    device bf16_t* DownSlots [[buffer(6)]],      // [T, K, D]
+    constant SwiGluMoeParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 lid [[thread_position_in_threadgroup]]
+) {
+    uint e = tgid.y;
+    uint row = tgid.x * 8u + lid.y;
+    if (e >= p.num_experts || row >= p.hidden_dim) return;
+
+    uint cnt = ExpertCount[e];
+    if (cnt == 0u) return;
+
+    uint words_per_row = p.inter_dim >> 3u;
+    uint words_per_group = p.group_size >> 3u;
+    uint groups_per_row = p.inter_dim / p.group_size;
+    bool pow2_g = (words_per_group == 4u || words_per_group == 8u);
+    uint g_shift = (words_per_group == 8u) ? 3u : 2u;
+
+    ulong q_off = (ulong(e) * p.hidden_dim + row) * words_per_row;
+    ulong sb_off = (ulong(e) * p.hidden_dim + row) * groups_per_row;
+    ulong slot_base = ulong(e) * p.num_tokens;
+
+    for (uint base = 0u; base < cnt; base += 4u) {
+        uint bm = min(4u, cnt - base);
+        uint ts[4];
+        uint ks[4];
+        const device ushort4* act4[4];
+        for (uint m = 0u; m < bm; ++m) {
+            uint packed = ExpertSlots[slot_base + base + m];
+            ts[m] = packed >> 8u;
+            ks[m] = packed & 0xFFu;
+            ulong a_off = (ulong(ts[m]) * p.top_k + ks[m]) * p.inter_dim;
+            act4[m] = reinterpret_cast<const device ushort4*>(Act + a_off);
+        }
+
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        uint cached_g = 0xFFFFFFFFu;
+        float ds = 0.0f, db = 0.0f;
+
+        for (uint w_idx = lid.x; w_idx < words_per_row; w_idx += 32u) {
+            uint g_idx = pow2_g ? (w_idx >> g_shift) : (w_idx / words_per_group);
+            if (g_idx != cached_g) {
+                cached_g = g_idx;
+                ds = bf16_to_f32(WDownS[sb_off + g_idx]);
+                db = bf16_to_f32(WDownB[sb_off + g_idx]);
+            }
+            uint pk = WDownQ[q_off + w_idx];
+            float4 dw0 = float4(
+                float(pk & 15u), float((pk >> 4u) & 15u),
+                float((pk >> 8u) & 15u), float((pk >> 12u) & 15u)
+            );
+            float4 dw1 = float4(
+                float((pk >> 16u) & 15u), float((pk >> 20u) & 15u),
+                float((pk >> 24u) & 15u), float((pk >> 28u) & 15u)
+            );
+
+            for (uint m = 0u; m < bm; ++m) {
+                ushort4 xv0 = act4[m][w_idx * 2u];
+                ushort4 xv1 = act4[m][w_idx * 2u + 1u];
+                float4 a0 = float4(
+                    as_type<float>(uint(xv0.x) << 16u),
+                    as_type<float>(uint(xv0.y) << 16u),
+                    as_type<float>(uint(xv0.z) << 16u),
+                    as_type<float>(uint(xv0.w) << 16u)
+                );
+                float4 a1 = float4(
+                    as_type<float>(uint(xv1.x) << 16u),
+                    as_type<float>(uint(xv1.y) << 16u),
+                    as_type<float>(uint(xv1.z) << 16u),
+                    as_type<float>(uint(xv1.w) << 16u)
+                );
+                float xsum = (a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w);
+                acc[m] = fma(dot(a0, dw0) + dot(a1, dw1), ds, fma(xsum, db, acc[m]));
+            }
+        }
+
+        for (uint m = 0u; m < bm; ++m) {
+            float val = simd_sum(acc[m]);
+            if (lid.x == 0u) {
+                DownSlots[(ulong(ts[m]) * p.top_k + ks[m]) * p.hidden_dim + row] = f32_to_bf16(val);
+            }
+        }
+    }
+}
+
+kernel void moe_swiglu_weighted_reduce_bf16(
+    const device bf16_t* DownSlots [[buffer(0)]], // [T, K, D]
+    const device uint* TopkIdx [[buffer(1)]],     // [T, K]
+    const device float* TopkW [[buffer(2)]],      // [T, K]
+    const device bf16_t* SharedOut [[buffer(3)]], // [T, D]
+    device bf16_t* Out [[buffer(4)]],             // [T, D]
+    constant SwiGluMoeParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]]
+) {
+    uint d = tgid.x * 64u + lid;
+    uint t = tgid.y;
+    if (d >= p.hidden_dim || t >= p.num_tokens) return;
+
+    float total = (p.add_shared != 0u) ? bf16_to_f32(SharedOut[ulong(t) * p.hidden_dim + d]) : 0.0f;
+    for (uint k_slot = 0u; k_slot < p.top_k; ++k_slot) {
+        uint e = TopkIdx[ulong(t) * p.top_k + k_slot];
+        if (e < p.num_experts) {
+            float w = TopkW[ulong(t) * p.top_k + k_slot];
+            float v = bf16_to_f32(DownSlots[(ulong(t) * p.top_k + k_slot) * p.hidden_dim + d]);
+            total = fma(w, v, total);
+        }
+    }
+    Out[ulong(t) * p.hidden_dim + d] = f32_to_bf16(total);
+}

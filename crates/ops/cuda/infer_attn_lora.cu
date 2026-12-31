@@ -86,6 +86,17 @@ struct InferSampleTopKParams {
     uint pad0;
 };
 
+struct InferSampleCodec0Params {
+    uint n_acoustic;
+    uint top_k;
+    float inv_temperature;
+    float top_p;
+    float repetition_penalty;
+    uint seed_lo;
+    uint seed_hi;
+    uint has_seen_mask;
+};
+
 namespace tensa_infer_attn_detail {
 
 template <typename ActT>
@@ -1042,6 +1053,182 @@ TENSA_KERNEL infer_sample_topk_bf16(
 ) {
     tensa_infer_attn_detail::sample_topk_impl<bfloat>(
         logits, out_id, p,
+        thread_index_in_threadgroup(),
+        thread_index_in_simdgroup(),
+        simdgroup_index_in_threadgroup()
+    );
+}
+
+namespace tensa_infer_attn_detail {
+template <typename ActT>
+static __device__ __forceinline__ void sample_codec0_impl(
+    const ActT* logits,
+    const uint* seen_bits,
+    uint* out_id,
+    const InferSampleCodec0Params p,
+    uint tid,
+    uint lane,
+    uint sg
+) {
+    float r[16];
+    uint slots = (p.n_acoustic + 255u) >> 8u;
+    if (slots > 16u) slots = 16u;
+    bool apply_rep = (p.has_seen_mask != 0u && p.repetition_penalty > 0.0f && p.repetition_penalty != 1.0f);
+    for (uint s = 0u; s < 16u; ++s) {
+        uint idx = tid + s * 256u;
+        if (idx < p.n_acoustic) {
+            float v = infer_act_to_f32(logits[idx]);
+            if (apply_rep && (((seen_bits[idx >> 5u] >> (idx & 31u)) & 1u) != 0u)) {
+                v = (v < 0.0f) ? (v * p.repetition_penalty) : (v / p.repetition_penalty);
+            }
+            r[s] = v;
+        } else {
+            r[s] = -INFINITY;
+        }
+    }
+
+    uint k_lim = (p.inv_temperature <= 0.0f)
+        ? 1u
+        : ((p.top_k < 1u) ? 1u : ((p.top_k > 64u) ? 64u : p.top_k));
+    if (k_lim > p.n_acoustic) k_lim = p.n_acoustic;
+
+    __shared__ float sg_v[8];
+    __shared__ uint sg_i[8];
+    __shared__ float top_v[64];
+    __shared__ uint top_i[64];
+    __shared__ uint picked_idx;
+
+    for (uint k = 0u; k < k_lim; ++k) {
+        float best_v = -INFINITY;
+        uint best_i = 0xFFFFFFFFu;
+        for (uint s = 0u; s < slots; ++s) {
+            float v = r[s];
+            uint idx = tid + s * 256u;
+            if (v > best_v || (v == best_v && idx < best_i)) {
+                best_v = v;
+                best_i = idx;
+            }
+        }
+        for (uint offset = 16u; offset > 0u; offset >>= 1) {
+            float ov = simd_shuffle_down(best_v, offset);
+            uint oi = simd_shuffle_down(best_i, offset);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0u) {
+            sg_v[sg] = best_v;
+            sg_i[sg] = best_i;
+        }
+        __syncthreads();
+
+        if (sg == 0u) {
+            float v = (lane < 8u) ? sg_v[lane] : -INFINITY;
+            uint idx = (lane < 8u) ? sg_i[lane] : 0xFFFFFFFFu;
+            for (uint offset = 4u; offset > 0u; offset >>= 1) {
+                float ov = simd_shuffle_down(v, offset);
+                uint oi = simd_shuffle_down(idx, offset);
+                if (ov > v || (ov == v && oi < idx)) {
+                    v = ov;
+                    idx = oi;
+                }
+            }
+            if (lane == 0u) {
+                top_v[k] = v;
+                top_i[k] = idx;
+                picked_idx = idx;
+            }
+        }
+        __syncthreads();
+
+        uint pi = picked_idx;
+        if (pi != 0xFFFFFFFFu && (pi & 255u) == tid) {
+            uint slot = pi >> 8u;
+            if (slot < slots) r[slot] = -INFINITY;
+        }
+    }
+
+    if (tid == 0u) {
+        uint chosen = (top_i[0] == 0xFFFFFFFFu) ? 0u : top_i[0];
+        if (p.inv_temperature > 0.0f && k_lim > 1u) {
+            float max_v = top_v[0] * p.inv_temperature;
+            float weights[64];
+            float sum = 0.0f;
+            for (uint k = 0u; k < k_lim; ++k) {
+                if (top_i[k] == 0xFFFFFFFFu) {
+                    weights[k] = 0.0f;
+                } else {
+                    float w = expf(top_v[k] * p.inv_temperature - max_v);
+                    weights[k] = w;
+                    sum += w;
+                }
+            }
+            if (sum > 0.0f) {
+                uint eff_k = k_lim;
+                if (p.top_p < 1.0f && p.top_p > 0.0f) {
+                    float inv_sum = 1.0f / sum;
+                    float cum = 0.0f;
+                    uint keep = 0u;
+                    for (uint k = 0u; k < k_lim; ++k) {
+                        if (cum > p.top_p && keep > 0u) break;
+                        cum += weights[k] * inv_sum;
+                        keep += 1u;
+                    }
+                    eff_k = (keep > 1u) ? keep : 1u;
+                    sum = 0.0f;
+                    for (uint k = 0u; k < eff_k; ++k) {
+                        sum += weights[k];
+                    }
+                }
+                unsigned long long z =
+                    (static_cast<unsigned long long>(p.seed_hi) << 32u) |
+                    static_cast<unsigned long long>(p.seed_lo);
+                z += 0x9E3779B97F4A7C15ull;
+                z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ull;
+                z = (z ^ (z >> 27u)) * 0x94D049BB133111EBull;
+                z = z ^ (z >> 31u);
+                float u = static_cast<float>(static_cast<uint>(z >> 40u)) * (1.0f / 16777216.0f);
+                float target = u * sum;
+                float acc = 0.0f;
+                for (uint k = 0u; k < eff_k; ++k) {
+                    acc += weights[k];
+                    if (target <= acc && top_i[k] != 0xFFFFFFFFu) {
+                        chosen = top_i[k];
+                        break;
+                    }
+                }
+            }
+        }
+        out_id[0] = chosen;
+    }
+}
+} // namespace tensa_infer_attn_detail
+
+TENSA_KERNEL infer_sample_codec0_f16(
+    TENSA_GRID_PARAM,
+    const half* logits,
+    const uint* seen_bits,
+    uint* out_id,
+    InferSampleCodec0Params p
+) {
+    tensa_infer_attn_detail::sample_codec0_impl<half>(
+        logits, seen_bits, out_id, p,
+        thread_index_in_threadgroup(),
+        thread_index_in_simdgroup(),
+        simdgroup_index_in_threadgroup()
+    );
+}
+
+TENSA_KERNEL infer_sample_codec0_bf16(
+    TENSA_GRID_PARAM,
+    const bfloat* logits,
+    const uint* seen_bits,
+    uint* out_id,
+    InferSampleCodec0Params p
+) {
+    tensa_infer_attn_detail::sample_codec0_impl<bfloat>(
+        logits, seen_bits, out_id, p,
         thread_index_in_threadgroup(),
         thread_index_in_simdgroup(),
         simdgroup_index_in_threadgroup()

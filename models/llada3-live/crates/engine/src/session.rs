@@ -732,6 +732,26 @@ impl<B: Backend> FullDuplexSession<B> {
         Ok(())
     }
 
+    /// Runs one complete 400 ms full-duplex cycle (`6400` 16 kHz PCM samples), streaming each
+    /// [`DuplexTurnEvent`] to `on_event` as soon as it is ready (Frame 0 audio is emitted
+    /// immediately for lowest WebSocket TTFA, while Frames 1..N are batched into one `Code2Wav`
+    /// call).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Llada3Error::InvalidArg`] on malformed PCM or propagates GPU errors.
+    pub fn step_audio_chunk_400ms_stream<E>(&mut self, pcm_16k: &[f32], on_event: E) -> Result<()>
+    where
+        E: FnMut(DuplexTurnEvent),
+    {
+        let tok = self.thinker_tokenizer.clone();
+        self.step_audio_chunk_400ms_streaming(
+            pcm_16k,
+            move |ids| decode_with_tokenizer(tok.as_deref(), ids),
+            on_event,
+        )
+    }
+
     /// Runs one complete 400 ms full-duplex cycle (`6400` 16 kHz PCM samples), automatically
     /// decoding spoken text and delegation payloads when `thinker/tokenizer.json` is loaded.
     ///
@@ -739,18 +759,13 @@ impl<B: Backend> FullDuplexSession<B> {
     ///
     /// Returns [`Llada3Error::InvalidArg`] on malformed PCM or propagates GPU errors.
     pub fn step_audio_chunk_400ms(&mut self, pcm_16k: &[f32]) -> Result<Vec<DuplexTurnEvent>> {
-        let tok = self.thinker_tokenizer.clone();
-        self.step_audio_chunk_400ms_with_decoder(pcm_16k, move |ids| {
-            decode_with_tokenizer(tok.as_deref(), ids)
-        })
+        let mut events = Vec::new();
+        self.step_audio_chunk_400ms_stream(pcm_16k, |ev| events.push(ev))?;
+        Ok(events)
     }
 
     /// Runs one complete 400 ms full-duplex cycle (`6400` 16 kHz PCM samples), invoking
-    /// `decode_tokens` to decode Thinker token fragments for live `<delegation>` extraction:
-    /// 1. AuT Left-8 streaming audio encoding (5 BF16 audio embeddings)
-    /// 2. Optional ChatML chunk framing + Thinker prefill + chunk decode (`<= 8` tokens)
-    /// 3. Duplex state machine & atomic `<listen>` barge-in enforcement
-    /// 4. Talker 28L Backbone + 19L Temporal MTP + Code2Wav (`<= frames_per_chunk` 80 ms frames)
+    /// `decode_tokens` to decode Thinker token fragments for live `<delegation>` extraction.
     ///
     /// # Errors
     ///
@@ -763,6 +778,34 @@ impl<B: Backend> FullDuplexSession<B> {
     where
         F: FnMut(&[u32]) -> String,
     {
+        let mut events = Vec::new();
+        self.step_audio_chunk_400ms_streaming(pcm_16k, decode_tokens, |ev| events.push(ev))?;
+        Ok(events)
+    }
+
+    /// Streaming core of [`Self::step_audio_chunk_400ms`]: invokes `on_event` incrementally as
+    /// each stage finishes:
+    /// 1. AuT Left-8 streaming audio encoding (5 BF16 audio embeddings)
+    /// 2. Optional ChatML chunk framing + Thinker prefill + chunk decode (`<= 13` tokens)
+    /// 3. Duplex state machine & atomic `<listen>` barge-in enforcement (`StateChanged`,
+    ///    `DelegationCall`, `BargeInCancelled`, `TextDelta` emitted immediately)
+    /// 4. Talker 28L Backbone + 19L Temporal MTP + Code2Wav (`<= frames_per_chunk` 80 ms frames):
+    ///    Frame 0 is decoded & emitted immediately for minimum TTFA, and remaining tail frames
+    ///    (`1..frames_per_chunk`) are batched into a single `Code2Wav` pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Llada3Error::InvalidArg`] on malformed PCM or propagates GPU errors.
+    pub fn step_audio_chunk_400ms_streaming<F, E>(
+        &mut self,
+        pcm_16k: &[f32],
+        decode_tokens: F,
+        mut on_event: E,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u32]) -> String,
+        E: FnMut(DuplexTurnEvent),
+    {
         if pcm_16k.len() != DUPLEX_CHUNK_SAMPLES {
             return Err(Llada3Error::invalid_arg(
                 "pcm_16k",
@@ -773,7 +816,6 @@ impl<B: Backend> FullDuplexSession<B> {
             ));
         }
         let t_cycle = Instant::now();
-        let mut events = Vec::new();
         let prev_state = self.current_state;
 
         // 1. AuT Left-8 Audio Encoder
@@ -835,7 +877,7 @@ impl<B: Backend> FullDuplexSession<B> {
             match self.protocol.parse_tokens(&gen_out.tokens, decode_tokens) {
                 Ok(parsed) => {
                     for payload in parsed.delegations {
-                        events.push(DuplexTurnEvent::DelegationCall { payload });
+                        on_event(DuplexTurnEvent::DelegationCall { payload });
                     }
                     (
                         parsed.state,
@@ -854,7 +896,7 @@ impl<B: Backend> FullDuplexSession<B> {
             };
         self.current_state = new_state;
         if new_state != prev_state {
-            events.push(DuplexTurnEvent::StateChanged {
+            on_event(DuplexTurnEvent::StateChanged {
                 from: prev_state,
                 to: new_state,
             });
@@ -866,7 +908,7 @@ impl<B: Backend> FullDuplexSession<B> {
         if barge_in {
             let cancelled = self.utterance_epoch();
             let next_ep = self.trigger_barge_in()?;
-            events.push(DuplexTurnEvent::BargeInCancelled {
+            on_event(DuplexTurnEvent::BargeInCancelled {
                 cancelled_epoch: cancelled,
                 new_epoch: next_ep,
             });
@@ -879,7 +921,7 @@ impl<B: Backend> FullDuplexSession<B> {
                 .map_token_ids_with_pad(&spoken_tokens, self.talker_root_cfg.tts_pad_token_id);
             self.pending_talker_tokens.extend_from_slice(&mapped);
             self.utterance_active = true;
-            events.push(DuplexTurnEvent::TextDelta {
+            on_event(DuplexTurnEvent::TextDelta {
                 thinker_token_ids: spoken_tokens,
                 talker_token_ids: mapped,
                 spoken_text,
@@ -892,9 +934,9 @@ impl<B: Backend> FullDuplexSession<B> {
             }
         }
 
-        // 4. Talker + Code2Wav synthesis (`<= frames_per_chunk` 80 ms frames). Continues draining
-        //    active utterance tail frames even after Thinker transitions `Response -> Silence`
-        //    until Talker emits `TalkerFrameResult::Eos` or barge-in hits!
+        // 4. Talker + Code2Wav synthesis (`<= frames_per_chunk` 80 ms frames). Frame 0 is decoded
+        //    via Code2Wav and streamed out immediately for minimum TTFA; frames 1..N are
+        //    accumulated and decoded together in ONE batched Code2Wav pass on NAX!
         let mut talker_ms = 0.0_f64;
         let mut code2wav_ms = 0.0_f64;
         let mut frames_emitted = 0usize;
@@ -903,11 +945,52 @@ impl<B: Backend> FullDuplexSession<B> {
         if should_run_talker && !self.barge_in_cancel.load(Ordering::Acquire) {
             self.ensure_talker_prefix()?;
             let epoch = self.utterance_epoch();
-            for _ in 0..self.cfg.frames_per_chunk {
+            let num_codebooks = self.talker_root_cfg.mtp_config.num_codebooks;
+            let mut tail_codes: Vec<u32> =
+                Vec::with_capacity(self.cfg.frames_per_chunk.saturating_sub(1) * num_codebooks);
+            let mut tail_frame_indices: Vec<usize> =
+                Vec::with_capacity(self.cfg.frames_per_chunk.saturating_sub(1));
+
+            let flush_tail = |code2wav: &mut Code2WavDecoder<B>,
+                              code2wav_state: &mut Code2WavStreamState<B>,
+                              tail_codes: &mut Vec<u32>,
+                              tail_indices: &mut Vec<usize>,
+                              code2wav_ms: &mut f64,
+                              on_event: &mut E|
+             -> Result<()> {
+                let n = tail_indices.len();
+                if n == 0 {
+                    return Ok(());
+                }
+                let t_c2w = Instant::now();
+                let pcm_batch = code2wav.decode_step(tail_codes, n, code2wav_state)?;
+                *code2wav_ms += t_c2w.elapsed().as_secs_f64() * 1000.0;
+                let samples_per_frame = pcm_batch.len() / n;
+                for (i, &frame_index) in tail_indices.iter().enumerate() {
+                    let start = i * samples_per_frame;
+                    let end = if i + 1 == n {
+                        pcm_batch.len()
+                    } else {
+                        start + samples_per_frame
+                    };
+                    on_event(DuplexTurnEvent::AudioFrame {
+                        utterance_epoch: epoch,
+                        frame_index,
+                        pcm_24k: pcm_batch[start..end].to_vec(),
+                    });
+                }
+                tail_codes.clear();
+                tail_indices.clear();
+                Ok(())
+            };
+
+            for slot in 0..self.cfg.frames_per_chunk {
                 if self.barge_in_cancel.load(Ordering::Acquire) {
+                    tail_codes.clear();
+                    tail_frame_indices.clear();
                     let cancelled = self.utterance_epoch();
                     let next_ep = self.trigger_barge_in()?;
-                    events.push(DuplexTurnEvent::BargeInCancelled {
+                    on_event(DuplexTurnEvent::BargeInCancelled {
                         cancelled_epoch: cancelled,
                         new_epoch: next_ep,
                     });
@@ -942,21 +1025,35 @@ impl<B: Backend> FullDuplexSession<B> {
 
                 match frame {
                     TalkerFrameResult::Codes(codes) => {
-                        let t_c2w = Instant::now();
-                        let pcm_24k =
-                            self.code2wav
-                                .decode_step(&codes, 1, &mut self.code2wav_state)?;
-                        code2wav_ms += t_c2w.elapsed().as_secs_f64() * 1000.0;
-                        events.push(DuplexTurnEvent::AudioFrame {
-                            utterance_epoch: epoch,
-                            frame_index: self.utterance_frame_index,
-                            pcm_24k,
-                        });
+                        let fidx = self.utterance_frame_index;
                         self.utterance_frame_index += 1;
                         self.chunk_frame_index += 1;
                         frames_emitted += 1;
+                        if slot == 0 {
+                            let t_c2w = Instant::now();
+                            let pcm_24k =
+                                self.code2wav
+                                    .decode_step(&codes, 1, &mut self.code2wav_state)?;
+                            code2wav_ms += t_c2w.elapsed().as_secs_f64() * 1000.0;
+                            on_event(DuplexTurnEvent::AudioFrame {
+                                utterance_epoch: epoch,
+                                frame_index: fidx,
+                                pcm_24k,
+                            });
+                        } else {
+                            tail_codes.extend_from_slice(&codes);
+                            tail_frame_indices.push(fidx);
+                        }
                     }
                     TalkerFrameResult::SegmentEos => {
+                        flush_tail(
+                            &mut self.code2wav,
+                            &mut self.code2wav_state,
+                            &mut tail_codes,
+                            &mut tail_frame_indices,
+                            &mut code2wav_ms,
+                            &mut on_event,
+                        )?;
                         if self.utterance_chunk_count == 0 {
                             let anchor = self.talker_cache.kv_len().min(
                                 self.talker_chunk_start_kv
@@ -978,10 +1075,29 @@ impl<B: Backend> FullDuplexSession<B> {
                         self.chunk_frame_index = 0;
                     }
                     TalkerFrameResult::Eos => {
+                        flush_tail(
+                            &mut self.code2wav,
+                            &mut self.code2wav_state,
+                            &mut tail_codes,
+                            &mut tail_frame_indices,
+                            &mut code2wav_ms,
+                            &mut on_event,
+                        )?;
                         self.reset_utterance_output()?;
                         break;
                     }
                 }
+            }
+
+            if !tail_frame_indices.is_empty() && !self.barge_in_cancel.load(Ordering::Acquire) {
+                flush_tail(
+                    &mut self.code2wav,
+                    &mut self.code2wav_state,
+                    &mut tail_codes,
+                    &mut tail_frame_indices,
+                    &mut code2wav_ms,
+                    &mut on_event,
+                )?;
             }
         }
 
@@ -997,8 +1113,8 @@ impl<B: Backend> FullDuplexSession<B> {
             rtf: cycle_ms / 400.0,
         };
         self.chunk_index += 1;
-        events.push(DuplexTurnEvent::Telemetry(telemetry));
-        Ok(events)
+        on_event(DuplexTurnEvent::Telemetry(telemetry));
+        Ok(())
     }
 
     fn resolve_speaker_codec_id(&self) -> u32 {

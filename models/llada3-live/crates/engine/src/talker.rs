@@ -19,7 +19,7 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
 use tensa_ops::{
     AudioInferBiasActParams, InferArgmaxParams, InferCausalAttnParams, InferQkRopeParams,
-    InferSampleTopKParams, MlaRopeLayout,
+    InferSampleCodec0Params, InferSampleTopKParams, MlaRopeLayout,
 };
 
 use crate::{
@@ -445,7 +445,8 @@ struct TalkerScratch<B: Backend> {
     mtp_ffn_mid: B::Buffer,
     mtp_head_in: B::Buffer,
     mtp_logits: B::Buffer,
-    // GPU argmax & FeedbackRouter scratch
+    // GPU argmax / Codec0 sampler & FeedbackRouter scratch
+    seen_bits: B::Buffer,
     argmax_vals: B::Buffer,
     argmax_idxs: B::Buffer,
     mtp_code_ids: B::Buffer,
@@ -511,6 +512,7 @@ impl<B: Backend> TalkerScratch<B> {
                 .alloc_zeroed_buffer(max_t * mc.intermediate_size * 2, Placement::Device)?,
             mtp_head_in: dev.alloc_zeroed_buffer(mc.dim * 2, Placement::Device)?,
             mtp_logits: dev.alloc_zeroed_buffer(mc.vocab_size * 2, Placement::Host)?,
+            seen_bits: dev.alloc_zeroed_buffer(128 * 4, Placement::Host)?,
             argmax_vals: dev.alloc_zeroed_buffer(argmax_blocks * 4, Placement::Device)?,
             argmax_idxs: dev.alloc_zeroed_buffer(argmax_blocks * 4, Placement::Device)?,
             mtp_code_ids: dev.alloc_zeroed_buffer(mc.num_codebooks * 4, Placement::Host)?,
@@ -841,12 +843,124 @@ impl<B: Backend> TalkerEngine<B> {
             });
         }
 
-        // Step 1: Backbone step (`feedback + text_embed(text_token_id)`) in 1 CommandList
+        // Fast zero-sync single-CommandList path: when neither EOS nor SegmentEos is allowed,
+        // `codec0` is guaranteed to lie in `0..mc.vocab_size` so Backbone 28L + GPU Codec0
+        // sampling (with repetition bitmask + top-k + top-p) + 19L Temporal MTP + FeedbackRouter
+        // all execute inside ONE single CommandList (`1` commit_and_wait per 80 ms frame!).
+        let can_fuse_single_batch = !allow_eos
+            && !allow_seg_eos
+            && mc.vocab_size <= 4096
+            && (sampling.temperature <= 0.0
+                || (sampling.top_k > 0
+                    && sampling.top_k <= 64
+                    && sampling.mtp_top_k > 0
+                    && sampling.mtp_top_k <= 64));
+
         write_u32_buf(&mut self.scratch.id_in, &[text_token_id])?;
         let pos_u = cache.kv_len as u32;
         write_u32_buf(&mut self.scratch.rope_pos, &[pos_u])?;
         write_u32_buf(&mut self.scratch.write_slots, &[pos_u])?;
 
+        if can_fuse_single_batch {
+            let has_rep = !cache.seen_ring.is_empty()
+                && sampling.repetition_penalty > 0.0
+                && sampling.repetition_penalty != 1.0;
+            if has_rep {
+                let mut bits = [0u32; 128];
+                for &id in &cache.seen_ring {
+                    let idx = id as usize;
+                    if idx < mc.vocab_size {
+                        bits[idx >> 5] |= 1u32 << (idx & 31);
+                    }
+                }
+                write_u32_buf(&mut self.scratch.seen_bits, &bits)?;
+            }
+
+            let inv_t = if sampling.temperature <= 0.0 {
+                0.0
+            } else {
+                1.0 / sampling.temperature
+            };
+            let codec0_seed: u64 = rng.random();
+            let mut batch = self.dev.begin_batch()?;
+            Self::encode_embed_text(
+                &self.ops,
+                &self.weights,
+                &self.scratch,
+                &mut batch,
+                1,
+                self.scratch.text_add_buf.view(),
+            )?;
+            batch.barrier()?;
+            self.ops.infer.copy(
+                &mut batch,
+                cache.feedback_buf.view(),
+                self.scratch.hidden.slice(0, tc.hidden_size * 2)?,
+                tc.hidden_size as u32,
+            )?;
+            batch.barrier()?;
+            self.ops.infer.residual_add(
+                &mut batch,
+                self.scratch.hidden.slice(0, tc.hidden_size * 2)?,
+                self.scratch.text_add_buf.slice(0, tc.hidden_size * 2)?,
+                tc.hidden_size as u32,
+            )?;
+            batch.barrier()?;
+            Self::encode_backbone(
+                &self.ops,
+                &self.weights,
+                &self.scratch,
+                &mut batch,
+                cache.kv_len,
+                1,
+                cache,
+                true,
+            )?;
+            self.ops.infer.sample_codec0(
+                &mut batch,
+                self.scratch.codec_logits.view(),
+                self.scratch.seen_bits.view(),
+                self.scratch.mtp_code_ids.slice(0, 4)?,
+                InferSampleCodec0Params {
+                    n_acoustic: mc.vocab_size as u32,
+                    top_k: sampling.top_k.min(mc.vocab_size) as u32,
+                    inv_temperature: inv_t,
+                    top_p: sampling.top_p,
+                    repetition_penalty: sampling.repetition_penalty,
+                    seed_lo: codec0_seed as u32,
+                    seed_hi: (codec0_seed >> 32) as u32,
+                    has_seen_mask: u32::from(has_rep),
+                },
+            )?;
+            batch.barrier()?;
+            self.encode_mtp_and_feedback_in_batch(&mut batch, sampling, rng, cache)?;
+            batch.commit_and_wait()?;
+
+            let mut raw = vec![0u8; mc.num_codebooks * 4];
+            self.dev
+                .read_device_bytes_at(&self.scratch.mtp_code_ids, 0, &mut raw)?;
+            let codes: Vec<u32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| u32::from_le_bytes(*b))
+                .collect();
+            let codec0 = codes[0];
+            let cap = if sampling.sliding_seen > 0 {
+                sampling.sliding_seen
+            } else {
+                mc.vocab_size
+            };
+            if cache.seen_ring.len() >= cap {
+                cache.seen_ring.pop_front();
+            }
+            cache.seen_ring.push_back(codec0);
+            cache.kv_len += 1;
+            cache.mtp_kv_len += 1;
+            return Ok(TalkerFrameResult::Codes(codes));
+        }
+
+        // Step 1 (host-checked EOS / SegmentEos path): Backbone step in 1 CommandList
         {
             let mut batch = self.dev.begin_batch()?;
             Self::encode_embed_text(
@@ -933,30 +1047,37 @@ impl<B: Backend> TalkerEngine<B> {
         Ok(TalkerFrameResult::Codes(codes))
     }
 
-    /// Runs the entire 19-layer Temporal MTP + GPU argmax + FeedbackRouter in ONE CommandList.
-    fn run_mtp_greedy_single_batch(
-        &mut self,
-        codec0: u32,
-        cache: &mut TalkerCache<B>,
-    ) -> Result<Vec<u32>> {
+    /// Encodes all 19 Temporal MTP layers, GPU-side greedy argmax or Top-K stochastic sampling,
+    /// and FeedbackRouter directly into an active `batch` (expects `mtp_code_ids[0]` to already
+    /// hold `codec0` on GPU).
+    fn encode_mtp_and_feedback_in_batch(
+        &self,
+        batch: &mut B::Batch,
+        sampling: &TalkerSamplingConfig,
+        rng: &mut StdRng,
+        cache: &TalkerCache<B>,
+    ) -> Result<()> {
         let tc = &self.weights.cfg.talker_config;
         let mc = &self.weights.cfg.mtp_config;
         let n_res = mc.num_codebooks - 1;
         let m_pos = cache.mtp_kv_len;
+        let greedy = sampling.temperature <= 0.0;
+        let inv_t = if greedy {
+            0.0
+        } else {
+            1.0 / sampling.temperature
+        };
+        let argmax_blocks = 32u32.min((mc.vocab_size as u32).div_ceil(256)).max(1);
 
-        write_u32_buf(&mut self.scratch.mtp_code_ids, &[codec0])?;
-        let mut batch = self.dev.begin_batch()?;
-
-        // Project backbone hidden & feedback detail into MTP dim
         self.ops.linear_weight(
-            &mut batch,
+            batch,
             &self.weights.mtp_hidden_proj,
             self.scratch.final_hidden.slice(0, tc.hidden_size * 2)?,
             self.scratch.mtp_h.slice(0, mc.dim * 2)?,
             1,
         )?;
         self.ops.linear_weight(
-            &mut batch,
+            batch,
             &self.weights.mtp_detail_proj,
             cache.detail_buf.view(),
             self.scratch.mtp_extra.slice(0, mc.dim * 2)?,
@@ -964,7 +1085,6 @@ impl<B: Backend> TalkerEngine<B> {
         )?;
         batch.barrier()?;
 
-        // 4 shared layers (conditioned on codec0; layer 0 also adds detail_projection)
         let mut kv_idx = 0usize;
         for (j, layer) in self.weights.mtp_shared.iter().enumerate() {
             Self::encode_mtp_layer(
@@ -972,7 +1092,7 @@ impl<B: Backend> TalkerEngine<B> {
                 mc,
                 layer,
                 &self.scratch,
-                &mut batch,
+                batch,
                 Some(self.scratch.mtp_code_ids.slice(0, 4)?),
                 j == 0,
                 m_pos,
@@ -982,8 +1102,6 @@ impl<B: Backend> TalkerEngine<B> {
             kv_idx += 1;
         }
 
-        // 15 residual layers with zero-sync GPU argmax writing `mtp_code_ids[k + 1]`
-        let argmax_blocks = 32u32.min((mc.vocab_size as u32).div_ceil(256)).max(1);
         for (k, (layer, head)) in self
             .weights
             .mtp_residual
@@ -996,7 +1114,7 @@ impl<B: Backend> TalkerEngine<B> {
                 mc,
                 layer,
                 &self.scratch,
-                &mut batch,
+                batch,
                 Some(self.scratch.mtp_code_ids.slice(k * 4, 4)?),
                 false,
                 m_pos,
@@ -1009,7 +1127,7 @@ impl<B: Backend> TalkerEngine<B> {
                 && let Some(ref fn_w) = layer.final_norm
             {
                 self.ops.rmsnorm_bf16(
-                    &mut batch,
+                    batch,
                     self.scratch.mtp_h.slice(0, mc.dim * 2)?,
                     fn_w.view(),
                     self.scratch.mtp_head_in.view(),
@@ -1023,38 +1141,59 @@ impl<B: Backend> TalkerEngine<B> {
                 self.scratch.mtp_h.slice(0, mc.dim * 2)?
             };
 
-            self.ops.linear_weight(
-                &mut batch,
-                head,
-                head_in_view,
-                self.scratch.mtp_logits.view(),
-                1,
-            )?;
+            self.ops
+                .linear_weight(batch, head, head_in_view, self.scratch.mtp_logits.view(), 1)?;
             batch.barrier()?;
-            self.ops.infer.argmax_two_stage(
-                &mut batch,
-                self.scratch.mtp_logits.view(),
-                self.scratch.argmax_vals.view(),
-                self.scratch.argmax_idxs.view(),
-                self.scratch.mtp_code_ids.slice((k + 1) * 4, 4)?,
-                InferArgmaxParams {
-                    m: 1,
-                    n: mc.vocab_size as u32,
-                    num_blocks: argmax_blocks,
-                },
-            )?;
+            if greedy {
+                self.ops.infer.argmax_two_stage(
+                    batch,
+                    self.scratch.mtp_logits.view(),
+                    self.scratch.argmax_vals.view(),
+                    self.scratch.argmax_idxs.view(),
+                    self.scratch.mtp_code_ids.slice((k + 1) * 4, 4)?,
+                    InferArgmaxParams {
+                        m: 1,
+                        n: mc.vocab_size as u32,
+                        num_blocks: argmax_blocks,
+                    },
+                )?;
+            } else {
+                let seed: u64 = rng.random();
+                self.ops.infer.sample_topk(
+                    batch,
+                    self.scratch.mtp_logits.view(),
+                    self.scratch.mtp_code_ids.slice((k + 1) * 4, 4)?,
+                    InferSampleTopKParams {
+                        n: mc.vocab_size as u32,
+                        top_k: sampling.mtp_top_k.min(mc.vocab_size) as u32,
+                        inv_temperature: inv_t,
+                        seed_lo: seed as u32,
+                        seed_hi: (seed >> 32) as u32,
+                        pad0: 0,
+                    },
+                )?;
+            }
             batch.barrier()?;
         }
 
-        // FeedbackRouter on GPU: next_fb = codec_emb(codec0) + sum(fb_emb[k](code[k+1]))
-        Self::encode_feedback_router(
-            &self.ops,
-            &self.weights,
-            &self.scratch,
-            &mut batch,
-            n_res,
-            cache,
-        )?;
+        Self::encode_feedback_router(&self.ops, &self.weights, &self.scratch, batch, n_res, cache)
+    }
+
+    /// Runs the entire 19-layer Temporal MTP + GPU argmax + FeedbackRouter in ONE CommandList.
+    fn run_mtp_greedy_single_batch(
+        &mut self,
+        codec0: u32,
+        cache: &mut TalkerCache<B>,
+    ) -> Result<Vec<u32>> {
+        let mc = &self.weights.cfg.mtp_config;
+        write_u32_buf(&mut self.scratch.mtp_code_ids, &[codec0])?;
+        let mut batch = self.dev.begin_batch()?;
+        let mut dummy_rng = make_talker_rng(0);
+        let greedy_cfg = TalkerSamplingConfig {
+            temperature: 0.0,
+            ..TalkerSamplingConfig::default()
+        };
+        self.encode_mtp_and_feedback_in_batch(&mut batch, &greedy_cfg, &mut dummy_rng, cache)?;
         batch.commit_and_wait()?;
 
         let mut raw = vec![0u8; mc.num_codebooks * 4];
@@ -1086,114 +1225,8 @@ impl<B: Backend> TalkerEngine<B> {
         // Fast zero-sync single-CommandList GPU path when vocab <= 4096 and top_k in 1..=64
         if mc.vocab_size <= 4096 && sampling.mtp_top_k > 0 && sampling.mtp_top_k <= 64 {
             write_u32_buf(&mut self.scratch.mtp_code_ids, &[codec0])?;
-            let inv_t = 1.0 / sampling.temperature;
             let mut batch = self.dev.begin_batch()?;
-
-            self.ops.linear_weight(
-                &mut batch,
-                &self.weights.mtp_hidden_proj,
-                self.scratch.final_hidden.slice(0, tc.hidden_size * 2)?,
-                self.scratch.mtp_h.slice(0, mc.dim * 2)?,
-                1,
-            )?;
-            self.ops.linear_weight(
-                &mut batch,
-                &self.weights.mtp_detail_proj,
-                cache.detail_buf.view(),
-                self.scratch.mtp_extra.slice(0, mc.dim * 2)?,
-                1,
-            )?;
-            batch.barrier()?;
-
-            let mut kv_idx = 0usize;
-            for (j, layer) in self.weights.mtp_shared.iter().enumerate() {
-                Self::encode_mtp_layer(
-                    &self.ops,
-                    mc,
-                    layer,
-                    &self.scratch,
-                    &mut batch,
-                    Some(self.scratch.mtp_code_ids.slice(0, 4)?),
-                    j == 0,
-                    m_pos,
-                    1,
-                    &cache.mtp_kv[kv_idx],
-                )?;
-                kv_idx += 1;
-            }
-
-            for (k, (layer, head)) in self
-                .weights
-                .mtp_residual
-                .iter()
-                .zip(self.weights.mtp_heads.iter())
-                .enumerate()
-            {
-                Self::encode_mtp_layer(
-                    &self.ops,
-                    mc,
-                    layer,
-                    &self.scratch,
-                    &mut batch,
-                    Some(self.scratch.mtp_code_ids.slice(k * 4, 4)?),
-                    false,
-                    m_pos,
-                    1,
-                    &cache.mtp_kv[kv_idx],
-                )?;
-                kv_idx += 1;
-
-                let head_in_view = if mc.residual_stream
-                    && let Some(ref fn_w) = layer.final_norm
-                {
-                    self.ops.rmsnorm_bf16(
-                        &mut batch,
-                        self.scratch.mtp_h.slice(0, mc.dim * 2)?,
-                        fn_w.view(),
-                        self.scratch.mtp_head_in.view(),
-                        1,
-                        mc.dim,
-                        mc.norm_eps,
-                    )?;
-                    batch.barrier()?;
-                    self.scratch.mtp_head_in.view()
-                } else {
-                    self.scratch.mtp_h.slice(0, mc.dim * 2)?
-                };
-
-                self.ops.linear_weight(
-                    &mut batch,
-                    head,
-                    head_in_view,
-                    self.scratch.mtp_logits.view(),
-                    1,
-                )?;
-                batch.barrier()?;
-                let seed: u64 = rng.random();
-                self.ops.infer.sample_topk(
-                    &mut batch,
-                    self.scratch.mtp_logits.view(),
-                    self.scratch.mtp_code_ids.slice((k + 1) * 4, 4)?,
-                    InferSampleTopKParams {
-                        n: mc.vocab_size as u32,
-                        top_k: sampling.mtp_top_k.min(mc.vocab_size) as u32,
-                        inv_temperature: inv_t,
-                        seed_lo: seed as u32,
-                        seed_hi: (seed >> 32) as u32,
-                        pad0: 0,
-                    },
-                )?;
-                batch.barrier()?;
-            }
-
-            Self::encode_feedback_router(
-                &self.ops,
-                &self.weights,
-                &self.scratch,
-                &mut batch,
-                n_res,
-                cache,
-            )?;
+            self.encode_mtp_and_feedback_in_batch(&mut batch, sampling, rng, cache)?;
             batch.commit_and_wait()?;
 
             let mut raw = vec![0u8; mc.num_codebooks * 4];

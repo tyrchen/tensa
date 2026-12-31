@@ -6,8 +6,8 @@ use tensa_core::{Backend, BackendError, KernelEncoder, Result};
 
 use super::{
     InferArgmaxParams, InferCausalAttnParams, InferLoraDownParams, InferLoraUpAddParams,
-    InferNormParams, InferPagedAttnParams, InferQkRopeParams, InferSampleTopKParams,
-    InferSparseBiasParams, InferSwiGluParams, SharedInferOps,
+    InferNormParams, InferPagedAttnParams, InferQkRopeParams, InferSampleCodec0Params,
+    InferSampleTopKParams, InferSparseBiasParams, InferSwiGluParams, SharedInferOps,
 };
 
 impl<B: Backend> SharedInferOps<B> {
@@ -462,6 +462,42 @@ impl<B: Backend> SharedInferOps<B> {
         enc.set_buffer(0, logits)?;
         enc.set_buffer(1, out_id)?;
         enc.set_bytes(2, &params)?;
+        enc.dispatch_threadgroups((1, 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes single-threadgroup zero-sync GPU acoustic `Codec0` sampling over
+    /// `logits[0..n_acoustic]` with optional `seen_bits` bitmask repetition penalty, exact Top-K,
+    /// and nucleus Top-P, writing the sampled token index directly into `out_id[0]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if `n_acoustic` is outside `1..=4096` or `top_k` is
+    /// outside `1..=64` when stochastic (`inv_temperature > 0.0`).
+    pub fn sample_codec0<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        logits: B::View<'_>,
+        seen_bits: B::View<'_>,
+        out_id: B::View<'_>,
+        params: InferSampleCodec0Params,
+    ) -> Result<()> {
+        if params.n_acoustic == 0 || params.n_acoustic > 4096 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "SharedInferOps::sample_codec0",
+                reason: format!("n_acoustic={} must be in 1..=4096", params.n_acoustic),
+            });
+        }
+        if params.inv_temperature > 0.0 && (params.top_k == 0 || params.top_k > 64) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "SharedInferOps::sample_codec0",
+                reason: format!("top_k={} must be in 1..=64", params.top_k),
+            });
+        }
+        enc.set_kernel(&self.sample_codec0)?;
+        enc.set_buffer(0, logits)?;
+        enc.set_buffer(1, seen_bits)?;
+        enc.set_buffer(2, out_id)?;
+        enc.set_bytes(3, &params)?;
         enc.dispatch_threadgroups((1, 1, 1), (256, 1, 1))
     }
 }

@@ -110,7 +110,7 @@ pub use cuda::{
 };
 pub use delta_attn::{
     KDA_MAX_HEAD_DIM, KdaCommitParams, KdaConvParams, KdaGatedNormParams, KdaRecurrentParams,
-    SharedDeltaAttnOps,
+    KdaSplitQkvfgParams, SharedDeltaAttnOps,
 };
 pub use devpos::{
     DecodeStepGraph, DecodeStepGraphStats, DevicePosTable, PendingDecodeStep, decode_graph_key,
@@ -132,8 +132,8 @@ pub use gemma4_bwd::{
 pub use infer::{
     ActivationDType, InferArgmaxParams, InferCausalAttnParams, InferEmbedParams,
     InferLoraDownParams, InferLoraUpAddParams, InferNormParams, InferPagedAttnParams,
-    InferQkRopeParams, InferQuantParams, InferSampleTopKParams, InferSparseBiasEntry,
-    InferSparseBiasParams, InferSwiGluParams, SharedInferOps,
+    InferQkRopeParams, InferQuantParams, InferSampleCodec0Params, InferSampleTopKParams,
+    InferSparseBiasEntry, InferSparseBiasParams, InferSwiGluParams, SharedInferOps,
 };
 pub use kv_rot::{
     KvHadamardParams, KvRotDequant4bParams, KvRotQuant4bParams, SharedKvRotOps, fwht_f32_inplace,

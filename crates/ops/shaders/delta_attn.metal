@@ -47,6 +47,13 @@ struct KdaCommitParams {
     uint pad0;
 };
 
+struct KdaSplitQkvfgParams {
+    uint num_tokens;
+    uint width;
+    uint pad0;
+    uint pad1;
+};
+
 // ============================================================================
 // 1. Fused Causal/Bidir Depthwise Conv1d + SiLU + Q/K L2-Norm
 //    Grid: (n_heads, num_tokens, 3), TG: (32, 1, 1)  (stream 0=Q, 1=K, 2=V)
@@ -415,5 +422,33 @@ kernel void kda_commit_snapshot_f32(
     }
     if (gid < p.hist_elems) {
         HistDst[gid] = HistSnaps[ulong(p.commit_index) * p.hist_elems + gid];
+    }
+}
+
+// ============================================================================
+// 5. Fused 5-Way KDA QKVFG Split: [T, 5 * W] -> QKV[3, T, W], F[T, W], G[T, W]
+//    Grid: (ceil(W / 64), T, 5), TG: (64, 1, 1)
+// ============================================================================
+kernel void kda_split_qkvfg_bf16(
+    const device bf16_t* Src [[buffer(0)]],
+    device bf16_t* QkvOut [[buffer(1)]],
+    device bf16_t* FOut [[buffer(2)]],
+    device bf16_t* GOut [[buffer(3)]],
+    constant KdaSplitQkvfgParams& p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]]
+) {
+    uint w = tgid.x * 64u + lid;
+    uint t = tgid.y;
+    uint s = tgid.z;
+    if (w >= p.width || t >= p.num_tokens || s >= 5u) return;
+
+    bf16_t val = Src[(ulong(t) * 5u + s) * p.width + w];
+    if (s < 3u) {
+        QkvOut[(ulong(s) * p.num_tokens + t) * p.width + w] = val;
+    } else if (s == 3u) {
+        FOut[ulong(t) * p.width + w] = val;
+    } else {
+        GOut[ulong(t) * p.width + w] = val;
     }
 }

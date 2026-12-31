@@ -945,20 +945,22 @@ async fn handle_ws_session(mut socket: WebSocket, state: Llada3LiveRouterState) 
                         }
                     }
                 }
-                WorkerCmd::AudioChunk(pcm) => match session.step_audio_chunk_400ms(&pcm) {
-                    Ok(events) => {
-                        for ev in events {
-                            if ev_tx.blocking_send(map_event(ev)).is_err() {
-                                return;
-                            }
+                WorkerCmd::AudioChunk(pcm) => {
+                    let mut closed = false;
+                    let res = session.step_audio_chunk_400ms_stream(&pcm, |ev| {
+                        if !closed && ev_tx.blocking_send(map_event(ev)).is_err() {
+                            closed = true;
                         }
+                    });
+                    if closed {
+                        return;
                     }
-                    Err(e) => {
+                    if let Err(e) = res {
                         let _ = ev_tx.blocking_send(ServerWsMessage::Error {
                             message: e.to_string(),
                         });
                     }
-                },
+                }
                 WorkerCmd::BargeIn => {
                     let old_ep = session.utterance_epoch();
                     match session.trigger_barge_in() {

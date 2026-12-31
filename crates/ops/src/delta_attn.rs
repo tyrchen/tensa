@@ -89,6 +89,21 @@ pub struct KdaCommitParams {
 }
 const _: () = assert!(size_of::<KdaCommitParams>() == 16);
 
+/// Uniform parameters for `kda_split_qkvfg_bf16`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KdaSplitQkvfgParams {
+    /// Number of tokens `T`.
+    pub num_tokens: u32,
+    /// Per-stream channel width `W = n_heads * head_dim`.
+    pub width: u32,
+    /// Alignment padding (`0`).
+    pub pad0: u32,
+    /// Alignment padding (`0`).
+    pub pad1: u32,
+}
+const _: () = assert!(size_of::<KdaSplitQkvfgParams>() == 16);
+
 fn check_len(kernel: &'static str, name: &'static str, actual: usize, min: usize) -> Result<()> {
     if actual < min {
         return Err(BackendError::InvalidArgs {
@@ -118,6 +133,7 @@ pub struct SharedDeltaAttnOps<B: Backend> {
     recurrent_step_f32: B::Kernel,
     gated_rmsnorm_bf16: B::Kernel,
     commit_snapshot_f32: B::Kernel,
+    split_qkvfg_bf16: B::Kernel,
 }
 
 impl<B: Backend> fmt::Debug for SharedDeltaAttnOps<B> {
@@ -138,6 +154,7 @@ impl<B: Backend> SharedDeltaAttnOps<B> {
             recurrent_step_f32: lib.kernel("kda_recurrent_step_f32")?,
             gated_rmsnorm_bf16: lib.kernel("kda_gated_rmsnorm_bf16")?,
             commit_snapshot_f32: lib.kernel("kda_commit_snapshot_f32")?,
+            split_qkvfg_bf16: lib.kernel("kda_split_qkvfg_bf16")?,
         })
     }
 
@@ -447,5 +464,68 @@ impl<B: Backend> SharedDeltaAttnOps<B> {
         enc.set_buffer(3, hist_dst_bf16)?;
         enc.set_bytes(4, &p)?;
         enc.dispatch_threadgroups((n.div_ceil(256), 1, 1), (256, 1, 1))
+    }
+
+    /// Splits fused KDA projection output `Src[T, 5 * W]` into `QkvOut[3, T, W]`, `FOut[T, W]`,
+    /// and `GOut[T, W]` in one GPU dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid dimensions or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_qkvfg_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        src: B::View<'_>,
+        qkv_out: B::View<'_>,
+        f_out: B::View<'_>,
+        g_out: B::View<'_>,
+        num_tokens: usize,
+        width: usize,
+    ) -> Result<()> {
+        const K: &str = "SharedDeltaAttnOps::split_qkvfg_bf16";
+        if num_tokens == 0 || width == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "num_tokens and width must be non-zero".to_owned(),
+            });
+        }
+        check_len(
+            K,
+            "src",
+            src.len_bytes(),
+            checked_bytes(K, &[num_tokens, 5, width], 2)?,
+        )?;
+        check_len(
+            K,
+            "qkv_out",
+            qkv_out.len_bytes(),
+            checked_bytes(K, &[3, num_tokens, width], 2)?,
+        )?;
+        check_len(
+            K,
+            "f_out",
+            f_out.len_bytes(),
+            checked_bytes(K, &[num_tokens, width], 2)?,
+        )?;
+        check_len(
+            K,
+            "g_out",
+            g_out.len_bytes(),
+            checked_bytes(K, &[num_tokens, width], 2)?,
+        )?;
+        let p = KdaSplitQkvfgParams {
+            num_tokens: num_tokens as u32,
+            width: width as u32,
+            pad0: 0,
+            pad1: 0,
+        };
+        enc.set_kernel(&self.split_qkvfg_bf16)?;
+        enc.set_buffer(0, src)?;
+        enc.set_buffer(1, qkv_out)?;
+        enc.set_buffer(2, f_out)?;
+        enc.set_buffer(3, g_out)?;
+        enc.set_bytes(4, &p)?;
+        enc.dispatch_threadgroups((width.div_ceil(64), num_tokens, 5), (64, 1, 1))
     }
 }

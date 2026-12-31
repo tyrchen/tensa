@@ -250,11 +250,12 @@ fn main() {
         .iter()
         .enumerate()
     {
-        let events = session.step_audio_chunk_400ms(chunk).expect("step chunk");
+        let t_chunk_start = Instant::now();
+        let mut first_audio_ms: Option<f64> = None;
         let mut chunk_text = String::new();
-        let mut chunk_state = format!("{:?}", session.state());
-        for ev in events {
-            match ev {
+        let mut chunk_state = String::new();
+        session
+            .step_audio_chunk_400ms_stream(chunk, |ev| match ev {
                 DuplexTurnEvent::StateChanged { from, to } => {
                     chunk_state = format!("{from:?}->{to:?}");
                 }
@@ -263,6 +264,9 @@ fn main() {
                     full_text.push_str(&spoken_text);
                 }
                 DuplexTurnEvent::AudioFrame { pcm_24k, .. } => {
+                    if first_audio_ms.is_none() {
+                        first_audio_ms = Some(t_chunk_start.elapsed().as_secs_f64() * 1000.0);
+                    }
                     all_out_pcm.extend_from_slice(&pcm_24k);
                 }
                 DuplexTurnEvent::DelegationCall { payload } => {
@@ -284,10 +288,17 @@ fn main() {
                     if t.frames_emitted > 0 {
                         speaking_chunks += 1;
                     }
+                    let ttfa_str = first_audio_ms
+                        .map_or_else(|| "    - ".to_owned(), |ms| format!("{ms:5.1}ms"));
                     println!(
-                        "  [chunk {ci:02}] state={chunk_state:<20} frames={} | AuT={:5.2}ms \
-                         Thinker={:6.2}ms Talker={:5.2}ms C2W={:5.2}ms | Total={:6.2}ms \
+                        "  [chunk {ci:02}] state={:<20} frames={} | AuT={:5.2}ms Thinker={:6.2}ms \
+                         Talker={:5.2}ms C2W={:5.2}ms | TTFA={ttfa_str} Total={:6.2}ms \
                          (RTF={:.3}) | text={:?}",
+                        if chunk_state.is_empty() {
+                            "-".to_owned()
+                        } else {
+                            chunk_state.clone()
+                        },
                         t.frames_emitted,
                         t.aut_ms,
                         t.thinker_ms,
@@ -299,8 +310,8 @@ fn main() {
                     );
                 }
                 _ => {}
-            }
-        }
+            })
+            .expect("step chunk");
     }
 
     println!("\n=== SUMMARY ({active_chunks} chunks, {speaking_chunks} speaking) ===");

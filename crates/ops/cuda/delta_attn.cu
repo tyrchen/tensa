@@ -37,6 +37,13 @@ struct KdaCommitParams {
     uint pad0;
 };
 
+struct KdaSplitQkvfgParams {
+    uint num_tokens;
+    uint width;
+    uint pad0;
+    uint pad1;
+};
+
 TENSA_KERNEL kda_conv_qkv_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* RawQkv,
@@ -380,5 +387,29 @@ TENSA_KERNEL kda_commit_snapshot_f32(
     }
     if (idx < p.hist_elems) {
         HistDst[idx] = HistSnaps[static_cast<ulong>(p.commit_index) * p.hist_elems + idx];
+    }
+}
+
+TENSA_KERNEL kda_split_qkvfg_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* Src,
+    bf16_t* QkvOut,
+    bf16_t* FOut,
+    bf16_t* GOut,
+    KdaSplitQkvfgParams p
+) {
+    uint3 tgid = threadgroup_position_in_grid();
+    uint w = tgid.x * 64u + threadIdx.x;
+    uint t = tgid.y;
+    uint s = tgid.z;
+    if (w >= p.width || t >= p.num_tokens || s >= 5u) return;
+
+    bf16_t val = Src[(static_cast<ulong>(t) * 5u + s) * p.width + w];
+    if (s < 3u) {
+        QkvOut[(static_cast<ulong>(s) * p.num_tokens + t) * p.width + w] = val;
+    } else if (s == 3u) {
+        FOut[static_cast<ulong>(t) * p.width + w] = val;
+    } else {
+        GOut[static_cast<ulong>(t) * p.width + w] = val;
     }
 }

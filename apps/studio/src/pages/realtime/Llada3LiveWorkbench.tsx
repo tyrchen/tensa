@@ -139,7 +139,8 @@ export function Llada3LiveWorkbench({ model, onModelActivity }: Llada3LiveWorkbe
   const captureCtxRef = useRef<AudioContext | null>(null);
   const playbackCtxRef = useRef<AudioContext | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const procRef = useRef<ScriptProcessorNode | null>(null);
+  const procRef = useRef<AudioNode | null>(null);
+  const workletUrlRef = useRef<string | null>(null);
   const pcmQueueRef = useRef<Float32Array>(new Float32Array(0));
   const nextPlayTimeRef = useRef<number>(0);
   const activeEpochRef = useRef<number>(1);
@@ -183,6 +184,10 @@ export function Llada3LiveWorkbench({ model, onModelActivity }: Llada3LiveWorkbe
     if (procRef.current) {
       procRef.current.disconnect();
       procRef.current = null;
+    }
+    if (workletUrlRef.current) {
+      URL.revokeObjectURL(workletUrlRef.current);
+      workletUrlRef.current = null;
     }
     if (streamRef.current) {
       for (const track of streamRef.current.getTracks()) {
@@ -374,10 +379,7 @@ export function Llada3LiveWorkbench({ model, onModelActivity }: Llada3LiveWorkbe
       };
 
       const source = capCtx.createMediaStreamSource(stream);
-      const proc = capCtx.createScriptProcessor(4096, 1, 1);
-      procRef.current = proc;
-      proc.onaudioprocess = (ev) => {
-        const input = ev.inputBuffer.getChannelData(0);
+      const handleCapturedPcm = (input: Float32Array) => {
         let sumSq = 0;
         for (let i = 0; i < input.length; i += 1) {
           sumSq += input[i] * input[i];
@@ -404,8 +406,61 @@ export function Llada3LiveWorkbench({ model, onModelActivity }: Llada3LiveWorkbe
         }
         pcmQueueRef.current = merged.slice(offset);
       };
-      source.connect(proc);
-      proc.connect(capCtx.destination);
+
+      let attachedWorklet = false;
+      if (typeof AudioWorkletNode !== "undefined" && capCtx.audioWorklet) {
+        try {
+          const processorCode = `
+            class Llada3PcmCaptureProcessor extends AudioWorkletProcessor {
+              process(inputs) {
+                const input = inputs[0];
+                if (input && input[0] && input[0].length > 0) {
+                  const copy = new Float32Array(input[0]);
+                  this.port.postMessage(copy, [copy.buffer]);
+                }
+                return true;
+              }
+            }
+            registerProcessor("llada3-pcm-capture", Llada3PcmCaptureProcessor);
+          `;
+          const blob = new Blob([processorCode], { type: "application/javascript" });
+          const blobUrl = URL.createObjectURL(blob);
+          workletUrlRef.current = blobUrl;
+          await capCtx.audioWorklet.addModule(blobUrl);
+          const workletNode = new AudioWorkletNode(capCtx, "llada3-pcm-capture", {
+            numberOfInputs: 1,
+            numberOfOutputs: 1,
+            channelCount: 1,
+          });
+          workletNode.port.onmessage = (ev: MessageEvent<Float32Array>) => {
+            if (ev.data instanceof Float32Array) {
+              handleCapturedPcm(ev.data);
+            }
+          };
+          const silentGain = capCtx.createGain();
+          silentGain.gain.value = 0;
+          source.connect(workletNode);
+          workletNode.connect(silentGain);
+          silentGain.connect(capCtx.destination);
+          procRef.current = workletNode;
+          attachedWorklet = true;
+        } catch {
+          if (workletUrlRef.current) {
+            URL.revokeObjectURL(workletUrlRef.current);
+            workletUrlRef.current = null;
+          }
+        }
+      }
+
+      if (!attachedWorklet) {
+        const proc = capCtx.createScriptProcessor(4096, 1, 1);
+        procRef.current = proc;
+        proc.onaudioprocess = (ev) => {
+          handleCapturedPcm(ev.inputBuffer.getChannelData(0));
+        };
+        source.connect(proc);
+        proc.connect(capCtx.destination);
+      }
     } catch (err) {
       appendEvent("error", "Mic / Connection Failed", String(err));
       stopCall();

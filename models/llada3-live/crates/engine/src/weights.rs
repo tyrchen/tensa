@@ -18,8 +18,8 @@ use crate::{
 /// KDA layer GPU weights.
 #[derive(Debug)]
 pub struct KdaLayerWeights<B: Backend> {
-    /// Fused `[q_proj; k_proj; v_proj]` stacked `[3 * width, hidden]`.
-    pub qkv_proj: SharedLinearWeight<B>,
+    /// Fused `[q_proj; k_proj; v_proj; f_proj; g_proj]` stacked `[5 * width, hidden]`.
+    pub qkvfg_proj: SharedLinearWeight<B>,
     /// Stacked causal depthwise conv1d weights `[3, width, kernel_size]` FP32.
     pub conv_w_f32: B::Buffer,
     /// Stacked right preview depthwise conv1d weights `[3, width, kernel_size - 1]` FP32.
@@ -28,12 +28,8 @@ pub struct KdaLayerWeights<B: Backend> {
     pub a_log_f32: B::Buffer,
     /// Per-channel decay bias `dt_bias[H * D]` FP32.
     pub dt_bias_f32: B::Buffer,
-    /// Channel-wise decay projection `f_proj[width, hidden]`.
-    pub f_proj: SharedLinearWeight<B>,
     /// Scalar beta projection `b_proj[H, hidden]` BF16.
     pub b_proj: B::Buffer,
-    /// Output gate projection `g_proj[width, hidden]`.
-    pub g_proj: SharedLinearWeight<B>,
     /// Gated RMSNorm weight `o_norm[D]` BF16.
     pub o_norm_w: B::Buffer,
     /// Output projection `o_proj[hidden, width]`.
@@ -199,14 +195,12 @@ impl<B: Backend> ThinkerWeights<B> {
             total += l.input_norm.len_bytes() + l.post_norm.len_bytes();
             total += match &l.attn {
                 ThinkerAttnWeights::Kda(k) => {
-                    k.qkv_proj.memory_bytes()
+                    k.qkvfg_proj.memory_bytes()
                         + k.conv_w_f32.len_bytes()
                         + k.conv_right_w_f32.len_bytes()
                         + k.a_log_f32.len_bytes()
                         + k.dt_bias_f32.len_bytes()
-                        + k.f_proj.memory_bytes()
                         + k.b_proj.len_bytes()
-                        + k.g_proj.memory_bytes()
                         + k.o_norm_w.len_bytes()
                         + k.o_proj.memory_bytes()
                 }
@@ -392,9 +386,9 @@ impl<B: Backend> ThinkerWeights<B> {
             } else {
                 let ap = format!("{lp}.attention");
                 let width = cfg.num_attention_heads * cfg.head_dim;
-                let mut qkv = Vec::with_capacity(3 * width * cfg.hidden_size * 2);
-                for n in ["q", "k", "v"] {
-                    qkv.extend_from_slice(&read_bf16(&st, &format!("{ap}.{n}_proj.weight"))?);
+                let mut qkvfg = Vec::with_capacity(5 * width * cfg.hidden_size * 2);
+                for n in ["q", "k", "v", "f", "g"] {
+                    qkvfg.extend_from_slice(&read_bf16(&st, &format!("{ap}.{n}_proj.weight"))?);
                 }
                 let mut conv_w = Vec::with_capacity(3 * width * cfg.short_conv_kernel_size * 4);
                 let mut conv_rw =
@@ -410,10 +404,10 @@ impl<B: Backend> ThinkerWeights<B> {
                     )?);
                 }
                 ThinkerAttnWeights::Kda(KdaLayerWeights {
-                    qkv_proj: SharedLinearWeight::from_bf16_bytes(
+                    qkvfg_proj: SharedLinearWeight::from_bf16_bytes(
                         dev,
-                        &qkv,
-                        3 * width,
+                        &qkvfg,
+                        5 * width,
                         cfg.hidden_size,
                         dense_q,
                         true,
@@ -426,26 +420,10 @@ impl<B: Backend> ThinkerWeights<B> {
                         &st,
                         &format!("{ap}.dt_bias"),
                     )?)?,
-                    f_proj: SharedLinearWeight::from_bf16_bytes(
-                        dev,
-                        &read_bf16(&st, &format!("{ap}.f_proj.weight"))?,
-                        width,
-                        cfg.hidden_size,
-                        dense_q,
-                        true,
-                    )?,
                     b_proj: dev.device_buffer_from_slice(&read_bf16(
                         &st,
                         &format!("{ap}.b_proj.weight"),
                     )?)?,
-                    g_proj: SharedLinearWeight::from_bf16_bytes(
-                        dev,
-                        &read_bf16(&st, &format!("{ap}.g_proj.weight"))?,
-                        width,
-                        cfg.hidden_size,
-                        dense_q,
-                        true,
-                    )?,
                     o_norm_w: dev.device_buffer_from_slice(&read_bf16(
                         &st,
                         &format!("{ap}.o_norm.weight"),
@@ -630,10 +608,10 @@ impl<B: Backend> ThinkerWeights<B> {
             } else {
                 let w = cfg.num_attention_heads * cfg.head_dim;
                 ThinkerAttnWeights::Kda(KdaLayerWeights {
-                    qkv_proj: SharedLinearWeight::from_bf16_bytes(
+                    qkvfg_proj: SharedLinearWeight::from_bf16_bytes(
                         dev,
-                        &rng.bf16(3 * w * d, 0.02),
-                        3 * w,
+                        &rng.bf16(5 * w * d, 0.02),
+                        5 * w,
                         d,
                         dense_q,
                         true,
@@ -647,24 +625,8 @@ impl<B: Backend> ThinkerWeights<B> {
                     a_log_f32: dev
                         .device_buffer_from_slice(&rng.f32(cfg.num_attention_heads, 0.2))?,
                     dt_bias_f32: dev.device_buffer_from_slice(&rng.f32(w, 0.1))?,
-                    f_proj: SharedLinearWeight::from_bf16_bytes(
-                        dev,
-                        &rng.bf16(w * d, 0.02),
-                        w,
-                        d,
-                        dense_q,
-                        true,
-                    )?,
                     b_proj: dev
                         .device_buffer_from_slice(&rng.bf16(cfg.num_attention_heads * d, 0.02))?,
-                    g_proj: SharedLinearWeight::from_bf16_bytes(
-                        dev,
-                        &rng.bf16(w * d, 0.02),
-                        w,
-                        d,
-                        dense_q,
-                        true,
-                    )?,
                     o_norm_w: dev.device_buffer_from_slice(&ones_bf16(cfg.head_dim))?,
                     o_proj: SharedLinearWeight::from_bf16_bytes(
                         dev,

@@ -19,11 +19,12 @@ use common::{
     f32_to_bf16_bytes, max_abs_diff, read_bf16, read_f32, try_new_ctx,
 };
 use half::bf16;
-use tensa_core::{Backend, CommandList, DeviceBuffer};
+use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
 use tensa_ops::{
-    ActivationDType, AudioInferCausalTransConv1dParams, AudioInferSnakeBetaParams, KdaConvParams,
-    KdaRecurrentParams, MlaRopeLayout, SharedAudioInferOps, SharedDeltaAttnOps, SharedMlaOps,
-    SharedRopeShiftOps,
+    ActivationDType, AudioInferCausalTransConv1dParams, AudioInferSnakeBetaParams,
+    InferSampleCodec0Params, KdaConvParams, KdaRecurrentParams, MlaRopeLayout, SharedAudioInferOps,
+    SharedDeltaAttnOps, SharedInferOps, SharedMlaOps, SharedRopeShiftOps, SharedSwiGluMoeOps,
+    SwiGluMoeParams, SwiGluMoeQ4Bank,
 };
 
 fn round_bf16(xs: &[f32]) -> Vec<f32> {
@@ -877,4 +878,232 @@ fn audio_infer_snake_beta_and_streaming_causal_transconv1d_parity() {
 
     let diff = max_abs_diff(&y_batch, &y_stream);
     assert!(diff < 1e-5, "streaming transconv1d vs batch diff={diff}");
+}
+
+#[test]
+fn grouped_moe_q4_kda_split_qkvfg_and_codec0_sampler_parity() {
+    let Some(ctx) = try_new_ctx() else { return };
+    let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("SharedOpsLibrary");
+    let moe = SharedSwiGluMoeOps::<TestBackend>::from_library(ctx.as_ref(), lib.library())
+        .expect("SharedSwiGluMoeOps");
+    let kda =
+        SharedDeltaAttnOps::<TestBackend>::from_library(lib.library()).expect("SharedDeltaAttnOps");
+    let infer = SharedInferOps::<TestBackend>::from_library(lib.library(), ActivationDType::Bf16)
+        .expect("SharedInferOps");
+
+    // 1) Expert-grouped Q4 SwiGLU MoE vs ungrouped forward_q4
+    let mut rng = Rng::new(5005);
+    let t = 16usize;
+    let d = 128usize;
+    let inter = 64usize;
+    let e = 12usize;
+    let top_k = 4usize;
+    let gs = 64usize;
+
+    let x = round_bf16(&rng.vec(t * d, 0.5));
+    let shared_out = round_bf16(&rng.vec(t * d, 0.3));
+    let mut topk_idx = Vec::with_capacity(t * top_k);
+    let mut topk_w = Vec::with_capacity(t * top_k);
+    for ti in 0..t {
+        for ki in 0..top_k {
+            // Deliberately create heavy expert sharing across tokens
+            topk_idx.push(((ti * 3 + ki * 2) % e) as u32);
+            topk_w.push(1.0 / (top_k as f32));
+        }
+    }
+    let make_q4_bank = |rows: usize, cols: usize, rng: &mut Rng| -> SwiGluMoeQ4Bank<TestBackend> {
+        let raw = rng.vec(e * rows * (cols / 8), 1.0);
+        let w_q_words: Vec<u32> = raw
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let b = ((v + 1.0) * 1e6) as u32;
+                b.wrapping_mul(0x9E37_79B9).wrapping_add(i as u32)
+            })
+            .collect();
+        let w_q_bytes: Vec<u8> = w_q_words.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let scales = round_bf16(&rng.vec(e * rows * (cols / gs), 0.05));
+        let biases = round_bf16(&rng.vec(e * rows * (cols / gs), 0.05));
+        SwiGluMoeQ4Bank {
+            w_q: ctx.buffer_from_slice(&w_q_bytes).unwrap(),
+            scales: ctx.buffer_from_slice(&f32_to_bf16_bytes(&scales)).unwrap(),
+            biases: ctx.buffer_from_slice(&f32_to_bf16_bytes(&biases)).unwrap(),
+            group_size: gs as u32,
+        }
+    };
+    let w_gate = make_q4_bank(inter, d, &mut rng);
+    let w_up = make_q4_bank(inter, d, &mut rng);
+    let w_down = make_q4_bank(d, inter, &mut rng);
+
+    let x_b = ctx.buffer_from_slice(&f32_to_bf16_bytes(&x)).unwrap();
+    let shared_b = ctx
+        .buffer_from_slice(&f32_to_bf16_bytes(&shared_out))
+        .unwrap();
+    let idx_bytes: Vec<u8> = topk_idx.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let idx_b = ctx.buffer_from_slice(&idx_bytes).unwrap();
+    let w_b = ctx.buffer_from_slice(&f32_bytes(&topk_w)).unwrap();
+
+    let act_b = alloc_sentinel_bf16(&*ctx, t * top_k * inter, 0.0);
+    let out_ref_b = alloc_sentinel_bf16(&*ctx, t * d, 0.0);
+    let out_grp_b = alloc_sentinel_bf16(&*ctx, t * d, 0.0);
+    let exp_cnt_b = ctx.alloc_zeroed_buffer(e * 4, Placement::Device).unwrap();
+    let exp_slots_b = ctx
+        .alloc_zeroed_buffer(e * t * 4, Placement::Device)
+        .unwrap();
+    let down_slots_b = alloc_sentinel_bf16(&*ctx, t * top_k * d, 0.0);
+
+    let moe_p = SwiGluMoeParams {
+        num_tokens: t as u32,
+        hidden_dim: d as u32,
+        inter_dim: inter as u32,
+        num_experts: e as u32,
+        top_k: top_k as u32,
+        group_size: gs as u32,
+        add_shared: 1,
+        pad0: 0,
+    };
+    let mut batch = ctx.begin_batch().unwrap();
+    moe.forward_q4(
+        &mut batch,
+        x_b.view(),
+        idx_b.view(),
+        w_b.view(),
+        &w_gate,
+        &w_up,
+        &w_down,
+        act_b.view(),
+        Some(shared_b.view()),
+        out_ref_b.view(),
+        moe_p,
+    )
+    .unwrap();
+    batch.barrier().unwrap();
+    moe.forward_q4_grouped(
+        &mut batch,
+        x_b.view(),
+        idx_b.view(),
+        w_b.view(),
+        &w_gate,
+        &w_up,
+        &w_down,
+        act_b.view(),
+        exp_cnt_b.view(),
+        exp_slots_b.view(),
+        down_slots_b.view(),
+        Some(shared_b.view()),
+        out_grp_b.view(),
+        moe_p,
+    )
+    .unwrap();
+    batch.commit_and_wait().unwrap();
+
+    let ref_v = read_bf16::<TestBackend>(&out_ref_b);
+    let grp_v = read_bf16::<TestBackend>(&out_grp_b);
+    let moe_diff = max_abs_diff(&ref_v, &grp_v);
+    assert!(
+        moe_diff < 5e-2,
+        "grouped Q4 MoE vs ungrouped diff={moe_diff}"
+    );
+
+    // 2) kda_split_qkvfg_bf16 exact layout parity
+    let kt = 5usize;
+    let kw = 96usize;
+    let src = round_bf16(&rng.vec(kt * 5 * kw, 1.0));
+    let src_b = ctx.buffer_from_slice(&f32_to_bf16_bytes(&src)).unwrap();
+    let qkv_b = alloc_sentinel_bf16(&*ctx, 3 * kt * kw, 0.0);
+    let f_b = alloc_sentinel_bf16(&*ctx, kt * kw, 0.0);
+    let g_b = alloc_sentinel_bf16(&*ctx, kt * kw, 0.0);
+
+    let mut batch = ctx.begin_batch().unwrap();
+    kda.split_qkvfg_bf16(
+        &mut batch,
+        src_b.view(),
+        qkv_b.view(),
+        f_b.view(),
+        g_b.view(),
+        kt,
+        kw,
+    )
+    .unwrap();
+    batch.commit_and_wait().unwrap();
+
+    let qkv_gpu = read_bf16::<TestBackend>(&qkv_b);
+    let f_gpu = read_bf16::<TestBackend>(&f_b);
+    let g_gpu = read_bf16::<TestBackend>(&g_b);
+    for ti in 0..kt {
+        for wi in 0..kw {
+            for s in 0..3 {
+                assert_eq!(
+                    qkv_gpu[(s * kt + ti) * kw + wi],
+                    src[(ti * 5 + s) * kw + wi]
+                );
+            }
+            assert_eq!(f_gpu[ti * kw + wi], src[(ti * 5 + 3) * kw + wi]);
+            assert_eq!(g_gpu[ti * kw + wi], src[(ti * 5 + 4) * kw + wi]);
+        }
+    }
+
+    // 3) infer_sample_codec0_bf16: acoustic mask + repetition penalty + greedy/stochastic
+    let vocab = 3072usize;
+    let n_acoustic = 2048usize;
+    let mut logits = vec![-5.0f32; vocab];
+    logits[42] = 6.0; // seen token -> penalized to 6.0 / 2.0 = 3.0
+    logits[777] = 4.0; // unseen acoustic winner
+    logits[2500] = 99.0; // non-acoustic token -> must be masked out!
+    let logits_b = ctx
+        .buffer_from_slice(&f32_to_bf16_bytes(&round_bf16(&logits)))
+        .unwrap();
+    let mut seen_bits = vec![0u32; 64];
+    seen_bits[42 >> 5] |= 1u32 << (42 & 31);
+    let seen_bytes: Vec<u8> = seen_bits.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let seen_b = ctx.buffer_from_slice(&seen_bytes).unwrap();
+    let out_id_b = ctx.alloc_zeroed_buffer(4, Placement::Host).unwrap();
+
+    let mut batch = ctx.begin_batch().unwrap();
+    infer
+        .sample_codec0(
+            &mut batch,
+            logits_b.view(),
+            seen_b.view(),
+            out_id_b.view(),
+            InferSampleCodec0Params {
+                n_acoustic: n_acoustic as u32,
+                top_k: 50,
+                inv_temperature: 0.0,
+                top_p: 0.9,
+                repetition_penalty: 2.0,
+                seed_lo: 1,
+                seed_hi: 2,
+                has_seen_mask: 1,
+            },
+        )
+        .unwrap();
+    batch.commit_and_wait().unwrap();
+    let mut raw = [0u8; 4];
+    ctx.read_device_bytes_at(&out_id_b, 0, &mut raw).unwrap();
+    assert_eq!(u32::from_le_bytes(raw), 777);
+
+    // Stochastic Top-K + Top-P with very low top_p collapses to top-1 acoustic (777)
+    let mut batch = ctx.begin_batch().unwrap();
+    infer
+        .sample_codec0(
+            &mut batch,
+            logits_b.view(),
+            seen_b.view(),
+            out_id_b.view(),
+            InferSampleCodec0Params {
+                n_acoustic: n_acoustic as u32,
+                top_k: 16,
+                inv_temperature: 1.0,
+                top_p: 0.05,
+                repetition_penalty: 2.0,
+                seed_lo: 12345,
+                seed_hi: 67890,
+                has_seen_mask: 1,
+            },
+        )
+        .unwrap();
+    batch.commit_and_wait().unwrap();
+    ctx.read_device_bytes_at(&out_id_b, 0, &mut raw).unwrap();
+    assert_eq!(u32::from_le_bytes(raw), 777);
 }
