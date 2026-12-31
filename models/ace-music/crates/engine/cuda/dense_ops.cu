@@ -1028,6 +1028,7 @@ TENSA_KERNEL_BOUNDS(128, 4) qmv_int4_g32_bf16(
 /// Compile-time-M multi-row (`2 <= M <= 8`) Group-32 symmetric INT8 QMV (2 rows/warp = 8 rows/block).
 template <uint M_STATIC>
 __device__ __forceinline__ void qmv_multi_int8_impl(
+    uint tgid,
     const bf16_t* x,
     const signed char* w,
     const bf16_t* scales,
@@ -1037,7 +1038,6 @@ __device__ __forceinline__ void qmv_multi_int8_impl(
     uint n_dim,
     uint has_bias
 ) {
-    const uint tgid = threadgroup_position_in_grid().x;
     const uint sgitg = simdgroup_index_in_threadgroup();
     const uint lane = thread_index_in_simdgroup();
     const uint row0 = (tgid * 4u + sgitg) * 2u;
@@ -1098,6 +1098,7 @@ __device__ __forceinline__ void qmv_multi_int8_impl(
 /// Compile-time-M multi-row (`2 <= M <= 8`) Group-32 affine INT4 QMV (2 rows/warp = 8 rows/block).
 template <uint M_STATIC>
 __device__ __forceinline__ void qmv_multi_int4_impl(
+    uint tgid,
     const bf16_t* x,
     const uint* packed,
     const bf16_t* scales,
@@ -1108,7 +1109,6 @@ __device__ __forceinline__ void qmv_multi_int4_impl(
     uint n_dim,
     uint has_bias
 ) {
-    const uint tgid = threadgroup_position_in_grid().x;
     const uint sgitg = simdgroup_index_in_threadgroup();
     const uint lane = thread_index_in_simdgroup();
     const uint row0 = (tgid * 4u + sgitg) * 2u;
@@ -1176,13 +1176,13 @@ __device__ __forceinline__ void qmv_multi_int4_impl(
 TENSA_KERNEL_BOUNDS(128, 4) qmv_m##M##_int8_g32_bf16( \
     TENSA_GRID_PARAM, const bf16_t* x, const signed char* w, const bf16_t* scales, \
     const bf16_t* bias, bf16_t* y, uint k_dim, uint n_dim, uint has_bias \
-) { qmv_multi_int8_impl<M>(x, w, scales, bias, y, k_dim, n_dim, has_bias); }
+) { qmv_multi_int8_impl<M>(threadgroup_position_in_grid().x, x, w, scales, bias, y, k_dim, n_dim, has_bias); }
 
 #define DEFINE_QMV_MULTI_INT4(M) \
 TENSA_KERNEL_BOUNDS(128, 4) qmv_m##M##_int4_g32_bf16( \
     TENSA_GRID_PARAM, const bf16_t* x, const uint* packed, const bf16_t* scales, \
     const bf16_t* q_biases, const bf16_t* bias, bf16_t* y, uint k_dim, uint n_dim, uint has_bias \
-) { qmv_multi_int4_impl<M>(x, packed, scales, q_biases, bias, y, k_dim, n_dim, has_bias); }
+) { qmv_multi_int4_impl<M>(threadgroup_position_in_grid().x, x, packed, scales, q_biases, bias, y, k_dim, n_dim, has_bias); }
 
 DEFINE_QMV_MULTI_INT8(2)
 DEFINE_QMV_MULTI_INT8(3)

@@ -127,6 +127,40 @@ jobs:
         with:
           key: build-linux-cuda
           cache-on-failure: true
+      - uses: actions/cache@v4
+        id: nvrtc-cache
+        with:
+          path: ~/.cache/tensa/nvrtc-12.9.86
+          key: nvrtc-cu12-12.9.86-x86_64
+      - name: Provision zero-GPU NVRTC runtime compiler (CUDA 12.9.86)
+        run: |
+          NVRTC_DIR="$HOME/.cache/tensa/nvrtc-12.9.86"
+          NVRTC_LIB="$NVRTC_DIR/nvidia/cuda_nvrtc/lib"
+          if [ ! -f "$NVRTC_LIB/libnvrtc.so.12" ]; then
+            mkdir -p "$NVRTC_DIR"
+            python3 - <<'PY'
+          import io, json, os, urllib.request, zipfile
+          dest = os.path.expanduser("~/.cache/tensa/nvrtc-12.9.86")
+          meta = json.loads(urllib.request.urlopen(
+              "https://pypi.org/pypi/nvidia-cuda-nvrtc-cu12/12.9.86/json",
+              timeout=30,
+          ).read())
+          wheel = next(
+              u["url"]
+              for u in meta["urls"]
+              if "manylinux" in u["filename"] and "x86_64" in u["filename"]
+          )
+          data = urllib.request.urlopen(wheel, timeout=120).read()
+          with zipfile.ZipFile(io.BytesIO(data)) as zf:
+              for member in zf.namelist():
+                  if member.startswith("nvidia/cuda_nvrtc/lib/"):
+                      zf.extract(member, dest)
+          PY
+            chmod 755 "$NVRTC_LIB"/libnvrtc*.so*
+          fi
+          ls -la "$NVRTC_LIB"
+          test -f "$NVRTC_LIB/libnvrtc.so.12"
+          echo "LD_LIBRARY_PATH=$NVRTC_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
       - name: Lint CUDA-enabled workspace targets on Linux
         run: >-
           cargo clippy
@@ -156,6 +190,10 @@ jobs:
           --features cuda
           --all-targets
           -- -D warnings
+      - name: Verify repo-wide CUDA hygiene & zero-GPU NVRTC offline compilation
+        env:
+          TENSA_REQUIRE_NVRTC: "1"
+        run: make check-cuda-nvrtc
       - name: Execute CPU-safe Rust tests (with CUDA compilation)
         run: >-
           cargo nextest run

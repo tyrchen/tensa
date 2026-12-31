@@ -285,6 +285,13 @@ check-hub-safety:
 check-lifecycle: check-boundaries-static
 	@cargo test -p tensa --test lifecycle_closure -- --test-threads=1
 
+# Run repo-wide static CUDA hygiene (all platforms) + zero-GPU offline NVRTC compilation
+# across every workspace CUDA kernel bundle (requires libnvrtc; skips gracefully on macOS unless
+# TENSA_REQUIRE_NVRTC=1 is set).
+check-cuda-nvrtc:
+	@cargo test -p tensa-ops --features cuda --test cuda_source_hygiene
+	@cargo test -p tensa-ops --features cuda --test cuda_nvrtc_offline_compile -- --nocapture
+
 define PUBLISH_CRATES_PY
 import datetime
 import email.utils
@@ -538,4 +545,4 @@ cosyvoice3-golden-synthetic:
 	python3 models/cosyvoice3/scripts/convert_weights.py \
 		--export-synthetic-golden "$(or $(COSYVOICE3_GOLDEN_OUT),target/cosyvoice3-golden)"
 
-.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp bench-inkling2 bench-nemotron golden-check golden-record web-install web-dev web-build build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-hub-safety check-boundaries-static check-lifecycle check-crate-metadata release-plan semver-check publish-crates release update-submodule cosyvoice3-convert cosyvoice3-golden-synthetic
+.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp bench-inkling2 bench-nemotron golden-check golden-record web-install web-dev web-build build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-hub-safety check-boundaries-static check-lifecycle check-cuda-nvrtc check-crate-metadata release-plan semver-check publish-crates release update-submodule cosyvoice3-convert cosyvoice3-golden-synthetic
