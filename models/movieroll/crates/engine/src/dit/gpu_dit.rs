@@ -351,8 +351,8 @@ impl MovieRollDitEngine for GpuMovieRollDit {
         text_cond: &TextCondition<'_>,
         rope_table: &CompactRopeTable,
         kv_state: &MovieRollKvState,
-        _policy: AttentionPolicy,
-        _event_transition: bool,
+        policy: AttentionPolicy,
+        event_transition: bool,
     ) -> Result<Vec<f32>> {
         let MovieRollKvState::Gpu(kv_cache) = kv_state else {
             return Err(MovieRollError::Invariant(
@@ -473,10 +473,28 @@ impl MovieRollDitEngine for GpuMovieRollDit {
             &mut keep_alive,
         )?;
 
+        let sage_sparge_topk = match policy {
+            AttentionPolicy::Dense => None,
+            AttentionPolicy::ProtectedBlockSparse { topk_ratio, .. } => {
+                if event_transition {
+                    None
+                } else {
+                    let ratio = topk_ratio.clamp(0.05, 1.0);
+                    // Step-0 high-noise layout guard (`clade:DES-592` §2).
+                    let step0 = frame_timesteps.first().copied().unwrap_or(0.0) >= 0.98;
+                    if ratio < 0.999 && step0 {
+                        Some((ratio * 1.6).clamp(0.40, 1.0))
+                    } else {
+                        Some(ratio)
+                    }
+                }
+            }
+        };
+
         let mut cur_is_a = true;
         for (layer_idx, slot) in self.blocks.iter().enumerate() {
             let cf = kv_cache.layer_cached_frames(layer_idx)?;
-            let (q_rope, k_rope) = rope_cache
+            let (q_rope, _k_rope) = rope_cache
                 .get(&cf)
                 .ok_or_else(|| MovieRollError::Invariant("missing rope cache entry".to_owned()))?;
             let history = kv_cache.layer_payloads(layer_idx)?;
@@ -512,8 +530,8 @@ impl MovieRollDitEngine for GpuMovieRollDit {
                         window_frames,
                         valid_txt_len,
                         q_rope,
-                        k_rope,
                         &history,
+                        sage_sparge_topk,
                     )?;
                 }
                 GpuBlockSlot::HostStaged(host) => {
@@ -534,8 +552,8 @@ impl MovieRollDitEngine for GpuMovieRollDit {
                         window_frames,
                         valid_txt_len,
                         q_rope,
-                        k_rope,
                         &history,
+                        sage_sparge_topk,
                     )?;
                     off_batch.commit_and_wait()?;
                     batch = self.gpu.begin_batch()?;
@@ -653,7 +671,7 @@ impl MovieRollDitEngine for GpuMovieRollDit {
             } else {
                 kv_cache.layer_cached_frames(layer_idx)?
             };
-            let (q_rope, k_rope) = rope_cache
+            let (q_rope, _k_rope) = rope_cache
                 .get(&pre_frames)
                 .ok_or_else(|| MovieRollError::Invariant("missing rope cache entry".to_owned()))?;
             let history_all = kv_cache.layer_payloads(layer_idx)?;
@@ -685,7 +703,6 @@ impl MovieRollDitEngine for GpuMovieRollDit {
                     img_tokens,
                     chunk_frames,
                     q_rope,
-                    k_rope,
                     &visible_history,
                     layer_idx == last_idx,
                 )?,
@@ -703,7 +720,6 @@ impl MovieRollDitEngine for GpuMovieRollDit {
                         img_tokens,
                         chunk_frames,
                         q_rope,
-                        k_rope,
                         &visible_history,
                         layer_idx == last_idx,
                     )?;

@@ -386,7 +386,9 @@ impl GpuStreamingCausalVae3d {
             &mut max_cols,
         );
         let mid_bytes = t * h * w * self.decoder.mid_attn_1.c_dim * 2;
-        let max_attn_t = (prev_attn_frames + t).min(DEFAULT_STREAMING_EXACT_ATTENTION_FRAMES);
+        // Pre-allocate `mid_scores` for the full sliding attention window on chunk 0 (~100 MiB)
+        // so chunks 2..7 never trigger repeated pool reallocations / sync stalls (`clade:DES-592`).
+        let max_attn_t = DEFAULT_STREAMING_EXACT_ATTENTION_FRAMES.max(prev_attn_frames + t);
         let scores_bytes = (h * w) * (max_attn_t * h * w).next_multiple_of(8) * 2;
 
         for stage in &self.decoder.stages {
