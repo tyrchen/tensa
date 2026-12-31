@@ -165,7 +165,10 @@ impl ModelFingerprint {
                 .flatten()
                 .filter_map(|e| {
                     let name = e.file_name().to_string_lossy().into_owned();
-                    if name.ends_with(".safetensors") || name.ends_with(".safetensors.index.json") {
+                    if name.ends_with(".safetensors")
+                        || name.ends_with(".safetensors.index.json")
+                        || name.ends_with(".gguf")
+                    {
                         let len = e.metadata().ok().map_or(0, |m| m.len());
                         Some((name, len))
                     } else {

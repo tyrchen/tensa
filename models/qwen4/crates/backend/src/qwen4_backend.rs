@@ -122,6 +122,14 @@ pub trait Qwen4Backend: Backend {
     /// Returns [`tensa_core::BackendError::Pipeline`] if kernel loading or compilation fails.
     fn load_qwen4_library(&self) -> Result<Self::Library>;
 
+    /// Loads the shared `tensa-ops` shader/kernel library (used for native GGUF 3D MoE Top-K
+    /// kernels when loading Qwen4 GGUF checkpoints).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`tensa_core::BackendError::Pipeline`] if kernel loading or compilation fails.
+    fn load_tensa_ops_library(&self) -> Result<Self::Library>;
+
     /// Qwen4 launch heuristics tuned for this device.
     fn launch_tuning(&self) -> LaunchTuning;
 }
@@ -185,6 +193,10 @@ mod metal_impl {
     impl Qwen4Backend for MetalContext {
         fn load_qwen4_library(&self) -> Result<MetalLibrary> {
             self.load_tiered_library(&QWEN4_METALLIB)
+        }
+
+        fn load_tensa_ops_library(&self) -> Result<MetalLibrary> {
+            self.load_tiered_library(&tensa_ops::TENSA_OPS_METALLIB)
         }
 
         fn launch_tuning(&self) -> LaunchTuning {
@@ -293,6 +305,10 @@ mod cuda_impl {
     impl Qwen4Backend for CudaContext {
         fn load_qwen4_library(&self) -> Result<CudaLibrary> {
             self.load_source_bundle(&QWEN4_CUDA_BUNDLE)
+        }
+
+        fn load_tensa_ops_library(&self) -> Result<CudaLibrary> {
+            self.load_source_bundle(&tensa_ops::TENSA_OPS_CUDA_BUNDLE)
         }
 
         fn launch_tuning(&self) -> LaunchTuning {

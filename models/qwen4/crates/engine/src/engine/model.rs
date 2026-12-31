@@ -22,12 +22,12 @@ use half::bf16;
 use tensa_qwen4_backend::{
     Backend, BackendError, BatchOptions, BatchedMtpSampleParams, BatchedSampleSlotDesc,
     CommandList, DFlashCaptureParams, DeviceBuffer, DeviceCaps, DeviceView, EmbedParams, GdnParams,
-    GdnVarlenPrefillSlotDesc, HcMixParams, HcNormParams, IndexerMropeParams, IndexerParams,
-    IndexerRopeOffsetParams, KernelEncoder, MTP_SPARSE_DIST_M, MarlinWeight, MoeParams, MxfpFormat,
-    MxfpWeight, PendingWork, Placement, PleGateParams, PleHashParams, QsaDenseIdxParams,
-    QsaMropeParams, QsaParams, QsaRemapParams, QsaRopeOffsetParams, QuantWeight, Qwen4Backend,
-    Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, RequantParams, ResidencySet, SafetensorsRepo,
-    SpecTreeMetaW8, SpecTreeSampleW8, TreeDeltaPenaltyParams, VisionScatterParams,
+    GdnVarlenPrefillSlotDesc, GgufMoeWeight, HcMixParams, HcNormParams, IndexerMropeParams,
+    IndexerParams, IndexerRopeOffsetParams, KernelEncoder, MTP_SPARSE_DIST_M, MarlinWeight,
+    MoeParams, MxfpFormat, MxfpWeight, PendingWork, Placement, PleGateParams, PleHashParams,
+    QsaDenseIdxParams, QsaMropeParams, QsaParams, QsaRemapParams, QsaRopeOffsetParams, QuantWeight,
+    Qwen4Backend, Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, RequantParams, ResidencySet,
+    SafetensorsRepo, SpecTreeMetaW8, SpecTreeSampleW8, TreeDeltaPenaltyParams, VisionScatterParams,
     should_requantize_shared_tensor,
 };
 
@@ -269,6 +269,15 @@ pub(crate) enum MoeRoutedWeights<B: Backend> {
     /// Bounded SLRU GPU Slab Expert Cache (`clade:RES-236` P0-2): routed expert weights live in
     /// the model's shared [`ExpertSlabCache`] and are paged on demand via 64-bit GPU pointers.
     Paged { layer_idx: usize },
+    /// Native packed 3D GGUF expert stacks (`Q8_0`, `Q4_0`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`,
+    /// `IQ4_NL`, `IQ4_XS`) executed directly via `tensa-ops`
+    /// [`tensa_qwen4_backend::SharedGgufMoeOps`] with zero load-time re-quantization
+    /// (`clade:RFC-176`).
+    Gguf {
+        gate: GgufMoeWeight<B>,
+        up: GgufMoeWeight<B>,
+        down: GgufMoeWeight<B>,
+    },
 }
 
 impl<B: Backend> MoeRoutedWeights<B> {
@@ -328,6 +337,11 @@ impl<B: Backend> MoeRoutedWeights<B> {
                 v.push(switch_down_s);
             }
             Self::Paged { .. } => {}
+            Self::Gguf { gate, up, down } => {
+                v.push(&gate.data);
+                v.push(&up.data);
+                v.push(&down.data);
+            }
         }
     }
 }
@@ -1103,6 +1117,14 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
         opts: &ModelLoadOptions,
         accel_factory: Option<Arc<dyn PrefillAcceleratorFactory<B>>>,
     ) -> Result<Self> {
+        if crate::engine::gguf_loader::is_gguf_model_path(model_dir) {
+            return crate::engine::gguf_loader::load_qwen4_from_gguf(
+                ctx,
+                model_dir,
+                opts,
+                accel_factory,
+            );
+        }
         let dense_bits = opts.dense_bits;
         let include_mtp = opts.include_mtp;
         let t0 = Instant::now();
@@ -1708,7 +1730,8 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                     MoeRoutedWeights::Marlin { .. }
                     | MoeRoutedWeights::Mxfp4 { .. }
                     | MoeRoutedWeights::Raw3b { .. }
-                    | MoeRoutedWeights::Paged { .. } => None,
+                    | MoeRoutedWeights::Paged { .. }
+                    | MoeRoutedWeights::Gguf { .. } => None,
                 };
                 if let Some(m) = new_routed {
                     l.mlp.routed = m;
@@ -1822,7 +1845,8 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                     MoeRoutedWeights::Marlin { .. }
                     | MoeRoutedWeights::Mxfp4 { .. }
                     | MoeRoutedWeights::Raw3b { .. }
-                    | MoeRoutedWeights::Paged { .. } => None,
+                    | MoeRoutedWeights::Paged { .. }
+                    | MoeRoutedWeights::Gguf { .. } => None,
                 };
                 if let Some(m) = new_routed {
                     l.mlp.routed = m;
@@ -2175,6 +2199,239 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
         // Eager startup GPU residency page-in (opt-out via `TENSA_STARTUP_PAGE_IN=0` or
         // `ModelLoadOptions::startup_page_in = false`, `clade:DES-566`) so the first inference
         // request avoids cold `IOAccelerator` page-table wiring stalls.
+        if opts.startup_page_in && startup_page_in_from_env() && model._residency.is_some() {
+            let handled_by_accel = model
+                .prefill_accelerator
+                .as_deref()
+                .and_then(|accel| match accel.warmup_page_in(&model.prefill_context()) {
+                    Ok(handled) => Some(handled),
+                    Err(err) => {
+                        tracing::warn!(
+                            accelerator = accel.name(),
+                            error = %err,
+                            "prefill accelerator startup page-in failed; falling back to generic GPU page-in"
+                        );
+                        None
+                    }
+                })
+                .unwrap_or(false);
+            if !handled_by_accel {
+                model.run_generic_startup_page_in();
+            }
+        }
+        if let Some(lora_dir) = opts.lora_dir.clone().or_else(lora_dir_from_env) {
+            let mounted = model.load_lora_dir(&lora_dir)?;
+            tracing::info!(
+                lora_dir = %lora_dir.display(),
+                mounted_slices = mounted,
+                "hot-mounted LoRA adapter at load time"
+            );
+        }
+        Ok(model)
+    }
+
+    /// Assembles a [`Qwen4Model`] from already-loaded layers and weights (used by the GGUF loader
+    /// to share GPU residency wiring, GDN state dtype selection, Paged KV setup, startup page-in,
+    /// and LoRA mounting with the SafeTensors loader).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn assemble_from_gguf_parts(
+        ctx: Arc<B>,
+        pipes: Qwen4Kernels<B>,
+        config: Qwen4Config,
+        embed: QuantWeight<B>,
+        layers: Vec<Layer<B>>,
+        final_hc: GatedResidual<B>,
+        lm_head: LinearWeight<B>,
+        vocab_map: Option<Arc<VocabProjectionMap<B>>>,
+        dflash2: Option<Arc<DFlash2Model<B>>>,
+        eos_token_id: i32,
+        model_path: &Path,
+        opts: &ModelLoadOptions,
+        pending_accel: Option<(String, crate::engine::PendingPrefillAccelerator<B>)>,
+        load_started: Instant,
+        quant_summary: &str,
+    ) -> Result<Self> {
+        let residency = {
+            let mut bufs: Vec<&B::Buffer> = Vec::with_capacity(1900);
+            fn push_qw<'a, B: Backend>(v: &mut Vec<&'a B::Buffer>, q: &'a QuantWeight<B>) {
+                v.push(&q.w_q);
+                v.push(&q.scales);
+                v.push(&q.biases);
+            }
+            fn push_hc<'a, B: Backend>(v: &mut Vec<&'a B::Buffer>, h: &'a GatedResidual<B>) {
+                v.push(&h.hc_norm);
+                h.down.push_buffers(v);
+                h.up.push_buffers(v);
+            }
+            push_qw(&mut bufs, &embed);
+            lm_head.push_buffers(&mut bufs);
+            if let Some(vm) = &vocab_map {
+                bufs.push(&vm.compact_to_orig);
+                bufs.push(&vm.orig_to_compact);
+            }
+            push_hc(&mut bufs, &final_hc);
+            for l in &layers {
+                if let Some(p) = &l.ple {
+                    push_qw(&mut bufs, &p.key_proj);
+                    push_qw(&mut bufs, &p.value_proj);
+                    bufs.push(&p.norm_key);
+                    bufs.push(&p.norm_query);
+                    bufs.push(&p.norm_conv);
+                    bufs.push(&p.conv_w);
+                }
+                push_hc(&mut bufs, &l.attn_hc);
+                push_hc(&mut bufs, &l.mlp_hc);
+                match &l.mixer {
+                    Mixer::Gdn(g) => {
+                        g.in_proj.push_buffers(&mut bufs);
+                        bufs.push(&g.conv_w);
+                        bufs.push(&g.a_log);
+                        bufs.push(&g.dt_bias);
+                        bufs.push(&g.norm_w);
+                        g.out_proj.push_buffers(&mut bufs);
+                    }
+                    Mixer::Qsa(q) => {
+                        q.in_proj.push_buffers(&mut bufs);
+                        bufs.push(&q.q_norm);
+                        bufs.push(&q.k_norm);
+                        bufs.push(&q.idx_q_norm);
+                        bufs.push(&q.idx_k_norm);
+                        q.o_proj.push_buffers(&mut bufs);
+                    }
+                }
+                bufs.push(&l.mlp.gate_w);
+                l.mlp.routed.push_buffers(&mut bufs);
+                l.mlp.shared_gate_up.push_buffers(&mut bufs);
+                l.mlp.shared_down.push_buffers(&mut bufs);
+                push_qw(&mut bufs, &l.mlp.shared_gate);
+            }
+            ctx.wire_buffers(&bufs).ok()
+        };
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let requested_gdn_dtype = if opts.gdn_state_dtype.is_compact() {
+            opts.gdn_state_dtype
+        } else if let Ok(v) = std::env::var("TENSA_GDN_STATE_DTYPE") {
+            GdnStateDtype::from_env_str(&v).unwrap_or(GdnStateDtype::Fp32)
+        } else if ctx.caps().is_wide_gpu
+            && ctx.recommended_max_working_set_bytes() >= 36 * GIB
+            && pipes.has_gdn_int8_state()
+        {
+            GdnStateDtype::Int8PerRow
+        } else if ctx.caps().is_wide_gpu
+            && ctx.recommended_max_working_set_bytes() >= 60 * GIB
+            && pipes.has_gdn_fp16_state()
+        {
+            GdnStateDtype::Fp16
+        } else {
+            GdnStateDtype::Fp32
+        };
+        let gdn_state_dtype = match requested_gdn_dtype {
+            GdnStateDtype::Int8PerRow if pipes.has_gdn_int8_state() => GdnStateDtype::Int8PerRow,
+            GdnStateDtype::Int8PerRow if pipes.has_gdn_fp16_state() => GdnStateDtype::Fp16,
+            GdnStateDtype::Fp16 if pipes.has_gdn_fp16_state() => GdnStateDtype::Fp16,
+            _ => GdnStateDtype::Fp32,
+        };
+
+        let (paged_kv_policy, paged_kv_mode) = if let Ok(v) = std::env::var("TENSA_QWEN4_PAGED_KV")
+        {
+            let low = v.trim().to_ascii_lowercase();
+            match low.as_str() {
+                "off" | "0" | "false" | "no" | "disabled" => {
+                    (PagedKvPolicy::Off, QsaKvMode::ContiguousBf16)
+                }
+                "auto" => (PagedKvPolicy::Auto, QsaKvMode::PagedQ4Nvme),
+                "bf16" | "paged_bf16" => (PagedKvPolicy::On, QsaKvMode::PagedBf16),
+                "q4" | "paged_q4" => (PagedKvPolicy::On, QsaKvMode::PagedQ4),
+                "1" | "true" | "yes" | "on" | "enabled" | "nvme" | "paged_q4_nvme" => {
+                    (PagedKvPolicy::On, QsaKvMode::PagedQ4Nvme)
+                }
+                _ => (opts.paged_kv_policy, opts.paged_kv_mode),
+            }
+        } else {
+            let mode = if opts.paged_kv_mode == QsaKvMode::ContiguousBf16 {
+                QsaKvMode::PagedQ4Nvme
+            } else {
+                opts.paged_kv_mode
+            };
+            (opts.paged_kv_policy, mode)
+        };
+        let paged_kv_threshold = std::env::var("TENSA_QWEN4_PAGED_KV_THRESHOLD")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(opts.paged_kv_threshold);
+        let paged_kv_hot_tokens = std::env::var("TENSA_QWEN4_KV_HOT_TOKENS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&v| v >= PAGE_TOKENS)
+            .unwrap_or_else(|| opts.paged_kv_hot_tokens.max(PAGE_TOKENS));
+        let paged_kv_spill_dir = opts
+            .paged_kv_spill_dir
+            .clone()
+            .or_else(|| std::env::var_os("TENSA_QWEN4_KV_SPILL_DIR").map(std::path::PathBuf::from));
+        let kv_snapshot_dir = opts
+            .kv_snapshot_dir
+            .clone()
+            .unwrap_or_else(default_snapshot_dir);
+        let quant_tag = format!(
+            "gguf={quant_summary}|dense={}|lm={}|vocab={}",
+            opts.dense_bits, opts.lm_head_bits, opts.vocab_filter
+        );
+        let fp_dir = if model_path.is_file() {
+            model_path.parent().unwrap_or(model_path)
+        } else {
+            model_path
+        };
+        let snapshot_fingerprint =
+            ModelFingerprint::compute(&config.text_config, fp_dir, &quant_tag);
+
+        tracing::info!(
+            device = ctx.device_name(),
+            load_secs = format_args!("{:.2}", load_started.elapsed().as_secs_f64()),
+            layers = layers.len(),
+            gguf_quant = quant_summary,
+            dense_bits = %opts.dense_bits,
+            gdn_state_dtype = ?gdn_state_dtype,
+            active_vocab = lm_head.out_dim(),
+            lm_head_bits = lm_head.bits(),
+            ple_disk = true,
+            wired_mib = residency.as_ref().map_or(0, |r| r.allocated_bytes() / (1024 * 1024)),
+            "loaded GGUF Qwen4Model (native 3D GGUF MoE + on-disk GGUF PLE)"
+        );
+
+        let mut model = Self {
+            ctx,
+            pipes,
+            config,
+            embed,
+            layers,
+            final_hc,
+            lm_head,
+            vocab_map,
+            mtp: None,
+            dflash2,
+            vision: LazyVisionTower::Disabled,
+            eos_token_id,
+            gdn_state_dtype,
+            paged_kv_policy,
+            paged_kv_threshold,
+            paged_kv_mode,
+            paged_kv_hot_tokens,
+            paged_kv_spill_dir,
+            kv_snapshot_dir,
+            snapshot_fingerprint,
+            expert_cache: None,
+            lora_adapter: None,
+            prefill_accelerator: None,
+            prefill_accelerated_chunks: AtomicUsize::new(0),
+            _residency: residency,
+        };
+        if let Some((accel_name, pending)) = pending_accel {
+            let accel = finalize_pending_accelerator(&accel_name, pending, |a| {
+                a.validate_model(&model.prefill_context())
+            });
+            model.prefill_accelerator = accel;
+        }
         if opts.startup_page_in && startup_page_in_from_env() && model._residency.is_some() {
             let handled_by_accel = model
                 .prefill_accelerator
@@ -18246,6 +18503,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
 
     let is_mxfp4_routed = matches!(&mlp.routed, MoeRoutedWeights::Mxfp4 { .. });
     let is_raw3b_routed = matches!(&mlp.routed, MoeRoutedWeights::Raw3b { .. });
+    let is_gguf_routed = matches!(&mlp.routed, MoeRoutedWeights::Gguf { .. });
     if matches!(&mlp.routed, MoeRoutedWeights::Paged { .. }) {
         return Err(EngineError::InvalidInput(
             "paged MoE layer requires encode_moe_block_paged (solo decode/prefill/MTP path)"
@@ -18261,6 +18519,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
     let fuse_router_topk = pipes.can_fuse_moe_router_topk(moe_p);
     let fuse_shared_down = !is_mxfp4_routed
         && !is_raw3b_routed
+        && !is_gguf_routed
         && use_fused_shared
         && mlp.lora_shared_down.is_none()
         && match &mlp.shared_down {
@@ -18305,7 +18564,8 @@ pub(crate) fn encode_moe_block<B: Backend>(
     }
     batch.barrier()?;
 
-    let use_grouped_moe = !is_raw3b_routed && pipes.prefer_grouped_moe(s) && scratch.max_s >= 2;
+    let use_grouped_moe =
+        !is_raw3b_routed && !is_gguf_routed && pipes.prefer_grouped_moe(s) && scratch.max_s >= 2;
     let fuse_topk_bucket_sort =
         use_grouped_moe && !fuse_router_topk && pipes.can_fuse_moe_topk_bucket_sort(moe_p);
 
@@ -18550,6 +18810,31 @@ pub(crate) fn encode_moe_block<B: Backend>(
                 switch_down_w.view(),
                 switch_down_s.view(),
                 switch_down_b.view(),
+                sh_out_v,
+                sh_gate_v,
+                block_out_v,
+                moe_p,
+            )?;
+        }
+        MoeRoutedWeights::Gguf { gate, up, down } => {
+            let expert_out_v = a.view(scratch.moe_expert_out)?;
+            pipes.gguf_moe_gate_up_swiglu(
+                batch,
+                mixed_v,
+                moe_idx_v,
+                gate.as_view(),
+                up.as_view(),
+                moe_inter_v,
+                moe_p,
+            )?;
+            batch.barrier()?;
+            pipes.gguf_moe_down_combine_shared(
+                batch,
+                moe_inter_v,
+                moe_idx_v,
+                moe_w_v,
+                down.as_view(),
+                expert_out_v,
                 sh_out_v,
                 sh_gate_v,
                 block_out_v,

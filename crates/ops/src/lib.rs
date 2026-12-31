@@ -53,6 +53,7 @@ pub mod fa4;
 pub mod fp8_train;
 pub mod gdn_bwd;
 pub mod gemma4_bwd;
+pub mod gguf_moe;
 pub mod gguf_quant;
 pub mod infer;
 pub mod kv_rot;
@@ -140,6 +141,7 @@ pub use gdn_bwd::{
 pub use gemma4_bwd::{
     AxialRope2dParams, ClampActParams, GEMMA4_MAX_HEAD_DIM, PartialRopeParams, SharedGemma4BwdOps,
 };
+pub use gguf_moe::{GgufMoeParams, GgufMoeView, GgufMoeWeight, SharedGgufMoeOps};
 pub use gguf_quant::{
     BlockFp8MatParams, GgufEmbedParams, GgufMatParams, GgufView, GgufWeight, SharedGgufOps,
 };

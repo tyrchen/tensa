@@ -24,6 +24,7 @@ use tensa_core::{
     Backend, BackendError, CommandList, DeviceBuffer, KernelEncoder, KernelLibrary, Placement,
     QuantView, QuantWeight, Result,
 };
+use tensa_ops::{GgufMoeView, SharedGgufMoeOps};
 use vision::VisionKernels;
 
 use crate::{
@@ -288,12 +289,21 @@ struct BatchedSlotKernels<B: Backend> {
     mtp_scatter_rows: B::Kernel,
 }
 
+/// Owned `tensa-ops` library + native GGUF 3D MoE Top-K pipelines (`clade:RFC-176`).
+#[derive(Debug)]
+struct GgufMoeKernels<B: Backend> {
+    _library: B::Library,
+    ops: SharedGgufMoeOps<B>,
+}
+
 /// Every kernel of the Qwen4 forward pass, MTP speculative decoding, sampling, and load-time
 /// re-quantization, loaded from backend `B` and launched through its [`KernelEncoder`].
 #[derive(Debug)]
 pub struct Qwen4Kernels<B: Backend> {
     /// Owned Qwen4 shader/kernel library backing these handles.
     library: B::Library,
+    /// Optional native GGUF 3D MoE Top-K pipelines backed by `tensa-ops`.
+    gguf_moe: Option<GgufMoeKernels<B>>,
     /// Affine quantized linear projections (`3/4/6/8-bit`, `S=1`, `S=2..8`, tiled GEMM `S>=9`).
     pub(crate) quant: QuantKernels<B>,
     /// Optional OCP MXFP4 / MXFP8 / Int4Row (W4A8) hardware multi-plane NAX & SIMT kernels.
@@ -518,7 +528,27 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
     ///
     /// Returns [`BackendError::Pipeline`] if any kernel fails to load.
     pub fn load(dev: &B) -> Result<Self> {
+        Self::load_with_gguf_moe(dev, false)
+    }
+
+    /// Loads every kernel from `dev`'s Qwen4 kernel library, optionally also loading `tensa-ops`
+    /// native GGUF 3D MoE Top-K pipelines when `enable_gguf_moe` is `true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Pipeline`] if any kernel fails to load.
+    pub fn load_with_gguf_moe(dev: &B, enable_gguf_moe: bool) -> Result<Self> {
         let lib = dev.load_qwen4_library()?;
+        let gguf_moe = if enable_gguf_moe {
+            let ops_lib = dev.load_tensa_ops_library()?;
+            let ops = SharedGgufMoeOps::from_library(&ops_lib)?;
+            Some(GgufMoeKernels {
+                _library: ops_lib,
+                ops,
+            })
+        } else {
+            None
+        };
         let tuning = dev.launch_tuning();
         let quant = QuantKernels::load(dev, &lib, tuning)?;
         let mxfp = MxfpKernels::load(dev, &lib);
@@ -968,6 +998,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             argmax_partial_idxs,
             argmax_done,
             dummy_vocab_map: dev.buffer_from_slice(&[0_u32])?,
+            gguf_moe,
             library: lib,
         };
         // Persist newly compiled pipelines to on-disk `MTLBinaryArchive` (`clade:DES-478` V5-P3)
@@ -996,6 +1027,101 @@ impl<B: Backend> Qwen4Kernels<B> {
     #[must_use]
     pub const fn has_dflash2(&self) -> bool {
         self.dflash2.is_some()
+    }
+
+    /// Returns `true` when native GGUF 3D MoE Top-K kernels (`tensa-ops`) are loaded.
+    #[must_use]
+    pub const fn has_gguf_moe(&self) -> bool {
+        self.gguf_moe.is_some()
+    }
+
+    /// Encodes fused native GGUF 3D MoE Top-K `gate_proj + up_proj + SwiGLU` directly from packed
+    /// GGUF expert stacks (`Q8_0`, `Q4_0`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Pipeline`] if GGUF MoE pipelines were not loaded, or propagates
+    /// argument/encoding errors.
+    pub fn gguf_moe_gate_up_swiglu(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        top_idx: B::View<'_>,
+        w_gate: GgufMoeView<'_, B>,
+        w_up: GgufMoeView<'_, B>,
+        inter_out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let gguf = self
+            .gguf_moe
+            .as_ref()
+            .ok_or_else(|| BackendError::Pipeline {
+                name: "gguf_moe".to_owned(),
+                reason: "GGUF MoE pipelines not loaded (use Qwen4Kernels::load_with_gguf_moe)"
+                    .to_owned(),
+            })?;
+        gguf.ops.moe_gate_up_swiglu_bf16(
+            batch,
+            x,
+            top_idx,
+            w_gate,
+            w_up,
+            inter_out,
+            params.s as usize,
+            params.top_k as usize,
+        )
+    }
+
+    /// Encodes fused native GGUF 3D MoE Top-K `down_proj + weighted_sum` into `routed_out_buf`
+    /// (`[S, D]` BF16), followed by `moe_combine_shared` (`out = routed + sigmoid(sh_gate) *
+    /// shared_out`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Pipeline`] if GGUF MoE pipelines were not loaded, or propagates
+    /// argument/encoding errors.
+    pub fn gguf_moe_down_combine_shared(
+        &self,
+        batch: &mut B::Batch,
+        inter_in: B::View<'_>,
+        top_idx: B::View<'_>,
+        top_weights: B::View<'_>,
+        w_down: GgufMoeView<'_, B>,
+        routed_out_buf: B::View<'_>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let gguf = self
+            .gguf_moe
+            .as_ref()
+            .ok_or_else(|| BackendError::Pipeline {
+                name: "gguf_moe".to_owned(),
+                reason: "GGUF MoE pipelines not loaded (use Qwen4Kernels::load_with_gguf_moe)"
+                    .to_owned(),
+            })?;
+        gguf.ops.moe_down_weighted_sum_bf16(
+            batch,
+            inter_in,
+            top_idx,
+            top_weights,
+            w_down,
+            routed_out_buf,
+            params.s as usize,
+            params.top_k as usize,
+        )?;
+        batch.barrier()?;
+
+        let combine_p = MoeParams { top_k: 1, ..params };
+        batch.set_kernel(&self.moe_combine_shared)?;
+        batch.set_buffer(0, routed_out_buf)?;
+        batch.set_buffer(1, shared_out)?;
+        batch.set_buffer(2, shared_gate_logit)?;
+        batch.set_buffer(3, out)?;
+        batch.set_bytes(4, &combine_p)?;
+        let d4 = (params.d as usize) / 4;
+        batch.dispatch_threads((d4, params.s as usize, 1), (d4.min(256), 1, 1))
     }
 
     /// Tiled BF16 GEMM + bias + fused epilogue (`none | gelu_tanh | gelu_erf | residual_add`)

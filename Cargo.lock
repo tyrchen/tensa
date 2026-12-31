@@ -8827,6 +8827,7 @@ dependencies = [
  "tensa-cuda",
  "tensa-metal",
  "tensa-metal-build",
+ "tensa-ops",
  "thiserror 2.0.21",
  "tracing",
 ]

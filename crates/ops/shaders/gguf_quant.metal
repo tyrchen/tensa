@@ -19,6 +19,17 @@ struct GgufEmbedParams {
     uint blocks_per_row;
 };
 
+struct GgufMoeParams {
+    uint num_tokens;
+    uint top_k;
+    uint num_experts;
+    uint out_dim;
+    uint in_dim;
+    uint blocks_per_row;
+    uint pad0;
+    uint pad1;
+};
+
 struct BlockFp8MatParams {
     uint m_dim;
     uint n_dim;
@@ -151,6 +162,109 @@ inline float gguf_dot_q6_k_blk(device const uchar* blk, device const bf16_t* a) 
     return d * acc;
 }
 
+inline float gguf_dot_iq4_nl_blk(device const uchar* blk, device const bf16_t* a) {
+    float d = gguf_load_f16(blk);
+    float sum = 0.0f;
+    for (uint j = 0; j < 16u; ++j) {
+        uchar b = blk[2u + j];
+        sum = fma(float(kGgufIq4NlValues[b & 0x0Fu]), bf16_to_f32(a[j]), sum);
+        sum = fma(float(kGgufIq4NlValues[b >> 4]), bf16_to_f32(a[16u + j]), sum);
+    }
+    return d * sum;
+}
+
+inline float gguf_dot_q5_k_blk(device const uchar* blk, device const bf16_t* a) {
+    float d = gguf_load_f16(blk);
+    float dmin = gguf_load_f16(blk + 2u);
+    device const uchar* sc = blk + 4u;
+    device const uchar* qh = blk + 16u;
+    device const uchar* qs = blk + 48u;
+    float acc = 0.0f;
+    uchar u1 = 1u, u2 = 2u;
+    for (uint chunk = 0; chunk < 4u; ++chunk) {
+        uchar sc0, mn0, sc1, mn1;
+        gguf_q4_k_scale_min(chunk * 2u, sc, sc0, mn0);
+        gguf_q4_k_scale_min(chunk * 2u + 1u, sc, sc1, mn1);
+        float d1 = d * float(sc0);
+        float m1 = dmin * float(mn0);
+        float d2 = d * float(sc1);
+        float m2 = dmin * float(mn1);
+        device const uchar* q = qs + chunk * 32u;
+        device const bf16_t* a0 = a + chunk * 64u;
+        device const bf16_t* a1 = a0 + 32u;
+        float s_lo = 0.0f, s_hi = 0.0f, a_lo = 0.0f, a_hi = 0.0f;
+        for (uint l = 0; l < 32u; ++l) {
+            uchar b = q[l];
+            uchar hb = qh[l];
+            float q0 = float((b & 0x0Fu) + ((hb & u1) ? 16u : 0u));
+            float q1 = float((b >> 4) + ((hb & u2) ? 16u : 0u));
+            float x0 = bf16_to_f32(a0[l]);
+            float x1 = bf16_to_f32(a1[l]);
+            s_lo = fma(q0, x0, s_lo);
+            a_lo += x0;
+            s_hi = fma(q1, x1, s_hi);
+            a_hi += x1;
+        }
+        acc = fma(d1, s_lo, fma(-m1, a_lo, fma(d2, s_hi, fma(-m2, a_hi, acc))));
+        u1 <<= 2;
+        u2 <<= 2;
+    }
+    return acc;
+}
+
+inline void gguf_unpack_q3_k_scales(device const uchar* raw, thread uchar out_sc[16]) {
+    uint a0 = uint(raw[0]) | (uint(raw[1]) << 8) | (uint(raw[2]) << 16) | (uint(raw[3]) << 24);
+    uint a1 = uint(raw[4]) | (uint(raw[5]) << 8) | (uint(raw[6]) << 16) | (uint(raw[7]) << 24);
+    uint tmp = uint(raw[8]) | (uint(raw[9]) << 8) | (uint(raw[10]) << 16) | (uint(raw[11]) << 24);
+    uint kmask1 = 0x03030303u;
+    uint kmask2 = 0x0F0F0F0Fu;
+    uint w0 = (a0 & kmask2) | ((tmp & kmask1) << 4);
+    uint w1 = (a1 & kmask2) | (((tmp >> 2) & kmask1) << 4);
+    uint w2 = ((a0 >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+    uint w3 = ((a1 >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+    out_sc[0] = uchar(w0 & 0xFFu); out_sc[1] = uchar((w0 >> 8) & 0xFFu);
+    out_sc[2] = uchar((w0 >> 16) & 0xFFu); out_sc[3] = uchar(w0 >> 24);
+    out_sc[4] = uchar(w1 & 0xFFu); out_sc[5] = uchar((w1 >> 8) & 0xFFu);
+    out_sc[6] = uchar((w1 >> 16) & 0xFFu); out_sc[7] = uchar(w1 >> 24);
+    out_sc[8] = uchar(w2 & 0xFFu); out_sc[9] = uchar((w2 >> 8) & 0xFFu);
+    out_sc[10] = uchar((w2 >> 16) & 0xFFu); out_sc[11] = uchar(w2 >> 24);
+    out_sc[12] = uchar(w3 & 0xFFu); out_sc[13] = uchar((w3 >> 8) & 0xFFu);
+    out_sc[14] = uchar((w3 >> 16) & 0xFFu); out_sc[15] = uchar(w3 >> 24);
+}
+
+inline float gguf_dot_q3_k_blk(device const uchar* blk, device const bf16_t* a) {
+    device const uchar* hmask = blk;
+    device const uchar* qs = blk + 32u;
+    float d = gguf_load_f16(blk + 108u);
+    uchar sc[16];
+    gguf_unpack_q3_k_scales(blk + 96u, sc);
+    float acc = 0.0f;
+    uchar m = 1u;
+    uint is = 0u;
+    for (uint h = 0; h < 2u; ++h) {
+        device const uchar* q = qs + h * 32u;
+        device const bf16_t* ah = a + h * 128u;
+        for (uint j = 0; j < 4u; ++j) {
+            uint shift = j * 2u;
+            float dl0 = float(int(sc[is++]) - 32);
+            float s0 = 0.0f;
+            for (uint l = 0; l < 16u; ++l) {
+                int qv = int((q[l] >> shift) & 3u) - ((hmask[l] & m) ? 0 : 4);
+                s0 = fma(float(qv), bf16_to_f32(ah[j * 32u + l]), s0);
+            }
+            float dl1 = float(int(sc[is++]) - 32);
+            float s1 = 0.0f;
+            for (uint l = 16u; l < 32u; ++l) {
+                int qv = int((q[l] >> shift) & 3u) - ((hmask[l] & m) ? 0 : 4);
+                s1 = fma(float(qv), bf16_to_f32(ah[j * 32u + l]), s1);
+            }
+            acc = fma(dl0, s0, fma(dl1, s1, acc));
+            m <<= 1;
+        }
+    }
+    return d * acc;
+}
+
 inline float gguf_dot_iq4_xs_blk(device const uchar* blk, device const bf16_t* a) {
     float d = gguf_load_f16(blk);
     ushort scales_h = gguf_load_u16(blk + 2u);
@@ -240,9 +354,105 @@ kernel void gguf_qmm_##NAME##_bf16( \
 
 DEFINE_GGUF_MAT_KERNELS(q8_0, 32u, 34u, gguf_dot_q8_0_blk)
 DEFINE_GGUF_MAT_KERNELS(q4_0, 32u, 18u, gguf_dot_q4_0_blk)
+DEFINE_GGUF_MAT_KERNELS(q3_k, 256u, 110u, gguf_dot_q3_k_blk)
 DEFINE_GGUF_MAT_KERNELS(q4_k, 256u, 144u, gguf_dot_q4_k_blk)
+DEFINE_GGUF_MAT_KERNELS(q5_k, 256u, 176u, gguf_dot_q5_k_blk)
 DEFINE_GGUF_MAT_KERNELS(q6_k, 256u, 210u, gguf_dot_q6_k_blk)
+DEFINE_GGUF_MAT_KERNELS(iq4_nl, 32u, 18u, gguf_dot_iq4_nl_blk)
 DEFINE_GGUF_MAT_KERNELS(iq4_xs, 256u, 136u, gguf_dot_iq4_xs_blk)
+
+// ============================================================================
+// GGUF 3D MoE Top-K Fused Kernels (Gate+Up SwiGLU & Down Weighted Sum)
+// ============================================================================
+
+inline float gguf_silu_f32(float x) {
+    return (x >= -80.0f) ? (x / (1.0f + exp(-x))) : 0.0f;
+}
+
+#define DEFINE_GGUF_MOE_KERNELS(NAME, BLK_SIZE, BLK_BYTES, DOT_FN) \
+kernel void gguf_moe_gate_up_swiglu_##NAME##_bf16( \
+    device const bf16_t* x [[buffer(0)]], \
+    device const uint* expert_ids [[buffer(1)]], \
+    device const uchar* w_gate [[buffer(2)]], \
+    device const uchar* w_up [[buffer(3)]], \
+    device bf16_t* out [[buffer(4)]], \
+    constant GgufMoeParams& p [[buffer(5)]], \
+    uint2 tg_pos [[threadgroup_position_in_grid]], \
+    uint simd_id [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]] \
+) { \
+    uint row = tg_pos.x * 4u + simd_id; \
+    uint slot = tg_pos.y; \
+    uint total_slots = p.num_tokens * p.top_k; \
+    if (row >= p.out_dim || slot >= total_slots) return; \
+    uint tok = slot / p.top_k; \
+    uint e = expert_ids[slot]; \
+    if (e >= p.num_experts) { \
+        if (lane == 0u) out[ulong(slot) * ulong(p.out_dim) + row] = f32_to_bf16(0.0f); \
+        return; \
+    } \
+    ulong row_bytes = ulong(p.blocks_per_row) * ulong(BLK_BYTES); \
+    ulong exp_bytes = ulong(p.out_dim) * row_bytes; \
+    device const uchar* wg = w_gate + ulong(e) * exp_bytes + ulong(row) * row_bytes; \
+    device const uchar* wu = w_up + ulong(e) * exp_bytes + ulong(row) * row_bytes; \
+    device const bf16_t* a = x + ulong(tok) * ulong(p.in_dim); \
+    float acc_g = 0.0f, acc_u = 0.0f; \
+    for (uint b = lane; b < p.blocks_per_row; b += 32u) { \
+        ulong boff = ulong(b) * ulong(BLK_BYTES); \
+        device const bf16_t* ab = a + ulong(b) * ulong(BLK_SIZE); \
+        acc_g += DOT_FN(wg + boff, ab); \
+        acc_u += DOT_FN(wu + boff, ab); \
+    } \
+    acc_g = simd_sum(acc_g); \
+    acc_u = simd_sum(acc_u); \
+    if (lane == 0u) { \
+        out[ulong(slot) * ulong(p.out_dim) + row] = f32_to_bf16(gguf_silu_f32(acc_g) * acc_u); \
+    } \
+} \
+kernel void gguf_moe_down_sum_##NAME##_bf16( \
+    device const bf16_t* inter [[buffer(0)]], \
+    device const uint* expert_ids [[buffer(1)]], \
+    device const float* expert_weights [[buffer(2)]], \
+    device const uchar* w_down [[buffer(3)]], \
+    device bf16_t* out [[buffer(4)]], \
+    constant GgufMoeParams& p [[buffer(5)]], \
+    uint2 tg_pos [[threadgroup_position_in_grid]], \
+    uint simd_id [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]] \
+) { \
+    uint row = tg_pos.x * 4u + simd_id; \
+    uint tok = tg_pos.y; \
+    if (row >= p.out_dim || tok >= p.num_tokens) return; \
+    ulong row_bytes = ulong(p.blocks_per_row) * ulong(BLK_BYTES); \
+    ulong exp_bytes = ulong(p.out_dim) * row_bytes; \
+    float total = 0.0f; \
+    for (uint k = 0; k < p.top_k; ++k) { \
+        uint slot = tok * p.top_k + k; \
+        uint e = expert_ids[slot]; \
+        float wt = expert_weights[slot]; \
+        if (e >= p.num_experts || wt == 0.0f) continue; \
+        device const uchar* wd = w_down + ulong(e) * exp_bytes + ulong(row) * row_bytes; \
+        device const bf16_t* a = inter + ulong(slot) * ulong(p.in_dim); \
+        float sub = 0.0f; \
+        for (uint b = lane; b < p.blocks_per_row; b += 32u) { \
+            sub += DOT_FN(wd + ulong(b) * ulong(BLK_BYTES), a + ulong(b) * ulong(BLK_SIZE)); \
+        } \
+        total = fma(wt, sub, total); \
+    } \
+    total = simd_sum(total); \
+    if (lane == 0u) { \
+        out[ulong(tok) * ulong(p.out_dim) + row] = f32_to_bf16(total); \
+    } \
+}
+
+DEFINE_GGUF_MOE_KERNELS(q8_0, 32u, 34u, gguf_dot_q8_0_blk)
+DEFINE_GGUF_MOE_KERNELS(q4_0, 32u, 18u, gguf_dot_q4_0_blk)
+DEFINE_GGUF_MOE_KERNELS(q3_k, 256u, 110u, gguf_dot_q3_k_blk)
+DEFINE_GGUF_MOE_KERNELS(q4_k, 256u, 144u, gguf_dot_q4_k_blk)
+DEFINE_GGUF_MOE_KERNELS(q5_k, 256u, 176u, gguf_dot_q5_k_blk)
+DEFINE_GGUF_MOE_KERNELS(q6_k, 256u, 210u, gguf_dot_q6_k_blk)
+DEFINE_GGUF_MOE_KERNELS(iq4_nl, 32u, 18u, gguf_dot_iq4_nl_blk)
+DEFINE_GGUF_MOE_KERNELS(iq4_xs, 256u, 136u, gguf_dot_iq4_xs_blk)
 
 // ============================================================================
 // GGUF Embedding Lookup Kernels (1 TG per token row, 128 threads)
@@ -421,6 +631,128 @@ kernel void gguf_embed_iq4_xs_bf16(
                 uchar byte = q[j];
                 out_b[j] = f32_to_bf16(dl * float(kGgufIq4NlValues[byte & 0x0Fu]));
                 out_b[16u + j] = f32_to_bf16(dl * float(kGgufIq4NlValues[byte >> 4]));
+            }
+        }
+    }
+}
+
+kernel void gguf_embed_iq4_nl_bf16(
+    device const uint* token_ids [[buffer(0)]],
+    device const uchar* w [[buffer(1)]],
+    device bf16_t* out [[buffer(2)]],
+    constant GgufEmbedParams& p [[buffer(3)]],
+    uint tg_x [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (tg_x >= p.num_tokens) return;
+    uint tok = token_ids[tg_x];
+    device bf16_t* dst_row = out + ulong(tg_x) * ulong(p.hidden_dim);
+    if (tok >= p.vocab_size) {
+        for (uint c = tid; c < p.hidden_dim; c += 128u) dst_row[c] = f32_to_bf16(0.0f);
+        return;
+    }
+    device const uchar* w_row = w + ulong(tok) * ulong(p.blocks_per_row) * 18ul;
+    for (uint b = tid; b < p.blocks_per_row; b += 128u) {
+        device const uchar* blk = w_row + ulong(b) * 18ul;
+        float d = gguf_load_f16(blk);
+        device bf16_t* dst = dst_row + ulong(b) * 32ul;
+        for (uint j = 0; j < 16u; ++j) {
+            uchar byte = blk[2u + j];
+            dst[j] = f32_to_bf16(d * float(kGgufIq4NlValues[byte & 0x0Fu]));
+            dst[16u + j] = f32_to_bf16(d * float(kGgufIq4NlValues[byte >> 4]));
+        }
+    }
+}
+
+kernel void gguf_embed_q5_k_bf16(
+    device const uint* token_ids [[buffer(0)]],
+    device const uchar* w [[buffer(1)]],
+    device bf16_t* out [[buffer(2)]],
+    constant GgufEmbedParams& p [[buffer(3)]],
+    uint tg_x [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (tg_x >= p.num_tokens) return;
+    uint tok = token_ids[tg_x];
+    device bf16_t* dst_row = out + ulong(tg_x) * ulong(p.hidden_dim);
+    if (tok >= p.vocab_size) {
+        for (uint c = tid; c < p.hidden_dim; c += 128u) dst_row[c] = f32_to_bf16(0.0f);
+        return;
+    }
+    device const uchar* w_row = w + ulong(tok) * ulong(p.blocks_per_row) * 176ul;
+    for (uint b = tid; b < p.blocks_per_row; b += 128u) {
+        device const uchar* blk = w_row + ulong(b) * 176ul;
+        float d = gguf_load_f16(blk);
+        float dmin = gguf_load_f16(blk + 2u);
+        device const uchar* sc = blk + 4u;
+        device const uchar* qh = blk + 16u;
+        device const uchar* qs = blk + 48u;
+        device bf16_t* dst = dst_row + ulong(b) * 256ul;
+        uchar u1 = 1u, u2 = 2u;
+        for (uint chunk = 0; chunk < 4u; ++chunk) {
+            uchar sc0, mn0, sc1, mn1;
+            gguf_q4_k_scale_min(chunk * 2u, sc, sc0, mn0);
+            gguf_q4_k_scale_min(chunk * 2u + 1u, sc, sc1, mn1);
+            float d1 = d * float(sc0), m1 = dmin * float(mn0);
+            float d2 = d * float(sc1), m2 = dmin * float(mn1);
+            device const uchar* q = qs + chunk * 32u;
+            device bf16_t* out_c = dst + chunk * 64u;
+            for (uint l = 0; l < 32u; ++l) {
+                uchar byte = q[l];
+                uchar hb = qh[l];
+                float q0 = float((byte & 0x0Fu) + ((hb & u1) ? 16u : 0u));
+                float q1 = float((byte >> 4) + ((hb & u2) ? 16u : 0u));
+                out_c[l] = f32_to_bf16(fma(d1, q0, -m1));
+                out_c[32u + l] = f32_to_bf16(fma(d2, q1, -m2));
+            }
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+}
+
+kernel void gguf_embed_q3_k_bf16(
+    device const uint* token_ids [[buffer(0)]],
+    device const uchar* w [[buffer(1)]],
+    device bf16_t* out [[buffer(2)]],
+    constant GgufEmbedParams& p [[buffer(3)]],
+    uint tg_x [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (tg_x >= p.num_tokens) return;
+    uint tok = token_ids[tg_x];
+    device bf16_t* dst_row = out + ulong(tg_x) * ulong(p.hidden_dim);
+    if (tok >= p.vocab_size) {
+        for (uint c = tid; c < p.hidden_dim; c += 128u) dst_row[c] = f32_to_bf16(0.0f);
+        return;
+    }
+    device const uchar* w_row = w + ulong(tok) * ulong(p.blocks_per_row) * 110ul;
+    for (uint b = tid; b < p.blocks_per_row; b += 128u) {
+        device const uchar* blk = w_row + ulong(b) * 110ul;
+        device const uchar* hmask = blk;
+        device const uchar* qs = blk + 32u;
+        float d = gguf_load_f16(blk + 108u);
+        uchar sc[16];
+        gguf_unpack_q3_k_scales(blk + 96u, sc);
+        device bf16_t* dst = dst_row + ulong(b) * 256ul;
+        uchar m = 1u;
+        uint is = 0u;
+        for (uint h = 0; h < 2u; ++h) {
+            device const uchar* q = qs + h * 32u;
+            device bf16_t* out_h = dst + h * 128u;
+            for (uint j = 0; j < 4u; ++j) {
+                uint shift = j * 2u;
+                float dl0 = d * float(int(sc[is++]) - 32);
+                for (uint l = 0; l < 16u; ++l) {
+                    int qv = int((q[l] >> shift) & 3u) - ((hmask[l] & m) ? 0 : 4);
+                    out_h[j * 32u + l] = f32_to_bf16(dl0 * float(qv));
+                }
+                float dl1 = d * float(int(sc[is++]) - 32);
+                for (uint l = 16u; l < 32u; ++l) {
+                    int qv = int((q[l] >> shift) & 3u) - ((hmask[l] & m) ? 0 : 4);
+                    out_h[j * 32u + l] = f32_to_bf16(dl1 * float(qv));
+                }
+                m <<= 1;
             }
         }
     }

@@ -19,6 +19,17 @@ struct GgufEmbedParams {
     uint blocks_per_row;
 };
 
+struct GgufMoeParams {
+    uint num_tokens;
+    uint top_k;
+    uint num_experts;
+    uint out_dim;
+    uint in_dim;
+    uint blocks_per_row;
+    uint pad0;
+    uint pad1;
+};
+
 struct BlockFp8MatParams {
     uint m_dim;
     uint n_dim;
@@ -151,6 +162,116 @@ __device__ __forceinline__ float gguf_dot_q6_k_blk(const uchar* blk, const bf16_
     return d * acc;
 }
 
+__device__ __forceinline__ float gguf_dot_iq4_nl_blk(const uchar* blk, const bf16_t* a) {
+    float d = gguf_load_f16(blk);
+    float sum = 0.0f;
+#pragma unroll 8
+    for (uint j = 0; j < 16u; ++j) {
+        uchar b = __ldg(blk + 2u + j);
+        sum = fmaf(gguf_iq4_nl_val(b & 0x0Fu), bf16_to_f32(__ldg(a + j)), sum);
+        sum = fmaf(gguf_iq4_nl_val(b >> 4), bf16_to_f32(__ldg(a + 16u + j)), sum);
+    }
+    return d * sum;
+}
+
+__device__ __forceinline__ float gguf_dot_q5_k_blk(const uchar* blk, const bf16_t* a) {
+    float d = gguf_load_f16(blk);
+    float dmin = gguf_load_f16(blk + 2u);
+    const uchar* sc = blk + 4u;
+    const uchar* qh = blk + 16u;
+    const uchar* qs = blk + 48u;
+    float acc = 0.0f;
+    uchar u1 = 1u, u2 = 2u;
+    for (uint chunk = 0; chunk < 4u; ++chunk) {
+        uchar sc0, mn0, sc1, mn1;
+        gguf_q4_k_scale_min(chunk * 2u, sc, sc0, mn0);
+        gguf_q4_k_scale_min(chunk * 2u + 1u, sc, sc1, mn1);
+        float d1 = d * static_cast<float>(sc0);
+        float m1 = dmin * static_cast<float>(mn0);
+        float d2 = d * static_cast<float>(sc1);
+        float m2 = dmin * static_cast<float>(mn1);
+        const uchar* q = qs + chunk * 32u;
+        const bf16_t* a0 = a + chunk * 64u;
+        const bf16_t* a1 = a0 + 32u;
+        float s_lo = 0.0f, s_hi = 0.0f, a_lo = 0.0f, a_hi = 0.0f;
+#pragma unroll 8
+        for (uint l = 0; l < 32u; ++l) {
+            uchar b = __ldg(q + l);
+            uchar hb = __ldg(qh + l);
+            float q0 = static_cast<float>((b & 0x0Fu) + ((hb & u1) ? 16u : 0u));
+            float q1 = static_cast<float>((b >> 4) + ((hb & u2) ? 16u : 0u));
+            float x0 = bf16_to_f32(__ldg(a0 + l));
+            float x1 = bf16_to_f32(__ldg(a1 + l));
+            s_lo = fmaf(q0, x0, s_lo);
+            a_lo += x0;
+            s_hi = fmaf(q1, x1, s_hi);
+            a_hi += x1;
+        }
+        acc = fmaf(d1, s_lo, fmaf(-m1, a_lo, fmaf(d2, s_hi, fmaf(-m2, a_hi, acc))));
+        u1 <<= 2;
+        u2 <<= 2;
+    }
+    return acc;
+}
+
+__device__ __forceinline__ void gguf_unpack_q3_k_scales(const uchar* raw, uchar out_sc[16]) {
+    uint a0 = static_cast<uint>(__ldg(raw + 0u)) | (static_cast<uint>(__ldg(raw + 1u)) << 8)
+        | (static_cast<uint>(__ldg(raw + 2u)) << 16) | (static_cast<uint>(__ldg(raw + 3u)) << 24);
+    uint a1 = static_cast<uint>(__ldg(raw + 4u)) | (static_cast<uint>(__ldg(raw + 5u)) << 8)
+        | (static_cast<uint>(__ldg(raw + 6u)) << 16) | (static_cast<uint>(__ldg(raw + 7u)) << 24);
+    uint tmp = static_cast<uint>(__ldg(raw + 8u)) | (static_cast<uint>(__ldg(raw + 9u)) << 8)
+        | (static_cast<uint>(__ldg(raw + 10u)) << 16) | (static_cast<uint>(__ldg(raw + 11u)) << 24);
+    uint kmask1 = 0x03030303u;
+    uint kmask2 = 0x0F0F0F0Fu;
+    uint w0 = (a0 & kmask2) | ((tmp & kmask1) << 4);
+    uint w1 = (a1 & kmask2) | (((tmp >> 2) & kmask1) << 4);
+    uint w2 = ((a0 >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+    uint w3 = ((a1 >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+    out_sc[0] = static_cast<uchar>(w0 & 0xFFu); out_sc[1] = static_cast<uchar>((w0 >> 8) & 0xFFu);
+    out_sc[2] = static_cast<uchar>((w0 >> 16) & 0xFFu); out_sc[3] = static_cast<uchar>(w0 >> 24);
+    out_sc[4] = static_cast<uchar>(w1 & 0xFFu); out_sc[5] = static_cast<uchar>((w1 >> 8) & 0xFFu);
+    out_sc[6] = static_cast<uchar>((w1 >> 16) & 0xFFu); out_sc[7] = static_cast<uchar>(w1 >> 24);
+    out_sc[8] = static_cast<uchar>(w2 & 0xFFu); out_sc[9] = static_cast<uchar>((w2 >> 8) & 0xFFu);
+    out_sc[10] = static_cast<uchar>((w2 >> 16) & 0xFFu); out_sc[11] = static_cast<uchar>(w2 >> 24);
+    out_sc[12] = static_cast<uchar>(w3 & 0xFFu); out_sc[13] = static_cast<uchar>((w3 >> 8) & 0xFFu);
+    out_sc[14] = static_cast<uchar>((w3 >> 16) & 0xFFu); out_sc[15] = static_cast<uchar>(w3 >> 24);
+}
+
+__device__ __forceinline__ float gguf_dot_q3_k_blk(const uchar* blk, const bf16_t* a) {
+    const uchar* hmask = blk;
+    const uchar* qs = blk + 32u;
+    float d = gguf_load_f16(blk + 108u);
+    uchar sc[16];
+    gguf_unpack_q3_k_scales(blk + 96u, sc);
+    float acc = 0.0f;
+    uchar m = 1u;
+    uint is = 0u;
+    for (uint h = 0; h < 2u; ++h) {
+        const uchar* q = qs + h * 32u;
+        const bf16_t* ah = a + h * 128u;
+        for (uint j = 0; j < 4u; ++j) {
+            uint shift = j * 2u;
+            float dl0 = static_cast<float>(static_cast<int>(sc[is++]) - 32);
+            float s0 = 0.0f;
+            for (uint l = 0; l < 16u; ++l) {
+                int qv = static_cast<int>((__ldg(q + l) >> shift) & 3u)
+                    - ((__ldg(hmask + l) & m) ? 0 : 4);
+                s0 = fmaf(static_cast<float>(qv), bf16_to_f32(__ldg(ah + j * 32u + l)), s0);
+            }
+            float dl1 = static_cast<float>(static_cast<int>(sc[is++]) - 32);
+            float s1 = 0.0f;
+            for (uint l = 16u; l < 32u; ++l) {
+                int qv = static_cast<int>((__ldg(q + l) >> shift) & 3u)
+                    - ((__ldg(hmask + l) & m) ? 0 : 4);
+                s1 = fmaf(static_cast<float>(qv), bf16_to_f32(__ldg(ah + j * 32u + l)), s1);
+            }
+            acc = fmaf(dl0, s0, fmaf(dl1, s1, acc));
+            m <<= 1;
+        }
+    }
+    return d * acc;
+}
+
 __device__ __forceinline__ float gguf_dot_iq4_xs_blk(const uchar* blk, const bf16_t* a) {
     float d = gguf_load_f16(blk);
     ushort scales_h = gguf_load_u16(blk + 2u);
@@ -238,9 +359,104 @@ TENSA_KERNEL gguf_qmm_##NAME##_bf16( \
 
 DEFINE_GGUF_MAT_KERNELS_CUDA(q8_0, 32u, 34u, gguf_dot_q8_0_blk)
 DEFINE_GGUF_MAT_KERNELS_CUDA(q4_0, 32u, 18u, gguf_dot_q4_0_blk)
+DEFINE_GGUF_MAT_KERNELS_CUDA(q3_k, 256u, 110u, gguf_dot_q3_k_blk)
 DEFINE_GGUF_MAT_KERNELS_CUDA(q4_k, 256u, 144u, gguf_dot_q4_k_blk)
+DEFINE_GGUF_MAT_KERNELS_CUDA(q5_k, 256u, 176u, gguf_dot_q5_k_blk)
 DEFINE_GGUF_MAT_KERNELS_CUDA(q6_k, 256u, 210u, gguf_dot_q6_k_blk)
+DEFINE_GGUF_MAT_KERNELS_CUDA(iq4_nl, 32u, 18u, gguf_dot_iq4_nl_blk)
 DEFINE_GGUF_MAT_KERNELS_CUDA(iq4_xs, 256u, 136u, gguf_dot_iq4_xs_blk)
+
+// ============================================================================
+// GGUF 3D MoE Top-K Fused Kernels (Gate+Up SwiGLU & Down Weighted Sum)
+// ============================================================================
+
+#define DEFINE_GGUF_MOE_KERNELS_CUDA(NAME, BLK_SIZE, BLK_BYTES, DOT_FN) \
+TENSA_KERNEL gguf_moe_gate_up_swiglu_##NAME##_bf16( \
+    TENSA_GRID_PARAM, \
+    const bf16_t* x, \
+    const uint* expert_ids, \
+    const uchar* w_gate, \
+    const uchar* w_up, \
+    bf16_t* out, \
+    const GgufMoeParams p \
+) { \
+    const uint tg_x = blockIdx.x + tensa_block_offset.x; \
+    const uint slot = blockIdx.y + tensa_block_offset.y; \
+    const uint simd_id = threadIdx.x >> 5; \
+    const uint lane = threadIdx.x & 31u; \
+    const uint row = tg_x * 4u + simd_id; \
+    const uint total_slots = p.num_tokens * p.top_k; \
+    if (row >= p.out_dim || slot >= total_slots) return; \
+    const uint tok = slot / p.top_k; \
+    const uint e = expert_ids[slot]; \
+    if (e >= p.num_experts) { \
+        if (lane == 0u) out[static_cast<ulong>(slot) * static_cast<ulong>(p.out_dim) + row] = f32_to_bf16(0.0f); \
+        return; \
+    } \
+    const ulong row_bytes = static_cast<ulong>(p.blocks_per_row) * static_cast<ulong>(BLK_BYTES); \
+    const ulong exp_bytes = static_cast<ulong>(p.out_dim) * row_bytes; \
+    const uchar* wg = w_gate + static_cast<ulong>(e) * exp_bytes + static_cast<ulong>(row) * row_bytes; \
+    const uchar* wu = w_up + static_cast<ulong>(e) * exp_bytes + static_cast<ulong>(row) * row_bytes; \
+    const bf16_t* a = x + static_cast<ulong>(tok) * static_cast<ulong>(p.in_dim); \
+    float acc_g = 0.0f, acc_u = 0.0f; \
+    for (uint b = lane; b < p.blocks_per_row; b += 32u) { \
+        const ulong boff = static_cast<ulong>(b) * static_cast<ulong>(BLK_BYTES); \
+        const bf16_t* ab = a + static_cast<ulong>(b) * static_cast<ulong>(BLK_SIZE); \
+        acc_g += DOT_FN(wg + boff, ab); \
+        acc_u += DOT_FN(wu + boff, ab); \
+    } \
+    acc_g = simd_sum(acc_g); \
+    acc_u = simd_sum(acc_u); \
+    if (lane == 0u) { \
+        out[static_cast<ulong>(slot) * static_cast<ulong>(p.out_dim) + row] = \
+            f32_to_bf16(tensa_silu_f32(acc_g) * acc_u); \
+    } \
+} \
+TENSA_KERNEL gguf_moe_down_sum_##NAME##_bf16( \
+    TENSA_GRID_PARAM, \
+    const bf16_t* inter, \
+    const uint* expert_ids, \
+    const float* expert_weights, \
+    const uchar* w_down, \
+    bf16_t* out, \
+    const GgufMoeParams p \
+) { \
+    const uint tg_x = blockIdx.x + tensa_block_offset.x; \
+    const uint tok = blockIdx.y + tensa_block_offset.y; \
+    const uint simd_id = threadIdx.x >> 5; \
+    const uint lane = threadIdx.x & 31u; \
+    const uint row = tg_x * 4u + simd_id; \
+    if (row >= p.out_dim || tok >= p.num_tokens) return; \
+    const ulong row_bytes = static_cast<ulong>(p.blocks_per_row) * static_cast<ulong>(BLK_BYTES); \
+    const ulong exp_bytes = static_cast<ulong>(p.out_dim) * row_bytes; \
+    float total = 0.0f; \
+    for (uint k = 0; k < p.top_k; ++k) { \
+        const uint slot = tok * p.top_k + k; \
+        const uint e = expert_ids[slot]; \
+        const float wt = expert_weights[slot]; \
+        if (e >= p.num_experts || wt == 0.0f) continue; \
+        const uchar* wd = w_down + static_cast<ulong>(e) * exp_bytes + static_cast<ulong>(row) * row_bytes; \
+        const bf16_t* a = inter + static_cast<ulong>(slot) * static_cast<ulong>(p.in_dim); \
+        float sub = 0.0f; \
+        for (uint b = lane; b < p.blocks_per_row; b += 32u) { \
+            sub += DOT_FN(wd + static_cast<ulong>(b) * static_cast<ulong>(BLK_BYTES), a + static_cast<ulong>(b) * static_cast<ulong>(BLK_SIZE)); \
+        } \
+        total = fmaf(wt, sub, total); \
+    } \
+    total = simd_sum(total); \
+    if (lane == 0u) { \
+        out[static_cast<ulong>(tok) * static_cast<ulong>(p.out_dim) + row] = f32_to_bf16(total); \
+    } \
+}
+
+DEFINE_GGUF_MOE_KERNELS_CUDA(q8_0, 32u, 34u, gguf_dot_q8_0_blk)
+DEFINE_GGUF_MOE_KERNELS_CUDA(q4_0, 32u, 18u, gguf_dot_q4_0_blk)
+DEFINE_GGUF_MOE_KERNELS_CUDA(q3_k, 256u, 110u, gguf_dot_q3_k_blk)
+DEFINE_GGUF_MOE_KERNELS_CUDA(q4_k, 256u, 144u, gguf_dot_q4_k_blk)
+DEFINE_GGUF_MOE_KERNELS_CUDA(q5_k, 256u, 176u, gguf_dot_q5_k_blk)
+DEFINE_GGUF_MOE_KERNELS_CUDA(q6_k, 256u, 210u, gguf_dot_q6_k_blk)
+DEFINE_GGUF_MOE_KERNELS_CUDA(iq4_nl, 32u, 18u, gguf_dot_iq4_nl_blk)
+DEFINE_GGUF_MOE_KERNELS_CUDA(iq4_xs, 256u, 136u, gguf_dot_iq4_xs_blk)
 
 // ============================================================================
 // GGUF Embedding Lookup Kernels (1 block per token row, 128 threads)
@@ -424,6 +640,133 @@ TENSA_KERNEL gguf_embed_iq4_xs_bf16(
                 uchar byte = __ldg(q + j);
                 out_b[j] = f32_to_bf16(dl * gguf_iq4_nl_val(byte & 0x0Fu));
                 out_b[16u + j] = f32_to_bf16(dl * gguf_iq4_nl_val(byte >> 4));
+            }
+        }
+    }
+}
+
+TENSA_KERNEL gguf_embed_iq4_nl_bf16(
+    TENSA_GRID_PARAM,
+    const uint* token_ids,
+    const uchar* w,
+    bf16_t* out,
+    const GgufEmbedParams p
+) {
+    const uint tg_x = blockIdx.x + tensa_block_offset.x;
+    const uint tid = threadIdx.x;
+    if (tg_x >= p.num_tokens) return;
+    const uint tok = token_ids[tg_x];
+    bf16_t* dst_row = out + static_cast<ulong>(tg_x) * static_cast<ulong>(p.hidden_dim);
+    if (tok >= p.vocab_size) {
+        for (uint c = tid; c < p.hidden_dim; c += 128u) dst_row[c] = f32_to_bf16(0.0f);
+        return;
+    }
+    const uchar* w_row = w + static_cast<ulong>(tok) * static_cast<ulong>(p.blocks_per_row) * 18ull;
+    for (uint b = tid; b < p.blocks_per_row; b += 128u) {
+        const uchar* blk = w_row + static_cast<ulong>(b) * 18ull;
+        float d = gguf_load_f16(blk);
+        bf16_t* dst = dst_row + static_cast<ulong>(b) * 32ull;
+        for (uint j = 0; j < 16u; ++j) {
+            uchar byte = __ldg(blk + 2u + j);
+            dst[j] = f32_to_bf16(d * gguf_iq4_nl_val(byte & 0x0Fu));
+            dst[16u + j] = f32_to_bf16(d * gguf_iq4_nl_val(byte >> 4));
+        }
+    }
+}
+
+TENSA_KERNEL gguf_embed_q5_k_bf16(
+    TENSA_GRID_PARAM,
+    const uint* token_ids,
+    const uchar* w,
+    bf16_t* out,
+    const GgufEmbedParams p
+) {
+    const uint tg_x = blockIdx.x + tensa_block_offset.x;
+    const uint tid = threadIdx.x;
+    if (tg_x >= p.num_tokens) return;
+    const uint tok = token_ids[tg_x];
+    bf16_t* dst_row = out + static_cast<ulong>(tg_x) * static_cast<ulong>(p.hidden_dim);
+    if (tok >= p.vocab_size) {
+        for (uint c = tid; c < p.hidden_dim; c += 128u) dst_row[c] = f32_to_bf16(0.0f);
+        return;
+    }
+    const uchar* w_row = w + static_cast<ulong>(tok) * static_cast<ulong>(p.blocks_per_row) * 176ull;
+    for (uint b = tid; b < p.blocks_per_row; b += 128u) {
+        const uchar* blk = w_row + static_cast<ulong>(b) * 176ull;
+        float d = gguf_load_f16(blk);
+        float dmin = gguf_load_f16(blk + 2u);
+        const uchar* sc = blk + 4u;
+        const uchar* qh = blk + 16u;
+        const uchar* qs = blk + 48u;
+        bf16_t* dst = dst_row + static_cast<ulong>(b) * 256ull;
+        uchar u1 = 1u, u2 = 2u;
+        for (uint chunk = 0; chunk < 4u; ++chunk) {
+            uchar sc0, mn0, sc1, mn1;
+            gguf_q4_k_scale_min(chunk * 2u, sc, sc0, mn0);
+            gguf_q4_k_scale_min(chunk * 2u + 1u, sc, sc1, mn1);
+            float d1 = d * static_cast<float>(sc0), m1 = dmin * static_cast<float>(mn0);
+            float d2 = d * static_cast<float>(sc1), m2 = dmin * static_cast<float>(mn1);
+            const uchar* q = qs + chunk * 32u;
+            bf16_t* out_c = dst + chunk * 64u;
+            for (uint l = 0; l < 32u; ++l) {
+                uchar byte = __ldg(q + l);
+                uchar hb = __ldg(qh + l);
+                float q0 = static_cast<float>((byte & 0x0Fu) + ((hb & u1) ? 16u : 0u));
+                float q1 = static_cast<float>((byte >> 4) + ((hb & u2) ? 16u : 0u));
+                out_c[l] = f32_to_bf16(fmaf(d1, q0, -m1));
+                out_c[32u + l] = f32_to_bf16(fmaf(d2, q1, -m2));
+            }
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+}
+
+TENSA_KERNEL gguf_embed_q3_k_bf16(
+    TENSA_GRID_PARAM,
+    const uint* token_ids,
+    const uchar* w,
+    bf16_t* out,
+    const GgufEmbedParams p
+) {
+    const uint tg_x = blockIdx.x + tensa_block_offset.x;
+    const uint tid = threadIdx.x;
+    if (tg_x >= p.num_tokens) return;
+    const uint tok = token_ids[tg_x];
+    bf16_t* dst_row = out + static_cast<ulong>(tg_x) * static_cast<ulong>(p.hidden_dim);
+    if (tok >= p.vocab_size) {
+        for (uint c = tid; c < p.hidden_dim; c += 128u) dst_row[c] = f32_to_bf16(0.0f);
+        return;
+    }
+    const uchar* w_row = w + static_cast<ulong>(tok) * static_cast<ulong>(p.blocks_per_row) * 110ull;
+    for (uint b = tid; b < p.blocks_per_row; b += 128u) {
+        const uchar* blk = w_row + static_cast<ulong>(b) * 110ull;
+        const uchar* hmask = blk;
+        const uchar* qs = blk + 32u;
+        float d = gguf_load_f16(blk + 108u);
+        uchar sc[16];
+        gguf_unpack_q3_k_scales(blk + 96u, sc);
+        bf16_t* dst = dst_row + static_cast<ulong>(b) * 256ull;
+        uchar m = 1u;
+        uint is = 0u;
+        for (uint h = 0; h < 2u; ++h) {
+            const uchar* q = qs + h * 32u;
+            bf16_t* out_h = dst + h * 128u;
+            for (uint j = 0; j < 4u; ++j) {
+                uint shift = j * 2u;
+                float dl0 = d * static_cast<float>(static_cast<int>(sc[is++]) - 32);
+                for (uint l = 0; l < 16u; ++l) {
+                    int qv = static_cast<int>((__ldg(q + l) >> shift) & 3u)
+                        - ((__ldg(hmask + l) & m) ? 0 : 4);
+                    out_h[j * 32u + l] = f32_to_bf16(dl0 * static_cast<float>(qv));
+                }
+                float dl1 = d * static_cast<float>(static_cast<int>(sc[is++]) - 32);
+                for (uint l = 16u; l < 32u; ++l) {
+                    int qv = static_cast<int>((__ldg(q + l) >> shift) & 3u)
+                        - ((__ldg(hmask + l) & m) ? 0 : 4);
+                    out_h[j * 32u + l] = f32_to_bf16(dl1 * static_cast<float>(qv));
+                }
+                m <<= 1;
             }
         }
     }

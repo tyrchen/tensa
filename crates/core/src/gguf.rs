@@ -664,6 +664,44 @@ impl GgufRepo {
         self.tensors.keys().map(String::as_str)
     }
 
+    /// Reads an arbitrary byte slice from shard `shard_idx` at absolute `file_offset` via direct
+    /// `pread` (used by zero-GPU-resident on-disk PLE tables and streaming expert caches).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on out-of-bounds shard index or byte range, or an I/O
+    /// error on read failure.
+    pub fn read_slice_at(&self, shard_idx: usize, file_offset: u64, dst: &mut [u8]) -> Result<()> {
+        const K: &str = "GgufRepo::read_slice_at";
+        let Some(file) = self.shards.get(shard_idx) else {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!(
+                    "shard_idx={shard_idx} out of range (shards={})",
+                    self.shards.len()
+                ),
+            });
+        };
+        let shard_len = self.shard_lens[shard_idx];
+        let end =
+            file_offset
+                .checked_add(dst.len() as u64)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: "file_offset + len overflow".to_owned(),
+                })?;
+        if end > shard_len {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!("range {file_offset}..{end} exceeds shard length {shard_len}"),
+            });
+        }
+        if !dst.is_empty() {
+            file.read_exact_at(dst, file_offset)?;
+        }
+        Ok(())
+    }
+
     /// Reads the raw encoded payload of tensor `name` via direct `pread`.
     ///
     /// # Errors

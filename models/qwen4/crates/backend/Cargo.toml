@@ -16,7 +16,7 @@ exclude = ["tests/conformance.rs", "examples/m0_quant_bench.rs", "examples/m1_op
 
 [features]
 default = []
-cuda = ["dep:tensa-cuda"]
+cuda = ["dep:tensa-cuda", "tensa-ops/cuda"]
 
 [dependencies]
 half.workspace = true
@@ -25,6 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 tensa-core.workspace = true
 tensa-cuda = { workspace = true, optional = true }
+tensa-ops = { workspace = true, default-features = false, features = ["infer-bf16"] }
 thiserror.workspace = true
 tracing.workspace = true
 

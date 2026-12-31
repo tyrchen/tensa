@@ -27,8 +27,9 @@ use std::{
 
 use half::bf16;
 use tensa_qwen4_backend::{
-    Backend, CommandList, DeviceBuffer, DeviceView, Placement, Qwen4Kernels, SafetensorsRepo,
-    SpecTreeMetaW8,
+    Backend, CommandList, DeviceBuffer, DeviceView, GgmlType, GgufRepo, Placement, Qwen4Kernels,
+    SafetensorsRepo, SpecTreeMetaW8, dequantize_gguf_bytes_to_f32, dequantize_iq4_nl_block,
+    dequantize_q8_0_block,
 };
 
 use crate::engine::{
@@ -171,17 +172,35 @@ struct PleShardSpan {
     b_row_bytes: usize,
 }
 
+/// Backing on-disk storage format for [`DiskPleCore`].
+#[derive(Debug)]
+enum DiskPleSource {
+    /// Multi-shard MLX affine quantized SafeTensors (`weight` / `scales` / `biases`).
+    Safetensors {
+        repo: Arc<SafetensorsRepo>,
+        shards: Vec<PleShardSpan>,
+        bits: u32,
+        group_size: u32,
+    },
+    /// Contiguous GGUF tensor (`per_layer_token_embd.weight`, e.g. `IQ4_NL`, `Q8_0`, `BF16`).
+    Gguf {
+        repo: Arc<GgufRepo>,
+        shard_idx: usize,
+        base_offset: u64,
+        ggml_type: GgmlType,
+        row_bytes: usize,
+        total_rows: usize,
+    },
+}
+
 /// Immutable read-only core shared between the main thread and persistent NVMe `pread` workers.
 #[derive(Debug)]
 struct DiskPleCore {
-    repo: Arc<SafetensorsRepo>,
+    source: DiskPleSource,
     multipliers: Vec<i64>,
     head_vocab_sizes: Vec<i64>,
     head_offsets: Vec<i64>,
-    shards: Vec<PleShardSpan>,
     head_dim: u32,
-    bits: u32,
-    group_size: u32,
     num_heads: u32,
     ngram_size: u32,
     heads_per_ngram: u32,
@@ -189,9 +208,12 @@ struct DiskPleCore {
 
 impl DiskPleCore {
     #[inline]
-    fn locate_row(&self, global_row: usize) -> Result<(&PleShardSpan, usize)> {
-        let idx = self.shards.partition_point(|sp| sp.row_end <= global_row);
-        let span = self.shards.get(idx).ok_or_else(|| {
+    fn locate_safetensors_row(
+        shards: &[PleShardSpan],
+        global_row: usize,
+    ) -> Result<(&PleShardSpan, usize)> {
+        let idx = shards.partition_point(|sp| sp.row_end <= global_row);
+        let span = shards.get(idx).ok_or_else(|| {
             EngineError::InvalidInput(format!("PLE global_row {global_row} out of shard range"))
         })?;
         Ok((span, global_row - span.row_start))
@@ -205,113 +227,191 @@ impl DiskPleCore {
         weight_scale: f32,
         dst_bf16: &mut [u16],
     ) -> Result<()> {
-        let (span, local_row) = self.locate_row(global_row)?;
         let head_dim = self.head_dim as usize;
-        let group_size = self.group_size as usize;
-        let n_groups = head_dim / group_size;
+        match &self.source {
+            DiskPleSource::Safetensors {
+                repo,
+                shards,
+                bits,
+                group_size,
+            } => {
+                let (span, local_row) = Self::locate_safetensors_row(shards, global_row)?;
+                let group_size = *group_size as usize;
+                let n_groups = head_dim / group_size;
 
-        // Stack-allocated fast path covers all Qwen4 configurations (head_dim <= 128, bits <= 8).
-        let mut w_stack = [0_u8; 128];
-        let mut s_stack = [0_u8; 32];
-        let mut b_stack = [0_u8; 32];
-        let mut w_heap = Vec::new();
-        let mut s_heap = Vec::new();
-        let mut b_heap = Vec::new();
+                // Stack-allocated fast path covers all Qwen4 configurations (head_dim <= 128, bits
+                // <= 8).
+                let mut w_stack = [0_u8; 128];
+                let mut s_stack = [0_u8; 32];
+                let mut b_stack = [0_u8; 32];
+                let mut w_heap = Vec::new();
+                let mut s_heap = Vec::new();
+                let mut b_heap = Vec::new();
 
-        let w_buf: &mut [u8] = if span.w_row_bytes <= w_stack.len() {
-            &mut w_stack[..span.w_row_bytes]
-        } else {
-            w_heap.resize(span.w_row_bytes, 0);
-            &mut w_heap
-        };
-        let s_buf: &mut [u8] = if span.s_row_bytes <= s_stack.len() {
-            &mut s_stack[..span.s_row_bytes]
-        } else {
-            s_heap.resize(span.s_row_bytes, 0);
-            &mut s_heap
-        };
-        let b_buf: &mut [u8] = if span.b_row_bytes <= b_stack.len() {
-            &mut b_stack[..span.b_row_bytes]
-        } else {
-            b_heap.resize(span.b_row_bytes, 0);
-            &mut b_heap
-        };
+                let w_buf: &mut [u8] = if span.w_row_bytes <= w_stack.len() {
+                    &mut w_stack[..span.w_row_bytes]
+                } else {
+                    w_heap.resize(span.w_row_bytes, 0);
+                    &mut w_heap
+                };
+                let s_buf: &mut [u8] = if span.s_row_bytes <= s_stack.len() {
+                    &mut s_stack[..span.s_row_bytes]
+                } else {
+                    s_heap.resize(span.s_row_bytes, 0);
+                    &mut s_heap
+                };
+                let b_buf: &mut [u8] = if span.b_row_bytes <= b_stack.len() {
+                    &mut b_stack[..span.b_row_bytes]
+                } else {
+                    b_heap.resize(span.b_row_bytes, 0);
+                    &mut b_heap
+                };
 
-        let w_off = span
-            .w_base_offset
-            .saturating_add((local_row.saturating_mul(span.w_row_bytes)) as u64);
-        let s_off = span
-            .s_base_offset
-            .saturating_add((local_row.saturating_mul(span.s_row_bytes)) as u64);
-        let b_off = span
-            .b_base_offset
-            .saturating_add((local_row.saturating_mul(span.b_row_bytes)) as u64);
+                let w_off = span
+                    .w_base_offset
+                    .saturating_add((local_row.saturating_mul(span.w_row_bytes)) as u64);
+                let s_off = span
+                    .s_base_offset
+                    .saturating_add((local_row.saturating_mul(span.s_row_bytes)) as u64);
+                let b_off = span
+                    .b_base_offset
+                    .saturating_add((local_row.saturating_mul(span.b_row_bytes)) as u64);
 
-        self.repo.read_slice_at(span.w_shard_idx, w_off, w_buf)?;
-        self.repo.read_slice_at(span.s_shard_idx, s_off, s_buf)?;
-        self.repo.read_slice_at(span.b_shard_idx, b_off, b_buf)?;
+                repo.read_slice_at(span.w_shard_idx, w_off, w_buf)?;
+                repo.read_slice_at(span.s_shard_idx, s_off, s_buf)?;
+                repo.read_slice_at(span.b_shard_idx, b_off, b_buf)?;
 
-        let mut scales = [0.0_f32; 16];
-        let mut biases = [0.0_f32; 16];
-        let mut scales_heap = Vec::new();
-        let mut biases_heap = Vec::new();
-        let (sc_slice, bi_slice): (&mut [f32], &mut [f32]) = if n_groups <= scales.len() {
-            (&mut scales[..n_groups], &mut biases[..n_groups])
-        } else {
-            scales_heap.resize(n_groups, 0.0);
-            biases_heap.resize(n_groups, 0.0);
-            (&mut scales_heap, &mut biases_heap)
-        };
-        for g in 0..n_groups {
-            let s_u16 = u16::from_le_bytes([s_buf[g * 2], s_buf[g * 2 + 1]]);
-            let b_u16 = u16::from_le_bytes([b_buf[g * 2], b_buf[g * 2 + 1]]);
-            sc_slice[g] = bf16::from_bits(s_u16).to_f32();
-            bi_slice[g] = bf16::from_bits(b_u16).to_f32();
+                let mut scales = [0.0_f32; 16];
+                let mut biases = [0.0_f32; 16];
+                let mut scales_heap = Vec::new();
+                let mut biases_heap = Vec::new();
+                let (sc_slice, bi_slice): (&mut [f32], &mut [f32]) = if n_groups <= scales.len() {
+                    (&mut scales[..n_groups], &mut biases[..n_groups])
+                } else {
+                    scales_heap.resize(n_groups, 0.0);
+                    biases_heap.resize(n_groups, 0.0);
+                    (&mut scales_heap, &mut biases_heap)
+                };
+                for g in 0..n_groups {
+                    let s_u16 = u16::from_le_bytes([s_buf[g * 2], s_buf[g * 2 + 1]]);
+                    let b_u16 = u16::from_le_bytes([b_buf[g * 2], b_buf[g * 2 + 1]]);
+                    sc_slice[g] = bf16::from_bits(s_u16).to_f32();
+                    bi_slice[g] = bf16::from_bits(b_u16).to_f32();
+                }
+
+                match *bits {
+                    4 => {
+                        for (d, out) in dst_bf16.iter_mut().enumerate().take(head_dim) {
+                            let bv = w_buf[d >> 1];
+                            let q = if (d & 1) != 0 {
+                                (bv >> 4) & 0xF
+                            } else {
+                                bv & 0xF
+                            };
+                            let g = d / group_size;
+                            let val = f32::from(q).mul_add(sc_slice[g], bi_slice[g]) * weight_scale;
+                            *out = bf16::from_f32(val).to_bits();
+                        }
+                    }
+                    3 => {
+                        for (d, out) in dst_bf16.iter_mut().enumerate().take(head_dim) {
+                            let grp = d >> 3;
+                            let rem = d & 7;
+                            let p = grp * 3;
+                            let bits24 = u32::from(w_buf[p])
+                                | (u32::from(w_buf[p + 1]) << 8)
+                                | (u32::from(w_buf[p + 2]) << 16);
+                            let q = ((bits24 >> (rem * 3)) & 0x7) as u8;
+                            let g = d / group_size;
+                            let val = f32::from(q).mul_add(sc_slice[g], bi_slice[g]) * weight_scale;
+                            *out = bf16::from_f32(val).to_bits();
+                        }
+                    }
+                    8 => {
+                        for (d, out) in dst_bf16.iter_mut().enumerate().take(head_dim) {
+                            let q = w_buf[d];
+                            let g = d / group_size;
+                            let val = f32::from(q).mul_add(sc_slice[g], bi_slice[g]) * weight_scale;
+                            *out = bf16::from_f32(val).to_bits();
+                        }
+                    }
+                    bits => {
+                        return Err(EngineError::InvalidConfig(format!(
+                            "unsupported PLE bit width {bits}"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            DiskPleSource::Gguf {
+                repo,
+                shard_idx,
+                base_offset,
+                ggml_type,
+                row_bytes,
+                total_rows,
+            } => {
+                if global_row >= *total_rows {
+                    return Err(EngineError::InvalidInput(format!(
+                        "GGUF PLE global_row {global_row} out of range (total_rows={total_rows})"
+                    )));
+                }
+                // Stack buffer covers head_dim <= 128 up to F32 (512 B) with zero heap allocs.
+                let mut raw_stack = [0_u8; 512];
+                let mut raw_heap = Vec::new();
+                let raw_buf: &mut [u8] = if *row_bytes <= raw_stack.len() {
+                    &mut raw_stack[..*row_bytes]
+                } else {
+                    raw_heap.resize(*row_bytes, 0);
+                    &mut raw_heap
+                };
+                let row_off = base_offset
+                    .checked_add((global_row as u64).saturating_mul(*row_bytes as u64))
+                    .ok_or_else(|| {
+                        EngineError::InvalidInput("GGUF PLE row byte offset overflow".to_owned())
+                    })?;
+                repo.read_slice_at(*shard_idx, row_off, raw_buf)?;
+
+                match *ggml_type {
+                    GgmlType::Iq4Nl if head_dim.is_multiple_of(32) => {
+                        let mut block_f32 = [0.0_f32; 32];
+                        let (chunks, _) = raw_buf.as_chunks::<18>();
+                        for (b, chunk) in chunks.iter().enumerate() {
+                            dequantize_iq4_nl_block(chunk, &mut block_f32);
+                            for (j, &v) in block_f32.iter().enumerate() {
+                                dst_bf16[b * 32 + j] = bf16::from_f32(v * weight_scale).to_bits();
+                            }
+                        }
+                    }
+                    GgmlType::Q8_0 if head_dim.is_multiple_of(32) => {
+                        let mut block_f32 = [0.0_f32; 32];
+                        let (chunks, _) = raw_buf.as_chunks::<34>();
+                        for (b, chunk) in chunks.iter().enumerate() {
+                            dequantize_q8_0_block(chunk, &mut block_f32);
+                            for (j, &v) in block_f32.iter().enumerate() {
+                                dst_bf16[b * 32 + j] = bf16::from_f32(v * weight_scale).to_bits();
+                            }
+                        }
+                    }
+                    GgmlType::Bf16 if (weight_scale - 1.0).abs() <= 1e-6 => {
+                        for (dst, pair) in dst_bf16
+                            .iter_mut()
+                            .take(head_dim)
+                            .zip(raw_buf.as_chunks::<2>().0)
+                        {
+                            *dst = u16::from_le_bytes(*pair);
+                        }
+                    }
+                    other => {
+                        let f32_row = dequantize_gguf_bytes_to_f32(other, raw_buf, head_dim)?;
+                        for (dst, &v) in dst_bf16.iter_mut().take(head_dim).zip(&f32_row) {
+                            *dst = bf16::from_f32(v * weight_scale).to_bits();
+                        }
+                    }
+                }
+                Ok(())
+            }
         }
-
-        match self.bits {
-            4 => {
-                for (d, out) in dst_bf16.iter_mut().enumerate().take(head_dim) {
-                    let bv = w_buf[d >> 1];
-                    let q = if (d & 1) != 0 {
-                        (bv >> 4) & 0xF
-                    } else {
-                        bv & 0xF
-                    };
-                    let g = d / group_size;
-                    let val = f32::from(q).mul_add(sc_slice[g], bi_slice[g]) * weight_scale;
-                    *out = bf16::from_f32(val).to_bits();
-                }
-            }
-            3 => {
-                for (d, out) in dst_bf16.iter_mut().enumerate().take(head_dim) {
-                    let grp = d >> 3;
-                    let rem = d & 7;
-                    let p = grp * 3;
-                    let bits24 = u32::from(w_buf[p])
-                        | (u32::from(w_buf[p + 1]) << 8)
-                        | (u32::from(w_buf[p + 2]) << 16);
-                    let q = ((bits24 >> (rem * 3)) & 0x7) as u8;
-                    let g = d / group_size;
-                    let val = f32::from(q).mul_add(sc_slice[g], bi_slice[g]) * weight_scale;
-                    *out = bf16::from_f32(val).to_bits();
-                }
-            }
-            8 => {
-                for (d, out) in dst_bf16.iter_mut().enumerate().take(head_dim) {
-                    let q = w_buf[d];
-                    let g = d / group_size;
-                    let val = f32::from(q).mul_add(sc_slice[g], bi_slice[g]) * weight_scale;
-                    *out = bf16::from_f32(val).to_bits();
-                }
-            }
-            bits => {
-                return Err(EngineError::InvalidConfig(format!(
-                    "unsupported PLE bit width {bits}"
-                )));
-            }
-        }
-        Ok(())
     }
 }
 
@@ -496,12 +596,33 @@ pub(crate) struct DiskPleTable<B: Backend> {
 
 impl<B: Backend> std::fmt::Debug for DiskPleTable<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DiskPleTable")
-            .field("shards", &self.core.shards.len())
-            .field("num_heads", &self.core.num_heads)
+        let mut s = f.debug_struct("DiskPleTable");
+        match &self.core.source {
+            DiskPleSource::Safetensors {
+                shards,
+                bits,
+                group_size,
+                ..
+            } => {
+                s.field("format", &"safetensors")
+                    .field("shards", &shards.len())
+                    .field("bits", bits)
+                    .field("group_size", group_size);
+            }
+            DiskPleSource::Gguf {
+                ggml_type,
+                row_bytes,
+                total_rows,
+                ..
+            } => {
+                s.field("format", &"gguf")
+                    .field("ggml_type", ggml_type)
+                    .field("row_bytes", row_bytes)
+                    .field("total_rows", total_rows);
+            }
+        }
+        s.field("num_heads", &self.core.num_heads)
             .field("head_dim", &self.core.head_dim)
-            .field("bits", &self.core.bits)
-            .field("group_size", &self.core.group_size)
             .field("io_workers", &self.pool.workers.len())
             .finish_non_exhaustive()
     }
@@ -617,15 +738,18 @@ impl<B: Backend> DiskPleTable<B> {
             .max(4096);
         let staging_emb = ctx.alloc_zeroed_buffer(init_bytes, Placement::Host)?;
 
+        let shard_count = shards.len();
         let core = Arc::new(DiskPleCore {
-            repo,
+            source: DiskPleSource::Safetensors {
+                repo,
+                shards,
+                bits,
+                group_size,
+            },
             multipliers: layout.multipliers.clone(),
             head_vocab_sizes: layout.head_vocab_sizes.clone(),
             head_offsets: layout.head_offsets.clone(),
-            shards,
             head_dim,
-            bits,
-            group_size,
             num_heads,
             ngram_size: u32::try_from(ngram_size).unwrap_or(3),
             heads_per_ngram: u32::try_from(heads_per_ngram).unwrap_or(8),
@@ -635,7 +759,7 @@ impl<B: Backend> DiskPleTable<B> {
         let hot_cache = HotPleRowCache::new(head_dim as usize, cache_mib);
 
         tracing::info!(
-            shards = core.shards.len(),
+            shards = shard_count,
             total_rows = cur_row,
             num_heads,
             head_dim,
@@ -647,6 +771,125 @@ impl<B: Backend> DiskPleTable<B> {
             bytes_per_token =
                 (num_heads as usize) * (expected_w_row_bytes + 2 * expected_sb_row_bytes),
             "initialized hybrid hot-cache + on-disk PLE table (TENSA_PLE_DISK=1)"
+        );
+
+        Ok(Self {
+            core,
+            pool,
+            hot_cache,
+            staging_emb: Mutex::new(staging_emb),
+        })
+    }
+
+    /// Builds a zero-GPU-resident on-disk PLE table directly from a GGUF tensor
+    /// (`per_layer_token_embd.weight`, e.g. `IQ4_NL` at 72 B/row in Shard 2 of
+    /// `Qwen4-35B-A3B-GGUF`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the tensor is missing, has invalid shape/type, or has fewer
+    /// rows than required by `layout`.
+    pub(crate) fn from_gguf_repo(
+        ctx: &B,
+        repo: Arc<GgufRepo>,
+        tensor_name: &str,
+        layout: &NgramLayout,
+        head_dim: u32,
+        ngram_size: usize,
+        heads_per_ngram: usize,
+    ) -> Result<Self> {
+        let info = repo.meta(tensor_name).ok_or_else(|| {
+            EngineError::InvalidConfig(format!("missing GGUF PLE tensor `{tensor_name}`"))
+        })?;
+        let shape = info.row_major_shape();
+        if shape.len() != 2 {
+            return Err(EngineError::InvalidConfig(format!(
+                "GGUF PLE tensor `{tensor_name}` expected 2D shape, got {shape:?}"
+            )));
+        }
+        let total_rows = shape[0];
+        let cols = shape[1];
+        if cols != head_dim as usize {
+            return Err(EngineError::InvalidConfig(format!(
+                "GGUF PLE tensor `{tensor_name}` cols={cols} != head_dim={head_dim}"
+            )));
+        }
+        let expected_total_rows: usize = layout
+            .head_vocab_sizes
+            .iter()
+            .try_fold(0_usize, |acc, &sz| {
+                let s = usize::try_from(sz).ok()?;
+                acc.checked_add(s)
+            })
+            .ok_or_else(|| {
+                EngineError::InvalidConfig("PLE head_vocab_sizes overflow".to_owned())
+            })?;
+        if total_rows < expected_total_rows {
+            return Err(EngineError::InvalidConfig(format!(
+                "GGUF PLE `{tensor_name}` has {total_rows} rows, expected at least \
+                 {expected_total_rows}"
+            )));
+        }
+        let row_bytes_u64 = info
+            .ggml_type
+            .tensor_byte_len(u64::from(head_dim), u64::from(head_dim))?;
+        let row_bytes = usize::try_from(row_bytes_u64).map_err(|_| {
+            EngineError::InvalidConfig("GGUF PLE row_bytes exceeds usize".to_owned())
+        })?;
+        let expected_bytes = (total_rows as u64)
+            .checked_mul(row_bytes_u64)
+            .ok_or_else(|| EngineError::InvalidConfig("GGUF PLE byte_len overflow".to_owned()))?;
+        if info.byte_len != expected_bytes {
+            return Err(EngineError::InvalidConfig(format!(
+                "GGUF PLE `{tensor_name}` byte_len {} != expected {expected_bytes}",
+                info.byte_len
+            )));
+        }
+        let shard_idx = info.shard_idx;
+        let base_offset = info.file_offset;
+        let ggml_type = info.ggml_type;
+
+        let num_heads = u32::try_from(layout.ngram_heads).unwrap_or(16);
+        let init_bytes = (num_heads as usize)
+            .saturating_mul(head_dim as usize)
+            .saturating_mul(2)
+            .saturating_mul(16)
+            .max(4096);
+        let staging_emb = ctx.alloc_zeroed_buffer(init_bytes, Placement::Host)?;
+
+        let core = Arc::new(DiskPleCore {
+            source: DiskPleSource::Gguf {
+                repo,
+                shard_idx,
+                base_offset,
+                ggml_type,
+                row_bytes,
+                total_rows,
+            },
+            multipliers: layout.multipliers.clone(),
+            head_vocab_sizes: layout.head_vocab_sizes.clone(),
+            head_offsets: layout.head_offsets.clone(),
+            head_dim,
+            num_heads,
+            ngram_size: u32::try_from(ngram_size).unwrap_or(3),
+            heads_per_ngram: u32::try_from(heads_per_ngram).unwrap_or(8),
+        });
+        let pool = DiskPlePool::new(Arc::clone(&core), PLE_IO_WORKERS);
+        let cache_mib = ple_cache_mib_from_env();
+        let hot_cache = HotPleRowCache::new(head_dim as usize, cache_mib);
+
+        tracing::info!(
+            tensor = tensor_name,
+            ggml_type = ggml_type.name(),
+            total_rows,
+            num_heads,
+            head_dim,
+            row_bytes,
+            bytes_per_token = (num_heads as usize) * row_bytes,
+            io_workers = pool.workers.len(),
+            hot_cache_mib = cache_mib,
+            hot_cache_rows = hot_cache.as_ref().map_or(0, HotPleRowCache::capacity_rows),
+            "initialized hybrid hot-cache + on-disk GGUF PLE table (0 GiB GPU VRAM)"
         );
 
         Ok(Self {

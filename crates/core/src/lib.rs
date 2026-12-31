@@ -60,9 +60,10 @@ pub use fp8::{
 };
 pub use gguf::{GgufRepo, GgufTensorInfo, GgufValue};
 pub use gguf_dequant::{
-    GgmlType, KVALUES_IQ4NL, dequantize_gguf_bytes_to_f32, dequantize_iq4_xs_block,
-    dequantize_q4_0_block, dequantize_q4_1_block, dequantize_q4_k_block, dequantize_q6_k_block,
-    dequantize_q8_0_block, unpack_q4_k_scale_min,
+    GgmlType, KVALUES_IQ4NL, dequantize_gguf_bytes_to_f32, dequantize_iq4_nl_block,
+    dequantize_iq4_xs_block, dequantize_q3_k_block, dequantize_q4_0_block, dequantize_q4_1_block,
+    dequantize_q4_k_block, dequantize_q5_k_block, dequantize_q6_k_block, dequantize_q8_0_block,
+    unpack_q3_k_scales, unpack_q4_k_scale_min,
 };
 pub use lifecycle::{LifecycleState, LiveResourceSnapshot, ResourceLifecycle};
 pub use macos_vm::MacosVmCounters;

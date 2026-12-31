@@ -14,6 +14,7 @@ pub mod dflash2;
 pub mod disk_ple;
 pub mod error;
 pub mod expert_cache;
+pub mod gguf_loader;
 pub mod lora;
 pub mod model;
 pub mod mrope;
@@ -43,6 +44,7 @@ pub use dflash2::{
 pub use disk_ple::ple_disk_from_env;
 pub use error::{EngineError, Result};
 pub use expert_cache::{EXPERT_SLAB_BYTES, ExpertCacheStats, ExpertSlabCache};
+pub use gguf_loader::{GgufCompanions, is_gguf_model_path};
 pub use lora::{
     LoraAdapter, LoraConfig, LoraMatrixPair, LoraTargetModule, lora_dir_from_env,
     parse_lora_tensor_name,

@@ -19,8 +19,8 @@ use tensa_core::{
 };
 use tensa_cpu::CpuContext;
 use tensa_ops::{
-    AwqPackedRef, CpuOpsLibrary, GgufWeight, GptqPackedRef, GptqZeroOffset, SharedGgufOps,
-    repack_awq_to_affine4, repack_gptq_to_affine4,
+    AwqPackedRef, CpuOpsLibrary, GgufMoeWeight, GgufWeight, GptqPackedRef, GptqZeroOffset,
+    SharedGgufMoeOps, SharedGgufOps, repack_awq_to_affine4, repack_gptq_to_affine4,
 };
 
 struct DeterministicRng(u64);
@@ -73,15 +73,29 @@ fn make_valid_gguf_weights(ggml_type: GgmlType, rows: usize, cols: usize, seed: 
                 let d = f16::from_f32(rng.next_f32(0.01, 0.05));
                 dst[0..2].copy_from_slice(&d.to_le_bytes());
             }
+            GgmlType::Q3K => {
+                let d = f16::from_f32(rng.next_f32(0.0005, 0.002));
+                dst[108..110].copy_from_slice(&d.to_le_bytes());
+            }
             GgmlType::Q4K => {
                 let d = f16::from_f32(rng.next_f32(0.001, 0.004));
                 let dmin = f16::from_f32(rng.next_f32(0.001, 0.004));
                 dst[0..2].copy_from_slice(&d.to_le_bytes());
                 dst[2..4].copy_from_slice(&dmin.to_le_bytes());
             }
+            GgmlType::Q5K => {
+                let d = f16::from_f32(rng.next_f32(0.0005, 0.002));
+                let dmin = f16::from_f32(rng.next_f32(0.0005, 0.002));
+                dst[0..2].copy_from_slice(&d.to_le_bytes());
+                dst[2..4].copy_from_slice(&dmin.to_le_bytes());
+            }
             GgmlType::Q6K => {
                 let d = f16::from_f32(rng.next_f32(0.0005, 0.002));
                 dst[208..210].copy_from_slice(&d.to_le_bytes());
+            }
+            GgmlType::Iq4Nl => {
+                let d = f16::from_f32(rng.next_f32(0.001, 0.004));
+                dst[0..2].copy_from_slice(&d.to_le_bytes());
             }
             GgmlType::Iq4Xs => {
                 let d = f16::from_f32(rng.next_f32(0.0002, 0.0008));
@@ -134,8 +148,11 @@ fn verify_gguf_backend<B: Backend>(dev: &B, ops: &SharedGgufOps<B>, backend_labe
     let types = [
         (GgmlType::Q8_0, 13, 128),
         (GgmlType::Q4_0, 15, 128),
+        (GgmlType::Q3K, 9, 512),
         (GgmlType::Q4K, 11, 512),
+        (GgmlType::Q5K, 11, 512),
         (GgmlType::Q6K, 9, 512),
+        (GgmlType::Iq4Nl, 13, 128),
         (GgmlType::Iq4Xs, 10, 512),
     ];
 
@@ -213,6 +230,170 @@ fn verify_gguf_backend<B: Backend>(dev: &B, ops: &SharedGgufOps<B>, backend_labe
     }
 }
 
+fn verify_gguf_moe_backend<B: Backend>(
+    dev: &B,
+    moe_ops: &SharedGgufMoeOps<B>,
+    backend_label: &str,
+) {
+    // Test heterogeneous Qwen4 UD-Q4_K_M layout (IQ4_XS gate/up + Q5_K down) AND
+    // Q3_K/Q4_K/IQ4_NL/Q8_0
+    let configs = [
+        (GgmlType::Iq4Xs, GgmlType::Q5K, 6, 256, 256, 3, 2),
+        (GgmlType::Q4K, GgmlType::Q6K, 4, 256, 256, 2, 2),
+        (GgmlType::Q3K, GgmlType::Q3K, 4, 256, 256, 2, 2),
+        (GgmlType::Q8_0, GgmlType::Iq4Nl, 4, 64, 64, 2, 2),
+        (GgmlType::Q4_0, GgmlType::Q8_0, 4, 64, 64, 2, 2),
+    ];
+
+    for (ci, &(gu_ty, down_ty, num_experts, inter_dim, hidden_dim, num_tokens, top_k)) in
+        configs.iter().enumerate()
+    {
+        let mut rng = DeterministicRng::new(0x9000 + ci as u64);
+        let wg_raw = make_valid_gguf_weights(
+            gu_ty,
+            num_experts * inter_dim,
+            hidden_dim,
+            0xA000 + ci as u64,
+        );
+        let wu_raw = make_valid_gguf_weights(
+            gu_ty,
+            num_experts * inter_dim,
+            hidden_dim,
+            0xB000 + ci as u64,
+        );
+        let wd_raw = make_valid_gguf_weights(
+            down_ty,
+            num_experts * hidden_dim,
+            inter_dim,
+            0xC000 + ci as u64,
+        );
+
+        let wg_f32 =
+            dequantize_gguf_bytes_to_f32(gu_ty, &wg_raw, num_experts * inter_dim * hidden_dim)
+                .expect("dequant wg");
+        let wu_f32 =
+            dequantize_gguf_bytes_to_f32(gu_ty, &wu_raw, num_experts * inter_dim * hidden_dim)
+                .expect("dequant wu");
+        let wd_f32 =
+            dequantize_gguf_bytes_to_f32(down_ty, &wd_raw, num_experts * hidden_dim * inter_dim)
+                .expect("dequant wd");
+
+        let wg_dev =
+            GgufMoeWeight::from_raw_bytes(dev, &wg_raw, gu_ty, num_experts, inter_dim, hidden_dim)
+                .expect("upload wg");
+        let wu_dev =
+            GgufMoeWeight::from_raw_bytes(dev, &wu_raw, gu_ty, num_experts, inter_dim, hidden_dim)
+                .expect("upload wu");
+        let wd_dev = GgufMoeWeight::from_raw_bytes(
+            dev,
+            &wd_raw,
+            down_ty,
+            num_experts,
+            hidden_dim,
+            inter_dim,
+        )
+        .expect("upload wd");
+
+        let x_bf16: Vec<bf16> = (0..num_tokens * hidden_dim)
+            .map(|_| bf16::from_f32(rng.next_f32(-0.5, 0.5)))
+            .collect();
+        let slots = num_tokens * top_k;
+        let expert_ids: Vec<u32> = (0..slots)
+            .map(|s| ((s * 3 + ci) % num_experts) as u32)
+            .collect();
+        let expert_weights: Vec<f32> = (0..slots).map(|s| 0.3 + 0.2 * (s % top_k) as f32).collect();
+
+        // CPU FP32 reference for Gate+Up SwiGLU -> BF16 inter -> Down Weighted Sum
+        let mut inter_ref_bf16 = vec![bf16::from_f32(0.0); slots * inter_dim];
+        for slot in 0..slots {
+            let tok = slot / top_k;
+            let e = expert_ids[slot] as usize;
+            for r in 0..inter_dim {
+                let mut g = 0.0_f32;
+                let mut u = 0.0_f32;
+                let g_base = (e * inter_dim + r) * hidden_dim;
+                for c in 0..hidden_dim {
+                    let xv = x_bf16[tok * hidden_dim + c].to_f32();
+                    g = wg_f32[g_base + c].mul_add(xv, g);
+                    u = wu_f32[g_base + c].mul_add(xv, u);
+                }
+                let silu = g / (1.0 + (-g).exp());
+                inter_ref_bf16[slot * inter_dim + r] = bf16::from_f32(silu * u);
+            }
+        }
+        let mut out_ref = vec![0.0_f32; num_tokens * hidden_dim];
+        for tok in 0..num_tokens {
+            for r in 0..hidden_dim {
+                let mut total = 0.0_f32;
+                for k in 0..top_k {
+                    let slot = tok * top_k + k;
+                    let e = expert_ids[slot] as usize;
+                    let wt = expert_weights[slot];
+                    let d_base = (e * hidden_dim + r) * inter_dim;
+                    let mut dot = 0.0_f32;
+                    for c in 0..inter_dim {
+                        dot = wd_f32[d_base + c]
+                            .mul_add(inter_ref_bf16[slot * inter_dim + c].to_f32(), dot);
+                    }
+                    total = wt.mul_add(dot, total);
+                }
+                out_ref[tok * hidden_dim + r] = total;
+            }
+        }
+
+        let x_buf = dev.device_buffer_from_slice(&x_bf16).expect("upload x");
+        let ids_buf = dev
+            .device_buffer_from_slice(&expert_ids)
+            .expect("upload ids");
+        let wts_buf = dev
+            .device_buffer_from_slice(&expert_weights)
+            .expect("upload wts");
+        let inter_buf = dev
+            .alloc_zeroed_buffer(slots * inter_dim * 2, Placement::Host)
+            .expect("alloc inter");
+        let out_buf = dev
+            .alloc_zeroed_buffer(num_tokens * hidden_dim * 2, Placement::Host)
+            .expect("alloc out");
+
+        let mut batch = dev.begin_batch().expect("begin_batch moe");
+        moe_ops
+            .moe_gate_up_swiglu_bf16(
+                &mut batch,
+                x_buf.view(),
+                ids_buf.view(),
+                wg_dev.as_view(),
+                wu_dev.as_view(),
+                inter_buf.view(),
+                num_tokens,
+                top_k,
+            )
+            .expect("moe_gate_up_swiglu_bf16");
+        batch.barrier().expect("barrier");
+        moe_ops
+            .moe_down_weighted_sum_bf16(
+                &mut batch,
+                inter_buf.view(),
+                ids_buf.view(),
+                wts_buf.view(),
+                wd_dev.as_view(),
+                out_buf.view(),
+                num_tokens,
+                top_k,
+            )
+            .expect("moe_down_weighted_sum_bf16");
+        batch.commit_and_wait().expect("commit moe");
+
+        let got = read_bf16_buf::<B>(&out_buf, num_tokens * hidden_dim);
+        assert_bf16_close(
+            &format!("{backend_label}/MoE/{}+{}", gu_ty.name(), down_ty.name()),
+            &got,
+            &out_ref,
+            3e-2,
+            2e-2,
+        );
+    }
+}
+
 fn verify_block_fp8_backend<B: Backend>(dev: &B, ops: &SharedGgufOps<B>, backend_label: &str) {
     // Non-multiple-of-128 dimensions on both axes -> 2x3 scale_inv grid
     let (n, k) = (192, 320);
@@ -286,7 +467,10 @@ fn test_should_match_cpu_gguf_and_block_fp8_kernels_against_fp32_reference() {
     let dev = CpuContext::open().expect("open CpuContext");
     let lib = CpuOpsLibrary::load();
     let ops = SharedGgufOps::<CpuContext>::from_library(lib.library()).expect("load SharedGgufOps");
+    let moe_ops =
+        SharedGgufMoeOps::<CpuContext>::from_library(lib.library()).expect("load SharedGgufMoeOps");
     verify_gguf_backend(&dev, &ops, "CPU");
+    verify_gguf_moe_backend(&dev, &moe_ops, "CPU");
     verify_block_fp8_backend(&dev, &ops, "CPU");
 
     // Cross-platform GgufRepo -> GgufWeight::from_gguf_repo -> CPU Q4_K roundtrip
@@ -375,15 +559,19 @@ fn test_should_match_metal_gpu_gguf_block_fp8_and_awq_gptq_against_reference() {
     use std::{io::Write, sync::Arc};
 
     use tensa_metal::MetalContext;
-    use tensa_ops::{SharedOpsLibrary, SharedQuantOps};
+    use tensa_ops::{SharedQuantOps, metal::SharedOpsLibrary};
 
     let dev = Arc::new(MetalContext::open().expect("open MetalContext"));
     let lib = SharedOpsLibrary::load(Arc::clone(&dev)).expect("load Metal SharedOpsLibrary");
     let gguf_ops = SharedGgufOps::<MetalContext>::from_library(lib.library())
         .expect("load Metal SharedGgufOps");
+    let moe_ops = SharedGgufMoeOps::<MetalContext>::from_library(lib.library())
+        .expect("load Metal SharedGgufMoeOps");
 
-    // 1. All 5 GGUF types (Q8_0, Q4_0, Q4_K, Q6_K, IQ4_XS) QMV/QMM/Embed on real Metal GPU
+    // 1. All 8 GGUF types (Q8_0, Q4_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS) QMV/QMM/Embed + 3D
+    //    MoE on real Metal GPU
     verify_gguf_backend(dev.as_ref(), &gguf_ops, "Metal");
+    verify_gguf_moe_backend(dev.as_ref(), &moe_ops, "Metal");
 
     // 2. 2D Block-FP8 (128x128) non-multiple tail blocks on real Metal GPU
     verify_block_fp8_backend(dev.as_ref(), &gguf_ops, "Metal");

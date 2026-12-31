@@ -176,13 +176,20 @@ impl GgmlType {
         }
     }
 
-    /// Returns `true` if `tensa-ops::SharedGgufOps` provides native fused GPU QMV/QMM kernels for
-    /// this type.
+    /// Returns `true` if `tensa-ops::SharedGgufOps` provides native fused GPU QMV/QMM/MoE kernels
+    /// for this type.
     #[must_use]
     pub const fn has_fused_gpu_kernel(self) -> bool {
         matches!(
             self,
-            Self::Q8_0 | Self::Q4_0 | Self::Q4K | Self::Q6K | Self::Iq4Xs
+            Self::Q8_0
+                | Self::Q4_0
+                | Self::Q3K
+                | Self::Q4K
+                | Self::Q5K
+                | Self::Q6K
+                | Self::Iq4Nl
+                | Self::Iq4Xs
         )
     }
 
@@ -333,6 +340,118 @@ pub fn dequantize_q6_k_block(block: &[u8; 210], out: &mut [f32; 256]) {
     }
 }
 
+/// Decodes one `IQ4_NL` block (18 bytes: `f16 d` + `16 x u8`) into 32 `f32` values using the
+/// 16-entry non-linear [`KVALUES_IQ4NL`] lookup table.
+#[inline]
+pub fn dequantize_iq4_nl_block(block: &[u8; 18], out: &mut [f32; 32]) {
+    let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+    for j in 0..16 {
+        let b = block[2 + j];
+        out[j] = d * f32::from(KVALUES_IQ4NL[(b & 0x0F) as usize]);
+        out[j + 16] = d * f32::from(KVALUES_IQ4NL[(b >> 4) as usize]);
+    }
+}
+
+/// Decodes one `Q5_K` super-block (176 bytes: `f16 d` + `f16 dmin` + `12B scales` + `32B qh` +
+/// `128B qs`) into 256 `f32` values, matching llama.cpp `dequantize_row_q5_K` bit-for-bit.
+#[inline]
+pub fn dequantize_q5_k_block(block: &[u8; 176], out: &mut [f32; 256]) {
+    let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+    let dmin = f16::from_le_bytes([block[2], block[3]]).to_f32();
+    let scales: [u8; 12] = [
+        block[4], block[5], block[6], block[7], block[8], block[9], block[10], block[11],
+        block[12], block[13], block[14], block[15],
+    ];
+    let qh = &block[16..48];
+    let qs = &block[48..176];
+
+    let mut u1: u8 = 1;
+    let mut u2: u8 = 2;
+    for chunk in 0..4 {
+        let is = chunk * 2;
+        let (sc0, mn0) = unpack_q4_k_scale_min(is, &scales);
+        let (sc1, mn1) = unpack_q4_k_scale_min(is + 1, &scales);
+        let d1 = d * f32::from(sc0);
+        let m1 = dmin * f32::from(mn0);
+        let d2 = d * f32::from(sc1);
+        let m2 = dmin * f32::from(mn1);
+        let q_off = chunk * 32;
+        let out_off = chunk * 64;
+        for l in 0..32 {
+            let b = qs[q_off + l];
+            let hi0: u8 = if (qh[l] & u1) != 0 { 16 } else { 0 };
+            let hi1: u8 = if (qh[l] & u2) != 0 { 16 } else { 0 };
+            out[out_off + l] = d1 * f32::from((b & 0x0F) + hi0) - m1;
+            out[out_off + 32 + l] = d2 * f32::from((b >> 4) + hi1) - m2;
+        }
+        u1 <<= 2;
+        u2 <<= 2;
+    }
+}
+
+/// Unpacks the 16 6-bit unsigned scales (`0..64`, bias `-32`) from a `Q3_K` 12-byte `scales`
+/// array, matching llama.cpp `dequantize_row_q3_K`.
+#[inline]
+#[must_use]
+pub const fn unpack_q3_k_scales(raw: &[u8; 12]) -> [u8; 16] {
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0F0F_0F0F;
+    let a0 = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let a1 = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    let tmp = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+
+    let w0 = (a0 & KMASK2) | ((tmp & KMASK1) << 4);
+    let w1 = (a1 & KMASK2) | (((tmp >> 2) & KMASK1) << 4);
+    let w2 = ((a0 >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4);
+    let w3 = ((a1 >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4);
+
+    let b0 = w0.to_le_bytes();
+    let b1 = w1.to_le_bytes();
+    let b2 = w2.to_le_bytes();
+    let b3 = w3.to_le_bytes();
+    [
+        b0[0], b0[1], b0[2], b0[3], b1[0], b1[1], b1[2], b1[3], b2[0], b2[1], b2[2], b2[3], b3[0],
+        b3[1], b3[2], b3[3],
+    ]
+}
+
+/// Decodes one `Q3_K` super-block (110 bytes: `32B hmask` + `64B qs` + `12B scales` + `f16 d`)
+/// into 256 `f32` values, matching llama.cpp `dequantize_row_q3_K` bit-for-bit.
+#[inline]
+pub fn dequantize_q3_k_block(block: &[u8; 110], out: &mut [f32; 256]) {
+    let hmask = &block[0..32];
+    let qs = &block[32..96];
+    let scales_raw: [u8; 12] = [
+        block[96], block[97], block[98], block[99], block[100], block[101], block[102], block[103],
+        block[104], block[105], block[106], block[107],
+    ];
+    let d = f16::from_le_bytes([block[108], block[109]]).to_f32();
+    let scales = unpack_q3_k_scales(&scales_raw);
+
+    let mut m: u8 = 1;
+    let mut is = 0_usize;
+    for half_idx in 0..2 {
+        let q = &qs[half_idx * 32..(half_idx + 1) * 32];
+        let out_base = half_idx * 128;
+        for j in 0..4 {
+            let shift = j * 2;
+            let dl0 = d * ((i32::from(scales[is]) - 32) as f32);
+            is += 1;
+            for l in 0..16 {
+                let qv = i32::from((q[l] >> shift) & 3) - if (hmask[l] & m) != 0 { 0 } else { 4 };
+                out[out_base + j * 32 + l] = dl0 * (qv as f32);
+            }
+            let dl1 = d * ((i32::from(scales[is]) - 32) as f32);
+            is += 1;
+            for l in 16..32 {
+                let qv = i32::from((q[l] >> shift) & 3) - if (hmask[l] & m) != 0 { 0 } else { 4 };
+                out[out_base + j * 32 + l] = dl1 * (qv as f32);
+            }
+            m <<= 1;
+        }
+    }
+}
+
 /// Decodes one `IQ4_XS` super-block (136 bytes) into 256 `f32` values.
 #[inline]
 pub fn dequantize_iq4_xs_block(block: &[u8; 136], out: &mut [f32; 256]) {
@@ -451,6 +570,16 @@ pub fn dequantize_gguf_bytes_to_f32(
                 dequantize_q4_1_block(blk, dst);
             }
         }
+        GgmlType::Q3K => {
+            for (dst, blk) in out
+                .as_chunks_mut::<256>()
+                .0
+                .iter_mut()
+                .zip(raw.as_chunks::<110>().0)
+            {
+                dequantize_q3_k_block(blk, dst);
+            }
+        }
         GgmlType::Q4K => {
             for (dst, blk) in out
                 .as_chunks_mut::<256>()
@@ -461,6 +590,16 @@ pub fn dequantize_gguf_bytes_to_f32(
                 dequantize_q4_k_block(blk, dst);
             }
         }
+        GgmlType::Q5K => {
+            for (dst, blk) in out
+                .as_chunks_mut::<256>()
+                .0
+                .iter_mut()
+                .zip(raw.as_chunks::<176>().0)
+            {
+                dequantize_q5_k_block(blk, dst);
+            }
+        }
         GgmlType::Q6K => {
             for (dst, blk) in out
                 .as_chunks_mut::<256>()
@@ -469,6 +608,16 @@ pub fn dequantize_gguf_bytes_to_f32(
                 .zip(raw.as_chunks::<210>().0)
             {
                 dequantize_q6_k_block(blk, dst);
+            }
+        }
+        GgmlType::Iq4Nl => {
+            for (dst, blk) in out
+                .as_chunks_mut::<32>()
+                .0
+                .iter_mut()
+                .zip(raw.as_chunks::<18>().0)
+            {
+                dequantize_iq4_nl_block(blk, dst);
             }
         }
         GgmlType::Iq4Xs => {
@@ -578,5 +727,53 @@ mod tests {
         dequantize_iq4_xs_block(&iq4, &mut out_iq4);
         assert!((out_iq4[0] - 0.5).abs() < 1e-5, "got {}", out_iq4[0]);
         assert!((out_iq4[16] - 56.5).abs() < 1e-5, "got {}", out_iq4[16]);
+    }
+
+    #[test]
+    fn test_should_dequantize_q5_k_q3_k_and_iq4_nl_exact_bit_layouts() {
+        // IQ4_NL: d=0.5, j=0 byte = 0xF8 (lo=8 -> +1, hi=15 -> +113)
+        let mut iq4nl = [0_u8; 18];
+        iq4nl[0..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        iq4nl[2] = 8 | (15 << 4);
+        let mut out_nl = [0.0_f32; 32];
+        dequantize_iq4_nl_block(&iq4nl, &mut out_nl);
+        assert!((out_nl[0] - 0.5).abs() < 1e-5, "got {}", out_nl[0]);
+        assert!((out_nl[16] - 56.5).abs() < 1e-5, "got {}", out_nl[16]);
+
+        // Q5_K: d=1.0, dmin=0.5, sc[0]=2, mn[0]=4, sc[1]=3, mn[1]=2
+        // chunk 0 l=0: qs[0] = 5 | (7 << 4), qh[0] = 1 (bit0=1 -> lo+16=21, bit1=0 -> hi=7)
+        let mut q5k = [0_u8; 176];
+        q5k[0..2].copy_from_slice(&f16::from_f32(1.0).to_le_bytes());
+        q5k[2..4].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        q5k[4] = 2; // sc[0] = 2
+        q5k[5] = 3; // sc[1] = 3
+        q5k[8] = 4; // mn[0] = 4 -> m1 = 2.0
+        q5k[9] = 2; // mn[1] = 2 -> m2 = 1.0
+        q5k[16] = 1; // qh[0]: u1(bit0)=1, u2(bit1)=0
+        q5k[48] = 5 | (7 << 4); // qs[0]: lo=5, hi=7
+        let mut out5k = [0.0_f32; 256];
+        dequantize_q5_k_block(&q5k, &mut out5k);
+        // out[0] = 2.0 * (5 + 16) - 2.0 = 40.0
+        assert!((out5k[0] - 40.0).abs() < 1e-5, "got {}", out5k[0]);
+        // out[32] = 3.0 * (7 + 0) - 1.0 = 20.0
+        assert!((out5k[32] - 20.0).abs() < 1e-5, "got {}", out5k[32]);
+
+        // Q3_K: d=0.5, scale[0] = 34 (lo=2, hi=2 => 2 | 32 = 34 => dl0 = 0.5 * 2 = 1.0),
+        // scale[1] = 30 (lo=14, hi=1 => 14 | 16 = 30 => dl1 = 0.5 * -2 = -1.0)
+        // hmask[0] = 1 (bit0=1 -> no -4), hmask[16] = 0 (bit0=0 -> -4)
+        // qs[0] = 2 (shift 0 => 2), qs[16] = 1 (shift 0 => 1 - 4 = -3)
+        let mut q3k = [0_u8; 110];
+        q3k[0] = 1; // hmask[0] bit0 = 1
+        q3k[32] = 2; // qs[0] = 2
+        q3k[32 + 16] = 1; // qs[16] = 1
+        q3k[96] = 2; // raw[0] lo = 2 for scale[0]
+        q3k[97] = 14; // raw[1] lo = 14 for scale[1]
+        q3k[104] = 2; // tmp byte 0 bits[1:0] = 2 -> scale[0] hi = 2 => 34
+        q3k[105] = 1; // tmp byte 1 bits[1:0] = 1 -> scale[1] hi = 1 => 30
+        q3k[108..110].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        let mut out3k = [0.0_f32; 256];
+        dequantize_q3_k_block(&q3k, &mut out3k);
+        assert!((out3k[0] - 2.0).abs() < 1e-5, "got {}", out3k[0]);
+        assert!((out3k[16] - 3.0).abs() < 1e-5, "got {}", out3k[16]);
     }
 }

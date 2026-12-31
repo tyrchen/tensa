@@ -33,8 +33,10 @@ pub use quant_ext::Qwen4QuantExt;
 pub use qwen4_backend::{LaunchTuning, Qwen4Backend, SimdgroupRows};
 pub use tensa_core::{
     ARENA_ALIGN, ArenaSlot, Backend, BackendError, BatchOptions, CommandList, CudaSourceBundle,
-    DeviceBuffer, DeviceCaps, DeviceKind, DeviceView, KernelEncoder, KernelLibrary, MetalTier,
-    PendingWork, Placement, PodElement, QuantView, QuantWeight, ResidencySet, Result,
-    SafetensorsRepo, ScratchArena, ShardTensorMeta, TieredMetallib,
+    DeviceBuffer, DeviceCaps, DeviceKind, DeviceView, GgmlType, GgufRepo, GgufTensorInfo,
+    GgufValue, KernelEncoder, KernelLibrary, MetalTier, PendingWork, Placement, PodElement,
+    QuantView, QuantWeight, ResidencySet, Result, SafetensorsRepo, ScratchArena, ShardTensorMeta,
+    TieredMetallib, dequantize_gguf_bytes_to_f32, dequantize_iq4_nl_block, dequantize_q8_0_block,
 };
+pub use tensa_ops::{GgufMoeView, GgufMoeWeight, SharedGgufMoeOps};
 pub use weights_ext::Qwen4WeightsExt;
