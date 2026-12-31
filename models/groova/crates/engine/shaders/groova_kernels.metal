@@ -305,6 +305,124 @@ kernel void groova_dit_sdpa_bf16(
     }
 }
 
+/// Fused QKV-split + RoPE + SRAM-cached bidirectional MHA SDPA with inline `cond_free_layers` mask
+/// for FlowHead DiT (`B=2, S=23, H=16, D=96`) and AudioFeatureEncoder (`B=1, S=5, H=16, D=64`).
+/// Eliminates all intermediate Q/K/V global memory writes/reads and cuts K/V DRAM traffic by `S`x.
+/// Requires `seq_len <= 32`, `head_dim <= 128`, `head_dim % 2 == 0`.
+/// Grid: `(H, B, 1)` threadgroups, Threadgroup: `(128, 1, 1)` (4 simdgroups sharing `sK` + `sV`).
+kernel void groova_fused_rope_dit_sdpa_bf16(
+    device const bf16_t* qkv [[buffer(0)]],
+    device const float* cos_tbl [[buffer(1)]],
+    device const float* sin_tbl [[buffer(2)]],
+    device bf16_t* out [[buffer(3)]],
+    constant uint& batch_size [[buffer(4)]],
+    constant uint& seq_len [[buffer(5)]],
+    constant uint& num_heads [[buffer(6)]],
+    constant uint& head_dim [[buffer(7)]],
+    constant uint& cond_free [[buffer(8)]],
+    constant uint& cond_start [[buffer(9)]],
+    constant uint& cond_end [[buffer(10)]],
+    constant float& scale [[buffer(11)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x;
+    uint b = tgid.y;
+    if (h >= num_heads || b >= batch_size || seq_len > 32u || head_dim > 128u) return;
+
+    uint half_d = head_dim >> 1;
+    uint qkv_stride = 3u * num_heads * head_dim;
+    ulong base_qkv_b = ulong(b) * ulong(seq_len) * ulong(qkv_stride);
+    ulong k_head_off = ulong(num_heads + h) * ulong(head_dim);
+    ulong v_head_off = ulong(2u * num_heads + h) * ulong(head_dim);
+    ulong q_head_off = ulong(h) * ulong(head_dim);
+
+    threadgroup bf16_t sK[32 * 128];
+    threadgroup bf16_t sV[32 * 128];
+
+    // Phase 1: Cooperatively load K (with RoPE) and V for all `seq_len` positions into 16 KB SRAM.
+    for (uint ki = sgitg; ki < seq_len; ki += 4u) {
+        device const bf16_t* row_ptr = qkv + base_qkv_b + ulong(ki) * ulong(qkv_stride);
+        device const bf16_t* src_k = row_ptr + k_head_off;
+        device const bf16_t* src_v = row_ptr + v_head_off;
+        ulong r_base = ulong(ki) * ulong(half_d);
+        uint s_base = ki * head_dim;
+        for (uint d = lane; d < half_d; d += 32u) {
+            float c0 = cos_tbl[r_base + d];
+            float s0 = sin_tbl[r_base + d];
+            float k0 = bf16_to_f32(src_k[d]);
+            float k1 = bf16_to_f32(src_k[d + half_d]);
+            sK[s_base + d] = f32_to_bf16(k0 * c0 - k1 * s0);
+            sK[s_base + d + half_d] = f32_to_bf16(k1 * c0 + k0 * s0);
+            sV[s_base + d] = src_v[d];
+            sV[s_base + d + half_d] = src_v[d + half_d];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Phase 2: All 4 simdgroups compute queries in parallel directly against SRAM `sK` and `sV`.
+    uint d_iters = (head_dim + 31u) / 32u;
+    ulong base_out_b = ulong(b) * ulong(seq_len) * ulong(num_heads) * ulong(head_dim);
+
+    for (uint qi = sgitg; qi < seq_len; qi += 4u) {
+        device const bf16_t* src_q = qkv + base_qkv_b + ulong(qi) * ulong(qkv_stride) + q_head_off;
+        ulong r_base = ulong(qi) * ulong(half_d);
+        float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint i = 0u; i < d_iters; ++i) {
+            uint d = lane + i * 32u;
+            if (d < half_d) {
+                float x0 = bf16_to_f32(src_q[d]);
+                float x1 = bf16_to_f32(src_q[d + half_d]);
+                float c0 = cos_tbl[r_base + d];
+                float s0 = sin_tbl[r_base + d];
+                q_reg[i] = (x0 * c0 - x1 * s0) * scale;
+            } else if (d < head_dim) {
+                uint d0 = d - half_d;
+                float x0 = bf16_to_f32(src_q[d0]);
+                float x1 = bf16_to_f32(src_q[d]);
+                float c0 = cos_tbl[r_base + d0];
+                float s0 = sin_tbl[r_base + d0];
+                q_reg[i] = (x1 * c0 + x0 * s0) * scale;
+            }
+        }
+
+        bool q_is_non_hist = (cond_free != 0u) && (qi < cond_start || qi >= cond_end);
+        float m_val = -INFINITY;
+        float l_val = 0.0f;
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        for (uint ki = 0u; ki < seq_len; ++ki) {
+            if (q_is_non_hist && ki >= cond_start && ki < cond_end) continue;
+            uint s_base = ki * head_dim;
+            float dot_val = 0.0f;
+            for (uint i = 0u; i < d_iters; ++i) {
+                uint d = lane + i * 32u;
+                if (d < head_dim) dot_val = fma(q_reg[i], bf16_to_f32(sK[s_base + d]), dot_val);
+            }
+            float score = simd_sum(dot_val);
+            float m_new = max(m_val, score);
+            float alpha = (m_val == -INFINITY) ? 0.0f : exp(m_val - m_new);
+            float p = exp(score - m_new);
+            l_val = l_val * alpha + p;
+            for (uint i = 0u; i < d_iters; ++i) {
+                uint d = lane + i * 32u;
+                float vv = (d < head_dim) ? bf16_to_f32(sV[s_base + d]) : 0.0f;
+                acc[i] = fma(acc[i], alpha, p * vv);
+            }
+            m_val = m_new;
+        }
+
+        float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+        device bf16_t* o_row =
+            out + base_out_b + (ulong(qi) * ulong(num_heads) + ulong(h)) * ulong(head_dim);
+        for (uint i = 0u; i < d_iters; ++i) {
+            uint d = lane + i * 32u;
+            if (d < head_dim) o_row[d] = f32_to_bf16(acc[i] * inv_l);
+        }
+    }
+}
+
 // ============================================================================
 // 4. Zero-Sync FlowHead Conditioning, Packing, and CFM/APG Euler Step
 // ============================================================================

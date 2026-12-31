@@ -71,13 +71,16 @@ fn official_groova_config() -> GroovaConfig {
     }
 }
 
-fn bench_real_checkpoint(dir: &str) {
-    for precision in [
+fn bench_real_checkpoint(dir: &str, steps: usize, out_wav: Option<&str>) {
+    for (idx, precision) in [
         Precision::HybridQ4Q8,
-        Precision::Q8,
         Precision::Q4,
+        Precision::Q8,
         Precision::Bf16,
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let t_load = Instant::now();
         let engine = GroovaEngine::load(dir, precision).expect("load GroovaEngine");
         let load_s = t_load.elapsed().as_secs_f64();
@@ -86,14 +89,26 @@ fn bench_real_checkpoint(dir: &str) {
             .lyrics("[verse]\n春风吹过山坡\n[chorus]\n歌声在夜空飘荡")
             .min_len(20)
             .max_len(64)
-            .inference_timesteps(40)
+            .inference_timesteps(steps)
             .seed(42)
             .build();
         let out = engine.generate(&req).expect("generate");
         let t = out.timings;
+        let peak = out.stereo_f32[0]
+            .iter()
+            .chain(out.stereo_f32[1].iter())
+            .fold(0.0_f32, |m, &v| m.max(v.abs()));
+        let rms = (out.stereo_f32[0]
+            .iter()
+            .chain(out.stereo_f32[1].iter())
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum::<f64>()
+            / (out.stereo_f32[0].len() * 2).max(1) as f64)
+            .sqrt();
         println!(
-            "[{precision:<22}] load={load_s:.2}s | audio={:.2}s in {:.2}s ({:.2}x RT) | \
-             prefill={:.1}ms ar={:.1}ms ({:.1}ms/patch) msvae={:.1}ms | weights={:.2} GiB",
+            "[{precision:<22} | {steps:2} steps] load={load_s:.2}s | audio={:.2}s in {:.2}s \
+             ({:.2}x RT) | prefill={:.1}ms ar={:.1}ms ({:.1}ms/patch) msvae={:.1}ms | \
+             weights={:.2} GiB | peak={peak:.3} rms={rms:.3}",
             t.audio_duration_secs,
             t.total_ms / 1000.0,
             t.realtime_factor_x(),
@@ -103,6 +118,12 @@ fn bench_real_checkpoint(dir: &str) {
             t.msvae_ms,
             engine.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
         );
+        if idx == 0
+            && let Some(path) = out_wav
+        {
+            tensa_groova::write_stereo_wav_file(path, &out.stereo_f32, true).expect("write wav");
+            println!("Saved audition WAV -> {path}");
+        }
     }
 }
 
@@ -215,29 +236,11 @@ fn bench_synthetic_full_dimensions() {
                     rows_dit,
                 )
                 .expect("qkv");
-                gpu.split_qkv_rope_kv_bf16(
+                gpu.fused_rope_dit_sdpa_bf16(
                     &batch,
                     dit_scratch.qkv.as_slice(),
-                    dit_scratch.q.as_slice(),
-                    dit_scratch.k.as_slice(),
-                    dit_scratch.v.as_slice(),
                     rope_dit.cos.as_slice(),
                     rope_dit.sin.as_slice(),
-                    None,
-                    2,
-                    seq_dit,
-                    16,
-                    16,
-                    96,
-                    0,
-                    true,
-                    false,
-                );
-                gpu.dit_sdpa_bf16(
-                    &batch,
-                    dit_scratch.q.as_slice(),
-                    dit_scratch.k.as_slice(),
-                    dit_scratch.v.as_slice(),
                     dit_scratch.attn_out.as_slice(),
                     2,
                     seq_dit,
@@ -442,13 +445,178 @@ fn bench_synthetic_full_dimensions() {
     }
 }
 
+fn bench_profile_dit_breakdown() {
+    let gpu = GroovaGpu::new().expect("open GPU");
+    let cfg = official_groova_config();
+    let h = cfg.dit_config.hidden_dim;
+    let ffn_dit = cfg.dit_config.ffn_dim;
+    let seq_dit = 23usize;
+    let rows_dit = 2 * seq_dit; // 46 tokens
+
+    let w_qkv = vec![0.01_f32; (3 * h) * h];
+    let w_o = vec![0.01_f32; h * h];
+    let w_gu = vec![0.01_f32; (2 * ffn_dit) * h];
+    let w_dn = vec![0.01_f32; h * ffn_dit];
+    let norm_w = gpu
+        .buffer_from_f32_as_bf16(&vec![1.0_f32; h])
+        .expect("norm");
+    let rope_dit = RopeTables::build(&gpu, 64, 96, 10_000.0).expect("rope");
+    let s = FlowDiTScratch::new(&gpu, &cfg.dit_config, 64, 4, 40).expect("scratch");
+
+    println!(
+        "=== FlowHead DiT 16L Detailed Op Breakdown ({}, NAX={}, M={rows_dit}) ===",
+        gpu.device_name(),
+        gpu.supports_nax()
+    );
+    for (label, bits) in [("BF16", None), ("Q8", Some(8)), ("Q4", Some(4))] {
+        let layers: Vec<_> = (0..16usize)
+            .map(|_| {
+                (
+                    PackedLinear::from_f32(&gpu, 3 * h, h, &w_qkv, None, bits).expect("qkv"),
+                    PackedLinear::from_f32(&gpu, h, h, &w_o, None, bits).expect("o"),
+                    PackedLinear::from_f32(&gpu, 2 * ffn_dit, h, &w_gu, None, bits).expect("gu"),
+                    PackedLinear::from_f32(&gpu, h, ffn_dit, &w_dn, None, bits).expect("dn"),
+                )
+            })
+            .collect();
+
+        let time_ms = |f: &dyn Fn()| -> f64 {
+            f();
+            let iters = 8usize;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                f();
+            }
+            t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64)
+        };
+
+        let qkv_ms = time_ms(&|| {
+            let b = gpu.begin_batch().expect("b");
+            for (qkv, _, _, _) in &layers {
+                qkv.forward(&gpu, &b, s.norm_out.as_slice(), s.qkv.as_slice(), rows_dit)
+                    .expect("qkv");
+            }
+            b.commit_and_wait().expect("w");
+        });
+        let o_ms = time_ms(&|| {
+            let b = gpu.begin_batch().expect("b");
+            for (_, o, _, _) in &layers {
+                o.forward(
+                    &gpu,
+                    &b,
+                    s.attn_out.as_slice(),
+                    s.delta.as_slice(),
+                    rows_dit,
+                )
+                .expect("o");
+            }
+            b.commit_and_wait().expect("w");
+        });
+        let gu_ms = time_ms(&|| {
+            let b = gpu.begin_batch().expect("b");
+            for (_, _, gu, _) in &layers {
+                gu.forward(
+                    &gpu,
+                    &b,
+                    s.norm_out.as_slice(),
+                    s.gate_up.as_slice(),
+                    rows_dit,
+                )
+                .expect("gu");
+            }
+            b.commit_and_wait().expect("w");
+        });
+        let dn_ms = time_ms(&|| {
+            let b = gpu.begin_batch().expect("b");
+            for (_, _, _, dn) in &layers {
+                dn.forward(&gpu, &b, s.swiglu.as_slice(), s.delta.as_slice(), rows_dit)
+                    .expect("dn");
+            }
+            b.commit_and_wait().expect("w");
+        });
+        let non_gemm_ms = time_ms(&|| {
+            let b = gpu.begin_batch().expect("b");
+            for l in 0..16usize {
+                gpu.bf16()
+                    .rmsnorm_bf16(
+                        &b,
+                        s.hidden.as_slice(),
+                        &norm_w,
+                        s.norm_out.as_slice(),
+                        rows_dit,
+                        h,
+                        1e-6,
+                    )
+                    .expect("norm");
+                gpu.fused_rope_dit_sdpa_bf16(
+                    &b,
+                    s.qkv.as_slice(),
+                    rope_dit.cos.as_slice(),
+                    rope_dit.sin.as_slice(),
+                    s.attn_out.as_slice(),
+                    2,
+                    seq_dit,
+                    16,
+                    96,
+                    if l < 5 { Some((3, 19)) } else { None },
+                );
+                gpu.bf16()
+                    .add_rmsnorm_bf16(
+                        &b,
+                        s.hidden.as_slice(),
+                        s.delta.as_slice(),
+                        &norm_w,
+                        s.hidden.as_slice(),
+                        s.norm_out.as_slice(),
+                        1.0,
+                        rows_dit,
+                        h,
+                        1e-6,
+                    )
+                    .expect("add_norm");
+                gpu.bf16()
+                    .swiglu_split_bf16(
+                        &b,
+                        s.gate_up.as_slice(),
+                        s.swiglu.as_slice(),
+                        rows_dit,
+                        ffn_dit,
+                    )
+                    .expect("swiglu");
+            }
+            b.commit_and_wait().expect("w");
+        });
+        let gemm_sum = qkv_ms + o_ms + gu_ms + dn_ms;
+        println!(
+            "{label:<4} | qkv(46x1536x4608)={qkv_ms:5.2}ms | o(46x1536x1536)={o_ms:5.2}ms | \
+             gu(46x1536x12288)={gu_ms:5.2}ms | dn(46x6144x1536)={dn_ms:5.2}ms | \
+             GEMM={gemm_sum:5.2}ms | non-GEMM={non_gemm_ms:4.2}ms"
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if let Ok(dir) = std::env::var("GROOVA_MODEL_DIR")
-        && !dir.is_empty()
+    if args.iter().any(|a| a == "--profile") {
+        bench_profile_dit_breakdown();
+        return;
+    }
+    let arg_val = |flag: &str| -> Option<String> {
+        args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+    };
+    let steps = arg_val("--steps")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(20);
+    let out_wav = arg_val("--out");
+    let model_dir = arg_val("--model-dir").or_else(|| {
+        std::env::var("GROOVA_MODEL_DIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
+    if let Some(dir) = model_dir
         && !args.iter().any(|a| a == "--synthetic")
     {
-        bench_real_checkpoint(&dir);
+        bench_real_checkpoint(&dir, steps, out_wav.as_deref());
     } else {
         bench_synthetic_full_dimensions();
     }

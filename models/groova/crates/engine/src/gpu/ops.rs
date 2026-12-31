@@ -153,6 +153,46 @@ impl GroovaGpu {
         batch.dispatch_threadgroups((num_heads, seq_len, batch_size), (32, 1, 1));
     }
 
+    /// Fused QKV-split + RoPE + SRAM-cached bidirectional MHA SDPA (`seq_len <= 32`,
+    /// `head_dim <= 128`). Eliminates all intermediate Q/K/V global memory traffic.
+    pub fn fused_rope_dit_sdpa_bf16(
+        &self,
+        batch: &ScopedBatch,
+        qkv: BufferSlice<'_>,
+        cos_tbl: BufferSlice<'_>,
+        sin_tbl: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        batch_size: usize,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+        cond_free_range: Option<(usize, usize)>,
+    ) {
+        if batch_size == 0 || seq_len == 0 || num_heads == 0 {
+            return;
+        }
+        let (cond_free, cond_start, cond_end) = match cond_free_range {
+            Some((s, e)) => (1u32, s as u32, e as u32),
+            None => (0u32, 0u32, 0u32),
+        };
+        let scale = 1.0_f32 / (head_dim as f32).sqrt();
+
+        batch.set_pipeline(&self.fused_rope_dit_sdpa_bf16);
+        batch.set_slice(0, qkv);
+        batch.set_slice(1, cos_tbl);
+        batch.set_slice(2, sin_tbl);
+        batch.set_slice(3, out);
+        batch.set_bytes(4, &(batch_size as u32));
+        batch.set_bytes(5, &(seq_len as u32));
+        batch.set_bytes(6, &(num_heads as u32));
+        batch.set_bytes(7, &(head_dim as u32));
+        batch.set_bytes(8, &cond_free);
+        batch.set_bytes(9, &cond_start);
+        batch.set_bytes(10, &cond_end);
+        batch.set_bytes(11, &scale);
+        batch.dispatch_threadgroups((num_heads, batch_size, 1), (128, 1, 1));
+    }
+
     /// Applies time-dependent per-channel history conditioning noise in FP32 and outputs BF16.
     pub fn history_noise_bf16(
         &self,

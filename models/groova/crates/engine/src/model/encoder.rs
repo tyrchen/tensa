@@ -217,36 +217,51 @@ impl AudioFeatureEncoder {
                 scratch.qkv.as_slice(),
                 seq,
             )?;
-            gpu.split_qkv_rope_kv_bf16(
-                batch,
-                scratch.qkv.as_slice(),
-                scratch.q.as_slice(),
-                scratch.k.as_slice(),
-                scratch.v.as_slice(),
-                self.rope.cos.as_slice(),
-                self.rope.sin.as_slice(),
-                None,
-                1,
-                seq,
-                self.cfg.num_attention_heads,
-                self.cfg.num_key_value_heads,
-                hd,
-                0,
-                true,
-                false,
-            );
-            gpu.dit_sdpa_bf16(
-                batch,
-                scratch.q.as_slice(),
-                scratch.k.as_slice(),
-                scratch.v.as_slice(),
-                scratch.attn_out.as_slice(),
-                1,
-                seq,
-                self.cfg.num_attention_heads,
-                hd,
-                None,
-            );
+            if seq <= 32 && self.cfg.num_attention_heads == self.cfg.num_key_value_heads {
+                gpu.fused_rope_dit_sdpa_bf16(
+                    batch,
+                    scratch.qkv.as_slice(),
+                    self.rope.cos.as_slice(),
+                    self.rope.sin.as_slice(),
+                    scratch.attn_out.as_slice(),
+                    1,
+                    seq,
+                    self.cfg.num_attention_heads,
+                    hd,
+                    None,
+                );
+            } else {
+                gpu.split_qkv_rope_kv_bf16(
+                    batch,
+                    scratch.qkv.as_slice(),
+                    scratch.q.as_slice(),
+                    scratch.k.as_slice(),
+                    scratch.v.as_slice(),
+                    self.rope.cos.as_slice(),
+                    self.rope.sin.as_slice(),
+                    None,
+                    1,
+                    seq,
+                    self.cfg.num_attention_heads,
+                    self.cfg.num_key_value_heads,
+                    hd,
+                    0,
+                    true,
+                    false,
+                );
+                gpu.dit_sdpa_bf16(
+                    batch,
+                    scratch.q.as_slice(),
+                    scratch.k.as_slice(),
+                    scratch.v.as_slice(),
+                    scratch.attn_out.as_slice(),
+                    1,
+                    seq,
+                    self.cfg.num_attention_heads,
+                    hd,
+                    None,
+                );
+            }
             layer.o_proj.forward(
                 gpu,
                 batch,

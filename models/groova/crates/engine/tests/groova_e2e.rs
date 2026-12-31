@@ -1440,7 +1440,7 @@ fn test_cuda_source_abi_hygiene_and_boundary_validation() {
     let cu_src = include_str!("../cuda/groova_kernels.cu");
     let kernel_count = cu_src.matches("TENSA_KERNEL ").count();
     let grid_param_count = cu_src.matches("TENSA_GRID_PARAM,").count();
-    assert_eq!(kernel_count, 20, "expected 20 CUDA kernels");
+    assert_eq!(kernel_count, 21, "expected 21 CUDA kernels");
     assert_eq!(
         grid_param_count, kernel_count,
         "every CUDA kernel must take TENSA_GRID_PARAM"
@@ -1495,4 +1495,109 @@ fn test_cuda_source_abi_hygiene_and_boundary_validation() {
         }))
         .expect("parse msvae");
     assert!(bad_msvae.validate(64).is_err());
+
+    // Verify safe_join allows Hugging Face Hub `snapshots/<sha>/... -> ../../blobs/<hash>`
+    // symlinks while still rejecting escapes outside trusted checkpoint roots.
+    #[cfg(unix)]
+    {
+        let hub = TempDir::new().expect("hub dir");
+        let repo_dir = hub.path().join("models--inclusionAI--GroovaMusic");
+        let blobs_dir = repo_dir.join("blobs");
+        let snap_dir = repo_dir.join("snapshots").join("rev1");
+        fs::create_dir_all(&blobs_dir).expect("blobs");
+        fs::create_dir_all(&snap_dir).expect("snap");
+        let blob_file = blobs_dir.join("abc123");
+        fs::write(&blob_file, b"{}").expect("blob");
+        std::os::unix::fs::symlink("../../blobs/abc123", snap_dir.join("config.json"))
+            .expect("hf symlink");
+        let joined = tensa_groova::core::safe_join(&snap_dir, "config.json").expect("allow blob");
+        assert_eq!(joined, fs::canonicalize(&blob_file).expect("canon"));
+
+        let outside = TempDir::new().expect("outside");
+        let secret = outside.path().join("secret.json");
+        fs::write(&secret, b"{}").expect("secret");
+        std::os::unix::fs::symlink(&secret, snap_dir.join("escape.json")).expect("escape symlink");
+        assert!(tensa_groova::core::safe_join(&snap_dir, "escape.json").is_err());
+    }
+}
+
+#[test]
+fn test_gpu_fused_rope_dit_sdpa_matches_unfused_reference() {
+    let gpu = GroovaGpu::new().expect("open gpu");
+    let bsz = 2usize;
+    let seq = 23usize;
+    let heads = 16usize;
+    let hd = 96usize;
+    let qkv_f = lcg_vec(71, bsz * seq * 3 * heads * hd, 0.4);
+    let qkv_buf = gpu.buffer_from_f32_as_bf16(&qkv_f).expect("qkv");
+    let rope = tensa_groova::model::RopeTables::build(&gpu, 64, hd, 10_000.0).expect("rope");
+
+    let q_buf = gpu.alloc_buffer(bsz * seq * heads * hd * 2).expect("q");
+    let k_buf = gpu.alloc_buffer(bsz * seq * heads * hd * 2).expect("k");
+    let v_buf = gpu.alloc_buffer(bsz * seq * heads * hd * 2).expect("v");
+    let ref_out = gpu.alloc_buffer(bsz * seq * heads * hd * 2).expect("ref");
+    let fused_out = gpu.alloc_buffer(bsz * seq * heads * hd * 2).expect("fused");
+
+    for cond_free in [None, Some((3usize, 19usize))] {
+        let batch = gpu.begin_batch().expect("batch");
+        gpu.split_qkv_rope_kv_bf16(
+            &batch,
+            qkv_buf.as_slice(),
+            q_buf.as_slice(),
+            k_buf.as_slice(),
+            v_buf.as_slice(),
+            rope.cos.as_slice(),
+            rope.sin.as_slice(),
+            None,
+            bsz,
+            seq,
+            heads,
+            heads,
+            hd,
+            0,
+            true,
+            false,
+        );
+        gpu.dit_sdpa_bf16(
+            &batch,
+            q_buf.as_slice(),
+            k_buf.as_slice(),
+            v_buf.as_slice(),
+            ref_out.as_slice(),
+            bsz,
+            seq,
+            heads,
+            hd,
+            cond_free,
+        );
+        gpu.fused_rope_dit_sdpa_bf16(
+            &batch,
+            qkv_buf.as_slice(),
+            rope.cos.as_slice(),
+            rope.sin.as_slice(),
+            fused_out.as_slice(),
+            bsz,
+            seq,
+            heads,
+            hd,
+            cond_free,
+        );
+        batch.commit_and_wait().expect("wait");
+
+        let got_ref = gpu
+            .read_bf16_as_f32(&ref_out, bsz * seq * heads * hd)
+            .expect("read ref");
+        let got_fused = gpu
+            .read_bf16_as_f32(&fused_out, bsz * seq * heads * hd)
+            .expect("read fused");
+        let max_err = got_ref
+            .iter()
+            .zip(got_fused.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_err < 1.5e-2,
+            "fused_rope_dit_sdpa cond_free={cond_free:?} max_err={max_err:.6}"
+        );
+    }
 }

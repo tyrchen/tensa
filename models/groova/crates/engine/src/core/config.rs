@@ -186,14 +186,21 @@ pub fn safe_join(root_dir: &Path, rel: &str) -> Result<PathBuf> {
             }
         }
     }
-    let joined = root_dir.join(rel_path);
+    let allowed_roots = tensa_core::allowed_checkpoint_roots(root_dir).map_err(|err| {
+        GroovaError::Config(format!(
+            "cannot resolve allowed checkpoint roots for '{}': {err}",
+            root_dir.display()
+        ))
+    })?;
+    let root_canon = allowed_roots.first().map_or(root_dir, PathBuf::as_path);
+    let joined = root_canon.join(rel_path);
     let canon = fs::canonicalize(&joined).map_err(|err| {
         GroovaError::Config(format!(
             "required checkpoint file '{}' not accessible: {err}",
             joined.display()
         ))
     })?;
-    if !canon.starts_with(root_dir) {
+    if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
         return Err(GroovaError::Config(format!(
             "manifest path '{}' escapes checkpoint root",
             rel

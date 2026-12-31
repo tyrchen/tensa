@@ -251,6 +251,118 @@ TENSA_KERNEL groova_dit_sdpa_bf16(
     }
 }
 
+TENSA_KERNEL groova_fused_rope_dit_sdpa_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ qkv,
+    const float* __restrict__ cos_tbl,
+    const float* __restrict__ sin_tbl,
+    bf16_t* __restrict__ out,
+    uint batch_size,
+    uint seq_len,
+    uint num_heads,
+    uint head_dim,
+    uint cond_free,
+    uint cond_start,
+    uint cond_end,
+    float scale
+) {
+    const uint3 blk = threadgroup_position_in_grid();
+    const uint h = blk.x;
+    const uint b = blk.y;
+    const uint warp = threadIdx.x >> 5;
+    const uint lane = threadIdx.x & 31u;
+    if (h >= num_heads || b >= batch_size || seq_len > 32u || head_dim > 128u) return;
+
+    const uint half_d = head_dim >> 1;
+    const uint qkv_stride = 3u * num_heads * head_dim;
+    const ulong base_qkv_b = static_cast<ulong>(b) * seq_len * qkv_stride;
+    const ulong k_head_off = static_cast<ulong>(num_heads + h) * head_dim;
+    const ulong v_head_off = static_cast<ulong>(2u * num_heads + h) * head_dim;
+    const ulong q_head_off = static_cast<ulong>(h) * head_dim;
+
+    __shared__ bf16_t sK[32 * 128];
+    __shared__ bf16_t sV[32 * 128];
+
+    for (uint ki = warp; ki < seq_len; ki += 4u) {
+        const bf16_t* row_ptr = qkv + base_qkv_b + static_cast<ulong>(ki) * qkv_stride;
+        const bf16_t* src_k = row_ptr + k_head_off;
+        const bf16_t* src_v = row_ptr + v_head_off;
+        const ulong r_base = static_cast<ulong>(ki) * half_d;
+        const uint s_base = ki * head_dim;
+        for (uint d = lane; d < half_d; d += 32u) {
+            const float c0 = cos_tbl[r_base + d];
+            const float s0 = sin_tbl[r_base + d];
+            const float k0 = bf16_to_f32(src_k[d]);
+            const float k1 = bf16_to_f32(src_k[d + half_d]);
+            sK[s_base + d] = f32_to_bf16(k0 * c0 - k1 * s0);
+            sK[s_base + d + half_d] = f32_to_bf16(k1 * c0 + k0 * s0);
+            sV[s_base + d] = src_v[d];
+            sV[s_base + d + half_d] = src_v[d + half_d];
+        }
+    }
+    __syncthreads();
+
+    const uint d_iters = (head_dim + 31u) / 32u;
+    const ulong base_out_b = static_cast<ulong>(b) * seq_len * num_heads * head_dim;
+
+    for (uint qi = warp; qi < seq_len; qi += 4u) {
+        const bf16_t* src_q = qkv + base_qkv_b + static_cast<ulong>(qi) * qkv_stride + q_head_off;
+        const ulong r_base = static_cast<ulong>(qi) * half_d;
+        float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint i = 0u; i < d_iters; ++i) {
+            const uint d = lane + i * 32u;
+            if (d < half_d) {
+                const float x0 = bf16_to_f32(src_q[d]);
+                const float x1 = bf16_to_f32(src_q[d + half_d]);
+                const float c0 = cos_tbl[r_base + d];
+                const float s0 = sin_tbl[r_base + d];
+                q_reg[i] = (x0 * c0 - x1 * s0) * scale;
+            } else if (d < head_dim) {
+                const uint d0 = d - half_d;
+                const float x0 = bf16_to_f32(src_q[d0]);
+                const float x1 = bf16_to_f32(src_q[d]);
+                const float c0 = cos_tbl[r_base + d0];
+                const float s0 = sin_tbl[r_base + d0];
+                q_reg[i] = (x1 * c0 + x0 * s0) * scale;
+            }
+        }
+
+        const bool q_is_non_hist = (cond_free != 0u) && (qi < cond_start || qi >= cond_end);
+        float m_val = -INFINITY;
+        float l_val = 0.0f;
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        for (uint ki = 0u; ki < seq_len; ++ki) {
+            if (q_is_non_hist && ki >= cond_start && ki < cond_end) continue;
+            const uint s_base = ki * head_dim;
+            float dot_val = 0.0f;
+            for (uint i = 0u; i < d_iters; ++i) {
+                const uint d = lane + i * 32u;
+                if (d < head_dim) dot_val = fmaf(q_reg[i], bf16_to_f32(sK[s_base + d]), dot_val);
+            }
+            const float score = simd_sum(dot_val);
+            const float m_new = fmaxf(m_val, score);
+            const float alpha = (l_val == 0.0f) ? 0.0f : expf(m_val - m_new);
+            const float p = expf(score - m_new);
+            l_val = l_val * alpha + p;
+            for (uint i = 0u; i < d_iters; ++i) {
+                const uint d = lane + i * 32u;
+                const float vv = (d < head_dim) ? bf16_to_f32(sV[s_base + d]) : 0.0f;
+                acc[i] = fmaf(acc[i], alpha, p * vv);
+            }
+            m_val = m_new;
+        }
+
+        const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+        bf16_t* o_row =
+            out + base_out_b + (static_cast<ulong>(qi) * num_heads + h) * head_dim;
+        for (uint i = 0u; i < d_iters; ++i) {
+            const uint d = lane + i * 32u;
+            if (d < head_dim) o_row[d] = f32_to_bf16(acc[i] * inv_l);
+        }
+    }
+}
+
 TENSA_KERNEL groova_history_noise_bf16(
     TENSA_GRID_PARAM,
     const float* __restrict__ cond_f32,

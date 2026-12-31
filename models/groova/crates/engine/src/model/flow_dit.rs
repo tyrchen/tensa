@@ -612,41 +612,56 @@ impl FlowHeadDiT {
                     scratch.qkv.as_slice(),
                     cfg_rows,
                 )?;
-                gpu.split_qkv_rope_kv_bf16(
-                    batch,
-                    scratch.qkv.as_slice(),
-                    scratch.q.as_slice(),
-                    scratch.k.as_slice(),
-                    scratch.v.as_slice(),
-                    self.rope.cos.as_slice(),
-                    self.rope.sin.as_slice(),
-                    None,
-                    2,
-                    seq_len,
-                    self.cfg.num_heads,
-                    self.cfg.num_heads,
-                    hd,
-                    0,
-                    true,
-                    false,
-                );
                 let cond_free_range = if layer_idx < self.cfg.cond_free_layers {
                     Some((cond_start, cond_end))
                 } else {
                     None
                 };
-                gpu.dit_sdpa_bf16(
-                    batch,
-                    scratch.q.as_slice(),
-                    scratch.k.as_slice(),
-                    scratch.v.as_slice(),
-                    scratch.attn_out.as_slice(),
-                    2,
-                    seq_len,
-                    self.cfg.num_heads,
-                    hd,
-                    cond_free_range,
-                );
+                if seq_len <= 32 {
+                    gpu.fused_rope_dit_sdpa_bf16(
+                        batch,
+                        scratch.qkv.as_slice(),
+                        self.rope.cos.as_slice(),
+                        self.rope.sin.as_slice(),
+                        scratch.attn_out.as_slice(),
+                        2,
+                        seq_len,
+                        self.cfg.num_heads,
+                        hd,
+                        cond_free_range,
+                    );
+                } else {
+                    gpu.split_qkv_rope_kv_bf16(
+                        batch,
+                        scratch.qkv.as_slice(),
+                        scratch.q.as_slice(),
+                        scratch.k.as_slice(),
+                        scratch.v.as_slice(),
+                        self.rope.cos.as_slice(),
+                        self.rope.sin.as_slice(),
+                        None,
+                        2,
+                        seq_len,
+                        self.cfg.num_heads,
+                        self.cfg.num_heads,
+                        hd,
+                        0,
+                        true,
+                        false,
+                    );
+                    gpu.dit_sdpa_bf16(
+                        batch,
+                        scratch.q.as_slice(),
+                        scratch.k.as_slice(),
+                        scratch.v.as_slice(),
+                        scratch.attn_out.as_slice(),
+                        2,
+                        seq_len,
+                        self.cfg.num_heads,
+                        hd,
+                        cond_free_range,
+                    );
+                }
                 layer.o_proj.forward(
                     gpu,
                     batch,
