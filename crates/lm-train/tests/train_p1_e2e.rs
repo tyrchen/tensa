@@ -836,13 +836,7 @@ fn test_train_p1_shared_weight_bridge_metal() {
 
 #[cfg(feature = "cuda")]
 fn try_cuda_context() -> Option<Arc<tensa_cuda::CudaContext>> {
-    match tensa_cuda::CudaContext::with_ordinal(0) {
-        Ok(ctx) => Some(Arc::new(ctx)),
-        Err(err) => {
-            eprintln!("skipping CUDA test (no CUDA device available): {err}");
-            None
-        }
-    }
+    tensa_cuda::CudaContext::with_ordinal(0).ok().map(Arc::new)
 }
 
 #[cfg(feature = "cuda")]
