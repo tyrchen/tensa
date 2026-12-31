@@ -2752,6 +2752,15 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
         Ok(true)
     }
 
+    /// Returns `true` when this backend has the CUDA SM80+ Marlin MLX-Affine Q4 MoE kernels.
+    #[must_use]
+    pub const fn supports_mlx_marlin_moe(&self) -> bool {
+        self.mlx_marlin_up_relu2_b1.is_some()
+            && self.mlx_marlin_down_combine_b1.is_some()
+            && self.mlx_marlin_up_relu2_csr_32x64.is_some()
+            && self.mlx_marlin_down_csr_32x64_atomic.is_some()
+    }
+
     /// Encodes Marlin tile-repacked MLX-Affine Q4 2-matrix ReLU² MoE on CUDA SM80+:
     /// - `T == 1` (or without grouped scratch): 512-byte coalesced Marlin B=1 GEMV + direct atomic
     ///   Down (`mlx_moe_marlin_{up_relu2,down_combine}_b1_*`).
