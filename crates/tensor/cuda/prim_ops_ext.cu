@@ -163,13 +163,30 @@ TENSA_KERNEL prim_cat_slice_i32(
     int* dst,
     const ExtCatSliceParams p
 ) {
-    const uint total = p.outer * p.src_dim * p.inner;
-    const uint gid = thread_position_in_grid().x;
+    const ulong total = static_cast<ulong>(p.outer) * p.src_dim * p.inner;
+    const ulong gid = static_cast<ulong>(thread_position_in_grid().x);
     if (gid >= total) return;
-    const uint i = gid % p.inner;
-    const uint tmp = gid / p.inner;
-    const uint a = tmp % p.src_dim;
-    const uint o = tmp / p.src_dim;
+    const uint i = static_cast<uint>(gid % p.inner);
+    const ulong tmp = gid / p.inner;
+    const uint a = static_cast<uint>(tmp % p.src_dim);
+    const uint o = static_cast<uint>(tmp / p.src_dim);
+    const ulong dst_idx = (static_cast<ulong>(o) * p.dst_dim + (p.dst_offset + a)) * p.inner + i;
+    dst[dst_idx] = __ldg(src + gid);
+}
+
+TENSA_KERNEL prim_cat_slice_u16(
+    TENSA_GRID_PARAM,
+    const unsigned short* src,
+    unsigned short* dst,
+    const ExtCatSliceParams p
+) {
+    const ulong total = static_cast<ulong>(p.outer) * p.src_dim * p.inner;
+    const ulong gid = static_cast<ulong>(thread_position_in_grid().x);
+    if (gid >= total) return;
+    const uint i = static_cast<uint>(gid % p.inner);
+    const ulong tmp = gid / p.inner;
+    const uint a = static_cast<uint>(tmp % p.src_dim);
+    const uint o = static_cast<uint>(tmp / p.src_dim);
     const ulong dst_idx = (static_cast<ulong>(o) * p.dst_dim + (p.dst_offset + a)) * p.inner + i;
     dst[dst_idx] = __ldg(src + gid);
 }

@@ -184,8 +184,24 @@ kernel void prim_cat_slice_i32(
     constant ExtCatSliceParams& p [[buffer(2)]],
     uint gid [[thread_position_in_grid]]
 ) {
-    uint total = p.outer * p.src_dim * p.inner;
-    if (gid >= total) return;
+    ulong total = ulong(p.outer) * ulong(p.src_dim) * ulong(p.inner);
+    if (ulong(gid) >= total) return;
+    uint i = gid % p.inner;
+    uint tmp = gid / p.inner;
+    uint a = tmp % p.src_dim;
+    uint o = tmp / p.src_dim;
+    ulong dst_idx = (ulong(o) * p.dst_dim + (p.dst_offset + a)) * p.inner + i;
+    dst[dst_idx] = src[gid];
+}
+
+kernel void prim_cat_slice_u16(
+    device const ushort* src [[buffer(0)]],
+    device ushort* dst [[buffer(1)]],
+    constant ExtCatSliceParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.outer) * ulong(p.src_dim) * ulong(p.inner);
+    if (ulong(gid) >= total) return;
     uint i = gid % p.inner;
     uint tmp = gid / p.inner;
     uint a = tmp % p.src_dim;

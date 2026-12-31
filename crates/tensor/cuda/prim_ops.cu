@@ -641,6 +641,28 @@ TENSA_KERNEL prim_scatter_add_f32(
     }
 }
 
+TENSA_KERNEL prim_scatter_add_atomic_f32(
+    TENSA_GRID_PARAM,
+    const float* src,
+    const int* indices,
+    float* dst,
+    const IndexSelectParams p
+) {
+    const ulong total = static_cast<ulong>(p.outer) * p.idx_len * p.inner;
+    const ulong gid = static_cast<ulong>(thread_position_in_grid().x);
+    if (gid >= total) return;
+    const uint inner_i = static_cast<uint>(gid % p.inner);
+    const ulong tmp = gid / p.inner;
+    const uint k = static_cast<uint>(tmp % p.idx_len);
+    const uint o = static_cast<uint>(tmp / p.idx_len);
+    const int d_idx = __ldg(indices + k);
+    if (d_idx >= 0 && static_cast<uint>(d_idx) < p.src_dim) {
+        const ulong d_off =
+            (static_cast<ulong>(o) * p.src_dim + static_cast<uint>(d_idx)) * p.inner + inner_i;
+        atomicAdd(dst + d_off, __ldg(src + gid));
+    }
+}
+
 TENSA_KERNEL prim_gather_f32(
     TENSA_GRID_PARAM,
     const float* src,

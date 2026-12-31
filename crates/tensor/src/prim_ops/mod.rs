@@ -199,6 +199,7 @@ pub struct PrimOps<B: Backend> {
     pub(crate) philox_rng_f32: B::Kernel,
     pub(crate) index_select_f32: B::Kernel,
     pub(crate) scatter_add_f32: B::Kernel,
+    pub(crate) scatter_add_atomic_f32: Option<B::Kernel>,
     pub(crate) gather_f32: B::Kernel,
     pub(crate) bmm_f32: B::Kernel,
     pub(crate) bmm_nax_nn_f32: Option<B::Kernel>,

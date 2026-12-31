@@ -989,6 +989,39 @@ kernel void prim_scatter_add_f32(
     }
 }
 
+static inline void prim_atomic_add_f32(device atomic_uint* addr, float val) {
+    uint old_bits = atomic_load_explicit(addr, memory_order_relaxed);
+    while (true) {
+        uint new_bits = as_type<uint>(as_type<float>(old_bits) + val);
+        if (atomic_compare_exchange_weak_explicit(
+                addr, &old_bits, new_bits, memory_order_relaxed, memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
+/// Full-grid parallel scatter-add along axis: parallel over `(outer, idx_len, inner)` so narrow
+/// `(outer * inner)` reductions such as Embedding / pruned-joiner backward saturate all GPU cores.
+kernel void prim_scatter_add_atomic_f32(
+    device const float* src [[buffer(0)]],
+    device const int* indices [[buffer(1)]],
+    device atomic_uint* dst [[buffer(2)]],
+    constant IndexSelectParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.outer) * ulong(p.idx_len) * ulong(p.inner);
+    if (ulong(gid) >= total) return;
+    uint inner_i = gid % p.inner;
+    uint tmp = gid / p.inner;
+    uint k = tmp % p.idx_len;
+    uint o = tmp / p.idx_len;
+    int d_idx = indices[k];
+    if (d_idx >= 0 && uint(d_idx) < p.src_dim) {
+        ulong d_off = (ulong(o) * ulong(p.src_dim) + ulong(uint(d_idx))) * ulong(p.inner) + ulong(inner_i);
+        prim_atomic_add_f32(dst + d_off, src[gid]);
+    }
+}
+
 kernel void prim_gather_f32(
     device const float* src [[buffer(0)]],
     device const int* indices [[buffer(1)]],

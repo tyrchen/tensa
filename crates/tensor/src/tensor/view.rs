@@ -251,8 +251,8 @@ impl<B: PrimBackend> Tensor<B> {
             ))?;
             return Ok(dst);
         }
-        if self.dtype == DType::I32 {
-            let dst = Self::alloc_uninit(&self.device, self.shape().clone(), DType::I32)?;
+        if self.dtype == DType::I32 || self.dtype == DType::U32 {
+            let dst = Self::alloc_uninit(&self.device, self.shape().clone(), self.dtype)?;
             self.device.enqueue(QueuedPrim::Ext(
                 crate::prim_ops::ext::ExtQueuedPrim::StridedCopyI32 {
                     src: Arc::clone(&self.storage),
@@ -263,7 +263,7 @@ impl<B: PrimBackend> Tensor<B> {
             return Ok(dst);
         }
         Err(TensorError::DType {
-            expected: "F32, BF16, F16, or I32",
+            expected: "F32, BF16, F16, I32, or U32",
             got: self.dtype,
         })
     }
@@ -377,64 +377,20 @@ impl<B: PrimBackend> Tensor<B> {
         }
         let mut out_dims = first.dims().to_vec();
         out_dims[ax] = total_ax;
-        if dtype == DType::I32 {
-            let outer: usize = out_dims[..ax].iter().product();
-            let inner: usize = out_dims[ax + 1..].iter().product();
-            let out = Self::alloc_uninit(&first.device, out_dims, DType::I32)?;
-            let mut ax_cursor = 0_usize;
-            for t in tensors {
-                let t_ax = t.dims()[ax];
-                if t_ax == 0 || outer == 0 || inner == 0 {
-                    ax_cursor += t_ax;
-                    continue;
-                }
-                let mut src_c = t.contiguous()?;
-                if !first.device.same_backend(&src_c.device) {
-                    let host = src_c.to_vec_i32()?;
-                    src_c = Self::from_slice_i32(&first.device, &host, src_c.dims())?;
-                } else if !first.device.same_queue(&src_c.device) {
-                    src_c.device.flush()?;
-                }
-                first.device.enqueue(QueuedPrim::Ext(
-                    crate::prim_ops::ext::ExtQueuedPrim::CatSliceI32 {
-                        src: Arc::clone(&src_c.storage),
-                        dst: Arc::clone(&out.storage),
-                        params: crate::prim_ops::ext::ExtCatSliceParams {
-                            outer: u32::try_from(outer).map_err(|_| {
-                                TensorError::InvalidArg(format!("cat outer={outer} exceeds u32"))
-                            })?,
-                            src_dim: u32::try_from(t_ax).map_err(|_| {
-                                TensorError::InvalidArg(format!("cat src_dim={t_ax} exceeds u32"))
-                            })?,
-                            dst_dim: u32::try_from(total_ax).map_err(|_| {
-                                TensorError::InvalidArg(format!(
-                                    "cat dst_dim={total_ax} exceeds u32"
-                                ))
-                            })?,
-                            dst_offset: u32::try_from(ax_cursor).map_err(|_| {
-                                TensorError::InvalidArg(format!(
-                                    "cat dst_offset={ax_cursor} exceeds u32"
-                                ))
-                            })?,
-                            inner: u32::try_from(inner).map_err(|_| {
-                                TensorError::InvalidArg(format!("cat inner={inner} exceeds u32"))
-                            })?,
-                            _pad0: 0,
-                            _pad1: 0,
-                            _pad2: 0,
-                        },
-                    },
-                ))?;
-                ax_cursor += t_ax;
-            }
-            return Ok(out);
-        }
-
-        // Zero-sync GPU concatenation: scatter each slice into disjoint [ax_cursor..ax_cursor+t_ax]
-        // offsets of a zeroed GPU buffer via QueuedPrim::ScatterAdd (no host sync or CPU copy).
         let outer: usize = out_dims[..ax].iter().product();
         let inner: usize = out_dims[ax + 1..].iter().product();
-        let out = Self::zeros(&first.device, out_dims, DType::F32)?;
+        let is_u16 = matches!(dtype, DType::BF16 | DType::F16);
+        let is_u32 = matches!(dtype, DType::F32 | DType::I32 | DType::U32);
+        if !is_u16 && !is_u32 {
+            return Err(TensorError::DType {
+                expected: "F32, BF16, F16, I32, or U32",
+                got: dtype,
+            });
+        }
+
+        // Zero-sync full-grid GPU slice copy (`CatSliceI32` for 32-bit, `CatSliceU16` for 16-bit)
+        // in native dtype — zero BF16->F32 upcast, zero host index upload, full SM occupancy.
+        let out = Self::alloc_uninit(&first.device, out_dims, dtype)?;
         let mut ax_cursor = 0_usize;
         for t in tensors {
             let t_ax = t.dims()[ax];
@@ -442,35 +398,58 @@ impl<B: PrimBackend> Tensor<B> {
                 ax_cursor += t_ax;
                 continue;
             }
-            let mut src_c = if t.dtype == DType::F32 {
-                t.contiguous()?
-            } else {
-                t.to_dtype(DType::F32)?.contiguous()?
-            };
+            let mut src_c = t.contiguous()?;
             if !first.device.same_backend(&src_c.device) {
-                let host = src_c.to_vec_f32()?;
-                src_c = Self::from_slice_f32(&first.device, &host, src_c.dims())?;
+                if dtype == DType::I32 {
+                    let host = src_c.to_vec_i32()?;
+                    src_c = Self::from_slice_i32(&first.device, &host, src_c.dims())?;
+                } else {
+                    let host = src_c.to_vec_f32()?;
+                    src_c = Self::from_slice_f32(&first.device, &host, src_c.dims())?;
+                    if dtype != DType::F32 {
+                        src_c = src_c.to_dtype(dtype)?;
+                    }
+                }
             } else if !first.device.same_queue(&src_c.device) {
                 src_c.device.flush()?;
             }
-            let idx_v: Vec<i32> = (ax_cursor..ax_cursor + t_ax).map(|i| i as i32).collect();
-            let idx = Self::from_slice_i32(&first.device, &idx_v, [t_ax])?;
-            first.device.enqueue(QueuedPrim::ScatterAdd {
-                src: Arc::clone(&src_c.storage),
-                indices: Arc::clone(&idx.storage),
-                dst: Arc::clone(&out.storage),
-                outer,
-                dst_dim: total_ax,
-                idx_len: t_ax,
-                inner,
-            })?;
+            let params = crate::prim_ops::ext::ExtCatSliceParams {
+                outer: u32::try_from(outer).map_err(|_| {
+                    TensorError::InvalidArg(format!("cat outer={outer} exceeds u32"))
+                })?,
+                src_dim: u32::try_from(t_ax).map_err(|_| {
+                    TensorError::InvalidArg(format!("cat src_dim={t_ax} exceeds u32"))
+                })?,
+                dst_dim: u32::try_from(total_ax).map_err(|_| {
+                    TensorError::InvalidArg(format!("cat dst_dim={total_ax} exceeds u32"))
+                })?,
+                dst_offset: u32::try_from(ax_cursor).map_err(|_| {
+                    TensorError::InvalidArg(format!("cat dst_offset={ax_cursor} exceeds u32"))
+                })?,
+                inner: u32::try_from(inner).map_err(|_| {
+                    TensorError::InvalidArg(format!("cat inner={inner} exceeds u32"))
+                })?,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let prim = if is_u16 {
+                crate::prim_ops::ext::ExtQueuedPrim::CatSliceU16 {
+                    src: Arc::clone(&src_c.storage),
+                    dst: Arc::clone(&out.storage),
+                    params,
+                }
+            } else {
+                crate::prim_ops::ext::ExtQueuedPrim::CatSliceI32 {
+                    src: Arc::clone(&src_c.storage),
+                    dst: Arc::clone(&out.storage),
+                    params,
+                }
+            };
+            first.device.enqueue(QueuedPrim::Ext(prim))?;
             ax_cursor += t_ax;
         }
-        if dtype == DType::F32 {
-            Ok(out)
-        } else {
-            out.to_dtype(dtype)
-        }
+        Ok(out)
     }
 
     /// Stacks equal-shaped `tensors` along a newly inserted axis `dim`.
@@ -543,13 +522,17 @@ impl<B: PrimBackend> Tensor<B> {
             return self.contiguous();
         }
         let orig_dtype = self.dtype;
-        // Zero-sync GPU constant padding applied per non-zero padded axis via
-        // QueuedPrim::ScatterAdd.
-        let mut cur = if orig_dtype == DType::F32 {
-            self.contiguous()?
-        } else {
-            self.to_dtype(DType::F32)?.contiguous()?
-        };
+        let is_u16 = matches!(orig_dtype, DType::BF16 | DType::F16);
+        let is_u32 = matches!(orig_dtype, DType::F32 | DType::I32 | DType::U32);
+        if !is_u16 && !is_u32 {
+            return Err(TensorError::DType {
+                expected: "F32, BF16, F16, I32, or U32",
+                got: orig_dtype,
+            });
+        }
+        // Zero-sync native-dtype GPU padding via full-grid `CatSliceI32` / `CatSliceU16`
+        // (zero BF16->F32 upcast, zero host index upload, full SM occupancy).
+        let mut cur = self.contiguous()?;
         for (ax, &(before, after)) in pads.iter().enumerate() {
             if before == 0 && after == 0 {
                 continue;
@@ -561,14 +544,25 @@ impl<B: PrimBackend> Tensor<B> {
             let outer: usize = next_dims[..ax].iter().product();
             let inner: usize = next_dims[ax + 1..].iter().product();
             if value != 0.0 {
-                // Concatenate constant padding slabs via zero-sync GPU `cat` so interior
-                // elements are copied bit-exact without floating-point `(x - v) + v` rounding
-                // or overflow when `value` is large or non-finite.
+                let make_fill = |dims: Vec<usize>| -> Result<Self> {
+                    if orig_dtype == DType::I32 {
+                        let n: usize = dims.iter().product();
+                        #[allow(clippy::cast_possible_truncation)]
+                        let v = value as i32;
+                        return Self::from_slice_i32(&self.device, &vec![v; n], dims);
+                    }
+                    let fill = Self::full(&self.device, dims, value)?;
+                    if orig_dtype == DType::F32 {
+                        Ok(fill)
+                    } else {
+                        fill.to_dtype(orig_dtype)
+                    }
+                };
                 let mut pieces = Vec::with_capacity(3);
                 if before > 0 {
                     let mut b_dims = cur.dims().to_vec();
                     b_dims[ax] = before;
-                    pieces.push(Self::full(&self.device, b_dims, value)?);
+                    pieces.push(make_fill(b_dims)?);
                 }
                 if cur_len > 0 {
                     pieces.push(cur);
@@ -576,33 +570,52 @@ impl<B: PrimBackend> Tensor<B> {
                 if after > 0 {
                     let mut a_dims = next_dims.clone();
                     a_dims[ax] = after;
-                    pieces.push(Self::full(&self.device, a_dims, value)?);
+                    pieces.push(make_fill(a_dims)?);
                 }
                 let refs: Vec<&Self> = pieces.iter().collect();
                 cur = Self::cat(&refs, ax as i32)?;
                 continue;
             }
-            let dst = Self::zeros(&self.device, next_dims, DType::F32)?;
+            let dst = Self::zeros(&self.device, next_dims, orig_dtype)?;
             if cur_len > 0 && outer > 0 && inner > 0 {
-                let idx_v: Vec<i32> = (before..before + cur_len).map(|i| i as i32).collect();
-                let idx = Self::from_slice_i32(&self.device, &idx_v, [cur_len])?;
-                self.device.enqueue(QueuedPrim::ScatterAdd {
-                    src: Arc::clone(&cur.storage),
-                    indices: Arc::clone(&idx.storage),
-                    dst: Arc::clone(&dst.storage),
-                    outer,
-                    dst_dim,
-                    idx_len: cur_len,
-                    inner,
-                })?;
+                let params = crate::prim_ops::ext::ExtCatSliceParams {
+                    outer: u32::try_from(outer).map_err(|_| {
+                        TensorError::InvalidArg(format!("pad outer={outer} exceeds u32"))
+                    })?,
+                    src_dim: u32::try_from(cur_len).map_err(|_| {
+                        TensorError::InvalidArg(format!("pad src_dim={cur_len} exceeds u32"))
+                    })?,
+                    dst_dim: u32::try_from(dst_dim).map_err(|_| {
+                        TensorError::InvalidArg(format!("pad dst_dim={dst_dim} exceeds u32"))
+                    })?,
+                    dst_offset: u32::try_from(before).map_err(|_| {
+                        TensorError::InvalidArg(format!("pad dst_offset={before} exceeds u32"))
+                    })?,
+                    inner: u32::try_from(inner).map_err(|_| {
+                        TensorError::InvalidArg(format!("pad inner={inner} exceeds u32"))
+                    })?,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                };
+                let prim = if is_u16 {
+                    crate::prim_ops::ext::ExtQueuedPrim::CatSliceU16 {
+                        src: Arc::clone(&cur.storage),
+                        dst: Arc::clone(&dst.storage),
+                        params,
+                    }
+                } else {
+                    crate::prim_ops::ext::ExtQueuedPrim::CatSliceI32 {
+                        src: Arc::clone(&cur.storage),
+                        dst: Arc::clone(&dst.storage),
+                        params,
+                    }
+                };
+                self.device.enqueue(QueuedPrim::Ext(prim))?;
             }
             cur = dst;
         }
-        if orig_dtype == DType::F32 {
-            Ok(cur)
-        } else {
-            cur.to_dtype(orig_dtype)
-        }
+        Ok(cur)
     }
 
     /// Returns the lower triangular part of the last two matrix axes (`col <= row + diagonal`).

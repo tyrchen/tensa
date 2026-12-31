@@ -30,6 +30,11 @@ pub(crate) enum ExtQueuedPrim<B: Backend> {
         dst: Arc<PooledBuffer<B>>,
         params: ExtCatSliceParams,
     },
+    CatSliceU16 {
+        src: Arc<PooledBuffer<B>>,
+        dst: Arc<PooledBuffer<B>>,
+        params: ExtCatSliceParams,
+    },
     TriangularMask {
         src: Arc<PooledBuffer<B>>,
         dst: Arc<PooledBuffer<B>>,
@@ -161,6 +166,9 @@ impl<B: Backend> ExtQueuedPrim<B> {
             }
             Self::CatSliceI32 { src, dst, params } => {
                 ext.encode_cat_slice_i32(cmd, src.view()?, dst.view()?, *params)
+            }
+            Self::CatSliceU16 { src, dst, params } => {
+                ext.encode_cat_slice_u16(cmd, src.view()?, dst.view()?, *params)
             }
             Self::TriangularMask { src, dst, params } => {
                 ext.encode_triangular_mask_f32(cmd, src.view()?, dst.view()?, *params)
@@ -325,7 +333,7 @@ impl<B: Backend> ExtQueuedPrim<B> {
                 on_read(id(x));
                 on_write(id(col));
             }
-            Self::CatSliceI32 { src, dst, .. } => {
+            Self::CatSliceI32 { src, dst, .. } | Self::CatSliceU16 { src, dst, .. } => {
                 on_read(id(src));
                 on_read(id(dst));
                 on_write(id(dst));
@@ -437,6 +445,7 @@ impl<B: Backend> ExtQueuedPrim<B> {
             Self::StridedCopyU16 { src, dst, .. }
             | Self::StridedCopyI32 { src, dst, .. }
             | Self::CatSliceI32 { src, dst, .. }
+            | Self::CatSliceU16 { src, dst, .. }
             | Self::TriangularMask { src, dst, .. }
             | Self::CastF32ToI32 { src, dst, .. }
             | Self::Cumsum { src, dst, .. }
@@ -501,6 +510,7 @@ pub(crate) struct ExtPrimOps<B: Backend> {
     strided_copy_u16: B::Kernel,
     strided_copy_i32: B::Kernel,
     cat_slice_i32: B::Kernel,
+    cat_slice_u16: B::Kernel,
     triangular_mask_f32: B::Kernel,
     cast_f32_to_i32: B::Kernel,
     cumsum_f32: B::Kernel,
@@ -534,6 +544,7 @@ impl<B: Backend> ExtPrimOps<B> {
             strided_copy_u16: lib.kernel("prim_strided_copy_u16")?,
             strided_copy_i32: lib.kernel("prim_strided_copy_i32")?,
             cat_slice_i32: lib.kernel("prim_cat_slice_i32")?,
+            cat_slice_u16: lib.kernel("prim_cat_slice_u16")?,
             triangular_mask_f32: lib.kernel("prim_triangular_mask_f32")?,
             cast_f32_to_i32: lib.kernel("prim_cast_f32_to_i32")?,
             cumsum_f32: lib.kernel("prim_cumsum_f32")?,
@@ -620,6 +631,24 @@ impl<B: Backend> ExtPrimOps<B> {
             return Ok(());
         }
         cmd.set_kernel(&self.cat_slice_i32)?;
+        cmd.set_buffer(0, src)?;
+        cmd.set_buffer(1, dst)?;
+        cmd.set_bytes(2, &p)?;
+        dispatch_1d::<B>(cmd, total)
+    }
+
+    pub(crate) fn encode_cat_slice_u16(
+        &self,
+        cmd: &mut B::Batch,
+        src: B::View<'_>,
+        dst: B::View<'_>,
+        p: ExtCatSliceParams,
+    ) -> Result<()> {
+        let total = (p.outer as usize) * (p.src_dim as usize) * (p.inner as usize);
+        if total == 0 {
+            return Ok(());
+        }
+        cmd.set_kernel(&self.cat_slice_u16)?;
         cmd.set_buffer(0, src)?;
         cmd.set_buffer(1, dst)?;
         cmd.set_bytes(2, &p)?;
