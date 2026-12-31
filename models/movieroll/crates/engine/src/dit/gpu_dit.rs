@@ -752,20 +752,24 @@ impl MovieRollDitEngine for GpuMovieRollDit {
                 "recompute_kv_cache requires at least 1 chunk".to_owned(),
             ));
         }
-        // Release the superseded KV cache before allocating the recomputed chunks so long
-        // multi-event rollouts on 40 GiB GPUs never hold old + new KV caches simultaneously.
-        {
-            use tensa_core::Backend as _;
-            self.gpu
-                .shared_backend()
-                .with_autoreleasepool(|| kv_cache.clear());
-        }
         let tpf = rope_table.tokens_per_frame();
         let h = self.arch.hidden_size;
         let frame_counts: Vec<usize> = selected_chunks.iter().map(|&(_, f)| f).collect();
         let total_frames: usize = frame_counts.iter().sum();
         let total_tokens = total_frames * tpf;
         let full_bytes = total_tokens * h * 2;
+        // Release the superseded KV cache (and oversized/old scratch when expanding beyond a
+        // normal 12-frame denoising window) before allocating the recomputed chunks so long
+        // multi-event rollouts on 40 GiB GPUs never hold old + new caches simultaneously.
+        {
+            use tensa_core::Backend as _;
+            self.gpu.shared_backend().with_autoreleasepool(|| {
+                kv_cache.clear();
+                if total_frames > 12 {
+                    self.clear_scratch();
+                }
+            });
+        }
 
         let mut concat_latents = Vec::with_capacity(total_tokens * self.arch.in_channels);
         for &(data, _) in selected_chunks {
@@ -993,6 +997,16 @@ impl MovieRollDitEngine for GpuMovieRollDit {
 
         for (layer_idx, pairs) in staged_layers.into_iter().enumerate() {
             kv_cache.replace_recomputed(layer_idx, pairs)?;
+        }
+        // `recompute_kv_cache` expands `DitStepScratch` + `Int8W8A8Scratch` to `total_frames`
+        // (up to ~30 frames / ~5.3 GiB across 4 events), whereas normal `denoise_window` only
+        // needs 12 frames (~2.4 GiB). Release the oversized scratch immediately so subsequent
+        // VAE decoding and denoising steps do not retain ~2.9 GiB of permanent bloat.
+        if total_frames > 12 {
+            use tensa_core::Backend as _;
+            self.gpu
+                .shared_backend()
+                .with_autoreleasepool(|| self.clear_scratch());
         }
         Ok(())
     }

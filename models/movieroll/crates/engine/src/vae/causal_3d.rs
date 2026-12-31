@@ -429,23 +429,18 @@ impl GpuStreamingCausalVae3d {
         )
     }
 
-    /// Fetches and updates GPU-resident BF16 `ConvTCache` on-device inside `batch`, returning
-    /// `(prev_cache_buf, prev_cache_frames)` kept alive in `keep_alive`.
-    #[allow(clippy::too_many_arguments)]
-    fn fetch_and_update_conv_tcache(
+    /// Fetches the current GPU-resident BF16 `ConvTCache` (or uploads a CPU-hydrated cache on
+    /// first use) without mutating it, so the conv3d kernel reads `prev_cache_buf` before
+    /// [`Self::update_conv_tcache`] overwrites the fixed 2-frame slot in-place on the same FIFO
+    /// command stream.
+    fn read_conv_tcache(
         &self,
-        batch: &ScopedBatch,
         conv: &GpuCausalConv3d,
-        x: BufferSlice<'_>,
-        t: usize,
-        h: usize,
-        w: usize,
-        state: Option<&mut DecoderStreamState>,
+        state: Option<&DecoderStreamState>,
         keep_alive: &mut Vec<Arc<SharedBuffer>>,
     ) -> Result<(Option<Arc<SharedBuffer>>, usize)> {
-        let elems_per_frame = h * w * conv.c_in;
         let (prev_cache_buf, cache_t): (Option<Arc<SharedBuffer>>, usize) =
-            if let (Some(idx), Some(st)) = (conv.cache_idx, state.as_deref()) {
+            if let (Some(idx), Some(st)) = (conv.cache_idx, state) {
                 if let Some(Some((buf, nf))) = st.gpu_conv_caches.get(idx)
                     && *nf > 0
                 {
@@ -465,43 +460,84 @@ impl GpuStreamingCausalVae3d {
         if let Some(ref prev) = prev_cache_buf {
             keep_alive.push(Arc::clone(prev));
         }
+        Ok((prev_cache_buf, cache_t))
+    }
 
-        if let (Some(idx), Some(st)) = (conv.cache_idx, state)
-            && idx < st.gpu_conv_caches.len()
+    /// Updates `ConvTCache` in-place after the causal conv3d kernel has been enqueued on `batch`.
+    ///
+    /// Pre-allocates a fixed 2-frame capacity buffer on first use and overwrites it in-place on
+    /// every subsequent chunk, eliminating ~2.6 GiB of peak double-buffered VRAM and 26 per-chunk
+    /// device allocations during 480p streaming decodes.
+    #[allow(clippy::too_many_arguments)]
+    fn update_conv_tcache(
+        &self,
+        batch: &ScopedBatch,
+        conv: &GpuCausalConv3d,
+        x: BufferSlice<'_>,
+        prev_cache_buf: Option<&Arc<SharedBuffer>>,
+        cache_t: usize,
+        t: usize,
+        h: usize,
+        w: usize,
+        state: Option<&mut DecoderStreamState>,
+        keep_alive: &mut Vec<Arc<SharedBuffer>>,
+    ) -> Result<()> {
+        let (Some(idx), Some(st)) = (conv.cache_idx, state) else {
+            return Ok(());
+        };
+        if idx >= st.gpu_conv_caches.len() {
+            return Ok(());
+        }
+        let elems_per_frame = h * w * conv.c_in;
+        let cap_bytes = 2 * elems_per_frame * 2;
+        let take = t.min(2);
+        let keep_old = if take < 2 { (2 - take).min(cache_t) } else { 0 };
+        let new_t = keep_old + take;
+
+        let reuse_buf = st
+            .gpu_conv_caches
+            .get(idx)
+            .and_then(|slot| slot.as_ref())
+            .filter(|(buf, _)| buf.byte_len() >= cap_bytes)
+            .map(|(buf, _)| Arc::clone(buf));
+        let (dst_buf, in_place) = match reuse_buf {
+            Some(buf) => (buf, true),
+            None => (Arc::new(self.gpu.alloc_buffer(cap_bytes)?), false),
+        };
+
+        let mut dst_off = 0usize;
+        if keep_old > 0
+            && let Some(prev) = prev_cache_buf
         {
-            let take = t.min(2);
-            let keep_old = if take < 2 { (2 - take).min(cache_t) } else { 0 };
-            let new_t = keep_old + take;
-            let new_buf = Arc::new(self.gpu.alloc_buffer(new_t * elems_per_frame * 2)?);
-            let mut dst_off = 0usize;
-            if keep_old > 0
-                && let Some(ref prev) = prev_cache_buf
-            {
-                let old_start = (cache_t - keep_old) * elems_per_frame;
-                let old_elems = keep_old * elems_per_frame;
+            let old_start = (cache_t - keep_old) * elems_per_frame;
+            let old_elems = keep_old * elems_per_frame;
+            // In-place `old_start == 0` (`cache_t == 1, keep_old == 1`) already has frame 0 at
+            // offset 0; `old_start == elems_per_frame` (`cache_t == 2, keep_old == 1`) copies
+            // strictly disjoint ranges `[F..2F) -> [0..F)`.
+            if !(in_place && old_start == 0) {
                 self.gpu.copy_bf16(
                     batch,
                     BufferSlice::whole(prev).subslice(old_start * 2, old_elems * 2)?,
-                    BufferSlice::whole(&new_buf).subslice(0, old_elems * 2)?,
+                    BufferSlice::whole(&dst_buf).subslice(0, old_elems * 2)?,
                     old_elems,
                 )?;
-                dst_off = old_elems;
             }
-            let x_start = (t - take) * elems_per_frame;
-            let x_elems = take * elems_per_frame;
-            self.gpu.copy_bf16(
-                batch,
-                x.subslice(x_start * 2, x_elems * 2)?,
-                BufferSlice::whole(&new_buf).subslice(dst_off * 2, x_elems * 2)?,
-                x_elems,
-            )?;
-            keep_alive.push(Arc::clone(&new_buf));
-            st.gpu_conv_caches[idx] = Some((new_buf, new_t));
-            if let Some(hc) = st.conv_caches.get_mut(idx) {
-                hc.num_frames = new_t;
-            }
+            dst_off = old_elems;
         }
-        Ok((prev_cache_buf, cache_t))
+        let x_start = (t - take) * elems_per_frame;
+        let x_elems = take * elems_per_frame;
+        self.gpu.copy_bf16(
+            batch,
+            x.subslice(x_start * 2, x_elems * 2)?,
+            BufferSlice::whole(&dst_buf).subslice(dst_off * 2, x_elems * 2)?,
+            x_elems,
+        )?;
+        keep_alive.push(Arc::clone(&dst_buf));
+        st.gpu_conv_caches[idx] = Some((dst_buf, new_t));
+        if let Some(hc) = st.conv_caches.get_mut(idx) {
+            hc.num_frames = new_t;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -521,10 +557,10 @@ impl GpuStreamingCausalVae3d {
     ) -> Result<()> {
         let rows = t * h * w;
         let (prev_cache_buf, cache_t) =
-            self.fetch_and_update_conv_tcache(batch, conv, x, t, h, w, state, keep_alive)?;
+            self.read_conv_tcache(conv, state.as_deref(), keep_alive)?;
 
         #[cfg(feature = "cuda")]
-        if self.gpu.try_vae_conv3d_tc_cuda(
+        let used_tc = self.gpu.try_vae_conv3d_tc_cuda(
             batch,
             x,
             prev_cache_buf.as_deref().map(BufferSlice::whole),
@@ -537,43 +573,57 @@ impl GpuStreamingCausalVae3d {
             conv.c_in,
             conv.c_out,
             cache_t,
-        )? {
-            return Ok(());
-        }
+        )?;
+        #[cfg(not(feature = "cuda"))]
+        let used_tc = false;
 
-        let row_bytes = 27usize
-            .checked_mul(conv.c_in)
-            .and_then(|v| v.checked_mul(2))
-            .ok_or_else(|| MovieRollError::Invariant("im2col row_bytes overflow".to_owned()))?;
-        let max_tile_rows = (cols.byte_len() / row_bytes.max(1)).clamp(1, 131_072);
-        let tile_rows = rows.min(max_tile_rows).max(1);
+        if !used_tc {
+            let row_bytes = 27usize
+                .checked_mul(conv.c_in)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or_else(|| MovieRollError::Invariant("im2col row_bytes overflow".to_owned()))?;
+            let max_tile_rows = (cols.byte_len() / row_bytes.max(1)).clamp(1, 131_072);
+            let tile_rows = rows.min(max_tile_rows).max(1);
 
-        let mut row_start = 0usize;
-        while row_start < rows {
-            let cur_rows = (rows - row_start).min(tile_rows);
-            let cols_slice = BufferSlice::whole(cols).subslice(0, cur_rows * row_bytes)?;
-            let out_slice = out.subslice(row_start * conv.c_out * 2, cur_rows * conv.c_out * 2)?;
-            self.gpu.vae_im2col_causal_3d_bf16(
-                batch,
-                x,
-                prev_cache_buf.as_deref().map(BufferSlice::whole),
-                cols_slice,
-                t,
-                h,
-                w,
-                conv.c_in,
-                cache_t,
-                row_start,
-                cur_rows,
-            )?;
-            conv.linear
-                .forward(&self.gpu, batch, cols_slice, out_slice, cur_rows)?;
-            row_start += cur_rows;
+            let mut row_start = 0usize;
+            while row_start < rows {
+                let cur_rows = (rows - row_start).min(tile_rows);
+                let cols_slice = BufferSlice::whole(cols).subslice(0, cur_rows * row_bytes)?;
+                let out_slice =
+                    out.subslice(row_start * conv.c_out * 2, cur_rows * conv.c_out * 2)?;
+                self.gpu.vae_im2col_causal_3d_bf16(
+                    batch,
+                    x,
+                    prev_cache_buf.as_deref().map(BufferSlice::whole),
+                    cols_slice,
+                    t,
+                    h,
+                    w,
+                    conv.c_in,
+                    cache_t,
+                    row_start,
+                    cur_rows,
+                )?;
+                conv.linear
+                    .forward(&self.gpu, batch, cols_slice, out_slice, cur_rows)?;
+                row_start += cur_rows;
+            }
+            if let Some(res) = residual {
+                self.gpu.add_bf16(batch, out, res, out, rows * conv.c_out)?;
+            }
         }
-        if let Some(res) = residual {
-            self.gpu.add_bf16(batch, out, res, out, rows * conv.c_out)?;
-        }
-        Ok(())
+        self.update_conv_tcache(
+            batch,
+            conv,
+            x,
+            prev_cache_buf.as_ref(),
+            cache_t,
+            t,
+            h,
+            w,
+            state,
+            keep_alive,
+        )
     }
 
     /// Encodes a ResNet block into `batch` using 3 ping-pong buffers (`cur` -> `out`, scratch
@@ -1332,17 +1382,9 @@ impl StreamingVae for GpuStreamingCausalVae3d {
                     crate::gpu::GpuWeightStorage::Bf16(_)
                 )
             {
-                let (prev_cache_buf, cache_t) = self.fetch_and_update_conv_tcache(
-                    &batch,
-                    &self.decoder.conv_out,
-                    conv_out_in,
-                    t,
-                    h,
-                    w,
-                    Some(state),
-                    &mut keep_alive,
-                )?;
-                self.gpu.try_vae_conv3d_out3_rgb24_u8_cuda(
+                let (prev_cache_buf, cache_t) =
+                    self.read_conv_tcache(&self.decoder.conv_out, Some(state), &mut keep_alive)?;
+                let done = self.gpu.try_vae_conv3d_out3_rgb24_u8_cuda(
                     &batch,
                     conv_out_in,
                     prev_cache_buf.as_deref().map(BufferSlice::whole),
@@ -1353,7 +1395,22 @@ impl StreamingVae for GpuStreamingCausalVae3d {
                     w,
                     c_last,
                     cache_t,
-                )?
+                )?;
+                if done {
+                    self.update_conv_tcache(
+                        &batch,
+                        &self.decoder.conv_out,
+                        conv_out_in,
+                        prev_cache_buf.as_ref(),
+                        cache_t,
+                        t,
+                        h,
+                        w,
+                        Some(state),
+                        &mut keep_alive,
+                    )?;
+                }
+                done
             } else {
                 false
             }
