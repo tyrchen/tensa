@@ -8496,6 +8496,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-llada3-live"
+version = "0.20.0"
+dependencies = [
+ "half",
+ "rand 0.9.5",
+ "realfft",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-ops",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "tensa-lm-train"
 version = "0.22.0"
 dependencies = [

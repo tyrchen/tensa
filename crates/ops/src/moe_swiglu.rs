@@ -1,0 +1,242 @@
+//! Backend-generic zero-sync SwiGLU MoE inference kernels (BF16 and MLX-Affine Q4) over
+//! [`tensa_core::Backend`] (`clade:RFC-175`, `clade:DES-598`).
+//!
+//! Executes routed expert SwiGLU FFN (`gate_proj`, `up_proj`, `down_proj` + weighted reduction
+//! + optional shared-expert sum) entirely on GPU without reading `topk_idx` back to the host.
+#![forbid(unsafe_code)]
+
+use std::{fmt, mem::size_of};
+
+use tensa_core::{
+    Backend, BackendError, CommandList, DeviceBuffer, KernelEncoder, KernelLibrary, Placement,
+    Result,
+};
+
+/// Uniform parameters for `moe_swiglu_{gate_up,down_reduce}_{bf16,q4}`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwiGluMoeParams {
+    /// Number of tokens `T`.
+    pub num_tokens: u32,
+    /// Model hidden dimension `D`.
+    pub hidden_dim: u32,
+    /// Per-expert intermediate dimension `I`.
+    pub inter_dim: u32,
+    /// Total routed expert count `E`.
+    pub num_experts: u32,
+    /// Active routed experts per token `K`.
+    pub top_k: u32,
+    /// Affine Q4 group size (`32` or `64`; ignored for BF16).
+    pub group_size: u32,
+    /// `1` to add `shared_out[T, D]` into `out[T, D]`, `0` otherwise.
+    pub add_shared: u32,
+    /// Alignment padding (`0`).
+    pub pad0: u32,
+}
+const _: () = assert!(size_of::<SwiGluMoeParams>() == 32);
+
+/// Stacked Q4 expert weight bank `[E, out_dim, in_dim]` on device.
+#[derive(Debug)]
+pub struct SwiGluMoeQ4Bank<B: Backend> {
+    /// Packed 4-bit nibbles `[E, out_dim, in_dim / 8]` (`u32` words).
+    pub w_q: B::Buffer,
+    /// BF16 group scales `[E, out_dim, in_dim / group_size]`.
+    pub scales: B::Buffer,
+    /// BF16 group biases `[E, out_dim, in_dim / group_size]`.
+    pub biases: B::Buffer,
+    /// Quantization group size (`32` or `64`).
+    pub group_size: u32,
+}
+
+impl<B: Backend> SwiGluMoeQ4Bank<B> {
+    /// Total device bytes held by this expert bank.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        self.w_q.len_bytes() + self.scales.len_bytes() + self.biases.len_bytes()
+    }
+}
+
+/// Pre-compiled backend-generic zero-sync SwiGLU MoE compute pipelines.
+pub struct SharedSwiGluMoeOps<B: Backend> {
+    gate_up_bf16: B::Kernel,
+    gate_up_q4: B::Kernel,
+    down_reduce_bf16: B::Kernel,
+    down_reduce_q4: B::Kernel,
+    dummy_buf: B::Buffer,
+}
+
+impl<B: Backend> fmt::Debug for SharedSwiGluMoeOps<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedSwiGluMoeOps").finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend> SharedSwiGluMoeOps<B> {
+    /// Resolves SwiGLU MoE kernels from `lib`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates missing-kernel or dummy allocation errors.
+    pub fn from_library(dev: &B, lib: &B::Library) -> Result<Self> {
+        Ok(Self {
+            gate_up_bf16: lib.kernel("moe_swiglu_gate_up_bf16")?,
+            gate_up_q4: lib.kernel("moe_swiglu_gate_up_q4")?,
+            down_reduce_bf16: lib.kernel("moe_swiglu_down_reduce_bf16")?,
+            down_reduce_q4: lib.kernel("moe_swiglu_down_reduce_q4")?,
+            dummy_buf: dev.alloc_zeroed_buffer(64, Placement::Device)?,
+        })
+    }
+
+    /// Encodes BF16 SwiGLU MoE (`gate_up` -> barrier -> `down_reduce + optional shared_out`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid dimensions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_bf16(
+        &self,
+        enc: &mut B::Batch,
+        x_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        w_gate_bf16: B::View<'_>,
+        w_up_bf16: B::View<'_>,
+        w_down_bf16: B::View<'_>,
+        act_scratch_bf16: B::View<'_>,
+        shared_out_bf16: Option<B::View<'_>>,
+        out_bf16: B::View<'_>,
+        mut p: SwiGluMoeParams,
+    ) -> Result<()> {
+        const K: &str = "SharedSwiGluMoeOps::forward_bf16";
+        if p.num_tokens == 0
+            || p.hidden_dim == 0
+            || p.inter_dim == 0
+            || p.num_experts == 0
+            || p.top_k == 0
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "SwiGLU MoE dimensions must be non-zero".to_owned(),
+            });
+        }
+        p.add_shared = u32::from(shared_out_bf16.is_some());
+        enc.set_kernel(&self.gate_up_bf16)?;
+        enc.set_buffer(0, x_bf16)?;
+        enc.set_buffer(1, topk_idx_u32)?;
+        enc.set_buffer(2, w_gate_bf16)?;
+        enc.set_buffer(3, w_up_bf16)?;
+        enc.set_buffer(4, act_scratch_bf16)?;
+        enc.set_bytes(5, &p)?;
+        enc.dispatch_threadgroups(
+            (
+                (p.inter_dim as usize).div_ceil(8),
+                p.top_k as usize,
+                p.num_tokens as usize,
+            ),
+            (32, 8, 1),
+        )?;
+        enc.barrier()?;
+        enc.set_kernel(&self.down_reduce_bf16)?;
+        enc.set_buffer(0, act_scratch_bf16)?;
+        enc.set_buffer(1, topk_idx_u32)?;
+        enc.set_buffer(2, topk_w_f32)?;
+        enc.set_buffer(3, w_down_bf16)?;
+        match shared_out_bf16 {
+            Some(s) => enc.set_buffer(4, s)?,
+            None => enc.set_buffer(4, self.dummy_buf.view())?,
+        }
+        enc.set_buffer(5, out_bf16)?;
+        enc.set_bytes(6, &p)?;
+        enc.dispatch_threadgroups(
+            (
+                (p.hidden_dim as usize).div_ceil(8),
+                p.num_tokens as usize,
+                1,
+            ),
+            (32, 8, 1),
+        )
+    }
+
+    /// Encodes MLX-Affine Q4 SwiGLU MoE (`gate_up_q4` -> barrier -> `down_reduce_q4`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid dimensions or group sizes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_q4(
+        &self,
+        enc: &mut B::Batch,
+        x_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        w_gate: &SwiGluMoeQ4Bank<B>,
+        w_up: &SwiGluMoeQ4Bank<B>,
+        w_down: &SwiGluMoeQ4Bank<B>,
+        act_scratch_bf16: B::View<'_>,
+        shared_out_bf16: Option<B::View<'_>>,
+        out_bf16: B::View<'_>,
+        mut p: SwiGluMoeParams,
+    ) -> Result<()> {
+        const K: &str = "SharedSwiGluMoeOps::forward_q4";
+        let gs = w_gate.group_size as usize;
+        if p.num_tokens == 0
+            || p.hidden_dim == 0
+            || p.inter_dim == 0
+            || p.num_experts == 0
+            || p.top_k == 0
+            || !matches!(gs, 32 | 64)
+            || !(p.hidden_dim as usize).is_multiple_of(gs)
+            || !(p.inter_dim as usize).is_multiple_of(gs)
+            || w_up.group_size != w_gate.group_size
+            || w_down.group_size != w_gate.group_size
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "invalid Q4 SwiGLU MoE geometry or group_size".to_owned(),
+            });
+        }
+        p.group_size = w_gate.group_size;
+        p.add_shared = u32::from(shared_out_bf16.is_some());
+        enc.set_kernel(&self.gate_up_q4)?;
+        enc.set_buffer(0, x_bf16)?;
+        enc.set_buffer(1, topk_idx_u32)?;
+        enc.set_buffer(2, w_gate.w_q.view())?;
+        enc.set_buffer(3, w_gate.scales.view())?;
+        enc.set_buffer(4, w_gate.biases.view())?;
+        enc.set_buffer(5, w_up.w_q.view())?;
+        enc.set_buffer(6, w_up.scales.view())?;
+        enc.set_buffer(7, w_up.biases.view())?;
+        enc.set_buffer(8, act_scratch_bf16)?;
+        enc.set_bytes(9, &p)?;
+        enc.dispatch_threadgroups(
+            (
+                (p.inter_dim as usize).div_ceil(8),
+                p.top_k as usize,
+                p.num_tokens as usize,
+            ),
+            (32, 8, 1),
+        )?;
+        enc.barrier()?;
+        enc.set_kernel(&self.down_reduce_q4)?;
+        enc.set_buffer(0, act_scratch_bf16)?;
+        enc.set_buffer(1, topk_idx_u32)?;
+        enc.set_buffer(2, topk_w_f32)?;
+        enc.set_buffer(3, w_down.w_q.view())?;
+        enc.set_buffer(4, w_down.scales.view())?;
+        enc.set_buffer(5, w_down.biases.view())?;
+        match shared_out_bf16 {
+            Some(s) => enc.set_buffer(6, s)?,
+            None => enc.set_buffer(6, self.dummy_buf.view())?,
+        }
+        enc.set_buffer(7, out_bf16)?;
+        enc.set_bytes(8, &p)?;
+        enc.dispatch_threadgroups(
+            (
+                (p.hidden_dim as usize).div_ceil(8),
+                p.num_tokens as usize,
+                1,
+            ),
+            (32, 8, 1),
+        )
+    }
+}

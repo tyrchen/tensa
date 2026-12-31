@@ -1,0 +1,39 @@
+[package]
+name = "tensa-llada3-live"
+description = "Native Metal / CUDA full-duplex speech-to-speech inference engine for LLaDA3.0-Live (AuT Left-8 encoder, hybrid KDA/MLA MoE Thinker with AR & BiKDA self-spec, 19L Temporal MTP Talker, and 12 Hz Code2Wav streaming vocoder)"
+version = "0.20.0"
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+keywords = ["llada", "full-duplex", "speech", "metal", "cuda"]
+categories = ["multimedia::audio", "science"]
+
+[features]
+default = []
+cuda = ["dep:tensa-cuda", "tensa-ops/cuda"]
+
+[dependencies]
+half.workspace = true
+rand.workspace = true
+realfft.workspace = true
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensa-core.workspace = true
+tensa-cuda = { workspace = true, optional = true }
+tensa-ops = { workspace = true, default-features = false, features = ["infer-bf16", "infer-audio"] }
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+tensa-metal.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

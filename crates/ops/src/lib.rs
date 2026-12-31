@@ -60,6 +60,7 @@ pub mod metal;
 pub mod mla;
 pub mod moe_relu2;
 pub mod moe_router;
+pub mod moe_swiglu;
 pub mod moe_train;
 pub mod nvfp;
 mod nvfp_moe_grouped;
@@ -168,6 +169,7 @@ pub use moe_router::{
     LOGITS_TOPK_CHUNK_SIZE, LOGITS_TOPK_MAX_K, LogitsTopKParams, MOE_ROUTER_MAX_EXPERTS,
     MOE_ROUTER_MAX_TOP_K, MoeFusedRouterParams, MoeSigmoidRouterParams, SharedMoeRouterOps,
 };
+pub use moe_swiglu::{SharedSwiGluMoeOps, SwiGluMoeParams, SwiGluMoeQ4Bank};
 pub use moe_train::{
     MOE_TRAIN_MAX_EXPERTS, MOE_TRAIN_MAX_TOP_K, MOE_TRAIN_TILE_M, MOE_TRAIN_TILE_N,
     MoeGroupedGemmParams, MoePermuteParams, MoeRouterTrainParams, SharedMoeTrainOps, moe_max_tiles,
