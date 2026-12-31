@@ -114,7 +114,7 @@ mod media;
 #[cfg(feature = "image")]
 pub use media::FluxSchnell;
 #[cfg(feature = "music")]
-pub use media::{AceMusic, MusicPrecision};
+pub use media::{AceMusic, GroovaMusic, GroovaPrecision, MusicPrecision};
 #[cfg(feature = "svg")]
 pub use media::{SvgPrecision, UnlimitedSvg};
 #[cfg(feature = "video")]

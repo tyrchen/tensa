@@ -68,6 +68,7 @@ f5tts = [
 ]
 music = [
     "dep:tensa-ace-music",
+    "dep:tensa-groova",
 ]
 video = [
     "dep:base64",
@@ -136,6 +137,7 @@ cuda = [
     "tensa-f5-tts?/cuda",
     "tensa-tensor?/cuda",
     "tensa-ace-music?/cuda",
+    "tensa-groova?/cuda",
     "tensa-ltx?/cuda",
     "tensa-flux-schnell?/cuda",
     "tensa-unlimited-svg?/cuda",
@@ -177,6 +179,7 @@ tensa-f5-tts = { workspace = true, optional = true }
 tensa-fish-realtime = { workspace = true, optional = true }
 tensa-flux-schnell = { workspace = true, optional = true }
 tensa-gemma4 = { workspace = true, optional = true }
+tensa-groova = { workspace = true, optional = true }
 tensa-hub = { workspace = true, optional = true }
 tensa-index-tts = { workspace = true, optional = true }
 tensa-inkling2 = { workspace = true, optional = true }

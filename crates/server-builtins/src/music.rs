@@ -399,9 +399,15 @@ struct MusicGenerationApiRequest {
     /// Optional scheduling mode (`streamed`, `wholeSong`, `staged`).
     #[serde(default)]
     mode: Option<ExecutionMode>,
-    /// Optional ABC symbolic score stage toggle.
-    #[serde(default, alias = "use_abc")]
+    /// Optional ABC symbolic score stage toggle (`use_abc` or `cot`).
+    #[serde(default, alias = "use_abc", alias = "cot")]
     use_abc: bool,
+    /// Optional CFM Euler ODE steps (GroovaMusic, `1..=200`).
+    #[serde(default, alias = "inference_timesteps")]
+    inference_timesteps: Option<usize>,
+    /// Optional Classifier-Free Guidance scale (GroovaMusic).
+    #[serde(default, alias = "cfg_value")]
+    cfg_value: Option<f32>,
 }
 
 fn resolve_music_model_id(
@@ -519,6 +525,28 @@ async fn handle_create_music_job(
         None => None,
     };
 
+    if let Some(steps) = req.inference_timesteps
+        && (steps == 0 || steps > tensa_groova::MAX_INFERENCE_TIMESTEPS)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_inference_timesteps",
+            format!(
+                "inference_timesteps ({steps}) must be in 1..={}",
+                tensa_groova::MAX_INFERENCE_TIMESTEPS
+            ),
+        );
+    }
+    if let Some(cfg) = req.cfg_value
+        && (!cfg.is_finite() || cfg < 0.0)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_cfg_value",
+            format!("cfg_value ({cfg}) must be finite and >= 0"),
+        );
+    }
+
     let exec_mode = req.mode.unwrap_or_default();
     let mode_label = match exec_mode {
         ExecutionMode::Streamed => "streamed",
@@ -581,13 +609,41 @@ async fn handle_create_music_job(
             drop(lease);
             return;
         }
+        if let Some(groova_engine) = lease
+            .downcast_ref::<crate::music_groova::LoadedGroovaMusic>()
+            .and_then(crate::music_groova::LoadedGroovaMusic::engine)
+        {
+            crate::music_groova::run_groova_music_job(
+                bg_state,
+                bg_job_id,
+                bg_model_id,
+                groova_engine,
+                cancel_token,
+                crate::music_groova::GroovaJobParams {
+                    style_prompt: raw_caption,
+                    lyrics: lyrics_raw,
+                    duration_secs: req
+                        .duration_secs
+                        .or_else(|| preset.map(|p| p.default_duration_secs)),
+                    seed: req_seed,
+                    cot: req.use_abc,
+                    inference_timesteps: req.inference_timesteps,
+                    cfg_value: req.cfg_value,
+                    preset_id: preset_id_opt,
+                    title,
+                },
+            )
+            .await;
+            drop(lease);
+            return;
+        }
         let Some(engine) = lease
             .downcast_ref::<LoadedAceMusic>()
             .and_then(LoadedAceMusic::engine)
         else {
             let _ = bg_state.jobs.fail(
                 &bg_job_id,
-                format!("model `{bg_model_id}` is not an ACE-Music engine"),
+                format!("model `{bg_model_id}` is not a supported music engine"),
             );
             return;
         };

@@ -75,6 +75,71 @@ impl AceMusic {
     }
 }
 
+#[cfg(feature = "music")]
+/// GroovaMusic weight precision profile (`clade:RFC-174`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GroovaPrecision {
+    /// Pareto-optimal hybrid: Q4 for LM/Encoder + Q8 for FlowHead DiT (~3.5 GiB).
+    #[default]
+    HybridQ4Q8,
+    /// Lossless-DiT hybrid: Q4 for LM/Encoder + BF16 for FlowHead DiT (~4.1 GiB).
+    HybridQ4Bf16,
+    /// Full 8-bit MLX affine group-64 weights (~4.2 GiB).
+    Q8,
+    /// Full 4-bit MLX affine group-64 weights (~2.7 GiB).
+    Q4,
+    /// Lossless BF16 weights (~7.2 GiB).
+    Bf16,
+}
+
+#[cfg(feature = "music")]
+checkpoint! {
+    /// GroovaMusic Producer + 48 kHz stereo MSVAE generation (`clade:RFC-174`).
+    GroovaMusic { precision: GroovaPrecision = GroovaPrecision::HybridQ4Q8 } family "groova-music"
+}
+
+#[cfg(feature = "music")]
+impl GroovaMusic {
+    /// Selects the load-time weight precision profile.
+    pub fn precision(mut self, precision: GroovaPrecision) -> Self {
+        self.precision = precision;
+        self
+    }
+
+    fn check(&self) -> Result<(), HostError> {
+        self.source
+            .validate(crate::detectors::GROOVA_MUSIC_REQUIRED_FILES)
+    }
+
+    fn install(
+        &self,
+        ctx: &mut HostRegistrationContext<'_>,
+    ) -> Result<AdapterRegistration, HostError> {
+        let precision = match self.precision {
+            GroovaPrecision::HybridQ4Q8 => tensa_groova::Precision::HybridQ4Q8,
+            GroovaPrecision::HybridQ4Bf16 => tensa_groova::Precision::HybridQ4Bf16,
+            GroovaPrecision::Q8 => tensa_groova::Precision::Q8,
+            GroovaPrecision::Q4 => tensa_groova::Precision::Q4,
+            GroovaPrecision::Bf16 => tensa_groova::Precision::Bf16,
+        };
+        let loader = crate::music_groova::GroovaMusicLoader::new(
+            ctx.backend.device(),
+            self.source.dir.clone(),
+            precision,
+        );
+        let mut reg = self.source.register(
+            ctx,
+            "groova-music",
+            ModelCapability::Music,
+            precision.estimated_resident_bytes(),
+            loader,
+        )?;
+        reg.v1_router = managed::mount_once(ctx, "music", crate::music::build_music_v1_router);
+        Ok(reg)
+    }
+}
+
 #[cfg(feature = "image")]
 checkpoint! {
     /// FLUX.1-schnell generation. Generation and LoRA options are per request.

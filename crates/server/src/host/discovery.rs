@@ -49,6 +49,8 @@ pub enum Family {
     F5Tts,
     /// ACE Music.
     AceMusic,
+    /// GroovaMusic Producer + 48 kHz stereo MSVAE (`clade:RFC-174`).
+    GroovaMusic,
     /// LTX video.
     Ltx,
     /// Wan video.
@@ -86,6 +88,7 @@ impl Family {
             Self::CosyVoice3 => "cosyvoice3",
             Self::F5Tts => "f5-tts",
             Self::AceMusic => "ace-music",
+            Self::GroovaMusic => "groova-music",
             Self::Ltx => "ltx",
             Self::Wan => "wan",
             Self::MovieRoll => "movieroll",

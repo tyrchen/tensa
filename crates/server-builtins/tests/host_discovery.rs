@@ -235,3 +235,36 @@ async fn test_should_require_full_ace_music_inventory_during_discovery() -> Resu
     }
     Ok(())
 }
+
+#[cfg(feature = "music")]
+#[tokio::test]
+async fn test_should_discover_and_validate_groova_music_inventory() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let dir = root.join("models--inclusionAI--GroovaMusic/snapshots/main");
+    for rel in tensa_server_builtins::GROOVA_MUSIC_REQUIRED_FILES {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        if *rel == "config.json" {
+            fs::write(path, br#"{"model_type":"groovamusic"}"#).await?;
+        } else {
+            fs::write(path, b"fixture").await?;
+        }
+    }
+
+    let cache = tensa_server_builtins::hf_cache(root).families([Family::GroovaMusic]);
+    let found = cache.discover()?;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path(), Some(dir.as_path()));
+
+    // Removing MSVAE weights invalidates discovery and explicit GroovaMusic::validate.
+    let msvae = dir.join("msvae/model.safetensors");
+    fs::remove_file(&msvae).await?;
+    assert!(cache.discover()?.is_empty());
+    let spec: tensa_server::host::ModelSpec =
+        tensa_server_builtins::GroovaMusic::new("groova", &dir).into();
+    assert!(spec.validate().is_err());
+    Ok(())
+}

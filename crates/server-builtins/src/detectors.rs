@@ -42,6 +42,17 @@ pub(crate) fn has_ace_music_lm(has: impl Fn(&str) -> bool) -> bool {
     })
 }
 
+/// Files required by `tensa_groova::ResolvedCheckpoint::load` (`clade:RFC-174`).
+pub const GROOVA_MUSIC_REQUIRED_FILES: &[&str] = &[
+    "config.json",
+    "groova/config.json",
+    "groova/model.safetensors",
+    "groova/tokenizer.json",
+    "groova/tokenizer_config.json",
+    "msvae/bigvgan_v2_48khz_25hz_base_vae64.json",
+    "msvae/model.safetensors",
+];
+
 /// Creates an [`HfCache`] pre-wired with all compiled built-in family detectors.
 #[must_use]
 pub fn hf_cache(root: impl Into<std::path::PathBuf>) -> HfCache {
@@ -62,6 +73,7 @@ pub fn all_detectors() -> Vec<Arc<dyn CheckpointDetector>> {
         Family::CosyVoice3,
         Family::F5Tts,
         Family::AceMusic,
+        Family::GroovaMusic,
         Family::Ltx,
         Family::Wan,
         Family::MovieRoll,
@@ -123,6 +135,7 @@ fn detect_family(id: &str, dir: &Path) -> Option<Family> {
         ("cosyvoice3", Family::CosyVoice3),
         ("f5tts", Family::F5Tts),
         ("acemusic", Family::AceMusic),
+        ("groovamusic", Family::GroovaMusic),
         ("ltx", Family::Ltx),
         ("wan22", Family::Wan),
         ("movieroll", Family::MovieRoll),
@@ -143,6 +156,7 @@ fn detect_family(id: &str, dir: &Path) -> Option<Family> {
         Some("qwen2" | "qwen3" | "llama") => Some(Family::CausalLm),
         Some("cosyvoice3") => Some(Family::CosyVoice3),
         Some("MovieRoll-16164-MMDiT") => Some(Family::MovieRoll),
+        Some("groovamusic") => Some(Family::GroovaMusic),
         None if name.starts_with("nemotron") || name.starts_with("cascade3") => {
             Some(Family::Nemotron)
         }
@@ -178,6 +192,7 @@ fn family_spec(family: Family, id: &str, dir: &Path) -> Option<ModelSpec> {
         Family::CosyVoice3 => adapter!("cosyvoice3", CosyVoice3),
         Family::F5Tts => adapter!("f5tts", F5Tts),
         Family::AceMusic => adapter!("music", AceMusic),
+        Family::GroovaMusic => adapter!("music", GroovaMusic),
         Family::Ltx => adapter!("video", Ltx),
         Family::Wan => adapter!("video", Wan),
         Family::MovieRoll => adapter!("video", MovieRoll),
@@ -214,6 +229,7 @@ fn family_complete(family: Family, dir: &Path) -> bool {
             has("config.json") && has("tokenizer.json") && has_complete_safetensors(dir)
         }
         Family::AceMusic => ACE_MUSIC_BASE_FILES.iter().copied().all(&has) && has_ace_music_lm(has),
+        Family::GroovaMusic => GROOVA_MUSIC_REQUIRED_FILES.iter().copied().all(&has),
         Family::FluxSchnell => has("flux1-schnell.safetensors") && has("ae.safetensors"),
         Family::UnlimitedSvg => {
             has("config.json") && has("tokenizer.json") && has("model-00001-of-000001.safetensors")

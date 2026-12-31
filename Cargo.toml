@@ -9,6 +9,7 @@ members = [
     "models/index-tts/crates/*",
     "models/cosyvoice3/crates/*",
     "models/ace-music/crates/*",
+    "models/groova/crates/*",
     "models/ltx/crates/*",
     "models/wan/crates/*",
     "models/movieroll/crates/*",
@@ -173,6 +174,9 @@ tensa-f5-tts = { version = "0.20", path = "models/f5-tts/crates/f5-tts", default
 
 # ace-music model crate
 tensa-ace-music = { version = "0.20", path = "models/ace-music/crates/engine" }
+
+# groova music model crate (clade:RFC-174, clade:DES-597, clade:PLAN-146)
+tensa-groova = { version = "0.20", path = "models/groova/crates/engine" }
 
 # ltx video model crate
 tensa-ltx = { version = "0.20", path = "models/ltx/crates/engine" }
