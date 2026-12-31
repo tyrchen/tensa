@@ -825,7 +825,7 @@ fn run_serve_continuous_batch(
                 };
                 // Slide anchor forward in O(1) so streaming detokenization never becomes O(L^2).
                 let single = tokenizer.decode(&[tok_id], true).unwrap_or_default();
-                if !single.contains('\u{FFFD}') {
+                if !single.is_empty() && !single.contains('\u{FFFD}') {
                     state.decode_anchor_idx = state.completion_ids.len() - 1;
                     state.decode_anchor_text = single;
                 } else {

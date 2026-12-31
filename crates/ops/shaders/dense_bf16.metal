@@ -3401,8 +3401,11 @@ kernel void add_rmsnorm_bf16(
         uint n_local = 0u;
         for (uint i = tid; i < d_dim; i += tg_size) {
             float v = fma(scale, bf16_to_f32(br[i]), bf16_to_f32(ar[i]));
-            rr[i] = f32_to_bf16(v);
-            cached[n_local++] = v;
+            bf16_t vb = f32_to_bf16(v);
+            rr[i] = vb;
+            // Cache the BF16-rounded residual so the register-cached fast path stays
+            // bit-exact with the `d_dim > tg_size * 8` branch and unfused add + rmsnorm.
+            cached[n_local++] = bf16_to_f32(vb);
             sum_sq = fma(v, v, sum_sq);
         }
         sum_sq = simd_sum(sum_sq);
@@ -3462,7 +3465,8 @@ kernel void swiglu_split_bf16(
     ulong src_base = (ulong)r * (ulong)(inter * 2u);
     float g = bf16_to_f32(gate_up[src_base + (ulong)c]);
     float u = bf16_to_f32(gate_up[src_base + (ulong)(inter + c)]);
-    float s = (g >= -80.0f) ? (g / (1.0f + fast::exp(-g))) : 0.0f;
+    // Keep precise::exp to maintain bit-exact parity with swiglu_bf16 and CUDA/CPU paths.
+    float s = (g >= -80.0f) ? (g / (1.0f + precise::exp(-g))) : 0.0f;
     out[(ulong)r * (ulong)inter + (ulong)c] = f32_to_bf16(s * u);
 }
 
