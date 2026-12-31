@@ -12,8 +12,6 @@
     clippy::expect_used
 )]
 
-use std::sync::Arc;
-
 use half::{bf16, f16};
 use tensa_core::{
     Backend, BlockFp8Weight, CommandList, DeviceBuffer, GgmlType, GgufRepo, Placement,
@@ -261,19 +259,120 @@ fn verify_block_fp8_backend<B: Backend>(dev: &B, ops: &SharedGgufOps<B>, backend
     }
 }
 
+fn build_single_tensor_gguf(tname: &str, n: usize, k: usize, ty: GgmlType, raw: &[u8]) -> Vec<u8> {
+    let mut gguf_file = Vec::new();
+    gguf_file.extend_from_slice(b"GGUF");
+    gguf_file.extend_from_slice(&3_u32.to_le_bytes());
+    gguf_file.extend_from_slice(&1_u64.to_le_bytes());
+    gguf_file.extend_from_slice(&0_u64.to_le_bytes());
+    gguf_file.extend_from_slice(&(tname.len() as u64).to_le_bytes());
+    gguf_file.extend_from_slice(tname.as_bytes());
+    gguf_file.extend_from_slice(&2_u32.to_le_bytes());
+    gguf_file.extend_from_slice(&(k as u64).to_le_bytes());
+    gguf_file.extend_from_slice(&(n as u64).to_le_bytes());
+    gguf_file.extend_from_slice(&ty.as_u32().to_le_bytes());
+    gguf_file.extend_from_slice(&0_u64.to_le_bytes());
+    while gguf_file.len() % 32 != 0 {
+        gguf_file.push(0);
+    }
+    gguf_file.extend_from_slice(raw);
+    gguf_file
+}
+
 #[test]
 fn test_should_match_cpu_gguf_and_block_fp8_kernels_against_fp32_reference() {
+    use std::io::Write;
+
     let dev = CpuContext::open().expect("open CpuContext");
     let lib = CpuOpsLibrary::load();
     let ops = SharedGgufOps::<CpuContext>::from_library(lib.library()).expect("load SharedGgufOps");
     verify_gguf_backend(&dev, &ops, "CPU");
     verify_block_fp8_backend(&dev, &ops, "CPU");
+
+    // Cross-platform GgufRepo -> GgufWeight::from_gguf_repo -> CPU Q4_K roundtrip
+    let (n, k) = (8, 256);
+    let tname = "blk.0.ffn_down.weight";
+    let raw_q4k = make_valid_gguf_weights(GgmlType::Q4K, n, k, 0xCAFE);
+    let gguf_file = build_single_tensor_gguf(tname, n, k, GgmlType::Q4K, &raw_q4k);
+    let path = std::env::temp_dir().join(format!(
+        "tensa_gguf_q4k_cpu_e2e_{}.gguf",
+        std::process::id()
+    ));
+    std::fs::File::create(&path)
+        .expect("create")
+        .write_all(&gguf_file)
+        .expect("write");
+    let repo = GgufRepo::open_file(&path).expect("open GgufRepo");
+    let w_cpu = GgufWeight::from_gguf_repo(&dev, &repo, tname).expect("from_gguf_repo");
+    let (_, w_ref) = repo.load_f32_vec(tname).expect("load_f32_vec");
+    drop(repo);
+    let _ = std::fs::remove_file(&path);
+
+    let mut rng = DeterministicRng::new(0x7777);
+    let a_bf16: Vec<bf16> = (0..k)
+        .map(|_| bf16::from_f32(rng.next_f32(-1.0, 1.0)))
+        .collect();
+    let expected = reference_matmul_f32(&a_bf16, &w_ref, 1, n, k);
+    let a_buf = dev.device_buffer_from_slice(&a_bf16).expect("upload a");
+    let out_buf = dev
+        .alloc_zeroed_buffer(n * 2, Placement::Host)
+        .expect("alloc out");
+    let mut batch = dev.begin_batch().expect("begin_batch");
+    ops.linear_gguf_bf16(&mut batch, a_buf.view(), w_cpu.as_view(), out_buf.view(), 1)
+        .expect("linear_gguf_bf16");
+    batch.commit_and_wait().expect("commit");
+    let got = read_bf16_buf::<CpuContext>(&out_buf, n);
+    assert_bf16_close("CPU/GgufRepo/Q4_K", &got, &expected, 2e-2, 1.5e-2);
+
+    // Cross-platform AWQ & GPTQ repack smoke into SharedLinearWeight<CpuContext>
+    let (out_dim, in_dim, group_size) = (16, 64, 32);
+    let num_groups = in_dim / group_size;
+    let n_words = out_dim / 8;
+    let k_words = in_dim / 8;
+    let scales = vec![0.0625_f32; num_groups * out_dim];
+    let qzeros = vec![0x7777_7777_u32; num_groups * n_words];
+    let awq_w = vec![0x1234_5678_u32; in_dim * n_words];
+    let gptq_w = vec![0x8765_4321_u32; k_words * out_dim];
+    let r_awq = repack_awq_to_affine4(&AwqPackedRef {
+        qweight: &awq_w,
+        qzeros: &qzeros,
+        scales: &scales,
+        out_dim,
+        in_dim,
+        group_size,
+    })
+    .expect("repack awq");
+    assert_eq!(
+        r_awq
+            .into_shared_linear_weight(&dev, false)
+            .expect("awq upload")
+            .dims(),
+        (out_dim, in_dim)
+    );
+    let r_gptq = repack_gptq_to_affine4(&GptqPackedRef {
+        qweight: &gptq_w,
+        qzeros: &qzeros,
+        scales: &scales,
+        g_idx: None,
+        out_dim,
+        in_dim,
+        group_size,
+        zero_offset: GptqZeroOffset::PlusOne,
+    })
+    .expect("repack gptq");
+    assert_eq!(
+        r_gptq
+            .into_shared_linear_weight(&dev, false)
+            .expect("gptq upload")
+            .dims(),
+        (out_dim, in_dim)
+    );
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn test_should_match_metal_gpu_gguf_block_fp8_and_awq_gptq_against_reference() {
-    use std::io::Write;
+    use std::{io::Write, sync::Arc};
 
     use tensa_metal::MetalContext;
     use tensa_ops::{SharedOpsLibrary, SharedQuantOps};

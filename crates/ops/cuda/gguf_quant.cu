@@ -30,10 +30,13 @@ struct BlockFp8MatParams {
     uint pad1;
 };
 
-__device__ __constant__ signed char kGgufIq4NlValues[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10,
-       1,   13,  25,  38,  53,  69,  89, 113
-};
+__device__ __forceinline__ float gguf_iq4_nl_val(uint idx) {
+    static constexpr signed char kValues[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10,
+           1,   13,  25,  38,  53,  69,  89, 113
+    };
+    return static_cast<float>(kValues[idx & 15u]);
+}
 
 __device__ __forceinline__ float gguf_load_f16(const uchar* p) {
     ushort bits = static_cast<ushort>(__ldg(p)) | (static_cast<ushort>(__ldg(p + 1u)) << 8);
@@ -164,8 +167,8 @@ __device__ __forceinline__ float gguf_dot_iq4_xs_blk(const uchar* blk, const bf1
 #pragma unroll 8
         for (uint j = 0; j < 16u; ++j) {
             uchar b = __ldg(q + j);
-            sub = fmaf(static_cast<float>(kGgufIq4NlValues[b & 0x0Fu]), bf16_to_f32(__ldg(ap + j)), sub);
-            sub = fmaf(static_cast<float>(kGgufIq4NlValues[b >> 4]), bf16_to_f32(__ldg(ap + 16u + j)), sub);
+            sub = fmaf(gguf_iq4_nl_val(b & 0x0Fu), bf16_to_f32(__ldg(ap + j)), sub);
+            sub = fmaf(gguf_iq4_nl_val(b >> 4), bf16_to_f32(__ldg(ap + 16u + j)), sub);
         }
         acc = fmaf(dl, sub, acc);
     }
@@ -419,8 +422,8 @@ TENSA_KERNEL gguf_embed_iq4_xs_bf16(
             bf16_t* out_b = dst + ib * 32ull;
             for (uint j = 0; j < 16u; ++j) {
                 uchar byte = __ldg(q + j);
-                out_b[j] = f32_to_bf16(dl * static_cast<float>(kGgufIq4NlValues[byte & 0x0Fu]));
-                out_b[16u + j] = f32_to_bf16(dl * static_cast<float>(kGgufIq4NlValues[byte >> 4]));
+                out_b[j] = f32_to_bf16(dl * gguf_iq4_nl_val(byte & 0x0Fu));
+                out_b[16u + j] = f32_to_bf16(dl * gguf_iq4_nl_val(byte >> 4));
             }
         }
     }
