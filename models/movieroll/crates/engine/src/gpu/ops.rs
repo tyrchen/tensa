@@ -862,22 +862,21 @@ impl MovieRollGpu {
             .int8_w8a8_scratch
             .lock()
             .map_err(|_| MovieRollError::Invariant("int8_w8a8_scratch poisoned".to_owned()))?;
-        if guard.as_ref().is_none_or(|s| {
-            s.x_i8.byte_len() < x_i8_bytes
-                || s.x_scales.byte_len() < x_sc_bytes
-                || s.acc_i32.byte_len() < acc_bytes
-        }) {
-            // Grow each buffer monotonically (high-watermark) so alternating shapes within a
-            // single ScopedBatch (e.g. FC1 large N vs FC2 large K) never ping-pong reallocate
-            // and pin dozens of GB of stale scratch allocations until batch commit.
-            let prev = guard.as_ref();
-            let x_i8_cap = x_i8_bytes.max(prev.map_or(16, |s| s.x_i8.byte_len()));
-            let x_sc_cap = x_sc_bytes.max(prev.map_or(16, |s| s.x_scales.byte_len()));
-            let acc_cap = acc_bytes.max(prev.map_or(16, |s| s.acc_i32.byte_len()));
+        if let Some(s) = guard.as_mut() {
+            if s.x_i8.byte_len() < x_i8_bytes {
+                s.x_i8 = self.alloc_buffer(x_i8_bytes)?;
+            }
+            if s.x_scales.byte_len() < x_sc_bytes {
+                s.x_scales = self.alloc_buffer(x_sc_bytes)?;
+            }
+            if s.acc_i32.byte_len() < acc_bytes {
+                s.acc_i32 = self.alloc_buffer(acc_bytes)?;
+            }
+        } else {
             *guard = Some(crate::gpu::Int8W8A8Scratch {
-                x_i8: self.alloc_buffer(x_i8_cap)?,
-                x_scales: self.alloc_buffer(x_sc_cap)?,
-                acc_i32: self.alloc_buffer(acc_cap)?,
+                x_i8: self.alloc_buffer(x_i8_bytes.max(16))?,
+                x_scales: self.alloc_buffer(x_sc_bytes.max(16))?,
+                acc_i32: self.alloc_buffer(acc_bytes.max(16))?,
             });
         }
         let scratch = guard

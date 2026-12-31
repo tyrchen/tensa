@@ -111,55 +111,77 @@ impl DitStepScratch {
         let im_bytes = (img_frames.max(1) * 6 * hidden * 2).max(16);
         let tm_bytes = (6 * hidden * 2).max(16);
 
-        let needs_grow = slot.as_ref().is_none_or(|s| {
-            s.img_a.byte_len() < img_bytes
-                || s.img_qkv.byte_len() < img_qkv_bytes
-                || s.txt_a.byte_len() < txt_bytes
-                || s.txt_qkv.byte_len() < txt_qkv_bytes
-                || s.k_all.byte_len() < kv_bytes
-                || s.img_mlp.byte_len() < img_mlp_bytes
-                || s.txt_mlp.byte_len() < txt_mlp_bytes
-                || s.im.capacity_bytes() < im_bytes
-                || s.tm.capacity_bytes() < tm_bytes
-        });
-
-        if needs_grow {
-            let prev = slot.as_ref();
-            let img_cap = img_bytes.max(prev.map_or(0, |s| s.img_a.byte_len()));
-            let img_qkv_cap = img_qkv_bytes.max(prev.map_or(0, |s| s.img_qkv.byte_len()));
-            let txt_cap = txt_bytes.max(prev.map_or(0, |s| s.txt_a.byte_len()));
-            let txt_qkv_cap = txt_qkv_bytes.max(prev.map_or(0, |s| s.txt_qkv.byte_len()));
-            let kv_cap = kv_bytes.max(prev.map_or(0, |s| s.k_all.byte_len()));
-            let img_mlp_cap = img_mlp_bytes.max(prev.map_or(0, |s| s.img_mlp.byte_len()));
-            let txt_mlp_cap = txt_mlp_bytes.max(prev.map_or(0, |s| s.txt_mlp.byte_len()));
-            let im_cap = im_bytes.max(prev.map_or(0, |s| s.im.capacity_bytes()));
-            let tm_cap = tm_bytes.max(prev.map_or(0, |s| s.tm.capacity_bytes()));
-
+        // Grow each buffer group independently so growing `k_all`/`v_all` as HieraKV history
+        // accumulates never reallocates all 24 scratch buffers simultaneously (saves ~3 GiB peak).
+        if let Some(s) = slot.as_mut() {
+            if s.img_a.byte_len() < img_bytes {
+                s.img_a = gpu.alloc_buffer(img_bytes)?;
+                s.img_b = gpu.alloc_buffer(img_bytes)?;
+                s.img_normed = gpu.alloc_buffer(img_bytes)?;
+                s.iq = gpu.alloc_buffer(img_bytes)?;
+                s.ik = gpu.alloc_buffer(img_bytes)?;
+                s.iv = gpu.alloc_buffer(img_bytes)?;
+                s.img_attn_out = gpu.alloc_buffer(img_bytes)?;
+                s.img_proj = gpu.alloc_buffer(img_bytes)?;
+                s.img_mid = gpu.alloc_buffer(img_bytes)?;
+            }
+            if s.img_qkv.byte_len() < img_qkv_bytes {
+                s.img_qkv = gpu.alloc_buffer(img_qkv_bytes)?;
+            }
+            if s.txt_a.byte_len() < txt_bytes {
+                s.txt_a = gpu.alloc_buffer(txt_bytes)?;
+                s.txt_b = gpu.alloc_buffer(txt_bytes)?;
+                s.txt_normed = gpu.alloc_buffer(txt_bytes)?;
+                s.tq = gpu.alloc_buffer(txt_bytes)?;
+                s.txt_attn_out = gpu.alloc_buffer(txt_bytes)?;
+                s.txt_proj = gpu.alloc_buffer(txt_bytes)?;
+                s.txt_mid = gpu.alloc_buffer(txt_bytes)?;
+            }
+            if s.txt_qkv.byte_len() < txt_qkv_bytes {
+                s.txt_qkv = gpu.alloc_buffer(txt_qkv_bytes)?;
+            }
+            if s.k_all.byte_len() < kv_bytes {
+                s.k_all = gpu.alloc_buffer(kv_bytes)?;
+                s.v_all = gpu.alloc_buffer(kv_bytes)?;
+            }
+            if s.img_mlp.byte_len() < img_mlp_bytes {
+                s.img_mlp = gpu.alloc_buffer(img_mlp_bytes)?;
+            }
+            if s.txt_mlp.byte_len() < txt_mlp_bytes {
+                s.txt_mlp = gpu.alloc_buffer(txt_mlp_bytes)?;
+            }
+            if s.im.capacity_bytes() < im_bytes {
+                s.im = Mod6Scratch::alloc(gpu, im_bytes)?;
+            }
+            if s.tm.capacity_bytes() < tm_bytes {
+                s.tm = Mod6Scratch::alloc(gpu, tm_bytes)?;
+            }
+        } else {
             *slot = Some(Self {
-                img_a: gpu.alloc_buffer(img_cap)?,
-                img_b: gpu.alloc_buffer(img_cap)?,
-                txt_a: gpu.alloc_buffer(txt_cap)?,
-                txt_b: gpu.alloc_buffer(txt_cap)?,
-                img_normed: gpu.alloc_buffer(img_cap)?,
-                img_qkv: gpu.alloc_buffer(img_qkv_cap)?,
-                iq: gpu.alloc_buffer(img_cap)?,
-                ik: gpu.alloc_buffer(img_cap)?,
-                iv: gpu.alloc_buffer(img_cap)?,
-                txt_normed: gpu.alloc_buffer(txt_cap)?,
-                txt_qkv: gpu.alloc_buffer(txt_qkv_cap)?,
-                tq: gpu.alloc_buffer(txt_cap)?,
-                k_all: gpu.alloc_buffer(kv_cap)?,
-                v_all: gpu.alloc_buffer(kv_cap)?,
-                img_attn_out: gpu.alloc_buffer(img_cap)?,
-                txt_attn_out: gpu.alloc_buffer(txt_cap)?,
-                img_proj: gpu.alloc_buffer(img_cap)?,
-                txt_proj: gpu.alloc_buffer(txt_cap)?,
-                img_mid: gpu.alloc_buffer(img_cap)?,
-                txt_mid: gpu.alloc_buffer(txt_cap)?,
-                img_mlp: gpu.alloc_buffer(img_mlp_cap)?,
-                txt_mlp: gpu.alloc_buffer(txt_mlp_cap)?,
-                im: Mod6Scratch::alloc(gpu, im_cap)?,
-                tm: Mod6Scratch::alloc(gpu, tm_cap)?,
+                img_a: gpu.alloc_buffer(img_bytes)?,
+                img_b: gpu.alloc_buffer(img_bytes)?,
+                txt_a: gpu.alloc_buffer(txt_bytes)?,
+                txt_b: gpu.alloc_buffer(txt_bytes)?,
+                img_normed: gpu.alloc_buffer(img_bytes)?,
+                img_qkv: gpu.alloc_buffer(img_qkv_bytes)?,
+                iq: gpu.alloc_buffer(img_bytes)?,
+                ik: gpu.alloc_buffer(img_bytes)?,
+                iv: gpu.alloc_buffer(img_bytes)?,
+                txt_normed: gpu.alloc_buffer(txt_bytes)?,
+                txt_qkv: gpu.alloc_buffer(txt_qkv_bytes)?,
+                tq: gpu.alloc_buffer(txt_bytes)?,
+                k_all: gpu.alloc_buffer(kv_bytes)?,
+                v_all: gpu.alloc_buffer(kv_bytes)?,
+                img_attn_out: gpu.alloc_buffer(img_bytes)?,
+                txt_attn_out: gpu.alloc_buffer(txt_bytes)?,
+                img_proj: gpu.alloc_buffer(img_bytes)?,
+                txt_proj: gpu.alloc_buffer(txt_bytes)?,
+                img_mid: gpu.alloc_buffer(img_bytes)?,
+                txt_mid: gpu.alloc_buffer(txt_bytes)?,
+                img_mlp: gpu.alloc_buffer(img_mlp_bytes)?,
+                txt_mlp: gpu.alloc_buffer(txt_mlp_bytes)?,
+                im: Mod6Scratch::alloc(gpu, im_bytes)?,
+                tm: Mod6Scratch::alloc(gpu, tm_bytes)?,
             });
         }
 

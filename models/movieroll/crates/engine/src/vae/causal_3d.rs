@@ -115,42 +115,45 @@ impl VaeDecodeArena {
         rgb_bf16_bytes: usize,
         rgb_u8_bytes: usize,
     ) -> Result<&'a Self> {
-        let needs_grow = slot.as_ref().is_none_or(|a| {
-            let base = a.act_a.byte_len() < act_bytes
-                || a.cols.byte_len() < cols_bytes
-                || a.mid_q.byte_len() < mid_bytes
-                || a.rgb_bf16.byte_len() < rgb_bf16_bytes
-                || a.rgb_u8.byte_len() < rgb_u8_bytes;
-            #[cfg(feature = "cuda")]
-            {
-                base || a.mid_scores.byte_len() < scores_bytes
+        // Grow each buffer independently so growing a tiny buffer like `mid_scores` (+21 MB)
+        // never reallocates the three 1.7 GiB activation buffers (`act_a`, `act_b`, `tmp`).
+        if let Some(a) = slot.as_mut() {
+            if a.act_a.byte_len() < act_bytes {
+                a.act_a = gpu.alloc_buffer(act_bytes)?;
+                a.act_b = gpu.alloc_buffer(act_bytes)?;
+                a.tmp = gpu.alloc_buffer(act_bytes)?;
             }
-            #[cfg(not(feature = "cuda"))]
-            {
-                base
+            if a.cols.byte_len() < cols_bytes {
+                a.cols = gpu.alloc_buffer(cols_bytes)?;
             }
-        });
-        if needs_grow {
-            let prev = slot.as_ref();
-            let act_cap = act_bytes.max(prev.map_or(16, |a| a.act_a.byte_len()));
-            let cols_cap = cols_bytes.max(prev.map_or(16, |a| a.cols.byte_len()));
-            let mid_cap = mid_bytes.max(prev.map_or(16, |a| a.mid_q.byte_len()));
+            if a.mid_q.byte_len() < mid_bytes {
+                a.mid_q = gpu.alloc_buffer(mid_bytes)?;
+                a.mid_k = gpu.alloc_buffer(mid_bytes)?;
+                a.mid_v = gpu.alloc_buffer(mid_bytes)?;
+            }
             #[cfg(feature = "cuda")]
-            let sc_cap = scores_bytes.max(prev.map_or(16, |a| a.mid_scores.byte_len()));
-            let rgb_b_cap = rgb_bf16_bytes.max(prev.map_or(16, |a| a.rgb_bf16.byte_len()));
-            let rgb_u_cap = rgb_u8_bytes.max(prev.map_or(16, |a| a.rgb_u8.byte_len()));
+            if a.mid_scores.byte_len() < scores_bytes {
+                a.mid_scores = gpu.alloc_buffer(scores_bytes)?;
+            }
+            if a.rgb_bf16.byte_len() < rgb_bf16_bytes {
+                a.rgb_bf16 = gpu.alloc_buffer(rgb_bf16_bytes)?;
+            }
+            if a.rgb_u8.byte_len() < rgb_u8_bytes {
+                a.rgb_u8 = gpu.alloc_buffer(rgb_u8_bytes)?;
+            }
+        } else {
             *slot = Some(Self {
-                act_a: gpu.alloc_buffer(act_cap)?,
-                act_b: gpu.alloc_buffer(act_cap)?,
-                tmp: gpu.alloc_buffer(act_cap)?,
-                cols: gpu.alloc_buffer(cols_cap)?,
-                mid_q: gpu.alloc_buffer(mid_cap)?,
-                mid_k: gpu.alloc_buffer(mid_cap)?,
-                mid_v: gpu.alloc_buffer(mid_cap)?,
+                act_a: gpu.alloc_buffer(act_bytes.max(16))?,
+                act_b: gpu.alloc_buffer(act_bytes.max(16))?,
+                tmp: gpu.alloc_buffer(act_bytes.max(16))?,
+                cols: gpu.alloc_buffer(cols_bytes.max(16))?,
+                mid_q: gpu.alloc_buffer(mid_bytes.max(16))?,
+                mid_k: gpu.alloc_buffer(mid_bytes.max(16))?,
+                mid_v: gpu.alloc_buffer(mid_bytes.max(16))?,
                 #[cfg(feature = "cuda")]
-                mid_scores: gpu.alloc_buffer(sc_cap)?,
-                rgb_bf16: gpu.alloc_buffer(rgb_b_cap)?,
-                rgb_u8: gpu.alloc_buffer(rgb_u_cap)?,
+                mid_scores: gpu.alloc_buffer(scores_bytes.max(16))?,
+                rgb_bf16: gpu.alloc_buffer(rgb_bf16_bytes.max(16))?,
+                rgb_u8: gpu.alloc_buffer(rgb_u8_bytes.max(16))?,
             });
         }
         slot.as_ref()
