@@ -58,6 +58,8 @@ pub mod inkling2;
 pub mod llada3_live;
 #[cfg(feature = "music")]
 pub(crate) mod music;
+#[cfg(feature = "music")]
+pub(crate) mod music_groova;
 #[cfg(feature = "nemotron")]
 #[doc(hidden)]
 pub mod nemotron;
@@ -153,7 +155,9 @@ use std::sync::Arc;
 ))]
 pub use adapters::*;
 use axum::Router;
-pub use detectors::{ACE_MUSIC_REQUIRED_FILES, all_detectors, hf_cache};
+pub use detectors::{
+    ACE_MUSIC_REQUIRED_FILES, GROOVA_MUSIC_REQUIRED_FILES, all_detectors, hf_cache,
+};
 use tensa_server::{RouterExtensions, TensaServerState, build_unified_router_with_extensions};
 
 /// Extension helpers attaching built-in model states onto a pure [`TensaServerState`].

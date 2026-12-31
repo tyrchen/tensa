@@ -71,6 +71,21 @@ pub const ACE_MUSIC_BF16_REQUIRED_FILES: &[&str] = &[
     "lm/model.safetensors",
 ];
 
+/// Hugging Face repository hosting GroovaMusic Producer + 48 kHz stereo MSVAE (`clade:RFC-174`).
+pub const GROOVA_MUSIC_HF_REPO: &str = "inclusionAI/GroovaMusic";
+
+/// Exact checkpoint files required from `inclusionAI/GroovaMusic` (~12.4 GB FP32 on disk;
+/// quantized on first load into `~/.cache/tensa/groova-quant-v1/`).
+pub const GROOVA_MUSIC_REQUIRED_FILES: &[&str] = &[
+    "config.json",
+    "groova/config.json",
+    "groova/model.safetensors",
+    "groova/tokenizer.json",
+    "groova/tokenizer_config.json",
+    "msvae/bigvgan_v2_48khz_25hz_base_vae64.json",
+    "msvae/model.safetensors",
+];
+
 /// Exact 8-bit / BF16 checkpoint files required from `Lightricks/LTX-2.5` (~39.7 GB total).
 pub const LTX_REQUIRED_FILES: &[&str] = &[
     "text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
@@ -292,6 +307,15 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         requires_root_tokenizer: false,
         approx_size: "~10.5 GB",
         description: "Music (ACE-Music-V1-Flash 48 kHz stereo song synthesis, 15 Metal files)",
+    },
+    ModelPreset {
+        name: "groova-music",
+        repo_id: GROOVA_MUSIC_HF_REPO,
+        companion_tokenizer_repo: None,
+        required_files: Some(GROOVA_MUSIC_REQUIRED_FILES),
+        requires_root_tokenizer: false,
+        approx_size: "~12.4 GB",
+        description: "Music (inclusionAI/GroovaMusic Producer + 48 kHz stereo BigVGAN v2 MSVAE)",
     },
     ModelPreset {
         name: "ltx",

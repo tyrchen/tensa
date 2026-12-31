@@ -88,6 +88,9 @@ pub struct SharedBf16Ops {
     bf16_gemm_bm64: ComputePipeline,
     bf16_gemm_nax: Option<ComputePipeline>,
     bf16_gemm_nax_bm64: Option<ComputePipeline>,
+    bf16_gemm_nax_bm48: Option<ComputePipeline>,
+    bf16_gemm_nax_splitk_bm64: Option<ComputePipeline>,
+    bf16_gemm_nax_splitk_bm48: Option<ComputePipeline>,
     bf16_gemm_nax_bm32_bn32: Option<ComputePipeline>,
     bf16_gemm_nax_splitk_bm32: Option<ComputePipeline>,
     bf16_gemm_nax_bm16: Option<ComputePipeline>,
@@ -101,6 +104,20 @@ pub struct SharedBf16Ops {
     qmm_affine_4b: ComputePipeline,
     qmm_nax_8b: Option<ComputePipeline>,
     qmm_nax_4b: Option<ComputePipeline>,
+    qmm_nax_8b_bn64: Option<ComputePipeline>,
+    qmm_nax_4b_bn64: Option<ComputePipeline>,
+    qmm_nax_8b_m64_sg: Option<ComputePipeline>,
+    qmm_nax_4b_m64_sg: Option<ComputePipeline>,
+    qmm_nax_8b_m48_sg: Option<ComputePipeline>,
+    qmm_nax_4b_m48_sg: Option<ComputePipeline>,
+    qmm_nax_8b_m64_splitk: Option<ComputePipeline>,
+    qmm_nax_4b_m64_splitk: Option<ComputePipeline>,
+    qmm_nax_8b_m48_splitk: Option<ComputePipeline>,
+    qmm_nax_4b_m48_splitk: Option<ComputePipeline>,
+    qmm_nax_8b_m32_sg: Option<ComputePipeline>,
+    qmm_nax_4b_m32_sg: Option<ComputePipeline>,
+    qmm_nax_8b_m32_splitk: Option<ComputePipeline>,
+    qmm_nax_4b_m32_splitk: Option<ComputePipeline>,
     embed_lookup_bf16: ComputePipeline,
     embed_lookup_q8: ComputePipeline,
     embed_lookup_q4: ComputePipeline,
@@ -182,6 +199,21 @@ impl SharedBf16Ops {
             } else {
                 None
             },
+            bf16_gemm_nax_bm48: if use_nax {
+                lib.pipeline("bf16_gemm_nax_bm48").ok()
+            } else {
+                None
+            },
+            bf16_gemm_nax_splitk_bm64: if use_nax {
+                lib.pipeline("bf16_gemm_nax_splitk_bm64").ok()
+            } else {
+                None
+            },
+            bf16_gemm_nax_splitk_bm48: if use_nax {
+                lib.pipeline("bf16_gemm_nax_splitk_bm48").ok()
+            } else {
+                None
+            },
             bf16_gemm_nax_bm32_bn32: if use_nax {
                 Some(lib.pipeline("bf16_gemm_nax_bm32_bn32")?)
             } else {
@@ -220,6 +252,76 @@ impl SharedBf16Ops {
             },
             qmm_nax_4b: if use_nax {
                 Some(lib.pipeline("qmm_nax_4b")?)
+            } else {
+                None
+            },
+            qmm_nax_8b_bn64: if use_nax {
+                lib.pipeline("qmm_nax_8b_bn64").ok()
+            } else {
+                None
+            },
+            qmm_nax_4b_bn64: if use_nax {
+                lib.pipeline("qmm_nax_4b_bn64").ok()
+            } else {
+                None
+            },
+            qmm_nax_8b_m64_sg: if use_nax {
+                lib.pipeline("qmm_nax_8b_m64_sg").ok()
+            } else {
+                None
+            },
+            qmm_nax_4b_m64_sg: if use_nax {
+                lib.pipeline("qmm_nax_4b_m64_sg").ok()
+            } else {
+                None
+            },
+            qmm_nax_8b_m48_sg: if use_nax {
+                lib.pipeline("qmm_nax_8b_m48_sg").ok()
+            } else {
+                None
+            },
+            qmm_nax_4b_m48_sg: if use_nax {
+                lib.pipeline("qmm_nax_4b_m48_sg").ok()
+            } else {
+                None
+            },
+            qmm_nax_8b_m64_splitk: if use_nax {
+                lib.pipeline("qmm_nax_8b_m64_splitk").ok()
+            } else {
+                None
+            },
+            qmm_nax_4b_m64_splitk: if use_nax {
+                lib.pipeline("qmm_nax_4b_m64_splitk").ok()
+            } else {
+                None
+            },
+            qmm_nax_8b_m48_splitk: if use_nax {
+                lib.pipeline("qmm_nax_8b_m48_splitk").ok()
+            } else {
+                None
+            },
+            qmm_nax_4b_m48_splitk: if use_nax {
+                lib.pipeline("qmm_nax_4b_m48_splitk").ok()
+            } else {
+                None
+            },
+            qmm_nax_8b_m32_sg: if use_nax {
+                lib.pipeline("qmm_nax_8b_m32_sg").ok()
+            } else {
+                None
+            },
+            qmm_nax_4b_m32_sg: if use_nax {
+                lib.pipeline("qmm_nax_4b_m32_sg").ok()
+            } else {
+                None
+            },
+            qmm_nax_8b_m32_splitk: if use_nax {
+                lib.pipeline("qmm_nax_8b_m32_splitk").ok()
+            } else {
+                None
+            },
+            qmm_nax_4b_m32_splitk: if use_nax {
+                lib.pipeline("qmm_nax_4b_m32_splitk").ok()
             } else {
                 None
             },
@@ -373,7 +475,27 @@ impl SharedBf16Ops {
                 && let Some(p) = &self.bf16_gemm_nax_bm32_bn32
             {
                 (p, (n.div_ceil(32), m.div_ceil(32), 1))
-            } else if m >= 64
+            } else if m > 32
+                && m <= 48
+                && n <= 2048
+                && k >= 1024
+                && let Some(p) = &self.bf16_gemm_nax_splitk_bm48
+            {
+                (p, (n.div_ceil(16), m.div_ceil(48), 1))
+            } else if m > 32
+                && m <= 48
+                && n >= 64
+                && let Some(p) = &self.bf16_gemm_nax_bm48
+            {
+                (p, (n.div_ceil(64), m.div_ceil(48), 1))
+            } else if m > 48
+                && m <= 64
+                && n <= 2048
+                && k >= 1024
+                && let Some(p) = &self.bf16_gemm_nax_splitk_bm64
+            {
+                (p, (n.div_ceil(16), m.div_ceil(64), 1))
+            } else if m > 32
                 && n >= 64
                 && let Some(p) = &self.bf16_gemm_nax_bm64
             {
@@ -661,6 +783,181 @@ impl SharedBf16Ops {
             batch.set_bytes(9, &gs_u);
             batch.set_bytes(10, &has_bias);
             batch.dispatch_threadgroups((n.div_ceil(8), 1, 1), (128, 1, 1));
+        } else if m > 32
+            && m <= 48
+            && n <= 2048
+            && k >= 1024
+            && k.is_multiple_of(64)
+            && group_size >= 64
+            && group_size.is_power_of_two()
+            && let Some(nax_sk) = match bits {
+                8 => self.qmm_nax_8b_m48_splitk.as_ref(),
+                4 => self.qmm_nax_4b_m48_splitk.as_ref(),
+                _ => None,
+            }
+        {
+            batch.set_pipeline(nax_sk);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight, 0);
+            batch.set_buffer(2, scales, 0);
+            batch.set_buffer(3, zeros, 0);
+            batch.set_buffer(4, bias_buf, 0);
+            batch.set_slice(5, y);
+            batch.set_bytes(6, &m_u);
+            batch.set_bytes(7, &k_u);
+            batch.set_bytes(8, &n_u);
+            batch.set_bytes(9, &gs_u);
+            batch.set_bytes(10, &has_bias);
+            batch.dispatch_threadgroups((n.div_ceil(16), m.div_ceil(48), 1), (128, 1, 1));
+        } else if m > 32
+            && m <= 48
+            && n >= 64
+            && k.is_multiple_of(64)
+            && group_size >= 64
+            && group_size.is_power_of_two()
+            && let Some(nax_sg) = match bits {
+                8 => self.qmm_nax_8b_m48_sg.as_ref(),
+                4 => self.qmm_nax_4b_m48_sg.as_ref(),
+                _ => None,
+            }
+        {
+            batch.set_pipeline(nax_sg);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight, 0);
+            batch.set_buffer(2, scales, 0);
+            batch.set_buffer(3, zeros, 0);
+            batch.set_buffer(4, bias_buf, 0);
+            batch.set_slice(5, y);
+            batch.set_bytes(6, &m_u);
+            batch.set_bytes(7, &k_u);
+            batch.set_bytes(8, &n_u);
+            batch.set_bytes(9, &gs_u);
+            batch.set_bytes(10, &has_bias);
+            batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(48), 1), (128, 1, 1));
+        } else if m > 48
+            && m <= 64
+            && n <= 2048
+            && k >= 1024
+            && k.is_multiple_of(64)
+            && group_size >= 64
+            && group_size.is_power_of_two()
+            && let Some(nax_sk) = match bits {
+                8 => self.qmm_nax_8b_m64_splitk.as_ref(),
+                4 => self.qmm_nax_4b_m64_splitk.as_ref(),
+                _ => None,
+            }
+        {
+            batch.set_pipeline(nax_sk);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight, 0);
+            batch.set_buffer(2, scales, 0);
+            batch.set_buffer(3, zeros, 0);
+            batch.set_buffer(4, bias_buf, 0);
+            batch.set_slice(5, y);
+            batch.set_bytes(6, &m_u);
+            batch.set_bytes(7, &k_u);
+            batch.set_bytes(8, &n_u);
+            batch.set_bytes(9, &gs_u);
+            batch.set_bytes(10, &has_bias);
+            batch.dispatch_threadgroups((n.div_ceil(16), m.div_ceil(64), 1), (128, 1, 1));
+        } else if m > 32
+            && n >= 64
+            && k.is_multiple_of(64)
+            && group_size >= 64
+            && group_size.is_power_of_two()
+            && let Some(nax_sg) = match bits {
+                8 => self.qmm_nax_8b_m64_sg.as_ref(),
+                4 => self.qmm_nax_4b_m64_sg.as_ref(),
+                _ => None,
+            }
+        {
+            batch.set_pipeline(nax_sg);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight, 0);
+            batch.set_buffer(2, scales, 0);
+            batch.set_buffer(3, zeros, 0);
+            batch.set_buffer(4, bias_buf, 0);
+            batch.set_slice(5, y);
+            batch.set_bytes(6, &m_u);
+            batch.set_bytes(7, &k_u);
+            batch.set_bytes(8, &n_u);
+            batch.set_bytes(9, &gs_u);
+            batch.set_bytes(10, &has_bias);
+            batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(64), 1), (128, 1, 1));
+        } else if (16..=32).contains(&m)
+            && n <= 2048
+            && k >= 1024
+            && k.is_multiple_of(64)
+            && group_size >= 64
+            && group_size.is_power_of_two()
+            && let Some(nax_sk) = match bits {
+                8 => self.qmm_nax_8b_m32_splitk.as_ref(),
+                4 => self.qmm_nax_4b_m32_splitk.as_ref(),
+                _ => None,
+            }
+        {
+            batch.set_pipeline(nax_sk);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight, 0);
+            batch.set_buffer(2, scales, 0);
+            batch.set_buffer(3, zeros, 0);
+            batch.set_buffer(4, bias_buf, 0);
+            batch.set_slice(5, y);
+            batch.set_bytes(6, &m_u);
+            batch.set_bytes(7, &k_u);
+            batch.set_bytes(8, &n_u);
+            batch.set_bytes(9, &gs_u);
+            batch.set_bytes(10, &has_bias);
+            batch.dispatch_threadgroups((n.div_ceil(16), m.div_ceil(32), 1), (128, 1, 1));
+        } else if (16..=32).contains(&m)
+            && n >= 64
+            && k.is_multiple_of(64)
+            && group_size >= 64
+            && group_size.is_power_of_two()
+            && let Some(nax_sg) = match bits {
+                8 => self.qmm_nax_8b_m32_sg.as_ref(),
+                4 => self.qmm_nax_4b_m32_sg.as_ref(),
+                _ => None,
+            }
+        {
+            batch.set_pipeline(nax_sg);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight, 0);
+            batch.set_buffer(2, scales, 0);
+            batch.set_buffer(3, zeros, 0);
+            batch.set_buffer(4, bias_buf, 0);
+            batch.set_slice(5, y);
+            batch.set_bytes(6, &m_u);
+            batch.set_bytes(7, &k_u);
+            batch.set_bytes(8, &n_u);
+            batch.set_bytes(9, &gs_u);
+            batch.set_bytes(10, &has_bias);
+            batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1));
+        } else if m >= 16
+            && n >= 64
+            && k.is_multiple_of(64)
+            && group_size >= 64
+            && group_size.is_power_of_two()
+            && x.offset().is_multiple_of(8)
+            && let Some(nax64) = match bits {
+                8 => self.qmm_nax_8b_bn64.as_ref(),
+                4 => self.qmm_nax_4b_bn64.as_ref(),
+                _ => None,
+            }
+        {
+            batch.set_pipeline(nax64);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight, 0);
+            batch.set_buffer(2, scales, 0);
+            batch.set_buffer(3, zeros, 0);
+            batch.set_buffer(4, bias_buf, 0);
+            batch.set_slice(5, y);
+            batch.set_bytes(6, &m_u);
+            batch.set_bytes(7, &k_u);
+            batch.set_bytes(8, &n_u);
+            batch.set_bytes(9, &gs_u);
+            batch.set_bytes(10, &has_bias);
+            batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1));
         } else if m >= 4
             && let Some(nax) = match bits {
                 8 => self.qmm_nax_8b.as_ref(),

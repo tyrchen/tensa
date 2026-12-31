@@ -187,6 +187,7 @@ jobs:
           -p tensa-inkling2
           -p tensa-wan
           -p tensa-movieroll
+          -p tensa-groova
           --features cuda
           --all-targets
           -- -D warnings

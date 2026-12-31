@@ -8277,7 +8277,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-fish-realtime"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "approx",
  "base64 0.22.1",
@@ -8384,6 +8384,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-groova"
+version = "0.20.0"
+dependencies = [
+ "blake3",
+ "dirs",
+ "half",
+ "hound",
+ "rand 0.9.5",
+ "rayon",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-metal-build",
+ "tensa-ops",
+ "thiserror 2.0.21",
+ "tokenizers 0.23.2",
+ "tracing",
+ "typed-builder",
+]
+
+[[package]]
 name = "tensa-guidance"
 version = "0.20.1"
 dependencies = [
@@ -8435,7 +8460,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-index-tts"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "approx",
  "base64 0.22.1",
@@ -8555,7 +8580,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-ltx"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "dirs",
  "half",
@@ -8595,7 +8620,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-metal-build"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "tempfile",
 ]
@@ -8784,7 +8809,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-qwen4-backend"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "anyhow",
  "half",
@@ -8905,6 +8930,7 @@ dependencies = [
  "tensa-fish-realtime",
  "tensa-flux-schnell",
  "tensa-gemma4",
+ "tensa-groova",
  "tensa-hub",
  "tensa-index-tts",
  "tensa-inkling2",
@@ -9081,7 +9107,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-wan"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "half",
  "safetensors",

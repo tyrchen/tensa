@@ -29,11 +29,13 @@ import {
   isTerminalJobState,
   type HistoryEntry,
   type JobRecord,
+  type ModelSnapshot,
   subscribeJobEvents,
   utf8ByteLength,
 } from "../runtimeApi";
 
 interface MusicPageProps {
+  models: ModelSnapshot[];
   onModelActivity: () => void;
 }
 
@@ -108,7 +110,24 @@ function resolveMusicStageStep(stage?: string, phase?: string): 0 | 1 | 2 | 3 | 
   return 0;
 }
 
-export function MusicPage({ onModelActivity }: MusicPageProps) {
+export function MusicPage({ models, onModelActivity }: MusicPageProps) {
+  const musicModels = useMemo(
+    () => models.filter((m) => m.descriptor.capabilities.includes("music")),
+    [models],
+  );
+  const [selectedModelId, setSelectedModelId] = useState("");
+  const activeModel = useMemo(() => {
+    if (selectedModelId) {
+      const found = musicModels.find((m) => m.descriptor.id === selectedModelId);
+      if (found) return found;
+    }
+    return musicModels.find((m) => m.state === "ready") ?? musicModels[0] ?? null;
+  }, [musicModels, selectedModelId]);
+  const activeModelId = activeModel?.descriptor.id ?? selectedModelId;
+  const isGroovaModel =
+    activeModel?.descriptor.family === "groova-music" ||
+    activeModelId.toLowerCase().includes("groova");
+
   const [subTab, setSubTab] = useState<MusicTab>("studio");
   const [presets, setPresets] = useState<MusicPreset[]>([]);
   const [categoryFilter, setCategoryFilter] = useState("all");
@@ -124,6 +143,18 @@ export function MusicPage({ onModelActivity }: MusicPageProps) {
   const [mode, setMode] = useState<ExecMode>("streamed");
   const [seedInput, setSeedInput] = useState("");
   const [useAbc, setUseAbc] = useState(false);
+  const [inferenceTimesteps, setInferenceTimesteps] = useState(20);
+  const [cfgValue, setCfgValue] = useState(1.5);
+  const [odeSolver, setOdeSolver] = useState<"euler" | "ab2">("euler");
+  const [cfgEndRatio, setCfgEndRatio] = useState(1.0);
+  const [ditCacheStride, setDitCacheStride] = useState(2);
+
+  const maxDurationSecs = isGroovaModel ? 400 : 600;
+  useEffect(() => {
+    if (durationSecs > maxDurationSecs) {
+      setDurationSecs(maxDurationSecs);
+    }
+  }, [durationSecs, maxDurationSecs]);
 
   const [job, setJob] = useState<JobRecord | null>(null);
   const [startedAtMs, setStartedAtMs] = useState<number | null>(null);
@@ -203,27 +234,41 @@ export function MusicPage({ onModelActivity }: MusicPageProps) {
 
     const parsedBpm = bpmInput.trim() ? Number(bpmInput.trim()) : undefined;
     const parsedSeed = seedInput.trim() ? Number(seedInput.trim()) : undefined;
+    const clampedDuration = Math.max(15, Math.min(maxDurationSecs, durationSecs));
+    const clampedSteps = Math.max(1, Math.min(200, Math.round(inferenceTimesteps)));
+    const clampedCfg = Math.max(0, Math.min(10, Number.isFinite(cfgValue) ? cfgValue : 1.5));
 
     try {
+      const payload: Record<string, unknown> = {
+        model: activeModelId || undefined,
+        prompt: prompt.trim() || undefined,
+        preset: selectedPreset || undefined,
+        lyrics: withLyrics && lyrics.trim() ? lyrics.trim() : "[Instrumental]",
+        durationSecs: clampedDuration,
+        seed:
+          parsedSeed !== undefined && Number.isFinite(parsedSeed)
+            ? Math.max(0, Math.floor(parsedSeed))
+            : undefined,
+        useAbc,
+      };
+      if (isGroovaModel) {
+        payload.inferenceTimesteps = clampedSteps;
+        payload.cfgValue = clampedCfg;
+        payload.odeSolver = odeSolver;
+        payload.cfgEndRatio = cfgEndRatio;
+        payload.ditCacheStride = ditCacheStride;
+      } else {
+        payload.bpm =
+          parsedBpm !== undefined && Number.isFinite(parsedBpm)
+            ? Math.max(20, Math.min(300, Math.round(parsedBpm)))
+            : undefined;
+        payload.mode = mode;
+      }
+
       const resp = await fetch("/v1/music/generations", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          prompt: prompt.trim() || undefined,
-          preset: selectedPreset || undefined,
-          lyrics: withLyrics && lyrics.trim() ? lyrics.trim() : "[Instrumental]",
-          durationSecs,
-          bpm:
-            parsedBpm !== undefined && Number.isFinite(parsedBpm)
-              ? Math.max(20, Math.min(300, Math.round(parsedBpm)))
-              : undefined,
-          seed:
-            parsedSeed !== undefined && Number.isFinite(parsedSeed)
-              ? Math.max(0, Math.floor(parsedSeed))
-              : undefined,
-          mode,
-          useAbc,
-        }),
+        body: JSON.stringify(payload),
       });
       if (!resp.ok) {
         const body = (await resp.json().catch(() => ({}))) as { error?: string };
@@ -261,6 +306,9 @@ export function MusicPage({ onModelActivity }: MusicPageProps) {
     }
   }, [
     isRunning,
+    activeModelId,
+    isGroovaModel,
+    maxDurationSecs,
     prompt,
     selectedPreset,
     withLyrics,
@@ -270,6 +318,11 @@ export function MusicPage({ onModelActivity }: MusicPageProps) {
     seedInput,
     mode,
     useAbc,
+    inferenceTimesteps,
+    cfgValue,
+    odeSolver,
+    cfgEndRatio,
+    ditCacheStride,
     onModelActivity,
     refreshHistory,
   ]);
@@ -395,16 +448,44 @@ export function MusicPage({ onModelActivity }: MusicPageProps) {
       : null;
 
   const promptBytes = utf8ByteLength(prompt);
-  const advancedSummary = [
-    bpmInput ? `${bpmInput} BPM` : null,
-    mode !== "streamed" ? mode : null,
-    seedInput ? `seed ${seedInput}` : null,
-    useAbc ? "ABC" : null,
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const advancedSummary = isGroovaModel
+    ? [
+        `${inferenceTimesteps} steps`,
+        odeSolver === "ab2" ? "AB2" : "Euler",
+        cfgEndRatio < 1.0 ? `CFG≤${Math.round(cfgEndRatio * 100)}%` : null,
+        ditCacheStride > 1 ? `Cache×${ditCacheStride}` : null,
+        `CFG ${cfgValue.toFixed(1)}`,
+        seedInput ? `seed ${seedInput}` : null,
+        useAbc ? "ABC CoT" : null,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : [
+        bpmInput ? `${bpmInput} BPM` : null,
+        mode !== "streamed" ? mode : null,
+        seedInput ? `seed ${seedInput}` : null,
+        useAbc ? "ABC" : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
 
   const cliMirror = useMemo(() => {
+    if (isGroovaModel) {
+      const body: Record<string, unknown> = {
+        model: activeModelId || "groova-music",
+        prompt: prompt.trim() || "ambient synth",
+        durationSecs,
+        inferenceTimesteps,
+        cfgValue,
+        odeSolver,
+        cfgEndRatio,
+        ditCacheStride,
+      };
+      if (withLyrics && lyrics.trim()) body.lyrics = lyrics.trim();
+      if (seedInput.trim()) body.seed = Number(seedInput.trim());
+      if (useAbc) body.cot = true;
+      return `curl -sS -X POST http://127.0.0.1:8080/v1/music/generations -H 'Content-Type: application/json' -d '${JSON.stringify(body)}'`;
+    }
     const parts = [
       "acemusic compose",
       `--caption ${JSON.stringify(prompt.trim() || "ambient synth")}`,
@@ -418,7 +499,44 @@ export function MusicPage({ onModelActivity }: MusicPageProps) {
     if (useAbc) parts.push("--use-abc");
     if (withLyrics && lyrics.trim()) parts.push(`--lyrics ${JSON.stringify(lyrics.trim())}`);
     return parts.join(" ");
-  }, [prompt, durationSecs, bpmInput, mode, seedInput, useAbc, withLyrics, lyrics]);
+  }, [
+    isGroovaModel,
+    activeModelId,
+    prompt,
+    durationSecs,
+    inferenceTimesteps,
+    cfgValue,
+    odeSolver,
+    cfgEndRatio,
+    ditCacheStride,
+    bpmInput,
+    mode,
+    seedInput,
+    useAbc,
+    withLyrics,
+    lyrics,
+  ]);
+
+  const activeJobEngine =
+    typeof jobMeta.engine === "string"
+      ? jobMeta.engine
+      : isGroovaModel
+        ? "groova-music"
+        : "ace-music";
+  const isGroovaJob = activeJobEngine === "groova-music";
+  const stagePills = isGroovaJob
+    ? [
+        { idx: 0, label: "1. Prefill / ABC" },
+        { idx: 1, label: "2. FlowHead DiT" },
+        { idx: 2, label: "3. MSVAE 48kHz" },
+        { idx: 3, label: "4. Stereo WAV" },
+      ]
+    : [
+        { idx: 0, label: "1. Plan" },
+        { idx: 1, label: "2. Acoustic Tokens" },
+        { idx: 2, label: "3. Audio Render" },
+        { idx: 3, label: "4. Master WAV" },
+      ];
 
   return (
     <div className="flex h-full w-full min-h-0 min-w-0 flex-col overflow-hidden bg-[#FAF9F5] dark:bg-[#141413]">
@@ -430,10 +548,12 @@ export function MusicPage({ onModelActivity }: MusicPageProps) {
           </div>
           <div>
             <h1 className="font-serif-editorial text-base font-semibold leading-tight text-[#141413] dark:text-[#F4F3EE]">
-              ACE-Music Studio
+              {isGroovaModel ? "GroovaMusic Studio" : "ACE-Music Studio"}
             </h1>
             <p className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
-              ACE-Music-V1-Flash · -16 LUFS · 24-bit · 48 kHz Stereo Mastering
+              {isGroovaModel
+                ? "inclusionAI/GroovaMusic · CFM FlowHead DiT · 48 kHz Stereo BigVGAN v2"
+                : "ACE-Music-V1-Flash · -16 LUFS · 24-bit · 48 kHz Stereo Mastering"}
             </p>
           </div>
         </div>
@@ -473,6 +593,36 @@ export function MusicPage({ onModelActivity }: MusicPageProps) {
         <div className="grid min-h-0 flex-1 grid-cols-1 overflow-hidden lg:grid-cols-[minmax(400px,470px)_minmax(0,1fr)]">
           {/* Left Composer Column */}
           <aside className="flex min-h-0 flex-col space-y-4 overflow-y-auto border-b border-[#E5E2D9] bg-[#F5F3EC]/70 p-4 lg:border-r lg:border-b-0 dark:border-[#2A2A27] dark:bg-[#181816]">
+            {/* Music Model Selector */}
+            <div className="space-y-1">
+              <label
+                htmlFor="music-model-select"
+                className="block text-[11px] font-medium text-[#57564F] dark:text-[#B5B3AB]"
+              >
+                Music Model
+              </label>
+              {musicModels.length > 0 ? (
+                <select
+                  id="music-model-select"
+                  value={activeModelId}
+                  onChange={(e) => setSelectedModelId(e.target.value)}
+                  className="w-full rounded-lg border border-[#E5E2D9] bg-white px-2.5 py-1.5 font-mono text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#F4F3EE]"
+                >
+                  {musicModels.map((m) => (
+                    <option key={m.descriptor.id} value={m.descriptor.id}>
+                      {m.descriptor.id} ({m.descriptor.family} · {m.state})
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <div className="rounded-lg border border-dashed border-[#DFDCD2] bg-white/60 px-2.5 py-2 text-[11px] text-[#6B6A64] dark:border-[#2E2E2B] dark:bg-[#1C1C1A] dark:text-[#9E9C94]">
+                  No music model cached. Run{" "}
+                  <code className="font-mono text-[#C66545]">tensa pull groova-music</code> or{" "}
+                  <code className="font-mono text-[#C66545]">tensa pull ace-music</code>.
+                </div>
+              )}
+            </div>
+
             {/* Step 1: Style Presets */}
             <div className="space-y-2">
               <div className="flex items-center justify-between">
@@ -617,11 +767,11 @@ export function MusicPage({ onModelActivity }: MusicPageProps) {
                 </div>
               )}
 
-              {/* Duration Slider + Quick Pills (15..600s) */}
+              {/* Duration Slider + Quick Pills */}
               <div className="space-y-1.5 pt-1">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-medium text-[#57564F] dark:text-[#B5B3AB]">
-                    Duration
+                    {isGroovaModel ? "Max Duration" : "Duration"}
                   </span>
                   <span className="font-mono font-semibold text-[#141413] dark:text-[#F4F3EE]">
                     {durationSecs}s ({Math.floor(durationSecs / 60)}m {durationSecs % 60}s)
@@ -630,14 +780,14 @@ export function MusicPage({ onModelActivity }: MusicPageProps) {
                 <input
                   type="range"
                   min={15}
-                  max={600}
+                  max={maxDurationSecs}
                   step={5}
                   value={durationSecs}
                   onChange={(e) => setDurationSecs(Number(e.target.value))}
                   className="w-full accent-[#D97757]"
                 />
                 <div className="flex flex-wrap gap-1">
-                  {DURATION_QUICK.map((d) => (
+                  {DURATION_QUICK.filter((d) => d.secs <= maxDurationSecs).map((d) => (
                     <button
                       key={d.secs}
                       type="button"
@@ -665,36 +815,183 @@ export function MusicPage({ onModelActivity }: MusicPageProps) {
                 </span>
               </summary>
               <div className="mt-3 space-y-3 border-t border-[#ECE9DF] pt-3 dark:border-[#2A2A27]">
-                <div className="grid grid-cols-2 gap-2.5">
-                  <label className="space-y-1">
-                    <span className="block text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
-                      BPM (blank = Auto)
-                    </span>
-                    <input
-                      type="number"
-                      min={20}
-                      max={300}
-                      placeholder="Auto"
-                      value={bpmInput}
-                      onChange={(e) => setBpmInput(e.target.value)}
-                      className="w-full rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="block text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
-                      Schedule Mode
-                    </span>
-                    <select
-                      value={mode}
-                      onChange={(e) => setMode(e.target.value as ExecMode)}
-                      className="w-full rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-2.5 py-1.5 text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
-                    >
-                      <option value="streamed">Streamed (Recommended)</option>
-                      <option value="wholeSong">Whole-Song (Global Coherence)</option>
-                      <option value="staged">Staged (Low Memory)</option>
-                    </select>
-                  </label>
-                </div>
+                {isGroovaModel ? (
+                  <div className="space-y-3">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-[#6B6A64] dark:text-[#9E9C94]">
+                          CFM ODE Steps (FlowHead DiT)
+                        </span>
+                        <span className="font-mono font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                          {inferenceTimesteps}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {[
+                          {
+                            label: "Fast AB2 (~1.9× RT)",
+                            steps: 14,
+                            solver: "ab2" as const,
+                            cfgEnd: 0.7,
+                            cache: 1,
+                          },
+                          {
+                            label: "Balanced (~1.7× RT)",
+                            steps: 20,
+                            solver: "euler" as const,
+                            cfgEnd: 1.0,
+                            cache: 2,
+                          },
+                          {
+                            label: "40 Official",
+                            steps: 40,
+                            solver: "euler" as const,
+                            cfgEnd: 1.0,
+                            cache: 1,
+                          },
+                        ].map((opt) => {
+                          const active =
+                            inferenceTimesteps === opt.steps &&
+                            odeSolver === opt.solver &&
+                            Math.abs(cfgEndRatio - opt.cfgEnd) < 0.01 &&
+                            ditCacheStride === opt.cache;
+                          return (
+                            <button
+                              key={opt.label}
+                              type="button"
+                              onClick={() => {
+                                setInferenceTimesteps(opt.steps);
+                                setOdeSolver(opt.solver);
+                                setCfgEndRatio(opt.cfgEnd);
+                                setDitCacheStride(opt.cache);
+                              }}
+                              className={`flex-1 rounded-lg border px-2 py-1 font-mono text-[10px] font-medium transition ${
+                                active
+                                  ? "border-[#D97757] bg-[#D97757]/12 text-[#C66545] dark:text-[#E89174]"
+                                  : "border-[#E5E2D9] bg-[#FAF9F5] text-[#6B6A64] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#9E9C94]"
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <input
+                        type="number"
+                        aria-label="CFM ODE Steps"
+                        min={1}
+                        max={200}
+                        value={inferenceTimesteps}
+                        onChange={(e) => setInferenceTimesteps(Number(e.target.value) || 20)}
+                        className="w-full rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="space-y-1">
+                        <span className="block text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                          ODE Solver
+                        </span>
+                        <select
+                          aria-label="ODE Solver"
+                          value={odeSolver}
+                          onChange={(e) => setOdeSolver(e.target.value as "euler" | "ab2")}
+                          className="w-full rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-2.5 py-1.5 text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                        >
+                          <option value="euler">Euler (Official)</option>
+                          <option value="ab2">AB2 2nd-Order (Fast)</option>
+                        </select>
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                          DiT Layer Cache
+                        </span>
+                        <select
+                          aria-label="DiT Layer Cache"
+                          value={ditCacheStride}
+                          onChange={(e) => setDitCacheStride(Number(e.target.value))}
+                          className="w-full rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-2.5 py-1.5 text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                        >
+                          <option value={1}>Off (Full DiT)</option>
+                          <option value={2}>Stride 2 (+27% faster)</option>
+                        </select>
+                      </label>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-[#6B6A64] dark:text-[#9E9C94]">
+                          CFG Interval Cutoff
+                        </span>
+                        <span className="font-mono font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                          {Math.round(cfgEndRatio * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label="CFG Interval Cutoff"
+                        min={0.5}
+                        max={1.0}
+                        step={0.05}
+                        value={cfgEndRatio}
+                        onChange={(e) => setCfgEndRatio(Number(e.target.value))}
+                        className="w-full accent-[#D97757]"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-[#6B6A64] dark:text-[#9E9C94]">
+                          CFG Scale (CFG-Zero* + APG)
+                        </span>
+                        <span className="font-mono font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                          {cfgValue.toFixed(1)}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label="CFG Scale"
+                        min={0}
+                        max={5}
+                        step={0.1}
+                        value={cfgValue}
+                        onChange={(e) => setCfgValue(Number(e.target.value))}
+                        className="w-full accent-[#D97757]"
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <label className="space-y-1">
+                      <span className="block text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                        BPM (blank = Auto)
+                      </span>
+                      <input
+                        type="number"
+                        min={20}
+                        max={300}
+                        placeholder="Auto"
+                        value={bpmInput}
+                        onChange={(e) => setBpmInput(e.target.value)}
+                        className="w-full rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                        Schedule Mode
+                      </span>
+                      <select
+                        value={mode}
+                        onChange={(e) => setMode(e.target.value as ExecMode)}
+                        className="w-full rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-2.5 py-1.5 text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                      >
+                        <option value="streamed">Streamed (Recommended)</option>
+                        <option value="wholeSong">Whole-Song (Global Coherence)</option>
+                        <option value="staged">Staged (Low Memory)</option>
+                      </select>
+                    </label>
+                  </div>
+                )}
 
                 <div className="flex items-end gap-2">
                   <label className="flex-1 space-y-1">
@@ -726,7 +1023,11 @@ export function MusicPage({ onModelActivity }: MusicPageProps) {
                     onChange={(e) => setUseAbc(e.target.checked)}
                     className="accent-[#D97757]"
                   />
-                  <span>Enable ABC symbolic notation intermediate stage</span>
+                  <span>
+                    {isGroovaModel
+                      ? "Enable ABC symbolic score CoT before audio synthesis"
+                      : "Enable ABC symbolic notation intermediate stage"}
+                  </span>
                 </label>
               </div>
             </details>
@@ -784,12 +1085,7 @@ export function MusicPage({ onModelActivity }: MusicPageProps) {
 
                 {/* 4-Stage Pipeline Pills */}
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  {[
-                    { idx: 0, label: "1. Plan" },
-                    { idx: 1, label: "2. Acoustic Tokens" },
-                    { idx: 2, label: "3. Audio Render" },
-                    { idx: 3, label: "4. Master WAV" },
-                  ].map((st) => {
+                  {stagePills.map((st) => {
                     const done = activeStep > st.idx || job?.state === "completed";
                     const active = isRunning && activeStep === st.idx;
                     return (
@@ -837,7 +1133,9 @@ export function MusicPage({ onModelActivity }: MusicPageProps) {
                     </div>
                   </div>
                   <div className="rounded-xl border border-[#ECE9DF] bg-[#FAF9F5] px-3 py-2 dark:border-[#2A2A27] dark:bg-[#141413]">
-                    <div className="text-[10px] text-[#8C8A82]">Acoustic Tokens</div>
+                    <div className="text-[10px] text-[#8C8A82]">
+                      {isGroovaJob ? "Acoustic Patches" : "Acoustic Tokens"}
+                    </div>
                     <div className="mt-0.5 font-mono text-xs font-semibold">
                       {typeof jobMeta.generatedTokens === "number"
                         ? `${jobMeta.generatedTokens} / ${jobMeta.targetTokens ?? "?"}`
@@ -862,42 +1160,53 @@ export function MusicPage({ onModelActivity }: MusicPageProps) {
                 </div>
 
                 {/* Musical Plan & ABC Score Reveal */}
-                {plan && (
+                {(plan || abcScore) && (
                   <div className="mt-3 rounded-xl border border-[#E5E2D9] bg-[#FAF9F5] p-3 text-xs dark:border-[#2E2E2B] dark:bg-[#141413]">
-                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
-                      <span className="font-sans font-semibold text-[#141413] dark:text-[#F4F3EE]">
-                        Musical Plan:
-                      </span>
-                      {plan.bpm && (
-                        <span className="rounded bg-[#D97757]/15 px-2 py-0.5 text-[#C66545] dark:text-[#E89174]">
-                          {plan.bpm} BPM
-                        </span>
-                      )}
-                      {plan.keyscale && (
-                        <span className="rounded bg-white px-2 py-0.5 dark:bg-[#222220]">
-                          {plan.keyscale}
-                        </span>
-                      )}
-                      {plan.timesignature && (
-                        <span className="rounded bg-white px-2 py-0.5 dark:bg-[#222220]">
-                          {plan.timesignature}
-                        </span>
-                      )}
-                      {plan.language && (
-                        <span className="rounded bg-white px-2 py-0.5 dark:bg-[#222220]">
-                          {plan.language}
-                        </span>
-                      )}
-                    </div>
-                    {plan.caption && (
-                      <p className="mt-1.5 text-[11px] text-[#57564F] dark:text-[#A3A199]">
-                        {plan.caption}
-                      </p>
+                    {plan && (
+                      <>
+                        <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                          <span className="font-sans font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                            Musical Plan:
+                          </span>
+                          {plan.bpm && (
+                            <span className="rounded bg-[#D97757]/15 px-2 py-0.5 text-[#C66545] dark:text-[#E89174]">
+                              {plan.bpm} BPM
+                            </span>
+                          )}
+                          {plan.keyscale && (
+                            <span className="rounded bg-white px-2 py-0.5 dark:bg-[#222220]">
+                              {plan.keyscale}
+                            </span>
+                          )}
+                          {plan.timesignature && (
+                            <span className="rounded bg-white px-2 py-0.5 dark:bg-[#222220]">
+                              {plan.timesignature}
+                            </span>
+                          )}
+                          {plan.language && (
+                            <span className="rounded bg-white px-2 py-0.5 dark:bg-[#222220]">
+                              {plan.language}
+                            </span>
+                          )}
+                        </div>
+                        {plan.caption && (
+                          <p className="mt-1.5 text-[11px] text-[#57564F] dark:text-[#A3A199]">
+                            {plan.caption}
+                          </p>
+                        )}
+                      </>
                     )}
                     {abcScore && (
-                      <pre className="mt-2 max-h-36 overflow-auto rounded-lg bg-[#161614] p-2.5 font-mono text-[11px] text-[#E7E5DF]">
-                        {abcScore}
-                      </pre>
+                      <div className={plan ? "mt-2" : ""}>
+                        {!plan && (
+                          <div className="mb-1.5 font-sans text-[11px] font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                            ABC Symbolic Score CoT:
+                          </div>
+                        )}
+                        <pre className="max-h-36 overflow-auto rounded-lg bg-[#161614] p-2.5 font-mono text-[11px] text-[#E7E5DF]">
+                          {abcScore}
+                        </pre>
+                      </div>
                     )}
                   </div>
                 )}
@@ -910,7 +1219,9 @@ export function MusicPage({ onModelActivity }: MusicPageProps) {
                     4. Audition &amp; Export
                   </span>
                   <span className="rounded-full border border-[#E5E2D9] bg-[#FAF9F5] px-2.5 py-0.5 font-mono text-[10px] text-[#6B6A64] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#9E9C94]">
-                    -16 LUFS · 24-bit · 48 kHz · Space to play/pause
+                    {activeArtMeta.engine === "groova-music"
+                      ? `GroovaMusic · 48 kHz Stereo${typeof activeArtMeta.realtimeFactorX === "number" ? ` · ${activeArtMeta.realtimeFactorX.toFixed(2)}× RT` : ""} · Space to play/pause`
+                      : "-16 LUFS · 24-bit · 48 kHz · Space to play/pause"}
                   </span>
                 </div>
 
@@ -1030,7 +1341,11 @@ export function MusicPage({ onModelActivity }: MusicPageProps) {
                               {item.title}
                             </div>
                             <div className="mt-0.5 font-mono text-[10px] text-[#8C8A82]">
+                              {m.engine === "groova-music" ? "Groova · " : ""}
                               {typeof m.bpm === "number" ? `${m.bpm} BPM · ` : ""}
+                              {typeof m.realtimeFactorX === "number"
+                                ? `${m.realtimeFactorX.toFixed(2)}× RT · `
+                                : ""}
                               {typeof m.durationSecs === "number"
                                 ? `${m.durationSecs.toFixed(0)}s · `
                                 : ""}
@@ -1053,7 +1368,9 @@ export function MusicPage({ onModelActivity }: MusicPageProps) {
               </div>
 
               <div className="pb-2 text-center text-[11px] text-[#8C8A82]">
-                Powered by ACE-Music-V1-Flash (ACE Music · acemusic.ai)
+                {isGroovaModel
+                  ? "Powered by inclusionAI/GroovaMusic (tensa-groova · Metal NAX / CUDA)"
+                  : "Powered by ACE-Music-V1-Flash (ACE Music · acemusic.ai)"}
               </div>
             </div>
           </section>

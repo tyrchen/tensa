@@ -310,12 +310,19 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
         models.push(spec);
     }
     #[cfg(feature = "music")]
-    if let Some(spec) =
-        resolve_explicit_or_discovered(media.music_model_dir.clone(), resolve_music(), |dir| {
-            Ok(host::AceMusic::new(&media.music_model_id, dir).into())
-        })?
     {
-        models.push(spec);
+        if let Some(spec) =
+            resolve_explicit_or_discovered(media.music_model_dir.clone(), resolve_music(), |dir| {
+                Ok(host::AceMusic::new(&media.music_model_id, dir).into())
+            })?
+        {
+            models.push(spec);
+        }
+        if let Some(spec) = resolve_explicit_or_discovered(None, resolve_groova_music(), |dir| {
+            Ok(host::GroovaMusic::new("groova-music", dir).into())
+        })? {
+            models.push(spec);
+        }
     }
     #[cfg(feature = "video")]
     {
@@ -636,6 +643,23 @@ fn resolve_music() -> Option<PathBuf> {
     legacy_candidates
         .into_iter()
         .find(|p| p.join("config.json").is_file())
+}
+
+#[cfg(feature = "music")]
+fn resolve_groova_music() -> Option<PathBuf> {
+    if let Some(env_dir) = std::env::var_os("GROOVA_MODELS_DIR").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(env_dir);
+        if crate::hub::GROOVA_MUSIC_REQUIRED_FILES
+            .iter()
+            .all(|rel| path.join(rel).is_file())
+        {
+            return Some(path);
+        }
+    }
+    crate::hub::find_cached_hf_snapshot_with_files(
+        crate::hub::GROOVA_MUSIC_HF_REPO,
+        crate::hub::GROOVA_MUSIC_REQUIRED_FILES,
+    )
 }
 
 #[cfg(feature = "video")]

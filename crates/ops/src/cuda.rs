@@ -721,7 +721,7 @@ impl SharedBf16Ops {
             batch.set_bytes(9, &gs_u);
             batch.set_bytes(10, &has_bias);
             batch.dispatch_threadgroups((n.div_ceil(8), 1, 1), (128, 1, 1));
-        } else if m >= 64
+        } else if m >= 32
             && n >= 64
             && let Some(nax) = match bits {
                 8 => self.qmm_nax_8b.as_ref(),
