@@ -321,7 +321,7 @@ crates = [
     # Consolidated tensa-* model family engines
     "tensa-qwen4", "tensa-gemma4", "tensa-inkling2", "tensa-nemotron", "tensa-strands-decider", "tensa-embedding-gemma2",
     "tensa-fish-realtime", "tensa-llada3-live", "tensa-cohere-asr", "tensa-voxcpm", "tensa-index-tts",
-    "tensa-cosyvoice3", "tensa-f5-tts", "tensa-ace-music", "tensa-groova", "tensa-ltx", "tensa-wan", "tensa-movieroll", "tensa-flux-schnell",
+    "tensa-cosyvoice3", "tensa-f5-tts", "tensa-ace-music", "tensa-groova", "tensa-ltx", "tensa-wan", "tensa-movieroll", "tensa-flux-schnell", "tensa-z-image",
     "tensa-unlimited-svg",
     # Opt-in built-in server adapters & detectors (default = [])
     "tensa-server-builtins",

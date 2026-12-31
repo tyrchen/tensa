@@ -1,0 +1,42 @@
+[package]
+name = "tensa-z-image"
+description = "Native Metal / CUDA / CPU 6B S3-DiT image generation engine for Tongyi-MAI/Z-Image-Turbo (BF16 SafeTensors, 2D Block-FP8, and GGUF)"
+version = "0.20.0"
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+keywords = ["z-image", "dit", "diffusion", "metal", "cuda"]
+categories = ["multimedia::images", "science"]
+
+[features]
+default = []
+cuda = ["dep:tensa-cuda", "tensa-ops/cuda", "tensa-model-kit/cuda", "tensa-qwen3/cuda"]
+
+[dependencies]
+half.workspace = true
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensa-core.workspace = true
+tensa-cuda = { workspace = true, optional = true }
+tensa-model-kit.workspace = true
+tensa-ops = { workspace = true, default-features = false, features = ["infer-bf16", "train"] }
+tensa-qwen3.workspace = true
+thiserror.workspace = true
+tokenizers.workspace = true
+tracing.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+tensa-metal.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tensa-cpu.workspace = true
+tensa-ops = { workspace = true, default-features = false, features = ["cpu", "infer-bf16", "train"] }
+
+[lints]
+workspace = true

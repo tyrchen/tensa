@@ -14,6 +14,7 @@ members = [
     "models/wan/crates/*",
     "models/movieroll/crates/*",
     "models/flux-schnell/crates/*",
+    "models/z-image/crates/*",
     "models/unlimited-svg/crates/*",
     "models/fish-realtime/crates/*",
     "models/llada3-live/crates/*",
@@ -194,6 +195,9 @@ tensa-unlimited-svg = { version = "0.20", path = "models/unlimited-svg/crates/en
 
 # flux-schnell image + LoRA model crate
 tensa-flux-schnell = { version = "0.20", path = "models/flux-schnell/crates/core" }
+
+# z-image-turbo S3-DiT image generation model crate (clade:RFC-176, clade:DES-604)
+tensa-z-image = { version = "0.20", path = "models/z-image/crates/engine" }
 
 # fish-realtime model crate (clade:RFC-134)
 tensa-fish-realtime = { version = "0.20", path = "models/fish-realtime/crates/engine" }
