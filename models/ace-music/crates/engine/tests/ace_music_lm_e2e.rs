@@ -162,7 +162,9 @@ fn lm_e2e_repetition_penalty_frequency_sign_and_window_edges() {
 
 #[test]
 fn lm_e2e_truncated_distribution_temperature_extremes_and_tie_break() {
-    // Softmax shift invariance: adding +1e4 to all logits leaves distribution identical.
+    // Softmax shift invariance: adding +1e4 to all logits leaves distribution stable within the
+    // f32 input quantization ULP at 1e4 (2^-10 ~= 9.77e-4, which introduces ~3e-5 prob drift on
+    // non-dyadic values like 1.2 / -0.4 / 0.1 before softmax runs).
     let base = [0.5f32, 1.2, -0.4, 2.0, 2.0, 0.1];
     let shifted: Vec<f32> = base.iter().map(|&v| v + 10_000.0).collect();
     let params = SamplingParams::builder()
@@ -177,7 +179,18 @@ fn lm_e2e_truncated_distribution_temperature_extremes_and_tie_break() {
     assert_eq!(d1.len(), d2.len());
     for ((i1, p1), (i2, p2)) in d1.iter().zip(d2.iter()) {
         assert_eq!(i1, i2);
-        assert!((p1 - p2).abs() < 1e-5);
+        assert!((p1 - p2).abs() < 1e-4);
+    }
+
+    // Exact softmax shift invariance on dyadic logits (exact in f32 at +1e4, zero input rounding).
+    let dyadic_base = [0.5f32, 1.25, -0.5, 2.0, 2.0, 0.25];
+    let dyadic_shifted: Vec<f32> = dyadic_base.iter().map(|&v| v + 10_000.0).collect();
+    let dd1 = truncated_distribution(&dyadic_base, &params).expect("dyadic base");
+    let dd2 = truncated_distribution(&dyadic_shifted, &params).expect("dyadic shifted");
+    assert_eq!(dd1.len(), dd2.len());
+    for ((i1, p1), (i2, p2)) in dd1.iter().zip(dd2.iter()) {
+        assert_eq!(i1, i2);
+        assert!((p1 - p2).abs() < 1e-6);
     }
 
     // Lowest-ID tie-break: indices 3 and 4 tie at 2.0, so top_k=1 MUST select index 3.
