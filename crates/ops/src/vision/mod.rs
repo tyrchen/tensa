@@ -1,0 +1,513 @@
+//! Backend-generic FP32 2D vision & diffusion GPU compute kernels.
+//!
+//! Works uniformly across Apple Metal (Metal 2.4 / 3.1 / 4.0 NAX) and NVIDIA CUDA (SM75–SM90+)
+//! without backend-specific `#[cfg]` branching in downstream vision/diffusion model crates
+//! (`models/flux-schnell`, `models/wan`, `models/ltx`, and external 2D vision/diffusion crates).
+//!
+//! `Conv2d` and `DeformConv2d` decompose into `im2col` / `deform_im2col_3x3` followed by the
+//! hardware-accelerated `tensa-ops` `f32_gemm` / `f32_gemm_nax` kernels, directly leveraging
+//! Apple Silicon `simdgroup_matrix` / Metal 4 NAX tensor ops and CUDA 64×64 register-blocked GEMM.
+#![forbid(unsafe_code)]
+
+mod conv;
+mod elemwise;
+mod sdpa;
+
+use std::fmt;
+
+use tensa_core::{Backend, BackendError, KernelLibrary, Placement, Result};
+
+/// Optional fused elementwise activation supported by vision kernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum VisionActivation {
+    /// Identity (`f(x) = x`).
+    None = 0,
+    /// SiLU / Swish (`f(x) = x / (1 + exp(-x))`).
+    Silu = 1,
+    /// ReLU (`f(x) = max(x, 0)`).
+    Relu = 2,
+    /// Logistic sigmoid (`f(x) = 1 / (1 + exp(-x))`).
+    Sigmoid = 3,
+    /// Hyperbolic tangent (`f(x) = tanh(x)`).
+    Tanh = 4,
+}
+
+/// Per-(batch, channel) modulation mode for [`SharedVisionOps::channel_modulate_f32`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ChannelModMode {
+    /// Broadcast channel bias: `y[b, c, hw] = x[b, c, hw] + param[b, c]`.
+    AddBias = 0,
+    /// Broadcast channel scale (e.g. Squeeze-and-Excitation): `y[b, c, hw] = x[b, c, hw] * param[b,
+    /// c]`.
+    MulScale = 1,
+    /// FiLM affine modulation: `y[b, c, hw] = x[b, c, hw] * (1 + param[b, c]) + param[b, C + c]`.
+    Film = 2,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Im2ColParams {
+    pub(crate) batch: u32,
+    pub(crate) c_in: u32,
+    pub(crate) h_in: u32,
+    pub(crate) w_in: u32,
+    pub(crate) h_out: u32,
+    pub(crate) w_out: u32,
+    pub(crate) kh: u32,
+    pub(crate) kw: u32,
+    pub(crate) sh: u32,
+    pub(crate) sw: u32,
+    pub(crate) ph: u32,
+    pub(crate) pw: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DeformIm2ColParams {
+    pub(crate) batch: u32,
+    pub(crate) c_in: u32,
+    pub(crate) h: u32,
+    pub(crate) w: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LayoutPermuteParams {
+    pub(crate) batch: u32,
+    pub(crate) channels: u32,
+    pub(crate) hw: u32,
+    pub(crate) act_mode: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GroupNormParams {
+    pub(crate) batch: u32,
+    pub(crate) channels: u32,
+    pub(crate) hw: u32,
+    pub(crate) num_groups: u32,
+    pub(crate) eps: f32,
+    pub(crate) has_affine: u32,
+    pub(crate) act_mode: u32,
+    pub(crate) _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct ElemwiseActParams {
+    count: u32,
+    act_mode: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct GeGluParams {
+    rows: u32,
+    half_dim: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct Pool2x2Params {
+    batch: u32,
+    channels: u32,
+    h_in: u32,
+    w_in: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct GlobalPoolParams {
+    bc_count: u32,
+    hw: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct Resize2dParams {
+    bc_count: u32,
+    h_in: u32,
+    w_in: u32,
+    h_out: u32,
+    w_out: u32,
+    clamp_01: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct PixelShuffleParams {
+    batch: u32,
+    c_out: u32,
+    h_in: u32,
+    w_in: u32,
+    act_mode: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct ChannelModParams {
+    batch: u32,
+    channels: u32,
+    hw: u32,
+    mode: u32,
+    act_mode: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct ConcatChannelsParams {
+    batch: u32,
+    c1: u32,
+    c2: u32,
+    hw: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct AddScaledParams {
+    count: u32,
+    alpha: f32,
+    beta: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct MhaSdpaParams {
+    batch: u32,
+    num_heads: u32,
+    q_len: u32,
+    k_len: u32,
+    head_dim: u32,
+    scale: f32,
+}
+
+/// Geometry descriptor for a 2D convolution (`NCHW` layout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Conv2dSpec {
+    /// Batch size `B`.
+    pub batch: usize,
+    /// Input channels `Cin`.
+    pub c_in: usize,
+    /// Output channels `Cout`.
+    pub c_out: usize,
+    /// Input height `Hin`.
+    pub h_in: usize,
+    /// Input width `Win`.
+    pub w_in: usize,
+    /// Kernel height `kh`.
+    pub kh: usize,
+    /// Kernel width `kw`.
+    pub kw: usize,
+    /// Vertical stride `sh`.
+    pub sh: usize,
+    /// Horizontal stride `sw`.
+    pub sw: usize,
+    /// Vertical zero-padding `ph`.
+    pub ph: usize,
+    /// Horizontal zero-padding `pw`.
+    pub pw: usize,
+}
+
+impl Conv2dSpec {
+    /// Computes `(h_out, w_out)` for this convolution geometry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if stride is zero or padded input is smaller than the
+    /// kernel.
+    pub fn output_hw(&self) -> Result<(usize, usize)> {
+        if self.sh == 0 || self.sw == 0 || self.kh == 0 || self.kw == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "conv2d_nchw_f32",
+                reason: "kernel size and stride must be non-zero".to_owned(),
+            });
+        }
+        let h_pad = self.h_in + 2 * self.ph;
+        let w_pad = self.w_in + 2 * self.pw;
+        if h_pad < self.kh || w_pad < self.kw {
+            return Err(BackendError::InvalidArgs {
+                kernel: "conv2d_nchw_f32",
+                reason: format!(
+                    "padded input ({h_pad}x{w_pad}) smaller than kernel ({}x{})",
+                    self.kh, self.kw
+                ),
+            });
+        }
+        Ok((
+            (h_pad - self.kh) / self.sh + 1,
+            (w_pad - self.kw) / self.sw + 1,
+        ))
+    }
+
+    /// Scratch element counts `(col_f32_len, gemm_out_f32_len)` needed by
+    /// [`SharedVisionOps::conv2d_nchw_f32`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates invalid convolution geometry errors from [`Self::output_hw`].
+    pub fn scratch_f32_lens(&self) -> Result<(usize, usize)> {
+        let (h_out, w_out) = self.output_hw()?;
+        let m = self.batch * h_out * w_out;
+        let k = self.c_in * self.kh * self.kw;
+        Ok((m * k, m * self.c_out))
+    }
+}
+
+/// Compiled backend-generic FP32 & mixed-precision BF16 2D vision & diffusion GPU pipelines.
+pub struct SharedVisionOps<B: Backend> {
+    f32_gemv: B::Kernel,
+    f32_gemm: B::Kernel,
+    f32_gemm_nax: Option<B::Kernel>,
+    pub(crate) bf16_gemv: B::Kernel,
+    pub(crate) bf16_gemm: B::Kernel,
+    pub(crate) bf16_gemm_bm64: Option<B::Kernel>,
+    pub(crate) bf16_gemm_nax: Option<B::Kernel>,
+    pub(crate) bf16_gemm_nax_bm64: Option<B::Kernel>,
+    pub(crate) f32_to_bf16: B::Kernel,
+    pub(crate) bf16_to_f32: B::Kernel,
+    pub(crate) is_cuda: bool,
+    layernorm_f32: B::Kernel,
+    im2col_nchw_f32: B::Kernel,
+    im2col_nchw_3x3_s1_tiled_f32: Option<B::Kernel>,
+    im2col_nchw_tiled_f32: Option<B::Kernel>,
+    pub(crate) im2col_nchw_f32_to_bf16: B::Kernel,
+    pub(crate) im2col_nchw_tiled_f32_to_bf16: Option<B::Kernel>,
+    deform_im2col_3x3_f32: B::Kernel,
+    deform_im2col_3x3_tiled_f32: Option<B::Kernel>,
+    pub(crate) deform_im2col_3x3_f32_to_bf16: B::Kernel,
+    nhwc_to_nchw_f32: B::Kernel,
+    nhwc_to_nchw_tiled_f32: Option<B::Kernel>,
+    pub(crate) nhwc_bf16_to_nchw_f32: B::Kernel,
+    pub(crate) nhwc_bf16_to_nchw_f32_tiled: Option<B::Kernel>,
+    nchw_to_nhwc_f32: B::Kernel,
+    nchw_to_nhwc_tiled_f32: Option<B::Kernel>,
+    pub(crate) nchw_f32_to_nhwc_bf16: B::Kernel,
+    pub(crate) nchw_f32_to_nhwc_bf16_tiled: Option<B::Kernel>,
+    group_norm_f32: B::Kernel,
+    pub(crate) group_norm_nhwc_bf16: B::Kernel,
+    vision_act_f32: B::Kernel,
+    vision_geglu_f32: B::Kernel,
+    avg_pool2d_2x2_f32: B::Kernel,
+    adaptive_avg_pool2d_1x1_f32: B::Kernel,
+    upsample_nearest_f32: B::Kernel,
+    upsample_bilinear_f32: B::Kernel,
+    upsample_bicubic_f32: B::Kernel,
+    pixel_shuffle_2x_f32: B::Kernel,
+    channel_modulate_f32: B::Kernel,
+    pub(crate) channel_modulate_residual_f32: B::Kernel,
+    pub(crate) channel_modulate_residual_nhwc_bf16: B::Kernel,
+    pub(crate) dequant_conv_w8_to_bf16: B::Kernel,
+    concat_channels_f32: B::Kernel,
+    add_scaled_f32: B::Kernel,
+    mha_sdpa_f32: B::Kernel,
+    mha_sdpa_fa2_f32: B::Kernel,
+    mha_sdpa_fa2_d256_f32: B::Kernel,
+    mha_sdpa_fa2_nax_f32: Option<B::Kernel>,
+    mha_sdpa_fa2_d32_nax_f32: Option<B::Kernel>,
+    mha_sdpa_fa2_d64_nax_f32: Option<B::Kernel>,
+    mha_sdpa_fa2_d128_nax_f32: Option<B::Kernel>,
+    mha_sdpa_fa2_d256_nax_f32: Option<B::Kernel>,
+    mha_sdpa_fa2_d32_lse_nax_f32: Option<B::Kernel>,
+    mha_sdpa_fa2_d64_lse_nax_f32: Option<B::Kernel>,
+    mha_sdpa_fa2_d128_lse_nax_f32: Option<B::Kernel>,
+    mha_sdpa_fa2_d256_lse_nax_f32: Option<B::Kernel>,
+    pub(crate) conv2d_implicit_nax_bf16: Option<B::Kernel>,
+    pub(crate) conv2d_implicit_nax_bf16_bn32: Option<B::Kernel>,
+    pub(crate) conv2d_implicit_nhwc_nax_bf16: Option<B::Kernel>,
+    pub(crate) conv2d_implicit_nax_w8a16: Option<B::Kernel>,
+    pub(crate) conv2d_implicit_nax_w8a16_bn32: Option<B::Kernel>,
+    pub(crate) dummy_buf: B::Buffer,
+}
+
+impl<B: Backend> fmt::Debug for SharedVisionOps<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedVisionOps")
+            .field("has_f32_gemm_nax", &self.f32_gemm_nax.is_some())
+            .field("has_bf16_gemm_nax", &self.bf16_gemm_nax.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend> SharedVisionOps<B> {
+    /// Loads all shared vision & dense pipelines from the already-loaded `tensa-ops` library.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] if any required kernel is missing or dummy buffer allocation fails.
+    pub fn from_library(dev: &B, lib: &B::Library) -> Result<Self> {
+        let has_nax = crate::train::SharedTrainOps::supports_matrix_units(dev);
+        let is_cuda = dev.caps().kind == tensa_core::DeviceKind::Cuda;
+        let f32_gemm_nax = has_nax.then(|| lib.kernel("f32_gemm_nax").ok()).flatten();
+        let bf16_gemm_nax = has_nax.then(|| lib.kernel("bf16_gemm_nax").ok()).flatten();
+        let bf16_gemm_nax_bm64 = has_nax
+            .then(|| lib.kernel("bf16_gemm_nax_bm64").ok())
+            .flatten();
+        let bf16_gemm_bm64 = lib.kernel("bf16_gemm_bm64").ok();
+        let mha_sdpa_fa2_nax_f32 = has_nax
+            .then(|| lib.kernel("mha_sdpa_fa2_nax_f32").ok())
+            .flatten();
+        let mha_sdpa_fa2_d32_nax_f32 = (is_cuda && has_nax)
+            .then(|| lib.kernel("mha_sdpa_fa2_d32_nax_f32").ok())
+            .flatten();
+        let mha_sdpa_fa2_d64_nax_f32 = (is_cuda && has_nax)
+            .then(|| lib.kernel("mha_sdpa_fa2_d64_nax_f32").ok())
+            .flatten();
+        let mha_sdpa_fa2_d128_nax_f32 = (is_cuda && has_nax)
+            .then(|| lib.kernel("mha_sdpa_fa2_d128_nax_f32").ok())
+            .flatten();
+        let mha_sdpa_fa2_d256_nax_f32 = (is_cuda && has_nax)
+            .then(|| lib.kernel("mha_sdpa_fa2_d256_nax_f32").ok())
+            .flatten();
+        let mha_sdpa_fa2_d32_lse_nax_f32 = (is_cuda && has_nax)
+            .then(|| lib.kernel("mha_sdpa_fa2_d32_lse_nax_f32").ok())
+            .flatten();
+        let mha_sdpa_fa2_d64_lse_nax_f32 = (is_cuda && has_nax)
+            .then(|| lib.kernel("mha_sdpa_fa2_d64_lse_nax_f32").ok())
+            .flatten();
+        let mha_sdpa_fa2_d128_lse_nax_f32 = (is_cuda && has_nax)
+            .then(|| lib.kernel("mha_sdpa_fa2_d128_lse_nax_f32").ok())
+            .flatten();
+        let mha_sdpa_fa2_d256_lse_nax_f32 = (is_cuda && has_nax)
+            .then(|| lib.kernel("mha_sdpa_fa2_d256_lse_nax_f32").ok())
+            .flatten();
+        let deform_im2col_3x3_tiled_f32 = is_cuda
+            .then(|| lib.kernel("deform_im2col_3x3_tiled_f32").ok())
+            .flatten();
+        let im2col_nchw_3x3_s1_tiled_f32 = is_cuda
+            .then(|| lib.kernel("im2col_nchw_3x3_s1_tiled_f32").ok())
+            .flatten();
+        let im2col_nchw_tiled_f32 = is_cuda
+            .then(|| lib.kernel("im2col_nchw_tiled_f32").ok())
+            .flatten();
+        let im2col_nchw_tiled_f32_to_bf16 = is_cuda
+            .then(|| lib.kernel("im2col_nchw_tiled_f32_to_bf16").ok())
+            .flatten();
+        let nchw_to_nhwc_tiled_f32 = is_cuda
+            .then(|| lib.kernel("nchw_to_nhwc_tiled_f32").ok())
+            .flatten();
+        let nhwc_to_nchw_tiled_f32 = is_cuda
+            .then(|| lib.kernel("nhwc_to_nchw_tiled_f32").ok())
+            .flatten();
+        let nchw_f32_to_nhwc_bf16_tiled = is_cuda
+            .then(|| lib.kernel("nchw_f32_to_nhwc_bf16_tiled").ok())
+            .flatten();
+        let nhwc_bf16_to_nchw_f32_tiled = is_cuda
+            .then(|| lib.kernel("nhwc_bf16_to_nchw_f32_tiled").ok())
+            .flatten();
+        let conv2d_implicit_nax_bf16 = has_nax
+            .then(|| lib.kernel("conv2d_implicit_nax_bf16").ok())
+            .flatten();
+        let conv2d_implicit_nax_bf16_bn32 = has_nax
+            .then(|| lib.kernel("conv2d_implicit_nax_bf16_bn32").ok())
+            .flatten();
+        let conv2d_implicit_nhwc_nax_bf16 = has_nax
+            .then(|| lib.kernel("conv2d_implicit_nhwc_nax_bf16").ok())
+            .flatten();
+        let conv2d_implicit_nax_w8a16 = has_nax
+            .then(|| lib.kernel("conv2d_implicit_nax_w8a16").ok())
+            .flatten();
+        let conv2d_implicit_nax_w8a16_bn32 = has_nax
+            .then(|| lib.kernel("conv2d_implicit_nax_w8a16_bn32").ok())
+            .flatten();
+        Ok(Self {
+            f32_gemv: lib.kernel("f32_gemv")?,
+            f32_gemm: lib.kernel("f32_gemm")?,
+            f32_gemm_nax,
+            bf16_gemv: lib.kernel("bf16_gemv")?,
+            bf16_gemm: lib.kernel("bf16_gemm")?,
+            bf16_gemm_bm64,
+            bf16_gemm_nax,
+            bf16_gemm_nax_bm64,
+            f32_to_bf16: lib.kernel("f32_to_bf16")?,
+            bf16_to_f32: lib.kernel("bf16_to_f32")?,
+            is_cuda,
+            layernorm_f32: lib.kernel("layernorm_f32")?,
+            im2col_nchw_f32: lib.kernel("im2col_nchw_f32")?,
+            im2col_nchw_3x3_s1_tiled_f32,
+            im2col_nchw_tiled_f32,
+            im2col_nchw_f32_to_bf16: lib.kernel("im2col_nchw_f32_to_bf16")?,
+            im2col_nchw_tiled_f32_to_bf16,
+            deform_im2col_3x3_f32: lib.kernel("deform_im2col_3x3_f32")?,
+            deform_im2col_3x3_tiled_f32,
+            deform_im2col_3x3_f32_to_bf16: lib.kernel("deform_im2col_3x3_f32_to_bf16")?,
+            nhwc_to_nchw_f32: lib.kernel("nhwc_to_nchw_f32")?,
+            nhwc_to_nchw_tiled_f32,
+            nhwc_bf16_to_nchw_f32: lib.kernel("nhwc_bf16_to_nchw_f32")?,
+            nhwc_bf16_to_nchw_f32_tiled,
+            nchw_to_nhwc_f32: lib.kernel("nchw_to_nhwc_f32")?,
+            nchw_to_nhwc_tiled_f32,
+            nchw_f32_to_nhwc_bf16: lib.kernel("nchw_f32_to_nhwc_bf16")?,
+            nchw_f32_to_nhwc_bf16_tiled,
+            group_norm_f32: lib.kernel("group_norm_f32")?,
+            group_norm_nhwc_bf16: lib.kernel("group_norm_nhwc_bf16")?,
+            vision_act_f32: lib.kernel("vision_act_f32")?,
+            vision_geglu_f32: lib.kernel("vision_geglu_f32")?,
+            avg_pool2d_2x2_f32: lib.kernel("avg_pool2d_2x2_f32")?,
+            adaptive_avg_pool2d_1x1_f32: lib.kernel("adaptive_avg_pool2d_1x1_f32")?,
+            upsample_nearest_f32: lib.kernel("upsample_nearest_f32")?,
+            upsample_bilinear_f32: lib.kernel("upsample_bilinear_f32")?,
+            upsample_bicubic_f32: lib.kernel("upsample_bicubic_f32")?,
+            pixel_shuffle_2x_f32: lib.kernel("pixel_shuffle_2x_f32")?,
+            channel_modulate_f32: lib.kernel("channel_modulate_f32")?,
+            channel_modulate_residual_f32: lib.kernel("channel_modulate_residual_f32")?,
+            channel_modulate_residual_nhwc_bf16: lib
+                .kernel("channel_modulate_residual_nhwc_bf16")?,
+            dequant_conv_w8_to_bf16: lib.kernel("dequant_conv_w8_to_bf16")?,
+            concat_channels_f32: lib.kernel("concat_channels_f32")?,
+            add_scaled_f32: lib.kernel("add_scaled_f32")?,
+            mha_sdpa_f32: lib.kernel("mha_sdpa_f32")?,
+            mha_sdpa_fa2_f32: lib.kernel("mha_sdpa_fa2_f32")?,
+            mha_sdpa_fa2_d256_f32: lib.kernel("mha_sdpa_fa2_d256_f32")?,
+            mha_sdpa_fa2_nax_f32,
+            mha_sdpa_fa2_d32_nax_f32,
+            mha_sdpa_fa2_d64_nax_f32,
+            mha_sdpa_fa2_d128_nax_f32,
+            mha_sdpa_fa2_d256_nax_f32,
+            mha_sdpa_fa2_d32_lse_nax_f32,
+            mha_sdpa_fa2_d64_lse_nax_f32,
+            mha_sdpa_fa2_d128_lse_nax_f32,
+            mha_sdpa_fa2_d256_lse_nax_f32,
+            conv2d_implicit_nax_bf16,
+            conv2d_implicit_nax_bf16_bn32,
+            conv2d_implicit_nhwc_nax_bf16,
+            conv2d_implicit_nax_w8a16,
+            conv2d_implicit_nax_w8a16_bn32,
+            dummy_buf: dev.alloc_buffer(64, Placement::Device)?,
+        })
+    }
+
+    /// Whether hardware matrix-unit accelerated `f32_gemm_nax` (Metal 4 NAX / CUDA 64×64) is
+    /// active.
+    #[must_use]
+    pub const fn has_f32_gemm_nax(&self) -> bool {
+        self.f32_gemm_nax.is_some()
+    }
+}
+
+/// Backend extension loading [`SharedVisionOps`] generically across Apple Metal and NVIDIA CUDA.
+pub trait VisionBackend: Backend {
+    /// Loads [`SharedVisionOps`] bound to this GPU context.
+    ///
+    /// # Errors
+    ///
+    /// Propagates shader library compilation or kernel lookup errors.
+    fn load_vision_ops(self: &std::sync::Arc<Self>) -> Result<SharedVisionOps<Self>>;
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+impl VisionBackend for tensa_metal::MetalContext {
+    fn load_vision_ops(self: &std::sync::Arc<Self>) -> Result<SharedVisionOps<Self>> {
+        let lib = crate::metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedVisionOps::from_library(self.as_ref(), lib.library())
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl VisionBackend for tensa_cuda::CudaContext {
+    fn load_vision_ops(self: &std::sync::Arc<Self>) -> Result<SharedVisionOps<Self>> {
+        let lib = crate::cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedVisionOps::from_library(self.as_ref(), lib.library())
+    }
+}
