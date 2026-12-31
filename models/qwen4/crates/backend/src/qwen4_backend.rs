@@ -1,7 +1,7 @@
 //! Qwen4-specific backend contract (`Qwen4Backend`), launch heuristics (`LaunchTuning`,
 //! `SimdgroupRows`), and Metal / CUDA kernel library bindings (`clade:RFC-109`, `clade:DES-439`).
 
-use tensa_core::{Backend, Result};
+use tensa_core::{Backend, BackendError, Result};
 
 /// Qwen4-specific launch heuristics consulted by [`crate::Qwen4Kernels`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,8 +127,14 @@ pub trait Qwen4Backend: Backend {
     ///
     /// # Errors
     ///
-    /// Returns [`tensa_core::BackendError::Pipeline`] if kernel loading or compilation fails.
-    fn load_tensa_ops_library(&self) -> Result<Self::Library>;
+    /// Returns [`tensa_core::BackendError::Pipeline`] if kernel loading or compilation fails, or
+    /// if this backend does not bundle `tensa-ops` GGUF MoE shaders.
+    fn load_tensa_ops_library(&self) -> Result<Self::Library> {
+        Err(BackendError::Pipeline {
+            name: "tensa_ops".to_owned(),
+            reason: "backend does not provide a tensa-ops kernel library".to_owned(),
+        })
+    }
 
     /// Qwen4 launch heuristics tuned for this device.
     fn launch_tuning(&self) -> LaunchTuning;
