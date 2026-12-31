@@ -10,7 +10,9 @@ use tensa_ops::{
     SharedTrainOps, recommended_splitkv_splits,
 };
 
-use super::{staging::LayerAttentionMode, workspace::BatchWorkspace};
+use super::{
+    fused_weights::FusedLayerWeights, staging::LayerAttentionMode, workspace::BatchWorkspace,
+};
 use crate::{
     config::CausalLmConfig,
     decoder::{LayerLoraAdd, encode_lora_proj_add},
@@ -29,6 +31,7 @@ pub(super) fn encode_paged_decoder_layer<B: Backend>(
     model: &CausalLmModel<B>,
     paged_ops: &SharedPagedInferOps<B>,
     layer: &CausalDecoderLayer<B>,
+    fused_layer: Option<&FusedLayerWeights<B>>,
     rope: &RopeCache<B>,
     kv_cache: &PagedKvCache<B>,
     ws: &BatchWorkspace<B>,
@@ -71,60 +74,7 @@ pub(super) fn encode_paged_decoder_layer<B: Backend>(
         batch.barrier()?;
     }
 
-    // 2. Q / K / V projections
-    layer.q_proj.forward_with_scratch(
-        ops,
-        batch,
-        ws.x_norm.view(),
-        layer.q_bias.as_ref().map(DeviceBuffer::view),
-        B::reborrow(dummy),
-        ws.q_raw.view(),
-        dq.map(B::reborrow),
-        s,
-        q_dim,
-        d,
-        is_cuda,
-    )?;
-    layer.k_proj.forward_with_scratch(
-        ops,
-        batch,
-        ws.x_norm.view(),
-        layer.k_bias.as_ref().map(DeviceBuffer::view),
-        B::reborrow(dummy),
-        ws.k_raw.view(),
-        dq.map(B::reborrow),
-        s,
-        kv_dim,
-        d,
-        is_cuda,
-    )?;
-    layer.v_proj.forward_with_scratch(
-        ops,
-        batch,
-        ws.x_norm.view(),
-        layer.v_bias.as_ref().map(DeviceBuffer::view),
-        B::reborrow(dummy),
-        ws.v_tmp.view(),
-        dq.map(B::reborrow),
-        s,
-        kv_dim,
-        d,
-        is_cuda,
-    )?;
-    batch.barrier()?;
-    if let Some(la) = lora {
-        if let Some(ref p) = la.q {
-            encode_lora_proj_add(model, batch, ws.x_norm.view(), p, ws.q_raw.view(), la, s)?;
-        }
-        if let Some(ref p) = la.k {
-            encode_lora_proj_add(model, batch, ws.x_norm.view(), p, ws.k_raw.view(), la, s)?;
-        }
-        if let Some(ref p) = la.v {
-            encode_lora_proj_add(model, batch, ws.x_norm.view(), p, ws.v_tmp.view(), la, s)?;
-        }
-    }
-
-    // 3–5. Optional QK-norm + RoPE + KV Scatter + Attention
+    // 2–5. QKV Projections + Optional QK-norm + RoPE + KV Scatter + Attention
     let scatter_p = PagedKvScatterParams {
         num_tokens: s as u32,
         n_kv_heads: cfg.num_key_value_heads as u32,
@@ -142,111 +92,246 @@ pub(super) fn encode_paged_decoder_layer<B: Backend>(
         _pad: 0,
     };
 
-    match kv_cache.kv_dtype() {
-        KvCacheDType::Bf16 => {
-            if paged_ops.has_fused_qkv_norm_rope_scatter_bf16() {
-                let qn_w = layer
-                    .q_norm
-                    .as_ref()
-                    .map_or_else(|| B::reborrow(dummy), DeviceBuffer::view);
-                let kn_w = layer
-                    .k_norm
-                    .as_ref()
-                    .map_or_else(|| B::reborrow(dummy), DeviceBuffer::view);
-                paged_ops.paged_qkv_norm_rope_scatter_bf16(
+    let use_fused_qkv = lora.is_none()
+        && kv_cache.kv_dtype() == KvCacheDType::Bf16
+        && paged_ops.has_fused_qkv_packed_norm_rope_scatter_bf16()
+        && fused_layer.and_then(|f| f.qkv_w.as_ref()).is_some()
+        && ws.qkv_raw.is_some();
+
+    if use_fused_qkv
+        && let (Some(qkv_w), Some(qkv_raw)) = (
+            fused_layer.and_then(|f| f.qkv_w.as_ref()),
+            ws.qkv_raw.as_ref(),
+        )
+    {
+        let qkv_dim = q_dim + kv_dim * 2;
+        let qkv_bias = fused_layer
+            .and_then(|f| f.qkv_bias.as_ref())
+            .map(DeviceBuffer::view);
+        ops.bf16_gemm_nt(
+            batch,
+            ws.x_norm.view(),
+            qkv_w.view(),
+            qkv_bias,
+            B::reborrow(dummy),
+            qkv_raw.view(),
+            s,
+            qkv_dim,
+            d,
+            is_cuda,
+        )?;
+        batch.barrier()?;
+        let qn_w = layer
+            .q_norm
+            .as_ref()
+            .map_or_else(|| B::reborrow(dummy), DeviceBuffer::view);
+        let kn_w = layer
+            .k_norm
+            .as_ref()
+            .map_or_else(|| B::reborrow(dummy), DeviceBuffer::view);
+        paged_ops.paged_qkv_packed_norm_rope_scatter_bf16(
+            batch,
+            qkv_raw.view(),
+            qn_w,
+            kn_w,
+            pos_ids,
+            rope.cos.view(),
+            rope.sin.view(),
+            slot_mapping,
+            ws.q_rot.view(),
+            ws.k_rot.view(),
+            ws.v_tmp.view(),
+            kv_cache.k_pool(layer_idx).view(),
+            kv_cache.v_pool(layer_idx).view(),
+            PagedQkvNormRopeScatterParams {
+                num_tokens: s as u32,
+                n_heads: cfg.num_attention_heads as u32,
+                n_kv_heads: cfg.num_key_value_heads as u32,
+                head_dim: cfg.head_dim as u32,
+                block_size: PAGED_KV_BLOCK_SIZE as u32,
+                has_q_norm: u32::from(layer.q_norm.is_some()),
+                has_k_norm: u32::from(layer.k_norm.is_some()),
+                write_k_rot: u32::from(attn_mode.needs_contiguous_k_rot()),
+                eps: cfg.rms_norm_eps,
+                _pad: 0,
+            },
+        )?;
+        batch.barrier()?;
+        encode_bf16_attention(
+            ops,
+            paged_ops,
+            kv_cache,
+            ws,
+            cfg,
+            layer_idx,
+            batch,
+            block_tables,
+            query_seq_idx,
+            query_kv_len,
+            s,
+            attn_p,
+            attn_mode,
+        )?;
+        batch.barrier()?;
+    } else {
+        layer.q_proj.forward_with_scratch(
+            ops,
+            batch,
+            ws.x_norm.view(),
+            layer.q_bias.as_ref().map(DeviceBuffer::view),
+            B::reborrow(dummy),
+            ws.q_raw.view(),
+            dq.map(B::reborrow),
+            s,
+            q_dim,
+            d,
+            is_cuda,
+        )?;
+        layer.k_proj.forward_with_scratch(
+            ops,
+            batch,
+            ws.x_norm.view(),
+            layer.k_bias.as_ref().map(DeviceBuffer::view),
+            B::reborrow(dummy),
+            ws.k_raw.view(),
+            dq.map(B::reborrow),
+            s,
+            kv_dim,
+            d,
+            is_cuda,
+        )?;
+        layer.v_proj.forward_with_scratch(
+            ops,
+            batch,
+            ws.x_norm.view(),
+            layer.v_bias.as_ref().map(DeviceBuffer::view),
+            B::reborrow(dummy),
+            ws.v_tmp.view(),
+            dq.map(B::reborrow),
+            s,
+            kv_dim,
+            d,
+            is_cuda,
+        )?;
+        batch.barrier()?;
+        if let Some(la) = lora {
+            if let Some(ref p) = la.q {
+                encode_lora_proj_add(model, batch, ws.x_norm.view(), p, ws.q_raw.view(), la, s)?;
+            }
+            if let Some(ref p) = la.k {
+                encode_lora_proj_add(model, batch, ws.x_norm.view(), p, ws.k_raw.view(), la, s)?;
+            }
+            if let Some(ref p) = la.v {
+                encode_lora_proj_add(model, batch, ws.x_norm.view(), p, ws.v_tmp.view(), la, s)?;
+            }
+        }
+
+        match kv_cache.kv_dtype() {
+            KvCacheDType::Bf16 => {
+                if paged_ops.has_fused_qkv_norm_rope_scatter_bf16() {
+                    let qn_w = layer
+                        .q_norm
+                        .as_ref()
+                        .map_or_else(|| B::reborrow(dummy), DeviceBuffer::view);
+                    let kn_w = layer
+                        .k_norm
+                        .as_ref()
+                        .map_or_else(|| B::reborrow(dummy), DeviceBuffer::view);
+                    paged_ops.paged_qkv_norm_rope_scatter_bf16(
+                        batch,
+                        ws.q_raw.view(),
+                        ws.k_raw.view(),
+                        ws.v_tmp.view(),
+                        qn_w,
+                        kn_w,
+                        pos_ids,
+                        rope.cos.view(),
+                        rope.sin.view(),
+                        slot_mapping,
+                        ws.q_rot.view(),
+                        ws.k_rot.view(),
+                        kv_cache.k_pool(layer_idx).view(),
+                        kv_cache.v_pool(layer_idx).view(),
+                        PagedQkvNormRopeScatterParams {
+                            num_tokens: s as u32,
+                            n_heads: cfg.num_attention_heads as u32,
+                            n_kv_heads: cfg.num_key_value_heads as u32,
+                            head_dim: cfg.head_dim as u32,
+                            block_size: PAGED_KV_BLOCK_SIZE as u32,
+                            has_q_norm: u32::from(layer.q_norm.is_some()),
+                            has_k_norm: u32::from(layer.k_norm.is_some()),
+                            write_k_rot: u32::from(attn_mode.needs_contiguous_k_rot()),
+                            eps: cfg.rms_norm_eps,
+                            _pad: 0,
+                        },
+                    )?;
+                    batch.barrier()?;
+                } else {
+                    encode_unfused_qk_norm_rope(ops, layer, rope, ws, cfg, batch, pos_ids, s)?;
+                    paged_ops.paged_kv_scatter_bf16(
+                        batch,
+                        ws.k_rot.view(),
+                        ws.v_tmp.view(),
+                        slot_mapping,
+                        kv_cache.k_pool(layer_idx).view(),
+                        kv_cache.v_pool(layer_idx).view(),
+                        scatter_p,
+                    )?;
+                    batch.barrier()?;
+                }
+
+                encode_bf16_attention(
+                    ops,
+                    paged_ops,
+                    kv_cache,
+                    ws,
+                    cfg,
+                    layer_idx,
                     batch,
-                    ws.q_raw.view(),
-                    ws.k_raw.view(),
-                    ws.v_tmp.view(),
-                    qn_w,
-                    kn_w,
-                    pos_ids,
-                    rope.cos.view(),
-                    rope.sin.view(),
-                    slot_mapping,
-                    ws.q_rot.view(),
-                    ws.k_rot.view(),
-                    kv_cache.k_pool(layer_idx).view(),
-                    kv_cache.v_pool(layer_idx).view(),
-                    PagedQkvNormRopeScatterParams {
-                        num_tokens: s as u32,
-                        n_heads: cfg.num_attention_heads as u32,
-                        n_kv_heads: cfg.num_key_value_heads as u32,
-                        head_dim: cfg.head_dim as u32,
-                        block_size: PAGED_KV_BLOCK_SIZE as u32,
-                        has_q_norm: u32::from(layer.q_norm.is_some()),
-                        has_k_norm: u32::from(layer.k_norm.is_some()),
-                        write_k_rot: u32::from(attn_mode.needs_contiguous_k_rot()),
-                        eps: cfg.rms_norm_eps,
-                        _pad: 0,
-                    },
-                )?;
-                batch.barrier()?;
-            } else {
-                encode_unfused_qk_norm_rope(ops, layer, rope, ws, cfg, batch, pos_ids, s)?;
-                paged_ops.paged_kv_scatter_bf16(
-                    batch,
-                    ws.k_rot.view(),
-                    ws.v_tmp.view(),
-                    slot_mapping,
-                    kv_cache.k_pool(layer_idx).view(),
-                    kv_cache.v_pool(layer_idx).view(),
-                    scatter_p,
+                    block_tables,
+                    query_seq_idx,
+                    query_kv_len,
+                    s,
+                    attn_p,
+                    attn_mode,
                 )?;
                 batch.barrier()?;
             }
-
-            encode_bf16_attention(
-                ops,
-                paged_ops,
-                kv_cache,
-                ws,
-                cfg,
-                layer_idx,
-                batch,
-                block_tables,
-                query_seq_idx,
-                query_kv_len,
-                s,
-                attn_p,
-                attn_mode,
-            )?;
-            batch.barrier()?;
-        }
-        KvCacheDType::Fp8E4M3 => {
-            encode_unfused_qk_norm_rope(ops, layer, rope, ws, cfg, batch, pos_ids, s)?;
-            let ks = kv_cache
-                .k_scales(layer_idx)
-                .ok_or_else(|| LmTrainError::Config("missing FP8 k_scales".to_owned()))?;
-            let vs = kv_cache
-                .v_scales(layer_idx)
-                .ok_or_else(|| LmTrainError::Config("missing FP8 v_scales".to_owned()))?;
-            paged_ops.paged_kv_scatter_fp8(
-                batch,
-                ws.k_rot.view(),
-                ws.v_tmp.view(),
-                slot_mapping,
-                kv_cache.k_pool(layer_idx).view(),
-                kv_cache.v_pool(layer_idx).view(),
-                ks.view(),
-                vs.view(),
-                scatter_p,
-            )?;
-            batch.barrier()?;
-            paged_ops.paged_gqa_decode_fp8(
-                batch,
-                ws.q_rot.view(),
-                kv_cache.k_pool(layer_idx).view(),
-                kv_cache.v_pool(layer_idx).view(),
-                ks.view(),
-                vs.view(),
-                block_tables,
-                query_seq_idx,
-                query_kv_len,
-                ws.attn_out.view(),
-                attn_p,
-            )?;
-            batch.barrier()?;
+            KvCacheDType::Fp8E4M3 => {
+                encode_unfused_qk_norm_rope(ops, layer, rope, ws, cfg, batch, pos_ids, s)?;
+                let ks = kv_cache
+                    .k_scales(layer_idx)
+                    .ok_or_else(|| LmTrainError::Config("missing FP8 k_scales".to_owned()))?;
+                let vs = kv_cache
+                    .v_scales(layer_idx)
+                    .ok_or_else(|| LmTrainError::Config("missing FP8 v_scales".to_owned()))?;
+                paged_ops.paged_kv_scatter_fp8(
+                    batch,
+                    ws.k_rot.view(),
+                    ws.v_tmp.view(),
+                    slot_mapping,
+                    kv_cache.k_pool(layer_idx).view(),
+                    kv_cache.v_pool(layer_idx).view(),
+                    ks.view(),
+                    vs.view(),
+                    scatter_p,
+                )?;
+                batch.barrier()?;
+                paged_ops.paged_gqa_decode_fp8(
+                    batch,
+                    ws.q_rot.view(),
+                    kv_cache.k_pool(layer_idx).view(),
+                    kv_cache.v_pool(layer_idx).view(),
+                    ks.view(),
+                    vs.view(),
+                    block_tables,
+                    query_seq_idx,
+                    query_kv_len,
+                    ws.attn_out.view(),
+                    attn_p,
+                )?;
+                batch.barrier()?;
+            }
         }
     }
 
@@ -300,59 +385,83 @@ pub(super) fn encode_paged_decoder_layer<B: Backend>(
     batch.barrier()?;
 
     // 8. Gate + Up projections + SwiGLU / GeGLU
-    layer.gate_proj.forward_with_scratch(
-        ops,
-        batch,
-        ws.mlp_norm.view(),
-        None,
-        B::reborrow(dummy),
-        ws.gate.view(),
-        dq.map(B::reborrow),
-        s,
-        inter,
-        d,
-        is_cuda,
-    )?;
-    layer.up_proj.forward_with_scratch(
-        ops,
-        batch,
-        ws.mlp_norm.view(),
-        None,
-        B::reborrow(dummy),
-        ws.up.view(),
-        dq.map(B::reborrow),
-        s,
-        inter,
-        d,
-        is_cuda,
-    )?;
-    batch.barrier()?;
-    if let Some(la) = lora {
-        if let Some(ref p) = la.gate {
-            encode_lora_proj_add(model, batch, ws.mlp_norm.view(), p, ws.gate.view(), la, s)?;
-        }
-        if let Some(ref p) = la.up {
-            encode_lora_proj_add(model, batch, ws.mlp_norm.view(), p, ws.up.view(), la, s)?;
-        }
-    }
-    if cfg.use_geglu() {
-        ops.geglu_bf16(
+    if lora.is_none()
+        && !cfg.use_geglu()
+        && let (Some(gu_w), Some(gu_buf)) = (
+            fused_layer.and_then(|f| f.gate_up_w.as_ref()),
+            ws.gate_up.as_ref(),
+        )
+    {
+        ops.bf16_gemm_nt(
             batch,
-            ws.gate.view(),
-            ws.up.view(),
-            ws.mlp_act.view(),
-            s * inter,
+            ws.mlp_norm.view(),
+            gu_w.view(),
+            None,
+            B::reborrow(dummy),
+            gu_buf.view(),
+            s,
+            inter * 2,
+            d,
+            is_cuda,
         )?;
+        batch.barrier()?;
+        ops.swiglu_split_bf16(batch, gu_buf.view(), ws.mlp_act.view(), s, inter)?;
+        batch.barrier()?;
     } else {
-        ops.swiglu_bf16(
+        layer.gate_proj.forward_with_scratch(
+            ops,
             batch,
+            ws.mlp_norm.view(),
+            None,
+            B::reborrow(dummy),
             ws.gate.view(),
-            ws.up.view(),
-            ws.mlp_act.view(),
-            s * inter,
+            dq.map(B::reborrow),
+            s,
+            inter,
+            d,
+            is_cuda,
         )?;
+        layer.up_proj.forward_with_scratch(
+            ops,
+            batch,
+            ws.mlp_norm.view(),
+            None,
+            B::reborrow(dummy),
+            ws.up.view(),
+            dq.map(B::reborrow),
+            s,
+            inter,
+            d,
+            is_cuda,
+        )?;
+        batch.barrier()?;
+        if let Some(la) = lora {
+            if let Some(ref p) = la.gate {
+                encode_lora_proj_add(model, batch, ws.mlp_norm.view(), p, ws.gate.view(), la, s)?;
+            }
+            if let Some(ref p) = la.up {
+                encode_lora_proj_add(model, batch, ws.mlp_norm.view(), p, ws.up.view(), la, s)?;
+            }
+        }
+        if cfg.use_geglu() {
+            ops.geglu_bf16(
+                batch,
+                ws.gate.view(),
+                ws.up.view(),
+                ws.mlp_act.view(),
+                s * inter,
+            )?;
+        } else {
+            ops.swiglu_bf16(
+                batch,
+                ws.gate.view(),
+                ws.up.view(),
+                ws.mlp_act.view(),
+                s * inter,
+            )?;
+        }
+        batch.barrier()?;
     }
-    batch.barrier()?;
 
     // 9. Down projection + optional Gemma 2/3 post-FFN RMSNorm + residual add (+ fused next norm)
     layer.down_proj.forward_with_scratch(

@@ -15,6 +15,7 @@
 //!   (`temperature > 0`, `top_p = 1.0`, `top_k = 0`), transferring only `[B] u32` (`<= 1 KiB`).
 #![forbid(unsafe_code)]
 
+mod fused_weights;
 mod layer;
 mod staging;
 mod types;
@@ -26,6 +27,7 @@ use std::{
     sync::Arc,
 };
 
+use fused_weights::FusedModelWeights;
 use half::bf16;
 use layer::encode_paged_decoder_layer;
 use staging::{
@@ -60,6 +62,7 @@ pub struct ContinuousBatchEngine<B: Backend> {
     pub(in crate::continuous_batch) rope: RopeCache<B>,
     pub(in crate::continuous_batch) kv_cache: PagedKvCache<B>,
     pub(in crate::continuous_batch) ws: BatchWorkspace<B>,
+    pub(in crate::continuous_batch) fused_weights: FusedModelWeights<B>,
     staging: HostStaging,
     pub(in crate::continuous_batch) lora_overlay: Option<SharedLoraOverlay<B>>,
     pub(in crate::continuous_batch) kv_invalidations: u64,
@@ -179,12 +182,16 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
         let dev = model.dev.as_ref();
         let paged_ops = model.dev.load_paged_infer_ops()?;
         let rope = RopeCache::build(dev, cfg, config.max_model_len)?;
+        let fused_weights =
+            FusedModelWeights::build(dev, &model, &paged_ops, config.gpu_memory_utilization)?;
         let ws = BatchWorkspace::allocate(
             dev,
             &model,
             config.max_num_seqs,
             scratch_cap,
             max_blocks_per_seq,
+            fused_weights.has_any_qkv(),
+            fused_weights.has_any_gate_up(),
         )?;
 
         let num_blocks = match config.explicit_num_blocks {
@@ -194,7 +201,8 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
                 cfg,
                 config.kv_dtype,
                 model.memory_bytes(),
-                ws.estimated_bytes(),
+                ws.estimated_bytes()
+                    .saturating_add(fused_weights.memory_bytes()),
                 config.gpu_memory_utilization,
                 config.max_num_seqs,
                 config.max_model_len,
@@ -219,6 +227,7 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
             rope,
             kv_cache,
             ws,
+            fused_weights,
             staging,
             lora_overlay: None,
             kv_invalidations: 0,
@@ -581,6 +590,7 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
                 &self.model,
                 &self.paged_ops,
                 layer,
+                self.fused_weights.layer(l),
                 &self.rope,
                 &self.kv_cache,
                 &self.ws,
@@ -819,6 +829,7 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
                 &self.model,
                 &self.paged_ops,
                 layer,
+                self.fused_weights.layer(l),
                 &self.rope,
                 &self.kv_cache,
                 &self.ws,

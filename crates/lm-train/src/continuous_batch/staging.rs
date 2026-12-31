@@ -288,6 +288,8 @@ impl HostStaging {
             && paged_ops.has_prefill_fa2_bf16()
             && head_dim <= 128
             && self.prefill_spans.iter().all(|sp| sp.q_len >= 8)
+            && (self.prefill_spans.len() <= 2
+                || self.prefill_spans.iter().any(|sp| sp.kv_len > 128))
         {
             LayerAttentionMode::WarmPagedFa2 {
                 spans: &self.prefill_spans,

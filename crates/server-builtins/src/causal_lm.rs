@@ -649,7 +649,8 @@ impl CausalLmService {
 struct ActiveServeRequest {
     prompt_tokens: usize,
     completion_ids: Vec<u32>,
-    decoded_prev: String,
+    decode_anchor_idx: usize,
+    decode_anchor_text: String,
     stream_tx: Option<mpsc::UnboundedSender<StreamTokenEvent>>,
     reply: oneshot::Sender<Result<GenerateResult, String>>,
 }
@@ -675,7 +676,8 @@ fn enqueue_serve_request(
                 ActiveServeRequest {
                     prompt_tokens,
                     completion_ids: Vec::new(),
-                    decoded_prev: String::new(),
+                    decode_anchor_idx: 0,
+                    decode_anchor_text: String::new(),
                     stream_tx,
                     reply,
                 },
@@ -801,11 +803,13 @@ fn run_serve_continuous_batch(
             };
             state.completion_ids.push(tok_id);
             if let Some(ref tx) = state.stream_tx {
-                let decoded_now = tokenizer
-                    .decode(&state.completion_ids, true)
-                    .unwrap_or_default();
+                let window = &state.completion_ids[state.decode_anchor_idx..];
+                let decoded_now = tokenizer.decode(window, true).unwrap_or_default();
+                if decoded_now.ends_with('\u{FFFD}') {
+                    return !tx.is_closed();
+                }
                 let delta = decoded_now
-                    .strip_prefix(&state.decoded_prev)
+                    .strip_prefix(&state.decode_anchor_text)
                     .unwrap_or(&decoded_now);
                 let keep = if delta.is_empty() {
                     !tx.is_closed()
@@ -819,7 +823,14 @@ fn run_serve_continuous_batch(
                     })
                     .is_ok()
                 };
-                state.decoded_prev = decoded_now;
+                // Slide anchor forward in O(1) so streaming detokenization never becomes O(L^2).
+                let single = tokenizer.decode(&[tok_id], true).unwrap_or_default();
+                if !single.contains('\u{FFFD}') {
+                    state.decode_anchor_idx = state.completion_ids.len() - 1;
+                    state.decode_anchor_text = single;
+                } else {
+                    state.decode_anchor_text = decoded_now;
+                }
                 return keep;
             }
             true

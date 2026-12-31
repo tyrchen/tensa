@@ -247,6 +247,7 @@ pub struct SharedPagedInferOps<B: Backend> {
     paged_kv_scatter_bf16: B::Kernel,
     paged_kv_scatter_fp8: B::Kernel,
     paged_qkv_norm_rope_scatter_bf16: Option<B::Kernel>,
+    paged_qkv_packed_norm_rope_scatter_bf16: Option<B::Kernel>,
     paged_gqa_decode_bf16: B::Kernel,
     paged_gqa_decode_splitkv_pass1_bf16: Option<B::Kernel>,
     paged_gqa_decode_splitkv_reduce_bf16: Option<B::Kernel>,
@@ -287,6 +288,9 @@ impl<B: Backend> SharedPagedInferOps<B> {
             paged_kv_scatter_bf16: lib.kernel("paged_kv_scatter_bf16")?,
             paged_kv_scatter_fp8: lib.kernel("paged_kv_scatter_fp8")?,
             paged_qkv_norm_rope_scatter_bf16: lib.kernel("paged_qkv_norm_rope_scatter_bf16").ok(),
+            paged_qkv_packed_norm_rope_scatter_bf16: lib
+                .kernel("paged_qkv_packed_norm_rope_scatter_bf16")
+                .ok(),
             paged_gqa_decode_bf16: lib.kernel("paged_gqa_decode_bf16")?,
             paged_gqa_decode_splitkv_pass1_bf16: lib
                 .kernel("paged_gqa_decode_splitkv_pass1_bf16")
@@ -320,6 +324,13 @@ impl<B: Backend> SharedPagedInferOps<B> {
     #[must_use]
     pub const fn has_fused_qkv_norm_rope_scatter_bf16(&self) -> bool {
         self.paged_qkv_norm_rope_scatter_bf16.is_some()
+    }
+
+    /// Returns whether the fused packed-QKV (`[T, q_dim + 2 * kv_dim]`) RMSNorm + RoPE + paged
+    /// BF16 KV scatter kernel is available.
+    #[must_use]
+    pub const fn has_fused_qkv_packed_norm_rope_scatter_bf16(&self) -> bool {
+        self.paged_qkv_packed_norm_rope_scatter_bf16.is_some()
     }
 
     /// Returns whether SM80+ Tensor Core paged FA2 prefill kernels (`head_dim <= 128`) are
@@ -486,6 +497,77 @@ impl<B: Backend> SharedPagedInferOps<B> {
         enc.set_buffer(11, k_pool)?;
         enc.set_buffer(12, v_pool)?;
         enc.set_bytes(13, &params)?;
+        enc.dispatch_threadgroups((total_heads, params.num_tokens as usize, 1), (32, 1, 1))
+    }
+
+    /// Fused packed-QKV (`[num_tokens, q_dim + 2 * kv_dim]`) optional per-head Q/K RMSNorm + RoPE
+    /// + BF16 paged KV scatter in a single warp-level launch (`clade:RES-312` Wave 3B).
+    ///
+    /// When `params.write_k_rot != 0` (cold FA2 prefill), also materializes contiguous
+    /// `k_rot_out` and `v_out` (`[num_tokens, kv_dim]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid head geometry or if the kernel is
+    /// unavailable on this backend.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paged_qkv_packed_norm_rope_scatter_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        qkv_raw: B::View<'_>,
+        q_norm_w: B::View<'_>,
+        k_norm_w: B::View<'_>,
+        pos_ids: B::View<'_>,
+        cos_tbl: B::View<'_>,
+        sin_tbl: B::View<'_>,
+        slot_mapping: B::View<'_>,
+        q_rot_out: B::View<'_>,
+        k_rot_out: B::View<'_>,
+        v_out: B::View<'_>,
+        k_pool: B::View<'_>,
+        v_pool: B::View<'_>,
+        params: PagedQkvNormRopeScatterParams,
+    ) -> Result<()> {
+        if params.num_tokens == 0 || (params.n_heads == 0 && params.n_kv_heads == 0) {
+            return Ok(());
+        }
+        if params.block_size == 0
+            || params.head_dim == 0
+            || !params.head_dim.is_multiple_of(2)
+            || (params.head_dim as usize) > PAGED_INFER_MAX_HEAD_DIM
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: "paged_qkv_packed_norm_rope_scatter_bf16",
+                reason: format!(
+                    "invalid block_size={} or head_dim={} (must be even in \
+                     2..={PAGED_INFER_MAX_HEAD_DIM})",
+                    params.block_size, params.head_dim
+                ),
+            });
+        }
+        let Some(kernel) = self.paged_qkv_packed_norm_rope_scatter_bf16.as_ref() else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "paged_qkv_packed_norm_rope_scatter_bf16",
+                reason: "fused packed-QKV norm+RoPE+scatter kernel is not available on this \
+                         backend"
+                    .to_owned(),
+            });
+        };
+        let total_heads = (params.n_heads as usize).saturating_add(params.n_kv_heads as usize);
+        enc.set_kernel(kernel)?;
+        enc.set_buffer(0, qkv_raw)?;
+        enc.set_buffer(1, q_norm_w)?;
+        enc.set_buffer(2, k_norm_w)?;
+        enc.set_buffer(3, pos_ids)?;
+        enc.set_buffer(4, cos_tbl)?;
+        enc.set_buffer(5, sin_tbl)?;
+        enc.set_buffer(6, slot_mapping)?;
+        enc.set_buffer(7, q_rot_out)?;
+        enc.set_buffer(8, k_rot_out)?;
+        enc.set_buffer(9, v_out)?;
+        enc.set_buffer(10, k_pool)?;
+        enc.set_buffer(11, v_pool)?;
+        enc.set_bytes(12, &params)?;
         enc.dispatch_threadgroups((total_heads, params.num_tokens as usize, 1), (32, 1, 1))
     }
 

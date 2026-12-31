@@ -688,6 +688,105 @@ fn test_should_match_cuda_paged_prefill_fa2_and_fused_qkv_norm_rope_scatter() {
                 "k_rot_out must not be written when write_k_rot=0"
             );
         }
+
+        // Verify packed-QKV `[num_tokens, q_dim + 2 * kv_dim]` fused kernel matches bit-for-bit!
+        assert!(paged_ops.has_fused_qkv_packed_norm_rope_scatter_bf16());
+        let q_dim = n_heads * hd;
+        let kv_dim = n_kv_heads * hd;
+        let mut qkv_packed_h = Vec::with_capacity(num_tokens * (q_dim + 2 * kv_dim));
+        for t in 0..num_tokens {
+            qkv_packed_h.extend_from_slice(&q_raw_h[t * q_dim..(t + 1) * q_dim]);
+            qkv_packed_h.extend_from_slice(&k_raw_h[t * kv_dim..(t + 1) * kv_dim]);
+            qkv_packed_h.extend_from_slice(&v_src_h[t * kv_dim..(t + 1) * kv_dim]);
+        }
+        let qkv_packed = cuda
+            .device_buffer_from_slice(&qkv_packed_h)
+            .expect("qkv_packed");
+        let q_rot_pk = cuda
+            .alloc_buffer(num_tokens * q_dim * 2, Placement::Host)
+            .expect("qr_pk");
+        let mut k_rot_pk = cuda
+            .alloc_buffer(num_tokens * kv_dim * 2, Placement::Host)
+            .expect("kr_pk");
+        k_rot_pk.write_slice(&k_rot_sentinel).expect("init kr_pk");
+        let mut v_out_pk = cuda
+            .alloc_buffer(num_tokens * kv_dim * 2, Placement::Host)
+            .expect("vo_pk");
+        v_out_pk.write_slice(&k_rot_sentinel).expect("init vo_pk");
+        let mut k_pool_pk = cuda
+            .alloc_buffer(pool_elems * 2, Placement::Host)
+            .expect("kp_pk");
+        let mut v_pool_pk = cuda
+            .alloc_buffer(pool_elems * 2, Placement::Host)
+            .expect("vp_pk");
+        k_pool_pk.write_slice(&sentinel).expect("init kp_pk");
+        v_pool_pk.write_slice(&sentinel).expect("init vp_pk");
+
+        let mut b3 = cuda.begin_batch().expect("b3");
+        paged_ops
+            .paged_qkv_packed_norm_rope_scatter_bf16(
+                &mut b3,
+                qkv_packed.view(),
+                qn_w.view(),
+                kn_w.view(),
+                pos_ids.view(),
+                cos_tbl.view(),
+                sin_tbl.view(),
+                slot_map.view(),
+                q_rot_pk.view(),
+                k_rot_pk.view(),
+                v_out_pk.view(),
+                k_pool_pk.view(),
+                v_pool_pk.view(),
+                PagedQkvNormRopeScatterParams {
+                    num_tokens: num_tokens as u32,
+                    n_heads: n_heads as u32,
+                    n_kv_heads: n_kv_heads as u32,
+                    head_dim: hd as u32,
+                    block_size: bs as u32,
+                    has_q_norm: u32::from(has_qn),
+                    has_k_norm: u32::from(has_kn),
+                    write_k_rot: u32::from(write_k_rot),
+                    eps,
+                    _pad: 0,
+                },
+            )
+            .expect("fused packed qkv");
+        b3.commit_and_wait().expect("commit packed");
+
+        assert_eq!(
+            qr_g,
+            read_bf16::<tensa_cuda::CudaContext>(&q_rot_pk, num_tokens * q_dim),
+            "packed q_rot must match unpacked fused q_rot bit-for-bit hd={hd}"
+        );
+        assert_eq!(
+            kp_g,
+            read_bf16::<tensa_cuda::CudaContext>(&k_pool_pk, pool_elems),
+            "packed k_pool must match unpacked fused k_pool bit-for-bit hd={hd}"
+        );
+        assert_eq!(
+            vp_g,
+            read_bf16::<tensa_cuda::CudaContext>(&v_pool_pk, pool_elems),
+            "packed v_pool must match unpacked fused v_pool bit-for-bit hd={hd}"
+        );
+        let vo_g = read_bf16::<tensa_cuda::CudaContext>(&v_out_pk, num_tokens * kv_dim);
+        if write_k_rot {
+            assert_eq!(
+                kr_g,
+                read_bf16::<tensa_cuda::CudaContext>(&k_rot_pk, num_tokens * kv_dim),
+                "packed k_rot must match bit-for-bit hd={hd}"
+            );
+            let v_src_f32: Vec<f32> = v_src_h.iter().map(|v| v.to_f32()).collect();
+            assert_eq!(
+                v_src_f32, vo_g,
+                "packed v_out must match v_src bit-for-bit hd={hd}"
+            );
+        } else {
+            assert!(
+                vo_g.iter().all(|&v| (v - (-7.5)).abs() == 0.0),
+                "v_out must not be written when write_k_rot=0"
+            );
+        }
     }
 
     // 2. Verify SM80+ Tensor Core `paged_gqa_prefill_fa2_bf16` vs `paged_gqa_decode_bf16` across

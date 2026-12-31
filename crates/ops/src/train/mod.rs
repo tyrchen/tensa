@@ -38,6 +38,7 @@ pub use self::params::{
 /// Pre-compiled shared BF16/FP32 training backward & optimizer pipelines bound to a [`Backend`].
 pub struct SharedTrainOps<B: Backend> {
     bf16_gemv_nt: B::Kernel,
+    bf16_gemv_nt_nr2: Option<B::Kernel>,
     bf16_gemm_nt: B::Kernel,
     bf16_gemm_nt_nax: Option<B::Kernel>,
     bf16_gemm_nt_nax_bm64: Option<B::Kernel>,
@@ -202,6 +203,7 @@ impl<B: Backend> SharedTrainOps<B> {
     ) -> Result<Self> {
         Ok(Self {
             bf16_gemv_nt: library.kernel("bf16_gemv")?,
+            bf16_gemv_nt_nr2: library.kernel("bf16_gemv_nr2").ok(),
             bf16_gemm_nt: library.kernel("bf16_gemm")?,
             // `bf16_gemm_nax` uses SM80+ `cp.async` on CUDA (falls back to SIMT on SM75),
             // whereas `bf16_gemm` has a native Turing SM75 FP16 Tensor Core path. Only bind

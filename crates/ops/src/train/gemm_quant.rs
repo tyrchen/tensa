@@ -685,6 +685,20 @@ impl<B: Backend> SharedTrainOps<B> {
         if m == 1 {
             let k_u32 = k as u32;
             let n_u32 = n as u32;
+            if is_cuda
+                && n >= 1024
+                && let Some(nr2) = &self.bf16_gemv_nt_nr2
+            {
+                enc.set_kernel(nr2)?;
+                enc.set_buffer(0, x)?;
+                enc.set_buffer(1, w)?;
+                enc.set_buffer(2, bias_view)?;
+                enc.set_buffer(3, out)?;
+                enc.set_bytes(4, &k_u32)?;
+                enc.set_bytes(5, &n_u32)?;
+                enc.set_bytes(6, &has_bias)?;
+                return enc.dispatch_threadgroups((n.div_ceil(8), 1, 1), (128, 1, 1));
+            }
             enc.set_kernel(&self.bf16_gemv_nt)?;
             enc.set_buffer(0, x)?;
             enc.set_buffer(1, w)?;

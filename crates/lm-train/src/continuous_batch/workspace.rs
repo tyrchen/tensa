@@ -10,8 +10,8 @@ use tensa_ops::{
 };
 
 use super::{
-    layer::encode_paged_decoder_layer, staging::LayerAttentionMode,
-    types::MAX_DEQUANT_SCRATCH_BYTES,
+    fused_weights::FusedModelWeights, layer::encode_paged_decoder_layer,
+    staging::LayerAttentionMode, types::MAX_DEQUANT_SCRATCH_BYTES,
 };
 use crate::{
     config::CausalLmConfig,
@@ -39,6 +39,7 @@ pub(super) struct BatchWorkspace<B: Backend> {
     pub(super) h_a: B::Buffer,
     pub(super) h_b: B::Buffer,
     pub(super) x_norm: B::Buffer,
+    pub(super) qkv_raw: Option<B::Buffer>,
     pub(super) q_raw: B::Buffer,
     pub(super) q_normed: B::Buffer,
     pub(super) q_rot: B::Buffer,
@@ -50,6 +51,7 @@ pub(super) struct BatchWorkspace<B: Backend> {
     pub(super) o_out: B::Buffer,
     pub(super) h_mid: B::Buffer,
     pub(super) mlp_norm: B::Buffer,
+    pub(super) gate_up: Option<B::Buffer>,
     pub(super) gate: B::Buffer,
     pub(super) up: B::Buffer,
     pub(super) mlp_act: B::Buffer,
@@ -91,11 +93,14 @@ impl<B: Backend> BatchWorkspace<B> {
         max_seqs: usize,
         scratch_cap: usize,
         max_blocks_per_seq: usize,
+        alloc_qkv_raw: bool,
+        alloc_gate_up: bool,
     ) -> Result<Self> {
         let cfg = &model.config;
         let d = cfg.hidden_size;
         let q_dim = cfg.q_dim();
         let kv_dim = cfg.kv_dim();
+        let qkv_dim = q_dim.saturating_add(kv_dim.saturating_mul(2));
         let inter = cfg.intermediate_size;
         let vocab = cfg.vocab_size;
         let argmax_blocks = recommended_argmax_blocks(vocab);
@@ -138,6 +143,11 @@ impl<B: Backend> BatchWorkspace<B> {
             h_a: dev.alloc_buffer(scratch_cap * d * 2, Placement::Device)?,
             h_b: dev.alloc_buffer(scratch_cap * d * 2, Placement::Device)?,
             x_norm: dev.alloc_buffer(scratch_cap * d * 2, Placement::Device)?,
+            qkv_raw: if alloc_qkv_raw {
+                Some(dev.alloc_buffer(scratch_cap * qkv_dim * 2, Placement::Device)?)
+            } else {
+                None
+            },
             q_raw: dev.alloc_buffer(scratch_cap * q_dim * 2, Placement::Device)?,
             q_normed: dev.alloc_buffer(scratch_cap * q_dim * 2, Placement::Device)?,
             q_rot: dev.alloc_buffer(scratch_cap * q_dim * 2, Placement::Device)?,
@@ -149,6 +159,11 @@ impl<B: Backend> BatchWorkspace<B> {
             o_out: dev.alloc_buffer(scratch_cap * d * 2, Placement::Device)?,
             h_mid: dev.alloc_buffer(scratch_cap * d * 2, Placement::Device)?,
             mlp_norm: dev.alloc_buffer(scratch_cap * d * 2, Placement::Device)?,
+            gate_up: if alloc_gate_up {
+                Some(dev.alloc_buffer(scratch_cap * inter * 2 * 2, Placement::Device)?)
+            } else {
+                None
+            },
             gate: dev.alloc_buffer(scratch_cap * inter * 2, Placement::Device)?,
             up: dev.alloc_buffer(scratch_cap * inter * 2, Placement::Device)?,
             mlp_act: dev.alloc_buffer(scratch_cap * inter * 2, Placement::Device)?,
@@ -199,6 +214,8 @@ impl<B: Backend> BatchWorkspace<B> {
             + self.o_out.len_bytes()
             + self.h_mid.len_bytes()
             + self.mlp_norm.len_bytes()
+            + self.qkv_raw.as_ref().map_or(0, DeviceBuffer::len_bytes)
+            + self.gate_up.as_ref().map_or(0, DeviceBuffer::len_bytes)
             + self.gate.len_bytes()
             + self.up.len_bytes()
             + self.mlp_act.len_bytes()
@@ -254,6 +271,7 @@ pub(super) fn eval_prompt_last_logits<B: Backend>(
     rope: &RopeCache<B>,
     kv_cache: &PagedKvCache<B>,
     ws: &mut BatchWorkspace<B>,
+    fused_weights: &FusedModelWeights<B>,
     overlay: Option<&SharedLoraOverlay<B>>,
     prompt_ids: &[u32],
 ) -> Result<Vec<f32>> {
@@ -359,6 +377,7 @@ pub(super) fn eval_prompt_last_logits<B: Backend>(
             model,
             paged_ops,
             layer,
+            fused_weights.layer(l),
             rope,
             kv_cache,
             ws,
@@ -438,7 +457,9 @@ impl<B: Backend> super::ContinuousBatchEngine<B> {
     /// excluding the shared [`CausalLmModel`] weights).
     #[must_use]
     pub fn engine_memory_bytes(&self) -> usize {
-        self.ws.estimated_bytes() + self.kv_cache.stats().pool_bytes
+        self.ws.estimated_bytes()
+            + self.fused_weights.memory_bytes()
+            + self.kv_cache.stats().pool_bytes
     }
 
     /// Attached zero-copy [`SharedLoraOverlay`], if any.
@@ -498,6 +519,7 @@ impl<B: Backend> super::ContinuousBatchEngine<B> {
             &self.rope,
             &self.kv_cache,
             &mut self.ws,
+            &self.fused_weights,
             self.lora_overlay.as_ref(),
             prompt_ids,
         )

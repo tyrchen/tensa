@@ -1220,6 +1220,186 @@ TENSA_KERNEL_BOUNDS(32, 8) paged_qkv_norm_rope_scatter_bf16(
 }
 
 // ---------------------------------------------------------------------------
+// 7b. Fused Packed-QKV Optional RMSNorm + RoPE + Paged BF16 KV Scatter
+//     Grid: (n_heads + n_kv_heads, num_tokens, 1), Block: (32, 1, 1)
+//     Reads directly from a single fused QKV GEMM output `[num_tokens, q_dim + 2 * kv_dim]`
+//     with row layout `[Q(q_dim) | K(kv_dim) | V(kv_dim)]` (`clade:RES-312` Wave 3B).
+//     When `write_k_rot != 0` (cold FA2 prefill), also materializes contiguous `k_rot_out`
+//     and `v_out` (`[num_tokens, kv_dim]`) with zero extra copy kernel.
+// ---------------------------------------------------------------------------
+
+TENSA_KERNEL_BOUNDS(32, 8) paged_qkv_packed_norm_rope_scatter_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ qkv_raw,
+    const bf16_t* __restrict__ q_norm_w,
+    const bf16_t* __restrict__ k_norm_w,
+    const uint* __restrict__ pos_ids,
+    const float* __restrict__ cos_tbl,
+    const float* __restrict__ sin_tbl,
+    const uint* __restrict__ slot_mapping,
+    bf16_t* __restrict__ q_rot_out,
+    bf16_t* __restrict__ k_rot_out,
+    bf16_t* __restrict__ v_out,
+    bf16_t* __restrict__ k_pool,
+    bf16_t* __restrict__ v_pool,
+    const PagedQkvNormRopeScatterParams p
+) {
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint h_global = tgid.x;
+    const uint tok = tgid.y;
+    const uint lane = thread_index_in_simdgroup();
+    if (h_global >= p.n_heads + p.n_kv_heads || tok >= p.num_tokens) return;
+
+    const bool is_q = (h_global < p.n_heads);
+    const uint hd = p.head_dim;
+    const uint half_d = hd >> 1;
+    const uint pos = __ldg(pos_ids + tok);
+    const float* cos_row = cos_tbl + static_cast<ulong>(pos) * half_d;
+    const float* sin_row = sin_tbl + static_cast<ulong>(pos) * half_d;
+
+    const uint head_idx = is_q ? h_global : (h_global - p.n_heads);
+    const ulong q_dim = static_cast<ulong>(p.n_heads) * hd;
+    const ulong kv_dim = static_cast<ulong>(p.n_kv_heads) * hd;
+    const ulong qkv_stride = q_dim + 2ull * kv_dim;
+    const ulong tok_qkv_base = static_cast<ulong>(tok) * qkv_stride;
+
+    const bf16_t* src_row = is_q
+        ? (qkv_raw + tok_qkv_base + static_cast<ulong>(head_idx) * hd)
+        : (qkv_raw + tok_qkv_base + q_dim + static_cast<ulong>(head_idx) * hd);
+    const bf16_t* v_src_row = qkv_raw + tok_qkv_base + q_dim + kv_dim + static_cast<ulong>(head_idx) * hd;
+    const ulong out_base = is_q
+        ? (static_cast<ulong>(tok) * p.n_heads + head_idx) * hd
+        : (static_cast<ulong>(tok) * p.n_kv_heads + head_idx) * hd;
+    const bool do_norm = is_q ? (p.has_q_norm != 0u) : (p.has_k_norm != 0u);
+    const bf16_t* norm_w = is_q ? q_norm_w : k_norm_w;
+
+    if (hd == 128u) {
+        const uint lo_raw = __ldg(reinterpret_cast<const uint*>(src_row) + lane);
+        const uint hi_raw = __ldg(reinterpret_cast<const uint*>(src_row + 64u) + lane);
+        float x0_a = bf16_to_f32(static_cast<ushort>(lo_raw & 0xFFFFu));
+        float x0_b = bf16_to_f32(static_cast<ushort>(lo_raw >> 16));
+        float x1_a = bf16_to_f32(static_cast<ushort>(hi_raw & 0xFFFFu));
+        float x1_b = bf16_to_f32(static_cast<ushort>(hi_raw >> 16));
+
+        if (do_norm) {
+            const float sq = fmaf(x0_a, x0_a, fmaf(x0_b, x0_b, fmaf(x1_a, x1_a, x1_b * x1_b)));
+            const float inv_rms = rsqrtf(simd_sum(sq) * (1.0f / 128.0f) + p.eps);
+            const uint w_lo = __ldg(reinterpret_cast<const uint*>(norm_w) + lane);
+            const uint w_hi = __ldg(reinterpret_cast<const uint*>(norm_w + 64u) + lane);
+            x0_a = bf16_to_f32(static_cast<ushort>(w_lo & 0xFFFFu)) * (x0_a * inv_rms);
+            x0_b = bf16_to_f32(static_cast<ushort>(w_lo >> 16)) * (x0_b * inv_rms);
+            x1_a = bf16_to_f32(static_cast<ushort>(w_hi & 0xFFFFu)) * (x1_a * inv_rms);
+            x1_b = bf16_to_f32(static_cast<ushort>(w_hi >> 16)) * (x1_b * inv_rms);
+        }
+
+        const float2 cv = __ldg(reinterpret_cast<const float2*>(cos_row) + lane);
+        const float2 sv = __ldg(reinterpret_cast<const float2*>(sin_row) + lane);
+        const uint r_lo = tensa_pack_bf16x2(
+            f32_to_bf16(fmaf(x0_a, cv.x, -x1_a * sv.x)),
+            f32_to_bf16(fmaf(x0_b, cv.y, -x1_b * sv.y))
+        );
+        const uint r_hi = tensa_pack_bf16x2(
+            f32_to_bf16(fmaf(x1_a, cv.x, x0_a * sv.x)),
+            f32_to_bf16(fmaf(x1_b, cv.y, x0_b * sv.y))
+        );
+
+        if (is_q) {
+            reinterpret_cast<uint*>(q_rot_out + out_base)[lane] = r_lo;
+            reinterpret_cast<uint*>(q_rot_out + out_base + 64u)[lane] = r_hi;
+        } else {
+            const uint v_lo = __ldg(reinterpret_cast<const uint*>(v_src_row) + lane);
+            const uint v_hi = __ldg(reinterpret_cast<const uint*>(v_src_row + 64u) + lane);
+            if (p.write_k_rot != 0u) {
+                reinterpret_cast<uint*>(k_rot_out + out_base)[lane] = r_lo;
+                reinterpret_cast<uint*>(k_rot_out + out_base + 64u)[lane] = r_hi;
+                reinterpret_cast<uint*>(v_out + out_base)[lane] = v_lo;
+                reinterpret_cast<uint*>(v_out + out_base + 64u)[lane] = v_hi;
+            }
+            const uint slot = __ldg(slot_mapping + tok);
+            if (slot != 0xFFFFFFFFu) {
+                const uint blk = (p.block_size == 16u) ? (slot >> 4) : (slot / p.block_size);
+                const uint off = (p.block_size == 16u) ? (slot & 15u) : (slot - blk * p.block_size);
+                const ulong dst_base =
+                    (((static_cast<ulong>(blk) * p.n_kv_heads + head_idx) * p.block_size) + off)
+                    * 128ull;
+                reinterpret_cast<uint*>(k_pool + dst_base)[lane] = r_lo;
+                reinterpret_cast<uint*>(k_pool + dst_base + 64u)[lane] = r_hi;
+                reinterpret_cast<uint*>(v_pool + dst_base)[lane] = v_lo;
+                reinterpret_cast<uint*>(v_pool + dst_base + 64u)[lane] = v_hi;
+            }
+        }
+        return;
+    }
+
+    float x0[4];
+    float x1[4];
+    float sq = 0.0f;
+#pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+        const uint i = lane + r * 32u;
+        if (i < half_d) {
+            x0[r] = bf16_to_f32(__ldg(src_row + i));
+            x1[r] = bf16_to_f32(__ldg(src_row + half_d + i));
+            sq = fmaf(x0[r], x0[r], fmaf(x1[r], x1[r], sq));
+        } else {
+            x0[r] = 0.0f;
+            x1[r] = 0.0f;
+        }
+    }
+    if (do_norm) {
+        const float inv_rms = rsqrtf(simd_sum(sq) / static_cast<float>(hd) + p.eps);
+#pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint i = lane + r * 32u;
+            if (i < half_d) {
+                x0[r] = bf16_to_f32(__ldg(norm_w + i)) * (x0[r] * inv_rms);
+                x1[r] = bf16_to_f32(__ldg(norm_w + half_d + i)) * (x1[r] * inv_rms);
+            }
+        }
+    }
+
+    const uint slot = is_q ? 0xFFFFFFFFu : __ldg(slot_mapping + tok);
+    ulong dst_base = 0ull;
+    if (!is_q && slot != 0xFFFFFFFFu) {
+        const uint blk = (p.block_size == 16u) ? (slot >> 4) : (slot / p.block_size);
+        const uint off = (p.block_size == 16u) ? (slot & 15u) : (slot - blk * p.block_size);
+        dst_base =
+            (((static_cast<ulong>(blk) * p.n_kv_heads + head_idx) * p.block_size) + off)
+            * static_cast<ulong>(hd);
+    }
+
+#pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+        const uint i = lane + r * 32u;
+        if (i < half_d) {
+            const float c = __ldg(cos_row + i);
+            const float s = __ldg(sin_row + i);
+            const bf16_t r0 = f32_to_bf16(fmaf(x0[r], c, -x1[r] * s));
+            const bf16_t r1 = f32_to_bf16(fmaf(x1[r], c, x0[r] * s));
+            if (is_q) {
+                q_rot_out[out_base + i] = r0;
+                q_rot_out[out_base + half_d + i] = r1;
+            } else {
+                const bf16_t v0 = __ldg(v_src_row + i);
+                const bf16_t v1 = __ldg(v_src_row + half_d + i);
+                if (p.write_k_rot != 0u) {
+                    k_rot_out[out_base + i] = r0;
+                    k_rot_out[out_base + half_d + i] = r1;
+                    v_out[out_base + i] = v0;
+                    v_out[out_base + half_d + i] = v1;
+                }
+                if (slot != 0xFFFFFFFFu) {
+                    k_pool[dst_base + i] = r0;
+                    k_pool[dst_base + half_d + i] = r1;
+                    v_pool[dst_base + i] = v0;
+                    v_pool[dst_base + half_d + i] = v1;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 8. SM80+ BF16 Tensor Core Paged GQA Prefill FA2 (d64 / d128)
 //    BQ=64, BK=64, 4 warps = 128 threads, 48 KiB SMEM (`sK + sV[2]`) -> 2 CTAs/SM on
 //    SM80/SM89/SM90/SM120, 4-head GQA packing, `cp.async` paged block loads, `ldmatrix.x4`,
