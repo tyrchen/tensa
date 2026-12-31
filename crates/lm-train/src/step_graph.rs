@@ -21,20 +21,62 @@ use tensa_ops::CCE_IGNORE_INDEX;
 use crate::{
     data::CausalExample,
     error::{LmTrainError, Result},
-    lora::{CausalStepStats, PackedSeq},
+    lora::{CausalStepStats, PackedSeq, validate_causal_example},
 };
 
 /// Maximum cached whole-step CUDA graphs per trainer (prevents unbounded graph VRAM on highly
 /// variable un-packed datasets).
 const MAX_STEP_GRAPHS: usize = 8;
 
+/// Rounds an active packed token count up to a fixed token bucket so variable-length packed
+/// batches reuse cached whole-step CUDA Graphs with high hit rates.
+///
+/// Buckets: `<= 64 -> 64`, `<= 128 -> 128`, `<= 256 -> 256`, `<= 512 -> 512`, and multiples of
+/// `256` above `512`.
+#[must_use]
+pub const fn bucket_token_len(active_tokens: usize) -> usize {
+    if active_tokens == 0 {
+        0
+    } else if active_tokens <= 64 {
+        64
+    } else if active_tokens <= 128 {
+        128
+    } else if active_tokens <= 256 {
+        256
+    } else if active_tokens <= 512 {
+        512
+    } else {
+        active_tokens.div_ceil(256) * 256
+    }
+}
+
+/// Builds a padded cumulative sequence length array `cu_seqlens` of length `bucket_tokens + 1`
+/// for single-launch varlen causal SDPA with `num_seqs = 0` (fixed-param CUDA Graph compatible).
+///
+/// Trailing padding tokens `[active_tokens .. bucket_tokens)` form an isolated dummy segment with
+/// `target = CCE_IGNORE_INDEX` and `row_weight = 0.0`, producing zero cross-document leakage and
+/// exact zero gradient contribution.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn build_padded_cu_seqlens(segs: &[PackedSeq], bucket_tokens: usize) -> Vec<u32> {
+    let mut cu = vec![bucket_tokens as u32; bucket_tokens + 1];
+    cu[0] = 0;
+    for (i, seg) in segs.iter().enumerate() {
+        if i < bucket_tokens {
+            cu[i + 1] = (seg.offset + seg.len) as u32;
+        }
+    }
+    cu
+}
+
 /// Exact structural key identifying a captured forward+backward command topology.
 ///
-/// Any change in packed segment lengths, readout loss mode, or `log Z` anchor scale produces a
-/// distinct key so captured kernel arguments remain bit-exact.
+/// Keyed by fixed padded token bucket `bucket_tokens` (NOT exact `seg_lens`), readout loss mode,
+/// and `log Z` anchor scale so variable-length packed datasets achieve high graph cache hit rates
+/// via single-launch varlen `cu_seqlens` attention.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StepGraphKey {
-    pub(crate) seg_lens: Vec<usize>,
+    pub(crate) bucket_tokens: usize,
     pub(crate) mode: u8,
     pub(crate) log_z_bits: u32,
 }
@@ -129,6 +171,10 @@ impl<B: Backend> StepGraphCache<B> {
             hits: 0,
             fallbacks: 0,
         }
+    }
+
+    pub(crate) const fn is_enabled(&self) -> bool {
+        self.enabled
     }
 
     pub(crate) fn stats(&self) -> StepGraphStats {
@@ -228,7 +274,7 @@ impl<B: Backend> StepGraphCache<B> {
                             Err(e) => {
                                 tracing::warn!(
                                     error = %e,
-                                    seg_lens = ?k.seg_lens,
+                                    bucket_tokens = k.bucket_tokens,
                                     "whole-step CUDA graph first replay failed; disabling graph for key"
                                 );
                                 self.dev.destroy_step_graph(handle);
@@ -239,7 +285,7 @@ impl<B: Backend> StepGraphCache<B> {
                         Err(e) => {
                             tracing::warn!(
                                 error = %e,
-                                seg_lens = ?k.seg_lens,
+                                bucket_tokens = k.bucket_tokens,
                                 "whole-step CUDA graph capture failed; falling back to eager"
                             );
                             self.fallbacks += 1;
@@ -275,9 +321,88 @@ impl<B: Backend> Drop for StepGraphCache<B> {
     }
 }
 
-/// Copies packed `(input_ids, pos_ids, targets, row_weights)` in-place into pre-allocated device
-/// buffers with zero `cuMemAlloc` / `cuMemFree` churn and zero temporary heap allocations so
-/// whole-step CUDA Graph pointers stay constant across steps.
+/// Padded & bucketed packed sequence inputs ready for single-launch varlen attention + whole-step
+/// CUDA Graph execution.
+pub(crate) struct BucketedPackedInputs {
+    pub(crate) segs: Vec<PackedSeq>,
+    pub(crate) active_s: usize,
+    pub(crate) bucket_s: usize,
+    pub(crate) max_seq_len: usize,
+    pub(crate) ids_i32: Vec<i32>,
+    pub(crate) pos_ids: Vec<u32>,
+    pub(crate) targets: Vec<u32>,
+    pub(crate) row_weights: Vec<f32>,
+    pub(crate) cu_seqlens: Vec<u32>,
+}
+
+/// Validates `examples`, packs them end-to-end, pads trailing tokens up to `bucket_token_len`,
+/// and builds the padded `cu_seqlens` table (`len = bucket_s + 1`).
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn prepare_bucketed_packed_inputs(
+    examples: &[&CausalExample],
+    active_row_weights: &[f32],
+    use_bucketing: bool,
+) -> Result<BucketedPackedInputs> {
+    let mut active_s = 0_usize;
+    let mut max_seq_len = 0_usize;
+    let mut segs = Vec::with_capacity(examples.len());
+    for &ex in examples {
+        validate_causal_example(ex)?;
+        let len = ex.seq_len();
+        segs.push(PackedSeq {
+            offset: active_s,
+            len,
+        });
+        active_s += len;
+        max_seq_len = max_seq_len.max(len);
+    }
+    if active_row_weights.len() != active_s {
+        return Err(LmTrainError::InvalidInput(format!(
+            "row_weights len ({}) != packed active_s ({active_s})",
+            active_row_weights.len()
+        )));
+    }
+    let bucket_s = if use_bucketing {
+        bucket_token_len(active_s)
+    } else {
+        active_s
+    };
+    let mut ids_i32 = Vec::with_capacity(bucket_s);
+    let mut pos_ids = Vec::with_capacity(bucket_s);
+    let mut targets = Vec::with_capacity(bucket_s);
+    let mut row_weights = Vec::with_capacity(bucket_s);
+    for &ex in examples {
+        ids_i32.extend(ex.input_ids.iter().map(|&id| id as i32));
+        pos_ids.extend(0..ex.seq_len() as u32);
+        targets.extend_from_slice(&ex.targets);
+    }
+    row_weights.extend_from_slice(active_row_weights);
+
+    // Trailing bucket padding tokens form an isolated dummy segment with ignored targets & 0 wt.
+    let pad = bucket_s.saturating_sub(active_s);
+    if pad > 0 {
+        ids_i32.resize(bucket_s, 0);
+        pos_ids.resize(bucket_s, 0);
+        targets.resize(bucket_s, CCE_IGNORE_INDEX);
+        row_weights.resize(bucket_s, 0.0);
+    }
+    let cu_seqlens = build_padded_cu_seqlens(&segs, bucket_s);
+    Ok(BucketedPackedInputs {
+        segs,
+        active_s,
+        bucket_s,
+        max_seq_len: max_seq_len.max(1),
+        ids_i32,
+        pos_ids,
+        targets,
+        row_weights,
+        cu_seqlens,
+    })
+}
+
+/// Copies packed `(input_ids, pos_ids, targets, row_weights, cu_seqlens)` in-place into
+/// pre-allocated device buffers with zero `cuMemAlloc` / `cuMemFree` churn so whole-step CUDA
+/// Graph pointers stay constant across steps.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_packed_inputs_dev<B: Backend>(
     dev: &B,
@@ -285,10 +410,12 @@ pub(crate) fn write_packed_inputs_dev<B: Backend>(
     pos_dev: &mut B::Buffer,
     tgt_dev: &mut B::Buffer,
     wt_dev: &mut B::Buffer,
+    cu_seqlens_dev: Option<&mut B::Buffer>,
     ids_i32: &[i32],
     pos_ids: &[u32],
     targets: &[u32],
     row_weights: &[f32],
+    cu_seqlens: Option<&[u32]>,
 ) -> Result<()> {
     let n = ids_i32.len();
     if pos_ids.len() != n || targets.len() != n || row_weights.len() != n {
@@ -303,6 +430,9 @@ pub(crate) fn write_packed_inputs_dev<B: Backend>(
     dev.write_device_slice(pos_dev, pos_ids)?;
     dev.write_device_slice(tgt_dev, targets)?;
     dev.write_device_slice(wt_dev, row_weights)?;
+    if let (Some(buf), Some(cu)) = (cu_seqlens_dev, cu_seqlens) {
+        dev.write_device_slice(buf, cu)?;
+    }
     Ok(())
 }
 
@@ -336,4 +466,58 @@ pub(crate) fn collect_step_stats(
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fixed_bucket_step_graph_key_hits_across_varying_seg_lens() {
+        assert_eq!(bucket_token_len(0), 0);
+        assert_eq!(bucket_token_len(53), 64);
+        assert_eq!(bucket_token_len(64), 64);
+        assert_eq!(bucket_token_len(65), 128);
+        assert_eq!(bucket_token_len(513), 768);
+
+        // Two packed batches with totally different seg_lens ([11, 23, 19] vs [5, 48]),
+        // both totaling 53 tokens -> bucket 64 -> identical StepGraphKey!
+        let make_ex = |len: usize| CausalExample {
+            input_ids: (1..=len as u32).collect(),
+            targets: (1..=len as u32).collect(),
+        };
+        let a1 = make_ex(11);
+        let a2 = make_ex(23);
+        let a3 = make_ex(19);
+        let b1 = make_ex(5);
+        let b2 = make_ex(48);
+
+        let p1 = prepare_bucketed_packed_inputs(&[&a1, &a2, &a3], &[1.0; 53], true).expect("p1");
+        let p2 = prepare_bucketed_packed_inputs(&[&b1, &b2], &[1.0; 53], true).expect("p2");
+
+        assert_eq!(p1.bucket_s, 64);
+        assert_eq!(p2.bucket_s, 64);
+        assert_eq!(p1.cu_seqlens.len(), 65);
+        assert_eq!(p2.cu_seqlens.len(), 65);
+        assert_eq!(&p1.cu_seqlens[..5], &[0, 11, 34, 53, 64]);
+        assert_eq!(&p2.cu_seqlens[..4], &[0, 5, 53, 64]);
+        // Trailing padded targets must be CCE_IGNORE_INDEX with 0.0 weight.
+        assert!(p1.targets[53..].iter().all(|&t| t == CCE_IGNORE_INDEX));
+        assert!(p1.row_weights[53..].iter().all(|&w| w == 0.0));
+
+        let k1 = StepGraphKey {
+            bucket_tokens: p1.bucket_s,
+            mode: 0,
+            log_z_bits: 0,
+        };
+        let k2 = StepGraphKey {
+            bucket_tokens: p2.bucket_s,
+            mode: 0,
+            log_z_bits: 0,
+        };
+        assert_eq!(
+            k1, k2,
+            "StepGraphKey must match across different seg_lens in the same bucket"
+        );
+    }
 }

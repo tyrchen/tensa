@@ -2274,6 +2274,7 @@ fn e2e_29_sft_job_runner_metrics_watchdog_and_model_card() {
         batch_size: 2,
         micro_batch: 2,
         pack_tokens: 0,
+        checkpointing: tensa_lm_train::CheckpointingMode::Auto,
         val_ratio: 0.2,
         early_stop_patience: 0,
         compare_samples: 1,

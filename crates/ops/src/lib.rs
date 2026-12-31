@@ -186,7 +186,8 @@ pub use train::{
     ADAMW_Q8_BLOCK_SIZE, AdamWStepParams, BiasBwdParams, CCE_IGNORE_INDEX, CceParams, CceScratch,
     CceTileParams, CopyRowsParams, EmbedBwdParams, GatedSplitBwdParams, GemmTrainParams,
     QuantTrainParams, ReadoutCeBwdParams, ReadoutLossMode, RmsNormBwdParams, RopeBwdParams,
-    SdpaBwdParams, SdpaFwdParams, SdpaMaskMode, SharedTrainOps,
+    SampleTopKTopPParams, SdpaBwdParams, SdpaFwdParams, SdpaMaskMode, SdpaVarlenParams,
+    SharedTrainOps,
 };
 pub use vision::{ChannelModMode, Conv2dSpec, SharedVisionOps, VisionActivation, VisionBackend};
 pub use vision_bf16_train::{SharedVisionBf16TrainOps, VisionBf16TrainBackend};

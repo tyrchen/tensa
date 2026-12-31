@@ -5,9 +5,142 @@
 //! model parameter count, local VRAM budget, deployment target, and teacher availability.
 #![forbid(unsafe_code)]
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
-use crate::data::DetectedDatasetKind;
+use crate::{
+    data::DetectedDatasetKind,
+    error::{LmTrainError, Result},
+};
+
+/// Computes the exact parameter count of a HuggingFace Transformer model directly from a parsed
+/// `config.json` JSON object (supporting dense, GQA, tied/untied embeddings, attention bias,
+/// QK-norm, Gemma 2/3 nested `text_config`, and MoE routed + shared experts).
+///
+/// Returns `None` if mandatory core fields (`hidden_size`, `num_hidden_layers`, `vocab_size`,
+/// `num_attention_heads`) are missing or zero.
+#[must_use]
+pub fn count_model_params_from_value(val: &serde_json::Value) -> Option<u64> {
+    let cfg = val.get("text_config").unwrap_or(val);
+    let get_u64 = |keys: &[&str]| -> Option<u64> {
+        for &k in keys {
+            if let Some(v) = cfg.get(k).and_then(serde_json::Value::as_u64) {
+                return Some(v);
+            }
+            if let Some(v) = val.get(k).and_then(serde_json::Value::as_u64) {
+                return Some(v);
+            }
+        }
+        None
+    };
+    let get_bool = |keys: &[&str]| -> Option<bool> {
+        for &k in keys {
+            if let Some(v) = cfg.get(k).and_then(serde_json::Value::as_bool) {
+                return Some(v);
+            }
+            if let Some(v) = val.get(k).and_then(serde_json::Value::as_bool) {
+                return Some(v);
+            }
+        }
+        None
+    };
+
+    let d = get_u64(&["hidden_size", "n_embd", "d_model"])?;
+    let n_layers = get_u64(&["num_hidden_layers", "n_layer"])?;
+    let vocab = get_u64(&["vocab_size"])?;
+    let n_heads = get_u64(&["num_attention_heads", "n_head"])?;
+    if d == 0 || n_layers == 0 || vocab == 0 || n_heads == 0 {
+        return None;
+    }
+
+    let kv_heads = get_u64(&["num_key_value_heads"]).unwrap_or(n_heads).max(1);
+    let head_dim = get_u64(&["head_dim"]).unwrap_or_else(|| (d / n_heads).max(1));
+    let inter = get_u64(&["intermediate_size", "n_inner"]).unwrap_or_else(|| d.saturating_mul(4));
+    let tied = get_bool(&["tie_word_embeddings"]).unwrap_or(false);
+    let attn_bias = get_bool(&["attention_bias"]).unwrap_or(false);
+
+    let q_dim = n_heads.saturating_mul(head_dim);
+    let kv_dim = kv_heads.saturating_mul(head_dim);
+
+    let embed_params = vocab.saturating_mul(d);
+    let lm_head_params = if tied { 0 } else { vocab.saturating_mul(d) };
+    let final_norm = d;
+
+    // Attention per layer: q_proj + k_proj + v_proj + o_proj + optional QKV biases + 2 RMSNorms.
+    let mut attn_per_layer = q_dim
+        .saturating_mul(d)
+        .saturating_add(kv_dim.saturating_mul(d).saturating_mul(2))
+        .saturating_add(d.saturating_mul(q_dim))
+        .saturating_add(d.saturating_mul(2));
+    if attn_bias {
+        attn_per_layer = attn_per_layer
+            .saturating_add(q_dim)
+            .saturating_add(kv_dim.saturating_mul(2));
+    }
+
+    // FFN per layer: dense gated MLP (gate + up + down) or MoE routed + optional shared experts.
+    let num_experts =
+        get_u64(&["num_local_experts", "num_experts", "n_routed_experts"]).unwrap_or(0);
+    let moe_inter = get_u64(&["moe_intermediate_size"]).unwrap_or(inter);
+    let shared_experts = get_u64(&["n_shared_experts"]).unwrap_or(0);
+    let shared_inter = get_u64(&["shared_expert_intermediate_size"])
+        .unwrap_or_else(|| moe_inter.saturating_mul(shared_experts));
+    let sparse_step = get_u64(&["decoder_sparse_step"]).unwrap_or(1).max(1);
+    let first_k_dense = get_u64(&["first_k_dense_replace"]).unwrap_or(0);
+
+    let dense_ffn = d.saturating_mul(inter).saturating_mul(3);
+    let moe_ffn = if num_experts > 1 {
+        let router = num_experts.saturating_mul(d);
+        let routed = num_experts
+            .saturating_mul(d)
+            .saturating_mul(moe_inter)
+            .saturating_mul(3);
+        let shared = d.saturating_mul(shared_inter).saturating_mul(3);
+        router.saturating_add(routed).saturating_add(shared)
+    } else {
+        dense_ffn
+    };
+
+    let mut total = embed_params
+        .saturating_add(lm_head_params)
+        .saturating_add(final_norm);
+    for l in 0..n_layers {
+        let is_moe = num_experts > 1 && l >= first_k_dense && (l + 1).is_multiple_of(sparse_step);
+        let ffn = if is_moe { moe_ffn } else { dense_ffn };
+        total = total.saturating_add(attn_per_layer).saturating_add(ffn);
+    }
+    Some(total)
+}
+
+/// Reads `<config_path>` (a HuggingFace `config.json`) and computes the exact model parameter
+/// count.
+///
+/// # Errors
+/// Returns [`LmTrainError::Config`] if the file cannot be read, parsed, or lacks core architecture
+/// dimensions.
+#[allow(clippy::disallowed_methods)]
+pub fn count_model_params_from_config_json(config_path: &Path) -> Result<u64> {
+    let raw = std::fs::read_to_string(config_path).map_err(|e| {
+        LmTrainError::Config(format!(
+            "failed to read model config `{}`: {e}",
+            config_path.display()
+        ))
+    })?;
+    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+        LmTrainError::Config(format!(
+            "failed to parse model config `{}`: {e}",
+            config_path.display()
+        ))
+    })?;
+    count_model_params_from_value(&val).ok_or_else(|| {
+        LmTrainError::Config(format!(
+            "model config `{}` missing required dimensions (hidden_size, num_hidden_layers, \
+             vocab_size, num_attention_heads)",
+            config_path.display()
+        ))
+    })
+}
 
 /// Intended deployment target for the trained model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,9 +295,9 @@ impl SmartTrainAdvisor {
         let act_overhead = (max_seq_len as u64)
             .saturating_mul(256 * 1024)
             .saturating_add(GIB / 2);
-        // Full-FT + 8-bit AdamW: BF16 weights (2B) + FP32 master (4B) + Q8 states (2B) + grads (2B)
-        // ~ 10B/param.
-        let full_vram_q8 = params.saturating_mul(10).saturating_add(act_overhead);
+        // Full-FT + 8-bit AdamW: BF16 weights (2 B) + FP32 master (4 B) + FP32 grads (4 B) + Q8
+        // AdamW states (2 B) = 12 B/param.
+        let full_vram_q8 = params.saturating_mul(12).saturating_add(act_overhead);
         let qlora_q4_vram = q4_weights
             .saturating_add(params / 16)
             .saturating_add(act_overhead);

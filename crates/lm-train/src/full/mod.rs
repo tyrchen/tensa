@@ -39,6 +39,7 @@ use tensa_ops::{
 };
 
 use crate::{
+    checkpointing::CheckpointingMode,
     error::{LmTrainError, Result},
     lora::{AdamState, OptimStepStats, RopeCache, read_f32_host},
     model::{CausalLmModel, LinearWeight},
@@ -356,7 +357,14 @@ impl<B: Backend> CausalFullTrainer<B> {
         let num_tensors = 2 + cfg.num_hidden_layers * 16;
         let max_norm_blocks = num_tensors * 64;
         let rope = RopeCache::build(dev, cfg, 512)?;
-        let scratch = FullTrainScratch::allocate(dev, cfg, 128, max_norm_blocks)?;
+        let scratch = FullTrainScratch::allocate(
+            dev,
+            cfg,
+            128,
+            max_norm_blocks,
+            config.checkpointing,
+            config.remat_budget_bytes,
+        )?;
         let cce_scratch = if config.cce_chunk_s == CceScratch::<B>::DEFAULT_CHUNK_S
             && config.cce_chunk_v == CceScratch::<B>::DEFAULT_CHUNK_V
         {
@@ -394,6 +402,12 @@ impl<B: Backend> CausalFullTrainer<B> {
             .as_ref()
             .map(StepGraphCache::stats)
             .unwrap_or_default()
+    }
+
+    /// Effective activation checkpointing mode active in the scratch workspace.
+    #[must_use]
+    pub const fn resolved_checkpointing(&self) -> CheckpointingMode {
+        self.scratch.resolved_checkpointing
     }
 
     pub(in crate::full) fn invalidate_step_graphs(&mut self) {
@@ -590,12 +604,13 @@ impl<B: Backend> CausalFullTrainer<B> {
         total
     }
 
-    /// Total device memory occupied by FP32 master weights, gradients, and optimizer states.
+    /// Total device memory occupied by FP32 master weights, gradients, optimizer states, and
+    /// saved activation caches.
     #[must_use]
     pub fn trainer_memory_bytes(&self) -> usize {
         let mut total = 0_usize;
         self.visit_params(|p, _| total += p.memory_bytes());
-        total + self.cce_scratch.memory_bytes()
+        total + self.cce_scratch.memory_bytes() + self.scratch.layer_cache_memory_bytes()
     }
 
     /// Zeros all accumulated FP32 parameter gradients.

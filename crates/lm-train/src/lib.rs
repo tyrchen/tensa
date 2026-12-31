@@ -24,6 +24,7 @@ pub mod backbone_dispatch;
 pub mod backbone_registry;
 pub mod batch_jsonl;
 pub mod checkpoint;
+pub mod checkpointing;
 pub mod composable;
 pub mod compute;
 pub mod config;
@@ -114,6 +115,10 @@ pub use checkpoint::{
     AsyncCheckpointStats, AsyncCheckpointWriter, TrainingResumeMeta, run_with_oom_backoff,
     write_atomic_dir, write_atomic_dir_with,
 };
+pub use checkpointing::{
+    CheckpointingMode, estimate_layer_full_activation_bytes,
+    estimate_layer_selective_activation_bytes,
+};
 pub use composable::{
     AnchorSelfKlLoss, ChunkedTopkKdLoss, CompositeLoss, KtoLoss, LogZAnchorLoss, LossContext,
     LossOutput, LossTerm, OfflineTopkCacheTeacher, OfflineTopkRecord, OnlineChunkedTeacher,
@@ -140,7 +145,8 @@ pub use data::{
 };
 pub use decision::{
     ComputeAdvice, DeploymentTarget, RecommendedMethod, SmartTrainAdvisor,
-    SmartTrainRecommendation, SmartTrainRequest,
+    SmartTrainRecommendation, SmartTrainRequest, count_model_params_from_config_json,
+    count_model_params_from_value,
 };
 pub use diagnostics::{
     DatasetHealthReport, HealthDiagnostic, HealthSeverity, StabilityAction, StabilityGuard,

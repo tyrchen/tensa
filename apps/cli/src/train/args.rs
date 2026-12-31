@@ -405,6 +405,9 @@ pub struct TrainSftArgs {
     /// uses Best-Fit Decreasing bin packing to bound peak activation VRAM for long sequences.
     #[arg(long, default_value_t = 0)]
     pub pack_tokens: usize,
+    /// Activation checkpointing mode (`auto`, `off`, `selective`, `full`, or `every:<K>`).
+    #[arg(long, default_value = "auto")]
+    pub checkpointing: String,
     /// Maximum sequence length in tokens.
     #[arg(long, default_value_t = 512)]
     pub max_seq_len: usize,
@@ -775,6 +778,9 @@ pub struct TrainFullArgs {
     /// Supervised training dataset (`.jsonl`, `.parquet`, `.tok.safetensors`, or `hf:...`).
     #[arg(long)]
     pub data: PathBuf,
+    /// Optional held-out evaluation dataset (`.jsonl`, `.parquet`, or `hf:...`).
+    #[arg(long)]
+    pub eval_data: Option<PathBuf>,
     /// Output directory for exported sharded Safetensors (or quantized MLX Safetensors).
     #[arg(long, short)]
     pub out: PathBuf,
@@ -799,6 +805,23 @@ pub struct TrainFullArgs {
     /// Effective optimizer batch size (examples per optimizer step).
     #[arg(long, default_value_t = 4)]
     pub batch: usize,
+    /// Packed varlen GPU micro-batch size per forward/backward command batch (`0` = same as
+    /// `--batch`; automatically backs off on GPU OOM).
+    #[arg(long, default_value_t = 0)]
+    pub micro_batch: usize,
+    /// Optional token budget per packed varlen micro-batch (`0` disables dynamic token packing).
+    #[arg(long, default_value_t = 0)]
+    pub pack_tokens: usize,
+    /// Activation checkpointing mode (`auto`, `off`, `selective`, `full`, or `every:<K>`).
+    #[arg(long, default_value = "auto")]
+    pub checkpointing: String,
+    /// Stop early and restore the best validation snapshot after this many non-improving eval
+    /// checkpoints when `--eval-data` is provided (`0` disables early stopping).
+    #[arg(long, default_value_t = 0)]
+    pub early_stop_patience: usize,
+    /// Run held-out validation every `N` optimizer steps (`0` = end-of-epoch only).
+    #[arg(long, default_value_t = 0)]
+    pub eval_every_steps: usize,
     /// Maximum sequence length in tokens.
     #[arg(long, default_value_t = 1024)]
     pub max_seq_len: usize,
@@ -1091,6 +1114,17 @@ pub struct TrainAutoArgs {
     /// Optional override for maximum sequence length.
     #[arg(long)]
     pub max_seq_len: Option<usize>,
+    /// GPU micro-batch size (`auto` runs a 2-step preflight probe with OOM backoff, or supply a
+    /// positive integer).
+    #[arg(long, default_value = "auto")]
+    pub micro_batch: String,
+    /// Token budget per packed varlen micro-batch (`auto` derives from probed micro-batch & seq
+    /// length, `0` disables packing, or supply a token count).
+    #[arg(long, default_value = "auto")]
+    pub pack_tokens: String,
+    /// Activation checkpointing mode (`auto`, `off`, `selective`, `full`, or `every:<K>`).
+    #[arg(long, default_value = "auto")]
+    pub checkpointing: String,
     /// LoRA adapted modules (`all`, `attn`, `mlp`, or comma-separated names).
     #[arg(long, default_value = "all")]
     pub targets: String,

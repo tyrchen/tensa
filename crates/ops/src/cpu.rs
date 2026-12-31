@@ -1563,6 +1563,353 @@ pub fn build_cpu_train_library() -> CpuLibrary {
         Ok(())
     });
 
+    // 7b. Varlen `cu_seqlens` causal SDPA forward & backward
+    let find_bounds_cpu = |cu: &[u32], tok: usize, hi_bound: usize| -> (usize, usize) {
+        let mut lo = 0_usize;
+        let mut hi = hi_bound;
+        while lo + 1 < hi {
+            let mid = (lo + hi) >> 1;
+            if (cu[mid] as usize) <= tok {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        (cu[lo] as usize, cu[lo + 1] as usize)
+    };
+
+    b.register("sdpa_fwd_causal_varlen_bf16", move |args| {
+        let p: crate::SdpaVarlenParams = args.bytes_as(6)?;
+        let total = p.total_tokens as usize;
+        let (n_heads, kv_heads, hd) =
+            (p.n_heads as usize, p.kv_heads as usize, p.head_dim as usize);
+        let gqa = n_heads / kv_heads;
+        let hi_bound = if p.num_seqs > 0 {
+            p.num_seqs as usize
+        } else {
+            total
+        };
+        let q = args.buffer_slice::<bf16>(0, total * n_heads * hd)?;
+        let k = args.buffer_slice::<bf16>(1, total * kv_heads * hd)?;
+        let v = args.buffer_slice::<bf16>(2, total * kv_heads * hd)?;
+        let cu = args.buffer_slice::<u32>(3, hi_bound + 1)?;
+        let out = args.buffer_mut_slice::<bf16>(4, total * n_heads * hd)?;
+        let lse = args.buffer_mut_slice::<f32>(5, total * n_heads)?;
+
+        let mut k_f32 = vec![0.0_f32; total * kv_heads * hd];
+        let mut v_f32 = vec![0.0_f32; total * kv_heads * hd];
+        bf16_to_f32_slice(k, &mut k_f32);
+        bf16_to_f32_slice(v, &mut v_f32);
+
+        out.par_chunks_mut(hd)
+            .zip(lse.par_iter_mut())
+            .enumerate()
+            .for_each(|(idx, (o_head, lse_slot))| {
+                let qi = idx / n_heads;
+                let h = idx % n_heads;
+                let kvh = h / gqa;
+                let (k_start, _seg_end) = find_bounds_cpu(cu, qi, hi_bound);
+                let k_end = qi + 1;
+                let mut q_vec = vec![0.0_f32; hd];
+                bf16_to_f32_slice(&q[idx * hd..(idx + 1) * hd], &mut q_vec);
+                let mut acc = vec![0.0_f32; hd];
+                let mut m_val = f32::NEG_INFINITY;
+                let mut l_val = 0.0_f32;
+                for kj in k_start..k_end {
+                    let kv_off = (kj * kv_heads + kvh) * hd;
+                    let score = dot_f32(&q_vec, &k_f32[kv_off..kv_off + hd]) * p.scale;
+                    let m_new = m_val.max(score);
+                    let alpha = if l_val > 0.0 {
+                        (m_val - m_new).exp()
+                    } else {
+                        0.0
+                    };
+                    let w = (score - m_new).exp();
+                    l_val = l_val * alpha + w;
+                    m_val = m_new;
+                    if alpha != 1.0 {
+                        for a in &mut acc {
+                            *a *= alpha;
+                        }
+                    }
+                    axpy_f32(w, &v_f32[kv_off..kv_off + hd], &mut acc);
+                }
+                let inv_l = if l_val > 0.0 { 1.0 / l_val } else { 0.0 };
+                for d in 0..hd {
+                    o_head[d] = bf16::from_f32(acc[d] * inv_l);
+                }
+                *lse_slot = if l_val > 0.0 {
+                    m_val + l_val.max(1e-30).ln()
+                } else {
+                    0.0
+                };
+            });
+        Ok(())
+    });
+
+    b.register("sdpa_bwd_dq_varlen_bf16", move |args| {
+        let p: crate::SdpaVarlenParams = args.bytes_as(9)?;
+        let total = p.total_tokens as usize;
+        let (n_heads, kv_heads, hd) =
+            (p.n_heads as usize, p.kv_heads as usize, p.head_dim as usize);
+        let gqa = n_heads / kv_heads;
+        let hi_bound = if p.num_seqs > 0 {
+            p.num_seqs as usize
+        } else {
+            total
+        };
+        let q = args.buffer_slice::<bf16>(0, total * n_heads * hd)?;
+        let k = args.buffer_slice::<bf16>(1, total * kv_heads * hd)?;
+        let v = args.buffer_slice::<bf16>(2, total * kv_heads * hd)?;
+        let o = args.buffer_slice::<bf16>(3, total * n_heads * hd)?;
+        let do_in = args.buffer_slice::<bf16>(4, total * n_heads * hd)?;
+        let cu = args.buffer_slice::<u32>(5, hi_bound + 1)?;
+        let dq = args.buffer_mut_slice::<bf16>(6, total * n_heads * hd)?;
+        let lse_out = args.buffer_mut_slice::<f32>(7, total * n_heads)?;
+        let delta_out = args.buffer_mut_slice::<f32>(8, total * n_heads)?;
+
+        let mut k_f32 = vec![0.0_f32; total * kv_heads * hd];
+        let mut v_f32 = vec![0.0_f32; total * kv_heads * hd];
+        bf16_to_f32_slice(k, &mut k_f32);
+        bf16_to_f32_slice(v, &mut v_f32);
+
+        dq.par_chunks_mut(hd)
+            .zip(lse_out.par_iter_mut())
+            .zip(delta_out.par_iter_mut())
+            .enumerate()
+            .for_each(|(idx, ((dq_head, lse_slot), delta_slot))| {
+                let qi = idx / n_heads;
+                let h = idx % n_heads;
+                let kvh = h / gqa;
+                let (k_start, _seg_end) = find_bounds_cpu(cu, qi, hi_bound);
+                let k_end = qi + 1;
+                let base = idx * hd;
+                let mut q_vec = vec![0.0_f32; hd];
+                let mut o_vec = vec![0.0_f32; hd];
+                let mut do_vec = vec![0.0_f32; hd];
+                bf16_to_f32_slice(&q[base..base + hd], &mut q_vec);
+                bf16_to_f32_slice(&o[base..base + hd], &mut o_vec);
+                bf16_to_f32_slice(&do_in[base..base + hd], &mut do_vec);
+
+                let delta = dot_f32(&do_vec, &o_vec);
+                let mut scores = Vec::with_capacity(k_end.saturating_sub(k_start));
+                let mut m_max = f32::NEG_INFINITY;
+                for kj in k_start..k_end {
+                    let kv_off = (kj * kv_heads + kvh) * hd;
+                    let s = dot_f32(&q_vec, &k_f32[kv_off..kv_off + hd]) * p.scale;
+                    if s > m_max {
+                        m_max = s;
+                    }
+                    scores.push(s);
+                }
+                let l_sum: f32 = scores.iter().map(|&s| (s - m_max).exp()).sum();
+                let lse = if k_end > k_start {
+                    m_max + l_sum.max(1e-30).ln()
+                } else {
+                    0.0
+                };
+                *lse_slot = lse;
+                *delta_slot = delta;
+
+                let mut dq_acc = vec![0.0_f32; hd];
+                for (off, kj) in (k_start..k_end).enumerate() {
+                    let kv_off = (kj * kv_heads + kvh) * hd;
+                    let prob = (scores[off] - lse).exp();
+                    let dp = dot_f32(&do_vec, &v_f32[kv_off..kv_off + hd]);
+                    let ds = prob * (dp - delta) * p.scale;
+                    axpy_f32(ds, &k_f32[kv_off..kv_off + hd], &mut dq_acc);
+                }
+                for d in 0..hd {
+                    dq_head[d] = bf16::from_f32(dq_acc[d]);
+                }
+            });
+        Ok(())
+    });
+
+    b.register("sdpa_bwd_dkv_varlen_bf16", move |args| {
+        let p: crate::SdpaVarlenParams = args.bytes_as(9)?;
+        let total = p.total_tokens as usize;
+        let (n_heads, kv_heads, hd) =
+            (p.n_heads as usize, p.kv_heads as usize, p.head_dim as usize);
+        let gqa = n_heads / kv_heads;
+        let hi_bound = if p.num_seqs > 0 {
+            p.num_seqs as usize
+        } else {
+            total
+        };
+        let q = args.buffer_slice::<bf16>(0, total * n_heads * hd)?;
+        let k = args.buffer_slice::<bf16>(1, total * kv_heads * hd)?;
+        let v = args.buffer_slice::<bf16>(2, total * kv_heads * hd)?;
+        let do_in = args.buffer_slice::<bf16>(3, total * n_heads * hd)?;
+        let lse_in = args.buffer_slice::<f32>(4, total * n_heads)?;
+        let delta_in = args.buffer_slice::<f32>(5, total * n_heads)?;
+        let cu = args.buffer_slice::<u32>(6, hi_bound + 1)?;
+        let dk = args.buffer_mut_slice::<f32>(7, total * kv_heads * hd)?;
+        let dv = args.buffer_mut_slice::<f32>(8, total * kv_heads * hd)?;
+
+        let mut q_f32 = vec![0.0_f32; total * n_heads * hd];
+        let mut do_f32 = vec![0.0_f32; total * n_heads * hd];
+        bf16_to_f32_slice(q, &mut q_f32);
+        bf16_to_f32_slice(do_in, &mut do_f32);
+
+        dk.par_chunks_mut(hd)
+            .zip(dv.par_chunks_mut(hd))
+            .enumerate()
+            .for_each(|(idx, (dk_head, dv_head))| {
+                let kj = idx / kv_heads;
+                let kvh = idx % kv_heads;
+                let (_seg_start, q_end) = find_bounds_cpu(cu, kj, hi_bound);
+                let q_start = kj;
+                let mut k_vec = vec![0.0_f32; hd];
+                let mut v_vec = vec![0.0_f32; hd];
+                bf16_to_f32_slice(&k[idx * hd..(idx + 1) * hd], &mut k_vec);
+                bf16_to_f32_slice(&v[idx * hd..(idx + 1) * hd], &mut v_vec);
+                let mut dk_acc = vec![0.0_f32; hd];
+                let mut dv_acc = vec![0.0_f32; hd];
+                for g in 0..gqa {
+                    let h = kvh * gqa + g;
+                    for qi in q_start..q_end {
+                        let q_off = (qi * n_heads + h) * hd;
+                        let stat_idx = qi * n_heads + h;
+                        let score = dot_f32(&q_f32[q_off..q_off + hd], &k_vec) * p.scale;
+                        let prob = (score - lse_in[stat_idx]).exp();
+                        let dp = dot_f32(&do_f32[q_off..q_off + hd], &v_vec);
+                        let ds = prob * (dp - delta_in[stat_idx]) * p.scale;
+                        axpy_f32(ds, &q_f32[q_off..q_off + hd], &mut dk_acc);
+                        axpy_f32(prob, &do_f32[q_off..q_off + hd], &mut dv_acc);
+                    }
+                }
+                if p.accumulate_kv != 0 {
+                    for d in 0..hd {
+                        dk_head[d] += dk_acc[d];
+                        dv_head[d] += dv_acc[d];
+                    }
+                } else {
+                    dk_head.copy_from_slice(&dk_acc);
+                    dv_head.copy_from_slice(&dv_acc);
+                }
+            });
+        Ok(())
+    });
+
+    // 7c. Batched Top-K / Top-P categorical sampler
+    b.register("sample_top_k_top_p_bf16", |args| {
+        let p: crate::SampleTopKTopPParams = args.bytes_as(5)?;
+        let (batch, vocab) = (p.batch as usize, p.vocab as usize);
+        let logits = args.buffer_slice::<bf16>(0, batch * vocab)?;
+        let u_vals = args.buffer_slice::<f32>(1, batch)?;
+        let out_toks = args.buffer_mut_slice::<u32>(2, batch)?;
+        let out_lps = args.buffer_mut_slice::<f32>(3, batch)?;
+        let out_ents = args.buffer_mut_slice::<f32>(4, batch)?;
+
+        let is_greedy = p.temperature == 0.0;
+        let inv_t = if is_greedy {
+            1.0_f64
+        } else {
+            1.0_f64 / f64::from(p.temperature)
+        };
+        let top_k = p.top_k as usize;
+        let use_topk = top_k > 0 && top_k < vocab;
+        let use_topp = p.top_p > 0.0 && p.top_p < 1.0;
+
+        for bi in 0..batch {
+            let row = &logits[bi * vocab..(bi + 1) * vocab];
+            let mut max_s = f64::NEG_INFINITY;
+            let mut argmax = 0_usize;
+            for (v, &z) in row.iter().enumerate() {
+                let s = f64::from(bf16_f32(z)) * inv_t;
+                if s > max_s {
+                    max_s = s;
+                    argmax = v;
+                }
+            }
+            let mut sum_exp = 0.0_f64;
+            let mut sum_ps = 0.0_f64;
+            for &z in row {
+                let d = f64::from(bf16_f32(z)) * inv_t - max_s;
+                let e = d.exp();
+                sum_exp += e;
+                sum_ps += e * d;
+            }
+            let safe_sum = sum_exp.max(1e-300);
+            let log_z = safe_sum.ln();
+            let full_ent = (log_z - sum_ps / safe_sum).max(0.0);
+
+            if is_greedy {
+                out_toks[bi] = argmax as u32;
+                out_lps[bi] = (-log_z) as f32;
+                out_ents[bi] = full_ent as f32;
+                continue;
+            }
+
+            let u = f64::from(u_vals[bi].clamp(0.0, 0.999_999_9));
+            if !use_topk && !use_topp {
+                let target = u * safe_sum;
+                let mut acc = 0.0_f64;
+                let mut chosen = vocab - 1;
+                for (v, &z) in row.iter().enumerate() {
+                    let e = (f64::from(bf16_f32(z)) * inv_t - max_s).exp();
+                    acc += e;
+                    if acc > target {
+                        chosen = v;
+                        break;
+                    }
+                }
+                let sc = f64::from(bf16_f32(row[chosen])) * inv_t;
+                out_toks[bi] = chosen as u32;
+                out_lps[bi] = ((sc - max_s) - log_z) as f32;
+                out_ents[bi] = full_ent as f32;
+                continue;
+            }
+
+            let mut cands: Vec<(usize, f64, f64)> = row
+                .iter()
+                .enumerate()
+                .map(|(v, &z)| {
+                    let d = f64::from(bf16_f32(z)) * inv_t - max_s;
+                    (v, d, d.exp())
+                })
+                .collect();
+            cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            if use_topk {
+                cands.truncate(top_k);
+            }
+            if use_topp {
+                let mass_target = f64::from(p.top_p) * safe_sum;
+                let mut cum = 0.0_f64;
+                let mut keep = 0_usize;
+                for &(_, _, w) in &cands {
+                    cum += w;
+                    keep += 1;
+                    if cum >= mass_target {
+                        break;
+                    }
+                }
+                cands.truncate(keep.max(1));
+            }
+            // Match deterministic index-order CDF sampling on kept set.
+            cands.sort_unstable_by_key(|c| c.0);
+            let renorm: f64 = cands.iter().map(|c| c.2).sum::<f64>().max(1e-300);
+            let renorm_ps: f64 = cands.iter().map(|c| c.2 * c.1).sum();
+            let log_renorm = renorm.ln();
+            let warped_ent = (log_renorm - renorm_ps / renorm).max(0.0);
+            let target = u * renorm;
+            let mut acc = 0.0_f64;
+            let mut chosen = cands[0];
+            for &c in &cands {
+                chosen = c;
+                acc += c.2;
+                if acc > target {
+                    break;
+                }
+            }
+            out_toks[bi] = chosen.0 as u32;
+            out_lps[bi] = (chosen.1 - log_renorm) as f32;
+            out_ents[bi] = warped_ent as f32;
+        }
+        Ok(())
+    });
+
     crate::cpu_qat::register_qat_kernels(&mut b);
     crate::cpu_seq_loss::register_seq_loss_kernels(&mut b);
     crate::cpu_seq_block::register_seq_block_kernels(&mut b);

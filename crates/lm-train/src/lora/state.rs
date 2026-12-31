@@ -11,9 +11,10 @@ use tensa_core::{
 use tensa_ops::ADAMW_Q8_BLOCK_SIZE;
 
 use crate::{
+    checkpointing::{CheckpointingMode, LayerSavedActivations},
     config::CausalLmConfig,
     data::CausalExample,
-    decoder::{LayerLoraAdd, LoraProjRef},
+    decoder::{DecoderLayerBuffers, LayerLoraAdd, LoraProjRef},
     error::{LmTrainError, Result},
 };
 
@@ -178,6 +179,10 @@ pub struct CausalLoraConfig {
     /// `5.0` improves small-dataset SFT generalization with zero extra VRAM).
     #[serde(default)]
     pub neftune_noise_alpha: f32,
+    /// VRAM-adaptive activation checkpointing policy (`Auto`, `Off`, `Selective`, `EveryK(k)`,
+    /// `Full`).
+    #[serde(default)]
+    pub checkpointing: CheckpointingMode,
 }
 
 impl Default for CausalLoraConfig {
@@ -198,6 +203,7 @@ impl Default for CausalLoraConfig {
             cce_chunk_s: 128,
             cce_chunk_v: 4096,
             neftune_noise_alpha: 0.0,
+            checkpointing: CheckpointingMode::Auto,
         }
     }
 }
@@ -595,9 +601,6 @@ pub(crate) struct TrainScratch<B: Backend> {
     pub(super) d_mlp_norm: B::Buffer,
     pub(super) d_attn_out: B::Buffer,
     pub(super) d_qr: B::Buffer,
-    /// Opaque FP32 scratch (`[q_len, n_heads, head_dim]` elements) for single-pass 5-GEMM FA2
-    /// backward (`sdpa_bwd_bf16`, `clade:DES-567`).
-    pub(super) d_qr_f32: B::Buffer,
     pub(super) d_kr_f32: B::Buffer,
     pub(super) d_v_f32: B::Buffer,
     pub(super) d_kr_bf16: B::Buffer,
@@ -619,6 +622,11 @@ pub(crate) struct TrainScratch<B: Backend> {
     pub(super) pos_ids_dev: B::Buffer,
     pub(super) targets_dev: B::Buffer,
     pub(super) row_weights_dev: B::Buffer,
+    pub(super) cu_seqlens_dev: B::Buffer,
+    // Per-layer saved activation caches controlled by `CheckpointingMode`
+    pub(super) checkpointing: CheckpointingMode,
+    pub(super) resolved_checkpointing: CheckpointingMode,
+    pub(super) layer_caches: Vec<LayerSavedActivations<B>>,
     // Per-token loss & logprob host-readable buffers
     pub(super) loss_host: B::Buffer,
     pub(super) logprob_host: B::Buffer,
@@ -682,6 +690,7 @@ impl<B: Backend> TrainScratch<B> {
         rank: usize,
         max_seq: usize,
         has_quant_weights: bool,
+        checkpointing: CheckpointingMode,
     ) -> Result<Self> {
         let s = max_seq.max(16);
         let d = cfg.hidden_size;
@@ -741,6 +750,9 @@ impl<B: Backend> TrainScratch<B> {
         } else {
             Placement::Host
         };
+        let resolved_checkpointing = checkpointing.resolve_for_device(dev, cfg, s, None);
+        let layer_caches =
+            LayerSavedActivations::allocate_layers(dev, cfg, s, resolved_checkpointing)?;
         Ok(Self {
             max_seq: s,
             layer_inputs,
@@ -772,7 +784,6 @@ impl<B: Backend> TrainScratch<B> {
             d_mlp_norm: dev.alloc_buffer(s * d * 2, Placement::Device)?,
             d_attn_out: dev.alloc_buffer(s * q_dim * 2, Placement::Device)?,
             d_qr: dev.alloc_buffer(s * q_dim * 2, Placement::Device)?,
-            d_qr_f32: dev.alloc_buffer(s * q_dim * 4, Placement::Device)?,
             d_kr_f32: dev.alloc_buffer(s * kv_dim * 4, Placement::Device)?,
             d_v_f32: dev.alloc_buffer(s * kv_dim * 4, Placement::Device)?,
             d_kr_bf16: dev.alloc_buffer(s * kv_dim * 2, Placement::Device)?,
@@ -790,6 +801,10 @@ impl<B: Backend> TrainScratch<B> {
             pos_ids_dev: dev.alloc_buffer(s * 4, input_placement)?,
             targets_dev: dev.alloc_buffer(s * 4, input_placement)?,
             row_weights_dev: dev.alloc_buffer(s * 4, input_placement)?,
+            cu_seqlens_dev: dev.alloc_buffer((s + 1) * 4, input_placement)?,
+            checkpointing,
+            resolved_checkpointing,
+            layer_caches,
             loss_host: dev.alloc_buffer(s * 4, Placement::Host)?,
             logprob_host: dev.alloc_buffer(s * 4, Placement::Host)?,
             norm_partial: dev.alloc_buffer(
@@ -811,7 +826,7 @@ impl<B: Backend> TrainScratch<B> {
     ) -> Result<bool> {
         if needed > self.max_seq {
             let next = needed.next_power_of_two().max(64);
-            let mut next_scratch = Self::allocate(dev, cfg, rank, next, false)?;
+            let mut next_scratch = Self::allocate(dev, cfg, rank, next, false, self.checkpointing)?;
             std::mem::swap(&mut self.opt_step_dev, &mut next_scratch.opt_step_dev);
             std::mem::swap(
                 &mut self.dequant_w_scratch,
@@ -823,9 +838,43 @@ impl<B: Backend> TrainScratch<B> {
         Ok(false)
     }
 
+    pub(super) fn shared_decoder_bufs(&self) -> DecoderLayerBuffers<'_, B> {
+        DecoderLayerBuffers {
+            x_norm: &self.x_norm,
+            q_raw: &self.q_raw,
+            q_normed: &self.q_normed,
+            q_rot: &self.q_rot,
+            k_raw: &self.k_raw,
+            k_normed: &self.k_normed,
+            k_rot: &self.k_rot,
+            v: &self.v,
+            attn_out: &self.attn_out,
+            lse: &self.lse,
+            o_out: &self.o_out,
+            h_mid: &self.h_mid,
+            mlp_norm: &self.mlp_norm,
+            gate: &self.gate,
+            up: &self.up,
+            mlp_act: &self.mlp_act,
+            down_out: &self.down_out,
+            post_ffn_tmp: &self.d_mlp_norm,
+            dequant_w_scratch: self.dequant_w_scratch.as_ref(),
+        }
+    }
+
+    pub(super) fn layer_decoder_bufs(&self, l: usize) -> DecoderLayerBuffers<'_, B> {
+        self.layer_caches[l].bind_buffers(self.shared_decoder_bufs())
+    }
+
     pub(crate) fn memory_bytes(&self) -> usize {
         let li: usize = self.layer_inputs.iter().map(DeviceBuffer::len_bytes).sum();
-        li + self.pre_final_hidden.len_bytes()
+        let lc: usize = self
+            .layer_caches
+            .iter()
+            .map(LayerSavedActivations::memory_bytes)
+            .sum();
+        li + lc
+            + self.pre_final_hidden.len_bytes()
             + self.final_hidden.len_bytes()
             + self.x_norm.len_bytes()
             + self.q_raw.len_bytes()
@@ -853,7 +902,6 @@ impl<B: Backend> TrainScratch<B> {
             + self.d_mlp_norm.len_bytes()
             + self.d_attn_out.len_bytes()
             + self.d_qr.len_bytes()
-            + self.d_qr_f32.len_bytes()
             + self.d_kr_f32.len_bytes()
             + self.d_v_f32.len_bytes()
             + self.d_kr_bf16.len_bytes()
@@ -874,6 +922,7 @@ impl<B: Backend> TrainScratch<B> {
             + self.pos_ids_dev.len_bytes()
             + self.targets_dev.len_bytes()
             + self.row_weights_dev.len_bytes()
+            + self.cu_seqlens_dev.len_bytes()
             + self.loss_host.len_bytes()
             + self.logprob_host.len_bytes()
             + self.norm_partial.len_bytes()

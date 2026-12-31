@@ -685,10 +685,19 @@ impl<B: TrainBackend> CausalFullTrainer<B> {
             .as_ref()
             .ok_or_else(|| LmTrainError::Config("distill_ops not initialized".to_owned()))?;
 
+        let cu_host = crate::step_graph::build_padded_cu_seqlens(&segs, total_s);
+        let cu_buf = dev.device_buffer_from_slice(&cu_host)?;
         let mut batch = dev.begin_batch()?;
 
-        // 1. Student forward pass (checkpoints only layer_inputs[0..L])
-        self.encode_full_forward(&mut batch, ids_buf.view(), pos_buf.view(), &segs, total_s)?;
+        // 1. Student forward pass (saves layer activations per `CheckpointingMode`)
+        self.encode_full_forward(
+            &mut batch,
+            ids_buf.view(),
+            pos_buf.view(),
+            cu_buf.view(),
+            total_s,
+            true,
+        )?;
 
         let d_lm_head_opt: Option<&B::Buffer> = match (&self.lm_head, &self.embed) {
             (Some(head), _) if !head.frozen => Some(&head.grad_f32),
@@ -800,7 +809,7 @@ impl<B: TrainBackend> CausalFullTrainer<B> {
             &mut batch,
             ids_buf.view(),
             pos_buf.view(),
-            &segs,
+            cu_buf.view(),
             total_s,
         )?;
         batch.commit_and_wait()?;

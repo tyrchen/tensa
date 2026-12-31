@@ -1225,6 +1225,7 @@ fn minimal_job_cfg(out_dir: PathBuf, epochs: usize, batch_size: usize) -> SftJob
         batch_size,
         micro_batch: 2,
         pack_tokens: 0,
+        checkpointing: tensa_lm_train::CheckpointingMode::Auto,
         val_ratio: 0.0,
         early_stop_patience: 0,
         compare_samples: 0,

@@ -29,6 +29,7 @@ use tensa_ops::{CCE_IGNORE_INDEX, TrainBackend};
 
 use crate::{
     checkpoint::run_with_oom_backoff,
+    checkpointing::CheckpointingMode,
     data::{CausalExample, pack_indices_by_token_budget},
     error::{LmTrainError, Result},
     lora::{CausalLoraConfig, CausalLoraTrainer, LoraTarget, SplitMix64},
@@ -220,6 +221,9 @@ pub struct SftJobConfig {
     /// only).
     #[serde(default)]
     pub save_every_steps: usize,
+    /// Activation checkpointing policy (`Auto`, `Off`, `Selective`, `EveryK(k)`, `Full`).
+    #[serde(default)]
+    pub checkpointing: CheckpointingMode,
 }
 
 impl SftJobConfig {
@@ -250,6 +254,7 @@ impl SftJobConfig {
             neftune_alpha: 0.0,
             eval_every_steps: plan.eval_every_steps,
             save_every_steps: 0,
+            checkpointing: CheckpointingMode::Auto,
         }
     }
 }
@@ -549,6 +554,7 @@ where
         layer_range: None,
         seed: cfg.seed,
         neftune_noise_alpha: cfg.neftune_alpha,
+        checkpointing: cfg.checkpointing,
         ..Default::default()
     };
     let mut trainer = CausalLoraTrainer::new(Arc::clone(&model), lora_cfg)?;

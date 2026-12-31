@@ -29,11 +29,13 @@ use tensa_ops::{
 };
 
 use crate::{
+    checkpointing::CheckpointingMode,
     data::CausalExample,
     error::{LmTrainError, Result},
     model::CausalLmModel,
     step_graph::{
-        StepGraphCache, StepGraphKey, StepGraphStats, collect_step_stats, write_packed_inputs_dev,
+        StepGraphCache, StepGraphKey, StepGraphStats, collect_step_stats,
+        prepare_bucketed_packed_inputs, write_packed_inputs_dev,
     },
 };
 
@@ -132,7 +134,8 @@ impl<B: Backend> CausalLoraTrainer<B> {
 
         let has_quant_weights = model.layers.iter().any(|l| l.has_quant_weights());
         let rope = RopeCache::build(dev, cfg, 1024)?;
-        let scratch = TrainScratch::allocate(dev, cfg, rank, 256, has_quant_weights)?;
+        let scratch =
+            TrainScratch::allocate(dev, cfg, rank, 256, has_quant_weights, config.checkpointing)?;
         let cce_scratch = if config.cce_chunk_s == CceScratch::<B>::DEFAULT_CHUNK_S
             && config.cce_chunk_v == CceScratch::<B>::DEFAULT_CHUNK_V
         {
@@ -162,6 +165,12 @@ impl<B: Backend> CausalLoraTrainer<B> {
             .as_ref()
             .map(StepGraphCache::stats)
             .unwrap_or_default()
+    }
+
+    /// Effective activation checkpointing mode active in the scratch workspace.
+    #[must_use]
+    pub const fn resolved_checkpointing(&self) -> CheckpointingMode {
+        self.scratch.resolved_checkpointing
     }
 
     pub(crate) fn invalidate_step_graphs(&mut self) {
@@ -350,31 +359,11 @@ impl<B: Backend> CausalLoraTrainer<B> {
         if examples.is_empty() {
             return Ok(Vec::new());
         }
-        let mut total_s = 0_usize;
-        let mut max_seq_len = 0_usize;
-        let mut segs = Vec::with_capacity(examples.len());
-        for &ex in examples {
-            validate_causal_example(ex)?;
-            let len = ex.seq_len();
-            segs.push(PackedSeq {
-                offset: total_s,
-                len,
-            });
-            total_s += len;
-            max_seq_len = max_seq_len.max(len);
-        }
+        let ones_active = vec![1.0_f32; examples.iter().map(|e| e.seq_len()).sum()];
+        let packed = prepare_bucketed_packed_inputs(examples, &ones_active, false)?;
+        let total_s = packed.bucket_s;
+        self.ensure_step_capacity(packed.max_seq_len, total_s)?;
 
-        self.ensure_step_capacity(max_seq_len, total_s)?;
-
-        let mut ids_i32 = Vec::with_capacity(total_s);
-        let mut pos_ids = Vec::with_capacity(total_s);
-        let mut targets = Vec::with_capacity(total_s);
-        for &ex in examples {
-            ids_i32.extend(ex.input_ids.iter().map(|&id| id as i32));
-            pos_ids.extend(0..ex.seq_len() as u32);
-            targets.extend_from_slice(&ex.targets);
-        }
-        let ones = vec![1.0_f32; total_s];
         let dev = self.model.dev.as_ref();
         let cfg = &self.model.config;
         write_packed_inputs_dev(
@@ -383,10 +372,12 @@ impl<B: Backend> CausalLoraTrainer<B> {
             &mut self.scratch.pos_ids_dev,
             &mut self.scratch.targets_dev,
             &mut self.scratch.row_weights_dev,
-            &ids_i32,
-            &pos_ids,
-            &targets,
-            &ones,
+            Some(&mut self.scratch.cu_seqlens_dev),
+            &packed.ids_i32,
+            &packed.pos_ids,
+            &packed.targets,
+            &packed.row_weights,
+            Some(&packed.cu_seqlens),
         )?;
 
         let mut batch = dev.begin_batch()?;
@@ -394,9 +385,10 @@ impl<B: Backend> CausalLoraTrainer<B> {
             &mut batch,
             self.scratch.input_ids_dev.view(),
             self.scratch.pos_ids_dev.view(),
-            &segs,
+            self.scratch.cu_seqlens_dev.view(),
             total_s,
             apply_lora,
+            false,
             None,
         )?;
 
@@ -423,7 +415,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
 
         let all_logprobs = read_f32_host::<B>(&self.scratch.logprob_host, total_s)?;
         let mut out = Vec::with_capacity(examples.len());
-        for (&ex, seg) in examples.iter().zip(&segs) {
+        for (&ex, seg) in examples.iter().zip(&packed.segs) {
             let lp_slice = &all_logprobs[seg.offset..seg.offset + seg.len];
             let mut sup = 0_usize;
             let mut nll_sum = 0.0_f64;
@@ -571,25 +563,9 @@ impl<B: Backend> CausalLoraTrainer<B> {
         mode: ReadoutLossMode,
         readback_metrics: bool,
     ) -> Result<Vec<CausalStepStats>> {
-        let mut total_s = 0_usize;
-        let mut max_seq_len = 0_usize;
-        let mut segs = Vec::with_capacity(examples.len());
-        for &ex in examples {
-            validate_causal_example(ex)?;
-            let len = ex.seq_len();
-            segs.push(PackedSeq {
-                offset: total_s,
-                len,
-            });
-            total_s += len;
-            max_seq_len = max_seq_len.max(len);
-        }
-        if row_weights.len() != total_s {
-            return Err(LmTrainError::InvalidInput(format!(
-                "row_weights len ({}) != packed total_s ({total_s})",
-                row_weights.len()
-            )));
-        }
+        let use_bucketing = self.step_graphs.as_ref().is_some_and(|g| g.is_enabled());
+        let packed = prepare_bucketed_packed_inputs(examples, row_weights, use_bucketing)?;
+        let bucket_s = packed.bucket_s;
 
         let num_layers = self.model.config.num_hidden_layers;
         let min_lora_layer = self
@@ -598,32 +574,26 @@ impl<B: Backend> CausalLoraTrainer<B> {
             .position(|ll| ll.iter().next().is_some())
             .unwrap_or(num_layers);
 
-        self.ensure_step_capacity(max_seq_len, total_s)?;
+        self.ensure_step_capacity(packed.max_seq_len, bucket_s)?;
 
-        let mut ids_i32 = Vec::with_capacity(total_s);
-        let mut pos_ids = Vec::with_capacity(total_s);
-        let mut targets = Vec::with_capacity(total_s);
-        for &ex in examples {
-            ids_i32.extend(ex.input_ids.iter().map(|&id| id as i32));
-            pos_ids.extend(0..ex.seq_len() as u32);
-            targets.extend_from_slice(&ex.targets);
-        }
         write_packed_inputs_dev(
             self.model.dev.as_ref(),
             &mut self.scratch.input_ids_dev,
             &mut self.scratch.pos_ids_dev,
             &mut self.scratch.targets_dev,
             &mut self.scratch.row_weights_dev,
-            &ids_i32,
-            &pos_ids,
-            &targets,
-            row_weights,
+            Some(&mut self.scratch.cu_seqlens_dev),
+            &packed.ids_i32,
+            &packed.pos_ids,
+            &packed.targets,
+            &packed.row_weights,
+            Some(&packed.cu_seqlens),
         )?;
 
         let neftune_buf =
             if self.config.neftune_noise_alpha > 0.0 && mode == ReadoutLossMode::CrossEntropy {
                 let cfg = &self.model.config;
-                let avg_len = (total_s as f64) / (examples.len().max(1) as f64);
+                let avg_len = (packed.active_s as f64) / (examples.len().max(1) as f64);
                 #[allow(clippy::cast_possible_truncation)]
                 let mag = self.config.neftune_noise_alpha
                     / ((avg_len * (cfg.hidden_size as f64)).sqrt().max(1.0) as f32);
@@ -631,13 +601,17 @@ impl<B: Backend> CausalLoraTrainer<B> {
                     self.config
                         .seed
                         .wrapping_add(self.step.wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                        .wrapping_add(total_s as u64),
+                        .wrapping_add(packed.active_s as u64),
                 );
-                let n_elems = total_s * cfg.hidden_size;
+                let n_elems = bucket_s * cfg.hidden_size;
                 let mut noise = Vec::with_capacity(n_elems);
-                for _ in 0..n_elems {
+                for i in 0..n_elems {
                     #[allow(clippy::cast_possible_truncation)]
-                    let u = (nrng.next_f64() * 2.0 - 1.0) as f32;
+                    let u = if i < packed.active_s * cfg.hidden_size {
+                        (nrng.next_f64() * 2.0 - 1.0) as f32
+                    } else {
+                        0.0
+                    };
                     noise.push(bf16::from_f32(u));
                 }
                 Some((self.model.dev.device_buffer_from_slice(&noise)?, mag))
@@ -646,7 +620,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
             };
 
         let graph_key = StepGraphKey {
-            seg_lens: segs.iter().map(|s| s.len).collect(),
+            bucket_tokens: bucket_s,
             mode: mode as u8,
             log_z_bits: 0,
         };
@@ -655,7 +629,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
         let exec_res = {
             let cfg = &self.model.config;
             let cce_params = CceParams {
-                seq_len: total_s,
+                seq_len: bucket_s,
                 vocab: cfg.vocab_size,
                 hidden_dim: cfg.hidden_size,
                 mode,
@@ -665,12 +639,14 @@ impl<B: Backend> CausalLoraTrainer<B> {
             let encode = |batch: &mut B::Batch| -> Result<()> {
                 let ids_v = self.scratch.input_ids_dev.view();
                 let pos_v = self.scratch.pos_ids_dev.view();
+                let cu_v = self.scratch.cu_seqlens_dev.view();
                 self.encode_full_forward(
                     batch,
                     ids_v,
                     B::reborrow(pos_v),
-                    &segs,
-                    total_s,
+                    B::reborrow(cu_v),
+                    bucket_s,
+                    true,
                     true,
                     neftune_buf.as_ref().map(|(b, m)| (b.view(), *m)),
                 )?;
@@ -693,7 +669,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
                     self.model.final_norm.view(),
                     self.scratch.d_final.view(),
                     self.scratch.dh.view(),
-                    total_s,
+                    bucket_s,
                     cfg.hidden_size,
                     true,
                     cfg.rms_norm_eps,
@@ -705,8 +681,8 @@ impl<B: Backend> CausalLoraTrainer<B> {
                         batch,
                         l,
                         B::reborrow(pos_v),
-                        &segs,
-                        total_s,
+                        B::reborrow(cu_v),
+                        bucket_s,
                         l > min_lora_layer,
                     )?;
                 }
@@ -728,9 +704,14 @@ impl<B: Backend> CausalLoraTrainer<B> {
             return Ok(Vec::new());
         }
 
-        let losses = read_f32_host::<B>(&self.scratch.loss_host, total_s)?;
-        let logprobs = read_f32_host::<B>(&self.scratch.logprob_host, total_s)?;
-        Ok(collect_step_stats(examples, &segs, &losses, &logprobs))
+        let losses = read_f32_host::<B>(&self.scratch.loss_host, bucket_s)?;
+        let logprobs = read_f32_host::<B>(&self.scratch.logprob_host, bucket_s)?;
+        Ok(collect_step_stats(
+            examples,
+            &packed.segs,
+            &losses,
+            &logprobs,
+        ))
     }
 
     /// Computes global L2 gradient norm, applies gradient clipping, and runs fused FP32 or 8-bit

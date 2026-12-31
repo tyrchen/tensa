@@ -357,3 +357,264 @@ fn test_should_run_spectral_and_combined_disc_steps_on_metal() {
         "expected zero backward gradient under custom MelConfig.min_val clamp"
     );
 }
+
+fn verify_convnext_fused_dw_parity_and_gradcheck<B: tensa_tensor::PrimBackend>(
+    dev: &tensa_tensor::Device<B>,
+    label: &str,
+) {
+    use tensa_audio_train::ConvNeXtBlockFilm;
+    use tensa_autograd::Variable;
+    use tensa_nn::Module;
+    use tensa_tensor::Tensor;
+
+    let cases = [
+        (1usize, 8usize, 7usize, 7usize, 1usize, true),
+        (2usize, 12usize, 13usize, 7usize, 2usize, true),
+        (2usize, 6usize, 11usize, 5usize, 2usize, false),
+    ];
+
+    for (bsz, ch, t_len, k_sz, dilation, symmetric) in cases {
+        let block = ConvNeXtBlockFilm::new(dev, ch, ch * 2, k_sz, dilation, symmetric)
+            .expect("ConvNeXtBlockFilm::new");
+
+        let x_data: Vec<f32> = (0..bsz * t_len * ch)
+            .map(|i| ((i as f32 * 0.37).sin()) * 0.6)
+            .collect();
+        let scale_data: Vec<f32> = (0..bsz * ch)
+            .map(|i| ((i as f32 * 0.23).cos()) * 0.2)
+            .collect();
+        let shift_data: Vec<f32> = (0..bsz * ch)
+            .map(|i| ((i as f32 * 0.19).sin()) * 0.15)
+            .collect();
+        let dy_data: Vec<f32> = (0..bsz * t_len * ch)
+            .map(|i| ((i as f32 * 0.51 + 0.3).cos()) * 0.4)
+            .collect();
+
+        // 1. Reference unfused forward (exact shifted-slice formula)
+        let x_ref = Variable::new(
+            Tensor::from_slice_f32(dev, &x_data, [bsz, t_len, ch]).expect("x_ref"),
+            true,
+        );
+        let scale_v = Variable::constant(
+            Tensor::from_slice_f32(dev, &scale_data, [bsz, 1, ch]).expect("scale"),
+        );
+        let shift_v = Variable::constant(
+            Tensor::from_slice_f32(dev, &shift_data, [bsz, 1, ch]).expect("shift"),
+        );
+        let dy_v = Variable::constant(
+            Tensor::from_slice_f32(dev, &dy_data, [bsz, t_len, ch]).expect("dy"),
+        );
+
+        let x_pad = x_ref
+            .pad(&[(0, 0), (block.pad_left, block.pad_right), (0, 0)], 0.0)
+            .expect("pad");
+        let dw_w_ref = Variable::new(block.dw_weight.data().deep_copy().expect("dw_w"), true);
+        let dw_b_ref = Variable::new(block.dw_bias.data().deep_copy().expect("dw_b"), true);
+        let mut acc: Option<Variable<B>> = None;
+        for j in 0..block.kernel_size {
+            let slice = x_pad.narrow(1, j * block.dilation, t_len).expect("narrow");
+            let wj = dw_w_ref
+                .narrow(0, j, 1)
+                .expect("w narrow")
+                .reshape([1, 1, ch])
+                .expect("reshape");
+            let term = slice.mul(&wj).expect("mul");
+            acc = Some(match acc {
+                Some(a) => a.add(&term).expect("add"),
+                None => term,
+            });
+        }
+        let h_ref = acc
+            .expect("acc")
+            .add(&dw_b_ref.reshape([1, 1, ch]).expect("b reshape"))
+            .expect("b add");
+        let h_ref = block
+            .norm
+            .forward(&h_ref)
+            .expect("norm")
+            .mul(&scale_v.add_scalar(1.0).expect("s+1"))
+            .expect("mul")
+            .add(&shift_v)
+            .expect("shift");
+        let h_ref = block
+            .pw2
+            .forward(
+                &block
+                    .pw1
+                    .forward(&h_ref)
+                    .expect("pw1")
+                    .silu()
+                    .expect("silu"),
+            )
+            .expect("pw2");
+        let y_ref = x_ref.add(&h_ref).expect("res");
+        let loss_ref = y_ref.mul(&dy_v).expect("mul").sum_all().expect("sum");
+        loss_ref.backward().expect("ref bwd");
+        let y_ref_vec = y_ref.data().to_vec_f32().expect("y_ref vec");
+        let dx_ref = x_ref
+            .grad()
+            .expect("dx_ref")
+            .to_vec_f32()
+            .expect("dx_ref vec");
+        let dw_ref = dw_w_ref
+            .grad()
+            .expect("dw_ref")
+            .to_vec_f32()
+            .expect("dw_ref vec");
+        let db_ref = dw_b_ref
+            .grad()
+            .expect("db_ref")
+            .to_vec_f32()
+            .expect("db_ref vec");
+
+        // Clear any grads accumulated on block's norm/pw1/pw2 from reference pass
+        for p in block.parameters() {
+            p.zero_grad();
+        }
+
+        // 2. Fused ConvNeXtBlockFilm forward + backward
+        let x_fused = Variable::new(
+            Tensor::from_slice_f32(dev, &x_data, [bsz, t_len, ch]).expect("x_fused"),
+            true,
+        );
+        let y_fused = block
+            .forward(&x_fused, &scale_v, &shift_v)
+            .expect("fused fwd");
+        let loss_fused = y_fused.mul(&dy_v).expect("mul").sum_all().expect("sum");
+        loss_fused.backward().expect("fused bwd");
+
+        let y_fused_vec = y_fused.data().to_vec_f32().expect("y_fused vec");
+        let dx_fused = x_fused
+            .grad()
+            .expect("dx_fused")
+            .to_vec_f32()
+            .expect("dx_fused vec");
+        let dw_fused = block
+            .dw_weight
+            .grad()
+            .expect("dw_fused")
+            .to_vec_f32()
+            .expect("dw_fused vec");
+        let db_fused = block
+            .dw_bias
+            .grad()
+            .expect("db_fused")
+            .to_vec_f32()
+            .expect("db_fused vec");
+
+        let assert_close = |name: &str, a: &[f32], b: &[f32], tol: f32| {
+            assert_eq!(a.len(), b.len(), "{label}:{name} len mismatch");
+            let max_err = a
+                .iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_err < tol,
+                "{label}:{name} (B={bsz},C={ch},T={t_len},K={k_sz},d={dilation},sym={symmetric}) \
+                 max_err={max_err:.3e} >= {tol:.3e}"
+            );
+        };
+        assert_close("y", &y_fused_vec, &y_ref_vec, 1e-4);
+        assert_close("dx", &dx_fused, &dx_ref, 1e-4);
+        assert_close("dw", &dw_fused, &dw_ref, 1e-4);
+        assert_close("db", &db_fused, &db_ref, 1e-4);
+
+        // 3. Numerical finite-difference spot-check on x, dw_weight, dw_bias (boundary + interior)
+        let eps = 1e-3_f32;
+        let eval_loss = |xv: &[f32], wv: &[f32], bv: &[f32]| -> f32 {
+            block
+                .dw_weight
+                .set_data(Tensor::from_slice_f32(dev, wv, [k_sz, ch]).expect("set w"));
+            block
+                .dw_bias
+                .set_data(Tensor::from_slice_f32(dev, bv, [ch]).expect("set b"));
+            let x_var = Variable::constant(
+                Tensor::from_slice_f32(dev, xv, [bsz, t_len, ch]).expect("x_var"),
+            );
+            let y = block.forward(&x_var, &scale_v, &shift_v).expect("fd fwd");
+            y.mul(&dy_v)
+                .expect("fd mul")
+                .sum_all()
+                .expect("fd sum")
+                .data()
+                .to_vec_f32()
+                .expect("fd scalar")[0]
+        };
+        let mut x_mut = x_data.clone();
+        let mut w_mut = block.dw_weight.data().to_vec_f32().expect("w_mut");
+        let mut b_mut = block.dw_bias.data().to_vec_f32().expect("b_mut");
+
+        for idx in [0usize, (t_len / 2) * ch + 1, (t_len - 1) * ch + (ch - 1)] {
+            let orig = x_mut[idx];
+            x_mut[idx] = orig + eps;
+            let lp = eval_loss(&x_mut, &w_mut, &b_mut);
+            x_mut[idx] = orig - eps;
+            let lm = eval_loss(&x_mut, &w_mut, &b_mut);
+            x_mut[idx] = orig;
+            let fd = (lp - lm) / (2.0 * eps);
+            assert!(
+                (fd - dx_fused[idx]).abs() < 2e-3,
+                "{label}:fd dx[{idx}] ana={} fd={fd}",
+                dx_fused[idx]
+            );
+        }
+        for idx in [0usize, (k_sz / 2) * ch + 1, (k_sz - 1) * ch + (ch - 1)] {
+            let orig = w_mut[idx];
+            w_mut[idx] = orig + eps;
+            let lp = eval_loss(&x_mut, &w_mut, &b_mut);
+            w_mut[idx] = orig - eps;
+            let lm = eval_loss(&x_mut, &w_mut, &b_mut);
+            w_mut[idx] = orig;
+            let fd = (lp - lm) / (2.0 * eps);
+            assert!(
+                (fd - dw_fused[idx]).abs() < 2e-3,
+                "{label}:fd dw[{idx}] ana={} fd={fd}",
+                dw_fused[idx]
+            );
+        }
+        for idx in [0usize, ch - 1] {
+            let orig = b_mut[idx];
+            b_mut[idx] = orig + eps;
+            let lp = eval_loss(&x_mut, &w_mut, &b_mut);
+            b_mut[idx] = orig - eps;
+            let lm = eval_loss(&x_mut, &w_mut, &b_mut);
+            b_mut[idx] = orig;
+            let fd = (lp - lm) / (2.0 * eps);
+            assert!(
+                (fd - db_fused[idx]).abs() < 2e-3,
+                "{label}:fd db[{idx}] ana={} fd={fd}",
+                db_fused[idx]
+            );
+        }
+    }
+}
+
+#[test]
+fn test_convnext_fused_dw_parity_and_gradcheck_cpu() {
+    let dev = tensa_tensor::Device::new(std::sync::Arc::new(tensa_cpu::CpuContext::new()))
+        .expect("cpu dev");
+    verify_convnext_fused_dw_parity_and_gradcheck(&dev, "cpu");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_convnext_fused_dw_parity_and_gradcheck_metal() {
+    let dev = tensa_tensor::Device::new(std::sync::Arc::new(
+        tensa_metal::MetalContext::new().expect("metal"),
+    ))
+    .expect("metal dev");
+    verify_convnext_fused_dw_parity_and_gradcheck(&dev, "metal");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn test_convnext_fused_dw_parity_and_gradcheck_cuda() {
+    let cuda = match tensa_cuda::CudaContext::with_ordinal(0) {
+        Ok(ctx) => ctx,
+        Err(tensa_core::BackendError::NoDevice) => return,
+        Err(err) => panic!("unexpected CUDA init error: {err}"),
+    };
+    let dev = tensa_tensor::Device::new(std::sync::Arc::new(cuda)).expect("cuda dev");
+    verify_convnext_fused_dw_parity_and_gradcheck(&dev, "cuda");
+}

@@ -167,9 +167,12 @@ impl<B: Backend> CausalFullTrainer<B> {
         }
         batch.barrier()?;
 
+        let cu_host = crate::step_graph::build_padded_cu_seqlens(&segs, s);
+        let cu_buf = dev.device_buffer_from_slice(&cu_host)?;
+
         // 3. Forward through all L decoder layers + final RMSNorm
-        let bufs = self.scratch.as_decoder_bufs();
         for l in 0..num_layers {
+            let bufs = self.scratch.layer_decoder_bufs(l);
             let h_in = self.scratch.layer_inputs[l].view();
             let h_out = if l + 1 < num_layers {
                 self.scratch.layer_inputs[l + 1].view()
@@ -182,7 +185,11 @@ impl<B: Backend> CausalFullTrainer<B> {
                 &self.rope,
                 &bufs,
                 None,
-                LayerAttnMode::Packed { segs: &segs },
+                LayerAttnMode::PackedVarlen {
+                    cu_seqlens: cu_buf.view(),
+                    num_seqs: 0,
+                    max_seqlen: s,
+                },
                 &mut batch,
                 h_in,
                 Some(h_out),
@@ -267,7 +274,7 @@ impl<B: Backend> CausalFullTrainer<B> {
         // 6. Reverse L-layer sweep ALWAYS propagating `dh` through Layer 0 so `d_modality_embeds`
         //    receives exact gradients even when `freeze_embeddings = true`!
         for l in (0..num_layers).rev() {
-            self.encode_layer_backward(&mut batch, l, pos_buf.view(), &segs, s, true)?;
+            self.encode_layer_backward(&mut batch, l, pos_buf.view(), cu_buf.view(), s, true)?;
         }
 
         // 7. Extract `d_modality_embeds_bf16` at every span on GPU

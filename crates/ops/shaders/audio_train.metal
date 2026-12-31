@@ -435,9 +435,10 @@ kernel void audio_conv1d_dw_fwd_f32(
 
     ulong base = (ulong)b * p.t_len * p.channels;
     device const float* wc = w + (ulong)c * p.kernel_size;
+    uint dil = (p._pad0 > 0u) ? p._pad0 : 1u;
     float acc = (p.has_bias != 0) ? bias[c] : 0.0f;
     for (uint k = 0; k < p.kernel_size; ++k) {
-        int ti = int(t) + int(k) - int(p.pad);
+        int ti = int(t) + int(k * dil) - int(p.pad);
         if (ti >= 0 && ti < int(p.t_len)) {
             acc = fma(x[base + (ulong)ti * p.channels + c], wc[k], acc);
         }
@@ -459,9 +460,10 @@ kernel void audio_conv1d_dw_bwd_dx_f32(
 
     ulong base = (ulong)b * p.t_len * p.channels;
     device const float* wc = w + (ulong)c * p.kernel_size;
+    uint dil = (p._pad0 > 0u) ? p._pad0 : 1u;
     float acc = 0.0f;
     for (uint k = 0; k < p.kernel_size; ++k) {
-        int to = int(t) + int(p.pad) - int(k);
+        int to = int(t) + int(p.pad) - int(k * dil);
         if (to >= 0 && to < int(p.t_len)) {
             acc = fma(dy[base + (ulong)to * p.channels + c], wc[k], acc);
         }
@@ -488,6 +490,7 @@ kernel void audio_conv1d_dw_bwd_dw_f32(
     if (c >= p.channels || k >= p.kernel_size) return;
 
     uint total = p.batch * p.t_len;
+    uint dil = (p._pad0 > 0u) ? p._pad0 : 1u;
     float acc_w = 0.0f;
     float acc_b = 0.0f;
     for (uint bt = tid; bt < total; bt += 256) {
@@ -496,7 +499,7 @@ kernel void audio_conv1d_dw_bwd_dw_f32(
         ulong base = (ulong)b * p.t_len * p.channels;
         float g = dy[base + (ulong)t * p.channels + c];
         if (k == 0 && p.has_bias != 0) acc_b += g;
-        int ti = int(t) + int(k) - int(p.pad);
+        int ti = int(t) + int(k * dil) - int(p.pad);
         if (ti >= 0 && ti < int(p.t_len)) {
             acc_w = fma(x[base + (ulong)ti * p.channels + c], g, acc_w);
         }

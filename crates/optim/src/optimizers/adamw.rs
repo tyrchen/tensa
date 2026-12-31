@@ -39,6 +39,14 @@ enum AdamMoment<B: PrimBackend> {
     Q8(Box<AdamQ8Moment<B>>),
 }
 
+/// Per-parameter AdamW state combining moment buffers with optional persistent FP32 master weights
+/// for reduced-precision (`BF16`/`FP16`) parameters.
+#[derive(Debug)]
+struct AdamParamState<B: PrimBackend> {
+    moment: AdamMoment<B>,
+    master: Option<Tensor<B>>,
+}
+
 type PreparedParam<B> = (usize, Tensor<B>, Tensor<B>, DType);
 
 /// Decoupled Weight Decay AdamW optimizer supporting both exact FP32 moments and zero-sync
@@ -53,7 +61,7 @@ pub struct AdamW<B: PrimBackend> {
     step_count: u64,
     device_step: Option<Tensor<B>>,
     device_step_dirty: bool,
-    states: Vec<Vec<Option<AdamMoment<B>>>>,
+    states: Vec<Vec<Option<AdamParamState<B>>>>,
     fused_ops: Option<Arc<SharedOptimFusedOps<B>>>,
 }
 
@@ -156,6 +164,102 @@ impl<B: PrimBackend> AdamW<B> {
         Ok(ops)
     }
 
+    fn prepare_param_f32(
+        param: &tensa_nn::Parameter<B>,
+        state_slot: &mut Option<AdamParamState<B>>,
+        quantized_8bit: bool,
+    ) -> Result<(Tensor<B>, DType)> {
+        let p_data = param.data();
+        let orig_dtype = p_data.dtype();
+
+        let p_contig = if orig_dtype == DType::F32 {
+            if let Some(st) = state_slot.as_mut() {
+                st.master = None;
+            }
+            let allowed_refs = 1 + param.exclusive_storage_refs();
+            if p_data.storage_external_strong_count() > allowed_refs {
+                p_data.deep_copy()?
+            } else {
+                p_data.contiguous()?
+            }
+        } else {
+            let existing = state_slot.as_mut().and_then(|st| st.master.take());
+            match existing {
+                Some(m) if m.dtype() == DType::F32 && m.dims() == p_data.dims() => {
+                    if m.storage_external_strong_count() > 1 {
+                        m.deep_copy()?
+                    } else {
+                        m.contiguous()?
+                    }
+                }
+                _ => p_data.to_dtype(DType::F32)?.contiguous()?,
+            }
+        };
+
+        if quantized_8bit {
+            let needs_init = !matches!(
+                state_slot,
+                Some(AdamParamState {
+                    moment: AdamMoment::Q8(_),
+                    ..
+                })
+            );
+            if needs_init {
+                let n = p_contig.numel();
+                let n_blocks = n.div_ceil(OPTIM_Q8_BLOCK_SIZE).max(1);
+                let m_q = alloc_zero_raw_tensor(p_contig.device(), vec![n], DType::I8)?;
+                let m_scales =
+                    alloc_zero_raw_tensor(p_contig.device(), vec![n_blocks], DType::F32)?;
+                let v_sqrt_q = alloc_zero_raw_tensor(p_contig.device(), vec![n], DType::U8)?;
+                let v_scales =
+                    alloc_zero_raw_tensor(p_contig.device(), vec![n_blocks], DType::F32)?;
+                *state_slot = Some(AdamParamState {
+                    moment: AdamMoment::Q8(Box::new(AdamQ8Moment {
+                        m_q,
+                        m_scales,
+                        v_sqrt_q,
+                        v_scales,
+                    })),
+                    master: None,
+                });
+            }
+        } else if !matches!(
+            state_slot,
+            Some(AdamParamState {
+                moment: AdamMoment::Fp32(_),
+                ..
+            })
+        ) {
+            *state_slot = Some(AdamParamState {
+                moment: AdamMoment::Fp32(Box::new(AdamFp32Moment {
+                    m: p_contig.zeros_like()?,
+                    v: p_contig.zeros_like()?,
+                })),
+                master: None,
+            });
+        }
+
+        Ok((p_contig, orig_dtype))
+    }
+
+    fn commit_updated_param(
+        param: &tensa_nn::Parameter<B>,
+        state_slot: &mut Option<AdamParamState<B>>,
+        p_contig: Tensor<B>,
+        orig_dtype: DType,
+    ) -> Result<()> {
+        if orig_dtype == DType::F32 {
+            param.set_data(p_contig);
+        } else {
+            let final_p = p_contig.to_dtype(orig_dtype)?;
+            if let Some(st) = state_slot.as_mut() {
+                st.master = Some(p_contig);
+            }
+            param.set_data(final_p);
+        }
+        Ok(())
+    }
+
     fn step_impl(&mut self, ctrl: Option<(&B::Buffer, usize)>) -> Result<()> {
         if let Some(dev) = first_group_device(&self.groups)
             && (self.quantized_8bit || ctrl.is_some())
@@ -213,56 +317,16 @@ impl<B: PrimBackend> AdamW<B> {
                     let Some(grad) = param.grad() else {
                         continue;
                     };
-                    let p_data = param.data();
-                    let orig_dtype = p_data.dtype();
-                    let p_f32 = if orig_dtype == DType::F32 {
-                        p_data
-                    } else {
-                        p_data.to_dtype(DType::F32)?
-                    };
+                    let (p_contig, orig_dtype) = Self::prepare_param_f32(
+                        param,
+                        &mut self.states[gi][pi],
+                        self.quantized_8bit,
+                    )?;
                     let g_f32 = if grad.dtype() == DType::F32 {
                         grad.contiguous()?
                     } else {
                         grad.to_dtype(DType::F32)?.contiguous()?
                     };
-                    let allowed_refs = 1 + param.exclusive_storage_refs();
-                    let p_contig = if p_f32.storage_external_strong_count() > allowed_refs {
-                        p_f32.deep_copy()?
-                    } else {
-                        p_f32.contiguous()?
-                    };
-
-                    if self.quantized_8bit {
-                        let needs_init = !matches!(self.states[gi][pi], Some(AdamMoment::Q8(_)));
-                        if needs_init {
-                            let n = p_contig.numel();
-                            let n_blocks = n.div_ceil(OPTIM_Q8_BLOCK_SIZE).max(1);
-                            let m_q = alloc_zero_raw_tensor(p_contig.device(), vec![n], DType::I8)?;
-                            let m_scales = alloc_zero_raw_tensor(
-                                p_contig.device(),
-                                vec![n_blocks],
-                                DType::F32,
-                            )?;
-                            let v_sqrt_q =
-                                alloc_zero_raw_tensor(p_contig.device(), vec![n], DType::U8)?;
-                            let v_scales = alloc_zero_raw_tensor(
-                                p_contig.device(),
-                                vec![n_blocks],
-                                DType::F32,
-                            )?;
-                            self.states[gi][pi] = Some(AdamMoment::Q8(Box::new(AdamQ8Moment {
-                                m_q,
-                                m_scales,
-                                v_sqrt_q,
-                                v_scales,
-                            })));
-                        }
-                    } else if !matches!(self.states[gi][pi], Some(AdamMoment::Fp32(_))) {
-                        self.states[gi][pi] = Some(AdamMoment::Fp32(Box::new(AdamFp32Moment {
-                            m: p_contig.zeros_like()?,
-                            v: p_contig.zeros_like()?,
-                        })));
-                    }
                     items.push((pi, p_contig, g_f32, orig_dtype));
                 }
                 prepared_groups.push(items);
@@ -307,7 +371,7 @@ impl<B: PrimBackend> AdamW<B> {
                         _pad1: 0,
                         _pad2: 0,
                     };
-                    match &self.states[gi][*pi] {
+                    match self.states[gi][*pi].as_ref().map(|s| &s.moment) {
                         Some(AdamMoment::Q8(q8)) => {
                             ops.adamw_q8_guarded_f32(
                                 &mut batch,
@@ -343,12 +407,12 @@ impl<B: PrimBackend> AdamW<B> {
 
             for (gi, items) in prepared_groups.into_iter().enumerate() {
                 for (pi, p_contig, _, orig_dtype) in items {
-                    let final_p = if orig_dtype == DType::F32 {
-                        p_contig
-                    } else {
-                        p_contig.to_dtype(orig_dtype)?
-                    };
-                    self.groups[gi].params[pi].set_data(final_p);
+                    Self::commit_updated_param(
+                        &self.groups[gi].params[pi],
+                        &mut self.states[gi][pi],
+                        p_contig,
+                        orig_dtype,
+                    )?;
                 }
             }
             return Ok(());
@@ -373,29 +437,12 @@ impl<B: PrimBackend> AdamW<B> {
                 let Some(grad) = param.grad() else {
                     continue;
                 };
-                let p_data = param.data();
-                let orig_dtype = p_data.dtype();
-                let p_f32 = if orig_dtype == DType::F32 {
-                    p_data
-                } else {
-                    p_data.to_dtype(DType::F32)?
-                };
+                let (p_contig, orig_dtype) =
+                    Self::prepare_param_f32(param, &mut self.states[gi][pi], false)?;
                 let g_f32 = if grad.dtype() == DType::F32 {
                     grad
                 } else {
                     grad.to_dtype(DType::F32)?
-                };
-                if self.states[gi][pi].is_none() {
-                    self.states[gi][pi] = Some(AdamMoment::Fp32(Box::new(AdamFp32Moment {
-                        m: p_f32.zeros_like()?,
-                        v: p_f32.zeros_like()?,
-                    })));
-                }
-                let allowed_refs = 1 + param.exclusive_storage_refs();
-                let p_contig = if p_f32.storage_external_strong_count() > allowed_refs {
-                    p_f32.deep_copy()?
-                } else {
-                    p_f32.contiguous()?
                 };
                 prepared.push((pi, p_contig, g_f32, orig_dtype));
             }
@@ -403,7 +450,11 @@ impl<B: PrimBackend> AdamW<B> {
             {
                 let mut foreach_items = Vec::with_capacity(prepared.len());
                 for (pi, p_contig, g_f32, _) in &prepared {
-                    if let Some(AdamMoment::Fp32(fp32)) = &self.states[gi][*pi] {
+                    if let Some(AdamParamState {
+                        moment: AdamMoment::Fp32(fp32),
+                        ..
+                    }) = &self.states[gi][*pi]
+                    {
                         foreach_items.push((p_contig, g_f32, &fp32.m, &fp32.v));
                     }
                 }
@@ -420,12 +471,12 @@ impl<B: PrimBackend> AdamW<B> {
             }
 
             for (pi, p_contig, _, orig_dtype) in prepared {
-                let final_p = if orig_dtype == DType::F32 {
-                    p_contig
-                } else {
-                    p_contig.to_dtype(orig_dtype)?
-                };
-                group.params[pi].set_data(final_p);
+                Self::commit_updated_param(
+                    &group.params[pi],
+                    &mut self.states[gi][pi],
+                    p_contig,
+                    orig_dtype,
+                )?;
             }
         }
         Ok(())
@@ -520,18 +571,22 @@ impl<B: PrimBackend> Optimizer<B> for AdamW<B> {
         }
         for (gi, g_states) in self.states.iter().enumerate() {
             for (pi, st) in g_states.iter().enumerate() {
-                match st {
-                    Some(AdamMoment::Fp32(fp32)) => {
-                        out.insert(format!("g{gi}.p{pi}.m"), fp32.m.deep_copy()?);
-                        out.insert(format!("g{gi}.p{pi}.v"), fp32.v.deep_copy()?);
+                if let Some(st) = st {
+                    match &st.moment {
+                        AdamMoment::Fp32(fp32) => {
+                            out.insert(format!("g{gi}.p{pi}.m"), fp32.m.deep_copy()?);
+                            out.insert(format!("g{gi}.p{pi}.v"), fp32.v.deep_copy()?);
+                        }
+                        AdamMoment::Q8(q8) => {
+                            out.insert(format!("g{gi}.p{pi}.m_q"), q8.m_q.deep_copy()?);
+                            out.insert(format!("g{gi}.p{pi}.m_scales"), q8.m_scales.deep_copy()?);
+                            out.insert(format!("g{gi}.p{pi}.v_sqrt_q"), q8.v_sqrt_q.deep_copy()?);
+                            out.insert(format!("g{gi}.p{pi}.v_scales"), q8.v_scales.deep_copy()?);
+                        }
                     }
-                    Some(AdamMoment::Q8(q8)) => {
-                        out.insert(format!("g{gi}.p{pi}.m_q"), q8.m_q.deep_copy()?);
-                        out.insert(format!("g{gi}.p{pi}.m_scales"), q8.m_scales.deep_copy()?);
-                        out.insert(format!("g{gi}.p{pi}.v_sqrt_q"), q8.v_sqrt_q.deep_copy()?);
-                        out.insert(format!("g{gi}.p{pi}.v_scales"), q8.v_scales.deep_copy()?);
+                    if let Some(master) = &st.master {
+                        out.insert(format!("g{gi}.p{pi}.master"), master.deep_copy()?);
                     }
-                    None => {}
                 }
             }
         }
@@ -543,7 +598,8 @@ impl<B: PrimBackend> Optimizer<B> for AdamW<B> {
             Some(step_t) => decode_step_tensor(step_t)?,
             None => 0,
         };
-        let mut new_states: Vec<Vec<Option<AdamMoment<B>>>> = Vec::with_capacity(self.groups.len());
+        let mut new_states: Vec<Vec<Option<AdamParamState<B>>>> =
+            Vec::with_capacity(self.groups.len());
         for (gi, group) in self.groups.iter().enumerate() {
             let mut g_states = Vec::with_capacity(group.params.len());
             for (pi, param) in group.params.iter().enumerate() {
@@ -557,11 +613,18 @@ impl<B: PrimBackend> Optimizer<B> for AdamW<B> {
                 let kms = format!("g{gi}.p{pi}.m_scales");
                 let kvq = format!("g{gi}.p{pi}.v_sqrt_q");
                 let kvs = format!("g{gi}.p{pi}.v_scales");
+                let kmaster = format!("g{gi}.p{pi}.master");
                 let has_fp32 = state.contains_key(&km) || state.contains_key(&kv);
                 let has_q8 = state.contains_key(&kmq)
                     || state.contains_key(&kms)
                     || state.contains_key(&kvq)
                     || state.contains_key(&kvs);
+                let master = if let Some(m_t) = state.get(&kmaster) {
+                    validate_state_tensor(&kmaster, m_t, DType::F32, p_dims)?;
+                    Some(m_t.deep_copy()?)
+                } else {
+                    None
+                };
                 if self.quantized_8bit {
                     if has_fp32 {
                         return Err(OptimError::InvalidConfig(format!(
@@ -585,12 +648,19 @@ impl<B: PrimBackend> Optimizer<B> for AdamW<B> {
                         validate_state_tensor(&kms, ms, DType::F32, &[n_blocks])?;
                         validate_state_tensor(&kvq, vq, DType::U8, &[n])?;
                         validate_state_tensor(&kvs, vs, DType::F32, &[n_blocks])?;
-                        g_states.push(Some(AdamMoment::Q8(Box::new(AdamQ8Moment {
-                            m_q: mq.deep_copy()?,
-                            m_scales: ms.deep_copy()?,
-                            v_sqrt_q: vq.deep_copy()?,
-                            v_scales: vs.deep_copy()?,
-                        }))));
+                        g_states.push(Some(AdamParamState {
+                            moment: AdamMoment::Q8(Box::new(AdamQ8Moment {
+                                m_q: mq.deep_copy()?,
+                                m_scales: ms.deep_copy()?,
+                                v_sqrt_q: vq.deep_copy()?,
+                                v_scales: vs.deep_copy()?,
+                            })),
+                            master,
+                        }));
+                    } else if master.is_some() {
+                        return Err(OptimError::InvalidConfig(format!(
+                            "found master weight '{kmaster}' without Q8 AdamW moments"
+                        )));
                     } else {
                         g_states.push(None);
                     }
@@ -609,10 +679,17 @@ impl<B: PrimBackend> Optimizer<B> for AdamW<B> {
                         })?;
                         validate_state_tensor(&km, m, DType::F32, p_dims)?;
                         validate_state_tensor(&kv, v, DType::F32, p_dims)?;
-                        g_states.push(Some(AdamMoment::Fp32(Box::new(AdamFp32Moment {
-                            m: m.deep_copy()?,
-                            v: v.deep_copy()?,
-                        }))));
+                        g_states.push(Some(AdamParamState {
+                            moment: AdamMoment::Fp32(Box::new(AdamFp32Moment {
+                                m: m.deep_copy()?,
+                                v: v.deep_copy()?,
+                            })),
+                            master,
+                        }));
+                    } else if master.is_some() {
+                        return Err(OptimError::InvalidConfig(format!(
+                            "found master weight '{kmaster}' without FP32 AdamW moments"
+                        )));
                     } else {
                         g_states.push(None);
                     }

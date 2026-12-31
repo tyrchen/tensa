@@ -119,6 +119,28 @@ struct SdpaFwdParams {
     uint _pad;
 };
 
+struct SdpaVarlenParams {
+    uint total_tokens;
+    uint n_heads;
+    uint kv_heads;
+    uint head_dim;
+    uint num_seqs;
+    uint max_seqlen;
+    float scale;
+    uint accumulate_kv;
+};
+
+struct SampleTopKTopPParams {
+    uint batch;
+    uint vocab;
+    uint top_k;
+    uint _pad0;
+    float temperature;
+    float top_p;
+    uint _pad1;
+    uint _pad2;
+};
+
 struct CopyRowsParams {
     uint rows;
     uint cols;
@@ -8565,5 +8587,614 @@ TENSA_KERNEL embed_bwd_scatter_add_f32(
             const float g = bf16_to_f32(__ldg(dy + static_cast<ulong>(s) * p.embed_dim + d)) * p.scale;
             d_table_f32[static_cast<ulong>(static_cast<uint>(tid)) * p.embed_dim + d] += g;
         }
+    }
+}
+
+// ============================================================================
+// 11. Single-Launch Varlen `cu_seqlens` Causal GQA SDPA Forward + Backward
+// ============================================================================
+
+static __device__ __forceinline__ uint2 train_find_varlen_bounds(
+    const uint* cu_seqlens,
+    uint tok,
+    uint hi_bound
+) {
+    uint lo = 0u;
+    uint hi = hi_bound;
+    while (lo + 1u < hi) {
+        uint mid = (lo + hi) >> 1;
+        if (__ldg(cu_seqlens + mid) <= tok) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return make_uint2(__ldg(cu_seqlens + lo), __ldg(cu_seqlens + lo + 1u));
+}
+
+TENSA_KERNEL_BOUNDS(32, 8) sdpa_fwd_causal_varlen_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* q,
+    const bf16_t* k,
+    const bf16_t* v,
+    const uint* cu_seqlens,
+    bf16_t* out,
+    float* lse_out,
+    const SdpaVarlenParams p
+) {
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint lane = thread_index_in_simdgroup();
+    const uint h = tgid.x;
+    const uint qi = tgid.y;
+    if (h >= p.n_heads || qi >= p.total_tokens) return;
+
+    const uint kv_h = h / (p.n_heads / p.kv_heads);
+    const uint hd = p.head_dim;
+    const uint hi_bound = (p.num_seqs > 0u) ? p.num_seqs : p.total_tokens;
+    const uint2 bnd = train_find_varlen_bounds(cu_seqlens, qi, hi_bound);
+    const uint k_start = bnd.x;
+    const uint k_end = qi + 1u;
+
+    const ulong q_base = (static_cast<ulong>(qi) * p.n_heads + h) * hd;
+    float q_reg[8];
+    float acc[8];
+    for (uint r = 0u; r < 8u; ++r) {
+        const uint d = lane + r * 32u;
+        q_reg[r] = (d < hd) ? bf16_to_f32(__ldg(q + q_base + d)) : 0.0f;
+        acc[r] = 0.0f;
+    }
+
+    float m_val = -1e30f;
+    float l_val = 0.0f;
+    for (uint kj = k_start; kj < k_end; ++kj) {
+        const ulong kv_base = (static_cast<ulong>(kj) * p.kv_heads + kv_h) * hd;
+        float dot = 0.0f;
+        for (uint r = 0u; r < 8u; ++r) {
+            const uint d = lane + r * 32u;
+            if (d < hd) {
+                dot = fmaf(q_reg[r], bf16_to_f32(__ldg(k + kv_base + d)), dot);
+            }
+        }
+        const float score = simd_sum(dot) * p.scale;
+        const float m_new = fmaxf(m_val, score);
+        const float alpha = (l_val > 0.0f) ? expf(m_val - m_new) : 0.0f;
+        const float w = expf(score - m_new);
+        l_val = l_val * alpha + w;
+        m_val = m_new;
+        for (uint r = 0u; r < 8u; ++r) {
+            const uint d = lane + r * 32u;
+            if (d < hd) {
+                acc[r] = fmaf(acc[r], alpha, w * bf16_to_f32(__ldg(v + kv_base + d)));
+            }
+        }
+    }
+
+    const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+    for (uint r = 0u; r < 8u; ++r) {
+        const uint d = lane + r * 32u;
+        if (d < hd) {
+            out[q_base + d] = f32_to_bf16(acc[r] * inv_l);
+        }
+    }
+    if (lane == 0u) {
+        lse_out[static_cast<ulong>(qi) * p.n_heads + h] =
+            (l_val > 0.0f) ? (m_val + logf(fmaxf(l_val, 1e-30f))) : 0.0f;
+    }
+}
+
+TENSA_KERNEL_BOUNDS(32, 8) sdpa_bwd_dq_varlen_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* q,
+    const bf16_t* k,
+    const bf16_t* v,
+    const bf16_t* o,
+    const bf16_t* do_in,
+    const uint* cu_seqlens,
+    bf16_t* dq,
+    float* lse_out,
+    float* delta_out,
+    const SdpaVarlenParams p
+) {
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint lane = thread_index_in_simdgroup();
+    const uint h = tgid.x;
+    const uint qi = tgid.y;
+    if (h >= p.n_heads || qi >= p.total_tokens) return;
+
+    const uint kv_h = h / (p.n_heads / p.kv_heads);
+    const uint hd = p.head_dim;
+    const uint hi_bound = (p.num_seqs > 0u) ? p.num_seqs : p.total_tokens;
+    const uint2 bnd = train_find_varlen_bounds(cu_seqlens, qi, hi_bound);
+    const uint k_start = bnd.x;
+    const uint k_end = qi + 1u;
+
+    const ulong q_base = (static_cast<ulong>(qi) * p.n_heads + h) * hd;
+    float q_reg[8];
+    float do_reg[8];
+    float dq_acc[8];
+    float d_dot = 0.0f;
+    for (uint r = 0u; r < 8u; ++r) {
+        const uint d = lane + r * 32u;
+        q_reg[r] = (d < hd) ? bf16_to_f32(__ldg(q + q_base + d)) : 0.0f;
+        do_reg[r] = (d < hd) ? bf16_to_f32(__ldg(do_in + q_base + d)) : 0.0f;
+        const float ov = (d < hd) ? bf16_to_f32(__ldg(o + q_base + d)) : 0.0f;
+        d_dot = fmaf(do_reg[r], ov, d_dot);
+        dq_acc[r] = 0.0f;
+    }
+    const float delta = simd_sum(d_dot);
+
+    float m_val = -1e30f;
+    float l_val = 0.0f;
+    for (uint kj = k_start; kj < k_end; ++kj) {
+        const ulong kv_base = (static_cast<ulong>(kj) * p.kv_heads + kv_h) * hd;
+        float dot = 0.0f;
+        for (uint r = 0u; r < 8u; ++r) {
+            const uint d = lane + r * 32u;
+            if (d < hd) dot = fmaf(q_reg[r], bf16_to_f32(__ldg(k + kv_base + d)), dot);
+        }
+        const float score = simd_sum(dot) * p.scale;
+        const float m_new = fmaxf(m_val, score);
+        const float alpha = (l_val > 0.0f) ? expf(m_val - m_new) : 0.0f;
+        l_val = l_val * alpha + expf(score - m_new);
+        m_val = m_new;
+    }
+    const float lse = (l_val > 0.0f) ? (m_val + logf(fmaxf(l_val, 1e-30f))) : 0.0f;
+    if (lane == 0u) {
+        const ulong stat_idx = static_cast<ulong>(qi) * p.n_heads + h;
+        lse_out[stat_idx] = lse;
+        delta_out[stat_idx] = delta;
+    }
+
+    for (uint kj = k_start; kj < k_end; ++kj) {
+        const ulong kv_base = (static_cast<ulong>(kj) * p.kv_heads + kv_h) * hd;
+        float qk = 0.0f;
+        float dp = 0.0f;
+        for (uint r = 0u; r < 8u; ++r) {
+            const uint d = lane + r * 32u;
+            if (d < hd) {
+                qk = fmaf(q_reg[r], bf16_to_f32(__ldg(k + kv_base + d)), qk);
+                dp = fmaf(do_reg[r], bf16_to_f32(__ldg(v + kv_base + d)), dp);
+            }
+        }
+        const float score = simd_sum(qk) * p.scale;
+        const float dp_sum = simd_sum(dp);
+        const float prob = expf(score - lse);
+        const float ds = prob * (dp_sum - delta) * p.scale;
+        for (uint r = 0u; r < 8u; ++r) {
+            const uint d = lane + r * 32u;
+            if (d < hd) {
+                dq_acc[r] = fmaf(ds, bf16_to_f32(__ldg(k + kv_base + d)), dq_acc[r]);
+            }
+        }
+    }
+    for (uint r = 0u; r < 8u; ++r) {
+        const uint d = lane + r * 32u;
+        if (d < hd) dq[q_base + d] = f32_to_bf16(dq_acc[r]);
+    }
+}
+
+TENSA_KERNEL_BOUNDS(32, 8) sdpa_bwd_dkv_varlen_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* q,
+    const bf16_t* k,
+    const bf16_t* v,
+    const bf16_t* do_in,
+    const float* lse_in,
+    const float* delta_in,
+    const uint* cu_seqlens,
+    float* dk_f32,
+    float* dv_f32,
+    const SdpaVarlenParams p
+) {
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint lane = thread_index_in_simdgroup();
+    const uint kv_h = tgid.x;
+    const uint kj = tgid.y;
+    if (kv_h >= p.kv_heads || kj >= p.total_tokens) return;
+
+    const uint gqa = p.n_heads / p.kv_heads;
+    const uint hd = p.head_dim;
+    const uint hi_bound = (p.num_seqs > 0u) ? p.num_seqs : p.total_tokens;
+    const uint2 bnd = train_find_varlen_bounds(cu_seqlens, kj, hi_bound);
+    const uint q_start = kj;
+    const uint q_end = bnd.y;
+
+    const ulong kv_base = (static_cast<ulong>(kj) * p.kv_heads + kv_h) * hd;
+    float k_reg[8];
+    float v_reg[8];
+    float dk_acc[8];
+    float dv_acc[8];
+    for (uint r = 0u; r < 8u; ++r) {
+        const uint d = lane + r * 32u;
+        k_reg[r] = (d < hd) ? bf16_to_f32(__ldg(k + kv_base + d)) : 0.0f;
+        v_reg[r] = (d < hd) ? bf16_to_f32(__ldg(v + kv_base + d)) : 0.0f;
+        dk_acc[r] = 0.0f;
+        dv_acc[r] = 0.0f;
+    }
+
+    for (uint g = 0u; g < gqa; ++g) {
+        const uint h = kv_h * gqa + g;
+        for (uint qi = q_start; qi < q_end; ++qi) {
+            const ulong q_base = (static_cast<ulong>(qi) * p.n_heads + h) * hd;
+            float qk = 0.0f;
+            float dp = 0.0f;
+            for (uint r = 0u; r < 8u; ++r) {
+                const uint d = lane + r * 32u;
+                if (d < hd) {
+                    qk = fmaf(bf16_to_f32(__ldg(q + q_base + d)), k_reg[r], qk);
+                    dp = fmaf(bf16_to_f32(__ldg(do_in + q_base + d)), v_reg[r], dp);
+                }
+            }
+            const ulong stat_idx = static_cast<ulong>(qi) * p.n_heads + h;
+            const float prob = expf(simd_sum(qk) * p.scale - __ldg(lse_in + stat_idx));
+            const float ds = prob * (simd_sum(dp) - __ldg(delta_in + stat_idx)) * p.scale;
+            for (uint r = 0u; r < 8u; ++r) {
+                const uint d = lane + r * 32u;
+                if (d < hd) {
+                    dk_acc[r] = fmaf(ds, bf16_to_f32(__ldg(q + q_base + d)), dk_acc[r]);
+                    dv_acc[r] = fmaf(prob, bf16_to_f32(__ldg(do_in + q_base + d)), dv_acc[r]);
+                }
+            }
+        }
+    }
+
+    for (uint r = 0u; r < 8u; ++r) {
+        const uint d = lane + r * 32u;
+        if (d < hd) {
+            if (p.accumulate_kv != 0u) {
+                dk_f32[kv_base + d] += dk_acc[r];
+                dv_f32[kv_base + d] += dv_acc[r];
+            } else {
+                dk_f32[kv_base + d] = dk_acc[r];
+                dv_f32[kv_base + d] = dv_acc[r];
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 12. On-GPU Batched Top-K / Top-P Categorical Sampler (Zero Logits D2H Copy)
+// ============================================================================
+
+TENSA_KERNEL_BOUNDS(256, 1) sample_top_k_top_p_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* logits,
+    const float* u_vals,
+    uint* out_tokens,
+    float* out_logprobs,
+    float* out_entropies,
+    const SampleTopKTopPParams p
+) {
+    const uint b = threadgroup_position_in_grid().x;
+    const uint tid = thread_index_in_threadgroup();
+    const uint sg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    if (b >= p.batch || p.vocab == 0u) return;
+
+    const bf16_t* row = logits + static_cast<ulong>(b) * p.vocab;
+    const bool is_greedy = (p.temperature == 0.0f);
+    const float inv_t = is_greedy ? 1.0f : (1.0f / p.temperature);
+
+    __shared__ float s_val[8];
+    __shared__ uint s_idx[8];
+    __shared__ float s_val2[8];
+    __shared__ float s_chunk[256];
+    __shared__ uint s_shared_u[4];
+    __shared__ float s_shared_f[6];
+
+    float l_max = -INFINITY;
+    uint l_argmax = p.vocab;
+    float l_min = INFINITY;
+    for (uint v = tid; v < p.vocab; v += 256u) {
+        const float sc = bf16_to_f32(__ldg(row + v)) * inv_t;
+        if (sc > l_max || (sc == l_max && v < l_argmax)) {
+            l_max = sc;
+            l_argmax = v;
+        }
+        if (sc < l_min) l_min = sc;
+    }
+    for (uint off = 16u; off > 0u; off >>= 1) {
+        const float o_max = simd_shuffle_down(l_max, off);
+        const uint o_idx = simd_shuffle_down(l_argmax, off);
+        if (o_max > l_max || (o_max == l_max && o_idx < l_argmax)) {
+            l_max = o_max;
+            l_argmax = o_idx;
+        }
+    }
+    const float sg_min = simd_min(l_min);
+    if (lane == 0u) {
+        s_val[sg] = l_max;
+        s_idx[sg] = l_argmax;
+        s_val2[sg] = sg_min;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float gmax = s_val[0];
+        uint gargmax = s_idx[0];
+        float gmin = s_val2[0];
+        for (uint i = 1u; i < 8u; ++i) {
+            if (s_val[i] > gmax || (s_val[i] == gmax && s_idx[i] < gargmax)) {
+                gmax = s_val[i];
+                gargmax = s_idx[i];
+            }
+            gmin = fminf(gmin, s_val2[i]);
+        }
+        s_shared_f[0] = gmax;
+        s_shared_f[1] = gmin;
+        s_shared_u[0] = (gargmax < p.vocab) ? gargmax : 0u;
+    }
+    __syncthreads();
+    const float global_max = s_shared_f[0];
+    const float global_min = s_shared_f[1];
+    const uint global_argmax = s_shared_u[0];
+
+    float l_sum = 0.0f;
+    float l_ps = 0.0f;
+    for (uint v = tid; v < p.vocab; v += 256u) {
+        const float d = bf16_to_f32(__ldg(row + v)) * inv_t - global_max;
+        const float e = expf(d);
+        l_sum += e;
+        l_ps = fmaf(e, d, l_ps);
+    }
+    const float sg_sum = simd_sum(l_sum);
+    const float sg_ps = simd_sum(l_ps);
+    if (lane == 0u) {
+        s_val[sg] = sg_sum;
+        s_val2[sg] = sg_ps;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float tot_sum = 0.0f;
+        float tot_ps = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) {
+            tot_sum += s_val[i];
+            tot_ps += s_val2[i];
+        }
+        const float safe_sum = fmaxf(tot_sum, 1e-30f);
+        const float log_z = logf(safe_sum);
+        s_shared_f[2] = safe_sum;
+        s_shared_f[3] = fmaxf(log_z - tot_ps / safe_sum, 0.0f);
+    }
+    __syncthreads();
+    const float sum_exp = s_shared_f[2];
+    const float full_entropy = s_shared_f[3];
+
+    if (is_greedy) {
+        if (tid == 0u) {
+            out_tokens[b] = global_argmax;
+            out_logprobs[b] = -logf(sum_exp);
+            out_entropies[b] = full_entropy;
+        }
+        return;
+    }
+
+    const bool use_topk = (p.top_k > 0u && p.top_k < p.vocab);
+    const bool use_topp = (p.top_p > 0.0f && p.top_p < 1.0f);
+
+    if (!use_topk && !use_topp) {
+        const float u_clamped = fminf(fmaxf(__ldg(u_vals + b), 0.0f), 0.9999999f);
+        const float target = u_clamped * sum_exp;
+        float running = 0.0f;
+        for (uint base = 0u; base < p.vocab; base += 256u) {
+            const uint v = base + tid;
+            const float w = (v < p.vocab)
+                ? expf(bf16_to_f32(__ldg(row + v)) * inv_t - global_max)
+                : 0.0f;
+            s_chunk[tid] = w;
+            const float csum = simd_sum(w);
+            if (lane == 0u) s_val[sg] = csum;
+            __syncthreads();
+            if (tid == 0u) {
+                float tot = 0.0f;
+                for (uint i = 0u; i < 8u; ++i) tot += s_val[i];
+                s_shared_f[4] = tot;
+                if (running + tot > target || base + 256u >= p.vocab) {
+                    float acc = running;
+                    uint chosen = (base + 255u < p.vocab) ? (base + 255u) : (p.vocab - 1u);
+                    const uint lim = (p.vocab - base < 256u) ? (p.vocab - base) : 256u;
+                    for (uint j = 0u; j < lim; ++j) {
+                        acc += s_chunk[j];
+                        if (acc > target) {
+                            chosen = base + j;
+                            break;
+                        }
+                    }
+                    out_tokens[b] = chosen;
+                    const float sc = bf16_to_f32(__ldg(row + chosen)) * inv_t;
+                    out_logprobs[b] = (sc - global_max) - logf(sum_exp);
+                    out_entropies[b] = full_entropy;
+                    s_shared_u[1] = 1u;
+                } else {
+                    s_shared_u[1] = 0u;
+                }
+            }
+            __syncthreads();
+            if (s_shared_u[1] != 0u) return;
+            running += s_shared_f[4];
+        }
+        return;
+    }
+
+    float lo_k = global_min, hi_k = global_max;
+    if (use_topk) {
+        for (uint it = 0u; it < 28u; ++it) {
+            const float mid = 0.5f * (lo_k + hi_k);
+            if (mid == lo_k || mid == hi_k) break;
+            uint l_cnt = 0u;
+            for (uint v = tid; v < p.vocab; v += 256u) {
+                if (bf16_to_f32(__ldg(row + v)) * inv_t > mid) l_cnt += 1u;
+            }
+            const uint sg_cnt = simd_sum(l_cnt);
+            if (lane == 0u) s_idx[sg] = sg_cnt;
+            __syncthreads();
+            if (tid == 0u) {
+                uint tot = 0u;
+                for (uint i = 0u; i < 8u; ++i) tot += s_idx[i];
+                s_shared_u[1] = tot;
+            }
+            __syncthreads();
+            if (s_shared_u[1] >= p.top_k) {
+                lo_k = mid;
+            } else {
+                hi_k = mid;
+            }
+        }
+    }
+
+    float lo_p = global_min, hi_p = global_max;
+    const float mass_target = p.top_p * sum_exp;
+    if (use_topp) {
+        for (uint it = 0u; it < 28u; ++it) {
+            const float mid = 0.5f * (lo_p + hi_p);
+            if (mid == lo_p || mid == hi_p) break;
+            float l_mass = 0.0f;
+            for (uint v = tid; v < p.vocab; v += 256u) {
+                const float sc = bf16_to_f32(__ldg(row + v)) * inv_t;
+                if (sc > mid) l_mass += expf(sc - global_max);
+            }
+            const float sg_mass = simd_sum(l_mass);
+            if (lane == 0u) s_val[sg] = sg_mass;
+            __syncthreads();
+            if (tid == 0u) {
+                float tot = 0.0f;
+                for (uint i = 0u; i < 8u; ++i) tot += s_val[i];
+                s_shared_f[4] = tot;
+            }
+            __syncthreads();
+            if (s_shared_f[4] >= mass_target) {
+                lo_p = mid;
+            } else {
+                hi_p = mid;
+            }
+        }
+    }
+
+    float s_lo = use_topk ? lo_k : lo_p;
+    float s_hi = use_topk ? hi_k : hi_p;
+    if (use_topk && use_topp && hi_p > hi_k) {
+        s_lo = lo_p;
+        s_hi = hi_p;
+    }
+
+    uint l_strict_cnt = 0u;
+    float l_strict_mass = 0.0f;
+    for (uint v = tid; v < p.vocab; v += 256u) {
+        const float sc = bf16_to_f32(__ldg(row + v)) * inv_t;
+        if (sc > s_hi) {
+            l_strict_cnt += 1u;
+            l_strict_mass += expf(sc - global_max);
+        }
+    }
+    const uint sg_scnt = simd_sum(l_strict_cnt);
+    const float sg_smass = simd_sum(l_strict_mass);
+    if (lane == 0u) {
+        s_idx[sg] = sg_scnt;
+        s_val[sg] = sg_smass;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        uint scnt = 0u;
+        float smass = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) {
+            scnt += s_idx[i];
+            smass += s_val[i];
+        }
+        const uint ties_k = use_topk ? ((p.top_k > scnt) ? (p.top_k - scnt) : 0u) : p.vocab;
+        uint ties_p = p.vocab;
+        if (use_topp) {
+            if (smass >= mass_target) {
+                ties_p = 0u;
+            } else {
+                const float w_cut = fmaxf(expf(s_lo - global_max), 1e-30f);
+                ties_p = static_cast<uint>(ceilf((mass_target - smass) / w_cut));
+                if (ties_p == 0u) ties_p = 1u;
+            }
+        }
+        uint ties = (ties_k < ties_p) ? ties_k : ties_p;
+        if (scnt == 0u && ties == 0u) ties = 1u;
+        s_shared_u[2] = ties;
+    }
+    __syncthreads();
+    const uint ties_to_keep = s_shared_u[2];
+
+    uint ties_seen = 0u;
+    float renorm_sum = 0.0f;
+    float renorm_ps = 0.0f;
+    for (uint base = 0u; base < p.vocab; base += 256u) {
+        const uint v = base + tid;
+        uint flag = 0u;
+        float w = 0.0f;
+        if (v < p.vocab) {
+            const float sc = bf16_to_f32(__ldg(row + v)) * inv_t;
+            const float d = sc - global_max;
+            if (sc > s_hi) {
+                flag = 2u;
+                w = expf(d);
+            } else if (sc >= s_lo) {
+                flag = 1u;
+                w = expf(d);
+            }
+        }
+        s_chunk[tid] = (flag == 2u) ? w : ((flag == 1u) ? -w : 0.0f);
+        __syncthreads();
+        if (tid == 0u) {
+            const uint lim = (p.vocab - base < 256u) ? (p.vocab - base) : 256u;
+            float c_sum = 0.0f;
+            float c_ps = 0.0f;
+            for (uint j = 0u; j < lim; ++j) {
+                const float val = s_chunk[j];
+                if (val > 0.0f) {
+                    const float sc = bf16_to_f32(__ldg(row + base + j)) * inv_t;
+                    c_sum += val;
+                    c_ps = fmaf(val, sc - global_max, c_ps);
+                } else if (val < 0.0f && ties_seen < ties_to_keep) {
+                    const float ww = -val;
+                    const float sc = bf16_to_f32(__ldg(row + base + j)) * inv_t;
+                    c_sum += ww;
+                    c_ps = fmaf(ww, sc - global_max, c_ps);
+                    ties_seen += 1u;
+                }
+            }
+            renorm_sum += c_sum;
+            renorm_ps += c_ps;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        const float safe_renorm = fmaxf(renorm_sum, 1e-30f);
+        const float log_renorm = logf(safe_renorm);
+        s_shared_f[4] = safe_renorm;
+        s_shared_f[5] = fmaxf(log_renorm - renorm_ps / safe_renorm, 0.0f);
+    }
+    __syncthreads();
+    const float safe_renorm = s_shared_f[4];
+    const float warped_entropy = s_shared_f[5];
+
+    if (tid == 0u) {
+        const float u_clamped = fminf(fmaxf(__ldg(u_vals + b), 0.0f), 0.9999999f);
+        const float target = u_clamped * safe_renorm;
+        float acc = 0.0f;
+        uint t_seen = 0u;
+        uint chosen = global_argmax;
+        for (uint v = 0u; v < p.vocab; ++v) {
+            const float sc = bf16_to_f32(__ldg(row + v)) * inv_t;
+            bool keep = false;
+            if (sc > s_hi) {
+                keep = true;
+            } else if (sc >= s_lo && t_seen < ties_to_keep) {
+                keep = true;
+                t_seen += 1u;
+            }
+            if (keep) {
+                chosen = v;
+                acc += expf(sc - global_max);
+                if (acc > target) break;
+            }
+        }
+        const float sc_c = bf16_to_f32(__ldg(row + chosen)) * inv_t;
+        out_tokens[b] = chosen;
+        out_logprobs[b] = (sc_c - global_max) - logf(safe_renorm);
+        out_entropies[b] = warped_entropy;
     }
 }

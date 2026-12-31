@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use tensa_core::{Backend, CommandList, DeviceBuffer};
-use tensa_ops::SdpaFwdParams;
+use tensa_ops::{SdpaFwdParams, SdpaVarlenParams};
 
 use crate::{
     error::{LmTrainError, Result},
@@ -67,8 +67,15 @@ pub(crate) struct DecoderLayerBuffers<'a, B: Backend> {
 
 /// Attention execution mode for one decoder layer forward pass.
 pub(crate) enum LayerAttnMode<'a, B: Backend> {
-    /// Block-diagonal packed causal SDPA over `segs` (training, router, cartridge).
+    /// Block-diagonal packed causal SDPA over `segs` (router, cartridge, multimodal).
     Packed { segs: &'a [PackedSeq] },
+    /// Single-launch varlen `cu_seqlens` causal SDPA (training forward & backward with fixed-bucket
+    /// whole-step CUDA Graph support).
+    PackedVarlen {
+        cu_seqlens: B::View<'a>,
+        num_seqs: usize,
+        max_seqlen: usize,
+    },
     /// Incremental KV-cache causal SDPA (inference engine & GRPO rollouts).
     KvCache {
         k_cache: &'a B::Buffer,
@@ -84,7 +91,7 @@ pub(crate) enum LayerAttnMode<'a, B: Backend> {
 /// `alpha = scale, beta = 1.0` (`clade:DES-574`), eliminating the intermediate `lora_delta` write
 /// and separate `add_scaled_bf16` pass. Falls back to `lora_delta + add_scaled_bf16` on Metal/CPU
 /// or unaligned/single-token shapes.
-fn encode_lora_proj_add<B: Backend>(
+pub(crate) fn encode_lora_proj_add<B: Backend>(
     model: &CausalLmModel<B>,
     batch: &mut B::Batch,
     x: B::View<'_>,
@@ -189,7 +196,6 @@ pub(crate) fn encode_decoder_layer_forward<B: Backend>(
     let d = cfg.hidden_size;
     let q_dim = cfg.q_dim();
     let kv_dim = cfg.kv_dim();
-    let inter = cfg.intermediate_size;
     let is_cuda = model.is_cuda;
     let dummy = model.dummy_bias.view();
     let dq_scratch = bufs.dequant_w_scratch.map(DeviceBuffer::view);
@@ -366,6 +372,33 @@ pub(crate) fn encode_decoder_layer_forward<B: Backend>(
             }
             batch.barrier()?;
         }
+        LayerAttnMode::PackedVarlen {
+            cu_seqlens,
+            num_seqs,
+            max_seqlen,
+        } => {
+            let vp = SdpaVarlenParams {
+                total_tokens: s as u32,
+                n_heads: n_heads as u32,
+                kv_heads: cfg.num_key_value_heads as u32,
+                head_dim: cfg.head_dim as u32,
+                num_seqs: num_seqs as u32,
+                max_seqlen: max_seqlen as u32,
+                scale: cfg.attn_scale(),
+                accumulate_kv: 0,
+            };
+            ops.sdpa_fwd_causal_varlen_bf16(
+                batch,
+                bufs.q_rot.view(),
+                bufs.k_rot.view(),
+                bufs.v.view(),
+                cu_seqlens,
+                bufs.attn_out.view(),
+                bufs.lse.view(),
+                &vp,
+            )?;
+            batch.barrier()?;
+        }
         LayerAttnMode::KvCache {
             k_cache,
             v_cache,
@@ -460,6 +493,30 @@ pub(crate) fn encode_decoder_layer_forward<B: Backend>(
     };
     ops.add_scaled_bf16(batch, h_in, o_post, bufs.h_mid.view(), 1.0, s * d)?;
     batch.barrier()?;
+
+    encode_decoder_mlp_forward(model, layer, bufs, lora, batch, h_out, s)
+}
+
+/// Encodes ONLY the MLP half of one dense decoder layer forward pass (`post_attention_layernorm`
+/// -> `gate/up` + optional LoRA -> SwiGLU/GeGLU -> optional `down_proj` + residual add) starting
+/// from `bufs.h_mid`. Used by `CheckpointingMode::Selective` backward to skip attention recompute.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_decoder_mlp_forward<B: Backend>(
+    model: &CausalLmModel<B>,
+    layer: &CausalDecoderLayer<B>,
+    bufs: &DecoderLayerBuffers<'_, B>,
+    lora: Option<&LayerLoraAdd<'_, B>>,
+    batch: &mut B::Batch,
+    h_out: Option<B::View<'_>>,
+    s: usize,
+) -> Result<()> {
+    let cfg = &model.config;
+    let ops = &model.ops;
+    let d = cfg.hidden_size;
+    let inter = cfg.intermediate_size;
+    let is_cuda = model.is_cuda;
+    let dummy = model.dummy_bias.view();
+    let dq_scratch = bufs.dequant_w_scratch.map(DeviceBuffer::view);
 
     // 7. Pre-MLP RMSNorm
     ops.rmsnorm_bf16(

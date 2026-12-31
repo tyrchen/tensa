@@ -53,16 +53,57 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
         DetectedDatasetKind::Asr => "nano".to_owned(),
         _ => plan.recommended_model.clone(),
     });
+    /// Parse `--micro-batch auto | <N>` for `tensa train auto`.
+    fn parse_auto_usize(raw: &str, flag: &str, allow_zero: bool) -> Result<Option<usize>> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(None);
+        }
+        let val = trimmed.parse::<usize>().with_context(|| {
+            format!("invalid `{flag} {raw}`: expected `auto` or non-negative integer")
+        })?;
+        if !allow_zero && val == 0 {
+            bail!("invalid `{flag} 0`: must be `auto` or >= 1");
+        }
+        Ok(Some(val))
+    }
+
+    fn detect_local_supports_fp8() -> bool {
+        let Ok(backend) = tensa::DefaultBackend::open() else {
+            return false;
+        };
+        let caps = backend.caps();
+        caps.kind == tensa_core::DeviceKind::Cuda
+            && caps
+                .compute_capability
+                .is_some_and(|(maj, min)| maj > 8 || (maj == 8 && min >= 9))
+    }
+
+    fn estimate_model_params(chosen_model: &str) -> u64 {
+        // Prefer exact parameter count directly from local `config.json` whenever resolvable.
+        if let Ok(model_dir) = resolve_causal_lm_dir(chosen_model)
+            && let Ok(exact) = count_model_params_from_config_json(&model_dir.join("config.json"))
+        {
+            return exact;
+        }
+        let lower = chosen_model.to_ascii_lowercase();
+        if lower.contains("3b") || lower.contains("4b") {
+            3_000_000_000_u64
+        } else if lower.contains("7b") || lower.contains("8b") {
+            7_000_000_000_u64
+        } else if lower.contains("1.7b") || lower.contains("1.5b") {
+            1_700_000_000_u64
+        } else {
+            600_000_000_u64
+        }
+    }
+
+    let checkpointing: CheckpointingMode = args.checkpointing.parse()?;
+    let micro_batch_override = parse_auto_usize(&args.micro_batch, "--micro-batch", false)?;
+    let pack_tokens_override = parse_auto_usize(&args.pack_tokens, "--pack-tokens", true)?;
     let deployment = super::dispatch::parse_deployment_target(&args.deployment)?;
-    let approx_params = if chosen_model.contains("3b") || chosen_model.contains("4b") {
-        3_000_000_000_u64
-    } else if chosen_model.contains("7b") || chosen_model.contains("8b") {
-        7_000_000_000_u64
-    } else if chosen_model.contains("1.7b") || chosen_model.contains("1.5b") {
-        1_700_000_000_u64
-    } else {
-        600_000_000_u64
-    };
+    let approx_params = estimate_model_params(&chosen_model);
+    let supports_fp8 = detect_local_supports_fp8();
     let (smart_rec, compute_plan) = super::dispatch::plan_auto_compute(
         &SmartTrainRequest {
             dataset_kind: kind,
@@ -73,7 +114,7 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
             deployment,
             has_online_teacher: args.teacher.is_some(),
             has_offline_teacher_cache: args.teacher_cache.is_some(),
-            supports_fp8: false,
+            supports_fp8,
         },
         &args.compute,
     )?;
@@ -159,6 +200,7 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
         run_train_full(TrainFullArgs {
             model: chosen_model.clone(),
             data: data_path,
+            eval_data: args.eval_data,
             out: args.out.clone(),
             checkpoint_dir: args.checkpoint_dir,
             resume: args.resume,
@@ -167,6 +209,11 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
             freeze_embeddings: false,
             epochs: args.epochs.unwrap_or(smart_rec.epochs),
             batch: smart_rec.batch_size,
+            micro_batch: micro_batch_override.unwrap_or(smart_rec.micro_batch),
+            pack_tokens: pack_tokens_override.unwrap_or(0),
+            checkpointing: checkpointing.to_string(),
+            early_stop_patience: 2,
+            eval_every_steps: args.eval_every_steps.unwrap_or(0),
             max_seq_len: args.max_seq_len.unwrap_or(smart_rec.max_seq_len),
             system: args.system,
             lr: smart_rec.lr,
@@ -484,6 +531,7 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
     job_cfg.resume = args.resume;
     job_cfg.targets = args.targets;
     job_cfg.neftune_alpha = args.neftune;
+    job_cfg.checkpointing = checkpointing;
     if let Some(ev_steps) = args.eval_every_steps {
         job_cfg.eval_every_steps = ev_steps;
     }
@@ -491,6 +539,70 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
     if eval_examples.is_some() {
         job_cfg.val_ratio = 0.0;
     }
+
+    // Physical pre-flight probe & auto-tuning when `--micro-batch auto` or `--pack-tokens auto`.
+    if micro_batch_override.is_none() || pack_tokens_override.is_none() {
+        let sample_n = tok_ds.len().min(job_cfg.batch_size.max(4)).min(8);
+        let probe_examples: Vec<CausalExample> = (0..sample_n)
+            .filter_map(|i| tok_ds.get_example(i))
+            .collect();
+        if !probe_examples.is_empty() {
+            let parsed_targets = LmLoraTarget::parse_spec(&job_cfg.targets)?;
+            let probe_lora_cfg = CausalLoraConfig {
+                rank: job_cfg.rank,
+                alpha: job_cfg.alpha,
+                targets: parsed_targets,
+                weight_decay: job_cfg.weight_decay,
+                lora_plus_b_lr_ratio: job_cfg.lora_plus,
+                optimizer_8bit: job_cfg.optim_8bit,
+                seed: job_cfg.seed,
+                checkpointing,
+                ..CausalLoraConfig::default()
+            };
+            if let Ok(mut probe_trainer) =
+                CausalLoraTrainer::new(Arc::clone(&model), probe_lora_cfg)
+            {
+                let probe_cfg = PreFlightProbeConfig {
+                    initial_micro_batch: job_cfg.micro_batch.max(1).min(probe_examples.len()),
+                    probe_steps: 2,
+                    run_lr_finder: false,
+                    total_dataset_tokens: tok_ds.meta().total_tokens,
+                    ..PreFlightProbeConfig::default()
+                };
+                if let Ok(rep) =
+                    run_preflight_probe(&mut probe_trainer, &probe_examples, &probe_cfg)
+                {
+                    if micro_batch_override.is_none() {
+                        job_cfg.micro_batch = rep.recommended_micro_batch.min(job_cfg.batch_size);
+                    }
+                    if pack_tokens_override.is_none() {
+                        job_cfg.pack_tokens =
+                            (refined.max_seq_len * job_cfg.micro_batch).clamp(512, 4096);
+                    }
+                    let mut out = io::stdout().lock();
+                    let _ = writeln!(
+                        out,
+                        "  preflight      : micro_batch={} pack_tokens={} checkpointing={} \
+                         (resolved={}) | {:.0} tok/s (est epoch {:.1}s, oom_backoffs={})",
+                        job_cfg.micro_batch,
+                        job_cfg.pack_tokens,
+                        checkpointing,
+                        probe_trainer.resolved_checkpointing(),
+                        rep.measured_tok_per_sec,
+                        rep.estimated_epoch_secs,
+                        rep.oom_backoffs,
+                    );
+                }
+            }
+        }
+    }
+    if let Some(mb) = micro_batch_override {
+        job_cfg.micro_batch = mb.min(job_cfg.batch_size.max(1));
+    }
+    if let Some(pt) = pack_tokens_override {
+        job_cfg.pack_tokens = pt;
+    }
+
     let cancel = AtomicBool::new(false);
 
     let report = run_sft_job_dataset(

@@ -2,11 +2,12 @@
 #![forbid(unsafe_code)]
 
 use tensa_core::{Backend, CommandList, DeviceBuffer};
-use tensa_ops::{SdpaBwdParams, SdpaMaskMode};
+use tensa_ops::SdpaVarlenParams;
 
-use super::{CausalLoraTrainer, LoraParam, PackedSeq};
+use super::{CausalLoraTrainer, LoraParam};
 use crate::{
-    decoder::{DecoderLayerBuffers, LayerAttnMode, encode_decoder_layer_forward},
+    checkpointing::LayerSavedActivations,
+    decoder::{LayerAttnMode, encode_decoder_layer_forward, encode_decoder_mlp_forward},
     error::Result,
 };
 
@@ -17,9 +18,10 @@ impl<B: Backend> CausalLoraTrainer<B> {
         batch: &mut B::Batch,
         ids_i32: B::View<'_>,
         pos_ids: B::View<'_>,
-        segs: &[PackedSeq],
+        cu_seqlens: B::View<'_>,
         s: usize,
         apply_lora: bool,
+        save_activations: bool,
         neftune_noise: Option<(B::View<'_>, f32)>,
     ) -> Result<()> {
         let cfg = &self.model.config;
@@ -64,9 +66,10 @@ impl<B: Backend> CausalLoraTrainer<B> {
                 h_in,
                 Some(h_out),
                 B::reborrow(pos_ids),
-                segs,
+                B::reborrow(cu_seqlens),
                 s,
                 apply_lora,
+                save_activations,
             )?;
         }
 
@@ -92,31 +95,16 @@ impl<B: Backend> CausalLoraTrainer<B> {
         h_in: B::View<'_>,
         h_out: Option<B::View<'_>>,
         pos_ids: B::View<'_>,
-        segs: &[PackedSeq],
+        cu_seqlens: B::View<'_>,
         s: usize,
         apply_lora: bool,
+        use_layer_cache: bool,
     ) -> Result<()> {
         let ts = &self.scratch;
-        let bufs = DecoderLayerBuffers {
-            x_norm: &ts.x_norm,
-            q_raw: &ts.q_raw,
-            q_normed: &ts.q_normed,
-            q_rot: &ts.q_rot,
-            k_raw: &ts.k_raw,
-            k_normed: &ts.k_normed,
-            k_rot: &ts.k_rot,
-            v: &ts.v,
-            attn_out: &ts.attn_out,
-            lse: &ts.lse,
-            o_out: &ts.o_out,
-            h_mid: &ts.h_mid,
-            mlp_norm: &ts.mlp_norm,
-            gate: &ts.gate,
-            up: &ts.up,
-            mlp_act: &ts.mlp_act,
-            down_out: &ts.down_out,
-            post_ffn_tmp: &ts.d_mlp_norm,
-            dequant_w_scratch: ts.dequant_w_scratch.as_ref(),
+        let bufs = if use_layer_cache {
+            ts.layer_decoder_bufs(l)
+        } else {
+            ts.shared_decoder_bufs()
         };
         let lora_add = apply_lora.then(|| {
             self.layers[l].as_layer_lora_add(self.config.scale(), &ts.lora_u, &ts.lora_delta)
@@ -127,7 +115,11 @@ impl<B: Backend> CausalLoraTrainer<B> {
             &self.rope,
             &bufs,
             lora_add.as_ref(),
-            LayerAttnMode::Packed { segs },
+            LayerAttnMode::PackedVarlen {
+                cu_seqlens,
+                num_seqs: 0,
+                max_seqlen: s,
+            },
             batch,
             h_in,
             h_out,
@@ -142,7 +134,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
         batch: &mut B::Batch,
         l: usize,
         pos_ids: B::View<'_>,
-        segs: &[PackedSeq],
+        cu_seqlens: B::View<'_>,
         s: usize,
         propagate_dh: bool,
     ) -> Result<()> {
@@ -157,26 +149,47 @@ impl<B: Backend> CausalLoraTrainer<B> {
         let inter = cfg.intermediate_size;
         let scale = self.config.scale();
         let dq_scratch = ts.dequant_w_scratch.as_ref().map(DeviceBuffer::view);
+        let bufs = ts.layer_decoder_bufs(l);
 
-        // 1. Recompute layer `l` forward activations up to `mlp_act` (`h_out = None` skips unused
-        //    `down_proj` + residual add).
-        self.encode_layer_forward(
-            batch,
-            l,
-            ts.layer_inputs[l].view(),
-            None,
-            B::reborrow(pos_ids),
-            segs,
-            s,
-            true,
-        )?;
+        // 1. Recompute only what is not saved by `CheckpointingMode`:
+        //    - `None` (Full ckpt): full layer forward (`h_out = None`)
+        //    - `AttnOnly` (Selective): MLP half only from cached `h_mid`
+        //    - `Full` (Off / uncheckpointed EveryK): zero recomputation!
+        match &ts.layer_caches[l] {
+            LayerSavedActivations::None => {
+                self.encode_layer_forward(
+                    batch,
+                    l,
+                    ts.layer_inputs[l].view(),
+                    None,
+                    B::reborrow(pos_ids),
+                    B::reborrow(cu_seqlens),
+                    s,
+                    true,
+                    false,
+                )?;
+            }
+            LayerSavedActivations::AttnOnly(_) => {
+                let lora_add = self.layers[l].as_layer_lora_add(scale, &ts.lora_u, &ts.lora_delta);
+                encode_decoder_mlp_forward(
+                    &self.model,
+                    layer,
+                    &bufs,
+                    Some(&lora_add),
+                    batch,
+                    None,
+                    s,
+                )?;
+            }
+            LayerSavedActivations::Full(_) => {}
+        }
 
         // 2. MLP backward: optional `post_feedforward_layernorm` -> `down_proj` -> `swiglu/geglu`
         //    -> `gate/up` -> `post_attention_layernorm`
         let dy_down = if let Some(ref post_ffn) = layer.post_feedforward_layernorm {
             ops.rmsnorm_bwd_bf16(
                 batch,
-                ts.down_out.view(),
+                bufs.down_out.view(),
                 post_ffn.view(),
                 ts.dh.view(),
                 ts.d_mlp_norm.view(),
@@ -206,7 +219,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
         if let Some(ref lp) = lora.down {
             self.encode_lora_bwd(
                 batch,
-                ts.mlp_act.view(),
+                bufs.mlp_act.view(),
                 dy_down,
                 lp,
                 ts.d_mlp_act.view(),
@@ -218,8 +231,8 @@ impl<B: Backend> CausalLoraTrainer<B> {
         if cfg.use_geglu() {
             ops.geglu_bwd_bf16(
                 batch,
-                ts.gate.view(),
-                ts.up.view(),
+                bufs.gate.view(),
+                bufs.up.view(),
                 ts.d_mlp_act.view(),
                 ts.d_gate.view(),
                 ts.d_up.view(),
@@ -228,8 +241,8 @@ impl<B: Backend> CausalLoraTrainer<B> {
         } else {
             ops.swiglu_bwd_bf16(
                 batch,
-                ts.gate.view(),
-                ts.up.view(),
+                bufs.gate.view(),
+                bufs.up.view(),
                 ts.d_mlp_act.view(),
                 ts.d_gate.view(),
                 ts.d_up.view(),
@@ -265,7 +278,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
         if let Some(ref lp) = lora.gate {
             self.encode_lora_bwd(
                 batch,
-                ts.mlp_norm.view(),
+                bufs.mlp_norm.view(),
                 ts.d_gate.view(),
                 lp,
                 ts.d_mlp_norm.view(),
@@ -276,7 +289,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
         if let Some(ref lp) = lora.up {
             self.encode_lora_bwd(
                 batch,
-                ts.mlp_norm.view(),
+                bufs.mlp_norm.view(),
                 ts.d_up.view(),
                 lp,
                 ts.d_mlp_norm.view(),
@@ -289,7 +302,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
         // ...)`)
         ops.rmsnorm_bwd_bf16(
             batch,
-            ts.h_mid.view(),
+            bufs.h_mid.view(),
             layer.post_attention_layernorm.view(),
             ts.d_mlp_norm.view(),
             ts.dh.view(),
@@ -301,12 +314,12 @@ impl<B: Backend> CausalLoraTrainer<B> {
         )?;
         batch.barrier()?;
 
-        // 3. Attention backward: optional `post_attention_subnorm` -> `o_proj` -> `sdpa_bwd` ->
-        //    `rope_bwd` -> optional QK-norm bwd -> Q/K/V
+        // 3. Attention backward: optional `post_attention_subnorm` -> `o_proj` -> `sdpa_bwd_varlen`
+        //    -> `rope_bwd` -> optional QK-norm bwd -> Q/K/V
         let dy_o = if let Some(ref post_attn) = layer.post_attention_subnorm {
             ops.rmsnorm_bwd_bf16(
                 batch,
-                ts.o_out.view(),
+                bufs.o_out.view(),
                 post_attn.view(),
                 ts.dh.view(),
                 ts.d_mlp_norm.view(),
@@ -336,7 +349,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
         if let Some(ref lp) = lora.o {
             self.encode_lora_bwd(
                 batch,
-                ts.attn_out.view(),
+                bufs.attn_out.view(),
                 dy_o,
                 lp,
                 ts.d_attn_out.view(),
@@ -345,49 +358,31 @@ impl<B: Backend> CausalLoraTrainer<B> {
             )?;
         }
 
-        let n_heads = cfg.num_attention_heads;
-        for seg in segs {
-            let sdpa_bwd_p = SdpaBwdParams {
-                q_len: seg.len as u32,
-                kv_len: seg.len as u32,
-                n_heads: n_heads as u32,
-                kv_heads: cfg.num_key_value_heads as u32,
-                head_dim: cfg.head_dim as u32,
-                mask_mode: SdpaMaskMode::Causal as u32,
-                split_or_window: 0,
-                accumulate_kv: 0,
-                scale: cfg.attn_scale(),
-                _pad0: 1,
-                _pad1: 0,
-                _pad2: 0,
-            };
-            ops.sdpa_bwd_bf16(
-                batch,
-                ts.q_rot
-                    .slice(seg.offset * q_dim * 2, seg.len * q_dim * 2)?,
-                ts.k_rot
-                    .slice(seg.offset * kv_dim * 2, seg.len * kv_dim * 2)?,
-                ts.v.slice(seg.offset * kv_dim * 2, seg.len * kv_dim * 2)?,
-                ts.attn_out
-                    .slice(seg.offset * q_dim * 2, seg.len * q_dim * 2)?,
-                ts.d_attn_out
-                    .slice(seg.offset * q_dim * 2, seg.len * q_dim * 2)?,
-                ts.d_qr.slice(seg.offset * q_dim * 2, seg.len * q_dim * 2)?,
-                Some(
-                    ts.d_qr_f32
-                        .slice(seg.offset * q_dim * 4, seg.len * q_dim * 4)?,
-                ),
-                ts.lse
-                    .slice(seg.offset * n_heads * 4, seg.len * n_heads * 4)?,
-                ts.sdpa_delta
-                    .slice(seg.offset * n_heads * 4, seg.len * n_heads * 4)?,
-                ts.d_kr_f32
-                    .slice(seg.offset * kv_dim * 4, seg.len * kv_dim * 4)?,
-                ts.d_v_f32
-                    .slice(seg.offset * kv_dim * 4, seg.len * kv_dim * 4)?,
-                &sdpa_bwd_p,
-            )?;
-        }
+        let vp = SdpaVarlenParams {
+            total_tokens: s as u32,
+            n_heads: cfg.num_attention_heads as u32,
+            kv_heads: cfg.num_key_value_heads as u32,
+            head_dim: cfg.head_dim as u32,
+            num_seqs: 0,
+            max_seqlen: s as u32,
+            scale: cfg.attn_scale(),
+            accumulate_kv: 0,
+        };
+        ops.sdpa_bwd_varlen_bf16(
+            batch,
+            bufs.q_rot.view(),
+            bufs.k_rot.view(),
+            bufs.v.view(),
+            bufs.attn_out.view(),
+            ts.d_attn_out.view(),
+            cu_seqlens,
+            ts.d_qr.view(),
+            bufs.lse.view(),
+            ts.sdpa_delta.view(),
+            ts.d_kr_f32.view(),
+            ts.d_v_f32.view(),
+            &vp,
+        )?;
         batch.barrier()?;
 
         ops.f32_to_bf16(batch, ts.d_kr_f32.view(), ts.d_kr_bf16.view(), s * kv_dim)?;
@@ -421,7 +416,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
         let d_q_view = if let Some(ref qn) = layer.q_norm {
             ops.rmsnorm_bwd_bf16(
                 batch,
-                ts.q_raw.view(),
+                bufs.q_raw.view(),
                 qn.view(),
                 ts.d_qn.view(),
                 ts.d_q.view(),
@@ -438,7 +433,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
         let d_k_view = if let Some(ref kn) = layer.k_norm {
             ops.rmsnorm_bwd_bf16(
                 batch,
-                ts.k_raw.view(),
+                bufs.k_raw.view(),
                 kn.view(),
                 ts.d_kn.view(),
                 ts.d_k.view(),
@@ -498,7 +493,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
         if let Some(ref lp) = lora.q {
             self.encode_lora_bwd_opt_dx(
                 batch,
-                ts.x_norm.view(),
+                bufs.x_norm.view(),
                 d_q_view,
                 lp,
                 propagate_dh.then(|| ts.d_x_norm.view()),
@@ -509,7 +504,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
         if let Some(ref lp) = lora.k {
             self.encode_lora_bwd_opt_dx(
                 batch,
-                ts.x_norm.view(),
+                bufs.x_norm.view(),
                 d_k_view,
                 lp,
                 propagate_dh.then(|| ts.d_x_norm.view()),
@@ -520,7 +515,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
         if let Some(ref lp) = lora.v {
             self.encode_lora_bwd_opt_dx(
                 batch,
-                ts.x_norm.view(),
+                bufs.x_norm.view(),
                 ts.d_v_bf16.view(),
                 lp,
                 propagate_dh.then(|| ts.d_x_norm.view()),
