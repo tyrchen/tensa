@@ -575,6 +575,39 @@ impl<B: Backend> PagedKvCache<B> {
         }
     }
 
+    /// Invalidates all cached prefix KV blocks and rotates the cryptographic radix root seed for
+    /// a new adapter revision (`adapter_tag`), returning the number of invalidated cold blocks.
+    ///
+    /// Guarantees `free_blocks == total_blocks && active_blocks == 0 && cached_cold_blocks == 0`
+    /// upon return so zero stale KV entries can ever leak across LoRA weight updates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LmTrainError::Config`] if any sequence still holds active KV block leases.
+    pub fn invalidate_for_revision(
+        &self,
+        model_fingerprint: &[u8],
+        adapter_tag: &str,
+    ) -> Result<usize> {
+        let mut core = self.core.lock().unwrap_or_else(PoisonError::into_inner);
+        if core.active_count > 0 {
+            return Err(LmTrainError::Config(format!(
+                "cannot invalidate PagedKvCache for revision `{adapter_tag}` while {} active KV \
+                 blocks are still leased",
+                core.active_count
+            )));
+        }
+        let new_root = BlockHash::root_seed(model_fingerprint, self.kv_dtype, adapter_tag);
+        let drained = core.radix.reset_root_seed(new_root);
+        let invalidated = drained.len();
+        for id in drained {
+            core.states[id.as_usize()] = BlockSlotState::Free;
+            core.free_list.push_back(id);
+        }
+        core.verify_invariants()?;
+        Ok(invalidated)
+    }
+
     /// Returns a consistent snapshot of block accounting and prefix-cache telemetry.
     #[must_use]
     pub fn stats(&self) -> PagedKvStats {

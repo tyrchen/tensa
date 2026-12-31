@@ -102,6 +102,11 @@ pub(super) fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
         return Ok(());
     }
 
+    let no_cuda_graph = matches!(
+        recipe.graph.cuda_graph.trim().to_ascii_lowercase().as_str(),
+        "off" | "false" | "0" | "disabled"
+    );
+
     match recipe.method {
         TrainMethodV2::Auto => run_train_auto(TrainAutoArgs {
             data: PathBuf::from(recipe.data.train_path),
@@ -128,6 +133,7 @@ pub(super) fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                 "auto".to_owned()
             },
             checkpointing: "auto".to_owned(),
+            no_cuda_graph,
             targets: recipe.model.targets,
             neftune: recipe.train.neftune_alpha,
             eval_every_steps: (recipe.train.eval_every_steps > 0)
@@ -177,6 +183,7 @@ pub(super) fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                 micro_batch: recipe.train.micro_batch,
                 pack_tokens: recipe.data.pack_tokens,
                 checkpointing: "auto".to_owned(),
+                no_cuda_graph,
                 max_seq_len: recipe.data.max_seq_len,
                 raw_prompt: false,
                 system: recipe.data.system,
@@ -227,6 +234,7 @@ pub(super) fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                     micro_batch: recipe.train.micro_batch,
                     pack_tokens: recipe.data.pack_tokens,
                     checkpointing: "auto".to_owned(),
+                    no_cuda_graph,
                     early_stop_patience: recipe.train.early_stop_patience,
                     eval_every_steps: recipe.train.eval_every_steps,
                     max_seq_len: recipe.data.max_seq_len,
@@ -541,6 +549,7 @@ pub(super) fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                     micro_batch: recipe.train.micro_batch,
                     pack_tokens: recipe.data.pack_tokens,
                     checkpointing: "auto".to_owned(),
+                    no_cuda_graph,
                     early_stop_patience: recipe.train.early_stop_patience,
                     eval_every_steps: recipe.train.eval_every_steps,
                     max_seq_len: recipe.data.max_seq_len,
@@ -742,6 +751,7 @@ pub(super) fn run_train_sweep(args: TrainSweepArgs) -> Result<()> {
             micro_batch: cfg.micro_batch,
             pack_tokens: cfg.pack_tokens,
             checkpointing: tensa_lm_train::CheckpointingMode::Auto,
+            cuda_graph: true,
             val_ratio: if eval_examples.is_some() { 0.0 } else { 0.1 },
             early_stop_patience: cfg.early_stop_patience,
             compare_samples: 0,

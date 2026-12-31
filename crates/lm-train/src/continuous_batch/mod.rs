@@ -46,6 +46,7 @@ use crate::{
     paged_kv::{BlockLease, PagedKvCache, compute_auto_kv_blocks},
     prefix_cache::BlockHash,
     sampler::{SamplingParams, sample_from_logits_f64},
+    shared_bridge::SharedLoraOverlay,
 };
 
 struct PendingEntry {
@@ -89,12 +90,14 @@ impl SequenceState {
 
 /// High-concurrency Continuous Batching inference engine wrapping a shared [`CausalLmModel`].
 pub struct ContinuousBatchEngine<B: Backend> {
-    model: Arc<CausalLmModel<B>>,
-    paged_ops: SharedPagedInferOps<B>,
+    pub(in crate::continuous_batch) model: Arc<CausalLmModel<B>>,
+    pub(in crate::continuous_batch) paged_ops: SharedPagedInferOps<B>,
     config: ContinuousBatchConfig,
-    rope: RopeCache<B>,
-    kv_cache: PagedKvCache<B>,
-    ws: BatchWorkspace<B>,
+    pub(in crate::continuous_batch) rope: RopeCache<B>,
+    pub(in crate::continuous_batch) kv_cache: PagedKvCache<B>,
+    pub(in crate::continuous_batch) ws: BatchWorkspace<B>,
+    pub(in crate::continuous_batch) lora_overlay: Option<SharedLoraOverlay<B>>,
+    pub(in crate::continuous_batch) kv_invalidations: u64,
     next_request_id: u64,
     waiting: VecDeque<PendingEntry>,
     active: Vec<SequenceState>,
@@ -159,7 +162,7 @@ impl<B: Backend> fmt::Debug for ContinuousBatchEngine<B> {
     }
 }
 
-fn model_radix_fingerprint<B: Backend>(model: &CausalLmModel<B>) -> Vec<u8> {
+pub(super) fn model_radix_fingerprint<B: Backend>(model: &CausalLmModel<B>) -> Vec<u8> {
     let cfg = &model.config;
     let src = model
         .source_dir()
@@ -316,6 +319,8 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
             rope,
             kv_cache,
             ws,
+            lora_overlay: None,
+            kv_invalidations: 0,
             next_request_id: 1,
             waiting: VecDeque::new(),
             active: Vec::new(),
@@ -630,6 +635,13 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
             } else {
                 (self.ws.h_b.view(), self.ws.h_a.view())
             };
+            let layer_lora = self.lora_overlay.as_ref().and_then(|ov| {
+                self.ws
+                    .lora_u
+                    .as_ref()
+                    .zip(self.ws.lora_delta.as_ref())
+                    .and_then(|(u, dl)| ov.layer_lora_add(l, u, dl))
+            });
             encode_paged_decoder_layer(
                 &self.model,
                 &self.paged_ops,
@@ -637,6 +649,7 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
                 &self.rope,
                 &self.kv_cache,
                 &self.ws,
+                layer_lora.as_ref(),
                 l,
                 &mut batch,
                 h_in,
@@ -837,6 +850,13 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
             } else {
                 (self.ws.h_b.view(), self.ws.h_a.view())
             };
+            let layer_lora = self.lora_overlay.as_ref().and_then(|ov| {
+                self.ws
+                    .lora_u
+                    .as_ref()
+                    .zip(self.ws.lora_delta.as_ref())
+                    .and_then(|(u, dl)| ov.layer_lora_add(l, u, dl))
+            });
             encode_paged_decoder_layer(
                 &self.model,
                 &self.paged_ops,
@@ -844,6 +864,7 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
                 &self.rope,
                 &self.kv_cache,
                 &self.ws,
+                layer_lora.as_ref(),
                 l,
                 &mut batch,
                 h_in,

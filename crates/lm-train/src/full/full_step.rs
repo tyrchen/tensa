@@ -1,0 +1,405 @@
+//! Full-step single-graph SFT training (Forward + 1 MiB CCE + Checkpointed Backward + GradNorm +
+//! Clip + Guarded Step Advance + AdamW + BF16 Sync + ZeroGrad in ONE `cuGraphLaunch`) and direct
+//! [`PackedVarlenBin`] execution for [`super::CausalFullTrainer`].
+#![forbid(unsafe_code)]
+
+use tensa_core::{Backend, CommandList, DeviceBuffer};
+use tensa_ops::{
+    CCE_IGNORE_INDEX, CceParams, OptimAdamWGuardedParams, ReadoutLossMode, SharedOptimFusedOps,
+    TrainBackend,
+};
+
+use super::CausalFullTrainer;
+use crate::{
+    data::CausalExample,
+    error::{LmTrainError, Result},
+    lora::{AdamState, CausalStepStats, read_f32_host},
+    packing::{PackedVarlenBin, verify_zero_cross_doc_leakage},
+    step_graph::{
+        FULL_STEP_SFT_GRAPH_MODE, StepGraphKey, TrainStepOutcome, collect_step_stats,
+        prepare_bucketed_packed_inputs, write_packed_inputs_dev,
+    },
+};
+
+impl<B: Backend> CausalFullTrainer<B> {
+    /// Dynamically toggles whole-step CUDA Graph capture/replay on this full-parameter trainer,
+    /// destroying any live captured graphs immediately when disabled.
+    pub fn set_cuda_graph_enabled(&mut self, enabled: bool) {
+        self.config.cuda_graph = enabled;
+        if let Some(ref mut sg) = self.step_graphs {
+            sg.set_enabled(enabled);
+        }
+    }
+
+    /// Runs a packed varlen forward+backward pass directly from a validated [`PackedVarlenBin`],
+    /// preserving exact per-document RoPE resets and block-diagonal causal attention isolation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LmTrainError`] if `bin` violates any cross-document leakage invariant or on GPU
+    /// execution errors.
+    pub fn forward_backward_packed_bin(
+        &mut self,
+        bin: &PackedVarlenBin,
+        loss_scale: f32,
+    ) -> Result<Vec<CausalStepStats>> {
+        verify_zero_cross_doc_leakage(bin)?;
+        let docs = bin.to_document_examples();
+        let refs: Vec<&CausalExample> = docs.iter().collect();
+        self.forward_backward_sft_batch(&refs, loss_scale)
+    }
+}
+
+impl<B: Backend + TrainBackend> CausalFullTrainer<B> {
+    /// Executes a **complete full-parameter SFT training step** (ZeroGrad + Forward + 1 MiB CCE +
+    /// Checkpointed Backward + Device GradNorm/Clip + Guarded Step Advance + FP32/Q8 AdamW with
+    /// per-module `ParamGroup` `lr_scale` + BF16 Sync + ZeroGrad) inside a **SINGLE
+    /// `TrainStepGraph` launch** with zero per-step GPU buffer allocations.
+    ///
+    /// Dynamic learning rates (`lr`) are written in-place into `opt_ctrl_dev[4]` (`use_ctrl = 3`)
+    /// so cosine schedules replay the exact same captured CUDA Graph without re-capture.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation, kernel loading, or GPU execution errors.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::too_many_lines
+    )]
+    pub fn train_step_sft_batch(
+        &mut self,
+        examples: &[&CausalExample],
+        loss_scale: f32,
+        lr: f32,
+        readback_metrics: bool,
+    ) -> Result<TrainStepOutcome> {
+        if examples.is_empty() {
+            return Err(LmTrainError::InvalidInput(
+                "train_step_sft_batch requires at least one example".to_owned(),
+            ));
+        }
+        if !lr.is_finite() || lr < 0.0 {
+            return Err(LmTrainError::InvalidInput(format!(
+                "lr must be finite and >= 0, got {lr}"
+            )));
+        }
+        if self.optim_ops.is_none() {
+            let ops = self.model.dev.load_optim_fused_ops()?;
+            self.optim_ops = Some(ops);
+        }
+        if self
+            .config
+            .qat
+            .as_ref()
+            .is_some_and(|r| r.clip_grad_outside_range)
+            && self.qat_ops.is_none()
+        {
+            self.qat_ops = Some(self.model.dev.load_qat_ops()?);
+        }
+
+        let supervised_tokens: usize = examples
+            .iter()
+            .flat_map(|ex| ex.targets.iter())
+            .filter(|&&t| t != CCE_IGNORE_INDEX)
+            .count();
+        let w = if supervised_tokens > 0 {
+            loss_scale / (supervised_tokens as f32)
+        } else {
+            0.0
+        };
+        let row_weights: Vec<f32> = examples
+            .iter()
+            .flat_map(|ex| ex.targets.iter())
+            .map(|&t| if t == CCE_IGNORE_INDEX { 0.0 } else { w })
+            .collect();
+
+        let use_bucketing = self.step_graphs.as_ref().is_some_and(|g| g.is_enabled());
+        let packed = prepare_bucketed_packed_inputs(examples, &row_weights, use_bucketing)?;
+        let bucket_s = packed.bucket_s;
+        self.ensure_step_capacity(packed.max_seq_len, bucket_s)?;
+
+        write_packed_inputs_dev(
+            self.model.dev.as_ref(),
+            &mut self.scratch.input_ids_dev,
+            &mut self.scratch.pos_ids_dev,
+            &mut self.scratch.targets_dev,
+            &mut self.scratch.row_weights_dev,
+            Some(&mut self.scratch.cu_seqlens_dev),
+            &packed.ids_i32,
+            &packed.pos_ids,
+            &packed.targets,
+            &packed.row_weights,
+            Some(&packed.cu_seqlens),
+        )?;
+        self.model.dev.write_device_bytes_at(
+            &mut self.scratch.opt_ctrl_dev,
+            16,
+            &lr.to_bits().to_le_bytes(),
+        )?;
+
+        let log_z_scale =
+            self.config
+                .effective_log_z_scale(&packed.targets, &packed.row_weights, true);
+        let graph_key = StepGraphKey {
+            bucket_tokens: bucket_s,
+            mode: FULL_STEP_SFT_GRAPH_MODE,
+            log_z_bits: log_z_scale.to_bits(),
+        };
+
+        let optim_ops = self
+            .optim_ops
+            .take()
+            .ok_or_else(|| LmTrainError::Config("optim_ops uninitialized".to_owned()))?;
+        let mut cache = self.step_graphs.take();
+
+        let exec_res = {
+            let cfg = &self.model.config;
+            let d = cfg.hidden_size;
+            let d_lm_head_opt: Option<&B::Buffer> = match (&self.lm_head, &self.embed) {
+                (Some(head), _) if !head.frozen => Some(&head.grad_f32),
+                (None, Some(emb)) if !emb.frozen => Some(&emb.grad_f32),
+                _ => None,
+            };
+            let cce_params = CceParams {
+                seq_len: bucket_s,
+                vocab: cfg.vocab_size,
+                hidden_dim: d,
+                mode: ReadoutLossMode::CrossEntropy,
+                softcap: cfg.final_logit_softcapping.unwrap_or(0.0),
+                temperature: 1.0,
+            };
+            let max_norm = if self.config.grad_clip_norm > 0.0 {
+                self.config.grad_clip_norm
+            } else {
+                -1.0
+            };
+
+            let encode = |batch: &mut B::Batch| -> Result<()> {
+                let ops = &self.model.ops;
+                let ids_v = self.scratch.input_ids_dev.view();
+                let pos_v = self.scratch.pos_ids_dev.view();
+                let cu_v = self.scratch.cu_seqlens_dev.view();
+
+                // 1. Zero trainable gradients inside the captured graph.
+                let mut err: Option<LmTrainError> = None;
+                self.visit_params(|p, _| {
+                    if err.is_some() || p.frozen {
+                        return;
+                    }
+                    if let Err(e) = ops.zero_u32(batch, p.grad_f32.view(), p.count) {
+                        err = Some(e.into());
+                    }
+                });
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                batch.barrier()?;
+
+                // 2. Forward + 1 MiB CCE + Checkpointed Backward
+                self.encode_full_forward(
+                    batch,
+                    B::reborrow(ids_v),
+                    B::reborrow(pos_v),
+                    B::reborrow(cu_v),
+                    bucket_s,
+                    true,
+                )?;
+                ops.chunked_ce_bwd_bf16_with_log_z(
+                    batch,
+                    &self.scratch.final_hidden,
+                    self.model.lm_head_weight(),
+                    &self.scratch.targets_dev,
+                    &self.scratch.row_weights_dev,
+                    &self.scratch.d_final,
+                    d_lm_head_opt,
+                    &self.scratch.loss_host,
+                    &self.scratch.logprob_host,
+                    &self.cce_scratch,
+                    &cce_params,
+                    true,
+                    self.config.log_z_target,
+                    log_z_scale,
+                )?;
+                self.encode_post_readout_backward(batch, ids_v, pos_v, cu_v, bucket_s)?;
+                batch.barrier()?;
+
+                // 3. Guarded device-side grad norm + clip + step advance + AdamW (`use_ctrl = 3`)
+                //    + BF16 sync + zero-grad.
+                encode_full_optim_use_ctrl3(self, &optim_ops, batch, max_norm)
+            };
+
+            if let Some(ref mut sg) = cache {
+                sg.execute(graph_key, true, readback_metrics, encode)
+            } else {
+                let mut batch = self.model.dev.begin_batch()?;
+                encode(&mut batch)?;
+                batch.commit_and_wait()?;
+                Ok(false)
+            }
+        };
+
+        self.step_graphs = cache;
+        self.optim_ops = Some(optim_ops);
+        let graph_replayed = exec_res?;
+        self.step += 1;
+
+        let example_stats = if readback_metrics {
+            let losses = read_f32_host::<B>(&self.scratch.loss_host, bucket_s)?;
+            let logprobs = read_f32_host::<B>(&self.scratch.logprob_host, bucket_s)?;
+            collect_step_stats(examples, &packed.segs, &losses, &logprobs)
+        } else {
+            Vec::new()
+        };
+
+        Ok(TrainStepOutcome {
+            step: self.step,
+            example_stats,
+            active_tokens: packed.active_s,
+            bucket_tokens: bucket_s,
+            supervised_tokens,
+            graph_replayed,
+            graph_stats: self.step_graph_stats(),
+        })
+    }
+
+    /// Executes a complete single-graph full-parameter SFT step directly from a validated
+    /// [`PackedVarlenBin`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LmTrainError`] on leakage-invariant violation or GPU execution errors.
+    pub fn train_step_packed_bin(
+        &mut self,
+        bin: &PackedVarlenBin,
+        loss_scale: f32,
+        lr: f32,
+        readback_metrics: bool,
+    ) -> Result<TrainStepOutcome> {
+        verify_zero_cross_doc_leakage(bin)?;
+        let docs = bin.to_document_examples();
+        let refs: Vec<&CausalExample> = docs.iter().collect();
+        self.train_step_sft_batch(&refs, loss_scale, lr, readback_metrics)
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn encode_full_optim_use_ctrl3<B: Backend + TrainBackend>(
+    trainer: &CausalFullTrainer<B>,
+    optim_ops: &SharedOptimFusedOps<B>,
+    batch: &mut B::Batch,
+    max_norm: f32,
+) -> Result<()> {
+    let ops = &trainer.model.ops;
+    if let Some(ref qops) = trainer.qat_ops {
+        trainer.encode_qat_grad_masks(batch, qops)?;
+    }
+    ops.zero_u32(batch, trainer.scratch.opt_stats_dev.view(), 2)?;
+    batch.barrier()?;
+
+    let mut err: Option<LmTrainError> = None;
+    trainer.visit_params(|p, _| {
+        if err.is_some() || p.frozen {
+            return;
+        }
+        if let Err(e) = optim_ops.grad_norm_sq_and_inf_f32(
+            batch,
+            p.grad_f32.view(),
+            trainer.scratch.opt_stats_dev.view(),
+            p.count,
+        ) {
+            err = Some(e.into());
+        }
+    });
+    if let Some(e) = err {
+        return Err(e);
+    }
+    batch.barrier()?;
+    optim_ops.finalize_clip_and_guard_f32(
+        batch,
+        trainer.scratch.opt_stats_dev.view(),
+        trainer.scratch.opt_ctrl_dev.view(),
+        max_norm,
+        1.0,
+        1e-6,
+    )?;
+    batch.barrier()?;
+    optim_ops.advance_adamw_step_guarded_f32(
+        batch,
+        trainer.scratch.opt_ctrl_dev.view(),
+        trainer.scratch.opt_step_dev.view(),
+        trainer.config.beta1,
+        trainer.config.beta2,
+    )?;
+    batch.barrier()?;
+
+    trainer.visit_params(|p, _| {
+        if err.is_some() || p.frozen {
+            return;
+        }
+        let params = OptimAdamWGuardedParams {
+            count: p.count as u32,
+            lr: p.lr_scale,
+            beta1: trainer.config.beta1,
+            beta2: trainer.config.beta2,
+            eps: trainer.config.eps,
+            weight_decay: p.weight_decay,
+            bc1_inv: 1.0,
+            bc2_inv: 1.0,
+            use_ctrl: 3,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let upd_res = match &p.opt {
+            AdamState::Fp32 { m, v } => optim_ops.adamw_fp32_guarded_f32(
+                batch,
+                p.param_f32.view(),
+                p.grad_f32.view(),
+                m.view(),
+                v.view(),
+                trainer.scratch.opt_ctrl_dev.view(),
+                &params,
+            ),
+            AdamState::Q8 {
+                m_q8,
+                m_abs,
+                v_q8,
+                v_abs,
+            } => optim_ops.adamw_q8_guarded_f32(
+                batch,
+                p.param_f32.view(),
+                p.grad_f32.view(),
+                m_q8.view(),
+                m_abs.view(),
+                v_q8.view(),
+                v_abs.view(),
+                trainer.scratch.opt_ctrl_dev.view(),
+                &params,
+            ),
+        };
+        if let Err(e) = upd_res {
+            err = Some(e.into());
+        }
+    });
+    if let Some(e) = err {
+        return Err(e);
+    }
+    batch.barrier()?;
+    trainer.visit_params(|p, bf16_buf| {
+        if err.is_some() || p.frozen {
+            return;
+        }
+        if let Err(e) = ops.f32_to_bf16(batch, p.param_f32.view(), bf16_buf.view(), p.count) {
+            err = Some(e.into());
+            return;
+        }
+        if let Err(e) = ops.zero_u32(batch, p.grad_f32.view(), p.count) {
+            err = Some(e.into());
+        }
+    });
+    if let Some(e) = err {
+        return Err(e);
+    }
+    Ok(())
+}

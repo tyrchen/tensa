@@ -1,7 +1,7 @@
 //! LoRA trainer configuration, adapter parameter buffers, RoPE cache, and reusable scratch state.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use half::bf16;
 use serde::{Deserialize, Serialize};
@@ -183,6 +183,14 @@ pub struct CausalLoraConfig {
     /// `Full`).
     #[serde(default)]
     pub checkpointing: CheckpointingMode,
+    /// Enable whole-step CUDA Graph capture/replay on static-bucket CUDA runs (default `true`;
+    /// set `false` or pass `--no-cuda-graph` to force eager kernel submission).
+    #[serde(default = "default_cuda_graph_enabled")]
+    pub cuda_graph: bool,
+}
+
+const fn default_cuda_graph_enabled() -> bool {
+    true
 }
 
 impl Default for CausalLoraConfig {
@@ -204,6 +212,7 @@ impl Default for CausalLoraConfig {
             cce_chunk_v: 4096,
             neftune_noise_alpha: 0.0,
             checkpointing: CheckpointingMode::Auto,
+            cuda_graph: true,
         }
     }
 }
@@ -368,11 +377,11 @@ pub(crate) struct LoraParam<B: Backend> {
     pub out_dim: usize,
     pub rank: usize,
     pub a_f32: B::Buffer,
-    pub a_bf16: B::Buffer,
+    pub a_bf16: Arc<B::Buffer>,
     pub a_grad: B::Buffer,
     pub(super) a_opt: AdamState<B>,
     pub b_f32: B::Buffer,
-    pub b_bf16: B::Buffer,
+    pub b_bf16: Arc<B::Buffer>,
     pub b_grad: B::Buffer,
     pub(super) b_opt: AdamState<B>,
 }
@@ -404,13 +413,13 @@ impl<B: Backend> LoraParam<B> {
         }
 
         let a_f32 = dev.device_buffer_from_slice(&a_f32_host)?;
-        let a_bf16 = dev.device_buffer_from_slice(&a_bf16_host)?;
+        let a_bf16 = Arc::new(dev.device_buffer_from_slice(&a_bf16_host)?);
         let a_grad = dev.alloc_zeroed_buffer(a_n * 4, Placement::Device)?;
         let a_opt = AdamState::allocate(dev, a_n, optimizer_8bit)?;
 
         // B initialized to exact zero -> model starts strictly identical to base weights!
         let b_f32 = dev.alloc_zeroed_buffer(b_n * 4, Placement::Device)?;
-        let b_bf16 = dev.alloc_zeroed_buffer(b_n * 2, Placement::Device)?;
+        let b_bf16 = Arc::new(dev.alloc_zeroed_buffer(b_n * 2, Placement::Device)?);
         let b_grad = dev.alloc_zeroed_buffer(b_n * 4, Placement::Device)?;
         let b_opt = AdamState::allocate(dev, b_n, optimizer_8bit)?;
 
@@ -497,8 +506,8 @@ impl<B: Backend> LayerLora<B> {
         lora_delta: &'a B::Buffer,
     ) -> LayerLoraAdd<'a, B> {
         let to_ref = |p: &'a LoraParam<B>| LoraProjRef {
-            a_bf16: &p.a_bf16,
-            b_bf16: &p.b_bf16,
+            a_bf16: p.a_bf16.as_ref(),
+            b_bf16: p.b_bf16.as_ref(),
             rank: p.rank,
             in_dim: p.in_dim,
             out_dim: p.out_dim,
@@ -812,7 +821,7 @@ impl<B: Backend> TrainScratch<B> {
                 Placement::Host,
             )?,
             opt_stats_dev: dev.alloc_zeroed_buffer(8, Placement::Device)?,
-            opt_ctrl_dev: dev.alloc_zeroed_buffer(16, Placement::Device)?,
+            opt_ctrl_dev: dev.alloc_zeroed_buffer(20, Placement::Device)?,
             opt_step_dev: dev.alloc_zeroed_buffer(4, Placement::Device)?,
         })
     }

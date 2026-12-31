@@ -212,6 +212,7 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
             micro_batch: micro_batch_override.unwrap_or(smart_rec.micro_batch),
             pack_tokens: pack_tokens_override.unwrap_or(0),
             checkpointing: checkpointing.to_string(),
+            no_cuda_graph: args.no_cuda_graph,
             early_stop_patience: 2,
             eval_every_steps: args.eval_every_steps.unwrap_or(0),
             max_seq_len: args.max_seq_len.unwrap_or(smart_rec.max_seq_len),
@@ -532,6 +533,7 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
     job_cfg.targets = args.targets;
     job_cfg.neftune_alpha = args.neftune;
     job_cfg.checkpointing = checkpointing;
+    job_cfg.cuda_graph = !args.no_cuda_graph;
     if let Some(ev_steps) = args.eval_every_steps {
         job_cfg.eval_every_steps = ev_steps;
     }

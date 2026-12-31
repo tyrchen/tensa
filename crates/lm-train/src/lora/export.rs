@@ -1,7 +1,7 @@
 //! In-memory LoRA snapshots, atomic full-state checkpoints, and PEFT adapter import/export.
 #![forbid(unsafe_code)]
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use half::bf16;
 use safetensors::{Dtype as StDtype, SafeTensors, tensor::TensorView};
@@ -59,10 +59,12 @@ impl<B: Backend> CausalLoraTrainer<B> {
             let a_bf16: Vec<bf16> = a_f32.iter().map(|&v| bf16::from_f32(v)).collect();
             let b_bf16: Vec<bf16> = b_f32.iter().map(|&v| bf16::from_f32(v)).collect();
             p.a_f32 = dev.device_buffer_from_slice(a_f32)?;
-            p.a_bf16 = dev.device_buffer_from_slice(&a_bf16)?;
+            p.a_bf16 = Arc::new(dev.device_buffer_from_slice(&a_bf16)?);
             p.b_f32 = dev.device_buffer_from_slice(b_f32)?;
-            p.b_bf16 = dev.device_buffer_from_slice(&b_bf16)?;
+            p.b_bf16 = Arc::new(dev.device_buffer_from_slice(&b_bf16)?);
         }
+        self.invalidate_step_graphs();
+        self.bump_adapter_revision();
         self.write_device_step(snap.step)?;
         Ok(())
     }
@@ -361,9 +363,9 @@ impl<B: Backend> CausalLoraTrainer<B> {
             let a_bf16: Vec<bf16> = a_vals.iter().map(|&x| bf16::from_f32(x)).collect();
             let b_bf16: Vec<bf16> = b_vals.iter().map(|&x| bf16::from_f32(x)).collect();
             p.a_f32 = dev.device_buffer_from_slice(&a_vals)?;
-            p.a_bf16 = dev.device_buffer_from_slice(&a_bf16)?;
+            p.a_bf16 = Arc::new(dev.device_buffer_from_slice(&a_bf16)?);
             p.b_f32 = dev.device_buffer_from_slice(&b_vals)?;
-            p.b_bf16 = dev.device_buffer_from_slice(&b_bf16)?;
+            p.b_bf16 = Arc::new(dev.device_buffer_from_slice(&b_bf16)?);
 
             for (tag, opt, n) in [("a", &mut p.a_opt, a_n), ("b", &mut p.b_opt, b_n)] {
                 match opt {
@@ -400,6 +402,8 @@ impl<B: Backend> CausalLoraTrainer<B> {
                 }
             }
         }
+        self.invalidate_step_graphs();
+        self.bump_adapter_revision();
         self.write_device_step(meta.step)?;
         self.zero_grad()?;
         Ok(meta)
@@ -594,10 +598,12 @@ impl<B: Backend> CausalLoraTrainer<B> {
             let a_f32: Vec<f32> = a_bf16.iter().map(|v| v.to_f32()).collect();
             let b_f32: Vec<f32> = b_bf16.iter().map(|v| v.to_f32()).collect();
             p.a_f32 = dev.device_buffer_from_slice(&a_f32)?;
-            p.a_bf16 = dev.device_buffer_from_slice(&a_bf16)?;
+            p.a_bf16 = Arc::new(dev.device_buffer_from_slice(&a_bf16)?);
             p.b_f32 = dev.device_buffer_from_slice(&b_f32)?;
-            p.b_bf16 = dev.device_buffer_from_slice(&b_bf16)?;
+            p.b_bf16 = Arc::new(dev.device_buffer_from_slice(&b_bf16)?);
         }
+        self.invalidate_step_graphs();
+        self.bump_adapter_revision();
         Ok(())
     }
 

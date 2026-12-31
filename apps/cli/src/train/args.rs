@@ -408,6 +408,10 @@ pub struct TrainSftArgs {
     /// Activation checkpointing mode (`auto`, `off`, `selective`, `full`, or `every:<K>`).
     #[arg(long, default_value = "auto")]
     pub checkpointing: String,
+    /// Disable whole-step CUDA Graph capture/replay (forces eager kernel submission for
+    /// debugging).
+    #[arg(long)]
+    pub no_cuda_graph: bool,
     /// Maximum sequence length in tokens.
     #[arg(long, default_value_t = 512)]
     pub max_seq_len: usize,
@@ -815,6 +819,10 @@ pub struct TrainFullArgs {
     /// Activation checkpointing mode (`auto`, `off`, `selective`, `full`, or `every:<K>`).
     #[arg(long, default_value = "auto")]
     pub checkpointing: String,
+    /// Disable whole-step CUDA Graph capture/replay (forces eager kernel submission for
+    /// debugging).
+    #[arg(long)]
+    pub no_cuda_graph: bool,
     /// Stop early and restore the best validation snapshot after this many non-improving eval
     /// checkpoints when `--eval-data` is provided (`0` disables early stopping).
     #[arg(long, default_value_t = 0)]
@@ -1125,6 +1133,10 @@ pub struct TrainAutoArgs {
     /// Activation checkpointing mode (`auto`, `off`, `selective`, `full`, or `every:<K>`).
     #[arg(long, default_value = "auto")]
     pub checkpointing: String,
+    /// Disable whole-step CUDA Graph capture/replay (forces eager kernel submission for
+    /// debugging).
+    #[arg(long)]
+    pub no_cuda_graph: bool,
     /// LoRA adapted modules (`all`, `attn`, `mlp`, or comma-separated names).
     #[arg(long, default_value = "all")]
     pub targets: String,

@@ -320,7 +320,9 @@ impl<B: Backend> SharedOptimFusedOps<B> {
 
     /// Encodes device-guarded FP32 AdamW update reading optional `[clip_coef, skip_step]` from
     /// `ctrl` (`use_ctrl = 1` reads `ctrl[0..2]`; `use_ctrl = 2` also reads device bias
-    /// corrections from `ctrl[2..4]`).
+    /// corrections from `ctrl[2..4]`; `use_ctrl = 3` additionally reads device-resident `base_lr`
+    /// from `ctrl[4]` and applies `eff_lr = base_lr * params.lr` for CUDA Graph replay across
+    /// dynamic LR schedules).
     ///
     /// # Errors
     ///
@@ -351,7 +353,13 @@ impl<B: Backend> SharedOptimFusedOps<B> {
         check_view_bytes::<B>("adamw_fp32_guarded_f32", "m", &m, bytes)?;
         check_view_bytes::<B>("adamw_fp32_guarded_f32", "v", &v, bytes)?;
         if params.use_ctrl != 0 {
-            let min_ctrl = if params.use_ctrl == 2 { 16 } else { 8 };
+            let min_ctrl = if params.use_ctrl >= 3 {
+                20
+            } else if params.use_ctrl == 2 {
+                16
+            } else {
+                8
+            };
             check_view_bytes::<B>("adamw_fp32_guarded_f32", "ctrl", &ctrl, min_ctrl)?;
         }
         enc.set_kernel(&self.adamw_fp32_guarded_f32)?;
@@ -412,7 +420,13 @@ impl<B: Backend> SharedOptimFusedOps<B> {
         check_view_bytes::<B>("adamw_q8_guarded_f32", "v_sqrt_q", &v_sqrt_q, count)?;
         check_view_bytes::<B>("adamw_q8_guarded_f32", "v_scales", &v_scales, scale_bytes)?;
         if params.use_ctrl != 0 {
-            let min_ctrl = if params.use_ctrl == 2 { 16 } else { 8 };
+            let min_ctrl = if params.use_ctrl >= 3 {
+                20
+            } else if params.use_ctrl == 2 {
+                16
+            } else {
+                8
+            };
             check_view_bytes::<B>("adamw_q8_guarded_f32", "ctrl", &ctrl, min_ctrl)?;
         }
         enc.set_kernel(&self.adamw_q8_guarded_f32)?;

@@ -52,7 +52,10 @@ pub use families::{
     axial_rope_2d, clamp_act, gdn_chunked, hc_mix, mamba2_chunked_ssd, mamba2_conv1d_silu,
     mamba2_grouped_rmsnorm_gated, partial_rope, qsa_sparse_attn,
 };
-pub use fp8::{Fp8LinearConfig, Fp8LinearState, Fp8ScaleSnapshot, LinearFp8Fn, linear_fp8};
+pub use fp8::{
+    Fp8ExecutionPath, Fp8LinearConfig, Fp8LinearState, Fp8LinearStats, Fp8ScaleSnapshot,
+    LinearFp8Fn, linear_fp8,
+};
 pub use fused_blocks::{gelu_mlp_bias, mha_qkv_sdpa, swiglu_mlp};
 pub use linear_tdt::{FusedLinearTdtLossFn, linear_tdt_loss};
 pub use moe::{GroupedMoeOutput, MoeActivation, grouped_moe_ffn};

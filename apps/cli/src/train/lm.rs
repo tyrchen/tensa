@@ -170,6 +170,7 @@ pub(super) fn run_train_sft(args: TrainSftArgs) -> Result<()> {
         seed: args.seed,
         neftune_noise_alpha: args.neftune,
         checkpointing: sft_ckpt,
+        cuda_graph: !args.no_cuda_graph,
         ..CausalLoraConfig::default()
     };
     let mut trainer = CausalLoraTrainer::new(Arc::clone(&model), lora_cfg)?;
@@ -381,11 +382,35 @@ pub(super) fn run_train_sft(args: TrainSftArgs) -> Result<()> {
             if let Some(ref mw) = metrics_writer
                 && is_log_step
             {
+                let hw_env = HardwareComputeEnvelope::from_backend(backend.as_ref());
+                let seg_lens: Vec<usize> = batch_owned.iter().map(CausalExample::seq_len).collect();
+                let sg = trainer.step_graph_stats();
+                let alloc_toks = if sg.enabled {
+                    bucket_token_len(step_toks)
+                } else {
+                    step_toks
+                };
+                let compute_tel = estimate_step_compute_telemetry(
+                    model.config(),
+                    &seg_lens,
+                    alloc_toks,
+                    t_step.elapsed().as_secs_f64().max(1e-6),
+                    hw_env,
+                    true,
+                    trainer.trainable_param_count(),
+                    model.memory_bytes(),
+                    trainer.resolved_checkpointing() != CheckpointingMode::Off,
+                );
                 let mut rec = MetricRecord::new(cur_step, epoch + 1, "train");
                 rec.nll = Some(mean_nll);
                 rec.lr = Some(lr);
                 rec.grad_norm = opt_gnorm.map(f64::from);
                 rec.tok_per_sec = Some(tps);
+                rec.effective_token_ratio = Some(compute_tel.effective_token_ratio);
+                rec.estimated_mfu_pct = Some(compute_tel.estimated_mfu_pct);
+                rec.estimated_hbm_bw_pct = Some(compute_tel.estimated_hbm_bw_pct);
+                rec.cuda_graph_captures = Some(sg.captures);
+                rec.cuda_graph_replays = Some(sg.replays());
                 let _ = mw.append(&rec);
             }
             if is_log_step {
@@ -746,6 +771,7 @@ pub(super) fn run_train_full_with_overrides(
         stochastic_rounding: args.stochastic_rounding,
         log_z_target,
         log_z_weight,
+        cuda_graph: !args.no_cuda_graph,
         ..CausalFullConfig::default()
     };
     let mut trainer = CausalFullTrainer::new(model, full_cfg)?;
@@ -978,10 +1004,34 @@ pub(super) fn run_train_full_with_overrides(
             if let Some(ref mw) = metrics_writer
                 && is_log_step
             {
+                let hw_env = HardwareComputeEnvelope::from_backend(backend.as_ref());
+                let seg_lens: Vec<usize> = batch_owned.iter().map(CausalExample::seq_len).collect();
+                let sg = trainer.step_graph_stats();
+                let alloc_toks = if sg.enabled {
+                    bucket_token_len(step_toks)
+                } else {
+                    step_toks
+                };
+                let compute_tel = estimate_step_compute_telemetry(
+                    trainer.model().config(),
+                    &seg_lens,
+                    alloc_toks,
+                    t_step.elapsed().as_secs_f64().max(1e-6),
+                    hw_env,
+                    false,
+                    trainable_params,
+                    trainer.model().memory_bytes(),
+                    trainer.resolved_checkpointing() != CheckpointingMode::Off,
+                );
                 let mut rec = MetricRecord::new(cur_step, epoch + 1, "train");
                 rec.nll = Some(mean_nll);
                 rec.lr = Some(lr);
                 rec.tok_per_sec = Some(tps);
+                rec.effective_token_ratio = Some(compute_tel.effective_token_ratio);
+                rec.estimated_mfu_pct = Some(compute_tel.estimated_mfu_pct);
+                rec.estimated_hbm_bw_pct = Some(compute_tel.estimated_hbm_bw_pct);
+                rec.cuda_graph_captures = Some(sg.captures);
+                rec.cuda_graph_replays = Some(sg.replays());
                 let _ = mw.append(&rec);
             }
             if is_log_step {

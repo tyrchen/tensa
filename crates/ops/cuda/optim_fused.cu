@@ -246,14 +246,18 @@ TENSA_KERNEL_BOUNDS(256, 4) adamw_fp32_guarded_f32(
     float clip_coef = 1.0f;
     float bc1_inv = p.bc1_inv;
     float bc2_inv = p.bc2_inv;
+    float eff_lr = p.lr;
     if (p.use_ctrl != 0u) {
         if (__ldg(ctrl + 1) != 0u) {
             return;
         }
         clip_coef = __uint_as_float(__ldg(ctrl));
-        if (p.use_ctrl == 2u) {
+        if (p.use_ctrl >= 2u) {
             bc1_inv = __uint_as_float(__ldg(ctrl + 2));
             bc2_inv = __uint_as_float(__ldg(ctrl + 3));
+        }
+        if (p.use_ctrl >= 3u) {
+            eff_lr = __uint_as_float(__ldg(ctrl + 4)) * p.lr;
         }
     }
     const uint base = thread_position_in_grid().x << 2;
@@ -261,8 +265,8 @@ TENSA_KERNEL_BOUNDS(256, 4) adamw_fp32_guarded_f32(
 
     const float one_minus_b1 = 1.0f - p.beta1;
     const float one_minus_b2 = 1.0f - p.beta2;
-    const float decay_mul = 1.0f - p.lr * p.weight_decay;
-    const float step_size = p.lr * bc1_inv;
+    const float decay_mul = 1.0f - eff_lr * p.weight_decay;
+    const float step_size = eff_lr * bc1_inv;
     const float sqrt_bc2_inv = sqrtf(bc2_inv);
 
     if (base + 4u <= p.count
@@ -307,14 +311,18 @@ TENSA_KERNEL_BOUNDS(256, 4) adamw_q8_guarded_f32(
     float clip_coef = 1.0f;
     float bc1_inv = p.bc1_inv;
     float bc2_inv = p.bc2_inv;
+    float eff_lr = p.lr;
     if (p.use_ctrl != 0u) {
         if (__ldg(ctrl + 1) != 0u) {
             return;
         }
         clip_coef = __uint_as_float(__ldg(ctrl));
-        if (p.use_ctrl == 2u) {
+        if (p.use_ctrl >= 2u) {
             bc1_inv = __uint_as_float(__ldg(ctrl + 2));
             bc2_inv = __uint_as_float(__ldg(ctrl + 3));
+        }
+        if (p.use_ctrl >= 3u) {
+            eff_lr = __uint_as_float(__ldg(ctrl + 4)) * p.lr;
         }
     }
 
@@ -326,8 +334,8 @@ TENSA_KERNEL_BOUNDS(256, 4) adamw_q8_guarded_f32(
 
     const float one_minus_b1 = 1.0f - p.beta1;
     const float one_minus_b2 = 1.0f - p.beta2;
-    const float decay_mul = 1.0f - p.lr * p.weight_decay;
-    const float step_size = p.lr * bc1_inv;
+    const float decay_mul = 1.0f - eff_lr * p.weight_decay;
+    const float step_size = eff_lr * bc1_inv;
     const float sqrt_bc2_inv = sqrtf(bc2_inv);
     const float m_deq = __ldg(m_scales + block_id) * (1.0f / 127.0f);
     const float v_deq = __ldg(v_scales + block_id) * (1.0f / 255.0f);

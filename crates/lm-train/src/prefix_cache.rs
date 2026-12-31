@@ -254,6 +254,16 @@ impl RadixPrefixCache {
         drained
     }
 
+    /// Rotates the cryptographic root seed (e.g. after a LoRA adapter revision bump) and drains
+    /// all cached cold blocks so zero stale prefix KV entries can survive across weight updates.
+    pub(crate) fn reset_root_seed(&mut self, new_root_seed: BlockHash) -> Vec<BlockId> {
+        let drained = self.drain_all_cold();
+        self.hash_to_block.clear();
+        self.block_to_hash.clear();
+        self.root_seed = new_root_seed;
+        drained
+    }
+
     /// Verifies internal radix consistency: `hash_to_block` and `block_to_hash` are exact
     /// bijections and every `cold_lru` entry is unique and present in `block_to_hash`.
     pub(crate) fn verify_consistency(&self) -> Result<(), String> {

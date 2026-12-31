@@ -111,19 +111,35 @@ pub(crate) fn register_optim_fused_kernels(b: &mut CpuLibraryBuilder) {
     b.register("adamw_fp32_guarded_f32", |args| {
         let p: OptimAdamWGuardedParams = args.bytes_as(5)?;
         let count = p.count as usize;
-        let (clip_coef, skip, bc1_inv, bc2_inv) = if p.use_ctrl == 2 {
+        let (clip_coef, skip, bc1_inv, bc2_inv, eff_lr) = if p.use_ctrl >= 3 {
+            let ctrl = args.buffer_slice::<u32>(4, 5)?;
+            (
+                f32::from_bits(ctrl[0]),
+                ctrl[1] != 0,
+                f32::from_bits(ctrl[2]),
+                f32::from_bits(ctrl[3]),
+                f32::from_bits(ctrl[4]) * p.lr,
+            )
+        } else if p.use_ctrl == 2 {
             let ctrl = args.buffer_slice::<u32>(4, 4)?;
             (
                 f32::from_bits(ctrl[0]),
                 ctrl[1] != 0,
                 f32::from_bits(ctrl[2]),
                 f32::from_bits(ctrl[3]),
+                p.lr,
             )
         } else if p.use_ctrl != 0 {
             let ctrl = args.buffer_slice::<u32>(4, 2)?;
-            (f32::from_bits(ctrl[0]), ctrl[1] != 0, p.bc1_inv, p.bc2_inv)
+            (
+                f32::from_bits(ctrl[0]),
+                ctrl[1] != 0,
+                p.bc1_inv,
+                p.bc2_inv,
+                p.lr,
+            )
         } else {
-            (1.0_f32, false, p.bc1_inv, p.bc2_inv)
+            (1.0_f32, false, p.bc1_inv, p.bc2_inv, p.lr)
         };
         if skip {
             return Ok(());
@@ -132,7 +148,7 @@ pub(crate) fn register_optim_fused_kernels(b: &mut CpuLibraryBuilder) {
         let grad = args.buffer_slice::<f32>(1, count)?;
         let m = args.buffer_mut_slice::<f32>(2, count)?;
         let v = args.buffer_mut_slice::<f32>(3, count)?;
-        let decay = 1.0 - p.lr * p.weight_decay;
+        let decay = 1.0 - eff_lr * p.weight_decay;
         let one_minus_b1 = 1.0 - p.beta1;
         let one_minus_b2 = 1.0 - p.beta2;
         param
@@ -148,7 +164,7 @@ pub(crate) fn register_optim_fused_kernels(b: &mut CpuLibraryBuilder) {
                 *vv = vn;
                 let m_hat = mn * bc1_inv;
                 let v_hat = vn * bc2_inv;
-                *pv = (*pv * decay) - p.lr * m_hat / (v_hat.sqrt() + p.eps);
+                *pv = (*pv * decay) - eff_lr * m_hat / (v_hat.sqrt() + p.eps);
             });
         Ok(())
     });
@@ -157,19 +173,35 @@ pub(crate) fn register_optim_fused_kernels(b: &mut CpuLibraryBuilder) {
         let p: OptimAdamWGuardedParams = args.bytes_as(7)?;
         let count = p.count as usize;
         let n_blocks = count.div_ceil(OPTIM_Q8_BLOCK_SIZE);
-        let (clip_coef, skip, bc1_inv, bc2_inv) = if p.use_ctrl == 2 {
+        let (clip_coef, skip, bc1_inv, bc2_inv, eff_lr) = if p.use_ctrl >= 3 {
+            let ctrl = args.buffer_slice::<u32>(6, 5)?;
+            (
+                f32::from_bits(ctrl[0]),
+                ctrl[1] != 0,
+                f32::from_bits(ctrl[2]),
+                f32::from_bits(ctrl[3]),
+                f32::from_bits(ctrl[4]) * p.lr,
+            )
+        } else if p.use_ctrl == 2 {
             let ctrl = args.buffer_slice::<u32>(6, 4)?;
             (
                 f32::from_bits(ctrl[0]),
                 ctrl[1] != 0,
                 f32::from_bits(ctrl[2]),
                 f32::from_bits(ctrl[3]),
+                p.lr,
             )
         } else if p.use_ctrl != 0 {
             let ctrl = args.buffer_slice::<u32>(6, 2)?;
-            (f32::from_bits(ctrl[0]), ctrl[1] != 0, p.bc1_inv, p.bc2_inv)
+            (
+                f32::from_bits(ctrl[0]),
+                ctrl[1] != 0,
+                p.bc1_inv,
+                p.bc2_inv,
+                p.lr,
+            )
         } else {
-            (1.0_f32, false, p.bc1_inv, p.bc2_inv)
+            (1.0_f32, false, p.bc1_inv, p.bc2_inv, p.lr)
         };
         if skip {
             return Ok(());
@@ -181,7 +213,7 @@ pub(crate) fn register_optim_fused_kernels(b: &mut CpuLibraryBuilder) {
         let v_sqrt_q = args.buffer_mut_slice::<u8>(4, count)?;
         let v_scales = args.buffer_mut_slice::<f32>(5, n_blocks)?;
 
-        let decay = 1.0 - p.lr * p.weight_decay;
+        let decay = 1.0 - eff_lr * p.weight_decay;
         let one_minus_b1 = 1.0 - p.beta1;
         let one_minus_b2 = 1.0 - p.beta2;
 
@@ -211,7 +243,7 @@ pub(crate) fn register_optim_fused_kernels(b: &mut CpuLibraryBuilder) {
                     let s_new = v_new.max(0.0).sqrt();
                     let m_hat = m_new * bc1_inv;
                     let v_hat = v_new * bc2_inv;
-                    p_blk[i] = (p_blk[i] * decay) - p.lr * m_hat / (v_hat.sqrt() + p.eps);
+                    p_blk[i] = (p_blk[i] * decay) - eff_lr * m_hat / (v_hat.sqrt() + p.eps);
                     m_tmp[i] = m_new;
                     s_tmp[i] = s_new;
                     m_amax = m_amax.max(m_new.abs());

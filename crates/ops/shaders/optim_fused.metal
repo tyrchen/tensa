@@ -196,14 +196,18 @@ kernel void adamw_fp32_guarded_f32(
     float clip_coef = 1.0f;
     float bc1_inv = p.bc1_inv;
     float bc2_inv = p.bc2_inv;
+    float eff_lr = p.lr;
     if (p.use_ctrl != 0u) {
         if (ctrl[1] != 0u) {
             return;
         }
         clip_coef = as_type<float>(ctrl[0]);
-        if (p.use_ctrl == 2u) {
+        if (p.use_ctrl >= 2u) {
             bc1_inv = as_type<float>(ctrl[2]);
             bc2_inv = as_type<float>(ctrl[3]);
+        }
+        if (p.use_ctrl >= 3u) {
+            eff_lr = as_type<float>(ctrl[4]) * p.lr;
         }
     }
     float g = grad[gid] * clip_coef;
@@ -213,8 +217,8 @@ kernel void adamw_fp32_guarded_f32(
     v[gid] = vn;
     float m_hat = mn * bc1_inv;
     float v_hat = vn * bc2_inv;
-    float pv = param[gid] * (1.0f - p.lr * p.weight_decay);
-    param[gid] = pv - p.lr * m_hat / (sqrt(v_hat) + p.eps);
+    float pv = param[gid] * (1.0f - eff_lr * p.weight_decay);
+    param[gid] = pv - eff_lr * m_hat / (sqrt(v_hat) + p.eps);
 }
 
 // 1 threadgroup (256 threads) = 1 Q8 quantization block (`OPTIM_Q8_BLOCK_SIZE = 256`).
@@ -235,14 +239,18 @@ kernel void adamw_q8_guarded_f32(
     float clip_coef = 1.0f;
     float bc1_inv = p.bc1_inv;
     float bc2_inv = p.bc2_inv;
+    float eff_lr = p.lr;
     if (p.use_ctrl != 0u) {
         if (ctrl[1] != 0u) {
             return;
         }
         clip_coef = as_type<float>(ctrl[0]);
-        if (p.use_ctrl == 2u) {
+        if (p.use_ctrl >= 2u) {
             bc1_inv = as_type<float>(ctrl[2]);
             bc2_inv = as_type<float>(ctrl[3]);
+        }
+        if (p.use_ctrl >= 3u) {
+            eff_lr = as_type<float>(ctrl[4]) * p.lr;
         }
     }
 
@@ -259,8 +267,8 @@ kernel void adamw_q8_guarded_f32(
         s_new = sqrt(fmax(v_new, 0.0f));
         float m_hat = m_new * bc1_inv;
         float v_hat = v_new * bc2_inv;
-        float pv = param[idx] * (1.0f - p.lr * p.weight_decay);
-        param[idx] = pv - p.lr * m_hat / (sqrt(v_hat) + p.eps);
+        float pv = param[idx] * (1.0f - eff_lr * p.weight_decay);
+        param[idx] = pv - eff_lr * m_hat / (sqrt(v_hat) + p.eps);
     }
 
     float sg_m = simd_max(fabs(m_new));

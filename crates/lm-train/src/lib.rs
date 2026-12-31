@@ -65,7 +65,8 @@ pub mod reward_py;
 pub mod rl;
 pub mod rl_policy;
 pub mod sampler;
-mod step_graph;
+pub mod shared_bridge;
+pub mod step_graph;
 pub mod synth_factory;
 pub mod telemetry;
 pub mod template;
@@ -267,13 +268,21 @@ pub use rl_policy::{
 pub use sampler::{
     CausalSampler, GeneratedRollout, SampledToken, SamplingParams, sample_from_logits_f64,
 };
-pub use step_graph::StepGraphStats;
+pub use shared_bridge::{
+    RolloutPhase, SharedBaseModelBridge, SharedBridgeMemoryReport, SharedLayerLora,
+    SharedLoraOverlay, SharedLoraProj, TrainPhase,
+};
+pub use step_graph::{
+    FULL_STEP_SFT_GRAPH_MODE, StepGraphKey, StepGraphStats, TrainStepGraph, TrainStepGraphState,
+    TrainStepOutcome, bucket_token_len,
+};
 pub use synth_factory::{
     SynthCandidate, SynthFactoryConfig, SynthFactoryReport, SynthPromptBatch, cosine_similarity,
     deterministic_text_embedding, load_synth_batches_jsonl, run_synth_factory,
 };
 pub use telemetry::{
-    MetricRecord, MetricsWriter, ModelCardSpec, RlCollapseMonitor, write_model_card,
+    HardwareComputeEnvelope, MetricRecord, MetricsWriter, ModelCardSpec, RlCollapseMonitor,
+    StepComputeTelemetry, estimate_step_compute_telemetry, write_model_card,
 };
 pub use template::ChatTemplate;
 pub use tok_cache::{
