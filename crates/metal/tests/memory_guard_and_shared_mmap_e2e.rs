@@ -33,7 +33,7 @@ fn test_macos_live_memory_telemetry_and_oversized_alloc_refusal() -> Result<()> 
 
     ensure!(tel.unified_memory, "Apple Silicon Metal must be unified");
     ensure!(tel.total_bytes >= 4 * 1024 * 1024 * 1024);
-    ensure!(tel.available_bytes <= tel.total_bytes);
+    ensure!(tel.available_bytes <= tel.total_bytes.saturating_sub(tel.wired_bytes));
     ensure!(tel.wired_limit_bytes > 0);
     ensure!(tel.recommended_working_set_bytes > 0);
 

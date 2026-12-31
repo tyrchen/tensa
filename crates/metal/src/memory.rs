@@ -9,7 +9,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 
 use objc2::runtime::ProtocolObject;
 use objc2_metal::MTLDevice;
-use tensa_core::{MemoryPressure, MemoryTelemetry};
+use tensa_core::{MacosVmCounters, MemoryPressure, MemoryTelemetry};
 
 const HOST_VM_INFO64: c_int = 4;
 const KERN_SUCCESS: c_int = 0;
@@ -137,25 +137,28 @@ pub(crate) fn sample_macos_memory_telemetry(
         return None;
     }
 
-    let wired_bytes = u64::from(stat.wire_count).saturating_mul(page_size);
-    let internal_bytes = u64::from(stat.internal_page_count).saturating_mul(page_size);
-    let compressor_bytes = u64::from(stat.compressor_page_count).saturating_mul(page_size);
-    let free_bytes = u64::from(stat.free_count).saturating_mul(page_size);
-    let purgeable_bytes = u64::from(stat.purgeable_count).saturating_mul(page_size);
-    let external_bytes = u64::from(stat.external_page_count).saturating_mul(page_size);
+    let pressure_level = sysctl_u32(c"kern.memorystatus_vm_pressure_level").unwrap_or(1);
+    let pressure = MemoryPressure::from_macos_level(pressure_level);
+    let memorystatus_level_pct = sysctl_u32(c"kern.memorystatus_level");
 
-    // Conservative dual estimate:
-    // 1) `total - (wired + anonymous_internal + compressor)`
-    // 2) `free + purgeable + external(clean file-backed)`
-    // Taking the minimum prevents over-reporting available memory during transient accounting lag.
-    let used_non_reclaimable = wired_bytes
-        .saturating_add(internal_bytes)
-        .saturating_add(compressor_bytes);
-    let avail_by_subtraction = total_bytes.saturating_sub(used_non_reclaimable);
-    let avail_by_reclaimable = free_bytes
-        .saturating_add(purgeable_bytes)
-        .saturating_add(external_bytes);
-    let available_bytes = avail_by_subtraction.min(avail_by_reclaimable);
+    let wired_bytes = u64::from(stat.wire_count).saturating_mul(page_size);
+    let counters = MacosVmCounters {
+        total_bytes,
+        free_bytes: u64::from(stat.free_count).saturating_mul(page_size),
+        active_bytes: u64::from(stat.active_count).saturating_mul(page_size),
+        inactive_bytes: u64::from(stat.inactive_count).saturating_mul(page_size),
+        wired_bytes,
+        purgeable_bytes: u64::from(stat.purgeable_count).saturating_mul(page_size),
+        external_bytes: u64::from(stat.external_page_count).saturating_mul(page_size),
+        internal_bytes: u64::from(stat.internal_page_count).saturating_mul(page_size),
+        compressor_bytes: u64::from(stat.compressor_page_count).saturating_mul(page_size),
+        compressor_uncompressed_bytes: stat
+            .total_uncompressed_pages_in_compressor
+            .saturating_mul(page_size),
+        memorystatus_level_pct,
+        pressure,
+    };
+    let available_bytes = counters.estimate_available_bytes();
 
     let recommended_working_set_bytes = device.recommendedMaxWorkingSetSize();
     let iogpu_wired_limit_mb = sysctl_u64(c"iogpu.wired_limit_mb")
@@ -166,9 +169,6 @@ pub(crate) fn sample_macos_memory_telemetry(
     } else {
         recommended_working_set_bytes
     };
-
-    let pressure_level = sysctl_u32(c"kern.memorystatus_vm_pressure_level").unwrap_or(1);
-    let pressure = MemoryPressure::from_macos_level(pressure_level);
 
     Some(MemoryTelemetry {
         total_bytes,

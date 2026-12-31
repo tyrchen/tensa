@@ -883,7 +883,7 @@ fn sample_cpu_memory_telemetry(
             throttled_count: u32,
             external_page_count: u32,
             internal_page_count: u32,
-            _uncompressed: u64,
+            total_uncompressed_pages_in_compressor: u64,
         }
         #[allow(unsafe_code)]
         unsafe extern "C" {
@@ -915,26 +915,29 @@ fn sample_cpu_memory_telemetry(
         if rc != KERN_SUCCESS {
             return None;
         }
-        let wired_bytes = u64::from(stat.wire_count).saturating_mul(page_size);
-        let internal_bytes = u64::from(stat.internal_page_count).saturating_mul(page_size);
-        let compressor_bytes = u64::from(stat.compressor_page_count).saturating_mul(page_size);
-        let free_bytes = u64::from(stat.free_count).saturating_mul(page_size);
-        let purgeable_bytes = u64::from(stat.purgeable_count).saturating_mul(page_size);
-        let external_bytes = u64::from(stat.external_page_count).saturating_mul(page_size);
-        let avail_sub = total_bytes.saturating_sub(
-            wired_bytes
-                .saturating_add(internal_bytes)
-                .saturating_add(compressor_bytes),
-        );
-        let avail_rec = free_bytes
-            .saturating_add(purgeable_bytes)
-            .saturating_add(external_bytes);
         let pressure = tensa_core::MemoryPressure::from_macos_level(
             macos_sysctl::read_u32(c"kern.memorystatus_vm_pressure_level").unwrap_or(1),
         );
+        let wired_bytes = u64::from(stat.wire_count).saturating_mul(page_size);
+        let counters = tensa_core::MacosVmCounters {
+            total_bytes,
+            free_bytes: u64::from(stat.free_count).saturating_mul(page_size),
+            active_bytes: u64::from(stat.active_count).saturating_mul(page_size),
+            inactive_bytes: u64::from(stat.inactive_count).saturating_mul(page_size),
+            wired_bytes,
+            purgeable_bytes: u64::from(stat.purgeable_count).saturating_mul(page_size),
+            external_bytes: u64::from(stat.external_page_count).saturating_mul(page_size),
+            internal_bytes: u64::from(stat.internal_page_count).saturating_mul(page_size),
+            compressor_bytes: u64::from(stat.compressor_page_count).saturating_mul(page_size),
+            compressor_uncompressed_bytes: stat
+                .total_uncompressed_pages_in_compressor
+                .saturating_mul(page_size),
+            memorystatus_level_pct: macos_sysctl::read_u32(c"kern.memorystatus_level"),
+            pressure,
+        };
         Some(tensa_core::MemoryTelemetry {
             total_bytes,
-            available_bytes: avail_sub.min(avail_rec),
+            available_bytes: counters.estimate_available_bytes(),
             wired_bytes,
             wired_limit_bytes: 0,
             device_allocated_bytes,

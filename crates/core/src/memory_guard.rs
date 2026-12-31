@@ -43,10 +43,13 @@ fn process_mutex() -> &'static Mutex<()> {
 }
 
 /// Live OS memory pressure level (maps macOS `kern.memorystatus_vm_pressure_level`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryPressure {
     /// Normal memory availability (`level <= 1`).
+    #[default]
     Normal,
     /// Elevated memory pressure (`level == 2`): reject new large model loads/allocations.
     Warning,
@@ -102,6 +105,159 @@ pub struct MemoryTelemetry {
     pub pressure: MemoryPressure,
     /// `true` on Apple Silicon / unified-memory hosts where CPU and GPU share physical DRAM.
     pub unified_memory: bool,
+}
+
+/// Snapshot of XNU `vm_statistics64` (rev 1) byte counters and `kern.memorystatus_level` used to
+/// estimate available unified/system memory on macOS (`clade:RFC-169`, `clade:DES-577`).
+///
+/// Kept pure and `#![forbid(unsafe_code)]` inside `tensa-core` so `tensa-metal` and `tensa-cpu`
+/// share identical accounting logic and every edge case is unit-tested on all CI platforms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MacosVmCounters {
+    /// Total physical RAM (`hw.memsize`).
+    pub total_bytes: u64,
+    /// Immediately free / zeroed pages (`free_count * page_size`).
+    pub free_bytes: u64,
+    /// Active pageable pages (`active_count * page_size`).
+    pub active_bytes: u64,
+    /// Inactive pageable pages (`inactive_count * page_size`).
+    pub inactive_bytes: u64,
+    /// Non-pageable wired pages (`wire_count * page_size`).
+    pub wired_bytes: u64,
+    /// Volatile purgeable pages (`purgeable_count * page_size`; subset of `internal_bytes`).
+    pub purgeable_bytes: u64,
+    /// Clean file-backed pages (`external_page_count * page_size`; includes `speculative_count`).
+    pub external_bytes: u64,
+    /// Anonymous internal pages (`internal_page_count * page_size`; includes `purgeable_bytes`).
+    pub internal_bytes: u64,
+    /// Physical RAM occupied by XNU's VM compressor (`compressor_page_count * page_size`).
+    pub compressor_bytes: u64,
+    /// Original logical bytes stored in XNU's VM compressor
+    /// (`total_uncompressed_pages_in_compressor * page_size`).
+    pub compressor_uncompressed_bytes: u64,
+    /// Optional XNU `kern.memorystatus_level` system-wide free percentage (`0..=100`).
+    pub memorystatus_level_pct: Option<u32>,
+    /// Live OS memory pressure tier (`kern.memorystatus_vm_pressure_level`).
+    pub pressure: MemoryPressure,
+}
+
+impl MacosVmCounters {
+    /// Estimates physical memory bytes available without heavy swap thrashing on macOS.
+    ///
+    /// Accounts for three XNU virtual-memory properties:
+    /// 1. **Activity Monitor purgeable identity**: `purgeable_bytes` is a volatile subset of
+    ///    `internal_bytes`, so non-purgeable app memory is `internal_bytes - purgeable_bytes`.
+    /// 2. **Immediate reclaimable base**: `min(total - (wired + app + compressor), free + purgeable
+    ///    + external)` covers zeroed pages, volatile purgeable memory, and clean file-backed caches
+    ///    (which already include `speculative_count` in XNU).
+    /// 3. **Bounded in-RAM VM compressor headroom (`pressure == Normal` only)**: on long-uptime
+    ///    macOS workstations, XNU leaves cold inactive anonymous pages uncompressed until RAM is
+    ///    demanded. Using the live observed compressor ratio (`uncompressed / compressed`, clamped
+    ///    to `[1.0x, 2.5x]`, default `2.0x` on a fresh boot with an empty compressor) and capping
+    ///    compressed pool growth at `35%` of `total_bytes`, credits only the net physical RAM
+    ///    reclaimed by compressing estimated inactive non-purgeable app pages—never active app
+    ///    memory, never incompressible workloads (`ratio <= 1.0`), and `0` whenever `pressure >=
+    ///    Warning`.
+    ///
+    /// The result is strictly bounded above by `total - wired - compressor` and (for the
+    /// compressor bonus) by XNU's `kern.memorystatus_level` free-memory ceiling.
+    #[must_use]
+    pub fn estimate_available_bytes(&self) -> u64 {
+        if self.total_bytes == 0 {
+            return 0;
+        }
+
+        // 1. Activity Monitor identity: volatile `purgeable` pages are counted inside `internal`.
+        let app_bytes = self.internal_bytes.saturating_sub(self.purgeable_bytes);
+        let used_immediate = self
+            .wired_bytes
+            .saturating_add(app_bytes)
+            .saturating_add(self.compressor_bytes);
+        let immediate_by_subtraction = self.total_bytes.saturating_sub(used_immediate);
+        let immediate_by_reclaimable = self
+            .free_bytes
+            .saturating_add(self.purgeable_bytes)
+            .saturating_add(self.external_bytes);
+        let immediate_avail = immediate_by_subtraction.min(immediate_by_reclaimable);
+
+        // 2. Under Warning/Critical pressure, credit zero additional compressor reclaim.
+        if self.pressure >= MemoryPressure::Warning {
+            return immediate_avail;
+        }
+
+        // 3. Estimate inactive non-purgeable anonymous bytes (`inactive_app`). In XNU: `internal +
+        //    external == active + inactive + speculative`. The proportional split avoids
+        //    double-counting inactive file-backed pages already in `external_bytes`, while the
+        //    pigeonhole bound guarantees we never undercount when `inactive > external +
+        //    purgeable`.
+        let pageable_bytes = self.internal_bytes.saturating_add(self.external_bytes);
+        let clamped_inactive = self.inactive_bytes.min(pageable_bytes);
+        let proportional_inactive_app = if pageable_bytes > 0 {
+            let num = u128::from(clamped_inactive) * u128::from(app_bytes);
+            let q = num / u128::from(pageable_bytes);
+            u64::try_from(q).unwrap_or(u64::MAX).min(app_bytes)
+        } else {
+            0
+        };
+        let pigeonhole_inactive_app = clamped_inactive
+            .saturating_sub(self.external_bytes)
+            .saturating_sub(self.purgeable_bytes)
+            .min(app_bytes);
+        let inactive_app_bytes = proportional_inactive_app.max(pigeonhole_inactive_app);
+
+        // 4. Live VM compressor physical retention fraction `keep_num / keep_den = c / u`:
+        //    - Live ratio <= 1.0x (incompressible data) -> `1000 / 1000` (0% reclaimed).
+        //    - Live ratio > 1.0x -> clamped to `[400/1000, 1000/1000]` (at most 2.5x = 60% net).
+        //    - Empty compressor (fresh boot) -> conservative `500 / 1000` (2.0x = 50% net).
+        let (keep_num, keep_den): (u128, u128) = if self.compressor_bytes > 0 {
+            if self.compressor_uncompressed_bytes <= self.compressor_bytes {
+                (1000, 1000)
+            } else {
+                let c_permille = ((u128::from(self.compressor_bytes) * 1000)
+                    / u128::from(self.compressor_uncompressed_bytes))
+                .clamp(400, 1000);
+                (c_permille, 1000)
+            }
+        } else {
+            (500, 1000)
+        };
+
+        let reclaim_num = keep_den.saturating_sub(keep_num);
+        let compressible_reclaimable = if inactive_app_bytes == 0 || reclaim_num == 0 {
+            0
+        } else {
+            // Keep compressed pool <= 35% of physical RAM to avoid swap thrashing.
+            let compressor_budget = (u128::from(self.total_bytes) * 35) / 100;
+            let compressor_headroom =
+                compressor_budget.saturating_sub(u128::from(self.compressor_bytes));
+            if compressor_headroom == 0 {
+                0
+            } else {
+                // Compressing `x` bytes consumes `x * keep_num / keep_den <= compressor_headroom`.
+                let max_x_by_pool = (compressor_headroom * keep_den) / keep_num;
+                let x = u128::from(inactive_app_bytes).min(max_x_by_pool);
+                u64::try_from((x * reclaim_num) / keep_den).unwrap_or(u64::MAX)
+            }
+        };
+
+        let mut available = immediate_avail.saturating_add(compressible_reclaimable);
+
+        // 5. Never let the compressor bonus exceed XNU's `kern.memorystatus_level` free ceiling
+        //    (while keeping proven `immediate_avail` intact).
+        if let Some(level_pct) = self.memorystatus_level_pct {
+            let clamped_pct = u128::from(level_pct.min(100));
+            let kernel_ceiling = u64::try_from((u128::from(self.total_bytes) * clamped_pct) / 100)
+                .unwrap_or(u64::MAX);
+            available = available.min(kernel_ceiling.max(immediate_avail));
+        }
+
+        // 6. Hard physical invariant: cannot exceed `total - wired - compressor`.
+        let physical_ceiling = self
+            .total_bytes
+            .saturating_sub(self.wired_bytes)
+            .saturating_sub(self.compressor_bytes);
+        available.min(physical_ceiling)
+    }
 }
 
 /// Configurable safety-margin policy enforced before large allocations and model loads.
@@ -744,5 +900,176 @@ mod tests {
         assert_eq!(shared_res.reserved_bytes(), 0);
         drop(shared_res);
         drop(peer_file);
+    }
+
+    #[test]
+    fn test_macos_vm_counters_subtracts_purgeable_from_internal_app_memory() {
+        // Activity Monitor identity: `purgeable` is a volatile subset of `internal`.
+        // `total=40 GiB`, `wired=6`, `compressor=2`, `internal=20` (incl. `purgeable=4`),
+        // `external=10`, `free=2`, `inactive=0` -> exact immediate available = `16 GiB`.
+        let c = MacosVmCounters {
+            total_bytes: 40 * GIB,
+            free_bytes: 2 * GIB,
+            active_bytes: 30 * GIB,
+            inactive_bytes: 0,
+            wired_bytes: 6 * GIB,
+            purgeable_bytes: 4 * GIB,
+            external_bytes: 10 * GIB,
+            internal_bytes: 20 * GIB,
+            compressor_bytes: 2 * GIB,
+            compressor_uncompressed_bytes: 4 * GIB,
+            memorystatus_level_pct: Some(70),
+            pressure: MemoryPressure::Normal,
+        };
+        assert_eq!(c.estimate_available_bytes(), 16 * GIB);
+    }
+
+    #[test]
+    fn test_macos_vm_counters_credits_bounded_inactive_compressor_reclaim_on_workstation() {
+        // Real 64 GiB M2 Max workstation capture (75% system-wide free, normal pressure):
+        // immediate = 27.17 GiB (free 12.24 + ext 14.00 + purgeable 0.93),
+        // inactive = 19.41 GiB, internal = 21.51 GiB, compressor = 10.65 GiB (1.81x ratio).
+        let c = MacosVmCounters {
+            total_bytes: 64 * GIB,
+            free_bytes: 12_538 * MIB,
+            active_bytes: 16_406 * MIB,
+            inactive_bytes: 19_877 * MIB,
+            wired_bytes: 4_865 * MIB,
+            purgeable_bytes: 956 * MIB,
+            external_bytes: 14_340 * MIB,
+            internal_bytes: 22_026 * MIB,
+            compressor_bytes: 10_907 * MIB,
+            compressor_uncompressed_bytes: 19_768 * MIB,
+            memorystatus_level_pct: Some(75),
+            pressure: MemoryPressure::Normal,
+        };
+        let avail = c.estimate_available_bytes();
+        // ~27.18 GiB immediate + ~5.05 GiB compressor reclaim = ~32.2 GiB available,
+        // leaving ~24.5 GiB safe available after the 7.68 GiB OS reserve (fits 20.85 GiB Qwen4).
+        assert!(
+            avail > 31 * GIB && avail < 34 * GIB,
+            "expected ~32.2 GiB available, got {}",
+            format_gib(avail)
+        );
+        let tel = MemoryTelemetry {
+            total_bytes: c.total_bytes,
+            available_bytes: avail,
+            wired_bytes: c.wired_bytes,
+            wired_limit_bytes: 48 * GIB,
+            device_allocated_bytes: 0,
+            recommended_working_set_bytes: 48 * GIB,
+            pressure: c.pressure,
+            unified_memory: true,
+        };
+        let policy = MemoryPolicy::default();
+        assert!(
+            policy
+                .check_alloc(&tel, 21 * GIB, 0, "qwen4-ple-disk")
+                .is_ok(),
+            "21 GiB model should fit cleanly when host reports 75% free and 32+ GiB available"
+        );
+        assert!(
+            policy
+                .check_alloc(&tel, 35 * GIB, 0, "oversized-model")
+                .is_err(),
+            "35 GiB model must still be rejected safely"
+        );
+    }
+
+    #[test]
+    fn test_macos_vm_counters_protects_against_active_llm_incompressible_and_pressure() {
+        // 1. Active 25 GiB LLM running in another process (`active=28`, `inactive=7`): active
+        //    anonymous pages are NOT credited -> safe available stays tiny (~3 GiB).
+        let active_llm = MacosVmCounters {
+            total_bytes: 64 * GIB,
+            free_bytes: 2 * GIB,
+            active_bytes: 28 * GIB,
+            inactive_bytes: 7 * GIB,
+            wired_bytes: 5 * GIB,
+            purgeable_bytes: GIB,
+            external_bytes: 5 * GIB,
+            internal_bytes: 30 * GIB,
+            compressor_bytes: 2 * GIB,
+            compressor_uncompressed_bytes: 4 * GIB,
+            memorystatus_level_pct: Some(50),
+            pressure: MemoryPressure::Normal,
+        };
+        let avail_active = active_llm.estimate_available_bytes();
+        assert!(
+            avail_active < 12 * GIB,
+            "must not over-report when active LLM occupies RAM: {}",
+            format_gib(avail_active)
+        );
+
+        // 2. Incompressible workload (`uncompressed <= compressed`, ratio <= 1.0x): 0 credit.
+        let incompressible = MacosVmCounters {
+            total_bytes: 64 * GIB,
+            free_bytes: 2 * GIB,
+            active_bytes: 10 * GIB,
+            inactive_bytes: 25 * GIB,
+            wired_bytes: 5 * GIB,
+            purgeable_bytes: 0,
+            external_bytes: 5 * GIB,
+            internal_bytes: 30 * GIB,
+            compressor_bytes: 10 * GIB,
+            compressor_uncompressed_bytes: 10 * GIB,
+            memorystatus_level_pct: Some(60),
+            pressure: MemoryPressure::Normal,
+        };
+        assert_eq!(incompressible.estimate_available_bytes(), 7 * GIB);
+
+        // 3. Bloated compressor (>= 35% of total RAM): 0 additional compressor credit.
+        let bloated_comp = MacosVmCounters {
+            compressor_bytes: 24 * GIB,
+            compressor_uncompressed_bytes: 48 * GIB,
+            internal_bytes: 20 * GIB,
+            inactive_bytes: 15 * GIB,
+            ..incompressible
+        };
+        assert_eq!(bloated_comp.estimate_available_bytes(), 7 * GIB);
+
+        // 4. Warning / Critical pressure: 0 additional compressor credit.
+        let warned = MacosVmCounters {
+            compressor_bytes: 4 * GIB,
+            compressor_uncompressed_bytes: 8 * GIB,
+            pressure: MemoryPressure::Warning,
+            ..incompressible
+        };
+        assert_eq!(warned.estimate_available_bytes(), 7 * GIB);
+
+        // 5. Low `kern.memorystatus_level` caps compressor bonus cleanly.
+        let low_level = MacosVmCounters {
+            compressor_bytes: 4 * GIB,
+            compressor_uncompressed_bytes: 8 * GIB,
+            memorystatus_level_pct: Some(15), // 9.6 GiB ceiling on 64 GiB
+            ..incompressible
+        };
+        assert!(low_level.estimate_available_bytes() <= (64 * GIB * 15) / 100);
+        assert!(low_level.estimate_available_bytes() >= 7 * GIB);
+    }
+
+    #[test]
+    fn test_macos_vm_counters_handles_fresh_boot_and_zero_edges() {
+        assert_eq!(MacosVmCounters::default().estimate_available_bytes(), 0);
+
+        // Fresh boot (`compressor_bytes == 0`): uses conservative 2.0x (50%) net reclaim.
+        let fresh = MacosVmCounters {
+            total_bytes: 32 * GIB,
+            free_bytes: 10 * GIB,
+            active_bytes: 6 * GIB,
+            inactive_bytes: 8 * GIB,
+            wired_bytes: 4 * GIB,
+            purgeable_bytes: GIB,
+            external_bytes: 4 * GIB,
+            internal_bytes: 10 * GIB,
+            compressor_bytes: 0,
+            compressor_uncompressed_bytes: 0,
+            memorystatus_level_pct: Some(85),
+            pressure: MemoryPressure::Normal,
+        };
+        // immediate = 15 GiB; app = 9 GiB; pageable = 14 GiB; inactive_app = 8 * 9 / 14 ~= 5.14
+        // GiB; 50% net reclaim ~= 2.57 GiB -> ~17.57 GiB.
+        let avail = fresh.estimate_available_bytes();
+        assert!(avail > 17 * GIB && avail < 18 * GIB, "avail={avail}");
     }
 }

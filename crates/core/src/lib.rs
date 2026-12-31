@@ -52,9 +52,9 @@ pub use fp8::{
 };
 pub use lifecycle::{LifecycleState, LiveResourceSnapshot, ResourceLifecycle};
 pub use memory_guard::{
-    CrossProcessMemoryGuard, DEFAULT_LARGE_ALLOC_GUARD_BYTES, MEMORY_GUARD_ENV, MemoryPolicy,
-    MemoryPressure, MemoryReservation, MemoryTelemetry, PeerReservationSummary, RUNTIME_DIR_ENV,
-    ReservationRecord, format_gib,
+    CrossProcessMemoryGuard, DEFAULT_LARGE_ALLOC_GUARD_BYTES, MEMORY_GUARD_ENV, MacosVmCounters,
+    MemoryPolicy, MemoryPressure, MemoryReservation, MemoryTelemetry, PeerReservationSummary,
+    RUNTIME_DIR_ENV, ReservationRecord, format_gib,
 };
 pub use model_runtime::{
     AtomicScratchArena, BufferSlice, ModelRuntime, ResidencyBuilder, ScopedBatch,
