@@ -60,6 +60,7 @@ pub mod recipe_config;
 pub mod recipe_v2;
 pub mod recipes;
 pub mod reranker;
+pub mod reranker_teacher;
 pub mod reward;
 pub mod reward_py;
 pub mod rl;
@@ -252,6 +253,10 @@ pub use reranker::{
     RerankerExportReport, RerankerGroupRecord, RerankerTrainConfig, RerankerTrainer,
     TokenizedRerankerGroup, load_reranker_jsonl, load_reranker_jsonl_with_model_dir,
     load_reranker_records_jsonl, tokenize_reranker_group,
+};
+pub use reranker_teacher::{
+    TeacherScoreConfig, normalize_and_blend_teacher_scores, save_reranker_records_jsonl,
+    score_reranker_records_with_teacher,
 };
 pub use reward::{ExternalRewardVerifier, RewardVerifier};
 pub use reward_py::PyScriptReward;

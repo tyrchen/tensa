@@ -1042,15 +1042,41 @@ pub struct TrainRerankerArgs {
     /// Global L2 gradient clip norm (`<= 0` disables).
     #[arg(long, default_value_t = 1.0)]
     pub grad_clip: f32,
+    /// Listwise hard-label cross-entropy loss weight.
+    #[arg(long, default_value_t = 1.0)]
+    pub ce_weight: f32,
     /// Teacher-score KL divergence weight (`0.0` disables).
     #[arg(long, default_value_t = 0.0)]
     pub teacher_kl_coef: f32,
     /// Softmax temperature `T > 0` for teacher KL divergence.
     #[arg(long, default_value_t = 1.0)]
     pub teacher_temperature: f32,
+    /// Optional Causal LM teacher checkpoint or HF `owner/repo` used to score candidate groups
+    /// missing `teacher_scores` before training.
+    #[arg(long)]
+    pub teacher: Option<String>,
+    /// Teacher quantization mode when `--teacher` is set (`bf16`, `q8`, or `q4`).
+    #[arg(long, default_value = "q4")]
+    pub teacher_quant: String,
+    /// Optional JSONL path to read/write teacher-scored training records when `--teacher` is set.
+    #[arg(long)]
+    pub teacher_cache: Option<PathBuf>,
+    /// Optional interpolation weight blending relative `base_scores` into computed teacher scores
+    /// (`0.0` = pure teacher LM, `0.35` = `0.35 * base + 0.65 * teacher`).
+    #[arg(long, default_value_t = 0.0)]
+    pub teacher_base_blend: f32,
     /// Residual weight added from optional `base_scores` (`0.0` disables).
     #[arg(long, default_value_t = 0.0)]
     pub base_score_weight: f32,
+    /// Learning-rate multiplier applied to the fresh scalar `score_head.*` parameters.
+    #[arg(long, default_value_t = 1.0)]
+    pub head_lr_mult: f32,
+    /// Fraction of total training steps (`0.0..=1.0`) to train in BF16 before enabling QAT STE.
+    #[arg(long, default_value_t = 0.0)]
+    pub qat_start_frac: f32,
+    /// Fraction of total training steps (`0.0..=0.5`) used for linear LR warmup.
+    #[arg(long, default_value_t = 0.05)]
+    pub warmup_frac: f32,
     /// Optional Group-STE QAT bit width (`4` or `8`).
     #[arg(long)]
     pub qat_bits: Option<u32>,
