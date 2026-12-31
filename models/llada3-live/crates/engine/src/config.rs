@@ -186,6 +186,26 @@ pub struct Llada3ThinkerRootConfig {
     pub vocab_size: usize,
 }
 
+/// Thinker `<|im_start|>` token ID (`157197`).
+pub const THINKER_IM_START_TOKEN_ID: u32 = 157_197;
+/// Thinker `<|audio_start|>` token ID (`157169`).
+pub const THINKER_AUDIO_START_TOKEN_ID: u32 = 157_169;
+/// Thinker `<|audio_end|>` token ID (`157170`).
+pub const THINKER_AUDIO_END_TOKEN_ID: u32 = 157_170;
+/// Thinker `<delegation>` atomic open token ID (`157206`).
+pub const THINKER_DELEGATION_OPEN_TOKEN_ID: u32 = 157_206;
+/// Thinker `</delegation>` atomic close token ID (`157207`).
+pub const THINKER_DELEGATION_CLOSE_TOKEN_ID: u32 = 157_207;
+/// Thinker newline `\n` token ID (`198`).
+pub const THINKER_NEWLINE_TOKEN_ID: u32 = 198;
+
+/// Returns `true` if `id` is one of the 25 upstream paralanguage attribute token IDs
+/// (`157179..=157196` or `157208..=157214`).
+#[must_use]
+pub const fn is_paralanguage_attr_token(id: u32) -> bool {
+    (id >= 157_179 && id <= 157_196) || (id >= 157_208 && id <= 157_214)
+}
+
 /// Duplex protocol, feature extractor, and system prompt settings inside `thinker/config.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -195,6 +215,9 @@ pub struct DuplexConfig {
     /// Default Chinese/English full-duplex system prompt.
     #[serde(default)]
     pub system_prompt: String,
+    /// Optional specialized system prompts (`"para"`, `"gui"`, ...).
+    #[serde(default)]
+    pub additional_system_prompts: BTreeMap<String, String>,
     /// Number of prior CNN audio chunks retained in the Left-8 context window (`8`).
     #[serde(default = "default_left_ctx")]
     pub audio_left_context_chunks: usize,
@@ -508,6 +531,54 @@ pub struct Llada3TalkerRootConfig {
     /// Segment text EOS token ID (`151690`).
     #[serde(default = "default_seg_text_eos")]
     pub seg_text_eos_token_id: u32,
+    /// ChatML `<|im_start|>` token ID (`151644`).
+    #[serde(default = "default_talker_im_start")]
+    pub im_start_token_id: u32,
+    /// ChatML `<|im_end|>` token ID (`151645`).
+    #[serde(default = "default_talker_im_end")]
+    pub im_end_token_id: u32,
+    /// Default speaker name (`"llada_female"`).
+    #[serde(default = "default_speaker_name")]
+    pub default_speaker: String,
+    /// Default sampling temperature (`0.7`).
+    #[serde(default = "default_temperature")]
+    pub default_temperature: f32,
+    /// Default Codec0 top-K (`30`).
+    #[serde(default = "default_top_k")]
+    pub default_top_k: usize,
+    /// Default Codec0 top-P (`0.9`).
+    #[serde(default = "default_top_p")]
+    pub default_top_p: f32,
+    /// Default residual MTP top-K (`50`).
+    #[serde(default = "default_mtp_top_k")]
+    pub default_mtp_top_k: usize,
+    /// Default repetition penalty (`1.05`).
+    #[serde(default = "default_rep_penalty")]
+    pub default_repetition_penalty: f32,
+    /// Default sliding seen window (`128`).
+    #[serde(default = "default_sliding_seen")]
+    pub default_sliding_seen: usize,
+    /// Default PRNG seed (`43`).
+    #[serde(default = "default_seed")]
+    pub default_seed: u64,
+    /// Default pad insertion threshold (`4`).
+    #[serde(default = "default_pad_after_cfg")]
+    pub default_pad_after: usize,
+    /// Default carry trailing space (`true`).
+    #[serde(default = "default_true_cfg")]
+    pub default_carry_trailing_space: bool,
+    /// Default KV Reindex toggle (`true`).
+    #[serde(default = "default_true_cfg")]
+    pub default_do_reindex: bool,
+    /// Default silence early-stop frame threshold (`38`).
+    #[serde(default = "default_silence_stop_frames")]
+    pub default_silence_early_stop_frames: usize,
+    /// Default silence RMS threshold (`0.003`).
+    #[serde(default = "default_silence_rms")]
+    pub default_silence_rms_threshold: f32,
+    /// Default advance on chunk frame limit (`true`).
+    #[serde(default = "default_true_cfg")]
+    pub default_advance_on_chunk_limit: bool,
     /// Anchor frames preserved during KV Reindex (`64`).
     #[serde(default = "default_anchor")]
     pub default_anchor_frames: usize,
@@ -533,6 +604,48 @@ fn default_tts_pad() -> u32 {
 }
 fn default_seg_text_eos() -> u32 {
     151_690
+}
+fn default_talker_im_start() -> u32 {
+    151_644
+}
+fn default_talker_im_end() -> u32 {
+    151_645
+}
+fn default_speaker_name() -> String {
+    "llada_female".to_owned()
+}
+fn default_temperature() -> f32 {
+    0.7
+}
+fn default_top_k() -> usize {
+    30
+}
+fn default_top_p() -> f32 {
+    0.9
+}
+fn default_mtp_top_k() -> usize {
+    50
+}
+fn default_rep_penalty() -> f32 {
+    1.05
+}
+fn default_sliding_seen() -> usize {
+    128
+}
+fn default_seed() -> u64 {
+    43
+}
+fn default_pad_after_cfg() -> usize {
+    4
+}
+fn default_true_cfg() -> bool {
+    true
+}
+fn default_silence_stop_frames() -> usize {
+    38
+}
+fn default_silence_rms() -> f32 {
+    0.003
 }
 fn default_anchor() -> usize {
     64
@@ -591,6 +704,61 @@ pub struct TalkerBackboneConfig {
     pub codec_pad_id: u32,
     /// Codec segment EOS token ID (`2158`).
     pub codec_seg_eos_id: u32,
+    /// Codec think-language control ID (`2154`).
+    #[serde(default = "default_codec_think")]
+    pub codec_think_id: u32,
+    /// Codec nothink control ID (`2155`).
+    #[serde(default = "default_codec_nothink")]
+    pub codec_nothink_id: u32,
+    /// Codec think BOS ID (`2156`).
+    #[serde(default = "default_codec_think_bos")]
+    pub codec_think_bos_id: u32,
+    /// Codec think EOS ID (`2157`).
+    #[serde(default = "default_codec_think_eos")]
+    pub codec_think_eos_id: u32,
+    /// Language name -> codec language control token ID (`"chinese": 2055`, `"english": 2050`,
+    /// ...).
+    #[serde(default)]
+    pub codec_language_id: BTreeMap<String, u32>,
+}
+
+fn default_codec_think() -> u32 {
+    2154
+}
+fn default_codec_nothink() -> u32 {
+    2155
+}
+fn default_codec_think_bos() -> u32 {
+    2156
+}
+fn default_codec_think_eos() -> u32 {
+    2157
+}
+
+impl TalkerBackboneConfig {
+    /// Builds the upstream Talker header control codec sequence (`[think, bos, lang, eos]` when
+    /// `language` resolves in `codec_language_id`, or `[nothink, bos, eos]` otherwise).
+    #[must_use]
+    pub fn build_ctrl_codec_ids(&self, language: Option<&str>) -> Vec<u32> {
+        let mut ids = if let Some(lang) = language
+            && let Some(&lang_id) = self.codec_language_id.get(&lang.to_lowercase())
+        {
+            vec![
+                self.codec_think_id,
+                self.codec_think_bos_id,
+                lang_id,
+                self.codec_think_eos_id,
+            ]
+        } else {
+            vec![
+                self.codec_nothink_id,
+                self.codec_think_bos_id,
+                self.codec_think_eos_id,
+            ]
+        };
+        ids.retain(|&id| (id as usize) < self.vocab_size);
+        ids
+    }
 }
 
 /// 19-layer Temporal Codebook MTP configuration (`4 shared + 15 residual`).
@@ -771,6 +939,7 @@ impl Llada3ThinkerRootConfig {
                     max_text_tokens: 5,
                 },
                 system_prompt: String::new(),
+                additional_system_prompts: BTreeMap::new(),
                 audio_left_context_chunks: 8,
             },
             thinker_config: ThinkerInnerConfig {
@@ -988,6 +1157,14 @@ impl Llada3TalkerRootConfig {
                 codec_eos_token_id: 2150,
                 codec_pad_id: 2148,
                 codec_seg_eos_id: 2158,
+                codec_think_id: default_codec_think(),
+                codec_nothink_id: default_codec_nothink(),
+                codec_think_bos_id: default_codec_think_bos(),
+                codec_think_eos_id: default_codec_think_eos(),
+                codec_language_id: BTreeMap::from([
+                    ("chinese".to_owned(), 2055),
+                    ("english".to_owned(), 2050),
+                ]),
             },
             mtp_config: TemporalMtpConfig {
                 backbone_dim: 2048,
@@ -1032,6 +1209,22 @@ impl Llada3TalkerRootConfig {
             tts_eos_token_id: default_tts_eos(),
             tts_pad_token_id: default_tts_pad(),
             seg_text_eos_token_id: default_seg_text_eos(),
+            im_start_token_id: default_talker_im_start(),
+            im_end_token_id: default_talker_im_end(),
+            default_speaker: default_speaker_name(),
+            default_temperature: default_temperature(),
+            default_top_k: default_top_k(),
+            default_top_p: default_top_p(),
+            default_mtp_top_k: default_mtp_top_k(),
+            default_repetition_penalty: default_rep_penalty(),
+            default_sliding_seen: default_sliding_seen(),
+            default_seed: default_seed(),
+            default_pad_after: default_pad_after_cfg(),
+            default_carry_trailing_space: true,
+            default_do_reindex: true,
+            default_silence_early_stop_frames: default_silence_stop_frames(),
+            default_silence_rms_threshold: default_silence_rms(),
+            default_advance_on_chunk_limit: true,
             default_anchor_frames: 64,
             default_keep_recent_frames: 256,
             default_mtp_keep_recent_frames: 32,
@@ -1061,6 +1254,11 @@ impl Llada3TalkerRootConfig {
             codec_eos_token_id: 101,
             codec_pad_id: 99,
             codec_seg_eos_id: 102,
+            codec_think_id: 103,
+            codec_nothink_id: 104,
+            codec_think_bos_id: 105,
+            codec_think_eos_id: 106,
+            codec_language_id: BTreeMap::new(),
         };
         cfg.mtp_config = TemporalMtpConfig {
             backbone_dim: 128,

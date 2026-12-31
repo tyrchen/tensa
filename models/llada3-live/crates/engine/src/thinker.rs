@@ -71,12 +71,13 @@ impl<B: Backend> ThinkerCache<B> {
         let hist_len = cfg.short_conv_kernel_size - 1;
         let kv_stride = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
 
+        let kv_slots = capacity.saturating_add(32);
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
             if cfg.is_mla_layer(i) {
                 layers.push(LayerCache::Mla {
                     kv_latent: dev
-                        .alloc_zeroed_buffer(capacity * kv_stride * 2, Placement::Device)?,
+                        .alloc_zeroed_buffer(kv_slots * kv_stride * 2, Placement::Device)?,
                 });
             } else {
                 layers.push(LayerCache::Kda {
@@ -192,6 +193,15 @@ pub struct ThinkerGenResult {
     pub spec_accepted: usize,
 }
 
+const MLA_MAX_SPLITS: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogitsMode {
+    None,
+    LastRowOnly,
+    AllRows,
+}
+
 /// Reusable zero-churn scratch workspace for Thinker forward passes (up to `max_seq` tokens).
 struct ThinkerScratch<B: Backend> {
     max_seq: usize,
@@ -233,7 +243,9 @@ struct ThinkerScratch<B: Backend> {
     moe_topk_idx: B::Buffer,
     moe_topk_w: B::Buffer,
     moe_act: B::Buffer,
-    // LM head & argmax buffers
+    // MLA Split-KV & LM head / argmax buffers
+    mla_split_o_f32: B::Buffer,
+    mla_split_lse_f32: B::Buffer,
     logits: B::Buffer,
     argmax_pvals: B::Buffer,
     argmax_pidxs: B::Buffer,
@@ -289,6 +301,8 @@ impl<B: Backend> ThinkerScratch<B> {
             moe_topk_idx: alloc_f32(max_seq * cfg.num_experts_per_tok)?,
             moe_topk_w: alloc_f32(max_seq * cfg.num_experts_per_tok)?,
             moe_act: alloc_bf16(max_seq * cfg.num_experts_per_tok * cfg.moe_intermediate_size)?,
+            mla_split_o_f32: alloc_f32(h * MLA_MAX_SPLITS * cfg.kv_lora_rank)?,
+            mla_split_lse_f32: alloc_f32(h * MLA_MAX_SPLITS)?,
             logits: dev
                 .alloc_zeroed_buffer((max_seq * cfg.vocab_size * 2).max(64), Placement::Host)?,
             argmax_pvals: alloc_f32(LM_HEAD_ARGMAX_MAX_TGS)?,
@@ -395,6 +409,163 @@ impl<B: Backend> ThinkerEngine<B> {
         Ok(out[..t * self.weights.cfg.hidden_size * 2].to_vec())
     }
 
+    /// Prefills token IDs into `cache` without computing LM head logits (ideal for system prompt
+    /// prefill), eliminating wasted `lm_head` scans and host embedding roundtrips.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, capacity, poison, or GPU errors.
+    pub fn prefill_tokens_no_logits(
+        &mut self,
+        cache: &mut ThinkerCache<B>,
+        token_ids: &[u32],
+    ) -> Result<()> {
+        if token_ids.is_empty() {
+            return Ok(());
+        }
+        cache.ensure_ready(token_ids.len())?;
+        for chunk in token_ids.chunks(self.scratch.max_seq) {
+            let t = chunk.len();
+            let mut id_bytes = Vec::with_capacity(t * 4);
+            for &id in chunk {
+                id_bytes.extend_from_slice(&id.to_le_bytes());
+            }
+            self.scratch.ids_u32.write_slice(&id_bytes)?;
+            let mut batch = self.dev.begin_batch()?;
+            self.ops.embed_bf16(
+                &mut batch,
+                self.scratch.ids_u32.view(),
+                self.weights.word_embeddings.view(),
+                self.scratch.hidden.view(),
+                t,
+                self.weights.cfg.hidden_size,
+                self.weights.cfg.vocab_size,
+            )?;
+            batch.barrier()?;
+            if let Err(err) = self.encode_layers_and_head(
+                &mut batch,
+                cache,
+                t,
+                ForwardMode::Clean,
+                LogitsMode::None,
+                false,
+            ) {
+                cache.poison();
+                return Err(err);
+            }
+            batch.commit_and_wait()?;
+            cache.committed_len += t;
+        }
+        Ok(())
+    }
+
+    /// Prefills `[prefix_ids, audio_embeds_bf16, suffix_ids]` inside ONE single CommandList
+    /// (zero extra `embed_tokens` GPU sync roundtrips) and returns the greedy next legal token ID
+    /// computed via last-row fused `lm_head_argmax`.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, capacity, poison, or GPU errors.
+    pub fn prefill_framed_audio(
+        &mut self,
+        cache: &mut ThinkerCache<B>,
+        prefix_ids: &[u32],
+        audio_embeds_bf16: &[u8],
+        suffix_ids: &[u32],
+    ) -> Result<u32> {
+        let d = self.weights.cfg.hidden_size;
+        if !audio_embeds_bf16.len().is_multiple_of(d * 2) {
+            return Err(Llada3Error::invalid_arg(
+                "audio_embeds_bf16",
+                "byte length must be a multiple of hidden_size * 2",
+            ));
+        }
+        let n_audio = audio_embeds_bf16.len() / (d * 2);
+        let total = prefix_ids.len() + n_audio + suffix_ids.len();
+        if total == 0 || total > self.scratch.max_seq {
+            return Err(Llada3Error::invalid_arg(
+                "framed_audio",
+                format!(
+                    "total framed tokens {total} must be in 1..={}",
+                    self.scratch.max_seq
+                ),
+            ));
+        }
+        cache.ensure_ready(total)?;
+
+        // Write prefix + suffix IDs into ids_u32[0..prefix.len() + suffix.len()] and copy audio
+        // embeddings directly into host-accessible scratch.hidden at offset `prefix_ids.len()`.
+        let id_count = prefix_ids.len() + suffix_ids.len();
+        if id_count > 0 {
+            let mut id_bytes = Vec::with_capacity(id_count * 4);
+            for &id in prefix_ids {
+                id_bytes.extend_from_slice(&id.to_le_bytes());
+            }
+            for &id in suffix_ids {
+                id_bytes.extend_from_slice(&id.to_le_bytes());
+            }
+            self.scratch.ids_u32.write_slice(&id_bytes)?;
+        }
+        if n_audio > 0 {
+            let audio_off = prefix_ids.len() * d * 2;
+            self.dev.write_device_bytes_at(
+                &mut self.scratch.hidden,
+                audio_off,
+                audio_embeds_bf16,
+            )?;
+        }
+
+        let mut batch = self.dev.begin_batch()?;
+        if !prefix_ids.is_empty() {
+            self.ops.embed_bf16(
+                &mut batch,
+                self.scratch.ids_u32.slice(0, prefix_ids.len() * 4)?,
+                self.weights.word_embeddings.view(),
+                self.scratch.hidden.slice(0, prefix_ids.len() * d * 2)?,
+                prefix_ids.len(),
+                d,
+                self.weights.cfg.vocab_size,
+            )?;
+        }
+        if !suffix_ids.is_empty() {
+            let suf_id_off = prefix_ids.len() * 4;
+            let suf_h_off = (prefix_ids.len() + n_audio) * d * 2;
+            self.ops.embed_bf16(
+                &mut batch,
+                self.scratch
+                    .ids_u32
+                    .slice(suf_id_off, suffix_ids.len() * 4)?,
+                self.weights.word_embeddings.view(),
+                self.scratch
+                    .hidden
+                    .slice(suf_h_off, suffix_ids.len() * d * 2)?,
+                suffix_ids.len(),
+                d,
+                self.weights.cfg.vocab_size,
+            )?;
+        }
+        if id_count > 0 {
+            batch.barrier()?;
+        }
+        let used_fused_argmax = match self.encode_layers_and_head(
+            &mut batch,
+            cache,
+            total,
+            ForwardMode::Clean,
+            LogitsMode::LastRowOnly,
+            true,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                cache.poison();
+                return Err(err);
+            }
+        };
+        batch.commit_and_wait()?;
+        cache.committed_len += total;
+        self.finish_single_row_argmax(used_fused_argmax)
+    }
+
     /// Prefills explicit BF16 embeddings `[t, hidden]` into `cache`, advancing
     /// `cache.committed_len` by `t` and returning the greedy next token ID (legally masked against
     /// `mask_token_id` and `valid_vocab_size`).
@@ -439,6 +610,34 @@ impl<B: Backend> ThinkerEngine<B> {
         Ok(last_tok)
     }
 
+    fn finish_single_row_argmax(&self, used_fused_argmax: bool) -> Result<u32> {
+        if used_fused_argmax {
+            let tok: u32 = self.scratch.argmax_out.read_scalar(0)?;
+            if tok != self.weights.cfg.mask_token_id
+                && (tok as usize) < self.weights.cfg.self_spec_config.valid_vocab_size
+            {
+                return Ok(tok);
+            }
+            let mut batch = self.dev.begin_batch()?;
+            self.ops.linear_weight(
+                &mut batch,
+                &self.weights.lm_head,
+                self.scratch
+                    .norm
+                    .slice(0, self.weights.cfg.hidden_size * 2)?,
+                self.scratch.logits.view(),
+                1,
+            )?;
+            batch.commit_and_wait()?;
+        }
+        let logits_row = self.read_masked_logits_row(0)?;
+        Ok(argmax_legal(
+            &logits_row,
+            self.weights.cfg.mask_token_id,
+            self.weights.cfg.self_spec_config.valid_vocab_size,
+        ))
+    }
+
     /// Runs a single clean causal AR decode step for `token_id` inside ONE CommandList, advancing
     /// `cache.committed_len` by `1` and returning the next greedy legal token ID.
     ///
@@ -459,41 +658,68 @@ impl<B: Backend> ThinkerEngine<B> {
             self.weights.cfg.vocab_size,
         )?;
         batch.barrier()?;
-        let used_fused_argmax =
-            match self.encode_layers_and_head(&mut batch, cache, 1, ForwardMode::Clean, true, true)
-            {
-                Ok(v) => v,
-                Err(err) => {
-                    cache.poison();
-                    return Err(err);
-                }
-            };
+        let used_fused_argmax = match self.encode_layers_and_head(
+            &mut batch,
+            cache,
+            1,
+            ForwardMode::Clean,
+            LogitsMode::LastRowOnly,
+            true,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                cache.poison();
+                return Err(err);
+            }
+        };
         batch.commit_and_wait()?;
         cache.committed_len += 1;
+        self.finish_single_row_argmax(used_fused_argmax)
+    }
 
-        if used_fused_argmax {
-            let tok: u32 = self.scratch.argmax_out.read_scalar(0)?;
-            if tok != self.weights.cfg.mask_token_id
-                && (tok as usize) < self.weights.cfg.self_spec_config.valid_vocab_size
-            {
-                return Ok(tok);
-            }
-            let mut batch = self.dev.begin_batch()?;
-            self.ops.linear_weight(
-                &mut batch,
-                &self.weights.lm_head,
-                self.scratch.norm.view(),
-                self.scratch.logits.view(),
-                1,
-            )?;
-            batch.commit_and_wait()?;
+    /// Generates up to `max_new_tokens` tokens after prefilling `[prefix_ids, audio_embeds_bf16,
+    /// suffix_ids]` in a single GPU submission. When `commit_final_token` is `false`, the final
+    /// emitted token (e.g. `<|im_end|>`) is NOT committed in a separate trailing pass — caller
+    /// should prepend it to the next chunk's `prefix_ids` to save one full forward pass per chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, capacity, poison, or GPU errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_from_framed_audio(
+        &mut self,
+        cache: &mut ThinkerCache<B>,
+        prefix_ids: &[u32],
+        audio_embeds_bf16: &[u8],
+        suffix_ids: &[u32],
+        max_new_tokens: usize,
+        stops: &[u32],
+        mode: DecodeMode,
+        commit_final_token: bool,
+    ) -> Result<ThinkerGenResult> {
+        if max_new_tokens == 0 {
+            return Ok(ThinkerGenResult {
+                tokens: Vec::new(),
+                forward_passes: 0,
+                spec_accepted: 0,
+            });
         }
-        let logits_row = self.read_masked_logits_row(0)?;
-        Ok(argmax_legal(
-            &logits_row,
-            self.weights.cfg.mask_token_id,
-            self.weights.cfg.self_spec_config.valid_vocab_size,
-        ))
+        let d = self.weights.cfg.hidden_size;
+        let n_audio = audio_embeds_bf16.len() / (d * 2);
+        let num_prompt_tokens = prefix_ids.len() + n_audio + suffix_ids.len();
+        let start_len = cache.committed_len;
+        let pending =
+            self.prefill_framed_audio(cache, prefix_ids, audio_embeds_bf16, suffix_ids)?;
+        self.generate_continuation(
+            cache,
+            start_len,
+            num_prompt_tokens,
+            pending,
+            max_new_tokens,
+            stops,
+            mode,
+            commit_final_token,
+        )
     }
 
     /// Generates up to `max_new_tokens` tokens after prefilling `embeds_bf16`, using either causal
@@ -520,18 +746,44 @@ impl<B: Backend> ThinkerEngine<B> {
             });
         }
         let start_len = cache.committed_len;
-        let mut pending = self.prefill_embeds(cache, embeds_bf16, num_prompt_tokens)?;
+        let pending = self.prefill_embeds(cache, embeds_bf16, num_prompt_tokens)?;
+        self.generate_continuation(
+            cache,
+            start_len,
+            num_prompt_tokens,
+            pending,
+            max_new_tokens,
+            stops,
+            mode,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_continuation(
+        &mut self,
+        cache: &mut ThinkerCache<B>,
+        start_len: usize,
+        num_prompt_tokens: usize,
+        mut pending: u32,
+        max_new_tokens: usize,
+        stops: &[u32],
+        mode: DecodeMode,
+        commit_final_token: bool,
+    ) -> Result<ThinkerGenResult> {
         let mut emitted = Vec::with_capacity(max_new_tokens);
         emitted.push(pending);
         let mut forward_passes = 1usize;
         let mut spec_accepted = 0usize;
 
         if stops.contains(&pending) || emitted.len() == max_new_tokens {
-            // Commit trailing pending token into cache so next 400ms chunk has exact boundary
-            let _ = self.decode_ar_step(cache, pending)?;
+            if commit_final_token {
+                let _ = self.decode_ar_step(cache, pending)?;
+                forward_passes += 1;
+            }
             return Ok(ThinkerGenResult {
                 tokens: emitted,
-                forward_passes: forward_passes + 1,
+                forward_passes,
                 spec_accepted,
             });
         }
@@ -547,10 +799,10 @@ impl<B: Backend> ThinkerEngine<B> {
                         break;
                     }
                 }
-                // Commit final emitted token to align cache boundary with upstream
-                // `generate_tokens`
-                let _ = self.decode_ar_step(cache, pending)?;
-                forward_passes += 1;
+                if commit_final_token {
+                    let _ = self.decode_ar_step(cache, pending)?;
+                    forward_passes += 1;
+                }
             }
             DecodeMode::SelfSpec => {
                 let b = self
@@ -622,8 +874,10 @@ impl<B: Backend> ThinkerEngine<B> {
                     }
                 }
                 // Ensure final emitted token is committed into clean cache across multi-turn calls
+                // when requested (when `commit_final_token` is false, caller prepends the final
+                // token to the next chunk if `cache.committed_len < expected`).
                 let expected = start_len + num_prompt_tokens + emitted.len();
-                if cache.committed_len < expected {
+                if commit_final_token && cache.committed_len < expected {
                     let _ = self.decode_ar_step(cache, *emitted.last().unwrap_or(&pending))?;
                     forward_passes += 1;
                 }
@@ -660,7 +914,7 @@ impl<B: Backend> ThinkerEngine<B> {
             self.weights.cfg.vocab_size,
         )?;
         batch.barrier()?;
-        self.encode_layers_and_head(&mut batch, cache, t, mode, true, false)?;
+        self.encode_layers_and_head(&mut batch, cache, t, mode, LogitsMode::AllRows, false)?;
         batch.commit_and_wait()?;
 
         let mut out = Vec::with_capacity(t);
@@ -683,15 +937,16 @@ impl<B: Backend> ThinkerEngine<B> {
         compute_last_logit: bool,
     ) -> Result<Option<u32>> {
         let mut batch = self.dev.begin_batch()?;
-        self.encode_layers_and_head(&mut batch, cache, t, mode, compute_last_logit, false)?;
+        let logits_mode = if compute_last_logit {
+            LogitsMode::LastRowOnly
+        } else {
+            LogitsMode::None
+        };
+        let used_fused_argmax =
+            self.encode_layers_and_head(&mut batch, cache, t, mode, logits_mode, true)?;
         batch.commit_and_wait()?;
         if compute_last_logit {
-            let logits = self.read_masked_logits_row(t - 1)?;
-            Ok(Some(argmax_legal(
-                &logits,
-                self.weights.cfg.mask_token_id,
-                self.weights.cfg.self_spec_config.valid_vocab_size,
-            )))
+            Ok(Some(self.finish_single_row_argmax(used_fused_argmax)?))
         } else {
             Ok(None)
         }
@@ -735,7 +990,7 @@ impl<B: Backend> ThinkerEngine<B> {
         cache: &ThinkerCache<B>,
         t: usize,
         mode: ForwardMode,
-        compute_logits: bool,
+        logits_mode: LogitsMode,
         prefer_fused_argmax: bool,
     ) -> Result<bool> {
         let cfg = &self.weights.cfg;
@@ -919,39 +1174,63 @@ impl<B: Backend> ThinkerEngine<B> {
             batch.barrier()?;
         }
 
-        if compute_logits {
-            self.ops.rmsnorm_bf16(
-                batch,
-                self.scratch.hidden.view(),
-                self.weights.final_norm.view(),
-                self.scratch.norm.view(),
-                t,
-                d,
-                cfg.rms_norm_eps,
-            )?;
-            batch.barrier()?;
-            if prefer_fused_argmax && t == 1 {
-                let fused = self.weights.lm_head.lm_head_argmax_u32(
+        match logits_mode {
+            LogitsMode::None => Ok(false),
+            LogitsMode::LastRowOnly => {
+                let last_off = (t - 1) * d * 2;
+                self.ops.rmsnorm_bf16(
                     batch,
-                    &self.ops.quant,
-                    self.scratch.norm.view(),
-                    self.scratch.argmax_pvals.view(),
-                    self.scratch.argmax_pidxs.view(),
-                    self.scratch.argmax_out.view(),
+                    self.scratch.hidden.slice(last_off, d * 2)?,
+                    self.weights.final_norm.view(),
+                    self.scratch.norm.slice(0, d * 2)?,
+                    1,
+                    d,
+                    cfg.rms_norm_eps,
                 )?;
-                if fused {
-                    return Ok(true);
+                batch.barrier()?;
+                if prefer_fused_argmax {
+                    let fused = self.weights.lm_head.lm_head_argmax_u32(
+                        batch,
+                        &self.ops.quant,
+                        self.scratch.norm.slice(0, d * 2)?,
+                        self.scratch.argmax_pvals.view(),
+                        self.scratch.argmax_pidxs.view(),
+                        self.scratch.argmax_out.view(),
+                    )?;
+                    if fused {
+                        return Ok(true);
+                    }
                 }
+                self.ops.linear_weight(
+                    batch,
+                    &self.weights.lm_head,
+                    self.scratch.norm.slice(0, d * 2)?,
+                    self.scratch.logits.view(),
+                    1,
+                )?;
+                Ok(false)
             }
-            self.ops.linear_weight(
-                batch,
-                &self.weights.lm_head,
-                self.scratch.norm.view(),
-                self.scratch.logits.view(),
-                t,
-            )?;
+            LogitsMode::AllRows => {
+                self.ops.rmsnorm_bf16(
+                    batch,
+                    self.scratch.hidden.view(),
+                    self.weights.final_norm.view(),
+                    self.scratch.norm.view(),
+                    t,
+                    d,
+                    cfg.rms_norm_eps,
+                )?;
+                batch.barrier()?;
+                self.ops.linear_weight(
+                    batch,
+                    &self.weights.lm_head,
+                    self.scratch.norm.view(),
+                    self.scratch.logits.view(),
+                    t,
+                )?;
+                Ok(false)
+            }
         }
-        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -983,7 +1262,8 @@ impl<B: Backend> ThinkerEngine<B> {
                 1,
             )?;
         } else {
-            // Project `[T, 3*width]` into scratch and scatter into stream-major `[3, T, width]`.
+            // Project `[T, 3*width]` into scratch and split into stream-major `[3, T, width]` in
+            // 2 fused dispatches instead of `3 * T` serial copy dispatches!
             self.ops.linear_weight(
                 batch,
                 &w.qkv_proj,
@@ -992,18 +1272,26 @@ impl<B: Backend> ThinkerEngine<B> {
                 t,
             )?;
             batch.barrier()?;
-            for ti in 0..t {
-                for s in 0..3 {
-                    let src_off = (ti * 3 + s) * width * 2;
-                    let dst_off = (s * t + ti) * width * 2;
-                    self.ops.infer.copy(
-                        batch,
-                        self.scratch.kda_qkv_tmp.slice(src_off, width * 2)?,
-                        self.scratch.kda_qkv_raw.slice(dst_off, width * 2)?,
-                        width as u32,
-                    )?;
-                }
-            }
+            let tw_bytes = t * width * 2;
+            self.ops.mla.split_2d_bf16(
+                batch,
+                self.scratch.kda_qkv_tmp.view(),
+                self.scratch.kda_qkv_raw.slice(0, tw_bytes)?,
+                self.scratch.kda_q_f32.slice(0, tw_bytes * 2)?,
+                t,
+                width,
+                width * 2,
+            )?;
+            batch.barrier()?;
+            self.ops.mla.split_2d_bf16(
+                batch,
+                self.scratch.kda_q_f32.slice(0, tw_bytes * 2)?,
+                self.scratch.kda_qkv_raw.slice(tw_bytes, tw_bytes)?,
+                self.scratch.kda_qkv_raw.slice(tw_bytes * 2, tw_bytes)?,
+                t,
+                width,
+                width,
+            )?;
         }
         self.ops.linear_weight(
             batch,
@@ -1168,22 +1456,16 @@ impl<B: Backend> ThinkerEngine<B> {
             cfg.q_lora_rank,
             cfg.rms_norm_eps,
         )?;
-        // Split kv_a [T, dk + dr] into c_kv [T, dk] and k_rope_in [T, dr]
-        for ti in 0..t {
-            let base = ti * (dk + dr) * 2;
-            self.ops.infer.copy(
-                batch,
-                self.scratch.mla_kv_a.slice(base, dk * 2)?,
-                self.scratch.mla_c_kv.slice(ti * dk * 2, dk * 2)?,
-                dk as u32,
-            )?;
-            self.ops.infer.copy(
-                batch,
-                self.scratch.mla_kv_a.slice(base + dk * 2, dr * 2)?,
-                self.scratch.mla_k_rope_in.slice(ti * dr * 2, dr * 2)?,
-                dr as u32,
-            )?;
-        }
+        // Split kv_a [T, dk + dr] into c_kv [T, dk] and k_rope_in [T, dr] in ONE dispatch
+        self.ops.mla.split_2d_bf16(
+            batch,
+            self.scratch.mla_kv_a.view(),
+            self.scratch.mla_c_kv.view(),
+            self.scratch.mla_k_rope_in.view(),
+            t,
+            dk,
+            dr,
+        )?;
         batch.barrier()?;
 
         self.ops.rmsnorm_bf16(
@@ -1225,32 +1507,23 @@ impl<B: Backend> ThinkerEngine<B> {
             dk,
             dr,
             start_pos,
-            cache.capacity,
+            cache.capacity.saturating_add(32),
         )?;
 
-        // Split q_b [T, H, dn + dr] into q_nope [T, H, dn] and q_rope_in [T, H, dr]
-        for ti in 0..t {
-            for hi in 0..h {
-                let src = (ti * h + hi) * dqk * 2;
-                let dst_n = (ti * h + hi) * dn * 2;
-                let dst_r = (ti * h + hi) * dr * 2;
-                self.ops.infer.copy(
-                    batch,
-                    self.scratch.mla_q_b.slice(src, dn * 2)?,
-                    self.scratch.mla_q_nope.slice(dst_n, dn * 2)?,
-                    dn as u32,
-                )?;
-                self.ops.infer.copy(
-                    batch,
-                    self.scratch.mla_q_b.slice(src + dn * 2, dr * 2)?,
-                    self.scratch.mla_q_rope_in.slice(dst_r, dr * 2)?,
-                    dr as u32,
-                )?;
-            }
-        }
+        // Split q_b [T * H, dn + dr] into q_nope [T * H, dn] and q_rope_in [T * H, dr] in ONE
+        // dispatch
+        self.ops.mla.split_2d_bf16(
+            batch,
+            self.scratch.mla_q_b.view(),
+            self.scratch.mla_q_nope.view(),
+            self.scratch.mla_q_rope_in.view(),
+            t * h,
+            dn,
+            dr,
+        )?;
         batch.barrier()?;
 
-        // Rotate Q_rope and absorb Q_nope -> Q_abs via per-head W_UK[h]
+        // Rotate Q_rope and absorb Q_nope -> Q_abs via single batched per-head W_UK dispatch
         self.ops.mla.rope_bf16(
             batch,
             self.scratch.mla_q_rope_in.view(),
@@ -1262,59 +1535,69 @@ impl<B: Backend> ThinkerEngine<B> {
             MlaRopeLayout::InterleavedToSplit,
             cfg.rope_theta,
         )?;
-        for ti in 0..t {
-            for (hi, uk) in w.w_uk.iter().enumerate().take(h) {
-                self.ops.linear_weight(
-                    batch,
-                    uk,
-                    self.scratch
-                        .mla_q_nope
-                        .slice((ti * h + hi) * dn * 2, dn * 2)?,
-                    self.scratch
-                        .mla_q_abs
-                        .slice((ti * h + hi) * dk * 2, dk * 2)?,
-                    1,
-                )?;
-            }
-        }
-        batch.barrier()?;
-
-        // Matrix-absorbed attention over compressed latent KV cache
-        let kv_len = start_pos + t;
-        let scale = (dqk as f32).sqrt().recip();
-        self.ops.mla.attn_absorbed_bf16(
+        self.ops.mla.batched_head_proj_bf16(
             batch,
+            self.scratch.mla_q_nope.view(),
+            w.w_uk.view(),
             self.scratch.mla_q_abs.view(),
-            self.scratch.mla_q_rope_out.view(),
-            kv_latent.view(),
-            self.scratch.mla_latent_out.view(),
             t,
-            kv_len,
-            start_pos,
             h,
+            dn,
             dk,
-            dr,
-            scale,
-            mode == ForwardMode::Preview,
         )?;
         batch.barrier()?;
 
-        // Project latent_out -> V space via per-head W_UV[h]
-        for ti in 0..t {
-            for (hi, uv) in w.w_uv.iter().enumerate().take(h) {
-                self.ops.linear_weight(
-                    batch,
-                    uv,
-                    self.scratch
-                        .mla_latent_out
-                        .slice((ti * h + hi) * dk * 2, dk * 2)?,
-                    self.scratch
-                        .mla_v_out
-                        .slice((ti * h + hi) * dv * 2, dv * 2)?,
-                    1,
-                )?;
-            }
+        // Matrix-absorbed attention over compressed latent KV cache (Split-KV FlashDecoding for
+        // t == 1 long context to saturate all GPU cores!)
+        let kv_len = start_pos + t;
+        let scale = (dqk as f32).sqrt().recip();
+        if t == 1 && mode != ForwardMode::Preview && kv_len >= 64 {
+            let num_splits = (kv_len / 32).clamp(4, MLA_MAX_SPLITS);
+            self.ops.mla.decode_splitkv_bf16(
+                batch,
+                self.scratch.mla_q_abs.view(),
+                self.scratch.mla_q_rope_out.view(),
+                kv_latent.view(),
+                self.scratch.mla_split_o_f32.view(),
+                self.scratch.mla_split_lse_f32.view(),
+                self.scratch.mla_latent_out.view(),
+                kv_len,
+                h,
+                dk,
+                dr,
+                num_splits,
+                scale,
+            )?;
+        } else {
+            self.ops.mla.attn_absorbed_bf16(
+                batch,
+                self.scratch.mla_q_abs.view(),
+                self.scratch.mla_q_rope_out.view(),
+                kv_latent.view(),
+                self.scratch.mla_latent_out.view(),
+                t,
+                kv_len,
+                start_pos,
+                h,
+                dk,
+                dr,
+                scale,
+                mode == ForwardMode::Preview,
+            )?;
         }
+        batch.barrier()?;
+
+        // Project latent_out -> V space via single batched per-head W_UV dispatch
+        self.ops.mla.batched_head_proj_bf16(
+            batch,
+            self.scratch.mla_latent_out.view(),
+            w.w_uv.view(),
+            self.scratch.mla_v_out.view(),
+            t,
+            h,
+            dk,
+            dv,
+        )?;
         batch.barrier()?;
 
         // Head-wise sigmoid gate + dense output projection

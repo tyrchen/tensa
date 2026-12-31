@@ -6,8 +6,8 @@ use tensa_core::{Backend, BackendError, KernelEncoder, Result};
 
 use super::{
     InferArgmaxParams, InferCausalAttnParams, InferLoraDownParams, InferLoraUpAddParams,
-    InferNormParams, InferPagedAttnParams, InferQkRopeParams, InferSparseBiasParams,
-    InferSwiGluParams, SharedInferOps,
+    InferNormParams, InferPagedAttnParams, InferQkRopeParams, InferSampleTopKParams,
+    InferSparseBiasParams, InferSwiGluParams, SharedInferOps,
 };
 
 impl<B: Backend> SharedInferOps<B> {
@@ -431,5 +431,37 @@ impl<B: Backend> SharedInferOps<B> {
         enc.set_buffer(4, out_lps)?;
         enc.set_bytes(5, &params)?;
         enc.dispatch_threadgroups((1, params.m as usize, 1), (256, 1, 1))
+    }
+
+    /// Encodes single-threadgroup zero-sync GPU Top-K stochastic sampling over `[n]` logits
+    /// (`n <= 4096`, `top_k <= 64`), writing the sampled token index directly into `out_id[0]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if `n == 0 || n > 4096` or `top_k == 0 || top_k > 64`.
+    pub fn sample_topk<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        logits: B::View<'_>,
+        out_id: B::View<'_>,
+        params: InferSampleTopKParams,
+    ) -> Result<()> {
+        if params.n == 0 || params.n > 4096 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "SharedInferOps::sample_topk",
+                reason: format!("vocab size n={} must be in 1..=4096", params.n),
+            });
+        }
+        if params.top_k == 0 || params.top_k > 64 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "SharedInferOps::sample_topk",
+                reason: format!("top_k={} must be in 1..=64", params.top_k),
+            });
+        }
+        enc.set_kernel(&self.sample_topk)?;
+        enc.set_buffer(0, logits)?;
+        enc.set_buffer(1, out_id)?;
+        enc.set_bytes(2, &params)?;
+        enc.dispatch_threadgroups((1, 1, 1), (256, 1, 1))
     }
 }

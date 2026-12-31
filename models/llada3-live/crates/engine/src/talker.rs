@@ -19,7 +19,7 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
 use tensa_ops::{
     AudioInferBiasActParams, InferArgmaxParams, InferCausalAttnParams, InferQkRopeParams,
-    MlaRopeLayout,
+    InferSampleTopKParams, MlaRopeLayout,
 };
 
 use crate::{
@@ -53,12 +53,12 @@ impl Default for TalkerSamplingConfig {
     fn default() -> Self {
         Self {
             temperature: 0.70,
-            top_k: 50,
-            top_p: 0.95,
+            top_k: 30,
+            top_p: 0.90,
             mtp_top_k: 50,
             repetition_penalty: 1.05,
-            sliding_seen: 64,
-            seed: 42,
+            sliding_seen: 128,
+            seed: 43,
         }
     }
 }
@@ -1069,7 +1069,8 @@ impl<B: Backend> TalkerEngine<B> {
         Ok(codes)
     }
 
-    /// Runs the 19-layer Temporal MTP with stochastic top-k sampling per residual codebook.
+    /// Runs all 19 Temporal MTP layers + GPU-side Top-K stochastic sampling + FeedbackRouter
+    /// inside ONE single CommandList (eliminates 15 per-codebook host sync roundtrips per frame).
     fn run_mtp_sampled(
         &mut self,
         codec0: u32,
@@ -1082,6 +1083,132 @@ impl<B: Backend> TalkerEngine<B> {
         let n_res = mc.num_codebooks - 1;
         let m_pos = cache.mtp_kv_len;
 
+        // Fast zero-sync single-CommandList GPU path when vocab <= 4096 and top_k in 1..=64
+        if mc.vocab_size <= 4096 && sampling.mtp_top_k > 0 && sampling.mtp_top_k <= 64 {
+            write_u32_buf(&mut self.scratch.mtp_code_ids, &[codec0])?;
+            let inv_t = 1.0 / sampling.temperature;
+            let mut batch = self.dev.begin_batch()?;
+
+            self.ops.linear_weight(
+                &mut batch,
+                &self.weights.mtp_hidden_proj,
+                self.scratch.final_hidden.slice(0, tc.hidden_size * 2)?,
+                self.scratch.mtp_h.slice(0, mc.dim * 2)?,
+                1,
+            )?;
+            self.ops.linear_weight(
+                &mut batch,
+                &self.weights.mtp_detail_proj,
+                cache.detail_buf.view(),
+                self.scratch.mtp_extra.slice(0, mc.dim * 2)?,
+                1,
+            )?;
+            batch.barrier()?;
+
+            let mut kv_idx = 0usize;
+            for (j, layer) in self.weights.mtp_shared.iter().enumerate() {
+                Self::encode_mtp_layer(
+                    &self.ops,
+                    mc,
+                    layer,
+                    &self.scratch,
+                    &mut batch,
+                    Some(self.scratch.mtp_code_ids.slice(0, 4)?),
+                    j == 0,
+                    m_pos,
+                    1,
+                    &cache.mtp_kv[kv_idx],
+                )?;
+                kv_idx += 1;
+            }
+
+            for (k, (layer, head)) in self
+                .weights
+                .mtp_residual
+                .iter()
+                .zip(self.weights.mtp_heads.iter())
+                .enumerate()
+            {
+                Self::encode_mtp_layer(
+                    &self.ops,
+                    mc,
+                    layer,
+                    &self.scratch,
+                    &mut batch,
+                    Some(self.scratch.mtp_code_ids.slice(k * 4, 4)?),
+                    false,
+                    m_pos,
+                    1,
+                    &cache.mtp_kv[kv_idx],
+                )?;
+                kv_idx += 1;
+
+                let head_in_view = if mc.residual_stream
+                    && let Some(ref fn_w) = layer.final_norm
+                {
+                    self.ops.rmsnorm_bf16(
+                        &mut batch,
+                        self.scratch.mtp_h.slice(0, mc.dim * 2)?,
+                        fn_w.view(),
+                        self.scratch.mtp_head_in.view(),
+                        1,
+                        mc.dim,
+                        mc.norm_eps,
+                    )?;
+                    batch.barrier()?;
+                    self.scratch.mtp_head_in.view()
+                } else {
+                    self.scratch.mtp_h.slice(0, mc.dim * 2)?
+                };
+
+                self.ops.linear_weight(
+                    &mut batch,
+                    head,
+                    head_in_view,
+                    self.scratch.mtp_logits.view(),
+                    1,
+                )?;
+                batch.barrier()?;
+                let seed: u64 = rng.random();
+                self.ops.infer.sample_topk(
+                    &mut batch,
+                    self.scratch.mtp_logits.view(),
+                    self.scratch.mtp_code_ids.slice((k + 1) * 4, 4)?,
+                    InferSampleTopKParams {
+                        n: mc.vocab_size as u32,
+                        top_k: sampling.mtp_top_k.min(mc.vocab_size) as u32,
+                        inv_temperature: inv_t,
+                        seed_lo: seed as u32,
+                        seed_hi: (seed >> 32) as u32,
+                        pad0: 0,
+                    },
+                )?;
+                batch.barrier()?;
+            }
+
+            Self::encode_feedback_router(
+                &self.ops,
+                &self.weights,
+                &self.scratch,
+                &mut batch,
+                n_res,
+                cache,
+            )?;
+            batch.commit_and_wait()?;
+
+            let mut raw = vec![0u8; mc.num_codebooks * 4];
+            self.dev
+                .read_device_bytes_at(&self.scratch.mtp_code_ids, 0, &mut raw)?;
+            let codes = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| u32::from_le_bytes(*b))
+                .collect();
+            return Ok(codes);
+        }
+
+        // Fallback host-sampled path for out-of-range vocab_size or top_k > 64
         let mut codes = Vec::with_capacity(mc.num_codebooks);
         codes.push(codec0);
         write_u32_buf(&mut self.scratch.mtp_code_ids, &[codec0])?;
@@ -1960,7 +2087,8 @@ fn sample_codec0(
         return 0;
     }
     pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-    if cfg.top_k > 0 && cfg.top_k < pairs.len() {
+    let topk_applied = cfg.top_k > 0 && cfg.top_k < pairs.len();
+    if topk_applied {
         pairs.truncate(cfg.top_k);
     }
 
@@ -1974,7 +2102,7 @@ fn sample_codec0(
         *p /= sum;
     }
 
-    if cfg.top_p < 1.0 && cfg.top_p > 0.0 {
+    if topk_applied && cfg.top_p < 1.0 && cfg.top_p > 0.0 {
         let mut cum = 0.0_f32;
         let mut keep = 0usize;
         for &(_, p) in &probs {

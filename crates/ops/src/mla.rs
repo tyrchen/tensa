@@ -122,6 +122,36 @@ pub struct MlaHeadGateParams {
 }
 const _: () = assert!(size_of::<MlaHeadGateParams>() == 16);
 
+/// Uniform parameters for `mla_batched_head_proj_bf16`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MlaBatchedHeadProjParams {
+    /// Number of tokens `T`.
+    pub num_tokens: u32,
+    /// Attention head count `H`.
+    pub n_heads: u32,
+    /// Input head dimension `K`.
+    pub k_in: u32,
+    /// Output head dimension `N`.
+    pub n_out: u32,
+}
+const _: () = assert!(size_of::<MlaBatchedHeadProjParams>() == 16);
+
+/// Uniform parameters for `mla_split_2d_bf16`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MlaSplit2dParams {
+    /// Number of rows `R`.
+    pub num_rows: u32,
+    /// Leading slice width `A`.
+    pub dim_a: u32,
+    /// Trailing slice width `B`.
+    pub dim_b: u32,
+    /// Alignment padding (`0`).
+    pub pad0: u32,
+}
+const _: () = assert!(size_of::<MlaSplit2dParams>() == 16);
+
 fn check_len(kernel: &'static str, name: &'static str, actual: usize, min: usize) -> Result<()> {
     if actual < min {
         return Err(BackendError::InvalidArgs {
@@ -155,6 +185,8 @@ pub struct SharedMlaOps<B: Backend> {
     splitkv_pass1_bf16: B::Kernel,
     splitkv_pass2_bf16: B::Kernel,
     head_gate_bf16: B::Kernel,
+    batched_head_proj_bf16: B::Kernel,
+    split_2d_bf16: B::Kernel,
 }
 
 impl<B: Backend> fmt::Debug for SharedMlaOps<B> {
@@ -179,6 +211,8 @@ impl<B: Backend> SharedMlaOps<B> {
             splitkv_pass1_bf16: lib.kernel("mla_decode_splitkv_pass1_bf16")?,
             splitkv_pass2_bf16: lib.kernel("mla_decode_splitkv_pass2_bf16")?,
             head_gate_bf16: lib.kernel("mla_head_gate_bf16")?,
+            batched_head_proj_bf16: lib.kernel("mla_batched_head_proj_bf16")?,
+            split_2d_bf16: lib.kernel("mla_split_2d_bf16")?,
         })
     }
 
@@ -664,5 +698,125 @@ impl<B: Backend> SharedMlaOps<B> {
         enc.set_buffer(1, gate)?;
         enc.set_bytes(2, &p)?;
         enc.dispatch_threadgroups((row.div_ceil(64), num_tokens, 1), (64, 1, 1))
+    }
+
+    /// Computes batched per-head linear projection `out[t, h, n] = sum_k x[t, h, k] * w[h, n, k]`
+    /// in a single GPU dispatch (replaces `T * H` serial GEMV launches for MLA `W_UK` and `W_UV`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn batched_head_proj_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x_in: B::View<'_>,
+        w_heads: B::View<'_>,
+        out: B::View<'_>,
+        num_tokens: usize,
+        n_heads: usize,
+        k_in: usize,
+        n_out: usize,
+    ) -> Result<()> {
+        const K: &str = "SharedMlaOps::batched_head_proj_bf16";
+        if num_tokens == 0 || n_heads == 0 || k_in == 0 || n_out == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "num_tokens, n_heads, k_in, and n_out must be non-zero".to_owned(),
+            });
+        }
+        check_len(
+            K,
+            "x_in",
+            x_in.len_bytes(),
+            checked_bytes(K, &[num_tokens, n_heads, k_in], 2)?,
+        )?;
+        check_len(
+            K,
+            "w_heads",
+            w_heads.len_bytes(),
+            checked_bytes(K, &[n_heads, n_out, k_in], 2)?,
+        )?;
+        check_len(
+            K,
+            "out",
+            out.len_bytes(),
+            checked_bytes(K, &[num_tokens, n_heads, n_out], 2)?,
+        )?;
+        let p = MlaBatchedHeadProjParams {
+            num_tokens: num_tokens as u32,
+            n_heads: n_heads as u32,
+            k_in: k_in as u32,
+            n_out: n_out as u32,
+        };
+        enc.set_kernel(&self.batched_head_proj_bf16)?;
+        enc.set_buffer(0, x_in)?;
+        enc.set_buffer(1, w_heads)?;
+        enc.set_buffer(2, out)?;
+        enc.set_bytes(3, &p)?;
+        enc.dispatch_threadgroups((n_out.div_ceil(4), n_heads, num_tokens), (32, 4, 1))
+    }
+
+    /// Splits a contiguous 2D BF16 matrix `src[num_rows, dim_a + dim_b]` into `dst_a[num_rows,
+    /// dim_a]` and `dst_b[num_rows, dim_b]` in a single GPU dispatch (replaces `2 * num_rows`
+    /// serial copies for MLA `q_b` and `kv_a` splits).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_2d_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        src: B::View<'_>,
+        dst_a: B::View<'_>,
+        dst_b: B::View<'_>,
+        num_rows: usize,
+        dim_a: usize,
+        dim_b: usize,
+    ) -> Result<()> {
+        const K: &str = "SharedMlaOps::split_2d_bf16";
+        if num_rows == 0 || dim_a == 0 || dim_b == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "num_rows, dim_a, and dim_b must be non-zero".to_owned(),
+            });
+        }
+        let total = dim_a
+            .checked_add(dim_b)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "dim_a + dim_b overflow".to_owned(),
+            })?;
+        check_len(
+            K,
+            "src",
+            src.len_bytes(),
+            checked_bytes(K, &[num_rows, total], 2)?,
+        )?;
+        check_len(
+            K,
+            "dst_a",
+            dst_a.len_bytes(),
+            checked_bytes(K, &[num_rows, dim_a], 2)?,
+        )?;
+        check_len(
+            K,
+            "dst_b",
+            dst_b.len_bytes(),
+            checked_bytes(K, &[num_rows, dim_b], 2)?,
+        )?;
+        let p = MlaSplit2dParams {
+            num_rows: num_rows as u32,
+            dim_a: dim_a as u32,
+            dim_b: dim_b as u32,
+            pad0: 0,
+        };
+        enc.set_kernel(&self.split_2d_bf16)?;
+        enc.set_buffer(0, src)?;
+        enc.set_buffer(1, dst_a)?;
+        enc.set_buffer(2, dst_b)?;
+        enc.set_bytes(3, &p)?;
+        enc.dispatch_threadgroups((total.div_ceil(64), num_rows, 1), (64, 1, 1))
     }
 }

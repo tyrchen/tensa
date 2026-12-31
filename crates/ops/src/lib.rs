@@ -132,8 +132,8 @@ pub use gemma4_bwd::{
 pub use infer::{
     ActivationDType, InferArgmaxParams, InferCausalAttnParams, InferEmbedParams,
     InferLoraDownParams, InferLoraUpAddParams, InferNormParams, InferPagedAttnParams,
-    InferQkRopeParams, InferQuantParams, InferSparseBiasEntry, InferSparseBiasParams,
-    InferSwiGluParams, SharedInferOps,
+    InferQkRopeParams, InferQuantParams, InferSampleTopKParams, InferSparseBiasEntry,
+    InferSparseBiasParams, InferSwiGluParams, SharedInferOps,
 };
 pub use kv_rot::{
     KvHadamardParams, KvRotDequant4bParams, KvRotQuant4bParams, SharedKvRotOps, fwht_f32_inplace,
@@ -158,8 +158,9 @@ pub use metal::TENSA_OPS_METALLIB;
 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
 pub use metal::{SharedBf16Ops, SharedF32Ops, SharedOpsLibrary, TENSA_OPS_METALLIB};
 pub use mla::{
-    MLA_MAX_KV_LORA_RANK, MLA_MAX_ROPE_DIM, MlaAttnParams, MlaHeadGateParams, MlaKvAppendParams,
-    MlaRopeLayout, MlaRopeParams, SharedMlaOps,
+    MLA_MAX_KV_LORA_RANK, MLA_MAX_ROPE_DIM, MlaAttnParams, MlaBatchedHeadProjParams,
+    MlaHeadGateParams, MlaKvAppendParams, MlaRopeLayout, MlaRopeParams, MlaSplit2dParams,
+    SharedMlaOps,
 };
 pub use moe_relu2::{
     Add3RmsNormParams, Nvfp4QuantRowsParams, Relu2ElemParams, Relu2MoeParams, SharedRelu2MoeOps,

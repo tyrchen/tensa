@@ -210,7 +210,27 @@ pub struct InferSparseBiasParams {
     pub vocab_size: u32,
 }
 
+/// Parameters for single-threadgroup exact Top-K stochastic sampling
+/// (`infer_sample_topk_{f16,bf16}`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InferSampleTopKParams {
+    /// Vocabulary size `N` (`1..=4096`).
+    pub n: u32,
+    /// Top-K truncation (`1..=64`).
+    pub top_k: u32,
+    /// Inverse temperature (`1.0 / temperature`).
+    pub inv_temperature: f32,
+    /// Lower 32 bits of stateless SplitMix64 seed.
+    pub seed_lo: u32,
+    /// Upper 32 bits of stateless SplitMix64 seed.
+    pub seed_hi: u32,
+    /// Alignment padding (`0`).
+    pub pad0: u32,
+}
+
 const _: () = {
+    assert!(size_of::<InferSampleTopKParams>() == 24 && align_of::<InferSampleTopKParams>() == 4);
     assert!(size_of::<InferEmbedParams>() == 16 && align_of::<InferEmbedParams>() == 4);
     assert!(size_of::<InferNormParams>() == 12 && align_of::<InferNormParams>() == 4);
     assert!(size_of::<InferQuantParams>() == 20 && align_of::<InferQuantParams>() == 4);

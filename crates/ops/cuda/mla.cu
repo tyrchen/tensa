@@ -46,6 +46,20 @@ struct MlaHeadGateParams {
     uint pad0;
 };
 
+struct MlaBatchedHeadProjParams {
+    uint num_tokens;
+    uint n_heads;
+    uint k_in;
+    uint n_out;
+};
+
+struct MlaSplit2dParams {
+    uint num_rows;
+    uint dim_a;
+    uint dim_b;
+    uint pad0;
+};
+
 __device__ __forceinline__ void mla_rope_apply_pair(
     const bf16_t* XIn,
     bf16_t* XOut,
@@ -392,4 +406,62 @@ TENSA_KERNEL mla_head_gate_bf16(
     float s = tensa_sigmoid_f32(bf16_to_f32(Gate[static_cast<ulong>(t) * p.n_heads + h]));
     ulong off = static_cast<ulong>(t) * row + idx;
     Out[off] = f32_to_bf16(bf16_to_f32(Out[off]) * s);
+}
+
+TENSA_KERNEL mla_batched_head_proj_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* X,
+    const bf16_t* W,
+    bf16_t* Out,
+    MlaBatchedHeadProjParams p
+) {
+    uint3 tgid = threadgroup_position_in_grid();
+    uint3 lid = thread_position_in_threadgroup();
+    uint n = tgid.x * 4u + lid.y;
+    uint h = tgid.y;
+    uint t = tgid.z;
+    if (h >= p.n_heads || t >= p.num_tokens) return;
+
+    ulong x_off = (static_cast<ulong>(t) * p.n_heads + h) * p.k_in;
+    __shared__ float xs[1024];
+    bool use_sram = (p.k_in <= 1024u);
+    if (use_sram) {
+        uint tid = lid.y * 32u + lid.x;
+        for (uint i = tid; i < p.k_in; i += 128u) {
+            xs[i] = bf16_to_f32(X[x_off + i]);
+        }
+        __syncthreads();
+    }
+    if (n >= p.n_out) return;
+
+    ulong w_off = (static_cast<ulong>(h) * p.n_out + n) * p.k_in;
+    float acc = 0.0f;
+    for (uint k = lid.x; k < p.k_in; k += 32u) {
+        float xv = use_sram ? xs[k] : bf16_to_f32(X[x_off + k]);
+        acc = fmaf(xv, bf16_to_f32(W[w_off + k]), acc);
+    }
+    float total = simd_sum(acc);
+    if (lid.x == 0u) {
+        Out[(static_cast<ulong>(t) * p.n_heads + h) * p.n_out + n] = f32_to_bf16(total);
+    }
+}
+
+TENSA_KERNEL mla_split_2d_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* Src,
+    bf16_t* DstA,
+    bf16_t* DstB,
+    MlaSplit2dParams p
+) {
+    uint3 gid = thread_position_in_grid();
+    uint col = gid.x;
+    uint r = gid.y;
+    uint total = p.dim_a + p.dim_b;
+    if (col >= total || r >= p.num_rows) return;
+    bf16_t val = Src[static_cast<ulong>(r) * total + col];
+    if (col < p.dim_a) {
+        DstA[static_cast<ulong>(r) * p.dim_a + col] = val;
+    } else {
+        DstB[static_cast<ulong>(r) * p.dim_b + (col - p.dim_a)] = val;
+    }
 }

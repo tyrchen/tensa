@@ -65,6 +65,7 @@ pub struct SharedInferOps<B: Backend> {
     pub(crate) argmax_stage2: B::Kernel,
     pub(crate) argmax_lse_stage1: B::Kernel,
     pub(crate) argmax_lse_stage2: B::Kernel,
+    pub(crate) sample_topk: B::Kernel,
 }
 
 impl<B: Backend> fmt::Debug for SharedInferOps<B> {
@@ -139,6 +140,7 @@ impl<B: Backend> SharedInferOps<B> {
             argmax_stage2: lib.kernel("infer_argmax_stage2_f32")?,
             argmax_lse_stage1: lib.kernel(&format!("infer_argmax_lse_stage1_{s}"))?,
             argmax_lse_stage2: lib.kernel("infer_argmax_lse_stage2_f32")?,
+            sample_topk: lib.kernel(&format!("infer_sample_topk_{s}"))?,
         })
     }
 

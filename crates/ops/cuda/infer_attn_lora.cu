@@ -77,6 +77,15 @@ struct InferArgmaxParams {
     uint num_blocks;
 };
 
+struct InferSampleTopKParams {
+    uint N;
+    uint top_k;
+    float inv_temperature;
+    uint seed_lo;
+    uint seed_hi;
+    uint pad0;
+};
+
 namespace tensa_infer_attn_detail {
 
 template <typename ActT>
@@ -895,4 +904,146 @@ TENSA_KERNEL infer_argmax_lse_stage2_f32(
             out_lps[m] = (s > 0.0f) ? -logf(s) : 0.0f;
         }
     }
+}
+
+namespace tensa_infer_attn_detail {
+template <typename ActT>
+static __device__ __forceinline__ void sample_topk_impl(
+    const ActT* logits,
+    uint* out_id,
+    const InferSampleTopKParams p,
+    uint tid,
+    uint lane,
+    uint sg
+) {
+    float r[16];
+    uint slots = (p.N + 255u) >> 8u;
+    if (slots > 16u) slots = 16u;
+    for (uint s = 0u; s < 16u; ++s) {
+        uint idx = tid + s * 256u;
+        r[s] = (idx < p.N) ? infer_act_to_f32(logits[idx]) : -INFINITY;
+    }
+
+    uint k_lim = (p.top_k < 1u) ? 1u : ((p.top_k > 64u) ? 64u : p.top_k);
+    if (k_lim > p.N) k_lim = p.N;
+
+    __shared__ float sg_v[8];
+    __shared__ uint sg_i[8];
+    __shared__ float top_v[64];
+    __shared__ uint top_i[64];
+    __shared__ uint picked_idx;
+
+    for (uint k = 0u; k < k_lim; ++k) {
+        float best_v = -INFINITY;
+        uint best_i = 0xFFFFFFFFu;
+        for (uint s = 0u; s < slots; ++s) {
+            float v = r[s];
+            uint idx = tid + s * 256u;
+            if (v > best_v || (v == best_v && idx < best_i)) {
+                best_v = v;
+                best_i = idx;
+            }
+        }
+        for (uint offset = 16u; offset > 0u; offset >>= 1) {
+            float ov = simd_shuffle_down(best_v, offset);
+            uint oi = simd_shuffle_down(best_i, offset);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0u) {
+            sg_v[sg] = best_v;
+            sg_i[sg] = best_i;
+        }
+        __syncthreads();
+
+        if (sg == 0u) {
+            float v = (lane < 8u) ? sg_v[lane] : -INFINITY;
+            uint idx = (lane < 8u) ? sg_i[lane] : 0xFFFFFFFFu;
+            for (uint offset = 4u; offset > 0u; offset >>= 1) {
+                float ov = simd_shuffle_down(v, offset);
+                uint oi = simd_shuffle_down(idx, offset);
+                if (ov > v || (ov == v && oi < idx)) {
+                    v = ov;
+                    idx = oi;
+                }
+            }
+            if (lane == 0u) {
+                top_v[k] = v;
+                top_i[k] = idx;
+                picked_idx = idx;
+            }
+        }
+        __syncthreads();
+
+        uint pi = picked_idx;
+        if (pi != 0xFFFFFFFFu && (pi & 255u) == tid) {
+            uint slot = pi >> 8u;
+            if (slot < slots) r[slot] = -INFINITY;
+        }
+    }
+
+    if (tid == 0u) {
+        float max_v = top_v[0] * p.inv_temperature;
+        float weights[64];
+        float sum = 0.0f;
+        for (uint k = 0u; k < k_lim; ++k) {
+            if (top_i[k] == 0xFFFFFFFFu) {
+                weights[k] = 0.0f;
+            } else {
+                float w = expf(top_v[k] * p.inv_temperature - max_v);
+                weights[k] = w;
+                sum += w;
+            }
+        }
+        unsigned long long z =
+            (static_cast<unsigned long long>(p.seed_hi) << 32u) |
+            static_cast<unsigned long long>(p.seed_lo);
+        z += 0x9E3779B97F4A7C15ull;
+        z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27u)) * 0x94D049BB133111EBull;
+        z = z ^ (z >> 31u);
+        float u = static_cast<float>(static_cast<uint>(z >> 40u)) * (1.0f / 16777216.0f);
+        float target = u * sum;
+        float acc = 0.0f;
+        uint chosen = (top_i[0] == 0xFFFFFFFFu) ? 0u : top_i[0];
+        for (uint k = 0u; k < k_lim; ++k) {
+            acc += weights[k];
+            if (target <= acc && top_i[k] != 0xFFFFFFFFu) {
+                chosen = top_i[k];
+                break;
+            }
+        }
+        out_id[0] = chosen;
+    }
+}
+} // namespace tensa_infer_attn_detail
+
+TENSA_KERNEL infer_sample_topk_f16(
+    TENSA_GRID_PARAM,
+    const half* logits,
+    uint* out_id,
+    InferSampleTopKParams p
+) {
+    tensa_infer_attn_detail::sample_topk_impl<half>(
+        logits, out_id, p,
+        thread_index_in_threadgroup(),
+        thread_index_in_simdgroup(),
+        simdgroup_index_in_threadgroup()
+    );
+}
+
+TENSA_KERNEL infer_sample_topk_bf16(
+    TENSA_GRID_PARAM,
+    const bfloat* logits,
+    uint* out_id,
+    InferSampleTopKParams p
+) {
+    tensa_infer_attn_detail::sample_topk_impl<bfloat>(
+        logits, out_id, p,
+        thread_index_in_threadgroup(),
+        thread_index_in_simdgroup(),
+        simdgroup_index_in_threadgroup()
+    );
 }

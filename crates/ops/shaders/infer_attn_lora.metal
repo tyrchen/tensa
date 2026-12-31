@@ -77,6 +77,15 @@ struct InferArgmaxParams {
     uint num_blocks;
 };
 
+struct InferSampleTopKParams {
+    uint N;
+    uint top_k;
+    float inv_temperature;
+    uint seed_lo;
+    uint seed_hi;
+    uint pad0;
+};
+
 // ---------------------------------------------------------------------------
 // 1. Zero-Barrier Single-Simdgroup RMSNorm (32 threads/row)
 // ---------------------------------------------------------------------------
@@ -1031,4 +1040,151 @@ kernel void infer_argmax_lse_stage2_f32(
             out_lps[m] = (s > 0.0f) ? -log(s) : 0.0f;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Single-Threadgroup Register-Resident Exact Top-K Stochastic Sampler
+//    Supports N <= 4096 (up to 16 logits/thread) and top_k in 1..=64.
+//    Grid: (1, 1, 1), TG: (256, 1, 1)
+// ---------------------------------------------------------------------------
+template <typename ActT>
+inline void infer_sample_topk_impl(
+    const device ActT* logits,
+    device uint* out_id,
+    constant InferSampleTopKParams& p,
+    uint tid,
+    uint lane,
+    uint sg,
+    threadgroup float (&sg_v)[8],
+    threadgroup uint (&sg_i)[8],
+    threadgroup float (&top_v)[64],
+    threadgroup uint (&top_i)[64],
+    threadgroup uint& picked_idx
+) {
+    float r[16];
+    uint slots = (p.N + 255u) >> 8u;
+    if (slots > 16u) slots = 16u;
+    for (uint s = 0u; s < 16u; ++s) {
+        uint idx = tid + s * 256u;
+        r[s] = (idx < p.N) ? infer_act_to_f32(logits[idx]) : -INFINITY;
+    }
+
+    uint k_lim = min(max(p.top_k, 1u), 64u);
+    k_lim = min(k_lim, p.N);
+
+    for (uint k = 0u; k < k_lim; ++k) {
+        float best_v = -INFINITY;
+        uint best_i = 0xFFFFFFFFu;
+        for (uint s = 0u; s < slots; ++s) {
+            float v = r[s];
+            uint idx = tid + s * 256u;
+            if (v > best_v || (v == best_v && idx < best_i)) {
+                best_v = v;
+                best_i = idx;
+            }
+        }
+        for (ushort offset = 16; offset > 0; offset >>= 1) {
+            float ov = simd_shuffle_down(best_v, offset);
+            uint oi = simd_shuffle_down(best_i, offset);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0u) {
+            sg_v[sg] = best_v;
+            sg_i[sg] = best_i;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0u) {
+            float v = (lane < 8u) ? sg_v[lane] : -INFINITY;
+            uint idx = (lane < 8u) ? sg_i[lane] : 0xFFFFFFFFu;
+            for (ushort offset = 4; offset > 0; offset >>= 1) {
+                float ov = simd_shuffle_down(v, offset);
+                uint oi = simd_shuffle_down(idx, offset);
+                if (ov > v || (ov == v && oi < idx)) {
+                    v = ov;
+                    idx = oi;
+                }
+            }
+            if (lane == 0u) {
+                top_v[k] = v;
+                top_i[k] = idx;
+                picked_idx = idx;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint pi = picked_idx;
+        if (pi != 0xFFFFFFFFu && (pi & 255u) == tid) {
+            uint slot = pi >> 8u;
+            if (slot < slots) r[slot] = -INFINITY;
+        }
+    }
+
+    if (tid == 0u) {
+        float max_v = top_v[0] * p.inv_temperature;
+        float weights[64];
+        float sum = 0.0f;
+        for (uint k = 0u; k < k_lim; ++k) {
+            if (top_i[k] == 0xFFFFFFFFu) {
+                weights[k] = 0.0f;
+            } else {
+                float w = exp(top_v[k] * p.inv_temperature - max_v);
+                weights[k] = w;
+                sum += w;
+            }
+        }
+        // Stateless SplitMix64 -> uniform float in [0, 1)
+        ulong z = (ulong(p.seed_hi) << 32u) | ulong(p.seed_lo);
+        z += 0x9E3779B97F4A7C15ul;
+        z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ul;
+        z = (z ^ (z >> 27u)) * 0x94D049BB133111EBul;
+        z = z ^ (z >> 31u);
+        float u = float(uint(z >> 40u)) * (1.0f / 16777216.0f);
+        float target = u * sum;
+        float acc = 0.0f;
+        uint chosen = (top_i[0] == 0xFFFFFFFFu) ? 0u : top_i[0];
+        for (uint k = 0u; k < k_lim; ++k) {
+            acc += weights[k];
+            if (target <= acc && top_i[k] != 0xFFFFFFFFu) {
+                chosen = top_i[k];
+                break;
+            }
+        }
+        out_id[0] = chosen;
+    }
+}
+
+kernel void infer_sample_topk_f16(
+    const device half* logits [[buffer(0)]],
+    device uint* out_id [[buffer(1)]],
+    constant InferSampleTopKParams& p [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sg_v[8];
+    threadgroup uint sg_i[8];
+    threadgroup float top_v[64];
+    threadgroup uint top_i[64];
+    threadgroup uint picked_idx;
+    infer_sample_topk_impl<half>(logits, out_id, p, tid, lane, sg, sg_v, sg_i, top_v, top_i, picked_idx);
+}
+
+kernel void infer_sample_topk_bf16(
+    const device bf16_t* logits [[buffer(0)]],
+    device uint* out_id [[buffer(1)]],
+    constant InferSampleTopKParams& p [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sg_v[8];
+    threadgroup uint sg_i[8];
+    threadgroup float top_v[64];
+    threadgroup uint top_i[64];
+    threadgroup uint picked_idx;
+    infer_sample_topk_impl<bf16_t>(logits, out_id, p, tid, lane, sg, sg_v, sg_i, top_v, top_i, picked_idx);
 }

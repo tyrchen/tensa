@@ -53,12 +53,12 @@ pub struct MlaLayerWeights<B: Backend> {
     pub kv_a_proj: SharedLinearWeight<B>,
     /// KV latent RMSNorm `[kv_lora_rank]` BF16.
     pub kv_a_norm: B::Buffer,
-    /// Per-head absorbed K projection `W_UK[h]: [kv_lora_rank, qk_nope_head_dim]` (maps `q_nope ->
-    /// q_abs`).
-    pub w_uk: Vec<SharedLinearWeight<B>>,
-    /// Per-head absorbed V projection `W_UV[h]: [v_head_dim, kv_lora_rank]` (maps `latent_out ->
-    /// v_out`).
-    pub w_uv: Vec<SharedLinearWeight<B>>,
+    /// Contiguous per-head absorbed K projection `W_UK[H, kv_lora_rank, qk_nope_head_dim]` BF16
+    /// (maps `q_nope -> q_abs` in a single batched dispatch).
+    pub w_uk: B::Buffer,
+    /// Contiguous per-head absorbed V projection `W_UV[H, v_head_dim, kv_lora_rank]` BF16
+    /// (maps `latent_out -> v_out` in a single batched dispatch).
+    pub w_uv: B::Buffer,
     /// Head-wise output gate `g_proj[H, hidden]` BF16.
     pub g_proj: B::Buffer,
     /// Output projection `dense[hidden, H * v_head_dim]`.
@@ -170,8 +170,8 @@ pub struct ThinkerLayerWeights<B: Backend> {
     pub ffn: ThinkerFfnWeights<B>,
 }
 
-/// Per-head absorbed MLA projection pair `(W_UK, W_UV)`.
-pub type MlaAbsorbedPair<B> = (Vec<SharedLinearWeight<B>>, Vec<SharedLinearWeight<B>>);
+/// Contiguous per-head absorbed MLA projection pair `(W_UK_bf16, W_UV_bf16)`.
+pub type MlaAbsorbedPair<B> = (<B as Backend>::Buffer, <B as Backend>::Buffer);
 
 /// Complete GPU-resident Thinker language backbone weights.
 #[derive(Debug)]
@@ -216,14 +216,8 @@ impl<B: Backend> ThinkerWeights<B> {
                         + m.kv_a_proj.memory_bytes()
                         + m.g_proj.len_bytes()
                         + m.dense.memory_bytes()
-                        + m.w_uk
-                            .iter()
-                            .map(SharedLinearWeight::memory_bytes)
-                            .sum::<usize>()
-                        + m.w_uv
-                            .iter()
-                            .map(SharedLinearWeight::memory_bytes)
-                            .sum::<usize>()
+                        + m.w_uk.len_bytes()
+                        + m.w_uv.len_bytes()
                 }
             };
             total += match &l.ffn {
@@ -252,7 +246,7 @@ impl<B: Backend> ThinkerWeights<B> {
         dev: &B,
         kv_b_bf16: &[u8],
         cfg: &ThinkerTextConfig,
-        quant_bits: LoadTimeQuantBits,
+        _quant_bits: LoadTimeQuantBits,
     ) -> Result<MlaAbsorbedPair<B>> {
         let h = cfg.num_attention_heads;
         let dn = cfg.qk_nope_head_dim;
@@ -267,37 +261,30 @@ impl<B: Backend> ThinkerWeights<B> {
             ));
         }
 
-        let mut w_uk = Vec::with_capacity(h);
-        let mut w_uv = Vec::with_capacity(h);
+        let mut uk_all = vec![0u8; h * dk * dn * 2];
+        let mut uv_all = Vec::with_capacity(h * dv * dk * 2);
         for hi in 0..h {
             // W_UK[h]: transpose [dn, dk] -> [dk, dn]
-            let mut uk = vec![0u8; dk * dn * 2];
+            let uk_head_base = hi * dk * dn * 2;
             for r in 0..dn {
                 let src_row = (hi * rows_per_head + r) * dk;
                 for c in 0..dk {
                     let src = (src_row + c) * 2;
-                    let dst = (c * dn + r) * 2;
-                    uk[dst] = kv_b_bf16[src];
-                    uk[dst + 1] = kv_b_bf16[src + 1];
+                    let dst = uk_head_base + (c * dn + r) * 2;
+                    uk_all[dst] = kv_b_bf16[src];
+                    uk_all[dst + 1] = kv_b_bf16[src + 1];
                 }
             }
-            w_uk.push(SharedLinearWeight::from_bf16_bytes(
-                dev, &uk, dk, dn, quant_bits, true,
-            )?);
 
             // W_UV[h]: contiguous slice [dv, dk]
             let uv_start = (hi * rows_per_head + dn) * dk * 2;
             let uv_end = uv_start + dv * dk * 2;
-            w_uv.push(SharedLinearWeight::from_bf16_bytes(
-                dev,
-                &kv_b_bf16[uv_start..uv_end],
-                dv,
-                dk,
-                quant_bits,
-                true,
-            )?);
+            uv_all.extend_from_slice(&kv_b_bf16[uv_start..uv_end]);
         }
-        Ok((w_uk, w_uv))
+        Ok((
+            dev.device_buffer_from_slice(&uk_all)?,
+            dev.device_buffer_from_slice(&uv_all)?,
+        ))
     }
 
     /// Loads `thinker/model.safetensors` from `thinker_dir` into GPU memory using `precision`.

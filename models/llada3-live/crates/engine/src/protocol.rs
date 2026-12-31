@@ -7,13 +7,17 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    config::{DuplexProtocolConfig, DuplexSpecialIds},
+    config::{
+        DuplexProtocolConfig, DuplexSpecialIds, THINKER_DELEGATION_CLOSE_TOKEN_ID,
+        THINKER_DELEGATION_OPEN_TOKEN_ID, is_paralanguage_attr_token,
+    },
     error::{Llada3Error, Result},
 };
 
 /// Maximum tokens emitted by the Thinker in a single 400 ms duplex chunk:
-/// 1 state token + up to 5 content tokens + optional `<turn_eos>` + `<|im_end|>`.
-pub const MAX_DUPLEX_CHUNK_TOKENS: usize = 8;
+/// 1 state token + up to 5 paralanguage attrs + up to 5 content tokens + optional `<turn_eos>` +
+/// `<|im_end|>` (`13`, matching upstream `duplex_protocol.py::MAX_DUPLEX_TOKENS`).
+pub const MAX_DUPLEX_CHUNK_TOKENS: usize = 13;
 
 /// Conversation state emitted at position 0 of every 400 ms duplex chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,8 +38,11 @@ pub enum DuplexState {
 pub struct ParsedDuplexChunk {
     /// Decision state for this 400 ms tick.
     pub state: DuplexState,
-    /// Spoken text token IDs intended for the Talker (excluding control tokens and delegation
-    /// payloads).
+    /// Leading paralanguage attribute token IDs (emotion, speed, pitch, volume, dialect).
+    #[serde(default)]
+    pub attributes: Vec<u32>,
+    /// Spoken text token IDs intended for the Talker (excluding control tokens, attributes, and
+    /// `<delegation>` payloads).
     pub text_token_ids: Vec<u32>,
     /// Decoded spoken text fragment (empty when silent/listening/inside delegation).
     pub spoken_text: String,
@@ -138,6 +145,14 @@ pub struct DuplexProtocol {
     max_text_tokens: usize,
     audio_token_id: u32,
     delegation: DelegationParser,
+    /// Token-ID level delegation nesting depth (`<delegation>` = 157206, `</delegation>` =
+    /// 157207).
+    token_delegation_depth: usize,
+    /// Buffered token IDs inside an open atomic `<delegation>...</delegation>` block.
+    token_delegation_buf: Vec<u32>,
+    /// Whether the current spoken turn has already emitted body tokens (continuation chunks cannot
+    /// emit leading paralanguage attribute tags).
+    in_turn_continuation: bool,
 }
 
 impl DuplexProtocol {
@@ -149,6 +164,9 @@ impl DuplexProtocol {
             max_text_tokens: cfg.max_text_tokens,
             audio_token_id,
             delegation: DelegationParser::default(),
+            token_delegation_depth: 0,
+            token_delegation_buf: Vec::new(),
+            in_turn_continuation: false,
         }
     }
 
@@ -173,6 +191,9 @@ impl DuplexProtocol {
     /// Resets stateful tag tracking across sessions.
     pub fn reset(&mut self) {
         self.delegation.reset();
+        self.token_delegation_depth = 0;
+        self.token_delegation_buf.clear();
+        self.in_turn_continuation = false;
     }
 
     /// Builds the 5-token audio placeholder slot sequence for a single 400 ms chunk, returning
@@ -184,6 +205,11 @@ impl DuplexProtocol {
     }
 
     /// Parses raw token IDs emitted by Thinker for one 400 ms tick.
+    ///
+    /// Handles both upstream atomic `<delegation>` (`157206`) / `</delegation>` (`157207`) special
+    /// tokens and text-level `<delegation>...</delegation>` fallback, separates the 25 paralanguage
+    /// attribute token IDs (`157179..=157196`, `157208..=157214`) into `attributes`, and guarantees
+    /// delegation payloads and control tags never leak into `text_token_ids`.
     ///
     /// # Errors
     ///
@@ -223,25 +249,92 @@ impl DuplexProtocol {
             tokens.len()
         };
         let mut turn_eos = false;
+        let mut turn_eos_count = 0usize;
+        let mut attributes = Vec::new();
         let mut text_ids = Vec::new();
-        for &tok in &tokens[1..body_end] {
+        let mut token_delegations = Vec::new();
+        let mut saw_body = false;
+
+        for (offset, &tok) in tokens[1..body_end].iter().enumerate() {
+            let abs_idx = offset + 1;
             if tok == self.ids.turn_eos {
                 turn_eos = true;
-            } else if tok == self.ids.silence
+                turn_eos_count += 1;
+                if !has_im_end || abs_idx + 1 != body_end {
+                    protocol_errors.push("turn_eos not immediately followed by im_end".to_owned());
+                }
+                continue;
+            }
+            if tok == self.ids.silence
                 || tok == self.ids.response
                 || tok == self.ids.backchannel
                 || tok == self.ids.listen
                 || tok == self.ids.im_end
             {
                 protocol_errors.push(format!("unexpected interior control token {tok}"));
-            } else {
-                text_ids.push(tok);
+                continue;
             }
+            if tok == THINKER_DELEGATION_OPEN_TOKEN_ID {
+                if matches!(state, DuplexState::Silence | DuplexState::Listen) {
+                    protocol_errors.push("delegation_in_quiet_state".to_owned());
+                }
+                if self.token_delegation_depth > 0 {
+                    protocol_errors.push("nested_delegation".to_owned());
+                }
+                self.token_delegation_depth += 1;
+                continue;
+            }
+            if tok == THINKER_DELEGATION_CLOSE_TOKEN_ID {
+                if self.token_delegation_depth == 0 {
+                    protocol_errors.push("unexpected_delegation_close".to_owned());
+                } else {
+                    self.token_delegation_depth -= 1;
+                    if self.token_delegation_depth == 0 {
+                        let decoded = decode_fn(&self.token_delegation_buf).trim().to_owned();
+                        self.token_delegation_buf.clear();
+                        if decoded.is_empty() {
+                            protocol_errors.push("empty_delegation".to_owned());
+                        } else {
+                            token_delegations.push(decoded);
+                        }
+                    }
+                }
+                continue;
+            }
+            if self.token_delegation_depth > 0 {
+                if is_paralanguage_attr_token(tok) {
+                    protocol_errors.push("protocol_token_in_delegation".to_owned());
+                } else if self.token_delegation_buf.len() < 4096 {
+                    self.token_delegation_buf.push(tok);
+                }
+                continue;
+            }
+            if is_paralanguage_attr_token(tok) {
+                if matches!(state, DuplexState::Silence | DuplexState::Listen) {
+                    protocol_errors.push("attribute_in_quiet_state".to_owned());
+                } else if self.in_turn_continuation {
+                    protocol_errors.push("attribute_in_continuation".to_owned());
+                } else if saw_body {
+                    protocol_errors.push("attribute_after_body".to_owned());
+                } else if attributes.contains(&tok) {
+                    protocol_errors.push("duplicate_attribute".to_owned());
+                } else {
+                    attributes.push(tok);
+                }
+                continue;
+            }
+            saw_body = true;
+            text_ids.push(tok);
         }
 
-        if matches!(state, DuplexState::Silence | DuplexState::Listen) && !text_ids.is_empty() {
+        if turn_eos_count > 1 {
+            protocol_errors.push("multiple turn_eos tokens in chunk".to_owned());
+        }
+        if matches!(state, DuplexState::Silence | DuplexState::Listen)
+            && (!text_ids.is_empty() || turn_eos)
+        {
             protocol_errors.push(format!(
-                "state {state:?} emitted {} unexpected text tokens",
+                "state {state:?} emitted unexpected payload ({} tokens, turn_eos={turn_eos})",
                 text_ids.len()
             ));
         }
@@ -252,11 +345,29 @@ impl DuplexProtocol {
                 self.max_text_tokens
             ));
         }
+        if turn_eos && self.token_delegation_depth > 0 {
+            protocol_errors.push("unclosed_delegation_at_turn_end".to_owned());
+            self.token_delegation_depth = 0;
+            self.token_delegation_buf.clear();
+        }
 
         if state == DuplexState::Listen {
-            self.delegation.reset();
+            self.reset();
             return Ok(ParsedDuplexChunk {
                 state,
+                attributes: Vec::new(),
+                text_token_ids: Vec::new(),
+                spoken_text: String::new(),
+                delegations: Vec::new(),
+                turn_eos,
+                protocol_errors,
+            });
+        }
+
+        if !has_im_end {
+            return Ok(ParsedDuplexChunk {
+                state,
+                attributes: Vec::new(),
                 text_token_ids: Vec::new(),
                 spoken_text: String::new(),
                 delegations: Vec::new(),
@@ -270,14 +381,28 @@ impl DuplexProtocol {
         } else {
             decode_fn(&text_ids)
         };
-        let (spoken_text, delegations) = self.delegation.push(&raw_text);
+        let (spoken_text, mut text_delegations) = self.delegation.push(&raw_text);
+        let mut delegations = token_delegations;
+        delegations.append(&mut text_delegations);
+        if !protocol_errors.is_empty() {
+            delegations.clear();
+        }
+
         if turn_eos {
             self.delegation.reset();
+            self.in_turn_continuation = false;
+        } else if matches!(state, DuplexState::Response | DuplexState::Backchannel) && saw_body {
+            self.in_turn_continuation = true;
         }
 
         Ok(ParsedDuplexChunk {
             state,
-            text_token_ids: text_ids,
+            attributes,
+            text_token_ids: if matches!(state, DuplexState::Silence | DuplexState::Listen) {
+                Vec::new()
+            } else {
+                text_ids
+            },
             spoken_text,
             delegations,
             turn_eos,

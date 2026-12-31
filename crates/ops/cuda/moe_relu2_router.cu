@@ -251,7 +251,7 @@ __device__ __forceinline__ void moe_sigmoid_bias_router_impl(
                 if (e < p.num_experts) {
                     uint g = e / g_size;
                     if (((allowed_mask >> g) & 1ull) == 0ull) {
-                        ch[i] = 0.0f;
+                        ch[i] = -INFINITY;
                     }
                 }
             }

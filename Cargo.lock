@@ -8511,6 +8511,7 @@ dependencies = [
  "tensa-metal",
  "tensa-ops",
  "thiserror 2.0.21",
+ "tokenizers 0.23.2",
  "tracing",
 ]
 

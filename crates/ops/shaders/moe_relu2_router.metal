@@ -267,7 +267,7 @@ kernel void moe_sigmoid_bias_router_bf16(
     for (uint g = 0u; g < p.n_group; ++g) {
         if (!g_allowed[g]) {
             uint base = g * g_size;
-            for (uint j = 0u; j < g_size; ++j) choice[base + j] = 0.0f;
+            for (uint j = 0u; j < g_size; ++j) choice[base + j] = -INFINITY;
         }
     }
     bool picked[256];
@@ -422,7 +422,7 @@ kernel void moe_sigmoid_bias_router_f32(
         if (!g_allowed[g]) {
             uint base = g * g_size;
             for (uint j = 0u; j < g_size; ++j) {
-                choice[base + j] = 0.0f;
+                choice[base + j] = -INFINITY;
             }
         }
     }
@@ -643,7 +643,7 @@ kernel void moe_linear_sigmoid_bias_router_bf16(
         if (!g_allowed[g]) {
             uint base = g * g_size;
             for (uint j = 0u; j < g_size; ++j) {
-                choice[base + j] = 0.0f;
+                choice[base + j] = -INFINITY;
             }
         }
     }

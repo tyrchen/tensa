@@ -48,6 +48,20 @@ struct MlaHeadGateParams {
     uint pad0;
 };
 
+struct MlaBatchedHeadProjParams {
+    uint num_tokens;
+    uint n_heads;
+    uint k_in;
+    uint n_out;
+};
+
+struct MlaSplit2dParams {
+    uint num_rows;
+    uint dim_a;
+    uint dim_b;
+    uint pad0;
+};
+
 // ============================================================================
 // 1. Partial RoPE (Interleaved / Split) in FP32
 //    Grid: (ceil(n_heads * (rope_dim / 2) / 64), num_tokens, 1), TG: (64, 1, 1)
@@ -242,8 +256,21 @@ kernel void mla_attn_absorbed_bf16(
 
     for (uint ki = 0u; ki < max_k; ++ki) {
         ulong row_off = ulong(ki) * stride;
-        for (uint d = tid; d < stride; d += 128u) {
-            kv_s[d] = bf16_to_f32(KvCache[row_off + d]);
+        if ((stride & 3u) == 0u) {
+            uint stride4 = stride >> 2u;
+            const device ushort4* kv4 = reinterpret_cast<const device ushort4*>(KvCache + row_off);
+            for (uint d4 = tid; d4 < stride4; d4 += 128u) {
+                ushort4 v = kv4[d4];
+                uint base = d4 << 2u;
+                kv_s[base]      = as_type<float>(uint(v.x) << 16u);
+                kv_s[base + 1u] = as_type<float>(uint(v.y) << 16u);
+                kv_s[base + 2u] = as_type<float>(uint(v.z) << 16u);
+                kv_s[base + 3u] = as_type<float>(uint(v.w) << 16u);
+            }
+        } else {
+            for (uint d = tid; d < stride; d += 128u) {
+                kv_s[d] = bf16_to_f32(KvCache[row_off + d]);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -342,8 +369,21 @@ kernel void mla_decode_splitkv_pass1_bf16(
 
     for (uint ki = k_start; ki < k_end; ++ki) {
         ulong row_off = ulong(ki) * stride;
-        for (uint d = tid; d < stride; d += 128u) {
-            kv_s[d] = bf16_to_f32(KvCache[row_off + d]);
+        if ((stride & 3u) == 0u) {
+            uint stride4 = stride >> 2u;
+            const device ushort4* kv4 = reinterpret_cast<const device ushort4*>(KvCache + row_off);
+            for (uint d4 = tid; d4 < stride4; d4 += 128u) {
+                ushort4 v = kv4[d4];
+                uint base = d4 << 2u;
+                kv_s[base]      = as_type<float>(uint(v.x) << 16u);
+                kv_s[base + 1u] = as_type<float>(uint(v.y) << 16u);
+                kv_s[base + 2u] = as_type<float>(uint(v.z) << 16u);
+                kv_s[base + 3u] = as_type<float>(uint(v.w) << 16u);
+            }
+        } else {
+            for (uint d = tid; d < stride; d += 128u) {
+                kv_s[d] = bf16_to_f32(KvCache[row_off + d]);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -441,4 +481,102 @@ kernel void mla_head_gate_bf16(
     float s = 1.0f / (1.0f + exp(-g));
     ulong off = ulong(t) * row + idx;
     Out[off] = f32_to_bf16(bf16_to_f32(Out[off]) * s);
+}
+
+// ============================================================================
+// 6. Batched Per-Head Linear Projection: Out[t, h, n] = sum_k X[t, h, k] * W[h, n, k]
+//    Replaces `T * H` serial single-head GEMV launches for MLA W_UK & W_UV absorption.
+//    Grid: (ceil(n_out / 4), n_heads, num_tokens), TG: (32, 4, 1)
+// ============================================================================
+kernel void mla_batched_head_proj_bf16(
+    const device bf16_t* X [[buffer(0)]],             // [T, H, K]
+    const device bf16_t* W [[buffer(1)]],             // [H, N, K]
+    device bf16_t* Out [[buffer(2)]],                 // [T, H, N]
+    constant MlaBatchedHeadProjParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]
+) {
+    uint n = tgid.x * 4u + lid.y;
+    uint h = tgid.y;
+    uint t = tgid.z;
+    if (h >= p.n_heads || t >= p.num_tokens) return;
+
+    ulong x_off = (ulong(t) * p.n_heads + h) * p.k_in;
+    // Stage X[t, h, 0..K] into threadgroup SRAM once for all 4 output rows when K <= 1024
+    threadgroup float xs[1024];
+    bool use_sram = (p.k_in <= 1024u);
+    if (use_sram) {
+        uint tid = lid.y * 32u + lid.x;
+        if ((p.k_in & 3u) == 0u) {
+            uint k4 = p.k_in >> 2u;
+            const device ushort4* x4 = reinterpret_cast<const device ushort4*>(X + x_off);
+            for (uint i = tid; i < k4; i += 128u) {
+                ushort4 xv = x4[i];
+                uint b = i << 2u;
+                xs[b]      = as_type<float>(uint(xv.x) << 16u);
+                xs[b + 1u] = as_type<float>(uint(xv.y) << 16u);
+                xs[b + 2u] = as_type<float>(uint(xv.z) << 16u);
+                xs[b + 3u] = as_type<float>(uint(xv.w) << 16u);
+            }
+        } else {
+            for (uint i = tid; i < p.k_in; i += 128u) {
+                xs[i] = bf16_to_f32(X[x_off + i]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (n >= p.n_out) return;
+
+    ulong w_off = (ulong(h) * p.n_out + n) * p.k_in;
+    float acc = 0.0f;
+    if (use_sram && (p.k_in & 3u) == 0u) {
+        uint k4 = p.k_in >> 2u;
+        const device ushort4* w4 = reinterpret_cast<const device ushort4*>(W + w_off);
+        for (uint i = lid.x; i < k4; i += 32u) {
+            ushort4 wv = w4[i];
+            uint b = i << 2u;
+            float4 w_f = float4(
+                as_type<float>(uint(wv.x) << 16u),
+                as_type<float>(uint(wv.y) << 16u),
+                as_type<float>(uint(wv.z) << 16u),
+                as_type<float>(uint(wv.w) << 16u)
+            );
+            float4 x_f = float4(xs[b], xs[b + 1u], xs[b + 2u], xs[b + 3u]);
+            acc += dot(x_f, w_f);
+        }
+    } else {
+        for (uint k = lid.x; k < p.k_in; k += 32u) {
+            float xv = use_sram ? xs[k] : bf16_to_f32(X[x_off + k]);
+            acc = fma(xv, bf16_to_f32(W[w_off + k]), acc);
+        }
+    }
+    float total = simd_sum(acc);
+    if (lid.x == 0u) {
+        Out[(ulong(t) * p.n_heads + h) * p.n_out + n] = f32_to_bf16(total);
+    }
+}
+
+// ============================================================================
+// 7. Fused 2D Row Split: Src[R, A + B] -> DstA[R, A] + DstB[R, B]
+//    Replaces `2 * T * H` serial copy dispatches for MLA q_b and kv_a splits.
+//    Grid: (ceil((A + B) / 64), R, 1), TG: (64, 1, 1)
+// ============================================================================
+kernel void mla_split_2d_bf16(
+    const device bf16_t* Src [[buffer(0)]],
+    device bf16_t* DstA [[buffer(1)]],
+    device bf16_t* DstB [[buffer(2)]],
+    constant MlaSplit2dParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint col = gid.x;
+    uint r = gid.y;
+    uint total = p.dim_a + p.dim_b;
+    if (col >= total || r >= p.num_rows) return;
+    bf16_t val = Src[ulong(r) * total + col];
+    if (col < p.dim_a) {
+        DstA[ulong(r) * p.dim_a + col] = val;
+    } else {
+        DstB[ulong(r) * p.dim_b + (col - p.dim_a)] = val;
+    }
 }
