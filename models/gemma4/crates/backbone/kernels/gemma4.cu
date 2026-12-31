@@ -3085,8 +3085,11 @@ TENSA_KERNEL gemma_hist_sample(
 
     uint bsum = 0u;
     uint base_bin = tid * 256u;
-    for (uint i = 0u; i < 256u; ++i) {
-        bsum += hist[base_bin + i];
+    const uint4* hist4 = reinterpret_cast<const uint4*>(hist + base_bin);
+#pragma unroll 4
+    for (uint i = 0u; i < 64u; ++i) {
+        uint4 v = __ldg(hist4 + i);
+        bsum += v.x + v.y + v.z + v.w;
     }
     block_sum[tid] = bsum;
     __syncthreads();
@@ -3215,17 +3218,43 @@ TENSA_KERNEL gemma_hist_sample(
     }
     __syncthreads();
 
+    // Parallel deterministic lookup of the `rank_in_bin`-th token matching `chosen_bin`
+    // using vectorized `uint4` (8 BF16s/load) direct `target_raw` comparisons and caching
+    // the first matching index to skip the second scan whenever `local_cnt == 1` (`clade:RES-312`).
     uint target_bin = chosen_bin;
+    ushort target_raw = order_key_to_bf16_bits(target_bin);
     uint target_rank = rank_in_bin;
-    uint chunk = (p.vocab + 255u) / 256u;
-    uint start = tid * chunk;
+    uint chunk = (((p.vocab + 255u) / 256u) + 7u) & ~7u;
+    uint start = min(tid * chunk, p.vocab);
     uint end = min(start + chunk, p.vocab);
-
     uint local_cnt = 0u;
-    for (uint idx = start; idx < end; ++idx) {
+    uint first_match = 0xFFFFFFFFu;
+    bool vec8 = ((reinterpret_cast<size_t>(logits) & 15u) == 0u);
+    uint idx = start;
+    if (vec8 && end >= start + 8u) {
+        uint end8 = start + ((end - start) & ~7u);
+        for (; idx < end8; idx += 8u) {
+            uint4 pack = __ldg(reinterpret_cast<const uint4*>(logits + idx));
+            uint words[4] = { pack.x, pack.y, pack.z, pack.w };
+#pragma unroll
+            for (uint w = 0u; w < 4u; ++w) {
+                ushort lo = static_cast<ushort>(words[w] & 0xFFFFu);
+                ushort hi = static_cast<ushort>(words[w] >> 16);
+                if (lo == target_raw) {
+                    if (local_cnt == 0u) first_match = idx + w * 2u;
+                    local_cnt += 1u;
+                }
+                if (hi == target_raw) {
+                    if (local_cnt == 0u) first_match = idx + w * 2u + 1u;
+                    local_cnt += 1u;
+                }
+            }
+        }
+    }
+    for (; idx < end; ++idx) {
         ushort raw = __ldg(logits + idx);
-        if (((raw & 0x7F80u) == 0x7F80u) && ((raw & 0x007Fu) != 0u)) continue;
-        if (bf16_bits_to_order_key(raw) == target_bin) {
+        if (raw == target_raw) {
+            if (local_cnt == 0u) first_match = idx;
             local_cnt += 1u;
         }
     }
@@ -3237,13 +3266,15 @@ TENSA_KERNEL gemma_hist_sample(
         before += chunk_counts[i];
     }
     if (target_rank >= before && target_rank < before + local_cnt) {
+        if (target_rank == before) {
+            out_token[0] = first_match;
+            return;
+        }
         uint seen = before;
-        for (uint idx = start; idx < end; ++idx) {
-            ushort raw = __ldg(logits + idx);
-            if (((raw & 0x7F80u) == 0x7F80u) && ((raw & 0x007Fu) != 0u)) continue;
-            if (bf16_bits_to_order_key(raw) == target_bin) {
+        for (uint j = start; j < end; ++j) {
+            if (__ldg(logits + j) == target_raw) {
                 if (seen == target_rank) {
-                    out_token[0] = idx;
+                    out_token[0] = j;
                     return;
                 }
                 seen += 1u;

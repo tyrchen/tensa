@@ -5,8 +5,9 @@
 use half::bf16;
 use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
 use tensa_ops::{
-    ArgmaxRowsParams, GumbelMaxRowsParams, PAGED_KV_BLOCK_SIZE, PagedGqaDecodeParams,
-    PagedKvScatterParams, SharedPagedInferOps, recommended_argmax_blocks,
+    ArgmaxRowsParams, GumbelMaxRowsParams, PAGED_KV_BLOCK_SIZE, PAGED_SPLITKV_MAX_SPLITS,
+    PagedGqaDecodeParams, PagedKvScatterParams, SharedPagedInferOps, recommended_argmax_blocks,
+    recommended_splitkv_splits,
 };
 
 use super::types::MAX_DEQUANT_SCRATCH_BYTES;
@@ -25,6 +26,11 @@ pub(super) struct BatchWorkspace<B: Backend> {
     pub(super) scratch_cap: usize,
     pub(super) max_blocks_per_seq: usize,
     pub(super) argmax_blocks: u32,
+    pub(super) splitkv_max_queries: usize,
+    // Fixed-address Split-KV FlashDecoding scratch buffers (`clade:RES-312`)
+    pub(super) splitkv_m: B::Buffer,
+    pub(super) splitkv_l: B::Buffer,
+    pub(super) splitkv_o: B::Buffer,
     // Activation scratch sized to `scratch_cap` rows (fixed GPU addresses)
     pub(super) h_a: B::Buffer,
     pub(super) h_b: B::Buffer,
@@ -89,6 +95,11 @@ impl<B: Backend> BatchWorkspace<B> {
         let inter = cfg.intermediate_size;
         let vocab = cfg.vocab_size;
         let argmax_blocks = recommended_argmax_blocks(vocab);
+        let n_heads = cfg.num_attention_heads;
+        let hd = cfg.head_dim;
+        // Split-KV is dispatched only when `s * n_heads < 256`, bounding scratch to <= ~4 MiB.
+        let splitkv_max_queries = max_seqs.min((255 / n_heads.max(1)).max(1));
+        let splitkv_slots = splitkv_max_queries * n_heads * PAGED_SPLITKV_MAX_SPLITS;
 
         let dequant_w_scratch =
             if model.is_cuda && model.layers.iter().any(|l| l.has_quant_weights()) {
@@ -113,6 +124,10 @@ impl<B: Backend> BatchWorkspace<B> {
             scratch_cap,
             max_blocks_per_seq,
             argmax_blocks,
+            splitkv_max_queries,
+            splitkv_m: dev.alloc_buffer((splitkv_slots * 4).max(16), Placement::Device)?,
+            splitkv_l: dev.alloc_buffer((splitkv_slots * 4).max(16), Placement::Device)?,
+            splitkv_o: dev.alloc_buffer((splitkv_slots * hd * 4).max(16), Placement::Device)?,
             h_a: dev.alloc_buffer(scratch_cap * d * 2, Placement::Device)?,
             h_b: dev.alloc_buffer(scratch_cap * d * 2, Placement::Device)?,
             x_norm: dev.alloc_buffer(scratch_cap * d * 2, Placement::Device)?,
@@ -192,6 +207,9 @@ impl<B: Backend> BatchWorkspace<B> {
             + self.logits_dev.len_bytes()
             + self.partial_vals.len_bytes()
             + self.partial_idxs.len_bytes()
+            + self.splitkv_m.len_bytes()
+            + self.splitkv_l.len_bytes()
+            + self.splitkv_o.len_bytes()
     }
 
     /// Lazily allocates tiny LoRA activation scratch (`lora_u`, `lora_delta`) sized to
@@ -715,17 +733,40 @@ pub(super) fn encode_paged_decoder_layer<B: Backend>(
                 scatter_p,
             )?;
             batch.barrier()?;
-            paged_ops.paged_gqa_decode_bf16(
-                batch,
-                ws.q_rot.view(),
-                kv_cache.k_pool(layer_idx).view(),
-                kv_cache.v_pool(layer_idx).view(),
-                block_tables,
-                query_seq_idx,
-                query_kv_len,
-                ws.attn_out.view(),
-                attn_p,
-            )?;
+            let num_splits = if s <= ws.splitkv_max_queries && paged_ops.has_splitkv_bf16() {
+                recommended_splitkv_splits(s, cfg.num_attention_heads)
+            } else {
+                1
+            };
+            if num_splits > 1 {
+                paged_ops.paged_gqa_decode_splitkv_bf16(
+                    batch,
+                    ws.q_rot.view(),
+                    kv_cache.k_pool(layer_idx).view(),
+                    kv_cache.v_pool(layer_idx).view(),
+                    block_tables,
+                    query_seq_idx,
+                    query_kv_len,
+                    ws.splitkv_m.view(),
+                    ws.splitkv_l.view(),
+                    ws.splitkv_o.view(),
+                    ws.attn_out.view(),
+                    attn_p,
+                    num_splits,
+                )?;
+            } else {
+                paged_ops.paged_gqa_decode_bf16(
+                    batch,
+                    ws.q_rot.view(),
+                    kv_cache.k_pool(layer_idx).view(),
+                    kv_cache.v_pool(layer_idx).view(),
+                    block_tables,
+                    query_seq_idx,
+                    query_kv_len,
+                    ws.attn_out.view(),
+                    attn_p,
+                )?;
+            }
             batch.barrier()?;
         }
         KvCacheDType::Fp8E4M3 => {

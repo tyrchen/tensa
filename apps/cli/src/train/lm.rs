@@ -203,7 +203,7 @@ pub(super) fn run_train_sft(args: TrainSftArgs) -> Result<()> {
     writeln!(
         out,
         "  examples={} (streaming mmap) | rank={} alpha={} | lora_plus={:.1}x | optim={} | \
-         trainable={:.2}M | trainer_mem={:.1} MiB (CCE=1.00 MiB)",
+         trainable={:.2}M | trainer_mem={:.1} MiB (CCE={:.2} MiB)",
         train_count,
         args.rank,
         alpha,
@@ -215,6 +215,7 @@ pub(super) fn run_train_sft(args: TrainSftArgs) -> Result<()> {
         },
         trainer.trainable_param_count() as f64 / 1e6,
         trainer.trainer_memory_bytes() as f64 / MIB_F64,
+        trainer.cce_memory_bytes() as f64 / MIB_F64,
     )?;
 
     let mut best_val_nll: Option<f64> = None;

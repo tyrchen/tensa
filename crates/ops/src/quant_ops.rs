@@ -1347,11 +1347,17 @@ impl<B: Backend> SharedQuantOps<B> {
             return batch.dispatch_threadgroups((n_s.div_ceil(rows_per_tg), 1, 1), (128, 1, 1));
         }
 
+        // On wide SM80/SM120 GPUs (e.g. 188-SM Blackwell), `qmv_affine_4b_smallm` (`M = 2..=8`,
+        // `ceil(N/8)` CTAs) and `qmv_affine_4b_medm` (`M = 9..=16`, `ceil(N/4)` CTAs) issue
+        // 512 B coalesced contiguous bursts per warp and achieve ~1.2 TB/s vs `m16_tc`'s
+        // 32 B/row strided loads (~430 GB/s at `M <= 16`, `clade:RES-312`). Dispatch `m16_tc`
+        // for `M >= 17` (overridable via `TENSA_Q4_M16_TC_MIN_M`).
+        let m16_tc_min_m = q4_m16_tc_min_m();
         if self.is_cuda
             && w.bits == 4
             && w.in_dim.is_multiple_of(64)
             && w.group_size >= 32
-            && (((4..=32).contains(&m) && n_s >= 4096) || (9..=32).contains(&m))
+            && (m16_tc_min_m..=32).contains(&m)
             && let Some(m16_tc) = self.qmm_affine_4b_m16_tc.as_ref()
         {
             batch.set_kernel(m16_tc)?;
@@ -2089,4 +2095,15 @@ impl<B: Backend> SharedQuantOps<B> {
         batch.set_bytes(3, &count)?;
         batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))
     }
+}
+
+fn q4_m16_tc_min_m() -> u32 {
+    static MIN_M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MIN_M.get_or_init(|| {
+        std::env::var("TENSA_Q4_M16_TC_MIN_M")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&m| (2..=33).contains(&m))
+            .unwrap_or(17)
+    })
 }

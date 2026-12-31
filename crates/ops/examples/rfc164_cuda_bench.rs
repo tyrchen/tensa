@@ -635,6 +635,73 @@ fn run_suite<B: Backend + TrainBackend>(
             0,
             causal_flops_fwd * 2.5,
         );
+
+        // Single-launch packed varlen `cu_seqlens` causal GQA SDPA (4 packed seqs x S/4)
+        let n_segs = 4usize;
+        let seg_len = s / n_segs;
+        let cu_host: Vec<u32> = (0..=n_segs).map(|i| (i * seg_len) as u32).collect();
+        let cu_buf = backend.device_buffer_from_slice(&cu_host).unwrap();
+        let vp = tensa_ops::SdpaVarlenParams {
+            total_tokens: s as u32,
+            n_heads: nh as u32,
+            kv_heads: kvh as u32,
+            head_dim: hd as u32,
+            num_seqs: n_segs as u32,
+            max_seqlen: seg_len as u32,
+            scale: 1.0 / (hd as f32).sqrt(),
+            accumulate_kv: 0,
+        };
+        let varlen_flops_fwd =
+            (n_segs as f64) * 2.0 * (nh as f64) * (seg_len as f64) * (seg_len as f64) * (hd as f64);
+        let us_varlen_fwd = measure_batch(backend, 3, iters, |batch| {
+            train_ops.sdpa_fwd_causal_varlen_bf16(
+                batch,
+                q.view(),
+                k.view(),
+                v.view(),
+                cu_buf.view(),
+                o.view(),
+                lse.view(),
+                &vp,
+            )
+        });
+        push_entry(
+            &mut entries,
+            "sdpa_causal_varlen_fwd_bf16_gqa32x8_4x512",
+            &format!("S={n_segs}x{seg_len},H={nh},KV={kvh},D={hd}"),
+            "bf16",
+            iters,
+            us_varlen_fwd,
+            0,
+            varlen_flops_fwd,
+        );
+        let us_varlen_bwd = measure_batch(backend, 3, iters, |batch| {
+            train_ops.sdpa_bwd_varlen_with_lse_bf16(
+                batch,
+                q.view(),
+                k.view(),
+                v.view(),
+                o.view(),
+                do_in.view(),
+                cu_buf.view(),
+                dq.view(),
+                lse.view(),
+                delta.view(),
+                dk.view(),
+                dv.view(),
+                &vp,
+            )
+        });
+        push_entry(
+            &mut entries,
+            "sdpa_causal_varlen_bwd_bf16_gqa32x8_4x512",
+            &format!("S={n_segs}x{seg_len},H={nh},KV={kvh},D={hd}"),
+            "bf16",
+            iters,
+            us_varlen_bwd,
+            0,
+            varlen_flops_fwd * 2.5,
+        );
     }
 
     // Fused QLoRA Q4 / Q8 Tensor Core tiled GEMM (Qwen2.5-3B gate_proj: M=4096, N=11008, K=2048)

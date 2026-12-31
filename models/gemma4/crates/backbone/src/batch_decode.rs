@@ -651,14 +651,20 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
             batch.barrier()?;
         }
 
-        // 5. Batched LM Head [B, vocab] overlapped with per-slot histogram clears!
+        // 5. Batched LM Head [B, vocab] (overlap histogram clears only when stochastic sampling).
         let lm_head = self.weights.readout_weight();
         let logits_row_bytes = (vocab as usize) * 2;
-        for i in 0..b {
-            self.kernels.clear_histogram(
-                &mut batch,
-                br.histograms.slice(i * HISTOGRAM_BYTES, HISTOGRAM_BYTES)?,
-            )?;
+        let all_greedy = samplings
+            .iter()
+            .all(|s| s.temperature <= 0.0 || s.top_k == 1);
+        let use_fast_argmax = all_greedy && self.kernels.has_batched_argmax();
+        if !use_fast_argmax {
+            for i in 0..b {
+                self.kernels.clear_histogram(
+                    &mut batch,
+                    br.histograms.slice(i * HISTOGRAM_BYTES, HISTOGRAM_BYTES)?,
+                )?;
+            }
         }
         self.kernels.linear_weight_fwd(
             &mut batch,
@@ -671,73 +677,90 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         )?;
         batch.barrier()?;
 
-        // 6. Concurrent 3-wave per-slot GPU histogram sampling (4*B bytes host readback total; only
-        //    2 barriers across all B slots instead of 3*B serial waves!).
-        let model_softcap =
-            if tc.final_logit_softcapping.is_finite() && tc.final_logit_softcapping > 0.0 {
-                tc.final_logit_softcapping
-            } else {
-                0.0
-            };
-        let slot_params: Vec<GemmaSampleParams> = samplings
-            .iter()
-            .map(|&sampling| {
-                if sampling.temperature <= 0.0 {
-                    GemmaSampleParams {
-                        vocab,
-                        top_k: 1,
-                        softcap: 0.0,
-                        inv_temp: 1.0,
-                        top_p: 1.0,
-                        draw: 0.0,
-                        _pad0: 0,
-                        _pad1: 0,
-                    }
+        // 6. Sampling: fast 2-stage parallel batched GPU argmax when all slots are greedy (`~12 us`
+        //    vs `1,920 us` serial histogram scan, `clade:RES-312`), otherwise concurrent 3-wave
+        //    per-slot GPU histogram top-k/top-p sampling.
+        if use_fast_argmax {
+            let num_blocks = tensa_ops::recommended_argmax_blocks(vocab as usize) as usize;
+            let part_bytes = b * num_blocks * 4;
+            let p_vals = br.histograms.slice(0, part_bytes)?;
+            let p_idxs = br.histograms.slice(part_bytes, part_bytes)?;
+            let _ = self.kernels.argmax_rows_bf16(
+                &mut batch,
+                br.logits.slice(0, b * logits_row_bytes)?,
+                p_vals,
+                p_idxs,
+                br.out_tokens_host.slice(0, b * 4)?,
+                b as u32,
+                vocab,
+            )?;
+        } else {
+            let model_softcap =
+                if tc.final_logit_softcapping.is_finite() && tc.final_logit_softcapping > 0.0 {
+                    tc.final_logit_softcapping
                 } else {
-                    let top_k = if sampling.top_k == 0 {
-                        vocab
+                    0.0
+                };
+            let slot_params: Vec<GemmaSampleParams> = samplings
+                .iter()
+                .map(|&sampling| {
+                    if sampling.temperature <= 0.0 {
+                        GemmaSampleParams {
+                            vocab,
+                            top_k: 1,
+                            softcap: 0.0,
+                            inv_temp: 1.0,
+                            top_p: 1.0,
+                            draw: 0.0,
+                            _pad0: 0,
+                            _pad1: 0,
+                        }
                     } else {
-                        sampling.top_k.min(vocab)
-                    };
-                    GemmaSampleParams {
-                        vocab,
-                        top_k,
-                        softcap: model_softcap,
-                        inv_temp: sampling.temperature.max(f32::EPSILON).recip(),
-                        top_p: sampling.top_p.clamp(0.0, 1.0),
-                        draw: sampling.draw.clamp(0.0, 1.0 - f32::EPSILON),
-                        _pad0: 0,
-                        _pad1: 0,
+                        let top_k = if sampling.top_k == 0 {
+                            vocab
+                        } else {
+                            sampling.top_k.min(vocab)
+                        };
+                        GemmaSampleParams {
+                            vocab,
+                            top_k,
+                            softcap: model_softcap,
+                            inv_temp: sampling.temperature.max(f32::EPSILON).recip(),
+                            top_p: sampling.top_p.clamp(0.0, 1.0),
+                            draw: sampling.draw.clamp(0.0, 1.0 - f32::EPSILON),
+                            _pad0: 0,
+                            _pad1: 0,
+                        }
                     }
-                }
-            })
-            .collect();
-        for (i, &params) in slot_params.iter().enumerate() {
-            self.kernels.sample_histogram_max_pass(
-                &mut batch,
-                br.logits.slice(i * logits_row_bytes, logits_row_bytes)?,
-                br.histograms.slice(i * HISTOGRAM_BYTES, HISTOGRAM_BYTES)?,
-                params,
-            )?;
-        }
-        batch.barrier()?;
-        for (i, &params) in slot_params.iter().enumerate() {
-            self.kernels.sample_histogram_count_pass(
-                &mut batch,
-                br.logits.slice(i * logits_row_bytes, logits_row_bytes)?,
-                br.histograms.slice(i * HISTOGRAM_BYTES, HISTOGRAM_BYTES)?,
-                params,
-            )?;
-        }
-        batch.barrier()?;
-        for (i, &params) in slot_params.iter().enumerate() {
-            self.kernels.sample_histogram_select_pass(
-                &mut batch,
-                br.logits.slice(i * logits_row_bytes, logits_row_bytes)?,
-                br.histograms.slice(i * HISTOGRAM_BYTES, HISTOGRAM_BYTES)?,
-                br.out_tokens_host.slice(i * 4, 4)?,
-                params,
-            )?;
+                })
+                .collect();
+            for (i, &params) in slot_params.iter().enumerate() {
+                self.kernels.sample_histogram_max_pass(
+                    &mut batch,
+                    br.logits.slice(i * logits_row_bytes, logits_row_bytes)?,
+                    br.histograms.slice(i * HISTOGRAM_BYTES, HISTOGRAM_BYTES)?,
+                    params,
+                )?;
+            }
+            batch.barrier()?;
+            for (i, &params) in slot_params.iter().enumerate() {
+                self.kernels.sample_histogram_count_pass(
+                    &mut batch,
+                    br.logits.slice(i * logits_row_bytes, logits_row_bytes)?,
+                    br.histograms.slice(i * HISTOGRAM_BYTES, HISTOGRAM_BYTES)?,
+                    params,
+                )?;
+            }
+            batch.barrier()?;
+            for (i, &params) in slot_params.iter().enumerate() {
+                self.kernels.sample_histogram_select_pass(
+                    &mut batch,
+                    br.logits.slice(i * logits_row_bytes, logits_row_bytes)?,
+                    br.histograms.slice(i * HISTOGRAM_BYTES, HISTOGRAM_BYTES)?,
+                    br.out_tokens_host.slice(i * 4, 4)?,
+                    params,
+                )?;
+            }
         }
         batch.commit_and_wait()?;
 

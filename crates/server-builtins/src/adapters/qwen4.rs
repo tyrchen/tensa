@@ -307,6 +307,17 @@ impl Qwen4 {
             }
             cfg.validate()
                 .map_err(|err| HostError::InvalidConfiguration(err.to_string()))?;
+        } else if !cfg.aliases.contains_key(&self.source.id) {
+            // Ensure custom `--qwen4-model-id <id>` is always routable in daemon mode too
+            // (`clade:RES-312`), while keeping all built-in compatibility aliases intact.
+            if let Some(default) = cfg
+                .aliases
+                .get("qwen4-35b-a3b")
+                .or_else(|| cfg.aliases.values().next())
+                .cloned()
+            {
+                cfg.aliases.insert(self.source.id.clone(), default);
+            }
         }
         Ok(cfg)
     }

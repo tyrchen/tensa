@@ -30,7 +30,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use secrecy::SecretString;
 use tensa_core::Backend;
-use tensa_server::host::{Preload, RuntimeConfig, TensaHost};
+use tensa_server::host::{RuntimeConfig, TensaHost};
 
 use crate::{
     audio::{
@@ -1958,6 +1958,7 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
             .or_else(|| Some(tensa_server::registry::EndpointRegistryGuard::default_uds_path()))
     };
     let models = plugins::resolve_serve_models(&args).await?;
+    let preload = plugins::resolve_serve_preload(&args);
     let studio = studio_router(args.studio_dir).await;
     let host = TensaHost::builder()
         .data_dir(args.data_dir.unwrap_or_else(default_data_dir))
@@ -1967,11 +1968,7 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
             ..RuntimeConfig::default()
         })
         .register_all(models)
-        .preload(if args.preload {
-            Preload::Recommended
-        } else {
-            Preload::None
-        })
+        .preload(preload)
         .optional_fallback(studio)
         .serve_compatibility()
         .build()
