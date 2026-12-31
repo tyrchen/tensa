@@ -8631,6 +8631,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-mla-lm"
+version = "0.20.0"
+dependencies = [
+ "half",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-cpu",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-model-kit",
+ "tensa-ops",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "tensa-model-kit"
 version = "0.20.0"
 dependencies = [

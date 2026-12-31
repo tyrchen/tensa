@@ -1,0 +1,40 @@
+[package]
+name = "tensa-mla-lm"
+description = "Backend-generic Metal / CUDA / CPU native Multi-Head Latent Attention (MLA) and DeepSeekMoE inference engine for DeepSeek-V2-Lite, Moonlight-16B-A3B, and DeepSeek-V3/R1"
+version = "0.20.0"
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+keywords = ["deepseek", "mla", "moe", "metal", "cuda"]
+categories = ["science", "algorithms"]
+
+[features]
+default = ["cpu"]
+cpu = ["dep:tensa-cpu", "tensa-ops/cpu"]
+cuda = ["dep:tensa-cuda", "tensa-ops/cuda", "tensa-model-kit/cuda"]
+
+[dependencies]
+half.workspace = true
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensa-core.workspace = true
+tensa-cpu = { workspace = true, optional = true }
+tensa-cuda = { workspace = true, optional = true }
+tensa-model-kit.workspace = true
+tensa-ops = { workspace = true, default-features = false, features = ["infer-bf16"] }
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+tensa-metal.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

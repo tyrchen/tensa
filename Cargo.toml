@@ -18,6 +18,7 @@ members = [
     "models/unlimited-svg/crates/*",
     "models/fish-realtime/crates/*",
     "models/llada3-live/crates/*",
+    "models/mla-lm/crates/*",
     "models/strands-decider/crates/*",
     "models/gemma4/crates/*",
     "models/embedding-gemma2/crates/*",
@@ -204,6 +205,9 @@ tensa-fish-realtime = { version = "0.20", path = "models/fish-realtime/crates/en
 
 # llada3-live full-duplex speech-to-speech model crate (clade:RFC-175, clade:DES-598)
 tensa-llada3-live = { version = "0.20", path = "models/llada3-live/crates/engine" }
+
+# mla-lm DeepSeek-V2/V3 & Moonlight MLA + DeepSeekMoE model crate (clade:RFC-176, clade:DES-604)
+tensa-mla-lm = { version = "0.20", path = "models/mla-lm/crates/engine" }
 
 # strands-decider model crate (clade:RFC-135)
 tensa-strands-decider = { version = "0.20", path = "models/strands-decider/crates/engine" }
