@@ -15,6 +15,8 @@
 //!   (`temperature > 0`, `top_p = 1.0`, `top_k = 0`), transferring only `[B] u32` (`<= 1 KiB`).
 #![forbid(unsafe_code)]
 
+mod layer;
+mod staging;
 mod types;
 mod workspace;
 
@@ -25,68 +27,30 @@ use std::{
 };
 
 use half::bf16;
-use tensa_core::{Backend, CommandList, DeviceBuffer, DeviceKind};
-use tensa_ops::{
-    GatherRowsParams, PAGED_KV_BLOCK_SIZE, PAGED_SCATTER_SKIP_SLOT, PagedInferBackend,
-    SharedPagedInferOps,
+use layer::encode_paged_decoder_layer;
+use staging::{
+    HostStaging, LayerAttentionMode, PendingEntry, PrefillSeqSpan, SequenceState,
+    classify_sampling_fast_path, model_radix_fingerprint, publish_completed_prompt_blocks,
+    read_u32_slice,
 };
+use tensa_core::{Backend, CommandList, DeviceBuffer, DeviceKind};
+use tensa_ops::{GatherRowsParams, PAGED_KV_BLOCK_SIZE, PagedInferBackend, SharedPagedInferOps};
 pub use types::{
     BatchRequest, CompletedRequest, ContinuousBatchConfig, ContinuousBatchStats,
     DECODE_BATCH_BUCKETS, FinishReason, select_decode_bucket,
 };
 use types::{INVARIANT_AUDIT_INTERVAL, MAX_SUPPORTED_SEQS};
-use workspace::{
-    BatchWorkspace, SamplingFastPath, encode_gpu_sampling, encode_paged_decoder_layer,
-};
+use workspace::{BatchWorkspace, SamplingFastPath, encode_gpu_sampling};
 
 use crate::{
     error::{LmTrainError, Result},
     lora::{RopeCache, SplitMix64},
     model::CausalLmModel,
-    paged_kv::{BlockLease, PagedKvCache, compute_auto_kv_blocks},
+    paged_kv::{PagedKvCache, compute_auto_kv_blocks},
     prefix_cache::BlockHash,
-    sampler::{SamplingParams, sample_from_logits_f64},
+    sampler::sample_from_logits_f64,
     shared_bridge::SharedLoraOverlay,
 };
-
-struct PendingEntry {
-    request_id: u64,
-    req: BatchRequest,
-}
-
-struct SequenceState {
-    request_id: u64,
-    prompt_ids: Vec<u32>,
-    completion_ids: Vec<u32>,
-    params: SamplingParams,
-    seed: u64,
-    rng: SplitMix64,
-    leases: Vec<BlockLease>,
-    block_hashes: Vec<Option<BlockHash>>,
-    cached_prompt_tokens: usize,
-    prefill_cursor: usize,
-    kv_len: usize,
-    pending_decode_token: Option<u32>,
-}
-
-impl SequenceState {
-    fn to_batch_request(&self) -> BatchRequest {
-        BatchRequest {
-            prompt_ids: self.prompt_ids.clone(),
-            params: self.params.clone(),
-            seed: self.seed,
-        }
-    }
-
-    fn is_prefilling(&self) -> bool {
-        self.prefill_cursor < self.prompt_ids.len()
-    }
-
-    fn max_allowed_completion(&self, max_model_len: usize) -> usize {
-        let room = max_model_len.saturating_sub(self.prompt_ids.len());
-        self.params.max_new_tokens.min(room).max(1)
-    }
-}
 
 /// High-concurrency Continuous Batching inference engine wrapping a shared [`CausalLmModel`].
 pub struct ContinuousBatchEngine<B: Backend> {
@@ -96,6 +60,7 @@ pub struct ContinuousBatchEngine<B: Backend> {
     pub(in crate::continuous_batch) rope: RopeCache<B>,
     pub(in crate::continuous_batch) kv_cache: PagedKvCache<B>,
     pub(in crate::continuous_batch) ws: BatchWorkspace<B>,
+    staging: HostStaging,
     pub(in crate::continuous_batch) lora_overlay: Option<SharedLoraOverlay<B>>,
     pub(in crate::continuous_batch) kv_invalidations: u64,
     next_request_id: u64,
@@ -138,6 +103,7 @@ impl<B: Backend> ContinuousBatchEngine<B> {
     pub fn cancel_all(&mut self) {
         self.waiting.clear();
         self.active.clear();
+        self.staging.mark_decode_block_tables_dirty();
     }
 
     /// Current engine & KV pool telemetry snapshot.
@@ -166,81 +132,6 @@ impl<B: Backend> fmt::Debug for ContinuousBatchEngine<B> {
             .field("config", &self.config)
             .field("stats", &self.stats())
             .finish_non_exhaustive()
-    }
-}
-
-pub(super) fn model_radix_fingerprint<B: Backend>(model: &CausalLmModel<B>) -> Vec<u8> {
-    let cfg = &model.config;
-    let src = model
-        .source_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
-    format!(
-        "{}:{}:{}:{}:{}:{}:{}:{}:{}:{src}",
-        cfg.model_type,
-        cfg.hidden_size,
-        cfg.intermediate_size,
-        cfg.num_hidden_layers,
-        cfg.num_attention_heads,
-        cfg.num_key_value_heads,
-        cfg.head_dim,
-        cfg.vocab_size,
-        model.memory_bytes(),
-    )
-    .into_bytes()
-}
-
-fn write_u32_slice<B: Backend>(buf: &mut B::Buffer, data: &[u32]) -> Result<()> {
-    buf.write_slice(data)?;
-    Ok(())
-}
-
-fn write_i32_slice<B: Backend>(buf: &mut B::Buffer, data: &[i32]) -> Result<()> {
-    buf.write_slice(data)?;
-    Ok(())
-}
-
-fn read_u32_slice<B: Backend>(buf: &B::Buffer, len: usize) -> Result<Vec<u32>> {
-    let src = buf.as_bytes()?;
-    let need = len * 4;
-    if src.len() < need {
-        return Err(LmTrainError::Config(format!(
-            "host mirror buffer too small for read: have {} B, need {need} B",
-            src.len()
-        )));
-    }
-    Ok(src[..need]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&b| u32::from_le_bytes(b))
-        .collect())
-}
-
-fn classify_sampling_fast_path(seqs: &[&SequenceState]) -> SamplingFastPath {
-    if seqs.is_empty() {
-        return SamplingFastPath::Greedy;
-    }
-    if seqs.iter().all(|s| s.params.temperature == 0.0) {
-        return SamplingFastPath::Greedy;
-    }
-    let first = &seqs[0];
-    let uniform_gumbel = first.params.temperature > 0.0
-        && first.params.top_k == 0
-        && first.params.top_p >= 1.0
-        && seqs.iter().all(|s| {
-            (s.params.temperature - first.params.temperature).abs() <= f32::EPSILON
-                && s.params.top_k == 0
-                && s.params.top_p >= 1.0
-                && s.seed == first.seed
-        });
-    if uniform_gumbel {
-        SamplingFastPath::GumbelMax {
-            inv_temp: 1.0 / first.params.temperature,
-            seed: first.seed,
-        }
-    } else {
-        SamplingFastPath::HostGeneral
     }
 }
 
@@ -319,6 +210,8 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
             config.enable_prefix_cache,
         )?;
 
+        let staging = HostStaging::new(config.max_num_seqs, scratch_cap, max_blocks_per_seq);
+
         Ok(Self {
             model,
             paged_ops,
@@ -326,6 +219,7 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
             rope,
             kv_cache,
             ws,
+            staging,
             lora_overlay: None,
             kv_invalidations: 0,
             next_request_id: 1,
@@ -388,6 +282,7 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
         if let Some(pos) = self.active.iter().position(|s| s.request_id == request_id) {
             let removed = self.active.remove(pos);
             drop(removed);
+            self.staging.mark_decode_block_tables_dirty();
             return true;
         }
         false
@@ -505,6 +400,7 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
                 kv_len: cached_tokens,
                 pending_decode_token: None,
             });
+            self.staging.mark_decode_block_tables_dirty();
         }
     }
 
@@ -519,22 +415,18 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
     {
         let token_budget = self.config.max_num_batched_tokens.min(self.ws.scratch_cap);
         let max_blk = self.ws.max_blocks_per_seq;
+        self.staging.clear_prefill();
 
-        let mut token_ids_i32: Vec<i32> = Vec::with_capacity(token_budget.min(512));
-        let mut pos_ids_u32: Vec<u32> = Vec::with_capacity(token_budget.min(512));
-        let mut slot_mapping: Vec<u32> = Vec::with_capacity(token_budget.min(512));
-        let mut query_seq_idx: Vec<u32> = Vec::with_capacity(token_budget.min(512));
-        let mut query_kv_len: Vec<u32> = Vec::with_capacity(token_budget.min(512));
-        let mut block_tables_host: Vec<u32> = Vec::new();
-
-        // Track `(active_idx, new_prefill_cursor, finished_prefill_row_idx)`
-        let mut packed_seqs: Vec<(usize, usize, Option<u32>)> = Vec::new();
+        let mut all_cold = true;
+        let mut max_seqlen = 0_usize;
+        self.staging.prefill_cu_seqlens.push(0);
 
         for idx in 0..self.active.len() {
             if !self.active[idx].is_prefilling() {
                 continue;
             }
-            let remaining_budget = token_budget.saturating_sub(token_ids_i32.len());
+            let remaining_budget =
+                token_budget.saturating_sub(self.staging.prefill_token_ids.len());
             if remaining_budget == 0 {
                 break;
             }
@@ -542,7 +434,8 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
             let start = self.active[idx].prefill_cursor;
             let want = (prompt_len - start).min(remaining_budget);
 
-            let local_seq_idx = packed_seqs.len() as u32;
+            let local_seq_idx = self.staging.prefill_spans.len() as u32;
+            let q_offset = self.staging.prefill_token_ids.len() as u32;
             let mut added = 0_usize;
             for offset in 0..want {
                 let pos = start + offset;
@@ -560,56 +453,75 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
                     break;
                 }
                 let phys_blk = self.active[idx].leases[logical_blk].id().as_u32();
-                token_ids_i32.push(self.active[idx].prompt_ids[pos] as i32);
-                pos_ids_u32.push(pos as u32);
-                slot_mapping.push(phys_blk * (PAGED_KV_BLOCK_SIZE as u32) + (blk_off as u32));
-                query_seq_idx.push(local_seq_idx);
-                query_kv_len.push((pos + 1) as u32);
+                self.staging
+                    .prefill_token_ids
+                    .push(self.active[idx].prompt_ids[pos] as i32);
+                self.staging.prefill_pos_ids.push(pos as u32);
+                self.staging
+                    .prefill_slot_mapping
+                    .push(phys_blk * (PAGED_KV_BLOCK_SIZE as u32) + (blk_off as u32));
+                self.staging.prefill_query_seq_idx.push(local_seq_idx);
+                self.staging.prefill_query_kv_len.push((pos + 1) as u32);
                 added += 1;
             }
             if added == 0 {
                 continue;
             }
-            let row_start = block_tables_host.len();
-            block_tables_host.resize(row_start + max_blk, 0);
+            if start > 0 {
+                all_cold = false;
+            }
+            max_seqlen = max_seqlen.max(added);
+            let row_start = self.staging.prefill_block_tables.len();
+            self.staging
+                .prefill_block_tables
+                .resize(row_start + max_blk, 0);
             for (bi, lease) in self.active[idx].leases.iter().enumerate().take(max_blk) {
-                block_tables_host[row_start + bi] = lease.id().as_u32();
+                self.staging.prefill_block_tables[row_start + bi] = lease.id().as_u32();
             }
             let new_cursor = start + added;
-            let done_row = (new_cursor == prompt_len).then(|| (token_ids_i32.len() - 1) as u32);
-            packed_seqs.push((idx, new_cursor, done_row));
+            let done_row = (new_cursor == prompt_len)
+                .then(|| (self.staging.prefill_token_ids.len() - 1) as u32);
+            self.staging
+                .prefill_cu_seqlens
+                .push(self.staging.prefill_token_ids.len() as u32);
+            self.staging.prefill_spans.push(PrefillSeqSpan {
+                active_idx: idx,
+                seq_idx: local_seq_idx,
+                q_offset,
+                q_len: added as u32,
+                kv_len: new_cursor as u32,
+                new_cursor,
+                done_row,
+            });
+            if let Some(row) = done_row {
+                self.staging.prefill_done_active_indices.push(idx);
+                self.staging.prefill_gather_indices.push(row);
+            }
         }
 
-        let s_total = token_ids_i32.len();
+        let s_total = self.staging.prefill_token_ids.len();
         if s_total == 0 {
-            // Extreme KV pressure prevented allocating even 1 block for prefill -> preempt youngest
-            // active sequence back to waiting so remaining sequences finish cleanly.
             self.preempt_youngest_sequence()?;
             return Ok(());
         }
+        self.staging.mark_decode_block_tables_dirty();
 
-        // Gather rows for sequences that completed prefill in this chunk.
-        let mut done_active_indices: Vec<usize> = Vec::new();
-        let mut gather_indices: Vec<u32> = Vec::new();
-        for &(idx, _new_cursor, done_row) in &packed_seqs {
-            if let Some(row) = done_row {
-                done_active_indices.push(idx);
-                gather_indices.push(row);
-            }
-        }
-        let num_done = done_active_indices.len();
+        let num_done = self.staging.prefill_done_active_indices.len();
+        let cfg = &self.model.config;
+        let attn_mode = self.staging.select_prefill_attention_mode(
+            &self.paged_ops,
+            self.kv_cache.kv_dtype(),
+            cfg.head_dim,
+            all_cold,
+            s_total,
+            max_seqlen,
+        );
+        self.staging
+            .upload_prefill(&mut self.ws, attn_mode, num_done)?;
 
-        write_i32_slice::<B>(&mut self.ws.prefill_token_ids, &token_ids_i32)?;
-        write_u32_slice::<B>(&mut self.ws.prefill_pos_ids, &pos_ids_u32)?;
-        write_u32_slice::<B>(&mut self.ws.prefill_slot_mapping, &slot_mapping)?;
-        write_u32_slice::<B>(&mut self.ws.prefill_query_seq_idx, &query_seq_idx)?;
-        write_u32_slice::<B>(&mut self.ws.prefill_query_kv_len, &query_kv_len)?;
-        write_u32_slice::<B>(&mut self.ws.prefill_block_tables, &block_tables_host)?;
-        if num_done > 0 {
-            write_u32_slice::<B>(&mut self.ws.prefill_gather_indices, &gather_indices)?;
-        }
-
-        let done_refs: Vec<&SequenceState> = done_active_indices
+        let done_refs: Vec<&SequenceState> = self
+            .staging
+            .prefill_done_active_indices
             .iter()
             .map(|&i| &self.active[i])
             .collect();
@@ -617,7 +529,6 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
         let step_tag = self.prefill_steps as u32;
 
         let dev = self.model.dev.as_ref();
-        let cfg = &self.model.config;
         let d = cfg.hidden_size;
         let vocab = cfg.vocab_size;
         let softcap = cfg.final_logit_softcapping.unwrap_or(0.0);
@@ -634,6 +545,18 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
             1.0,
         )?;
         batch.barrier()?;
+        if let Some(first_layer) = self.model.layers.first() {
+            self.model.ops.rmsnorm_bf16(
+                &mut batch,
+                self.ws.h_a.view(),
+                first_layer.input_layernorm.view(),
+                self.ws.x_norm.view(),
+                s_total,
+                d,
+                cfg.rms_norm_eps,
+            )?;
+            batch.barrier()?;
+        }
 
         let mut use_a = true;
         for (l, layer) in self.model.layers.iter().enumerate() {
@@ -649,6 +572,11 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
                     .zip(self.ws.lora_delta.as_ref())
                     .and_then(|(u, dl)| ov.layer_lora_add(l, u, dl))
             });
+            let next_norm = self
+                .model
+                .layers
+                .get(l + 1)
+                .map(|next| (next.input_layernorm.view(), self.ws.x_norm.view()));
             encode_paged_decoder_layer(
                 &self.model,
                 &self.paged_ops,
@@ -667,6 +595,9 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
                 self.ws.prefill_query_seq_idx.view(),
                 self.ws.prefill_query_kv_len.view(),
                 s_total,
+                true,
+                next_norm,
+                attn_mode,
             )?;
             use_a = !use_a;
         }
@@ -725,10 +656,11 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
         self.prefill_steps = self.prefill_steps.saturating_add(1);
 
         // Advance prefill cursors & publish newly completed full 16-token prompt blocks into Radix.
-        for &(idx, new_cursor, _done_row) in &packed_seqs {
-            let seq = &mut self.active[idx];
-            seq.prefill_cursor = new_cursor;
-            seq.kv_len = new_cursor;
+        for i in 0..self.staging.prefill_spans.len() {
+            let sp = self.staging.prefill_spans[i];
+            let seq = &mut self.active[sp.active_idx];
+            seq.prefill_cursor = sp.new_cursor;
+            seq.kv_len = sp.new_cursor;
             publish_completed_prompt_blocks(&self.kv_cache, seq);
         }
 
@@ -736,9 +668,10 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
             return Ok(());
         }
 
-        let sampled =
-            self.finish_sampling_readback(&done_active_indices, true, fast_path, softcap)?;
-        self.apply_sampled_tokens(&done_active_indices, &sampled, on_token, completed);
+        let done_indices = std::mem::take(&mut self.staging.prefill_done_active_indices);
+        let sampled = self.finish_sampling_readback(&done_indices, true, fast_path, softcap)?;
+        self.apply_sampled_tokens(&done_indices, &sampled, on_token, completed);
+        self.staging.prefill_done_active_indices = done_indices;
         Ok(())
     }
 
@@ -760,6 +693,7 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
                 if let Some(lease) = self.kv_cache.allocate_block() {
                     self.active[idx].leases.push(lease);
                     self.active[idx].block_hashes.push(None);
+                    self.staging.mark_decode_block_tables_dirty();
                     idx += 1;
                 } else if self.active.len() > 1 {
                     // Preempt youngest sequence to free blocks without deadlocking!
@@ -770,6 +704,7 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
                 } else {
                     // Single remaining sequence exhausted entire KV pool: finish cleanly.
                     let seq = self.active.remove(0);
+                    self.staging.mark_decode_block_tables_dirty();
                     completed.push(CompletedRequest {
                         request_id: seq.request_id,
                         prompt_ids: seq.prompt_ids,
@@ -794,12 +729,7 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
             self.config.enable_cuda_graph_buckets,
         );
         let max_blk = self.ws.max_blocks_per_seq;
-
-        let mut token_ids = vec![0_i32; b_bucket];
-        let mut pos_ids = vec![0_u32; b_bucket];
-        let mut slot_mapping = vec![PAGED_SCATTER_SKIP_SLOT; b_bucket];
-        let mut seq_lens = vec![0_u32; b_bucket];
-        let mut block_tables = vec![0_u32; b_bucket * max_blk];
+        let needs_btab_upload = self.staging.prepare_decode_step(b_bucket, max_blk);
 
         for (i, seq) in self.active.iter().enumerate() {
             let tok = seq.pending_decode_token.ok_or_else(|| {
@@ -812,20 +742,20 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
             let logical_blk = pos / PAGED_KV_BLOCK_SIZE;
             let blk_off = pos % PAGED_KV_BLOCK_SIZE;
             let phys_blk = seq.leases[logical_blk].id().as_u32();
-            token_ids[i] = tok as i32;
-            pos_ids[i] = pos as u32;
-            slot_mapping[i] = phys_blk * (PAGED_KV_BLOCK_SIZE as u32) + (blk_off as u32);
-            seq_lens[i] = (pos + 1) as u32;
-            for (bi, lease) in seq.leases.iter().enumerate().take(max_blk) {
-                block_tables[i * max_blk + bi] = lease.id().as_u32();
+            self.staging.decode_token_ids[i] = tok as i32;
+            self.staging.decode_pos_ids[i] = pos as u32;
+            self.staging.decode_slot_mapping[i] =
+                phys_blk * (PAGED_KV_BLOCK_SIZE as u32) + (blk_off as u32);
+            self.staging.decode_seq_lens[i] = (pos + 1) as u32;
+            if needs_btab_upload {
+                for (bi, lease) in seq.leases.iter().enumerate().take(max_blk) {
+                    self.staging.decode_block_tables[i * max_blk + bi] = lease.id().as_u32();
+                }
             }
         }
 
-        write_i32_slice::<B>(&mut self.ws.decode_token_ids, &token_ids)?;
-        write_u32_slice::<B>(&mut self.ws.decode_pos_ids, &pos_ids)?;
-        write_u32_slice::<B>(&mut self.ws.decode_slot_mapping, &slot_mapping)?;
-        write_u32_slice::<B>(&mut self.ws.decode_seq_lens, &seq_lens)?;
-        write_u32_slice::<B>(&mut self.ws.decode_block_tables, &block_tables)?;
+        self.staging
+            .upload_decode(&mut self.ws, needs_btab_upload, b_bucket)?;
 
         let active_refs: Vec<&SequenceState> = self.active.iter().collect();
         let fast_path = classify_sampling_fast_path(&active_refs);
@@ -849,8 +779,21 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
             1.0,
         )?;
         batch.barrier()?;
+        if let Some(first_layer) = self.model.layers.first() {
+            self.model.ops.rmsnorm_bf16(
+                &mut batch,
+                self.ws.h_a.view(),
+                first_layer.input_layernorm.view(),
+                self.ws.x_norm.view(),
+                b_bucket,
+                d,
+                cfg.rms_norm_eps,
+            )?;
+            batch.barrier()?;
+        }
 
         let mut use_a = true;
+        let n_layers = self.model.layers.len();
         for (l, layer) in self.model.layers.iter().enumerate() {
             let (h_in, h_out) = if use_a {
                 (self.ws.h_a.view(), self.ws.h_b.view())
@@ -864,6 +807,14 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
                     .zip(self.ws.lora_delta.as_ref())
                     .and_then(|(u, dl)| ov.layer_lora_add(l, u, dl))
             });
+            let next_norm = if l + 1 < n_layers {
+                Some((
+                    self.model.layers[l + 1].input_layernorm.view(),
+                    self.ws.x_norm.view(),
+                ))
+            } else {
+                Some((self.model.final_norm.view(), self.ws.final_hidden.view()))
+            };
             encode_paged_decoder_layer(
                 &self.model,
                 &self.paged_ops,
@@ -882,21 +833,25 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
                 self.ws.decode_query_seq_idx.view(),
                 self.ws.decode_seq_lens.view(),
                 b_bucket,
+                true,
+                next_norm,
+                LayerAttentionMode::PagedDecode,
             )?;
             use_a = !use_a;
         }
 
-        let final_h = if use_a { &self.ws.h_a } else { &self.ws.h_b };
-        self.model.ops.rmsnorm_bf16(
-            &mut batch,
-            final_h.view(),
-            self.model.final_norm.view(),
-            self.ws.final_hidden.view(),
-            b_bucket,
-            d,
-            cfg.rms_norm_eps,
-        )?;
-        batch.barrier()?;
+        if n_layers == 0 {
+            self.model.ops.rmsnorm_bf16(
+                &mut batch,
+                self.ws.h_a.view(),
+                self.model.final_norm.view(),
+                self.ws.final_hidden.view(),
+                b_bucket,
+                d,
+                cfg.rms_norm_eps,
+            )?;
+            batch.barrier()?;
+        }
         self.model.ops.bf16_gemm_nt(
             &mut batch,
             self.ws.final_hidden.view(),
@@ -928,9 +883,12 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
             seq.kv_len += 1;
         }
 
-        let indices: Vec<usize> = (0..active_b).collect();
+        let mut indices = std::mem::take(&mut self.staging.decode_active_indices);
+        indices.clear();
+        indices.extend(0..active_b);
         let sampled = self.finish_sampling_readback(&indices, false, fast_path, softcap)?;
         self.apply_sampled_tokens(&indices, &sampled, on_token, completed);
+        self.staging.decode_active_indices = indices;
         Ok(())
     }
 
@@ -1015,6 +973,9 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
 
         // Remove in descending index order so swaps never invalidate earlier indices; dropping
         // each `SequenceState` automatically drops all its RAII `BlockLease`s!
+        if !to_remove.is_empty() {
+            self.staging.mark_decode_block_tables_dirty();
+        }
         to_remove.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         for (idx, reason) in to_remove {
             let seq = self.active.remove(idx);
@@ -1034,6 +995,7 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
                 "KV cache exhausted with zero active sequences to preempt".to_owned(),
             ));
         };
+        self.staging.mark_decode_block_tables_dirty();
         let req_id = victim.request_id;
         let req = victim.to_batch_request();
         drop(victim); // Immediately releases every `BlockLease`!
@@ -1043,34 +1005,6 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
         });
         self.preemptions = self.preemptions.saturating_add(1);
         Ok(())
-    }
-}
-
-fn publish_completed_prompt_blocks<B: Backend>(
-    kv_cache: &PagedKvCache<B>,
-    seq: &mut SequenceState,
-) {
-    let full_blocks = seq.prefill_cursor / PAGED_KV_BLOCK_SIZE;
-    for blk in 0..full_blocks {
-        if blk >= seq.leases.len() || blk >= seq.block_hashes.len() {
-            break;
-        }
-        if seq.block_hashes[blk].is_some() {
-            continue;
-        }
-        let prev = if blk == 0 {
-            None
-        } else {
-            let Some(h) = seq.block_hashes[blk - 1] else {
-                break;
-            };
-            Some(h)
-        };
-        let chunk = &seq.prompt_ids[blk * PAGED_KV_BLOCK_SIZE..(blk + 1) * PAGED_KV_BLOCK_SIZE];
-        if let Some(hash) = kv_cache.compute_block_hash(prev, chunk) {
-            let _ = kv_cache.publish_block(&seq.leases[blk], hash);
-            seq.block_hashes[blk] = Some(hash);
-        }
     }
 }
 

@@ -176,8 +176,9 @@ pub use optim_fused::{
 pub use paged_infer::{
     ArgmaxRowsParams, GatherRowsParams, GumbelMaxRowsParams, PAGED_INFER_MAX_HEAD_DIM,
     PAGED_KV_BLOCK_SIZE, PAGED_SCATTER_SKIP_SLOT, PAGED_SPLITKV_MAX_SPLITS, PagedGqaDecodeParams,
-    PagedGqaSplitKvParams, PagedInferBackend, PagedKvScatterParams, SharedPagedInferOps,
-    recommended_argmax_blocks, recommended_splitkv_splits,
+    PagedGqaPrefillParams, PagedGqaSplitKvParams, PagedInferBackend, PagedKvScatterParams,
+    PagedQkvNormRopeScatterParams, SharedPagedInferOps, recommended_argmax_blocks,
+    recommended_splitkv_splits,
 };
 pub use qat::{
     GroupQatParams, QatScheme, QatSteBwdParams, SharedQatOps, VQ4D_MAX_CODEBOOK_SIZE,
