@@ -233,14 +233,148 @@ check-agent-sync:
 	@test -f AGENTS.md || { echo "Missing AGENTS.md"; exit 1; }
 
 # Enforce core training platform module granularity (<= 1100 lines/file), `#![forbid(unsafe_code)]`
-# boundaries (`clade:DES-504`), and single-source external path validation (`clade:RFC-159`).
-check-boundaries-static: check-hub-safety
+# boundaries (`clade:DES-504`), single-source external path validation (`clade:RFC-159`), and the
+# permanent Model-Private Shader Ratchet Gate (zero new `.cu`/`.cuh`/`.metal` files under `models/`).
+check-boundaries-static: check-hub-safety check-model-shader-ratchet
 	@python3 -c 'import pathlib, sys; \
 	roots = ["crates/core/src", "crates/hub/src", "crates/cpu/src", "crates/cuda/src", "crates/metal/src", "crates/metal-build/src", "crates/pocketpy-sys/src", "crates/ops/src", "crates/guidance/src", "crates/runtime/src", "crates/model-kit/src", "crates/tensor/src", "crates/autograd/src", "crates/graph/src", "crates/nn/src", "crates/optim/src", "crates/data/src", "crates/dist/src", "crates/audio-train/src", "crates/vision-train/src", "crates/import/src", "crates/lm-train/src", "crates/script/src", "crates/tensa/src", "crates/conformance/src", "crates/server/src", "crates/studio/src", "crates/server-builtins/src", "apps/cli/src", "models/qwen4/crates/engine/src", "models/qwen4/crates/backend/src", "models/qwen4/crates/conformance/src", "models/strands-decider/crates/engine/src"]; \
 	bad = []; \
 	[bad.append((str(p), len(p.read_text().splitlines()))) for r in roots for p in pathlib.Path(r).rglob("*.rs") if len(p.read_text().splitlines()) > 1100]; \
 	bad and (print("Boundary violation (>1100 lines):", bad, file=sys.stderr) or sys.exit(1)); \
 	print("Boundary gate OK: all crates/, apps/cli/src, and locked model modules <= 1100 lines")'
+
+# Permanent Model-Private Shader Ratchet Gate: forbid adding ANY new `.cu`/`.cuh`/`.metal` files
+# under `models/` outside this exact shrinking allowlist. Reusable kernels MUST live in `crates/ops`.
+define CHECK_MODEL_SHADER_RATCHET_PY
+import pathlib, sys
+
+ALLOWLIST = {
+    "models/ace-music/crates/engine/cuda/decoder_ops.cu",
+    "models/ace-music/crates/engine/cuda/dense_ops.cu",
+    "models/ace-music/crates/engine/cuda/dit_ops.cu",
+    "models/ace-music/crates/engine/cuda/gdn_attn_ops.cu",
+    "models/ace-music/crates/engine/shaders/decoder_ops.metal",
+    "models/ace-music/crates/engine/shaders/dense_ops.metal",
+    "models/ace-music/crates/engine/shaders/dit_ops.metal",
+    "models/ace-music/crates/engine/shaders/gdn_attn_ops.metal",
+    "models/cohere-asr/crates/engine/cuda/align_ops.cu",
+    "models/cohere-asr/crates/engine/cuda/conformer_ops.cu",
+    "models/cohere-asr/crates/engine/cuda/decoder_ops.cu",
+    "models/cohere-asr/crates/engine/cuda/dense_ops.cu",
+    "models/cohere-asr/crates/engine/shaders/align_ops.metal",
+    "models/cohere-asr/crates/engine/shaders/conformer_ops.metal",
+    "models/cohere-asr/crates/engine/shaders/decoder_ops.metal",
+    "models/cohere-asr/crates/engine/shaders/dense_ops.metal",
+    "models/fish-realtime/crates/engine/kernels/fish_audio.cu",
+    "models/fish-realtime/crates/engine/shaders/fish_audio.metal",
+    "models/gemma4/crates/backbone/kernels/gemma4.cu",
+    "models/gemma4/crates/backbone/shaders/gemma4.metal",
+    "models/groova/crates/engine/cuda/groova_kernels.cu",
+    "models/groova/crates/engine/shaders/groova_kernels.metal",
+    "models/index-tts/crates/engine/cuda/asr_f16_ops.cu",
+    "models/index-tts/crates/engine/cuda/attention_ops.cu",
+    "models/index-tts/crates/engine/cuda/conv_audio_ops.cu",
+    "models/index-tts/crates/engine/cuda/dense_ops.cu",
+    "models/index-tts/crates/engine/shaders/asr_f16_ops.metal",
+    "models/index-tts/crates/engine/shaders/attention_ops.metal",
+    "models/index-tts/crates/engine/shaders/conv_audio_ops.metal",
+    "models/index-tts/crates/engine/shaders/dense_ops.metal",
+    "models/inkling2/crates/engine/cuda/inkling2_fa.cu",
+    "models/inkling2/crates/engine/cuda/inkling2_ops.cu",
+    "models/inkling2/crates/engine/shaders/inkling2_fa.metal",
+    "models/inkling2/crates/engine/shaders/inkling2_ops.metal",
+    "models/ltx/crates/engine/cuda/attention_ops.cu",
+    "models/ltx/crates/engine/cuda/linear_ops.cu",
+    "models/ltx/crates/engine/cuda/norm_elem_ops.cu",
+    "models/ltx/crates/engine/cuda/vae_ops.cu",
+    "models/ltx/crates/engine/shaders/attention_ops.metal",
+    "models/ltx/crates/engine/shaders/linear_ops.metal",
+    "models/ltx/crates/engine/shaders/norm_elem_ops.metal",
+    "models/ltx/crates/engine/shaders/vae_ops.metal",
+    "models/movieroll/crates/engine/cuda/movieroll_kernels.cu",
+    "models/movieroll/crates/engine/shaders/movieroll_kernels.metal",
+    "models/qwen4/crates/backend/kernels/common.cuh",
+    "models/qwen4/crates/backend/kernels/dflash2_ops.cu",
+    "models/qwen4/crates/backend/kernels/gdn_ops.cu",
+    "models/qwen4/crates/backend/kernels/hc_ops.cu",
+    "models/qwen4/crates/backend/kernels/marlin_ops.cu",
+    "models/qwen4/crates/backend/kernels/moe_ops.cu",
+    "models/qwen4/crates/backend/kernels/mtp_ops.cu",
+    "models/qwen4/crates/backend/kernels/ple_and_sample.cu",
+    "models/qwen4/crates/backend/kernels/qmv_affine.cu",
+    "models/qwen4/crates/backend/kernels/qsa_indexer.cu",
+    "models/qwen4/crates/backend/kernels/qsa_ops.cu",
+    "models/qwen4/crates/backend/kernels/requantize.cu",
+    "models/qwen4/crates/backend/kernels/sampler.cu",
+    "models/qwen4/crates/backend/kernels/vision_ops.cu",
+    "models/qwen4/crates/backend/shaders/dflash2_ops.metal",
+    "models/qwen4/crates/backend/shaders/gdn_ops.metal",
+    "models/qwen4/crates/backend/shaders/hc_ops.metal",
+    "models/qwen4/crates/backend/shaders/moe_ops.metal",
+    "models/qwen4/crates/backend/shaders/mtp_ops.metal",
+    "models/qwen4/crates/backend/shaders/mxfp_nax.metal",
+    "models/qwen4/crates/backend/shaders/ple_and_sample.metal",
+    "models/qwen4/crates/backend/shaders/qmv_affine.metal",
+    "models/qwen4/crates/backend/shaders/qsa_indexer.metal",
+    "models/qwen4/crates/backend/shaders/qsa_ops.metal",
+    "models/qwen4/crates/backend/shaders/requantize.metal",
+    "models/qwen4/crates/backend/shaders/sampler.metal",
+    "models/qwen4/crates/backend/shaders/vision_ops.metal",
+    "models/unlimited-svg/crates/engine/cuda/attn_ops.cu",
+    "models/unlimited-svg/crates/engine/cuda/dense_ops.cu",
+    "models/unlimited-svg/crates/engine/cuda/moe_ops.cu",
+    "models/unlimited-svg/crates/engine/cuda/sampler.cu",
+    "models/unlimited-svg/crates/engine/cuda/vision_ops.cu",
+    "models/unlimited-svg/crates/engine/shaders/attn_ops.metal",
+    "models/unlimited-svg/crates/engine/shaders/dense_ops.metal",
+    "models/unlimited-svg/crates/engine/shaders/moe_ops.metal",
+    "models/unlimited-svg/crates/engine/shaders/sampler.metal",
+    "models/unlimited-svg/crates/engine/shaders/vision_ops.metal",
+    "models/voxcpm/crates/engine/cuda/attention_ops.cu",
+    "models/voxcpm/crates/engine/cuda/audio_vae_ops.cu",
+    "models/voxcpm/crates/engine/cuda/dense_ops.cu",
+    "models/voxcpm/crates/engine/shaders/attention_ops.metal",
+    "models/voxcpm/crates/engine/shaders/audio_vae_ops.metal",
+    "models/voxcpm/crates/engine/shaders/dense_ops.metal",
+    "models/wan/crates/engine/cuda/wan_kernels.cu",
+    "models/wan/crates/engine/shaders/wan_kernels.metal",
+}
+
+actual = {
+    p.as_posix()
+    for p in pathlib.Path("models").rglob("*")
+    if p.is_file() and p.suffix in (".cu", ".cuh", ".metal")
+}
+unlisted = sorted(actual - ALLOWLIST)
+if unlisted:
+    print(
+        "Model-Private Shader Ratchet violation: new `.cu`/`.cuh`/`.metal` files are forbidden "
+        "under `models/`. Place reusable kernels in `crates/ops` instead:",
+        file=sys.stderr,
+    )
+    for f in unlisted:
+        print(f"  + {f}", file=sys.stderr)
+    sys.exit(1)
+
+stale = sorted(ALLOWLIST - actual)
+if stale:
+    print(
+        f"Model-Private Shader Ratchet notice: {len(stale)} allowlisted shader file(s) were "
+        "removed; tighten CHECK_MODEL_SHADER_RATCHET_PY in Makefile:",
+        file=sys.stderr,
+    )
+    for f in stale:
+        print(f"  - {f}", file=sys.stderr)
+
+print(
+    f"Model-Private Shader Ratchet gate OK: {len(actual)}/{len(ALLOWLIST)} legacy shader files "
+    "under models/ (0 unlisted)"
+)
+endef
+export CHECK_MODEL_SHADER_RATCHET_PY
+
+check-model-shader-ratchet:
+	@python3 -c "$$CHECK_MODEL_SHADER_RATCHET_PY"
 
 # Reject unvalidated String `weight_map` / `rfilename` definitions or untyped `serde_json::Value`
 # reads of `weight_map` outside `tensa-core` (`clade:RFC-159`).
@@ -548,4 +682,4 @@ cosyvoice3-golden-synthetic:
 bench-llada3-live:
 	cargo run --release -p tensa-llada3-live --example llada3_live_bench
 
-.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp bench-inkling2 bench-nemotron bench-llada3-live golden-check golden-record web-install web-dev web-build build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-hub-safety check-boundaries-static check-lifecycle check-cuda-nvrtc check-crate-metadata release-plan semver-check publish-crates release update-submodule cosyvoice3-convert cosyvoice3-golden-synthetic
+.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp bench-inkling2 bench-nemotron bench-llada3-live golden-check golden-record web-install web-dev web-build build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-hub-safety check-model-shader-ratchet check-boundaries-static check-lifecycle check-cuda-nvrtc check-crate-metadata release-plan semver-check publish-crates release update-submodule cosyvoice3-convert cosyvoice3-golden-synthetic

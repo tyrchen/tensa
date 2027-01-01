@@ -101,19 +101,22 @@ pub fn encode_linear(
         LinearWeight::Int8G32 {
             weight: w_buf,
             scales,
+            q_biases,
             bias,
             ..
-        } => encode_linear_int8(
+        } => encode_linear_affine(
             ctx,
             batch,
             input,
             w_buf,
             scales,
+            q_biases,
             bias.as_ref(),
             output,
             rows,
             in_features,
             out_features,
+            8,
         ),
         LinearWeight::Int4G32 {
             packed,
@@ -121,7 +124,7 @@ pub fn encode_linear(
             q_biases,
             bias,
             ..
-        } => encode_linear_int4(
+        } => encode_linear_affine(
             ctx,
             batch,
             input,
@@ -133,145 +136,17 @@ pub fn encode_linear(
             rows,
             in_features,
             out_features,
+            4,
         ),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_linear_int8(
+fn encode_linear_affine(
     ctx: &MetalContext,
     batch: &CommandBatch,
     input: BufferSlice<'_>,
     w_buf: &crate::metal_runtime::MetalBuffer,
-    scales: &crate::metal_runtime::MetalBuffer,
-    bias: Option<&crate::metal_runtime::MetalBuffer>,
-    output: BufferSlice<'_>,
-    rows: usize,
-    in_features: usize,
-    out_features: usize,
-) -> MetalResult<()> {
-    if !in_features.is_multiple_of(QUANT_GROUP_SIZE) {
-        return Err(MetalError::Shape(format!(
-            "Int8G32 requires in_features={in_features} multiple of {QUANT_GROUP_SIZE}"
-        )));
-    }
-    let num_groups = in_features / QUANT_GROUP_SIZE;
-    check_slice_aligned(
-        w_buf.as_slice(),
-        out_features.saturating_mul(in_features),
-        1,
-        "int8_weight",
-    )?;
-    check_slice_aligned(
-        scales.as_slice(),
-        out_features.saturating_mul(num_groups).saturating_mul(2),
-        2,
-        "int8_scales",
-    )?;
-    if let Some(b) = bias {
-        check_slice_aligned(b.as_slice(), out_features.saturating_mul(2), 2, "bias")?;
-    }
-    let k_u32 = checked_u32(in_features, "in_features")?;
-    let n_u32 = checked_u32(out_features, "out_features")?;
-    let has_bias: u32 = u32::from(bias.is_some());
-    let bias_slice = bias.map_or(input, crate::metal_runtime::MetalBuffer::as_slice);
-
-    if rows == 1 && input.offset().is_multiple_of(16) {
-        let pso = ctx.pipeline("qmv_int8_g32_bf16")?;
-        batch.set_pipeline(&pso);
-        batch.set_slice(0, input);
-        batch.set_buffer(1, w_buf, 0);
-        batch.set_buffer(2, scales, 0);
-        batch.set_slice(3, bias_slice);
-        batch.set_slice(4, output);
-        batch.set_bytes(5, &k_u32);
-        batch.set_bytes(6, &n_u32);
-        batch.set_bytes(7, &has_bias);
-        #[cfg(feature = "cuda")]
-        let rows_per_tg = 8usize;
-        #[cfg(not(feature = "cuda"))]
-        let rows_per_tg = 16usize;
-        batch.dispatch_threadgroups((out_features.div_ceil(rows_per_tg), 1, 1), (128, 1, 1));
-        return Ok(());
-    }
-
-    let m_u32 = checked_u32(rows, "rows")?;
-    if (2..=8).contains(&rows) && input.offset().is_multiple_of(16) {
-        const KERNELS: [&str; 7] = [
-            "qmv_m2_int8_g32_bf16",
-            "qmv_m3_int8_g32_bf16",
-            "qmv_m4_int8_g32_bf16",
-            "qmv_m5_int8_g32_bf16",
-            "qmv_m6_int8_g32_bf16",
-            "qmv_m7_int8_g32_bf16",
-            "qmv_m8_int8_g32_bf16",
-        ];
-        if let Some(&kernel) = KERNELS.get(rows - 2) {
-            let pso = ctx.pipeline(kernel)?;
-            batch.set_pipeline(&pso);
-            batch.set_slice(0, input);
-            batch.set_buffer(1, w_buf, 0);
-            batch.set_buffer(2, scales, 0);
-            batch.set_slice(3, bias_slice);
-            batch.set_slice(4, output);
-            batch.set_bytes(5, &k_u32);
-            batch.set_bytes(6, &n_u32);
-            batch.set_bytes(7, &has_bias);
-            batch.dispatch_threadgroups((out_features.div_ceil(8), 1, 1), (128, 1, 1));
-            return Ok(());
-        }
-    }
-
-    if rows >= 9 && input.offset().is_multiple_of(8) {
-        #[cfg(feature = "cuda")]
-        let (kernel, bm, bn) = ("qmm_int8_g32_tc_bf16", 32usize, 64usize);
-        #[cfg(not(feature = "cuda"))]
-        let (kernel, bm, bn) = if ctx.supports_nax() && rows >= 32 && out_features >= 64 {
-            ("qmm_int8_g32_nax_64_bf16", 64usize, 64usize)
-        } else if ctx.supports_nax() {
-            ("qmm_int8_g32_nax_bf16", 32usize, 32usize)
-        } else {
-            ("qmm_int8_g32_m3_bf16", 32usize, 32usize)
-        };
-        let pso = ctx.pipeline(kernel)?;
-        batch.set_pipeline(&pso);
-        batch.set_slice(0, input);
-        batch.set_buffer(1, w_buf, 0);
-        batch.set_buffer(2, scales, 0);
-        batch.set_slice(3, bias_slice);
-        batch.set_slice(4, output);
-        batch.set_bytes(5, &m_u32);
-        batch.set_bytes(6, &k_u32);
-        batch.set_bytes(7, &n_u32);
-        batch.set_bytes(8, &has_bias);
-        batch.dispatch_threadgroups(
-            (out_features.div_ceil(bn), rows.div_ceil(bm), 1),
-            (128, 1, 1),
-        );
-        return Ok(());
-    }
-
-    let pso = ctx.pipeline("qmm_int8_g32_bf16")?;
-    batch.set_pipeline(&pso);
-    batch.set_slice(0, input);
-    batch.set_buffer(1, w_buf, 0);
-    batch.set_buffer(2, scales, 0);
-    batch.set_slice(3, bias_slice);
-    batch.set_slice(4, output);
-    batch.set_bytes(5, &m_u32);
-    batch.set_bytes(6, &k_u32);
-    batch.set_bytes(7, &n_u32);
-    batch.set_bytes(8, &has_bias);
-    batch.dispatch_threadgroups((out_features.div_ceil(4), rows, 1), (128, 1, 1));
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_linear_int4(
-    ctx: &MetalContext,
-    batch: &CommandBatch,
-    input: BufferSlice<'_>,
-    packed: &crate::metal_runtime::MetalBuffer,
     scales: &crate::metal_runtime::MetalBuffer,
     q_biases: &crate::metal_runtime::MetalBuffer,
     bias: Option<&crate::metal_runtime::MetalBuffer>,
@@ -279,132 +154,99 @@ fn encode_linear_int4(
     rows: usize,
     in_features: usize,
     out_features: usize,
+    bits: u8,
 ) -> MetalResult<()> {
     if !in_features.is_multiple_of(QUANT_GROUP_SIZE) {
         return Err(MetalError::Shape(format!(
-            "Int4G32 requires in_features={in_features} multiple of {QUANT_GROUP_SIZE}"
+            "Int{bits}G32 requires in_features={in_features} multiple of {QUANT_GROUP_SIZE}"
         )));
     }
     let num_groups = in_features / QUANT_GROUP_SIZE;
-    check_slice_aligned(
-        packed.as_slice(),
-        out_features
-            .saturating_mul(in_features / 8)
-            .saturating_mul(4),
-        4,
-        "int4_packed",
-    )?;
+    let (w_bytes, w_align) = if bits == 8 {
+        (out_features.saturating_mul(in_features), 1)
+    } else {
+        (
+            out_features
+                .saturating_mul(in_features / 8)
+                .saturating_mul(4),
+            4,
+        )
+    };
+    check_slice_aligned(w_buf.as_slice(), w_bytes, w_align, "quant_weight")?;
     check_slice_aligned(
         scales.as_slice(),
         out_features.saturating_mul(num_groups).saturating_mul(2),
         2,
-        "int4_scales",
+        "quant_scales",
     )?;
     check_slice_aligned(
         q_biases.as_slice(),
         out_features.saturating_mul(num_groups).saturating_mul(2),
         2,
-        "int4_q_biases",
+        "quant_biases",
     )?;
     if let Some(b) = bias {
         check_slice_aligned(b.as_slice(), out_features.saturating_mul(2), 2, "bias")?;
     }
-    let k_u32 = checked_u32(in_features, "in_features")?;
-    let n_u32 = checked_u32(out_features, "out_features")?;
-    let has_bias: u32 = u32::from(bias.is_some());
-    let bias_slice = bias.map_or(input, crate::metal_runtime::MetalBuffer::as_slice);
-
-    if rows == 1 && input.offset().is_multiple_of(16) {
-        let pso = ctx.pipeline("qmv_int4_g32_bf16")?;
-        batch.set_pipeline(&pso);
-        batch.set_slice(0, input);
-        batch.set_buffer(1, packed, 0);
-        batch.set_buffer(2, scales, 0);
-        batch.set_buffer(3, q_biases, 0);
-        batch.set_slice(4, bias_slice);
-        batch.set_slice(5, output);
-        batch.set_bytes(6, &k_u32);
-        batch.set_bytes(7, &n_u32);
-        batch.set_bytes(8, &has_bias);
-        #[cfg(feature = "cuda")]
-        let rows_per_tg = 8usize;
-        #[cfg(not(feature = "cuda"))]
-        let rows_per_tg = 16usize;
-        batch.dispatch_threadgroups((out_features.div_ceil(rows_per_tg), 1, 1), (128, 1, 1));
+    // Speculative verification blocks (`rows` in `5..=8`, e.g. DSpark K=5) must preserve exact
+    // FP32 dequant/accumulation parity with single-token decode (`rows == 1`) instead of rounding
+    // dequantized weights to BF16 tiles in NAX/TC GEMM; splitting into `4 + (rows - 4)` hits
+    // `tensa-ops`'s `qmv_affine_{4b,8b}_smallm` fast path at full memory bandwidth.
+    if (5..=8).contains(&rows) {
+        let first_rows = 4usize;
+        let rem_rows = rows - first_rows;
+        let in_split = first_rows.saturating_mul(in_features).saturating_mul(2);
+        let out_split = first_rows.saturating_mul(out_features).saturating_mul(2);
+        ctx.shared_bf16().linear_affine_quantized(
+            batch,
+            input.subslice(0, in_split)?,
+            w_buf,
+            scales,
+            q_biases,
+            bias,
+            output.subslice(0, out_split)?,
+            first_rows,
+            in_features,
+            out_features,
+            QUANT_GROUP_SIZE,
+            bits,
+        )?;
+        ctx.shared_bf16().linear_affine_quantized(
+            batch,
+            input.subslice(
+                in_split,
+                rem_rows.saturating_mul(in_features).saturating_mul(2),
+            )?,
+            w_buf,
+            scales,
+            q_biases,
+            bias,
+            output.subslice(
+                out_split,
+                rem_rows.saturating_mul(out_features).saturating_mul(2),
+            )?,
+            rem_rows,
+            in_features,
+            out_features,
+            QUANT_GROUP_SIZE,
+            bits,
+        )?;
         return Ok(());
     }
-
-    let m_u32 = checked_u32(rows, "rows")?;
-    if (2..=8).contains(&rows) && input.offset().is_multiple_of(16) {
-        const KERNELS: [&str; 7] = [
-            "qmv_m2_int4_g32_bf16",
-            "qmv_m3_int4_g32_bf16",
-            "qmv_m4_int4_g32_bf16",
-            "qmv_m5_int4_g32_bf16",
-            "qmv_m6_int4_g32_bf16",
-            "qmv_m7_int4_g32_bf16",
-            "qmv_m8_int4_g32_bf16",
-        ];
-        if let Some(&kernel) = KERNELS.get(rows - 2) {
-            let pso = ctx.pipeline(kernel)?;
-            batch.set_pipeline(&pso);
-            batch.set_slice(0, input);
-            batch.set_buffer(1, packed, 0);
-            batch.set_buffer(2, scales, 0);
-            batch.set_buffer(3, q_biases, 0);
-            batch.set_slice(4, bias_slice);
-            batch.set_slice(5, output);
-            batch.set_bytes(6, &k_u32);
-            batch.set_bytes(7, &n_u32);
-            batch.set_bytes(8, &has_bias);
-            batch.dispatch_threadgroups((out_features.div_ceil(8), 1, 1), (128, 1, 1));
-            return Ok(());
-        }
-    }
-
-    if rows >= 9 && input.offset().is_multiple_of(8) {
-        #[cfg(feature = "cuda")]
-        let (kernel, bm, bn) = ("qmm_int4_g32_tc_bf16", 32usize, 64usize);
-        #[cfg(not(feature = "cuda"))]
-        let (kernel, bm, bn) = if ctx.supports_nax() && rows >= 32 && out_features >= 64 {
-            ("qmm_int4_g32_nax_64_bf16", 64usize, 64usize)
-        } else if ctx.supports_nax() {
-            ("qmm_int4_g32_nax_bf16", 32usize, 32usize)
-        } else {
-            ("qmm_int4_g32_m3_bf16", 32usize, 32usize)
-        };
-        let pso = ctx.pipeline(kernel)?;
-        batch.set_pipeline(&pso);
-        batch.set_slice(0, input);
-        batch.set_buffer(1, packed, 0);
-        batch.set_buffer(2, scales, 0);
-        batch.set_buffer(3, q_biases, 0);
-        batch.set_slice(4, bias_slice);
-        batch.set_slice(5, output);
-        batch.set_bytes(6, &m_u32);
-        batch.set_bytes(7, &k_u32);
-        batch.set_bytes(8, &n_u32);
-        batch.set_bytes(9, &has_bias);
-        batch.dispatch_threadgroups(
-            (out_features.div_ceil(bn), rows.div_ceil(bm), 1),
-            (128, 1, 1),
-        );
-        return Ok(());
-    }
-
-    let pso = ctx.pipeline("qmm_int4_g32_bf16")?;
-    batch.set_pipeline(&pso);
-    batch.set_slice(0, input);
-    batch.set_buffer(1, packed, 0);
-    batch.set_buffer(2, scales, 0);
-    batch.set_buffer(3, q_biases, 0);
-    batch.set_slice(4, bias_slice);
-    batch.set_slice(5, output);
-    batch.set_bytes(6, &m_u32);
-    batch.set_bytes(7, &k_u32);
-    batch.set_bytes(8, &n_u32);
-    batch.set_bytes(9, &has_bias);
-    batch.dispatch_threadgroups((out_features.div_ceil(4), rows, 1), (128, 1, 1));
+    ctx.shared_bf16().linear_affine_quantized(
+        batch,
+        input,
+        w_buf,
+        scales,
+        q_biases,
+        bias,
+        output,
+        rows,
+        in_features,
+        out_features,
+        QUANT_GROUP_SIZE,
+        bits,
+    )?;
     Ok(())
 }
 
@@ -529,11 +371,12 @@ pub fn encode_linear_int4_g32_slices(
 
     let k_u32 = checked_u32(in_features, "in_features")?;
     let n_u32 = checked_u32(out_features, "out_features")?;
+    let gs_u32 = checked_u32(QUANT_GROUP_SIZE, "group_size")?;
     let has_bias: u32 = 0;
+    let shared = ctx.shared_slices();
 
-    if rows == 1 && input.offset().is_multiple_of(16) {
-        let pso = ctx.pipeline("qmv_int4_g32_bf16")?;
-        batch.set_pipeline(&pso);
+    if rows == 1 {
+        batch.set_pipeline(&shared.qmv_affine_4b);
         batch.set_slice(0, input);
         batch.set_slice(1, packed);
         batch.set_slice(2, scales);
@@ -542,7 +385,8 @@ pub fn encode_linear_int4_g32_slices(
         batch.set_slice(5, output);
         batch.set_bytes(6, &k_u32);
         batch.set_bytes(7, &n_u32);
-        batch.set_bytes(8, &has_bias);
+        batch.set_bytes(8, &gs_u32);
+        batch.set_bytes(9, &has_bias);
         #[cfg(feature = "cuda")]
         let rows_per_tg = 8usize;
         #[cfg(not(feature = "cuda"))]
@@ -552,46 +396,8 @@ pub fn encode_linear_int4_g32_slices(
     }
 
     let m_u32 = checked_u32(rows, "rows")?;
-    if (2..=8).contains(&rows) && input.offset().is_multiple_of(16) {
-        const KERNELS: [&str; 7] = [
-            "qmv_m2_int4_g32_bf16",
-            "qmv_m3_int4_g32_bf16",
-            "qmv_m4_int4_g32_bf16",
-            "qmv_m5_int4_g32_bf16",
-            "qmv_m6_int4_g32_bf16",
-            "qmv_m7_int4_g32_bf16",
-            "qmv_m8_int4_g32_bf16",
-        ];
-        if let Some(&kernel) = KERNELS.get(rows - 2) {
-            let pso = ctx.pipeline(kernel)?;
-            batch.set_pipeline(&pso);
-            batch.set_slice(0, input);
-            batch.set_slice(1, packed);
-            batch.set_slice(2, scales);
-            batch.set_slice(3, q_biases);
-            batch.set_slice(4, input);
-            batch.set_slice(5, output);
-            batch.set_bytes(6, &k_u32);
-            batch.set_bytes(7, &n_u32);
-            batch.set_bytes(8, &has_bias);
-            batch.dispatch_threadgroups((out_features.div_ceil(8), 1, 1), (128, 1, 1));
-            return Ok(());
-        }
-    }
-
-    if rows >= 9 && input.offset().is_multiple_of(8) {
-        #[cfg(feature = "cuda")]
-        let (kernel, bm, bn) = ("qmm_int4_g32_tc_bf16", 32usize, 64usize);
-        #[cfg(not(feature = "cuda"))]
-        let (kernel, bm, bn) = if ctx.supports_nax() && rows >= 32 && out_features >= 64 {
-            ("qmm_int4_g32_nax_64_bf16", 64usize, 64usize)
-        } else if ctx.supports_nax() {
-            ("qmm_int4_g32_nax_bf16", 32usize, 32usize)
-        } else {
-            ("qmm_int4_g32_m3_bf16", 32usize, 32usize)
-        };
-        let pso = ctx.pipeline(kernel)?;
-        batch.set_pipeline(&pso);
+    if (2..=4).contains(&rows) {
+        batch.set_pipeline(&shared.qmv_affine_4b_smallm);
         batch.set_slice(0, input);
         batch.set_slice(1, packed);
         batch.set_slice(2, scales);
@@ -601,16 +407,80 @@ pub fn encode_linear_int4_g32_slices(
         batch.set_bytes(6, &m_u32);
         batch.set_bytes(7, &k_u32);
         batch.set_bytes(8, &n_u32);
-        batch.set_bytes(9, &has_bias);
+        batch.set_bytes(9, &gs_u32);
+        batch.set_bytes(10, &has_bias);
+        batch.dispatch_threadgroups((out_features.div_ceil(8), 1, 1), (128, 1, 1));
+        return Ok(());
+    }
+
+    if (5..=8).contains(&rows) {
+        let first_rows = 4usize;
+        let rem_rows = rows - first_rows;
+        let in_split = first_rows.saturating_mul(in_features).saturating_mul(2);
+        let out_split = first_rows.saturating_mul(out_features).saturating_mul(2);
+        encode_linear_int4_g32_slices(
+            ctx,
+            batch,
+            input.subslice(0, in_split)?,
+            packed,
+            scales,
+            q_biases,
+            output.subslice(0, out_split)?,
+            first_rows,
+            in_features,
+            out_features,
+        )?;
+        return encode_linear_int4_g32_slices(
+            ctx,
+            batch,
+            input.subslice(
+                in_split,
+                rem_rows.saturating_mul(in_features).saturating_mul(2),
+            )?,
+            packed,
+            scales,
+            q_biases,
+            output.subslice(
+                out_split,
+                rem_rows.saturating_mul(out_features).saturating_mul(2),
+            )?,
+            rem_rows,
+            in_features,
+            out_features,
+        );
+    }
+
+    #[cfg(feature = "cuda")]
+    let use_nax = ctx.supports_nax() && rows >= 32 && out_features >= 64;
+    #[cfg(not(feature = "cuda"))]
+    let use_nax = ctx.supports_nax();
+    if use_nax && let Some(ref nax) = shared.qmm_nax_4b {
+        batch.set_pipeline(nax);
+        batch.set_slice(0, input);
+        batch.set_slice(1, packed);
+        batch.set_slice(2, scales);
+        batch.set_slice(3, q_biases);
+        batch.set_slice(4, input);
+        batch.set_slice(5, output);
+        batch.set_bytes(6, &m_u32);
+        batch.set_bytes(7, &k_u32);
+        batch.set_bytes(8, &n_u32);
+        batch.set_bytes(9, &gs_u32);
+        batch.set_bytes(10, &has_bias);
+        #[cfg(feature = "cuda")]
         batch.dispatch_threadgroups(
-            (out_features.div_ceil(bn), rows.div_ceil(bm), 1),
+            (out_features.div_ceil(128), rows.div_ceil(64), 1),
+            (256, 1, 1),
+        );
+        #[cfg(not(feature = "cuda"))]
+        batch.dispatch_threadgroups(
+            (out_features.div_ceil(32), rows.div_ceil(32), 1),
             (128, 1, 1),
         );
         return Ok(());
     }
 
-    let pso = ctx.pipeline("qmm_int4_g32_bf16")?;
-    batch.set_pipeline(&pso);
+    batch.set_pipeline(&shared.qmm_affine_4b);
     batch.set_slice(0, input);
     batch.set_slice(1, packed);
     batch.set_slice(2, scales);
@@ -620,8 +490,17 @@ pub fn encode_linear_int4_g32_slices(
     batch.set_bytes(6, &m_u32);
     batch.set_bytes(7, &k_u32);
     batch.set_bytes(8, &n_u32);
-    batch.set_bytes(9, &has_bias);
-    batch.dispatch_threadgroups((out_features.div_ceil(4), rows, 1), (128, 1, 1));
+    batch.set_bytes(9, &gs_u32);
+    batch.set_bytes(10, &has_bias);
+    batch.set_bytes(11, &n_u32);
+    #[cfg(feature = "cuda")]
+    let tile_n = 64usize;
+    #[cfg(not(feature = "cuda"))]
+    let tile_n = 32usize;
+    batch.dispatch_threadgroups(
+        (out_features.div_ceil(tile_n), rows.div_ceil(32), 1),
+        (128, 1, 1),
+    );
     Ok(())
 }
 
@@ -830,21 +709,24 @@ pub fn encode_embed_lookup_int4_g32_bf16(
         "out",
     )?;
 
-    let pso = ctx.pipeline("embed_lookup_int4_g32_bf16")?;
     let s_u32 = checked_u32(seq_len, "seq_len")?;
     let h_u32 = checked_u32(hidden_size, "hidden_size")?;
     let v_u32 = checked_u32(vocab_size, "vocab_size")?;
+    let gs_u32 = checked_u32(QUANT_GROUP_SIZE, "group_size")?;
+    let scale = 1.0_f32;
 
-    batch.set_pipeline(&pso);
-    batch.set_slice(0, packed);
-    batch.set_slice(1, scales);
-    batch.set_slice(2, q_biases);
-    batch.set_slice(3, token_ids);
+    batch.set_pipeline(&ctx.shared_slices().embed_lookup_q4);
+    batch.set_slice(0, token_ids);
+    batch.set_slice(1, packed);
+    batch.set_slice(2, scales);
+    batch.set_slice(3, q_biases);
     batch.set_slice(4, out);
     batch.set_bytes(5, &s_u32);
     batch.set_bytes(6, &h_u32);
     batch.set_bytes(7, &v_u32);
-    batch.dispatch_threads((hidden_size, seq_len, 1), (hidden_size.min(256), 1, 1));
+    batch.set_bytes(8, &gs_u32);
+    batch.set_bytes(9, &scale);
+    batch.dispatch_threads((hidden_size, seq_len, 1), (64, 4, 1));
     Ok(())
 }
 
@@ -880,19 +762,20 @@ pub fn encode_embed_lookup_bf16(
         "out",
     )?;
 
-    let pso = ctx.pipeline("embed_lookup_bf16")?;
     let s_u32 = checked_u32(seq_len, "seq_len")?;
     let h_u32 = checked_u32(hidden_size, "hidden_size")?;
     let v_u32 = checked_u32(vocab_size, "vocab_size")?;
+    let scale = 1.0_f32;
 
-    batch.set_pipeline(&pso);
-    batch.set_slice(0, table);
-    batch.set_slice(1, token_ids);
+    batch.set_pipeline(&ctx.shared_slices().embed_lookup_bf16);
+    batch.set_slice(0, token_ids);
+    batch.set_slice(1, table);
     batch.set_slice(2, out);
     batch.set_bytes(3, &s_u32);
     batch.set_bytes(4, &h_u32);
     batch.set_bytes(5, &v_u32);
-    batch.dispatch_threads((hidden_size, seq_len, 1), (hidden_size.min(256), 1, 1));
+    batch.set_bytes(6, &scale);
+    batch.dispatch_threads((hidden_size, seq_len, 1), (64, 4, 1));
     Ok(())
 }
 

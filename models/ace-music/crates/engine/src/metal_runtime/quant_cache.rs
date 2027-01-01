@@ -22,7 +22,7 @@ use crate::metal_runtime::{
     loader::{LinearWeight, QUANT_GROUP_SIZE},
 };
 
-const CACHE_SCHEMA_VERSION: &str = "ace-music-quant-v1";
+const CACHE_SCHEMA_VERSION: &str = "ace-music-quant-v2";
 
 #[derive(Debug)]
 struct StagedTensor {
@@ -178,21 +178,28 @@ impl QuantCache {
     ) -> MetalResult<Option<LinearWeight>> {
         let w_key = format!("{key}.q8_weight");
         let s_key = format!("{key}.q8_scales");
-        let (Some(weight), Some(scales)) =
-            (self.read_buf(ctx, &w_key)?, self.read_buf(ctx, &s_key)?)
-        else {
+        let b_key = format!("{key}.q8_biases");
+        let (Some(weight), Some(scales), Some(q_biases)) = (
+            self.read_buf(ctx, &w_key)?,
+            self.read_buf(ctx, &s_key)?,
+            self.read_buf(ctx, &b_key)?,
+        ) else {
             return Ok(None);
         };
         let exp_weight = out_features.saturating_mul(in_features);
-        let exp_scales = out_features
+        let exp_meta = out_features
             .saturating_mul(in_features / QUANT_GROUP_SIZE)
             .saturating_mul(2);
-        if weight.byte_len() != exp_weight || scales.byte_len() != exp_scales {
+        if weight.byte_len() != exp_weight
+            || scales.byte_len() != exp_meta
+            || q_biases.byte_len() != exp_meta
+        {
             return Ok(None);
         }
         Ok(Some(LinearWeight::Int8G32 {
             weight,
             scales,
+            q_biases,
             bias,
             in_features,
             out_features,
@@ -248,6 +255,7 @@ impl QuantCache {
         key: &str,
         weight_bytes: Vec<u8>,
         scales_bytes: Vec<u8>,
+        biases_bytes: Vec<u8>,
         out_features: usize,
         in_features: usize,
     ) {
@@ -261,7 +269,7 @@ impl QuantCache {
         map.insert(
             format!("{key}.q8_weight"),
             StagedTensor {
-                dtype: Dtype::I8,
+                dtype: Dtype::U8,
                 shape: vec![out_features, in_features],
                 data: weight_bytes,
             },
@@ -272,6 +280,14 @@ impl QuantCache {
                 dtype: Dtype::BF16,
                 shape: vec![out_features, groups],
                 data: scales_bytes,
+            },
+        );
+        map.insert(
+            format!("{key}.q8_biases"),
+            StagedTensor {
+                dtype: Dtype::BF16,
+                shape: vec![out_features, groups],
+                data: biases_bytes,
             },
         );
     }
@@ -387,7 +403,14 @@ mod tests {
             in_f,
         );
         let q8_bytes = vec![7u8; out_f * in_f];
-        writer.stage_int8("w8", q8_bytes.clone(), scales_bytes.clone(), out_f, in_f);
+        writer.stage_int8(
+            "w8",
+            q8_bytes.clone(),
+            scales_bytes.clone(),
+            biases_bytes.clone(),
+            out_f,
+            in_f,
+        );
         writer.commit();
         assert!(cache_path.is_file());
 

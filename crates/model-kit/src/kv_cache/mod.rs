@@ -1,14 +1,27 @@
 //! Unified backend-generic KV cache (`UnifiedKvCache<B>`) supporting hybrid `Full` and
-//! `SlidingWindow` layer layouts, fixed-address [`tensa_ops::DevicePosTable`] integration, $O(1)$
-//! speculative rollback via `truncate`, and GPU D2D `snapshot`/`restore` for prefix caching.
+//! `SlidingWindow` layer layouts, lossless (`Bf16`/`F16`/`F32`) and quantized
+//! (`Fp8E4m3`/`Int8`/`RotQ4`) storage with pre-allocated fixed-address companion scale buffers,
+//! fixed-address [`tensa_ops::DevicePosTable`] integration, $O(1)$ speculative rollback via
+//! `truncate`, and GPU D2D `snapshot`/`restore` for prefix caching.
 #![forbid(unsafe_code)]
+
+mod quant;
+mod rotq4;
+mod snapshot;
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
-use tensa_ops::{ActivationDType, DevicePosTable, SharedInferOps};
+use tensa_core::{Backend, DeviceBuffer, Placement};
+use tensa_ops::{ActivationDType, DevicePosTable, is_valid_kv_rot_head_dim, kv_rot_4b_group_size};
 
+pub use self::{
+    quant::{
+        dequantize_row_fp8_e4m3, dequantize_row_int8, dequantize_row_rotq4, quantize_row_fp8_e4m3,
+        quantize_row_int8, quantize_row_rotq4,
+    },
+    snapshot::KvCacheSnapshot,
+};
 use crate::error::{ModelKitError, Result};
 
 /// Attention cache retention layout for a single transformer layer.
@@ -26,23 +39,59 @@ pub enum KvLayerLayout {
 /// Element storage precision for KV cache tensors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum KvDType {
-    /// Brain floating-point 16 (2 bytes/element).
+    /// Brain floating-point 16 (2 bytes/element, lossless fast path).
     #[default]
     Bf16,
     /// IEEE-754 binary16 (2 bytes/element).
     F16,
     /// Single-precision float32 (4 bytes/element).
     F32,
+    /// OCP FP8 `float8_e4m3fn` (1 byte/element) + per-`(token, head)` FP32 absmax scale.
+    ///
+    /// Wire-compatible with [`tensa_ops::SharedPagedInferOps::paged_kv_scatter_fp8`] and
+    /// [`tensa_ops::SharedPagedInferOps::paged_gqa_decode_fp8`] (`block_size = 1`).
+    Fp8E4m3,
+    /// Symmetric signed 8-bit integer (`i8` in `-127..=127`, 1 byte/element) + per-`(token, head)`
+    /// FP32 absmax scale.
+    Int8,
+    /// 4-bit Walsh-Hadamard rotated asymmetric group-quantized KV (`0.5` bytes/element packed
+    /// nibbles + per-group `f16` `(scale, min)` metadata, `group_size = min(32, head_dim)`).
+    ///
+    /// Wire-compatible with [`tensa_ops::SharedKvRotOps`] and
+    /// [`tensa_ops::SharedNopeAttnOps::gqa_attn_rotq4_bf16`].
+    RotQ4,
 }
 
 impl KvDType {
-    /// Element size in bytes.
+    /// Nominal element size in bytes (`2` for `Bf16`/`F16`, `4` for `F32`, `1` for 8-bit and
+    /// sub-byte packed formats).
+    ///
+    /// For exact packed payload byte stride (including 4-bit `RotQ4`), use
+    /// [`Self::packed_row_bytes`].
     #[must_use]
     pub const fn byte_size(self) -> usize {
         match self {
             Self::Bf16 | Self::F16 => 2,
             Self::F32 => 4,
+            Self::Fp8E4m3 | Self::Int8 | Self::RotQ4 => 1,
         }
+    }
+
+    /// Storage bits per scalar element in the primary KV payload buffer.
+    #[must_use]
+    pub const fn bits_per_element(self) -> usize {
+        match self {
+            Self::Bf16 | Self::F16 => 16,
+            Self::F32 => 32,
+            Self::Fp8E4m3 | Self::Int8 => 8,
+            Self::RotQ4 => 4,
+        }
+    }
+
+    /// Returns `true` for quantized KV storage formats that allocate companion scale buffers.
+    #[must_use]
+    pub const fn is_quantized(self) -> bool {
+        matches!(self, Self::Fp8E4m3 | Self::Int8 | Self::RotQ4)
     }
 
     /// Matching `tensa-ops` [`ActivationDType`] when using 16-bit KV storage (`Bf16`/`F16`).
@@ -51,7 +100,58 @@ impl KvDType {
         match self {
             Self::Bf16 => Some(ActivationDType::Bf16),
             Self::F16 => Some(ActivationDType::F16),
-            Self::F32 => None,
+            Self::F32 | Self::Fp8E4m3 | Self::Int8 | Self::RotQ4 => None,
+        }
+    }
+
+    /// Exact packed payload bytes per token row (`num_kv_heads * head_dim` elements).
+    ///
+    /// Returns `None` on overflow or if `RotQ4` is paired with an odd `head_dim`.
+    #[must_use]
+    pub const fn packed_row_bytes(self, num_kv_heads: usize, head_dim: usize) -> Option<usize> {
+        match self {
+            Self::Bf16 | Self::F16 => match num_kv_heads.checked_mul(head_dim) {
+                Some(elems) => elems.checked_mul(2),
+                None => None,
+            },
+            Self::F32 => match num_kv_heads.checked_mul(head_dim) {
+                Some(elems) => elems.checked_mul(4),
+                None => None,
+            },
+            Self::Fp8E4m3 | Self::Int8 => num_kv_heads.checked_mul(head_dim),
+            Self::RotQ4 => {
+                if !head_dim.is_multiple_of(2) {
+                    return None;
+                }
+                num_kv_heads.checked_mul(head_dim / 2)
+            }
+        }
+    }
+
+    /// Companion scale/metadata bytes per token row (`0` for unquantized `Bf16`/`F16`/`F32`).
+    ///
+    /// - `Fp8E4m3` / `Int8`: `num_kv_heads * 4` bytes (one `f32` absmax scale per KV head).
+    /// - `RotQ4`: `num_kv_heads * (head_dim / group_size) * 4` bytes (two `f16` values `(scale,
+    ///   min)` per quantization group of `min(32, head_dim)`).
+    #[must_use]
+    pub const fn scale_row_bytes(self, num_kv_heads: usize, head_dim: usize) -> Option<usize> {
+        match self {
+            Self::Bf16 | Self::F16 | Self::F32 => Some(0),
+            Self::Fp8E4m3 | Self::Int8 => num_kv_heads.checked_mul(4),
+            Self::RotQ4 => {
+                if head_dim == 0 {
+                    return None;
+                }
+                let gs = kv_rot_4b_group_size(head_dim);
+                if gs == 0 || !head_dim.is_multiple_of(gs) {
+                    return None;
+                }
+                let groups = head_dim / gs;
+                match num_kv_heads.checked_mul(groups) {
+                    Some(total_groups) => total_groups.checked_mul(4),
+                    None => None,
+                }
+            }
         }
     }
 }
@@ -111,6 +211,14 @@ impl KvCacheConfig {
         }
     }
 
+    /// Overrides the KV storage precision (e.g., `KvDType::Fp8E4m3`, `KvDType::Int8`,
+    /// `KvDType::RotQ4`).
+    #[must_use]
+    pub const fn with_dtype(mut self, dtype: KvDType) -> Self {
+        self.dtype = dtype;
+        self
+    }
+
     /// Number of transformer layers in this cache.
     #[must_use]
     pub fn num_layers(&self) -> usize {
@@ -123,17 +231,35 @@ impl KvCacheConfig {
         self.num_kv_heads.saturating_mul(self.head_dim)
     }
 
-    /// Byte stride per token row (`num_kv_heads * head_dim * dtype.byte_size()`).
+    /// Packed payload byte stride per token row (`num_kv_heads * head_dim * bits / 8`).
+    ///
+    /// For `Bf16` and `F16`, this is identically `num_kv_heads * head_dim * 2`.
     #[must_use]
     pub const fn row_bytes(&self) -> usize {
-        self.row_elements().saturating_mul(self.dtype.byte_size())
+        match self
+            .dtype
+            .packed_row_bytes(self.num_kv_heads, self.head_dim)
+        {
+            Some(bytes) => bytes,
+            None => 0,
+        }
+    }
+
+    /// Companion scale/metadata byte stride per token row (`0` for `Bf16`/`F16`/`F32`).
+    #[must_use]
+    pub const fn scale_row_bytes(&self) -> usize {
+        match self.dtype.scale_row_bytes(self.num_kv_heads, self.head_dim) {
+            Some(bytes) => bytes,
+            None => 0,
+        }
     }
 
     /// Validates all configuration bounds.
     ///
     /// # Errors
     ///
-    /// Returns [`ModelKitError::InvalidConfig`] on zero dimensions or overflow.
+    /// Returns [`ModelKitError::InvalidConfig`] on zero dimensions, unsupported `RotQ4`
+    /// `head_dim`, or byte-size overflow.
     pub fn validate(&self) -> Result<()> {
         if self.layer_layouts.is_empty() {
             return Err(ModelKitError::InvalidConfig(
@@ -156,6 +282,12 @@ impl KvCacheConfig {
                 "max_batch must be >= 1".to_owned(),
             ));
         }
+        if self.dtype == KvDType::RotQ4 && !is_valid_kv_rot_head_dim(self.head_dim) {
+            return Err(ModelKitError::InvalidConfig(format!(
+                "KvDType::RotQ4 requires power-of-two head_dim in 16..=256, got {}",
+                self.head_dim
+            )));
+        }
         for (idx, layout) in self.layer_layouts.iter().enumerate() {
             if let KvLayerLayout::SlidingWindow { window_size } = layout
                 && *window_size == 0
@@ -166,19 +298,29 @@ impl KvCacheConfig {
             }
         }
         let row_bytes = self
-            .num_kv_heads
-            .checked_mul(self.head_dim)
-            .and_then(|n| n.checked_mul(self.dtype.byte_size()))
+            .dtype
+            .packed_row_bytes(self.num_kv_heads, self.head_dim)
             .ok_or_else(|| {
                 ModelKitError::InvalidConfig("KV cache row byte size overflow".to_owned())
             })?;
         let _ = row_bytes.checked_mul(self.max_seq_len).ok_or_else(|| {
             ModelKitError::InvalidConfig("KV cache total size overflow".to_owned())
         })?;
+        let scale_row_bytes = self
+            .dtype
+            .scale_row_bytes(self.num_kv_heads, self.head_dim)
+            .ok_or_else(|| {
+                ModelKitError::InvalidConfig("KV cache scale row byte size overflow".to_owned())
+            })?;
+        let _ = scale_row_bytes
+            .checked_mul(self.max_seq_len)
+            .ok_or_else(|| {
+                ModelKitError::InvalidConfig("KV cache scale total size overflow".to_owned())
+            })?;
         Ok(())
     }
 
-    fn layer_rows_capacity(&self, layer: usize) -> Result<usize> {
+    pub(crate) fn layer_rows_capacity(&self, layer: usize) -> Result<usize> {
         let layout = self.layer_layouts.get(layer).ok_or_else(|| {
             ModelKitError::InvalidInput(format!(
                 "layer index {layer} out of bounds (layers={})",
@@ -192,64 +334,22 @@ impl KvCacheConfig {
     }
 }
 
-/// Immutable prefix snapshot of a [`UnifiedKvCache<B>`] stored in isolated device buffers.
-pub struct KvCacheSnapshot<B: Backend> {
-    config: KvCacheConfig,
-    k: Vec<B::Buffer>,
-    v: Vec<B::Buffer>,
-    layer_rows: Vec<usize>,
-    seq_len: usize,
-    tokens: Vec<u32>,
-    memory_bytes: usize,
-}
-
-impl<B: Backend> fmt::Debug for KvCacheSnapshot<B> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KvCacheSnapshot")
-            .field("layers", &self.k.len())
-            .field("seq_len", &self.seq_len)
-            .field("memory_bytes", &self.memory_bytes)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<B: Backend> KvCacheSnapshot<B> {
-    /// Logical sequence length captured in this snapshot.
-    #[must_use]
-    pub const fn seq_len(&self) -> usize {
-        self.seq_len
-    }
-
-    /// Token IDs captured in this prefix snapshot.
-    #[must_use]
-    pub fn tokens(&self) -> &[u32] {
-        &self.tokens
-    }
-
-    /// Total device memory bytes occupied by snapshot buffers.
-    #[must_use]
-    pub const fn memory_bytes(&self) -> usize {
-        self.memory_bytes
-    }
-
-    /// Configuration of the source cache.
-    #[must_use]
-    pub const fn config(&self) -> &KvCacheConfig {
-        &self.config
-    }
-}
-
 /// Unified backend-generic KV cache supporting hybrid `Full` and `SlidingWindow` layers,
-/// fixed-address [`DevicePosTable<B>`] for zero-update CUDA Graph decode steps, $O(1)$ speculative
-/// rollback via [`Self::truncate`], and isolated prefix caching via `snapshot`/`restore`.
+/// lossless (`Bf16`/`F16`/`F32`) and quantized (`Fp8E4m3`/`Int8`/`RotQ4`) storage with
+/// pre-allocated fixed-address scale buffers, fixed-address [`DevicePosTable<B>`] for
+/// zero-update CUDA Graph decode steps, $O(1)$ speculative rollback via [`Self::truncate`], and
+/// isolated prefix caching via `snapshot`/`restore`.
 pub struct UnifiedKvCache<B: Backend> {
     config: KvCacheConfig,
     k: Vec<B::Buffer>,
     v: Vec<B::Buffer>,
+    k_scales: Option<Vec<B::Buffer>>,
+    v_scales: Option<Vec<B::Buffer>>,
     layer_capacities: Vec<usize>,
     pos_table: DevicePosTable<B>,
     seq_len: usize,
     tokens: Vec<u32>,
+    kv_storage_bytes: usize,
     memory_bytes: usize,
 }
 
@@ -257,6 +357,7 @@ impl<B: Backend> fmt::Debug for UnifiedKvCache<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UnifiedKvCache")
             .field("layers", &self.k.len())
+            .field("dtype", &self.config.dtype)
             .field("seq_len", &self.seq_len)
             .field("max_seq_len", &self.config.max_seq_len)
             .field("memory_bytes", &self.memory_bytes)
@@ -267,6 +368,10 @@ impl<B: Backend> fmt::Debug for UnifiedKvCache<B> {
 impl<B: Backend> UnifiedKvCache<B> {
     /// Allocates a zero-initialized [`UnifiedKvCache<B>`] and its integrated [`DevicePosTable<B>`].
     ///
+    /// For `Bf16`/`F16`/`F32`, allocates zero companion scale buffers so memory layout and fast
+    /// paths stay 100% identical. For `Fp8E4m3`/`Int8`/`RotQ4`, pre-allocates fixed-address
+    /// `k_scales`/`v_scales` device buffers up front for CUDA Graph capture/replay compatibility.
+    ///
     /// # Errors
     ///
     /// Returns [`ModelKitError::InvalidConfig`] on invalid geometry or [`ModelKitError::Backend`]
@@ -275,10 +380,15 @@ impl<B: Backend> UnifiedKvCache<B> {
         config.validate()?;
         let num_layers = config.num_layers();
         let row_bytes = config.row_bytes();
+        let scale_row_bytes = config.scale_row_bytes();
+        let quantized = config.dtype.is_quantized();
+
         let mut k = Vec::with_capacity(num_layers);
         let mut v = Vec::with_capacity(num_layers);
+        let mut k_scales = quantized.then(|| Vec::with_capacity(num_layers));
+        let mut v_scales = quantized.then(|| Vec::with_capacity(num_layers));
         let mut layer_capacities = Vec::with_capacity(num_layers);
-        let mut memory_bytes = 0_usize;
+        let mut kv_storage_bytes = 0_usize;
 
         for l in 0..num_layers {
             let cap = config.layer_rows_capacity(l)?;
@@ -288,25 +398,44 @@ impl<B: Backend> UnifiedKvCache<B> {
                 .max(64);
             let kb = dev.alloc_zeroed_buffer(bytes, Placement::Device)?;
             let vb = dev.alloc_zeroed_buffer(bytes, Placement::Device)?;
-            memory_bytes = memory_bytes
+            kv_storage_bytes = kv_storage_bytes
                 .saturating_add(kb.len_bytes())
                 .saturating_add(vb.len_bytes());
             k.push(kb);
             v.push(vb);
+
+            if let (Some(ks_vec), Some(vs_vec)) = (k_scales.as_mut(), v_scales.as_mut()) {
+                let s_bytes = cap
+                    .checked_mul(scale_row_bytes)
+                    .ok_or_else(|| {
+                        ModelKitError::InvalidConfig("KV scale buffer size overflow".to_owned())
+                    })?
+                    .max(64);
+                let ksb = dev.alloc_zeroed_buffer(s_bytes, Placement::Device)?;
+                let vsb = dev.alloc_zeroed_buffer(s_bytes, Placement::Device)?;
+                kv_storage_bytes = kv_storage_bytes
+                    .saturating_add(ksb.len_bytes())
+                    .saturating_add(vsb.len_bytes());
+                ks_vec.push(ksb);
+                vs_vec.push(vsb);
+            }
             layer_capacities.push(cap);
         }
 
         let pos_table = DevicePosTable::new(dev, config.max_batch)?;
-        memory_bytes = memory_bytes.saturating_add(pos_table.memory_bytes());
+        let memory_bytes = kv_storage_bytes.saturating_add(pos_table.memory_bytes());
 
         Ok(Self {
             config,
             k,
             v,
+            k_scales,
+            v_scales,
             layer_capacities,
             pos_table,
             seq_len: 0,
             tokens: Vec::new(),
+            kv_storage_bytes,
             memory_bytes,
         })
     }
@@ -341,10 +470,48 @@ impl<B: Backend> UnifiedKvCache<B> {
         &self.tokens
     }
 
-    /// Total device memory bytes allocated for K/V tensors and position table.
+    /// Total device memory bytes allocated for K/V tensors, quantized scales, and position table.
     #[must_use]
     pub const fn memory_bytes(&self) -> usize {
         self.memory_bytes
+    }
+
+    /// Alias for [`Self::memory_bytes`] returning total allocated device bytes (K/V payloads +
+    /// quantized scales + [`DevicePosTable`]).
+    #[must_use]
+    pub const fn total_bytes(&self) -> usize {
+        self.memory_bytes
+    }
+
+    /// Total device bytes allocated strictly for K/V payloads and companion scales (excluding the
+    /// fixed-address [`DevicePosTable`]).
+    #[must_use]
+    pub const fn kv_storage_bytes(&self) -> usize {
+        self.kv_storage_bytes
+    }
+
+    /// Equivalent K/V payload byte footprint for an identical [`KvDType::Bf16`] cache.
+    #[must_use]
+    pub fn bf16_equivalent_bytes(&self) -> usize {
+        let bf16_row = self.config.row_elements().saturating_mul(2);
+        self.layer_capacities.iter().fold(0_usize, |acc, &cap| {
+            let per_tensor = cap.saturating_mul(bf16_row).max(64);
+            acc.saturating_add(per_tensor.saturating_mul(2))
+        })
+    }
+
+    /// Realized K/V VRAM compression ratio relative to [`KvDType::Bf16`] (`bf16_bytes /
+    /// kv_storage_bytes`, including companion scale buffers).
+    ///
+    /// Returns `1.0` for `Bf16`/`F16`, `0.5` for `F32`, `~1.94x` for `Fp8E4m3`/`Int8` at
+    /// `head_dim = 128`, and `~3.2x` for `RotQ4` at `head_dim = 128`.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn compression_ratio_vs_bf16(&self) -> f64 {
+        if self.kv_storage_bytes == 0 {
+            return 1.0;
+        }
+        self.bf16_equivalent_bytes() as f64 / self.kv_storage_bytes as f64
     }
 
     /// Physical row capacity allocated for `layer` (`max_seq_len` for `Full`,
@@ -452,6 +619,68 @@ impl<B: Backend> UnifiedKvCache<B> {
         })
     }
 
+    /// Borrows the companion key scale/metadata buffer for `layer` (`None` for unquantized
+    /// `Bf16`/`F16`/`F32`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError::InvalidInput`] if `layer` is out of bounds.
+    pub fn layer_k_scales(&self, layer: usize) -> Result<Option<&B::Buffer>> {
+        if layer >= self.k.len() {
+            return Err(ModelKitError::InvalidInput(format!(
+                "layer index {layer} out of bounds (layers={})",
+                self.k.len()
+            )));
+        }
+        Ok(self.k_scales.as_ref().and_then(|v| v.get(layer)))
+    }
+
+    /// Borrows the companion value scale/metadata buffer for `layer` (`None` for unquantized
+    /// `Bf16`/`F16`/`F32`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError::InvalidInput`] if `layer` is out of bounds.
+    pub fn layer_v_scales(&self, layer: usize) -> Result<Option<&B::Buffer>> {
+        if layer >= self.v.len() {
+            return Err(ModelKitError::InvalidInput(format!(
+                "layer index {layer} out of bounds (layers={})",
+                self.v.len()
+            )));
+        }
+        Ok(self.v_scales.as_ref().and_then(|v| v.get(layer)))
+    }
+
+    /// Mutably borrows the companion key scale/metadata buffer for `layer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError::InvalidInput`] if `layer` is out of bounds.
+    pub fn layer_k_scales_mut(&mut self, layer: usize) -> Result<Option<&mut B::Buffer>> {
+        let len = self.k.len();
+        if layer >= len {
+            return Err(ModelKitError::InvalidInput(format!(
+                "layer index {layer} out of bounds (layers={len})"
+            )));
+        }
+        Ok(self.k_scales.as_mut().and_then(|v| v.get_mut(layer)))
+    }
+
+    /// Mutably borrows the companion value scale/metadata buffer for `layer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError::InvalidInput`] if `layer` is out of bounds.
+    pub fn layer_v_scales_mut(&mut self, layer: usize) -> Result<Option<&mut B::Buffer>> {
+        let len = self.v.len();
+        if layer >= len {
+            return Err(ModelKitError::InvalidInput(format!(
+                "layer index {layer} out of bounds (layers={len})"
+            )));
+        }
+        Ok(self.v_scales.as_mut().and_then(|v| v.get_mut(layer)))
+    }
+
     /// Borrows the fixed-address [`DevicePosTable<B>`] for graph-invariant decode kernels.
     #[must_use]
     pub const fn pos_table(&self) -> &DevicePosTable<B> {
@@ -512,14 +741,13 @@ impl<B: Backend> UnifiedKvCache<B> {
     /// $O(1)$ sequence rollback for speculative decoding.
     ///
     /// Updates `seq_len`, truncates tracked `tokens`, and synchronizes the integrated
-    /// [`DevicePosTable<B>`] without copying or reallocating any KV buffers.
+    /// [`DevicePosTable<B>`] without copying or reallocating any KV or scale buffers.
     ///
     /// # Errors
     ///
     /// Returns [`ModelKitError::InvalidInput`] if `new_len > self.seq_len`, or
     /// [`ModelKitError::SnapshotMismatch`] if a `SlidingWindow` layer has already wrapped past
-    /// its ring capacity and `0 < new_len < self.seq_len` (because overwritten ring entries cannot
-    /// be recovered by pointer rewind alone; use [`Self::restore`] from a snapshot instead).
+    /// its ring capacity and `0 < new_len < self.seq_len`.
     pub fn truncate(&mut self, dev: &B, new_len: usize) -> Result<()> {
         if new_len > self.seq_len {
             return Err(ModelKitError::InvalidInput(format!(
@@ -626,257 +854,6 @@ impl<B: Backend> UnifiedKvCache<B> {
             .ok_or_else(|| ModelKitError::InvalidInput("KV row byte offset overflow".to_owned()))?;
         dev.read_device_bytes_at(&self.k[layer], offset, k_out)?;
         dev.read_device_bytes_at(&self.v[layer], offset, v_out)?;
-        Ok(())
-    }
-
-    /// Captures an isolated prefix snapshot of all active KV rows on any backend (CPU, Metal, or
-    /// CUDA) without mutating `self`.
-    ///
-    /// For zero-host-bounce single-batch GPU D2D snapshotting on Metal/CUDA with 16-bit KV caches,
-    /// prefer [`Self::snapshot_d2d`].
-    ///
-    /// # Errors
-    ///
-    /// Propagates allocation or transfer errors.
-    pub fn snapshot(&self, dev: &B) -> Result<KvCacheSnapshot<B>> {
-        let num_layers = self.k.len();
-        let row_bytes = self.config.row_bytes();
-        let mut k_bufs = Vec::with_capacity(num_layers);
-        let mut v_bufs = Vec::with_capacity(num_layers);
-        let mut layer_rows = Vec::with_capacity(num_layers);
-        let mut memory_bytes = 0_usize;
-        let mut staging: Vec<u8> = Vec::new();
-
-        for l in 0..num_layers {
-            let rows = self.effective_kv_len(l)?;
-            let active_bytes = rows.checked_mul(row_bytes).ok_or_else(|| {
-                ModelKitError::InvalidInput("KV snapshot byte overflow".to_owned())
-            })?;
-            let alloc_bytes = active_bytes.max(64);
-            let mut k_dst = dev.alloc_zeroed_buffer(alloc_bytes, Placement::Device)?;
-            let mut v_dst = dev.alloc_zeroed_buffer(alloc_bytes, Placement::Device)?;
-            if active_bytes > 0 {
-                staging.resize(active_bytes, 0);
-                dev.read_device_bytes_at(&self.k[l], 0, &mut staging)?;
-                dev.write_device_bytes_at(&mut k_dst, 0, &staging)?;
-                dev.read_device_bytes_at(&self.v[l], 0, &mut staging)?;
-                dev.write_device_bytes_at(&mut v_dst, 0, &staging)?;
-            }
-            memory_bytes = memory_bytes
-                .saturating_add(k_dst.len_bytes())
-                .saturating_add(v_dst.len_bytes());
-            k_bufs.push(k_dst);
-            v_bufs.push(v_dst);
-            layer_rows.push(rows);
-        }
-
-        Ok(KvCacheSnapshot {
-            config: self.config.clone(),
-            k: k_bufs,
-            v: v_bufs,
-            layer_rows,
-            seq_len: self.seq_len,
-            tokens: self.tokens.clone(),
-            memory_bytes,
-        })
-    }
-
-    /// Captures an isolated prefix snapshot in a single zero-host-bounce GPU D2D command batch
-    /// using [`SharedInferOps::copy`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ModelKitError::InvalidConfig`] if `dtype` does not match `ops.dtype()`, or
-    /// propagates GPU allocation / dispatch errors.
-    pub fn snapshot_d2d(&self, dev: &B, ops: &SharedInferOps<B>) -> Result<KvCacheSnapshot<B>> {
-        self.verify_d2d_ops_dtype(ops)?;
-        let num_layers = self.k.len();
-        let row_bytes = self.config.row_bytes();
-        let row_elems = self.config.row_elements();
-        let mut k_bufs = Vec::with_capacity(num_layers);
-        let mut v_bufs = Vec::with_capacity(num_layers);
-        let mut layer_rows = Vec::with_capacity(num_layers);
-        let mut memory_bytes = 0_usize;
-
-        let mut batch = dev.begin_batch()?;
-        for l in 0..num_layers {
-            let rows = self.effective_kv_len(l)?;
-            let active_bytes = rows.checked_mul(row_bytes).ok_or_else(|| {
-                ModelKitError::InvalidInput("KV snapshot byte overflow".to_owned())
-            })?;
-            let alloc_bytes = active_bytes.max(64);
-            let k_dst = dev.alloc_zeroed_buffer(alloc_bytes, Placement::Device)?;
-            let v_dst = dev.alloc_zeroed_buffer(alloc_bytes, Placement::Device)?;
-            if rows > 0 {
-                let count = u32::try_from(rows.checked_mul(row_elems).ok_or_else(|| {
-                    ModelKitError::InvalidInput("KV snapshot element count overflow".to_owned())
-                })?)
-                .map_err(|_| {
-                    ModelKitError::InvalidInput("KV snapshot element count exceeds u32".to_owned())
-                })?;
-                ops.copy(
-                    &mut batch,
-                    self.k[l].slice(0, active_bytes)?,
-                    k_dst.slice(0, active_bytes)?,
-                    count,
-                )?;
-                ops.copy(
-                    &mut batch,
-                    self.v[l].slice(0, active_bytes)?,
-                    v_dst.slice(0, active_bytes)?,
-                    count,
-                )?;
-            }
-            memory_bytes = memory_bytes
-                .saturating_add(k_dst.len_bytes())
-                .saturating_add(v_dst.len_bytes());
-            k_bufs.push(k_dst);
-            v_bufs.push(v_dst);
-            layer_rows.push(rows);
-        }
-        batch.commit_and_wait()?;
-
-        Ok(KvCacheSnapshot {
-            config: self.config.clone(),
-            k: k_bufs,
-            v: v_bufs,
-            layer_rows,
-            seq_len: self.seq_len,
-            tokens: self.tokens.clone(),
-            memory_bytes,
-        })
-    }
-
-    /// Restores an immutable [`KvCacheSnapshot<B>`] into `self`, replacing all active KV rows,
-    /// sequence length, tracked tokens, and [`DevicePosTable<B>`] state with complete isolation.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ModelKitError::SnapshotMismatch`] if snapshot geometry is incompatible with
-    /// `self`, or propagates backend transfer errors.
-    pub fn restore(&mut self, dev: &B, snap: &KvCacheSnapshot<B>) -> Result<()> {
-        self.validate_snapshot_compat(snap)?;
-        let row_bytes = self.config.row_bytes();
-        let mut staging: Vec<u8> = Vec::new();
-        for l in 0..snap.k.len() {
-            let rows = snap.layer_rows[l];
-            let active_bytes = rows.checked_mul(row_bytes).ok_or_else(|| {
-                ModelKitError::InvalidInput("KV restore byte overflow".to_owned())
-            })?;
-            if active_bytes > 0 {
-                staging.resize(active_bytes, 0);
-                dev.read_device_bytes_at(&snap.k[l], 0, &mut staging)?;
-                dev.write_device_bytes_at(&mut self.k[l], 0, &staging)?;
-                dev.read_device_bytes_at(&snap.v[l], 0, &mut staging)?;
-                dev.write_device_bytes_at(&mut self.v[l], 0, &staging)?;
-            }
-        }
-        self.finish_restore_metadata(dev, snap)
-    }
-
-    /// Restores an immutable [`KvCacheSnapshot<B>`] in a single zero-host-bounce GPU D2D batch
-    /// using [`SharedInferOps::copy`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ModelKitError::SnapshotMismatch`] or [`ModelKitError::InvalidConfig`] on
-    /// mismatch, or propagates GPU dispatch errors.
-    pub fn restore_d2d(
-        &mut self,
-        dev: &B,
-        ops: &SharedInferOps<B>,
-        snap: &KvCacheSnapshot<B>,
-    ) -> Result<()> {
-        self.verify_d2d_ops_dtype(ops)?;
-        self.validate_snapshot_compat(snap)?;
-        let row_bytes = self.config.row_bytes();
-        let row_elems = self.config.row_elements();
-
-        let mut batch = dev.begin_batch()?;
-        for l in 0..snap.k.len() {
-            let rows = snap.layer_rows[l];
-            if rows > 0 {
-                let active_bytes = rows.checked_mul(row_bytes).ok_or_else(|| {
-                    ModelKitError::InvalidInput("KV restore byte overflow".to_owned())
-                })?;
-                let count = u32::try_from(rows.checked_mul(row_elems).ok_or_else(|| {
-                    ModelKitError::InvalidInput("KV restore element count overflow".to_owned())
-                })?)
-                .map_err(|_| {
-                    ModelKitError::InvalidInput("KV restore element count exceeds u32".to_owned())
-                })?;
-                ops.copy(
-                    &mut batch,
-                    snap.k[l].slice(0, active_bytes)?,
-                    self.k[l].slice(0, active_bytes)?,
-                    count,
-                )?;
-                ops.copy(
-                    &mut batch,
-                    snap.v[l].slice(0, active_bytes)?,
-                    self.v[l].slice(0, active_bytes)?,
-                    count,
-                )?;
-            }
-        }
-        batch.commit_and_wait()?;
-        self.finish_restore_metadata(dev, snap)
-    }
-
-    fn verify_d2d_ops_dtype(&self, ops: &SharedInferOps<B>) -> Result<()> {
-        let Some(act) = self.config.dtype.as_activation_dtype() else {
-            return Err(ModelKitError::InvalidConfig(
-                "snapshot_d2d/restore_d2d require 16-bit (Bf16/F16) KV storage".to_owned(),
-            ));
-        };
-        if act != ops.dtype() {
-            return Err(ModelKitError::InvalidConfig(format!(
-                "KV cache dtype {:?} does not match SharedInferOps dtype {:?}",
-                self.config.dtype,
-                ops.dtype()
-            )));
-        }
-        Ok(())
-    }
-
-    fn validate_snapshot_compat(&self, snap: &KvCacheSnapshot<B>) -> Result<()> {
-        if snap.config.layer_layouts != self.config.layer_layouts
-            || snap.config.num_kv_heads != self.config.num_kv_heads
-            || snap.config.head_dim != self.config.head_dim
-            || snap.config.dtype != self.config.dtype
-        {
-            return Err(ModelKitError::SnapshotMismatch(
-                "snapshot geometry (layer_layouts/num_kv_heads/head_dim/dtype) does not match \
-                 target UnifiedKvCache"
-                    .to_owned(),
-            ));
-        }
-        if snap.seq_len > self.config.max_seq_len {
-            return Err(ModelKitError::CacheCapacityExceeded {
-                requested: snap.seq_len,
-                capacity: self.config.max_seq_len,
-            });
-        }
-        for (l, &rows) in snap.layer_rows.iter().enumerate() {
-            if rows > self.layer_capacities[l] {
-                return Err(ModelKitError::SnapshotMismatch(format!(
-                    "snapshot layer {l} rows ({rows}) exceed target capacity ({})",
-                    self.layer_capacities[l]
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    fn finish_restore_metadata(&mut self, dev: &B, snap: &KvCacheSnapshot<B>) -> Result<()> {
-        self.seq_len = snap.seq_len;
-        self.tokens.clear();
-        self.tokens.extend_from_slice(&snap.tokens);
-        let pos_u32 = u32::try_from(snap.seq_len.saturating_sub(1)).unwrap_or(0);
-        let len_u32 = u32::try_from(snap.seq_len).map_err(|_| {
-            ModelKitError::InvalidInput(format!("snapshot seq_len {} exceeds u32", snap.seq_len))
-        })?;
-        self.pos_table.set_solo_pos_and_len(dev, pos_u32, len_u32)?;
         Ok(())
     }
 }

@@ -30,12 +30,14 @@ pub(crate) fn with_bias(weight: LinearWeight, bias: Option<MetalBuffer>) -> Line
         LinearWeight::Int8G32 {
             weight,
             scales,
+            q_biases,
             in_features,
             out_features,
             ..
         } => LinearWeight::Int8G32 {
             weight,
             scales,
+            q_biases,
             bias,
             in_features,
             out_features,
@@ -97,8 +99,9 @@ fn validate_quant_inputs(
     Ok(())
 }
 
-/// Quantizes a row-major BF16 weight matrix `[out_features, in_features]` into group-32 symmetric
-/// INT8 (`LinearWeight::Int8G32`) in parallel across rows via `rayon`.
+/// Quantizes a row-major BF16 weight matrix `[out_features, in_features]` into group-32 affine
+/// 8-bit (`LinearWeight::Int8G32`, `w = float(q) * scale + q_bias`, `q in 0..=255`) in parallel
+/// across rows via `rayon`.
 ///
 /// # Errors
 /// Returns [`MetalError::Shape`] if `in_features` is not a multiple of 32 or slice length
@@ -124,14 +127,16 @@ pub(crate) fn quantize_bf16_to_int8_g32_cached(
 ) -> MetalResult<LinearWeight> {
     validate_quant_inputs(weights, out_features, in_features, bias.as_ref())?;
     let groups_per_row = in_features / QUANT_GROUP_SIZE;
-    let mut q_weights = vec![0i8; weights.len()];
+    let mut q_weights = vec![0u8; weights.len()];
     let mut scales = vec![bf16::ZERO; out_features.saturating_mul(groups_per_row)];
+    let mut q_biases = vec![bf16::ZERO; out_features.saturating_mul(groups_per_row)];
 
     q_weights
         .par_chunks_exact_mut(in_features)
         .zip(scales.par_chunks_exact_mut(groups_per_row))
+        .zip(q_biases.par_chunks_exact_mut(groups_per_row))
         .zip(weights.par_chunks_exact(in_features))
-        .try_for_each(|((q_row, s_row), w_row)| -> MetalResult<()> {
+        .try_for_each(|(((q_row, s_row), b_row), w_row)| -> MetalResult<()> {
             for (g, (src_g, dst_g)) in w_row
                 .as_chunks::<QUANT_GROUP_SIZE>()
                 .0
@@ -150,10 +155,14 @@ pub(crate) fn quantize_bf16_to_int8_g32_cached(
                     }
                     max_abs = max_abs.max(f.abs());
                 }
+                // Encode symmetric signed `i8` (`-127..=127`) bit-exactly into MLX unsigned
+                // affine 8-bit (`u8` in `1..=255`) using `bias = -128.0 * scale` (exact exponent
+                // shift in BF16 with zero mantissa rounding so `q = 128` decodes to exact `0.0`).
                 let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
                 let scale_bf16 = bf16::from_f32(scale);
                 let eff_scale = scale_bf16.to_f32();
-                let inv = if eff_scale > 0.0 {
+                let bias_bf16 = bf16::from_f32(-128.0 * eff_scale);
+                let inv = if max_abs > 0.0 && eff_scale > 0.0 {
                     1.0 / eff_scale
                 } else {
                     0.0
@@ -161,10 +170,14 @@ pub(crate) fn quantize_bf16_to_int8_g32_cached(
                 if let Some(slot) = s_row.get_mut(g) {
                     *slot = scale_bf16;
                 }
+                if let Some(slot) = b_row.get_mut(g) {
+                    *slot = bias_bf16;
+                }
                 for (&v, dst) in src_g.iter().zip(dst_g.iter_mut()) {
-                    #[allow(clippy::cast_possible_truncation)]
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     {
-                        *dst = (v.to_f32() * inv).round().clamp(-127.0, 127.0) as i8;
+                        let q_signed = (v.to_f32() * inv).round().clamp(-127.0, 127.0) as i32;
+                        *dst = (q_signed + 128) as u8;
                     }
                 }
             }
@@ -173,17 +186,26 @@ pub(crate) fn quantize_bf16_to_int8_g32_cached(
 
     let weight_buf = ctx.buffer_from_slice(&q_weights)?;
     let scales_buf = ctx.buffer_from_slice(&scales)?;
+    let biases_buf = ctx.buffer_from_slice(&q_biases)?;
     if let Some(c) = cache
         && !c.is_hit()
         && !cache_key.is_empty()
     {
-        let w_bytes: Vec<u8> = q_weights.iter().map(|&v| v.to_le_bytes()[0]).collect();
         let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
-        c.stage_int8(cache_key, w_bytes, s_bytes, out_features, in_features);
+        let b_bytes: Vec<u8> = q_biases.iter().flat_map(|v| v.to_le_bytes()).collect();
+        c.stage_int8(
+            cache_key,
+            q_weights,
+            s_bytes,
+            b_bytes,
+            out_features,
+            in_features,
+        );
     }
     Ok(LinearWeight::Int8G32 {
         weight: weight_buf,
         scales: scales_buf,
+        q_biases: biases_buf,
         bias,
         in_features,
         out_features,

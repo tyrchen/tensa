@@ -77,12 +77,15 @@ pub enum LinearWeight {
         /// Output features (`N`).
         out_features: usize,
     },
-    /// Group-32 symmetric INT8 weight `[N, K]` + BF16 `scales[N, K/32]`.
+    /// Group-32 affine 8-bit weight `[N, K]` (`u8` in `0..=255`) + BF16 `scales[N, K/32]` +
+    /// `q_biases[N, K/32]` (`w = q * scale + q_bias`, executed via `tensa-ops` `SharedBf16Ops`).
     Int8G32 {
-        /// Signed INT8 weight matrix `[N, K]`.
+        /// Unsigned 8-bit quantized weight matrix `[N, K]`.
         weight: MetalBuffer,
         /// Per-group BF16 scales `[N, K/32]`.
         scales: MetalBuffer,
+        /// Per-group BF16 affine offsets `[N, K/32]`.
+        q_biases: MetalBuffer,
         /// Optional bias `[N]` in BF16.
         bias: Option<MetalBuffer>,
         /// Input features (`K`, multiple of 32).
@@ -139,9 +142,10 @@ impl LinearWeight {
             Self::Int8G32 {
                 weight,
                 scales,
+                q_biases,
                 bias,
                 ..
-            } => weight.byte_len() + scales.byte_len() + bias_bytes(bias),
+            } => weight.byte_len() + scales.byte_len() + q_biases.byte_len() + bias_bytes(bias),
             Self::Int4G32 {
                 packed,
                 scales,
@@ -164,11 +168,13 @@ impl LinearWeight {
             Self::Int8G32 {
                 weight,
                 scales,
+                q_biases,
                 bias,
                 ..
             } => {
                 residency.add_buffer(weight);
                 residency.add_buffer(scales);
+                residency.add_buffer(q_biases);
                 if let Some(b) = bias {
                     residency.add_buffer(b);
                 }

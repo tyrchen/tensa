@@ -77,13 +77,13 @@ mod cuda_bundle_tests {
         let tu = ACEMUSIC_CUDA_BUNDLE.translation_unit();
         assert!(!tu.is_empty());
         for kernel in [
+            "rmsnorm_offset_bf16",
             "add_rmsnorm_offset_bf16",
-            "qmv_int8_g32_bf16",
-            "qmv_int4_g32_bf16",
-            "qmm_int8_g32_bf16",
-            "qmm_int4_g32_bf16",
-            "qmm_int8_g32_tc_bf16",
-            "qmm_int4_g32_tc_bf16",
+            "rmsnorm_gated_bf16",
+            "scale_rows_bf16_by_f32",
+            "loop_ortho_inject_bf16",
+            "loop_ortho_inject_devpos_bf16",
+            "scatter_tap_bf16",
             "gdn_recurrent_scan_f32",
             "gdn_recurrent_scan_fast_f32",
             "gdn_wy_prep_f32",

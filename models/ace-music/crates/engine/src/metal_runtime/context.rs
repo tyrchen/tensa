@@ -8,7 +8,7 @@ pub use tensa_model_kit::runtime::{
     ActiveKernel as ComputePipeline, ActiveResidencySet as MetalResidencySet, PodElement,
 };
 use tensa_model_kit::runtime::{GpuScratchArena, ModelGpuRuntime, ModelGpuRuntimeWithBf16};
-use tensa_ops::SharedBf16Ops;
+use tensa_ops::{SharedBf16Ops, SharedOpsLibrary};
 
 #[cfg(feature = "cuda")]
 use crate::metal_runtime::ACEMUSIC_CUDA_BUNDLE;
@@ -16,30 +16,69 @@ use crate::metal_runtime::ACEMUSIC_CUDA_BUNDLE;
 use crate::metal_runtime::ACEMUSIC_METALLIB;
 use crate::metal_runtime::MetalResult;
 
-/// Shared GPU context paired with ACE-Music's namespace-isolated kernel library and pre-compiled
-/// [`SharedBf16Ops`] kernels.
+/// Pre-compiled shared `tensa-ops` pipelines used by ACE-Music's slice-based embedding and
+/// stage-sliced quantized LM-head dispatchers (`clade:RFC-109`).
 #[derive(Debug)]
-pub struct MetalContext(ModelGpuRuntimeWithBf16);
+pub(crate) struct SharedSlicePipelines {
+    pub(crate) embed_lookup_bf16: ComputePipeline,
+    pub(crate) embed_lookup_q4: ComputePipeline,
+    pub(crate) qmv_affine_4b: ComputePipeline,
+    pub(crate) qmv_affine_4b_smallm: ComputePipeline,
+    pub(crate) qmm_affine_4b: ComputePipeline,
+    pub(crate) qmm_nax_4b: Option<ComputePipeline>,
+}
+
+impl SharedSlicePipelines {
+    fn load(ops_lib: &SharedOpsLibrary) -> MetalResult<Self> {
+        Ok(Self {
+            embed_lookup_bf16: ops_lib.pipeline("embed_lookup_bf16")?,
+            embed_lookup_q4: ops_lib.pipeline("embed_lookup_q4")?,
+            qmv_affine_4b: ops_lib.pipeline("qmv_affine_4b")?,
+            qmv_affine_4b_smallm: ops_lib.pipeline("qmv_affine_4b_smallm")?,
+            qmm_affine_4b: ops_lib.pipeline("qmm_affine_4b")?,
+            qmm_nax_4b: ops_lib.pipeline("qmm_nax_4b").ok(),
+        })
+    }
+}
+
+/// Shared GPU context paired with ACE-Music's namespace-isolated kernel library and pre-compiled
+/// [`SharedBf16Ops`] + shared slice pipelines from `tensa-ops`.
+#[derive(Debug)]
+pub struct MetalContext {
+    inner: ModelGpuRuntimeWithBf16,
+    shared_slices: SharedSlicePipelines,
+}
 
 impl Deref for MetalContext {
     type Target = ModelGpuRuntimeWithBf16;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.inner
     }
 }
 
 impl MetalContext {
+    fn wrap(rt: ModelGpuRuntime) -> MetalResult<Self> {
+        let ops_lib = rt.load_shared_ops_library()?;
+        let shared_slices = SharedSlicePipelines::load(&ops_lib)?;
+        let inner = ModelGpuRuntimeWithBf16::from_runtime(rt)?;
+        Ok(Self {
+            inner,
+            shared_slices,
+        })
+    }
+
     /// Initializes a standalone default GPU context and loads ACE-Music's embedded kernel library.
     ///
     /// # Errors
     /// Returns [`crate::metal_runtime::MetalError`] if GPU initialization or library loading fails.
     pub fn new() -> MetalResult<Self> {
         #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-        let rt = ModelGpuRuntime::open_metal(&ACEMUSIC_METALLIB, "qmm_int4_g32_nax_bf16", None)?;
+        let rt =
+            ModelGpuRuntime::open_metal(&ACEMUSIC_METALLIB, "sdpa_gqa_gated_nax_d128_bf16", None)?;
         #[cfg(feature = "cuda")]
         let rt = ModelGpuRuntime::open_cuda(&ACEMUSIC_CUDA_BUNDLE)?;
-        Ok(Self(ModelGpuRuntimeWithBf16::from_runtime(rt)?))
+        Self::wrap(rt)
     }
 
     /// Initializes a standalone GPU context forcing portable Metal 3.1 on macOS (alias for
@@ -50,8 +89,9 @@ impl MetalContext {
     pub fn new_metal3() -> MetalResult<Self> {
         #[cfg(all(target_os = "macos", not(feature = "cuda")))]
         {
-            let rt = ModelGpuRuntime::open_metal3(&ACEMUSIC_METALLIB, "qmm_int4_g32_nax_bf16")?;
-            Ok(Self(ModelGpuRuntimeWithBf16::from_runtime(rt)?))
+            let rt =
+                ModelGpuRuntime::open_metal3(&ACEMUSIC_METALLIB, "sdpa_gqa_gated_nax_d128_bf16")?;
+            Self::wrap(rt)
         }
         #[cfg(feature = "cuda")]
         {
@@ -68,17 +108,21 @@ impl MetalContext {
         let rt = ModelGpuRuntime::from_shared_metal(
             shared,
             &ACEMUSIC_METALLIB,
-            "qmm_int4_g32_nax_bf16",
+            "sdpa_gqa_gated_nax_d128_bf16",
         )?;
         #[cfg(feature = "cuda")]
         let rt = ModelGpuRuntime::from_shared_cuda(shared, &ACEMUSIC_CUDA_BUNDLE)?;
-        Ok(Self(ModelGpuRuntimeWithBf16::from_runtime(rt)?))
+        Self::wrap(rt)
     }
 
-    /// Shared pre-compiled BF16 compute ops from `tensa-ops`.
+    /// Shared pre-compiled BF16 + affine quantized compute ops from `tensa-ops`.
     #[must_use]
     pub const fn shared_bf16(&self) -> &SharedBf16Ops {
-        self.0.shared_bf16()
+        self.inner.shared_bf16()
+    }
+
+    pub(crate) const fn shared_slices(&self) -> &SharedSlicePipelines {
+        &self.shared_slices
     }
 
     /// Creates a new incremental [`MetalResidencySet`] builder.
@@ -86,7 +130,7 @@ impl MetalContext {
     /// # Errors
     /// Never fails locally; wiring errors surface on commit.
     pub fn new_residency_set(&self, initial_capacity: usize) -> MetalResult<MetalResidencySet> {
-        Ok(self.0.new_residency_set(initial_capacity))
+        Ok(self.inner.new_residency_set(initial_capacity))
     }
 
     /// Commits and attaches `residency` to the shared command queue.

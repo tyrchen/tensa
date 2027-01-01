@@ -4,12 +4,13 @@
 use std::sync::Arc;
 
 pub use tensa_core::ResidencySet;
+use tensa_core::{KernelLibrary, Placement};
 use tensa_model_kit::runtime::BackendRuntime;
 pub use tensa_model_kit::runtime::{
     ActiveBackendResidencySet as MetalResidencySet, ActiveDeviceContext as DeviceContext,
     ActiveKernel as ComputePipeline,
 };
-use tensa_ops::{SharedDenseBf16Ops, SharedQuantOps};
+use tensa_ops::{SharedDenseBf16Ops, SharedOpsLibrary, SharedQuantOps};
 
 use crate::metal_runtime::{
     arena::ScratchArena,
@@ -36,6 +37,18 @@ pub const UNLIMITED_SVG_CUDA_BUNDLE: tensa_core::CudaSourceBundle = tensa_core::
     ],
 };
 
+/// Pre-compiled shared `tensa-ops` SwiGLU MoE pipelines (`moe_swiglu.{metal,cu}`) replacing
+/// Unlimited-SVG's duplicated BF16/Q4 decode MoE kernels (`clade:RFC-175`).
+#[derive(Debug)]
+pub(crate) struct SharedMoeDecodePipelines {
+    pub(crate) gate_up_bf16: ComputePipeline,
+    pub(crate) gate_up_q4: ComputePipeline,
+    pub(crate) down_reduce_bf16: ComputePipeline,
+    pub(crate) down_reduce_q4: ComputePipeline,
+    /// Pre-allocated fixed-address scratch `[<= 102, 1280]` BF16 for zero-allocation residual add.
+    pub(crate) reduce_scratch: MetalBuffer,
+}
+
 /// Top-level native GPU execution context for Unlimited-SVG backed by a shared [`DeviceContext`]
 /// and an isolated shader library.
 #[derive(Debug)]
@@ -43,6 +56,7 @@ pub struct MetalContext {
     runtime: BackendRuntime<DeviceContext>,
     shared_dense: SharedDenseBf16Ops<DeviceContext>,
     shared_quant: SharedQuantOps<DeviceContext>,
+    shared_moe_decode: SharedMoeDecodePipelines,
 }
 
 impl MetalContext {
@@ -72,12 +86,27 @@ impl MetalContext {
         #[cfg(not(feature = "cuda"))]
         let runtime =
             BackendRuntime::from_shared_metallib(shared, &UNLIMITED_SVG_METALLIB, "Unlimited-SVG")?;
-        let (shared_dense, shared_quant) = runtime.load_shared_dense_and_quant_ops()?;
+        let ops_lib = SharedOpsLibrary::load(Arc::clone(runtime.shared()))?;
+        let shared_dense = runtime.load_dense_bf16_ops(ops_lib.library())?;
+        let shared_quant = runtime.load_quant_ops(ops_lib.library())?;
+        let lib = ops_lib.library();
+        let shared_moe_decode = SharedMoeDecodePipelines {
+            gate_up_bf16: lib.kernel("moe_swiglu_gate_up_bf16")?,
+            gate_up_q4: lib.kernel("moe_swiglu_gate_up_q4")?,
+            down_reduce_bf16: lib.kernel("moe_swiglu_down_reduce_bf16")?,
+            down_reduce_q4: lib.kernel("moe_swiglu_down_reduce_q4")?,
+            reduce_scratch: runtime.alloc_buffer(256 * 1024, Placement::Device)?,
+        };
         Ok(Self {
             runtime,
             shared_dense,
             shared_quant,
+            shared_moe_decode,
         })
+    }
+
+    pub(crate) const fn shared_moe_decode(&self) -> &SharedMoeDecodePipelines {
+        &self.shared_moe_decode
     }
 
     /// Pre-compiled shared dense BF16 compute ops from `tensa-ops`.

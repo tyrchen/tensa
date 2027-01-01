@@ -3,7 +3,8 @@
 //! Higher-level crates (`crates/unlimited-svg`) invoke exclusively these typed helpers and keep
 //! `#![forbid(unsafe_code)]`.
 
-use tensa_core::{Backend, DeviceBuffer, DeviceView, KernelEncoder, QuantView};
+use tensa_core::{Backend, CommandList, DeviceBuffer, DeviceView, KernelEncoder, QuantView};
+use tensa_ops::SwiGluMoeParams;
 
 use crate::metal_runtime::{
     buffer::BufferView,
@@ -1126,15 +1127,24 @@ pub fn moe_gate_up_swiglu(
     let sk = s * top_k;
     match (gate_w, up_w) {
         (WeightMatrix::Bf16 { buf: gw, .. }, WeightMatrix::Bf16 { buf: uw, .. }) => {
-            let pipe = ctx.pipeline("moe_gate_up_swiglu_bf16")?;
-            batch.set_kernel(&pipe)?;
+            let sp = SwiGluMoeParams {
+                num_tokens: s as u32,
+                hidden_dim: d as u32,
+                inter_dim: inter_dim as u32,
+                num_experts: e as u32,
+                top_k: top_k as u32,
+                group_size: 0,
+                add_shared: 0,
+                pad0: 0,
+            };
+            batch.set_kernel(&ctx.shared_moe_decode().gate_up_bf16)?;
             batch.set_buffer(0, x)?;
-            batch.set_buffer(1, gw.view())?;
-            batch.set_buffer(2, uw.view())?;
-            batch.set_buffer(3, topk_idx)?;
+            batch.set_buffer(1, topk_idx)?;
+            batch.set_buffer(2, gw.view())?;
+            batch.set_buffer(3, uw.view())?;
             batch.set_buffer(4, inter)?;
-            batch.set_bytes(5, &params)?;
-            batch.dispatch_threads((32, rows_div2, sk), (32, 4, 1))?;
+            batch.set_bytes(5, &sp)?;
+            batch.dispatch_threadgroups((inter_dim.div_ceil(8), top_k, s), (32, 8, 1))?;
             Ok(())
         }
         (
@@ -1142,22 +1152,58 @@ pub fn moe_gate_up_swiglu(
                 q_buf: gq,
                 scales: gs,
                 biases: gb,
-                bits,
+                bits: 4,
                 ..
             },
             WeightMatrix::Affine {
                 q_buf: uq,
                 scales: us,
                 biases: ub,
+                bits: 4,
                 ..
             },
         ) => {
-            let kernel = if *bits == 8 {
-                "moe_gate_up_swiglu_q8"
-            } else {
-                "moe_gate_up_swiglu_q4"
+            let sp = SwiGluMoeParams {
+                num_tokens: s as u32,
+                hidden_dim: d as u32,
+                inter_dim: inter_dim as u32,
+                num_experts: e as u32,
+                top_k: top_k as u32,
+                group_size: QUANT_GROUP_SIZE as u32,
+                add_shared: 0,
+                pad0: 0,
             };
-            let pipe = ctx.pipeline(kernel)?;
+            batch.set_kernel(&ctx.shared_moe_decode().gate_up_q4)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, topk_idx)?;
+            batch.set_buffer(2, gq.view())?;
+            batch.set_buffer(3, gs.view())?;
+            batch.set_buffer(4, gb.view())?;
+            batch.set_buffer(5, uq.view())?;
+            batch.set_buffer(6, us.view())?;
+            batch.set_buffer(7, ub.view())?;
+            batch.set_buffer(8, inter)?;
+            batch.set_bytes(9, &sp)?;
+            batch.dispatch_threadgroups((inter_dim.div_ceil(8), top_k, s), (32, 8, 1))?;
+            Ok(())
+        }
+        (
+            WeightMatrix::Affine {
+                q_buf: gq,
+                scales: gs,
+                biases: gb,
+                bits: 8,
+                ..
+            },
+            WeightMatrix::Affine {
+                q_buf: uq,
+                scales: us,
+                biases: ub,
+                bits: 8,
+                ..
+            },
+        ) => {
+            let pipe = ctx.pipeline("moe_gate_up_swiglu_q8")?;
             batch.set_kernel(&pipe)?;
             batch.set_buffer(0, x)?;
             batch.set_buffer(1, gq.view())?;
@@ -1209,33 +1255,108 @@ pub fn moe_down_combine(
         g: QUANT_GROUP_SIZE as u32,
     };
     let rows_div4 = d.div_ceil(4);
+    let sd = s * d;
+    let out_bytes = sd * 2;
+    let moe_shared = ctx.shared_moe_decode();
     match down_w {
         WeightMatrix::Bf16 { buf: dw, .. } => {
-            let pipe = ctx.pipeline("moe_down_combine_bf16")?;
-            batch.set_kernel(&pipe)?;
+            if out_bytes > moe_shared.reduce_scratch.len_bytes() {
+                return Err(crate::metal_runtime::error::MetalError::InvalidArgs {
+                    kernel: "moe_down_combine",
+                    reason: format!(
+                        "moe_down_combine output {out_bytes}B exceeds {}B pre-allocated scratch",
+                        moe_shared.reduce_scratch.len_bytes()
+                    ),
+                });
+            }
+            let scratch = moe_shared.reduce_scratch.slice(0, out_bytes)?;
+            let sp = SwiGluMoeParams {
+                num_tokens: s as u32,
+                hidden_dim: d as u32,
+                inter_dim: inter_dim as u32,
+                num_experts: e as u32,
+                top_k: top_k as u32,
+                group_size: 0,
+                add_shared: 1,
+                pad0: 0,
+            };
+            batch.set_kernel(&moe_shared.down_reduce_bf16)?;
             batch.set_buffer(0, inter)?;
-            batch.set_buffer(1, dw.view())?;
-            batch.set_buffer(2, topk_idx)?;
-            batch.set_buffer(3, topk_w)?;
+            batch.set_buffer(1, topk_idx)?;
+            batch.set_buffer(2, topk_w)?;
+            batch.set_buffer(3, dw.view())?;
             batch.set_buffer(4, shared_out)?;
-            batch.set_buffer(5, hidden)?;
-            batch.set_bytes(6, &params)?;
-            batch.dispatch_threads((32, rows_div4, s), (32, 4, 1))?;
+            batch.set_buffer(5, DeviceContext::reborrow(scratch))?;
+            batch.set_bytes(6, &sp)?;
+            batch.dispatch_threadgroups((d.div_ceil(8), s, 1), (32, 8, 1))?;
+            batch.barrier()?;
+            ctx.shared_dense().add_scaled_bf16(
+                batch,
+                hidden,
+                scratch,
+                DeviceContext::reborrow(hidden),
+                1.0,
+                sd,
+            )?;
             Ok(())
         }
         WeightMatrix::Affine {
             q_buf: dq,
             scales: ds,
             biases: db,
-            bits,
+            bits: 4,
             ..
         } => {
-            let kernel = if *bits == 8 {
-                "moe_down_combine_q8"
-            } else {
-                "moe_down_combine_q4"
+            if out_bytes > moe_shared.reduce_scratch.len_bytes() {
+                return Err(crate::metal_runtime::error::MetalError::InvalidArgs {
+                    kernel: "moe_down_combine",
+                    reason: format!(
+                        "moe_down_combine output {out_bytes}B exceeds {}B pre-allocated scratch",
+                        moe_shared.reduce_scratch.len_bytes()
+                    ),
+                });
+            }
+            let scratch = moe_shared.reduce_scratch.slice(0, out_bytes)?;
+            let sp = SwiGluMoeParams {
+                num_tokens: s as u32,
+                hidden_dim: d as u32,
+                inter_dim: inter_dim as u32,
+                num_experts: e as u32,
+                top_k: top_k as u32,
+                group_size: QUANT_GROUP_SIZE as u32,
+                add_shared: 1,
+                pad0: 0,
             };
-            let pipe = ctx.pipeline(kernel)?;
+            batch.set_kernel(&moe_shared.down_reduce_q4)?;
+            batch.set_buffer(0, inter)?;
+            batch.set_buffer(1, topk_idx)?;
+            batch.set_buffer(2, topk_w)?;
+            batch.set_buffer(3, dq.view())?;
+            batch.set_buffer(4, ds.view())?;
+            batch.set_buffer(5, db.view())?;
+            batch.set_buffer(6, shared_out)?;
+            batch.set_buffer(7, DeviceContext::reborrow(scratch))?;
+            batch.set_bytes(8, &sp)?;
+            batch.dispatch_threadgroups((d.div_ceil(8), s, 1), (32, 8, 1))?;
+            batch.barrier()?;
+            ctx.shared_dense().add_scaled_bf16(
+                batch,
+                hidden,
+                scratch,
+                DeviceContext::reborrow(hidden),
+                1.0,
+                sd,
+            )?;
+            Ok(())
+        }
+        WeightMatrix::Affine {
+            q_buf: dq,
+            scales: ds,
+            biases: db,
+            bits: 8,
+            ..
+        } => {
+            let pipe = ctx.pipeline("moe_down_combine_q8")?;
             batch.set_kernel(&pipe)?;
             batch.set_buffer(0, inter)?;
             batch.set_buffer(1, dq.view())?;
@@ -1248,6 +1369,12 @@ pub fn moe_down_combine(
             batch.set_bytes(8, &params)?;
             batch.dispatch_threads((32, rows_div4, s), (32, 4, 1))?;
             Ok(())
+        }
+        WeightMatrix::Affine { bits, .. } => {
+            Err(crate::metal_runtime::error::MetalError::InvalidArgs {
+                kernel: "moe_down_combine",
+                reason: format!("unsupported affine bit-width {bits}"),
+            })
         }
     }
 }
