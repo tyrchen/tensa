@@ -506,3 +506,348 @@ pub fn swoosh_l_inplace(x: &mut [f32]) {
         }
     }
 }
+
+/// Applies `hard_swish(x) = x * clamp(x + 3, 0, 6) / 6` in place (4-wide SIMD128 on `wasm32`).
+#[inline]
+pub fn hard_swish_inplace(x: &mut [f32]) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let (chunks, rem) = x.as_chunks_mut::<4>();
+        let zero = f32x4_splat(0.0);
+        let three = f32x4_splat(3.0);
+        let six = f32x4_splat(6.0);
+        let inv6 = f32x4_splat(1.0 / 6.0);
+        for c in chunks {
+            let vx = f32x4(c[0], c[1], c[2], c[3]);
+            let hs = f32x4_mul(
+                f32x4_mul(vx, f32x4_min(f32x4_max(f32x4_add(vx, three), zero), six)),
+                inv6,
+            );
+            store_v4(c, hs);
+        }
+        for v in rem {
+            *v = *v * (*v + 3.0).clamp(0.0, 6.0) * (1.0 / 6.0);
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        for v in x.iter_mut() {
+            *v = *v * (*v + 3.0).clamp(0.0, 6.0) * (1.0 / 6.0);
+        }
+    }
+}
+
+/// Applies `hard_sigmoid(x) = clamp(x + 3, 0, 6) / 6` in place (4-wide SIMD128 on `wasm32`).
+#[inline]
+pub fn hard_sigmoid_inplace(x: &mut [f32]) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let (chunks, rem) = x.as_chunks_mut::<4>();
+        let zero = f32x4_splat(0.0);
+        let three = f32x4_splat(3.0);
+        let six = f32x4_splat(6.0);
+        let inv6 = f32x4_splat(1.0 / 6.0);
+        for c in chunks {
+            let vx = f32x4(c[0], c[1], c[2], c[3]);
+            let hs = f32x4_mul(f32x4_min(f32x4_max(f32x4_add(vx, three), zero), six), inv6);
+            store_v4(c, hs);
+        }
+        for v in rem {
+            *v = (*v + 3.0).clamp(0.0, 6.0) * (1.0 / 6.0);
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        for v in x.iter_mut() {
+            *v = (*v + 3.0).clamp(0.0, 6.0) * (1.0 / 6.0);
+        }
+    }
+}
+
+/// Applies OpenAI CLIP `quick_gelu(x) = x * sigmoid(1.702 * x)` in place (4-wide SIMD128).
+#[inline]
+pub fn quick_gelu_inplace(x: &mut [f32]) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let (chunks, rem) = x.as_chunks_mut::<4>();
+        let one = f32x4_splat(1.0);
+        let k = f32x4_splat(-1.702);
+        for c in chunks {
+            let vx = f32x4(c[0], c[1], c[2], c[3]);
+            let denom = f32x4_add(one, exp_fast_x4(f32x4_mul(k, vx)));
+            store_v4(c, f32x4_div(vx, denom));
+        }
+        for v in rem {
+            *v *= sigmoid(1.702 * *v);
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        for v in x.iter_mut() {
+            *v *= sigmoid(1.702 * *v);
+        }
+    }
+}
+
+/// Applies `ReLU^2(x) = max(x, 0)^2` in place (used by RTMPose GAU / Primer).
+#[inline]
+pub fn squared_relu_inplace(x: &mut [f32]) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let (chunks, rem) = x.as_chunks_mut::<4>();
+        let zero = f32x4_splat(0.0);
+        for c in chunks {
+            let r = f32x4_max(f32x4(c[0], c[1], c[2], c[3]), zero);
+            store_v4(c, f32x4_mul(r, r));
+        }
+        for v in rem {
+            let r = v.max(0.0);
+            *v = r * r;
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        for v in x.iter_mut() {
+            let r = v.max(0.0);
+            *v = r * r;
+        }
+    }
+}
+
+/// Applies per-channel PReLU in place over a CHW/CL tensor `[channels, spatial]`:
+/// `x[c, s] = x[c, s] >= 0 ? x[c, s] : slopes[c] * x[c, s]` (4-wide SIMD128, Real-ESRGAN / SPAN).
+#[inline]
+pub fn prelu_per_channel_2d_inplace(
+    x: &mut [f32],
+    slopes: &[f32],
+    channels: usize,
+    spatial: usize,
+) {
+    for (c, &slope) in slopes.iter().enumerate().take(channels) {
+        prelu_inplace(&mut x[c * spatial..(c + 1) * spatial], slope);
+    }
+}
+
+/// Applies periodic `Snake1d` activation in place over `[channels, len]`:
+/// `x[c, t] += (1 / alpha[c]) * sin(alpha[c] * x[c, t])^2` (SNAC / DAC / BigVGAN).
+#[inline]
+pub fn snake_1d_inplace(x: &mut [f32], alpha: &[f32], channels: usize, len: usize) {
+    for (c, &a) in alpha.iter().enumerate().take(channels) {
+        let inv_a = if a.abs() > 1e-12 { 1.0 / a } else { 0.0 };
+        let ch = &mut x[c * len..(c + 1) * len];
+        for v in ch.iter_mut() {
+            let (s, _) = crate::math::sin_cos_fast(a * *v);
+            *v = (s * s).mul_add(inv_a, *v);
+        }
+    }
+}
+
+/// Fused GeGLU activation: `out[i] = gelu_exact(gate[i]) * up[i]` (4-wide SIMD128, ModernBERT /
+/// Ettin / Gemma / T5-Gated).
+#[inline]
+pub fn geglu_f32(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    let n = gate.len().min(up.len()).min(out.len());
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let (gc, gr) = gate[..n].as_chunks::<4>();
+        let (uc, ur) = up[..n].as_chunks::<4>();
+        let (oc, or) = out[..n].as_chunks_mut::<4>();
+        for ((g, u), o) in gc.iter().zip(uc.iter()).zip(oc.iter_mut()) {
+            let vg = gelu_exact_x4(f32x4(g[0], g[1], g[2], g[3]));
+            let vu = f32x4(u[0], u[1], u[2], u[3]);
+            store_v4(o, f32x4_mul(vg, vu));
+        }
+        for ((&g, &u), o) in gr.iter().zip(ur.iter()).zip(or.iter_mut()) {
+            *o = gelu_exact(g) * u;
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        for ((&g, &u), o) in gate[..n]
+            .iter()
+            .zip(up[..n].iter())
+            .zip(out[..n].iter_mut())
+        {
+            *o = gelu_exact(g) * u;
+        }
+    }
+}
+
+/// Fused SwiGLU activation: `out[i] = silu(gate[i]) * up[i]` (4-wide SIMD128, Llama / Qwen /
+/// Mistral).
+#[inline]
+pub fn swiglu_f32(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    let n = gate.len().min(up.len()).min(out.len());
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let (gc, gr) = gate[..n].as_chunks::<4>();
+        let (uc, ur) = up[..n].as_chunks::<4>();
+        let (oc, or) = out[..n].as_chunks_mut::<4>();
+        for ((g, u), o) in gc.iter().zip(uc.iter()).zip(oc.iter_mut()) {
+            let vg = silu_x4(f32x4(g[0], g[1], g[2], g[3]));
+            let vu = f32x4(u[0], u[1], u[2], u[3]);
+            store_v4(o, f32x4_mul(vg, vu));
+        }
+        for ((&g, &u), o) in gr.iter().zip(ur.iter()).zip(or.iter_mut()) {
+            *o = silu(g) * u;
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        for ((&g, &u), o) in gate[..n]
+            .iter()
+            .zip(up[..n].iter())
+            .zip(out[..n].iter_mut())
+        {
+            *o = silu(g) * u;
+        }
+    }
+}
+
+/// Temporal statistics pooling over `[channels, len]` -> `[2 * channels]` (`[mean_0..C,
+/// std_0..C]`), used by speaker embedding models (`CAM++`, `WeSpeaker`, `ECAPA-TDNN`).
+#[inline]
+pub fn stats_pool_1d_f32(x: &[f32], channels: usize, len: usize, eps: f32, out: &mut [f32]) {
+    if channels == 0 || len == 0 || out.len() < 2 * channels {
+        return;
+    }
+    let inv_t = 1.0 / (len as f32);
+    let inv_t_var = if len > 1 {
+        1.0 / ((len - 1) as f32)
+    } else {
+        1.0
+    };
+    for c in 0..channels {
+        let ch = &x[c * len..(c + 1) * len];
+        let mut sum = 0.0f32;
+        for &v in ch {
+            sum += v;
+        }
+        let mean = sum * inv_t;
+        let mut var_sum = 0.0f32;
+        for &v in ch {
+            let d = v - mean;
+            var_sum += d * d;
+        }
+        out[c] = mean;
+        out[channels + c] = (var_sum * inv_t_var + eps).sqrt();
+    }
+}
+
+/// Greedy CTC decoding over `[t_len, vocab_size]` logits: collapses consecutive duplicate tokens
+/// and removes `blank_id`, returning `(decoded_token_ids, average_peak_probability)`.
+#[must_use]
+pub fn ctc_greedy_decode_f32(
+    logits: &[f32],
+    t_len: usize,
+    vocab_size: usize,
+    blank_id: usize,
+) -> (Vec<u32>, f32) {
+    if t_len == 0 || vocab_size == 0 {
+        return (Vec::new(), 0.0);
+    }
+    let mut ids = Vec::new();
+    let mut prev = usize::MAX;
+    let mut prob_sum = 0.0f32;
+    let mut prob_cnt = 0usize;
+    for t in 0..t_len {
+        let row = &logits[t * vocab_size..(t + 1) * vocab_size];
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in row.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        if best_i != blank_id && best_i != prev {
+            let mut denom = 0.0f32;
+            for &v in row {
+                denom += exp_fast(v - best_v);
+            }
+            prob_sum += 1.0 / denom.max(1.0);
+            prob_cnt += 1;
+            ids.push(best_i as u32);
+        }
+        prev = best_i;
+    }
+    let avg_conf = if prob_cnt > 0 {
+        prob_sum / (prob_cnt as f32)
+    } else {
+        0.0
+    };
+    (ids, avg_conf)
+}
+
+/// Deterministic Top-K + Top-P (nucleus) token sampling from `logits` given a caller-supplied
+/// uniform random scalar `u01 ∈ [0.0, 1.0)` (zero RNG dependency, reproducible on WASM & host).
+///
+/// When `temperature <= 0.0` or `top_k == 1`, returns the exact greedy `argmax`.
+#[must_use]
+pub fn sample_top_k_top_p(
+    logits: &[f32],
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    u01: f32,
+) -> usize {
+    if logits.is_empty() {
+        return 0;
+    }
+    if temperature <= 1e-6 || top_k == 1 {
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        return best_i;
+    }
+
+    let inv_t = 1.0 / temperature;
+    let k = if top_k == 0 {
+        logits.len()
+    } else {
+        top_k.min(logits.len())
+    };
+    let mut pairs: Vec<(usize, f32)> = logits.iter().enumerate().map(|(i, &v)| (i, v)).collect();
+    if k < pairs.len() {
+        pairs.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+        pairs.truncate(k);
+    }
+    pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+
+    let max_l = pairs[0].1;
+    let mut probs: Vec<f32> = pairs
+        .iter()
+        .map(|&(_, v)| exp_fast((v - max_l) * inv_t))
+        .collect();
+    let sum: f32 = probs.iter().sum();
+    let inv_sum = 1.0 / sum.max(1e-30);
+    for p in &mut probs {
+        *p *= inv_sum;
+    }
+
+    let p_thresh = top_p.clamp(1e-6, 1.0);
+    let mut cum = 0.0f32;
+    let mut cut = probs.len();
+    for (i, &p) in probs.iter().enumerate() {
+        cum += p;
+        if cum >= p_thresh {
+            cut = i + 1;
+            break;
+        }
+    }
+    let renorm: f32 = probs[..cut].iter().sum();
+    let target = u01.clamp(0.0, 0.999_999) * renorm;
+    let mut acc = 0.0f32;
+    for i in 0..cut {
+        acc += probs[i];
+        if acc >= target {
+            return pairs[i].0;
+        }
+    }
+    pairs[cut - 1].0
+}

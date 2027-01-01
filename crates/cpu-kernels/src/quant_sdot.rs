@@ -519,3 +519,160 @@ pub(crate) fn linear_q8_per_channel_batch_sdot(
         }
     }
 }
+
+/// Relaxed-SIMD `SDOT`/`VNNI` 4-row unrolled single-vector Q4 MatVec (`t_len = 1`) for
+/// autoregressive LLM KV-cache token generation (`TinyStories` / `Qwen` / `Llama`).
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    target_feature = "relaxed-simd"
+))]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn linear_q4_group_vec_sdot(
+    x: &[f32],
+    in_dim: usize,
+    w_packed: &[u8],
+    scales: &[f32],
+    group_size: usize,
+    out_dim: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    let groups_per_row = in_dim / group_size;
+    let bytes_per_row = in_dim / 2;
+    let chunks_per_group = group_size / 16;
+
+    let mut xq = QuantizedActivationsI8::default();
+    quantize_activations_group_i8(x, in_dim, 1, in_dim, group_size, &mut xq);
+    let (x_chunks, _) = xq.data.as_chunks::<16>();
+    let x_scales = &xq.scales;
+    let x_sums8 = &xq.sums8;
+
+    let zero_v = i32x4_splat(0);
+    let mut r = 0usize;
+    while r + 4 <= out_dim {
+        let (w0, _) = w_packed[r * bytes_per_row..(r + 1) * bytes_per_row].as_chunks::<8>();
+        let (w1, _) = w_packed[(r + 1) * bytes_per_row..(r + 2) * bytes_per_row].as_chunks::<8>();
+        let (w2, _) = w_packed[(r + 2) * bytes_per_row..(r + 3) * bytes_per_row].as_chunks::<8>();
+        let (w3, _) = w_packed[(r + 3) * bytes_per_row..(r + 4) * bytes_per_row].as_chunks::<8>();
+        let s0 = &scales[r * groups_per_row..(r + 1) * groups_per_row];
+        let s1 = &scales[(r + 1) * groups_per_row..(r + 2) * groups_per_row];
+        let s2 = &scales[(r + 2) * groups_per_row..(r + 3) * groups_per_row];
+        let s3 = &scales[(r + 3) * groups_per_row..(r + 4) * groups_per_row];
+        let mut f0 = bias.map_or(0.0, |bs| bs[r]);
+        let mut f1 = bias.map_or(0.0, |bs| bs[r + 1]);
+        let mut f2 = bias.map_or(0.0, |bs| bs[r + 2]);
+        let mut f3 = bias.map_or(0.0, |bs| bs[r + 3]);
+
+        for g in 0..groups_per_row {
+            let c0 = g * chunks_per_group;
+            let (mut a0, mut a1, mut a2, mut a3) = (zero_v, zero_v, zero_v, zero_v);
+            for dc in 0..chunks_per_group {
+                let ci = c0 + dc;
+                let vx = load_i8x16(&x_chunks[ci]);
+                a0 = i32x4_relaxed_dot_i8x16_i7x16_add(vx, unpack_q4_u4x16(&w0[ci]), a0);
+                a1 = i32x4_relaxed_dot_i8x16_i7x16_add(vx, unpack_q4_u4x16(&w1[ci]), a1);
+                a2 = i32x4_relaxed_dot_i8x16_i7x16_add(vx, unpack_q4_u4x16(&w2[ci]), a2);
+                a3 = i32x4_relaxed_dot_i8x16_i7x16_add(vx, unpack_q4_u4x16(&w3[ci]), a3);
+            }
+            let xsc = x_scales[g];
+            let xs8 = x_sums8[g];
+            f0 = ((hsum_i32x4(a0) - xs8) as f32).mul_add(xsc * s0[g], f0);
+            f1 = ((hsum_i32x4(a1) - xs8) as f32).mul_add(xsc * s1[g], f1);
+            f2 = ((hsum_i32x4(a2) - xs8) as f32).mul_add(xsc * s2[g], f2);
+            f3 = ((hsum_i32x4(a3) - xs8) as f32).mul_add(xsc * s3[g], f3);
+        }
+        out[r] = f0;
+        out[r + 1] = f1;
+        out[r + 2] = f2;
+        out[r + 3] = f3;
+        r += 4;
+    }
+
+    while r < out_dim {
+        let (w0, _) = w_packed[r * bytes_per_row..(r + 1) * bytes_per_row].as_chunks::<8>();
+        let s0 = &scales[r * groups_per_row..(r + 1) * groups_per_row];
+        let mut f0 = bias.map_or(0.0, |bs| bs[r]);
+        for g in 0..groups_per_row {
+            let c0 = g * chunks_per_group;
+            let mut a0 = zero_v;
+            for dc in 0..chunks_per_group {
+                let ci = c0 + dc;
+                a0 = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    load_i8x16(&x_chunks[ci]),
+                    unpack_q4_u4x16(&w0[ci]),
+                    a0,
+                );
+            }
+            f0 = ((hsum_i32x4(a0) - x_sums8[g]) as f32).mul_add(x_scales[g] * s0[g], f0);
+        }
+        out[r] = f0;
+        r += 1;
+    }
+}
+
+/// Baseline WASM32 SIMD128 16-nibble vectorized single-vector Q4 MatVec (`t_len = 1`).
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(target_feature = "relaxed-simd")
+))]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn linear_q4_group_vec_simd128(
+    x: &[f32],
+    in_dim: usize,
+    w_packed: &[u8],
+    scales: &[f32],
+    group_size: usize,
+    out_dim: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    use core::arch::wasm32::{f32x4, f32x4_add, f32x4_extract_lane};
+
+    let groups_per_row = in_dim / group_size;
+    let bytes_per_row = in_dim / 2;
+    let chunks_per_group = group_size / 16;
+    let eight = i8x16_splat(8);
+    let zero = f32x4_splat(0.0);
+    let (x4, _) = x[..in_dim].as_chunks::<4>();
+
+    for r in 0..out_dim {
+        let (w_c, _) = w_packed[r * bytes_per_row..(r + 1) * bytes_per_row].as_chunks::<8>();
+        let s_row = &scales[r * groups_per_row..(r + 1) * groups_per_row];
+        let mut total = bias.map_or(0.0, |bs| bs[r]);
+        for (g, &sc) in s_row.iter().enumerate() {
+            let c0 = g * chunks_per_group;
+            let mut acc0 = zero;
+            let mut acc1 = zero;
+            for dc in 0..chunks_per_group {
+                let ci = c0 + dc;
+                let q = i8x16_sub(unpack_q4_u4x16(&w_c[ci]), eight);
+                let lo16 = i16x8_extend_low_i8x16(q);
+                let hi16 = i16x8_extend_high_i8x16(q);
+                let f0 = f32x4_convert_i32x4(i32x4_extend_low_i16x8(lo16));
+                let f1 = f32x4_convert_i32x4(i32x4_extend_high_i16x8(lo16));
+                let f2 = f32x4_convert_i32x4(i32x4_extend_low_i16x8(hi16));
+                let f3 = f32x4_convert_i32x4(i32x4_extend_high_i16x8(hi16));
+                let xb = ci * 4;
+                let xv0 = f32x4(x4[xb][0], x4[xb][1], x4[xb][2], x4[xb][3]);
+                let xv1 = f32x4(x4[xb + 1][0], x4[xb + 1][1], x4[xb + 1][2], x4[xb + 1][3]);
+                let xv2 = f32x4(x4[xb + 2][0], x4[xb + 2][1], x4[xb + 2][2], x4[xb + 2][3]);
+                let xv3 = f32x4(x4[xb + 3][0], x4[xb + 3][1], x4[xb + 3][2], x4[xb + 3][3]);
+                acc0 = f32x4_add(acc0, f32x4_mul(xv0, f0));
+                acc1 = f32x4_add(acc1, f32x4_mul(xv1, f1));
+                acc0 = f32x4_add(acc0, f32x4_mul(xv2, f2));
+                acc1 = f32x4_add(acc1, f32x4_mul(xv3, f3));
+            }
+            let sum_v = f32x4_add(acc0, acc1);
+            let g_sum = f32x4_extract_lane::<0>(sum_v)
+                + f32x4_extract_lane::<1>(sum_v)
+                + f32x4_extract_lane::<2>(sum_v)
+                + f32x4_extract_lane::<3>(sum_v);
+            total = g_sum.mul_add(sc, total);
+        }
+        out[r] = total;
+    }
+}

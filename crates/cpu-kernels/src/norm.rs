@@ -154,6 +154,43 @@ pub fn batch_norm_infer_inplace(
     }
 }
 
+/// In-place 2D CHW per-pixel channel LayerNorm (`[channels, spatial]`, normalizing across
+/// `channels` at each spatial position `s`) matching SAM / MobileSAM / ConvNeXt `LayerNorm2d`.
+#[inline]
+pub fn layer_norm_2d_chw_inplace(
+    x: &mut [f32],
+    channels: usize,
+    spatial: usize,
+    weight: Option<&[f32]>,
+    bias: Option<&[f32]>,
+    eps: f32,
+) {
+    if channels == 0 || spatial == 0 {
+        return;
+    }
+    let inv_c = 1.0 / (channels as f32);
+    for s in 0..spatial {
+        let mut sum = 0.0f32;
+        for c in 0..channels {
+            sum += x[c * spatial + s];
+        }
+        let mean = sum * inv_c;
+        let mut var_sum = 0.0f32;
+        for c in 0..channels {
+            let d = x[c * spatial + s] - mean;
+            var_sum += d * d;
+        }
+        let inv_std = 1.0 / (var_sum * inv_c + eps).sqrt();
+        for c in 0..channels {
+            let idx = c * spatial + s;
+            let norm = (x[idx] - mean) * inv_std;
+            let w = weight.map_or(1.0, |ws| ws[c]);
+            let b = bias.map_or(0.0, |bs| bs[c]);
+            x[idx] = norm.mul_add(w, b);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +224,12 @@ mod tests {
         assert!((bn[1] - 1.0).abs() < 1e-5);
         assert!((bn[2] + 0.5).abs() < 1e-5);
         assert!((bn[3] - 0.5).abs() < 1e-5);
+
+        let mut ln2d = [1.0f32, 10.0, 3.0, 20.0]; // [C=2, S=2]
+        layer_norm_2d_chw_inplace(&mut ln2d, 2, 2, None, None, 1e-6);
+        assert!((ln2d[0] + 1.0).abs() < 1e-4);
+        assert!((ln2d[2] - 1.0).abs() < 1e-4);
+        assert!((ln2d[1] + 1.0).abs() < 1e-4);
+        assert!((ln2d[3] - 1.0).abs() < 1e-4);
     }
 }

@@ -7,7 +7,8 @@
 //! - Spatial-tiled im2col lowering into [`linear_batch`] for both `conv1d_f32` and `conv2d_f32`
 
 pub use crate::conv_transpose::{
-    ConvTranspose1dParams, ConvTranspose2dParams, conv_transpose_1d_f32, conv_transpose_2d_f32,
+    ConvTranspose1dParams, ConvTranspose2dParams, conv_transpose_1d_f32,
+    conv_transpose_1d_f32_with_scratch, conv_transpose_2d_f32,
 };
 use crate::{
     conv_winograd::conv2d_winograd_3x3_s1_p1,
@@ -129,6 +130,7 @@ pub fn conv1d_f32_fused_with_scratch(
             EpilogueAct::None => {}
             EpilogueAct::Relu => crate::simd::relu_inplace(out),
             EpilogueAct::Relu6 => crate::simd::relu6_inplace(out),
+            EpilogueAct::HardSwish => crate::simd::hard_swish_inplace(out),
             EpilogueAct::Silu => crate::simd::silu_inplace(out),
             EpilogueAct::GeluExact => crate::simd::gelu_exact_inplace(out),
         }
@@ -556,6 +558,7 @@ pub fn conv2d_f32_fused(
             EpilogueAct::None => {}
             EpilogueAct::Relu => crate::simd::relu_inplace(out),
             EpilogueAct::Relu6 => crate::simd::relu6_inplace(out),
+            EpilogueAct::HardSwish => crate::simd::hard_swish_inplace(out),
             EpilogueAct::Silu => crate::simd::silu_inplace(out),
             EpilogueAct::GeluExact => crate::simd::gelu_exact_inplace(out),
         }

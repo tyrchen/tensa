@@ -502,6 +502,174 @@ pub fn nms_boxes(boxes: &[Box2d], iou_threshold: f32, class_wise: bool) -> Vec<B
     kept
 }
 
+/// Squeeze-and-Excitation per-channel spatial scaling in place over `[channels, spatial]`:
+/// `x[c, s] *= scales[c]` (4-wide SIMD128 on `wasm32`).
+#[inline]
+pub fn se_channel_scale_2d_f32(x: &mut [f32], scales: &[f32], channels: usize, spatial: usize) {
+    for (c, &sc) in scales.iter().enumerate().take(channels) {
+        crate::simd::scale_slice_f32(&mut x[c * spatial..(c + 1) * spatial], sc);
+    }
+}
+
+/// PyTorch `nn.PixelShuffle(upscale)` (`DepthToSpace`): rearranges `[out_c * r^2, in_h, in_w]`
+/// into `[out_c, in_h * r, in_w * r]` (used by Real-ESRGAN, SPAN, Swin2SR, EDSR).
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub fn pixel_shuffle_2d_f32(
+    src: &[f32],
+    out_channels: usize,
+    in_h: usize,
+    in_w: usize,
+    upscale: usize,
+    dst: &mut [f32],
+) {
+    if out_channels == 0 || in_h == 0 || in_w == 0 || upscale == 0 {
+        return;
+    }
+    let r = upscale;
+    let r2 = r * r;
+    let out_h = in_h * r;
+    let out_w = in_w * r;
+    let in_hw = in_h * in_w;
+    let out_hw = out_h * out_w;
+
+    for oc in 0..out_channels {
+        let dst_c = &mut dst[oc * out_hw..(oc + 1) * out_hw];
+        for ry in 0..r {
+            for rx in 0..r {
+                let ic = oc * r2 + ry * r + rx;
+                let src_c = &src[ic * in_hw..(ic + 1) * in_hw];
+                for iy in 0..in_h {
+                    let s_row = &src_c[iy * in_w..(iy + 1) * in_w];
+                    let d_row = &mut dst_c[(iy * r + ry) * out_w..(iy * r + ry + 1) * out_w];
+                    for (ix, &v) in s_row.iter().enumerate() {
+                        d_row[ix * r + rx] = v;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Partitions a channels-last feature map `[h, w, dim]` into non-overlapping square windows
+/// `[num_windows, win * win, dim]` with zero-padding when `h` or `w` is not divisible by `win`
+/// (Swin / TinyViT / MobileSAM / SAM2).
+///
+/// Returns `(padded_h, padded_w, num_windows)`.
+pub fn window_partition_2d_f32(
+    src: &[f32],
+    h: usize,
+    w: usize,
+    dim: usize,
+    win: usize,
+    dst: &mut Vec<f32>,
+) -> (usize, usize, usize) {
+    if h == 0 || w == 0 || dim == 0 || win == 0 {
+        dst.clear();
+        return (0, 0, 0);
+    }
+    let nwh = h.div_ceil(win);
+    let nww = w.div_ceil(win);
+    let pad_h = nwh * win;
+    let pad_w = nww * win;
+    let num_win = nwh * nww;
+    let win_area = win * win;
+    dst.resize(num_win * win_area * dim, 0.0);
+    dst.fill(0.0);
+
+    for wh in 0..nwh {
+        for ww in 0..nww {
+            let w_idx = wh * nww + ww;
+            let w_base = w_idx * win_area * dim;
+            for wy in 0..win {
+                let sy = wh * win + wy;
+                if sy >= h {
+                    break;
+                }
+                for wx in 0..win {
+                    let sx = ww * win + wx;
+                    if sx >= w {
+                        break;
+                    }
+                    let s_off = (sy * w + sx) * dim;
+                    let d_off = w_base + (wy * win + wx) * dim;
+                    dst[d_off..d_off + dim].copy_from_slice(&src[s_off..s_off + dim]);
+                }
+            }
+        }
+    }
+    (pad_h, pad_w, num_win)
+}
+
+/// Inverse of [`window_partition_2d_f32`]: merges windows `[num_windows, win * win, dim]` back
+/// into `[h, w, dim]`, cropping any right/bottom padding.
+#[allow(clippy::too_many_arguments)]
+pub fn window_unpartition_2d_f32(
+    windows: &[f32],
+    pad_h: usize,
+    pad_w: usize,
+    h: usize,
+    w: usize,
+    dim: usize,
+    win: usize,
+    dst: &mut [f32],
+) {
+    if h == 0 || w == 0 || dim == 0 || win == 0 {
+        return;
+    }
+    let nwh = pad_h / win;
+    let nww = pad_w / win;
+    let win_area = win * win;
+
+    for wh in 0..nwh {
+        for ww in 0..nww {
+            let w_idx = wh * nww + ww;
+            let w_base = w_idx * win_area * dim;
+            for wy in 0..win {
+                let dy = wh * win + wy;
+                if dy >= h {
+                    break;
+                }
+                for wx in 0..win {
+                    let dx = ww * win + wx;
+                    if dx >= w {
+                        break;
+                    }
+                    let s_off = w_base + (wy * win + wx) * dim;
+                    let d_off = (dy * w + dx) * dim;
+                    dst[d_off..d_off + dim].copy_from_slice(&windows[s_off..s_off + dim]);
+                }
+            }
+        }
+    }
+}
+
+/// SimCC 1D coordinate decoding (`RTMPose` / `MMPose`): returns `(argmax_index, max_score)` for
+/// each of `num_keypoints` 1D logit rows in `logits[num_keypoints, bins]`.
+pub fn simcc_argmax_1d_f32(
+    logits: &[f32],
+    num_keypoints: usize,
+    bins: usize,
+    out_indices: &mut [usize],
+    out_scores: &mut [f32],
+) {
+    if bins == 0 {
+        return;
+    }
+    for k in 0..num_keypoints {
+        let row = &logits[k * bins..(k + 1) * bins];
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in row.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        out_indices[k] = best_i;
+        out_scores[k] = best_v;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,5 +759,29 @@ mod tests {
         assert_eq!(kept_cw.len(), 2);
         let kept_agn = nms_boxes(&boxes, 0.5, false);
         assert_eq!(kept_agn.len(), 1);
+
+        // PixelShuffle 2x: [4, 1, 1] -> [1, 2, 2]
+        let mut ps = [0.0f32; 4];
+        pixel_shuffle_2d_f32(&[1.0, 2.0, 3.0, 4.0], 1, 1, 1, 2, &mut ps);
+        assert_eq!(ps, [1.0, 2.0, 3.0, 4.0]);
+
+        // Window partition / unpartition roundtrip with non-divisible (3x5, win=2, dim=2)
+        let feat: Vec<f32> = (0..3 * 5 * 2).map(|i| i as f32).collect();
+        let mut wins = Vec::new();
+        let (ph, pw, nw) = window_partition_2d_f32(&feat, 3, 5, 2, 2, &mut wins);
+        assert_eq!((ph, pw, nw), (4, 6, 6));
+        let mut recon = vec![0.0f32; feat.len()];
+        window_unpartition_2d_f32(&wins, ph, pw, 3, 5, 2, 2, &mut recon);
+        assert_eq!(recon, feat);
+
+        // SE channel scale & SimCC argmax
+        let mut x = [1.0f32, 2.0, 3.0, 4.0];
+        se_channel_scale_2d_f32(&mut x, &[2.0, 0.5], 2, 2);
+        assert_eq!(x, [2.0, 4.0, 1.5, 2.0]);
+        let mut idx = [0usize; 2];
+        let mut sc = [0.0f32; 2];
+        simcc_argmax_1d_f32(&[0.1, 0.9, 0.2, -1.0, 0.0, 5.0], 2, 3, &mut idx, &mut sc);
+        assert_eq!(idx, [1, 2]);
+        assert!((sc[1] - 5.0).abs() < 1e-6);
     }
 }

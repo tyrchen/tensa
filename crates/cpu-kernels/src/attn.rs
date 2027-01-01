@@ -363,6 +363,198 @@ fn sdpa_mha_tiled_gemm_f32(
     }
 }
 
+/// Multi-Head / GQA Scaled Dot-Product Attention with an optional sliding attention window.
+///
+/// - `window_size == 0`: delegates directly to [`sdpa_mha_strided_f32`] (full attention).
+/// - `window_size > 0 && causal`: query at `pos = query_pos_offset + i` attends only to keys in
+///   `[pos.saturating_sub(window_size - 1) ..= pos]` (GPT-Neo / TinyStories / Mistral / Gemma).
+/// - `window_size > 0 && !causal`: query at `pos` attends to symmetric local keys in
+///   `[pos.saturating_sub(half) ..= (pos + half).min(kv_len - 1)]` where `half = window_size / 2`
+///   (ModernBERT / Ettin local attention).
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_mha_windowed_f32(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    attn_bias: Option<&[f32]>,
+    p: MhaSdpaParams,
+    window_size: usize,
+    out: &mut [f32],
+    scores_scratch: &mut Vec<f32>,
+) {
+    if window_size == 0 {
+        sdpa_mha_strided_f32(q, k, v, attn_bias, p, out, scores_scratch);
+        return;
+    }
+    if p.q_len == 0
+        || p.kv_len == 0
+        || p.num_heads == 0
+        || p.num_kv_heads == 0
+        || p.head_dim == 0
+        || !p.num_heads.is_multiple_of(p.num_kv_heads)
+    {
+        return;
+    }
+
+    if scores_scratch.len() < p.kv_len {
+        scores_scratch.resize(p.kv_len, 0.0);
+    }
+    let scores = &mut scores_scratch[..p.kv_len];
+    let q_stride = p.num_heads * p.head_dim;
+    let kv_stride = p.num_kv_heads * p.head_dim;
+    let gqa_ratio = p.num_heads / p.num_kv_heads;
+    let bias_plane = p.q_len * p.kv_len;
+    let half_w = window_size / 2;
+
+    for h in 0..p.num_heads {
+        let kv_h = h / gqa_ratio;
+        let q_h_off = h * p.head_dim;
+        let kv_h_off = kv_h * p.head_dim;
+        let head_bias = attn_bias.map(|b| {
+            if b.len() >= (h + 1) * bias_plane {
+                &b[h * bias_plane..(h + 1) * bias_plane]
+            } else {
+                &b[..bias_plane]
+            }
+        });
+
+        for i in 0..p.q_len {
+            let pos = p.query_pos_offset + i;
+            let (k_start, k_end) = if p.causal {
+                let end = (pos + 1).min(p.kv_len);
+                let start = pos.saturating_sub(window_size - 1).min(end);
+                (start, end)
+            } else {
+                let start = pos.saturating_sub(half_w).min(p.kv_len);
+                let end = (pos + half_w + 1).min(p.kv_len);
+                (start, end)
+            };
+            let oi = &mut out[i * q_stride + q_h_off..i * q_stride + q_h_off + p.head_dim];
+            oi.fill(0.0);
+            if k_start >= k_end {
+                continue;
+            }
+            let qi = &q[i * q_stride + q_h_off..i * q_stride + q_h_off + p.head_dim];
+            let bias_row = head_bias.map(|hb| &hb[i * p.kv_len..(i + 1) * p.kv_len]);
+            let win_len = k_end - k_start;
+            let row_scores = &mut scores[..win_len];
+            for (di, slot) in row_scores.iter_mut().enumerate() {
+                let j = k_start + di;
+                let kj = &k[j * kv_stride + kv_h_off..j * kv_stride + kv_h_off + p.head_dim];
+                *slot = dot_f32(qi, kj) * p.scale + bias_row.map_or(0.0, |br| br[j]);
+            }
+            softmax_inplace(row_scores);
+            for (di, &prob) in row_scores.iter().enumerate() {
+                if prob != 0.0 {
+                    let j = k_start + di;
+                    let vj = &v[j * kv_stride + kv_h_off..j * kv_stride + kv_h_off + p.head_dim];
+                    axpy_f32(prob, vj, oi);
+                }
+            }
+        }
+    }
+}
+
+/// Zero-copy single-token (`q_len = 1`) Multi-Head / GQA KV-cache decode step with optional
+/// causal sliding window (`window_size == 0` attends to all `kv_len` cached positions).
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_mha_kv_cache_f32(
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    kv_len: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+    window_size: usize,
+    out: &mut [f32],
+    scores_scratch: &mut Vec<f32>,
+) {
+    sdpa_mha_windowed_f32(
+        q,
+        k_cache,
+        v_cache,
+        None,
+        MhaSdpaParams {
+            q_len: 1,
+            kv_len,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            scale,
+            causal: true,
+            query_pos_offset: kv_len.saturating_sub(1),
+        },
+        window_size,
+        out,
+        scores_scratch,
+    );
+}
+
+/// Computes the T5 logarithmic relative position bucket index (`[0..num_buckets)`) matching
+/// Hugging Face `T5Attention._relative_position_bucket` with zero `libm` dependency.
+#[inline]
+#[must_use]
+pub fn t5_relative_position_bucket(
+    relative_position: isize,
+    bidirectional: bool,
+    num_buckets: usize,
+    max_distance: usize,
+) -> usize {
+    let mut bucket = 0usize;
+    let mut n_buckets = num_buckets;
+    let rel: usize = if bidirectional {
+        n_buckets /= 2;
+        if relative_position > 0 {
+            bucket += n_buckets;
+        }
+        relative_position.unsigned_abs()
+    } else {
+        (-relative_position).max(0) as usize
+    };
+
+    let max_exact = n_buckets / 2;
+    if rel < max_exact {
+        bucket + rel
+    } else {
+        let log_ratio = crate::math::ln_f64((rel as f64) / (max_exact as f64))
+            / crate::math::ln_f64((max_distance as f64) / (max_exact as f64));
+        let val = max_exact + (log_ratio * ((n_buckets - max_exact) as f64)) as usize;
+        bucket + val.min(n_buckets - 1)
+    }
+}
+
+/// Fills a per-head T5 relative position bias tensor `[num_heads, q_len, kv_len]` from a learned
+/// bucket table `rel_bias_table[num_buckets, num_heads]`.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_t5_rel_pos_bias_f32(
+    rel_bias_table: &[f32],
+    num_buckets: usize,
+    num_heads: usize,
+    q_len: usize,
+    kv_len: usize,
+    bidirectional: bool,
+    max_distance: usize,
+    out: &mut [f32],
+) {
+    let plane = q_len * kv_len;
+    for qi in 0..q_len {
+        for ki in 0..kv_len {
+            let b = t5_relative_position_bucket(
+                (ki as isize) - (qi as isize),
+                bidirectional,
+                num_buckets,
+                max_distance,
+            );
+            let row = &rel_bias_table[b * num_heads..(b + 1) * num_heads];
+            for (h, &val) in row.iter().enumerate() {
+                out[h * plane + qi * kv_len + ki] = val;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,5 +675,65 @@ mod tests {
                 assert!((a - b).abs() < 1e-4, "causal={causal}: got={a}, ref={b}");
             }
         }
+    }
+
+    #[test]
+    fn windowed_kv_cache_and_t5_rel_pos_bias_work() {
+        let q = [1.0f32, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let k = [1.0f32, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let v = [10.0f32, 20.0, 30.0, 40.0, 50.0, 60.0];
+        let mut out = [0.0f32; 6];
+        let mut scratch = Vec::new();
+        sdpa_mha_windowed_f32(
+            &q,
+            &k,
+            &v,
+            None,
+            MhaSdpaParams {
+                q_len: 3,
+                kv_len: 3,
+                num_heads: 1,
+                num_kv_heads: 1,
+                head_dim: 2,
+                scale: 1.0,
+                causal: true,
+                query_pos_offset: 0,
+            },
+            1,
+            &mut out,
+            &mut scratch,
+        );
+        for (a, b) in out.iter().zip(v.iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
+
+        let mut dec_out = [0.0f32; 2];
+        sdpa_mha_kv_cache_f32(
+            &q[4..6],
+            &k,
+            &v,
+            3,
+            1,
+            1,
+            2,
+            1.0,
+            1,
+            &mut dec_out,
+            &mut scratch,
+        );
+        assert!((dec_out[0] - 50.0).abs() < 1e-5);
+        assert!((dec_out[1] - 60.0).abs() < 1e-5);
+
+        assert_eq!(t5_relative_position_bucket(0, true, 32, 128), 0);
+        assert_eq!(t5_relative_position_bucket(-3, true, 32, 128), 3);
+        assert_eq!(t5_relative_position_bucket(3, true, 32, 128), 19);
+        assert_eq!(t5_relative_position_bucket(10, false, 32, 128), 0);
+        assert_eq!(t5_relative_position_bucket(-5, false, 32, 128), 5);
+
+        let table: Vec<f32> = (0..32 * 2).map(|i| i as f32 * 0.1).collect();
+        let mut bias = vec![0.0f32; 2 * 4 * 4];
+        fill_t5_rel_pos_bias_f32(&table, 32, 2, 4, 4, true, 128, &mut bias);
+        assert!((bias[0] - table[0]).abs() < 1e-6);
+        assert!((bias[16] - table[1]).abs() < 1e-6);
     }
 }

@@ -348,6 +348,28 @@ pub fn linear_q4_group_vec(
     {
         return;
     }
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        target_feature = "relaxed-simd"
+    ))]
+    if in_dim.is_multiple_of(group_size) && group_size.is_multiple_of(16) {
+        crate::quant_sdot::linear_q4_group_vec_sdot(
+            x, in_dim, w_packed, scales, group_size, out_dim, bias, out,
+        );
+        return;
+    }
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(target_feature = "relaxed-simd")
+    ))]
+    if in_dim.is_multiple_of(group_size) && group_size.is_multiple_of(16) {
+        crate::quant_sdot::linear_q4_group_vec_simd128(
+            x, in_dim, w_packed, scales, group_size, out_dim, bias, out,
+        );
+        return;
+    }
     let bytes_per_row = in_dim / 2;
     let groups_per_row = in_dim.div_ceil(group_size);
     for r in 0..out_dim {
@@ -565,6 +587,38 @@ pub fn linear_q4_group_batch_prequant(
         accumulate,
         scratch,
     );
+}
+
+/// Finds the nearest vector in `codebook[num_codes, dim]` to `x[dim]` under squared Euclidean
+/// distance using SIMD128 `dot_f32` (`||x - c||^2 = ||x||^2 + ||c||^2 - 2 dot(x, c)`).
+///
+/// Returns `(best_index, best_dist_sq)`. Used by neural audio codecs (`SNAC`, `EnCodec`, `DAC`)
+/// and VQ-VAE encoders.
+#[inline]
+#[must_use]
+pub fn vq_encode_nearest_l2_f32(
+    x: &[f32],
+    codebook: &[f32],
+    codebook_norm_sq: Option<&[f32]>,
+    dim: usize,
+    num_codes: usize,
+) -> (usize, f32) {
+    if dim == 0 || num_codes == 0 {
+        return (0, 0.0);
+    }
+    let x_norm_sq = crate::simd::sum_sq_f32(&x[..dim]);
+    let mut best_idx = 0usize;
+    let mut best_dist = f32::INFINITY;
+    for idx in 0..num_codes {
+        let cb = &codebook[idx * dim..(idx + 1) * dim];
+        let c_norm = codebook_norm_sq.map_or_else(|| crate::simd::sum_sq_f32(cb), |ns| ns[idx]);
+        let dist = (x_norm_sq + c_norm - 2.0 * crate::simd::dot_f32(&x[..dim], cb)).max(0.0);
+        if dist < best_dist {
+            best_dist = dist;
+            best_idx = idx;
+        }
+    }
+    (best_idx, best_dist)
 }
 
 /// Single-vector 4D Vector-Quantized linear projection (`codebook`: `[num_codes, 4]`,

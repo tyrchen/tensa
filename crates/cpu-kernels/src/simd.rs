@@ -948,5 +948,38 @@ mod tests {
         let mut shuf = [0.0f32; 8];
         channel_shuffle_2d_f32(&src, 4, 2, 2, &mut shuf);
         assert_eq!(shuf, [1.0, 10.0, 3.0, 30.0, 2.0, 20.0, 4.0, 40.0]);
+
+        let mut hs = [-4.0f32, 0.0, 3.0];
+        hard_swish_inplace(&mut hs);
+        assert!((hs[0] - 0.0).abs() < 1e-6);
+        assert!((hs[1] - 0.0).abs() < 1e-6);
+        assert!((hs[2] - 3.0).abs() < 1e-6);
+
+        let mut sn = [0.0f32, 1.0];
+        snake_1d_inplace(&mut sn, &[1.0], 1, 2);
+        assert!((sn[0] - 0.0).abs() < 1e-6);
+        assert!((sn[1] - (1.0 + 1.0f32.sin().powi(2))).abs() < 1e-3);
+
+        let mut gated = [0.0f32; 2];
+        swiglu_f32(&[0.0, 2.0], &[5.0, 3.0], &mut gated);
+        assert!((gated[0] - 0.0).abs() < 1e-6);
+        assert!((gated[1] - crate::math::silu(2.0) * 3.0).abs() < 1e-4);
+
+        let mut sp = [0.0f32; 4];
+        stats_pool_1d_f32(&[1.0, 3.0, 2.0, 2.0], 2, 2, 0.0, &mut sp);
+        assert!((sp[0] - 2.0).abs() < 1e-5);
+        assert!((sp[1] - 2.0).abs() < 1e-5);
+        assert!((sp[2] - 2.0f32.sqrt()).abs() < 1e-5);
+        assert!(sp[3].abs() < 1e-5);
+
+        let (ctc_ids, conf) = ctc_greedy_decode_f32(
+            &[0.1, 5.0, 0.0, 0.1, 5.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 5.0],
+            4,
+            3,
+            0,
+        );
+        assert_eq!(ctc_ids, vec![1, 2]);
+        assert!(conf > 0.9);
+        assert_eq!(sample_top_k_top_p(&[-1.0, 3.0, 2.0], 0.0, 1, 1.0, 0.5), 1);
     }
 }

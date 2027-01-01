@@ -6,7 +6,7 @@ use core::{f32::consts::PI as PI_F32, f64::consts::PI as PI_F64};
 
 use crate::{
     audio::{Fft512, N_BINS, N_FFT},
-    math::{exp_f64, ln_f64, log10_fast, sin_cos_f64, sin_cos_fast},
+    math::{exp_f64, ln_f64, ln_fast, log10_fast, powf_f64, sin_cos_f64, sin_cos_fast},
 };
 
 /// Expected Whisper input audio sample rate (16 kHz mono).
@@ -437,6 +437,181 @@ impl Stft512 {
     }
 }
 
+/// Configuration for [`LogMel512`], a zero-`libm` configurable 512-point Hann-windowed STFT
+/// Log-Mel extractor (e.g. `CED-Tiny` 64-mel AudioSet, `PANNs`, general audio tagging).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LogMel512Config {
+    /// Input audio sample rate in Hz (e.g. `16_000`).
+    pub sample_rate: u32,
+    /// Analysis window length (`<= 512`, e.g. `512` or `400`).
+    pub win_length: usize,
+    /// Frame hop length in samples (e.g. `160` for 10 ms at 16 kHz).
+    pub hop_length: usize,
+    /// Number of Mel filterbank bins (e.g. `64` or `80`).
+    pub n_mels: usize,
+    /// Minimum Mel frequency in Hz (e.g. `0.0`).
+    pub f_min: f64,
+    /// Maximum Mel frequency in Hz (e.g. `8000.0`).
+    pub f_max: f64,
+    /// When `true`, uses HTK Mel scale (`2595 * log10(1 + f/700)`); otherwise Slaney scale.
+    pub htk_mel: bool,
+    /// When `true`, applies Slaney area normalization `2 / (f_hi - f_lo)`.
+    pub slaney_norm: bool,
+    /// Energy floor before logarithm (e.g. `1e-5` or `1e-10`).
+    pub log_floor: f32,
+    /// When `true`, uses `log10(max(e, floor))`; otherwise natural `ln(max(e, floor))`.
+    pub use_log10: bool,
+    /// When `true`, center-pads the signal by `N_FFT / 2` with reflect padding.
+    pub center_pad: bool,
+}
+
+impl LogMel512Config {
+    /// Preset matching `mispeech/ced-tiny` (`16 kHz`, `n_fft=512`, `hop=160`, `64` HTK Mels,
+    /// `f_min=0`, `f_max=8000`, `ln(e + 1e-5)`).
+    #[must_use]
+    pub const fn ced_64() -> Self {
+        Self {
+            sample_rate: 16_000,
+            win_length: 512,
+            hop_length: 160,
+            n_mels: 64,
+            f_min: 0.0,
+            f_max: 8_000.0,
+            htk_mel: true,
+            slaney_norm: false,
+            log_floor: 1.0e-5,
+            use_log10: false,
+            center_pad: true,
+        }
+    }
+}
+
+/// Precomputed configurable 512-FFT Hann-windowed Log-Mel spectrogram extractor (zero `libm`).
+#[derive(Debug, Clone)]
+pub struct LogMel512 {
+    cfg: LogMel512Config,
+    fft: Fft512,
+    window: [f32; N_FFT],
+    mel_filters: Vec<f32>, // [n_mels, N_BINS]
+}
+
+impl LogMel512 {
+    /// Builds FFT tables, periodic Hann window, and `[n_mels, 257]` triangular Mel filterbank.
+    #[must_use]
+    pub fn new(cfg: LogMel512Config) -> Self {
+        let win_len = cfg.win_length.clamp(1, N_FFT);
+        let pad_left = (N_FFT - win_len) / 2;
+        let mut window = [0.0f32; N_FFT];
+        for n in 0..win_len {
+            let ang = 2.0 * PI_F64 * (n as f64) / (win_len as f64);
+            let (_, cos_a) = sin_cos_f64(ang);
+            window[pad_left + n] = (0.5 * (1.0 - cos_a)) as f32;
+        }
+
+        let hz_to_mel = |f: f64| -> f64 {
+            if cfg.htk_mel {
+                2595.0 * (ln_f64(1.0 + f / 700.0) / ln_f64(10.0))
+            } else {
+                hz_to_slaney_mel(f)
+            }
+        };
+        let mel_to_hz = |m: f64| -> f64 {
+            if cfg.htk_mel {
+                700.0 * (powf_f64(10.0, m / 2595.0) - 1.0)
+            } else {
+                slaney_mel_to_hz(m)
+            }
+        };
+
+        let n_mels = cfg.n_mels.max(1);
+        let mel_min = hz_to_mel(cfg.f_min);
+        let mel_max = hz_to_mel(cfg.f_max);
+        let mut mel_hz = Vec::with_capacity(n_mels + 2);
+        for i in 0..=(n_mels + 1) {
+            let m = mel_min + (mel_max - mel_min) * (i as f64) / ((n_mels + 1) as f64);
+            mel_hz.push(mel_to_hz(m));
+        }
+
+        let fft_freqs: Vec<f64> = (0..N_BINS)
+            .map(|k| (k as f64) * (cfg.sample_rate as f64) / (N_FFT as f64))
+            .collect();
+        let mut mel_filters = vec![0.0f32; n_mels * N_BINS];
+        for m in 0..n_mels {
+            let f_lo = mel_hz[m];
+            let f_mid = mel_hz[m + 1];
+            let f_hi = mel_hz[m + 2];
+            let norm = if cfg.slaney_norm && f_hi > f_lo {
+                2.0 / (f_hi - f_lo)
+            } else {
+                1.0
+            };
+            let d_up = (f_mid - f_lo).max(1e-12);
+            let d_dn = (f_hi - f_mid).max(1e-12);
+            for (k, &fk) in fft_freqs.iter().enumerate() {
+                let w = ((fk - f_lo) / d_up).min((f_hi - fk) / d_dn).max(0.0) * norm;
+                mel_filters[m * N_BINS + k] = w as f32;
+            }
+        }
+
+        Self {
+            cfg,
+            fft: Fft512::new(),
+            window,
+            mel_filters,
+        }
+    }
+
+    /// Extracts a `[n_mels, n_frames]` channels-first Log-Mel spectrogram, returning
+    /// `(mel_data, n_frames)`.
+    #[must_use]
+    pub fn extract(&self, pcm: &[f32]) -> (Vec<f32>, usize) {
+        if pcm.is_empty() || self.cfg.hop_length == 0 {
+            return (Vec::new(), 0);
+        }
+        let pad = if self.cfg.center_pad { N_FFT / 2 } else { 0 };
+        let padded_len = pcm.len() + 2 * pad;
+        if padded_len < N_FFT {
+            return (Vec::new(), 0);
+        }
+        let n_frames = (padded_len - N_FFT) / self.cfg.hop_length + 1;
+        let n_mels = self.cfg.n_mels.max(1);
+        let mut out = vec![0.0f32; n_mels * n_frames];
+
+        let mut frame = [0.0f32; N_FFT];
+        let mut re = [0.0f32; N_BINS];
+        let mut im = [0.0f32; N_BINS];
+        let mut power = [0.0f32; N_BINS];
+        let n_src = pcm.len() as isize;
+
+        for t in 0..n_frames {
+            let start = (t * self.cfg.hop_length) as isize - (pad as isize);
+            for (i, slot) in frame.iter_mut().enumerate() {
+                let mut idx = start + (i as isize);
+                if idx < 0 {
+                    idx = (-idx).min(n_src - 1);
+                } else if idx >= n_src {
+                    idx = (2 * (n_src - 1) - idx).clamp(0, n_src - 1);
+                }
+                *slot = pcm[idx as usize] * self.window[i];
+            }
+            self.fft.rfft(&frame, &mut re, &mut im);
+            for k in 0..N_BINS {
+                power[k] = re[k] * re[k] + im[k] * im[k];
+            }
+            for m in 0..n_mels {
+                let f_row = &self.mel_filters[m * N_BINS..(m + 1) * N_BINS];
+                let e = crate::simd::dot_f32(&power, f_row).max(self.cfg.log_floor);
+                out[m * n_frames + t] = if self.cfg.use_log10 {
+                    log10_fast(e)
+                } else {
+                    ln_fast(e)
+                };
+            }
+        }
+        (out, n_frames)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,5 +655,12 @@ mod tests {
             let err = (recon[i + STFT512_HOP] - pcm[i]).abs();
             assert!(err < 1e-4, "STFT512 OLA error {err} at {i}");
         }
+
+        // Verify LogMel512 (CED-Tiny 64-mel preset) produces finite [64, n_frames]
+        let ced = LogMel512::new(LogMel512Config::ced_64());
+        let (mel64, nf) = ced.extract(&pcm);
+        assert!(nf >= 5);
+        assert_eq!(mel64.len(), 64 * nf);
+        assert!(mel64.iter().all(|v| v.is_finite()));
     }
 }

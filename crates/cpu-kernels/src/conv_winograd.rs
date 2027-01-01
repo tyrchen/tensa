@@ -238,6 +238,6 @@ pub(crate) fn conv2d_winograd_3x3_s1_p1(
     match act {
         EpilogueAct::Silu => silu_inplace(&mut out[..c_out * hw]),
         EpilogueAct::GeluExact => gelu_exact_inplace(&mut out[..c_out * hw]),
-        EpilogueAct::None | EpilogueAct::Relu | EpilogueAct::Relu6 => {}
+        EpilogueAct::None | EpilogueAct::Relu | EpilogueAct::Relu6 | EpilogueAct::HardSwish => {}
     }
 }

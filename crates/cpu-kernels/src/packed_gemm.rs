@@ -24,6 +24,8 @@ pub enum EpilogueAct {
     Relu,
     /// `clamp(x, 0.0, 6.0)`.
     Relu6,
+    /// `x * clamp(x + 3.0, 0.0, 6.0) / 6.0` (PP-OCRv5 / MobileNetV3 / MobileNetV4).
+    HardSwish,
     /// `x / (1 + exp(-x))` (YOLOX / SwiGLU / Modern CNNs).
     Silu,
     /// Exact erf-based `0.5 * x * (1 + erf(x / sqrt(2)))` (Whisper / BERT / DINOv2).
@@ -35,6 +37,7 @@ pub(crate) fn apply_linear_epilogue_scalar(v: f32, act: EpilogueAct) -> f32 {
     match act {
         EpilogueAct::Relu => v.max(0.0),
         EpilogueAct::Relu6 => v.clamp(0.0, 6.0),
+        EpilogueAct::HardSwish => v * (v + 3.0).clamp(0.0, 6.0) * (1.0 / 6.0),
         EpilogueAct::None | EpilogueAct::Silu | EpilogueAct::GeluExact => v,
     }
 }
@@ -116,11 +119,20 @@ pub fn linear_batch_packed(
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         let zero = f32x4_splat(0.0);
+        let three = f32x4_splat(3.0);
         let six = f32x4_splat(6.0);
+        let inv6 = f32x4_splat(1.0 / 6.0);
         let apply_v4 = |v: core::arch::wasm32::v128| -> core::arch::wasm32::v128 {
             match act {
                 EpilogueAct::Relu => f32x4_max(v, zero),
                 EpilogueAct::Relu6 => f32x4_min(f32x4_max(v, zero), six),
+                EpilogueAct::HardSwish => core::arch::wasm32::f32x4_mul(
+                    core::arch::wasm32::f32x4_mul(
+                        v,
+                        f32x4_min(f32x4_max(f32x4_add(v, three), zero), six),
+                    ),
+                    inv6,
+                ),
                 EpilogueAct::None | EpilogueAct::Silu | EpilogueAct::GeluExact => v,
             }
         };
@@ -340,7 +352,7 @@ pub fn linear_batch_packed(
     match act {
         EpilogueAct::Silu => silu_inplace(&mut out[..t_len * out_dim]),
         EpilogueAct::GeluExact => gelu_exact_inplace(&mut out[..t_len * out_dim]),
-        EpilogueAct::None | EpilogueAct::Relu | EpilogueAct::Relu6 => {}
+        EpilogueAct::None | EpilogueAct::Relu | EpilogueAct::Relu6 | EpilogueAct::HardSwish => {}
     }
 }
 
