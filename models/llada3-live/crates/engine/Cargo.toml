@@ -1,7 +1,7 @@
 [package]
 name = "tensa-llada3-live"
 description = "Native Metal / CUDA full-duplex speech-to-speech inference engine for LLaDA3.0-Live (AuT Left-8 encoder, hybrid KDA/MLA MoE Thinker with AR & BiKDA self-spec, 19L Temporal MTP Talker, and 12 Hz Code2Wav streaming vocoder)"
-version = "0.20.0"
+version = "0.20.1"
 authors.workspace = true
 edition.workspace = true
 license-file.workspace = true

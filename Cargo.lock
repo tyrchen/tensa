@@ -7958,7 +7958,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-ace-music"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -8077,7 +8077,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-cohere-asr"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "axum",
  "blake3",
@@ -8251,7 +8251,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-f5-tts"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "clap",
  "dirs",
@@ -8344,7 +8344,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-gemma4-backbone"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -8529,7 +8529,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-llada3-live"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "half",
  "rand 0.9.5",
@@ -8584,7 +8584,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-ltx"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "dirs",
  "half",
@@ -8607,7 +8607,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-metal"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -8710,7 +8710,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-ops"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "half",
  "rayon",
@@ -8784,7 +8784,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-qwen4"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -8901,7 +8901,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-server-builtins"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -9077,7 +9077,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-voxcpm"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "axum",
  "dirs",
@@ -9115,7 +9115,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-wan"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "half",
  "safetensors",
