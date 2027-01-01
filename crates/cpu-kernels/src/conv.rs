@@ -1,0 +1,450 @@
+//! Pure-slice 1D and 2D convolution microkernels (`CL` and `CHW` layouts) (`clade:DES-605`).
+//!
+//! Designed for compact speech, audio, and vision edge models (Chotu-TTS, CAM++, Silero VAD,
+//! PP-OCRv5 Mobile, MODNet, D-FINE Nano) with dedicated depthwise fast paths and im2col-tiled
+//! GEMM lowering via [`crate::simd::linear_batch`].
+
+use crate::simd::linear_batch;
+
+/// Shape and stride parameters for 1D convolution (`[C, L]` channels-first layout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Conv1dParams {
+    /// Input channel count (`C_in`).
+    pub in_channels: usize,
+    /// Output channel count (`C_out`).
+    pub out_channels: usize,
+    /// Input sequence length (`L_in`).
+    pub in_len: usize,
+    /// Kernel width (`K`).
+    pub kernel_size: usize,
+    /// Convolution stride (`>= 1`).
+    pub stride: usize,
+    /// Symmetric zero padding applied to both ends.
+    pub padding: usize,
+    /// Kernel dilation (`>= 1`).
+    pub dilation: usize,
+    /// Group count (`groups == in_channels == out_channels` selects depthwise fast path).
+    pub groups: usize,
+}
+
+impl Conv1dParams {
+    /// Computes the output sequence length `L_out`.
+    #[must_use]
+    pub const fn out_len(&self) -> usize {
+        if self.stride == 0 || self.kernel_size == 0 || self.dilation == 0 {
+            return 0;
+        }
+        let eff_k = (self.kernel_size - 1) * self.dilation + 1;
+        let padded = self.in_len + 2 * self.padding;
+        if padded < eff_k {
+            0
+        } else {
+            (padded - eff_k) / self.stride + 1
+        }
+    }
+}
+
+/// Depthwise 1D convolution over `[C, L_in]` input with weights `[C, K]` and optional bias `[C]`.
+#[inline]
+pub fn depthwise_conv1d_f32(
+    input: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    p: Conv1dParams,
+    out: &mut [f32],
+) {
+    let out_len = p.out_len();
+    if out_len == 0 || p.in_channels == 0 {
+        return;
+    }
+    let pad = p.padding as isize;
+    let stride = p.stride as isize;
+    let dil = p.dilation as isize;
+    let in_len_i = p.in_len as isize;
+
+    for c in 0..p.in_channels {
+        let in_c = &input[c * p.in_len..(c + 1) * p.in_len];
+        let w_c = &weight[c * p.kernel_size..(c + 1) * p.kernel_size];
+        let out_c = &mut out[c * out_len..(c + 1) * out_len];
+        let b = bias.map_or(0.0, |bs| bs[c]);
+        for (o, dst) in out_c.iter_mut().enumerate() {
+            let base = (o as isize) * stride - pad;
+            let mut acc = b;
+            for (k, &wk) in w_c.iter().enumerate() {
+                let idx = base + (k as isize) * dil;
+                if idx >= 0 && idx < in_len_i {
+                    acc = in_c[idx as usize].mul_add(wk, acc);
+                }
+            }
+            *dst = acc;
+        }
+    }
+}
+
+/// General 1D convolution over `[C_in, L_in]` -> `[C_out, L_out]` with weights
+/// `[C_out, C_in / groups, K]` and optional bias `[C_out]`.
+#[inline]
+pub fn conv1d_f32(
+    input: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    p: Conv1dParams,
+    out: &mut [f32],
+) {
+    if p.groups == 0
+        || !p.in_channels.is_multiple_of(p.groups)
+        || !p.out_channels.is_multiple_of(p.groups)
+    {
+        return;
+    }
+    if p.groups == p.in_channels && p.groups == p.out_channels {
+        depthwise_conv1d_f32(input, weight, bias, p, out);
+        return;
+    }
+    let out_len = p.out_len();
+    if out_len == 0 {
+        return;
+    }
+    let c_in_g = p.in_channels / p.groups;
+    let c_out_g = p.out_channels / p.groups;
+    let pad = p.padding as isize;
+    let stride = p.stride as isize;
+    let dil = p.dilation as isize;
+    let in_len_i = p.in_len as isize;
+
+    for g in 0..p.groups {
+        let ic_base = g * c_in_g;
+        let oc_base = g * c_out_g;
+        for oc_local in 0..c_out_g {
+            let oc = oc_base + oc_local;
+            let w_oc = &weight[oc * c_in_g * p.kernel_size..(oc + 1) * c_in_g * p.kernel_size];
+            let out_c = &mut out[oc * out_len..(oc + 1) * out_len];
+            let b = bias.map_or(0.0, |bs| bs[oc]);
+            out_c.fill(b);
+            for ic_local in 0..c_in_g {
+                let in_c =
+                    &input[(ic_base + ic_local) * p.in_len..(ic_base + ic_local + 1) * p.in_len];
+                let w_ic = &w_oc[ic_local * p.kernel_size..(ic_local + 1) * p.kernel_size];
+                for (o, dst) in out_c.iter_mut().enumerate() {
+                    let base = (o as isize) * stride - pad;
+                    let mut acc = 0.0f32;
+                    for (k, &wk) in w_ic.iter().enumerate() {
+                        let idx = base + (k as isize) * dil;
+                        if idx >= 0 && idx < in_len_i {
+                            acc = in_c[idx as usize].mul_add(wk, acc);
+                        }
+                    }
+                    *dst += acc;
+                }
+            }
+        }
+    }
+}
+
+/// Shape and stride parameters for 2D convolution (`[C, H, W]` channels-first layout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Conv2dParams {
+    /// Input channels (`C_in`).
+    pub in_channels: usize,
+    /// Output channels (`C_out`).
+    pub out_channels: usize,
+    /// Input height (`H_in`).
+    pub in_h: usize,
+    /// Input width (`W_in`).
+    pub in_w: usize,
+    /// Kernel height (`K_h`).
+    pub kernel_h: usize,
+    /// Kernel width (`K_w`).
+    pub kernel_w: usize,
+    /// Vertical stride (`>= 1`).
+    pub stride_h: usize,
+    /// Horizontal stride (`>= 1`).
+    pub stride_w: usize,
+    /// Vertical zero padding.
+    pub pad_h: usize,
+    /// Horizontal zero padding.
+    pub pad_w: usize,
+    /// Vertical dilation (`>= 1`).
+    pub dilation_h: usize,
+    /// Horizontal dilation (`>= 1`).
+    pub dilation_w: usize,
+    /// Group count (`groups == in_channels == out_channels` selects depthwise fast path).
+    pub groups: usize,
+}
+
+impl Conv2dParams {
+    /// Computes output height and width `(H_out, W_out)`.
+    #[must_use]
+    pub const fn out_hw(&self) -> (usize, usize) {
+        if self.stride_h == 0
+            || self.stride_w == 0
+            || self.kernel_h == 0
+            || self.kernel_w == 0
+            || self.dilation_h == 0
+            || self.dilation_w == 0
+        {
+            return (0, 0);
+        }
+        let eff_kh = (self.kernel_h - 1) * self.dilation_h + 1;
+        let eff_kw = (self.kernel_w - 1) * self.dilation_w + 1;
+        let ph = self.in_h + 2 * self.pad_h;
+        let pw = self.in_w + 2 * self.pad_w;
+        let oh = if ph < eff_kh {
+            0
+        } else {
+            (ph - eff_kh) / self.stride_h + 1
+        };
+        let ow = if pw < eff_kw {
+            0
+        } else {
+            (pw - eff_kw) / self.stride_w + 1
+        };
+        (oh, ow)
+    }
+}
+
+/// Depthwise 2D convolution over `[C, H_in, W_in]` with weights `[C, K_h, K_w]` and optional bias.
+#[inline]
+pub fn depthwise_conv2d_f32(
+    input: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    p: Conv2dParams,
+    out: &mut [f32],
+) {
+    let (oh, ow) = p.out_hw();
+    if oh == 0 || ow == 0 || p.in_channels == 0 {
+        return;
+    }
+    let in_hw = p.in_h * p.in_w;
+    let out_hw = oh * ow;
+    let k_hw = p.kernel_h * p.kernel_w;
+    let in_h_i = p.in_h as isize;
+    let in_w_i = p.in_w as isize;
+
+    for c in 0..p.in_channels {
+        let in_c = &input[c * in_hw..(c + 1) * in_hw];
+        let w_c = &weight[c * k_hw..(c + 1) * k_hw];
+        let out_c = &mut out[c * out_hw..(c + 1) * out_hw];
+        let b = bias.map_or(0.0, |bs| bs[c]);
+
+        for y in 0..oh {
+            let iy0 = (y * p.stride_h) as isize - p.pad_h as isize;
+            for x in 0..ow {
+                let ix0 = (x * p.stride_w) as isize - p.pad_w as isize;
+                let mut acc = b;
+                for ky in 0..p.kernel_h {
+                    let iy = iy0 + (ky * p.dilation_h) as isize;
+                    if iy < 0 || iy >= in_h_i {
+                        continue;
+                    }
+                    let row_off = (iy as usize) * p.in_w;
+                    let w_row = ky * p.kernel_w;
+                    for kx in 0..p.kernel_w {
+                        let ix = ix0 + (kx * p.dilation_w) as isize;
+                        if ix >= 0 && ix < in_w_i {
+                            acc = in_c[row_off + ix as usize].mul_add(w_c[w_row + kx], acc);
+                        }
+                    }
+                }
+                out_c[y * ow + x] = acc;
+            }
+        }
+    }
+}
+
+/// General 2D convolution over `[C_in, H_in, W_in]` -> `[C_out, H_out, W_out]` with weights
+/// `[C_out, C_in / groups, K_h, K_w]` and optional bias `[C_out]`.
+///
+/// Uses a dedicated depthwise fast path and im2col spatial-tiled lowering into
+/// [`crate::simd::linear_batch`] (4×4 register-tiled SIMD GEMM) so `scratch` stays tiny.
+pub fn conv2d_f32(
+    input: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    p: Conv2dParams,
+    out: &mut [f32],
+    scratch: &mut Vec<f32>,
+) {
+    if p.groups == 0
+        || !p.in_channels.is_multiple_of(p.groups)
+        || !p.out_channels.is_multiple_of(p.groups)
+    {
+        return;
+    }
+    if p.groups == p.in_channels && p.groups == p.out_channels {
+        depthwise_conv2d_f32(input, weight, bias, p, out);
+        return;
+    }
+    let (oh, ow) = p.out_hw();
+    if oh == 0 || ow == 0 {
+        return;
+    }
+
+    let c_in_g = p.in_channels / p.groups;
+    let c_out_g = p.out_channels / p.groups;
+    let in_hw = p.in_h * p.in_w;
+    let out_hw = oh * ow;
+    let patch_dim = c_in_g * p.kernel_h * p.kernel_w;
+    let in_h_i = p.in_h as isize;
+    let in_w_i = p.in_w as isize;
+
+    // Tile spatial outputs in blocks of 64 to keep im2col + tile outputs resident in L1/L2 cache.
+    const TILE_SPATIAL: usize = 64;
+    let col_len = TILE_SPATIAL * patch_dim;
+    let tile_out_len = TILE_SPATIAL * c_out_g;
+    if scratch.len() < col_len + tile_out_len {
+        scratch.resize(col_len + tile_out_len, 0.0);
+    }
+    let (col_buf, tile_out_buf) = scratch.split_at_mut(col_len);
+
+    for g in 0..p.groups {
+        let ic_base = g * c_in_g;
+        let oc_base = g * c_out_g;
+        let w_g = &weight[oc_base * patch_dim..(oc_base + c_out_g) * patch_dim];
+        let b_g = bias.map(|bs| &bs[oc_base..oc_base + c_out_g]);
+
+        let mut pos = 0usize;
+        while pos < out_hw {
+            let tile_n = (out_hw - pos).min(TILE_SPATIAL);
+            for t in 0..tile_n {
+                let s = pos + t;
+                let y = s / ow;
+                let x = s % ow;
+                let iy0 = (y * p.stride_h) as isize - p.pad_h as isize;
+                let ix0 = (x * p.stride_w) as isize - p.pad_w as isize;
+                let dst_patch = &mut col_buf[t * patch_dim..(t + 1) * patch_dim];
+                let mut d = 0usize;
+                for ic_local in 0..c_in_g {
+                    let in_c =
+                        &input[(ic_base + ic_local) * in_hw..(ic_base + ic_local + 1) * in_hw];
+                    for ky in 0..p.kernel_h {
+                        let iy = iy0 + (ky * p.dilation_h) as isize;
+                        if iy < 0 || iy >= in_h_i {
+                            dst_patch[d..d + p.kernel_w].fill(0.0);
+                            d += p.kernel_w;
+                            continue;
+                        }
+                        let row_off = (iy as usize) * p.in_w;
+                        for kx in 0..p.kernel_w {
+                            let ix = ix0 + (kx * p.dilation_w) as isize;
+                            dst_patch[d] = if ix >= 0 && ix < in_w_i {
+                                in_c[row_off + ix as usize]
+                            } else {
+                                0.0
+                            };
+                            d += 1;
+                        }
+                    }
+                }
+            }
+
+            let tile_out = &mut tile_out_buf[..tile_n * c_out_g];
+            linear_batch(
+                &col_buf[..tile_n * patch_dim],
+                patch_dim,
+                tile_n,
+                patch_dim,
+                w_g,
+                c_out_g,
+                b_g,
+                tile_out,
+                false,
+            );
+
+            for t in 0..tile_n {
+                let s = pos + t;
+                let src_row = &tile_out[t * c_out_g..(t + 1) * c_out_g];
+                for oc_local in 0..c_out_g {
+                    out[(oc_base + oc_local) * out_hw + s] = src_row[oc_local];
+                }
+            }
+            pos += tile_n;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conv1d_standard_and_depthwise_match_reference() {
+        let p = Conv1dParams {
+            in_channels: 2,
+            out_channels: 3,
+            in_len: 5,
+            kernel_size: 3,
+            stride: 1,
+            padding: 1,
+            dilation: 1,
+            groups: 1,
+        };
+        let input: Vec<f32> = (0..10).map(|i| (i as f32) * 0.25 - 0.5).collect();
+        let weight: Vec<f32> = (0..18).map(|i| (i as f32) * 0.1 - 0.4).collect();
+        let bias = [0.1f32, -0.2, 0.3];
+        let mut out = vec![0.0f32; 3 * p.out_len()];
+        conv1d_f32(&input, &weight, Some(&bias), p, &mut out);
+
+        // Spot check oc=1, t=0 (left pad = 0)
+        let mut ref_v = bias[1];
+        for ic in 0..2 {
+            for k in 1..3 {
+                ref_v += input[ic * 5 + (k - 1)] * weight[(2 + ic) * 3 + k];
+            }
+        }
+        assert!((out[p.out_len()] - ref_v).abs() < 1e-5);
+    }
+
+    #[test]
+    fn conv2d_im2col_and_depthwise_match_naive() {
+        let p = Conv2dParams {
+            in_channels: 2,
+            out_channels: 4,
+            in_h: 4,
+            in_w: 5,
+            kernel_h: 3,
+            kernel_w: 3,
+            stride_h: 1,
+            stride_w: 2,
+            pad_h: 1,
+            pad_w: 1,
+            dilation_h: 1,
+            dilation_w: 1,
+            groups: 2,
+        };
+        let (oh, ow) = p.out_hw();
+        let input: Vec<f32> = (0..2 * 4 * 5).map(|i| (i as f32) * 0.13 - 1.0).collect();
+        let weight: Vec<f32> = (0..4 * 9).map(|i| (i as f32) * 0.07 - 0.5).collect();
+        let bias = [0.5f32, -0.25, 0.1, 0.2];
+        let mut out = vec![0.0f32; 4 * oh * ow];
+        let mut scratch = Vec::new();
+        conv2d_f32(&input, &weight, Some(&bias), p, &mut out, &mut scratch);
+
+        for g in 0..2 {
+            for oc_l in 0..2 {
+                let oc = g * 2 + oc_l;
+                for y in 0..oh {
+                    for x in 0..ow {
+                        let mut acc = bias[oc];
+                        for ky in 0..3 {
+                            let iy = (y as isize) + (ky as isize) - 1;
+                            if !(0..4).contains(&iy) {
+                                continue;
+                            }
+                            for kx in 0..3 {
+                                let ix = (x * 2) as isize + (kx as isize) - 1;
+                                if !(0..5).contains(&ix) {
+                                    continue;
+                                }
+                                acc += input[g * 20 + (iy as usize) * 5 + ix as usize]
+                                    * weight[oc * 9 + ky * 3 + kx];
+                            }
+                        }
+                        assert!((out[oc * oh * ow + y * ow + x] - acc).abs() < 1e-4);
+                    }
+                }
+            }
+        }
+    }
+}

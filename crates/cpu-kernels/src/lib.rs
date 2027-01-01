@@ -1,0 +1,26 @@
+//! Zero-dependency, zero-`libm`, `#![forbid(unsafe_code)]` pure-slice CPU & `wasm32+simd128`
+//! compute microkernels shared by `tensa-cpu`, `tensa-ops`, and edge/browser engines
+//! (`clade:DES-605`).
+//!
+//! # Design Contract
+//!
+//! - **Zero mandatory dependencies**: `default = []` compiles with zero external crates and zero
+//!   `libm` symbols so `wasm32-unknown-unknown` targets stay ultra-compact (`~64 KB` engines).
+//! - **Optional native runtime SIMD (`pulp`)**: host runtimes such as `tensa-cpu` can enable the
+//!   `pulp` feature for runtime AVX-512 / AVX2+FMA / NEON dispatch without adding any weight to
+//!   `wasm32` builds.
+//! - **Single-threaded row/tile granularity**: outer-loop multithreading (`rayon`) and large-GEMM
+//!   BLAS/AMX routing remain in `tensa-cpu`; every kernel here operates directly on plain slices so
+//!   LLVM LTO dead-code elimination removes unused operators completely.
+
+#![forbid(unsafe_code)]
+
+pub mod attn;
+pub mod audio;
+pub mod binary;
+pub mod conv;
+pub mod math;
+pub mod norm;
+pub mod quant;
+pub mod rnn;
+pub mod simd;

@@ -1,0 +1,25 @@
+[package]
+name = "tensa-cpu-kernels"
+description = "Zero-dependency, zero-libm, #![forbid(unsafe_code)] pure-slice CPU & wasm32+simd128 compute microkernels for tensa and edge inference"
+categories = ["science", "wasm"]
+keywords = ["tensa", "simd", "wasm", "kernels", "edge-ai"]
+version = "0.20.0"
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version = "1.88"
+readme.workspace = true
+
+[features]
+default = []
+# Optional runtime AVX-512 / AVX2+FMA / NEON dispatch for native host CPUs (`tensa-cpu`).
+# Leave disabled for `wasm32` targets to guarantee zero external crate overhead.
+pulp = ["dep:pulp"]
+
+[dependencies]
+pulp = { workspace = true, optional = true }
+
+[lints]
+workspace = true

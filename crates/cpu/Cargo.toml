@@ -23,6 +23,7 @@ half.workspace = true
 pulp.workspace = true
 rayon.workspace = true
 tensa-core.workspace = true
+tensa-cpu-kernels = { workspace = true, features = ["pulp"] }
 
 [dev-dependencies]
 anyhow.workspace = true

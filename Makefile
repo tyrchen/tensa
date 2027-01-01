@@ -309,7 +309,7 @@ from pathlib import Path
 # (`clade:RFC-157`, `clade:RFC-159`, `clade:DES-566`, `clade:DES-575`, `clade:RFC-171`).
 crates = [
     # Foundation & core compute
-    "tensa-core", "tensa-hub", "tensa-metal-build", "tensa-pocketpy-sys", "tensa-cpu", "tensa-cuda",
+    "tensa-cpu-kernels", "tensa-core", "tensa-hub", "tensa-metal-build", "tensa-pocketpy-sys", "tensa-cpu", "tensa-cuda",
     "tensa-metal", "tensa-guidance", "tensa-runtime", "tensa-ops", "tensa-model-kit",
     # Tensor, data, autograd, training, scripting, facade, pure-host server & Studio UI
     "tensa-tensor", "tensa-data", "tensa-autograd", "tensa-nn", "tensa-graph",

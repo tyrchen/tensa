@@ -8174,6 +8174,14 @@ dependencies = [
  "safetensors",
  "tensa-conformance",
  "tensa-core",
+ "tensa-cpu-kernels",
+]
+
+[[package]]
+name = "tensa-cpu-kernels"
+version = "0.20.0"
+dependencies = [
+ "pulp",
 ]
 
 [[package]]
@@ -8737,6 +8745,7 @@ dependencies = [
  "serde_json",
  "tensa-core",
  "tensa-cpu",
+ "tensa-cpu-kernels",
  "tensa-cuda",
  "tensa-metal",
  "tensa-metal-build",

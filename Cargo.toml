@@ -131,6 +131,7 @@ tensa-model-kit = { version = "0.20", path = "crates/model-kit" }
 tensa-conformance = { path = "crates/conformance" }
 tensa-core = { version = "0.21", path = "crates/core" }
 tensa-hub = { version = "0.21", path = "crates/hub" }
+tensa-cpu-kernels = { version = "0.20", path = "crates/cpu-kernels" }
 tensa-cpu = { version = "0.20", path = "crates/cpu" }
 tensa-cuda = { version = "0.20", path = "crates/cuda" }
 tensa-metal = { version = "0.20", path = "crates/metal" }

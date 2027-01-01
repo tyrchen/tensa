@@ -8,64 +8,13 @@ use tensa_cpu::{
     CpuDispatchArgs, CpuLibraryBuilder, bf16_gemm_nn, bf16_gemm_nt, bf16_gemm_tn_f32, sgemm_f32,
     simd::{bf16_to_f32_slice, dot_f32, f32_to_bf16_slice},
 };
+use tensa_cpu_kernels::quant::dequant_row_mlx_affine_bf16_bits;
 
 use super::{bf16_f32, gelu_tanh_val_and_grad, silu_val_and_grad};
 use crate::train::{
     BiasBwdParams, CopyRowsParams, EmbedBwdParams, GatedSplitBwdParams, GemmTrainParams,
     QuantTrainParams, RmsNormBwdParams, RopeBwdParams,
 };
-
-#[allow(clippy::too_many_arguments)]
-fn dequant_row_mlx_affine(
-    w_q: &[u32],
-    scales: &[bf16],
-    biases: &[bf16],
-    row: usize,
-    k: usize,
-    bits: u32,
-    group_size: usize,
-    dst: &mut [f32],
-) {
-    let groups_per_row = k / group_size;
-    let sb_base = row * groups_per_row;
-    if bits == 4 {
-        let words_per_row = k / 8;
-        let w_row = &w_q[row * words_per_row..(row + 1) * words_per_row];
-        let words_per_group = group_size / 8;
-        for g in 0..groups_per_row {
-            let sc = bf16_f32(scales[sb_base + g]);
-            let bi = bf16_f32(biases[sb_base + g]);
-            let w_off = g * words_per_group;
-            let k_off = g * group_size;
-            for wi in 0..words_per_group {
-                let word = w_row[w_off + wi];
-                let base = k_off + wi * 8;
-                for j in 0..8 {
-                    let q = ((word >> (j * 4)) & 0xF) as f32;
-                    dst[base + j] = q.mul_add(sc, bi);
-                }
-            }
-        }
-    } else {
-        let words_per_row = k / 4;
-        let w_row = &w_q[row * words_per_row..(row + 1) * words_per_row];
-        let words_per_group = group_size / 4;
-        for g in 0..groups_per_row {
-            let sc = bf16_f32(scales[sb_base + g]);
-            let bi = bf16_f32(biases[sb_base + g]);
-            let w_off = g * words_per_group;
-            let k_off = g * group_size;
-            for wi in 0..words_per_group {
-                let word = w_row[w_off + wi];
-                let base = k_off + wi * 4;
-                for j in 0..4 {
-                    let q = ((word >> (j * 8)) & 0xFF) as f32;
-                    dst[base + j] = q.mul_add(sc, bi);
-                }
-            }
-        }
-    }
-}
 
 fn run_qmm_nt(args: &CpuDispatchArgs<'_>, bits: u32) -> Result<()> {
     let p: QuantTrainParams = args.bytes_as(5)?;
@@ -81,8 +30,8 @@ fn run_qmm_nt(args: &CpuDispatchArgs<'_>, bits: u32) -> Result<()> {
 
     let x_bf16 = args.buffer_slice::<bf16>(0, m * k)?;
     let w_q = args.buffer_slice::<u32>(1, n * words_per_row)?;
-    let scales = args.buffer_slice::<bf16>(2, n * groups_per_row)?;
-    let biases = args.buffer_slice::<bf16>(3, n * groups_per_row)?;
+    let scales_bits = args.buffer_slice::<u16>(2, n * groups_per_row)?;
+    let biases_bits = args.buffer_slice::<u16>(3, n * groups_per_row)?;
     let y_bf16 = args.buffer_mut_slice::<bf16>(4, m * n)?;
 
     let mut x_f32 = vec![0.0_f32; m * k];
@@ -92,7 +41,16 @@ fn run_qmm_nt(args: &CpuDispatchArgs<'_>, bits: u32) -> Result<()> {
         let row_out = &mut y_bf16[..n];
         row_out.par_iter_mut().enumerate().for_each(|(r, dst)| {
             let mut w_row = vec![0.0_f32; k];
-            dequant_row_mlx_affine(w_q, scales, biases, r, k, bits, gs, &mut w_row);
+            dequant_row_mlx_affine_bf16_bits(
+                w_q,
+                scales_bits,
+                biases_bits,
+                r,
+                k,
+                bits,
+                gs,
+                &mut w_row,
+            );
             let acc = p.alpha * dot_f32(&x_f32, &w_row);
             let val = if p.beta != 0.0 {
                 p.beta.mul_add(bf16_f32(*dst), acc)
@@ -121,7 +79,16 @@ fn run_qmm_nt(args: &CpuDispatchArgs<'_>, bits: u32) -> Result<()> {
             .par_chunks_mut(k)
             .enumerate()
             .for_each(|(i, dst)| {
-                dequant_row_mlx_affine(w_q, scales, biases, n0 + i, k, bits, gs, dst);
+                dequant_row_mlx_affine_bf16_bits(
+                    w_q,
+                    scales_bits,
+                    biases_bits,
+                    n0 + i,
+                    k,
+                    bits,
+                    gs,
+                    dst,
+                );
             });
         sgemm_f32(
             false,
@@ -166,8 +133,8 @@ fn run_qmm_nn(args: &CpuDispatchArgs<'_>, bits: u32) -> Result<()> {
 
     let dy_bf16 = args.buffer_slice::<bf16>(0, m * n)?;
     let w_q = args.buffer_slice::<u32>(1, n * words_per_row)?;
-    let scales = args.buffer_slice::<bf16>(2, n * groups_per_row)?;
-    let biases = args.buffer_slice::<bf16>(3, n * groups_per_row)?;
+    let scales_bits = args.buffer_slice::<u16>(2, n * groups_per_row)?;
+    let biases_bits = args.buffer_slice::<u16>(3, n * groups_per_row)?;
     let dx_bf16 = args.buffer_mut_slice::<bf16>(4, m * k)?;
 
     let mut dy_f32 = vec![0.0_f32; m * n];
@@ -190,7 +157,16 @@ fn run_qmm_nn(args: &CpuDispatchArgs<'_>, bits: u32) -> Result<()> {
             .par_chunks_mut(k)
             .enumerate()
             .for_each(|(i, dst)| {
-                dequant_row_mlx_affine(w_q, scales, biases, n0 + i, k, bits, gs, dst);
+                dequant_row_mlx_affine_bf16_bits(
+                    w_q,
+                    scales_bits,
+                    biases_bits,
+                    n0 + i,
+                    k,
+                    bits,
+                    gs,
+                    dst,
+                );
             });
         for row in 0..m {
             dy_tile[row * bn..(row + 1) * bn]

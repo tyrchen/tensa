@@ -39,6 +39,7 @@ rayon = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tensa-core.workspace = true
+tensa-cpu-kernels.workspace = true
 tensa-cpu = { workspace = true, optional = true }
 tensa-cuda = { workspace = true, optional = true }
 
