@@ -8,9 +8,9 @@
 //! - Cryptographic BLAKE3-128 [`crate::RadixPrefixCache`] for zero-recompute shared prefixes.
 //! - Chunked Prefill (`max_num_batched_tokens = 4096`) packing multiple prompts into single Tensor
 //!   Core (`cuBLASLt` / Metal 4 NAX) GEMM passes with `gather_rows_bf16` before `lm_head`.
-//! - Power-of-2 bucketed decode (`B ∈ {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024}`) over
-//!   fixed-address device slot tables so `tensa-cuda`'s `GraphCache` captures and replays the
-//!   entire layer loop as a single CUDA Graph.
+//! - Fine-grained Tensor-Core-aligned bucketed decode (`B ∈ {1..=1024}`, multiples of 32/64 from 32
+//!   upward) over fixed-address device slot tables so `tensa-cuda`'s `GraphCache` captures and
+//!   replays the entire layer loop as a single CUDA Graph with `< 12.5%` dummy-pad waste.
 //! - Zero-full-vocab-D2H GPU `argmax_rows_bf16` (greedy) and Philox4x32-10 `gumbel_max_rows_bf16`
 //!   (`temperature > 0`, `top_p = 1.0`, `top_k = 0`), transferring only `[B] u32` (`<= 1 KiB`).
 #![forbid(unsafe_code)]
@@ -1024,18 +1024,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_should_select_power_of_two_decode_buckets() {
+    fn test_should_select_tensor_core_aligned_decode_buckets() {
         assert_eq!(select_decode_bucket(0, 256, true), 0);
         assert_eq!(select_decode_bucket(1, 256, true), 1);
         assert_eq!(select_decode_bucket(3, 256, true), 4);
         assert_eq!(select_decode_bucket(5, 256, true), 8);
         assert_eq!(select_decode_bucket(17, 256, true), 32);
-        assert_eq!(select_decode_bucket(129, 256, true), 256);
-        assert_eq!(select_decode_bucket(257, 512, true), 512);
-        assert_eq!(select_decode_bucket(513, 1024, true), 1024);
+        assert_eq!(select_decode_bucket(65, 256, true), 96);
+        assert_eq!(select_decode_bucket(129, 256, true), 160);
+        assert_eq!(select_decode_bucket(225, 256, true), 256);
+        assert_eq!(select_decode_bucket(257, 512, true), 320);
+        assert_eq!(select_decode_bucket(300, 512, true), 320);
+        assert_eq!(select_decode_bucket(449, 512, true), 512);
+        assert_eq!(select_decode_bucket(513, 1024, true), 640);
+        assert_eq!(select_decode_bucket(897, 1024, true), 1024);
         assert_eq!(select_decode_bucket(600, 600, true), 600);
         assert_eq!(select_decode_bucket(5, 6, true), 6);
         assert_eq!(select_decode_bucket(5, 256, false), 5);
         assert_eq!(MAX_SUPPORTED_SEQS, 1024);
+        for w in DECODE_BATCH_BUCKETS.windows(2) {
+            assert!(w[0] < w[1], "buckets must be strictly increasing");
+        }
+        for &b in DECODE_BATCH_BUCKETS {
+            if b >= 32 {
+                assert_eq!(b % 32, 0, "bucket {b} must be 32-aligned for Tensor Cores");
+            }
+        }
     }
 }

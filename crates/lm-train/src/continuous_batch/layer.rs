@@ -317,19 +317,23 @@ pub(super) fn encode_paged_decoder_layer<B: Backend>(
                     scatter_p,
                 )?;
                 batch.barrier()?;
-                paged_ops.paged_gqa_decode_fp8(
-                    batch,
-                    ws.q_rot.view(),
-                    kv_cache.k_pool(layer_idx).view(),
-                    kv_cache.v_pool(layer_idx).view(),
-                    ks.view(),
-                    vs.view(),
-                    block_tables,
-                    query_seq_idx,
-                    query_kv_len,
-                    ws.attn_out.view(),
-                    attn_p,
-                )?;
+                if let Some(res) = encode_cold_fa2_attention(ops, ws, cfg, batch, attn_mode) {
+                    res?;
+                } else {
+                    paged_ops.paged_gqa_decode_fp8(
+                        batch,
+                        ws.q_rot.view(),
+                        kv_cache.k_pool(layer_idx).view(),
+                        kv_cache.v_pool(layer_idx).view(),
+                        ks.view(),
+                        vs.view(),
+                        block_tables,
+                        query_seq_idx,
+                        query_kv_len,
+                        ws.attn_out.view(),
+                        attn_p,
+                    )?;
+                }
                 batch.barrier()?;
             }
         }
@@ -526,24 +530,16 @@ pub(super) fn encode_paged_decoder_layer<B: Backend>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
-fn encode_bf16_attention<B: Backend>(
+#[allow(clippy::cast_possible_truncation)]
+fn encode_cold_fa2_attention<B: Backend>(
     ops: &SharedTrainOps<B>,
-    paged_ops: &SharedPagedInferOps<B>,
-    kv_cache: &PagedKvCache<B>,
     ws: &BatchWorkspace<B>,
     cfg: &CausalLmConfig,
-    layer_idx: usize,
     batch: &mut B::Batch,
-    block_tables: B::View<'_>,
-    query_seq_idx: B::View<'_>,
-    query_kv_len: B::View<'_>,
-    s: usize,
-    attn_p: PagedGqaDecodeParams,
     attn_mode: LayerAttentionMode<'_>,
-) -> tensa_core::Result<()> {
+) -> Option<tensa_core::Result<()>> {
     match attn_mode {
-        LayerAttentionMode::ColdFa2Single { q_len } => ops.sdpa_fwd_causal_bf16(
+        LayerAttentionMode::ColdFa2Single { q_len } => Some(ops.sdpa_fwd_causal_bf16(
             batch,
             ws.q_rot.view(),
             ws.k_rot.view(),
@@ -560,12 +556,12 @@ fn encode_bf16_attention<B: Backend>(
                 scale: cfg.attn_scale(),
                 _pad: 0,
             },
-        ),
+        )),
         LayerAttentionMode::ColdFa2Varlen {
             total_tokens,
             num_seqs,
             max_seqlen,
-        } => ops.sdpa_fwd_causal_varlen_bf16(
+        } => Some(ops.sdpa_fwd_causal_varlen_bf16(
             batch,
             ws.q_rot.view(),
             ws.k_rot.view(),
@@ -583,7 +579,34 @@ fn encode_bf16_attention<B: Backend>(
                 scale: cfg.attn_scale(),
                 accumulate_kv: 0,
             },
-        ),
+        )),
+        LayerAttentionMode::WarmPagedFa2 { .. } | LayerAttentionMode::PagedDecode => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+fn encode_bf16_attention<B: Backend>(
+    ops: &SharedTrainOps<B>,
+    paged_ops: &SharedPagedInferOps<B>,
+    kv_cache: &PagedKvCache<B>,
+    ws: &BatchWorkspace<B>,
+    cfg: &CausalLmConfig,
+    layer_idx: usize,
+    batch: &mut B::Batch,
+    block_tables: B::View<'_>,
+    query_seq_idx: B::View<'_>,
+    query_kv_len: B::View<'_>,
+    s: usize,
+    attn_p: PagedGqaDecodeParams,
+    attn_mode: LayerAttentionMode<'_>,
+) -> tensa_core::Result<()> {
+    if let Some(res) = encode_cold_fa2_attention(ops, ws, cfg, batch, attn_mode) {
+        return res;
+    }
+    match attn_mode {
+        LayerAttentionMode::ColdFa2Single { .. } | LayerAttentionMode::ColdFa2Varlen { .. } => {
+            Ok(())
+        }
         LayerAttentionMode::WarmPagedFa2 { spans } => {
             for sp in spans {
                 paged_ops.paged_gqa_prefill_fa2_bf16(

@@ -18,7 +18,7 @@ use crate::{
     error::{LmTrainError, Result},
     lora::RopeCache,
     model::CausalLmModel,
-    paged_kv::{KvCacheDType, PagedKvCache},
+    paged_kv::PagedKvCache,
     shared_bridge::SharedLoraOverlay,
 };
 
@@ -338,7 +338,7 @@ pub(super) fn eval_prompt_last_logits<B: Backend>(
     )?;
     batch.barrier()?;
 
-    let attn_mode = if kv_cache.kv_dtype() == KvCacheDType::Bf16 && s >= 8 {
+    let attn_mode = if s >= 8 {
         LayerAttentionMode::ColdFa2Single { q_len: s }
     } else {
         LayerAttentionMode::PagedDecode
