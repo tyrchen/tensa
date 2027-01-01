@@ -6,7 +6,11 @@
 //! - Zero-im2col 1×1 pointwise Conv2d fast path lowered directly into 4×4 SIMD [`linear_batch`]
 //! - Spatial-tiled im2col lowering into [`linear_batch`] for both `conv1d_f32` and `conv2d_f32`
 
-use crate::simd::linear_batch;
+use crate::{
+    conv_winograd::conv2d_winograd_3x3_s1_p1,
+    packed_gemm::{EpilogueAct, linear_batch_packed, pack_rhs_f32, packed_rhs_len},
+    simd::linear_batch,
+};
 
 /// Shape and stride parameters for 1D convolution (`[C, L]` channels-first layout).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,16 +396,33 @@ pub fn depthwise_conv2d_f32(
 /// General 2D convolution over `[C_in, H_in, W_in]` -> `[C_out, H_out, W_out]` with weights
 /// `[C_out, C_in / groups, K_h, K_w]` and optional bias `[C_out]`.
 ///
-/// Includes:
+/// Automatically dispatches to:
 /// - Depthwise fast path (`groups == in_channels == out_channels`)
-/// - Pointwise `1×1, stride=1, pad=0` fast path (skips im2col coordinate math completely)
-/// - Spatial-tiled im2col lowering into 4×4 register-tiled SIMD GEMM [`linear_batch`]
+/// - Winograd `F(2×2, 3×3)` (`2.25×` MAC reduction) for `3×3, stride=1, pad=1, dilation=1`
+/// - Pointwise `1×1, stride=1, pad=0` fast gather + packed `4×8` outer-product SIMD GEMM
+/// - Spatial-tiled im2col + packed `4×8` outer-product SIMD GEMM
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 pub fn conv2d_f32(
     input: &[f32],
     weight: &[f32],
     bias: Option<&[f32]>,
     p: Conv2dParams,
+    out: &mut [f32],
+    scratch: &mut Vec<f32>,
+) {
+    conv2d_f32_fused(input, weight, bias, p, EpilogueAct::None, out, scratch);
+}
+
+/// General 2D convolution with fused epilogue activation ([`EpilogueAct`]) applied in L1
+/// registers during tile writeback (eliminating separate activation memory passes).
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[allow(clippy::too_many_arguments)]
+pub fn conv2d_f32_fused(
+    input: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    p: Conv2dParams,
+    act: EpilogueAct,
     out: &mut [f32],
     scratch: &mut Vec<f32>,
 ) {
@@ -413,10 +434,34 @@ pub fn conv2d_f32(
     }
     if p.groups == p.in_channels && p.groups == p.out_channels {
         depthwise_conv2d_f32(input, weight, bias, p, out);
+        match act {
+            EpilogueAct::None => {}
+            EpilogueAct::Relu => crate::simd::relu_inplace(out),
+            EpilogueAct::Relu6 => crate::simd::relu6_inplace(out),
+        }
         return;
     }
     let (oh, ow) = p.out_hw();
     if oh == 0 || ow == 0 {
+        return;
+    }
+
+    // Automatic Winograd F(2x2, 3x3) fast path (2.25x fewer MACs)
+    if p.groups == 1
+        && p.kernel_h == 3
+        && p.kernel_w == 3
+        && p.stride_h == 1
+        && p.stride_w == 1
+        && p.pad_h == 1
+        && p.pad_w == 1
+        && p.dilation_h == 1
+        && p.dilation_w == 1
+        && p.in_channels >= 16
+        && p.out_channels >= 16
+        && oh >= 4
+        && ow >= 4
+    {
+        conv2d_winograd_3x3_s1_p1(input, weight, bias, p, act, out, scratch);
         return;
     }
 
@@ -431,10 +476,14 @@ pub fn conv2d_f32(
     const TILE_SPATIAL: usize = 64;
     let col_len = TILE_SPATIAL * patch_dim;
     let tile_out_len = TILE_SPATIAL * c_out_g;
-    if scratch.len() < col_len + tile_out_len {
-        scratch.resize(col_len + tile_out_len, 0.0);
+    let w_pack_len = packed_rhs_len(c_out_g, patch_dim);
+    let needed = col_len + tile_out_len + w_pack_len;
+    if scratch.len() < needed {
+        scratch.resize(needed, 0.0);
     }
-    let (col_buf, tile_out_buf) = scratch.split_at_mut(col_len);
+    let (col_buf, rest) = scratch.split_at_mut(col_len);
+    let (tile_out_buf, w_pack_buf) = rest.split_at_mut(tile_out_len);
+    let w_pack_buf = &mut w_pack_buf[..w_pack_len];
 
     let is_pointwise_1x1 = p.kernel_h == 1
         && p.kernel_w == 1
@@ -448,6 +497,7 @@ pub fn conv2d_f32(
         let oc_base = g * c_out_g;
         let w_g = &weight[oc_base * patch_dim..(oc_base + c_out_g) * patch_dim];
         let b_g = bias.map(|bs| &bs[oc_base..oc_base + c_out_g]);
+        pack_rhs_f32(w_g, c_out_g, patch_dim, w_pack_buf);
 
         let mut pos = 0usize;
         while pos < out_hw {
@@ -495,16 +545,17 @@ pub fn conv2d_f32(
             }
 
             let tile_out = &mut tile_out_buf[..tile_n * c_out_g];
-            linear_batch(
+            linear_batch_packed(
                 &col_buf[..tile_n * patch_dim],
                 patch_dim,
                 tile_n,
                 patch_dim,
-                w_g,
+                w_pack_buf,
                 c_out_g,
                 b_g,
                 tile_out,
                 false,
+                act,
             );
 
             for t in 0..tile_n {
@@ -661,5 +712,79 @@ mod tests {
             }
         }
         assert!((o_dw[25 + 2 * 5 + 2] - acc).abs() < 1e-5);
+    }
+
+    #[test]
+    fn conv2d_winograd_3x3_and_fused_epilogue_match_naive() {
+        let p = Conv2dParams {
+            in_channels: 17,
+            out_channels: 19,
+            in_h: 7,
+            in_w: 9,
+            kernel_h: 3,
+            kernel_w: 3,
+            stride_h: 1,
+            stride_w: 1,
+            pad_h: 1,
+            pad_w: 1,
+            dilation_h: 1,
+            dilation_w: 1,
+            groups: 1,
+        };
+        let hw = p.in_h * p.in_w;
+        let x: Vec<f32> = (0..p.in_channels * hw)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.13)
+            .collect();
+        let w: Vec<f32> = (0..p.out_channels * p.in_channels * 9)
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.09)
+            .collect();
+        let b: Vec<f32> = (0..p.out_channels)
+            .map(|i| (i as f32) * 0.07 - 0.5)
+            .collect();
+
+        let mut got = vec![0.0f32; p.out_channels * hw];
+        let mut scratch = Vec::new();
+        conv2d_f32(&x, &w, Some(&b), p, &mut got, &mut scratch);
+
+        let mut got_relu6 = vec![0.0f32; p.out_channels * hw];
+        conv2d_f32_fused(
+            &x,
+            &w,
+            Some(&b),
+            p,
+            EpilogueAct::Relu6,
+            &mut got_relu6,
+            &mut scratch,
+        );
+
+        for oc in 0..p.out_channels {
+            for y in 0..p.in_h {
+                for x_i in 0..p.in_w {
+                    let mut acc = b[oc];
+                    for ic in 0..p.in_channels {
+                        for ky in 0..3 {
+                            let iy = y as isize + ky as isize - 1;
+                            if iy < 0 || iy >= p.in_h as isize {
+                                continue;
+                            }
+                            for kx in 0..3 {
+                                let ix = x_i as isize + kx as isize - 1;
+                                if ix >= 0 && ix < p.in_w as isize {
+                                    acc += x[ic * hw + (iy as usize) * p.in_w + ix as usize]
+                                        * w[(oc * p.in_channels + ic) * 9 + ky * 3 + kx];
+                                }
+                            }
+                        }
+                    }
+                    let idx = oc * hw + y * p.in_w + x_i;
+                    assert!(
+                        (got[idx] - acc).abs() < 1e-4,
+                        "winograd mismatch at ({oc},{y},{x_i}): {} vs {acc}",
+                        got[idx]
+                    );
+                    assert!((got_relu6[idx] - acc.clamp(0.0, 6.0)).abs() < 1e-4);
+                }
+            }
+        }
     }
 }

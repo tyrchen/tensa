@@ -21,7 +21,10 @@ use core::f32::consts::{LN_2, LOG2_E, SQRT_2};
 use pulp::{Arch, Simd, WithSimd};
 
 use crate::math::{bf16_bits_to_f32, f32_to_bf16_bits};
-pub use crate::simd_act::*;
+pub use crate::{
+    packed_gemm::{EpilogueAct, linear_batch_packed, pack_rhs_f32, packed_rhs_len},
+    simd_act::*,
+};
 
 /// Returns `true` when compiled with WebAssembly `simd128` enabled.
 #[must_use]

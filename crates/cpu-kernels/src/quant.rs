@@ -14,7 +14,10 @@ use core::arch::wasm32::{f32x4, f32x4_convert_i32x4, f32x4_extract_lane, f32x4_s
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use crate::simd::fma_x4;
-use crate::{math::bf16_bits_to_f32, simd::linear_batch};
+use crate::{
+    math::bf16_bits_to_f32,
+    packed_gemm::{EpilogueAct, linear_batch_packed, pack_rhs_f32, packed_rhs_len},
+};
 
 /// Number of output rows dequantized per L2-resident tile during batched Q4/Q8 GEMM.
 const QUANT_TILE_ROWS: usize = 16;
@@ -90,7 +93,7 @@ pub fn dequant_row_q8(q_row: &[i8], scale: f32, dst: &mut [f32]) {
 }
 
 /// Dequantizes one offset-binary 4-bit group-quantized row (`val = (nibble as i32 - 8) * scale`)
-/// into `dst[..cols]`.
+/// into `dst[..cols]` (16-nibble SIMD128 vectorized on `wasm32`).
 #[inline]
 pub fn dequant_row_q4_group(
     packed_row: &[u8],
@@ -102,15 +105,24 @@ pub fn dequant_row_q4_group(
     if cols == 0 || group_size == 0 || dst.len() < cols {
         return;
     }
-    for (g, &sc) in scales_row.iter().enumerate() {
-        let k0 = g * group_size;
-        let k1 = (k0 + group_size).min(cols);
-        let mut k = k0;
-        while k + 1 < k1 {
-            let byte = packed_row[k >> 1];
-            dst[k] = ((byte & 0x0f) as i32 - 8) as f32 * sc;
-            dst[k + 1] = ((byte >> 4) as i32 - 8) as f32 * sc;
-            k += 2;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        crate::quant_sdot::dequant_row_q4_group_simd128(
+            packed_row, scales_row, cols, group_size, dst,
+        );
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        for (g, &sc) in scales_row.iter().enumerate() {
+            let k0 = g * group_size;
+            let k1 = (k0 + group_size).min(cols);
+            let mut k = k0;
+            while k + 1 < k1 {
+                let byte = packed_row[k >> 1];
+                dst[k] = ((byte & 0x0f) as i32 - 8) as f32 * sc;
+                dst[k + 1] = ((byte >> 4) as i32 - 8) as f32 * sc;
+                k += 2;
+            }
         }
     }
 }
@@ -221,12 +233,26 @@ pub fn linear_q8_per_channel_batch_with_scratch(
         return;
     }
 
-    let tile_w_len = QUANT_TILE_ROWS * in_dim;
-    let tile_o_len = t_len * QUANT_TILE_ROWS;
-    if scratch.len() < tile_w_len + tile_o_len {
-        scratch.resize(tile_w_len + tile_o_len, 0.0);
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        target_feature = "relaxed-simd"
+    ))]
+    if t_len >= 4 && in_dim >= 16 {
+        crate::quant_sdot::linear_q8_per_channel_batch_sdot(
+            x, x_stride, t_len, in_dim, w_i8, scales, out_dim, bias, out, accumulate,
+        );
+        return;
     }
-    let (w_tile, o_tile) = scratch.split_at_mut(tile_w_len);
+
+    let tile_w_len = QUANT_TILE_ROWS * in_dim;
+    let tile_p_len = packed_rhs_len(QUANT_TILE_ROWS, in_dim);
+    let tile_o_len = t_len * QUANT_TILE_ROWS;
+    if scratch.len() < tile_w_len + tile_p_len + tile_o_len {
+        scratch.resize(tile_w_len + tile_p_len + tile_o_len, 0.0);
+    }
+    let (w_tile, rest) = scratch.split_at_mut(tile_w_len);
+    let (w_pack, o_tile) = rest.split_at_mut(tile_p_len);
 
     let mut r0 = 0usize;
     while r0 < out_dim {
@@ -239,18 +265,21 @@ pub fn linear_q8_per_channel_batch_with_scratch(
                 &mut w_tile[dr * in_dim..(dr + 1) * in_dim],
             );
         }
+        let p_len = packed_rhs_len(nr, in_dim);
+        pack_rhs_f32(&w_tile[..nr * in_dim], nr, in_dim, &mut w_pack[..p_len]);
         let b_slice = bias.map(|bs| &bs[r0..r0 + nr]);
         let tile_out = &mut o_tile[..t_len * nr];
-        linear_batch(
+        linear_batch_packed(
             x,
             x_stride,
             t_len,
             in_dim,
-            &w_tile[..nr * in_dim],
+            &w_pack[..p_len],
             nr,
             b_slice,
             tile_out,
             false,
+            EpilogueAct::None,
         );
         for t in 0..t_len {
             let src = &tile_out[t * nr..(t + 1) * nr];
@@ -381,14 +410,29 @@ pub fn linear_q4_group_batch(
         return;
     }
 
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        target_feature = "relaxed-simd"
+    ))]
+    if t_len >= 4 && in_dim.is_multiple_of(group_size) && group_size.is_multiple_of(16) {
+        crate::quant_sdot::linear_q4_group_batch_sdot(
+            x, x_stride, t_len, in_dim, w_packed, scales, group_size, out_dim, bias, out,
+            accumulate,
+        );
+        return;
+    }
+
     let bytes_per_row = in_dim / 2;
     let groups_per_row = in_dim.div_ceil(group_size);
     let tile_w_len = QUANT_TILE_ROWS * in_dim;
+    let tile_p_len = packed_rhs_len(QUANT_TILE_ROWS, in_dim);
     let tile_o_len = t_len * QUANT_TILE_ROWS;
-    if scratch.len() < tile_w_len + tile_o_len {
-        scratch.resize(tile_w_len + tile_o_len, 0.0);
+    if scratch.len() < tile_w_len + tile_p_len + tile_o_len {
+        scratch.resize(tile_w_len + tile_p_len + tile_o_len, 0.0);
     }
-    let (w_tile, o_tile) = scratch.split_at_mut(tile_w_len);
+    let (w_tile, rest) = scratch.split_at_mut(tile_w_len);
+    let (w_pack, o_tile) = rest.split_at_mut(tile_p_len);
 
     let mut r0 = 0usize;
     while r0 < out_dim {
@@ -403,18 +447,21 @@ pub fn linear_q4_group_batch(
                 &mut w_tile[dr * in_dim..(dr + 1) * in_dim],
             );
         }
+        let p_len = packed_rhs_len(nr, in_dim);
+        pack_rhs_f32(&w_tile[..nr * in_dim], nr, in_dim, &mut w_pack[..p_len]);
         let b_slice = bias.map(|bs| &bs[r0..r0 + nr]);
         let tile_out = &mut o_tile[..t_len * nr];
-        linear_batch(
+        linear_batch_packed(
             x,
             x_stride,
             t_len,
             in_dim,
-            &w_tile[..nr * in_dim],
+            &w_pack[..p_len],
             nr,
             b_slice,
             tile_out,
             false,
+            EpilogueAct::None,
         );
         for t in 0..t_len {
             let src = &tile_out[t * nr..(t + 1) * nr];
