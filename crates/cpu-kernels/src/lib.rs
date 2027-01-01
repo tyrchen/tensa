@@ -17,8 +17,10 @@
 
 pub mod attn;
 pub mod audio;
+mod audio_whisper;
 pub mod binary;
 pub mod conv;
+mod conv_transpose;
 mod conv_winograd;
 pub mod math;
 pub mod norm;

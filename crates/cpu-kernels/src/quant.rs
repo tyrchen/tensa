@@ -12,6 +12,7 @@
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{f32x4, f32x4_convert_i32x4, f32x4_extract_lane, f32x4_splat, i32x4};
 
+pub use crate::quant_sdot::{QuantizedActivationsI8, quantize_activations_group_i8};
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use crate::simd::fma_x4;
 use crate::{
@@ -476,6 +477,94 @@ pub fn linear_q4_group_batch(
         }
         r0 += nr;
     }
+}
+
+/// Prepares [`QuantizedActivationsI8`] for shared Q4 projections (e.g. Transformer `Q`, `K`, `V`).
+///
+/// Under WebAssembly `relaxed-simd`, quantizes `x[t_len, in_dim]` into signed INT8 once so all
+/// projections reuse it with zero redundant quantization. On baseline WASM and native targets,
+/// records only shape metadata in `O(1)` with zero activation quantization overhead.
+#[inline]
+pub fn prepare_q4_activations_i8(
+    x: &[f32],
+    x_stride: usize,
+    t_len: usize,
+    in_dim: usize,
+    group_size: usize,
+    dst: &mut QuantizedActivationsI8,
+) {
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        target_feature = "relaxed-simd"
+    ))]
+    if t_len >= 4 && in_dim.is_multiple_of(group_size) && group_size.is_multiple_of(16) {
+        quantize_activations_group_i8(x, x_stride, t_len, in_dim, group_size, dst);
+        return;
+    }
+    let _ = (x, x_stride);
+    dst.t_len = t_len;
+    dst.in_dim = in_dim;
+    dst.group_size = group_size;
+}
+
+/// Batch group-quantized signed 4-bit linear layer reusing pre-quantized activations from
+/// [`prepare_q4_activations_i8`] / [`quantize_activations_group_i8`].
+///
+/// Under WebAssembly `relaxed-simd`, dispatches directly to the 2-row × 4-token `SDOT`/`VNNI`
+/// microkernel without re-quantizing `x`; on other targets falls back transparently to
+/// [`linear_q4_group_batch`].
+#[allow(clippy::too_many_arguments)]
+pub fn linear_q4_group_batch_prequant(
+    x: &[f32],
+    x_stride: usize,
+    xq: &QuantizedActivationsI8,
+    w_packed: &[u8],
+    scales: &[f32],
+    out_dim: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+    accumulate: bool,
+    scratch: &mut Vec<f32>,
+) {
+    if xq.t_len == 0
+        || out_dim == 0
+        || xq.in_dim == 0
+        || xq.group_size == 0
+        || !xq.in_dim.is_multiple_of(2)
+        || !xq.group_size.is_multiple_of(2)
+    {
+        return;
+    }
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        target_feature = "relaxed-simd"
+    ))]
+    if xq.t_len >= 4
+        && xq.in_dim.is_multiple_of(xq.group_size)
+        && xq.group_size.is_multiple_of(16)
+        && xq.data.len() >= xq.t_len * xq.in_dim
+    {
+        crate::quant_sdot::linear_q4_group_batch_sdot_prequant(
+            xq, w_packed, scales, out_dim, bias, out, accumulate,
+        );
+        return;
+    }
+    linear_q4_group_batch(
+        x,
+        x_stride,
+        xq.t_len,
+        xq.in_dim,
+        w_packed,
+        scales,
+        xq.group_size,
+        out_dim,
+        bias,
+        out,
+        accumulate,
+        scratch,
+    );
 }
 
 /// Single-vector 4D Vector-Quantized linear projection (`codebook`: `[num_codes, 4]`,

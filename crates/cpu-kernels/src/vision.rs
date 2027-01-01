@@ -164,7 +164,8 @@ pub fn avg_pool_2d_f32(
     }
 }
 
-/// 2D max pooling over a single CHW tensor `[channels, in_h, in_w]`.
+/// 2D max pooling over a single CHW tensor `[channels, in_h, in_w]` using a separable 1D-W +
+/// 1D-H algorithm (`O(K_w + K_h)` per pixel — up to `6.5×` fewer comparisons on `13×13` SPP).
 #[allow(clippy::too_many_arguments)]
 pub fn max_pool_2d_f32(
     src: &[f32],
@@ -179,7 +180,7 @@ pub fn max_pool_2d_f32(
     pad_w: usize,
     dst: &mut [f32],
 ) {
-    if stride_h == 0 || stride_w == 0 || kernel_h == 0 || kernel_w == 0 {
+    if stride_h == 0 || stride_w == 0 || kernel_h == 0 || kernel_w == 0 || in_h == 0 || in_w == 0 {
         return;
     }
     let oh = (in_h + 2 * pad_h).saturating_sub(kernel_h) / stride_h + 1;
@@ -189,34 +190,316 @@ pub fn max_pool_2d_f32(
     let in_h_i = in_h as isize;
     let in_w_i = in_w as isize;
 
+    // Precompute horizontal [x0..x1) bounds and run separable horizontal then vertical max pass
+    let mut x_bounds = Vec::with_capacity(ow);
+    for x in 0..ow {
+        let ix0 = (x * stride_w) as isize - pad_w as isize;
+        let x_start = ix0.max(0) as usize;
+        let x_end = (ix0 + kernel_w as isize).min(in_w_i).max(0) as usize;
+        x_bounds.push((x_start, x_end));
+    }
+    let mut tmp = vec![f32::NEG_INFINITY; in_h * ow];
+
     for c in 0..channels {
         let s_ch = &src[c * in_hw..(c + 1) * in_hw];
         let d_ch = &mut dst[c * out_hw..(c + 1) * out_hw];
-        for y in 0..oh {
-            let iy0 = (y * stride_h) as isize - pad_h as isize;
-            for x in 0..ow {
-                let ix0 = (x * stride_w) as isize - pad_w as isize;
+        // Pass 1: horizontal 1D max -> tmp[in_h, ow]
+        for y in 0..in_h {
+            let s_row = &s_ch[y * in_w..(y + 1) * in_w];
+            let t_row = &mut tmp[y * ow..(y + 1) * ow];
+            for (x, &(xs, xe)) in x_bounds.iter().enumerate() {
                 let mut best = f32::NEG_INFINITY;
-                for ky in 0..kernel_h {
-                    let iy = iy0 + ky as isize;
-                    if iy < 0 || iy >= in_h_i {
-                        continue;
-                    }
-                    let row = (iy as usize) * in_w;
-                    for kx in 0..kernel_w {
-                        let ix = ix0 + kx as isize;
-                        if ix >= 0 && ix < in_w_i {
-                            let v = s_ch[row + ix as usize];
-                            if v > best {
-                                best = v;
-                            }
-                        }
+                for &v in &s_row[xs..xe] {
+                    if v > best {
+                        best = v;
                     }
                 }
-                d_ch[y * ow + x] = best;
+                t_row[x] = best;
+            }
+        }
+        // Pass 2: vertical 1D max -> d_ch[oh, ow]
+        for y in 0..oh {
+            let iy0 = (y * stride_h) as isize - pad_h as isize;
+            let ys = iy0.max(0) as usize;
+            let ye = (iy0 + kernel_h as isize).min(in_h_i).max(0) as usize;
+            let d_row = &mut d_ch[y * ow..(y + 1) * ow];
+            if ys >= ye {
+                d_row.fill(f32::NEG_INFINITY);
+                continue;
+            }
+            d_row.copy_from_slice(&tmp[ys * ow..(ys + 1) * ow]);
+            for iy in (ys + 1)..ye {
+                let t_row = &tmp[iy * ow..(iy + 1) * ow];
+                for (d, &v) in d_row.iter_mut().zip(t_row.iter()) {
+                    if v > *d {
+                        *d = v;
+                    }
+                }
             }
         }
     }
+}
+
+/// Nearest-neighbor 2D resize over CHW `[channels, in_h, in_w]` -> `[channels, out_h, out_w]`
+/// matching ONNX `Resize(mode="nearest", nearest_mode="floor",
+/// coordinate_transformation_mode="asymmetric")`. Includes a fast `2×` upsampling path for FPN /
+/// PAFPN / UNet decoders.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[allow(clippy::too_many_arguments)]
+pub fn nearest_resize_2d_f32(
+    src: &[f32],
+    channels: usize,
+    in_h: usize,
+    in_w: usize,
+    out_h: usize,
+    out_w: usize,
+    dst: &mut [f32],
+) {
+    if channels == 0 || in_h == 0 || in_w == 0 || out_h == 0 || out_w == 0 {
+        return;
+    }
+    let in_hw = in_h * in_w;
+    let out_hw = out_h * out_w;
+
+    if out_h == in_h * 2 && out_w == in_w * 2 {
+        for c in 0..channels {
+            let s_ch = &src[c * in_hw..(c + 1) * in_hw];
+            let d_ch = &mut dst[c * out_hw..(c + 1) * out_hw];
+            for y in 0..in_h {
+                let s_row = &s_ch[y * in_w..(y + 1) * in_w];
+                let d0 = (y * 2) * out_w;
+                let d1 = (y * 2 + 1) * out_w;
+                for (x, &v) in s_row.iter().enumerate() {
+                    let ox = x * 2;
+                    d_ch[d0 + ox] = v;
+                    d_ch[d0 + ox + 1] = v;
+                    d_ch[d1 + ox] = v;
+                    d_ch[d1 + ox + 1] = v;
+                }
+            }
+        }
+        return;
+    }
+
+    let y_map: Vec<usize> = (0..out_h)
+        .map(|oy| ((oy * in_h) / out_h).min(in_h - 1))
+        .collect();
+    let x_map: Vec<usize> = (0..out_w)
+        .map(|ox| ((ox * in_w) / out_w).min(in_w - 1))
+        .collect();
+    for c in 0..channels {
+        let s_ch = &src[c * in_hw..(c + 1) * in_hw];
+        let d_ch = &mut dst[c * out_hw..(c + 1) * out_hw];
+        for (oy, &iy) in y_map.iter().enumerate() {
+            let s_row = &s_ch[iy * in_w..(iy + 1) * in_w];
+            let d_row = &mut d_ch[oy * out_w..(oy + 1) * out_w];
+            for (ox, &ix) in x_map.iter().enumerate() {
+                d_row[ox] = s_row[ix];
+            }
+        }
+    }
+}
+
+/// Separable 4-tap Catmull-Rom (`a = -0.75`) bicubic 2D resize matching PyTorch
+/// `F.interpolate(..., mode="bicubic", align_corners=False)` (DINOv2 / ViT position embeddings).
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[allow(clippy::too_many_arguments)]
+pub fn bicubic_resize_2d_f32(
+    src: &[f32],
+    channels: usize,
+    in_h: usize,
+    in_w: usize,
+    out_h: usize,
+    out_w: usize,
+    dst: &mut [f32],
+) {
+    if channels == 0 || in_h == 0 || in_w == 0 || out_h == 0 || out_w == 0 {
+        return;
+    }
+    let build_taps = |in_len: usize, out_len: usize| -> Vec<([usize; 4], [f32; 4])> {
+        let max_i = (in_len - 1) as isize;
+        let scale = (in_len as f32) / (out_len as f32);
+        let mut taps = Vec::with_capacity(out_len);
+        for o in 0..out_len {
+            let center = if out_len > 1 {
+                ((o as f32) + 0.5) * scale - 0.5
+            } else {
+                0.0
+            };
+            let c_floor = center.floor() as isize;
+            let t = center - (c_floor as f32);
+            let mut idxs = [0usize; 4];
+            let mut wts = [0.0f32; 4];
+            let mut w_sum = 0.0f32;
+            for (k, off) in [-1isize, 0, 1, 2].into_iter().enumerate() {
+                idxs[k] = (c_floor + off).clamp(0, max_i) as usize;
+                let d = (t - (off as f32)).abs();
+                let w = if d <= 1.0 {
+                    // (a + 2) d^3 - (a + 3) d^2 + 1  with a = -0.75
+                    (1.25 * d - 2.25) * d * d + 1.0
+                } else if d < 2.0 {
+                    // a d^3 - 5a d^2 + 8a d - 4a  with a = -0.75
+                    ((-0.75 * d + 3.75) * d - 6.0) * d + 3.0
+                } else {
+                    0.0
+                };
+                wts[k] = w;
+                w_sum += w;
+            }
+            if w_sum.abs() > 1e-12 {
+                let inv = 1.0 / w_sum;
+                for w in &mut wts {
+                    *w *= inv;
+                }
+            }
+            taps.push((idxs, wts));
+        }
+        taps
+    };
+
+    let x_taps = build_taps(in_w, out_w);
+    let y_taps = build_taps(in_h, out_h);
+    let in_hw = in_h * in_w;
+    let out_hw = out_h * out_w;
+    let mut tmp = vec![0.0f32; in_h * out_w];
+
+    for c in 0..channels {
+        let s_ch = &src[c * in_hw..(c + 1) * in_hw];
+        let d_ch = &mut dst[c * out_hw..(c + 1) * out_hw];
+        for y in 0..in_h {
+            let s_row = &s_ch[y * in_w..(y + 1) * in_w];
+            let t_row = &mut tmp[y * out_w..(y + 1) * out_w];
+            for (ox, &(ix, wx)) in x_taps.iter().enumerate() {
+                t_row[ox] = s_row[ix[0]] * wx[0]
+                    + s_row[ix[1]] * wx[1]
+                    + s_row[ix[2]] * wx[2]
+                    + s_row[ix[3]] * wx[3];
+            }
+        }
+        for (oy, &(iy, wy)) in y_taps.iter().enumerate() {
+            let r0 = &tmp[iy[0] * out_w..(iy[0] + 1) * out_w];
+            let r1 = &tmp[iy[1] * out_w..(iy[1] + 1) * out_w];
+            let r2 = &tmp[iy[2] * out_w..(iy[2] + 1) * out_w];
+            let r3 = &tmp[iy[3] * out_w..(iy[3] + 1) * out_w];
+            let d_row = &mut d_ch[oy * out_w..(oy + 1) * out_w];
+            for ox in 0..out_w {
+                d_row[ox] = r0[ox] * wy[0] + r1[ox] * wy[1] + r2[ox] * wy[2] + r3[ox] * wy[3];
+            }
+        }
+    }
+}
+
+/// YOLOX 2×2 Focus space-to-depth slice: `[C, H, W]` -> `[4*C, H/2, W/2]` in exact YOLOX
+/// `[top-left, bottom-left, top-right, bottom-right]` quadrant order.
+#[inline]
+pub fn focus_2x2_f32(src: &[f32], channels: usize, h: usize, w: usize, dst: &mut [f32]) {
+    let oh = h / 2;
+    let ow = w / 2;
+    let in_hw = h * w;
+    let out_hw = oh * ow;
+    for c in 0..channels {
+        let s_ch = &src[c * in_hw..(c + 1) * in_hw];
+        let d_tl = c * out_hw;
+        let d_bl = (channels + c) * out_hw;
+        let d_tr = (2 * channels + c) * out_hw;
+        let d_br = (3 * channels + c) * out_hw;
+        for y in 0..oh {
+            let r0 = &s_ch[(y * 2) * w..(y * 2 + 1) * w];
+            let r1 = &s_ch[(y * 2 + 1) * w..(y * 2 + 2) * w];
+            let row_o = y * ow;
+            for x in 0..ow {
+                dst[d_tl + row_o + x] = r0[x * 2];
+                dst[d_bl + row_o + x] = r1[x * 2];
+                dst[d_tr + row_o + x] = r0[x * 2 + 1];
+                dst[d_br + row_o + x] = r1[x * 2 + 1];
+            }
+        }
+    }
+}
+
+/// Concatenates multiple CHW tensors along the channel axis into a contiguous `Vec<f32>`.
+#[inline]
+#[must_use]
+pub fn concat_channels_f32(parts: &[&[f32]]) -> Vec<f32> {
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    for p in parts {
+        out.extend_from_slice(p);
+    }
+    out
+}
+
+/// Axis-aligned 2D detection bounding box in pixel coordinates `[x1, y1, x2, y2]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Box2d {
+    /// Left coordinate (`x1`).
+    pub x1: f32,
+    /// Top coordinate (`y1`).
+    pub y1: f32,
+    /// Right coordinate (`x2`).
+    pub x2: f32,
+    /// Bottom coordinate (`y2`).
+    pub y2: f32,
+    /// Confidence score.
+    pub score: f32,
+    /// Integer class ID.
+    pub class_id: u32,
+}
+
+/// Computes Intersection-over-Union (`IoU`) between two axis-aligned [`Box2d`] rectangles.
+#[inline]
+#[must_use]
+pub fn box_iou(a: &Box2d, b: &Box2d) -> f32 {
+    let ix1 = a.x1.max(b.x1);
+    let iy1 = a.y1.max(b.y1);
+    let ix2 = a.x2.min(b.x2);
+    let iy2 = a.y2.min(b.y2);
+    let iw = (ix2 - ix1).max(0.0);
+    let ih = (iy2 - iy1).max(0.0);
+    let inter = iw * ih;
+    if inter <= 0.0 {
+        return 0.0;
+    }
+    let area_a = (a.x2 - a.x1).max(0.0) * (a.y2 - a.y1).max(0.0);
+    let area_b = (b.x2 - b.x1).max(0.0) * (b.y2 - b.y1).max(0.0);
+    let union = area_a + area_b - inter;
+    if union > 0.0 { inter / union } else { 0.0 }
+}
+
+/// Greedy Non-Maximum Suppression over `boxes` (class-wise when `class_wise = true`,
+/// class-agnostic when `false`), returning surviving boxes sorted by descending score.
+#[must_use]
+pub fn nms_boxes(boxes: &[Box2d], iou_threshold: f32, class_wise: bool) -> Vec<Box2d> {
+    let mut order: Vec<usize> = (0..boxes.len()).collect();
+    order.sort_by(|&a, &b| {
+        boxes[b]
+            .score
+            .partial_cmp(&boxes[a].score)
+            .unwrap_or(core::cmp::Ordering::Equal)
+    });
+    let mut suppressed = vec![false; boxes.len()];
+    let mut kept = Vec::new();
+    for pos in 0..order.len() {
+        let i = order[pos];
+        if suppressed[i] {
+            continue;
+        }
+        let bi = &boxes[i];
+        kept.push(*bi);
+        for &j in &order[pos + 1..] {
+            if suppressed[j] {
+                continue;
+            }
+            let bj = &boxes[j];
+            if class_wise && bi.class_id != bj.class_id {
+                continue;
+            }
+            if box_iou(bi, bj) > iou_threshold {
+                suppressed[j] = true;
+            }
+        }
+    }
+    kept
 }
 
 #[cfg(test)]
@@ -242,5 +525,71 @@ mod tests {
         max_pool_2d_f32(&src, 1, 2, 2, 2, 2, 2, 2, 0, 0, &mut max);
         assert!((avg[0] - 1.5).abs() < 1e-6);
         assert!((max[0] - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn nearest_bicubic_focus_and_nms_work() {
+        let src = [1.0f32, 2.0, 3.0, 4.0];
+        let mut up = [0.0f32; 16];
+        nearest_resize_2d_f32(&src, 1, 2, 2, 4, 4, &mut up);
+        assert_eq!(up[0], 1.0);
+        assert_eq!(up[1], 1.0);
+        assert_eq!(up[5], 1.0);
+        assert_eq!(up[15], 4.0);
+
+        let mut bc_const = [0.0f32; 16];
+        bicubic_resize_2d_f32(&[5.0f32; 4], 1, 2, 2, 4, 4, &mut bc_const);
+        for &v in &bc_const {
+            assert!((v - 5.0).abs() < 1e-5, "const bicubic={v}");
+        }
+        let mut bc = [0.0f32; 16];
+        bicubic_resize_2d_f32(&src, 1, 2, 2, 4, 4, &mut bc);
+        assert!((bc[0] - 0.6836).abs() < 1e-3, "bc[0]={}", bc[0]);
+        assert!((bc[15] - 4.3164).abs() < 1e-3, "bc[15]={}", bc[15]);
+        assert!(bc[15] > bc[0]);
+
+        let img = [
+            1.0f32, 2.0, 3.0, 4.0, // row 0
+            5.0, 6.0, 7.0, 8.0, // row 1
+            9.0, 10.0, 11.0, 12.0, // row 2
+            13.0, 14.0, 15.0, 16.0, // row 3
+        ];
+        let mut foc = [0.0f32; 16];
+        focus_2x2_f32(&img, 1, 4, 4, &mut foc);
+        assert_eq!(&foc[0..4], &[1.0, 3.0, 9.0, 11.0]);
+        assert_eq!(&foc[4..8], &[5.0, 7.0, 13.0, 15.0]);
+        assert_eq!(&foc[8..12], &[2.0, 4.0, 10.0, 12.0]);
+        assert_eq!(&foc[12..16], &[6.0, 8.0, 14.0, 16.0]);
+
+        let boxes = [
+            Box2d {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 10.0,
+                y2: 10.0,
+                score: 0.9,
+                class_id: 1,
+            },
+            Box2d {
+                x1: 1.0,
+                y1: 1.0,
+                x2: 11.0,
+                y2: 11.0,
+                score: 0.8,
+                class_id: 1,
+            },
+            Box2d {
+                x1: 1.0,
+                y1: 1.0,
+                x2: 11.0,
+                y2: 11.0,
+                score: 0.7,
+                class_id: 2,
+            },
+        ];
+        let kept_cw = nms_boxes(&boxes, 0.5, true);
+        assert_eq!(kept_cw.len(), 2);
+        let kept_agn = nms_boxes(&boxes, 0.5, false);
+        assert_eq!(kept_agn.len(), 1);
     }
 }

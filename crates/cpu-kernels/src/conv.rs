@@ -6,10 +6,12 @@
 //! - Zero-im2col 1×1 pointwise Conv2d fast path lowered directly into 4×4 SIMD [`linear_batch`]
 //! - Spatial-tiled im2col lowering into [`linear_batch`] for both `conv1d_f32` and `conv2d_f32`
 
+pub use crate::conv_transpose::{
+    ConvTranspose1dParams, ConvTranspose2dParams, conv_transpose_1d_f32, conv_transpose_2d_f32,
+};
 use crate::{
     conv_winograd::conv2d_winograd_3x3_s1_p1,
     packed_gemm::{EpilogueAct, linear_batch_packed, pack_rhs_f32, packed_rhs_len},
-    simd::linear_batch,
 };
 
 /// Shape and stride parameters for 1D convolution (`[C, L]` channels-first layout).
@@ -89,7 +91,7 @@ pub fn depthwise_conv1d_f32(
 
 /// General 1D convolution over `[C_in, L_in]` -> `[C_out, L_out]` with weights
 /// `[C_out, C_in / groups, K]` and optional bias `[C_out]`, lowered via spatial-tiled im2col
-/// into the 4×4 register-tiled SIMD GEMM [`linear_batch`].
+/// into the `4×8` packed outer-product SIMD GEMM ([`linear_batch_packed`]).
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 pub fn conv1d_f32(
     input: &[f32],
@@ -97,6 +99,23 @@ pub fn conv1d_f32(
     bias: Option<&[f32]>,
     p: Conv1dParams,
     out: &mut [f32],
+) {
+    let mut scratch = Vec::new();
+    conv1d_f32_fused_with_scratch(input, weight, bias, p, EpilogueAct::None, out, &mut scratch);
+}
+
+/// General 1D convolution with fused epilogue activation ([`EpilogueAct`]) and caller-reused
+/// `scratch` buffer, lowered onto `4×8` packed outer-product SIMD GEMM ([`linear_batch_packed`]).
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[allow(clippy::too_many_arguments)]
+pub fn conv1d_f32_fused_with_scratch(
+    input: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    p: Conv1dParams,
+    act: EpilogueAct,
+    out: &mut [f32],
+    scratch: &mut Vec<f32>,
 ) {
     if p.groups == 0
         || !p.in_channels.is_multiple_of(p.groups)
@@ -106,6 +125,13 @@ pub fn conv1d_f32(
     }
     if p.groups == p.in_channels && p.groups == p.out_channels {
         depthwise_conv1d_f32(input, weight, bias, p, out);
+        match act {
+            EpilogueAct::None => {}
+            EpilogueAct::Relu => crate::simd::relu_inplace(out),
+            EpilogueAct::Relu6 => crate::simd::relu6_inplace(out),
+            EpilogueAct::Silu => crate::simd::silu_inplace(out),
+            EpilogueAct::GeluExact => crate::simd::gelu_exact_inplace(out),
+        }
         return;
     }
     let out_len = p.out_len();
@@ -120,17 +146,25 @@ pub fn conv1d_f32(
     // Fast zero-copy path for single-channel strided 1D convolution with pad=0, dilation=1
     // (e.g. STFT basis Conv1d `[258, 1, 256]`).
     if p.groups == 1 && c_in_g == 1 && p.padding == 0 && p.dilation == 1 {
-        let mut tile_out = vec![0.0f32; out_len * c_out_g];
-        linear_batch(
+        let w_pack_len = packed_rhs_len(c_out_g, p.kernel_size);
+        let t_out_len = out_len * c_out_g;
+        if scratch.len() < w_pack_len + t_out_len {
+            scratch.resize(w_pack_len + t_out_len, 0.0);
+        }
+        let (w_pack, tile_out_all) = scratch.split_at_mut(w_pack_len);
+        let tile_out = &mut tile_out_all[..t_out_len];
+        pack_rhs_f32(weight, c_out_g, p.kernel_size, w_pack);
+        linear_batch_packed(
             input,
             p.stride,
             out_len,
             p.kernel_size,
-            weight,
+            w_pack,
             c_out_g,
             bias,
-            &mut tile_out,
+            tile_out,
             false,
+            act,
         );
         for t in 0..out_len {
             let row = &tile_out[t * c_out_g..(t + 1) * c_out_g];
@@ -143,8 +177,16 @@ pub fn conv1d_f32(
 
     const TILE_L: usize = 64;
     let tile_cap = out_len.min(TILE_L);
-    let mut col_buf = vec![0.0f32; tile_cap * patch_dim];
-    let mut tile_out = vec![0.0f32; tile_cap * c_out_g];
+    let col_len = tile_cap * patch_dim;
+    let tile_out_len = tile_cap * c_out_g;
+    let w_pack_len = packed_rhs_len(c_out_g, patch_dim);
+    let needed = col_len + tile_out_len + w_pack_len;
+    if scratch.len() < needed {
+        scratch.resize(needed, 0.0);
+    }
+    let (col_buf, rest) = scratch.split_at_mut(col_len);
+    let (tile_out_buf, w_pack_all) = rest.split_at_mut(tile_out_len);
+    let w_pack = &mut w_pack_all[..w_pack_len];
 
     let pad = p.padding as isize;
     let stride = p.stride as isize;
@@ -156,6 +198,7 @@ pub fn conv1d_f32(
         let oc_base = g * c_out_g;
         let w_g = &weight[oc_base * patch_dim..(oc_base + c_out_g) * patch_dim];
         let b_g = bias.map(|bs| &bs[oc_base..oc_base + c_out_g]);
+        pack_rhs_f32(w_g, c_out_g, patch_dim, w_pack);
 
         let mut pos = 0usize;
         while pos < out_len {
@@ -187,17 +230,18 @@ pub fn conv1d_f32(
                 }
             }
 
-            let t_out = &mut tile_out[..tn * c_out_g];
-            linear_batch(
+            let t_out = &mut tile_out_buf[..tn * c_out_g];
+            linear_batch_packed(
                 &col_buf[..tn * patch_dim],
                 patch_dim,
                 tn,
                 patch_dim,
-                w_g,
+                w_pack,
                 c_out_g,
                 b_g,
                 t_out,
                 false,
+                act,
             );
             for t in 0..tn {
                 let s = pos + t;
@@ -305,6 +349,16 @@ pub fn depthwise_conv2d_f32(
         && p.dilation_w == 1
         && oh >= 3
         && ow >= 3;
+    let fast_3x3_s2 = p.kernel_h == 3
+        && p.kernel_w == 3
+        && p.stride_h == 2
+        && p.stride_w == 2
+        && p.pad_h == 1
+        && p.pad_w == 1
+        && p.dilation_h == 1
+        && p.dilation_w == 1
+        && oh >= 3
+        && ow >= 3;
 
     for c in 0..p.in_channels {
         let in_c = &input[c * in_hw..(c + 1) * in_hw];
@@ -364,6 +418,70 @@ pub fn depthwise_conv2d_f32(
             for y in 1..oh - 1 {
                 out_c[y * ow] = eval_border(y, 0);
                 out_c[y * ow + (ow - 1)] = eval_border(y, ow - 1);
+            }
+            continue;
+        }
+
+        if fast_3x3_s2 {
+            let (w0, w1, w2) = (w_c[0], w_c[1], w_c[2]);
+            let (w3, w4, w5) = (w_c[3], w_c[4], w_c[5]);
+            let (w6, w7, w8) = (w_c[6], w_c[7], w_c[8]);
+            // Safe interior where 2*y + 1 < in_h and 2*x + 1 < in_w: zero boundary checks.
+            let y_end = (p.in_h / 2).min(oh);
+            let x_end = (p.in_w / 2).min(ow);
+            for y in 1..y_end {
+                let iy = y * 2;
+                let r_top = &in_c[(iy - 1) * p.in_w..iy * p.in_w];
+                let r_mid = &in_c[iy * p.in_w..(iy + 1) * p.in_w];
+                let r_bot = &in_c[(iy + 1) * p.in_w..(iy + 2) * p.in_w];
+                let d_row = &mut out_c[y * ow..(y + 1) * ow];
+                for (x, slot) in d_row.iter_mut().enumerate().take(x_end).skip(1) {
+                    let ix = x * 2;
+                    *slot = b
+                        + r_top[ix - 1] * w0
+                        + r_top[ix] * w1
+                        + r_top[ix + 1] * w2
+                        + r_mid[ix - 1] * w3
+                        + r_mid[ix] * w4
+                        + r_mid[ix + 1] * w5
+                        + r_bot[ix - 1] * w6
+                        + r_bot[ix] * w7
+                        + r_bot[ix + 1] * w8;
+                }
+            }
+            let eval_border = |y: usize, x: usize| -> f32 {
+                let iy0 = (y * 2) as isize - 1;
+                let ix0 = (x * 2) as isize - 1;
+                let mut acc = b;
+                for ky in 0..3 {
+                    let iy = iy0 + ky as isize;
+                    if iy < 0 || iy >= in_h_i {
+                        continue;
+                    }
+                    let row_off = (iy as usize) * p.in_w;
+                    let w_row = ky * 3;
+                    for kx in 0..3 {
+                        let ix = ix0 + kx as isize;
+                        if ix >= 0 && ix < in_w_i {
+                            acc = in_c[row_off + ix as usize].mul_add(w_c[w_row + kx], acc);
+                        }
+                    }
+                }
+                acc
+            };
+            for (x, slot) in out_c.iter_mut().enumerate().take(ow) {
+                *slot = eval_border(0, x);
+            }
+            for y in y_end..oh {
+                for x in 0..ow {
+                    out_c[y * ow + x] = eval_border(y, x);
+                }
+            }
+            for y in 1..y_end {
+                out_c[y * ow] = eval_border(y, 0);
+                for x in x_end..ow {
+                    out_c[y * ow + x] = eval_border(y, x);
+                }
             }
             continue;
         }
@@ -438,6 +556,8 @@ pub fn conv2d_f32_fused(
             EpilogueAct::None => {}
             EpilogueAct::Relu => crate::simd::relu_inplace(out),
             EpilogueAct::Relu6 => crate::simd::relu6_inplace(out),
+            EpilogueAct::Silu => crate::simd::silu_inplace(out),
+            EpilogueAct::GeluExact => crate::simd::gelu_exact_inplace(out),
         }
         return;
     }
@@ -446,7 +566,8 @@ pub fn conv2d_f32_fused(
         return;
     }
 
-    // Automatic Winograd F(2x2, 3x3) fast path (2.25x fewer MACs)
+    // Automatic Winograd F(2x2, 3x3) fast path (2.25x fewer MACs; in_channels >= 8 covers YOLOX
+    // 12->16 stem)
     if p.groups == 1
         && p.kernel_h == 3
         && p.kernel_w == 3
@@ -456,7 +577,7 @@ pub fn conv2d_f32_fused(
         && p.pad_w == 1
         && p.dilation_h == 1
         && p.dilation_w == 1
-        && p.in_channels >= 16
+        && p.in_channels >= 8
         && p.out_channels >= 16
         && oh >= 4
         && ow >= 4
@@ -783,6 +904,63 @@ mod tests {
                         got[idx]
                     );
                     assert!((got_relu6[idx] - acc.clamp(0.0, 6.0)).abs() < 1e-4);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn depthwise_conv2d_3x3_stride2_even_and_odd_match_naive() {
+        for (in_h, in_w) in [(8usize, 8usize), (7, 9)] {
+            let c = 3;
+            let p = Conv2dParams {
+                in_channels: c,
+                out_channels: c,
+                in_h,
+                in_w,
+                kernel_h: 3,
+                kernel_w: 3,
+                stride_h: 2,
+                stride_w: 2,
+                pad_h: 1,
+                pad_w: 1,
+                dilation_h: 1,
+                dilation_w: 1,
+                groups: c,
+            };
+            let (oh, ow) = p.out_hw();
+            let x: Vec<f32> = (0..c * in_h * in_w)
+                .map(|i| ((i % 17) as f32 - 8.0) * 0.2)
+                .collect();
+            let w: Vec<f32> = (0..c * 9).map(|i| (i as f32) * 0.1 - 1.0).collect();
+            let b: Vec<f32> = (0..c).map(|i| (i as f32) * 0.3).collect();
+            let mut got = vec![0.0f32; c * oh * ow];
+            depthwise_conv2d_f32(&x, &w, Some(&b), p, &mut got);
+
+            for ch in 0..c {
+                for y in 0..oh {
+                    for x_i in 0..ow {
+                        let mut acc = b[ch];
+                        for ky in 0..3 {
+                            let iy = (y * 2) as isize + ky as isize - 1;
+                            if iy < 0 || iy >= in_h as isize {
+                                continue;
+                            }
+                            for kx in 0..3 {
+                                let ix = (x_i * 2) as isize + kx as isize - 1;
+                                if ix >= 0 && ix < in_w as isize {
+                                    acc += x[ch * in_h * in_w + (iy as usize) * in_w + ix as usize]
+                                        * w[ch * 9 + ky * 3 + kx];
+                                }
+                            }
+                        }
+                        let idx = ch * oh * ow + y * ow + x_i;
+                        assert!(
+                            (got[idx] - acc).abs() < 1e-5,
+                            "dw s2 ({in_h}x{in_w}) mismatch at ({ch},{y},{x_i}): {} vs {acc}",
+                            got[idx]
+                        );
+                    }
                 }
             }
         }

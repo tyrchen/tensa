@@ -9,10 +9,14 @@
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{f32x4, f32x4_add, f32x4_max, f32x4_min, f32x4_splat};
 
+use crate::math::{gelu_exact, silu};
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use crate::simd::{fma_x4, store_v4};
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use crate::simd_act::{gelu_exact_x4, silu_x4};
 
-/// Fused elementwise activation applied during GEMM / Conv2d tile writeback in L1 registers.
+/// Fused elementwise activation applied during GEMM / Conv1d / Conv2d tile writeback in L1
+/// registers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EpilogueAct {
     /// Identity (no activation).
@@ -22,14 +26,20 @@ pub enum EpilogueAct {
     Relu,
     /// `clamp(x, 0.0, 6.0)`.
     Relu6,
+    /// `x / (1 + exp(-x))` (YOLOX / SwiGLU / Modern CNNs).
+    Silu,
+    /// Exact erf-based `0.5 * x * (1 + erf(x / sqrt(2)))` (Whisper / BERT / DINOv2).
+    GeluExact,
 }
 
 #[inline(always)]
-fn apply_epilogue_scalar(v: f32, act: EpilogueAct) -> f32 {
+pub(crate) fn apply_epilogue_scalar(v: f32, act: EpilogueAct) -> f32 {
     match act {
         EpilogueAct::None => v,
         EpilogueAct::Relu => v.max(0.0),
         EpilogueAct::Relu6 => v.clamp(0.0, 6.0),
+        EpilogueAct::Silu => silu(v),
+        EpilogueAct::GeluExact => gelu_exact(v),
     }
 }
 
@@ -116,6 +126,8 @@ pub fn linear_batch_packed(
                 EpilogueAct::None => v,
                 EpilogueAct::Relu => f32x4_max(v, zero),
                 EpilogueAct::Relu6 => f32x4_min(f32x4_max(v, zero), six),
+                EpilogueAct::Silu => silu_x4(v),
+                EpilogueAct::GeluExact => gelu_exact_x4(v),
             }
         };
 

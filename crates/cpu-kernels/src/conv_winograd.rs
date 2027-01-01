@@ -3,17 +3,11 @@
 
 use crate::{
     conv::Conv2dParams,
-    packed_gemm::{EpilogueAct, linear_batch_packed, pack_rhs_f32, packed_rhs_len},
+    packed_gemm::{
+        EpilogueAct, apply_epilogue_scalar as apply_act, linear_batch_packed, pack_rhs_f32,
+        packed_rhs_len,
+    },
 };
-
-#[inline(always)]
-fn apply_act(v: f32, act: EpilogueAct) -> f32 {
-    match act {
-        EpilogueAct::None => v,
-        EpilogueAct::Relu => v.max(0.0),
-        EpilogueAct::Relu6 => v.clamp(0.0, 6.0),
-    }
-}
 
 /// Transforms a `3×3` filter `[C_out, C_in, 3, 3]` into 16 packed Winograd planes
 /// `[16, packed_rhs_len(C_out, C_in)]`.

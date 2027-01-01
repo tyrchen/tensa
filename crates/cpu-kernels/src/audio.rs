@@ -4,6 +4,10 @@
 
 use core::{f32::consts::PI as PI_F32, f64::consts::PI as PI_F64};
 
+pub use crate::audio_whisper::{
+    STFT512_HOP, Stft512, WHISPER_HOP_LENGTH, WHISPER_N_BINS, WHISPER_N_FFT, WHISPER_N_MELS,
+    WHISPER_SAMPLE_RATE, WhisperLogMel80,
+};
 use crate::math::{ln_f64, powf_f64, sin_cos_f64, sin_cos_fast};
 
 /// Standard 512-point FFT length (`2^9`).

@@ -920,4 +920,33 @@ mod tests {
         assert!((sum - 1.0).abs() < 1e-5);
         assert!(probs[2] > probs[3] && probs[3] > probs[1]);
     }
+
+    #[test]
+    fn activations_layer_scale_and_channel_shuffle_work() {
+        let mut t = [-3.0f32, -0.5, 0.0, 0.5, 3.0];
+        tanh_inplace(&mut t);
+        for (&got, x) in t.iter().zip([-3.0f32, -0.5, 0.0, 0.5, 3.0]) {
+            assert!((got - x.tanh()).abs() < 1e-3);
+        }
+
+        let mut p = [-2.0f32, 3.0, -4.0, 5.0];
+        prelu_inplace(&mut p, 0.25);
+        assert_eq!(p, [-0.5, 3.0, -1.0, 5.0]);
+
+        let mut dst = [1.0f32, 2.0, 3.0, 4.0];
+        let x = [10.0f32, 20.0, 30.0, 40.0];
+        let gamma = [0.5f32, 0.25];
+        layer_scale_add_residual_f32(&mut dst, &x, &gamma, 2);
+        assert_eq!(dst, [6.0, 7.0, 18.0, 14.0]);
+
+        let src = [
+            1.0f32, 10.0, // c0
+            2.0, 20.0, // c1
+            3.0, 30.0, // c2
+            4.0, 40.0, // c3
+        ];
+        let mut shuf = [0.0f32; 8];
+        channel_shuffle_2d_f32(&src, 4, 2, 2, &mut shuf);
+        assert_eq!(shuf, [1.0, 10.0, 3.0, 30.0, 2.0, 20.0, 4.0, 40.0]);
+    }
 }
