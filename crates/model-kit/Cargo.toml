@@ -20,10 +20,11 @@ cuda = ["dep:tensa-cuda", "tensa-ops/cuda"]
 half.workspace = true
 safetensors.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tensa-core.workspace = true
 tensa-cuda = { workspace = true, optional = true }
 tensa-hub.workspace = true
-tensa-ops = { workspace = true, default-features = false, features = ["infer-bf16", "infer-f16"] }
+tensa-ops = { workspace = true, default-features = false, features = ["infer-bf16", "infer-f16", "train-vision"] }
 thiserror.workspace = true
 tracing.workspace = true
 

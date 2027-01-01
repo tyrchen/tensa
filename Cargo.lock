@@ -8657,6 +8657,7 @@ dependencies = [
  "proptest",
  "safetensors",
  "serde",
+ "serde_json",
  "tempfile",
  "tensa-core",
  "tensa-cpu",

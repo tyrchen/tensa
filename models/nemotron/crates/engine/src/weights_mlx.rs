@@ -419,8 +419,11 @@ impl<B: Backend> NemotronWeightBackend<B> for MlxAffineWeights<B> {
                 )?;
                 Ok(())
             }
-            SharedLinearWeight::Marlin(_) => Err(NemotronError::InvalidArgument(
-                "embedding table cannot use Marlin-repacked weights".to_owned(),
+            SharedLinearWeight::Marlin(_)
+            | SharedLinearWeight::BlockFp8 { .. }
+            | SharedLinearWeight::NvFp4 { .. }
+            | SharedLinearWeight::Gguf { .. } => Err(NemotronError::InvalidArgument(
+                "embedding table cannot use Marlin/BlockFp8/NvFp4/Gguf linear weights".to_owned(),
             )),
         }
     }

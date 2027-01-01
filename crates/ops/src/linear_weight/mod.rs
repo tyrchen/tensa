@@ -1,19 +1,31 @@
-//! Shared linear projection weight representation (`BF16` / MLX affine `Q4`–`Q8` / Marlin
-//! `Q4`–`Q8`) and load-time quantization policy (`clade:DES-479`).
+//! Unified all-format linear projection weight representation (`BF16`, MLX affine `Q4`–`Q8`,
+//! Marlin `Q4`/`Q8`, 2D `BlockFp8`, NVIDIA `NvFp4`, native `Gguf`), opt-in zero-overhead
+//! [`RuntimeLoraOverlay<B>`], and load-time quantization policy (`clade:DES-479`, `clade:RFC-176`).
 //!
-//! Consolidates the load-time BF16→Q8/Q4 quantization, MLX→Marlin tile repacking, linear forward
-//! dispatch, and fused `lm_head_argmax` dispatch patterns previously duplicated across
-//! `tensa-nemotron`, `tensa-gemma4-backbone`, and other inference engines.
+//! [`SharedLinearWeight<B>`] is a concrete enum with zero virtual dispatch and zero heap
+//! allocations on hot forward paths. Existing `Bf16`, `Quant`, and `Marlin` paths retain identical
+//! kernel launch sequences, while `BlockFp8`, `NvFp4`, and `Gguf` dispatch directly to the
+//! optimized GPU kernels in [`crate::SharedGgufOps`] and [`crate::SharedNvfpOps`].
 #![forbid(unsafe_code)]
+
+mod lora;
+mod nvfp_weight;
 
 use std::{fmt, str::FromStr};
 
+pub use lora::{RuntimeLoraOverlay, UnifiedLinearOps};
+pub use nvfp_weight::NvfpWeight;
 use serde::{Deserialize, Serialize};
 use tensa_core::{
-    Backend, BackendError, DeviceBuffer, QuantWeight, Result, quantize_bf16_mlx_affine,
+    Backend, BackendError, BlockFp8Weight, DeviceBuffer, QuantWeight, Result,
+    quantize_bf16_mlx_affine,
 };
 
-use crate::quant_ops::{MarlinAffineWeight, SharedQuantOps, should_repack_affine_marlin};
+use self::lora::DenseLinearBackend;
+use crate::{
+    gguf_quant::GgufWeight,
+    quant_ops::{MarlinAffineWeight, SharedQuantOps, should_repack_affine_marlin},
+};
 
 /// Optional load-time quantization policy for dense BF16 projections (such as `lm_head` or
 /// Attention `q/k/v/o` projections left in BF16 inside mixed-precision NVFP4/FP8 checkpoints).
@@ -83,10 +95,10 @@ impl FromStr for LoadTimeQuantBits {
     }
 }
 
-/// A 2D inference projection weight `[out_dim, in_dim]` stored on GPU as dense BF16, row-major
-/// MLX affine `Q4`/`Q5`/`Q6`/`Q8`, or load-time Marlin tile-repacked `Q4`/`Q8`.
+/// A concrete 2D inference projection weight `[out_dim, in_dim]` stored on device across all
+/// first-class Tensa weight formats with zero virtual dispatch.
 pub enum SharedLinearWeight<B: Backend> {
-    /// Row-major BF16 matrix `[out_dim, in_dim]`.
+    /// Row-major dense BF16 matrix `[out_dim, in_dim]`.
     Bf16 {
         /// Device buffer containing `out_dim * in_dim` BF16 values.
         buf: B::Buffer,
@@ -99,6 +111,22 @@ pub enum SharedLinearWeight<B: Backend> {
     Quant(QuantWeight<B>),
     /// Marlin tile-repacked affine `Q4`/`Q8` matrix for SM80+ Tensor Core GEMM/GEMV.
     Marlin(MarlinAffineWeight<B>),
+    /// 2D block-scaled `F8E4M3` (`128×128`) weight matrix with per-block `F32` `scale_inv`.
+    BlockFp8 {
+        /// Device-resident 2D block-scaled FP8 weight.
+        weight: BlockFp8Weight<B>,
+    },
+    /// Native NVIDIA NVFP4 `[1, 16]` (`E2M1` + `F8_E4M3` + `outer_scale`) weight matrix.
+    NvFp4 {
+        /// Device-resident row-major or Marlin-repacked NVFP4 weight.
+        weight: NvfpWeight<B>,
+    },
+    /// Native packed GGUF quantized weight (`Q8_0`, `Q4_0`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`,
+    /// `IQ4_NL`, `IQ4_XS`).
+    Gguf {
+        /// Device-resident raw GGUF block weight.
+        weight: GgufWeight<B>,
+    },
 }
 
 impl<B: Backend> fmt::Debug for SharedLinearWeight<B> {
@@ -115,6 +143,18 @@ impl<B: Backend> fmt::Debug for SharedLinearWeight<B> {
             Self::Marlin(m) => f
                 .debug_tuple("SharedLinearWeight::Marlin")
                 .field(m)
+                .finish(),
+            Self::BlockFp8 { weight } => f
+                .debug_struct("SharedLinearWeight::BlockFp8")
+                .field("weight", weight)
+                .finish(),
+            Self::NvFp4 { weight } => f
+                .debug_struct("SharedLinearWeight::NvFp4")
+                .field("weight", weight)
+                .finish(),
+            Self::Gguf { weight } => f
+                .debug_struct("SharedLinearWeight::Gguf")
+                .field("weight", weight)
                 .finish(),
         }
     }
@@ -231,6 +271,34 @@ impl<B: Backend> SharedLinearWeight<B> {
         }))
     }
 
+    /// Wraps an already-allocated BF16 device buffer without re-uploading.
+    #[must_use]
+    pub const fn from_bf16_buffer(buf: B::Buffer, out_dim: usize, in_dim: usize) -> Self {
+        Self::Bf16 {
+            buf,
+            out_dim,
+            in_dim,
+        }
+    }
+
+    /// Wraps a device-resident 2D block-scaled FP8 weight.
+    #[must_use]
+    pub const fn from_block_fp8(weight: BlockFp8Weight<B>) -> Self {
+        Self::BlockFp8 { weight }
+    }
+
+    /// Wraps a device-resident NVFP4 `[1, 16]` weight.
+    #[must_use]
+    pub const fn from_nvfp4(weight: NvfpWeight<B>) -> Self {
+        Self::NvFp4 { weight }
+    }
+
+    /// Wraps a device-resident native packed GGUF weight.
+    #[must_use]
+    pub const fn from_gguf(weight: GgufWeight<B>) -> Self {
+        Self::Gguf { weight }
+    }
+
     /// Logical `(out_dim, in_dim)` matrix dimensions.
     #[must_use]
     pub const fn dims(&self) -> (usize, usize) {
@@ -240,6 +308,9 @@ impl<B: Backend> SharedLinearWeight<B> {
             } => (*out_dim, *in_dim),
             Self::Quant(q) => (q.out_dim as usize, q.in_dim as usize),
             Self::Marlin(m) => (m.out_dim as usize, m.in_dim as usize),
+            Self::BlockFp8 { weight } => (weight.out_dim as usize, weight.in_dim as usize),
+            Self::NvFp4 { weight } => (weight.out_dim, weight.in_dim),
+            Self::Gguf { weight } => (weight.out_dim as usize, weight.in_dim as usize),
         }
     }
 
@@ -250,6 +321,9 @@ impl<B: Backend> SharedLinearWeight<B> {
             Self::Bf16 { buf, .. } => buf.len_bytes(),
             Self::Quant(q) => q.memory_bytes(),
             Self::Marlin(m) => m.memory_bytes(),
+            Self::BlockFp8 { weight } => weight.memory_bytes(),
+            Self::NvFp4 { weight } => weight.memory_bytes(),
+            Self::Gguf { weight } => weight.memory_bytes(),
         }
     }
 
@@ -258,12 +332,178 @@ impl<B: Backend> SharedLinearWeight<B> {
     pub const fn as_bf16(&self) -> Option<&B::Buffer> {
         match self {
             Self::Bf16 { buf, .. } => Some(buf),
-            Self::Quant(_) | Self::Marlin(_) => None,
+            Self::Quant(_)
+            | Self::Marlin(_)
+            | Self::BlockFp8 { .. }
+            | Self::NvFp4 { .. }
+            | Self::Gguf { .. } => None,
         }
+    }
+
+    /// Encodes `out[m, out_dim] = x[m, in_dim] @ W^T` across ALL six storage formats (`Bf16`,
+    /// `Quant`, `Marlin`, `BlockFp8`, `NvFp4`, `Gguf`) with zero virtual dispatch, zero heap
+    /// allocations, and zero extra launches on non-LoRA hot paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if the required format-specific ops bundle is missing
+    /// or dimensions overflow, or propagates kernel dispatch errors.
+    pub fn encode_forward_bf16(
+        &self,
+        enc: &mut B::Batch,
+        ops: &UnifiedLinearOps<'_, B>,
+        x_bf16: B::View<'_>,
+        out_bf16: B::View<'_>,
+        m: usize,
+    ) -> Result<()> {
+        const K: &str = "SharedLinearWeight::encode_forward_bf16";
+        if m == 0 {
+            return Ok(());
+        }
+        match self {
+            Self::Bf16 {
+                buf,
+                out_dim,
+                in_dim,
+            } => match ops.dense {
+                DenseLinearBackend::Dense(dense) => {
+                    if let Some(qops) = ops.quant
+                        && qops.linear_bf16_cuda(
+                            enc,
+                            B::reborrow(x_bf16),
+                            buf.view(),
+                            B::reborrow(out_bf16),
+                            m,
+                            *in_dim,
+                            *out_dim,
+                        )?
+                    {
+                        return Ok(());
+                    }
+                    dense.linear_bf16(
+                        enc,
+                        x_bf16,
+                        buf.view(),
+                        None,
+                        out_bf16,
+                        m,
+                        *in_dim,
+                        *out_dim,
+                        ops.allow_nax,
+                    )
+                }
+                DenseLinearBackend::Train(train) => train.bf16_gemm_nt(
+                    enc,
+                    B::reborrow(x_bf16),
+                    buf.view(),
+                    None,
+                    B::reborrow(x_bf16),
+                    out_bf16,
+                    m,
+                    *out_dim,
+                    *in_dim,
+                    false,
+                ),
+            },
+            Self::Quant(q) => {
+                if let Some(qops) = ops.quant {
+                    let m_u = u32::try_from(m).map_err(|_| BackendError::InvalidArgs {
+                        kernel: K,
+                        reason: format!("m ({m}) exceeds u32"),
+                    })?;
+                    qops.linear_affine_quantized(enc, x_bf16, q.as_view(), out_bf16, m_u)
+                } else if let DenseLinearBackend::Train(train) = ops.dense {
+                    train.qmm_nt_bf16(enc, x_bf16, q.as_view(), out_bf16, m, 1.0, 0.0)
+                } else {
+                    Err(BackendError::InvalidArgs {
+                        kernel: K,
+                        reason: "MLX Quant weight requires SharedQuantOps or SharedTrainOps in \
+                                 UnifiedLinearOps"
+                            .to_owned(),
+                    })
+                }
+            }
+            Self::Marlin(mw) => {
+                let qops = ops.quant.ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: "Marlin weight requires SharedQuantOps in UnifiedLinearOps".to_owned(),
+                })?;
+                let m_u = u32::try_from(m).map_err(|_| BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: format!("m ({m}) exceeds u32"),
+                })?;
+                qops.linear_marlin_affine(enc, x_bf16, mw.as_view(), out_bf16, m_u)
+            }
+            Self::BlockFp8 { weight } => {
+                let gops = ops.gguf.ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: "BlockFp8 weight requires SharedGgufOps in UnifiedLinearOps".to_owned(),
+                })?;
+                gops.linear_block_fp8_bf16(enc, x_bf16, weight.as_view(), out_bf16, m)
+            }
+            Self::NvFp4 { weight } => {
+                let nops = ops.nvfp.ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: "NvFp4 weight requires SharedNvfpOps in UnifiedLinearOps".to_owned(),
+                })?;
+                if weight.is_marlin {
+                    nops.linear_nvfp4_marlin(enc, x_bf16, weight.as_view(), out_bf16, m, false)
+                } else {
+                    nops.linear_nvfp4(enc, x_bf16, weight.as_view(), out_bf16, m, false)
+                }
+            }
+            Self::Gguf { weight } => {
+                let gops = ops.gguf.ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: "Gguf weight requires SharedGgufOps in UnifiedLinearOps".to_owned(),
+                })?;
+                gops.linear_gguf_bf16(enc, x_bf16, weight.as_view(), out_bf16, m)
+            }
+        }
+    }
+
+    /// Encodes `out[m, out_dim] = x[m, in_dim] @ W^T (+ lora.scale * (x @ A^T) @ B^T)` using
+    /// caller-provided pre-allocated `lora_scratch` when `lora` is `Some`.
+    ///
+    /// When `lora` is `None`, delegates directly to [`Self::encode_forward_bf16`] with zero extra
+    /// kernel launches or scratch requirements.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if `lora` is `Some` without `lora_scratch`, if
+    /// dimensions/scratch sizes mismatch, or propagates base/LoRA kernel dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_forward_bf16_with_lora(
+        &self,
+        enc: &mut B::Batch,
+        ops: &UnifiedLinearOps<'_, B>,
+        x_bf16: B::View<'_>,
+        out_bf16: B::View<'_>,
+        m: usize,
+        lora: Option<&RuntimeLoraOverlay<B>>,
+        lora_scratch: Option<B::View<'_>>,
+    ) -> Result<()> {
+        self.encode_forward_bf16(enc, ops, B::reborrow(x_bf16), B::reborrow(out_bf16), m)?;
+        let Some(overlay) = lora else {
+            return Ok(());
+        };
+        if m == 0 || overlay.scale == 0.0 {
+            return Ok(());
+        }
+        let scratch = lora_scratch.ok_or_else(|| BackendError::InvalidArgs {
+            kernel: "SharedLinearWeight::encode_forward_bf16_with_lora",
+            reason: "pre-allocated lora_scratch view is required when RuntimeLoraOverlay is active"
+                .to_owned(),
+        })?;
+        let (out_dim, in_dim) = self.dims();
+        ops.encode_lora_overlay_bf16(enc, x_bf16, out_bf16, m, out_dim, in_dim, overlay, scratch)
     }
 
     /// Encodes `out[m, out_dim] = x[m, in_dim] @ W^T`, dispatching Marlin and MLX quantized paths
     /// via `quant_ops` and delegating dense BF16 to `bf16_linear`.
+    ///
+    /// Preserves exact backward-compatible kernel launch sequences for `Bf16`, `Quant`, and
+    /// `Marlin`. For `BlockFp8`, `NvFp4`, and `Gguf` weights, use [`Self::encode_forward_bf16`].
     ///
     /// # Errors
     ///
@@ -289,6 +529,7 @@ impl<B: Backend> SharedLinearWeight<B> {
             usize,
         ) -> Result<()>,
     {
+        const K: &str = "SharedLinearWeight::linear_bf16_with";
         match self {
             Self::Bf16 {
                 buf,
@@ -297,24 +538,32 @@ impl<B: Backend> SharedLinearWeight<B> {
             } => bf16_linear(enc, x_bf16, buf.view(), out_bf16, m, *in_dim, *out_dim),
             Self::Quant(q) => {
                 let m_u = u32::try_from(m).map_err(|_| BackendError::InvalidArgs {
-                    kernel: "SharedLinearWeight::linear_bf16_with",
+                    kernel: K,
                     reason: format!("m ({m}) exceeds u32"),
                 })?;
                 quant_ops.linear_affine_quantized(enc, x_bf16, q.as_view(), out_bf16, m_u)
             }
             Self::Marlin(mw) => {
                 let m_u = u32::try_from(m).map_err(|_| BackendError::InvalidArgs {
-                    kernel: "SharedLinearWeight::linear_bf16_with",
+                    kernel: K,
                     reason: format!("m ({m}) exceeds u32"),
                 })?;
                 quant_ops.linear_marlin_affine(enc, x_bf16, mw.as_view(), out_bf16, m_u)
+            }
+            Self::BlockFp8 { .. } | Self::NvFp4 { .. } | Self::Gguf { .. } => {
+                Err(BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: "BlockFp8/NvFp4/Gguf weights require \
+                             SharedLinearWeight::encode_forward_bf16 with UnifiedLinearOps"
+                        .to_owned(),
+                })
             }
         }
     }
 
     /// Encodes single-token fused `lm_head + argmax` (`4 B` D2H) when supported by this weight
-    /// storage (`Bf16` or row-major `Quant`). Returns `Ok(false)` for `Marlin` storage so callers
-    /// can cleanly fall back to full logits + argmax.
+    /// storage (`Bf16` or row-major `Quant`). Returns `Ok(false)` for `Marlin`, `BlockFp8`,
+    /// `NvFp4`, and `Gguf` storage so callers can cleanly fall back to full logits + argmax.
     ///
     /// # Errors
     ///
@@ -357,17 +606,9 @@ impl<B: Backend> SharedLinearWeight<B> {
                 )?;
                 Ok(true)
             }
-            Self::Marlin(_) => Ok(false),
-        }
-    }
-
-    /// Wraps an already-allocated BF16 device buffer without re-uploading.
-    #[must_use]
-    pub const fn from_bf16_buffer(buf: B::Buffer, out_dim: usize, in_dim: usize) -> Self {
-        Self::Bf16 {
-            buf,
-            out_dim,
-            in_dim,
+            Self::Marlin(_) | Self::BlockFp8 { .. } | Self::NvFp4 { .. } | Self::Gguf { .. } => {
+                Ok(false)
+            }
         }
     }
 }
