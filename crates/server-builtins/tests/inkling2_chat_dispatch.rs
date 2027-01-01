@@ -3,6 +3,8 @@
 //! checkpoint detection, and unified Prometheus `/metrics` (`clade:PLAN-121` Phase 3.4).
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::{
     sync::{
         Arc, Mutex,
@@ -13,16 +15,19 @@ use std::{
 
 use anyhow::{Context, Result};
 use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode, header},
+    body::to_bytes,
+    http::{StatusCode, header},
+};
+use common::{
+    assert_bad_requests, assert_tool_calls_all_protocols, fixtures::write_stub_hf_checkpoint,
+    get_text, new_test_server_state, post_json_bytes, post_json_value, post_raw_response, post_sse,
 };
 use serde_json::{Value, json};
 use tensa_inkling2::{
     ChatMessage, ChatRole, FinishReason, GenerationResult, ReasoningEffort, StreamDelta,
     ToolCallRecord, ToolDefinition,
 };
-use tensa_runtime::{ArtifactStore, JobManager, MemoryDriver, ModelManager, RuntimeConfig};
-use tensa_server::TensaServerState;
+use tensa_server::ShutdownSignal;
 use tensa_server_builtins::{
     TensaServerStateExt as _, build_platform_router,
     inkling2::{
@@ -31,31 +36,6 @@ use tensa_server_builtins::{
     },
 };
 use tokio::sync::mpsc;
-use tower::ServiceExt;
-
-#[derive(Debug)]
-struct DummyDriver;
-
-impl MemoryDriver for DummyDriver {
-    fn device_name(&self) -> String {
-        "test-gpu".to_owned()
-    }
-    fn device_kind(&self) -> tensa_core::DeviceKind {
-        tensa_core::DeviceKind::Metal
-    }
-    fn metal_tier(&self) -> Option<tensa_core::MetalTier> {
-        None
-    }
-    fn recommended_max_working_set_bytes(&self) -> u64 {
-        32 * 1024 * 1024 * 1024
-    }
-    fn current_allocated_bytes(&self) -> u64 {
-        0
-    }
-    fn reclaim(&self, drop_handle: Box<dyn FnOnce() + Send + 'static>) {
-        drop_handle();
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 enum MockMode {
@@ -92,14 +72,25 @@ impl MockInkling2Executor {
         }
     }
 
+    fn record(&self, input: &Inkling2ChatInput, cancel: &Arc<AtomicBool>) {
+        if let Ok(mut g) = self.last_cancel.lock() {
+            *g = Some(Arc::clone(cancel));
+        }
+        if let Ok(mut g) = self.calls.lock() {
+            g.push(RecordedCall {
+                effort: input.options.reasoning_effort,
+                tool_count: input.tools.len(),
+                message_count: input.messages.len(),
+                messages: input.messages.clone(),
+            });
+        }
+    }
+
     fn build_result(mode: MockMode, effort: ReasoningEffort) -> GenerationResult {
-        let thinking = if effort == ReasoningEffort::None {
-            String::new()
-        } else {
-            "analyzing loop state".to_owned()
-        };
         let mut res = GenerationResult::default();
-        res.thinking = thinking;
+        if effort != ReasoningEffort::None {
+            res.thinking = "analyzing loop state".to_owned();
+        }
         match mode {
             MockMode::ToolCall => {
                 res.tool_calls = vec![ToolCallRecord::new(
@@ -136,17 +127,7 @@ impl Inkling2Executor for MockInkling2Executor {
         input: Inkling2ChatInput,
         cancel: Arc<AtomicBool>,
     ) -> BoxFuture<'_, Result<GenerationResult, Inkling2ApiError>> {
-        if let Ok(mut g) = self.last_cancel.lock() {
-            *g = Some(Arc::clone(&cancel));
-        }
-        if let Ok(mut g) = self.calls.lock() {
-            g.push(RecordedCall {
-                effort: input.options.reasoning_effort,
-                tool_count: input.tools.len(),
-                message_count: input.messages.len(),
-                messages: input.messages.clone(),
-            });
-        }
+        self.record(&input, &cancel);
         let mode = self.mode;
         let metrics = Arc::clone(&self.metrics);
         Box::pin(async move {
@@ -164,17 +145,7 @@ impl Inkling2Executor for MockInkling2Executor {
         input: Inkling2ChatInput,
         cancel: Arc<AtomicBool>,
     ) -> BoxFuture<'_, Result<mpsc::Receiver<Inkling2StreamEvent>, Inkling2ApiError>> {
-        if let Ok(mut g) = self.last_cancel.lock() {
-            *g = Some(Arc::clone(&cancel));
-        }
-        if let Ok(mut g) = self.calls.lock() {
-            g.push(RecordedCall {
-                effort: input.options.reasoning_effort,
-                tool_count: input.tools.len(),
-                message_count: input.messages.len(),
-                messages: input.messages.clone(),
-            });
-        }
+        self.record(&input, &cancel);
         let mode = self.mode;
         let metrics = Arc::clone(&self.metrics);
         Box::pin(async move {
@@ -183,7 +154,6 @@ impl Inkling2Executor for MockInkling2Executor {
             }
             let (tx, rx) = mpsc::channel(32);
             if matches!(mode, MockMode::SlowStream) {
-                // Keep sender alive in background task until cancelled or receiver dropped.
                 tokio::spawn(async move {
                     let _ = tx
                         .send(Inkling2StreamEvent::Delta(StreamDelta::Text(
@@ -277,56 +247,40 @@ impl Inkling2Executor for MockInkling2Executor {
     }
 }
 
-fn build_router(
-    mode: MockMode,
-) -> Result<(
-    axum::Router,
-    Arc<MockInkling2Executor>,
-    Arc<Inkling2Metrics>,
-    tempfile::TempDir,
-)> {
-    let dir = tempfile::tempdir().context("tempdir")?;
-    let models = ModelManager::new(Arc::new(DummyDriver), RuntimeConfig::default());
-    let jobs = JobManager::new();
-    let artifacts = ArtifactStore::open(dir.path()).context("artifact store")?;
-    let state = TensaServerState::new(models, jobs, artifacts, "0.7.0-test");
+struct InklingHarness {
+    router: axum::Router,
+    exec: Arc<MockInkling2Executor>,
+    metrics: Arc<Inkling2Metrics>,
+    shutdown: ShutdownSignal,
+    _dir: tempfile::TempDir,
+}
+
+fn build_router(mode: MockMode) -> Result<InklingHarness> {
+    let (dir, state) = new_test_server_state("0.7.0-test")?;
+    let shutdown = state.shutdown_signal();
     let metrics = Arc::new(Inkling2Metrics::new());
     let exec = Arc::new(MockInkling2Executor::new(Arc::clone(&metrics), mode));
     let mut app = Inkling2AppState::with_executor(
         "inkling2",
         Arc::clone(&exec) as Arc<dyn Inkling2Executor>,
-        state.shutdown_signal(),
+        shutdown.clone(),
     );
     app.metrics = Arc::clone(&metrics);
-    let router = build_platform_router(state.with_inkling2_chat(app));
-    Ok((router, exec, metrics, dir))
-}
-
-async fn send_json(
-    router: &axum::Router,
-    uri: &str,
-    payload: Value,
-) -> Result<(StatusCode, Vec<u8>)> {
-    let req = Request::builder()
-        .method("POST")
-        .uri(uri)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(payload.to_string()))
-        .context("build request")?;
-    let resp = router.clone().oneshot(req).await.context("oneshot")?;
-    let status = resp.status();
-    let bytes = to_bytes(resp.into_body(), 1024 * 1024)
-        .await
-        .context("read body")?;
-    Ok((status, bytes.to_vec()))
+    Ok(InklingHarness {
+        router: build_platform_router(state.with_inkling2_chat(app)),
+        exec,
+        metrics,
+        shutdown,
+        _dir: dir,
+    })
 }
 
 #[tokio::test]
 async fn test_should_serve_openai_chat_json_and_sse() -> Result<()> {
-    let (router, exec, _metrics, _dir) = build_router(MockMode::Normal)?;
+    let h = build_router(MockMode::Normal)?;
 
-    let (status, bytes) = send_json(
-        &router,
+    let (status, body) = post_json_value(
+        &h.router,
         "/v1/chat/completions",
         json!({
             "model": "inkling2",
@@ -336,7 +290,6 @@ async fn test_should_serve_openai_chat_json_and_sse() -> Result<()> {
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    let body: Value = serde_json::from_slice(&bytes)?;
     assert_eq!(body["object"], "chat.completion");
     assert_eq!(body["model"], "inkling2");
     assert_eq!(body["choices"][0]["message"]["content"], "Hello Inkling-2!");
@@ -347,8 +300,8 @@ async fn test_should_serve_openai_chat_json_and_sse() -> Result<()> {
     assert_eq!(body["usage"]["prompt_tokens"], 30);
     assert_eq!(body["usage"]["completion_tokens"], 9);
 
-    let (status, bytes) = send_json(
-        &router,
+    let (status, sse) = post_sse(
+        &h.router,
         "/v1/chat/completions",
         json!({
             "model": "inkling2",
@@ -359,12 +312,15 @@ async fn test_should_serve_openai_chat_json_and_sse() -> Result<()> {
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    let sse = String::from_utf8(bytes)?;
     assert!(!sse.contains("reasoning_content"));
     assert!(sse.contains("Hello Inkling-2!"));
     assert!(sse.contains("data: [DONE]"));
 
-    let calls = exec.calls.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+    let calls = h
+        .exec
+        .calls
+        .lock()
+        .map_err(|_| anyhow::anyhow!("poisoned"))?;
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].effort, ReasoningEffort::High);
     assert_eq!(calls[1].effort, ReasoningEffort::None);
@@ -375,159 +331,38 @@ async fn test_should_serve_openai_chat_json_and_sse() -> Result<()> {
 
 #[tokio::test]
 async fn test_should_serve_tool_calls_across_openai_responses_and_anthropic() -> Result<()> {
-    let (router, _exec, _metrics, _dir) = build_router(MockMode::ToolCall)?;
-
-    // OpenAI Chat
-    let (status, bytes) = send_json(
-        &router,
-        "/v1/chat/completions",
-        json!({
-            "model": "inkling2",
-            "messages": [{"role": "user", "content": "Weather in Tokyo?"}],
-            "tools": [{
-                "type": "function",
-                "function": {
-                    "name": "get_weather",
-                    "description": "Get weather",
-                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
-                }
-            }]
-        }),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK);
-    let body: Value = serde_json::from_slice(&bytes)?;
-    assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
-    assert_eq!(
-        body["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
-        "get_weather"
-    );
-
-    // OpenAI Responses SSE with correlated function_call call_id
-    let (status, bytes) = send_json(
-        &router,
-        "/v1/responses",
-        json!({
-            "model": "inkling2",
-            "input": "Weather in Tokyo?",
-            "stream": true
-        }),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK);
-    let sse = String::from_utf8(bytes)?;
-    assert!(sse.contains("event: response.created"));
-    assert!(sse.contains("event: response.reasoning_summary_text.delta"));
-    assert!(sse.contains("event: response.output_item.done"));
-    assert!(sse.contains("event: response.completed"));
-    let mut emitted_call_id = None;
-    let mut completed_call_id = None;
-    for line in sse.lines() {
-        if let Some(raw) = line.strip_prefix("data: ")
-            && let Ok(val) = serde_json::from_str::<Value>(raw)
-        {
-            if val["type"] == "response.output_item.done" {
-                emitted_call_id = val["item"]["call_id"].as_str().map(str::to_owned);
-            } else if val["type"] == "response.completed" {
-                completed_call_id = val["response"]["output"]
-                    .as_array()
-                    .and_then(|arr| arr.iter().find(|it| it["type"] == "function_call"))
-                    .and_then(|it| it["call_id"].as_str())
-                    .map(str::to_owned);
-            }
-        }
-    }
-    assert!(emitted_call_id.is_some());
-    assert_eq!(emitted_call_id, completed_call_id);
-
-    // Anthropic Messages JSON + SSE + count_tokens
-    let (status, bytes) = send_json(
-        &router,
-        "/v1/messages",
-        json!({
-            "model": "inkling2",
-            "max_tokens": 128,
-            "messages": [{"role": "user", "content": "Weather in Tokyo?"}]
-        }),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK);
-    let anth: Value = serde_json::from_slice(&bytes)?;
-    assert_eq!(anth["stop_reason"], "tool_use");
-    assert_eq!(anth["content"][0]["type"], "thinking");
-    assert_eq!(anth["content"][1]["type"], "tool_use");
-    assert_eq!(anth["content"][1]["name"], "get_weather");
-
-    let (status, bytes) = send_json(
-        &router,
-        "/v1/messages",
-        json!({
-            "model": "inkling2",
-            "max_tokens": 128,
-            "stream": true,
-            "messages": [{"role": "user", "content": "Weather in Tokyo?"}]
-        }),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK);
-    let anth_sse = String::from_utf8(bytes)?;
-    assert!(anth_sse.contains("event: message_start"));
-    assert!(anth_sse.contains("thinking_delta"));
-    assert!(anth_sse.contains("input_json_delta"));
-    assert!(anth_sse.contains("event: message_delta"));
-    assert!(anth_sse.contains("event: message_stop"));
-
-    let (status, bytes) = send_json(
-        &router,
-        "/v1/messages/count_tokens",
-        json!({
-            "model": "inkling2",
-            "messages": [{"role": "user", "content": "hello"}]
-        }),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK);
-    let tok: Value = serde_json::from_slice(&bytes)?;
-    assert_eq!(tok["input_tokens"], 14);
-    Ok(())
+    let h = build_router(MockMode::ToolCall)?;
+    assert_tool_calls_all_protocols(&h.router, "inkling2", 14).await
 }
 
 #[tokio::test]
 async fn test_should_serve_completions_sse_and_expose_metrics() -> Result<()> {
-    let (router, _exec, metrics, _dir) = build_router(MockMode::Normal)?;
-    metrics.set_active_gpu_bytes(4_096);
+    let h = build_router(MockMode::Normal)?;
+    h.metrics.set_active_gpu_bytes(4_096);
 
-    let (status, bytes) = send_json(
-        &router,
+    let (status, body) = post_json_value(
+        &h.router,
         "/v1/completions",
         json!({ "model": "inkling2", "prompt": "hello " }),
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    let body: Value = serde_json::from_slice(&bytes)?;
     assert_eq!(body["object"], "text_completion");
     assert_eq!(body["choices"][0]["text"], "world");
 
-    let (status, bytes) = send_json(
-        &router,
+    let (status, sse) = post_sse(
+        &h.router,
         "/v1/completions",
         json!({ "model": "inkling2", "prompt": "hello ", "stream": true }),
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    let sse = String::from_utf8(bytes)?;
     assert!(sse.contains("\"object\":\"text_completion\""));
     assert!(sse.contains("\"text\":\"world\""));
     assert!(sse.contains("data: [DONE]"));
 
-    let req = Request::builder()
-        .method("GET")
-        .uri("/metrics")
-        .body(Body::empty())
-        .context("metrics req")?;
-    let resp = router.clone().oneshot(req).await.context("metrics")?;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let text = String::from_utf8(to_bytes(resp.into_body(), 1024 * 1024).await?.to_vec())?;
+    let (status, text) = get_text(&h.router, "/metrics").await?;
+    assert_eq!(status, StatusCode::OK);
     assert!(text.contains("inkling2_requests_total 2\n"));
     assert!(text.contains("inkling2_tokens_generated_total 2\n"));
     assert!(text.contains("inkling2_active_gpu_bytes 4096\n"));
@@ -536,28 +371,22 @@ async fn test_should_serve_completions_sse_and_expose_metrics() -> Result<()> {
 
 #[tokio::test]
 async fn test_should_trigger_cancellation_when_sse_client_disconnects() -> Result<()> {
-    let (router, exec, metrics, _dir) = build_router(MockMode::SlowStream)?;
-
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/chat/completions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            json!({
-                "model": "inkling2",
-                "messages": [{"role": "user", "content": "long generation"}],
-                "stream": true
-            })
-            .to_string(),
-        ))
-        .context("build req")?;
-    let resp = router.clone().oneshot(req).await.context("oneshot")?;
+    let h = build_router(MockMode::SlowStream)?;
+    let resp = post_raw_response(
+        &h.router,
+        "/v1/chat/completions",
+        json!({
+            "model": "inkling2",
+            "messages": [{"role": "user", "content": "long generation"}],
+            "stream": true
+        }),
+    )
+    .await?;
     assert_eq!(resp.status(), StatusCode::OK);
-
-    // Drop the response body immediately (simulating client disconnect mid-stream).
     drop(resp);
 
-    let cancel = exec
+    let cancel = h
+        .exec
         .last_cancel
         .lock()
         .map_err(|_| anyhow::anyhow!("poisoned"))?
@@ -567,34 +396,24 @@ async fn test_should_trigger_cancellation_when_sse_client_disconnects() -> Resul
         cancel.load(Ordering::Acquire),
         "dropping SSE response must trip cooperative cancel AtomicBool"
     );
-    let prom = metrics.render_prometheus();
-    assert!(
-        prom.contains("inkling2_in_flight_requests 0\n"),
-        "unexpected prometheus output:\n{prom}"
-    );
+    let prom = h.metrics.render_prometheus();
+    assert!(prom.contains("inkling2_in_flight_requests 0\n"), "{prom}");
     assert!(
         prom.contains("inkling2_requests_cancelled_total 1\n"),
-        "unexpected prometheus output:\n{prom}"
+        "{prom}"
     );
     Ok(())
 }
 
 #[tokio::test]
 async fn test_should_propagate_429_overload_loop_detected_and_validation() -> Result<()> {
-    // 429 Too Many Requests with Retry-After
-    let (router, _exec, metrics, _dir) = build_router(MockMode::Overloaded)?;
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/chat/completions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            json!({
-                "model": "inkling2",
-                "messages": [{"role": "user", "content": "hi"}]
-            })
-            .to_string(),
-        ))?;
-    let resp = router.clone().oneshot(req).await?;
+    let h = build_router(MockMode::Overloaded)?;
+    let resp = post_raw_response(
+        &h.router,
+        "/v1/chat/completions",
+        json!({ "model": "inkling2", "messages": [{"role": "user", "content": "hi"}] }),
+    )
+    .await?;
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         resp.headers()
@@ -602,107 +421,75 @@ async fn test_should_propagate_429_overload_loop_detected_and_validation() -> Re
             .and_then(|v| v.to_str().ok()),
         Some("1")
     );
-    // 429 failure must record failure (NOT client disconnect cancellation).
-    let prom = metrics.render_prometheus();
+    let prom = h.metrics.render_prometheus();
     assert!(prom.contains("inkling2_requests_cancelled_total 0\n"));
     assert!(prom.contains("inkling2_requests_failed_total 1\n"));
 
     // LoopDetected cleanly maps to "stop" / "end_turn"
-    let (loop_router, _exec, _m, _d2) = build_router(MockMode::LoopDetected)?;
-    let (status, bytes) = send_json(
-        &loop_router,
+    let lp = build_router(MockMode::LoopDetected)?;
+    let (status, body) = post_json_value(
+        &lp.router,
         "/v1/chat/completions",
         json!({ "model": "inkling2", "messages": [{"role": "user", "content": "repeat"}] }),
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    let body: Value = serde_json::from_slice(&bytes)?;
     assert_eq!(body["choices"][0]["finish_reason"], "stop");
 
-    let (status, bytes) = send_json(
-        &loop_router,
+    let (status, anth) = post_json_value(
+        &lp.router,
         "/v1/messages",
         json!({ "model": "inkling2", "max_tokens": 64, "messages": [{"role": "user", "content": "repeat"}] }),
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    let anth: Value = serde_json::from_slice(&bytes)?;
     assert_eq!(anth["stop_reason"], "end_turn");
 
     // Validation guards
-    let (status, _) = send_json(
-        &loop_router,
+    let (status, _) = post_json_bytes(
+        &lp.router,
         "/v1/chat/completions",
         json!({ "model": "unknown-model", "messages": [{"role": "user", "content": "hi"}] }),
     )
     .await?;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    let (status, _) = send_json(
-        &loop_router,
-        "/v1/chat/completions",
-        json!({ "model": "inkling2", "n": 2, "messages": [{"role": "user", "content": "hi"}] }),
+    assert_bad_requests(
+        &lp.router,
+        &[
+            (
+                "/v1/chat/completions",
+                json!({ "model": "inkling2", "n": 2, "messages": [{"role": "user", "content": "hi"}] }),
+            ),
+            (
+                "/v1/chat/completions",
+                json!({ "model": "inkling2", "reasoning_effort": "turbo", "messages": [{"role": "user", "content": "hi"}] }),
+            ),
+            (
+                "/v1/chat/completions",
+                json!({ "model": "inkling2", "messages": [{"role": "tool", "name": "bad name{x}", "content": "ok"}] }),
+            ),
+            (
+                "/v1/messages",
+                json!({
+                    "model": "inkling2",
+                    "max_tokens": 64,
+                    "thinking": { "type": "bogus_mode" },
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+            ),
+        ],
     )
-    .await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-
-    let (status, _) = send_json(
-        &loop_router,
-        "/v1/chat/completions",
-        json!({ "model": "inkling2", "reasoning_effort": "turbo", "messages": [{"role": "user", "content": "hi"}] }),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-
-    let (status, _) = send_json(
-        &loop_router,
-        "/v1/chat/completions",
-        json!({ "model": "inkling2", "messages": [{"role": "tool", "name": "bad name{x}", "content": "ok"}] }),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-
-    // Invalid Anthropic thinking.type -> 400
-    let (status, _) = send_json(
-        &loop_router,
-        "/v1/messages",
-        json!({
-            "model": "inkling2",
-            "max_tokens": 64,
-            "thinking": { "type": "bogus_mode" },
-            "messages": [{"role": "user", "content": "hi"}]
-        }),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    Ok(())
+    .await
 }
 
 #[tokio::test]
 async fn test_should_preserve_anthropic_multiturn_blocks_and_responses_array_and_shutdown()
 -> Result<()> {
-    let dir = tempfile::tempdir().context("tempdir")?;
-    let models = ModelManager::new(Arc::new(DummyDriver), RuntimeConfig::default());
-    let jobs = JobManager::new();
-    let artifacts = ArtifactStore::open(dir.path()).context("artifact store")?;
-    let state = TensaServerState::new(models, jobs, artifacts, "0.7.0-test");
-    let shutdown = state.shutdown_signal();
-    let metrics = Arc::new(Inkling2Metrics::new());
-    let exec = Arc::new(MockInkling2Executor::new(
-        Arc::clone(&metrics),
-        MockMode::Normal,
-    ));
-    let mut app = Inkling2AppState::with_executor(
-        "inkling2",
-        Arc::clone(&exec) as Arc<dyn Inkling2Executor>,
-        shutdown.clone(),
-    );
-    app.metrics = Arc::clone(&metrics);
-    let router = build_platform_router(state.with_inkling2_chat(app));
+    let h = build_router(MockMode::Normal)?;
 
-    // P1-2: Anthropic multi-turn thinking + tool_use + tool_result preserved accurately
-    let (status, bytes) = send_json(
-        &router,
+    let (status, sse) = post_sse(
+        &h.router,
         "/v1/messages",
         json!({
             "model": "inkling2",
@@ -723,12 +510,10 @@ async fn test_should_preserve_anthropic_multiturn_blocks_and_responses_array_and
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    let sse = String::from_utf8(bytes)?;
     assert!(sse.contains("\"input_tokens\":30"));
 
-    // P2-4: OpenAI /v1/responses structured message array input
-    let (status, _) = send_json(
-        &router,
+    let (status, _) = post_json_bytes(
+        &h.router,
         "/v1/responses",
         json!({
             "model": "inkling2",
@@ -742,9 +527,12 @@ async fn test_should_preserve_anthropic_multiturn_blocks_and_responses_array_and
     assert_eq!(status, StatusCode::OK);
 
     {
-        let calls = exec.calls.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        let calls = h
+            .exec
+            .calls
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?;
         assert_eq!(calls.len(), 2);
-        // Anthropic call: user + assistant(thinking + tool_call) + tool(tool_result) + user(text)
         let anth_msgs = &calls[0].messages;
         assert_eq!(anth_msgs.len(), 4);
         assert_eq!(anth_msgs[1].role, ChatRole::Assistant);
@@ -757,7 +545,6 @@ async fn test_should_preserve_anthropic_multiturn_blocks_and_responses_array_and
         assert_eq!(anth_msgs[3].role, ChatRole::User);
         assert_eq!(anth_msgs[3].content, "Summarize it");
 
-        // Responses call: system + user("Hello array")
         let resp_msgs = &calls[1].messages;
         assert_eq!(resp_msgs.len(), 2);
         assert_eq!(resp_msgs[0].role, ChatRole::System);
@@ -765,47 +552,23 @@ async fn test_should_preserve_anthropic_multiturn_blocks_and_responses_array_and
         assert_eq!(resp_msgs[1].content, "Hello array");
     }
 
-    // P1-4: Host shutdown terminates in-flight SSE stream and trips cooperative cancellation
-    let dir2 = tempfile::tempdir().context("tempdir2")?;
-    let models2 = ModelManager::new(Arc::new(DummyDriver), RuntimeConfig::default());
-    let state2 = TensaServerState::new(
-        models2,
-        JobManager::new(),
-        ArtifactStore::open(dir2.path()).context("artifact store 2")?,
-        "0.7.0-test",
-    );
-    let shutdown2 = state2.shutdown_signal();
-    let metrics2 = Arc::new(Inkling2Metrics::new());
-    let slow_exec = Arc::new(MockInkling2Executor::new(
-        Arc::clone(&metrics2),
-        MockMode::SlowStream,
-    ));
-    let mut app2 = Inkling2AppState::with_executor(
-        "inkling2",
-        Arc::clone(&slow_exec) as Arc<dyn Inkling2Executor>,
-        shutdown2.clone(),
-    );
-    app2.metrics = Arc::clone(&metrics2);
-    let slow_router = build_platform_router(state2.with_inkling2_chat(app2));
-
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/chat/completions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            json!({
-                "model": "inkling2",
-                "messages": [{"role": "user", "content": "wait"}],
-                "stream": true
-            })
-            .to_string(),
-        ))?;
-    let resp = slow_router.clone().oneshot(req).await?;
+    // Host shutdown terminates in-flight SSE stream and trips cooperative cancellation
+    let slow = build_router(MockMode::SlowStream)?;
+    let resp = post_raw_response(
+        &slow.router,
+        "/v1/chat/completions",
+        json!({
+            "model": "inkling2",
+            "messages": [{"role": "user", "content": "wait"}],
+            "stream": true
+        }),
+    )
+    .await?;
     assert_eq!(resp.status(), StatusCode::OK);
-    shutdown2.trigger();
-    // Draining the body must terminate cleanly instead of hanging!
+    slow.shutdown.trigger();
     let _ = to_bytes(resp.into_body(), 1024 * 1024).await?;
-    let cancel = slow_exec
+    let cancel = slow
+        .exec
         .last_cancel
         .lock()
         .map_err(|_| anyhow::anyhow!("poisoned"))?
@@ -824,14 +587,7 @@ async fn test_should_detect_inkling2_checkpoint_from_offline_hf_cache() -> Resul
     let snap = dir
         .path()
         .join("hub/models--thinkingmachines--Inkling-2-Mini/snapshots/rev1");
-    tokio::fs::create_dir_all(&snap).await?;
-    tokio::fs::write(
-        snap.join("config.json"),
-        r#"{"model_type":"inkling2_loop"}"#,
-    )
-    .await?;
-    tokio::fs::write(snap.join("tokenizer.json"), r#"{"version":"1.0"}"#).await?;
-    tokio::fs::write(snap.join("model.safetensors"), b"dummy-safetensors-bytes").await?;
+    write_stub_hf_checkpoint(&snap, r#"{"model_type":"inkling2_loop"}"#)?;
 
     let detectors = tensa_server_builtins::all_detectors();
     let matched = detectors
@@ -847,96 +603,78 @@ async fn test_should_detect_inkling2_checkpoint_from_offline_hf_cache() -> Resul
 #[tokio::test]
 async fn test_should_accept_studio_efforts_and_multimodal_images_across_all_three_protocols()
 -> Result<()> {
-    let (router, exec, _metrics, _dir) = build_router(MockMode::Normal)?;
-    // Minimal valid 1x1 PNG base64 payload (matches Studio FileReader data URLs)
+    let h = build_router(MockMode::Normal)?;
+    let router = &h.router;
     let b64_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/\
                    x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
     let data_uri = format!("data:image/png;base64,{b64_png}");
 
-    // 1. OpenAI Chat: Studio `reasoning_effort = "xhigh"` + `image_url` object
-    let (status, _) = send_json(
-        &router,
-        "/v1/chat/completions",
-        json!({
-            "model": "inkling2",
-            "reasoning_effort": "xhigh",
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "image_url", "image_url": {"url": data_uri}},
-                    {"type": "text", "text": "Describe this image"}
-                ]
-            }]
-        }),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK);
+    for (uri, payload) in [
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "inkling2",
+                "reasoning_effort": "xhigh",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": data_uri}},
+                        {"type": "text", "text": "Describe this image"}
+                    ]
+                }]
+            }),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "inkling2",
+                "reasoning_effort": "auto",
+                "enable_thinking": false,
+                "messages": [{"role": "user", "content": "Fast answer"}]
+            }),
+        ),
+        (
+            "/v1/responses",
+            json!({
+                "model": "inkling2",
+                "reasoning": {"effort": "xhigh"},
+                "tools": [{"type": "function", "name": "lookup", "description": "d", "parameters": {}}],
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_image", "image_url": data_uri},
+                        {"type": "input_text", "text": "Inspect"}
+                    ]
+                }]
+            }),
+        ),
+        (
+            "/v1/messages",
+            json!({
+                "model": "inkling2",
+                "max_tokens": 128,
+                "thinking": {"type": "adaptive", "budget_tokens": 4096},
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_png}},
+                        {"type": "text", "text": "Analyze"}
+                    ]
+                }]
+            }),
+        ),
+    ] {
+        let (status, _) = post_json_bytes(router, uri, payload).await?;
+        assert_eq!(status, StatusCode::OK);
+    }
 
-    // 2. OpenAI Chat: Studio `reasoning_effort = "auto"` + `enable_thinking = false` -> None
-    let (status, _) = send_json(
-        &router,
-        "/v1/chat/completions",
-        json!({
-            "model": "inkling2",
-            "reasoning_effort": "auto",
-            "enable_thinking": false,
-            "messages": [{"role": "user", "content": "Fast answer"}]
-        }),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK);
-
-    // 3. OpenAI Responses: Studio `reasoning.effort = "xhigh"` + `input_image` + `tools`
-    let (status, _) = send_json(
-        &router,
-        "/v1/responses",
-        json!({
-            "model": "inkling2",
-            "reasoning": {"effort": "xhigh"},
-            "tools": [{"type": "function", "name": "lookup", "description": "d", "parameters": {}}],
-            "input": [{
-                "type": "message",
-                "role": "user",
-                "content": [
-                    {"type": "input_image", "image_url": data_uri},
-                    {"type": "input_text", "text": "Inspect"}
-                ]
-            }]
-        }),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK);
-
-    // 4. Anthropic Messages: Studio `thinking.type = "adaptive"` + `image` base64 block
-    let (status, _) = send_json(
-        &router,
-        "/v1/messages",
-        json!({
-            "model": "inkling2",
-            "max_tokens": 128,
-            "thinking": {"type": "adaptive", "budget_tokens": 4096},
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {
-                        "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": "image/png",
-                            "data": b64_png
-                        }
-                    },
-                    {"type": "text", "text": "Analyze"}
-                ]
-            }]
-        }),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK);
-
-    // Verify recorded calls received parsed images, efforts, and tools accurately
     {
-        let calls = exec.calls.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        let calls = h
+            .exec
+            .calls
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?;
         assert_eq!(calls.len(), 4);
         assert_eq!(calls[0].effort, ReasoningEffort::High);
         assert_eq!(calls[0].messages[0].images.len(), 1);
@@ -949,44 +687,38 @@ async fn test_should_accept_studio_efforts_and_multimodal_images_across_all_thre
         assert_eq!(calls[3].messages[0].images.len(), 1);
     }
 
-    // 5. Security boundary rejections: remote HTTP SSRF, file://, SVG data URI, non-user image
+    // Security boundary rejections
     for bad_url in [
         "https://example.com/evil.png",
         "http://169.254.169.254/latest/meta-data",
         "file:///etc/passwd",
         "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
     ] {
-        let (st, _) = send_json(
-            &router,
+        let (st, _) = post_json_bytes(
+            router,
             "/v1/chat/completions",
             json!({
                 "model": "inkling2",
-                "messages": [{
-                    "role": "user",
-                    "content": [{"type": "image_url", "image_url": {"url": bad_url}}]
-                }]
+                "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": bad_url}}]}]
             }),
         )
         .await?;
         assert_eq!(st, StatusCode::BAD_REQUEST, "must reject {bad_url}");
     }
-    let (st_role, _) = send_json(
-        &router,
+    let (st_role, _) = post_json_bytes(
+        router,
         "/v1/chat/completions",
         json!({
             "model": "inkling2",
-            "messages": [{
-                "role": "assistant",
-                "content": [{"type": "image_url", "image_url": {"url": data_uri}}]
-            }]
+            "messages": [{"role": "assistant", "content": [{"type": "image_url", "image_url": {"url": data_uri}}]}]
         }),
     )
     .await?;
     assert_eq!(st_role, StatusCode::BAD_REQUEST);
 
-    // 6. Responses multi-turn function_call + function_call_output + cached_tokens propagation
-    let (st_fc, body_fc) = send_json(
-        &router,
+    // Responses multi-turn function_call + function_call_output + cached_tokens propagation
+    let (st_fc, fc_json) = post_json_value(
+        router,
         "/v1/responses",
         json!({
             "model": "inkling2",
@@ -999,23 +731,19 @@ async fn test_should_accept_studio_efforts_and_multimodal_images_across_all_thre
     )
     .await?;
     assert_eq!(st_fc, StatusCode::OK);
-    let fc_json: Value = serde_json::from_slice(&body_fc)?;
     assert_eq!(
         fc_json["usage"]["input_tokens_details"]["cached_tokens"],
         18
     );
 
-    // 7. Excessive content parts (> 128) rejected with 400
+    // Excessive content parts (> 128) rejected with 400
     let too_many_parts: Vec<Value> = (0..130)
         .map(|_| json!({"type": "text", "text": "x"}))
         .collect();
-    let (st_parts, _) = send_json(
-        &router,
+    let (st_parts, _) = post_json_bytes(
+        router,
         "/v1/chat/completions",
-        json!({
-            "model": "inkling2",
-            "messages": [{"role": "user", "content": too_many_parts}]
-        }),
+        json!({ "model": "inkling2", "messages": [{"role": "user", "content": too_many_parts}] }),
     )
     .await?;
     assert_eq!(st_parts, StatusCode::BAD_REQUEST);

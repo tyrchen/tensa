@@ -16,37 +16,23 @@
     clippy::unwrap_used
 )]
 
+mod common;
+
 use std::sync::Arc;
 
+#[cfg(any(feature = "cuda", target_os = "macos", target_os = "ios"))]
+use common::read_bf16_buf;
+#[cfg(feature = "cuda")]
+use common::try_cuda_context;
+use common::{bf16_slice_to_le_bytes, cosine_similarity, ref_sdpa};
 use half::bf16;
-use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
+use tensa_core::Backend;
+#[cfg(any(feature = "cuda", target_os = "macos", target_os = "ios"))]
+use tensa_core::{CommandList, DeviceBuffer, Placement};
 use tensa_cpu::CpuContext;
 use tensa_model_kit::{KvCacheConfig, KvDType, KvLayerLayout, ModelKitError, UnifiedKvCache};
 #[cfg(any(feature = "cuda", target_os = "macos", target_os = "ios"))]
 use tensa_ops::{DecodeStepGraph, SharedKvRotOps, SharedNopeAttnOps, SharedPagedInferOps};
-
-#[cfg(feature = "cuda")]
-fn try_cuda_context() -> Option<Arc<tensa_cuda::CudaContext>> {
-    tensa_cuda::CudaContext::with_ordinal(0).ok().map(Arc::new)
-}
-
-fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
-    assert_eq!(a.len(), b.len());
-    let mut dot = 0.0_f64;
-    let mut na = 0.0_f64;
-    let mut nb = 0.0_f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let xf = f64::from(x);
-        let yf = f64::from(y);
-        dot += xf * yf;
-        na += xf * xf;
-        nb += yf * yf;
-    }
-    if na == 0.0 || nb == 0.0 {
-        return 0.0;
-    }
-    dot / (na.sqrt() * nb.sqrt())
-}
 
 /// Deterministic synthetic Q/K/V generator with realistic LLM attention-sink channel outliers.
 fn synth_tensor_bf16(seed: usize, rows: usize, heads: usize, head_dim: usize) -> Vec<bf16> {
@@ -87,46 +73,20 @@ fn cpu_causal_gqa_attention(
     n_kv_heads: usize,
     head_dim: usize,
 ) -> Vec<f32> {
-    let gqa = n_heads / n_kv_heads;
-    let scale = 1.0_f32 / (head_dim as f32).sqrt();
-    let mut out = vec![0.0_f32; q_len * n_heads * head_dim];
-
-    for qi in 0..q_len {
-        let max_k = (start_pos + qi + 1).min(kv_len);
-        for qh in 0..n_heads {
-            let kvh = qh / gqa;
-            let q_row = &q[(qi * n_heads + qh) * head_dim..(qi * n_heads + qh + 1) * head_dim];
-            let mut scores = Vec::with_capacity(max_k);
-            let mut max_s = f32::NEG_INFINITY;
-            for ki in 0..max_k {
-                let k_row =
-                    &k[(ki * n_kv_heads + kvh) * head_dim..(ki * n_kv_heads + kvh + 1) * head_dim];
-                let mut dot = 0.0_f32;
-                for d in 0..head_dim {
-                    dot += q_row[d] * k_row[d];
-                }
-                let s = dot * scale;
-                max_s = max_s.max(s);
-                scores.push(s);
-            }
-            let mut denom = 0.0_f32;
-            for s in &mut scores {
-                *s = (*s - max_s).exp();
-                denom += *s;
-            }
-            let inv_d = 1.0_f32 / denom;
-            let dst = &mut out[(qi * n_heads + qh) * head_dim..(qi * n_heads + qh + 1) * head_dim];
-            for (ki, &w) in scores.iter().enumerate() {
-                let prob = w * inv_d;
-                let v_row =
-                    &v[(ki * n_kv_heads + kvh) * head_dim..(ki * n_kv_heads + kvh + 1) * head_dim];
-                for d in 0..head_dim {
-                    dst[d] += prob * v_row[d];
-                }
-            }
-        }
-    }
-    out
+    ref_sdpa(
+        q,
+        k,
+        v,
+        q_len,
+        kv_len,
+        start_pos,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        1.0 / (head_dim as f32).sqrt(),
+        true,
+        None,
+    )
 }
 
 // ============================================================================
@@ -272,6 +232,55 @@ fn verify_quant_snapshot_restore_truncate<B: Backend>(dev: &B, dtype: KvDType) {
 // 3. CPU attention parity for BF16 vs Fp8E4m3 / Int8 / RotQ4
 // ============================================================================
 
+fn verify_quant_kv_dequant_attn_parity<B: Backend>(
+    dev: &B,
+    q_f32: &[f32],
+    k_bf16: &[bf16],
+    v_bf16: &[bf16],
+    attn_ref: &[f32],
+    q_len: usize,
+    kv_len: usize,
+    start_pos: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    cases: &[(KvDType, f64)],
+    label: &str,
+) {
+    let row_elems = n_kv_heads * head_dim;
+    for &(dtype, min_cos) in cases {
+        let cfg = KvCacheConfig::uniform_full(1, n_kv_heads, head_dim, kv_len).with_dtype(dtype);
+        let mut kv = UnifiedKvCache::new(dev, cfg).expect("kv");
+        for pos in 0..kv_len {
+            kv.write_quantized_row_bf16(
+                dev,
+                0,
+                pos,
+                &k_bf16[pos * row_elems..(pos + 1) * row_elems],
+                &v_bf16[pos * row_elems..(pos + 1) * row_elems],
+            )
+            .expect("write quant row");
+        }
+        kv.advance(dev, &vec![42_u32; kv_len]).expect("advance");
+
+        let mut k_deq = Vec::with_capacity(kv_len * row_elems);
+        let mut v_deq = Vec::with_capacity(kv_len * row_elems);
+        for pos in 0..kv_len {
+            let (kr, vr) = kv.read_dequantized_row_f32(dev, 0, pos).expect("deq row");
+            k_deq.extend_from_slice(&kr);
+            v_deq.extend_from_slice(&vr);
+        }
+        let attn_quant = cpu_causal_gqa_attention(
+            q_f32, &k_deq, &v_deq, q_len, kv_len, start_pos, n_heads, n_kv_heads, head_dim,
+        );
+        let cos = cosine_similarity(attn_ref, &attn_quant);
+        assert!(
+            cos > min_cos,
+            "{label} {dtype:?} attention cosine similarity {cos:.5} <= {min_cos}"
+        );
+    }
+}
+
 #[test]
 fn kv_cache_quant_vram_snapshot_and_attention_parity_cpu() {
     let dev = CpuContext::new();
@@ -280,13 +289,8 @@ fn kv_cache_quant_vram_snapshot_and_attention_parity_cpu() {
         verify_quant_snapshot_restore_truncate(&dev, dtype);
     }
 
-    let n_heads = 4_usize;
-    let n_kv_heads = 2_usize;
-    let head_dim = 64_usize;
-    let kv_len = 24_usize;
-    let q_len = 4_usize;
+    let (n_heads, n_kv_heads, head_dim, kv_len, q_len) = (4, 2, 64, 24, 4);
     let start_pos = kv_len - q_len;
-
     let q_bf16 = synth_tensor_bf16(1, q_len, n_heads, head_dim);
     let k_bf16 = synth_tensor_bf16(2, kv_len, n_kv_heads, head_dim);
     let v_bf16 = synth_tensor_bf16(3, kv_len, n_kv_heads, head_dim);
@@ -296,43 +300,25 @@ fn kv_cache_quant_vram_snapshot_and_attention_parity_cpu() {
     let attn_ref = cpu_causal_gqa_attention(
         &q_f32, &k_ref, &v_ref, q_len, kv_len, start_pos, n_heads, n_kv_heads, head_dim,
     );
-
-    let row_elems = n_kv_heads * head_dim;
-    for (dtype, min_cos) in [
-        (KvDType::Fp8E4m3, 0.99_f64),
-        (KvDType::Int8, 0.99_f64),
-        (KvDType::RotQ4, 0.97_f64),
-    ] {
-        let cfg = KvCacheConfig::uniform_full(1, n_kv_heads, head_dim, kv_len).with_dtype(dtype);
-        let mut kv = UnifiedKvCache::new(&dev, cfg).expect("kv");
-        for pos in 0..kv_len {
-            kv.write_quantized_row_bf16(
-                &dev,
-                0,
-                pos,
-                &k_bf16[pos * row_elems..(pos + 1) * row_elems],
-                &v_bf16[pos * row_elems..(pos + 1) * row_elems],
-            )
-            .expect("write quant row");
-        }
-        kv.advance(&dev, &vec![42_u32; kv_len]).expect("advance");
-
-        let mut k_deq = Vec::with_capacity(kv_len * row_elems);
-        let mut v_deq = Vec::with_capacity(kv_len * row_elems);
-        for pos in 0..kv_len {
-            let (kr, vr) = kv.read_dequantized_row_f32(&dev, 0, pos).expect("deq row");
-            k_deq.extend_from_slice(&kr);
-            v_deq.extend_from_slice(&vr);
-        }
-        let attn_quant = cpu_causal_gqa_attention(
-            &q_f32, &k_deq, &v_deq, q_len, kv_len, start_pos, n_heads, n_kv_heads, head_dim,
-        );
-        let cos = cosine_similarity(&attn_ref, &attn_quant);
-        assert!(
-            cos > min_cos,
-            "CPU {dtype:?} attention cosine similarity {cos:.5} <= {min_cos}"
-        );
-    }
+    verify_quant_kv_dequant_attn_parity(
+        &dev,
+        &q_f32,
+        &k_bf16,
+        &v_bf16,
+        &attn_ref,
+        q_len,
+        kv_len,
+        start_pos,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        &[
+            (KvDType::Fp8E4m3, 0.99),
+            (KvDType::Int8, 0.99),
+            (KvDType::RotQ4, 0.97),
+        ],
+        "CPU",
+    );
 }
 
 // ============================================================================
@@ -365,43 +351,33 @@ fn verify_gpu_quant_kv_e2e<B: Backend>(dev: Arc<B>, lib: &B::Library) {
 
     // --- 4A. GPU FP8 E4M3 & Int8 attention parity (and GPU-direct paged FP8 + DecodeStepGraph
     // when `SharedPagedInferOps` is compiled into the active `tensa-ops` library) ---
-    let row_elems = n_kv_heads * head_dim;
-    for dtype in [KvDType::Fp8E4m3, KvDType::Int8] {
-        let cfg = KvCacheConfig::uniform_full(1, n_kv_heads, head_dim, kv_len).with_dtype(dtype);
-        let mut kv = UnifiedKvCache::new(dev.as_ref(), cfg).expect("quant gpu kv");
-        for pos in 0..kv_len {
-            kv.write_quantized_row_bf16(
-                dev.as_ref(),
-                0,
-                pos,
-                &k_all_bf16[pos * row_elems..(pos + 1) * row_elems],
-                &v_all_bf16[pos * row_elems..(pos + 1) * row_elems],
-            )
-            .expect("write gpu quant row");
-        }
-        kv.advance(dev.as_ref(), &vec![7_u32; kv_len])
-            .expect("advance");
-        let mut k_deq = Vec::with_capacity(kv_len * row_elems);
-        let mut v_deq = Vec::with_capacity(kv_len * row_elems);
-        for pos in 0..kv_len {
-            let (kr, vr) = kv
-                .read_dequantized_row_f32(dev.as_ref(), 0, pos)
-                .expect("read gpu quant row");
-            k_deq.extend_from_slice(&kr);
-            v_deq.extend_from_slice(&vr);
-        }
-        let ref_attn = cpu_causal_gqa_attention(
-            &q_all_f32, &k_all_f32, &v_all_f32, kv_len, kv_len, 0, n_heads, n_kv_heads, head_dim,
-        );
-        let quant_attn = cpu_causal_gqa_attention(
-            &q_all_f32, &k_deq, &v_deq, kv_len, kv_len, 0, n_heads, n_kv_heads, head_dim,
-        );
-        let cos = cosine_similarity(&ref_attn, &quant_attn);
-        assert!(
-            cos > 0.99,
-            "GPU {dtype:?} attention cosine similarity {cos:.5} <= 0.99"
-        );
-    }
+    let ref_prefill = cpu_causal_gqa_attention(
+        &q_all_f32, &k_all_f32, &v_all_f32, kv_len, kv_len, 0, n_heads, n_kv_heads, head_dim,
+    );
+    verify_quant_kv_dequant_attn_parity(
+        dev.as_ref(),
+        &q_all_f32,
+        &k_all_bf16,
+        &v_all_bf16,
+        &ref_prefill,
+        kv_len,
+        kv_len,
+        0,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        &[(KvDType::Fp8E4m3, 0.99), (KvDType::Int8, 0.99)],
+        "GPU",
+    );
+
+    let alloc_dev = |bytes| {
+        dev.alloc_zeroed_buffer(bytes, Placement::Device)
+            .expect("dev")
+    };
+    let alloc_host = |bytes| {
+        dev.alloc_zeroed_buffer(bytes, Placement::Host)
+            .expect("host")
+    };
 
     if let Some(ref paged_ops) = paged_ops {
         let fp8_cfg = KvCacheConfig::uniform_full(1, n_kv_heads, head_dim, kv_len)
@@ -443,43 +419,33 @@ fn verify_gpu_quant_kv_e2e<B: Backend>(dev: Arc<B>, lib: &B::Library) {
             .device_buffer_from_slice(&block_table)
             .expect("block_table");
         let query_seq_idx_buf = dev.device_buffer_from_slice(&[0_u32]).expect("q_seq_idx");
-        let mut q_step_buf = dev
-            .alloc_zeroed_buffer(n_heads * head_dim * 2, Placement::Device)
-            .expect("q_step");
-        let mut k_step_buf = dev
-            .alloc_zeroed_buffer(n_kv_heads * head_dim * 2, Placement::Device)
-            .expect("k_step");
-        let mut v_step_buf = dev
-            .alloc_zeroed_buffer(n_kv_heads * head_dim * 2, Placement::Device)
-            .expect("v_step");
-        let out_step_buf = dev
-            .alloc_zeroed_buffer(n_heads * head_dim * 2, Placement::Host)
-            .expect("out_step");
+        let mut q_step_buf = alloc_dev(n_heads * head_dim * 2);
+        let mut k_step_buf = alloc_dev(n_kv_heads * head_dim * 2);
+        let mut v_step_buf = alloc_dev(n_kv_heads * head_dim * 2);
+        let out_step_buf = alloc_host(n_heads * head_dim * 2);
 
         let mut graph = DecodeStepGraph::new(Arc::clone(&dev));
         let graph_key = 0xF8E4_0001_u64;
         for step_pos in prefill_len..kv_len {
-            let q_bytes: Vec<u8> = q_all_bf16
-                [step_pos * n_heads * head_dim..(step_pos + 1) * n_heads * head_dim]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect();
-            let k_bytes: Vec<u8> = k_all_bf16
-                [step_pos * n_kv_heads * head_dim..(step_pos + 1) * n_kv_heads * head_dim]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect();
-            let v_bytes: Vec<u8> = v_all_bf16
-                [step_pos * n_kv_heads * head_dim..(step_pos + 1) * n_kv_heads * head_dim]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect();
-            dev.write_device_bytes_at(&mut q_step_buf, 0, &q_bytes)
-                .expect("upload q_step");
-            dev.write_device_bytes_at(&mut k_step_buf, 0, &k_bytes)
-                .expect("upload k_step");
-            dev.write_device_bytes_at(&mut v_step_buf, 0, &v_bytes)
-                .expect("upload v_step");
+            for (dst, slice) in [
+                (
+                    &mut q_step_buf,
+                    &q_all_bf16[step_pos * n_heads * head_dim..(step_pos + 1) * n_heads * head_dim],
+                ),
+                (
+                    &mut k_step_buf,
+                    &k_all_bf16
+                        [step_pos * n_kv_heads * head_dim..(step_pos + 1) * n_kv_heads * head_dim],
+                ),
+                (
+                    &mut v_step_buf,
+                    &v_all_bf16
+                        [step_pos * n_kv_heads * head_dim..(step_pos + 1) * n_kv_heads * head_dim],
+                ),
+            ] {
+                dev.write_device_bytes_at(dst, 0, &bf16_slice_to_le_bytes(slice))
+                    .expect("upload step");
+            }
 
             fp8_kv
                 .prepare_step_pos(dev.as_ref(), step_pos as u32, (step_pos + 1) as u32)
@@ -517,8 +483,7 @@ fn verify_gpu_quant_kv_e2e<B: Backend>(dev: Arc<B>, lib: &B::Library) {
                 })
                 .expect("execute FP8 decode graph step");
 
-            let gpu_out_bf16: Vec<bf16> = out_step_buf.to_vec().expect("read fp8 out");
-            let gpu_out_f32: Vec<f32> = gpu_out_bf16.iter().map(|v| v.to_f32()).collect();
+            let gpu_out_f32 = read_bf16_buf(dev.as_ref(), &out_step_buf);
             let ref_out = cpu_causal_gqa_attention(
                 &q_all_f32[step_pos * n_heads * head_dim..(step_pos + 1) * n_heads * head_dim],
                 &k_all_f32,
@@ -543,24 +508,12 @@ fn verify_gpu_quant_kv_e2e<B: Backend>(dev: Arc<B>, lib: &B::Library) {
         KvCacheConfig::uniform_full(1, n_kv_heads, head_dim, kv_len).with_dtype(KvDType::RotQ4);
     let rotq4_kv = UnifiedKvCache::new(dev.as_ref(), rotq4_cfg).expect("rotq4 gpu kv");
 
-    let q_all_buf = dev
-        .device_buffer_from_slice(&q_all_bf16)
-        .expect("q_all_buf");
-    let k_all_buf = dev
-        .device_buffer_from_slice(&k_all_bf16)
-        .expect("k_all_buf");
-    let v_all_buf = dev
-        .device_buffer_from_slice(&v_all_bf16)
-        .expect("v_all_buf");
-    let q_rot_scratch = dev
-        .alloc_zeroed_buffer(q_all_bf16.len() * 2, Placement::Device)
-        .expect("q_rot_scratch");
-    let out_rot_scratch = dev
-        .alloc_zeroed_buffer(q_all_bf16.len() * 2, Placement::Device)
-        .expect("out_rot_scratch");
-    let out_bf16_buf = dev
-        .alloc_zeroed_buffer(q_all_bf16.len() * 2, Placement::Host)
-        .expect("out_bf16_buf");
+    let q_all_buf = dev.device_buffer_from_slice(&q_all_bf16).expect("q_all");
+    let k_all_buf = dev.device_buffer_from_slice(&k_all_bf16).expect("k_all");
+    let v_all_buf = dev.device_buffer_from_slice(&v_all_bf16).expect("v_all");
+    let q_rot_scratch = alloc_dev(q_all_bf16.len() * 2);
+    let out_rot_scratch = alloc_dev(q_all_bf16.len() * 2);
+    let out_bf16_buf = alloc_host(q_all_bf16.len() * 2);
 
     let mut batch = dev.begin_batch().expect("rotq4 batch");
     rotq4_kv
@@ -583,24 +536,15 @@ fn verify_gpu_quant_kv_e2e<B: Backend>(dev: Arc<B>, lib: &B::Library) {
         .expect("encode_rotq4_append_and_attend");
     batch.commit_and_wait().expect("commit rotq4");
 
-    let rotq4_gpu_bf16: Vec<bf16> = out_bf16_buf.to_vec().expect("read rotq4 out");
-    let rotq4_gpu_f32: Vec<f32> = rotq4_gpu_bf16.iter().map(|v| v.to_f32()).collect();
-    let ref_prefill = cpu_causal_gqa_attention(
-        &q_all_f32, &k_all_f32, &v_all_f32, kv_len, kv_len, 0, n_heads, n_kv_heads, head_dim,
-    );
-    let rotq4_cos = cosine_similarity(&ref_prefill, &rotq4_gpu_f32);
+    let rotq4_cos = cosine_similarity(&ref_prefill, &read_bf16_buf(dev.as_ref(), &out_bf16_buf));
     assert!(
         rotq4_cos > 0.97,
         "GPU RotQ4 causal GQA attention cosine similarity {rotq4_cos:.5} <= 0.97"
     );
 
     // Also verify GPU RotQ4 dequantization matches BF16 input closely (> 0.985 cosine).
-    let k_deq_buf = dev
-        .alloc_zeroed_buffer(k_all_bf16.len() * 2, Placement::Host)
-        .expect("k_deq_buf");
-    let v_deq_buf = dev
-        .alloc_zeroed_buffer(v_all_bf16.len() * 2, Placement::Host)
-        .expect("v_deq_buf");
+    let k_deq_buf = alloc_host(k_all_bf16.len() * 2);
+    let v_deq_buf = alloc_host(v_all_bf16.len() * 2);
     let mut deq_batch = dev.begin_batch().expect("rotq4 deq batch");
     rotq4_kv
         .encode_rotq4_dequant_rows(
@@ -614,13 +558,7 @@ fn verify_gpu_quant_kv_e2e<B: Backend>(dev: Arc<B>, lib: &B::Library) {
         )
         .expect("encode_rotq4_dequant_rows");
     deq_batch.commit_and_wait().expect("commit rotq4 deq");
-    let k_deq_f32: Vec<f32> = k_deq_buf
-        .to_vec::<bf16>()
-        .expect("read k_deq")
-        .iter()
-        .map(|v| v.to_f32())
-        .collect();
-    let k_deq_cos = cosine_similarity(&k_all_f32, &k_deq_f32);
+    let k_deq_cos = cosine_similarity(&k_all_f32, &read_bf16_buf(dev.as_ref(), &k_deq_buf));
     assert!(
         k_deq_cos > 0.985,
         "GPU RotQ4 dequant K cosine similarity {k_deq_cos:.5} <= 0.985"
@@ -631,25 +569,12 @@ fn verify_gpu_quant_kv_e2e<B: Backend>(dev: Arc<B>, lib: &B::Library) {
     let q_last = dev
         .device_buffer_from_slice(&q_all_bf16[last_pos * n_heads * head_dim..])
         .expect("q_last");
-    let q_last_rot = dev
-        .alloc_zeroed_buffer(n_heads * head_dim * 2, Placement::Device)
-        .expect("q_last_rot");
     let num_splits = 4_u32;
-    let partial_o = dev
-        .alloc_zeroed_buffer(
-            n_heads * (num_splits as usize) * head_dim * 4,
-            Placement::Device,
-        )
-        .expect("partial_o");
-    let partial_lse = dev
-        .alloc_zeroed_buffer(n_heads * (num_splits as usize) * 2 * 4, Placement::Device)
-        .expect("partial_lse");
-    let out_last_rot = dev
-        .alloc_zeroed_buffer(n_heads * head_dim * 2, Placement::Device)
-        .expect("out_last_rot");
-    let out_last_bf16 = dev
-        .alloc_zeroed_buffer(n_heads * head_dim * 2, Placement::Host)
-        .expect("out_last_bf16");
+    let q_last_rot = alloc_dev(n_heads * head_dim * 2);
+    let partial_o = alloc_dev(n_heads * (num_splits as usize) * head_dim * 4);
+    let partial_lse = alloc_dev(n_heads * (num_splits as usize) * 2 * 4);
+    let out_last_rot = alloc_dev(n_heads * head_dim * 2);
+    let out_last_bf16 = alloc_host(n_heads * head_dim * 2);
     let mut split_batch = dev.begin_batch().expect("splitkv batch");
     rotq4_kv
         .encode_rotq4_decode_splitkv(
@@ -670,14 +595,8 @@ fn verify_gpu_quant_kv_e2e<B: Backend>(dev: Arc<B>, lib: &B::Library) {
         )
         .expect("encode_rotq4_decode_splitkv");
     split_batch.commit_and_wait().expect("commit splitkv");
-    let split_f32: Vec<f32> = out_last_bf16
-        .to_vec::<bf16>()
-        .expect("read splitkv")
-        .iter()
-        .map(|v| v.to_f32())
-        .collect();
     let split_ref = &ref_prefill[last_pos * n_heads * head_dim..];
-    let split_cos = cosine_similarity(split_ref, &split_f32);
+    let split_cos = cosine_similarity(split_ref, &read_bf16_buf(dev.as_ref(), &out_last_bf16));
     assert!(
         split_cos > 0.97,
         "GPU RotQ4 Split-KV FlashDecoding cosine similarity {split_cos:.5} <= 0.97"

@@ -2,9 +2,7 @@
 //! [`super::BidirectionalEncoder`].
 #![forbid(unsafe_code)]
 
-use half::bf16;
 use tensa_core::Backend;
-use tensa_ops::SharedLinearWeight;
 
 use super::{
     config::{
@@ -16,7 +14,15 @@ use super::{
         HeadActivation, LinearWithBias,
     },
 };
-use crate::error::{ModelKitError, Result};
+pub(crate) use crate::cpu_ref::bf16_bytes_to_f32;
+use crate::{
+    cpu_ref::{
+        add_residual_bf16_inplace, apply_device_norm_bf16, apply_gated_act_bf16_inplace,
+        apply_rope_1d_bf16, gelu_bf16_inplace, gelu_tanh, linear_bf16_cpu, matmul_nt_f32,
+        norm_row_inplace, read_bf16, sdpa_head_bf16,
+    },
+    error::{ModelKitError, Result},
+};
 
 /// Pure safe CPU reference execution over `B::Buffer` weights when `B` is a CPU backend.
 pub(crate) fn forward_hidden_cpu<B: Backend>(
@@ -30,28 +36,24 @@ pub(crate) fn forward_hidden_cpu<B: Backend>(
     let is_rms = cfg.norm.is_rmsnorm();
     let eps = cfg.norm.eps();
 
-    let word_emb = read_bf16_buf(dev, &weights.word_embeddings, cfg.vocab_size * h)?;
+    let word_emb = read_bf16(dev, &weights.word_embeddings, cfg.vocab_size * h)?;
     let mut state = vec![0.0_f32; seq_len * h];
     for (t, &tok) in token_ids.iter().enumerate() {
         let tid = (tok as usize).min(cfg.vocab_size.saturating_sub(1));
         state[t * h..(t + 1) * h].copy_from_slice(&word_emb[tid * h..(tid + 1) * h]);
     }
     if let Some(ref pos_buf) = weights.position_embeddings {
-        let pos_emb = read_bf16_buf(dev, pos_buf, cfg.max_position_embeddings * h)?;
+        let pos_emb = read_bf16(dev, pos_buf, cfg.max_position_embeddings * h)?;
         let pos_ids = cfg.position_ids_for_tokens(token_ids);
         for (t, &pid) in pos_ids.iter().enumerate() {
             let p = (pid as usize).min(cfg.max_position_embeddings.saturating_sub(1));
-            for d in 0..h {
-                state[t * h + d] = round_bf16(state[t * h + d] + pos_emb[p * h + d]);
-            }
+            add_residual_bf16_inplace(&mut state[t * h..(t + 1) * h], &pos_emb[p * h..(p + 1) * h]);
         }
     }
     if let Some(ref tt_buf) = weights.token_type_zero {
-        let tt0 = read_bf16_buf(dev, tt_buf, h)?;
+        let tt0 = read_bf16(dev, tt_buf, h)?;
         for t in 0..seq_len {
-            for d in 0..h {
-                state[t * h + d] = round_bf16(state[t * h + d] + tt0[d]);
-            }
+            add_residual_bf16_inplace(&mut state[t * h..(t + 1) * h], &tt0);
         }
     }
     if let Some(ref norm) = weights.embed_norm {
@@ -71,19 +73,26 @@ pub(crate) fn forward_hidden_cpu<B: Backend>(
         let v = linear_cpu(dev, &lw.v_proj, &attn_in, seq_len)?;
 
         if let Some(theta) = layer_cfg.rope_theta {
-            apply_rope_1d_cpu(
+            let half = cfg.head_dim / 2;
+            apply_rope_1d_bf16(
                 &mut q,
                 seq_len,
+                0,
                 cfg.num_attention_heads,
                 cfg.head_dim,
+                half,
                 theta,
+                false,
             );
-            apply_rope_1d_cpu(
+            apply_rope_1d_bf16(
                 &mut k,
                 seq_len,
+                0,
                 cfg.num_attention_heads,
                 cfg.head_dim,
+                half,
                 theta,
+                false,
             );
         }
 
@@ -97,9 +106,7 @@ pub(crate) fn forward_hidden_cpu<B: Backend>(
             layer_cfg.attention_kind,
         );
         let proj = linear_cpu(dev, &lw.o_proj, &attn_out, seq_len)?;
-        for (s, p) in state.iter_mut().zip(&proj) {
-            *s = round_bf16(*s + *p);
-        }
+        add_residual_bf16_inplace(&mut state, &proj);
         if cfg.norm_placement == EncoderNormPlacement::PostNorm
             && let Some(ref norm) = lw.attn_norm
         {
@@ -113,9 +120,7 @@ pub(crate) fn forward_hidden_cpu<B: Backend>(
         let mlp_out = match &lw.mlp {
             EncoderMlpWeights::Gelu { up_proj, down_proj } => {
                 let mut mid = linear_cpu(dev, up_proj, &mlp_in, seq_len)?;
-                for x in &mut mid {
-                    *x = round_bf16(gelu_tanh(*x));
-                }
+                gelu_bf16_inplace(&mut mid);
                 linear_cpu(dev, down_proj, &mid, seq_len)?
             }
             EncoderMlpWeights::Gated {
@@ -125,19 +130,12 @@ pub(crate) fn forward_hidden_cpu<B: Backend>(
             } => {
                 let mut g = linear_cpu(dev, gate_proj, &mlp_in, seq_len)?;
                 let u = linear_cpu(dev, up_proj, &mlp_in, seq_len)?;
-                for (gv, &uv) in g.iter_mut().zip(&u) {
-                    let act = match cfg.mlp {
-                        EncoderMlpSpec::GeGlu | EncoderMlpSpec::Gelu => gelu_tanh(*gv),
-                        EncoderMlpSpec::SwiGlu => silu(*gv),
-                    };
-                    *gv = round_bf16(act * uv);
-                }
+                let is_geglu = !matches!(cfg.mlp, EncoderMlpSpec::SwiGlu);
+                apply_gated_act_bf16_inplace(&mut g, &u, is_geglu);
                 linear_cpu(dev, down_proj, &g, seq_len)?
             }
         };
-        for (s, m) in state.iter_mut().zip(&mlp_out) {
-            *s = round_bf16(*s + *m);
-        }
+        add_residual_bf16_inplace(&mut state, &mlp_out);
         if cfg.norm_placement == EncoderNormPlacement::PostNorm {
             apply_norm_cpu(dev, &mut state, seq_len, h, &lw.mlp_norm, is_rms, eps)?;
         }
@@ -173,8 +171,10 @@ pub(crate) fn pool_and_normalize(
         PoolingMode::Mean => {
             let mut acc = vec![0.0_f32; hidden_size];
             for t in 0..seq_len {
-                let row = &hidden[t * hidden_size..(t + 1) * hidden_size];
-                for (a, &v) in acc.iter_mut().zip(row) {
+                for (a, &v) in acc
+                    .iter_mut()
+                    .zip(&hidden[t * hidden_size..(t + 1) * hidden_size])
+                {
                     *a += v;
                 }
             }
@@ -187,8 +187,11 @@ pub(crate) fn pool_and_normalize(
         }
     };
     if l2_normalize {
-        let norm_sq: f64 = pooled.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-        let norm = norm_sq.sqrt();
+        let norm = pooled
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum::<f64>()
+            .sqrt();
         if norm > 1e-12 {
             #[allow(clippy::cast_possible_truncation)]
             let inv = (1.0 / norm) as f32;
@@ -213,37 +216,36 @@ pub(crate) fn eval_classifier_head(
         )));
     }
     let feat = if let Some(ref dw) = head.dense_weight {
-        let mut out = vec![0.0_f32; h];
-        for r in 0..h {
-            let row = &dw[r * h..(r + 1) * h];
-            let mut sum = head.dense_bias.as_ref().map_or(0.0, |b| b[r]);
-            for (&w, &x) in row.iter().zip(pooled) {
-                sum += w * x;
-            }
-            out[r] = match head.dense_act {
-                HeadActivation::Tanh => sum.tanh(),
-                HeadActivation::Gelu => gelu_tanh(sum),
+        let mut out = matmul_nt_f32(pooled, dw, head.dense_bias.as_deref(), 1, h, h, false);
+        for v in &mut out {
+            *v = match head.dense_act {
+                HeadActivation::Tanh => v.tanh(),
+                HeadActivation::Gelu => gelu_tanh(*v),
             };
         }
         if let Some(ref nw) = head.head_norm_weight {
-            let nb = head.head_norm_bias.as_deref();
-            norm_row_inplace(&mut out, nw, nb, head.head_norm_is_rms, head.head_norm_eps);
+            norm_row_inplace(
+                &mut out,
+                nw,
+                head.head_norm_bias.as_deref(),
+                head.head_norm_is_rms,
+                head.head_norm_eps,
+            );
         }
         out
     } else {
         pooled.to_vec()
     };
 
-    let mut logits = vec![0.0_f32; head.num_labels];
-    for c in 0..head.num_labels {
-        let row = &head.out_weight[c * h..(c + 1) * h];
-        let mut sum = head.out_bias.get(c).copied().unwrap_or(0.0);
-        for (&w, &x) in row.iter().zip(&feat) {
-            sum += w * x;
-        }
-        logits[c] = sum;
-    }
-
+    let logits = matmul_nt_f32(
+        &feat,
+        &head.out_weight,
+        Some(&head.out_bias),
+        1,
+        h,
+        head.num_labels,
+        false,
+    );
     let raw_logit = if head.num_labels == 1 {
         logits[0]
     } else if head.num_labels >= 2 {
@@ -259,71 +261,6 @@ pub(crate) fn eval_classifier_head(
     })
 }
 
-pub(crate) fn bf16_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| bf16::from_le_bytes(c).to_f32())
-        .collect()
-}
-
-#[inline]
-fn round_bf16(v: f32) -> f32 {
-    bf16::from_f32(v).to_f32()
-}
-
-#[inline]
-fn gelu_tanh(g: f32) -> f32 {
-    const SQRT_2_OVER_PI: f32 = 0.797_884_6;
-    const K: f32 = 0.044_715;
-    let inner = K.mul_add(g * g * g, g) * SQRT_2_OVER_PI;
-    0.5 * g * (1.0 + inner.clamp(-15.0, 15.0).tanh())
-}
-
-#[inline]
-fn silu(x: f32) -> f32 {
-    if x >= -80.0 {
-        x / (1.0 + (-x).exp())
-    } else {
-        0.0
-    }
-}
-
-fn read_bf16_buf<B: Backend>(dev: &B, buf: &B::Buffer, elems: usize) -> Result<Vec<f32>> {
-    let mut raw = vec![0_u8; elems.saturating_mul(2)];
-    dev.read_device_bytes_at(buf, 0, &mut raw)?;
-    Ok(bf16_bytes_to_f32(&raw))
-}
-
-fn norm_row_inplace(row: &mut [f32], w: &[f32], b: Option<&[f32]>, is_rms: bool, eps: f32) {
-    #[allow(clippy::cast_precision_loss)]
-    let n = row.len() as f32;
-    if is_rms {
-        let mean_sq = row.iter().map(|&v| v * v).sum::<f32>() / n;
-        let inv = 1.0 / (mean_sq + eps).sqrt();
-        for (i, v) in row.iter_mut().enumerate() {
-            let bias = b.map_or(0.0, |bv| bv[i]);
-            *v = *v * inv * w[i] + bias;
-        }
-    } else {
-        let mean = row.iter().sum::<f32>() / n;
-        let var = row
-            .iter()
-            .map(|&v| {
-                let d = v - mean;
-                d * d
-            })
-            .sum::<f32>()
-            / n;
-        let inv = 1.0 / (var + eps).sqrt();
-        for (i, v) in row.iter_mut().enumerate() {
-            let bias = b.map_or(0.0, |bv| bv[i]);
-            *v = (*v - mean) * inv * w[i] + bias;
-        }
-    }
-}
-
 fn apply_norm_cpu<B: Backend>(
     dev: &B,
     state: &mut [f32],
@@ -333,16 +270,16 @@ fn apply_norm_cpu<B: Backend>(
     is_rms: bool,
     eps: f32,
 ) -> Result<()> {
-    let w = read_bf16_buf(dev, &norm.weight, h)?;
-    let b = read_bf16_buf(dev, &norm.bias, h)?;
-    for t in 0..seq_len {
-        let row = &mut state[t * h..(t + 1) * h];
-        norm_row_inplace(row, &w, Some(&b), is_rms, eps);
-        for v in row.iter_mut() {
-            *v = round_bf16(*v);
-        }
-    }
-    Ok(())
+    apply_device_norm_bf16(
+        dev,
+        state,
+        seq_len,
+        h,
+        &norm.weight,
+        Some(&norm.bias),
+        is_rms,
+        eps,
+    )
 }
 
 fn linear_cpu<B: Backend>(
@@ -351,56 +288,14 @@ fn linear_cpu<B: Backend>(
     x: &[f32],
     m: usize,
 ) -> Result<Vec<f32>> {
-    let (out_dim, in_dim) = proj.weight.dims();
-    let w = match &proj.weight {
-        SharedLinearWeight::Bf16 { buf, .. } => read_bf16_buf(dev, buf, out_dim * in_dim)?,
-        SharedLinearWeight::Quant(_)
-        | SharedLinearWeight::Marlin(_)
-        | SharedLinearWeight::BlockFp8 { .. }
-        | SharedLinearWeight::NvFp4 { .. }
-        | SharedLinearWeight::Gguf { .. } => {
-            return Err(ModelKitError::InvalidInput(
-                "CPU reference encoder expects BF16 weights (LoadTimeQuantBits::None)".to_owned(),
-            ));
-        }
-    };
-    let bias = match &proj.bias {
-        Some(buf) => Some(read_bf16_buf(dev, buf, out_dim)?),
-        None => None,
-    };
-    let mut y = vec![0.0_f32; m * out_dim];
-    for r in 0..m {
-        let xr = &x[r * in_dim..(r + 1) * in_dim];
-        for c in 0..out_dim {
-            let wr = &w[c * in_dim..(c + 1) * in_dim];
-            let mut sum = bias.as_ref().map_or(0.0, |b| b[c]);
-            for (&xv, &wv) in xr.iter().zip(wr) {
-                sum += xv * wv;
-            }
-            y[r * out_dim + c] = round_bf16(sum);
-        }
-    }
-    Ok(y)
-}
-
-fn apply_rope_1d_cpu(x: &mut [f32], seq_len: usize, n_heads: usize, head_dim: usize, theta: f32) {
-    let half = head_dim / 2;
-    for t in 0..seq_len {
-        #[allow(clippy::cast_precision_loss)]
-        let pos = t as f32;
-        for h in 0..n_heads {
-            let base = (t * n_heads + h) * head_dim;
-            for p in 0..half {
-                #[allow(clippy::cast_precision_loss)]
-                let freq = theta.powf(-((2 * p) as f32) / (head_dim as f32));
-                let (s, c) = (pos * freq).sin_cos();
-                let x0 = x[base + p];
-                let x1 = x[base + half + p];
-                x[base + p] = round_bf16(x0 * c - x1 * s);
-                x[base + half + p] = round_bf16(x0 * s + x1 * c);
-            }
-        }
-    }
+    linear_bf16_cpu(
+        dev,
+        &proj.weight,
+        proj.bias.as_ref(),
+        x,
+        m,
+        "reference encoder",
+    )
 }
 
 fn bidir_attn_cpu(
@@ -416,6 +311,7 @@ fn bidir_attn_cpu(
     let scale = 1.0 / (head_dim as f32).sqrt();
     let h_total = n_heads * head_dim;
     let mut out = vec![0.0_f32; seq_len * h_total];
+    let mut slots = Vec::with_capacity(seq_len);
     for t in 0..seq_len {
         let (lo, hi) = match kind {
             EncoderAttentionKind::Global => (0, seq_len - 1),
@@ -424,34 +320,20 @@ fn bidir_attn_cpu(
                 (t.saturating_sub(r), t.saturating_add(r).min(seq_len - 1))
             }
         };
+        slots.clear();
+        slots.extend(lo..=hi);
         for head in 0..n_heads {
-            let q_base = (t * n_heads + head) * head_dim;
-            let mut max_s = f32::NEG_INFINITY;
-            let mut scores = Vec::with_capacity(hi - lo + 1);
-            for s in lo..=hi {
-                let k_base = (s * n_heads + head) * head_dim;
-                let mut dot = 0.0_f32;
-                for d in 0..head_dim {
-                    dot += q[q_base + d] * k[k_base + d];
-                }
-                let sc = dot * scale;
-                max_s = max_s.max(sc);
-                scores.push(sc);
-            }
-            let mut denom = 0.0_f32;
-            for sc in &mut scores {
-                *sc = (*sc - max_s).exp();
-                denom += *sc;
-            }
-            let inv = if denom > 0.0 { 1.0 / denom } else { 0.0 };
-            for d in 0..head_dim {
-                let mut acc = 0.0_f32;
-                for (idx, s) in (lo..=hi).enumerate() {
-                    let v_base = (s * n_heads + head) * head_dim;
-                    acc += scores[idx] * inv * v[v_base + d];
-                }
-                out[q_base + d] = round_bf16(acc);
-            }
+            let qb = (t * n_heads + head) * head_dim;
+            sdpa_head_bf16(
+                &q[qb..qb + head_dim],
+                k,
+                v,
+                h_total,
+                head * head_dim,
+                &slots,
+                scale,
+                &mut out[qb..qb + head_dim],
+            );
         }
     }
     out

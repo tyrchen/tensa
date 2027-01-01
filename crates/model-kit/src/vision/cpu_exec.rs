@@ -4,9 +4,7 @@
 
 use half::bf16;
 use tensa_core::Backend;
-use tensa_ops::{
-    MRoPeParams, MRoPeSectionSpec, SharedLinearWeight, build_vit_2d_positions, mrope_bf16_cpu,
-};
+use tensa_ops::{MRoPeParams, MRoPeSectionSpec, build_vit_2d_positions, mrope_bf16_cpu};
 
 use super::{
     config::{VisionArchitecture, VisionNormKind, VisionProjectorActivation, VisionTowerConfig},
@@ -16,7 +14,14 @@ use super::{
         VisionTowerWeights,
     },
 };
-use crate::error::{ModelKitError, Result};
+pub(crate) use crate::cpu_ref::read_bf16 as read_bf16_buf;
+use crate::{
+    cpu_ref::{
+        add_residual_bf16_inplace, apply_device_norm_bf16, apply_gated_act_bf16_inplace,
+        gelu_bf16_inplace, gelu_tanh, linear_bf16_cpu, round_bf16, sdpa_head_bf16, silu,
+    },
+    error::{ModelKitError, Result},
+};
 
 /// Computes 4-tap bilinear (`align_corners=True`, border clamp) interpolation of a learned
 /// `[base_side, base_side, hidden_size]` positional embedding table onto a packed batch of
@@ -42,15 +47,13 @@ pub(crate) fn interpolate_pos_embed_bf16(
         if size <= 1 || side <= 1 {
             return ([0, 0], [1.0, 0.0]);
         }
-        let denom = (size - 1) as f32;
-        let src = (idx as f32) * side_minus_1 / denom;
+        let src = (idx as f32) * side_minus_1 / ((size - 1) as f32);
         let fl = src.floor();
         let fl_i = fl as isize;
         let t0 = fl_i.clamp(0, side_max) as usize;
         let t1 = (fl_i + 1).clamp(0, side_max) as usize;
         let w1 = (src - fl).clamp(0.0, 1.0);
-        let w0 = 1.0 - w1;
-        ([t0, t1], [w0, w1])
+        ([t0, t1], [1.0 - w1, w1])
     };
 
     let mut total_patches = 0_usize;
@@ -69,10 +72,7 @@ pub(crate) fn interpolate_pos_embed_bf16(
         let idx01 = (ht[0] * side + wt[1]) * h_dim;
         let idx10 = (ht[1] * side + wt[0]) * h_dim;
         let idx11 = (ht[1] * side + wt[1]) * h_dim;
-        let w00 = hw[0] * ww[0];
-        let w01 = hw[0] * ww[1];
-        let w10 = hw[1] * ww[0];
-        let w11 = hw[1] * ww[1];
+        let (w00, w01, w10, w11) = (hw[0] * ww[0], hw[0] * ww[1], hw[1] * ww[0], hw[1] * ww[1]);
         let dst = &mut out[cursor * h_dim..(cursor + 1) * h_dim];
         for d in 0..h_dim {
             let v = table.host_f32[idx00 + d] * w00
@@ -87,10 +87,8 @@ pub(crate) fn interpolate_pos_embed_bf16(
     for &[t, gh, gw] in grid_thw {
         for _ in 0..t {
             if block_major && merge > 1 {
-                let bh = gh / merge;
-                let bw = gw / merge;
-                for br in 0..bh {
-                    for bc in 0..bw {
+                for br in 0..(gh / merge) {
+                    for bc in 0..(gw / merge) {
                         for ir in 0..merge {
                             for ic in 0..merge {
                                 write_point(br * merge + ir, bc * merge + ic, gh, gw);
@@ -193,18 +191,14 @@ pub(crate) fn forward_vision_cpu<B: Backend>(
             cfg.head_dim,
         );
         let proj = linear_cpu(dev, &blk.o_proj, &attn_out, n)?;
-        for (s, p) in state.iter_mut().zip(&proj) {
-            *s = round_bf16(*s + *p);
-        }
+        add_residual_bf16_inplace(&mut state, &proj);
 
         let mut mlp_in = state.clone();
         apply_norm_cpu(dev, &mut mlp_in, n, h, &blk.norm2, is_rms, eps)?;
         let mlp_out = match &blk.mlp {
             VisionMlpWeights::Gelu { fc1, fc2 } => {
                 let mut mid = linear_cpu(dev, fc1, &mlp_in, n)?;
-                for v in &mut mid {
-                    *v = round_bf16(gelu_tanh(*v));
-                }
+                gelu_bf16_inplace(&mut mid);
                 linear_cpu(dev, fc2, &mid, n)?
             }
             VisionMlpWeights::SwiGlu {
@@ -214,15 +208,11 @@ pub(crate) fn forward_vision_cpu<B: Backend>(
             } => {
                 let mut g = linear_cpu(dev, gate_proj, &mlp_in, n)?;
                 let u = linear_cpu(dev, up_proj, &mlp_in, n)?;
-                for (gv, &uv) in g.iter_mut().zip(&u) {
-                    *gv = round_bf16(silu(*gv) * uv);
-                }
+                apply_gated_act_bf16_inplace(&mut g, &u, false);
                 linear_cpu(dev, down_proj, &g, n)?
             }
         };
-        for (s, m) in state.iter_mut().zip(&mlp_out) {
-            *s = round_bf16(*s + *m);
-        }
+        add_residual_bf16_inplace(&mut state, &mlp_out);
     }
 
     if let Some(ref pn) = weights.post_norm {
@@ -274,14 +264,13 @@ pub(crate) fn forward_projector_cpu<B: Backend>(
             if let Some(n) = norm {
                 let is_rms = matches!(norm_kind, VisionNormKind::RmsNorm { .. });
                 let eps = norm_kind.eps();
-                if *post_shuffle_norm {
-                    apply_norm_cpu(dev, &mut x, merged_tokens, in_dim * m2, n, is_rms, eps)?;
+                let (rows, dim) = if *post_shuffle_norm {
+                    (merged_tokens, in_dim * m2)
                 } else {
-                    apply_norm_cpu(dev, &mut x, num_tokens, in_dim, n, is_rms, eps)?;
-                }
+                    (num_tokens, in_dim)
+                };
+                apply_norm_cpu(dev, &mut x, rows, dim, n, is_rms, eps)?;
             }
-            // Input patches are already in merge x merge block-major order, so [N, H] is
-            // contiguous [N / m^2, H * m^2].
             let mut mid = linear_cpu(dev, fc1, &x, merged_tokens)?;
             apply_proj_act_cpu(&mut mid, *activation);
             (linear_cpu(dev, fc2, &mid, merged_tokens)?, merged_tokens)
@@ -294,17 +283,12 @@ pub(crate) fn forward_projector_cpu<B: Backend>(
 }
 
 fn apply_proj_act_cpu(v: &mut [f32], act: VisionProjectorActivation) {
-    match act {
-        VisionProjectorActivation::Gelu => {
-            for x in v {
-                *x = round_bf16(gelu_tanh(*x));
-            }
-        }
-        VisionProjectorActivation::Silu => {
-            for x in v {
-                *x = round_bf16(silu(*x));
-            }
-        }
+    let f = match act {
+        VisionProjectorActivation::Gelu => gelu_tanh,
+        VisionProjectorActivation::Silu => silu,
+    };
+    for x in v {
+        *x = round_bf16(f(*x));
     }
 }
 
@@ -353,53 +337,27 @@ fn varlen_bidir_attn_cpu(
     let mut out = vec![0.0_f32; total_tokens * hidden];
     #[allow(clippy::cast_precision_loss)]
     let scale = 1.0_f32 / (head_dim as f32).sqrt();
-
+    let mut slots = Vec::new();
     for win in cu_seqlens.windows(2) {
-        let start = win[0] as usize;
-        let end = win[1] as usize;
-        let seg_len = end.saturating_sub(start);
-        if seg_len == 0 {
+        let (start, end) = (win[0] as usize, win[1] as usize);
+        if end <= start {
             continue;
         }
-        for head in 0..n_heads {
-            let h_off = head * head_dim;
-            let mut scores = vec![0.0_f32; seg_len];
-            for qi in 0..seg_len {
-                let q_row =
-                    &q[(start + qi) * hidden + h_off..(start + qi) * hidden + h_off + head_dim];
-                let mut max_s = f32::NEG_INFINITY;
-                for (ki, score) in scores.iter_mut().enumerate() {
-                    let k_row =
-                        &k[(start + ki) * hidden + h_off..(start + ki) * hidden + h_off + head_dim];
-                    let mut dot = 0.0_f32;
-                    for d in 0..head_dim {
-                        dot = q_row[d].mul_add(k_row[d], dot);
-                    }
-                    let s = dot * scale;
-                    *score = s;
-                    if s > max_s {
-                        max_s = s;
-                    }
-                }
-                let mut sum_exp = 0.0_f32;
-                for s in &mut scores {
-                    *s = (*s - max_s).exp();
-                    sum_exp += *s;
-                }
-                let inv_sum = 1.0 / sum_exp;
-                let out_row = &mut out
-                    [(start + qi) * hidden + h_off..(start + qi) * hidden + h_off + head_dim];
-                for (ki, &w) in scores.iter().enumerate() {
-                    let p = w * inv_sum;
-                    let v_row =
-                        &v[(start + ki) * hidden + h_off..(start + ki) * hidden + h_off + head_dim];
-                    for d in 0..head_dim {
-                        out_row[d] = p.mul_add(v_row[d], out_row[d]);
-                    }
-                }
-                for val in out_row {
-                    *val = round_bf16(*val);
-                }
+        slots.clear();
+        slots.extend(start..end);
+        for qi in start..end {
+            for head in 0..n_heads {
+                let qb = qi * hidden + head * head_dim;
+                sdpa_head_bf16(
+                    &q[qb..qb + head_dim],
+                    k,
+                    v,
+                    hidden,
+                    head * head_dim,
+                    &slots,
+                    scale,
+                    &mut out[qb..qb + head_dim],
+                );
             }
         }
     }
@@ -415,41 +373,16 @@ fn apply_norm_cpu<B: Backend>(
     is_rmsnorm: bool,
     eps: f32,
 ) -> Result<()> {
-    let w = read_bf16_buf(dev, &norm.weight, dim)?;
-    let b = if norm.has_bias {
-        Some(read_bf16_buf(dev, &norm.bias, dim)?)
-    } else {
-        None
-    };
-    #[allow(clippy::cast_precision_loss)]
-    let d_f = dim as f32;
-    for r in 0..rows {
-        let row = &mut state[r * dim..(r + 1) * dim];
-        let (mean, inv_std) = if is_rmsnorm {
-            let mut sq = 0.0_f32;
-            for &x in row.iter() {
-                sq = x.mul_add(x, sq);
-            }
-            (0.0_f32, 1.0 / (sq / d_f + eps).sqrt())
-        } else {
-            let sum: f32 = row.iter().copied().sum();
-            let mean = sum / d_f;
-            let mut var = 0.0_f32;
-            for &x in row.iter() {
-                let d = x - mean;
-                var = d.mul_add(d, var);
-            }
-            (mean, 1.0 / (var / d_f + eps).sqrt())
-        };
-        for j in 0..dim {
-            let mut v = (row[j] - mean) * inv_std * w[j];
-            if let Some(ref bias) = b {
-                v += bias[j];
-            }
-            row[j] = round_bf16(v);
-        }
-    }
-    Ok(())
+    apply_device_norm_bf16(
+        dev,
+        state,
+        rows,
+        dim,
+        &norm.weight,
+        norm.has_bias.then_some(&norm.bias),
+        is_rmsnorm,
+        eps,
+    )
 }
 
 fn linear_cpu<B: Backend>(
@@ -458,75 +391,12 @@ fn linear_cpu<B: Backend>(
     x: &[f32],
     rows: usize,
 ) -> Result<Vec<f32>> {
-    let (out_dim, in_dim) = proj.weight.dims();
-    let w = read_linear_weight_f32(dev, &proj.weight)?;
-    let bias = match &proj.bias {
-        Some(b) => Some(read_bf16_buf(dev, b, out_dim)?),
-        None => None,
-    };
-    let mut y = vec![0.0_f32; rows * out_dim];
-    for r in 0..rows {
-        let xr = &x[r * in_dim..(r + 1) * in_dim];
-        let yr = &mut y[r * out_dim..(r + 1) * out_dim];
-        for o in 0..out_dim {
-            let wr = &w[o * in_dim..(o + 1) * in_dim];
-            let mut acc = 0.0_f32;
-            for k in 0..in_dim {
-                acc = xr[k].mul_add(wr[k], acc);
-            }
-            if let Some(ref b) = bias {
-                acc += b[o];
-            }
-            yr[o] = round_bf16(acc);
-        }
-    }
-    Ok(y)
-}
-
-fn read_linear_weight_f32<B: Backend>(dev: &B, w: &SharedLinearWeight<B>) -> Result<Vec<f32>> {
-    let (out_dim, in_dim) = w.dims();
-    match w {
-        SharedLinearWeight::Bf16 { buf, .. } => read_bf16_buf(dev, buf, out_dim * in_dim),
-        _ => Err(ModelKitError::InvalidConfig(
-            "CPU VisionTower reference path currently supports dense BF16 weights".to_owned(),
-        )),
-    }
-}
-
-pub(crate) fn read_bf16_buf<B: Backend>(
-    dev: &B,
-    buf: &B::Buffer,
-    elems: usize,
-) -> Result<Vec<f32>> {
-    let mut bytes = vec![0_u8; elems.saturating_mul(2)];
-    dev.read_device_bytes_at(buf, 0, &mut bytes)?;
-    Ok(bf16_bytes_to_f32(&bytes))
-}
-
-pub(crate) fn bf16_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
-    let (chunks, _) = bytes.as_chunks::<2>();
-    let mut out = Vec::with_capacity(chunks.len());
-    for &chunk in chunks {
-        let bits = u16::from_le_bytes(chunk);
-        out.push(bf16::from_bits(bits).to_f32());
-    }
-    out
-}
-
-#[inline]
-fn round_bf16(v: f32) -> f32 {
-    bf16::from_f32(v).to_f32()
-}
-
-#[inline]
-fn gelu_tanh(g: f32) -> f32 {
-    const SQRT_2_OVER_PI: f32 = 0.797_884_6;
-    const K: f32 = 0.044_715;
-    let inner = (K.mul_add(g * g * g, g) * SQRT_2_OVER_PI).clamp(-15.0, 15.0);
-    0.5 * g * (1.0 + inner.tanh())
-}
-
-#[inline]
-fn silu(g: f32) -> f32 {
-    g / (1.0 + (-g).exp())
+    linear_bf16_cpu(
+        dev,
+        &proj.weight,
+        proj.bias.as_ref(),
+        x,
+        rows,
+        "VisionTower",
+    )
 }

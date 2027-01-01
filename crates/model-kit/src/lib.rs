@@ -31,6 +31,7 @@
 #![forbid(unsafe_code)]
 
 pub mod blueprint;
+pub(crate) mod cpu_ref;
 pub mod diffusion;
 pub mod encoder;
 pub mod error;

@@ -3,8 +3,11 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::cast_precision_loss)]
 
+mod common;
+
 use std::sync::Arc;
 
+use common::max_abs_diff;
 use half::bf16;
 use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
 use tensa_cpu::{CpuContext, CpuLibrary};
@@ -71,14 +74,6 @@ fn build_cpu_diffusion_library() -> CpuLibrary {
         timestep_sinusoidal_embed_f32_cpu(&ts, out, &p)
     });
     b.build()
-}
-
-fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len());
-    a.iter()
-        .zip(b)
-        .map(|(&x, &y)| (x - y).abs())
-        .fold(0.0_f32, f32::max)
 }
 
 fn sample_std(values: &[f32]) -> f64 {
@@ -448,31 +443,19 @@ fn run_dit_denoising_loop<B: Backend>(dev: &Arc<B>, ops: &SharedDiffusionOps<B>)
         .map(|i| (((i * 37 + 11) % 29) as f32 - 14.0) * 0.08)
         .collect();
 
-    let mut ts_buf = dev.alloc_zeroed_buffer(4, Placement::Host).expect("ts_buf");
-    let t_emb_buf = dev
-        .alloc_zeroed_buffer(d * 4, Placement::Host)
-        .expect("t_emb_buf");
-    let mut shift_buf = dev
-        .alloc_zeroed_buffer(d * 2, Placement::Host)
-        .expect("shift_buf");
-    let mut scale_buf = dev
-        .alloc_zeroed_buffer(d * 2, Placement::Host)
-        .expect("scale_buf");
-    let mut gate_buf = dev
-        .alloc_zeroed_buffer(d * 2, Placement::Host)
-        .expect("gate_buf");
-    let mut joint_buf = dev
-        .alloc_zeroed_buffer(total_tokens * d * 2, Placement::Host)
-        .expect("joint_buf");
-    let mod_buf = dev
-        .alloc_zeroed_buffer(total_tokens * d * 2, Placement::Host)
-        .expect("mod_buf");
-    let rot_buf = dev
-        .alloc_zeroed_buffer(total_tokens * d * 2, Placement::Host)
-        .expect("rot_buf");
-    let out_buf = dev
-        .alloc_zeroed_buffer(total_tokens * d * 2, Placement::Host)
-        .expect("out_buf");
+    let host_buf = |bytes| {
+        dev.alloc_zeroed_buffer(bytes, Placement::Host)
+            .expect("buf")
+    };
+    let (mut ts_buf, t_emb_buf) = (host_buf(4), host_buf(d * 4));
+    let (mut shift_buf, mut scale_buf, mut gate_buf) =
+        (host_buf(d * 2), host_buf(d * 2), host_buf(d * 2));
+    let (mut joint_buf, mod_buf, rot_buf, out_buf) = (
+        host_buf(total_tokens * d * 2),
+        host_buf(total_tokens * d * 2),
+        host_buf(total_tokens * d * 2),
+        host_buf(total_tokens * d * 2),
+    );
 
     let cond_tok = cond_emb
         .token_embeddings

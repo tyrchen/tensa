@@ -9,15 +9,12 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use axum::{Router, http::StatusCode};
-use base64::Engine as _;
-use common::{TestDriver, send_json};
+use common::{fixtures::decode_b64_png_rgb, new_test_server_state, send_json};
 use serde_json::{Value, json};
 use tensa_flux_schnell::ImageGenConfig;
 use tensa_runtime::{
-    ArtifactStore, JobManager, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader,
-    ModelManager, Result as RuntimeResult, RuntimeConfig,
+    LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, Result as RuntimeResult,
 };
-use tensa_server::TensaServerState;
 use tensa_server_builtins::{
     build_platform_router,
     image::{
@@ -144,6 +141,26 @@ impl ModelLoader for StaticZImageLoader {
     }
 }
 
+fn image_descriptor(
+    id: &str,
+    family: &str,
+    source_path: Option<std::path::PathBuf>,
+    keep_alive: u64,
+) -> ModelDescriptor {
+    ModelDescriptor {
+        id: id.to_owned(),
+        family: family.to_owned(),
+        capabilities: vec![ModelCapability::Image],
+        estimated_bytes: 1024 * 1024,
+        source_path,
+        default_keep_alive_s: Some(keep_alive),
+    }
+}
+
+async fn post_img(router: &Router, payload: Value) -> (StatusCode, Value) {
+    send_json(router, "POST", "/v1/images/generations", Some(payload)).await
+}
+
 fn build_harness(
     register_models: bool,
 ) -> (
@@ -152,41 +169,22 @@ fn build_harness(
     Arc<MockFluxEngine>,
     Arc<MockZImageEngine>,
 ) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let models = ModelManager::new(Arc::new(TestDriver), RuntimeConfig::default());
+    let (dir, state) = new_test_server_state("0.20.3-test").expect("test state");
     let flux_engine = Arc::new(MockFluxEngine::default());
     let z_engine = Arc::new(MockZImageEngine::default());
 
     if register_models {
-        models.register_model(
-            ModelDescriptor {
-                id: "flux-schnell".to_owned(),
-                family: "flux-schnell".to_owned(),
-                capabilities: vec![ModelCapability::Image],
-                estimated_bytes: 1024 * 1024,
-                source_path: None,
-                default_keep_alive_s: Some(300),
-            },
+        state.models.register_model(
+            image_descriptor("flux-schnell", "flux-schnell", None, 300),
             Arc::new(StaticFluxLoader(Arc::clone(&flux_engine))),
         );
-        models.register_model(
-            ModelDescriptor {
-                id: DEFAULT_Z_IMAGE_MODEL_ID.to_owned(),
-                family: "z-image-turbo".to_owned(),
-                capabilities: vec![ModelCapability::Image],
-                estimated_bytes: 1024 * 1024,
-                source_path: None,
-                default_keep_alive_s: Some(300),
-            },
+        state.models.register_model(
+            image_descriptor(DEFAULT_Z_IMAGE_MODEL_ID, "z-image-turbo", None, 300),
             Arc::new(StaticZImageLoader(Arc::clone(&z_engine))),
         );
     }
 
-    let jobs = JobManager::new();
-    let artifacts = ArtifactStore::open(dir.path()).expect("artifact store");
-    let state = TensaServerState::new(models, jobs, artifacts, "0.20.3-test");
-    let router = build_platform_router(state);
-    (dir, router, flux_engine, z_engine)
+    (dir, build_platform_router(state), flux_engine, z_engine)
 }
 
 #[tokio::test]
@@ -194,17 +192,15 @@ async fn dispatches_flux_and_z_image_independently_with_schema_compliance() {
     let (_dir, router, flux_engine, z_engine) = build_harness(true);
 
     // 1. FLUX.1-schnell dispatch with runtime LoRA and default 4 steps.
-    let (status, body) = send_json(
+    let (status, body) = post_img(
         &router,
-        "POST",
-        "/v1/images/generations",
-        Some(json!({
+        json!({
             "model": "flux-schnell",
             "prompt": "editorial ceramic vase on warm travertine stone",
             "size": "512x512",
             "seed": 77,
             "loras": [{ "path": "/tmp/warm-film.safetensors", "scale": 0.75 }]
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "flux body={body}");
@@ -215,10 +211,7 @@ async fn dispatches_flux_and_z_image_independently_with_schema_compliance() {
     let data = body["data"].as_array().expect("data array");
     assert_eq!(data.len(), 1);
     assert_eq!(data[0]["seed"], 77);
-    let png = base64::engine::general_purpose::STANDARD
-        .decode(data[0]["b64_json"].as_str().expect("b64_json"))
-        .expect("decode base64");
-    let decoded = image::load_from_memory(&png).expect("valid png").to_rgb8();
+    let decoded = decode_b64_png_rgb(data[0]["b64_json"].as_str().expect("b64_json"));
     assert_eq!(decoded.get_pixel(0, 0).0, [220, 80, 50]);
 
     let flux_calls = flux_engine.calls.lock().unwrap().clone();
@@ -227,18 +220,20 @@ async fn dispatches_flux_and_z_image_independently_with_schema_compliance() {
         flux_calls[0].prompt,
         "editorial ceramic vase on warm travertine stone"
     );
-    assert_eq!(flux_calls[0].width, 512);
-    assert_eq!(flux_calls[0].height, 512);
-    assert_eq!(flux_calls[0].seed, 77);
-    assert_eq!(flux_calls[0].steps, 4);
-    assert_eq!(flux_calls[0].lora_count, 1);
+    assert_eq!((flux_calls[0].width, flux_calls[0].height), (512, 512));
+    assert_eq!(
+        (
+            flux_calls[0].seed,
+            flux_calls[0].steps,
+            flux_calls[0].lora_count
+        ),
+        (77, 4, 1)
+    );
 
     // 2. Z-Image-Turbo dispatch with default 8 steps, negative prompt, CFG, and batch n=3.
-    let (status, body) = send_json(
+    let (status, body) = post_img(
         &router,
-        "POST",
-        "/v1/images/generations",
-        Some(json!({
+        json!({
             "model": DEFAULT_Z_IMAGE_MODEL_ID,
             "prompt": "misty mountain pavilion in ink wash style",
             "negative_prompt": "blurry, watermark",
@@ -247,7 +242,7 @@ async fn dispatches_flux_and_z_image_independently_with_schema_compliance() {
             "guidance_scale": 3.5,
             "cfg_rescale": 0.5,
             "seed": 100
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "z-image body={body}");
@@ -258,12 +253,7 @@ async fn dispatches_flux_and_z_image_independently_with_schema_compliance() {
     assert_eq!(z_data.len(), 3);
     for (idx, item) in z_data.iter().enumerate() {
         assert_eq!(item["seed"], 100 + idx as u64);
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(item["b64_json"].as_str().expect("b64_json"))
-            .expect("decode base64");
-        let img = image::load_from_memory(&bytes)
-            .expect("valid png")
-            .to_rgb8();
+        let img = decode_b64_png_rgb(item["b64_json"].as_str().expect("b64_json"));
         assert_eq!(img.get_pixel(0, 0).0, [45, 130, 210]);
     }
 
@@ -280,72 +270,50 @@ async fn dispatches_flux_and_z_image_independently_with_schema_compliance() {
     );
     assert!((z_calls[0].guidance_scale - 3.5).abs() < 1e-6);
     assert!((z_calls[0].cfg_rescale - 0.5).abs() < 1e-6);
-    assert_eq!(z_calls[0].width, 1024);
-    assert_eq!(z_calls[0].height, 576);
+    assert_eq!((z_calls[0].width, z_calls[0].height), (1024, 576));
     assert_eq!(z_calls[2].seed, 102);
 
     // 3. Engine-specific validation: steps=60 succeeds on Z-Image (max 100), fails on FLUX (max
     //    50).
-    let (s_z, _) = send_json(
+    let (s_z, _) = post_img(
         &router,
-        "POST",
-        "/v1/images/generations",
-        Some(json!({
+        json!({
             "model": DEFAULT_Z_IMAGE_MODEL_ID,
             "prompt": "sunlit courtyard",
             "size": "512x512",
             "steps": 60
-        })),
+        }),
     )
     .await;
     assert_eq!(s_z, StatusCode::OK);
 
-    let (s_flux, b_flux) = send_json(
-        &router,
-        "POST",
-        "/v1/images/generations",
-        Some(json!({
-            "model": "flux-schnell",
-            "prompt": "sunlit courtyard",
-            "size": "512x512",
-            "steps": 60
-        })),
-    )
-    .await;
-    assert_eq!(s_flux, StatusCode::BAD_REQUEST);
-    assert_eq!(b_flux["code"], "invalid_config");
-
-    // 4. LoRA passed to Z-Image is rejected cleanly with 400 invalid_config.
-    let (s_lora, b_lora) = send_json(
-        &router,
-        "POST",
-        "/v1/images/generations",
-        Some(json!({
+    for payload in [
+        json!({ "model": "flux-schnell", "prompt": "sunlit courtyard", "size": "512x512", "steps": 60 }),
+        json!({
             "model": DEFAULT_Z_IMAGE_MODEL_ID,
             "prompt": "sunlit courtyard",
             "size": "512x512",
             "loras": [{ "path": "/tmp/a.safetensors", "scale": 1.0 }]
-        })),
-    )
-    .await;
-    assert_eq!(s_lora, StatusCode::BAD_REQUEST);
-    assert_eq!(b_lora["code"], "invalid_config");
+        }),
+    ] {
+        let (st, body) = post_img(&router, payload).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_config");
+    }
 }
 
 #[tokio::test]
 async fn async_job_lifecycle_stores_z_image_png_artifact() {
     let (_dir, router, _, _) = build_harness(true);
 
-    let (status, accepted) = send_json(
+    let (status, accepted) = post_img(
         &router,
-        "POST",
-        "/v1/images/generations",
-        Some(json!({
+        json!({
             "model": DEFAULT_Z_IMAGE_MODEL_ID,
             "prompt": "autumn cedar forest at dawn",
             "size": "512x512",
             "response_format": "job"
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "accepted={accepted}");
@@ -419,13 +387,7 @@ async fn rejects_invalid_inputs_and_missing_models() {
     ];
 
     for (payload, expected_code) in cases {
-        let (status, body) = send_json(
-            &router,
-            "POST",
-            "/v1/images/generations",
-            Some(payload.clone()),
-        )
-        .await;
+        let (status, body) = post_img(&router, payload.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "payload={payload}");
         assert_eq!(
             body["code"], *expected_code,
@@ -433,11 +395,9 @@ async fn rejects_invalid_inputs_and_missing_models() {
         );
     }
 
-    let (status, body) = send_json(
+    let (status, body) = post_img(
         &router,
-        "POST",
-        "/v1/images/generations",
-        Some(json!({ "prompt": "minimalist studio lamp", "size": "512x512" })),
+        json!({ "prompt": "minimalist studio lamp", "size": "512x512" }),
     )
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -476,229 +436,108 @@ fn z_image_detection_and_png_encoding_invariants() {
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod native_z_image_metal {
-    use std::{collections::BTreeMap, path::Path};
+    use std::path::Path;
 
-    use half::bf16;
-    use safetensors::{Dtype, serialize, tensor::TensorView};
+    use common::fixtures::TensorBuilder;
     use tensa_server_builtins::image::{FluxLoader, ZImageLoader};
     use tensa_z_image::ZImageConfig;
 
     use super::*;
 
-    struct TensorEntry {
-        dtype: Dtype,
-        shape: Vec<usize>,
-        bytes: Vec<u8>,
-    }
-
-    fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(vals.len() * 2);
-        for &v in vals {
-            out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
-        }
-        out
-    }
-
-    fn insert_bf16(
-        map: &mut BTreeMap<String, TensorEntry>,
-        name: impl Into<String>,
-        shape: Vec<usize>,
-        vals: &[f32],
-    ) {
-        map.insert(
-            name.into(),
-            TensorEntry {
-                dtype: Dtype::BF16,
-                shape,
-                bytes: bf16_bytes(vals),
-            },
-        );
-    }
-
-    fn insert_lin(
-        map: &mut BTreeMap<String, TensorEntry>,
-        prefix: &str,
-        out_dim: usize,
-        in_dim: usize,
-        with_bias: bool,
-    ) {
-        let w = vec![0.01_f32; out_dim * in_dim];
-        insert_bf16(map, format!("{prefix}.weight"), vec![out_dim, in_dim], &w);
-        if with_bias {
-            insert_bf16(
-                map,
-                format!("{prefix}.bias"),
-                vec![out_dim],
-                &vec![0.0; out_dim],
-            );
-        }
-    }
-
-    fn insert_block(
-        map: &mut BTreeMap<String, TensorEntry>,
-        prefix: &str,
-        cfg: &ZImageConfig,
-        modulated: bool,
-    ) {
-        let dim = cfg.dim;
-        let hd = cfg.head_dim();
-        let q_dim = cfg.n_heads * hd;
-        let kv_dim = cfg.n_kv_heads * hd;
+    fn insert_block(st: &mut TensorBuilder, p: &str, cfg: &ZImageConfig, modulated: bool) {
+        let (dim, hd) = (cfg.dim, cfg.head_dim());
+        let (q_dim, kv_dim) = (cfg.n_heads * hd, cfg.n_kv_heads * hd);
         let ffn_dim = cfg.ffn_hidden_dim().unwrap();
-        let adaln = cfg.adaln_embed_dim();
 
         if modulated {
-            insert_lin(
-                map,
-                &format!("{prefix}.adaLN_modulation.0"),
+            st.put_linear_const_bf16(
+                &format!("{p}.adaLN_modulation.0"),
                 dim * 4,
-                adaln,
+                cfg.adaln_embed_dim(),
+                0.01,
                 true,
             );
         }
-        let ones = vec![1.0_f32; dim];
-        let ones_hd = vec![1.0_f32; hd];
-        insert_bf16(
-            map,
-            format!("{prefix}.attention_norm1.weight"),
-            vec![dim],
-            &ones,
-        );
-        insert_bf16(
-            map,
-            format!("{prefix}.attention_norm2.weight"),
-            vec![dim],
-            &ones,
-        );
-        insert_bf16(map, format!("{prefix}.ffn_norm1.weight"), vec![dim], &ones);
-        insert_bf16(map, format!("{prefix}.ffn_norm2.weight"), vec![dim], &ones);
-        insert_lin(map, &format!("{prefix}.attention.to_q"), q_dim, dim, false);
-        insert_lin(map, &format!("{prefix}.attention.to_k"), kv_dim, dim, false);
-        insert_lin(map, &format!("{prefix}.attention.to_v"), kv_dim, dim, false);
-        insert_lin(
-            map,
-            &format!("{prefix}.attention.to_out.0"),
-            dim,
-            q_dim,
-            false,
-        );
-        insert_bf16(
-            map,
-            format!("{prefix}.attention.norm_q.weight"),
-            vec![hd],
-            &ones_hd,
-        );
-        insert_bf16(
-            map,
-            format!("{prefix}.attention.norm_k.weight"),
-            vec![hd],
-            &ones_hd,
-        );
-        insert_lin(
-            map,
-            &format!("{prefix}.feed_forward.w1"),
-            ffn_dim,
-            dim,
-            false,
-        );
-        insert_lin(
-            map,
-            &format!("{prefix}.feed_forward.w3"),
-            ffn_dim,
-            dim,
-            false,
-        );
-        insert_lin(
-            map,
-            &format!("{prefix}.feed_forward.w2"),
-            dim,
-            ffn_dim,
-            false,
-        );
+        for n in [
+            "attention_norm1",
+            "attention_norm2",
+            "ffn_norm1",
+            "ffn_norm2",
+        ] {
+            st.put_bf16_ones(format!("{p}.{n}.weight"), dim);
+        }
+        for (name, out_d, in_d) in [
+            ("attention.to_q", q_dim, dim),
+            ("attention.to_k", kv_dim, dim),
+            ("attention.to_v", kv_dim, dim),
+            ("attention.to_out.0", dim, q_dim),
+            ("feed_forward.w1", ffn_dim, dim),
+            ("feed_forward.w3", ffn_dim, dim),
+            ("feed_forward.w2", dim, ffn_dim),
+        ] {
+            st.put_linear_const_bf16(&format!("{p}.{name}"), out_d, in_d, 0.01, false);
+        }
+        st.put_bf16_ones(format!("{p}.attention.norm_q.weight"), hd);
+        st.put_bf16_ones(format!("{p}.attention.norm_k.weight"), hd);
     }
 
     fn write_tiny_z_image_checkpoint(root: &Path) {
         let cfg_json = r#"{
-            "dim": 64,
-            "n_layers": 1,
-            "n_refiner_layers": 1,
-            "n_heads": 2,
-            "n_kv_heads": 2,
-            "axes_dims": [8, 12, 12],
-            "axes_lens": [256, 64, 64],
-            "cap_feat_dim": 32,
-            "in_channels": 16,
-            "all_patch_size": [2],
-            "all_f_patch_size": [1],
-            "norm_eps": 1e-5,
-            "qk_norm": true,
-            "rope_theta": 256.0,
-            "t_scale": 1000.0,
-            "ffn_hidden_dim": 128
+            "dim": 64, "n_layers": 1, "n_refiner_layers": 1,
+            "n_heads": 2, "n_kv_heads": 2,
+            "axes_dims": [8, 12, 12], "axes_lens": [256, 64, 64],
+            "cap_feat_dim": 32, "in_channels": 16,
+            "all_patch_size": [2], "all_f_patch_size": [1],
+            "norm_eps": 1e-5, "qk_norm": true,
+            "rope_theta": 256.0, "t_scale": 1000.0, "ffn_hidden_dim": 128
         }"#;
         let cfg = ZImageConfig::from_json_str(cfg_json).unwrap();
         let tf_dir = root.join("transformer");
         std::fs::create_dir_all(&tf_dir).unwrap();
         std::fs::write(tf_dir.join("config.json"), cfg_json).unwrap();
 
-        let mut map = BTreeMap::new();
-        insert_lin(
-            &mut map,
+        let mut st = TensorBuilder::new();
+        st.put_linear_const_bf16(
             "t_embedder.mlp.0",
             cfg.timestep_mid_dim(),
             cfg.timestep_freq_dim(),
+            0.01,
             true,
         );
-        insert_lin(
-            &mut map,
+        st.put_linear_const_bf16(
             "t_embedder.mlp.2",
             cfg.adaln_embed_dim(),
             cfg.timestep_mid_dim(),
+            0.01,
             true,
         );
-        insert_bf16(
-            &mut map,
-            "cap_embedder.0.weight",
-            vec![cfg.cap_feat_dim],
-            &vec![1.0_f32; cfg.cap_feat_dim],
-        );
-        insert_lin(&mut map, "cap_embedder.1", cfg.dim, cfg.cap_feat_dim, true);
-        insert_lin(
-            &mut map,
+        st.put_bf16_ones("cap_embedder.0.weight", cfg.cap_feat_dim);
+        st.put_linear_const_bf16("cap_embedder.1", cfg.dim, cfg.cap_feat_dim, 0.01, true);
+        st.put_linear_const_bf16(
             "all_x_embedder.2-1",
             cfg.dim,
             cfg.patch_dim().unwrap(),
+            0.01,
             true,
         );
-        insert_block(&mut map, "noise_refiner.0", &cfg, true);
-        insert_block(&mut map, "context_refiner.0", &cfg, false);
-        insert_block(&mut map, "layers.0", &cfg, true);
-        insert_lin(
-            &mut map,
+        insert_block(&mut st, "noise_refiner.0", &cfg, true);
+        insert_block(&mut st, "context_refiner.0", &cfg, false);
+        insert_block(&mut st, "layers.0", &cfg, true);
+        st.put_linear_const_bf16(
             "all_final_layer.2-1.adaLN_modulation.1",
             cfg.dim,
             cfg.adaln_embed_dim(),
+            0.01,
             true,
         );
-        insert_lin(
-            &mut map,
+        st.put_linear_const_bf16(
             "all_final_layer.2-1.linear",
             cfg.patch_dim().unwrap(),
             cfg.dim,
+            0.01,
             true,
         );
-
-        let views: Vec<(String, TensorView<'_>)> = map
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.clone(),
-                    TensorView::new(v.dtype, v.shape.clone(), &v.bytes).unwrap(),
-                )
-            })
-            .collect();
-        let bytes = serialize(views, None).unwrap();
-        std::fs::write(tf_dir.join("model.safetensors"), bytes).unwrap();
+        st.write_to(&tf_dir.join("model.safetensors")).unwrap();
     }
 
     #[tokio::test]
@@ -712,293 +551,139 @@ mod native_z_image_metal {
         write_tiny_z_image_checkpoint(ckpt_dir.path());
         assert!(is_z_image_dir(ckpt_dir.path()));
 
-        let runtime_dir = tempfile::tempdir().expect("runtime dir");
-        let models = ModelManager::new(Arc::new(TestDriver), RuntimeConfig::default());
-
-        // Register once via ZImageLoader and once via FluxLoader (auto-detecting Z-Image dir).
-        models.register_model(
-            ModelDescriptor {
-                id: Z_IMAGE_TURBO_HF_REPO.to_owned(),
-                family: "z-image-turbo".to_owned(),
-                capabilities: vec![ModelCapability::Image],
-                estimated_bytes: 1024 * 1024,
-                source_path: Some(ckpt_dir.path().to_path_buf()),
-                default_keep_alive_s: Some(60),
-            },
+        let (_runtime_dir, state) = new_test_server_state("0.20.3-test").expect("state");
+        state.models.register_model(
+            image_descriptor(
+                Z_IMAGE_TURBO_HF_REPO,
+                "z-image-turbo",
+                Some(ckpt_dir.path().to_path_buf()),
+                60,
+            ),
             Arc::new(ZImageLoader::new(
                 Arc::clone(&backend),
                 ckpt_dir.path().to_path_buf(),
             )),
         );
-        models.register_model(
-            ModelDescriptor {
-                id: "z-image-auto".to_owned(),
-                family: "image".to_owned(),
-                capabilities: vec![ModelCapability::Image],
-                estimated_bytes: 1024 * 1024,
-                source_path: Some(ckpt_dir.path().to_path_buf()),
-                default_keep_alive_s: Some(60),
-            },
+        state.models.register_model(
+            image_descriptor(
+                "z-image-auto",
+                "image",
+                Some(ckpt_dir.path().to_path_buf()),
+                60,
+            ),
             Arc::new(FluxLoader::new(backend, ckpt_dir.path().to_path_buf())),
-        );
-
-        let state = TensaServerState::new(
-            models,
-            JobManager::new(),
-            ArtifactStore::open(runtime_dir.path()).expect("artifacts"),
-            "0.20.3-test",
         );
         let router = build_platform_router(state);
 
         for model_id in [Z_IMAGE_TURBO_HF_REPO, "z-image-auto"] {
-            let (status, body) = send_json(
+            let (status, body) = post_img(
                 &router,
-                "POST",
-                "/v1/images/generations",
-                Some(json!({
+                json!({
                     "model": model_id,
                     "prompt": "bamboo courtyard in morning fog",
                     "size": "64x64",
                     "steps": 2,
                     "seed": 19
-                })),
+                }),
             )
             .await;
             assert_eq!(status, StatusCode::OK, "model={model_id} body={body}");
             assert_eq!(body["engine"], "z-image-turbo");
-            let b64 = body["data"][0]["b64_json"].as_str().expect("b64_json");
-            let png = base64::engine::general_purpose::STANDARD
-                .decode(b64)
-                .expect("decode b64");
-            let decoded = image::load_from_memory(&png).expect("valid png").to_rgb8();
+            let decoded =
+                decode_b64_png_rgb(body["data"][0]["b64_json"].as_str().expect("b64_json"));
             assert_eq!(decoded.dimensions(), (64, 64));
         }
     }
 
-    fn add_f32_entry(
-        map: &mut BTreeMap<String, TensorEntry>,
-        seed: &mut u64,
-        name: String,
-        shape: Vec<usize>,
-        scale: f32,
-        bias_one: bool,
-    ) {
-        let n: usize = shape.iter().product();
-        let mut bytes = Vec::with_capacity(n * 4);
-        for _ in 0..n {
-            *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let u = ((*seed >> 40) as f32) / ((1u32 << 24) as f32);
-            let v = (u * 2.0 - 1.0) * scale + if bias_one { 1.0 } else { 0.0 };
-            bytes.extend_from_slice(&v.to_le_bytes());
+    fn add_vae_resnet(st: &mut TensorBuilder, s: &mut u64, p: &str, ic: usize, oc: usize) {
+        for (sub, sh, sc, b1) in [
+            ("norm1", vec![ic], 0.05, true),
+            ("conv1", vec![oc, ic, 3, 3], 0.08, false),
+            ("norm2", vec![oc], 0.05, true),
+            ("conv2", vec![oc, oc, 3, 3], 0.08, false),
+        ] {
+            st.put_f32_wb(s, &format!("{p}.{sub}"), sh, sc, b1, 0.02);
         }
-        map.insert(
-            name,
-            TensorEntry {
-                dtype: Dtype::F32,
-                shape,
-                bytes,
-            },
-        );
-    }
-
-    fn add_vae_resnet(
-        map: &mut BTreeMap<String, TensorEntry>,
-        seed: &mut u64,
-        p: &str,
-        ic: usize,
-        oc: usize,
-    ) {
-        add_f32_entry(map, seed, format!("{p}.norm1.weight"), vec![ic], 0.05, true);
-        add_f32_entry(map, seed, format!("{p}.norm1.bias"), vec![ic], 0.02, false);
-        add_f32_entry(
-            map,
-            seed,
-            format!("{p}.conv1.weight"),
-            vec![oc, ic, 3, 3],
-            0.08,
-            false,
-        );
-        add_f32_entry(map, seed, format!("{p}.conv1.bias"), vec![oc], 0.02, false);
-        add_f32_entry(map, seed, format!("{p}.norm2.weight"), vec![oc], 0.05, true);
-        add_f32_entry(map, seed, format!("{p}.norm2.bias"), vec![oc], 0.02, false);
-        add_f32_entry(
-            map,
-            seed,
-            format!("{p}.conv2.weight"),
-            vec![oc, oc, 3, 3],
-            0.08,
-            false,
-        );
-        add_f32_entry(map, seed, format!("{p}.conv2.bias"), vec![oc], 0.02, false);
         if ic != oc {
-            add_f32_entry(
-                map,
-                seed,
-                format!("{p}.conv_shortcut.weight"),
+            st.put_f32_wb(
+                s,
+                &format!("{p}.conv_shortcut"),
                 vec![oc, ic, 1, 1],
                 0.1,
                 false,
-            );
-            add_f32_entry(
-                map,
-                seed,
-                format!("{p}.conv_shortcut.bias"),
-                vec![oc],
                 0.02,
-                false,
             );
         }
     }
 
     fn write_tiny_autoencoder_kl_vae(vae_dir: &Path) {
-        let cfg_json = r#"{
-            "_class_name": "AutoencoderKL",
-            "block_out_channels": [8, 8, 16, 16],
-            "latent_channels": 16,
-            "layers_per_block": 2,
-            "norm_num_groups": 4,
-            "out_channels": 3,
-            "scaling_factor": 0.3611,
-            "shift_factor": 0.1159,
-            "mid_block_add_attention": true,
-            "use_post_quant_conv": false
-        }"#;
+        let cfg_json = r#"{"_class_name":"AutoencoderKL","block_out_channels":[8,8,16,16],"latent_channels":16,"layers_per_block":2,"norm_num_groups":4,"out_channels":3,"scaling_factor":0.3611,"shift_factor":0.1159,"mid_block_add_attention":true,"use_post_quant_conv":false}"#;
         std::fs::create_dir_all(vae_dir).unwrap();
         std::fs::write(vae_dir.join("config.json"), cfg_json).unwrap();
 
         let mut seed = 0xD1FF_0042_u64;
-        let mut map: BTreeMap<String, TensorEntry> = BTreeMap::new();
-        add_f32_entry(
-            &mut map,
+        let mut st = TensorBuilder::new();
+        st.put_f32_wb(
             &mut seed,
-            "decoder.conv_in.weight".into(),
+            "decoder.conv_in",
             vec![16, 16, 3, 3],
             0.1,
             false,
-        );
-        add_f32_entry(
-            &mut map,
-            &mut seed,
-            "decoder.conv_in.bias".into(),
-            vec![16],
             0.02,
-            false,
         );
-        add_vae_resnet(&mut map, &mut seed, "decoder.mid_block.resnets.0", 16, 16);
+        add_vae_resnet(&mut st, &mut seed, "decoder.mid_block.resnets.0", 16, 16);
         let ap = "decoder.mid_block.attentions.0";
-        add_f32_entry(
-            &mut map,
+        st.put_f32_wb(
             &mut seed,
-            format!("{ap}.group_norm.weight"),
+            &format!("{ap}.group_norm"),
             vec![16],
             0.05,
             true,
-        );
-        add_f32_entry(
-            &mut map,
-            &mut seed,
-            format!("{ap}.group_norm.bias"),
-            vec![16],
             0.02,
-            false,
         );
         for proj in ["to_q", "to_k", "to_v", "to_out.0"] {
-            add_f32_entry(
-                &mut map,
+            st.put_f32_wb(
                 &mut seed,
-                format!("{ap}.{proj}.weight"),
+                &format!("{ap}.{proj}"),
                 vec![16, 16],
                 0.08,
                 false,
-            );
-            add_f32_entry(
-                &mut map,
-                &mut seed,
-                format!("{ap}.{proj}.bias"),
-                vec![16],
                 0.02,
-                false,
             );
         }
-        add_vae_resnet(&mut map, &mut seed, "decoder.mid_block.resnets.1", 16, 16);
+        add_vae_resnet(&mut st, &mut seed, "decoder.mid_block.resnets.1", 16, 16);
 
         let blocks = [16usize, 16, 8, 8];
         let mut prev = 16usize;
         for (i, &oc) in blocks.iter().enumerate() {
             for r in 0..=2 {
-                add_vae_resnet(
-                    &mut map,
-                    &mut seed,
-                    &format!("decoder.up_blocks.{i}.resnets.{r}"),
-                    prev,
-                    oc,
-                );
+                let p = format!("decoder.up_blocks.{i}.resnets.{r}");
+                add_vae_resnet(&mut st, &mut seed, &p, prev, oc);
                 prev = oc;
             }
             if i + 1 < blocks.len() {
-                let up = format!("decoder.up_blocks.{i}.upsamplers.0.conv");
-                add_f32_entry(
-                    &mut map,
-                    &mut seed,
-                    format!("{up}.weight"),
-                    vec![oc, oc, 3, 3],
-                    0.08,
-                    false,
-                );
-                add_f32_entry(
-                    &mut map,
-                    &mut seed,
-                    format!("{up}.bias"),
-                    vec![oc],
-                    0.02,
-                    false,
-                );
+                let p = format!("decoder.up_blocks.{i}.upsamplers.0.conv");
+                st.put_f32_wb(&mut seed, &p, vec![oc, oc, 3, 3], 0.08, false, 0.02);
             }
         }
-        add_f32_entry(
-            &mut map,
+        st.put_f32_wb(
             &mut seed,
-            "decoder.conv_norm_out.weight".into(),
+            "decoder.conv_norm_out",
             vec![8],
             0.05,
             true,
-        );
-        add_f32_entry(
-            &mut map,
-            &mut seed,
-            "decoder.conv_norm_out.bias".into(),
-            vec![8],
             0.02,
-            false,
         );
-        add_f32_entry(
-            &mut map,
+        st.put_f32_wb(
             &mut seed,
-            "decoder.conv_out.weight".into(),
+            "decoder.conv_out",
             vec![3, 8, 3, 3],
             0.25,
             false,
-        );
-        add_f32_entry(
-            &mut map,
-            &mut seed,
-            "decoder.conv_out.bias".into(),
-            vec![3],
             0.05,
-            false,
         );
-
-        let views: Vec<(String, TensorView<'_>)> = map
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.clone(),
-                    TensorView::new(v.dtype, v.shape.clone(), &v.bytes).unwrap(),
-                )
-            })
-            .collect();
-        let bytes = serialize(views, None).unwrap();
-        std::fs::write(vae_dir.join("diffusion_pytorch_model.safetensors"), bytes).unwrap();
+        st.write_to(&vae_dir.join("diffusion_pytorch_model.safetensors"))
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1012,7 +697,6 @@ mod native_z_image_metal {
         write_tiny_z_image_checkpoint(ckpt_dir.path());
         write_tiny_autoencoder_kl_vae(&ckpt_dir.path().join("vae"));
 
-        // Direct loader inspection confirms `AutoencoderKlDecoder` was selected.
         let loaded = LoadedZImage::load_on(
             Arc::clone(&backend),
             "z-image-vae-direct".to_owned(),
@@ -1028,51 +712,34 @@ mod native_z_image_metal {
         );
         drop(loaded);
 
-        // Full HTTP E2E via ZImageLoader + ModelManager + POST /v1/images/generations.
-        let runtime_dir = tempfile::tempdir().expect("runtime dir");
-        let models = ModelManager::new(Arc::new(TestDriver), RuntimeConfig::default());
-        models.register_model(
-            ModelDescriptor {
-                id: "z-image-with-vae".to_owned(),
-                family: "z-image-turbo".to_owned(),
-                capabilities: vec![ModelCapability::Image],
-                estimated_bytes: 1024 * 1024,
-                source_path: Some(ckpt_dir.path().to_path_buf()),
-                default_keep_alive_s: Some(60),
-            },
+        let (_runtime_dir, state) = new_test_server_state("0.20.3-test").expect("state");
+        state.models.register_model(
+            image_descriptor(
+                "z-image-with-vae",
+                "z-image-turbo",
+                Some(ckpt_dir.path().to_path_buf()),
+                60,
+            ),
             Arc::new(ZImageLoader::new(backend, ckpt_dir.path().to_path_buf())),
-        );
-        let state = TensaServerState::new(
-            models,
-            JobManager::new(),
-            ArtifactStore::open(runtime_dir.path()).expect("artifacts"),
-            "0.20.3-test",
         );
         let router = build_platform_router(state);
 
-        let (status, body) = send_json(
+        let (status, body) = post_img(
             &router,
-            "POST",
-            "/v1/images/generations",
-            Some(json!({
+            json!({
                 "model": "z-image-with-vae",
                 "prompt": "alpine lake reflection at golden hour",
                 "size": "64x64",
                 "steps": 2,
                 "seed": 42
-            })),
+            }),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "body={body}");
         assert_eq!(body["engine"], "z-image-turbo");
-        let b64 = body["data"][0]["b64_json"].as_str().expect("b64_json");
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .expect("decode b64");
-        let img = image::load_from_memory(&png).expect("valid png").to_rgb8();
+        let img = decode_b64_png_rgb(body["data"][0]["b64_json"].as_str().expect("b64_json"));
         assert_eq!(img.dimensions(), (64, 64));
 
-        // Verify non-degenerate RGB output (multiple distinct pixel values, not all zero/flat).
         let raw = img.as_raw();
         let min_px = raw.iter().copied().min().unwrap_or(0);
         let max_px = raw.iter().copied().max().unwrap_or(0);
