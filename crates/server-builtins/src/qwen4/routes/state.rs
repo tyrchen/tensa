@@ -9,8 +9,6 @@
 //! - `GET  /v1/state` — list resident state handles
 //! - `DELETE /v1/state/{id}` — evict a state handle immediately
 
-use std::sync::{Arc, atomic::AtomicBool};
-
 use axum::{
     Json,
     extract::{Path, State},
@@ -25,14 +23,14 @@ use tensa_qwen4::{
         default_snapshot_dir, delete_cache_snapshot, list_cache_snapshots, validate_snapshot_name,
     },
 };
-use tokio::{sync::oneshot, task};
+use tokio::task;
 
 use crate::qwen4::{
     AppState,
     actor::ActorCommand,
     middleware::ApiError,
     parse_keep_alive_header,
-    routes::{RequestGuard, prepare_prompt_and_guidance},
+    routes::{acquire_request_guard, ask_actor, encode_raw_prompt, prepare_prompt_and_guidance},
 };
 
 #[derive(Debug, Deserialize)]
@@ -114,13 +112,7 @@ pub(crate) async fn snapshot_state(
     }
 
     // N2 (`clade:REV-57`): acquire concurrency permit BEFORE large-prompt tokenization.
-    let permit = state
-        .concurrency
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError::overloaded("server concurrency limit reached"))?;
-    let cancel = Arc::new(AtomicBool::new(false));
-    let mut _guard = RequestGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics), permit);
+    let (cancel, mut _guard) = acquire_request_guard(&state)?;
 
     let cfg = state.config.load();
     let tokenizer = state.tokenizer().await?;
@@ -128,17 +120,7 @@ pub(crate) async fn snapshot_state(
         if raw_prompt.is_empty() {
             return Err(ApiError::bad_request("prompt must be non-empty"));
         }
-        if raw_prompt.len() <= 2048 {
-            tokenizer
-                .encode(&raw_prompt)
-                .map_err(|e| ApiError::bad_request(e.to_string()))?
-        } else {
-            let tok = tokenizer.clone();
-            task::spawn_blocking(move || tok.encode(&raw_prompt))
-                .await
-                .map_err(|e| ApiError::internal(format!("snapshot tokenization task failed: {e}")))?
-                .map_err(|e| ApiError::bad_request(e.to_string()))?
-        }
+        encode_raw_prompt(&tokenizer, raw_prompt, "snapshot tokenization").await?
     } else {
         let effort = req.reasoning_effort.unwrap_or_else(|| {
             req.model
@@ -175,24 +157,21 @@ pub(crate) async fn snapshot_state(
     let (actor, lease) = state.acquire_actor(keep_alive).await?;
     _guard.attach_lease(lease);
 
-    let (reply_tx, reply_rx) = oneshot::channel();
-    actor
-        .send(ActorCommand::Snapshot {
+    let res = ask_actor(
+        &actor,
+        |reply| ActorCommand::Snapshot {
             requested_id: req.state_id,
             token_ids,
             share_to_prefix_cache: req.share_to_prefix_cache,
             save_as: req.save_as,
             overwrite: req.overwrite,
             cancel,
-            reply: reply_tx,
-        })
-        .await
-        .map_err(ApiError::internal)?;
-
-    let res = reply_rx
-        .await
-        .map_err(|_| ApiError::internal("actor dropped snapshot reply"))?
-        .map_err(ApiError::internal)?;
+            reply,
+        },
+        "actor dropped snapshot reply",
+    )
+    .await?
+    .map_err(ApiError::internal)?;
 
     Ok((StatusCode::CREATED, Json(res)))
 }
@@ -207,20 +186,17 @@ pub(crate) async fn fork_state(
     }
 
     let (actor, _lease) = state.acquire_actor(None).await?;
-    let (reply_tx, reply_rx) = oneshot::channel();
-    actor
-        .send(ActorCommand::Fork {
+    let res = ask_actor(
+        &actor,
+        |reply| ActorCommand::Fork {
             source_id: req.state_id,
             count: req.count,
-            reply: reply_tx,
-        })
-        .await
-        .map_err(ApiError::internal)?;
-
-    let res = reply_rx
-        .await
-        .map_err(|_| ApiError::internal("actor dropped fork reply"))?
-        .map_err(ApiError::not_found)?;
+            reply,
+        },
+        "actor dropped fork reply",
+    )
+    .await?
+    .map_err(ApiError::not_found)?;
 
     Ok((StatusCode::CREATED, Json(res)))
 }
@@ -230,15 +206,40 @@ pub async fn list_states(State(state): State<AppState>) -> Result<impl IntoRespo
     let Some((actor, _lease)) = state.try_actor_if_loaded() else {
         return Ok(Json(json!({ "states": [] })));
     };
-    let (reply_tx, reply_rx) = oneshot::channel();
-    actor
-        .send(ActorCommand::ListStates { reply: reply_tx })
-        .await
-        .map_err(ApiError::internal)?;
-    let states = reply_rx
-        .await
-        .map_err(|_| ApiError::internal("actor dropped list reply"))?;
+    let states = ask_actor(
+        &actor,
+        |reply| ActorCommand::ListStates { reply },
+        "actor dropped list reply",
+    )
+    .await?;
     Ok(Json(json!({ "states": states })))
+}
+
+fn resolve_loaded_state_actor(
+    state: &AppState,
+    raw_id: String,
+) -> Result<
+    (
+        StateId,
+        crate::qwen4::actor::ActorHandle,
+        Option<tensa_runtime::ModelLease>,
+    ),
+    ApiError,
+> {
+    let state_id = StateId::parse(raw_id).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let Some((actor, lease)) = state.try_actor_if_loaded() else {
+        return Err(ApiError::not_found(format!("state `{state_id}` not found")));
+    };
+    Ok((state_id, actor, lease))
+}
+
+fn snapshot_dir(state: &AppState) -> std::path::PathBuf {
+    state
+        .config
+        .load()
+        .qwen4_kv_snapshot_dir
+        .clone()
+        .unwrap_or_else(default_snapshot_dir)
 }
 
 /// `DELETE /v1/state/{id}`: evicts a state handle and immediately frees its GPU buffers.
@@ -246,21 +247,16 @@ pub async fn delete_state(
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let state_id = StateId::parse(raw_id).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let Some((actor, _lease)) = state.try_actor_if_loaded() else {
-        return Err(ApiError::not_found(format!("state `{state_id}` not found")));
-    };
-    let (reply_tx, reply_rx) = oneshot::channel();
-    actor
-        .send(ActorCommand::DeleteState {
+    let (state_id, actor, _lease) = resolve_loaded_state_actor(&state, raw_id)?;
+    let removed = ask_actor(
+        &actor,
+        |reply| ActorCommand::DeleteState {
             state_id: state_id.clone(),
-            reply: reply_tx,
-        })
-        .await
-        .map_err(ApiError::internal)?;
-    let removed = reply_rx
-        .await
-        .map_err(|_| ApiError::internal("actor dropped delete reply"))?;
+            reply,
+        },
+        "actor dropped delete reply",
+    )
+    .await?;
     if removed {
         Ok(Json(
             json!({ "deleted": true, "stateId": state_id.as_str() }),
@@ -270,42 +266,39 @@ pub async fn delete_state(
     }
 }
 
+fn map_snapshot_err(msg: String) -> ApiError {
+    if msg.contains("not found") {
+        ApiError::not_found(msg)
+    } else if msg.contains("already exists")
+        || msg.contains("fingerprint")
+        || msg.contains("unsupported")
+    {
+        ApiError::bad_request(msg)
+    } else {
+        ApiError::internal(msg)
+    }
+}
+
 /// `POST /v1/state/{id}/save`: atomically persists a resident hybrid state handle to NVMe.
 pub(crate) async fn save_state_snapshot(
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
     Json(req): Json<SaveSnapshotRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let state_id = StateId::parse(raw_id).map_err(|e| ApiError::bad_request(e.to_string()))?;
     validate_snapshot_name(&req.name).map_err(|e| ApiError::bad_request(e.to_string()))?;
-
-    let Some((actor, _lease)) = state.try_actor_if_loaded() else {
-        return Err(ApiError::not_found(format!("state `{state_id}` not found")));
-    };
-    let (reply_tx, reply_rx) = oneshot::channel();
-    actor
-        .send(ActorCommand::SaveSnapshot {
+    let (state_id, actor, _lease) = resolve_loaded_state_actor(&state, raw_id)?;
+    let res = ask_actor(
+        &actor,
+        |reply| ActorCommand::SaveSnapshot {
             state_id,
             name: req.name,
             overwrite: req.overwrite,
-            reply: reply_tx,
-        })
-        .await
-        .map_err(ApiError::internal)?;
-
-    let res = reply_rx
-        .await
-        .map_err(|_| ApiError::internal("actor dropped save snapshot reply"))?
-        .map_err(|msg| {
-            if msg.contains("not found") {
-                ApiError::not_found(msg)
-            } else if msg.contains("already exists") {
-                ApiError::bad_request(msg)
-            } else {
-                ApiError::internal(msg)
-            }
-        })?;
-
+            reply,
+        },
+        "actor dropped save snapshot reply",
+    )
+    .await?
+    .map_err(map_snapshot_err)?;
     Ok((StatusCode::CREATED, Json(res)))
 }
 
@@ -315,34 +308,22 @@ pub(crate) async fn load_state_snapshot(
     headers: HeaderMap,
     Json(req): Json<LoadSnapshotRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let keep_alive = parse_keep_alive_header(&headers);
     validate_snapshot_name(&req.name).map_err(|e| ApiError::bad_request(e.to_string()))?;
-
-    let (actor, _lease) = state.acquire_actor(keep_alive).await?;
-    let (reply_tx, reply_rx) = oneshot::channel();
-    actor
-        .send(ActorCommand::LoadSnapshot {
+    let (actor, _lease) = state
+        .acquire_actor(parse_keep_alive_header(&headers))
+        .await?;
+    let res = ask_actor(
+        &actor,
+        |reply| ActorCommand::LoadSnapshot {
             name: req.name,
             requested_id: req.state_id,
             share_to_prefix_cache: req.share_to_prefix_cache,
-            reply: reply_tx,
-        })
-        .await
-        .map_err(ApiError::internal)?;
-
-    let res = reply_rx
-        .await
-        .map_err(|_| ApiError::internal("actor dropped load snapshot reply"))?
-        .map_err(|msg| {
-            if msg.contains("not found") {
-                ApiError::not_found(msg)
-            } else if msg.contains("fingerprint") || msg.contains("unsupported") {
-                ApiError::bad_request(msg)
-            } else {
-                ApiError::internal(msg)
-            }
-        })?;
-
+            reply,
+        },
+        "actor dropped load snapshot reply",
+    )
+    .await?
+    .map_err(map_snapshot_err)?;
     Ok((StatusCode::CREATED, Json(res)))
 }
 
@@ -352,23 +333,16 @@ pub(crate) async fn list_saved_snapshots(
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, ApiError> {
     if let Some((actor, _lease)) = state.try_actor_if_loaded() {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        actor
-            .send(ActorCommand::ListSavedSnapshots { reply: reply_tx })
-            .await
-            .map_err(ApiError::internal)?;
-        let snapshots = reply_rx
-            .await
-            .map_err(|_| ApiError::internal("actor dropped list saved snapshots reply"))?
-            .map_err(ApiError::internal)?;
+        let snapshots = ask_actor(
+            &actor,
+            |reply| ActorCommand::ListSavedSnapshots { reply },
+            "actor dropped list saved snapshots reply",
+        )
+        .await?
+        .map_err(ApiError::internal)?;
         return Ok(Json(json!({ "snapshots": snapshots })));
     }
-    let dir = state
-        .config
-        .load()
-        .qwen4_kv_snapshot_dir
-        .clone()
-        .unwrap_or_else(default_snapshot_dir);
+    let dir = snapshot_dir(&state);
     let snapshots = task::spawn_blocking(move || list_cache_snapshots(&dir, None))
         .await
         .map_err(|e| ApiError::internal(format!("list snapshots task failed: {e}")))?
@@ -382,13 +356,7 @@ pub(crate) async fn delete_saved_snapshot(
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     validate_snapshot_name(&name).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let dir = state
-        .config
-        .load()
-        .qwen4_kv_snapshot_dir
-        .clone()
-        .unwrap_or_else(default_snapshot_dir);
-    let name_for_task = name.clone();
+    let (dir, name_for_task) = (snapshot_dir(&state), name.clone());
     let removed = task::spawn_blocking(move || delete_cache_snapshot(&dir, &name_for_task))
         .await
         .map_err(|e| ApiError::internal(format!("delete snapshot task failed: {e}")))?

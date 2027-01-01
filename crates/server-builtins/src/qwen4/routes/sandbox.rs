@@ -232,35 +232,23 @@ async fn run_inside_work_dir(
         .await?;
 
         if compile_out.timed_out || compile_out.exit_code != Some(0) {
-            return Ok(SandboxRunResponse {
-                language: lang.canonical_name().to_owned(),
-                runtime: runtime_label("Rust 2024 (rustc)", compile_out.sandboxed),
-                sandboxed: compile_out.sandboxed,
-                exit_code: compile_out.exit_code,
-                timed_out: compile_out.timed_out,
-                duration_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
-                stdout: compile_out.stdout,
-                stderr: compile_out.stderr,
-                truncated: compile_out.truncated,
-            });
+            return Ok(compile_out.into_response(lang, "Rust 2024 (rustc)", t0));
         }
 
         let remaining = timeout.saturating_sub(t0.elapsed());
         if remaining.is_zero() {
-            return Ok(SandboxRunResponse {
-                language: lang.canonical_name().to_owned(),
-                runtime: runtime_label("Rust 2024", compile_out.sandboxed),
+            return Ok(ProcessOutcome {
                 sandboxed: compile_out.sandboxed,
                 exit_code: None,
                 timed_out: true,
-                duration_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
                 stdout: String::new(),
                 stderr: "timed out before executing compiled binary".to_owned(),
                 truncated: false,
-            });
+            }
+            .into_response(lang, "Rust 2024", t0));
         }
 
-        let run_out = spawn_sandboxed_process(
+        let mut run_out = spawn_sandboxed_process(
             &bin_path,
             &[],
             work_dir,
@@ -270,24 +258,15 @@ async fn run_inside_work_dir(
             remaining,
         )
         .await?;
-        let combined_stderr = if compile_out.stderr.trim().is_empty() {
-            run_out.stderr
-        } else if run_out.stderr.trim().is_empty() {
-            compile_out.stderr
-        } else {
-            format!("{}\n{}", compile_out.stderr.trim_end(), run_out.stderr)
-        };
-        return Ok(SandboxRunResponse {
-            language: lang.canonical_name().to_owned(),
-            runtime: runtime_label("Rust 2024", run_out.sandboxed),
-            sandboxed: run_out.sandboxed,
-            exit_code: run_out.exit_code,
-            timed_out: run_out.timed_out,
-            duration_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
-            stdout: run_out.stdout,
-            stderr: combined_stderr,
-            truncated: compile_out.truncated || run_out.truncated,
-        });
+        if !compile_out.stderr.trim().is_empty() {
+            run_out.stderr = if run_out.stderr.trim().is_empty() {
+                compile_out.stderr
+            } else {
+                format!("{}\n{}", compile_out.stderr.trim_end(), run_out.stderr)
+            };
+        }
+        run_out.truncated |= compile_out.truncated;
+        return Ok(run_out.into_response(lang, "Rust 2024", t0));
     }
 
     let (bin, args, label) = match lang {
@@ -320,9 +299,7 @@ async fn run_inside_work_dir(
             })?;
             (node, vec![script_path.display().to_string()], "Node.js")
         }
-        SandboxLanguage::Rust => {
-            return Err(ApiError::internal("unexpected Rust dispatch"));
-        }
+        SandboxLanguage::Rust => return Err(ApiError::internal("unexpected Rust dispatch")),
     };
 
     let run_out = spawn_sandboxed_process(
@@ -336,17 +313,7 @@ async fn run_inside_work_dir(
     )
     .await?;
 
-    Ok(SandboxRunResponse {
-        language: lang.canonical_name().to_owned(),
-        runtime: runtime_label(label, run_out.sandboxed),
-        sandboxed: run_out.sandboxed,
-        exit_code: run_out.exit_code,
-        timed_out: run_out.timed_out,
-        duration_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
-        stdout: run_out.stdout,
-        stderr: run_out.stderr,
-        truncated: run_out.truncated,
-    })
+    Ok(run_out.into_response(lang, label, t0))
 }
 
 struct ProcessOutcome {
@@ -356,6 +323,22 @@ struct ProcessOutcome {
     stdout: String,
     stderr: String,
     truncated: bool,
+}
+
+impl ProcessOutcome {
+    fn into_response(self, lang: SandboxLanguage, label: &str, t0: Instant) -> SandboxRunResponse {
+        SandboxRunResponse {
+            language: lang.canonical_name().to_owned(),
+            runtime: runtime_label(label, self.sandboxed),
+            sandboxed: self.sandboxed,
+            exit_code: self.exit_code,
+            timed_out: self.timed_out,
+            duration_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+            stdout: self.stdout,
+            stderr: self.stderr,
+            truncated: self.truncated,
+        }
+    }
 }
 
 async fn spawn_sandboxed_process(
