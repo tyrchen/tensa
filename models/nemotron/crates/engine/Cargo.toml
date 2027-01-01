@@ -1,7 +1,7 @@
 [package]
 name = "tensa-nemotron"
 description = "Backend-generic Metal / CUDA hybrid Mamba-2 + ReLU^2 MoE + NoPE GQA inference engine for Nemotron-H (Nemotron-Labs Cascade-3-30B-A3B)"
-version = "0.21.0"
+version = "0.21.1"
 authors.workspace = true
 edition.workspace = true
 license-file.workspace = true

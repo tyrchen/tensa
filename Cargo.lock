@@ -7990,7 +7990,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-audio-train"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "hound",
  "rand 0.9.5",
@@ -8014,7 +8014,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-autograd"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -8135,7 +8135,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-cosyvoice3"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "half",
  "hound",
@@ -8164,7 +8164,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-cpu"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "anyhow",
  "faer",
@@ -8178,7 +8178,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-cuda"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "anyhow",
  "cudarc",
@@ -8229,7 +8229,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-embedding-gemma2"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "base64 0.22.1",
  "half",
@@ -8279,7 +8279,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-fish-realtime"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "approx",
  "base64 0.22.1",
@@ -8321,7 +8321,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-gemma4"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -8368,7 +8368,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-graph"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -8388,7 +8388,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-groova"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "blake3",
  "dirs",
@@ -8463,7 +8463,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-index-tts"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "approx",
  "base64 0.22.1",
@@ -8504,7 +8504,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-inkling2"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -8549,7 +8549,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-lm-train"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "blake3",
  "config",
@@ -8625,7 +8625,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-metal-build"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "tempfile",
 ]
@@ -8651,7 +8651,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-model-kit"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "half",
  "proptest",
@@ -8692,7 +8692,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-nemotron"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "blake3",
  "half",
@@ -8744,7 +8744,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-optim"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "anyhow",
  "rayon",
@@ -8770,7 +8770,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-qwen3"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "half",
  "safetensors",
@@ -8833,7 +8833,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-qwen4-backend"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "anyhow",
  "half",
@@ -8869,7 +8869,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-script"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "half",
  "safetensors",
@@ -8894,7 +8894,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-server"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8990,7 +8990,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-strands-decider"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -9013,7 +9013,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-studio"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "axum",
  "dirs",
@@ -9035,7 +9035,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-tensor"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "anyhow",
  "half",
@@ -9055,7 +9055,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-unlimited-svg"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "half",
  "image",
