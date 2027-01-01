@@ -20,9 +20,19 @@
 //!   `BackendError` classification helpers.
 //! - [`diffusion`]: Flow-Matching Euler scheduler (dynamic resolution shifting, CFG + rescale, I2I
 //!   noise injection), [`DiTConfig`], [`InProcessConditioner`], and 2D/3D rotary grid builders.
+//! - [`encoder`]: Declarative bidirectional transformer encoder ([`BidirectionalEncoder<B>`])
+//!   supporting Hugging Face `xlm-roberta` (`BAAI/bge-m3`, `BAAI/bge-reranker-v2-m3`), `roberta`,
+//!   `bert`, and `modernbert` / Jina-v3 with zero custom shaders.
+//! - [`blueprint`]: Data-driven declarative CausalLM blueprint ([`DecoderBlueprint`],
+//!   [`BlueprintDecoderModel<B>`], [`BlueprintSession<B>`]) compiling `llama`, `mistral`, `qwen2`,
+//!   `qwen3`, `qwen3_moe`, `mixtral`, `glm4`, and `gemma2`/`gemma3`/`gemma4` onto shared
+//!   `tensa-ops` kernels + [`UnifiedKvCache<B>`] + [`tensa_ops::DecodeStepGraph`] with zero custom
+//!   shaders.
 #![forbid(unsafe_code)]
 
+pub mod blueprint;
 pub mod diffusion;
+pub mod encoder;
 pub mod error;
 pub mod hub;
 pub mod hybrid_decoder;
@@ -33,11 +43,21 @@ pub mod state_cache;
 pub mod transformer;
 pub mod weight_loader;
 
+pub use blueprint::{
+    BlueprintDecoderModel, BlueprintOpsBackend, BlueprintSession, ChannelMixerSpec,
+    DecoderBlueprint, DecoderFamily, LayerBlueprint, MoeRouterSpec, NormSpec, PosEncodingSpec,
+    TokenMixerSpec,
+};
 pub use diffusion::{
     ConditioningEmbeddings, DiTConfig, DiffusionGuidanceConfig, FlowMatchConfig,
     FlowMatchEulerScheduler, InProcessConditioner, add_noise, apply_cfg, apply_exp_time_shift,
     apply_time_shift, build_2d_patch_positions, build_3d_video_positions, compute_flux_time_shift,
     try_build_2d_patch_positions, try_build_3d_video_positions,
+};
+pub use encoder::{
+    BidirectionalEncoder, CrossEncoderScore, EncoderArchitecture, EncoderAttentionKind,
+    EncoderConfig, EncoderLayerConfig, EncoderMlpSpec, EncoderNormPlacement, EncoderNormSpec,
+    EncoderOpsBackend, EncoderPosEncodingSpec, PoolingMode, sigmoid,
 };
 pub use error::{ModelKitError, Result};
 pub use hub::{

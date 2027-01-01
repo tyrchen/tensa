@@ -106,8 +106,11 @@ decide = [
 embed = [
     "dep:base64",
     "dep:tensa-embedding-gemma2",
+    "dep:tensa-model-kit",
+    "dep:tokenizers",
 ]
 rerank = [
+    "dep:tensa-model-kit",
     "dep:tensa-qwen3",
     "dep:tokenizers",
 ]
@@ -159,6 +162,7 @@ cuda = [
     "tensa-llada3-live?/cuda",
     "tensa-strands-decider?/cuda",
     "tensa-embedding-gemma2?/cuda",
+    "tensa-model-kit?/cuda",
     "tensa-qwen3?/cuda",
     "tensa-wan?/cuda",
     "tensa-movieroll?/cuda",
@@ -200,6 +204,7 @@ tensa-hub = { workspace = true, optional = true }
 tensa-index-tts = { workspace = true, optional = true }
 tensa-inkling2 = { workspace = true, optional = true }
 tensa-llada3-live = { workspace = true, optional = true }
+tensa-model-kit = { workspace = true, optional = true }
 tensa-nemotron = { workspace = true, optional = true }
 tensa-lm-train = { workspace = true, optional = true }
 tensa-ltx = { workspace = true, optional = true }

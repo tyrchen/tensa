@@ -1,0 +1,274 @@
+//! Pre-allocated fixed-address GPU scratch arena for [`super::BlueprintSession`].
+//!
+//! Allocated once per session (and lazily grown only on longer prefills) so single-token decode
+//! performs zero GPU buffer allocations and remains compatible with `DecodeStepGraph` replay.
+#![forbid(unsafe_code)]
+
+use std::fmt;
+
+use half::bf16;
+use tensa_core::{Backend, Placement};
+
+use super::spec::{ChannelMixerSpec, DecoderBlueprint};
+use crate::error::Result;
+
+/// Pre-allocated fixed-address GPU scratch buffers for [`super::BlueprintSession`].
+pub(crate) struct BlueprintScratch<B: Backend> {
+    pub(crate) cap_m: usize,
+    pub(crate) max_seq_len: usize,
+    // Fixed-address host-writable control buffers
+    pub(crate) token_ids: B::Buffer,
+    pub(crate) pos_u32: B::Buffer,
+    pub(crate) rope_pos3: B::Buffer,
+    pub(crate) layer_write_slots: Vec<B::Buffer>,
+    pub(crate) layer_kv_lens: Vec<B::Buffer>,
+    pub(crate) static_full_slots: B::Buffer,
+    pub(crate) static_sliding_slots: Vec<Option<B::Buffer>>,
+    pub(crate) prefill_slot_table: B::Buffer,
+    pub(crate) prefill_lens: B::Buffer,
+    // Activation buffers
+    pub(crate) h: B::Buffer,
+    pub(crate) norm_buf: B::Buffer,
+    pub(crate) qkv: B::Buffer,
+    pub(crate) q: B::Buffer,
+    pub(crate) k: B::Buffer,
+    pub(crate) v: B::Buffer,
+    pub(crate) attn_out: B::Buffer,
+    pub(crate) proj_out: B::Buffer,
+    pub(crate) gate: B::Buffer,
+    pub(crate) up: B::Buffer,
+    pub(crate) last_h: B::Buffer,
+    pub(crate) logits_bf16: B::Buffer,
+    pub(crate) logits_f32: B::Buffer,
+    pub(crate) ones: B::Buffer,
+    // MoE scratch buffers (allocated only when blueprint has SparseMoe layers)
+    pub(crate) moe_router_bf16: Option<B::Buffer>,
+    pub(crate) moe_router_f32: Option<B::Buffer>,
+    pub(crate) moe_softmax_f32: Option<B::Buffer>,
+    pub(crate) moe_lse_f32: Option<B::Buffer>,
+    pub(crate) moe_topk_idx: Option<B::Buffer>,
+    pub(crate) moe_topk_w: Option<B::Buffer>,
+    pub(crate) moe_counts: Option<B::Buffer>,
+    pub(crate) moe_prob_sum: Option<B::Buffer>,
+    pub(crate) moe_z_loss: Option<B::Buffer>,
+    pub(crate) moe_act_bf16: Option<B::Buffer>,
+    pub(crate) moe_shared_gate: Option<B::Buffer>,
+    pub(crate) moe_shared_up: Option<B::Buffer>,
+    pub(crate) moe_shared_out: Option<B::Buffer>,
+}
+
+impl<B: Backend> fmt::Debug for BlueprintScratch<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlueprintScratch")
+            .field("cap_m", &self.cap_m)
+            .field("max_seq_len", &self.max_seq_len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend> BlueprintScratch<B> {
+    pub(crate) fn allocate(
+        dev: &B,
+        bp: &DecoderBlueprint,
+        max_seq_len: usize,
+        initial_cap_m: usize,
+    ) -> Result<Self> {
+        let cap_m = initial_cap_m.max(1);
+        let max_seq = max_seq_len.max(1);
+        let d = bp.hidden_size;
+        let v = bp.vocab_size;
+
+        let max_q_dim = bp
+            .layers
+            .iter()
+            .map(|l| l.token_mixer.num_heads() * l.token_mixer.head_dim())
+            .max()
+            .unwrap_or(d);
+        let max_kv_dim = bp
+            .layers
+            .iter()
+            .map(|l| l.token_mixer.num_kv_heads() * l.token_mixer.head_dim())
+            .max()
+            .unwrap_or(d);
+        let max_dense_inter = bp
+            .layers
+            .iter()
+            .filter_map(|l| match l.channel_mixer {
+                ChannelMixerSpec::DenseSwiGlu { intermediate_size }
+                | ChannelMixerSpec::DenseGeGlu { intermediate_size } => Some(intermediate_size),
+                ChannelMixerSpec::SparseMoe { .. } => None,
+            })
+            .max()
+            .unwrap_or(d);
+
+        let full_slots_host: Vec<u32> = (0..max_seq)
+            .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
+            .collect();
+        let static_full_slots = dev.device_buffer_from_slice(&full_slots_host)?;
+
+        let mut layer_write_slots = Vec::with_capacity(bp.layers.len());
+        let mut layer_kv_lens = Vec::with_capacity(bp.layers.len());
+        let mut static_sliding_slots = Vec::with_capacity(bp.layers.len());
+        for l in &bp.layers {
+            layer_write_slots
+                .push(dev.alloc_zeroed_buffer(cap_m.saturating_mul(4).max(64), Placement::Host)?);
+            layer_kv_lens
+                .push(dev.alloc_zeroed_buffer(cap_m.saturating_mul(4).max(64), Placement::Host)?);
+            if let Some(win) = l.token_mixer.window_size() {
+                let cap = win.min(max_seq);
+                let ring: Vec<u32> = (0..cap)
+                    .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
+                    .collect();
+                static_sliding_slots.push(Some(dev.device_buffer_from_slice(&ring)?));
+            } else {
+                static_sliding_slots.push(None);
+            }
+        }
+
+        let max_ones_dim = d.max(max_q_dim).max(max_kv_dim).max(max_dense_inter);
+        let ones_bits =
+            vec![bf16::from_f32(1.0).to_bits(); cap_m.saturating_mul(max_ones_dim).max(32)];
+
+        let max_e = bp
+            .layers
+            .iter()
+            .filter_map(|l| match l.channel_mixer {
+                ChannelMixerSpec::SparseMoe { num_experts, .. } => Some(num_experts),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let max_k = bp
+            .layers
+            .iter()
+            .filter_map(|l| match l.channel_mixer {
+                ChannelMixerSpec::SparseMoe { top_k, .. } => Some(top_k),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let max_moe_i = bp
+            .layers
+            .iter()
+            .filter_map(|l| match l.channel_mixer {
+                ChannelMixerSpec::SparseMoe {
+                    expert_intermediate_size,
+                    ..
+                } => Some(expert_intermediate_size),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let max_sh_i = bp
+            .layers
+            .iter()
+            .filter_map(|l| match l.channel_mixer {
+                ChannelMixerSpec::SparseMoe {
+                    shared_expert_intermediate_size,
+                    ..
+                } => shared_expert_intermediate_size,
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+
+        let (
+            moe_router_bf16,
+            moe_router_f32,
+            moe_softmax_f32,
+            moe_lse_f32,
+            moe_topk_idx,
+            moe_topk_w,
+            moe_counts,
+            moe_prob_sum,
+            moe_z_loss,
+            moe_act_bf16,
+        ) = if max_e > 0 {
+            (
+                Some(dev.alloc_buffer(cap_m * max_e * 2 + 64, Placement::Device)?),
+                Some(dev.alloc_buffer(cap_m * max_e * 4 + 64, Placement::Device)?),
+                Some(dev.alloc_buffer(cap_m * max_e * 4 + 64, Placement::Device)?),
+                Some(dev.alloc_buffer(cap_m * 4 + 64, Placement::Device)?),
+                Some(dev.alloc_buffer(cap_m * max_k * 4 + 64, Placement::Host)?),
+                Some(dev.alloc_buffer(cap_m * max_k * 4 + 64, Placement::Host)?),
+                Some(dev.alloc_zeroed_buffer(max_e * 4 + 64, Placement::Device)?),
+                Some(dev.alloc_zeroed_buffer(max_e * 4 + 64, Placement::Device)?),
+                Some(dev.alloc_zeroed_buffer(64, Placement::Device)?),
+                Some(dev.alloc_buffer(cap_m * max_k * max_moe_i * 2 + 64, Placement::Device)?),
+            )
+        } else {
+            (None, None, None, None, None, None, None, None, None, None)
+        };
+
+        let (moe_shared_gate, moe_shared_up, moe_shared_out) = if max_sh_i > 0 {
+            (
+                Some(dev.alloc_buffer(cap_m * max_sh_i * 2 + 64, Placement::Device)?),
+                Some(dev.alloc_buffer(cap_m * max_sh_i * 2 + 64, Placement::Device)?),
+                Some(dev.alloc_buffer(cap_m * d * 2 + 64, Placement::Device)?),
+            )
+        } else {
+            (None, None, None)
+        };
+
+        Ok(Self {
+            cap_m,
+            max_seq_len: max_seq,
+            token_ids: dev.alloc_buffer(cap_m.saturating_mul(4).max(64), Placement::Host)?,
+            pos_u32: dev.alloc_buffer(cap_m.saturating_mul(4).max(64), Placement::Host)?,
+            rope_pos3: dev.alloc_buffer(cap_m.saturating_mul(12).max(64), Placement::Host)?,
+            layer_write_slots,
+            layer_kv_lens,
+            static_full_slots,
+            static_sliding_slots,
+            prefill_slot_table: dev.alloc_buffer(
+                cap_m.saturating_mul(max_seq).saturating_mul(4).max(64),
+                Placement::Host,
+            )?,
+            prefill_lens: dev.alloc_buffer(cap_m.saturating_mul(4).max(64), Placement::Host)?,
+            h: dev.alloc_buffer(cap_m * d * 2 + 64, Placement::Device)?,
+            norm_buf: dev.alloc_buffer(cap_m * d * 2 + 64, Placement::Device)?,
+            qkv: dev.alloc_buffer(
+                cap_m * (max_q_dim + 2 * max_kv_dim) * 2 + 64,
+                Placement::Device,
+            )?,
+            q: dev.alloc_buffer(cap_m * max_q_dim * 2 + 64, Placement::Device)?,
+            k: dev.alloc_buffer(cap_m * max_kv_dim * 2 + 64, Placement::Device)?,
+            v: dev.alloc_buffer(cap_m * max_kv_dim * 2 + 64, Placement::Device)?,
+            attn_out: dev.alloc_buffer(cap_m * max_q_dim * 2 + 64, Placement::Device)?,
+            proj_out: dev.alloc_buffer(cap_m * d * 2 + 64, Placement::Device)?,
+            gate: dev.alloc_buffer(cap_m * max_dense_inter * 2 + 64, Placement::Device)?,
+            up: dev.alloc_buffer(cap_m * max_dense_inter * 2 + 64, Placement::Device)?,
+            last_h: dev.alloc_buffer(d * 2 + 64, Placement::Device)?,
+            logits_bf16: dev.alloc_buffer(v * 2 + 64, Placement::Device)?,
+            logits_f32: dev.alloc_buffer(v * 4 + 64, Placement::Host)?,
+            ones: dev.device_buffer_from_slice(&ones_bits)?,
+            moe_router_bf16,
+            moe_router_f32,
+            moe_softmax_f32,
+            moe_lse_f32,
+            moe_topk_idx,
+            moe_topk_w,
+            moe_counts,
+            moe_prob_sum,
+            moe_z_loss,
+            moe_act_bf16,
+            moe_shared_gate,
+            moe_shared_up,
+            moe_shared_out,
+        })
+    }
+
+    pub(crate) fn ensure_batch_cap(
+        &mut self,
+        dev: &B,
+        bp: &DecoderBlueprint,
+        m: usize,
+    ) -> Result<()> {
+        if m <= self.cap_m {
+            return Ok(());
+        }
+        let next = m.next_power_of_two().max(self.cap_m * 2);
+        *self = Self::allocate(dev, bp, self.max_seq_len, next)?;
+        Ok(())
+    }
+}

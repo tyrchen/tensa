@@ -1,15 +1,12 @@
 //! OpenAI-compatible & multimodal vector embeddings plugin (`POST /v1/embeddings`) backed by
-//! `google/embeddinggemma-2`, `Qwen3-Embedding-*`, and [`tensa_runtime::ModelManager`]
+//! `google/embeddinggemma-2`, `Qwen3-Embedding-*`, declarative bidirectional encoders (`BGE-M3`,
+//! `XLM-RoBERTa`, `BERT`, `ModernBERT`), and [`tensa_runtime::ModelManager`]
 //! (`clade:DES-512`, `clade:DES-604`).
 #![forbid(unsafe_code)]
 
-use std::{
-    any::Any,
-    collections::BTreeMap,
-    fmt,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+mod bi_encoder;
+
+use std::{any::Any, collections::BTreeMap, fmt, path::PathBuf, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -19,6 +16,13 @@ use axum::{
     routing::post,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+#[cfg(test)]
+use bi_encoder::resolve_hf_hub_cache_dir;
+pub use bi_encoder::{
+    BGE_M3_HF_REPO, BiEncoderEmbedBackend, BiEncoderEmbedLoader, BiEncoderEmbedPlugin,
+    DEFAULT_BI_ENCODER_MODEL_ID,
+};
+pub(crate) use bi_encoder::{find_cached_embed_snapshot, is_complete_embed_dir};
 use serde::{Deserialize, Serialize};
 use tensa_core::Backend;
 use tensa_embedding_gemma2::{
@@ -59,7 +63,7 @@ const MAX_IMAGE_URI_BYTES: usize = 24 * 1024 * 1024;
 /// Maximum concurrent in-flight embedding requests allowed into the blocking GPU worker pool
 /// (`AGENTS.md` concurrency cap).
 const MAX_CONCURRENT_EMBED_REQUESTS: usize = 4;
-const EMBED_CAPABILITIES: &[ModelCapability] = &[ModelCapability::Embed];
+pub(crate) const EMBED_CAPABILITIES: &[ModelCapability] = &[ModelCapability::Embed];
 
 /// Supported OpenAI embedding response formats.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -602,7 +606,7 @@ async fn post_embeddings(
                     .find(|m| {
                         matches!(
                             m.descriptor.family.as_str(),
-                            "embedding-gemma2" | "qwen3-embedding"
+                            "embedding-gemma2" | "qwen3-embedding" | "bi-encoder"
                         )
                     })
                     .map(|m| m.descriptor.id)
@@ -720,56 +724,6 @@ async fn post_embeddings(
             format!("embedding worker failed: {err}"),
         ),
     }
-}
-
-/// Resolves the Hugging Face hub cache root using the same precedence as `tensa pull`:
-/// `HF_HUB_CACHE` > `$HF_HOME/hub` > `$HOME/.cache/huggingface/hub`.
-fn resolve_hf_hub_cache_dir(
-    hf_hub_cache: Option<std::ffi::OsString>,
-    hf_home: Option<std::ffi::OsString>,
-    home: Option<std::ffi::OsString>,
-) -> Option<PathBuf> {
-    hf_hub_cache
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            hf_home
-                .filter(|v| !v.is_empty())
-                .map(|p| PathBuf::from(p).join("hub"))
-        })
-        .or_else(|| {
-            home.filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".cache/huggingface/hub"))
-        })
-}
-
-/// Resolves the newest cached Hugging Face snapshot for `google/embeddinggemma-2`.
-#[allow(clippy::disallowed_methods)]
-fn find_cached_embed_snapshot(repo_id: &str) -> Option<PathBuf> {
-    let hub = resolve_hf_hub_cache_dir(
-        std::env::var_os("HF_HUB_CACHE"),
-        std::env::var_os("HF_HOME"),
-        std::env::var_os("HOME"),
-    )?;
-    let snapshots = hub
-        .join(format!("models--{}", repo_id.replace('/', "--")))
-        .join("snapshots");
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&snapshots)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| is_complete_embed_dir(p))
-        .collect();
-    dirs.sort();
-    dirs.pop()
-}
-
-pub(crate) fn is_complete_embed_dir(dir: &Path) -> bool {
-    dir.is_dir()
-        && dir.join("config.json").is_file()
-        && dir.join("tokenizer.json").is_file()
-        && (dir.join("model.safetensors").is_file()
-            || dir.join("model.safetensors.index.json").is_file())
 }
 
 /// Open-Closed [`CapabilityPlugin`] registering `google/embeddinggemma-2` and mounting

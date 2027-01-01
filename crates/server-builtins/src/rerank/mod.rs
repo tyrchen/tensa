@@ -1,10 +1,13 @@
 //! Cohere / Jina / vLLM-compatible document reranking plugin (`POST /v1/rerank`) backed by
-//! `Qwen3-Reranker` and [`tensa_runtime::ModelManager`] (`clade:RFC-176`, `clade:DES-603`).
+//! `Qwen3-Reranker`, declarative cross-encoder rerankers (`BAAI/bge-reranker-v2-m3`,
+//! `XLM-RoBERTa`, `BERT`, `ModernBERT`), and [`tensa_runtime::ModelManager`]
+//! (`clade:RFC-176`, `clade:DES-603`).
 #![forbid(unsafe_code)]
+
+mod cross_encoder;
 
 use std::{
     any::Any,
-    cmp::Ordering,
     collections::BTreeMap,
     fmt,
     sync::{
@@ -23,6 +26,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+#[cfg(feature = "rerank")]
+use cross_encoder::find_cached_rerank_snapshot;
+pub use cross_encoder::{BGE_RERANKER_V2_M3_HF_REPO, DEFAULT_CROSS_ENCODER_RERANK_MODEL_ID};
+#[cfg(all(feature = "rerank", any(target_os = "macos", feature = "cuda")))]
+pub use cross_encoder::{CrossEncoderRerankBackend, CrossEncoderRerankLoader};
+use cross_encoder::{sort_rerank_scores, validate_rerank_request};
 use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "macos", feature = "cuda"))]
 use tensa_core::Backend;
@@ -155,65 +164,6 @@ pub struct RerankResponse {
     pub results: Vec<RerankResultItem>,
     /// Token usage summary.
     pub usage: RerankUsage,
-}
-
-fn validate_rerank_request(req: &RerankRequest) -> Result<Vec<String>, String> {
-    if let Some(ref m) = req.model
-        && (m.len() > MAX_MODEL_ID_BYTES || m.bytes().any(|b| b < 0x20 || b == 0x7f))
-    {
-        return Err(format!(
-            "`model` must be <= {MAX_MODEL_ID_BYTES} bytes with no control characters"
-        ));
-    }
-    if req.query.trim().is_empty() || req.query.len() > MAX_QUERY_BYTES {
-        return Err(format!(
-            "`query` must be non-empty and <= {MAX_QUERY_BYTES} bytes"
-        ));
-    }
-    if req.documents.is_empty() || req.documents.len() > MAX_DOCUMENTS {
-        return Err(format!(
-            "`documents` count must be in 1..={MAX_DOCUMENTS}, got {}",
-            req.documents.len()
-        ));
-    }
-    if req.top_n == Some(0) {
-        return Err("`top_n` must be >= 1".to_owned());
-    }
-    if req
-        .instruction
-        .as_ref()
-        .is_some_and(|s| s.len() > MAX_INSTRUCTION_BYTES)
-    {
-        return Err(format!(
-            "`instruction` exceeds {MAX_INSTRUCTION_BYTES} bytes"
-        ));
-    }
-    let mut documents = Vec::with_capacity(req.documents.len());
-    for (idx, doc) in req.documents.iter().enumerate() {
-        let text = doc.as_text();
-        if text.len() > MAX_DOC_BYTES {
-            return Err(format!("`documents[{idx}]` exceeds {MAX_DOC_BYTES} bytes"));
-        }
-        documents.push(text.to_owned());
-    }
-    Ok(documents)
-}
-
-fn sort_rerank_scores(scores: &[f32], top_n: Option<usize>) -> Vec<(usize, f32)> {
-    let mut ranked: Vec<(usize, f32)> = scores.iter().copied().enumerate().collect();
-    ranked.sort_by(|(ia, a), (ib, b)| {
-        let ord = match (a.is_nan(), b.is_nan()) {
-            (true, true) => Ordering::Equal,
-            (true, false) => Ordering::Greater,
-            (false, true) => Ordering::Less,
-            (false, false) => b.partial_cmp(a).unwrap_or(Ordering::Equal),
-        };
-        ord.then_with(|| ia.cmp(ib))
-    });
-    if let Some(limit) = top_n {
-        ranked.truncate(limit);
-    }
-    ranked
 }
 
 /// Output produced by one [`RerankBackend::score_documents`] invocation.
@@ -639,36 +589,6 @@ async fn post_rerank(
     }
 }
 
-#[cfg(feature = "rerank")]
-#[allow(clippy::disallowed_methods)]
-fn find_cached_rerank_snapshot(repo_id: &str) -> Option<PathBuf> {
-    let env_dir = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let hub = env_dir("HF_HUB_CACHE")
-        .or_else(|| env_dir("HF_HOME").map(|p| p.join("hub")))
-        .or_else(|| env_dir("HOME").map(|p| p.join(".cache/huggingface/hub")))?;
-    let snapshots = hub
-        .join(format!("models--{}", repo_id.replace('/', "--")))
-        .join("snapshots");
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&snapshots)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_dir()
-                && p.join("config.json").is_file()
-                && p.join("tokenizer.json").is_file()
-                && (p.join("model.safetensors").is_file()
-                    || p.join("model.safetensors.index.json").is_file())
-        })
-        .collect();
-    dirs.sort();
-    dirs.pop()
-}
-
 #[derive(Debug)]
 enum RerankPluginSource {
     #[cfg(feature = "rerank")]
@@ -677,6 +597,12 @@ enum RerankPluginSource {
         model_dir: Option<PathBuf>,
         model_id: String,
         max_kv_slots: usize,
+    },
+    #[cfg(all(feature = "rerank", any(target_os = "macos", feature = "cuda")))]
+    CrossEncoder {
+        backend: Arc<tensa::DefaultBackend>,
+        model_dir: Option<PathBuf>,
+        model_id: String,
     },
     Custom {
         model_id: String,
@@ -706,6 +632,24 @@ impl RerankPlugin {
                 model_dir,
                 model_id,
                 max_kv_slots: DEFAULT_RERANK_MAX_KV_SLOTS,
+            },
+        }
+    }
+
+    /// Creates a declarative cross-encoder reranker plugin (e.g. `BAAI/bge-reranker-v2-m3`,
+    /// `xlm-roberta`, `bert`, `modernbert`) with optional explicit checkpoint directory.
+    #[cfg(all(feature = "rerank", any(target_os = "macos", feature = "cuda")))]
+    #[must_use]
+    pub const fn new_cross_encoder(
+        backend: Arc<tensa::DefaultBackend>,
+        model_dir: Option<PathBuf>,
+        model_id: String,
+    ) -> Self {
+        Self {
+            source: RerankPluginSource::CrossEncoder {
+                backend,
+                model_dir,
+                model_id,
             },
         }
     }
@@ -768,6 +712,21 @@ impl RerankPlugin {
                         *max_kv_slots,
                     ));
                     (model_id.clone(), 700 * MIB, Some(dir), loader)
+                }),
+            #[cfg(all(feature = "rerank", any(target_os = "macos", feature = "cuda")))]
+            RerankPluginSource::CrossEncoder {
+                backend,
+                model_dir,
+                model_id,
+            } => model_dir
+                .clone()
+                .or_else(|| find_cached_rerank_snapshot(BGE_RERANKER_V2_M3_HF_REPO))
+                .map(|dir| {
+                    let loader: Arc<dyn ModelLoader> = Arc::new(CrossEncoderRerankLoader::new(
+                        Arc::clone(backend),
+                        dir.clone(),
+                    ));
+                    (model_id.clone(), 1200 * MIB, Some(dir), loader)
                 }),
             RerankPluginSource::Custom {
                 model_id,
