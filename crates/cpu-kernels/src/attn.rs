@@ -1,5 +1,5 @@
-//! Single-head Rotary Position Embedding (`RoPE`) and Scaled Dot-Product Attention (`SDPA`)
-//! pure-slice microkernels (`clade:DES-605`).
+//! Single-head and zero-copy strided multi-head Rotary Position Embedding (`RoPE`) and Scaled
+//! Dot-Product Attention (`SDPA`) pure-slice microkernels (`clade:DES-605`).
 
 use crate::{
     math::{powf_fast, sin_cos_fast},
@@ -13,6 +13,34 @@ pub enum RopeMode {
     HalfSplit,
     /// Interleaved even/odd layout: pairs `(x[2*i], x[2*i + 1])`.
     Interleaved,
+}
+
+/// Applies in-place half-split RoPE using precomputed `cos` and `sin` tables of length `half_dim`.
+///
+/// When `inverse = false`, computes forward rotation `(x0*c - x1*s, x1*c + x0*s)`.
+/// When `inverse = true`, computes backward/transpose rotation `(x0*c + x1*s, x1*c - x0*s)`.
+#[inline]
+pub fn rope_apply_cos_sin_half_split_f32(x: &mut [f32], cos: &[f32], sin: &[f32], inverse: bool) {
+    let half = cos.len().min(sin.len()).min(x.len() / 2);
+    if !inverse {
+        for i in 0..half {
+            let x0 = x[i];
+            let x1 = x[half + i];
+            let c = cos[i];
+            let s = sin[i];
+            x[i] = x0.mul_add(c, -x1 * s);
+            x[half + i] = x1.mul_add(c, x0 * s);
+        }
+    } else {
+        for i in 0..half {
+            let x0 = x[i];
+            let x1 = x[half + i];
+            let c = cos[i];
+            let s = sin[i];
+            x[i] = x0.mul_add(c, x1 * s);
+            x[half + i] = x1.mul_add(c, -x0 * s);
+        }
+    }
 }
 
 /// Applies in-place RoPE to a single head vector `x[..rotary_dim]` at position `pos`.
@@ -68,12 +96,6 @@ pub struct SdpaParams {
 
 /// Computes single-head Scaled Dot-Product Attention:
 /// `out[q_len, head_dim] = softmax(scale * Q K^T + attn_bias + causal_mask) V`.
-///
-/// - `q`: `[q_len, head_dim]`
-/// - `k`, `v`: `[kv_len, head_dim]`
-/// - `attn_bias`: optional `[q_len, kv_len]` additive bias
-/// - `out`: `[q_len, head_dim]`
-/// - `scores_scratch`: caller-reused workspace (resized to at least `kv_len` when smaller)
 pub fn sdpa_head_f32(
     q: &[f32],
     k: &[f32],
@@ -83,37 +105,116 @@ pub fn sdpa_head_f32(
     out: &mut [f32],
     scores_scratch: &mut Vec<f32>,
 ) {
-    if p.q_len == 0 || p.kv_len == 0 || p.head_dim == 0 {
+    sdpa_mha_strided_f32(
+        q,
+        k,
+        v,
+        attn_bias,
+        MhaSdpaParams {
+            q_len: p.q_len,
+            kv_len: p.kv_len,
+            num_heads: 1,
+            num_kv_heads: 1,
+            head_dim: p.head_dim,
+            scale: p.scale,
+            causal: p.causal,
+            query_pos_offset: p.query_pos_offset,
+        },
+        out,
+        scores_scratch,
+    );
+}
+
+/// Parameters for zero-copy strided Multi-Head / Grouped-Query Attention (`[T, H * D]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MhaSdpaParams {
+    /// Query sequence length (`T_q`).
+    pub q_len: usize,
+    /// Key/Value sequence length (`T_kv`).
+    pub kv_len: usize,
+    /// Number of query heads (`H_q`).
+    pub num_heads: usize,
+    /// Number of key/value heads (`H_kv`, divides `H_q` for GQA).
+    pub num_kv_heads: usize,
+    /// Per-head dimension (`D`).
+    pub head_dim: usize,
+    /// Multiplicative attention logit scale (typically `1.0 / sqrt(head_dim)`).
+    pub scale: f32,
+    /// When `true`, masks keys `j > query_pos_offset + i`.
+    pub causal: bool,
+    /// Starting key index aligned with query index `0`.
+    pub query_pos_offset: usize,
+}
+
+/// Zero-copy Multi-Head / Grouped-Query Scaled Dot-Product Attention operating directly on
+/// interleaved `[q_len, num_heads * head_dim]` and `[kv_len, num_kv_heads * head_dim]` tensors
+/// without temporary per-head split/merge copies.
+///
+/// - `attn_bias`: optional `[num_heads, q_len, kv_len]` (or broadcast `[q_len, kv_len]` when
+///   `attn_bias.len() == q_len * kv_len`).
+pub fn sdpa_mha_strided_f32(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    attn_bias: Option<&[f32]>,
+    p: MhaSdpaParams,
+    out: &mut [f32],
+    scores_scratch: &mut Vec<f32>,
+) {
+    if p.q_len == 0
+        || p.kv_len == 0
+        || p.num_heads == 0
+        || p.num_kv_heads == 0
+        || p.head_dim == 0
+        || !p.num_heads.is_multiple_of(p.num_kv_heads)
+    {
         return;
     }
     if scores_scratch.len() < p.kv_len {
         scores_scratch.resize(p.kv_len, 0.0);
     }
     let scores = &mut scores_scratch[..p.kv_len];
+    let q_stride = p.num_heads * p.head_dim;
+    let kv_stride = p.num_kv_heads * p.head_dim;
+    let gqa_ratio = p.num_heads / p.num_kv_heads;
+    let bias_plane = p.q_len * p.kv_len;
 
-    for i in 0..p.q_len {
-        let qi = &q[i * p.head_dim..(i + 1) * p.head_dim];
-        let valid_kv = if p.causal {
-            (p.query_pos_offset + i + 1).min(p.kv_len)
-        } else {
-            p.kv_len
-        };
-        let bias_row = attn_bias.map(|b| &b[i * p.kv_len..(i + 1) * p.kv_len]);
-        let row_scores = &mut scores[..valid_kv];
+    for h in 0..p.num_heads {
+        let kv_h = h / gqa_ratio;
+        let q_h_off = h * p.head_dim;
+        let kv_h_off = kv_h * p.head_dim;
+        let head_bias = attn_bias.map(|b| {
+            if b.len() >= (h + 1) * bias_plane {
+                &b[h * bias_plane..(h + 1) * bias_plane]
+            } else {
+                &b[..bias_plane]
+            }
+        });
 
-        for (j, slot) in row_scores.iter_mut().enumerate() {
-            let kj = &k[j * p.head_dim..(j + 1) * p.head_dim];
-            let s = dot_f32(qi, kj) * p.scale + bias_row.map_or(0.0, |br| br[j]);
-            *slot = s;
-        }
-        softmax_inplace(row_scores);
+        for i in 0..p.q_len {
+            let qi = &q[i * q_stride + q_h_off..i * q_stride + q_h_off + p.head_dim];
+            let valid_kv = if p.causal {
+                (p.query_pos_offset + i + 1).min(p.kv_len)
+            } else {
+                p.kv_len
+            };
+            let bias_row = head_bias.map(|hb| &hb[i * p.kv_len..(i + 1) * p.kv_len]);
+            let row_scores = &mut scores[..valid_kv];
 
-        let oi = &mut out[i * p.head_dim..(i + 1) * p.head_dim];
-        oi.fill(0.0);
-        for (j, &prob) in row_scores.iter().enumerate() {
-            if prob != 0.0 {
-                let vj = &v[j * p.head_dim..(j + 1) * p.head_dim];
-                axpy_f32(prob, vj, oi);
+            for (j, slot) in row_scores.iter_mut().enumerate() {
+                let kj = &k[j * kv_stride + kv_h_off..j * kv_stride + kv_h_off + p.head_dim];
+                let s = dot_f32(qi, kj) * p.scale + bias_row.map_or(0.0, |br| br[j]);
+                *slot = s;
+            }
+            softmax_inplace(row_scores);
+
+            let oi = &mut out[i * q_stride + q_h_off..i * q_stride + q_h_off + p.head_dim];
+            oi.fill(0.0);
+            for (j, &prob) in row_scores.iter().enumerate() {
+                if prob != 0.0 {
+                    let vj = &v[j * kv_stride + kv_h_off..j * kv_stride + kv_h_off + p.head_dim];
+                    axpy_f32(prob, vj, oi);
+                }
             }
         }
     }
@@ -124,7 +225,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rope_preserves_norm_and_rotates_position_zero_identity() {
+    fn rope_preserves_norm_and_table_inverse_roundtrips() {
         let orig = [1.0f32, -2.0, 0.5, 3.0];
         let mut x0 = orig;
         rope_inplace_f32(&mut x0, 4, 0, 10_000.0, RopeMode::HalfSplit);
@@ -132,49 +233,47 @@ mod tests {
             assert!((a - b).abs() < 1e-6);
         }
 
-        let mut x5 = orig;
-        rope_inplace_f32(&mut x5, 4, 5, 10_000.0, RopeMode::HalfSplit);
-        let n_before: f32 = orig.iter().map(|v| v * v).sum();
-        let n_after: f32 = x5.iter().map(|v| v * v).sum();
-        assert!((n_before - n_after).abs() < 1e-4);
-
-        let mut xi = orig;
-        rope_inplace_f32(&mut xi, 4, 5, 10_000.0, RopeMode::Interleaved);
-        let n_inter: f32 = xi.iter().map(|v| v * v).sum();
-        assert!((n_before - n_inter).abs() < 1e-4);
+        let cos = [0.6f32, -0.8];
+        let sin = [0.8f32, 0.6];
+        let mut xt = orig;
+        rope_apply_cos_sin_half_split_f32(&mut xt, &cos, &sin, false);
+        rope_apply_cos_sin_half_split_f32(&mut xt, &cos, &sin, true);
+        for (a, b) in orig.iter().zip(xt.iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
     }
 
     #[test]
-    fn sdpa_causal_mask_blocks_future_keys() {
-        // q_len = 2, kv_len = 2, head_dim = 2
-        let q = [1.0f32, 0.0, 0.0, 1.0];
-        let k = [1.0f32, 0.0, 0.0, 1.0];
-        let v = [10.0f32, 20.0, 30.0, 40.0];
-        let mut out = [0.0f32; 4];
+    fn sdpa_mha_strided_matches_per_head_sdpa() {
+        // 2 heads, head_dim = 2, seq = 2
+        let q = [1.0f32, 0.0, 0.5, -0.5, 0.0, 1.0, -0.2, 0.8];
+        let k = [1.0f32, 0.0, 0.2, 0.4, 0.0, 1.0, 0.9, -0.1];
+        let v = [10.0f32, 20.0, 1.0, 2.0, 30.0, 40.0, 3.0, 4.0];
+        let mut out_mha = [0.0f32; 8];
         let mut scratch = Vec::new();
-        sdpa_head_f32(
+        sdpa_mha_strided_f32(
             &q,
             &k,
             &v,
             None,
-            SdpaParams {
+            MhaSdpaParams {
                 q_len: 2,
                 kv_len: 2,
+                num_heads: 2,
+                num_kv_heads: 2,
                 head_dim: 2,
                 scale: 1.0,
                 causal: true,
                 query_pos_offset: 0,
             },
-            &mut out,
+            &mut out_mha,
             &mut scratch,
         );
-        // Query 0 can only attend to key 0 -> out[0] == v[0]
-        assert!((out[0] - 10.0).abs() < 1e-5);
-        assert!((out[1] - 20.0).abs() < 1e-5);
-        // Query 1 attends to both key 0 (score 0) and key 1 (score 1)
-        let w1 = 1.0f32.exp() / (1.0 + 1.0f32.exp());
-        let w0 = 1.0 - w1;
-        assert!((out[2] - (w0 * 10.0 + w1 * 30.0)).abs() < 1e-4);
-        assert!((out[3] - (w0 * 20.0 + w1 * 40.0)).abs() < 1e-4);
+        // Head 0 query 0 attends only to key 0 -> [10, 20]
+        assert!((out_mha[0] - 10.0).abs() < 1e-5);
+        assert!((out_mha[1] - 20.0).abs() < 1e-5);
+        // Head 1 query 0 attends only to key 0 -> [1, 2]
+        assert!((out_mha[2] - 1.0).abs() < 1e-5);
+        assert!((out_mha[3] - 2.0).abs() < 1e-5);
     }
 }

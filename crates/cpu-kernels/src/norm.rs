@@ -112,6 +112,20 @@ pub fn group_norm_inplace(
     }
 }
 
+/// In-place `InstanceNorm` over a single CHW sample `[channels, spatial]` (equivalent to
+/// `GroupNorm` with `num_groups == channels`).
+#[inline]
+pub fn instance_norm_inplace(
+    x: &mut [f32],
+    channels: usize,
+    spatial: usize,
+    weight: Option<&[f32]>,
+    bias: Option<&[f32]>,
+    eps: f32,
+) {
+    group_norm_inplace(x, channels, spatial, channels, weight, bias, eps);
+}
+
 /// In-place inference `BatchNorm` over a single CHW/CL sample `[channels, spatial]`.
 #[inline]
 #[allow(clippy::too_many_arguments)]

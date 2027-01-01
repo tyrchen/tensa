@@ -1,8 +1,10 @@
 //! Pure-slice 1D and 2D convolution microkernels (`CL` and `CHW` layouts) (`clade:DES-605`).
 //!
 //! Designed for compact speech, audio, and vision edge models (Chotu-TTS, CAM++, Silero VAD,
-//! PP-OCRv5 Mobile, MODNet, D-FINE Nano) with dedicated depthwise fast paths and im2col-tiled
-//! GEMM lowering via [`crate::simd::linear_batch`].
+//! PP-OCRv5 Mobile, MODNet, D-FINE Nano) with:
+//! - Dedicated depthwise fast paths (including branchless interior 3×3 depthwise)
+//! - Zero-im2col 1×1 pointwise Conv2d fast path lowered directly into 4×4 SIMD [`linear_batch`]
+//! - Spatial-tiled im2col lowering into [`linear_batch`] for both `conv1d_f32` and `conv2d_f32`
 
 use crate::simd::linear_batch;
 
@@ -82,8 +84,8 @@ pub fn depthwise_conv1d_f32(
 }
 
 /// General 1D convolution over `[C_in, L_in]` -> `[C_out, L_out]` with weights
-/// `[C_out, C_in / groups, K]` and optional bias `[C_out]`.
-#[inline]
+/// `[C_out, C_in / groups, K]` and optional bias `[C_out]`, lowered via spatial-tiled im2col
+/// into the 4×4 register-tiled SIMD GEMM [`linear_batch`].
 pub fn conv1d_f32(
     input: &[f32],
     weight: &[f32],
@@ -105,8 +107,40 @@ pub fn conv1d_f32(
     if out_len == 0 {
         return;
     }
+
     let c_in_g = p.in_channels / p.groups;
     let c_out_g = p.out_channels / p.groups;
+    let patch_dim = c_in_g * p.kernel_size;
+
+    // Fast zero-copy path for single-channel strided 1D convolution with pad=0, dilation=1
+    // (e.g. STFT basis Conv1d `[258, 1, 256]`).
+    if p.groups == 1 && c_in_g == 1 && p.padding == 0 && p.dilation == 1 {
+        let mut tile_out = vec![0.0f32; out_len * c_out_g];
+        linear_batch(
+            input,
+            p.stride,
+            out_len,
+            p.kernel_size,
+            weight,
+            c_out_g,
+            bias,
+            &mut tile_out,
+            false,
+        );
+        for t in 0..out_len {
+            let row = &tile_out[t * c_out_g..(t + 1) * c_out_g];
+            for oc in 0..c_out_g {
+                out[oc * out_len + t] = row[oc];
+            }
+        }
+        return;
+    }
+
+    const TILE_L: usize = 64;
+    let tile_cap = out_len.min(TILE_L);
+    let mut col_buf = vec![0.0f32; tile_cap * patch_dim];
+    let mut tile_out = vec![0.0f32; tile_cap * c_out_g];
+
     let pad = p.padding as isize;
     let stride = p.stride as isize;
     let dil = p.dilation as isize;
@@ -115,28 +149,59 @@ pub fn conv1d_f32(
     for g in 0..p.groups {
         let ic_base = g * c_in_g;
         let oc_base = g * c_out_g;
-        for oc_local in 0..c_out_g {
-            let oc = oc_base + oc_local;
-            let w_oc = &weight[oc * c_in_g * p.kernel_size..(oc + 1) * c_in_g * p.kernel_size];
-            let out_c = &mut out[oc * out_len..(oc + 1) * out_len];
-            let b = bias.map_or(0.0, |bs| bs[oc]);
-            out_c.fill(b);
-            for ic_local in 0..c_in_g {
-                let in_c =
-                    &input[(ic_base + ic_local) * p.in_len..(ic_base + ic_local + 1) * p.in_len];
-                let w_ic = &w_oc[ic_local * p.kernel_size..(ic_local + 1) * p.kernel_size];
-                for (o, dst) in out_c.iter_mut().enumerate() {
-                    let base = (o as isize) * stride - pad;
-                    let mut acc = 0.0f32;
-                    for (k, &wk) in w_ic.iter().enumerate() {
-                        let idx = base + (k as isize) * dil;
-                        if idx >= 0 && idx < in_len_i {
-                            acc = in_c[idx as usize].mul_add(wk, acc);
+        let w_g = &weight[oc_base * patch_dim..(oc_base + c_out_g) * patch_dim];
+        let b_g = bias.map(|bs| &bs[oc_base..oc_base + c_out_g]);
+
+        let mut pos = 0usize;
+        while pos < out_len {
+            let tn = (out_len - pos).min(TILE_L);
+            for t in 0..tn {
+                let base = ((pos + t) as isize) * stride - pad;
+                let dst = &mut col_buf[t * patch_dim..(t + 1) * patch_dim];
+                if p.dilation == 1 && base >= 0 && base + (p.kernel_size as isize) <= in_len_i {
+                    let s0 = base as usize;
+                    for ic_local in 0..c_in_g {
+                        let in_c = &input[(ic_base + ic_local) * p.in_len..];
+                        dst[ic_local * p.kernel_size..(ic_local + 1) * p.kernel_size]
+                            .copy_from_slice(&in_c[s0..s0 + p.kernel_size]);
+                    }
+                } else {
+                    let mut d = 0usize;
+                    for ic_local in 0..c_in_g {
+                        let in_c = &input[(ic_base + ic_local) * p.in_len..];
+                        for k in 0..p.kernel_size {
+                            let idx = base + (k as isize) * dil;
+                            dst[d] = if idx >= 0 && idx < in_len_i {
+                                in_c[idx as usize]
+                            } else {
+                                0.0
+                            };
+                            d += 1;
                         }
                     }
-                    *dst += acc;
                 }
             }
+
+            let t_out = &mut tile_out[..tn * c_out_g];
+            linear_batch(
+                &col_buf[..tn * patch_dim],
+                patch_dim,
+                tn,
+                patch_dim,
+                w_g,
+                c_out_g,
+                b_g,
+                t_out,
+                false,
+            );
+            for t in 0..tn {
+                let s = pos + t;
+                let src_row = &t_out[t * c_out_g..(t + 1) * c_out_g];
+                for oc_local in 0..c_out_g {
+                    out[(oc_base + oc_local) * out_len + s] = src_row[oc_local];
+                }
+            }
+            pos += tn;
         }
     }
 }
@@ -204,6 +269,9 @@ impl Conv2dParams {
 }
 
 /// Depthwise 2D convolution over `[C, H_in, W_in]` with weights `[C, K_h, K_w]` and optional bias.
+///
+/// Includes a branchless interior fast path for the ubiquitous `3×3, stride=1, pad=1, dilation=1`
+/// case (MobileNetV2 / MODNet / PP-OCR / D-FINE).
 #[inline]
 pub fn depthwise_conv2d_f32(
     input: &[f32],
@@ -222,11 +290,78 @@ pub fn depthwise_conv2d_f32(
     let in_h_i = p.in_h as isize;
     let in_w_i = p.in_w as isize;
 
+    let fast_3x3_s1 = p.kernel_h == 3
+        && p.kernel_w == 3
+        && p.stride_h == 1
+        && p.stride_w == 1
+        && p.pad_h == 1
+        && p.pad_w == 1
+        && p.dilation_h == 1
+        && p.dilation_w == 1
+        && oh >= 3
+        && ow >= 3;
+
     for c in 0..p.in_channels {
         let in_c = &input[c * in_hw..(c + 1) * in_hw];
         let w_c = &weight[c * k_hw..(c + 1) * k_hw];
         let out_c = &mut out[c * out_hw..(c + 1) * out_hw];
         let b = bias.map_or(0.0, |bs| bs[c]);
+
+        if fast_3x3_s1 {
+            let (w0, w1, w2) = (w_c[0], w_c[1], w_c[2]);
+            let (w3, w4, w5) = (w_c[3], w_c[4], w_c[5]);
+            let (w6, w7, w8) = (w_c[6], w_c[7], w_c[8]);
+            // Interior pixels [1..oh-1, 1..ow-1]: zero boundary checks.
+            for y in 1..oh - 1 {
+                let r_top = &in_c[(y - 1) * p.in_w..y * p.in_w];
+                let r_mid = &in_c[y * p.in_w..(y + 1) * p.in_w];
+                let r_bot = &in_c[(y + 1) * p.in_w..(y + 2) * p.in_w];
+                let d_row = &mut out_c[y * ow..(y + 1) * ow];
+                for x in 1..ow - 1 {
+                    let acc = b
+                        + r_top[x - 1] * w0
+                        + r_top[x] * w1
+                        + r_top[x + 1] * w2
+                        + r_mid[x - 1] * w3
+                        + r_mid[x] * w4
+                        + r_mid[x + 1] * w5
+                        + r_bot[x - 1] * w6
+                        + r_bot[x] * w7
+                        + r_bot[x + 1] * w8;
+                    d_row[x] = acc;
+                }
+            }
+            // Border pixels (top/bottom rows + left/right columns).
+            let eval_border = |y: usize, x: usize| -> f32 {
+                let iy0 = y as isize - 1;
+                let ix0 = x as isize - 1;
+                let mut acc = b;
+                for ky in 0..3 {
+                    let iy = iy0 + ky as isize;
+                    if iy < 0 || iy >= in_h_i {
+                        continue;
+                    }
+                    let row_off = (iy as usize) * p.in_w;
+                    let w_row = ky * 3;
+                    for kx in 0..3 {
+                        let ix = ix0 + kx as isize;
+                        if ix >= 0 && ix < in_w_i {
+                            acc = in_c[row_off + ix as usize].mul_add(w_c[w_row + kx], acc);
+                        }
+                    }
+                }
+                acc
+            };
+            for x in 0..ow {
+                out_c[x] = eval_border(0, x);
+                out_c[(oh - 1) * ow + x] = eval_border(oh - 1, x);
+            }
+            for y in 1..oh - 1 {
+                out_c[y * ow] = eval_border(y, 0);
+                out_c[y * ow + (ow - 1)] = eval_border(y, ow - 1);
+            }
+            continue;
+        }
 
         for y in 0..oh {
             let iy0 = (y * p.stride_h) as isize - p.pad_h as isize;
@@ -256,8 +391,10 @@ pub fn depthwise_conv2d_f32(
 /// General 2D convolution over `[C_in, H_in, W_in]` -> `[C_out, H_out, W_out]` with weights
 /// `[C_out, C_in / groups, K_h, K_w]` and optional bias `[C_out]`.
 ///
-/// Uses a dedicated depthwise fast path and im2col spatial-tiled lowering into
-/// [`crate::simd::linear_batch`] (4×4 register-tiled SIMD GEMM) so `scratch` stays tiny.
+/// Includes:
+/// - Depthwise fast path (`groups == in_channels == out_channels`)
+/// - Pointwise `1×1, stride=1, pad=0` fast path (skips im2col coordinate math completely)
+/// - Spatial-tiled im2col lowering into 4×4 register-tiled SIMD GEMM [`linear_batch`]
 pub fn conv2d_f32(
     input: &[f32],
     weight: &[f32],
@@ -289,7 +426,6 @@ pub fn conv2d_f32(
     let in_h_i = p.in_h as isize;
     let in_w_i = p.in_w as isize;
 
-    // Tile spatial outputs in blocks of 64 to keep im2col + tile outputs resident in L1/L2 cache.
     const TILE_SPATIAL: usize = 64;
     let col_len = TILE_SPATIAL * patch_dim;
     let tile_out_len = TILE_SPATIAL * c_out_g;
@@ -297,6 +433,13 @@ pub fn conv2d_f32(
         scratch.resize(col_len + tile_out_len, 0.0);
     }
     let (col_buf, tile_out_buf) = scratch.split_at_mut(col_len);
+
+    let is_pointwise_1x1 = p.kernel_h == 1
+        && p.kernel_w == 1
+        && p.stride_h == 1
+        && p.stride_w == 1
+        && p.pad_h == 0
+        && p.pad_w == 0;
 
     for g in 0..p.groups {
         let ic_base = g * c_in_g;
@@ -307,33 +450,43 @@ pub fn conv2d_f32(
         let mut pos = 0usize;
         while pos < out_hw {
             let tile_n = (out_hw - pos).min(TILE_SPATIAL);
-            for t in 0..tile_n {
-                let s = pos + t;
-                let y = s / ow;
-                let x = s % ow;
-                let iy0 = (y * p.stride_h) as isize - p.pad_h as isize;
-                let ix0 = (x * p.stride_w) as isize - p.pad_w as isize;
-                let dst_patch = &mut col_buf[t * patch_dim..(t + 1) * patch_dim];
-                let mut d = 0usize;
+            if is_pointwise_1x1 {
+                // Fast 1x1 pointwise transpose gather: [C_in_g, tile_n] -> [tile_n, C_in_g]
                 for ic_local in 0..c_in_g {
-                    let in_c =
-                        &input[(ic_base + ic_local) * in_hw..(ic_base + ic_local + 1) * in_hw];
-                    for ky in 0..p.kernel_h {
-                        let iy = iy0 + (ky * p.dilation_h) as isize;
-                        if iy < 0 || iy >= in_h_i {
-                            dst_patch[d..d + p.kernel_w].fill(0.0);
-                            d += p.kernel_w;
-                            continue;
-                        }
-                        let row_off = (iy as usize) * p.in_w;
-                        for kx in 0..p.kernel_w {
-                            let ix = ix0 + (kx * p.dilation_w) as isize;
-                            dst_patch[d] = if ix >= 0 && ix < in_w_i {
-                                in_c[row_off + ix as usize]
-                            } else {
-                                0.0
-                            };
-                            d += 1;
+                    let in_c = &input[(ic_base + ic_local) * in_hw + pos..];
+                    for t in 0..tile_n {
+                        col_buf[t * c_in_g + ic_local] = in_c[t];
+                    }
+                }
+            } else {
+                for t in 0..tile_n {
+                    let s = pos + t;
+                    let y = s / ow;
+                    let x = s % ow;
+                    let iy0 = (y * p.stride_h) as isize - p.pad_h as isize;
+                    let ix0 = (x * p.stride_w) as isize - p.pad_w as isize;
+                    let dst_patch = &mut col_buf[t * patch_dim..(t + 1) * patch_dim];
+                    let mut d = 0usize;
+                    for ic_local in 0..c_in_g {
+                        let in_c =
+                            &input[(ic_base + ic_local) * in_hw..(ic_base + ic_local + 1) * in_hw];
+                        for ky in 0..p.kernel_h {
+                            let iy = iy0 + (ky * p.dilation_h) as isize;
+                            if iy < 0 || iy >= in_h_i {
+                                dst_patch[d..d + p.kernel_w].fill(0.0);
+                                d += p.kernel_w;
+                                continue;
+                            }
+                            let row_off = (iy as usize) * p.in_w;
+                            for kx in 0..p.kernel_w {
+                                let ix = ix0 + (kx * p.dilation_w) as isize;
+                                dst_patch[d] = if ix >= 0 && ix < in_w_i {
+                                    in_c[row_off + ix as usize]
+                                } else {
+                                    0.0
+                                };
+                                d += 1;
+                            }
                         }
                     }
                 }
@@ -386,7 +539,6 @@ mod tests {
         let mut out = vec![0.0f32; 3 * p.out_len()];
         conv1d_f32(&input, &weight, Some(&bias), p, &mut out);
 
-        // Spot check oc=1, t=0 (left pad = 0)
         let mut ref_v = bias[1];
         for ic in 0..2 {
             for k in 1..3 {
@@ -397,7 +549,7 @@ mod tests {
     }
 
     #[test]
-    fn conv2d_im2col_and_depthwise_match_naive() {
+    fn conv2d_im2col_pointwise_and_depthwise_3x3_match_naive() {
         let p = Conv2dParams {
             in_channels: 2,
             out_channels: 4,
@@ -446,5 +598,66 @@ mod tests {
                 }
             }
         }
+
+        // Verify 1x1 pointwise fast path
+        let pw = Conv2dParams {
+            in_channels: 3,
+            out_channels: 5,
+            in_h: 4,
+            in_w: 4,
+            kernel_h: 1,
+            kernel_w: 1,
+            stride_h: 1,
+            stride_w: 1,
+            pad_h: 0,
+            pad_w: 0,
+            dilation_h: 1,
+            dilation_w: 1,
+            groups: 1,
+        };
+        let x_pw: Vec<f32> = (0..3 * 16).map(|i| (i as f32) * 0.1 - 1.0).collect();
+        let w_pw: Vec<f32> = (0..5 * 3).map(|i| (i as f32) * 0.2 - 0.5).collect();
+        let b_pw = [0.1f32, -0.2, 0.3, -0.4, 0.5];
+        let mut o_pw = vec![0.0f32; 5 * 16];
+        conv2d_f32(&x_pw, &w_pw, Some(&b_pw), pw, &mut o_pw, &mut scratch);
+        for oc in 0..5 {
+            for s in 0..16 {
+                let mut acc = b_pw[oc];
+                for ic in 0..3 {
+                    acc += x_pw[ic * 16 + s] * w_pw[oc * 3 + ic];
+                }
+                assert!((o_pw[oc * 16 + s] - acc).abs() < 1e-5);
+            }
+        }
+
+        // Verify 3x3 stride=1 pad=1 interior depthwise fast path
+        let dw = Conv2dParams {
+            in_channels: 2,
+            out_channels: 2,
+            in_h: 5,
+            in_w: 5,
+            kernel_h: 3,
+            kernel_w: 3,
+            stride_h: 1,
+            stride_w: 1,
+            pad_h: 1,
+            pad_w: 1,
+            dilation_h: 1,
+            dilation_w: 1,
+            groups: 2,
+        };
+        let x_dw: Vec<f32> = (0..2 * 25).map(|i| (i as f32) * 0.1 - 1.0).collect();
+        let w_dw: Vec<f32> = (0..2 * 9).map(|i| (i as f32) * 0.05 - 0.2).collect();
+        let b_dw = [0.3f32, -0.1];
+        let mut o_dw = vec![0.0f32; 2 * 25];
+        depthwise_conv2d_f32(&x_dw, &w_dw, Some(&b_dw), dw, &mut o_dw);
+        // Spot check center pixel (2, 2) on channel 1
+        let mut acc = b_dw[1];
+        for ky in 0..3 {
+            for kx in 0..3 {
+                acc += x_dw[25 + (1 + ky) * 5 + (1 + kx)] * w_dw[9 + ky * 3 + kx];
+            }
+        }
+        assert!((o_dw[25 + 2 * 5 + 2] - acc).abs() < 1e-5);
     }
 }

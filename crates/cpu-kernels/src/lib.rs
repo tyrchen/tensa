@@ -5,7 +5,7 @@
 //! # Design Contract
 //!
 //! - **Zero mandatory dependencies**: `default = []` compiles with zero external crates and zero
-//!   `libm` symbols so `wasm32-unknown-unknown` targets stay ultra-compact (`~64 KB` engines).
+//!   `libm` symbols so `wasm32-unknown-unknown` targets stay ultra-compact (`~36–66 KB` engines).
 //! - **Optional native runtime SIMD (`pulp`)**: host runtimes such as `tensa-cpu` can enable the
 //!   `pulp` feature for runtime AVX-512 / AVX2+FMA / NEON dispatch without adding any weight to
 //!   `wasm32` builds.
@@ -24,3 +24,5 @@ pub mod norm;
 pub mod quant;
 pub mod rnn;
 pub mod simd;
+mod simd_act;
+pub mod vision;
