@@ -181,6 +181,33 @@ pub fn build_cpu_train_library() -> CpuLibrary {
     crate::cpu_gguf::register_cpu_gguf_kernels(&mut b);
     crate::cpu_sparse_attn::register_cpu_sparse_attn_kernels(&mut b);
     crate::cpu_diffusion::register_cpu_diffusion_kernels(&mut b);
+    b.register("mrope_bf16", |args| {
+        const K: &str = "cpu::mrope_bf16";
+        let p = args.bytes_as::<crate::mrope::MRoPeParams>(3)?;
+        let th = (p.num_tokens as usize)
+            .checked_mul(p.num_heads as usize)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "num_tokens * num_heads overflow".to_owned(),
+            })?;
+        let total =
+            th.checked_mul(p.head_dim as usize)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: "tensor element count overflow".to_owned(),
+                })?;
+        let pos_len =
+            (p.num_tokens as usize)
+                .checked_mul(3)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: "pos_ids length overflow".to_owned(),
+                })?;
+        let x: Vec<bf16> = args.buffer_slice::<bf16>(0, total)?.to_vec();
+        let pos_ids: Vec<i32> = args.buffer_slice::<i32>(1, pos_len)?.to_vec();
+        let y = args.buffer_mut_slice::<bf16>(2, total)?;
+        crate::mrope::mrope_bf16_cpu(&x, &pos_ids, y, &p)
+    });
 
     b.build()
 }

@@ -41,6 +41,7 @@ pub mod runtime;
 pub mod sampler;
 pub mod state_cache;
 pub mod transformer;
+pub mod vision;
 pub mod weight_loader;
 
 pub use blueprint::{
@@ -96,5 +97,12 @@ pub use state_cache::{
 pub use transformer::{
     AutoregressiveDecodeSession, DecodeStepOutcome, MlpActivation, NormPlacement,
     SessionPrefixSnapshot, TransformerBlockConfig,
+};
+pub use vision::{
+    BlueprintVlmModel, ImagePreprocessor, ImagePreprocessorConfig, PixtralVitTower,
+    PreparedVlmInputs, PreprocessedImages, PreprocessedNchwImage, QwenNaViTTower, RawImage,
+    ResizeFilter, ResizeMode, Siglip2Tower, VisionArchitecture, VisionEmbeddings, VisionMlpKind,
+    VisionNormKind, VisionOpsBackend, VisionProjector, VisionProjectorActivation,
+    VisionProjectorKind, VisionTower, VisionTowerConfig, smart_resize,
 };
 pub use weight_loader::{ModelWeightLoader, WeightLoaderRef, WeightSource};
