@@ -319,9 +319,9 @@ impl Conv2dParams {
 
 /// Depthwise 2D convolution over `[C, H_in, W_in]` with weights `[C, K_h, K_w]` and optional bias.
 ///
-/// Includes a branchless interior fast path for the ubiquitous `3×3, stride=1, pad=1, dilation=1`
-/// case (MobileNetV2 / MODNet / PP-OCR / D-FINE).
-#[inline]
+/// Includes branchless interior fast paths for `3×3, stride=1, pad=1` and `3×3, stride=2, pad=1`
+/// (MobileNetV2 / MODNet / YOLOX-Nano / PP-OCR / D-FINE).
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub fn depthwise_conv2d_f32(
     input: &[f32],
     weight: &[f32],

@@ -32,14 +32,35 @@ pub enum EpilogueAct {
     GeluExact,
 }
 
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn apply_epilogue_scalar_nonlinear(v: f32, act: EpilogueAct) -> f32 {
+    match act {
+        EpilogueAct::Silu => silu(v),
+        EpilogueAct::GeluExact => gelu_exact(v),
+        _ => v,
+    }
+}
+
 #[inline(always)]
 pub(crate) fn apply_epilogue_scalar(v: f32, act: EpilogueAct) -> f32 {
     match act {
         EpilogueAct::None => v,
         EpilogueAct::Relu => v.max(0.0),
         EpilogueAct::Relu6 => v.clamp(0.0, 6.0),
-        EpilogueAct::Silu => silu(v),
-        EpilogueAct::GeluExact => gelu_exact(v),
+        EpilogueAct::Silu | EpilogueAct::GeluExact => apply_epilogue_scalar_nonlinear(v, act),
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn apply_epilogue_x4_nonlinear(
+    v: core::arch::wasm32::v128,
+    act: EpilogueAct,
+) -> core::arch::wasm32::v128 {
+    match act {
+        EpilogueAct::Silu => silu_x4(v),
+        EpilogueAct::GeluExact => gelu_exact_x4(v),
+        _ => v,
     }
 }
 
@@ -126,8 +147,7 @@ pub fn linear_batch_packed(
                 EpilogueAct::None => v,
                 EpilogueAct::Relu => f32x4_max(v, zero),
                 EpilogueAct::Relu6 => f32x4_min(f32x4_max(v, zero), six),
-                EpilogueAct::Silu => silu_x4(v),
-                EpilogueAct::GeluExact => gelu_exact_x4(v),
+                EpilogueAct::Silu | EpilogueAct::GeluExact => apply_epilogue_x4_nonlinear(v, act),
             }
         };
 
