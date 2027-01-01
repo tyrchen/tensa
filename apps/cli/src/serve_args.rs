@@ -1,9 +1,16 @@
 //! CLI arguments for `tensa serve` (bind address, LLM/media/extra model wiring).
 #![forbid(unsafe_code)]
 
-use std::{net::SocketAddr, path::PathBuf};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
 
+use anyhow::Context as _;
 use clap::Args;
+use tensa_hub::HubOptions as GenericHubOptions;
+use tensa_server::host::ModelSpec;
+use tensa_server_builtins::PluginRegistry;
 
 impl ServeArgs {
     pub(crate) fn resolved_bind(&self) -> SocketAddr {
@@ -57,6 +64,12 @@ pub(crate) struct ServeArgs {
     /// Optional Studio static frontend directory (falls back to embedded Studio UI).
     #[arg(long)]
     pub(crate) studio_dir: Option<PathBuf>,
+    /// Repeatable generic model checkpoint to serve (`<repo_or_path>` or
+    /// `<repo_or_path>=<alias>`). Auto-detects the model family via `PluginRegistry` (MLA-LM,
+    /// Z-Image, FLUX, Qwen4, Gemma4, Nemotron, Inkling2, Embed, Rerank, and all built-in
+    /// families).
+    #[arg(long = "model", value_name = "REPO_OR_PATH[=ALIAS]")]
+    pub(crate) models: Vec<String>,
     #[command(flatten)]
     pub(crate) llm: ServeLlmArgs,
     #[command(flatten)]
@@ -323,4 +336,183 @@ pub(crate) struct ServeExtraArgs {
     /// Pre-registered Model Router(s) for `/v1/route` (`NAME=PATH`, repeatable).
     #[arg(long = "lm-router")]
     pub(crate) lm_routers: Vec<String>,
+}
+
+/// Parsed `--model <repo_or_path>[=alias]` CLI specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedModelArg {
+    pub(crate) source: String,
+    pub(crate) alias: Option<String>,
+}
+
+/// Parses a repeatable `--model <repo_or_path>[=alias]` value.
+pub(crate) fn parse_model_arg(raw: &str) -> anyhow::Result<ParsedModelArg> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        anyhow::bail!(
+            "invalid --model `{raw}`: expected `<repo_or_path>` or `<repo_or_path>=<alias>`"
+        );
+    }
+    let (source, alias) = match trimmed.rsplit_once('=') {
+        Some((src, alias_raw)) => {
+            let src = src.trim();
+            let alias = alias_raw.trim();
+            if src.is_empty() || alias.is_empty() || alias.len() > 256 {
+                anyhow::bail!(
+                    "invalid --model `{raw}`: both source and alias must be non-empty (alias <= \
+                     256 bytes)"
+                );
+            }
+            (src.to_owned(), Some(alias.to_owned()))
+        }
+        None => (trimmed.to_owned(), None),
+    };
+    Ok(ParsedModelArg { source, alias })
+}
+
+pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+/// Derives `(canonical_id, hint_name)` for a parsed `--model` argument.
+pub(crate) fn derive_model_ids(parsed: &ParsedModelArg) -> (String, String) {
+    let expanded = expand_tilde(&parsed.source);
+    let looks_local = expanded.is_dir()
+        || parsed.source.starts_with('/')
+        || parsed.source.starts_with("./")
+        || parsed.source.starts_with("../")
+        || parsed.source.starts_with("~/")
+        || !parsed.source.contains('/');
+    let hint_name = if looks_local {
+        expanded
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&parsed.source)
+            .to_owned()
+    } else {
+        parsed.source.replace('/', "--")
+    };
+    let canonical_id = parsed.alias.clone().unwrap_or_else(|| hint_name.clone());
+    (canonical_id, hint_name)
+}
+
+/// Resolves a `--model <repo_or_path>[=alias]` argument from a local directory or cached
+/// Hugging Face snapshot through `registry`.
+pub(crate) fn resolve_generic_model(
+    raw: &str,
+    registry: &PluginRegistry,
+) -> anyhow::Result<ModelSpec> {
+    let parsed = parse_model_arg(raw)?;
+    let (canonical_id, hint_name) = derive_model_ids(&parsed);
+    let local_path = expand_tilde(&parsed.source);
+    if local_path.is_dir() {
+        let spec = registry
+            .detect_with_hint(&canonical_id, &hint_name, &local_path)
+            .with_context(|| {
+                format!(
+                    "--model `{raw}`: no compiled built-in ModelFamilyPlugin recognized a \
+                     complete checkpoint in {}",
+                    local_path.display()
+                )
+            })?;
+        spec.validate()
+            .with_context(|| format!("--model `{raw}` checkpoint validation failed"))?;
+        return Ok(spec);
+    }
+
+    let repo_id = if parsed.source.contains('/') {
+        parsed.source.clone()
+    } else if parsed.source.contains("--") {
+        parsed.source.replacen("--", "/", 1)
+    } else {
+        anyhow::bail!(
+            "--model `{raw}`: local directory `{}` does not exist",
+            local_path.display()
+        );
+    };
+
+    let cache_dir = GenericHubOptions::from_env(None, true).resolved_cache_dir();
+    let dir = tensa_hub::find_cached_snapshot(&cache_dir, &repo_id, "main", |candidate: &Path| {
+        registry
+            .detect_with_hint(&canonical_id, &hint_name, candidate)
+            .is_some()
+    })
+    .with_context(|| {
+        format!(
+            "--model `{raw}`: local path does not exist and no complete cached Hugging Face \
+             snapshot was found for `{repo_id}` (run `tensa pull {repo_id}` or pass a local \
+             checkpoint directory)"
+        )
+    })?;
+    let spec = registry
+        .detect_with_hint(&canonical_id, &hint_name, &dir)
+        .with_context(|| {
+            format!(
+                "--model `{raw}`: cached snapshot {} could not be matched by any compiled plugin",
+                dir.display()
+            )
+        })?;
+    spec.validate()
+        .with_context(|| format!("--model `{raw}` checkpoint validation failed"))?;
+    Ok(spec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_parse_model_arg_and_derive_ids() -> anyhow::Result<()> {
+        let local = parse_model_arg("/tmp/deepseek-v2-lite")?;
+        assert_eq!(local.source, "/tmp/deepseek-v2-lite");
+        assert_eq!(local.alias, None);
+        assert_eq!(
+            derive_model_ids(&local),
+            ("deepseek-v2-lite".to_owned(), "deepseek-v2-lite".to_owned())
+        );
+
+        let aliased = parse_model_arg("deepseek-ai/DeepSeek-V2-Lite-Chat=ds-lite")?;
+        assert_eq!(aliased.source, "deepseek-ai/DeepSeek-V2-Lite-Chat");
+        assert_eq!(aliased.alias.as_deref(), Some("ds-lite"));
+        assert_eq!(
+            derive_model_ids(&aliased),
+            (
+                "ds-lite".to_owned(),
+                "deepseek-ai--DeepSeek-V2-Lite-Chat".to_owned()
+            )
+        );
+
+        for invalid in ["", "   ", "=alias", "/tmp/path=", "bad\nmodel"] {
+            assert!(
+                parse_model_arg(invalid).is_err(),
+                "expected error for {invalid:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "mla")]
+    #[tokio::test]
+    async fn test_should_resolve_generic_model_flag_through_plugin_registry() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let ckpt = dir.path().join("deepseek-v2-lite");
+        tokio::fs::create_dir_all(&ckpt).await?;
+        tokio::fs::write(ckpt.join("config.json"), r#"{"model_type":"deepseek_v2"}"#).await?;
+        tokio::fs::write(ckpt.join("tokenizer.json"), "{}").await?;
+        tokio::fs::write(ckpt.join("model.safetensors"), b"weights").await?;
+
+        let registry = tensa_server_builtins::builtin_registry();
+        let raw = format!("{}=ds-custom", ckpt.display());
+        let spec = resolve_generic_model(&raw, &registry)?;
+        assert_eq!(spec.id(), Some("ds-custom"));
+        assert_eq!(spec.family(), Some("mla-lm"));
+        Ok(())
+    }
 }

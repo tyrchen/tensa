@@ -1,0 +1,504 @@
+//! Declarative [`ModelFamilyPlugin`] contract and priority-ordered [`PluginRegistry`] for
+//! offline checkpoint detection and host registration (`clade:RFC-176`, `clade:DES-604`).
+//!
+//! All plugin trait dispatch runs strictly on the cold startup / discovery / registration path.
+//! Hot-path token decoding remains 100% statically monomorphized inside each family engine.
+#![forbid(unsafe_code)]
+
+use std::{fmt, path::Path, sync::Arc};
+
+use tensa_runtime::ModelCapability;
+use tensa_server::host::{CheckpointDetector, Family, HostBuilder, HostError, ModelSpec};
+
+use crate::detectors::{
+    Qwen3SpecializedKind, detect_family, detect_qwen3_specialized, family_complete, family_spec,
+    is_mla_lm_checkpoint,
+};
+
+/// Cold-path registration context passed to [`ModelFamilyPlugin::register`].
+#[derive(Debug)]
+pub struct PluginRegisterCtx<'a> {
+    target: RegisterTarget<'a>,
+}
+
+#[derive(Debug)]
+enum RegisterTarget<'a> {
+    Builder(&'a mut Option<HostBuilder>),
+    Specs(&'a mut Vec<ModelSpec>),
+}
+
+impl<'a> PluginRegisterCtx<'a> {
+    /// Creates a registration context appending validated specs directly into a [`HostBuilder`].
+    #[must_use]
+    pub fn for_builder(builder: &'a mut Option<HostBuilder>) -> Self {
+        Self {
+            target: RegisterTarget::Builder(builder),
+        }
+    }
+
+    /// Creates a registration context collecting validated specs into a [`Vec<ModelSpec>`].
+    #[must_use]
+    pub fn for_specs(specs: &'a mut Vec<ModelSpec>) -> Self {
+        Self {
+            target: RegisterTarget::Specs(specs),
+        }
+    }
+
+    /// Appends `spec` to the underlying target builder or collection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::InvalidConfiguration`] if a builder slot was already consumed.
+    pub fn register_spec(&mut self, spec: ModelSpec) -> Result<(), HostError> {
+        match &mut self.target {
+            RegisterTarget::Builder(slot) => {
+                let builder = slot.take().ok_or_else(|| {
+                    HostError::InvalidConfiguration(
+                        "PluginRegisterCtx host builder slot was empty".to_owned(),
+                    )
+                })?;
+                **slot = Some(builder.register(spec));
+                Ok(())
+            }
+            RegisterTarget::Specs(vec) => {
+                vec.push(spec);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Declarative cold-path plugin unifying offline checkpoint detection and host registration
+/// for one model family.
+pub trait ModelFamilyPlugin: fmt::Debug + Send + Sync + 'static {
+    /// Unique canonical family slug (e.g. `"mla-lm"`, `"gemma4"`, `"nemotron"`, `"z-image"`).
+    fn family_id(&self) -> &'static str;
+
+    /// Capabilities exposed by checkpoints belonging to this family.
+    fn capabilities(&self) -> &'static [ModelCapability];
+
+    /// Inspects `dir` synchronously without loading weight payloads, returning `Some(ModelSpec)`
+    /// registered under `canonical_id` when `dir` is a valid, complete checkpoint for this family.
+    fn detect(&self, canonical_id: &str, dir: &Path) -> Option<ModelSpec>;
+
+    /// Variant of [`Self::detect`] accepting a separate `hint_name` (such as a Hugging Face repo
+    /// name or directory basename) while constructing the resulting [`ModelSpec`] under
+    /// `canonical_id` (used by `tensa serve --model <repo_or_path>=<alias>`).
+    fn detect_with_hint(
+        &self,
+        canonical_id: &str,
+        hint_name: &str,
+        dir: &Path,
+    ) -> Option<ModelSpec> {
+        let _ = hint_name;
+        self.detect(canonical_id, dir)
+    }
+
+    /// Validates `spec` and registers it into `ctx`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError`] if validation or registration fails.
+    fn register(&self, spec: &ModelSpec, ctx: &mut PluginRegisterCtx<'_>) -> Result<(), HostError> {
+        spec.validate()?;
+        ctx.register_spec(spec.clone())
+    }
+}
+
+/// Priority-ordered registry of [`ModelFamilyPlugin`] implementations used for offline checkpoint
+/// detection, `HfCache` scanning, and `tensa serve --model` dispatch.
+#[derive(Debug, Default, Clone)]
+pub struct PluginRegistry {
+    plugins: Vec<Arc<dyn ModelFamilyPlugin>>,
+}
+
+impl PluginRegistry {
+    /// Creates an empty [`PluginRegistry`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            plugins: Vec::new(),
+        }
+    }
+
+    /// Appends `plugin` at the end of the priority list.
+    pub fn register_plugin(&mut self, plugin: Arc<dyn ModelFamilyPlugin>) -> &mut Self {
+        self.plugins.push(plugin);
+        self
+    }
+
+    /// Builder-style variant of [`Self::register_plugin`].
+    #[must_use]
+    pub fn with_plugin(mut self, plugin: Arc<dyn ModelFamilyPlugin>) -> Self {
+        self.plugins.push(plugin);
+        self
+    }
+
+    /// Returns all registered plugins in priority order.
+    #[must_use]
+    pub fn plugins(&self) -> &[Arc<dyn ModelFamilyPlugin>] {
+        &self.plugins
+    }
+
+    /// Looks up a registered plugin by [`ModelFamilyPlugin::family_id`].
+    #[must_use]
+    pub fn find_by_family(&self, family_id: &str) -> Option<&Arc<dyn ModelFamilyPlugin>> {
+        self.plugins.iter().find(|p| p.family_id() == family_id)
+    }
+
+    /// Runs offline checkpoint detection in priority order using `canonical_id` as both the
+    /// resulting model ID and detection hint.
+    #[must_use]
+    pub fn detect(&self, canonical_id: &str, dir: &Path) -> Option<ModelSpec> {
+        self.plugins
+            .iter()
+            .find_map(|plugin| plugin.detect(canonical_id, dir))
+    }
+
+    /// Runs offline checkpoint detection in priority order using `hint_name` for name-based
+    /// disambiguation while registering the detected [`ModelSpec`] under `canonical_id`.
+    #[must_use]
+    pub fn detect_with_hint(
+        &self,
+        canonical_id: &str,
+        hint_name: &str,
+        dir: &Path,
+    ) -> Option<ModelSpec> {
+        self.detect_with_plugin(canonical_id, hint_name, dir)
+            .map(|(_, spec)| spec)
+    }
+
+    /// Like [`Self::detect_with_hint`], also returning the matching [`ModelFamilyPlugin`].
+    #[must_use]
+    pub fn detect_with_plugin(
+        &self,
+        canonical_id: &str,
+        hint_name: &str,
+        dir: &Path,
+    ) -> Option<(&Arc<dyn ModelFamilyPlugin>, ModelSpec)> {
+        self.plugins.iter().find_map(|plugin| {
+            plugin
+                .detect_with_hint(canonical_id, hint_name, dir)
+                .map(|spec| (plugin, spec))
+        })
+    }
+
+    /// Validates and registers `spec` into `ctx`, dispatching through the matching
+    /// [`ModelFamilyPlugin`] when registered or falling back to standard [`ModelSpec::validate`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or registration errors.
+    pub fn register(
+        &self,
+        spec: &ModelSpec,
+        ctx: &mut PluginRegisterCtx<'_>,
+    ) -> Result<(), HostError> {
+        if let Some(family) = spec.family()
+            && let Some(plugin) = self.find_by_family(family)
+        {
+            return plugin.register(spec, ctx);
+        }
+        spec.validate()?;
+        ctx.register_spec(spec.clone())
+    }
+
+    /// Convenience helper validating and registering `spec` directly into a [`HostBuilder`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or registration errors.
+    pub fn register_into_builder(
+        &self,
+        builder: HostBuilder,
+        spec: &ModelSpec,
+    ) -> Result<HostBuilder, HostError> {
+        let mut slot = Some(builder);
+        {
+            let mut ctx = PluginRegisterCtx::for_builder(&mut slot);
+            self.register(spec, &mut ctx)?;
+        }
+        slot.ok_or_else(|| {
+            HostError::InvalidConfiguration("host builder missing after registration".to_owned())
+        })
+    }
+
+    /// Adapts every registered plugin into a [`CheckpointDetector`] for
+    /// [`tensa_server::host::HfCache`].
+    #[must_use]
+    pub fn to_detectors(&self) -> Vec<Arc<dyn CheckpointDetector>> {
+        self.plugins
+            .iter()
+            .map(|plugin| {
+                Arc::new(PluginCheckpointDetector {
+                    plugin: Arc::clone(plugin),
+                }) as Arc<dyn CheckpointDetector>
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug)]
+struct PluginCheckpointDetector {
+    plugin: Arc<dyn ModelFamilyPlugin>,
+}
+
+impl CheckpointDetector for PluginCheckpointDetector {
+    fn family_slug(&self) -> &'static str {
+        self.plugin.family_id()
+    }
+
+    fn detect(&self, canonical_id: &str, dir: &Path) -> Option<ModelSpec> {
+        self.plugin.detect(canonical_id, dir)
+    }
+}
+
+/// Built-in plugin backed by [`Family`] metadata and checkpoint completeness rules.
+#[derive(Debug, Clone, Copy)]
+struct BuiltinFamilyPlugin {
+    family: Family,
+    capabilities: &'static [ModelCapability],
+}
+
+impl ModelFamilyPlugin for BuiltinFamilyPlugin {
+    fn family_id(&self) -> &'static str {
+        self.family.slug()
+    }
+
+    fn capabilities(&self) -> &'static [ModelCapability] {
+        self.capabilities
+    }
+
+    fn detect(&self, canonical_id: &str, dir: &Path) -> Option<ModelSpec> {
+        self.detect_with_hint(canonical_id, canonical_id, dir)
+    }
+
+    fn detect_with_hint(
+        &self,
+        canonical_id: &str,
+        hint_name: &str,
+        dir: &Path,
+    ) -> Option<ModelSpec> {
+        let detected =
+            detect_family(hint_name, dir).or_else(|| detect_family(canonical_id, dir))?;
+        if detected != self.family || !family_complete(self.family, dir) {
+            return None;
+        }
+        family_spec(self.family, canonical_id, dir)
+    }
+}
+
+/// Built-in plugin for DeepSeek-V2 / DeepSeek-V3 / Moonlight absorbed MLA + DeepSeekMoE models.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MlaLmPlugin;
+
+impl ModelFamilyPlugin for MlaLmPlugin {
+    fn family_id(&self) -> &'static str {
+        "mla-lm"
+    }
+
+    fn capabilities(&self) -> &'static [ModelCapability] {
+        &[ModelCapability::Chat]
+    }
+
+    fn detect(&self, canonical_id: &str, dir: &Path) -> Option<ModelSpec> {
+        if !is_mla_lm_checkpoint(dir) {
+            return None;
+        }
+        let _ = canonical_id;
+        #[cfg(feature = "mla")]
+        {
+            Some(crate::MlaLm::new(canonical_id, dir).into())
+        }
+        #[cfg(not(feature = "mla"))]
+        {
+            None
+        }
+    }
+}
+
+/// Built-in plugin for `Tongyi-MAI/Z-Image-Turbo` (6B S3-DiT) image generation checkpoints.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ZImagePlugin;
+
+impl ModelFamilyPlugin for ZImagePlugin {
+    fn family_id(&self) -> &'static str {
+        "z-image"
+    }
+
+    fn capabilities(&self) -> &'static [ModelCapability] {
+        &[ModelCapability::Image]
+    }
+
+    fn detect(&self, canonical_id: &str, dir: &Path) -> Option<ModelSpec> {
+        let _ = (canonical_id, dir);
+        #[cfg(feature = "image")]
+        {
+            if !crate::image::is_z_image_dir(dir) {
+                return None;
+            }
+            Some(crate::ZImage::new(canonical_id, dir).into())
+        }
+        #[cfg(not(feature = "image"))]
+        {
+            None
+        }
+    }
+}
+
+/// Built-in plugin for specialized `Qwen3-Embedding-*` and `Qwen3-Reranker-*` checkpoints
+/// (evaluated before generic `CausalLm`).
+#[derive(Debug, Clone, Copy)]
+struct Qwen3SpecializedPlugin {
+    kind: Qwen3SpecializedKind,
+}
+
+impl ModelFamilyPlugin for Qwen3SpecializedPlugin {
+    fn family_id(&self) -> &'static str {
+        match self.kind {
+            Qwen3SpecializedKind::Embedding => "qwen3-embedding",
+            Qwen3SpecializedKind::Reranker => "qwen3-reranker",
+        }
+    }
+
+    fn capabilities(&self) -> &'static [ModelCapability] {
+        &[ModelCapability::Embed]
+    }
+
+    fn detect(&self, canonical_id: &str, dir: &Path) -> Option<ModelSpec> {
+        self.detect_with_hint(canonical_id, canonical_id, dir)
+    }
+
+    fn detect_with_hint(
+        &self,
+        canonical_id: &str,
+        hint_name: &str,
+        dir: &Path,
+    ) -> Option<ModelSpec> {
+        let matched = detect_qwen3_specialized(hint_name, dir) == Some(self.kind)
+            || detect_qwen3_specialized(canonical_id, dir) == Some(self.kind);
+        if !matched {
+            return None;
+        }
+        let _ = (canonical_id, dir);
+        match self.kind {
+            Qwen3SpecializedKind::Embedding => {
+                #[cfg(all(feature = "embed", feature = "rerank"))]
+                {
+                    Some(
+                        crate::detectors::Qwen3SpecializedAdapter::new(
+                            canonical_id,
+                            dir,
+                            self.kind,
+                        )
+                        .into(),
+                    )
+                }
+                #[cfg(not(all(feature = "embed", feature = "rerank")))]
+                {
+                    None
+                }
+            }
+            Qwen3SpecializedKind::Reranker => {
+                #[cfg(feature = "rerank")]
+                {
+                    Some(
+                        crate::detectors::Qwen3SpecializedAdapter::new(
+                            canonical_id,
+                            dir,
+                            self.kind,
+                        )
+                        .into(),
+                    )
+                }
+                #[cfg(not(feature = "rerank"))]
+                {
+                    None
+                }
+            }
+        }
+    }
+}
+
+const CAP_CHAT: &[ModelCapability] = &[ModelCapability::Chat];
+const CAP_ASR: &[ModelCapability] = &[ModelCapability::Asr];
+const CAP_TTS: &[ModelCapability] = &[ModelCapability::Tts];
+const CAP_MUSIC: &[ModelCapability] = &[ModelCapability::Music];
+const CAP_VIDEO: &[ModelCapability] = &[ModelCapability::Video];
+const CAP_IMAGE: &[ModelCapability] = &[ModelCapability::Image];
+const CAP_SVG: &[ModelCapability] = &[ModelCapability::Svg];
+const CAP_TURN: &[ModelCapability] = &[ModelCapability::TurnDetection];
+const CAP_REALTIME: &[ModelCapability] = &[ModelCapability::Chat, ModelCapability::Realtime];
+const CAP_DECIDE: &[ModelCapability] = &[ModelCapability::Decide];
+const CAP_EMBED: &[ModelCapability] = &[ModelCapability::Embed];
+
+/// Returns the priority-ordered [`PluginRegistry`] containing every built-in model family plugin.
+#[must_use]
+pub fn builtin_registry() -> PluginRegistry {
+    let mut registry = PluginRegistry::new();
+
+    for (family, capabilities) in [
+        (Family::Gemma4, CAP_CHAT),
+        (Family::Inkling2, CAP_CHAT),
+        (Family::Nemotron, CAP_CHAT),
+    ] {
+        registry.register_plugin(Arc::new(BuiltinFamilyPlugin {
+            family,
+            capabilities,
+        }));
+    }
+
+    // Absorbed MLA + DeepSeekMoE (`deepseek_v2`, `deepseek_v3`, `moonlight`, GGUF `deepseek2`).
+    registry.register_plugin(Arc::new(MlaLmPlugin));
+
+    for (family, capabilities) in [
+        (Family::Qwen4, CAP_CHAT),
+        (Family::CohereAsr, CAP_ASR),
+        (Family::VoxCpm, CAP_TTS),
+        (Family::IndexTts, CAP_TTS),
+        (Family::CosyVoice3, CAP_TTS),
+        (Family::F5Tts, CAP_TTS),
+        (Family::AceMusic, CAP_MUSIC),
+        (Family::GroovaMusic, CAP_MUSIC),
+        (Family::Ltx, CAP_VIDEO),
+        (Family::Wan, CAP_VIDEO),
+        (Family::MovieRoll, CAP_VIDEO),
+    ] {
+        registry.register_plugin(Arc::new(BuiltinFamilyPlugin {
+            family,
+            capabilities,
+        }));
+    }
+
+    // S3-DiT Z-Image-Turbo evaluated ahead of FLUX.1-schnell and generic transformer configs.
+    registry.register_plugin(Arc::new(ZImagePlugin));
+
+    for (family, capabilities) in [
+        (Family::FluxSchnell, CAP_IMAGE),
+        (Family::UnlimitedSvg, CAP_SVG),
+        (Family::FishAtd, CAP_TURN),
+        (Family::FishThinker, CAP_CHAT),
+        (Family::Llada3Live, CAP_REALTIME),
+        (Family::StrandsDecider, CAP_DECIDE),
+        (Family::EmbeddingGemma2, CAP_EMBED),
+    ] {
+        registry.register_plugin(Arc::new(BuiltinFamilyPlugin {
+            family,
+            capabilities,
+        }));
+    }
+
+    // Specialized Qwen3 Embedding / Reranker before generic CausalLm catch-all.
+    registry.register_plugin(Arc::new(Qwen3SpecializedPlugin {
+        kind: Qwen3SpecializedKind::Embedding,
+    }));
+    registry.register_plugin(Arc::new(Qwen3SpecializedPlugin {
+        kind: Qwen3SpecializedKind::Reranker,
+    }));
+    registry.register_plugin(Arc::new(BuiltinFamilyPlugin {
+        family: Family::CausalLm,
+        capabilities: CAP_CHAT,
+    }));
+
+    registry
+}

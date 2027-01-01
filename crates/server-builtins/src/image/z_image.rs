@@ -18,8 +18,8 @@ use tensa_runtime::{
     RuntimeError,
 };
 use tensa_z_image::{
-    LinearPreviewVaeDecoder, PrecomputedConditioner, Qwen3TextConditioner, ZImageConfig,
-    ZImageGenOptions, ZImagePipeline, ZImageRgb,
+    AutoencoderKlDecoder, LatentVaeDecoder, LinearPreviewVaeDecoder, PrecomputedConditioner,
+    Qwen3TextConditioner, ZImageConfig, ZImageError, ZImageGenOptions, ZImagePipeline, ZImageRgb,
 };
 
 /// Default model identifier advertised for `Tongyi-MAI/Z-Image-Turbo`.
@@ -159,10 +159,73 @@ pub fn rgb_to_png_bytes(rgb: &ZImageRgb) -> Result<Vec<u8>, String> {
     Ok(png)
 }
 
+/// Default VAE tile size in output pixels for high-resolution single-GPU low-VRAM safety.
+const DEFAULT_Z_IMAGE_VAE_TILE_PX: usize = 512;
+
+/// Default VAE tile overlap in output pixels when tiled decoding is active.
+const DEFAULT_Z_IMAGE_VAE_TILE_OVERLAP_PX: usize = 64;
+
+#[derive(Debug)]
+struct AutoencoderKlVaeBridge {
+    decoder: AutoencoderKlDecoder<tensa::DefaultBackend>,
+}
+
+impl LatentVaeDecoder<tensa::DefaultBackend> for AutoencoderKlVaeBridge {
+    fn decode_latent_to_rgb(
+        &self,
+        latent_chw: &[f32],
+        lat_h: usize,
+        lat_w: usize,
+    ) -> tensa_z_image::Result<ZImageRgb> {
+        let (width, height, pixels_rgb) = self
+            .decoder
+            .decode_latent_to_rgb8(latent_chw, lat_h, lat_w)
+            .map_err(|e| {
+                ZImageError::InvalidInput(format!("AutoencoderKL VAE decode failed: {e}"))
+            })?;
+        Ok(ZImageRgb {
+            width,
+            height,
+            pixels_rgb,
+        })
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+fn resolve_vae_dir(model_dir: &Path) -> Option<PathBuf> {
+    let vae_dir = model_dir.join("vae");
+    if !vae_dir.is_dir() {
+        return None;
+    }
+    let has_named = [
+        "diffusion_pytorch_model.safetensors",
+        "diffusion_pytorch_model.safetensors.index.json",
+        "ae.safetensors",
+        "model.safetensors",
+        "model.safetensors.index.json",
+    ]
+    .iter()
+    .any(|name| vae_dir.join(name).is_file());
+    if has_named {
+        return Some(vae_dir);
+    }
+    let has_any_st = std::fs::read_dir(&vae_dir).ok().is_some_and(|entries| {
+        entries.filter_map(Result::ok).any(|e| {
+            let p = e.path();
+            p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
+        })
+    });
+    has_any_st.then_some(vae_dir)
+}
+
 #[derive(Debug)]
 struct NativeZImageEngine {
     pipeline: Mutex<ZImagePipeline<tensa::DefaultBackend>>,
     conditioner_kind: &'static str,
+    vae_kind: &'static str,
 }
 
 impl ZImageEngine for NativeZImageEngine {
@@ -198,6 +261,7 @@ impl ZImageEngine for NativeZImageEngine {
             ("engine".to_owned(), "z-image-turbo".to_owned()),
             ("arch".to_owned(), "s3-dit-6b".to_owned()),
             ("conditioner".to_owned(), self.conditioner_kind.to_owned()),
+            ("vae".to_owned(), self.vae_kind.to_owned()),
         ])
     }
 }
@@ -366,13 +430,59 @@ impl LoadedZImage {
             &model_id,
         )?;
 
-        let pipeline = pipeline.with_vae_decoder(Arc::new(LinearPreviewVaeDecoder));
-        let weight_bytes = u64::try_from(pipeline.transformer().weights().total_memory_bytes())
-            .unwrap_or(estimated_floor_bytes);
+        let (vae_decoder, vae_bytes, vae_kind): (
+            Arc<dyn LatentVaeDecoder<tensa::DefaultBackend>>,
+            usize,
+            &'static str,
+        ) = if let Some(vae_dir) = resolve_vae_dir(&model_dir) {
+            let decoder = AutoencoderKlDecoder::load_from_dir(Arc::clone(&backend), &vae_dir)
+                .map_err(|e| {
+                    load_err(format!(
+                        "failed to load Z-Image AutoencoderKL VAE from {}: {e}",
+                        vae_dir.display()
+                    ))
+                })?
+                .with_tiling(
+                    DEFAULT_Z_IMAGE_VAE_TILE_PX,
+                    DEFAULT_Z_IMAGE_VAE_TILE_OVERLAP_PX,
+                )
+                .map_err(|e| load_err(format!("failed to configure Z-Image VAE tiling: {e}")))?;
+            let vae_mem = decoder.total_memory_bytes();
+            tracing::info!(
+                model_id = %model_id,
+                vae_dir = %vae_dir.display(),
+                vae_mib = vae_mem / (1024 * 1024),
+                "Loaded Z-Image-Turbo 16-channel AutoencoderKL VAE decoder"
+            );
+            (
+                Arc::new(AutoencoderKlVaeBridge { decoder }),
+                vae_mem,
+                "autoencoder_kl",
+            )
+        } else {
+            tracing::warn!(
+                model_id = %model_id,
+                model_dir = %model_dir.display(),
+                "Z-Image checkpoint has no `vae/` safetensors weights; falling back to \
+                 LinearPreviewVaeDecoder"
+            );
+            (Arc::new(LinearPreviewVaeDecoder), 0, "linear_preview")
+        };
+
+        let pipeline = pipeline.with_vae_decoder(vae_decoder);
+        let weight_bytes = u64::try_from(
+            pipeline
+                .transformer()
+                .weights()
+                .total_memory_bytes()
+                .saturating_add(vae_bytes),
+        )
+        .unwrap_or(estimated_floor_bytes);
         let memory_bytes = weight_bytes.max(estimated_floor_bytes);
         let engine: Arc<dyn ZImageEngine> = Arc::new(NativeZImageEngine {
             pipeline: Mutex::new(pipeline),
             conditioner_kind,
+            vae_kind,
         });
         let runtime_metadata = engine.runtime_metadata();
 

@@ -8,7 +8,8 @@ use async_trait::async_trait;
     feature = "qwen4",
     feature = "gemma4",
     feature = "inkling2",
-    feature = "nemotron"
+    feature = "nemotron",
+    feature = "mla"
 ))]
 use axum::response::IntoResponse;
 use axum::{http::HeaderMap, response::Response};
@@ -17,7 +18,8 @@ use serde_json::Value;
     feature = "qwen4",
     feature = "gemma4",
     feature = "inkling2",
-    feature = "nemotron"
+    feature = "nemotron",
+    feature = "mla"
 ))]
 use tensa_server::chat_metrics::Samples;
 pub use tensa_server::kit::CountersMetricsSource;
@@ -278,7 +280,12 @@ mod qwen4_bridge {
 #[cfg(feature = "qwen4")]
 pub use qwen4_bridge::{Qwen4ChatBackend, Qwen4HealthContributor, Qwen4RequestGuard};
 
-#[cfg(any(feature = "gemma4", feature = "inkling2", feature = "nemotron"))]
+#[cfg(any(
+    feature = "gemma4",
+    feature = "inkling2",
+    feature = "nemotron",
+    feature = "mla"
+))]
 macro_rules! impl_standard_chat_bridge {
     ($mod_name:ident, $backend:ident, $state:path, $proto:path, $family:literal, $label:literal, $doc:literal) => {
         mod $mod_name {
@@ -448,6 +455,17 @@ impl_standard_chat_bridge!(
     "nemotron",
     "Nemotron-H",
     "[`ChatBackend`] bridge for Nemotron-H (`nemotron_h`) checkpoints."
+);
+
+#[cfg(feature = "mla")]
+impl_standard_chat_bridge!(
+    mla_lm_bridge,
+    MlaLmChatBackend,
+    crate::mla_lm::MlaLmAppState,
+    crate::mla_lm::protocol,
+    "mla-lm",
+    "MLA-LM",
+    "[`ChatBackend`] bridge for DeepSeek-V2/V3/Moonlight MLA-LM checkpoints."
 );
 
 #[cfg(feature = "train")]

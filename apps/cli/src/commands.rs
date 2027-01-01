@@ -327,7 +327,24 @@ pub(crate) async fn cmd_serve(args: ServeArgs) -> Result<()> {
             .or_else(|| Some(tensa_server::registry::EndpointRegistryGuard::default_uds_path()))
     };
     let models = plugins::resolve_serve_models(&args).await?;
-    let preload = plugins::resolve_serve_preload(&args);
+    let preload = match plugins::resolve_serve_preload(&args) {
+        tensa_server::host::Preload::Models(ids) => {
+            let filtered: Vec<String> = ids
+                .into_iter()
+                .filter(|id| {
+                    !models.iter().any(|spec| {
+                        spec.id() == Some(id.as_str()) && spec.family() == Some("causal-lm")
+                    })
+                })
+                .collect();
+            if filtered.is_empty() {
+                tensa_server::host::Preload::None
+            } else {
+                tensa_server::host::Preload::Models(filtered)
+            }
+        }
+        other => other,
+    };
     let studio = studio_router(args.studio_dir).await;
     let host = TensaHost::builder()
         .version(VERSION)

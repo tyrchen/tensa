@@ -3,7 +3,7 @@ name = "tensa-model-kit"
 description = "Backend-generic model-building toolkit (sampler, weight loader, unified KV cache, transformer decode session, and hub helpers) for Tensa"
 categories = ["science", "algorithms"]
 keywords = ["tensa", "llm", "inference", "kv-cache", "sampler"]
-version = "0.20.0"
+version = "0.20.1"
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -24,7 +24,7 @@ serde_json.workspace = true
 tensa-core.workspace = true
 tensa-cuda = { workspace = true, optional = true }
 tensa-hub.workspace = true
-tensa-ops = { workspace = true, default-features = false, features = ["infer-bf16", "infer-f16"] }
+tensa-ops = { workspace = true, default-features = false, features = ["infer-bf16", "infer-f16", "train-vision"] }
 thiserror.workspace = true
 tracing.workspace = true
 

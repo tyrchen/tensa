@@ -33,6 +33,7 @@ pub use dit::{
 pub use error::{Result, ZImageError};
 pub use ops::ZImageOps;
 pub use pipeline::{ZImageOutput, ZImagePipeline, sample_gaussian_latent};
+pub use tensa_model_kit::diffusion::{AutoencoderKlConfig, AutoencoderKlDecoder, VaeTileConfig};
 pub use vae::{
     LatentVaeDecoder, LinearPreviewVaeDecoder, Z_IMAGE_VAE_SCALING_FACTOR,
     Z_IMAGE_VAE_SHIFT_FACTOR, ZImageRgb, unscale_latent_inplace,

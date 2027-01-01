@@ -76,7 +76,11 @@ impl<B: Backend> EncoderGpuOps<B> {
                     true,
                 )?;
             }
-            SharedLinearWeight::Quant(_) | SharedLinearWeight::Marlin(_) => {
+            SharedLinearWeight::Quant(_)
+            | SharedLinearWeight::Marlin(_)
+            | SharedLinearWeight::BlockFp8 { .. }
+            | SharedLinearWeight::NvFp4 { .. }
+            | SharedLinearWeight::Gguf { .. } => {
                 proj.weight.linear_bf16_with(
                     batch,
                     &self.quant,

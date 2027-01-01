@@ -168,6 +168,35 @@ impl FluxSchnell {
     }
 }
 
+#[cfg(feature = "image")]
+checkpoint! {
+    /// `Tongyi-MAI/Z-Image-Turbo` (6B S3-DiT) image generation (`clade:RFC-176`, `clade:DES-604`).
+    ZImage {} family "z-image"
+}
+#[cfg(feature = "image")]
+impl ZImage {
+    fn check(&self) -> Result<(), HostError> {
+        self.source.validate(&[])?;
+        if !crate::image::is_z_image_dir(&self.source.dir) {
+            return Err(self
+                .source
+                .invalid("missing Z-Image model_index.json or S3-DiT config.json"));
+        }
+        Ok(())
+    }
+    fn install(
+        &self,
+        ctx: &mut HostRegistrationContext<'_>,
+    ) -> Result<AdapterRegistration, HostError> {
+        let loader = crate::image::ZImageLoader::new(ctx.backend.device(), self.source.dir.clone());
+        let mut reg =
+            self.source
+                .register(ctx, "z-image", ModelCapability::Image, 12 << 30, loader)?;
+        reg.v1_router = managed::mount_once(ctx, "image", crate::image::build_image_v1_router);
+        Ok(reg)
+    }
+}
+
 #[cfg(feature = "svg")]
 /// Unlimited-SVG projection precision.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

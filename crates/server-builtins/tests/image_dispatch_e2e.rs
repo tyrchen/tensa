@@ -774,4 +774,311 @@ mod native_z_image_metal {
             assert_eq!(decoded.dimensions(), (64, 64));
         }
     }
+
+    fn add_f32_entry(
+        map: &mut BTreeMap<String, TensorEntry>,
+        seed: &mut u64,
+        name: String,
+        shape: Vec<usize>,
+        scale: f32,
+        bias_one: bool,
+    ) {
+        let n: usize = shape.iter().product();
+        let mut bytes = Vec::with_capacity(n * 4);
+        for _ in 0..n {
+            *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let u = ((*seed >> 40) as f32) / ((1u32 << 24) as f32);
+            let v = (u * 2.0 - 1.0) * scale + if bias_one { 1.0 } else { 0.0 };
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        map.insert(
+            name,
+            TensorEntry {
+                dtype: Dtype::F32,
+                shape,
+                bytes,
+            },
+        );
+    }
+
+    fn add_vae_resnet(
+        map: &mut BTreeMap<String, TensorEntry>,
+        seed: &mut u64,
+        p: &str,
+        ic: usize,
+        oc: usize,
+    ) {
+        add_f32_entry(map, seed, format!("{p}.norm1.weight"), vec![ic], 0.05, true);
+        add_f32_entry(map, seed, format!("{p}.norm1.bias"), vec![ic], 0.02, false);
+        add_f32_entry(
+            map,
+            seed,
+            format!("{p}.conv1.weight"),
+            vec![oc, ic, 3, 3],
+            0.08,
+            false,
+        );
+        add_f32_entry(map, seed, format!("{p}.conv1.bias"), vec![oc], 0.02, false);
+        add_f32_entry(map, seed, format!("{p}.norm2.weight"), vec![oc], 0.05, true);
+        add_f32_entry(map, seed, format!("{p}.norm2.bias"), vec![oc], 0.02, false);
+        add_f32_entry(
+            map,
+            seed,
+            format!("{p}.conv2.weight"),
+            vec![oc, oc, 3, 3],
+            0.08,
+            false,
+        );
+        add_f32_entry(map, seed, format!("{p}.conv2.bias"), vec![oc], 0.02, false);
+        if ic != oc {
+            add_f32_entry(
+                map,
+                seed,
+                format!("{p}.conv_shortcut.weight"),
+                vec![oc, ic, 1, 1],
+                0.1,
+                false,
+            );
+            add_f32_entry(
+                map,
+                seed,
+                format!("{p}.conv_shortcut.bias"),
+                vec![oc],
+                0.02,
+                false,
+            );
+        }
+    }
+
+    fn write_tiny_autoencoder_kl_vae(vae_dir: &Path) {
+        let cfg_json = r#"{
+            "_class_name": "AutoencoderKL",
+            "block_out_channels": [8, 8, 16, 16],
+            "latent_channels": 16,
+            "layers_per_block": 2,
+            "norm_num_groups": 4,
+            "out_channels": 3,
+            "scaling_factor": 0.3611,
+            "shift_factor": 0.1159,
+            "mid_block_add_attention": true,
+            "use_post_quant_conv": false
+        }"#;
+        std::fs::create_dir_all(vae_dir).unwrap();
+        std::fs::write(vae_dir.join("config.json"), cfg_json).unwrap();
+
+        let mut seed = 0xD1FF_0042_u64;
+        let mut map: BTreeMap<String, TensorEntry> = BTreeMap::new();
+        add_f32_entry(
+            &mut map,
+            &mut seed,
+            "decoder.conv_in.weight".into(),
+            vec![16, 16, 3, 3],
+            0.1,
+            false,
+        );
+        add_f32_entry(
+            &mut map,
+            &mut seed,
+            "decoder.conv_in.bias".into(),
+            vec![16],
+            0.02,
+            false,
+        );
+        add_vae_resnet(&mut map, &mut seed, "decoder.mid_block.resnets.0", 16, 16);
+        let ap = "decoder.mid_block.attentions.0";
+        add_f32_entry(
+            &mut map,
+            &mut seed,
+            format!("{ap}.group_norm.weight"),
+            vec![16],
+            0.05,
+            true,
+        );
+        add_f32_entry(
+            &mut map,
+            &mut seed,
+            format!("{ap}.group_norm.bias"),
+            vec![16],
+            0.02,
+            false,
+        );
+        for proj in ["to_q", "to_k", "to_v", "to_out.0"] {
+            add_f32_entry(
+                &mut map,
+                &mut seed,
+                format!("{ap}.{proj}.weight"),
+                vec![16, 16],
+                0.08,
+                false,
+            );
+            add_f32_entry(
+                &mut map,
+                &mut seed,
+                format!("{ap}.{proj}.bias"),
+                vec![16],
+                0.02,
+                false,
+            );
+        }
+        add_vae_resnet(&mut map, &mut seed, "decoder.mid_block.resnets.1", 16, 16);
+
+        let blocks = [16usize, 16, 8, 8];
+        let mut prev = 16usize;
+        for (i, &oc) in blocks.iter().enumerate() {
+            for r in 0..=2 {
+                add_vae_resnet(
+                    &mut map,
+                    &mut seed,
+                    &format!("decoder.up_blocks.{i}.resnets.{r}"),
+                    prev,
+                    oc,
+                );
+                prev = oc;
+            }
+            if i + 1 < blocks.len() {
+                let up = format!("decoder.up_blocks.{i}.upsamplers.0.conv");
+                add_f32_entry(
+                    &mut map,
+                    &mut seed,
+                    format!("{up}.weight"),
+                    vec![oc, oc, 3, 3],
+                    0.08,
+                    false,
+                );
+                add_f32_entry(
+                    &mut map,
+                    &mut seed,
+                    format!("{up}.bias"),
+                    vec![oc],
+                    0.02,
+                    false,
+                );
+            }
+        }
+        add_f32_entry(
+            &mut map,
+            &mut seed,
+            "decoder.conv_norm_out.weight".into(),
+            vec![8],
+            0.05,
+            true,
+        );
+        add_f32_entry(
+            &mut map,
+            &mut seed,
+            "decoder.conv_norm_out.bias".into(),
+            vec![8],
+            0.02,
+            false,
+        );
+        add_f32_entry(
+            &mut map,
+            &mut seed,
+            "decoder.conv_out.weight".into(),
+            vec![3, 8, 3, 3],
+            0.25,
+            false,
+        );
+        add_f32_entry(
+            &mut map,
+            &mut seed,
+            "decoder.conv_out.bias".into(),
+            vec![3],
+            0.05,
+            false,
+        );
+
+        let views: Vec<(String, TensorView<'_>)> = map
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    TensorView::new(v.dtype, v.shape.clone(), &v.bytes).unwrap(),
+                )
+            })
+            .collect();
+        let bytes = serialize(views, None).unwrap();
+        std::fs::write(vae_dir.join("diffusion_pytorch_model.safetensors"), bytes).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_z_image_loader_selects_autoencoder_kl_and_produces_non_degenerate_png() {
+        let Ok(Some(backend_wrapper)) = common::open_backend_or_skip() else {
+            return;
+        };
+        let backend = backend_wrapper.device();
+
+        let ckpt_dir = tempfile::tempdir().expect("ckpt dir");
+        write_tiny_z_image_checkpoint(ckpt_dir.path());
+        write_tiny_autoencoder_kl_vae(&ckpt_dir.path().join("vae"));
+
+        // Direct loader inspection confirms `AutoencoderKlDecoder` was selected.
+        let loaded = LoadedZImage::load_on(
+            Arc::clone(&backend),
+            "z-image-vae-direct".to_owned(),
+            ckpt_dir.path().to_path_buf(),
+            1024 * 1024,
+        )
+        .expect("load Z-Image with real AutoencoderKL");
+        let meta = loaded.runtime_metadata();
+        assert_eq!(
+            meta.get("vae").map(String::as_str),
+            Some("autoencoder_kl"),
+            "expected AutoencoderKL VAE to be active, got {meta:?}"
+        );
+        drop(loaded);
+
+        // Full HTTP E2E via ZImageLoader + ModelManager + POST /v1/images/generations.
+        let runtime_dir = tempfile::tempdir().expect("runtime dir");
+        let models = ModelManager::new(Arc::new(TestDriver), RuntimeConfig::default());
+        models.register_model(
+            ModelDescriptor {
+                id: "z-image-with-vae".to_owned(),
+                family: "z-image-turbo".to_owned(),
+                capabilities: vec![ModelCapability::Image],
+                estimated_bytes: 1024 * 1024,
+                source_path: Some(ckpt_dir.path().to_path_buf()),
+                default_keep_alive_s: Some(60),
+            },
+            Arc::new(ZImageLoader::new(backend, ckpt_dir.path().to_path_buf())),
+        );
+        let state = TensaServerState::new(
+            models,
+            JobManager::new(),
+            ArtifactStore::open(runtime_dir.path()).expect("artifacts"),
+            "0.20.3-test",
+        );
+        let router = build_platform_router(state);
+
+        let (status, body) = send_json(
+            &router,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "model": "z-image-with-vae",
+                "prompt": "alpine lake reflection at golden hour",
+                "size": "64x64",
+                "steps": 2,
+                "seed": 42
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body={body}");
+        assert_eq!(body["engine"], "z-image-turbo");
+        let b64 = body["data"][0]["b64_json"].as_str().expect("b64_json");
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("decode b64");
+        let img = image::load_from_memory(&png).expect("valid png").to_rgb8();
+        assert_eq!(img.dimensions(), (64, 64));
+
+        // Verify non-degenerate RGB output (multiple distinct pixel values, not all zero/flat).
+        let raw = img.as_raw();
+        let min_px = raw.iter().copied().min().unwrap_or(0);
+        let max_px = raw.iter().copied().max().unwrap_or(0);
+        assert!(
+            max_px > min_px,
+            "AutoencoderKL PNG must be non-degenerate (min={min_px}, max={max_px})"
+        );
+    }
 }

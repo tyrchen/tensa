@@ -2,15 +2,20 @@
 //! Resolved checkpoints use the server's shared built-in adapters.
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::{collections::HashSet, path::PathBuf};
 
-use anyhow::{Context, Result};
-use tensa_server::host::{ModelSpec, Preload};
+#[cfg(feature = "train")]
+use anyhow::Context;
+use anyhow::Result;
+use tensa_server::host::{CapabilityGroup, ModelSpec, Preload};
 use tensa_server_builtins::{self as host, serve};
 
-use crate::ServeArgs;
 #[cfg(feature = "qwen4")]
 use crate::hub::{HubOptions, resolve_or_download_model};
+use crate::{
+    ServeArgs,
+    serve_args::{derive_model_ids, parse_model_arg, resolve_generic_model},
+};
 
 /// Resolves the [`Preload`] policy for `tensa serve` so `--preload` loads only explicitly
 /// requested `ModelManager`-managed models (and never tries to preload eager `--lm-model`
@@ -23,6 +28,12 @@ pub fn resolve_serve_preload(args: &ServeArgs) -> Preload {
     let media = &args.media;
     let extra = &args.extra;
     let mut managed_ids = Vec::new();
+    for raw in &args.models {
+        if let Ok(parsed) = parse_model_arg(raw) {
+            let (canonical_id, _) = derive_model_ids(&parsed);
+            managed_ids.push(canonical_id);
+        }
+    }
     #[cfg(feature = "qwen4")]
     if llm.qwen4_model_dir.is_some() {
         managed_ids.push(llm.qwen4_model_id.clone());
@@ -119,6 +130,36 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
         .collect::<Result<Vec<_>>>()?;
 
     let mut models = Vec::new();
+    let mut explicit_ids: HashSet<String> = HashSet::new();
+    let mut explicit_groups: HashSet<CapabilityGroup> = HashSet::new();
+    if !args.models.is_empty() {
+        let registry = host::builtin_registry();
+        for raw in &args.models {
+            let spec = resolve_generic_model(raw, &registry)?;
+            if let Some(id) = spec.id() {
+                explicit_ids.insert(id.to_owned());
+            }
+            if let Some(group) = spec.capability_group() {
+                explicit_groups.insert(group);
+            }
+            models.push(spec);
+        }
+    }
+    let push_spec = |models: &mut Vec<ModelSpec>, spec: ModelSpec| {
+        if spec.is_auto_discovered() {
+            if let Some(id) = spec.id()
+                && explicit_ids.contains(id)
+            {
+                return;
+            }
+            if let Some(group) = spec.capability_group()
+                && explicit_groups.contains(&group)
+            {
+                return;
+            }
+        }
+        models.push(spec);
+    };
     #[cfg(feature = "qwen4")]
     let qwen_explicit = llm.qwen4_model_dir.is_some();
     #[cfg(feature = "qwen4")]
@@ -174,7 +215,7 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
         if qwen_explicit {
             models.push(model_spec);
         } else if let Some(valid) = validate_autodiscovered_candidate(model_spec)? {
-            models.push(valid);
+            push_spec(&mut models, valid);
         }
     }
     #[cfg(feature = "gemma4")]
@@ -190,7 +231,7 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
                 .into())
         },
     )? {
-        models.push(spec);
+        push_spec(&mut models, spec);
     }
     #[cfg(feature = "inkling2")]
     if let Some(spec) = resolve_explicit_or_discovered(
@@ -208,7 +249,7 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
                 .into())
         },
     )? {
-        models.push(spec);
+        push_spec(&mut models, spec);
     }
     #[cfg(feature = "nemotron")]
     if let Some(spec) = resolve_explicit_or_discovered(
@@ -224,7 +265,7 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
                 .into())
         },
     )? {
-        models.push(spec);
+        push_spec(&mut models, spec);
     }
     #[cfg(feature = "asr")]
     if let Some(spec) = resolve_explicit_or_discovered(
@@ -387,31 +428,43 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
         );
     }
     #[cfg(feature = "decide")]
-    models.push(
-        serve::DaemonPlugin::Decide(
-            extra.decider_model_dir.clone(),
-            extra.decider_model_id.clone(),
-            adapters,
-        )
-        .into(),
-    );
+    if !explicit_groups
+        .iter()
+        .any(|g| g.as_str() == CapabilityGroup::DECIDE)
+    {
+        models.push(
+            serve::DaemonPlugin::Decide(
+                extra.decider_model_dir.clone(),
+                extra.decider_model_id.clone(),
+                adapters,
+            )
+            .into(),
+        );
+    }
     #[cfg(feature = "embed")]
-    models.push(
-        serve::DaemonPlugin::Embed(
-            extra.embed_model_dir.clone(),
-            extra.embed_model_id.clone(),
-            !extra.embed_no_vision,
-        )
-        .into(),
-    );
+    if !explicit_groups
+        .iter()
+        .any(|g| g.as_str() == CapabilityGroup::EMBED)
+    {
+        models.push(
+            serve::DaemonPlugin::Embed(
+                extra.embed_model_dir.clone(),
+                extra.embed_model_id.clone(),
+                !extra.embed_no_vision,
+            )
+            .into(),
+        );
+    }
     #[cfg(feature = "rerank")]
-    models.push(
-        serve::DaemonPlugin::Rerank(
-            extra.rerank_model_dir.clone(),
-            extra.rerank_model_id.clone(),
-        )
-        .into(),
-    );
+    if !explicit_groups.iter().any(|g| g.as_str() == "rerank") {
+        models.push(
+            serve::DaemonPlugin::Rerank(
+                extra.rerank_model_dir.clone(),
+                extra.rerank_model_id.clone(),
+            )
+            .into(),
+        );
+    }
     #[cfg(feature = "train")]
     models.push(host::Training::new().into());
     Ok(models)
@@ -943,6 +996,30 @@ mod tests {
         match super::resolve_serve_preload(&mixed) {
             Preload::Models(ids) => assert_eq!(ids, vec!["gemma4-e2b".to_owned()]),
             other => panic!("expected Preload::Models([gemma4-e2b]), got {other:?}"),
+        }
+
+        // Repeatable `--model path` and `--model path=alias` integrate with `--preload`.
+        let generic = parse_serve(&[
+            "tensa",
+            "serve",
+            "--preload",
+            "--model",
+            "/tmp/deepseek-v2-lite",
+            "--model",
+            "deepseek-ai/DeepSeek-V2-Lite-Chat=ds-lite",
+            "--model",
+            "Tongyi-MAI/Z-Image-Turbo",
+        ]);
+        match super::resolve_serve_preload(&generic) {
+            Preload::Models(ids) => assert_eq!(
+                ids,
+                vec![
+                    "deepseek-v2-lite".to_owned(),
+                    "ds-lite".to_owned(),
+                    "Tongyi-MAI--Z-Image-Turbo".to_owned(),
+                ]
+            ),
+            other => panic!("expected Preload::Models for --model flags, got {other:?}"),
         }
     }
 }

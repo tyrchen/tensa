@@ -167,7 +167,9 @@ pub use kv_rot::{
     KvHadamardParams, KvRotDequant4bParams, KvRotQuant4bParams, SharedKvRotOps, fwht_f32_inplace,
     is_valid_kv_rot_head_dim, kv_rot_4b_group_size,
 };
-pub use linear_weight::{LoadTimeQuantBits, SharedLinearWeight};
+pub use linear_weight::{
+    LoadTimeQuantBits, NvfpWeight, RuntimeLoraOverlay, SharedLinearWeight, UnifiedLinearOps,
+};
 pub use lowbit::{
     BlockHadamardParams, LowBitMode, Q2EoraMatParams, Q2EoraMoeParams, Q2EoraQuantizedMatrix,
     SharedLowBitOps, block_hadamard_ortho_rot_f32_inplace, is_valid_hadamard_block_size,

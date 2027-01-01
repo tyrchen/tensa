@@ -354,7 +354,11 @@ fn linear_cpu<B: Backend>(
     let (out_dim, in_dim) = proj.weight.dims();
     let w = match &proj.weight {
         SharedLinearWeight::Bf16 { buf, .. } => read_bf16_buf(dev, buf, out_dim * in_dim)?,
-        SharedLinearWeight::Quant(_) | SharedLinearWeight::Marlin(_) => {
+        SharedLinearWeight::Quant(_)
+        | SharedLinearWeight::Marlin(_)
+        | SharedLinearWeight::BlockFp8 { .. }
+        | SharedLinearWeight::NvFp4 { .. }
+        | SharedLinearWeight::Gguf { .. } => {
             return Err(ModelKitError::InvalidInput(
                 "CPU reference encoder expects BF16 weights (LoadTimeQuantBits::None)".to_owned(),
             ));

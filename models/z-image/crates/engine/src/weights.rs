@@ -147,6 +147,32 @@ impl<B: Backend> ZImageLinear<B> {
                 })?;
                 qops.linear_marlin_affine(enc, x_bf16, mw.as_view(), B::reborrow(out_bf16), m_u)?;
             }
+            Self::Dense(SharedLinearWeight::BlockFp8 { weight }) => {
+                ops.gguf.linear_block_fp8_bf16(
+                    enc,
+                    x_bf16,
+                    weight.as_view(),
+                    B::reborrow(out_bf16),
+                    m,
+                )?;
+            }
+            Self::Dense(SharedLinearWeight::Gguf { weight }) => {
+                ops.gguf.linear_gguf_bf16(
+                    enc,
+                    x_bf16,
+                    weight.as_view(),
+                    B::reborrow(out_bf16),
+                    m,
+                )?;
+            }
+            Self::Dense(SharedLinearWeight::NvFp4 { .. }) => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "ZImageLinear::encode_matmul",
+                    reason: "NVFP4 weights are not supported by ZImageLinear::encode_matmul"
+                        .to_owned(),
+                }
+                .into());
+            }
             Self::BlockFp8(w) => {
                 ops.gguf.linear_block_fp8_bf16(
                     enc,

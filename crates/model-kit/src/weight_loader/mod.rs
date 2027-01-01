@@ -6,6 +6,7 @@
 mod loader_ref;
 mod repo_io;
 mod source;
+mod unified;
 
 use std::{
     fmt,

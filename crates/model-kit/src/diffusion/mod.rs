@@ -13,6 +13,7 @@
 
 pub mod dit;
 pub mod scheduler;
+pub mod vae;
 
 pub use dit::{
     ConditioningEmbeddings, DiTConfig, InProcessConditioner, build_2d_patch_positions,
@@ -21,4 +22,8 @@ pub use dit::{
 pub use scheduler::{
     DiffusionGuidanceConfig, FlowMatchConfig, FlowMatchEulerScheduler, add_noise, apply_cfg,
     apply_exp_time_shift, apply_time_shift, compute_flux_time_shift,
+};
+pub use vae::{
+    AutoencoderKlConfig, AutoencoderKlDecoder, DEFAULT_VAE_SCALING_FACTOR,
+    DEFAULT_VAE_SHIFT_FACTOR, VaeTileConfig,
 };
