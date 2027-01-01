@@ -154,7 +154,7 @@ impl<B: Backend> std::fmt::Debug for SharedGrpoTrainer<B> {
     }
 }
 
-impl<B: PagedInferBackend> SharedGrpoTrainer<B> {
+impl<B: PagedInferBackend + tensa_ops::TrainBackend> SharedGrpoTrainer<B> {
     /// Creates a new [`SharedGrpoTrainer`] attaching both [`CausalLoraTrainer`] and
     /// [`crate::ContinuousBatchEngine`] to the **same** `Arc<CausalLmModel<B>>`.
     ///
@@ -798,7 +798,7 @@ impl<B: Backend> std::fmt::Debug for SharedOnPolicyDistillTrainer<B> {
     }
 }
 
-impl<B: PagedInferBackend> SharedOnPolicyDistillTrainer<B> {
+impl<B: PagedInferBackend + tensa_ops::TrainBackend> SharedOnPolicyDistillTrainer<B> {
     /// Creates a new [`SharedOnPolicyDistillTrainer`] sharing `model` between student training and
     /// student on-policy rollout generation.
     ///

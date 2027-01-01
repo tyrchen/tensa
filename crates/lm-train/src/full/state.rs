@@ -15,6 +15,7 @@ use crate::{
     config::CausalLmConfig,
     decoder::DecoderLayerBuffers,
     error::{LmTrainError, Result},
+    fp8_delayed::{Fp8DelayedState, Fp8ProjScaleSnapshot, Fp8TrainConfig, Fp8TrainStats},
     lora::AdamState,
 };
 
@@ -57,6 +58,10 @@ pub struct CausalFullConfig {
     pub checkpointing: CheckpointingMode,
     /// Microscaling compute precision mode (`bf16`, `mxfp8`, or `nvfp4`, `clade:DES-561` §1).
     pub precision_mode: BlockPrecisionMode,
+    /// Native Delayed-Scaling FP8 Tensor Core training configuration (default disabled; keeps
+    /// `embed_tokens` and `lm_head` in BF16/FP32).
+    #[serde(default)]
+    pub fp8: Fp8TrainConfig,
     /// Enable deterministic stochastic rounding for `nvfp4` block-16 STE projections.
     pub stochastic_rounding: bool,
     /// Target constant for optional self-normalized partition-function regularizer
@@ -91,6 +96,7 @@ impl Default for CausalFullConfig {
             remat_budget_bytes: None,
             checkpointing: CheckpointingMode::Auto,
             precision_mode: BlockPrecisionMode::Bf16,
+            fp8: Fp8TrainConfig::default(),
             stochastic_rounding: false,
             log_z_target: 0.0,
             log_z_weight: 0.0,
@@ -145,6 +151,19 @@ impl CausalFullConfig {
         if self.cce_chunk_s == 0 || self.cce_chunk_v == 0 {
             return Err(LmTrainError::Config(
                 "cce_chunk_s and cce_chunk_v must be >= 1".to_owned(),
+            ));
+        }
+        self.fp8.validate()?;
+        if self.fp8.enabled && self.qat.is_some() {
+            return Err(LmTrainError::Config(
+                "fp8 delayed scaling and qat cannot both be enabled simultaneously".to_owned(),
+            ));
+        }
+        if self.fp8.enabled && self.precision_mode != BlockPrecisionMode::Bf16 {
+            return Err(LmTrainError::Config(
+                "fp8 delayed scaling and block precision_mode (mxfp8/nvfp4) cannot both be \
+                 enabled simultaneously"
+                    .to_owned(),
             ));
         }
         if self.precision_mode != BlockPrecisionMode::Bf16 && self.qat.is_some() {
@@ -512,5 +531,50 @@ impl<B: Backend> FullTrainScratch<B> {
             post_ffn_tmp: &self.d_x_norm,
             dequant_w_scratch: None,
         }
+    }
+}
+
+impl<B: Backend> super::CausalFullTrainer<B> {
+    /// Runtime telemetry for Delayed-Scaling FP8 training (zero device sync).
+    #[must_use]
+    pub fn fp8_stats(&self) -> Fp8TrainStats {
+        self.fp8_state
+            .as_ref()
+            .map_or_else(Fp8TrainStats::default, Fp8DelayedState::stats)
+    }
+
+    /// Synchronizes host FP8 circuit-breaker flags with device state and returns per-projection
+    /// delayed-scaling snapshots (audit/logging path; never called on hot steps).
+    ///
+    /// # Errors
+    ///
+    /// Propagates device readback errors.
+    pub fn sync_fp8_circuit_breakers(&self) -> Result<Vec<Fp8ProjScaleSnapshot>> {
+        self.fp8_state.as_ref().map_or_else(
+            || Ok(Vec::new()),
+            |st| st.sync_circuit_breakers(self.model.dev.as_ref()),
+        )
+    }
+
+    /// Forces all FP8 projections onto the native BF16 circuit-breaker fallback path and
+    /// invalidates any captured whole-step CUDA Graphs.
+    pub fn force_fp8_bf16_fallback(&mut self) {
+        if let Some(ref st) = self.fp8_state {
+            st.force_bf16_fallback();
+            self.invalidate_step_graphs();
+        }
+    }
+
+    /// Resets all FP8 delayed-scaling histories/scales and clears BF16 circuit breakers.
+    ///
+    /// # Errors
+    ///
+    /// Propagates device write errors.
+    pub fn reset_fp8_circuit_breakers(&mut self) -> Result<()> {
+        if let Some(ref mut st) = self.fp8_state {
+            st.reset_circuit_breakers(self.model.dev.as_ref())?;
+            self.invalidate_step_graphs();
+        }
+        Ok(())
     }
 }

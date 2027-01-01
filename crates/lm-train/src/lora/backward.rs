@@ -7,11 +7,105 @@ use tensa_ops::SdpaVarlenParams;
 use super::{CausalLoraTrainer, LoraParam};
 use crate::{
     checkpointing::LayerSavedActivations,
-    decoder::{LayerAttnMode, encode_decoder_layer_forward, encode_decoder_mlp_forward},
+    decoder::{
+        LayerAttnMode, encode_decoder_layer_forward_with_fp8, encode_decoder_mlp_forward_with_fp8,
+    },
     error::Result,
+    fp8_delayed::{Fp8DelayedState, Fp8ProjKind, Fp8ProjScaleSnapshot, Fp8TrainStats},
+    model::LinearWeight,
 };
 
 impl<B: Backend> CausalLoraTrainer<B> {
+    /// Runtime telemetry for Delayed-Scaling FP8 training on frozen base projections (zero sync).
+    #[must_use]
+    pub fn fp8_stats(&self) -> Fp8TrainStats {
+        self.fp8_state
+            .as_ref()
+            .map_or_else(Fp8TrainStats::default, Fp8DelayedState::stats)
+    }
+
+    /// Synchronizes host FP8 circuit-breaker flags with device state and returns per-projection
+    /// delayed-scaling snapshots.
+    ///
+    /// # Errors
+    ///
+    /// Propagates device readback errors.
+    pub fn sync_fp8_circuit_breakers(&self) -> Result<Vec<Fp8ProjScaleSnapshot>> {
+        self.fp8_state.as_ref().map_or_else(
+            || Ok(Vec::new()),
+            |st| st.sync_circuit_breakers(self.model.dev.as_ref()),
+        )
+    }
+
+    /// Forces all FP8 projections onto the native BF16 circuit-breaker fallback path.
+    pub fn force_fp8_bf16_fallback(&mut self) {
+        if let Some(ref st) = self.fp8_state {
+            st.force_bf16_fallback();
+            self.invalidate_step_graphs();
+        }
+    }
+
+    /// Resets all FP8 delayed-scaling slots and clears BF16 circuit breakers.
+    ///
+    /// # Errors
+    ///
+    /// Propagates device write errors.
+    pub fn reset_fp8_circuit_breakers(&mut self) -> Result<()> {
+        if let Some(ref mut st) = self.fp8_state {
+            st.reset_circuit_breakers(self.model.dev.as_ref())?;
+            self.invalidate_step_graphs();
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_base_backward_dx(
+        &self,
+        batch: &mut B::Batch,
+        layer: usize,
+        kind: Fp8ProjKind,
+        weight: &LinearWeight<B>,
+        dy: B::View<'_>,
+        dx: B::View<'_>,
+        dq_scratch: Option<B::View<'_>>,
+        s: usize,
+        out_dim: usize,
+        in_dim: usize,
+        dx_beta: f32,
+    ) -> Result<()> {
+        if let Some(ref fp8) = self.fp8_state {
+            return fp8.encode_backward_proj(
+                &self.model.ops,
+                batch,
+                layer,
+                kind,
+                weight,
+                dy,
+                None,
+                None,
+                dx,
+                dq_scratch,
+                s,
+                out_dim,
+                in_dim,
+                dx_beta,
+            );
+        }
+        weight.backward_dx_with_scratch(
+            &self.model.ops,
+            batch,
+            dy,
+            dx,
+            dq_scratch,
+            s,
+            out_dim,
+            in_dim,
+            dx_beta,
+        )?;
+        batch.barrier()?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_full_forward(
         &self,
@@ -109,12 +203,17 @@ impl<B: Backend> CausalLoraTrainer<B> {
         let lora_add = apply_lora.then(|| {
             self.layers[l].as_layer_lora_add(self.config.scale(), &ts.lora_u, &ts.lora_delta)
         });
-        encode_decoder_layer_forward(
+        let fp8_ctx = self
+            .fp8_state
+            .as_ref()
+            .map(|fp8| fp8.layer_forward_ctx(l, use_layer_cache && h_out.is_some()));
+        encode_decoder_layer_forward_with_fp8(
             &self.model,
             &self.model.layers[l],
             &self.rope,
             &bufs,
             lora_add.as_ref(),
+            fp8_ctx.as_ref(),
             LayerAttnMode::PackedVarlen {
                 cu_seqlens,
                 num_seqs: 0,
@@ -171,11 +270,16 @@ impl<B: Backend> CausalLoraTrainer<B> {
             }
             LayerSavedActivations::AttnOnly(_) => {
                 let lora_add = self.layers[l].as_layer_lora_add(scale, &ts.lora_u, &ts.lora_delta);
-                encode_decoder_mlp_forward(
+                let fp8_recompute = self
+                    .fp8_state
+                    .as_ref()
+                    .map(|fp8| fp8.layer_forward_ctx(l, false));
+                encode_decoder_mlp_forward_with_fp8(
                     &self.model,
                     layer,
                     &bufs,
                     Some(&lora_add),
+                    fp8_recompute.as_ref(),
                     batch,
                     None,
                     s,
@@ -204,9 +308,11 @@ impl<B: Backend> CausalLoraTrainer<B> {
         } else {
             ts.dh.view()
         };
-        layer.down_proj.backward_dx_with_scratch(
-            ops,
+        self.encode_base_backward_dx(
             batch,
+            l,
+            Fp8ProjKind::Down,
+            &layer.down_proj,
             B::reborrow(dy_down),
             ts.d_mlp_act.view(),
             dq_scratch.map(B::reborrow),
@@ -215,7 +321,6 @@ impl<B: Backend> CausalLoraTrainer<B> {
             inter,
             0.0,
         )?;
-        batch.barrier()?;
         if let Some(ref lp) = lora.down {
             self.encode_lora_bwd(
                 batch,
@@ -251,9 +356,11 @@ impl<B: Backend> CausalLoraTrainer<B> {
         }
         batch.barrier()?;
 
-        layer.gate_proj.backward_dx_with_scratch(
-            ops,
+        self.encode_base_backward_dx(
             batch,
+            l,
+            Fp8ProjKind::Gate,
+            &layer.gate_proj,
             ts.d_gate.view(),
             ts.d_mlp_norm.view(),
             dq_scratch.map(B::reborrow),
@@ -262,10 +369,11 @@ impl<B: Backend> CausalLoraTrainer<B> {
             d,
             0.0,
         )?;
-        batch.barrier()?;
-        layer.up_proj.backward_dx_with_scratch(
-            ops,
+        self.encode_base_backward_dx(
             batch,
+            l,
+            Fp8ProjKind::Up,
+            &layer.up_proj,
             ts.d_up.view(),
             ts.d_mlp_norm.view(),
             dq_scratch.map(B::reborrow),
@@ -274,7 +382,6 @@ impl<B: Backend> CausalLoraTrainer<B> {
             d,
             1.0,
         )?;
-        batch.barrier()?;
         if let Some(ref lp) = lora.gate {
             self.encode_lora_bwd(
                 batch,
@@ -334,9 +441,11 @@ impl<B: Backend> CausalLoraTrainer<B> {
         } else {
             ts.dh.view()
         };
-        layer.o_proj.backward_dx_with_scratch(
-            ops,
+        self.encode_base_backward_dx(
             batch,
+            l,
+            Fp8ProjKind::O,
+            &layer.o_proj,
             B::reborrow(dy_o),
             ts.d_attn_out.view(),
             dq_scratch.map(B::reborrow),
@@ -345,7 +454,6 @@ impl<B: Backend> CausalLoraTrainer<B> {
             q_dim,
             0.0,
         )?;
-        batch.barrier()?;
         if let Some(ref lp) = lora.o {
             self.encode_lora_bwd(
                 batch,
@@ -453,9 +561,11 @@ impl<B: Backend> CausalLoraTrainer<B> {
 
         // Accumulate d_x_norm from Q, K, V base + LoRA
         if propagate_dh {
-            layer.q_proj.backward_dx_with_scratch(
-                ops,
+            self.encode_base_backward_dx(
                 batch,
+                l,
+                Fp8ProjKind::Q,
+                &layer.q_proj,
                 B::reborrow(d_q_view),
                 ts.d_x_norm.view(),
                 dq_scratch.map(B::reborrow),
@@ -464,10 +574,11 @@ impl<B: Backend> CausalLoraTrainer<B> {
                 d,
                 0.0,
             )?;
-            batch.barrier()?;
-            layer.k_proj.backward_dx_with_scratch(
-                ops,
+            self.encode_base_backward_dx(
                 batch,
+                l,
+                Fp8ProjKind::K,
+                &layer.k_proj,
                 B::reborrow(d_k_view),
                 ts.d_x_norm.view(),
                 dq_scratch.map(B::reborrow),
@@ -476,10 +587,11 @@ impl<B: Backend> CausalLoraTrainer<B> {
                 d,
                 1.0,
             )?;
-            batch.barrier()?;
-            layer.v_proj.backward_dx_with_scratch(
-                ops,
+            self.encode_base_backward_dx(
                 batch,
+                l,
+                Fp8ProjKind::V,
+                &layer.v_proj,
                 ts.d_v_bf16.view(),
                 ts.d_x_norm.view(),
                 dq_scratch,
@@ -488,7 +600,6 @@ impl<B: Backend> CausalLoraTrainer<B> {
                 d,
                 1.0,
             )?;
-            batch.barrier()?;
         }
         if let Some(ref lp) = lora.q {
             self.encode_lora_bwd_opt_dx(

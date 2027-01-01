@@ -18,6 +18,7 @@ use crate::{
     composable::{ParamGroupRule, QatRecipe},
     dus::DusSpec,
     error::{LmTrainError, Result},
+    fp8_delayed::Fp8TrainConfig,
     recipe_config::TrainRecipeConfig,
 };
 
@@ -142,10 +143,14 @@ impl Default for ModelSpecV2 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct PrecisionSpecV2 {
-    /// Compute dtype (`"bf16"`, `"fp16"`, `"fp8_e4m3"`, `"mxfp8"`, `"nvfp4"`, `"f32"`).
+    /// Compute dtype (`"bf16"`, `"fp16"`, `"fp8"`, `"fp8_e4m3"`, `"mxfp8"`, `"nvfp4"`, `"f32"`).
     pub dtype: String,
-    /// FP8 delayed-scaling amax history window length.
+    /// FP8 delayed-scaling amax history window length (`>= 1`).
     pub fp8_amax_history: usize,
+    /// Optional detailed Delayed-Scaling FP8 configuration (`amax_history_len`, `margin`,
+    /// `first_last_bf16`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fp8: Option<Fp8TrainConfig>,
     /// Optional per-module Group-STE QAT recipe.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub qat: Option<QatRecipe>,
@@ -156,8 +161,26 @@ impl Default for PrecisionSpecV2 {
         Self {
             dtype: "bf16".to_owned(),
             fp8_amax_history: 16,
+            fp8: None,
             qat: None,
         }
+    }
+}
+
+impl PrecisionSpecV2 {
+    /// Resolves and validates the effective [`Fp8TrainConfig`] implied by `dtype`,
+    /// `fp8_amax_history`, and optional `fp8` overrides.
+    ///
+    /// # Errors
+    /// Returns [`LmTrainError::Config`] on invalid precision dtype, `fp8_amax_history == 0`,
+    /// invalid [`Fp8TrainConfig`] fields, or conflicting `fp8` + `qat`.
+    pub fn resolve_fp8_config(&self) -> Result<Fp8TrainConfig> {
+        crate::fp8_delayed::resolve_precision_spec_fp8(
+            &self.dtype,
+            self.fp8_amax_history,
+            self.fp8,
+            self.qat.is_some(),
+        )
     }
 }
 
@@ -634,6 +657,8 @@ impl TryFrom<TrainRecipeConfig> for TrainRecipeV2 {
             }],
             _ => Vec::new(),
         };
+        let fp8_cfg = v1.resolved_fp8_config()?;
+        let has_fp8_cfg = v1.fp8_config.is_some();
         let recipe = Self {
             schema_version: TRAIN_RECIPE_SCHEMA_VERSION,
             method,
@@ -652,8 +677,17 @@ impl TryFrom<TrainRecipeConfig> for TrainRecipeV2 {
                 num_layers: None,
             },
             precision: PrecisionSpecV2 {
-                dtype: "bf16".to_owned(),
-                fp8_amax_history: 16,
+                dtype: if fp8_cfg.enabled {
+                    "fp8".to_owned()
+                } else {
+                    "bf16".to_owned()
+                },
+                fp8_amax_history: fp8_cfg.amax_history_len,
+                fp8: if fp8_cfg.enabled || has_fp8_cfg {
+                    Some(fp8_cfg)
+                } else {
+                    None
+                },
                 qat: None,
             },
             losses,
@@ -792,6 +826,7 @@ impl TrainRecipeV2 {
                 "train.epochs, train.batch, and train.micro_batch must be >= 1".to_owned(),
             ));
         }
+        let _ = self.precision.resolve_fp8_config()?;
         if let Some(ref qat) = self.precision.qat {
             qat.validate()?;
         }

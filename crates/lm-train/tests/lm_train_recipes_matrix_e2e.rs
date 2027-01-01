@@ -319,6 +319,8 @@ fn t04_recipe_config_json_roundtrip_and_quant_algo_matrix() {
             checkpoint_dir: Some(PathBuf::from("./ckpt")),
             resume: Some(PathBuf::from("./resume")),
             sweep: None,
+            fp8: false,
+            fp8_config: None,
         };
         // Note: workspace `config` crate enables YAML (JSON superset) but not `.json` extension.
         let p = dir.path().join(format!("recipe_{idx}.yaml"));

@@ -42,6 +42,7 @@ use tensa_ops::{
 use crate::{
     checkpointing::CheckpointingMode,
     error::{LmTrainError, Result},
+    fp8_delayed::Fp8DelayedState,
     lora::{AdamState, OptimStepStats, RopeCache, read_f32_host},
     model::{CausalLmModel, LinearWeight},
     step_graph::{StepGraphCache, StepGraphStats},
@@ -64,6 +65,7 @@ pub struct CausalFullTrainer<B: Backend> {
     pub(in crate::full) optim_ops: Option<SharedOptimFusedOps<B>>,
     pub(in crate::full) qat_ops: Option<SharedQatOps<B>>,
     pub(in crate::full) distill_ops: Option<SharedDistillOps<B>>,
+    pub(in crate::full) fp8_state: Option<Fp8DelayedState<B>>,
     pub(in crate::full) step_graphs: Option<StepGraphCache<B>>,
     pub(in crate::full) max_norm_blocks: usize,
     pub(in crate::full) step: u64,
@@ -76,11 +78,12 @@ impl<B: Backend> std::fmt::Debug for CausalFullTrainer<B> {
             .field("trainable_params", &self.trainable_param_count())
             .field("optimizer_8bit", &self.config.optimizer_8bit)
             .field("has_qat", &self.config.qat.is_some())
+            .field("fp8_enabled", &self.config.fp8.enabled)
             .finish_non_exhaustive()
     }
 }
 
-impl<B: Backend> CausalFullTrainer<B> {
+impl<B: TrainBackend> CausalFullTrainer<B> {
     /// Creates a new full-parameter trainer owning `model` (all linear projections must be loaded
     /// with `BaseQuantMode::Bf16`).
     ///
@@ -375,6 +378,11 @@ impl<B: Backend> CausalFullTrainer<B> {
         };
         let distill_scratch = DistillScratch::for_cce(dev, &cce_scratch)?;
 
+        let fp8_state = if config.fp8.enabled {
+            Some(Fp8DelayedState::new(&model.dev, cfg, config.fp8, 128)?)
+        } else {
+            None
+        };
         let step_graphs = Some(StepGraphCache::with_enabled(
             Arc::clone(&model.dev),
             config.cuda_graph,
@@ -393,12 +401,15 @@ impl<B: Backend> CausalFullTrainer<B> {
             optim_ops: None,
             qat_ops: None,
             distill_ops: None,
+            fp8_state,
             step_graphs,
             max_norm_blocks,
             step: 0,
         })
     }
+}
 
+impl<B: Backend> CausalFullTrainer<B> {
     /// Whole-step CUDA Graph capture/replay telemetry (`clade:DES-569`).
     #[must_use]
     pub fn step_graph_stats(&self) -> StepGraphStats {
@@ -439,6 +450,11 @@ impl<B: Backend> CausalFullTrainer<B> {
             total_s,
             self.max_norm_blocks,
         )? {
+            self.invalidate_step_graphs();
+        }
+        if let Some(ref mut fp8) = self.fp8_state
+            && fp8.ensure_capacity(self.model.dev.as_ref(), &self.model.config, total_s)?
+        {
             self.invalidate_step_graphs();
         }
         Ok(())
@@ -614,7 +630,13 @@ impl<B: Backend> CausalFullTrainer<B> {
     pub fn trainer_memory_bytes(&self) -> usize {
         let mut total = 0_usize;
         self.visit_params(|p, _| total += p.memory_bytes());
-        total + self.cce_scratch.memory_bytes() + self.scratch.layer_cache_memory_bytes()
+        total
+            + self.cce_scratch.memory_bytes()
+            + self.scratch.layer_cache_memory_bytes()
+            + self
+                .fp8_state
+                .as_ref()
+                .map_or(0, Fp8DelayedState::memory_bytes)
     }
 
     /// Zeros all accumulated FP32 parameter gradients.

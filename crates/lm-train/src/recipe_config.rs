@@ -12,7 +12,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{LmTrainError, Result};
+use crate::{
+    error::{LmTrainError, Result},
+    fp8_delayed::Fp8TrainConfig,
+};
 
 /// Hard safety cap on the number of grid trials in a single `tensa train sweep` run.
 pub const MAX_SWEEP_TRIALS: usize = 32;
@@ -269,6 +272,14 @@ pub struct TrainRecipeConfig {
     /// Optional hyperparameter grid for `tensa train sweep --config train.yaml`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sweep: Option<SweepGrid>,
+    /// Enable native Delayed-Scaling FP8 Tensor Core training (default `false` for 100%
+    /// backward-compatible BF16 behavior).
+    #[serde(default)]
+    pub fp8: bool,
+    /// Optional detailed Delayed-Scaling FP8 hyperparameters (`amax_history_len`, `margin`,
+    /// `first_last_bf16`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fp8_config: Option<Fp8TrainConfig>,
 }
 
 impl Default for TrainRecipeConfig {
@@ -313,6 +324,8 @@ impl Default for TrainRecipeConfig {
             checkpoint_dir: None,
             resume: None,
             sweep: None,
+            fp8: false,
+            fp8_config: None,
         }
     }
 }
@@ -393,7 +406,23 @@ impl TrainRecipeConfig {
                 "config `lr` must be finite and > 0".to_owned(),
             ));
         }
+        let _ = self.resolved_fp8_config()?;
         Ok(())
+    }
+
+    /// Resolves and validates the effective [`Fp8TrainConfig`] for this v1 recipe.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LmTrainError::Config`] if `fp8_config` has invalid parameters (e.g.
+    /// `amax_history_len == 0` or `first_last_bf16 == false` when enabled).
+    pub fn resolved_fp8_config(&self) -> Result<Fp8TrainConfig> {
+        let mut cfg = self.fp8_config.unwrap_or_default();
+        if self.fp8 {
+            cfg.enabled = true;
+        }
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     /// Expands the optional `sweep:` grid into a deterministic list of [`SweepTrialSpec`]s

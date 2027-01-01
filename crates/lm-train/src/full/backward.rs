@@ -9,11 +9,15 @@ use super::CausalFullTrainer;
 use crate::{
     checkpointing::LayerSavedActivations,
     data::CausalExample,
-    decoder::{LayerAttnMode, encode_decoder_layer_forward, encode_decoder_mlp_forward},
+    decoder::{
+        LayerAttnMode, encode_decoder_layer_forward_with_fp8, encode_decoder_mlp_forward_with_fp8,
+    },
     error::{LmTrainError, Result},
+    fp8_delayed::Fp8ProjKind,
     lora::{
         CausalForwardOutput, CausalStepStats, PackedSeq, read_f32_host, validate_causal_example,
     },
+    model::LinearWeight,
     step_graph::{
         StepGraphKey, build_padded_cu_seqlens, collect_step_stats, prepare_bucketed_packed_inputs,
         write_packed_inputs_dev,
@@ -451,12 +455,17 @@ impl<B: Backend> CausalFullTrainer<B> {
             } else {
                 self.scratch.pre_final_hidden.view()
             };
-            encode_decoder_layer_forward(
+            let fp8_ctx = self
+                .fp8_state
+                .as_ref()
+                .map(|fp8| fp8.layer_forward_ctx(l, save_activations));
+            encode_decoder_layer_forward_with_fp8(
                 &self.model,
                 &self.model.layers[l],
                 &self.rope,
                 &bufs,
                 None,
+                fp8_ctx.as_ref(),
                 LayerAttnMode::PackedVarlen {
                     cu_seqlens: B::reborrow(cu_seqlens),
                     num_seqs: 0,
@@ -483,6 +492,58 @@ impl<B: Backend> CausalFullTrainer<B> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn encode_proj_backward(
+        &self,
+        batch: &mut B::Batch,
+        layer: usize,
+        kind: Fp8ProjKind,
+        weight: &LinearWeight<B>,
+        dy: B::View<'_>,
+        x: B::View<'_>,
+        dw_f32: B::View<'_>,
+        dx_bf16: B::View<'_>,
+        s: usize,
+        out_dim: usize,
+        in_dim: usize,
+        dx_beta: f32,
+    ) -> Result<()> {
+        if let Some(ref fp8) = self.fp8_state {
+            return fp8.encode_backward_proj(
+                &self.model.ops,
+                batch,
+                layer,
+                kind,
+                weight,
+                dy,
+                Some(x),
+                Some(dw_f32),
+                dx_bf16,
+                None,
+                s,
+                out_dim,
+                in_dim,
+                dx_beta,
+            );
+        }
+        let ops = &self.model.ops;
+        ops.bf16_gemm_tn_f32(
+            batch,
+            B::reborrow(dy),
+            x,
+            dw_f32,
+            out_dim,
+            s,
+            in_dim,
+            1.0,
+            1.0,
+            false,
+        )?;
+        weight.backward_dx(ops, batch, dy, dx_bf16, s, out_dim, in_dim, dx_beta)?;
+        batch.barrier()?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
     pub(in crate::full) fn encode_layer_backward(
         &self,
@@ -503,16 +564,21 @@ impl<B: Backend> CausalFullTrainer<B> {
         let inter = cfg.intermediate_size;
         let hd = cfg.head_dim;
 
-        // 1. Recompute only what is not saved by `CheckpointingMode`
+        // 1. Recompute only what is not saved by `CheckpointingMode` (never mutate delayed scales).
         let bufs = self.scratch.layer_decoder_bufs(l);
+        let fp8_recompute = self
+            .fp8_state
+            .as_ref()
+            .map(|fp8| fp8.layer_forward_ctx(l, false));
         match &self.scratch.layer_caches[l] {
             LayerSavedActivations::None => {
-                encode_decoder_layer_forward(
+                encode_decoder_layer_forward_with_fp8(
                     &self.model,
                     layer,
                     &self.rope,
                     &bufs,
                     None,
+                    fp8_recompute.as_ref(),
                     LayerAttnMode::PackedVarlen {
                         cu_seqlens: B::reborrow(cu_seqlens),
                         num_seqs: 0,
@@ -526,7 +592,16 @@ impl<B: Backend> CausalFullTrainer<B> {
                 )?;
             }
             LayerSavedActivations::AttnOnly(_) => {
-                encode_decoder_mlp_forward(&self.model, layer, &bufs, None, batch, None, s)?;
+                encode_decoder_mlp_forward_with_fp8(
+                    &self.model,
+                    layer,
+                    &bufs,
+                    None,
+                    fp8_recompute.as_ref(),
+                    batch,
+                    None,
+                    s,
+                )?;
             }
             LayerSavedActivations::Full(_) => {}
         }
@@ -575,29 +650,20 @@ impl<B: Backend> CausalFullTrainer<B> {
         };
 
         // 3. MLP `down_proj` backward
-        ops.bf16_gemm_tn_f32(
+        self.encode_proj_backward(
             batch,
-            B::reborrow(dh_for_down),
+            l,
+            Fp8ProjKind::Down,
+            &layer.down_proj,
+            dh_for_down,
             bufs.mlp_act.view(),
             st.down_proj.grad_f32.view(),
-            d,
-            s,
-            inter,
-            1.0,
-            1.0,
-            false,
-        )?;
-        layer.down_proj.backward_dx(
-            ops,
-            batch,
-            dh_for_down,
             self.scratch.d_mlp_act.view(),
             s,
             d,
             inter,
             0.0,
         )?;
-        batch.barrier()?;
 
         // 4. SwiGLU / GeGLU backward
         if cfg.use_geglu() {
@@ -624,52 +690,34 @@ impl<B: Backend> CausalFullTrainer<B> {
         batch.barrier()?;
 
         // 5. `gate_proj` & `up_proj` backward
-        ops.bf16_gemm_tn_f32(
+        self.encode_proj_backward(
             batch,
+            l,
+            Fp8ProjKind::Gate,
+            &layer.gate_proj,
             self.scratch.d_gate.view(),
             bufs.mlp_norm.view(),
             st.gate_proj.grad_f32.view(),
-            inter,
-            s,
-            d,
-            1.0,
-            1.0,
-            false,
-        )?;
-        ops.bf16_gemm_tn_f32(
-            batch,
-            self.scratch.d_up.view(),
-            bufs.mlp_norm.view(),
-            st.up_proj.grad_f32.view(),
-            inter,
-            s,
-            d,
-            1.0,
-            1.0,
-            false,
-        )?;
-        layer.gate_proj.backward_dx(
-            ops,
-            batch,
-            self.scratch.d_gate.view(),
             self.scratch.d_mlp_norm.view(),
             s,
             inter,
             d,
             0.0,
         )?;
-        batch.barrier()?;
-        layer.up_proj.backward_dx(
-            ops,
+        self.encode_proj_backward(
             batch,
+            l,
+            Fp8ProjKind::Up,
+            &layer.up_proj,
             self.scratch.d_up.view(),
+            bufs.mlp_norm.view(),
+            st.up_proj.grad_f32.view(),
             self.scratch.d_mlp_norm.view(),
             s,
             inter,
             d,
             1.0,
         )?;
-        batch.barrier()?;
 
         // 6. Pre-MLP RMSNorm backward
         ops.rmsnorm_inv_rms_bf16(
@@ -750,29 +798,20 @@ impl<B: Backend> CausalFullTrainer<B> {
         };
 
         // 8. `o_proj` backward
-        ops.bf16_gemm_tn_f32(
+        self.encode_proj_backward(
             batch,
-            B::reborrow(dh_for_o),
+            l,
+            Fp8ProjKind::O,
+            &layer.o_proj,
+            dh_for_o,
             bufs.attn_out.view(),
             st.o_proj.grad_f32.view(),
-            d,
-            s,
-            q_dim,
-            1.0,
-            1.0,
-            false,
-        )?;
-        layer.o_proj.backward_dx(
-            ops,
-            batch,
-            dh_for_o,
             self.scratch.d_attn_out.view(),
             s,
             d,
             q_dim,
             0.0,
         )?;
-        batch.barrier()?;
 
         // 9. Single-launch varlen `cu_seqlens` Causal GQA SDPA backward
         let vp = SdpaVarlenParams {
@@ -953,78 +992,49 @@ impl<B: Backend> CausalFullTrainer<B> {
             )?;
         }
 
-        // 13. `q_proj`, `k_proj`, `v_proj` weight gradients
-        ops.bf16_gemm_tn_f32(
+        // 13-14. `q_proj`, `k_proj`, `v_proj` weight & input gradients -> `d_x_norm`
+        self.encode_proj_backward(
             batch,
-            B::reborrow(dq_view),
+            l,
+            Fp8ProjKind::Q,
+            &layer.q_proj,
+            dq_view,
             bufs.x_norm.view(),
             st.q_proj.grad_f32.view(),
-            q_dim,
-            s,
-            d,
-            1.0,
-            1.0,
-            false,
-        )?;
-        ops.bf16_gemm_tn_f32(
-            batch,
-            B::reborrow(dk_view),
-            bufs.x_norm.view(),
-            st.k_proj.grad_f32.view(),
-            kv_dim,
-            s,
-            d,
-            1.0,
-            1.0,
-            false,
-        )?;
-        ops.bf16_gemm_tn_f32(
-            batch,
-            self.scratch.d_v_bf16.view(),
-            bufs.x_norm.view(),
-            st.v_proj.grad_f32.view(),
-            kv_dim,
-            s,
-            d,
-            1.0,
-            1.0,
-            false,
-        )?;
-
-        // 14. Input gradient `d_x_norm` + `input_layernorm` backward
-        layer.q_proj.backward_dx(
-            ops,
-            batch,
-            dq_view,
             self.scratch.d_x_norm.view(),
             s,
             q_dim,
             d,
             0.0,
         )?;
-        batch.barrier()?;
-        layer.k_proj.backward_dx(
-            ops,
+        self.encode_proj_backward(
             batch,
+            l,
+            Fp8ProjKind::K,
+            &layer.k_proj,
             dk_view,
+            bufs.x_norm.view(),
+            st.k_proj.grad_f32.view(),
             self.scratch.d_x_norm.view(),
             s,
             kv_dim,
             d,
             1.0,
         )?;
-        batch.barrier()?;
-        layer.v_proj.backward_dx(
-            ops,
+        self.encode_proj_backward(
             batch,
+            l,
+            Fp8ProjKind::V,
+            &layer.v_proj,
             self.scratch.d_v_bf16.view(),
+            bufs.x_norm.view(),
+            st.v_proj.grad_f32.view(),
             self.scratch.d_x_norm.view(),
             s,
             kv_dim,
             d,
             1.0,
         )?;
-        batch.barrier()?;
 
         ops.rmsnorm_inv_rms_bf16(
             batch,

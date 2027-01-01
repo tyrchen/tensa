@@ -37,6 +37,7 @@ pub mod dus;
 pub mod error;
 pub mod eval;
 pub mod eval_harness;
+pub mod fp8_delayed;
 pub mod full;
 pub mod gemma4_train;
 pub mod gguf_export;
@@ -170,6 +171,9 @@ pub use eval_harness::{
     TaskEvalGateConfig, TaskEvalGateReport, compute_wer, evaluate_task_gate,
     export_failed_cases_to_curriculum, load_task_eval_cases_jsonl,
 };
+pub use fp8_delayed::{
+    Fp8DelayedState, Fp8ProjKind, Fp8ProjScaleSnapshot, Fp8TrainConfig, Fp8TrainPath, Fp8TrainStats,
+};
 pub use full::{
     BlockPrecisionMode, BlockQuantStats, CausalFullConfig, CausalFullTrainer, ChunkedDistillConfig,
     DeviceTeacherTopK, DistillStepStats, EmbeddedSpan, EmbeddedSpanBackwardOutput,
@@ -298,6 +302,7 @@ pub use telemetry::{
     StepComputeTelemetry, estimate_step_compute_telemetry, write_model_card,
 };
 pub use template::ChatTemplate;
+pub use tensa_autograd::Fp8ScaleSnapshot;
 pub use tok_cache::{
     SftDataset, TOK_CACHE_FORMAT_VERSION, TokenizedDataset, TokenizedDatasetMeta,
     compute_source_fingerprint, compute_tokenizer_fingerprint, default_tok_cache_dir,

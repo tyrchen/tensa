@@ -16,6 +16,7 @@ use crate::{
     data::CausalExample,
     decoder::{DecoderLayerBuffers, LayerLoraAdd, LoraProjRef},
     error::{LmTrainError, Result},
+    fp8_delayed::Fp8TrainConfig,
 };
 
 /// Target linear projection for Causal LM LoRA adaptation.
@@ -187,6 +188,10 @@ pub struct CausalLoraConfig {
     /// set `false` or pass `--no-cuda-graph` to force eager kernel submission).
     #[serde(default = "default_cuda_graph_enabled")]
     pub cuda_graph: bool,
+    /// Native Delayed-Scaling FP8 Tensor Core configuration for frozen BF16 base projections
+    /// (default disabled; low-rank LoRA adapters and `embed_tokens`/`lm_head` stay in BF16/FP32).
+    #[serde(default)]
+    pub fp8: Fp8TrainConfig,
 }
 
 const fn default_cuda_graph_enabled() -> bool {
@@ -213,6 +218,7 @@ impl Default for CausalLoraConfig {
             neftune_noise_alpha: 0.0,
             checkpointing: CheckpointingMode::Auto,
             cuda_graph: true,
+            fp8: Fp8TrainConfig::default(),
         }
     }
 }
@@ -272,6 +278,7 @@ impl CausalLoraConfig {
                 "cce_chunk_s and cce_chunk_v must be >= 1".to_owned(),
             ));
         }
+        self.fp8.validate()?;
         Ok(())
     }
 }

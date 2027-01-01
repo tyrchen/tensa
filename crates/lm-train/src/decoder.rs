@@ -12,8 +12,9 @@ use tensa_ops::{SdpaFwdParams, SdpaVarlenParams};
 
 use crate::{
     error::{LmTrainError, Result},
+    fp8_delayed::{Fp8ProjKind, LayerFp8Forward},
     lora::{PackedSeq, RopeCache},
-    model::{CausalDecoderLayer, CausalLmModel},
+    model::{CausalDecoderLayer, CausalLmModel, LinearWeight},
 };
 
 /// One borrowed BF16 LoRA projection pair `(A [r, in], B [out, r])`.
@@ -167,17 +168,62 @@ pub(crate) fn encode_lora_proj_add<B: Backend>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn encode_proj_forward<'a, B: Backend>(
+    model: &CausalLmModel<B>,
+    batch: &mut B::Batch,
+    fp8: Option<&LayerFp8Forward<'_, B>>,
+    kind: Fp8ProjKind,
+    weight: &LinearWeight<B>,
+    x: B::View<'_>,
+    bias: Option<B::View<'a>>,
+    dummy_bias: B::View<'a>,
+    out: B::View<'_>,
+    dequant_w_scratch: Option<B::View<'_>>,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<()> {
+    if let Some(fp8_ctx) = fp8 {
+        fp8_ctx.encode_forward_proj(
+            &model.ops,
+            batch,
+            kind,
+            weight,
+            x,
+            bias,
+            dummy_bias,
+            out,
+            dequant_w_scratch,
+            m,
+            n,
+            k,
+            model.is_cuda,
+        )
+    } else {
+        weight.forward_with_scratch(
+            &model.ops,
+            batch,
+            x,
+            bias,
+            dummy_bias,
+            out,
+            dequant_w_scratch,
+            m,
+            n,
+            k,
+            model.is_cuda,
+        )
+    }
+}
+
 /// Encodes one complete dense Causal LM decoder layer forward pass (`qwen2`, `qwen3`, `llama`,
 /// `mistral`, `gemma`, `gemma2`, `gemma3`).
 ///
 /// When `h_out` is `None` (during activation recomputation in backward), `down_proj` and the final
 /// residual add are automatically elided unless `layer.post_feedforward_layernorm` is present and
 /// requires pre-norm `down_out`.
-#[allow(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    clippy::cast_possible_truncation
-)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_decoder_layer_forward<B: Backend>(
     model: &CausalLmModel<B>,
     layer: &CausalDecoderLayer<B>,
@@ -191,12 +237,37 @@ pub(crate) fn encode_decoder_layer_forward<B: Backend>(
     pos_ids: B::View<'_>,
     s: usize,
 ) -> Result<()> {
+    encode_decoder_layer_forward_with_fp8(
+        model, layer, rope, bufs, lora, None, attn_mode, batch, h_in, h_out, pos_ids, s,
+    )
+}
+
+/// Encodes one dense Causal LM decoder layer forward pass with optional Delayed-Scaling FP8
+/// dispatch on the 7 linear projections (`q/k/v/o/gate/up/down`).
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation
+)]
+pub(crate) fn encode_decoder_layer_forward_with_fp8<B: Backend>(
+    model: &CausalLmModel<B>,
+    layer: &CausalDecoderLayer<B>,
+    rope: &RopeCache<B>,
+    bufs: &DecoderLayerBuffers<'_, B>,
+    lora: Option<&LayerLoraAdd<'_, B>>,
+    fp8: Option<&LayerFp8Forward<'_, B>>,
+    attn_mode: LayerAttnMode<'_, B>,
+    batch: &mut B::Batch,
+    h_in: B::View<'_>,
+    h_out: Option<B::View<'_>>,
+    pos_ids: B::View<'_>,
+    s: usize,
+) -> Result<()> {
     let cfg = &model.config;
     let ops = &model.ops;
     let d = cfg.hidden_size;
     let q_dim = cfg.q_dim();
     let kv_dim = cfg.kv_dim();
-    let is_cuda = model.is_cuda;
     let dummy = model.dummy_bias.view();
     let dq_scratch = bufs.dequant_w_scratch.map(DeviceBuffer::view);
 
@@ -213,9 +284,12 @@ pub(crate) fn encode_decoder_layer_forward<B: Backend>(
     batch.barrier()?;
 
     // 2. Q / K / V projections + optional LoRA
-    layer.q_proj.forward_with_scratch(
-        ops,
+    encode_proj_forward(
+        model,
         batch,
+        fp8,
+        Fp8ProjKind::Q,
+        &layer.q_proj,
         bufs.x_norm.view(),
         layer.q_bias.as_ref().map(DeviceBuffer::view),
         B::reborrow(dummy),
@@ -224,11 +298,13 @@ pub(crate) fn encode_decoder_layer_forward<B: Backend>(
         s,
         q_dim,
         d,
-        is_cuda,
     )?;
-    layer.k_proj.forward_with_scratch(
-        ops,
+    encode_proj_forward(
+        model,
         batch,
+        fp8,
+        Fp8ProjKind::K,
+        &layer.k_proj,
         bufs.x_norm.view(),
         layer.k_bias.as_ref().map(DeviceBuffer::view),
         B::reborrow(dummy),
@@ -237,11 +313,13 @@ pub(crate) fn encode_decoder_layer_forward<B: Backend>(
         s,
         kv_dim,
         d,
-        is_cuda,
     )?;
-    layer.v_proj.forward_with_scratch(
-        ops,
+    encode_proj_forward(
+        model,
         batch,
+        fp8,
+        Fp8ProjKind::V,
+        &layer.v_proj,
         bufs.x_norm.view(),
         layer.v_bias.as_ref().map(DeviceBuffer::view),
         B::reborrow(dummy),
@@ -250,7 +328,6 @@ pub(crate) fn encode_decoder_layer_forward<B: Backend>(
         s,
         kv_dim,
         d,
-        is_cuda,
     )?;
     batch.barrier()?;
 
@@ -449,9 +526,12 @@ pub(crate) fn encode_decoder_layer_forward<B: Backend>(
     }
 
     // 6. O-proj + optional LoRA + optional post-attention RMSNorm (Gemma 2/3) + residual add
-    layer.o_proj.forward_with_scratch(
-        ops,
+    encode_proj_forward(
+        model,
         batch,
+        fp8,
+        Fp8ProjKind::O,
+        &layer.o_proj,
         bufs.attn_out.view(),
         None,
         B::reborrow(dummy),
@@ -460,7 +540,6 @@ pub(crate) fn encode_decoder_layer_forward<B: Backend>(
         s,
         d,
         q_dim,
-        is_cuda,
     )?;
     batch.barrier()?;
     if let Some(la) = lora
@@ -494,7 +573,7 @@ pub(crate) fn encode_decoder_layer_forward<B: Backend>(
     ops.add_scaled_bf16(batch, h_in, o_post, bufs.h_mid.view(), 1.0, s * d)?;
     batch.barrier()?;
 
-    encode_decoder_mlp_forward(model, layer, bufs, lora, batch, h_out, s)
+    encode_decoder_mlp_forward_with_fp8(model, layer, bufs, lora, fp8, batch, h_out, s)
 }
 
 /// Encodes ONLY the MLP half of one dense decoder layer forward pass (`post_attention_layernorm`
@@ -510,11 +589,26 @@ pub(crate) fn encode_decoder_mlp_forward<B: Backend>(
     h_out: Option<B::View<'_>>,
     s: usize,
 ) -> Result<()> {
+    encode_decoder_mlp_forward_with_fp8(model, layer, bufs, lora, None, batch, h_out, s)
+}
+
+/// Encodes ONLY the MLP half of one dense decoder layer forward pass with optional Delayed-Scaling
+/// FP8 dispatch on `gate_proj`, `up_proj`, and `down_proj`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_decoder_mlp_forward_with_fp8<B: Backend>(
+    model: &CausalLmModel<B>,
+    layer: &CausalDecoderLayer<B>,
+    bufs: &DecoderLayerBuffers<'_, B>,
+    lora: Option<&LayerLoraAdd<'_, B>>,
+    fp8: Option<&LayerFp8Forward<'_, B>>,
+    batch: &mut B::Batch,
+    h_out: Option<B::View<'_>>,
+    s: usize,
+) -> Result<()> {
     let cfg = &model.config;
     let ops = &model.ops;
     let d = cfg.hidden_size;
     let inter = cfg.intermediate_size;
-    let is_cuda = model.is_cuda;
     let dummy = model.dummy_bias.view();
     let dq_scratch = bufs.dequant_w_scratch.map(DeviceBuffer::view);
 
@@ -531,9 +625,12 @@ pub(crate) fn encode_decoder_mlp_forward<B: Backend>(
     batch.barrier()?;
 
     // 8. Gate + Up projections + optional LoRA + SwiGLU / GeGLU
-    layer.gate_proj.forward_with_scratch(
-        ops,
+    encode_proj_forward(
+        model,
         batch,
+        fp8,
+        Fp8ProjKind::Gate,
+        &layer.gate_proj,
         bufs.mlp_norm.view(),
         None,
         B::reborrow(dummy),
@@ -542,11 +639,13 @@ pub(crate) fn encode_decoder_mlp_forward<B: Backend>(
         s,
         inter,
         d,
-        is_cuda,
     )?;
-    layer.up_proj.forward_with_scratch(
-        ops,
+    encode_proj_forward(
+        model,
         batch,
+        fp8,
+        Fp8ProjKind::Up,
+        &layer.up_proj,
         bufs.mlp_norm.view(),
         None,
         B::reborrow(dummy),
@@ -555,7 +654,6 @@ pub(crate) fn encode_decoder_mlp_forward<B: Backend>(
         s,
         inter,
         d,
-        is_cuda,
     )?;
     batch.barrier()?;
     if let Some(la) = lora {
@@ -595,9 +693,12 @@ pub(crate) fn encode_decoder_mlp_forward<B: Backend>(
 
     // 9. Down projection + optional LoRA + optional post-FFN RMSNorm (Gemma 2/3) + residual add
     if h_out.is_some() || layer.post_feedforward_layernorm.is_some() {
-        layer.down_proj.forward_with_scratch(
-            ops,
+        encode_proj_forward(
+            model,
             batch,
+            fp8,
+            Fp8ProjKind::Down,
+            &layer.down_proj,
             bufs.mlp_act.view(),
             None,
             dummy,
@@ -606,7 +707,6 @@ pub(crate) fn encode_decoder_mlp_forward<B: Backend>(
             s,
             d,
             inter,
-            is_cuda,
         )?;
         batch.barrier()?;
         if let Some(la) = lora

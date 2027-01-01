@@ -7,7 +7,7 @@ use std::{fmt, marker::PhantomData, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use tensa_core::Backend;
-use tensa_ops::PagedInferBackend;
+use tensa_ops::{PagedInferBackend, TrainBackend};
 
 use crate::{
     continuous_batch::{
@@ -299,7 +299,7 @@ impl<B: Backend, Phase> fmt::Debug for SharedBaseModelBridge<B, Phase> {
     }
 }
 
-impl<B: PagedInferBackend> SharedBaseModelBridge<B, TrainPhase> {
+impl<B: TrainBackend + PagedInferBackend> SharedBaseModelBridge<B, TrainPhase> {
     /// Constructs a new shared-weight bridge starting in [`TrainPhase`], attaching both
     /// [`CausalLoraTrainer`] and [`ContinuousBatchEngine`] to the **same** `Arc<CausalLmModel<B>>`
     /// with zero base-weight duplication.

@@ -24,10 +24,10 @@ use half::bf16;
 use tensa_autograd::{Fp8LinearConfig, Fp8LinearState, Variable, linear_fp8};
 use tensa_core::{Backend, DType};
 use tensa_lm_train::{
-    AdvantageMode, CausalExample, CausalLmConfig, CausalLmFamily, CausalLoraConfig,
-    CausalLoraTrainer, CheckpointingMode, ContinuousBatchConfig, GenerativeGrpoConfig,
-    HardwareComputeEnvelope, SamplingParams, SharedGrpoTrainer, SplitMix64,
-    estimate_step_compute_telemetry,
+    AdvantageMode, CausalExample, CausalFullConfig, CausalFullTrainer, CausalLmConfig,
+    CausalLmFamily, CausalLoraConfig, CausalLoraTrainer, CheckpointingMode, ContinuousBatchConfig,
+    Fp8TrainConfig, GenerativeGrpoConfig, HardwareComputeEnvelope, SamplingParams,
+    SharedGrpoTrainer, SplitMix64, estimate_step_compute_telemetry,
     model::{CausalDecoderLayer, CausalLmModel, LinearWeight},
     template::ChatTemplate,
 };
@@ -123,6 +123,134 @@ fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
     }
 }
 
+fn run_lm_fp8_delayed_bench<B: PrimBackend + TrainBackend>(
+    dev: Arc<B>,
+    backend_name: &str,
+    n_layers: usize,
+) {
+    let hidden: usize = std::env::var("TENSA_BENCH_FP8_HIDDEN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1024);
+    let inter: usize = std::env::var("TENSA_BENCH_FP8_INTER")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(hidden * 2 + hidden / 2);
+    let seq_len: usize = std::env::var("TENSA_BENCH_FP8_SEQ")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
+    let head_dim = 64_usize;
+    let n_heads = (hidden / head_dim).max(2);
+    let kv_heads = (n_heads / 2).max(1);
+    let cfg = CausalLmConfig {
+        model_type: "qwen3".to_owned(),
+        family: CausalLmFamily::Qwen3,
+        hidden_size: n_heads * head_dim,
+        intermediate_size: inter.next_multiple_of(16),
+        num_hidden_layers: n_layers.max(1),
+        num_attention_heads: n_heads,
+        num_key_value_heads: kv_heads,
+        head_dim,
+        vocab_size: 4096,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10_000.0,
+        max_position_embeddings: 2048,
+        tie_word_embeddings: false,
+        attention_bias: false,
+        has_qk_norm: false,
+        query_pre_attn_scalar: None,
+        final_logit_softcapping: None,
+        layer_specs: Vec::new(),
+        bos_token_id: Some(1),
+        eos_token_ids: vec![2],
+    };
+    let ex_a = make_example(seq_len / 2, cfg.vocab_size as u32, 801);
+    let ex_b = make_example(seq_len - seq_len / 2, cfg.vocab_size as u32, 802);
+    let batch: [&CausalExample; 2] = [&ex_a, &ex_b];
+    let active_toks = ex_a.seq_len() + ex_b.seq_len();
+
+    let mut bf16_tr = CausalFullTrainer::new(
+        build_bench_model(Arc::clone(&dev), cfg.clone(), 42),
+        CausalFullConfig {
+            checkpointing: CheckpointingMode::Full,
+            cuda_graph: true,
+            ..CausalFullConfig::default()
+        },
+    )
+    .expect("bf16 full trainer");
+
+    let mut fp8_tr = CausalFullTrainer::new(
+        build_bench_model(Arc::clone(&dev), cfg.clone(), 42),
+        CausalFullConfig {
+            checkpointing: CheckpointingMode::Full,
+            cuda_graph: true,
+            fp8: Fp8TrainConfig::enabled_default(),
+            ..CausalFullConfig::default()
+        },
+    )
+    .expect("fp8 full trainer");
+
+    // Warmup delayed scaling amax history & CUDA Graph capture.
+    for _ in 0..2 {
+        let _ = bf16_tr
+            .train_step_sft_batch(&batch, 1.0, 1e-4, false)
+            .expect("bf16 warm");
+        let _ = fp8_tr
+            .train_step_sft_batch(&batch, 1.0, 1e-4, false)
+            .expect("fp8 warm");
+    }
+    let _ = dev.synchronize_device();
+
+    let steps = 5_usize;
+    let t_bf16 = Instant::now();
+    let mut last_bf16_nll = 0.0_f64;
+    for s in 0..steps {
+        let out = bf16_tr
+            .train_step_sft_batch(&batch, 1.0, 1e-4, s + 1 == steps)
+            .expect("bf16 step");
+        if s + 1 == steps {
+            last_bf16_nll = out.example_stats.iter().map(|e| e.mean_nll).sum::<f64>()
+                / (out.example_stats.len().max(1) as f64);
+        }
+    }
+    let _ = dev.synchronize_device();
+    let bf16_secs = t_bf16.elapsed().as_secs_f64();
+
+    let t_fp8 = Instant::now();
+    let mut last_fp8_nll = 0.0_f64;
+    for s in 0..steps {
+        let out = fp8_tr
+            .train_step_sft_batch(&batch, 1.0, 1e-4, s + 1 == steps)
+            .expect("fp8 step");
+        if s + 1 == steps {
+            last_fp8_nll = out.example_stats.iter().map(|e| e.mean_nll).sum::<f64>()
+                / (out.example_stats.len().max(1) as f64);
+        }
+    }
+    let _ = dev.synchronize_device();
+    let fp8_secs = t_fp8.elapsed().as_secs_f64();
+
+    let total_toks = (active_toks * steps) as f64;
+    let bf16_tps = total_toks / bf16_secs.max(1e-9);
+    let fp8_tps = total_toks / fp8_secs.max(1e-9);
+    let fst = fp8_tr.fp8_stats();
+
+    println!(
+        "BENCH_TRAIN_P2_LM_FP8_DELAYED_SCALING backend={backend_name} layers={} hidden={} \
+         inter={} seq={seq_len} path={:?} hw_fp8_gemms={} emulated_fp8_gemms={} \
+         bf16_tok_s={bf16_tps:.1} fp8_tok_s={fp8_tps:.1} speedup={:.2}x \
+         bf16_nll={last_bf16_nll:.4} fp8_nll={last_fp8_nll:.4}",
+        cfg.num_hidden_layers,
+        cfg.hidden_size,
+        cfg.intermediate_size,
+        fst.active_path,
+        fst.hw_fp8_gemms,
+        fst.emulated_fp8_gemms,
+        fp8_tps / bf16_tps.max(1e-9),
+    );
+}
+
 fn run_bench<B: PrimBackend + TrainBackend + PagedInferBackend>(dev: Arc<B>, backend_name: &str) {
     // 1B-class dense transformer geometry (D=2048, inter=5632, L=8, H=16, KV=4, V=32000 -> ~0.5B
     // fast benchmark slice, or override layers via `TENSA_BENCH_LAYERS=16` for full ~1.1B).
@@ -130,6 +258,17 @@ fn run_bench<B: PrimBackend + TrainBackend + PagedInferBackend>(dev: Arc<B>, bac
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(8);
+    let run_fp8_only = std::env::var("TENSA_BENCH_FP8_ONLY")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let run_fp8 = run_fp8_only
+        || std::env::var("TENSA_BENCH_FP8")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if run_fp8_only {
+        run_lm_fp8_delayed_bench(dev, backend_name, n_layers);
+        return;
+    }
     let cfg = CausalLmConfig {
         model_type: "qwen3".to_owned(),
         family: CausalLmFamily::Qwen3,
@@ -481,6 +620,12 @@ fn run_bench<B: PrimBackend + TrainBackend + PagedInferBackend>(dev: Arc<B>, bac
         st.rollout_train_cycles,
         st.cached_prompt_tokens,
     );
+
+    if run_fp8 {
+        drop(grpo);
+        drop(model);
+        run_lm_fp8_delayed_bench(dev, backend_name, n_layers);
+    }
 }
 
 fn main() {

@@ -33,6 +33,7 @@ use crate::{
     checkpointing::CheckpointingMode,
     data::CausalExample,
     error::{LmTrainError, Result},
+    fp8_delayed::Fp8DelayedState,
     model::CausalLmModel,
     step_graph::{
         StepGraphCache, StepGraphKey, StepGraphStats, collect_step_stats,
@@ -50,6 +51,7 @@ pub struct CausalLoraTrainer<B: Backend> {
     pub(crate) scratch: TrainScratch<B>,
     pub(super) cce_scratch: CceScratch<B>,
     pub(super) optim_ops: Option<SharedOptimFusedOps<B>>,
+    pub(super) fp8_state: Option<Fp8DelayedState<B>>,
     pub(super) step_graphs: Option<StepGraphCache<B>>,
     pub(super) step: u64,
     pub(super) adapter_revision: u64,
@@ -67,7 +69,7 @@ impl<B: Backend> std::fmt::Debug for CausalLoraTrainer<B> {
     }
 }
 
-impl<B: Backend> CausalLoraTrainer<B> {
+impl<B: TrainBackend> CausalLoraTrainer<B> {
     /// Initializes a zero-PyTorch Causal LM LoRA trainer attached to `model` (zero duplicate
     /// base weights).
     ///
@@ -146,6 +148,11 @@ impl<B: Backend> CausalLoraTrainer<B> {
             CceScratch::allocate(dev, config.cce_chunk_s, config.cce_chunk_v)?
         };
 
+        let fp8_state = if config.fp8.enabled {
+            Some(Fp8DelayedState::new(&model.dev, cfg, config.fp8, 256)?)
+        } else {
+            None
+        };
         let step_graphs = Some(StepGraphCache::with_enabled(
             Arc::clone(&model.dev),
             config.cuda_graph,
@@ -158,12 +165,15 @@ impl<B: Backend> CausalLoraTrainer<B> {
             scratch,
             cce_scratch,
             optim_ops: None,
+            fp8_state,
             step_graphs,
             step: 0,
             adapter_revision: 0,
         })
     }
+}
 
+impl<B: Backend> CausalLoraTrainer<B> {
     /// Whole-step CUDA Graph capture/replay telemetry (`clade:DES-569`).
     #[must_use]
     pub fn step_graph_stats(&self) -> StepGraphStats {
@@ -204,6 +214,11 @@ impl<B: Backend> CausalLoraTrainer<B> {
             self.config.rank,
             total_s,
         )? {
+            self.invalidate_step_graphs();
+        }
+        if let Some(ref mut fp8) = self.fp8_state
+            && fp8.ensure_capacity(self.model.dev.as_ref(), &self.model.config, total_s)?
+        {
             self.invalidate_step_graphs();
         }
         Ok(())
@@ -248,7 +263,13 @@ impl<B: Backend> CausalLoraTrainer<B> {
             .flat_map(LayerLora::iter)
             .map(LoraParam::memory_bytes)
             .sum();
-        lora_b + self.scratch.memory_bytes() + self.cce_scratch.memory_bytes()
+        lora_b
+            + self.scratch.memory_bytes()
+            + self.cce_scratch.memory_bytes()
+            + self
+                .fp8_state
+                .as_ref()
+                .map_or(0, Fp8DelayedState::memory_bytes)
     }
 
     /// GPU memory occupied by the Apple CCE workspace in bytes.
