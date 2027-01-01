@@ -1,20 +1,12 @@
 //! Native Inkling-2 (`inkling2_loop`) looped MoE chat server backend integrated with
 //! [`tensa_runtime::ModelManager`] (`clade:DES-525`, `clade:PLAN-121` Phase 3.4).
-//!
-//! Exposes OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`) and Anthropic
-//! (`/v1/messages`, `/v1/messages/count_tokens`) protocol adapters backed by on-demand loading,
-//! RAII [`tensa_runtime::ModelLease`] protection, bounded concurrency (`429 Overloaded`),
-//! client-disconnect cooperative cancellation, and Prometheus telemetry.
 #![forbid(unsafe_code)]
 
 pub mod protocol;
-pub mod protocol_anthropic;
-pub mod protocol_responses;
 
 use std::{
-    any::Any,
+    collections::BTreeMap,
     fmt,
-    ops::Deref,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -30,15 +22,13 @@ use tensa_inkling2::{
     SessionId, StreamDelta, ToolDefinition, count_chat_tokens_with_vision,
 };
 use tensa_runtime::{
-    AcquireOptions, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, ModelManager,
+    LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, ModelManager,
     Result as RuntimeResult, RuntimeError,
 };
 use tensa_server::ShutdownSignal;
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::chat_runtime::{
-    ChatApiError, ChatBoxFuture, ChatEngineBackend, ChatMetricsCounters, QueueGuard,
-};
+use crate::chat_runtime::{ChatApiError, ChatBoxFuture, QueueGuard, service::acquire_loaded_with};
 
 /// Default maximum HTTP request body size for Inkling-2 multimodal chat requests (64 MiB).
 pub const DEFAULT_INKLING2_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -51,7 +41,6 @@ const MAX_CONCURRENT_TOKEN_COUNTS: usize = 16;
 
 /// Boxed `Send` future returned by object-safe [`Inkling2Executor`] methods.
 pub type BoxFuture<'a, T> = ChatBoxFuture<'a, T>;
-
 /// Structured API error matching OpenAI and Anthropic JSON error envelopes.
 pub type Inkling2ApiError = ChatApiError;
 
@@ -61,52 +50,23 @@ fn map_inkling2_err(err: Inkling2Error) -> Inkling2ApiError {
             Inkling2ApiError::bad_request(msg)
         }
         Inkling2Error::Cancelled => Inkling2ApiError::service_unavailable("request cancelled", 1),
-        Inkling2Error::WeightFormat { .. }
-        | Inkling2Error::Io { .. }
-        | Inkling2Error::Json { .. }
-        | Inkling2Error::Tokenizer(_)
-        | Inkling2Error::Backend(_)
-        | _ => Inkling2ApiError::internal(err.to_string()),
+        _ => Inkling2ApiError::internal(err.to_string()),
     }
 }
 
-/// Lock-free Prometheus telemetry registry for Inkling-2 inference.
-#[derive(Debug, Default)]
-pub struct Inkling2Metrics {
-    inner: ChatMetricsCounters,
-}
-
-impl Deref for Inkling2Metrics {
-    type Target = ChatMetricsCounters;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
+crate::define_family_metrics!(Inkling2Family, Inkling2Metrics, "inkling2");
 
 impl Inkling2Metrics {
-    /// Creates a zeroed metrics registry.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Records telemetry from a completed generation run.
     pub fn record_generation(&self, res: &GenerationResult, elapsed: Duration) {
-        self.inner.record_generation(
+        self.counters().record_generation(
             res.prompt_tokens,
-            res.cached_prefix_tokens,
+            res.cached_prefix_tokens.min(res.prompt_tokens),
             res.completion_tokens,
             0.0,
             elapsed.as_secs_f64(),
             false,
         );
-    }
-
-    /// Renders metrics in Prometheus exposition text format (`0.0.4`).
-    #[must_use]
-    pub fn render_prometheus(&self) -> String {
-        self.inner.render_prometheus("inkling2")
     }
 }
 
@@ -114,16 +74,14 @@ impl Inkling2Metrics {
 pub struct LoadedInkling2Model {
     /// Serialized access strictly inside `spawn_blocking` (never locked across `.await`).
     model: Option<Arc<Mutex<Inkling2ChatModel<tensa::DefaultBackend>>>>,
-    /// Immutable shared tokenizer enabling lock-free `/v1/messages/count_tokens`.
     tokenizer: Arc<Inkling2Tokenizer>,
-    /// Loaded vision config (if any) for header-only multimodal token counting.
     vision_config: Option<Inkling2VisionConfig>,
     backend: Arc<tensa::DefaultBackend>,
     metrics: Arc<Inkling2Metrics>,
     model_id: String,
     memory_bytes: u64,
     capabilities: Vec<ModelCapability>,
-    runtime_metadata: std::collections::BTreeMap<String, String>,
+    runtime_metadata: BTreeMap<String, String>,
 }
 
 impl fmt::Debug for LoadedInkling2Model {
@@ -132,23 +90,6 @@ impl fmt::Debug for LoadedInkling2Model {
             .field("model_id", &self.model_id)
             .field("memory_bytes", &self.memory_bytes)
             .finish_non_exhaustive()
-    }
-}
-
-impl LoadedInkling2Model {
-    #[must_use]
-    fn model(&self) -> Option<Arc<Mutex<Inkling2ChatModel<tensa::DefaultBackend>>>> {
-        self.model.as_ref().map(Arc::clone)
-    }
-
-    #[must_use]
-    fn tokenizer(&self) -> Arc<Inkling2Tokenizer> {
-        Arc::clone(&self.tokenizer)
-    }
-
-    #[must_use]
-    fn vision_config(&self) -> Option<Inkling2VisionConfig> {
-        self.vision_config.clone()
     }
 }
 
@@ -161,23 +102,7 @@ impl Drop for LoadedInkling2Model {
     }
 }
 
-impl LoadedModel for LoadedInkling2Model {
-    fn capabilities(&self) -> &[ModelCapability] {
-        &self.capabilities
-    }
-
-    fn memory_bytes(&self) -> u64 {
-        self.memory_bytes
-    }
-
-    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
-        self.runtime_metadata.clone()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
+crate::impl_loaded_chat_model!(LoadedInkling2Model);
 
 /// On-demand [`ModelLoader`] loading an `Inkling-2` checkpoint onto GPU.
 #[derive(Debug)]
@@ -259,7 +184,7 @@ impl ModelLoader for Inkling2ModelLoader {
         let tokenizer = chat_model.tokenizer();
         let vision_config = chat_model.vision_config().cloned();
         self.metrics.set_active_gpu_bytes(memory_bytes);
-        let mut runtime_metadata = std::collections::BTreeMap::new();
+        let mut runtime_metadata = BTreeMap::new();
         runtime_metadata.insert(
             "kv".to_owned(),
             format!("{:?}", self.kv_precision).to_ascii_lowercase(),
@@ -376,72 +301,108 @@ struct OnDemandInkling2Executor {
 }
 
 impl OnDemandInkling2Executor {
-    fn acquire_queue_slot(&self) -> Result<QueueGuard, Inkling2ApiError> {
-        QueueGuard::try_acquire(
-            &self.queued,
-            MAX_QUEUED_REQUESTS,
-            "Inkling-2 request queue full; retry shortly",
-        )
-    }
-
-    async fn acquire_model(
+    async fn acquire_gpu_slot(
         &self,
         keep_alive: Option<Duration>,
     ) -> Result<
         (
+            QueueGuard,
+            tokio::sync::OwnedSemaphorePermit,
             tensa_runtime::ModelLease,
             Arc<Mutex<Inkling2ChatModel<tensa::DefaultBackend>>>,
         ),
         Inkling2ApiError,
     > {
-        let lease = self
-            .models
-            .acquire(
+        let q_guard = QueueGuard::try_acquire(
+            &self.queued,
+            MAX_QUEUED_REQUESTS,
+            "Inkling-2 request queue full; retry shortly",
+        )?;
+        let permit = Arc::clone(&self.gpu_sem)
+            .acquire_owned()
+            .await
+            .map_err(|_| Inkling2ApiError::service_unavailable("executor closed", 1))?;
+        let (lease, model) =
+            acquire_loaded_with::<LoadedInkling2Model, _>(
+                &self.models,
                 &self.model_id,
-                AcquireOptions {
-                    keep_alive,
-                    pin: false,
+                keep_alive,
+                || "unexpected loaded model type".to_owned(),
+                |loaded| {
+                    loaded.model.as_ref().map(Arc::clone).ok_or_else(|| {
+                        Inkling2ApiError::internal("Inkling-2 model already unloaded")
+                    })
                 },
             )
-            .await
-            .map_err(ChatApiError::from_runtime_error)?;
-        let loaded = lease
-            .downcast_ref::<LoadedInkling2Model>()
-            .ok_or_else(|| Inkling2ApiError::internal("unexpected loaded model type"))?;
-        let model = loaded
-            .model()
-            .ok_or_else(|| Inkling2ApiError::internal("Inkling-2 model already unloaded"))?;
-        Ok((lease, model))
+            .await?;
+        Ok((q_guard, permit, lease, model))
     }
 
-    async fn acquire_tokenizer(
+    async fn run_blocking(
         &self,
         keep_alive: Option<Duration>,
-    ) -> Result<
-        (
-            tensa_runtime::ModelLease,
-            Arc<Inkling2Tokenizer>,
-            Option<Inkling2VisionConfig>,
-        ),
-        Inkling2ApiError,
-    > {
-        let lease = self
-            .models
-            .acquire(
-                &self.model_id,
-                AcquireOptions {
-                    keep_alive,
-                    pin: false,
-                },
-            )
-            .await
-            .map_err(ChatApiError::from_runtime_error)?;
-        let loaded = lease
-            .downcast_ref::<LoadedInkling2Model>()
-            .ok_or_else(|| Inkling2ApiError::internal("unexpected loaded model type"))?;
-        let tok = loaded.tokenizer();
-        let vcfg = loaded.vision_config();
-        Ok((lease, tok, vcfg))
+        work: impl FnOnce(
+            &mut Inkling2ChatModel<tensa::DefaultBackend>,
+        ) -> Result<GenerationResult, Inkling2Error>
+        + Send
+        + 'static,
+    ) -> Result<GenerationResult, Inkling2ApiError> {
+        let (q_guard, permit, lease, model) = self.acquire_gpu_slot(keep_alive).await?;
+        let metrics = Arc::clone(&self.metrics);
+        let started = Instant::now();
+        tokio::task::spawn_blocking(move || {
+            let _hold = (q_guard, permit, lease);
+            let mut guard = model
+                .lock()
+                .map_err(|_| Inkling2ApiError::internal("Inkling-2 mutex poisoned"))?;
+            let res = work(&mut guard).map_err(map_inkling2_err)?;
+            metrics.record_generation(&res, started.elapsed());
+            Ok(res)
+        })
+        .await
+        .map_err(|e| Inkling2ApiError::internal(format!("worker join error: {e}")))?
+    }
+
+    async fn run_streaming(
+        &self,
+        keep_alive: Option<Duration>,
+        cancel: Arc<AtomicBool>,
+        work: impl FnOnce(
+            &mut Inkling2ChatModel<tensa::DefaultBackend>,
+            &AtomicBool,
+            &mut dyn FnMut(StreamDelta),
+        ) -> Result<GenerationResult, Inkling2Error>
+        + Send
+        + 'static,
+    ) -> Result<mpsc::Receiver<Inkling2StreamEvent>, Inkling2ApiError> {
+        let (q_guard, permit, lease, model) = self.acquire_gpu_slot(keep_alive).await?;
+        let metrics = Arc::clone(&self.metrics);
+        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
+        tokio::task::spawn_blocking(move || {
+            let _hold = (q_guard, permit, lease);
+            let started = Instant::now();
+            let res = match model.lock() {
+                Ok(mut guard) => {
+                    let mut emit = |delta: StreamDelta| {
+                        if tx.blocking_send(Inkling2StreamEvent::Delta(delta)).is_err() {
+                            cancel.store(true, Ordering::Release);
+                        }
+                    };
+                    work(&mut guard, &cancel, &mut emit).map_err(map_inkling2_err)
+                }
+                Err(_) => Err(Inkling2ApiError::internal("Inkling-2 mutex poisoned")),
+            };
+            match res {
+                Ok(done) => {
+                    metrics.record_generation(&done, started.elapsed());
+                    let _ = tx.blocking_send(Inkling2StreamEvent::Done(done));
+                }
+                Err(err) => {
+                    let _ = tx.blocking_send(Inkling2StreamEvent::Error(err));
+                }
+            }
+        });
+        Ok(rx)
     }
 }
 
@@ -452,34 +413,17 @@ impl Inkling2Executor for OnDemandInkling2Executor {
         cancel: Arc<AtomicBool>,
     ) -> BoxFuture<'_, Result<GenerationResult, Inkling2ApiError>> {
         Box::pin(async move {
-            let q_guard = self.acquire_queue_slot()?;
-            let permit = Arc::clone(&self.gpu_sem)
-                .acquire_owned()
-                .await
-                .map_err(|_| Inkling2ApiError::service_unavailable("executor closed", 1))?;
-            let (lease, model) = self.acquire_model(input.keep_alive).await?;
-            let metrics = Arc::clone(&self.metrics);
-            let started = Instant::now();
-            tokio::task::spawn_blocking(move || {
-                let _hold = (q_guard, permit, lease);
-                let mut guard = model
-                    .lock()
-                    .map_err(|_| Inkling2ApiError::internal("Inkling-2 mutex poisoned"))?;
-                let res = guard
-                    .generate_chat(
-                        input.session_id,
-                        &input.messages,
-                        &input.tools,
-                        &input.options,
-                        &cancel,
-                        |_| {},
-                    )
-                    .map_err(map_inkling2_err)?;
-                metrics.record_generation(&res, started.elapsed());
-                Ok(res)
+            self.run_blocking(input.keep_alive, move |m| {
+                m.generate_chat(
+                    input.session_id,
+                    &input.messages,
+                    &input.tools,
+                    &input.options,
+                    &cancel,
+                    |_| {},
+                )
             })
             .await
-            .map_err(|e| Inkling2ApiError::internal(format!("worker join error: {e}")))?
         })
     }
 
@@ -489,45 +433,17 @@ impl Inkling2Executor for OnDemandInkling2Executor {
         cancel: Arc<AtomicBool>,
     ) -> BoxFuture<'_, Result<mpsc::Receiver<Inkling2StreamEvent>, Inkling2ApiError>> {
         Box::pin(async move {
-            let q_guard = self.acquire_queue_slot()?;
-            let permit = Arc::clone(&self.gpu_sem)
-                .acquire_owned()
-                .await
-                .map_err(|_| Inkling2ApiError::service_unavailable("executor closed", 1))?;
-            let (lease, model) = self.acquire_model(input.keep_alive).await?;
-            let metrics = Arc::clone(&self.metrics);
-            let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
-            tokio::task::spawn_blocking(move || {
-                let _hold = (q_guard, permit, lease);
-                let started = Instant::now();
-                let res = match model.lock() {
-                    Ok(mut guard) => guard
-                        .generate_chat(
-                            input.session_id,
-                            &input.messages,
-                            &input.tools,
-                            &input.options,
-                            &cancel,
-                            |delta| {
-                                if tx.blocking_send(Inkling2StreamEvent::Delta(delta)).is_err() {
-                                    cancel.store(true, Ordering::Release);
-                                }
-                            },
-                        )
-                        .map_err(map_inkling2_err),
-                    Err(_) => Err(Inkling2ApiError::internal("Inkling-2 mutex poisoned")),
-                };
-                match res {
-                    Ok(done) => {
-                        metrics.record_generation(&done, started.elapsed());
-                        let _ = tx.blocking_send(Inkling2StreamEvent::Done(done));
-                    }
-                    Err(err) => {
-                        let _ = tx.blocking_send(Inkling2StreamEvent::Error(err));
-                    }
-                }
-            });
-            Ok(rx)
+            self.run_streaming(input.keep_alive, cancel, move |m, c, emit| {
+                m.generate_chat(
+                    input.session_id,
+                    &input.messages,
+                    &input.tools,
+                    &input.options,
+                    c,
+                    emit,
+                )
+            })
+            .await
         })
     }
 
@@ -537,33 +453,16 @@ impl Inkling2Executor for OnDemandInkling2Executor {
         cancel: Arc<AtomicBool>,
     ) -> BoxFuture<'_, Result<GenerationResult, Inkling2ApiError>> {
         Box::pin(async move {
-            let q_guard = self.acquire_queue_slot()?;
-            let permit = Arc::clone(&self.gpu_sem)
-                .acquire_owned()
-                .await
-                .map_err(|_| Inkling2ApiError::service_unavailable("executor closed", 1))?;
-            let (lease, model) = self.acquire_model(input.keep_alive).await?;
-            let metrics = Arc::clone(&self.metrics);
-            let started = Instant::now();
-            tokio::task::spawn_blocking(move || {
-                let _hold = (q_guard, permit, lease);
-                let mut guard = model
-                    .lock()
-                    .map_err(|_| Inkling2ApiError::internal("Inkling-2 mutex poisoned"))?;
-                let res = guard
-                    .generate_completion(
-                        input.session_id,
-                        &input.prompt,
-                        &input.options,
-                        &cancel,
-                        |_| {},
-                    )
-                    .map_err(map_inkling2_err)?;
-                metrics.record_generation(&res, started.elapsed());
-                Ok(res)
+            self.run_blocking(input.keep_alive, move |m| {
+                m.generate_completion(
+                    input.session_id,
+                    &input.prompt,
+                    &input.options,
+                    &cancel,
+                    |_| {},
+                )
             })
             .await
-            .map_err(|e| Inkling2ApiError::internal(format!("worker join error: {e}")))?
         })
     }
 
@@ -573,44 +472,10 @@ impl Inkling2Executor for OnDemandInkling2Executor {
         cancel: Arc<AtomicBool>,
     ) -> BoxFuture<'_, Result<mpsc::Receiver<Inkling2StreamEvent>, Inkling2ApiError>> {
         Box::pin(async move {
-            let q_guard = self.acquire_queue_slot()?;
-            let permit = Arc::clone(&self.gpu_sem)
-                .acquire_owned()
-                .await
-                .map_err(|_| Inkling2ApiError::service_unavailable("executor closed", 1))?;
-            let (lease, model) = self.acquire_model(input.keep_alive).await?;
-            let metrics = Arc::clone(&self.metrics);
-            let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
-            tokio::task::spawn_blocking(move || {
-                let _hold = (q_guard, permit, lease);
-                let started = Instant::now();
-                let res = match model.lock() {
-                    Ok(mut guard) => guard
-                        .generate_completion(
-                            input.session_id,
-                            &input.prompt,
-                            &input.options,
-                            &cancel,
-                            |delta| {
-                                if tx.blocking_send(Inkling2StreamEvent::Delta(delta)).is_err() {
-                                    cancel.store(true, Ordering::Release);
-                                }
-                            },
-                        )
-                        .map_err(map_inkling2_err),
-                    Err(_) => Err(Inkling2ApiError::internal("Inkling-2 mutex poisoned")),
-                };
-                match res {
-                    Ok(done) => {
-                        metrics.record_generation(&done, started.elapsed());
-                        let _ = tx.blocking_send(Inkling2StreamEvent::Done(done));
-                    }
-                    Err(err) => {
-                        let _ = tx.blocking_send(Inkling2StreamEvent::Error(err));
-                    }
-                }
-            });
-            Ok(rx)
+            self.run_streaming(input.keep_alive, cancel, move |m, c, emit| {
+                m.generate_completion(input.session_id, &input.prompt, &input.options, c, emit)
+            })
+            .await
         })
     }
 
@@ -625,7 +490,15 @@ impl Inkling2Executor for OnDemandInkling2Executor {
             let permit = Arc::clone(&self.count_sem)
                 .try_acquire_owned()
                 .map_err(|_| Inkling2ApiError::overloaded("token counter busy; retry shortly"))?;
-            let (lease, tokenizer, vision_config) = self.acquire_tokenizer(keep_alive).await?;
+            let (lease, (tokenizer, vision_config)) =
+                acquire_loaded_with::<LoadedInkling2Model, _>(
+                    &self.models,
+                    &self.model_id,
+                    keep_alive,
+                    || "unexpected loaded model type".to_owned(),
+                    |loaded| Ok((Arc::clone(&loaded.tokenizer), loaded.vision_config.clone())),
+                )
+                .await?;
             tokio::task::spawn_blocking(move || {
                 let _hold = (permit, lease);
                 count_chat_tokens_with_vision(
@@ -706,38 +579,6 @@ impl Inkling2AppState {
     pub fn matches_model(&self, requested: &str) -> bool {
         requested == self.model_id
     }
-
-    /// Validates an optional client-requested model ID against this Inkling-2 instance.
-    pub fn resolve_model_id(&self, requested: Option<&str>) -> Result<String, Inkling2ApiError> {
-        match requested.map(str::trim).filter(|s| !s.is_empty()) {
-            None => Ok(self.model_id.clone()),
-            Some(id) if self.matches_model(id) => Ok(id.to_owned()),
-            Some(id) => Err(Inkling2ApiError::not_found(format!(
-                "unknown Inkling-2 model `{id}` (available: `{}`)",
-                self.model_id
-            ))),
-        }
-    }
 }
 
-impl ChatEngineBackend for Inkling2AppState {
-    fn family(&self) -> &'static str {
-        "inkling2"
-    }
-
-    fn default_model_id(&self) -> &str {
-        &self.model_id
-    }
-
-    fn matches_model(&self, requested: &str) -> bool {
-        Self::matches_model(self, requested)
-    }
-
-    fn metrics(&self) -> &ChatMetricsCounters {
-        &self.metrics
-    }
-
-    fn shutdown_signal(&self) -> &ShutdownSignal {
-        &self.shutdown
-    }
-}
+crate::impl_chat_engine_backend!(Inkling2AppState, "inkling2", |s| &s.model_id);

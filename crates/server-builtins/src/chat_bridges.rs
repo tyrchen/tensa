@@ -149,74 +149,67 @@ mod qwen4_bridge {
         }
 
         async fn chat_completions(&self, headers: HeaderMap, body: Value) -> Response {
-            let qwen = self.app.as_ref().clone();
-            let req = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(err) => {
-                    return json_bad_request(format!("invalid chat completions request: {err}"));
-                }
+            let Ok(req) = serde_json::from_value(body) else {
+                return json_bad_request("invalid chat completions request");
             };
-            match crate::qwen4::routes::openai::chat_completions(State(qwen), headers, Json(req))
-                .await
-            {
-                Ok(resp) => resp,
-                Err(err) => err.into_response(),
-            }
+            crate::qwen4::routes::openai::chat_completions(
+                State(self.app.as_ref().clone()),
+                headers,
+                Json(req),
+            )
+            .await
+            .unwrap_or_else(IntoResponse::into_response)
         }
 
         async fn completions(&self, headers: HeaderMap, body: Value) -> Response {
-            let qwen = self.app.as_ref().clone();
-            let req = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(err) => return json_bad_request(format!("invalid completions request: {err}")),
+            let Ok(req) = serde_json::from_value(body) else {
+                return json_bad_request("invalid completions request");
             };
-            match crate::qwen4::routes::openai::completions(State(qwen), headers, Json(req)).await {
-                Ok(resp) => resp,
-                Err(err) => err.into_response(),
-            }
+            crate::qwen4::routes::openai::completions(
+                State(self.app.as_ref().clone()),
+                headers,
+                Json(req),
+            )
+            .await
+            .unwrap_or_else(IntoResponse::into_response)
         }
 
         async fn responses(&self, headers: HeaderMap, body: Value) -> Response {
-            let qwen = self.app.as_ref().clone();
-            let req = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(err) => return json_bad_request(format!("invalid responses request: {err}")),
+            let Ok(req) = serde_json::from_value(body) else {
+                return json_bad_request("invalid responses request");
             };
-            match crate::qwen4::routes::responses::create_response(State(qwen), headers, Json(req))
-                .await
-            {
-                Ok(resp) => resp,
-                Err(err) => err.into_response(),
-            }
+            crate::qwen4::routes::responses::create_response(
+                State(self.app.as_ref().clone()),
+                headers,
+                Json(req),
+            )
+            .await
+            .unwrap_or_else(IntoResponse::into_response)
         }
 
         async fn anthropic_messages(&self, headers: HeaderMap, body: Value) -> Response {
-            let qwen = self.app.as_ref().clone();
-            let req = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(err) => {
-                    return json_bad_request(format!("invalid Anthropic messages request: {err}"));
-                }
+            let Ok(req) = serde_json::from_value(body) else {
+                return json_bad_request("invalid Anthropic messages request");
             };
-            match crate::qwen4::routes::anthropic::create_message(State(qwen), headers, Json(req))
-                .await
-            {
-                Ok(resp) => resp,
-                Err(err) => err.into_response(),
-            }
+            crate::qwen4::routes::anthropic::create_message(
+                State(self.app.as_ref().clone()),
+                headers,
+                Json(req),
+            )
+            .await
+            .unwrap_or_else(IntoResponse::into_response)
         }
 
         async fn anthropic_count_tokens(&self, _headers: HeaderMap, body: Value) -> Response {
-            let qwen = self.app.as_ref().clone();
-            let req = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(err) => {
-                    return json_bad_request(format!(
-                        "invalid Anthropic count_tokens request: {err}"
-                    ));
-                }
+            let Ok(req) = serde_json::from_value(body) else {
+                return json_bad_request("invalid Anthropic count_tokens request");
             };
-            match crate::qwen4::routes::anthropic::count_tokens(State(qwen), Json(req)).await {
+            match crate::qwen4::routes::anthropic::count_tokens(
+                State(self.app.as_ref().clone()),
+                Json(req),
+            )
+            .await
+            {
                 Ok(resp) => resp.into_response(),
                 Err(err) => err.into_response(),
             }
@@ -289,198 +282,141 @@ pub use qwen4_bridge::{Qwen4ChatBackend, Qwen4HealthContributor, Qwen4RequestGua
     feature = "blueprint",
     feature = "mla"
 ))]
-macro_rules! impl_standard_chat_bridge {
-    ($mod_name:ident, $backend:ident, $state:path, $proto:path, $family:literal, $label:literal, $doc:literal) => {
-        mod $mod_name {
-            use $proto as proto;
-            use $state as AppState;
+mod standard_bridge {
+    use super::*;
+    use crate::chat_runtime::dispatch::{
+        ChatProtocolService, handle_anthropic_count_tokens, handle_anthropic_messages,
+        handle_chat_completions, handle_completions, handle_responses,
+    };
 
-            use super::*;
+    /// Generic [`ChatBackend`] bridge shared by all [`ChatProtocolService`] chat model families.
+    #[derive(Debug)]
+    pub struct StandardChatBackend<S> {
+        app: Arc<S>,
+    }
 
-            #[doc = $doc]
-            #[derive(Debug)]
-            pub struct $backend {
-                app: Arc<AppState>,
-            }
+    impl<S> StandardChatBackend<S> {
+        /// Wraps the model family application state.
+        #[must_use]
+        pub fn new(app: Arc<S>) -> Self {
+            Self { app }
+        }
+    }
 
-            impl $backend {
-                /// Wraps the model family application state.
-                #[must_use]
-                pub fn new(app: Arc<AppState>) -> Self {
-                    Self { app }
-                }
-            }
+    fn parse_body<T: serde::de::DeserializeOwned>(
+        body: Value,
+        label: &str,
+        endpoint: &str,
+    ) -> Result<T, Response> {
+        serde_json::from_value(body)
+            .map_err(|err| json_bad_request(format!("invalid {label} {endpoint} request: {err}")))
+    }
 
-            #[async_trait]
-            impl ChatBackend for $backend {
-                fn family(&self) -> &'static str {
-                    $family
-                }
+    #[async_trait]
+    impl<S: ChatProtocolService> ChatBackend for StandardChatBackend<S> {
+        fn family(&self) -> &'static str {
+            S::POLICY.family
+        }
 
-                fn supported_endpoints(&self) -> ChatEndpoints {
-                    ChatEndpoints::all()
-                }
+        fn supported_endpoints(&self) -> ChatEndpoints {
+            ChatEndpoints::all()
+        }
 
-                fn matches_legacy_model(&self, requested: &str) -> bool {
-                    self.app.matches_model(requested)
-                }
+        fn matches_legacy_model(&self, requested: &str) -> bool {
+            self.app.matches_model(requested)
+        }
 
-                fn prometheus_samples(&self) -> Option<Samples> {
-                    Some(self.app.metrics.samples())
-                }
+        fn prometheus_samples(&self) -> Option<Samples> {
+            Some(self.app.metrics().samples())
+        }
 
-                fn render_prometheus(&self) -> Option<String> {
-                    Some(self.app.metrics.render_prometheus())
-                }
+        fn render_prometheus(&self) -> Option<String> {
+            Some(
+                self.app
+                    .metrics()
+                    .render_prometheus(S::POLICY.prometheus_prefix),
+            )
+        }
 
-                async fn chat_completions(&self, headers: HeaderMap, body: Value) -> Response {
-                    let app = self.app.as_ref().clone();
-                    let req = match serde_json::from_value(body) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            return json_bad_request(format!(
-                                "invalid {} chat completions request: {err}",
-                                $label
-                            ));
-                        }
-                    };
-                    match proto::handle_chat_completions(app, headers, req).await {
-                        Ok(resp) => resp,
-                        Err(err) => err.into_response(),
-                    }
-                }
-
-                async fn completions(&self, headers: HeaderMap, body: Value) -> Response {
-                    let app = self.app.as_ref().clone();
-                    let req = match serde_json::from_value(body) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            return json_bad_request(format!(
-                                "invalid {} completions request: {err}",
-                                $label
-                            ));
-                        }
-                    };
-                    match proto::handle_completions(app, headers, req).await {
-                        Ok(resp) => resp,
-                        Err(err) => err.into_response(),
-                    }
-                }
-
-                async fn responses(&self, headers: HeaderMap, body: Value) -> Response {
-                    let app = self.app.as_ref().clone();
-                    let req = match serde_json::from_value(body) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            return json_bad_request(format!(
-                                "invalid {} responses request: {err}",
-                                $label
-                            ));
-                        }
-                    };
-                    match proto::handle_responses(app, headers, req).await {
-                        Ok(resp) => resp,
-                        Err(err) => err.into_response(),
-                    }
-                }
-
-                async fn anthropic_messages(&self, headers: HeaderMap, body: Value) -> Response {
-                    let app = self.app.as_ref().clone();
-                    let req = match serde_json::from_value(body) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            return json_bad_request(format!(
-                                "invalid {} Anthropic messages request: {err}",
-                                $label
-                            ));
-                        }
-                    };
-                    match proto::handle_anthropic_messages(app, headers, req).await {
-                        Ok(resp) => resp,
-                        Err(err) => err.into_response(),
-                    }
-                }
-
-                async fn anthropic_count_tokens(
-                    &self,
-                    headers: HeaderMap,
-                    body: Value,
-                ) -> Response {
-                    let app = self.app.as_ref().clone();
-                    let req = match serde_json::from_value(body) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            return json_bad_request(format!(
-                                "invalid {} Anthropic count_tokens request: {err}",
-                                $label
-                            ));
-                        }
-                    };
-                    match proto::handle_anthropic_count_tokens(app, headers, req).await {
-                        Ok(resp) => resp,
-                        Err(err) => err.into_response(),
-                    }
-                }
+        async fn chat_completions(&self, headers: HeaderMap, body: Value) -> Response {
+            let req = match parse_body(body, S::POLICY.label, "chat completions") {
+                Ok(r) => r,
+                Err(resp) => return resp,
+            };
+            match handle_chat_completions(self.app.as_ref(), headers, req).await {
+                Ok(resp) => resp,
+                Err(err) => err.into_response(),
             }
         }
-        pub use $mod_name::$backend;
-    };
+
+        async fn completions(&self, headers: HeaderMap, body: Value) -> Response {
+            let req = match parse_body(body, S::POLICY.label, "completions") {
+                Ok(r) => r,
+                Err(resp) => return resp,
+            };
+            match handle_completions(self.app.as_ref(), headers, req).await {
+                Ok(resp) => resp,
+                Err(err) => err.into_response(),
+            }
+        }
+
+        async fn responses(&self, headers: HeaderMap, body: Value) -> Response {
+            let req = match parse_body(body, S::POLICY.label, "responses") {
+                Ok(r) => r,
+                Err(resp) => return resp,
+            };
+            match handle_responses(self.app.as_ref(), headers, req).await {
+                Ok(resp) => resp,
+                Err(err) => err.into_response(),
+            }
+        }
+
+        async fn anthropic_messages(&self, headers: HeaderMap, body: Value) -> Response {
+            let req = match parse_body(body, S::POLICY.label, "Anthropic messages") {
+                Ok(r) => r,
+                Err(resp) => return resp,
+            };
+            match handle_anthropic_messages(self.app.as_ref(), headers, req).await {
+                Ok(resp) => resp,
+                Err(err) => err.into_response(),
+            }
+        }
+
+        async fn anthropic_count_tokens(&self, headers: HeaderMap, body: Value) -> Response {
+            let req = match parse_body(body, S::POLICY.label, "Anthropic count_tokens") {
+                Ok(r) => r,
+                Err(resp) => return resp,
+            };
+            match handle_anthropic_count_tokens(self.app.as_ref(), headers, req).await {
+                Ok(resp) => resp,
+                Err(err) => err.into_response(),
+            }
+        }
+    }
 }
 
+/// [`ChatBackend`] bridge for Gemma 4 checkpoints.
 #[cfg(feature = "gemma4")]
-impl_standard_chat_bridge!(
-    gemma4_bridge,
-    Gemma4ChatBackend,
-    crate::gemma4::Gemma4AppState,
-    crate::gemma4::protocol,
-    "gemma4",
-    "Gemma 4",
-    "[`ChatBackend`] bridge for Gemma 4 checkpoints."
-);
+pub type Gemma4ChatBackend = standard_bridge::StandardChatBackend<crate::gemma4::Gemma4AppState>;
 
+/// [`ChatBackend`] bridge for Inkling-2 (`inkling2_loop`) checkpoints.
 #[cfg(feature = "inkling2")]
-impl_standard_chat_bridge!(
-    inkling2_bridge,
-    Inkling2ChatBackend,
-    crate::inkling2::Inkling2AppState,
-    crate::inkling2::protocol,
-    "inkling2",
-    "Inkling-2",
-    "[`ChatBackend`] bridge for Inkling-2 (`inkling2_loop`) checkpoints."
-);
+pub type Inkling2ChatBackend =
+    standard_bridge::StandardChatBackend<crate::inkling2::Inkling2AppState>;
 
+/// [`ChatBackend`] bridge for Nemotron-H (`nemotron_h`) checkpoints.
 #[cfg(feature = "nemotron")]
-impl_standard_chat_bridge!(
-    nemotron_bridge,
-    NemotronChatBackend,
-    crate::nemotron::NemotronAppState,
-    crate::nemotron::protocol,
-    "nemotron",
-    "Nemotron-H",
-    "[`ChatBackend`] bridge for Nemotron-H (`nemotron_h`) checkpoints."
-);
+pub type NemotronChatBackend =
+    standard_bridge::StandardChatBackend<crate::nemotron::NemotronAppState>;
 
+/// [`ChatBackend`] bridge for declarative Blueprint LM checkpoints.
 #[cfg(feature = "blueprint")]
-impl_standard_chat_bridge!(
-    blueprint_lm_bridge,
-    BlueprintLmChatBackend,
-    crate::blueprint_lm::BlueprintLmAppState,
-    crate::blueprint_lm::protocol,
-    "blueprint-lm",
-    "Blueprint LM",
-    "[`ChatBackend`] bridge for declarative Blueprint LM checkpoints."
-);
+pub type BlueprintLmChatBackend =
+    standard_bridge::StandardChatBackend<crate::blueprint_lm::BlueprintLmAppState>;
 
+/// [`ChatBackend`] bridge for DeepSeek-V2/V3/Moonlight MLA-LM checkpoints.
 #[cfg(feature = "mla")]
-impl_standard_chat_bridge!(
-    mla_lm_bridge,
-    MlaLmChatBackend,
-    crate::mla_lm::MlaLmAppState,
-    crate::mla_lm::protocol,
-    "mla-lm",
-    "MLA-LM",
-    "[`ChatBackend`] bridge for DeepSeek-V2/V3/Moonlight MLA-LM checkpoints."
-);
+pub type MlaLmChatBackend = standard_bridge::StandardChatBackend<crate::mla_lm::MlaLmAppState>;
 
 #[cfg(feature = "train")]
 mod train_bridge {

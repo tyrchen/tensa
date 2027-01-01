@@ -118,6 +118,9 @@ pub struct OpenAiChatRequest {
     /// Reasoning effort (`"none"` disables thinking; `"low"|"medium"|"high"` enables it).
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Optional explicit thinking token budget override.
+    #[serde(default)]
+    pub thinking_budget: Option<usize>,
     /// Optional vLLM-compatible `chat_template_kwargs` object.
     #[serde(default)]
     pub chat_template_kwargs: Option<Value>,

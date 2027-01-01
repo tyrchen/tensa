@@ -3,8 +3,13 @@
 #![forbid(unsafe_code)]
 
 pub mod anthropic;
+pub mod dispatch;
+pub mod messages;
 pub mod openai;
 pub mod prefix;
+pub mod service;
+#[cfg(feature = "blueprint")]
+pub mod token_lm;
 
 use std::{
     collections::VecDeque,
@@ -277,9 +282,10 @@ pub struct NormalizedToolDef {
 }
 
 /// Normalized tool-choice directive shared across OpenAI and Anthropic handlers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ResolvedToolChoice {
     /// Model decides whether to invoke tools.
+    #[default]
     Auto,
     /// Disable tool calling for this turn.
     None,
