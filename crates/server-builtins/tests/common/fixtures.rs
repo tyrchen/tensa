@@ -288,3 +288,281 @@ pub fn decode_b64_png_rgb(b64: &str) -> image::RgbImage {
         .expect("decode base64");
     image::load_from_memory(&png).expect("valid png").to_rgb8()
 }
+
+fn put_qkv_o(
+    tb: &mut TensorBuilder,
+    p: &str,
+    q_dim: usize,
+    kv_dim: usize,
+    h: usize,
+    s: u64,
+    scale: f32,
+) {
+    for (i, (proj, o, d)) in [
+        ("q_proj", q_dim, h),
+        ("k_proj", kv_dim, h),
+        ("v_proj", kv_dim, h),
+        ("o_proj", h, q_dim),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        tb.put_linear_bf16(
+            &format!("{p}.self_attn.{proj}"),
+            o,
+            d,
+            s + i as u64,
+            scale,
+            None,
+        );
+    }
+}
+
+/// Writes a synthetic 2-layer Qwen3 (per-head QK-norm) HuggingFace checkpoint directory
+/// (`config.json`, `model.safetensors`, `tokenizer.json`) for Trainer / CausalLmService tests.
+pub fn write_synthetic_qwen3_checkpoint(dir: &Path, seed: u64) {
+    const VOCAB: usize = 64;
+    const HIDDEN: usize = 64;
+    const INTER: usize = 128;
+    const HEAD_DIM: usize = 16;
+    let cfg = json!({
+        "model_type": "qwen3", "vocab_size": VOCAB, "hidden_size": HIDDEN,
+        "intermediate_size": INTER, "num_hidden_layers": 2, "num_attention_heads": 4,
+        "num_key_value_heads": 2, "head_dim": HEAD_DIM, "rms_norm_eps": 1e-6,
+        "rope_theta": 10000.0, "tie_word_embeddings": false, "eos_token_id": 2
+    });
+    fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+
+    let mut vocab = serde_json::Map::with_capacity(VOCAB);
+    for i in 0..VOCAB {
+        let tok = match i {
+            0 => "<pad>".into(),
+            1 => "<bos>".into(),
+            2 => "<eos>".into(),
+            _ => format!("t{i}"),
+        };
+        vocab.insert(tok, json!(i));
+    }
+    let tok_json = json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+        "normalizer": null, "pre_tokenizer": { "type": "WhitespaceSplit" },
+        "post_processor": null, "decoder": null,
+        "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<pad>" }
+    });
+    fs::write(dir.join("tokenizer.json"), tok_json.to_string()).unwrap();
+
+    let mut tb = TensorBuilder::new();
+    tb.put_bf16_det("model.embed_tokens.weight", vec![VOCAB, HIDDEN], seed, 0.18);
+    tb.put_bf16_det("lm_head.weight", vec![VOCAB, HIDDEN], seed + 1, 0.18);
+    tb.put_norm_bf16_det("model.norm.weight", HIDDEN, seed + 2);
+    for l in 0..2_u64 {
+        let (p, s) = (format!("model.layers.{l}"), seed + 100 + l * 30);
+        tb.put_norm_bf16_det(format!("{p}.input_layernorm.weight"), HIDDEN, s);
+        tb.put_norm_bf16_det(
+            format!("{p}.post_attention_layernorm.weight"),
+            HIDDEN,
+            s + 1,
+        );
+        put_qkv_o(&mut tb, &p, 4 * HEAD_DIM, 2 * HEAD_DIM, HIDDEN, s + 2, 0.12);
+        tb.put_norm_bf16_det(format!("{p}.self_attn.q_norm.weight"), HEAD_DIM, s + 6);
+        tb.put_norm_bf16_det(format!("{p}.self_attn.k_norm.weight"), HEAD_DIM, s + 7);
+        tb.put_swiglu_bf16(&format!("{p}.mlp"), HIDDEN, INTER, s + 8, 0.12);
+    }
+    tb.write_to(&dir.join("model.safetensors")).unwrap();
+}
+
+/// Writes a synthetic tiny 2-layer EmbeddingGemma2 checkpoint (with optional SigLIP vision tower).
+pub fn write_tiny_embed_checkpoint(dir: &Path, with_vision: bool) {
+    const VOCAB: usize = 64;
+    const HIDDEN: usize = 128;
+    const DIM: usize = 256;
+    const INTER: usize = 256;
+    const PLE: usize = 64;
+
+    let mut cfg = json!({
+        "model_type": "embedding_gemma2", "boi_token_id": 50, "image_token_id": 51,
+        "eoi_token_id": 52, "vision_soft_tokens_per_image": 16,
+        "text_config": {
+            "model_type": "embedding_gemma2_text", "hidden_size": HIDDEN, "embedding_dim": DIM,
+            "intermediate_size": INTER, "num_hidden_layers": 2, "num_attention_heads": 2,
+            "num_key_value_heads": 2, "head_dim": 128, "hidden_size_per_layer_input": PLE,
+            "sliding_window": 4, "vocab_size": VOCAB, "max_position_embeddings": 8192,
+            "rms_norm_eps": 1e-6, "pad_token_id": 0, "bos_token_id": 2, "eos_token_id": 1,
+            "layer_types": ["sliding_attention", "full_attention"],
+            "per_layer_config": { "01": { "head_dim": 256, "num_key_value_heads": 1 } }
+        }
+    });
+    if with_vision {
+        cfg["vision_config"] = json!({
+            "hidden_size": 128, "intermediate_size": 256, "num_hidden_layers": 1,
+            "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": 64,
+            "patch_size": 16, "pooling_kernel_size": 2, "position_embedding_size": 64,
+            "default_output_length": 16, "rms_norm_eps": 1e-6,
+            "use_clipped_linears": false, "standardize": false
+        });
+    }
+    fs::write(dir.join("config.json"), cfg.to_string()).expect("write config.json");
+
+    let mut vocab = serde_json::Map::new();
+    let words = [
+        "<pad>",
+        "<eos>",
+        "<bos>",
+        "<unk>",
+        "hello",
+        "world",
+        "apple",
+        "orange",
+        "costco",
+        "receipt",
+        "milk",
+        "invoice",
+        "task:",
+        "search",
+        "result",
+        "|",
+        "query:",
+        "title:",
+        "none",
+        "text:",
+        "sentence",
+        "similarity",
+        "photo",
+        "red",
+        "blue",
+        "rust",
+        "server",
+        "one",
+        "two",
+        "three",
+        "four",
+    ];
+    for (i, w) in words.iter().enumerate() {
+        vocab.insert((*w).to_owned(), json!(i));
+    }
+    for i in words.len()..VOCAB {
+        vocab.insert(format!("w_{i}"), json!(i));
+    }
+    let seq_tpl = json!([
+        { "SpecialToken": { "id": "<bos>", "type_id": 0 } },
+        { "Sequence": { "id": "A", "type_id": 0 } },
+        { "SpecialToken": { "id": "<eos>", "type_id": 0 } }
+    ]);
+    let added: Vec<_> = [(0, "<pad>"), (1, "<eos>"), (2, "<bos>")]
+        .into_iter()
+        .map(|(id, c)| {
+            json!({
+                "id": id, "content": c, "single_word": false, "lstrip": false, "rstrip": false,
+                "normalized": false, "special": true
+            })
+        })
+        .collect();
+    let tok_json = json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": added,
+        "normalizer": null, "pre_tokenizer": { "type": "WhitespaceSplit" },
+        "post_processor": {
+            "type": "TemplateProcessing", "single": seq_tpl, "pair": seq_tpl,
+            "special_tokens": {
+                "<bos>": { "id": "<bos>", "ids": [2], "tokens": ["<bos>"] },
+                "<eos>": { "id": "<eos>", "ids": [1], "tokens": ["<eos>"] }
+            }
+        },
+        "decoder": null, "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<unk>" }
+    });
+    fs::write(dir.join("tokenizer.json"), tok_json.to_string()).expect("write tokenizer.json");
+
+    let pfx = "model.language_model";
+    let mut tb = TensorBuilder::new();
+    tb.put_bf16_det(
+        format!("{pfx}.embed_tokens.weight"),
+        vec![VOCAB, HIDDEN],
+        11,
+        0.15,
+    );
+    tb.put_bf16_det(
+        format!("{pfx}.ple.per_layer_model_projection.weight"),
+        vec![2 * PLE, HIDDEN],
+        12,
+        0.08,
+    );
+    tb.put_bf16_ones(format!("{pfx}.ple.per_layer_projection_norm.weight"), PLE);
+    tb.put_bf16_ones(format!("{pfx}.norm.weight"), HIDDEN);
+    tb.put_bf16_det(
+        format!("{pfx}.embedding_projection.weight"),
+        vec![DIM, HIDDEN],
+        13,
+        0.08,
+    );
+
+    for l in 0..2 {
+        let lp = format!("{pfx}.layers.{l}");
+        let (hd, kvh) = if l == 0 { (128, 2) } else { (256, 1) };
+        let s = 100 + (l as u64) * 30;
+        for norm in [
+            "input_layernorm",
+            "post_attention_layernorm",
+            "pre_feedforward_layernorm",
+            "post_feedforward_layernorm",
+            "ple_block.post_per_layer_input_norm",
+        ] {
+            tb.put_bf16_ones(format!("{lp}.{norm}.weight"), HIDDEN);
+        }
+        put_qkv_o(&mut tb, &lp, 2 * hd, kvh * hd, HIDDEN, s + 1, 0.05);
+        tb.put_bf16_ones(format!("{lp}.self_attn.q_norm.weight"), hd);
+        tb.put_bf16_ones(format!("{lp}.self_attn.k_norm.weight"), hd);
+        tb.put_swiglu_bf16(&format!("{lp}.mlp"), HIDDEN, INTER, s + 5, 0.05);
+        tb.put_linear_bf16(
+            &format!("{lp}.ple_block.per_layer_input_gate"),
+            PLE,
+            HIDDEN,
+            s + 8,
+            0.05,
+            None,
+        );
+        tb.put_linear_bf16(
+            &format!("{lp}.ple_block.per_layer_projection"),
+            HIDDEN,
+            PLE,
+            s + 9,
+            0.05,
+            None,
+        );
+    }
+
+    if with_vision {
+        let vp = "model.vision_tower";
+        tb.put_bf16_det(
+            format!("{vp}.patch_embedder.input_proj.weight"),
+            vec![128, 768],
+            501,
+            0.05,
+        );
+        tb.put_bf16_det(
+            format!("{vp}.patch_embedder.position_embedding_table"),
+            vec![2, 64, 128],
+            502,
+            0.02,
+        );
+        tb.put_bf16_det(
+            "model.embed_vision.embedding_projection.weight",
+            vec![HIDDEN, 128],
+            503,
+            0.08,
+        );
+        let lp = format!("{vp}.encoder.layers.0");
+        for norm in [
+            "input_layernorm",
+            "post_attention_layernorm",
+            "pre_feedforward_layernorm",
+            "post_feedforward_layernorm",
+        ] {
+            tb.put_bf16_ones(format!("{lp}.{norm}.weight"), 128);
+        }
+        put_qkv_o(&mut tb, &lp, 128, 128, 128, 511, 0.05);
+        tb.put_bf16_ones(format!("{lp}.self_attn.q_norm.weight"), 64);
+        tb.put_bf16_ones(format!("{lp}.self_attn.k_norm.weight"), 64);
+        tb.put_swiglu_bf16(&format!("{lp}.mlp"), 128, 256, 515, 0.05);
+    }
+    tb.write_to(&dir.join("model.safetensors"))
+        .expect("write model.safetensors");
+}

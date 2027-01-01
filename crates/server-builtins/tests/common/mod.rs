@@ -3,6 +3,12 @@
 #![allow(dead_code, clippy::expect_used, clippy::unwrap_used)]
 
 pub mod fixtures;
+pub mod http;
+#[cfg(feature = "gemma4")]
+pub mod mock_gemma4;
+#[cfg(feature = "qwen4")]
+pub mod mock_qwen4;
+pub mod runtime_stubs;
 
 use std::sync::Arc;
 #[cfg(feature = "train")]
