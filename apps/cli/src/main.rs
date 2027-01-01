@@ -64,6 +64,7 @@ fn default_log_filter(is_serve: bool, verbose: bool) -> &'static str {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    hf_hub_io::set_client_version(VERSION);
     let cli = Cli::parse();
     let is_serve = matches!(cli.command, Command::Serve(_));
     let default_filter = default_log_filter(is_serve, cli.verbose);

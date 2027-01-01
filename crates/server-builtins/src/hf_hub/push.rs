@@ -19,7 +19,9 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{bearer_header, build_http_client, parse_endpoint_url, validate_hf_repo_id};
+use super::{
+    bearer_header, build_http_client, client_version, parse_endpoint_url, validate_hf_repo_id,
+};
 
 const MAX_UPLOAD_FILES: usize = 256;
 const MAX_UPLOAD_DEPTH: usize = 4;
@@ -356,7 +358,7 @@ pub async fn push_to_hf_hub(opts: &PushHubOptions) -> Result<PushHubReport> {
         "key": "header",
         "value": {
             "summary": opts.commit_message,
-            "description": format!("Uploaded by tensa {}", env!("CARGO_PKG_VERSION")),
+            "description": format!("Uploaded by tensa {}", client_version()),
         }
     });
     ndjson.push_str(&serde_json::to_string(&header_line)?);

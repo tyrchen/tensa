@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing git tag to build and publish (e.g. v0.8.0)"
+        description: "Existing CalVer git tag to build and publish (e.g. v2027.1.0)"
         required: true
         type: string
 
@@ -42,13 +42,10 @@ jobs:
           else
             TAG="$REF_NAME"
           fi
-          case "$TAG" in
-            v[0-9]*.[0-9]*.[0-9]*) ;;
-            *)
-              echo "Tag '$TAG' must follow SemVer vX.Y.Z" >&2
-              exit 1
-              ;;
-          esac
+          if ! printf '%s' "$TAG" | grep -Eq '^v20[2-9][0-9]\.([1-9]|1[0-2])\.(0|[1-9][0-9]*)$'; then
+            echo "Tag '$TAG' must follow Cargo-compatible CalVer vYYYY.M.PATCH (no leading zeros, e.g. v2026.12.0 or v2027.1.0)" >&2
+            exit 1
+          fi
           VERSION="${TAG#v}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -261,6 +258,8 @@ jobs:
           | macOS Apple Silicon (M1–M5) | \`tensa-${TAG}-aarch64-apple-darwin.tar.gz\` | Native Metal 2/3/4.1 NAX |
           | Linux x86_64 (glibc >= 2.39) | \`tensa-${TAG}-x86_64-unknown-linux-gnu-cuda.tar.gz\` | Native CUDA SM75–SM90+ Tensor Cores (dynamic \`libcuda\` / \`libnvrtc\`) |
           | Linux ARM64 (Grace / DGX Spark) | \`tensa-${TAG}-aarch64-unknown-linux-gnu-cuda.tar.gz\` | Native CUDA SM80–SM120 Tensor Cores |
+
+          > **Versioning**: \`tensa\` CLI releases follow Cargo-compatible CalVer (\`vYYYY.M.PATCH\`, no leading zeros). Individual \`tensa-*\` Rust library crates on [crates.io](https://crates.io/search?q=tensa) follow independent per-crate SemVer (\`clade:RFC-171\`).
 
           ### SHA-256 Checksums
 

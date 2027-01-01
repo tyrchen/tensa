@@ -1,7 +1,7 @@
 #!/bin/sh
 # tensa one-line installer — https://tyrchen.github.io/tensa/install.sh
 #
-# Installs the prebuilt `tensa` single binary (with embedded 9-tab Tensa Studio UI)
+# Installs the prebuilt `tensa` single binary (with embedded 10-tab Tensa Studio UI)
 # from GitHub Releases for:
 #   - macOS Apple Silicon (aarch64-apple-darwin, native Metal 2/3/4 NAX)
 #   - Linux x86_64        (x86_64-unknown-linux-gnu-cuda, native CUDA SM80+ Tensor Cores)
@@ -9,7 +9,7 @@
 #
 # Usage:
 #   curl -fsSL https://tyrchen.github.io/tensa/install.sh | sh
-#   curl -fsSL https://tyrchen.github.io/tensa/install.sh | TENSA_VERSION=v0.8.0 sh
+#   curl -fsSL https://tyrchen.github.io/tensa/install.sh | TENSA_VERSION=v2027.1.0 sh
 #   curl -fsSL https://tyrchen.github.io/tensa/install.sh | TENSA_INSTALL_DIR=/usr/local/bin sh
 
 set -eu

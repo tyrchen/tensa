@@ -4,5 +4,5 @@
 
 pub use tensa_server_builtins::hf_hub::{
     PushHubOptions, push_to_hf_hub, push_to_hf_hub_blocking, require_hf_token,
-    resolve_dataset_input,
+    resolve_dataset_input, set_client_version,
 };

@@ -8976,6 +8976,7 @@ dependencies = [
  "tensa-unlimited-svg",
  "tensa-voxcpm",
  "tensa-wan",
+ "tensa-z-image",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",
  "tokio",

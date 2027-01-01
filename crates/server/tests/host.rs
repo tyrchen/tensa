@@ -646,3 +646,25 @@ async fn runtime_status_and_capabilities_advertise_panels_and_model_metadata() -
     host.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn host_builder_propagates_custom_version_to_health() -> Result<(), Box<dyn std::error::Error>>
+{
+    let Some(backend) = open_backend_or_skip()? else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let host = TensaHost::builder()
+        .backend(backend)
+        .data_dir(dir.path())
+        .version("2026.12.0")
+        .build()
+        .await?;
+
+    let health_body = request(&host, "/health").await?;
+    let health_json: serde_json::Value = serde_json::from_str(&health_body)?;
+    assert_eq!(health_json["version"], "2026.12.0");
+
+    host.shutdown().await?;
+    Ok(())
+}

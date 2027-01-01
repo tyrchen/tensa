@@ -448,7 +448,7 @@ pub async fn post_verify_artifact(
 }
 
 /// `GET /v1/train/openapi.json` — OpenAPI 3.1.0 specification for Tensa Training Control Plane.
-pub async fn get_train_openapi() -> impl IntoResponse {
+pub async fn get_train_openapi(State(state): State<TensaServerState>) -> impl IntoResponse {
     let mut paths = serde_json::Map::new();
     for (route, summary) in [
         (
@@ -717,7 +717,7 @@ pub async fn get_train_openapi() -> impl IntoResponse {
         "openapi": "3.1.0",
         "info": {
             "title": "Tensa Native Single-GPU Training & 7-Primitive Trainer API",
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": state.version,
             "description": "Zero-PyTorch single-GPU training control plane: 7-primitive interactive Trainer Sessions (forward, forward_backward, optim_step, sample, snapshot/restore, save_state/load_state, export + render), managed jobs, smart method advisor, production trace import, tensa.artifact/1 registry, Context Cartridge & Model Router workbench, shared-base sweeps, sandboxed PocketPy scripts, and pull-based worker leases."
         },
         "paths": serde_json::Value::Object(paths)

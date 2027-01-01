@@ -34,6 +34,7 @@ async fn test_should_serve_openapi_plan_trace_import_artifact_verify_and_worker_
     let (st, doc) = send_json(&app, "GET", "/v1/train/openapi.json", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(doc["openapi"], "3.1.0");
+    assert_eq!(doc["info"]["version"], "0.17.1-test");
     assert!(doc["paths"]["/v1/train/sessions/{id}/render"].is_object());
     assert!(doc["paths"]["/v1/train/worker/lease"].is_object());
 
