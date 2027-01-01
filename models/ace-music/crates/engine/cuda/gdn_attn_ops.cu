@@ -579,6 +579,7 @@ TENSA_KERNEL_BOUNDS(128, 2) gdn_wy_scan_f32(
 }
 
 static __device__ __forceinline__ void sdpa_gqa_gated_4warp_core(
+    uint3 tgid,
     const bf16_t* q,
     const bf16_t* k,
     const bf16_t* v,
@@ -594,7 +595,6 @@ static __device__ __forceinline__ void sdpa_gqa_gated_4warp_core(
     uint q_offset,
     uint has_gate
 ) {
-    const uint3 tgid = threadgroup_position_in_grid();
     const uint sg = simdgroup_index_in_threadgroup();
     const uint lane = thread_index_in_simdgroup();
     const uint head = tgid.x;
@@ -688,6 +688,7 @@ TENSA_KERNEL_BOUNDS(128, 4) sdpa_gqa_gated_decode_bf16(
     uint has_gate
 ) {
     sdpa_gqa_gated_4warp_core(
+        threadgroup_position_in_grid(),
         q, k, v, gate, out, l_q, l_k, num_q_heads, num_kv_heads, head_dim,
         scale, is_causal, q_offset, has_gate
     );
@@ -711,6 +712,7 @@ TENSA_KERNEL_BOUNDS(128, 4) sdpa_gqa_gated_devlen_bf16(
     uint has_gate
 ) {
     sdpa_gqa_gated_4warp_core(
+        threadgroup_position_in_grid(),
         q, k, v, gate, out, l_q, kv_len_dev[0], num_q_heads, num_kv_heads, head_dim,
         scale, is_causal, pos_dev[0], has_gate
     );
