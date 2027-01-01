@@ -563,7 +563,13 @@ fn verify_gpu_parity<B: VisionBackend>(dev: Arc<B>) {
         .zip(&ref_out)
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f32, f32::max);
-    assert!(max_err < 1e-3, "GPU vs FP32 ref max_err={max_err}");
+    // CUDA SM80+ Tensor Core Conv2d uses TF32 (10-bit mantissa) across 16+ ResNet/Attn layers;
+    // Metal runs full 23-bit FP32.
+    let max_tol = if cfg!(feature = "cuda") { 5e-3 } else { 1e-3 };
+    assert!(
+        max_err < max_tol,
+        "GPU vs FP32 ref max_err={max_err} (tol={max_tol})"
+    );
 
     let (w, h, rgb) = dec.decode_latent_to_rgb8(&latent, 4, 4).expect("rgb8");
     assert_eq!((w, h, rgb.len()), (32, 32, 32 * 32 * 3));
