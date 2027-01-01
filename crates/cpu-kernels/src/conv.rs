@@ -86,6 +86,7 @@ pub fn depthwise_conv1d_f32(
 /// General 1D convolution over `[C_in, L_in]` -> `[C_out, L_out]` with weights
 /// `[C_out, C_in / groups, K]` and optional bias `[C_out]`, lowered via spatial-tiled im2col
 /// into the 4×4 register-tiled SIMD GEMM [`linear_batch`].
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub fn conv1d_f32(
     input: &[f32],
     weight: &[f32],
@@ -395,6 +396,7 @@ pub fn depthwise_conv2d_f32(
 /// - Depthwise fast path (`groups == in_channels == out_channels`)
 /// - Pointwise `1×1, stride=1, pad=0` fast path (skips im2col coordinate math completely)
 /// - Spatial-tiled im2col lowering into 4×4 register-tiled SIMD GEMM [`linear_batch`]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub fn conv2d_f32(
     input: &[f32],
     weight: &[f32],

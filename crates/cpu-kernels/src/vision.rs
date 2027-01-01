@@ -15,6 +15,7 @@ pub enum ResizeMode {
 
 /// Bilinear 2D resize over a single CHW tensor `[channels, in_h, in_w]` -> `[channels, out_h,
 /// out_w]`.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 #[allow(clippy::too_many_arguments)]
 pub fn bilinear_resize_2d_f32(
     src: &[f32],
