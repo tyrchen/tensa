@@ -254,8 +254,10 @@ fn load_linear_with_bias<B: Backend>(
 ) -> Result<LinearWithBias<B>> {
     for p in prefix_candidates {
         let w_key = format!("{p}.weight");
-        if loader.contains(&w_key) {
-            let weight = loader.load_linear(p, out_dim, in_dim, Some(default_quant), None)?;
+        let qw_key = format!("{p}.qweight");
+        if loader.contains(&w_key) || loader.contains(&qw_key) || loader.contains(p) {
+            let weight =
+                loader.load_unified_linear(p, out_dim, in_dim, Some(default_quant), None)?;
             let b_key = format!("{p}.bias");
             let bias = loader.load_optional_bias_bf16(&b_key, out_dim)?;
             return Ok(LinearWithBias { weight, bias });

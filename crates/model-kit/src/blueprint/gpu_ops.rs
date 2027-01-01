@@ -8,11 +8,13 @@ use tensa_core::{
     Backend, DeviceBuffer, DeviceKind, DeviceView, KernelEncoder, KernelLibrary, Placement,
 };
 use tensa_ops::{
-    ActivationDType, SharedDenseBf16Ops, SharedDiffusionOps, SharedInferOps, SharedLinearWeight,
-    SharedMoeRouterOps, SharedQuantOps, SharedSwiGluMoeOps, SoftcapParams,
+    ActivationDType, RuntimeLoraOverlay, SharedDenseBf16Ops, SharedDiffusionOps, SharedGgufOps,
+    SharedInferOps, SharedLinearWeight, SharedMoeRouterOps, SharedNvfpOps, SharedQuantOps,
+    SharedSwiGluMoeOps, SoftcapParams, UnifiedLinearOps,
 };
 
 use super::{
+    lora::LayerLoraOverlay,
     spec::{ChannelMixerSpec, DecoderBlueprint, MoeRouterSpec},
     weights::{DenseFfnWeights, ProjWeight},
 };
@@ -25,6 +27,8 @@ pub(crate) struct BlueprintGpuOps<B: Backend> {
     pub(crate) quant: SharedQuantOps<B>,
     pub(crate) infer: SharedInferOps<B>,
     pub(crate) diffusion: SharedDiffusionOps<B>,
+    pub(crate) gguf: Option<SharedGgufOps<B>>,
+    pub(crate) nvfp: Option<SharedNvfpOps<B>>,
     pub(crate) geglu_bf16: B::Kernel,
     pub(crate) softcap_bf16: B::Kernel,
     pub(crate) moe_swiglu: Option<SharedSwiGluMoeOps<B>>,
@@ -37,6 +41,8 @@ impl<B: Backend> fmt::Debug for BlueprintGpuOps<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BlueprintGpuOps")
             .field("is_cuda", &self.is_cuda)
+            .field("has_gguf", &self.gguf.is_some())
+            .field("has_nvfp", &self.nvfp.is_some())
             .field("has_moe_swiglu", &self.moe_swiglu.is_some())
             .field("has_moe_router_softmax", &self.moe_router_softmax.is_some())
             .finish_non_exhaustive()
@@ -62,6 +68,8 @@ impl<B: Backend> BlueprintGpuOps<B> {
             quant: SharedQuantOps::from_library(dev, lib)?,
             infer: SharedInferOps::from_library(lib, ActivationDType::Bf16)?,
             diffusion: SharedDiffusionOps::from_library(lib)?,
+            gguf: SharedGgufOps::from_library(lib).ok(),
+            nvfp: SharedNvfpOps::from_library(dev, lib).ok(),
             geglu_bf16: lib.kernel("geglu_bf16")?,
             softcap_bf16: lib.kernel("softcap_bf16")?,
             moe_swiglu: if has_moe {
@@ -83,6 +91,19 @@ impl<B: Backend> BlueprintGpuOps<B> {
         })
     }
 
+    #[inline]
+    pub(crate) fn unified_linear_ops(&self) -> UnifiedLinearOps<'_, B> {
+        let mut uops = UnifiedLinearOps::new(&self.dense, &self.quant).with_infer(&self.infer);
+        if let Some(ref g) = self.gguf {
+            uops = uops.with_gguf(g);
+        }
+        if let Some(ref n) = self.nvfp {
+            uops = uops.with_nvfp(n);
+        }
+        uops
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn linear_proj(
         &self,
         batch: &mut B::Batch,
@@ -91,52 +112,49 @@ impl<B: Backend> BlueprintGpuOps<B> {
         y: B::View<'_>,
         ones: B::View<'_>,
         m: usize,
+        lora: Option<&RuntimeLoraOverlay<B>>,
+        lora_scratch: Option<B::View<'_>>,
     ) -> Result<()> {
         let (out_dim, in_dim) = proj.weight.dims();
-        match &proj.weight {
-            SharedLinearWeight::Bf16 { buf, .. } => {
-                self.dense.linear_bf16(
-                    batch,
-                    x,
-                    buf.view(),
-                    proj.bias.as_ref().map(DeviceBuffer::view),
-                    y,
-                    m,
-                    in_dim,
-                    out_dim,
-                    true,
-                )?;
-            }
-            SharedLinearWeight::Quant(_)
-            | SharedLinearWeight::Marlin(_)
-            | SharedLinearWeight::BlockFp8 { .. }
-            | SharedLinearWeight::NvFp4 { .. }
-            | SharedLinearWeight::Gguf { .. } => {
-                proj.weight.linear_bf16_with(
-                    batch,
-                    &self.quant,
-                    x,
-                    y,
-                    m,
-                    |enc, xv, wv, yv, mm, kk, nn| {
-                        self.dense
-                            .linear_bf16(enc, xv, wv, None, yv, mm, kk, nn, true)
-                    },
-                )?;
-                if let Some(ref b) = proj.bias {
-                    let ones_bytes = m.saturating_mul(out_dim).saturating_mul(2);
-                    self.diffusion.gated_residual_add_bf16(
-                        batch,
-                        y,
-                        ones.subslice(0, ones_bytes)?,
-                        b.view(),
-                        y,
-                        m,
-                        out_dim,
-                        true,
-                    )?;
-                }
-            }
+        // Preserve single-kernel fused BF16 bias epilogue when BF16 + bias + no LoRA.
+        if lora.is_none()
+            && let (SharedLinearWeight::Bf16 { buf, .. }, Some(bias)) = (&proj.weight, &proj.bias)
+        {
+            self.dense.linear_bf16(
+                batch,
+                x,
+                buf.view(),
+                Some(bias.view()),
+                y,
+                m,
+                in_dim,
+                out_dim,
+                true,
+            )?;
+            return Ok(());
+        }
+        let uops = self.unified_linear_ops();
+        proj.weight.encode_forward_bf16_with_lora(
+            batch,
+            &uops,
+            x,
+            B::reborrow(y),
+            m,
+            lora,
+            lora_scratch,
+        )?;
+        if let Some(ref b) = proj.bias {
+            let ones_bytes = m.saturating_mul(out_dim).saturating_mul(2);
+            self.diffusion.gated_residual_add_bf16(
+                batch,
+                B::reborrow(y),
+                ones.subslice(0, ones_bytes)?,
+                b.view(),
+                y,
+                m,
+                out_dim,
+                true,
+            )?;
         }
         Ok(())
     }
@@ -202,17 +220,60 @@ impl<B: Backend> BlueprintGpuOps<B> {
         m: usize,
         inter: usize,
         is_geglu: bool,
+        layer_lora: Option<&LayerLoraOverlay<B>>,
+        lora_scratch: Option<B::View<'_>>,
     ) -> Result<()> {
-        self.linear_proj(batch, &ffn.gate_proj, x, gate_buf, ones, m)?;
-        self.linear_proj(batch, &ffn.up_proj, x, up_buf, ones, m)?;
+        let g_lora = layer_lora.and_then(|l| l.gate_proj.as_ref());
+        let u_lora = layer_lora.and_then(|l| l.up_proj.as_ref());
+        let d_lora = layer_lora.and_then(|l| l.down_proj.as_ref());
+        self.linear_proj(
+            batch,
+            &ffn.gate_proj,
+            B::reborrow(x),
+            B::reborrow(gate_buf),
+            B::reborrow(ones),
+            m,
+            g_lora,
+            lora_scratch.map(B::reborrow),
+        )?;
+        self.linear_proj(
+            batch,
+            &ffn.up_proj,
+            x,
+            B::reborrow(up_buf),
+            B::reborrow(ones),
+            m,
+            u_lora,
+            lora_scratch.map(B::reborrow),
+        )?;
         let count = m.saturating_mul(inter);
         if is_geglu {
-            self.geglu_dispatch(batch, gate_buf, up_buf, gate_buf, count)?;
+            self.geglu_dispatch(
+                batch,
+                B::reborrow(gate_buf),
+                up_buf,
+                B::reborrow(gate_buf),
+                count,
+            )?;
         } else {
-            self.dense
-                .swiglu_bf16(batch, gate_buf, up_buf, gate_buf, count)?;
+            self.dense.swiglu_bf16(
+                batch,
+                B::reborrow(gate_buf),
+                up_buf,
+                B::reborrow(gate_buf),
+                count,
+            )?;
         }
-        self.linear_proj(batch, &ffn.down_proj, gate_buf, out, ones, m)?;
+        self.linear_proj(
+            batch,
+            &ffn.down_proj,
+            gate_buf,
+            out,
+            ones,
+            m,
+            d_lora,
+            lora_scratch,
+        )?;
         Ok(())
     }
 }

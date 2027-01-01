@@ -12,17 +12,22 @@
 
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Instant};
 
-use half::bf16;
+use half::{bf16, f16};
 use safetensors::{Dtype, tensor::TensorView};
 use tempfile::TempDir;
-use tensa_core::Backend;
+use tensa_core::{
+    Backend, GgmlType, dequantize_block_fp8_e4m3_to_f32, dequantize_gguf_bytes_to_f32,
+    dequantize_nvfp4_block16_to_f32, quantize_f32_to_block_fp8_e4m3,
+};
 use tensa_cpu::CpuContext;
 use tensa_model_kit::{
     BidirectionalEncoder, BlueprintDecoderModel, ChannelMixerSpec, DecoderBlueprint, DecoderFamily,
     EncoderArchitecture, EncoderAttentionKind, EncoderConfig, EncoderMlpSpec, NormSpec,
-    PoolingMode, PosEncodingSpec, SamplerConfig, TokenMixerSpec, sigmoid,
+    PoolingMode, PosEncodingSpec, SamplerConfig, TokenMixerSpec,
+    blueprint::{BlueprintLoraOverlay, BlueprintLoraTarget},
+    sigmoid,
 };
-use tensa_ops::LoadTimeQuantBits;
+use tensa_ops::{LoadTimeQuantBits, RuntimeLoraOverlay};
 
 // ============================================================================
 // Deterministic synthetic tensor generator + SafeTensors checkpoint writer
@@ -1574,4 +1579,887 @@ fn test_qwen3_moe_sparse_blueprint_parity_cpu_and_gpu() {
         );
         verify_decoder_session(&model_gpu, &fx);
     }
+}
+
+// ============================================================================
+// 7. Multi-Format Unified Quantized Parity (Block-FP8, GGUF Q8_0, NVFP4, Marlin/MLX Q4 & Q8) +
+//    RuntimeLoraOverlay + DecodeStepGraph CUDA Replay
+// ============================================================================
+
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+fn write_raw_safetensors(dir: &Path, tensors: &BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)>) {
+    let views: Vec<(&str, TensorView<'_>)> = tensors
+        .iter()
+        .map(|(k, (dt, sh, bytes))| {
+            (
+                k.as_str(),
+                TensorView::new(*dt, sh.clone(), bytes.as_slice()).expect("tensor view"),
+            )
+        })
+        .collect();
+    let serialized = safetensors::serialize(views, None).expect("serialize safetensors");
+    std::fs::write(dir.join("model.safetensors"), serialized).expect("write safetensors");
+}
+
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+fn f32_vec_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 2);
+    for &v in vals {
+        out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+fn quantize_f32_to_q8_0_bytes(vals: &[f32]) -> Vec<u8> {
+    assert!(vals.len().is_multiple_of(32));
+    let mut out = Vec::with_capacity((vals.len() / 32) * 34);
+    for blk in vals.as_chunks::<32>().0 {
+        let amax = blk.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+        let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+        let d_f16 = f16::from_f32(d);
+        let d_eff = d_f16.to_f32();
+        out.extend_from_slice(&d_f16.to_le_bytes());
+        for &v in blk {
+            let q = if d_eff > 0.0 {
+                (v / d_eff).round().clamp(-127.0, 127.0) as i8
+            } else {
+                0_i8
+            };
+            out.push(q as u8);
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+fn write_gguf_v3_file(
+    path: &Path,
+    meta_str: &[(&str, &str)],
+    meta_u32: &[(&str, u32)],
+    meta_f32: &[(&str, f32)],
+    tensors: &[(&str, Vec<u64>, GgmlType, Vec<u8>)],
+) {
+    let push_str = |out: &mut Vec<u8>, s: &str| {
+        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    };
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GGUF");
+    out.extend_from_slice(&3_u32.to_le_bytes());
+    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    let n_kv = (meta_str.len() + meta_u32.len() + meta_f32.len()) as u64;
+    out.extend_from_slice(&n_kv.to_le_bytes());
+
+    for &(k, v) in meta_str {
+        push_str(&mut out, k);
+        out.extend_from_slice(&8_u32.to_le_bytes());
+        push_str(&mut out, v);
+    }
+    for &(k, v) in meta_u32 {
+        push_str(&mut out, k);
+        out.extend_from_slice(&4_u32.to_le_bytes());
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for &(k, v) in meta_f32 {
+        push_str(&mut out, k);
+        out.extend_from_slice(&6_u32.to_le_bytes());
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    let mut data_section = Vec::new();
+    let mut offsets = Vec::with_capacity(tensors.len());
+    for (_, _, _, payload) in tensors {
+        while data_section.len() % 32 != 0 {
+            data_section.push(0);
+        }
+        offsets.push(data_section.len() as u64);
+        data_section.extend_from_slice(payload);
+    }
+    for ((name, dims, gtype, _), offset) in tensors.iter().zip(offsets) {
+        push_str(&mut out, name);
+        out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&gtype.as_u32().to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+    }
+    while out.len() % 32 != 0 {
+        out.push(0);
+    }
+    out.extend_from_slice(&data_section);
+    std::fs::write(path, out).expect("write gguf v3");
+}
+
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+fn eval_qwen3_dense_ref(
+    seq: &[u32],
+    v: usize,
+    d: usize,
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    inter: usize,
+    eps: f32,
+    theta: f32,
+    emb: &[f32],
+    in_nw: &[f32],
+    wq: &[f32],
+    wk: &[f32],
+    wv: &[f32],
+    wo: &[f32],
+    qn: &[f32],
+    kn: &[f32],
+    pre_ffn_nw: &[f32],
+    wg: &[f32],
+    wu: &[f32],
+    wd: &[f32],
+    fn_w: &[f32],
+    lm_w: &[f32],
+) -> Vec<f32> {
+    let s = seq.len();
+    let q_dim = nh * hd;
+    let kv_dim = nkv * hd;
+    let mut h = vec![0.0_f32; s * d];
+    for (i, &tok) in seq.iter().enumerate() {
+        h[i * d..(i + 1) * d].copy_from_slice(&emb[tok as usize * d..(tok as usize + 1) * d]);
+    }
+    let n1 = ref_rmsnorm(&h, in_nw, s, d, eps, false);
+    let mut q = ref_linear(&n1, wq, None, s, d, q_dim);
+    let mut k = ref_linear(&n1, wk, None, s, d, kv_dim);
+    let vv = ref_linear(&n1, wv, None, s, d, kv_dim);
+    q = ref_rmsnorm(&q, qn, s * nh, hd, eps, false);
+    k = ref_rmsnorm(&k, kn, s * nkv, hd, eps, false);
+    ref_rope(&mut q, s, 0, nh, hd, theta);
+    ref_rope(&mut k, s, 0, nkv, hd, theta);
+    let att = ref_sdpa(
+        &q,
+        &k,
+        &vv,
+        s,
+        nh,
+        nkv,
+        hd,
+        1.0 / (hd as f32).sqrt(),
+        true,
+        None,
+    );
+    let o = ref_linear(&att, wo, None, s, q_dim, d);
+    for (a, b) in h.iter_mut().zip(&o) {
+        *a += *b;
+    }
+    let n2 = ref_rmsnorm(&h, pre_ffn_nw, s, d, eps, false);
+    let g = ref_linear(&n2, wg, None, s, d, inter);
+    let u = ref_linear(&n2, wu, None, s, d, inter);
+    let act: Vec<f32> = g
+        .iter()
+        .zip(&u)
+        .map(|(&gv, &uv)| ref_silu(gv) * uv)
+        .collect();
+    let ffn = ref_linear(&act, wd, None, s, inter, d);
+    for (a, b) in h.iter_mut().zip(&ffn) {
+        *a += *b;
+    }
+    let last = ref_rmsnorm(&h[(s - 1) * d..s * d], fn_w, 1, d, eps, false);
+    ref_linear(&last, lm_w, None, 1, d, v)
+}
+
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+fn verify_32_step_decode_graph<B: Backend>(
+    model: &Arc<BlueprintDecoderModel<B>>,
+    prompt: &[u32],
+    label: &str,
+) {
+    let mut sess = model
+        .new_session(64, SamplerConfig::greedy())
+        .expect("graph session");
+    let mut tok = sess.prefill(prompt).expect("graph prefill");
+    let t0 = Instant::now();
+    for _ in 0..32 {
+        tok = sess.decode_step().expect("graph decode");
+    }
+    let elapsed = t0.elapsed().as_secs_f64();
+    let stats = sess.graph_stats();
+    assert_eq!(sess.seq_len(), prompt.len() + 32);
+    assert_eq!(stats.capture_fallbacks, 0, "{label}: {stats:?}");
+    #[cfg(feature = "cuda")]
+    {
+        assert_eq!(
+            stats.captures, 1,
+            "{label}: expected single CUDA Graph capture, got {stats:?}"
+        );
+        assert!(
+            stats.replays >= 30,
+            "{label}: expected CUDA Graph replays >= 30, got {stats:?}"
+        );
+    }
+    let _ = (elapsed, tok, label);
+}
+
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+fn build_qwen3_quant_fixture(mode: &str) -> DecoderFixture {
+    let dir = TempDir::new().expect("tempdir");
+    // Use head_dim = 64 and multiples of 128 so Block-FP8, NVFP4, GGUF Q8_0, and Marlin all hit
+    // their native fused GPU kernels + constant-key DecodeStepGraph replay!
+    let (v, d, nh, nkv, hd, inter) = (64, 128, 2, 1, 64, 256);
+    let q_dim = nh * hd;
+    let kv_dim = nkv * hd;
+    let theta = 1_000_000.0_f32;
+    let eps = 1e-6_f32;
+    let mut rng = Lcg::new(match mode {
+        "block_fp8" => 0xF800_1234,
+        "nvfp4" => 0x4F04_5678,
+        _ => 0x8080_9ABC,
+    });
+
+    let emb = rng.vec(v * d, 0.15);
+    let in_nw = vec![1.02_f32; d];
+    let qn = vec![0.99_f32; hd];
+    let kn = vec![1.01_f32; hd];
+    let pre_ffn_nw = vec![0.98_f32; d];
+    let fn_w = vec![1.03_f32; d];
+
+    let raw_wq = rng.vec(q_dim * d, 0.08);
+    let raw_wk = rng.vec(kv_dim * d, 0.08);
+    let raw_wv = rng.vec(kv_dim * d, 0.08);
+    let raw_wo = rng.vec(d * q_dim, 0.08);
+    let raw_wg = rng.vec(inter * d, 0.08);
+    let raw_wu = rng.vec(inter * d, 0.08);
+    let raw_wd = rng.vec(d * inter, 0.08);
+    let raw_lm = rng.vec(v * d, 0.08);
+
+    let (wq, wk, wv, wo, wg, wu, wd, lm_w) = match mode {
+        "block_fp8" => {
+            let cfg = format!(
+                r#"{{"model_type":"qwen3","vocab_size":{v},"hidden_size":{d},"intermediate_size":{inter},"num_hidden_layers":1,"num_attention_heads":{nh},"num_key_value_heads":{nkv},"head_dim":{hd},"rms_norm_eps":{eps},"rope_theta":{theta},"max_position_embeddings":128,"tie_word_embeddings":false}}"#
+            );
+            std::fs::write(dir.path().join("config.json"), cfg).expect("cfg");
+            let mut raw = BTreeMap::new();
+            raw.insert(
+                "model.embed_tokens.weight".into(),
+                (Dtype::BF16, vec![v, d], f32_vec_to_bf16_bytes(&emb)),
+            );
+            raw.insert(
+                "model.layers.0.input_layernorm.weight".into(),
+                (Dtype::BF16, vec![d], f32_vec_to_bf16_bytes(&in_nw)),
+            );
+            raw.insert(
+                "model.layers.0.self_attn.q_norm.weight".into(),
+                (Dtype::BF16, vec![hd], f32_vec_to_bf16_bytes(&qn)),
+            );
+            raw.insert(
+                "model.layers.0.self_attn.k_norm.weight".into(),
+                (Dtype::BF16, vec![hd], f32_vec_to_bf16_bytes(&kn)),
+            );
+            raw.insert(
+                "model.layers.0.post_attention_layernorm.weight".into(),
+                (Dtype::BF16, vec![d], f32_vec_to_bf16_bytes(&pre_ffn_nw)),
+            );
+            raw.insert(
+                "model.norm.weight".into(),
+                (Dtype::BF16, vec![d], f32_vec_to_bf16_bytes(&fn_w)),
+            );
+            let mut put_fp8 = |prefix: &str, n: usize, k: usize, vals: &[f32]| -> Vec<f32> {
+                let (w_bytes, sc_f32) =
+                    quantize_f32_to_block_fp8_e4m3(vals, n, k, 128, 128).expect("fp8 quant");
+                let sc_bytes: Vec<u8> = sc_f32.iter().flat_map(|s| s.to_le_bytes()).collect();
+                let sn = n.div_ceil(128);
+                let sk = k.div_ceil(128);
+                raw.insert(
+                    format!("{prefix}.weight"),
+                    (Dtype::F8_E4M3, vec![n, k], w_bytes.clone()),
+                );
+                raw.insert(
+                    format!("{prefix}.weight_scale_inv"),
+                    (Dtype::F32, vec![sn, sk], sc_bytes),
+                );
+                dequantize_block_fp8_e4m3_to_f32(&w_bytes, &sc_f32, n, k, 128, 128)
+                    .expect("fp8 deq")
+            };
+            let wq = put_fp8("model.layers.0.self_attn.q_proj", q_dim, d, &raw_wq);
+            let wk = put_fp8("model.layers.0.self_attn.k_proj", kv_dim, d, &raw_wk);
+            let wv = put_fp8("model.layers.0.self_attn.v_proj", kv_dim, d, &raw_wv);
+            let wo = put_fp8("model.layers.0.self_attn.o_proj", d, q_dim, &raw_wo);
+            let wg = put_fp8("model.layers.0.mlp.gate_proj", inter, d, &raw_wg);
+            let wu = put_fp8("model.layers.0.mlp.up_proj", inter, d, &raw_wu);
+            let wd = put_fp8("model.layers.0.mlp.down_proj", d, inter, &raw_wd);
+            let lm = put_fp8("lm_head", v, d, &raw_lm);
+            write_raw_safetensors(dir.path(), &raw);
+            (wq, wk, wv, wo, wg, wu, wd, lm)
+        }
+        "nvfp4" => {
+            let cfg = format!(
+                r#"{{"model_type":"qwen3","vocab_size":{v},"hidden_size":{d},"intermediate_size":{inter},"num_hidden_layers":1,"num_attention_heads":{nh},"num_key_value_heads":{nkv},"head_dim":{hd},"rms_norm_eps":{eps},"rope_theta":{theta},"max_position_embeddings":128,"tie_word_embeddings":false}}"#
+            );
+            std::fs::write(dir.path().join("config.json"), cfg).expect("cfg");
+            let mut raw = BTreeMap::new();
+            raw.insert(
+                "model.embed_tokens.weight".into(),
+                (Dtype::BF16, vec![v, d], f32_vec_to_bf16_bytes(&emb)),
+            );
+            raw.insert(
+                "model.layers.0.input_layernorm.weight".into(),
+                (Dtype::BF16, vec![d], f32_vec_to_bf16_bytes(&in_nw)),
+            );
+            raw.insert(
+                "model.layers.0.self_attn.q_norm.weight".into(),
+                (Dtype::BF16, vec![hd], f32_vec_to_bf16_bytes(&qn)),
+            );
+            raw.insert(
+                "model.layers.0.self_attn.k_norm.weight".into(),
+                (Dtype::BF16, vec![hd], f32_vec_to_bf16_bytes(&kn)),
+            );
+            raw.insert(
+                "model.layers.0.post_attention_layernorm.weight".into(),
+                (Dtype::BF16, vec![d], f32_vec_to_bf16_bytes(&pre_ffn_nw)),
+            );
+            raw.insert(
+                "model.norm.weight".into(),
+                (Dtype::BF16, vec![d], f32_vec_to_bf16_bytes(&fn_w)),
+            );
+            let mut put_nvfp4 = |prefix: &str, n: usize, k: usize, seed: u64| -> Vec<f32> {
+                let mut lcg = Lcg::new(seed);
+                let pk_len = n * (k / 2);
+                let sc_len = n * (k / 16);
+                let mut packed = Vec::with_capacity(pk_len);
+                for _ in 0..pk_len {
+                    lcg.next_f32(1.0);
+                    let lo = ((lcg.0 >> 32) & 0x0F) as u8;
+                    let hi = ((lcg.0 >> 36) & 0x0F) as u8;
+                    packed.push((hi << 4) | lo);
+                }
+                // Small positive F8_E4M3 scales (`0x28` = 0.25, `0x24` = 0.1875)
+                let scales: Vec<u8> = (0..sc_len)
+                    .map(|i| if i % 2 == 0 { 0x28 } else { 0x24 })
+                    .collect();
+                let outer_scale = 0.0625_f32;
+                raw.insert(
+                    format!("{prefix}.weight"),
+                    (Dtype::U8, vec![n, k / 2], packed.clone()),
+                );
+                raw.insert(
+                    format!("{prefix}.weight_scale"),
+                    (Dtype::F8_E4M3, vec![n, k / 16], scales.clone()),
+                );
+                raw.insert(
+                    format!("{prefix}.weight_scale_2"),
+                    (Dtype::F32, vec![1], outer_scale.to_le_bytes().to_vec()),
+                );
+                dequantize_nvfp4_block16_to_f32(&packed, &scales, outer_scale, n, k)
+                    .expect("nvfp4 deq")
+            };
+            let wq = put_nvfp4("model.layers.0.self_attn.q_proj", q_dim, d, 11);
+            let wk = put_nvfp4("model.layers.0.self_attn.k_proj", kv_dim, d, 12);
+            let wv = put_nvfp4("model.layers.0.self_attn.v_proj", kv_dim, d, 13);
+            let wo = put_nvfp4("model.layers.0.self_attn.o_proj", d, q_dim, 14);
+            let wg = put_nvfp4("model.layers.0.mlp.gate_proj", inter, d, 15);
+            let wu = put_nvfp4("model.layers.0.mlp.up_proj", inter, d, 16);
+            let wd = put_nvfp4("model.layers.0.mlp.down_proj", d, inter, 17);
+            let lm = put_nvfp4("lm_head", v, d, 18);
+            write_raw_safetensors(dir.path(), &raw);
+            (wq, wk, wv, wo, wg, wu, wd, lm)
+        }
+        _ => {
+            // Pure GGUF v3 checkpoint with ZERO `config.json` and native `Q8_0` linear projections!
+            let f32_bytes =
+                |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+            let mut tensors: Vec<(&str, Vec<u64>, GgmlType, Vec<u8>)> = vec![
+                (
+                    "token_embd.weight",
+                    vec![d as u64, v as u64],
+                    GgmlType::F32,
+                    f32_bytes(&emb),
+                ),
+                (
+                    "blk.0.attn_norm.weight",
+                    vec![d as u64],
+                    GgmlType::F32,
+                    f32_bytes(&in_nw),
+                ),
+                (
+                    "blk.0.attn_q_norm.weight",
+                    vec![hd as u64],
+                    GgmlType::F32,
+                    f32_bytes(&qn),
+                ),
+                (
+                    "blk.0.attn_k_norm.weight",
+                    vec![hd as u64],
+                    GgmlType::F32,
+                    f32_bytes(&kn),
+                ),
+                (
+                    "blk.0.ffn_norm.weight",
+                    vec![d as u64],
+                    GgmlType::F32,
+                    f32_bytes(&pre_ffn_nw),
+                ),
+                (
+                    "output_norm.weight",
+                    vec![d as u64],
+                    GgmlType::F32,
+                    f32_bytes(&fn_w),
+                ),
+            ];
+            let mut put_q8 = |name: &'static str, n: usize, k: usize, vals: &[f32]| -> Vec<f32> {
+                let qbytes = quantize_f32_to_q8_0_bytes(vals);
+                let deq =
+                    dequantize_gguf_bytes_to_f32(GgmlType::Q8_0, &qbytes, n * k).expect("q8_0 deq");
+                tensors.push((name, vec![k as u64, n as u64], GgmlType::Q8_0, qbytes));
+                deq
+            };
+            let wq = put_q8("blk.0.attn_q.weight", q_dim, d, &raw_wq);
+            let wk = put_q8("blk.0.attn_k.weight", kv_dim, d, &raw_wk);
+            let wv = put_q8("blk.0.attn_v.weight", kv_dim, d, &raw_wv);
+            let wo = put_q8("blk.0.attn_output.weight", d, q_dim, &raw_wo);
+            let wg = put_q8("blk.0.ffn_gate.weight", inter, d, &raw_wg);
+            let wu = put_q8("blk.0.ffn_up.weight", inter, d, &raw_wu);
+            let wd = put_q8("blk.0.ffn_down.weight", d, inter, &raw_wd);
+            let lm = put_q8("output.weight", v, d, &raw_lm);
+
+            write_gguf_v3_file(
+                &dir.path().join("qwen3-q8_0.gguf"),
+                &[("general.architecture", "qwen3")],
+                &[
+                    ("qwen3.embedding_length", d as u32),
+                    ("qwen3.block_count", 1),
+                    ("qwen3.attention.head_count", nh as u32),
+                    ("qwen3.attention.head_count_kv", nkv as u32),
+                    ("qwen3.attention.key_length", hd as u32),
+                    ("qwen3.feed_forward_length", inter as u32),
+                    ("qwen3.context_length", 128),
+                    ("qwen3.vocab_size", v as u32),
+                ],
+                &[
+                    ("qwen3.attention.layer_norm_rms_epsilon", eps),
+                    ("qwen3.rope.freq_base", theta),
+                ],
+                &tensors,
+            );
+            (wq, wk, wv, wo, wg, wu, wd, lm)
+        }
+    };
+
+    let prompt = vec![3_u32, 11, 27];
+    let decode_tokens = vec![5_u32, 19, 31, 42];
+    let eval = |seq: &[u32]| {
+        eval_qwen3_dense_ref(
+            seq,
+            v,
+            d,
+            nh,
+            nkv,
+            hd,
+            inter,
+            eps,
+            theta,
+            &emb,
+            &in_nw,
+            &wq,
+            &wk,
+            &wv,
+            &wo,
+            &qn,
+            &kn,
+            &pre_ffn_nw,
+            &wg,
+            &wu,
+            &wd,
+            &fn_w,
+            &lm_w,
+        )
+    };
+    let ref_prefill_logits = eval(&prompt);
+    let mut running = prompt.clone();
+    let mut ref_decode_logits = Vec::new();
+    for &tok in &decode_tokens {
+        running.push(tok);
+        ref_decode_logits.push(eval(&running));
+    }
+    DecoderFixture {
+        dir,
+        prompt,
+        decode_tokens,
+        ref_prefill_logits,
+        ref_decode_logits,
+    }
+}
+
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+#[test]
+fn test_blueprint_block_fp8_gguf_q8_nvfp4_and_marlin_parity_with_graph_replay() {
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    let dev = Arc::new(tensa_metal::MetalContext::new().expect("metal"));
+    #[cfg(feature = "cuda")]
+    let dev = Arc::new(tensa_cuda::CudaContext::open().expect("cuda"));
+
+    // 1. 2D Block-FP8 + GGUF Q8_0 (zero-config.json) + NVFP4 [1,16] exact parity + 32-step graph
+    for mode in ["block_fp8", "gguf_q8_0", "nvfp4"] {
+        let fx = build_qwen3_quant_fixture(mode);
+        let model = Arc::new(
+            BlueprintDecoderModel::load_from_dir(
+                Arc::clone(&dev),
+                fx.dir.path(),
+                LoadTimeQuantBits::None,
+            )
+            .unwrap_or_else(|e| panic!("load {mode} failed: {e}")),
+        );
+        let mut session = model
+            .new_session(64, SamplerConfig::greedy())
+            .expect("new session");
+        let pre = session.prefill_logits(&fx.prompt).expect("prefill");
+        let pre_err = max_abs_diff(&pre, &fx.ref_prefill_logits);
+        assert!(
+            pre_err < 2e-2,
+            "{mode} prefill parity error {pre_err} >= 2e-2"
+        );
+        assert_eq!(
+            argmax(&pre),
+            argmax(&fx.ref_prefill_logits),
+            "{mode} prefill argmax mismatch"
+        );
+        let mut max_dec_err = 0.0_f32;
+        for (step, (&tok, ref_logits)) in fx
+            .decode_tokens
+            .iter()
+            .zip(&fx.ref_decode_logits)
+            .enumerate()
+        {
+            let got = session.decode_step_logits(tok).expect("decode step");
+            let err = max_abs_diff(&got, ref_logits);
+            max_dec_err = max_dec_err.max(err);
+            assert!(
+                err < 2e-2,
+                "{mode} decode step {step} parity error {err} >= 2e-2"
+            );
+            assert_eq!(
+                argmax(&got),
+                argmax(ref_logits),
+                "{mode} decode step {step} argmax mismatch"
+            );
+        }
+        let _ = (pre_err, max_dec_err);
+        verify_32_step_decode_graph(&model, &fx.prompt, mode);
+    }
+
+    // 2. Load-time MLX / Marlin Q8 & Q4 quantization + 32-step CUDA Graph replay
+    let fx_bf16 = build_qwen3_dense_fixture();
+    for (label, qbits, max_tol) in [
+        ("marlin_q8", LoadTimeQuantBits::Q8, 2.5e-2_f32),
+        ("marlin_q4", LoadTimeQuantBits::Q4, 0.25_f32),
+    ] {
+        let model = Arc::new(
+            BlueprintDecoderModel::load_from_dir(Arc::clone(&dev), fx_bf16.dir.path(), qbits)
+                .unwrap_or_else(|e| panic!("load {label} failed: {e}")),
+        );
+        let mut sess = model
+            .new_session(64, SamplerConfig::greedy())
+            .expect("quant session");
+        let pre = sess.prefill_logits(&fx_bf16.prompt).expect("quant prefill");
+        let err = max_abs_diff(&pre, &fx_bf16.ref_prefill_logits);
+        assert!(err < max_tol, "{label} prefill err {err} >= {max_tol}");
+        if qbits == LoadTimeQuantBits::Q8 {
+            assert_eq!(argmax(&pre), argmax(&fx_bf16.ref_prefill_logits));
+        }
+        verify_32_step_decode_graph(&model, &fx_bf16.prompt, label);
+    }
+}
+
+#[test]
+fn test_blueprint_runtime_lora_overlay_parity_cpu_and_gpu() {
+    let fx = build_qwen3_dense_fixture();
+    let d = 128_usize;
+    let inter = 192_usize;
+    let rank = 8_usize;
+    let scale = 0.5_f32;
+
+    let mut rng = Lcg::new(0x10CA_BEEF);
+    let q_a = rng.vec(rank * d, 0.12);
+    let q_b = rng.vec(d * rank, 0.12);
+    let g_a = rng.vec(rank * d, 0.12);
+    let g_b = rng.vec(inter * rank, 0.12);
+
+    let build_overlay = |dev: &dyn std::any::Any| {
+        let _ = dev;
+    };
+    let _ = build_overlay;
+
+    // CPU reference with RuntimeLoraOverlay mounted
+    let cpu = Arc::new(CpuContext::new());
+    let mut cpu_lora = BlueprintLoraOverlay::new(1);
+    cpu_lora
+        .insert(
+            0,
+            BlueprintLoraTarget::QProj,
+            RuntimeLoraOverlay::from_f32_slices(cpu.as_ref(), &q_a, &q_b, d, d, rank, scale)
+                .expect("cpu q lora"),
+        )
+        .expect("insert q");
+    cpu_lora
+        .insert(
+            0,
+            BlueprintLoraTarget::GateProj,
+            RuntimeLoraOverlay::from_f32_slices(cpu.as_ref(), &g_a, &g_b, inter, d, rank, scale)
+                .expect("cpu gate lora"),
+        )
+        .expect("insert gate");
+    let cpu_lora = Arc::new(cpu_lora);
+
+    let model_cpu = Arc::new(
+        BlueprintDecoderModel::load_from_dir_with_library(
+            cpu,
+            None,
+            fx.dir.path(),
+            LoadTimeQuantBits::None,
+        )
+        .expect("cpu model"),
+    );
+    let mut cpu_sess = model_cpu
+        .new_session(64, SamplerConfig::greedy())
+        .expect("cpu sess");
+    let base_cpu = cpu_sess.prefill_logits(&fx.prompt).expect("base cpu");
+    cpu_sess
+        .set_lora_overlay(Some(Arc::clone(&cpu_lora)))
+        .expect("mount cpu lora");
+    let lora_cpu = cpu_sess.prefill_logits(&fx.prompt).expect("lora cpu");
+    let lora_cpu_dec = cpu_sess
+        .decode_step_logits(fx.decode_tokens[0])
+        .expect("lora cpu dec");
+    assert!(
+        max_abs_diff(&base_cpu, &lora_cpu) > 1e-3,
+        "LoRA overlay must visibly alter logits"
+    );
+    // Clearing LoRA restores exact base logits.
+    cpu_sess.set_lora_overlay(None).expect("clear cpu lora");
+    let restored_cpu = cpu_sess.prefill_logits(&fx.prompt).expect("restored cpu");
+    assert_eq!(base_cpu, restored_cpu);
+
+    #[cfg(any(target_os = "macos", feature = "cuda"))]
+    {
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        let dev = Arc::new(tensa_metal::MetalContext::new().expect("metal"));
+        #[cfg(feature = "cuda")]
+        let dev = Arc::new(tensa_cuda::CudaContext::open().expect("cuda"));
+
+        let mut gpu_lora = BlueprintLoraOverlay::new(1);
+        gpu_lora
+            .insert(
+                0,
+                BlueprintLoraTarget::QProj,
+                RuntimeLoraOverlay::from_f32_slices(dev.as_ref(), &q_a, &q_b, d, d, rank, scale)
+                    .expect("gpu q lora"),
+            )
+            .expect("insert q");
+        gpu_lora
+            .insert(
+                0,
+                BlueprintLoraTarget::GateProj,
+                RuntimeLoraOverlay::from_f32_slices(
+                    dev.as_ref(),
+                    &g_a,
+                    &g_b,
+                    inter,
+                    d,
+                    rank,
+                    scale,
+                )
+                .expect("gpu gate lora"),
+            )
+            .expect("insert gate");
+        let gpu_lora = Arc::new(gpu_lora);
+
+        let model_gpu = Arc::new(
+            BlueprintDecoderModel::load_from_dir(
+                Arc::clone(&dev),
+                fx.dir.path(),
+                LoadTimeQuantBits::None,
+            )
+            .expect("gpu model"),
+        );
+        let mut gpu_sess = model_gpu
+            .new_session(64, SamplerConfig::greedy())
+            .expect("gpu sess");
+        gpu_sess
+            .set_lora_overlay(Some(Arc::clone(&gpu_lora)))
+            .expect("mount gpu lora");
+        let lora_gpu = gpu_sess.prefill_logits(&fx.prompt).expect("lora gpu");
+        let lora_gpu_dec = gpu_sess
+            .decode_step_logits(fx.decode_tokens[0])
+            .expect("lora gpu dec");
+        let pre_err = max_abs_diff(&lora_gpu, &lora_cpu);
+        let dec_err = max_abs_diff(&lora_gpu_dec, &lora_cpu_dec);
+        assert!(
+            pre_err < 1e-2,
+            "GPU vs CPU RuntimeLoraOverlay prefill error {pre_err} >= 1e-2"
+        );
+        assert!(
+            dec_err < 1e-2,
+            "GPU vs CPU RuntimeLoraOverlay decode error {dec_err} >= 1e-2"
+        );
+
+        // Verify 32-step decode graph replay works cleanly with LoRA mounted too!
+        let mut graph_sess = model_gpu
+            .new_session(64, SamplerConfig::greedy())
+            .expect("gpu lora graph sess");
+        graph_sess
+            .set_lora_overlay(Some(gpu_lora))
+            .expect("mount lora");
+        let _ = graph_sess.prefill(&fx.prompt).expect("lora graph prefill");
+        for _ in 0..32 {
+            let _ = graph_sess.decode_step().expect("lora graph decode");
+        }
+        assert_eq!(graph_sess.graph_stats().capture_fallbacks, 0);
+        #[cfg(feature = "cuda")]
+        assert!(
+            graph_sess.graph_stats().replays >= 30,
+            "expected CUDA Graph replays >= 30 with LoRA, got {:?}",
+            graph_sess.graph_stats()
+        );
+    }
+}
+
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+#[test]
+fn test_encoder_block_fp8_and_q8_parity_gpu() {
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    let dev = Arc::new(tensa_metal::MetalContext::new().expect("metal"));
+    #[cfg(feature = "cuda")]
+    let dev = Arc::new(tensa_cuda::CudaContext::open().expect("cuda"));
+
+    // 1. Load-time Q8 on XLM-R BGE-M3 + BGE-Reranker
+    let fx = build_xlmr_fixture();
+    let enc_q8 =
+        BidirectionalEncoder::load_from_dir(Arc::clone(&dev), fx.dir.path(), LoadTimeQuantBits::Q8)
+            .expect("load Q8 encoder");
+    let cls_q8 = enc_q8
+        .encode_embeddings(&fx.tokens, PoolingMode::Cls, true)
+        .expect("cls q8");
+    let err_q8 = max_abs_diff(&cls_q8, &fx.ref_cls_norm);
+    assert!(err_q8 < 2e-2, "XLM-R Q8 CLS error {err_q8} >= 2e-2");
+    let rr_q8 = enc_q8
+        .score_cross_encoder_detailed(&fx.tokens)
+        .expect("rr q8");
+    assert!(
+        (rr_q8.raw_logit - fx.ref_logit).abs() < 3e-2,
+        "XLM-R Q8 rerank logit diff {}",
+        (rr_q8.raw_logit - fx.ref_logit).abs()
+    );
+
+    // 2. Native 2D Block-FP8 XLM-RoBERTa encoder parity
+    let dir = TempDir::new().expect("fp8 encoder dir");
+    let (v, h, heads, hd, inter, max_pos) = (64, 64, 2, 32, 128, 32);
+    let mut rng = Lcg::new(0xE1C0_F801);
+    let cfg = format!(
+        r#"{{"model_type":"xlm-roberta","vocab_size":{v},"hidden_size":{h},"num_hidden_layers":1,"num_attention_heads":{heads},"intermediate_size":{inter},"max_position_embeddings":{max_pos},"type_vocab_size":1,"pad_token_id":1,"layer_norm_eps":1e-5}}"#
+    );
+    std::fs::write(dir.path().join("config.json"), cfg).expect("cfg");
+    let w_emb = rng.vec(v * h, 0.2);
+    let p_emb = rng.vec(max_pos * h, 0.1);
+    let tt_emb = rng.vec(h, 0.05);
+    let ones_h = vec![1.0_f32; h];
+    let zeros_h = vec![0.0_f32; h];
+
+    let mut raw = BTreeMap::new();
+    raw.insert(
+        "embeddings.word_embeddings.weight".into(),
+        (Dtype::BF16, vec![v, h], f32_vec_to_bf16_bytes(&w_emb)),
+    );
+    raw.insert(
+        "embeddings.position_embeddings.weight".into(),
+        (Dtype::BF16, vec![max_pos, h], f32_vec_to_bf16_bytes(&p_emb)),
+    );
+    raw.insert(
+        "embeddings.token_type_embeddings.weight".into(),
+        (Dtype::BF16, vec![1, h], f32_vec_to_bf16_bytes(&tt_emb)),
+    );
+    for norm_prefix in [
+        "embeddings.LayerNorm",
+        "encoder.layer.0.attention.output.LayerNorm",
+        "encoder.layer.0.output.LayerNorm",
+    ] {
+        raw.insert(
+            format!("{norm_prefix}.weight"),
+            (Dtype::BF16, vec![h], f32_vec_to_bf16_bytes(&ones_h)),
+        );
+        raw.insert(
+            format!("{norm_prefix}.bias"),
+            (Dtype::BF16, vec![h], f32_vec_to_bf16_bytes(&zeros_h)),
+        );
+    }
+    let mut put_fp8_lin = |prefix: &str, n: usize, k: usize| -> (Vec<f32>, Vec<f32>) {
+        let w = rng.vec(n * k, 0.15);
+        let b = rng.vec(n, 0.03);
+        let (wb, sc) = quantize_f32_to_block_fp8_e4m3(&w, n, k, 128, 128).expect("fp8");
+        let sc_bytes: Vec<u8> = sc.iter().flat_map(|s| s.to_le_bytes()).collect();
+        raw.insert(
+            format!("{prefix}.weight"),
+            (Dtype::F8_E4M3, vec![n, k], wb.clone()),
+        );
+        raw.insert(
+            format!("{prefix}.weight_scale_inv"),
+            (Dtype::F32, vec![n.div_ceil(128), k.div_ceil(128)], sc_bytes),
+        );
+        raw.insert(
+            format!("{prefix}.bias"),
+            (Dtype::BF16, vec![n], f32_vec_to_bf16_bytes(&b)),
+        );
+        let deq = dequantize_block_fp8_e4m3_to_f32(&wb, &sc, n, k, 128, 128).expect("deq");
+        (deq, b)
+    };
+    let (wq, bq) = put_fp8_lin("encoder.layer.0.attention.self.query", h, h);
+    let (wk, bk) = put_fp8_lin("encoder.layer.0.attention.self.key", h, h);
+    let (wv, bv) = put_fp8_lin("encoder.layer.0.attention.self.value", h, h);
+    let (wo, bo) = put_fp8_lin("encoder.layer.0.attention.output.dense", h, h);
+    let (wi, bi) = put_fp8_lin("encoder.layer.0.intermediate.dense", inter, h);
+    let (w2, b2) = put_fp8_lin("encoder.layer.0.output.dense", h, inter);
+    write_raw_safetensors(dir.path(), &raw);
+
+    let tokens = vec![0_u32, 4, 15, 28, 2];
+    let s = tokens.len();
+    let mut x = vec![0.0_f32; s * h];
+    for (i, &tok) in tokens.iter().enumerate() {
+        let pos = 2 + i;
+        for d in 0..h {
+            x[i * h + d] = w_emb[tok as usize * h + d] + p_emb[pos * h + d] + tt_emb[d];
+        }
+    }
+    x = ref_layernorm(&x, &ones_h, &zeros_h, s, h, 1e-5);
+    let q = ref_linear(&x, &wq, Some(&bq), s, h, h);
+    let k = ref_linear(&x, &wk, Some(&bk), s, h, h);
+    let vv = ref_linear(&x, &wv, Some(&bv), s, h, h);
+    let att = ref_sdpa(
+        &q,
+        &k,
+        &vv,
+        s,
+        heads,
+        heads,
+        hd,
+        1.0 / (hd as f32).sqrt(),
+        false,
+        None,
+    );
+    let proj = ref_linear(&att, &wo, Some(&bo), s, h, h);
+    let x1: Vec<f32> = x.iter().zip(&proj).map(|(a, b)| a + b).collect();
+    let h1 = ref_layernorm(&x1, &ones_h, &zeros_h, s, h, 1e-5);
+    let mid: Vec<f32> = ref_linear(&h1, &wi, Some(&bi), s, h, inter)
+        .into_iter()
+        .map(ref_gelu)
+        .collect();
+    let mlp = ref_linear(&mid, &w2, Some(&b2), s, inter, h);
+    let x2: Vec<f32> = h1.iter().zip(&mlp).map(|(a, b)| a + b).collect();
+    let out = ref_layernorm(&x2, &ones_h, &zeros_h, s, h, 1e-5);
+    let ref_cls = ref_l2_norm(out[..h].to_vec());
+
+    let enc_fp8 = BidirectionalEncoder::load_from_dir(dev, dir.path(), LoadTimeQuantBits::None)
+        .expect("load fp8 encoder");
+    let got_fp8 = enc_fp8
+        .encode_embeddings(&tokens, PoolingMode::Cls, true)
+        .expect("encode fp8");
+    let fp8_err = max_abs_diff(&got_fp8, &ref_cls);
+    assert!(
+        fp8_err < 1e-2,
+        "XLM-R Block-FP8 CLS error {fp8_err} >= 1e-2"
+    );
 }

@@ -4,10 +4,11 @@
 
 use half::bf16;
 use tensa_core::Backend;
-use tensa_ops::SharedLinearWeight;
+use tensa_ops::{RuntimeLoraOverlay, SharedLinearWeight};
 
 use super::{
     exec::host_softmax_topk,
+    lora::{BlueprintLoraOverlay, LayerLoraOverlay},
     spec::{ChannelMixerSpec, DecoderBlueprint, MoeRouterSpec, PosEncodingSpec},
     weights::{BlueprintWeights, ChannelWeights, DenseFfnWeights, ProjWeight},
 };
@@ -76,6 +77,7 @@ fn rmsnorm_rows(x: &[f32], w: &[f32], rows: usize, dim: usize, eps: f32) -> Vec<
 fn linear_proj_cpu<B: Backend>(
     dev: &B,
     proj: &ProjWeight<B>,
+    lora: Option<&RuntimeLoraOverlay<B>>,
     x: &[f32],
     m: usize,
 ) -> Result<Vec<f32>> {
@@ -108,23 +110,71 @@ fn linear_proj_cpu<B: Backend>(
             y[r * out_dim + c] = round_bf16(sum);
         }
     }
+    if let Some(ov) = lora
+        && ov.scale != 0.0
+    {
+        let a = read_bf16(dev, &ov.lora_a, ov.rank * in_dim)?;
+        let b = read_bf16(dev, &ov.lora_b, out_dim * ov.rank)?;
+        let mut low = vec![0.0_f32; m * ov.rank];
+        for r in 0..m {
+            let xr = &x[r * in_dim..(r + 1) * in_dim];
+            for k in 0..ov.rank {
+                let ar = &a[k * in_dim..(k + 1) * in_dim];
+                let mut acc = 0.0_f32;
+                for (&xv, &av) in xr.iter().zip(ar) {
+                    acc += xv * av;
+                }
+                low[r * ov.rank + k] = acc * ov.scale;
+            }
+        }
+        for r in 0..m {
+            let lr = &low[r * ov.rank..(r + 1) * ov.rank];
+            for c in 0..out_dim {
+                let br = &b[c * ov.rank..(c + 1) * ov.rank];
+                let mut delta = 0.0_f32;
+                for (&lv, &bv) in lr.iter().zip(br) {
+                    delta += lv * bv;
+                }
+                y[r * out_dim + c] = round_bf16(y[r * out_dim + c] + delta);
+            }
+        }
+    }
     Ok(y)
 }
 
 fn dense_ffn_cpu<B: Backend>(
     dev: &B,
     ffn: &DenseFfnWeights<B>,
+    layer_lora: Option<&LayerLoraOverlay<B>>,
     x: &[f32],
     m: usize,
     is_geglu: bool,
 ) -> Result<Vec<f32>> {
-    let mut g = linear_proj_cpu(dev, &ffn.gate_proj, x, m)?;
-    let u = linear_proj_cpu(dev, &ffn.up_proj, x, m)?;
+    let mut g = linear_proj_cpu(
+        dev,
+        &ffn.gate_proj,
+        layer_lora.and_then(|l| l.gate_proj.as_ref()),
+        x,
+        m,
+    )?;
+    let u = linear_proj_cpu(
+        dev,
+        &ffn.up_proj,
+        layer_lora.and_then(|l| l.up_proj.as_ref()),
+        x,
+        m,
+    )?;
     for (gv, &uv) in g.iter_mut().zip(&u) {
         let act = if is_geglu { gelu_tanh(*gv) } else { silu(*gv) };
         *gv = round_bf16(act * uv);
     }
-    linear_proj_cpu(dev, &ffn.down_proj, &g, m)
+    linear_proj_cpu(
+        dev,
+        &ffn.down_proj,
+        layer_lora.and_then(|l| l.down_proj.as_ref()),
+        &g,
+        m,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -170,6 +220,7 @@ pub(crate) fn forward_cpu<B: Backend>(
     dev: &B,
     bp: &DecoderBlueprint,
     weights: &BlueprintWeights<B>,
+    lora: Option<&BlueprintLoraOverlay<B>>,
     kv_cache: &mut UnifiedKvCache<B>,
     tokens: &[u32],
     start_pos: usize,
@@ -198,9 +249,28 @@ pub(crate) fn forward_cpu<B: Backend>(
         let kv_dim = n_kv * hd;
         let gqa_ratio = n_heads / n_kv;
 
-        let mut q = linear_proj_cpu(dev, &lw.attn.q_proj, &normed, m)?;
-        let mut k = linear_proj_cpu(dev, &lw.attn.k_proj, &normed, m)?;
-        let v = linear_proj_cpu(dev, &lw.attn.v_proj, &normed, m)?;
+        let layer_lora = lora.and_then(|lo| lo.layer(l_idx));
+        let mut q = linear_proj_cpu(
+            dev,
+            &lw.attn.q_proj,
+            layer_lora.and_then(|l| l.q_proj.as_ref()),
+            &normed,
+            m,
+        )?;
+        let mut k = linear_proj_cpu(
+            dev,
+            &lw.attn.k_proj,
+            layer_lora.and_then(|l| l.k_proj.as_ref()),
+            &normed,
+            m,
+        )?;
+        let v = linear_proj_cpu(
+            dev,
+            &lw.attn.v_proj,
+            layer_lora.and_then(|l| l.v_proj.as_ref()),
+            &normed,
+            m,
+        )?;
 
         if let (Some(qn_buf), Some(kn_buf)) = (&lw.attn.q_norm, &lw.attn.k_norm) {
             let qnw = read_bf16(dev, qn_buf, hd)?;
@@ -264,7 +334,13 @@ pub(crate) fn forward_cpu<B: Backend>(
             }
         }
 
-        let mut o_out = linear_proj_cpu(dev, &lw.attn.o_proj, &attn_out, m)?;
+        let mut o_out = linear_proj_cpu(
+            dev,
+            &lw.attn.o_proj,
+            layer_lora.and_then(|l| l.o_proj.as_ref()),
+            &attn_out,
+            m,
+        )?;
         if layer_bp.norm_placement == NormPlacement::PreAndPostNorm
             && let Some(ref pan_buf) = lw.post_attn_norm
         {
@@ -280,10 +356,10 @@ pub(crate) fn forward_cpu<B: Backend>(
 
         let mut ffn_out = match (&layer_bp.channel_mixer, &lw.channel) {
             (ChannelMixerSpec::DenseSwiGlu { .. }, ChannelWeights::Dense(ffn)) => {
-                dense_ffn_cpu(dev, ffn, &ffn_in, m, false)?
+                dense_ffn_cpu(dev, ffn, layer_lora, &ffn_in, m, false)?
             }
             (ChannelMixerSpec::DenseGeGlu { .. }, ChannelWeights::Dense(ffn)) => {
-                dense_ffn_cpu(dev, ffn, &ffn_in, m, true)?
+                dense_ffn_cpu(dev, ffn, layer_lora, &ffn_in, m, true)?
             }
             (
                 ChannelMixerSpec::SparseMoe {
@@ -350,7 +426,7 @@ pub(crate) fn forward_cpu<B: Backend>(
                 let w_down = read_bf16(dev, &moe_w.w_down_bank, e * d * ie)?;
 
                 let mut out = if let Some(ref sh) = moe_w.shared_expert {
-                    dense_ffn_cpu(dev, sh, &ffn_in, m, false)?
+                    dense_ffn_cpu(dev, sh, None, &ffn_in, m, false)?
                 } else {
                     vec![0.0_f32; m * d]
                 };

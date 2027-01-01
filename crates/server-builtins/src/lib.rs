@@ -11,6 +11,9 @@
 #[cfg(feature = "asr")]
 #[doc(hidden)]
 pub mod asr;
+#[cfg(feature = "blueprint")]
+#[doc(hidden)]
+pub mod blueprint_lm;
 #[cfg(feature = "train")]
 #[doc(hidden)]
 pub mod causal_lm;
@@ -19,12 +22,14 @@ pub mod causal_lm;
     feature = "gemma4",
     feature = "inkling2",
     feature = "nemotron",
+    feature = "blueprint",
     feature = "mla",
     feature = "train"
 ))]
 pub(crate) mod chat_bridges;
 #[cfg(any(
     feature = "nemotron",
+    feature = "blueprint",
     feature = "mla",
     feature = "gemma4",
     feature = "train",
@@ -78,6 +83,7 @@ pub mod nemotron;
 pub mod plugin;
 #[cfg(any(
     feature = "nemotron",
+    feature = "blueprint",
     feature = "mla",
     feature = "gemma4",
     feature = "train",
@@ -150,6 +156,7 @@ pub(crate) const fn cuda_graph_bucket(b: usize) -> usize {
     feature = "gemma4",
     feature = "inkling2",
     feature = "nemotron",
+    feature = "blueprint",
     feature = "mla",
     feature = "asr",
     feature = "tts",
@@ -166,6 +173,7 @@ use std::sync::Arc;
     feature = "gemma4",
     feature = "inkling2",
     feature = "nemotron",
+    feature = "blueprint",
     feature = "mla",
     feature = "asr",
     feature = "tts",
@@ -177,17 +185,19 @@ use std::sync::Arc;
     feature = "llada3-live",
     feature = "decide",
     feature = "embed",
+    feature = "rerank",
     feature = "train"
 ))]
 pub use adapters::*;
 use axum::Router;
 pub use detectors::{
-    ACE_MUSIC_REQUIRED_FILES, GROOVA_MUSIC_REQUIRED_FILES, all_detectors, hf_cache,
-    is_mla_lm_checkpoint,
+    ACE_MUSIC_REQUIRED_FILES, EncoderCheckpointKind, GROOVA_MUSIC_REQUIRED_FILES, all_detectors,
+    detect_encoder_checkpoint, detect_encoder_checkpoint_with_hint, hf_cache,
+    is_blueprint_lm_checkpoint, is_blueprint_lm_checkpoint_with_hint, is_mla_lm_checkpoint,
 };
 pub use plugin::{
-    MlaLmPlugin, ModelFamilyPlugin, PluginRegisterCtx, PluginRegistry, ZImagePlugin,
-    builtin_registry,
+    BiEncoderEmbedPlugin, BlueprintLmPlugin, CrossEncoderRerankPlugin, MlaLmPlugin,
+    ModelFamilyPlugin, PluginRegisterCtx, PluginRegistry, ZImagePlugin, builtin_registry,
 };
 use tensa_server::{RouterExtensions, TensaServerState, build_unified_router_with_extensions};
 
@@ -213,6 +223,11 @@ pub trait TensaServerStateExt: Sized {
     #[cfg(feature = "nemotron")]
     #[must_use]
     fn with_nemotron_chat(self, nemotron_chat: nemotron::NemotronAppState) -> Self;
+
+    /// Attaches native declarative Blueprint LM chat and metrics state.
+    #[cfg(feature = "blueprint")]
+    #[must_use]
+    fn with_blueprint_chat(self, blueprint_chat: blueprint_lm::BlueprintLmAppState) -> Self;
 
     /// Attaches native MLA-LM (`deepseek_v2` / `deepseek_v3` / `moonlight`) chat and metrics state.
     #[cfg(feature = "mla")]
@@ -270,6 +285,15 @@ impl TensaServerStateExt for TensaServerState {
         self.insert_extension_arc(Arc::clone(&app));
         self.chat_backends
             .push(Arc::new(chat_bridges::NemotronChatBackend::new(app)));
+        self
+    }
+
+    #[cfg(feature = "blueprint")]
+    fn with_blueprint_chat(mut self, blueprint_chat: blueprint_lm::BlueprintLmAppState) -> Self {
+        let app = Arc::new(blueprint_chat);
+        self.insert_extension_arc(Arc::clone(&app));
+        self.chat_backends
+            .push(Arc::new(chat_bridges::BlueprintLmChatBackend::new(app)));
         self
     }
 
@@ -341,6 +365,7 @@ pub fn build_full_platform_router(
     feature = "qwen4",
     feature = "gemma4",
     feature = "inkling2",
+    feature = "blueprint",
     feature = "mla",
     feature = "asr",
     feature = "tts",
@@ -382,6 +407,16 @@ fn apply_builtin_extensions(
     #[cfg(feature = "inkling2")]
     if let Some(ink_state) = state.extension::<inkling2::Inkling2AppState>() {
         let limit = ink_state.max_body_bytes;
+        extensions.max_body_bytes = Some(
+            extensions
+                .max_body_bytes
+                .map_or(limit, |cur| cur.max(limit)),
+        );
+    }
+
+    #[cfg(feature = "blueprint")]
+    if let Some(bp_state) = state.extension::<blueprint_lm::BlueprintLmAppState>() {
+        let limit = bp_state.max_body_bytes;
         extensions.max_body_bytes = Some(
             extensions
                 .max_body_bytes
@@ -452,6 +487,7 @@ fn apply_builtin_extensions(
     feature = "qwen4",
     feature = "gemma4",
     feature = "inkling2",
+    feature = "blueprint",
     feature = "mla",
     feature = "asr",
     feature = "tts",

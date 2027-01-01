@@ -55,6 +55,9 @@ pub(crate) struct BlueprintScratch<B: Backend> {
     pub(crate) moe_shared_gate: Option<B::Buffer>,
     pub(crate) moe_shared_up: Option<B::Buffer>,
     pub(crate) moe_shared_out: Option<B::Buffer>,
+    // Opt-in LoRA scratch buffer (allocated ONLY when RuntimeLoraOverlay is mounted)
+    pub(crate) lora_scratch: Option<B::Buffer>,
+    pub(crate) lora_cap_bytes: usize,
 }
 
 impl<B: Backend> fmt::Debug for BlueprintScratch<B> {
@@ -255,6 +258,8 @@ impl<B: Backend> BlueprintScratch<B> {
             moe_shared_gate,
             moe_shared_up,
             moe_shared_out,
+            lora_scratch: None,
+            lora_cap_bytes: 0,
         })
     }
 
@@ -263,12 +268,26 @@ impl<B: Backend> BlueprintScratch<B> {
         dev: &B,
         bp: &DecoderBlueprint,
         m: usize,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if m <= self.cap_m {
-            return Ok(());
+            return Ok(false);
         }
         let next = m.next_power_of_two().max(self.cap_m * 2);
+        let prev_lora_cap = self.lora_cap_bytes;
         *self = Self::allocate(dev, bp, self.max_seq_len, next)?;
-        Ok(())
+        if prev_lora_cap > 0 {
+            self.ensure_lora_scratch(dev, prev_lora_cap)?;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn ensure_lora_scratch(&mut self, dev: &B, need_bytes: usize) -> Result<bool> {
+        if need_bytes == 0 || need_bytes <= self.lora_cap_bytes {
+            return Ok(false);
+        }
+        let alloc_bytes = need_bytes.next_power_of_two().max(256);
+        self.lora_scratch = Some(dev.alloc_buffer(alloc_bytes, Placement::Device)?);
+        self.lora_cap_bytes = alloc_bytes;
+        Ok(true)
     }
 }

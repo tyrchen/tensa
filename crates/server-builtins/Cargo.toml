@@ -29,7 +29,13 @@ nemotron = [
     "dep:tensa-nemotron",
     "dep:uuid",
 ]
+blueprint = [
+    "dep:tensa-model-kit",
+    "dep:tokenizers",
+    "dep:uuid",
+]
 mla = [
+    "blueprint",
     "dep:tensa-mla-lm",
     "dep:tensa-model-kit",
     "dep:tokenizers",
@@ -146,6 +152,7 @@ all-families = [
     "gemma4",
     "inkling2",
     "nemotron",
+    "blueprint",
     "mla",
     "asr",
     "tts",
@@ -314,6 +321,10 @@ required-features = ["nemotron"]
 [[test]]
 name = "mla_plugin_e2e"
 required-features = ["mla"]
+
+[[test]]
+name = "blueprint_plugin_e2e"
+required-features = ["blueprint", "embed", "rerank"]
 
 [[test]]
 name = "grad_ux_control_plane_e2e"

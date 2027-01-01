@@ -11,8 +11,9 @@ use tensa_runtime::ModelCapability;
 use tensa_server::host::{CheckpointDetector, Family, HostBuilder, HostError, ModelSpec};
 
 use crate::detectors::{
-    Qwen3SpecializedKind, detect_family, detect_qwen3_specialized, family_complete, family_spec,
-    is_mla_lm_checkpoint,
+    EncoderCheckpointKind, Qwen3SpecializedKind, detect_encoder_checkpoint_with_hint,
+    detect_family, detect_qwen3_specialized, family_complete, family_spec,
+    is_blueprint_lm_checkpoint_with_hint, is_mla_lm_checkpoint,
 };
 
 /// Cold-path registration context passed to [`ModelFamilyPlugin::register`].
@@ -288,6 +289,131 @@ impl ModelFamilyPlugin for BuiltinFamilyPlugin {
     }
 }
 
+/// Built-in plugin for declarative Blueprint LM checkpoints (`llama`, `mistral`, `qwen2`,
+/// `qwen3`, `qwen3_moe`, `mixtral`, `glm4`, `chatglm`, `gemma2`, `gemma3`, and supported GGUF
+/// architectures).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BlueprintLmPlugin;
+
+impl ModelFamilyPlugin for BlueprintLmPlugin {
+    fn family_id(&self) -> &'static str {
+        "blueprint-lm"
+    }
+
+    fn capabilities(&self) -> &'static [ModelCapability] {
+        &[ModelCapability::Chat]
+    }
+
+    fn detect(&self, canonical_id: &str, dir: &Path) -> Option<ModelSpec> {
+        self.detect_with_hint(canonical_id, canonical_id, dir)
+    }
+
+    fn detect_with_hint(
+        &self,
+        canonical_id: &str,
+        hint_name: &str,
+        dir: &Path,
+    ) -> Option<ModelSpec> {
+        if !is_blueprint_lm_checkpoint_with_hint(hint_name, dir)
+            && !is_blueprint_lm_checkpoint_with_hint(canonical_id, dir)
+        {
+            return None;
+        }
+        let _ = canonical_id;
+        #[cfg(feature = "blueprint")]
+        {
+            Some(crate::BlueprintLm::new(canonical_id, dir).into())
+        }
+        #[cfg(not(feature = "blueprint"))]
+        {
+            None
+        }
+    }
+}
+
+/// Built-in plugin for declarative Bi-Encoder Embedding checkpoints (`BAAI/bge-m3`,
+/// `xlm-roberta`, `roberta`, `bert`, `modernbert` -> `POST /v1/embeddings`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BiEncoderEmbedPlugin;
+
+impl ModelFamilyPlugin for BiEncoderEmbedPlugin {
+    fn family_id(&self) -> &'static str {
+        "bi-encoder"
+    }
+
+    fn capabilities(&self) -> &'static [ModelCapability] {
+        &[ModelCapability::Embed]
+    }
+
+    fn detect(&self, canonical_id: &str, dir: &Path) -> Option<ModelSpec> {
+        self.detect_with_hint(canonical_id, canonical_id, dir)
+    }
+
+    fn detect_with_hint(
+        &self,
+        canonical_id: &str,
+        hint_name: &str,
+        dir: &Path,
+    ) -> Option<ModelSpec> {
+        if detect_encoder_checkpoint_with_hint(canonical_id, hint_name, dir)
+            != Some(EncoderCheckpointKind::BiEncoderEmbed)
+        {
+            return None;
+        }
+        let _ = (canonical_id, dir);
+        #[cfg(feature = "embed")]
+        {
+            Some(crate::BiEncoderEmbed::new(canonical_id, dir).into())
+        }
+        #[cfg(not(feature = "embed"))]
+        {
+            None
+        }
+    }
+}
+
+/// Built-in plugin for declarative Cross-Encoder Rerank checkpoints (`BAAI/bge-reranker-v2-m3`,
+/// `xlm-roberta`, `roberta`, `bert`, `modernbert` `*ForSequenceClassification` ->
+/// `POST /v1/rerank`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CrossEncoderRerankPlugin;
+
+impl ModelFamilyPlugin for CrossEncoderRerankPlugin {
+    fn family_id(&self) -> &'static str {
+        "cross-encoder-rerank"
+    }
+
+    fn capabilities(&self) -> &'static [ModelCapability] {
+        &[ModelCapability::Embed]
+    }
+
+    fn detect(&self, canonical_id: &str, dir: &Path) -> Option<ModelSpec> {
+        self.detect_with_hint(canonical_id, canonical_id, dir)
+    }
+
+    fn detect_with_hint(
+        &self,
+        canonical_id: &str,
+        hint_name: &str,
+        dir: &Path,
+    ) -> Option<ModelSpec> {
+        if detect_encoder_checkpoint_with_hint(canonical_id, hint_name, dir)
+            != Some(EncoderCheckpointKind::CrossEncoderRerank)
+        {
+            return None;
+        }
+        let _ = (canonical_id, dir);
+        #[cfg(feature = "rerank")]
+        {
+            Some(crate::CrossEncoderRerank::new(canonical_id, dir).into())
+        }
+        #[cfg(not(feature = "rerank"))]
+        {
+            None
+        }
+    }
+}
+
 /// Built-in plugin for DeepSeek-V2 / DeepSeek-V3 / Moonlight absorbed MLA + DeepSeekMoE models.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MlaLmPlugin;
@@ -488,13 +614,23 @@ pub fn builtin_registry() -> PluginRegistry {
         }));
     }
 
-    // Specialized Qwen3 Embedding / Reranker before generic CausalLm catch-all.
+    // Specialized Qwen3 Embedding / Reranker before generic encoder & decoder catch-alls.
     registry.register_plugin(Arc::new(Qwen3SpecializedPlugin {
         kind: Qwen3SpecializedKind::Embedding,
     }));
     registry.register_plugin(Arc::new(Qwen3SpecializedPlugin {
         kind: Qwen3SpecializedKind::Reranker,
     }));
+
+    // Declarative bidirectional encoders (`bge-reranker-v2-m3` before `bge-m3` / `modernbert`).
+    registry.register_plugin(Arc::new(CrossEncoderRerankPlugin));
+    registry.register_plugin(Arc::new(BiEncoderEmbedPlugin));
+
+    // Declarative Blueprint LM (`llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_moe`, `mixtral`,
+    // `glm4`, `chatglm`, `gemma2`, `gemma3`, and matching GGUF architectures) ahead of generic
+    // CausalLm fallback.
+    registry.register_plugin(Arc::new(BlueprintLmPlugin));
+
     registry.register_plugin(Arc::new(BuiltinFamilyPlugin {
         family: Family::CausalLm,
         capabilities: CAP_CHAT,

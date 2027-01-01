@@ -9,6 +9,7 @@ use async_trait::async_trait;
     feature = "gemma4",
     feature = "inkling2",
     feature = "nemotron",
+    feature = "blueprint",
     feature = "mla"
 ))]
 use axum::response::IntoResponse;
@@ -19,6 +20,7 @@ use serde_json::Value;
     feature = "gemma4",
     feature = "inkling2",
     feature = "nemotron",
+    feature = "blueprint",
     feature = "mla"
 ))]
 use tensa_server::chat_metrics::Samples;
@@ -284,6 +286,7 @@ pub use qwen4_bridge::{Qwen4ChatBackend, Qwen4HealthContributor, Qwen4RequestGua
     feature = "gemma4",
     feature = "inkling2",
     feature = "nemotron",
+    feature = "blueprint",
     feature = "mla"
 ))]
 macro_rules! impl_standard_chat_bridge {
@@ -455,6 +458,17 @@ impl_standard_chat_bridge!(
     "nemotron",
     "Nemotron-H",
     "[`ChatBackend`] bridge for Nemotron-H (`nemotron_h`) checkpoints."
+);
+
+#[cfg(feature = "blueprint")]
+impl_standard_chat_bridge!(
+    blueprint_lm_bridge,
+    BlueprintLmChatBackend,
+    crate::blueprint_lm::BlueprintLmAppState,
+    crate::blueprint_lm::protocol,
+    "blueprint-lm",
+    "Blueprint LM",
+    "[`ChatBackend`] bridge for declarative Blueprint LM checkpoints."
 );
 
 #[cfg(feature = "mla")]

@@ -88,6 +88,10 @@ pub use inkling2::{Inkling2, Inkling2KvBits, Inkling2RequantMode};
 mod nemotron;
 #[cfg(feature = "nemotron")]
 pub use nemotron::{Nemotron, NemotronKvBits};
+#[cfg(feature = "blueprint")]
+mod blueprint_lm;
+#[cfg(feature = "blueprint")]
+pub use blueprint_lm::{BLUEPRINT_LM_CAPABILITY_GROUP, BlueprintLm};
 #[cfg(feature = "mla")]
 mod mla_lm;
 #[cfg(feature = "mla")]
@@ -134,6 +138,12 @@ mod extensions;
 pub use extensions::EmbeddingGemma2;
 #[cfg(feature = "decide")]
 pub use extensions::StrandsDecider;
+#[cfg(any(feature = "embed", feature = "rerank"))]
+mod encoder;
+#[cfg(feature = "embed")]
+pub use encoder::BiEncoderEmbed;
+#[cfg(feature = "rerank")]
+pub use encoder::CrossEncoderRerank;
 #[cfg(feature = "train")]
 mod train;
 #[cfg(feature = "train")]

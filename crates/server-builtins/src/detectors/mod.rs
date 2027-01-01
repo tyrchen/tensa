@@ -3,6 +3,7 @@
 //! and `Qwen3-Reranker-*` (`clade:RFC-157`, `clade:DES-522`, `clade:DES-604`).
 #![forbid(unsafe_code)]
 
+mod encoder;
 pub(crate) mod gguf;
 mod qwen3_specialized;
 
@@ -21,7 +22,17 @@ use self::qwen3_specialized::classify_qwen3_specialized_from_config;
 pub use self::qwen3_specialized::{
     DEFAULT_QWEN3_EMBED_MAX_KV_SLOTS, Qwen3EmbedLoader, Qwen3EmbedderBackend,
 };
-pub use self::qwen3_specialized::{Qwen3SpecializedKind, detect_qwen3_specialized};
+pub use self::{
+    encoder::{
+        EncoderCheckpointKind, detect_encoder_checkpoint, detect_encoder_checkpoint_with_hint,
+    },
+    qwen3_specialized::{Qwen3SpecializedKind, detect_qwen3_specialized},
+};
+
+#[derive(Deserialize)]
+pub(crate) struct MinimalTextConfig {
+    pub(crate) model_type: Option<String>,
+}
 
 #[derive(Deserialize)]
 pub(crate) struct MinimalCheckpointConfig {
@@ -30,6 +41,8 @@ pub(crate) struct MinimalCheckpointConfig {
     pub(crate) architectures: Vec<String>,
     #[serde(default)]
     pub(crate) is_causal: Option<bool>,
+    #[serde(default)]
+    pub(crate) text_config: Option<MinimalTextConfig>,
 }
 
 /// Core files required by `tensa_ace_music::core::ModelManifest::load` regardless of LM precision.
@@ -87,6 +100,77 @@ pub fn hf_cache(root: impl Into<std::path::PathBuf>) -> HfCache {
 #[must_use]
 pub fn all_detectors() -> Vec<Arc<dyn CheckpointDetector>> {
     crate::plugin::builtin_registry().to_detectors()
+}
+
+/// Offline detector for declarative Blueprint LM checkpoints (`llama`, `mistral`, `qwen2`,
+/// `qwen3`, `qwen3_moe`, `mixtral`, `glm4`, `chatglm`, `gemma2`, `gemma3`, and matching GGUF
+/// architectures) without reading any weight payloads.
+///
+/// Explicitly excludes specialized flagship families (`qwen4`, `gemma4`, `nemotron_h`,
+/// `inkling2_loop`, `deepseek_v2`/`deepseek_v3`/`moonlight`), `Qwen3-Embedding`/`Qwen3-Reranker`,
+/// and sequence classification models.
+#[must_use]
+pub fn is_blueprint_lm_checkpoint_with_hint(hint_name: &str, dir: &Path) -> bool {
+    let has = |name: &str| is_populated_file(&dir.join(name));
+    if !has("tokenizer.json") {
+        return false;
+    }
+    if has("config.json")
+        && has_complete_safetensors(dir)
+        && let Some(cfg_bytes) = read_small_file(&dir.join("config.json"), 1 << 20)
+        && let Ok(cfg) = serde_json::from_slice::<MinimalCheckpointConfig>(&cfg_bytes)
+    {
+        if classify_qwen3_specialized_from_config(hint_name, dir, &cfg).is_some() {
+            return false;
+        }
+        if cfg
+            .architectures
+            .iter()
+            .any(|a| a.contains("ForSequenceClassification"))
+        {
+            return false;
+        }
+        let mt = cfg
+            .text_config
+            .as_ref()
+            .and_then(|t| t.model_type.as_deref())
+            .or(cfg.model_type.as_deref());
+        if let Some(raw_mt) = mt {
+            let low = raw_mt.trim().to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "llama"
+                    | "llama4"
+                    | "llama4_text"
+                    | "smollm"
+                    | "smollm3"
+                    | "mistral"
+                    | "mistral3"
+                    | "qwen2"
+                    | "qwen3"
+                    | "qwen3_moe"
+                    | "qwen2_moe"
+                    | "mixtral"
+                    | "glm4"
+                    | "glm"
+                    | "chatglm"
+                    | "gemma2"
+                    | "gemma3"
+                    | "gemma3_text"
+            ) {
+                return true;
+            }
+        }
+    }
+    gguf::is_blueprint_gguf_dir(dir, true)
+}
+
+/// Convenience wrapper around [`is_blueprint_lm_checkpoint_with_hint`] using the directory name as
+/// the hint.
+#[must_use]
+pub fn is_blueprint_lm_checkpoint(dir: &Path) -> bool {
+    let hint = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    is_blueprint_lm_checkpoint_with_hint(hint, dir)
 }
 
 /// Offline detector for DeepSeek-V2 / DeepSeek-V3 / Moonlight MLA-LM checkpoints (SafeTensors or
