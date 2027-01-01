@@ -54,6 +54,7 @@ pub fn new_wire_id(prefix: &str, sep: char) -> String {
     #[cfg(any(
         feature = "gemma4",
         feature = "nemotron",
+        feature = "mla",
         feature = "train",
         feature = "inkling2",
         feature = "qwen4"
@@ -64,6 +65,7 @@ pub fn new_wire_id(prefix: &str, sep: char) -> String {
     #[cfg(not(any(
         feature = "gemma4",
         feature = "nemotron",
+        feature = "mla",
         feature = "train",
         feature = "inkling2",
         feature = "qwen4"

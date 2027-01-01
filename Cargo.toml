@@ -225,6 +225,9 @@ tensa-inkling2 = { version = "0.20", path = "models/inkling2/crates/engine" }
 # nemotron hybrid Mamba-2 + ReLU^2 MoE model crate (clade:RFC-160, clade:PLAN-122)
 tensa-nemotron = { version = "0.21", path = "models/nemotron/crates/engine" }
 
+# mla-lm (DeepSeek-V2 / DeepSeek-V3 / Moonlight) absorbed MLA + DeepSeekMoE crate
+tensa-mla-lm = { version = "0.20", path = "models/mla-lm/crates/engine" }
+
 [profile.release]
 opt-level = 3
 lto = "thin"

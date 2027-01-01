@@ -29,6 +29,12 @@ nemotron = [
     "dep:tensa-nemotron",
     "dep:uuid",
 ]
+mla = [
+    "dep:tensa-mla-lm",
+    "dep:tensa-model-kit",
+    "dep:tokenizers",
+    "dep:uuid",
+]
 qwen4 = [
     "dep:anyhow",
     "dep:arc-swap",
@@ -132,6 +138,28 @@ train = [
     "dep:tensa-script",
     "dep:uuid",
 ]
+all-families = [
+    "qwen4",
+    "gemma4",
+    "inkling2",
+    "nemotron",
+    "mla",
+    "asr",
+    "tts",
+    "indextts",
+    "cosyvoice3",
+    "f5tts",
+    "music",
+    "video",
+    "image",
+    "svg",
+    "realtime",
+    "llada3-live",
+    "decide",
+    "embed",
+    "rerank",
+    "train",
+]
 cuda = [
     "tensa/cuda",
     "tensa-server/cuda",
@@ -142,6 +170,8 @@ cuda = [
     "tensa-gemma4?/cuda",
     "tensa-inkling2?/cuda",
     "tensa-nemotron?/cuda",
+    "tensa-mla-lm?/cuda",
+    "tensa-model-kit?/cuda",
     "tensa-cohere-asr?/cuda",
     "tensa-voxcpm?/cuda",
     "tensa-index-tts?/cuda",
@@ -201,6 +231,8 @@ tensa-index-tts = { workspace = true, optional = true }
 tensa-inkling2 = { workspace = true, optional = true }
 tensa-llada3-live = { workspace = true, optional = true }
 tensa-nemotron = { workspace = true, optional = true }
+tensa-mla-lm = { workspace = true, optional = true }
+tensa-model-kit = { workspace = true, optional = true }
 tensa-lm-train = { workspace = true, optional = true }
 tensa-ltx = { workspace = true, optional = true }
 tensa-movieroll = { workspace = true, optional = true }
@@ -275,6 +307,10 @@ required-features = ["qwen4", "gemma4"]
 [[test]]
 name = "nemotron_chat_dispatch"
 required-features = ["nemotron"]
+
+[[test]]
+name = "mla_plugin_e2e"
+required-features = ["mla"]
 
 [[test]]
 name = "grad_ux_control_plane_e2e"

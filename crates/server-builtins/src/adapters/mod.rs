@@ -12,13 +12,6 @@ use std::path::PathBuf;
     feature = "gemma4",
     feature = "inkling2",
     feature = "nemotron",
-    feature = "asr",
-    feature = "tts",
-    feature = "music",
-    feature = "image",
-    feature = "svg",
-    feature = "video",
-    feature = "realtime",
     feature = "train"
 ))]
 use std::sync::Arc;
@@ -95,6 +88,10 @@ pub use inkling2::{Inkling2, Inkling2KvBits, Inkling2RequantMode};
 mod nemotron;
 #[cfg(feature = "nemotron")]
 pub use nemotron::{Nemotron, NemotronKvBits};
+#[cfg(feature = "mla")]
+mod mla_lm;
+#[cfg(feature = "mla")]
+pub use mla_lm::{MLA_LM_CAPABILITY_GROUP, MlaLm};
 #[cfg(feature = "qwen4")]
 mod qwen4;
 #[cfg(feature = "qwen4")]
@@ -113,10 +110,10 @@ pub use audio::VoxCpm;
 pub use audio::{AsrPrecision, CohereAsr};
 #[cfg(any(feature = "music", feature = "image", feature = "svg"))]
 mod media;
-#[cfg(feature = "image")]
-pub use media::FluxSchnell;
 #[cfg(feature = "music")]
 pub use media::{AceMusic, GroovaMusic, GroovaPrecision, MusicPrecision};
+#[cfg(feature = "image")]
+pub use media::{FluxSchnell, ZImage};
 #[cfg(feature = "svg")]
 pub use media::{SvgPrecision, UnlimitedSvg};
 #[cfg(feature = "video")]

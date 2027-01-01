@@ -8962,6 +8962,8 @@ dependencies = [
  "tensa-llada3-live",
  "tensa-lm-train",
  "tensa-ltx",
+ "tensa-mla-lm",
+ "tensa-model-kit",
  "tensa-movieroll",
  "tensa-nemotron",
  "tensa-ops",

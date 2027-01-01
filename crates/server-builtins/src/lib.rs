@@ -19,11 +19,13 @@ pub mod causal_lm;
     feature = "gemma4",
     feature = "inkling2",
     feature = "nemotron",
+    feature = "mla",
     feature = "train"
 ))]
 pub(crate) mod chat_bridges;
 #[cfg(any(
     feature = "nemotron",
+    feature = "mla",
     feature = "gemma4",
     feature = "train",
     feature = "inkling2",
@@ -63,6 +65,9 @@ pub mod inkling2;
 #[cfg(feature = "llada3-live")]
 #[doc(hidden)]
 pub mod llada3_live;
+#[cfg(feature = "mla")]
+#[doc(hidden)]
+pub mod mla_lm;
 #[cfg(feature = "music")]
 pub(crate) mod music;
 #[cfg(feature = "music")]
@@ -70,8 +75,10 @@ pub(crate) mod music_groova;
 #[cfg(feature = "nemotron")]
 #[doc(hidden)]
 pub mod nemotron;
+pub mod plugin;
 #[cfg(any(
     feature = "nemotron",
+    feature = "mla",
     feature = "gemma4",
     feature = "train",
     feature = "inkling2",
@@ -143,6 +150,7 @@ pub(crate) const fn cuda_graph_bucket(b: usize) -> usize {
     feature = "gemma4",
     feature = "inkling2",
     feature = "nemotron",
+    feature = "mla",
     feature = "asr",
     feature = "tts",
     feature = "music",
@@ -158,6 +166,7 @@ use std::sync::Arc;
     feature = "gemma4",
     feature = "inkling2",
     feature = "nemotron",
+    feature = "mla",
     feature = "asr",
     feature = "tts",
     feature = "music",
@@ -174,6 +183,11 @@ pub use adapters::*;
 use axum::Router;
 pub use detectors::{
     ACE_MUSIC_REQUIRED_FILES, GROOVA_MUSIC_REQUIRED_FILES, all_detectors, hf_cache,
+    is_mla_lm_checkpoint,
+};
+pub use plugin::{
+    MlaLmPlugin, ModelFamilyPlugin, PluginRegisterCtx, PluginRegistry, ZImagePlugin,
+    builtin_registry,
 };
 use tensa_server::{RouterExtensions, TensaServerState, build_unified_router_with_extensions};
 
@@ -199,6 +213,11 @@ pub trait TensaServerStateExt: Sized {
     #[cfg(feature = "nemotron")]
     #[must_use]
     fn with_nemotron_chat(self, nemotron_chat: nemotron::NemotronAppState) -> Self;
+
+    /// Attaches native MLA-LM (`deepseek_v2` / `deepseek_v3` / `moonlight`) chat and metrics state.
+    #[cfg(feature = "mla")]
+    #[must_use]
+    fn with_mla_chat(self, mla_chat: mla_lm::MlaLmAppState) -> Self;
 
     /// Attaches a custom interactive training session manager configuration.
     #[cfg(feature = "train")]
@@ -251,6 +270,15 @@ impl TensaServerStateExt for TensaServerState {
         self.insert_extension_arc(Arc::clone(&app));
         self.chat_backends
             .push(Arc::new(chat_bridges::NemotronChatBackend::new(app)));
+        self
+    }
+
+    #[cfg(feature = "mla")]
+    fn with_mla_chat(mut self, mla_chat: mla_lm::MlaLmAppState) -> Self {
+        let app = Arc::new(mla_chat);
+        self.insert_extension_arc(Arc::clone(&app));
+        self.chat_backends
+            .push(Arc::new(chat_bridges::MlaLmChatBackend::new(app)));
         self
     }
 
@@ -313,6 +341,7 @@ pub fn build_full_platform_router(
     feature = "qwen4",
     feature = "gemma4",
     feature = "inkling2",
+    feature = "mla",
     feature = "asr",
     feature = "tts",
     feature = "music",
@@ -353,6 +382,16 @@ fn apply_builtin_extensions(
     #[cfg(feature = "inkling2")]
     if let Some(ink_state) = state.extension::<inkling2::Inkling2AppState>() {
         let limit = ink_state.max_body_bytes;
+        extensions.max_body_bytes = Some(
+            extensions
+                .max_body_bytes
+                .map_or(limit, |cur| cur.max(limit)),
+        );
+    }
+
+    #[cfg(feature = "mla")]
+    if let Some(mla_state) = state.extension::<mla_lm::MlaLmAppState>() {
+        let limit = mla_state.max_body_bytes;
         extensions.max_body_bytes = Some(
             extensions
                 .max_body_bytes
@@ -413,6 +452,7 @@ fn apply_builtin_extensions(
     feature = "qwen4",
     feature = "gemma4",
     feature = "inkling2",
+    feature = "mla",
     feature = "asr",
     feature = "tts",
     feature = "music",
