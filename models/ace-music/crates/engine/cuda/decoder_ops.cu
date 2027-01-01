@@ -39,60 +39,6 @@ TENSA_KERNEL snake_beta_1d_f32(
     out[idx] = fmaf(inv_beta[c], s * s, xv);
 }
 
-// 1D pointwise Conv1d (k = 1, FP32): out[t, c_out] = dot(x[t, :], w[c_out, :]) + bias[c_out].
-// Grid: (c_out, seq_len, 1).
-TENSA_KERNEL conv1d_k1_f32(
-    TENSA_GRID_PARAM,
-    const float* x,
-    const float* weight,
-    const float* bias,
-    float* out,
-    uint seq_len,
-    uint c_in,
-    uint c_out,
-    uint has_bias
-) {
-    const uint3 gid = thread_position_in_grid();
-    const uint co = gid.x;
-    const uint t = gid.y;
-    if (co >= c_out || t >= seq_len) return;
-
-    const float* x_row = x + static_cast<ulong>(t) * static_cast<ulong>(c_in);
-    const float* w_row = weight + static_cast<ulong>(co) * static_cast<ulong>(c_in);
-    float acc = (has_bias != 0u) ? bias[co] : 0.0f;
-
-    const bool vec4_ok = ((c_in & 3u) == 0u)
-        && ((reinterpret_cast<size_t>(x_row) & 15u) == 0u)
-        && ((reinterpret_cast<size_t>(w_row) & 15u) == 0u);
-    if (vec4_ok) {
-        const float4* x4 = reinterpret_cast<const float4*>(x_row);
-        const float4* w4 = reinterpret_cast<const float4*>(w_row);
-        const uint vec_n = c_in >> 2u;
-        for (uint v = 0u; v < vec_n; ++v) {
-            acc += tensa_dot4(__ldg(x4 + v), __ldg(w4 + v));
-        }
-    } else {
-        for (uint ci = 0u; ci < c_in; ++ci) {
-            acc = fmaf(x_row[ci], w_row[ci], acc);
-        }
-    }
-    out[static_cast<ulong>(t) * static_cast<ulong>(c_out) + static_cast<ulong>(co)] = acc;
-}
-
-// Elementwise FP32 residual add: out[i] = a[i] + b[i] (safe in-place).
-// Grid: (count, 1, 1).
-TENSA_KERNEL add_f32(
-    TENSA_GRID_PARAM,
-    const float* a,
-    const float* b,
-    float* out,
-    uint count
-) {
-    const uint gid = thread_position_in_grid().x;
-    if (gid >= count) return;
-    out[gid] = a[gid] + b[gid];
-}
-
 // Converts FP32 buffer to FP16.
 // Grid: (count, 1, 1).
 TENSA_KERNEL f32_to_f16(

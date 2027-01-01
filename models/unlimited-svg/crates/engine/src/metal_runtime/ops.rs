@@ -4,13 +4,16 @@
 //! `#![forbid(unsafe_code)]`.
 
 use tensa_core::{Backend, CommandList, DeviceBuffer, DeviceView, KernelEncoder, QuantView};
-use tensa_ops::SwiGluMoeParams;
+use tensa_ops::{
+    AudioInferBiasActParams, AudioInferNormParams, AudioInferWindowedMhaParams, Conv2dSpec,
+    InferArgmaxParams, InferQkRopeParams, NopeAttnParams, SampleTopKTopPParams, SwiGluMoeParams,
+};
 
 use crate::metal_runtime::{
     buffer::BufferView,
-    context::{DeviceContext, MetalContext},
+    context::{DeviceContext, MetalContext, POS_RAMP_LEN, ZERO_BIAS_LEN},
     encoder::CommandBatch,
-    error::Result,
+    error::{MetalError, Result},
     quant::{QUANT_GROUP_SIZE, WeightMatrix},
 };
 
@@ -21,14 +24,6 @@ struct PatchEmbedParams {
     patch_size: u32,
     grid_size: u32,
     out_chans: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct LayerNormParams {
-    rows: u32,
-    dim: u32,
-    eps: f32,
 }
 
 #[repr(C)]
@@ -55,32 +50,9 @@ struct SamAttnParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Conv2dParams {
-    in_h: u32,
-    in_w: u32,
-    in_c: u32,
-    out_h: u32,
-    out_w: u32,
-    out_c: u32,
-    k: u32,
-    stride: u32,
-    pad: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
 struct ClipEmbedParams {
     num_patches: u32,
     dim: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ClipAttnParams {
-    seq: u32,
-    num_heads: u32,
-    head_dim: u32,
-    scale: f32,
 }
 
 #[repr(C)]
@@ -92,44 +64,6 @@ struct PackVisParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct ScatterVisParams {
-    dst_offset: u32,
-    num_vis: u32,
-    dim: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct RopeKvParams {
-    s: u32,
-    pos_offset: u32,
-    num_heads: u32,
-    head_dim: u32,
-    rope_theta: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct CausalAttnParams {
-    s: u32,
-    pos_offset: u32,
-    num_heads: u32,
-    head_dim: u32,
-    scale: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SplitKvParams {
-    kv_len: u32,
-    num_heads: u32,
-    head_dim: u32,
-    num_splits: u32,
-    scale: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
 struct MoeParams {
     s: u32,
     d: u32,
@@ -137,23 +71,6 @@ struct MoeParams {
     e: u32,
     top_k: u32,
     g: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ArgmaxParams {
-    vocab_size: u32,
-    num_blocks: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct TopPParams {
-    vocab_size: u32,
-    num_blocks: u32,
-    temperature: f32,
-    top_p: f32,
-    rand_u: f32,
 }
 
 /// Dispatches `Y[M, N] = X[M, K] @ W[N, K]^T (+ bias[N])` for `BF16` weights.
@@ -262,7 +179,7 @@ pub fn sam_patch_embed(
     Ok(())
 }
 
-/// Per-row LayerNorm (`BF16`, FP32 stats) — handles both ViT tokens and NHWC `LayerNorm2d`.
+/// Per-row LayerNorm (`BF16`, FP32 stats) via shared `tensa-ops` `SharedAudioInferOps`.
 ///
 /// # Errors
 ///
@@ -279,19 +196,18 @@ pub fn layer_norm_bf16(
     dim: usize,
     eps: f32,
 ) -> Result<()> {
-    let params = LayerNormParams {
-        rows: rows as u32,
-        dim: dim as u32,
-        eps,
-    };
-    let pipe = ctx.pipeline("layernorm_bf16")?;
-    batch.set_kernel(&pipe)?;
-    batch.set_buffer(0, x)?;
-    batch.set_buffer(1, weight)?;
-    batch.set_buffer(2, bias)?;
-    batch.set_buffer(3, out)?;
-    batch.set_bytes(4, &params)?;
-    batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1))?;
+    ctx.shared_audio_infer().layer_norm(
+        batch,
+        x,
+        weight,
+        bias,
+        out,
+        AudioInferNormParams {
+            m: rows as u32,
+            d: dim as u32,
+            eps,
+        },
+    )?;
     Ok(())
 }
 
@@ -403,7 +319,9 @@ pub fn sam_flash_attn_relpos(
     Ok(())
 }
 
-/// NHWC 2D `im2col` (`[in_h, in_w, in_c] -> [out_h * out_w, k * k * in_c]` `BF16`).
+/// NHWC 2D `im2col` (`[in_h, in_w, in_c] -> [out_h * out_w, k * k * in_c]` `BF16`) via shared
+/// `tensa-ops` `SharedVisionBf16TrainOps::im2col_nhwc_bf16` (`uint4`-vectorized when `in_c % 8 ==
+/// 0`).
 ///
 /// # Errors
 ///
@@ -417,77 +335,30 @@ pub fn im2col_2d_bf16(
     in_h: usize,
     in_w: usize,
     in_c: usize,
-    out_h: usize,
-    out_w: usize,
+    _out_h: usize,
+    _out_w: usize,
     k: usize,
     stride: usize,
     pad: usize,
 ) -> Result<()> {
-    let params = Conv2dParams {
-        in_h: in_h as u32,
-        in_w: in_w as u32,
-        in_c: in_c as u32,
-        out_h: out_h as u32,
-        out_w: out_w as u32,
-        out_c: 0,
-        k: k as u32,
-        stride: stride as u32,
-        pad: pad as u32,
-    };
-    let pipe = ctx.pipeline("im2col_2d_bf16")?;
-    batch.set_kernel(&pipe)?;
-    batch.set_buffer(0, x)?;
-    batch.set_buffer(1, col)?;
-    batch.set_bytes(2, &params)?;
-    let kk_c = k * k * in_c;
-    let out_hw = out_h * out_w;
-    batch.dispatch_threads(
-        (kk_c, out_hw, 1),
-        (64.min(kk_c.max(1)), 4.min(out_hw.max(1)), 1),
+    ctx.shared_vision_bf16().im2col_nhwc_bf16(
+        batch,
+        x,
+        col,
+        Conv2dSpec {
+            batch: 1,
+            c_in: in_c,
+            h_in: in_h,
+            w_in: in_w,
+            c_out: 1,
+            kh: k,
+            kw: k,
+            sh: stride,
+            sw: stride,
+            ph: pad,
+            pw: pad,
+        },
     )?;
-    Ok(())
-}
-
-/// NHWC bias-free `Conv2d` (`BF16`) consuming PyTorch OIHW weights.
-///
-/// # Errors
-///
-/// Propagates pipeline or encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn conv2d_nhwc_bf16(
-    ctx: &MetalContext,
-    batch: &mut CommandBatch,
-    x: BufferView<'_>,
-    weight_oihw: BufferView<'_>,
-    out: BufferView<'_>,
-    in_h: usize,
-    in_w: usize,
-    in_c: usize,
-    out_h: usize,
-    out_w: usize,
-    out_c: usize,
-    k: usize,
-    stride: usize,
-    pad: usize,
-) -> Result<()> {
-    let params = Conv2dParams {
-        in_h: in_h as u32,
-        in_w: in_w as u32,
-        in_c: in_c as u32,
-        out_h: out_h as u32,
-        out_w: out_w as u32,
-        out_c: out_c as u32,
-        k: k as u32,
-        stride: stride as u32,
-        pad: pad as u32,
-    };
-    let pipe = ctx.pipeline("conv2d_nhwc_bf16")?;
-    batch.set_kernel(&pipe)?;
-    batch.set_buffer(0, x)?;
-    batch.set_buffer(1, weight_oihw)?;
-    batch.set_buffer(2, out)?;
-    batch.set_bytes(3, &params)?;
-    batch.dispatch_threads((out_c, out_w, out_h), (64, 1, 1))?;
     Ok(())
 }
 
@@ -522,7 +393,55 @@ pub fn clip_embeddings_prep(
     Ok(())
 }
 
-/// CLIP-L-14 bidirectional online-softmax FlashAttention.
+/// CLIP-L-14 bidirectional FlashAttention-2 via shared `tensa-ops` `SharedVisionBf16TrainOps`
+/// (Metal 4 NAX `BQ=64` / CUDA SM80+ Tensor Core FA2) using caller-owned arena scratch buffers.
+///
+/// # Errors
+///
+/// Propagates pipeline or encoder errors.
+#[allow(clippy::too_many_arguments)]
+pub fn clip_flash_attn_fa2(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch,
+    qkv: BufferView<'_>,
+    q_buf: BufferView<'_>,
+    k_buf: BufferView<'_>,
+    v_buf: BufferView<'_>,
+    lse_f32: BufferView<'_>,
+    out: BufferView<'_>,
+    seq: usize,
+    num_heads: usize,
+    head_dim: usize,
+) -> Result<()> {
+    let dim = num_heads * head_dim;
+    ctx.shared_vision_bf16().split_qkv_bf16(
+        batch,
+        qkv,
+        DeviceContext::reborrow(q_buf),
+        DeviceContext::reborrow(k_buf),
+        Some(DeviceContext::reborrow(v_buf)),
+        seq,
+        dim,
+    )?;
+    ctx.shared_vision_bf16().mha_sdpa_fwd_lse_bf16(
+        batch,
+        q_buf,
+        k_buf,
+        v_buf,
+        out,
+        lse_f32,
+        1,
+        num_heads,
+        seq,
+        seq,
+        head_dim,
+        1.0 / (head_dim as f32).sqrt(),
+    )?;
+    Ok(())
+}
+
+/// CLIP-L-14 bidirectional online-softmax FlashAttention over packed `qkv[seq, 3 * D]` via shared
+/// `tensa-ops` `SharedAudioInferOps::windowed_mha` (zero scratch buffers, arbitrary byte offsets).
 ///
 /// # Errors
 ///
@@ -536,22 +455,23 @@ pub fn clip_flash_attn(
     num_heads: usize,
     head_dim: usize,
 ) -> Result<()> {
-    let params = ClipAttnParams {
-        seq: seq as u32,
-        num_heads: num_heads as u32,
-        head_dim: head_dim as u32,
-        scale: 1.0 / (head_dim as f32).sqrt(),
-    };
-    let pipe = ctx.pipeline("clip_flash_attn_bf16")?;
-    batch.set_kernel(&pipe)?;
-    batch.set_buffer(0, qkv)?;
-    batch.set_buffer(1, out)?;
-    batch.set_bytes(2, &params)?;
-    batch.dispatch_threadgroups((seq.div_ceil(32), num_heads, 1), (128, 1, 1))?;
+    ctx.shared_audio_infer().windowed_mha(
+        batch,
+        qkv,
+        out,
+        AudioInferWindowedMhaParams {
+            seq_len: seq as u32,
+            n_heads: num_heads as u32,
+            head_dim: head_dim as u32,
+            win_size: seq.max(1) as u32,
+            scale: 1.0 / (head_dim as f32).sqrt(),
+        },
+    )?;
     Ok(())
 }
 
-/// In-place exact GELU (`BF16`, used in SAM MLP).
+/// In-place exact GELU (`BF16`, used in SAM MLP) via shared `tensa-ops`
+/// `SharedAudioInferOps::add_bias_act` (`mode = 1`, zero bias).
 ///
 /// # Errors
 ///
@@ -562,12 +482,39 @@ pub fn gelu_exact_bf16(
     x: BufferView<'_>,
     n: usize,
 ) -> Result<()> {
-    let pipe = ctx.pipeline("gelu_exact_bf16")?;
-    let count = n as u32;
-    batch.set_kernel(&pipe)?;
-    batch.set_buffer(0, x)?;
-    batch.set_bytes(1, &count)?;
-    batch.dispatch_threads((n, 1, 1), (256, 1, 1))?;
+    if n == 0 {
+        return Ok(());
+    }
+    let zero_bias = ctx.shared_scratch().zero_bias_bf16.view();
+    let full_rows = n / ZERO_BIAS_LEN;
+    let rem = n % ZERO_BIAS_LEN;
+    if full_rows > 0 {
+        ctx.shared_audio_infer().add_bias_act(
+            batch,
+            DeviceContext::reborrow(x),
+            zero_bias,
+            DeviceContext::reborrow(x),
+            AudioInferBiasActParams {
+                m: full_rows as u32,
+                n: ZERO_BIAS_LEN as u32,
+                mode: 1,
+            },
+        )?;
+    }
+    if rem > 0 {
+        let tail = x.subslice(full_rows * ZERO_BIAS_LEN * 2, rem * 2)?;
+        ctx.shared_audio_infer().add_bias_act(
+            batch,
+            DeviceContext::reborrow(tail),
+            zero_bias,
+            tail,
+            AudioInferBiasActParams {
+                m: 1,
+                n: rem as u32,
+                mode: 1,
+            },
+        )?;
+    }
     Ok(())
 }
 
@@ -608,7 +555,8 @@ pub fn residual_add_bf16(
     Ok(())
 }
 
-/// Concatenates `clip_out[1..]` and `sam_hwc` into `[1024, 2048]`.
+/// Concatenates `clip_out[1..]` and `sam_hwc` into `[num_patches, 2048]` via shared `tensa-ops`
+/// `SharedVisionBf16TrainOps::concat_channels_nhwc_bf16`.
 ///
 /// # Errors
 ///
@@ -621,14 +569,17 @@ pub fn concat_clip_sam(
     out: BufferView<'_>,
     num_patches: usize,
 ) -> Result<()> {
-    let pipe = ctx.pipeline("concat_clip_sam_bf16")?;
-    let n = num_patches as u32;
-    batch.set_kernel(&pipe)?;
-    batch.set_buffer(0, clip_out)?;
-    batch.set_buffer(1, sam_hwc)?;
-    batch.set_buffer(2, out)?;
-    batch.set_bytes(3, &n)?;
-    batch.dispatch_threads((2048, num_patches, 1), (64, 1, 1))?;
+    let clip_patches = clip_out.subslice(1024 * 2, num_patches * 1024 * 2)?;
+    ctx.shared_vision_bf16().concat_channels_nhwc_bf16(
+        batch,
+        clip_patches,
+        sam_hwc,
+        out,
+        1,
+        1024,
+        1024,
+        num_patches,
+    )?;
     Ok(())
 }
 
@@ -741,7 +692,8 @@ pub fn embed_lookup(
     Ok(())
 }
 
-/// Copies `[num_vis, dim]` visual tokens into `hidden[dst_offset..dst_offset + num_vis]`.
+/// Copies `[num_vis, dim]` visual tokens into `hidden[dst_offset..dst_offset + num_vis]` via
+/// shared `tensa-ops` `SharedInferOps::copy`.
 ///
 /// # Errors
 ///
@@ -755,21 +707,19 @@ pub fn scatter_vis_tokens(
     num_vis: usize,
     dim: usize,
 ) -> Result<()> {
-    let params = ScatterVisParams {
-        dst_offset: dst_offset as u32,
-        num_vis: num_vis as u32,
-        dim: dim as u32,
-    };
-    let pipe = ctx.pipeline("scatter_vis_tokens_bf16")?;
-    batch.set_kernel(&pipe)?;
-    batch.set_buffer(0, vis_tokens)?;
-    batch.set_buffer(1, hidden)?;
-    batch.set_bytes(2, &params)?;
-    batch.dispatch_threads((dim, num_vis, 1), (64, 1, 1))?;
+    let count = num_vis * dim;
+    if count == 0 {
+        return Ok(());
+    }
+    let dst = hidden.subslice(dst_offset * dim * 2, count * 2)?;
+    ctx.shared_infer()
+        .copy(batch, vis_tokens, dst, count as u32)?;
     Ok(())
 }
 
-/// Fused half-split RoPE + static KV cache write.
+/// Fused half-split RoPE + static KV cache write via shared `tensa-ops`
+/// (`SharedVisionBf16TrainOps::concat_channels_nhwc_bf16` +
+/// `SharedInferOps::qk_norm_rope_scatter_kv`).
 ///
 /// # Errors
 ///
@@ -789,26 +739,47 @@ pub fn rope_and_kv_write(
     head_dim: usize,
     rope_theta: f32,
 ) -> Result<()> {
-    let params = RopeKvParams {
-        s: s as u32,
-        pos_offset: pos_offset as u32,
-        num_heads: num_heads as u32,
-        head_dim: head_dim as u32,
-        rope_theta,
-    };
-    let pipe = ctx.pipeline("rope_and_kv_write_bf16")?;
-    batch.set_kernel(&pipe)?;
-    batch.set_buffer(0, q)?;
-    batch.set_buffer(1, k)?;
-    batch.set_buffer(2, v)?;
-    batch.set_buffer(3, k_cache)?;
-    batch.set_buffer(4, v_cache)?;
-    batch.set_bytes(5, &params)?;
-    batch.dispatch_threads((head_dim / 2, num_heads, s), (64, 1, 1))?;
-    Ok(())
+    let dim = num_heads * head_dim;
+    let qk_bytes = s * 2 * dim * 2;
+    let qkv_bytes = s * 3 * dim * 2;
+    let scratch = ctx.shared_scratch();
+    if qk_bytes > scratch.rope_qk_scratch.len_bytes()
+        || qkv_bytes > scratch.rope_qkv_scratch.len_bytes()
+    {
+        return Err(MetalError::InvalidArgs {
+            kernel: "rope_and_kv_write",
+            reason: format!("s={s}, dim={dim} exceeds pre-allocated split-QKV scratch"),
+        });
+    }
+    let qk_view = scratch.rope_qk_scratch.slice(0, qk_bytes)?;
+    let qkv_view = scratch.rope_qkv_scratch.slice(0, qkv_bytes)?;
+    ctx.shared_vision_bf16().concat_channels_nhwc_bf16(
+        batch,
+        DeviceContext::reborrow(q),
+        k,
+        DeviceContext::reborrow(qk_view),
+        1,
+        dim,
+        dim,
+        s,
+    )?;
+    ctx.shared_vision_bf16().concat_channels_nhwc_bf16(
+        batch,
+        qk_view,
+        v,
+        DeviceContext::reborrow(qkv_view),
+        1,
+        2 * dim,
+        dim,
+        s,
+    )?;
+    rope_and_kv_write_qkv(
+        ctx, batch, qkv_view, q, k_cache, v_cache, s, pos_offset, num_heads, head_dim, rope_theta,
+    )
 }
 
-/// Fused QKV split + half-split RoPE + static KV cache write from fused `qkv[S, 3*D]`.
+/// Fused QKV split + half-split RoPE + static KV cache write from fused `qkv[S, 3*D]` via shared
+/// `tensa-ops` `SharedInferOps::qk_norm_rope_scatter_kv`.
 ///
 /// # Errors
 ///
@@ -827,26 +798,41 @@ pub fn rope_and_kv_write_qkv(
     head_dim: usize,
     rope_theta: f32,
 ) -> Result<()> {
-    let params = RopeKvParams {
-        s: s as u32,
-        pos_offset: pos_offset as u32,
-        num_heads: num_heads as u32,
-        head_dim: head_dim as u32,
-        rope_theta,
-    };
-    let pipe = ctx.pipeline("rope_and_kv_write_qkv_bf16")?;
-    batch.set_kernel(&pipe)?;
-    batch.set_buffer(0, qkv)?;
-    batch.set_buffer(1, q_out)?;
-    batch.set_buffer(2, k_cache)?;
-    batch.set_buffer(3, v_cache)?;
-    batch.set_bytes(4, &params)?;
-    batch.dispatch_threads((head_dim / 2, num_heads, s), (64, 1, 1))?;
+    if pos_offset.saturating_add(s) > POS_RAMP_LEN {
+        return Err(MetalError::InvalidArgs {
+            kernel: "rope_and_kv_write_qkv",
+            reason: format!("pos_offset ({pos_offset}) + s ({s}) exceeds ramp ({POS_RAMP_LEN})"),
+        });
+    }
+    let pos_slice = ctx
+        .shared_scratch()
+        .pos_ramp_u32
+        .slice(pos_offset * 4, s * 4)?;
+    ctx.shared_infer().qk_norm_rope_scatter_kv(
+        batch,
+        DeviceContext::reborrow(qkv),
+        DeviceContext::reborrow(qkv),
+        qkv,
+        DeviceContext::reborrow(pos_slice),
+        pos_slice,
+        q_out,
+        k_cache,
+        v_cache,
+        InferQkRopeParams {
+            m: s as u32,
+            n_heads: num_heads as u32,
+            n_kv: num_heads as u32,
+            head_dim: head_dim as u32,
+            rope_theta,
+            eps: 1e-6,
+            has_qk_norm: 0,
+        },
+    )?;
     Ok(())
 }
 
 /// Graph-invariant fused QKV split + RoPE + KV write reading `pos_offset` from device buffer
-/// `pos_dev[0]` (zero scalar param updates across decode steps).
+/// `pos_dev[0]` via shared `tensa-ops` `SharedInferOps::qk_norm_rope_scatter_kv`.
 ///
 /// # Errors
 ///
@@ -865,26 +851,31 @@ pub fn rope_and_kv_write_qkv_devpos(
     head_dim: usize,
     rope_theta: f32,
 ) -> Result<()> {
-    let params = RopeKvParams {
-        s: s as u32,
-        pos_offset: 0,
-        num_heads: num_heads as u32,
-        head_dim: head_dim as u32,
-        rope_theta,
-    };
-    let pipe = ctx.pipeline("rope_and_kv_write_qkv_devpos_bf16")?;
-    batch.set_kernel(&pipe)?;
-    batch.set_buffer(0, qkv)?;
-    batch.set_buffer(1, q_out)?;
-    batch.set_buffer(2, k_cache)?;
-    batch.set_buffer(3, v_cache)?;
-    batch.set_buffer(4, pos_dev)?;
-    batch.set_bytes(5, &params)?;
-    batch.dispatch_threads((head_dim / 2, num_heads, s), (64, 1, 1))?;
+    ctx.shared_infer().qk_norm_rope_scatter_kv(
+        batch,
+        DeviceContext::reborrow(qkv),
+        DeviceContext::reborrow(qkv),
+        qkv,
+        DeviceContext::reborrow(pos_dev),
+        pos_dev,
+        q_out,
+        k_cache,
+        v_cache,
+        InferQkRopeParams {
+            m: s as u32,
+            n_heads: num_heads as u32,
+            n_kv: num_heads as u32,
+            head_dim: head_dim as u32,
+            rope_theta,
+            eps: 1e-6,
+            has_qk_norm: 0,
+        },
+    )?;
     Ok(())
 }
 
-/// Causal online-softmax FlashAttention for Prefill (`S > 1`) or short Decode.
+/// Causal online-softmax FlashAttention for Prefill (`S > 1`) or short Decode via shared
+/// `tensa-ops` `SharedNopeAttnOps::gqa_attn_bf16` (with FA2 Tensor Core prefill).
 ///
 /// # Errors
 ///
@@ -902,25 +893,31 @@ pub fn causal_flash_attn(
     num_heads: usize,
     head_dim: usize,
 ) -> Result<()> {
-    let params = CausalAttnParams {
-        s: s as u32,
-        pos_offset: pos_offset as u32,
-        num_heads: num_heads as u32,
-        head_dim: head_dim as u32,
-        scale: 1.0 / (head_dim as f32).sqrt(),
-    };
-    let pipe = ctx.pipeline("causal_flash_attn_bf16")?;
-    batch.set_kernel(&pipe)?;
-    batch.set_buffer(0, q)?;
-    batch.set_buffer(1, k_cache)?;
-    batch.set_buffer(2, v_cache)?;
-    batch.set_buffer(3, out)?;
-    batch.set_bytes(4, &params)?;
-    batch.dispatch_threadgroups((s, num_heads, 1), (32, 1, 1))?;
+    ctx.shared_nope().gqa_attn_bf16(
+        batch,
+        q,
+        k_cache,
+        v_cache,
+        out,
+        NopeAttnParams {
+            q_len: s as u32,
+            kv_len: (pos_offset + s) as u32,
+            start_pos: pos_offset as u32,
+            n_heads: num_heads as u32,
+            n_kv_heads: num_heads as u32,
+            head_dim: head_dim as u32,
+            num_splits: 1,
+            group_size: 0,
+            scale: 1.0 / (head_dim as f32).sqrt(),
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        },
+    )?;
     Ok(())
 }
 
-/// Split-KV Flash-Decoding (`S == 1`, saturates all 20 Apple Silicon GPU cores on long contexts).
+/// Split-KV Flash-Decoding (`S == 1`) via shared `tensa-ops` `SharedNopeAttnOps`.
 ///
 /// # Errors
 ///
@@ -933,45 +930,44 @@ pub fn decode_flash_attn_split_kv(
     k_cache: BufferView<'_>,
     v_cache: BufferView<'_>,
     partial_o: BufferView<'_>,
-    partial_m: BufferView<'_>,
-    partial_l: BufferView<'_>,
+    _partial_m: BufferView<'_>,
+    _partial_l: BufferView<'_>,
     out: BufferView<'_>,
     kv_len: usize,
     num_heads: usize,
     head_dim: usize,
     num_splits: usize,
 ) -> Result<()> {
-    let params = SplitKvParams {
-        kv_len: kv_len as u32,
-        num_heads: num_heads as u32,
-        head_dim: head_dim as u32,
-        num_splits: num_splits as u32,
-        scale: 1.0 / (head_dim as f32).sqrt(),
-    };
-    let p1 = ctx.pipeline("decode_flash_attn_split_bf16")?;
-    batch.set_kernel(&p1)?;
-    batch.set_buffer(0, q)?;
-    batch.set_buffer(1, k_cache)?;
-    batch.set_buffer(2, v_cache)?;
-    batch.set_buffer(3, partial_o)?;
-    batch.set_buffer(4, partial_m)?;
-    batch.set_buffer(5, partial_l)?;
-    batch.set_bytes(6, &params)?;
-    batch.dispatch_threadgroups((num_splits, num_heads, 1), (32, 1, 1))?;
-
-    let p2 = ctx.pipeline("decode_flash_attn_reduce_bf16")?;
-    batch.set_kernel(&p2)?;
-    batch.set_buffer(0, partial_o)?;
-    batch.set_buffer(1, partial_m)?;
-    batch.set_buffer(2, partial_l)?;
-    batch.set_buffer(3, out)?;
-    batch.set_bytes(4, &params)?;
-    batch.dispatch_threadgroups((1, num_heads, 1), (32, 1, 1))?;
+    let lse_bytes = num_heads * num_splits * 2 * 4;
+    let lse = ctx.shared_scratch().splitkv_lse.slice(0, lse_bytes)?;
+    ctx.shared_nope().gqa_decode_splitkv_bf16(
+        batch,
+        q,
+        k_cache,
+        v_cache,
+        partial_o,
+        lse,
+        out,
+        NopeAttnParams {
+            q_len: 1,
+            kv_len: kv_len as u32,
+            start_pos: kv_len.saturating_sub(1) as u32,
+            n_heads: num_heads as u32,
+            n_kv_heads: num_heads as u32,
+            head_dim: head_dim as u32,
+            num_splits: num_splits as u32,
+            group_size: 0,
+            scale: 1.0 / (head_dim as f32).sqrt(),
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        },
+    )?;
     Ok(())
 }
 
 /// Graph-invariant Split-KV Flash-Decoding (`S == 1`) reading `kv_len` from device buffer
-/// `kv_len_dev[0]` (zero scalar param updates across decode steps).
+/// `kv_len_dev[0]` via shared `tensa-ops` `SharedNopeAttnOps::gqa_decode_splitkv_devlen_bf16`.
 ///
 /// # Errors
 ///
@@ -984,41 +980,31 @@ pub fn decode_flash_attn_split_kv_devlen(
     k_cache: BufferView<'_>,
     v_cache: BufferView<'_>,
     partial_o: BufferView<'_>,
-    partial_m: BufferView<'_>,
-    partial_l: BufferView<'_>,
+    _partial_m: BufferView<'_>,
+    _partial_l: BufferView<'_>,
     kv_len_dev: BufferView<'_>,
     out: BufferView<'_>,
     num_heads: usize,
     head_dim: usize,
     num_splits: usize,
 ) -> Result<()> {
-    let params = SplitKvParams {
-        kv_len: 0,
-        num_heads: num_heads as u32,
-        head_dim: head_dim as u32,
-        num_splits: num_splits as u32,
-        scale: 1.0 / (head_dim as f32).sqrt(),
-    };
-    let p1 = ctx.pipeline("decode_flash_attn_split_devlen_bf16")?;
-    batch.set_kernel(&p1)?;
-    batch.set_buffer(0, q)?;
-    batch.set_buffer(1, k_cache)?;
-    batch.set_buffer(2, v_cache)?;
-    batch.set_buffer(3, partial_o)?;
-    batch.set_buffer(4, partial_m)?;
-    batch.set_buffer(5, partial_l)?;
-    batch.set_buffer(6, kv_len_dev)?;
-    batch.set_bytes(7, &params)?;
-    batch.dispatch_threadgroups((num_splits, num_heads, 1), (32, 1, 1))?;
-
-    let p2 = ctx.pipeline("decode_flash_attn_reduce_bf16")?;
-    batch.set_kernel(&p2)?;
-    batch.set_buffer(0, partial_o)?;
-    batch.set_buffer(1, partial_m)?;
-    batch.set_buffer(2, partial_l)?;
-    batch.set_buffer(3, out)?;
-    batch.set_bytes(4, &params)?;
-    batch.dispatch_threadgroups((1, num_heads, 1), (32, 1, 1))?;
+    let lse_bytes = num_heads * num_splits * 2 * 4;
+    let lse = ctx.shared_scratch().splitkv_lse.slice(0, lse_bytes)?;
+    ctx.shared_nope().gqa_decode_splitkv_devlen_bf16(
+        batch,
+        q,
+        k_cache,
+        v_cache,
+        partial_o,
+        lse,
+        kv_len_dev,
+        out,
+        num_heads,
+        num_heads,
+        head_dim,
+        num_splits,
+        1.0 / (head_dim as f32).sqrt(),
+    )?;
     Ok(())
 }
 
@@ -1543,7 +1529,8 @@ pub fn moe_grouped_prefill(
     Ok(())
 }
 
-/// GPU two-pass argmax over `vocab_size` BF16 logits (writes single `u32` token ID to `out_token`).
+/// GPU two-pass argmax over `vocab_size` BF16 logits (writes single `u32` token ID to `out_token`)
+/// via shared `tensa-ops` `SharedInferOps::argmax_two_stage`.
 ///
 /// # Errors
 ///
@@ -1557,26 +1544,18 @@ pub fn argmax_bf16(
     out_token: BufferView<'_>,
     vocab_size: usize,
 ) -> Result<()> {
-    let num_blocks = 256usize;
-    let params = ArgmaxParams {
-        vocab_size: vocab_size as u32,
-        num_blocks: num_blocks as u32,
-    };
-    let p1 = ctx.pipeline("argmax_pass1_bf16")?;
-    batch.set_kernel(&p1)?;
-    batch.set_buffer(0, logits)?;
-    batch.set_buffer(1, block_vals)?;
-    batch.set_buffer(2, block_ids)?;
-    batch.set_bytes(3, &params)?;
-    batch.dispatch_threadgroups((num_blocks, 1, 1), (256, 1, 1))?;
-
-    let p2 = ctx.pipeline("argmax_pass2_f32")?;
-    batch.set_kernel(&p2)?;
-    batch.set_buffer(0, block_vals)?;
-    batch.set_buffer(1, block_ids)?;
-    batch.set_buffer(2, out_token)?;
-    batch.set_bytes(3, &params)?;
-    batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))?;
+    ctx.shared_infer().argmax_two_stage(
+        batch,
+        logits,
+        block_vals,
+        block_ids,
+        out_token,
+        InferArgmaxParams {
+            m: 1,
+            n: vocab_size as u32,
+            num_blocks: 256,
+        },
+    )?;
     Ok(())
 }
 
@@ -1596,7 +1575,8 @@ pub fn logits_bf16_to_f32(
     Ok(())
 }
 
-/// GPU two-pass Top-P nucleus sampler over `vocab_size` BF16 logits (writes 4-byte `u32` token ID).
+/// GPU exact Top-P nucleus sampler over `vocab_size` BF16 logits (writes 4-byte `u32` token ID)
+/// via shared `tensa-ops` `sample_top_k_top_p_bf16`.
 ///
 /// # Errors
 ///
@@ -1606,41 +1586,46 @@ pub fn sample_top_p_bf16(
     ctx: &MetalContext,
     batch: &mut CommandBatch,
     logits: BufferView<'_>,
-    block_vals: BufferView<'_>,
-    block_ids: BufferView<'_>,
+    _block_vals: BufferView<'_>,
+    _block_ids: BufferView<'_>,
     out_token: BufferView<'_>,
     vocab_size: usize,
     temperature: f32,
     top_p: f32,
     rand_u: f32,
 ) -> Result<()> {
-    let num_blocks = 256usize;
-    let a_params = ArgmaxParams {
-        vocab_size: vocab_size as u32,
-        num_blocks: num_blocks as u32,
+    let scratch = ctx.shared_scratch();
+    let effective_temp = if temperature <= 0.0 || top_p <= 0.0 {
+        0.0
+    } else {
+        temperature
     };
-    let p1 = ctx.pipeline("argmax_pass1_bf16")?;
-    batch.set_kernel(&p1)?;
-    batch.set_buffer(0, logits)?;
-    batch.set_buffer(1, block_vals)?;
-    batch.set_buffer(2, block_ids)?;
-    batch.set_bytes(3, &a_params)?;
-    batch.dispatch_threadgroups((num_blocks, 1, 1), (256, 1, 1))?;
-
-    let t_params = TopPParams {
-        vocab_size: vocab_size as u32,
-        num_blocks: num_blocks as u32,
-        temperature,
+    let params = SampleTopKTopPParams {
+        batch: 1,
+        vocab: vocab_size as u32,
+        top_k: 0,
+        _pad0: 0,
+        temperature: effective_temp,
         top_p,
-        rand_u,
+        _pad1: 0,
+        _pad2: 0,
     };
-    let p2 = ctx.pipeline("topp_sample_bf16")?;
-    batch.set_kernel(&p2)?;
+    let mut ring = scratch
+        .sample_u_ring
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let slot = ring.1;
+    ring.1 = (slot + 1) % 64;
+    ctx.shared()
+        .write_device_bytes_at(&mut ring.0, slot * 4, &rand_u.to_ne_bytes())?;
+    let u_view = ring.0.slice(slot * 4, 4)?;
+    batch.set_kernel(ctx.sample_top_k_top_p_kernel())?;
     batch.set_buffer(0, logits)?;
-    batch.set_buffer(1, block_vals)?;
-    batch.set_buffer(2, block_ids)?;
-    batch.set_buffer(3, out_token)?;
-    batch.set_bytes(4, &t_params)?;
+    batch.set_buffer(1, u_view)?;
+    batch.set_buffer(2, out_token)?;
+    batch.set_buffer(3, scratch.sample_dummy_lp.view())?;
+    batch.set_buffer(4, scratch.sample_dummy_ent.view())?;
+    batch.set_bytes(5, &params)?;
     batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))?;
     Ok(())
 }

@@ -16,8 +16,8 @@ use crate::metal_runtime::ACEMUSIC_CUDA_BUNDLE;
 use crate::metal_runtime::ACEMUSIC_METALLIB;
 use crate::metal_runtime::MetalResult;
 
-/// Pre-compiled shared `tensa-ops` pipelines used by ACE-Music's slice-based embedding and
-/// stage-sliced quantized LM-head dispatchers (`clade:RFC-109`).
+/// Pre-compiled shared `tensa-ops` pipelines used by ACE-Music's slice-based embedding,
+/// stage-sliced quantized LM-head, KV-copy, and FP32 decoder dispatchers (`clade:RFC-109`).
 #[derive(Debug)]
 pub(crate) struct SharedSlicePipelines {
     pub(crate) embed_lookup_bf16: ComputePipeline,
@@ -26,10 +26,16 @@ pub(crate) struct SharedSlicePipelines {
     pub(crate) qmv_affine_4b_smallm: ComputePipeline,
     pub(crate) qmm_affine_4b: ComputePipeline,
     pub(crate) qmm_nax_4b: Option<ComputePipeline>,
+    pub(crate) infer_copy_bf16: ComputePipeline,
+    pub(crate) f32_gemv: ComputePipeline,
+    pub(crate) f32_gemm: ComputePipeline,
+    pub(crate) f32_gemm_nax: Option<ComputePipeline>,
+    pub(crate) add_scaled_f32: ComputePipeline,
+    pub(crate) dummy_f32: MetalBuffer,
 }
 
 impl SharedSlicePipelines {
-    fn load(ops_lib: &SharedOpsLibrary) -> MetalResult<Self> {
+    fn load(rt: &ModelGpuRuntime, ops_lib: &SharedOpsLibrary) -> MetalResult<Self> {
         Ok(Self {
             embed_lookup_bf16: ops_lib.pipeline("embed_lookup_bf16")?,
             embed_lookup_q4: ops_lib.pipeline("embed_lookup_q4")?,
@@ -37,6 +43,12 @@ impl SharedSlicePipelines {
             qmv_affine_4b_smallm: ops_lib.pipeline("qmv_affine_4b_smallm")?,
             qmm_affine_4b: ops_lib.pipeline("qmm_affine_4b")?,
             qmm_nax_4b: ops_lib.pipeline("qmm_nax_4b").ok(),
+            infer_copy_bf16: ops_lib.pipeline("infer_copy_bf16")?,
+            f32_gemv: ops_lib.pipeline("f32_gemv")?,
+            f32_gemm: ops_lib.pipeline("f32_gemm")?,
+            f32_gemm_nax: ops_lib.pipeline("f32_gemm_nax").ok(),
+            add_scaled_f32: ops_lib.pipeline("add_scaled_f32")?,
+            dummy_f32: rt.alloc_device_buffer(4)?,
         })
     }
 }
@@ -60,7 +72,7 @@ impl Deref for MetalContext {
 impl MetalContext {
     fn wrap(rt: ModelGpuRuntime) -> MetalResult<Self> {
         let ops_lib = rt.load_shared_ops_library()?;
-        let shared_slices = SharedSlicePipelines::load(&ops_lib)?;
+        let shared_slices = SharedSlicePipelines::load(&rt, &ops_lib)?;
         let inner = ModelGpuRuntimeWithBf16::from_runtime(rt)?;
         Ok(Self {
             inner,

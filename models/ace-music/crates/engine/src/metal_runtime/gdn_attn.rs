@@ -599,20 +599,20 @@ pub fn encode_kv_cache_write_bf16(
         "cache",
     )?;
 
-    let pso = ctx.pipeline("kv_cache_write_bf16")?;
-    let s_u32 = checked_u32(seq_len, "seq_len")?;
-    let r_u32 = checked_u32(row_elems, "row_elems")?;
-    let p_u32 = checked_u32(pos_offset, "pos_offset")?;
-    let m_u32 = checked_u32(max_seq, "max_seq")?;
+    let count = seq_len.saturating_mul(row_elems);
+    if count == 0 {
+        return Ok(());
+    }
+    let copy_bytes = count.saturating_mul(2);
+    let dst_off = pos_offset.saturating_mul(row_elems).saturating_mul(2);
+    let dst = cache.subslice(dst_off, copy_bytes)?;
+    let count_u32 = checked_u32(count, "kv_cache_copy_count")?;
 
-    batch.set_pipeline(&pso);
+    batch.set_pipeline(&ctx.shared_slices().infer_copy_bf16);
     batch.set_slice(0, src);
-    batch.set_slice(1, cache);
-    batch.set_bytes(2, &s_u32);
-    batch.set_bytes(3, &r_u32);
-    batch.set_bytes(4, &p_u32);
-    batch.set_bytes(5, &m_u32);
-    batch.dispatch_threads((row_elems, seq_len, 1), (row_elems.min(256), 1, 1));
+    batch.set_slice(1, dst);
+    batch.set_bytes(2, &count_u32);
+    batch.dispatch_threads((count, 1, 1), (count.min(256), 1, 1));
     Ok(())
 }
 
@@ -742,38 +742,7 @@ pub fn encode_sdpa_gqa_gated_bf16(
     let has_gate: u32 = u32::from(gate.is_some());
     let gate_slice = gate.unwrap_or(query);
 
-    // 1) Decode / speculative verify fast path (`l_q <= 16`): 4-warp Split-KV with vectorized
-    //    bfloat4 loads for head_dim == 256 (works for both causal verify and bidirectional draft).
-    if params.l_q <= 16
-        && params.l_k >= 16
-        && (params.head_dim != 256
-            || (query.offset().is_multiple_of(8)
-                && key.offset().is_multiple_of(8)
-                && value.offset().is_multiple_of(8)
-                && output.offset().is_multiple_of(8)
-                && gate_slice.offset().is_multiple_of(8)))
-    {
-        let pso = ctx.pipeline("sdpa_gqa_gated_decode_bf16")?;
-        batch.set_pipeline(&pso);
-        batch.set_slice(0, query);
-        batch.set_slice(1, key);
-        batch.set_slice(2, value);
-        batch.set_slice(3, gate_slice);
-        batch.set_slice(4, output);
-        batch.set_bytes(5, &query_len_u32);
-        batch.set_bytes(6, &key_len_u32);
-        batch.set_bytes(7, &hq_u32);
-        batch.set_bytes(8, &hkv_u32);
-        batch.set_bytes(9, &d_u32);
-        batch.set_bytes(10, &params.scale);
-        batch.set_bytes(11, &causal_u32);
-        batch.set_bytes(12, &qoff_u32);
-        batch.set_bytes(13, &has_gate);
-        batch.dispatch_threadgroups((params.num_q_heads, params.l_q, 1), (128, 1, 1));
-        return Ok(());
-    }
-
-    // 2) Prefill / DiT FlashAttention-2 (Metal 4 NAX or CUDA SM80 Tensor Cores)
+    // 1) Prefill / DiT FlashAttention-2 (CUDA SM80 Tensor Cores or Metal 4 NAX)
     #[cfg(feature = "cuda")]
     if params.l_q >= 32 && params.head_dim.is_multiple_of(16) {
         let pso = ctx.pipeline("sdpa_gqa_gated_fa2_bf16")?;
@@ -828,7 +797,9 @@ pub fn encode_sdpa_gqa_gated_bf16(
         return Ok(());
     }
 
-    let pso = ctx.pipeline("sdpa_gqa_gated_bf16")?;
+    // 2) Universal 4-warp Split-KV GQA FlashAttention (decode, speculative verify, Metal 3 prefill,
+    //    and non-standard head_dim; auto-selects bfloat4 loads when head_dim == 256 & 8B-aligned).
+    let pso = ctx.pipeline("sdpa_gqa_gated_decode_bf16")?;
     batch.set_pipeline(&pso);
     batch.set_slice(0, query);
     batch.set_slice(1, key);
@@ -844,7 +815,7 @@ pub fn encode_sdpa_gqa_gated_bf16(
     batch.set_bytes(11, &causal_u32);
     batch.set_bytes(12, &qoff_u32);
     batch.set_bytes(13, &has_gate);
-    batch.dispatch_threadgroups((params.num_q_heads, params.l_q, 1), (32, 1, 1));
+    batch.dispatch_threadgroups((params.num_q_heads, params.l_q, 1), (128, 1, 1));
     Ok(())
 }
 

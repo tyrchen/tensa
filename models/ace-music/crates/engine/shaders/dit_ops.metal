@@ -42,27 +42,6 @@ kernel void dit_reverse_rows_f32(
     dst[(ulong)t * (ulong)dim + (ulong)d] = src[(ulong)rev_t * (ulong)dim + (ulong)d];
 }
 
-/// Adds Audio Refiner delta into the audio slice of a layer's mixer output in-place:
-/// `mixed[audio_start + t, d] = bfloat(float(mixed[audio_start + t, d]) + refiner_scale * float(delta[t, d]))`
-/// Leaves prefix rows `[0..audio_start)` untouched (`clade:RES-186` §4.1).
-/// Grid: `(dim, audio_frames, 1)`.
-kernel void dit_refiner_add_bf16(
-    device bfloat* mixed [[buffer(0)]],
-    device const bfloat* delta [[buffer(1)]],
-    constant uint& audio_start [[buffer(2)]],
-    constant uint& audio_frames [[buffer(3)]],
-    constant uint& dim [[buffer(4)]],
-    constant float& refiner_scale [[buffer(5)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    uint d = gid.x;
-    uint t = gid.y;
-    if (d >= dim || t >= audio_frames) return;
-    ulong dst_idx = (ulong)(audio_start + t) * (ulong)dim + (ulong)d;
-    ulong src_idx = (ulong)t * (ulong)dim + (ulong)d;
-    mixed[dst_idx] = bfloat(fma(refiner_scale, float(delta[src_idx]), float(mixed[dst_idx])));
-}
-
 /// Extracts the leading query slice `[seq_len, q_dim]` from GDN post-conv `mixed[seq_len, conv_dim]`
 /// (for DiT Layers 18..23 Audio Refiner, which taps GDN query BEFORE L2 normalization!).
 /// When `reverse != 0` (odd GDN layers), un-reverses time back into forward song order.

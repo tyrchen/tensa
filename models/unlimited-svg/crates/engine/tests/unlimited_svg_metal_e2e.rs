@@ -95,7 +95,7 @@ fn e2e_metal_context_introspection_from_shared_and_pipeline_errors() -> TestResu
     assert_eq!(ctx2.aot_metallib_bytes(), ctx.aot_metallib_bytes());
 
     // Valid pipeline lookup succeeds; nonexistent kernel returns MetalError::Pipeline.
-    let _ok = ctx2.pipeline("rope_and_kv_write_bf16")?;
+    let _ok = ctx2.pipeline("sam_patch_embed_bf16")?;
     let missing = ctx2.pipeline("nonexistent_svg_kernel_xyz");
     assert!(matches!(missing, Err(MetalError::Pipeline { .. })));
     Ok(())
@@ -529,12 +529,24 @@ fn e2e_metal_sam_patch_embed_and_im2col_conv2d_nhwc_parity() -> TestResult {
     let pos_buf = ctx.buffer_from_slice(&pos_pe)?;
     let pe_out = ctx.alloc_buffer(grid * grid * out_c * 2, StorageMode::Shared)?;
 
-    // 2. im2col_2d_bf16 + conv2d_nhwc_bf16 on [4, 4, 4] with k=3, stride=1, pad=1 -> [4, 4, 6]
+    // 2. im2col_2d_bf16 + linear_bf16 on [4, 4, 4] with k=3, stride=1, pad=1 -> [4, 4, 6]
     let (ih, iw, ic, oc, k, stride, pad) = (4usize, 4usize, 4usize, 6usize, 3usize, 1usize, 1usize);
     let x_conv = to_bf16(&det_f32(54, ih * iw * ic, 0.7));
     let w_oihw = to_bf16(&det_f32(55, oc * ic * k * k, 0.2));
+    // Reorder OIHW -> O(KK)I for im2col + linear_bf16 (matching production vision.rs)
+    let mut w_okki = vec![bf16::ZERO; oc * k * k * ic];
+    for o in 0..oc {
+        for ky in 0..k {
+            for kx in 0..k {
+                for c in 0..ic {
+                    w_okki[((o * k + ky) * k + kx) * ic + c] =
+                        w_oihw[(o * ic + c) * (k * k) + ky * k + kx];
+                }
+            }
+        }
+    }
     let xc_buf = ctx.buffer_from_slice(&x_conv)?;
-    let wc_buf = ctx.buffer_from_slice(&w_oihw)?;
+    let wc_buf = ctx.buffer_from_slice(&w_okki)?;
     let col_buf = ctx.alloc_buffer(ih * iw * k * k * ic * 2, StorageMode::Shared)?;
     let conv_out = ctx.alloc_buffer(ih * iw * oc * 2, StorageMode::Shared)?;
 
@@ -565,21 +577,16 @@ fn e2e_metal_sam_patch_embed_and_im2col_conv2d_nhwc_parity() -> TestResult {
         stride,
         pad,
     )?;
-    ops::conv2d_nhwc_bf16(
+    ops::linear_bf16(
         &ctx,
         &mut batch,
-        xc_buf.view(),
+        col_buf.view(),
         wc_buf.view(),
+        None,
         conv_out.view(),
-        ih,
-        iw,
-        ic,
-        ih,
-        iw,
+        ih * iw,
         oc,
-        k,
-        stride,
-        pad,
+        k * k * ic,
     )?;
     batch.commit_and_wait()?;
 

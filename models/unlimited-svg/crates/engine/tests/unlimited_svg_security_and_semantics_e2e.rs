@@ -943,8 +943,8 @@ mod metal_e2e {
         let p1 = IMAGE_TOKEN_ID as usize;
         let p2 = LLM_VOCAB_SIZE - 10;
         let mut logits = vec![bf16::from_f32(0.0); LLM_VOCAB_SIZE];
-        logits[p1] = bf16::from_f32(11.0);
-        logits[p2] = bf16::from_f32(11.0);
+        logits[p1] = bf16::from_f32(14.0);
+        logits[p2] = bf16::from_f32(14.0);
 
         let lo_ref = run_topp(c, &logits, 1.0, 0.9, 0.15)?;
         let hi_ref = run_topp(c, &logits, 1.0, 0.9, 0.85)?;

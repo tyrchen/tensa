@@ -117,17 +117,28 @@ pub fn encode_conv1d_k1_f32(
     let cin_u32 = checked_u32(c_in, "c_in")?;
     let cout_u32 = checked_u32(c_out, "c_out")?;
     let has_bias: u32 = u32::from(bias.is_some());
-    let bias_slice = bias.unwrap_or(input);
+    let shared = ctx.shared_slices();
+    let bias_slice = bias.unwrap_or_else(|| shared.dummy_f32.as_slice());
 
-    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-    if seq_len >= 16 && c_in >= 32 && c_out >= 32 {
-        let (kernel, tile) = if ctx.supports_nax() {
-            ("conv1d_k1_nax_f32", 64usize)
-        } else {
-            ("conv1d_k1_m3_f32", 32usize)
-        };
-        let pso = ctx.pipeline(kernel)?;
-        batch.set_pipeline(&pso);
+    if seq_len == 1 {
+        batch.set_pipeline(&shared.f32_gemv);
+        batch.set_slice(0, input);
+        batch.set_slice(1, weight);
+        batch.set_slice(2, bias_slice);
+        batch.set_slice(3, output);
+        batch.set_bytes(4, &cin_u32);
+        batch.set_bytes(5, &cout_u32);
+        batch.set_bytes(6, &has_bias);
+        batch.dispatch_threadgroups((c_out.div_ceil(4), 1, 1), (128, 1, 1));
+        return Ok(());
+    }
+
+    if ctx.supports_nax()
+        && seq_len >= 32
+        && c_out >= 32
+        && let Some(nax) = &shared.f32_gemm_nax
+    {
+        batch.set_pipeline(nax);
         batch.set_slice(0, input);
         batch.set_slice(1, weight);
         batch.set_slice(2, bias_slice);
@@ -136,15 +147,11 @@ pub fn encode_conv1d_k1_f32(
         batch.set_bytes(5, &cin_u32);
         batch.set_bytes(6, &cout_u32);
         batch.set_bytes(7, &has_bias);
-        batch.dispatch_threadgroups(
-            (c_out.div_ceil(tile), seq_len.div_ceil(tile), 1),
-            (128, 1, 1),
-        );
+        batch.dispatch_threadgroups((c_out.div_ceil(64), seq_len.div_ceil(64), 1), (128, 1, 1));
         return Ok(());
     }
 
-    let pso = ctx.pipeline("conv1d_k1_f32")?;
-    batch.set_pipeline(&pso);
+    batch.set_pipeline(&shared.f32_gemm);
     batch.set_slice(0, input);
     batch.set_slice(1, weight);
     batch.set_slice(2, bias_slice);
@@ -153,7 +160,7 @@ pub fn encode_conv1d_k1_f32(
     batch.set_bytes(5, &cin_u32);
     batch.set_bytes(6, &cout_u32);
     batch.set_bytes(7, &has_bias);
-    batch.dispatch_threads((c_out, seq_len, 1), (c_out.min(256), 1, 1));
+    batch.dispatch_threadgroups((c_out.div_ceil(32), seq_len.div_ceil(32), 1), (128, 1, 1));
     Ok(())
 }
 
@@ -169,6 +176,14 @@ pub fn encode_add_f32(
     output: BufferSlice<'_>,
     count: usize,
 ) -> MetalResult<()> {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AddScaledParams {
+        count: u32,
+        alpha: f32,
+        beta: f32,
+    }
+
     if count == 0 {
         return Ok(());
     }
@@ -177,13 +192,16 @@ pub fn encode_add_f32(
     check_aligned(b, bytes, 4, "b")?;
     check_aligned(output, bytes, 4, "output")?;
 
-    let pso = ctx.pipeline("add_f32")?;
-    let c_u32 = checked_u32(count, "count")?;
-    batch.set_pipeline(&pso);
+    let params = AddScaledParams {
+        count: checked_u32(count, "count")?,
+        alpha: 1.0,
+        beta: 1.0,
+    };
+    batch.set_pipeline(&ctx.shared_slices().add_scaled_f32);
     batch.set_slice(0, a);
     batch.set_slice(1, b);
     batch.set_slice(2, output);
-    batch.set_bytes(3, &c_u32);
+    batch.set_bytes(3, &params);
     batch.dispatch_threads((count, 1, 1), (count.min(256), 1, 1));
     Ok(())
 }
@@ -449,12 +467,7 @@ pub fn encode_conv2d_direct_f16(
                     );
                     return Ok(());
                 }
-                let (kernel, bm) = if m_dim >= 32 {
-                    ("conv2d_im2col_nax_64_f16", 64usize)
-                } else {
-                    ("conv2d_im2col_nax_f16", 32usize)
-                };
-                let pso = ctx.pipeline(kernel)?;
+                let pso = ctx.pipeline("conv2d_im2col_nax_64_f16")?;
                 batch.set_pipeline(&pso);
                 batch.set_slice(0, input);
                 batch.set_slice(1, weight);
@@ -470,7 +483,7 @@ pub fn encode_conv2d_direct_f16(
                 batch.set_bytes(11, &pad_freq);
                 batch.set_bytes(12, &has_bias);
                 batch.dispatch_threadgroups(
-                    (params.c_out.div_ceil(64), m_dim.div_ceil(bm), 1),
+                    (params.c_out.div_ceil(64), m_dim.div_ceil(64), 1),
                     (128, 1, 1),
                 );
                 return Ok(());
@@ -698,16 +711,10 @@ pub fn encode_conv_transpose2d_phase_f16(
         let in_spatial = params.in_t.saturating_mul(params.in_f);
         let num_phases = params.stride_t.saturating_mul(params.stride_f);
         #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-        let (pso, bm, bn) = if ctx.supports_nax() && in_spatial >= 32 {
+        let (pso, bm, bn) = if ctx.supports_nax() {
             (
                 ctx.pipeline("conv_transpose2d_phase_nax_64_f16")?,
                 64usize,
-                64usize,
-            )
-        } else if ctx.supports_nax() {
-            (
-                ctx.pipeline("conv_transpose2d_phase_nax_f16")?,
-                32usize,
                 64usize,
             )
         } else {

@@ -40,26 +40,6 @@ TENSA_KERNEL dit_reverse_rows_f32(
         src[static_cast<ulong>(rev_t) * static_cast<ulong>(dim) + static_cast<ulong>(d)];
 }
 
-// Adds Audio Refiner delta into mixed[audio_start..audio_start + audio_frames] in-place.
-// Grid: (dim, audio_frames, 1).
-TENSA_KERNEL dit_refiner_add_bf16(
-    TENSA_GRID_PARAM,
-    bf16_t* mixed,
-    const bf16_t* delta,
-    uint audio_start,
-    uint audio_frames,
-    uint dim,
-    float refiner_scale
-) {
-    const uint3 gid = thread_position_in_grid();
-    const uint d = gid.x;
-    const uint t = gid.y;
-    if (d >= dim || t >= audio_frames) return;
-    const ulong dst_idx = static_cast<ulong>(audio_start + t) * static_cast<ulong>(dim) + static_cast<ulong>(d);
-    const ulong src_idx = static_cast<ulong>(t) * static_cast<ulong>(dim) + static_cast<ulong>(d);
-    mixed[dst_idx] = f32_to_bf16(fmaf(refiner_scale, bf16_to_f32(delta[src_idx]), bf16_to_f32(mixed[dst_idx])));
-}
-
 // Extracts leading query slice [audio_frames, q_dim] from GDN post-conv mixed[seq_len, conv_dim].
 // Grid: (q_dim, audio_frames, 1).
 TENSA_KERNEL dit_extract_gdn_audio_q_bf16(
