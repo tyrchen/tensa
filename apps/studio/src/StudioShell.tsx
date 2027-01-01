@@ -10,6 +10,8 @@ import {
   Film,
   Flame,
   Gauge,
+  Grid3x3,
+  Image as ImageIcon,
   Layers,
   Loader2,
   MessageSquare,
@@ -36,6 +38,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { App as ChatPage } from "./App";
 import { TensaLogo } from "./components/TensaLogo";
 import { DecidePage, type PromotedTrainDataset } from "./pages/DecidePage";
+import { EmbedRerankPage } from "./pages/EmbedRerankPage";
+import { ImagePage } from "./pages/ImagePage";
 import { MusicPage } from "./pages/MusicPage";
 import { RealtimePage } from "./pages/RealtimePage";
 import { RuntimePage } from "./pages/RuntimePage";
@@ -96,7 +100,9 @@ type BuiltinTab =
   | "tts"
   | "asr"
   | "music"
+  | "image"
   | "video"
+  | "embed"
   | "svg"
   | "train"
   | "runtime";
@@ -118,7 +124,9 @@ const NAV_ITEMS: NavItem[] = [
   { id: "tts", label: "Speech", icon: AudioLines, capabilities: null },
   { id: "asr", label: "Transcribe", icon: Mic, capabilities: ["asr"] },
   { id: "music", label: "Music", icon: Music, capabilities: ["music"] },
-  { id: "video", label: "Video", icon: Film, capabilities: ["video", "image"] },
+  { id: "image", label: "Image", icon: ImageIcon, capabilities: ["image"] },
+  { id: "video", label: "Video", icon: Film, capabilities: ["video"] },
+  { id: "embed", label: "Embed", icon: Grid3x3, capabilities: ["embed", "rerank"] },
   { id: "svg", label: "SVG", icon: Shapes, capabilities: ["svg"] },
   { id: "train", label: "Train", icon: Flame, capabilities: ["train"] },
   { id: "runtime", label: "Runtime", icon: Cpu, capabilities: null },
@@ -200,7 +208,9 @@ export function StudioShell() {
     tts: false,
     asr: false,
     music: false,
+    image: false,
     video: false,
+    embed: false,
     svg: false,
     train: false,
     runtime: false,
@@ -1264,9 +1274,19 @@ export function StudioShell() {
               <MusicPage models={models} onModelActivity={() => void refresh()} />
             </div>
           )}
+          {mountedTabs.image && (
+            <div className={tab === "image" ? "h-full w-full min-h-0 min-w-0" : "hidden"}>
+              <ImagePage models={models} onModelActivity={() => void refresh()} />
+            </div>
+          )}
           {mountedTabs.video && (
             <div className={tab === "video" ? "h-full w-full min-h-0 min-w-0" : "hidden"}>
               <VideoPage status={status} models={models} onModelActivity={() => void refresh()} />
+            </div>
+          )}
+          {mountedTabs.embed && (
+            <div className={tab === "embed" ? "h-full w-full min-h-0 min-w-0" : "hidden"}>
+              <EmbedRerankPage models={models} onModelActivity={() => void refresh()} />
             </div>
           )}
           {mountedTabs.svg && (

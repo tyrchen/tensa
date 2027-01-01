@@ -78,6 +78,17 @@ export function isChatCapableModel(model: ModelAliasInfo): boolean {
   return !model.owned_by || model.owned_by === "qwen4-rs";
 }
 
+export async function fetchAllModels(apiKey = ""): Promise<ModelAliasInfo[]> {
+  try {
+    const res = await fetch("/v1/models", { headers: authHeaders(apiKey) });
+    if (!res.ok) return [];
+    const body = (await res.json()) as { data?: ModelAliasInfo[] };
+    return Array.isArray(body.data) ? body.data : [];
+  } catch {
+    return [];
+  }
+}
+
 export async function fetchModels(apiKey: string): Promise<ModelAliasInfo[]> {
   const res = await fetch("/v1/models", { headers: authHeaders(apiKey) });
   if (!res.ok) {
@@ -885,14 +896,155 @@ export async function streamInference(args: {
 
 async function extractErrorMessage(res: Response): Promise<string> {
   try {
-    const body = (await res.json()) as { error?: { message?: string } };
-    if (body.error?.message) {
+    const body = (await res.json()) as {
+      error?: { message?: string } | string;
+      message?: string;
+    };
+    if (typeof body.error === "string" && body.error) {
+      return `${res.status}: ${body.error}`;
+    }
+    if (typeof body.error === "object" && body.error?.message) {
       return `${res.status}: ${body.error.message}`;
+    }
+    if (typeof body.message === "string" && body.message) {
+      return `${res.status}: ${body.message}`;
     }
   } catch {
     // fall through
   }
   return `HTTP ${res.status} ${res.statusText}`;
+}
+
+export interface ImageLoraSpec {
+  path: string;
+  scale: number;
+}
+
+export interface ImageGenerationRequest {
+  model?: string;
+  prompt: string;
+  negative_prompt?: string;
+  size: string;
+  n?: number;
+  steps?: number;
+  guidance_scale?: number;
+  cfg_rescale?: number;
+  seed?: number;
+  loras?: ImageLoraSpec[];
+  response_format?: "b64_json" | "job";
+}
+
+export interface ImageGenerationDatum {
+  b64_json: string;
+  seed?: number;
+}
+
+export interface ImageGenerationResponse {
+  created: number;
+  model: string;
+  engine?: string;
+  activeLoras?: number | string[];
+  data: ImageGenerationDatum[];
+}
+
+export async function generateImages(
+  request: ImageGenerationRequest,
+  apiKey = "",
+  signal?: AbortSignal,
+): Promise<ImageGenerationResponse> {
+  const res = await fetch("/v1/images/generations", {
+    method: "POST",
+    headers: authHeaders(apiKey),
+    body: JSON.stringify(request),
+    signal,
+  });
+  if (!res.ok) {
+    throw new Error(await extractErrorMessage(res));
+  }
+  return (await res.json()) as ImageGenerationResponse;
+}
+
+export interface EmbeddingsApiRequest {
+  model?: string;
+  input: string | string[];
+  dimensions?: number;
+  encoding_format?: "float" | "base64";
+  task?: string;
+  normalize?: boolean;
+}
+
+export interface EmbeddingDataEntry {
+  object: "embedding";
+  index: number;
+  embedding: number[];
+}
+
+export interface EmbeddingsApiResponse {
+  object: "list";
+  model: string;
+  data: EmbeddingDataEntry[];
+  usage: {
+    prompt_tokens: number;
+    total_tokens: number;
+  };
+}
+
+export async function createEmbeddings(
+  request: EmbeddingsApiRequest,
+  apiKey = "",
+  signal?: AbortSignal,
+): Promise<EmbeddingsApiResponse> {
+  const res = await fetch("/v1/embeddings", {
+    method: "POST",
+    headers: authHeaders(apiKey),
+    body: JSON.stringify(request),
+    signal,
+  });
+  if (!res.ok) {
+    throw new Error(await extractErrorMessage(res));
+  }
+  return (await res.json()) as EmbeddingsApiResponse;
+}
+
+export interface RerankApiRequest {
+  model?: string;
+  query: string;
+  documents: string[];
+  top_n?: number;
+  return_documents?: boolean;
+  instruction?: string;
+}
+
+export interface RerankResultEntry {
+  index: number;
+  relevance_score: number;
+  document?: { text: string };
+}
+
+export interface RerankApiResponse {
+  id: string;
+  model: string;
+  results: RerankResultEntry[];
+  usage: {
+    total_tokens: number;
+  };
+}
+
+export async function rerankDocuments(
+  request: RerankApiRequest,
+  apiKey = "",
+  signal?: AbortSignal,
+): Promise<RerankApiResponse> {
+  const res = await fetch("/v1/rerank", {
+    method: "POST",
+    headers: authHeaders(apiKey),
+    body: JSON.stringify(request),
+    signal,
+  });
+  if (!res.ok) {
+    throw new Error(await extractErrorMessage(res));
+  }
+  return (await res.json()) as RerankApiResponse;
 }
 
 async function consumeSse(

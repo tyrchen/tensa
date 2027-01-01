@@ -6,6 +6,8 @@ export type ModelCapability =
   | "video"
   | "image"
   | "svg"
+  | "embed"
+  | "rerank"
   | "turnDetection"
   | "realtime"
   | "decide";

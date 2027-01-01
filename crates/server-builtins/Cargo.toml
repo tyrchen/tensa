@@ -80,7 +80,11 @@ video = [
 ]
 image = [
     "dep:base64",
+    "dep:image",
     "dep:tensa-flux-schnell",
+    "dep:tensa-qwen3",
+    "dep:tensa-z-image",
+    "dep:tokenizers",
 ]
 svg = [
     "dep:base64",
@@ -149,6 +153,7 @@ cuda = [
     "tensa-groova?/cuda",
     "tensa-ltx?/cuda",
     "tensa-flux-schnell?/cuda",
+    "tensa-z-image?/cuda",
     "tensa-unlimited-svg?/cuda",
     "tensa-fish-realtime?/cuda",
     "tensa-llada3-live?/cuda",
@@ -210,6 +215,7 @@ tensa-tensor = { workspace = true, optional = true }
 tensa-unlimited-svg = { workspace = true, optional = true }
 tensa-voxcpm = { workspace = true, optional = true }
 tensa-wan = { workspace = true, optional = true }
+tensa-z-image = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 tokenizers = { workspace = true, optional = true }
@@ -309,6 +315,10 @@ required-features = ["qwen4"]
 [[test]]
 name = "studio_phase3_platform_e2e"
 required-features = ["train"]
+
+[[test]]
+name = "image_dispatch_e2e"
+required-features = ["image"]
 
 [[example]]
 name = "multi_agent_bench"
