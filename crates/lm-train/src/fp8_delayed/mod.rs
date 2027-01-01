@@ -24,6 +24,7 @@
 mod encode;
 
 use std::{
+    collections::HashMap,
     fmt,
     sync::{
         Arc,
@@ -39,6 +40,7 @@ use tensa_ops::{Fp8DelayedUpdateParams, Fp8Format, SharedFp8TrainOps, TrainBacke
 use crate::{
     config::CausalLmConfig,
     error::{LmTrainError, Result},
+    step_graph::StepGraphKey,
 };
 
 /// Maximum per-weight element count (`2M` elems = 4 MiB) for which SM89+ still allocates
@@ -538,6 +540,14 @@ impl<B: Backend> Fp8Scratch<B> {
     }
 }
 
+/// Snapshot of host-visible FP8 GEMM execution counters captured before a `TrainStepGraph` call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Fp8CounterSnapshot {
+    pub(crate) hw_fp8_gemms: u64,
+    pub(crate) emulated_fp8_gemms: u64,
+    pub(crate) bf16_fallback_calls: u64,
+}
+
 /// Persistent per-model Delayed-Scaling FP8 training state shared across forward and backward
 /// linear projections of all transformer decoder blocks (`num_hidden_layers * 7` projections,
 /// strictly excluding `embed_tokens` and `lm_head`).
@@ -550,6 +560,7 @@ pub struct Fp8DelayedState<B: Backend> {
     pub(super) hw_fp8_gemms: AtomicU64,
     pub(super) emulated_fp8_gemms: AtomicU64,
     pub(super) bf16_fallback_calls: AtomicU64,
+    pub(super) graph_key_deltas: HashMap<StepGraphKey, Fp8CounterSnapshot>,
 }
 
 impl<B: Backend> fmt::Debug for Fp8DelayedState<B> {
@@ -613,6 +624,7 @@ impl<B: TrainBackend> Fp8DelayedState<B> {
             hw_fp8_gemms: AtomicU64::new(0),
             emulated_fp8_gemms: AtomicU64::new(0),
             bf16_fallback_calls: AtomicU64::new(0),
+            graph_key_deltas: HashMap::new(),
         })
     }
 }
@@ -655,6 +667,62 @@ impl<B: Backend> Fp8DelayedState<B> {
     #[must_use]
     pub const fn config(&self) -> Fp8TrainConfig {
         self.cfg
+    }
+
+    /// Snapshots current `(hw, emulated, bf16_fallback)` counters before a `TrainStepGraph` call.
+    #[must_use]
+    pub(crate) fn counter_snapshot(&self) -> Fp8CounterSnapshot {
+        Fp8CounterSnapshot {
+            hw_fp8_gemms: self.hw_fp8_gemms.load(Ordering::Relaxed),
+            emulated_fp8_gemms: self.emulated_fp8_gemms.load(Ordering::Relaxed),
+            bf16_fallback_calls: self.bf16_fallback_calls.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Reconciles FP8 GEMM counters across eager/capture and single-launch CUDA Graph replay.
+    ///
+    /// During eager execution or stream capture (`!replayed`), records the exact counter delta
+    /// produced by encoding `key`. On subsequent CUDA Graph replays (`replayed`), credits that
+    /// delta so `stats()` faithfully reports GPU-executed FP8 GEMMs without host re-encoding.
+    pub(crate) fn finish_step_graph_exec(
+        &mut self,
+        key: StepGraphKey,
+        replayed: bool,
+        before: Fp8CounterSnapshot,
+    ) {
+        if replayed {
+            if let Some(&delta) = self.graph_key_deltas.get(&key) {
+                if delta.hw_fp8_gemms > 0 {
+                    self.hw_fp8_gemms
+                        .fetch_add(delta.hw_fp8_gemms, Ordering::Relaxed);
+                }
+                if delta.emulated_fp8_gemms > 0 {
+                    self.emulated_fp8_gemms
+                        .fetch_add(delta.emulated_fp8_gemms, Ordering::Relaxed);
+                }
+                if delta.bf16_fallback_calls > 0 {
+                    self.bf16_fallback_calls
+                        .fetch_add(delta.bf16_fallback_calls, Ordering::Relaxed);
+                }
+            }
+        } else {
+            let after = self.counter_snapshot();
+            let delta = Fp8CounterSnapshot {
+                hw_fp8_gemms: after.hw_fp8_gemms.saturating_sub(before.hw_fp8_gemms),
+                emulated_fp8_gemms: after
+                    .emulated_fp8_gemms
+                    .saturating_sub(before.emulated_fp8_gemms),
+                bf16_fallback_calls: after
+                    .bf16_fallback_calls
+                    .saturating_sub(before.bf16_fallback_calls),
+            };
+            self.graph_key_deltas.insert(key, delta);
+        }
+    }
+
+    /// Drops cached per-graph counter deltas when step graphs are invalidated.
+    pub(crate) fn clear_graph_deltas(&mut self) {
+        self.graph_key_deltas.clear();
     }
 
     /// Total GPU memory in bytes occupied by per-projection delayed scaling state and scratch.

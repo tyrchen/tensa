@@ -16,14 +16,15 @@ use super::{
     state::{AdamState, LayerLora, read_f32_host},
 };
 use crate::{
+    checkpointing::CheckpointingMode,
     data::CausalExample,
     error::{LmTrainError, Result},
     packing::{PackedVarlenBin, verify_zero_cross_doc_leakage},
     shared_bridge::{SharedLayerLora, SharedLoraOverlay, SharedLoraProj},
     step_graph::{
         ACCUM_MICRO_STEP_GRAPH_MODE, ACCUM_OPTIM_STEP_GRAPH_MODE, ACCUM_ZERO_GRAD_GRAPH_MODE,
-        FULL_STEP_SFT_GRAPH_MODE, StepGraphKey, TrainStepOutcome, collect_step_stats,
-        prepare_bucketed_packed_inputs_with_buckets, write_packed_inputs_dev,
+        FULL_STEP_SFT_GRAPH_MODE, StepGraphCache, StepGraphKey, StepGraphStats, TrainStepOutcome,
+        collect_step_stats, prepare_bucketed_packed_inputs_with_buckets, write_packed_inputs_dev,
     },
 };
 
@@ -37,6 +38,30 @@ impl<B: Backend> CausalLoraTrainer<B> {
 
     pub(crate) const fn bump_adapter_revision(&mut self) {
         self.adapter_revision = self.adapter_revision.saturating_add(1);
+    }
+
+    /// Whole-step CUDA Graph capture/replay telemetry (`clade:DES-569`).
+    #[must_use]
+    pub fn step_graph_stats(&self) -> StepGraphStats {
+        self.step_graphs
+            .as_ref()
+            .map(StepGraphCache::stats)
+            .unwrap_or_default()
+    }
+
+    /// Effective activation checkpointing mode active in the scratch workspace.
+    #[must_use]
+    pub const fn resolved_checkpointing(&self) -> CheckpointingMode {
+        self.scratch.resolved_checkpointing
+    }
+
+    pub(crate) fn invalidate_step_graphs(&mut self) {
+        if let Some(ref mut sg) = self.step_graphs {
+            sg.invalidate_all();
+        }
+        if let Some(ref mut fp8) = self.fp8_state {
+            fp8.clear_graph_deltas();
+        }
     }
 
     /// Dynamically toggles whole-step CUDA Graph capture/replay on this trainer, destroying any
@@ -296,19 +321,28 @@ impl<B: Backend + TrainBackend> CausalLoraTrainer<B> {
                 encode_lora_optim_use_ctrl3(self, &optim_ops, batch, max_norm)
             };
 
-            if let Some(ref mut sg) = cache {
-                sg.execute(graph_key, allow_capture, readback_metrics, encode)
-            } else {
-                let mut batch = self.model.dev.begin_batch()?;
-                encode(&mut batch)?;
-                batch.commit_and_wait()?;
-                Ok(false)
-            }
+            let fp8_before = self
+                .fp8_state
+                .as_ref()
+                .map(crate::fp8_delayed::Fp8DelayedState::counter_snapshot);
+            let res = crate::step_graph::execute_step_or_eager(
+                self.model.dev.as_ref(),
+                &mut cache,
+                graph_key,
+                allow_capture,
+                readback_metrics,
+                encode,
+            );
+            (res, fp8_before)
         };
 
         self.step_graphs = cache;
         self.optim_ops = Some(optim_ops);
+        let (exec_res, fp8_before) = exec_res;
         let graph_replayed = exec_res?;
+        if let (Some(fp8), Some(before)) = (self.fp8_state.as_mut(), fp8_before) {
+            fp8.finish_step_graph_exec(graph_key, graph_replayed, before);
+        }
         self.step += 1;
         self.bump_adapter_revision();
 
@@ -415,7 +449,12 @@ impl<B: Backend + TrainBackend> CausalLoraTrainer<B> {
         let allow_capture = self.config.neftune_noise_alpha <= 0.0;
         let mut cache = self.step_graphs.take();
 
-        let exec_res = (|| -> Result<bool> {
+        let exec_res = (|| -> Result<(
+            bool,
+            StepGraphKey,
+            bool,
+            Option<crate::fp8_delayed::Fp8CounterSnapshot>,
+        )> {
             let mut any_replayed = false;
             if is_first_micro_step {
                 let zero_key = StepGraphKey {
@@ -509,19 +548,26 @@ impl<B: Backend + TrainBackend> CausalLoraTrainer<B> {
                 }
                 Ok(())
             };
-            let m_rep = if let Some(ref mut sg) = cache {
-                sg.execute(micro_key, allow_capture, readback_metrics, encode_micro)?
-            } else {
-                let mut batch = self.model.dev.begin_batch()?;
-                encode_micro(&mut batch)?;
-                batch.commit_and_wait()?;
-                false
-            };
-            Ok(any_replayed || m_rep)
+            let fp8_before = self
+                .fp8_state
+                .as_ref()
+                .map(crate::fp8_delayed::Fp8DelayedState::counter_snapshot);
+            let m_rep = crate::step_graph::execute_step_or_eager(
+                self.model.dev.as_ref(),
+                &mut cache,
+                micro_key,
+                allow_capture,
+                readback_metrics,
+                encode_micro,
+            )?;
+            Ok((any_replayed || m_rep, micro_key, m_rep, fp8_before))
         })();
 
         self.step_graphs = cache;
-        let graph_replayed = exec_res?;
+        let (graph_replayed, micro_key, m_rep, fp8_before) = exec_res?;
+        if let (Some(fp8), Some(before)) = (self.fp8_state.as_mut(), fp8_before) {
+            fp8.finish_step_graph_exec(micro_key, m_rep, before);
+        }
 
         let example_stats = if readback_metrics {
             let losses = read_f32_host::<B>(&self.scratch.loss_host, bucket_s)?;

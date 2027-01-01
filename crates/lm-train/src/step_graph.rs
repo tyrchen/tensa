@@ -764,6 +764,30 @@ impl<B: Backend> Drop for TrainStepGraph<B> {
     }
 }
 
+/// Executes `encode_batch` through `cache` (capturing/replaying a CUDA Graph when enabled) or
+/// falls back to a single eager batch when `cache` is `None`.
+pub(crate) fn execute_step_or_eager<B, F>(
+    dev: &B,
+    cache: &mut Option<TrainStepGraph<B>>,
+    key: StepGraphKey,
+    allow_capture: bool,
+    readback_metrics: bool,
+    mut encode_batch: F,
+) -> Result<bool>
+where
+    B: Backend,
+    F: FnMut(&mut B::Batch) -> Result<()>,
+{
+    if let Some(sg) = cache.as_mut() {
+        sg.execute(key, allow_capture, readback_metrics, encode_batch)
+    } else {
+        let mut batch = dev.begin_batch()?;
+        encode_batch(&mut batch)?;
+        batch.commit_and_wait()?;
+        Ok(false)
+    }
+}
+
 /// Padded & bucketed packed sequence inputs ready for single-launch varlen attention + whole-step
 /// CUDA Graph execution.
 pub(crate) struct BucketedPackedInputs {

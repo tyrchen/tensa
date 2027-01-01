@@ -316,17 +316,26 @@ impl<B: Backend> CausalFullTrainer<B> {
                 )?;
                 self.encode_post_readout_backward(batch, ids_v, pos_v, cu_v, bucket_s)
             };
-            if let Some(ref mut sg) = cache {
-                sg.execute(graph_key, true, readback_metrics, encode)
-            } else {
-                let mut batch = self.model.dev.begin_batch()?;
-                encode(&mut batch)?;
-                batch.commit_and_wait()?;
-                Ok(false)
-            }
+            let fp8_before = self
+                .fp8_state
+                .as_ref()
+                .map(crate::fp8_delayed::Fp8DelayedState::counter_snapshot);
+            let res = crate::step_graph::execute_step_or_eager(
+                self.model.dev.as_ref(),
+                &mut cache,
+                graph_key,
+                true,
+                readback_metrics,
+                encode,
+            );
+            (res, fp8_before)
         };
         self.step_graphs = cache;
-        let _replayed = exec_res?;
+        let (exec_res, fp8_before) = exec_res;
+        let replayed = exec_res?;
+        if let (Some(fp8), Some(before)) = (self.fp8_state.as_mut(), fp8_before) {
+            fp8.finish_step_graph_exec(graph_key, replayed, before);
+        }
 
         if !readback_metrics {
             return Ok(Vec::new());

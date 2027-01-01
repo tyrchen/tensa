@@ -429,6 +429,9 @@ impl<B: Backend> CausalFullTrainer<B> {
         if let Some(ref mut sg) = self.step_graphs {
             sg.invalidate_all();
         }
+        if let Some(ref mut fp8) = self.fp8_state {
+            fp8.clear_graph_deltas();
+        }
     }
 
     /// Grows RoPE and scratch workspaces as needed, invalidating cached whole-step CUDA Graphs

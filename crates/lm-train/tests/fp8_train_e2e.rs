@@ -424,17 +424,26 @@ fn verify_full_ft_fp8_convergence_parity_and_lifecycle<B: TrainBackend>(dev: Arc
          fp8=({fp8_first:.4} -> {fp8_last:.4})"
     );
 
-    // Verify execution counters & device delayed-scale adaptation.
+    // Verify execution counters & device delayed-scale adaptation (including across whole-step
+    // CUDA Graph replays where host encoding runs only on warmup + capture).
     let st_after = fp8_tr.fp8_stats();
+    if label == "cuda" {
+        let sg = fp8_tr.step_graph_stats();
+        assert!(
+            sg.replays() >= 5,
+            "[{label}] expected >= 5 single-launch CUDA Graph replays across 10 FP8 steps, got \
+             {sg:?}"
+        );
+    }
     if expect_hw {
         assert!(
-            st_after.hw_fp8_gemms >= 140,
-            "[{label}] expected >= 140 native SM89+ FP8 GEMMs, got {st_after:?}"
+            st_after.hw_fp8_gemms >= 400,
+            "[{label}] expected >= 400 native SM89+ FP8 GEMMs across 10 steps, got {st_after:?}"
         );
     } else {
         assert!(
-            st_after.emulated_fp8_gemms >= 140,
-            "[{label}] expected >= 140 emulated FP8 GEMMs, got {st_after:?}"
+            st_after.emulated_fp8_gemms >= 400,
+            "[{label}] expected >= 400 emulated FP8 GEMMs across 10 steps, got {st_after:?}"
         );
         assert_eq!(st_after.hw_fp8_gemms, 0);
     }

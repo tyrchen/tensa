@@ -260,19 +260,28 @@ impl<B: Backend + TrainBackend> CausalFullTrainer<B> {
                 encode_full_optim_use_ctrl3(self, &optim_ops, batch, max_norm)
             };
 
-            if let Some(ref mut sg) = cache {
-                sg.execute(graph_key, true, readback_metrics, encode)
-            } else {
-                let mut batch = self.model.dev.begin_batch()?;
-                encode(&mut batch)?;
-                batch.commit_and_wait()?;
-                Ok(false)
-            }
+            let fp8_before = self
+                .fp8_state
+                .as_ref()
+                .map(crate::fp8_delayed::Fp8DelayedState::counter_snapshot);
+            let res = crate::step_graph::execute_step_or_eager(
+                self.model.dev.as_ref(),
+                &mut cache,
+                graph_key,
+                true,
+                readback_metrics,
+                encode,
+            );
+            (res, fp8_before)
         };
 
         self.step_graphs = cache;
         self.optim_ops = Some(optim_ops);
+        let (exec_res, fp8_before) = exec_res;
         let graph_replayed = exec_res?;
+        if let (Some(fp8), Some(before)) = (self.fp8_state.as_mut(), fp8_before) {
+            fp8.finish_step_graph_exec(graph_key, graph_replayed, before);
+        }
         self.step += 1;
 
         let example_stats = if readback_metrics {
@@ -385,7 +394,12 @@ impl<B: Backend + TrainBackend> CausalFullTrainer<B> {
                 .effective_log_z_scale(&packed.targets, &packed.row_weights, true);
         let mut cache = self.step_graphs.take();
 
-        let exec_res = (|| -> Result<bool> {
+        let exec_res = (|| -> Result<(
+            bool,
+            StepGraphKey,
+            bool,
+            Option<crate::fp8_delayed::Fp8CounterSnapshot>,
+        )> {
             let mut any_replayed = false;
             if is_first_micro_step {
                 let zero_key = StepGraphKey {
@@ -471,19 +485,26 @@ impl<B: Backend + TrainBackend> CausalFullTrainer<B> {
                 )?;
                 self.encode_post_readout_backward(batch, ids_v, pos_v, cu_v, bucket_s)
             };
-            let m_rep = if let Some(ref mut sg) = cache {
-                sg.execute(micro_key, true, readback_metrics, encode_micro)?
-            } else {
-                let mut batch = self.model.dev.begin_batch()?;
-                encode_micro(&mut batch)?;
-                batch.commit_and_wait()?;
-                false
-            };
-            Ok(any_replayed || m_rep)
+            let fp8_before = self
+                .fp8_state
+                .as_ref()
+                .map(crate::fp8_delayed::Fp8DelayedState::counter_snapshot);
+            let m_rep = crate::step_graph::execute_step_or_eager(
+                self.model.dev.as_ref(),
+                &mut cache,
+                micro_key,
+                true,
+                readback_metrics,
+                encode_micro,
+            )?;
+            Ok((any_replayed || m_rep, micro_key, m_rep, fp8_before))
         })();
 
         self.step_graphs = cache;
-        let graph_replayed = exec_res?;
+        let (graph_replayed, micro_key, m_rep, fp8_before) = exec_res?;
+        if let (Some(fp8), Some(before)) = (self.fp8_state.as_mut(), fp8_before) {
+            fp8.finish_step_graph_exec(micro_key, m_rep, before);
+        }
 
         let example_stats = if readback_metrics {
             let losses = read_f32_host::<B>(&self.scratch.loss_host, bucket_s)?;
