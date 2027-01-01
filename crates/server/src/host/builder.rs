@@ -72,12 +72,20 @@ pub struct HostBuilder {
     preload: Preload,
     fallback: Option<Router>,
     compatibility: bool,
+    version: Option<&'static str>,
 }
 
 impl HostBuilder {
     /// Sets the local store directory (default `./tensa-data`).
     pub fn data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.data_dir = Some(dir.into());
+        self
+    }
+
+    /// Overrides the server/product version reported by `/health` and mounted plugins
+    /// (defaults to `tensa-server`'s crate version).
+    pub fn version(mut self, version: &'static str) -> Self {
+        self.version = Some(version);
         self
     }
 
@@ -392,7 +400,7 @@ impl HostBuilder {
             models.clone(),
             jobs.clone(),
             artifacts.clone(),
-            env!("CARGO_PKG_VERSION"),
+            self.version.unwrap_or(env!("CARGO_PKG_VERSION")),
         );
         state.shutdown = self.signal.clone();
         state.request_guards.extend(self.request_guards);

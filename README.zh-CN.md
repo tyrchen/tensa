@@ -4,8 +4,8 @@
 
 # tensa
 
-[![Release](https://img.shields.io/github/v/release/tyrchen/tensa?color=D97757&label=release)](https://github.com/tyrchen/tensa/releases)
-[![crates.io](https://img.shields.io/crates/v/tensa?color=orange)](https://crates.io/crates/tensa)
+[![CLI Release](https://img.shields.io/github/v/release/tyrchen/tensa?color=D97757&label=CLI%20release)](https://github.com/tyrchen/tensa/releases)
+[![tensa crate](https://img.shields.io/crates/v/tensa?color=orange&label=tensa%20crate)](https://crates.io/crates/tensa)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-Metal%204%20NAX-141413)](https://tyrchen.github.io/tensa/?lang=zh)
 [![NVIDIA CUDA](https://img.shields.io/badge/NVIDIA%20CUDA-SM75–SM90%2B-76B900)](https://tyrchen.github.io/tensa/?lang=zh)
@@ -35,6 +35,8 @@ curl -fsSL https://tyrchen.github.io/tensa/install.sh | sh
 tensa hardware
 tensa serve --open
 ```
+
+> **版本说明**：预编译 `tensa` CLI 发布采用 CalVer（`vYYYY.M.PATCH`，如 `v2027.1.0`）；crates.io 上各 `tensa-*` Rust 库 crate 遵循各自独立的 SemVer。
 
 ### 2. 三条命令体验多模态推理
 

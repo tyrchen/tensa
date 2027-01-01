@@ -1,9 +1,12 @@
 # Tiered Semantic Versioning & On-Demand Publishing configuration (clade:RFC-171).
 #
-# - Product CLI binary (`tensa-cli`) tracks `[workspace.package].version` and GitHub Releases
-#   `vX.Y.Z` via `.github/workflows/release.yml` (completely decoupled from crates.io library bumps).
-# - All 48 published library crates declare explicit `version = "X.Y.Z"` in their own `Cargo.toml`
-#   and release incrementally via per-crate `<crate>-vX.Y.Z` tags.
+# - Product CLI binary (`tensa-cli`) tracks `[workspace.package].version` using Cargo-compatible
+#   CalVer (`YYYY.M.PATCH`, no leading zeros) and GitHub Releases `vYYYY.M.PATCH` via
+#   `.github/workflows/release.yml` (completely decoupled from crates.io library bumps).
+# - All published library crates declare explicit `version = "X.Y.Z"` in their own `Cargo.toml`
+#   and release incrementally via per-crate `<crate>-vX.Y.Z` tags. Let `release-plz` maintain a
+#   single rolling Release PR and batch-merge it before product releases (or periodically) rather
+#   than merging after every single PR.
 # - Under `0.x`, `features_always_increment_minor = false` ensures backward-compatible `feat:` and
 #   `fix:` commits bump patch (`0.20.0 -> 0.20.1`) without cascading across unchanged dependents;
 #   `semver_check = true` (`cargo-semver-checks`) and `feat!:` / `BREAKING CHANGE:` automatically

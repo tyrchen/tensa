@@ -1125,6 +1125,7 @@ fn open_in_browser(url: &str) -> io::Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    hf_hub_io::set_client_version(VERSION);
     let cli = Cli::parse();
     let is_serve = matches!(cli.command, Command::Serve(_));
     let default_filter = default_log_filter(is_serve, cli.verbose);
@@ -1999,6 +2000,7 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
     let preload = plugins::resolve_serve_preload(&args);
     let studio = studio_router(args.studio_dir).await;
     let host = TensaHost::builder()
+        .version(VERSION)
         .data_dir(args.data_dir.unwrap_or_else(default_data_dir))
         .runtime(RuntimeConfig {
             memory_budget_bytes: args.memory_budget_gib.map(|g| g.saturating_mul(GIB)),

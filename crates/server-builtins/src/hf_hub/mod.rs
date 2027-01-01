@@ -19,6 +19,7 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::Duration,
 };
 
@@ -41,6 +42,22 @@ pub use self::push::{
 
 /// Default Hugging Face Hub base endpoint.
 pub const DEFAULT_HF_ENDPOINT: &str = "https://huggingface.co";
+
+static CLIENT_VERSION: OnceLock<&'static str> = OnceLock::new();
+
+/// Sets the product/client version reported in Hugging Face Hub `User-Agent` headers and commit
+/// descriptions. Call once at binary startup (e.g. `tensa-cli`); subsequent calls are ignored.
+pub fn set_client_version(version: &'static str) {
+    let _ = CLIENT_VERSION.set(version);
+}
+
+/// Returns the configured product/client version, falling back to this crate's version.
+pub(crate) fn client_version() -> &'static str {
+    CLIENT_VERSION
+        .get()
+        .copied()
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+}
 
 const MAX_SHARDS_DEFAULT: usize = 64;
 const DATASET_COMPLETE_MARKER: &str = ".tensa_dataset_complete.json";
@@ -262,7 +279,7 @@ pub async fn download_hf_model_snapshot(
 
 fn build_http_client() -> Result<Client> {
     tensa_hub::build_http_client(
-        &format!("tensa/{}", env!("CARGO_PKG_VERSION")),
+        &format!("tensa/{}", client_version()),
         Duration::from_secs(30),
         Duration::from_secs(180),
     )

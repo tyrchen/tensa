@@ -377,3 +377,9 @@ async fn test_should_reject_traversal_sibling_and_accept_double_dot_filename_and
 
     server.abort();
 }
+
+#[test]
+fn test_should_report_configured_client_version() {
+    set_client_version("2026.12.0");
+    assert_eq!(client_version(), "2026.12.0");
+}
