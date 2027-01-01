@@ -4,9 +4,10 @@
 use crate::{
     conv::Conv2dParams,
     packed_gemm::{
-        EpilogueAct, apply_epilogue_scalar as apply_act, linear_batch_packed, pack_rhs_f32,
+        EpilogueAct, apply_linear_epilogue_scalar as apply_act, linear_batch_packed, pack_rhs_f32,
         packed_rhs_len,
     },
+    simd_act::{gelu_exact_inplace, silu_inplace},
 };
 
 /// Transforms a `3×3` filter `[C_out, C_in, 3, 3]` into 16 packed Winograd planes
@@ -232,5 +233,11 @@ pub(crate) fn conv2d_winograd_3x3_s1_p1(
         }
 
         tile_start += tb;
+    }
+
+    match act {
+        EpilogueAct::Silu => silu_inplace(&mut out[..c_out * hw]),
+        EpilogueAct::GeluExact => gelu_exact_inplace(&mut out[..c_out * hw]),
+        EpilogueAct::None | EpilogueAct::Relu | EpilogueAct::Relu6 => {}
     }
 }

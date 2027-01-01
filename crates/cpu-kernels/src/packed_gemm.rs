@@ -9,11 +9,9 @@
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{f32x4, f32x4_add, f32x4_max, f32x4_min, f32x4_splat};
 
-use crate::math::{gelu_exact, silu};
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use crate::simd::{fma_x4, store_v4};
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-use crate::simd_act::{gelu_exact_x4, silu_x4};
+use crate::simd_act::{gelu_exact_inplace, silu_inplace};
 
 /// Fused elementwise activation applied during GEMM / Conv1d / Conv2d tile writeback in L1
 /// registers.
@@ -32,35 +30,12 @@ pub enum EpilogueAct {
     GeluExact,
 }
 
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn apply_epilogue_scalar_nonlinear(v: f32, act: EpilogueAct) -> f32 {
-    match act {
-        EpilogueAct::Silu => silu(v),
-        EpilogueAct::GeluExact => gelu_exact(v),
-        _ => v,
-    }
-}
-
 #[inline(always)]
-pub(crate) fn apply_epilogue_scalar(v: f32, act: EpilogueAct) -> f32 {
+pub(crate) fn apply_linear_epilogue_scalar(v: f32, act: EpilogueAct) -> f32 {
     match act {
-        EpilogueAct::None => v,
         EpilogueAct::Relu => v.max(0.0),
         EpilogueAct::Relu6 => v.clamp(0.0, 6.0),
-        EpilogueAct::Silu | EpilogueAct::GeluExact => apply_epilogue_scalar_nonlinear(v, act),
-    }
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn apply_epilogue_x4_nonlinear(
-    v: core::arch::wasm32::v128,
-    act: EpilogueAct,
-) -> core::arch::wasm32::v128 {
-    match act {
-        EpilogueAct::Silu => silu_x4(v),
-        EpilogueAct::GeluExact => gelu_exact_x4(v),
-        _ => v,
+        EpilogueAct::None | EpilogueAct::Silu | EpilogueAct::GeluExact => v,
     }
 }
 
@@ -144,10 +119,9 @@ pub fn linear_batch_packed(
         let six = f32x4_splat(6.0);
         let apply_v4 = |v: core::arch::wasm32::v128| -> core::arch::wasm32::v128 {
             match act {
-                EpilogueAct::None => v,
                 EpilogueAct::Relu => f32x4_max(v, zero),
                 EpilogueAct::Relu6 => f32x4_min(f32x4_max(v, zero), six),
-                EpilogueAct::Silu | EpilogueAct::GeluExact => apply_epilogue_x4_nonlinear(v, act),
+                EpilogueAct::None | EpilogueAct::Silu | EpilogueAct::GeluExact => v,
             }
         };
 
@@ -234,7 +208,7 @@ pub fn linear_batch_packed(
                             } else {
                                 tmp[lane]
                             };
-                            dst[lane] = apply_epilogue_scalar(val, act);
+                            dst[lane] = apply_linear_epilogue_scalar(val, act);
                         }
                     }
                 }
@@ -281,7 +255,7 @@ pub fn linear_batch_packed(
                         } else {
                             tmp[lane]
                         };
-                        dst[lane] = apply_epilogue_scalar(val, act);
+                        dst[lane] = apply_linear_epilogue_scalar(val, act);
                     }
                 }
                 t += 1;
@@ -332,7 +306,7 @@ pub fn linear_batch_packed(
                         } else {
                             row_acc[lane]
                         };
-                        dst[lane] = apply_epilogue_scalar(val, act);
+                        dst[lane] = apply_linear_epilogue_scalar(val, act);
                     }
                 }
                 t += 4;
@@ -355,11 +329,18 @@ pub fn linear_batch_packed(
                     } else {
                         acc[lane]
                     };
-                    dst[lane] = apply_epilogue_scalar(val, act);
+                    dst[lane] = apply_linear_epilogue_scalar(val, act);
                 }
                 t += 1;
             }
         }
+    }
+
+    // Vectorized L1-resident SIMD128 pass for nonlinear epilogues (zero register spills in GEMM)
+    match act {
+        EpilogueAct::Silu => silu_inplace(&mut out[..t_len * out_dim]),
+        EpilogueAct::GeluExact => gelu_exact_inplace(&mut out[..t_len * out_dim]),
+        EpilogueAct::None | EpilogueAct::Relu | EpilogueAct::Relu6 => {}
     }
 }
 

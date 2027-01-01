@@ -21,7 +21,7 @@ use crate::{
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 #[must_use]
-pub(crate) fn silu_x4(x: v128) -> v128 {
+pub fn silu_x4(x: v128) -> v128 {
     let one = f32x4_splat(1.0);
     f32x4_div(x, f32x4_add(one, exp_fast_x4(f32x4_neg(x))))
 }
@@ -30,7 +30,7 @@ pub(crate) fn silu_x4(x: v128) -> v128 {
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 #[must_use]
-pub(crate) fn tanh_fast_x4(x: v128) -> v128 {
+pub fn tanh_fast_x4(x: v128) -> v128 {
     let xc = f32x4_min(f32x4_max(x, f32x4_splat(-9.0)), f32x4_splat(9.0));
     let e2 = exp_fast_x4(f32x4_add(xc, xc));
     let one = f32x4_splat(1.0);
@@ -42,7 +42,7 @@ pub(crate) fn tanh_fast_x4(x: v128) -> v128 {
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 #[must_use]
-pub(crate) fn gelu_exact_x4(x: v128) -> v128 {
+pub fn gelu_exact_x4(x: v128) -> v128 {
     let one = f32x4_splat(1.0);
     let zero = f32x4_splat(0.0);
     let z = f32x4_mul(x, f32x4_splat(core::f32::consts::FRAC_1_SQRT_2));
