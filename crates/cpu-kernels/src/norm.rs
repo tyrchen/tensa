@@ -4,7 +4,8 @@
 use crate::simd::sum_sq_f32;
 
 /// In-place LayerNorm (`mean` + `var`, `eps`) with optional affine `weight` and `bias`.
-#[inline]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
 pub fn layer_norm_inplace(x: &mut [f32], weight: Option<&[f32]>, bias: Option<&[f32]>, eps: f32) {
     let n = x.len();
     if n == 0 {
@@ -22,27 +23,10 @@ pub fn layer_norm_inplace(x: &mut [f32], weight: Option<&[f32]>, bias: Option<&[
         var_sum += d * d;
     }
     let inv_std = 1.0 / (var_sum * inv_n + eps).sqrt();
-    match (weight, bias) {
-        (Some(w), Some(b)) => {
-            for i in 0..n {
-                x[i] = (x[i] - mean) * inv_std * w[i] + b[i];
-            }
-        }
-        (Some(w), None) => {
-            for i in 0..n {
-                x[i] = (x[i] - mean) * inv_std * w[i];
-            }
-        }
-        (None, Some(b)) => {
-            for i in 0..n {
-                x[i] = (x[i] - mean) * inv_std + b[i];
-            }
-        }
-        (None, None) => {
-            for v in x.iter_mut() {
-                *v = (*v - mean) * inv_std;
-            }
-        }
+    for i in 0..n {
+        let w = weight.map_or(1.0, |ws| ws[i]);
+        let b = bias.map_or(0.0, |bs| bs[i]);
+        x[i] = (x[i] - mean) * inv_std * w + b;
     }
 }
 

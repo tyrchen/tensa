@@ -421,7 +421,8 @@ pub fn sum_sq_diff_f32(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Vector fused multiply-add: `y[i] += alpha * x[i]`.
-#[inline]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
 pub fn axpy_f32(alpha: f32, x: &[f32], y: &mut [f32]) {
     let n = x.len().min(y.len());
     let (x, y) = (&x[..n], &mut y[..n]);
@@ -534,7 +535,8 @@ pub fn scale_slice_f32(x: &mut [f32], alpha: f32) {
 }
 
 /// Elementwise multiply-add: `dst[i] += a[i] * b[i]`.
-#[inline]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
 pub fn fma_slice_f32(dst: &mut [f32], a: &[f32], b: &[f32]) {
     let n = dst.len().min(a.len()).min(b.len());
     let (dc, dr) = dst[..n].as_chunks_mut::<4>();
@@ -1019,7 +1021,8 @@ pub fn linear_batch(
 }
 
 /// Single-vector linear layer: `out[r] = dot(w[r], x) + bias[r]`.
-#[inline]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
 pub fn linear_vec(
     x: &[f32],
     in_dim: usize,
@@ -1028,29 +1031,39 @@ pub fn linear_vec(
     bias: Option<&[f32]>,
     out: &mut [f32],
 ) {
-    let mut r = 0usize;
-    while r + 4 <= out_dim {
-        let d = dot4_f32(
-            &w[r * in_dim..(r + 1) * in_dim],
-            &w[(r + 1) * in_dim..(r + 2) * in_dim],
-            &w[(r + 2) * in_dim..(r + 3) * in_dim],
-            &w[(r + 3) * in_dim..(r + 4) * in_dim],
-            x,
-        );
-        if let Some(bs) = bias {
-            out[r] = d[0] + bs[r];
-            out[r + 1] = d[1] + bs[r + 1];
-            out[r + 2] = d[2] + bs[r + 2];
-            out[r + 3] = d[3] + bs[r + 3];
-        } else {
-            out[r..r + 4].copy_from_slice(&d);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut r = 0usize;
+        while r + 4 <= out_dim {
+            let d = dot4_f32(
+                &w[r * in_dim..(r + 1) * in_dim],
+                &w[(r + 1) * in_dim..(r + 2) * in_dim],
+                &w[(r + 2) * in_dim..(r + 3) * in_dim],
+                &w[(r + 3) * in_dim..(r + 4) * in_dim],
+                x,
+            );
+            if let Some(bs) = bias {
+                out[r] = d[0] + bs[r];
+                out[r + 1] = d[1] + bs[r + 1];
+                out[r + 2] = d[2] + bs[r + 2];
+                out[r + 3] = d[3] + bs[r + 3];
+            } else {
+                out[r..r + 4].copy_from_slice(&d);
+            }
+            r += 4;
         }
-        r += 4;
+        while r < out_dim {
+            let b = bias.map_or(0.0, |bs| bs[r]);
+            out[r] = dot_f32(&w[r * in_dim..(r + 1) * in_dim], x) + b;
+            r += 1;
+        }
     }
-    while r < out_dim {
-        let b = bias.map_or(0.0, |bs| bs[r]);
-        out[r] = dot_f32(&w[r * in_dim..(r + 1) * in_dim], x) + b;
-        r += 1;
+    #[cfg(target_arch = "wasm32")]
+    {
+        for r in 0..out_dim {
+            let b = bias.map_or(0.0, |bs| bs[r]);
+            out[r] = dot_f32(&w[r * in_dim..(r + 1) * in_dim], x) + b;
+        }
     }
 }
 
