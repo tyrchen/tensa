@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tensa_ops::SharedBf16Ops;
 #[cfg(feature = "cuda")]
 use tensa_ops::cuda::SharedBf16Ops;
+use tensa_ops::{InferCausalAttnParams, NopeAttnParams, NopeKvAppendParams};
 
 use crate::metal_runtime::{
     MetalError,
@@ -17,6 +18,31 @@ use crate::metal_runtime::{
 
 type Pso = ComputePipeline;
 
+const SPLITKV_NUM_SPLITS: usize = 8;
+const SPLITKV_MAX_HEADS: usize = 64;
+const SPLITKV_MAX_HEAD_DIM: usize = 256;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Vbf16ConcatParams {
+    batch: u32,
+    c_a: u32,
+    c_b: u32,
+    hw: u32,
+    beta_a: f32,
+    beta_b: f32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AddScaledF32Params {
+    count: u32,
+    alpha: f32,
+    beta: f32,
+}
+
 /// Pre-compiled Metal compute pipelines and safe dispatchers for VoxCPM2 inference.
 pub struct MetalOps {
     ctx: Arc<MetalContext>,
@@ -24,22 +50,25 @@ pub struct MetalOps {
     fsq_tanh_round_bf16: Pso,
     masked_blend_bf16: Pso,
     mask_rows_bf16: Pso,
-    concat_last_dim_bf16: Pso,
+    concat_channels_bf16: Pso,
     prepend_cls_token_bf16: Pso,
     gather_seq_pos_bf16: Pso,
-    transpose_3d_12_bf16: Pso,
-    f32_euler_step: Pso,
+    add_scaled_f32: Pso,
     cfm_cfg_euler_step: Pso,
     assemble_dit_tokens_bf16: Pso,
     slice_seq_tail_bf16: Pso,
     copy_bf16: Pso,
     apply_rope_bf16: Pso,
-    kv_cache_write_bf16: Pso,
+    kv_append_bf16: Pso,
     split_qkv_rope_bf16: Pso,
     split_qkv_rope_devpos_bf16: Pso,
     dummy_f32_buf: MetalBuffer,
-    sdpa_causal_gqa_bf16: Pso,
-    sdpa_causal_gqa_devlen_bf16: Pso,
+    infer_causal_gqa_attn_bf16: Pso,
+    nope_gqa_attn_bf16: Pso,
+    nope_splitkv_devlen_pass1_bf16: Pso,
+    nope_splitkv_pass2_bf16: Pso,
+    splitkv_partial_o: MetalBuffer,
+    splitkv_partial_lse: MetalBuffer,
     sdpa_full_bf16: Pso,
 }
 
@@ -65,22 +94,28 @@ impl MetalOps {
             fsq_tanh_round_bf16: ctx.pipeline("fsq_tanh_round_bf16")?,
             masked_blend_bf16: ctx.pipeline("masked_blend_bf16")?,
             mask_rows_bf16: ctx.pipeline("mask_rows_bf16")?,
-            concat_last_dim_bf16: ctx.pipeline("concat_last_dim_bf16")?,
+            concat_channels_bf16: shared_ops.pipeline("vbf16_concat_channels_nhwc")?,
             prepend_cls_token_bf16: ctx.pipeline("prepend_cls_token_bf16")?,
             gather_seq_pos_bf16: ctx.pipeline("gather_seq_pos_bf16")?,
-            transpose_3d_12_bf16: ctx.pipeline("transpose_3d_12_bf16")?,
-            f32_euler_step: ctx.pipeline("f32_euler_step")?,
+            add_scaled_f32: shared_ops.pipeline("add_scaled_f32")?,
             cfm_cfg_euler_step: ctx.pipeline("cfm_cfg_euler_step")?,
             assemble_dit_tokens_bf16: ctx.pipeline("assemble_dit_tokens_bf16")?,
             slice_seq_tail_bf16: ctx.pipeline("slice_seq_tail_bf16")?,
             copy_bf16: shared_ops.pipeline("infer_copy_bf16")?,
             apply_rope_bf16: ctx.pipeline("apply_rope_bf16")?,
-            kv_cache_write_bf16: ctx.pipeline("kv_cache_write_bf16")?,
+            kv_append_bf16: shared_ops.pipeline("nope_kv_append_bf16")?,
             split_qkv_rope_bf16: ctx.pipeline("split_qkv_rope_bf16")?,
             split_qkv_rope_devpos_bf16: ctx.pipeline("split_qkv_rope_devpos_bf16")?,
             dummy_f32_buf: ctx.alloc_buffer(64)?,
-            sdpa_causal_gqa_bf16: ctx.pipeline("sdpa_causal_gqa_bf16")?,
-            sdpa_causal_gqa_devlen_bf16: ctx.pipeline("sdpa_causal_gqa_devlen_bf16")?,
+            infer_causal_gqa_attn_bf16: shared_ops.pipeline("infer_causal_gqa_attn_bf16")?,
+            nope_gqa_attn_bf16: shared_ops.pipeline("nope_gqa_attn_bf16")?,
+            nope_splitkv_devlen_pass1_bf16: shared_ops
+                .pipeline("nope_gqa_decode_splitkv_devlen_pass1_bf16")?,
+            nope_splitkv_pass2_bf16: shared_ops.pipeline("nope_gqa_decode_splitkv_pass2_bf16")?,
+            splitkv_partial_o: ctx
+                .alloc_buffer(SPLITKV_MAX_HEADS * SPLITKV_NUM_SPLITS * SPLITKV_MAX_HEAD_DIM * 4)?,
+            splitkv_partial_lse: ctx
+                .alloc_buffer(SPLITKV_MAX_HEADS * SPLITKV_NUM_SPLITS * 2 * 4)?,
             sdpa_full_bf16: ctx.pipeline("sdpa_full_bf16")?,
             ctx,
             shared,
@@ -494,16 +529,21 @@ impl MetalOps {
         if rows == 0 || total == 0 {
             return Ok(());
         }
-        let r_u = to_u32("concat.rows", rows)?;
-        let d1_u = to_u32("concat.d1", d1)?;
-        let d2_u = to_u32("concat.d2", d2)?;
-        batch.set_pipeline(&self.concat_last_dim_bf16);
+        let params = Vbf16ConcatParams {
+            batch: 1,
+            c_a: to_u32("concat.d1", d1)?,
+            c_b: to_u32("concat.d2", d2)?,
+            hw: to_u32("concat.rows", rows)?,
+            beta_a: 0.0,
+            beta_b: 0.0,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        batch.set_pipeline(&self.concat_channels_bf16);
         batch.set_slice(0, a);
         batch.set_slice(1, b);
         batch.set_slice(2, dst);
-        batch.set_bytes(3, &r_u);
-        batch.set_bytes(4, &d1_u);
-        batch.set_bytes(5, &d2_u);
+        batch.set_bytes(3, &params);
         batch.dispatch_threads((total, rows, 1), (64, 4, 1));
         Ok(())
     }
@@ -621,41 +661,6 @@ impl MetalOps {
         Ok(())
     }
 
-    /// Transposes `[batch, d1, d2]` -> `[batch, d2, d1]` in BF16.
-    ///
-    /// # Errors
-    /// Returns [`MetalError::Shape`] on bounds mismatch.
-    pub fn transpose_3d_12_bf16(
-        &self,
-        batch_enc: &CommandBatch,
-        src: BufferSlice<'_>,
-        dst: BufferSlice<'_>,
-        batch: usize,
-        d1: usize,
-        d2: usize,
-    ) -> Result<(), MetalError> {
-        let total = batch
-            .checked_mul(d1)
-            .and_then(|v| v.checked_mul(d2))
-            .ok_or_else(|| MetalError::Shape("transpose_3d overflow".to_owned()))?;
-        check_bf16_bounds("transpose_3d.src", src, 1, total)?;
-        check_bf16_bounds("transpose_3d.dst", dst, 1, total)?;
-        if total == 0 {
-            return Ok(());
-        }
-        let b_u = to_u32("transpose_3d.batch", batch)?;
-        let d1_u = to_u32("transpose_3d.d1", d1)?;
-        let d2_u = to_u32("transpose_3d.d2", d2)?;
-        batch_enc.set_pipeline(&self.transpose_3d_12_bf16);
-        batch_enc.set_slice(0, src);
-        batch_enc.set_slice(1, dst);
-        batch_enc.set_bytes(2, &b_u);
-        batch_enc.set_bytes(3, &d1_u);
-        batch_enc.set_bytes(4, &d2_u);
-        batch_enc.dispatch_threads((d2, d1, batch), (16, 16, 1));
-        Ok(())
-    }
-
     /// Applies an in-place F32 Euler step `x[i] -= dt * v[i]`.
     ///
     /// # Errors
@@ -673,12 +678,16 @@ impl MetalOps {
         if count == 0 {
             return Ok(());
         }
-        let n_u = to_u32("f32_euler_step.count", count)?;
-        batch.set_pipeline(&self.f32_euler_step);
-        batch.set_slice(0, x);
-        batch.set_slice(1, v);
-        batch.set_bytes(2, &dt);
-        batch.set_bytes(3, &n_u);
+        let params = AddScaledF32Params {
+            count: to_u32("f32_euler_step.count", count)?,
+            alpha: -dt,
+            beta: 1.0,
+        };
+        batch.set_pipeline(&self.add_scaled_f32);
+        batch.set_slice(0, v);
+        batch.set_slice(1, x);
+        batch.set_slice(2, x);
+        batch.set_bytes(3, &params);
         batch.dispatch_threads((count, 1, 1), (256, 1, 1));
         Ok(())
     }
@@ -928,17 +937,22 @@ impl MetalOps {
         if seq_len == 0 || kv_stride == 0 {
             return Ok(());
         }
-        let l_u = to_u32("kv_write.seq_len", seq_len)?;
-        let s_u = to_u32("kv_write.kv_stride", kv_stride)?;
-        let off_u = to_u32("kv_write.pos_offset", pos_offset)?;
-        batch.set_pipeline(&self.kv_cache_write_bf16);
+        let params = NopeKvAppendParams {
+            n_kv_heads: 1,
+            head_dim: to_u32("kv_write.kv_stride", kv_stride)?,
+            num_tokens: to_u32("kv_write.seq_len", seq_len)?,
+            start_pos: to_u32("kv_write.pos_offset", pos_offset)?,
+            capacity: to_u32("kv_write.capacity", end_rows)?,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        batch.set_pipeline(&self.kv_append_bf16);
         batch.set_slice(0, k_in);
         batch.set_slice(1, v_in);
         batch.set_buffer(2, k_cache, 0);
         batch.set_buffer(3, v_cache, 0);
-        batch.set_bytes(4, &l_u);
-        batch.set_bytes(5, &s_u);
-        batch.set_bytes(6, &off_u);
+        batch.set_bytes(4, &params);
         batch.dispatch_threads((kv_stride, seq_len, 1), (64, 4, 1));
         Ok(())
     }
@@ -1125,30 +1139,58 @@ impl MetalOps {
         if l_q == 0 || total_kv_len == 0 {
             return Ok(());
         }
-        let lq_u = to_u32("sdpa.l_q", l_q)?;
-        let tot_u = to_u32("sdpa.total_kv_len", total_kv_len)?;
-        let off_u = to_u32("sdpa.q_offset", q_offset)?;
-        let nh_u = to_u32("sdpa.num_heads", num_heads)?;
-        let nkv_u = to_u32("sdpa.num_kv_heads", num_kv_heads)?;
-        let hd_u = to_u32("sdpa.head_dim", head_dim)?;
-        batch.set_pipeline(&self.sdpa_causal_gqa_bf16);
-        batch.set_slice(0, q);
-        batch.set_buffer(1, k_cache, 0);
-        batch.set_buffer(2, v_cache, 0);
-        batch.set_slice(3, out);
-        batch.set_bytes(4, &lq_u);
-        batch.set_bytes(5, &tot_u);
-        batch.set_bytes(6, &off_u);
-        batch.set_bytes(7, &nh_u);
-        batch.set_bytes(8, &nkv_u);
-        batch.set_bytes(9, &hd_u);
-        batch.set_bytes(10, &scale);
-        batch.dispatch_threadgroups((num_heads, l_q, 1), (32, 1, 1));
+        if q_offset
+            .checked_add(l_q)
+            .is_some_and(|end| end <= total_kv_len)
+            && head_dim <= 128
+            && head_dim.is_multiple_of(4)
+        {
+            let params = InferCausalAttnParams {
+                m: to_u32("sdpa.l_q", l_q)?,
+                n_heads: to_u32("sdpa.num_heads", num_heads)?,
+                n_kv: to_u32("sdpa.num_kv_heads", num_kv_heads)?,
+                head_dim: to_u32("sdpa.head_dim", head_dim)?,
+                start_pos: to_u32("sdpa.q_offset", q_offset)?,
+                scale,
+            };
+            batch.set_pipeline(&self.infer_causal_gqa_attn_bf16);
+            batch.set_slice(0, q);
+            batch.set_buffer(1, k_cache, 0);
+            batch.set_buffer(2, v_cache, 0);
+            batch.set_slice(3, out);
+            batch.set_bytes(4, &params);
+            batch.dispatch_threadgroups((num_heads, l_q, 1), (128, 1, 1));
+        } else {
+            let params = NopeAttnParams {
+                q_len: to_u32("sdpa.l_q", l_q)?,
+                kv_len: to_u32("sdpa.total_kv_len", total_kv_len)?,
+                start_pos: to_u32("sdpa.q_offset", q_offset)?,
+                n_heads: to_u32("sdpa.num_heads", num_heads)?,
+                n_kv_heads: to_u32("sdpa.num_kv_heads", num_kv_heads)?,
+                head_dim: to_u32("sdpa.head_dim", head_dim)?,
+                scale,
+                num_splits: 1,
+                group_size: 0,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            };
+            let gqa = num_heads / num_kv_heads;
+            let g_blocks = gqa.div_ceil(16);
+            batch.set_pipeline(&self.nope_gqa_attn_bf16);
+            batch.set_slice(0, q);
+            batch.set_buffer(1, k_cache, 0);
+            batch.set_buffer(2, v_cache, 0);
+            batch.set_slice(3, out);
+            batch.set_bytes(4, &params);
+            batch.dispatch_threadgroups((num_kv_heads * g_blocks, l_q, 1), (128, 1, 1));
+        }
         Ok(())
     }
 
-    /// Graph-invariant causal GQA SDPA (`B == 1`) reading `total_kv_len` and `q_offset` from
-    /// device buffers `kv_len_dev[0]` and `pos_dev[0]` (zero scalar param updates per step).
+    /// Graph-invariant causal GQA SDPA (`B == 1`, `l_q == 1`) reading `total_kv_len` from device
+    /// buffer `kv_len_dev[0]` via 8-way Split-KV FlashDecoding (zero scalar param updates per
+    /// step).
     ///
     /// # Errors
     /// Returns [`MetalError::Shape`] if dimensions or buffer sizes are invalid.
@@ -1161,7 +1203,7 @@ impl MetalOps {
         v_cache: &MetalBuffer,
         out: BufferSlice<'_>,
         kv_len_dev: &MetalBuffer,
-        pos_dev: &MetalBuffer,
+        _pos_dev: &MetalBuffer,
         l_q: usize,
         num_heads: usize,
         num_kv_heads: usize,
@@ -1169,7 +1211,8 @@ impl MetalOps {
         scale: f32,
     ) -> Result<(), MetalError> {
         if head_dim == 0
-            || head_dim > 256
+            || head_dim > SPLITKV_MAX_HEAD_DIM
+            || num_heads > SPLITKV_MAX_HEADS
             || num_kv_heads == 0
             || !num_heads.is_multiple_of(num_kv_heads)
         {
@@ -1185,23 +1228,41 @@ impl MetalOps {
         if l_q == 0 {
             return Ok(());
         }
-        let lq_u = to_u32("sdpa_devlen.l_q", l_q)?;
-        let nh_u = to_u32("sdpa_devlen.num_heads", num_heads)?;
-        let nkv_u = to_u32("sdpa_devlen.num_kv_heads", num_kv_heads)?;
-        let hd_u = to_u32("sdpa_devlen.head_dim", head_dim)?;
-        batch.set_pipeline(&self.sdpa_causal_gqa_devlen_bf16);
+        if l_q != 1 {
+            return Err(MetalError::Shape(format!(
+                "sdpa_causal_gqa_devlen_bf16 requires l_q == 1, got {l_q}"
+            )));
+        }
+        let params = NopeAttnParams {
+            q_len: 1,
+            kv_len: 0,
+            start_pos: 0,
+            n_heads: to_u32("sdpa_devlen.num_heads", num_heads)?,
+            n_kv_heads: to_u32("sdpa_devlen.num_kv_heads", num_kv_heads)?,
+            head_dim: to_u32("sdpa_devlen.head_dim", head_dim)?,
+            scale,
+            num_splits: SPLITKV_NUM_SPLITS as u32,
+            group_size: 0,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        batch.set_pipeline(&self.nope_splitkv_devlen_pass1_bf16);
         batch.set_slice(0, q);
         batch.set_buffer(1, k_cache, 0);
         batch.set_buffer(2, v_cache, 0);
-        batch.set_slice(3, out);
-        batch.set_bytes(4, &lq_u);
+        batch.set_buffer(3, &self.splitkv_partial_o, 0);
+        batch.set_buffer(4, &self.splitkv_partial_lse, 0);
         batch.set_buffer(5, kv_len_dev, 0);
-        batch.set_buffer(6, pos_dev, 0);
-        batch.set_bytes(7, &nh_u);
-        batch.set_bytes(8, &nkv_u);
-        batch.set_bytes(9, &hd_u);
-        batch.set_bytes(10, &scale);
-        batch.dispatch_threadgroups((num_heads, l_q, 1), (32, 1, 1));
+        batch.set_bytes(6, &params);
+        batch.dispatch_threadgroups((num_heads, SPLITKV_NUM_SPLITS, 1), (32, 1, 1));
+
+        batch.set_pipeline(&self.nope_splitkv_pass2_bf16);
+        batch.set_buffer(0, &self.splitkv_partial_o, 0);
+        batch.set_buffer(1, &self.splitkv_partial_lse, 0);
+        batch.set_slice(2, out);
+        batch.set_bytes(3, &params);
+        batch.dispatch_threadgroups((num_heads, 1, 1), (32, 1, 1));
         Ok(())
     }
 

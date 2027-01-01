@@ -19,17 +19,7 @@ pub const VOXCPM_CUDA_BUNDLE: tensa_core::CudaSourceBundle = tensa_core::CudaSou
     name: "voxcpm_kernels.cu",
     prelude_name: "common.cuh",
     prelude: tensa_ops::TENSA_CUDA_PRELUDE,
-    sources: &[
-        ("dense_ops.cu", include_str!("../../cuda/dense_ops.cu")),
-        (
-            "attention_ops.cu",
-            include_str!("../../cuda/attention_ops.cu"),
-        ),
-        (
-            "audio_vae_ops.cu",
-            include_str!("../../cuda/audio_vae_ops.cu"),
-        ),
-    ],
+    sources: &[("dense_ops.cu", include_str!("../../cuda/dense_ops.cu"))],
 };
 
 /// Errors produced by the native Apple Metal runtime and safetensors loader.
@@ -150,20 +140,16 @@ mod cuda_tests {
             "fsq_tanh_round_bf16",
             "masked_blend_bf16",
             "mask_rows_bf16",
-            "concat_last_dim_bf16",
             "prepend_cls_token_bf16",
             "gather_seq_pos_bf16",
-            "transpose_3d_12_bf16",
-            "f32_euler_step",
             "cfm_cfg_euler_step",
             "assemble_dit_tokens_bf16",
             "slice_seq_tail_bf16",
             "apply_rope_bf16",
-            "kv_cache_write_bf16",
-            "sdpa_causal_gqa_bf16",
+            "split_qkv_rope_bf16",
+            "split_qkv_rope_devpos_bf16",
             "sdpa_full_bf16",
             "pad_or_concat_left_f32",
-            "slice_time_f32",
             "dw_conv1d_f32",
             "conv1d_general_f32",
             "conv_transpose1d_f32",
@@ -171,8 +157,6 @@ mod cuda_tests {
             "sr_cond_scale_bias_f32",
             "sr_cond_add_f32",
             "sr_cond_concat_f32",
-            "add_f32",
-            "tanh_f32",
             "noise_block_f32",
         ] {
             assert!(

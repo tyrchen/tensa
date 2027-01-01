@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use half::bf16;
-use tensa_core::SafetensorsRepo;
+use tensa_core::{SafetensorsRepo, quantize_bf16_mlx_affine};
 
 use crate::{
     core::Precision,
@@ -308,7 +308,7 @@ fn parse_matrix_dims(name: &str, shape: &[usize]) -> Result<(usize, usize), Meta
 
 fn finalize_weight_matrix(
     ctx: &MetalContext,
-    ops: &MetalOps,
+    _ops: &MetalOps,
     residency: &mut MetalResidencySet,
     bf16_buf: MetalBuffer,
     out_dim: usize,
@@ -324,44 +324,42 @@ fn finalize_weight_matrix(
         });
     }
 
-    let num_groups = in_dim.div_ceil(64);
-    let scales = ctx.alloc_buffer(out_dim * num_groups * 2)?;
-    let zeros = ctx.alloc_buffer(out_dim * num_groups * 2)?;
+    let bits: u32 = match precision {
+        Precision::Q8 => 8,
+        Precision::Q4 => 4,
+        Precision::Bf16 => unreachable!(),
+    };
+    let expected_bytes = out_dim * in_dim * 2;
+    let raw_bf16: Vec<u8> = bf16_buf.read_vec(0, expected_bytes)?;
+    drop(bf16_buf);
+
+    let (packed, scales_bf, zeros_bf) =
+        quantize_bf16_mlx_affine(&raw_bf16, out_dim, in_dim, bits, 64)?;
+    let scales_u16: Vec<u16> = scales_bf.into_iter().map(bf16::to_bits).collect();
+    let zeros_u16: Vec<u16> = zeros_bf.into_iter().map(bf16::to_bits).collect();
+
+    let q_buf = ctx.buffer_from_bytes(&packed)?;
+    let scales = ctx.buffer_from_slice(&scales_u16)?;
+    let zeros = ctx.buffer_from_slice(&zeros_u16)?;
+    residency.add_buffer(&q_buf);
+    residency.add_buffer(&scales);
+    residency.add_buffer(&zeros);
 
     match precision {
-        Precision::Q8 => {
-            let q_buf = ctx.alloc_buffer(out_dim * in_dim)?;
-            let batch = ctx.begin_batch()?;
-            ops.requantize_q8(&batch, &bf16_buf, &q_buf, &scales, &zeros, out_dim, in_dim)?;
-            batch.commit_and_wait()?;
-            residency.add_buffer(&q_buf);
-            residency.add_buffer(&scales);
-            residency.add_buffer(&zeros);
-            Ok(WeightMatrix::Q8 {
-                weights: q_buf,
-                scales,
-                zeros,
-                out_dim,
-                in_dim,
-            })
-        }
-        Precision::Q4 => {
-            let packed_cols = in_dim.div_ceil(2);
-            let q_buf = ctx.alloc_buffer(out_dim * packed_cols)?;
-            let batch = ctx.begin_batch()?;
-            ops.requantize_q4(&batch, &bf16_buf, &q_buf, &scales, &zeros, out_dim, in_dim)?;
-            batch.commit_and_wait()?;
-            residency.add_buffer(&q_buf);
-            residency.add_buffer(&scales);
-            residency.add_buffer(&zeros);
-            Ok(WeightMatrix::Q4 {
-                weights: q_buf,
-                scales,
-                zeros,
-                out_dim,
-                in_dim,
-            })
-        }
+        Precision::Q8 => Ok(WeightMatrix::Q8 {
+            weights: q_buf,
+            scales,
+            zeros,
+            out_dim,
+            in_dim,
+        }),
+        Precision::Q4 => Ok(WeightMatrix::Q4 {
+            weights: q_buf,
+            scales,
+            zeros,
+            out_dim,
+            in_dim,
+        }),
         Precision::Bf16 => unreachable!(),
     }
 }

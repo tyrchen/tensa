@@ -1116,15 +1116,9 @@ fn canary_concat_last_dim_prepend_cls_and_gather_seq_pos_nonzero_offset() -> Tes
 }
 
 #[test]
-fn canary_transpose_3d_12_assemble_dit_and_slice_seq_tail_nonzero_offset() -> TestResult {
+fn canary_assemble_dit_and_slice_seq_tail_nonzero_offset() -> TestResult {
     let h = harness();
-    // 1. Transpose 3D [3, 11, 19] -> [3, 19, 11]
-    let (b_n, d1, d2) = (3, 11, 19);
-    let src = to_bf16(&det_f32(2001, b_n * d1 * d2, 1.0));
-    let src_in = NanGuardedInput::from_bf16(&h.ctx, &src, 136);
-    let tr_out = CanaryBuf::new_output(&h.ctx, b_n * d1 * d2 * 2, 264)?;
-
-    // 2. Assemble DiT tokens + slice_seq_tail
+    // Assemble DiT tokens + slice_seq_tail
     let (dit_b, num_mu, pref, x_len, hid) = (2, 3, 5, 7, 43);
     let total_seq = num_mu + 1 + pref + x_len;
     let mu = to_bf16(&det_f32(2002, num_mu * hid, 1.0));
@@ -1139,8 +1133,6 @@ fn canary_transpose_3d_12_assemble_dit_and_slice_seq_tail_nonzero_offset() -> Te
     let tail_out = CanaryBuf::new_output(&h.ctx, dit_b * x_len * hid * 2, 264)?;
 
     let batch = h.ctx.begin_batch()?;
-    h.ops
-        .transpose_3d_12_bf16(&batch, src_in.slice(), tr_out.slice(), b_n, d1, d2)?;
     h.ops.assemble_dit_tokens_bf16(
         &batch,
         mu_in.slice(),
@@ -1166,18 +1158,9 @@ fn canary_transpose_3d_12_assemble_dit_and_slice_seq_tail_nonzero_offset() -> Te
     )?;
     batch.commit_and_wait()?;
 
-    tr_out.assert_canaries_intact("transpose_3d_12");
     asm_out.assert_canaries_intact("assemble_dit_tokens");
     tail_out.assert_canaries_intact("slice_seq_tail");
 
-    let got_tr = tr_out.read_bf16();
-    for bi in 0..b_n {
-        for i in 0..d1 {
-            for j in 0..d2 {
-                assert_eq!(got_tr[(bi * d2 + j) * d1 + i], src[(bi * d1 + i) * d2 + j]);
-            }
-        }
-    }
     let got_tail = tail_out.read_bf16();
     for bi in 0..dit_b {
         assert_eq!(&got_tail[bi * x_len * hid..(bi + 1) * x_len * hid], &xp[..]);

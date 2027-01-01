@@ -613,6 +613,188 @@ TENSA_KERNEL gelu_fwht_block_bf16(
     }
 }
 
+/// Fused RMSNorm + AdaLN modulation + Block-wise Regular Hadamard Transform (`H_4^{\otimes k}`).
+TENSA_KERNEL_BOUNDS(256, 2) rmsnorm_adaln_fwht_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const bf16_t* scale,
+    const bf16_t* shift,
+    bf16_t* y_rot,
+    bf16_t* y_norm,
+    uint dim,
+    float eps,
+    uint group_size,
+    uint per_row_mod,
+    uint write_norm
+) {
+    const uint row = threadgroup_position_in_grid().x;
+    const uint tid = thread_index_in_threadgroup();
+    const uint sgitg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+
+    const bf16_t* x_row = x + static_cast<ulong>(row) * static_cast<ulong>(dim);
+    bf16_t* yr_row = y_rot + static_cast<ulong>(row) * static_cast<ulong>(dim);
+    bf16_t* yn_row = y_norm + static_cast<ulong>(row) * static_cast<ulong>(dim);
+    const ulong mod_base = (per_row_mod != 0u) ? static_cast<ulong>(row) * static_cast<ulong>(dim) : 0ull;
+    const bf16_t* sc = scale + mod_base;
+    const bf16_t* sh = shift + mod_base;
+
+    float sum_sq = 0.0f;
+    for (uint d = tid; d < dim; d += 256u) {
+        const float v = bf16_to_f32(__ldg(x_row + d));
+        sum_sq = fmaf(v, v, sum_sq);
+    }
+    sum_sq = simd_sum(sum_sq);
+
+    __shared__ float sg_sums[8];
+    __shared__ float buf[1024];
+    if (lane == 0u) sg_sums[sgitg] = sum_sq;
+    __syncthreads();
+
+    if (sgitg == 0u) {
+        const float v = (lane < 8u) ? sg_sums[lane] : 0.0f;
+        const float total = simd_sum(v);
+        if (lane == 0u) sg_sums[0] = rsqrtf(total / float(dim) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = sg_sums[0];
+
+    const float inv_sqrt = rsqrtf(float(group_size));
+    const uint num_blocks = dim / group_size;
+
+    for (uint blk = 0u; blk < num_blocks; ++blk) {
+        const uint base = blk * group_size;
+        for (uint i = tid; i < group_size; i += 256u) {
+            const uint d = base + i;
+            const float out_v = fmaf(bf16_to_f32(__ldg(x_row + d)) * inv_rms, 1.0f + bf16_to_f32(__ldg(sc + d)), bf16_to_f32(__ldg(sh + d)));
+            const bf16_t bf_v = f32_to_bf16(out_v);
+            if (write_norm != 0u) yn_row[d] = bf_v;
+            buf[i] = bf16_to_f32(bf_v);
+        }
+        __syncthreads();
+
+        ltx_linear_detail::fwht_shared_inplace(buf, group_size, tid, 256u);
+
+        for (uint i = tid; i < group_size; i += 256u) {
+            yr_row[base + i] = f32_to_bf16(buf[i] * inv_sqrt);
+        }
+        __syncthreads();
+    }
+}
+
+/// Pure affine AdaLN modulation without normalization: `y[r, d] = x[r, d] * (1 + scale[d]) + shift[d]`.
+TENSA_KERNEL affine_mod_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const bf16_t* scale,
+    const bf16_t* shift,
+    bf16_t* y,
+    uint num_rows,
+    uint dim
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint d = gid.x;
+    const uint r = gid.y;
+    if (d >= dim || r >= num_rows) return;
+    const ulong idx = static_cast<ulong>(r) * static_cast<ulong>(dim) + static_cast<ulong>(d);
+    y[idx] = f32_to_bf16(fmaf(
+        bf16_to_f32(x[idx]),
+        1.0f + bf16_to_f32(scale[d]),
+        bf16_to_f32(shift[d])
+    ));
+}
+
+/// Approximate GELU (tanh approximation matching PyTorch `gelu-approximate`).
+TENSA_KERNEL gelu_approx_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    bf16_t* y,
+    uint n
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= n) return;
+    const float v = bf16_to_f32(x[gid]);
+    constexpr float SQRT_2_OVER_PI = 0.7978845608028654f;
+    const float inner = fminf(fmaxf(SQRT_2_OVER_PI * (v + 0.044715f * v * v * v), -15.0f), 15.0f);
+    y[gid] = f32_to_bf16(0.5f * v * (1.0f + tanhf(inner)));
+}
+
+/// Embedding table lookup with scaling and zero-fill for out-of-range token IDs.
+TENSA_KERNEL embed_lookup_bf16(
+    TENSA_GRID_PARAM,
+    const uint* token_ids,
+    const bf16_t* table,
+    bf16_t* out,
+    uint seq_len,
+    uint dim,
+    uint vocab_size,
+    float scale
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint d = gid.x;
+    const uint t = gid.y;
+    if (d >= dim || t >= seq_len) return;
+    const uint tok = token_ids[t];
+    const float v = (tok < vocab_size)
+        ? bf16_to_f32(table[static_cast<ulong>(tok) * static_cast<ulong>(dim) + static_cast<ulong>(d)]) * scale
+        : 0.0f;
+    out[static_cast<ulong>(t) * static_cast<ulong>(dim) + static_cast<ulong>(d)] = f32_to_bf16(v);
+}
+
+/// FeatureExtractorV2 scatter: RMSNorms per token, zeros masked rows, scatters to `[seq_len, dim * num_layers]`.
+TENSA_KERNEL scatter_layer_rms_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const uint* mask,
+    bf16_t* out,
+    uint dim,
+    uint num_layers,
+    uint layer_idx,
+    float eps
+) {
+    const uint row = threadgroup_position_in_grid().x;
+    const uint tid = thread_index_in_threadgroup();
+    const uint sgitg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+
+    const uint valid = mask[row];
+    const bf16_t* x_row = x + static_cast<ulong>(row) * static_cast<ulong>(dim);
+    const ulong out_row_base = static_cast<ulong>(row) * static_cast<ulong>(dim) * static_cast<ulong>(num_layers);
+
+    if (valid == 0u) {
+        for (uint d = tid; d < dim; d += 256u) {
+            out[out_row_base + static_cast<ulong>(d) * static_cast<ulong>(num_layers) + static_cast<ulong>(layer_idx)] =
+                f32_to_bf16(0.0f);
+        }
+        return;
+    }
+
+    float sum_sq = 0.0f;
+    for (uint d = tid; d < dim; d += 256u) {
+        const float v = bf16_to_f32(__ldg(x_row + d));
+        sum_sq = fmaf(v, v, sum_sq);
+    }
+    sum_sq = simd_sum(sum_sq);
+
+    __shared__ float sg_sums[8];
+    if (lane == 0u) sg_sums[sgitg] = sum_sq;
+    __syncthreads();
+
+    if (sgitg == 0u) {
+        const float v = (lane < 8u) ? sg_sums[lane] : 0.0f;
+        const float total = simd_sum(v);
+        if (lane == 0u) sg_sums[0] = rsqrtf(total / float(dim) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = sg_sums[0];
+
+    for (uint d = tid; d < dim; d += 256u) {
+        const float v = bf16_to_f32(__ldg(x_row + d)) * inv_rms;
+        out[out_row_base + static_cast<ulong>(d) * static_cast<ulong>(num_layers) + static_cast<ulong>(layer_idx)] =
+            f32_to_bf16(v);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 2. INT8 Rowwise / ConvRot GEMV & GEMM
 // ---------------------------------------------------------------------------
