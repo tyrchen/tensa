@@ -1,13 +1,15 @@
-use std::{io::Write as _, sync::Arc};
-
-use half::bf16;
+use std::io::Write as _;
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-use half::f16;
+use std::sync::Arc;
+
+#[cfg(all(target_os = "macos", not(feature = "cuda")))]
+use half::{bf16, f16};
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 use tensa_qwen4_backend::dequantize_iq4_nl_block;
 use tensa_qwen4_backend::{GgmlType, GgufRepo};
 
 use super::*;
+#[cfg(all(target_os = "macos", not(feature = "cuda")))]
 use crate::engine::{ModelLoadOptions, NgramLayout, Qwen4Model, disk_ple::DiskPleTable};
 
 pub(super) enum TestKv<'a> {

@@ -332,12 +332,13 @@ mod tests {
     use tensa_qwen4_backend::GgufRepo;
 
     use super::*;
+    use crate::engine::gguf_loader::tests::{TestKv, write_gguf_file};
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
     use crate::engine::gguf_loader::{
         config_from_gguf,
-        tests::{TestKv, TestTensor, make_f32_bytes, write_gguf_file},
+        tests::{TestTensor, make_f32_bytes, make_q8_0_tensor},
+        weights::load_gguf_quant_linear,
     };
-    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-    use crate::engine::gguf_loader::{tests::make_q8_0_tensor, weights::load_gguf_quant_linear};
 
     #[test]
     fn test_should_parse_mmproj_clip_vision_config_and_reject_invalid() {
