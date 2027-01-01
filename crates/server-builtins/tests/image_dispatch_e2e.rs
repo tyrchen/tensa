@@ -6,17 +6,11 @@
 
 mod common;
 
-use std::{
-    collections::BTreeMap,
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use axum::{Router, http::StatusCode};
 use base64::Engine as _;
 use common::{TestDriver, send_json};
-use half::bf16;
-use safetensors::{Dtype, serialize, tensor::TensorView};
 use serde_json::{Value, json};
 use tensa_flux_schnell::ImageGenConfig;
 use tensa_runtime::{
@@ -32,7 +26,7 @@ use tensa_server_builtins::{
         ZImageGenerated, is_z_image_dir, is_z_image_model_id, rgb_to_png_bytes,
     },
 };
-use tensa_z_image::{ZImageConfig, ZImageRgb};
+use tensa_z_image::ZImageRgb;
 
 fn solid_png(width: usize, height: usize, rgb: [u8; 3]) -> Vec<u8> {
     let mut pixels_rgb = Vec::with_capacity(width * height * 3);
@@ -482,7 +476,12 @@ fn z_image_detection_and_png_encoding_invariants() {
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod native_z_image_metal {
+    use std::{collections::BTreeMap, path::Path};
+
+    use half::bf16;
+    use safetensors::{Dtype, serialize, tensor::TensorView};
     use tensa_server_builtins::image::{FluxLoader, ZImageLoader};
+    use tensa_z_image::ZImageConfig;
 
     use super::*;
 
