@@ -22,7 +22,10 @@ use pulp::{Arch, Simd, WithSimd};
 
 use crate::math::{bf16_bits_to_f32, f32_to_bf16_bits};
 pub use crate::{
-    packed_gemm::{EpilogueAct, linear_batch_packed, pack_rhs_f32, packed_rhs_len},
+    packed_gemm::{
+        EpilogueAct, linear_batch_packed, linear_batch_packed_panel_range, pack_rhs_f32,
+        pack_rhs_transposed_f32, packed_rhs_len,
+    },
     simd_act::*,
 };
 

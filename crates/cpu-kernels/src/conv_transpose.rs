@@ -5,7 +5,9 @@
 //! `4×8` packed outer-product SIMD GEMM ([`linear_batch_packed`]) for DPT / ViT upsamplers, plus
 //! a general grouped scatter-add path for audio/vocoder/UNet decoders.
 
-use crate::packed_gemm::{EpilogueAct, linear_batch_packed, pack_rhs_f32, packed_rhs_len};
+use crate::packed_gemm::{
+    EpilogueAct, linear_batch_packed, pack_rhs_transposed_f32, packed_rhs_len,
+};
 
 /// Shape and stride parameters for 1D transposed convolution (`[C, L]` layout).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,26 +97,18 @@ pub fn conv_transpose_1d_f32_with_scratch(
         let out_m = c_out * k_sz;
         let tile_cap = p.in_len.min(TILE_L);
 
-        let w_t_len = out_m * c_in;
         let w_pack_len = packed_rhs_len(out_m, c_in);
         let x_t_len = tile_cap * c_in;
         let y_t_len = tile_cap * out_m;
-        let needed = w_t_len + w_pack_len + x_t_len + y_t_len;
+        let needed = w_pack_len + x_t_len + y_t_len;
         if scratch.len() < needed {
             scratch.resize(needed, 0.0);
         }
-        let (w_t, rest) = scratch.split_at_mut(w_t_len);
-        let (w_pack, rest) = rest.split_at_mut(w_pack_len);
+        let (w_pack, rest) = scratch.split_at_mut(w_pack_len);
         let (x_t_all, y_t_all) = rest.split_at_mut(x_t_len);
 
-        // Transpose weight [C_in, C_out * K] -> [C_out * K, C_in] and pack once
-        for ic in 0..c_in {
-            let w_ic = &weight[ic * out_m..(ic + 1) * out_m];
-            for (m, &wv) in w_ic.iter().enumerate() {
-                w_t[m * c_in + ic] = wv;
-            }
-        }
-        pack_rhs_f32(w_t, out_m, c_in, w_pack);
+        // Pack weight [C_in, C_out * K] directly into [ceil(out_m / 8), C_in, 8] (zero transpose buf)
+        pack_rhs_transposed_f32(weight, c_in, out_m, w_pack);
 
         let pad = p.padding as isize;
         let out_len_i = out_len as isize;
@@ -149,9 +143,7 @@ pub fn conv_transpose_1d_f32_with_scratch(
                     for oc in 0..c_out {
                         let dst = &mut out[oc * out_len + o0..oc * out_len + o0 + k_sz];
                         let src = &row[oc * k_sz..(oc + 1) * k_sz];
-                        for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                            *d += s;
-                        }
+                        crate::simd::add_slice_f32(dst, src);
                     }
                 } else {
                     for oc in 0..c_out {
@@ -298,15 +290,13 @@ pub fn conv_transpose_2d_f32(
         let c_in = p.in_channels;
 
         let x_t_len = in_hw * c_in;
-        let w_t_len = out_m * c_in;
         let w_pack_len = packed_rhs_len(out_m, c_in);
         let y_t_len = in_hw * out_m;
-        let needed = x_t_len + w_t_len + w_pack_len + y_t_len;
+        let needed = x_t_len + w_pack_len + y_t_len;
         if scratch.len() < needed {
             scratch.resize(needed, 0.0);
         }
         let (x_t, rest) = scratch.split_at_mut(x_t_len);
-        let (w_t, rest) = rest.split_at_mut(w_t_len);
         let (w_pack, y_t_all) = rest.split_at_mut(w_pack_len);
         let y_t = &mut y_t_all[..y_t_len];
 
@@ -317,14 +307,8 @@ pub fn conv_transpose_2d_f32(
                 x_t[s * c_in + ic] = src_c[s];
             }
         }
-        // Transpose weight [C_in, C_out * kh * kw] -> [C_out * kh * kw, C_in]
-        for ic in 0..c_in {
-            let w_ic = &weight[ic * out_m..(ic + 1) * out_m];
-            for m in 0..out_m {
-                w_t[m * c_in + ic] = w_ic[m];
-            }
-        }
-        pack_rhs_f32(w_t, out_m, c_in, w_pack);
+        // Pack weight [C_in, C_out * kh * kw] directly into [ceil(out_m / 8), C_in, 8]
+        pack_rhs_transposed_f32(weight, c_in, out_m, w_pack);
 
         linear_batch_packed(
             x_t,

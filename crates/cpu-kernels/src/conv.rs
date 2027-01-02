@@ -405,16 +405,21 @@ pub fn depthwise_conv2d_f32(
     let in_h_i = p.in_h as isize;
     let in_w_i = p.in_w as isize;
 
-    let fast_3x3_s1 = p.kernel_h == 3
-        && p.kernel_w == 3
-        && p.stride_h == 1
+    let fast_s1 = p.stride_h == 1
         && p.stride_w == 1
-        && p.pad_h == 1
-        && p.pad_w == 1
         && p.dilation_h == 1
         && p.dilation_w == 1
-        && oh >= 3
-        && ow >= 3;
+        && p.in_h >= p.kernel_h
+        && p.in_w >= p.kernel_w;
+    let (gen_y0, gen_y1, gen_x0, gen_x1) = if fast_s1 {
+        let y0 = p.pad_h.min(oh);
+        let y1 = (p.in_h - p.kernel_h + 1 + p.pad_h).min(oh).max(y0);
+        let x0 = p.pad_w.min(ow);
+        let x1 = (p.in_w - p.kernel_w + 1 + p.pad_w).min(ow).max(x0);
+        (y0, y1, x0, x1)
+    } else {
+        (0, 0, 0, 0)
+    };
     let fast_3x3_s2 = p.kernel_h == 3
         && p.kernel_w == 3
         && p.stride_h == 2
@@ -432,41 +437,37 @@ pub fn depthwise_conv2d_f32(
         let out_c = &mut out[c * out_hw..(c + 1) * out_hw];
         let b = bias.map_or(0.0, |bs| bs[c]);
 
-        if fast_3x3_s1 {
-            let (w0, w1, w2) = (w_c[0], w_c[1], w_c[2]);
-            let (w3, w4, w5) = (w_c[3], w_c[4], w_c[5]);
-            let (w6, w7, w8) = (w_c[6], w_c[7], w_c[8]);
-            // Interior pixels [1..oh-1, 1..ow-1]: zero boundary checks + 4-wide SIMD128 FMA.
-            let inner_w = ow - 2;
-            for y in 1..oh - 1 {
-                let r_top = &in_c[(y - 1) * p.in_w..y * p.in_w];
-                let r_mid = &in_c[y * p.in_w..(y + 1) * p.in_w];
-                let r_bot = &in_c[(y + 1) * p.in_w..(y + 2) * p.in_w];
-                let d_inner = &mut out_c[y * ow + 1..y * ow + 1 + inner_w];
+        if fast_s1 && gen_y1 > gen_y0 && gen_x1 > gen_x0 {
+            let inner_w = gen_x1 - gen_x0;
+            for y in gen_y0..gen_y1 {
+                let d_inner = &mut out_c[y * ow + gen_x0..y * ow + gen_x1];
                 d_inner.fill(b);
-                crate::simd::axpy_f32(w0, &r_top[..inner_w], d_inner);
-                crate::simd::axpy_f32(w1, &r_top[1..1 + inner_w], d_inner);
-                crate::simd::axpy_f32(w2, &r_top[2..2 + inner_w], d_inner);
-                crate::simd::axpy_f32(w3, &r_mid[..inner_w], d_inner);
-                crate::simd::axpy_f32(w4, &r_mid[1..1 + inner_w], d_inner);
-                crate::simd::axpy_f32(w5, &r_mid[2..2 + inner_w], d_inner);
-                crate::simd::axpy_f32(w6, &r_bot[..inner_w], d_inner);
-                crate::simd::axpy_f32(w7, &r_bot[1..1 + inner_w], d_inner);
-                crate::simd::axpy_f32(w8, &r_bot[2..2 + inner_w], d_inner);
+                let iy_base = y - p.pad_h;
+                let ix_base = gen_x0 - p.pad_w;
+                for ky in 0..p.kernel_h {
+                    let row = &in_c[(iy_base + ky) * p.in_w..(iy_base + ky + 1) * p.in_w];
+                    let w_row = ky * p.kernel_w;
+                    for kx in 0..p.kernel_w {
+                        crate::simd::axpy_f32(
+                            w_c[w_row + kx],
+                            &row[ix_base + kx..ix_base + kx + inner_w],
+                            d_inner,
+                        );
+                    }
+                }
             }
-            // Border pixels (top/bottom rows + left/right columns).
             let eval_border = |y: usize, x: usize| -> f32 {
-                let iy0 = y as isize - 1;
-                let ix0 = x as isize - 1;
+                let iy0 = y as isize - p.pad_h as isize;
+                let ix0 = x as isize - p.pad_w as isize;
                 let mut acc = b;
-                for ky in 0..3 {
+                for ky in 0..p.kernel_h {
                     let iy = iy0 + ky as isize;
                     if iy < 0 || iy >= in_h_i {
                         continue;
                     }
                     let row_off = (iy as usize) * p.in_w;
-                    let w_row = ky * 3;
-                    for kx in 0..3 {
+                    let w_row = ky * p.kernel_w;
+                    for kx in 0..p.kernel_w {
                         let ix = ix0 + kx as isize;
                         if ix >= 0 && ix < in_w_i {
                             acc = in_c[row_off + ix as usize].mul_add(w_c[w_row + kx], acc);
@@ -475,13 +476,15 @@ pub fn depthwise_conv2d_f32(
                 }
                 acc
             };
-            for x in 0..ow {
-                out_c[x] = eval_border(0, x);
-                out_c[(oh - 1) * ow + x] = eval_border(oh - 1, x);
+            for y in (0..gen_y0).chain(gen_y1..oh) {
+                for x in 0..ow {
+                    out_c[y * ow + x] = eval_border(y, x);
+                }
             }
-            for y in 1..oh - 1 {
-                out_c[y * ow] = eval_border(y, 0);
-                out_c[y * ow + (ow - 1)] = eval_border(y, ow - 1);
+            for y in gen_y0..gen_y1 {
+                for x in (0..gen_x0).chain(gen_x1..ow) {
+                    out_c[y * ow + x] = eval_border(y, x);
+                }
             }
             continue;
         }
