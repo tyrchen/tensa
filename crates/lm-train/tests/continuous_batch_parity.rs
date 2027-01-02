@@ -1142,7 +1142,7 @@ fn build_long_context_synthetic_model<B: TrainBackend>(
         final_logit_softcapping: None,
         layer_specs: Vec::new(),
         bos_token_id: Some(1),
-        eos_token_ids: vec![2],
+        eos_token_ids: Vec::new(),
     };
 
     let ops = dev.load_train_ops().expect("load train ops");
@@ -1251,7 +1251,7 @@ fn verify_long_context_fp8_chunked_warm_and_decode<B: TrainBackend + PagedInferB
         temperature: 0.0,
         top_k: 0,
         top_p: 1.0,
-        stop_token_ids: vec![2],
+        stop_token_ids: Vec::new(),
     };
 
     // 1. Cold chunked FP8 prefill (L = 4160 > 4096) + 4 decode steps.
