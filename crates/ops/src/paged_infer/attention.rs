@@ -398,6 +398,95 @@ impl<B: Backend> SharedPagedInferOps<B> {
         )
     }
 
+    /// Runs SM80+ Tensor Core Paged GQA Prefill FA2 over FP8 E4M3 physical KV block pools with
+    /// on-the-fly per-token-head dequantization for a single contiguous sequence span
+    /// `[q_offset .. q_offset + q_len)` attending causally to `0 .. kv_len`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid head geometry, `kv_len < q_len`, or if
+    /// SM80+ Tensor Core FP8 paged prefill FA2 is unavailable on this device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paged_gqa_prefill_fa2_fp8<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        q: B::View<'_>,
+        k_pool_fp8: B::View<'_>,
+        v_pool_fp8: B::View<'_>,
+        k_scales: B::View<'_>,
+        v_scales: B::View<'_>,
+        block_tables: B::View<'_>,
+        out: B::View<'_>,
+        params: PagedGqaPrefillParams,
+    ) -> Result<()> {
+        if params.q_len == 0 || params.n_heads == 0 {
+            return Ok(());
+        }
+        if params.n_kv_heads == 0 || !params.n_heads.is_multiple_of(params.n_kv_heads) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "paged_gqa_prefill_fa2_fp8",
+                reason: format!(
+                    "n_heads ({}) must be divisible by n_kv_heads ({})",
+                    params.n_heads, params.n_kv_heads
+                ),
+            });
+        }
+        if params.head_dim == 0 || params.head_dim > 128 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "paged_gqa_prefill_fa2_fp8",
+                reason: format!("head_dim ({}) must be in 1..=128", params.head_dim),
+            });
+        }
+        if params.kv_len < params.q_len || params.block_size == 0 || params.max_blocks_per_seq == 0
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: "paged_gqa_prefill_fa2_fp8",
+                reason: format!(
+                    "invalid kv_len={} < q_len={} or block_size={} or max_blocks_per_seq={}",
+                    params.kv_len, params.q_len, params.block_size, params.max_blocks_per_seq
+                ),
+            });
+        }
+        let kernel = if params.head_dim <= 64 {
+            self.paged_gqa_prefill_fa2_d64_fp8.as_ref()
+        } else {
+            self.paged_gqa_prefill_fa2_d128_fp8.as_ref()
+        };
+        let Some(kernel) = kernel else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "paged_gqa_prefill_fa2_fp8",
+                reason: "SM80+ FP8 paged FA2 prefill kernel is not available on this device"
+                    .to_owned(),
+            });
+        };
+        let gqa = (params.n_heads / params.n_kv_heads) as usize;
+        let heads_per_cta = if gqa.is_multiple_of(4) {
+            4
+        } else if gqa.is_multiple_of(2) {
+            2
+        } else {
+            1
+        };
+        let q_toks_per_cta = 64 / heads_per_cta;
+        enc.set_kernel(kernel)?;
+        enc.set_buffer(0, q)?;
+        enc.set_buffer(1, k_pool_fp8)?;
+        enc.set_buffer(2, v_pool_fp8)?;
+        enc.set_buffer(3, k_scales)?;
+        enc.set_buffer(4, v_scales)?;
+        enc.set_buffer(5, block_tables)?;
+        enc.set_buffer(6, out)?;
+        enc.set_bytes(7, &params)?;
+        enc.dispatch_threadgroups(
+            (
+                (params.n_heads as usize) / heads_per_cta,
+                (params.q_len as usize).div_ceil(q_toks_per_cta),
+                1,
+            ),
+            (128, 1, 1),
+        )
+    }
+
     /// Runs 4-warp Split-KV online-softmax paged GQA attention over BF16 physical block pools.
     ///
     /// Supports both bucketed decode (`query_seq_idx[b] = b`) and packed chunked prefill over

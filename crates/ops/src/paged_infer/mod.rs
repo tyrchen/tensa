@@ -44,6 +44,8 @@ pub struct SharedPagedInferOps<B: Backend> {
     paged_gqa_decode_splitkv_reduce_bf16: Option<B::Kernel>,
     paged_gqa_prefill_fa2_d64_bf16: Option<B::Kernel>,
     paged_gqa_prefill_fa2_d128_bf16: Option<B::Kernel>,
+    paged_gqa_prefill_fa2_d64_fp8: Option<B::Kernel>,
+    paged_gqa_prefill_fa2_d128_fp8: Option<B::Kernel>,
     paged_gqa_decode_fp8: B::Kernel,
     paged_gqa_decode_splitkv_pass1_fp8: Option<B::Kernel>,
     gather_rows_bf16: B::Kernel,
@@ -99,6 +101,12 @@ impl<B: Backend> SharedPagedInferOps<B> {
             paged_gqa_prefill_fa2_d128_bf16: enable_sm80_fa2
                 .then(|| lib.kernel("paged_gqa_prefill_fa2_d128_bf16").ok())
                 .flatten(),
+            paged_gqa_prefill_fa2_d64_fp8: enable_sm80_fa2
+                .then(|| lib.kernel("paged_gqa_prefill_fa2_d64_fp8").ok())
+                .flatten(),
+            paged_gqa_prefill_fa2_d128_fp8: enable_sm80_fa2
+                .then(|| lib.kernel("paged_gqa_prefill_fa2_d128_fp8").ok())
+                .flatten(),
             paged_gqa_decode_fp8: lib.kernel("paged_gqa_decode_fp8")?,
             paged_gqa_decode_splitkv_pass1_fp8: lib
                 .kernel("paged_gqa_decode_splitkv_pass1_fp8")
@@ -152,6 +160,14 @@ impl<B: Backend> SharedPagedInferOps<B> {
     pub const fn has_prefill_fa2_bf16(&self) -> bool {
         self.paged_gqa_prefill_fa2_d64_bf16.is_some()
             && self.paged_gqa_prefill_fa2_d128_bf16.is_some()
+    }
+
+    /// Returns whether SM80+ Tensor Core FP8 E4M3 paged FA2 prefill kernels (`head_dim <= 128`)
+    /// are available on this device.
+    #[must_use]
+    pub const fn has_prefill_fa2_fp8(&self) -> bool {
+        self.paged_gqa_prefill_fa2_d64_fp8.is_some()
+            && self.paged_gqa_prefill_fa2_d128_fp8.is_some()
     }
 
     /// Gathers `out_rows` BF16 rows specified by `row_indices[0..out_rows]` from `src[total_rows,

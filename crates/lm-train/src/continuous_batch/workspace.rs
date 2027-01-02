@@ -128,11 +128,17 @@ impl<B: Backend> BatchWorkspace<B> {
             };
 
         let is_cuda = dev.caps().kind == DeviceKind::Cuda;
-        let decode_out_placement = if is_cuda {
+        // On CUDA, allocate prefill metadata & sampled output buffers directly in
+        // `Placement::Device` so `upload_prefill` streams exact slice lengths via
+        // `write_device_slice` (pinned ring `cuMemcpyHtoDAsync_v2`) with ZERO Tier-2 partial-write
+        // `copy_dtoh_sync` stalls, while CPU/Metal keep `Placement::Host` for zero-copy unified
+        // memory access.
+        let prefill_meta_placement = if is_cuda {
             Placement::Device
         } else {
             Placement::Host
         };
+        let decode_out_placement = prefill_meta_placement;
         let decode_out_pinned = is_cuda
             .then(|| dev.alloc_pinned_host(max_seqs * 4))
             .transpose()?;
@@ -153,7 +159,7 @@ impl<B: Backend> BatchWorkspace<B> {
             splitkv_o: dev.alloc_buffer((splitkv_slots * hd * 4).max(16), Placement::Device)?,
             prefill_lse: dev
                 .alloc_buffer((scratch_cap * n_heads * 4).max(16), Placement::Device)?,
-            prefill_cu_seqlens: dev.alloc_buffer((max_seqs + 1) * 4, Placement::Host)?,
+            prefill_cu_seqlens: dev.alloc_buffer((max_seqs + 1) * 4, prefill_meta_placement)?,
             h_a: dev.alloc_buffer(scratch_cap * d * 2, Placement::Device)?,
             h_b: dev.alloc_buffer(scratch_cap * d * 2, Placement::Device)?,
             x_norm: dev.alloc_buffer(scratch_cap * d * 2, Placement::Device)?,
@@ -219,15 +225,15 @@ impl<B: Backend> BatchWorkspace<B> {
                 dev.alloc_buffer(max_seqs * 4, decode_out_placement)?,
             ],
             decode_out_pinned,
-            prefill_token_ids: dev.alloc_buffer(scratch_cap * 4, Placement::Host)?,
-            prefill_pos_ids: dev.alloc_buffer(scratch_cap * 4, Placement::Host)?,
-            prefill_slot_mapping: dev.alloc_buffer(scratch_cap * 4, Placement::Host)?,
+            prefill_token_ids: dev.alloc_buffer(scratch_cap * 4, prefill_meta_placement)?,
+            prefill_pos_ids: dev.alloc_buffer(scratch_cap * 4, prefill_meta_placement)?,
+            prefill_slot_mapping: dev.alloc_buffer(scratch_cap * 4, prefill_meta_placement)?,
             prefill_block_tables: dev
-                .alloc_buffer(max_seqs * max_blocks_per_seq * 4, Placement::Host)?,
-            prefill_query_seq_idx: dev.alloc_buffer(scratch_cap * 4, Placement::Host)?,
-            prefill_query_kv_len: dev.alloc_buffer(scratch_cap * 4, Placement::Host)?,
-            prefill_gather_indices: dev.alloc_buffer(max_seqs * 4, Placement::Host)?,
-            prefill_out_ids: dev.alloc_buffer(max_seqs * 4, Placement::Host)?,
+                .alloc_buffer(max_seqs * max_blocks_per_seq * 4, prefill_meta_placement)?,
+            prefill_query_seq_idx: dev.alloc_buffer(scratch_cap * 4, prefill_meta_placement)?,
+            prefill_query_kv_len: dev.alloc_buffer(scratch_cap * 4, prefill_meta_placement)?,
+            prefill_gather_indices: dev.alloc_buffer(max_seqs * 4, prefill_meta_placement)?,
+            prefill_out_ids: dev.alloc_buffer(max_seqs * 4, prefill_meta_placement)?,
         })
     }
 
@@ -267,6 +273,22 @@ impl<B: Backend> BatchWorkspace<B> {
             + self.splitkv_l.len_bytes()
             + self.splitkv_o.len_bytes()
             + self.prefill_lse.len_bytes()
+            + self.prefill_cu_seqlens.len_bytes()
+            + self.decode_token_ids[0].len_bytes() * 2
+            + self.decode_pos_ids[0].len_bytes() * 2
+            + self.decode_slot_mapping[0].len_bytes() * 2
+            + self.decode_block_tables[0].len_bytes() * 2
+            + self.decode_seq_lens[0].len_bytes() * 2
+            + self.decode_query_seq_idx.len_bytes()
+            + self.decode_out_ids[0].len_bytes() * 2
+            + self.prefill_token_ids.len_bytes()
+            + self.prefill_pos_ids.len_bytes()
+            + self.prefill_slot_mapping.len_bytes()
+            + self.prefill_block_tables.len_bytes()
+            + self.prefill_query_seq_idx.len_bytes()
+            + self.prefill_query_kv_len.len_bytes()
+            + self.prefill_gather_indices.len_bytes()
+            + self.prefill_out_ids.len_bytes()
     }
 
     /// Lazily allocates tiny LoRA activation scratch (`lora_u`, `lora_delta`) sized to
@@ -344,15 +366,15 @@ pub(super) fn eval_prompt_last_logits<B: Backend>(
     }
     let gather_idx = [(s - 1) as u32];
 
-    ws.prefill_token_ids.write_slice(&ids_i32)?;
-    ws.prefill_pos_ids.write_slice(&pos_u32)?;
-    ws.prefill_slot_mapping.write_slice(&slot_mapping)?;
-    ws.prefill_query_seq_idx.write_slice(&q_seq_idx)?;
-    ws.prefill_query_kv_len.write_slice(&q_kv_len)?;
-    ws.prefill_block_tables.write_slice(&block_table)?;
-    ws.prefill_gather_indices.write_slice(&gather_idx)?;
-
     let dev = model.dev.as_ref();
+    dev.write_device_slice(&mut ws.prefill_token_ids, &ids_i32)?;
+    dev.write_device_slice(&mut ws.prefill_pos_ids, &pos_u32)?;
+    dev.write_device_slice(&mut ws.prefill_slot_mapping, &slot_mapping)?;
+    dev.write_device_slice(&mut ws.prefill_query_seq_idx, &q_seq_idx)?;
+    dev.write_device_slice(&mut ws.prefill_query_kv_len, &q_kv_len)?;
+    dev.write_device_slice(&mut ws.prefill_block_tables, &block_table)?;
+    dev.write_device_slice(&mut ws.prefill_gather_indices, &gather_idx)?;
+
     let cfg = &model.config;
     let d = cfg.hidden_size;
     let vocab = cfg.vocab_size;

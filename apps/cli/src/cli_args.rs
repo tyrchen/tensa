@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 
 use crate::{
-    DEFAULT_URL, VERSION, audio_verify, batch_infer, hub::DEFAULT_MODEL_PRESET,
+    DEFAULT_URL, VERSION, audio_verify, batch_infer, bench, hub::DEFAULT_MODEL_PRESET,
     serve_args::ServeArgs, train,
 };
 
@@ -521,6 +521,9 @@ pub(crate) enum Command {
     /// High-concurrency resumable offline JSONL batch inference (PagedAttention + Continuous
     /// Batching + Radix Prefix Cache, `clade:RFC-172`).
     BatchInfer(Box<batch_infer::BatchInferArgs>),
+    /// Native zero-Python GPU throughput & latency benchmark suite (`serve` HTTP/SSE & `batch`
+    /// offline `ContinuousBatchEngine`).
+    Bench(bench::BenchArgs),
     /// Run a trained truncated-depth Model Router to select the optimal candidate model.
     Route {
         /// Local HF base model directory or preset (`deepseek-r1-1.5b`, `qwen3-0.6b`).

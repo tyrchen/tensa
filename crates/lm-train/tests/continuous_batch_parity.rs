@@ -1108,3 +1108,245 @@ fn test_should_preserve_fp8_kv_parity_and_fine_buckets_under_async_overlap() {
     assert_eq!(fp8.stats().kv.active_blocks, 0);
     fp8.kv_cache().assert_invariants().expect("fp8 final inv");
 }
+
+fn build_long_context_synthetic_model<B: TrainBackend>(
+    dev: Arc<B>,
+    max_pos: usize,
+    hd: usize,
+    seed: usize,
+) -> Arc<CausalLmModel<B>> {
+    let d = 32_usize;
+    let inter = 64_usize;
+    let n_layers = 1_usize;
+    let n_heads = 2_usize;
+    let n_kv = 1_usize;
+    let vocab = 64_usize;
+
+    let config = CausalLmConfig {
+        model_type: "qwen3".to_owned(),
+        family: CausalLmFamily::Qwen3,
+        hidden_size: d,
+        intermediate_size: inter,
+        num_hidden_layers: n_layers,
+        num_attention_heads: n_heads,
+        num_key_value_heads: n_kv,
+        head_dim: hd,
+        vocab_size: vocab,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10_000.0,
+        max_position_embeddings: max_pos,
+        tie_word_embeddings: false,
+        attention_bias: false,
+        has_qk_norm: true,
+        query_pre_attn_scalar: None,
+        final_logit_softcapping: None,
+        layer_specs: Vec::new(),
+        bos_token_id: Some(1),
+        eos_token_ids: vec![2],
+    };
+
+    let ops = dev.load_train_ops().expect("load train ops");
+    let is_cuda = dev.caps().kind == DeviceKind::Cuda;
+    let dummy_bias = dev
+        .device_buffer_from_slice(&[bf16::ZERO; 4])
+        .expect("dummy");
+    let embed_tokens = dev
+        .device_buffer_from_slice(&det_bf16(vocab * d, seed + 1, 0.35))
+        .expect("embed");
+    let final_norm = dev
+        .device_buffer_from_slice(&vec![bf16::from_f32(1.0); d])
+        .expect("final_norm");
+    let lm_head = Some(
+        dev.device_buffer_from_slice(&det_bf16(vocab * d, seed + 77, 0.35))
+            .expect("lm_head"),
+    );
+    let ones_d = vec![bf16::from_f32(1.0); d];
+    let ones_hd = vec![bf16::from_f32(1.0); hd];
+    let layers = vec![CausalDecoderLayer {
+        input_layernorm: dev.device_buffer_from_slice(&ones_d).expect("in_norm"),
+        q_proj: make_linear(
+            dev.as_ref(),
+            n_heads * hd,
+            d,
+            seed + 11,
+            BaseQuantMode::Bf16,
+        ),
+        q_bias: None,
+        q_norm: Some(dev.device_buffer_from_slice(&ones_hd).expect("qn")),
+        k_proj: make_linear(dev.as_ref(), n_kv * hd, d, seed + 13, BaseQuantMode::Bf16),
+        k_bias: None,
+        k_norm: Some(dev.device_buffer_from_slice(&ones_hd).expect("kn")),
+        v_proj: make_linear(dev.as_ref(), n_kv * hd, d, seed + 15, BaseQuantMode::Bf16),
+        v_bias: None,
+        o_proj: make_linear(
+            dev.as_ref(),
+            d,
+            n_heads * hd,
+            seed + 17,
+            BaseQuantMode::Bf16,
+        ),
+        post_attention_subnorm: None,
+        post_attention_layernorm: dev.device_buffer_from_slice(&ones_d).expect("pa_norm"),
+        gate_proj: make_linear(dev.as_ref(), inter, d, seed + 19, BaseQuantMode::Bf16),
+        up_proj: make_linear(dev.as_ref(), inter, d, seed + 21, BaseQuantMode::Bf16),
+        down_proj: make_linear(dev.as_ref(), d, inter, seed + 23, BaseQuantMode::Bf16),
+        post_feedforward_layernorm: None,
+    }];
+
+    Arc::new(CausalLmModel {
+        dev,
+        ops,
+        is_cuda,
+        dummy_bias,
+        config,
+        tokenizer: make_tiny_tokenizer(vocab),
+        chat_template: ChatTemplate::default(),
+        source_dir: None,
+        embed_tokens,
+        layers,
+        final_norm,
+        lm_head,
+    })
+}
+
+fn verify_long_context_fp8_chunked_warm_and_decode<B: TrainBackend + PagedInferBackend>(
+    dev: Arc<B>,
+    hd: usize,
+    seed: usize,
+) {
+    // Prompt > 4096 tokens forces 2 prefill chunks (4096 cold + 64 warm over FP8 KV) and then
+    // multi-step Split-KV FP8 decode, followed by a warm prefix-hit request reusing 4128 cached
+    // FP8 tokens (`258` blocks) + 32 new suffix tokens!
+    let max_pos = 4608_usize;
+    let model = build_long_context_synthetic_model(dev, max_pos, hd, seed);
+
+    let make_engine = |kv_dtype: KvCacheDType, prefix_cache: bool| {
+        ContinuousBatchEngine::new(
+            Arc::clone(&model),
+            ContinuousBatchConfig {
+                max_num_seqs: 2,
+                max_num_batched_tokens: 4096,
+                max_model_len: max_pos,
+                explicit_num_blocks: Some(320),
+                kv_dtype,
+                enable_prefix_cache: prefix_cache,
+                enable_cuda_graph_buckets: true,
+                enable_async_overlap: true,
+                ..ContinuousBatchConfig::default()
+            },
+        )
+        .expect("long-context engine")
+    };
+
+    let long_prompt: Vec<u32> = (0..4160_usize)
+        .map(|i| 3 + ((i * 7 + (i >> 4)) % 58) as u32)
+        .collect();
+    let mut warm_prompt = long_prompt[..4128].to_vec();
+    for i in 0..32_usize {
+        warm_prompt.push(3 + ((i * 11 + 5) % 58) as u32);
+    }
+
+    let greedy = SamplingParams {
+        max_new_tokens: 4,
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        stop_token_ids: vec![2],
+    };
+
+    // 1. Cold chunked FP8 prefill (L = 4160 > 4096) + 4 decode steps.
+    let mut fp8_warm = make_engine(KvCacheDType::Fp8E4M3, true);
+    let cold_out = fp8_warm
+        .run_all(vec![BatchRequest {
+            prompt_ids: long_prompt.clone(),
+            params: greedy.clone(),
+            seed: 42,
+        }])
+        .expect("fp8 long cold");
+    assert_eq!(cold_out[0].cached_prompt_tokens, 0);
+    assert_eq!(cold_out[0].completion_ids.len(), 4);
+    assert_eq!(
+        fp8_warm.stats().prefill_steps,
+        2,
+        "L=4160 with max_num_batched_tokens=4096 must execute 2 prefill chunks"
+    );
+
+    // 2. Warm prefix-hit FP8 prefill (4128 cached + 32 new suffix) + 4 decode steps.
+    let warm_out = fp8_warm
+        .run_all(vec![BatchRequest {
+            prompt_ids: warm_prompt.clone(),
+            params: greedy.clone(),
+            seed: 42,
+        }])
+        .expect("fp8 long warm");
+    assert_eq!(
+        warm_out[0].cached_prompt_tokens, 4128,
+        "warm prompt must hit all 258 cached 16-token FP8 prefix blocks"
+    );
+    assert_eq!(
+        fp8_warm.stats().prefill_steps,
+        3,
+        "warm suffix (32 tokens) must complete in 1 prefill step"
+    );
+
+    // 3. Exact parity: warm prefix-hit FP8 output must match a cold (no-prefix-cache) FP8 run!
+    let mut fp8_cold_only = make_engine(KvCacheDType::Fp8E4M3, false);
+    let ref_warm_cold = fp8_cold_only
+        .run_all(vec![BatchRequest {
+            prompt_ids: warm_prompt,
+            params: greedy.clone(),
+            seed: 42,
+        }])
+        .expect("fp8 cold ref for warm prompt");
+    assert_eq!(
+        warm_out[0].completion_ids, ref_warm_cold[0].completion_ids,
+        "warm prefix-hit FP8 prefill + decode must match cold chunked FP8 run identically"
+    );
+
+    // 4. Verify BF16 long-context chunked prefill + warm prefix hit also completes cleanly and both
+    //    engines satisfy full KV block accounting invariants (`active_blocks == 0`).
+    let mut bf16_eng = make_engine(KvCacheDType::Bf16, true);
+    let bf16_cold = bf16_eng
+        .run_all(vec![BatchRequest {
+            prompt_ids: long_prompt,
+            params: greedy,
+            seed: 42,
+        }])
+        .expect("bf16 long cold");
+    assert_eq!(bf16_cold[0].completion_ids.len(), 4);
+
+    assert_eq!(fp8_warm.stats().kv.active_blocks, 0);
+    fp8_warm.kv_cache().assert_invariants().expect("fp8 inv");
+    assert_eq!(bf16_eng.stats().kv.active_blocks, 0);
+    bf16_eng.kv_cache().assert_invariants().expect("bf16 inv");
+}
+
+#[test]
+fn test_should_handle_long_context_over_4096_chunked_and_warm_fp8_prefill_on_cpu() {
+    let cpu = Arc::new(CpuContext::new());
+    verify_long_context_fp8_chunked_warm_and_decode(Arc::clone(&cpu), 64, 2111);
+    verify_long_context_fp8_chunked_warm_and_decode(cpu, 128, 2112);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_should_handle_long_context_over_4096_chunked_and_warm_fp8_prefill_on_metal() {
+    let metal = match tensa_metal::MetalContext::open() {
+        Ok(d) => Arc::new(d),
+        Err(tensa_core::BackendError::NoDevice) => return,
+        Err(err) => panic!("failed to open Metal backend: {err}"),
+    };
+    verify_long_context_fp8_chunked_warm_and_decode(metal, 128, 2222);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn test_should_handle_long_context_over_4096_chunked_and_warm_fp8_prefill_on_cuda() {
+    let cuda = match tensa_cuda::CudaContext::open() {
+        Ok(d) => Arc::new(d),
+        Err(tensa_core::BackendError::NoDevice) => return,
+        Err(err) => panic!("failed to open CUDA backend: {err}"),
+    };
+    verify_long_context_fp8_chunked_warm_and_decode(Arc::clone(&cuda), 64, 2333);
+    verify_long_context_fp8_chunked_warm_and_decode(cuda, 128, 2334);
+}

@@ -10,6 +10,7 @@
 mod audio;
 mod audio_verify;
 mod batch_infer;
+mod bench;
 mod chat;
 mod cli_args;
 mod client;
@@ -235,6 +236,7 @@ async fn main() -> Result<()> {
                 .await
                 .context("batch-infer worker panicked")?
         }
+        Command::Bench(args) => bench::run_bench(&effective_url, args, guard_policy).await,
         Command::Route {
             model,
             router,

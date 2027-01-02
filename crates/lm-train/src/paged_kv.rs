@@ -18,7 +18,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use tensa_core::{Backend, DeviceKind, Placement};
+use tensa_core::{Backend, DeviceKind, MemoryPolicy, MemoryTelemetry, Placement};
 use tensa_ops::PAGED_KV_BLOCK_SIZE;
 
 use crate::{
@@ -319,7 +319,10 @@ impl<B: Backend> fmt::Debug for PagedKvCache<B> {
     }
 }
 
-/// Computes the recommended number of physical KV blocks from available GPU working-set memory.
+/// Pure memory-budget helper computing recommended physical KV blocks while clamping against both
+/// `gpu_memory_utilization` and live [`MemoryPolicy`] safe available headroom so `PagedKvCache`
+/// allocation never trips `MemoryPolicy::check_alloc` even at `gpu_memory_utilization =
+/// 0.88..0.95`.
 #[must_use]
 #[allow(
     clippy::cast_precision_loss,
@@ -327,6 +330,75 @@ impl<B: Backend> fmt::Debug for PagedKvCache<B> {
     clippy::cast_sign_loss,
     clippy::too_many_arguments
 )]
+pub(crate) fn compute_auto_kv_blocks_for_budget(
+    kind: DeviceKind,
+    ws_bytes: u64,
+    telemetry: Option<MemoryTelemetry>,
+    cfg: &CausalLmConfig,
+    kv_dtype: KvCacheDType,
+    model_memory_bytes: usize,
+    scratch_bytes: usize,
+    gpu_memory_utilization: f32,
+    max_num_seqs: usize,
+    max_model_len: usize,
+) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
+    let bytes_per_block = kv_dtype.bytes_per_block(cfg).max(1);
+    let max_needed_blocks = max_num_seqs
+        .saturating_mul(max_model_len.div_ceil(PAGED_KV_BLOCK_SIZE))
+        .max(16);
+
+    if kind == DeviceKind::Cpu {
+        return max_needed_blocks.clamp(16, 2048);
+    }
+
+    if ws_bytes == 0 && telemetry.is_none() {
+        return max_needed_blocks.clamp(16, 1024);
+    }
+
+    let util = f64::from(gpu_memory_utilization.clamp(0.05, 0.98));
+    let reserved = (model_memory_bytes as u64).saturating_add(scratch_bytes as u64);
+    let util_avail = if ws_bytes > 0 {
+        let target_bytes = (ws_bytes as f64 * util) as u64;
+        target_bytes.saturating_sub(reserved)
+    } else {
+        u64::MAX
+    };
+
+    if let Some(tel) = telemetry {
+        let policy = MemoryPolicy::default();
+        let live_safe = policy.safe_available_bytes(&tel, 0);
+        // Reserve any portion of `model_memory_bytes + scratch_bytes` not yet reflected in
+        // `tel.device_allocated_bytes` (e.g., if queried prior to allocating `BatchWorkspace`).
+        let unallocated_reserved = reserved.saturating_sub(tel.device_allocated_bytes);
+        // Keep explicit runtime headroom below the memory-guard ceiling for cuBLASLt workspaces,
+        // CUDA Graph capture pools, and driver allocator alignment.
+        let target_runtime_margin = if tel.total_bytes >= 16 * GIB {
+            512 * MIB
+        } else {
+            256 * MIB
+        };
+        let runtime_margin = target_runtime_margin.min(live_safe / 8);
+        let safe_avail = live_safe
+            .saturating_sub(unallocated_reserved)
+            .saturating_sub(runtime_margin);
+        let safe_cap = (safe_avail as usize / bytes_per_block).max(1);
+        let avail = util_avail.min(safe_avail) as usize;
+        let from_mem = avail / bytes_per_block;
+        let min_blocks = 16_usize.min(safe_cap);
+        return from_mem.clamp(min_blocks, max_needed_blocks.min(safe_cap));
+    }
+
+    let from_mem = (util_avail as usize) / bytes_per_block;
+    from_mem.clamp(16, max_needed_blocks)
+}
+
+/// Computes the recommended number of physical KV blocks from available GPU working-set memory
+/// and live [`MemoryPolicy`] safe headroom.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn compute_auto_kv_blocks<B: Backend>(
     dev: &B,
     cfg: &CausalLmConfig,
@@ -337,25 +409,18 @@ pub fn compute_auto_kv_blocks<B: Backend>(
     max_num_seqs: usize,
     max_model_len: usize,
 ) -> usize {
-    let bytes_per_block = kv_dtype.bytes_per_block(cfg).max(1);
-    let max_needed_blocks = max_num_seqs
-        .saturating_mul(max_model_len.div_ceil(PAGED_KV_BLOCK_SIZE))
-        .max(16);
-
-    if dev.caps().kind == DeviceKind::Cpu {
-        return max_needed_blocks.clamp(16, 2048);
-    }
-
-    let ws_bytes = dev.recommended_max_working_set_bytes();
-    if ws_bytes == 0 {
-        return max_needed_blocks.clamp(16, 1024);
-    }
-    let util = f64::from(gpu_memory_utilization.clamp(0.05, 0.98));
-    let target_bytes = (ws_bytes as f64 * util) as u64;
-    let reserved = (model_memory_bytes as u64).saturating_add(scratch_bytes as u64);
-    let avail = target_bytes.saturating_sub(reserved) as usize;
-    let from_mem = avail / bytes_per_block;
-    from_mem.clamp(16, max_needed_blocks)
+    compute_auto_kv_blocks_for_budget(
+        dev.caps().kind,
+        dev.recommended_max_working_set_bytes(),
+        dev.memory_telemetry(),
+        cfg,
+        kv_dtype,
+        model_memory_bytes,
+        scratch_bytes,
+        gpu_memory_utilization,
+        max_num_seqs,
+        max_model_len,
+    )
 }
 
 impl<B: Backend> PagedKvCache<B> {
@@ -733,5 +798,133 @@ mod tests {
         drop((l1, l2, l3, l4));
         cache.assert_invariants().expect("reclaimed invariants");
         assert_eq!(cache.stats().free_blocks, 4);
+    }
+
+    #[test]
+    fn test_should_clamp_auto_kv_blocks_within_memory_guard_headroom_at_high_utilization() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // Qwen3-1.7B geometry on a 39.49 GiB A100-SXM4-40GB.
+        let qwen3_1_7b = CausalLmConfig {
+            model_type: "qwen3".to_owned(),
+            family: CausalLmFamily::Qwen3,
+            hidden_size: 2048,
+            intermediate_size: 6144,
+            num_hidden_layers: 28,
+            num_attention_heads: 16,
+            num_key_value_heads: 8,
+            head_dim: 128,
+            vocab_size: 151_936,
+            rms_norm_eps: 1e-6,
+            rope_theta: 1_000_000.0,
+            max_position_embeddings: 40_960,
+            tie_word_embeddings: true,
+            attention_bias: false,
+            has_qk_norm: true,
+            query_pre_attn_scalar: None,
+            final_logit_softcapping: None,
+            layer_specs: Vec::new(),
+            bos_token_id: Some(151_643),
+            eos_token_ids: vec![151_645],
+        };
+        let total = 39_490 * 1024 * 1024_u64; // ~38.56 GiB / ~39.49 GB A100
+        let model_bytes = (3_400 * 1024 * 1024_u64) as usize;
+        let fused_and_ws_bytes = (3_200 * 1024 * 1024_u64) as usize;
+        let cuda_ctx_bytes = 1_200 * 1024 * 1024_u64;
+        let allocated_now = (model_bytes + fused_and_ws_bytes) as u64;
+        let avail_now = total - allocated_now - cuda_ctx_bytes;
+        let tel = MemoryTelemetry {
+            total_bytes: total,
+            available_bytes: avail_now,
+            wired_bytes: 0,
+            wired_limit_bytes: 0,
+            device_allocated_bytes: allocated_now,
+            recommended_working_set_bytes: total,
+            pressure: tensa_core::MemoryPressure::Normal,
+            unified_memory: false,
+        };
+        let policy = MemoryPolicy::default();
+        let safe_now = policy.safe_available_bytes(&tel, 0);
+        let bpb_bf16 = KvCacheDType::Bf16.bytes_per_block(&qwen3_1_7b) as u64;
+
+        // Both default 0.88 and aggressive 0.95 must stay strictly below `safe_now` with >= 512 MiB
+        // runtime headroom left for cuBLASLt / CUDA Graph capture!
+        for util in [0.88_f32, 0.95_f32] {
+            let blocks = compute_auto_kv_blocks_for_budget(
+                DeviceKind::Cuda,
+                total,
+                Some(tel),
+                &qwen3_1_7b,
+                KvCacheDType::Bf16,
+                model_bytes,
+                fused_and_ws_bytes,
+                util,
+                256,
+                8192,
+            );
+            let pool_bytes = (blocks as u64) * bpb_bf16;
+            assert!(
+                pool_bytes + 512 * 1024 * 1024 <= safe_now,
+                "util={util}: pool_bytes ({pool_bytes}) + 512 MiB exceeded safe_now ({safe_now})"
+            );
+            assert!(
+                blocks >= 10_000,
+                "util={util}: expected generous KV pool on 40 GiB A100, got {blocks} blocks"
+            );
+        }
+
+        // Pre-workspace query (when `BatchWorkspace` ~0.52 GiB is NOT yet reflected in
+        // `device_allocated_bytes`) must ALSO reserve `scratch_bytes` + runtime headroom!
+        let ws_unalloc = (520 * 1024 * 1024_u64) as usize;
+        let pre_ws_tel = MemoryTelemetry {
+            available_bytes: total - (model_bytes as u64) - cuda_ctx_bytes,
+            device_allocated_bytes: model_bytes as u64,
+            ..tel
+        };
+        let safe_pre_ws = policy.safe_available_bytes(&pre_ws_tel, 0);
+        let blocks_pre = compute_auto_kv_blocks_for_budget(
+            DeviceKind::Cuda,
+            total,
+            Some(pre_ws_tel),
+            &qwen3_1_7b,
+            KvCacheDType::Bf16,
+            model_bytes,
+            ws_unalloc,
+            0.95,
+            256,
+            8192,
+        );
+        let pool_pre = (blocks_pre as u64) * bpb_bf16;
+        assert!(
+            pool_pre + (ws_unalloc as u64) + 512 * 1024 * 1024 <= safe_pre_ws,
+            "pre-workspace query must leave full BatchWorkspace + 512 MiB headroom"
+        );
+
+        // Lower utilization (0.50) must still honor the smaller utilization budget.
+        let blocks_50 = compute_auto_kv_blocks_for_budget(
+            DeviceKind::Cuda,
+            total,
+            Some(tel),
+            &qwen3_1_7b,
+            KvCacheDType::Bf16,
+            model_bytes,
+            fused_and_ws_bytes,
+            0.50,
+            256,
+            8192,
+        );
+        let blocks_88 = compute_auto_kv_blocks_for_budget(
+            DeviceKind::Cuda,
+            total,
+            Some(tel),
+            &qwen3_1_7b,
+            KvCacheDType::Bf16,
+            model_bytes,
+            fused_and_ws_bytes,
+            0.88,
+            256,
+            8192,
+        );
+        assert!(blocks_50 < blocks_88);
+        assert!((blocks_50 as u64) * bpb_bf16 <= (total / 2) - (model_bytes as u64) + GIB);
     }
 }

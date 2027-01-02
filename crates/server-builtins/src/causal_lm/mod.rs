@@ -323,6 +323,56 @@ fn resolve_serve_async_overlap() -> bool {
         .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
 }
 
+pub(super) fn resolve_serve_max_model_len_for_device(
+    kind: DeviceKind,
+    ws_gib: u64,
+    model_max_pos: usize,
+    env_override: Option<&str>,
+) -> usize {
+    let model_cap = model_max_pos.max(32);
+    if let Some(raw) = env_override
+        && let Ok(parsed) = raw.trim().parse::<usize>()
+        && parsed >= 32
+    {
+        return parsed.min(model_cap);
+    }
+    let default_cap = if kind == DeviceKind::Cpu {
+        4096
+    } else if ws_gib >= 24 {
+        32_768
+    } else if ws_gib >= 12 {
+        16_384
+    } else {
+        8192
+    };
+    model_cap.min(default_cap)
+}
+
+fn resolve_serve_max_model_len(dev: &tensa::DefaultBackend, model_max_pos: usize) -> usize {
+    let ws_gib = dev.recommended_max_working_set_bytes() / (1024 * 1024 * 1024);
+    let raw = std::env::var("TENSA_SERVE_MAX_MODEL_LEN").ok();
+    resolve_serve_max_model_len_for_device(dev.caps().kind, ws_gib, model_max_pos, raw.as_deref())
+}
+
+pub(super) fn resolve_serve_gpu_mem_util_for_device(
+    kind: DeviceKind,
+    env_override: Option<&str>,
+) -> f32 {
+    if let Some(raw) = env_override
+        && let Ok(parsed) = raw.trim().parse::<f32>()
+        && parsed.is_finite()
+        && (0.10..=0.95).contains(&parsed)
+    {
+        return parsed;
+    }
+    if kind == DeviceKind::Cuda { 0.75 } else { 0.50 }
+}
+
+fn resolve_serve_gpu_mem_util(dev: &tensa::DefaultBackend) -> f32 {
+    let raw = std::env::var("TENSA_SERVE_GPU_MEM_UTIL").ok();
+    resolve_serve_gpu_mem_util_for_device(dev.caps().kind, raw.as_deref())
+}
+
 fn ensure_batch_engine<'a>(
     slot: &'a mut Option<ContinuousBatchEngine<tensa::DefaultBackend>>,
     engine: &CausalLmInferenceEngine<tensa::DefaultBackend>,
@@ -332,15 +382,14 @@ fn ensure_batch_engine<'a>(
         let max_num_seqs = resolve_serve_max_num_seqs(dev);
         let kv_dtype = resolve_serve_kv_dtype(dev);
         let enable_async_overlap = resolve_serve_async_overlap();
+        let max_model_len =
+            resolve_serve_max_model_len(dev, engine.model().config().max_position_embeddings);
+        let gpu_memory_utilization = resolve_serve_gpu_mem_util(dev);
         let cfg = ContinuousBatchConfig {
             max_num_seqs,
             max_num_batched_tokens: 4096,
-            max_model_len: engine
-                .model()
-                .config()
-                .max_position_embeddings
-                .clamp(512, 4096),
-            gpu_memory_utilization: 0.50,
+            max_model_len,
+            gpu_memory_utilization,
             kv_dtype,
             enable_prefix_cache: true,
             enable_async_overlap,
@@ -351,6 +400,8 @@ fn ensure_batch_engine<'a>(
                 tracing::info!(
                     max_num_seqs = cb.config().max_num_seqs,
                     max_num_batched_tokens = cb.config().max_num_batched_tokens,
+                    max_model_len = cb.config().max_model_len,
+                    gpu_memory_utilization = cb.config().gpu_memory_utilization,
                     kv_dtype = ?cb.config().kv_dtype,
                     async_overlap = cb.config().enable_async_overlap,
                     kv_blocks = cb.stats().kv.total_blocks,
@@ -780,5 +831,43 @@ mod tests {
         );
         assert_eq!(parse_serve_kv_dtype(Some("bf16"), true), KvCacheDType::Bf16);
         assert_eq!(parse_serve_kv_dtype(Some("BF16"), true), KvCacheDType::Bf16);
+    }
+
+    #[test]
+    fn test_should_support_long_context_and_cuda_mem_util_in_serve_batch_config() {
+        // 40 GiB A100 with Qwen3-1.7B (40960 max_pos) must support >= 6.7K contexts in
+        // ContinuousBatchEngine (32K default) instead of falling back to single-stream!
+        assert_eq!(
+            resolve_serve_max_model_len_for_device(DeviceKind::Cuda, 39, 40_960, None),
+            32_768
+        );
+        assert_eq!(
+            resolve_serve_max_model_len_for_device(DeviceKind::Cuda, 16, 40_960, None),
+            16_384
+        );
+        assert_eq!(
+            resolve_serve_max_model_len_for_device(DeviceKind::Metal, 64, 40_960, None),
+            32_768
+        );
+        // Synthetic tiny models stay clamped to model_max_pos.
+        assert_eq!(
+            resolve_serve_max_model_len_for_device(DeviceKind::Cuda, 39, 256, None),
+            256
+        );
+        // Explicit env override is honored and clamped to model_max_pos.
+        assert_eq!(
+            resolve_serve_max_model_len_for_device(DeviceKind::Cuda, 39, 40_960, Some("12288")),
+            12_288
+        );
+        assert!(
+            (resolve_serve_gpu_mem_util_for_device(DeviceKind::Cuda, None) - 0.75).abs() < 1e-6
+        );
+        assert!(
+            (resolve_serve_gpu_mem_util_for_device(DeviceKind::Metal, None) - 0.50).abs() < 1e-6
+        );
+        assert!(
+            (resolve_serve_gpu_mem_util_for_device(DeviceKind::Cuda, Some("0.85")) - 0.85).abs()
+                < 1e-6
+        );
     }
 }

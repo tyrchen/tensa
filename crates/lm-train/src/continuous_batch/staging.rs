@@ -266,7 +266,7 @@ impl HostStaging {
     }
 
     /// Selects the optimal BF16/FP8 prefill attention path (Cold single-seq FA2, Cold multi-seq
-    /// Varlen FA2, Warm SM80+ BF16 Paged FA2, or fallback PagedDecode).
+    /// Varlen FA2, Warm SM80+ BF16/FP8 Paged FA2, or fallback PagedDecode).
     #[must_use]
     pub(super) fn select_prefill_attention_mode<B: Backend>(
         &self,
@@ -277,6 +277,10 @@ impl HostStaging {
         s_total: usize,
         max_seqlen: usize,
     ) -> LayerAttentionMode<'_> {
+        let has_warm_fa2 = match kv_dtype {
+            KvCacheDType::Bf16 => paged_ops.has_prefill_fa2_bf16(),
+            KvCacheDType::Fp8E4M3 => paged_ops.has_prefill_fa2_fp8(),
+        };
         if all_cold && s_total >= 8 {
             if self.prefill_spans.len() == 1 {
                 LayerAttentionMode::ColdFa2Single { q_len: s_total }
@@ -287,9 +291,8 @@ impl HostStaging {
                     max_seqlen,
                 }
             }
-        } else if kv_dtype == KvCacheDType::Bf16
-            && !all_cold
-            && paged_ops.has_prefill_fa2_bf16()
+        } else if !all_cold
+            && has_warm_fa2
             && head_dim <= 128
             && self.prefill_spans.iter().all(|sp| sp.q_len >= 8)
             && (self.prefill_spans.len() <= 2
@@ -303,32 +306,35 @@ impl HostStaging {
         }
     }
 
-    /// Uploads only the host staging slices required by `attn_mode` into `ws`.
+    /// Uploads only the host staging slices required by `attn_mode` into `ws` using
+    /// `dev.write_device_slice` so CUDA prefill metadata buffers (`Placement::Device`) stream
+    /// exact slice lengths asynchronously with zero Tier-2 partial-write `copy_dtoh_sync` stalls.
     pub(super) fn upload_prefill<B: Backend>(
         &self,
+        dev: &B,
         ws: &mut BatchWorkspace<B>,
         attn_mode: LayerAttentionMode<'_>,
         num_done: usize,
     ) -> Result<()> {
-        write_i32_slice::<B>(&mut ws.prefill_token_ids, &self.prefill_token_ids)?;
-        write_u32_slice::<B>(&mut ws.prefill_pos_ids, &self.prefill_pos_ids)?;
-        write_u32_slice::<B>(&mut ws.prefill_slot_mapping, &self.prefill_slot_mapping)?;
+        dev.write_device_slice(&mut ws.prefill_token_ids, &self.prefill_token_ids)?;
+        dev.write_device_slice(&mut ws.prefill_pos_ids, &self.prefill_pos_ids)?;
+        dev.write_device_slice(&mut ws.prefill_slot_mapping, &self.prefill_slot_mapping)?;
         match attn_mode {
             LayerAttentionMode::ColdFa2Single { .. } => {}
             LayerAttentionMode::ColdFa2Varlen { .. } => {
-                write_u32_slice::<B>(&mut ws.prefill_cu_seqlens, &self.prefill_cu_seqlens)?;
+                dev.write_device_slice(&mut ws.prefill_cu_seqlens, &self.prefill_cu_seqlens)?;
             }
             LayerAttentionMode::WarmPagedFa2 { .. } => {
-                write_u32_slice::<B>(&mut ws.prefill_block_tables, &self.prefill_block_tables)?;
+                dev.write_device_slice(&mut ws.prefill_block_tables, &self.prefill_block_tables)?;
             }
             LayerAttentionMode::PagedDecode => {
-                write_u32_slice::<B>(&mut ws.prefill_query_seq_idx, &self.prefill_query_seq_idx)?;
-                write_u32_slice::<B>(&mut ws.prefill_query_kv_len, &self.prefill_query_kv_len)?;
-                write_u32_slice::<B>(&mut ws.prefill_block_tables, &self.prefill_block_tables)?;
+                dev.write_device_slice(&mut ws.prefill_query_seq_idx, &self.prefill_query_seq_idx)?;
+                dev.write_device_slice(&mut ws.prefill_query_kv_len, &self.prefill_query_kv_len)?;
+                dev.write_device_slice(&mut ws.prefill_block_tables, &self.prefill_block_tables)?;
             }
         }
         if num_done > 0 {
-            write_u32_slice::<B>(&mut ws.prefill_gather_indices, &self.prefill_gather_indices)?;
+            dev.write_device_slice(&mut ws.prefill_gather_indices, &self.prefill_gather_indices)?;
         }
         Ok(())
     }
