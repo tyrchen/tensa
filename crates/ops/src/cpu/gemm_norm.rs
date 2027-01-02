@@ -8,7 +8,10 @@ use tensa_cpu::{
     CpuDispatchArgs, CpuLibraryBuilder, bf16_gemm_nn, bf16_gemm_nt, bf16_gemm_tn_f32, sgemm_f32,
     simd::{bf16_to_f32_slice, dot_f32, f32_to_bf16_slice},
 };
-use tensa_cpu_kernels::quant::dequant_row_mlx_affine_bf16_bits;
+use tensa_cpu_kernels::{
+    attn::rope_apply_cos_sin_half_split_f32, norm::rms_norm_inplace,
+    quant::dequant_row_mlx_affine_bf16_bits,
+};
 
 use super::{bf16_f32, gelu_tanh_val_and_grad, silu_val_and_grad};
 use crate::train::{
@@ -191,6 +194,38 @@ fn run_qmm_nn(args: &CpuDispatchArgs<'_>, bits: u32) -> Result<()> {
     Ok(())
 }
 
+fn run_rope_bf16(args: &CpuDispatchArgs<'_>, inverse: bool) -> Result<()> {
+    let p: RopeBwdParams = args.bytes_as(5)?;
+    let (s, heads, hd) = (p.s as usize, p.heads as usize, p.head_dim as usize);
+    let half_d = hd / 2;
+    let src = args.buffer_slice::<bf16>(0, s * heads * hd)?;
+    let pos_ids = args.buffer_slice::<u32>(1, s)?;
+    let max_pos = pos_ids.iter().copied().max().unwrap_or(0) as usize;
+    let cos_tbl = args.buffer_slice::<f32>(2, (max_pos + 1) * half_d)?;
+    let sin_tbl = args.buffer_slice::<f32>(3, (max_pos + 1) * half_d)?;
+    let dst = args.buffer_mut_slice::<bf16>(4, s * heads * hd)?;
+
+    dst.par_chunks_mut(heads * hd).enumerate().for_each_init(
+        || vec![0.0_f32; heads * hd],
+        |tok_f32, (si, dst_tok)| {
+            let pos = pos_ids[si] as usize;
+            let cos = &cos_tbl[pos * half_d..(pos + 1) * half_d];
+            let sin = &sin_tbl[pos * half_d..(pos + 1) * half_d];
+            bf16_to_f32_slice(&src[si * heads * hd..(si + 1) * heads * hd], tok_f32);
+            for h in 0..heads {
+                rope_apply_cos_sin_half_split_f32(
+                    &mut tok_f32[h * hd..(h + 1) * hd],
+                    cos,
+                    sin,
+                    inverse,
+                );
+            }
+            f32_to_bf16_slice(tok_f32, dst_tok);
+        },
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) fn register_gemm_norm_kernels(b: &mut CpuLibraryBuilder) {
     // 1. Dense BF16 forward & backward GEMMs
@@ -293,20 +328,15 @@ pub(super) fn register_gemm_norm_kernels(b: &mut CpuLibraryBuilder) {
         let y = args.buffer_mut_slice::<bf16>(2, rows * d)?;
         let mut w_f32 = vec![0.0_f32; d];
         bf16_to_f32_slice(w, &mut w_f32);
-        let inv_d = 1.0_f32 / (d as f32);
 
-        y.par_chunks_mut(d).enumerate().for_each(|(r, y_row)| {
-            let x_row = &x[r * d..(r + 1) * d];
-            let mut sq = 0.0_f32;
-            for &xv in x_row {
-                let f = bf16_f32(xv);
-                sq = f.mul_add(f, sq);
-            }
-            let inv_rms = 1.0_f32 / (sq * inv_d + eps).sqrt();
-            for j in 0..d {
-                y_row[j] = bf16::from_f32(bf16_f32(x_row[j]) * inv_rms * w_f32[j]);
-            }
-        });
+        y.par_chunks_mut(d).enumerate().for_each_init(
+            || vec![0.0_f32; d],
+            |row_f32, (r, y_row)| {
+                bf16_to_f32_slice(&x[r * d..(r + 1) * d], row_f32);
+                rms_norm_inplace(row_f32, Some(&w_f32), eps);
+                f32_to_bf16_slice(row_f32, y_row);
+            },
+        );
         Ok(())
     });
 
@@ -549,71 +579,8 @@ pub(super) fn register_gemm_norm_kernels(b: &mut CpuLibraryBuilder) {
     });
 
     // 6. Half-split RoPE forward & backward
-    b.register("rope_fwd_bf16", |args| {
-        let p: RopeBwdParams = args.bytes_as(5)?;
-        let (s, heads, hd) = (p.s as usize, p.heads as usize, p.head_dim as usize);
-        let half_d = hd / 2;
-        let x = args.buffer_slice::<bf16>(0, s * heads * hd)?;
-        let pos_ids = args.buffer_slice::<u32>(1, s)?;
-        let max_pos = pos_ids.iter().copied().max().unwrap_or(0) as usize;
-        let cos_tbl = args.buffer_slice::<f32>(2, (max_pos + 1) * half_d)?;
-        let sin_tbl = args.buffer_slice::<f32>(3, (max_pos + 1) * half_d)?;
-        let y = args.buffer_mut_slice::<bf16>(4, s * heads * hd)?;
-
-        y.par_chunks_mut(heads * hd)
-            .enumerate()
-            .for_each(|(si, y_tok)| {
-                let pos = pos_ids[si] as usize;
-                let cos = &cos_tbl[pos * half_d..(pos + 1) * half_d];
-                let sin = &sin_tbl[pos * half_d..(pos + 1) * half_d];
-                let x_tok = &x[si * heads * hd..(si + 1) * heads * hd];
-                for h in 0..heads {
-                    let base = h * hd;
-                    for i in 0..half_d {
-                        let x0 = bf16_f32(x_tok[base + i]);
-                        let x1 = bf16_f32(x_tok[base + half_d + i]);
-                        let c = cos[i];
-                        let sn = sin[i];
-                        y_tok[base + i] = bf16::from_f32(x0.mul_add(c, -x1 * sn));
-                        y_tok[base + half_d + i] = bf16::from_f32(x1.mul_add(c, x0 * sn));
-                    }
-                }
-            });
-        Ok(())
-    });
-
-    b.register("rope_bwd_bf16", |args| {
-        let p: RopeBwdParams = args.bytes_as(5)?;
-        let (s, heads, hd) = (p.s as usize, p.heads as usize, p.head_dim as usize);
-        let half_d = hd / 2;
-        let dy = args.buffer_slice::<bf16>(0, s * heads * hd)?;
-        let pos_ids = args.buffer_slice::<u32>(1, s)?;
-        let max_pos = pos_ids.iter().copied().max().unwrap_or(0) as usize;
-        let cos_tbl = args.buffer_slice::<f32>(2, (max_pos + 1) * half_d)?;
-        let sin_tbl = args.buffer_slice::<f32>(3, (max_pos + 1) * half_d)?;
-        let dx = args.buffer_mut_slice::<bf16>(4, s * heads * hd)?;
-
-        dx.par_chunks_mut(heads * hd)
-            .enumerate()
-            .for_each(|(si, dx_tok)| {
-                let pos = pos_ids[si] as usize;
-                let cos = &cos_tbl[pos * half_d..(pos + 1) * half_d];
-                let sin = &sin_tbl[pos * half_d..(pos + 1) * half_d];
-                let dy_tok = &dy[si * heads * hd..(si + 1) * heads * hd];
-                for h in 0..heads {
-                    let base = h * hd;
-                    for i in 0..half_d {
-                        let dy0 = bf16_f32(dy_tok[base + i]);
-                        let dy1 = bf16_f32(dy_tok[base + half_d + i]);
-                        let c = cos[i];
-                        let sn = sin[i];
-                        dx_tok[base + i] = bf16::from_f32(dy0.mul_add(c, dy1 * sn));
-                        dx_tok[base + half_d + i] = bf16::from_f32(dy1.mul_add(c, -dy0 * sn));
-                    }
-                }
-            });
-        Ok(())
-    });
+    b.register("rope_fwd_bf16", |args| run_rope_bf16(args, false));
+    b.register("rope_bwd_bf16", |args| run_rope_bf16(args, true));
 
     // 10. Full-parameter weight gradient kernels (M0-PR2)
     b.register("rmsnorm_inv_rms_bf16", |args| {

@@ -227,17 +227,6 @@ pub(super) fn linear_tc(
     c_out: usize,
 ) -> Vec<f32> {
     let mut out = vec![0.0_f32; t * c_out];
-    for ti in 0..t {
-        let x_row = &x[ti * c_in..(ti + 1) * c_in];
-        let dst = &mut out[ti * c_out..(ti + 1) * c_out];
-        for oc in 0..c_out {
-            let mut acc = b.map_or(0.0_f32, |bias| bias[oc]);
-            let w_row = &w[oc * c_in..(oc + 1) * c_in];
-            for (&xv, &wv) in x_row.iter().zip(w_row) {
-                acc = xv.mul_add(wv, acc);
-            }
-            dst[oc] = acc;
-        }
-    }
+    tensa_cpu_kernels::simd::linear_batch(x, c_in, t, c_in, w, c_out, b, &mut out, false);
     out
 }

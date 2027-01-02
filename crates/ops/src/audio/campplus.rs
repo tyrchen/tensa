@@ -507,9 +507,7 @@ impl CamLayer {
             self.bn_ch,
             reduced,
         );
-        for v in &mut mid {
-            *v = v.max(0.0);
-        }
+        tensa_cpu_kernels::simd::relu_inplace(&mut mid);
         let gate = linear_tc(
             &mid,
             &self.linear2_w,
@@ -868,19 +866,8 @@ impl CampPlus {
     /// Returns an L2-normalized copy of a raw 192-dim speaker embedding.
     #[must_use]
     pub fn l2_normalize(emb: &[f32; CAMP_EMB_DIM]) -> [f32; CAMP_EMB_DIM] {
-        let norm_sq: f64 = emb.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-        let inv = if norm_sq > 1e-24 {
-            1.0 / norm_sq.sqrt()
-        } else {
-            0.0
-        };
-        let mut out = [0.0_f32; CAMP_EMB_DIM];
-        for (dst, &v) in out.iter_mut().zip(emb.iter()) {
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                *dst = (f64::from(v) * inv) as f32;
-            }
-        }
+        let mut out = *emb;
+        tensa_cpu_kernels::simd::l2_normalize_inplace(&mut out, 1e-12);
         out
     }
 }

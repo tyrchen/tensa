@@ -20,9 +20,13 @@ use core::f32::consts::{LN_2, LOG2_E, SQRT_2};
 #[cfg(all(feature = "pulp", not(target_arch = "wasm32")))]
 use pulp::{Arch, Simd, WithSimd};
 
-use crate::math::{
-    bf16_bits_to_f32, exp_fast, f32_to_bf16_bits, gelu_exact, gelu_tanh, ln_fast, sigmoid, silu,
-    swash, swoosh_l, swoosh_r,
+use crate::math::{bf16_bits_to_f32, f32_to_bf16_bits};
+pub use crate::{
+    packed_gemm::{
+        EpilogueAct, linear_batch_packed, linear_batch_packed_panel_range, pack_rhs_f32,
+        pack_rhs_transposed_f32, packed_rhs_len,
+    },
+    simd_act::*,
 };
 
 /// Returns `true` when compiled with WebAssembly `simd128` enabled.
@@ -103,7 +107,7 @@ pub fn softplus_x4(x: v128) -> v128 {
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn store_v4(dst: &mut [f32; 4], v: v128) {
+pub(crate) fn store_v4(dst: &mut [f32; 4], v: v128) {
     dst[0] = f32x4_extract_lane::<0>(v);
     dst[1] = f32x4_extract_lane::<1>(v);
     dst[2] = f32x4_extract_lane::<2>(v);
@@ -564,216 +568,6 @@ pub fn fma_slice_f32(dst: &mut [f32], a: &[f32], b: &[f32]) {
     }
 }
 
-/// Numerically stable `log(sum_i exp(x[i]))` given a precomputed `max_val = max(x)`.
-#[inline]
-#[must_use]
-pub fn log_sum_exp(x: &[f32], max_val: f32) -> f32 {
-    if x.is_empty() {
-        return f32::NEG_INFINITY;
-    }
-    let mut sum = 0.0f32;
-    for &v in x {
-        sum += exp_fast(v - max_val);
-    }
-    max_val + ln_fast(sum.max(1e-30))
-}
-
-/// Applies numerically stable softmax in place to a slice (4-wide SIMD128 `exp` on `wasm32`).
-#[inline]
-pub fn softmax_inplace(x: &mut [f32]) {
-    if x.is_empty() {
-        return;
-    }
-    let mut m = f32::NEG_INFINITY;
-    for &v in x.iter() {
-        if v > m {
-            m = v;
-        }
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let sum = {
-        let vm = f32x4_splat(m);
-        let mut vacc = f32x4_splat(0.0);
-        let (chunks, rem) = x.as_chunks_mut::<4>();
-        for c in chunks {
-            let vx = f32x4(c[0], c[1], c[2], c[3]);
-            let ve = exp_fast_x4(f32x4_sub(vx, vm));
-            store_v4(c, ve);
-            vacc = f32x4_add(vacc, ve);
-        }
-        let mut s = f32x4_extract_lane::<0>(vacc)
-            + f32x4_extract_lane::<1>(vacc)
-            + f32x4_extract_lane::<2>(vacc)
-            + f32x4_extract_lane::<3>(vacc);
-        for v in rem {
-            let e = exp_fast(*v - m);
-            *v = e;
-            s += e;
-        }
-        s
-    };
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    let sum = {
-        let mut s = 0.0f32;
-        for v in x.iter_mut() {
-            let e = exp_fast(*v - m);
-            *v = e;
-            s += e;
-        }
-        s
-    };
-    if sum > 0.0 {
-        scale_slice_f32(x, 1.0 / sum);
-    }
-}
-
-/// Applies `silu` in place to a slice.
-#[inline]
-pub fn silu_inplace(x: &mut [f32]) {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let (chunks, rem) = x.as_chunks_mut::<4>();
-        let one = f32x4_splat(1.0);
-        for c in chunks {
-            let vx = f32x4(c[0], c[1], c[2], c[3]);
-            let denom = f32x4_add(one, exp_fast_x4(f32x4_neg(vx)));
-            store_v4(c, f32x4_div(vx, denom));
-        }
-        for v in rem {
-            *v = silu(*v);
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        for v in x.iter_mut() {
-            *v = silu(*v);
-        }
-    }
-}
-
-/// Applies `sigmoid` in place to a slice.
-#[inline]
-pub fn sigmoid_inplace(x: &mut [f32]) {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let (chunks, rem) = x.as_chunks_mut::<4>();
-        let one = f32x4_splat(1.0);
-        for c in chunks {
-            let vx = f32x4(c[0], c[1], c[2], c[3]);
-            let denom = f32x4_add(one, exp_fast_x4(f32x4_neg(vx)));
-            store_v4(c, f32x4_div(one, denom));
-        }
-        for v in rem {
-            *v = sigmoid(*v);
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        for v in x.iter_mut() {
-            *v = sigmoid(*v);
-        }
-    }
-}
-
-/// Applies exact erf-based `gelu_exact` in place to a slice.
-#[inline]
-pub fn gelu_exact_inplace(x: &mut [f32]) {
-    for v in x.iter_mut() {
-        *v = gelu_exact(*v);
-    }
-}
-
-/// Applies tanh-approximated `gelu_tanh` in place to a slice.
-#[inline]
-pub fn gelu_tanh_inplace(x: &mut [f32]) {
-    for v in x.iter_mut() {
-        *v = gelu_tanh(*v);
-    }
-}
-
-/// Applies `swash` in place to a slice (4-wide SIMD128 on `wasm32`).
-#[inline]
-pub fn swash_inplace(x: &mut [f32]) {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let (chunks, rem) = x.as_chunks_mut::<4>();
-        let v4 = f32x4_splat(4.0);
-        let v1 = f32x4_splat(1.0);
-        let vq = f32x4_splat(0.25);
-        let v08 = f32x4_splat(0.08);
-        let vc = f32x4_splat(0.078_315_42);
-        for c in chunks {
-            let vx = f32x4(c[0], c[1], c[2], c[3]);
-            let sp = softplus_x4(f32x4_sub(f32x4_mul(v4, vx), v1));
-            let r = f32x4_sub(f32x4_sub(f32x4_mul(vq, sp), f32x4_mul(v08, vx)), vc);
-            store_v4(c, r);
-        }
-        for v in rem {
-            *v = swash(*v);
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        for v in x.iter_mut() {
-            *v = swash(*v);
-        }
-    }
-}
-
-/// Applies `swoosh_r` in place to a slice (4-wide SIMD128 on `wasm32`).
-#[inline]
-pub fn swoosh_r_inplace(x: &mut [f32]) {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let (chunks, rem) = x.as_chunks_mut::<4>();
-        let v1 = f32x4_splat(1.0);
-        let v08 = f32x4_splat(0.08);
-        let vc = f32x4_splat(0.313_261_7);
-        for c in chunks {
-            let vx = f32x4(c[0], c[1], c[2], c[3]);
-            let sp = softplus_x4(f32x4_sub(vx, v1));
-            let r = f32x4_sub(f32x4_sub(sp, f32x4_mul(v08, vx)), vc);
-            store_v4(c, r);
-        }
-        for v in rem {
-            *v = swoosh_r(*v);
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        for v in x.iter_mut() {
-            *v = swoosh_r(*v);
-        }
-    }
-}
-
-/// Applies `swoosh_l` in place to a slice (4-wide SIMD128 on `wasm32`).
-#[inline]
-pub fn swoosh_l_inplace(x: &mut [f32]) {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let (chunks, rem) = x.as_chunks_mut::<4>();
-        let v4 = f32x4_splat(4.0);
-        let v08 = f32x4_splat(0.08);
-        let vc = f32x4_splat(0.035);
-        for c in chunks {
-            let vx = f32x4(c[0], c[1], c[2], c[3]);
-            let sp = softplus_x4(f32x4_sub(vx, v4));
-            let r = f32x4_sub(f32x4_sub(sp, f32x4_mul(v08, vx)), vc);
-            store_v4(c, r);
-        }
-        for v in rem {
-            *v = swoosh_l(*v);
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        for v in x.iter_mut() {
-            *v = swoosh_l(*v);
-        }
-    }
-}
-
 /// Converts a slice of raw `bf16` bit patterns (`u16`) into `f32`.
 #[inline]
 pub fn bf16_bits_to_f32_slice(src: &[u16], dst: &mut [f32]) {
@@ -1128,5 +922,67 @@ mod tests {
         let sum: f32 = probs.iter().sum();
         assert!((sum - 1.0).abs() < 1e-5);
         assert!(probs[2] > probs[3] && probs[3] > probs[1]);
+    }
+
+    #[test]
+    fn activations_layer_scale_and_channel_shuffle_work() {
+        let mut t = [-3.0f32, -0.5, 0.0, 0.5, 3.0];
+        tanh_inplace(&mut t);
+        for (&got, x) in t.iter().zip([-3.0f32, -0.5, 0.0, 0.5, 3.0]) {
+            assert!((got - x.tanh()).abs() < 1e-3);
+        }
+
+        let mut p = [-2.0f32, 3.0, -4.0, 5.0];
+        prelu_inplace(&mut p, 0.25);
+        assert_eq!(p, [-0.5, 3.0, -1.0, 5.0]);
+
+        let mut dst = [1.0f32, 2.0, 3.0, 4.0];
+        let x = [10.0f32, 20.0, 30.0, 40.0];
+        let gamma = [0.5f32, 0.25];
+        layer_scale_add_residual_f32(&mut dst, &x, &gamma, 2);
+        assert_eq!(dst, [6.0, 7.0, 18.0, 14.0]);
+
+        let src = [
+            1.0f32, 10.0, // c0
+            2.0, 20.0, // c1
+            3.0, 30.0, // c2
+            4.0, 40.0, // c3
+        ];
+        let mut shuf = [0.0f32; 8];
+        channel_shuffle_2d_f32(&src, 4, 2, 2, &mut shuf);
+        assert_eq!(shuf, [1.0, 10.0, 3.0, 30.0, 2.0, 20.0, 4.0, 40.0]);
+
+        let mut hs = [-4.0f32, 0.0, 3.0];
+        hard_swish_inplace(&mut hs);
+        assert!((hs[0] - 0.0).abs() < 1e-6);
+        assert!((hs[1] - 0.0).abs() < 1e-6);
+        assert!((hs[2] - 3.0).abs() < 1e-6);
+
+        let mut sn = [0.0f32, 1.0];
+        snake_1d_inplace(&mut sn, &[1.0], 1, 2);
+        assert!((sn[0] - 0.0).abs() < 1e-6);
+        assert!((sn[1] - (1.0 + 1.0f32.sin().powi(2))).abs() < 1e-3);
+
+        let mut gated = [0.0f32; 2];
+        swiglu_f32(&[0.0, 2.0], &[5.0, 3.0], &mut gated);
+        assert!((gated[0] - 0.0).abs() < 1e-6);
+        assert!((gated[1] - crate::math::silu(2.0) * 3.0).abs() < 1e-4);
+
+        let mut sp = [0.0f32; 4];
+        stats_pool_1d_f32(&[1.0, 3.0, 2.0, 2.0], 2, 2, 0.0, &mut sp);
+        assert!((sp[0] - 2.0).abs() < 1e-5);
+        assert!((sp[1] - 2.0).abs() < 1e-5);
+        assert!((sp[2] - 2.0f32.sqrt()).abs() < 1e-5);
+        assert!(sp[3].abs() < 1e-5);
+
+        let (ctc_ids, conf) = ctc_greedy_decode_f32(
+            &[0.1, 5.0, 0.0, 0.1, 5.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 5.0],
+            4,
+            3,
+            0,
+        );
+        assert_eq!(ctc_ids, vec![1, 2]);
+        assert!(conf > 0.9);
+        assert_eq!(sample_top_k_top_p(&[-1.0, 3.0, 2.0], 0.0, 1, 1.0, 0.5), 1);
     }
 }
